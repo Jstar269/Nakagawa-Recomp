@@ -4705,7 +4705,7 @@ static int SDLCALL player_report_thread_main(void *userdata) {
     if (exit_code != 0 || !player_report_read_answer(job->output_path, out) ||
         (job->create && out->path[0] == '\0')) {
         char why[200];
-        out->phase = player_report_failure_phase(job->create, exit_code);
+        out->phase = player_report_failure_phase(exit_code);
         if (out->phase == PLAYER_REPORT_DISK_FULL) goto finished;
         player_report_error_line(job->output_path, why, sizeof(why));
         out->file_count = 0;

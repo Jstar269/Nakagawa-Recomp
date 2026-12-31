@@ -769,6 +769,9 @@ void nk_ui_last_frame_unseen(NkUi *ui);
    remembers, so the frame ends on the scope's default control. The control is
    brought into view, except on a page that is opening (nk_ui_open_page). */
 void nk_ui_focus(NkUi *ui, NkUiId id);
+/* nk_ui_focus on the page that is already shown: a press that still waits stays with the control
+   that had the focus. A page that opens uses nk_ui_focus, so the press is the new page's. */
+void nk_ui_focus_on_page(NkUi *ui, NkUiId id);
 /* nk_ui_focus for a page the player comes back to: the control they left it by, or the one
    they made there, is brought into view even while the page opens. */
 void nk_ui_focus_return(NkUi *ui, NkUiId id);

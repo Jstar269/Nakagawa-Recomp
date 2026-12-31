@@ -941,8 +941,8 @@ typedef enum {
 } PlayerReportPhase;
 
 /* nk_cli.py report --json signals a full drive by exit status even if it can't write a log. */
-static inline PlayerReportPhase player_report_failure_phase(bool create, int exit_code) {
-    return create && exit_code == 28 ? PLAYER_REPORT_DISK_FULL : PLAYER_REPORT_FAILED;
+static inline PlayerReportPhase player_report_failure_phase(int exit_code) {
+    return exit_code == 28 ? PLAYER_REPORT_DISK_FULL : PLAYER_REPORT_FAILED;
 }
 
 #define PLAYER_REPORT_MAX_FILES 24
@@ -1148,6 +1148,9 @@ typedef struct {
 /* Room for six named folders or a partial restore's reason, full name lists and
  * page-visibility notices. The restore's bound is checked in player_state.c. */
 #define PLAYER_ERROR_DETAILS_MAX (MAX_PATH_LEN * 6 + 1024)
+
+/* What an action on the saves says of itself, before the reason, on their page and in the library. */
+#define PLAYER_SAVES_STATUS_LEAD_MAX 1024u
 
 /* The error card's second action, next to its recovery action. */
 typedef enum {
@@ -2327,7 +2330,7 @@ struct PlayerApp {
     /* Why the library shows no saved games although library.json exists (a newer
      * player wrote it, or it could not be read), or an empty string. Shown on the
      * Library screen. */
-    char library_notice[448];
+    char library_notice[PLAYER_SAVES_STATUS_LEAD_MAX + PLAYER_ERROR_DETAILS_MAX];
     /* library.json did not load at start, so the games it holds are unknown: the build
      * queue waits instead of dropping them as gone (#5584). A saved add ends it, since
      * that reads the file again; a waiting game still not in it then keeps its place
@@ -3508,6 +3511,8 @@ void player_app_drop_discard(PlayerApp *app, const char *reason);
      sizeof(((PlayerApp *)0)->removed_notice) + \
      sizeof(((PlayerApp *)0)->older_saves_notice))
 void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out_size);
+/* What is said about the saves once their page was left: as long as that page's own line. */
+void player_app_say_saves_in_library(PlayerApp *app, const char *text);
 /* The notice every Settings page shows into out: settings_notice, then settings that could not
    be saved (settings_save_failed), joined by a space. Empty when neither is set. */
 #define PLAYER_SETTINGS_NOTICES_MAX \

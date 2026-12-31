@@ -13509,6 +13509,11 @@ void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out
     }
 }
 
+void player_app_say_saves_in_library(PlayerApp *app, const char *text) {
+    (void)snprintf(app->library_notice, sizeof(app->library_notice), "%.*s",
+                   (int)sizeof(app->library_notice) - 1, text);
+}
+
 void player_app_settings_notices_join(const PlayerApp *app, char *out, size_t out_size) {
     if (!out || out_size == 0u) return;
     out[0] = '\0';
@@ -17528,6 +17533,9 @@ static void player_unpack_failed(PlayerApp *app, const char *code, const char *m
         /* Keep the problem the player came to report. No preview job needs to run. */
         memset(&app->report, 0, sizeof(app->report));
         app->report.phase = PLAYER_REPORT_DISK_FULL;
+        /* The room was missing for the tools: no report file was tried. */
+        snprintf(app->report.message, sizeof(app->report.message), "%.*s",
+                 (int)sizeof(app->report.message) - 1, message);
         app->report_next_waiting = false;
         player_dev_log_add(app, "report", "%s: %s", code, message);
         player_app_set_view(app, VIEW_PROBLEM_REPORT);

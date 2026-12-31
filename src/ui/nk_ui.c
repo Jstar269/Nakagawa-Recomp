@@ -3283,9 +3283,13 @@ bool nk_ui_floating_over(const NkUi *ui, NkUiRect rect) {
     return false;
 }
 
+void nk_ui_focus_on_page(NkUi *ui, NkUiId id) {
+    if (ui != NULL) nk_ui_bind_activations(ui, ui->event_count, id);
+    nk_ui_focus(ui, id);
+}
+
 void nk_ui_focus(NkUi *ui, NkUiId id) {
     if (ui != NULL) {
-        nk_ui_bind_activations(ui, ui->event_count, id);
         ui->focused = id;
         ui->focus_request = id;
         ui->focus_pending = true;
@@ -3604,7 +3608,7 @@ bool nk_ui_access_focus(NkUi *ui, NkUiId id, bool press) {
     if (!nk_ui_focus_set(ui->focus_graph, id)) {
         return false;
     }
-    nk_ui_focus(ui, id);
+    nk_ui_focus_on_page(ui, id);
     if (press) {
         memset(&event, 0, sizeof(event));
         event.type = NK_UI_EV_ACTIVATE;

@@ -794,6 +794,13 @@ void player_ui_title_added_file(PlayerUiTitleModel *model, PlayerUiTitle *title,
 
 /* While Play or Build is off, remember where focus went. A move from that
    fallback is the user's choice, including on the frame Play returns. */
+/* While the page opens, the focus is still the library's and a waiting press is this page's. */
+static void title_focus(NkUi *ui, NkUiId id) {
+    const NkUiId from = nk_ui_focused(ui);
+    if (from >= 0x2000u && from < 0x3000u) nk_ui_focus_on_page(ui, id);
+    else nk_ui_focus(ui, id);
+}
+
 static void title_primary_focus(NkUi *ui, const PlayerUiTitleModel *model, bool hidden) {
     PlayerUiTitleFocus *focus = model->primary_focus;
     if (!focus) return;
@@ -803,7 +810,7 @@ static void title_primary_focus(NkUi *ui, const PlayerUiTitleModel *model, bool 
     if (enabled && (title->primary_action == PLAYER_UI_PRIMARY_PLAY ||
                     title->primary_action == PLAYER_UI_PRIMARY_BUILD)) {
         if (focus->pending && (!focus->fallback || id == focus->fallback))
-            nk_ui_focus(ui, PLAYER_UI_ID_TITLE_PRIMARY);
+            title_focus(ui, PLAYER_UI_ID_TITLE_PRIMARY);
         focus->pending = false;
     } else if (id == PLAYER_UI_ID_TITLE_PRIMARY || id == PLAYER_UI_ID_TITLE_PLAY_ONLINE) {
         *focus = (PlayerUiTitleFocus){.pending = true};
@@ -975,7 +982,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                     PLAYER_UI_PRIMARY_NONE);
                 if (nk_ui_appeared(ui, PLAYER_UI_ID_TITLE_INBOX_REPLACE)) {
                     nk_ui_scroll_to(ui, TITLE_ID_BODY, 0.0f);
-                    nk_ui_focus(ui, PLAYER_UI_ID_TITLE_INBOX_REPLACE);
+                    title_focus(ui, PLAYER_UI_ID_TITLE_INBOX_REPLACE);
                 }
                 nk_ui_focus_shows(ui, PLAYER_UI_ID_TITLE_INBOX_REPLACE, TITLE_ID_INBOX_NOTICE);
                 if (offer_old && nk_ui_button_between(ui, PLAYER_UI_ID_TITLE_PLAY_INSTALLED,

@@ -560,6 +560,7 @@ static NkHostKind g_flow_host = NK_HOST_WINDOWS;
 static bool g_flow_log_empty;
 static bool g_flow_report_copied;
 static bool g_flow_report_full;
+static const char *g_flow_report_message;
 /* One game's Enhanced page: whether it has a texture pack. */
 static bool g_enhanced_texpack_chosen;
 /* Which notice state FLOW_PAGE_TITLE_INBOX draws (0: the steps; 1 to 8: the others). */
@@ -1279,6 +1280,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     if (settings.tools_incomplete && player_ui_host_is_pc(g_flow_host)) settings.host = g_notices_host;
     if (which == FLOW_SETTINGS_REPORT && (!player_ui_host_is_pc(g_flow_host) || g_flow_report_full)) {
         if (g_flow_report_full) settings.report_step = PLAYER_UI_REPORT_DISK_FULL;
+        settings.report_message = g_flow_report_message;
         /* Android's page has the log's newest lines instead (player_ui_render_settings). */
         settings.report_line_count = g_flow_log_empty ? 0u : 2u;
         settings.report_lines[0] = "[ui] synthetic log line";
@@ -27434,6 +27436,11 @@ static void test_android_pages_offer_only_what_works(void) {
           "the full drive page shows why there is no file and includes diagnostics");
     CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_REPORT_COPY, FLOW_SETTINGS_REPORT),
                          PLAYER_UI_SETTINGS_COPY_REPORT), "Copy details works without a report folder");
+    g_flow_report_message = "The disk is full, so Nakagawa couldn't unpack the build tools.";
+    CHECK(dump_flow_case(FLOW_SETTINGS_REPORT, dump, sizeof(dump)) &&
+          dump_says(dump, g_flow_report_message) && !dump_says(dump, NK_UI_EN_SETTINGS_REPORT_DISK_FULL),
+          "a drive too full for the build tools is not blamed on the report file");
+    g_flow_report_message = NULL;
     g_flow_report_full = false;
     g_flow_host = NK_HOST_ANDROID;
     /* What is there instead. */
@@ -27744,6 +27751,16 @@ static void test_android_exported_file_page(void) {
             nk_ui_push_event(ui, &press);
             act = android_fonts_frame(ui, &page, NULL, 0u, dump, sizeof(dump));
             CHECK(act.kind == PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE, "a later press replaces it");
+            /* The offer of the last check is still there while the next one runs, or a file comes in. */
+            for (int busy = 0; busy < 2; ++busy) {
+                page.android_inbox_checking = busy == 0;
+                page.android_file_working = busy ? "Adding the exported file: 42%" : NULL;
+                act = android_fonts_frame(ui, &page, NULL, PLAYER_UI_ID_TITLE_INBOX_REPLACE,
+                                          dump, sizeof(dump));
+                CHECK(act.kind != PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE &&
+                      !strstr(dump, "REPLACE AND PLAY"), "no build is replaced while the page waits");
+            }
+            page.android_file_working = NULL;
             page.play_online = true;
             act = android_fonts_frame(ui, &page, NULL, PLAYER_UI_ID_TITLE_PLAY_ONLINE, dump, sizeof(dump));
             CHECK(act.kind != PLAYER_UI_ACTION_PLAY_ONLINE && !strstr(dump, "PLAY ONLINE"),

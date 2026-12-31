@@ -3845,6 +3845,15 @@ static int test_access_press_keeps_its_control(void) {
     nk_ui_push_event(ui, &enter);
     CHECK(nk_ui_access_focus(ui, 4u, false) && draw_access_page(ui) == 3u,
           "and so does a key's press that was queued before");
+    CHECK(nk_ui_access_focus(ui, 3u, false) && draw_access_page(ui) == 0u, "once more on the first");
+    nk_ui_push_event(ui, &enter);
+    nk_ui_focus_on_page(ui, 4u);
+    CHECK(draw_access_page(ui) == 3u && nk_ui_focused(ui) == 4u,
+          "a page that moves the focus itself leaves the press where it was made");
+    CHECK(nk_ui_access_focus(ui, 3u, false) && draw_access_page(ui) == 0u, "and on the first again");
+    nk_ui_push_event(ui, &enter);
+    nk_ui_focus(ui, 4u);
+    CHECK(draw_access_page(ui) == 4u, "a page that opens takes a waiting press to its first control");
     CHECK(nk_ui_access_focus(ui, 3u, false) && draw_access_page(ui) == 0u, "back again");
     nk_ui_push_event(ui, &down);
     nk_ui_push_event(ui, &enter);

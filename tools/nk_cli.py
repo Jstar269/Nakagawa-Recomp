@@ -6095,19 +6095,30 @@ def cmd_report(args: argparse.Namespace) -> int:
         path = None if args.preview else report_bundle.write_bundle(plan, args.output_dir or user_root / "reports")
     except (report_bundle.ReportError, PackageBuildError) as exc:
         # The player's output file may be on the same full drive (#6191).
-        if (args.json and not args.preview and isinstance(exc, report_bundle.ReportError)
+        if (args.json and isinstance(exc, report_bundle.ReportError)
                 and isinstance(exc.__cause__, OSError) and _is_disk_full_error(exc.__cause__)):
             return 28  # player_report_failure_phase
         sys.stderr.write(f"Report error: {exc}\n")
         return 1
     files = plan.preview()
     if args.json:
-        print(json.dumps({"path": str(path) if path else None, "archive": plan.archive_name,
-                          "files": files, "skipped": [list(item) for item in plan.skipped]}, indent=2))
-    else:
-        for item in files:
-            print(f"{item['name']}  ({item['bytes']} bytes)")
-        print(f"Report written: {path}" if path else f"Preview only; would write {plan.archive_name}")
+        try:
+            print(json.dumps({"path": str(path) if path else None, "archive": plan.archive_name,
+                              "files": files, "skipped": [list(item) for item in plan.skipped]}, indent=2),
+                  flush=True)
+        except OSError as exc:
+            if not _is_disk_full_error(exc):
+                raise
+            # The player reads no answer, so it says that there is no report: leave none behind.
+            if path:
+                path.unlink(missing_ok=True)
+            # What the stream still holds must not fail again when Python ends.
+            os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+            return 28  # player_report_failure_phase
+        return 0
+    for item in files:
+        print(f"{item['name']}  ({item['bytes']} bytes)")
+    print(f"Report written: {path}" if path else f"Preview only; would write {plan.archive_name}")
     return 0
 
 

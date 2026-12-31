@@ -35307,7 +35307,7 @@ static void test_packed_tools_build(const char *self_executable) {
     assert(nk_platform_path_missing(packed->folder));
     player_app_unpack_finished(app, failed, code, message);
     assert(app->active_view == VIEW_PROBLEM_REPORT && !player_app_unpack_take_report(app));
-    assert(app->report.phase == PLAYER_REPORT_DISK_FULL);
+    assert(app->report.phase == PLAYER_REPORT_DISK_FULL && strcmp(app->report.message, message) == 0);
     player_app_set_view(app, VIEW_SETTINGS);
     assert(player_app_unpack_for_report(app));
     package_builder_unpack_flush = packed_flush_full;
@@ -39049,6 +39049,7 @@ static void test_homebrew_saves_that_came_with_the_program(void) {
                         own ? "hb-came-own-5625/COOL" : "hb-came-5625/COOL");
         stick_test_file(source, "SAVE.DAT", "100 hours");
         homebrew_big_file(source, "WORLD.BIN", 1u, HOMEBREW_BIG);
+        if (own) homebrew_big_file(source, "LIMIT.BIN", 1u, HOMEBREW_BIG - 1u);
 #if !defined(_WIN32) && !defined(_WIN64)
         /* Five that are small enough, and one too many for all of them together. */
         for (unsigned i = 0u; !own && i < 5u; ++i) {
@@ -39070,6 +39071,9 @@ static void test_homebrew_saves_that_came_with_the_program(void) {
         assert(strstr(error, "WORLD.BIN") && strstr(error, "update") && strstr(error, "remove"));
         assert(stick_test_zip_text(folder, "PSP/GAME/COOL/SAVE.DAT", "100 hours"));
         assert(stick_test_zip_count(folder, "PSP/GAME/COOL/EBOOT.PBP") == 0u);
+        /* The largest file a backup takes is in it, and not named as left out. */
+        assert(!strstr(error, "LIMIT.BIN") &&
+               stick_test_zip_count(folder, "PSP/GAME/COOL/LIMIT.BIN") == (own ? 1u : 0u));
         if (own) {
             assert(player_app_saves_place(NULL) == PLAYER_SAVES_OLD_FOLDER &&
                    player_app_save_folder(&app->games[player_app_find_game_by_disc_id(app, key)], folder,
@@ -52565,10 +52569,9 @@ static void test_problem_report_page_belongs_to_its_game(void) {
     assert(strcmp(app->report.game.title_name, "Synthetic Game B") == 0 &&
            app->report.file_count == 0);
 
-    /* #6191: only a confirmed space failure writing the ZIP offers Copy details. */
-    assert(player_report_failure_phase(true, 28) == PLAYER_REPORT_DISK_FULL);
-    assert(player_report_failure_phase(false, 28) == PLAYER_REPORT_FAILED);
-    assert(player_report_failure_phase(true, 1) == PLAYER_REPORT_FAILED);
+    /* #6191: only a confirmed lack of space offers Copy details, for the list as for the ZIP. */
+    assert(player_report_failure_phase(28) == PLAYER_REPORT_DISK_FULL);
+    assert(player_report_failure_phase(1) == PLAYER_REPORT_FAILED);
 
     /* The ZIP is written for the game the page names. */
     assert(!player_app_finish_problem_report(app, &result, false, &start));
@@ -57844,6 +57847,16 @@ static void test_library_notices_all_fit(void) {
     player_app_library_notices_join(app, joined, sizeof(joined));
     const char *last = strrchr(joined, ' ');
     assert(last && strcmp(last + 1, app->older_saves_notice) == 0);
+
+    /* #6192: what the Saves page says at its longest keeps its last words in the library too. */
+    static char line[PLAYER_SAVES_STATUS_LEAD_MAX + PLAYER_ERROR_DETAILS_MAX];
+    static const char advice[] = " remove the program.";
+    memset(line, 's', sizeof(line) - 1u);
+    memcpy(line + sizeof(line) - sizeof(advice), advice, sizeof(advice));
+    player_app_say_saves_in_library(app, line);
+    assert(strcmp(app->library_notice, line) == 0);
+    player_app_library_notices_join(app, joined, sizeof(joined));
+    assert(strstr(joined, line));
     free(app);
     puts("[PLAYER_STATE_TEST] ALL LIBRARY NOTICES FIT PASSED");
 }

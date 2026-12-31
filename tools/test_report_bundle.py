@@ -9,6 +9,7 @@ import ast
 import ctypes
 import datetime as dt
 import errno
+import io
 import json
 import os
 import re
@@ -1529,6 +1530,39 @@ class CliTests(unittest.TestCase):
                       mock.patch.object(sys, "stderr")):
                     self.assertEqual(nk_cli.main(), expected)
                     self.assertEqual(list((fx.data / "reports").iterdir()), [])
+
+    def test_answer_out_of_space(self) -> None:
+        # #6191: the answer's own file is on the full drive, for the list and after a whole ZIP.
+        import nk_cli
+
+        class Full(io.StringIO):
+            def flush(self) -> None:
+                raise OSError(errno.ENOSPC, "write")
+
+        for extra in (["--preview"], []):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as tmp:
+                fx = Fixture(Path(tmp))
+                args = ["nk_cli.py", "report", "--no-doctor", "--json", "--user-data-root", str(fx.data), *extra]
+                with (mock.patch.object(sys, "argv", args),
+                      mock.patch.object(nk_cli, "_use_utf8_standard_streams"),
+                      mock.patch.object(nk_cli.os, "dup2") as dup2, mock.patch.object(sys, "stdout", Full())):
+                    self.assertEqual(nk_cli.main(), 28)
+                os.close(dup2.call_args.args[0])
+                self.assertEqual(dup2.call_args.args[1], 1)
+                self.assertEqual(list((fx.data / "reports").glob("*")), [])
+
+    @unittest.skipUnless(os.path.exists("/dev/full"), "needs a full device")
+    def test_answer_on_a_full_device(self) -> None:
+        for extra in (["--preview"], []):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as tmp:
+                fx = Fixture(Path(tmp))
+                with open("/dev/full", "w", encoding="utf-8") as full:
+                    done = subprocess.run(
+                        [sys.executable, str(ROOT / "tools" / "nk_cli.py"), "report", "--no-doctor", "--json",
+                         "--user-data-root", str(fx.data), "--logs-dir", str(fx.logs), *extra],
+                        stdout=full, stderr=full, cwd=str(ROOT), timeout=120, check=False)
+                self.assertEqual(done.returncode, 28)
+                self.assertEqual(list((fx.data / "reports").glob("*")), [])
 
     def test_preview_writes_nothing_and_report_writes_one_zip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

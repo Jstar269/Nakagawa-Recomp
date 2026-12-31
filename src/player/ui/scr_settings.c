@@ -679,7 +679,8 @@ static void settings_problem_report_device(NkUi *ui, const PlayerUiSettingsModel
                                            float inner, PlayerUiAction *result) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     if (model->report_step == PLAYER_UI_REPORT_DISK_FULL)
-        nk_ui_text_role(ui, SET_ID_TEXT + 0x301u, NK_UI_STR(SETTINGS_REPORT_DISK_FULL),
+        nk_ui_text_role(ui, SET_ID_TEXT + 0x301u,
+                        safe_text(model->report_message, NK_UI_STR(SETTINGS_REPORT_DISK_FULL)),
                         NK_UI_TYPE_BODY_S, theme->warning);
     nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_REPORT_DEVICE_LEAD), NK_UI_TYPE_BODY_S,
                     theme->muted);
