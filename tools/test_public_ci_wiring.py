@@ -6031,11 +6031,12 @@ class TrustedAttestationRouteTests(unittest.TestCase):
                 self.assertFalse(_actions_eval(guard, self._ci()))
 
     def test_linux_candidate_builds_on_the_glibc_baseline_and_checks_before_it_attests(self) -> None:
-        """#4052, #4055: the Linux bundle is built on Ubuntu 24.04 (glibc 2.39), with an SDL3 that has its
+        """#4052, #4055, #5866: the Linux bundle is built on Ubuntu 22.04 (glibc 2.35), with an SDL3 that has its
         desktop backends, and every check on the staged bundle runs before the attestation."""
         job = self.blocks["candidate_linux_binary_l2"]
         text = "\n".join(job)
-        self.assertIn("    runs-on: ubuntu-24.04", job)
+        self.assertIn("    runs-on: ubuntu-22.04", job)
+        self.assertIn('      NK_LINUX_GLIBC: "2.35"', job)
         self.assertIn("    needs: [showcase_prx]", job)
         self.assertEqual(text.count("id-token: write"), 1)
         self.assertEqual(text.count("attestations: write"), 1)
@@ -6051,7 +6052,9 @@ class TrustedAttestationRouteTests(unittest.TestCase):
                  "Build the pinned SDL3_ttf with vendored FreeType and HarfBuzz",
                  "Record the toolchain used for these binaries", "Build the candidate player",
                  "Stage the binary and runtime closure", "Build the showcase demo packages into the bundle",
-                 "Check the glibc symbol versions the bundle needs"]
+                 "Check the symbol versions the bundle needs"]
+        self.assertEqual(_step_script(_named_step(text, order[-1])).strip(),
+                         "python tools/linux_portable.py --check-bin dist/bin")
         indexes = [_ci_step_index(job, name) for name in order]
         self.assertEqual(indexes, sorted(indexes))
         self.assertLess(indexes[-1], attest)
@@ -6061,6 +6064,7 @@ class TrustedAttestationRouteTests(unittest.TestCase):
             self.assertFalse(step.strip().startswith(("if:", "continue-on-error:")) and step.startswith("      "), step)
         sdl3 = _step_script(_named_step(text, "Build the pinned SDL3 with the desktop backends"))
         self.assertNotIn("SDL_UNIX_CONSOLE_BUILD", sdl3)
+        self.assertIn('-ffile-prefix-map=$RUNNER_TEMP/SDL=SDL', sdl3)
         for option in ("SDL_X11", "SDL_WAYLAND", "SDL_WAYLAND_LIBDECOR", "SDL_PIPEWIRE", "SDL_PULSEAUDIO",
                        "SDL_ALSA", "SDL_LIBUDEV", "SDL_DBUS"):
             self.assertIn(f"-D{option}=ON", sdl3.split())
@@ -6087,7 +6091,7 @@ class TrustedAttestationRouteTests(unittest.TestCase):
         job = self.blocks["candidate_linux_start"]
         text = "\n".join(job)
         self.assertIn("    needs: [candidate_linux_binary_l2]", job)
-        self.assertIn("    runs-on: ubuntu-24.04", job)
+        self.assertIn("    runs-on: ubuntu-22.04", job)
         self.assertNotIn("id-token", text)
         self.assertNotIn("attestations:", text)
         self.assertNotIn("actions/checkout@", text)

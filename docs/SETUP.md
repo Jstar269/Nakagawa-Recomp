@@ -708,7 +708,8 @@ it, the checklist at the end of this section is what we would like to hear about
 ([#6166](https://github.com/Jstar269/nakagawa-recomp/issues/6166)). The archive that `make linux-portable` writes is a
 separate one for developers ([Linux portable archive](#linux-portable-archive-experimental)).
 
-**What you need.** An x86-64 Linux with glibc 2.39 or newer (Ubuntu 24.04 is the tested system) and a Vulkan
+**What you need.** New builds target x86-64 Linux with glibc 2.35 or newer (Ubuntu 22.04 or Debian 12).
+Older downloads built on Ubuntu 24.04 need glibc 2.39. You also need a Vulkan
 GPU driver. **Check for updates** and the other online downloads also need the system's libcurl, 7.66 or newer.
 The archive carries the player, SDL3 and SDL3_ttf. Your system provides the rest, because a game is
 compiled on your own PC from your own disc:
@@ -725,6 +726,9 @@ sudo apt install build-essential libvulkan-dev software-properties-common
 sudo add-apt-repository ppa:deadsnakes/ppa
 sudo apt install python3.15
 ```
+
+On Ubuntu 22.04 and Debian 12, install `build-essential` and `libvulkan-dev`. The system Python is too old.
+Put CPython 3.14 or 3.15 on your PATH before starting the player. The PPA above is for Ubuntu only.
 
 On Fedora, the project's Fedora 45 CI job installs these under the names `gcc`, `make`, `python3` (3.15 there),
 `vulkan-loader-devel` and `vulkan-headers`; the archive itself has not been tried on Fedora. Arch Linux and other

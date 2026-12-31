@@ -203,6 +203,42 @@ class NightlyRulesTests(unittest.TestCase):
             with self.subTest(value=key):
                 self.assertEqual(_workflow_env_value(NIGHTLY, key), _workflow_env_value("ci.yml", key))
 
+    def test_linux_archive_targets_the_older_system_and_runs_the_game_it_built(self) -> None:
+        # #5866. The eight frames come from tools/test_player_package_route.py's display guest.
+        for job in ("linux", "check_linux"):
+            with self.subTest(job=job):
+                self.assertIn("    runs-on: ubuntu-22.04", self.jobs[job].splitlines())
+        build = self.jobs["linux"]
+        audit = 'python tools/linux_portable.py --check-bin "$RUNNER_TEMP/bundle/bin"'
+        self.assertLess(build.index("Stage the player and its runtime files"), build.index(audit))
+        self.assertLess(build.index(audit), build.index("Write the Linux archive"))
+        check = _workflow_env_value(NIGHTLY, "NK_NIGHTLY_CHECK")
+        self.assertLess(check.index("PREPARE_RESULT status=PASS"), check.index("--headless-launch"))
+        self.assertIn("--headless-accept-presented-frames=8", check)
+        self.assertIn('"--launch-title=$disc"', check)
+
+    def test_linux_play_needs_the_checkpoint_and_a_successful_player(self) -> None:
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        assert bash is not None
+        check = _workflow_env_value(NIGHTLY, "NK_NIGHTLY_CHECK")
+        start = check.index('if [ "$kind" = linux-x64 ]; then')
+        play = check[start:check.index("\nfi", start) + 3]
+        # src/player/main.c reports this only when the child reached the requested frame.
+        passed = "[PLAYER] HEADLESS_ACCEPTANCE status=PASS presented_frames=8 child_exit=42"
+        script = """set -euo pipefail
+kind=linux-x64 player=player disc=TEST00001 clean=(env -i)
+timeout() { echo "$message"; return "$status"; }
+message=$1 status=$2
+""" + play
+        for message, status in ((passed, 0), (passed, 8), ("", 0), (passed.replace("PASS", "FAIL"), 0),
+                                (passed.replace("=8", "=7"), 0), (passed.replace("42", "420"), 0)):
+            with self.subTest(message=message, status=status), tempfile.TemporaryDirectory() as folder:
+                result = subprocess.run([bash, "-c", script, "check", message, str(status)], cwd=folder,
+                                        capture_output=True, text=True, timeout=30, env=_posix_sh_env())
+                self.assertEqual(result.returncode == 0, message == passed and status == 0, result.stderr)
+
     def test_both_packages_are_portable_audited_and_checked(self) -> None:
         for name, writer in (("windows", "--portable-zip"), ("linux", "--portable-tar")):
             with self.subTest(job=name):

@@ -3236,7 +3236,7 @@ NkResult nk_pad_mappings_path(char *out_path, size_t out_path_sz) {
     char config_dir[1024] = {0};
     if (!out_path || out_path_sz == 0) return NK_ERROR_GENERIC;
     out_path[0] = '\0';
-    if (!nk_platform_get_path(NK_PATH_CONFIG, config_dir, sizeof(config_dir))) return NK_ERROR_GENERIC;
+    if (!nk_platform_resolve_path(NK_PATH_CONFIG, config_dir, sizeof(config_dir))) return NK_ERROR_GENERIC;
     int n = snprintf(out_path, out_path_sz, "%s%c%s", config_dir, nk_platform_path_separator(),
                      NK_PAD_MAPPINGS_FILE);
     if (n < 0 || (size_t)n >= out_path_sz) {

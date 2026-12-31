@@ -4380,6 +4380,13 @@ static void test_pad_mappings_replace(void) {
     assert(nk_pad_mappings_path(text, sizeof(text)) == NK_OK &&
            strcmp(text + strlen(text) - strlen("gamecontrollerdb.txt"), "gamecontrollerdb.txt") == 0);
     assert(nk_pad_mappings_path(text, 4u) != NK_OK && text[0] == '\0');
+
+    /* A portable game's startup must not create the host's settings folder (#5866). */
+    const char *unused = SR_SELFTEST_BUILD_ROOT "/input-path-probe";
+    assert(nk_platform_set_app_data_dir_override(unused));
+    assert(nk_pad_mappings_path(text, sizeof(text)) == NK_OK);
+    assert(!nk_platform_dir_exists(unused));
+    assert(nk_platform_set_app_data_dir_override(NULL));
 }
 
 /* B held on the launcher's Controls page: once, after a second, and only from the pad that

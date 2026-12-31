@@ -426,7 +426,7 @@ settings.
 | --- | --- | --- |
 | `plan` | names the build, and ends the run when the newest nightly already is `main`'s head | read |
 | `windows`, `linux` | build the player with the steps of the release's candidate jobs and write the package | read |
-| `check_windows`, `check_linux` | unpack the finished package on a fresh machine, scan it, start it and build a title with it | read |
+| `check_windows`, `check_linux` | unpack the finished package on a fresh machine, scan it, start it and build a title with it. Linux also runs the title under Xvfb with Mesa and checks for eight presented frames | read |
 | `android` | builds the unsigned arm64 APK and checks its libraries and alignment | read |
 | `sign_android` | checks the app ID, labels and version, signs the APK and checks its certificate and alignment | `nightly-android` environment only |
 | `attest` | GitHub's build attestation of the checked files | `attestations` and `id-token: write` |
@@ -1190,8 +1190,8 @@ absent from the Ubuntu 26.04 package archive
 ([Ubuntu 24.04 package](https://packages.ubuntu.com/noble/gcc-mipsel-linux-gnu)).
 `quick_c_compile`, `quick_player_ui` and `c_coverage` share its setup, apt archives and SDL caches.
 `quick_checks` uses the same compiler for its 32-bit format check as the full gate. The Linux
-release bundle build and startup check in the provenance workflow use Ubuntu 24.04 for the glibc
-2.39 baseline. The `native_tools` job builds
+release and nightly packages build and start on Ubuntu 22.04. Both jobs check every staged ELF
+against the [glibc 2.35 and compiler library limits](LINUX_DEVELOPMENT.md#building-for-glibc-235-5866). The `native_tools` job builds
 SDL3 from its pinned 3.4.22 release commit with X11, Vulkan, offscreen, desktop OpenGL and OpenGL ES enabled,
 and SDL3_ttf 3.2.2 from upstream commit
 `a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b`, with vendored FreeType and HarfBuzz enabled.
