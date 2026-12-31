@@ -496,6 +496,8 @@ def write_report(report: dict, path: Path) -> None:
 _SANDBOX_DROP = (
     "SR_DATAROOT", "SR_FLIGHT", "SR_FLIGHT_OUTPUT", "SR_FLIGHT_RECORDER",
     "NK_INPUT_PROFILE", "SR_INPUT_PROFILE",
+    # The launcher follows this one before its own saves folder (src/core/nk_launch.c).
+    "SR_MEMSTICK",
 )
 
 

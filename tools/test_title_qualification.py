@@ -488,7 +488,7 @@ class SandboxAndStagingTests(unittest.TestCase):
     def test_child_environment_points_every_user_location_into_the_sandbox(self):
         base = {"PATH": "x", "SR_FLIGHT": "ge,present", "SR_DATAROOT": "C:/elsewhere",
                 "NK_INPUT_PROFILE": "C:/outside.json", "SR_INPUT_PROFILE": "C:/outside2.json",
-                "LOCALAPPDATA": "C:/real/profile"}
+                "SR_MEMSTICK": "C:/real/saves", "LOCALAPPDATA": "C:/real/profile"}
         with tempfile.TemporaryDirectory(prefix="tq-env-") as temp:
             sandbox = Path(temp)
             env = tq.child_environment(base, sandbox)
@@ -506,6 +506,7 @@ class SandboxAndStagingTests(unittest.TestCase):
             self.assertNotIn("SR_DATAROOT", env)
             self.assertNotIn("NK_INPUT_PROFILE", env)
             self.assertNotIn("SR_INPUT_PROFILE", env)
+            self.assertNotIn("SR_MEMSTICK", env)
             self.assertEqual(base["LOCALAPPDATA"], "C:/real/profile")
 
     def test_child_environment_sets_only_the_standard_sdl_names(self):
