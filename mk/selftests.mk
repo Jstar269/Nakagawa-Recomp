@@ -2464,8 +2464,10 @@ gpu-special-mutants: $(GPU_COHERENCE_BIN)
 # the image the present showed.
 # gpu-ace-selftest - Ace Mode's texture filtering (src/rt/ace.h) on a real device: SR_ACE asks for
 # 16x before the device is made; through-mode draws keep the measured PSP sample points and get
-# no anisotropic sampler, a transformed linear draw gets one, a nearest one does not. Exit 77
-# (SKIP) without Vulkan or without anisotropic filtering.
+# no anisotropic sampler, a transformed linear draw gets one, a nearest one does not. With it a
+# slanted surface has to come out smoother, at 1x and in a second run at 2x: Mesa's software driver
+# filters it only at 2x, where the shader leaves the footprint to the driver, and the run at 1x names
+# that as a SKIP. Exit 77 (SKIP) without Vulkan or without anisotropic filtering.
 gpu-ace-selftest: shader-verify $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
 	$(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_ACE_SELFTEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
@@ -2473,9 +2475,9 @@ gpu-ace-selftest: shader-verify $(RT_GE_O)
 		-o $(BUILD_DIR)/gpu_ace_selftest.exe \
 		tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
 		$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS)
-	@rc=0; $(BUILD_DIR)/gpu_ace_selftest.exe || rc=$$?; \
-	if [ $$rc -eq 77 ]; then echo "SKIP gpu-ace-selftest (exit 77; the reason is printed above)"; \
-	elif [ $$rc -ne 0 ]; then echo "FAIL gpu-ace-selftest (exit $$rc)"; exit $$rc; fi
+	@for scale in 1 2; do rc=0; $(BUILD_DIR)/gpu_ace_selftest.exe --scale $$scale || rc=$$?; \
+	if [ $$rc -eq 77 ]; then echo "SKIP gpu-ace-selftest scale $$scale (exit 77; the reason is printed above)"; \
+	elif [ $$rc -ne 0 ]; then echo "FAIL gpu-ace-selftest scale $$scale (exit $$rc)"; exit $$rc; fi; done
 
 # tex-scale-selftest - texture scaling's CPU side (src/rt/gpu_sdl3vk/tex_scale.h): the C port of
 # xBRZ 1.9 (third_party/xbrz) against goldens from the pinned upstream C++ (xbrz_golden.cpp), the

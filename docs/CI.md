@@ -1340,7 +1340,8 @@ A mutant target that gets exit 77 (no Vulkan device) prints a SKIP line and fail
 host without a device never counts a mutant killed; only an interlock leg on a device without the
 interlock is a SKIP that passes the target, and the hosted step fails on a dst-read mutant's.
 A further step runs `gpu-ace-selftest` (Ace Mode's texture filtering: through-mode draws keep the PSP's
-sample points, a transformed linear draw gets the anisotropic sampler) and `gpu-mips-selftest` (host-built
+sample points, a transformed linear draw gets the anisotropic sampler, and a slanted surface comes out
+smoother with it; lavapipe shows that only at 2x, so the run at 1x names it as skipped) and `gpu-mips-selftest` (host-built
 mip chains at render scales 4, 2 and 1, with 16x filtering and with mips off), then the mutants that must
 fail for their own reason: `gpu-mips-mutant`'s five, `tex-scale-gate-mutant` (texture scaling without its
 Ace gate) and `gpu-coherence-selftest-movie-mutant`'s three movie cells. A `SKIP` line in its log fails the
