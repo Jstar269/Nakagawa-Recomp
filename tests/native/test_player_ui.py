@@ -11468,6 +11468,47 @@ class NativePlayerUiTests(unittest.TestCase):
                     else:
                         self.assertEqual(page[f"{part}_sentence"], no_effect[part])
 
+    def test_hdr_row_without_display_support(self) -> None:
+        """#2298, 29 December. Keep the row and its value, including a game's own choice."""
+        row = self.enhanced_row_focus(self.ENHANCED_PART_KEYS.index("hdr"))
+        title = (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "KEY_RETURN", "WAIT_MS=250")
+        settings = {"enhanced": {"default": "enhanced", "hdr": "200"},
+                    "title_play": {"TEST00005": {"mode": "enhanced", "hdr": "300"}}}
+        for view, opening, value, step, twice in (
+                ("settings", self.OPEN_ENHANCED, "200 nits", "300 nits", "400 nits"),
+                ("library", title, "300 nits", "400 nits", "Off")):
+            for state in ("unavailable", "on"):
+                with self.subTest(view=view, state=state):
+                    events = (*opening, f"KEY_DOWN_TO={row},20", "KEY_RIGHT", "KEY_LEFT", "KEY_RETURN",
+                              "PAD_DPAD_RIGHT", "PAD_DPAD_LEFT", "PAD_SOUTH", "WAIT_MS=150")
+                    run = self.next_ui_run(
+                        view, events, settings=settings, wait_background=view == "library",
+                        env_extra={"NK_UI_TEST_PAGE_TEXT": "1", "NK_UI_TEST_SESSION_EVENT":
+                                   f"BOOT_EVENT phase=display_option option=hdr state={state}"})
+                    self.assertEqual(self.focus_trail(run)[-1], row)
+                    values = [page["hdr"] for page in self.enhanced_pages(run)]
+                    self.assertEqual(values[0], value)
+                    if state == "unavailable":
+                        self.assertEqual(values, [value])
+                        text = self.content_page_texts(run)[-1]
+                        self.assertEqual(text.count("Has no effect: HDR is off or your display doesn't have it."), 1)
+                    else:
+                        self.assertEqual(values, [value, step, value, step, twice, step, twice])
+
+    def test_android_hdr_before_first_game(self) -> None:
+        """#2298. Android Display.HdrCapabilities must list HDR_TYPE_HDR10."""
+        row = self.enhanced_row_focus(self.ENHANCED_PART_KEYS.index("hdr"))
+        for answer in (None, "", "0", "1"):
+            with self.subTest(answer=answer):
+                env = {} if answer is None else {"NK_UI_TEST_ANDROID_HOST": "1", "NK_ANDROID_HDR10": answer}
+                run = self.next_ui_run(
+                    "settings", (f"PAD_DOWN_TO={self.SETTINGS_FOCUS['ace_open']},12", "PAD_SOUTH",
+                                 f"PAD_DOWN_TO={row},20", "PAD_SOUTH", "WAIT_MS=150"),
+                    settings={"enhanced": {"default": "enhanced"}}, env_extra=env)
+                self.assertEqual(self.focus_trail(run)[-1], row)
+                self.assertEqual([p["hdr"] for p in self.enhanced_pages(run)],
+                                 ["Off", "200 nits"] if answer == "1" else ["Off"])
+
     def test_next_ui_enhanced_options_group_every_part_in_visual_order(self) -> None:
         """Every part is on one of the six tabs, once. ENHANCED_GROUPS is the order as a person
         sees it, written out here by hand: the page reports the name each tab draws on the strip

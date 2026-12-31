@@ -1626,6 +1626,18 @@ static void player_ui_fill_texpack_zip(PlayerUiNk *player, const PlayerApp *app,
     model->texpack_zip_sentence = sentence;
 }
 
+/* Until a game tries HDR, use the launcher's display. SDL does not report HDR on Android. */
+static bool player_ui_hdr_available(const PlayerApp *app, SDL_Window *window) {
+    int result = app->display_option[NK_DISPLAY_OPTION_HDR];
+    if (result) return result > 0;
+    if (player_ui_nk_host() == NK_HOST_ANDROID) {
+        const char *hdr = getenv("NK_ANDROID_HDR10");
+        return hdr && strcmp(hdr, "1") == 0;
+    }
+    return window && SDL_GetBooleanProperty(SDL_GetWindowProperties(window),
+                                            SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
+}
+
 /* Settings > Enhanced (#2055): the library's page, or one title's
    (player_app_open_title_enhanced). The explicit layout table gives every part its visual group. */
 static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
@@ -1852,6 +1864,9 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
         if (!model->enhanced_on) {
             row->disabled = true;
             row->disabled_reason = NK_UI_STR(ADAPTER_PART_AUTHENTIC_DISABLES);
+        } else if (p == PLAYER_PART_HDR && !player_ui_hdr_available(app, player->window)) {
+            row->disabled = true;
+            row->disabled_reason = NK_UI_STR(ADAPTER_HDR_UNAVAILABLE);
         } else if (title >= 0 && row->tag != NULL &&
                    (chosen != PLAYER_PLAY_ACE || !player_app_title_has_ace(app, title))) {
             /* A saved Ace whose package has gone is no Ace: its Ace-only rows stay dimmed. */

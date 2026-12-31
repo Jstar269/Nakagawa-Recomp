@@ -2069,8 +2069,9 @@ new library. It shows the game's normal picture on an HDR display with white at 
 **400 nits**. Nothing in the picture is brighter than that, and the pause menu and the in-game UI have the same white.
 `SR_HDR` takes any whole number from 80 to 500, or `off`, the default, and acts only in an Enhanced or Ace run.
 
-It needs HDR turned on for the display in the system's settings and a graphics driver that offers HDR10. Without them
-the window is SDR as before, and the log and the setting's row say so.
+Turn on HDR in the system settings. If the display does not report HDR, the row stays visible but grey.
+You can read the saved choice for the library or a game, but you cannot change it. If the driver cannot
+present HDR10, the game uses SDR and logs why.
 
 With it on, your graphics driver's own HDR effects, such as NVIDIA RTX HDR, are unnecessary: turn them off for the game.
 Such an effect guesses how bright an SDR picture should be, and on top of this one it would change the colours twice.

@@ -3685,7 +3685,8 @@ from 80 to 500, which acts only in a run whose `SR_ACE` line is on, so an Authen
   `VK_EXT_swapchain_colorspace` (`sdl3vk_pick_hdr10_pair`), and on Windows HDR must be on for the display the window is
   on (`hdr_system_on`). Every new swapchain is judged again. Otherwise, and when the pass or the swapchain cannot be made, the window is SDR as without
   the part, one log line says why, and `BOOT_EVENT phase=display_option option=hdr state=unavailable` makes the part's
-  row say that it has no effect, until a later session reports `state=on`.
+  row grey and read-only until a later session reports `state=on`. Before a report, the launcher needs
+  HDR on its SDL window or HDR10 in Android's display capabilities to enable the row.
 - **What it never changes.** Guest memory, captures and recordings: they are read before the pass, and stay SDR.
 - **Limits.** scRGB swapchains are not used. A system HDR switch flipped while a game runs, or a window moved to another
   display, acts at the next swapchain, such as a window resize. On Windows, SDL knows another display's HDR as it was
@@ -3693,8 +3694,9 @@ from 80 to 500, which acts only in a run whose `SR_ACE` line is on, so an Authen
   SDL reports a switch made after the move only when it changes the HDR values the window last had, so HDR turned off
   on a display that took the window from an SDR one can be missed, and the next swapchain is then still HDR10. SDL
   also calls HDR off when the display's peak is not above the system's SDR white level, so a dim HDR display with the
-  SDR brightness slider high stays SDR. The pass runs once per present at the window's size, and its GPU cost has not been measured.
-  No HDR display has been tried: the evidence is the encoded texels, read back on a software Vulkan device.
+  SDR brightness slider high stays SDR. The pass runs once per present at the window's size. On Vulkan 1.1
+  it writes through an R32_UINT view of a matching 10-bit image when supported. Otherwise it copies from
+  R32_UINT. The cost on Adreno 722 needs another measurement ([#6297](https://github.com/Jstar269/Nakagawa-Recomp/issues/6297)).
 - **Tests.** `gpu-capture-selftest` checks the choice over fake surface lists, and presents a game frame, the UI pass
   and both pause overlays through the production path with a stand-in HDR10 swapchain. It compares the encoded texels
   with codes computed apart from the shader from the published formulas, and takes each way back to SDR.

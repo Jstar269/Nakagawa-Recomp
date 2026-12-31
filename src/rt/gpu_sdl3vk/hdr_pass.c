@@ -11,9 +11,14 @@ static const uint32_t k_hdr10_spv[] =
 #include "hdr10_comp.inc"
 ;
 
-/* The encoded texels' 32 bits: a storage format every device has, copied as they are to a swapchain
- * image of the same texel size. */
-#define ENCODED_FORMAT VK_FORMAT_R32_UINT
+/* The shader always writes packed words. Only the backing format of the copy changes. */
+#define ENCODED_USAGE (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+#define ENCODED_FLAGS (VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT)
+
+#ifdef SR_VIDEOREC_SELFTEST
+VkFormat hdr_test_backing;
+int hdr_test_limit;
+#endif
 
 typedef struct {
     VkImage image;
@@ -30,6 +35,7 @@ struct HdrPass {
     VkPhysicalDevice pdev;
     VkDevice dev;
     uint32_t w, h;
+    VkFormat encoded_format;
     Img picture, encoded;
     VkDescriptorSetLayout dsl;
     VkDescriptorPool pool;
@@ -38,8 +44,9 @@ struct HdrPass {
     VkPipeline pipe;
 };
 
-static int img_make(HdrPass *p, Img *im, VkFormat format, VkImageUsageFlags usage) {
+static int img_make(HdrPass *p, Img *im, VkFormat format, VkFormat view_format, VkImageUsageFlags usage) {
     VkImageCreateInfo ii = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+    if (format != view_format) ii.flags = ENCODED_FLAGS;
     ii.imageType = VK_IMAGE_TYPE_2D;
     ii.format = format;
     ii.extent.width = p->w;
@@ -53,6 +60,9 @@ static int img_make(HdrPass *p, Img *im, VkFormat format, VkImageUsageFlags usag
     /* A handle is stored only once its create succeeded: img_free destroys whatever is stored. */
     VkImage image = VK_NULL_HANDLE;
     if (vkCreateImage(p->dev, &ii, NULL, &image) != VK_SUCCESS) return 0;
+#ifdef SR_VIDEOREC_SELFTEST
+    if (im == &p->encoded) hdr_test_backing = ii.format;
+#endif
     im->image = image;
     VkMemoryRequirements mr;
     vkGetImageMemoryRequirements(p->dev, image, &mr);
@@ -73,7 +83,7 @@ static int img_make(HdrPass *p, Img *im, VkFormat format, VkImageUsageFlags usag
     VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
     vi.image = image;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    vi.format = format;
+    vi.format = view_format;
     vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     vi.subresourceRange.levelCount = 1;
     vi.subresourceRange.layerCount = 1;
@@ -186,18 +196,38 @@ void hdr_destroy(HdrPass *p) {
     free(p);
 }
 
-int hdr_resize(HdrPass *p, uint32_t w, uint32_t h) {
-    if (p->picture.view && p->encoded.view && p->w == w && p->h == h) return 1;
+/* Vulkan 1.1, Format Compatibility Classes and VkImageCreateFlagBits. Both HDR10 formats
+ * and R32_UINT are in the 32-bit class. Extended usage lets the view supply storage support.
+ * A matching copy avoids asking the driver to copy between formats every frame (#6297). */
+static VkFormat encoded_format(HdrPass *p, VkFormat format, uint32_t w, uint32_t h) {
+    VkImageFormatProperties props;
+    if (format == VK_FORMAT_R32_UINT) return format;
+    VkResult r = vkGetPhysicalDeviceImageFormatProperties(p->pdev, format, VK_IMAGE_TYPE_2D,
+        VK_IMAGE_TILING_OPTIMAL, ENCODED_USAGE, ENCODED_FLAGS, &props);
+#ifdef SR_VIDEOREC_SELFTEST
+    if (hdr_test_limit == HDR_TEST_UNSUPPORTED) r = VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (hdr_test_limit == HDR_TEST_WIDTH) props.maxExtent.width = w - 1;
+    if (hdr_test_limit == HDR_TEST_HEIGHT) props.maxExtent.height = h - 1;
+#endif
+    if (r != VK_SUCCESS || w > props.maxExtent.width || h > props.maxExtent.height)
+        return VK_FORMAT_R32_UINT;
+    return format;
+}
+
+int hdr_resize(HdrPass *p, uint32_t w, uint32_t h, VkFormat format) {
+    format = encoded_format(p, format, w, h);
+    if (p->picture.view && p->encoded.view && p->w == w && p->h == h &&
+        p->encoded_format == format) return 1;
     img_free(p, &p->picture);
     img_free(p, &p->encoded);
     p->w = w;
     p->h = h;
+    p->encoded_format = format;
     /* The picture takes every use a swapchain image has (SDL3VK_SWAP_IMAGE_USAGE), and the read. */
-    if (!img_make(p, &p->picture, HDR_PICTURE_FORMAT,
+    if (!img_make(p, &p->picture, HDR_PICTURE_FORMAT, HDR_PICTURE_FORMAT,
                   VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                       VK_IMAGE_USAGE_STORAGE_BIT) ||
-        !img_make(p, &p->encoded, ENCODED_FORMAT,
-                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+        !img_make(p, &p->encoded, format, VK_FORMAT_R32_UINT, ENCODED_USAGE)) {
         img_free(p, &p->picture);
         img_free(p, &p->encoded);
         return 0;
@@ -222,9 +252,8 @@ int hdr_resize(HdrPass *p, uint32_t w, uint32_t h) {
 VkImage hdr_picture(const HdrPass *p) { return p ? p->picture.image : VK_NULL_HANDLE; }
 VkImage hdr_encoded(const HdrPass *p) { return p ? p->encoded.image : VK_NULL_HANDLE; }
 
-static void img_barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to,
-                        VkPipelineStageFlags src_stage, VkAccessFlags src_access,
-                        VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
+static VkImageMemoryBarrier img_barrier(VkImage image, VkImageLayout from, VkImageLayout to,
+                                        VkAccessFlags src_access, VkAccessFlags dst_access) {
     VkImageMemoryBarrier b = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
     b.srcAccessMask = src_access;
     b.dstAccessMask = dst_access;
@@ -235,32 +264,35 @@ static void img_barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, 
     b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     b.subresourceRange.levelCount = 1;
     b.subresourceRange.layerCount = 1;
-    vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 0, NULL, 0, NULL, 1, &b);
+    return b;
 }
 
 void hdr_begin(HdrPass *p, VkCommandBuffer cmd) {
     /* After the previous frame's encode, which only read the picture. */
-    img_barrier(cmd, p->picture.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    const VkImageMemoryBarrier b = img_barrier(p->picture.image, VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, NULL, 0, NULL, 1, &b);
 }
 
 void hdr_encode(HdrPass *p, VkCommandBuffer cmd, VkImage dst, float nits, int red_high) {
-    img_barrier(cmd, p->picture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-    /* After the previous frame's copy, which only read it. */
-    img_barrier(cmd, p->encoded.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+    /* Wait for this picture's writes and the previous frame's copy together. */
+    const VkImageMemoryBarrier before[] = {
+        img_barrier(p->picture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT),
+        img_barrier(p->encoded.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                    0, VK_ACCESS_SHADER_WRITE_BIT) };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 0, NULL, 0, NULL, 2, before);
     const Push push = { nits, red_high ? 1u : 0u };
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1, &p->set, 0, NULL);
     vkCmdPushConstants(cmd, p->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t)sizeof push, &push);
     vkCmdDispatch(cmd, (p->w + 7u) / 8u, (p->h + 7u) / 8u, 1);
-    img_barrier(cmd, p->encoded.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    const VkImageMemoryBarrier after = img_barrier(p->encoded.image, VK_IMAGE_LAYOUT_GENERAL,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, NULL, 0, NULL, 1, &after);
     VkImageCopy copy;
     memset(&copy, 0, sizeof copy);
     copy.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;

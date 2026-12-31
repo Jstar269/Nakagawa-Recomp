@@ -28,9 +28,9 @@ HdrPass *hdr_create(VkPhysicalDevice physical_device, VkDevice device, uint32_t 
 /* Frees everything. No submission may still use the pass. NULL is fine. */
 void hdr_destroy(HdrPass *p);
 
-/* Makes the images for a w x h window; nothing to do at the size they have. No submission may still
- * use the pass. 0 when they cannot be made: the pass then holds none. */
-int hdr_resize(HdrPass *p, uint32_t w, uint32_t h);
+/* Reuse the images at the same size and format. Pass the HDR10 format, or R32_UINT on Vulkan 1.0.
+ * No submission may still use the pass. On failure returns 0 and holds no images. */
+int hdr_resize(HdrPass *p, uint32_t w, uint32_t h, VkFormat format);
 VkImage hdr_picture(const HdrPass *p);
 
 /* Starts a frame: the picture, its old content dropped, in TRANSFER_DST_OPTIMAL. The frames in
@@ -40,7 +40,12 @@ void hdr_begin(HdrPass *p, VkCommandBuffer cmd);
  * pass that hands it back to them) with white at `nits`, and copies the result to `dst`, a w x h
  * image of format A2B10G10R10 or, with red_high, A2R10G10B10, in TRANSFER_DST_OPTIMAL. */
 void hdr_encode(HdrPass *p, VkCommandBuffer cmd, VkImage dst, float nits, int red_high);
-/* What the last encode copied, left in TRANSFER_SRC_OPTIMAL (R32_UINT): the selftest reads it back. */
+/* What the last encode copied, left in TRANSFER_SRC_OPTIMAL for the selftest. */
 VkImage hdr_encoded(const HdrPass *p);
+#ifdef SR_VIDEOREC_SELFTEST
+extern VkFormat hdr_test_backing;
+enum { HDR_TEST_UNSUPPORTED = 1, HDR_TEST_WIDTH, HDR_TEST_HEIGHT, HDR_TEST_VK10 };
+extern int hdr_test_limit;
+#endif
 
 #endif /* SR_HDR_PASS_H */
