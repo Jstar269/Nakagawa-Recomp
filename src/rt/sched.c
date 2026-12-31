@@ -6,19 +6,17 @@
 // See NOTICE.md for upstream lineage and modification provenance.
 
 /* *
- * PSP threads are priority-scheduled and a busy-waiting thread is preempted by its timeslice
- * so a sibling can run. The recompiled code is straight C, so to suspend a thread mid-call-
+ * PSP threads run by priority. The recompiled code is straight C, so to suspend a thread mid-call-
  * stack we run each guest thread on its own coroutine (sr_coro: Win32 fibers on Windows,
  * ucontext on POSIX) and switch between them. All threads
  * share one CpuState; on a switch its contents are saved into the outgoing thread's control
  * block and the incoming thread's are loaded, so the single register file follows whichever
  * thread is running. SR_YIELD (emitted by codegen at function entry and loop back-edges) burns
- * the timeslice and switches when it reaches zero, giving preemption without a real timer.
+ * the timeslice and checks for events when it reaches zero.
  *
  * The highest-priority ready thread runs; ready threads of one priority run in the order they
- * became ready (pick_next), and one whose slice ends goes behind the others;
- * sceKernelDelayThread blocks until enough yields have elapsed. It is enough to interleave the
- * boot threads the way the game's startup expects, not a cycle-accurate kernel.
+ * became ready (pick_next). A stronger thread can interrupt the runner, which resumes first
+ * among its equals.
  */
 
 /* Without a thread adapter the host clock and sleep are POSIX clock_gettime and
@@ -170,7 +168,7 @@ atomic_int_least32_t sr_preempt_due = 0;
  * sees more time pass, and one that does the same work sees the same time, whatever the host
  * did. It decides guest results, so a picture-gate reference records it. */
 #define SCHED_DET_SLICE_US_DEFAULT 100u
-#define TIMESLICE 1000           /* yields per thread run before preemption (smaller = more frequent vblank delivery, fixes UMD-init spin) */
+#define TIMESLICE 1000           /* yield points between scheduler checks, including VBLANK during UMD init */
 #define MAXTHREADS 128
 
 enum { TH_DORMANT = 0, TH_READY, TH_RUNNING, TH_WAIT_DELAY, TH_WAIT_OBJ };
@@ -3028,13 +3026,23 @@ static void pace_wait_ns(uint64_t ns) {
     }
 }
 
+static int sched_delaylog_on(void);
+
 /* Sleep (host) until the virtual clock reaches target_us. Real-time mode only. */
 static void sleep_until_us(uint64_t target_us) {
     sr_rt_phase = SR_RT_PHASE_HOST_WAIT;
     for (;;) {
         uint64_t now = host_us();
         if (now >= target_us) break;
-        pace_wait_ns(pace_to_host_ns((target_us - now) * 1000u));
+        const uint64_t ns = pace_to_host_ns((target_us - now) * 1000u);
+        const int log = sched_delaylog_on();
+        const uint64_t start = log ? host_now_ns() : 0u;
+        pace_wait_ns(ns);
+        if (log) {
+            const uint64_t elapsed = host_now_ns() - start;
+            fprintf(stderr, "HOST_WAIT requested_ns=%llu elapsed_ns=%llu\n",
+                    (unsigned long long)ns, (unsigned long long)elapsed);
+        }
     }
     sr_rt_phase = SR_RT_PHASE_SCHED;
     vtime_refresh();
@@ -5730,8 +5738,9 @@ void sr_yield(CpuState *s) {
      * closed. */
     if (!s_dispatch_enabled && !stopping) { sched_preempt_timer_arm(); return; }
     memcpy(&t->saved, s, sizeof(CpuState));
-    /* The slice is over: behind the ready threads of this priority. */
-    if (t->state == TH_RUNNING) sched_ready_at_back(t);
+    /* A scheduler check leaves the runner first among equals, as in sched_preempt.
+     * sched_ready_at_front also honours a deferred rotation. */
+    if (t->state == TH_RUNNING) sched_ready_at_front(t);
     s_pause_switch_from_yield = 1;
     t->yield_switched = 1;
     switch_to_scheduler();

@@ -2953,6 +2953,7 @@ uint32_t h_WaitThreadEnd_impl(CpuState *s, int is_cb) {
     }
 
     uint64_t deadline = 0u;
+    uint32_t usec = 0u;
     if (toptr) {
         if (!sr_guest_span_writable(toptr, 4u)) {
             fprintf(stderr, "HLE: sceKernelWaitThreadEnd%s timeout at 0x%08x needs four writable bytes "
@@ -2960,12 +2961,15 @@ uint32_t h_WaitThreadEnd_impl(CpuState *s, int is_cb) {
             return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
         }
         sched_vtime_refresh();
-        deadline = sched_vtime_deadline_after(MEM_R32(toptr));
+        usec = MEM_R32(toptr);
+        deadline = sched_vtime_deadline_after(usec);
     }
     /* Register before callbacks: even an initial callback can nest a join and
      * allow this target to exit/delete before this invocation first blocks. */
     SrWaitHandle invocation = sched_wait_begin_join(uid, deadline, is_cb);
     if (!invocation) return 0x80020190u;
+    /* The record counts time left on the original limit. Only the plain wait was measured. */
+    if (!is_cb && toptr) deadline = sched_vtime_deadline_after(wait_timing_join_us(usec));
     return thread_end_wait(s, invocation, deadline, is_cb, 0);
 }
 uint32_t hle_thread_end_wait_restored(CpuState *s, int is_cb) {

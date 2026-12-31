@@ -89,7 +89,7 @@
     X("SR_DEBUG", "list", "unset (legacy per-subsystem variables decide)", "debug.h,hle.c", "Bitmask (strtoul, base 0) selecting debug log categories; 0x08 also enables GE display-list dumping.") \
     X("SR_DEBUG_COMMANDS", "path", "unset (no commands are read)", "hle_route.c", "File of read-only debug commands, run as lines are added; results go to logs/debug_commands.txt.") \
     X("SR_DEBUG_THREAD_LOG", "flag-presence", "off", "hle_kernel_interrupt.c", "Diagnostic switch read in hle_kernel_interrupt.c for thread and interrupt logging.") \
-    X("SR_DELAYLOG", "flag-presence", "off", "sched.c", "Logs scheduler thread-delay events; read once per process.") \
+    X("SR_DELAYLOG", "flag-presence", "off", "sched.c,hle_kernel_thread.c", "Logs guest delay requests, scheduler delays and paced idle waits.") \
     X("SR_DETERMINISTIC_CLOCK", "string", "empty (off)", "sched.c", "1 makes guest time follow the guest work, not the host clock; empty or 0 keeps the paced or turbo clock. 1 with SR_NOVBPACE=0 is rejected.") \
     X("SR_DETERMINISTIC_SLICE_US", "number", "100", "sched.c", "Guest microseconds the deterministic clock charges per scheduler boundary; a value outside 1..100000 or not a number is rejected.") \
     X("SR_DEVELOPER_MODE", "flag-nonzero", "off", "gpu_sdl3vk/sdl3vk.c", "Marks a hand-started run as a developer run in the SDL3 Vulkan presenter.") \
@@ -346,7 +346,7 @@
     X("SR_VRAMDUMP_DIR", "path", "unset (VRAM dump refused)", "hle_display.c", "Existing output directory required when SR_VRAMDUMP selects VRAM dumps.") \
     X("SR_VSYNC", "number", "1 (vsync on)", "gpu_sdl3vk/sdl3vk.c", "Set to 0 to request presenting without vsync; unset or non-zero keeps vsync.") \
     X("SR_VULKAN_VALIDATION", "flag-nonzero", "off", "gpu_sdl3vk/sdl3vk.c", "Enables Vulkan validation layers when the value parses as a nonzero integer.") \
-    X("SR_WAIT_TIMING", "string", "off (enabled only when exactly \"1\")", "hle_kernel_thread.c", "Use fitted DelayThread and timed WaitSema deadlines in any mode.") \
+    X("SR_WAIT_TIMING", "string", "off (enabled only when exactly \"1\")", "hle_kernel_thread.c", "Fit the four delays and plain semaphore, event flag, mailbox and thread end timeouts to PSP measurements.") \
     X("SR_WAKELOG", "flag-presence", "off", "debug.h,hle.c,sched.c", "When set, logs thread wakeups to stderr and enables the misc debug category.") \
     X("SR_WATCH", "string", "unset (no watch)", "flight_recorder.c", "Memory watch region given as ADDR:LEN.") \
     X("SR_WATCHDOG_EXIT", "number", "0 (disabled)", "hle_display.c", "Aborts after this many vblanks with no new frame when above zero.") \

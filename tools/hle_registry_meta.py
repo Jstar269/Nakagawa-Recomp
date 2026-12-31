@@ -5390,7 +5390,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_can_not_wait_semantics",
             "tests/native/hle_thread_selftest.c:test_issue339_sysclock_delay_dispatch",
         ],
-        "limitation": "waits the full 64-bit microsecond value; the context refusal is recorded, the NULL pointer's 0x800200D3 and the delay's length are source-tested, not measured",
+        "limitation": "uses the 64-bit delay or the opt-in PSP-WAIT-KINDS-001 fit. The context refusal is recorded and the NULL pointer's 0x800200D3 is source-tested",
     },
     "h_DelaySysClockThreadCB": {
         "status": "partial",
@@ -5400,7 +5400,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_can_not_wait_semantics",
             "tests/native/hle_thread_selftest.c:test_issue339_callback_wait_dispatch",
         ],
-        "limitation": "runs a pending callback, then waits the full duration; the context refusal is recorded, the callback order and the delay's length are source-tested, not measured",
+        "limitation": "runs pending callbacks within the requested delay or the opt-in PSP-WAIT-KINDS-001 fit. The context refusal is recorded and callback order is source-tested",
     },
     "h_KernelPrintf": {
         "status": "partial",
@@ -5636,7 +5636,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_delay_zero_probe_semantics",
             "tests/native/hle_thread_selftest.c:test_delay_threadcb_zero_bounds_a_self_renotifying_callback",
         ],
-        "limitation": "a zero delay returning 0 without yielding and dispatching the pending callback exactly once is measured; nonzero delays and the callback pump while blocked are not measured (#325)",
+        "limitation": "a zero delay returning 0 without yielding and dispatching the pending callback exactly once is measured. Nonzero delays have an opt-in PSP-WAIT-KINDS-001 fit and callbacks while blocked remain unmeasured (#325)",
     },
     "h_ExitGame": {
         "status": "partial",
@@ -5655,7 +5655,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_wait_thread_end_already_ended",
             "tests/native/hle_thread_selftest.c:test_wait_thread_end_blocking_and_resume",
         ],
-        "limitation": "the cells join a worker that exits at once (return, ExitThread or ExitDeleteThread with four status values) with a NULL timeout; a join that blocks on a running thread, timeouts, multiple joiners and the remaining-time write are source-selftested only",
+        "limitation": "the exit cells join a worker that exits at once with a NULL timeout. Timed joins have an opt-in PSP-WAIT-KINDS-001 fit. Multiple joiners and the remaining-time write are source-selftested only",
     },
     "h_WaitThreadEndCB": {
         "status": "partial",

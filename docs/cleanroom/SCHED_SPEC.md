@@ -206,10 +206,9 @@ becomes non-runnable loses the CPU at the next boundary [C5], [C7]. An
 expired timed wait promotes its thread into strict-priority contention
 rather than granting the CPU directly [C5]. Retail firmware's allocator
 mutations assume interrupt suspension also suppresses preemption on the
-single CPU [C1]. The timeslice quantum itself is a project decision
-(internal pacing, not PSP truth); what is normative is fairness (no ready
-thread starves while a lower-or-equal peer spins) and the inert-when-off
-rule from §1 [C1], [C5].
+single CPU [C1]. The timeslice sets how often the scheduler checks for events.
+It never rotates equals. A spinning thread can keep an equal waiting until
+it blocks, ends, changes priority or rotates the queue [C1], [C5].
 
 ### 3.3 UIDs
 
