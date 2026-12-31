@@ -127,7 +127,9 @@ or infer compatibility from DISC_ID alone. See [issue #315](https://github.com/J
 
 The optional `runtime_bindings` block can supply a fallback entry, worker and launcher
 thread entries and an expected data file count. `required_runtime_bindings` names the
-families a profile needs. Validation rejects a missing required family. See
+families a profile needs. Validation rejects a missing required family. These bindings are compatibility
+configuration for one title and say nothing about a PSP in general. Retire each one when the generic behavior is
+right. See
 [`TITLE_CODEGEN_PLAN.md`](TITLE_CODEGEN_PLAN.md)
 for the fields and [`PORTING.md`](PORTING.md) for the remaining title coupling.
 

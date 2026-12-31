@@ -28,7 +28,7 @@ licensing and provenance.
 - Preserve SPDX identifiers, attribution, notices, and exact upstream hashes. Record any new
   third-party source or material AI-assisted translation in the pull request.
 - Provenance notes an AI helped write are engineering evidence, not legal conclusions.
-- No tool discloses a vulnerability: `AGENTS.md` section 3 is the rule, and
+- No tool discloses a vulnerability before the maintainer has reviewed the text and authorized it: `AGENTS.md` section 3 is the rule, and
   [SECURITY.md](../SECURITY.md#report-a-vulnerability) says how to report one privately.
 - Releases, merges and security settings follow `AGENTS.md` sections 3 and 10.
 
@@ -138,10 +138,10 @@ sits behind a line there that says when to read it. A subagent may start without
 Explore and Plan agents do, and so does a Copilot command-line subagent unless its definition sets
 `include-custom-instructions: true`. Put the rules a subagent needs in its prompt.
 
-Some tools cut a long file. Antigravity cuts a rules file after 24,000 bytes
+Some tools cut a long file. Antigravity cuts a rules file after 24,000 bytes, counted after its includes are expanded
 ([its rules page](https://antigravity.google/docs/rules)) and gives all always-on rule files together, a user's own
 global file included, a 20,000-token budget. Codex reads instruction files from the repository
-root down to the working folder until they reach 32 KiB, cutting the file that crosses the line
+root down to the working folder until they reach 32 KiB (its default, which a user can change), cutting the file that crosses the line
 ([its guide](https://learn.chatgpt.com/docs/agent-configuration/agents-md)). `AGENTS.md` therefore stays under 24,000 bytes,
 and `tools/test_dco_policy.py` checks it. When the file is full, move a rule that only one kind of change needs to the
 document that change already reads, and leave the line that says when to read it. Never delete a rule to make room.

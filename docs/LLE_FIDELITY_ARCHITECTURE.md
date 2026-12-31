@@ -14,7 +14,7 @@ Every component of the guest title—including executables, dynamic PRX librarie
 
 > **Note (CPU exception semantics):** EPC, Cause (BD and ExcCode) and BadVAddr are now hardware-measured for a user-mode `break`, a `break` in a branch delay slot, and a user-mode load from a kernel address (runs PSP-A1-01..PSP-A3-01; see [HARDWARE_ORACLE.md](HARDWARE_ORACLE.md)). Exception vector base, BEV/ERL behaviour, syscall and coprocessor-unusable exceptions, and handler entry/return remain unmeasured.
 >
-> **Note (data-access address errors):** With `--lle-cpu`, both the interpreter and generated C check guest accesses through `sr_cpu_data_access_fault()`. A user-mode access at or above `0x80000000` faults before address masking. With the gate off, `SR_PHYS()` still masks addresses with `0x1FFFFFFF`. [Hardware probes](HARDWARE_ORACLE.md) measured the kernel-address load (PSP-A3-01), misaligned word and halfword accesses including a delay slot (PSP-A3-02..05), and VFPU alignment cases (PSP-A3-08..11).
+> **Note (data-access address errors):** With `--lle-cpu`, both the interpreter and generated C check loads and stores through `sr_cpu_data_access_fault()`, for alignment and for a user-mode access at or above `0x80000000`, before address masking. The left and right word forms (`lwl`, `lwr`, `swl`, `swr`) and the VFPU merge forms (`lvl.q`, `lvr.q`, `svl.q`, `svr.q`) are not checked. With the gate off, `SR_PHYS()` still masks addresses with `0x1FFFFFFF`. [Hardware probes](HARDWARE_ORACLE.md) measured the kernel-address load (PSP-A3-01), misaligned word and halfword accesses including a delay slot (PSP-A3-02..05), and VFPU alignment cases (PSP-A3-08..11).
 
 ### 1.2 The Role of HLE
 

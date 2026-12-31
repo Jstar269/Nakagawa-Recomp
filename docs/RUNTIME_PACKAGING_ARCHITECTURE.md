@@ -100,7 +100,7 @@ first and each OS is a thin wrapper around them):
 | **Windows x86-64** | Portable ZIP, and beside it an optional per-user `Setup.exe` with the same files ([#2208](https://github.com/Jstar269/nakagawa-recomp/issues/2208), [`SETUP.md`](SETUP.md#windows-installer-setupexe)). No MSI or MSIX | [Install image](#the-install-image-read-only), including `bin/nakagawa_player.exe` and its DLLs |
 | **Linux / Steam Deck** | Tarball plus a per-user `.desktop` entry, written by the same stager (`tools/stage_install.py`). No AppImage. No Flatpak: its sandbox conflicts with the host compiler the player needs | `bin/nakagawa_player`, `bin/libSDL3.so.0`, `bin/libSDL3_ttf.so.0` |
 | **macOS ARM64** | Not supported; an App Bundle (`Nakagawa.app`) is the intended form | `Nakagawa.app/Contents/MacOS/nakagawa_player`, helper executables in `MacOS/` |
-| **Android** | [Experimental on ARM64](ANDROID_DEVELOPMENT.md#play-on-an-android-handheld-experimental). Build the game on a PC with **Build for Android** or `nk_cli.py build-package --target android`, then import the `.nkandroid` file on the device | `nakagawa-recomp-<version>-android-arm64.apk` |
+| **Android** | [Experimental on ARM64](ANDROID_DEVELOPMENT.md#play-on-an-android-handheld-experimental). Build the game on a PC with **Build for Android** or `python tools/nk_cli.py build-package <DISC_ID> --target android --android-apk <the installed .apk>`, then import the `.nkandroid` file on the device | `nakagawa-recomp-<version>-android-arm64.apk` |
 
 Roadmap items decided with the table:
 

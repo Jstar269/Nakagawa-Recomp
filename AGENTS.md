@@ -5,8 +5,8 @@ The policy for AI agents and human contributors in this repository. Scoped instr
 a rule here. There is no nested `AGENTS.md` ([how tools read it](docs/AI_USAGE.md#how-each-tool-reads-these-rules)).
 Personal instruction files and tool settings stay untracked. The maintainer's rules for their own agents and
 workspace stay outside the repository; they only add to this file and never relax it. A section this file says to
-read before a kind of change is part of this policy and binds that change. If one disagrees with this file, this
-file wins; fix it.
+read before a kind of change is part of this policy and binds that change. If one disagrees with this file, follow
+this file and correct the section.
 
 **Who is who.** The *maintainer* owns the repository and decides. A *contributor* is anyone else who sends a change. *A
 contributor's agent* is an AI agent working for one, and *the person* is that contributor. *The maintainer's agents*
@@ -50,16 +50,14 @@ cited section has the rest of the rule.
 - **No game data, user keys or credentials** (Section 5). Never commit or publish retail executables or ISOs, extracted
   assets, decrypted modules, saves, or C generated from a retail game (all of `build/`). The same holds for
   console-bound values, console-unique or user keys, tokens, passwords and other credentials, and game-byte Ghidra
-  databases. Public source carries only the reviewed key tables Section 5 names. Game data is any byte copied from a
-  game, in any encoding; game titles and disc IDs are not game data. Another fact about one game (a file digest, an
-  address, an offset, a symbol name) is public only in a form its contract admits: a
-  [title manifest](assets/titles/README.md) carries addresses (load addresses, executable spans, runtime bindings)
-  and no digest, and a [published enhancement package](docs/ENHANCEMENT_CONTRACT.md#51-published-site-data) carries an
-  executable digest, project-authored names with their addresses, and keyed digests of the bytes it checks.
+  databases. Public source carries only the reviewed key tables Section 5 names. Game titles and disc IDs are not
+  game data. A public [title manifest](assets/titles/README.md) or
+  [enhancement package](docs/ENHANCEMENT_CONTRACT.md#51-published-site-data) holds only the facts its contract
+  permits, never executable bytes, copied tables or assets.
 - **No private captures in public** (Section 5). Never commit or publish private traces, captures, frame, memory or
   audio dumps, private logs, or anything showing a user name or local path.
-- Everything the two limits above name stays in a private workspace, where an authorized task's own agent may collect
-  and examine it. Sending it anywhere else, an AI service included, is disclosure (Section 3). Presentation
+- Prohibited game material and private captures stay in a private workspace, where an authorized task's own agent may
+  collect and examine them. Sending them anywhere else, an AI service included, is disclosure (Section 3). Presentation
   media are the one exception (Section 5).
 - **No firmware in the project** (Section 5). The project never ships, commits, packages, uploads or sends anywhere PSP
   firmware or anything decrypted or generated from it, and neither the player nor any tool downloads firmware.
@@ -71,11 +69,13 @@ cited section has the rest of the rule.
 - **No hand edits to generated code**: never edit a generated file under `build/` (`<game>_recomp*.c` and the rest) or
   the generated content of a committed output that `python tools/regen_all.py --list` names. Change the generator,
   analysis or runtime and regenerate.
-- **No network use** in the player or runtime outside a documented opt-in feature, and none in tests (Section 5).
+- **No network use** in the player or runtime outside a documented opt-in feature, and no external service in tests
+  (Section 5).
 - **No lost player data.** No change deletes, overwrites or resets a player's saves, settings or library except by the
   player's own explicit action. A run that can write them uses a disposable data folder or a copy
-  (`tools/isolated_run.py`), never a person's real profile, and an agent uninstalls the app or clears its data only on
-  an installation it created for the task ([why](docs/ANDROID_DEVELOPMENT.md#test-on-a-device)).
+  ([how](docs/TITLE_TESTING.md#isolation)), never a person's real profile, and an agent uninstalls
+  the app or clears its data only on an installation it created for the task
+  ([why](docs/ANDROID_DEVELOPMENT.md#test-on-a-device)).
 - **No invented identity or origin** (Section 3): no agent-written `Signed-off-by:`, false authorship or hidden origin.
 - **No tags, releases, repository settings or rewritten history** (Section 3): never by a contributor's agent, and by
   one of the maintainer's agents only on the maintainer's explicit approval in the current turn.
@@ -124,7 +124,7 @@ explicit approval (Section 2) in the current turn, even under an autonomous inte
 - disclosing private inputs, routes, saves, captures, traces, keys, paths, or derived bytes, except the presentation
   media Section 5 allows;
 - disclosing a vulnerability in public: a published advisory, or its details in an issue, pull request or commit
-  ([reported privately](SECURITY.md#report-a-vulnerability));
+  ([report it privately](SECURITY.md#report-a-vulnerability)). The maintainer first reviews the proposed text;
 - creating, moving, pushing or deleting Git tags; creating, editing, deleting, publishing or unpublishing GitHub
   Releases; uploading release assets; or changing a published version.
 
@@ -159,12 +159,12 @@ swaps, cables) are the person's, never simulated or assumed. The device writes a
 
 ### New files: what to put in the pull request
 
-Only the maintainer's admission adds or removes a public path; you cannot add a provenance entry. For each new file, say
+Only the maintainer's admission adds or removes a public path, unless a trusted class rule covers it
+([tests](CONTRIBUTING.md#new-test-files), [pages](CONTRIBUTING.md#new-documentation-pages),
+[issue forms, titles and Ace packages](CONTRIBUTING.md#new-forms-titles-and-ace-packages)). For each new file, say
 that you wrote it (with which AI tool, if any), or give its source project, exact upstream revision and
 GPL-3.0-or-later compatible licence. **Trusted provenance attestation** and **Hygiene and security** stay red until
-admission, which is expected. A new test the [test-file class rule](CONTRIBUTING.md#new-test-files) covers needs no
-admission, nor does a new page the [documentation class rule](CONTRIBUTING.md#new-documentation-pages) covers. Before
-adding or removing a path, or changing a byte-identical import, read
+admission, which is expected. Before adding or removing a path, or changing a byte-identical import, read
 [admission](CONTRIBUTING.md#what-admission-means-for-your-pull-request) and
 [byte-identical rows](docs/PUBLICATION_READINESS.md#byte-identical-manifest-rows).
 
@@ -178,7 +178,7 @@ adding or removing a path, or changing a byte-identical import, read
   private. Users may post their own screenshots and short clips, without personal data.
 - **Decryption and firmware**: PPSSPP 2.0's own line, and no further. A user's own game is decrypted locally into the
   private per-title folder and stays there. Firmware the user obtains may be decrypted and run locally too, starting
-  from an explicit user action (**Add firmware**). [Your own firmware](docs/SETUP.md#your-own-firmware) lists what that
+  from an explicit user action. [Your own firmware](docs/SETUP.md#your-own-firmware) lists what that
   covers and is part of this policy.
 - Key literals live only in `src/core/nk_psp_builtin_keys.c`, and public source carries no key PPSSPP 2.0 does not
   carry. Console-bound values (fuse ID, secure-install ID, licence files) and console-unique values, an idStorage leaf
@@ -249,8 +249,8 @@ with default output byte-identical, how HLE code reads its arguments, and when a
 Report each as `PASS`, `FAIL`, `SKIP`, `BLOCKED`, or `NOT_RUN`.
 
 - Before the push, run `contrib-check`, then the focused gate of each changed surface's row in
-  [The full gates](CONTRIBUTING.md#the-full-gates) and the full gates that apply (Linux: `make CC=gcc` for
-  `mingw32-make`).
+  [The full gates](CONTRIBUTING.md#the-full-gates) (Linux: `make CC=gcc` for `mingw32-make`). The other full gates
+  that apply must pass on the published head.
 - A publication or provenance change always runs its row's gates. A workflow or configuration change runs its row's
   gates, the full applicable hosted matrix on its own head included.
 - Before the first push, check [Findings to pre-empt](.github/REVIEW.md#findings-to-pre-empt).

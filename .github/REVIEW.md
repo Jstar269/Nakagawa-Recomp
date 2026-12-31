@@ -9,8 +9,8 @@ runtime, an interpreter floor, and HLE, moving toward low-level emulation.
 - **Private/public boundary:** reject game binaries/assets, firmware, decrypted modules,
   keys, saves, captures, traces, private addresses or paths in any file, test, document,
   log, or CI artifact. The only exceptions are the ones `AGENTS.md` names: the reviewed key tables in
-  `src/core/nk_psp_builtin_keys.c` and curated presentation media (section 5), and the per-game facts a title
-  manifest or a published enhancement package may carry (hard limits).
+  `src/core/nk_psp_builtin_keys.c` and curated presentation media (section 5), and the facts that the contract of a
+  title manifest or an enhancement package permits (hard limits).
 - **ABI and transfer safety:** `src/rt/recomp.h` `CpuState` is load-bearing. A layout
   change must bump `SR_CPUSTATE_ABI_VERSION` and update `tools/mem_debug.py`; MIPS `$ra`
   is `r[31]`, with no separate link register.
@@ -23,8 +23,10 @@ runtime, an interpreter floor, and HLE, moving toward low-level emulation.
   flag a change that returns one silently or
   that turns such an error into a whole-run stop or a host crash, or hides a miss behind success.
 - **Player data and network:** a run that can write saves, settings or the library uses a disposable data folder
-  or a copy (`tools/isolated_run.py`), never a person's profile, and no test opens a network connection
-  (`AGENTS.md` hard limits).
+  or a copy, never a person's profile. A player run needs `--user-data-root` and `SR_MEMSTICK` unset or redirected;
+  `tools/isolated_run.py` covers a direct runtime test only
+  ([how](../docs/TITLE_TESTING.md#isolation)). No test contacts an external service: it uses a
+  fake transport or a loopback server of its own (`AGENTS.md` hard limits).
 - **Generic implementation:** flag a break of the generic-core rule (`AGENTS.md` section 6): a title-specific
   branch, title-keyed override or private guest address in `src/rt/` or generic `tools/` code. A game's name or
   disc ID in a comment, test or document is fine.
@@ -59,12 +61,11 @@ runtime, an interpreter floor, and HLE, moving toward low-level emulation.
   existing files leaves it unchanged. `PUBLIC_EXPORT.json` holds the policy profile, its version
   and the exclusion lists, with no entry per path, so adding or editing a file leaves it
   unchanged too. Flag a ledger hunk in a commit that only edits existing files, entries for
-  paths the commit does not add, remove or reclassify, a refresh commit that changes anything
-  else, or a head that carries regenerated entries while its "Trusted provenance attestation"
-  check failed or did not run (the required Trusted CI verdict judges it). A pull request that
-  adds a file and is not admitted yet shows that check and **Hygiene and security** red: that
-  is expected, not a finding
-  ([admission](../CONTRIBUTING.md#what-admission-means-for-your-pull-request)).
+  paths the commit does not add, remove or reclassify, or a refresh commit that changes anything
+  else. Flag a failed or missing "Trusted provenance attestation" on any head that requires it, whether
+  or not the head carries regenerated entries. When its only findings are new files that wait for the
+  maintainer's admission, that check and **Hygiene and security** are red as expected: note the blocker, not a
+  finding ([admission](../CONTRIBUTING.md#what-admission-means-for-your-pull-request)).
   Before flagging a ledger entry, attribute the hunk correctly. A unified diff's trailing
   context lines show the *next* entry's `path`, while the changed lines belong to the
   entry above the hunk. Compare that entry's path with the files the commit changes, not
@@ -78,9 +79,8 @@ runtime, an interpreter floor, and HLE, moving toward low-level emulation.
 - Fail-closed public stubs such as `iso_unavailable.c`. Do not infer behavior from a filename: `src/rt/audio_sdl3.c` is the active public-safe SDL3 host-audio
   backend, not a stub.
 - Formatting-only differences already enforced by `.clang-format`, Ruff, or markdownlint.
-- A suspected hand edit to generated code under `build/`: `build/` is ignored and never committed, so a
-  diff cannot contain one. Flag a pull request that adds a file under `build/`, or a generated
-  `*_recomp*.c` or `nk_lib_*.c` anywhere.
+- A suspected hand edit to generated code under `build/`: those files are ignored and must stay untracked. Flag a
+  pull request that adds one, or a generated `*_recomp*.c` or `nk_lib_*.c` anywhere.
 
 ## Evidence expectations
 
@@ -122,14 +122,16 @@ Authors, human or agent, check these before requesting review; reviewers flag th
   and point at the section that actually states a rule.
 - **CI claims.** State the platform and the routing condition; for example, hosted `python_tools` runs on Linux and
   only when a change routes Python.
-- **New public paths.** A contributor lists each new file and where it came from in the pull request and leaves the
-  admission to the maintainer; **Trusted provenance attestation** and **Hygiene and security** stay red until then
+- **New public paths.** A contributor lists each new file and where it came from in the pull request and, unless a
+  class rule covers it, leaves the admission to the maintainer; **Trusted provenance attestation** and **Hygiene and security** stay red until then
   ([admission](../CONTRIBUTING.md#what-admission-means-for-your-pull-request)). The maintainer's agents put the
   private admission and policy delta on the private authority repository's `main` before the hosted attestation
   runs ([step by step](../docs/PUBLICATION_READINESS.md#step-by-step-a-pull-request-that-adds-a-public-path)). A
   test the trusted [test-file class rule](../docs/PUBLICATION_READINESS.md#the-test-file-class-rule) covers needs
-  neither, and a page the
-  [documentation class rule](../docs/PUBLICATION_READINESS.md#the-documentation-class-rule) covers needs no delta.
+  neither, a page the
+  [documentation class rule](../docs/PUBLICATION_READINESS.md#the-documentation-class-rule) covers needs no delta, and
+  [issue forms, title manifests and Ace packages](../docs/PUBLICATION_READINESS.md#issue-forms-title-manifests-and-ace-packages)
+  have rules of their own.
 
 ### Professional finish
 

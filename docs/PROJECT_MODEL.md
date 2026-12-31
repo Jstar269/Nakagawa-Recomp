@@ -198,7 +198,8 @@ The active topology is:
   without the former development history as ordinary ancestry;
 - private Product 2 material and private evidence stay outside the public source
   history;
-- [release packages](PREVIEW_RELEASE.md#what-this-release-contains) are built from the public source.
+- [release packages](PREVIEW_RELEASE.md#what-this-release-contains) are built from the tagged public source, and the
+  matching source, notices and software bills of materials are kept with them.
   Players supply their games after installation.
 
 Do not reconnect private/pre-sanitization ancestry or otherwise change this
@@ -304,7 +305,7 @@ in for the PSP's system software, graphics and sound. The player is written in C
   (for 3D scenes) and sharper enlarging with AMD FSR 1, and each one can be turned off.
 - When a game needs something Nakagawa doesn't support, it usually stops and names the missing piece, but not
   always: some games end without naming a cause, and some keep running on a black screen.
-- No games, firmware or Sony system fonts ship here, and no game data is ever downloaded. Games show the project's
+- Two showcase demos ship here, but no retail games, firmware or Sony system fonts, and no game data is ever downloaded. Games show the project's
   own open fonts ([#313](https://github.com/Jstar269/nakagawa-recomp/issues/313)) unless you import fonts from
   [your own updater](SETUP.md#your-own-firmware) or [your PSP](SETUP.md#copying-the-fonts-from-your-psp).
   From a source checkout, `python tools/nk_cli.py fonts import <folder>` imports a folder of fonts.

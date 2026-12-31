@@ -110,9 +110,10 @@ git add <the files you changed>
 python tools/contrib_refresh.py
 ```
 
-`contrib-refresh` measures file changes from the common ancestor of HEAD and `origin/main`. Set
-`CONTRIB_BASE` to use another tip. A branch behind main needs no merge first. The tool stages the
-three controls on success. Add `CONTRIB_REFRESH_CHECK=--check` to preview changes.
+The tool measures file changes from the common ancestor of HEAD and `origin/main`, which it works out itself, and
+reads newer claims at the tip of `origin/main`. A branch behind main needs no merge first. It writes and stages
+the three controls. To only preview, run `python tools/contrib_refresh.py --base origin/main --check`; `--base` also takes the
+tip of another branch. (With Make, `CONTRIB_BASE` and `CONTRIB_REFRESH_CHECK=--check` do the same.)
 
 For an existing path, the refresh keeps a class or evidence change on your branch and picks up a
 change made only on main. If both sides changed the same claim differently, `CLAIM_CONFLICT` names
@@ -137,11 +138,11 @@ is all of these:
 - not carrying encoded data: no base64 or hex run longer than 200 characters, no run of more than 128 escapes, no
   list of more than 256 numbers, no 400 characters without a space, and no more than 8192 characters of such runs in
   all;
-- a plain `unittest` module: a `unittest.TestCase` subclass (written `unittest.TestCase`, not through an alias
-  such as `ut`) with a `test` method, and at module level only imports, definitions, simple assignments,
+- a plain `unittest` module: a class derived from `unittest.TestCase` or `unittest.IsolatedAsyncioTestCase`, directly
+  or through a class the module defines (written out, not through an alias such as `ut`), with a `test` method, and at module level only imports, definitions, simple assignments,
   `sys.path` set-up and an `if __name__ == "__main__":` block that only runs `unittest.main()`, with nothing run at
   import time that calls a helper the module defines, prints, or runs other code;
-- used only by tests: no file other than a test, a document (Markdown, reStructuredText, or plain text under
+- used only by tests: no file other than another `tools/test_<name>.py`, a document (Markdown, reStructuredText, or plain text under
   `docs/`), the three provenance controls or `tools/ci_test_weights.json` names its module in any letter case (an import, a string, a build or CI line, `CMakeLists.txt`
   included).
 
@@ -212,12 +213,12 @@ refusal.
 | `CHANGED_PATH_NOT_PUBLIC` | A path that exists before and after your change has no entry in the committed ledger. | Which path it is and where its content came from. |
 
 The other codes are about the invocation, not about a path: `CANDIDATE_INDEX_STALE` means you
-have unstaged edits (run `git add`); `TRUSTED_BASE_REQUIRED`, `TRUSTED_BASELINE_MISSING` and
-`TRUSTED_BASE_NOT_ANCESTOR` mean the base commit could not be resolved or is not an ancestor of
-your head (run the script without `--base`, or pass the merge base as `--base <commit>`); `CANDIDATE_TREE_INVALID` means the staged tree could not be
-read; `GENERATED_LEDGER_INVALID` means the regenerated ledger failed the public ledger's own
+have unstaged edits (run `git add`); `TRUSTED_BASE_REQUIRED` means the revision given with `--base` could not be
+found, and `TRUSTED_BASELINE_MISSING` that it has no common ancestor with your head (run `git fetch origin`, then the
+script without `--base`); `CANDIDATE_TREE_INVALID` means the staged tree could not be
+read; `LEDGER_INVALID` and `BASE_LEDGER_INVALID` mean the committed ledger, yours or the base's, is damaged; `GENERATED_LEDGER_INVALID` means the regenerated ledger failed the public ledger's own
 validator, which is a bug in the tool rather than in your change, so report it;
-`CANDIDATE_POLICY_MISSING`, `CANDIDATE_POLICY_INVALID` and `BASE_POLICY_MISSING` mean
+`CANDIDATE_POLICY_MISSING`, `CANDIDATE_POLICY_INVALID`, `BASE_POLICY_MISSING` and `BASE_POLICY_INVALID` mean
 `assets/public_source_profile.json` is absent or unreadable in your tree or in the base, so restore it. Exit codes: 0
 refreshed (or `--check` reported), 1 refused, 2 the verifier rejected an input, 3 the refreshed
 files could not be staged.
@@ -250,7 +251,7 @@ tiers in [Quick and full checks](docs/CI.md#quick-and-full-checks).
 | Check | What it verifies | If it fails |
 | --- | --- | --- |
 | Classify change | Which areas your change touches, so only relevant jobs run | Rarely fails; ask a maintainer |
-| Hygiene and security | pre-commit hooks: Ruff, whitespace and encoding, publication safety, secret scanning; the tracked-tree reference ratchet (`tools/tree_lint.py --check`), the core runtime purity gate (`tools/purity_gate.py`), a Betterleaks scan of the commits the pull request adds, and the Betterleaks canaries; then, as later steps of the same job, markdownlint when Markdown changed and, on pushes to `main`, manual runs and merge-queue groups, the main smoke | Run `python -m pre_commit run --files <your files>` locally; for the ratchet or purity step, `python tools/tree_lint.py --check` or `python tools/purity_gate.py`; for the Markdown step, `make contrib-check`, or the [documentation check](#the-full-gates) with `--no-globs <file>`. A new file keeps this check red until a maintainer admits it ([What admission means](#what-admission-means-for-your-pull-request)); locally the same finding is only an `ADMISSION_PENDING` warning |
+| Hygiene and security | pre-commit hooks: Ruff, whitespace and encoding, publication safety, secret scanning; the tracked-tree reference ratchet (`tools/tree_lint.py --check`), the core runtime purity gate (`tools/purity_gate.py`), a Betterleaks scan of the commits the pull request adds, and the Betterleaks canaries; then, as later steps of the same job, markdownlint when Markdown changed and, on pushes to `main`, manual runs and merge-queue groups, the main smoke | Run `python -m pre_commit run --files <your files>` locally; for the ratchet or purity step, `python tools/tree_lint.py --check` or `python tools/purity_gate.py`; for the Markdown step, `make contrib-check`, or the [documentation check](#the-full-gates) with `--no-globs <file>`. A new file that no class rule covers keeps this check red until a maintainer admits it ([What admission means](#what-admission-means-for-your-pull-request)); locally that finding is only an `ADMISSION_PENDING` warning |
 | Python tooling gates (0–5) | The `tools/` unit tests, split into six shards (five for a recipe-only `Makefile` edit) | Run the failing test module with `python -m unittest tools.<module>` |
 | Native and translation gates | Strict C builds (`-std=c99`/`c11 -Werror`) and runtime selftests on Linux | Compile the changed C file with the flags shown in the log |
 | Linux GCC 16 canary, Linux arm64 canary | Both run nightly and on manual runs. Pull requests show both as skipped. GCC 16 builds the native core suite and the display smoke in a pinned Fedora container. The arm64 runner also runs the FPU conversion and media selftests. Neither is required, so a red canary does not block a merge | Read the failing step; [GCC 16 canary](docs/CI.md#gcc-16-canary) and [Linux arm64 canary](docs/CI.md#linux-arm64-canary) say what each runs |
@@ -260,10 +261,9 @@ tiers in [Quick and full checks](docs/CI.md#quick-and-full-checks).
 | Fork provenance check | Runs only in a fork, in place of the attestation: the trusted publication audit and public-ledger self-consistency on your exact tree ([docs/FORKING.md](docs/FORKING.md)) | Read the listed findings; the fork's maintainer admits new paths |
 | dependency-review, OSV | Dependency scans | Read the finding; ask if unsure |
 | CodeQL | The static security scan. It runs when a maintainer batches or dispatches the pull request; until then GitHub shows it as expected and waiting | Nothing while it waits: that is not a failure. When it reports, read the finding; ask if unsure |
-| Windows installer build and install check | The Windows installer builds and installs, when the change touches what the installer is built from | Read the failing step in the job log |
 | Public export audit | The publication gates and the public-safe export candidate, which must fail closed without the trusted ledger and leave nothing at the requested path | Read the failing step in the job log. A provenance finding in the publication audit (a missing or unresolved claim) stops the job before the candidate audit, so the step then says it failed for a reason other than the named fail-closed candidate audit; fix that finding first |
 | Guest fixtures built from source | When the Python or Windows gates run: the profile-zero fixture built from source and checked against its digests, its HLE import gate, Nakagawa Font Copy, and the homebrew fixtures the Windows homebrew part runs | Read the failing step in the job log |
-| Main smoke steps of Hygiene and security | The compact import and publication smoke (`tools/import_audit_gate.py`) and the provenance record gap check. They run on pushes to `main`, manual and nightly runs and merge-queue groups, and are skipped on pull requests | Run `python tools/import_audit_gate.py` and `python tools/provenance_record_gap.py --check` |
+| Main smoke steps of Hygiene and security | The compact import and publication smoke (`tools/import_audit_gate.py`) and the provenance record gap check. They run here when no native gates run: on pushes to `main`, manual and nightly runs and merge-queue groups. When native gates run, their `core` part runs the same commands. On pull requests these steps are skipped | Run `python tools/import_audit_gate.py` and `python tools/provenance_record_gap.py --check` |
 | Android launcher build | The Android launcher builds into an APK with Gradle and the pinned NDK, and the APK carries its native libraries | Read the failing step in the log; [`docs/ANDROID_DEVELOPMENT.md`](docs/ANDROID_DEVELOPMENT.md) has the local build |
 | C coverage (informational), Upload coverage to Codecov (informational) | Coverage measurement only: the upload sends the Python tooling gates' coverage to Codecov when they ran; C coverage runs only nightly and on a manual run, so a pull request shows it skipped. Neither is required, and an upload failure or a Codecov outage never fails a gate | Nothing in your change to fix ([Coverage](docs/CI.md#coverage)) |
 | Static analysis (informational) | On a manual run only, so a pull request shows it skipped: cppcheck and a small set of clang-tidy's checks read the project's own C sources and list what they find. Not required | Nothing in your change to fix ([Static analysis on request](docs/CI.md#static-analysis-on-request)) |
@@ -343,11 +343,11 @@ labelled [`no-disc-needed`](https://github.com/Jstar269/nakagawa-recomp/labels/n
 - Runtime C: follow `.clang-format`, use the prefix of the directory you work in for public symbols (`sr_` in `src/rt`, `nk_` in `src/core` and `src/ui`), `h_` for an HLE handler and `s_` for file-static state, and preserve the `CpuState` ABI.
 - Python: follow `pyproject.toml`; update or add a focused test when changing codegen/tooling behavior.
 - Documentation: update the maintained document, not an archived investigation. Keep `docs/STATUS.md`
-  concise and link the canonical GitHub issue. When adding a confirmed defect or known limitation,
-  update the canonical issue, and `docs/STATUS.md` when that page names the area, in the same change;
+  concise and link the canonical GitHub issue. When you confirm a defect or limitation, update its canonical
+  issue, and `docs/STATUS.md` in the same change only if one of that page's statements changes;
   label hypotheses and informational notes explicitly.
 - Preserve existing SPDX, copyright, and provenance notices. For a new file, use an SPDX identifier only when its origin/license are actually known; do not invent a copyright owner or provenance claim.
-- Keep the core generic ([AGENTS.md section 6](AGENTS.md#6-correctness-and-evidence)): no title-specific branch, title-keyed override or guest address in `src/rt/` or generic `tools/` code. Behavior one game needs goes in its manifest, with evidence, a regression or route, and a retirement criterion.
+- Keep the core generic ([AGENTS.md section 6](AGENTS.md#6-correctness-and-evidence)): no title-specific branch, title-keyed override or private guest address in `src/rt/` or generic `tools/` code. Behavior one game needs goes in its manifest, with evidence, a regression or route, and a retirement criterion.
 
 ### Launcher strings
 
@@ -593,9 +593,10 @@ when hosted CI cannot
 
 To rebuild a game you own, pass its local title manifest:
 `.\tools\nk_manager.ps1 -Action BuildFast -TitleManifest <your manifest> -GameName <name>` for a runtime-only change, or
-`-Action BuildFull` after a codegen or pipeline change ([docs/SETUP.md](docs/SETUP.md#3-build)). The repository
-carries a retail manifest only where a maintainer admitted one (Hot Shots Tennis,
-`assets/titles/hst-ucus98701.json`); a manifest for any other retail game stays local.
+`-Action BuildFull` after a codegen or pipeline change ([docs/SETUP.md](docs/SETUP.md#3-build)). Hot Shots Tennis
+(`assets/titles/hst-ucus98701.json`) is the retail manifest the repository carries today. Keep private bindings and
+game inputs local. A new public title manifest meets the
+[title manifest class rule](#new-forms-titles-and-ace-packages) or needs a maintainer's admission.
 
 Pass `--worktree` when auditing by hand: it reads the bytes on disk. The bare `--tracked-only`
 form reads staged Git blobs, which is correct for the pre-commit hook (it stashes unstaged
@@ -640,8 +641,8 @@ When those inputs are unavailable, report the gate as `BLOCKED` or `NOT_RUN`, ne
 
 ### What admission means for your pull request
 
-A new file is a new public path, and only the maintainer can admit one: the provenance record that covers it is
-private. Qualifying [tests](#new-test-files), [pages](#new-documentation-pages),
+A new file is a new public path. Unless a class rule covers it, only the maintainer can admit it: the provenance
+record is private. Qualifying [tests](#new-test-files), [pages](#new-documentation-pages),
 [issue forms, titles and Ace packages](#new-forms-titles-and-ace-packages) need no admission.
 In your pull request, say who wrote each new file (and with which AI tool, if any) or, for code from
 another project, the project, exact revision and licence. List the new files in the pull request; do not edit `PUBLIC_EXPORT.json` or the ledger to make the check pass. The maintainer admits each new
@@ -705,9 +706,8 @@ is no longer used.
 Use a descriptive branch and commit message, and fill in the
 [pull request template](.github/PULL_REQUEST_TEMPLATE.md): it is the checklist. Whether the body says `Closes #123`
 or `Tracks #123` is [AGENTS.md section 10](AGENTS.md#10-pr-and-integration-authorization)'s rule
-([why the body](#after-your-pull-request-lands)). Update `docs/STATUS.md` only when your change alters something it
-states (a work area, the execution-contract state or a record of a past closure); issue and milestone state live on
-GitHub.
+([why the body](#after-your-pull-request-lands)). Update `docs/STATUS.md` only if your change alters one of
+its statements; issue and milestone state live on GitHub.
 
 A partial PR does not close an issue merely because CI is green. Record which acceptance criteria
 remain unresolved in the issue/PR discussion.
@@ -721,10 +721,10 @@ remain unresolved in the issue/PR discussion.
   quick checks on a Draft and the full checks before a head lands
   ([Quick and full checks](docs/CI.md#quick-and-full-checks)).
 - Ready means finished, not approved. A correction after Ready is pushed to the same pull request, which stays Ready:
-  the new head needs its hosted checks passing again (the quick checks, or the full checks if it ran them:
-  [Quick and full checks](docs/CI.md#quick-and-full-checks)) and, when the correction is substantive (resolving
-  a real conflict in content that is not generated included), a fresh review of that head; a pull request the
-  maintainer has already queued for landing is taken out of the queue until then. A clean merge of `main`, or one whose conflicts are only generated
+  the new head needs the hosted checks of its current tier passing again
+  ([Quick and full checks](docs/CI.md#quick-and-full-checks)) and, when the correction is substantive (resolving
+  a real conflict in content that is not generated included), a fresh review of that head; a pull request
+  already handed to integration is withdrawn until then. A clean merge of `main`, or one whose conflicts are only generated
   content, by the author or the integrator, is not a substantive correction.
 
 ### After your pull request lands

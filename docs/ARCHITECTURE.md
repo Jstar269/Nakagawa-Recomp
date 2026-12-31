@@ -832,7 +832,8 @@ the areas it names. Re-check live source before changing these; PR numbers are n
   list (body entry, resume point and kind, entry `$sp`) read from its return-boundary records, never from live
   `$ra` or host frames; anything not exactly describable or resumable is refused by name, and it does not extend
   the interpreter floor.
-- Nested interpreted calls outside that floor are unproven; broader claims need a new contract and test.
+- Do not broaden the interpreter floor without first defining the new execution contract and adding a test for it.
+  Nested interpreted calls outside that floor are unproven.
 - `src/rt/recomp.h` is a load-bearing ABI: `$ra` is `r[31]`; `CpuState` is versioned by `SR_CPUSTATE_ABI_VERSION`.
 - Chunk count is dynamic; `FUNCS_PER_CHUNK` is not a fixed ABI.
 - LLE CPU and import seam are opt-in (`--lle-cpu`, `--lle-import-seam`; the seam implies `--lle-cpu`); default
