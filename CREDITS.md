@@ -178,6 +178,25 @@ The authoritative, component-by-component provenance records are [`NOTICE.md`](N
 
 This credits file is a discoverability aid, not a replacement for `LICENSE`, `NOTICE.md`, per-file license notices, or the third-party license files that govern redistribution. The project is dedicated to Blitzen; see the [Dedication](README.md#dedication) in `README.md`.
 
+## Contributors
+
+People who sent changes to Nakagawa Recomp:
+
+- **jay23606** — Add to Steam on Linux ([#2700](https://github.com/Jstar269/nakagawa-recomp/pull/2700)). They also found
+  and fixed two faults in the package build report and the key file's error codes
+  ([#5304](https://github.com/Jstar269/nakagawa-recomp/pull/5304),
+  [#5064](https://github.com/Jstar269/nakagawa-recomp/pull/5064)); both repairs are part of
+  [#6224](https://github.com/Jstar269/nakagawa-recomp/pull/6224).
+- **lasscat** — the groundwork for macOS ([#5315](https://github.com/Jstar269/nakagawa-recomp/pull/5315),
+  [#5316](https://github.com/Jstar269/nakagawa-recomp/pull/5316),
+  [#5317](https://github.com/Jstar269/nakagawa-recomp/pull/5317)) and the start and end calls of the MP4 library
+  ([#5322](https://github.com/Jstar269/nakagawa-recomp/pull/5322)).
+- **FractalEngineer** — immediate-mode drawing and the first steps for games without a profile
+  ([#1757](https://github.com/Jstar269/nakagawa-recomp/pull/1757)).
+- **Apurvbkt** — documentation ([#1162](https://github.com/Jstar269/nakagawa-recomp/pull/1162),
+  [#1212](https://github.com/Jstar269/nakagawa-recomp/pull/1212)).
+- **gufernandess** — the Windows build with CMake ([#869](https://github.com/Jstar269/nakagawa-recomp/pull/869)).
+
 ## Project UI fonts
 
 - **Chakra Petch** — Cadson Demak — SIL Open Font License 1.1. Static 600 and 700 files come from the pinned [Google Fonts source](https://github.com/google/fonts/tree/45e3d5269e4a17d823f6d84470bc084dc5ae46f6/ofl/chakrapetch).
