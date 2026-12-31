@@ -18,6 +18,8 @@
 struct NkUiTheme {
     uint32_t ink;            /* #10151C text and icons on an accent fill */
     uint32_t paper;          /* #F5F7FA primary text */
+    uint32_t welcome_intro;
+    uint32_t welcome_edge;
     uint32_t surface;        /* #0B0F14 window ground (page) */
     uint32_t surface_raised; /* #121821 bars, cards, panels */
     uint32_t surface_high;   /* #18202B controls, focused rows, chips */
@@ -26,7 +28,7 @@ struct NkUiTheme {
     uint32_t accent_pressed; /* #4F86DC pressed primary button */
     uint32_t ready;          /* #2DD4BF Ready; never the accent */
     uint32_t warning;        /* #DBB024 needs setup */
-    uint32_t info;           /* #C29AF4 experimental, untested (violet, apart from the accent) */
+    uint32_t info;           /* #C29AF4 experimental (violet, apart from the accent) */
     uint32_t error;          /* #FF7B72 unsupported, failed, remove */
     uint32_t muted;          /* #9AA4B2 secondary text (7.6:1 on the page) */
     uint32_t focus;          /* #6B9FF0 focus ring */
@@ -43,7 +45,8 @@ struct NkUiTheme {
     uint32_t accent_hover;   /* #8FB8F2 primary button under the pointer (the site's --mark) */
     uint32_t selected_neutral_edge; /* #6B7684 edge of a current value marked without the
                                        accent: a selected Off, the library's value (4.2:1 on
-                                       the page, 3.5:1 on its own box) */
+                                       the page, 3.5:1 on its own box); a page's scroll bar
+                                       thumb (3.4:1 on its line track) */
     uint32_t selected_neutral_edge_dimmed; /* #576270 that edge on a dimmed row, a step
                                               weaker so the row reads as dimmed (3.1:1 on
                                               the page) */
@@ -76,12 +79,13 @@ struct NkUiTheme {
    the scrim). */
 #define NK_UI_BORDER_HAIRLINE 1.0f
 #define NK_UI_FOCUS_RING_WIDTH 3.0f
-#define NK_UI_FOCUS_RING_GAP 3.0f        /* between the element and the ring */
+#define NK_UI_FOCUS_RING_GAP 3.0f        /* between the element and the ring, in the edge's colour */
+#define NK_UI_FOCUS_RING_EDGE 1.0f       /* the dark edge outside the ring */
 #define NK_UI_FOCUS_HC_RING_WIDTH 4.0f   /* high contrast: white ring ... */
 #define NK_UI_FOCUS_HC_KEYLINE 2.0f      /* ... between black keylines */
 /* How far the wider of the two rings reaches outside its control: a scroll that brings a
    control into view shows this much around it, so its ring is never cut. */
-#define NK_UI_FOCUS_RING_OUTSET 8.0f     /* high contrast's 2 + 4 + 2; the standard ring's 3 + 3 */
+#define NK_UI_FOCUS_RING_OUTSET 8.0f     /* high contrast's 2 + 4 + 2; the standard ring's 3 + 3 + 1, or 4 device px at half size */
 
 /* ---- Control sizes -------------------------------------------------------- */
 #define NK_UI_CONTROL_HEIGHT 44.0f       /* the minimum touch and pointer target */
@@ -122,11 +126,12 @@ struct NkUiTheme {
 #define NK_UI_MOTION_MUSIC_FADE_IN 1.00
 #define NK_UI_MOTION_MUSIC_FADE_OUT 0.45
 #define NK_UI_MOTION_WAVE_FRAME (1.0 / 30.0) /* waves redraw at most at 30 Hz */
-#define NK_UI_MOTION_FRAME (1.0 / 60.0)      /* one frame at the display rate a motion draws at */
+#define NK_UI_MOTION_FRAME (1.0 / 60.0)      /* one frame where the display's rate is not known */
 
 /* ---- Fonts ----------------------------------------------------------------- */
 /* Font slots the host registers (assets/fonts/ui, all SIL OFL 1.1). Slots 4-7
-   are the extra weights the type scale needs. */
+   are the extra weights the type scale needs; slot 8 is the second fallback,
+   for the Hangul no other face has. */
 enum {
     NK_UI_FONT_BODY = 0,           /* Geist Regular */
     NK_UI_FONT_DISPLAY = 1,        /* Chakra Petch SemiBold */
@@ -136,7 +141,8 @@ enum {
     NK_UI_FONT_BODY_MEDIUM = 5,    /* Geist Medium */
     NK_UI_FONT_MONO_MEDIUM = 6,    /* Geist Mono Medium */
     NK_UI_FONT_DISPLAY_BOLD = 7,   /* Chakra Petch Bold */
-    NK_UI_FONT_COUNT = 8
+    NK_UI_FONT_KOREAN = 8,         /* Noto Sans KR Regular (fallback after NK_UI_FONT_CJK) */
+    NK_UI_FONT_COUNT = 9
 };
 
 /* Relative font-file paths for each slot, indexed by the enum above. */
@@ -162,6 +168,10 @@ typedef enum {
     NK_UI_TYPE_EYEBROW,        /* Geist Mono 500 11, caps, +0.12em: section headers */
     NK_UI_TYPE_MICRO,          /* Geist Mono 500 10, caps, +0.08em: art badges */
     NK_UI_TYPE_DATA,           /* Geist Mono 400 12/16: disc IDs, figures */
+    NK_UI_TYPE_TAB,
+    NK_UI_TYPE_TAB_WIDE,
+    NK_UI_TYPE_BRAND,
+    NK_UI_TYPE_BRAND_WIDE,
     NK_UI_TYPE_COUNT
 } NkUiTypeRole;
 

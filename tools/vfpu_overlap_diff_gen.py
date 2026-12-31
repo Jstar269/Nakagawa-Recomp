@@ -77,6 +77,82 @@ VFIM_HALVES: tuple[int, ...] = (
 VFIM_PREFIX_HALVES: tuple[int, ...] = (0x0000, 0x3C00, 0xC000, 0x7C00, 0x7C01, 0x8000, 0x0400, 0x7BFF)
 
 
+# The words check_pspautotests_prefixes() runs through both lanes: every directly emitted
+# instruction of its rows (pspautotests 49ed32cd tests/cpu/vfpu, recorded on a PSP, issue #5706).
+PREFIX_RECORDED_WORDS: tuple[int, ...] = (
+    0x60050400, 0x60050480, 0x60058400, 0x60058480, 0x60858480, 0x61050400, 0x63858480, 0x64058480, 0x64858480,
+    0x64880400, 0x64880480, 0x64888400, 0x64888480, 0x65058480, 0x66058480, 0x66088400, 0x66858400, 0x67080480,
+    0x6C058482, 0x6D058480, 0x6D858480, 0x6F058480, 0x6F858480, 0xD0008480, 0xD0018480, 0xD0028480, 0xD0038080,
+    0xD0048480, 0xD0058480, 0xD0068080, 0xD0078080, 0xD0100400, 0xD0100480, 0xD0108400, 0xD0108480, 0xD0118480,
+    0xD0128480, 0xD0138480, 0xD0148480, 0xD0158480, 0xD0168480, 0xD0178480, 0xD0188480, 0xD01A8480, 0xD01C8480,
+    0xD0330480, 0xD0380400, 0xD03A0480, 0xD03B0480, 0xD03C8480, 0xD03D8480, 0xD03E8480, 0xD03F8480, 0xD0448480,
+    0xD0450480, 0xD0698080, 0xD2028480, 0xD2208480, 0xD2808480, 0xD30A0400, 0xF004A480, 0xF1058400, 0xF1858400,
+    0xF1858480, 0xF2058480, 0xF2848000, 0xF2848040, 0xF284C000, 0xF2858400, 0xF2858480, 0xF3808480, 0xF3838080,
+    0xF3868080, 0xF3A00080, 0xF3A02080, 0xF3A08000, 0xF3A08080, 0xF3A08480, 0xF3A0A000, 0xF3A0A080, 0xF3A0C000,
+    0xF3A0C080, 0xF3A0E080, 0xF3A40080, 0xF3A42080, 0xF3A48000, 0xF3A48080, 0xF3A4A000, 0xF3A4A080, 0xF3A4C000,
+    0xF3A4C080, 0xF3A4E080, 0xF3A50080, 0xF3A52080, 0xF3A58000, 0xF3A58080, 0xF3A5A000, 0xF3A5A080, 0xF3A5C000,
+    0xF3A5C080, 0xF3A5E080, 0xF3AA0080, 0xF3AA2080, 0xF3AA8000, 0xF3AA8080, 0xF3AAA000, 0xF3AAA080, 0xF3AAC000,
+    0xF3AAC080, 0xF3AAE080, 0xF3B20080, 0xF3B22080, 0xF3B28000, 0xF3B28080, 0xF3B2A000, 0xF3B2A080, 0xF3B2C000,
+    0xF3B2C080, 0xF3B2E080, 0xF3B70080, 0xF3B72080, 0xF3B78000, 0xF3B78080, 0xF3B7A000, 0xF3B7A080, 0xF3B7C000,
+    0xF3B7C080, 0xF3B7E080, 0xD0360400, 0xD0370400,
+)
+
+
+# The words of check_vfpu_prefix_forms_measured() with a direct path (PSP-VFPU-PREFIX-002, then -003). A prefix can
+# route to the interpreter.
+PREFIX_FORM_WORDS: tuple[int, ...] = (
+    0x61010008, 0x63818088, 0x65018088, 0x66018088, 0x66818008, 0x67010088, 0x6E818088, 0x6F018088, 0x6F818088,
+    0xD0108088, 0xD0188088, 0xD01C8088, 0xD0210008, 0xD0220008, 0xD0330008, 0xD0330088, 0xD0380008, 0xD03A0008,
+    0xD03A0088, 0xD03B0008, 0xD03B0088, 0xD03C8088, 0xD03D8088, 0xD03E0088, 0xD03E8088, 0xD03F0088, 0xD03F8088,
+    0xD0440088, 0xD0448088, 0xD0450008, 0xD0450088, 0xD2258088, 0xD2838088, 0xD2A18088, 0xD2A68088, 0xD3800008,
+    0xF004A088, 0xF1848008, 0xF1848088, 0xF2048088, 0xF2818008, 0xF2818088, 0xF3808088, 0xF3838088, 0xF3A48088,
+    0x63818008, 0x64810088, 0x64818008, 0x65018008, 0x66010088, 0x66018008, 0x67018008, 0x67018088,
+    0x6D018008, 0x6D818008, 0x6E818008, 0x6F018008, 0x6F818008, 0xD0008008, 0xD0018008, 0xD0028008, 0xD0030088,
+    0xD0038088, 0xD0048008, 0xD0058008, 0xD0068088, 0xD0078088, 0xD0100088, 0xD0108008, 0xD0188008, 0xD01A8088,
+    0xD01C8008, 0xD0230008, 0xD0448008, 0xD0628008, 0xD0628088, 0xD2258008, 0xD2838008, 0xD2A18008, 0xD2A68008,
+    0xF0042088, 0xF004A008, 0xF0840008, 0xF0840088, 0xF1040088, 0xF1048008, 0xF2040088, 0xF2048008, 0xF2818000,
+    0xF2818001, 0xF2818080, 0xF2818081, 0xF3800088, 0xF3808008, 0xF3830088, 0xF3838008, 0xF3868008, 0xF3868088,
+    0xF3870088, 0xF3878088, 0xF3A10088, 0xF3A68008,
+)
+
+
+# These forms have no direct path. Exercise the generated dispatch and its named stops too.
+PREFIX_ROUTED_WORDS = (
+    0xD0200000, 0xD0218088, 0xD0228088, 0xD0238088, 0xD0320088, 0xD0328088, 0xD0390008, 0xD0408088,
+    0xD0418088, 0xD0420088, 0xD0428088, 0xD0438088, 0xD0460088, 0xD0468008, 0xD0468088, 0xD0470088,
+    0xD0478008, 0xD0478088, 0xD0488088, 0xD0498088, 0xD04A8088, 0xD0598088, 0xD05A8088, 0xD05B8088,
+    0xD0210088, 0xD0218008, 0xD0220088, 0xD0228008, 0xD04A0088, 0xD04A8008,
+)
+
+
+# The directly emitted words of the prefix rule checks, in vfpu_interp_selftest.c:
+# check_lane_past_width_is_zero() at .s, .p and .t, a matrix form from .p on, and
+# check_prefix_constants_a_form_selects() at every width, the scalar of vscl and vmscl in each row.
+_RULE_SIZES = (0, 0x80, 0x8000, 0x8080)
+PREFIX_RULE_WORDS: tuple[int, ...] = tuple(sorted({
+    *(base | size for size in _RULE_SIZES[:3] for base in (
+        0x60840008, 0x64040008, 0x65040008, 0x6D040008, 0x6D840008, 0x6E840008, 0x6F040008, 0x6F840008, 0xD0000008,
+        0xD0010008, 0xD0020008, 0xD0040008, 0xD0050008, 0xD2A10008, 0xD2A60008, 0xD2A90008, 0xD2AE0008)),
+    *(base | size for size in _RULE_SIZES[1:3] for base in (0xF2040008, 0xF3800008)),
+    *(0xD0010008 | size for size in _RULE_SIZES),
+    *(0x65040008 | row << 21 | size for size in _RULE_SIZES for row in range(4)),
+    *(0xF2040008 | row << 21 | size for size in _RULE_SIZES[1:] for row in range(4)),
+    0xF1048008,
+}))
+
+
+# Canonical words of #326's residual rows. A zero base cannot reach PSP RAM.
+ZERO_BASE = (
+    0xC8000000, 0xC801810F, 0xC805010F, 0xC8050101, 0xC8058181, 0xC80A8010,
+    0xD8000000, 0xD801810F, 0xD8050101, 0xE8000000, 0xE801810F, 0xE805010F,
+    0xE8050101, 0xE8058181, 0xE80A8010, 0xF8000000, 0xF801810F, 0xF8050101,
+)
+REFUSED = (0x486200FF, 0x48E000FF, 0x6101807F, 0x61018180, 0x610700FF, 0x66800000,
+           0x66808090, 0x66810190, 0x67000000, 0xFC000000, 0xFFFFFFFF)
+BARRIERS = (0xFFFF0000, 0xFFFF0320, 0xFFFF040D)
+ROUTED = (0xD04A0000, 0xD04A80FF, 0xD0598090)
+
+
 def census_gap_size(word: int) -> int:
     """Vector size 1..4 from bit 7 (low) and bit 15 (high)."""
     return int(_decode_size_independent(word))
@@ -249,26 +325,42 @@ def build_cases() -> tuple[list[tuple[int, str, int]], int, tuple[int, int]]:
     for w in CENSUS_GAP_WORDS:
         cases.append((w, f"census-{w:08x}", census_gap_size(w)))
 
+    for w in PREFIX_RECORDED_WORDS:
+        cases.append((w, f"prefix-{w:08x}", census_gap_size(w)))
+    for w in PREFIX_FORM_WORDS:
+        cases.append((w, f"prefix-form-{w:08x}", census_gap_size(w)))
+    for w in PREFIX_RULE_WORDS:
+        cases.append((w, f"prefix-rule-{w:08x}", census_gap_size(w)))
+
     # Finite distinct-bank inputs, split encodings and nonzero destination lanes.
     cases.extend((
         (0xD2A50884, "vcmovt-p-cc5-set", 2),
         (0xD2A50884, "vcmovt-p-cc5-clear", 2),
+        # vcmov with condition 7: check_vcmov_condition_seven() finds these by name.
+        (0xD2A70004, "vcmovt-s-cc7", 1),
+        (0xD2A70481, "vcmovt-p-cc7", 2),
+        (0xD2A78480, "vcmovt-q-cc7", 4),
+        (0xD2AF8480, "vcmovf-q-cc7", 4),
+        (0xD2BF8480, "vcmovf-q-cc7-bit20", 4),
+        (0xD2BF8400, "vcmovf-t-cc7-bit20", 3),
         (_vv2_word(6, 4, 4, 0), "vzero-q-masked", 4),
         (_vv2_word(7, 4, 4, 0), "vone-q-masked", 4),
         (_vv2_word(3, 4, 2, 0), "vidt-q-lane2", 4),
         (0xF3A405A4, "vrot-p-transposed-sine-alias", 2),
+        (0xF3A00020, "vrot-s-beside-the-angle", 1),
+        (0xF3A02121, "vrot-s-on-the-angle", 1),
         (0xD03D8883, "vi2c-q-byte-order", 4),
         (0xD03E8884, "vi2us-q-clamp", 4),
         (0xD03F8884, "vi2s-q-two-words", 4),
-        (_bin_word(0x3C, 4, 2, 4, 8, 12), "vmscl-p-last-row-prefix", 2),
-        (_matrix1_word(0, 2, 4, 8), "vmmov-p-last-row-prefix", 2),
+        (_bin_word(0x3C, 4, 2, 4, 8, 12), "vmscl-p-split-encoding", 2),
+        (_matrix1_word(0, 2, 4, 8), "vmmov-p-split-encoding", 2),
     ))
     for mode, name in enumerate(("vf2in", "vf2iz", "vf2iu", "vf2id")):
         word = (0x34 << 26) | ((0x10 + mode) << 21) | (7 << 16) | (8 << 8) | 4
         cases.append((word, f"{name}-s-scale7-positive", 1))
         cases.append((word, f"{name}-s-scale7-negative", 1))
 
-    # Verify every word decodes through the production emitter without fallback.
+    # Exclude unconditional fallbacks. Cells that call sr_vfpu_prefixed check routing.
     for w, name, _ in cases:
         body, _, _ = codegen.vfpu_effect(0x08900000, w)
         if "sr_vfpu_interp" in body:
@@ -278,20 +370,18 @@ def build_cases() -> tuple[list[tuple[int, str, int]], int, tuple[int, int]]:
 
 
 # Alias and edge-value sweep (issue #326). Every census row that the AOT emits directly and
-# the interpreter supports is a form; each form gets one instance per register-overlap
-# signature its encoding allows (after the instruction-form sweep idea in the #326 prior-art
+# the interpreter supports is a form. Enumerate the register pool and keep one instance
+# per observed physical overlap signature (after the instruction-form sweep idea in the #326 prior-art
 # note: registers are renamed by first appearance, so "vd == vs" and "vd, vs disjoint" are
 # different forms). check_alias_edge_sweep() runs every instance on seeded states that mix
 # edge values into the lanes and draw the S, T and D prefixes.
 SWEEP_ADDR = 0x08900000
 SWEEP_FIELDS = (("d", 0), ("s", 8), ("t", 16))
-# Register values that reach every overlap class: the same matrix with another column,
+# Sample registers from the same matrix with another column,
 # row offset or the transpose bit, and other matrices for disjoint operands.
 SWEEP_POOL = (0x00, 0x01, 0x02, 0x03, 0x20, 0x21, 0x40, 0x41, 0x60, 0x63, 0x04, 0x24, 0x08, 0x48, 0x1C)
-SWEEP_TRIES = 600
-# Memory forms need a guest address; check_quad_memops covers them. Major 0x3F (the prefix
-# reset effect() emits for vflush and its neighbours) never reaches sr_vfpu_interp, so it has
-# no interpreter lane to compare.
+# Memory needs a guest address. The three barriers have no register operands.
+# check_quad_memops and check_census_boundaries cover these separately.
 SWEEP_EXCLUDED_OPS = frozenset(vfpu_coverage_report.MEMORY_OPS | {0x3F})
 SWEEP_CHUNK = 64
 
@@ -309,34 +399,65 @@ def _direct_body(word: int) -> str | None:
     return None if "sr_vfpu_interp" in body else body
 
 
-def _relation(a: int, b: int, size: int) -> str:
-    if a == b:
-        return "="
-    lanes_a = set(codegen.vreg_indices(a, size))
-    lanes_b = set(codegen.vreg_indices(b, size))
-    return "~" if lanes_a & lanes_b else "|"
+def _operand_lanes(word: int) -> dict[str, set[int]]:
+    """Physical register footprints before prefixes. Selectors and immediates are not registers."""
+    op, sub, sel = word >> 26, (word >> 23) & 7, word >> 16
+    n = codegen.vec_size(word)
+    d, s, t = (word >> shift & 127 for _, shift in SWEEP_FIELDS)
+
+    def vec(reg: int, width: int) -> set[int]:
+        return set(codegen.vreg_indices(reg, width))
+
+    def matrix(reg: int, side: int) -> set[int]:
+        return {codegen.mreg_index(reg, side, j, i) for j in range(side) for i in range(side)}
+
+    if op in (0x12, 0x37):  # COP2 and immediates have at most one VFPU register.
+        return {}
+    if op == 0x34:
+        if sel in (0xD003, 0xD006, 0xD007, 0xD021, 0xD022, 0xD023) or word >> 21 == 0x683:
+            return {}  # constants and random draws
+        if sel in (0xD033, 0xD03A, 0xD03B, 0xD045):  # widen, or emit a pair per input
+            width = min(n, 2)
+            source = codegen.vreg_indices(s, n if sel == 0xD03B else width)
+            return {"d": vec(d, 2 * width), "s": set(source[:width])}
+        if sel in (0xD038, 0xD039):
+            return {"d": vec(d, 4), "s": vec(s, 1)}
+        if 0xD03C <= sel <= 0xD03F:
+            width = 1 if sel < 0xD03E else (n + 1) // 2
+            return {"d": vec(d, width), "s": vec(s, 4)}
+        return {"d": vec(d, n), "s": vec(s, n)}
+    if op == 0x3C:
+        if sub in (1, 2, 3):  # vtfm and vhtfm
+            side = sub + 1
+            rows = set(range(min(n, side))) | {sub}
+            return {"d": vec(d, side), "t": set(codegen.vreg_indices(t, side)[:n]),
+                    "s": {codegen.mreg_index(s, side, j, i) for j in range(side) for i in rows}}
+        if word >> 21 == 0x79D:  # vrot
+            return {"d": vec(d, n), "s": vec(s, 1)}
+        if sub in (0, 4, 7):
+            matrices = {"d": matrix(d, n), "s": matrix(s, n)}
+            if sub == 7 and (t & 15) in (3, 6, 7):
+                return {}
+            if sub == 0:
+                matrices["t"] = matrix(t, n)
+            elif sub == 4 or t & 15:
+                matrices["t"] = vec(t if sub == 4 else t & 7, 1)
+            return matrices
+    if op == 0x1B and sub == 0:  # vcmp writes CC
+        return {"s": vec(s, n), "t": vec(t, n)}
+    scalar_d = op == 0x19 and sub in (1, 4, 6)  # vdot, vhdp, vdet
+    scalar_t = op == 0x19 and sub == 2  # vscl
+    return {"d": vec(d, 1 if scalar_d else n), "s": vec(s, n), "t": vec(t, 1 if scalar_t else n)}
 
 
-def alias_signature(fields: dict[str, int], size: int) -> str:
-    """'d=s' (same register), 'd~s' (lanes overlap), 'd|s' (disjoint), per operand pair."""
+def alias_signature(word: int) -> str:
+    lanes = _operand_lanes(word)
     parts = []
     for x, y in (("d", "s"), ("d", "t"), ("s", "t")):
-        if x in fields and y in fields:
-            parts.append(f"{x}{_relation(fields[x], fields[y], size)}{y}")
+        if x in lanes and y in lanes:
+            relation = "=" if lanes[x] == lanes[y] else "~" if lanes[x] & lanes[y] else "|"
+            parts.append(f"{x}{relation}{y}")
     return ",".join(parts) if parts else "as-encoded"
-
-
-def _active_fields(word: int, body: str) -> list[tuple[str, int]]:
-    """Register fields of a form: rewriting them changes the body but not its structure."""
-    structure = vfpu_coverage_report._aot_structure(body)
-    active = []
-    for name, shift in SWEEP_FIELDS:
-        for value in (0x01, 0x22, 0x45):
-            other = _direct_body(_with_field(word, shift, value))
-            if other is not None and other != body and vfpu_coverage_report._aot_structure(other) == structure:
-                active.append((name, shift))
-                break
-    return active
 
 
 @lru_cache(maxsize=1)
@@ -351,10 +472,15 @@ def build_sweep_cases() -> tuple[tuple[str, ...], tuple[tuple[int, int, str], ..
         if body is None:
             raise AssertionError(f"sweep form word 0x{rep:08x} is not emitted directly")
         structure = vfpu_coverage_report._aot_structure(body)
-        size = codegen.vec_size(rep)
-        active = _active_fields(rep, body)
-        encoded = alias_signature({name: (rep >> shift) & 0x7F for name, shift in active}, size)
+        lanes = _operand_lanes(rep)
+        # The alternate vmscl encoding fixes the scalar in the operation selector.
+        active = [(name, shift) for name, shift in SWEEP_FIELDS if name in lanes
+                  and not (name == "t" and rep >> 21 == 0x79C)]
+        encoded = alias_signature(rep)
         candidates.append((rep, index, encoded))
+        for word in vfpu_coverage_report.PREFIX_REST:
+            if word in words:
+                candidates.append((word, index, alias_signature(word)))
         if not active:
             continue
         combos: list[tuple[int, ...]] = [()]
@@ -362,14 +488,13 @@ def build_sweep_cases() -> tuple[tuple[str, ...], tuple[tuple[int, int, str], ..
             combos = [c + (v,) for c in combos for v in SWEEP_POOL]
         random.Random(rep).shuffle(combos)
         seen = {encoded}
-        for combo in combos[:SWEEP_TRIES]:
-            values = {name: value for (name, _), value in zip(active, combo, strict=True)}
-            signature = alias_signature(values, size)
-            if signature in seen:
-                continue
+        for combo in combos:
             word = rep
             for (_, shift), value in zip(active, combo, strict=True):
                 word = _with_field(word, shift, value)
+            signature = alias_signature(word)
+            if signature in seen:
+                continue
             other = _direct_body(word)
             if other is None or vfpu_coverage_report._aot_structure(other) != structure:
                 continue
@@ -432,6 +557,27 @@ def _sweep_lines(forms: tuple[str, ...], cases: tuple[tuple[int, int, str], ...]
     out.append("static int sweep_log(FILE *f, const char *fmt, ...) { (void)f; (void)fmt; return 0; }")
     out.append("#define sr_unimplemented sweep_unimplemented")
     out.append("#define fprintf sweep_log")
+    words = ZERO_BASE + REFUSED + BARRIERS + ROUTED
+    out.append("static const uint32_t residual_words[] = {" + ", ".join(f"0x{w:08x}u" for w in words) + "};")
+    out.extend(["static void residual_run(CpuState *s, uint32_t w) {",
+                "    sweep_stopped = 0;", "    switch (w) {"])
+    # The mutant writes to a spare bank. Every read then sees the original operands.
+    snapshots = tuple(w | 0x10 for w in vfpu_coverage_report.ORDER_WORDS)
+    for w in words + vfpu_coverage_report.PREFIX_REST + snapshots:
+        out.append(f"    case 0x{w:08x}u: {codegen.normal_line(SWEEP_ADDR, w)} break;")
+    out.extend(["    default: sweep_stopped = -1; return;", "    }", "    s->r[7] = 1;", "}"])
+    # Run every digest cell, including refusals. Missing words must fail even if the
+    # interpreter alone matches the digest. A routed cell checks dispatch, not two algorithms.
+    out.extend(["static void prefix_form_run(CpuState *s, uint32_t w) {",
+                "    sweep_stopped = 0;", "    switch (w) {"])
+    for word in PREFIX_FORM_WORDS + PREFIX_ROUTED_WORDS:
+        body = codegen.vfpu_effect(SWEEP_ADDR, word)[0]
+        if ("sr_vfpu_interp" in body) != (word in PREFIX_ROUTED_WORDS):
+            raise AssertionError(f"unexpected prefix route for 0x{word:08x}")
+        route = "interpreter" if word in PREFIX_ROUTED_WORDS else (
+            "conditional" if "sr_vfpu_prefixed" in body else "direct")
+        out.append(f"    case 0x{word:08x}u: /* {route} */ {body} break;")
+    out.extend(["    default: sweep_stopped = -1;", "    }", "}"])
     # One function per chunk keeps each switch small enough to compile quickly.
     out.append("#pragma GCC diagnostic push")
     out.append('#pragma GCC diagnostic ignored "-Wunused-variable"')

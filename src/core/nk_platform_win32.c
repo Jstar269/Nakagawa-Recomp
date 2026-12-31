@@ -5,21 +5,27 @@
 
 #define _CRT_RAND_S /* rand_s, for nk_platform_random_bytes */
 
+#include <errno.h>
+#define NK_PLATFORM_MOVE_WAIT
 #include "nk_platform.h"
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+#include "nk_launch.h"
+#endif
 #include "nk_data_migrate.h"
 #include "nk_shared_helpers.h"
 #include "nk_types.h"
-#include <windows.h>
+#include "nk_win32_path.h"
 #include <sddl.h>
 #include <wincred.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <tlhelp32.h>   /* the process list: what a stopped program started outside its job */
 #include <objbase.h>
 #include <ctype.h>
-#include <errno.h>
 #include <fcntl.h>
 #include <io.h>
 #include <process.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -81,10 +87,26 @@ static bool wide_to_utf8(const WCHAR *wide, char *out_utf8, size_t max_utf8_byte
     return true;
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* Keep the refusal tests for a file system that cannot take long names. */
+static bool classic_limits;
+void nk_platform_test_classic_limits(bool on) { classic_limits = on; }
+#endif
+
+static bool file_path(const char *path, WCHAR *wide, size_t cap) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (classic_limits && nk_platform_path_exceeds_limit(path, false)) {
+        SetLastError(ERROR_FILENAME_EXCED_RANGE);
+        return false;
+    }
+#endif
+    return nk_win32_path(path, wide, cap);
+}
+
 int nk_remove_utf8(const char *path) {
     if (!path || !*path) return -1;
     WCHAR wpath[32768];
-    if (!utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(wpath[0]))) return -1;
+    if (!file_path(path, wpath, sizeof(wpath) / sizeof(wpath[0]))) return -1;
     return DeleteFileW(wpath) ? 0 : -1;
 }
 
@@ -92,8 +114,8 @@ int nk_rename_utf8(const char *from, const char *to) {
     if (!from || !*from || !to || !*to) return -1;
     WCHAR wfrom[32768];
     WCHAR wto[32768];
-    if (!utf8_to_wide(from, wfrom, sizeof(wfrom) / sizeof(wfrom[0])) ||
-        !utf8_to_wide(to, wto, sizeof(wto) / sizeof(wto[0]))) return -1;
+    if (!file_path(from, wfrom, sizeof(wfrom) / sizeof(wfrom[0])) ||
+        !file_path(to, wto, sizeof(wto) / sizeof(wto[0]))) return -1;
     return MoveFileExW(wfrom, wto,
                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? 0 : -1;
 }
@@ -102,17 +124,70 @@ int nk_rename_noreplace_utf8(const char *from, const char *to) {
     if (!from || !*from || !to || !*to) return -1;
     WCHAR wfrom[32768];
     WCHAR wto[32768];
-    if (!utf8_to_wide(from, wfrom, sizeof(wfrom) / sizeof(wfrom[0])) ||
-        !utf8_to_wide(to, wto, sizeof(wto) / sizeof(wto[0]))) return -1;
+    if (!file_path(from, wfrom, sizeof(wfrom) / sizeof(wfrom[0])) ||
+        !file_path(to, wto, sizeof(wto) / sizeof(wto[0]))) return -1;
     if (MoveFileExW(wfrom, wto, MOVEFILE_WRITE_THROUGH)) return 0;
     const DWORD error = GetLastError();
     return error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS ? 1 : -1;
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+bool (*g_nk_platform_test_move_held)(const char *from, const char *to, uint64_t now_ms);
+uint64_t g_nk_platform_test_move_clock_ms;
+#endif
+
+static atomic_bool s_move_waits_ended;
+
+void nk_platform_end_move_waits(bool end) { atomic_store(&s_move_waits_ended, end); }
+
+static bool move_waits_ended(void) { return atomic_load(&s_move_waits_ended); }
+
+static uint64_t move_clock_ms(void) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (g_nk_platform_test_move_held) return g_nk_platform_test_move_clock_ms;
+#endif
+    return GetTickCount64();
+}
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+static void move_refused_as_held(void) {
+    errno = EACCES;
+    SetLastError(ERROR_SHARING_VIOLATION);
+}
+#endif
+
+static int move_try(const char *from, const char *to, int (*move)(const char *, const char *), bool *held) {
+    SetLastError(ERROR_SUCCESS);
+    const int moved = move(from, to);
+    *held = moved == -1 && nk_platform_os_error_is_held((int)GetLastError());
+    return moved;
+}
+
+/* No program that works needs this long. */
+#define MOVE_WAIT_MS 3000u
+
+int nk_rename_wait_utf8(const char *from, const char *to) {
+    NkMoveWait wait = {MOVE_WAIT_MS, false};
+    return move_wait(from, to, nk_rename_noreplace_utf8, &wait);
+}
+
+int nk_replace_wait_utf8(const char *from, const char *to) {
+    NkMoveWait wait = {MOVE_WAIT_MS, false};
+    return nk_replace_within_utf8(from, to, &wait);
+}
+
+int nk_replace_within_utf8(const char *from, const char *to, NkMoveWait *wait) {
+    return move_wait(from, to, nk_rename_utf8, wait);
+}
+
+int nk_rename_locked_within_utf8(const char *from, const char *to, NkMoveWait *wait) {
+    return move_wait(from, to, nk_rename_noreplace_locked_utf8, wait);
+}
+
 bool nk_platform_file_exists(const char *path) {
     if (!path || !*path) return false;
     WCHAR wpath[32768];
-    if (!utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(WCHAR))) return false;
+    if (!file_path(path, wpath, sizeof(wpath) / sizeof(WCHAR))) return false;
     DWORD attrs = GetFileAttributesW(wpath);
     if (attrs == INVALID_FILE_ATTRIBUTES) return false;
     return !(attrs & FILE_ATTRIBUTE_DIRECTORY);
@@ -121,28 +196,43 @@ bool nk_platform_file_exists(const char *path) {
 bool nk_platform_dir_exists(const char *path) {
     if (!path || !*path) return false;
     WCHAR wpath[32768];
-    if (!utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(WCHAR))) return false;
+    if (!file_path(path, wpath, sizeof(wpath) / sizeof(WCHAR))) return false;
     DWORD attrs = GetFileAttributesW(wpath);
     if (attrs == INVALID_FILE_ATTRIBUTES) return false;
     return (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
+bool nk_platform_dir_usable(const char *path) {
+    return nk_platform_dir_exists(path);
+}
+
 bool nk_platform_path_missing(const char *path) {
     if (!path || !*path) return false;
     WCHAR wpath[32768];
-    if (!utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(WCHAR))) return false;
+    if (!nk_win32_path(path, wpath, sizeof(wpath) / sizeof(WCHAR))) return false;
     if (GetFileAttributesW(wpath) != INVALID_FILE_ATTRIBUTES) return false;
     DWORD error = GetLastError();
     return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
 }
 
+int nk_rename_noreplace_locked_utf8(const char *from, const char *to) {
+    return nk_rename_noreplace_utf8(from, to);
+}
+
 bool nk_platform_available_disk_bytes(const char *path, uint64_t *available) {
     WCHAR wide[32768];
     ULARGE_INTEGER free_bytes;
-    if (!path || !available || !utf8_to_wide(path, wide, sizeof(wide) / sizeof(wide[0])) ||
+    if (!path || !available || !file_path(path, wide, sizeof(wide) / sizeof(wide[0])) ||
         !GetDiskFreeSpaceExW(wide, &free_bytes, NULL, NULL)) return false;
     *available = (uint64_t)free_bytes.QuadPart;
     return true;
+}
+
+NkAwake nk_platform_keep_awake(bool on) {
+    /* No ES_DISPLAY_REQUIRED: the screen may go dark. ES_CONTINUOUS alone takes the request back. */
+    const bool done =
+        SetThreadExecutionState(on ? ES_CONTINUOUS | ES_SYSTEM_REQUIRED : ES_CONTINUOUS) != 0;
+    return done == on ? NK_AWAKE_YES : NK_AWAKE_NO;
 }
 
 #define TREE_PATH_CAP 32768u
@@ -169,41 +259,8 @@ static void tree_path_pop(TreePath *tree, size_t saved) {
     tree->path[saved] = L'\0';
 }
 
-/* The walk works on the extended-length form (the long-path prefix before a drive or UNC
- * path), so a
- * tree deeper than MAX_PATH is listed and removed without long-path support in
- * the process manifest or the registry (a default Windows install has
- * neither). That form takes backslashes only and a full path. */
 static bool tree_path_extend(TreePath *tree) {
-    static const WCHAR prefix[] = L"\\\\?\\";
-    static const WCHAR unc_prefix[] = L"\\\\?\\UNC\\";
-    WCHAR *full;
-    DWORD full_length;
-    size_t i;
-    if (wcsncmp(tree->path, prefix, 4) == 0) return true;
-    for (i = 0; tree->path[i]; ++i) {
-        if (tree->path[i] == L'/') tree->path[i] = L'\\';
-    }
-    full = (WCHAR *)malloc(TREE_PATH_CAP * sizeof(WCHAR));
-    if (!full) return false;
-    full_length = GetFullPathNameW(tree->path, TREE_PATH_CAP, full, NULL);
-    if (full_length == 0 || full_length >= TREE_PATH_CAP - 8u) {
-        free(full);
-        return false;
-    }
-    if (full[0] == L'\\' && full[1] == L'\\') {
-        /* A network path takes the UNC form of the prefix. */
-        if (wcslen(unc_prefix) + wcslen(full + 2) + 1u > TREE_PATH_CAP) {
-            free(full);
-            return false;
-        }
-        wcscpy(tree->path, unc_prefix);
-        wcscat(tree->path, full + 2);
-    } else {
-        wcscpy(tree->path, prefix);
-        wcscat(tree->path, full);
-    }
-    free(full);
+    if (!nk_win32_extend(tree->path, TREE_PATH_CAP, true)) return false;
     tree->length = wcslen(tree->path);
     while (tree->length > 7u && tree->path[tree->length - 1u] == L'\\') {
         tree->path[--tree->length] = L'\0';
@@ -248,7 +305,7 @@ static NkEntryKind inspect_entry_wide(const WCHAR *path, uint64_t *size) {
 
 NkEntryKind nk_platform_inspect_entry(const char *path, uint64_t *size) {
     WCHAR wide[32768];
-    if (!path || !*path || !size || !utf8_to_wide(path, wide, 32768)) return NK_ENTRY_UNKNOWN;
+    if (!path || !*path || !size || !nk_win32_path(path, wide, 32768)) return NK_ENTRY_UNKNOWN;
     return inspect_entry_wide(wide, size);
 }
 
@@ -256,11 +313,12 @@ NkEntryKind nk_platform_inspect_entry(const char *path, uint64_t *size) {
    data; backup semantics let the open name a folder. */
 NkEntryKind nk_platform_inspect_target(const char *path, uint64_t *size) {
     WCHAR wide[32768];
-    if (!path || !*path || !size || !utf8_to_wide(path, wide, 32768)) return NK_ENTRY_UNKNOWN;
+    if (!path || !*path || !size || !nk_win32_path(path, wide, 32768)) return NK_ENTRY_UNKNOWN;
     HANDLE handle = CreateFileW(wide, FILE_READ_ATTRIBUTES,
                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                                 OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    if (handle == INVALID_HANDLE_VALUE) return inspect_error_kind(GetLastError());
+    const DWORD error = GetLastError();
+    if (handle == INVALID_HANDLE_VALUE) return inspect_error_kind(error);
     BY_HANDLE_FILE_INFORMATION info;
     BOOL ok = GetFileInformationByHandle(handle, &info);
     CloseHandle(handle);
@@ -270,31 +328,18 @@ NkEntryKind nk_platform_inspect_target(const char *path, uint64_t *size) {
     return NK_ENTRY_FILE;
 }
 
-static bool tree_size_at(TreePath *tree, void *ctx) {
-    uint64_t size;
-    NkEntryKind kind = inspect_entry_wide(tree->path, &size);
-    if (kind == NK_ENTRY_FILE) *(uint64_t *)ctx += size;
-    if (kind != NK_ENTRY_DIRECTORY) return kind != NK_ENTRY_UNKNOWN;
-    WIN32_FIND_DATAW data;
-    HANDLE find = tree_find_first(tree, &data);
-    if (find == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
-    bool ok = true;
-    do {
-        size_t saved;
-        if (tree_name_is_dot(data.cFileName)) continue;
-        if (!tree_path_push(tree, data.cFileName, &saved)) {
-            ok = false;
-            break;
-        }
-        ok = tree_size_at(tree, ctx);
-        tree_path_pop(tree, saved);
-    } while (ok && FindNextFileW(find, &data));
-    FindClose(find);
-    return ok;
+typedef struct {
+    NkRemoveStepFn step;
+    void *ctx;
+} RemoveSteps;
+
+/* The deletion's own result, then whether the caller wants to go on. */
+static bool remove_stepped(BOOL deleted, const RemoveSteps *steps) {
+    return deleted && (!steps->step || steps->step(steps->ctx));
 }
 
 static bool tree_remove_at(TreePath *tree, void *ctx) {
-    (void)ctx;
+    const RemoveSteps *steps = (const RemoveSteps *)ctx;
     DWORD attributes = GetFileAttributesW(tree->path);
     if (attributes == INVALID_FILE_ATTRIBUTES) {
         DWORD error = GetLastError();
@@ -305,10 +350,12 @@ static bool tree_remove_at(TreePath *tree, void *ctx) {
     }
     /* A junction or directory symlink goes as itself; its target stays. */
     if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) {
-        return (attributes & FILE_ATTRIBUTE_DIRECTORY) ? RemoveDirectoryW(tree->path) != 0
-                                                       : DeleteFileW(tree->path) != 0;
+        return remove_stepped((attributes & FILE_ATTRIBUTE_DIRECTORY)
+                                  ? RemoveDirectoryW(tree->path) : DeleteFileW(tree->path),
+                              steps);
     }
-    if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) return DeleteFileW(tree->path) != 0;
+    if (!(attributes & FILE_ATTRIBUTE_DIRECTORY))
+        return remove_stepped(DeleteFileW(tree->path), steps);
     /* Subfolders first, then the files beside them: a removal that stops in a
        subfolder keeps this folder's own files, such as the package cache's
        ownership marker, so what is left is still recognised. */
@@ -326,13 +373,13 @@ static bool tree_remove_at(TreePath *tree, void *ctx) {
                 ok = false;
                 break;
             }
-            ok = tree_remove_at(tree, NULL);
+            ok = tree_remove_at(tree, ctx);
             tree_path_pop(tree, saved);
         } while (ok && FindNextFileW(find, &data));
         FindClose(find);
         if (!ok) return false;
     }
-    return RemoveDirectoryW(tree->path) != 0;
+    return remove_stepped(RemoveDirectoryW(tree->path), steps);
 }
 
 /* Runs fn on path, or with skip_child set on each top-level child but that one. */
@@ -385,24 +432,24 @@ static bool tree_walk_top(const char *path, const char *skip_child,
     return ok;
 }
 
-bool nk_platform_tree_size(const char *path, const char *skip_child, uint64_t *out_bytes) {
-    if (!out_bytes) return false;
-    *out_bytes = 0;
-    return tree_walk_top(path, skip_child, tree_size_at, out_bytes, NULL);
+bool nk_platform_remove_tree_steps(const char *path, const char *skip_child,
+                                   NkRemoveStepFn step, void *ctx) {
+    RemoveSteps steps = {step, ctx};
+    bool kept = false;
+    if (!tree_walk_top(path, skip_child, tree_remove_at, &steps, &kept)) return false;
+    if (!skip_child || kept) return true;
+    /* Nothing was kept: the emptied directory goes too. */
+    return tree_walk_top(path, NULL, tree_remove_at, &steps, NULL);
 }
 
 bool nk_platform_remove_tree(const char *path, const char *skip_child) {
-    bool kept = false;
-    if (!tree_walk_top(path, skip_child, tree_remove_at, NULL, &kept)) return false;
-    if (!skip_child || kept) return true;
-    /* Nothing was kept: the emptied directory goes too. */
-    return tree_walk_top(path, NULL, tree_remove_at, NULL, NULL);
+    return nk_platform_remove_tree_steps(path, skip_child, NULL, NULL);
 }
 
 bool nk_platform_remove_empty_dir(const char *path) {
     WCHAR wpath[32768];
     DWORD attributes;
-    if (!path || !*path || !utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(wpath[0]))) {
+    if (!path || !*path || !file_path(path, wpath, sizeof(wpath) / sizeof(wpath[0]))) {
         return false;
     }
     attributes = GetFileAttributesW(wpath);
@@ -415,24 +462,56 @@ bool nk_platform_remove_empty_dir(const char *path) {
     return RemoveDirectoryW(wpath) != 0;
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+static char s_test_broken_listing[256];
+
+void nk_platform_test_break_listing(const char *folder_name) {
+    snprintf(s_test_broken_listing, sizeof(s_test_broken_listing), "%s",
+             folder_name ? folder_name : "");
+}
+
+static bool test_listing_breaks(const char *dir, size_t listed) {
+    const char *name = strrchr(dir, '\\');
+    if (!listed || !s_test_broken_listing[0] || !name ||
+        strcmp(name + 1, s_test_broken_listing) != 0) return false;
+    SetLastError(ERROR_READ_FAULT);
+    return true;
+}
+#endif
+
+/* FindNextFileW: false at the end with ERROR_NO_MORE_FILES, or with the read error. */
+static bool listing_next(HANDLE find, WIN32_FIND_DATAW *data, const char *dir, size_t listed) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (test_listing_breaks(dir, listed)) return false;
+#else
+    (void)dir;
+    (void)listed;
+#endif
+    return FindNextFileW(find, data) != 0;
+}
+
 bool nk_platform_list_files(const char *dir, NkDirFileFn fn, void *ctx) {
     if (!dir || !*dir || !fn) return false;
     char pattern[32768];
     int written = snprintf(pattern, sizeof(pattern), "%s\\*", dir);
     if (written < 0 || (size_t)written >= sizeof(pattern)) return false;
     WCHAR wpattern[32768];
-    if (!utf8_to_wide(pattern, wpattern, sizeof(wpattern) / sizeof(WCHAR))) return false;
+    if (!file_path(pattern, wpattern, sizeof(wpattern) / sizeof(WCHAR))) return false;
     WIN32_FIND_DATAW data;
     HANDLE find = FindFirstFileW(wpattern, &data);
     if (find == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    bool stopped = false;
+    size_t listed = 0u;
     do {
         if (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        ++listed;
         char name[1024];
         if (!wide_to_utf8(data.cFileName, name, sizeof(name))) continue;
-        if (!fn(name, ctx)) break;
-    } while (FindNextFileW(find, &data));
+        stopped = !fn(name, ctx);
+    } while (!stopped && listing_next(find, &data, dir, listed));
+    const bool whole = stopped || GetLastError() == ERROR_NO_MORE_FILES;
     FindClose(find);
-    return true;
+    return whole;
 }
 
 /* Count or report skipped entries only for strict walks. */
@@ -453,17 +532,19 @@ static bool win32_list_dir(const char *dir, NkDirEntryFn fn, void *ctx, size_t *
     if (pattern && wpattern) {
         int written = snprintf(pattern, WIDE_PATTERN_CHARS, "%s\\*", dir);
         if (written > 0 && written < WIDE_PATTERN_CHARS &&
-            utf8_to_wide(pattern, wpattern, WIDE_PATTERN_CHARS)) {
+            file_path(pattern, wpattern, WIDE_PATTERN_CHARS)) {
             WIN32_FIND_DATAW data;
             HANDLE find = FindFirstFileW(wpattern, &data);
             if (find == INVALID_HANDLE_VALUE) {
                 ok = GetLastError() == ERROR_FILE_NOT_FOUND;
             } else {
                 bool stopped = false;
+                size_t listed = 0u;
                 ok = true;
                 do {
                     if (wcscmp(data.cFileName, L".") == 0 ||
                         wcscmp(data.cFileName, L"..") == 0) continue;
+                    ++listed;
                     const bool usable = !(data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
                                         (!strict || !(data.dwFileAttributes & cloud));
                     if (!usable) {
@@ -487,7 +568,7 @@ static bool win32_list_dir(const char *dir, NkDirEntryFn fn, void *ctx, size_t *
                         stopped = true;
                         break;
                     }
-                } while (FindNextFileW(find, &data));
+                } while (listing_next(find, &data, dir, listed));
                 if (strict && !stopped && GetLastError() != ERROR_NO_MORE_FILES) ok = false;
                 FindClose(find);
             }
@@ -519,6 +600,31 @@ static bool reparse_tag_is_link(DWORD tag) {
     return tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT;
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+static bool s_test_no_file_ids;
+
+void nk_platform_test_set_no_file_ids(bool refuse) {
+    s_test_no_file_ids = refuse;
+}
+#endif
+
+static BOOL listing_read(HANDLE folder, FILE_INFO_BY_HANDLE_CLASS level, void *out, DWORD size) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (s_test_no_file_ids && level != FileFullDirectoryInfo &&
+        level != FileFullDirectoryRestartInfo) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+#endif
+    return GetFileInformationByHandleEx(folder, level, out, size);
+}
+
+/* What a file system answers a listing level it does not have with. */
+static bool listing_level_missing(DWORD error) {
+    return error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_SUPPORTED ||
+           error == ERROR_INVALID_LEVEL || error == ERROR_INVALID_FUNCTION;
+}
+
 /* One folder handle returns names, sizes, attributes and file IDs in batches, so
    the walk makes no call per file. */
 bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn skipped_name,
@@ -546,26 +652,25 @@ bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn sk
     }
     if (handle != INVALID_HANDLE_VALUE && GetFileInformationByHandle(handle, &folder)) {
         /* 128-bit file IDs (ReFS needs them); a file system without that level
-           gives NTFS's 64-bit IDs. */
+           gives NTFS's 64-bit IDs, and one without file IDs gives names and sizes. */
         FILE_INFO_BY_HANDLE_CLASS level = FileIdExtdDirectoryInfo;
-        bool extended = true, first = true, stopped = false;
+        bool extended = true, plain = false, first = true, stopped = false;
         ok = true;
         while (!stopped) {
-            if (!GetFileInformationByHandleEx(handle, level, listing, LISTING_BYTES)) {
+            if (!listing_read(handle, level, listing, LISTING_BYTES)) {
                 DWORD error = GetLastError();
                 if (error == ERROR_NO_MORE_FILES || (first && error == ERROR_FILE_NOT_FOUND)) break;
-                if (first && extended && (error == ERROR_INVALID_PARAMETER ||
-                                          error == ERROR_NOT_SUPPORTED ||
-                                          error == ERROR_INVALID_LEVEL)) {
+                if (first && !plain && listing_level_missing(error)) {
+                    plain = !extended;
                     extended = false;
-                    level = FileIdBothDirectoryRestartInfo;
+                    level = plain ? FileFullDirectoryRestartInfo : FileIdBothDirectoryRestartInfo;
                     continue;
                 }
                 ok = false;
                 break;
             }
             first = false;
-            if (!extended) level = FileIdBothDirectoryInfo;
+            if (!extended) level = plain ? FileFullDirectoryInfo : FileIdBothDirectoryInfo;
             for (size_t offset = 0u; offset < LISTING_BYTES;) {
                 const unsigned char *at = listing + offset;
                 DWORD next, attributes, name_bytes, tag;
@@ -581,9 +686,20 @@ bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn sk
                     name_bytes = info->FileNameLength;
                     tag = info->ReparsePointTag;
                     end = info->EndOfFile.QuadPart;
+                    entry.written = (uint64_t)info->LastWriteTime.QuadPart;
+                    entry.changed = (uint64_t)info->ChangeTime.QuadPart;
                     wide = info->FileName;
                     memcpy(&entry.id_low, info->FileId.Identifier, 8u);
                     memcpy(&entry.id_high, info->FileId.Identifier + 8, 8u);
+                } else if (plain) {
+                    const FILE_FULL_DIR_INFO *info = (const FILE_FULL_DIR_INFO *)at;
+                    next = info->NextEntryOffset;
+                    attributes = info->FileAttributes;
+                    name_bytes = info->FileNameLength;
+                    /* EaSize holds the reparse tag here too (MS-FSCC 2.4.14). */
+                    tag = info->EaSize;
+                    end = info->EndOfFile.QuadPart;
+                    wide = info->FileName;
                 } else {
                     const FILE_ID_BOTH_DIR_INFO *info = (const FILE_ID_BOTH_DIR_INFO *)at;
                     next = info->NextEntryOffset;
@@ -592,6 +708,8 @@ bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn sk
                     /* EaSize holds the reparse tag of a reparse point (MS-FSCC 2.4.17). */
                     tag = info->EaSize;
                     end = info->EndOfFile.QuadPart;
+                    entry.written = (uint64_t)info->LastWriteTime.QuadPart;
+                    entry.changed = (uint64_t)info->ChangeTime.QuadPart;
                     wide = info->FileName;
                     entry.id_low = (uint64_t)info->FileId.QuadPart;
                 }
@@ -600,7 +718,14 @@ bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn sk
                                                               units, name, (int)sizeof(name) - 1,
                                                               NULL, NULL)
                                         : 0;
-                /* A name this build cannot carry fails the listing, as in the strict walk. */
+                /* Windows allows a name with half a UTF-16 pair, which has no UTF-8 form and so
+                   no path here: the entry is one the listing cannot size, its bad half shown as
+                   U+FFFD. */
+                const bool usable = written > 0;
+                if (!usable && units > 0) {
+                    written = WideCharToMultiByte(CP_UTF8, 0, wide, units, name,
+                                                  (int)sizeof(name) - 1, NULL, NULL);
+                }
                 if (written <= 0) {
                     ok = false;
                     stopped = true;
@@ -610,7 +735,9 @@ bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn sk
                 if (strcmp(name, ".") != 0 && strcmp(name, "..") != 0) {
                     bool sized = true;
                     entry.name = name;
-                    if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+                    if (!usable) {
+                        sized = false;
+                    } else if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) {
                         sized = reparse_tag_is_link(tag);
                         entry.kind = NK_DIR_ENTRY_LINK;
                         entry.id_low = entry.id_high = 0u;
@@ -628,6 +755,13 @@ bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn sk
                         stopped = true;
                         break;
                     }
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+                    if (test_listing_breaks(dir, 1u)) {
+                        ok = false;
+                        stopped = true;
+                        break;
+                    }
+#endif
                 }
                 if (next == 0u) break;
                 offset += next;
@@ -640,8 +774,218 @@ bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn sk
     return ok;
 }
 
+/* One walk of nk_platform_tree_tally: the folder it is in as an extended-length
+   UTF-8 path, cut back after each level. */
+typedef struct {
+    NkTreeTally *tally;
+    char *path;
+    size_t cap, top_length;
+    WCHAR *wide; /* a file's path, to ask for its number of names */
+    const char *skip_child;
+    uint32_t walk;
+    bool ok;
+} TreeTallyWalk;
+
+/* A sum past 64 bits fails the walk: every total made of these names then fits too. */
+static bool tree_tally_add(NkTreeTally *tally, const NkTreeName *name) {
+    if (tally->stop && tally->stop(tally->stop_ctx)) return false;
+    if (name->bytes > UINT64_MAX - tally->name_bytes) return false;
+    if (tally->count == tally->capacity) {
+        size_t capacity = tally->capacity ? tally->capacity * 2u : 256u;
+        NkTreeName *grown = (NkTreeName *)realloc(tally->names, capacity * sizeof(*grown));
+        if (!grown) return false;
+        tally->names = grown;
+        tally->capacity = capacity;
+    }
+    tally->names[tally->count++] = *name;
+    tally->name_bytes += name->bytes;
+    return true;
+}
+
+/* An entry the listing cannot size adds no bytes. */
+static bool tree_tally_skipped(const char *name, void *ctx) {
+    (void)name;
+    ((TreeTallyWalk *)ctx)->tally->unsized++;
+    return true;
+}
+
+/* The listing carries no number of names, so the file at w->path is asked for it.
+   False, with *links unchanged, when the file cannot be opened for that. */
+static bool tree_tally_links(TreeTallyWalk *w, uint32_t *links) {
+    BY_HANDLE_FILE_INFORMATION info;
+    HANDLE handle;
+    BOOL ok;
+    if (!file_path(w->path, w->wide, TREE_PATH_CAP)) return false;
+    handle = CreateFileW(w->wide, FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                         OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                         NULL);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    ok = GetFileInformationByHandle(handle, &info);
+    CloseHandle(handle);
+    if (ok) *links = info.nNumberOfLinks;
+    return ok != 0;
+}
+
+/* A file that is a walk's top has no listing to give its identity: the same volume and file ID
+   (128 bits where the file system has them) come from the file. It keeps none, and counts as a
+   file of its own, when it cannot be opened. */
+static void tree_tally_identify(const WCHAR *path, NkTreeName *name) {
+    BY_HANDLE_FILE_INFORMATION info;
+    FILE_ID_INFO id;
+    HANDLE handle = CreateFileW(path, FILE_READ_ATTRIBUTES,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                OPEN_EXISTING,
+                                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (handle == INVALID_HANDLE_VALUE) return;
+    if (GetFileInformationByHandle(handle, &info)) {
+        name->id_low = ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+        if (GetFileInformationByHandleEx(handle, FileIdInfo, &id, sizeof(id))) {
+            memcpy(&name->id_low, id.FileId.Identifier, 8u);
+            memcpy(&name->id_high, id.FileId.Identifier + 8, 8u);
+        }
+        if (name->id_low | name->id_high) name->volume = info.dwVolumeSerialNumber;
+        name->links = info.nNumberOfLinks;
+    }
+    CloseHandle(handle);
+}
+
+static bool tree_tally_entry(const NkDirSizedEntry *entry, void *ctx) {
+    TreeTallyWalk *w = (TreeTallyWalk *)ctx;
+    size_t length = strlen(w->path);
+    int n;
+    if (entry->kind == NK_DIR_ENTRY_LINK ||
+        (length == w->top_length && w->skip_child && _stricmp(entry->name, w->skip_child) == 0))
+        return true;
+    n = snprintf(w->path + length, w->cap - length, "\\%s", entry->name);
+    if (n <= 0 || (size_t)n >= w->cap - length) {
+        w->ok = false;
+    } else if (entry->kind == NK_DIR_ENTRY_DIR) {
+        w->ok = nk_platform_list_dir_sized(w->path, tree_tally_entry, tree_tally_skipped, w) &&
+                w->ok;
+    } else {
+        NkTreeName name = {entry->volume, entry->id_high, entry->id_low, entry->bytes, 0u, w->walk};
+        /* A file that cannot be opened for its number of names (one another program is
+           deleting, or one gone since the listing) keeps 0, not known, and counts as the
+           listing sized it, as if every name it has were in the walks. Failing the walk
+           instead would count nothing of the whole folder for that one file. */
+        if (w->tally->want_links) (void)tree_tally_links(w, &name.links);
+        w->ok = tree_tally_add(w->tally, &name);
+    }
+    w->path[length] = '\0';
+    return w->ok;
+}
+
+/* The walk keeps the extended-length form of path, so a tree deeper than MAX_PATH
+   is listed and its files opened. */
+bool nk_platform_tree_tally(NkTreeTally *tally, const char *path, const char *skip_child,
+                            uint32_t walk) {
+    TreePath tree = {NULL, 0u};
+    TreeTallyWalk w;
+    uint64_t size = 0u, name_bytes;
+    NkEntryKind kind = NK_ENTRY_UNKNOWN;
+    size_t count, unsized;
+    bool ok = false;
+    if (!tally || !path || !*path || walk >= 32u) return false;
+    count = tally->count;
+    unsized = tally->unsized;
+    name_bytes = tally->name_bytes;
+    memset(&w, 0, sizeof(w));
+    w.cap = TREE_PATH_CAP * 3u;
+    tree.path = (WCHAR *)malloc(TREE_PATH_CAP * sizeof(WCHAR));
+    if (tree.path && utf8_to_wide(path, tree.path, TREE_PATH_CAP)) {
+        tree.length = wcslen(tree.path);
+        if (tree_path_extend(&tree)) kind = inspect_entry_wide(tree.path, &size);
+    }
+    if (kind == NK_ENTRY_FILE) {
+        NkTreeName name = {0u, 0u, 0u, size, 0u, walk};
+        if (tally->want_links) tree_tally_identify(tree.path, &name);
+        ok = tree_tally_add(tally, &name);
+    } else if (kind == NK_ENTRY_DIRECTORY) {
+        w.tally = tally;
+        w.skip_child = skip_child;
+        w.walk = walk;
+        w.ok = true;
+        w.path = (char *)malloc(w.cap);
+        w.wide = (WCHAR *)malloc(TREE_PATH_CAP * sizeof(WCHAR));
+        ok = w.path && w.wide && wide_to_utf8(tree.path, w.path, w.cap);
+        if (ok) {
+            w.top_length = strlen(w.path);
+            ok = nk_platform_list_dir_sized(w.path, tree_tally_entry, tree_tally_skipped, &w) &&
+                 w.ok;
+        }
+    } else {
+        ok = kind != NK_ENTRY_UNKNOWN;
+    }
+    free(w.path);
+    free(w.wide);
+    free(tree.path);
+    if (!ok) {
+        tally->count = count;
+        tally->unsized = unsized;
+        tally->name_bytes = name_bytes;
+    }
+    return ok;
+}
+
+static bool tree_name_identified(const NkTreeName *name) {
+    return (name->volume | name->id_high | name->id_low) != 0u;
+}
+
+static int tree_name_order(const void *a, const void *b) {
+    const NkTreeName *x = (const NkTreeName *)a, *y = (const NkTreeName *)b;
+    if (x->volume != y->volume) return x->volume < y->volume ? -1 : 1;
+    if (x->id_high != y->id_high) return x->id_high < y->id_high ? -1 : 1;
+    if (x->id_low != y->id_low) return x->id_low < y->id_low ? -1 : 1;
+    return 0;
+}
+
+/* The names of one file sort next to each other. A name with no identity is a
+   file of its own. */
+void nk_platform_tree_tally_files(NkTreeTally *tally, NkTreeFileFn fn, void *ctx) {
+    if (!tally || !fn) return;
+    if (tally->count > 1u) qsort(tally->names, tally->count, sizeof(*tally->names), tree_name_order);
+    for (size_t i = 0u; i < tally->count;) {
+        const NkTreeName *file = &tally->names[i];
+        uint32_t walks = 0u, names = 0u, links = 0u;
+        do {
+            walks |= 1u << tally->names[i].walk;
+            if (tally->names[i].links > links) links = tally->names[i].links;
+            ++names;
+            ++i;
+        } while (i < tally->count && tree_name_identified(file) &&
+                 tree_name_order(file, &tally->names[i]) == 0);
+        fn(file->bytes, walks, links == 0u || names >= links, ctx);
+    }
+}
+
+void nk_platform_tree_tally_free(NkTreeTally *tally) {
+    if (!tally) return;
+    free(tally->names);
+    memset(tally, 0, sizeof(*tally));
+}
+
+static void tree_size_file(uint64_t bytes, uint32_t walks, bool every_name, void *ctx) {
+    (void)walks;
+    (void)every_name;
+    *(uint64_t *)ctx += bytes;
+}
+
+bool nk_platform_tree_size(const char *path, const char *skip_child, uint64_t *out_bytes) {
+    NkTreeTally tally;
+    bool ok;
+    if (!out_bytes) return false;
+    *out_bytes = 0;
+    memset(&tally, 0, sizeof(tally));
+    ok = nk_platform_tree_tally(&tally, path, skip_child, 0u);
+    if (ok) nk_platform_tree_tally_files(&tally, tree_size_file, out_bytes);
+    nk_platform_tree_tally_free(&tally);
+    return ok;
+}
+
 bool nk_platform_sync_file(FILE *f) {
-    if (!f || fflush(f) != 0) return false;
+    /* A flush that failed before this one emptied the buffer, so only ferror still knows of it. */
+    if (!f || fflush(f) != 0 || ferror(f)) return false;
     intptr_t os = _get_osfhandle(_fileno(f));
     if (os == -1) return false;
     return FlushFileBuffers((HANDLE)os) != 0;
@@ -658,8 +1002,33 @@ bool nk_platform_random_bytes(void *out, size_t n) {
     return true;
 }
 
+/* FlushFileBuffers answers one of these when the file system has no flush for a directory,
+   as fsync answers EINVAL on POSIX. Any other error is a flush that failed. Measured on
+   Windows 11 (#5447): NTFS flushes, a folder of an SMB share answers ERROR_INVALID_FUNCTION. */
+static bool win32_directory_flush_unsupported(DWORD error) {
+    return error == ERROR_INVALID_FUNCTION || error == ERROR_NOT_SUPPORTED ||
+           error == ERROR_INVALID_PARAMETER;
+}
+
+bool nk_platform_win32_sync_dir_with(const char *dir, int (__stdcall *flush)(void *handle)) {
+    WCHAR wdir[32768];
+    if (!dir || !*dir || !file_path(dir, wdir, sizeof(wdir) / sizeof(wdir[0]))) return false;
+    /* The directory handle needs write access for FlushFileBuffers. */
+    HANDLE handle = CreateFileW(wdir, FILE_ADD_FILE | FILE_READ_ATTRIBUTES,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info;
+    bool synced = GetFileInformationByHandle(handle, &info) &&
+                  (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                  (flush(handle) != 0 ||
+                   win32_directory_flush_unsupported(GetLastError()));
+    CloseHandle(handle);
+    return synced;
+}
+
 bool nk_platform_sync_dir(const char *dir) {
-    return nk_platform_dir_exists(dir);
+    return nk_platform_win32_sync_dir_with(dir, FlushFileBuffers);
 }
 
 /* Stops a card reader with no card raising a system dialog while the calling thread works on
@@ -712,7 +1081,7 @@ void nk_platform_list_drive_roots(NkDirFileFn fn, void *ctx) {
 int64_t nk_platform_get_file_size(const char *path) {
     if (!path) return -1;
     WCHAR wpath[32768];
-    if (!utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(WCHAR))) return -1;
+    if (!file_path(path, wpath, sizeof(wpath) / sizeof(WCHAR))) return -1;
     WIN32_FILE_ATTRIBUTE_DATA fad;
     if (!GetFileAttributesExW(wpath, GetFileExInfoStandard, &fad)) {
         return -1;
@@ -726,22 +1095,48 @@ int64_t nk_platform_get_file_size(const char *path) {
 bool nk_platform_mkdir_p(const char *dir_path) {
     if (!dir_path || !*dir_path) return false;
     WCHAR wpath[32768];
-    if (!utf8_to_wide(dir_path, wpath, sizeof(wpath) / sizeof(WCHAR))) return false;
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (classic_limits && nk_platform_path_exceeds_limit(dir_path, true)) return false;
+#endif
+    if (!file_path(dir_path, wpath, sizeof(wpath) / sizeof(WCHAR))) return false;
 
-    for (WCHAR *p = wpath + 1; *p; p++) {
+    /* The first missing folder that could not be made is why the rest could not. A prefix
+       that is no folder, such as the server of a network path, fails too: a folder found or
+       made below it shows that it was not the cause. */
+    DWORD cause = ERROR_SUCCESS;
+    WCHAR *start = wpath;
+    if (wcsncmp(start, L"\\\\?\\", 4) == 0) start += 4;
+    if ((start != wpath && wcsncmp(start, L"UNC\\", 4) == 0) ||
+        (start == wpath && wcsncmp(start, L"\\\\", 2) == 0)) {
+        /* Neither the server nor the share is a folder we can create. */
+        start += start == wpath ? 2 : 4;
+        for (unsigned part = 0; part < 2; ++part) {
+            start += wcscspn(start, L"\\");
+            if (*start) ++start;
+        }
+    }
+    for (WCHAR *p = start; *p; p++) {
         if (*p == L'/' || *p == L'\\') {
             WCHAR orig = *p;
             *p = L'\0';
             size_t sublen = wcslen(wpath);
             if (sublen > 2 && wpath[sublen - 1] != L':') {
-                CreateDirectoryW(wpath, NULL);
+                DWORD failed = CreateDirectoryW(wpath, NULL) ? ERROR_SUCCESS : GetLastError();
+                if (failed == ERROR_SUCCESS || failed == ERROR_ALREADY_EXISTS ||
+                    GetFileAttributesW(wpath) != INVALID_FILE_ATTRIBUTES) {
+                    cause = ERROR_SUCCESS;
+                } else if (cause == ERROR_SUCCESS) {
+                    cause = failed;
+                }
             }
             *p = orig;
         }
     }
-    CreateDirectoryW(wpath, NULL);
+    if (!CreateDirectoryW(wpath, NULL) && cause == ERROR_SUCCESS) cause = GetLastError();
     DWORD attrs = GetFileAttributesW(wpath);
-    return (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY));
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) return true;
+    if (cause != ERROR_SUCCESS) SetLastError(cause);
+    return false;
 }
 
 /* RtlAreLongPathsEnabled (Windows 10 1607 and later) is true only when both the
@@ -757,20 +1152,26 @@ static bool win32_long_paths_enabled(void) {
     return enabled() != 0;
 }
 
+bool nk_platform_external_path_too_long(const char *path, bool build) {
+    WCHAR wide[32768];
+    if (!path || !*path || (!build && win32_long_paths_enabled())) return false;
+    if (!utf8_to_wide(path, wide, 32768)) return true;
+    DWORD need = GetFullPathNameW(wide, 0, NULL, NULL);
+    return !need || need > (build ? MAX_PATH - 12u : MAX_PATH);
+}
+
 bool nk_platform_path_exceeds_limit(const char *path, bool is_directory) {
     if (!path || !*path) return false;
-    WCHAR wpath[32768];
-    if (!utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(WCHAR))) return false;
-    /* The extended-length form is not held to MAX_PATH. */
-    if (wcsncmp(wpath, L"\\\\?\\", 4) == 0) return false;
-    if (win32_long_paths_enabled()) return false;
-    /* A relative path is held to the limit as the full path it names. */
-    DWORD length = GetFullPathNameW(wpath, 0, NULL, NULL);
-    if (length == 0) length = (DWORD)wcslen(wpath) + 1u;
-    length -= 1u; /* the size it reports counts the terminator */
-    /* CreateDirectoryW keeps room for an 8.3 file name inside a new directory. */
-    DWORD limit = is_directory ? MAX_PATH - 12u : MAX_PATH;
-    return length + 1u > limit;
+    WCHAR wide[32768];
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (classic_limits && strncmp(path, "\\\\?\\", 4) != 0 && utf8_to_wide(path, wide, 32768))
+        return GetFullPathNameW(wide, 0, NULL, NULL) > (is_directory ? MAX_PATH - 12u : MAX_PATH);
+#endif
+    (void)is_directory;
+    if (!nk_win32_path(path, wide, 32768))
+        return GetLastError() == ERROR_FILENAME_EXCED_RANGE ||
+               GetLastError() == ERROR_INSUFFICIENT_BUFFER;
+    return false;
 }
 
 bool nk_platform_mkdir_p_private(const char *dir_path) {
@@ -780,11 +1181,22 @@ bool nk_platform_mkdir_p_private(const char *dir_path) {
     return nk_platform_mkdir_p(dir_path);
 }
 
+int nk_platform_mkdir_exclusive_private(const char *dir_path) {
+    if (!dir_path || !*dir_path) return -1;
+    WCHAR wpath[32768];
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (classic_limits && nk_platform_path_exceeds_limit(dir_path, true)) return -1;
+#endif
+    if (!file_path(dir_path, wpath, sizeof(wpath) / sizeof(wpath[0]))) return -1;
+    if (CreateDirectoryW(wpath, NULL)) return 0;
+    return GetLastError() == ERROR_ALREADY_EXISTS ? 1 : -1;
+}
+
 FILE *nk_platform_fopen_private(const char *path, const char *mode) {
     if (!path || !mode || mode[0] != 'w' || strchr(mode, '+') != NULL) return NULL;
     WCHAR wpath[32768];
     WCHAR wmode[32];
-    if (!utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(wpath[0])) ||
+    if (!file_path(path, wpath, sizeof(wpath) / sizeof(wpath[0])) ||
         !utf8_to_wide(mode, wmode, sizeof(wmode) / sizeof(wmode[0]))) return NULL;
     if (!strchr(mode, 'x')) return _wfopen(wpath, wmode);
     /* CREATE_NEW, not the CRT's "x": an older msvcrt.dll refuses that mode letter. It fails
@@ -1229,7 +1641,7 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
     lock->fd = -1;
     WCHAR wpath[32768];
     lock->failure = NK_FILE_LOCK_IO;
-    if (!path || !*path || !utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(wpath[0]))) {
+    if (!path || !*path || !file_path(path, wpath, sizeof(wpath) / sizeof(wpath[0]))) {
         return false;
     }
     /* Shared opens: the other holders open the same file while this one is open. A holder
@@ -1280,6 +1692,46 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
     return true;
 }
 
+bool nk_platform_file_lock_probe_existing(const char *path, NkFileLockFailure *failure) {
+    NkFileLockFailure unused;
+    if (!failure) failure = &unused;
+    *failure = NK_FILE_LOCK_IO;
+    WCHAR wpath[32768];
+    if (!path || !*path || !file_path(path, wpath, sizeof(wpath) / sizeof(wpath[0]))) {
+        return false;
+    }
+    /* Inspect the opened entry itself. A missing name or a reparse point cannot
+       confirm that this build lock is free. */
+    HANDLE handle = CreateFileW(wpath, GENERIC_READ | GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(handle, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
+        GetFileType(handle) != FILE_TYPE_DISK) {
+        CloseHandle(handle);
+        return false;
+    }
+    OVERLAPPED at_zero;
+    memset(&at_zero, 0, sizeof(at_zero));
+    if (!LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0,
+                    &at_zero)) {
+        if (GetLastError() == ERROR_LOCK_VIOLATION) *failure = NK_FILE_LOCK_HELD;
+        CloseHandle(handle);
+        return false;
+    }
+    FILE_STANDARD_INFO standard;
+    bool same = GetFileInformationByHandleEx(handle, FileStandardInfo, &standard,
+                                             sizeof(standard)) &&
+                !standard.DeletePending && standard.NumberOfLinks != 0;
+    UnlockFileEx(handle, 0, 1, 0, &at_zero);
+    CloseHandle(handle);
+    if (!same) return false;
+    *failure = NK_FILE_LOCK_OK;
+    return true;
+}
+
 void nk_platform_file_lock_release(NkFileLock *lock) {
     if (!lock || !lock->held) return;
     OVERLAPPED at_zero;
@@ -1293,6 +1745,10 @@ void nk_platform_file_lock_release(NkFileLock *lock) {
 /* Nothing inherits the handle here: dropping it releases the lock. */
 void nk_platform_file_lock_drop(NkFileLock *lock) {
     nk_platform_file_lock_release(lock);
+}
+
+void nk_platform_sleep_ms(unsigned ms) {
+    Sleep(ms < 1000u ? ms : 999u);
 }
 
 /* FNV-1a over the name as Windows compares paths: ASCII case folded, '/' read as '\\', and
@@ -1830,12 +2286,16 @@ bool nk_platform_title_holds_launch_lock(void) {
     return true;
 }
 
-bool nk_platform_spawn_process_at_priority(
+/* The spawn itself. relay_write, when not NULL, is the inheritable write end of a relayed
+   game's output pipe (nk_platform_spawn_relayed_process): the child's stdout and stderr, in
+   place of output_log_path. The caller keeps and closes it. */
+static bool win32_spawn_child(
     const char *executable_path,
     const char * const *argv,
     const char * const *envp,
     const char *working_directory,
     const char *output_log_path,
+    HANDLE relay_write,
     NkProcessPriority priority,
     NkProcessHandle *out_process
 ) {
@@ -1901,9 +2361,11 @@ bool nk_platform_spawn_process_at_priority(
     }
 
     HANDLE h_output = h_null;
-    if (output_log_path && output_log_path[0]) {
+    if (relay_write) {
+        h_output = relay_write;
+    } else if (output_log_path && output_log_path[0]) {
         WCHAR wlog[32768];
-        if (!utf8_to_wide(output_log_path, wlog,
+        if (!file_path(output_log_path, wlog,
                           sizeof(wlog) / sizeof(WCHAR))) {
             CloseHandle(h_null);
             free(wenv_block);
@@ -1929,7 +2391,7 @@ bool nk_platform_spawn_process_at_priority(
     SIZE_T attribute_list_size = 0;
     (void)InitializeProcThreadAttributeList(NULL, 1, 0, &attribute_list_size);
     if (attribute_list_size == 0) {
-        if (h_output != h_null) CloseHandle(h_output);
+        if (h_output != h_null && h_output != relay_write) CloseHandle(h_output);
         CloseHandle(h_null);
         free(wenv_block);
         return false;
@@ -1940,7 +2402,7 @@ bool nk_platform_spawn_process_at_priority(
         !InitializeProcThreadAttributeList(attribute_list, 1, 0,
                                            &attribute_list_size)) {
         free(attribute_list);
-        if (h_output != h_null) CloseHandle(h_output);
+        if (h_output != h_null && h_output != relay_write) CloseHandle(h_output);
         CloseHandle(h_null);
         free(wenv_block);
         return false;
@@ -1952,7 +2414,7 @@ bool nk_platform_spawn_process_at_priority(
                                    NULL, NULL)) {
         DeleteProcThreadAttributeList(attribute_list);
         free(attribute_list);
-        if (h_output != h_null) CloseHandle(h_output);
+        if (h_output != h_null && h_output != relay_write) CloseHandle(h_output);
         CloseHandle(h_null);
         free(wenv_block);
         return false;
@@ -2000,7 +2462,7 @@ bool nk_platform_spawn_process_at_priority(
 
     DeleteProcThreadAttributeList(attribute_list);
     free(attribute_list);
-    if (h_output != h_null) CloseHandle(h_output);
+    if (h_output != h_null && h_output != relay_write) CloseHandle(h_output);
     CloseHandle(h_null);
 
     if (wenv_block) {
@@ -2058,6 +2520,19 @@ bool nk_platform_spawn_process_at_priority(
     return true;
 }
 
+bool nk_platform_spawn_process_at_priority(
+    const char *executable_path,
+    const char * const *argv,
+    const char * const *envp,
+    const char *working_directory,
+    const char *output_log_path,
+    NkProcessPriority priority,
+    NkProcessHandle *out_process
+) {
+    return win32_spawn_child(executable_path, argv, envp, working_directory, output_log_path,
+                             NULL, priority, out_process);
+}
+
 #ifndef ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION
 #define ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION 4551L
 #endif
@@ -2101,14 +2576,22 @@ bool nk_platform_describe_os_error(int os_error, char *out, size_t out_size) {
 bool nk_platform_spawn_tool(const char *executable_path, const char * const *argv,
                             const char * const *envp, const char *working_directory,
                             const char *output_log_path, NkProcessHandle *out_process) {
-    return nk_platform_spawn_process(executable_path, argv, envp, working_directory,
-                                     output_log_path, out_process);
+    return nk_platform_spawn_tool_at_priority(executable_path, argv, envp, working_directory,
+                                              output_log_path, NK_PROCESS_PRIORITY_NORMAL,
+                                              out_process);
 }
 
 bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char * const *argv,
                                         const char * const *envp, const char *working_directory,
                                         const char *output_log_path, NkProcessPriority priority,
                                         NkProcessHandle *out_process) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (executable_path && out_process && !nk_launch_test_spawn_allowed(executable_path)) {
+        memset(out_process, 0, sizeof(*out_process));
+        out_process->spawn_error = nk_launch_test_spawn_error(ERROR_ACCESS_DENIED);
+        return false;
+    }
+#endif
     return nk_platform_spawn_process_at_priority(executable_path, argv, envp, working_directory,
                                                  output_log_path, priority, out_process);
 }
@@ -2132,10 +2615,13 @@ bool nk_platform_path_is_tool_in_dir(const char *dir, const char *path) {
     return false;
 }
 
+static void win32_process_force_again(NkProcessHandle *process);
+
 bool nk_platform_is_process_running(NkProcessHandle *process) {
     if (!process || !process->native_handle || !process->is_active) return false;
     DWORD res = WaitForSingleObject((HANDLE)process->native_handle, 0);
     if (res == WAIT_TIMEOUT) {
+        win32_process_force_again(process);
         return true;
     }
     process->is_active = false;
@@ -2203,7 +2689,7 @@ bool nk_platform_absolute_path(const char *path, char *out_path, size_t max_len)
 bool nk_platform_real_path(const char *path, char *out_path, size_t max_len) {
     if (!path || !*path || !out_path || max_len == 0) return false;
     WCHAR *wpath = (WCHAR *)malloc(NK_FINAL_PATH_CHARS * sizeof(WCHAR));
-    if (!wpath || !utf8_to_wide(path, wpath, NK_FINAL_PATH_CHARS)) {
+    if (!wpath || !file_path(path, wpath, NK_FINAL_PATH_CHARS)) {
         free(wpath);
         return false;
     }
@@ -2245,7 +2731,7 @@ bool nk_platform_volume_info(const char *path, NkVolumeKind *kind, bool *is_volu
     bool ok = real && wreal && volume &&
               nk_platform_real_path(path, real, NK_FINAL_PATH_CHARS * 3u) &&
               strlen(real) < resolved_size &&
-              utf8_to_wide(real, wreal, NK_FINAL_PATH_CHARS) &&
+              file_path(real, wreal, NK_FINAL_PATH_CHARS) &&
               GetVolumePathNameW(wreal, volume, NK_FINAL_PATH_CHARS);
     if (ok) {
         /* GetVolumePathNameW ends the root with a separator (a drive letter's or a share's root); the
@@ -2276,14 +2762,14 @@ bool nk_platform_volume_info(const char *path, NkVolumeKind *kind, bool *is_volu
 #define FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS 0x00400000
 #endif
 
-FILE *nk_platform_open_regular_file(const char *path) {
+static FILE *open_regular_file_sharing(const char *path, DWORD share) {
     if (!path || !*path) return NULL;
     WCHAR *wpath = (WCHAR *)malloc(NK_FINAL_PATH_CHARS * sizeof(WCHAR));
-    if (!wpath || !utf8_to_wide(path, wpath, NK_FINAL_PATH_CHARS)) {
+    if (!wpath || !file_path(path, wpath, NK_FINAL_PATH_CHARS)) {
         free(wpath);
         return NULL;
     }
-    HANDLE handle = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+    HANDLE handle = CreateFileW(wpath, GENERIC_READ, share, NULL, OPEN_EXISTING,
                                 FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     free(wpath);
     if (handle == INVALID_HANDLE_VALUE) return NULL;
@@ -2306,6 +2792,14 @@ FILE *nk_platform_open_regular_file(const char *path) {
     return file;
 }
 
+FILE *nk_platform_open_regular_file(const char *path) {
+    return open_regular_file_sharing(path, FILE_SHARE_READ);
+}
+
+FILE *nk_platform_open_regular_file_shared(const char *path) {
+    return open_regular_file_sharing(path, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+}
+
 bool nk_platform_file_write_time(FILE *file, NkFileWriteTime *out) {
     if (!file || !out) return false;
     const intptr_t raw = _get_osfhandle(_fileno(file));
@@ -2318,6 +2812,16 @@ bool nk_platform_file_write_time(FILE *file, NkFileWriteTime *out) {
     return true;
 }
 
+bool nk_platform_set_file_write_time(FILE *file, NkFileWriteTime when) {
+    if (!file || when.seconds < -INT64_C(11644473600) || fflush(file) != 0) return false;
+    const intptr_t raw = _get_osfhandle(_fileno(file));
+    if (raw == -1) return false;
+    const uint64_t ticks = (uint64_t)(when.seconds + INT64_C(11644473600)) * 10000000u +
+                           when.nanoseconds / 100u;
+    const FILETIME modified = {(DWORD)(ticks & 0xffffffffu), (DWORD)(ticks >> 32)};
+    return SetFileTime((HANDLE)raw, NULL, NULL, &modified) != 0;
+}
+
 FILE *nk_platform_open_read_deny_writes(const char *path, bool *opened_shared) {
     if (opened_shared) *opened_shared = false;
     if (!path || !*path) {
@@ -2325,7 +2829,7 @@ FILE *nk_platform_open_read_deny_writes(const char *path, bool *opened_shared) {
         return NULL;
     }
     WCHAR *wpath = (WCHAR *)malloc(NK_FINAL_PATH_CHARS * sizeof(WCHAR));
-    if (!wpath || !utf8_to_wide(path, wpath, NK_FINAL_PATH_CHARS)) {
+    if (!wpath || !file_path(path, wpath, NK_FINAL_PATH_CHARS)) {
         free(wpath);
         errno = EINVAL;
         return NULL;
@@ -2367,7 +2871,7 @@ void nk_platform_file_change_identity(const char *path, uint64_t *changed, uint6
     if (file_id) *file_id = 0;
     if (!path || !*path) return;
     WCHAR *wpath = (WCHAR *)malloc(NK_FINAL_PATH_CHARS * sizeof(WCHAR));
-    if (!wpath || !utf8_to_wide(path, wpath, NK_FINAL_PATH_CHARS)) {
+    if (!wpath || !file_path(path, wpath, NK_FINAL_PATH_CHARS)) {
         free(wpath);
         return;
     }
@@ -2391,18 +2895,201 @@ void nk_platform_file_change_identity(const char *path, uint64_t *changed, uint6
     CloseHandle(handle);
 }
 
+bool nk_platform_file_clock_past(uint64_t changed) {
+    for (int pauses = 0; pauses <= 100; pauses++) {
+        FILETIME stamp;
+        /* The clock NTFS stamps a change with, in the same 100 ns units. */
+        GetSystemTimeAsFileTime(&stamp);
+        const uint64_t now = ((uint64_t)stamp.dwHighDateTime << 32) | stamp.dwLowDateTime;
+        if (now > changed) return true;
+        if (changed - now > 1000000u) return false;
+        Sleep(1);
+    }
+    return false;
+}
+
+#if defined(NK_PLATFORM_HAS_STOP_TEST_SEAM)
+static int s_test_unstoppable;
+
+void nk_platform_test_set_unstoppable(int process_id) {
+    s_test_unstoppable = process_id;
+}
+#endif
+
+/* Whether a test has named this child as one the host does not end (nk_platform.h). */
+static bool win32_process_end_left_out(const NkProcessHandle *process) {
+#if defined(NK_PLATFORM_HAS_STOP_TEST_SEAM)
+    return s_test_unstoppable > 0 && s_test_unstoppable == process->process_id;
+#else
+    (void)process;
+    return false;
+#endif
+}
+
+/* ---- What a stop reaches ---------------------------------------------------------------------
+ *
+ * Windows has no request to end a program that a program without a window must honour, so a
+ * stop is the forced close at once, as it always was here. It goes to
+ *   - the job: the game was put in it before its first instruction ran, so it holds the game
+ *     and every process the game started, whatever started them in between and whether the
+ *     one that started them still runs;
+ *   - the process itself, through the handle that follows it. A handle that may not end it
+ *     (ERROR_ACCESS_DENIED) is opened again by the process's number, with that right, once
+ *     the process that has the number was created at the same instant as the handle's: the
+ *     same process, never a later owner of the number;
+ *   - the processes it started outside the job, and theirs (a handle that has no job; a
+ *     process that started others before it was put in the job): win32_process_kin.
+ * None of it needs the program's help: a program whose window does not answer, one that is
+ * suspended and one that waits in the system's own crash dialog end the same way. */
+
+static bool win32_process_created(HANDLE process, FILETIME *created) {
+    FILETIME exited, kernel, user;
+    return GetProcessTimes(process, created, &exited, &kernel, &user) != 0;
+}
+
+/* The process by its number, with the right to end it. NULL unless the process that has the
+   number now is the one the handle follows: the creation times are the same. */
+static HANDLE win32_process_reopen(const NkProcessHandle *process) {
+    FILETIME ours, theirs;
+    if (process->process_id <= 0 ||
+        !win32_process_created((HANDLE)process->native_handle, &ours)) return NULL;
+    HANDLE again = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                               (DWORD)process->process_id);
+    if (!again) return NULL;
+    if (!win32_process_created(again, &theirs) || CompareFileTime(&ours, &theirs) != 0) {
+        CloseHandle(again);
+        return NULL;
+    }
+    return again;
+}
+
+/* The forced close itself, without a wait and without a look at the process list: the job
+   and the process. */
+static void win32_process_force(NkProcessHandle *process) {
+    if (win32_process_end_left_out(process)) return;
+    if (process->job_handle) TerminateJobObject((HANDLE)process->job_handle, 1);
+    HANDLE own = (HANDLE)process->native_handle;
+    if (!own || TerminateProcess(own, 1) || GetLastError() != ERROR_ACCESS_DENIED) return;
+    /* Refused: the handle may not end it, or it is ending already. */
+    if (WaitForSingleObject(own, 0) != WAIT_TIMEOUT) return;
+    HANDLE again = win32_process_reopen(process);
+    if (!again) return;
+    TerminateProcess(again, 1);
+    CloseHandle(again);
+}
+
+/* A process the stopped one started, or one of theirs. */
+typedef struct {
+    DWORD id;
+    HANDLE handle;
+    FILETIME created;
+    bool confirmed;
+} Win32Kin;
+
+#define WIN32_KIN_MAX 64u
+#define WIN32_KIN_ROUNDS 8
+
+/* Opens the processes the stopped one started, and theirs, with the right to end them, and
+   returns how many. A process list names a process's parent by number only, and a number is
+   given out again once its process is gone, so a process counts only when
+   - its parent is the stopped process or one already held here: an open handle keeps its
+     process's number from being given out, so that number names the parent itself;
+   - it was created no earlier than that parent; and
+   - a list read after its own handle was opened still names it with that parent: from the
+     open on, its number is its own too.
+   One or more passes over the process list, so only a stop that waits anyway calls it. */
+static size_t win32_process_kin(const NkProcessHandle *process, Win32Kin *kin, size_t capacity) {
+    FILETIME root_created;
+    const DWORD root = (DWORD)process->process_id, self = GetCurrentProcessId();
+    size_t count = 0;
+    /* The number is the stopped process's own only as its handle says so. */
+    if (process->process_id <= 0 || !process->native_handle ||
+        GetProcessId((HANDLE)process->native_handle) != root ||
+        !win32_process_created((HANDLE)process->native_handle, &root_created)) return 0;
+    for (int round = 0; round < WIN32_KIN_ROUNDS; round++) {
+        HANDLE list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (list == INVALID_HANDLE_VALUE) break;
+        bool changed = false;
+        PROCESSENTRY32W entry;
+        memset(&entry, 0, sizeof(entry));
+        entry.dwSize = sizeof(entry);
+        for (BOOL more = Process32FirstW(list, &entry); more; more = Process32NextW(list, &entry)) {
+            const DWORD id = entry.th32ProcessID;
+            if (id == 0 || id == root || id == self) continue;
+            const FILETIME *parent_created = entry.th32ParentProcessID == root ? &root_created : NULL;
+            Win32Kin *held = NULL;
+            for (size_t i = 0; i < count; i++) {
+                if (kin[i].confirmed && kin[i].id == entry.th32ParentProcessID) {
+                    parent_created = &kin[i].created;
+                }
+                if (kin[i].id == id) held = &kin[i];
+            }
+            if (!parent_created) continue;
+            if (held) {
+                if (!held->confirmed && CompareFileTime(&held->created, parent_created) >= 0) {
+                    held->confirmed = true;
+                    changed = true;
+                }
+                continue;
+            }
+            if (count == capacity) continue;
+            HANDLE opened = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                        FALSE, id);
+            if (!opened) continue;
+            if (!win32_process_created(opened, &kin[count].created)) {
+                CloseHandle(opened);
+                continue;
+            }
+            kin[count].id = id;
+            kin[count].handle = opened;
+            kin[count].confirmed = false;
+            count++;
+            changed = true;
+        }
+        CloseHandle(list);
+        if (!changed) break;
+    }
+    size_t kept = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (kin[i].confirmed) kin[kept++] = kin[i];
+        else CloseHandle(kin[i].handle);
+    }
+    return kept;
+}
+
+/* The forced close again, for a process that was asked to end and that the look just before
+   this call still saw running. About once a second, and never with a wait (nk_platform.h).
+   The job and the process go by their handles, which name them whatever their numbers. */
+static void win32_process_force_again(NkProcessHandle *process) {
+    if (!process->stop_requested) return;
+    const uint64_t now = (uint64_t)GetTickCount64();
+    if (now - process->stop_forced_ms < NK_PLATFORM_FORCE_AGAIN_MS) return;
+    process->stop_forced_ms = now;
+    win32_process_force(process);
+}
+
 void nk_platform_terminate_process(NkProcessHandle *process) {
     if (!process) return;
-    if (process->job_handle) {
-        TerminateJobObject((HANDLE)process->job_handle, 1);
+    /* From here on a look that still sees the process forces its end again. */
+    process->stop_requested = true;
+    if (!win32_process_end_left_out(process)) {
+        /* Held before anything ends, while the list still shows who started whom. */
+        Win32Kin kin[WIN32_KIN_MAX];
+        const size_t kin_count = win32_process_kin(process, kin, WIN32_KIN_MAX);
+        win32_process_force(process);
+        for (size_t i = 0; i < kin_count; i++) {
+            TerminateProcess(kin[i].handle, 1);   /* one the job held is ending already */
+            CloseHandle(kin[i].handle);
+        }
     }
     if (process->native_handle) {
-        TerminateProcess((HANDLE)process->native_handle, 1);
         /* TerminateProcess only starts the end; wait for it, as the POSIX backend reaps
            its child, so the caller never goes on while it may still be writing. */
         if (WaitForSingleObject((HANDLE)process->native_handle,
                                 NK_PLATFORM_TERMINATE_WAIT_MS) != WAIT_OBJECT_0) {
             process->is_active = true;
+            /* The next forced close is a second after this wait, not after its start. */
+            process->stop_forced_ms = (uint64_t)GetTickCount64();
             return;
         }
     }
@@ -2423,6 +3110,8 @@ void nk_platform_close_process(NkProcessHandle *process) {
     process->is_active = false;
     process->has_cached_exit = false;
     process->cached_exit_code = 0;
+    process->stop_requested = false;
+    process->stop_forced_ms = 0u;
 }
 
 bool nk_platform_local_time_zone(int *standard_minutes, bool *daylight_now) {
@@ -2451,6 +3140,10 @@ bool nk_platform_high_contrast(void) {
     return (contrast.dwFlags & HCF_HIGHCONTRASTON) != 0;
 }
 
+bool nk_platform_connection_may_charge(void) {
+    return false;
+}
+
 /* ---- Host seam (nk_platform.h) ----------------------------------------------------------- */
 
 bool nk_platform_can_front_process_windows(void) {
@@ -2461,8 +3154,41 @@ const char *nk_platform_android_package_inbox(void) {
     return NULL;
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
+static int s_test_host_kind = -1;
+static int s_test_device_form = -1;
+
+void nk_platform_test_set_host_kind(NkHostKind host) {
+    s_test_host_kind = (int)host;
+}
+
+void nk_platform_test_set_device_form(int form) {
+    s_test_device_form = form;
+}
+#endif
+
 NkHostKind nk_platform_host_kind(void) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
+    if (s_test_host_kind >= 0) return (NkHostKind)s_test_host_kind;
+#endif
     return NK_HOST_WINDOWS;
+}
+
+bool nk_platform_folder_is_read_only(const char *path) {
+    (void)path;
+    return false;
+}
+
+NkDeviceForm nk_platform_device_form(void) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
+    if (s_test_device_form >= 0) return (NkDeviceForm)s_test_device_form;
+#endif
+    static int form = -1;
+    if (form < 0) {
+        NkDeviceFacts facts = {NK_HOST_WINDOWS, NULL, NULL, getenv("SteamDeck"), NULL};
+        form = nk_device_form_from(&facts);
+    }
+    return (NkDeviceForm)form;
 }
 
 bool nk_platform_is_path_separator(char c) {
@@ -2535,6 +3261,15 @@ int nk_platform_env_utf8(const char *name, char *out, size_t cap) {
     if (GetEnvironmentVariableW(wname, probe, 1) == 0)
         return GetLastError() == ERROR_ENVVAR_NOT_FOUND ? 0 : 1;   /* unset, or set and empty */
     return env_get_utf8(wname, out, cap) ? 1 : -1;
+}
+
+bool nk_platform_machine_name_utf8(char *out, size_t cap) {
+    WCHAR name[MAX_COMPUTERNAME_LENGTH + 1];
+    DWORD len = (DWORD)(sizeof(name) / sizeof(name[0]));
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    if (!GetComputerNameW(name, &len) || len == 0) return false;
+    return wide_to_utf8(name, out, cap);
 }
 
 unsigned long nk_platform_process_id(void) {
@@ -2622,6 +3357,50 @@ void nk_platform_local_pipe_close(NkLocalPipe *pipe) {
 
 int nk_platform_last_os_error(void) {
     return (int)GetLastError();
+}
+
+void nk_platform_set_last_os_error(int os_error) {
+    SetLastError((DWORD)os_error);
+}
+
+void nk_platform_clear_stream_error(void) {
+    errno = 0;
+    (void)_set_doserrno(0);
+}
+
+int nk_platform_last_stream_error(void) {
+    /* The CRT sets only errno for a write that stored nothing. */
+    if (errno == ENOSPC) return ERROR_DISK_FULL;
+    unsigned long os_error = 0;
+    (void)_get_doserrno(&os_error);
+    return (int)os_error;
+}
+
+bool nk_platform_os_error_is_disk_full(int os_error) {
+    /* The last is a network drive's, for a share with a limit for each user. */
+    return os_error == ERROR_DISK_FULL || os_error == ERROR_HANDLE_DISK_FULL ||
+           os_error == ERROR_DISK_QUOTA_EXCEEDED;
+}
+
+bool nk_platform_os_error_is_path_too_long(int os_error) {
+    return os_error == ERROR_FILENAME_EXCED_RANGE;
+}
+
+bool nk_platform_os_error_is_held(int os_error) {
+    return os_error == ERROR_SHARING_VIOLATION || os_error == ERROR_LOCK_VIOLATION ||
+           os_error == ERROR_ACCESS_DENIED;
+}
+
+bool nk_platform_os_error_is_open_elsewhere(int os_error) {
+    return os_error == ERROR_SHARING_VIOLATION || os_error == ERROR_LOCK_VIOLATION;
+}
+
+void nk_platform_pause(unsigned int milliseconds) {
+    Sleep(milliseconds);
+}
+
+bool nk_platform_os_error_is_denied(int os_error) {
+    return os_error == ERROR_ACCESS_DENIED || os_error == ERROR_WRITE_PROTECT;
 }
 
 static bool system_font_file_exists(const char *path) {
@@ -2744,14 +3523,22 @@ static void attach_standard_streams(const char *fallback_log_name) {
        without standard handles has stdout and stderr bound to no descriptor
        (_fileno returns -2), so pointing descriptors 1 and 2 at the file with
        _dup2 left both streams writing nowhere and the file empty. Each run
-       starts the file afresh; both streams then append, so their lines
-       interleave in order instead of overwriting each other. */
-    WCHAR wpath[NK_MAX_PATH];
-    if (!utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(wpath[0]))) return;
-    FILE *fresh = _wfopen(wpath, L"wb");
-    if (!fresh) return;
-    fclose(fresh);
-    if (!_wfreopen(wpath, L"ab", stdout)) return;
+       starts the file afresh, unless another process still writes to it: opening
+       it without sharing writes then fails before anything is erased, and this
+       run's lines go after the other's (#5590). Both streams append, so their
+       lines interleave in order instead of overwriting each other. */
+    WCHAR wpath[32768];
+    if (!file_path(path, wpath, sizeof(wpath) / sizeof(wpath[0]))) return;
+    HANDLE fresh = CreateFileW(wpath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (fresh != INVALID_HANDLE_VALUE) CloseHandle(fresh);
+    else if (GetLastError() != ERROR_SHARING_VIOLATION) return;
+    if (!_wfreopen(wpath, L"ab", stdout)) {
+        /* Another start at the same moment may hold the file as `fresh` did above, which refuses
+           this writer: that handle is gone a moment later. */
+        Sleep(50);
+        if (!_wfreopen(wpath, L"ab", stdout)) return;
+    }
     if (!_wfreopen(wpath, L"ab", stderr)) return;
     /* Code that writes to the process's standard handles rather than the CRT
        streams reaches the same file. */
@@ -2763,7 +3550,7 @@ void nk_platform_setup_standard_streams(const char *fallback_log_name) {
     attach_standard_streams(fallback_log_name);
     /* The Windows CRT has no line buffering: _IOLBF is full buffering, so a file or pipe got
        nothing until 4 KiB had piled up or the program exited, and player-output.txt stayed
-       empty while the player ran (#1303). Unbuffered, each printf reaches it as one write. */
+       empty while the player ran (#1303). Unbuffered, each printf reaches it at once. */
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
 }
@@ -2802,6 +3589,56 @@ bool nk_platform_rotate_log_files(const char *path, unsigned keep) {
     return ok;
 }
 
+/* Below this many files a thread costs more than it saves. */
+#define FILE_OPEN_PARALLEL_MIN 32u
+#define RUN_SLOTS_THREADS_MAX 16u
+
+size_t nk_platform_file_open_threads(size_t count, size_t most) {
+    if (count < FILE_OPEN_PARALLEL_MIN) return 1u;
+    size_t threads = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (threads > count / 4u) threads = count / 4u;
+    if (threads > most) threads = most;
+    return threads > 1u ? threads : 1u;
+}
+
+typedef struct {
+    size_t count;
+    void (*run)(void *ctx, size_t slot);
+    void *ctx;
+    volatile LONG64 next;
+} RunSlotsJob;
+
+static void run_slots_drain(RunSlotsJob *job) {
+    for (;;) {
+        ULONG64 slot = (ULONG64)(InterlockedIncrement64(&job->next) - 1);
+        if (slot >= job->count) return;
+        job->run(job->ctx, (size_t)slot);
+    }
+}
+
+static unsigned __stdcall run_slots_worker(void *arg) {
+    run_slots_drain((RunSlotsJob *)arg);
+    return 0u;
+}
+
+size_t nk_platform_run_slots(size_t count, size_t threads, void (*run)(void *ctx, size_t slot),
+                             void *ctx) {
+    HANDLE started[RUN_SLOTS_THREADS_MAX];
+    size_t started_count = 0;
+    RunSlotsJob job = { count, run, ctx, 0 };
+    if (threads > RUN_SLOTS_THREADS_MAX) threads = RUN_SLOTS_THREADS_MAX;
+    while (started_count + 1u < threads) {
+        /* _beginthreadex, not CreateThread: the slots run C runtime file and allocation code. */
+        uintptr_t handle = _beginthreadex(NULL, 0u, run_slots_worker, &job, 0u, NULL);
+        if (!handle) break;
+        started[started_count++] = (HANDLE)handle;
+    }
+    run_slots_drain(&job);
+    if (started_count) WaitForMultipleObjects((DWORD)started_count, started, TRUE, INFINITE);
+    for (size_t i = 0; i < started_count; i++) CloseHandle(started[i]);
+    return started_count;
+}
+
 /* Android only: a Windows process gets its environment from the process that started it. */
 bool nk_platform_android_import_environment(void *jni_env) {
     (void)jni_env;
@@ -2815,5 +3652,315 @@ bool nk_platform_host_startup(const char *log_tag) {
 }
 
 void nk_platform_host_shutdown(void) {}
+
+/* ---- A game's output through its launcher (#3750) ---------------------------------------- */
+
+bool nk_platform_can_relay_game_output(void) {
+    return true;
+}
+
+/* An overlapped named pipe: the launcher's end can be read with a timeout, which an anonymous
+   pipe cannot. The child's end is an ordinary synchronous handle, as a CRT expects. */
+struct NkOutputPipe {
+    HANDLE read_end;
+    HANDLE event;
+};
+
+static volatile LONG s_output_pipe_serial;
+
+bool nk_platform_spawn_relayed_process(const char *executable_path,
+                                       const char *const *argv, const char *const *envp,
+                                       const char *working_directory, const NkFileLock *lock,
+                                       NkOutputPipe **out_pipe, NkProcessHandle *out_process) {
+    if (out_pipe) *out_pipe = NULL;
+    if (!executable_path || !out_pipe || !out_process) return false;
+    memset(out_process, 0, sizeof(*out_process));
+    if (lock && !lock->held) return false;
+    NkOutputPipe *pipe = (NkOutputPipe *)calloc(1u, sizeof(*pipe));
+    if (!pipe) {
+        out_process->spawn_error = ERROR_NOT_ENOUGH_MEMORY;
+        return false;
+    }
+    WCHAR name[128];
+    _snwprintf(name, sizeof(name) / sizeof(name[0]),
+               L"\\\\.\\pipe\\nakagawa-game-output-%lu-%ld-%llu",
+               (unsigned long)GetCurrentProcessId(),
+               (long)InterlockedIncrement(&s_output_pipe_serial),
+               (unsigned long long)GetTickCount64());
+    name[sizeof(name) / sizeof(name[0]) - 1u] = L'\0';
+    /* One instance, local clients only, created first by this process: no other process can
+       open it in place of the child, and a name another process took fails here. */
+    pipe->read_end = CreateNamedPipeW(name,
+                                      PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED |
+                                          FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                      PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT |
+                                          PIPE_REJECT_REMOTE_CLIENTS,
+                                      1u, 0u, 65536u, 0u, NULL);
+    if (pipe->read_end == INVALID_HANDLE_VALUE) {
+        out_process->spawn_error = (int)GetLastError();
+        free(pipe);
+        return false;
+    }
+    pipe->event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    SECURITY_ATTRIBUTES inherit;
+    memset(&inherit, 0, sizeof(inherit));
+    inherit.nLength = sizeof(inherit);
+    inherit.bInheritHandle = TRUE;
+    HANDLE write_end = pipe->event
+        ? CreateFileW(name, GENERIC_WRITE, 0u, &inherit, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                      NULL)
+        : INVALID_HANDLE_VALUE;
+    if (write_end == INVALID_HANDLE_VALUE) {
+        out_process->spawn_error = (int)GetLastError();
+        nk_platform_output_pipe_close(pipe);
+        return false;
+    }
+    /* The child end is open, so the pipe is already connected: the call only confirms it. */
+    if (!ConnectNamedPipe(pipe->read_end, NULL) && GetLastError() != ERROR_PIPE_CONNECTED) {
+        out_process->spawn_error = (int)GetLastError();
+        CloseHandle(write_end);
+        nk_platform_output_pipe_close(pipe);
+        return false;
+    }
+    bool ok = win32_spawn_child(executable_path, argv, envp, working_directory, NULL, write_end,
+                                NK_PROCESS_PRIORITY_NORMAL, out_process);
+    /* Only the child keeps a write end: the read sees end of file once it and the processes
+       it started (all in its job) have closed theirs. */
+    CloseHandle(write_end);
+    if (!ok) {
+        int error = out_process->spawn_error;
+        nk_platform_output_pipe_close(pipe);
+        out_process->spawn_error = error;
+        return false;
+    }
+    *out_pipe = pipe;
+    return true;
+}
+
+long nk_platform_output_pipe_read(NkOutputPipe *pipe, void *buffer, size_t capacity,
+                                  unsigned timeout_ms, int *os_error) {
+    if (os_error) *os_error = 0;
+    if (!pipe || !buffer || capacity == 0u) {
+        if (os_error) *os_error = ERROR_INVALID_PARAMETER;
+        return NK_OUTPUT_PIPE_ERROR;
+    }
+    DWORD want = capacity > 0x40000000u ? 0x40000000u : (DWORD)capacity;
+    OVERLAPPED overlapped;
+    memset(&overlapped, 0, sizeof(overlapped));
+    overlapped.hEvent = pipe->event;
+    ResetEvent(pipe->event);
+    DWORD got = 0;
+    if (!ReadFile(pipe->read_end, buffer, want, &got, &overlapped)) {
+        DWORD error = GetLastError();
+        if (error == ERROR_BROKEN_PIPE) return 0;
+        if (error != ERROR_IO_PENDING) {
+            if (os_error) *os_error = (int)error;
+            return NK_OUTPUT_PIPE_ERROR;
+        }
+        DWORD waited = WaitForSingleObject(pipe->event, timeout_ms);
+        if (waited != WAIT_OBJECT_0) {
+            /* Nothing yet: cancel the read, then take what it may still have finished with. */
+            (void)CancelIoEx(pipe->read_end, &overlapped);
+        }
+        if (!GetOverlappedResult(pipe->read_end, &overlapped, &got, TRUE)) {
+            error = GetLastError();
+            if (error == ERROR_BROKEN_PIPE) return 0;
+            if (error == ERROR_OPERATION_ABORTED) return NK_OUTPUT_PIPE_TIMEOUT;
+            if (os_error) *os_error = (int)error;
+            return NK_OUTPUT_PIPE_ERROR;
+        }
+    }
+    /* A byte pipe completes a read only with data; zero bytes is no data yet. */
+    return got > 0u ? (long)got : NK_OUTPUT_PIPE_TIMEOUT;
+}
+
+void nk_platform_output_pipe_close(NkOutputPipe *pipe) {
+    if (!pipe) return;
+    if (pipe->read_end && pipe->read_end != INVALID_HANDLE_VALUE) CloseHandle(pipe->read_end);
+    if (pipe->event) CloseHandle(pipe->event);
+    free(pipe);
+}
+
+struct NkThread {
+    HANDLE handle;
+    void (*fn)(void *argument);
+    void *argument;
+};
+
+static DWORD WINAPI win32_thread_main(LPVOID parameter) {
+    NkThread *thread = (NkThread *)parameter;
+    thread->fn(thread->argument);
+    return 0u;
+}
+
+bool nk_platform_thread_start(NkThread **out_thread, void (*fn)(void *argument), void *argument) {
+    if (!out_thread) return false;
+    *out_thread = NULL;
+    if (!fn) return false;
+    NkThread *thread = (NkThread *)calloc(1u, sizeof(*thread));
+    if (!thread) return false;
+    thread->fn = fn;
+    thread->argument = argument;
+    thread->handle = CreateThread(NULL, 0u, win32_thread_main, thread, 0u, NULL);
+    if (!thread->handle) {
+        free(thread);
+        return false;
+    }
+    *out_thread = thread;
+    return true;
+}
+
+void nk_platform_thread_join(NkThread *thread) {
+    if (!thread) return;
+    (void)WaitForSingleObject(thread->handle, INFINITE);
+    CloseHandle(thread->handle);
+    free(thread);
+}
+
+struct NkMutex {
+    CRITICAL_SECTION section;
+};
+
+NkMutex *nk_platform_mutex_create(void) {
+    NkMutex *mutex = (NkMutex *)calloc(1u, sizeof(*mutex));
+    if (mutex) InitializeCriticalSection(&mutex->section);
+    return mutex;
+}
+
+void nk_platform_mutex_lock(NkMutex *mutex) {
+    EnterCriticalSection(&mutex->section);
+}
+
+void nk_platform_mutex_unlock(NkMutex *mutex) {
+    LeaveCriticalSection(&mutex->section);
+}
+
+void nk_platform_mutex_destroy(NkMutex *mutex) {
+    if (!mutex) return;
+    DeleteCriticalSection(&mutex->section);
+    free(mutex);
+}
+
+FILE *nk_platform_run_file_open(const char *path) {
+    WCHAR wpath[32768];
+    if (!path || !path[0] || !file_path(path, wpath, sizeof(wpath) / sizeof(wpath[0]))) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    /* Read and write sharing, never delete sharing: a later launcher's clean-up
+       (nk_platform_remove_left_behind_file) cannot open it for deletion while this is open. */
+    HANDLE handle = CreateFileW(wpath, GENERIC_READ | GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (handle == INVALID_HANDLE_VALUE) return NULL;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(handle, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+        DWORD error = GetLastError();
+        CloseHandle(handle);
+        SetLastError(error != ERROR_SUCCESS ? error : ERROR_CANT_ACCESS_FILE);
+        return NULL;
+    }
+    int fd = _open_osfhandle((intptr_t)handle, _O_RDWR | _O_BINARY);
+    if (fd < 0) {
+        CloseHandle(handle);
+        SetLastError(ERROR_TOO_MANY_OPEN_FILES);
+        return NULL;
+    }
+    FILE *file = _fdopen(fd, "r+b");
+    if (!file) {
+        _close(fd);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    return file;
+}
+
+bool nk_platform_file_truncate(FILE *file, uint64_t size) {
+    if (!file || size > (uint64_t)INT64_MAX || fflush(file) != 0) return false;
+    return _chsize_s(_fileno(file), (__int64)size) == 0;
+}
+
+bool nk_platform_process_id_running(int process_id) {
+    if (process_id <= 0) return false;
+    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)process_id);
+    if (!process) {
+        /* A process that exists but refuses this caller is still running. */
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    DWORD waited = WaitForSingleObject(process, 0u);
+    CloseHandle(process);
+    return waited == WAIT_TIMEOUT;
+}
+
+NkLeftBehindResult nk_platform_remove_left_behind_file(const char *path) {
+    WCHAR wpath[32768];
+    if (!path || !path[0] || !file_path(path, wpath, sizeof(wpath) / sizeof(wpath[0]))) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return NK_LEFT_BEHIND_FAILED;
+    }
+    /* The link itself, never its target, and no folder (no FILE_FLAG_BACKUP_SEMANTICS). */
+    HANDLE handle = CreateFileW(wpath, DELETE | FILE_READ_ATTRIBUTES,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (handle == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        if (error == ERROR_SHARING_VIOLATION) return NK_LEFT_BEHIND_HELD;
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+            return NK_LEFT_BEHIND_GONE;
+        if (error == ERROR_ACCESS_DENIED) {
+            DWORD attributes = GetFileAttributesW(wpath);
+            if (attributes != INVALID_FILE_ATTRIBUTES &&
+                (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
+                return NK_LEFT_BEHIND_NOT_PLAIN;
+            SetLastError(error);
+        }
+        return NK_LEFT_BEHIND_FAILED;
+    }
+    FILE_ATTRIBUTE_TAG_INFO tag;
+    if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tag, sizeof(tag))) {
+        DWORD error = GetLastError();
+        CloseHandle(handle);
+        SetLastError(error);
+        return NK_LEFT_BEHIND_FAILED;
+    }
+    if ((tag.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+        CloseHandle(handle);
+        return NK_LEFT_BEHIND_NOT_PLAIN;
+    }
+    FILE_DISPOSITION_INFO disposition;
+    disposition.DeleteFile = TRUE;
+    BOOL removed = SetFileInformationByHandle(handle, FileDispositionInfo, &disposition,
+                                              sizeof(disposition));
+    DWORD error = removed ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(handle);
+    if (!removed) {
+        SetLastError(error);
+        return NK_LEFT_BEHIND_FAILED;
+    }
+    return NK_LEFT_BEHIND_REMOVED;
+}
+
+bool nk_platform_sjis_to_host_path(const char *member, char *out_path, size_t out_size) {
+    if (!member || !out_path || out_size == 0) return false;
+    int wide_count = MultiByteToWideChar(932, MB_ERR_INVALID_CHARS, member, -1, NULL, 0);
+    if (wide_count <= 0) return false;
+    WCHAR *wide = (WCHAR *)malloc((size_t)wide_count * sizeof(*wide));
+    if (!wide) return false;
+    bool okay = MultiByteToWideChar(932, MB_ERR_INVALID_CHARS, member, -1, wide, wide_count) ==
+                wide_count;
+    if (okay) {
+        int utf8_count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, NULL, 0,
+                                             NULL, NULL);
+        if (utf8_count <= 0 || (size_t)utf8_count > out_size) {
+            okay = false;
+        } else {
+            okay = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, out_path,
+                                       utf8_count, NULL, NULL) == utf8_count;
+        }
+    }
+    free(wide);
+    return okay;
+}
 
 #endif /* _WIN32 */

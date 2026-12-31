@@ -48,10 +48,13 @@
 #include <windows.h> /* CreateProcessW: the record/replay children */
 #else
 #include <fcntl.h>
+#include <signal.h>
+#include <sys/resource.h> /* setrlimit: a recording the disk has no room for */
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
 #include <wchar.h>
+#include <dirent.h>
 
 /* No GE renderer is linked by this harness. A test may stand one in: while it holds VRAM
  * bytes not yet written back (g_sr_vram_read_pending), a CPU read first materializes them,
@@ -134,7 +137,8 @@ uint64_t sched_vtime_us(void) { return 1234u; }
 static int g_child_host_clock; /* the record/replay child's host-clock case */
 int sched_clock_deterministic(void) { return !g_child_host_clock; }
 /* The scheduler's host pacing for save-state play (sched.c); this harness has no scheduler. */
-void sched_set_savestate_host_paced(int on) { (void)on; }
+static int g_host_paced;
+void sched_set_savestate_host_paced(int on) { g_host_paced = on; }
 
 /* ---- harness ---------------------------------------------------------------------- */
 
@@ -579,6 +583,11 @@ static void test_refusals(void) {
     nkstate_buf_free(&good);
 }
 
+static NkStateStatus changing_save(void *ctx, NkStateBuf *out, char *detail, size_t cap) {
+    (void)detail; (void)cap;
+    return nkstate_buf_put_u32(out, ++*(uint32_t *)ctx) ? NKSTATE_OK : NKSTATE_NO_MEMORY;
+}
+
 static void test_capture_refusals(void) {
     NkStateIdentity self = test_identity();
     NkStateBuf out = {0};
@@ -604,6 +613,13 @@ static void test_capture_refusals(void) {
     CHECK(st == NKSTATE_NOT_QUIET && strstr(detail, "mid-execution") != NULL && strstr(detail, "'ge'") != NULL,
           "a busy subsystem gave %s (%s)", nkstate_status_name(st), detail);
     CHECK(out.data == NULL, "a not-quiet capture produced bytes");
+
+    uint32_t calls = 0;
+    NkStateExporter changing = {"TEST", "changing", 1u, changing_save, never_load, &calls};
+    st = nkstate_capture(&self, NULL, 0u, &changing, 1u, &out, detail, sizeof detail);
+    CHECK(st == NKSTATE_NOT_HELD && calls == 2 && !out.data && strstr(detail, "TEST"),
+          "a segment changed between saves: %s (%s)", nkstate_status_name(st), detail);
+    nkstate_buf_free(&out);
 
     NkStateIdentity anon = self;
     memset(anon.runtime, 0, sizeof anon.runtime);
@@ -675,6 +691,51 @@ static void test_segment_payload_refusals(void) {
     nkstate_buf_free(&out);
 }
 
+/* ---- "PAGE": the guest arena, only its pages that hold anything ------------------------ */
+
+static void test_pages_segment(void) {
+    enum { PAGES = 5 };
+    static uint8_t src[PAGES * NKSTATE_PAGE_BYTES], dst[sizeof src], before[sizeof src];
+    const size_t entry = 4u + (size_t)NKSTATE_PAGE_BYTES;
+    NkStateBuf seg = {0}, back = {0};
+    char detail[256] = "";
+    memset(src, 0, sizeof src);
+    src[1u * NKSTATE_PAGE_BYTES] = 1u;                        /* a page's first byte */
+    src[4u * NKSTATE_PAGE_BYTES + NKSTATE_PAGE_BYTES - 1u] = 2u; /* the arena's last byte */
+    memset(dst, 0xA5, sizeof dst);
+    memcpy(before, dst, sizeof dst);
+    CHECK(nkstate_pages_save(src, sizeof src, &seg, detail, sizeof detail) == NKSTATE_OK, "pages save: %s", detail);
+    CHECK(seg.len == 12u + 2u * entry, "two held pages make a segment of %zu bytes", seg.len);
+
+    /* Every refusal comes before a byte is written. */
+    CHECK(nkstate_pages_load(dst, sizeof dst - NKSTATE_PAGE_BYTES, seg.data, seg.len, detail, sizeof detail) ==
+              NKSTATE_SEGMENT_PAYLOAD, "an arena of another size was loaded");
+    CHECK(nkstate_pages_load(dst, sizeof dst, seg.data, seg.len - 1u, detail, sizeof detail) ==
+              NKSTATE_SEGMENT_PAYLOAD, "a short segment was loaded");
+    CHECK(nkstate_pages_load(dst, sizeof dst, seg.data, 11u, detail, sizeof detail) == NKSTATE_SEGMENT_PAYLOAD,
+          "a segment with no whole header was loaded");
+    const uint8_t second = seg.data[12u + entry];
+    seg.data[12u + entry] = 1u;   /* the first held page again */
+    CHECK(nkstate_pages_load(dst, sizeof dst, seg.data, seg.len, detail, sizeof detail) == NKSTATE_SEGMENT_PAYLOAD,
+          "a page named twice was loaded");
+    seg.data[12u + entry] = PAGES;
+    CHECK(nkstate_pages_load(dst, sizeof dst, seg.data, seg.len, detail, sizeof detail) == NKSTATE_SEGMENT_PAYLOAD,
+          "a page past the arena was loaded");
+    seg.data[12u + entry] = second;
+    CHECK(memcmp(dst, before, sizeof dst) == 0, "a refused pages load wrote bytes");
+
+    /* A page the segment does not hold is zero, whatever was there. */
+    CHECK(nkstate_pages_load(dst, sizeof dst, seg.data, seg.len, detail, sizeof detail) == NKSTATE_OK,
+          "pages load: %s", detail);
+    CHECK(memcmp(src, dst, sizeof src) == 0, "the loaded arena differs");
+    CHECK(nkstate_pages_save(dst, sizeof dst, &back, detail, sizeof detail) == NKSTATE_OK && back.len == seg.len &&
+              memcmp(back.data, seg.data, seg.len) == 0, "the loaded arena saves back differently");
+    CHECK(nkstate_pages_save(src, sizeof src - 1u, &back, detail, sizeof detail) == NKSTATE_SEGMENT_PAYLOAD,
+          "an arena of a page and a part was saved");
+    nkstate_buf_free(&seg);
+    nkstate_buf_free(&back);
+}
+
 /* ---- "FRMS": resume frames are bound to the build that wrote them (#2172) ------------- */
 
 typedef struct {
@@ -695,11 +756,13 @@ static NkStateStatus frames_load(void *ctx, const uint8_t *p, size_t len, char *
 static void test_frames_segment(void) {
     /* Two threads: one three frames deep, parked at a loop edge; one parked at its entry. */
     SrResumeFrame deep[3] = {
-        {0x08804000u, 0x08804020u, SR_RESUME_POINT_CALL, 0x09fff000u},
-        {0x08804100u, 0x08804118u, SR_RESUME_POINT_CALL, 0x09ffefe0u},
-        {0x08804200u, 0x08804210u, SR_RESUME_POINT_YIELD, 0x09ffefc0u},
+        {0x08804000u, 0x08804020u, SR_RESUME_POINT_CALL, 0x09fff000u, 0u, 0u, 0u, 0u, 0u, 0u, 0u},
+        /* This body was reached by a tail transfer. */
+        {0x08804100u, 0x08804118u, SR_RESUME_POINT_CALL, 0x09ffefe0u, SR_RESUME_TAIL | SR_RESUME_TAIL_COMPUTED | 3u,
+         0x09ffefe8u, 0x09ffeff0u, 0x09ffefd0u, SR_RESUME_TAIL | 3u, 0x09ffefe4u, 0x09ffefd4u},
+        {0x08804200u, 0x08804210u, SR_RESUME_POINT_YIELD, 0x09ffefc0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u},
     };
-    SrResumeFrame shallow[1] = {{0x08804300u, 0x08804300u, SR_RESUME_POINT_ENTRY, 0x09ffd000u}};
+    SrResumeFrame shallow[1] = {{0x08804300u, 0x08804300u, SR_RESUME_POINT_ENTRY, 0x09ffd000u, 0u, 0u, 0u, 0u, 0u, 0u, 0u}};
     FramesCtx saved = {{{0x101u, 3u, 3u, deep}, {0x102u, 1u, 1u, shallow}}, 0u};
     SrResumeFrame got_deep[4], got_shallow[4];
     FramesCtx loaded = {{{0x101u, 0u, 4u, got_deep}, {0x102u, 0u, 4u, got_shallow}}, 0u};
@@ -753,7 +816,7 @@ static void test_frames_segment(void) {
      * Each is refused whole. */
     NkStateBuf seg = {0};
     CHECK(nkstate_frames_save(saved.threads, 2u, &seg, detail, sizeof detail) == NKSTATE_OK, "frames save");
-    CHECK(seg.len == 4u + (8u + 3u * 16u) + (8u + 16u), "FRMS segment is %zu bytes", seg.len);
+    CHECK(seg.len == 4u + (8u + 3u * 44u) + (8u + 44u), "FRMS segment is %zu bytes", seg.len);
     NkStateThreadFrames wrong_uid[2] = {{0x101u, 0u, 4u, got_deep}, {0x1ffu, 0u, 4u, got_shallow}};
     memset(got_deep, 0, sizeof got_deep);
     CHECK(nkstate_frames_load(wrong_uid, 2u, seg.data, seg.len, detail, sizeof detail) == NKSTATE_SEGMENT_PAYLOAD,
@@ -1025,10 +1088,19 @@ static void test_checkpoint_stream(void) {
  * runtime that falls behind does; perturb=<frame> writes one guest word after that frame; hostclock reports the host
  * clock; hardexit=<frame> stops with _Exit after that frame's VBLANK; crowd=<frame> makes the
  * scheduler report 300 more threads after that frame, more than a checkpoint holds.
+ * dialogs asks the game window for six dialogs as hle_utility.c does (dialog_frame); nowindow
+ * is a host that has no window for them. date=<tick> starts the guest's calendar at that host
+ * date; quit=<frame> is the person asking to quit before that frame's VBLANK; filemax=<bytes>
+ * is a disk that takes no more of the recording than that (POSIX); fulldisk=<frame> is one that
+ * is full from that frame's VBLANK on and took a part of the next line (Windows).
  * At a normal end it prints CHILD_FINAL with the machine's state and the live keyboard calls. */
 
 #define RR_SCRATCH (DATA_BASE + 0x3000u)
 #define RR_PERTURB (DATA_BASE + 0x2000u)
+
+/* Stand in for the HLE library in the replay child. */
+static int g_jpeg_open;
+int sr_jpeg_initialized(void) { return g_jpeg_open; }
 
 static unsigned g_live_polls, g_live_abandons, g_live_request, g_live_request_polls;
 
@@ -1042,9 +1114,14 @@ typedef struct {
     int user_write;
     int user_write2;
     int no_vblank;
+    int dialogs, no_window;
+    unsigned date;
+    int quit;
+    unsigned file_max;
+    int full_disk;
 } ChildOptions;
 
-static ChildOptions g_child = {24u, -1, -1, 0, 0, "HELLO", 1u, -1, -1, -1, -1, -1};
+static ChildOptions g_child = {24u, -1, -1, 0, 0, "HELLO", 1u, -1, -1, -1, -1, -1, 0, 0, 0u, -1, 0u, -1};
 
 /* "--rr-child" alone, or followed by ":" and comma-separated options. Returns 0 on a bad one. */
 static int parse_child_options(const char *arg) {
@@ -1067,6 +1144,13 @@ static int parse_child_options(const char *arg) {
         else if (strncmp(opt, "userwrite=", 10) == 0) g_child.user_write = atoi(opt + 10);
         else if (strncmp(opt, "userwrite2=", 11) == 0) g_child.user_write2 = atoi(opt + 11);
         else if (strncmp(opt, "novblank=", 9) == 0) g_child.no_vblank = atoi(opt + 9);
+        else if (strcmp(opt, "dialogs") == 0) g_child.dialogs = 1;
+        else if (strcmp(opt, "nowindow") == 0) g_child.no_window = 1;
+        else if (strncmp(opt, "date=", 5) == 0) g_child.date = (unsigned)atoi(opt + 5);
+        else if (strncmp(opt, "quit=", 5) == 0) g_child.quit = atoi(opt + 5);
+        else if (strncmp(opt, "filemax=", 8) == 0) g_child.file_max = (unsigned)atoi(opt + 8);
+        else if (strncmp(opt, "fulldisk=", 9) == 0) g_child.full_disk = atoi(opt + 9);
+        else if (strcmp(opt, "jpeg") == 0) g_jpeg_open = 1;
         else if (strcmp(opt, "extra") == 0) g_child.osk_extra = 1;
         else if (strcmp(opt, "osk-unavailable") == 0) g_child.osk_unavailable = 1;
         else if (strncmp(opt, "pad=", 4) == 0) g_child.pad_seed = (unsigned)atoi(opt + 4);
@@ -1123,6 +1207,80 @@ static void fold_answer(int answer, const wchar_t *text) {
     MEM_W32(STATE_ADDR + 4u, x);
 }
 
+/* The fake game window's six dialogs, by number: 0 a save list, where the person picks SLOT-2
+ * after 2 polls; 1 one nobody is there to answer; 2 a question answered No after 1; 3 one the
+ * guest closes after 3; 4 one the window loses, failing to draw it, after 1; 5 one it then
+ * cannot show. */
+#define DIALOGS 6u
+static unsigned g_dialog, g_dialog_polls, g_dialog_live_calls;
+
+static int fake_dialog_host(void) {
+    g_dialog_live_calls++;
+    if (g_child.no_window || g_dialog == 1u) return SR_DIALOG_HOST_NONE;
+    return g_dialog == 5u ? SR_DIALOG_HOST_FAILED : SR_DIALOG_HOST_SHOWN;
+}
+
+static int fake_dialog_poll(char *name, int cap) {
+    static const unsigned waits[DIALOGS] = {2u, 0u, 1u, 99u, 1u, 0u};
+    g_dialog_live_calls++;
+    if (g_dialog_polls++ < waits[g_dialog]) return SR_DIALOG_PENDING;
+    if (g_dialog != 0u) return g_dialog == 4u ? SR_DIALOG_LOST : 2;
+    snprintf(name, (size_t)cap, "SLOT-2");
+    return 1;
+}
+
+static void fake_dialog_abandon(void) {}
+
+/* One frame of the guest's side, from frame 2 on: open the next dialog, or poll the open one. */
+static void dialog_frame(void) {
+    static int open;
+    char name[SR_REPLAY_DIALOG_NAME] = "";
+    int answer = 0;
+    if (g_dialog >= DIALOGS) return;
+    if (!open) {
+        const int host = sr_replay_dialog_host(fake_dialog_host);
+        g_dialog_polls = 0u;
+        open = host == SR_DIALOG_HOST_SHOWN &&
+               sr_replay_dialog_opened(sr_replay_dialog_served() || !g_child.no_window);
+        if (open) return;
+        answer = 10 + host;
+    } else if (g_dialog == 3u && g_dialog_polls == 3u) {
+        sr_replay_dialog_abandon(fake_dialog_abandon);
+        answer = 20;
+    } else {
+        /* The guest counts its own polls too: g_dialog_polls is the live window's. */
+        const unsigned polls = g_dialog_polls;
+        answer = sr_replay_dialog_poll(name, (int)sizeof name, fake_dialog_poll);
+        g_dialog_polls = polls + 1u;
+        if (answer == SR_DIALOG_PENDING) return;
+    }
+    open = 0;
+    g_dialog++;
+    uint32_t x = MEM_R32(STATE_ADDR + 4u) * 41u + (uint32_t)answer;
+    for (size_t i = 0; name[i]; i++) x = x * 31u + (uint8_t)name[i];
+    MEM_W32(STATE_ADDR + 4u, x);
+}
+
+#ifdef _WIN32
+/* Windows has no limit on a file's size to set. A second handle leaves what a filling disk took of
+ * the next line at the end of the recording, and locks the file from the recorder's end on, so
+ * the recorder's next write fails. The handle stays open for the rest of the run. */
+static int fill_disk(void) {
+    static const char part[] = "NKPAD v=1 first=";
+    const HANDLE file = CreateFileA(getenv("SR_RECORD"), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    LARGE_INTEGER end;
+    OVERLAPPED at = {0};
+    DWORD wrote = 0;
+    if (file == INVALID_HANDLE_VALUE || !GetFileSizeEx(file, &end)) return 0;
+    at.Offset = end.LowPart;
+    at.OffsetHigh = (DWORD)end.HighPart;
+    return LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1u << 20, 0, &at) &&
+           SetFilePointerEx(file, end, NULL, FILE_BEGIN) &&
+           WriteFile(file, part, (DWORD)(sizeof part - 1u), &wrote, NULL) && wrote == sizeof part - 1u;
+}
+#endif
+
 static unsigned long this_pid(void) {
 #ifdef _WIN32
     return (unsigned long)GetCurrentProcessId();
@@ -1142,6 +1300,18 @@ static int rr_child(void) {
     fresh_machine(&s);
     g_visit_cpu = &s;
     sr_flight_init(); /* as the runtime's startup does; inert while SR_FLIGHT is unset */
+#ifndef _WIN32
+    if (g_child.file_max) {
+        const struct rlimit limit = {g_child.file_max, g_child.file_max};
+        signal(SIGXFSZ, SIG_IGN); /* the write fails, as on a full disk */
+        if (setrlimit(RLIMIT_FSIZE, &limit) != 0) return 91;
+    }
+#endif
+    if (g_child.date) {
+        uint64_t tick = g_child.date;
+        if (!sr_replay_calendar(&tick)) tick = 2012u; /* the deterministic clock's fixed date */
+        MEM_W32(STATE_ADDR + 4u, MEM_R32(STATE_ADDR + 4u) + (uint32_t)tick);
+    }
     for (unsigned f = 0; f < frames; f++) {
         if (!run_frame(&s, &t)) return 90;
         /* One flight event per frame, standing in for the scheduler's picks: the record a
@@ -1169,10 +1339,18 @@ static int rr_child(void) {
                 (void)sr_replay_osk_poll(L"name", L"init", out, 64, 0u, fake_live);
             }
         }
+        if (g_child.dialogs && f >= 2u) dialog_frame();
+        if ((int)f == g_child.quit) {
+            sr_replay_quit_requested();
+            MEM_W32(RR_PERTURB, 0xDEADBEEFu); /* the exit callback runs, in this run only */
+        }
         /* userwrite=<frame>: the guest writes a user file before this VBLANK, through the gate
          * every Memory Stick, savedata and registry write passes (replay_checkpoint.h). */
         if ((int)f == g_child.user_write) sr_savestate_user_write("test-write");
         if ((int)f == g_child.user_write2) sr_savestate_user_write("test-write-2");
+#ifdef _WIN32
+        if ((int)f == g_child.full_disk && !fill_disk()) return 92;
+#endif
         if ((int)f != g_child.no_vblank) sr_replay_checkpoint_vblank(f);
         if ((int)f == hard_exit) {
             fflush(stderr);
@@ -1195,6 +1373,7 @@ static int rr_child(void) {
     fprintf(stderr, "CHILD_FINAL v1=%08x h=%08x x=%08x frame=%u live_polls=%u live_abandons=%u pid=%lu\n", s.r[V1],
             MEM_R32(STATE_ADDR), MEM_R32(STATE_ADDR + 4u), MEM_R32(STATE_ADDR + 8u), g_live_polls, g_live_abandons,
             this_pid());
+    fprintf(stderr, "CHILD_HOST paced=%d dialog_calls=%u dialogs=%u\n", g_host_paced, g_dialog_live_calls, g_dialog);
     fflush(stderr);
     exit(0);
 }
@@ -1299,6 +1478,7 @@ static void rr_opt(const char *opt) {
 
 static void rr_env(const char *record, const char *replay) {
     set_env("SR_RECORD", record);
+    set_env("SR_RECORD_PLAYED", "");
     set_env("SR_REPLAY", replay);
     set_env("SR_REPLAY_CHECKPOINTS", "");
     set_env("SR_REPLAY_CHECKPOINT_EVERY", "4");
@@ -1633,12 +1813,64 @@ static void test_record_replay(void) {
                   "%s: exit %d: %.300s", edits[i].what, st, log);
             free(log);
         }
-        /* The last line without its newline: truncated, never read as complete. */
-        CHECK(spit(RR_EDIT, rec, rec_len - 1u), "write truncated %s", RR_EDIT);
-        rr_env("", RR_EDIT);
-        log = rr_run(&st);
-        CHECK(st == 1 && strstr(log, "REPLAY_REFUSED reason=truncated") != NULL, "truncated: exit %d: %.300s", st, log);
-        free(log);
+        /* A power cut leaves the last line cut off, or zeros after it. That line is never read, and
+         * the recording replays to its last checkpoint, frame 20. A cut first line, zeros in the
+         * middle and something after the end line are still refused. */
+        {
+            static const char zeros[40] = "";
+            const char *const end_line = strstr(rec, "\nNKREC_END") + 1;
+            const char *checkpoint = NULL;
+            for (const char *at = rec; (at = strstr(at, "\nNKCKPT ")) != NULL; at++) checkpoint = at + 1;
+            const size_t end = (size_t)(end_line - rec);
+            CHECK(checkpoint != NULL && checkpoint < end_line, "no checkpoint before the end line");
+            const size_t cut = checkpoint ? (size_t)(checkpoint - rec) + 40u : 0u;
+            const struct {
+                const char *what;
+                size_t len, tail;
+                const char *want;
+            } cuts[] = {
+                {"the end line without its newline", rec_len - 1u, 0u, "REPLAY_COMPLETE frame=20 checkpoints=6 "},
+                {"the end line cut in its name", end + 5u, 0u, "REPLAY_COMPLETE frame=20 checkpoints=6 "},
+                {"zeros in place of the end line", end, sizeof zeros, "REPLAY_COMPLETE frame=20 checkpoints=6 "},
+                {"a cut line and zeros", end + 5u, sizeof zeros, "REPLAY_COMPLETE frame=20 checkpoints=6 "},
+                {"the last checkpoint cut", cut, 0u, "REPLAY_COMPLETE frame=16 checkpoints=5 "},
+                {"the first line cut", 20u, 0u, "REPLAY_REFUSED reason=truncated line=1\n"},
+                {"zeros after the end line", rec_len, sizeof zeros, "REPLAY_REFUSED reason=malformed line=0\n"},
+            };
+            char *ed = (char *)malloc(rec_len + sizeof zeros + 1u);
+            for (size_t i = 0; ed && i < sizeof cuts / sizeof cuts[0]; i++) {
+                memcpy(ed, rec, cuts[i].len);
+                memcpy(ed + cuts[i].len, zeros, cuts[i].tail);
+                CHECK(spit(RR_EDIT, ed, cuts[i].len + cuts[i].tail), "write %s", RR_EDIT);
+                rr_env("", RR_EDIT);
+                log = rr_run(&st);
+                const int replays = strncmp(cuts[i].want, "REPLAY_COMPLETE", 15) == 0;
+                CHECK(st == !replays && strstr(log, cuts[i].want) != NULL &&
+                          (strstr(log, "that line is left out\n") != NULL) == replays &&
+                          (strstr(log, "CHILD_FINAL") != NULL) == replays,
+                      "%s: exit %d: %.400s", cuts[i].what, st, strstr(log, "REPLAY_") ? strstr(log, "REPLAY_") : log);
+                free(log);
+            }
+            if (ed) {
+                memcpy(ed, rec, rec_len);
+                memcpy(ed + rec_len, "NKPAD", 5u);
+                CHECK(spit(RR_EDIT, ed, rec_len + 5u), "write %s", RR_EDIT);
+                rr_env("", RR_EDIT);
+                log = rr_run(&st);
+                CHECK(st == 1 && strstr(log, "REPLAY_REFUSED reason=truncated") != NULL,
+                      "a cut line after the end line: exit %d: %.300s", st, log);
+                free(log);
+                memcpy(ed, rec, end);
+                ed[end / 2u] = '\0';
+                CHECK(spit(RR_EDIT, ed, end), "write %s", RR_EDIT);
+                rr_env("", RR_EDIT);
+                log = rr_run(&st);
+                CHECK(st == 1 && strstr(log, "REPLAY_REFUSED reason=malformed line=0\n") != NULL,
+                      "a zero in the middle: exit %d: %.300s", st, log);
+                free(log);
+            }
+            free(ed);
+        }
     }
 
     /* The deterministic clock is required on both sides. */
@@ -1684,8 +1916,198 @@ static void test_record_replay(void) {
     rr_env("", "");
 }
 
+/* A run a person plays (SR_RECORD_PLAYED=1, #4969): the window's dialogs, the date and the end of
+ * the run are in the recording, and a disk that fills up ends the recording, never the game. */
+static void test_played_recording(void) {
+    int st;
+    char *log, *rec;
+    char want[160], got[160];
+
+    remove(RR_REC);
+    rr_env(RR_REC, "");
+    set_env("SR_RECORD_PLAYED", "1");
+    rr_opt("dialogs");
+    rr_opt("date=5555");
+    log = rr_run(&st);
+    CHECK(st == 0, "played record exit %d: %.300s", st, log);
+    CHECK(strstr(log, "CHILD_HOST paced=1 ") != NULL && strstr(log, " dialogs=6\n") != NULL,
+          "a played run is not paced by the host, or did not finish its dialogs: %.400s", log);
+    final_state(log, want, sizeof want);
+    free(log);
+    rec = slurp_text(RR_REC);
+    CHECK(strstr(rec, "\nNKCLK v=1 tick=5555\n") != NULL, "the date is not recorded: %.300s", rec);
+    CHECK(strstr(rec, "\nNKDLG v=1 request=0 pending=2 result=yes name=534c4f542d32\n") != NULL,
+          "the chosen save (SLOT-2 after 2 polls) is not recorded");
+    CHECK(strstr(rec, "\nNKDLG v=1 request=1 pending=0 result=at-once name=-\n") != NULL,
+          "a dialog nobody could answer is not recorded");
+    CHECK(strstr(rec, "\nNKDLG v=1 request=2 pending=1 result=no name=-\n") != NULL, "the No is not recorded");
+    CHECK(strstr(rec, " result=open name=-\n") != NULL, "no dialog was written as open at a checkpoint");
+    CHECK(strstr(rec, "\nNKDLG v=1 request=3 pending=3 result=abandoned name=-\n") != NULL,
+          "the dialog the guest closed is not recorded");
+    CHECK(strstr(rec, "\nNKDLG v=1 request=4 pending=1 result=lost name=-\n") != NULL &&
+              strstr(rec, "\nNKDLG v=1 request=5 pending=0 result=failed name=-\n") != NULL,
+          "the dialog the window lost, or the one it then could not show, is not recorded");
+
+    /* A replay on a host with no window and another date ends in the same state. */
+    rr_env("", RR_REC);
+    rr_opt("dialogs");
+    rr_opt("date=9999");
+    rr_opt("nowindow");
+    log = rr_run(&st);
+    final_state(log, got, sizeof got);
+    CHECK(st == 0 && strstr(log, "REPLAY_COMPLETE frame=23 checkpoints=6 ") != NULL, "played replay: exit %d: %.400s", st, log);
+    CHECK(strcmp(got, want) == 0, "the played replay ended elsewhere:\n  record %s\n  replay %s", want, got);
+    CHECK(strstr(log, "CHILD_HOST paced=0 dialog_calls=0 dialogs=6\n") != NULL,
+          "the replay asked the live window: %.400s", log);
+    free(log);
+
+    /* A guest that asks for a dialog the recording does not hold gets no invented answer. */
+    {
+        char *cut = strstr(rec, "\nNKDLG v=1 request=1 ");
+        CHECK(cut != NULL, "no request 1 to cut");
+        if (cut) {
+            char *next = strchr(cut + 1, '\n');
+            memmove(cut, next, strlen(next) + 1u);
+            CHECK(spit(RR_EDIT, rec, strlen(rec)), "write %s", RR_EDIT);
+            rr_env("", RR_EDIT);
+            rr_opt("dialogs");
+            log = rr_run(&st);
+            CHECK(st == 1 && strstr(log, "REPLAY_REFUSED reason=dialog-order line=") != NULL,
+                  "a missing dialog line: exit %d: %.300s", st, log);
+            free(log);
+        }
+    }
+    free(rec);
+    rr_env(RR_REC, "");
+    log = rr_run(&st);
+    CHECK(st == 0, "record without dialogs: exit %d: %.300s", st, log);
+    free(log);
+    rr_env("", RR_REC);
+    rr_opt("dialogs");
+    log = rr_run(&st);
+    CHECK(st == 1 && strstr(log, "REPLAY_MISSING_ANSWER call=dialog request=0 frame=1 detail=no-recorded-request\n") != NULL,
+          "a dialog the recording does not hold: exit %d: %.300s", st, log);
+    free(log);
+
+    /* Without SR_RECORD_PLAYED a recording keeps the fixed date and the host's own speed. */
+    rr_env(RR_REC, "");
+    rr_opt("date=5555");
+    log = rr_run(&st);
+    rec = slurp_text(RR_REC);
+    CHECK(st == 0 && strstr(log, "CHILD_HOST paced=0 ") != NULL && strstr(rec, "NKCLK") == NULL,
+          "an unplayed recording took the host's date or pace: exit %d: %.300s", st, log);
+    free(rec);
+    free(log);
+
+    /* The person asks to quit at frame 14; the guest's exit callback then changes the run. The
+     * recording ends at the quit, so the replay ends there too, with every checkpoint matched. */
+    rr_env(RR_REC, "");
+    set_env("SR_RECORD_PLAYED", "1");
+    rr_opt("quit=14");
+    log = rr_run(&st);
+    CHECK(st == 0, "quit record exit %d: %.300s", st, log);
+    free(log);
+    rec = slurp_text(RR_REC);
+    CHECK(strlen(rec) > 20u && strcmp(rec + strlen(rec) - 20u, "\nNKREC_END frame=13\n") == 0,
+          "the recording does not end at the quit: %s", strlen(rec) > 60u ? rec + strlen(rec) - 60u : rec);
+    free(rec);
+    rr_env("", RR_REC);
+    log = rr_run(&st);
+    CHECK(st == 0 && strstr(log, "REPLAY_COMPLETE frame=13 checkpoints=4 ") != NULL, "quit replay: exit %d: %.300s", st, log);
+    free(log);
+
+    /* More threads than a checkpoint holds end a played recording, not the game. */
+    rr_env(RR_REC, "");
+    set_env("SR_RECORD_PLAYED", "1");
+    rr_opt("crowd=6");
+    log = rr_run(&st);
+    CHECK(st == 0 && strstr(log, "RECORDING_STOPPED: a checkpoint did not fit (too many threads) after frame 8;") != NULL &&
+              strstr(log, "CHILD_FINAL ") != NULL,
+          "a crowded played run: exit %d: %.300s", st, log);
+    free(log);
+
+    /* A file that cannot be created costs a played run its recording and any other run its start. */
+    rr_env(SR_SELFTEST_BUILD_ROOT "/no-such-folder/run.nkrec", "");
+    log = rr_run(&st);
+    CHECK(st == 1 && strstr(log, "SR_RECORD: cannot create that file") != NULL && strstr(log, "CHILD_FINAL ") == NULL,
+          "a recording with no folder: exit %d: %.300s", st, log);
+    free(log);
+    set_env("SR_RECORD_PLAYED", "1");
+    log = rr_run(&st);
+    CHECK(st == 0 && strstr(log, "RECORDING_STOPPED: the recording did not start;") != NULL &&
+              strstr(log, "CHILD_FINAL ") != NULL,
+          "a played run with no folder: exit %d: %.300s", st, log);
+    CHECK(!strstr(log, "no-such-folder"), "the played run logged its private recording path");
+    free(log);
+
+    rr_env("", "");
+    set_env("SR_RECORD_PLAYED", "1");
+    log = rr_run(&st);
+    CHECK(st == 1 && strstr(log, "SR_RECORD_PLAYED needs SR_RECORD") != NULL, "played without a file: exit %d: %.300s", st, log);
+    free(log);
+    rr_env(RR_REC, "");
+    set_env("SR_RECORD_PLAYED", "yes");
+    log = rr_run(&st);
+    CHECK(st == 1 && strstr(log, "SR_RECORD_PLAYED: invalid value") != NULL, "played=yes: exit %d: %.300s", st, log);
+    free(log);
+
+    /* A disk with no room for the third checkpoint: one line says so, the game plays on to the
+     * same end, and what the file holds is whole lines that replay to the last checkpoint. */
+    {
+        rr_env("", "");
+        log = rr_run(&st);
+        final_state(log, want, sizeof want);
+        free(log);
+#ifdef _WIN32
+        const char *const room = "fulldisk=8";
+#else
+        rr_env(RR_REC, "");
+        log = rr_run(&st);
+        free(log);
+        rec = slurp_text(RR_REC);
+        const char *third = rec;
+        for (int i = 0; i < 3 && third; i++) third = strstr(third + 1, "\nNKCKPT ");
+        CHECK(third != NULL, "no third checkpoint in the recording");
+        char room[32];
+        snprintf(room, sizeof room, "filemax=%u", (unsigned)(third ? third - rec + 100 : 100));
+        free(rec);
+#endif
+        rr_env(RR_REC, "");
+        rr_opt(room);
+        log = rr_run(&st);
+        final_state(log, got, sizeof got);
+        CHECK(st == 0 && strstr(log, "RECORDING_STOPPED: the recording could not be written (is the disk full?) after "
+                                     "frame 8; the game goes on without recording\n") != NULL,
+              "a full disk: exit %d: %.300s", st, log);
+        CHECK(want[0] && strcmp(got, want) == 0, "a full disk changed the game:\n  want %s\n  got  %s", want, got);
+        free(log);
+        rec = slurp_text(RR_REC);
+        CHECK(rec[0] && rec[strlen(rec) - 1u] == '\n' && strstr(rec, "NKREC_END") == NULL,
+              "the stopped recording ends in a broken line or claims an end");
+        free(rec);
+        rr_env("", RR_REC);
+        log = rr_run(&st);
+        CHECK(st == 0 && strstr(log, "REPLAY_COMPLETE frame=4 checkpoints=2 ") != NULL,
+              "replay of the stopped recording: exit %d: %.300s", st, log);
+        free(log);
+    }
+    rr_env("", "");
+}
+
+static void check_temporaries(const char *live) {
+    const char prefix[] = "nkstate_selftest_replace.nkstate.tmp.";
+    DIR *dir = opendir(SR_SELFTEST_BUILD_ROOT);
+    CHECK(dir != NULL, "cannot check temporary files");
+    if (!dir) return;
+    struct dirent *entry;
+    while ((entry = readdir(dir)))
+        if (!strncmp(entry->d_name, prefix, strlen(prefix)))
+            CHECK(!strcmp(entry->d_name, live), "left temporary file %s", entry->d_name);
+    closedir(dir);
+}
+
 /* A failed write never truncates a good state (audit F-243a2741): the writer goes through
- * "<path>.tmp" and replaces the target only after the write, flush, flush to the disk and close
+ * an exclusive temporary and replaces the target only after the write, flush, flush to the disk and close
  * succeed. A write that stops part way, or a failed flush to the disk, is NKSTATE_IO_ERROR, the
  * earlier state stays byte for byte, and no temp file is left; a later good write replaces the
  * state whole. */
@@ -1700,7 +2122,21 @@ static void test_write_file_keeps_a_good_state(void) {
               nkstate_buf_put(&next, next_bytes, sizeof next_bytes - 1u),
           "replace: buffers");
     (void)remove(path);
-    (void)remove(tmp);
+    char live[192], owner[128];
+#ifdef _WIN32
+    unsigned long pid = GetCurrentProcessId();
+#else
+    unsigned long pid = (unsigned long)getpid();
+#endif
+    snprintf(owner, sizeof owner, "nkstate_selftest_replace.nkstate.tmp.%lu.123", pid);
+    snprintf(live, sizeof live, "%s/%s", SR_SELFTEST_BUILD_ROOT, owner);
+    const char *stale = SR_SELFTEST_BUILD_ROOT "/nkstate_selftest_replace.nkstate.tmp.2147483647.123";
+    const char *files[] = {tmp, live, stale};
+    for (unsigned i = 0; i < 3; ++i) {
+        FILE *f = fopen(files[i], "wb");
+        CHECK(f != NULL, "seed temporary");
+        if (f) { fputc('X', f); fclose(f); }
+    }
 
     NkStateStatus st = nkstate_write_file(path, &good, detail, sizeof detail);
     CHECK(st == NKSTATE_OK, "replace: first write: %s %s", nkstate_status_name(st), detail);
@@ -1715,9 +2151,7 @@ static void test_write_file_keeps_a_good_state(void) {
           "replace: the good state did not survive a failed write (%s, %zu bytes, want %zu)",
           nkstate_status_name(st), read.len, good.len);
     nkstate_buf_free(&read);
-    FILE *left = fopen(tmp, "rb");
-    CHECK(left == NULL, "replace: a failed write left %s", tmp);
-    if (left) fclose(left);
+    check_temporaries(owner);
 
     /* Every byte written, but the flush to the disk fails: still no replace. */
     nkstate_test_set_sync_fault(1);
@@ -1730,22 +2164,25 @@ static void test_write_file_keeps_a_good_state(void) {
           "replace: the good state did not survive a failed flush to the disk (%s, %zu bytes, want %zu)",
           nkstate_status_name(st), read.len, good.len);
     nkstate_buf_free(&read);
-    left = fopen(tmp, "rb");
-    CHECK(left == NULL, "replace: a failed flush to the disk left %s", tmp);
-    if (left) fclose(left);
+    check_temporaries(owner);
 
     st = nkstate_write_file(path, &next, detail, sizeof detail);
     CHECK(st == NKSTATE_OK, "replace: the second write: %s %s", nkstate_status_name(st), detail);
     st = nkstate_read_file(path, &read, detail, sizeof detail);
     CHECK(st == NKSTATE_OK && read.len == next.len && memcmp(read.data, next.data, next.len) == 0,
           "replace: a good write did not replace the state whole (%zu bytes, want %zu)", read.len, next.len);
-    left = fopen(tmp, "rb");
-    CHECK(left == NULL, "replace: a good write left %s", tmp);
-    if (left) fclose(left);
+    check_temporaries(owner);
 
     nkstate_buf_free(&read);
     nkstate_buf_free(&good);
     nkstate_buf_free(&next);
+    for (unsigned i = 0; i < 2; ++i) {
+        FILE *f = fopen(files[i], "rb");
+        CHECK(f && fgetc(f) == 'X', "another writer lost its temporary");
+        if (f) fclose(f);
+        (void)remove(files[i]);
+    }
+    (void)remove(stale);
     (void)remove(path);
 }
 
@@ -2104,6 +2541,44 @@ static void test_save_load(void) {
         if (left) fclose(left);
     }
 
+    /* So is a save while a dialog is open in the window: its answer is not in the recording yet, so
+     * the state could never load. One saved after the dialogs loads and is served their answers. */
+    {
+        char with_dialogs[160];
+        rr_env("", "");
+        set_env("SR_SAVESTATE_DIR", SS_DIR);
+        set_env("SR_SAVESTATE_AT", "12,20");
+        rr_opt("dialogs");
+        log = rr_run(&st);
+        final_state(log, with_dialogs, sizeof with_dialogs);
+        CHECK(st == 0 && strstr(log, "SAVESTATE_REFUSED reason=not-quiet frame=12 detail=a dialog is open\n") != NULL &&
+                  strstr(log, "SAVESTATE_SAVED frame=12 ") == NULL && strstr(log, "SAVESTATE_SAVED frame=20 ") != NULL,
+              "save with a dialog open: exit %d: %.400s", st, log);
+        free(log);
+        rr_env("", "");
+        set_env("SR_LOADSTATE", SS_FILE);
+        rr_opt("dialogs");
+        rr_opt("nowindow");
+        log = rr_run(&st);
+        final_state(log, got, sizeof got);
+        CHECK(st == 0 && strstr(log, "LOADSTATE_COMPLETE frame=20 ") != NULL && strcmp(got, with_dialogs) == 0,
+              "load of a state saved after dialogs: exit %d: %.400s", st, log);
+        free(log);
+        (void)remove(SS_FILE);
+    }
+
+    /* The replay checkpoint cannot verify an open JPEG library. */
+    rr_env("", "");
+    set_env("SR_SAVESTATE_DIR", SS_DIR);
+    set_env("SR_SAVESTATE_AT", "12");
+    rr_opt("jpeg");
+    log = rr_run(&st);
+    final_state(log, got, sizeof got);
+    CHECK(st == 0 && strstr(log, "SAVESTATE_REFUSED reason=not-quiet frame=12 detail=sceJpeg is open") != NULL &&
+              strstr(log, "SAVESTATE_SAVED") == NULL && strcmp(got, want) == 0,
+          "save with sceJpeg open: exit %d: %.400s", st, log);
+    free(log);
+
     /* A folder that is not there: io-error, named, and the run goes on. */
     rr_env("", "");
     set_env("SR_SAVESTATE_DIR", SS_MISSING_DIR);
@@ -2331,6 +2806,17 @@ int main(int argc, char **argv) {
         return 1;
     }
     install_program();
+    /* The player-state test launches this decoder as its synthetic package (#4969). */
+    if (argc > 1 && strcmp(argv[1], "--image") == 0) {
+        const char *clock = getenv("SR_DETERMINISTIC_CLOCK");
+        const char *replay = getenv("SR_REPLAY");
+        g_child_host_clock = !clock || strcmp(clock, "1") != 0;
+        g_child.dialogs = 1;
+        g_child.no_window = replay && *replay;
+        g_child.date = g_child.no_window ? 9999u : 5555u;
+        g_child.pad_seed = g_child.no_window ? 2u : 1u;
+        return rr_child();
+    }
     if (argc == 2 && strncmp(argv[1], "--rr-child", 10) == 0) {
         if (!parse_child_options(argv[1])) {
             fprintf(stderr, "nkstate_selftest: bad child option '%s'\n", argv[1]);
@@ -2348,11 +2834,13 @@ int main(int argc, char **argv) {
     test_capture_refusals();
     test_capture_writes_required_first();
     test_segment_payload_refusals();
+    test_pages_segment();
     test_frames_segment();
     test_golden();
     test_checkpoints();
     test_checkpoint_stream();
     test_record_replay();
+    test_played_recording();
     test_record_unavailable_keyboard();
     test_save_load();
     if (g_failed) {

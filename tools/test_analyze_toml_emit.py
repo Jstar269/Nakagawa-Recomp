@@ -257,7 +257,8 @@ class TestMergeSpans(unittest.TestCase):
             analyze._cfg_normalize_ranges([(-4, 4)])
 
         # 3. exec_ranges (drop_empty=False, via extra_spans on an un-relocated image)
-        fake_elf = SimpleNamespace(sections=[], shnum=0, shentsize=0, reloc=None, base=0)
+        fake_elf = SimpleNamespace(sections=[], shnum=0, shentsize=0, reloc=None, base=0,
+                                   cheat_variant=False)
         self.assertEqual(analyze.exec_ranges(fake_elf, extra_spans=sample), keep_expected)
 
         # 4. _Discovery.trace_ranges_for_entry (drop_empty=False)

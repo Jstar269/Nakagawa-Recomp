@@ -14,71 +14,57 @@
 #include <stdint.h>
 
 #ifndef SR_EVIDENCE_NO_NIDS
-#define SR_HLE_UNVERIFIED_NID_COUNT 32u
+#define SR_HLE_UNVERIFIED_NID_COUNT 28u
 /* Sorted ascending for binary search. */
-static const uint32_t sr_hle_unverified_nids[32] = {
-    0x00061e74u,
+static const uint32_t sr_hle_unverified_nids[28] = {
+    0x0425b986u,
+    0x04b5ae02u,
+    0x04b93cefu,
     0x0c116e1bu,
     0x0ed48fe2u,
-    0x13a5abefu,
     0x1575d64bu,
-    0x1e57a8e7u,
-    0x267a6dd2u,
-    0x2beb1569u,
-    0x2d0e4e0au,
-    0x46f186c3u,
-    0x4aa9ead6u,
-    0x50647530u,
+    0x2255551eu,
+    0x227662d7u,
+    0x48b602b7u,
+    0x64b6f978u,
     0x64d4540eu,
+    0x67f0ed84u,
     0x71040d5cu,
-    0x730ed8bcu,
     0x732b042au,
-    0x7497ea85u,
-    0x779103a0u,
     0x7cff8cf3u,
+    0x7d1fbed3u,
+    0x7d2f3d7fu,
     0x8218b4ddu,
     0x8ab81558u,
-    0x977de386u,
+    0x8f2bb012u,
+    0x91eed83cu,
+    0x9b36444cu,
+    0x9d47469cu,
     0x9f9b46b9u,
+    0xa06a75c4u,
     0xa232cbe6u,
-    0xa85880d0u,
-    0xb7f46618u,
-    0xb9848a74u,
-    0xcab439dfu,
-    0xcc393e48u,
+    0xac9e70e6u,
     0xd1f59fdbu,
-    0xf6107f00u,
-    0xfccfad26u,
 };
 #endif
 
 #ifndef SR_EVIDENCE_NO_VFPU
 /* A word is in a form when (word & mask) == match. `forms` lists the ledger rows' form ids. */
 typedef struct { uint32_t mask; uint32_t match; const char *forms; } SrVfpuUnverifiedForm;
-#define SR_VFPU_UNVERIFIED_FORM_COUNT 22u
-static const SrVfpuUnverifiedForm sr_vfpu_unverified_forms[22] = {
-    { 0xfc000000u, 0xfc000000u, "VFPU opcode 0x3f [vfpu-3f-fc000000-2f62df9cdfc2]" },
-    { 0xffe00003u, 0xd8000000u, "lv.q [vfpu-36-d8000000-30cb7956a8d1]" },
-    { 0xffe00003u, 0xd8000001u, "lv.q [vfpu-36-d8050100-8dd825f5ccb5]" },
-    { 0xffe00003u, 0xd8000003u, "lv.q [vfpu-36-d8018100-825702516a48]" },
-    { 0xffe00003u, 0xf8000000u, "sv.q [vfpu-3e-f8000000-7dab64c0d8ca]" },
-    { 0xffe00003u, 0xf8000001u, "sv.q [vfpu-3e-f8050100-8f42ebca67a0]" },
-    { 0xffe00003u, 0xf8000003u, "sv.q [vfpu-3e-f8018100-34ace421a012]" },
-    { 0xffe08003u, 0xc8000000u, "lv.s [vfpu-32-c8000000-4ed11a01c431]" },
-    { 0xffe08003u, 0xc8000001u, "lv.s [vfpu-32-c8050100-cf7177187253]" },
-    { 0xffe08003u, 0xc8000003u, "lv.s [vfpu-32-c8050100-7190ae39c3e3]" },
-    { 0xffe08003u, 0xc8008000u, "lv.s [vfpu-32-c80a8000-03e9778a09ca]" },
-    { 0xffe08003u, 0xc8008001u, "lv.s [vfpu-32-c8058100-440ed2f8f7f1]" },
-    { 0xffe08003u, 0xc8008003u, "lv.s [vfpu-32-c8018100-b06fdc4468bf]" },
-    { 0xffe08003u, 0xe8000000u, "sv.s [vfpu-3a-e8000000-660eb05aa6f6]" },
-    { 0xffe08003u, 0xe8000001u, "sv.s [vfpu-3a-e8050100-3ea357128bd4]" },
-    { 0xffe08003u, 0xe8000003u, "sv.s [vfpu-3a-e8050100-d057e00fec38]" },
-    { 0xffe08003u, 0xe8008000u, "sv.s [vfpu-3a-e80a8000-9cb883fdeff7]" },
-    { 0xffe08003u, 0xe8008001u, "sv.s [vfpu-3a-e8058100-2601b84e3e84]" },
-    { 0xffe08003u, 0xe8008003u, "sv.s [vfpu-3a-e8018100-fdbb9ee1712e]" },
-    { 0xffff8080u, 0xd04a0000u, "VFPU opcode 0x34 [vfpu-34-d04a0000-01881cbef1ef]" },
-    { 0xffff8080u, 0xd04a8080u, "VFPU opcode 0x34 [vfpu-34-d04a8000-bf2dcb1482da]" },
-    { 0xffff8080u, 0xd0598080u, "VFPU opcode 0x34 [vfpu-34-d0598000-bf2dcb1482da]" },
+#define SR_VFPU_UNVERIFIED_FORM_COUNT 12u
+static const SrVfpuUnverifiedForm sr_vfpu_unverified_forms[12] = {
+    { 0xffe00003u, 0xc8000000u, "lv.s [vfpu-32-c8000000-268e253728b2]" },
+    { 0xffe00003u, 0xc8000001u, "lv.s [vfpu-32-c8050100-446fea4828cd]" },
+    { 0xffe00003u, 0xc8000003u, "lv.s [vfpu-32-c8018100-c231cbd8a392]" },
+    { 0xffe00003u, 0xd8000000u, "lv.q [vfpu-36-d8000000-367bac271b7a]" },
+    { 0xffe00003u, 0xd8000001u, "lv.q [vfpu-36-d8050100-da692e350757]" },
+    { 0xffe00003u, 0xd8000003u, "lv.q [vfpu-36-d8018100-606664733d57]" },
+    { 0xffe00003u, 0xe8000000u, "sv.s [vfpu-3a-e8000000-0a4abe5a7508]" },
+    { 0xffe00003u, 0xe8000001u, "sv.s [vfpu-3a-e8050100-1b8305d9ee2b]" },
+    { 0xffe00003u, 0xe8000003u, "sv.s [vfpu-3a-e8018100-046cd6c891bf]" },
+    { 0xffe00003u, 0xf8000000u, "sv.q [vfpu-3e-f8000000-e06ec7c518ac]" },
+    { 0xffe00003u, 0xf8000001u, "sv.q [vfpu-3e-f8050100-b3b367cde459]" },
+    { 0xffe00003u, 0xf8000003u, "sv.q [vfpu-3e-f8018100-a8c03c4f9f0e]" },
 };
 #endif
 

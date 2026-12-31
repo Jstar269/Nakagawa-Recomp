@@ -10,9 +10,10 @@ them.
 Each demo's source lives in `tests/fixtures/showcase/<demo>/`; the shared PSPDEV makefile and the host-side ISO and art
 builder live in `tests/fixtures/showcase/`. The builder writes its working files under `build/showcase/` (each demo's
 `ICON0.PNG`, PSPDEV PRX ELF, build stage, smoke logs and PNG screenshots) and the finished, copyable set under
-`build/demos/`: `images/<DISC_ID>.iso`, trimmed native packages under `packages/<DISC_ID>/`,
-`THIRD_PARTY_NOTICES/PSPSDK-LICENSE.txt` and `data/<title_id>/` (running `showcase-smoke` also writes `frame_v*.ppm`
-captures inside `build/demos/packages/<DISC_ID>/`).
+`build/demos/`: `images/<DISC_ID>.iso`, trimmed native packages under `packages/<DISC_ID>/`, `font/` with the one
+set of fonts both demos use, `THIRD_PARTY_NOTICES/PSPSDK-LICENSE.txt` and `data/<title_id>/`. When the player's own
+`font/`, beside `demos/`, has the same files, as in the Windows release, the launcher uses those and `demos/` has
+none. Running `showcase-smoke` also writes `frame_v*.ppm` captures inside `build/demos/packages/<DISC_ID>/`.
 No binary icon or game image is committed. Each icon is a 144×80 PNG drawn the same way every time from a small pixel
 pattern in the source, using only the Python standard library.
 
@@ -45,12 +46,19 @@ title manifest. Each package is checked before it is copied into `build/demos/pa
 The release layout copies the read-only `demos/` folder next to the player executable. When the player starts, it
 looks at its generated public title catalog and lists a `showcase-*` entry only when both the catalogued image and a
 valid package are there. **Play** uses the usual package check and launcher, with the demo folder as the package
-root. The library lists the bundled demos in their own **Test this PC** row, apart from your
+root. The library lists the bundled demos in their own **Test this device** row, apart from your
 games: under the grid, or under the first-start card while you have no games yet. Play one to check that
 graphics, sound and controls work on your PC before you add a game of your own. Each demo's title page labels
 it **Showcase demo**. Games you add yourself keep using your own library
 and its package folder. The launcher still gives the runtime a writable Memory Stick folder in your user data, so the
 bundled demo folder stays read-only while saving works.
+
+If you add a copy of a demo that comes with Nakagawa, that demo's page opens. If you drop several files,
+Nakagawa counts such copies as already in your library. It compares the whole file, so a different image
+with the same disc ID gets its own card.
+
+If you added a demo in v0.1.0, its history shows on the demo's card, and your library file stays as it is.
+If your Nakagawa came without the demos, you can add and build your copy like any other game.
 
 ## Smoke evidence and limits
 
@@ -60,6 +68,14 @@ error, checks that a frame from the demo was captured and that input and audio w
 captures under `build/showcase/screenshots/`. The Breakout smoke also checks the save file it creates under its
 temporary Memory Stick folder. These are results from the host runtime with synthetic programs, not evidence from PSP
 hardware or proof that any retail game works.
+
+The smoke also checks that a save survives a restart
+([#5737](https://github.com/Jstar269/nakagawa-recomp/issues/5737)). The launcher (`make player`, which the
+smoke targets build) starts Breakout from an install folder of its own. The first start plays until the lives are gone
+and saves the score. The second start must show that score as the best one in its first captured frame, while its own
+score is still lower. The save folder is then laid out as v0.0.4 left it, with one Memory Stick per game, and the third
+start must show the same score after the launcher moved the save to the shared Memory Stick. The check fails when a
+start finds no save or another score.
 
 The smoke also tests pausing, through the scheduler pause path and `SR_PAUSE_SCRIPT`. Breakout pauses at VCOUNT 120
 while Cross is scheduled for 121. The log checks that VCOUNT, VBLANK and the game's clock stop, that no controller
@@ -99,5 +115,5 @@ reports the modelled scheduler state, but its run clock is the host scheduler's 
 thread-preemption and release counters are not measured PSP behaviour yet. The profile-zero production
 ladder and its second-title checks are described under #309.
 
-PSPDEV/PSPSDK is BSD-licensed. Any demo image or package you share that contains linked PSPSDK library code must carry
+PSPSDK is BSD-licensed (BSD-3-Clause). Any demo image or package you share that contains linked PSPSDK library code must carry
 the applicable copyright and licence notice; generated build output does not replace that notice.

@@ -59,7 +59,6 @@
     "docs/provenance/SAL063_RETENTION_2026-08-06.md",
     "src/rt/audio.c",
     "src/rt/iso.c",
-    "src/rt/pgd.c",
     "src/rt/pgd.h",
     "src/rt/pgf.c",
     "src/rt/pgf.h",

@@ -659,7 +659,7 @@ try {
         }
         if ($Runtime -and $script:IsRetail) {
             if (-not $GameIsoPath) {
-                $missing += "a disc image (declare filesystem.disc_image in the title manifest, or provide game.iso)"
+                $missing += "a disc image (declare filesystem.disc_image in the title manifest)"
             }
             $dataRoot = $script:TitleDataRoot
             if (-not $dataRoot) {
@@ -1390,7 +1390,7 @@ try {
                 $resolvedDataRoot = Resolve-Path -LiteralPath $effectiveDataRoot -ErrorAction SilentlyContinue
             }
             if (-not $GameIsoPath -or -not (Test-Path -LiteralPath $GameIsoPath)) {
-                Write-Host "[!] Cannot run game: no disc image found (declare filesystem.disc_image in the title manifest, or provide game.iso)." -ForegroundColor Red
+                Write-Host "[!] Cannot run game: no disc image found (declare filesystem.disc_image in the title manifest)." -ForegroundColor Red
                 return $false
             }
             if (-not $effectiveDataRoot) {

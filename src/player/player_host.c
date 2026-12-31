@@ -12,6 +12,7 @@
 #include "nk_platform.h"
 #include "nk_zip.h"
 #include "nk_ui_widgets.h"
+#include "nk_ui_text.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -22,10 +23,20 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <shobjidl.h>  /* SetCurrentProcessExplicitAppUserModelID */
+#include <roapi.h>
+#include <winstring.h>
+#include <windows.gaming.input.h>
 #endif
 
 #if defined(__ANDROID__)
+#include <android/log.h>
+#include <android/native_window.h>
+#include <dlfcn.h>
 #include <jni.h>
+#include <strings.h>
+#include <sys/system_properties.h>
+#include <unistd.h>
+#include "nk_shared_helpers.h"
 #include <SDL3/SDL_system.h>
 #endif
 
@@ -46,8 +57,23 @@ void player_host_show_picker(PlayerHostPick what, SDL_Window *window,
         { "CWCheat database (*.db, *.ini)", "db;ini" },
         { "All Files (*.*)", "*" }
     };
+    static const SDL_DialogFileFilter disc_list_filters[] = {
+        { NK_UI_STR(SETTINGS_DISC_FILE), "dat;zip" }
+    };
     static const SDL_DialogFileFilter apk_filters[] = {
         { "Android app (*.apk)", "apk" }
+    };
+    static const SDL_DialogFileFilter android_file_filters[] = {
+        { "Android game files (*.nkandroid)", "nkandroid" },
+        { "All Files (*.*)", "*" }
+    };
+    static const SDL_DialogFileFilter texpack_zip_filters[] = {
+        { "Texture pack (*.zip)", "zip" },
+        { "All Files (*.*)", "*" }
+    };
+    /* .elf and .prx have no type of their own on Android, so every file is offered. */
+    static const SDL_DialogFileFilter input_files_filters[] = {
+        { "All Files (*.*)", "*" }
     };
     /* The fonts import shows the .pgf files themselves, which a folder picker
        hides, so the user can see they are in the right folder. */
@@ -57,11 +83,23 @@ void player_host_show_picker(PlayerHostPick what, SDL_Window *window,
     } else if (what == PLAYER_HOST_PICK_FONTS) {
         SDL_ShowOpenFileDialog(callback, userdata, window, font_filters, 1,
                                start_folder, true);
+    } else if (what == PLAYER_HOST_PICK_INPUT_FILES) {
+        SDL_ShowOpenFileDialog(callback, userdata, window, input_files_filters, 1,
+                               start_folder, true);
     } else if (what == PLAYER_HOST_PICK_CHEAT_DB) {
         SDL_ShowOpenFileDialog(callback, userdata, window, cheat_db_filters, 2,
                                start_folder, false);
+    } else if (what == PLAYER_HOST_PICK_DISC_LIST) {
+        SDL_ShowOpenFileDialog(callback, userdata, window, disc_list_filters, 1,
+                               start_folder, false);
     } else if (what == PLAYER_HOST_PICK_APK) {
         SDL_ShowOpenFileDialog(callback, userdata, window, apk_filters, 1,
+                               start_folder, false);
+    } else if (what == PLAYER_HOST_PICK_ANDROID_FILE) {
+        SDL_ShowOpenFileDialog(callback, userdata, window, android_file_filters, 2,
+                               start_folder, false);
+    } else if (what == PLAYER_HOST_PICK_TEXPACK_ZIP) {
+        SDL_ShowOpenFileDialog(callback, userdata, window, texpack_zip_filters, 2,
                                start_folder, false);
     } else {
         SDL_ShowOpenFileDialog(callback, userdata, window, disc_filters, 2,
@@ -74,13 +112,31 @@ bool player_host_open_folder(const char *path) {
 #if defined(_WIN32) || defined(_WIN64)
     /* The path is UTF-8: the ANSI ShellExecuteA would misread a non-ASCII one.
        A folder the shell cannot open is reported, so the player can say so
-       (audit 2026-11-17). */
-    WCHAR wide[NK_MAX_PATH];
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide,
-                            (int)(sizeof(wide) / sizeof(wide[0]))) <= 0) {
+       (audit 2026-11-17). Only an existing folder is passed on, with a separator at
+       its end to mark the path as a folder's; a missing one or a file is reported
+       the same way. */
+    WCHAR wide[NK_MAX_PATH + 1u];
+    int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, NK_MAX_PATH);
+    if (length <= 0) {
         return SDL_SetError("The folder path is not valid UTF-8 or is too long.");
     }
-    INT_PTR shell = (INT_PTR)ShellExecuteW(NULL, L"open", wide, NULL, NULL, SW_SHOWNORMAL);
+    if (length >= 2 && wide[length - 2] != L'\\' && wide[length - 2] != L'/') {
+        wide[length - 1] = L'\\';
+        wide[length] = L'\0';
+    }
+    INT_PTR shell = SE_ERR_PNF;
+    if (nk_platform_dir_exists(path)) {
+        if (player_host_dialogs_hidden()) {
+            /* A test or agent run: no window opens on the owner's desktop. */
+            char shown[NK_MAX_PATH * 3u];
+            if (WideCharToMultiByte(CP_UTF8, 0, wide, -1, shown, (int)sizeof(shown), NULL,
+                                    NULL) <= 0) shown[0] = '\0';
+            fprintf(stderr, "[PLAYER] FOLDER_HIDDEN (SR_WINDOW_HIDDEN is set, so no window "
+                            "opened): %s\n", shown);
+            return true;
+        }
+        shell = (INT_PTR)ShellExecuteW(NULL, L"open", wide, NULL, NULL, SW_SHOWNORMAL);
+    }
     if (shell <= 32) {
         return SDL_SetError("Windows could not open the folder (shell error %d).", (int)shell);
     }
@@ -192,6 +248,101 @@ void player_host_set_window_icon(SDL_Window *window) {
 #endif
 }
 
+#if defined(NK_PLAYER_UI_REGRESSION_TEST)
+/* The virtual XInput pad in player_ui_test.c. Windows takes two polls to list it. */
+size_t player_host_controller_ids(uint16_t *vendors, uint16_t *products, size_t cap) {
+    static unsigned polls;
+    if (!cap || ++polls <= 2) return 0;
+    vendors[0] = 0x045e;
+    products[0] = 0x0b00;
+    return 1;
+}
+
+void player_host_close_controllers(void) {}
+#elif defined(_WIN32) || defined(_WIN64)
+/* The first list can be empty. Keep the factory alive between reads, but get a
+   fresh view every time. Only the thread running the event loop uses it. */
+static HMODULE s_combase;
+static void (WINAPI *s_ro_uninitialize)(void);
+static __x_ABI_CWindows_CGaming_CInput_CIRawGameControllerStatics *s_controllers;
+
+void player_host_close_controllers(void) {
+    if (s_controllers) s_controllers->lpVtbl->Release(s_controllers);
+    if (s_ro_uninitialize) s_ro_uninitialize();
+    if (s_combase) FreeLibrary(s_combase);
+    s_controllers = NULL;
+    s_ro_uninitialize = NULL;
+    s_combase = NULL;
+}
+
+/* Load WinRT only when needed so a host without it can still start. */
+static bool player_host_combase_export(const char *name, void *out, size_t size) {
+    FARPROC proc = GetProcAddress(s_combase, name);
+    if (!proc || size != sizeof(proc)) return false;
+    memcpy(out, &proc, size);
+    return true;
+}
+
+static bool player_host_open_controllers(void) {
+    /* IID_IRawGameControllerStatics from windows.gaming.input.h. */
+    static const IID iid = {0xeb8d0792, 0xe95a, 0x4b19,
+                            {0xaf, 0xc7, 0x0a, 0x59, 0xf8, 0xbf, 0x75, 0x9e}};
+    static const WCHAR class_name[] = L"Windows.Gaming.Input.RawGameController";
+    HRESULT (WINAPI *init)(RO_INIT_TYPE);
+    void (WINAPI *uninit)(void);
+    HRESULT (WINAPI *factory)(HSTRING, REFIID, void **);
+    HRESULT (WINAPI *reference)(PCWSTR, UINT32, HSTRING_HEADER *, HSTRING *);
+    HSTRING_HEADER header;
+    HSTRING name = NULL;
+    if (s_combase) return s_controllers != NULL;
+    s_combase = LoadLibraryExW(L"combase.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!s_combase ||
+        !player_host_combase_export("RoInitialize", &init, sizeof(init)) ||
+        !player_host_combase_export("RoUninitialize", &uninit, sizeof(uninit)) ||
+        !player_host_combase_export("RoGetActivationFactory", &factory, sizeof(factory)) ||
+        !player_host_combase_export("WindowsCreateStringReference", &reference, sizeof(reference)))
+        return false;
+    /* Keep SDL's apartment and balance only our own initialization. */
+    HRESULT result = init(RO_INIT_SINGLETHREADED);
+    if (result == RPC_E_CHANGED_MODE) result = init(RO_INIT_MULTITHREADED);
+    if (FAILED(result)) return false;
+    s_ro_uninitialize = uninit;
+    return SUCCEEDED(reference(class_name, ARRAYSIZE(class_name) - 1, &header, &name)) &&
+           SUCCEEDED(factory(name, &iid, (void **)&s_controllers)) && s_controllers;
+}
+
+size_t player_host_controller_ids(uint16_t *vendors, uint16_t *products, size_t cap) {
+    __FIVectorView_1_Windows__CGaming__CInput__CRawGameController *list = NULL;
+    unsigned count = 0;
+    if (!vendors || !products || !cap || !player_host_open_controllers()) return 0;
+    if (FAILED(s_controllers->lpVtbl->get_RawGameControllers(s_controllers, &list)) || !list)
+        return 0;
+    /* A missing entry could be a second Microsoft pad. Never use a partial list. */
+    if (FAILED(list->lpVtbl->get_Size(list, &count)) || count > cap) count = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        __x_ABI_CWindows_CGaming_CInput_CIRawGameController *pad = NULL;
+        if (FAILED(list->lpVtbl->GetAt(list, i, &pad)) || !pad) {
+            count = 0;
+            break;
+        }
+        if (FAILED(pad->lpVtbl->get_HardwareVendorId(pad, &vendors[i])) ||
+            FAILED(pad->lpVtbl->get_HardwareProductId(pad, &products[i]))) count = 0;
+        pad->lpVtbl->Release(pad);
+    }
+    list->lpVtbl->Release(list);
+    return count;
+}
+#else
+size_t player_host_controller_ids(uint16_t *vendors, uint16_t *products, size_t cap) {
+    (void)vendors;
+    (void)products;
+    (void)cap;
+    return 0;
+}
+
+void player_host_close_controllers(void) {}
+#endif
+
 bool player_host_save_screenshot(SDL_Renderer *renderer, const char *path) {
     if (!renderer || !path) return false;
     SDL_Surface *pixels = SDL_RenderReadPixels(renderer, NULL);
@@ -221,12 +372,18 @@ PlayerSaveSelection player_host_save_folder(uint64_t request, PlayerSaveOperatio
         if (!answer) {
             result = PLAYER_SAVE_PENDING;
         } else {
-            /* Only ASCII status words or an app-private path with an ASCII save name. */
+            /* Only ASCII status words, "unreadable:<check>" among them, or an app-private path
+               with an ASCII save name. */
             const char *text = (*env)->GetStringUTFChars(env, answer, NULL);
             if (text) {
                 if (strcmp(text, "cancelled") == 0) result = PLAYER_SAVE_CANCELLED;
                 else if (strcmp(text, "unavailable") != 0) {
+                    const char *check = strchr(text, ':');
                     result = PLAYER_SAVE_UNREADABLE;
+                    if (path && capacity) {
+                        (void)snprintf(path, capacity, "%s",
+                                       text[0] != '/' && check ? check + 1 : "");
+                    }
                     if (text[0] == '/' && path && strlen(text) < capacity) {
                         (void)snprintf(path, capacity, "%s", text);
                         result = PLAYER_SAVE_PREPARED;
@@ -266,7 +423,10 @@ static char *player_host_metadata_text(JNIEnv *env, jobjectArray metadata, jsize
     return text;
 }
 
-static char *player_host_document_metadata(const char *uri, int64_t *size) {
+/* The name and size the document's provider gives, NULL and *size unchanged when it gives none.
+ * *refused: 0, a lost read grant (EACCES), or why the address cannot be a Java string
+ * (EILSEQ or ENOMEM). In all three cases SDL must not try the address again. */
+static char *player_host_document_metadata(const char *uri, int64_t *size, int *refused) {
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
     if (!env || (*env)->PushLocalFrame(env, 8) != JNI_OK) {
         if (env) (*env)->ExceptionClear(env);
@@ -276,10 +436,14 @@ static char *player_host_document_metadata(const char *uri, int64_t *size) {
     jclass cls = activity ? (*env)->GetObjectClass(env, activity) : NULL;
     jmethodID query = cls ? (*env)->GetMethodID(env, cls, "queryImportMetadata", "(Ljava/lang/String;)[[B")
                           : NULL;
-    jstring document = query ? (*env)->NewStringUTF(env, uri) : NULL;
+    /* SDL gave the address, as Java gave it to SDL. */
+    jstring document = query ? (jstring)nk_platform_android_new_string(env, uri, "the document address", true)
+                             : NULL;
+    *refused = query && !document ? errno : 0;
     jobjectArray metadata = document
         ? (jobjectArray)(*env)->CallObjectMethod(env, activity, query, document) : NULL;
     char *name = NULL;
+    if (document && !metadata && !(*env)->ExceptionCheck(env)) *refused = EACCES;
     if (!(*env)->ExceptionCheck(env) && metadata) {
         name = player_host_metadata_text(env, metadata, 0);
         if (!(*env)->ExceptionCheck(env)) {
@@ -314,6 +478,28 @@ static ptrdiff_t player_host_sdl_io_read(void *ctx, void *buf, size_t cap) {
     return SDL_GetIOStatus(stream->io) == SDL_IO_STATUS_EOF ? 0 : -1;
 }
 
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+/* A PC has no content:// provider. The regression run's documents are files in
+   NK_UI_TEST_CONTENT_DIR, by name, and wait to open while the file NK_UI_TEST_CONTENT_HOLD
+   names, or <document>.hold beside the document, is there, as a slow provider does. */
+static SDL_IOStream *player_host_open_document(const char *uri, const char *name,
+                                               const PlayerStageImportOptions *options) {
+    const char *dir = getenv("NK_UI_TEST_CONTENT_DIR");
+    const char *hold = getenv("NK_UI_TEST_CONTENT_HOLD");
+    char path[NK_MAX_PATH];
+    if (!dir || !player_stage_is_content_uri(uri)) return SDL_IOFromFile(uri, "rb");
+    (void)snprintf(path, sizeof(path), "%s/%s.hold", dir, name);
+    while (((hold && nk_platform_file_exists(hold)) || nk_platform_file_exists(path)) &&
+           !(options->cancelled && options->cancelled(options->callback_ctx))) {
+        SDL_Delay(10u);
+    }
+    (void)snprintf(path, sizeof(path), "%s/%s", dir, name);
+    return SDL_IOFromFile(path, "rb");
+}
+#else
+#define player_host_open_document(uri, name, options) SDL_IOFromFile((uri), "rb")
+#endif
+
 bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool font,
                                     PlayerStageImportOptions options,
                                     char *out_path, size_t out_path_size, char out_sha256[65],
@@ -322,8 +508,21 @@ bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool 
     char filename[256];
     char *name = NULL;
     int64_t size = -1;
+    if (out_name && out_name_size) out_name[0] = '\0';
 #if defined(__ANDROID__)
-    name = player_host_document_metadata(uri, &size);
+    int refused = 0;
+    name = player_host_document_metadata(uri, &size, &refused);
+    if (refused) {   /* SDL_IOFromFile would hand the same text to Java */
+        if (error && error_size) {
+            if (refused == EACCES) {
+                snprintf(error, error_size, "Nakagawa could not open the picked file.");
+            } else {
+                snprintf(error, error_size, "Nakagawa could not open the picked file (%s).",
+                         refused == ENOMEM ? "not enough memory" : "its address is not valid text");
+            }
+        }
+        return false;
+    }
 #endif
     bool named = player_stage_prepare_document(uri, name, size, font, &options,
                                                 filename, sizeof(filename), error, error_size);
@@ -337,10 +536,16 @@ bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool 
     if (!named) return false;
     if (options.cancelled && options.cancelled(options.callback_ctx)) return false;
 
-    SDL_IOStream *io = SDL_IOFromFile(uri, "rb");
+    SDL_IOStream *io = player_host_open_document(uri, filename, &options);
     if (!io) {
         if (error && error_size) {
-            snprintf(error, error_size, "Nakagawa could not open the picked file (%s).", SDL_GetError());
+            /* SDL's reason can quote the document's address, which no card or log shows. */
+            const char *why = SDL_GetError();
+            if (!why[0] || strstr(why, "content:")) {
+                snprintf(error, error_size, "Nakagawa could not open the picked file.");
+            } else {
+                snprintf(error, error_size, "Nakagawa could not open the picked file (%s).", why);
+            }
         }
         return false;
     }
@@ -351,4 +556,413 @@ bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool 
                                                   out_sha256, error, error_size);
     SDL_CloseIO(io);
     return ok;
+}
+
+bool player_host_document_name(const char *uri, char *name, size_t name_size) {
+    PlayerStageImportOptions options = {0};
+    char *display = NULL;
+    int64_t size = -1;
+#if defined(__ANDROID__)
+    int refused = 0;
+    display = player_host_document_metadata(uri, &size, &refused);
+    if (refused) return false;   /* the document can't be read under this address either (#5130) */
+#endif
+    bool named = player_stage_prepare_document(uri, display, size, false, &options, name, name_size,
+                                               NULL, 0u);
+    free(display);
+    return named;
+}
+
+#if defined(__ANDROID__)
+/* The launcher activity's method `name`, in a local frame of `capacity` references the caller
+ * pops; NULL (with no frame left open) when there is no activity or no such method. */
+static jmethodID player_host_launcher_method(JNIEnv *env, jint capacity, const char *name,
+                                             const char *signature, jobject *activity) {
+    if (!env || (*env)->PushLocalFrame(env, capacity) != JNI_OK) {
+        if (env) (*env)->ExceptionClear(env);
+        return NULL;
+    }
+    *activity = (jobject)SDL_GetAndroidActivity();
+    jclass cls = *activity ? (*env)->GetObjectClass(env, *activity) : NULL;
+    jmethodID method = cls ? (*env)->GetMethodID(env, cls, name, signature) : NULL;
+    if (!method) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        (*env)->PopLocalFrame(env, NULL);
+    }
+    return method;
+}
+#endif
+
+void player_host_startup(const char *stage) {
+#if defined(__ANDROID__)
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject activity = NULL;
+    jmethodID method = player_host_launcher_method(env, 2, stage, "()V", &activity);
+    if (!method) {
+        fprintf(stderr, "[PLAYER] Could not report startup step %s.\n", stage);
+        return;
+    }
+    (*env)->CallVoidMethod(env, activity, method);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        fprintf(stderr, "[PLAYER] Startup step %s failed.\n", stage);
+    }
+    (*env)->PopLocalFrame(env, NULL);
+#else
+    (void)stage;
+#endif
+}
+
+#if defined(__ANDROID__)
+static jbyteArray player_host_bytes(JNIEnv *env, const char *text) {
+    const jsize length = (jsize)strlen(text);
+    jbyteArray bytes = (*env)->NewByteArray(env, length);
+    if (bytes) (*env)->SetByteArrayRegion(env, bytes, 0, length, (const jbyte *)text);
+    return bytes;
+}
+#endif
+
+bool player_host_save_copy(PlayerSaveOperation operation, const PlayerSaveCopy *copy,
+                           PlayerSaveCopyResult *result) {
+    /* With no answer from the launcher, a copy that had begun may have left its folder. */
+    memset(result, 0, sizeof(*result));
+    result->end = operation == PLAYER_SAVE_OPEN ? PLAYER_SAVE_COPY_UNAVAILABLE : PLAYER_SAVE_COPY_STOPPED;
+    (void)snprintf(result->folder, sizeof(result->folder), "%s", copy->folder);
+#if defined(__ANDROID__)
+    /* LauncherActivity.SaveCopy's words; "folder", "write" and "compare" are the step it failed in. */
+    static const struct { const char *word; PlayerSaveCopyEnd end; } ends[] = {
+        {"done", PLAYER_SAVE_COPY_DONE}, {"cancelled", PLAYER_SAVE_COPY_CANCELLED},
+        {"stopped", PLAYER_SAVE_COPY_STOPPED}, {"unavailable", PLAYER_SAVE_COPY_UNAVAILABLE},
+        {"busy", PLAYER_SAVE_COPY_BUSY}, {"folder", PLAYER_SAVE_COPY_NO_FOLDER},
+        {"name", PLAYER_SAVE_COPY_RENAMED}, {"write", PLAYER_SAVE_COPY_NOT_WRITTEN},
+        {"compare", PLAYER_SAVE_COPY_NOT_CHECKED}, {"other", PLAYER_SAVE_COPY_SHARED},
+    };
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject activity = NULL;
+    jmethodID method = player_host_launcher_method(env, 12, "copySave", "(I[B[B[B)[[B", &activity);
+    if (!method) return true;
+    jbyteArray zip = NULL, folder = NULL, file = NULL;
+    bool over = true;
+    if (operation == PLAYER_SAVE_OPEN) {
+        zip = player_host_bytes(env, copy->zip);
+        folder = zip ? player_host_bytes(env, copy->folder) : NULL;
+        file = folder ? player_host_bytes(env, copy->file) : NULL;
+    }
+    if (operation != PLAYER_SAVE_OPEN || file) {
+        jobjectArray answer = (jobjectArray)(*env)->CallObjectMethod(env, activity, method,
+                                                                    (jint)operation, zip, folder, file);
+        if (!(*env)->ExceptionCheck(env)) {
+            char *words[3] = {NULL, NULL, NULL};
+            over = answer != NULL;
+            for (jsize i = 0; answer && i < 3; ++i) words[i] = player_host_metadata_text(env, answer, i);
+            for (size_t i = 0; words[0] && i < sizeof(ends) / sizeof(ends[0]); ++i) {
+                if (strcmp(words[0], ends[i].word) == 0) result->end = ends[i].end;
+            }
+            if (words[0]) (void)snprintf(result->folder, sizeof(result->folder), "%s", words[1] ? words[1] : "");
+            if (words[2]) (void)snprintf(result->other, sizeof(result->other), "%s", words[2]);
+            for (size_t i = 0; i < 3u; ++i) free(words[i]);
+        }
+    }
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->PopLocalFrame(env, NULL);
+    return over;
+#else
+    return true;
+#endif
+}
+
+bool player_host_disc_document(const char *uri, char *path, size_t capacity,
+                               char *name, size_t name_size) {
+#if defined(__ANDROID__)
+    int64_t size = -1;
+    int refused = 0;
+    char *display = player_host_document_metadata(uri, &size, &refused);
+    PlayerStageImportOptions options = {0};
+    bool named = !refused && player_stage_prepare_document(uri, display, size, false, &options,
+                                                            name, name_size, NULL, 0);
+    free(display);
+    const char *suffix = named ? strrchr(name, '.') : NULL;
+    if (!suffix || strcasecmp(suffix, ".iso") != 0) return false;
+
+    /* A URI can exceed the library's path limit. A display name can name several discs. */
+    NkSha256 hash;
+    uint8_t digest[32];
+    char hex[65];
+    nk_sha256_init(&hash);
+    nk_sha256_update(&hash, (const uint8_t *)uri, strlen(uri));
+    nk_sha256_finish(&hash, digest);
+    for (size_t i = 0; i < sizeof(digest); i++) snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    int n = snprintf(path, capacity, NK_DISC_DOCUMENT "%s.iso", hex);
+    if (n < 0 || (size_t)n >= capacity) return false;
+    int fd = nk_android_open_disc(path, uri, size);
+    if (fd < 0) return false;
+    close(fd);
+    return true;
+#else
+    (void)uri;
+    (void)path;
+    (void)capacity;
+    (void)name;
+    (void)name_size;
+    return false;
+#endif
+}
+
+void player_host_build_state(bool running, const char *title, int percent, int process_id, bool setup) {
+#if defined(__ANDROID__)
+    /* The title goes as UTF-8 bytes: a disc's title need not be valid modified UTF-8, which
+       NewStringUTF requires. */
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject activity = NULL;
+    jmethodID method = player_host_launcher_method(env, 4, "buildState", "(Z[BIIZ)V", &activity);
+    if (!method) {
+        fprintf(stderr, "[PLAYER] BUILD_SERVICE_UNAVAILABLE: the launcher has no buildState\n");
+        return;
+    }
+    const size_t length = title ? strlen(title) : 0u;
+    jbyteArray bytes = (*env)->NewByteArray(env, (jsize)length);
+    if (bytes) {
+        if (length) (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)length, (const jbyte *)title);
+        (*env)->CallVoidMethod(env, activity, method, (jboolean)running, bytes, (jint)percent,
+                               (jint)process_id, (jboolean)setup);
+    }
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        fprintf(stderr, "[PLAYER] BUILD_SERVICE_UNAVAILABLE: buildState failed\n");
+    }
+    (*env)->PopLocalFrame(env, NULL);
+#else
+    (void)running;
+    (void)title;
+    (void)percent;
+    (void)process_id;
+    (void)setup;
+#endif
+}
+
+bool player_host_setup_notifications(bool show) {
+#if defined(__ANDROID__)
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject activity = NULL;
+    jmethodID method = player_host_launcher_method(env, 2, "setupNotifications", "(Z)Z", &activity);
+    if (!method) return false;
+    jboolean needed = (*env)->CallBooleanMethod(env, activity, method, (jboolean)show);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        needed = JNI_FALSE;
+    }
+    (*env)->PopLocalFrame(env, NULL);
+    return needed;
+#else
+    (void)show;
+    return false;
+#endif
+}
+
+void player_host_ask_local_network(void) {
+#if defined(__ANDROID__)
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject activity = NULL;
+    jmethodID method = player_host_launcher_method(env, 2, "askLocalNetwork", "()V", &activity);
+    if (!method) return;
+    (*env)->CallVoidMethod(env, activity, method);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->PopLocalFrame(env, NULL);
+#endif
+}
+
+bool player_host_local_network_allowed(void) {
+#if defined(__ANDROID__)
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject activity = NULL;
+    jmethodID method = player_host_launcher_method(env, 2, "localNetworkAllowed", "()Z", &activity);
+    /* No launcher to ask is no refusal: the sockets then say for themselves what failed. */
+    if (!method) return true;
+    jboolean allowed = (*env)->CallBooleanMethod(env, activity, method);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        fprintf(stderr, "[PLAYER] LOCAL_NETWORK_UNKNOWN: localNetworkAllowed failed\n");
+        allowed = JNI_TRUE;
+    }
+    (*env)->PopLocalFrame(env, NULL);
+    return allowed == JNI_TRUE;
+#else
+    return true;
+#endif
+}
+
+#if defined(__ANDROID__)
+typedef int32_t (*PlayerSetRate)(ANativeWindow *, float, int8_t);
+
+/* One launcher window. Only the event watch writes from outside the SDL thread. */
+static SDL_AtomicInt s_input, s_surface_changed;
+static struct {
+    PlayerSetRate set_rate;
+    PlayerLauncherRate rate;
+    float highest;
+    PlayerLauncherFrames mode;
+    uint64_t poll_ms, since_ms, wait_ns, waves_ns;
+    uint64_t *samples;
+    size_t count, capacity, missed;
+} s_frames;
+
+static float player_host_highest_hz(SDL_Window *window) {
+    SDL_DisplayID display = SDL_GetDisplayForWindow(window);
+    const SDL_DisplayMode *current = SDL_GetCurrentDisplayMode(display);
+    int count = 0;
+    SDL_DisplayMode **modes = SDL_GetFullscreenDisplayModes(display, &count);
+    float hz = 0;
+    for (int i = 0; current && i < count; ++i) {
+        if (modes[i]->w == current->w && modes[i]->h == current->h && modes[i]->refresh_rate > hz)
+            hz = modes[i]->refresh_rate;
+    }
+    SDL_free(modes);
+    if (!hz) {
+        JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+        jobject activity = NULL;
+        jmethodID method = player_host_launcher_method(env, 2, "launcherMaxHz", "()F", &activity);
+        if (method) {
+            hz = (*env)->CallFloatMethod(env, activity, method);
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+                hz = 0;
+            }
+            (*env)->PopLocalFrame(env, NULL);
+        }
+    }
+    return current && current->refresh_rate > hz ? current->refresh_rate : hz;
+}
+
+static int player_compare_times(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static void player_host_frame_log(uint64_t now) {
+    if (now >= s_frames.poll_ms) {
+        char value[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.nakagawa.launcher_frames", value);
+        PlayerLauncherFrames mode = player_launcher_frames(value);
+        if (!s_frames.poll_ms) {
+            void *lib = dlopen("libandroid.so", RTLD_NOW);
+            if (lib) s_frames.set_rate = (PlayerSetRate)dlsym(lib, "ANativeWindow_setFrameRate");
+            if (!s_frames.set_rate)
+                __android_log_print(ANDROID_LOG_INFO, "nakagawa", "Launcher rate unavailable");
+        }
+        s_frames.poll_ms = now + 2000;
+        if (mode != s_frames.mode) {
+            s_frames.mode = mode;
+            s_frames.since_ms = now;
+            s_frames.wait_ns = s_frames.waves_ns = s_frames.count = s_frames.missed = 0;
+        }
+    }
+    if (s_frames.mode == PLAYER_FRAMES_OFF || now - s_frames.since_ms < 5000) return;
+    size_t n = s_frames.count;
+    uint64_t *times = s_frames.samples;
+    if (n) qsort(times, n, sizeof(*times), player_compare_times);
+    double median = n ? (times[(n - 1) / 2] + times[n / 2]) / 2e6 : 0;
+    __android_log_print(ANDROID_LOG_INFO, "nakagawa",
+        "Launcher frames %s ms=%llu presented=%zu present_max_ms=%.3f present_median_ms=%.3f "
+        "wait_ms=%.3f waves_ms=%.3f asked_hz=%.3f missing_samples=%zu",
+        s_frames.mode == PLAYER_FRAMES_NOASK ? "log,noask" : "log",
+        (unsigned long long)(now - s_frames.since_ms), n + s_frames.missed,
+        n ? times[n - 1] / 1e6 : 0, median, s_frames.wait_ns / 1e6, s_frames.waves_ns / 1e6,
+        s_frames.rate.asked, s_frames.missed);
+    s_frames.since_ms = now;
+    s_frames.wait_ns = s_frames.waves_ns = s_frames.count = s_frames.missed = 0;
+}
+#endif
+
+void player_host_frame_event(const SDL_Event *event, bool press) {
+#if defined(__ANDROID__)
+    if (press || event->type == SDL_EVENT_FINGER_MOTION || event->type == SDL_EVENT_FINGER_UP ||
+        event->type == SDL_EVENT_MOUSE_MOTION || event->type == SDL_EVENT_MOUSE_BUTTON_UP ||
+        event->type == SDL_EVENT_GAMEPAD_BUTTON_UP || event->type == SDL_EVENT_KEY_UP)
+        SDL_SetAtomicInt(&s_input, 1);
+    /* Foreground events reach watches only. A new surface may reuse an address. */
+    switch (event->type) {
+    case SDL_EVENT_DID_ENTER_FOREGROUND:
+    case SDL_EVENT_WINDOW_RESTORED:
+    case SDL_EVENT_WINDOW_RESIZED:
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+    case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+    case SDL_EVENT_DISPLAY_ORIENTATION:
+    case SDL_EVENT_RENDER_DEVICE_RESET:
+        SDL_SetAtomicInt(&s_surface_changed, 1);
+        break;
+    }
+#else
+    (void)event;
+    (void)press;
+#endif
+}
+
+uint64_t *player_host_wait_ns(void) {
+#if defined(__ANDROID__)
+    if (s_frames.mode != PLAYER_FRAMES_OFF) return &s_frames.wait_ns;
+#endif
+    return NULL;
+}
+
+uint64_t *player_host_launcher_frame(SDL_Window *window, bool moving) {
+#if defined(__ANDROID__)
+    uint64_t now = SDL_GetTicks();
+    player_host_frame_log(now);
+    bool active = SDL_SetAtomicInt(&s_input, 0) || moving;
+    if (SDL_SetAtomicInt(&s_surface_changed, 0)) {
+        s_frames.rate.window = 0;
+        s_frames.highest = 0;
+    }
+    if (!s_frames.highest) {
+        s_frames.highest = player_host_highest_hz(window);
+        if (!s_frames.highest) {
+            s_frames.highest = -1;
+            __android_log_print(ANDROID_LOG_INFO, "nakagawa", "Launcher display rate unknown");
+        }
+    }
+    SDL_PropertiesID props = SDL_GetWindowProperties(window);
+    /* SDL 3.4.22 clears this property before releasing the window on the Java
+       thread. Keep the lock from the read through the call (#5089). */
+    if (SDL_LockProperties(props)) {
+        ANativeWindow *native = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
+        bool can_ask = s_frames.set_rate && s_frames.mode != PLAYER_FRAMES_NOASK;
+        float hz = player_launcher_rate(&s_frames.rate, now, active, (uintptr_t)native,
+                                        s_frames.highest, can_ask);
+        int result = 0;
+        if (hz >= 0)
+            result = s_frames.set_rate(native, hz, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);
+        SDL_UnlockProperties(props);
+        if (hz >= 0)
+            __android_log_print(ANDROID_LOG_INFO, "nakagawa",
+                                "Launcher rate %.3f Hz returned %d", hz, result);
+    }
+    if (s_frames.mode != PLAYER_FRAMES_OFF) return &s_frames.waves_ns;
+#else
+    (void)window;
+    (void)moving;
+#endif
+    return NULL;
+}
+
+bool player_host_present(SDL_Renderer *renderer) {
+#if defined(__ANDROID__)
+    if (s_frames.mode != PLAYER_FRAMES_OFF) {
+        uint64_t start = SDL_GetTicksNS();
+        if (!SDL_RenderPresent(renderer)) return false;
+        uint64_t elapsed = SDL_GetTicksNS() - start;
+        if (s_frames.count == s_frames.capacity) {
+            size_t cap = s_frames.capacity ? 2 * s_frames.capacity : 1024;
+            uint64_t *times = realloc(s_frames.samples, cap * sizeof(*times));
+            if (!times) {
+                ++s_frames.missed;
+                return true;
+            }
+            s_frames.samples = times;
+            s_frames.capacity = cap;
+        }
+        s_frames.samples[s_frames.count++] = elapsed;
+        return true;
+    }
+#endif
+    return SDL_RenderPresent(renderer);
 }

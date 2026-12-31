@@ -167,6 +167,30 @@ typedef struct SrImportExport {
 static SrImportExport s_exports[SR_IMPORT_EXPORT_CAP];
 static unsigned s_export_n;
 
+/* Resolve against the loader's live table. Unload, replacement and state
+ * restore can all change which image owns the selected address. */
+static uint32_t s_module_nid;
+static uint32_t (*s_module_export)(uint32_t);
+static int s_called;
+static unsigned s_missing;
+
+void sr_import_module_started(uint32_t (*resolve)(uint32_t)) {
+    static int registered;
+    const char *value = getenv("SR_COSIM_NID");
+    uint32_t nid = 0;
+    s_module_export = resolve;
+    if (value && *value) {
+        if (strlen(value) != 8 || strspn(value, "0123456789abcdefABCDEF") != 8 ||
+            !(nid = (uint32_t)strtoul(value, NULL, 16))) {
+            fprintf(stderr, "SR_COSIM_NOT_COMPARED: SR_COSIM_NID needs eight hex digits and a nonzero NID\n");
+        } else if (!registered) {
+            registered = atexit(sr_cosim_finish) == 0;
+        }
+    }
+    if (nid != s_module_nid) s_called = s_missing = 0;
+    s_module_nid = nid;
+}
+
 int sr_import_register_export(uint32_t nid, uint32_t guest_addr) {
     unsigned i;
     if (nid == 0u || guest_addr == 0u || (guest_addr & 3u) != 0u) {
@@ -207,6 +231,14 @@ int sr_import_lookup_export(uint32_t nid, uint32_t *guest_addr_out) {
             return 0;
         }
     }
+    if (s_module_export && nid && (nid == s_module_nid ||
+        sr_domain_mode_get(sr_domain_lookup_nid(nid)) == SR_MODE_COSIM)) {
+        uint32_t addr = s_module_export(nid);
+        if (addr) {
+            if (guest_addr_out) *guest_addr_out = addr;
+            return 0;
+        }
+    }
     return -1;
 }
 
@@ -240,6 +272,8 @@ void sr_domain_reset_defaults(void) {
     }
     s_nid_domain_n = 0u;
     s_export_n = 0u;
+    s_module_nid = 0u;
+    s_module_export = NULL;
     s_fallback_count = 0u;
     s_cosim_count = 0u;
     s_last_fallback_nid = 0u;
@@ -308,14 +342,31 @@ static const SrCosimWindow s_cosim_windows[] = {
 };
 #define SR_COSIM_WINDOW_COUNT (sizeof(s_cosim_windows) / sizeof(s_cosim_windows[0]))
 
-/* Callee-saved GPRs compared after both lanes: s0-s7, gp, sp, fp. */
-static const uint8_t s_cosim_saved_regs[] = { 16, 17, 18, 19, 20, 21, 22, 23, 28, 29, 30 };
+/* Return registers written by the registered clock, seek, display, power and font handlers. */
+static int sr_cosim_returns_v1(uint32_t nid) {
+    switch (nid) {
+    case 0x27eb27b8: case 0x82bc5777: case 0xc8cd158c: /* Lseek, GetSystemTimeWide, USec2SysClockWide */
+    case 0xb7c18b77: case 0xc0b3ffd2: case 0xfb6425c3: /* VTimer base, get and set time wide */
+        return 1;
+    default: return 0;
+    }
+}
+
+static int sr_cosim_returns_f0(uint32_t nid) {
+    switch (nid) {
+    case 0xdba6c4c4: case 0xea382a27: case 0xb1a52c83: case 0x9badb3eb: /* display and power */
+    case 0x74b21701: case 0xf8f0752e: case 0x472694cd: case 0x3c4b7e82: /* pixel/point conversions */
+        return 1;
+    default: return 0;
+    }
+}
 
 static uint8_t *s_cosim_snapshot;     /* the windows back to back */
 static uint32_t *s_cosim_dirty_addr;  /* guest-lane pages, ascending */
 static uint8_t *s_cosim_dirty_data;
 static size_t s_cosim_dirty_n;
 static size_t s_cosim_dirty_cap;
+static uint32_t s_cosim_owner;
 static int s_cosim_active;            /* a cosim call is between its lanes */
 static uint32_t s_cosim_dead_stack = SR_COSIM_DEAD_STACK_DEFAULT;
 static uint32_t s_cosim_match_n;
@@ -364,6 +415,7 @@ void sr_domain_cosim_set_dead_stack(uint32_t bytes) {
 }
 
 void sr_domain_cosim_release(void) {
+    sr_cosim_finish();
     free(s_cosim_snapshot);
     free(s_cosim_dirty_addr);
     free(s_cosim_dirty_data);
@@ -412,13 +464,15 @@ static size_t sr_cosim_total_bytes(void) {
 
 static const char *sr_cosim_reason_text(SrCosimReason reason) {
     switch (reason) {
-    case SR_COSIM_REASON_UNPAIRED: return "no registered guest export";
+    case SR_COSIM_REASON_UNPAIRED: return "no guest and host pair";
     case SR_COSIM_REASON_NESTED_IMPORT: return "the guest lane reached an import";
     case SR_COSIM_REASON_GUEST_REJECTED: return "dispatch rejected the guest export";
     case SR_COSIM_REASON_REENTRY: return "cosim call inside another cosim call";
+    case SR_COSIM_REASON_NO_SEAM: return "outside COSIM seam";
     case SR_COSIM_REASON_NO_ARENA: return "guest memory is not initialised";
     case SR_COSIM_REASON_NO_MEMORY: return "no memory for the snapshot";
     case SR_COSIM_REASON_HLE_FLOW: return "the HLE lane did not end normally";
+    case SR_COSIM_REASON_GUEST_FLOW: return "the guest lane did not end normally";
     default: return "unknown";
     }
 }
@@ -438,6 +492,11 @@ static void sr_cosim_not_compared(SrCosimReason reason) {
     s_cosim_last.outcome = SR_COSIM_OUTCOME_NOT_COMPARED;
     s_cosim_last.reason = reason;
     s_cosim_not_compared_n++;
+    if (s_cosim_last.nid == s_module_nid &&
+        (reason == SR_COSIM_REASON_UNPAIRED || reason == SR_COSIM_REASON_NO_SEAM)) {
+        if (s_missing & (1u << reason)) return;
+        s_missing |= 1u << reason;
+    }
     if (reason == SR_COSIM_REASON_NESTED_IMPORT) {
         fprintf(stderr,
                 "SR_COSIM_NOT_COMPARED: nid 0x%08" PRIx32 " stub_pc 0x%08" PRIx32 ": %s "
@@ -533,7 +592,6 @@ static void sr_cosim_compare_memory(uint32_t sp_phys) {
     size_t off = 0u;
     size_t dirty = 0u;
     size_t w;
-    int first = s_cosim_last.first_kind == SR_COSIM_DIFF_NONE;
     for (w = 0; w < SR_COSIM_WINDOW_COUNT; w++) {
         uint32_t page;
         for (page = 0; page < s_cosim_windows[w].size; page += SR_COSIM_PAGE) {
@@ -552,10 +610,9 @@ static void sr_cosim_compare_memory(uint32_t sp_phys) {
                 if (guest[i] == hle[i] || sr_cosim_in_dead_stack(phys + i, sp_phys)) {
                     continue;
                 }
-                s_cosim_last.diff_bytes++;
-                if (first) {
-                    first = 0;
-                    s_cosim_last.first_kind = SR_COSIM_DIFF_MEMORY;
+                if (s_cosim_last.diff_bytes++ == 0) {
+                    if (s_cosim_last.first_kind == SR_COSIM_DIFF_NONE)
+                        s_cosim_last.first_kind = SR_COSIM_DIFF_MEMORY;
                     s_cosim_last.first_addr = phys + i;
                     s_cosim_last.guest_byte = guest[i];
                     s_cosim_last.hle_byte = hle[i];
@@ -564,6 +621,15 @@ static void sr_cosim_compare_memory(uint32_t sp_phys) {
         }
         off += s_cosim_windows[w].size;
     }
+}
+
+static void sr_cosim_notes(const SrCosimResult *r) {
+    const uint32_t *v = r->scratch_v;
+    if (r->scratch_gpr || r->scratch_fpr || r->hi_diff || r->lo_diff || v[0] || v[1] || v[2] || v[3])
+        fprintf(stderr,
+                "SR_COSIM_NOTE: nid 0x%08" PRIx32 " scratch gpr=%08" PRIx32 " fpr=%08" PRIx32 " hi=%d lo=%d"
+                " vfpu=%08" PRIx32 "%08" PRIx32 "%08" PRIx32 "%08" PRIx32 "\n",
+                r->nid, r->scratch_gpr, r->scratch_fpr, r->hi_diff, r->lo_diff, v[3], v[2], v[1], v[0]);
 }
 
 static void sr_cosim_report(void) {
@@ -580,12 +646,14 @@ static void sr_cosim_report(void) {
         if (s_cosim_logged_match_n < SR_COSIM_MATCH_LOG_CAP) {
             s_cosim_logged_match[s_cosim_logged_match_n++] = r->nid;
         }
+        sr_cosim_notes(r);
         fprintf(stderr, "SR_COSIM_MATCH: nid 0x%08" PRIx32 " (first match; later ones counted)\n",
                 r->nid);
         return;
     }
     s_cosim_last.outcome = SR_COSIM_OUTCOME_DIFF;
     s_cosim_diff_n++;
+    sr_cosim_notes(r);
     fprintf(stderr,
             "SR_COSIM_DIFF: nid 0x%08" PRIx32 " stub_pc 0x%08" PRIx32 " args 0x%08" PRIx32
             " 0x%08" PRIx32 " 0x%08" PRIx32 " 0x%08" PRIx32 " v0 guest 0x%08" PRIx32
@@ -597,15 +665,59 @@ static void sr_cosim_report(void) {
         fprintf(stderr, "first difference v0");
         break;
     case SR_COSIM_DIFF_REGISTER:
-        fprintf(stderr, "first difference r%" PRIu32 " guest 0x%08" PRIx32 " hle 0x%08" PRIx32,
-                r->diff_reg, r->guest_reg, r->hle_reg);
+    case SR_COSIM_DIFF_FPR:
+        if (r->first_kind == SR_COSIM_DIFF_REGISTER && r->diff_reg == 3)
+            fprintf(stderr, "first difference v1");
+        else
+            fprintf(stderr, "first difference %c%" PRIu32,
+                    r->first_kind == SR_COSIM_DIFF_FPR ? 'f' : 'r', r->diff_reg);
+        fprintf(stderr, " guest 0x%08" PRIx32 " hle 0x%08" PRIx32, r->guest_reg, r->hle_reg);
         break;
     default:
-        fprintf(stderr, "first difference byte 0x%08" PRIx32 " guest 0x%02x hle 0x%02x",
-                r->first_addr, (unsigned)r->guest_byte, (unsigned)r->hle_byte);
         break;
     }
+    if (r->diff_bytes) {
+        if (r->first_kind != SR_COSIM_DIFF_MEMORY) fprintf(stderr, "; ");
+        fprintf(stderr, "first difference byte 0x%08" PRIx32 " guest 0x%02x hle 0x%02x",
+                r->first_addr, (unsigned)r->guest_byte, (unsigned)r->hle_byte);
+    }
     fprintf(stderr, "; %" PRIu32 " memory bytes differ\n", r->diff_bytes);
+}
+
+static void sr_cosim_compare_reg(SrCosimDiffKind kind, unsigned reg, uint32_t guest, uint32_t hle) {
+    if (guest == hle || s_cosim_last.first_kind != SR_COSIM_DIFF_NONE) return;
+    s_cosim_last.first_kind = kind;
+    s_cosim_last.diff_reg = reg;
+    s_cosim_last.guest_reg = guest;
+    s_cosim_last.hle_reg = hle;
+}
+
+int sr_import_host_only(const CpuState *s, uint32_t nid) {
+    if (s_cosim_active) return s_cosim_last.nid == nid && s_cosim_owner == sched_current_uid();
+    if (nid && nid == s_module_nid) {
+        s_called = 1;
+        sr_cosim_begin_result(s, nid, s->pc);
+        sr_cosim_not_compared(sr_import_lookup_export(nid, NULL) == 0 ?
+                              SR_COSIM_REASON_NO_SEAM : SR_COSIM_REASON_UNPAIRED);
+    }
+    return 0;
+}
+
+void sr_cosim_thread_exit(uint32_t uid) {
+    if (!s_cosim_active || s_cosim_owner != uid) return;
+    s_cosim_active = 0;
+    /* A call without a snapshot was named before its handler ran. */
+    if (s_cosim_last.outcome != SR_COSIM_OUTCOME_NONE) return;
+    sr_cosim_not_compared(sr_guest_lane_hold.held ? SR_COSIM_REASON_GUEST_FLOW : SR_COSIM_REASON_HLE_FLOW);
+}
+
+/* The run ends. A lane that waited until then never came back to be compared. */
+void sr_cosim_finish(void) {
+    if (s_module_nid && !s_called) {
+        fprintf(stderr, "SR_COSIM_NOT_COMPARED: nid 0x%08" PRIx32 " never called\n", s_module_nid);
+        s_called = 1;
+    }
+    sr_cosim_thread_exit(s_cosim_owner);
 }
 
 /* The COSIM arm. Returns the HLE lane's handler value, as SR_MODE_HLE does. */
@@ -630,16 +742,15 @@ static int sr_import_call_cosim(CpuState *s, uint32_t nid, uint32_t stub_pc) {
         sr_cosim_not_compared(SR_COSIM_REASON_UNPAIRED);
         return (int)sr_syscall(s, nid);
     }
-    if (!g_mem) {
-        sr_cosim_not_compared(SR_COSIM_REASON_NO_ARENA);
-        return (int)sr_syscall(s, nid);
-    }
-    if (sr_cosim_snapshot_take() != 0) {
-        sr_cosim_not_compared(SR_COSIM_REASON_NO_MEMORY);
-        return (int)sr_syscall(s, nid);
+    s_cosim_owner = sched_current_uid();
+    s_cosim_active = 1;
+    if (!g_mem || sr_cosim_snapshot_take() != 0) {
+        sr_cosim_not_compared(g_mem ? SR_COSIM_REASON_NO_MEMORY : SR_COSIM_REASON_NO_ARENA);
+        uint32_t answer = sr_syscall(s, nid);
+        s_cosim_active = 0;
+        return (int)answer;
     }
 
-    s_cosim_active = 1;
     input = *s;
     /* The lane holds the scheduler and interrupt delivery and refuses every import it
      * reaches (#2201): no other thread or handler runs inside it, so its refusal and
@@ -647,7 +758,7 @@ static int sr_import_call_cosim(CpuState *s, uint32_t nid, uint32_t stub_pc) {
      * SR_MODE_HLE. */
     sr_guest_lane_hold.nested_nid = 0u;
     sr_guest_lane_hold.yields = 0u;
-    sr_guest_lane_hold.uid = sched_current_uid();
+    sr_guest_lane_hold.uid = s_cosim_owner;
     sr_guest_lane_hold.held = 1;
     rc = sr_import_call_guest(s, nid, stub_pc, 1);
     sr_guest_lane_hold.held = 0;
@@ -687,15 +798,24 @@ static int sr_import_call_cosim(CpuState *s, uint32_t nid, uint32_t stub_pc) {
     if (guest.r[2] != ret) {
         s_cosim_last.first_kind = SR_COSIM_DIFF_V0;
     }
-    for (i = 0; i < sizeof s_cosim_saved_regs; i++) {
-        unsigned reg = s_cosim_saved_regs[i];
-        if (s_cosim_last.first_kind == SR_COSIM_DIFF_NONE && guest.r[reg] != s->r[reg]) {
-            s_cosim_last.first_kind = SR_COSIM_DIFF_REGISTER;
-            s_cosim_last.diff_reg = reg;
-            s_cosim_last.guest_reg = guest.r[reg];
-            s_cosim_last.hle_reg = s->r[reg];
-        }
+    if (sr_cosim_returns_v1(nid))
+        sr_cosim_compare_reg(SR_COSIM_DIFF_REGISTER, 3, guest.r[3], s->r[3]);
+    else if (guest.r[3] != s->r[3])
+        s_cosim_last.scratch_gpr |= 1u << 3;
+    for (i = 0; i < 32; i++) {
+        if (i >= 20 || (i == 0 && sr_cosim_returns_f0(nid)))
+            sr_cosim_compare_reg(SR_COSIM_DIFF_FPR, i, guest.fi[i], s->fi[i]);
+        else if (guest.fi[i] != s->fi[i])
+            s_cosim_last.scratch_fpr |= 1u << i;
+        if ((i >= 16 && i <= 23) || (i >= 28 && i <= 30))
+            sr_cosim_compare_reg(SR_COSIM_DIFF_REGISTER, i, guest.r[i], s->r[i]);
+        else if ((i == 1 || (i >= 4 && i <= 15) || i == 24 || i == 25) && guest.r[i] != s->r[i])
+            s_cosim_last.scratch_gpr |= 1u << i;
     }
+    s_cosim_last.hi_diff = guest.hi != s->hi;
+    s_cosim_last.lo_diff = guest.lo != s->lo;
+    for (i = 0; i < 128; i++)
+        if (guest.vi[i] != s->vi[i]) s_cosim_last.scratch_v[i / 32] |= 1u << (i % 32);
     sr_cosim_compare_memory(SR_PHYS(input.r[29]));
     sr_cosim_report();
     return (int)ret;
@@ -719,6 +839,8 @@ int sr_import_call(CpuState *s, uint32_t nid, uint32_t stub_pc) {
     }
     domain = sr_domain_lookup_nid(nid);
     mode = domain < SR_DOMAIN_COUNT ? s_modes[domain] : SR_MODE_HLE;
+    if (domain == SR_DOMAIN_COUNT && nid && nid == s_module_nid && sr_import_lookup_export(nid, NULL) == 0)
+        mode = SR_MODE_COSIM;
     switch (mode) {
     case SR_MODE_HLE:
         /* Exactly the existing HLE handler path: same callee, same args, no
@@ -728,6 +850,7 @@ int sr_import_call(CpuState *s, uint32_t nid, uint32_t stub_pc) {
     case SR_MODE_COSIM:
         /* Both lanes run from the same input; the HLE lane's result is kept
          * and the guest lane's is compared with it (PR 8, #2148). */
+        if (nid == s_module_nid) s_called = 1;
         s_cosim_count++;
         s_last_cosim_nid = nid;
         return sr_import_call_cosim(s, nid, stub_pc);

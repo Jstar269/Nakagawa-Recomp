@@ -14,7 +14,7 @@
  * The assertions encode the PSP scheduling MODEL, not the current implementation:
  *   - strict priority: a READY thread never wins while a READY thread with a numerically
  *     lower priority value exists (no anti-starvation override -- hardware has none);
- *   - equal-priority peers make deterministic round-robin progress;
+ *   - ready threads of equal priority run first in, first out;
  *   - DORMANT, sleeping, and object/delay-blocked threads are never selected;
  *   - identical scheduler state produces identical decisions;
  *   - a thread entry that RETURNS is terminated through the PSP implicit-return path:
@@ -33,23 +33,116 @@
 #endif
 #endif
 
+#include <assert.h>
 #include <SDL3/SDL.h>
+#include <stdlib.h>   /* before the atexit macro below, which only sched.c's own call may meet */
 static uint64_t g_test_host_ns;
 static uint64_t test_host_ns(void);
 static void sched_selftest_delay_precise(uint64_t ns);
 static bool sched_selftest_set_priority(SDL_ThreadPriority priority);
+static int sched_selftest_atexit(void (*handler)(void));
 #define SDL_DelayPrecise sched_selftest_delay_precise
 #define SDL_SetCurrentThreadPriority sched_selftest_set_priority
+#define SDL_CreateMutex sched_selftest_create_mutex
+static SDL_Mutex *sched_selftest_create_mutex(void);
+#if defined(__linux__)
+#include <errno.h>
+#include <sys/resource.h>   /* before the macro below, which renames only sched.c's call */
+static int sched_selftest_nice(void);
+#define getpriority(which, who) sched_selftest_nice()
+#endif
+static void sched_selftest_signal(SDL_Condition *cond);
+#define SDL_SignalCondition sched_selftest_signal
+#define atexit sched_selftest_atexit
 #define SR_SCHED_TEST_DISPLAY_MATH
-#include "sched.c"   /* white-box: statics (s_tcb, s_ntcb, s_last_pick, ...) visible */
+/* #4275: the MMCSS calls are recorded here, on every host, and never reach the system. */
+#define SR_SCHED_MMCSS_TEST
+static void *sched_selftest_mmcss_set(unsigned long *error);
+static int sched_selftest_mmcss_revert(void *handle, unsigned long *error);
+#define SCHED_MMCSS_SET sched_selftest_mmcss_set
+#define SCHED_MMCSS_REVERT sched_selftest_mmcss_revert
+static uint64_t g_mmcss_cpu_ns;
+#define SCHED_MMCSS_CPU_NS() g_mmcss_cpu_ns
+#include "sched.c"   /* white-box: statics (s_tcb, s_ntcb, s_ready_back, ...) visible */
 #undef SDL_DelayPrecise
 #undef SDL_SetCurrentThreadPriority
+#undef SDL_CreateMutex
+#undef getpriority
+
+/* A start of the preemption timer without its host thread: only the priority request is made. */
+static int g_no_mutex;
+static SDL_Mutex *sched_selftest_create_mutex(void) { return g_no_mutex ? NULL : SDL_CreateMutex(); }
+
+#if defined(__linux__)
+/* The nice value sched.c reads back after a raise. */
+static SDL_AtomicInt g_nice_now;
+static SDL_AtomicInt g_nice_errno;
+static int sched_selftest_nice(void) {
+    const int error = SDL_GetAtomicInt(&g_nice_errno);
+    if (!error) return SDL_GetAtomicInt(&g_nice_now);
+    errno = error;
+    return -1;
+}
+#endif
+#undef SDL_SignalCondition
+#undef atexit
+
+/* Every wake sched.c sends the preemption timer's thread. */
+static SDL_AtomicInt g_timer_signals;
+static void sched_selftest_signal(SDL_Condition *cond) {
+    if (cond == s_preempt_timer_cond) SDL_AddAtomicInt(&g_timer_signals, 1);
+    SDL_SignalCondition(cond);
+}
+
+/* The exit handler sched.c registers; recorded, not run at this program's end. */
+static void (*g_exit_handler)(void);
+static int g_exit_handlers;
+static int sched_selftest_atexit(void (*handler)(void)) {
+    g_exit_handler = handler;
+    g_exit_handlers++;
+    return 0;
+}
+
+/* Every MMCSS join and leave sched.c makes (#4275): the joining thread, and the handle left. */
+static SDL_AtomicInt g_mmcss_sets;
+static SDL_ThreadID g_mmcss_set_thread;
+static int g_mmcss_refuse;
+static int g_mmcss_reverts;
+static int g_mmcss_revert_fails;
+static SDL_ThreadID g_mmcss_revert_thread;
+static void *g_mmcss_reverted;
+static char g_mmcss_token;
+static void *sched_selftest_mmcss_set(unsigned long *error) {
+    SDL_AddAtomicInt(&g_mmcss_sets, 1);
+    g_mmcss_set_thread = SDL_GetCurrentThreadID();
+    *error = g_mmcss_refuse ? 5ul : 0ul;
+    return g_mmcss_refuse ? NULL : &g_mmcss_token;
+}
+static int sched_selftest_mmcss_revert(void *handle, unsigned long *error) {
+    g_mmcss_reverts++;
+    g_mmcss_reverted = handle;
+    g_mmcss_revert_thread = SDL_GetCurrentThreadID();
+    *error = g_mmcss_revert_fails ? 6ul : 0ul;
+    return !g_mmcss_revert_fails;
+}
 
 /* Every priority request sched.c makes, by thread; the request itself is not passed on. */
 static SDL_AtomicInt g_prio_high_calls;
 static SDL_AtomicInt g_prio_other_calls;
 static SDL_AtomicInt g_prio_recorded;
 static SDL_ThreadID g_prio_first_thread, g_prio_second_thread;
+static int g_prio_refuse;   /* the host refuses every request, recorded all the same */
+/* SDL runs a thread's TLS destructors as the thread ends: the one way to see a thread go. This one
+ * takes its time, so a caller that did not wait for the thread reads the count too early. */
+static SDL_TLSID g_prio_thread_tls;
+static SDL_AtomicInt g_prio_threads_ending;   /* counted at once */
+static SDL_AtomicInt g_prio_threads_ended;    /* counted after the delay */
+static void SDLCALL prio_thread_ended(void *unused) {
+    (void)unused;
+    SDL_AddAtomicInt(&g_prio_threads_ending, 1);
+    SDL_Delay(100);
+    SDL_AddAtomicInt(&g_prio_threads_ended, 1);
+}
 static bool sched_selftest_set_priority(SDL_ThreadPriority priority) {
     if (priority != SDL_THREAD_PRIORITY_HIGH) {
         SDL_AddAtomicInt(&g_prio_other_calls, 1);
@@ -58,20 +151,46 @@ static bool sched_selftest_set_priority(SDL_ThreadPriority priority) {
     const int n = SDL_AddAtomicInt(&g_prio_high_calls, 1);
     if (n == 0) g_prio_first_thread = SDL_GetCurrentThreadID();
     else if (n == 1) g_prio_second_thread = SDL_GetCurrentThreadID();
+    /* Only the first timer thread is watched: in the one the taking-turns case starts, the
+     * SDL_Delay of prio_thread_ended crashed inside SDL (seen on Windows). */
+    if (n < 2 && !SDL_IsMainThread()) (void)SDL_SetTLS(&g_prio_thread_tls, &g_prio_threads_ended, prio_thread_ended);
     SDL_AddAtomicInt(&g_prio_recorded, 1);   /* after the ID: a reader that sees it sees the ID */
-    return true;
+    return !g_prio_refuse;
 }
 
+#include <errno.h>
 #include <stdlib.h>
 #include <time.h>
 #ifndef _WIN32
 #include <sys/wait.h>
 #endif
 
+/* The frame pacing bench (below) models a host sleep that can wake late. Every other test
+ * leaves the overshoot 0, so its sleeps land exactly on the requested deadline. */
+static uint64_t g_test_delay_overshoot_ns;
+static uint64_t g_test_delay_seed;
+/* The selftest's own pseudo-random source (the PCG32 output step), so a run is reproducible. */
+static uint32_t sched_selftest_random(void) {
+    const uint64_t old = g_test_delay_seed;
+    g_test_delay_seed = old * 6364136223846793005ull + 1442695040888963407ull;
+    const uint32_t xorshifted = (uint32_t)(((old >> 18u) ^ old) >> 27u);
+    const uint32_t rot = (uint32_t)(old >> 59u);
+    return (xorshifted >> rot) | (xorshifted << ((32u - rot) & 31u));
+}
+
+/* The PC sleeps for this long inside the next host delay, on a clock that counts on (S21). */
+static uint64_t g_test_delay_sleep_ns;
 static void sched_selftest_delay_precise(uint64_t ns) {
     if (s_host_ns_fn == test_host_ns) {
+        ns += g_test_delay_sleep_ns;
+        g_test_delay_sleep_ns = 0u;
+        uint64_t extra = 0;
+        if (g_test_delay_overshoot_ns)
+            extra = (uint64_t)sched_selftest_random() % (g_test_delay_overshoot_ns + 1u);
         g_test_host_ns = ns > UINT64_MAX - g_test_host_ns
             ? UINT64_MAX : g_test_host_ns + ns;
+        g_test_host_ns = extra > UINT64_MAX - g_test_host_ns
+            ? UINT64_MAX : g_test_host_ns + extra;
     } else {
         SDL_DelayPrecise(ns);
     }
@@ -152,6 +271,11 @@ void sr_aot_return_boundary_stack_swap(SrAotReturnBoundaryStack *stack) { (void)
 void sr_aot_return_boundary_stack_destroy(SrAotReturnBoundaryStack *stack) {
     if (stack) memset(stack, 0, sizeof(*stack));
 }
+int sr_aot_return_boundary_returns_into(const SrAotReturnBoundaryStack *stack, uint32_t start,
+                                        uint32_t end) {
+    (void)stack; (void)start; (void)end;
+    return 0;
+}
 void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope) {
     if (scope) memset(scope, 0, sizeof(*scope));
 }
@@ -167,6 +291,19 @@ int sr_aot_return_boundary_scope_end(CpuState *s,
 static int g_test_gui_on;
 static unsigned g_test_pumps;
 static uint64_t g_test_pump_last_ns, g_test_pump_max_gap_ns;
+/* #4515: a pump that blocks while the app is away, as SDL's pump does on Android, then
+ * returns with both lifecycle edges. The presenter reports the time away (S17). */
+static uint64_t g_test_pump_away_ns;
+/* The away periods the presenter has reported and the scheduler has not taken yet. */
+static SrAwayPeriod g_test_away_q[32];
+static unsigned g_test_away_n;
+static void test_report_away(uint64_t start_ns, uint64_t end_ns) {
+    if (g_test_away_n < sizeof(g_test_away_q) / sizeof(g_test_away_q[0])) {
+        g_test_away_q[g_test_away_n].start_ns = start_ns;
+        g_test_away_q[g_test_away_n].end_ns = end_ns;
+        g_test_away_n++;
+    }
+}
 /* The held-pump seam (#4335): the next pump "blocks" for g_test_pump_block_ns of host time, as
  * Windows' move/size loop holds the pumping thread, once. With g_test_pump_block_held the window
  * system also reports the hold from inside the pump, as SDL's live-resize expose does. */
@@ -191,6 +328,12 @@ void gui_pump(void) {
     }
     g_test_pump_last_ns = g_test_host_ns;
     g_test_pumps++;
+    if (g_test_pump_away_ns) {
+        const uint64_t away_from = g_test_host_ns;
+        g_test_host_ns += g_test_pump_away_ns;
+        test_report_away(away_from, g_test_host_ns);
+        g_test_pump_away_ns = 0;
+    }
 }
 int gui_headless_acceptance_complete(void) { return 0; }
 static uint32_t g_test_vblank_handler;
@@ -233,7 +376,16 @@ void sr_enhancement_update_waits(void) {
 }
 static unsigned g_test_vblank_delivered;
 static int g_test_readout_flip_on_vblank;
+/* Synthetic pad at the sample point in hle_display.c:sr_vblank_tick. */
+static uint64_t (*match_trace)[6];
 void sr_vblank_tick(void) {
+    if (match_trace) {
+        unsigned i = g_test_vblank_delivered;
+        assert(i < 12);
+        match_trace[i][0] = s_vtime_us;
+        match_trace[i][1] = sr_display_vcount();
+        match_trace[i][2] = (g_test_host_ns / 7000000u) & 1u;
+    }
     g_test_vblank_delivered++;
     if (g_test_readout_flip_on_vblank) {
         g_test_readout_flip_on_vblank = 0;
@@ -276,8 +428,10 @@ void sr_perf_guest_idle_wait(uint64_t started_ns) { (void)started_ns; }
 int sr_exec_tier;
 uint64_t sr_exec_interp_instructions;
 void sr_exec_tier_switch(int tier) { sr_exec_tier = tier; }
-void sr_exec_interp_entry(uint32_t entry_pc) { (void)entry_pc; }
-void sr_exec_interp_exit(int returned_to_aot, int call_return) { (void)returned_to_aot; (void)call_return; }
+unsigned sr_exec_interp_entry(uint32_t entry_pc) { (void)entry_pc; return 0u; }
+void sr_exec_interp_exit(int returned_to_aot, int call_return, unsigned previous_run) {
+    (void)returned_to_aot; (void)call_return; (void)previous_run;
+}
 void sr_exec_slice_begin(int tier) { sr_exec_tier = tier; }
 int sr_exec_slice_end(void) { int tier = sr_exec_tier; sr_exec_tier = 0; return tier; }
 uint64_t sr_exec_now_ns(void) { return 0; }
@@ -293,6 +447,7 @@ void sr_perf_vblank_latch(uint64_t gap_us, uint32_t periods, int masked) { (void
 void sr_perf_vblank_collapse(uint32_t owed, uint32_t periods) { (void)owed; (void)periods; }
 void sr_perf_vblank_coalesced(void) {}
 void sr_perf_vblank_service(uint32_t delivered) { (void)delivered; }
+void sr_perf_vblank_wait(uint32_t uid, uint32_t owed_episodes) { (void)uid; (void)owed_episodes; }
 void sr_perf_phase_report(int force) { (void)force; }
 int sr_rt_phase;
 uint32_t sr_rt_nid;
@@ -320,6 +475,12 @@ uint32_t sr_newlib_malloc(uint32_t size, uint32_t guest_ra) {
 }
 
 static uint32_t s_test_uid_next = 0x110u;
+/* The VBLANK handler readies g_test_handler_wake_at_obj's waiters on every wake_at-th call. */
+static int g_test_handler_wake_at;
+static uint32_t g_test_handler_wake_at_obj;
+/* ...and on the resume_at-th call it resumes g_irt_uid. */
+static int g_test_handler_resume_at;
+static uint32_t g_irt_uid;
 uint32_t sr_alloc_uid(void) {
     while (s_test_uid_next == 0u || s_test_uid_next == SR_ROLE_UID_NONE) s_test_uid_next++;
     return s_test_uid_next++;
@@ -347,6 +508,10 @@ void dispatch(CpuState *s, uint32_t target) {
             sched_wake(g_test_handler_wake_obj);
             g_test_handler_wake_obj = 0;
         }
+        if (g_test_handler_wake_at && g_test_handler_calls % g_test_handler_wake_at == 0)
+            sched_wake(g_test_handler_wake_at_obj);
+        if (g_test_handler_resume_at && (int)g_test_handler_calls == g_test_handler_resume_at)
+            (void)sched_resume_thread(g_irt_uid);
         /* A handler that returns with the I-bit clear (CpuSuspendIntr, no resume). */
         if (g_test_handler_mask_at && g_test_handler_calls == g_test_handler_mask_at)
             (void)sched_suspend_interrupts();
@@ -382,13 +547,23 @@ static void expect(int cond, const char *what) {
 
 static CpuState g_cpu_store;
 
+/* The host time already accounted for belongs to the clock that was read. A test that installs
+ * another clock, or goes back to the real one, starts with none: a reading left by the test before
+ * looks like a sleep of the PC (#5658) as soon as the new clock is ten seconds past it. */
+static void forget_host_clock_readings(void) {
+    s_away_floor_ns = 0u;
+    s_away_pending_ns = 0u;
+    s_pump_away_n = 0u;
+}
+
 /* Full state reset so every test starts from an identical scheduler world. */
 static void reset_sched(void) {
     memset(g_mem_base, 0, 0x0c000000u);
     memset(s_tcb, 0, sizeof(s_tcb));
     s_ntcb = 0;
     s_cur = -1;
-    s_last_pick = -1;
+    s_ready_back = s_ready_front = 0;
+    s_wait_order = 0;
     s_root_seen = 0;
     g_root_uid = SR_ROLE_UID_NONE;
     g_worker_uid = SR_ROLE_UID_NONE;
@@ -445,7 +620,9 @@ static void reset_sched(void) {
     memset(&g_cpu_store, 0, sizeof(g_cpu_store));
     s_cpu = &g_cpu_store;
     s_pace_on = 0;   /* turbo: no host-clock sleeps if a vblank path ever fires */
+    s_host_long_sleep = 0;
     s_host_ns_fn = NULL;
+    forget_host_clock_readings();
     sr_sched_stop_requested = NULL;
     sr_sched_pause_host = NULL;
     s_pause_requested = 0;
@@ -477,7 +654,6 @@ static void reset_sched(void) {
     s_clock_epoch_ns = 0;
     s_vbl_next_ns = 0;
     s_vbl_period_rem = 0;
-    s_vtime_period_rem = 0;
 #ifdef SR_SCHED_LIVENESS_TEST
     sched_liveness_reset();
 #endif
@@ -496,12 +672,12 @@ static void set_host_us(uint64_t us) { g_test_host_ns = us * 1000ull; }
  * turbo (SR_NOVBPACE=1, virtual clock advanced explicitly). */
 static void begin_clock_fixture(int paced, uint64_t host_us_now) {
     s_host_ns_fn = test_host_ns;
+    forget_host_clock_readings();
     set_host_us(host_us_now);
     s_pace_on = paced ? 1 : 0;
     s_clock_epoch_ns = 0;
     s_vbl_next_ns = 0;
     s_vbl_period_rem = 0;
-    s_vtime_period_rem = 0;
     s_vbl_event_period_rem = 0;
     s_vbl_next_us = 0;
     s_vtime_us = 0;
@@ -723,6 +899,13 @@ static void liveness_callback_body(CpuState *s) {
 
 /* ---- pick_next() decision tests ---------------------------------------------------- */
 
+/* The chosen thread runs and goes behind its equals, as at the end of a slice or a rotation. */
+static int pick_and_requeue(void) {
+    const int idx = pick_next();
+    if (idx >= 0) sched_ready_at_back(&s_tcb[idx]);
+    return idx;
+}
+
 static void test_single_ready(void) {
     reset_sched();
     int a = mk(0x200, TH_READY, 32);
@@ -743,15 +926,44 @@ static void test_priority_wins_and_never_inverts(void) {
                "lower-priority READY thread never preempts a higher-priority READY thread");
 }
 
+/* PSP-recorded, pspautotests tests/threads/scheduling/readyqueue.expected: ready threads of one
+ * priority run in the order they became ready, whatever their slots, and one that a better
+ * thread interrupted goes on first ("FIFO, mixed (0x18, 0x30, 0x20): AMCB").
+ * MUTANT: ready the interrupted thread at the back -- C runs before it. MUTANT: wake in slot
+ * order -- the waits below that began last run first. */
+static void test_ready_queue_is_first_in_first_out(void) {
+    reset_sched();
+    int main_i = mk(0x200, TH_RUNNING, 32);
+    int c = mk(0x201, TH_WAIT_OBJ, 32), b = mk(0x202, TH_WAIT_OBJ, 32), a = mk(0x203, TH_WAIT_OBJ, 32);
+    int better = mk(0x204, TH_WAIT_OBJ, 24);
+    TCB *const waits[] = { &s_tcb[a], &s_tcb[b], &s_tcb[better], &s_tcb[c] };
+    for (int i = 0; i < 4; i++) {
+        waits[i]->wait_obj = 0x7777u;
+        sched_note_block(waits[i], 0x7777u);
+    }
+    s_cur = main_i;
+    sched_wake(0x7777u);
+    sched_preempt();
+    expect(s_tcb[main_i].state == TH_READY && pick_next() == better, "the better thread interrupts");
+    s_tcb[better].state = TH_DORMANT;
+    expect(pick_next() == main_i && pick_next() == main_i,
+           "the interrupted thread goes on before its ready equals, however often it is asked");
+    s_tcb[main_i].state = TH_WAIT_OBJ;
+    expect(pick_and_requeue() == a && pick_and_requeue() == b && pick_and_requeue() == c &&
+               pick_and_requeue() == a,
+           "equals run in the order their waits began, not in slot order");
+    s_cur = -1;
+}
+
 static void test_equal_priority_round_robin(void) {
     reset_sched();
     int a = mk(0x200, TH_READY, 30);
     int b = mk(0x201, TH_READY, 30);
-    int first = pick_next();
-    int second = pick_next();
-    int third = pick_next();
-    int fourth = pick_next();
-    expect(first != second, "equal-priority peers alternate");
+    int first = pick_and_requeue();
+    int second = pick_and_requeue();
+    int third = pick_and_requeue();
+    int fourth = pick_and_requeue();
+    expect(first != second, "equal-priority peers that requeue alternate");
     expect(first == third && second == fourth, "two-peer rotation has period 2");
     expect((first == a && second == b) || (first == b && second == a),
            "both equal-priority peers are selected");
@@ -765,7 +977,7 @@ static void test_three_equal_priority_rotation(void) {
     int seen[3] = {0, 0, 0};
     int seq[6];
     for (int i = 0; i < 6; i++) {
-        seq[i] = pick_next();
+        seq[i] = pick_and_requeue();
         if (seq[i] == a) seen[0]++;
         if (seq[i] == b) seen[1]++;
         if (seq[i] == c) seen[2]++;
@@ -793,7 +1005,7 @@ static void test_suspended_thread_is_never_selected(void) {
            "suspension is a flag on the ready thread, not a new scheduling state");
     int picked_a = 0, picked_b = 0, picked_c = 0;
     for (int i = 0; i < 12; i++) {
-        int got = pick_next();
+        int got = pick_and_requeue();
         if (got == a) picked_a++;
         if (got == b) picked_b++;
         if (got == c) picked_c++;
@@ -828,11 +1040,11 @@ static void test_suspend_resume_error_codes(void) {
     expect(!s_tcb[stopped].suspended, "a refused dormant suspend sets no flag");
 
     expect(sched_resume_thread(0xdead) == 0x80020198u, "resume of an unknown UID is UNKNOWN_THID");
-    expect(sched_resume_thread(0x312) == 0x800201a2u, "resume of a dormant thread is DORMANT");
+    expect(sched_resume_thread(0x312) == 0x800201a5u, "resume of a dormant thread is NOT_SUSPEND");
     expect(sched_resume_thread(0x311) == 0x800201a5u,
            "resume of a thread that is not suspended is NOT_SUSPEND");
-    expect(sched_resume_thread(0x310) == 0x800201a5u,
-           "resume of the running caller is NOT_SUSPEND");
+    expect(sched_resume_thread(0x310) == 0x80020197u && sched_resume_thread(0) == 0x80020197u,
+           "resume of the running caller and of UID 0 is ILLEGAL_THID");
 
     expect(sched_suspend_thread(0x311) == 0u, "suspend");
     expect(sched_suspend_thread(0x311) == 0x800201a3u, "double suspend is the measured SUSPEND code");
@@ -927,28 +1139,24 @@ static void test_rotate_ready_queue_moves_head_behind_peers(void) {
     int c = mk(0x343, TH_READY, 40);
     s_cur = runner;
 
-    /* Control: slot order. */
-    expect(pick_next() == a && pick_next() == b && pick_next() == c,
-           "control: peers are selected in slot order");
+    expect(pick_and_requeue() == a && pick_and_requeue() == b && pick_and_requeue() == c,
+           "control: peers are selected in turn");
 
-    s_last_pick = -1;
     expect(sched_rotate_thread_ready_queue(40) == 0u, "rotate priority 40 succeeds");
     expect(s_tcb[runner].state == TH_RUNNING, "rotating a weaker queue does not preempt the runner");
-    expect(pick_next() == b && pick_next() == c && pick_next() == a,
+    expect(pick_and_requeue() == b && pick_and_requeue() == c && pick_and_requeue() == a,
            "the head of the rotated queue is selected last");
 
-    /* Rotating again moves the NEW head (B in a queue [B,C,A]) behind its peers. */
-    s_last_pick = -1;
+    /* Two rotations of the queue [B,C,A] leave [A,B,C]. */
     expect(sched_rotate_thread_ready_queue(40) == 0u, "first rotation");
     expect(sched_rotate_thread_ready_queue(40) == 0u, "second rotation");
-    expect(pick_next() == c && pick_next() == a && pick_next() == b,
+    expect(pick_and_requeue() == a && pick_and_requeue() == b && pick_and_requeue() == c,
            "two rotations move two threads behind their peers");
 
     /* Priority 0 is the caller's priority (10): the priority-40 queue is untouched. */
-    s_last_pick = -1;
     expect(sched_rotate_thread_ready_queue(0) == 0u, "rotate priority 0 succeeds");
     expect(s_tcb[runner].state == TH_RUNNING, "a caller alone at its priority keeps the CPU");
-    expect(pick_next() == a && pick_next() == b && pick_next() == c,
+    expect(pick_and_requeue() == a && pick_and_requeue() == b && pick_and_requeue() == c,
            "priority 0 rotated the caller's own queue and left priority 40 alone");
 
     /* A queue with no ready thread, and no caller at all, are successful no-ops. */
@@ -977,6 +1185,28 @@ static void test_rotate_ready_queue_moves_head_behind_peers(void) {
     expect(sched_rotate_thread_ready_queue(40) == 0u, "rotate");
     expect(pick_next() == c, "the first READY thread (B) was rotated; C follows");
     s_cur = -1;
+}
+
+/* The caller rotates its own priority while interrupts or dispatch are disabled: the switch waits,
+ * and the caller goes behind its equals when a better thread interrupts it later (this runtime's
+ * rule, not PSP-measured). MUTANT: do not note the rotation (to_back) -- the caller goes on first. */
+static void test_rotation_while_switching_is_disabled_is_kept(void) {
+    for (int dispatch = 0; dispatch <= 1; dispatch++) {
+        reset_sched();
+        int peer = mk(0x34a, TH_READY, 32), better = mk(0x34b, TH_WAIT_OBJ, 24);
+        int caller = mk(0x34c, TH_RUNNING, 32);
+        s_cur = caller;
+        if (dispatch) s_dispatch_enabled = 0; else s_interrupts_enabled = 0;
+        expect(sched_rotate_thread_ready_queue(0) == 0u && s_tcb[caller].state == TH_RUNNING,
+               "a rotation while switching is disabled keeps the caller running");
+        s_dispatch_enabled = s_interrupts_enabled = 1;
+        sched_ready_at_back(&s_tcb[better]);
+        sched_preempt();
+        expect(s_tcb[caller].state == TH_READY && pick_next() == better, "a better thread interrupts later");
+        s_tcb[better].state = TH_DORMANT;
+        expect(pick_next() == peer, "the caller that rotated is behind its equal then");
+        s_cur = -1;
+    }
 }
 
 static void test_mixed_priorities(void) {
@@ -1209,6 +1439,18 @@ static void test_timed_wait_promotion(void) {
            "promoted thread is runnable");
 }
 
+/* Waits that expired since the last look are readied in the order of their deadlines.
+ * MUTANT: take them in slot order -- the later deadline runs first. */
+static void test_expired_waits_are_readied_by_deadline(void) {
+    reset_sched();
+    int late = mk(0x201, TH_WAIT_DELAY, 30), early = mk(0x202, TH_WAIT_DELAY, 30);
+    s_tcb[late].wake = 200;
+    s_tcb[early].wake = 100;
+    s_vtime_us = 300;
+    expect(pick_next() == early && s_tcb[late].state == TH_READY,
+           "the wait with the earlier deadline is readied first, whatever its slot");
+}
+
 static void test_determinism(void) {
     reset_sched();
     mk(0x200, TH_READY, 30);
@@ -1216,10 +1458,10 @@ static void test_determinism(void) {
     mk(0x202, TH_READY, 45);
     mk(0x203, TH_WAIT_OBJ, 10);
     int seq1[8], seq2[8];
-    s_last_pick = -1;
-    for (int i = 0; i < 8; i++) seq1[i] = pick_next();
-    s_last_pick = -1;                       /* identical state: cursor reset, TCBs untouched */
-    for (int i = 0; i < 8; i++) seq2[i] = pick_next();
+    for (int i = 0; i < 8; i++) seq1[i] = pick_and_requeue();
+    for (int i = 0; i < 3; i++) s_tcb[i].ready_place = 0;   /* the same state again */
+    s_ready_back = s_ready_front = 0;
+    for (int i = 0; i < 8; i++) seq2[i] = pick_and_requeue();
     int same = 1;
     for (int i = 0; i < 8; i++) same &= (seq1[i] == seq2[i]);
     expect(same, "identical scheduler state produces identical decision sequences");
@@ -2193,6 +2435,244 @@ static void test_a_run_nothing_can_wake_names_how_it_ends(void) {
     reset_sched();
 }
 
+/* #5926: when every thread has an untimed wait, an enabled VBLANK handler of the game can still
+ * ready one, so the run goes on for a fixed number of guest VBLANKs on which a handler ran and no
+ * thread became ready; then it ends by name as before. The count starts when nothing else is ahead,
+ * and again each time a thread runs. The same on the turbo, the deterministic and the paced clock.
+ * MUTANT: leave handler_can_wake out of unwakeable -- the first case ends as a deadlock.
+ * MUTANT: drop the limit -- the case with a handler that does nothing never ends.
+ * MUTANT: let the count run while an alarm is ahead -- the alarm more than a second away ends its run
+ *   on the paced clock, and the handler gets fewer VBLANKs after the alarm on every clock.
+ * MUTANT: do not start the count again for a thread that the clock's jump made ready -- the handler
+ *   gets one VBLANK too few after a VBLANK wait on the turbo and the deterministic clock; with the
+ *   mutant above as well, the thread that slept 70 times ends in a deadlock there. */
+enum { VHW_TURBO, VHW_DETERMINISTIC, VHW_PACED, VHW_CLOCKS };
+enum { VHW_HANDLER = 0x09331000u, VHW_VBLANK_US = 16684u, VHW_SLEEPS = 70, VHW_SLEEP_US = 30000u };
+static unsigned g_vhw_woken, g_vhw_calls_at_alarm, g_vhw_calls_at_wait;
+static uint32_t g_vhw_alarm_us;
+static int g_vhw_alarm_tells_handler, g_vhw_sleeps, g_vhw_wait_vblank;
+static void vhw_body(CpuState *s) {
+    if (s_cur < 0) {   /* the alarm's handler: wakes nobody itself, no re-arm */
+        g_vhw_calls_at_alarm = g_test_handler_calls;
+        if (g_vhw_alarm_tells_handler) g_test_handler_wake_obj = END_OBJECT;
+        s->r[2] = 0u;
+        return;
+    }
+    if (g_vhw_alarm_us) (void)sched_alarm_set(g_vhw_alarm_us, VHW_HANDLER + 0x10u, 0u);
+    for (int i = 0; i < g_vhw_sleeps; i++) sched_delay_current(VHW_SLEEP_US);
+    if (g_vhw_wait_vblank) (void)sched_wait_vblank_cb(1);
+    g_vhw_calls_at_wait = g_test_handler_calls;
+    for (int i = 0; i < 3; i++) {
+        sched_block_on(END_OBJECT);
+        g_vhw_woken++;
+    }
+}
+
+static int vhw_run(int clock, uint32_t handler, int wake_at) {
+    reset_sched();
+    if (clock == VHW_PACED) begin_clock_fixture(1, 0u);
+    s_det_clock = clock == VHW_DETERMINISTIC;
+    g_test_body = vhw_body;
+    g_vhw_woken = g_vhw_calls_at_alarm = 0u;
+    g_test_vblank_handler = handler;
+    g_test_handler_wake_at = wake_at;
+    g_test_handler_wake_at_obj = END_OBJECT;
+    const int rc = sched_run(END_ENTRY, 0u, 0u);
+    g_test_handler_wake_at = 0;
+    s_det_clock = 0;
+    return rc;
+}
+
+static void test_a_vblank_handler_may_still_wake_a_waiting_thread(void) {
+    for (int clock = 0; clock < VHW_CLOCKS; clock++) {
+        int rc = vhw_run(clock, VHW_HANDLER, 1);
+        expect(rc == 0 && g_vhw_woken == 3u && sched_classify_end().kind == SCHED_END_THREADS_ENDED,
+               "a thread only a VBLANK handler signals runs on each time, and the run ends clean");
+        rc = vhw_run(clock, VHW_HANDLER, SCHED_IDLE_HANDLER_VBLANK_LIMIT - 1);
+        expect(rc == 0 && g_vhw_woken == 3u,
+               "a handler that signals just inside the limit wakes its thread, and each wake "
+               "starts the count again");
+
+        rc = vhw_run(clock, VHW_HANDLER, 0);
+        const uint64_t end_us = s_vtime_us;
+        const unsigned calls = g_test_handler_calls;   /* paced: one pass at the start delivers two */
+        expect(rc == SCHED_RUN_GUEST_DEADLOCK && g_vhw_woken == 0u &&
+                   (calls == SCHED_IDLE_HANDLER_VBLANK_LIMIT ||
+                    (clock == VHW_PACED && calls == SCHED_IDLE_HANDLER_VBLANK_LIMIT + 1u)),
+               "a VBLANK handler that wakes nobody: a deadlock by name, after the limit");
+        rc = vhw_run(clock, VHW_HANDLER, 0);
+        expect(rc == SCHED_RUN_GUEST_DEADLOCK && s_vtime_us == end_us && g_test_handler_calls == calls,
+               "a second run ends at the same guest time, after the same VBLANKs");
+
+        /* An alarm that readies nobody passes on the way: the handler still gets its VBLANKs, and
+         * the run still ends when it wakes nobody either. */
+        g_vhw_alarm_us = 10u * VHW_VBLANK_US;
+        rc = vhw_run(clock, VHW_HANDLER, SCHED_IDLE_HANDLER_VBLANK_LIMIT - 1);
+        expect(rc == 0 && g_vhw_woken == 3u,
+               "an alarm that wakes nobody does not end the run ahead of the VBLANK handler");
+        rc = vhw_run(clock, VHW_HANDLER, 0);
+        const unsigned after_alarm = g_test_handler_calls - g_vhw_calls_at_alarm;
+        expect(rc == SCHED_RUN_GUEST_DEADLOCK && g_vhw_woken == 0u &&
+                   after_alarm >= SCHED_IDLE_HANDLER_VBLANK_LIMIT &&
+                   after_alarm <= SCHED_IDLE_HANDLER_VBLANK_LIMIT + 1u,
+               "the handler's limit starts when the alarm is over (a pass can deliver two VBLANKs)");
+
+        /* An alarm further away than the limit, which only tells the VBLANK handler to signal. */
+        g_vhw_alarm_us = 1500000u;
+        g_vhw_alarm_tells_handler = 1;
+        rc = vhw_run(clock, VHW_HANDLER, 1000);
+        expect(g_vhw_woken == 1u && s_vtime_us > g_vhw_alarm_us,
+               "a VBLANK handler still wakes a thread after an alarm more than a second away");
+        expect(rc == SCHED_RUN_GUEST_DEADLOCK, "and the run ends by name when it signals no more");
+        g_vhw_alarm_tells_handler = 0;
+        g_vhw_alarm_us = 0u;
+
+        /* The clock's jump over a sleep makes the thread ready too: it ran, so the count is new. */
+        g_vhw_sleeps = VHW_SLEEPS;
+        rc = vhw_run(clock, VHW_HANDLER, 10);
+        expect(rc == 0 && g_vhw_woken == 3u,
+               "a thread that slept often still waits for the VBLANK handler with the whole limit");
+        g_vhw_sleeps = 0;
+
+        /* The jump to the VBLANK a thread waits for delivers it to the handler as well, before the
+         * thread runs: it is not one of the handler's limit. */
+        g_vhw_wait_vblank = 1;
+        g_vhw_alarm_us = 2000u;
+        rc = vhw_run(clock, VHW_HANDLER, 0);
+        expect(rc == SCHED_RUN_GUEST_DEADLOCK &&
+                   g_test_handler_calls - g_vhw_calls_at_wait >= SCHED_IDLE_HANDLER_VBLANK_LIMIT,
+               "a VBLANK that readied a thread is not one of the handler's limit");
+        g_vhw_alarm_us = 0u;
+        g_vhw_wait_vblank = 0;
+
+        rc = vhw_run(clock, 0u, 0);
+        expect(rc == SCHED_RUN_GUEST_DEADLOCK && s_vbl_count <= 2u,
+               "with no enabled handler the deadlock ends the run at once, as before");
+    }
+
+    reset_sched();
+    s_tcb[mk(0x3480u, TH_WAIT_OBJ, 32)].wait_obj = END_OBJECT;
+    s_tcb[0].wake = SCHED_WAIT_FOREVER;
+    expect(sched_classify_idle().unwakeable, "an untimed object wait alone is unwakeable");
+    g_test_vblank_handler = VHW_HANDLER;
+    expect(!sched_classify_idle().unwakeable, "an enabled VBLANK handler may still wake it");
+    s_interrupts_enabled = 0;
+    expect(sched_classify_idle().unwakeable, "not with the CPU's interrupts off");
+    s_interrupts_enabled = 1;
+    s_cpu->flow_kind = SR_FLOW_FATAL;
+    expect(sched_classify_idle().unwakeable, "not after a handler stopped the run");
+    s_cpu->flow_kind = 0u;
+    s_tcb[0].state = TH_DORMANT;
+    expect(sched_classify_idle().unwakeable, "a handler keeps no run alive once no thread waits");
+    reset_sched();
+}
+
+/* A virtual clock's jump that ends a suspended thread's delay leaves it ready and still suspended
+ * (#4083). Nothing can resume it, so the run is a GUEST_DEADLOCK with a failure status, whether or
+ * not another thread waits for it, on the turbo and the deterministic clock alike.
+ * MUTANT: count only the wait states in sched_classify_end -- the run with no other thread reads
+ * as ended and returns 0. */
+enum { SUSPENDED_ENTRY = 0x09330100u };
+static int g_susp_join;
+static void end_suspended_body(CpuState *s) {
+    (void)s;
+    if (s_tcb[s_cur].entry == SUSPENDED_ENTRY) {
+        sched_delay_current(19005u);
+        return;
+    }
+    const uint32_t uid = sched_create_thread(SUSPENDED_ENTRY, 16, 0);
+    sched_start_thread(uid, 0, 0);
+    sched_preempt();                       /* the stronger thread runs and starts its delay */
+    (void)sched_suspend_thread(uid);
+    if (g_susp_join) sched_block_on(uid);
+}
+
+static void test_a_suspended_thread_nothing_resumes_is_a_deadlock(void) {
+    const int saved_det = s_det_clock;
+    for (int i = 0; i < 4; i++) {
+        reset_sched();
+        begin_clock_fixture(0, 0u);
+        s_det_clock = i & 1;
+        g_susp_join = i >> 1;
+        g_test_body = end_suspended_body;
+        const int rc = sched_run(END_ENTRY, 0u, 0u);
+        const SchedEndState end = sched_classify_end();
+        s_host_ns_fn = NULL;
+        const int idx = index_of_uid(0x111u);
+        expect(idx >= 0 && s_tcb[idx].state == TH_READY && s_tcb[idx].suspended,
+               "the jump ends the suspended thread's delay");
+        expect(rc == SCHED_RUN_GUEST_DEADLOCK && end.kind == SCHED_END_DEADLOCK &&
+                   end.waiting == 1 + g_susp_join,
+               g_susp_join ? "a thread waiting for a suspended thread's end is a GUEST_DEADLOCK"
+                           : "a suspended thread nothing can resume is a GUEST_DEADLOCK");
+    }
+    s_det_clock = saved_det;
+}
+
+/* The idle rules of #4083 and #5926 together: a thread that is ready but suspended waits for a
+ * resume, which a VBLANK or an alarm handler may make, the first within its limit.
+ * MUTANT: count only the wait states in sched_classify_idle -- the suspended thread's run ends as a
+ *   deadlock before a handler resumes it.
+ * MUTANT: count only the wait states in sched_idle_wait -- the alarm runs at the next VBLANK, up to a
+ *   display period late. */
+enum { IRT_ROOT = 0x09350000u, IRT_SUSPENDED = 0x09350100u, IRT_ALARM = 0x09350200u,
+       IRT_VBLANK_US = 16684u };
+static int g_irt_done, g_irt_alarms, g_irt_alarm_resumes;
+static uint32_t g_irt_alarm_us = 5u * IRT_VBLANK_US;
+static uint64_t g_irt_alarm_due, g_irt_alarm_ran;
+static void irt_suspended_body(CpuState *s) {
+    if (s_cur < 0) {
+        g_irt_alarms++;
+        g_irt_alarm_ran = s_vtime_us;
+        if (g_irt_alarm_resumes) (void)sched_resume_thread(g_irt_uid);
+        s->r[2] = 0u;
+        return;
+    }
+    if (s_tcb[s_cur].entry == IRT_SUSPENDED) { g_irt_done = 1; return; }
+    g_irt_uid = sched_create_thread(IRT_SUSPENDED, 60, 0);
+    sched_start_thread(g_irt_uid, 0, 0);
+    (void)sched_suspend_thread(g_irt_uid);
+    g_irt_alarm_due = s_vtime_us + g_irt_alarm_us;
+    if (g_irt_alarm_resumes) (void)sched_alarm_set(g_irt_alarm_us, IRT_ALARM, 0u);
+}
+static int irt_run(int clock, uint32_t handler, int resume_at) {
+    reset_sched();
+    if (clock == VHW_PACED) begin_clock_fixture(1, 0u);
+    s_det_clock = clock == VHW_DETERMINISTIC;
+    g_test_body = irt_suspended_body;
+    g_irt_done = g_irt_alarms = 0;
+    g_test_vblank_handler = handler;
+    g_test_handler_resume_at = resume_at;
+    const int rc = sched_run(IRT_ROOT, 0u, 0u);
+    g_test_handler_resume_at = 0;
+    s_det_clock = 0;
+    return rc;
+}
+
+static void test_a_handler_may_resume_a_suspended_thread(void) {
+    for (int clock = 0; clock < VHW_CLOCKS; clock++) {
+        g_irt_alarm_resumes = 0;
+        int rc = irt_run(clock, VHW_HANDLER, 3);
+        expect(rc == 0 && g_irt_done, "a VBLANK handler may still resume the only thread left");
+        rc = irt_run(clock, VHW_HANDLER, 0);
+        expect(rc == SCHED_RUN_GUEST_DEADLOCK && !g_irt_done &&
+                   g_test_handler_calls >= SCHED_IDLE_HANDLER_VBLANK_LIMIT &&
+                   g_test_handler_calls <= SCHED_IDLE_HANDLER_VBLANK_LIMIT + 1u,
+               "a handler that resumes nobody: a deadlock by name, after the limit");
+        g_irt_alarm_resumes = 1;
+        rc = irt_run(clock, 0u, 0);
+        expect(rc == 0 && g_irt_alarms == 1 && g_irt_done, "and so may an alarm's handler");
+        g_irt_alarm_us = 5000u;   /* before the next VBLANK */
+        rc = irt_run(clock, 0u, 0);
+        expect(rc == 0 && g_irt_done && g_irt_alarm_ran >= g_irt_alarm_due &&
+                   g_irt_alarm_ran - g_irt_alarm_due <= (clock == VHW_TURBO ? 10000u : 1000u),
+               "which runs when it is due, within the turbo clock's slice, not at the next VBLANK");
+        g_irt_alarm_us = 5u * IRT_VBLANK_US;
+        g_irt_alarm_resumes = 0;
+    }
+    reset_sched();
+}
+
 static void test_deadlock_records_the_boot_event(void) {
     const char *path = "sched_selftest_deadlock.events";
     const char *prior = getenv("SR_BOOT_EVENT_FILE");
@@ -2216,7 +2696,7 @@ static void test_deadlock_records_the_boot_event(void) {
         fclose(events);
     }
     expect(rc == SCHED_RUN_GUEST_DEADLOCK &&
-               strcmp(line, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=guest-deadlock issue=3382\n") == 0,
+               strcmp(line, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=guest-deadlock\n") == 0,
            "the scheduler deadlock records the semantic-boundary boot event");
     remove(path);
 }
@@ -2261,13 +2741,403 @@ static void test_preempt_timer_hands_cpu_to_stronger_due_thread(void) {
            "a timer edge whose slice store a racing count overwrote still reaches the next yield point");
 }
 
+/* VBLANKs over this many milliseconds, a quarter of a second apart, in which the thread used this share
+ * of a core. The numbers are written out: a changed limit in sched.c has to fail here. */
+static void mmcss_play(unsigned ms, unsigned percent) {
+    for (; ms >= 250u; ms -= 250u) {
+        g_test_host_ns += 250000000u;
+        g_mmcss_cpu_ns += 2500000u * percent;
+        deliver_vblank();
+    }
+}
+
+/* A pause of half a second and its resume, which the system refuses to join or not. */
+static void mmcss_pause(int refuse) {
+    const uint64_t t0 = sched_pause_begin();
+    g_test_host_ns += 500000000u;
+    g_mmcss_refuse = refuse;
+    sched_pause_end(t0, SR_PAUSE_EXIT_RESUME);
+    g_mmcss_refuse = 0;
+}
+
+static void mmcss_test_begin(void) {
+    pause_test_reset(1, 100000u);   /* the clock's first look comes half a second after it starts */
+    pause_test_set_env("SR_MMCSS", NULL);
+    s_mmcss_wanted = -1;
+    s_mmcss_handle = NULL;
+    s_mmcss_look_ns = s_mmcss_look_cpu_ns = 0;
+    s_mmcss_out = s_mmcss_was_in = s_mmcss_heavy = 0;
+    g_mmcss_refuse = g_mmcss_revert_fails = g_mmcss_reverts = 0;
+    g_mmcss_reverted = NULL;
+    SDL_SetAtomicInt(&g_mmcss_sets, 0);
+    g_mmcss_cpu_ns = 420000000u;
+    sched_mmcss_join();
+}
+
+static void mmcss_test_end(void) {
+    mmcss_test_begin();
+    sched_mmcss_leave();
+    g_mmcss_reverts = 0;
+    g_mmcss_reverted = NULL;
+    SDL_SetAtomicInt(&g_mmcss_sets, 0);
+    s_mmcss_wanted = -1;
+    s_mmcss_was_in = 0;
+    g_mmcss_cpu_ns = 0;
+    sr_sched_stop_requested = NULL;
+    sr_sched_pause_host = NULL;
+    s_host_ns_fn = NULL;
+    reset_sched();
+}
+
+/* A heavy game leaves the task that would slow it down, and comes back when it is light again.
+ * MUTANT: drop the call in deliver_vblank -- the heavy thread stays.
+ * MUTANT: drop the s_mmcss_out test in sched_mmcss_join -- a resume joins a heavy thread.
+ * MUTANT: count elapsed time as CPU time -- the light thread leaves. */
+static void test_mmcss_heavy_game_stays_out(void) {
+    mmcss_test_begin();
+    mmcss_play(20000u, 74u);
+    mmcss_play(500u, 75u);
+    expect(s_mmcss_handle != NULL && g_mmcss_reverts == 0, "a thread at 75 % of a core stays in the task");
+    mmcss_play(250u, 100u);
+    expect(s_mmcss_handle != NULL, "a quarter of a second decides nothing");
+    mmcss_play(250u, 0u);
+    expect(s_mmcss_handle != NULL, "and half a second at 50 % is no load");
+    mmcss_play(500u, 76u);
+    expect(!s_mmcss_handle && g_mmcss_reverts == 1, "a thread at 76 % leaves the task");
+    sched_mmcss_rejoin(SR_PAUSE_EXIT_RESUME);
+    expect(!s_mmcss_handle, "a resume does not bring a heavy thread back");
+    mmcss_play(20000u, 67u);
+    expect(!s_mmcss_handle, "67 % is not light enough to join again");
+    mmcss_play(500u, 66u);
+    expect(s_mmcss_handle != NULL && SDL_GetAtomicInt(&g_mmcss_sets) == 2, "at 66 % the thread joins again");
+    mmcss_play(500u, 93u);
+    mmcss_play(4500u, 40u);
+    expect(!s_mmcss_handle, "a thread that left stays out for five seconds");
+    mmcss_play(500u, 40u);
+    expect(s_mmcss_handle != NULL, "and joins after them");
+    mmcss_test_end();
+}
+
+/* What is no measurement of the load. MUTANT: drop the !before test in sched_mmcss_look -- the time the
+ * start took counts as load. MUTANT: drop cpu < before -- a time that runs back does. MUTANT: drop
+ * sched_mmcss_forget_look from sched_pause_exclude -- the pause's own work does. */
+static void test_mmcss_reads_the_load_of_play_only(void) {
+    mmcss_test_begin();
+    g_test_host_ns = 500000000u;
+    deliver_vblank();
+    expect(s_mmcss_handle != NULL, "the CPU time of the start is not the game's load");
+    g_test_host_ns += 500000000u;
+    g_mmcss_cpu_ns -= 100000000u;
+    deliver_vblank();
+    expect(s_mmcss_handle != NULL, "a CPU time that runs back says nothing");
+    const uint64_t cpu = g_mmcss_cpu_ns;
+    g_mmcss_cpu_ns = 0u;
+    g_test_host_ns += 500000000u;
+    deliver_vblank();
+    expect(s_mmcss_handle != NULL, "without a CPU time the thread keeps its place");
+    g_mmcss_cpu_ns = cpu + 3000000000u;
+    g_test_host_ns += 500000000u;
+    deliver_vblank();
+    expect(s_mmcss_handle != NULL, "and the first time after it is only a start");
+    g_mmcss_cpu_ns += 3000000000u;
+    g_test_host_ns += 3000000000u;
+    deliver_vblank();
+    expect(s_mmcss_handle != NULL, "a long gap says nothing about the load");
+    mmcss_play(1000u, 40u);
+
+    const uint64_t t0 = sched_pause_begin();
+    g_test_host_ns += 500000000u;
+    g_mmcss_cpu_ns += 420000000u;   /* the presenter draws the pause menu */
+    sched_pause_end(t0, SR_PAUSE_EXIT_RESUME);
+    deliver_vblank();
+    expect(s_mmcss_handle != NULL && g_mmcss_reverts == 1, "the work of a pause is not the game's load");
+    mmcss_play(1000u, 76u);
+    expect(!s_mmcss_handle, "the load after it counts");
+    mmcss_test_end();
+}
+
+/* The way back in. MUTANT: drop s_mmcss_was_in from sched_mmcss_join -- one refusal keeps the thread out
+ * for good. MUTANT: drop the stop test in sched_mmcss_look -- a run that ends registers again.
+ * MUTANT: ask for two thirds of a core after a refusal too -- the thread at 70 % stays out. MUTANT: set
+ * s_mmcss_out before the leave -- after a refused revert the resume doesn't join. MUTANT: keep
+ * s_mmcss_wanted after the first refusal -- the resume asks a second time. */
+static void test_mmcss_joins_again_only_in_a_running_game(void) {
+    mmcss_test_begin();
+    mmcss_play(1000u, 93u);
+    expect(!s_mmcss_handle, "the heavy thread is out");
+    g_mmcss_refuse = 1;
+    mmcss_play(5000u, 40u);
+    expect(!s_mmcss_handle && SDL_GetAtomicInt(&g_mmcss_sets) == 2, "the system refuses it once");
+    g_mmcss_refuse = 0;
+    mmcss_play(4500u, 40u);
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 2, "it does not ask at every look");
+    mmcss_play(500u, 70u);
+    expect(s_mmcss_handle != NULL && SDL_GetAtomicInt(&g_mmcss_sets) == 3, "and asks again five seconds later");
+
+    mmcss_play(500u, 93u);
+    mmcss_play(4500u, 40u);
+    sr_sched_stop_requested = pause_test_stop_requested;
+    g_pause_test_stop = 1;
+    mmcss_play(1000u, 40u);
+    expect(!s_mmcss_handle && SDL_GetAtomicInt(&g_mmcss_sets) == 3, "a run that ends does not join again");
+
+    /* A refused resume: the game was never too heavy, so 75 % is light enough. */
+    mmcss_test_begin();
+    mmcss_play(1000u, 70u);
+    mmcss_pause(1);
+    expect(!s_mmcss_handle && SDL_GetAtomicInt(&g_mmcss_sets) == 2, "the system refuses the resume");
+    mmcss_play(250u, 70u);    /* the first look after the pause only starts the clock */
+    mmcss_play(4500u, 70u);
+    expect(!s_mmcss_handle && SDL_GetAtomicInt(&g_mmcss_sets) == 2, "nothing is asked for five seconds");
+    mmcss_play(500u, 76u);
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 2, "nor while the game needs more than three quarters of a core");
+    mmcss_play(500u, 75u);
+    expect(s_mmcss_handle != NULL && SDL_GetAtomicInt(&g_mmcss_sets) == 3, "then the thread at 75 % is back");
+
+    /* A refused leave: the thread is still in the task, so nothing waits. */
+    mmcss_test_begin();
+    g_mmcss_revert_fails = 1;
+    mmcss_play(1000u, 93u);
+    expect(s_mmcss_handle != NULL && SDL_GetAtomicInt(&g_mmcss_sets) == 1, "the system keeps the heavy thread in");
+    g_mmcss_revert_fails = 0;
+    mmcss_play(1000u, 70u);
+    mmcss_pause(0);
+    expect(s_mmcss_handle != NULL && SDL_GetAtomicInt(&g_mmcss_sets) == 2, "a pause leaves and the resume joins");
+
+    /* Refused at the start: never asked again, not even by a resume. */
+    mmcss_test_begin();
+    sched_mmcss_leave();
+    s_mmcss_wanted = -1;
+    s_mmcss_was_in = 0;
+    SDL_SetAtomicInt(&g_mmcss_sets, 0);
+    g_mmcss_refuse = 1;
+    sched_mmcss_join();
+    mmcss_pause(0);
+    mmcss_play(20000u, 40u);
+    expect(!s_mmcss_handle && SDL_GetAtomicInt(&g_mmcss_sets) == 1,
+           "a thread that was never in the task asks only at the start");
+    mmcss_test_end();
+}
+
+/* #4275: MMCSS "Games" for the scheduler's thread. SR_MMCSS=0 or any value other than 1 keeps it
+ * out; otherwise it joins once, a pause leaves the task with the handle it got and the resume
+ * joins again, and a refused join leaves nothing to revert. MUTANT: drop the leave in
+ * sched_pause_begin -- no revert. MUTANT: join whatever SR_MMCSS says -- a call under 0. The paced
+ * start's own join is checked in test_paced_host_threads_ask_for_high_priority. */
+static void test_mmcss_games_task_policy(void) {
+    s_mmcss_wanted = -1;
+    s_mmcss_handle = NULL;
+    pause_test_set_env("SR_MMCSS", "0");
+    sched_mmcss_join();
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 0 && s_mmcss_wanted == 0, "SR_MMCSS=0 makes no MMCSS call");
+    sched_mmcss_rejoin(SR_PAUSE_EXIT_RESUME);
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 0, "SR_MMCSS=0: a resume makes none either");
+    s_mmcss_wanted = -1;
+    pause_test_set_env("SR_MMCSS", "2");
+    sched_mmcss_join();
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 0 && s_mmcss_wanted == 0, "an unknown SR_MMCSS value makes no call");
+
+    s_mmcss_wanted = -1;
+    pause_test_set_env("SR_MMCSS", NULL);
+    sched_mmcss_join();
+    sched_mmcss_join();
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 1 && s_mmcss_handle == &g_mmcss_token,
+           "unset, the thread joins once and keeps the handle");
+    const uint64_t t0 = sched_pause_begin();
+    expect(g_mmcss_reverts == 1 && g_mmcss_reverted == &g_mmcss_token && s_mmcss_handle == NULL,
+           "a pause leaves the task with the handle it got");
+    sched_pause_end(t0, SR_PAUSE_EXIT_RESUME);
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 2 && s_mmcss_handle == &g_mmcss_token, "the resume joins again");
+
+    sched_mmcss_leave();
+    g_mmcss_refuse = 1;
+    sched_mmcss_join();
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 3 && s_mmcss_handle == NULL, "a refused join keeps no handle");
+    sched_mmcss_leave();
+    expect(g_mmcss_reverts == 2, "and leaves nothing to revert");
+
+    g_mmcss_refuse = 0;
+    g_mmcss_reverts = 0;
+    g_mmcss_reverted = NULL;
+    SDL_SetAtomicInt(&g_mmcss_sets, 0);
+    s_mmcss_wanted = -1;
+    s_mmcss_handle = NULL;
+    s_mmcss_out = s_mmcss_was_in = s_mmcss_heavy = 0;
+}
+
+/* Runs one pause through sched_pause_run with the thread in the task; the stop hook answers from
+ * the frame `stop_frame` on (0 = never), and the presenter resumes on the frame `resume_frame`. */
+static int mmcss_pause_run(int resume_frame, int stop_frame) {
+    pause_test_reset(1, 2000u);
+    g_pause_test_resume_after = resume_frame;
+    g_pause_test_stop_after_frame = stop_frame;
+    g_pause_test_frame_advance_ns = 1000000u;
+    sr_sched_stop_requested = pause_test_stop_requested;
+    SDL_SetAtomicInt(&g_mmcss_sets, 0);
+    g_mmcss_reverts = 0;
+    s_mmcss_wanted = -1;
+    s_mmcss_handle = NULL;
+    sched_mmcss_join();
+    expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_ACCEPTED, "mmcss: the pause is accepted");
+    return sched_pause_run();
+}
+
+/* #4275: how the thread leaves the task when the run ends. MUTANT: rejoin whatever the reason --
+ * a second set after a stop. MUTANT: drop the stop hook from sched_mmcss_rejoin -- a second set
+ * when the frame that resumes also stops. MUTANT: clear the handle when the revert fails -- a
+ * second registration. MUTANT: empty sched_host_thread_end -- no revert at the run's end. */
+static void test_mmcss_leaves_at_the_end_of_a_run(void) {
+    pause_test_set_env("SR_MMCSS", NULL);
+    const SDL_ThreadID self = SDL_GetCurrentThreadID();
+
+    expect(mmcss_pause_run(1, 0) == SR_PAUSE_EXIT_RESUME && g_mmcss_reverts == 1 &&
+               SDL_GetAtomicInt(&g_mmcss_sets) == 2 && s_mmcss_handle == &g_mmcss_token,
+           "a resumed pause leaves the task once and joins it once more");
+    g_mmcss_revert_thread = 0;
+    sched_host_thread_end();
+    expect(g_mmcss_reverts == 2 && s_mmcss_handle == NULL && g_mmcss_set_thread == self &&
+               g_mmcss_revert_thread == self,
+           "the end of the run leaves the task on the thread that joined it");
+    sched_host_thread_end();
+    expect(g_mmcss_reverts == 2, "a second end has nothing to leave");
+
+    expect(mmcss_pause_run(100, 3) == SR_PAUSE_EXIT_STOP && g_mmcss_reverts == 1 &&
+               SDL_GetAtomicInt(&g_mmcss_sets) == 1 && s_mmcss_handle == NULL,
+           "a pause that a stop ends does not join again");
+    expect(mmcss_pause_run(1, 1) == SR_PAUSE_EXIT_RESUME && g_mmcss_reverts == 1 &&
+               SDL_GetAtomicInt(&g_mmcss_sets) == 1 && s_mmcss_handle == NULL,
+           "nor does one resumed in the frame that asked for the stop");
+    sr_sched_stop_requested = NULL;   /* the reason alone decides, whatever the hook answers later */
+    sched_mmcss_join();
+    sched_pause_end(sched_pause_begin(), SR_PAUSE_EXIT_STOP);
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 2 && g_mmcss_reverts == 2 && s_mmcss_handle == NULL,
+           "a pause whose end is a stop does not join again once the hook is quiet");
+
+    g_mmcss_revert_fails = 1;
+    expect(mmcss_pause_run(1, 0) == SR_PAUSE_EXIT_RESUME && g_mmcss_reverts == 1 &&
+               SDL_GetAtomicInt(&g_mmcss_sets) == 1 && s_mmcss_handle == &g_mmcss_token,
+           "a failed revert keeps the handle, so the resume does not register a second time");
+    g_mmcss_revert_fails = 0;
+    sched_host_thread_end();
+    expect(g_mmcss_reverts == 2 && s_mmcss_handle == NULL, "and the end of the run tries again");
+
+    sr_sched_stop_requested = NULL;
+    sr_sched_pause_host = NULL;
+    s_host_ns_fn = NULL;
+    SDL_SetAtomicInt(&g_mmcss_sets, 0);
+    g_mmcss_reverts = 0;
+    g_mmcss_reverted = NULL;
+    s_mmcss_wanted = -1;
+}
+
+/* A paced wait's host sleeps (#4668), counted at the system call: every nanosleep in the process,
+ * the ones inside SDL3 too, reaches this definition. One long sleep and SDL_DelayPrecise's end
+ * take at most 4; SDL_DelayPrecise alone takes about 15 for one VBLANK period. No wait may end
+ * early, and without the switch the wait is SDL_DelayPrecise's as before.
+ *
+ * MUTANT: call SDL_DelayPrecise(ns) alone in sched_host_delay_ns -- over 4 sleeps a wait (with
+ *   SDL3; the headless stand-in's own SDL_DelayPrecise already sleeps once). */
+#if defined(__linux__)
+static SDL_AtomicInt g_host_sleeps;
+int nanosleep(const struct timespec *request, struct timespec *left) {
+    SDL_AddAtomicInt(&g_host_sleeps, 1);
+    const int error = clock_nanosleep(CLOCK_MONOTONIC, 0, request, left);
+    if (!error) return 0;
+    errno = error;
+    return -1;
+}
+
+static void test_paced_wait_takes_few_host_sleeps(void) {
+    enum { WAITS = 30, WAIT_NS = 16683333 };
+    int sleeps[2], early = 0;
+    uint64_t late_ns[2] = { 0u, 0u };
+    reset_sched();   /* no fake clock: these waits are real */
+    for (int on = 0; on < 2; on++) {
+        s_host_long_sleep = on;
+        SDL_SetAtomicInt(&g_host_sleeps, 0);
+        for (int i = 0; i < WAITS; i++) {
+            const uint64_t until = SDL_GetTicksNS() + WAIT_NS;
+            sched_host_delay_ns(WAIT_NS);
+            const uint64_t now = SDL_GetTicksNS();
+            if (now < until) early++;
+            else late_ns[on] += now - until;
+        }
+        sleeps[on] = SDL_GetAtomicInt(&g_host_sleeps);
+    }
+    s_host_long_sleep = 0;
+    printf("paced wait: %d waits of one VBLANK period took %d host sleeps in SDL's steps and %d with one "
+           "long sleep; mean end %.1f us and %.1f us late\n", WAITS, sleeps[0], sleeps[1],
+           (double)late_ns[0] / WAITS / 1000.0, (double)late_ns[1] / WAITS / 1000.0);
+    expect(sleeps[1] > 0 && sleeps[1] <= 4 * WAITS, "a paced wait of one VBLANK period takes at most 4 host sleeps");
+    expect(early == 0, "no paced wait ends before its time");
+}
+#endif
+
+/* One long sleep a wait only where it was measured to end on time: on Linux and Android, with the
+ * scheduler's thread at the nice value high priority asks for (#4668). SDL's answer alone does not
+ * say so: on Android it reports success and may change nothing.
+ *
+ * MUTANT: set s_host_long_sleep whatever the host answered -- the refused row.
+ * MUTANT: return 1 for SDL's success alone -- the rows at nice 0 and -4 and the failed read. */
+static void test_long_sleep_needs_the_granted_priority(void) {
+#if defined(__linux__)
+    enum { MEASURED_HOST = 1 };
+#else
+    enum { MEASURED_HOST = 0 };
+#endif
+    static const struct { const char *what; int refused, nice, read_error, long_sleep; } k_rows[] = {
+        { "granted, nice -10", 0, -10, 0, 1 },
+        { "reported as granted, still nice 0", 0, 0, 0, 0 },
+        { "reported as granted, nice -4, not measured", 0, -4, 0, 0 },
+        { "reported as granted, the nice value cannot be read", 0, -10, ESRCH, 0 },
+        { "refused", 1, 0, 0, 0 },
+        { "refused, the thread already at nice -10", 1, -10, 0, 0 },
+    };
+    const int saved_pace = s_pace_on;
+    s_pace_on = 1;
+    g_no_mutex = 1;
+    for (size_t i = 0; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
+        char buf[160];
+        const int want = MEASURED_HOST && k_rows[i].long_sleep;
+        g_prio_refuse = k_rows[i].refused;
+#if defined(__linux__)
+        SDL_SetAtomicInt(&g_nice_now, k_rows[i].nice);
+        SDL_SetAtomicInt(&g_nice_errno, k_rows[i].read_error);
+#endif
+        s_host_long_sleep = !want;
+        sched_preempt_timer_start();
+        snprintf(buf, sizeof buf, "high priority %s: a paced wait takes %s", k_rows[i].what,
+                 want ? "one long sleep" : "SDL's steps");
+        expect(s_host_long_sleep == want && s_preempt_timer_mode == SCHED_PREEMPT_TIMER_OFF, buf);
+        SDL_DestroyCondition(s_preempt_timer_cond);
+        s_preempt_timer_cond = NULL;
+    }
+    expect(SDL_GetAtomicInt(&g_prio_high_calls) == (int)(sizeof(k_rows) / sizeof(k_rows[0])),
+           "every start asked for high priority once");
+    g_no_mutex = 0;
+    g_prio_refuse = 0;
+#if defined(__linux__)
+    SDL_SetAtomicInt(&g_nice_now, 0);
+    SDL_SetAtomicInt(&g_nice_errno, 0);
+#endif
+    SDL_SetAtomicInt(&g_prio_high_calls, 0);   /* the next test counts its own requests */
+    SDL_SetAtomicInt(&g_prio_recorded, 0);
+    SDL_SetAtomicInt(&g_mmcss_sets, 0);        /* and its own join of the MMCSS task (#4275) */
+    s_mmcss_handle = NULL;
+    s_host_long_sleep = 0;
+    s_pace_on = saved_pace;
+}
+
 /* #1296: the paced scheduler's thread and the preemption timer's thread each ask for high host
  * priority; a turbo run asks for none. MUTANT: drop the raise in sched_preempt_timer_start --
  * no request from this thread. MUTANT: drop it in sched_preempt_timer_main -- no second thread
- * asks. The timer thread this starts stays parked on its condition (no deadline is published
- * while the mode is restored to OFF), so main() runs this case last. */
+ * asks. The timer's thread ends before the program does, also while a deadline is far away; on the
+ * 3DS a timer left running writes to memory the program has given back. MUTANT: drop the
+ * SDL_WaitThread in sched_preempt_timer_stop, or the atexit in sched_preempt_timer_start, or let
+ * the thread's loop end at once. */
 static void test_paced_host_threads_ask_for_high_priority(void) {
     const int saved_pace = s_pace_on;
+    const int handlers = g_exit_handlers;
     s_pace_on = 0;
     sched_preempt_timer_start();
     expect(SDL_GetAtomicInt(&g_prio_high_calls) == 0 && s_preempt_timer_mode == SCHED_PREEMPT_TIMER_OFF,
@@ -2284,12 +3154,94 @@ static void test_paced_host_threads_ask_for_high_priority(void) {
            "the scheduler's own thread asks for high priority");
     expect(g_prio_first_thread != g_prio_second_thread,
            "the preemption timer's thread asks for itself");
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 1 && g_mmcss_set_thread == self && s_mmcss_handle == &g_mmcss_token,
+           "#4275: the paced scheduler's own thread joins MMCSS once; the timer's thread does not");
+    expect(g_exit_handlers == handlers + 1 && g_exit_handler == sched_preempt_timer_stop,
+           "a started timer registers its own end with atexit");
     SDL_LockMutex(s_preempt_timer_mutex);
+    s_preempt_timer_at_ns = SDL_GetTicksNS() + 60000000000ull;   /* a minute away */
+    SDL_SignalCondition(s_preempt_timer_cond);
+    SDL_UnlockMutex(s_preempt_timer_mutex);
+    SDL_Delay(20);   /* most likely inside its timed wait now; every other place ends the same way */
+    expect(SDL_GetAtomicInt(&g_prio_threads_ending) == 0, "the timer's thread runs until it is stopped");
+    const uint64_t stop_at = SDL_GetTicksNS();
+    sched_preempt_timer_stop();
+    expect(SDL_GetAtomicInt(&g_prio_threads_ended) == 1,
+           "the timer's thread has ended when sched_preempt_timer_stop returns");
+    expect(SDL_GetTicksNS() - stop_at < 5000000000ull, "the stop does not wait for a far deadline");
+    sched_preempt_timer_stop();
+    expect(SDL_GetAtomicInt(&g_prio_threads_ended) == 1, "a second stop does nothing");
     s_preempt_timer_at_ns = UINT64_MAX;
     s_preempt_timer_published = UINT64_MAX;
     s_preempt_timer_mode = SCHED_PREEMPT_TIMER_OFF;
-    SDL_UnlockMutex(s_preempt_timer_mutex);
+    g_prio_refuse = 1;
+    expect(sched_host_thread_raise("selftest") == 0, "a refused priority request is reported as refused");
+    g_prio_refuse = 0;
+    s_host_long_sleep = 0;
     s_pace_on = saved_pace;
+}
+
+/* Wait, at most 5 s, until the timer thread sleeps for `at_ns`. */
+static int timer_thread_sleeps_for(uint64_t at_ns) {
+    const uint64_t give_up = SDL_GetTicksNS() + 5000000000ull;
+    for (;;) {
+        SDL_LockMutex(s_preempt_timer_mutex);
+        const int asleep = s_preempt_timer_asleep_for_ns == at_ns;
+        SDL_UnlockMutex(s_preempt_timer_mutex);
+        if (asleep || SDL_GetTicksNS() >= give_up) return asleep;
+        SDL_Delay(1);
+    }
+}
+
+/* #4665: the timer thread is woken for a deadline before the one it
+ * sleeps for, and not each time two threads take turns, one of them with a stronger waiter.
+ * MUTANT: compare with the last published deadline -- every turn back to the weak thread wakes it.
+ * MUTANT: never signal -- the first deadline is not taken up, nor is the earlier one. */
+static void test_taking_turns_does_not_wake_the_timer_thread(void) {
+    reset_sched();
+    s_pace_on = 1;
+    s_clock_epoch_ns = 0;
+    s_host_ns_fn = NULL;
+    const int waiter = mk(0x311u, TH_WAIT_DELAY, 16);
+    const int weak = mk(0x312u, TH_READY, 32), strong = mk(0x313u, TH_READY, 10);
+    const uint64_t far_us = SDL_GetTicksNS() / 1000u + 3600000000ull;   /* an hour ahead */
+    s_tcb[waiter].wake = far_us;
+    s_preempt_timer_spent = 0;
+    s_preempt_timer_quit = 0;   /* the case above ended its timer thread: start another */
+    sched_preempt_timer_start();
+    expect(s_preempt_timer_mode == SCHED_PREEMPT_TIMER_THREAD && timer_thread_sleeps_for(UINT64_MAX),
+           "the timer thread is parked with no deadline");
+    s_cur = weak;
+    sched_preempt_timer_arm();
+    const uint64_t far_ns = s_preempt_timer_published;
+    expect(far_ns != UINT64_MAX && timer_thread_sleeps_for(far_ns),
+           "the first deadline wakes the parked timer thread, which sleeps for it");
+    const int before = SDL_GetAtomicInt(&g_timer_signals);
+    for (int i = 0; i < 100; i++) {
+        s_cur = strong;
+        sched_preempt_timer_arm();
+        s_cur = weak;
+        sched_preempt_timer_arm();
+        sched_preempt_timer_spend();
+        sched_preempt_timer_arm();
+    }
+    expect(SDL_GetAtomicInt(&g_timer_signals) == before && s_preempt_timer_at_ns == far_ns,
+           "100 turns and slice ends keep the deadline without waking the timer thread");
+    atomic_store_explicit(&sr_preempt_due, 0, memory_order_relaxed);
+    s_tcb[waiter].wake = SDL_GetTicksNS() / 1000u + 20000u;
+    sched_preempt_timer_arm();
+    const uint64_t give_up = SDL_GetTicksNS() + 5000000000ull;
+    while (!atomic_load_explicit(&sr_preempt_due, memory_order_relaxed) && SDL_GetTicksNS() < give_up)
+        SDL_Delay(1);
+    expect(SDL_GetAtomicInt(&g_timer_signals) == before + 1 &&
+               atomic_load_explicit(&sr_preempt_due, memory_order_relaxed) == 1,
+           "an earlier deadline wakes it, and it ends the slice then");
+    expect(timer_thread_sleeps_for(UINT64_MAX), "the timer thread parks again");
+    sched_preempt_timer_stop();
+    s_preempt_timer_mode = SCHED_PREEMPT_TIMER_OFF;
+    s_preempt_timer_published = UINT64_MAX;
+    atomic_store_explicit(&sr_preempt_due, 0, memory_order_relaxed);
+    reset_sched();
 }
 
 static void test_preempt_point_hands_cpu_over_inside_an_hle_call(void) {
@@ -2461,7 +3413,6 @@ static void test_terminate_thread_excluded_after(void) {
     expect(pick_next() == idx, "started thread wins on priority");
     sched_terminate_thread(uid);
     expect(s_tcb[idx].state == TH_DORMANT, "terminated thread is DORMANT");
-    s_last_pick = -1;
     expect(pick_next() == other, "terminated thread is never selected again");
     expect((uint32_t)s_tcb[idx].exit_status == 0x800201acu,
            "terminated thread reports SCE_KERNEL_ERROR_THREAD_TERMINATED");
@@ -3010,9 +3961,15 @@ static void test_stack_exhaustion_fails_create(void) {
 enum { RH_ROOT = 0x09380000u, RH_WORKER = 0x09380100u };
 static int g_rh_runs, g_rh_done, g_rh_depth_at_entry;
 static int g_rh_saved_depth, g_rh_saved_phase, g_rh_saved_tier;
+static uint32_t g_rh_fcr31[2], g_rh_vfpu_ctrl[2][16];
 static void restart_hle_depth_body(CpuState *s) {
-    (void)s;
     if (s_tcb[s_cur].entry == RH_WORKER) {
+        if (g_rh_runs < 2) {
+            g_rh_fcr31[g_rh_runs] = s->fcr31;
+            memcpy(g_rh_vfpu_ctrl[g_rh_runs], s->vfpuCtrl, sizeof(s->vfpuCtrl));
+        }
+        s->fcr31 = 0x01000003u;                 /* the next run must not see this */
+        for (int i = 0; i < 16; i++) s->vfpuCtrl[i] = 0x7000u + (uint32_t)i;
         if (g_rh_runs++ == 0) {
             g_hle_depth = 1;                    /* inside a late-import call */
             sr_rt_phase = SR_RT_PHASE_SYSCALL;
@@ -3044,6 +4001,8 @@ static void test_restart_resets_the_saved_call_state(void) {
     g_rh_done = 0;
     g_rh_depth_at_entry = -1;
     g_rh_saved_depth = g_rh_saved_phase = g_rh_saved_tier = -1;
+    memset(g_rh_fcr31, 0xff, sizeof(g_rh_fcr31));
+    memset(g_rh_vfpu_ctrl, 0xff, sizeof(g_rh_vfpu_ctrl));
     g_test_body = restart_hle_depth_body;
     sr_sched_stop_requested = restart_hle_depth_stop;
     sched_run(RH_ROOT, 0u, 0u);
@@ -3056,6 +4015,16 @@ static void test_restart_resets_the_saved_call_state(void) {
                g_rh_saved_tier == SR_EXEC_TIER_NONE,
            "restart: the saved HLE depth, phase and tier are the creation values");
     expect(g_rh_depth_at_entry == 0, "restart: the new body runs inside no HLE call");
+    /* FCR31 0x00000e00: PSP-FPU-001 fpu-boot-fcr31. The VFPU words: #326, 2026-10-24.
+     * MUTANT: drop the FCR31 line of sr_thread_ctrl_init -- both runs read 0. */
+    static const uint32_t ctrl[16] = {0xe4u, 0xe4u, 0u, 0u, 0u, 0u, 0u, 0u,
+                                      0x3f800001u, 0x3f800002u, 0x3f800004u, 0x3f800008u,
+                                      0x3f800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u};
+    for (int run = 0; run < 2; run++) {
+        expect(g_rh_fcr31[run] == 0x00000e00u, "thread entry: FCR31 is the PSP's, on a restart too");
+        expect(memcmp(g_rh_vfpu_ctrl[run], ctrl, sizeof(ctrl)) == 0,
+               "thread entry: the VFPU control registers are the PSP's, on a restart too");
+    }
 }
 
 /* The argument block is copied as scalar loads at argp see it: through the swizzled 0x042 VRAM
@@ -3270,6 +4239,8 @@ static struct {
                             * path). Exercises the banked-wakeup re-check in sleep_cb. */
     int vblank_once;      /* if set, a VBLANK is delivered the first time it runs (a callback
                             * that blocked across an edge before it returned) */
+    int service_once;     /* if set, a scheduler boundary the first time it runs: it delivers the
+                            * edges owed so far */
 } s_test_callbacks[2];
 
 int sr_thread_has_pending_callbacks(uint32_t thread_uid) {
@@ -3316,6 +4287,10 @@ static void capture_dispatch_fn(CpuState *s, uint32_t target) {
         if (s_test_callbacks[s_dispatching_index].vblank_once) {
             s_test_callbacks[s_dispatching_index].vblank_once = 0;
             s_vbl_count++;
+        }
+        if (s_test_callbacks[s_dispatching_index].service_once) {
+            s_test_callbacks[s_dispatching_index].service_once = 0;
+            scheduler_service_pending();
         }
     }
 }
@@ -3910,6 +4885,7 @@ static void test_vblank_runs_every_enabled_subintr(void) {
 static void test_idle_wait_runs_a_wait_that_came_due(void) {
     reset_sched();
     begin_clock_fixture(1, 0u);
+    s_vbl_next_us = 16683u;
     s_vbl_next_ns = 16683333u;                /* the next vblank, 16.7 ms out */
     int waiter = mk(0x234u, TH_WAIT_DELAY, 16);
     s_tcb[waiter].wake = 1000u;
@@ -3924,6 +4900,7 @@ static void test_idle_wait_runs_a_wait_that_came_due(void) {
     /* A suspended thread's due deadline cannot be run, so the idle wait still waits. */
     reset_sched();
     begin_clock_fixture(1, 0u);
+    s_vbl_next_us = 16683u;
     s_vbl_next_ns = 16683333u;
     int held = mk(0x235u, TH_WAIT_DELAY, 16);
     s_tcb[held].wake = 1000u;
@@ -3937,6 +4914,7 @@ static void test_idle_wait_runs_a_wait_that_came_due(void) {
     /* A deadline ahead of the vblank keeps its precise sleep. */
     reset_sched();
     begin_clock_fixture(1, 0u);
+    s_vbl_next_us = 16683u;
     s_vbl_next_ns = 16683333u;
     int sleeper = mk(0x236u, TH_WAIT_DELAY, 16);
     s_tcb[sleeper].wake = 5000u;
@@ -3951,8 +4929,7 @@ static void test_idle_wait_runs_a_wait_that_came_due(void) {
 /* #1296: a virtual clock with nothing to run goes to a deadline that comes before the next
  * VBLANK, as the paced clock sleeps to it. It used to add a whole display period, so a thread
  * that waited 100 us for the UMD drive woke up to 16.7 ms late whenever it was the only one.
- * MUTANT: without the virtual-clock branch in sched_idle_wait, the first check reads 16783 us
- * (the slice and a display period), not 300. A deadline past the next VBLANK keeps the step. */
+ * A later deadline stops first at the VBLANK. */
 static void test_idle_virtual_clock_stops_at_a_deadline_before_the_vblank(void) {
     reset_sched();
     begin_clock_fixture(0, 0u);
@@ -3970,10 +4947,7 @@ static void test_idle_virtual_clock_stops_at_a_deadline_before_the_vblank(void) 
     expect(pick_next() == waiter && s_tcb[waiter].state == TH_READY,
            "idle wait, deterministic clock: the thread whose wait ended runs next");
 
-    /* A deadline the slice itself reaches: the thread runs, with no display-period step. On
-     * turbo the slice is 10 ms.
-     * MUTANT: the due-waiter return in sched_idle_wait stays paced-only -- 16783 us, and a
-     *   vblank, where 100 us pass; on turbo 26683 us where 10 ms pass. */
+    /* No idle slice, even when the running quantum would cover the wait. */
     reset_sched();
     begin_clock_fixture(0, 0u);
     s_det_clock = 1;
@@ -3984,7 +4958,7 @@ static void test_idle_virtual_clock_stops_at_a_deadline_before_the_vblank(void) 
     s_cur = -1;
     sched_idle_wait();
     expect(s_vtime_us == 100u && s_pending_vblanks == 0u && pick_next() == brief,
-           "idle wait, deterministic clock: a wait the slice reaches runs with no display-period step");
+           "idle wait, deterministic clock: a wait due before the VBLANK runs with no display-period step");
     reset_sched();
     begin_clock_fixture(0, 0u);
     s_det_clock = 0;
@@ -3993,16 +4967,10 @@ static void test_idle_virtual_clock_stops_at_a_deadline_before_the_vblank(void) 
     s_tcb[turbo_brief].wake = 5000u;
     s_cur = -1;
     sched_idle_wait();
-    expect(s_vtime_us == 10000u && pick_next() == turbo_brief,
-           "idle wait, turbo clock: a wait the 10 ms slice reaches runs with no display-period step");
+    expect(s_vtime_us == 5000u && pick_next() == turbo_brief,
+           "idle wait, turbo clock: a 5 ms wait costs no 10 ms running slice");
 
-    /* A deadline that is not a thread's to run (a transfer window's end) and that the slice
-     * reached: the idle wait returns with the clock at the slice, for its caller to serve it,
-     * and the thread still waiting is reached exactly on the next pass. The window is ended
-     * here by hand (sched_transfer_reset), standing in for the caller's pick_next, whose
-     * sched_transfer_window_step ends it in a run; the window has no owner thread in this cell.
-     * MUTANT: delete `if (source_due) return;` in sched_idle_wait -- the first pass goes on to
-     *   300 us, and the second to 400. */
+    /* The transfer window ends first. Stand in for pick_next by retiring it. */
     reset_sched();
     begin_clock_fixture(0, 0u);
     s_det_clock = 1;
@@ -4016,14 +4984,14 @@ static void test_idle_virtual_clock_stops_at_a_deadline_before_the_vblank(void) 
     s_xfer_deadline = 50u;
     s_cur = -1;
     sched_idle_wait();
-    expect(s_vtime_us == 100u && s_pending_vblanks == 0u,
+    expect(s_vtime_us == 50u && s_pending_vblanks == 0u,
            "idle wait, deterministic clock: a due source that is not a thread's is left to the caller, with no step");
     sched_transfer_reset();
     sched_idle_wait();
     expect(s_vtime_us == 300u && pick_next() == behind,
            "idle wait, deterministic clock: the thread still waiting is then reached exactly");
 
-    /* A deadline after the next vblank: the clock steps one display period, as before. */
+    /* A deadline after the next vblank: stop at the edge. */
     reset_sched();
     begin_clock_fixture(0, 0u);
     s_det_clock = 1;
@@ -4033,8 +5001,8 @@ static void test_idle_virtual_clock_stops_at_a_deadline_before_the_vblank(void) 
     s_tcb[late].wake = 20000u;
     s_cur = -1;
     sched_idle_wait();
-    expect(s_vtime_us == 100u + 16683u && s_tcb[late].state == TH_WAIT_DELAY,
-           "idle wait, deterministic clock: a deadline past the vblank keeps the display-period step");
+    expect(s_vtime_us == 16683u && s_tcb[late].state == TH_WAIT_DELAY,
+           "idle wait, deterministic clock: a deadline past the vblank stops at its edge");
 
     /* A deadline already behind the clock (its thread is suspended) does not hold it. */
     reset_sched();
@@ -4043,12 +5011,13 @@ static void test_idle_virtual_clock_stops_at_a_deadline_before_the_vblank(void) 
     s_det_slice_us = 100u;
     s_vbl_next_us = 16683u;
     int held = mk(0x239u, TH_WAIT_DELAY, 16);
+    s_vtime_us = 100u;
     s_tcb[held].wake = 50u;
     s_tcb[held].suspended = 1;
     s_cur = -1;
     sched_idle_wait();
-    expect(s_vtime_us == 100u + 16683u,
-           "idle wait, deterministic clock: a deadline already passed leaves the display-period step");
+    expect(s_vtime_us == 16683u,
+           "idle wait, deterministic clock: a past deadline permits the step to the edge");
 
     /* The same suspended thread does not hide a later deadline: that one is reached exactly. */
     reset_sched();
@@ -4057,6 +5026,7 @@ static void test_idle_virtual_clock_stops_at_a_deadline_before_the_vblank(void) 
     s_det_slice_us = 100u;
     s_vbl_next_us = 16683u;
     int stale = mk(0x23du, TH_WAIT_DELAY, 16);
+    s_vtime_us = 100u;
     s_tcb[stale].wake = 50u;
     s_tcb[stale].suspended = 1;
     int next = mk(0x23eu, TH_WAIT_DELAY, 16);
@@ -4084,8 +5054,16 @@ typedef struct {
     SDL_ThreadID thread;
 } HostWorkProbe;
 
+static SDL_TLSID g_worker_tls;
+static SDL_AtomicInt g_workers_ended;
+static void SDLCALL host_worker_ended(void *unused) {
+    (void)unused;
+    SDL_AddAtomicInt(&g_workers_ended, 1);
+}
+
 static void host_work_probe_run(void *ctx) {
     HostWorkProbe *p = (HostWorkProbe *)ctx;
+    (void)SDL_SetTLS(&g_worker_tls, &g_workers_ended, host_worker_ended);
     p->thread = SDL_GetCurrentThreadID();
     SDL_SetAtomicInt(&p->running, 1);
     if (p->gate) SDL_WaitSemaphore(p->gate);
@@ -4108,6 +5086,7 @@ static int host_work_probe_reaches(SDL_AtomicInt *value, int want) {
 
 static void test_host_work_runs_off_the_scheduler_thread(void) {
     reset_sched();
+    const int handlers = g_exit_handlers;
     begin_clock_fixture(0, 0u);
     s_host_ns_fn = NULL;
     expect(!sched_host_work_usable(),
@@ -4157,6 +5136,110 @@ static void test_host_work_runs_off_the_scheduler_thread(void) {
     expect(SDL_GetAtomicInt(&late.dropped) == 1 && SDL_GetAtomicInt(&late.ran) == 1,
            "host work: an item abandoned after its call returned is dropped at once, once");
     SDL_DestroySemaphore(blocked.gate);
+
+    expect(g_exit_handlers == handlers + 1 && g_exit_handler == sched_host_work_stop,
+           "host work: a started worker registers its stop once");
+    sched_host_work_stop();
+    expect(SDL_GetAtomicInt(&g_workers_ended) == 1, "host work: stop joins an idle worker");
+}
+
+/* Hold the first call until stop has closed the queue. A timeout fails the test even if the
+ * worker eventually ends. The TLS destructor records thread exit, after the call returns. */
+static void host_work_wait_for_stop(void *ctx) {
+    HostWorkProbe *p = (HostWorkProbe *)ctx;
+    (void)SDL_SetTLS(&g_worker_tls, &g_workers_ended, host_worker_ended);
+    SDL_SetAtomicInt(&p->running, 1);
+    const uint64_t give_up = SDL_GetTicksNS() + 5000000000ull;
+    while (s_host_work_state >= 0 && SDL_GetTicksNS() < give_up) SDL_Delay(1);
+    if (s_host_work_state < 0) SDL_AddAtomicInt(&p->ran, 1);
+    SDL_SetAtomicInt(&p->running, 0);
+}
+
+/* #6079: losing the join returns before the TLS destructor. Draining the queue runs a
+ * second call. Freeing every queued item leaves the GUI with a dangling handle. */
+static void test_host_work_stop_with_pending_calls(void) {
+    if (SDL_GetAtomicInt(&g_workers_ended) != 1) return;   /* the idle stop above failed */
+    SDL_DestroyCondition(s_host_work_cond);
+    SDL_DestroyMutex(s_host_work_mutex);
+    s_host_work_state = 0;   /* a fresh worker for this case */
+    static HostWorkProbe active, queued, orphan;
+    SrHostWork *first = sched_host_work_submit(host_work_wait_for_stop, host_work_probe_drop, &active);
+    expect(first && host_work_probe_reaches(&active.running, 1), "host work: first call is in progress");
+    SrHostWork *next = sched_host_work_submit(host_work_probe_run, host_work_probe_drop, &queued);
+    SrHostWork *last = sched_host_work_submit(host_work_probe_run, host_work_probe_drop, &orphan);
+    expect(next && last, "host work: two calls queued behind it");
+    sched_host_work_abandon(last);
+    sched_host_work_stop();
+    expect(SDL_GetAtomicInt(&g_workers_ended) == 2, "host work: the worker ended before stop returned");
+    if (SDL_GetAtomicInt(&g_workers_ended) != 2) return;   /* the worker may still use first */
+    expect(SDL_GetAtomicInt(&active.ran) == 1 && sched_host_work_done(first),
+           "host work: the call in progress finished during stop");
+    (void)sched_host_work_finish(first);
+    expect(!SDL_GetAtomicInt(&orphan.ran) && SDL_GetAtomicInt(&orphan.dropped) == 1,
+           "host work: stop dropped abandoned work without running it");
+    expect(!SDL_GetAtomicInt(&queued.ran) && !SDL_GetAtomicInt(&queued.dropped) && !sched_host_work_done(next),
+           "host work: a cancelled item still belongs to its submitter and has no result");
+    sched_host_work_abandon(next);
+    sched_host_work_stop();
+    expect(SDL_GetAtomicInt(&queued.dropped) == 1 && SDL_GetAtomicInt(&g_workers_ended) == 2,
+           "host work: late abandon drops once and another stop does nothing");
+    expect(!sched_host_work_submit(host_work_probe_run, NULL, &queued),
+           "host work: a stopped worker takes no more calls");
+}
+
+static void host_work_stop_from_the_worker(void *ctx) {
+    sched_host_work_stop();
+    host_work_probe_run(ctx);   /* says it is running only once that stop has returned, then waits at the gate */
+}
+
+typedef struct {
+    SDL_AtomicInt entered, returned, early;   /* early: stop returned while the worker still ran */
+    int ended_before;
+} HostWorkStopper;
+
+static int SDLCALL host_work_stopper(void *ctx) {
+    HostWorkStopper *s = (HostWorkStopper *)ctx;
+    SDL_AddAtomicInt(&s->entered, 1);
+    sched_host_work_stop();
+    if (SDL_GetAtomicInt(&g_workers_ended) == s->ended_before) SDL_AddAtomicInt(&s->early, 1);
+    SDL_AddAtomicInt(&s->returned, 1);
+    return 0;
+}
+
+/* #6079: stop called on the worker itself, then by two other threads at once while the worker's
+ * call still waits. The worker cannot join itself, only one caller may join it, and neither may
+ * return before it has ended.
+ * MUTANT: the worker's own stop joins and forgets the handle -- the callers return early.
+ * MUTANT: both callers join the same handle -- one may never return, and the wait below ends. */
+static void test_host_work_stop_from_the_worker_and_two_callers(void) {
+    const int ended = SDL_GetAtomicInt(&g_workers_ended);
+    if (ended != 2) return;   /* an earlier stop failed */
+    SDL_DestroyCondition(s_host_work_cond);
+    SDL_DestroyMutex(s_host_work_mutex);
+    s_host_work_state = 0;   /* a fresh worker for this case */
+    static HostWorkProbe busy;
+    static HostWorkStopper stoppers;
+    stoppers.ended_before = ended;
+    busy.gate = SDL_CreateSemaphore(0);
+    SrHostWork *work = sched_host_work_submit(host_work_stop_from_the_worker, NULL, &busy);
+    expect(busy.gate && work && host_work_probe_reaches(&busy.running, 1),
+           "host work: stop on the worker itself returns");
+    SDL_Thread *callers[2];
+    for (int i = 0; i < 2; ++i) callers[i] = SDL_CreateThread(host_work_stopper, "stopper", &stoppers);
+    expect(callers[0] && callers[1] && host_work_probe_reaches(&stoppers.entered, 2),
+           "host work: two threads call stop");
+    SDL_Delay(50);   /* time for a wrong stop to return while the worker still waits */
+    expect(!SDL_GetAtomicInt(&stoppers.returned), "host work: no caller returns while the worker still runs");
+    SDL_SignalSemaphore(busy.gate);
+    const int both = host_work_probe_reaches(&stoppers.returned, 2);
+    expect(both, "host work: both callers return once the worker has ended");
+    expect(!SDL_GetAtomicInt(&stoppers.early) && SDL_GetAtomicInt(&g_workers_ended) == ended + 1,
+           "host work: the worker ended once, before either caller returned");
+    if (!both) return;   /* a caller may still use the stopped worker */
+    for (int i = 0; i < 2; ++i) SDL_WaitThread(callers[i], NULL);
+    expect(sched_host_work_done(work), "host work: the call that asked for the stop finished");
+    (void)sched_host_work_finish(work);
+    SDL_DestroySemaphore(busy.gate);
 }
 
 static void test_paced_vtime_is_host_anchored(void) {
@@ -4688,7 +5771,7 @@ static void test_liveness_equal_priority_rotation_trace(void) {
     int b = mk(0x368u, TH_READY, 30);
     uint32_t trace[6];
     for (unsigned i = 0; i < 6; i++) {
-        int selected = pick_next();
+        int selected = pick_and_requeue();
         trace[i] = s_tcb[selected].uid;
         s_cur = selected;
     }
@@ -5082,7 +6165,7 @@ static void flight_eq_run(FlightEqTrace *out) {
     }
     SrSchedLivenessSnapshot snap;
     sched_liveness_snapshot(&snap);
-    out->words[w++] = (uint32_t)s_last_pick;
+    out->words[w++] = (uint32_t)s_ready_back;
     out->words[w++] = (uint32_t)s_tick;
     out->words[w++] = (uint32_t)s_vtime_us;
     out->words[w++] = (uint32_t)snap.picks;
@@ -5138,7 +6221,7 @@ static void test_flight_recorder_does_not_perturb_scheduling(void) {
  * that exist with the values the scheduler holds. Both blocks here happen outside any
  * import, so each records a null block_nid, never a stale one.
  *
- * MUTANT: drop sched_note_block(t) from sched_block_on -- the object waiter loses its
+ * MUTANT: drop sched_note_block(t, obj) from sched_block_on -- the object waiter loses its
  *   waited_us (and keeps no block record), and the exact entry below no longer matches. */
 enum {
     FLIGHT_THREADS_OBJ = 0x46000002u,
@@ -5616,6 +6699,164 @@ static void test_display_wait_late_owes_no_edges(void) {
                              "the released call returns, and sceDisplayWaitVblank reports 0 because it blocked");
         }
     }
+}
+
+/* Which VBLANK sceDisplayWaitVblankStartMulti[CB](n) returns at (#5654): the n periods count from
+ * the end of the thread's last VBLANK wait, whichever call that was, and at least one VBLANK is
+ * waited for. The cells are pspautotests tests/display/multiphase.expected, recorded on a PSP.
+ * A guest thread runs them on the paced clock: a wait, work for a time without a service point,
+ * then the call, with VCOUNT read before and after it.
+ *
+ * MUTANT: count n from the call -- the 1.3, 2.3 and 10.3 period cells return late.
+ * MUTANT: no sched_vblank_wait_ended() in sched_wait_vblank's fast return -- the cell after a
+ *   wait inside the VBLANK returns too early.
+ * MUTANT: count the waits in sched_wait_vblank_periods, not VCOUNT -- the caller that resumes late
+ *   waits for one VBLANK more, and the one whose callback delivers an owed VBLANK for one less.
+ * MUTANT: no sched_vblank_wait_ended() in sched_wait_vblank_cb's return without a wait -- the cell
+ *   after such a return returns too early. */
+enum { MW_ENTRY = 0x09320000u, MW_STRONG_ENTRY = 0x09320100u, MW_PERIOD_US = 16683 };
+static const struct {
+    const char *what;
+    uint32_t work_us, n, called, returned;
+} k_multi_wait[] = {
+    { "0.3 periods of work, n=2", 5000u, 2u, 0u, 2u },
+    { "1.3 periods of work, n=1", 21700u, 1u, 1u, 2u },
+    { "1.3 periods of work, n=2", 21700u, 2u, 1u, 2u },
+    { "1.3 periods of work, n=3", 21700u, 3u, 1u, 3u },
+    { "2.3 periods of work, n=2", 38400u, 2u, 2u, 3u },
+    { "2.3 periods of work, n=3", 38400u, 3u, 2u, 3u },
+    { "called just before a VBLANK, n=2", MW_PERIOD_US - 120u, 2u, 0u, 2u },
+    { "called just before a VBLANK, n=3", MW_PERIOD_US - 120u, 3u, 0u, 3u },
+    { "10.3 periods of work, n=3", 10u * MW_PERIOD_US + 5000u, 3u, 10u, 11u },
+};
+static unsigned g_mw_cells;
+static int g_mw_done;
+
+static uint32_t mw_vcount(void) {
+    sched_vtime_refresh();
+    return sr_display_vcount();
+}
+
+static void mw_work(uint32_t us) { g_test_host_ns += (uint64_t)us * 1000u; }
+
+static void mw_cell(const char *what, int cb, uint32_t base, uint32_t n, uint32_t want_called,
+                    uint32_t want_returned) {
+    char buf[200];
+    const uint32_t called = mw_vcount() - base;
+    const int ret = sched_wait_vblank_periods(n, cb);
+    const uint32_t returned = mw_vcount() - base;
+    snprintf(buf, sizeof buf, "multi VBLANK wait%s, %s: called at +%u, returned %d at +%u (PSP: +%u, 0 at +%u)",
+             cb ? " (CB)" : "", what, (unsigned)called, ret, (unsigned)returned, (unsigned)want_called,
+             (unsigned)want_returned);
+    expect(ret == 0 && called == want_called && returned == want_returned, buf);
+    g_mw_cells++;
+}
+
+/* A pending callback of the running thread that delivers the VBLANKs owed when it runs. */
+static void mw_notify_servicing_callback(void) {
+    memset(s_test_callbacks, 0, sizeof(s_test_callbacks));
+    s_test_callbacks[0].entry = 0x8888u;
+    s_test_callbacks[0].owner = sched_current_uid();
+    s_test_callbacks[0].used = 1;
+    s_test_callbacks[0].pending = 1;
+    s_test_callbacks[0].service_once = 1;
+}
+
+static void multi_wait_body(CpuState *s) {
+    (void)s;
+    if (s_tcb[s_cur].entry == MW_STRONG_ENTRY) {
+        /* Wakes with the caller at its first VBLANK, and keeps the CPU past the second. */
+        sched_wait_vblank_start();
+        mw_work(MW_PERIOD_US + 5000u);
+        return;
+    }
+    uint32_t base = mw_vcount();
+    mw_work(5000u);
+    mw_cell("the first wait of a thread, n=3", 0, base, 3u, 0u, 1u);
+    base = mw_vcount();
+    mw_work(21700u);
+    mw_cell("its second wait, n=3", 0, base, 3u, 1u, 3u);
+
+    for (int cb = 0; cb < 2; cb++)
+        for (size_t i = 0; i < sizeof(k_multi_wait) / sizeof(k_multi_wait[0]); i++) {
+            sched_wait_vblank_start();
+            base = mw_vcount();
+            mw_work(k_multi_wait[i].work_us);
+            mw_cell(k_multi_wait[i].what, cb, base, k_multi_wait[i].n, k_multi_wait[i].called,
+                    k_multi_wait[i].returned);
+        }
+
+    /* sceDisplayWaitVblank sets the starting point too: when it waits, and when it returns 1 at
+     * once inside the VBLANK, here two periods after the last wait that blocked. */
+    sched_wait_vblank_start();
+    mw_work(2000u);
+    expect(sched_wait_vblank() == 0, "multi VBLANK wait: sceDisplayWaitVblank outside the VBLANK waits");
+    base = mw_vcount();
+    mw_work(21700u);
+    mw_cell("after a sceDisplayWaitVblank that waited, n=3", 0, base, 3u, 1u, 3u);
+    sched_wait_vblank_start();
+    base = mw_vcount();
+    mw_work(2u * MW_PERIOD_US + 200u);
+    expect(mw_vcount() - base == 2u && sched_wait_vblank() == 1,
+           "multi VBLANK wait: sceDisplayWaitVblank inside the VBLANK returns 1 at once");
+    mw_work(21500u);
+    mw_cell("after a sceDisplayWaitVblank inside the VBLANK, n=3", 0, base, 3u, 3u, 5u);
+
+    /* Not PSP cells: a callback runs before the CB wait blocks and delivers the VBLANK that came
+     * due during the work. VCOUNT had counted it before the call, so it is not one of the periods
+     * still to wait for. */
+    static const struct { uint32_t n, returned; } k_owed[] = { { 1u, 2u }, { 2u, 2u }, { 3u, 3u } };
+    for (size_t i = 0; i < sizeof(k_owed) / sizeof(k_owed[0]); i++) {
+        char what[64];
+        sched_wait_vblank_start();
+        base = mw_vcount();
+        mw_work(21700u);
+        mw_notify_servicing_callback();
+        snprintf(what, sizeof what, "a callback delivers the owed VBLANK, n=%u", (unsigned)k_owed[i].n);
+        mw_cell(what, 1, base, k_owed[i].n, 1u, k_owed[i].returned);
+        expect(s_test_callbacks[0].executed == 1, "multi VBLANK wait (CB): the callback ran once");
+    }
+
+    /* A single CB wait that such a callback ends without blocking sets the starting point too. */
+    sched_wait_vblank_start();
+    base = mw_vcount();
+    mw_work(2u * MW_PERIOD_US + 5000u);
+    expect(mw_vcount() - base == 2u, "multi VBLANK wait: two VBLANKs are owed");
+    mw_notify_servicing_callback();
+    expect(sched_wait_vblank_cb(1) == 0 && mw_vcount() - base == 2u,
+           "multi VBLANK wait: a callback ends the single CB wait without blocking");
+    memset(s_test_callbacks, 0, sizeof(s_test_callbacks));
+    mw_cell("after a CB wait a callback ended, n=2", 0, base, 2u, 2u, 4u);
+
+    /* Not a PSP cell: a stronger thread keeps the caller off the CPU past its last VBLANK. The
+     * wait is over then, and the caller does not wait for one VBLANK more. */
+    sched_wait_vblank_start();
+    base = mw_vcount();
+    uint32_t strong = sched_create_thread(MW_STRONG_ENTRY, 16, 0);
+    expect(sched_start_thread(strong, 0u, 0u) == 0u, "multi VBLANK wait: the stronger thread is started");
+    sched_yield_current_behind_peers();   /* it runs first and parks in its own wait */
+    mw_cell("resumed 0.3 periods after its last VBLANK, n=2", 0, base, 2u, 0u, 2u);
+    g_mw_done = 1;
+}
+
+static int multi_wait_stop(void) { return g_mw_done; }
+
+static void test_multi_vblank_wait_counts_from_the_last_wait(void) {
+    reset_sched();
+    begin_clock_fixture(1, 0u);
+    g_mw_cells = 0u;
+    g_mw_done = 0;
+    g_test_body = multi_wait_body;
+    sr_sched_stop_requested = multi_wait_stop;
+    sched_run(MW_ENTRY, 0u, 0u);
+    sr_sched_stop_requested = NULL;
+    s_host_ns_fn = NULL;
+    expect(g_mw_cells == 2u * sizeof(k_multi_wait) / sizeof(k_multi_wait[0]) + 9u,
+           "multi VBLANK wait: every cell ran");
+    reset_sched();
+    s_cur = -1;
+    expect(sched_wait_vblank_periods(2u, 0) < 0 && sched_wait_vblank_periods(2u, 1) < 0,
+           "multi VBLANK wait: no current thread, no completed wait");
 }
 
 /* Live display observations latch elapsed edges without delivering their handlers.
@@ -6133,6 +7374,74 @@ static void test_alarm_waits_for_enabled_interrupts_and_follows_vblank(void) {
     expect(g_alarm_seen_vblanks == 1u, "the VBLANK episode ran before the alarm handler");
 }
 
+/* PSP-HLE-INTR-002 (mask-vbl-alarm, mask-alarm-vbl): a VBLANK and an alarm that both came due inside
+ * a CpuSuspendIntr window run at the resume, the alarm first, whichever was due first. An episode
+ * owed from before the window stays in front of both. */
+static void test_alarms_of_a_masked_window_run_before_its_vblank(void) {
+    static const uint32_t due[2] = {4000u, 18000u};    /* the period ends in between */
+    for (unsigned i = 0; i < 2u; i++) {
+        alarm_fixture();
+        begin_clock_fixture(1, 0u);
+        g_test_body = alarm_body;
+        s_cur = mk(0x247u + i, TH_RUNNING, 20);
+        g_test_vblank_handler = 0x00001234u;
+        set_host_us(100u);
+        vtime_refresh();
+        scheduler_service_pending();                   /* the fixture's period due at 0 */
+        g_test_handler_calls = 0u;
+        s_vbl_next_us = 16683u;
+        const uint32_t token = sched_suspend_interrupts();
+        sched_alarm_set(due[i], ALARM_HANDLER, 0x60u + i);
+        sched_alarm_set(2000u, ALARM_HANDLER, 0x70u);
+        set_host_us(20000u);
+        vtime_refresh();
+        expect(s_vblank_masked_pending && g_alarm_calls == 0u && g_test_handler_calls == 0u,
+               "the window holds back a VBLANK and two alarms");
+        sched_resume_interrupts(token);
+        expect(g_alarm_calls == 2u && g_test_handler_calls == 1u, "the resume delivers all three");
+        expect(g_alarm_order[0] == 0x70u && g_alarm_order[1] == 0x60u + i,
+               "the window's alarms run by deadline");
+        expect(g_alarm_seen_vblanks == 0u, "both alarms ran before the window's VBLANK");
+    }
+
+    /* Two periods owed from before the mask: they are older than the window's alarm. */
+    alarm_fixture();
+    begin_clock_fixture(1, 0u);
+    g_test_body = alarm_body;
+    s_cur = mk(0x249u, TH_RUNNING, 20);
+    g_test_vblank_handler = 0x00001234u;
+    set_host_us(25000u);
+    vtime_refresh();
+    const uint32_t token = sched_suspend_interrupts();
+    sched_alarm_set(1000u, ALARM_HANDLER, 0x80u);
+    set_host_us(45000u);
+    vtime_refresh();
+    sched_resume_interrupts(token);
+    expect(g_alarm_calls == 1u && g_test_handler_calls == 3u && g_alarm_seen_vblanks == 3u,
+           "a VBLANK owed from before the window keeps the backlog ahead of its alarm");
+
+    /* An alarm that falls behind gets one call before the VBLANK and its other calls after it. */
+    alarm_fixture();
+    begin_clock_fixture(1, 0u);
+    g_test_body = alarm_body;
+    s_cur = mk(0x24au, TH_RUNNING, 20);
+    g_test_vblank_handler = 0x00001234u;
+    set_host_us(100u);
+    vtime_refresh();
+    scheduler_service_pending();
+    g_test_handler_calls = 0u;
+    s_vbl_next_us = 16683u;
+    const uint32_t again = sched_suspend_interrupts();
+    g_alarm_ret = 6000u;
+    sched_alarm_set(6000u, ALARM_HANDLER, 0x90u);
+    set_host_us(20000u);
+    vtime_refresh();
+    sched_resume_interrupts(again);
+    expect(g_alarm_calls == 3u && g_test_handler_calls == 1u && g_alarm_seen_vblanks == 1u,
+           "a rescheduling alarm cannot hold the window's VBLANK back");
+    s_host_ns_fn = NULL;
+}
+
 static void test_alarm_is_a_wake_source_for_the_idle_scheduler(void) {
     alarm_fixture();
     uint32_t uid = sched_alarm_set(5000u, ALARM_HANDLER, 1u);
@@ -6276,6 +7585,212 @@ static void test_ge_timing_completion_is_an_idle_wake_source(void) {
            "GE timing: with no hooks registered the scheduler is unchanged");
 }
 
+/* The alarm table holds thousands (PSP-ALARM-001, #5681), so a window can owe far more than a few: each
+ * of 300 runs once, by deadline, before the VBLANK. */
+enum { WIN_MANY_ALARMS = 300 };
+static unsigned g_many_calls, g_many_wrong;
+static void many_alarms_body(CpuState *s) {
+    if (s->r[4] != WIN_MANY_ALARMS - 1u - g_many_calls || g_test_handler_calls) g_many_wrong++;
+    g_many_calls++;
+    s->r[2] = 0u;
+}
+static void test_a_masked_window_runs_hundreds_of_alarms(void) {
+    alarm_fixture();
+    begin_clock_fixture(1, 0u);
+    g_test_body = many_alarms_body;
+    g_many_calls = g_many_wrong = 0u;
+    s_cur = mk(0x24cu, TH_RUNNING, 20);
+    g_test_vblank_handler = 0x00001234u;
+    set_host_us(100u);
+    vtime_refresh();
+    scheduler_service_pending();
+    g_test_handler_calls = 0u;
+    s_vbl_next_us = 16683u;
+    const uint32_t token = sched_suspend_interrupts();
+    unsigned set = 0;
+    for (uint32_t i = 0; i < WIN_MANY_ALARMS; i++)       /* the last one set is due first */
+        set += (int32_t)sched_alarm_set(15000u - 10u * i, ALARM_HANDLER, i) > 0;
+    set_host_us(20000u);
+    vtime_refresh();
+    sched_resume_interrupts(token);
+    expect(set == WIN_MANY_ALARMS && g_many_calls == WIN_MANY_ALARMS && g_many_wrong == 0u &&
+               g_test_handler_calls == 1u,
+           "300 alarms due in one window run once each, by deadline, before its VBLANK");
+    s_host_ns_fn = NULL;
+}
+
+/* The resume of a window that owes a VBLANK, with several timers due (#325). The log has one letter per
+ * handler call: an alarm's common word, a VTimer's id, 'G' a GE completion, 'V' a VBLANK. */
+enum { WIN_VTIMERS = 2 };
+typedef struct {
+    uint32_t uid, period;     /* the uid is the log letter; a zero period ends the timer */
+    uint64_t deadline;
+} WinVtimer;
+static WinVtimer g_win_vt[WIN_VTIMERS];
+static char g_win_log[32];
+static unsigned g_win_len, g_win_vblanks, g_win_depth, g_win_nested;
+static char g_win_repeats;                 /* the alarm that returns 2000 us; every other one ends */
+static char g_win_masks;                   /* the handler that returns with interrupts suspended */
+static uint32_t g_win_cancels;             /* the alarm the first handler cancels */
+
+static void win_put(char c) {
+    if (g_win_len + 1u < sizeof g_win_log) g_win_log[g_win_len++] = c;
+}
+static void win_put_vblanks(void) {
+    for (; g_win_vblanks < g_test_handler_calls; g_win_vblanks++) win_put('V');
+}
+/* What every timer handler does. It brackets itself with a suspend and a resume, as guest handlers
+ * may: that resume must not start another source inside the handler. */
+static void win_handler(char c) {
+    if (g_win_depth++) g_win_nested++;
+    win_put_vblanks();
+    win_put(c);
+    sched_resume_interrupts(sched_suspend_interrupts());
+    if (g_win_cancels) (void)sched_alarm_cancel(g_win_cancels);
+    g_win_cancels = 0u;
+    if (g_win_masks == c) (void)sched_suspend_interrupts();
+    g_win_depth--;
+}
+static void win_alarm_body(CpuState *s) {
+    const char c = (char)s->r[4];
+    win_handler(c);
+    s->r[2] = g_win_repeats == c ? 2000u : 0u;
+}
+static uint64_t win_vt_next(void) {
+    uint64_t next = SCHED_WAIT_FOREVER;
+    for (unsigned i = 0; i < WIN_VTIMERS; i++)
+        if (g_win_vt[i].uid && g_win_vt[i].deadline < next) next = g_win_vt[i].deadline;
+    return next;
+}
+static unsigned win_vt_list(SrSchedVtimerDue *out, unsigned max) {
+    unsigned n = 0;
+    for (unsigned i = 0; i < WIN_VTIMERS && n < max; i++)
+        if (g_win_vt[i].uid && g_win_vt[i].deadline <= s_vtime_us)
+            out[n++] = (SrSchedVtimerDue){ .deadline = g_win_vt[i].deadline, .uid = g_win_vt[i].uid };
+    return n;
+}
+static void win_vt_service(uint32_t only) {
+    WinVtimer *t = NULL;
+    for (unsigned i = 0; i < WIN_VTIMERS; i++) {
+        WinVtimer *c = &g_win_vt[i];
+        if (!c->uid || c->deadline > s_vtime_us || (only && c->uid != only)) continue;
+        if (!t || c->deadline < t->deadline) t = c;
+    }
+    if (!t) return;
+    const uint64_t scheduled = t->deadline;
+    t->deadline = SCHED_WAIT_FOREVER;
+    win_handler((char)t->uid);
+    if (t->period) t->deadline = scheduled + t->period;
+    else t->uid = 0u;
+}
+static void win_ge_service(void) {
+    win_put_vblanks();
+    win_put('G');
+    g_ge_fake_deadline = SCHED_WAIT_FOREVER;
+}
+
+/* Interrupts suspended at 100 us, a VBLANK due at 16683 us. */
+static uint32_t win_open(void) {
+    alarm_fixture();
+    begin_clock_fixture(1, 0u);
+    g_test_body = win_alarm_body;
+    s_cur = mk(0x24bu, TH_RUNNING, 20);
+    g_test_vblank_handler = 0x00001234u;
+    set_host_us(100u);
+    vtime_refresh();
+    scheduler_service_pending();                   /* the fixture's period due at 0 */
+    g_test_handler_calls = 0u;
+    s_vbl_next_us = 16683u;
+    memset(g_win_vt, 0, sizeof g_win_vt);
+    memset(g_win_log, 0, sizeof g_win_log);
+    g_win_len = g_win_vblanks = g_win_depth = g_win_nested = 0u;
+    g_win_repeats = g_win_masks = 0;
+    g_win_cancels = 0u;
+    g_ge_fake_deadline = SCHED_WAIT_FOREVER;
+    sched_set_vtimer_hooks(win_vt_next, win_vt_list, win_vt_service);
+    sched_set_ge_timing_hooks(ge_fake_next_deadline, win_ge_service);
+    return sched_suspend_interrupts();
+}
+static void win_vtimer(unsigned slot, char id, uint64_t deadline, uint32_t period) {
+    g_win_vt[slot] = (WinVtimer){ .uid = (uint32_t)id, .period = period, .deadline = deadline };
+}
+/* Resume at 20000 us and compare the calls. */
+static void win_close(uint32_t token, const char *calls, const char *what) {
+    set_host_us(20000u);
+    vtime_refresh();
+    expect(s_vblank_masked_pending && g_win_len == 0u, "the window holds every source back");
+    sched_resume_interrupts(token);
+    win_put_vblanks();
+    if (strcmp(g_win_log, calls) != 0)
+        fprintf(stderr, "window calls: got %s, want %s\n", g_win_log, calls);
+    expect(strcmp(g_win_log, calls) == 0, what);
+    expect(g_win_nested == 0u, "no handler of the window runs inside another");
+}
+
+/* MUTANT: count one VTimer, or bound the calls by a number instead of by UID -- the first three cases
+ *   fail; swap the alarm and the VTimer, or their tie -- the order cases fail; leave
+ *   s_servicing_interrupts clear in the window service -- handlers nest; drop its
+ *   s_interrupts_enabled test -- the masking case fails. */
+static void test_each_due_timer_of_a_masked_window_runs_once_before_its_vblank(void) {
+    uint32_t token = win_open();
+    win_vtimer(0, 'x', 4000u, 0u);
+    win_vtimer(1, 'y', 8000u, 0u);
+    win_close(token, "xyV", "two VTimers of one window both run before its VBLANK");
+
+    token = win_open();
+    g_win_repeats = 'a';
+    sched_alarm_set(3900u, ALARM_HANDLER, 'a');    /* due at 4000, then every 2000 */
+    sched_alarm_set(17900u, ALARM_HANDLER, 'b');
+    win_close(token, "abVaaaaaaaa", "a rescheduling alarm does not take a later alarm's turn");
+
+    token = win_open();
+    win_vtimer(0, 'x', 4000u, 8000u);              /* 4000, 12000, 20000 */
+    win_vtimer(1, 'y', 18000u, 0u);
+    win_close(token, "xyVxx", "nor does a rescheduling VTimer take a later VTimer's turn");
+
+    /* mask-vtimer-alarm and mask-alarm-vtimer: by due time, either way round. */
+    token = win_open();
+    win_vtimer(0, 'x', 4000u, 0u);
+    sched_alarm_set(7900u, ALARM_HANDLER, 'a');
+    win_close(token, "xaV", "an earlier VTimer runs before the alarm");
+    token = win_open();
+    win_vtimer(0, 'x', 8000u, 0u);
+    sched_alarm_set(3900u, ALARM_HANDLER, 'a');
+    win_close(token, "axV", "an earlier alarm runs before the VTimer");
+    token = win_open();
+    win_vtimer(0, 'x', 4000u, 0u);
+    sched_alarm_set(3900u, ALARM_HANDLER, 'a');
+    sched_alarm_set(3900u, ALARM_HANDLER, 'b');
+    win_close(token, "abxV", "equal due times keep the service loop's order");
+
+    token = win_open();
+    sched_alarm_set(3900u, ALARM_HANDLER, 'a');
+    g_win_cancels = sched_alarm_set(7900u, ALARM_HANDLER, 'b');
+    sched_alarm_set(8900u, ALARM_HANDLER, 'c');
+    win_close(token, "acV", "an alarm that an earlier handler cancelled is not called");
+
+    /* A handler that returns with interrupts suspended ends the delivery; the rest stays owed. */
+    token = win_open();
+    g_win_masks = 'a';
+    sched_alarm_set(3900u, ALARM_HANDLER, 'a');
+    sched_alarm_set(7900u, ALARM_HANDLER, 'b');
+    win_close(token, "a", "nothing runs after a handler that leaves interrupts suspended");
+    sched_resume_interrupts(1u);
+    win_put_vblanks();
+    expect(g_win_len == 3u && strchr(g_win_log, 'b') && strchr(g_win_log, 'V'),
+           "the next resume delivers the other alarm and the VBLANK");
+
+    /* The runtime's choice, unmeasured on a PSP: a GE completion runs after the window's VBLANK. */
+    token = win_open();
+    g_ge_fake_deadline = 2000u;
+    sched_alarm_set(3900u, ALARM_HANDLER, 'a');
+    win_close(token, "aVG", "a GE completion due in the window follows its VBLANK");
+
+    sched_set_vtimer_hooks(NULL, NULL, NULL);
+    sched_set_ge_timing_hooks(NULL, NULL);
+    s_host_ns_fn = NULL;
+}
+
 /* Turbo idle jump to a VTimer deadline: the jump reaches it and the handler, which releases the
  * only waiter, runs from the service step; the run does not end as a deadlock. The deadline lies
  * beyond the next VBLANK, so the idle wait steps a display period first and the jump in sched_run
@@ -6287,7 +7802,13 @@ static uint64_t g_vtj_deadline = SCHED_WAIT_FOREVER;
 static unsigned g_vtj_calls;
 static int g_vtj_resumed;
 static uint64_t vtj_next_deadline(void) { return g_vtj_deadline; }
-static void vtj_service_one(void) {
+static unsigned vtj_list_due(SrSchedVtimerDue *out, unsigned max) {
+    if (!max || g_vtj_deadline > s_vtime_us) return 0u;
+    out[0] = (SrSchedVtimerDue){ .deadline = g_vtj_deadline, .uid = 1u };
+    return 1u;
+}
+static void vtj_service_one(uint32_t uid) {
+    (void)uid;
     g_vtj_calls++;
     g_vtj_deadline = SCHED_WAIT_FOREVER;
     sched_wake(VTJ_OBJ);
@@ -6305,13 +7826,86 @@ static void test_turbo_jump_services_a_vtimer_deadline(void) {
     g_vtj_deadline = SCHED_WAIT_FOREVER;
     g_vtj_calls = 0;
     g_vtj_resumed = 0;
-    sched_set_vtimer_hooks(vtj_next_deadline, vtj_service_one);
+    sched_set_vtimer_hooks(vtj_next_deadline, vtj_list_due, vtj_service_one);
     g_test_body = vtimer_jump_body;
     sched_run(VTJ_ENTRY, 0u, 0u);
-    sched_set_vtimer_hooks(NULL, NULL);
+    sched_set_vtimer_hooks(NULL, NULL, NULL);
     s_host_ns_fn = NULL;
     expect(g_vtj_calls == 1u, "turbo jump: the VTimer handler runs at its deadline");
     expect(g_vtj_resumed, "turbo jump: the waiter it released resumes instead of a deadlock stop");
+}
+
+/* The virtual clock's idle jump can land on a timer whose handler readies nobody (#4083): a VTimer
+ * that ticks every 3 ms while one thread is in a 19,005 us delay, one waits for that thread's end,
+ * one sleeps with callbacks and one waits for a VBLANK with callbacks. The delay and the VBLANK are
+ * still ahead, so the scheduler goes round again and both waits end at their own time.
+ * MUTANT: end the run when the pick after the jump finds nobody -- the second tick ends it, with
+ * the delay unfinished and no VBLANK seen by its waiter. */
+enum { TJ_ROOT = 0x09380000u, TJ_DELAY = 0x09380100u, TJ_SLEEP = 0x09380200u,
+       TJ_VBLANK = 0x09380300u, TJ_TICK_US = 3000u, TJ_DELAY_US = 19005u };
+static uint32_t g_tj_delay_uid;
+static uint64_t g_tj_from, g_tj_delay_end;
+static unsigned g_tj_vblanks;
+static int g_tj_joined;
+static void tj_tick(uint32_t uid) {
+    (void)uid;
+    g_vtj_calls++;
+    g_vtj_deadline += TJ_TICK_US;
+}
+static void time_jump_body(CpuState *s) {
+    (void)s;
+    switch (s_tcb[s_cur].entry) {
+    case TJ_DELAY:
+        g_tj_from = s_vtime_us;
+        sched_delay_current(TJ_DELAY_US);
+        g_tj_delay_end = s_vtime_us;
+        return;
+    case TJ_SLEEP:
+        (void)sched_thread_sleep_cb();
+        return;
+    case TJ_VBLANK:
+        while (!g_tj_joined && sched_wait_vblank_cb(1) == 0) g_tj_vblanks++;
+        return;
+    default:
+        break;
+    }
+    static const uint32_t entries[] = { TJ_DELAY, TJ_SLEEP, TJ_VBLANK };
+    for (int i = 0; i < 3; i++) {
+        const uint32_t uid = sched_create_thread(entries[i], 30, 0);
+        if (i == 0) g_tj_delay_uid = uid;
+        sched_start_thread(uid, 0, 0);
+    }
+    g_vtj_deadline = s_vtime_us + TJ_TICK_US;
+    sched_block_on(g_tj_delay_uid);
+    g_tj_joined = 1;
+}
+static int time_jump_stop(void) { return g_tj_joined; }
+
+static void test_time_jump_to_a_tick_that_wakes_nobody_goes_on(void) {
+    const int saved_det = s_det_clock;
+    for (int det = 0; det <= 1; det++) {
+        reset_sched();
+        begin_clock_fixture(0, 0u);
+        s_det_clock = det;
+        g_vtj_calls = g_tj_vblanks = 0;
+        g_tj_joined = 0;
+        g_tj_delay_end = 0;
+        g_vtj_deadline = SCHED_WAIT_FOREVER;
+        sched_set_vtimer_hooks(vtj_next_deadline, vtj_list_due, tj_tick);
+        g_test_body = time_jump_body;
+        sr_sched_stop_requested = time_jump_stop;
+        const int rc = sched_run(TJ_ROOT, 0u, 0u);
+        sr_sched_stop_requested = NULL;
+        sched_set_vtimer_hooks(NULL, NULL, NULL);
+        s_host_ns_fn = NULL;
+        expect(rc == 0 && g_tj_joined && g_tj_delay_end >= g_tj_from + TJ_DELAY_US,
+               det ? "deterministic jump: a tick that wakes nobody does not end the run before a delay"
+                   : "turbo jump: a tick that wakes nobody does not end the run before a delay");
+        expect(g_vtj_calls >= 5u && g_tj_vblanks >= 1u,
+               det ? "deterministic jump: the ticks go on and the VBLANK reaches its waiter"
+                   : "turbo jump: the ticks go on and the VBLANK reaches its waiter");
+    }
+    s_det_clock = saved_det;
 }
 
 /* sr_yield's turbo jump for a lone runner stops at a GE completion as it does at an alarm, a
@@ -7077,6 +8671,43 @@ static void test_pause_s7_forces_lone_busy_thread_switch(void) {
     s_tcb[spinner].coro = NULL;
 }
 
+/* #5661: an open pause calls sr_sched_pause_keep_alive on every turn, with the menu open and with the
+ * app in the background, and a game that runs never does. */
+static unsigned g_keep_alive_calls, g_keep_alive_away_turns;
+static void keep_alive_count(void) {
+    g_keep_alive_calls++;
+    expect(sched_pause_active() && s_vtime_us == 1000u, "S21 the keep-alive runs only while the guest stands still");
+}
+static int keep_alive_backgrounded(void) { return g_keep_alive_away_turns != 0u; }
+static void keep_alive_drain(void) {
+    if (g_keep_alive_away_turns) g_keep_alive_away_turns--;
+}
+
+static void test_pause_s21_keep_alive_on_every_turn(void) {
+    pause_test_reset(1, 1000u);
+    SrPauseHost host = s_pause_test_host;
+    host.backgrounded = keep_alive_backgrounded;
+    host.drain = keep_alive_drain;
+    sr_sched_pause_host = &host;
+    s_clock_epoch_ns = 0u;
+    s_vbl_next_ns = 0u;
+    s_vbl_next_us = UINT64_MAX;
+    s_vtime_us = 1000u;
+    g_keep_alive_calls = 0u;
+    g_keep_alive_away_turns = 0u;
+    g_pause_test_resume_after = 5u;
+    sr_sched_pause_keep_alive = keep_alive_count;
+    expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_ACCEPTED && g_keep_alive_calls == 0u,
+           "S21 a pause that has not begun calls nothing");
+    expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME && g_keep_alive_calls == 5u,
+           "S21 five turns of the pause menu, five calls");
+    g_keep_alive_away_turns = 3u;
+    expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME && g_keep_alive_calls == 8u,
+           "S21 three turns in the background, three more");
+    sr_sched_pause_keep_alive = NULL;
+    sr_sched_pause_host = &s_pause_test_host;
+}
+
 static int g_pause_defer_kind;
 static int g_pause_defer_seen;
 static void pause_defer_body(CpuState *s) {
@@ -7203,6 +8834,14 @@ static void test_pause_s11_refusal_verdicts(void) {
     }
     expect(sched_pause_request(SR_PAUSE_SRC_USER) == SR_PAUSE_REFUSED_NO_PRESENTER,
            "S11 a user request without a presenter is refused");
+    /* The player in another window (#5865) is refused as the player's own request is. */
+    pause_test_set_env(automation[0], "1");
+    expect(sched_pause_request(SR_PAUSE_SRC_FOCUS_LOST) == SR_PAUSE_REFUSED_AUTOMATION,
+           "S11 an automated run refuses the pause for another window");
+    pause_test_set_env(automation[0], NULL);
+    expect(sched_pause_request(SR_PAUSE_SRC_FOCUS_LOST) == SR_PAUSE_REFUSED_NO_PRESENTER &&
+           strcmp(sched_pause_source_name(SR_PAUSE_SRC_FOCUS_LOST), "focus_lost") == 0,
+           "S11 the pause for another window needs a presenter and is named focus_lost");
     expect(strcmp(sched_pause_source_name(SR_PAUSE_SRC_BACKGROUND), "background") == 0,
            "S11 background pause source is named background");
     expect(sched_pause_request(SR_PAUSE_SRC_BACKGROUND) == SR_PAUSE_REFUSED_NO_PRESENTER,
@@ -7228,6 +8867,178 @@ static void test_pause_s11_refusal_verdicts(void) {
            "S11 refusal paths do not change guest time, host time or audio state");
     for (size_t i = 0; i < AUTOMATION_COUNT; i++)
         pause_test_set_env(automation[i], had[i] ? keep[i] : NULL);
+}
+
+/* S11b (#5853): in a room (game_goes_on) a person's request and a lost controller open the menu and
+ * stop nothing: no clock anchor moves, guest time goes on, the sound is never held. Outside a room the
+ * same request pauses as ever. The background and a script still pause in a room.
+ *
+ * MUTANT: drop the sched_pause_game_goes_on check in sched_pause_latch_request -- the request
+ *   latches a pause and guest time stands.
+ * MUTANT: drop the one at the top of sched_pause_run -- a request from before the room still pauses. */
+static int g_room_test_in_room, g_room_test_menu_fails, g_room_test_away;
+static unsigned g_room_test_opens, g_room_test_menu_frames;
+static SrPauseSource g_room_test_source;
+
+static int room_test_goes_on(void) { return g_room_test_in_room; }
+static int room_test_menu_open(SrPauseSource source) {
+    g_room_test_opens++;
+    g_room_test_source = source;
+    return !g_room_test_menu_fails;
+}
+static void room_test_menu_frame(void) { g_room_test_menu_frames++; }
+static int room_test_away(void) { return g_room_test_away; }
+static void room_test_drain(void) {
+    if (g_room_test_away) g_test_host_ns += 5000000u;
+    g_room_test_away = 0;
+}
+
+static void test_pause_s11b_menu_over_a_running_game(void) {
+    static const SrPauseSource sources[] = { SR_PAUSE_SRC_USER, SR_PAUSE_SRC_PAD_LOST };
+    SrPauseHost host = s_pause_test_host;
+    host.game_goes_on = room_test_goes_on;
+    host.menu_open = room_test_menu_open;
+    host.menu_frame = room_test_menu_frame;
+    host.backgrounded = room_test_away;
+    host.drain = room_test_drain;
+    g_room_test_menu_fails = g_room_test_away = 0;
+    for (size_t i = 0; i < 2u; i++) {
+        for (int in_room = 0; in_room < 2; in_room++) {
+            pause_test_reset(1, 2000u);
+            s_clock_epoch_ns = 1000000u;
+            s_vbl_next_ns = 18000000u;
+            s_vbl_next_us = UINT64_MAX;
+            sr_sched_pause_host = &host;
+            g_test_gui_on = 1;   /* a window: the reset closed it */
+            g_room_test_in_room = in_room;
+            g_room_test_opens = 0;
+            g_pause_test_frame_advance_ns = 7000000u;
+            const uint64_t before = host_us();
+            const uint64_t epoch = s_clock_epoch_ns;
+            const SrPauseVerdict verdict = sched_pause_request(sources[i]);
+            if (in_room) {
+                expect(verdict == SR_PAUSE_MENU_OVER_GAME && g_room_test_opens == 1u &&
+                           g_room_test_source == sources[i],
+                       "S11b in a room the request opens the menu over the game");
+                expect(!sched_pause_pending() && !sched_pause_active() &&
+                           atomic_load_explicit(&sr_timeslice, memory_order_relaxed) == TIMESLICE,
+                       "S11b no pause is pending and the thread keeps its slice");
+                g_test_host_ns += 7000000u;
+                expect(host_us() == before + 7000u && s_clock_epoch_ns == epoch,
+                       "S11b guest time goes on behind the menu");
+                expect(g_pause_test_audio_enters == 0 && g_hold_test_audio_stopped == 0 &&
+                           g_pause_test_enters == 0 && s_pause_count == 0u,
+                       "S11b the sound is never held and no pause is counted");
+            } else {
+                expect(verdict == SR_PAUSE_ACCEPTED && sched_pause_pending() && g_room_test_opens == 0,
+                       "S11b outside a room the request latches a pause");
+                expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME && g_pause_test_frame_calls == 1u,
+                       "S11b the pause runs its own loop");
+                expect(host_us() == before && s_clock_epoch_ns == epoch + 7000000u,
+                       "S11b guest time stands still behind that menu");
+                expect(g_pause_test_audio_enters == 1u && g_pause_test_enters == 1u, "S11b the pause holds the sound");
+            }
+        }
+    }
+    /* Asked for alone, in a room by the time the pause would open: the menu opens over the game. */
+    pause_test_reset(1, 2000u);
+    s_vbl_next_us = UINT64_MAX;
+    sr_sched_pause_host = &host;
+    g_test_gui_on = 1;
+    g_room_test_in_room = 0;
+    g_room_test_opens = 0;
+    expect(sched_pause_request(SR_PAUSE_SRC_USER) == SR_PAUSE_ACCEPTED, "S11b asked for before the room");
+    g_room_test_in_room = 1;
+    expect(sched_pause_run() == SR_PAUSE_EXIT_NONE && g_room_test_opens == 1u && !sched_pause_pending() &&
+               g_pause_test_enters == 0 && g_pause_test_audio_enters == 0,
+           "S11b a room joined before the pause opened leaves the game running");
+    /* The app in the background holds the game in a room too, and a script's pause is the script's. */
+    g_room_test_away = 1;
+    expect(sched_pause_pending() && sched_pause_run() == SR_PAUSE_EXIT_RESUME && s_pause_count == 1u &&
+               g_pause_test_audio_enters == 1u && g_pause_test_enters == 0,
+           "S11b the background holds a game in a room");
+    expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_ACCEPTED && g_room_test_opens == 1u,
+           "S11b a scripted pause is a pause in a room");
+    (void)sched_pause_run();
+    /* A menu that cannot be shown refuses the request; it never falls back to stopping the game. */
+    g_room_test_menu_fails = 1;
+    expect(sched_pause_request(SR_PAUSE_SRC_USER) == SR_PAUSE_REFUSED_NO_PRESENTER && !sched_pause_pending(),
+           "S11b a menu that cannot open is refused, not a pause");
+    /* The keyboard and a game's dialog refuse in a room as they do outside. */
+    g_pause_test_busy_reason = SR_PAUSE_REFUSED_KEYBOARD;
+    expect(sched_pause_request(SR_PAUSE_SRC_USER) == SR_PAUSE_REFUSED_KEYBOARD && g_room_test_opens == 2u,
+           "S11b the open keyboard refuses the menu");
+    g_pause_test_busy_reason = 0;
+    /* The menu's frames follow the window's pumps, and stop while the app is away. */
+    g_room_test_menu_frames = 0;
+    s_host_pump_valid = 0;
+    sched_pump_host_window();
+    sched_pump_host_window();
+    expect(g_room_test_menu_frames == 1u, "S11b one menu frame per pump period");
+    g_test_host_ns += SCHED_HOST_PUMP_PERIOD_NS;
+    g_room_test_away = 1;
+    sched_pump_host_window();
+    expect(g_room_test_menu_frames == 1u, "S11b no menu frame while the app is away");
+    g_room_test_away = 0;
+    s_host_pump_valid = 0;
+    g_test_gui_on = 0;
+    sr_sched_pause_host = NULL;
+}
+
+/* S11c (#5865): Pause in background asks while no online session is open, and one opens before the
+ * pause does. The request is dropped: no pause, and no menu over the game either, in a room or not.
+ * The player's request and a lost controller stay as S11b has them, and a pause for another reason
+ * still opens afterwards.
+ *
+ * MUTANT: drop sched_pause_not_in_session from sched_pause_run -- the game stops in the session.
+ * MUTANT: ask it for every source -- the player's request is lost. */
+static int g_session_test_open;
+static int session_test_open(void) { return g_session_test_open; }
+
+static void test_pause_s11c_another_window_in_an_online_session(void) {
+    static const SrPauseSource sources[] = { SR_PAUSE_SRC_FOCUS_LOST, SR_PAUSE_SRC_USER, SR_PAUSE_SRC_PAD_LOST };
+    SrPauseHost host = s_pause_test_host;
+    host.game_goes_on = room_test_goes_on;
+    host.menu_open = room_test_menu_open;
+    host.menu_frame = room_test_menu_frame;
+    host.backgrounded = room_test_away;
+    host.drain = room_test_drain;
+    host.online_session = session_test_open;
+    g_room_test_menu_fails = 0;
+    for (size_t i = 0; i < 3u; i++) {
+        for (int where = 0; where < 4; where++) {   /* no session, a session, a room in it, and away in that */
+            pause_test_reset(1, 2000u);
+            s_vbl_next_us = UINT64_MAX;
+            sr_sched_pause_host = &host;
+            g_test_gui_on = 1;
+            g_session_test_open = g_room_test_in_room = g_room_test_away = 0;
+            g_room_test_opens = 0;
+            expect(sched_pause_request(sources[i]) == SR_PAUSE_ACCEPTED && sched_pause_pending(),
+                   "S11c asked for before the session");
+            g_session_test_open = where > 0;
+            g_room_test_in_room = where > 1;
+            g_room_test_away = where > 2;
+            const int focus = sources[i] == SR_PAUSE_SRC_FOCUS_LOST;
+            const int stops = where == 3 || (focus ? where == 0 : where < 2);
+            const int menu = !focus && where > 1;
+            expect(sched_pause_run() == (stops ? SR_PAUSE_EXIT_RESUME : SR_PAUSE_EXIT_NONE) &&
+                       s_pause_count == (unsigned)stops && g_pause_test_audio_enters == (unsigned)stops,
+                   focus ? "S11c another window never stops an online session"
+                         : "S11c the player's request and a lost controller pause outside a room alone");
+            expect(g_pause_test_enters == (unsigned)(stops && where < 3) && g_room_test_opens == (unsigned)menu,
+                   focus ? "S11c and opens no menu over it" : "S11c in a room they open the menu over the game");
+            expect(!sched_pause_pending() &&
+                       atomic_load_explicit(&sr_timeslice, memory_order_relaxed) == TIMESLICE,
+                   "S11c nothing is pending and the thread has its slice back");
+        }
+    }
+    /* A dropped request leaves the next one alone. */
+    g_session_test_open = g_room_test_in_room = 0;
+    expect(sched_pause_request(SR_PAUSE_SRC_FOCUS_LOST) == SR_PAUSE_ACCEPTED &&
+               sched_pause_run() == SR_PAUSE_EXIT_RESUME && s_pause_count == 2u,
+           "S11c after the session another window pauses again");
+    g_test_gui_on = 0;
+    sr_sched_pause_host = NULL;
 }
 
 static void pause_collect_turbo_sequence(int include_pause, uint64_t times[50], uint64_t vblanks[50]) {
@@ -7290,7 +9101,7 @@ static void test_pause_s13_repeated_pauses_accumulate(void) {
  * request and, on a slow host, past the next VBLANK too (the TEST00008
  * showcase-smoke pause, PR #1259).
  *
- * MUTANT: drop the `s_pause_requested` check before the switch-in in sched_run
+ * MUTANT: drop the `sched_pause_pending()` check before the switch-in in sched_run
  *   -- the woken waiter resumes with s_pause_count == 0, and this fails. */
 static uint64_t g_pause_idle_count_at_resume;
 static uint64_t g_pause_idle_vcount_at_resume;
@@ -7368,6 +9179,974 @@ static void test_pause_s15_scripted_length_with_presenter_frame(void) {
     expect(sched_pause_total_ns() == 5000000u && !s_pause_script_timed,
            "S15 exactly the scripted length is excluded from guest time");
     sr_sched_stop_requested = NULL;
+}
+
+/* #4515: Home can arrive during a game dialog, in a menu frame, or in the
+ * last poll after Resume. Only the host callbacks move the app and clock. */
+static int g_app_away, g_home_on_drain;
+static unsigned g_away_polls;
+
+static int pause_test_backgrounded(void) { return g_app_away; }
+
+static void pause_test_drain(void) {
+    if (!g_app_away) {
+        if (g_home_on_drain) g_app_away = 1;
+        return;
+    }
+    expect(sched_pause_active() && g_pause_test_audio_enters == 1 &&
+           g_pause_test_audio_leaves == 0 && g_pause_test_leaves == 0,
+           "S16 audio and input ownership remain held before foreground");
+    expect(s_vtime_us == 1000u && !s_vbl_count && !g_pause_test_alarm_calls,
+           "S16 the clock, VBLANK and alarm stay frozen while away");
+    g_test_host_ns += 1000000000ull;
+    if (++g_away_polls == 2) g_app_away = 0;
+}
+
+static SrPauseFrame pause_test_home_in_menu(void) {
+    expect(!g_app_away, "S16 no menu input is processed in the background");
+    if (++g_pause_test_frame_calls == 1 && !g_home_on_drain) {
+        g_app_away = 1;
+        return SR_PAUSE_FRAME_CONTINUE;
+    }
+    return SR_PAUSE_FRAME_RESUME;
+}
+
+static void pause_test_home_in_play(CpuState *s) {
+    g_test_body = pause_test_alarm_body;   /* the next guest call is the alarm */
+    g_app_away = 1;   /* No request edge. The level alone must stop the lone runner. */
+    sr_yield(s);
+    expect(!g_app_away && g_away_polls == 2, "S16 the guest gets no slice before foreground");
+    g_pause_test_stop = 1;
+}
+
+/* The pause loop gives the host a pass each time round, in front of the menu and while the app is
+ * away: a paused game leaves online play without its own threads (#4959).
+ * MUTANT: drop the paused_pass call in sched_pause_run -- no pass is counted. */
+static unsigned g_paused_passes, g_paused_passes_away;
+static void pause_test_paused_pass(void) {
+    g_paused_passes++;
+    g_paused_passes_away += g_app_away ? 1u : 0u;
+}
+
+static void test_pause_passes_while_paused(void) {
+    for (int away = 0; away < 2; away++) {
+        pause_test_reset(1, 2000u);
+        SrPauseHost host = s_pause_test_host;
+        host.backgrounded = pause_test_backgrounded;
+        host.drain = pause_test_drain;
+        host.paused_pass = pause_test_paused_pass;
+        sr_sched_pause_host = &host;
+        g_test_gui_on = 1;
+        g_away_polls = 0;
+        g_home_on_drain = 0;
+        g_app_away = away;
+        g_paused_passes = g_paused_passes_away = 0u;
+        s_clock_epoch_ns = 1000000u;
+        s_vtime_us = 1000u;   /* as pause_test_drain expects it to stay */
+        s_vbl_next_us = UINT64_MAX;
+        const uint64_t before = s_vtime_us;
+        expect(sched_pause_request(SR_PAUSE_SRC_USER) == SR_PAUSE_ACCEPTED && g_paused_passes == 0u,
+               "paused pass: none before the pause");
+        expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME, "paused pass: the pause runs");
+        expect(g_paused_passes >= 1u && (g_paused_passes_away != 0u) == (away != 0),
+               "paused pass: one each time round, also while the app is away");
+        expect(s_vtime_us == before, "paused pass: guest time stands still");
+    }
+    g_app_away = 0;
+}
+
+static void test_pause_s16_background_ownership(void) {
+    enum { KEYBOARD, DIALOG, PLAYING, MENU, RESUMING };
+    for (int mode = KEYBOARD; mode <= RESUMING; mode++) {
+        pause_test_reset(1, 2000u);
+        SrPauseHost host = s_pause_test_host;
+        host.backgrounded = pause_test_backgrounded;
+        host.drain = pause_test_drain;
+        host.frame = pause_test_home_in_menu;
+        sr_sched_pause_host = &host;
+        g_test_gui_on = 1;
+        g_away_polls = 0;
+        g_app_away = mode == KEYBOARD || mode == DIALOG;
+        g_home_on_drain = mode == RESUMING;
+        s_clock_epoch_ns = 1000000u;
+        s_vtime_us = 1000u;
+        s_vbl_next_ns = 18000000u;
+        s_vbl_latch_ns = 2000000u;
+        s_vbl_next_us = s_vtime_us + 16683u;
+        s_alarms[0].uid = 0x77u;
+        s_alarms[0].handler = 0x6600u;
+        s_alarms[0].deadline = s_vtime_us + 8000u;
+        s_alarms[0].seq = 1u;
+        s_alarm_seq = 1u;
+        s_alarm_live = 1;
+        g_test_body = pause_test_alarm_body;
+        if (mode == KEYBOARD || mode == DIALOG) {
+            g_pause_test_busy_reason = mode == KEYBOARD ? SR_PAUSE_REFUSED_KEYBOARD
+                                                       : SR_PAUSE_REFUSED_DIALOG;
+            expect(sched_pause_request(SR_PAUSE_SRC_BACKGROUND) == SR_PAUSE_ACCEPTED,
+                   "S16 a busy screen cannot refuse the background hold");
+        } else if (mode >= MENU) {
+            expect(sched_pause_request(SR_PAUSE_SRC_USER) == SR_PAUSE_ACCEPTED,
+                   "S16 the player opens the menu");
+        }
+        if (mode == PLAYING) {
+            g_test_body = pause_test_home_in_play;
+            sr_sched_stop_requested = pause_test_stop_requested;
+            expect(sched_run(QP_ENTRY, 0u, 0u) == 0 && g_pause_test_stop,
+                   "S16 the lone runner finishes after the hold");
+            sr_sched_stop_requested = NULL;
+        } else {
+            expect(sched_pause_source() == (mode >= MENU ? SR_PAUSE_SRC_USER : SR_PAUSE_SRC_BACKGROUND),
+                   "S16 the pause source identifies the input owner");
+            expect(sched_pause_pending() && sched_pause_run() == SR_PAUSE_EXIT_RESUME,
+                   "S16 a pending hold runs at the scheduler boundary");
+        }
+        expect(!g_app_away && g_away_polls == 2 && !sched_pause_pending(),
+               mode == RESUMING ? "S16 Resume waits for foreground after the last drain"
+                                : "S16 only foreground releases the background hold");
+        expect(g_pause_test_enters == (unsigned)(mode >= MENU) &&
+               g_pause_test_leaves == g_pause_test_enters &&
+               g_pause_test_frame_calls == (mode == MENU ? 2u : mode == RESUMING ? 1u : 0u),
+               "S16 the original menu stays open until Resume and no other menu opens");
+        expect(g_pause_test_audio_enters == 1 && g_pause_test_audio_leaves == 1 &&
+               sched_pause_total_ns() == 2000000000ull && sched_pause_count() == 1,
+               "S16 one audio hold excludes exactly two host seconds");
+        scheduler_progress_time();
+        scheduler_service_pending();
+        expect(s_vtime_us == 1000u && !g_test_vblank_delivered && !s_vbl_count &&
+               !g_test_vcount && !s_pending_vblanks && !g_pause_test_alarm_calls,
+               "S16 no time, VBLANK or alarm catches up after foreground");
+        g_test_host_ns += 8000000u;
+        scheduler_progress_time();
+        scheduler_service_pending();
+        expect(g_pause_test_alarm_calls == 1 && !s_vbl_count,
+               "S16 the alarm still fires at its original remainder");
+        sr_sched_pause_host = NULL;
+        g_test_gui_on = 0;
+    }
+}
+
+/* #4515 W1: on Android SDL blocks in its event pump while the app is paused, so the
+ * background and foreground edges arrive in one poll and the background state never shows.
+ * The presenter reports the time away instead. Whether that poll is a present's (in the guest's
+ * slice), the scheduler's own pump, or a pause-menu frame, the time away is one hold: no guest
+ * time, VBLANK or alarm across it, one audio hold, and never counted twice.
+ *
+ * MUTANT: drop the s_away_pending_ns subtraction in host_now_ns -- the guest clock read
+ *   before the boundary takes the two seconds, and this fails.
+ * MUTANT: drop the sched_away_pending() term in sched_pause_pending -- no hold runs, and
+ *   this fails. */
+static unsigned pause_test_take_away(SrAwayPeriod *out, unsigned cap) {
+    unsigned n = 0;
+    for (; n < g_test_away_n && n < cap; n++) out[n] = g_test_away_q[n];
+    g_test_away_n = 0;
+    return n;
+}
+
+static void pause_test_away_in_present(CpuState *s) {
+    g_test_body = pause_test_alarm_body;   /* the next guest call is the alarm */
+    g_test_pump_away_ns = 2000000000ull;
+    gui_pump();   /* a present's poll inside the slice returns two seconds later */
+    vtime_refresh();   /* the guest reads the clock before any scheduler boundary */
+    expect(s_vtime_us == 1000u && !s_vbl_count && !g_pause_test_alarm_calls &&
+           sched_pause_count() == 0,
+           "S17 a clock read in the same slice leaves the time away out");
+    sr_yield(s);
+    expect(sched_pause_count() == 1, "S17 the slice ends in the hold");
+    g_pause_test_stop = 1;
+}
+
+static void pause_test_away_in_sched_pump(CpuState *s) {
+    g_test_body = pause_test_alarm_body;
+    g_test_pump_away_ns = 2000000000ull;
+    s_host_pump_valid = 0;   /* sr_yield's own pump is due */
+    sr_yield(s);
+    expect(sched_pause_count() == 1 && !g_test_pump_away_ns,
+           "S17 the scheduler's pump returned with the time away and the guest got no slice "
+           "before the hold");
+    g_pause_test_stop = 1;
+}
+
+static SrPauseFrame pause_test_away_in_menu_frame(void) {
+    g_pause_test_frame_calls++;
+    const uint64_t away_from = g_test_host_ns;
+    g_test_host_ns += 2000000000ull;   /* the menu frame's poll blocked while away */
+    test_report_away(away_from, g_test_host_ns);
+    return SR_PAUSE_FRAME_RESUME;
+}
+
+static void test_pause_s17_both_edges_in_one_poll(void) {
+    enum { IN_PRESENT, IN_SCHED_PUMP, IN_MENU };
+    for (int mode = IN_PRESENT; mode <= IN_MENU; mode++) {
+        pause_test_reset(1, 2000u);
+        SrPauseHost host = s_pause_test_host;
+        host.take_away_periods = pause_test_take_away;   /* backgrounded() never reports it */
+        if (mode == IN_MENU) host.frame = pause_test_away_in_menu_frame;
+        sr_sched_pause_host = &host;
+        g_test_gui_on = 1;
+        g_test_pump_away_ns = 0;
+        g_test_away_n = 0;
+        s_clock_epoch_ns = 1000000u;
+        s_vtime_us = 1000u;
+        s_vbl_next_ns = 18000000u;
+        s_vbl_latch_ns = 2000000u;
+        s_vbl_next_us = s_vtime_us + 16683u;
+        s_alarms[0].uid = 0x77u;
+        s_alarms[0].handler = 0x6600u;
+        s_alarms[0].deadline = s_vtime_us + 8000u;
+        s_alarms[0].seq = 1u;
+        s_alarm_seq = 1u;
+        s_alarm_live = 1;
+        g_test_body = pause_test_alarm_body;
+        if (mode == IN_MENU) {
+            /* #5865: the menu opens for a player in another window too, the same way. */
+            expect(sched_pause_request(SR_PAUSE_SRC_FOCUS_LOST) == SR_PAUSE_ACCEPTED &&
+                   sched_pause_source() == SR_PAUSE_SRC_FOCUS_LOST,
+                   "S17 the player goes to another window and the menu opens");
+            expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S17 the menu hold ends on Resume");
+        } else {
+            g_test_body = mode == IN_PRESENT ? pause_test_away_in_present
+                                             : pause_test_away_in_sched_pump;
+            sr_sched_stop_requested = pause_test_stop_requested;
+            expect(sched_run(QP_ENTRY, 0u, 0u) == 0 && g_pause_test_stop,
+                   "S17 the lone runner finishes after the hold");
+            sr_sched_stop_requested = NULL;
+        }
+        expect(!sched_pause_pending() && !g_test_away_n,
+               "S17 the reported time away was taken and no hold is left pending");
+        expect(g_pause_test_audio_enters == 1 && g_pause_test_audio_leaves == 1 &&
+               sched_pause_total_ns() == 2000000000ull && sched_pause_count() == 1,
+               mode == IN_MENU ? "S17 the menu hold already covers the time away; not counted twice"
+                               : "S17 one audio hold excludes exactly the two seconds away");
+        expect(g_pause_test_enters == (unsigned)(mode == IN_MENU) &&
+               g_pause_test_leaves == g_pause_test_enters,
+               "S17 only the player's own menu opens");
+        scheduler_progress_time();
+        scheduler_service_pending();
+        expect(s_vtime_us == 1000u && !g_test_vblank_delivered && !s_vbl_count &&
+               !g_test_vcount && !s_pending_vblanks && !g_pause_test_alarm_calls,
+               "S17 no time, VBLANK or alarm catches up after the return");
+        g_test_host_ns += 8000000u;
+        scheduler_progress_time();
+        scheduler_service_pending();
+        expect(g_pause_test_alarm_calls == 1 && !s_vbl_count,
+               "S17 the alarm still fires at its original remainder");
+        sr_sched_pause_host = NULL;
+        g_test_gui_on = 0;
+    }
+}
+
+/* S18 (#4515 with #4335): the app was away and the window system held the event pump. Each is
+ * an interval of host time taken out of the guest's timeline, so what is taken out is the
+ * measure of their union: the pump's [entry, exit) and every reported away period, cut so no
+ * instant counts twice and nothing outside either is taken. The presenter reports each period
+ * as two timestamps on the host clock the scheduler reads, so where a poll began inside the
+ * pump does not matter. The expectation here is worked out independently, by marking each
+ * millisecond of host time that either interval covers; the assertions are the guest's: its
+ * clock after the boundary is the host time outside the union, and the next 7 ms advance it
+ * 7 ms.
+ *
+ * MUTANT: add the whole time away after a held pump -- the coincident case excludes it twice.
+ * MUTANT: a held pump adds none of it (the hold alone) -- the straddling case excludes 10 ms
+ *   instead of 12.
+ * MUTANT: measure the prefix from the poll's start instead of the pump's entry (the duration
+ *   before the inner poll began is added on top of the whole hold) -- s18_inner_poll_case and
+ *   s18_boundary_samples exclude more than their 12 ms.
+ * Where the poll that reads the edges begins inside the pump is varied on its own, with the
+ * period's timestamps fixed, by s18_inner_poll_case (#5007). */
+typedef struct { unsigned from_ms, to_ms; } S18Span;
+static const S18Span *g_s18_away;
+static unsigned g_s18_away_n;
+static uint64_t g_s18_t0;
+/* What the poll inside the pump does once it has read the edges: report every period. */
+static void s18_report_away(void) {
+    for (unsigned i = 0u; i < g_s18_away_n; i++) {
+        if (g_test_away_n == 32u) sched_away_take();  /* another drain in the same pump */
+        test_report_away(g_s18_t0 + g_s18_away[i].from_ms * 1000000ull,
+                         g_s18_t0 + g_s18_away[i].to_ms * 1000000ull);
+    }
+}
+
+static void s18_case(const char *name, unsigned pre_ms, unsigned pump_ms, int held, int nested,
+                     const S18Span *away, unsigned away_n) {
+    const uint64_t MS = 1000000ull;
+    hold_test_reset();
+    SrPauseHost host = s_pause_test_host;
+    host.take_away_periods = pause_test_take_away;
+    sr_sched_pause_host = &host;
+    g_test_away_n = 0u;
+    s_pump_away_n = 0u;
+    s_away_floor_ns = 0u;
+    disable_vblank_sources();
+    g_test_host_ns += 3000u * MS;   /* room before the epoch for any backwards sample */
+    vtime_refresh();
+    const uint64_t start_us = s_vtime_us;
+    const uint64_t epoch0 = s_clock_epoch_ns;
+    const uint64_t t0 = g_test_host_ns;   /* the previous poll ended here */
+    /* The expectation: which milliseconds of [t0, t0 + pre + pump) the union covers. */
+    unsigned excluded_ms = 0u;
+    for (unsigned ms = 0u; ms < pre_ms + pump_ms; ms++) {
+        int covered = held && ms >= pre_ms;
+        for (unsigned i = 0u; i < away_n; i++)
+            if (ms >= away[i].from_ms && ms < away[i].to_ms) covered = 1;
+        excluded_ms += (unsigned)covered;
+    }
+    const uint64_t want_us = start_us + (uint64_t)(pre_ms + pump_ms - excluded_ms) * 1000u;
+    char message[200];
+    g_test_host_ns += pre_ms * MS;   /* the game ran, then the pump began */
+    g_test_pump_block_ns = pump_ms * MS;
+    g_test_pump_marker_after_ns = 1u * MS;
+    g_test_pump_block_held = held;
+    /* The poll inside the pump reads the edges and reports every period at its end. */
+    g_s18_away = away;
+    g_s18_away_n = away_n;
+    g_s18_t0 = t0;
+    g_test_pump_after_fn = s18_report_away;
+    if (nested) sched_host_pump_enter();
+    sched_pump_host_window();
+    if (nested) sched_host_pump_leave();
+    vtime_refresh();
+    (void)snprintf(message, sizeof(message), "S18 %s: the clock before the boundary excludes the union (%u ms)", name, excluded_ms);
+    expect(host_us() == want_us && s_vtime_us == want_us, message);
+    if (sched_pause_pending()) expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S18 the hold ends");
+    vtime_refresh();
+    (void)snprintf(message, sizeof(message), "S18 %s: the guest advanced by the host time outside the union", name);
+    expect(g_test_host_ns - t0 == (uint64_t)(pre_ms + pump_ms) * MS &&
+           s_vtime_us == want_us && host_us() == want_us &&
+           s_clock_epoch_ns - epoch0 == (uint64_t)excluded_ms * MS, message);
+    (void)snprintf(message, sizeof(message), "S18 %s: the reports were consumed", name);
+    expect(!sched_pause_pending() && !g_test_away_n && !s_pump_away_n && !s_away_pending_ns, message);
+    g_test_host_ns += 7u * MS;
+    vtime_refresh();
+    (void)snprintf(message, sizeof(message), "S18 %s: the next 7 ms advance exactly 7 ms", name);
+    expect(s_vtime_us == want_us + 7000u && host_us() == want_us + 7000u, message);
+    hold_test_done();
+    sr_sched_pause_host = NULL;
+}
+
+/* Two held pumps in a row: the second pump's away period began inside the first one's tail, which
+ * the first hold already took out, so the floor keeps it from counting again. */
+static void s18_second_pump_case(void) {
+    const uint64_t MS = 1000000ull;
+    hold_test_reset();
+    SrPauseHost host = s_pause_test_host;
+    host.take_away_periods = pause_test_take_away;
+    sr_sched_pause_host = &host;
+    g_test_away_n = 0u;
+    s_pump_away_n = 0u;
+    s_away_floor_ns = 0u;
+    disable_vblank_sources();
+    g_test_host_ns += 3000u * MS;
+    vtime_refresh();
+    const uint64_t start_us = s_vtime_us, t0 = g_test_host_ns, epoch0 = s_clock_epoch_ns;
+    g_test_pump_block_ns = 10u * MS;   /* first held pump [0, 10) */
+    g_test_pump_marker_after_ns = 1u * MS;
+    g_test_pump_block_held = 1;
+    sched_pump_host_window();
+    /* #5007: each pump's own exclusion, not only the guest time at the end. */
+    expect(s_clock_epoch_ns - epoch0 == 10u * MS && !s_away_pending_ns,
+           "S18 the first hold moves the epoch by its 10 ms and owes nothing");
+    g_test_host_ns += 4u * MS;         /* the game ran [10, 14) */
+    g_test_pump_block_ns = 10u * MS;   /* second held pump [14, 24) */
+    g_test_pump_block_held = 1;
+    static const S18Span began_inside[] = { {8, 18} };   /* began inside the first hold */
+    g_s18_away = began_inside;
+    g_s18_away_n = 1u;
+    g_s18_t0 = t0;
+    g_test_pump_after_fn = s18_report_away;
+    s_host_pump_valid = 0;
+    sched_pump_host_window();
+    vtime_refresh();
+    /* Host time is 24 ms on. The first hold took out [0,10); the second pump [14,24); the period
+     * [8,18) reaches back into the first hold, which is cut off at its end (10), so it adds
+     * [10,14) and nothing else: the union is all 24 ms and the guest has not moved. */
+    expect(s_vtime_us == start_us && host_us() == start_us,
+           "S18 a period that began inside an earlier hold excludes nothing twice");
+    expect(s_clock_epoch_ns - epoch0 == 20u * MS && s_away_pending_ns == 4u * MS,
+           "S18 the second hold moves the epoch by its own 10 ms; [10,14) is owed to the next boundary");
+    if (sched_pause_pending()) (void)sched_pause_run();
+    expect(s_clock_epoch_ns - epoch0 == 24u * MS && !s_away_pending_ns,
+           "S18 the boundary takes out the 4 ms owed: 24 ms in all");
+    g_test_host_ns += 7u * MS;
+    vtime_refresh();
+    expect(s_vtime_us == start_us + 7000u, "S18 after two holds the next 7 ms advance exactly 7 ms");
+    hold_test_done();
+    sr_sched_pause_host = NULL;
+}
+
+/* Simulate preemption immediately after the boundary sample. A second clock read
+ * would see the later time, even though the held duration uses the first one. */
+static uint64_t g_s18_step_ns;
+static uint64_t s18_step_clock(void) {
+    const uint64_t now = g_test_host_ns;
+    g_test_host_ns += g_s18_step_ns;
+    g_s18_step_ns = 0u;
+    return now;
+}
+
+static void s18_boundary_samples(unsigned step_ms) {
+    const uint64_t ms = 1000000ull;
+    hold_test_reset();
+    SrPauseHost host = s_pause_test_host;
+    host.take_away_periods = pause_test_take_away;
+    sr_sched_pause_host = &host;
+    disable_vblank_sources();
+    g_test_host_ns += 3000u * ms;
+    vtime_refresh();
+    const uint64_t t0 = g_test_host_ns, epoch = s_clock_epoch_ns, start_us = host_us();
+    g_test_host_ns = t0 + 5u * ms;
+    s_host_ns_fn = s18_step_clock;
+    g_s18_step_ns = step_ms * ms;
+    sched_host_pump_enter();
+    expect(g_test_host_ns == t0 + (5u + step_ms) * ms, "S18 entry clock stepped");
+    g_test_host_ns = t0 + 9u * ms;
+    sched_host_pump_enter();
+    sched_host_pump_held();
+    test_report_away(t0 + 3u * ms, t0 + 10u * ms);
+    g_test_host_ns = t0 + 15u * ms;
+    sched_host_pump_leave();
+    g_s18_step_ns = 2u * ms;
+    sched_host_pump_leave();
+    s_host_ns_fn = test_host_ns;
+    expect(s_away_floor_ns == t0 + 15u * ms, "S18 the floor uses the held pump's exit sample");
+    const uint64_t excluded = s_clock_epoch_ns - epoch + s_away_pending_ns;
+    const int64_t advance = (int64_t)host_us() - (int64_t)start_us - 2000;  /* remove post-exit step */
+    if (excluded != 12u * ms || advance != 3000)
+        fprintf(stderr, "S18 entry 5 -> %u ms: excluded %llu ns, guest %+lld us at exit\n",
+                5u + step_ms, (unsigned long long)excluded, (long long)advance);
+    expect(excluded == 12u * ms && advance == 3000, "S18 [3,10) and [5,15) exclude exactly 12 ms");
+    expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S18 settle the time before entry");
+    vtime_refresh();
+    expect(s_clock_epoch_ns - epoch == 12u * ms && s_vtime_us == start_us + 5000u,
+           "S18 guest keeps the 3 ms before background and 2 ms after exit");
+    hold_test_done();
+    sr_sched_pause_host = NULL;
+}
+
+/* #5007: where the poll that reads the edges begins inside a held pump changes nothing taken out.
+ * The away period's timestamps are fixed, [3,10), and the pump runs [5,15); the poll (a nested
+ * pump, as SDL's poll inside a window sync is) begins at `inner_ms`, from the pump's entry to after
+ * the foreground event. The union is 12 ms every time, and the guest keeps the 3 ms before the
+ * background.
+ * MUTANT: take the hold's entry clocks at every pump entry, not only the outermost one's -- a poll
+ *   that begins after the foreground event (12, 14) excludes 10 or 8 ms instead of 12. */
+static void s18_inner_poll_case(unsigned inner_ms) {
+    const uint64_t ms = 1000000ull;
+    hold_test_reset();
+    SrPauseHost host = s_pause_test_host;
+    host.take_away_periods = pause_test_take_away;
+    sr_sched_pause_host = &host;
+    g_test_away_n = 0u;
+    s_pump_away_n = 0u;
+    s_away_floor_ns = 0u;
+    disable_vblank_sources();
+    g_test_host_ns += 3000u * ms;
+    vtime_refresh();
+    const uint64_t t0 = g_test_host_ns, epoch = s_clock_epoch_ns, start_us = host_us();
+    g_test_host_ns = t0 + 5u * ms;
+    sched_host_pump_enter();                  /* the pump */
+    g_test_host_ns = t0 + inner_ms * ms;
+    sched_host_pump_enter();                  /* the poll that reads both edges */
+    sched_host_pump_held();
+    test_report_away(t0 + 3u * ms, t0 + 10u * ms);
+    sched_host_pump_leave();
+    g_test_host_ns = t0 + 15u * ms;
+    sched_host_pump_leave();
+    char message[160];
+    const uint64_t excluded = s_clock_epoch_ns - epoch + s_away_pending_ns;
+    (void)snprintf(message, sizeof(message),
+                   "S18 a poll that begins %u ms in: [3,10) and the pump [5,15) exclude 12 ms (got %llu us)",
+                   inner_ms, (unsigned long long)(excluded / 1000u));
+    expect(excluded == 12u * ms, message);
+    if (sched_pause_pending()) expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S18 the hold ends");
+    vtime_refresh();
+    (void)snprintf(message, sizeof(message),
+                   "S18 a poll that begins %u ms in: the guest keeps the 3 ms before the background", inner_ms);
+    expect(s_clock_epoch_ns - epoch == 12u * ms && s_vtime_us == start_us + 3000u &&
+           host_us() == start_us + 3000u && !s_away_pending_ns, message);
+    hold_test_done();
+    sr_sched_pause_host = NULL;
+}
+
+static void test_pause_s18_away_and_held_pump_overlap(void) {
+    /* Times are ms after the previous poll ended; the pump begins at `pre` and runs `pump`. */
+    static const S18Span straddle[] = { {3, 10} };
+    s18_case("straddle, away [3,10) in pump [5,15)", 5, 10, 1, 0, straddle, 1);
+    static const S18Span late_poll1[] = { {5, 10} };
+    s18_case("away begins at pump entry", 5, 10, 1, 0, late_poll1, 1);
+    static const S18Span late_poll2[] = { {6, 10} };
+    s18_case("away begins 1 ms into the pump", 5, 10, 1, 0, late_poll2, 1);
+    static const S18Span late_poll3[] = { {7, 10} };
+    s18_case("away begins 2 ms into the pump", 5, 10, 1, 0, late_poll3, 1);
+    static const S18Span late_poll4[] = { {9, 10} };
+    s18_case("away begins 4 ms into the pump", 5, 10, 1, 0, late_poll4, 1);
+    static const S18Span before[] = { {1, 4} };
+    s18_case("away wholly before the pump", 5, 10, 1, 0, before, 1);
+    static const S18Span ends_at_exit[] = { {3, 15} };
+    s18_case("away ends where the pump ends", 5, 10, 1, 0, ends_at_exit, 1);
+    static const S18Span same[] = { {0, 2000} };
+    s18_case("coincident", 0, 2000, 1, 0, same, 1);
+    static const S18Span contained[] = { {5, 2000} };
+    s18_case("away contained in the pump", 0, 2010, 1, 0, contained, 1);
+    static const S18Span two[] = { {1, 3}, {8, 12} };
+    s18_case("two periods, one before and one inside", 5, 10, 1, 0, two, 2);
+    static const S18Span two_in[] = { {6, 8}, {9, 12} };
+    s18_case("two periods inside the pump", 5, 10, 1, 0, two_in, 2);
+    static const S18Span overlap2[] = { {2, 9}, {6, 12} };
+    s18_case("two overlapping periods", 5, 10, 1, 0, overlap2, 2);
+    s18_case("nested pump, away straddles", 5, 10, 1, 1, straddle, 1);
+    s18_case("nested pump, away begins 2 ms into the pump", 5, 10, 1, 1, late_poll3, 1);
+    s18_case("no hold: the away period alone", 5, 10, 0, 0, straddle, 1);
+    s18_case("no hold, two periods", 5, 10, 0, 0, two, 2);
+    s18_case("held pump, no away period", 0, 10, 1, 0, NULL, 0);
+    s18_second_pump_case();
+    s18_boundary_samples(0);
+    s18_boundary_samples(2);
+    s18_boundary_samples(4);
+    static const unsigned inner_poll_ms[] = { 5, 6, 7, 9, 10, 12, 14 };
+    for (unsigned i = 0; i < sizeof inner_poll_ms / sizeof inner_poll_ms[0]; i++)
+        s18_inner_poll_case(inner_poll_ms[i]);
+    S18Span pairs[33];
+    for (unsigned i = 0; i < 33; i++) pairs[i] = (S18Span){2u*i + 1u, 2u*i + 2u};
+    s18_case("16 separate pairs", 0, 35, 0, 0, pairs, 16);
+    s18_case("17 separate pairs", 0, 35, 0, 0, pairs, 17);
+    s18_case("32 separate pairs", 0, 67, 0, 0, pairs, 32);
+    s18_case("33 separate pairs", 0, 67, 0, 0, pairs, 33);
+    s18_case("33 pairs across a hold", 34, 33, 1, 0, pairs, 33);
+}
+
+/* S20 (#4719): the presenter starts an away period at the background event, and the game runs on
+ * from there until the poll that reports it. A clock read in between is guest time the game saw,
+ * so the report never takes it back: the next read is the same time, the hold takes out only the
+ * host time after the read, and an alarm the guest set at the read fires its 8 ms later, not
+ * 8 ms plus the time the game ran.
+ * MUTANT: drop the floor update in vtime_take_host_sample -- the read after the report is 5 ms
+ *   earlier, the hold takes out 2006 ms, and the alarm is 5 ms late. */
+static void test_pause_s20_away_never_takes_back_a_read_clock(void) {
+    const uint64_t MS = 1000000ull;
+    pause_test_reset(1, 2000u);
+    SrPauseHost host = s_pause_test_host;
+    host.take_away_periods = pause_test_take_away;
+    sr_sched_pause_host = &host;
+    g_test_gui_on = 0;
+    g_test_away_n = 0;
+    s_clock_epoch_ns = 1000000u;
+    s_vtime_us = 1000u;
+    s_vbl_next_ns = 18000000u;
+    s_vbl_latch_ns = 2000000u;
+    s_vbl_next_us = s_vtime_us + 16683u;
+    const uint64_t background_ns = g_test_host_ns;   /* the background event's time */
+    g_test_host_ns += 5u * MS;                       /* the game ran on and read the clock */
+    vtime_refresh();
+    const uint64_t seen_us = s_vtime_us;
+    expect(seen_us == 6000u && host_us() == seen_us, "S20 the game read 5 ms past the background event");
+    s_alarms[0].uid = 0x77u;
+    s_alarms[0].handler = 0x6600u;
+    s_alarms[0].deadline = seen_us + 8000u;
+    s_alarms[0].seq = 1u;
+    s_alarm_seq = 1u;
+    s_alarm_live = 1;
+    g_test_body = pause_test_alarm_body;
+    g_test_host_ns += 1u * MS;                       /* then its poll began, and blocked */
+    g_test_host_ns += 2000u * MS;                    /* until the app came back */
+    test_report_away(background_ns, g_test_host_ns);
+    vtime_refresh();
+    expect(host_us() == seen_us && s_vtime_us == seen_us,
+           "S20 the read after the report is the read before it, not earlier");
+    expect(sched_pause_pending() && sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S20 the time away is one hold");
+    vtime_refresh();
+    expect(host_us() == seen_us && s_vtime_us == seen_us && sched_pause_total_ns() == 2001u * MS,
+           "S20 the hold takes out the host time after the read: 2001 ms, not 2006");
+    scheduler_progress_time();
+    scheduler_service_pending();
+    expect(!g_pause_test_alarm_calls, "S20 no alarm catches up after the return");
+    g_test_host_ns += 7999000u;
+    scheduler_progress_time();
+    scheduler_service_pending();
+    expect(!g_pause_test_alarm_calls, "S20 the alarm has not fired 7.999 ms after the return");
+    g_test_host_ns += 1000u;
+    scheduler_progress_time();
+    scheduler_service_pending();
+    expect(g_pause_test_alarm_calls == 1, "S20 the alarm fires 8 ms after the return, its remainder at the read");
+    sr_sched_pause_host = NULL;
+}
+
+/* S20 (#4719): which clock reads cut a later period, and where. Times are ms after a guest read.
+ * MUTANT: drop !s_host_pump_depth in vtime_take_host_sample -- the sample inside the pump cuts the
+ *   period there, and 10 ms are taken out instead of 13.
+ * MUTANT: raise the floor to the adjusted host time, or only while nothing is owed -- the second
+ *   period is cut at 6 ms, not at the read at 10, and the clock comes back a millisecond early.
+ * MUTANT: clear s_away_floor_ns in sched_reset_for_loadexec -- the read after the report is 5 ms
+ *   earlier than the last one of the program before.
+ * MUTANT: clear s_away_pending_ns there -- the next program's first read is 2 s later, with no hold. */
+static uint64_t s20_begin(SrPauseHost *host) {
+    hold_test_reset();
+    *host = s_pause_test_host;
+    host->take_away_periods = pause_test_take_away;
+    sr_sched_pause_host = host;
+    g_test_away_n = 0u;
+    disable_vblank_sources();
+    g_test_host_ns += 3000000000ull;
+    vtime_refresh();
+    return g_test_host_ns;
+}
+
+/* Takes out what the case still owes, so the next one starts with nothing owed. */
+static void s20_end(void) {
+    if (sched_pause_pending()) expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S20 the hold ends");
+    hold_test_done();
+    sr_sched_pause_host = NULL;
+}
+
+static void test_pause_s20_reads_that_move_the_floor(void) {
+    const uint64_t MS = 1000000ull;
+    SrPauseHost host;
+
+    /* Away [2,12), and a pump held [5,15) in which something samples the clock at 9. */
+    uint64_t t0 = s20_begin(&host);
+    const uint64_t epoch = s_clock_epoch_ns;
+    g_test_host_ns = t0 + 5u * MS;
+    sched_host_pump_enter();
+    g_test_host_ns = t0 + 9u * MS;
+    vtime_take_host_sample();
+    expect(s_away_floor_ns == t0, "S20 a sample inside a pump leaves the floor at the guest's last read");
+    sched_host_pump_held();
+    test_report_away(t0 + 2u * MS, t0 + 12u * MS);
+    g_test_host_ns = t0 + 15u * MS;
+    sched_host_pump_leave();
+    expect(s_clock_epoch_ns - epoch + s_away_pending_ns == 13u * MS,
+           "S20 a sample inside a pump cuts no period: [2,12) and the pump [5,15) exclude 13 ms");
+    s20_end();
+
+    t0 = s20_begin(&host);
+    g_test_host_ns = t0 + 4u * MS;
+    s_pause_active = 1;
+    vtime_take_host_sample();
+    s_pause_active = 0;
+    expect(s_away_floor_ns == t0, "S20 a sample inside the pause leaves the floor at the guest's last read");
+    s20_end();
+
+    /* Away [2,6), a read at 10 while its 4 ms are still owed, then away [8,14). */
+    t0 = s20_begin(&host);
+    uint64_t start_us = s_vtime_us;
+    g_test_host_ns = t0 + 10u * MS;
+    test_report_away(t0 + 2u * MS, t0 + 6u * MS);
+    vtime_refresh();
+    expect(host_us() == start_us + 6000u && s_vtime_us == start_us + 6000u && s_away_pending_ns == 4u * MS,
+           "S20 the read at 10 leaves out the 4 ms owed");
+    g_test_host_ns = t0 + 15u * MS;
+    test_report_away(t0 + 8u * MS, t0 + 14u * MS);
+    vtime_refresh();
+    expect(host_us() == start_us + 7000u && s_vtime_us == start_us + 7000u && s_away_pending_ns == 8u * MS,
+           "S20 a second period is cut at the host time of that read: [10,14) of [8,14)");
+    s20_end();
+
+    /* The background event, a read 5 ms later, LoadExec, and the next program's first poll. */
+    t0 = s20_begin(&host);
+    g_test_host_ns = t0 + 5u * MS;
+    vtime_refresh();
+    const uint64_t seen_us = s_vtime_us;
+    expect(sched_reset_for_loadexec(), "S20 LoadExec resets the scheduler");
+    g_test_host_ns = t0 + 2005u * MS;
+    test_report_away(t0, g_test_host_ns);
+    vtime_refresh();
+    expect(host_us() == seen_us && s_vtime_us == seen_us,
+           "S20 after LoadExec the read after the report is the last program's last read, not earlier");
+    g_test_host_ns += 4u * MS;
+    vtime_refresh();
+    expect(host_us() == seen_us + 4000u && s_vtime_us == seen_us + 4000u,
+           "S20 after LoadExec the next 4 ms advance exactly 4 ms");
+    s20_end();
+
+    /* A poll reports 2 s away, and LoadExec comes before the boundary that takes them out (#5426). */
+    t0 = s20_begin(&host);
+    start_us = s_vtime_us;
+    g_test_host_ns = t0 + 2000u * MS;
+    test_report_away(t0, g_test_host_ns);
+    vtime_refresh();
+    expect(s_vtime_us == start_us && s_away_pending_ns == 2000u * MS,
+           "S20 the time away is owed when LoadExec comes");
+    expect(sched_reset_for_loadexec(), "S20 LoadExec resets the scheduler with time owed");
+    vtime_refresh();
+    expect(host_us() == start_us && s_vtime_us == start_us,
+           "S20 the next program's first clock read does not hold the time away");
+    expect(sched_pause_pending() && sched_pause_run() == SR_PAUSE_EXIT_RESUME &&
+           s_pause_count == 1u && sched_pause_total_ns() == 2000u * MS && !s_away_pending_ns,
+           "S20 the next program's first pause boundary takes the time away out as one hold");
+    g_test_host_ns += 4u * MS;
+    vtime_refresh();
+    expect(host_us() == start_us + 4000u && s_vtime_us == start_us + 4000u,
+           "S20 after that hold the next 4 ms advance exactly 4 ms");
+    s20_end();
+}
+
+/* S21 (#5658): the PC sleeps for eight hours with a game running, on a host clock that counts on
+ * through a sleep, as Windows' does. Wherever the sleep falls, the guest goes on where it stood:
+ * no time passes, no VBLANK is owed, no delay or alarm comes due, and there is one hold.
+ *
+ * MUTANT: drop the sched_host_sleep_take call in host_now_ns -- vblank_pace moves the next paced
+ *   VBLANK over the sleep, the hold moves it again, and the IN_IDLE_WAIT case finds it eight
+ *   hours ahead.
+ * MUTANT: drop sched_host_sleep_take altogether -- 1.7 million VBLANKs are owed.
+ * MUTANT: drop the call in sched_host_pump_enter -- a held pump's exit hides the sleep before it,
+ *   and the BEFORE_HELD_PUMP case owes the night.
+ * MUTANT: leave the floor alone in sched_pause_end -- a long pause is taken out twice, and the
+ *   guest clock stands still for the first minute after it. */
+static void test_pause_s21_pc_sleep_is_a_pause(void) {
+    enum { BETWEEN_SLICES, IN_IDLE_WAIT, IN_SLOW_PUMP, BEFORE_HELD_PUMP, CASES };
+    static const char *const names[CASES] = { "between two guest slices", "in the idle wait",
+                                             "in an event pump", "before a held pump" };
+    const uint64_t MS = 1000000ull, NIGHT = 8ull * 3600ull * 1000ull * MS;
+    char message[160];
+    for (int c = 0; c < CASES; c++) {
+        hold_test_reset();
+        sr_sched_pause_host = &s_pause_test_host;
+        s_host_pump_valid = 0;
+        s_away_floor_ns = 0u;
+        vtime_refresh();
+        const uint64_t start_us = s_vtime_us, vcount = g_test_vcount, epoch = s_clock_epoch_ns;
+        s_vbl_next_ns = g_test_host_ns + 10u * MS;
+        s_vbl_next_us = start_us + 16683u;
+        int sleeper = mk(0x1191u, TH_WAIT_DELAY, 20);
+        s_tcb[sleeper].wake = start_us + 30000u;
+        s_alarms[0].uid = 0x79u;
+        s_alarms[0].handler = 0x6600u;
+        s_alarms[0].deadline = start_us + 20000u;
+        s_alarms[0].seq = 1u;
+        s_alarm_live = 1;
+        s_alarm_seq = 1u;
+        g_test_body = pause_test_alarm_body;
+        switch (c) {
+        case BETWEEN_SLICES: g_test_host_ns += NIGHT; break;
+        case IN_IDLE_WAIT:
+            g_test_delay_sleep_ns = NIGHT;
+            vblank_pace();
+            break;
+        case IN_SLOW_PUMP:
+            g_test_pump_block_ns = NIGHT;
+            sched_pump_host_window();
+            break;
+        default:
+            g_test_host_ns += NIGHT;
+            sched_host_pump_enter();
+            sched_host_pump_held();
+            g_test_host_ns += 2000u * MS;
+            sched_host_pump_leave();
+            break;
+        }
+        vtime_refresh();
+        scheduler_service_pending();
+        (void)snprintf(message, sizeof message, "S21 a sleep %s owes no VBLANK and runs no alarm", names[c]);
+        expect(s_vtime_us == start_us && g_test_vcount == vcount && !s_pending_vblanks &&
+               !g_pause_test_alarm_calls, message);
+        const uint64_t count = sched_pause_count();
+        (void)snprintf(message, sizeof message, "S21 a sleep %s is one hold", names[c]);
+        expect(sched_pause_pending() && sched_pause_run() == SR_PAUSE_EXIT_RESUME &&
+               sched_pause_count() == count + 1u && !sched_pause_pending() &&
+               s_clock_epoch_ns - epoch >= NIGHT, message);
+        (void)snprintf(message, sizeof message,
+                       "S21 after a sleep %s the next paced VBLANK is close", names[c]);
+        /* The rest of the wait the sleep cut short, and a period. */
+        expect(s_vbl_next_ns <= g_test_host_ns + 10u * MS + 16683334u, message);
+        vtime_refresh();
+        scheduler_service_pending();
+        const uint64_t resumed_us = s_vtime_us;
+        g_test_host_ns += 17u * MS;
+        vtime_refresh();
+        scheduler_service_pending();
+        (void)snprintf(message, sizeof message, "S21 after a sleep %s one period gives one VBLANK", names[c]);
+        expect(resumed_us == start_us && s_vtime_us == start_us + 17000u && g_test_vcount == vcount + 1u &&
+               !g_pause_test_alarm_calls, message);
+        g_test_host_ns += 3u * MS;
+        vtime_refresh();
+        scheduler_service_pending();
+        (void)snprintf(message, sizeof message, "S21 after a sleep %s the alarm keeps its remainder", names[c]);
+        expect(g_pause_test_alarm_calls == 1 && s_tcb[sleeper].state == TH_WAIT_DELAY, message);
+        hold_test_done();
+        sr_sched_pause_host = NULL;
+    }
+
+    /* Nine seconds without a guest read is a slow PC, not a sleep: caught up as before. */
+    hold_test_reset();
+    s_away_floor_ns = 0u;
+    disable_vblank_sources();
+    vtime_refresh();
+    uint64_t before_us = s_vtime_us;
+    g_test_host_ns += 9000u * MS;
+    vtime_refresh();
+    expect(s_vtime_us == before_us + 9000000u && !sched_pause_pending(), "S21 nine seconds stay guest time");
+    hold_test_done();
+
+    /* A minute in the pause menu is the pause's own time and is not taken out again. */
+    hold_test_reset();
+    sr_sched_pause_host = &s_pause_test_host;
+    s_away_floor_ns = 0u;
+    disable_vblank_sources();
+    vtime_refresh();
+    before_us = s_vtime_us;
+    g_pause_test_frame_advance_ns = 60000u * MS;
+    g_pause_test_resume_after = 1u;
+    expect(sched_pause_request(SR_PAUSE_SRC_USER) == SR_PAUSE_ACCEPTED &&
+           sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S21 a one-minute pause runs");
+    g_test_host_ns += 5u * MS;
+    vtime_refresh();
+    expect(!sched_pause_pending() && s_vtime_us == before_us + 5000u,
+           "S21 a long pause is not taken for a sleep");
+    hold_test_done();
+    sr_sched_pause_host = NULL;
+}
+
+/* S22 (#5658): the turbo and the deterministic clock do not follow the host's, so there is no
+ * sleep to take out of them: a minute of play after a pause or a held pump brings no further hold.
+ *
+ * MUTANT: drop the s_pace_on check in sched_host_sleep_take -- nothing moves the floor after the
+ *   pause, so every ten seconds of play are a hold and stop the sound. */
+static void test_pause_s22_no_sleep_without_the_paced_clock(void) {
+    const uint64_t MS = 1000000ull;
+    const int saved_det = s_det_clock;
+    char message[160];
+    for (int c = 0; c < 4; c++) {
+        const int det = c & 1, by_pump = c >> 1;
+        hold_test_reset();
+        sr_sched_pause_host = &s_pause_test_host;
+        s_pace_on = 0;
+        s_det_clock = det;
+        disable_vblank_sources();
+        if (by_pump) {
+            g_test_pump_block_ns = 2000u * MS;
+            g_test_pump_block_held = 1;
+            sched_pump_host_window();
+        } else {
+            g_pause_test_frame_advance_ns = 2000u * MS;
+            g_pause_test_resume_after = 1u;
+            expect(sched_pause_request(SR_PAUSE_SRC_USER) == SR_PAUSE_ACCEPTED &&
+                   sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S22 the pause runs");
+        }
+        const uint64_t count = sched_pause_count(), total = s_pause_total_ns;
+        const uint64_t audio = g_pause_test_audio_enters;
+        unsigned pending = 0u;
+        for (int i = 0; i < 3600; i++) {
+            g_test_host_ns += 16683333u;
+            s_host_pump_valid = 0;
+            sched_pump_host_window();
+            vtime_refresh();
+            if (sched_pause_pending()) {
+                pending++;
+                (void)sched_pause_run();
+            }
+        }
+        (void)snprintf(message, sizeof message, "S22 a minute of play on the %s clock after a %s is no sleep",
+                       det ? "deterministic" : "turbo", by_pump ? "held pump" : "pause");
+        expect(count == 1u && !pending && sched_pause_count() == count && s_pause_total_ns == total &&
+               g_pause_test_audio_enters == audio, message);
+        hold_test_done();
+        s_det_clock = saved_det;
+        sr_sched_pause_host = NULL;
+    }
+}
+
+/* S23 (#5658): the PC sleeps inside an event pump, and the input the pump then reads changes the
+ * speed before it returns (automatic fast forward ends, or the player's starts). The new speed
+ * begins at the guest time the sleep began.
+ *
+ * MUTANT: drop the sleep check in pace_set_speed -- the anchor keeps the night, and the guest
+ *   clock moves by it.
+ * MUTANT: drop its s_host_pump_held condition -- a long window hold is a second pause. */
+static uint32_t s_s23_speed;
+static void s23_set_speed(void) { pace_set_speed(s_s23_speed); }
+
+static void test_pause_s23_speed_change_in_the_pump_that_slept(void) {
+    const uint64_t MS = 1000000ull, NIGHT = 8ull * 3600ull * 1000ull * MS;
+    char message[160];
+    for (int c = 0; c < 4; c++) {
+        const uint32_t from = (c & 1) ? 4u : 1u;
+        const int held = c >> 1;
+        s_s23_speed = 5u - from;
+        hold_test_reset();
+        sr_sched_pause_host = &s_pause_test_host;
+        disable_vblank_sources();
+        vtime_refresh();
+        pace_set_speed(from);
+        g_test_host_ns += 5u * MS;
+        vtime_refresh();
+        const uint64_t before_us = s_vtime_us, count = sched_pause_count();
+        s_host_pump_valid = 0;
+        g_test_pump_block_ns = NIGHT;
+        g_test_pump_block_held = held;
+        g_test_pump_after_fn = s23_set_speed;
+        sched_pump_host_window();
+        g_test_pump_after_fn = NULL;
+        expect(s_ff_speed == s_s23_speed, "S23 the pump changed the speed");
+        vtime_refresh();
+        const char *const what = held ? "a held pump" : "a pump the PC slept in";
+        (void)snprintf(message, sizeof message, "S23 %s that goes from speed %u to %u moves no guest time",
+                       what, (unsigned)from, (unsigned)s_s23_speed);
+        expect(s_vtime_us == before_us, message);
+        g_test_host_ns += 5u * MS;
+        vtime_refresh();
+        (void)snprintf(message, sizeof message, "S23 after %s the clock runs on at speed %u", what,
+                       (unsigned)s_s23_speed);
+        expect(s_vtime_us == before_us + 5000u * s_s23_speed, message);
+        if (sched_pause_pending()) (void)sched_pause_run();
+        (void)snprintf(message, sizeof message, "S23 %s to speed %u is one pause", what, (unsigned)s_s23_speed);
+        expect(sched_pause_count() == count + 1u && !sched_pause_pending(), message);
+        hold_test_done();
+        sr_sched_pause_host = NULL;
+    }
+}
+
+/* A fixture starts without the last one's clock: its reading, an hour or a second old, is no sleep
+ * of the clock installed next (forget_host_clock_readings). */
+static void test_fixture_forgets_the_last_host_clock(void) {
+    for (int by_reset = 0; by_reset < 2; by_reset++) {
+        reset_sched();
+        s_away_floor_ns = 1u;
+        s_away_pending_ns = 3600000000000ull;
+        if (by_reset) reset_sched();
+        else begin_clock_fixture(1, 20000000u);
+        expect(!s_away_floor_ns && !s_away_pending_ns, by_reset
+            ? "reset_sched forgets the last host clock's readings"
+            : "begin_clock_fixture forgets the last host clock's readings");
+    }
+    reset_sched();
+}
+
+/* #5007: a presenter that reports fewer periods than the scheduler's buffer holds. The scheduler
+ * reads only the periods the callback says it wrote; the rest of the buffer, which this callback
+ * fills with periods it does not report, takes nothing out.
+ * MUTANT: copy the whole batch in sched_away_take instead of the n reported -- the unreported
+ *   periods, [5,9) ms, take out 4 ms more. */
+static uint64_t g_undersized_t0;
+static int g_undersized_given;
+static unsigned undersized_take_away(SrAwayPeriod *out, unsigned cap) {
+    if (g_undersized_given) return 0u;
+    g_undersized_given = 1;
+    for (unsigned i = 0u; i < cap; i++)
+        out[i] = (SrAwayPeriod){ g_undersized_t0 + 5000000ull, g_undersized_t0 + 9000000ull };
+    out[0] = (SrAwayPeriod){ g_undersized_t0 + 1000000ull, g_undersized_t0 + 4000000ull };
+    return 1u;
+}
+
+static void test_pause_away_reads_only_the_reported_periods(void) {
+    const uint64_t MS = 1000000ull;
+    pause_test_reset(1, 2000u);
+    SrPauseHost host = s_pause_test_host;
+    host.take_away_periods = undersized_take_away;
+    sr_sched_pause_host = &host;
+    g_test_gui_on = 0;
+    disable_vblank_sources();
+    g_undersized_given = 1;                          /* nothing to report while the clock is set */
+    vtime_refresh();
+    const uint64_t start_us = host_us();
+    g_undersized_t0 = g_test_host_ns;
+    g_test_host_ns += 10u * MS;
+    g_undersized_given = 0;
+    vtime_refresh();
+    expect(g_undersized_given && host_us() == start_us + 7000u && s_away_pending_ns == 3u * MS,
+           "away periods: one period reported in a 32-period buffer takes out its 3 ms and nothing else");
+    if (sched_pause_pending()) expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME, "away periods: the hold ends");
+    expect(sched_pause_total_ns() == 3u * MS, "away periods: the hold is the reported 3 ms");
+    sr_sched_pause_host = NULL;
 }
 
 #define LOAD_EXEC_RESET_PARENT_ENTRY 0x08ffde00u
@@ -7551,6 +10330,77 @@ static void ff_reset(void) {
     if (ace_ff_requested()) ace_ff_toggle();
 }
 
+/* The second thread has higher priority. It must not steal the first wake
+ * when the two deadlines straddle the edge by less than a dispatch slice. */
+static void test_idle_edge_order(void) {
+    for (int det = 0; det <= 1; det++) {
+        reset_sched();
+        begin_clock_fixture(0, 0);
+        s_det_clock = det;
+        s_det_slice_us = 100u;
+        s_vtime_us = 16600u;
+        s_vbl_next_us = 16683u;
+        int early = mk(0x234u, TH_WAIT_DELAY, 32);
+        int late = mk(0x235u, TH_WAIT_DELAY, 16);
+        s_tcb[early].wake = 16682u;
+        s_tcb[late].wake = 16684u;
+        s_cur = -1;
+        sched_idle_wait();
+        scheduler_service_pending();
+        expect(pick_next() == early && s_vtime_us == 16682u && !s_vbl_count,
+               "#6101 weaker thread alone is due one us before the edge");
+        s_tcb[early].state = TH_DORMANT;
+        sched_idle_wait();
+        scheduler_service_pending();
+        expect(pick_next() < 0 && s_vtime_us == 16683u && s_vbl_count == 1u,
+               "#6101 edge runs before the stronger thread");
+        sched_idle_wait();
+        scheduler_service_pending();
+        expect(pick_next() == late && s_vtime_us == 16684u && s_vbl_count == 1u,
+               "#6101 stronger thread runs one us later");
+    }
+    s_det_clock = 0;
+    s_host_ns_fn = NULL;
+}
+
+static void edge_guest(CpuState *cpu) {
+    sched_delay_current(16683u);
+    expect(s_vtime_us == 16683u && s_vbl_count == 1u && g_test_vcount == 1u,
+           "#6101 VBLANK delivered once before an equal deadline resumes");
+    /* Some work before the two-period wait. The paced clock samples
+     * the controlled host, even in fast forward. */
+    g_test_host_ns += 1000000u;
+    sr_yield(cpu);
+    expect(s_vtime_us > 16683u && s_vtime_us < 33366u, "#6101 work consumes part of a period");
+    sched_delay_current(50051u - s_vtime_us);
+    expect(s_vtime_us == 50051u && s_vbl_count == 3u && g_test_vcount == 3u &&
+           s_vbl_next_us == 66733u && !s_pending_vblanks,
+           "#6101 two more periods including carry, then one us to the deadline");
+}
+
+static void test_idle_edge_cadence(void) {
+    for (int mode = 0; mode < 4; mode++) {
+        reset_sched();
+        ff_reset();
+        begin_clock_fixture(mode >= 2, 0u);
+        s_det_clock = mode == 1;
+        s_vbl_next_ns = 16683333u;
+        s_vbl_next_us = 16683u;
+        s_vbl_event_period_rem = s_vbl_period_rem = 20000u;
+        int saved = g_ace_on;
+        g_ace_on = mode == 3;
+        ace_ff_hold(g_ace_on);
+        g_test_body = edge_guest;
+        expect(sched_run(END_ENTRY, 0u, 0u) == 0 && s_vbl_count >= 3u,
+               "#6101 edge guest completed");
+        if (mode == 3) expect(sched_fast_forward_on(), "#6101 paced fast forward active");
+        g_ace_on = saved;
+    }
+    ff_reset();
+    s_det_clock = 0;
+    s_host_ns_fn = NULL;
+}
+
 /* The keys change nothing in an Authentic run or on the turbo clock. In an Enhanced or Ace run
  * on the paced clock, guest time runs SCHED_FAST_FORWARD_SPEED times the host clock from the
  * VBLANK that applies it, continuous across each change, VBLANK waits take that share of host
@@ -7590,7 +10440,7 @@ static void test_fast_forward_paces_the_guest_clock(void) {
     expect(s_ff_pace_anchor_ns == host_at_switch,
            "fast forward: guest time is continuous where it starts");
     expect(g_test_host_ns - host_at_switch ==
-               (deadline - host_at_switch) / SCHED_FAST_FORWARD_SPEED,
+               1u + (deadline - host_at_switch - 1u) / SCHED_FAST_FORWARD_SPEED,
            "fast forward: the VBLANK wait takes the fast-forward share of host time");
     const uint64_t p0 = pace_ns();
     const uint64_t h0 = g_test_host_ns;
@@ -7620,6 +10470,14 @@ static void test_fast_forward_paces_the_guest_clock(void) {
     vblank_pace();
     expect(sched_fast_forward_on() && sched_fast_forward_epoch() == 2u,
            "fast forward: the toggle starts it again");
+    /* In an online room the game runs at a PSP's speed (#5841). */
+    ace_online_room(1);
+    vblank_pace();
+    expect(!sched_fast_forward_on(), "fast forward: joining an online room stops it");
+    ace_online_room(0);
+    vblank_pace();
+    expect(sched_fast_forward_on() && sched_fast_forward_epoch() == 3u,
+           "fast forward: the toggle that was on works again after the room");
     ace_ff_toggle();
     vblank_pace();
     expect(!sched_fast_forward_on(), "fast forward: the toggle stops it");
@@ -7649,6 +10507,914 @@ static void test_fast_forward_paces_the_guest_clock(void) {
     ff_reset();
     s_host_ns_fn = NULL;
     g_ace_on = ace_was;
+}
+
+/* #2579: SR_FAST_FORWARD_SPEED chooses the speed the keys turn on, 2 to 8, and 3 without it. Guest
+ * time is continuous where it starts and stops, whatever the speed; an Authentic run and the
+ * deterministic and turbo clocks have none; automatic loading speed keeps its own.
+ * MUTANT: use SCHED_FAST_FORWARD_SPEED in vblank_pace -- every speed but 3 fails.
+ * MUTANT: do not clamp -- 1, 9 and -4 run at those speeds. */
+static void test_fast_forward_speed_is_a_setting(void) {
+    static const struct { const char *text; int number; uint32_t speed; } cells[] = {
+        {NULL, 1, 3u}, {"", 1, 3u}, {"2", 1, 2u}, {"5", 1, 5u}, {"8", 1, 8u}, {"1", 1, 2u},
+        {"0", 1, 2u}, {"-4", 1, 2u}, {"9", 1, 8u}, {"99999999999999999999", 1, 8u},
+        {"fast", 0, 3u}, {"4x", 0, 3u},
+    };
+    const int ace_was = g_ace_on;
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
+        uint32_t speed = 0u;
+        expect(sched_ff_speed_parse(cells[i].text, &speed) == cells[i].number &&
+                   speed == cells[i].speed,
+               "fast-forward speed: a number goes to the nearest of 2 to 8, anything else to 3");
+        pause_test_set_env("SR_FAST_FORWARD_SPEED", cells[i].text);
+        sched_ff_setup();
+        pause_test_set_env("SR_FAST_FORWARD_SPEED", NULL);
+        expect(s_ff_setting == cells[i].speed, "fast-forward speed: read from the environment");
+
+        reset_sched();
+        ff_reset();
+        begin_clock_fixture(1, 0u);
+        disable_vblank_sources();
+        s_det_clock = 0;
+        g_ace_on = 1;
+        set_host_us(1000u);
+        ace_ff_hold(1);
+        const uint64_t before = pace_ns();
+        s_vbl_next_ns = 0u;                 /* overdue: no wait at the switch */
+        vblank_pace();
+        expect(sched_fast_forward_speed() == speed && pace_ns() == before,
+               "fast-forward speed: guest time is continuous where it starts");
+        g_test_host_ns += 7000000u;
+        expect(pace_ns() == before + 7000000ull * speed,
+               "fast-forward speed: guest time runs that many times the host clock");
+        const uint64_t at_stop = pace_ns();
+        ace_ff_hold(0);
+        s_vbl_next_ns = 0u;
+        vblank_pace();
+        expect(sched_fast_forward_speed() == 1u && pace_ns() == at_stop,
+               "fast-forward speed: guest time is continuous where it stops");
+    }
+
+    s_ff_setting = 5u;
+    for (int i = 0; i < 3; i++) {           /* Authentic, the deterministic clock, the turbo clock */
+        reset_sched();
+        ff_reset();
+        begin_clock_fixture(i != 2, 0u);
+        disable_vblank_sources();
+        g_ace_on = i != 0;
+        s_det_clock = i == 1;
+        ace_ff_hold(1);
+        vblank_pace();
+        expect(sched_fast_forward_speed() == 1u,
+               "fast-forward speed: none in Authentic or on the deterministic or turbo clock");
+        s_det_clock = 0;
+    }
+    ff_reset();
+    s_ff_setting = SCHED_FAST_FORWARD_SPEED;
+    s_host_ns_fn = NULL;
+    g_ace_on = ace_was;
+}
+
+/* ---- the pace on a screen near 60 Hz (#5856, #4298) ------------------------------------------
+ * A made-up screen on the test clock: it refreshes every period_ns, shows the next picture of a
+ * FIFO queue at each refresh and has room for two waiting ones, or as many as screen.room says. It can
+ * hold each picture for hold_ns first (a compositor, or a GPU still at work); a held picture keeps
+ * its place in the queue. One that finds no room is dropped, as a present that never waits is. The game hands a picture over up to 1.5 ms after each
+ * VBLANK, and each one's time on the screen is noticed up to 0.3 ms late. */
+typedef struct {
+    double   period_ns, next_ns;
+    double   variable_min_ns;       /* above 0: a picture is shown when it comes, this far apart */
+    double   hold_ns;               /* a picture is ready for a refresh this long after it came */
+    uint64_t queue[4];              /* when each waiting picture was handed over */
+    unsigned waiting, steps;        /* steps: refreshes one picture should stay */
+    unsigned stayed;                /* refreshes of the picture on the screen so far */
+    unsigned uneven, dropped;       /* pictures that stayed longer or shorter; not shown */
+    int      counting;
+    SrScreen screen;
+    SrShown  shown[32];
+    unsigned shown_n;
+    uint32_t rng;
+    double   audio_rate;
+    double   slow_ns;               /* the next picture shown is ready this much later, once */
+    uint64_t late_ns;               /* the next picture comes this much later, once */
+    unsigned every, vblank;         /* every above 1: a new picture at every so many VBLANKs */
+    double   waited_ns;             /* from hand-over to screen, summed over waited_n pictures */
+    unsigned waited_n;
+} FakeScreen;
+static FakeScreen g_screen;
+
+static uint64_t screen_random(uint64_t below) {
+    g_screen.rng = g_screen.rng * 1664525u + 1013904223u;
+    return (uint64_t)(g_screen.rng >> 8) % below;
+}
+
+static void screen_put(uint64_t queued, double shown) {
+    if (g_screen.shown_n < 32u)
+        g_screen.shown[g_screen.shown_n++] = (SrShown){ queued, (uint64_t)shown + screen_random(300000u) };
+}
+
+static void screen_run_to(uint64_t now) {
+    if (g_screen.variable_min_ns > 0.0) return;
+    for (; g_screen.next_ns <= (double)now; g_screen.next_ns += g_screen.period_ns) {
+        if (!g_screen.waiting || (double)g_screen.queue[0] + g_screen.hold_ns + g_screen.slow_ns > g_screen.next_ns) {
+            g_screen.stayed++;
+            continue;
+        }
+        if (g_screen.counting && g_screen.stayed != g_screen.steps) g_screen.uneven++;
+        g_screen.stayed = 1u;
+        screen_put(g_screen.queue[0], g_screen.next_ns);
+        g_screen.waited_ns += g_screen.next_ns - (double)g_screen.queue[0];
+        g_screen.waited_n++;
+        g_screen.slow_ns = 0.0;
+        g_screen.waiting--;
+        memmove(g_screen.queue, g_screen.queue + 1, g_screen.waiting * sizeof(g_screen.queue[0]));
+    }
+}
+
+static void screen_present(uint64_t now) {
+    screen_run_to(now);
+    if (g_screen.variable_min_ns > 0.0) {
+        const double at = (double)now > g_screen.next_ns ? (double)now : g_screen.next_ns;
+        screen_put(now, at);
+        g_screen.next_ns = at + g_screen.variable_min_ns;
+    } else if (g_screen.waiting < g_screen.screen.room) {
+        g_screen.queue[g_screen.waiting++] = now;
+    } else if (g_screen.counting) {
+        g_screen.dropped++;
+    }
+}
+
+static unsigned screen_take(SrShown *out, unsigned cap, SrScreen *screen) {
+    const unsigned n = g_screen.shown_n < cap ? g_screen.shown_n : cap;
+    memcpy(out, g_screen.shown, n * sizeof(*out));
+    g_screen.shown_n -= n;
+    memmove(g_screen.shown, g_screen.shown + n, g_screen.shown_n * sizeof(*out));
+    *screen = g_screen.screen;
+    return n;
+}
+
+static void screen_audio_rate(double rate) { g_screen.audio_rate = rate; }
+
+static double g_queue_frames, g_queue_min, g_queue_max;   /* a sound queue in and out by the clocks */
+
+/* `seconds` of guest time, one VBLANK and one picture at a time. */
+static void screen_play(unsigned seconds) {
+    const uint64_t end = s_vtime_us + (uint64_t)seconds * 1000000u;
+    while (s_vtime_us < end) {
+        const uint64_t host = g_test_host_ns, guest = s_vtime_us;
+        const uint64_t due = s_vbl_next_us;
+        vblank_pace();
+        /* After a picture that is late by more than a period the pacer catches up without a wait. */
+        if (s_ff_speed == 1u && g_test_host_ns != host && s_vtime_us < due) expect(0, "screen: every wait reaches its VBLANK");
+        s_pending_vblanks = 0u;
+        g_test_host_ns += screen_random(1500000u) + g_screen.late_ns;
+        g_screen.late_ns = 0u;
+        if (g_screen.every < 2u || g_screen.vblank++ % g_screen.every == 0u) screen_present(g_test_host_ns);
+        vtime_refresh();
+        /* The rate as the output keeps it, in whole Hz (audio_sdl3.c). */
+        const double hz = (double)(int)(g_screen.audio_rate * 44100.0 + 0.5);
+        g_queue_frames += (double)(s_vtime_us - guest) * 44100.0 / 1e6 -
+                          (double)(g_test_host_ns - host) * hz / 1e9;
+        if (g_queue_frames < g_queue_min) g_queue_min = g_queue_frames;
+        if (g_queue_frames > g_queue_max) g_queue_max = g_queue_frames;
+    }
+}
+
+static SrPauseHost g_screen_host;
+
+static void screen_begin(double hz, double named_hz, unsigned steps, double phase, int ace) {
+    reset_sched();
+    ff_reset();
+    begin_clock_fixture(1, 1000000u);
+    s_clock_epoch_ns = s_vbl_next_ns = g_test_host_ns;
+    s_det_clock = 0;
+    s_pace_period3 = PACE_PSP_PERIOD3;
+    s_pace_follows = 0;
+    memset(&s_screen, 0, sizeof(s_screen));
+    memset(&g_screen, 0, sizeof(g_screen));
+    g_screen.period_ns = 1e9 / hz;
+    g_screen.next_ns = (double)g_test_host_ns + phase * g_screen.period_ns;
+    g_screen.steps = steps;
+    g_screen.rng = 0x5856u;
+    g_screen.audio_rate = 1.0;
+    g_screen.screen = (SrScreen){ (uint64_t)(1e9 / named_hz), 1u, 2u };
+    g_screen_host = (SrPauseHost){ .take_shown = screen_take, .audio_rate = screen_audio_rate };
+    sr_sched_pause_host = &g_screen_host;
+    g_queue_frames = g_queue_min = g_queue_max = 0.0;
+    g_ace_on = ace;
+}
+
+static void screen_end(int ace_was) {
+    sr_sched_pause_host = NULL;
+    s_pace_period3 = PACE_PSP_PERIOD3;
+    s_pace_follows = 0;
+    memset(&s_screen, 0, sizeof(s_screen));
+    ff_reset();
+    s_host_ns_fn = NULL;
+    g_ace_on = ace_was;
+}
+
+/* Ten minutes on each screen, the first 20 seconds of them not counted, wherever the first refresh
+ * falls. A followed screen shows every picture for the same number of refreshes and the sound queue
+ * stays level; at the PSP's rate, as in an Authentic run, about 35 pictures of a 60 Hz screen stay
+ * twice as long.
+ * MUTANT: return PACE_PSP_PERIOD3 from screen_pace_period3 -- 35 uneven pictures at 60 Hz.
+ * MUTANT: leave m->lean at 0 -- thousands of uneven pictures at 120 Hz in one phase of the four. */
+static void test_pace_follows_a_screen_near_the_psps_rate(void) {
+    static const struct { double hz, named; unsigned steps; int ace, follows; } cases[] = {
+        { 60.0, 60.0, 1, 1, 1 },     { 120.0, 120.0, 2, 1, 1 },   { 240.0, 240.0, 4, 1, 1 },
+        { 59.99, 60.0, 1, 1, 1 },    { 60.0, 59.94, 1, 1, 1 },    { 119.95, 120.0, 2, 1, 1 },
+        { 59.0, 59.0, 1, 1, 0 },     { 61.0, 61.0, 1, 1, 0 },     { 144.0, 144.0, 2, 1, 0 },
+        { 60000.0 / 1001.0, 60.0, 1, 1, 0 }, { 60.0, 60.0, 1, 0, 0 },
+    };
+    const int ace_was = g_ace_on;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        for (unsigned p = 0; p < 4u; p++) {
+            char what[160];
+            screen_begin(cases[i].hz, cases[i].named, cases[i].steps, (double)p / 4.0 + 0.01, cases[i].ace);
+            screen_play(20u);
+            g_screen.counting = 1;
+            const uint64_t host = g_test_host_ns, guest = s_vtime_us;
+            g_queue_min = g_queue_max = g_queue_frames;
+            screen_play(600u);
+            const double rate = (double)(s_vtime_us - guest) * 1000.0 / (double)(g_test_host_ns - host);
+            const double want = cases[i].follows
+                ? cases[i].hz / cases[i].steps / (60000.0 / 1001.0) : 1.0;
+            snprintf(what, sizeof what, "screen %.2f Hz (ace %d, phase %u): %u uneven, %u dropped, rate %.7f "
+                     "(want %.7f), sound queue %.0f to %.0f", cases[i].hz, cases[i].ace, p, g_screen.uneven,
+                     g_screen.dropped, rate, want, g_queue_min, g_queue_max);
+            printf("%s\n", what);
+            expect(rate > want - 0.00002 && rate < want + 0.00002, what);
+            expect(g_queue_max - g_queue_min < 1000.0, what);
+            if (cases[i].follows) expect(g_screen.uneven == 0u && g_screen.dropped == 0u, what);
+            else expect(s_pace_period3 == PACE_PSP_PERIOD3 && !s_pace_follows && pace_ns() == g_test_host_ns, what);
+            if (!cases[i].ace) expect(g_screen.uneven >= 33u, what);
+        }
+    }
+    screen_end(ace_was);
+}
+
+/* What ends the pace that follows the screen, each without a jump of guest time: another screen, no
+ * screen to pace by (VSync off, a recording), fast forward, a room, a rate that turns variable. A
+ * pause and the host times other code asks for stay exact while it is followed. */
+static void test_pace_leaves_the_screen_without_a_jump(void) {
+    const int ace_was = g_ace_on;
+    pause_test_set_env("SR_ADHOC_ENABLED", NULL);
+    screen_begin(60.0, 60.0, 1u, 0.3, 1);
+    screen_play(3u);
+    expect(!s_pace_follows, "screen: the PSP's rate until the screen is measured");
+    screen_play(60u);
+    expect(s_pace_follows && g_screen.audio_rate > 1.0005,
+           "screen: a 60 Hz screen is followed, and the sound with it");
+    expect(sched_vblank_period_ns() == s_pace_period3 / 3u, "screen: the presenter's and the pad's period");
+
+    /* A wait for guest time ends at it, not before and not a microsecond of guest time later. */
+    for (unsigned us = 1u; us < 40000u; us += 777u) {
+        const uint64_t target = host_us() + us;
+        sleep_until_us(target);
+        if (host_us() != target) expect(0, "screen: a wait ends at its guest time");
+    }
+    s_vbl_latch_ns = g_test_host_ns;
+    const uint64_t deadline = sched_vblank_deadline_ns(), before_ns = g_test_host_ns;
+    g_test_host_ns = deadline;
+    expect(deadline > before_ns && host_us() >= s_vbl_next_us, "screen: the next VBLANK's host time");
+
+    /* The preemption timer's deadline is a host time, and it moves with the rate.
+     * MUTANT: drop sched_preempt_timer_rearm() from pace_set_period -- it keeps the old rate's. */
+    s_preempt_timer_mode = SCHED_PREEMPT_TIMER_MANUAL;
+    s_preempt_timer_at_ns = s_preempt_timer_published = UINT64_MAX;
+    s_cur = mk(0x3a0u, TH_RUNNING, 32);
+    const int waiter = mk(0x3a1u, TH_WAIT_DELAY, 16);
+    s_tcb[waiter].wake = host_us() + 1000000u;
+    sched_preempt_timer_arm();
+    const uint64_t at_screens_rate = s_preempt_timer_at_ns;
+    const uint32_t screens = s_pace_period3;
+    pace_set_period(PACE_PSP_PERIOD3, 0);
+    expect(s_preempt_timer_at_ns > at_screens_rate + 400000u &&
+               s_preempt_timer_at_ns == sched_preempt_timer_host_ns(s_tcb[waiter].wake),
+           "screen: the preemption timer's deadline moves with the rate");
+    pace_set_period(screens, 1);
+    s_preempt_timer_mode = SCHED_PREEMPT_TIMER_OFF;
+    s_preempt_timer_at_ns = s_preempt_timer_published = UINT64_MAX;
+    s_cur = -1;
+    s_ntcb = 0;
+
+    /* A pause takes no guest time, however long. */
+    const uint64_t paused_at = pace_ns() - s_clock_epoch_ns;
+    const uint64_t t0 = sched_pause_begin();
+    g_test_host_ns += 7777777777ull;
+    sched_pause_end(t0, SR_PAUSE_EXIT_RESUME);
+    expect(pace_ns() - s_clock_epoch_ns == paused_at, "screen: no guest time passes while paused");
+    screen_run_to(g_test_host_ns);
+
+    /* Fast forward runs from the PSP's rate; the screen is followed again after it. */
+    ace_ff_hold(1);
+    screen_play(1u);
+    expect(sched_fast_forward_on() && s_pace_period3 == PACE_PSP_PERIOD3 && g_screen.audio_rate == 1.0,
+           "screen: fast forward keeps the PSP's period");
+    ace_ff_hold(0);
+    screen_play(10u);
+    expect(s_pace_follows, "screen: followed again after fast forward");
+
+    pause_test_set_env("SR_ADHOC_ENABLED", "1");
+    screen_play(1u);
+    expect(s_pace_period3 == PACE_PSP_PERIOD3 && g_screen.audio_rate == 1.0,
+           "screen: a room keeps the PSP's rate on both sides");
+    pause_test_set_env("SR_ADHOC_ENABLED", NULL);
+    screen_play(1u);
+    expect(s_pace_follows, "screen: followed without a room");
+
+    /* The window moves to another screen: measured anew, guest time where it stood. */
+    g_screen.screen.epoch++;
+    const uint64_t at_change = pace_ns();
+    pace_follow_screen();
+    expect(!s_pace_follows && pace_ns() == at_change,
+           "screen: another screen starts from the PSP's rate, without a jump");
+    screen_play(3u);
+    expect(!s_pace_follows, "screen: and is measured before it is followed");
+    screen_play(3u);
+    expect(s_pace_follows, "screen: then followed");
+
+    const SrScreen screen = g_screen.screen;
+    g_screen.screen.period_ns = 0u;
+    pace_follow_screen();
+    expect(!s_pace_follows, "screen: none to pace by, the PSP's rate");
+    g_screen.screen = screen;
+
+    /* The followed screen turns variable: it now shows what the pace gives it. */
+    screen_play(6u);
+    expect(s_pace_follows, "screen: followed before it turns variable");
+    g_screen.variable_min_ns = 1e9 / 120.0;
+    g_screen.next_ns = (double)g_test_host_ns;
+    unsigned left = 0u;
+    for (unsigned s = 0u; s < 120u; s++) {
+        screen_play(1u);
+        if (s >= 12u && s_pace_follows) left++;
+    }
+    expect(left == 0u, "screen: a variable rate is left for the PSP's");
+
+    /* The same behind a pause, so that no picture off the line gives it away: the screen then seems
+     * to run at the pace, which leans on after itself.
+     * MUTANT: drop the SCREEN_MOVED test in screen_measure
+     * -- followed for one fit, four seconds, longer. */
+    screen_begin(60.0, 60.0, 1u, 0.3, 1);
+    screen_play(60u);
+    expect(s_pace_follows, "screen: followed before the pause it turns variable in");
+    const uint64_t t1 = sched_pause_begin();
+    g_test_host_ns += 1000000000ull;
+    sched_pause_end(t1, SR_PAUSE_EXIT_RESUME);
+    screen_run_to(g_test_host_ns);
+    g_screen.variable_min_ns = 1e9 / 120.0;
+    g_screen.next_ns = (double)g_test_host_ns;
+    unsigned until = 0u;
+    for (unsigned s = 1u; s <= 60u; s++) {
+        screen_play(1u);
+        if (s_pace_follows) until = s;
+    }
+    printf("screen: a rate that turns variable in a pause is followed for %u s more\n", until);
+    expect(until <= 10u, "screen: a rate that turns variable in a pause is left for the PSP's");
+
+    /* A variable screen from the start, whichever rate its mode names. */
+    static const double named[] = { 60.0, 120.0, 144.0, 165.0, 240.0 };
+    for (size_t i = 0; i < sizeof named / sizeof named[0]; i++) {
+        screen_begin(named[i], named[i], 1u, 0.3, 1);
+        g_screen.variable_min_ns = 1e9 / (named[i] > 60.0 ? named[i] : 75.0);
+        for (unsigned s = 0u; s < 60u; s++) {
+            screen_play(1u);
+            expect(!s_pace_follows, "screen: a variable rate is never followed");
+        }
+    }
+    screen_end(ace_was);
+}
+
+/* The mean time from hand-over to screen over the next ten seconds, in milliseconds. */
+static double screen_mean_wait_ms(void) {
+    g_screen.waited_ns = 0.0;
+    g_screen.waited_n = 0u;
+    screen_play(10u);
+    return g_screen.waited_n ? g_screen.waited_ns / 1e6 / (double)g_screen.waited_n : 1e9;
+}
+
+/* How long pictures wait for the screen: two thirds of a refresh, and a refresh too many, from an
+ * unlucky start or one late picture, is worked off without another uneven picture.
+ * MUTANT: take `whole` out of screen_fit -- 27.6 ms on a 60 Hz screen to the end of the run. */
+static void test_pace_works_off_a_refresh_too_many(void) {
+    static const struct { double hz, named; unsigned steps; double most_ms; } cases[] = {
+        { 60.0, 60.0, 1u, 13.0 }, { 59.99, 60.0, 1u, 13.0 }, { 120.0, 120.0, 2u, 6.5 },
+    };
+    static const uint64_t late[] = { 0u, 12000000u, 25000000u, 40000000u };
+    const int ace_was = g_ace_on;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        for (unsigned p = 0; p < 4u; p++) {
+            for (size_t l = 0; l < sizeof late / sizeof late[0]; l++) {
+                char what[200];
+                screen_begin(cases[i].hz, cases[i].named, cases[i].steps, (double)p / 4.0 + 0.01, 1);
+                screen_play(50u);
+                const double before = screen_mean_wait_ms();
+                g_screen.counting = 1;
+                g_screen.late_ns = late[l];
+                const double hit = screen_mean_wait_ms();
+                screen_play(40u);
+                const double after = screen_mean_wait_ms();
+                snprintf(what, sizeof what, "screen %.2f Hz (phase %u, one picture %.0f ms late): waits %.1f ms, "
+                         "then %.1f, then %.1f; %u uneven, %u dropped", cases[i].hz, p, (double)late[l] / 1e6,
+                         before, hit, after, g_screen.uneven, g_screen.dropped);
+                printf("%s\n", what);
+                expect(before < cases[i].most_ms && after < cases[i].most_ms, what);
+                expect(late[l] ? g_screen.uneven + g_screen.dropped <= 4u
+                               : g_screen.uneven == 0u && g_screen.dropped == 0u, what);
+            }
+        }
+    }
+    screen_end(ace_was);
+}
+
+/* A screen that holds every picture for most of a refresh or longer: its shortest wait is learned
+ * with two missed refreshes and kept for ten minutes. The pace does not try again every half minute, a
+ * late picture later is still worked off, and a game with a picture every second VBLANK never
+ * misses. Where a missed refresh needs more room than the queue has, pictures are dropped until the
+ * pace is off that wait again, but never after it.
+ * MUTANT: never set m->least -- an uneven picture about every 20 seconds.
+ * MUTANT: drop the `every` case in screen_measure -- uneven pictures in the 30 a second game.
+ * MUTANT: always aim SCREEN_AHEAD above m->least -- thousands dropped at 1.3 refreshes, room for 2.
+ * MUTANT: count the whole refreshes in screen_fit from all pictures since the last fit -- pictures
+ * dropped for good at 0.8 refreshes with room for 2. */
+static void test_pace_learns_how_long_a_screen_holds_a_picture(void) {
+    static const struct { double hold; unsigned room, every, learned; } cases[] = {
+        { 0.6, 2u, 1u, 3u }, { 0.8, 2u, 1u, 2u }, { 1.0, 2u, 1u, 10u }, { 1.3, 2u, 1u, 10u }, { 1.0, 2u, 2u, 0u },
+        { 0.8, 3u, 1u, 2u }, { 1.0, 3u, 1u, 2u }, { 1.3, 3u, 1u, 2u }, { 2.0, 3u, 1u, 10u }, { 2.0, 4u, 1u, 2u },
+    };
+    const int ace_was = g_ace_on;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        for (unsigned p = 0; p < 4u; p++) {
+            char what[240];
+            screen_begin(60.0, 60.0, cases[i].every, (double)p / 4.0 + 0.01, 1);
+            g_screen.hold_ns = cases[i].hold * g_screen.period_ns;
+            g_screen.screen.room = cases[i].room;
+            g_screen.every = cases[i].every;
+            screen_play(20u);
+            g_screen.counting = 1;
+            screen_play(100u);
+            const unsigned learned = g_screen.uneven, dropped = g_screen.dropped;
+            screen_play(480u);
+            const unsigned later = g_screen.uneven - learned + g_screen.dropped - dropped;
+            /* The first try without the least wait falls in here. */
+            g_screen.uneven = g_screen.dropped = 0u;
+            screen_play(90u);
+            const unsigned tried = g_screen.uneven;
+            const double before = screen_mean_wait_ms();
+            g_screen.uneven = g_screen.dropped = 0u;
+            g_screen.late_ns = cases[i].every == 1u ? 14000000u : 0u;
+            screen_play(60u);
+            const double after = screen_mean_wait_ms();
+            snprintf(what, sizeof what, "screen that holds a picture %.1f refreshes, room for %u (phase %u, every %u): "
+                     "%u uneven, %u dropped, then %u in 8 minutes, %u at a new try, waits %.1f ms, after a late one %.1f; "
+                     "%u uneven, %u dropped for it",
+                     cases[i].hold, cases[i].room, p, cases[i].every, learned, dropped, later, tried, before,
+                     after, g_screen.uneven, g_screen.dropped);
+            printf("%s\n", what);
+            expect(later == 0u && learned <= cases[i].learned && dropped <= learned, what);
+            if (cases[i].learned <= 3u) expect(dropped == 0u, what);
+            expect(tried <= (cases[i].learned > 3u ? 40u : cases[i].every == 1u ? 1u : 0u), what);
+            expect(before < (cases[i].hold + 0.85) * 1000.0 / 60.0 && after < before + 1.5, what);
+            /* A refresh more than the queue has room for ends in a dropped picture as well. */
+            expect(g_screen.uneven <= (cases[i].learned > 3u ? 5u : cases[i].every == 1u ? 2u : 0u) &&
+                       g_screen.dropped <= (cases[i].learned > 3u ? 5u : 1u), what);
+        }
+    }
+    screen_end(ace_was);
+}
+
+/* The next `minutes` have no uneven or dropped picture, and then pictures wait as on a fast screen. */
+static void screen_expect_as_new(unsigned minutes, const char *after) {
+    char what[200];
+    g_screen.uneven = g_screen.dropped = 0u;
+    screen_play(minutes * 60u);
+    const double wait = screen_mean_wait_ms();
+    snprintf(what, sizeof what, "screen with room for %u, %u minutes after %s: waits %.1f ms, %u uneven, %u dropped",
+             g_screen.screen.room, minutes, after, wait, g_screen.uneven, g_screen.dropped);
+    printf("%s\n", what);
+    expect(wait < 13.0 && !g_screen.uneven && !g_screen.dropped, what);
+}
+
+/* Two pictures the GPU was slow with while one refresh too many is worked off say nothing of the
+ * screen either, and the wait comes down as before. */
+static void test_pace_takes_no_slow_picture_for_the_screen(void) {
+    const int ace_was = g_ace_on;
+    screen_begin(60.0, 60.0, 1u, 0.3, 1);
+    screen_play(60u);
+    g_screen.late_ns = 12000000u;
+    screen_play(5u);
+    g_screen.slow_ns = 2.0 * g_screen.period_ns;
+    screen_play(9u);
+    g_screen.slow_ns = 2.5 * g_screen.period_ns;
+    screen_play(62u);
+    const double wait = screen_mean_wait_ms();
+    expect(s_screen.least == 0.0 && wait < 13.0, "screen: two slow pictures while a refresh is worked off");
+    screen_end(ace_was);
+}
+
+/* A picture that waited `wait` refreshes, shown `refreshes` after the one before it. */
+static void screen_watch(ScreenMeter *m, double wait, uint64_t refreshes) {
+    const uint64_t shown = m->pic[m->n - 1u].shown_ns + refreshes * 16666667u;
+    const SrShown pic = { shown - (uint64_t)(wait * 16666667.0), shown };
+    screen_watch_wait(m, pic, refreshes);
+    m->pic[m->n++] = pic;
+}
+
+/* Pictures shown one to a refresh, their waits getting shorter from `from` to `to`: 0.7 of a refresh
+ * takes longer than SCREEN_SPAN_NS, so what was shown before that no longer counts. */
+static void screen_watch_down(ScreenMeter *m, double from, double to) {
+    for (double wait = from; wait > to; wait -= 0.0025) screen_watch(m, wait, 1u);
+}
+
+/* What counts as a missed refresh, and which two of them make a least wait.
+ * MUTANT: drop the SCREEN_NOISE test of a missed wait, the SCREEN_SAME_WAIT test of two, the
+ * SCREEN_MISS_NS test, or either of the two tests for a picture shown sooner -- one line each. */
+static void test_pace_what_a_missed_refresh_says(void) {
+    static ScreenMeter m;
+    for (unsigned c = 0u; c < 5u; c++) {
+        memset(&m, 0, sizeof(m));
+        m.period_ns = 16666667.0;
+        m.screen.room = 4u;
+        m.pic[m.n++] = (SrShown){ 1000000000000ull, 1000000000000ull + 26666667ull };
+        screen_watch_down(&m, 1.60, 1.505);
+        if (c == 0u) {
+            screen_watch(&m, 2.58, 2u);   /* 1.51 was shown in time just before: this one was slow */
+            expect(m.missed == 0.0, "screen: sooner pictures before a slow one tell it from a missed refresh");
+            continue;
+        }
+        screen_watch(&m, 2.50, 2u);
+        expect(m.missed > 1.49 && m.missed < 1.51 && m.least == 0.0, "screen: one missed refresh is no least wait");
+        if (c == 1u) {
+            screen_watch_down(&m, 2.49, 1.805);
+            screen_watch(&m, 2.80, 2u);
+            expect(m.least == 0.0 && m.missed > 1.79, "screen: nor are two at different waits");
+        } else if (c == 2u) {
+            screen_watch_down(&m, 2.49, 1.505);
+            m.missed_ns -= SCREEN_MISS_NS;
+            screen_watch(&m, 2.50, 2u);
+            expect(m.least == 0.0, "screen: nor two more than a minute apart");
+        } else if (c == 3u) {
+            screen_watch_down(&m, 2.49, 1.405);
+            expect(m.missed == 0.0, "screen: a picture shown sooner disproves the missed wait");
+        } else {
+            screen_watch_down(&m, 2.49, 1.505);
+            screen_watch(&m, 2.50, 2u);
+            expect(m.least > 1.49 && m.least < 1.52, "screen: two at the same wait are the least wait");
+            screen_watch(&m, 1.49, 1u);
+            expect(m.least > 1.49, "screen: which a picture as soon as that does not change");
+            screen_watch(&m, 1.40, 1u);
+            expect(m.least == 0.0, "screen: and one shown sooner disproves");
+        }
+    }
+}
+
+/* What was slow for a while is not taken for the screen's own for good: pictures the GPU was slow
+ * with, a scene too heavy for it, pictures the game handed over late, and another screen.
+ * MUTANT: drop the retry in screen_measure -- a heavy scene's wait stays to the end of the run.
+ * MUTANT: drop the test for a picture far below the soonest in screen_watch_wait
+ * -- a late picture every five seconds is taken for the screen. */
+static void test_pace_forgets_what_was_slow_for_a_while(void) {
+    static const unsigned gaps[] = { 60u, 960u };
+    static const double heavy[] = { 0.8, 1.3 };
+    const int ace_was = g_ace_on;
+    for (unsigned room = 2u; room <= 3u; room++) {
+        for (size_t i = 0; i < 2u; i++) {
+            /* A refresh too many, and while it is worked off a picture two refreshes late; twice. */
+            screen_begin(60.0, 60.0, 1u, 0.26, 1);
+            g_screen.screen.room = room;
+            g_screen.counting = 1;
+            screen_play(60u);
+            for (unsigned pair = 0u; pair < 2u; pair++) {
+                g_screen.late_ns = 12000000u;
+                screen_play(5u);
+                g_screen.slow_ns = 2.0 * g_screen.period_ns;
+                screen_play(gaps[i]);
+            }
+            expect(s_screen.least == 0.0, "screen: two slow pictures are not the screen's least wait");
+            screen_expect_as_new(1u, "two pairs of slow pictures");
+
+            screen_begin(60.0, 60.0, 1u, 0.26, 1);
+            g_screen.screen.room = room;
+            g_screen.counting = 1;
+            screen_play(60u);
+            /* The second scene is over as soon as the first: only a try that fails puts the next off.
+             * MUTANT: never set m->retry_after_ns back -- twenty minutes after the second. */
+            for (unsigned scene = 0u; scene < 2u; scene++) {
+                g_screen.hold_ns = heavy[i] * g_screen.period_ns;
+                screen_play(90u);
+                expect(s_screen.least > heavy[i] - 0.02 && s_screen.least < heavy[i] + 0.1,
+                       "screen: a heavy scene's wait is learned");
+                g_screen.hold_ns = 0.0;
+                screen_expect_as_new(11u, "a heavy scene");
+            }
+        }
+    }
+
+    screen_begin(60.0, 60.0, 1u, 0.26, 1);
+    screen_play(60u);
+    for (unsigned n = 0u; n < 20u; n++) {
+        g_screen.late_ns = 12000000u + screen_random(4000000u);
+        screen_play(5u);
+        expect(s_screen.least == 0.0, "screen: pictures that came late say nothing of the screen");
+    }
+    screen_play(50u);
+    g_screen.counting = 1;
+    screen_expect_as_new(1u, "a late picture every five seconds");
+
+    /* MUTANT: keep m->missed or m->least in pace_follow_screen -- the old screen's wait goes along. */
+    screen_begin(60.0, 60.0, 1u, 0.26, 1);
+    g_screen.screen.room = 3u;
+    g_screen.hold_ns = 1.3 * g_screen.period_ns;
+    screen_play(120u);
+    expect(s_screen.least > 1.2, "screen: the first screen's wait is learned");
+    s_screen.missed = 1.3;
+    g_screen.hold_ns = 0.0;
+    g_screen.screen.epoch++;
+    screen_play(1u);
+    expect(s_screen.least == 0.0 && s_screen.missed == 0.0, "screen: another screen starts without it");
+    screen_play(60u);
+    g_screen.counting = 1;
+    screen_expect_as_new(1u, "another screen");
+    screen_end(ace_was);
+}
+
+/* A screen that holds every picture for good pays one missed refresh for each try without its least
+ * wait, and the tries get rarer: after 10, 30 and 70 minutes.
+ * MUTANT: leave m->retry_after_ns at ten minutes -- five tries in the hour. */
+static void test_pace_tries_a_slow_screen_ever_less_often(void) {
+    const int ace_was = g_ace_on;
+    screen_begin(60.0, 60.0, 1u, 0.26, 1);
+    g_screen.screen.room = 3u;
+    g_screen.hold_ns = g_screen.period_ns;
+    screen_play(120u);
+    g_screen.counting = 1;
+    screen_play(3600u);
+    char what[120];
+    snprintf(what, sizeof what, "screen that holds a picture for good: %u uneven, %u dropped in an hour",
+             g_screen.uneven, g_screen.dropped);
+    printf("%s\n", what);
+    expect(g_screen.uneven == 2u && g_screen.dropped == 0u && s_screen.least > 0.9, what);
+    screen_end(ace_was);
+}
+
+/* The lean can bring the followed period to exactly the PSP's. The log goes by whether the screen is
+ * followed, not by the period.
+ * MUTANT: take `period3 != PACE_PSP_PERIOD3` for `follows` in pace_set_period. */
+static void test_pace_log_goes_by_the_screen_not_the_rate(void) {
+    const int ace_was = g_ace_on;
+    screen_begin(60.0, 60.0, 1u, 0.26, 1);
+    screen_play(20u);
+    expect(s_pace_follows, "screen: followed");
+    pace_set_period(PACE_PSP_PERIOD3, 1);
+    expect(s_pace_follows, "screen: still followed at a period that equals the PSP's");
+    pace_set_period(PACE_PSP_PERIOD3, 0);
+    expect(!s_pace_follows, "screen: not followed, at the same period");
+    screen_end(ace_was);
+}
+
+/* The rate a mode names is 0.1 % off the screen's own here, so the refreshes of a long time without
+ * pictures are miscounted: 16.7 s of it hide one. The count starts over, and the pace goes on.
+ * MUTANT: drop the SCREEN_GAP_NS restart in screen_shown -- the next fit gives the screen up. */
+static void test_pace_follows_on_after_a_long_gap(void) {
+    const int ace_was = g_ace_on;
+    screen_begin(60.0, 59.94, 1u, 0.3, 1);
+    screen_play(30u);
+    expect(s_pace_follows, "screen: followed before the gap");
+    const uint64_t t0 = sched_pause_begin();
+    g_test_host_ns += 16700000000ull;
+    sched_pause_end(t0, SR_PAUSE_EXIT_RESUME);
+    screen_run_to(g_test_host_ns);
+    unsigned lost = 0u;
+    for (unsigned s = 0u; s < 30u; s++) {
+        screen_play(1u);
+        if (!s_pace_follows) lost++;
+    }
+    expect(lost == 0u, "screen: and all the time after it");
+    screen_end(ace_was);
+}
+
+/* S19 (#4657): the away hold of #4515 with fast forward on. Both lifecycle edges come in one poll
+ * while guest time runs SCHED_FAST_FORWARD_SPEED times the host clock. The guest clock stands where
+ * the game left it, not the time away times the speed on: the read before the boundary leaves the
+ * time away out, and the hold, which runs at the host rate, takes out exactly the two seconds. Fast
+ * forward is still on, so the first VBLANK after the hold runs guest time at that speed again,
+ * continuous from where it stood.
+ * MUTANT: drop pace_set_speed(1u) from sched_pause_begin -- the hold runs at the fast-forward speed
+ *   and the guest comes back four seconds on. */
+static void test_pause_s19_away_hold_at_fast_forward_speed(void) {
+    const uint64_t MS = 1000000ull;
+    const int ace_was = g_ace_on;
+    pause_test_reset(1, 2000u);
+    ff_reset();
+    disable_vblank_sources();
+    s_det_clock = 0;
+    SrPauseHost host = s_pause_test_host;
+    host.take_away_periods = pause_test_take_away;
+    sr_sched_pause_host = &host;
+    g_test_gui_on = 0;
+    g_test_away_n = 0;
+    g_ace_on = 1;
+    ace_ff_toggle();
+    vblank_pace();
+    expect(sched_fast_forward_speed() == SCHED_FAST_FORWARD_SPEED, "S19 fast forward is on when the app leaves");
+    vtime_refresh();
+    const uint64_t left_us = host_us();
+    const uint64_t left_ns = g_test_host_ns;
+    g_test_host_ns += 2000u * MS;                    /* the poll blocked while the app was away */
+    test_report_away(left_ns, g_test_host_ns);
+    vtime_refresh();
+    expect(host_us() == left_us && s_vtime_us == left_us,
+           "S19 the read before the boundary leaves the time away out at the fast-forward speed");
+    expect(sched_pause_pending() && sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S19 the time away is one hold");
+    vtime_refresh();
+    expect(host_us() == left_us && s_vtime_us == left_us && sched_pause_total_ns() == 2000u * MS &&
+           sched_pause_count() == 1, "S19 the game stays held: the hold takes out the two seconds at the host rate");
+    expect(!sched_fast_forward_on(), "S19 the hold leaves guest time at the host rate until the next VBLANK");
+    vblank_pace();
+    expect(sched_fast_forward_speed() == SCHED_FAST_FORWARD_SPEED,
+           "S19 fast forward is still on: the first VBLANK after the hold applies it again");
+    const uint64_t resume_us = host_us();
+    g_test_host_ns += 3u * MS;
+    expect(host_us() - resume_us == 3000u * SCHED_FAST_FORWARD_SPEED,
+           "S19 after the hold, 3 ms of host time are SCHED_FAST_FORWARD_SPEED times that of guest time");
+    ff_reset();
+    sr_sched_pause_host = NULL;
+    s_host_ns_fn = NULL;
+    g_ace_on = ace_was;
+}
+
+/* S24 (#5929): leaving the app as Android's presenter tells it. The poll that sees the app leave
+ * returns, so backgrounded() shows it; SDL holds the next poll until the app is back or closed; and
+ * that poll reports the whole trip, whether or not a pause was open for it. In each case the guest
+ * clock after the trip is the clock before it, and the trip is one hold.
+ *
+ * MUTANT: count a period reported inside an open pause (drop the s_pause_active checks in
+ *   sched_away_take and sched_away_settle) -- the hold is taken out twice.
+ * MUTANT: drop the floor in pace_setup -- the START_LATE clock runs from before its own epoch.
+ * MUTANT: report no trip whose background showed between two polls (the presenter before #5929) --
+ *   the DISPATCH_OFF game gets the two seconds. */
+#define S24_AWAY_NS 2000000000ull
+static int g_s24_away, g_s24_closes, g_s24_quit;
+static uint64_t g_s24_left_ns, g_s24_quit_deadline_us;
+static unsigned g_s24_held_polls;
+
+static int s24_backgrounded(void) { return g_s24_away && !g_s24_quit; }
+static int s24_stop_requested(void) {
+    /* A quit gives the guest a window of its own time for its exit callback (hle.c). */
+    return g_pause_test_stop || (g_s24_quit && s_vtime_us >= g_s24_quit_deadline_us);
+}
+static void s24_leave(void) {
+    g_s24_away = 1;
+    g_s24_left_ns = g_test_host_ns;
+}
+/* The poll SDL holds. One that no return or close ends would run for ever, so the count is kept. */
+static void s24_held_poll(void) {
+    if (!s24_backgrounded()) return;
+    g_s24_held_polls++;
+    g_test_host_ns += S24_AWAY_NS;
+    if (g_s24_closes) {
+        g_s24_quit = 1;
+        g_s24_quit_deadline_us = s_vtime_us + 5000000u;
+    } else {
+        g_s24_away = 0;
+    }
+    test_report_away(g_s24_left_ns, g_test_host_ns);
+}
+
+static SrPauseHost g_s24_host;
+static void s24_begin(void) {
+    hold_test_reset();
+    ff_reset();
+    disable_vblank_sources();
+    g_s24_host = s_pause_test_host;
+    g_s24_host.backgrounded = s24_backgrounded;
+    g_s24_host.drain = s24_held_poll;
+    g_s24_host.take_away_periods = pause_test_take_away;
+    sr_sched_pause_host = &g_s24_host;
+    g_test_away_n = 0u;
+    g_s24_away = g_s24_closes = g_s24_quit = 0;
+    g_s24_held_polls = 0u;
+    vtime_refresh();
+}
+static void s24_end(void) {
+    hold_test_done();
+    ff_reset();
+    sr_sched_pause_host = NULL;
+    sr_sched_stop_requested = NULL;
+    s_host_ns_fn = NULL;
+}
+
+static uint64_t g_s24_seen_us;
+static void s24_read_and_stop(CpuState *s) {
+    (void)s;
+    vtime_refresh();
+    g_s24_seen_us = s_vtime_us;
+    g_pause_test_stop = 1;
+}
+
+static void s24_dispatch_off_body(CpuState *s) {
+    const uint64_t MS = 1000000ull;
+    s_dispatch_enabled = 0;
+    s24_leave();                                     /* a present's poll sees the app leave */
+    sr_yield(s);
+    expect(sched_pause_count() == 0u, "S24 a game with thread switching off is not paused there");
+    g_test_host_ns += 3u * MS;                       /* it goes on, and reads the clock */
+    vtime_refresh();
+    const uint64_t seen_us = s_vtime_us;
+    s24_held_poll();                                 /* its next present is held until the return */
+    vtime_refresh();
+    expect(s_vtime_us == seen_us && host_us() == seen_us,
+           "S24 with thread switching off the held poll is no guest time");
+    sr_yield(s);
+    expect(sched_pause_count() == 0u, "S24 the hold still waits for thread switching");
+    s_dispatch_enabled = 1;
+    sr_yield(s);
+    vtime_refresh();
+    expect(sched_pause_count() == 1u && s_vtime_us == seen_us &&
+           sched_pause_total_ns() == S24_AWAY_NS,
+           "S24 once switching is on, one hold takes out the time after the last read");
+    g_s24_seen_us = s_vtime_us;
+    g_pause_test_stop = 1;
+}
+
+static void test_pause_s24_leaving_the_app(void) {
+    enum { START, START_LATE, FAST_FORWARD, LOADEXEC, DISPATCH_OFF, CLOSED, CASES };
+    static const char *const names[CASES] = {
+        "before the game's first instruction", "before the game's clock starts",
+        "during fast forward", "just before the next program", "with thread switching off",
+        "and closing it" };
+    const uint64_t MS = 1000000ull;
+    const int ace_was = g_ace_on;
+    char message[160];
+    for (int c = 0; c < CASES; c++) {
+        s24_begin();
+        uint64_t want_us = s_vtime_us;
+        sr_sched_stop_requested = s24_stop_requested;
+        g_test_body = s24_read_and_stop;
+        g_s24_seen_us = UINT64_MAX;
+        switch (c) {
+        case START:
+            s24_leave();
+            (void)sched_run(QP_ENTRY, 0u, 0u);
+            break;
+        case START_LATE:
+            /* The first pump of the run sees the app leave, and only then is the clock set up. */
+            pause_test_set_env("SR_NOVBPACE", NULL);
+            s_away_floor_ns = 0u;
+            s24_leave();
+            g_test_host_ns += 7u * MS;
+            s_pace_on = -1;
+            pace_setup();
+            s_vtime_us = 0u;
+            disable_vblank_sources();
+            s24_held_poll();
+            want_us = 0u;
+            (void)sched_run(QP_ENTRY, 0u, 0u);
+            break;
+        case FAST_FORWARD:
+            g_ace_on = 1;
+            ace_ff_toggle();
+            vblank_pace();
+            vtime_refresh();
+            want_us = s_vtime_us;
+            expect(sched_fast_forward_speed() == SCHED_FAST_FORWARD_SPEED, "S24 fast forward is on");
+            s24_leave();
+            (void)sched_run(QP_ENTRY, 0u, 0u);
+            expect(ace_ff_requested(), "S24 fast forward is still asked for after the return");
+            break;
+        case LOADEXEC:
+            s24_leave();
+            expect(sched_reset_for_loadexec(), "S24 LoadExec resets the scheduler while the app is away");
+            (void)sched_run(LOAD_EXEC_RESET_NEXT_ENTRY, 0u, 0u);
+            break;
+        case DISPATCH_OFF:
+            g_test_body = s24_dispatch_off_body;
+            want_us += 3000u;
+            (void)sched_run(QP_ENTRY, 0u, 0u);
+            break;
+        default:
+            g_s24_closes = 1;
+            s24_leave();
+            (void)sched_run(QP_ENTRY, 0u, 0u);
+            expect(g_s24_quit && s_vtime_us < g_s24_quit_deadline_us,
+                   "S24 a closed game gets its own time to finish");
+            g_pause_test_stop = 0;
+            g_test_host_ns += 5000u * MS;
+            vtime_refresh();
+            expect(!sched_pause_pending() && s24_stop_requested(),
+                   "S24 a closed game that does not finish is stopped after that time");
+            break;
+        }
+        (void)snprintf(message, sizeof message, "S24 leaving %s moves no guest time", names[c]);
+        expect(g_s24_seen_us == want_us, message);
+        (void)snprintf(message, sizeof message, "S24 leaving %s is one hold", names[c]);
+        expect(sched_pause_count() == 1u && sched_pause_total_ns() == S24_AWAY_NS &&
+               g_s24_held_polls == 1u && !sched_pause_pending() && !g_test_away_n, message);
+        s24_end();
+        g_ace_on = ace_was;
+    }
 }
 
 static int g_auto_load_silent = 1;
@@ -7858,8 +11624,8 @@ static void test_ace_readout_display_service(ReadoutCase scenario) {
                after.new_frames - before.new_frames == 14u,
                "#2960 held-service control really is behind");
         expect(view.pc_limited && !view.gpu_limited &&
-               strcmp(view.text, "\xE2\x96\xB2 70%  14 FPS  PC LIMITED") == 0,
-               "#2960 real service shortfall is PC LIMITED");
+               strcmp(view.text, "\xE2\x96\xB2 70%  14 FPS  DEVICE LIMITED") == 0,
+               "#2960 real service shortfall is DEVICE LIMITED");
         scheduler_service_pending();
         expect(g_test_handler_calls - callbacks == 60u && s_pending_vblanks == 0u,
                "#2960 held episodes are delivered normally at recovery");
@@ -8025,7 +11791,7 @@ static unsigned long long hold_test_pc_limited_seconds(void) {
 /* A window hold is a pause for the speed readout too (docs/ENHANCEMENT_CONTRACT.md, "A pause
  * resets the readout window"): the readout window open when the hold began is discarded, and the
  * first flip after it starts a fresh one. Judged across the hold, the window would set three
- * seconds of wall time against half a second of display periods and warn PC LIMITED. */
+ * seconds of wall time against half a second of display periods and warn DEVICE LIMITED. */
 static void test_hold_h12_hold_resets_the_readout_window(void) {
     static const char line[] =
         "v1;tier=enhanced;af=16;text=on;readout=on;notice=on;wide=off;"
@@ -8068,7 +11834,7 @@ static void test_hold_h12_hold_resets_the_readout_window(void) {
     expect(!judged && after.windows == before.windows,
            "H12 the first flip after a hold starts a fresh readout window and judges nothing");
     expect(!(judged && view.pc_limited) && hold_test_pc_limited_seconds() == limited0,
-           "H12 a window hold gives no PC LIMITED warning and adds no limited second to the report");
+           "H12 a window hold gives no DEVICE LIMITED warning and adds no limited second to the report");
     for (unsigned edge = 2u; edge <= 62u; ++edge) {
         g_test_host_ns = resume_ns + (uint64_t)edge * 1001000000ull / 60u;
         scheduler_progress_time();
@@ -8174,6 +11940,176 @@ static void test_compact_display_math(void) {
     expect(1, "compact display arithmetic matches wide time, deadlines and phase");
 }
 
+static uint64_t match_test_due;
+static unsigned match_test_pictures;
+
+static uint64_t match_test_pump(uint64_t now) {
+    if (now >= match_test_due) {
+        match_test_pictures++;
+        match_test_due += 1000000000u / 360u;
+        g_test_host_ns += 500000u;  /* half a millisecond to present */
+    }
+    return match_test_due;
+}
+
+static void match_guest(CpuState *cpu) {
+    (void)cpu;
+    for (unsigned i = 0; i < 12; i++) {
+        g_test_readout_flip_on_vblank = 1;
+        sched_wait_vblank_start();
+        AceCounters c;
+        ace_counters(&c);
+        match_trace[i][3] = c.new_frames;
+        sched_delay_current(5000u);
+        match_trace[i][4] = s_vtime_us;
+        match_trace[i][5] = g_test_host_ns;
+    }
+}
+
+/* Replay the same waits on sched.c's 60000/1001 clock with and without 360 Hz presents. */
+static void test_match_pacing(void) {
+    uint64_t trace[2][12][6] = {0};
+    for (int on = 0; on <= 1; on++) {
+        reset_sched();
+        ff_reset();
+        begin_clock_fixture(1, 0);
+        s_vbl_next_ns = 16683333u;
+        s_vbl_next_us = 16683u;
+        s_vbl_event_period_rem = s_vbl_period_rem = 20000u;
+        expect(ace_init_spec(on ?
+            "v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=match;sas=off;tess=off;twin=off" :
+            "v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off", NULL),
+            "match clock setup");
+        ace_note_display_vblank(1, 1);
+        match_test_due = 1000000u;
+        match_test_pictures = g_test_update_waits = 0;
+        ace_match_pump = on ? match_test_pump : NULL;
+        match_trace = trace[on];
+        g_test_body = match_guest;
+        expect(sched_run(END_ENTRY, 0, 0) == 0 && g_test_vblank_delivered == 12 &&
+               g_test_update_waits == 12 && trace[on][11][3] == 12,
+               "twelve guest waits, input samples and frames");
+        expect(match_test_pictures == (on ? 74u : 0u), "only Match display runs host refreshes");
+        match_trace = NULL;
+    }
+    expect(!memcmp(trace[0], trace[1], sizeof trace[0]), "host refreshes leave every guest event unchanged");
+    ace_init_spec("off", NULL);
+    s_host_ns_fn = NULL;
+}
+
+/* ---- frame pacing bench (the player's frame limiter) ------------------------------------
+ * vblank_pace() is the limiter: it sleeps the guest to the next 60000/1001 Hz edge and
+ * advances the grid by exactly one period, skipping the edges a stall covered. The host clock
+ * and the sleep are the bench's: g_test_host_ns stands still except when the fake delay moves
+ * it, and a sleep can wake up to `overshoot_ns` late, which is how a 1 ms and a 15.6 ms host
+ * timer differ. One loop iteration is one frame update, the fake present.
+ *
+ * The stall cases add `late_ns` to one update before it is recorded, as a slow frame or a host
+ * stall would. The gap across it is reported apart from the worst gap, and the first gap after
+ * it as the recovery gap: the first is the stall itself, the second answers whether the pacer
+ * resumed on the grid (one edge away) or fell a whole edge behind. */
+typedef struct {
+    const char *name;
+    unsigned frames;
+    unsigned late_frame;    /* 1-based; 0 = none */
+    uint64_t late_ns;
+    uint64_t overshoot_ns;  /* host timer granularity; 0 = an exact wake */
+} PacingFrameCase;
+
+static void pacing_frame_case(const PacingFrameCase *c) {
+    const uint64_t period = sched_vblank_period_ns();
+    const double cap = 1e9 / (double)period;
+    const int ace_was = g_ace_on;
+    uint64_t first = 0, last = 0, prev = 0, worst = 0, stall_gap = 0, recovery = 0;
+    uint64_t post_first = 0, post_last = 0;
+    unsigned updates = 0, post_updates = 0;
+    int state = 0;   /* 0 before the late frame, 1 at it, 2 at the gap after it, 3 after */
+    reset_sched();
+    begin_clock_fixture(1, 0u);   /* the first frame sits on the grid's origin */
+    sched_auto_load_reset();
+    g_ace_on = 0;
+    s_ff_speed = 1u;
+    s_ff_pace_anchor_ns = 0;
+    s_ff_host_anchor_ns = 0;
+    g_test_delay_seed = 0x9e3779b97f4a7c15ull;
+    g_test_delay_overshoot_ns = c->overshoot_ns;
+    for (unsigned k = 1; k <= c->frames; k++) {
+        if (c->late_frame && k == c->late_frame) {
+            g_test_host_ns += c->late_ns;
+            state = 1;
+        }
+        vblank_pace();   /* wait for the next edge; a stall skips the edges it covered */
+        const uint64_t now = g_test_host_ns;
+        if (!updates) {
+            first = now;
+        } else {
+            const uint64_t gap = now - prev;
+            if (state == 1) {
+                stall_gap = gap;
+                state = 2;
+            } else if (state == 2) {
+                /* The rate after the stall starts at the first frame back on the grid. */
+                recovery = gap;
+                state = 3;
+                post_first = now;
+                post_last = now;
+                post_updates = 1u;
+            } else {
+                if (gap > worst) worst = gap;
+                if (state == 3) {
+                    post_updates++;
+                    post_last = now;
+                }
+            }
+        }
+        prev = now;
+        last = now;
+        updates++;
+    }
+    g_test_delay_overshoot_ns = 0;
+    g_ace_on = ace_was;
+
+    const double rate = (double)(updates - 1u) * 1e9 / (double)(last - first);
+    const double rate_after = post_updates > 1u
+        ? (double)(post_updates - 1u) * 1e9 / (double)(post_last - post_first) : 0.0;
+    printf("PACING_FRAME case=%s frames=%u rate=%.4f rate_after_stall=%.4f worst_gap_ms=%.3f "
+           "stall_gap_ms=%.3f recovery_gap_ms=%.3f cap_hz=%.4f\n",
+           c->name, c->frames, rate, rate_after, (double)worst / 1e6,
+           (double)stall_gap / 1e6, (double)recovery / 1e6, cap);
+
+    char what[256];
+    if (c->late_frame) {
+        snprintf(what, sizeof what, "frame pacing %s: %.4f updates/s after the stall", c->name,
+                 rate_after);
+        expect(rate_after > cap - 0.02 && rate_after < cap + 0.02, what);
+        snprintf(what, sizeof what, "frame pacing %s: the stall is in the record (%.3f ms)",
+                 c->name, (double)stall_gap / 1e6);
+        expect(stall_gap >= c->late_ns, what);
+        snprintf(what, sizeof what, "frame pacing %s: back on the grid within one edge (%.3f ms)",
+                 c->name, (double)recovery / 1e6);
+        expect(recovery > 0u && recovery <= period, what);
+    } else {
+        snprintf(what, sizeof what, "frame pacing %s: %.4f updates/s", c->name, rate);
+        expect(rate > cap - 0.02 && rate < cap + 0.02, what);
+        expect(stall_gap == 0u && recovery == 0u && post_updates == 0u,
+               "frame pacing: a run without a stall records no stall or recovery gap");
+    }
+    snprintf(what, sizeof what, "frame pacing %s: worst gap %.3f ms is within one edge plus the "
+             "host's lateness", c->name, (double)worst / 1e6);
+    expect(worst <= period + c->overshoot_ns + 1000000u, what);
+}
+
+static void pacing_frame_bench(void) {
+    static const PacingFrameCase cases[] = {
+        { "steady",      3596u, 0u,   0u,          0u },
+        { "late_40ms",   3596u, 300u, 40000000ull, 0u },
+        { "stall_500ms", 3596u, 300u, 500000000ull, 0u },
+        { "wake_1ms",    3596u, 0u,   0u,          1000000ull },
+        { "wake_15_6ms", 3596u, 0u,   0u,          15600000ull },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) pacing_frame_case(&cases[i]);
+}
+
 int main(int argc, char **argv) {
     g_self_path = argv[0];
     test_compact_display_math();
@@ -8213,6 +12149,7 @@ int main(int argc, char **argv) {
 
     test_single_ready();
     test_priority_wins_and_never_inverts();
+    test_ready_queue_is_first_in_first_out();
     test_equal_priority_round_robin();
     test_three_equal_priority_rotation();
     test_suspended_thread_is_never_selected();
@@ -8220,6 +12157,7 @@ int main(int argc, char **argv) {
     test_suspended_wait_still_completes();
     test_termination_ends_a_suspension();
     test_rotate_ready_queue_moves_head_behind_peers();
+    test_rotation_while_switching_is_disabled_is_kept();
     test_mixed_priorities();
     test_sleeping_excluded();
     test_blocked_excluded_until_wake();
@@ -8229,9 +12167,13 @@ int main(int argc, char **argv) {
     test_dormant_excluded();
     test_current_becomes_nonrunnable();
     test_timed_wait_promotion();
+    test_expired_waits_are_readied_by_deadline();
     test_determinism();
     test_slice_tick_ends_the_slice_at_its_count();
     test_preempt_timer_hands_cpu_to_stronger_due_thread();
+#if defined(__linux__)
+    test_paced_wait_takes_few_host_sleeps();
+#endif
     test_preempt_point_hands_cpu_over_inside_an_hle_call();
     test_entry_return_is_thread_exit();
     test_negative_entry_return_normalizes_to_illegal_argument();
@@ -8295,17 +12237,38 @@ int main(int argc, char **argv) {
     test_stop_raised_in_a_pause_resumes_no_thread();
     test_module_start_thread_uses_declared_parameters();
     test_a_run_nothing_can_wake_names_how_it_ends();
+    test_a_vblank_handler_may_still_wake_a_waiting_thread();
+    test_a_suspended_thread_nothing_resumes_is_a_deadlock();
+    test_a_handler_may_resume_a_suspended_thread();
     test_deadlock_records_the_boot_event();
     test_module_start_thread_create_failure_stops_by_name();
     test_module_start_thread_is_deleted_on_return();
+    test_match_pacing();
     test_paced_vtime_is_host_anchored();
+    test_idle_edge_order();
+    test_idle_edge_cadence();
     test_fast_forward_paces_the_guest_clock();
+    test_fast_forward_speed_is_a_setting();
+    test_pace_follows_a_screen_near_the_psps_rate();
+    test_pace_leaves_the_screen_without_a_jump();
+    test_pace_works_off_a_refresh_too_many();
+    test_pace_learns_how_long_a_screen_holds_a_picture();
+    test_pace_takes_no_slow_picture_for_the_screen();
+    test_pace_what_a_missed_refresh_says();
+    test_pace_forgets_what_was_slow_for_a_while();
+    test_pace_tries_a_slow_screen_ever_less_often();
+    test_pace_log_goes_by_the_screen_not_the_rate();
+    test_pace_follows_on_after_a_long_gap();
+    test_pause_s19_away_hold_at_fast_forward_speed();
     test_auto_load_clock_gates_and_stops();
     test_preempt_timer_deadline_is_a_host_time_after_fast_forward();
     test_idle_wait_runs_a_wait_that_came_due();
     test_idle_virtual_clock_stops_at_a_deadline_before_the_vblank();
     test_host_work_runs_off_the_scheduler_thread();
+    test_host_work_stop_with_pending_calls();
+    test_host_work_stop_from_the_worker_and_two_callers();
     test_paced_vblank_has_one_authority();
+    pacing_frame_bench();
     test_busy_guest_observes_every_display_period();
     test_masked_window_keeps_the_enabled_backlog();
     test_handler_mask_mid_batch_keeps_the_rest_owed();
@@ -8331,6 +12294,7 @@ int main(int argc, char **argv) {
     test_display_wait_nid_split();
     test_display_cb_wait_met_by_a_callback_ends_the_update();
     test_display_wait_late_owes_no_edges();
+    test_multi_vblank_wait_counts_from_the_last_wait();
     test_display_vcount_observation_latches_due_edge();
     test_ace_readout_display_service(READOUT_STALE_IDLE);
     test_ace_readout_display_service(READOUT_HELD_SERVICE);
@@ -8355,11 +12319,15 @@ int main(int argc, char **argv) {
     test_alarm_rearm_counts_from_the_scheduled_time();
     test_alarm_cancel_and_ordering();
     test_alarm_waits_for_enabled_interrupts_and_follows_vblank();
+    test_alarms_of_a_masked_window_run_before_its_vblank();
+    test_a_masked_window_runs_hundreds_of_alarms();
+    test_each_due_timer_of_a_masked_window_runs_once_before_its_vblank();
     test_alarm_is_a_wake_source_for_the_idle_scheduler();
     test_ge_timing_completion_is_an_interrupt_source();
     test_ge_timing_completion_is_an_idle_wake_source();
     test_alarm_table_capacity_and_reset();
     test_turbo_jump_services_a_vtimer_deadline();
+    test_time_jump_to_a_tick_that_wakes_nobody_goes_on();
     test_turbo_yield_jump_stops_at_a_ge_completion();
 
     /* Player pause: each case maps to the mutation in the reviewed contract. */
@@ -8382,17 +12350,39 @@ int main(int argc, char **argv) {
     test_hold_h11_audio_summary_and_restart();
     test_hold_h12_hold_resets_the_readout_window();
     test_hold_h13_auto_load_ended_inside_a_hold();
+    test_pause_s21_keep_alive_on_every_turn();
     test_pause_s7_forces_lone_busy_thread_switch();
     test_pause_s8_defers_illegal_switch_windows();
     test_pause_s9_loop_does_no_guest_work();
     test_pause_s10_stop_hook_wins();
     test_pause_s11_refusal_verdicts();
+    test_pause_s11b_menu_over_a_running_game();
+    test_pause_s11c_another_window_in_an_online_session();
     test_pause_s12_turbo_sequence_is_unchanged();
     test_pause_s13_repeated_pauses_accumulate();
     test_pause_s14_idle_vblank_request_enters_before_guest_resumes();
     test_pause_s15_scripted_length_with_presenter_frame();
+    test_pause_s16_background_ownership();
+    test_pause_passes_while_paused();
+    test_pause_s24_leaving_the_app();
+    test_pause_s17_both_edges_in_one_poll();
+    test_pause_s18_away_and_held_pump_overlap();
+    test_pause_s20_away_never_takes_back_a_read_clock();
+    test_pause_s20_reads_that_move_the_floor();
+    test_pause_s21_pc_sleep_is_a_pause();
+    test_pause_s22_no_sleep_without_the_paced_clock();
+    test_pause_s23_speed_change_in_the_pump_that_slept();
+    test_fixture_forgets_the_last_host_clock();
+    test_pause_away_reads_only_the_reported_periods();
     test_loadexec_retires_scheduler_world();
-    test_paced_host_threads_ask_for_high_priority();   /* last: leaves a parked timer thread */
+    test_mmcss_games_task_policy();
+    test_mmcss_heavy_game_stays_out();
+    test_mmcss_reads_the_load_of_play_only();
+    test_mmcss_joins_again_only_in_a_running_game();
+    test_mmcss_leaves_at_the_end_of_a_run();
+    test_long_sleep_needs_the_granted_priority();
+    test_paced_host_threads_ask_for_high_priority();
+    test_taking_turns_does_not_wake_the_timer_thread();   /* starts the timer thread again */
 
     fprintf(stderr, "sched_selftest: title config \"%s\" (valid=0x%x)\n",
             sr_title_config()->source_id, sr_title_config()->valid);

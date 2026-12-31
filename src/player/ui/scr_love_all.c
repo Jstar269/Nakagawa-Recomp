@@ -105,6 +105,7 @@ PlayerUiAction player_ui_screen_love_all(NkUi *ui, const PlayerUiLoveAllModel *m
     layout.padding_top = NK_UI_SPACE_6;
     layout.padding_left = layout.padding_right = NK_UI_GUTTER;
     layout.scroll = SCR_PAGE_BODY_SCROLLS;
+    layout.scroll_bar = SCR_PAGE_BODY_SCROLLS;
     if (nk_ui_begin_container(ui, LOVE_ID_LIST, &layout, NULL)) {
         float column = width - 2.0f * NK_UI_GUTTER;
         if (column > 760.0f) column = 760.0f;

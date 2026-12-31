@@ -704,6 +704,7 @@ ADDRESS_TABLES = {
 #: future ``if a in NEW_HST_TABLE:`` would otherwise pass unnoticed.
 IMAGE_DERIVED_TABLES = {
     "labels": "branch targets recovered from this function's own instructions",
+    "flow_labels": "the same targets as function_flow found them, before a region adds its own",
     "consumed": "instructions already emitted by an earlier site in this function",
     "continuations": "resume points recovered by function_flow",
     "dup_slot_skips": "delay slots that are also branch targets, found per function",

@@ -32,6 +32,9 @@ Usage::
     python tools/ci_test_shards.py --shard 0          # unit names for shard 0
     python tools/ci_test_shards.py --plan             # whole plan with estimates
     python tools/ci_test_shards.py --check            # validate the data and plan
+    PYTHONPATH=tools python -m ci_test_shards --run python_tools test_a test_b
+                                                      # run tests; a skip not on the list fails
+    python tools/ci_test_shards.py --runs-in "JOB: STEP"  # the listed skips that step runs
 
 ``--check`` fails (exit 1) when the data names a module that no longer exists, a
 split entry is not an existing test module, a ``MODULE.CLASS`` weight names a module
@@ -39,8 +42,9 @@ that is not split or a class it does not have, a split module also has a module-
 weight, or the plan does not schedule every unit exactly once (or schedules a split
 module whole).  A weight that is not a positive finite number, a malformed or
 repeated split entry, a separation group that is malformed or larger than the shard
-count, and a split module whose classes cannot be read (see
-``split_test_classes``) are data errors.  Unmeasured units are reported but are not an
+count, a malformed ``allowed_skips`` entry, and a split module whose classes cannot be
+read (see ``split_test_classes``) are data errors.  An ``allowed_skips`` entry that names
+a test that does not exist fails too.  Unmeasured units are reported but are not an
 error.  Any usage or data error exits 2 without printing a unit list, so a caller that
 captures the list can never mistake a failure for an empty shard.
 """
@@ -57,7 +61,7 @@ import os
 from pathlib import Path
 import re
 import sys
-from typing import Iterable, Mapping, Sequence
+from typing import Callable, Iterable, Mapping, Sequence
 import unittest
 
 
@@ -108,11 +112,32 @@ class ShardDataError(ValueError):
 
 
 @dataclass(frozen=True)
+class AllowedSkip:
+    """One entry of the data file's ``allowed_skips``: tests that may skip in a hosted Python step.
+
+    ``tests`` are unittest names (``module``, ``module.Class`` or ``module.Class.method``) and
+    ``reason`` is text the skip's message must hold, so the same test skipping for another reason is
+    not covered. ``runs_in`` names the step that does run them (``job: step``, or
+    ``workflow.yml/job: step`` outside ci.yml) and ``why`` says why they stay out; an entry has at
+    least one of the two. ``job`` and ``runner`` narrow the entry to one job of ``SKIP_JOBS`` or to one
+    of ``RUNNER_ENVIRONMENTS``.
+    """
+
+    tests: tuple[str, ...]
+    reason: str
+    runs_in: str = ""
+    why: str = ""
+    job: str = ""
+    runner: str = ""
+
+
+@dataclass(frozen=True)
 class WeightData:
     default_seconds: float
     weights: Mapping[str, float]
     separate: tuple[frozenset[str], ...]
     split: tuple[str, ...] = ()
+    allowed_skips: tuple[AllowedSkip, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -147,12 +172,54 @@ def _positive_seconds(value: object, label: str) -> float:
     return seconds
 
 
+#: The hosted jobs whose Python steps run through ``--run``, which fails on a skip that is not allowed.
+SKIP_JOBS = ("python_tools", "quick_python", "windows_runtime", "android_build")
+#: The values GitHub Actions gives ``RUNNER_ENVIRONMENT``. The nk-wsl pool is self-hosted, and its image
+#: has other tools than the hosted ones (docs/CI.md, "Tests that may skip").
+RUNNER_ENVIRONMENTS = ("github-hosted", "self-hosted")
+_SKIP_KEYS = ("tests", "reason", "runs_in", "why", "job", "runner")
+_RUNS_IN = re.compile(r"(?:[a-z0-9-]+\.yml/)?[a-z0-9_]+: \S.*")
+
+
+def _parse_allowed_skips(raw: object) -> tuple[AllowedSkip, ...]:
+    if not isinstance(raw, list):
+        raise ShardDataError("allowed_skips must be a list of objects")
+    entries: list[AllowedSkip] = []
+    for index, item in enumerate(raw):
+        label = f"allowed_skips[{index}]"
+        if not isinstance(item, dict) or set(item) - set(_SKIP_KEYS):
+            raise ShardDataError(f"{label} must be an object with only the keys {', '.join(_SKIP_KEYS)}")
+        tests = item.get("tests")
+        if not isinstance(tests, list) or not tests or not all(
+                isinstance(name, str) and name.startswith("test_") and len(name.split(".")) <= 3
+                and all(_IDENTIFIER.fullmatch(part) for part in name.split(".")) for name in tests):
+            raise ShardDataError(f"{label}.tests must list test names (MODULE, MODULE.CLASS or MODULE.CLASS.METHOD)")
+        fields = {key: item.get(key, "") for key in _SKIP_KEYS[1:]}
+        for key, value in fields.items():
+            if not isinstance(value, str) or (key in item and not value.strip()):
+                raise ShardDataError(f"{label}.{key} must be a non-empty string")
+        if not fields["reason"]:
+            raise ShardDataError(f"{label} has no reason: say what the skip's message holds")
+        if fields["reason"].startswith("TOOLCHAIN_MISSING"):
+            raise ShardDataError(f"{label} allows a TOOLCHAIN_MISSING skip, but every runner has a C compiler")
+        if not fields["runs_in"] and not fields["why"]:
+            raise ShardDataError(f"{label} needs runs_in (the step that runs the tests) or why (they stay out)")
+        if fields["runs_in"] and not _RUNS_IN.fullmatch(fields["runs_in"]):
+            raise ShardDataError(f"{label}.runs_in must read 'job: step name', got {fields['runs_in']!r}")
+        for key, known in (("job", SKIP_JOBS), ("runner", RUNNER_ENVIRONMENTS)):
+            if fields[key] and fields[key] not in known:
+                raise ShardDataError(f"{label}.{key} must be one of {', '.join(known)}, got {fields[key]!r}")
+        entries.append(AllowedSkip(tests=tuple(tests), **fields))
+    return tuple(entries)
+
+
 def parse_weight_data(raw: object) -> WeightData:
     """Validate the decoded JSON weight document and return it as ``WeightData``."""
 
     if not isinstance(raw, dict):
         raise ShardDataError("weight data must be a JSON object")
-    unknown_keys = sorted(set(raw) - {"description", "default_seconds", "separate", "split", "weights"})
+    unknown_keys = sorted(
+        set(raw) - {"allowed_skips", "description", "default_seconds", "separate", "split", "weights"})
     if unknown_keys:
         raise ShardDataError(f"weight data has unknown keys: {', '.join(unknown_keys)}")
     default_seconds = _positive_seconds(raw.get("default_seconds"), "default_seconds")
@@ -192,7 +259,8 @@ def parse_weight_data(raw: object) -> WeightData:
         if len(set(group)) != len(group):
             raise ShardDataError(f"separate[{index}] repeats a module")
         separate.append(frozenset(group))
-    return WeightData(default_seconds, weights, tuple(separate), tuple(split_raw))
+    return WeightData(default_seconds, weights, tuple(separate), tuple(split_raw),
+                      _parse_allowed_skips(raw.get("allowed_skips", [])))
 
 
 def load_weight_data(path: Path = DEFAULT_WEIGHTS) -> WeightData:
@@ -965,6 +1033,201 @@ def windows_only_tests(modules: Iterable[str], tools_dir: Path = TOOLS_DIR) -> l
     return selected
 
 
+# ---- Tests that may skip ---------------------------------------------------------------
+#
+# A hosted Python step runs its tests through ``--run JOB``, which is ``python -m unittest -v`` and
+# then a check of every skip unittest recorded (#5731). The skips are read from the result object,
+# not from the log, because output a test writes can split a log line. A skip passes when
+#
+# * the test runs only on Windows (``windows_only_tests``) and this host is not Windows: a Windows
+#   step runs those tests;
+# * its message starts with ``NIGHTLY_TIER:`` and the run is not at the full tier: the nightly is;
+# * an ``allowed_skips`` entry of the data file names the test and its message.
+#
+# Every other skip fails the run and is printed with the test's name.
+
+_FIXTURE_ID = re.compile(r"(?:setUp|tearDown)(?:Class|Module) \((.+)\)")
+
+
+def skipped_name(test_id: str) -> str:
+    """The unittest name of a skipped test's ``id()``: a subtest gives its test, a class or module
+    fixture its class or module, and the ``tools.`` prefix is dropped."""
+
+    fixture = _FIXTURE_ID.fullmatch(test_id)
+    name = fixture.group(1) if fixture else test_id.split(" ", 1)[0]
+    return name.removeprefix("tools.")
+
+
+def _named_by(name: str, names: Iterable[str]) -> bool:
+    return any(name == entry or name.startswith(entry + ".") for entry in names)
+
+
+def unexpected_skips(skips: Iterable[tuple[str, str]], allowed: Sequence[AllowedSkip], *, job: str,
+                     runner: str = "", full_tier: bool = False,
+                     windows_only: Sequence[str] = ()) -> list[tuple[str, str]]:
+    """The ``(name, message)`` skips nothing allows, in order and without repeats.
+
+    ``runner`` is ``RUNNER_ENVIRONMENT``; without one (a local run) an entry for either runner counts.
+    ``windows_only`` are the tests that run only on Windows, and empty on a Windows host.
+    """
+
+    entries = [entry for entry in allowed
+               if entry.job in ("", job) and (not runner or entry.runner in ("", runner))]
+    found = []
+    for name, message in skips:
+        if message.startswith("NIGHTLY_TIER:") and not full_tier:
+            continue
+        if _named_by(name, windows_only) and not message.startswith("TOOLCHAIN_MISSING:"):
+            continue
+        if any(entry.reason in message and _named_by(name, entry.tests) for entry in entries):
+            continue
+        found.append((name, message))
+    return list(dict.fromkeys(found))
+
+
+def run_tests(job: str, units: Sequence[str], data: WeightData, tools_dir: Path = TOOLS_DIR,
+              step: str = "") -> int:
+    """Run ``units`` as ``python -m unittest -v`` does and return its exit status, or 1 when it
+    passed with a skip that ``unexpected_skips`` reports.
+
+    ``step`` (``job: step name``) adds the tests the list gives that step. It is where they run, so
+    its own entries allow no skip there."""
+
+    units = [*units, *(tests_run_in(step, data) if step else ())]
+    program = unittest.main(module=None, argv=["python -m unittest", "-v", *units], exit=False)
+    result = program.result
+    skips = [(skipped_name(test.id()), str(message)) for test, message in result.skipped]
+    windows_only = [] if os.name == "nt" else windows_only_tests(
+        sorted({unit_module(name) for name, _message in skips}), tools_dir)
+    unexpected = unexpected_skips(
+        skips, [entry for entry in data.allowed_skips if not step or entry.runs_in != step],
+        job=job, runner=os.environ.get("RUNNER_ENVIRONMENT", ""),
+        full_tier=os.environ.get("NK_TEST_TIER") == "full", windows_only=windows_only)
+    sys.stderr.flush()
+    if unexpected:
+        print()  # A test can leave its last line open, and an annotation must start a line.
+    for name, message in unexpected:
+        first_line = next(iter(message.splitlines()), "")
+        print(f"::error::SKIP_NOT_ALLOWED: {name} skipped in {job}: {first_line[:300]}")
+    if unexpected:
+        print(f"{len(unexpected)} skip(s) are not on the list. Give the job what the test needs, or add an entry "
+              f"to allowed_skips in tools/{DEFAULT_WEIGHTS.name} (docs/CI.md, 'Tests that may skip').")
+    sys.stdout.flush()
+    if not result.wasSuccessful():
+        return 1
+    if result.testsRun == 0 and not skips:
+        return 5  # unittest's own status for a run without a test
+    return 1 if unexpected else 0
+
+
+def tests_run_in(step: str, data: WeightData) -> list[str]:
+    """The listed tests whose ``runs_in`` is ``step``, sorted, each once."""
+
+    return sorted({name for entry in data.allowed_skips if entry.runs_in == step for name in entry.tests})
+
+
+def missing_listed_tests(allowed: Iterable[AllowedSkip], tools_dir: Path = TOOLS_DIR) -> list[str]:
+    """The ``allowed_skips`` names that no longer exist. A method counts as existing when its class
+    does and some class of the module defines it, since a class can inherit it."""
+
+    names = sorted({name for entry in allowed for name in entry.tests})
+    missing = []
+    for module in sorted({unit_module(name) for name in names}):
+        mine = [name for name in names if unit_module(name) == module]
+        try:
+            tree = ast.parse((tools_dir / f"{module}.py").read_text(encoding="utf-8"))
+        except OSError:
+            missing += mine
+            continue
+        except (UnicodeDecodeError, SyntaxError, ValueError) as exc:
+            raise ShardDataError(f"cannot read {module}.py for the allowed skips: {exc}") from exc
+        classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+        methods = {item.name for node in classes.values() for item in node.body
+                   if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        for name in mine:
+            parts = name.split(".")
+            if (len(parts) > 1 and parts[1] not in classes) or (len(parts) > 2 and parts[2] not in methods):
+                missing.append(name)
+    return missing
+
+
+# ---- The quick tier's selected tests --------------------------------------------------
+#
+# A light pull-request run (docs/CI.md, "Quick and full checks") runs the test modules that
+# tools/contrib_check.py selects for the changed paths, the selection a contributor's
+# contrib-check runs, plus the tree readers contrib-check leaves to hosted CI. Every module runs
+# whole, as on the full tier's shards. A unit whose measured weight is over
+# QUICK_UNIT_LIMIT_SECONDS, and the heaviest units beyond what QUICK_LANES lanes finish in
+# QUICK_LANE_BUDGET_SECONDS each, are left to the full tier and named, so the quick verdict
+# arrives within minutes. The full tier's shards run every module whatever this selects.
+
+#: Parallel lanes of the quick Python job (a hosted Linux runner has four cores).
+QUICK_LANES = 4
+#: A unit measured above this is left to the full tier: the heaviest units
+#: (test_codegen_profile_isolation, test_public_export, test_dispatch_call_boundary).
+QUICK_UNIT_LIMIT_SECONDS = 120.0
+#: The most measured seconds one lane plans; the heaviest units beyond it are left out. The
+#: weights are measured one process to a runner; four lanes on one four-core runner took 1.5 to
+#: 2.8 times their planned seconds in #4865's own runs, so 180 planned seconds is about six
+#: minutes of step time.
+QUICK_LANE_BUDGET_SECONDS = 180.0
+
+
+@dataclass(frozen=True)
+class QuickSelection:
+    """The quick tier's planned lanes and the units it leaves to the full tier."""
+
+    plan: ShardPlan
+    left: tuple[str, ...]
+
+
+def _unit_name(entry: str) -> str:
+    """contrib_check names a module ``tools.test_x`` (or one class, ``tools.test_x.Class``);
+    the shards run them from tools/ as ``test_x``."""
+
+    return entry.removeprefix("tools.")
+
+
+def contrib_check_selection(paths: Sequence[str]) -> list[str]:
+    """``contrib_check.python_test_modules`` for *paths* and the ``contrib_check.hosted_tree_readers``
+    that selection leaves to hosted CI, as contrib_check names them (``tools.test_x``)."""
+
+    try:
+        import contrib_check  # noqa: PLC0415 -- contrib_check imports this module
+    except ModuleNotFoundError:  # Imported as tools.ci_test_shards.
+        from tools import contrib_check  # noqa: PLC0415
+    selected: list[str] = list(contrib_check.python_test_modules(list(paths)))
+    readers: list[str] = list(contrib_check.hosted_tree_readers(list(paths), selected))
+    return selected + readers
+
+
+def quick_selection(paths: Sequence[str], data: WeightData, tools_dir: Path = TOOLS_DIR,
+                    lanes: int = QUICK_LANES,
+                    select: Callable[[Sequence[str]], list[str]] = contrib_check_selection) -> QuickSelection:
+    """Plan the quick tier's test lanes for the changed ``paths``.
+
+    The modules are *select*'s (``contrib_check_selection``). A split module contributes its
+    class units, as on the shards. Units over ``QUICK_UNIT_LIMIT_SECONDS`` are left out, then the
+    heaviest remaining ones until no lane plans more than ``QUICK_LANE_BUDGET_SECONDS``.
+    """
+
+    names = sorted({_unit_name(entry) for entry in select(paths)})
+    modules = [name for name in names if "." not in name]
+    classes = [name for name in names if "." in name and unit_module(name) not in modules]
+    units = sorted(set(expand_units(modules, data, tools_dir)) | set(classes))
+
+    def weight(unit: str) -> float:
+        return data.weights.get(unit, data.default_seconds)
+
+    left = [unit for unit in units if weight(unit) > QUICK_UNIT_LIMIT_SECONDS]
+    kept = sorted((unit for unit in units if unit not in left), key=lambda unit: (-weight(unit), unit))
+    plan = plan_shards(kept, data, lanes)
+    while kept and max(plan.loads) > QUICK_LANE_BUDGET_SECONDS:
+        left.append(kept.pop(0))
+        plan = plan_shards(kept, data, lanes)
+    return QuickSelection(plan, tuple(sorted(left)))
+
+
 def _plan_summary(plan: ShardPlan) -> dict[str, object]:
     return {
         "num_shards": len(plan.shards),
@@ -987,6 +1250,33 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="print the Windows-only tests no other hosted Windows step runs, one unittest name per line",
     )
+    mode.add_argument(
+        "--quick",
+        type=Path,
+        metavar="PATHS_FILE",
+        help="print the quick tier's lanes for the changed paths listed in PATHS_FILE (one per line), "
+             "as LANE<TAB>UNIT lines; the units left to the full tier go to stderr",
+    )
+    mode.add_argument(
+        "--run",
+        choices=SKIP_JOBS,
+        metavar="JOB",
+        help="run the named tests as `python -m unittest -v` does, and fail on a skip that allowed_skips does "
+             "not list for JOB",
+    )
+    mode.add_argument(
+        "--runs-in",
+        metavar="STEP",
+        help="print the tests allowed_skips says the step 'job: step name' runs, one per line",
+    )
+    parser.add_argument("units", nargs="*", metavar="TEST", help="with --run: the unittest names to run")
+    parser.add_argument(
+        "--step",
+        default="",
+        metavar="STEP",
+        help="with --run: also run the tests allowed_skips says the step 'job: step name' runs, where they may "
+             "not skip",
+    )
     parser.add_argument("--num-shards", type=int, default=DEFAULT_NUM_SHARDS)
     parser.add_argument(
         "--select",
@@ -997,6 +1287,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS)
     parser.add_argument("--tools-dir", type=Path, default=TOOLS_DIR, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if bool(args.units or args.step) != (args.run is not None):
+        parser.error("--run needs a test name or --step, and only --run takes them")
+
+    if args.run is not None or args.runs_in is not None:
+        try:
+            data = load_weight_data(args.weights)
+            listed_for = args.runs_in or args.step
+            tests = tests_run_in(listed_for, data) if listed_for else []
+            if listed_for and not tests:
+                raise ShardDataError(f"allowed_skips lists no test that runs in {listed_for!r}")
+            if args.run is not None:
+                return run_tests(args.run, args.units, data, args.tools_dir, args.step)
+        except ShardDataError as exc:
+            print(f"ci_test_shards: {exc}", file=sys.stderr)
+            return 2
+        for test in tests:
+            print(test)
+        return 0
 
     if args.windows_only:
         try:
@@ -1011,6 +1319,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"ci_test_shards: {len(tests)} Windows-only tests", file=sys.stderr)
         for test in tests:
             print(test)
+        return 0
+
+    if args.quick is not None:
+        try:
+            paths = [line.strip() for line in args.quick.read_text(encoding="utf-8").splitlines() if line.strip()]
+            quick = quick_selection(paths, load_weight_data(args.weights), args.tools_dir, QUICK_LANES)
+        except (OSError, ShardDataError) as exc:
+            print(f"ci_test_shards: {exc}", file=sys.stderr)
+            return 2
+        print(
+            f"ci_test_shards: quick selection for {len(paths)} changed path(s): "
+            f"{sum(len(lane) for lane in quick.plan.shards)} units in {QUICK_LANES} lanes, estimated "
+            f"{', '.join(f'{load:.1f}s' for load in quick.plan.loads)}",
+            file=sys.stderr,
+        )
+        if quick.left:
+            print("ci_test_shards: left to the full tier (measured over the quick budget): "
+                  + ", ".join(quick.left), file=sys.stderr)
+        for index, lane in enumerate(quick.plan.shards):
+            for unit in lane:
+                print(f"{index}\t{unit}")
         return 0
 
     try:
@@ -1064,10 +1393,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Every existing split module, selected or not, so a class weight is checked against it.
         split_classes = {module: split_test_classes(args.tools_dir / f"{module}.py")
                          for module in data.split if module in tracked}
+        missing_skips = missing_listed_tests(data.allowed_skips, args.tools_dir)
     except ShardDataError as exc:
         print(f"ci_test_shards: {exc}", file=sys.stderr)
         return 2
     errors = check_plan(units, data, plan, tracked=tracked, split_classes=split_classes)
+    if missing_skips:
+        errors.append("allowed_skips names tests that do not exist: " + ", ".join(missing_skips))
     for index, (shard, load) in enumerate(zip(plan.shards, plan.loads, strict=True)):
         print(f"shard {index}: {len(shard)} units, estimated {load:.1f}s")
     if plan.unmeasured:

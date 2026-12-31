@@ -4,15 +4,30 @@
 package io.github.jstar269.nakagawa;
 
 import android.app.Activity;
+import android.app.UiModeManager;
 import android.content.Context;
-import android.hardware.Sensor;
+import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.content.res.AssetManager;
+import android.content.res.Configuration;
+import android.content.res.Resources;
+import android.hardware.Sensor;
+import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
+import android.os.ParcelFileDescriptor;
+import android.os.storage.StorageManager;
+import android.os.storage.StorageVolume;
+import android.provider.DocumentsContract;
+import android.system.OsConstants;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
 import android.view.DisplayCutout;
+import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowInsets;
@@ -28,9 +43,15 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.nio.channels.FileChannel;
+import java.nio.file.FileSystemException;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * What the native code needs from Android before it starts, shared by both activities.
@@ -84,8 +105,16 @@ final class NakagawaHost {
          */
         static volatile long sCutoutInsets;
 
+        /**
+         * Without Android's default focus highlight, a gray tint over the whole view (#5342).
+         * Android draws it on a view that takes the focus while touch mode is off, and leaves it
+         * there when touch mode returns. This view fills the window and takes the focus back each
+         * time the on-screen keyboard closes, so one press of a button or key was enough to gray
+         * the player until the app closed. SDL's content shows its own focus.
+         */
         Surface(Context context) {
             super(context);
+            setDefaultFocusHighlightEnabled(false);
         }
 
         @Override
@@ -93,6 +122,16 @@ final class NakagawaHost {
             DisplayCutout cutout = insets.getDisplayCutout();
             sCutoutInsets = cutout == null ? 0 : packInsets(cutout.getSafeInsetLeft(),
                     cutout.getSafeInsetTop(), cutout.getSafeInsetRight(), cutout.getSafeInsetBottom());
+            // SDL counts the gesture area even with the bars hidden. Keep the cutout.
+            if (getContext() instanceof LauncherActivity
+                    && !insets.isVisible(WindowInsets.Type.statusBars())
+                    && !insets.isVisible(WindowInsets.Type.navigationBars())) {
+                insets = new WindowInsets.Builder(insets)
+                        .setInsets(WindowInsets.Type.systemGestures()
+                                | WindowInsets.Type.mandatorySystemGestures()
+                                | WindowInsets.Type.tappableElement(), android.graphics.Insets.NONE)
+                        .build();
+            }
             return super.onApplyWindowInsets(v, insets);
         }
 
@@ -133,6 +172,105 @@ final class NakagawaHost {
         }
     }
 
+    /** The smallest width from which Android calls a screen large: a tablet, or a foldable's inside. */
+    private static final int LARGE_SCREEN_DP = 600;
+
+    /** What {@link #handheldLandscape} decided for this process, or null before the first question. */
+    private static Integer sHandheldLandscape;
+
+    /**
+     * The one landscape a handheld with its own buttons is held in, or SCREEN_ORIENTATION_UNSPECIFIED
+     * to keep turning with the sensor (#5470). The buttons do not turn with the picture, so on such a
+     * device the reversed landscape is never the right one, yet its rotation sensor can report it:
+     * a Retroid Pocket Duo lying almost flat does. Four facts must agree, and any doubt keeps the
+     * sensor:
+     *
+     * <ul>
+     * <li>{@code homes}, the orientations the system's own home screens declare. Each must be a
+     * landscape and one must be fixed, which is then the answer, so the player is the same way up
+     * as the home screen. Rules out phones, tablets and foldables, whose home screen turns or is
+     * upright, with or without a controller.
+     * <li>{@code gamepad}, a gamepad with a stick at the start. Rules out a screen with a landscape
+     * home and no buttons, such as a headset's panel. It decides nothing alone: a clip-on or
+     * Bluetooth pad is one too, and Android calls the Retroid's own pad external.
+     * <li>{@code telephony}. Rules out any phone whose maker fixed its home screen to landscape.
+     * <li>{@code smallestWidthDp}, the main screen's shorter side. Rules out, from Android's own
+     * large-screen line on, a tablet whose maker did the same, with a controller connected at the
+     * start: everything else about it reads as a handheld.
+     * </ul>
+     */
+    static int handheldLandscape(int[] homes, boolean gamepad, boolean telephony, int smallestWidthDp) {
+        int fixed = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+        if (!gamepad || telephony || smallestWidthDp >= LARGE_SCREEN_DP) return fixed;
+        for (int home : homes) {
+            switch (home) {
+                case ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE:
+                case ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE:
+                    // Two home screens fixed to opposite landscapes say nothing.
+                    if (fixed != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED && fixed != home) {
+                        return ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+                    }
+                    fixed = home;
+                    break;
+                case ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE:
+                case ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE:
+                    break;
+                default:
+                    return ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+            }
+        }
+        return fixed;
+    }
+
+    /**
+     * This device's {@link #handheldLandscape(int[], boolean, boolean, int)}. Decided once in each
+     * process, so a controller connected or removed later never turns the screen.
+     */
+    static synchronized int deviceLandscape(Context context) {
+        if (sHandheldLandscape == null) {
+            PackageManager packages = context.getPackageManager();
+            sHandheldLandscape = handheldLandscape(systemHomes(packages), hasGamepad(),
+                    packages.hasSystemFeature(PackageManager.FEATURE_TELEPHONY),
+                    Resources.getSystem().getConfiguration().smallestScreenWidthDp);
+            Log.i(TAG, "HANDHELD_LANDSCAPE " + sHandheldLandscape);
+        }
+        return sHandheldLandscape;
+    }
+
+    /**
+     * Asks for the handheld's own landscape and returns true, or returns false where the activity
+     * follows the user's rotation setting, including portrait. Each activity calls it before SDL
+     * starts and again in place of SDL's own request, which would let the sensor turn the window.
+     */
+    static boolean holdHandheldLandscape(Activity activity) {
+        int landscape = deviceLandscape(activity);
+        if (landscape == ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) return false;
+        activity.setRequestedOrientation(landscape);
+        return true;
+    }
+
+    /**
+     * What the home screens that came with the system declare. The manifest's queries element lets
+     * the app see them. A negative priority is Android's stand-in shown while the device starts.
+     */
+    private static int[] systemHomes(PackageManager packages) {
+        List<Integer> homes = new ArrayList<>();
+        Intent home = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
+        for (ResolveInfo found : packages.queryIntentActivities(home, PackageManager.MATCH_SYSTEM_ONLY)) {
+            if (found.priority >= 0) homes.add(found.activityInfo.screenOrientation);
+        }
+        return homes.stream().mapToInt(Integer::intValue).toArray();
+    }
+
+    private static boolean hasGamepad() {
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice device = InputDevice.getDevice(id);
+            if (device != null && device.supportsSource(InputDevice.SOURCE_GAMEPAD)
+                    && device.supportsSource(InputDevice.SOURCE_JOYSTICK)) return true;
+        }
+        return false;
+    }
+
     /**
      * Gives the system's Back to SDL on Android 16 and newer (#3220). An app that targets API 36
      * or higher gets predictive back there: Android dispatches no KEYCODE_BACK and calls no
@@ -152,6 +290,42 @@ final class NakagawaHost {
                 });
     }
 
+    /** The start of an address or a path: a word with a colon inside it, a slash or an escape. */
+    private static final Pattern ADDRESS = Pattern.compile("\\S*(?::\\S|[/\\\\%])");
+
+    /**
+     * Why something failed, for the log (#4872): the exception's kind and its message, cut before
+     * the first address or path. A document provider's message can name the picked document, whose
+     * address and folders can hold a person's name. A FileSystemException's message starts with its
+     * path, so its reason is taken alone.
+     */
+    static String reason(Throwable failure) {
+        String kind = failure.getClass().getSimpleName();
+        String message = failure instanceof FileSystemException
+                ? ((FileSystemException) failure).getReason() : failure.getMessage();
+        if (message == null) return kind;
+        Matcher address = ADDRESS.matcher(message);
+        return kind + ": " + (address.find()
+            ? message.substring(0, address.start()) + "(address left out)" : message);
+    }
+
+    /** Vulkan 1.1.0 as android.hardware.vulkan.version gives it (AndroidManifest.xml). */
+    private static final int VULKAN_1_1 = 0x401000;
+
+    /**
+     * NK_ANDROID_VULKAN_1_1 for the player (#4872): "1" when Android lists Vulkan 1.1 or newer, "0"
+     * when it does not, "" when it gives no answer, which the player says nothing about.
+     */
+    static String vulkanAnswer(Context context) {
+        try {
+            return context.getPackageManager().hasSystemFeature(
+                PackageManager.FEATURE_VULKAN_HARDWARE_VERSION, VULKAN_1_1) ? "1" : "0";
+        } catch (RuntimeException e) {
+            Log.w(TAG, "VULKAN_VERSION_UNKNOWN", e);
+            return "";
+        }
+    }
+
     /** The user data folder. Every host names it Nakagawa, with the same layout inside. */
     static File dataDir(Context context) {
         return new File(context.getFilesDir(), "Nakagawa");
@@ -159,6 +333,52 @@ final class NakagawaHost {
 
     static File appDir(Context context) {
         return context.getFilesDir();
+    }
+
+    private static volatile Context sContext;
+
+    // Both processes open a fresh descriptor. Only the picker worker supplies an address.
+    static int openDisc(String key, String picked, long expected) {
+        try {
+            var discs = sContext.getSharedPreferences("discs", Context.MODE_PRIVATE);
+            String address = picked != null ? picked : discs.getString(key, null);
+            if (address == null) return -2;
+            Uri uri = Uri.parse(address);
+            if ("com.android.externalstorage.documents".equals(uri.getAuthority())) {
+                String volume = DocumentsContract.getDocumentId(uri).split(":", 2)[0];
+                if (!"primary".equalsIgnoreCase(volume) && !"home".equalsIgnoreCase(volume)) {
+                    boolean mounted = false;
+                    for (StorageVolume v : sContext.getSystemService(StorageManager.class).getStorageVolumes()) {
+                        if (volume.equalsIgnoreCase(v.getUuid())) {
+                            mounted = Environment.MEDIA_MOUNTED.equals(v.getState())
+                                    || Environment.MEDIA_MOUNTED_READ_ONLY.equals(v.getState());
+                        }
+                    }
+                    if (!mounted) return -4;
+                }
+            }
+            var resolver = sContext.getContentResolver();
+            try (ParcelFileDescriptor file = resolver.openFileDescriptor(uri, "r")) {
+                if (file == null) return -1;
+                var fd = file.getFileDescriptor();
+                long size = Os.lseek(fd, 0, OsConstants.SEEK_END);
+                if (size <= 0 || size > (2L << 30) || file.getStatSize() != size
+                        || (expected >= 0 && expected != size)
+                        || Os.lseek(fd, 0, OsConstants.SEEK_SET) != 0) return -1;
+                if (picked != null) {
+                    if (Os.pread(fd, new byte[1], 0, 1, size - 1) != 1) return -1;
+                    resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    if (!discs.edit().putString(key, address).commit()) return -1;
+                }
+                return file.detachFd();
+            }
+        } catch (SecurityException denied) {
+            return -3;
+        } catch (java.io.FileNotFoundException missing) {
+            return -2;
+        } catch (IOException | ErrnoException | RuntimeException unavailable) {
+            return -1;
+        }
     }
 
     /** Every variable set here, for {@link #nativeEnvironment}. */
@@ -191,17 +411,55 @@ final class NakagawaHost {
     }
 
     /**
+     * What nk_platform_device_form() is told (#5109): "tv" on a TV, by the mode it runs in or, for a
+     * box that doesn't report the mode, by its TV home screen. "handheld" where the player is held in
+     * the device's one landscape ({@link #handheldLandscape}) or a touch screen comes with a pad the
+     * system calls built in. Else "touch": a pad that is only connected doesn't make a handheld.
+     */
+    static String deviceForm(int uiMode, boolean leanback, boolean oneLandscape, boolean touchscreen) {
+        if (uiMode == Configuration.UI_MODE_TYPE_TELEVISION || leanback) return "tv";
+        if (oneLandscape) return "handheld";
+        if (!touchscreen) return "touch";
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice device = InputDevice.getDevice(id);
+            if (device == null || device.isVirtual() || device.isExternal()) continue;
+            if (!device.supportsSource(InputDevice.SOURCE_GAMEPAD)) continue;
+            if (!device.supportsSource(InputDevice.SOURCE_JOYSTICK)
+                    && !device.supportsSource(InputDevice.SOURCE_DPAD)) continue;
+            for (boolean present : device.hasKeys(KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B,
+                    KeyEvent.KEYCODE_BUTTON_X, KeyEvent.KEYCODE_BUTTON_Y)) {
+                if (present) return "handheld";
+            }
+        }
+        return "touch";
+    }
+
+    /**
      * Sets the environment and unpacks the bundled app files when this APK version has not yet.
      * The toolchain is not unpacked here, on the UI thread: the launcher starts that
      * ({@link #startToolchain}) and its variables are set once it is complete.
      */
     static void prepare(Context context) {
+        sContext = context.getApplicationContext();
         File data = dataDir(context);
         File app = appDir(context);
-        if (!data.isDirectory() && !data.mkdirs()) Log.e(TAG, "cannot create " + data);
+        if (!data.isDirectory()) {
+            try {
+                Files.createDirectories(data.toPath());
+            } catch (IOException | RuntimeException e) {
+                // The app's own folder, never a document's address.
+                Log.e(TAG, "DATA_FOLDER_NOT_CREATED " + data, e);
+            }
+        }
         setenv("NK_ANDROID_DATA_DIR", data.getAbsolutePath());
         setenv("NK_ANDROID_APP_DIR", app.getAbsolutePath());
         setenv("NK_ANDROID_NATIVE_LIB_DIR", context.getApplicationInfo().nativeLibraryDir);
+        UiModeManager modes = context.getSystemService(UiModeManager.class);
+        setenv("NK_ANDROID_DEVICE_FORM", deviceForm(
+                modes == null ? Configuration.UI_MODE_TYPE_UNDEFINED : modes.getCurrentModeType(),
+                context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK),
+                deviceLandscape(context) != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+                context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)));
         String apk = apkStamp(context);
         String stamp = apk != null ? apk : "unknown";
         File stampFile = new File(app, ".unpacked");
@@ -218,6 +476,9 @@ final class NakagawaHost {
                 sBundlesToolchain = bundlesToolchain;
             }
             if (!stamp.equals(ToolchainArchive.readText(stampFile))) {
+                // The old stamp first, so that a copy that ends part way leaves none: the APK the
+                // old one names can come up again after a start that could not read the version.
+                ToolchainArchive.deleteTree(stampFile);
                 // Replace only what the APK bundles (assets/, demos/, titles/), never the user's
                 // data. A demos/ or titles/ an earlier APK unpacked and this one does not carry
                 // goes first, so the launcher does not list a demo this APK does not ship.

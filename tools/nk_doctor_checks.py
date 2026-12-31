@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import importlib
 import json
 import os
@@ -18,7 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, NamedTuple
 import time
 import uuid
 
@@ -36,6 +38,7 @@ from nk_doctor_core import (
     _validate_iso,
     _validate_pe_x64,
 )
+from build_profile import put_in_place
 from vulkan_sdk import VulkanSdkError, discover_vulkan_sdk
 
 
@@ -204,9 +207,24 @@ def _is_windows_host() -> bool:
     return platform.system() == "Windows" or os.name == "nt"
 
 
+def _is_macos_host() -> bool:
+    return platform.system() == "Darwin"
+
+
 def check_platform(report: Report) -> None:
     is_windows = _is_windows_host()
     if not is_windows and report.scope == "build":
+        if _is_macos_host():
+            report.info(
+                "HOST_PLATFORM",
+                "macOS (Darwin) host: --scope build checks the macOS build tools "
+                "(clang/gcc, gmake/make 4+, python, SDL3, Vulkan)",
+                detail=platform.platform(),
+                metadata={"system": platform.system(), "machine": platform.machine()},
+            )
+            _check_host_arch_macos(report)
+            _check_python_version(report)
+            return
         # Linux (native or WSL 2) is a supported development route for the build scope
         # (docs/LINUX_DEVELOPMENT.md); games still run on Windows only, so the run and all
         # scopes keep the Windows host checks below.
@@ -260,6 +278,19 @@ def check_platform(report: Report) -> None:
     check_powershell(report)
 
 
+def _check_host_arch_macos(report: Report) -> None:
+    machine = platform.machine().lower()
+    if machine in {"arm64", "aarch64", "amd64", "x86_64"}:
+        report.pass_("HOST_X64", f"Supported macOS architecture detected ({machine})", detail=platform.machine())
+    else:
+        report.fail(
+            "HOST_X64",
+            "Host architecture is not arm64 or x86-64",
+            detail=platform.machine(),
+            remediation="Use an Apple Silicon (arm64) or Intel (x86-64) Mac.",
+        )
+
+
 def _check_host_x64(report: Report) -> None:
     machine = platform.machine().lower()
     if machine in {"amd64", "x86_64"}:
@@ -298,14 +329,27 @@ LINUX_BUILD_TOOLS: tuple[tuple[str, str, str], ...] = (
 _PYTHON_VERSION_LINE = re.compile(r"^Python (\d+)\.(\d+)(?:\.\d+)?\S*$")
 
 
+def linux_tool_version_gap(code: str, banner: str) -> str | None:
+    """Apply the release toolchain policy to GNU version lines, leaving other compilers alone."""
+    if code == "TOOL_MAKE":
+        match = re.match(r"GNU Make (\d+)\.(\d+)", banner)
+        name, minimum = "GNU Make", (4, 0)
+    else:
+        match = re.match(r"(?:\S+-)?(?:gcc|cc)(?:-[\d.]+)? (?:\(.*\) )?(\d+)\.(\d+)", banner)
+        name, minimum = "GCC", (4, 9)
+    if match and (int(match[1]), int(match[2])) < minimum:
+        return (f"Found {name} {match[1]}.{match[2]}. "
+                f"Install {name} {minimum[0]}.{minimum[1]} or newer to build a game.")
+    return None
+
+
 def check_linux_build_tools(report: Report) -> None:
     """On a non-Windows host: gcc, make and the Makefile's `python` are on PATH and run."""
     python_name = os.environ.get("PYTHON") or "python"
     tools = (
         *LINUX_BUILD_TOOLS,
         ("TOOL_PYTHON", python_name,
-         "Install CPython 3.15 (deadsnakes PPA: sudo apt install python3.15 python3.15-venv) and activate "
-         "the project environment so `python` resolves to it, or run make with PYTHON=python3.15"),
+         "Install CPython 3.14 or 3.15 and set PYTHON to its path. See docs/SETUP.md."),
     )
     for code, name, remediation in tools:
         found = shutil.which(name)
@@ -334,7 +378,170 @@ def check_linux_build_tools(report: Report) -> None:
                     remediation=remediation,
                 )
                 continue
+        elif gap := linux_tool_version_gap(code, version):
+            report.fail(code, gap, path=executable, detail=version, remediation=remediation)
+            continue
         report.pass_(code, f"`{name}` is on PATH and runs", path=executable, detail=version)
+
+
+_GNU_MAKE_VERSION_LINE = re.compile(r"GNU Make\s+(\d+)\.(\d+)")
+
+
+def _parse_gnu_make_version(version_text: str) -> tuple[int, int] | None:
+    match = _GNU_MAKE_VERSION_LINE.search(version_text)
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def check_macos_build_tools(
+    report: Report,
+    vulkan_sdk: Path | None = None,
+    *,
+    sdl3_path: Path | None = None,
+) -> None:
+    """On macOS (Darwin): check clang/gcc, GNU Make 4+ (gmake), Python 3.14/3.15, SDL3, Vulkan."""
+    cc_env = os.environ.get("CC")
+    cc_candidates = (cc_env,) if cc_env else ("clang", "gcc")
+    cc_found = next((path for name in cc_candidates if name and (path := shutil.which(name))), None)
+    if not cc_found:
+        report.fail(
+            "TOOL_GCC",
+            "Required C compiler (`clang` or `gcc`) was not found on PATH",
+            remediation="Install Xcode Command Line Tools: xcode-select --install",
+        )
+    else:
+        rc, version = _run_version([cc_found, "--version"])
+        if rc != 0:
+            report.fail(
+                "TOOL_GCC",
+                f"`{Path(cc_found).name}` was found but did not run (exited {rc})",
+                path=Path(cc_found),
+                detail=version,
+                remediation="Install Xcode Command Line Tools: xcode-select --install",
+            )
+        else:
+            report.pass_("TOOL_GCC", f"`{Path(cc_found).name}` is on PATH and runs",
+                         path=Path(cc_found), detail=version)
+
+    make_fix = "Install Homebrew GNU Make 4+: brew install make (provides `gmake`)."
+    make_candidates = ("gmake", "make")
+    best_make_path: str | None = None
+    best_make_version_text = ""
+    best_make_tuple: tuple[int, int] | None = None
+    for name in make_candidates:
+        found = shutil.which(name)
+        if not found:
+            continue
+        rc, version = _run_version([found, "--version"])
+        if rc != 0:
+            continue
+        parsed = _parse_gnu_make_version(version)
+        if best_make_path is None:
+            best_make_path = found
+            best_make_version_text = version
+            best_make_tuple = parsed
+        if parsed is not None and parsed[0] >= 4:
+            best_make_path = found
+            best_make_version_text = version
+            best_make_tuple = parsed
+            break
+    if best_make_path is None:
+        report.fail("TOOL_MAKE", "Required GNU Make 4.0+ (`gmake`) was not found on PATH",
+                    remediation=make_fix)
+    elif best_make_tuple is None or best_make_tuple[0] < 4:
+        ver_label = f"{best_make_tuple[0]}.{best_make_tuple[1]}" if best_make_tuple else (best_make_version_text or "unknown")
+        report.fail(
+            "TOOL_MAKE",
+            f"GNU Make 4.0 or newer is required (found {ver_label} at `{Path(best_make_path).name}`)",
+            path=Path(best_make_path),
+            detail=best_make_version_text,
+            remediation=make_fix,
+        )
+    else:
+        report.pass_("TOOL_MAKE", f"`{Path(best_make_path).name}` (GNU Make 4+) is on PATH and runs",
+                     path=Path(best_make_path), detail=best_make_version_text)
+
+    py_fix = (
+        "Install CPython 3.15 (brew install python@3.15) and ensure it is on PATH "
+        "(or set PYTHON=/opt/homebrew/bin/python3.15)."
+    )
+    py_env = os.environ.get("PYTHON")
+    py_candidates = (py_env,) if py_env else ("python3.15", "python3.14", "python3", "python")
+    py_selected: tuple[str, str] | None = None
+    py_fallback: tuple[str, str] | None = None
+    for name in py_candidates:
+        if not name:
+            continue
+        found = shutil.which(name)
+        if not found:
+            continue
+        rc, version = _run_version([found, "--version"])
+        if rc != 0:
+            if py_fallback is None:
+                py_fallback = (found, version or f"exit {rc}")
+            continue
+        match = _PYTHON_VERSION_LINE.match(version.strip())
+        if match is not None and _supported_python((int(match.group(1)), int(match.group(2)))):
+            py_selected = (found, version)
+            break
+        if py_fallback is None:
+            py_fallback = (found, version)
+    if py_selected is not None:
+        py_path, py_ver = py_selected
+        report.pass_("TOOL_PYTHON", f"`{Path(py_path).name}` is on PATH and runs",
+                     path=Path(py_path), detail=py_ver)
+        if not py_env and shutil.which("python") is None:
+            report.info(
+                "TOOL_PYTHON_ALIAS",
+                "`python` is not on PATH; pass PYTHON to gmake when invoking Makefile directly",
+                detail=f"Example: gmake PYTHON={py_path} ...",
+            )
+    elif py_fallback is not None:
+        py_path, py_ver = py_fallback
+        report.fail(
+            "TOOL_PYTHON",
+            f"`{Path(py_path).name}` is {py_ver.strip() or 'an unknown version'}; Python 3.14.x or 3.15.x is required",
+            path=Path(py_path),
+            detail=py_ver,
+            remediation=py_fix,
+        )
+    else:
+        report.fail("TOOL_PYTHON", "No supported Python 3.14.x or 3.15.x interpreter was found on PATH",
+                    remediation=py_fix)
+
+    try:
+        sdl3 = discover_sdl3_provider(explicit=sdl3_path)
+    except Sdl3ProviderError as exc:
+        report.warn(
+            "DEP_SDL3",
+            "SDL3 development files were not found",
+            detail=str(exc),
+            remediation="Install SDL3 via Homebrew: brew install sdl3",
+        )
+    else:
+        report.pass_(
+            "DEP_SDL3",
+            f"SDL3 {sdl3.version} found ({sdl3.provider})",
+            path=sdl3.root_dir,
+            detail=f"include={sdl3.include_dir} lib={sdl3.import_lib}",
+        )
+
+    try:
+        vk_path = discover_vulkan_sdk(explicit=vulkan_sdk)
+    except VulkanSdkError as exc:
+        report.warn(
+            "DEP_VULKAN",
+            "Vulkan headers and loader were not found",
+            detail=str(exc),
+            remediation="Install Vulkan via Homebrew: brew install vulkan-headers vulkan-loader (or install the LunarG Vulkan SDK and set VULKAN_SDK).",
+        )
+    else:
+        report.pass_(
+            "DEP_VULKAN",
+            "Vulkan headers and loader found",
+            path=vk_path,
+        )
 
 
 def check_build_toolchain(
@@ -344,9 +551,11 @@ def check_build_toolchain(
     root: Path | None = None,
     sdl3_path: Path | None = None,
 ) -> None:
-    """The build scope's toolchain checks: MSYS2 UCRT64 on Windows, the Linux build tools elsewhere."""
+    """The build scope's toolchain checks: MSYS2 UCRT64 on Windows, Homebrew/Xcode on macOS, Linux tools elsewhere."""
     if _is_windows_host():
         check_toolchain(report, msys_path, vulkan_sdk, root, sdl3_path=sdl3_path)
+    elif _is_macos_host():
+        check_macos_build_tools(report, vulkan_sdk, sdl3_path=sdl3_path)
     else:
         check_linux_build_tools(report)
 
@@ -1013,7 +1222,7 @@ def discover_sdl3_provider(
             )
 
         lib_dirs = [cand / "lib", cand / "Lib", cand / "lib" / "x64", cand / "Lib" / "x64", cand]
-        lib_names = ("libSDL3.dll.a", "libSDL3.a", "SDL3.lib", "libSDL3.so")
+        lib_names = ("libSDL3.dll.a", "libSDL3.a", "SDL3.lib", "libSDL3.so", "libSDL3.dylib")
         found_lib = None
         for ldir in lib_dirs:
             for lname in lib_names:
@@ -1166,7 +1375,7 @@ def discover_sdl3_provider(
             res = subprocess.run(
                 [pkg_config, "--cflags", "--libs", "sdl3"],
                 capture_output=True,
-                text=True,
+                text=True, errors="replace",
                 check=False,
                 timeout=5,
             )
@@ -1174,34 +1383,39 @@ def discover_sdl3_provider(
                 mod_ver = subprocess.run(
                     [pkg_config, "--modversion", "sdl3"],
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     check=False,
                     timeout=5,
                 ).stdout.strip()
                 prefix = subprocess.run(
                     [pkg_config, "--variable=prefix", "sdl3"],
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     check=False,
                     timeout=5,
                 ).stdout.strip()
                 inc_dir = subprocess.run(
                     [pkg_config, "--variable=includedir", "sdl3"],
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     check=False,
                     timeout=5,
                 ).stdout.strip()
                 lib_dir = subprocess.run(
                     [pkg_config, "--variable=libdir", "sdl3"],
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     check=False,
                     timeout=5,
                 ).stdout.strip()
                 root_path = Path(prefix) if prefix else Path("/usr")
                 include_path = Path(inc_dir) if inc_dir else root_path / "include"
-                import_lib = Path(lib_dir) / "libSDL3.so" if lib_dir else root_path / "lib" / "libSDL3.so"
+                lib_base = Path(lib_dir) if lib_dir else root_path / "lib"
+                lib_order = ("libSDL3.dylib", "libSDL3.so") if sys.platform == "darwin" else ("libSDL3.so", "libSDL3.dylib")
+                import_lib = next(
+                    (lib_base / name for name in lib_order if (lib_base / name).is_file()),
+                    lib_base / lib_order[0],
+                )
                 return Sdl3Provider(
                     provider="pkg_config",
                     root_dir=root_path,
@@ -1215,13 +1429,25 @@ def discover_sdl3_provider(
         except (OSError, subprocess.TimeoutExpired):
             pass
 
-    sys_includes = (Path("/usr/include"), Path("/usr/local/include"))
+    sys_includes = (
+        (Path("/opt/homebrew/include"), Path("/usr/local/include"), Path("/usr/include"))
+        if sys.platform == "darwin"
+        else (Path("/usr/include"), Path("/usr/local/include"))
+    )
     found_sys_inc = next((p for p in sys_includes if (p / "SDL3" / "SDL.h").is_file()), None)
     sys_libs = (
-        Path("/usr/lib/x86_64-linux-gnu/libSDL3.so"),
-        Path("/usr/lib64/libSDL3.so"),
-        Path("/usr/lib/libSDL3.so"),
-        Path("/usr/local/lib/libSDL3.so"),
+        (
+            Path("/opt/homebrew/lib/libSDL3.dylib"),
+            Path("/usr/local/lib/libSDL3.dylib"),
+            Path("/usr/lib/libSDL3.dylib"),
+        )
+        if sys.platform == "darwin"
+        else (
+            Path("/usr/lib/x86_64-linux-gnu/libSDL3.so"),
+            Path("/usr/lib64/libSDL3.so"),
+            Path("/usr/lib/libSDL3.so"),
+            Path("/usr/local/lib/libSDL3.so"),
+        )
     )
     found_sys_lib = next((p for p in sys_libs if p.is_file()), None)
     if found_sys_inc and found_sys_lib:
@@ -1237,9 +1463,12 @@ def discover_sdl3_provider(
             is_supported=True,
         )
 
-    raise Sdl3ProviderError(
-        "SDL3 dependency is missing. Install with: sudo apt install libsdl3-dev (or distribution equivalent)."
+    hint = (
+        "brew install sdl3"
+        if sys.platform == "darwin"
+        else "sudo apt install libsdl3-dev (or distribution equivalent)"
     )
+    raise Sdl3ProviderError(f"SDL3 dependency is missing. Install with: {hint}.")
 
 
 def linux_sdl3_gap() -> str | None:
@@ -1274,11 +1503,32 @@ def linux_sdl3_gap() -> str | None:
 #     it counts too: the title links to that definition the same way;
 #   - anything else (no status, no reference reported, a link that stopped before resolving
 #     symbols, or one where another library is missing and nothing defines the entry point:
-#     GNU ld then names the missing library and reports no undefined reference) is no answer,
-#     and no answer is never "found": the check names the failure, the linker's words included.
+#     GNU ld then names the missing library and reports no undefined reference) is no answer.
 # The header and the loader are separate recipe lines, each in its own shell.
+#
+# Every result, and what it means (#5955). "Missing" sends the player to a package, so only the
+# compiler's or linker's own word that the file was not found, or that nothing defines the
+# entry point, counts:
+#
+#   header   compiled                                                        found
+#            the compiler could not find a vulkan/ or vk_video/ header       missing
+#            any other failure (a refused flag, an unreadable file,          not known
+#            another library's header that Vulkan's asks for)
+#   loader   something on the link line defines the entry point              found
+#            the linker could not find a file named for Vulkan               missing
+#            the entry point was referenced and nothing defines it           missing
+#            a Vulkan file is there and could not be read, another library   not known
+#            is missing, a refused flag, no room, no words at all
+#   both     no Make or compiler, no folder for the check, a time limit,     not known
+#            a Makefile that Make refuses, a LIBS or CFLAGS that the shell
+#            cannot read
+#
+# "Not known" never becomes "missing" or "found", and it hides no gap: when one half is not
+# known and the other is missing, the missing half is still named. A build goes on after "not
+# known", because it runs the same Make, compiler and link line and stops on the same fault.
 _VULKAN_PROBE_GOAL = "nk-vulkan-build-probe"
 _VULKAN_PROBE_HEADER = "NK_VULKAN_HEADER"
+_VULKAN_PROBE_HEADER_OUTPUT = "nk-vulkan-header.txt"
 _VULKAN_PROBE_LINK_STATUS = "NK_VULKAN_LINK_STATUS"
 _VULKAN_PROBE_LINK_OUTPUT = "nk-vulkan-link.txt"
 _VULKAN_LOADER_SYMBOL = "vkGetInstanceProcAddr"
@@ -1288,8 +1538,9 @@ _VULKAN_PROBE_PROGRAM = (
 )
 _VULKAN_PROBE_RULE = (
     f"{_VULKAN_PROBE_GOAL}:\n"
-    "\t-@if printf '%s\\n' '#include <vulkan/vulkan.h>' | $(CC) -E -x c $(CFLAGS) - >/dev/null 2>&1; "
-    f"then echo {_VULKAN_PROBE_HEADER}=found; else echo {_VULKAN_PROBE_HEADER}=missing; fi\n"
+    "\t-@if printf '%s\\n' '#include <vulkan/vulkan.h>' | $(CC) -E -x c $(CFLAGS) - "
+    f">/dev/null 2>\"$(BUILD_ROOT)/{_VULKAN_PROBE_HEADER_OUTPUT}\"; "
+    f"then echo {_VULKAN_PROBE_HEADER}=found; else echo {_VULKAN_PROBE_HEADER}=failed; fi\n"
     f"\t-@printf '%s\\n' '{_VULKAN_PROBE_PROGRAM}' | $(CC) $(CFLAGS) $(LDFLAGS) "
     "-o \"$(BUILD_ROOT)/nk-vulkan-probe\" -x c - -x none $(LIBS) "
     f"-Wl,--trace-symbol={_VULKAN_LOADER_SYMBOL} "
@@ -1298,21 +1549,82 @@ _VULKAN_PROBE_RULE = (
 # The --eval arguments, in order. Make reads them before the Makefile; the recipe is expanded
 # when it runs, with the Makefile's own values.
 _VULKAN_PROBE_EVALS = (f".PHONY: {_VULKAN_PROBE_GOAL}", _VULKAN_PROBE_RULE)
+# What the compilers print for a header they could not find: GCC "fatal error: NAME: No such file
+# or directory" (with no folder to look in, "error: no include path in which to search for
+# NAME"), Clang "fatal error: 'NAME' file not found". Vulkan's own headers include each other as
+# vk_platform.h, vulkan_core.h and vk_video/....
+_VULKAN_HEADER_NOT_FOUND = re.compile(
+    r"error: (?:'(?:vulkan/|vulkan_|vk_)[^']*' file not found"
+    r"|(?:vulkan/|vulkan_|vk_)\S*: No such file or directory"
+    r"|no include path in which to search for (?:vulkan/|vulkan_|vk_)\S*)$")
 # What the linkers print (GNU ld, gold, lld): a library they could not find ("cannot find
-# NAME", with or without ": No such file or directory"; "unable to find library NAME"), and,
+# NAME" or "cannot open NAME", with or without ": No such file or directory", where another
+# reason, such as ": Permission denied", means a file that is there; "unable to find library NAME"), and,
 # for --trace-symbol, "FILE: reference to SYMBOL" and "FILE: [shared |lazy ]definition of
 # SYMBOL", and an unresolved reference ("undefined reference to `SYMBOL'", "undefined symbol:
 # SYMBOL").
 _LINKER_NOT_FOUND = re.compile(
-    r"(?:cannot find|unable to find library) (.+?)(?:: No such file or directory)?$")
+    r"(?:cannot find|cannot open|unable to find library) (.+?)(?:: (?P<reason>[^/:]+))?$")
+_NO_SUCH_FILE = "No such file or directory"
 _LOADER_REFERENCE = re.compile(rf": reference to {_VULKAN_LOADER_SYMBOL}$")
 _LOADER_DEFINITION = re.compile(rf": (?:shared |lazy )?definition of {_VULKAN_LOADER_SYMBOL}$")
 _LOADER_UNDEFINED = re.compile(
     rf"undefined (?:reference to [`']{_VULKAN_LOADER_SYMBOL}'|symbol: {_VULKAN_LOADER_SYMBOL}$)")
 
+# Lines that say nothing about a failure: the trace, the compiler's source excerpt, its endings.
+_PROBE_NOISE = re.compile(
+    rf"{_LOADER_REFERENCE.pattern}|{_LOADER_DEFINITION.pattern}|^\s*\d*\s*\||^In file included from"
+    r"|^compilation terminated\.|^collect2: error: ld returned")
+
 
 class VulkanProbeUnanswered(RuntimeError):
-    """The build's Vulkan check gave no answer; the message says why."""
+    """The build's Vulkan check gave no full answer; the message says why.
+
+    `header` and `library` are False for a half that the check did find missing.
+    """
+
+    def __init__(self, reason: str, *, header: bool = True, library: bool = True) -> None:
+        super().__init__(reason)
+        self.header = header
+        self.library = library
+
+
+def _probe_words(lines: Iterable[str]) -> str:
+    """What a tool of the Vulkan check said, on one short line."""
+    return "; ".join(line.strip() for line in lines
+                     if line.strip() and not _PROBE_NOISE.search(line))[:300]
+
+
+def _vulkan_header_answer(answers: list[str], compiler: list[str], make_said: str) -> bool | str:
+    """True (found), False (missing), or why it is not known."""
+    if f"{_VULKAN_PROBE_HEADER}=found" in answers:
+        return True
+    if f"{_VULKAN_PROBE_HEADER}=failed" not in answers:
+        return f"Make did not run the header check ({make_said})"
+    if any(_VULKAN_HEADER_NOT_FOUND.search(line) for line in compiler):
+        return False
+    return "the compiler could not check the header" + (
+        f" ({words})" if (words := _probe_words(compiler)) else "")
+
+
+def _vulkan_loader_answer(answers: list[str], linker: list[str], make_said: str) -> bool | str:
+    """True (found), False (missing), or why it is not known."""
+    status = [line.partition("=")[2] for line in answers
+              if line.startswith(f"{_VULKAN_PROBE_LINK_STATUS}=")]
+    if len(status) != 1 or not status[0].isdigit():
+        return f"Make did not run the link check ({make_said})"
+    not_found = [match.group(1) for line in linker
+                 if (match := _LINKER_NOT_FOUND.search(line))
+                 and match["reason"] in (None, _NO_SUCH_FILE)]
+    if any(_names_vulkan_library(name) for name in not_found):
+        return False
+    if any(_LOADER_REFERENCE.search(line) for line in linker):
+        if any(_LOADER_DEFINITION.search(line) for line in linker):
+            return True
+        if status[0] == "0" or any(_LOADER_UNDEFINED.search(line) for line in linker):
+            return False
+    return f"the test link gave no answer, exit {status[0]}" + (
+        f" ({words})" if (words := _probe_words(linker)) else "")
 
 
 def _names_vulkan_library(name: str) -> bool:
@@ -1329,64 +1641,86 @@ def linux_vulkan_gaps(environ: Mapping[str, str], *,
                       make_command: str | None = None) -> tuple[bool, bool]:
     """(header found, loader library found), asked of the build itself.
 
-    Make evaluates the Makefile as the build will, in `environ`, and runs two recipe lines:
+    Make evaluates the Makefile as the build will, in `environ` but for the language of the
+    messages, and runs two recipe lines:
     one preprocesses `#include <vulkan/vulkan.h>` with the compile flags, the other links a
     program that calls vkGetInstanceProcAddr as the title's link line does, with its whole
-    LIBS, and the linker reports who references and who defines that symbol. Its build folder
-    is a temporary one, removed afterwards.
+    LIBS, and the linker reports who references and who defines that symbol.
 
-    Raises VulkanProbeUnanswered, naming the cause, when there is no answer: no Make or
-    compiler, Make did not run the recipe (a Makefile it cannot evaluate, a LIBS the shell
-    cannot parse), or a link that reported neither a definition nor an unresolved reference
-    of the entry point. No answer is never read as found.
+    The check writes to a folder of its own in the build folder, removed afterwards, and hands
+    it to Make by its name from there. The build writes to the build folder too, so it needs no
+    right or room that the build does not, and the name has no space in it wherever the
+    temporary files and this source tree are (#5955).
+
+    Raises VulkanProbeUnanswered, naming the cause, when either half has no answer. The table
+    above _VULKAN_PROBE_GOAL lists every result.
     """
     path = environ.get("PATH")
     compiler = environ.get("CC") or "gcc"
     make = shutil.which(make_command or "make", path=path)
-    if make is None or shutil.which(compiler, path=path) is None:
-        raise VulkanProbeUnanswered(
-            f"the check needs {make_command or 'make'} and the C compiler {compiler}, and "
-            "this system's PATH has not both")
+    if make is None:
+        raise VulkanProbeUnanswered(f"{make_command or 'make'} was not found")
+    if shutil.which(compiler, path=path) is None:
+        raise VulkanProbeUnanswered(f"{compiler} was not found")
     root = Path(__file__).resolve().parent.parent
+    build_root = environ.get("BUILD_ROOT") or "build"
+    outputs: list[list[str]] = []
     try:
-        with tempfile.TemporaryDirectory(prefix="nk-vulkan-probe-") as build_root:
+        (root / build_root).mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="nk-vulkan-probe-", dir=root / build_root) as folder:
             result = subprocess.run(
-                [make, "--no-print-directory", f"BUILD_ROOT={Path(build_root).as_posix()}",
+                [make, "--no-print-directory",
+                 f"BUILD_ROOT={(Path(build_root) / Path(folder).name).as_posix()}",
                  *(argument for text in _VULKAN_PROBE_EVALS for argument in ("--eval", text)),
                  _VULKAN_PROBE_GOAL],
-                cwd=root, env=dict(environ), capture_output=True, text=True, check=False,
+                # The compiler's and linker's words are read below, so this check alone runs in
+                # English.
+                cwd=root, env={**environ, "LC_ALL": "C", "LANGUAGE": ""},
+                capture_output=True, text=True, errors="replace",
+                check=False,
                 timeout=120,
             )
-            link_output = Path(build_root) / _VULKAN_PROBE_LINK_OUTPUT
-            linker = (link_output.read_text(encoding="utf-8", errors="replace").splitlines()
-                      if link_output.is_file() else [])
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise VulkanProbeUnanswered(f"Make did not finish: {exc}") from exc
+            for name in (_VULKAN_PROBE_HEADER_OUTPUT, _VULKAN_PROBE_LINK_OUTPUT):
+                output = Path(folder) / name
+                outputs.append(output.read_text(encoding="utf-8", errors="replace").splitlines()
+                               if output.is_file() else [])
+    except subprocess.TimeoutExpired as exc:
+        raise VulkanProbeUnanswered(f"Make took longer than {exc.timeout:g} seconds") from exc
+    except OSError as exc:
+        raise VulkanProbeUnanswered(f"the check could not run ({exc})") from exc
     answers = result.stdout.splitlines()
     make_said = " ".join(result.stderr.split()[-40:]) or f"Make exited {result.returncode}"
-    if f"{_VULKAN_PROBE_HEADER}=found" in answers:
-        header = True
-    elif f"{_VULKAN_PROBE_HEADER}=missing" in answers:
-        header = False
-    else:
-        raise VulkanProbeUnanswered(f"Make did not run the header check ({make_said})")
-    status = [line.partition("=")[2] for line in answers
-              if line.startswith(f"{_VULKAN_PROBE_LINK_STATUS}=")]
-    if len(status) != 1 or not status[0].isdigit():
-        raise VulkanProbeUnanswered(f"Make did not run the link check ({make_said})")
-    not_found = [match.group(1) for line in linker
-                 if (match := _LINKER_NOT_FOUND.search(line))]
-    if any(_names_vulkan_library(name) for name in not_found):
-        return header, False
-    if any(_LOADER_REFERENCE.search(line) for line in linker):
-        if any(_LOADER_DEFINITION.search(line) for line in linker):
-            return header, True
-        if status[0] == "0" or any(_LOADER_UNDEFINED.search(line) for line in linker):
-            return header, False
-    failure = "; ".join(line.strip() for line in linker if line.strip())[-400:]
+    header = _vulkan_header_answer(answers, outputs[0], make_said)
+    library = _vulkan_loader_answer(answers, outputs[1], make_said)
+    if isinstance(header, bool) and isinstance(library, bool):
+        return header, library
     raise VulkanProbeUnanswered(
-        f"the build's link line (exit {status[0]}) reported neither a definition nor an "
-        f"unresolved reference of {_VULKAN_LOADER_SYMBOL}" + (f": {failure}" if failure else ""))
+        header if isinstance(header, str) else str(library),
+        header=header is not False, library=library is not False)
+
+
+class BuildLibraryCheck(NamedTuple):
+    """What a Linux package build learns before it starts; None for nothing to say."""
+    refusal: str | None  # what is missing: the build stops
+    unanswered: str | None  # what could not be checked, and why: the build goes on
+
+
+def linux_system_read_only(path: str = "/usr") -> bool:
+    """Whether no one can write to this system's own files, so the usual package install fails.
+
+    The same two questions as nk_platform_folder_is_read_only (src/core/nk_platform_posix.c):
+    the mount's read-only flag, and access(2)'s EROFS for a read-only btrfs subvolume, which
+    has no mount flag and which os.access cannot tell from a missing permission.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        if os.statvfs(path).f_flag & os.ST_RDONLY:
+            return True
+        access = ctypes.CDLL(None, use_errno=True).access
+    except (OSError, AttributeError):
+        return False
+    return access(os.fsencode(path), os.W_OK) != 0 and ctypes.get_errno() == errno.EROFS
 
 
 def linux_build_library_gaps(
@@ -1394,13 +1728,16 @@ def linux_build_library_gaps(
     sdl3_gap: Callable[[], str | None] | None = None,
     vulkan_gaps: Callable[[Mapping[str, str]], tuple[bool, bool]] | None = None,
     make_command: str | None = None,
-) -> str | None:
-    """The refusal for a Linux package build whose development files are missing (#4053).
+    system_read_only: Callable[[], bool] | None = None,
+) -> BuildLibraryCheck:
+    """Which development files a Linux package build lacks (#4053), or could not check (#5955).
 
     A game is compiled against SDL3's and Vulkan's headers and linked with both libraries.
     Without them the build used to run for minutes and stop in the compiler with no name
-    the player could show. The message names each missing piece and what provides it, or,
-    when the Vulkan check could give no answer, why (a check with no answer never passes).
+    the player could show. The refusal names each missing piece and what provides it. A
+    Vulkan check with no answer is not a refusal: it sends nobody after files they have, and
+    the build names the same fault itself. Where the system's own files are read-only the usual
+    package install fails, so the refusal names the container route instead (#4057).
 
     The package planner (tools/title_codegen_plan.py --check-build-libraries) asks this as
     its first act, in the environment Make will run in and with the Make it will run
@@ -1415,8 +1752,8 @@ def linux_build_library_gaps(
         else:
             header, library = linux_vulkan_gaps(environ, make_command=make_command)
     except VulkanProbeUnanswered as exc:
-        header = library = True
-        unanswered = str(exc)
+        header, library = exc.header, exc.library
+        unanswered = f"Vulkan's development files could not be checked: {exc}."
     missing: list[str] = []
     fixes: list[str] = []
     if sdl3_missing:
@@ -1432,16 +1769,14 @@ def linux_build_library_gaps(
         ))
         fixes.append("For Vulkan, install libvulkan-dev (vulkan-loader-devel and vulkan-headers "
                      "on Fedora).")
-    parts: list[str] = []
+    if fixes and (system_read_only or linux_system_read_only)():
+        fixes = ["This system's own files are read-only, so build in a distrobox container: see "
+                 "\"Build games on a read-only system\" in docs/SETUP.md."]
+    refusal = None
     if missing:
-        parts.append("building a game needs " + " and ".join(missing) +
-                     ", which this system does not have. " + " ".join(fixes))
-    if unanswered:
-        parts.append("Whether this system has Vulkan's headers and loader library could not be "
-                     f"checked: {unanswered}.")
-    if not parts:
-        return None
-    return "BUILD_LIBRARIES_MISSING: " + " ".join(parts)
+        refusal = ("BUILD_LIBRARIES_MISSING: building a game needs " + " and ".join(missing) +
+                   ", which this system does not have. " + " ".join(fixes))
+    return BuildLibraryCheck(refusal, unanswered)
 
 
 _DEFAULT_SYSTEM_INCLUDE_DIRS = frozenset(("/usr/include", "/usr/local/include"))
@@ -1449,6 +1784,16 @@ _DEFAULT_SYSTEM_INCLUDE_DIRS = frozenset(("/usr/include", "/usr/local/include"))
 
 def _make_escape(value: str) -> str:
     return value.replace("$", "$$").replace("#", "\\#").replace("\n", " ")
+
+
+def _folder_for_make(path: Path) -> str:
+    """The found path as Make can read it: on Windows a build may have another name for it (#5682)."""
+    if sys.platform != "win32":
+        return path.as_posix()
+    # Here, not above: Make imports this module at every parse.
+    from nk_core import plain_names
+
+    return plain_names.name_in_use(path).as_posix()
 
 
 def _pkg_config_flags(flag: str) -> str:
@@ -1478,17 +1823,18 @@ def sdl3_make_fragment(
     """
     exp = explicit if explicit and explicit.strip() else None
     values = {"SDL3_DIR": "", "SDL3_ERROR": "", "SDL3_PROVIDER": "none",
-              "SDL3_VERSION": "none", "SDL3_DLL": "",
+              "SDL3_VERSION": "none", "SDL3_DLL": "", "SDL3_IMPORT_LIB": "",
               "SDL3_INC_FLAGS": "", "SDL3_LDFLAGS": ""}
     try:
         p = discover_sdl3_provider(explicit=exp, vulkan_sdk=vulkan_sdk or None)
     except Sdl3ProviderError as exc:
         values["SDL3_ERROR"] = str(exc)
     else:
-        values["SDL3_DIR"] = p.root_dir.as_posix()
+        values["SDL3_DIR"] = _folder_for_make(p.root_dir)
         values["SDL3_PROVIDER"] = p.provider
         values["SDL3_VERSION"] = p.version
-        values["SDL3_DLL"] = p.runtime_dll.as_posix() if p.runtime_dll else ""
+        values["SDL3_DLL"] = _folder_for_make(p.runtime_dll) if p.runtime_dll else ""
+        values["SDL3_IMPORT_LIB"] = _folder_for_make(p.import_lib)
         mismatch = _compiler_toolchain_mismatch(p, compiler)
         if mismatch:
             # Adding this provider's -I/-L to a different MinGW links its C runtime
@@ -1499,8 +1845,8 @@ def sdl3_make_fragment(
             values["SDL3_LDFLAGS"] = " ".join(
                 f for f in _pkg_config_flags("--libs-only-L").split())
         else:
-            inc = p.include_dir.as_posix()
-            lib = p.import_lib.parent.as_posix()
+            inc = _folder_for_make(p.include_dir)
+            lib = _folder_for_make(p.import_lib.parent)
             if inc not in _DEFAULT_SYSTEM_INCLUDE_DIRS:
                 values["SDL3_INC_FLAGS"] = f'-I"{inc}"'
             if not lib.startswith(("/usr/lib", "/lib")):
@@ -1539,7 +1885,7 @@ def write_sdl3_make_fragment(path: str, explicit: str | None = None,
     out.parent.mkdir(parents=True, exist_ok=True)
     text = sdl3_make_fragment(explicit, compiler)
     if not out.is_file() or out.read_text(encoding="utf-8") != text:
-        out.write_text(text, encoding="utf-8")
+        put_in_place(out, text.encode("utf-8"))
 
 
 def build_discovery_make_fragment(
@@ -1555,7 +1901,7 @@ def build_discovery_make_fragment(
         vulkan_sdk = vulkan_sdk.replace("\\", "/")
     elif discover_vulkan:
         try:
-            vulkan_sdk = discover_vulkan_sdk().as_posix()
+            vulkan_sdk = _folder_for_make(discover_vulkan_sdk())
         except VulkanSdkError:
             # Match Make's existing behavior: missing Vulkan discovery leaves
             # the variable empty; the player target reports the actionable error.
@@ -1582,7 +1928,7 @@ def write_build_discovery_make_fragment(
         discover_vulkan=discover_vulkan,
     )
     if not out.is_file() or out.read_text(encoding="utf-8") != text:
-        out.write_text(text, encoding="utf-8")
+        put_in_place(out, text.encode("utf-8"))
 
 
 def check_toolchain(

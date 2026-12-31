@@ -25,7 +25,7 @@ on:
         required: true
         type: number
       force_scan:
-        description: Analyse the pull request even when no C/C++, Python or workflow file changed
+        description: Analyse the pull request even when no C/C++, Java, Python or workflow file changed
         required: false
         default: false
         type: boolean
@@ -63,7 +63,10 @@ jobs:
            startsWith(github.event.workflow_run.head_branch, 'batch/')) }}
     runs-on: ubuntu-26.04
     timeout-minutes: 15
+    # actions: read is for one request, this run attempt's creation time
+    # (tools/ci_paths.py attempt_started).
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     outputs:
@@ -87,7 +90,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
 
       # The analyses run on the maintainer's self-hosted pool only for a target that is
       # already trusted (a push to main, a merge group, a desk batch) and only while the
@@ -99,6 +102,7 @@ jobs:
         env:
           NK_SELF_HOSTED_LINUX: ${{ vars.NK_SELF_HOSTED_LINUX }}
           NK_SELF_HOSTED_HEARTBEAT: ${{ vars.NK_SELF_HOSTED_HEARTBEAT }}
+          NK_CI_RUN_TOKEN: ${{ github.token }}
         run: python tools/ci_paths.py --codeql-runner --github-output "$GITHUB_OUTPUT"
 
       - name: Resolve exact PR or default-branch target
@@ -168,9 +172,31 @@ jobs:
                 head: `${headOwner}:${run.head_branch}`,
                 per_page: 100,
               });
-              const exactMatches = matches.filter((pr) =>
+              // A branch can be reused, even at the same commit, after the wake.
+              const wakeTime = Date.parse(run.created_at);
+              const ofHead = (pr) =>
+                Date.parse(pr.created_at) <= wakeTime &&
                 pr.head.repo?.full_name?.toLowerCase() === headRepository.full_name.toLowerCase() &&
-                pr.head.ref === run.head_branch && pr.head.sha === run.head_sha);
+                pr.head.ref === run.head_branch;
+              const exactMatches = matches.filter((pr) => ofHead(pr) && pr.head.sha === run.head_sha);
+              if (exactMatches.length === 0) {
+                // The pull request the wake ran for may have closed or got a new head while this run
+                // waited (#5781). Look the head up in any state, newest first. A pull request that
+                // closed before the wake ran is another one, and a head with none is refused below.
+                const { data: known } = await github.rest.pulls.list({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  state: "all",
+                  base: defaultBranch,
+                  head: `${headOwner}:${run.head_branch}`,
+                  sort: "created",
+                  direction: "desc",
+                  per_page: 100,
+                });
+                const woke = known.find((pr) => ofHead(pr) &&
+                  (pr.state === "open" || (pr.state === "closed" && Date.parse(pr.closed_at) >= wakeTime)));
+                if (woke && await endedStale(woke, run.head_sha)) return;
+              }
               if (exactMatches.length !== 1) {
                 core.setFailed("The trigger run does not map to exactly one open PR at its exact head SHA");
                 return;
@@ -201,18 +227,49 @@ jobs:
 
             core.setFailed(`unsupported event: ${context.eventName}`);
 
+            // BEGIN stale target
+            // A target that closed or moved is neither analysed nor uploaded: the result would no
+            // longer describe it. That is not an error, so the run says what moved and ends without one
+            // (#4742, #5781). Only an upload creates the required "CodeQL" check, so the target still has
+            // none and cannot merge on this run. The prepare and upload jobs hold the same copy
+            // (tools/test_public_ci_wiring.py).
+            async function nothingUploaded(moved, outcome, next) {
+              const reason = `${moved.join("; ")}. ${outcome}`;
+              core.notice(`${reason} ${next}`, { title: "Trusted CodeQL: nothing uploaded" });
+              await core.summary
+                .addHeading("Trusted CodeQL: nothing uploaded, the target moved")
+                .addRaw(`${reason} ${next}`, true)
+                .write();
+            }
+            // END stale target
+
+            // Whether the pull request closed or got a new head since the wake ran on headSha. If so,
+            // the run ends here: the stale output skips the steps below, and with no scan output the
+            // analyze and upload jobs do not run.
+            async function endedStale(pr, headSha) {
+              const moved = [];
+              if (pr.state !== "open") moved.push(`Pull request ${pr.number} is no longer open`);
+              if (/^[0-9a-f]{40}$/.test(pr.head.sha || "") && pr.head.sha !== headSha) {
+                moved.push(`The head of pull request ${pr.number} moved from ${headSha} to ${pr.head.sha}`);
+              }
+              if (moved.length === 0) return false;
+              await nothingUploaded(moved, `${headSha} was not analysed.`, pr.state !== "open"
+                ? "A closed pull request needs no analysis."
+                : "A new push to a batch/ branch is analysed by its own run. " +
+                  `To analyse the pull request as it is now: gh workflow run codeql.yml -f pull_request_number=${pr.number}`);
+              core.setOutput("stale", "true");
+              return true;
+            }
+
             async function resolvePullRequest(number, expectedHeadSha) {
               const { data: pr } = await github.rest.pulls.get({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 pull_number: number,
               });
+              if (expectedHeadSha && await endedStale(pr, expectedHeadSha)) return;
               if (pr.state !== "open") {
                 core.setFailed(`pull request ${number} is not open`);
-                return;
-              }
-              if (expectedHeadSha && pr.head.sha !== expectedHeadSha) {
-                core.setFailed(`pull request ${number} head changed after the trigger run completed`);
                 return;
               }
               if (pr.base.ref !== defaultBranch ||
@@ -240,6 +297,7 @@ jobs:
       # oversized blobs, and oversized trees before materialization.
       - name: Fetch and validate the exact source tree
         id: materialize
+        if: ${{ steps.target.outputs.stale != 'true' }}
         env:
           TARGET_KIND: ${{ steps.target.outputs.kind }}
           TARGET_REF: ${{ steps.target.outputs.ref }}
@@ -316,9 +374,10 @@ jobs:
           PY
 
       # Whether the change can alter an analysis result. Only a pull request target (a batch
-      # head, or a dispatched pull request) whose diff touches no C/C++, Python or workflow
-      # file skips the three analyses; the upload job then posts empty results under the same
-      # categories, so the required "CodeQL" check still reports on this exact merge commit
+      # head, or a dispatched pull request) whose diff touches no C/C++, Java, Python or
+      # workflow file and no AndroidManifest.xml skips the four analyses; the upload job then
+      # posts empty results under the same categories, so the required "CodeQL" check still
+      # reports on this exact merge commit
       # (docs/CI.md, "Trusted CodeQL on pull requests"). A pull request head that this job's
       # if: skipped is not scanned and gets no check at all, never an empty result. The
       # classifier is the default branch's copy, like this definition, and reads the diff of
@@ -326,6 +385,7 @@ jobs:
       # default branch, the schedule and a forced dispatch always analyse in full.
       - name: Decide whether the change can affect the analysis
         id: scope
+        if: ${{ steps.target.outputs.stale != 'true' }}
         env:
           TARGET_KIND: ${{ steps.target.outputs.kind }}
           TARGET_SHA: ${{ steps.target.outputs.sha }}
@@ -368,6 +428,7 @@ jobs:
         include:
           - language: actions
           - language: c-cpp
+          - language: java-kotlin
           - language: python
     steps:
       - name: Check out trusted default branch
@@ -382,8 +443,109 @@ jobs:
           name: codeql-source-${{ github.run_id }}-${{ github.run_attempt }}
           path: codeql-source
 
+      # With build-mode none the C/C++ and Python extractors index the job's whole working
+      # directory, not only the source root. That directory also holds the default-branch
+      # checkout, so each of them read every file twice, and a candidate source could be
+      # analysed against the checkout's copy of a header or module: in the dispatched run
+      # 50521624738 the C/C++ leg indexed 1,116 sources and 1,070 headers of a tree with 558
+      # and 535, and the Python leg extracted each of the 504 modules from both trees (#5132).
+      # These legs therefore leave two things in their working directory: the checkout's .git
+      # and the candidate's copy. No later step of the job reads a file of the checkout. The
+      # actions leg keeps the checkout: its extractor reads .github/workflows/ at the top of
+      # the working directory only, and would find nothing there.
+      - name: Leave only the candidate's copy in the working directory
+        if: ${{ matrix.language == 'c-cpp' || matrix.language == 'python' }}
+        run: |
+          set -euo pipefail
+          # The checkout tracks no path under codeql-source/, so this pattern takes every
+          # file of the default branch out of the working directory and leaves its .git.
+          git sparse-checkout set --no-cone '/codeql-source/'
+          python - <<'PY'
+          from pathlib import Path
+
+          root = Path("codeql-source")
+          if root.is_symlink() or not root.is_dir():
+              raise SystemExit("the materialized source directory is missing")
+          others = sorted(entry.name for entry in Path.cwd().iterdir() if entry.name not in {".git", "codeql-source"})
+          if others:
+              raise SystemExit("the working directory still holds other files: " + ", ".join(others))
+          if not any(root.iterdir()):
+              raise SystemExit("the materialized source directory is empty")
+          print("the working directory holds the checkout's .git and the candidate's copy only")
+          PY
+
+      # Without a JDK on the machine the Java extractor falls back to a small one in the CodeQL
+      # bundle, which lacks some modules and isn't the app's version. The self-hosted runners
+      # have none, and the hosted image's default is its own choice (#5826). The version is the
+      # one android/app/build.gradle.kts compiles for; a test keeps the two equal. The
+      # extractor takes the java on the PATH and ignores a lone JAVA_HOME_17_X64, so
+      # set-default stays on. This installs a JDK and no build tool, and it runs before the
+      # step below, which fails if anything but the candidate's copy is in the working directory.
+      #
+      # A "failed to fetch a jar" note about org.robolectric:android-all-instrumented has
+      # another cause and can stay. With no build definition, CodeQL guesses libraries from the
+      # imported package names, and that 162 MB jar is one of several it tries for android.*.
+      # The Android classes come from other jars, with it or without it (docs/CI.md, "The Java
+      # analysis").
+      - name: Set up the JDK for the Java analysis
+        if: ${{ matrix.language == 'java-kotlin' }}
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # With build-mode none the Java extractor still runs Gradle or Maven on every build
+      # definition it finds, to ask for the dependencies, and a build definition is code. It
+      # also scans the whole working directory, not only the source root: beside the copy it
+      # would read the default-branch checkout, run that checkout's Gradle project, and keep
+      # one file of each pair that defines the same class, the checkout's or the candidate's.
+      # The Java leg therefore leaves two things in its working directory: the checkout's
+      # .git, and in the copy only what the analysis reads without a build, Java sources and
+      # Android manifests. No build tool has anything to run, and the sources analysed are
+      # the candidate's. Kotlin needs a build and is not analysed. The C/C++ and Python legs
+      # keep the whole copy (the step above); the actions leg keeps the checkout.
+      - name: Keep only Java sources and Android manifests for the Java analysis
+        if: ${{ matrix.language == 'java-kotlin' }}
+        run: |
+          set -euo pipefail
+          # The checkout tracks no path under codeql-source/, so this pattern takes every
+          # file of the default branch out of the working directory and leaves its .git.
+          git sparse-checkout set --no-cone '/codeql-source/'
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          root = Path("codeql-source")
+          if root.is_symlink() or not root.is_dir():
+              raise SystemExit("the materialized source directory is missing")
+          others = sorted(entry.name for entry in Path.cwd().iterdir() if entry.name not in {".git", "codeql-source"})
+          if others:
+              raise SystemExit("the working directory still holds other files: " + ", ".join(others))
+          kept = 0
+          removed = 0
+          for directory, subdirectories, names in os.walk(root, topdown=False):
+              here = Path(directory)
+              for name in names:
+                  path = here / name
+                  if not path.is_symlink() and path.is_file() and (
+                          name.endswith(".java") or name == "AndroidManifest.xml"):
+                      kept += 1
+                  else:
+                      path.unlink()
+                      removed += 1
+              for name in subdirectories:
+                  path = here / name
+                  if path.is_symlink():
+                      path.unlink()
+                  elif not any(path.iterdir()):
+                      path.rmdir()
+          if kept == 0:
+              raise SystemExit("no Java source or Android manifest is left to analyse")
+          print(f"kept {kept} Java sources and Android manifests, removed {removed} other files of the copy")
+          PY
+
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: ${{ matrix.language }}
           build-mode: none
@@ -398,7 +560,7 @@ jobs:
             disable-default-queries: false
 
       - name: Analyze source data without uploading partial results
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           output: ${{ runner.temp }}/codeql-sarif
           upload: never
@@ -417,6 +579,7 @@ jobs:
           import os
           import shutil
           from pathlib import Path
+          from urllib.parse import unquote
 
           sarif_dir = Path(os.environ["SARIF_DIR"])
           results = sorted(sarif_dir.rglob("*.sarif"))
@@ -434,6 +597,62 @@ jobs:
               run.setdefault("automationDetails", {})["id"] = category
           with destination.open("w", encoding="utf-8") as handle:
               json.dump(document, handle, indent=2)
+
+          # Name every source of the candidate's copy that this analysis did not read (#5827).
+          # The comparison uses the list of read files that CodeQL's own diagnostic query puts in
+          # the result. The status page counts against another list, which leaves out files of
+          # 1,000,000 bytes or 40,000 lines and more although they are analysed (docs/CI.md,
+          # "Files the scan reads"). The actions leg analyses no source of the copy.
+          sources, included, query = {
+              "c-cpp": ((".c", ".cc", ".cpp", ".cxx"), (".h", ".hh", ".hpp", ".hxx", ".inc"), "cpp"),
+              "java-kotlin": ((".java",), (), "java"),
+              "python": ((".py",), (), "py"),
+          }.get(language, ((), (), ""))
+          if not sources:
+              raise SystemExit(0)
+          # A header or fragment is read only through a source that includes it. These are known to
+          # be unread; any other one is a warning.
+          known_unread = (
+              "third_party/",  # GPU shader headers, and library headers nothing here includes
+              "src/rt/env_registry.h",  # a table of names that only the Python tools read
+              "src/rt/gpu_sdl3vk/ge_gpu_selftest.inc",  # these four: only with SR_GPU_COHERENCE_SELFTEST
+              "src/rt/gpu_sdl3vk/glyph_gpu_selftest.inc",
+              "src/rt/gpu_sdl3vk/tex_mips_gpu_selftest.inc",
+              "src/rt/gpu_sdl3vk/tex_scale_gpu_selftest.inc",
+              "src/rt/h264_ffmpeg_sub/libavutil/wchar_filename.h",  # included on Windows only
+              "src/rt/h264_ffmpeg_sub/nk_h264_symbols.h",  # renames only, given to the compiler by -include
+              "src/rt/xr/openxr/openxr_platform.h",  # no source includes it
+              "src/ui/shaders/waves_frag.inc",  # shader words, no code
+              "tests/fixtures/psp_oracle/hle_vfpu_cells.h",  # these two: only in a PSP build of one probe case
+              "tests/fixtures/psp_oracle/insn_trace_fixtures.h",
+          )
+          # A Java file with no class in it gets no entry of its own.
+          no_class = ("module-info.java", "package-info.java")
+          read = {
+              unquote(location["physicalLocation"]["artifactLocation"]["uri"])
+              for run in document.get("runs", [])
+              for invocation in run.get("invocations", [])
+              for notification in invocation.get("toolExecutionNotifications", [])
+              if notification.get("descriptor", {}).get("id") == f"{query}/diagnostics/successfully-extracted-files"
+              for location in notification.get("locations", [])
+          }
+          copy = Path("codeql-source")
+          tracked = sorted(path.relative_to(copy).as_posix() for path in copy.rglob("*") if path.is_file())
+          wanted = [path for path in tracked if path.lower().endswith(sources) and not path.endswith(no_class)]
+          if not wanted:
+              raise SystemExit("the materialized copy holds no source of this language")
+          if not read:
+              raise SystemExit("the SARIF result does not list the files CodeQL read")
+          unread = [path for path in tracked if path.lower().endswith(included) and path not in read]
+          for path in unread:
+              if path.startswith(known_unread):
+                  print(f"not read, as expected: {path!r}")
+              else:
+                  print(f"::warning title=CodeQL did not read a file::{path!r} is included by no source CodeQL read")
+          missing = [path for path in wanted if path not in read]
+          if missing:
+              raise SystemExit("CodeQL did not read these sources:\n" + "\n".join(f"  {path!r}" for path in missing))
+          print(f"CodeQL read all {len(wanted)} sources; {len(unread)} headers and fragments were not read")
           PY
 
       - name: Retain this language result for one atomic upload
@@ -464,7 +683,7 @@ jobs:
       pull-requests: read
       security-events: write
     steps:
-      - name: Download all three completed language results
+      - name: Download all four completed language results
         if: ${{ needs.prepare.outputs.scan == 'true' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -473,7 +692,7 @@ jobs:
           merge-multiple: true
 
       # No analysed file changed: empty results, in the shape the analyses produce, under the
-      # same three categories. They say so in a notification instead of claiming a scan.
+      # same four categories. They say so in a notification instead of claiming a scan.
       - name: Write empty results for a change that cannot affect the analysis
         if: ${{ needs.prepare.outputs.scan == 'false' }}
         run: |
@@ -484,11 +703,11 @@ jobs:
           destination = Path("codeql-sarif")
           destination.mkdir()
           message = (
-              "Analysis skipped: this pull request changes no C/C++, Python or GitHub Actions "
+              "Analysis skipped: this pull request changes no C/C++, Java, Python or GitHub Actions "
               "workflow file, so it cannot alter a CodeQL result for them. "
               "The default branch is analysed in full on every push."
           )
-          for language in ("actions", "c-cpp", "python"):
+          for language in ("actions", "c-cpp", "java-kotlin", "python"):
               document = {
                   "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
                   "version": "2.1.0",
@@ -511,7 +730,7 @@ jobs:
               (destination / f"{language}.sarif").write_text(json.dumps(document), encoding="utf-8")
           PY
 
-      # One upload happens only after all three language analyses succeeded.
+      # One upload happens only after all four language analyses succeeded.
       # The SARIF API binds the result to the exact PR merge ref/commit; the
       # CodeQL Action's upload-sarif input intentionally ignores ref overrides
       # for fork PRs, so it is not used for this trusted workflow_run route.
@@ -557,7 +776,7 @@ jobs:
               }
             }
             // END API retry
-            const expected = ["actions", "c-cpp", "python"];
+            const expected = ["actions", "c-cpp", "java-kotlin", "python"];
             const dir = "codeql-sarif";
             const files = fs.readdirSync(dir).filter((name) => name.endsWith(".sarif")).sort();
             const expectedFiles = expected.map((language) => `${language}.sarif`).sort();
@@ -620,17 +839,47 @@ jobs:
               return;
             }
 
+            // BEGIN stale target
+            // A target that closed or moved is neither analysed nor uploaded: the result would no
+            // longer describe it. That is not an error, so the run says what moved and ends without one
+            // (#4742, #5781). Only an upload creates the required "CodeQL" check, so the target still has
+            // none and cannot merge on this run. The prepare and upload jobs hold the same copy
+            // (tools/test_public_ci_wiring.py).
+            async function nothingUploaded(moved, outcome, next) {
+              const reason = `${moved.join("; ")}. ${outcome}`;
+              core.notice(`${reason} ${next}`, { title: "Trusted CodeQL: nothing uploaded" });
+              await core.summary
+                .addHeading("Trusted CodeQL: nothing uploaded, the target moved")
+                .addRaw(`${reason} ${next}`, true)
+                .write();
+            }
+            // END stale target
+            const staleAnalysis = `The analysis of ${targetSha} is stale and was not uploaded.`;
+
             if (kind === "pull-request") {
               if (!/^[0-9]+$/.test(process.env.PR_NUMBER || "")) {
                 core.setFailed("pull request number is not numeric");
                 return;
               }
+              if (![process.env.BASE_SHA, process.env.HEAD_SHA].every((sha) => /^[0-9a-f]{40}$/.test(sha || ""))) {
+                core.setFailed("pull request base or head SHA is malformed");
+                return;
+              }
               const { data: pr } = await withRetry("Reading the pull request", () => github.rest.pulls.get({
                 owner, repo, pull_number: Number(process.env.PR_NUMBER),
               }));
-              if (pr.state !== "open" || pr.base.sha !== process.env.BASE_SHA ||
-                  pr.head.sha !== process.env.HEAD_SHA || pr.merge_commit_sha !== targetSha) {
-                core.setFailed("PR base, head, or merge ref changed during CodeQL analysis; refusing a stale upload");
+              const moved = [];
+              if (pr.state !== "open") moved.push("The pull request is no longer open");
+              for (const [name, before, now] of [
+                ["head", process.env.HEAD_SHA, pr.head.sha],
+                ["base", process.env.BASE_SHA, pr.base.sha],
+                ["merge commit", targetSha, pr.merge_commit_sha],
+              ]) {
+                if (now !== before) moved.push(`The pull request's ${name} moved from ${before} to ${now || "none"}`);
+              }
+              if (moved.length > 0) {
+                await nothingUploaded(moved, staleAnalysis, "A new push to a batch/ branch is analysed by its own run. " +
+                  `To analyse the pull request as it is now: gh workflow run codeql.yml -f pull_request_number=${process.env.PR_NUMBER}`);
                 return;
               }
             } else if (kind === "merge-group") {
@@ -638,9 +887,13 @@ jobs:
               // ref means this group is no longer the commit that was analysed.
               const { data: queued } = await withRetry("Reading the merge group ref", () => github.request("GET /repos/{owner}/{repo}/git/ref/{+ref}", {
                 owner, repo, ref: targetRef.slice("refs/".length),
-              }));
+              })).catch((error) => {
+                if (error.cause?.status !== 404) throw error;
+                return { data: { object: { sha: "none (the ref is deleted)" } } };
+              });
               if (queued.object.sha !== targetSha) {
-                core.setFailed("merge group ref moved during CodeQL analysis; refusing a stale upload");
+                await nothingUploaded([`The merge group's ref moved from ${targetSha} to ${queued.object.sha}`],
+                  staleAnalysis, "The queue starts a run for each new group.");
                 return;
               }
             } else {
@@ -649,7 +902,8 @@ jobs:
                 owner, repo, ref: `heads/${defaultBranch}`,
               }));
               if (ref.object.sha !== targetSha) {
-                core.setFailed("default branch moved during CodeQL analysis; refusing a stale upload");
+                await nothingUploaded([`${defaultBranch} moved from ${targetSha} to ${ref.object.sha}`],
+                  staleAnalysis, `Each push to ${defaultBranch} is analysed by its own run.`);
                 return;
               }
             }

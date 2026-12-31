@@ -10,14 +10,19 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import struct
 import subprocess
+import sys
 import tempfile
-from typing import Any, Iterable, Iterator, Mapping, TypedDict
+import time
+from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple, TypedDict
+
+from . import plain_names
 
 
 class _CacheKeyComponents(TypedDict):
@@ -74,6 +79,9 @@ LOCAL_IDENTITIES_DIR = "title-input-identities"
 class PackageCacheError(ValueError):
     """Named failure in the private package cache contract."""
 
+class CodeCaptureCacheError(PackageCacheError):
+    """The cache key could not identify a code capture."""
+
 
 @dataclass(frozen=True)
 class CacheDecision:
@@ -103,12 +111,23 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-# The analyzer is analyze.py plus the modules split out of it; the cache key covers all of them.
-ANALYZER_SOURCES = ("analyze.py", "analyze_cfg.py")
+# Project files the translator imports or reads (#5696). Codegen and the planner have their
+# own digests. test_package_cache walks the imports and records reads during translation.
+# The test lists imports left out on purpose and explains why.
+# Keep PACKAGE_ANALYZER_SOURCES in src/core/nk_title_manifest.c in the same order.
+ANALYZER_SOURCES = (
+    "tools/analyze.py", "tools/analyze_cfg.py", "tools/build_profile.py", "tools/code_capture.py",
+    "tools/codegen_hst_stubs.py", "tools/compat_overrides.py", "tools/elf_bounds.py",
+    "tools/enhancement_package.py", "tools/entry_frame_balance.py", "tools/gen_nidnames.py",
+    "tools/host_stubs.py", "tools/imports.py", "tools/lowering_plan.py", "tools/miss_seeds.py",
+    "tools/nid_name_proof.py", "tools/prx_reloc_model.py", "tools/prxload.py",
+    "tools/psp_import_table.py", "tools/timing_package.py", "tools/title_manifest.py",
+    "tools/nid_corpus.json", "src/rt/hle_evidence.h",
+)
 
 
-def analyzer_sources_sha256(tools_dir: Path) -> str:
-    """One digest over every analyzer source file, so a change to any of them changes the cache key.
+def analyzer_sources_sha256(repository_root: Path) -> str:
+    """One digest over every file in ANALYZER_SOURCES, so a change to any of them changes the cache key.
 
     SHA-256 over each source's name, NUL, the hex SHA-256 of its bytes, NUL, in ANALYZER_SOURCES order.
     ``package_analyzer_sources_digest`` in ``src/core/nk_title_manifest.c`` computes the same value for
@@ -116,7 +135,7 @@ def analyzer_sources_sha256(tools_dir: Path) -> str:
     """
     digest = hashlib.sha256()
     for name in ANALYZER_SOURCES:
-        digest.update(name.encode("ascii") + b"\0" + sha256_file(tools_dir / name).encode("ascii") + b"\0")
+        digest.update(name.encode("ascii") + b"\0" + sha256_file(repository_root / name).encode("ascii") + b"\0")
     return digest.hexdigest()
 
 
@@ -368,8 +387,8 @@ def write_local_title_input_identity(
         raise PackageCacheError("title input identity must be stored outside the public repository")
     destination = local_title_input_identity_path(user_root, disc_id)
     for directory in (destination.parent.parent, destination.parent):
-        if directory.is_symlink():
-            raise PackageCacheError("title input identity directory is a symlink")
+        if is_link(directory):
+            raise PackageCacheError("title input identity directory is a link to another folder")
     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if user_root not in destination.parent.resolve(strict=True).parents:
         raise PackageCacheError("title input identity path escaped the user data directory")
@@ -379,9 +398,9 @@ def write_local_title_input_identity(
 
 def read_local_title_input_identity(user_data_root: Path | str, disc_id: str) -> dict[str, Any] | None:
     path = local_title_input_identity_path(user_data_root, disc_id)
-    if not path.is_file() or path.is_symlink():
-        return None
     try:
+        if has_link(path.parents[2], path) or not path.is_file():
+            return None
         return validate_title_input_identity(_read_json(path))
     except (OSError, ValueError, PackageCacheError):
         return None  # malformed or hostile identity input is simply absent
@@ -760,11 +779,9 @@ def _safe_relative(value: Any) -> str:
 
 def _resolve_within(root: Path, relative: str) -> Path:
     safe = _safe_relative(relative)
-    candidate_path = root
-    for part in PurePosixPath(safe).parts:
-        candidate_path = candidate_path / part
-        if candidate_path.is_symlink():
-            raise PackageCacheError("cache artifact path is a symlink")
+    candidate_path = root / safe
+    if has_link(root, candidate_path):
+        raise PackageCacheError("cache artifact path contains a link")
     candidate = candidate_path.resolve(strict=False)
     resolved_root = root.resolve(strict=False)
     try:
@@ -825,6 +842,52 @@ def _is_cache_entry_key(value: str) -> bool:
             all(char in "0123456789abcdef" for char in value))
 
 
+# Windows' reparse tags for a symlink and a junction. The stat module names them only on Windows.
+_LINK_REPARSE_TAGS = frozenset({0xA000000C, 0xA0000003})
+
+
+def is_link_entry(details: os.stat_result) -> bool:
+    """A symlink or a junction. Another reparse point, such as a cloud-synced folder, is not one."""
+    return (stat.S_ISLNK(details.st_mode)
+            or getattr(details, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS)
+
+
+def is_link(path: Path) -> bool:
+    """Whether path is a symlink or a junction, which Path.is_symlink() does not report."""
+    try:
+        return is_link_entry(path.lstat())
+    except (FileNotFoundError, NotADirectoryError):  # the second: a file where a folder belongs
+        return False
+
+
+def has_link(root: Path, path: Path) -> bool:
+    """Check each component below root before looking through it."""
+    for part in path.relative_to(root).parts:
+        root /= part
+        if is_link(root):
+            return True
+    return False
+
+
+def tree_entries(root: Path, *, link_error: ValueError | None = None,
+                 follow_root: bool = False) -> Iterator[Path]:
+    """Skip links or refuse the tree before descending into a linked folder.
+
+    With follow_root, root itself may be a link.
+    """
+    pending = [root]
+    while pending:
+        path = pending.pop()
+        if is_link(path) and not (follow_root and path == root):
+            if link_error is not None:
+                raise link_error
+            continue
+        if path != root:
+            yield path
+        if path.is_dir():
+            pending.extend(path.iterdir())
+
+
 def cache_root_is_private(user_data_root: Path | str, repository_root: Path | str) -> bool:
     root = Path(user_data_root).expanduser().resolve(strict=False)
     repository = Path(repository_root).expanduser().resolve(strict=False)
@@ -864,6 +927,50 @@ def _path_key(path: Path) -> str:
     return os.path.normcase(os.path.normpath(str(path)))
 
 
+# Windows refuses to rename a folder while any file inside it is open, and an
+# antivirus scan of the package executable that was just copied holds such a
+# handle for a moment (#308 sweep: "[WinError 5] Access is denied" on the final
+# rename of an otherwise valid package). The rename is retried for about ten
+# seconds before the build stops with a named boundary; no other error retries, and
+# no other system refuses the rename for this reason.
+FOLDER_RENAME_RETRY_DELAYS_S: tuple[float, ...] = (
+    (0.1, 0.25, 0.5, 1.0, 2.0, 2.0, 2.0, 2.0) if os.name == "nt" else ()
+)
+
+
+class FolderInUseError(Exception):
+    """Another program still had a file of the folder open when the retries ended."""
+
+
+def _is_transient_folder_lock(exc: OSError) -> bool:
+    # [WinError 5] access denied and [WinError 32] sharing violation: another
+    # process (an antivirus scan, an indexer) has a file inside the folder open.
+    return isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
+
+
+def replace_folder(source: Path, target: Path, *,
+                   sleeper: Callable[[float], object] | None = None,
+                   delays: Iterable[float] | None = None) -> None:
+    """Rename a package folder, riding out a program that has one of its files open."""
+    if sleeper is None:
+        sleeper = time.sleep
+    schedule = FOLDER_RENAME_RETRY_DELAYS_S if delays is None else tuple(delays)
+    for delay in (*schedule, None):
+        try:
+            os.replace(source, target)
+            return
+        except OSError as exc:
+            if not schedule or not _is_transient_folder_lock(exc):
+                raise
+            if delay is None:
+                raise FolderInUseError(
+                    "Windows kept the new package folder in use, so it "
+                    "could not be moved into place (an antivirus scan of the new files can do "
+                    f"this). Wait a moment, then build again. Detail: {exc}"
+                ) from exc
+            sleeper(delay)
+
+
 def prune_cache(
     cache_root_path: Path | str,
     *,
@@ -873,14 +980,16 @@ def prune_cache(
 ) -> tuple[int, int]:
     if type(max_entries) is not int or max_entries < 1:
         raise PackageCacheError("cache entry limit must be a positive integer")
-    root = Path(cache_root_path).expanduser().resolve(strict=False)
-    entries_root = root.joinpath("entries")
-    if not entries_root.is_dir() or entries_root.is_symlink():
+    root = Path(cache_root_path).expanduser()
+    if is_link(root):
+        return 0, 0
+    entries_root = root.resolve(strict=False) / "entries"
+    if not entries_root.is_dir() or is_link(entries_root):
         return 0, 0
     candidates: list[tuple[int, Path]] = []
     try:
         for entry in list(entries_root.iterdir()):
-            if not entry.is_dir() or entry.is_symlink():
+            if not entry.is_dir() or is_link(entry):
                 continue
             if _is_cache_digest(entry.name):
                 # The old two-level layout (entries/<aot>/<native>): its paths
@@ -911,9 +1020,9 @@ def prune_cache(
     for _, entry in candidates[max_entries:]:
         if _path_key(entry) in protected:
             continue
-        if entry.is_symlink():
-            continue
         try:
+            if is_link(entry):
+                continue
             shutil.rmtree(entry)
         except OSError:
             continue
@@ -930,9 +1039,11 @@ def prune_aot_stages(
     """Retain active generated-code stages plus a bounded previous stage."""
     if type(max_previous) is not int or max_previous < 0:
         raise PackageCacheError("AOT stage history limit must be a non-negative integer")
-    cache_root = Path(cache_root_path).expanduser().resolve(strict=False)
-    root = cache_root / "aot-stages"
-    if root.is_symlink() or not root.is_dir():
+    cache_root = Path(cache_root_path).expanduser()
+    if is_link(cache_root):
+        return 0, 0
+    root = cache_root.resolve(strict=False) / "aot-stages"
+    if not root.is_dir() or is_link(root):
         return 0, 0
     protected = set()
     for value in protected_stage_keys:
@@ -945,7 +1056,7 @@ def prune_aot_stages(
     candidates: list[tuple[int, Path]] = []
     try:
         for entry in root.iterdir():
-            if entry.is_symlink() or not entry.is_dir() or not _is_cache_entry_key(entry.name):
+            if not entry.is_dir() or is_link(entry) or not _is_cache_entry_key(entry.name):
                 continue
             try:
                 modified = entry.stat().st_mtime_ns
@@ -961,9 +1072,11 @@ def prune_aot_stages(
     keep_count = protected_count + max_previous
     removed = 0
     for _modified, entry in candidates[keep_count:]:
-        if entry.name in protected or entry.is_symlink():
+        if entry.name in protected:
             continue
         try:
+            if is_link(entry):
+                continue
             shutil.rmtree(entry)
         except OSError:
             continue
@@ -1004,23 +1117,20 @@ def source_tree_digest(
 ) -> str:
     root = Path(repository_root).resolve(strict=False)
     entries: list[tuple[str, Path]] = []
+    # A checkout may keep src, src/rt or mk behind a link. Make compiles through it, so its files count.
+    # Links below a listed folder, and assets/vfpu as a link, don't. The launcher's own digest
+    # (package_runtime_source_digest in src/core/nk_title_manifest.c) follows the same rules.
     for pattern in RUNTIME_BUILD_RULE_GLOBS:
         for rule in sorted(root.glob(pattern)):
             if rule.is_file() and not rule.is_symlink():
                 entries.append((rule.relative_to(root).as_posix(), rule))
     for directory in directories:
-        base = root / directory
-        if not base.is_dir():
-            continue
-        for path in base.rglob("*"):
-            if (path.is_file() and not path.is_symlink()
-                    and path.suffix.lower() in RUNTIME_SOURCE_SUFFIXES):
+        for path in tree_entries(root / directory, follow_root=True):
+            if path.is_file() and path.suffix.lower() in RUNTIME_SOURCE_SUFFIXES:
                 entries.append((path.relative_to(root).as_posix(), path))
-    assets_root = root / "assets" / "vfpu"
-    if assets_root.is_dir() and not assets_root.is_symlink():
-        for path in assets_root.rglob("*"):
-            if path.is_file() and not path.is_symlink():
-                entries.append((path.relative_to(root).as_posix(), path))
+    for path in tree_entries(root / "assets" / "vfpu"):
+        if path.is_file():
+            entries.append((path.relative_to(root).as_posix(), path))
     digest = hashlib.sha256()
     for relative, path in sorted(entries):
         digest.update(relative.encode("utf-8"))
@@ -1028,6 +1138,15 @@ def source_tree_digest(
         digest.update(path.read_bytes())
         digest.update(b"\0")
     return digest.hexdigest()
+
+
+def source_build_identity(source_root: Path | str) -> tuple[str, str, str, str]:
+    """The digests the player compares with a built package's to call it outdated: runtime sources, analyzer, code
+    generator and planner. ``nk_title_manifest_source_build_identity`` computes them from a source tree. A Windows ZIP
+    holds its tree packed, so the packer writes them into the ZIP's unpack list (#4266)."""
+    tools = Path(source_root) / "tools"
+    return (source_tree_digest(source_root), analyzer_sources_sha256(Path(source_root)),
+            sha256_file(tools / "codegen.py"), sha256_file(tools / "title_codegen_plan.py"))
 
 
 def _compiler_executable(
@@ -1081,6 +1200,7 @@ def _compiler_query(executable: str, argument: str, env: Mapping[str, str]) -> s
             env=dict(env),
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=60,
             check=False,
         )
@@ -1088,6 +1208,20 @@ def _compiler_query(executable: str, argument: str, env: Mapping[str, str]) -> s
         return None
     answer = completed.stdout.strip()
     return answer if completed.returncode == 0 and answer else None
+
+
+def _compiler_version(executable: str, env: Mapping[str, str]) -> str | None:
+    """The version a compiler gives itself, or None if it gives none.
+
+    Clang has no ``-dumpfullversion``. The first line of its ``--version`` names the exact
+    build, which matters for the Android NDK: the small script that starts its Clang is the
+    same file in every NDK (#5956). The later lines name folders, so they are left out.
+    """
+    version = _compiler_query(executable, "-dumpfullversion", env)
+    if version is None:
+        report = _compiler_query(executable, "--version", env)
+        version = report.splitlines()[0].strip() if report else None
+    return version
 
 
 def _compiler_program(executable: str, program: str, env: Mapping[str, str]) -> str | None:
@@ -1106,6 +1240,52 @@ def _compiler_program(executable: str, program: str, env: Mapping[str, str]) -> 
     return f"{Path(resolved).name}:{sha256_file(Path(resolved))}"
 
 
+_CLANG_VERSION_RE = re.compile(r"(?m)^.*\bclang version (\S+).*$")
+
+
+def _clang_programs(executable: str, env: Mapping[str, str], *options: str) -> list[str] | None:
+    """``name:sha256`` of each program Clang's driver runs for a C source with ``options``.
+
+    Clang compiles in one program, which has no ``cc1`` beside it, and assembles there too.
+    ``-###`` prints the commands without running them. The driver can be a script that starts
+    the real Clang, as the NDK's are, and that script is the same in every NDK.
+    """
+    try:
+        completed = subprocess.run(
+            [executable, "-###", "-x", "c", *options, "-"],
+            env=dict(env), stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, errors="replace", timeout=60, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    programs: list[str] = []
+    for line in completed.stderr.splitlines():
+        if not line.startswith(' "'):
+            continue
+        try:
+            named = shlex.split(line)[0]
+        except ValueError:
+            return None
+        found = shutil.which(named, path=env.get("PATH"))
+        if found is None:
+            return None
+        programs.append(f"{Path(found).name}:{sha256_file(Path(found))}")
+    return programs or None
+
+
+def _clang_identity(executable: str, env: Mapping[str, str]) -> list[str] | None:
+    """What names Clang in a package key: its version and the programs that compile and link."""
+    match = _CLANG_VERSION_RE.search(_compiler_query(executable, "--version", env) or "")
+    programs = _clang_programs(executable, env) if match else None
+    if match is None or programs is None:
+        return None
+    # The whole line names the vendor's build, and can hold a URL; the key holds no paths.
+    line = sha256_bytes(match[0].strip().encode("utf-8"))
+    return [f"version={match[1]}", f"version-line:{line}", *programs]
+
+
 def compiler_identity(
     command: str | None = None,
     *,
@@ -1115,10 +1295,10 @@ def compiler_identity(
     """The C toolchain a package is compiled with, as one cache-key string.
 
     ``<driver>:<sha256>`` names the driver file, then its version
-    (``-dumpfullversion``) and the content hash of each of COMPILER_PROGRAMS it runs,
+    (:func:`_compiler_version`) and the content hash of each of COMPILER_PROGRAMS it runs,
     separated by ``|``. Paths are left out, so moving an unchanged toolchain keeps the
     key, while replacing any one of its programs changes it and recompiles the native
-    package (generated C is reused).
+    package (generated C is reused). Clang has no ``cc1``: _clang_identity names it instead.
     """
     env = os.environ if environment is None else environment
     selected = command or env.get("CC") or "gcc"
@@ -1128,10 +1308,15 @@ def compiler_identity(
     path = Path(executable)
     if not path.is_file():
         return f"{selected}:unavailable"
-    version = _compiler_query(executable, "-dumpfullversion", env) or "unavailable"
-    parts = [f"{path.name}:{sha256_file(path)}", f"version={version}", *_launched_programs(path)]
-    parts.extend(_compiler_program(executable, program, env) or f"{program}:unavailable"
-                 for program in COMPILER_PROGRAMS)
+    driver = "|".join([f"{path.name}:{sha256_file(path)}", *_launched_programs(path)])
+    programs = {program: _compiler_program(executable, program, env) for program in COMPILER_PROGRAMS}
+    if programs["cc1"] is None:
+        clang = _clang_identity(executable, env)
+        if clang is not None:
+            return "|".join([driver, *clang])
+    version = _compiler_version(executable, env) or "unavailable"
+    parts = [driver, f"version={version}"]
+    parts.extend(identity or f"{program}:unavailable" for program, identity in programs.items())
     return "|".join(parts)
 
 
@@ -1185,6 +1370,58 @@ def android_sdl3_library_sha256(
             f"the APK's libSDL3.so (got {folder!r})"
         )
     return sha256_file(library)
+
+
+# Asked in a process of its own: Make asks the same module, in the build's environment.
+_WINDOWS_SDL3_TTF_QUERY = """
+import sys
+sys.path.insert(0, "tools")
+from nk_doctor_checks import Sdl3ProviderError, discover_sdl3_provider
+try:
+    root = discover_sdl3_provider(explicit=sys.argv[1] or None).root_dir
+except Sdl3ProviderError:
+    sys.exit(1)
+parts = ("include/SDL3_ttf/SDL_ttf.h", "lib/libSDL3_ttf.dll.a", "bin/SDL3_ttf.dll")
+sys.exit(0 if all((root / part).is_file() for part in parts) else 1)
+"""
+
+
+def _windows_sdl3_ttf_available(environment: Mapping[str, str]) -> bool:
+    return _succeeds(
+        [sys.executable, "-W", "ignore", "-c", _WINDOWS_SDL3_TTF_QUERY,
+         _package_make_variable(environment, "SDL3_DIR").strip()], environment)
+
+
+def _succeeds(command: list[str], environment: Mapping[str, str]) -> bool:
+    try:
+        return subprocess.run(
+            command, cwd=Path(__file__).resolve().parents[2], env=dict(environment),
+            capture_output=True, timeout=60, check=False,
+        ).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def sdl3_ttf_available(
+    environment: Mapping[str, str] | None = None, *, target: str
+) -> bool:
+    """Whether Make builds a package with SDL3_ttf, which draws the pause menu's text (#5959).
+
+    The rule of ``SDL3_TTF_AVAILABLE`` in mk/build_common.mk, for each ``target``
+    (title_codegen_plan's ``PACKAGE_TARGETS``) and system.
+    """
+    env = os.environ if environment is None else environment
+    if target == "android":
+        named = env.get("ANDROID_SDL3_TTF_INCLUDE")
+        if named is None:
+            named = os.path.normpath(os.path.join(
+                env.get("ANDROID_SDL3_INCLUDE", ""), "..", "..", "SDL_ttf", "include"))
+        headers = Path(__file__).resolve().parents[2] / named / "SDL3_ttf"
+        return all((headers / name).is_file() for name in ("SDL_ttf.h", "SDL_textengine.h"))
+    if os.name == "nt":
+        return _windows_sdl3_ttf_available(env)
+    pkg_config = shutil.which("pkg-config", path=env.get("PATH"))
+    return pkg_config is not None and _succeeds([pkg_config, "--exists", "sdl3-ttf"], env)
 
 
 # What a package build compiles with when its caller sets no optimization (#1296, #1730).
@@ -1259,6 +1496,7 @@ def native_compile_flags(
     *,
     public_safe: bool = False,
     environment: Mapping[str, str] | None = None,
+    sdl3_ttf: bool = False,
 ) -> str:
     env = os.environ if environment is None else environment
     recomp_opt = env.get("RECOMP_OPT", "-O0")
@@ -1281,6 +1519,11 @@ def native_compile_flags(
     # It is appended only when on, so every untrapped key stays exactly what it was.
     if nan_trap_enabled(env):
         flags += "|NAN_TRAP=1"
+    # Make adds -DNK_UI_WITH_SDL_TTF itself where it finds SDL3_ttf (sdl3_ttf_available), so a
+    # package built without it is not reused once it is installed (#5959). A build without it
+    # keeps its key.
+    if sdl3_ttf:
+        flags += "|SDL3_TTF=1"
     # A renamed build (#3395) compiles its display name and application ID in, from NK_APP_NAME
     # and NK_APP_ID (the Makefile reads them, and a renamed player hands them to the builds it
     # starts). Two names with one application ID share the package folder, so the key carries
@@ -1319,10 +1562,13 @@ def nan_trap_enabled(environment: Mapping[str, str] | None = None) -> bool:
     for it by name: a trapped and an untrapped build must never share a cache entry.
     """
     env = os.environ if environment is None else environment
-    return env.get("NAN_TRAP", "").strip() == "1"
+    return _package_make_variable(env, "NAN_TRAP").strip() == "1"
 
 
 AOT_ENHANCEMENT_PACKAGE_EPOCH = "aot-enhancement-package-v1"
+#: The planner epoch of a version 2 package (timing_package.TIMING_PACKAGE_EPOCH; a test compares the
+#: copies). The planner's bytes are in ANALYZER_SOURCES too; a changed plan still changes this.
+AOT_TIMING_PACKAGE_EPOCH = "aot-enhancement-package-v2"
 AOT_LLVM_BACKEND_EPOCH = "aot-llvm-backend-v1"
 
 #: The sources that decide what the LLVM IR backend (#330) emits and what its IR calls:
@@ -1333,18 +1579,108 @@ LLVM_BACKEND_SOURCES = ("tools/codegen_llvm.py", "tools/llvm_ir.py", "tools/lowe
                         "src/rt/llvm_abi.c", "src/rt/llvm_abi.h")
 
 
+#: One word of Make's flags: Make splits at blanks, and a backslash hides the character after it.
+_MAKE_FLAG_WORD = re.compile(r"(?:\\.|[^ \t\\]|\\\Z)+", re.DOTALL)
+#: A setting among them: NAME, then =, :=, ::=, :::=, +=, ?= or !=, then the value.
+_MAKE_FLAG_SETTING = re.compile(r"\s*([^\s:#=+?!]+)\s*(:{1,3}|[+?!])?=\s*(.*)", re.DOTALL)
+#: --eval, shortened or not, and -E, also behind other short options. Group 1 is what stands in the
+#: same word, None when the text is the next one.
+_MAKE_FLAG_EVAL = re.compile(r"(?:--e(?:v(?:al?)?)?(?:=(.*))?|-(?!-)[^CEfIjlOoW]*E(.*))", re.DOTALL)
+#: The options whose argument can be the next word: a setting there is the argument.
+_MAKE_FLAG_TAKES_NEXT = re.compile(r"-(?!-)[^CEfIjlOoW]*[CfIoW]|--(?:as|di|f|inc|m|ne|ol|wh)[a-z-]*")
+
+
+class _MakeSetting(NamedTuple):
+    value: str
+    source: str | None   #: the variable that sets it: `name` itself, MAKEFLAGS or GNUMAKEFLAGS
+    computed: bool       #: only Make can work the value out
+
+
+def _without_dollars(text: str) -> tuple[str, bool]:
+    """`text` as Make expands it, and whether it holds a reference, which only Make can follow."""
+    parts = text.split("$$")
+    return "$".join(parts), any("$" in part for part in parts)
+
+
+def _make_setting(environment: Mapping[str, str], name: str) -> _MakeSetting:
+    """What GNU make reads for `name` with this environment, or that only Make can say.
+
+    Make takes the settings of GNUMAKEFLAGS and then those of MAKEFLAGS as its command line, so they
+    win over a variable of the environment and the last one wins; `+=` adds to what is there and `?=`
+    sets only what is not. `--eval=NAME=value` sets it too, before the command line does.
+
+    This follows no more of Make than that. Where the flags hold anything that could set a variable in
+    another way, a `$` reference or an --eval that is not one plain setting, every variable counts as
+    computed: what isn't understood is never taken for "not set". Every question about a variable of
+    the build goes through here, so no spelling is seen by one of them and missed by another.
+    """
+    value, computed = _without_dollars(environment.get(name, ""))
+    setting = _MakeSetting(value, name if name in environment else None, computed)
+    evaluated: list[tuple[str, str]] = []
+    command_line: list[tuple[str, str]] = []
+    for source in ("GNUMAKEFLAGS", "MAKEFLAGS"):
+        flags, unknown = _without_dollars(environment.get(source, ""))
+        words = [re.sub(r"\\(.)", r"\1", word, flags=re.DOTALL)
+                 for word in _MAKE_FLAG_WORD.findall(flags.lstrip(" \t\n\v\f\r"))]
+        if words and words[0][0] != "-" and "=" not in words[0]:
+            words[0] = f"-{words[0]}"
+        ended = False   # after "--" nothing is an option
+        while words:
+            word = words.pop(0)
+            option = _MAKE_FLAG_EVAL.fullmatch(word)
+            if option is not None:
+                text = option[1] if option[1] is not None else (option[2] or (words.pop(0) if words else ""))
+                plain = _MAKE_FLAG_SETTING.fullmatch(text)
+                unknown |= (ended or plain is None or plain[2] in ("+", "?", "!") or
+                            re.search(r"[#$\\\n]", text) is not None)
+                evaluated.append((source, text))
+            elif _MAKE_FLAG_TAKES_NEXT.fullmatch(word):
+                unknown |= bool(words) and "=" in words[0]
+            elif word == "--":
+                ended = True
+            else:
+                command_line.append((source, word))
+                unknown |= "$" in word.partition("=")[0]
+        if unknown:
+            return _MakeSetting(setting.value, source, True)
+    evaluated_name = any(re.match(rf"\s*{re.escape(name)}\s*:*=", text) for _, text in evaluated)
+    for source, text in evaluated + command_line:
+        found = _MAKE_FLAG_SETTING.fullmatch(text)
+        if found is None or found[1] != name:
+            continue
+        if evaluated_name and setting.source is not None:
+            # -e, += and ?= decide which one counts when an --eval and something else set it.
+            return _MakeSetting(setting.value, source, True)
+        if found[2] == "?" and setting.source is not None:
+            continue
+        value, computed = _without_dollars(found[3])
+        computed |= found[2] == "!"
+        if found[2] == "+" and setting.source is not None:
+            value, computed = f"{setting.value} {value}", computed or setting.computed
+        setting = _MakeSetting(value, source, computed)
+    return setting
+
+
+def _package_make_variable(environment: Mapping[str, str], name: str) -> str:
+    """The value Make gives `name` (`_make_setting`); refused when only Make can work it out."""
+    setting = _make_setting(environment, name)
+    if setting.computed:
+        fix = f"set {name} to the plain value" if setting.source == name else f"take it out of {setting.source}"
+        raise PackageCacheError(
+            f"{setting.source} holds something only Make can work out (!=, a $ reference or --eval), so "
+            f"the value of {name} isn't known here; {fix}")
+    return setting.value
+
+
 def llvm_backend_enabled(environment: Mapping[str, str] | None = None) -> bool:
     """Whether a Make build in this environment uses the opt-in LLVM IR backend (#330).
 
-    The Makefile reads `CODEGEN_BACKEND` from the environment or from a command line that
-    `MAKEFLAGS` carries, and codegen also accepts `--backend=llvm` in `CODEGEN_USER_ARGS`.
+    The Makefile reads `CODEGEN_BACKEND`, and codegen also accepts `--backend=llvm` in
+    `CODEGEN_USER_ARGS`; either comes from the environment or from Make's flags.
     """
     env = os.environ if environment is None else environment
-    if env.get("CODEGEN_BACKEND", "").strip() == "llvm":
-        return True
-    if "CODEGEN_BACKEND=llvm" in env.get("MAKEFLAGS", "").split():
-        return True
-    return "--backend=llvm" in env.get("CODEGEN_USER_ARGS", "").split()
+    return (_package_make_variable(env, "CODEGEN_BACKEND").strip() == "llvm" or
+            "--backend=llvm" in package_codegen_user_args(env).split())
 
 
 def _llvm_tool_identity(tool: str, env: Mapping[str, str], version_flag: str) -> str:
@@ -1353,7 +1689,7 @@ def _llvm_tool_identity(tool: str, env: Mapping[str, str], version_flag: str) ->
         raise PackageCacheError(f"the LLVM backend needs {tool}, which is not on PATH")
     try:
         completed = subprocess.run([executable, version_flag], env=dict(env), capture_output=True,
-                                   text=True, timeout=60, check=False)
+                                   text=True, errors="replace", timeout=60, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         raise PackageCacheError(f"{tool} {version_flag} could not run: {exc}") from exc
     if completed.returncode != 0:
@@ -1400,23 +1736,38 @@ def _package_option_value(arguments: str, option: str) -> str | None:
 def _locate_make_codegen_input(
     environment: Mapping[str, str], variable: str, option: str
 ) -> tuple[str, str] | None:
+    named = _package_make_variable(environment, variable).strip()
+    if named:
+        source = _make_setting(environment, variable).source
+        return variable if source == variable else f"{source} {variable}", named
+    # Make's flags can empty a variable of the environment. It still names one, so it still counts.
     value = environment.get(variable, "").strip()
     if value:
         return variable, value
-    for token in environment.get("MAKEFLAGS", "").split():
-        name, separator, value = token.partition("=")
-        if separator and name == variable and value.strip():
-            return f"MAKEFLAGS {variable}", value.strip()
-    option_value = _package_option_value(environment.get("CODEGEN_USER_ARGS", ""), option)
+    option_value = _package_option_value(package_codegen_user_args(environment), option)
     if option_value:
-        return f"CODEGEN_USER_ARGS {option}", option_value
+        source = _make_setting(environment, "CODEGEN_USER_ARGS").source
+        origin = "" if source == "CODEGEN_USER_ARGS" else f"{source} "
+        return f"{origin}CODEGEN_USER_ARGS {option}", option_value
     return None
+
+
+#: Ends a place from ambient_enhancement_package that may name a package: only Make can tell.
+_ONLY_MAKE = ", which only Make can work out"
+
+
+def ambient_package_refusal(place: str) -> str:
+    """What a refusal says about a place `ambient_enhancement_package` found, and what to do."""
+    verb = "may name" if place.endswith(_ONLY_MAKE) else "names"
+    variable = re.split(r"[ ,]", place, maxsplit=1)[0]
+    fix = f"take it out of {variable}" if variable in ("MAKEFLAGS", "GNUMAKEFLAGS") else "unset it"
+    return f"the environment {verb} an enhancement package ({place}); {fix}"
 
 
 def ambient_enhancement_package(environment: Mapping[str, str] | None = None) -> str | None:
     """Where an environment names an enhancement package on its own, or None.
 
-    `ENHANCEMENT_PACKAGE` (read by the Makefile, also through `MAKEFLAGS`) and an
+    `ENHANCEMENT_PACKAGE` (read by the Makefile, also through Make's flags) and an
     `--enhancement-package` codegen option in `CODEGEN_USER_ARGS` apply a package to every
     Make build that inherits them. A package build names its package explicitly, so
     `nk_cli.py build-package` and `title_codegen_plan.py --package` refuse an environment
@@ -1425,9 +1776,28 @@ def ambient_enhancement_package(environment: Mapping[str, str] | None = None) ->
     env = os.environ if environment is None else environment
     for variable, option in (("ENHANCEMENT_PACKAGE", "--enhancement-package"),
                              ("ENHANCEMENT_CODE_HOOK_PACKAGE", "--code-hook-package")):
+        for name in (variable, "CODEGEN_USER_ARGS"):
+            setting = _make_setting(env, name)
+            if setting.computed:
+                return f"{setting.source}{_ONLY_MAKE}"
         location = _locate_make_codegen_input(env, variable, option)
         if location is not None:
             return location[0]
+    return None
+
+
+def ambient_port_sources(environment: Mapping[str, str] | None = None) -> str | None:
+    """Where an environment names a port's own C files (NK_PORT_SOURCES, NK_PORT_API), or None.
+
+    The Makefile links them into every title it builds (#3400). A package's identity doesn't know
+    them, so the package route refuses them: a build with a port's code would else be kept, and
+    started, as the plain one. A value that only Make can work out counts as named.
+    """
+    env = os.environ if environment is None else environment
+    for variable in ("NK_PORT_SOURCES", "NK_PORT_API"):
+        setting = _make_setting(env, variable)
+        if setting.computed or setting.value.strip():
+            return variable
     return None
 
 
@@ -1476,29 +1846,71 @@ def enhancement_declaration_fingerprint(declaration: Mapping[str, Any]) -> str:
     return digest.hexdigest()
 
 
-def _package_make_variable(environment: Mapping[str, str], name: str) -> str:
-    """A command-line Make assignment overrides the inherited environment."""
-    prefix = f"{name}="
-    assignments = re.findall(r"(?:\\\s|[^\s])+", environment.get("MAKEFLAGS", ""))
-    for token in reversed(assignments):
-        if token.startswith(prefix):
-            return re.sub(r"\\(\s)", r"\1", token[len(prefix):])
-    return environment.get(name, "")
-
-
 def package_codegen_user_args(environment: Mapping[str, str]) -> str:
     return _package_make_variable(environment, "CODEGEN_USER_ARGS")
 
 
-def code_capture_options(codegen_user_args: str) -> dict[str, int]:
-    """``code_captures``: how many ``--code-capture`` options a build's codegen arguments carry.
+def capture_key(captures) -> str:
+    import code_capture
 
-    Each names one recorded code capture the build translates (#1933, #4010). The options are
-    part of the package's cache metadata, so build-report.json says how many captures the
-    package was built with. Named only when there is one, so a build without captures keeps
-    its codegen options and cache key byte for byte."""
-    count = sum(1 for token in codegen_user_args.split() if token.startswith("--code-capture="))
-    return {"code_captures": count} if count else {}
+    digests = [sha256_bytes(code_capture.capture_bytes(capture)) for capture in captures]
+    return f"--code-capture-sha256={_digest(digests)}"
+
+
+def code_capture_options(codegen_user_args: str, *, repository_root: Path) -> dict[str, str | int]:
+    """Project capture and seed arguments onto content digests for the cache and package metadata."""
+    if "--code-capture" not in codegen_user_args and "--miss-seeds" not in codegen_user_args:
+        return {}
+
+    import code_capture
+
+    lexer = shlex.shlex(codegen_user_args, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    if os.name == "nt":
+        lexer.escape = ""
+
+    args: list[str] = []
+    count = 0
+    options: dict[str, str | int] = {}
+    try:
+        for token in lexer:
+            if token == "--miss-seeds" or token.startswith("--miss-seeds="):
+                import miss_seeds
+
+                path = next(lexer) if token == "--miss-seeds" else token.partition("=")[2]
+                seeds = sorted(miss_seeds.read_seed_file(repository_root / path).seeds)
+                options["miss_seeds"] = len(seeds)
+                args.append(f"--miss-seeds-sha256={_digest(seeds)}")
+                continue
+            if token == "--code-capture-list" or token.startswith("--code-capture-list="):
+                path = next(lexer) if token == "--code-capture-list" else token.partition("=")[2]
+                for piece in code_capture.read_capture_list(repository_root / path):
+                    args.append(capture_key(code_capture.read_captures([piece])))
+                    count += 1
+                continue
+            if token == "--code-capture":
+                capture_path = next(lexer)
+            elif token.startswith("--code-capture="):
+                capture_path = token.partition("=")[2]
+            else:
+                args.append(token)
+                continue
+            if not capture_path or capture_path.startswith("--"):
+                raise ValueError("missing capture path")
+            captures = code_capture.read_captures([repository_root / capture_path])
+            args.append(capture_key(captures))
+            count += 1
+    except code_capture.CaptureError as exc:
+        raise CodeCaptureCacheError(str(exc)) from exc
+    except (OSError, ValueError, StopIteration) as exc:
+        raise CodeCaptureCacheError("Could not read a code capture named in the build options.") from exc
+
+    if count:
+        options["code_captures"] = count
+    if options:
+        options["codegen_user_args"] = shlex.join(args)
+    return options
 
 
 def explicit_symbol_map_path(environment: Mapping[str, str]) -> Path | None:
@@ -1524,6 +1936,21 @@ def explicit_symbol_map_path(environment: Mapping[str, str]) -> Path | None:
         return None
     # The planner runs Make in the repository, even when invoked from elsewhere.
     return Path(__file__).resolve().parents[2] / value
+
+
+def android_export_matches(name: str, disc_id: str) -> bool:
+    """Only the disc or one of its package names can own an Android export and its backups."""
+    if not re.fullmatch(r"[A-Z0-9]{9}", disc_id):
+        return False
+    if name == disc_id:
+        return True
+    prefix = f"{disc_id}-enhanced-"
+    if not name.startswith(prefix):
+        return False
+    variant = name[len(prefix):]
+    parts = variant.split("+")
+    return (len(variant) <= 64 and len(parts) <= 2 and len(set(parts)) == len(parts)
+            and all(re.fullmatch(r"[a-z0-9][a-z0-9._-]*", part) for part in parts))
 
 
 def enhancement_package_options(
@@ -1556,7 +1983,9 @@ def enhancement_package_options(
     except (OSError, ValueError) as exc:
         raise PackageCacheError(f"enhancement package is invalid or unreadable: {exc}") from exc
     result: dict[str, Any] = {
-        "enhancement_package_epoch": AOT_ENHANCEMENT_PACKAGE_EPOCH,
+        "enhancement_package_epoch": (
+            AOT_TIMING_PACKAGE_EPOCH if pkg_data["schema_version"] == enhancement_package.SCHEMA_VERSION_2
+            else AOT_ENHANCEMENT_PACKAGE_EPOCH),
         "enhancement_package_id": pkg_data["id"],
         "enhancement_package_sha256": enhancement_package.compute_package_digest(pkg_data),
         "enhancement_declaration_sha256_v1": declaration_fingerprint,
@@ -1632,6 +2061,14 @@ def _normal_modules(value: Any) -> list[dict[str, Any]]:
     return result
 
 
+def _metadata_flags(flags: str) -> str:
+    # Flag values can embed paths in quotes, compiler definitions or linker arguments.
+    # Digest the full value when it has a path separator to retain its cache identity.
+    if "/" in flags or "\\" in flags or flags.startswith("sha256:"):
+        return "sha256:" + sha256_bytes(flags.encode("utf-8"))
+    return flags
+
+
 def build_cache_key(
     *,
     input_hashes: Mapping[str, Any],
@@ -1691,8 +2128,8 @@ def build_cache_key(
         "compiler_identity": compiler,
         "compiler_target": target,
         "runtime_source_digest": runtime_source_digest,
-        "compile_flags": compile_flags,
-        "link_flags": link_flags,
+        "compile_flags": _metadata_flags(compile_flags),
+        "link_flags": _metadata_flags(link_flags),
         "runtime_abi_epoch": int(runtime_abi_epoch),
     }
     if sdl3_library_sha256 is not None:
@@ -1762,8 +2199,8 @@ def _key_from_document(value: Mapping[str, Any] | None) -> Mapping[str, Any] | N
         returned: Mapping[str, Any] | None = cache["key"]
         return returned
     if isinstance(value.get("key"), Mapping) and "aot" not in value:
-        returned = value["key"]
-        return returned
+        key: Mapping[str, Any] | None = value["key"]
+        return key
     if "aot" in value and "native" in value:
         return value
     return None
@@ -1845,11 +2282,9 @@ def _record_order(relative: str) -> tuple[str, str]:
 def _artifact_candidates(package_dir: Path) -> Iterator[tuple[str, Path]]:
     """Yield (raw relative path, file) for each artifact in record order, without reading any bytes."""
     for path in sorted(
-        package_dir.rglob("*"),
+        tree_entries(package_dir, link_error=PackageCacheError("package contains a symlink artifact or junction")),
         key=lambda item: _record_order(item.relative_to(package_dir).as_posix()),
     ):
-        if path.is_symlink():
-            raise PackageCacheError("package contains a symlink artifact")
         if not path.is_file():
             continue
         relative = path.relative_to(package_dir).as_posix()
@@ -1888,6 +2323,117 @@ def _atomic_write(path: Path, data: bytes) -> None:
                 pass
 
 
+# What a folder of make_folder_once holds, written last.
+_FOLDER_RECORD = ".complete"
+_WORK_FOLDER_RE = re.compile(r"\..+\.([0-9]{1,10})-[a-z0-9_]+\.new")
+_LEFT_OVER_WORK_AGE_S = 24 * 60 * 60
+# Windows refuses to replace a file that another build, or a virus scanner, has open. Both
+# read a file for a moment only, so make_folder_once tries again for about two seconds.
+_OPEN_FILE_RETRY_DELAYS_S = (0.1, 0.25, 0.5, 1.0) if os.name == "nt" else ()
+
+
+def make_folder_once(place: Path, make: Callable[[Path], None], key: str = "") -> Path:
+    """Return a folder that holds what ``make`` writes: ``place``, made if it is not whole.
+
+    Processes may call this for one place at the same time. Each makes the files in a folder
+    of its own beside the place and moves that there in one step; one that comes second uses
+    the finished folder. ``key`` names what the files were made from, when the name of the
+    place does not. A folder with another key, or with a missing or changed file, gets the
+    files it lacks one by one and is never taken away, since another process may be reading it.
+
+    Windows refuses to replace what somebody has open. If the place still cannot be made whole
+    after a few tries, the caller gets its own finished folder instead.
+    """
+    if _folder_is_whole(place, key):
+        return place
+    place.parent.mkdir(parents=True, exist_ok=True)
+    _remove_left_over_work(place.parent)
+    # Not mkdtemp: its folder, which becomes the shared one, is closed to every other user.
+    work = place.parent / f".{place.name}.{os.getpid()}-{os.urandom(8).hex()}.new"
+    work.mkdir()
+    result = place
+    try:
+        make(work)
+        files = {path.relative_to(work).as_posix(): sha256_file(path)
+                 for path in sorted(work.rglob("*")) if path.is_file()}
+        (work / _FOLDER_RECORD).write_text(canonical_json({"files": files, "key": key}), encoding="utf-8")
+        try:
+            os.replace(work, place)
+        except OSError:
+            for delay in (*_OPEN_FILE_RETRY_DELAYS_S, None):
+                if _folder_is_whole(place, key):
+                    break
+                try:
+                    _copy_files_over(work, place, (*files, _FOLDER_RECORD))
+                    break
+                except PermissionError:
+                    if delay is not None:
+                        time.sleep(delay)
+                    elif not _folder_is_whole(place, key):
+                        result = work
+    finally:
+        if result != work:
+            shutil.rmtree(work, ignore_errors=True)
+    return result
+
+
+def _folder_is_whole(folder: Path, key: str) -> bool:
+    try:
+        record = json.loads((folder / _FOLDER_RECORD).read_text(encoding="utf-8"))
+        return record["key"] == key and all(
+            sha256_file(folder / name) == digest for name, digest in record["files"].items())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def _copy_files_over(source: Path, target: Path, names: Iterable[str]) -> None:
+    """Copy the named files that differ, in order, each put in place in one step."""
+    for name in names:
+        file = target / name
+        try:
+            if sha256_file(file) == sha256_file(source / name):
+                continue
+        except OSError:
+            pass  # Missing or unreadable: it gets the new file.
+        file.parent.mkdir(parents=True, exist_ok=True)
+        part = file.with_name(f"{source.name}.{file.name}")
+        try:
+            shutil.copy2(source / name, part)
+            os.replace(part, file)
+        finally:
+            part.unlink(missing_ok=True)
+
+
+def _remove_left_over_work(parent: Path) -> None:
+    """Remove the work folders of make_folder_once whose process was killed.
+
+    The process that a folder names must have ended, and the folder must be a day old: the
+    number alone says nothing about a process of another container that shares the folder.
+    """
+    for entry in parent.iterdir():
+        match = _WORK_FOLDER_RE.fullmatch(entry.name)
+        if match is None:
+            continue
+        try:
+            old = time.time() - entry.stat().st_mtime > _LEFT_OVER_WORK_AGE_S
+        except OSError:
+            continue
+        if old and not _process_runs(int(match[1])):
+            shutil.rmtree(entry, ignore_errors=True)
+
+
+def _process_runs(pid: int) -> bool:
+    if os.name == "nt":
+        return plain_names._process_runs(pid)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, OverflowError):
+        return True
+    return True
+
+
 def write_completion_manifest(
     package_dir: Path,
     key: Mapping[str, Any],
@@ -1896,6 +2442,8 @@ def write_completion_manifest(
     backends: str | None = None,
     limits: list[str] | None = None,
 ) -> Path:
+    if is_link(package_dir):
+        raise PackageCacheError("package folder is a link")
     package_dir = package_dir.resolve(strict=False)
     artifacts = _artifact_records(package_dir)
     if title_input_identity is None:
@@ -1972,6 +2520,8 @@ def _check_completion_manifest(
     required_paths: set[str] | None = None,
     file_digests: dict[Path, str] | None = None,
 ) -> tuple[str, str, dict[str, Any] | None]:
+    if is_link(package_dir):
+        return _COMPLETION_MISSING, "package folder is a link", None
     package_dir = package_dir.resolve(strict=False)
     path = package_dir / COMPLETION_MANIFEST
     if not path.is_file() or path.is_symlink():
@@ -2074,6 +2624,8 @@ def validate_package_cache(
     require_authentic: bool = False,
 ) -> tuple[bool, str]:
     """Check a built package and any input or authentic-folder binding its caller requires."""
+    if is_link(package_dir):
+        return False, "package folder is a link"
     package_dir = package_dir.resolve(strict=False)
     try:
         package = _read_json(package_dir / "package.json")
@@ -2104,7 +2656,7 @@ def validate_package_cache(
         return False, "package cache codegen options are invalid"
     if require_authentic and any(
         field in cache["codegen_options"]
-        for field in ("enhancement_package_id", "enhancement_package_epoch", "code_hook_package_id")
+        for field in ("enhancement_package_id", "enhancement_package_epoch", "code_hook_package_id", "cheat_stock_sha256")
     ):
         return False, "the package in the authentic package folder is an enhanced build"
     compatibility = cache.get("runtime_abi_compatibility")
@@ -2327,7 +2879,7 @@ def evaluate_aot_stage(
     bytes it copies against the record rather than against a second read of the stage.
     """
     stage = Path(stage_dir)
-    if stage.is_symlink() or not stage.is_dir():
+    if is_link(stage) or not stage.is_dir():
         return _refused_stage(AOT_STAGE_RECORD_MISSING, "generated-code stage directory is missing")
     failure, reason, document = _check_completion_manifest(stage, required_paths=required_paths)
     if failure != _COMPLETION_OK or document is None:
@@ -2371,7 +2923,14 @@ OBJECT_CACHE_LIMIT_ENV = "NK_OBJECT_CACHE_MAX_BYTES"
 DEFAULT_OBJECT_CACHE_MAX_BYTES = 2 * 1024**3
 OBJECT_CACHE_KEY_EPOCH = "nakagawa-object-cache-v2"
 _OBJECT_CACHE_SHARD_RE = re.compile(r"[0-9a-f]{2}")
-_OBJECT_CACHE_ENTRY_RE = re.compile(r"[0-9a-f]{64}\.o")
+# A cached file is this line, then the object. The digest is the SHA-256 of the object's bytes;
+# in the same file, the two are renamed into place, and removed, together.
+_OBJECT_CACHE_HEADER = b"nakagawa-cached-object-1 %s\n"
+_OBJECT_CACHE_HEADER_BYTES = len(_OBJECT_CACHE_HEADER % (b"0" * 64))
+_OBJECT_CACHE_ENTRY_RE = re.compile(r"[0-9a-f]{64}\.nko")
+# The bare objects that older versions kept in the same folders. Without a digest they are
+# never used; the next prune removes them.
+_OLD_OBJECT_CACHE_ENTRY_RE = re.compile(r"[0-9a-f]{64}\.o")
 _BUILD_DIR_PLACEHOLDER = "<BUILD_DIR>"
 # Options whose value is the next argument.
 _SEPARATE_VALUE_OPTIONS = frozenset(
@@ -2379,6 +2938,124 @@ _SEPARATE_VALUE_OPTIONS = frozenset(
 )
 _DEPENDENCY_OPTIONS = frozenset({"-M", "-MM", "-MD", "-MMD", "-MP", "-MG"})
 _DEPENDENCY_VALUE_OPTIONS = frozenset({"-MF", "-MT", "-MQ"})
+
+
+# What the shared project fonts are made from (the prerequisites of mk/housekeeping.mk's font
+# rules): these folders and files name the folder a package build shares them in.
+SHARED_BUILD_ROOT_PARTS = ("cache", "build-shared")
+SHARED_BUILD_INPUT_DIRECTORIES = ("assets/fonts", "tests/fixtures/fonts")
+SHARED_BUILD_INPUT_FILES = ("docs/cleanroom/PGF_CONVERTER_SPEC.md", "mk/housekeeping.mk",
+                            "tools/pgf_writer.py", "tools/ttf2pgf.py")
+
+
+def shared_build_root(user_data_root: Path | str, repository_root: Path | str) -> Path:
+    """Make's ``BUILD_ROOT`` for package builds: a folder in the player's data folder (#5697).
+
+    Make keeps there what every game's build shares, the project fonts and the SDL3 lookup, so
+    Make writes nothing below the program's own folder. The name is a digest of the bytes the
+    fonts are made from. Make compares file times only, and a newer release's files can be older
+    than the fonts an earlier release made, so each release with other fonts gets its own folder.
+    It is no part of the package cache key.
+    """
+    repository = Path(repository_root)
+    files = [repository / name for name in SHARED_BUILD_INPUT_FILES]
+    for directory in SHARED_BUILD_INPUT_DIRECTORIES:
+        files.extend(path for path in (repository / directory).rglob("*") if path.is_file())
+    digest = hashlib.sha256()
+    for relative, path in sorted((path.relative_to(repository).as_posix(), path) for path in files):
+        digest.update(relative.encode("utf-8") + b"\0" + sha256_file(path).encode("ascii") + b"\0")
+    root = Path(user_data_root).expanduser().resolve(strict=False)
+    return root.joinpath(*SHARED_BUILD_ROOT_PARTS, f"fonts-{digest.hexdigest()[:32]}")
+
+
+def _helper_is_whole(tool: Path) -> bool | None:
+    """None means absent. Only a copy we found can be damaged."""
+    try:
+        info = tool.stat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return False
+    if stat.S_ISDIR(info.st_mode):
+        raise IsADirectoryError(str(tool))
+    if not stat.S_ISREG(info.st_mode) or not info.st_size:
+        return False
+    try:
+        with (tool.parent / _FOLDER_RECORD).open("rb") as record:
+            size, _, digest = record.read(96).partition(b" ")
+        return (size == str(info.st_size).encode("ascii") and len(digest) == 64
+                and digest == sha256_file(tool).encode("ascii"))
+    except OSError:
+        return False
+
+
+def find_or_build_helper_tool(name: str, key: str, repository_root: Path | str,
+                              user_data_root: Path | str | None,
+                              build: Callable[[Path, Path], None], *, failed: Path | None = None) -> Path:
+    """Check a helper built from these sources, or build it in the writable cache (#6023)."""
+    place = Path(f"{name}-{key[:32]}", name + (".exe" if os.name == "nt" else ""))
+    packaged = Path(repository_root) / "build" / place
+    tool = packaged
+    if user_data_root is not None:
+        root = Path(user_data_root).expanduser().resolve(strict=False)
+        tool = root.joinpath(*SHARED_BUILD_ROOT_PARTS, "tools", place)
+    whole = _helper_is_whole(tool) if tool != failed else False
+    if whole:
+        return tool
+    if whole is None and packaged != tool and failed is None:
+        whole = _helper_is_whole(packaged)
+        if whole:
+            return packaged
+    if failed is not None:
+        print(f"Rebuilding {name} because it could not start.", file=sys.stderr)
+    elif whole is False:
+        print(f"Rebuilding {name} because its saved copy could not be verified.", file=sys.stderr)
+    tool.parent.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="making-", dir=tool.parent.parent,
+                                     ignore_cleanup_errors=True) as staging:
+        # The compiler's linker can't read every folder name on Windows (#5618).
+        work = plain_names.NAMES.name(Path(staging))
+        ready = work / "ready"
+        ready.mkdir()
+        built = ready / tool.name
+        build(work, built)
+        size = built.stat().st_size
+        if not size:
+            raise RuntimeError(f"The compiler made an empty {name}.")
+        record = ready / _FOLDER_RECORD
+        record.write_bytes(f"{size} {sha256_file(built)}".encode("ascii"))
+        for attempts_left in range(20, -1, -1):
+            try:
+                # Publish the tool and its record together. Keep a verified winner.
+                try:
+                    os.rename(ready, tool.parent)
+                except OSError:
+                    if not tool.parent.is_dir():
+                        raise
+                    if tool != failed and _helper_is_whole(tool):
+                        return tool
+                    # Replace only these two files. An interrupted repair fails verification.
+                    if built.exists():
+                        os.replace(built, tool)
+                    os.replace(record, tool.parent / _FOLDER_RECORD)
+                break
+            except PermissionError:
+                # Windows: a scanner may still hold the new file.
+                if not attempts_left:
+                    raise
+                time.sleep(0.1)
+    if not _helper_is_whole(tool):
+        raise RuntimeError(f"The rebuilt {name} could not be verified.")
+    return tool
+
+
+def run_helper_tool(tool: Path, arguments: list[str], rebuild: Callable[[], Path],
+                    **options: Any) -> subprocess.CompletedProcess[str]:
+    """Only a failed start gets a second try. An exit status belongs to the caller."""
+    try:
+        return subprocess.run([str(tool), *arguments], capture_output=True, text=True, **options)
+    except OSError:
+        return subprocess.run([str(rebuild()), *arguments], capture_output=True, text=True, **options)
 
 
 def object_cache_root(user_data_root: Path | str) -> Path:
@@ -2480,14 +3157,18 @@ def preprocess_command(command: CompileCommand) -> list[str]:
 def object_compiler_identity(
     compiler: str, *, environment: Mapping[str, str] | None = None
 ) -> str | None:
-    """The driver's hash and ``-v`` report plus the hashes of the programs used by ``-c``."""
+    """The driver's hash and ``-v`` report plus the hashes of the programs used by ``-c``.
+
+    None when one of them cannot be named: nothing is reused then.
+    """
     env = dict(os.environ if environment is None else environment)
     executable = shutil.which(compiler, path=env.get("PATH"))
     if executable is None:
         return None
     try:
         completed = subprocess.run(
-            [executable, "-v"], env=env, capture_output=True, text=True, timeout=60, check=False
+            [executable, "-v"], env=env, capture_output=True, text=True, errors="replace",
+            timeout=60, check=False
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -2495,12 +3176,19 @@ def object_compiler_identity(
         return None
     parts = [f"{Path(executable).name}:{sha256_file(Path(executable))}", completed.stderr.strip(),
              *_launched_programs(Path(executable))]
-    for program in OBJECT_COMPILER_PROGRAMS:
-        identity = _compiler_program(executable, program, env)
-        if identity is None:
+    if _CLANG_VERSION_RE.search(completed.stderr):
+        programs = _clang_programs(executable, env, "-c")
+        if programs is None:
             return None
-        parts.append(identity)
-    return "\n".join(parts)
+        parts.extend(programs)
+    else:
+        for program in OBJECT_COMPILER_PROGRAMS:
+            identity = _compiler_program(executable, program, env)
+            if identity is None:
+                return None
+            parts.append(identity)
+    # ``-v`` names the compiler's own folder, which a build can reach through a junction.
+    return plain_names.real_names("\n".join(parts))
 
 
 def object_cache_key(
@@ -2514,72 +3202,101 @@ def object_cache_key(
     normalized = command.line
     if build_dir:
         normalized = normalized.replace(build_dir, _BUILD_DIR_PLACEHOLDER)
+    normalized = plain_names.real_names(normalized)
     digest = hashlib.sha256()
     for part in (OBJECT_CACHE_KEY_EPOCH, compiler_identity_text, normalized):
-        digest.update(part.encode("utf-8"))
+        # A folder name that is not UTF-8 arrives with its bytes escaped, as Python names files.
+        digest.update(part.encode("utf-8", errors="surrogateescape"))
         digest.update(b"\0")
     digest.update(preprocessed)
     return digest.hexdigest()
 
 
 class ObjectCache:
-    """Objects stored as ``<root>/<key[:2]>/<key>.o``; reads and writes never fail a build."""
+    """Objects stored as ``<root>/<key[:2]>/<key>.nko``; reads and writes never fail a build.
+
+    The root may be a link, so that the user can keep it on another drive: it is read, written
+    and pruned through the link. A linked folder inside it is not the cache's and is not used.
+    """
 
     def __init__(self, root: Path | str):
         self.root = Path(root)
+        self.damaged = 0  # cached objects that fetch found damaged
 
     def path_for(self, key: str) -> Path:
         if not _is_cache_digest(key):
             raise PackageCacheError("object cache key must be a SHA-256 digest")
-        return self.root / key[:2] / f"{key}.o"
+        return self.root / key[:2] / f"{key}.nko"
 
     def fetch(self, key: str, destination: Path | str) -> bool:
-        """Copy a cached object to ``destination``; False when there is none."""
+        """Copy a cached object to ``destination``; False when there is none to use.
+
+        A damaged one is removed, so that the compile replaces it. Another build may have
+        replaced it in the meantime; removing that one costs one more compile.
+        """
         cached = self.path_for(key)
-        if cached.is_symlink() or not cached.is_file():
+        try:
+            if is_link(cached.parent) or is_link(cached) or not cached.is_file():
+                return False
+            stored = cached.read_bytes()
+        except OSError:
+            return False
+        data = memoryview(stored)[_OBJECT_CACHE_HEADER_BYTES:]
+        header = _OBJECT_CACHE_HEADER % hashlib.sha256(data).hexdigest().encode("ascii")
+        if not data or stored[:_OBJECT_CACHE_HEADER_BYTES] != header:
+            self.damaged += 1
+            try:
+                cached.unlink()
+            except OSError:
+                pass  # In use or gone; store replaces it.
             return False
         destination = Path(destination)
         temporary = destination.with_name(destination.name + ".nkcache-tmp")
         try:
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(cached, temporary)
+            temporary.write_bytes(data)
             os.replace(temporary, destination)
-            os.utime(cached)  # the most recently used survive pruning
         except OSError:
             temporary.unlink(missing_ok=True)
             return False
+        try:
+            os.utime(cached)  # the most recently used survive pruning
+        except OSError:
+            pass
         return True
 
     def store(self, key: str, source: Path | str) -> bool:
-        """Copy a freshly compiled object into the cache."""
+        """Copy a freshly compiled object into the cache, on the disk before it has its name."""
         cached = self.path_for(key)
         source = Path(source)
-        if source.is_symlink() or not source.is_file() or source.stat().st_size == 0:
-            return False
-        temporary: str | None = None
         try:
-            cached.parent.mkdir(parents=True, exist_ok=True)
-            handle, temporary = tempfile.mkstemp(prefix=".store-", suffix=".tmp", dir=cached.parent)
-            os.close(handle)
-            shutil.copyfile(source, temporary)
-            os.replace(temporary, cached)
+            if is_link(cached.parent) or is_link(source) or not source.is_file():
+                return False
+            data = source.read_bytes()
+            if not data:
+                return False
+            _atomic_write(cached, _OBJECT_CACHE_HEADER % sha256_bytes(data).encode("ascii") + data)
         except OSError:
-            if temporary is not None:
-                Path(temporary).unlink(missing_ok=True)
             return False
         return True
 
     def entries(self) -> list[Path]:
         """Every object the cache wrote; nothing else under the root is ever touched."""
-        if self.root.is_symlink() or not self.root.is_dir():
+        return self._files(_OBJECT_CACHE_ENTRY_RE)
+
+    def _files(self, *names: re.Pattern[str]) -> list[Path]:
+        try:
+            if not self.root.is_dir():
+                return []
+        except OSError:
             return []
         found: list[Path] = []
-        for shard in self.root.iterdir():
-            if shard.is_symlink() or not shard.is_dir() or not _OBJECT_CACHE_SHARD_RE.fullmatch(shard.name):
+        for shard in self._listing(self.root):
+            if not _OBJECT_CACHE_SHARD_RE.fullmatch(shard.name) or not self._is_folder(shard):
                 continue
-            for entry in shard.iterdir():
+            for entry in self._listing(shard):
                 if (
-                    _OBJECT_CACHE_ENTRY_RE.fullmatch(entry.name)
+                    any(name.fullmatch(entry.name) for name in names)
                     and entry.name.startswith(shard.name)
                     and entry.is_file()
                     and not entry.is_symlink()
@@ -2587,9 +3304,25 @@ class ObjectCache:
                     found.append(entry)
         return found
 
+    @staticmethod
+    def _listing(folder: Path) -> list[Path]:
+        """What the folder holds; nothing when it cannot be listed."""
+        try:
+            return list(folder.iterdir())
+        except OSError:
+            return []
+
+    @staticmethod
+    def _is_folder(path: Path) -> bool:
+        """A folder of the cache itself: not a link, and one that can be looked at."""
+        try:
+            return path.is_dir() and not is_link(path)
+        except OSError:
+            return False
+
     def size(self) -> int:
         total = 0
-        for entry in self.entries():
+        for entry in self._files(_OBJECT_CACHE_ENTRY_RE, _OLD_OBJECT_CACHE_ENTRY_RE):
             try:
                 total += entry.stat().st_size
             except OSError:
@@ -2597,7 +3330,11 @@ class ObjectCache:
         return total
 
     def prune(self, max_bytes: int) -> int:
-        """Keep the most recently used objects that fit the byte budget; return removals."""
+        """Keep the most recently used objects that fit the byte budget; return removals.
+
+        Objects without a digest, from older versions, all go.
+        """
+        removed = self._remove(self._files(_OLD_OBJECT_CACHE_ENTRY_RE))
         sized: list[tuple[int, int, Path]] = []
         for entry in self.entries():
             try:
@@ -2607,7 +3344,6 @@ class ObjectCache:
             sized.append((stat.st_mtime_ns, stat.st_size, entry))
         sized.sort(key=lambda item: item[0], reverse=True)
         kept = 0
-        removed = 0
         for _mtime, size, entry in sized:
             if kept + size <= max_bytes:
                 kept += size
@@ -2621,8 +3357,12 @@ class ObjectCache:
 
     def clear(self) -> int:
         """Remove every cached object; return how many."""
+        return self._remove(self._files(_OBJECT_CACHE_ENTRY_RE, _OLD_OBJECT_CACHE_ENTRY_RE))
+
+    @staticmethod
+    def _remove(entries: Iterable[Path]) -> int:
         removed = 0
-        for entry in self.entries():
+        for entry in entries:
             try:
                 entry.unlink()
                 removed += 1

@@ -35,11 +35,12 @@
 extern "C" {
 #endif
 
-/* The project's Discord application ID: Discord shows its name ("Playing ...") above the
- * activity. It is a public value, not a secret. Until the maintainer sets it this is the
- * placeholder "", which is not a valid ID, so the feature fails closed: Settings cannot
- * turn it on and the player never opens the pipe. */
-#define NK_DISCORD_APPLICATION_ID ""
+/* The project's Discord application ID (#4896): Discord shows its name ("Playing ...") above
+ * the activity. It is a public value, not a secret. Settings shows the switch only while
+ * this is a valid ID (nk_discord_application_id_valid) and the host has local pipes
+ * (Windows); an empty or malformed value fails closed: Settings cannot turn the feature on
+ * and the player never opens the pipe. */
+#define NK_DISCORD_APPLICATION_ID "1569152129984237709"
 
 /* The pipe names the Discord app serves: the prefix followed by 0 to 9. */
 #define NK_DISCORD_PIPE_PREFIX "discord-ipc-"

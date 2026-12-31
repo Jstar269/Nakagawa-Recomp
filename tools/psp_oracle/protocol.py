@@ -57,6 +57,8 @@ def is_unmeasured(value: str) -> bool:
     return not any(ch.isalnum() for ch in key) or key in UNMEASURED_TOKENS
 EXPECTED_SOURCE = {"psp": "psp", "nakagawa": "nakagawa"}
 DMAC_SIZE_MATRIX_SIZES = (0xBFFF, 0xC000, 0xC001, 0xD000, 0xF000, 0xFFFF, 0x10000, 0x100000)
+# Single-size launches only (#303's 1 to 8 MiB safety plan); the full matrix keeps the sizes above.
+DMAC_SIZE_CELL_LARGE_SIZES = (0x200000, 0x400000, 0x800000)
 DMAC_SIZE_MATRIX_TRIALS = 3
 DMAC_SIZE_MATRIX_ALIGNMENT = 0x1000
 DMAC_SIZE_MATRIX_REDZONE = 0x1000
@@ -756,7 +758,7 @@ def validate_dmac_size_matrix_size(
 ) -> ParsedOutput:
     """Validate both API cells for one isolated matrix-size session."""
 
-    if requested_size not in DMAC_SIZE_MATRIX_SIZES:
+    if requested_size not in DMAC_SIZE_MATRIX_SIZES + DMAC_SIZE_CELL_LARGE_SIZES:
         raise ProtocolError(f"unsupported DMAC matrix size {requested_size:#x}")
     return _validate_dmac_size_matrix_sizes(text, (requested_size,), trials=trials)
 
@@ -1154,6 +1156,19 @@ def _ge_case_status(case: dict[str, Any], results_root: Path | None = None) -> t
     if not outputs_present:
         return "REFUSED", "accepted PSP_HARDWARE envelope has no complete pixel vector and framebuffer digest."
 
+    # The public boot 265 summary has no digest of the private protocol stream.
+    if isinstance(envelope["RESULT_RECORD"], str):
+        if (case_id != GE_SOLID_TRIANGLE_CASE or envelope["CASE_ID"] != case_id
+                or envelope.get("BOOT_NUMBER") != 265 or envelope["CONSOLE_MODEL"] != "PSP-3000"
+                or envelope["FW"] != "6.6.1" or envelope["SOURCE_COMMIT"] != "b553caffde2e8d7b3ebca42bf1677771cc37ccc4"
+                or envelope["BINARY_SHA256"] != "adaeed78841aaafec770ea1e6f54e0b089c777bc4b1fe4d36e8cde21ec4a8249"
+                or ge_solid_triangle_input_sha256(case) != GE_SOLID_TRIANGLE_INPUT_SHA256):
+            return "REFUSED", "the public #343 record covers only the boot 265 triangle."
+        if (case["framebuffer_sha256"] != "e798dcdf500464a5d33008db8083f7fe71c2ed3425c7a18e672ee00e89f4bb38"
+                or [p["pixel_value"] for p in case["selected_pixels"]] != [0, 255, 0]):
+            return "REFUSED", "triangle pixels or digest differ from the public #343 record."
+        return "NOT_RUN", "the public #343 summary cannot verify the private result stream."
+
     if results_root is None:
         return "NOT_RUN", ("PSP_HARDWARE envelope references a private result record; no results "
                            "directory is available to verify it.")
@@ -1221,6 +1236,8 @@ def _ge_probe_run_semantic_errors(run: dict[str, Any], path: str) -> list[tuple[
     if not isinstance(envelope, dict):
         errors.append((path + ".evidence_envelope", "a probe run needs its PSP_HARDWARE envelope"))
     else:
+        if not isinstance(envelope["RESULT_RECORD"], dict):
+            errors.append((path + ".evidence_envelope.RESULT_RECORD", "a probe run needs a private record"))
         if envelope["CASE_ID"] != probe_case:
             errors.append((path + ".evidence_envelope.CASE_ID", f"must name the probe {probe_case}"))
         if envelope["EVIDENCE_CLASS"] != "PSP_HARDWARE" or envelope["ACCEPTANCE_ELIGIBLE"] is not True:

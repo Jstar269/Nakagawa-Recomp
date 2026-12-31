@@ -37,8 +37,8 @@ its runner commit, model, firmware and PRX digest, and its `RESULT_RECORD` names
 stream.
 
 `cases` holds command-word cases. The first is an untextured solid triangle in a 16×16 8888
-framebuffer. Its selected pixels and full framebuffer digest are deliberately unset until a
-qualified PSP run records them. The case uses the PSP GE command word layout; address operands are
+framebuffer. On boot 265, 66 pixels read `0x000000ff`. The draw left the cleared stencil byte
+alone. The case uses the PSP GE command word layout. Address operands are
 explicit relocations to its source-owned vertex words. `solid-triangle-8888-v1` has a dedicated
 `PSP-GE-PIXEL-001` producer. Its build binds the fixed declaration and separate initial GE setup
 digests and the parser checks both digests, the guard record, the restore and all 16 raw rows.
@@ -49,9 +49,15 @@ draws only when the EDRAM is the 2 MiB block at `0x04000000`, the GE is idle, th
 the LCD's 480 by 272, and both slots either hold no framebuffer (what standalone PSPLink reports:
 PSP-CPU-TIMING-001) or hold a known buffer that starts after the 1 KiB target; it sets no display
 buffer of its own. The parser derives the verdict again from the recorded values.
-The corpus gate derives `framebuffer_sha256` over exactly 1,024 little-endian bytes and compares the
+With a raw record the gate derives `framebuffer_sha256` over 1,024 little-endian bytes and compares the
 three selected packed values from that same readback. The existing `PSP-GE-001` NaN probe has its own
-unchanged route. The triangle remains `NOT_RUN`.
+unchanged route. `test_ge_solid_triangle_matches_psp` replays the setup and command words through
+the software GE and checks the same SHA-256 and three pixels.
+
+`test_ge_rtt_cpu_patch_synthetic` checks the software GE alone. After a 16×4 draw, the CPU
+patches four pixels in each of two rows. A second draw samples the result. The test checks both
+surfaces and their row padding, including a run that drops the other 24 pixels in those rows.
+This case has no PSP measurement.
 
 `python tools/psp_oracle/run_psplink.py --ge-corpus-write RUN_REPORT...` writes a probe run from
 the runner's report of a `ge-raster`, `ge-weight` or `ge-rtt` launch. It takes only a qualified,
@@ -67,40 +73,125 @@ Run `python tools/psp_oracle/run_psplink.py --ge-corpus-gate` to validate the co
 case and probe run. A case is `MEASURED` only when its source tier is `PSP_HARDWARE`, the oracle
 envelope is acceptance-eligible, and the raw result protocol identifies `source=psp`; a probe run
 is `MEASURED` only when its raw result, identity included, gives every one of its cells exactly. The
-public corpus never inlines raw hardware result text: its envelope's `RESULT_RECORD` names a file
+public corpus never inlines raw hardware result text. A private `RESULT_RECORD` names a file
 under the private results directory (`--results-directory`, default `oracle/hardware-results/`) by
 relative path and SHA-256, and the gate verifies that file. Without that directory a hardware
 claim reports `NOT_RUN`, never `MEASURED`; the public checks (cell names and order, record names,
 window digests) still run. Software, Vulkan, or PPSSPP data cannot be promoted by setting a
-hardware label. The current command-word case reports `NOT_RUN`.
+hardware label. The triangle's `RESULT_RECORD` links to the published summary. It gives no hash
+of the private stream, so the gate reports `NOT_RUN` for that verification.
 
-**GE raster pixel conformance is partial (#343, open).** In the corpus and measured: the 189
+**GE raster pixel conformance is partial.** The corpus holds the measured triangle and the 189
 `ge-raster`, 16 `ge-weight` and 9 `ge-rtt` cells, each for its exact states only. The software GE
-gives every `ge-raster` cell (`test_ge_raster_cells_match_psp`); no test yet runs the `ge-weight` or
-`ge-rtt` cells through it. On Vulkan at render scale 1 (`gpu_coherence_selftest --case psp-raster`, in the
-`ge-raster` entry below), 166 `ge-raster` cells drawn on the GPU equal the PSP, 20 stay within 2 per
-colour field of it (most differ by 1 or 2, depending on the driver), and 3 are drawn by the software fallback. Other pixel evidence measured on a
+gives every `ge-raster` cell (`test_ge_raster_cells_match_psp`), every `ge-weight` cell
+(`test_ge_weight_cells_match_psp`) and six of the nine `ge-rtt` cells (`test_ge_rtt_cells_match_psp`). The other
+three, `warm-noflush`, `warm-texsync` and `565-warm-noflush`, read old texels from a PSP's texture cache; the
+software GE has no such cache and shows the drawn colour there, which the test names as a known gap. On Vulkan at
+render scale 1 (`gpu_coherence_selftest --case psp-raster`, in the `ge-raster` entry below), 169 `ge-raster` cells equal the PSP and 20 stay within 2 per
+colour field of it (most differ by 1 or 2, depending on the driver); none is drawn by the software fallback. Other pixel evidence measured on a
 PSP but not in `ge_corpus.json`: PSP-GE-SAMPLE-001, PSP-GE-THROUGHZ-001, PSP-GE-MIP-001, PSP-GE-MIP-002,
-PSP-GE-LIGHT-001, PSP-GE-OVERLAP-001, the colour cells of PSP-GE-RASTER-002 and the cells of PSP-GE-RASTER-003
-and PSP-GE-RASTER-004 (their entries below). Not measured at all:
+PSP-GE-LIGHT-001, PSP-GE-OVERLAP-001, PSP-GE-EXACT-001, -002 and -006, the colour cells of PSP-GE-RASTER-002 and the cells of PSP-GE-RASTER-003
+and PSP-GE-RASTER-004 (their entries below). Outside this project's PSP runs, or not checked by the gate yet:
 
 - the command-word case above (`NOT_RUN`);
-- the depth the GE stores for a fractional z in transform mode: every `ge-raster` depth is an integer, so
-  the transform-mode depth rounding and depth range mapping are not pinned (PSP-GE-RASTER-003's pass masks
-  read "truncate or reduced precision", not truncation alone). For a through-mode float z the stored word is
+- depth rounding and mapping outside the [public depth tests](#depth-and-clipping).
+  PSP-GE-RASTER-003's pass masks alone do not settle how a fractional depth is rounded.
+  For a through-mode float z the stored word is
   measured for PSP-GE-THROUGHZ-001's eleven values (its 2026-11-20 run: clamped to 0..65535, fraction dropped);
 - depth writes and the depth test at columns at or past the depth buffer width, and a depth-only clear under
   a scissor, outside PSP-GE-RASTER-004's cells (PSP-GE-RASTER-002's own depth cells stay UNDECIDED: its depth
   view read 0 for every word);
-- clipping, the guard band and back-face culling;
-- scissor rectangles smaller than the surface: every cell scissors to the full surface;
-- index buffers, and vertex formats no cell uses;
-- swizzled, DXT and 32-bit-index CLUT textures;
-- lighting beyond PSP-GE-LIGHT-001's cells (other light types and colours, several lights), texture
-  projection and texture-coordinate generation, and splines and patches;
-- on Vulkan: render scales above 1, the 23 fallback cells (no Vulkan claim), the 20 rounding cells
-  (a known gap, tracked on #343), and the `ge-weight` and `ge-rtt` cells, which no Vulkan case
-  draws.
+- clipping, the guard band, back-face culling, scissor and region rectangles, index buffers, vertex formats,
+  and swizzled, DXT and 16- and 32-bit-index CLUT textures outside the cells of PSP-GE-FAMILY-001 and
+  PSP-GE-FAMILY-002 and the [public recordings below](#public-psp-recordings);
+- lighting, shade mapping and patches outside PSP-GE-LIGHT-001, PSP-GE-FAMILY-001 and those
+  recordings, and other texture projection and texture-coordinate generation;
+- on Vulkan: render scales above 1, the 20 rounding cells (a known gap, tracked on #2808), and the
+  `ge-weight` and `ge-rtt` cells, which no Vulkan case draws.
+
+## Public PSP recordings
+
+These are the `.expected` files in
+[pspautotests tests/gpu at c7536502](https://github.com/hrydgard/pspautotests/tree/c7536502bdaacb085d696e89ecfc079a9d508050/tests/gpu):
+results that others recorded on a PSP, apart from our own hardware runs (#2808). The tests write their own GE
+lists and draw them at 1x with both renderers. That project names no licence yet (its `LICENSE.txt` is a
+placeholder). This repository holds the results a PSP gave, as numbers and checksums, and the values that each
+scene needs to be the recorded one, but none of that project's code.
+
+The jobs under `exact/` have random vertices or texels, and `lighting/specular` and `lighting/shademap` have 64
+chosen normals. Neither is in this repository. Set `PSPAUTOTESTS_GPU` to that revision's local `tests/gpu` folder to
+run them. The tests check its tables first, read numbers from them and never run a list of theirs. Without the
+folder the graphics self-test reports SKIP for them, and `tools.test_ge_light_curves` says NOT_RUN.
+An `exact/` job compares one CRC32 of the 480 visible pixels per row, colour or depth, so a difference does not say
+where the PSP rounds.
+
+A result that differs from the PSP has its own expected value, and any change to it fails the test. On Vulkan
+these values are lavapipe's (Mesa 25.0.7). A real card rounds its own way, so there the `exact/` jobs only report
+what differs.
+
+### Depth and clipping
+
+`tests/native/ge_public_recordings.h` holds the lists for `ge-cpu-profile-validate-selftest` and
+`gpu_coherence_selftest --case psp-depth-clip`, which needs a 16-bit depth buffer. The software checks for
+`depth/transformprecision` are in `hle-thread-selftest`. A cell is one logged result, the first guard band check
+included; a pair of index samples counts as one.
+
+| Recording | Cells | Software matches | Vulkan matches (lavapipe) |
+| --- | ---: | ---: | ---: |
+| `depth/precision`, `depth/transformprecision` | 117 + 24 | 141 | 141 |
+| `clipping/homogeneous`, `clipping/guardband`, `clipping/xycull` | 46 + 19 + 126 | 191 | 191 |
+| `commands/cull`, `primitives/indices32` | 32 + 4 | 36 | 36 |
+| `exact/planes` | 16 | 8 | 7 |
+| `exact/nearclip` | 16 | 6 | 6 |
+| `exact/transform` | 16 | 9 | 9 |
+
+- The depth comparisons tell two rules apart: a small negative projection term is lost when it is added to 1, and
+  a sprite depth of 4659.5 is compared as 4659. They do not settle general matrix sums.
+- The software renderer steps depth and fog in floats and colours in fixed point; Vulkan leaves all three to the
+  card.
+- Both share the projection and the near-plane cut. With the corners of `exact/transform` jobs 5 and 8 moved one
+  sixteenth inward, the recorded CRC comes out. Cutting every clip x and y to 16 significant bits also moves other
+  edges and breaks `sprite_transform_corners`, so the rule for that cut is open.
+
+### Textures
+
+The same header holds the lists for `gpu_coherence_selftest --case psp-textures`: 2,618 draws or jobs with printed
+results, without the first screen fills. Both renderers give every printed word of `textures/size`,
+`texcolors/dxt1`, `dxt3` and `dxt5`, `clut/shifts`, `clut/masks`, `texmtx/source`, `uvs` and `normals`.
+
+- A 256-row sprite that starts 1/16 pixel below the top reads texel 7 of 4096 in its first row. Both renderers now
+  keep that offset when an axis shrinks. Other fractional starts are not measured here.
+- The DXT tests read RGB twice, the second time blended over white. They do not read the alpha of DXT1's black
+  texel. The two rows called "Reversed" leave normal reversal off.
+
+The software renderer gives 15 of the 16 jobs of `exact/texture`. Job 0 of experiment 93 gives 4413d502 on both
+renderers, where the PSP gives 1b5092a1: one CRC for twelve triangles cannot tell coverage from the choice of the
+mip level. On Vulkan three more jobs may be one or two steps off per channel: job 0 of experiment 52, job 1 of experiment 53
+and job 1 of experiment 114 multiply or blend two colours, which every card rounds its own way.
+
+### Lighting and patches
+
+`python -m unittest tools.test_ge_light_curves` draws these in software. Set `GE_VULKAN_TEST` to the built
+`gpu_coherence_selftest.exe` for Vulkan as well. Its Vulkan values are lavapipe's.
+
+| Recording | Cells | Software matches | Vulkan matches (lavapipe) |
+| --- | ---: | ---: | ---: |
+| `commands/light` | 201 | 174 | 174 |
+| `lighting/specular` | 32 | 32 | 32 |
+| `lighting/shademap` | 32 | 32 | 32 |
+| `exact/lighting` | 9 | 2 | 2 |
+| `exact/curves` | 16 | 2 | 2 |
+| `primitives/spline` | 28 | 24 | 15 |
+| `primitives/bezier` | 22 | 19 | 13 |
+
+- The first three read one pixel per box, and the specular one reports steps of four. With spot cutoff 1 the PSP
+  lights part of the box, while our float calculation leaves it dark. The other 24 light differences are one step
+  per channel.
+- A picture cell is a tile of 40 by 40 pixels. With four divisions the PSP draws five points across and five down,
+  both edges included. Rounding a patch vertex's RGB up fits the point colours and the flat and indexed examples.
+  Patch alpha, and how often a shared edge is drawn, are not measured.
+- What still differs is colour interpolation, line coverage and the end weights of splines, and in the `exact` jobs
+  the light vectors, spot power, patch positions, depth and normals.
 
 ## Measured to date (index — exact cells only, do not generalize)
 
@@ -141,10 +232,26 @@ proposals. Each claim covers only the exact fixture named:
   band changed exactly as far as the request reached; with a source tail the over-read guard bytes arrived in
   the destination. Nothing past a request changed and the source stayed intact. Every request lies inside
   memory the probe owns, so these cells say nothing about a span across an unmapped edge.
+- **DMA 8 MiB copy** (issue #303, large transfers): on a PSP-3000 / system software 6.61, pspver 6.6.0, XMB
+  context (2026-12-20, boot 334, commit `c25ed74c4`; `dma-size-matrix-cell` PRX built with
+  `DMAC_SIZE_REQUEST=0x00800000u`, sha256 `29d56861387bbcf3180dff56be8dd3cad10cea949269f24959f0e968c1fa81c5`,
+  after the `transport-write` preflight, sha256
+  `befeef79c2f1b3c8ccc26984278f66237c041c33a96e256ad14522ce922beddd`; both envelopes acceptance-eligible),
+  `size-matrix-memcpy-0x00800000` and `size-matrix-try-0x00800000` each returned 0 in 3/3 calls and moved
+  all `0x800000` bytes between two `0x802000`-byte partition-2 blocks the probe owns (HighAligned at 4 KiB,
+  main RAM, both spans page aligned, cache written back and invalidated around each call; every 4-byte word
+  of the pattern unique). Nothing in either block's redzones changed and the source stayed intact. The slowest
+  of the three calls took 54,437 us (`sceDmacMemcpy`) and 54,138 us (`sceDmacTryMemcpy`). The runtime copies
+  the whole span, as measured; its channel window for sizes above `0x100000` extends the `0x80000`-`0x100000`
+  timing segment and gave about 69,319 us here, longer than any measured call. That run did not record the clocks;
+  `PSP-DMAC-003` below measures the same size at 222/111 and 333/166 MHz, and these calls fit the faster pair. An earlier launch of the same cell at `2b6e62156` (boot 333) is CAPTURED only: its
+  plain High blocks were not page aligned under the XMB, so both records were setup SKIPs and no DMA ran.
 - **VFPU fixtures** (live record: issue #40): Group A vhdp/vdot NaN/Inf
   matrix, 13 records PASS across 4 launches in two sessions; Group B 91-cell
   overlap matrix, all PASS across 3 bitwise-identical launches; same qualified
-  route and date. Bulk random differential fuzz (Loop A) remains unbuilt, and
+  route and date. Its cells show in which order a form writes over its own
+  operands: [VFPU prefix forms](#vfpu-prefix-forms) has the rules.
+  Bulk random differential fuzz (Loop A) remains unbuilt, and
   the PPSSPP-derived-table warning stands for every unmeasured encoding. The
   NaN words and flushed-sum zero signs of the vdot, vhdp, vmmul.t and vtfm3.t
   cells are superseded by PSP-VFPU-FUNNEL-001 and an unrecorded read of probe
@@ -254,23 +361,19 @@ proposals. Each claim covers only the exact fixture named:
   release rule. The `sceAudioSRC*` handlers (`h_AudioSRCChReserve`, `h_AudioSRCChRelease` and
   `h_AudioSRCOutputBlocking`, #339) share its slot and implement the 2026-10-15 SRC measurements.
 - **DMAC alignment and overlap cells** (issue #303; `CASE=dma-cells`):
-  `NOT_RUN`. The source-owned buffer matrix covers both APIs, unaligned source
+  93 records passed. The source-owned buffer matrix covers both APIs, unaligned source
   and destination residues, paired unaligned addresses, and overlap in both
   directions. It records cache-disciplined copy observations and owned-buffer
   guards; the previously measured size matrix is not repeated. The Tier S
   invalid-tail cells below were measured on 2026-11-03 and the Tier B cells on
   2026-11-06. Both tiers exercise only
   zero-length pointer validation and bounded copies wholly inside owned RAM.
-  Kernel validation of an actually invalid span, including the K3/K4 atomicity
-  distinction, remains in the works under #303.
 
 **DMA invalid-tail cells (issue #303).**
 
 The old destination-tail shape issued a DMA write beyond probe ownership and
 therefore remains `SKIP`. The new `dma-invalid-tail-s0` and four existing
-`dma-invalid-tail-*` launch names use two bounded tiers. Their results are
-`NOT_RUN` until a physical PSP run is recorded. These are oracle measurements,
-not claims about the emulator or runtime.
+`dma-invalid-tail-*` launch names use the two bounded tiers measured below.
 
 Each launch obtains one page-aligned partition-2 block from sysmem's
 HighAligned type (4, alignment `0x1000`) with `sceKernelAllocPartitionMemory`.
@@ -368,8 +471,10 @@ overrun; it cannot distinguish K3 from K4 and does not make the declared
 payload end an invalid physical address. No cell sends a destination tail
 outside ownership, enters VRAM (`0x04000000..0x041FFFFF`), targets kernel/MMIO
 memory, uses an assumed top-of-RAM address, or re-enables the 1 MiB invalid-tail
-variant (`PSP_LARGE_MEMORY=0` remains in force). An actually invalid-span probe
-and its K3/K4 result remain in the works under #303.
+variant (`PSP_LARGE_MEMORY=0` remains in force). On 2026-12-28 the maintainer
+ruled out running a copy past the end of memory on a PSP because it can hang
+the console (#303). K3 versus K4 stays unmeasured. The runtime refuses the
+whole request without copying any bytes or notifying the renderer.
 
 - **Zero-duration thread yield and callback behavior** (scheduler work tracked
   by #340, related to #290; `CASE=delay-zero`; exact cells
@@ -886,6 +991,7 @@ One console is one data point; see §11. Nothing here closes issue #70
     values listed as not cited are unmeasured; the handler metadata names the choices made for them.
   - *Transcendental words (`PSP-VFPU-TRANSCENDENTAL-001`, issue #347).* The eleven scalar operations returned 693 result words over the probe's fixed inputs: 20 special encodings (signed zeros, the smallest signed denormals, plus and minus one, two and one half, the smallest signed normals, plus and minus 2^127, the infinities, and quiet and signalling NaN encodings) and 43 evenly spaced domain constants per operation. The raw words stay private. Compared with the runtime (the generated code and `sr_vfpu_interp`), ten operations matched on all 63 inputs: `vsin.s`, `vcos.s`, `vexp2.s`, `vlog2.s`, `vrsq.s`, `vrcp.s`, `vsqrt.s`, `vasin.s`, `vnrcp.s` and `vnsin.s`. `vrexp2.s` matched on none: the runtime computed the negated `exp2(x)` (`0xBF800000` for an input of zero) where the console returned `exp2(-x)` (`0x3F800000` for zero, `0x40000000` for -1.0 and `0x3EFFFFFC` for +1.0). Both paths now compute `exp2(-x)`, and the 63 measured words are pinned in `tests/native/vfpu_interp_selftest.c`. The same opcode group still decodes five more negated forms (optypes 25, 27, 29, 30 and 31) as the negation of the positive operation; no probe covers them, so they are unmeasured.
   - *VFPU9 forms and RCX at thread entry (2026-10-24 PSP-3000 PSPLink session, issue #326).* 159 cells over `vsgn.s`, `vbfy1.p`, `vbfy1.q`, `vbfy2.q` and `vt4444.q`, each under no S prefix, negate-all and a `wzyx` swizzle, plus `mfvc` of controls 8-15 on a fresh thread. The runtime rejected all five forms before this entry and zero-filled RCX0-7. The cells fix these rules: an arithmetic NaN result is the canonical `0x7F800001`; a denormal operand counts as a zero of its own sign; `vsgn` takes +1 or -1 from the raw sign bit of any non-zero word, NaN and Inf included, and +0 for either zero; `vbfy1`/`vbfy2` add the user-prefixed S operand, with a forced negate on lanes (0,1,0,1)/(0,0,1,1), to the raw `vs` swizzled (y,x,w,z)/(z,w,x,y), and a user swizzle lane outside the width writes +0; `vt4444.q` packs the high nibble of each byte into a pair. None of them writes VFPU_CC. RCX0-7 read `0x3F800001`, `0x3F800002`, `0x3F800004`, `0x3F800008` and then `0x3F800000` four times. `sr_vfpu_interp` implements the five forms (the generated code routes them there) and `sr_vfpu_thread_ctrl_init` in `src/rt/recomp.h` seeds RCX at every thread entry; `check_psp_measured_vfpu9` in `tests/native/vfpu_interp_selftest.c` pins the cells quoted here. An off-tree replay of the production interpreter against the private log matched all 159 cells and the RCX row. Unmeasured: the T and D prefixes, constant S lanes, other widths (rejected), the sign of a NaN from a negative NaN, denormal results, and the `vrnd*` draws (the `vrndi.s` step came later; see the random-unit step under `PSP-HLE-ISSUES-001` below).
+  - *FCR31 at thread entry.* The probe's `main` reads FCR31 before anything else: `0x00000E00`, the enable bits of invalid operation, division by zero and overflow, with round to nearest and FS clear (`PSP-FPU-001` `fpu-boot-fcr31`). pspautotests records the same word for a new thread (`fcr`, `fpu_branch`, issue #5706). `sr_thread_ctrl_init` in `src/rt/recomp.h` sets it at every thread entry. `test_restart_resets_the_saved_call_state` in `tests/native/sched_selftest.c` pins thread creation and restart, and `tools/test_native_driver_hardening.py` pins the first state of a program and of a LoadExec replacement. A run compared with a reference trace starts with the trace's word instead, 0 when its `# init` line names none. Not modeled: the FPU exception those bits ask for. Not recorded: the word an interrupt handler or a callback starts with.
 
 - **Observed, not acceptance-eligible: `hle-issues-batch` and `hle-intr-cells` from `da97b2c0` (2026-10-24)**:
   PSP-3000, firmware 6.6.1, PSPLink v3.2.1, operator-declared model PSP-3000, Nakagawa Link resident
@@ -1198,18 +1304,19 @@ One console is one data point; see §11. Nothing here closes issue #70
     23 bits of the word `vrndi.s` would return. From the thread-entry RCX the first draws are `0x3F894E24` and
     `0x40094E24`. C000 lanes 1-3 kept their values.
 
-  Prefix cells, recorded but not implemented: under a negate-all S prefix `vh2f`, `vuc2i` and `vwbn` flipped the
+  Prefix cells: under a negate-all S prefix `vh2f`, `vuc2i` and `vwbn` flipped the
   raw sign bit of each source word, NaN words included. Under the `wzyx` swizzle with lanes 0 and 2 negated,
   `vh2f` read +0 (then negated) for a lane outside the width, while `vuc2i` kept the source word and applied only
   the negation. `vsocp` ignored both S prefixes. The generated code and `sr_vfpu_interp` implement these forms
-  under identity S, T and D prefixes only (`sr_vfpu_h2f`, `sr_vfpu_uc2i`, `sr_vfpu_socp`, `sr_vfpu_wbn` and
+  (`sr_vfpu_h2f`, `sr_vfpu_uc2i`, `sr_vfpu_socp`, `sr_vfpu_wbn` and
   `sr_vfpu_rndf_step` in `src/rt/recomp.h`), at the measured widths `vh2f.s/.p`, `vuc2i.s`, `vsocp.s/.p`,
   `vwbn.s` and `vrndf1.s/vrndf2.s`. Before this entry both lanes refused every one of them.
   `check_vfpu_forms_measured` in `tests/native/vfpu_interp_selftest.c` pins every no-prefix word above in both lanes.
+  Both lanes take the S prefixes above for `vh2f`, `vwbn` and `vsocp`, and for `vuc2i` the prefixes pspautotests
+  records ([below](#vfpu-prefixes-pspautotests-records)).
   `vwbn.s` applies the rule at every exponent; only the eight listed have cells. Unmeasured, and failing closed in
-  both lanes: a pending prefix (the T and D prefixes were never set), the other widths, `vf2h`, `vrnds`, and
-  `vc2i`. `vus2i.s/.p` are implemented in both lanes from an unrecorded PSP read (probe case `vfpu-vus2i`,
-  which also read `vs2i`). The exact identity-prefix `vus2i.t` word `0xd03a8008` uses
+  both lanes: every other pending prefix (this run never set the T and D prefixes) and the other widths. `vus2i.s/.p` are implemented in both lanes from the recorded PSP read `PSP-VFPU-VUS2I-001` (probe case
+  `vfpu-vus2i` on a PSP-3000, 2026-11-08, which also read `vs2i`). The exact identity-prefix `vus2i.t` word `0xd03a8008` uses
   the later `PSP-VFPU-RESERVED-001` result. Other `.t` operand encodings and `.q` still stop.
   `vuc2i` and `vc2i` with `.q` size bits (a source register field with neither the transpose nor the offset bit)
   are taken in both lanes from the words pspautotests `e37443a6` recorded on a PSP, not from this run;
@@ -1238,8 +1345,10 @@ One console is one data point; see §11. Nothing here closes issue #70
   - *Sample point.* Each pixel samples the texture coordinate interpolated at its centre (x + 0.5, y + 0.5);
     with s that coordinate in texels, texel i covers [i, i + 1), so its centre is at i + 0.5. Nearest
     (`TEXFILTER` 0x000) returns texel floor(s). Bilinear (0x101) takes taps floor(s - 0.5) and floor(s - 0.5) + 1
-    with the weight of the second tap equal to frac(s - 0.5) truncated to 1/16; each channel is the 16x16-weighted
-    sum divided by 256, truncated (weight 5/16 of 0 and 0xff gives 79, 15/16 gives 239).
+    with the weight of the second tap equal to frac(s - 0.5) truncated to 1/16; each channel is the weighted sum,
+    truncated (weight 5/16 of 0 and 0xff gives 79, 15/16 gives 239). These cells mix in one direction at a time in
+    each channel, so they do not show where a mix in both directions is cut. PSP-GE-EXACT-006 does (#6099): each row's
+    pair is mixed and truncated first, then the two results.
   - *1:1, integer origin* (`*-1to1-*`, `*-s16-*`: 8x8 pixels at x, y 4..12 to texels 8..16). Pixel x shows texel
     8 + (x - 4) under both filters, with no blend: bilinear at an integer origin is exact, and the last row and
     column take nothing from texel 16.
@@ -1296,6 +1405,44 @@ One console is one data point; see §11. Nothing here closes issue #70
   - *Busy window.* A weaker thread polling a 0x10000-byte Try saw the channel busy until the first call returned
     (within -142 to +31 us of its return; 0x10000 to 0x100000 bytes).
 
+- **PSP-3000 runs of `dma-timing-large` (2026-12-23 UTC)**: one PSP-3000, XMB context, system software 6.61
+  (operator-declared; PSPLink `pspver` reports 6.6.0), PSPLink v3.2.1, custom firmware ARK-5 5.2.0
+  (operator-declared), case 211 in `tests/fixtures/psp_oracle/probe_dmac_timing.c` at `9fa372c2f`
+  (`dma_timing_large.prx` sha256 `3b4bc5635417c6743ab7c4cafcfaf56950e8506a0829a495dfedc13b0f9ecadf`). Two launches, on
+  boots 352 and 353, each on a boot of its own after a Nakagawa Link restart and the `transport-write` preflight
+  (PSP-TRANSPORT-001 is not re-cited). Both envelopes are acceptance-eligible with 0 blockers: 24 records and the done
+  record, all PASS. The raw envelopes and host0 logs stay in the private run directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-23) |
+  | --- | --- | --- | --- |
+  | `PSP-DMAC-003` | `tl-*`, `clk-*`, `tp-*`, `dma-timing-large-done` | the slowest of the eight single calls; VRAM; `sceDmacTryMemcpy`; clock pairs other than 222/111 and 333/166 | MEASURED, twice |
+
+  Each cell copies between two probe-owned main-RAM blocks with `sceDmacMemcpy`; every byte of every destination was
+  checked. Microseconds per call, both launches:
+
+  | Bytes | 222/111 MHz: shortest of 16 calls | mean of 16 back-to-back calls | 333/166 MHz: shortest | mean |
+  | --- | --- | --- | --- | --- |
+  | `0x1000` | 56 | 59, 227 | 37 | 37, 37 |
+  | `0x10000` | 521 | 536, 811 | 339 | 354, 511 |
+  | `0x40000` | 2,241 | 2,741, 2,745 | 1,453 | 1,695, 1,675 |
+  | `0x100000` | 8,425 | 10,503, 10,669 | 5,495 | 6,280, 6,232 |
+  | `0x200000` | 16,505 | 20,687, 20,480 | 10,820 | 12,265, 12,431 |
+  | `0x300000` | 24,678 | 30,838, 31,065 | 17,274 | 18,275, 18,376 |
+  | `0x400000` | 37,726 | 40,738, 41,298 | 23,476 | 24,636, 24,529 |
+  | `0x800000` | 68,654 | 79,568, 80,121 | 43,154 | 47,226, 46,983 |
+
+  What they establish (#303):
+  - *The clocks set the time.* The shortest calls of `0x1000` to `0x100000` bytes at 333/166 MHz take 0.65 to 0.66 of
+    their time at 222/111 MHz: the ratio of the clocks. The runtime's table was measured at 222/111 MHz, and the
+    runtime now scales it by the bus clock.
+  - *No change of rate above 1 MiB.* The mean time per byte at 1 and at 8 MiB differs by 5 to 7 % in each launch and
+    clock pair, so the runtime keeps extending the table's last segment.
+  - *The distance between the spans does not matter.* 1 MiB copies with the destination `0x40`, `0x1000`, `0x2000`
+    or `0x8000` bytes past a multiple of `0x10000` (`tp-*`) average 10,263 to 10,593 us, as at a multiple.
+  - *The XMB takes part of the time.* Its own drawing runs during these calls, so from `0x40000`
+    bytes the means are 5 to 27 % above the shortest calls, and at 222/111 MHz they are above the game-context means
+    of `PSP-DMAC-002`. They are not a title's figures.
+
 - **PSP-3000 single-case runs of the `ge-raster` probe (2026-10-29)**: firmware 6.6.1, PSPLink 3.2.1,
   operator-declared model PSP-3000, case 123 in `tests/fixtures/psp_oracle/probe_ge_sample.c` (built as case 118 at the measured commits; renumbered because other probes took 118 and 120), each launch after the
   `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). The cited run is boot 71 on commit `990748ec`:
@@ -1317,8 +1464,8 @@ One console is one data point; see §11. Nothing here closes issue #70
   `tests/native/hle_thread_selftest.c` carries byte for byte; `test_ge_raster_cells_match_psp` runs every cell through
   the software GE and compares its window digest with the PSP's. The same test then switches three
   deliberately wrong raster rules into `src/rt/ge.c` (`ge_test_set_raster_mutant`) and requires each to
-  fail exactly its named cells. A bottom-right fill rule fails `e-tri1`, `e-tri3` and `e-tri5`. Snapping
-  vertices to sixteenths of a pixel with a +0.5 instead of a +0.375 bias fails `e-tri3`. A dither matrix
+  fail exactly its named cells. A bottom-right fill rule fails `e-tri1`, `e-tri3` and `e-tri5`. Rounding
+  corners to the nearest sixteenth of a pixel instead of down fails `e-tri3`. A dither matrix
   read at (x + 1, y + 1) fails the seven dithered cells (`dth-*`, `clr-ca-dth565`, `clr-ca-dth8888`).
   Depth rounding is not pinned: every depth a cell draws or clears is an integer, so rounding depth to
   nearest instead of truncating passes all 189 cells. What the cells establish, for these exact states only (issue #343):
@@ -1348,12 +1495,13 @@ One console is one data point; see §11. Nothing here closes issue #70
   The Vulkan backend runs the same cells: `src/rt/gpu_sdl3vk/ge_gpu_selftest.inc` carries the block and the
   PSP digest table byte for byte (`tools/test_psp_oracle.py` pins all three copies), and
   `gpu_coherence_selftest --case psp-raster` (also in its default pass) draws every cell through `ge.c` with the
-  GPU hooks on at render scale 1 and compares the window it reads back with the PSP's digest. On 2026-11-29 166
+  GPU hooks on at render scale 1 and compares the window it reads back with the PSP's digest. On 2026-12-23 169
   cells are drawn on the GPU and equal the PSP, the points cell among them since the GPU draws points (#3239),
   the two cells of the depth test with stencil since the GPU draws their depth-fail and stencil-fail ops as
-  stencil passes (#3282), and the seventeen logic-operation cells (`lo-*`) since `psp.frag` runs the logic
-  operations (#3285). 3 are drawn by the software fallback and equal the PSP after the readback, which proves
-  nothing about the Vulkan raster: partial pixel masks (`msk-8888`, `msk-565`, `clr-ca-msk`). 20 are drawn on the GPU and differ from the PSP by at most 2 per colour field, because
+  stencil passes (#3282), the seventeen logic-operation cells (`lo-*`) since `psp.frag` runs the logic
+  operations (#3285), and the partial pixel masks (`msk-8888`, `msk-565`, `clr-ca-msk`) since it merges their
+  kept bits (#3294). None is drawn by the software fallback.
+  20 are drawn on the GPU and differ from the PSP by at most 2 per colour field, because
   Vulkan most likely blends and combines texture and vertex colours in floating point where the PSP truncates integer
   products: `b-sa-isa`, `b-dc-sc`, `b-idc-isc`, `b-da-ida`, `b-sub-sa-fix`, `b-rsub-sa-isa`, `tf-mod-rgb`,
   `tf-mod-rgb-x2`, `tf-mod-rgba`, `tf-mod-rgba-x2`, `tf-mod-rgba-1`, `tf-dec-rgba`, `tf-dec-rgba-x2`,
@@ -1361,10 +1509,9 @@ One console is one data point; see §11. Nothing here closes issue #70
   `tfa-add-rgba`; each of their pixels must stay within 2 per field of the window `ge.c` draws alone, which
   equals the PSP's. Whether a rounding cell lands on the PSP's value depends on the driver: on an RTX 3080 all 20
   differ by 1 or 2, while lavapipe (hosted CI) draws `tf-mod-rgba-1` exactly, so the case accepts an equal
-  window for these cells and reports how many were exact. The case pins all three classes, so a cell that moves between them fails, and so does a
-  cell whose readback fails or that neither class drew. It found that a clear with a partial pixel mask was
-  drawn unmasked on the GPU (`clr-ca-msk`); such a clear now falls back to `ge.c`, as a masked draw already
-  did.
+  window for these cells and reports how many were exact. The case pins both classes, so a cell that moves between them fails, and so does a
+  cell that the software fallback drew or whose readback fails. It found that a clear with a partial pixel mask
+  was drawn unmasked on the GPU (`clr-ca-msk`), which was fixed before the shader took such masks.
 
 - **PSP-3000 single-case runs of the `ge-mip` and `ge-sync-ids` probes on commit `66940d76` (2026-10-31)**:
   system software 6.61, ARK-5.1.0 (owner); `pspver` 6.6.0. PSPLink 3.2.1, operator-declared model PSP-3000,
@@ -1472,7 +1619,13 @@ One console is one data point; see §11. Nothing here closes issue #70
   - *k = 1 is exact.* Each of the 272 pixels is round(255 z).
   - *k >= 2 is an approximation.* The pixel never decreases as z rises, is at most 0.5 above 255 z^k (computed
     on the host in double precision) and up to 16 (k 2) to 30 (k 128) below it, so the GE does not compute a
-    correctly rounded power.
+    correctly rounded power. The formula comes from a public PSP recording, pspautotests
+    `gpu/lighting/specular`: exp2(k log2 z), with log2 and exp2 each a straight line between powers of two,
+    and k cut to the top 4 bits of its mantissa. `ge_light_pow` in `src/rt/ge.c` computes it. It gives all 32
+    recorded values, in their steps of four. The cut is stated by the recording's source; its values do not tell
+    a cut k from an uncut one, and every k of `ge-light` fits in 4 bits, so no recorded value shows it. Against
+    these cells it is up to 16 (k 2) to 28 (k 128) below and, at k 3.5, up to 1.6 above, so a unit or two of
+    the PSP's rounding is still unexplained.
 
   `ge-clut-mip` (#2031): a four-level indexed texture whose level-L texel in column x holds index
   base + 4 L + (x & 3), drawn at a constant level, through a CLUT whose entry k names k and the load it came
@@ -1613,6 +1766,28 @@ One console is one data point; see §11. Nothing here closes issue #70
     word of `0x3c`, the attribute (0, then `0x4000`), index 0 then 1, block size `0x100`, 4 blocks, 3 free and 0
     waiting threads, and leaves the word after its 60 bytes untouched. Every free and delete returns 0, and the
     total and the largest free size end where they began.
+- **PSP-3000 single-case run of `rtc-zero` (2026-12-31 UTC)**: one PSP-3000, system software 6.61, custom firmware
+  ARK-5 5.3.1, PSPLink pspver 6.6.0, XMB context, boot 519, one launch on its own boot after the transport-write
+  preflight, from clean committed `d5791322d5` (#6326). Eight records and the done record, all PASS, acceptance-eligible. The
+  raw stream stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-31) |
+  | --- | --- | --- | --- |
+  | `PSP-RTC-ZERO-001` | the eight rows below and `rtc-zero-done` | any other date with a year, month or day of 0 | MEASURED |
+
+  Every field a row does not name is 0. `0xa5a5a5a5` is the probe's preset, left unwritten.
+
+  | Row | Call and date | Result | Words |
+  | --- | --- | --- | --- |
+  | `rtc-time-zero` | `sceRtcGetTime_t`, 0-0-0 | `0x800001fe` | `0x7fffffff` `0xa5a5a5a5` |
+  | `rtc-time-zero-year` | `sceRtcGetTime_t`, 0-1-1 | `0x800001fe` | `0x7fffffff` `0xa5a5a5a5` |
+  | `rtc-time-year-one` | `sceRtcGetTime_t`, 1-0-0 | `0x800001fe` | `0x7fffffff` `0xa5a5a5a5` |
+  | `rtc-time-zero-hms` | `sceRtcGetTime_t`, 0-0-0 12:34:56 | `0x800001fe` | `0x7fffffff` `0xa5a5a5a5` |
+  | `rtc-time64-zero` | `sceRtcGetTime64_t`, 0-0-0 | `0x00000000` | `0x2ec10a00` `0x0000009a` `0xa5a5a5a5` |
+  | `rtc-tick-zero` | `sceRtcGetTick`, 0-0-0 | `0x800001fe` | `0xa5a5a5a5` `0xa5a5a5a5` `0xa5a5a5a5` |
+  | `rtc-valid-zero` | `sceRtcCheckValid`, 0-0-0 | `0xffffffff` | none |
+  | `rtc-dos-zero` | `sceRtcGetDosTime`, 0-0-0 | `0xffffffff` | `0x00000000` `0xa5a5a5a5` |
+
 - **PSP-3000 single-case run of `partition-place` (2026-12-08)**: one PSP-3000, system software 6.61, through
   PSPLink, XMB context, one launch on boot 303. `partition-place` (case 200,
   `tests/fixtures/psp_oracle/probe_kernel_semantics.c`) at `d40719a76`: 20 records (19 rows and the done record),
@@ -1654,16 +1829,143 @@ One console is one data point; see §11. Nothing here closes issue #70
   `tests/native/hle_thread_selftest.c` (`test_psp_measured_partition_place_20261208`) replays them relative to its
   own partition's top and lowest free address.
 
-  Three rules the runtime follows are inferred, not measured, and this run is no evidence for them:
+  Two rules the runtime follows are inferred, not measured, and this run is no evidence for them:
   - LowAligned with an alignment under `0x100` places the block on 256 bytes, as every Low block. The PSP's
     lowest free address was 4 KiB aligned, so the `0x10` to `0x1000` rows cannot tell.
-  - With fragmented free memory, LowAligned takes the first free block in address order that holds the aligned
-    block, and HighAligned takes the highest free range that holds the aligned block, passing over one that
-    holds it only unaligned. The run had one free range. Where the block lies inside the range it takes is
-    the measured rule above.
   - A block with alignment `0x1000000` lies on 16 MiB. The PSP row records only that the call is accepted.
 
-  `test_partition_place_inferred_rules` in the same file asserts them, each message marked inferred.
+  `test_partition_place_inferred_rules` in the same file asserts them, each message marked inferred. Which free
+  range a block takes when free memory is fragmented was inferred too; `partition-frag` and
+  `partition-high-frag` (below) measured it.
+- **PSP-3000 runs of `partition-frag` and `partition-high-frag` (2026-12-22 UTC)**: one PSP-3000, system software
+  6.61, through PSPLink, XMB context (`pspver` reports 6.6.0 there), three launches of each case built from
+  `e51849dfe`, one launch per boot after the `transport-write` preflight, each boot a Nakagawa Link restart:
+  `partition-frag` (case 202) on boots 341, 343 and 345, `partition-high-frag` (case 203) on boots 342, 344 and 346. All six envelopes
+  are acceptance-eligible with 0 blockers, and every record is PASS. Both cases are in
+  `tests/fixtures/psp_oracle/probe_kernel_semantics.c`. #4050: which free range `sceKernelAllocPartitionMemory`
+  takes in the user partition (2) when two or more hold the block. The raw host0 logs stay in the private run
+  directory.
+
+  Earlier launches on 2026-12-09 (boots 311, 312 and 313) are captured only and not cited. No completion contract
+  was registered for either case then, so the runner classed boots 311 and 313 `UNQUALIFIED_CAPTURE`; that was their
+  only blocker. Boot 312 made no request. Boots 311 and 313 chose ranges by the same rules. Boot 311 had the same
+  ranges and gave the same addresses as boots 343 and 345 below. Boot 313's layout differs: T was `0x4b600` bytes and
+  the hole could not hold the request at `0x10000`, so that block lay in the rest of the largest range; on 2026-12-22
+  T was `0x41600` bytes and the hole holds it.
+
+  Three further sittings on 2026-12-22 stopped before any launch and gave no data: one could not prove its restart
+  (the PSPLINK module id had not changed), one timed out on a check on the PC, and one found no fresh Nakagawa Link
+  heartbeat.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-22) |
+  | --- | --- | --- | --- |
+  | `PSP-KERNEL-PARTITION-002` | `pf-free-start`, `pf-low-fit`, `pf-low-aligned-skip`, `pf-free-end`, `partition-frag-done` | `pf-high-fit` and `pf-high-aligned-skip`, which made no request in any run: the partition already held a second free range above the largest, so their layout did not form | MEASURED: 7 records, all PASS, three times |
+  | `PSP-KERNEL-PARTITION-003` | `pf3-free-start`, `pf3-layout`, `pf3-high-fit`, `pf3-high-aligned-skip`, `pf3-free-end`, `partition-high-frag-done` | none | MEASURED: 6 records, all PASS, three times |
+
+  The free layout can differ between boots, so the tables give the values per boot; the ranges chosen follow the same
+  rules every time.
+
+  `partition-frag`, `0x90000` bytes a request. In `pf-low-fit` the lower range is the larger. In
+  `pf-low-aligned-skip` the lower range holds the block only unaligned at `0x10000`:
+
+  | Boot | `pf-low-fit` free ranges | Low, LowAligned `0x100` | LowAligned `0x10000` | `pf-low-aligned-skip` free ranges | LowAligned `0x10000` | then Low |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 341 | `[0x0a0ef100, 0x0a1af100)`, `[0x0a1b0100, 0x0a250100)` | `0x0a0ef100` | `0x0a0f0000` | `[0x0a0f8000, 0x0a18f000)`, `[0x0a190000, 0x0a250000)` | `0x0a190000` | `0x0a0f8000` |
+  | 343 | `[0x0a0ef300, 0x0a1af300)`, `[0x0a1b0300, 0x0a250300)` | `0x0a0ef300` | `0x0a0f0000` | `[0x0a0f8000, 0x0a18f000)`, `[0x0a190000, 0x0a250000)` | `0x0a190000` | `0x0a0f8000` |
+  | 345 | `[0x0a0ef300, 0x0a1af300)`, `[0x0a1b0300, 0x0a250300)` | `0x0a0ef300` | `0x0a0f0000` | `[0x0a0f8000, 0x0a18f000)`, `[0x0a190000, 0x0a250000)` | `0x0a190000` | `0x0a0f8000` |
+
+  `partition-high-frag`, `pf3-high-fit`. The largest range is "main". T is the largest range above it. The only
+  other free memory above main is `0x40000` bytes, too little for the request. The hole is cut at main's top, is
+  `0x100` bytes smaller than T, and is the best fit:
+
+  | Boot | Main | T | Hole | Request | High, HighAligned `0x100` | HighAligned `0x10000` |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 342 | `[0x0a0eed00, 0x0b721300)` | `[0x0b723800, 0x0b764e00)` | `[0x0b6dfe00, 0x0b721300)` | `0x40b00` | `0x0b724300` | `0x0b6e0000` (hole) |
+  | 344 | `[0x0a0eee00, 0x0b721100)` | `[0x0b723800, 0x0b764e00)` | `[0x0b6dfc00, 0x0b721100)` | `0x40b00` | `0x0b724300` | `0x0b6e0000` (hole) |
+  | 346 | `[0x0a0eec00, 0x0b721200)` | `[0x0b723800, 0x0b764e00)` | `[0x0b6dfd00, 0x0b721200)` | `0x40b00` | `0x0b724300` | `0x0b6e0000` (hole) |
+
+  `pf3-high-aligned-skip`, with T and main free. The first alignment is the smallest at which T cannot hold the
+  request:
+
+  | Boot | Request | HighAligned, T cannot hold it | HighAligned, T can | High |
+  | --- | --- | --- | --- | --- |
+  | 342 | `0x40100` | `0x8000`: `0x0b6e0000` | `0x4000`: `0x0b724000` | `0x0b724d00` |
+  | 344 | `0x40100` | `0x8000`: `0x0b6e0000` | `0x4000`: `0x0b724000` | `0x0b724d00` |
+  | 346 | `0x40100` | `0x8000`: `0x0b6e0000` | `0x4000`: `0x0b724000` | `0x0b724d00` |
+
+  The free sizes were the same before and after every run.
+
+  The rules: Low and LowAligned take the first free range in address order that holds the block at the
+  alignment asked, High and HighAligned the highest; neither picks the best fit, and a range that holds the
+  block only unaligned is passed over. Inside the range taken, the block lies as `partition-place` measured.
+  The runtime already placed blocks this way; `test_psp_measured_partition_frag` in
+  `tests/native/hle_thread_selftest.c` replays the rows in the runtime's own partition, and the cells of
+  `test_partition_place_inferred_rules` that these rows cover now cite them.
+- **PSP-3000 single-case runs of `ge-exact-blend`, `ge-exact-texfunc` and `ge-exact-rest` (2026-12-26 UTC)**: one PSP-3000,
+  through PSPLink, game context, one launch each on boots 394, 396 and 398, commit `11784b9a4a3b` (cases 270, 271 and 1272,
+  `tests/fixtures/psp_oracle/probe_ge_sample.c`). 68, 69 and 1110 records with the done record, all PASS, all three
+  acceptance-eligible, and the console clean after each. #2808: the exact pixel arithmetic of the GE. The raw logs stay in the
+  private campaign directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-EXACT-001` | `s-*`, `d-*`, `eq-*`, `mix-*`, `ge-exact-blend-done` (boot 394) | the times of the lists; every factor pair together | MEASURED: 67 of 67 rules, no pixel differs |
+  | `PSP-GE-EXACT-002` | `tf-*`, `ta-*`, `dec-*`, `env-*`, `tx-*`, `vc-*`, `ge-exact-texfunc-done` (boot 396) | the times of the lists | MEASURED: 68 of 68 rules, no pixel differs |
+  | `PSP-GE-EXACT-006` | `conv-*`, `dith-*`, `dbl-*`, `t565-*`, `t5551-*`, `t4444-*`, `lin-*`, `quad-*`, `sweep*`, `edge*`, `fog-*`, `fogs-*`, `gour*`, `persp*`, `ge-exact-rest-done` (boot 398) | the times of the lists | MEASURED: 87 of 95 rules without a different pixel; the 8 `quad-*` rules differ (#6099); the raw cells as below |
+
+  *What was compared.* A compared cell is one 256x256 picture that holds every pair of two 8-bit inputs of a rule, 65,536 pixels.
+  The PSP itself compares each pixel with the rule that `src/rt/ge.c`, the software renderer, used at that commit, written again in
+  the probe, and records the number of different pixels and a digest. 230 rules were compared, 222 are equal in every pixel:
+
+  | Family | Rules | Exactly this |
+  | --- | --- | --- |
+  | Blend factors | 34 | 8888 target. Each of the 16 source and 16 destination factors with the other term times FIX 0, every source value or alpha against every destination value or alpha; a FIX of 0 to 255 on either side. The probe feeds DST_COLOR, SRC_ALPHA and DST_ALPHA the same value, so it does not tell a wrong input from the right one; PSP-GE-RASTER-001's `b-*` does |
+  | Blend equations | 33 | 8888 target. Equations 0 to 7 with both FIX 255, and add, subtract, reverse subtract with SRC_ALPHA and 1 - SRC_ALPHA, add with the doubled source alphas and with the destination alphas, each at alphas 1, 64, 127, 128 and 254 |
+  | Texture functions | 60 | 8888 texture and target. Functions 0 to 7, RGB and RGBA, colour doubling on and off, at one texel alpha and one vertex alpha; the alpha result of functions 0 to 4; decal at every texel alpha for four texel colours; blend with four more environment colours |
+  | 16-bit texels and vertex colours | 8 | Every 5650, 5551 and 4444 texel, nearest, on an 8888 target, and the alpha of the last two; 256 vertex colours of each of the three formats |
+  | 16-bit targets | 67 | Every 8-bit value stored as 5650, 5551, 4444 and 8888 without dither and under three dither matrices, one with every entry from -8 to 7; 45 blends over every 5650, 5551 or 4444 channel value (five equations, source, destination and doubled destination alphas, colours, FIX); six blends followed by a dither |
+  | Fog | 4 | Every colour at every fog value, for four fog colours, 8888 |
+  | Bilinear, one direction | 16 | 8888: every pair of texels at each of the 16 weights |
+  | Bilinear, both directions | 8 | All 256 weight pairs over random texels, two pictures each in 8888, 4444, 5551 and 5650. **Differ**: 42,556 to 42,958 of 65,536 pixels, each channel by at most 1, and the PSP is never the brighter one |
+
+  *Bilinear in both directions* (`quad-*`). A PSP cuts twice: `top = (a (16 - fx) + b fx) >> 4` for the upper pair of texels, `bottom` for
+  the lower pair alike, then `(top (16 - fy) + bottom fy) >> 4`. `ge.c` cut once, after the sum of all four. With the PSP's rule the eight
+  digests are the PSP's, so every pixel is explained: `664cca5f61f375c6`, `628390c4267ae92b` (8888), `b59c228d569836f7`, `14abe07fe83d34d2`
+  (4444), `4797ff069fc79864`, `1aacdc325101d2cd` (5551), `5e1158ca4bb0e3a1`, `c3a2ed0db8093ae3` (5650).
+
+  *Raw cells.* No rule was claimed for these; the pixels were compared afterwards.
+
+  | Cells | PSP result | `ge.c` at the commit |
+  | --- | --- | --- |
+  | `sweep-*`, `sweep-rep-*` | the bilinear weight is the fraction at the pixel's centre in 1/16, cut; a sprite equals a strip, and backwards is the mirror image | equal in all 12 cells |
+  | `edge-*`, `edge-rep-*` | nearest changes texel exactly on the edge: the centres 1/8192 of a texel on either side of it already differ | equal in all 12 |
+  | `fogs-*` | the fog value is cut, not rounded | equal in all 4 |
+  | `gour-span` | a smooth colour is the exact value at the pixel's centre, cut; where that value is a whole number or just above one the PSP can be 1 lower: 91 channel values in 83 pixels of the eight spans, none in the 256 pixels wide one | the exact value: those 91 are 1 higher |
+  | `gour-tri0`, `gour-tri1` | the 1,567 pixels whose centre lies inside; the exact value, cut, but 1 lower in 111 channel values, the same 111 in both pictures. All of them lie less than 0.042 above a whole number; 83 other values lie that close and are not lower. The order of the corners changes nothing | the same pixels; those 111 are 1 higher |
+  | `gourw` | with w from 1 to 4 along the span a colour runs evenly over the screen: no perspective | equal |
+  | `persp0` | the texel at the exact perspective place, all 4,096 pixels | equal |
+  | `persp1` (four different w) | the same, but one texel less in u at 501 pixels and in v at 526, 904 pixels in all | the exact place: 1 higher there |
+
+  *The steps behind `gour-*` and `persp1`,* worked out afterwards from the raw pixels alone. A colour starts at the triangle's leftmost
+  corner and takes one step per pixel across and down, each rounded down to 1/1024, and the sum is cut: that gives every pixel of
+  `gour-span` and `gour-tri*`. In perspective u/w, v/w and 1/w are held in 15 bits, counted from the top bit of the largest corner, with
+  steps 11 bits finer, and the corner with w 3 lies a sixteenth of a pixel nearer to the viewport's centre in x and y. That gives all of
+  `persp0` and `persp1` but for 12 of its 8,192 texel numbers, one texel off, for which no rule is known. Three corners, or eight in
+  `persp*`, don't show where the rule ends: the leftmost corner of `gour-tri*` is its upper one too, and w differs by at most 4 times.
+  `ge-exact-steps` goes on from there (`PSP-GE-EXACT-007`).
+
+  *What this does not say.*
+
+  - **The Vulkan renderer was not part of the comparison.** What ties it to `ge.c` or to a PSP is in `gpu-coherence-selftest` (render scale 1):
+    `blend-parity-shader` holds 582 combinations of the blend that runs in the shader (every 16-bit target, dithered blends, factors that
+    fixed-function blending lacks) equal to `ge.c`; `blend-parity-ff` holds the 386 fixed-function ones only within 2 per channel; `psp-raster` compares
+    PSP-GE-RASTER-001's cells with the PSP directly, 20 of them within 2. The texture functions of an ordinary draw run in floating point there and
+    are not held exact by any case; under the color test they are whole numbers and exact (`color-test`).
+  - No test in this tree draws these cells through `ge.c`. That it gives the digests was checked by running the probe's own lists on it at the
+    commit of the run. The probe's expected values keep the single cut for `quad-*`, so a run after #6099 reports the same 8 differences.
+  - One console, one launch each. Clear mode, alpha, colour, depth and stencil tests, logic operations, write masks and antialiasing were off.
+    Not covered: blending with both factors free at once, texture alphas other than the ones named in `tf-*`, CLUT, DXT and swizzled
+    textures, bilinear between mip levels, a secondary colour, lit colours, fog in a 16-bit target, fog across a primitive, and depth.
 - **PSP-3000 single-case run of `ge-transfer-mirror` (2026-12-09 UTC)**: one PSP-3000, system software 6.61,
   through PSPLink, game context (`pspver` `0x06060110`, "6.6.1", as that context prints it), one launch on boot 314.
   `ge-transfer-mirror` (case 201, `tests/fixtures/psp_oracle/probe_ge_sample.c`) at `beabf427d`: 14 records (13
@@ -1696,6 +1998,1407 @@ One console is one data point; see §11. Nothing here closes issue #70
   The 2026-12-08 attempts of earlier commits took an exception in the enqueue of their first transfer list:
   those lists wrote the texture registers `0xa0`, `0xa8`, `0xa1` and `0xa9` where the transfer registers
   `0xb2` to `0xb5` belong.
+- **PSP-3000 run of `hle-net-args` (2026-12-29 UTC)**: one PSP-3000, WLAN switch on, game context, one launch on boot
+  495, case 230 in `tests/fixtures/psp_oracle/probe_hle_measure.c` at `0b1f13fec51a`. Complete and acceptance-eligible:
+  25 records and the done record, all PASS. Nothing is sent, and every address is made up. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-29) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-NET-ARGS-001` | `netarg-switch-begin`, `netarg-load`, `netarg-ether-preinit`, `netarg-init`, `netarg-ether-0`, `netarg-ether-1`, `netarg-ether-2`, `netarg-ether-3`, `netarg-ether-4`, `netarg-ether-5`, `netarg-ether-6`, `netarg-ether-7`, `netarg-ether-8`, `netarg-ether-9`, `netarg-ntostr`, `netarg-before-init`, `netarg-initargs`, `netarg-ctl-init`, `netarg-handlers`, `netarg-delete`, `netarg-term-held`, `netarg-reinit`, `netarg-types`, `netarg-teardown`, `netarg-switch-end`, `hle-net-args-done` (boot 495) | the WLAN switch off; a second Init (pspautotests has `0x80410B07`); what a handler is told; the XMB context; another console | MEASURED: 25 records and the done record, all PASS |
+
+  What it establishes (#6094) for the ad hoc control library:
+
+  | Call | Answer |
+  | --- | --- |
+  | AddHandler, DelHandler, GetState before `sceNetAdhocctlInit`, and after Term | `0x80410B08`; Term itself 0 |
+  | `sceNetAdhocctlInit`: a stack of 0xBFF bytes | `0x80410B13` |
+  | the same: a priority of 0, 0x78 or 0x80; 0x0F and 0x70 are accepted | `0x80020193` |
+  | the same: a product type of 3 or -1; 0, 1 and 2 are accepted | `0x80410B04` |
+  | two of them wrong | the stack is checked first, then the type, then the priority |
+  | AddHandler | the ids 0, 1, 2, 3, then `0x80410B12`; a NULL handler `0x80410B04`; a freed id is given again, the lowest first |
+  | DelHandler of an id without a handler | `0x80410B06` |
+  | Term with handlers left | 0, and they are gone after the next Init |
+
+  The two text calls:
+
+  - `sceNetEtherNtostr`, after `sceNetInit`, returns 0x11, the length of the text.
+  - `sceNetEtherStrton`, before `sceNetInit` or after it, refuses nothing. For each of six bytes it takes two characters
+    and skips the third, whatever it is. A digit counts 0 to 9, a letter its place in the alphabet from A = 10 on in
+    either case, and any other character 9999999. The byte is the low byte of 16 x the first + the second, and the last
+    value is returned whole: 0xAB for an address that ends in `ab`, 0x0A21FE6F when the text ends early, 0x098967FA for
+    a `:` and an `a`.
+- **PSP-3000 run of `hle-font-calls` (2026-12-29 UTC)**: one PSP-3000, game context, one launch on boot 499, case 250 in
+  `tests/fixtures/psp_oracle/probe_hle_measure.c` at `0b1f13fec51a`. Complete and acceptance-eligible: 74 records and the
+  done record, all PASS. The library is the one a game carries, from the maintainer's own copy; the fonts are the console's.
+  The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-29) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-FONT-CALLS-001` | `font-*` (boot 499) | a glyph added in 4 bits a pixel; Korean letters of several parts; the shadow picture; a fault in the font file; another console | MEASURED: 74 records and the done record, all PASS |
+
+  What it establishes (#6094, #6231). Sizes are what the library asks the program's allocator for.
+
+  | Call | On the PSP |
+  | --- | --- |
+  | `sceFontNewLib` for `f` fonts | blocks of 0x4C, 0x4C n, 0x230 n and 0xBD0 bytes with n = min(f, 9); 0 fonts are accepted; the handle is the first block; a first allocation that fails gives 0 and `0x80460001` |
+  | `sceFontDoneLib` | 0; frees the 4th, 2nd, 3rd and 1st block |
+  | `sceFontOpen` | every open gives a handle of its own and takes one of the library's places, the same font again too. After as many opens as the library has fonts, 9 at most: `0x80460009`. Index 18 and -1: `0x80460003` |
+  | its memory | mode 1 one block for the whole file (0x10E00 bytes for index 1), mode 0 nine blocks, from memory one of 0x0C bytes. The same font again in the same mode takes none: the handles share it, and the last one's close frees it |
+  | `sceFontClose` of a closed font | 0, and frees nothing |
+  | `sceFontGetFontInfo` | writes 0x105 bytes; at 0x54 the number of character pointers (324 for `ltn0`), at 0x58 0; the texts are filled up with zeros. For a font from memory all style numbers are 0 and only the first byte of each text is written. It still answers for a closed font |
+  | `sceFontGetCharInfo` | writes 0x3C bytes; at 0x38 the shadow flags of the character's record: bits 48-49 << 5, bits 50-51 << 3, bits 52-54. Only 16 bits of the code count. The codes 0, 1 and 0x0A give zeros, 0x3042 and 0xFFFF the `_` |
+
+  `sceFontGetCharGlyphImage`, 8 bits a pixel:
+
+  - **The letter is added to what the buffer holds**, byte by byte, and stops at 255. Where the letter has no ink the
+    buffer stays as it was. A buffer filled with 0x5A and rows that run into each other give this to the last byte.
+  - The formats 0 and 2 draw; 1, 3 and 4 answer 0 and draw nothing.
+  - A row is cut at the buffer's width, not at its bytes per line: with fewer bytes per line rows run into each other,
+    and with 0 all of them are added on top of each other.
+  - Half a pixel in x changes the picture, half a pixel in y does not. A width or height of 0 and a place outside the
+    buffer draw nothing and answer 0.
+- **PSP-3000 run of `hle-utility-args` (2026-12-29 UTC)**: one PSP-3000, game context, one launch on boot 501, case 232
+  in `tests/fixtures/psp_oracle/probe_hle_measure.c` at `0b1f13fec51a`. Complete and acceptance-eligible: 13 records
+  and the done record, all PASS. A launch on boot 491 gave the same values; the link to the PC was lost after it, so it
+  does not count. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-29) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-UTILITY-ARGS-001` | `utilarg-none-savedata`, `utilarg-none-msg`, `utilarg-none-osk`, `utilarg-none-netconf`, `utilarg-none-gamedata`, `utilarg-none-sharing`, `utilarg-size-savedata`, `utilarg-size-msg`, `utilarg-size-osk`, `utilarg-size-netconf`, `utilarg-size-gamedata`, `utilarg-size-sharing`, `utilarg-opened`, `hle-utility-args-done` (boot 501) | what a dialog that has run answers afterwards; a size that a dialog accepts; the XMB context; another console | MEASURED: 13 records and the done record, all PASS |
+
+  What it establishes (#6094, #1386), for the savedata, message, keyboard, network, data install and game sharing
+  dialogs alike: with no dialog started, GetStatus, Update and ShutdownStart answer `0x80110005`. InitStart with a
+  parameter size of 0, 0x10, 0x804, 0x1000, 0x8000 or 0x10000 answers `0x80110004` and opens nothing; GetStatus and
+  ShutdownStart after it still answer `0x80110005`.
+- **PSP-3000 run of `hle-utility-busy` (2026-12-29 UTC)**: one PSP-3000, game context, one launch on boot 493, case 234
+  in `tests/fixtures/psp_oracle/probe_hle_measure.c` at `0b1f13fec51a`. Complete and acceptance-eligible: 25 records
+  and the done record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-29) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-UTILITY-BUSY-001` | `utilbusy-init-msg`, `utilbusy-init-osk`, `utilbusy-init-netconf`, `utilbusy-init-gamedata`, `utilbusy-init-sharing`, `utilbusy-init-savedata`, `utilbusy-running-msg`, `utilbusy-running-osk`, `utilbusy-running-netconf`, `utilbusy-running-gamedata`, `utilbusy-running-sharing`, `utilbusy-running-savedata`, `utilbusy-finished-msg`, `utilbusy-finished-osk`, `utilbusy-finished-netconf`, `utilbusy-finished-gamedata`, `utilbusy-finished-sharing`, `utilbusy-finished-savedata`, `utilbusy-after-msg`, `utilbusy-after-osk`, `utilbusy-after-netconf`, `utilbusy-after-gamedata`, `utilbusy-after-sharing`, `utilbusy-after-savedata`, `utilbusy-dialog`, `hle-utility-busy-done` (boot 493) | another dialog than savedata as the active one; an InitStart with a size that is accepted; Update and ShutdownStart of another dialog at status 1 and 2; the XMB context; another console | MEASURED: 25 records and the done record, all PASS |
+
+  What it establishes (#6094, #1386), with a savedata dialog (GETSIZE of a save that does not exist) as the active one:
+
+  | The savedata dialog's status | InitStart of any of the six, size 0x10 | The other five dialogs |
+  | --- | --- | --- |
+  | 1, 2 or 3 | `0x80110001`: the active dialog is checked before the size. Savedata's own InitStart was asked at 2 and 3 | GetStatus `0x80110005`; at status 3 Update and ShutdownStart too |
+  | ended (0) | `0x80110004`, the size | GetStatus, Update and ShutdownStart `0x80110005` |
+
+  No call changed the savedata dialog's status. Its own result was `0x80110327`, and it made no folder.
+- **PSP-3000 run of `sas-effect` (2026-12-29 UTC)**: one PSP-3000, game context, one launch on boot 497, case 302 in
+  `tests/fixtures/psp_oracle/probe.c` at `0b1f13fec51a`. Complete and acceptance-eligible: 505 records and the done
+  record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-29) |
+  | --- | --- | --- | --- |
+  | `PSP-SAS-013` | `sas-effect-*` (boot 497) | whether `__sceSasRevParam` ends an effect that sounds; a grain other than 256; a change of type while the effect volume moves; the XMB context; another console | MEASURED: 505 records and the done record, all PASS |
+
+  What it establishes (#3413, #6230). One set of rules, run over the calls of every cell, gives every sample of all 24
+  cells, 16,384 frames each. It gives every hash of the 84 effect cells of `sas-rev` and `sas-rev-set` too.
+
+  - **`__sceSasRevType`, `RevParam`, `RevEVOL`, `RevVON` and `__sceSasInit` only store.** The first `__sceSasCore` after
+    any of them makes one step of each effect volume and of the wet switch: `x += (target - x) * 31 >> 5`, with volumes
+    of 4096 and a wet switch of 32 for "on". Several calls before one grain make one step, and later grains none. With
+    the type -1 all of them reach their targets at once.
+  - **The effect volumes and the wet switch start at 0.**
+  - **A second `__sceSasInit` of the same core sets the targets back:** type -1, volumes 0, wet off, dry on. What plays
+    goes on until the next grain.
+  - **A step of the effect volume is a slope:** over the first 32 frames of its grain the k-th pair of frames, counted
+    from 0, gets `old + (new - old) * (k + 1) / 16` (`evol-later`). Whether the wet switch moves so too was not asked.
+  - **`__sceSasRevParam` with a shorter delay leaves nothing of the old echo** (`param-later`: type 6, delay 64 to 32, four
+    grains after the click). It doesn't tell whether the call ends the echo: with a shorter delay the new samples cover the
+    old ones before they are heard. A longer or an equal delay was not asked.
+  - **The sends of all voices are added without a cut to 16 bits**, and the effect takes `sum * wet / 128` of them. That
+    keeps its fraction until the effect's own reflection has been added to it; only their sum is rounded down (asked with
+    two voices, and with a send volume of 0x333).
+  - **After `__sceSasSetOutputmode(1)` and an init in stereo** `__sceSasCore` still writes left and right in turn, with
+    the reverb in them.
+  - An odd send volume (0x333) follows the rule of `PSP-SAS-010`. A voice whose sample stays at 0x7000 sounds with
+    28644 from its second sample on.
+- **PSP-3000 run of `sas-end` (2026-12-28 UTC)**: one PSP-3000, game context, one launch on boot 468, case 235
+  (`run_sas_end` in `tests/fixtures/psp_oracle/probe.c`) at `c935766ddc4f`. Complete and acceptance-eligible: 11
+  records and the done record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-SAS-011` | `sas-end-*` (boot 468) | other grains than 256 samples and other pitches; ATRAC3 and noise voices; what a call on voice 16 of a core of 16 does to the voice; the XMB context; another console | MEASURED: 11 records and the done record, all PASS |
+
+  What it establishes (#6094): when `__sceSasGetEndFlag` changes. A bit reads 1 for a voice that does not play and 0
+  for one that plays. Grain 256.
+
+  - **Only a grain changes the flags.** Key-on, key-off, a new sound and a pause leave the word as the last grain set
+    it. A voice that was just keyed on still reads as ended until the next `__sceSasCore`, also when it had ended
+    before. After `__sceSasInit` the word is `0xffffffff`, for a core of 16 voices and of 1 voice too, and a grain
+    leaves the bits above the core's voices at 1.
+  - **A key-on and a key-off with no grain between** both answer 0. The next grain then leaves the flag at 1 and the
+    height at 0: the voice never plays. A second key-off answers `0x80420016`, and so does a second key-on.
+  - **A key-off and a key-on with no grain between, on a voice that plays,** both answer 0. The height reads
+    `0x3ff00000` at once and the flag stays 0.
+  - **A pause right after the key-on, before a grain,** loses the sound. The flag is 1 after the paused grain and
+    still 1 after the resume and one more grain, and the height is 0 at the end. A key-off while it is paused answers
+    `0x80420016`.
+  - **A new PCM sound on a voice that plays** answers 0 and the flag stays 0 until the next grain, which sets it to 1.
+    The voice needs a new key-on.
+  - **`__sceSasCoreWithMix`** with a volume of `0x1001` answers `0x80420018` and does not count as a grain: the flag
+    of the voice keyed on before stays 1. With `0x1000` it answers 0 and the flag is 0.
+  - **A voice without a sound:** the first key-on answers 0 and the first key-off after it, with no grain between, 0.
+    A second key-off answers `0x80420016`. After a key-on and one grain the flag is still 1, a key-off answers
+    `0x80420016`, a key-on 0 and one more key-on `0x80420016`.
+  - **A core of 16 voices** takes a key-on and a key-off of voice 16, the first one past its voices: both answer 0.
+
+  The grain after which a sound that plays once reads as ended, and its last sample that is not 0, counted from 0:
+
+  | VAG blocks (samples) | Grain | Last sample | PCM samples | Grain | Last sample |
+  | --- | --- | --- | --- | --- | --- |
+  | 1 (28) | 1 | 59 | 128 | 1 | 158 |
+  | 7 (196) | 1 | 227 | 222 | 1 | 252 |
+  | 8 (224) | 2 | 255 | 223 | 1 | 253 |
+  | 9 (252) | 2 | 283 | 224 | 1 | 254 |
+  | 10 (280) | 2 | 311 | 255 | 2 | 285 |
+  | 17 (476) | 2 | 507 | 256 | 2 | 286 |
+  | 18 (504) | 3 | 535 | 479 | 2 | 509 |
+  | 19 (532) | 3 | 563 | 480 | 2 | 510 |
+
+  - The last sample is 31 after the length for a VAG and 30 after it for PCM. So the two kinds differ by one sample.
+  - A VAG and a PCM sound of 224 samples end differently: the VAG reads as ended after grain 2, though its last sample
+    is the last one of grain 1, the PCM sound after grain 1.
+  - *Interpretation:* the flag is set by the grain number `ceil((samples + k) / 256)`. These lengths allow k from 33
+    to 36 for a VAG and from 2 to 32 for PCM, and no value for both.
+- **PSP-3000 run of `hle-mpeg-csc16` (2026-12-29 UTC)**: one PSP-3000, game context, one launch on boot 503, case 305 in
+  `tests/fixtures/psp_oracle/probe_hle_measure.c` at `d26834493747`. Complete and acceptance-eligible: 49 records and
+  the done record, all PASS. The movie is the probe's own; most cells convert a pattern whose every place has a value of
+  its own. The raw log and the pictures stay private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-29) |
+  | --- | --- | --- | --- |
+  | `PSP-MPEG-CSC16-001` | `csc16-*`, `hle-mpeg-csc16-done` (boot 503) | a movie of another size than 480x272 converted whole; a mode 2 buffer; another console | MEASURED: 49 records and the done record, all PASS |
+
+  What it establishes (#302, #6217): where `sceMpegAvcCsc` puts the pixels of a 480x272 picture in the modes 0, 1 and 2
+  (5650, 5551 and 4444), checked for every pixel of the picture. S is the frame width.
+
+  | Range `{x, y, w, h}` | Pixel (px, py) of the range |
+  | --- | --- |
+  | h = 272, any w | plain rows: `py * S + px`. One starting at x 16, inside a column of 32 pixels, has a gap: its first 16 pixels are at 0, the rest of the row from pixel 32 on |
+  | h < 272 | the picture is cut into columns 32 pixels wide, and a column that starts d pixels right of the range is written from pixel 2 d of the row on |
+
+  - With h < 272 the columns are written one after the other, each over all its rows. A column that lies past the frame
+    width runs into the next rows, and where two meet the one further right in the picture stays.
+  - `{0, 16, 480, 256}` reads the picture from its first row: y selects no rows, as in 8888.
+  - The colours are those of the 8888 conversion, cut off and not rounded. The alpha bits are 0. Pixels that no column
+    covers keep what they held.
+  - A direct `sceMpegAvcDecode` into the three formats gives plain rows of 480 pixels.
+
+  `mr-x16` in `hle-mpeg-rest` shows the same for a range that starts inside a column and is lower than the picture.
+- **PSP-3000 run of `hle-mpeg-rest` (2026-12-28 UTC)**: one PSP-3000, game context, one launch on boot 486, case 301
+  in `tests/fixtures/psp_oracle/probe_hle_measure.c` at `84033a47936f`. Complete and acceptance-eligible: 85 records
+  and the done record, all PASS. The movie is the probe's own, the one of `hle-mpeg-ycbcr`. The raw log and the
+  pictures stay private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-MPEG-REST-001` | `mr-load`, `mr-init`, `mr-memory`, `mr-open`, `mr-pcm-size`, `mr-pcm-regist`, `mr-data-regist`, `mr-pcm-empty`, `mr-data-empty`, `mr-au-empty`, `mr-fill`, `mr-pcm-none`, `mr-data-none`, `mr-au-1`, `mr-au-2`, `mr-pcm-unregist`, `mr-data-unregist`, `mr-skip-on`, `mr-skip-1`, `mr-skip-2`, `mr-skip-3`, `mr-skip-off`, `mr-shown-1`, `mr-shown-2`, `mr-mode-2`, `mr-mode-2-au`, `mr-mode-neg`, `mr-mode-neg-au`, `mr-mode-0`, `mr-mode-0-au`, `mr-flush-one`, `mr-one-1`, `mr-one-fill`, `mr-one-2`, `mr-one-3`, `mr-flush-all`, `mr-all-1`, `mr-all-fill`, `mr-all-2`, `mr-all-3`, `mr-close`, `mr-open-2`, `mr-init-1`, `mr-decode-1`, `mr-decode-2`, `mr-decode-3`, `mr-init-2`, `mr-copy`, `mr-copied`, `mr-copy-swapped`, `mr-swapped`, `mr-copy-same`, `mr-format-5650`, `mr-5650-whole`, `mr-w16`, `mr-w32`, `mr-w48`, `mr-w96`, `mr-w128`, `mr-w256`, `mr-x16`, `mr-x32`, `mr-y16`, `mr-fw480`, `mr-fw1024`, `mr-format-5551`, `mr-5551-whole`, `mr-format-4444`, `mr-4444-whole`, `mr-stop`, `mr-direct-first`, `mr-decode-5650`, `mr-direct-5650`, `mr-direct-5650-to`, `mr-decode-5551`, `mr-direct-5551`, `mr-direct-5551-to`, `mr-decode-4444`, `mr-direct-4444`, `mr-direct-4444-to`, `mr-decoder-flush`, `mr-direct-stop`, `mr-close-2`, `mr-finish`, `mr-unload`, `hle-mpeg-rest-done` (boot 486) | a movie that has PCM or data streams; a mode 2 buffer in a copy; which pixel of the picture each written one is; widths between 256 and 480; another console | MEASURED: 85 records and the done record, all PASS |
+
+  What it establishes (#302):
+
+  - **PCM and data streams.** `sceMpegQueryPcmEsSize` answers 0 and gives 320 for both sizes. Streams of the types 2
+    (PCM) and 3 (data) can be registered and taken back on a movie that has none. `sceMpegGetPcmAu` and
+    `sceMpegGetUserdataAu` then answer `0x80618001`, with an empty ring and with a full one, and leave the access unit
+    and the attribute alone.
+  - **`sceMpegChangeGetAuMode`** answers 0 for the modes 1 and 0, and `0x806101FE` for 2 and -1. No mode changed what
+    `sceMpegGetAvcAu` gave: in mode 1 it handed out the pictures 2, 3 and 4 one after the other, each with attribute 1
+    and its own size, as before and after. So mode 1 skips no picture in this call.
+  - **`sceMpegFlushStream`** (one stream) and **`sceMpegFlushAllStream`** answer 0 and free the whole ring: 8 free
+    packets became 32, and 19 became 32. Neither changes the words 1 to 3 of the ring's structure. `sceMpegGetAvcAu`
+    answers `0x80618001` until the ring is filled again.
+  - **After a flush the video goes on at a picture with a time stamp.** Picture 9 was the last one before the flush.
+    The ring was filled from the next pack on, in the middle of a group of 15 pictures, and the next access unit was
+    picture 45, the first of a group, with the time 225135. The pictures 10 to 44 were not given. After a jump to the
+    start of a group it was that group's first picture, 30, with the time 180090. The later ones have the time -1.
+  - **`sceMpegAvcCopyYCbCr(mpeg, to, from)`**: the first buffer is written, the second read. The copy has the
+    picture's bytes from 128 on, and the size in the words 0 and 1 (17 and 30 macroblocks), and `sceMpegAvcCsc` shows
+    the same picture from it (the checksum of `yc-csc-full`). With a source that `sceMpegAvcInitYCbCr` has just set
+    up, whose two words are 0, it answers 0, sets the words of the target to 0 and copies no picture byte. A copy of a
+    buffer onto itself answers 0 and changes nothing. `sceMpegAvcCsc` of a buffer whose two words are 0 answers
+    `0x800001FE` and writes nothing.
+  - **`sceMpegAvcDecodeFlush`** answers 0 and drops the picture that the decoder still holds: the
+    `sceMpegAvcDecodeStop` after it reports 0 pictures, where a stop without the flush reports 1.
+  - **`sceMpegAvcDecode` into 5650, 5551 and 4444** answers 0 and writes 480 x 272 pixels of two bytes in plain rows
+    of 512.
+
+  Where `sceMpegAvcCsc` puts the pixels of a 16-bit picture. Every call below answered 0.
+
+  | Range `{x, y, w, h}` | Frame width | What is written in each row |
+  | --- | --- | --- |
+  | `{0, 0, 480, 272}` in 5650 | 512, 480, 1024 | 480 pixels in one piece |
+  | `{0, 0, 480, 272}` in 5551 and 4444 | 512 | 480 pixels in one piece |
+  | `{0, 0, 16, 64}`, `{0, 0, 32, 64}` | 512 | 16 and 32 pixels in one piece |
+  | `{0, 0, 48, 64}` | 512 | 32 pixels at 0, 16 at 64 |
+  | `{0, 0, 96, 64}` | 512 | 32 pixels at 0, 64 and 128 |
+  | `{0, 0, 128, 64}`, `{0, 0, 256, 64}` | 512 | 4 and 8 pieces of 32 pixels, 64 apart; the last pixel is at 223 and 479 |
+  | `{16, 0, 64, 64}` | 512 | 16 pixels at 0, 32 at 32, 16 at 96 |
+  | `{32, 0, 64, 64}`, `{0, 16, 64, 64}` | 512 | 32 pixels at 0 and 64 |
+
+  - The narrow ranges follow one rule: the range is cut where x is a multiple of 32, and a piece that starts d pixels
+    right of the range's origin is put at 2 d. The rows are the frame width apart. The whole pictures do not follow
+    it.
+  - A y of 16 gives the same words as a y of 0 at the three places read that lie in the range: as in 8888, y selects
+    no rows there.
+
+  The records name the places that were written and the words at four of them. The run of `hle-mpeg-csc16` compared
+  every pixel: a range as high as the picture lies in plain rows, a lower one in columns of 32 pixels.
+- **PSP-3000 run of `hle-mpeg-lifecycle` (2026-12-28 UTC)**: one PSP-3000, game context, one launch on boot 470, case 260
+  in `tests/fixtures/psp_oracle/probe_hle_measure.c` at `c935766ddc4f`. Complete and acceptance-eligible: 26 records
+  and the done record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-MPEG-LIFECYCLE-001` | `ml-*`, `hle-mpeg-lifecycle-done` (boot 470) | a handle used between a refused Finish and its Delete; unloading an initialised library; the other modes' sizes; the XMB context; another console | MEASURED: 26 records and the done record, all PASS |
+
+  What it establishes (#6094) for the game's movie library:
+
+  | Call | Library never initialised, or finished | Initialised |
+  | --- | --- | --- |
+  | `sceMpegInit` | 0 | `0x80618005`, also with a handle there |
+  | `sceMpegFinish` | `0x80618009` | 0; **with a handle that was not deleted `0x80618009`, and the library stays initialised** |
+  | `sceMpegCreate` | `0x80618009`, the handle's word stays as it was | 0 |
+  | `sceMpegRingbufferQueryMemSize(32)`, `sceMpegQueryMemSize(0)` | 0x10D00 and 0x10000 | the same |
+  | `sceMpegRingbufferConstruct`, `sceMpegRingbufferDestruct` | 0 | 0 |
+
+  Init and Finish can follow each other as often as the program likes.
+- **PSP-3000 run of `ge-time-vertex` (2026-12-28 UTC)**: one PSP-3000, game context, one launch on boot 464, case 275
+  in `tests/fixtures/psp_oracle/probe_ge_sample.c` at `c935766ddc4f`. Complete and acceptance-eligible: 80 records and
+  the done record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-TIME-001` | `setup`, `c-*`, `fan`, `i*`, `col*`, `uv*`, `nrm*`, `p*`, `w*`, `lights*`, `dir-*`, `spot*`, `morph*`, `bez-*`, `spl-*`, `clocks-back`, `ge-time-vertex-done` (boot 464) | clipped or large primitives; a mix of light kinds; other sizes of a patch; 333/166 MHz; the XMB context; another console | MEASURED: 80 records and the done record, all PASS |
+
+  What it establishes (#6092): the GE's time for transformed vertices and for patches, in GE clocks as in
+  `PSP-GE-TIMING-001`, at 222/111 MHz. A value is the difference between a list with four times the work and one with
+  the work once, each the median of five runs, divided by the units more. So it holds the PRIM and its three or four
+  command words, spread over 768 vertices. The triangles are about two pixels large. The 13 cells that
+  `PSP-GE-TIMING-001` has too (boot 46) come out 0.1 to 3.5 % higher here.
+
+  | A transformed vertex | GE clocks |
+  | --- | --- |
+  | position float, 16-bit, 8-bit | 6.21, 5.06, 9.46; a strip 6.30, a fan 6.21 |
+  | float position and one more: colour 8888, 5650, 5551, 4444 | 8.20, 8.19, 8.33, 8.20 |
+  | float position and uv float, 16-bit, 8-bit | 10.24, 8.31, 7.72 |
+  | float position and normal float, 16-bit, 8-bit | 12.51, 9.80, 8.25 |
+  | 16-bit position and colour 5650; uv 16-bit; normal 8-bit | 5.20; 5.86; 5.86 |
+  | 16-bit position, 16-bit uv, and colour 5650 or an 8-bit normal | 6.17, 7.24; 8-bit uv and an 8-bit normal 6.42 |
+  | 8-bit position and 8-bit uv | 5.05 |
+  | float position, uv, and colour 8888 or a normal | 12.06, 16.39 |
+  | 16-bit indices, float position | 38.9; every index below 255 39.0; three vertices over and over 38.6; a strip 38.4 |
+  | 8-bit and 32-bit indices, float position | 37.4 and 41.3; three vertices over and over with 8-bit ones 37.1 |
+  | 16-bit indices, 16-bit and 8-bit position | 36.4 and 35.0; with 8-bit indices 34.6 and 33.8 |
+  | 16-bit indices and a vertex of 16 bytes (`p16-all16-i16`) | 39.8 |
+  | weights, float position: 1, 2, 3, 4, 8 | 10.72, 17.58, 24.31, 31.30, 59.43 (8 weights: 16-bit) |
+  | the same weights as 16-bit or 8-bit numbers | equal within 0.2 % |
+  | 4 weights and an 8-bit normal; 8 weights, an 8-bit normal and uv | 43.30; 83.58 |
+  | lighting with 0, 1, 2, 3, 4 directional lights | 12.51, 12.24, 12.34, 12.82, 13.43 |
+  | directional with specular, 1 and 4 lights; type word 2, 4 lights | 12.37 and 16.61; 13.14 |
+  | point light, 1 and 4; spot light, 1 and 4; spot with specular, 4 | 22.22 and 55.32; 22.21 and 55.36; 87.53 |
+  | morphing between 2, 4 and 8 float positions | 12.56, 24.59, 49.39; 2 of 16 bits 7.85; 2 with normals 24.48 |
+
+  | A patch of 30 x 16 pixels | GE clocks |
+  | --- | --- |
+  | bezier, 4 x 4 control points, division 1, 2, 4, 8, 16 | 229, 253, 319, 869, 2869 |
+  | the same, division 4, with 16-bit positions; with uv and colour | 308; 482 |
+  | bezier, 7 x 7 control points, division 4 | 1256 |
+  | spline, 4 x 4 control points, division 4 and 8 | 332, 871 |
+  | spline, 7 x 7 control points, division 4 | 4875 |
+
+  - Colours of 16 and 32 bits cost the same with a float position. So do weights of 8, 16 and 32 bits.
+  - Using the same three vertices again and again is not cheaper than 768 different ones.
+  - Each further point light or spot light costs 11 clocks.
+  - A bezier of 7 x 7 points costs four times one of 4 x 4 and a bit less, 314 clocks for each of its 4 sections. The
+    spline of 7 x 7 has 16 sections, 305 clocks each.
+
+  *Interpretation, not measured as such.* A vertex without index, weight or point light costs the time to read it:
+  `max(5.05, 0.512 x bytes of one vertex)`, all morph targets counted. 25 formats of 5 to 96 bytes fit within 5.8 %;
+  the two of 10 bytes are 14 % above it, and a lone 8-bit position (3 bytes, 9.46) and the 16-bit morph (12 bytes,
+  7.85) do not follow it. Weights fit `3.6 + 6.95 n`, and 3 more a weight with a normal, within 0.4 clocks. A patch
+  section fits `80 + 9.65 x (division + 1)^2` within 5.1 % from division 4 on, and costs more than that at 1 and 2.
+
+  The case can't tell why the 8-bit position is dear, what patches of another size on the screen cost, or how vertex
+  time and the drawing of larger primitives overlap.
+- **PSP-3000 run of `ge-time-through` (2026-12-28 UTC)**: one PSP-3000, game context, one launch on boot 472, case 276
+  in `tests/fixtures/psp_oracle/probe_ge_sample.c` at `c935766ddc4f`. Complete and acceptance-eligible: 66 records and
+  the done record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-TIME-002` | `setup`, `c-*`, `line*`, `point*`, `spr*`, `strip*`, `thru*`, `tri*`, `clocks-back`, `ge-time-through-done` (boot 472) | textured pixels; triangles that are not right-angled; tiles that do not stand at multiples of their size; 5650 targets; 333/166 MHz; the XMB context; another console | MEASURED: 66 records and the done record, all PASS |
+
+  What it establishes (#6092): the GE's time in through mode on an 8888 target, in GE clocks at 222/111 MHz, taken as
+  in `ge-time-vertex`. The control, `c-tri-p16-c8888`, is 18.72 clocks a triangle against 18.38 in `PSP-GE-TIMING-001`
+  (boot 46). The 64 cells agree with `ge-time-all` (boot 448) to a median of 0.20 % and at worst 4.1 %.
+
+  | Small primitives, by the vertex | Bytes | GE clocks a vertex |
+  | --- | --- | --- |
+  | triangle: 16-bit position alone, with colour 5650, with colour 4444 | 6, 8, 8 | 5.07, 5.03, 5.14 |
+  | 16-bit position and uv: triangle, sprite | 10 | 5.95, 5.89 |
+  | 16-bit position and colour 8888: triangle, strip, fan, sprite, point | 12 | 6.24, 6.17, 6.19, 6.11, 6.20 |
+  | float position alone, triangle | 12 | 6.17 |
+  | 16-bit position, uv, colour 8888, triangle | 16 | 8.21 |
+  | float position and colour 8888, point | 16 | 8.19 |
+  | float position and uv: triangle, sprite | 20 | 9.90, 10.41 |
+  | float position, uv, colour 8888, triangle | 24 | 12.29 |
+
+  The strip and the fan are counted per triangle, which is one vertex more each. So a sprite of a few pixels costs its
+  two vertices, a triangle its three, and the kind of primitive makes no difference.
+
+  *Interpretation:* these follow the rule of `ge-time-vertex`, `max(5.05, 0.512 x bytes)`: 14 of the 16 rows within
+  3.3 %, the two of 10 bytes 15 and 16 % above it.
+
+  | Tile, width x height | Sprite, clocks a pixel | Two triangles, clocks a pixel | Triangles / sprite |
+  | --- | --- | --- | --- |
+  | 2 x 16 | 1.00 | 1.39 | 1.39 |
+  | 4 x 16 | 0.51 | 0.78 | 1.54 |
+  | 8 x 16, 8 x 128 | 0.38, 0.38 | 0.49, 0.55 | 1.29, 1.44 |
+  | 16 x 16 | 0.32 | 0.35 | 1.12 |
+  | 32 x 2, 32 x 16, 32 x 128 | 0.41, 0.29, 0.29 | 0.58, 0.33, 0.33 | 1.41, 1.17, 1.15 |
+  | 40 x 16 | 0.70 | 0.55 | 0.79 |
+  | 48 x 16 | 0.62 | 0.51 | 0.81 |
+  | 60 x 16 | 0.60 | 0.60 | 1.00 |
+  | 80 x 16 | 0.58 | 0.56 | 0.97 |
+  | 160 x 16 | 0.50 | 0.55 | 1.10 |
+  | 480 x 4, 480 x 16, 480 x 128 | 0.51, 0.50, 0.51 | 0.53, 0.53, 0.52 | 1.05, 1.04, 1.04 |
+
+  - A row of a sprite costs 9.1 clocks at 32 pixels and 27.9 at 40. The jump is in `ge-time-fill` too.
+  - A row of 2 pixels costs as much as one of 4: 2.0 clocks.
+
+  | Line, dx x dy | GE clocks |
+  | --- | --- |
+  | 1 x 0, 8 x 0, 32 x 0, 128 x 0, 400 x 0 | 13.2, 13.1, 21.3, 71.3, 211.0 |
+  | 0 x 8, 0 x 32, 0 x 128 | 16.7, 69.3, 264.1 |
+  | 8 x 8, 32 x 32, 128 x 128 | 17.9, 65.7, 254.8 |
+  | 128 x 32, 32 x 128 | 68.9, 260.3 |
+  | strip there and back, a segment: 8 x 0, 128 x 0, 32 x 32 | 9.2, 65.9, 59.6 |
+
+  - A steep line costs 1.86 to 2.10 clocks for each row it crosses (dy + 1). A flat one costs 0.53 to 0.55 a pixel
+    from 128 pixels on, and the 128 x 32 one 0.53 a pixel too. Below about 8 pixels a line costs its two vertices.
+
+  The case can't tell how the place of a tile matters: the tiles stand side by side, so a width of 40 also means
+  starts at 0, 40, 80 and so on. It does not show which part of a triangle's time is its edges.
+- **PSP-3000 run of `ge-time-texture` (2026-12-28 UTC), captured, not measured**: one PSP-3000, game context, one
+  launch on boot 474, case 277 in `tests/fixtures/psp_oracle/probe_ge_sample.c` at `c935766ddc4f`. The stream is
+  complete: 80 records and the done record, 59 PASS (the done record included), 1 TIMEOUT and 21 SKIP. The TIMEOUT is
+  `8888-512-x4`, and the 21 cells after it were never run, so the run is not acceptance-eligible. The raw log stays
+  private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-TIME-003` | the 56 PASS cells, `c-565-64` to `8888-512-x2` (boot 474) | `8888-512-x4` but for its small list; the 21 skipped cells: a swizzled texture at half, two or four texels a pixel, every texture in eDRAM, DXT1, DXT3 and DXT5; 333/166 MHz; the XMB context; another console | CAPTURED: 59 PASS, 1 TIMEOUT, 21 SKIP |
+
+  *Why it stopped.* The probe waits at most 1 s for a list. The small list of `8888-512-x4` took 0.26 s in all five
+  runs. The large one has four times the work, which is 1.04 s. So the limit was too short; nothing here shows a GE
+  that hangs. The probe reset the GE and skipped the rest.
+
+  What the 56 cells show (#6092): GE clocks per pixel at 222/111 MHz, taken as in `ge-time-vertex`, for eight sprites
+  of 60 x 256 pixels on an 8888 target, textures in main RAM, one texel a pixel and nearest filtering unless it says
+  otherwise. They agree with `ge-time-all` (boot 448) to a median of 0.30 %, at worst 6.8 %; 7 of the 56 differ by more
+  than 3 %.
+
+  | Texture | GE clocks a pixel |
+  | --- | --- |
+  | 8888: 8, 16, 32 square; 64 x 32; 32 x 64 | 0.60 to 0.61, the rate of an untextured sprite of this width |
+  | 8888: 64, 512 square | 6.01, 7.86 |
+  | 8888: 128 x 256, 256 x 128, 64 x 512, 512 x 64 | 6.59, 7.01, 6.31, 7.50 |
+  | 8888 swizzled: 32, 512 | 0.60, 2.18 |
+  | 5650: 16, 32, 64; 512 | 0.60 to 0.61; 4.00 |
+  | 5650: 128 x 64, 512 x 64, 64 x 512 | 1.31, 1.40, 3.39 |
+  | 5650 swizzled: 128, 256 | 1.43, 1.44 |
+  | 5551, 4444, CLUT16: 64; 512 | 0.61, 0.60, 0.60; 4.01, 4.01, 4.01 |
+  | 5551, 4444 swizzled, 512 | 1.44, 1.43 |
+  | CLUT32: 64, 512 | 6.00, 7.86 |
+  | CLUT8: 32, 128 x 64; 512 | 0.60, 0.60; 2.34 |
+  | CLUT8: 512 x 64, 64 x 512 | 0.95, 1.97 |
+  | CLUT8 swizzled: 64, 128, 256, 512 x 256 | 0.60, 0.85, 1.06, 1.03 |
+  | CLUT4: 128, 256, 512 x 256; swizzled 128, 256 | 0.60, 1.51, 1.54; 0.60, 0.85 |
+  | 8888, 512: linear for both, for magnifying only, for minifying only | 8.59, 8.59, 7.85 |
+  | linear for both: CLUT8 swizzled 256, 4444 swizzled 256, 5650 64, 8888 swizzled 64 | 1.11, 1.52, 0.61, 2.25 |
+  | 8888, 512, half a texel a pixel: nearest, linear | 2.52, 3.03 |
+  | 8888, 512, two texels a pixel | 29.8 |
+
+  - Every one of the 17 textures of at most 8 KiB is drawn at the untextured rate. Every one of the 29 larger ones,
+    from 16 KiB on, costs more. *Interpretation:* the texture cache holds 8 KiB of such a texture.
+  - 5551, 4444 and CLUT16 cost what 5650 costs within 0.4 %, and CLUT32 what 8888 costs within 0.1 %.
+  - At one texel a pixel the magnifying filter counts: linear there alone costs what linear for both costs.
+  - Skipping texels is dear: two texels a pixel cost 3.8 times one. From its small list alone, four cost about 236
+    clocks a pixel.
+
+  The six cells that `PSP-GE-TIMING-001` has too (boot 46) come out 1.01 to 1.27 times as high here, the 5650 one of
+  64 most. That case draws strips of 64 pixels that start at multiples of 64, this one strips of 60, and
+  `ge-time-fill` shows that the untextured rate differs in the same way. The two tables do not mix.
+- **PSP-3000 run of `ge-time-fill` (2026-12-28 UTC)**: one PSP-3000, game context, one launch on boot 476, case 278 in
+  `tests/fixtures/psp_oracle/probe_ge_sample.c` at `c935766ddc4f`. Complete and acceptance-eligible: 128 records and
+  the done record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-TIME-004` | `setup`, `w*`, `base-*`, `blend-*`, `atest-*`, `dither-*`, `ctest-*`, `mask-*`, `sten-*`, `z*`, `fog-*`, `logic-*`, `clr-*`, `aa-*`, `clocks-back`, `ge-time-fill-done` (boot 476) | textured pixels; triangles; sprites that do not stand at multiples of their width; states on 5551 and 4444; 333/166 MHz; the XMB context; another console | MEASURED: 128 records and the done record, all PASS |
+
+  What it establishes (#6092): the GE's time to fill sprites, in GE clocks at 222/111 MHz, taken as in
+  `ge-time-vertex`. The 126 cells agree with `ge-time-all` (boot 448) to a median of 0.17 % and at worst 1.8 %.
+
+  Clocks a row of a sprite 16 pixels high (the clocks a pixel times the width):
+
+  | Width | 8888 | 5650 | 8888, depth test and write | 5650, depth test and write |
+  | --- | --- | --- | --- | --- |
+  | 4 | 2.0 | 2.0 | 2.1 | 2.0 |
+  | 8 | 3.0 | 3.1 | 3.0 | 3.0 |
+  | 16 | 5.1 | 5.0 | 5.2 | 5.1 |
+  | 24 | 7.1 | 7.1 | | |
+  | 32 | 9.1 | 9.2 | 21.5 | 9.2 |
+  | 33 | 26.9 | 9.4 | | |
+  | 34 | 26.8 | 9.7 | | |
+  | 36 | 26.9 | 10.1 | | |
+  | 40 | 27.9 | 11.2 | | |
+  | 47 | 29.8 | 18.8 | | |
+  | 48 | 29.9 | 13.1 | 39.9 | 13.8 |
+  | 56 | 30.9 | 21.8 | | |
+  | 60 | 36.2 | 26.4 | | |
+  | 63 | 41.2 | 29.5 | | |
+  | 64 | 31.5 | 17.4 | 48.8 | 17.9 |
+  | 96 | 47.7 | 39.4 | | |
+
+  - Up to 32 pixels a row costs `1 + 0.253 w` in both formats. For 8888 it jumps at 33 pixels, from 9.1 to 26.9
+    clocks. For 5650 the same line also holds at 33 to 40, 48 and 64 pixels, and the widths 47, 56, 60, 63 and 96 lie
+    43 to 74 % above it.
+  - 5551 and 4444 cost what 5650 costs within 0.9 % (widths 4, 32, 40 and 60).
+  - *States,* sprites of 60 x 256 pixels: 24 of the 31 rows, the plain fill among them, cost the same, 0.601 to 0.604
+    clocks a pixel on 8888 and 0.444 to 0.446 on 5650. They are blending (three ways), alpha, colour and stencil tests
+    that pass or fail, dither, fog, logic operations, masks, antialiasing, and a clear of colour or alpha.
+  - The seven with depth cost the same as each other, whether the test passes, fails or writes, and so does a clear of
+    depth, alone or with colour: 0.890 to 0.892 on 8888, 1.48 times the plain fill, and 0.456 to 0.457 on 5650, 1.03
+    times.
+  - On 8888 the depth test costs next to nothing up to 16 pixels and more than doubles the row at 32. A clear of
+    colour costs what a plain sprite costs at every width, within 1.0 %.
+
+  The case can't tell a sprite's width from its place: the sprites stand side by side, so those of 60 pixels start at
+  0, 60, 120 and so on. No rule in the width alone explains 5650: 34 and 36 lie on the line, 56 and 96 off it.
+- **PSP-3000 run of `ge-time-misc` (2026-12-28 UTC), captured, not complete**: one PSP-3000, game context, one launch
+  on boot 466, case 279 in `tests/fixtures/psp_oracle/probe_ge_sample.c` at `c935766ddc4f`. 19 records, all PASS, then
+  nothing: the console stopped answering, and the last step written is `sw-tex-clut-8888`. The cause is open. The PC's
+  side of the USB link (usbhostfs_pc) can lose a message and leave the console waiting, so this does not show that the
+  GE or the list of that step hung. Not acceptance-eligible. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-TIME-005` | `setup`, `clut32-*`, `clut16-*`, `sw-none-*`, `sw-flush-*`, `sw-tex-*` without `sw-tex-clut-*` (boot 466) | what was not reached: a texture switch with a palette, TEXSYNC, a blend change, transformed triangles by size, every block transfer; another console | CAPTURED: 19 records, no done record |
+
+  What the 18 cells show (#6092), in GE clocks at 222/111 MHz, taken as in `ge-time-vertex`:
+
+  | One palette load, its command word included | 1 block | 2 | 4 | 8 | 16 | 32 |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 32-bit entries, 8 a block | 65 | 61 | 72 | 89 | 136 | 201 |
+  | 16-bit entries, 16 a block | 65 | 61 | 72 | 89 | 136 | 201 |
+
+  - A palette load costs by its blocks of 32 bytes, not by its entries: the two formats agree within 0.4 %.
+    `55 + 4.7 x blocks` fits within 8 %.
+
+  | One sprite of 16 x 16 pixels, texture of 64 x 64 | 8888 | CLUT8 |
+  | --- | --- | --- |
+  | nothing before it | 281 | 79 |
+  | a TEXFLUSH before it | 1696 | 473 |
+  | another texture address and a TEXFLUSH before it | 1710 | 474 |
+
+  - A TEXFLUSH before each sprite adds 1414 clocks with 8888 and 394 with CLUT8. Another texture address on top of it
+    adds next to nothing. *Interpretation:* what costs is reading the texels again, not the command.
+- **PSP-3000 runs of `cpu-loops` (2026-12-28 UTC)**: one PSP-3000, two launches, on boot 460 in the XMB context and on
+  boot 484 in the game context, case 248 in `tests/fixtures/psp_oracle/probe_hle_issues.c` at `ac6f49392598`. Both are
+  complete and acceptance-eligible: 300 records and the done record, all PASS. The raw logs stay private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-CPU-COSTS-003` | `clock-*`, `cost-222-*`, `cost-333-*` (boots 460 and 484) | a model of guest time; another console | MEASURED: 300 records and the done record each time, all PASS |
+
+  What it establishes (#6092): what one unit of a loop costs in processor cycles, with the whole loop inside one
+  reading of the clock and the loop's own 5.03 cycles taken out. "Pitch" is the cost of one of many in a row, "result"
+  the wait of an instruction that needs the one before. These costs are the same in both contexts and at both clocks:
+
+  | Group | Cycles |
+  | --- | --- |
+  | `nop addu sll rotr clz ext ins seb bitrev movz min` | 1, and no wait for the result |
+  | `mult`, then `mflo` | 1, the result 3 cycles later; `madd` 4; `div` of 7 by 3 with its `mflo` 19, `divu` of `0xffffffff` by 1 35, with other instructions running meanwhile |
+  | jumps, each with a `nop` in its slot | `j` 3, `jal` with its `jr` 6, a branch taken 4 and not taken 2, whether it alternates or not; a "likely" branch the same |
+  | a load that hits | 1; a use in the next instruction waits 2, one later 1; a branch on it waits 2; `lwl` with `lwr` 2 |
+  | a store to a cached line | 3 in a row; a store and a load 4 |
+  | FPU | `add.s mul.s mov.s cvt.w.s mtc1 lwc1` 5 when the next one writes the same register, `div.s` 31, `sqrt.s` 30, `c.lt.s` 1 and with its branch 4, `mfc1` 1 with its use 2 later, `swc1` 3 |
+  | VFPU, pitch and result | `vadd vmul vscl` 1 and 5, `vdot` 1 and 7, `vhdp vfad` with a result after 7, `vcrsp.t vtfm3.t` 3 and 9, `vqmul.q vtfm4.q` 4 and 10, `vmmul.t` 9, `vmmul.q` 16, `vdiv.s` 14 and 17, `vdiv.q` 56, `vsqrt.s vrcp.s vrsq.s vsin.s` 1 and 7, `vrcp.q` 4, `vrot.q` 2, `vmidt.q` 4, a prefix 1, `lv.q lv.s` 1 with a use 5 later, `sv.q sv.s` 7, `mtv` 1, `mfv` 6 |
+
+  **Memory costs a game more than a program in the menu.** Cycles for one access, or for one line of 64 bytes:
+
+  | Access | Game, 222 MHz | Game, 333 MHz | Menu, 222 MHz |
+  | --- | --- | --- | --- |
+  | a load that misses | 62.4 | 59.8 | 22.1 |
+  | a store that misses, the old line written back | 117.9 | 112.6 | 30.2 |
+  | a load and a store that miss | 118.7 | 113.6 | 30.2 |
+  | a line of code that misses | 62.7 | 59.8 | 22.2 |
+  | a load from eDRAM that misses | 45.8 | 44.5 | 44.0 |
+  | an uncached load from RAM; a store takes 6 | 41.1 | 39.6 | 38.6 |
+  | eight stores to a line and a load | 94.3 | 89.7 | 88.2 |
+  | `sceKernelGetThreadId`; `sceKernelGetSystemTimeLow` | 178; 180 to 188 | | 160; 166 to 173 |
+  | `sceKernelDcacheWritebackRange` of 64 bytes; `sceKernelDcacheWritebackAll` | 165; 3,512 | | 229; 61,240 |
+
+  So the misses that `PSP-CPU-COSTS-001` read in the game context (load 77 to 95, store 92 to 101) are not far off, and
+  the menu's numbers are not a game's. Why the two contexts differ is not known.
+- **PSP-3000 run of `io-times` (2026-12-28 UTC)**: one PSP-3000 with a 128 GB card (clusters of 64 KiB) in its Memory
+  Stick slot, XMB context, one launch on boot 487, case 299 in `tests/fixtures/psp_oracle/probe_hle_issues.c` at
+  `6fca0a82e3f2`. Complete and acceptance-eligible: 43 records and the done record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-IO-TIMES-001` | `card`, `write-open`, `write-4096`, `write-16384`, `write-65536`, `write-close`, `read-512`, `read-2048`, `read-4096`, `read-16384`, `read-32768`, `read-65536`, `read-131072`, `read-262144`, `random-512`, `random-4096`, `random-32768`, `random-65536`, `same-512`, `same-4096`, `odd-place-2048`, `odd-place-65536`, `odd-buffer-2048`, `odd-buffer-65536`, `flash-512`, `flash-4096`, `flash-65536`, `flash-random-4096`, `call-open`, `call-lseek`, `call-close`, `call-getstat`, `call-open-missing`, `async-call-65536`, `async-done-65536`, `share`, `wait-state`, `two-readers`, `clock-333`, `read-333-4096`, `read-333-65536`, `clock-restored`, `remove` (boot 487) | a disc in the drive; another card; the game context; another console | MEASURED: 43 records and the done record, all PASS |
+
+  What it establishes (#6092): microseconds at 222/111 MHz, the middle one of 24 calls (16 of 128 KiB, 8 of 256 KiB).
+
+  | Bytes a call | Card, one read after the other | Card, each read elsewhere | Card, write | Flash, one read after the other |
+  | --- | --- | --- | --- | --- |
+  | 512 | 42 | 1,763 | | 215 |
+  | 2,048 | 58 | | | |
+  | 4,096 | 83 | 1,803 | 422 | 1,194; elsewhere 1,192 |
+  | 16,384 | 1,329 | | 1,214 | |
+  | 32,768 | 2,125 | 2,737 | | |
+  | 65,536 | 4,161 | 4,842 | 4,673 | 17,961 |
+  | 131,072 | 8,303 | | | |
+  | 262,144 | 15,987 | | | |
+
+  - Reads below 16 KiB come out of memory most of the time. One of the 24, mostly the first after the open, takes 6.8 to
+    7.5 ms, and all 24 of 512, 2,048 and 4,096 bytes take 7.8, 9.6 and 15.2 ms together. The same 512 or 4,096 bytes
+    again: 40 and 60.
+  - An odd place in the file or an odd address costs more: 2,048 bytes 177 and 136, 65,536 bytes 10,359 and 10,405.
+  - `sceIoOpen` 268, of a missing file 604; `sceIoLseek` 22; `sceIoClose` 78; `sceIoGetstat` 220. The new file's open
+    took 7,536, its close after 2 MiB 13,432, its removal 10,666.
+  - `sceIoReadAsync` of 64 KiB returns after 19, and its data is there after 4,203.
+  - **A read leaves the CPU to the others.** During one of 256 KiB (23.7 ms) a weaker thread got 85 % of the work done
+    that it does while the reader sleeps. The reading thread waits all the while: status 4, wait type 4, with an id.
+  - **Two reads run one after the other.** Of two threads that read 256 KiB each, begun together, the first was done
+    after 21.7 ms and the second after 38.3.
+  - At 333/166 MHz 4,096 bytes take 55 and 65,536 take 4,040: the card sets the time, not the processor.
+- **PSP-3000 run of `audio-calls` (2026-12-28 UTC), captured, not measured**: one PSP-3000, XMB context, one launch on
+  boot 488, case 300 in `tests/fixtures/psp_oracle/probe.c` at `80f7b417b1b3`. Complete, 17 records PASS and one SKIP:
+  the menu holds the channels 4 to 7 itself, so `auc-oneshot` could not reserve channel 6. The skipped row makes the
+  run not acceptance-eligible, and what a free channel answers needs a run in the game context. The raw log stays
+  private.
+
+  What the channels 0 to 3 and the second output answered (#2807):
+
+  | Call | On the PSP |
+  | --- | --- |
+  | the four regular outputs | check the volume first (`0x8026000B`), then the channel (8 and -1: `0x80260003`), then whether it plays (`0x80260002`). 0x10000 is refused, 0xFFFF is not |
+  | a negative volume | taken by `sceAudioOutput`, `OutputBlocking` and `OutputPanned`, refused by `OutputPannedBlocking` |
+  | an output without a buffer | answers the sample count and queues nothing. While the channel plays the two blocking calls wait for the end (4,096 samples: 91.5 ms) and the other two answer `0x80260002` |
+  | the two outputs that don't wait | take the next sound only when the rest is 0 |
+  | `sceAudioChReserve` | checks the channel (`0x80260003`, one that is taken too), then the samples (64 to 0xFFC0 in steps of 64, else `0x80260006`), then the format (0 and 0x10, else `0x80260007`). -1 gives the highest free number, `0x80260005` when none is free |
+  | `sceAudioChRelease` | 0 while the channel plays: the rest runs on, and a new reservation finds it. A second release: `0x80260008` |
+  | a channel another thread waits on in `sceAudioOutputBlocking` | the rest counts both sounds. Every output, `sceAudioChangeChannelConfig`, `sceAudioSetChannelDataLen` and the release answer `0x80260002`, a reservation `0x80260003`, `sceAudioChangeChannelVolume` 0. After the waiting thread was terminated the rest stays at its 4,096 samples: a new output is taken, the release still answers `0x80260002` |
+  | `sceAudioOneshotOutput` | checks the volume (a negative one is refused), the channel, the samples (0 is refused, 63 and 100 are taken), the format. A second one on the channel replaces the sound. `sceAudioOutput` on that channel answers `0x80260001`, its release `0x80260008`; a reservation is given |
+  | `sceAudioOutput2Reserve` | 17 to 4,111 samples, else `0x80000104`; a second one `0x80268002` |
+  | the other Output2 calls without a reservation | `0x80260008`; `ChangeLength` checks its range first (17 to 4,111, else `0x80260006`), the output its volume (up to 0xFFFFF, else `0x8026000B`) |
+  | the second output while a thread waits in it | the output `0x80260002`, the release `0x80268002`, `ChangeLength` 0 |
+  | `sceAudioSRCChReserve` | 4 channels `0x80000003`, any other number than 2 `0x80000104`; the samples as Output2; the rates 44101 and 64000 `0x8026000A`, 0 and 8000 are taken |
+  | the two families on one output | `sceAudioSRCChRelease` ends an Output2 reservation, and the Output2 calls work on an SRC one |
+
+- **PSP-3000 run of `ge-exact-prims` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 452, case 290 in
+  `tests/fixtures/psp_oracle/probe_ge_sample.c` at `06475bfa4f91`. Complete and acceptance-eligible: 991 records with
+  the done record, all PASS. Each picture was drawn until two draws with no menu frame between them were the same. The
+  raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-EXACT-008` | `nx-*`, `mir-*`, `fwd-*`, `swp-*`, `tmir-*`, `tfwd-*`, `xmir-*`, `xfwd-*`, `xtmir-*`, `turn-*`, `ln-*`, `cl-*`, `vram-restore`, `ge-exact-prims-done` (boot 452) | the times of the lists; the game context; another console | MEASURED: 991 records, all PASS |
+
+  *A strip that goes on after a state change* (`nx-*`, #5776): a PRIM with a type, 27 kinds of change, then a PRIM of
+  type 7.
+
+  | Change between the two | What the second half looks like |
+  | --- | --- |
+  | a light's colour or direction, a light or lighting on or off, the material colours, the colour source | the earlier vertices keep the colour they were lit with, the new ones are lit anew |
+  | the fog distances | each vertex keeps the fog value it was given |
+  | the fog colour | the new colour from the first new triangle on |
+  | texture scale, offset, map mode and texture matrix | the earlier vertices keep their coordinates |
+  | texture size and texture address | the new ones from the first new triangle on; a coordinate is a fraction of the size of the moment |
+  | fog on or off, flat or smooth shading | no effect: the strip goes on as it began |
+  | texture on or off | no effect. After "off" the new vertices have the texture coordinate of the last one before it |
+
+  *A pixel whose centre lies exactly on the border of two texels* (#6088). The probe drew 20 on 30, 4 on 6, 8 on 12,
+  16 on 12, 12 on 14 and 8 on 4 texels on pixels in through mode. It also drew 20 on 30 and 16 on 12 in transform
+  mode with w = 1. It tried eight places on the screen and eight in the texture. The corners were on whole pixels
+  and texels, with nearest filtering and no mip levels.
+  - A sprite shows the first texel from the left or top, the lower one going forward and the higher one when
+    mirrored. Only 8 on 4 shows the higher one both ways. Reversing the corners changes nothing. Swapping only
+    the x corners makes u run down the screen and v across.
+  - One fit for a sprite is `u(p) = u_left + (u_right - u_left) * c * (p + 1/2)` for pixel `p` from the left,
+    with `c` equal to 1/width cut to 20 bits. For 8 on 4 the step is exact.
+  - Each triangle in a strip steps from the left end of its horizontal edge with the step cut towards zero.
+    Both read u like a sprite. The lower triangle reads v from the bottom left. In the mirrored 20 on 30 column
+    it shows the lower texel on rows 16, 19, 22, 25 and 28, counting from zero.
+
+  *Which pixels a line gets* (`ln-*`, #6057), 80 lines and strips at 45 degrees and close to it, in through and in
+  transform mode:
+  - a segment draws a pixel when it leaves the diamond around the pixel's centre before its end. A point on the
+    diamond's edge counts as if the line lay a hair further toward + along its minor axis: +y when it is longer in x,
+    +x when it is longer in y or as long in both. That gives all 160 pictures and the 21 lines of earlier runs.
+  - From (100.5, 100) to (140.5, 140) it draws (101, 100) to (140, 139), both ways round. In a strip no pixel is
+    missing and none is drawn twice.
+  - Not drawn: a strip that joins a segment at 45 degrees to a flatter or steeper one.
+
+  *Clear mode* (`cl-*`, #3249): a line, a point, a sprite and a triangle in 20 states all do the same.
+  - No depth, stencil, alpha or colour test runs, and no stencil operation, blending, texture or logic operation.
+  - Colour is written with bit 0x100 of CLEAR, the vertex's own alpha with 0x200, depth with 0x400, each alone. Depth
+    is written even while depth writes are off (`0xE7`). The pixel mask holds.
+  - Smooth shading works: a line and a triangle run from corner to corner; a sprite has its second corner's colour.
+- **PSP-3000 run of `hle-async-pools` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 453, case 291
+  in `tests/fixtures/psp_oracle/probe_hle_measure.c` at `5b7d53ad7214`. Complete and acceptance-eligible: 25 records
+  and the done record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-ASYNC-POOLS-001` | `as-idle`, `as-wait`, `as-poll`, `as-stat1`, `as-stat0`, `as-waitcb`, `as-held`, `as-running`, `as-open`, `as-missing`, `as-close`, `fpl-stride`, `fpl-option`, `fpl-align`, `fpl-order`, `fpl-free`, `fpl-create`, `vpl-create`, `vpl-odd`, `vpl-place`, `vpl-holes`, `vpl-fit`, `vpl-size`, `vpl-free`, `pool-alarm`, `hle-async-pools-done` (boot 453) | background writes, ioctl and 64-bit seeks; another device than `flash0:`; option sizes 5 and 6; the game context; another console | MEASURED: 25 records and the done record, all PASS |
+
+  *Background reads* (`as-*`, #5868), on a font of the console opened for reading:
+
+  | Asked | Answer |
+  | --- | --- |
+  | wait, poll, GetAsyncStat with 0 or 1, or WaitCB after the result was collected, or with nothing ever asked for | `0x8002032a`, the result untouched |
+  | Read, Lseek32, ReadAsync, Lseek32Async, CloseAsync or Close while a request runs, or after it ended but before its result was collected | `0x80020329`; a poll then still gives the result |
+  | OpenAsync of a file that does not exist | a descriptor; its poll returns 0 with the result `0xffffffff80010002`, and then the descriptor is gone |
+  | any call after CloseAsync was collected | `0x80020323` |
+
+  *Memory pools* (`fpl-*`, `vpl-*`, #2397):
+
+  | What | On the PSP |
+  | --- | --- |
+  | a fixed pool of 0 blocks, a variable pool of 0 bytes | `0x800201b7` |
+  | the distance of a fixed pool's blocks | their size rounded up to 4 |
+  | the alignment in a fixed pool's option | counts when the option's size is 7 or more, not when it is 0 or 4; an option in the kernel's half: `0x800200d3` |
+  | which freed block of a fixed pool comes next | the one freed first |
+  | the size of a variable pool | rounded up to 8, less 0x20: 0x3f9 to 0x400 give 0x3e0. Of 8 to 0x30 bytes it is made too, with a size of `0xffffffe8` |
+  | the places in a variable pool of 0x400 | the highest block of 1 byte at +0x3f0, the next at +0x3e0, the lowest at +0x20; 62 blocks of 8 bytes fill it |
+  | which hole a variable pool takes | the search starts at the hole freed last, or where the last allocation left off, goes up and round, and takes the top of the first that fits |
+  | too much from a variable pool | 0 bytes or more than its size: `0x800201b7`; what fits its size but never the pool: `0x80020190` from Try, else a wait |
+  | FreeFpl or FreeVpl of a wrong, a freed or a NULL block | `0x800201b6` |
+  | in an alarm's handler | Allocate and Free of both kinds: `0x80020064`; both Try calls work |
+
+- **PSP-3000 run of `hle-module-self-live` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 454, case
+  292 in `tests/fixtures/psp_oracle/probe_kernel_semantics.c` at `94a60f5f683f`. Complete and acceptance-eligible: 8
+  records and the done record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-MODULE-SELF-001` | `ml-status-beside`, `ml-self-0x12`, `ml-self-minus-17`, `ml-self-args`, `ml-self-refused`, `ml-self-result-0x44`, `ml-self-beside`, `ml-self-argp-past-ram`, `hle-module-self-live-done` (boot 454) | a second thread that is ready or running at that moment; the main program making the call; the game context; another console | MEASURED: 8 records and the done record, all PASS |
+
+  What it establishes (#5656, #2397), for a module whose own thread ends it:
+  - `sceKernelStopUnloadSelfModuleWithStatus` and `sceKernelSelfStopUnloadModule` run `module_stop` once, end the
+    thread that called with the status given, and the module and its memory go. **A second thread of the module,
+    asleep, lives on:** it still waits, and it can be terminated afterwards. A status of -17 ends the thread with
+    `0x800200d2`.
+  - `module_stop` gets the argument's length and a pointer to a copy of it. For 4 bytes at `0x0c000000`, behind the end
+    of memory, there is no error: it gets 4 and a copy that reads 0.
+  - When `module_stop` returns 1 the call returns `0x80020136`, for `0x44` it returns `0x80020138`; the module stays,
+    and a later stop and unload work.
+- **PSP-3000 runs of `hle-rtc-callback` (2026-12-28 UTC)**: one PSP-3000, two launches, on boot 456 in the XMB context
+  and on boot 478 in the game context, case 247 in `tests/fixtures/psp_oracle/probe_kernel_semantics.c` at
+  `63ee5522b914`. Both are complete and acceptance-eligible: 11 records and the done record, all PASS. The raw logs stay
+  private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-RTC-CALLBACK-001` | `rc-stubs`, `rc-alarm-state`, `rc-unregister-unknown`, `rc-register`, `rc-slot-form`, `rc-four`, `rc-pending`, `rc-pending-twice`, `rc-wrong-object`, `rc-other-thread`, `rc-deleted`, `hle-rtc-callback-done` (boots 456 and 478) | a real alarm; another console | MEASURED: 11 records and the done record each time, all PASS |
+
+  What it establishes (#5334). The console has one place for a callback, and both calls take the callback as their first
+  argument.
+
+  | Call | In a game | In the menu, whose own callback has the place |
+  | --- | --- | --- |
+  | `sceRtcRegisterCallback` of a good callback, the thread's own or another thread's | 0; `0x80000020` when one is registered, the same one again too | `0x80000020` |
+  | `sceRtcRegisterCallback` of 0, 1, -1, a semaphore, a thread, a deleted callback or one whose thread has ended | `0x80000100` | the same |
+  | `sceRtcUnregisterCallback` of the registered one | 0, then `0x80000025` | |
+  | `sceRtcUnregisterCallback` of anything else, also of what is no callback | `0x80000025`; -1 with an empty place answers 0 | `0x80000025` |
+  | `sceRtcIsAlarmed`, `sceRtcGetAlarmTick` with no alarm set | 0; 0 and a time of 0 | the same |
+
+  - **Registering a callback notifies it at once**: its count goes up by one, with the argument 0.
+  - Taking a callback out drops none of its waiting notifications.
+  - A callback that was deleted while it was registered, or whose thread has ended, can still be taken out once, with 0.
+    Registering it again gives `0x80000100`. Whether another one can be registered before it is taken out wasn't asked.
+  - A refused call leaves the callback and its waiting notifications as they were.
+- **PSP-3000 run of `ge-region` (2026-12-29 UTC)**: one PSP-3000, one launch on boot 505 in the game context, case 304 in
+  `tests/fixtures/psp_oracle/probe_ge_sample.c` at `66c2337765be`. It is complete and acceptance-eligible: 469 records
+  and the done record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-29) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-REGION-001` | `8888-512-0-0`, `565-512-0-0`, `8888-128-0-4`, `8888-128-8-0`, `8888-128-17-3`, `8888-128-18-0`, `8888-128-19-9`, `8888-256-0-4`, `8888-256-8-0`, `8888-256-17-3`, `8888-256-18-0`, `8888-256-19-9`, `8888-512-0-4`, `8888-512-8-0`, `8888-512-17-3`, `8888-512-18-0`, `8888-512-19-9`, `8888-64-18-3`, `8888-64-19-9`, `8888-128-66-16`, `8888-512-70-20`, `8888-512-131-33`, `8888-512-1-17`, `8888-192-19-9`, `8888-480-18-3`, `565-64-8-4`, `565-64-18-0`, `565-64-19-9`, `565-128-8-4`, `565-128-18-0`, `565-128-19-9`, `565-256-8-4`, `565-256-18-0`, `565-256-19-9`, `565-512-8-4`, `565-512-18-0`, `565-512-19-9`, `565-480-17-5`, `5551-64-18-3`, `5551-512-19-9`, `4444-64-18-3`, `4444-512-19-9`, `tri-8888-64-18-3`, `tri-8888-512-19-9`, `dot-8888-512-19-9`, `add-8888-64-18-3`, `add-8888-512-19-9`, `z512-8888-512-0-0`, `z512-565-512-0-0`, `z512-8888-512-19-9`, `z512-565-512-19-9`, `z512-8888-256-18-3`, `z256-565-256-8-4`, `z64-8888-64-18-3`, `c64-8888-64-18-3`, `c512-8888-512-19-9`, `t64-8888-64-18-3`, `t512-8888-512-19-9`, `ge-region-done` | lines, textures, primitives larger than the buffer; another console | MEASURED: 469 records and the done record, all PASS |
+
+  What it establishes (#5717), for a region that starts at (rx, ry), with L as rx rounded up to a multiple of 4:
+
+  - A pixel with x < rx or y < ry isn't drawn. Every other one lands ry rows further up and L columns further left.
+  - With an odd rx the four pixels of each group (x 0 to 3, 4 to 7 and so on) also swap their places: the first with the
+    fourth, the second with the third.
+  - A column below 0 wraps at 1,024: column -1 becomes column 1,023 of the same row. In a buffer 64 pixels wide that is
+    column 63, 15 rows further down.
+  - As a formula: `x' = ((rx odd ? x ^ 3 : x) - L) & 1023`, `y' = y - ry`, and the place is `y' * width + x'`.
+  - Depth moves the same way, by the width of its own buffer. A blend and the depth test read at the moved place.
+  - The rule is the same in 8888, 5650, 5551 and 4444, at widths 64 to 512, for sprites, triangles, points and clear mode.
+- **PSP-3000 runs of `ge-depth-views` (2026-12-28 UTC)**: one PSP-3000, two launches, on boot 457 in the XMB context and
+  on boot 480 in the game context, case 294 in `tests/fixtures/psp_oracle/probe_ge_sample.c` at `32809c9d22d0`. The
+  second is complete and acceptance-eligible: 68 records and the done record, all PASS. In the first the 7 cells that
+  draw through a view of VRAM are SKIP: they need the 2 MiB a game has, and the menu has 4 MiB switched on. The raw logs
+  stay private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-DEPTHMAP-001` | `vram`, `cpu-v*`, `dz-*`, `tx-*`, `fb-*`, `vram-restore`, `ge-depth-views-done` (boots 457 and 480) | a depth buffer that wraps at the end of VRAM; another console | MEASURED: 68 records and the done record, all PASS |
+
+  What it establishes (#2279). Every pixel and texel had a number of its own, and every one was found where these rules
+  put it:
+
+  | Depth drawn beside | Where the value of the plain address `a` lies (`a` = zbp + 2 (y zbw + x)) |
+  | --- | --- |
+  | a 5650, 5551 or 4444 picture | `a ^ 0x2040`, the rule of `PSP-VRAM-MIRROR-001` |
+  | an 8888 picture | bits 5 to 9 of `a` rotated left by one (bit 9 to bit 5), then `^ 0x2040` |
+
+  - The rule goes by the address itself, not by the place in the buffer or by zbw: 512 and 256 values a row and a zbp
+    with bit 13 set give the same.
+  - **A game's views of its 2 MiB, for the CPU and for the texture unit alike:** `0x04200000` is `a ^ 0x2040`,
+    `0x04400000` is `a` itself, and `0x04600000` the rotation and then `^ 0x2040`. So the first shows the depth beside
+    a 16-bit picture in plain order and the last the depth beside an 8888 picture. The texture unit was asked in 5650
+    and 8888, plain and swizzled.
+  - The GE's own buffers ignore the view's bits: a depth buffer at 0x308000 or 0x708000 lies where one at 0x108000 does,
+    and a picture drawn at 0x200000 or 0x600000 lies in plain order.
+  - With 4 MiB switched on (`sceGeEdramGetSize` 0x400000) the views lie elsewhere: `0x04400000` is the first 2 MiB with
+    `^ 0x2040`, and `0x04200000` and `0x04600000` reach the second 2 MiB.
+- **PSP-3000 runs of `at3-starts` (2026-12-28 UTC)**: one PSP-3000, two launches, on boot 458 in the XMB context and on
+  boot 482 in the game context, case 295 in `tests/fixtures/psp_oracle/probe.c` at `68858000bf8a`. The second is complete
+  and acceptance-eligible: 433 records and the done record, all PASS. In the first the 75 ATRAC3plus rows are SKIP, as
+  their module loads only in the game context; its other rows are the same. The raw logs stay private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-AT3-005` | `at3-starts-*` (boots 458 and 482) | where an ATRAC3plus track starts: `sceAtracSetData` refuses the probe's made-up silent frames with `0x80630002`; other start offsets; another console | MEASURED: 433 records and the done record, all PASS |
+
+  What it establishes (#5634, #5685). Every sample of the ATRAC3 tracks was found in the reference play, and none
+  differs. For every shape of the fact chunk, with D as the start offset of the file:
+
+  | What | On the PSP |
+  | --- | --- |
+  | D | the third word of a fact chunk of 12 or 16 bytes, the second of one with 8; 0, a chunk of 4 bytes and no chunk count as 1024 |
+  | the first sample returned | decoded sample D + 69 of the file; the first call gives 1024 - ((D + 69) mod 1024) samples, every later one 1024, the last one the rest with the end flag |
+  | `sceAtracResetPlayPosition` to sample 3000 | goes on exactly there: decoded sample 3000 + D + 69 |
+  | loop points | count from D in the file. The frame with the loop end is returned whole, then playback goes on at the loop start |
+  | the most samples `sceAtracSetData` takes | frames x 1024 - D - 69; one more is refused with `0x80630008` |
+  | the length without a fact chunk | the same number |
+  | a streamed track whose loop ends before its last sample | every decode answers `0x80630012` until a second buffer is set |
+
+  D was 500, 1024, 1208 and 2500. Decodable frames start in frame 0 at offsets 1 through 954
+  (455 samples at 500). The earlier refusal on the #1096 stream may have been a bad first
+  frame. That explanation is inferred.
+- **PSP-3000 run of `at3-refusals` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 462, case 297 in
+  `tests/fixtures/psp_oracle/probe.c` at `509c237a3873`. Complete and acceptance-eligible: 385 records and the done
+  record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-AT3-006` | `at3-refusals-*` (boot 462) | ATRAC3plus and mono tracks; a SAS-bound ID; the MOut calls; the game context; another console | MEASURED: 385 records and the done record, all PASS |
+
+  The tracks are synthetic (#5930, #5634, #5685): ATRAC3 frames of 304 bytes and 1024 samples. The track of the first
+  table has a header of 144 bytes and 14 frames.
+
+  | The first piece ends after | `sceAtracSetData`, `sceAtracSetDataAndGetID` | `sceAtracSetHalfwayBuffer`, `sceAtracSetHalfwayBufferAndGetID` |
+  | --- | --- | --- |
+  | 8 to 144 bytes, inside the header or at its end | `0x80630011` | `0x80630011` |
+  | 145 or 447 bytes, inside the first frame | `0x80630011` | `0x80630023` |
+  | 448 or 1055 bytes, one or two whole frames | `0x80630011` | taken |
+  | 1056 bytes, three whole frames | taken | taken |
+
+  - With no sound units in frame 0, offsets 1024 and 955 fail during `sceAtracSetData`
+    with `0x80630002`. At 954 and 500 setup succeeds and each decode returns `0x80630002`
+    with zero samples. With frame 3 broken, two calls succeed. Repeated failures at position
+    1979 return the same error, zero samples and end flag 0, leaving the remaining count
+    untouched. `sceAtracGetInternalErrorInfo` returns 0 and writes 386.
+  - The data chunk sets the length. RIFF sizes one or three frames short, header only, 1
+    and too large gave identical playback.
+  - A data chunk that names one frame more than the file has makes a whole track a streamed one: it asks for 304 bytes
+    at the file's end. If the sample count needs that frame, the decode after the last whole frame answers `0x80630023`
+    with zero samples and end flag 0; if not, the track plays to its end.
+  - A streamed track of 14 frames whose loop ends in its frame 9 needs a second buffer. `sceAtracGetSecondBufferInfo`
+    names frame 10 on, a decode answers `0x80630012` until the buffer is set, and one byte less than three frames is
+    refused with `0x80630011`. What follows the last pass comes from that buffer, wrong frames too.
+  - #6158 names two more answers of this program. `sceAtracSetLoopNum` after the end gives `0x80630021`, and the
+    track stays ended. A changed loop count never takes back what a streamed track has asked
+    for: the next places in the file stay as they were until the loop ends. Nakagawa answers
+    as the PSP does for the first, and not yet for the second (`atrac_refit_ring`).
+  - After a replacement returns `0x80630008`, the previous track is at position 0 and the
+    next decode gives 955 samples. The state of a SAS-bound ID on refusal is unmeasured.
+- **PSP-3000 run of `ge-signal-handlers` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 461, case
+  296 in `tests/fixtures/psp_oracle/probe.c` at `d094600e990b`. Complete and acceptance-eligible: 38 display lists, 154
+  records and the done record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-SIGNAL-002` | `gsg-setup`, `gsg-*-cb`, `gsg-*-run`, `gsg-*-end`, `gsg-*-act`, `gsg-teardown`, `ge-signal-handlers-done` (boot 461) | how soon a handler runs, because the menu draws too; the calls named last below; the game context; another console | MEASURED: 154 records and the done record, all PASS |
+
+  What it shows (#2397):
+
+  - 0x01 (suspend): the signal handler gets the SIGNAL's 16 bits, `signal_arg` and the address after its END. Nothing
+    after the END runs until it returns. 0x02 (continue) gives the same call, but the commands after the END have run
+    when the handler starts, and the GE waits at the next SIGNAL or FINISH until the handler is back.
+  - 0x03 (pause): the list runs on to its next FINISH and END and stops there. Only then comes the signal handler, with
+    the address after the FINISH's END. No finish callback comes, and the list's state is 4 until `sceGeContinue`.
+  - 0x08 (sync): no handler, and the next FINISH and END do not end the list. 0x00 and 0x04 stop at the SIGNAL for good.
+  - The finish callback's third argument is the address after the list's last END. A program compiled for SDK 2.00 gets
+    0 there, in both callbacks.
+  - In the handler of 0x01, for its own list: `sceGeListUpdateStallAddr` returns 0 and the list goes on to the new
+    address, `sceGeListEnQueue` puts a list behind this one, `sceGeListEnQueueHead` returns `0x800001FE`,
+    `sceGeListDeQueue` `0x80000021` and `sceGeContinue` `0x80000020`.
+  - The runtime tests cover a NULL handler. Only 0x03 pauses. In `in-cont-b03`, `sceGeContinue` returns 0
+    in the pause handler and the list runs on when the handler returns.
+  - For SDK 2.00 the tests check that the suspend handler sees list state 4 for END arguments 0 through 4.
+    The list resumes without a call to `sceGeContinue`.
+  - While interrupts are suspended no handler runs. Both calls come after the resume, and none is lost.
+  - Case 296 includes the aligned `rjump-al` and `rcall-al` lists (offset `0x20`). The
+    [boot 179 capture](#psp-ge-signal-001-capture-2026-11-10) shows which FINISH ran in each.
+    Case 296 records the reset for `b00` and `b04` as a result.
+  - Not measured: `sceGeBreak`, `sceGeSetCallback` and `sceGeUnsetCallback` inside a handler, and `sceGeListSync` and
+    `sceGeDrawSync` with 0 there. On boot 179 `rjump-un` froze the PSP before `rcall-un` ran.
+    The owner excluded both on 28 December. Do not repeat them.
+- **PSP-3000 run of `hle-unload-armed` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 459, case 246
+  in `tests/fixtures/psp_oracle/probe_kernel_semantics.c` at `63ee5522b914`. Complete and acceptance-eligible: 7
+  records and the done record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-UNLOAD-ARMED-001` | `ua-alarm`, `ua-timer`, `ua-vblank`, `ua-alarm-start-refused`, `ua-alarm-own`, `ua-timer-own`, `ua-vblank-own`, `hle-unload-armed-done` (boot 459) | a handler that runs in the memory of a module that is gone; the game context; another console | MEASURED: 7 records and the done record, all PASS |
+
+  What it establishes (#5333): `sceKernelStopModule` and `sceKernelUnloadModule` cancel nothing that the module's
+  `module_start` armed.
+
+  | Armed for 150 ms by a module that was gone after 3 ms | Afterwards |
+  | --- | --- |
+  | an alarm whose handler is in code that stays | runs once, 150,055 us after it was set, and is then unknown (`0x8002019f`) |
+  | a VTimer handler in code that stays | runs once at 150,080 us; the timer still counts, stops and can be deleted |
+  | a VBLANK handler in code that stays | runs at every VBLANK until it is disabled and released |
+  | the same three with the handler in the module itself | still there after the unload: cancel, stop, disable and release answer as for a live one. The module's memory was already changed, so the probe took them out before their time |
+  | an alarm set by a `module_start` that returned 1 | the module goes by itself (stop and unload answer `0x8002012e`), and the alarm runs at 150,082 us |
+
+- **PSP-3000 run of `hle-user-misc` (2026-12-26 UTC)**: one PSP-3000, game context, one launch on boot 436, case 231 in
+  `tests/fixtures/psp_oracle/probe_hle_measure.c` at `1c031aa9cda5`. Complete and acceptance-eligible: 5 records and the
+  done record, all PASS; the probe's folder on the Memory Stick was gone afterwards. The raw envelope and host0 log stay
+  private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-USER-MISC-001` | `misc-psid`, `misc-printf`, `misc-time`, `misc-rename`, `misc-rename-cleanup`, `hle-user-misc-done` | the seconds of `sceKernelLibcGettimeofday` (see below), what sets `sceKernelLibcClock`'s zero, a text `sceKernelPrintf` cannot read, a debug console, another console | MEASURED |
+
+  What it establishes (#6094):
+  - *The console's ID.* `sceOpenPSIDGetOpenPSID` returns 0 twice and writes 16 bytes, the same both times, and nothing in
+    the 16 bytes behind them. No byte of the ID was recorded.
+  - *`sceKernelPrintf`* returns 0 for `"nk\n"`, for `"%d %s\n"` with a number and a string, and for an empty text; never a
+    length.
+  - *The libc clocks.* `sceKernelLibcTime` writes the time it returns. `sceKernelLibcGettimeofday` returns 0 and writes the
+    timezone record. Over a 20 ms delay `sceKernelLibcClock` went on by 20045 us and the system time by 20044 us; the clock
+    stood 232389374 us behind the system time before the delay and one less after it.
+  - *Not established: `sceKernelLibcGettimeofday`'s seconds.* out2 is 0: its seconds, read after `sceKernelLibcTime`'s, were
+    neither the same nor one more. The word is 0 as well when they are one less or when the call left the time record at
+    the 0 it held before, and out3, microseconds under a million, is 1 for that too. The row cannot tell these apart.
+    The separate `tt-libc-time` rows on boots 438 and 442 recorded seconds since midnight UTC.
+  - *`sceIoRename`,* in a folder of the probe's own: to a free name 0; to a taken one `0x80010011`; of a missing file
+    `0x80010002`; to `ms0:/NKRENAME2/D.BIN`, a folder that does not exist, 0, and the file is then `D.BIN` in its own folder.
+    This is the rule of `PSP-HLE-IO-NAMES-001` (#5620) on another boot.
+
+- **PSP-3000 run of `hle-libc-pointers` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 451, case 236 in
+  `tests/fixtures/psp_oracle/probe_hle_measure.c` at `ff69de1c469a`. Complete and acceptance-eligible: 4 records and the
+  done record, all PASS. That commit is no ancestor of this tree, but the case's source is the same. The raw envelope and
+  host0 log stay private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-LIBC-PTR-001` | `libcptr-time`, `libcptr-day`, `libcptr-zone`, `libcptr-module`, `hle-libc-pointers-done` | an address below `0x80000000` that is no memory; a misaligned address other than `0xDEADBEEF`; the game context; another console | MEASURED |
+
+  What it establishes (#6094). Every address names the probe's own memory or code, in four forms:
+
+  | Call | As it is | Uncached (+ `0x40000000`) | + `0x80000000`, + `0xA0000000` |
+  | --- | --- | --- | --- |
+  | `sceKernelLibcTime` | the time, written too | the same | 0, nothing written |
+  | `sceKernelLibcGettimeofday`, the time record or the zone record in this form and the other as it is | 0, two words written to each record | the same | 1, neither record written |
+  | `sceKernelGetModuleIdByAddress` | the module's id | `0x8002012e` | `0x800200d3` |
+
+  `sceKernelLibcTime(0xDEADBEEF)` returns 0 and writes nothing, as PSPAutotests recorded it.
+
+- **PSP-3000 run of `hle-io-names` (2026-12-23 UTC)**: one PSP-3000, XMB context, system software 6.61
+  (operator-declared; PSPLink `pspver` reports 6.6.0), PSPLink v3.2.1, custom firmware ARK-5 5.2.0
+  (operator-declared), one launch on boot 357 after a Nakagawa Link restart and the `transport-write` preflight
+  (PSP-TRANSPORT-001 is not re-cited), case 212 in `tests/fixtures/psp_oracle/probe_hle_measure.c` at `1ee181287`
+  (`hle_io_names.prx` sha256 `57d30b81516df3b2161e72d3889434905e2400c71a777b397b9d591925d0e59e`).
+  Acceptance-eligible with 0 blockers: 67 records and the done record, all PASS. The case wrote only its own folder
+  `ms0:/NKIOSK04` and removed it. The raw envelope and host0 log stay in the private run directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-23) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-IO-NAMES-001` | `io-rename-*`, `io-openasync-*`, `io-path-*`, `io-stat-*`, `io-list-*`, `io-chstat-*`, `io-readonly-use`, `hle-io-names-done` | `io-chdir-*`: a missing folder and a file both returned 0, where PSPAutotests recorded an error for a missing folder, so the point is open; the disc, which was not used | MEASURED |
+
+  What it establishes:
+  - *`sceIoRename` (#5620).* The file stays in its own folder: only the last part of the new name counts, whatever
+    folder it names, a missing one included. A name taken in the file's own folder, by a file or a folder, gives
+    `0x80010011` and changes nothing; so does the file's own name, also in other case. Another device gives
+    `0x80020322`, and `fatms0:` is the same device. A missing source gives `0x80010002`. An open file can be renamed.
+    Folders follow the same rule.
+  - *`sceIoOpenAsync` (#5621).* It returns a descriptor for a missing file (result `0x80010002`), a folder
+    (`0x8001000d`) and an existing file with `CREAT` and `EXCL` (`0x80010011`). Once that result is read, the
+    descriptor is gone (`0x80020323`). An unknown device is refused at once (`0x80020321`).
+  - *Dates, lists and modes (#5622).* Created and changed carry date and time in even seconds, last used only a date,
+    which `sceIoChstat` does not change. `.` and `..` come first in a folder below the top; the top has neither. Mode
+    `0444`, with or without the type bits, gives `0x216d` and attributes `0x21`; `0777` gives `0x21ff` and `0x20`. A
+    read-only file refuses a write open and a removal with `0x8001000d`. `sceIoGetstat` gives `0x80010016` for the top
+    folder and for a path that ends in a slash.
+  - *Paths (#5619).* `..` is worked out as text, so what stands before it need not exist. A `..` above the top gives
+    `0x80010002`, and doubled slashes give `0x80010016`.
+- **PSP-3000 run of `hle-hprm-keys` (2026-12-23 UTC)**: one PSP-3000 with nothing plugged into its headphone socket,
+  XMB context, system software 6.61 (operator-declared; PSPLink `pspver` reports 6.6.0), PSPLink v3.2.1, custom
+  firmware ARK-5 5.2.0 (operator-declared), one launch on boot 358 after a Nakagawa Link restart and the
+  `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited), case 213 in
+  `tests/fixtures/psp_oracle/probe_hle_measure.c` at `e8f96af26` (`hle_hprm_keys.prx` sha256
+  `574117ea6b3d4783494adea2fc96fbba2d9c7e052ce38e31e4211643ff4ff390`). Since then the source
+  gained one progress step before its 0.1 s wait and spells out the matrix row names; the cells are the same. Acceptance-eligible with 0 blockers: 26 records
+  and the done record, all PASS. The raw envelope and host0 log stay in the private run directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-23) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-HPRM-002` | `hk-exist`, `hk-key-*`, `hk-peek-latch-*`, `hk-read-latch-*`, `hk-power-tick`, `hk-random-*`, `hk-matrix-*`, `hle-hprm-keys-done` | a remote plugged in, a key pressed, an output that cannot be written (none was tried), the matrices' values (the system menu's own) | MEASURED |
+
+  What it establishes (#5678):
+  - *The remote's keys.* `sceHprmIsRemoteExist` and `sceHprmIsHeadphoneExist` return 0 and `sceHprmIsMicrophoneExist` 1.
+    `sceHprmPeekCurrentKey` returns 0 and writes one word, 0. `sceHprmPeekLatch` and `sceHprmReadLatch` return 0 and
+    write four words, all 0, in every order tried.
+  - *`scePowerTick`* returns 0 for types 0, 1, 2 and 6.
+  - *`sceKernelUtilsMt19937Init` and `sceKernelUtilsMt19937UInt`* are the published MT19937. The init returns 0 and leaves
+    the context's count 0 and its 624 words already advanced once; each draw raises the count by 1. Seed 5489 gives
+    `0xd091bb5c`, `0x22ae9ef6`, `0xe7e1faee`; seed 0 `0x8c7f0aac`, `0x97c4aa2f`, `0xb716a675`; seed `0xffffffff`
+    `0x18fe69a3`, `0x1c924122`, `0xe991ec0c`.
+  - *`sceGeGetMtx`* on an idle GE returns 0 for types 0 to 11 and writes 12 words, 16 for type 10, each with a zero top
+    byte. Type 12 returns `0x80000102` and writes nothing.
+- **PSP-3000 run of `ge-family-edges` (2026-12-23 UTC)**: one PSP-3000, XMB context, system software 6.61
+  (operator-declared; PSPLink `pspver` reports 6.6.0), PSPLink v3.2.1, custom firmware ARK-5 5.2.0
+  (operator-declared), case 215 in `tests/fixtures/psp_oracle/probe_ge_sample.c`, each launch on a fresh boot after a
+  Nakagawa Link restart and the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). The cited launch is
+  boot 365 at `c23ecf0e9` (`ge_family_edges.prx` sha256 `c25c42a6a19eda6351be6ba88c826d86160149e0b3b2296ebd3170a1303e49e5`): 469 records and the done record, all PASS,
+  acceptance-eligible with 0 blockers. Boot 364 at `817ed5d55` had 60 of these cells. It gave the same buffer in
+  58 of the 59 cells both launches have. The other, `nx-fan`, has four pixels of the system menu beside the shape on
+  boot 365, so its value here is boot 364's. Boot 364 is not eligible, because one cell drew into the guard row behind
+  the buffer; that cell is replaced. The raw envelopes and host0 logs stay in the private run directories.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-23) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-FAMILY-002` | all 78 cells (`ls-*`, `lg-*`, `rs-*`, `cut-*`, `nx-*`) | `vram-restore`; Gouraud shading, textures and culling where a plane cuts; REGION1 with other formats and strides; type 7 after a light, fog or texture size command | MEASURED: 469 records and the done record, all PASS |
+
+  What it establishes:
+  - *PRIM type 7 (#5776).* It goes on with the vertices as the PRIM before it left them. A world or view matrix, viewport
+    or offset set in between moves only the new vertices, a texture scale only their texture coordinates, and a new
+    vertex format is read for them alone. A shade mode set in between has no effect. The primitive also goes on between
+    through and transform mode, over two PRIMs of type 7 in a row, and in the next display list.
+  - *The drawing region's start (REGION1, #5717).* The picture moves up by the start's y and left by its x rounded up to
+    a multiple of 4, and pixels before the start are not drawn. With an odd x, each aligned group of four columns is
+    also mirrored: a pixel moves from column c to `c ^ 3` before the shift. With an even x, 18 among them, it is not.
+    With an x that is no multiple of 4, the drawn pixels of the group of four that x lies in land at the right edge of
+    the 64 pixel wide buffer instead, 15 rows further down than the others: one to three columns (x 17, 18 and 19 were
+    tried there; the sprite of `rs-spr-1-0` has no pixel in that group). The native selftest applies this rule to the
+    picture drawn with a start of 0 and gets the PSP's buffer in all 16 `rs-*` cells. `ge.c` also draws those lists
+    directly. The Vulkan renderer leaves every draw under a start to it.
+  - *A flat triangle that the near plane cuts (#5717), with clipping on.* Let P be the last visible corner before the
+    outline leaves, L the point where it leaves and E the one where it comes back. The triangle P, L, E has the colour
+    interpolated at L, the rest the one at E, and the two meet along P-E. Half way between `ff` and `00` the colour is
+    `7f`. A corner past the far plane cuts nothing here, where the viewport maps every depth to one value.
+  - *Long sloped lines (#5777).* A line lights the same pixels from either end. Each end is kept in sixteenths of a
+    pixel, counted from the viewport's centre and cut off towards it. At the centre of each pixel along the line the
+    row is the one that the line's value lies in. That gives every pixel of all 33 lines, 58 to 3760 pixels long;
+    rounding the ends to the nearest or to the lower sixteenth does not. The viewport centres were 2048 and 3832.
+- **PSP-3000 runs of `ge-corner-grid` (2026-12-23 UTC)**: the same PSP-3000 and setup as the two entries around this
+  one, XMB context, case 217 in `tests/fixtures/psp_oracle/probe_ge_sample.c`. The cited launch is boot 368 at
+  `a666efccc` (`ge_corner_grid.prx` sha256 `cf37d062b926e76da6acf81ed531a5c72b121fa8682f54378b6ced740d70a340`):
+  289 records and the done record, all PASS, acceptance-eligible with 0 blockers. Boot 367 at `c004b7cc8`, also eligible,
+  had the first 24 of the 48 cells and gave the same buffers.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-23) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-FAMILY-003` | all 48 cells (`sn-*`) | `vram-restore`; w other than 1; which texel a sprite's extra column shows | MEASURED: 289 records and the done record, all PASS |
+
+  Each cell draws 16 rectangles, one edge of which passes a pixel's centre in steps of 1/64 pixel: the left or top edge,
+  and in the `sn-end-*` cells the right or bottom one. What it establishes, for triangles and sprites alike:
+  - *Through mode.* A corner is rounded down to a sixteenth of a pixel.
+  - *Transform mode.* The position times the viewport's scale is first cut off, towards the viewport's centre, at the
+    last of the 16 significant bits of the larger operand of the addition; the sum is then rounded down to a sixteenth.
+    With the centre at 2048 or 3000 that last bit is a sixteenth, so a corner left of or above the centre moves towards
+    it. With the centre at 1000 it is 1/64, and only the rounding down shows. A negative scale changes nothing.
+  - *Which pixels are lit.* A pixel is lit when its centre is not before the rounded left or top edge and lies before the
+    rounded right or bottom one. There is one exception: the left edge of a sprite, in both modes, still lights the
+    pixel when it is one sixteenth past the centre.
+
+  Runtime comparison: both renderers follow these rules (`ge_corner_snap`, `line_end_grid` and `ge_sprite_columns` in
+  `src/rt/ge_shared.h`). A corner with a w other than 1 follows them too, with 1/w to 17 significant bits
+  (`ge_corner_rw`). That fits the eight corners of `ge-exact-rest`'s `persp0` and `persp1`: the one with w 3 lands a
+  sixteenth beside its pixel, the others on it (#5832, #6099). It does not fit 25 of the 64 corners of
+  `ge-exact-steps`.
+
+  The native selftest runs the 221 lists of PSP-GE-FAMILY-001, -002 and -003 through the software renderer, which
+  draws all of them as the PSP does. `gpu_coherence_selftest --case psp-family` runs them through the Vulkan renderer
+  at render scale 1: 211 are drawn on the GPU and equal the PSP, 9 draw nothing on either, and `sp-one` is 1 off in a
+  colour field.
+
+- **PSP-3000 runs of `ge-family` (2026-12-23 UTC)**: one PSP-3000, XMB context, system software 6.61
+  (operator-declared; PSPLink `pspver` reports 6.6.0), PSPLink v3.2.1, custom firmware ARK-5 5.2.0
+  (operator-declared), case 210 in `tests/fixtures/psp_oracle/probe_ge_sample.c`, each launch on a fresh boot after a
+  Nakagawa Link restart and the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). The cited launch is
+  boot 360 at `96b5208f0` (`ge_family.prx` sha256 `a99356c7dcd22cf076bd53b324fefbbf8cecb0272d111ee177b75fe4f5998b1b`):
+  476 records and the done record, all PASS, acceptance-eligible with 0 blockers. Boot 359 at `1038ca062` gave the same
+  window in all 95 cells and is not eligible, only because the system menu drew a frame during its last check of the
+  restored video memory. Boots 355 and 356 at `c85e8631b` gave the same windows in the first 75 cells. The raw
+  envelopes and host0 logs stay in the private run directories.
+
+  The menu owns the frame buffer that the cells draw in (video memory 0x100000 to 0x1027ff, saved and put back). Each
+  cell draws again when a guard row shows that the menu drew in between. Pixels of the menu can still be counted outside
+  the window, in one cell of a launch: `ix-16-odd` on boot 356 (199), `tx-sw-c32` on boot 359 (378) and `al-dxt1` on
+  boot 360 (199). The same cells counted 0 in the other launches, and every window is the same in all of them.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-23) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-FAMILY-001` | all 95 cells (`cu-*`, `sc-*`, `rg-*`, `ix-*`, `vf-*`, `tx-*`, `al-*`, `gb-*`, `nf-*`, `ma-*`, `sp-*`, `zb-*`, `ln-*`, `eq-*`) and `ge-family-done` | the time a list took, the pixels counted outside the window | MEASURED |
+
+  The native selftest compares every cell with the software renderer and names each difference. What the last twenty
+  cells establish:
+  - *Material colours (#5669).* The ambient and the diffuse colour are separate, in whichever order they are set, with
+    and without lighting. MATERIALUPDATE does nothing for vertices without a colour.
+  - *Separate highlights (#5671).* With LIGHTMODE 1 the highlight is added after the texture, in MODULATE and in
+    REPLACE. Without a texture both modes give the same colour.
+  - *Depth buffer at the end of video memory (#5670).* A 256-wide depth buffer at 0x1E0000, whose 256 rows end with
+    video memory, draws like one at 0x1C0000.
+  - *Long lines (#5674).* A line more than 3,700 pixels long is drawn to its end, from either end and on a slope.
+  - *DXT (#5608).* A block with two equal colours has three colours and black in DXT1, DXT3 and DXT5. The alpha of
+    DXT1's black texel is 0.
+
+- **PSP-3000 runs of `hle-io-open-cells` and `cpu-edges` (2026-12-22 UTC)**: one PSP-3000, XMB context, three
+  launches of each case, one launch per boot after the `transport-write` preflight (PSP-TRANSPORT-001 is not
+  re-cited): `hle-io-open-cells` on boots 335, 337 and 339, `cpu-edges` on boots 336, 338 and 340. Boot 335 was found idle;
+  each later boot followed a Nakagawa Link restart. A first `cpu-edges` attempt on boot 336
+  stopped while the link was starting, before any module was loaded; the launch cited for that boot followed it. No
+  physical step was needed. Firmware identity: system software
+  6.61 (operator-declared); PSPLink `pspver` reports 6.6.0 in the XMB context; custom firmware ARK-5 5.2.0
+  (operator-declared, not read by a tool); PSPLink v3.2.1 built from `pspdev/psplinkusb` `7a0035d9`. The first
+  two launches of each case were built from `f9cb9ff68` and the third from `cd8d0a20f`, which adds progress steps to case 208 and
+  leaves its measured calls, their order and its records as they were: case 208 in `tests/fixtures/psp_oracle/probe_hle_measure.c` (82 records and the done record) and
+  case 209 in `tests/fixtures/psp_oracle/probe_hle_issues.c` (37 records and the done record). All six envelopes are
+  acceptance-eligible with 0 blockers (evidence class `PSP_HARDWARE`), every record is PASS, and every stream ends
+  COMPLETE PASS. The three `hle-io-open-cells` streams give the same return values and positions. They differ only in
+  how many polls the nine `io-flash-async-*` requests took: 2 in the first two launches and 1 in the third, whose
+  build writes a progress step before the first poll. So the poll count is not cited. The three `cpu-edges` streams
+  are identical except the measured counts and times of `count-rate-222` and `count-rate-333`. The probe removed its `ms0:/NKIOSK03`
+  directory each time. The raw envelopes and host0 logs stay in the private run directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-22) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-IO-OPEN-001` | `io-open-*`, `io-seek-*`, `io-ioctl-ms-*`, `io-write-async-*`, `io-flash-*`, `io-host-*`, `hle-io-open-cells-done` | writes on `flash0:` (never attempted), `disc0:` and UMD devices, the poll counts of `io-flash-async-*`, the high word of a refused seek on fonts other than `ltn0.pgf` | MEASURED: 82 records and the done record, all PASS, three times |
+  | `PSP-CPU-EDGES-001` | `div-*`, `divu-*`, `llsc-*`, `mtic-*`, `count-rate-*`, `registry-close*`, `cpu-edges-done` | a system-timer interrupt's acknowledge, `sceRegOpenRegistry` with an invalid mode (neither was attempted) | MEASURED: 37 records and the done record, all PASS, three times |
+
+  What `hle-io-open-cells` establishes (#2811), with a 16-byte probe-owned file:
+  - *Read-only creates.* `ms0:` and `fatms0:` answer alike. `PSP_O_RDONLY | PSP_O_CREAT` opens an existing file and is
+    `0x80010016` on a missing one. With `PSP_O_APPEND` or with `PSP_O_TRUNC` it is `0x80010016` on an existing and on a
+    missing file. With `PSP_O_EXCL` it is `0x80010011` on an existing file, `0x80010016` on a missing one and
+    `0x80010002` under a missing directory. Nothing was created or cut.
+  - *Truncating opens.* `PSP_O_RDONLY | PSP_O_TRUNC` on an existing file (both names) and `PSP_O_RDWR | PSP_O_TRUNC |
+    PSP_O_APPEND` on an existing `ms0:` file are `0x80010016`; the file keeps its 16 bytes.
+  - *Seeks on a read-only descriptor.* On `ms0:` and `fatms0:` a destination of `0x100000000` or more, from any
+    whence, and `SEEK_SET` -1 return `0x80010016` (high word `0xffffffff`) and leave the position at 8; size+16 is
+    reached. A `host0:` file (PSPLink's USB file system, not a game device) reaches every 64-bit destination up to
+    `0x7fffffffffffffff` and returns -1 for `SEEK_SET` -1.
+  - *`sceIoIoctl` on an `ms0:` file.* All 17 calls return `0x80020325` and change neither the output nor the position:
+    `0x01010005` with `SEEK_CUR`, `SEEK_END`, a nonzero reserved word, a 12-byte or no input; `0x01020004` with a 2-byte
+    output or an input; `0x01020007` with a 4-byte output; `0x01030008` with an input; `0x01020001`, `0x01020002`,
+    `0x01d20001`, `0x01f30003`, `0x01f100a6`; and the PGD commands `0x04100001`, `0x04100002` and `0x04100010` on this
+    file, which is not a PGD and was opened without the protected-file flag.
+  - *`sceIoWriteAsync` on a `PSP_O_RDONLY` descriptor* returns `0x80020323` at once on `fatms0:` and `host0:`, as on
+    `ms0:`; the file is unchanged.
+  - *`flash0:` asynchronous seeks* (`ltn0.pgf`, opened read-only). The call returns 0 and the request completes with
+    the direct call's answer: 16 for `SEEK_SET` 16; otherwise `0x80010016`, position unchanged, with high word 0 for
+    `0x100000000` and `0xffffffff` for size+16, -1, `SEEK_CUR` -9 and `SEEK_END` +16. `sceIoLseek32Async` matches.
+  - *Other fonts.* `ltn8.pgf`, `jpn0.pgf` and `kr0.pgf` refuse size+16, -1, `SEEK_END` +16 and `0x100000000` with
+    `0x80010016` and keep the position, as `ltn0.pgf` does.
+
+  What `cpu-edges` establishes (#3915):
+  - *`div` and `divu`.* A zero divisor leaves HI = rs. `div` then leaves LO 1 for a negative rs and `0xffffffff`
+    otherwise; `divu` leaves LO `0xffff` for rs up to `0xffff` and `0xffffffff` from `0x10000`. `0x80000000 / -1`
+    leaves LO `0x80000000` and HI 0. The values HI and LO held before make no difference.
+  - *`ll`/`sc`.* `sc` stores and writes 1 in 8 of 8 trials with nothing between, after a store to the same word and
+    after a store to the next word; it writes 0 and stores nothing in 8 of 8 trials after a `sceKernelGetThreadId`
+    call and after a 1 ms `sceKernelDelayThread`.
+  - *`mfic`/`mtic`.* With interrupts enabled the interrupt-enable word reads 1 and Status `0x00088601`. `mtic` of 0
+    clears Status.IE: the next instruction reads `0x00088600`, and the word reads 0. Writing 1 back restores both.
+    Inside `sceKernelCpuSuspendIntr` the word is 0 and Status `0x00088600`. So the word and Status.IE are one state.
+  - *COP0 Count* advances once per CPU clock cycle: 220.8 to 221.1 counts per system-clock microsecond at 222 MHz
+    and 331.2 to 331.6 at 333 MHz, over windows of about 0.1 s.
+  - *`sceRegCloseRegistry`* returns `0x80082715` for a handle already closed and for the forged handle `0xffffffff`.
+    That is not the `0x8008272E` that `sceRegGetKeysNum` gives a forged handle.
+
+- **PSP-3000 runs of `hle-intr-order` (2026-12-23 UTC)**: one PSP-3000, XMB context, system software 6.61
+  (operator-declared; PSPLink `pspver` reports 6.6.0), PSPLink v3.2.1, custom firmware ARK-5 5.2.0
+  (operator-declared), case 216 in `tests/fixtures/psp_oracle/probe_hle_issues.c`, each launch on a fresh boot after a
+  Nakagawa Link restart and the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). The cited launch is
+  boot 363 at `6f5ee9fbc` (`hle_intr_order.prx` sha256
+  `3933700e2e06c823283d9c56f9c7e9bf30f42e2e20ca38558528df12f2a67faf`): 38 records and the done record, all PASS,
+  acceptance-eligible with 0 blockers. Boots 361 and 362 at `e213860bb`, also eligible, gave the same order in every
+  pass but one: on boot 362 the thread woke 3.2 ms after its VBLANK, too late for the 3 ms alarm of
+  `mask-alarm-again-p2`, and the probe asked for a wrapped delay. That cell now uses 5 ms, and a pass that starts too
+  late is a FAIL record. The raw envelopes and host0 logs stay in the private run directories.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-23) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-INTR-002` | `vbl-register`, `free-*`, `mask-*`, `hold-*`, `vbl-release` | `hle-intr-order-done`; the game context; two timers with the same due time; more than one timer together with a VBLANK; the VCOUNT a timer's handler reads before the window's VBLANK; GE and other interrupts | MEASURED: 38 records and the done record, all PASS |
+
+  What it establishes (#325), in all three passes of each cell and on all three boots:
+  - *A VBLANK and an alarm that came due inside one `sceKernelCpuSuspendIntr` window:* the alarm's handler runs first
+    and the VBLANK's 60 to 130 us later, whether the alarm was due before the VBLANK or after it (18 of 18 windows).
+  - *Two timers that came due inside a window* run in the order of their due times, about 9 us apart: two alarms in
+    either order of setting them, and an alarm and a VTimer either way round.
+  - *The resume.* The first pending handler runs before the statement after `sceKernelCpuResumeIntr`.
+  - *An alarm that reschedules itself and fell behind* gets one call at the resume. Its other late calls follow about
+    215 us apart, and the interrupted thread runs in between. A call that is not late comes at its scheduled time.
+  - *Handlers do not nest.* An alarm due inside a 3 ms VBLANK handler, a VBLANK inside a 3 ms alarm handler and an
+    alarm inside another alarm's handler each run after that handler has returned, 70 to 220 us later.
+
+  Runtime comparison: `src/rt/sched.c` ran a VBLANK before every due alarm. At the resume of a window that owes a
+  VBLANK it now runs the due timers first, by due time and one call each
+  (`test_alarms_of_a_masked_window_run_before_its_vblank` and
+  `test_each_due_timer_of_a_masked_window_runs_once_before_its_vblank` in `tests/native/sched_selftest.c`). Which of
+  the two a PSP takes first when both come due with interrupts enabled is a matter of time order there, and stays as it
+  was here. The other rows match in order, with one difference: a rescheduling alarm that fell behind
+  (`mask-alarm-again`) makes all its late calls here before `sceKernelCpuResumeIntr` returns, with no time for the
+  interrupted thread between them. That predates this change and stays open in #325. Three things are this runtime's
+  choice and not measured: several timers before one VBLANK, a GE completion that waited in the window running after its
+  VBLANK and so after those timers, and a timer's handler reading the VCOUNT that the resume has already credited.
+
+- **PSP-3000 run of `ge-time-all` (2026-12-26 UTC), captured, not complete**: one PSP-3000, game context, one launch
+  on boot 448, case 1275 in `tests/fixtures/psp_oracle/probe_ge_sample.c` at `969cd62103ff`. It runs the five
+  `ge-time` cases in one launch. It wrote 250 records and the done record: 249 PASS (the done record included), 1
+  TIMEOUT (`8888-512-x4`) and 1 SKIP (`skipped`), and stopped there. Not acceptance-eligible: the registered list has
+  no row `skipped`, and the cells after it are missing. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-TIME-006` | the 246 PASS cells of fill, through mode and textures up to `8888-512-x2` (boot 448) | what was not reached: the textures after `8888-512-x4`, all vertex and patch cells, palettes, texture switches, transformed triangles and block transfers; another console | CAPTURED: 249 PASS, 1 TIMEOUT, 1 SKIP |
+
+  *Why it stopped.* This probe waited at most 0.2 s for a list, and the small list of `8888-512-x4` takes 0.26 s (boot
+  474). So the limit was too short, as in `ge-time-texture`.
+
+  What it is good for (#6092): it repeats every cell that the later single cases measured in these three groups. The
+  two runs are on two boots, two days apart.
+
+  | Cells in both | Number | Median difference | Largest |
+  | --- | --- | --- | --- |
+  | fill, against boot 476 | 126 | 0.17 % | 1.8 % (`w4-8888`) |
+  | through mode, against boot 472 | 64 | 0.20 % | 4.1 % (`tri-pf-uvf`) |
+  | textures, against boot 474 | 56 | 0.30 % | 6.8 % (`8888s-64-lin`) |
+
+  Of all 246 cells 208 agree within 1 % and 9 differ by more than 3 %, seven of them textures of more than 8 KiB. The
+  values are those under `ge-time-fill`, `ge-time-through` and `ge-time-texture`.
+- **PSP-3000 run of `scratch-costs` (2026-12-26 UTC), captured, not measured**: one PSP-3000, game context, one launch
+  on boot 418, case 287 in `tests/fixtures/psp_oracle/probe_hle_issues.c` at `ba5ee0973e03`. It ran to its end, but
+  says nothing about the scratchpad (#6092): `sceKernelCreateThread` refuses the attribute that asks for it, 0x8000,
+  from a user program with `0x80020191`. So `scratch-thread-222` is HANG and `scratch-thread-333` SKIP, and the run is
+  not acceptance-eligible. The clocks and the two rows of loads from cached RAM ran. The case has to be asked again
+  from a thread without that attribute. The raw log stays private.
+- **PSP-3000 run of `ge-exact-steps` (2026-12-26 UTC)**: one PSP-3000, game context, one launch on boot 446, case 289
+  in `tests/fixtures/psp_oracle/probe_ge_sample.c` at `3ed18538d26b`. Complete and acceptance-eligible: 1,195 records
+  and the done record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-EXACT-007` | `pw-*`, `pu-*`, `pa-*`, `gt-*`, `gl-*`, `pc*`, `ge-exact-steps-done` (boot 446) | projected textures; smoothing and smaller texture levels; what 1/w is for any other w; another console | MEASURED: 1,195 records and the done record, all PASS |
+
+  What it establishes (#6099): how far the steps under `ge-exact-rest` (`PSP-GE-EXACT-006`) hold. The pictures are raw
+  and were compared with the rule afterwards.
+
+  - *Smooth triangles,* `gt-*`. All 3,763 pixels are as the rule says, and no other pixel is drawn. The colours do not
+    start from the leftmost corner, but from an end of the edge that joins the top corner and the bottom one: its left
+    end when the third corner lies right of that edge, its right end when it lies left. Only `gt-0` has it on the left.
+    From the leftmost corner 155 of its 1,375 pixels would be one step off.
+  - *Lines,* `gl-*`. To the left, down, up and sloped, 741 of 745 pixels have the colour of the same step along the longer
+    axis. In each of the two steep ones red is one lower than that in 2 pixels.
+  - *Textures in perspective,* `pw-*`, `pu-*`, `pa-1`, `pa-3`: 11 pictures, 45,056 pixels. The 15-bit values hold for a
+    w that differs 1000 times, for a w of 1/64, for one w everywhere, and for coordinates below 0 and 100 repeats
+    out. With the corners where the last point puts them, the rule misses 1,093 pixels with a 1/(1/w) of 16 bits and
+    1,505 with an exact one. With values of 14 or 16 bits it would miss 5,681 or 4,304; steps of 10 or 12 bits instead
+    of 11 change less than 1 %. Of the 1,093, 730 lie in `pu-100`, by up to four texels, and 333 in `pu-narrow` and
+    `pu-8`, by one.
+  - *A coordinate is cut to a sixteenth of a texel towards 0* before it is rounded down, in through mode too. Without
+    that cut `pu-neg` misses 278 pixels instead of 4, and `pa-thru-neg` 256 instead of none.
+  - *Corners with a w other than 1,* `pc`: 64 squares, each with a corner at a pixel's centre. The pixel is drawn when the
+    corner stays there, and is not when it moves a sixteenth towards the viewport's centre. Of w = 3, 5, 7 to 129 it stays
+    for 13: 5, 11, 15, 29, 43, 53, 59, 71, 95, 105, 109, 111 and 113. So the PSP's 1/w is not the quotient rounded to a
+    fixed number of bits: for 8 to 24 bits at least 17 of the 64 squares come out wrong. The textures fit the same
+    places: the corner moves for w 3, 37, 83, 701 and 1000, and stays for 2.5, 5, 11, 16, 30 and 64.
+
+  Runtime comparison: `src/rt/ge_shared.h` follows the first four points, with an exact 1/(1/w). It rounds a corner's 1/w to
+  17 bits (`ge_corner_rw`), which puts 25 of the 64 squares a sixteenth of a pixel beside the PSP's (#5832).
+- **PSP-3000 run of `thread-costs` (2026-12-26), captured, not measured**: one PSP-3000, game context, one launch on
+  boot 400 of `ba5ee0973e03` (case 286, `tests/fixtures/psp_oracle/probe_hle_issues.c`, #6092): 80 records and the
+  done record, all PASS. The runner did not count it as acceptance-eligible, only because the case had no registered
+  completion contract. One run on one console; a later run under the contract can turn it into a measurement.
+
+  Microseconds of system time that a `sceKernelDelayThread` and a `sceKernelWaitSema` that times out really took: the
+  smallest, middle and largest of 15 readings.
+
+  | Asked | 222 MHz, delay | 222 MHz, timeout | 333 MHz, delay | 333 MHz, timeout |
+  | --- | --- | --- | --- | --- |
+  | 1 | 13, 17, 260 | 22, 23, 28 | 9, 232, 237 | 14, 15, 18 |
+  | 2 | 18, 251, 260 | 22, 23, 28 | 232, 235, 237 | 14, 16, 250 |
+  | 5 | 250, 253, 263 | 27, 273, 279 | 233, 236, 315 | 244, 245, 251 |
+  | 10 | 249, 254, 260 | 266, 276, 339 | 232, 234, 237 | 244, 245, 251 |
+  | 20 | 250, 253, 379 | 266, 276, 361 | 233, 237, 238 | 239, 245, 251 |
+  | 50 | 249, 258, 261 | 266, 269, 278 | 233, 234, 239 | 244, 247, 324 |
+  | 100 | 249, 258, 262 | 267, 277, 279 | 232, 234, 238 | 243, 245, 250 |
+  | 150 | 250, 253, 378 | 267, 275, 390 | 232, 236, 238 | 244, 245, 251 |
+  | 200 | 250, 255, 320 | 266, 274, 390 | 232, 235, 238 | 243, 246, 251 |
+  | 210 | 251, 255, 262 | 266, 273, 391 | 237, 238, 309 | 247, 249, 283 |
+  | 250 | 291, 292, 380 | 306, 315, 362 | 277, 278, 483 | 287, 290, 291 |
+  | 300 | 341, 347, 361 | 355, 360, 366 | 326, 327, 331 | 337, 338, 371 |
+  | 400 | 440, 442, 448 | 456, 461, 463 | 427, 427, 430 | 437, 439, 442 |
+  | 500 | 541, 546, 553 | 556, 563, 632 | 525, 530, 533 | 536, 538, 541 |
+  | 700 | 740, 742, 748 | 758, 761, 779 | 727, 729, 732 | 737, 740, 742 |
+  | 1000 | 1041, 1046, 1085 | 1057, 1064, 1108 | 1026, 1027, 1037 | 1037, 1040, 1041 |
+
+  - *One rule fits.* With f the CPU clock in MHz, the middle reading of every delay of n >= 5 is within 3 microseconds of
+    `max(n, 200 + 2500/f) + 9800/f`, and of every timeout within 4 of `max(n, 200 + 2600/f) + 13600/f`, but for the
+    timeouts of 1 and 2 and the delays of 1 and 2, which can come back at once. The rule is a fit, not a reading of the
+    system's code.
+  - *Cycles, at 222 and at 333 MHz*, the middle reading less the row `empty`: a semaphore signal and poll that switch
+    nothing 971 and 899; a wake-up and sleep round trip between two threads 3,357 and 3,314; a semaphore
+    round trip 10,554 and 10,322, with VFPU threads 12,276 and 12,035; a thread created, started, ended, waited for and
+    deleted 75,032 and 72,250. Both waits of the semaphore round trip have a time limit, so it also sets and clears
+    two timers; a wait without a limit is not measured.
+
+- **PSP-3000 run of `wait-kinds` (2026-12-26 UTC)**: one PSP-3000, game context, one launch on boot 426, case 288 in
+  `tests/fixtures/psp_oracle/probe_hle_issues.c` at `f80526efb170`. Complete and acceptance-eligible: 50 records and the
+  done record, all PASS. That commit is no ancestor of this tree, but the case's source is the same. The raw log stays
+  private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
+  | --- | --- | --- | --- |
+  | `PSP-WAIT-KINDS-001` | `clock-*`, `cost-222-*`, `cost-333-*` (boot 426) | a wait that another thread ends; other lengths than 10 and 500 microseconds; another console | MEASURED: 50 records and the done record, all PASS |
+
+  What it establishes (#6092, #6101): microseconds of system time from before the call to after it, or to the handler, the
+  middle one of 15 readings.
+
+  | Wait | 10 at 222 MHz | 500 at 222 MHz | 10 at 333 MHz | 500 at 333 MHz |
+  | --- | --- | --- | --- | --- |
+  | `sceKernelDelayThread` | 231 | 525 | 220 | 517 |
+  | `sceKernelDelayThreadCB` | 230 | 525 | 219 | 517 |
+  | `sceKernelDelaySysClockThread` | 230 | 525 | 221 | 517 |
+  | `sceKernelDelaySysClockThreadCB` | 229 | 526 | 220 | 517 |
+  | `sceKernelWaitSema`, timed out | 245 | 540 | 230 | 525 |
+  | `sceKernelWaitEventFlag`, timed out | 240 | 538 | 227 | 523 |
+  | `sceKernelReceiveMbx`, timed out | 244 | 538 | 228 | 524 |
+  | `sceKernelWaitThreadEnd`, timed out | 240 | 534 | 227 | 522 |
+  | `sceKernelSetAlarm`, to its handler | 269 | 538 | 244 | 525 |
+  | `sceKernelSetVTimerHandler`, to its handler | 259 | 521 | 232 | 514 |
+
+  - *Answers.* Every delay returns 0, every wait that times out `0x800201a8`, and every handler ran once.
+  - *One rule fits.* With f the CPU clock in MHz, all four delays are within 2 microseconds of
+    `max(n, 200 + 1200/f) + 5600/f`, and the timed-out semaphore wait is within 2 of `max(n, 200 + 1300/f) + 8700/f`; the
+    other three timed waits are 1 to 5 shorter than that. The rule is a fit, not a reading of the system's code.
+  - *`thread-costs` has 13 to 31 microseconds more* for the same waits. It reads COP0 Count through a kernel call right
+    before each wait and this case doesn't, so its waits probably start with a colder cache.
+  - *A limit has a price.* A semaphore round trip between two threads takes 10,821 cycles at 222 MHz and 10,787 at 333
+    when both waits have a limit that isn't reached, and 6,929 and 6,781 without limits.
+
+- **PSP-3000 run of `cpu-costs` (2026-12-26 UTC)**: one PSP-3000, game context, one launch on boot 424, case 285 in
+  `tests/fixtures/psp_oracle/probe_hle_issues.c` at `f152eb5391f2`. Complete and acceptance-eligible: 232 records and the
+  done record, all PASS, the eDRAM rows too. That commit is no ancestor of this tree; the case's source is the same but for
+  `fpu-load-1nop-add`, which read a denormal in this run and now reads 1.0. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
+  | --- | --- | --- | --- |
+  | `PSP-CPU-COSTS-001` | `clock-*`, `cost-222-*`, `cost-333-*` (boot 424) | the cost of a single integer, FPU or VFPU instruction, of a load that hits the cache and of a write-back by range, which the readings can't tell from their noise; another console | MEASURED: 232 records and the done record, all PASS |
+
+  What it establishes (#6092):
+  - *How far a reading can be trusted.* An empty one takes about 44,500 cycles at 222 MHz and 43,500 at 333: that is the
+    price of the two kernel calls that read COP0 Count. The 15 readings of half the rows lie more than 1,700 cycles apart.
+    In 29 of the 110 rows the smallest reading is above the largest of the empty row at both clocks; the others say
+    nothing about their cost.
+  - *A row's own code is loaded anew at each reading* (inferred). The walk through 8 KiB of code costs about the same
+    whether the code cache was emptied or not. `div-32nop-mflo`, `div-40nop-mflo` and `fpu-div-24nop` take one cycle an instruction
+    and 62 or 66 for each 64 bytes of code, within 6 %, so they say nothing about a division. The loads and stores below
+    carry 4 to 8 cycles a unit of this.
+
+  Cycles a unit: the middle reading less the middle one of the empty row, by the units in it.
+
+  | What | Row | 222 MHz | 333 MHz |
+  | --- | --- | --- | --- |
+  | a load that misses the data cache, each address from the load before | `miss-chase` | 82 | 77 |
+  | the same, every load 4,160 bytes further | `miss-chase-far` | 95 | 91 |
+  | the same as the first, the cache full of changed lines | `miss-chase-dirty` | 79 | 79 |
+  | a load from each of 128 lines in a row | `miss-load-lines` | 73 | 71 |
+  | a store to each of 128 lines in a row | `miss-store-lines` | 101 | 92 |
+  | an uncached load, each address from the load before | `uncached-chase` | 61 | 57 |
+  | the same, every load 4,160 bytes further | `uncached-chase-far` | 77 | 75 |
+  | uncached loads of 64 words in a row | `uncached-load-words` | 48 | 56 |
+  | a load from eDRAM that misses the data cache | `vram-miss-chase` | 60 | 60 |
+  | an uncached load from eDRAM | `vram-uncached-chase` | 49 | 53 |
+  | a store to each of 128 lines of eDRAM | `vram-store-lines` | 68 | 60 |
+  | a jump to the next 64 bytes of code | `code-hit` | 62 | 66 |
+  | the same, the code cache emptied before | `code-miss` | 64 | 54 |
+  | `sceKernelGetThreadId` | `call-get-thread-id` | 151 | 197 |
+  | `sceKernelGetSystemTimeLow` | `call-system-time` | 161 | 172 |
+  | `sceKernelDcacheWritebackAll`, nothing changed | `writeback-all-clean` | 3,874 | 3,598 |
+  | the same, 16 KiB changed | `writeback-all-dirty` | 2,902 | 4,836 |
+  | `sceKernelDcacheWritebackInvalidateAll`, 16 KiB changed | `writeback-invalidate-all-dirty` | 1,598 | 1,336 |
+  | `sceKernelIcacheInvalidateAll` | `code-invalidate-all` | 5,392 | 5,558 |
+
+- **PSP-3000 run of `hle-font-faults` (2026-12-26), captured; it hung the console and is never run again**: one
+  PSP-3000, game context, one launch on boot 408 of `a5d6c0abb94c` (case 251,
+  `tests/fixtures/psp_oracle/probe_hle_measure.c`, #6094), with a game's font library resident. 25 records came, then
+  `sceFontOpenUserMemory` with a font's handle as the library never returned. No thread of the program ran again, the
+  guard thread of better priority included, while the kernel's heartbeat went on; the console needed a power cycle.
+  There is no completion record, so nothing here is a measurement.
+
+  | Call | What came back |
+  | --- | --- |
+  | `sceFontNewLib` without a function to free with | 0, error `0x80460003` |
+  | `sceFontOpenUserMemory` at NULL, or with a size of 0 | 0, error `0x80460003` |
+  | `sceFontOpenUserMemory` with 16 bytes, or half of the font | a handle, error 0 |
+  | `sceFontGetCharInfo`, `sceFontGetFontInfo`, `sceFontGetCharGlyphImage` with a NULL output | `0x80460003` |
+  | `sceFontGetCharGlyphImage` with the pixel format 5 or 255 | 0, and no byte is drawn |
+  | `sceFontGetFontInfo` on a closed font whose memory was cleared, or on zeros | `0x8046000b` |
+  | `sceFontClose` on such a font, on zeros, or on the library | 0 |
+  | `sceFontOpen` with a font as the library | 0, error `0x80460003` |
+  | `sceFontOpenUserMemory` with 4 KiB of zeros; an image without a buffer; a character of a cleared font, of zeros or of the library; an image of a cleared font or of the library; the library's info | `HANG` (the guard ended the thread) |
+
+- **PSP-3000 run of `vcodec-words` (2026-12-26 UTC), captured, not measured**: one PSP-3000, game context, one launch on
+  boot 414 of `a45e344a5fce` (case 160, `tests/fixtures/psp_oracle/probe.c`, #286): complete, 977 records, 96 PASS and
+  881 SKIP. The decoder refused the case's made-up pictures, so the rows that need a picture are SKIP and the runner did
+  not count the run as acceptance-eligible. The raw log stays private.
+
+  What came back; +n is the word at byte n of the context, or of the work area for the last calls:
+
+  | Call | Answer and words |
+  | --- | --- |
+  | `sceVideocodecOpen`, type 0 | 0; +0 `0x05100601`, +8 1, +24 `0x8344` |
+  | the same, type 1 | `0x80628001`; +0 `0x05100601`, +8 `0x80000000`, +24 `0x264c` |
+  | `sceVideocodecGetEDRAM` | 0; +92 the address, +20 the address rounded up to 64 |
+  | `sceVideocodecInit` | 0; +8 0, +12 the word at +20 for type 0 and 8 more for type 1 |
+  | `sceVideocodecSetMemory` | 0; no word changes |
+  | `sceVideocodecStop` with nothing decoded | `0x806201fe` for type 0, 0 for type 1 |
+  | `sceVideocodecDecode` of the made-up pictures, 480 and 464 wide | `0x80628001`; +8 -6 |
+  | `sceVideocodecStop` after that, `sceVideocodecReleaseEDRAM`, `sceVideocodecDelete` | 0; the release clears +20 and +92 |
+  | `sceAudiocodecCheckNeedMem` for `0x1000`, the halfword at +40 being 0 | `0x807f00fd`; +8 `0x20f`, +52 32000, +64 8 |
+  | the same with `0x5c28` | 0; +16 `0x7bc0`, +52 44100, +60 2, +64 `0x2e8` |
+  | the same with `0x5c5c` | 0; +16 `0x1f6c0`, +52 48000, +60 7, +64 `0x2e8` |
+  | the same for `0x1001` and `0x1002` | 0; +16 `0x3de0` and `0x3b68` |
+
+  `sceMpegBaseCscInit` returned 0. Nothing came back about a decoded picture, its eight bands or their colour conversion:
+  that needs a stream the decoder takes.
+
 - **PSP-3000 single-case run of `hle-io-seek-edges` (2026-11-11 UTC)**: one PSP-3000, XMB context, one launch on
   its own boot (boot 192) after the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). Firmware
   identity: console PSP-3000; system software 6.61 (operator-declared; `flash0:/vsh/etc/version.txt` read
@@ -1733,6 +3436,63 @@ One console is one data point; see §11. Nothing here closes issue #70
   - *`sceIoWriteAsync` of 4 bytes on a `PSP_O_RDONLY` descriptor* returns `0x80020323` at once and queues nothing,
     so no poll or wait was made; the close returns 0.
 
+- **PSP-3000 single-case run of `sas-key` (2026-12-25 UTC)**: one PSP-3000, game context (standalone PSPLink), one
+  launch on boot 374, 17:30:38 to 17:30:51 UTC, after the `transport-write` preflight passed. Firmware: system software
+  6.61, which PSPLink reports as 6.6.1; custom firmware ARK 5.3.1 (operator-declared). `sas-key` (case 218,
+  `run_sas_key` in `tests/fixtures/psp_oracle/probe.c`) at `972c8d53f`: complete, 13 of 13 records, acceptance-eligible
+  with 0 blockers, teardown PASS, no exception, runner status 0. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-25) |
+  | --- | --- | --- | --- |
+  | `PSP-SAS-005` | `sas-key-*` (boot 374) | sounds set over a PCM or noise voice, on a paused voice or in the release; what follows the first sound's end; other pitches; another console | MEASURED: 13 of 13 records |
+
+  The values are listed under [PSP-SAS-005 capture 2026-12-25](#psp-sas-005-capture-2026-12-25).
+
+- **PSP-3000 single-case run of `sas-next` (2026-12-26 UTC)**: the same PSP-3000, game context, one launch on boot 376,
+  started at 01:11:51 UTC, after an acceptance-eligible `transport-write`. System software 6.61, which PSPLink reports as
+  6.6.1; custom firmware ARK 5.3.1 (operator-declared). `sas-next` (case 219, `run_sas_next` in
+  `tests/fixtures/psp_oracle/probe.c`) at `3cac63e9f808`: complete, 12 of 12 records, acceptance-eligible, idle and no
+  exception afterwards. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
+  | --- | --- | --- | --- |
+  | `PSP-SAS-006` | `sas-next-*` (boot 376) | sounds set over a PCM or noise voice, on a paused voice or in the release; a key-off on a voice that is off for another reason than its sound's end (PSP-SAS-002 has it for one its envelope stopped); other pitches; another console | MEASURED: 12 of 12 records |
+
+  The values are listed under [PSP-SAS-006 capture 2026-12-26](#psp-sas-006-capture-2026-12-26).
+
+- **PSP-3000 single-case run of `sas-off` (2026-12-26 UTC)**: one PSP-3000, game context, one launch on boot 380.
+  `sas-off` (case 220, `run_sas_off` in `tests/fixtures/psp_oracle/probe.c`) at `8de513651dc8`: complete, 8 of 8
+  records, all PASS, acceptance-eligible. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
+  | --- | --- | --- | --- |
+  | `PSP-SAS-007` | `sas-off-*` (boot 380) | a key-off right after a key-on without a sound, with no grain between; a paused voice that is off or in its release; PCM and noise voices that play; another console | MEASURED: 8 of 8 records |
+
+  The values are listed under [PSP-SAS-007 capture 2026-12-26](#psp-sas-007-capture-2026-12-26).
+
+- **PSP-3000 single-case run of `at3-calls` (night of 2026-12-25 to 26 UTC)**: one PSP-3000, game context, one launch on
+  boot 386. `at3-calls` (case 222, `run_at3_calls` in `tests/fixtures/psp_oracle/probe.c`) at `b375f7430bfb`: complete,
+  227 of 227 records, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
+  | --- | --- | --- | --- |
+  | `PSP-AT3-004` | `at3-calls-*` (boot 386) | ATRAC3plus tracks; mono tracks; the halfway, second-buffer and seek calls; a loop count above 1 on a stream; another console | MEASURED: 227 of 227 records |
+
+  The values are listed under [PSP-AT3-004 capture 2026-12-26](#psp-at3-004-capture-2026-12-26).
+
+- **PSP-3000 single-case runs of `sas-rest` and `audio-chan` (night of 2026-12-25 to 26 UTC)**: one PSP-3000, game
+  context, one launch each. `sas-rest` (case 221, `run_sas_rest` in `tests/fixtures/psp_oracle/probe.c`) at
+  `8b0da842ec60` on boot 382: complete, 234 of 234 records, all PASS. `audio-chan` (case 223, `run_audio_chan`) at
+  `b375f7430bfb` on boot 384: complete, 8 of 8 records, all PASS, acceptance-eligible. The raw logs stay private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
+  | --- | --- | --- | --- |
+  | `PSP-SAS-008` | `sas-rest-*` (boot 382) | noise with a pitch or a pause; an effect with a delay or feedback set; a PCM voice at pitch 0; another console | MEASURED: 234 of 234 records |
+  | `PSP-HLE-AUDIO-CHAN-001` | `audio-chan-*` (boot 384) | the same calls while a thread waits; Output2 and SRC; a bad format while a block plays; another console | MEASURED: 8 of 8 records |
+
+  The values are listed under [PSP-SAS-008 capture 2026-12-26](#psp-sas-008-capture-2026-12-26) and
+  [PSP-HLE-AUDIO-CHAN-001 capture 2026-12-26](#psp-hle-audio-chan-001-capture-2026-12-26).
+
 - **PSP-3000 single-case run of `sas-mix` (2026-11-12 UTC)**: one PSP-3000, game context (entered from the XMB by one `nkctl --owner-present game-context` soft reset, the owner at the console), one launch on its own boot (boot 197) after the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). Firmware identity: console
   PSP-3000; system software 6.61 (operator-declared; `flash0:/vsh/etc/version.txt` read `release:6.61:` on
   2026-11-10); PSPLink `pspver` printed `0x06060110` ("6.6.1") in the game context on this boot, which the runner
@@ -1751,6 +3511,79 @@ One console is one data point; see §11. Nothing here closes issue #70
   | `PSP-SAS-003` | `sas-mix-*` (boot 197) | other volumes, mix gains, pitches and inputs; the XMB context; unloading SASCORE while a SAS core is initialised as a separate claim | MEASURED: 204 records and the done record, all PASS |
 
   The values are listed under [PSP-SAS-003 capture 2026-11-07](#psp-sas-003-capture-2026-11-07).
+
+- **PSP-3000 run of `sas-atrac3` (2026-12-23 UTC)**: one PSP-3000, game context (entered from the XMB by one nkctl
+  game-context soft reset, with the owner's approval), one launch on its own boot (boot 366) after the
+  `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). System software 6.61 (operator-declared; PSPLink
+  `pspver` reports 6.6.1 in the game context), PSPLink v3.2.1, custom firmware ARK-5 5.2.0 (operator-declared), case 214
+  in `tests/fixtures/psp_oracle/probe.c` at `b68586701` (`nakagawa_psp_oracle.prx` sha256
+  `2664bea02db328f377f7698b2a728cf5cd83409b0a7e736db829cb4cdb8f79ef`): 379 records and the done record, all PASS,
+  acceptance-eligible with 0 blockers. The case unloaded its three AV modules, and the PSP was idle afterwards. The raw
+  envelope and host0 log stay in the private run directory.
+  The case has the number 227 in this tree, because 214 is `sysclock-more` here. The cells are the same.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-23) |
+  | --- | --- | --- | --- |
+  | `PSP-SAS-004` | `sas-at3-*` (boot 366) | a null or unaligned context, a null buffer and frames that do not decode (the public recordings have these last two), the PCM buffer and the end flag of `sceAtracDecodeData` in state 0x10, `sceAtracDecodeData` on any track but the plain one, the sound of a stereo track, other grains and voices, the XMB context | MEASURED: 379 records and the done record, all PASS |
+
+  What it establishes (#322), beyond the public recordings pspautotests `audio/atrac/sas` and `sasstream`:
+  - *Answers.* A voice index of -1 or 32 gives `0x80420010` from all three calls. A bind on a voice that has an ATRAC3
+    source gives `0x80420040`, with the same or with another context; so do `__sceSasSetVoice` and
+    `__sceSasSetVoicePCM`. One context may be bound to two voices. `__sceSasSetNoise` returns 0 on such a voice and takes
+    its source away. `__sceSasConcatenateATRAC3` and `__sceSasUnsetATRAC3` on a voice without an ATRAC3 source give
+    `0x80420041`, on a VAG voice too. A bind over a VAG voice, playing or not, returns 0.
+  - *`__sceSasConcatenateATRAC3`* writes the address and the size into the context (secondBuffer, secondBufferByte) and
+    returns `0x80420042` while an address is waiting there. It takes sizes 0 and -1, an unaligned address, and a buffer
+    for a track that is all in memory: each returns 0.
+  - *`__sceSasSetVoiceATRAC3`* checks neither the context's state nor its channels: state 2 and a stereo track return 0.
+    It changes no word of the context. The first `__sceSasCore` sets buffer to 0 and nothing else, seven more change
+    nothing, and `__sceSasUnsetATRAC3` changes nothing.
+  - *sceAtrac calls on an ID in state 0x10.* `sceAtracDecodeData`, `sceAtracGetRemainFrame` and `sceAtracGetNextSample`
+    return `0x80630040`. The sample count and the next sample keep the -1 they were preset to. So does the word for the
+    remaining frames, but -1 is also a regular value of it, so that does not show that it was left alone. The end flag
+    and the PCM buffer of `sceAtracDecodeData` were not recorded. `sceAtracSetData` returns 0 and sets the state again.
+  - *`__sceSasInit`* unbinds a voice.
+  - *Samples.* All positions here count from 0. At pitch 0x1000 and full volume the output is 33 zeros and then the
+    decoded samples of the track, left and right alike, from sample (firstValidSample - 1) mod 1024 of the first frame
+    on: 68 for a fact delay of 0, 1023 for 955. That is not where `sceAtracDecodeData` starts: it drops (delay + 69)
+    mod 1024 samples (`PSP-AT3-003`, #3703), so it starts at sample 69 for a delay of 0 and at sample 0 for 955. The
+    case decodes only the plain track (delay 0) with it. There its output is the SAS output from output sample 34 on;
+    output sample 33 is one that it never returns. For a delay of 955 the two starts are 1023 samples apart. The 34
+    follows from the two measured starts; it was not read again from the raw envelope. The 33 zeros are there at pitch
+    0x800 and 0x1800 too. Every second output sample is then exactly one of the plain run's, one source sample further
+    at 0x800 and three further at 0x1800.
+  - *The end.* All frames are played, whatever the fact chunk's sample count. After the last one the voice is silent,
+    stays on at its height, and its end flag stays 0. `__sceSasSetKeyOn` then returns `0x80420016`, as while it plays.
+  - *Key-off and pause.* After a key-off the release runs out, the height is 0 and the end flag 1. A key-on after that
+    returns 0, but the voice stays silent and ended. The first grain of a pause still has sound, the next ones have none,
+    and after it the voice goes on with the very samples the pause held back.
+  - *A track in two parts,* the cut in the middle of a frame. Setting the first part makes sceAtrac step over frame 0, so
+    the voice starts with frame 1 and frame 0 is not heard. That puts it 1024 samples, four grains, ahead of the track
+    in one part: grain g of `stream` stands against grain g + 4 of `whole`, both counted from 0. This shift follows
+    from the two starts; it was not read again from the raw envelope. At that shift the first grains differ and the
+    later ones are equal, also over the cut (inside frame 8, which sounds in grains 27 to 31 of `stream`): no sample
+    is lost or repeated there. Which grain is the first equal one is open. The capture's note says "the fifth"
+    (index 4, against 8 of `whole`); a host model with the project's vendored decoder, started without frame 0,
+    gives index 5, against 9 (emulator-derived, no PSP evidence). The hashes in the raw envelope decide it. If the
+    second part comes only after the first has run out, the voice is silent and then plays all remaining frames, but
+    the samples are no longer in step with the grains of the undivided run.
+
+  The runtime still refuses these three calls (`h_SasUnsupportedVoice`). Nothing in it changes with this record.
+- **PSP-3000 single-case runs of `sas-rev`, `sas-rev-set` and `sas-voice` (2026-12-26 UTC)**: one PSP-3000, game context,
+  one launch each; all three complete and acceptance-eligible, every record PASS. `sas-rev` (case 224, `run_sas_rev` in
+  `tests/fixtures/psp_oracle/probe.c`) at `fcddb5d100cc` on boot 428: 1221 of 1221 records. `sas-rev-set` (case 225) at the
+  same commit on boot 430: 771 of 771. `sas-voice` (case 226) at `fd187908bd87` on boot 432: 916 of 916. Both
+  commits are no ancestors of this tree, but the cases' source is the same. The raw logs stay private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
+  | --- | --- | --- | --- |
+  | `PSP-SAS-009` | `sas-rev-*` (boot 428) | more than one voice in an effect; other grain sizes and sample rates; another console | MEASURED: 1221 of 1221 records |
+  | `PSP-SAS-010` | `sas-rev-set-*` (boot 430) | the samples behind the hashes of the 45 effect cells after `sas-rev-set-t7-d001-f127`, where the probe's store was full; which call makes a volume step; a delay or feedback changed while an echo sounds; another console | MEASURED: 771 of 771 records |
+  | `PSP-SAS-012` | `sas-voice-*` (boot 432) | other grain sizes and sample rates; a pitch above `0x1000` on a PCM sound that plays once; another console | MEASURED: 916 of 916 records |
+
+  The values are listed under
+  [PSP-SAS-009 and PSP-SAS-010 captures 2026-12-26](#psp-sas-009-and-psp-sas-010-captures-2026-12-26) and
+  [PSP-SAS-012 capture 2026-12-26](#psp-sas-012-capture-2026-12-26).
 
 - **PSP-3000 single-case run of `sas-adsr` (2026-11-13 UTC)**: one PSP-3000, game context (entered from the XMB by
   one `nkctl --owner-present game-context` soft reset, the owner at the console), one launch on its own boot (boot 208)
@@ -1823,6 +3656,9 @@ One console is one data point; see §11. Nothing here closes issue #70
   close's answer and the ARK-5 version does not. Not measured: the game context under ARK-5 5.1.0, a launch
   without PSPLink (under PSPLink the three handles are its tty), a close of the Stdin or Stderr handle, and any
   other console or system software.
+
+  The runtime uses the game result `0x80020325` for closing Stdout and leaves it open (#2397). The three UIDs
+  name the same streams as descriptors 0, 1 and 2. A read from Stdin was not tested on the PSP.
 
 - **PSP-3000 single-case run of `hle-std-handles` in the game context (2026-11-12 UTC)**: one PSP-3000, game
   context (entered from the XMB by one `nkctl --owner-present game-context` soft reset, the owner at the console),
@@ -2180,6 +4016,115 @@ One console is one data point; see §11. Nothing here closes issue #70
   - In all four the other 12 words of M200 kept the sentinel and C000 was unchanged: at `.t` and `.q` both forms
     read two source lanes and write four, as at `.p`.
 
+- **PSP run of `hle-module-calls-edge` (2026-12-26 UTC)**: PSP-3000 (operator-declared model), pspver 6.6.1, custom firmware
+  ARK-5.3.1, boot 412, game context, one launch of case 243 built from `4c5ed6e2e9b9` (branch
+  `claude/psp-modules-threads-20261225`), 13 records and the done record, all PASS, no hang. The helper module of case 242 has a `module_start` and a `module_stop` of its own. The probe
+  declares no SDK version. The raw records stay in the private campaign directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-MODULE-CALLS-002` | `me-busy-start`, `me-busy-stop`, `me-args-kernel`, `me-start-own`, `me-unload-own`, `me-live-thread`, `me-self-stop`, `me-self-stop-args`, `me-self-stop-refused` | `me-load-cut-52` and `me-load-cut-512` (`0x80020148`, see `PSP-HLE-MODULE-CALLS-001`); `me-path-kernel` (`0x80010002`) and `me-option-kernel` (`0x80020132`) depend on what the kernel's memory held; start and stop during a running entry; another SDK version | MEASURED (one run) |
+
+  | Situation | PSP result |
+  | --- | --- |
+  | `sceKernelUnloadModule` 10 ms into a `module_start` of 60 ms on another thread | came back after 63 ms with `0x80020138`: it waited, and the module was started by then; the start answered the UID and wrote 0 |
+  | the same during a `module_stop` of 60 ms | came back after 62 ms with the UID: it waited, and the stopped module went; the stop answered 0 |
+  | `sceKernelStartModule` of a stopped module | `0x80020001`, status not written |
+  | start, stop and `sceKernelGetModuleIdByAddress` after the unload | `0x8002012e`, status not written |
+  | start with an argument block at `0x88000000` | `0x800200d3`, status not written; the module stays loaded (stop `0x80020134`, unload the UID) |
+  | the probe starts its own, started module | `0x80020001`, status not written |
+  | the probe unloads its own module | `0x80020138` |
+  | stop and unload of a module whose own thread sleeps | stop 0, unload the UID; the thread is still there, waiting, and can be terminated |
+  | the module's own thread calls `sceKernelStopUnloadSelfModuleWithStatus(0x11, 0, NULL, &status, NULL)` | the call does not return; `module_stop` ran once with (0, NULL) and its 0 went to `status`; the module is gone, and the thread that waited for the caller got `0x11` |
+  | the same with 8 argument bytes, `module_stop` returning `0x44` | answers `0x80020138`, `status` is `0x44`, `module_stop` got a copy of the 8 bytes; the module stays started and stops and unloads normally afterwards |
+  | the same, `module_stop` returning 1 | answers `0x80020136`, `status` is 1; the module stays started |
+
+  Each `module_stop` ran on a thread of its own with priority `0x20`, stack `0x40000` and attribute `0x800000ff`, and
+  `sceKernelGetModuleId` there and on the module's own thread answered the module's UID.
+
+- **PSP runs of `hle-thread-time-calls`, the same with SDK 6.06 declared, and `hle-module-calls` (2026-12-26 UTC)**: the
+  console and firmware of boot 412 above; boots 438 (case 240), 442 (case 244) and 440 (case 241), built from
+  `4c5ed6e2e9b9`, game context, one launch each, 58, 59 and 56 records and the done records, all PASS, no hang. The raw
+  records stay in the private campaign directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-THREAD-TIME-001` | case 240: `tt-wait-never-started`, `tt-wait-ended-0x77`, `tt-wait-ended-minus-17`, `tt-wait-ended-0`, `tt-wait-gone`, `tt-wait-self`, `tt-wait-uid-0`, `tt-wait-uid-minus-1`, `tt-wait-uid-sema`, `tt-wait-running`, `tt-wait-running-negative`, `tt-wait-exit-delete`, `tt-wait-timeout-10ms`, `tt-wait-timeout-0`, `tt-wait-timeout-200`, `tt-wait-wakeup`, `tt-wait-release`, `tt-wait-terminate`, `tt-wait-terminate-delete`, `tt-wait-suspend`, `tt-wait-delete-refused`, `tt-wait-three-waiters`, `tt-cb-one`, `tt-cb-two`, `tt-cb-plain-wait`, `tt-cb-pending`, `tt-cb-pending-ended`, `tt-cb-pending-bad-uid`, `tt-cb-returns-1`, `tt-cb-target-ends-inside`, `tt-cb-timeout-inside`, `tt-cb-timeout-after`, `tt-cb-timeout-0`, `tt-dispatch-off`, `tt-interrupts-off`, `tt-alarm-handler`, `tt-libc-clock`, `tt-libc-time`, `tt-libc-second` | `tt-wait-timeout-1` left 1 of 1 µs, one reading; `tt-cache-*`; an ended thread in a handler; the plain form without dispatch | MEASURED (one run) |
+  | `PSP-HLE-THREAD-TIME-002` | case 244, SDK 6.06 declared: `tt-wait-wakeup` and the other five rows with a waiter, `tt-libc-clock`, `tt-libc-time`, `tt-exit-uid-minus-1`, `tt-exit-uid-thread`, `tt-exit-uid-deleted`, `tt-exit-first`, `tt-exit-same-again`, `tt-exit-second`, `tt-exit-bad-after-good`, `tt-exit-uid-0`, `tt-exit-first-again`, `tt-exit-other-thread`, `tt-exit-delete-registered` | from which SDK version on; the wait type of the plain form and of other CB waits | MEASURED (one run) |
+  | `PSP-HLE-MODULE-CALLS-001` | case 241: `mc-id-no-module`, `mc-id-by-address`, `mc-unload-loaded`, `mc-load-opt-low`, `mc-load-opt-high`, `mc-load-opt-flags-1`, `mc-load-opt-position-9`, `mc-load-opt-partition-9`, `mc-load-opt-size-0`, `mc-load-opt-size-16`, `mc-start-where`, `mc-start-again`, `mc-start-unloaded`, `mc-start-result-1`, `mc-start-result-2`, `mc-start-result-0x1234`, `mc-start-result-minus-1`, `mc-start-result-0x80020001`, `mc-start-opt-plain`, `mc-start-opt-zeros`, `mc-start-opt-size-0`, `mc-start-opt-size-16`, `mc-start-opt-stack-0x10`, `mc-start-opt-priority-5`, `mc-start-opt-priority-0x7f`, `mc-start-opt-partition-9`, `mc-stop-loaded`, `mc-stop-again`, `mc-stop-unloaded`, `mc-stop-result-1`, `mc-stop-result-2`, `mc-stop-result-minus-1`, `mc-stop-option`, `mc-unload-loaded`, `mc-unload-loaded`, `mc-unload-started`, `mc-unload-again`, `mc-wrong-uid-minus-1`, `mc-wrong-uid-0x7fffffff`, `mc-wrong-uid-thread`, `mc-wrong-uid-0`, `mc-load-missing`, `mc-load-no-device`, `mc-load-empty-path`, `mc-load-no-colon`, `mc-load-garbage`, `mc-load-empty-file` | another SDK version, see the next row | MEASURED (one run) |
+  | `PSP-HLE-MODULE-CALLS-003` | case 245 (boot 450, 57 records and the done record, all PASS, no hang), SDK 6.06 declared: the rows of case 241 that the row above cites | from which SDK version on a wrong option size is refused | MEASURED (one run) |
+
+  `sceKernelWaitThreadEndCB`:
+
+  | Situation | PSP result |
+  | --- | --- |
+  | a pending callback, an unknown thread | `0x80020198`, and the callback stays pending |
+  | a pending callback, an ended thread | the callback runs, then the exit status; the timeout word is untouched |
+  | a callback of 30 ms from 10 ms on, the thread ends at 20 ms | the exit status after 40 ms, 290 of 300 ms left: the time left is that when the callback began |
+  | the same from 5 ms on with a timeout of 15 ms | `0x800201a8` after 35 ms, 10 ms left |
+  | the waiter is suspended, the thread ends at 80 ms, the waiter is resumed at 110 ms | the exit status, 220 of 300 ms left |
+  | dispatch or interrupts off, a running or an ended thread | `0x800201a7`, timeout untouched |
+  | in an alarm handler, a running thread | `0x80020064`, timeout untouched |
+  | `sceKernelReferThreadStatus` of a waiter | wait type 9, with SDK 6.06 declared `0x109`; the wait's id is the thread's UID |
+
+  The libc clocks, in both runs: `sceKernelLibcClock` is the low word of `sceRtcGetCurrentTick`; `sceKernelLibcTime` is
+  the seconds since 1970 in UTC; `sceKernelLibcGettimeofday` gives the seconds since midnight UTC (`0x544f`, where the
+  time was `0x6b2f57cf`) and a timezone record of 0 and 0, although the console's local time is five hours behind UTC.
+  Both runs were on one UTC day, 26 December, about 6 minutes apart: what the seconds do at the next midnight is not
+  measured. The runtime counts on from the midnight before the program started, without a jump.
+
+  Modules, beyond what the entries around this one have:
+
+  | Situation | PSP result |
+  | --- | --- |
+  | `sceKernelGetModuleIdByAddress` of 0, 4, `0x04000000`, `0x08000000`, `0x0c000000`, or a module's address with `0x40000000` | `0x8002012e` |
+  | the same of `0x88000000`, `0xfffffffc`, or a module's address with `0x80000000` | `0x800200d3` |
+  | load option position 9; partition 9 | `0x800200d8`; `0x80020132` |
+  | load or start option of size 0 or 16 with no SDK version; with SDK 6.06 declared | loaded or started; `0x800201bc`, no status, and the module to start stays loaded |
+  | start option stack `0x10`; priority 5 or `0x7f`; partition 9 | `0x80020194`; `0x80020193`; `0x80020132`; no status, the module stays loaded |
+  | load of a missing file or folder, an empty path, a path with no device; an unknown device | `0x80010002`; `0x80020321` |
+  | load of a file of 64 bytes `0x4e`; of an empty file | `0x80020148`; `0x80020130` |
+
+  With SDK 6.06 declared every other code of case 241 is the same. Between no version and 6.06 nothing is measured: the
+  runtime refuses a load or start option of another size from 2.08 on, the limit in uOFW's
+  `src/kd/modulemgr/loadModuleChecks_inline.h`, and names it on stderr.
+
+  Not modelled: the last row of the table, and the cut-off files of case 243. The runtime doesn't read a file the title's manifest
+  does not declare: such a module is served by the host, whatever the file holds.
+
+- **PSP-3000 run of a module-result test program (2026-12-25)**: PSP-3000 on custom firmware 6.61, operator-declared
+  model, XMB context, one run, no hang. The program is not one of this harness's cases: it loads a helper module whose
+  `module_start` and `module_stop` return the value it asks for, and keeps a weak import (attribute `0x0009`) of an
+  export of that helper. Neither the program nor its raw output is in this repository.
+
+  | Evidence id | Covers | Not covered | Outcome (2026-12-25) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-MODULE-RESULT-001` | results 1, 2, `0xffffffff` and `0x80001234` of `module_start` and of `module_stop`; a call into the module after its start failed; a second load of the same file | starting the second copy while the first one runs; the game context; an import that is not weak; another console | MEASURED (one run) |
+
+  | `module_start` returned | `sceKernelStartModule` | status word |
+  | --- | --- | --- |
+  | 1 | 0 | 1 |
+  | 2 | 2 | 2 |
+  | `0xffffffff`, `0x80001234` | `0x800200d2` | `0x800200d2` |
+
+  The module is gone each time, and a later stop or unload of its UID answers `0x8002012e`. The import stub is back in
+  its unlinked form (`0x0000054c`, `0x00000000`), as it was before the first load. A call through it answers
+  `0x8002013a`, and the program goes on.
+
+  | `module_stop` returned | `sceKernelStopModule` | status word |
+  | --- | --- | --- |
+  | 1 | `0x80020136` | 1 |
+  | 2 | 2 | 2 |
+  | `0xffffffff`, `0x80001234` | `0x800200d2` | `0x800200d2` |
+
+  The module stays and can be called, and `sceKernelUnloadModule` answers `0x80020138`. The same file can be loaded a
+  second time and gets a UID of its own. Once `module_stop` returns 0, the stop and the unload work.
+
+  The runtime gives the same answers. It links an import by its NID and does not write the stub's words, so only the
+  call shows the unlinked state. A second load of the same file gets a UID and an image of its own here too. A
+  module with a fixed link address has no second place, so its second load is still refused with `0x80020002`; that
+  is the runtime's own limit ([#704](https://github.com/Jstar269/nakagawa-recomp/issues/704)), not a PSP answer.
+
 - **PSP-3000 single-case run of `hle-module-nostart` (2026-12-08)**: PSP-3000 6.61 measurement. Firmware 6.61
   (`pspver` reports 6.6.0 in the XMB context), PSPLink v3.2.1, operator-declared model PSP-3000, XMB context, one
   launch on its own boot (boot 302) at `ef9efd3df`, 18 records and the done record, all PASS, teardown PASS, no
@@ -2376,7 +4321,8 @@ One console is one data point; see §11. Nothing here closes issue #70
   `vfpu-unmodeled` (#326): no instruction raised an exception and every form executed; the two passes agree.
   `vcrs.s`, `vcrs.p` and `vcrs.q` execute and write one, two and four words (lane 3 of `vcrs.q` is 0; VFPU_CC is
   unchanged). `vcmov` with imm3 7 (`0xd2a70000`, `0xd2a701ff`, `0xd2a7808f`) changed no register word at VFPU_CC
-  `0x00`, `0x3f` or `0x15`, and `0xd2bfff00` moved three lanes unconditionally at all three. `mfvc` of control 255
+  `0x00`, `0x3f` or `0x15`, and `0xd2bfff00` moved three lanes unconditionally at all three: condition 7 is always
+  clear, and both lanes read it so (`check_vcmov_condition_seven`). `mfvc` of control 255
   returns 0, and `mtvc` to control 255 changes none of controls 0-15. `vsgn.q`, `vt4444.p`/`.t`, `vbfy1.s`/`.t` and
   `vbfy2.p` write result words with and without a negate-all S prefix. After the launch the PSP did not answer
   PSPLink and needed its watchdog to recover; the last words run were the control-255 `mtvc`, so those words stay
@@ -2439,6 +4385,122 @@ One console is one data point; see §11. Nothing here closes issue #70
     never two.
   - *Drain:* after the last return the rest length reaches 0 within about one block, and `sceAudioChRelease` then
     returns 0.
+
+- **PSP-3000 single-case run of `hle-audio-rest-short` (night of 2026-12-25 to 26 UTC)**: one PSP-3000, game context,
+  one launch on boot 378. Case 206 (`tests/fixtures/psp_oracle/probe_hle_measure.c`) at `a45e344a5fce`: complete, 171 of
+  171 records, all PASS, acceptance-eligible. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-AUDIO-REST-002` | `audio-short-ch256-*`, `audio-short-ch768-*`, `audio-short-out2-256-*`, `audio-short-out2-768-*`, `audio-short-src768-*`, `hle-audio-rest-short-done` (boot 378) | mono channels, other sizes or frequencies, several channels at once, non-blocking output | MEASURED (`hle-audio-rest-short`) |
+
+  32 back-to-back blocking outputs on each channel, with the rest length read right after each return (#2361, #6095).
+  The first three outputs, the time each call took in microseconds and the frames left:
+
+  | Channel | First output | Second | Third |
+  | --- | --- | --- | --- |
+  | regular, 256 frames | 116, 192 left | 4371, 256 left | 5790, 256 left |
+  | regular, 768 frames | 133, 704 left | 15983, 768 left | 17408, 768 left |
+  | Output2, 256 frames | 48, 256 left | 5834, 256 left | 5800, 256 left |
+  | Output2, 768 frames | 68, 768 left | 17442, 768 left | 17398, 768 left |
+  | SRC, 768 frames at 44100 Hz | 69, 768 left | 17439, 768 left | 17410, 768 left |
+
+  - *One block is left* at each return, on all three kinds of channel, and a call takes one block's time (5805 us for
+    256 frames, 17415 us for 768). Every later output reads as the third.
+  - *A regular channel's first output* leaves 64 frames less, and the second returns when those 192 or 704 frames have
+    played (4354 and 15964 us). So the 64 frames are out of the queue and are not only left out of the count.
+
+- **PSP-3000 single-case run of `ge-tex-cache` (2026-12-26 UTC)**: game context, one launch on boot 392, commit
+  `acad7c488d90`, case 280 of `tests/fixtures/psp_oracle/probe_ge_sample.c`. 309 records and the done record, all PASS
+  and acceptance-eligible; no list timed out and the console was clean afterwards. One console, one launch. The raw
+  records stay in the private campaign directory. From the run's envelope and log: model label PSP-3000, recorded by
+  the operator; system software 6.61 (the device reports 6.6.1); custom firmware ARK 5.3.1; source commit binding
+  MATCH. The `transport-write` preflight was staged at 03:22:46 UTC and passed. The launch lay between the full
+  check at 03:24:12 UTC and the end with status 0 at 03:24:46 UTC. An earlier attempt on this boot stopped before any
+  launch.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26, `acad7c488d90`) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-TEXCACHE-001` | `ram-*`, `vram-*`, `big-*`, `clut-*`, `t8-*`, `rtt-*`, `over-*`, `xfer-*`, `line-*`, `k1-*` (103 cells, by the old, new, third and other texels of their second picture) and `ge-tex-cache-done` (boot 392) | other formats than 8888 texels and T8 with an 8888 palette, mip levels, bilinear reads, a palette in another format, a page read under another format or size, a break of 50 ms for VRAM, a new frame on the display between two draws, the XMB context, another console, the wait timings | MEASURED (`ge-tex-cache`) |
+
+  Each cell draws a texture, rewrites it, does one thing or nothing and draws it again (#5676, #3311). "Old" is a
+  texel as it was at the first draw. Memory held every new texel before the second draw, except in the `cn` cells; it
+  was not counted where the GE itself made the change. No texel was ever anything but old, new or, in the `over`
+  cells, the second picture's.
+  - *A page that was read stays old* (1024 of 1024 texels of a 4 KiB page): in the same list and in the next one, in
+    main memory and in VRAM, whether the CPU stored it past its cache or through it with a write-back. In main memory
+    also 50 ms later.
+  - *TEXFLUSH ends that*: every texel of a rewritten page was new, in all cells whose data had reached memory. One
+    cell is an exception, the block transfer below.
+  - *What does not end it*: TEXSYNC, the same texture address set again, and another address set and then the first
+    again without a draw in between.
+  - *Other textures push it out, somewhere above 8 KiB and by 16 KiB at the latest.* After a draw of another texture
+    of 1, 2, 4 or 8 KiB the page was all old, after one of 16 KiB all new; the same for a page of 1 KiB. No size in
+    between was asked. A page of 32 KiB was all new at its second draw, with and without a TEXFLUSH.
+  - *The size does not follow from these cells.* A cache that gives each address one place of its own is out: in main memory
+    the other texture lay exactly 16 KiB before the page. `PSP-GE-TEXCACHE-002` asked in steps of 1 KiB: it is the 9th KiB of
+    others that starts to push a page out. The pixels of the other texture were not read back.
+  - *One texel brings in 4 x 8 texels* (8888: 128 bytes), those of columns 4 to 7 and rows 0 to 7 for texel (5, 3):
+    eight rows of a linear page, 16 bytes of each, and the same 4 x 8 texels of a swizzled one. One row brought in its
+    eight rows, one column its four columns.
+  - *A palette is read by CLUTLOAD alone.* A rewritten palette showed after a CLUTLOAD, with and without a TEXFLUSH,
+    and not after a TEXFLUSH alone or its address set again. A T8 page that was read keeps its *indices*: the new
+    palette showed on it without a TEXFLUSH, new indices only after one.
+  - *What the GE draws* is as old to a texture that was read as what the CPU stores (`rtt`, `over-warm`), also in the
+    next list, until a TEXFLUSH. A region that was not read before shows what was drawn last without one: also the
+    rows that a second frame buffer over the same bytes drew (`over-cold`, `PSP-GE-RTT-001`'s cold fetch).
+  - *A block transfer does not hold up the draw behind it.* With a TEXFLUSH right behind the transfer in the same
+    list, 140 of 512 texels were old, all in texel rows 24 to 31; with the draw in a list of its own, none. The
+    transfer was most likely still running. A race: the number is this one run's. TEXSYNC behind a
+    transfer: `PSP-GE-TEXCACHE-002`.
+  - *Stores that stay in the CPU's cache* are not seen, with a TEXFLUSH or without. In the `cn-flush` cells 52 to 128
+    of 1024 texels were new, mostly in runs of 16 texels (64 bytes): most likely lines that the CPU's cache wrote back
+    in the meantime.
+
+- **PSP-3000 single-case run of `ge-tex-cache-2` (2026-12-26 UTC)**: game context, one launch on boot 434, commit
+  `f8c129fac6b0`, case 281 of `tests/fixtures/psp_oracle/probe_ge_sample.c`. 214 records and the done record, all PASS and
+  acceptance-eligible; no list timed out and the console was clean afterwards. One console, one launch. The raw log stays
+  in the private campaign directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26, `f8c129fac6b0`) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-TEXCACHE-002` | `cap-*`, `capv-*`, `cap1-*`, `lru*`, `alias-*`, `as-*`, `ctx-*`, `t4-*`, `t8-*`, `t16-*`, `t32-*`, `565-*`, `dxt1-*`, `dxt3-*`, `dxt5-*`, `xf-*` (107 cells) and `ge-tex-cache-2-done` (boot 434) | 5551 and 4444 texels, mip levels, bilinear reads, a DXT page of less than 4 KiB, 9 and 10 KiB in VRAM and in other formats than 8888, the wait timings | MEASURED (`ge-tex-cache-2`) |
+
+  Each cell reads a page of texels after a TEXFLUSH, the CPU rewrites it past its cache, and a second list reads it again
+  with something in between and no TEXFLUSH. "Old" is a texel as it was at the first read.
+  - *Up to 8 KiB of other texels leave a page alone; more than 8 don't.* A 4 KiB page of 8888 in main memory: all old after
+    8 KiB of others, half old after 9 (rows 8 to 15 and 24 to 31), all new after 10 to 16. A 1 KiB page: all new after 9 to
+    15 KiB (all old after 8: `PSP-GE-TEXCACHE-001`). In VRAM all new after 11 to 13; 9 and 10 were not asked there. 4 KiB
+    pages in 4, 8, 16 and 32 bits: all old after 4 and 8 KiB of their own format, all new after 12 and 16.
+  - *What was read last stays.* With 8 KiB of others, the page again and 8 KiB more, the page was all old.
+  - *No fixed places that repeat every 16 KiB*: eight pieces of 1 KiB, each a multiple of 16 KiB behind the page's first,
+    left it all old.
+  - *How large the cache is does not follow.* A 4 KiB page that outlasts 8 KiB of others needs 12 KiB if what was read
+    longest ago goes first, but then a 1 KiB page would outlast 9 to 11 KiB, and it does not. Caches of up to 20 KiB with one
+    to 64 sets, chosen by plain address bits, and either order were tried against these cells, read row by row: none fits them all.
+  - *One texel brings in 16 bytes of each of eight rows*, 128 bytes, in every plain format: 32 texels in 32 bits, 64 in 16,
+    128 in 8 and 256 in 4.
+  - *DXT is kept unpacked*, as far as the cells show: one texel brings in 4 x 8 texels in DXT1, DXT3 and DXT5, as many as
+    of 32 bits. The 4 KiB pages of `dxt*-o4` to `-o16` are 16 or 32 KiB unpacked, more than stays by itself, and were all
+    new; how much else pushes out a small DXT texture is not measured.
+  - *The cache goes by address and bytes, not by the texture's description.* The same bytes read as 565, with half the
+    buffer width, swizzled or as a smaller texture still show old texels: all of them as 565, swizzled and smaller, half
+    of them at the other width. A page read as 565 and then as 8888 is all old. Between 8 and 32 or 4 bits part or all of
+    the texels were neither the old nor the new ones: a T8 page read as 8888 showed `0x151515` in every texel, where its
+    words are `0x0a150a15`.
+  - *A GE context*: a list with a context of its own that comes first, or an empty one between the two, and the page is
+    all new; on the second list alone it changes nothing.
+  - *TEXSYNC waits for a block transfer.* A TEXFLUSH right behind the transfer in the same list left 100 or 104 of 4,096
+    texels old in each of eight runs, all in the first 20 columns of rows 1 to 7. With a TEXSYNC before the TEXFLUSH or behind
+    it, or 256 NOPs before it, none in eight runs each.
+
+- **PSP-3000 triangle on boot 265 (2026-11-30)**. Case 193 ran in standalone PSPLink with no
+  framebuffer on display. The GE finished the list and went idle. The probe restored the context
+  and all 256 words. Issue #343, comment 7289343145, gives the build and PRX in the corpus.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-11-30, `b553caffd`) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-PIXEL-001` | `solid-triangle-8888-v1-guard`, `solid-triangle-8888-v1-input`, `solid-triangle-8888-v1-draw`, `solid-triangle-8888-v1-restore`, `solid-triangle-8888-v1-r*`, `solid-triangle-8888-v1-done` | other triangles or scanout states | MEASURED (`solid-triangle-8888-v1`) |
 
 - **PSP-3000 single-case run of the `ge-rtt` probe on commit `cb3702cf` (2026-11-06)**: system software 6.61,
   ARK-5.1.0 (owner); `pspver` 6.6.0, the firmware declared to the runner. PSPLink 3.2.1, operator-declared model
@@ -4312,9 +6374,313 @@ gt-done
 ge-timing-done
 ```
 
+### VFPU prefixes pspautotests records
+
+Not a run of this project's probes, so no evidence id: the `.expected` files of pspautotests `49ed32cd`
+`tests/cpu/vfpu`, recorded on a PSP (issue #5706). `check_pspautotests_prefixes` in
+`tests/native/vfpu_interp_selftest.c` pins their rows, and both lanes share the rules in `src/rt/recomp.h`.
+S, T and D are the words `vpfxs`, `vpfxt` and `vpfxd` leave pending.
+
+| Form | Rule the rows fix | Rows |
+| --- | --- | --- |
+| `vrcp`, `vrsq`, `vsin`, `vcos`, `vexp2`, `vlog2`, `vsqrt`, `vasin`, `vnrcp`, `vnsin`, `vrexp2`, `vdiv` | A prefix acts on the last lane only, by the fields of lane 0, as on `.s` | `prefix_sat`, `prefix_consume` |
+| `vadd.s/.p/.t` and the last lane above | A swizzle that names a lane past the width writes +0 | `prefix_ctrl`, `prefix_sat` |
+| `vscl` | T applies, but its swizzle is the scalar's own row, a constant's index too (the rows have a scalar in row 0) | `prefix_consume`, `prefixes` |
+| `vcrs.t` | The S swizzle is ignored and the negate applies | `prefix_consume` |
+| `vneg`, `vabs` | A negated lane stays negated; `vabs` takes the absolute value under the negate | `prefix_consume` |
+| `vone`, `vidt` | The S negate applies to the constant | `prefix_consume` |
+| `vsat1` | Its own [-1:1] replaces the D saturation | `prefix_consume` |
+| `vbfy1` | T applies under the form's own swizzle | `prefix_consume` |
+| `vdot`, `vhdp`, `vfad`, `vavg` | A constant pair in a lane past the width joins the sum; `vfad` and `vavg` keep T's abs bits and take D | `prefix_lanes`, `prefix_consume` |
+| `vuc2i.s`, `vc2i.s`, `vus2i`, `vs2i`, `vh2f`, `vf2h` | S acts on the raw word, T changes nothing, D saturates each result word as a float | `prefix_unpack`, `prefix_consume` |
+
+Three rules without a prefix come from the same files. With the angle in a destination register, `vrot.p`, `vrot.t`
+and `vrot.q` write the sine and zero lanes first and take the cosine of what that register then holds (`vrot`).
+This order is inferred for `.s`. When the destination of `vcrsp.t` overlaps S, it writes z, then y, then x, each
+reading S as it is by then (`overlap_vcrsp`). A product below the smallest normal is a zero of its sign even where
+rounding would reach the smallest normal (`fcr31`).
+
+`PSP-VFPU-PREFIX-002` (69 forms, most at `.q`) and `PSP-VFPU-PREFIX-003` (64 more, the pair, triple and matrix
+widths) fix the rules of the other forms; `check_vfpu_prefix_forms_measured` holds their rows as digests. What no row
+covers is refused, or extended by a rule and listed here.
+
+Refused by name in both lanes. These need a PSP read:
+
+- a prefix on the second encoding of `vmscl`;
+- a prefix on a size no assembler writes: `vmmov.s`, `vmscl.s`, and a transform of a size other than its own two;
+- an integer unpack or a pair pack whose S swizzle leaves the width (it replays an earlier word of the prefix unit).
+
+What a prefix does on `vmscl` or `vmmov` whose destination holds a lane of the source or the scalar is recorded in
+`PSP-VFPU-PREFIX-004` ([VFPU prefix forms](#vfpu-prefix-forms)).
+
+Extended by rule and not recorded. `check_lane_past_width_is_zero` and `check_prefix_constants_a_form_selects` pin the
+first two in both lanes:
+
+- the +0 of a lane past the width where the form has no record at that width: `vsub.s`, `vsub.t`, `vmul.s`, `vmul.p`,
+  `vmov.s`, `vsat0.s`, `vsat0.p`, `vsat1.s`, `vmin.s`, `vmax.p`, `vslt.s`, `vscmp.p`, `vcmovf.s`, `vcmovf.p`, and
+  `vscl.s`, `vscl.t` and `vmscl.p` where 0 times the scalar is -0 or a NaN; in `vcmovt` and `vcmovf` under the
+  conditions 2 to 5; and, under a negate bit, at the widths that only pspautotests recorded, but for `vadd` and `vneg.t`;
+- `vabs.q` of a constant;
+- `vqmul.q` with a destination that overlaps T without being it;
+- the order of the writes over an operand in `vrcp` at `.p` and `.t`, in the other functions of the last lane, in
+  `vdiv.p`, `vdiv.t` and `vhtfm2` to `vhtfm4`; and, under a prefix, in `vmmul.p`, `vmmul.t`, `vtfm2.p`, `vtfm3.t`,
+  `vmscl.p`, `vmscl.t` and `vmmov.p`;
+- the same order in `vmmul`, `vmscl` and `vmmov` with a transposed destination: every recorded one that lies over an
+  operand has a plain one.
+
+A constant in T of `vscl`, or of the last column of `vmscl`, is the one that the scalar's own row selects, also with the
+scalar in rows 1 to 3. `PSP-VFPU-PREFIX-004` measured that, and PPSSPP does the same (hrydgard/ppsspp
+`bbdc8a8f9847ba777056e8f11f9406cc1c8e18c0`, `Int_VScl` and `Int_Vmscl`).
+
+PPSSPP `e454d4986d547aa8d6ac6a52cd858a0d49ff00c9` is no second source for these recorded cells, where it gives another
+result: a lane past the width in `vneg` (-0), a `vcmov` lane where only the operand it does not take is past the width
+(it takes the other one), a negate on `y` of T in `vdet` (it cancels the form's own), an infinity facing a lane past
+the width in `vdet`, `vtfm` and `vhtfm` (a NaN), and `vcrsp.t` or `vqmul.q` onto an operand (all operands read first).
+
+### VFPU prefix forms
+
+`PSP-VFPU-PREFIX-002` (PSP-3000, boot 455, 2026-12-27, `087a794175ad`, case `vfpu-prefix-forms`, #326 and #5706) measured
+69 forms, each without a prefix over three operand sets (row `n`) and under eight `vpfxs`, eight
+`vpfxt` and eight `vpfxd` or combined words over two of them (rows `s0` to `d1`).
+`check_vfpu_prefix_forms_measured` in `tests/native/vfpu_interp_selftest.c` lists the exact words and row digests.
+The digests omit the `stop_s` and `stop_d` cells where a swizzle outside the width replays an earlier prefix-unit
+word. Both execution paths refuse those cells.
+
+```text
+prefixes-st prefixes-d operands-float operands-compare operands-word
+vsgn-q-n vsgn-q-s0 vsgn-q-s1 vsgn-q-t0 vsgn-q-t1 vsgn-q-d0 vsgn-q-d1
+vbfy1-p-n vbfy1-p-s0 vbfy1-p-s1 vbfy1-p-t0 vbfy1-p-t1 vbfy1-p-d0 vbfy1-p-d1
+vbfy1-q-n vbfy1-q-s0 vbfy1-q-s1 vbfy1-q-t0 vbfy1-q-t1 vbfy1-q-d0 vbfy1-q-d1
+vbfy2-q-n vbfy2-q-s0 vbfy2-q-s1 vbfy2-q-t0 vbfy2-q-t1 vbfy2-q-d0 vbfy2-q-d1
+vsrt1-q-n vsrt1-q-s0 vsrt1-q-s1 vsrt1-q-t0 vsrt1-q-t1 vsrt1-q-d0 vsrt1-q-d1
+vsrt2-q-n vsrt2-q-s0 vsrt2-q-s1 vsrt2-q-t0 vsrt2-q-t1 vsrt2-q-d0 vsrt2-q-d1
+vsrt3-q-n vsrt3-q-s0 vsrt3-q-s1 vsrt3-q-t0 vsrt3-q-t1 vsrt3-q-d0 vsrt3-q-d1
+vsrt4-q-n vsrt4-q-s0 vsrt4-q-s1 vsrt4-q-t0 vsrt4-q-t1 vsrt4-q-d0 vsrt4-q-d1
+vfad-p-n vfad-p-s0 vfad-p-s1 vfad-p-t0 vfad-p-t1 vfad-p-d0 vfad-p-d1
+vfad-t-n vfad-t-s0 vfad-t-s1 vfad-t-t0 vfad-t-t1 vfad-t-d0 vfad-t-d1
+vfad-q-n vfad-q-s0 vfad-q-s1 vfad-q-t0 vfad-q-t1 vfad-q-d0 vfad-q-d1
+vavg-p-n vavg-p-s0 vavg-p-s1 vavg-p-t0 vavg-p-t1 vavg-p-d0 vavg-p-d1
+vavg-t-n vavg-t-s0 vavg-t-s1 vavg-t-t0 vavg-t-t1 vavg-t-d0 vavg-t-d1
+vavg-q-n vavg-q-s0 vavg-q-s1 vavg-q-t0 vavg-q-t1 vavg-q-d0 vavg-q-d1
+vocp-p-n vocp-p-s0 vocp-p-s1 vocp-p-t0 vocp-p-t1 vocp-p-d0 vocp-p-d1
+vocp-q-n vocp-q-s0 vocp-q-s1 vocp-q-t0 vocp-q-t1 vocp-q-d0 vocp-q-d1
+vsocp-s-n vsocp-s-s0 vsocp-s-s1 vsocp-s-t0 vsocp-s-t1 vsocp-s-d0 vsocp-s-d1
+vsocp-p-n vsocp-p-s0 vsocp-p-s1 vsocp-p-t0 vsocp-p-t1 vsocp-p-d0 vsocp-p-d1
+vwbn-s-n vwbn-s-s0 vwbn-s-s1 vwbn-s-t0 vwbn-s-t1 vwbn-s-d0 vwbn-s-d1
+vrcp-q-n vrcp-q-s0 vrcp-q-s1 vrcp-q-t0 vrcp-q-t1 vrcp-q-d0 vrcp-q-d1
+vnrcp-q-n vnrcp-q-s0 vnrcp-q-s1 vnrcp-q-t0 vnrcp-q-t1 vnrcp-q-d0 vnrcp-q-d1
+vrexp2-q-n vrexp2-q-s0 vrexp2-q-s1 vrexp2-q-t0 vrexp2-q-t1 vrexp2-q-d0 vrexp2-q-d1
+vf2h-p-n vf2h-p-s0 vf2h-p-s1 vf2h-p-t0 vf2h-p-t1 vf2h-p-d0 vf2h-p-d1
+vf2h-q-n vf2h-q-s0 vf2h-q-s1 vf2h-q-t0 vf2h-q-t1 vf2h-q-d0 vf2h-q-d1
+vf2iz-q-n vf2iz-q-s0 vf2iz-q-s1 vf2iz-q-t0 vf2iz-q-t1 vf2iz-q-d0 vf2iz-q-d1
+vdet-p-n vdet-p-s0 vdet-p-s1 vdet-p-t0 vdet-p-t1 vdet-p-d0 vdet-p-d1
+vsbn-s-n vsbn-s-s0 vsbn-s-s1 vsbn-s-t0 vsbn-s-t1 vsbn-s-d0 vsbn-s-d1
+vcrs-t-n vcrs-t-s0 vcrs-t-s1 vcrs-t-t0 vcrs-t-t1 vcrs-t-d0 vcrs-t-d1
+vhdp-q-n vhdp-q-s0 vhdp-q-s1 vhdp-q-t0 vhdp-q-t1 vhdp-q-d0 vhdp-q-d1
+vscl-q-n vscl-q-s0 vscl-q-s1 vscl-q-t0 vscl-q-t1 vscl-q-d0 vscl-q-d1
+vdiv-q-n vdiv-q-s0 vdiv-q-s1 vdiv-q-t0 vdiv-q-t1 vdiv-q-d0 vdiv-q-d1
+vcmovt-q-1-n vcmovt-q-1-s0 vcmovt-q-1-s1 vcmovt-q-1-t0 vcmovt-q-1-t1 vcmovt-q-1-d0 vcmovt-q-1-d1
+vcmovt-q-6-n vcmovt-q-6-s0 vcmovt-q-6-s1 vcmovt-q-6-t0 vcmovt-q-6-t1 vcmovt-q-6-d0 vcmovt-q-6-d1
+vqmul-q-n vqmul-q-s0 vqmul-q-s1 vqmul-q-t0 vqmul-q-t1 vqmul-q-d0 vqmul-q-d1
+vcrsp-t-n vcrsp-t-s0 vcrsp-t-s1 vcrsp-t-t0 vcrsp-t-t1 vcrsp-t-d0 vcrsp-t-d1
+vrot-q-n vrot-q-s0 vrot-q-s1 vrot-q-t0 vrot-q-t1 vrot-q-d0 vrot-q-d1
+vtfm4-q-n vtfm4-q-s0 vtfm4-q-s1 vtfm4-q-t0 vtfm4-q-t1 vtfm4-q-d0 vtfm4-q-d1
+vhtfm4-q-n vhtfm4-q-s0 vhtfm4-q-s1 vhtfm4-q-t0 vhtfm4-q-t1 vhtfm4-q-d0 vhtfm4-q-d1
+vsge-q-n vsge-q-s0 vsge-q-s1 vsge-q-t0 vsge-q-t1 vsge-q-d0 vsge-q-d1
+vslt-q-n vslt-q-s0 vslt-q-s1 vslt-q-t0 vslt-q-t1 vslt-q-d0 vslt-q-d1
+vscmp-q-n vscmp-q-s0 vscmp-q-s1 vscmp-q-t0 vscmp-q-t1 vscmp-q-d0 vscmp-q-d1
+vt4444-q-n vt4444-q-s0 vt4444-q-s1 vt4444-q-t0 vt4444-q-t1 vt4444-q-d0 vt4444-q-d1
+vt5551-q-n vt5551-q-s0 vt5551-q-s1 vt5551-q-t0 vt5551-q-t1 vt5551-q-d0 vt5551-q-d1
+vt5650-q-n vt5650-q-s0 vt5650-q-s1 vt5650-q-t0 vt5650-q-t1 vt5650-q-d0 vt5650-q-d1
+vh2f-s-n vh2f-s-s0 vh2f-s-s1 vh2f-s-t0 vh2f-s-t1 vh2f-s-d0 vh2f-s-d1
+vh2f-p-n vh2f-p-s0 vh2f-p-s1 vh2f-p-t0 vh2f-p-t1 vh2f-p-d0 vh2f-p-d1
+vc2i-s-n vc2i-s-s0 vc2i-s-s1 vc2i-s-t0 vc2i-s-t1 vc2i-s-d0 vc2i-s-d1
+vuc2i-s-n vuc2i-s-s0 vuc2i-s-s1 vuc2i-s-t0 vuc2i-s-t1 vuc2i-s-d0 vuc2i-s-d1
+vus2i-s-n vus2i-s-s0 vus2i-s-s1 vus2i-s-t0 vus2i-s-t1 vus2i-s-d0 vus2i-s-d1
+vus2i-p-n vus2i-p-s0 vus2i-p-s1 vus2i-p-t0 vus2i-p-t1 vus2i-p-d0 vus2i-p-d1
+vs2i-s-n vs2i-s-s0 vs2i-s-s1 vs2i-s-t0 vs2i-s-t1 vs2i-s-d0 vs2i-s-d1
+vs2i-p-n vs2i-p-s0 vs2i-p-s1 vs2i-p-t0 vs2i-p-t1 vs2i-p-d0 vs2i-p-d1
+vi2uc-q-n vi2uc-q-s0 vi2uc-q-s1 vi2uc-q-t0 vi2uc-q-t1 vi2uc-q-d0 vi2uc-q-d1
+vi2c-q-n vi2c-q-s0 vi2c-q-s1 vi2c-q-t0 vi2c-q-t1 vi2c-q-d0 vi2c-q-d1
+vi2us-p-n vi2us-p-s0 vi2us-p-s1 vi2us-p-t0 vi2us-p-t1 vi2us-p-d0 vi2us-p-d1
+vi2us-q-n vi2us-q-s0 vi2us-q-s1 vi2us-q-t0 vi2us-q-t1 vi2us-q-d0 vi2us-q-d1
+vi2s-p-n vi2s-p-s0 vi2s-p-s1 vi2s-p-t0 vi2s-p-t1 vi2s-p-d0 vi2s-p-d1
+vi2s-q-n vi2s-q-s0 vi2s-q-s1 vi2s-q-t0 vi2s-q-t1 vi2s-q-d0 vi2s-q-d1
+vi2f-q-n vi2f-q-s0 vi2f-q-s1 vi2f-q-t0 vi2f-q-t1 vi2f-q-d0 vi2f-q-d1
+vrndi-s-n vrndi-s-s0 vrndi-s-s1 vrndi-s-t0 vrndi-s-t1 vrndi-s-d0 vrndi-s-d1
+vrndi-q-n vrndi-q-s0 vrndi-q-s1 vrndi-q-t0 vrndi-q-t1 vrndi-q-d0 vrndi-q-d1
+vrndf1-s-n vrndf1-s-s0 vrndf1-s-s1 vrndf1-s-t0 vrndf1-s-t1 vrndf1-s-d0 vrndf1-s-d1
+vrndf1-q-n vrndf1-q-s0 vrndf1-q-s1 vrndf1-q-t0 vrndf1-q-t1 vrndf1-q-d0 vrndf1-q-d1
+vrndf2-q-n vrndf2-q-s0 vrndf2-q-s1 vrndf2-q-t0 vrndf2-q-t1 vrndf2-q-d0 vrndf2-q-d1
+vrnds-s-n vrnds-s-s0 vrnds-s-s1 vrnds-s-t0 vrnds-s-t1 vrnds-s-d0 vrnds-s-d1
+vmmov-q-n vmmov-q-s0 vmmov-q-s1 vmmov-q-t0 vmmov-q-t1 vmmov-q-d0 vmmov-q-d1
+vmidt-q-n vmidt-q-s0 vmidt-q-s1 vmidt-q-t0 vmidt-q-t1 vmidt-q-d0 vmidt-q-d1
+vmscl-q-n vmscl-q-s0 vmscl-q-s1 vmscl-q-t0 vmscl-q-t1 vmscl-q-d0 vmscl-q-d1
+vmmul-q-n vmmul-q-s0 vmmul-q-s1 vmmul-q-t0 vmmul-q-t1 vmmul-q-d0 vmmul-q-d1
+vfpu-prefix-forms-done
+```
+
+`PSP-VFPU-PREFIX-003` (PSP-3000, boot 463, 2026-12-28 UTC, case `vfpu-prefix-widths`, the same issues) measured 66 more
+words the same way: the pair, triple and matrix widths of these forms, the forms with no earlier record under a
+prefix, and `vcrsp.t` and `vqmul.q` written over an operand. The same test holds the rows of 64 of them. The rules of
+the other two, `vsbz.s` and `vlgb.s`, come from `PSP-VFPU-PREFIX-004`.
+
+```text
+prefixes-st prefixes-d operands-float operands-compare operands-word
+vdiv-t-n vdiv-t-s0 vdiv-t-s1 vdiv-t-t0 vdiv-t-t1 vdiv-t-d0 vdiv-t-d1
+vscl-t-n vscl-t-s0 vscl-t-s1 vscl-t-t0 vscl-t-t1 vscl-t-d0 vscl-t-d1
+vhdp-p-n vhdp-p-s0 vhdp-p-s1 vhdp-p-t0 vhdp-p-t1 vhdp-p-d0 vhdp-p-d1
+vhdp-t-n vhdp-t-s0 vhdp-t-s1 vhdp-t-t0 vhdp-t-t1 vhdp-t-d0 vhdp-t-d1
+vdet-t-n vdet-t-s0 vdet-t-s1 vdet-t-t0 vdet-t-t1 vdet-t-d0 vdet-t-d1
+vdet-q-n vdet-q-s0 vdet-q-s1 vdet-q-t0 vdet-q-t1 vdet-q-d0 vdet-q-d1
+vdot-p-n vdot-p-s0 vdot-p-s1 vdot-p-t0 vdot-p-t1 vdot-p-d0 vdot-p-d1
+vdot-t-n vdot-t-s0 vdot-t-s1 vdot-t-t0 vdot-t-t1 vdot-t-d0 vdot-t-d1
+vsge-t-n vsge-t-s0 vsge-t-s1 vsge-t-t0 vsge-t-t1 vsge-t-d0 vsge-t-d1
+vslt-t-n vslt-t-s0 vslt-t-s1 vslt-t-t0 vslt-t-t1 vslt-t-d0 vslt-t-d1
+vscmp-t-n vscmp-t-s0 vscmp-t-s1 vscmp-t-t0 vscmp-t-t1 vscmp-t-d0 vscmp-t-d1
+vmin-t-n vmin-t-s0 vmin-t-s1 vmin-t-t0 vmin-t-t1 vmin-t-d0 vmin-t-d1
+vmax-t-n vmax-t-s0 vmax-t-s1 vmax-t-t0 vmax-t-t1 vmax-t-d0 vmax-t-d1
+vsbn-s-word-n vsbn-s-word-s0 vsbn-s-word-s1 vsbn-s-word-t0 vsbn-s-word-t1 vsbn-s-word-d0 vsbn-s-word-d1
+vmov-t-n vmov-t-s0 vmov-t-s1 vmov-t-t0 vmov-t-t1 vmov-t-d0 vmov-t-d1
+vabs-t-n vabs-t-s0 vabs-t-s1 vabs-t-t0 vabs-t-t1 vabs-t-d0 vabs-t-d1
+vneg-t-n vneg-t-s0 vneg-t-s1 vneg-t-t0 vneg-t-t1 vneg-t-d0 vneg-t-d1
+vsat0-t-n vsat0-t-s0 vsat0-t-s1 vsat0-t-t0 vsat0-t-t1 vsat0-t-d0 vsat0-t-d1
+vsat1-t-n vsat1-t-s0 vsat1-t-s1 vsat1-t-t0 vsat1-t-t1 vsat1-t-d0 vsat1-t-d1
+vidt-p-n vidt-p-s0 vidt-p-s1 vidt-p-t0 vidt-p-t1 vidt-p-d0 vidt-p-d1
+vidt-q-n vidt-q-s0 vidt-q-s1 vidt-q-t0 vidt-q-t1 vidt-q-d0 vidt-q-d1
+vzero-q-n vzero-q-s0 vzero-q-s1 vzero-q-t0 vzero-q-t1 vzero-q-d0 vzero-q-d1
+vone-q-n vone-q-s0 vone-q-s1 vone-q-t0 vone-q-t1 vone-q-d0 vone-q-d1
+vrcp-p-n vrcp-p-s0 vrcp-p-s1 vrcp-p-t0 vrcp-p-t1 vrcp-p-d0 vrcp-p-d1
+vrcp-t-n vrcp-t-s0 vrcp-t-s1 vrcp-t-t0 vrcp-t-t1 vrcp-t-d0 vrcp-t-d1
+vnrcp-t-n vnrcp-t-s0 vnrcp-t-s1 vnrcp-t-t0 vnrcp-t-t1 vnrcp-t-d0 vnrcp-t-d1
+vnsin-q-n vnsin-q-s0 vnsin-q-s1 vnsin-q-t0 vnsin-q-t1 vnsin-q-d0 vnsin-q-d1
+vrexp2-t-n vrexp2-t-s0 vrexp2-t-s1 vrexp2-t-t0 vrexp2-t-t1 vrexp2-t-d0 vrexp2-t-d1
+vsgn-p-n vsgn-p-s0 vsgn-p-s1 vsgn-p-t0 vsgn-p-t1 vsgn-p-d0 vsgn-p-d1
+vsgn-t-n vsgn-t-s0 vsgn-t-s1 vsgn-t-t0 vsgn-t-t1 vsgn-t-d0 vsgn-t-d1
+vocp-t-n vocp-t-s0 vocp-t-s1 vocp-t-t0 vocp-t-t1 vocp-t-d0 vocp-t-d1
+vf2iz-t-n vf2iz-t-s0 vf2iz-t-s1 vf2iz-t-t0 vf2iz-t-t1 vf2iz-t-d0 vf2iz-t-d1
+vi2f-t-n vi2f-t-s0 vi2f-t-s1 vi2f-t-t0 vi2f-t-t1 vi2f-t-d0 vi2f-t-d1
+vcmovt-t-1-n vcmovt-t-1-s0 vcmovt-t-1-s1 vcmovt-t-1-t0 vcmovt-t-1-t1 vcmovt-t-1-d0 vcmovt-t-1-d1
+vcmovt-t-6-n vcmovt-t-6-s0 vcmovt-t-6-s1 vcmovt-t-6-t0 vcmovt-t-6-t1 vcmovt-t-6-d0 vcmovt-t-6-d1
+vrndi-p-n vrndi-p-s0 vrndi-p-s1 vrndi-p-t0 vrndi-p-t1 vrndi-p-d0 vrndi-p-d1
+vrndi-t-n vrndi-t-s0 vrndi-t-s1 vrndi-t-t0 vrndi-t-t1 vrndi-t-d0 vrndi-t-d1
+vrndf1-p-n vrndf1-p-s0 vrndf1-p-s1 vrndf1-p-t0 vrndf1-p-t1 vrndf1-p-d0 vrndf1-p-d1
+vrndf1-t-n vrndf1-t-s0 vrndf1-t-s1 vrndf1-t-t0 vrndf1-t-t1 vrndf1-t-d0 vrndf1-t-d1
+vrndf2-s-n vrndf2-s-s0 vrndf2-s-s1 vrndf2-s-t0 vrndf2-s-t1 vrndf2-s-d0 vrndf2-s-d1
+vsbz-s-n vsbz-s-s0 vsbz-s-s1 vsbz-s-t0 vsbz-s-t1 vsbz-s-d0 vsbz-s-d1
+vlgb-s-n vlgb-s-s0 vlgb-s-s1 vlgb-s-t0 vlgb-s-t1 vlgb-s-d0 vlgb-s-d1
+vcst-t-n vcst-t-s0 vcst-t-s1 vcst-t-t0 vcst-t-t1 vcst-t-d0 vcst-t-d1
+vcst-q-n vcst-q-s0 vcst-q-s1 vcst-q-t0 vcst-q-t1 vcst-q-d0 vcst-q-d1
+vrot-p-n vrot-p-s0 vrot-p-s1 vrot-p-t0 vrot-p-t1 vrot-p-d0 vrot-p-d1
+vrot-t-n vrot-t-s0 vrot-t-s1 vrot-t-t0 vrot-t-t1 vrot-t-d0 vrot-t-d1
+vtfm2-p-n vtfm2-p-s0 vtfm2-p-s1 vtfm2-p-t0 vtfm2-p-t1 vtfm2-p-d0 vtfm2-p-d1
+vhtfm2-p-n vhtfm2-p-s0 vhtfm2-p-s1 vhtfm2-p-t0 vhtfm2-p-t1 vhtfm2-p-d0 vhtfm2-p-d1
+vtfm3-t-n vtfm3-t-s0 vtfm3-t-s1 vtfm3-t-t0 vtfm3-t-t1 vtfm3-t-d0 vtfm3-t-d1
+vhtfm3-t-n vhtfm3-t-s0 vhtfm3-t-s1 vhtfm3-t-t0 vhtfm3-t-t1 vhtfm3-t-d0 vhtfm3-t-d1
+vcrsp-t-ds-n vcrsp-t-ds-s0 vcrsp-t-ds-s1 vcrsp-t-ds-t0 vcrsp-t-ds-t1 vcrsp-t-ds-d0 vcrsp-t-ds-d1
+vcrsp-t-dt-n vcrsp-t-dt-s0 vcrsp-t-dt-s1 vcrsp-t-dt-t0 vcrsp-t-dt-t1 vcrsp-t-dt-d0 vcrsp-t-dt-d1
+vqmul-q-ds-n vqmul-q-ds-s0 vqmul-q-ds-s1 vqmul-q-ds-t0 vqmul-q-ds-t1 vqmul-q-ds-d0 vqmul-q-ds-d1
+vqmul-q-dt-n vqmul-q-dt-s0 vqmul-q-dt-s1 vqmul-q-dt-t0 vqmul-q-dt-t1 vqmul-q-dt-d0 vqmul-q-dt-d1
+vmmov-p-n vmmov-p-s0 vmmov-p-s1 vmmov-p-t0 vmmov-p-t1 vmmov-p-d0 vmmov-p-d1
+vmmov-t-n vmmov-t-s0 vmmov-t-s1 vmmov-t-t0 vmmov-t-t1 vmmov-t-d0 vmmov-t-d1
+vmidt-p-n vmidt-p-s0 vmidt-p-s1 vmidt-p-t0 vmidt-p-t1 vmidt-p-d0 vmidt-p-d1
+vmidt-t-n vmidt-t-s0 vmidt-t-s1 vmidt-t-t0 vmidt-t-t1 vmidt-t-d0 vmidt-t-d1
+vmzero-t-n vmzero-t-s0 vmzero-t-s1 vmzero-t-t0 vmzero-t-t1 vmzero-t-d0 vmzero-t-d1
+vmzero-q-n vmzero-q-s0 vmzero-q-s1 vmzero-q-t0 vmzero-q-t1 vmzero-q-d0 vmzero-q-d1
+vmone-p-n vmone-p-s0 vmone-p-s1 vmone-p-t0 vmone-p-t1 vmone-p-d0 vmone-p-d1
+vmone-q-n vmone-q-s0 vmone-q-s1 vmone-q-t0 vmone-q-t1 vmone-q-d0 vmone-q-d1
+vmscl-p-n vmscl-p-s0 vmscl-p-s1 vmscl-p-t0 vmscl-p-t1 vmscl-p-d0 vmscl-p-d1
+vmscl-t-n vmscl-t-s0 vmscl-t-s1 vmscl-t-t0 vmscl-t-t1 vmscl-t-d0 vmscl-t-d1
+vmmul-p-n vmmul-p-s0 vmmul-p-s1 vmmul-p-t0 vmmul-p-t1 vmmul-p-d0 vmmul-p-d1
+vmmul-t-n vmmul-t-s0 vmmul-t-s1 vmmul-t-t0 vmmul-t-t1 vmmul-t-d0 vmmul-t-d1
+vfpu-prefix-widths-done
+```
+
+`PSP-VFPU-PREFIX-004` (PSP-3000, 2026-12-29 UTC, boot 504, probe case `vfpu-prefix-rest`, issue #326) asked for the cells
+that the lists in "VFPU prefixes pspautotests records" had left open: 48 forms the same way, `vcmp` at every width with
+all its 16 conditions, and `vsbz.s` and `vlgb.s` over 32 words. The rows `-m` hold the whole matrix.
+
+- **`vcmp`** compares a lane, of all four at every width, when both operands come from inside the width or from a
+  constant. Only those lanes' condition bits are written, and the any and all bits go over them. With no such lane
+  `VFPU_CC` stays as it was.
+- **A destination that lies over an operand.** In these forms a PSP works from the last step to the first. It writes each
+  result before the next step reads, and the first step uses the prefixes up. The rows have `vrcp.q`, `vdiv.q` and
+  `vtfm4.q`, lane by lane; `vmmul.q`, the last lane of every column first, from the last column to the first; and
+  `vmscl.q`, `vmmov.t` and `vmmov.q`, column by column. Not every form does this: the cells of issue #40 have `vcrs.t`,
+  which reads both operands before it writes.
+- **`vsbz.s`** leaves zeros, denormals and NaNs as they are. Every other word, an infinity too, gives `0x3F800000` with
+  the word's mantissa, without its sign.
+- **`vlgb.s`** gives the exponent less 127 as a float: -infinity for a zero or a denormal, an infinity as it is, and for
+  a NaN its sign, `0x7F800000` and the lowest seven bits of its mantissa in bits 16 to 22.
+
+The 91 cells of issue #40, without a prefix, follow the same orders: `vmmul.p`, `.t` and `.q`, `vtfm2.p`, `vtfm3.t`,
+`vtfm4.q`, `vmscl.p`, `.t` and `.q`, and `vmmov.p` and `.t`. Only they show that `vmmul` goes by lanes and not by
+columns; the rows here fit both.
+
+The other cells confirm what had been extended by a rule, the constant in T of `vscl` and `vmscl` too. The interpreter
+and the generated code follow all of these rules.
+
+```text
+prefixes-st prefixes-d operands-float operands-compare operands-word
+values vsbz-s-values vlgb-s-values
+vcmp-s-n vcmp-s-s0 vcmp-s-s1 vcmp-s-t0 vcmp-s-t1 vcmp-s-d0 vcmp-s-d1
+vcmp-p-n vcmp-p-s0 vcmp-p-s1 vcmp-p-t0 vcmp-p-t1 vcmp-p-d0 vcmp-p-d1
+vcmp-t-n vcmp-t-s0 vcmp-t-s1 vcmp-t-t0 vcmp-t-t1 vcmp-t-d0 vcmp-t-d1
+vcmp-q-n vcmp-q-s0 vcmp-q-s1 vcmp-q-t0 vcmp-q-t1 vcmp-q-d0 vcmp-q-d1
+vsub-p-n vsub-p-s0 vsub-p-s1 vsub-p-t0 vsub-p-t1 vsub-p-d0 vsub-p-d1
+vmul-t-n vmul-t-s0 vmul-t-s1 vmul-t-t0 vmul-t-t1 vmul-t-d0 vmul-t-d1
+vscl-p-n vscl-p-s0 vscl-p-s1 vscl-p-t0 vscl-p-t1 vscl-p-d0 vscl-p-d1
+vmov-p-n vmov-p-s0 vmov-p-s1 vmov-p-t0 vmov-p-t1 vmov-p-d0 vmov-p-d1
+vneg-s-n vneg-s-s0 vneg-s-s1 vneg-s-t0 vneg-s-t1 vneg-s-d0 vneg-s-d1
+vneg-p-n vneg-p-s0 vneg-p-s1 vneg-p-t0 vneg-p-t1 vneg-p-d0 vneg-p-d1
+vabs-s-n vabs-s-s0 vabs-s-s1 vabs-s-t0 vabs-s-t1 vabs-s-d0 vabs-s-d1
+vabs-p-n vabs-p-s0 vabs-p-s1 vabs-p-t0 vabs-p-t1 vabs-p-d0 vabs-p-d1
+vsat1-p-n vsat1-p-s0 vsat1-p-s1 vsat1-p-t0 vsat1-p-t1 vsat1-p-d0 vsat1-p-d1
+vmax-s-n vmax-s-s0 vmax-s-s1 vmax-s-t0 vmax-s-t1 vmax-s-d0 vmax-s-d1
+vmin-p-n vmin-p-s0 vmin-p-s1 vmin-p-t0 vmin-p-t1 vmin-p-d0 vmin-p-d1
+vsge-s-n vsge-s-s0 vsge-s-s1 vsge-s-t0 vsge-s-t1 vsge-s-d0 vsge-s-d1
+vsge-p-n vsge-p-s0 vsge-p-s1 vsge-p-t0 vsge-p-t1 vsge-p-d0 vsge-p-d1
+vslt-p-n vslt-p-s0 vslt-p-s1 vslt-p-t0 vslt-p-t1 vslt-p-d0 vslt-p-d1
+vscmp-s-n vscmp-s-s0 vscmp-s-s1 vscmp-s-t0 vscmp-s-t1 vscmp-s-d0 vscmp-s-d1
+vcmovt-s-0-n vcmovt-s-0-s0 vcmovt-s-0-s1 vcmovt-s-0-t0 vcmovt-s-0-t1 vcmovt-s-0-d0 vcmovt-s-0-d1
+vcmovt-s-1-n vcmovt-s-1-s0 vcmovt-s-1-s1 vcmovt-s-1-t0 vcmovt-s-1-t1 vcmovt-s-1-d0 vcmovt-s-1-d1
+vcmovt-p-6-n vcmovt-p-6-s0 vcmovt-p-6-s1 vcmovt-p-6-t0 vcmovt-p-6-t1 vcmovt-p-6-d0 vcmovt-p-6-d1
+vcmovt-t-0-n vcmovt-t-0-s0 vcmovt-t-0-s1 vcmovt-t-0-t0 vcmovt-t-0-t1 vcmovt-t-0-d0 vcmovt-t-0-d1
+vcmovf-t-1-n vcmovf-t-1-s0 vcmovf-t-1-s1 vcmovf-t-1-t0 vcmovf-t-1-t1 vcmovf-t-1-d0 vcmovf-t-1-d1
+vcmovf-t-6-n vcmovf-t-6-s0 vcmovf-t-6-s1 vcmovf-t-6-t0 vcmovf-t-6-t1 vcmovf-t-6-d0 vcmovf-t-6-d1
+vtfm2-p-n vtfm2-p-s0 vtfm2-p-s1 vtfm2-p-t0 vtfm2-p-t1 vtfm2-p-d0 vtfm2-p-d1
+vhtfm2-p-n vhtfm2-p-s0 vhtfm2-p-s1 vhtfm2-p-t0 vhtfm2-p-t1 vhtfm2-p-d0 vhtfm2-p-d1
+vtfm3-t-n vtfm3-t-s0 vtfm3-t-s1 vtfm3-t-t0 vtfm3-t-t1 vtfm3-t-d0 vtfm3-t-d1
+vhtfm3-t-n vhtfm3-t-s0 vhtfm3-t-s1 vhtfm3-t-t0 vhtfm3-t-t1 vhtfm3-t-d0 vhtfm3-t-d1
+vscl-t-r1-n vscl-t-r1-s0 vscl-t-r1-s1 vscl-t-r1-t0 vscl-t-r1-t1 vscl-t-r1-d0 vscl-t-r1-d1
+vscl-q-r1-n vscl-q-r1-s0 vscl-q-r1-s1 vscl-q-r1-t0 vscl-q-r1-t1 vscl-q-r1-d0 vscl-q-r1-d1
+vscl-q-r2-n vscl-q-r2-s0 vscl-q-r2-s1 vscl-q-r2-t0 vscl-q-r2-t1 vscl-q-r2-d0 vscl-q-r2-d1
+vscl-q-r3-n vscl-q-r3-s0 vscl-q-r3-s1 vscl-q-r3-t0 vscl-q-r3-t1 vscl-q-r3-d0 vscl-q-r3-d1
+vrcp-q-03-n vrcp-q-03-s0 vrcp-q-03-s1 vrcp-q-03-t0 vrcp-q-03-t1 vrcp-q-03-d0 vrcp-q-03-d1
+vrcp-q-30-n vrcp-q-30-s0 vrcp-q-30-s1 vrcp-q-30-t0 vrcp-q-30-t1 vrcp-q-30-d0 vrcp-q-30-d1
+vdiv-q-s03-n vdiv-q-s03-s0 vdiv-q-s03-s1 vdiv-q-s03-t0 vdiv-q-s03-t1 vdiv-q-s03-d0 vdiv-q-s03-d1
+vdiv-q-s30-n vdiv-q-s30-s0 vdiv-q-s30-s1 vdiv-q-s30-t0 vdiv-q-s30-t1 vdiv-q-s30-d0 vdiv-q-s30-d1
+vdiv-q-t03-n vdiv-q-t03-s0 vdiv-q-t03-s1 vdiv-q-t03-t0 vdiv-q-t03-t1 vdiv-q-t03-d0 vdiv-q-t03-d1
+vqmul-q-s03-n vqmul-q-s03-s0 vqmul-q-s03-s1 vqmul-q-s03-t0 vqmul-q-s03-t1 vqmul-q-s03-d0 vqmul-q-s03-d1
+vcrsp-t-t02-n vcrsp-t-t02-s0 vcrsp-t-t02-s1 vcrsp-t-t02-t0 vcrsp-t-t02-t1 vcrsp-t-t02-d0 vcrsp-t-t02-d1
+vtfm4-q-dt-n vtfm4-q-dt-s0 vtfm4-q-dt-s1 vtfm4-q-dt-t0 vtfm4-q-dt-t1 vtfm4-q-dt-d0 vtfm4-q-dt-d1
+vtfm4-q-ds-n vtfm4-q-ds-s0 vtfm4-q-ds-s1 vtfm4-q-ds-t0 vtfm4-q-ds-t1 vtfm4-q-ds-d0 vtfm4-q-ds-d1
+vmscl-q-r2-n vmscl-q-r2-s0 vmscl-q-r2-s1 vmscl-q-r2-t0 vmscl-q-r2-t1 vmscl-q-r2-d0 vmscl-q-r2-d1
+vmscl-t-inf-n vmscl-t-inf-s0 vmscl-t-inf-s1 vmscl-t-inf-t0 vmscl-t-inf-t1 vmscl-t-inf-d0 vmscl-t-inf-d1
+vmmov-t-n vmmov-t-s0 vmmov-t-s1 vmmov-t-t0 vmmov-t-t1 vmmov-t-d0 vmmov-t-d1
+vmmul-q-ds-n vmmul-q-ds-s0 vmmul-q-ds-s1 vmmul-q-ds-t0 vmmul-q-ds-t1 vmmul-q-ds-d0 vmmul-q-ds-d1 vmmul-q-ds-m
+vmmul-q-dt-n vmmul-q-dt-s0 vmmul-q-dt-s1 vmmul-q-dt-t0 vmmul-q-dt-t1 vmmul-q-dt-d0 vmmul-q-dt-d1 vmmul-q-dt-m
+vmscl-q-e-n vmscl-q-e-s0 vmscl-q-e-s1 vmscl-q-e-t0 vmscl-q-e-t1 vmscl-q-e-d0 vmscl-q-e-d1 vmscl-q-e-m
+vmscl-q-k00-n vmscl-q-k00-s0 vmscl-q-k00-s1 vmscl-q-k00-t0 vmscl-q-k00-t1 vmscl-q-k00-d0 vmscl-q-k00-d1 vmscl-q-k00-m
+vmscl-q-k33-n vmscl-q-k33-s0 vmscl-q-k33-s1 vmscl-q-k33-t0 vmscl-q-k33-t1 vmscl-q-k33-d0 vmscl-q-k33-d1 vmscl-q-k33-m
+vmmov-q-e-n vmmov-q-e-s0 vmmov-q-e-s1 vmmov-q-e-t0 vmmov-q-e-t1 vmmov-q-e-d0 vmmov-q-e-d1 vmmov-q-e-m
+vmmov-t-e-n vmmov-t-e-s0 vmmov-t-e-s1 vmmov-t-e-t0 vmmov-t-e-t1 vmmov-t-e-d0 vmmov-t-e-d1 vmmov-t-e-m
+vfpu-prefix-rest-done
+```
+
 ## Pending PSP-3000 measurement campaign
 
-The following fifty source-owned cases are in the PSP-3000 / 6.61 measurement
+The following source-owned cases are in the PSP-3000 / 6.61 measurement
 registry; the status column distinguishes measured, captured-only and pending evidence.
 Six were measured by the 2026-10-10 campaign on `f6ccfb33`; `ge-break-continue`
 was measured by its acceptance-eligible 2026-10-15 re-run on `c642039a` after two
@@ -4331,13 +6697,14 @@ built from `probe_hle_issues.c`, were observed from `da97b2c0` on 2026-10-24
 without a runner envelope, so they were not acceptance-eligible; `hle-intr-cells`
 was measured on 2026-10-29 from `77a1a5e3`, together with the new `intr-cause` (120), and
 `hle-issues-batch` on 2026-11-10 from `979c6a1dd`.
-These ten probes run as single launches outside the campaign queue
+These probes and `rtc-zero` (313) run as single launches outside the campaign queue
 (`CAMPAIGN_QUEUE_CASES`); the manifest distinguishes measured, captured and
 not-run states. Their parsers check record order, scalar fields and completion,
 not expected PSP values.
 
 | Case | Evidence id | Hardware status | Contract being measured |
 | --- | --- | --- | --- |
+| `rtc-zero` | `PSP-RTC-ZERO-001` | `MEASURED` (2026-12-31 UTC, PSP-3000, boot 519, XMB context, `d5791322d5`; 8 records and the done record, all PASS, acceptance-eligible) | #6326, case 313. `sceRtcGetTime_t` for 0-0-0, 0-1-1 and 1-0-0 at midnight and 0-0-0 at 12:34:56. The all-zero date also goes to Time64, GetTick, CheckValid and GetDosTime. pspautotests `tests/rtc/convert.expected` already records GetWin32FileTime for that date. |
 | `kernel-alarm` | `PSP-ALARM-001` | `MEASURED` (2026-10-10, `f6ccfb33`) | Alarm creation with a null handler and zero clock; alarm-table exhaustion capped at 1024 pending alarms; cancel after one-shot fire, repeat cancel, unknown UID; handler-return re-arm base; interrupt state and a bounded blocking call in an alarm handler. |
 | `thread-scheduler` | `PSP-THREAD-003` | `MEASURED` (2026-10-10, `f6ccfb33`) | Suspend UID 0 and self; resume UID 0; invalid ready-queue priority; ready-thread ordering after rotation; a timed wait expiring while its thread is suspended. |
 | `wait-outcomes` | `PSP-WAIT-001` | `MEASURED` (2026-10-10, `f6ccfb33`) | Semaphore and event-flag signal/cancel before the timeout deadline, followed by dispatch after that deadline. |
@@ -4374,10 +6741,39 @@ not expected PSP values.
 | `io-umd-eof` | `PSP-IO-EOF-002` | `MEASURED` (2026-11-04, `999f3ce3`, boot 116; single launch, not in the campaign queue) | #1380: read-only, a game disc in the drive: seeks past the end and before the start of two `disc0:` files and of the raw device `umd0:` through `sceIoLseek` and `sceIoLseek32`, each with the position after it, reads across and at the end (count, bytes changed, position), and the UMD state before and after; sizes, the last sector's number and the bytes read stay private |
 | `safe-scalar` | `PSP-SAFE-SCALAR-001` | `MEASURED` (2026-11-17 UTC, PSP-3000, boot 221, XMB context, `86279e852`; 49 records and the done record, all PASS, acceptance-eligible; built as case 141; single launch, not in the campaign queue) | #2640: cells the runtime stops at by name or answers from an emulator, with no device, dialog, GE or radio call and no handler installed: `sceRtcCheckValid` for a day of 0 or past the month's length; `sceRtcGetDayOfWeek` for a month of 0 or 13 to 24, a year of 0 or 10000 and a day past 1000000; `sceRtcGetTime_t` before 1970, past 32 bits and with one field out of range; `sceRtcTickAddYears` from a tick past year 9999; `sceKernelGetThreadmanIdList` for the thread event handler and alarm classes; and where `sceKernelCreateTlspl` places a pool without and with attribute `0x4000`, each address recorded only as a difference from a block the probe allocated; the first TLS row records whether the free memory was one run ([how to read the TLS rows](#reading-the-safe-scalar-tls-rows)). 49 records. See the [2026-11-17 `safe-scalar` bullet](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `partition-place` | `PSP-KERNEL-PARTITION-001` | `MEASURED` (2026-12-08, PSP-3000, firmware 6.61, boot 303, XMB context, `d40719a76`; 20 records, all PASS; built as case 200; single launch, not in the campaign queue) | #3908: where `sceKernelAllocPartitionMemory` places Low, High, LowAligned and HighAligned blocks in the user partition (2), whether Low and High ignore the fifth argument, where an aligned block lies for alignments `0x10` to `0x10000`, and which alignments the aligned types refuse; every block freed before the next row |
+| `partition-frag` | `PSP-KERNEL-PARTITION-002` | `MEASURED` (2026-12-22, PSP-3000, system software 6.61, boots 341, 343 and 345, XMB context, `e51849dfe`; 7 records, all PASS, acceptance-eligible, three runs; built as case 202; not in the campaign queue) | #4050: which free range Low and LowAligned blocks take when a larger lower and a smaller higher range both hold them, and when the lower holds one only unaligned; the High rows made no request |
+| `partition-high-frag` | `PSP-KERNEL-PARTITION-003` | `MEASURED` (2026-12-22, PSP-3000, system software 6.61, boots 342, 344 and 346, XMB context, `e51849dfe`; 6 records, all PASS, acceptance-eligible, three runs; built as case 203; not in the campaign queue) | #4050: the free layout above the largest range, found by bounded search, then which range High and HighAligned blocks take when two or more hold them, and when the higher holds one only unaligned |
+| `ge-tex-cache` | `PSP-GE-TEXCACHE-001` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 392, game context, `acad7c488d90`; 310 records, all PASS; built as case 280; single launch) | #5676, #3311: when a texture, a palette or a picture that was rewritten shows, in main memory and VRAM, in the same list and the next, with and without a TEXFLUSH, a TEXSYNC, the address again or other textures in between, and which texels stay old. |
+| `ge-exact-blend` | `PSP-GE-EXACT-001` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 394, game context, `11784b9a4a3b`; 68 records, all PASS, acceptance-eligible; single launch, not in the campaign queue) | #2808: every blend factor, FIX value and equation in an 8888 target, 67 rules of 65,536 input pairs each: `ge.c` equals the PSP in every pixel |
+| `ge-exact-texfunc` | `PSP-GE-EXACT-002` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 396, game context, `11784b9a4a3b`; 69 records, all PASS, acceptance-eligible; single launch, not in the campaign queue) | #2808: texture functions, colour doubling, decal over every alpha, 16-bit texels and vertex colours, 68 rules: `ge.c` equals the PSP in every pixel |
+| `ge-exact-rest` | `PSP-GE-EXACT-006` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 398, game context, `11784b9a4a3b`; 1110 records, all PASS, acceptance-eligible; single launch, not in the campaign queue) | #2808: 16-bit targets, dither, fog, bilinear filtering, and raw interpolation. 87 of 95 rules equal; bilinear in both directions is cut twice on a PSP (#6099) |
+| `ge-exact-steps` | `PSP-GE-EXACT-007` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 446, game context, `3ed18538d26b`; 1,195 records and the done record, all PASS, acceptance-eligible) | #6099: how a colour and a texture in perspective step over a triangle and a line, where `ge-exact-rest` leaves it open: large ratios of w, coordinates outside 0 to 1, the corner the steps start from, other line directions, the rounding of 1/w. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `ge-exact-prims` | `PSP-GE-EXACT-008` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 452, XMB context, `06475bfa4f91`; 991 records, all PASS, acceptance-eligible) | #5776, #6088, #6057, #3249: what a strip does that goes on after a light, material, fog, texture or shade change; which texels mirrored 2D pictures show; the pixels of lines at 45 degrees; lines and points in clear mode. It also runs in the menu. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `ge-depth-views` | `PSP-GE-DEPTHMAP-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 457, XMB context, with 7 SKIP, and boot 480, game context, `32809c9d22d0`; 68 records and the done record, all PASS, acceptance-eligible) | Where the GE keeps each depth value beside a 5650, 5551, 4444 and 8888 picture, and which bytes its texture unit, a picture address and a depth address reach through the views `0x04200000`, `0x04400000` and `0x04600000`. It also runs in the menu. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `ge-region` | `PSP-GE-REGION-001` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 505, game context, `66c2337765be`; 469 records and the done record, all PASS, acceptance-eligible) | #5717: where a drawing region that does not start at 0 puts pixels and their depth, in the picture widths and formats that `PSP-GE-FAMILY-002` does not have, and what a blend and the depth test read there. Case 304, 58 cells; it draws only in the game context. A pixel left of or above the start isn't drawn. Every other one moves up by the start's y and left by its x rounded up to a multiple of 4; with an odd x the four pixels of a group also swap their places, and a column below 0 wraps at 1,024. Depth moves the same way in its own buffer. `ge.c` puts every pixel of the 58 pictures where the PSP put it. |
+| `ge-exact-filter` | `PSP-GE-EXACT-003` | `NOT_RUN` | #2808: its cells were measured by the `ge-exact-rest` launch (`PSP-GE-EXACT-006`), which runs them in one program; this case alone was not launched |
+| `ge-exact-target` | `PSP-GE-EXACT-004` | `NOT_RUN` | #2808: its cells were measured by the `ge-exact-rest` launch (`PSP-GE-EXACT-006`), which runs them in one program; this case alone was not launched |
+| `ge-exact-raster` | `PSP-GE-EXACT-005` | `NOT_RUN` | #2808: its cells were measured by the `ge-exact-rest` launch (`PSP-GE-EXACT-006`), which runs them in one program; this case alone was not launched |
+| `ge-tex-cache-2` | `PSP-GE-TEXCACHE-002` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 434, game context, `f8c129fac6b0`; 215 records, all PASS; built as case 281; single launch) | #5676, #3311: how much the texture cache holds and what leaves it first, its lines in each format, the same bytes read in another format, GE contexts, and a TEXFLUSH behind a block transfer |
 | `ge-transfer-mirror` | `PSP-GE-XFER-MIRROR-001` | `MEASURED` (2026-12-09 UTC, PSP-3000, system software 6.61, boot 314, game context, `beabf427d`; 14 records, all PASS; built as case 201; single launch, not in the campaign queue) | #3578: where a GE block transfer reads and writes when its rectangle lies in or crosses the `0x04200000` and `0x04600000` VRAM views, RAM to VRAM and VRAM to RAM, after two controls that touch no VRAM |
+| `ge-time-vertex` | `PSP-GE-TIME-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 464, game context, `c935766ddc4f`; 80 records and the done record, all PASS, acceptance-eligible) | #6092, case 275: transformed vertices, lights and patches. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `ge-time-through` | `PSP-GE-TIME-002` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 472, game context, `c935766ddc4f`; 66 records and the done record, all PASS, acceptance-eligible) | #6092, case 276: through-mode primitives. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `ge-time-texture` | `PSP-GE-TIME-003` | `CAPTURED` (2026-12-28 UTC, PSP-3000, boot 474, game context, `c935766ddc4f`; 80 records and the done record: 59 PASS, 1 TIMEOUT (8888-512-x4, whose list needs longer than the probe waits) and 21 SKIP after it, not acceptance-eligible) | #6092, case 277: texture formats, dimensions and filtering. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `ge-time-fill` | `PSP-GE-TIME-004` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 476, game context, `c935766ddc4f`; 128 records and the done record, all PASS, acceptance-eligible) | #6092, case 278: fill, clears and pixel operations. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `ge-time-misc` | `PSP-GE-TIME-005` | `CAPTURED` (2026-12-28 UTC, PSP-3000, boot 466, game context, `c935766ddc4f`; 19 records, all PASS, and no done record: the console stopped answering in step sw-tex-clut-8888, not acceptance-eligible) | #6092, case 279: palette loads, state changes and transfers. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `ge-time-all` | `PSP-GE-TIME-006` | `CAPTURED` (2026-12-26 UTC, PSP-3000, boot 448, game context, `969cd62103ff`; 250 records and the done record: 249 PASS, 1 TIMEOUT (8888-512-x4) and 1 SKIP (skipped), after which the case stopped, not acceptance-eligible) | #6092, case 1275: all five groups, with transfers last. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `hle-thread-time-calls` | `PSP-HLE-THREAD-TIME-001` | `MEASURED` (2026-12-26 UTC, boot 438, one run) | #6094: `sceKernelGetThreadCurrentPriority`, `sceKernelWaitThreadEndCB` (result, rest of the timeout, who is woken, when callbacks run), `sceKernelRegisterExitCallback` (good, repeated, deleted and wrong uids; HOME is never pressed), `sceKernelDcacheWritebackInvalidateAll`, `sceKernelGetGPI` and the three libc clocks; the calls from an alarm handler, with dispatch off and with interrupts off come last. Case 240, 58 records and the done record. |
+| `hle-module-calls` | `PSP-HLE-MODULE-CALLS-001` | `MEASURED` (2026-12-26 UTC, boot 440, one run) | #6094: the module manager on a module of our own that has a `module_start` and a `module_stop`: `sceKernelGetModuleId`, `sceKernelGetModuleIdByAddress`, and load, start, stop and unload with options, wrong uids, wrong states and results other than 0. Case 241, 56 records and the done record. The helper module is case 242, `hle-module-calls-helper` (`probe_hle_nostart_helper.c`), beside the probe on host0. |
+| `hle-module-calls-edge` | `PSP-HLE-MODULE-CALLS-002` | `MEASURED` (2026-12-26 UTC, boot 412, one run) | #6094: the same calls while another thread is inside `module_start` or `module_stop`, cut-off module files, kernel addresses as inputs, the probe's own module, an unload while the module's thread lives, and last of all `sceKernelStopUnloadSelfModuleWithStatus` from the helper's thread. Case 243, 13 records and the done record. The helper module is case 242, `hle-module-calls-helper` (`probe_hle_nostart_helper.c`), beside the probe on host0. |
+| `hle-thread-time-calls-sdk6` | `PSP-HLE-THREAD-TIME-002` | `MEASURED` (2026-12-26 UTC, boot 442, one run) | #6094: the cells of `hle-thread-time-calls` by a program that first declares SDK 6.06 (`sceKernelSetCompiledSdkVersion606`), because several answers depend on the declared version. Case 244, 59 records and the done record. |
+| `hle-module-calls-sdk6` | `PSP-HLE-MODULE-CALLS-003` | `MEASURED` (2026-12-26 UTC, boot 450, one run) | #6094: the cells of `hle-module-calls` by a program that first declares SDK 6.06 (`sceKernelSetCompiledSdkVersion606`), because several answers depend on the declared version. Case 245, 57 records and the done record. It loads the helper module of case 242. |
+| `hle-module-self-live` | `PSP-HLE-MODULE-SELF-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 454, XMB context, `94a60f5f683f`; 8 records and the done record, all PASS, acceptance-eligible) | #5656, #2397: the helper module ends itself, with `sceKernelStopUnloadSelfModuleWithStatus` and with `sceKernelSelfStopUnloadModule`, while a second thread of its own sleeps; the status its thread ends with; what `module_stop` is given; and a `module_stop` that refuses. Case 292, 8 records and the done record. It loads the helper module of case 242. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `hle-unload-armed` | `PSP-HLE-UNLOAD-ARMED-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 459, XMB context, `63ee5522b914`; 7 records and the done record, all PASS, acceptance-eligible) | #5333: the helper module is stopped and unloaded while an alarm, a timer or a VBLANK handler that its `module_start` set is still to come: does the handler run, is the object still there, and can another module end it? With the handler in the probe's code, in the unloaded module's own code, and after a `module_start` that returns 1. Case 246, 7 records and the done record. It loads the helper module of case 242. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `hle-rtc-callback` | `PSP-HLE-RTC-CALLBACK-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 456, XMB context, and boot 478, game context, `63ee5522b914`; 11 records and the done record, all PASS, acceptance-eligible) | #5334: `sceRtcRegisterCallback` and `sceRtcUnregisterCallback`: twice, for four callbacks, for other objects, for another thread's callback and for a deleted one, and whether a waiting notification stays when its callback is taken out. No alarm is set and the clock is not changed, so what the clock itself delivers stays open. Case 247, 11 records and the done record. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `hle-utility-none` | `PSP-HLE-UTILITY-NONE-001` | `MEASURED` (2026-11-04, `999f3ce3`, boot 115, XMB context; single launch, not in the campaign queue) | #1386: `GetStatus`, `Update(1)` and `ShutdownStart` of savedata, the message dialog, netconf, gamedata install and game sharing with no `InitStart`; no dialog is started |
 | `ge-sample` | `PSP-GE-SAMPLE-001` | `MEASURED` (2026-10-28, `86e55611`; single launch, not in the campaign queue) | #282: the raw 8888 pixels of a 16x16 window after 48 through-mode draws (triangle pair and sprite, nearest and bilinear, two parity textures) over 1:1, +0.5-texel, 2x-magnified and 20-to-12 mappings with float and 16-bit vertex words. 816 result records. |
 | `dma-timing` | `PSP-DMAC-002` | `MEASURED` (2026-10-29, `0e40e7d3`, `281a21a4` and `1310e632`; single launches, not in the campaign queue) | #303: `sceDmacMemcpy` / `sceDmacTryMemcpy` per-call duration by size (0x10 to 0x100000) and main-RAM/VRAM pair, relative-alignment cost, BUSY against the NULL and zero-size checks, what a refused Try copies, the order of queued callers, the busy window, and the sizes a pending transfer lets through. 202 result records in the last build. |
+| `dma-timing-large` | `PSP-DMAC-003` | `MEASURED` (2026-12-23 UTC, PSP-3000, boots 352 and 353, XMB context, `9fa372c2f`; 25 records, two runs) | #303: `sceDmacMemcpy` time from 4 KiB to 8 MiB, main RAM to main RAM, at 222/111 and 333/166 MHz, and at four distances between the spans. |
 | `ge-raster` | `PSP-GE-RASTER-001` | `MEASURED` (2026-10-29, `990748ec`; single launch, not in the campaign queue) | #343: the raw pixels of a 16x4 window after 189 project-written display lists: blend factors and equations, alpha, colour, stencil and depth tests, texture functions, formats, CLUT modes and row pitch, wrap and clamp, triangle, line and point coverage, 16-bit framebuffers, dithering, pixel masks, logic operations, clear mode, and transform-mode triangles, sprites and fog. 945 result records. |
 | `ge-through-z` | `PSP-GE-THROUGHZ-001` | `MEASURED` (2026-11-10, PSP-3000, boot 180, XMB context, `e4e6a3a2`; 23 records) | Through-mode vertex z outside 0..65535, fractional, infinite and NaN: the depth word the GE writes under a 16x16 sprite (depth test ALWAYS, writes on, cleared to 0x1234) and whether colour is written: clamp, wrap or a dropped draw (a Ridge Racer 2 fix). Every z, +inf and NaN included, drew all 256 colour pixels; no word of the depth block the probe read linearly changed, so the stored depth, and clamp or wrap, is not shown. Run again on 2026-11-20 UTC (boot 226, XMB context, `6380c2c5a`, 22 records and the done record) with the depth words read at word index XOR 0x1020: the z is clamped to 0..65535 and its fraction dropped (0x0000 for -1.0 to 0.5, 0x0001 for 1.5, 0xffff from 65535.0 up, for +inf and for the quiet NaN). Run a third time on 2026-11-20 UTC (boot 229, `1972d515c`, 23 records and the done record) after the case gained its VRAM save and restore: the same depth words, exactly 256 colour pixels per cell, and 0 words differing after the restore. |
 | `ge-raster-bounds` | `PSP-GE-RASTER-002` | `MEASURED` (2026-11-13 UTC, PSP-3000, boot 214, XMB context, `05aafe975`; 38 records and the done record, all PASS, acceptance-eligible; unattended run; the depth cells UNDECIDED) | #2193: colour writes past the frame-buffer stride (fbw 512, 500, 256), depth writes past zbw 256, and a depth-only clear under a scissor. Colour written past the frame-buffer width continues linearly (8012 pixels at fbw 500, 2784 at fbw 256) and only the scissor clips; drawn 8888 pixels keep the fill's alpha byte (`0x5a00ff00`). The depth view read 0 for every word, so `depth-zbw256-past` and `depth-clear-scissor` are UNDECIDED, not measured. See the `ge-raster-bounds` run in the measured-to-date index. Development runs of earlier builds (PSP-3000, XMB context, 2026-11-12, boots 194 and 195) are not results. |
@@ -4385,29 +6781,76 @@ not expected PSP values.
 | `ge-depth-bounds` | `PSP-GE-RASTER-004` | `MEASURED` (2026-11-20 UTC, PSP-3000, boot 225, XMB context, `306579a11`; 63 records and the done record, all PASS, acceptance-eligible) | #2193 cells `ctl-zbw512`, `dw-test-zbw256`, `dw-clear-zbw256`, `dr-zbw256` and `dc-scissor`, read as colour through EQUAL depth tests: a depth write and the depth test at a column at or past zbw both use index y * zbw + x (the next row), and a depth-only clear honours the scissor. Also the eDRAM size in this context and position-free counts of the depth block through the plain and the `0x04200000` mirror. Run again on boot 230 with the same binary: every measured word identical. |
 | `insn-trace` | `PSP-TRACE-001` | `MEASURED` (2026-10-29, `84568280`; 2026-11-02, `1fbab0c6`, boot 98; single launches, not in the campaign queue) | #312: per instruction of four source-owned microprograms single-stepped on the Allegrex (ALU, shifts, compares, mult/divu, loads and stores of every width, a delay-slot loop; branches and likely branches, bal/bltzal calls returning by jr, a store in a delay slot; `add.s`/`mfc1`/`c.eq.s`/`cfc1` and `mfv`/`mtv`), the traced register state, including FCR31 and selected VFPU registers, and any store. 136 result records in 2026-10-29's two-fixture build, 149 in the four-fixture build; the v2 traces agree with Nakagawa's. See [#1375 and #312 runs 2026-11-02](#1375-and-312-runs-2026-11-02). |
 | `ge-sync-ids` | `PSP-GE-SYNC-001` | `MEASURED` (2026-10-31, `66940d76`, boot 86; single launch, not in the campaign queue; captured earlier from `96fe29f6` and `f6da6125`) | #1374: `sceGeListSync`, `sceGeDrawSync` and `sceGeListDeQueue` on an unknown queue id, on completed lists before and after later lists, on a list a `sceGeBreak(1)` reset removed, and with sync types other than 0 and 1, each blocking call bounded in a helper thread. See [PSP-GE-SYNC-001 runs 2026-10-31](#psp-ge-sync-001-runs-2026-10-31). |
+| `ge-signal-handlers` | `PSP-GE-SIGNAL-002` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 461, XMB context, `d094600e990b`; 154 records and the done record, all PASS, acceptance-eligible) | #2397: the `ge-signal` cells that end, with a reset as a word of a passing record, and what the runtime stopped at by name before this run: `sceGeContinue`, `sceGeListEnQueue`, `sceGeListEnQueueHead`, `sceGeListDeQueue` and `sceGeListUpdateStallAddr` inside a signal handler, two SIGNALs in a row, a SIGNAL met while interrupts are suspended, other END arguments for 0x01 and 0x03, behaviour 0x08, and a program compiled for SDK 2.00. The unaligned jumps are left out. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `ge-signal` | `PSP-GE-SIGNAL-001` | `CAPTURED` (2026-11-10, PSP-3000, boot 179, XMB context, `80e7c9eb`; 37 records, 12 of 14 cells; incomplete, stalled at `rjump-un`, console power-cycled; not acceptance-eligible) | #2095: whether the signal handler runs for SIGNAL behaviours 0x01-0x03 (and the undefined 0x00 and 0x04), whether the list waits for it, whether 0x03 pauses until `sceGeContinue`, what a NULL-handler callback id does, and where RJUMP and RCALL go with an aligned and an unaligned offset; every cell bounded, a `sceGeBreak(1)` reset after a `TIMEOUT`. Continue and reset are decided from the probe's own list state and a bounded (100 ms) idle wait, never one `sceGeDrawSync(1)` sample, as the VSH draws its own lists in the XMB context. POWER RISK: `rjump-un` and `rcall-un` are not to be re-run unattended. See [PSP-GE-SIGNAL-001 capture 2026-11-10](#psp-ge-signal-001-capture-2026-11-10). |
 | `ge-mip` | `PSP-GE-MIP-001` | `MEASURED` (2026-10-31, `66940d76`, boot 86, 57 cells; 2026-11-03, `99a384bb`, boot 111, 66 cells; single launches, not in the campaign queue) | #1373: the raw pixels of a 16x4 window after 66 textured draws over eight one-colour mip levels: constant, automatic, slope and the unused level mode, biases and their rounding, blends, the highest-level clamp, footprints along either axis, and transform-mode quads at fixed and varying w, mirrored ramps included. 330 result records (285 in the 57-cell run, whose windows the 66-cell run repeats bit for bit). |
 | `memory-edge` | `PSP-MEMEDGE-001` | `CAPTURED` (2026-11-02, `bb3f36e4`, boot 104, game context, firmware 6.6.1; single launch, not in the campaign queue; 33 PASS and 42 intentional SKIP, so not acceptance-eligible) | #303, #1380: the top of user RAM from the partition allocator and the end of VRAM from the DMA engine; `sceIoWrite`, `sceIoRead`, `sceDmacMemcpy` and `sceDmacTryMemcpy` with a buffer whose last 0x100 bytes sit at the edge and lengths 0x100 plus 0, 1, 4 and 0x1000. See [PSP-MEMEDGE-001 capture 2026-11-02](#psp-memedge-001-capture-2026-11-02). |
 | `ge-clut-mip` | `PSP-GE-MIP-002` | `MEASURED` (2026-11-06, PSP-3000, boot 134, `2795f150`; 94 records) | Multi-CLUT mip sampling cells across palette formats, banks and level selection. |
 | `ge-weight` | `PSP-GE-WEIGHT-001` | `MEASURED` (2026-11-06, PSP-3000, boot 136, `d5fed0ba`; 288 records) | Weighted-vertex format and count combinations with raw GE output windows. |
+| `solid-triangle-8888-v1` | `PSP-GE-PIXEL-001` | `MEASURED` (2026-11-30, PSP-3000, firmware 6.6.1, boot 265, game context, `b553caffd`) | All 20 records and the done record passed. The corpus holds the 16×16 window hash and three pixels. |
 | `ge-rtt` | `PSP-GE-RTT-001` | `MEASURED` (2026-11-06, PSP-3000, boot 137, `cb3702cf`; 126 records) | Render-to-texture CPU reads, flush variants and output pixels. |
 | `hle-std-handles` | `PSP-HLE-STDIO-001` | `MEASURED` (2026-11-06, PSP-3000, boot 135, `d5fed0ba`, XMB context; again 2026-11-12, boot 200, `3872796c`, game context; again 2026-11-17 UTC, boot 222, `3872796c`, XMB context; 4 records each) | Standard-handle write and close results; the probe does not read stdin. The close of Stdout answered `0x800200d1` in the XMB context on boot 135 (ARK-5 5.1.0) and on boot 222 (ARK-5 5.2.0), and `0x80020325` in the game context on boot 200 (ARK-5 5.2.0): for these launches the launch context decides it, not the ARK-5 version. The game context under ARK-5 5.1.0 is not measured. |
 | `hle-audio-rest` | `PSP-HLE-AUDIO-REST-001` | `MEASURED` (2026-11-06, PSP-3000, boot 138, `8db3ec9d`; 102 records) | RestLen and RestLength after 32 blocking-output calls at 1024, 2048 and 4096 frames. |
+| `hle-audio-rest-short` | `PSP-HLE-AUDIO-REST-002` | `MEASURED` (night of 2026-12-25 to 26 UTC, PSP-3000, boot 378, game context, `a45e344a5fce`; 171 of 171 records, acceptance-eligible) | #2361, #6095: the same for blocks of 256 and 768 frames, on Output2 and the SRC channel too: one block is left at each return. |
 | `sas-adsr` | `PSP-SAS-002` | `MEASURED` (2026-11-13 UTC, PSP-3000, boot 208, game context, `06a6c942c`; 696 records and the done record, all PASS, acceptance-eligible; captured earlier on boot 185 with the same records) | The SAS envelope for #1296; every record repeats the 2026-11-05 values. See [PSP-SAS-002 capture 2026-11-10](#psp-sas-002-capture-2026-11-10). |
 | `sas-mix` | `PSP-SAS-003` | `MEASURED` (2026-11-12, PSP-3000, boot 197, game context, `3872796c`; 205 records, all PASS, acceptance-eligible; captured earlier on boots 146 and 191 with the same records) | Synthetic volume, WithMix and pitch cells for #2135 and #2054. See [PSP-SAS-003 capture 2026-11-07](#psp-sas-003-capture-2026-11-07). |
-| `vcodec-words` | `PSP-VCODEC-001` | `NOT_RUN` | Built Media Engine boundary-word cells over synthetic AVC access units; no hardware result is claimed. |
+| `sas-atrac3` | `PSP-SAS-004` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 366, game context, `b68586701`; 380 records, all PASS, acceptance-eligible) | #322: ATRAC3 voices in SAS over synthetic frames: answers, context words and samples. |
+| `sas-key` | `PSP-SAS-005` | `MEASURED` (2026-12-25, PSP-3000, boot 374, game context, `972c8d53f`; 13 of 13 records, acceptance-eligible) | #5651: what a SAS voice does when its sound is set while its key is down. See [PSP-SAS-005 capture 2026-12-25](#psp-sas-005-capture-2026-12-25). |
+| `sas-next` | `PSP-SAS-006` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 376, game context, `3cac63e9f808`; 12 of 12 records, acceptance-eligible) | #5651, #6062: what comes after a VAG set over a playing VAG: the first sound plays on to its end or round its loop, and the next key-on starts the new one. See [PSP-SAS-006 capture 2026-12-26](#psp-sas-006-capture-2026-12-26). |
+| `sas-off` | `PSP-SAS-007` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 380, game context, `8de513651dc8`; 8 of 8 records, acceptance-eligible) | #5651: a key-off on a voice that was never keyed on, that a PCM sound stopped, that is in its release, that is paused, or that has no sound: refused with `0x80420016`, and the voice goes on as it was. See [PSP-SAS-007 capture 2026-12-26](#psp-sas-007-capture-2026-12-26). |
+| `sas-rest` | `PSP-SAS-008` | `MEASURED` (night of 2026-12-25 to 26 UTC, PSP-3000, boot 382, game context, `8b0da842ec60`; 234 of 234 records, all PASS) | #6094, #5864, #3413: argument limits, pitch 0, pause, noise at ten clock values and a click through the nine effect types. See [PSP-SAS-008 capture 2026-12-26](#psp-sas-008-capture-2026-12-26). |
+| `at3-starts` | `PSP-AT3-005` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 458, XMB context, with 75 SKIP, and boot 482, game context, `68858000bf8a`; 433 records and the done record, all PASS, acceptance-eligible) | #5634, #5685: which samples of an ATRAC track come first, after a loop and after a seek, for a fact chunk of 4, 8 and 12 bytes and without one. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `at3-refusals` | `PSP-AT3-006` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 462, XMB context, `509c237a3873`; 385 records and the done record, all PASS, acceptance-eligible) | #5930, #5634, #5685: what an ATRAC3 track does whose first piece ends inside its header, whose RIFF or data size is wrong, or which has a frame without sound units; what a refused `sceAtracSetData` leaves of the track before; the second buffer of a track that loops in its middle; a loop count set late. The tracks are built in RAM. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `at3-calls` | `PSP-AT3-004` | `MEASURED` (night of 2026-12-25 to 26 UTC, PSP-3000, boot 386, game context, `b375f7430bfb`; 227 of 227 records, all PASS) | #6094: the sceAtrac calls a game streams and loops with, and `sceAtracReinit`. See [PSP-AT3-004 capture 2026-12-26](#psp-at3-004-capture-2026-12-26). |
+| `audio-chan` | `PSP-HLE-AUDIO-CHAN-001` | `MEASURED` (night of 2026-12-25 to 26 UTC, PSP-3000, boot 384, game context, `b375f7430bfb`; 8 of 8 records, acceptance-eligible) | #6094: format, volume and length changes of a regular audio channel. See [PSP-HLE-AUDIO-CHAN-001 capture 2026-12-26](#psp-hle-audio-chan-001-capture-2026-12-26). |
+| `audio-calls` | `PSP-HLE-AUDIO-CALLS-001` | `CAPTURED` (2026-12-28 UTC, PSP-3000, boot 488, XMB context, `80f7b417b1b3`; 18 records and the done record, one of them SKIP, as the menu holds channels 4 to 7, not acceptance-eligible) | #2807: what the regular outputs, reservations, one-shot sounds and the second output answer to wrong arguments, to a channel that plays and to one that another thread waits on. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `sas-rev` | `PSP-SAS-009` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 428, game context, `fcddb5d100cc`; 1221 of 1221 records, acceptance-eligible) | #3413: a click through each SAS effect type, sample by sample. See [PSP-SAS-009 and PSP-SAS-010 captures 2026-12-26](#psp-sas-009-and-psp-sas-010-captures-2026-12-26). |
+| `sas-rev-set` | `PSP-SAS-010` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 430, game context, `fcddb5d100cc`; 771 of 771 records, acceptance-eligible) | #3413, #5864: the SAS effects with other settings and sounds, and the noise at all 64 clock values. See [PSP-SAS-009 and PSP-SAS-010 captures 2026-12-26](#psp-sas-009-and-psp-sas-010-captures-2026-12-26). |
+| `sas-voice` | `PSP-SAS-012` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 432, game context, `fd187908bd87`; 916 of 916 records, acceptance-eligible) | #1296, #5653: one SAS voice sample by sample: pitches between two samples, rounding, envelope curves, and pauses, key-offs and changes. See [PSP-SAS-012 capture 2026-12-26](#psp-sas-012-capture-2026-12-26). |
+| `sas-effect` | `PSP-SAS-013` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 497, game context, `0b1f13fec51a`; 505 records and the done record, all PASS, acceptance-eligible) | #3413: which call moves the SAS effect volume and the wet switch, the effect after an init, two voices, four-channel output and changes while it sounds. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `sas-end` | `PSP-SAS-011` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 468, game context, `c935766ddc4f`; 11 records and the done record, all PASS, acceptance-eligible) | #6094: whether the SAS end flags change at a key-on or at the next grain, which grain reports a short sound's end, and key-ons and key-offs with no grain between them. The runtime keeps the flags of the last grain. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `vcodec-words` | `PSP-VCODEC-001` | `CAPTURED` (2026-12-26 UTC, PSP-3000, boot 414, game context, `a45e344a5fce`; 977 records, 96 PASS and 881 SKIP, as the decoder refused the made-up pictures; not acceptance-eligible) | #286: Media Engine boundary words over synthetic AVC access units. The answers and words of the set-up calls are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize); no picture was decoded. |
+| `hle-mpeg-feed` | `PSP-MPEG-FEED-001` | `NOT_RUN` | #286, case 263. [Short puts, last picture and drain](#movie-input-and-end-of-feed). |
 | `hle-self-stop-unload` | `PSP-HLE-SELFSTOP-001` | `MEASURED` (2026-11-08, PSP-3000, boot 165, `935f225d`; 6 records) | #341: sceKernelSelfStopUnloadModule from a helper PRX's own thread: the call does not return, module_stop runs once and the module is unloaded. |
 | `hle-module-nostart` | `PSP-HLE-MODULE-NOSTART-001` | `MEASURED` (2026-12-08, PSP-3000 6.61 measurement, boot 302, XMB context, `ef9efd3df`; 18 records and the done record, all PASS) | #3939: modules with no `module_start` (one with no `module_stop` either, one with a library export, one with only a `module_stop`): the start returns the UID, an unload of a started module is refused with `0x80020138` until it is stopped, a stop returns 0, a second start returns `0x80020001`, and a second load of a loaded module succeeds. |
 | `hle-utility-dialogs` | `PSP-HLE-UTILITY-DIALOG-001` | `NOT_RUN` (captured twice, PSP-3000, game context, 2026-11-12 boots 204 and 206; not acceptance-eligible) | Built #1386 dialog timing and wrong-state cells; no hardware result is claimed. A netconf dialog (boot 204) and a gamedata install dialog (boot 206) stayed RUNNING to the poll cap and the console then needed a power cycle: [captures](#psp-hle-utility-dialog-001-captures-2026-11-12). |
 | `hle-utility-netconf-sharing` | `PSP-HLE-UTILITY-DIALOG-002` | `CAPTURED` (2026-11-13 UTC, PSP-3000, boot 211, game context, `e8b9b0cd5`; game sharing stayed RUNNING to the poll cap, the netconf cells did not run, and the console needed a power cycle; not acceptance-eligible) | See [PSP-HLE-UTILITY-DIALOG-002 capture 2026-11-13](#psp-hle-utility-dialog-002-capture-2026-11-13). Built #1386 game sharing and netconf dialog cells (case 166), game sharing first and netconf last, with no savedata and no gamedata install dialog; no hardware result is claimed. POWER RISK, owner present, one launch per boot: case 161's netconf dialog stuck RUNNING on boot 204 ([captures](#psp-hle-utility-dialog-001-captures-2026-11-12)), so netconf-timing is expected to stick here too and the console to need a power cycle either way (on boot 204 it followed a net teardown that completed; case 166 tears down as case 161 does). Game context, WLAN switch on; the game sharing dialog is expected to use the PSP's ad hoc radio, and nothing is sent to an access point or any server. |
-| `hle-utility-attended-netconf` | `PSP-HLE-UTILITY-DIALOG-003` | `NOT_RUN` | Built #1386 ATTENDED netconf run (case 189): the netconf dialog alone, dismissed by hand by a person at the console within a 90-second window, so the sequence can reach FINISHED and ShutdownStart is made there; no hardware result is claimed. Game context, WLAN switch on, one launch per boot; a dialog still up at the window's end needs a power cycle. |
-| `hle-utility-attended-sharing` | `PSP-HLE-UTILITY-DIALOG-004` | `NOT_RUN` | Built #1386 ATTENDED game sharing run (case 190), dismissed by hand as for case 189; no hardware result is claimed. Game context, WLAN switch on (the dialog starts the ad hoc radio on its own), one launch per boot. |
+| `hle-utility-attended-netconf` | `PSP-HLE-UTILITY-DIALOG-003` | `MEASURED` (2026-12-01 UTC, PSP-3000, boot 278, game context, `52732dfa8`) | See [PSP-HLE-UTILITY-DIALOG-003 and 004 captures 2026-12-01](#psp-hle-utility-dialog-003-and-004-captures-2026-12-01). #1386 ATTENDED netconf run (case 189): the netconf dialog alone, dismissed by hand by a person at the console within a 90-second window, so the sequence reaches FINISHED and ShutdownStart is made there. Game context, WLAN switch on, one launch per boot; a dialog still up at the window's end needs a power cycle. |
+| `hle-utility-attended-sharing` | `PSP-HLE-UTILITY-DIALOG-004` | `MEASURED` (2026-12-01 UTC, PSP-3000, boot 280, game context, `52732dfa8`) | See [PSP-HLE-UTILITY-DIALOG-003 and 004 captures 2026-12-01](#psp-hle-utility-dialog-003-and-004-captures-2026-12-01). #1386 ATTENDED game sharing run (case 190), dismissed by hand as for case 189. Game context, WLAN switch on (the dialog starts the ad hoc radio on its own), one launch per boot. |
 | `hle-utility-attended-gamedata` | `PSP-HLE-UTILITY-DIALOG-005` | `NOT_RUN` | Built #1386 ATTENDED gamedata install run (case 191), after case 161's precheck and with its cleanup, dismissed by hand as for case 189; no hardware result is claimed. Game context, no UMD, one launch per boot. |
-| `hle-adhocctl-switch` | `PSP-HLE-ADHOCCTL-SWITCH-001` | `MEASURED` (WLAN OFF, `bfbfc20d63b1`) | #4084, case 204. See the [WLAN-off measurement](#psp-hle-adhocctl-switch-001-wlan-off-measurement) for the exact calls and return codes. Each switch position uses a separate boot. |
+| `hle-adhocctl-switch` | `PSP-HLE-ADHOCCTL-SWITCH-001` | `MEASURED` (WLAN off, `bfbfc20d63b1`; WLAN on, 2026-12-23, boot 354, `da2d039ac`) | #4084, case 204. See the [WLAN-off measurement](#psp-hle-adhocctl-switch-001-wlan-off-measurement) for the exact calls and return codes and the [WLAN-on measurement](#psp-hle-adhocctl-switch-001-wlan-on-measurement) for the events. Each switch position uses a separate boot. |
+| `hle-net-args` | `PSP-HLE-NET-ARGS-001` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 495, game context, `0b1f13fec51a`; 25 records and the done record, all PASS, acceptance-eligible) | Built #6094 case 230: `sceNetEtherStrton` and `sceNetEtherNtostr` with made-up addresses, and Init, AddHandler, DelHandler and Term of `sceNetAdhocctl` in the wrong and the right order. No connect, scan or socket call is linked. Game context. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `hle-user-misc` | `PSP-HLE-USER-MISC-001` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 436, `1c031aa9cda5`; 5 records and the done record) | #6094, case 231: how many bytes `sceOpenPSIDGetOpenPSID` writes (never its bytes), the return of `sceKernelPrintf`, the libc clocks, and a rename in a Memory Stick folder of its own. Game context. |
+| `hle-utility-args` | `PSP-HLE-UTILITY-ARGS-001` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 501, game context, `0b1f13fec51a`; 13 records and the done record, all PASS, acceptance-eligible) | Built #6094 case 232: six dialogs with nothing started, then InitStart with sizes that none accepts. No dialog should open; if one does, it is given up to 300 vblanks to finish and nothing more is measured; if it stays open, the program stays parked. Game context. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `hle-impose-language` | `PSP-HLE-IMPOSE-LANG-001` | `NOT_RUN` | Case 233 needs the pinned PSPSDK for `pspimpose.h`. #6094: `sceImposeSetLanguageMode`, with the first language and button put back after every cell. Run only with the console owner's yes. No hardware result is claimed. Game context. |
+| `hle-utility-busy` | `PSP-HLE-UTILITY-BUSY-001` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 493, game context, `0b1f13fec51a`; 25 records and the done record, all PASS, acceptance-eligible) | Built #6094 case 234: what the other five dialogs answer while a savedata dialog is active and after it. The active one is `hle-savedata-getsize`'s for a missing save, which shows nothing; the others get only a size that none accepts. Game context. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `hle-libc-pointers` | `PSP-HLE-LIBC-PTR-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 451, XMB context, `ff69de1c469a`; 4 records and the done record, acceptance-eligible) | #6094, case 236: whether `sceKernelLibcTime`, `sceKernelLibcGettimeofday` and `sceKernelGetModuleIdByAddress` take an uncached or a kernel address of the probe's own memory. |
+| `hle-async-pools` | `PSP-HLE-ASYNC-POOLS-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 453, XMB context, `5b7d53ad7214`; 25 records and the done record, all PASS, acceptance-eligible) | Built case 291. #5868: what `sceIoWaitAsync`, `sceIoPollAsync`, `sceIoGetAsyncStat` and `sceIoWaitAsyncCB` answer after the result of a read on `flash0:` was collected, and what the descriptor allows before that. #2397: where fixed and variable pools place their blocks, in which order they give freed ones out, and what they answer to bad frees and to a request that never fits. No hardware result is claimed. Menu or game context. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `hle-io-seek` | `PSP-HLE-IO-SEEK-001` | `MEASURED` (2026-11-08, PSP-3000, boot 156, `59520eb0`; 30 records) | #1380: flash0 seeks (64- and 32-bit), sceIoIoctl file commands, and writes on read-only descriptors. |
 | `hle-io-seek-edges` | `PSP-HLE-IO-SEEK-002` | `MEASURED` (2026-11-11, PSP-3000, boot 192, `1a5157e37`; 24 records) | #1380: flash0 SEEK_CUR and past-0x100000000 seeks, and Memory Stick open-flag and async-write cells on a probe-owned file. |
+| `hle-io-open-cells` | `PSP-HLE-IO-OPEN-001` | `MEASURED` (2026-12-22, PSP-3000, boots 335, 337 and 339, `f9cb9ff68` and `cd8d0a20f`; 83 records, three runs with the same results) | #2811: `ms0:` and `fatms0:` open flags, seeks past 4 GiB off `flash0:`, `sceIoIoctl` forms, async writes on read-only descriptors, and `flash0:` async seeks and other fonts. |
+| `hle-io-names` | `PSP-HLE-IO-NAMES-001` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 357, `1ee181287`; 68 records) | #5619 to #5622: Memory Stick renames, asynchronous opens, paths with `..`, dates, folder lists and `sceIoChstat`, in a folder of the probe's own. The `io-chdir` rows are not cited. |
+| `hle-mpeg-lifecycle` | `PSP-HLE-MPEG-LIFECYCLE-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 470, game context, `c935766ddc4f`; 26 records and the done record, all PASS, acceptance-eligible) | #6094: `sceMpegInit` and `sceMpegFinish` twice, out of order, with a live handle and before the first Init. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `hle-mpeg-ycbcr` | `PSP-MPEG-YCBCR-001` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 416, game context, `e6af07f28`; 72 records and the done record, all PASS, acceptance-eligible) | #302: the cells of `mpeg-ycbcr` below with a registered list of rows, one decode in mode 3 and the project's own movie. See [PSP-MPEG-YCBCR-001 capture 2026-12-26](#psp-mpeg-ycbcr-001-capture-2026-12-26). |
+| `hle-mpeg-csc16` | `PSP-MPEG-CSC16-001` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 503, game context, `d26834493747`; 49 records and the done record, all PASS, acceptance-eligible) | #302: where `sceMpegAvcCsc` puts the pixels of a whole 480x272 picture in 5650, 5551 and 4444. Case 262 has {0, 0, 64, 64} only, whose blocks of 32 pixels lie 128 bytes apart. Three conversions in a game's order, then a pattern of known bytes in place of the picture: whole pictures, eleven other sizes and origins, four frame widths and video memory. Last, `sceMpegAvcDecode` itself in the three formats. Case 305, game context; the destinations are written to host0 and stay private. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `hle-mpeg-rest` | `PSP-MPEG-REST-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 486, game context, `84033a47936f`; 85 records and the done record, all PASS, acceptance-eligible) | #302: the movie calls that no PSP had answered, on the movie of `hle-mpeg-ycbcr`: `sceMpegQueryPcmEsSize`, `sceMpegGetPcmAu` and `sceMpegGetUserdataAu` on streams the movie does not have, `sceMpegGetAvcAu` while its stream is set to skip and after it, `sceMpegFlushStream`, `sceMpegFlushAllStream`, `sceMpegAvcCopyYCbCr` in both orders of its arguments, `sceMpegAvcCsc` into 16 bits for wider ranges, other origins and frame widths, `sceMpegAvcDecode` into 16 bits, and `sceMpegAvcDecodeFlush`. Case 301, 85 records and the done record. Game context. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `hle-psmf-player` | `PSP-HLE-PSMF-PLAYER-001` | `CAPTURED` (2026-12-26 UTC, PSP-3000, boot 410, game context, `e6af07f28`; 85 records, all PASS; not acceptance-eligible, as four threads of the library were left after the unload) | #6094: `scePsmfPlayer` from Create to Delete with the status after each call, on the project's own movie. See [PSP-HLE-PSMF-PLAYER-001 capture 2026-12-26](#psp-hle-psmf-player-001-capture-2026-12-26). |
+| `hle-hprm-keys` | `PSP-HLE-HPRM-002` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 358, `e8f96af26`; 27 records) | #5678: `sceHprmPeekCurrentKey` and the two `sceHprm` latches with no remote plugged in, `scePowerTick`, the Mt19937 pair and `sceGeGetMtx`. |
+| `ge-corner-grid` | `PSP-GE-FAMILY-003` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 368, `a666efccc`; 290 records; boot 367 agrees) | #2808: how the corners of triangles and sprites are rounded to sixteenths of a pixel. |
+| `ge-family-edges` | `PSP-GE-FAMILY-002` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 365, `c23ecf0e9`; 470 records; boot 364 agrees) | #2808: long sloped lines (#5777), the drawing region's start and flat triangles cut by the near plane (#5717), and PRIM type 7 after a state change (#5776). |
+| `ge-family` | `PSP-GE-FAMILY-001` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 360, `96b5208f0`; 477 records) | #2808: 95 GE cells: culling, scissor and region, index buffers, vertex formats, swizzled, wide-index and DXT textures, the drawing area's edge, the near and far planes, material order, separate highlights, a depth buffer at the end of video memory and long lines. |
+| `hle-intr-order` | `PSP-HLE-INTR-002` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 363, `6f5ee9fbc`; 39 records; boots 361 and 362 agree) | #325: two interrupt sources at once. After a masked window an alarm runs before the VBLANK and timers run by due time; handlers do not nest. |
+| `cpu-edges` | `PSP-CPU-EDGES-001` | `MEASURED` (2026-12-22, PSP-3000, boots 336, 338 and 340, `f9cb9ff68` and `cd8d0a20f`; 38 records, three runs) | #3915: `div`/`divu` edges, `sc` after a store, a syscall or a thread switch, `mtic` against Status.IE, the COP0 Count rate at 222 and 333 MHz, and `sceRegCloseRegistry` on closed and forged handles. |
+| `cpu-costs` | `PSP-CPU-COSTS-001` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 424, game context, `f152eb5391f2`; 232 records and the done record, acceptance-eligible) | #6092: memory, latencies, FPU and VFPU operations and cache calls in CPU cycles, at 222 and 333 MHz. The numbers that stand clear of the noise are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `thread-costs` | `PSP-THREAD-COSTS-001` | `CAPTURED` (2026-12-26, PSP-3000, boot 400, `ba5ee0973e03`; 81 records; no contract was registered yet) | #6092: thread switches, a thread's life, and how long short delays and timed-out waits take, at 222 and 333 MHz. |
+| `scratch-costs` | `PSP-CPU-COSTS-002` | `CAPTURED` (2026-12-26 UTC, PSP-3000, boot 418, game context, `ba5ee0973e03`; 12 records and the done record, 10 PASS, one HANG and one SKIP: sceKernelCreateThread refuses the scratchpad attribute with 0x80020191, not acceptance-eligible) | #6092: the scratchpad's load and store costs from a user thread, at 222 and 333 MHz. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `wait-kinds` | `PSP-WAIT-KINDS-001` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 426, game context, `f80526efb170`; 50 records and the done record, acceptance-eligible) | #6092: delays with callbacks or a system clock, timed waits for an event flag, a message box and a thread's end, alarms and VTimer handlers for 10 and 500 microseconds, and a semaphore round trip with and without a limit, at 222 and 333 MHz. The numbers are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `cpu-loops` | `PSP-CPU-COSTS-003` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 460, XMB context, and boot 484, game context, `ac6f49392598`; 300 records and the done record, all PASS, acceptance-eligible) | #6092: what 142 kinds of instruction and memory access and five short calls cost, from loops that last one reading of system time (`cpu-costs` could tell only 29 of its 110 rows from the price of a reading). Integer, branches, loads and stores that hit, miss and go past the cache, FPU, VFPU, five calls, at 222 and 333 MHz. Case 248, 300 records and the done record. It also runs in the menu. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `io-times` | `PSP-IO-TIMES-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 487, XMB context, `6fca0a82e3f2`; 43 records and the done record, all PASS, acceptance-eligible) | #6092: how long the Memory Stick and the flash take to answer: reads, writes, opens, seeks and queued reads, two readers at once, and what the other threads can do meanwhile. The runtime charges a disc read a synthetic time and a Memory Stick read none. The disc needs a UMD in the drive and is not asked here. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `hle-font-calls` | `PSP-HLE-FONT-CALLS-001` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 499, game context, `0b1f13fec51a`; 74 records and the done record, all PASS, acceptance-eligible) | #6094: the eight `sceLibFont` calls Hot Shots Tennis makes, asked of a game's font library: limits, missing characters, small image buffers, and a closed font's info and second close. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `hle-font-faults` | `PSP-HLE-FONT-CALLS-002` | `CAPTURED` (2026-12-26, PSP-3000, boot 408, `a5d6c0abb94c`; 25 records, then the console hung). **NEVER RUN IT AGAIN** | #6094: the same calls on a game's font library, with handles and buffers a library may use unchecked. A font passed as the library hung the PSP until a power cycle. |
 | `hle-nickname-limit` | `PSP-HLE-NICKNAME-001` | `MEASURED` (2026-11-08, PSP-3000, boot 155, `07e58170`; 16 records) | W-NET-1 (#2197): the owner_name key type and the nickname string call at eight buffer lengths; no value bytes. |
-| `vfpu-unmodeled` | `PSP-VFPU-UNMODELED-001` | `MEASURED` (2026-11-08, PSP-3000, boot 157, `d1d8558a`; 115 records; the PSP needed its watchdog afterwards) | #326: VFPU forms the runtime refuses (vcrs, vcmov imm3 7, control 255, VFPU9 widths). POWER RISK. |
+| `vfpu-unmodeled` | `PSP-VFPU-UNMODELED-001` | `MEASURED` (2026-11-08, PSP-3000, boot 157, `d1d8558a`; 115 records; the PSP needed its watchdog afterwards) | #326: VFPU forms the runtime refused then (vcrs, vcmov imm3 7, control 255, VFPU9 widths). POWER RISK. |
 | `vfpu-quad-wb` | `PSP-VFPU-QUADWB-001` | `MEASURED` (2026-11-08, PSP-3000, boot 159, `ecc203af`; 19 records) | #326: lv.q and sv.q with the write-back flag; the base register is unchanged and the access is base plus offset. |
 | `vfpu-convert` | `PSP-VFPU-CONVERT-001` | `MEASURED` (2026-11-08, PSP-3000, boot 160, `266552d0`; 229 records) | #326: VFPU float/integer conversions (vf2iz/in/iu/id, vi2f, vi2s/us/c/uc). |
 | `vfpu-cc-cmov` | `PSP-VFPU-CCCMOV-001` | `MEASURED` (2026-11-08, PSP-3000, boot 159 `750c5fb1` and boot 161 `831d54f0`; 217 and 153 records) | #326: VFPU_CC round trip, vcmovt/vcmovf, and vcmp CC bits (readable only after vsync or vflush). |
@@ -4420,7 +6863,26 @@ not expected PSP values.
 | `vfpu-prefix-state` | `PSP-VFPU-PREFIX-001` | `MEASURED` (2026-11-10, PSP-3000, boot 175, `48cea955`; 199 records) | #326: non-identity vpfxs/vpfxt/vpfxd on vadd/vmul/vdot/vmin/vmov/vneg/vzero/vidt .q over NaN, inf, denormal and -0 lanes; prefix lifetime across vnop, vsync, vflush, a branch, add.s, mtv, mfv, lv.q, vpfxt and mfvc with the raw prefix control words; vfim.s/viim.s under a pending vpfxd. |
 | `vfpu-wider-ops` | `PSP-VFPU-WIDEROPS-001` | `MEASURED` (2026-11-10, PSP-3000, boot 176, `9426722a`; 223 records) | #326: vdiv.p/.t/.q, vsin/vcos/vrcp .p/.t/.q, vrsq.q, vsqrt.q, vocp.s/.q, the .p/.t dot and matrix forms over finite order-sensitive, NaN, inf and denormal cells, and vidt.q/.p into every column and row register of one matrix. |
 | `vfpu-reserved-widths` | `PSP-VFPU-RESERVED-001` | `MEASURED` (2026-11-10, PSP-3000, boot 182, `c6abab53`; 9 records; POWER RISK: reserved encodings; owner present) | #326: hand-encoded vus2i.t/.q and vs2i.t/.q words (refused by psp-as) over a sentinel image, M200 and C000 recorded. No word raised an exception; at .t and .q each form wrote what its .p form writes, four lanes from two source words. |
+| `vfpu-prefix-forms` | `PSP-VFPU-PREFIX-002` | `MEASURED` (2026-12-27, PSP-3000) | #326: 69 VFPU forms that `vfpu-prefix-state` left out (sorts, butterflies, averages, conversions, colour packing, the random unit, cross and matrix products, conditional moves), each under eight `vpfxs`, eight `vpfxt` and eight `vpfxd` or combined cells. Case 293, 488 records and the done record. |
+| `vfpu-prefix-widths` | `PSP-VFPU-PREFIX-003` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 463, `749df4a373fb`) | #326: the cells of `vfpu-prefix-forms` for 66 more words: the pair, triple and matrix widths of the forms of `vfpu-prefix-forms`, the forms that no record had with a prefix (`vsbz.s`, `vlgb.s`, `vdet.t`, `vdet.q`, `vcst`), and `vcrsp.t` and `vqmul.q` written over an operand. Case 298, 467 records and the done record. |
+| `vfpu-prefix-rest` | `PSP-VFPU-PREFIX-004` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 504, XMB context, `66c2337765be`; 379 records and the done record, all PASS, acceptance-eligible) | #326: the prefix cells that "VFPU prefixes pspautotests records" had listed as refused, extended by rule or taken from PPSSPP, and `vsbz.s` and `vlgb.s` over 32 words. Case 303, 379 records and the done record. The rules are under [VFPU prefix forms](#vfpu-prefix-forms). |
 | `mpeg-ycbcr` | `PSP-MPEG-YCBCR-001` | `NOT_RUN` (not registered; captured three times, PSP-3000, firmware 6.6.1: 2026-11-07 boot 145, 2026-11-08 boot 152 and 2026-11-12 boot 202 in the game context; rerun required; the probe prints `test_id=PSP-MPEG-001` and the cell is registered here as `PSP-MPEG-YCBCR-001`) | Each mode begins from a fresh stream, ringbuffer and MPEG context. The capture measured mode 2 (query 128, a 128-byte header after a decode, a CSC of zero pixels), the CSC y and h refusals and the 16-bit CSC output (#302). Mode 3's second decode never returned on boot 145 and again on boot 152 (the first returned 0 and left a 16-byte header over a black 4:2:0 frame); the probe now bounds each mode 2 and 3 decode with a 3 s helper thread and stops making MPEG calls after a block. On boot 202, at `3872796c` with that bound, mode 3's first decode returned 0 and the second again did not return: the bound recorded `0x800201a8`, and the CSC and decode-stop cells were not called. That envelope is not acceptance-eligible either: the probe still prints the earlier `RC` status, its completion contract is unregistered and its module was not proven unloaded. The console powered off during the Nakagawa Link reset that followed it. |
+
+### Proposed HLE probes for #2807
+
+These cases have no runner and no record id yet, and none has run on a PSP. Record faults separately from returns.
+
+| Case | Contract being measured |
+| --- | --- |
+| `hle-printf` | Repeat misc-printf with `printf` (0xcab439df). Try null and unmapped formats in separate runs for both it and `sceKernelPrintf` (0x13a5abef). |
+| `hle-callback-nids` | Check which library, if any, exports 0x9f9b46b9 and 0x0ed48fe2. Do not call either without a known signature. |
+| `sas-grain-step` | Compare Init and SetGrain at 0x40, 0x60 and 0x80 on fresh cores. Record each result, GetGrain and the next mix length. |
+| `hle-mpeg-size` | Call sceMpegQueryStreamSize with a valid synthetic header and size word, then an unmapped address for each in turn. Check for a change to the size word. |
+| `hle-mpeg-atrac` | Time sceMpegGetAtracAu with and without data and sceMpegAtracDecode with a held unit. Record returns and whether a ready peer runs. |
+
+The public PSP recording `tests/audio/blocking/errors.expected` (pspautotests 59f23c04) settles
+`sceAudioOutput2ChangeLength` with a bad length and no reservation (0x80260006).
+`h_FontGetGlyphImageById` was removed in 92d25e7f4. It had no registered import to probe.
 
 ### Reading the safe-scalar TLS rows
 
@@ -4477,6 +6939,30 @@ including calls that returned a PSP error.
 | `adhocsw-watchdog` | Both thread-end waits returned `0`. |
 | `hle-adhocctl-switch-done` | PASS. |
 
+### PSP-HLE-ADHOCCTL-SWITCH-001 WLAN-on measurement
+
+On 2026-12-23 (UTC), case 204 ran once on the same PSP-3000 (system software 6.61, boot 354, XMB context) with the
+WLAN switch on, built from `da2d039ac` (main), after the `transport-write` preflight. The run is acceptance-eligible:
+15 PASS rows, the done record and COMPLETE PASS, and the console was idle afterwards. Both switch reads and both
+power reads returned `1`. Nobody else was in range.
+
+Every call returned what the WLAN-off table above gives, the `0x80410B08` of the empty-name Connect before ad hoc
+Init included. What differs is the state and the events. Each request got one handler event, with error `0`:
+
+| Probe row | Event | Milliseconds after the call | GetState then |
+| --- | --- | --- | --- |
+| `adhocsw-create` | 1 (connected) | 1,076 | 1 |
+| `adhocsw-connect`, named | 1 (connected) | 3,568 | 1 |
+| `adhocsw-connect-empty` | 1 (connected) | 4,042 | 1 |
+| `adhocsw-create-leave`, `adhocsw-connect-leave`, `adhocsw-connect-empty-leave` | 2 (disconnected) | 104, 104 and 105 | 0 |
+| `adhocsw-scan` | 3 (scan done) | 982 | 0 |
+
+So a Connect with an empty name does what a Connect to a group nobody hosts does (#4084), and the runtime models it
+so. Not measured: a Create with an empty name, and what `sceNetAdhocctlGetParameter` answers in that group. With the
+WLAN switch off, an earlier capture (boot 315, `e8f144a2e`) shows event 0 (error) with `0x80410B03` at once after each
+Create, Connect and Scan, and the state staying 0. The runtime answers so when the console profile's
+`wlan_switch` is 0 and neither Online play nor Local play is on (`adhocctl_start` in `src/rt/hle_network.c`).
+
 ### PSP-HLE-UTILITY-DIALOG-001 captures 2026-11-12
 
 `hle-utility-dialogs` (case 161, `tests/fixtures/psp_oracle/probe_hle_measure.c`) ran twice on 2026-11-12 (UTC) on the
@@ -4516,8 +7002,10 @@ Every ShutdownStart these captures recorded while RUNNING (four of the six issue
 runtime's utility slot now refuses ShutdownStart during INIT and RUNNING with `0x80110001` for every dialog type, as
 the message dialog's measured rule does (`utility_shutdown_refused` in `src/rt/hle_utility.c`); for savedata, netconf
 and gamedata while RUNNING that agrees with these captures, and for game sharing while RUNNING it agrees with the
-[PSP-HLE-UTILITY-DIALOG-002 capture 2026-11-13](#psp-hle-utility-dialog-002-capture-2026-11-13); the other cells
-stay UNMEASURED. An acceptance-eligible run is needed before any of it is a measured claim (#1386).
+[PSP-HLE-UTILITY-DIALOG-002 capture 2026-11-13](#psp-hle-utility-dialog-002-capture-2026-11-13). The refusals at
+SHUTDOWN and at NONE are measured for netconf and game sharing
+([captures of 2026-12-01](#psp-hle-utility-dialog-003-and-004-captures-2026-12-01)); the other cells stay UNMEASURED.
+An acceptance-eligible run is needed before any of the RUNNING answers is a measured claim (#1386).
 
 ### PSP-HLE-UTILITY-DIALOG-002 capture 2026-11-13
 
@@ -4542,6 +7030,43 @@ campaign directory.
 
 No netconf cell ran: the case runs netconf only if game sharing does not stick, so this capture shows nothing about
 the netconf dialog.
+
+### PSP-HLE-UTILITY-DIALOG-003 and 004 captures 2026-12-01
+
+`hle-utility-attended-netconf` (case 189, records `netconf-*`) and `hle-utility-attended-sharing` (case 190, records
+`sharing-*`), both in `tests/fixtures/psp_oracle/probe_hle_measure.c`, each ran once on 2026-12-01 (UTC) on the
+PSP-3000, one launch per boot, with the owner at the console and the WLAN switch on. Both were built from
+`52732dfa8` (branch `oracle/psp-night-20261130`), whose dialog section of `probe_hle_measure.c` differs from this
+tree's only in that it draws a frame under the dialog. Firmware: system software 6.61 (operator-declared); PSPLink
+v3.2.1, firmware word 0x06060110 in the game context; custom firmware ARK-5 with cIPL, version 5.2.0
+(operator-declared, not read by a tool). Each stream has 4 records and the done record, all
+PASS, and both envelopes are acceptance-eligible. The values below are the ones the owner published on #1386; the raw
+envelopes and host0 logs stay in the private campaign directory. Vblanks are counted from InitStart.
+
+| | Netconf, action 0 (boot 278) | Game sharing (boot 280) |
+| --- | --- | --- |
+| What the person did | Circle (Back) in the dialog | Circle as the dialog appeared; the dialog then showed a communication error |
+| INIT, RUNNING, FINISHED, SHUTDOWN, NONE at vblank | 0, 44, 185, 186, 188 | 0, 44, 150, 151, 153 |
+| Common result word (+0x1c) | 1 | `0x80110703` |
+| Sharing result word (+0x4c) | not part of the block | `0x80110703` |
+| ShutdownStart at FINISHED | 0 | 0 |
+| ShutdownStart at SHUTDOWN and at NONE | `0x80110001` | `0x80110001` |
+
+The calls are `sceUtilityNetconfInitStart`, `sceUtilityNetconfGetStatus`, `sceUtilityNetconfUpdate` and
+`sceUtilityNetconfShutdownStart`, and `sceUtilityGameSharingInitStart`, `sceUtilityGameSharingGetStatus`,
+`sceUtilityGameSharingUpdate` and `sceUtilityGameSharingShutdownStart`.
+
+What they do not show: one console and one run of each; no other netconf action; no access point selected and no
+receiver for the shared program; how long a dialog stays FINISHED before ShutdownStart, because the probe calls it at
+once.
+
+An earlier launch of case 189 (boot 276, `5ee0e15bb`) found two faults in the probe. A utility dialog draws only on
+top of a frame the program scans out, and standalone PSPLink scans none out, so the dialog ran behind a black screen
+where nobody could dismiss it. The probe then called ShutdownStart while the dialog was RUNNING. That call never
+returned, and the console left USB and powered itself off. The attended cases (189–191) now skip ShutdownStart
+while RUNNING. Cases 161 and 166 still make that call if they reach a running netconf dialog.
+The attended probe does not draw the frame yet, because the code of `52732dfa8` waits for the GE without a bound.
+The gamedata install case (191) needs that frame before it can run.
 
 ### PSP-HLE-SAVEDATA-NODATA-001 capture 2026-11-10
 
@@ -4601,6 +7126,15 @@ How to read it. Every other dialog went INIT, VISIBLE, QUIT, NONE, with InitStar
 
 Not shown: mode 10 DELETE of a missing save; what mode 2 LOAD returns after a button press; FILES on a directory
 the utility cannot read (the probe does not construct one); any of this in the XMB context.
+
+*Rerun of 2026-12-01 (UTC), boot 286, `fac96bf41` (branch `oracle/psp-night-20261130`), the same console and context.*
+That revision draws a frame at every poll, which this tree's does not do yet, so its last two dialogs show and a
+person can dismiss them. All 35 records were PASS and the envelope is
+acceptance-eligible. LOAD (mode 2) of the missing save said there was no data and offered only Back; after Circle it
+ended with `0x80110307`, INIT, VISIBLE, QUIT, FINISHED, NONE in 1338 polls. DELETE (mode 10) did the same and ended
+with `0x80110347` after 575 polls. Both are the codes the runtime already gives (`src/rt/savedata.c`). The owner
+published these on #1386 together with the statement that every unattended cell matched the shape of the capture above;
+the row stays `CAPTURED` until the rerun's own per-cell values are entered here.
 
 ### PSP-SAS-002 capture 2026-11-10
 
@@ -4675,6 +7209,163 @@ The voice is a flat VAG of sample `0x0700`, whose full-scale output is `0x06fe`.
   10 or 11 (28 / 2.625 on average). A PCM ramp of 8 * i rises 8 per output sample at pitch 0x2000 and 4 per
   output sample on average at 0x0800.
 
+### PSP-SAS-005 capture 2026-12-25
+
+`sas-key` (case 218, `run_sas_key` in `tests/fixtures/psp_oracle/probe.c`) measures #5651: a voice is keyed on, with a
+sound or without one, another sound is set with no key-off, two grains run, the voice is keyed on again and two more
+grains run. The run itself is described above, under "PSP-3000 single-case run of `sas-key`". The tables and the
+samples below are the words of the run that this project uses; the rest stays with the raw log, which is private.
+
+| Cell | Setter (out6) | End flag after it (out9) | Second key-on (out10) | First sample heard after the setter (out14) | After the second key-on (out15) |
+| --- | --- | --- | --- | --- | --- |
+| `play-vag` | 0 | `0xfffffffe` | `0x80420016` | 0 | not entered |
+| `play-pcm` | 0 | `0xffffffff` | 0 | `0xffffffff` (none) | `0x21` |
+| `wait-vag` | 0 | `0xfffffffe` | `0x80420016` | `0x21` | not entered |
+| `wait-core-vag` | 0 | `0xffffffff` | 0 | `0xffffffff` (none) | `0x21` |
+
+| Cell | Height before the setter (out5) | Right after it (out7) | After its two grains (out8) | At the end (out11) | End flag at the end (out12) |
+| --- | --- | --- | --- | --- | --- |
+| `play-vag` | `0x3ff00000` | `0x3ff00000` | `0x3ff00000` | `0x3ff00000` | `0xfffffffe` |
+| `play-pcm` | `0x3ff00000` | `0x3ff00000` | 0 | `0x3ff00000` | `0xfffffffe` |
+| `wait-vag` | 0 | 0 | `0x3ff00000` | `0x3ff00000` | `0xfffffffe` |
+| `wait-core-vag` | 0 | 0 | 0 | `0x3ff00000` | `0xfffffffe` |
+
+- *`play-vag`, a VAG set over a playing VAG:* the voice stays on and its key stays down. All 32 samples of `-set` and
+  all 32 of `-key` are `0x06fe`. That is the level of the first sound: its samples are all `0x0700`, and at the
+  envelope height `0x3ff00000` (PSP-SAS-003) `0x0700` comes out as floor(1792 * 1023 / 1024) = `0x06fe`. The new sound
+  has another value in every 28 samples, so none of it is heard. Whether the first sound plays on or its last sample
+  is held does not show here, because every sample of it is the same; PSP-SAS-006 below shows that it plays on, and
+  what comes at its end.
+- *`play-pcm`, a PCM sound set over a playing VAG:* silence, and the key is up. The height is still at the top right
+  after the setter and 0 after the two grains. The second key-on starts the PCM ramp (`0x1000` + 8 i) at its start:
+  `0000 0000 0000 107b 10fb 117b 11fb 127b`, every 16th sample.
+- *`wait-vag`, a key-on without a sound, then the VAG with no grain in between:* the sound starts by itself after 33
+  zeros, from block 0 (`f901`, which is -`0x0700` at that height), and the key stays down.
+- *`wait-core-vag`, the same with two grains in between:* silence, and the key is up. The second key-on plays the VAG
+  after 33 zeros.
+
+### PSP-SAS-006 capture 2026-12-26
+
+`sas-next` (case 219, `run_sas_next` in `tests/fixtures/psp_oracle/probe.c`) goes past the end of the first sound
+(#6062). Its first sound is a VAG of 32 blocks (896 samples) whose level changes from block to block: two grains,
+another VAG set, four grains, a key-off, a key-on, two grains; once with a first sound that loops and once with one that
+ends. The second sound has the same levels negated, so the sign names the sound. The run itself is described above,
+under "PSP-3000 single-case run of `sas-next`". Every call before the key-off returned 0, `__sceSasCore` always did, and
+the height right after the second setter (out6) is `0x3ff00000` in both cells.
+
+| Cell | Height after the four grains (out7) | End flag (out8) | Key-off (out9) | Second key-on (out10) | Height and end flag at the end (out11, out12) | First sample heard after the setter (out14) | After the second key-on (out15) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `loop` | `0x3ff00000` | `0xfffffffe` | 0 | 0 | `0x3ff00000`, `0xfffffffe` | 0 | 0 |
+| `end` | 0 | `0xffffffff` | `0x80420016` | 0 | `0x3ff00000`, `0xfffffffe` | 0 | `0x21` |
+
+Every 16th left sample, in the order they were heard:
+
+| Part | `loop` | `end` |
+| --- | --- | --- |
+| `-before`, two grains | `0000 0000 0000 00ff 01ff 01ff 02ff 02ff 03ff 03ff 04fe 05fe 05fe 06fe 06fe 00ff 00ff 01ff 02ff 02ff 03ff 03ff 04fe 04fe 05fe 06fe 06fe 00ff 00ff 01ff 01ff 02ff` | the same |
+| `-seta`, the first two after the setter | `03ff 03ff 04fe 04fe 05fe 05fe 06fe 00ff 00ff 01ff 01ff 02ff 02ff 03ff 04fe 04fe 05fe 05fe 06fe 06fe 00ff 01ff 01ff 02ff 02ff 03ff 03ff 00ff 01ff 01ff 02ff 02ff` | `03ff 03ff 04fe 04fe 05fe 05fe 06fe 00ff 00ff 01ff 01ff 02ff 02ff 03ff 04fe 04fe 05fe 05fe 06fe 06fe 00ff 01ff 01ff 02ff 02ff 03ff`, then six times 0 |
+| `-setb`, the next two | `03ff 03ff 04fe 05fe 05fe 06fe 06fe 00ff 00ff 01ff 02ff 02ff 03ff 03ff 04fe 04fe 05fe 06fe 06fe 00ff 00ff 01ff 01ff 02ff 03ff 03ff 04fe 04fe 05fe 05fe 06fe 00ff` | all 0 |
+| `-key`, two after the second key-on | `00ff 0000 0000 ff00 fe00 fe00 fd00 fd00 fc01 fc01 fb01 fa01 fa01 f901 f901 ff00 ff00 fe00 fd00 fd00 fc01 fc01 fb01 fb01 fa01 f901 f901 ff00 ff00 fe00 fe00 fd00` | `0000`, the rest the same |
+
+- *The first sound plays on* after the setter: its levels keep changing, block by block, and no recorded sample is
+  the second sound's.
+- *At its end* a sound that loops goes back to its first block. One that does not loop ends as any other: silence,
+  height 0, the end flag set.
+- *A key-off* on the voice whose sound has ended is refused with `0x80420016`, as PSP-SAS-002 has it for a voice that its
+  envelope stopped.
+- *The next key-on* plays the second sound from its first block, 33 samples after the key-on.
+- *The 33 samples* are the delay PSP-SAS-005 has too. It is probably why the last of the first sound's 896 samples,
+  due at 928, is not heard in `end` (the record has 0 there), and why the first sample after the second key-on in `loop`
+  is still the first sound's. The
+  runtime plays every recorded sample.
+
+### PSP-SAS-007 capture 2026-12-26
+
+`sas-off` (case 220, `run_sas_off` in `tests/fixtures/psp_oracle/probe.c`) asks what a key-off answers on six kinds of
+voice (#5651). The run itself is described above, under "PSP-3000 single-case run of `sas-off`". Every call before the
+key-off returned 0, and so did `__sceSasCore` and the resume of the paused voice. The first and the second key-off
+(out8, out10) returned `0x80420016` in all six cells, and the height right after the first (out9) is the one before it.
+
+| Cell | The voice | Height and end flag before the key-off (out6, out7) | A grain after it (out12, out11) | A key-on then (out13) | First sample after that (out14) |
+| --- | --- | --- | --- | --- | --- |
+| `never` | has a VAG, never keyed on | 0, `0xffffffff` | the same | 0 | `0x21` |
+| `pcm` | a PCM sound set over the playing VAG, two grains before | 0, `0xffffffff` | the same | 0 | `0x21` |
+| `release` | keyed off a grain before | `0x3bf00000`, `0xfffffffe` | `0x37f00000`, `0xfffffffe` | 0 | 0 |
+| `paused` | paused while it plays, resumed after the key-offs | `0x3ff00000`, `0xfffffffe` | the same | `0x80420016` | 0 |
+| `bare` | no sound, never keyed on | 0, `0xffffffff` | the same | 0 | none |
+| `wait-core` | keyed on without a sound, two grains before | 0, `0xffffffff` | the same | 0 | none |
+
+- *A refused key-off changes nothing:* the release goes on at its rate, and the paused voice still has its key down
+  after the resume.
+- *A grain lifts the key* of a voice that was keyed on without a sound: a key-off is refused and a key-on taken, as
+  PSP-SAS-005 has it for a sound that is set then.
+- *The first sample* comes 33 samples after the key-on, as in PSP-SAS-005 and PSP-SAS-006. In `release` the old sound is
+  heard before it, fading; every recorded word is the runtime's.
+
+### PSP-AT3-004 capture 2026-12-26
+
+`at3-calls` (case 222, `run_at3_calls` in `tests/fixtures/psp_oracle/probe.c`) sends the sceAtrac calls a game streams and
+loops with to ATRAC3 tracks built in RAM: two channels, 304-byte frames, synthetic sound (#6094). The run itself is
+described above, under "PSP-3000 single-case run of `at3-calls`".
+
+| Question | Answer |
+| --- | --- |
+| ids without a `sceAtracReinit` | ATRAC3plus 0 and 1, ATRAC3 2 and 3; a third of either `0x80630003`; codecs 0, `0x1002` and -1 `0x80630004` |
+| an id without data | `0x80630010` to GetRemainFrame, GetNextSample, GetStreamDataInfo, AddStreamData, SetLoopNum, GetNextDecodePosition, GetLoopStatus and DecodeData; no output word is written; the release returns 0 |
+| ids -1 and 6 | `0x80630005` to every call |
+| `sceAtracSetData` on an 8-frame track | 0 and 16 bytes, the header, and the header with 303, 304 or 608 bytes: `0x80630011`; with 912 bytes (three frames) and the whole track: 0; zeros: `0x80630006`; on an ATRAC3plus id: `0x80630007`; again on the same id after a decode: 0, the position 0 |
+| `sceAtracSetLoopNum(0)` on a track without a loop | `0x80630021` |
+| after the call that sets the end flag | DecodeData `0x80630024`, 0 samples, end flag 1, the remaining frames not written; GetNextSample 0; GetNextDecodePosition `0x80630024` |
+| an empty buffer with data still to come | DecodeData `0x80630023`, 0 samples, end flag 0, the remaining frames not written |
+| `sceAtracGetLoopStatus` | status 1 for a track with a loop until the position has gone past the loop's end on the last pass, then 0 |
+| a stream of 24 frames in a buffer of 8, looping from 5120 to 20479 of 22000 samples, one loop, no second buffer | DecodeData `0x80630012` each time; no output word is written and nothing moves |
+| `sceAtracAddStreamData` | one byte more than asked for: `0x80630018`; 0 bytes, one byte or the rest: 0 |
+| `sceAtracReinit(ATRAC3, ATRAC3plus)` | (1, 1), (6, 0), (0, 3), (4, 1), (0, 0) and (2, 2) return 0 and leave that many ids; (8, 0) returns `0x80000022` and leaves 6 ATRAC3 ids; (-1, 1) returns 0 and leaves none; with an id in use `0x80000021` |
+
+The offsets, writable bytes and positions of the four ways to play a track are in
+`tests/native/hle_thread_selftest.c` (`test_at3_calls_psp_at3_004`), 65 of the records word for word; the runtime gives
+the same. The hashes of the samples are not compared with the runtime's.
+
+### PSP-SAS-008 capture 2026-12-26
+
+`sas-rest` (case 221, `run_sas_rest` in `tests/fixtures/psp_oracle/probe.c`) asks for what no other SAS case covers
+(#6094). The run itself is described above, under "PSP-3000 single-case runs of `sas-rest` and `audio-chan`".
+
+- *Limits:* `__sceSasRevParam` takes 0 to 127 for the delay and the feedback; 128, 129, 256 and -1 are refused, the delay
+  first with `0x80420022`, the feedback with `0x80420021`. `__sceSasRevEVOL` takes 0 to `0x1000` (else `0x80420023`),
+  `__sceSasRevType` -1 to 8 (else `0x80420020`), `__sceSasRevVON` every pair, `__sceSasSetNoise` 0 to 63 (else
+  `0x80420011`), `__sceSasSetPitch` 0 to `0x4000` (else `0x80420012`). `__sceSasSetOutputmode` refuses 2 and -1 with
+  `0x80420003` and keeps the mode. `__sceSasSetSimpleADSR` refuses a second word with bit 13 set (`0x80420013`). Voices -1
+  and 32 answer `0x80420010`, before the value is looked at. `tests/native/hle_thread_selftest.c`
+  (`test_sas_rest_args_psp_sas_008`) has every answer.
+- *Pitch 0:* a VAG voice that plays is silent from the next sample on, keeps its height and goes on where it was when a
+  pitch is set again; one keyed on at pitch 0 is silent and starts with the pitch. At pitch 1 the samples climb in a
+  straight line from 0 to the first one (`fffd fff6 ffef`, every 8th sample).
+- *Pause:* a paused voice is silent after a few samples (`fb01`, 8 samples later `ffe2`, then `ffff`, then 0) and goes on
+  where it was after the resume; a key-on while it is paused answers `0x80420016`.
+- *Noise (#5864):* the values 0 and 1 are silent over the 66 grains recorded. The longest run of equal samples is 514,
+  130, 34, 10, 4 and 2 for the values 24, 32, 40, 48, 56 and 63. What is heard is a 16-bit register that starts at 0 and
+  moves up one bit at a step. A 1 comes in where an even number of the bits `0x4e00` is set. The replay checks
+  statistics for ten clocks and sample runs for five. PSP-SAS-010 below gives the timing for all 64 clocks.
+- *Effects:* a click of 64 samples sent to the effect alone comes back first after 492, 122, 474, 506, 528, 624, 2094, 2094
+  and 250 samples for the types 0 to 8, on both sides, and dies away over 8192 samples or more except for the types 6 and
+  7, which are single echoes. The runtime models stereo reverb (#3413). Four-channel output gives the raw effect sends.
+
+### PSP-HLE-AUDIO-CHAN-001 capture 2026-12-26
+
+`audio-chan` (case 223, `run_audio_chan` in `tests/fixtures/psp_oracle/probe.c`) changes the format, the volumes and the
+length of a regular channel (#6094). Every answer is in `tests/native/hle_thread_selftest.c`
+(`test_audio_chan_psp_hle_audio_chan_001`).
+
+- *On a channel that is not reserved:* a format answers `0x80260008`, a length `0x80260001` (a bad one `0x80260006`), a volume
+  0 (a bad one `0x8026000b`), the rest length 0. Channels 8 and -1 answer `0x80260003`, a bad volume first `0x8026000b`.
+- *Values:* formats 0 and `0x10`, else `0x80260007`; volumes up to `0xffff` and negative ones, else `0x8026000b`; lengths that
+  are multiples of 64 from 64 to `0xffc0`, else `0x80260006`.
+- *While a block of 4096 frames plays* and no thread waits, a new format and a second output are refused with `0x80260002`,
+  a new length and a new volume are taken. The rest length reads 4032 right after the output and does not follow the new
+  length. Once the block has played, a new format is taken.
+- *Timing:* four blocks of 1024, 2048 and 64 frames take 92874, 185780 and 5824 us, mono as long as stereo.
+
 ### PSP-SAS-003 extension capture 2026-11-26
 
 The `sas-mix` case, extended with cells for what the record above leaves open, ran once on 2026-11-26 (UTC) on the
@@ -4718,11 +7409,93 @@ other SAS calls) wait for their own change under #2807.
 Not captured: the order of the volume and raw-mode checks against the core and address checks (an uninitialised
 or misaligned core, a bad output pointer), a second console, and other firmware.
 
+### PSP-SAS-009 and PSP-SAS-010 captures 2026-12-26
+
+`sas-rev` and `sas-rev-set` (cases 224 and 225, `run_sas_rev` in `tests/fixtures/psp_oracle/probe.c`) send a sound of one
+sample, `0x7000`, to the SAS effect and record what comes back (#3413): eight hashes over 65,536 frames for each cell, and
+its first frames whole. The runs are described above, under "PSP-3000 single-case runs of `sas-rev`, `sas-rev-set` and
+`sas-voice`". Every call returned 0. Heard by itself the sound is at frame 33 (`sas-rev-off`).
+
+With a delay and a feedback of 64, for the sound sent left and sent right:
+
+| Type | Left: first and last frame that is not 0 | Loudest | Right: first and last | Loudest |
+| --- | --- | --- | --- | --- |
+| 0 | 492, 8242 | 5260 | 568, 7310 | 5260 |
+| 1 | 122, 7066 | 6842 | 210, 7306 | 4890 |
+| 2 | 474, 11186 | 4890 | 568, 10842 | 4890 |
+| 3 | 506, 65520 | 5016 | 600, 65478 | 5016 |
+| 4 | 528, 65524 | 4826 | 540, 65244 | 4826 |
+| 5 | 932, 65462 | 5782 | 624, 65378 | 5782 |
+| 6 and 7 | 2094, 33014 | 14334 | 2094, 32998 | 14334 |
+| 8 | 312, 65534 | 6764 | 250, 65532 | 8004 |
+
+- *Every second frame.* Only the send of an odd frame goes in, counted from 0 at the first grain, and only even frames
+  bring something back. The same sound one frame later is on an even frame, and it comes back as silence (`later-t0`,
+  `later-t4`, `later-t6`).
+- *The sides are apart.* What is sent left is heard on the left alone, and the same on the right.
+- *Types 6 and 7 are one echo.* All their hashes agree, but for two pairs of cells at the start of `sas-rev-set`, where the
+  volume still climbs (below). The first loud echo comes `61 + 64 * delay` frames after the sound on the left and
+  `53 + 64 * delay` on the right; then there is one every `32 * delay + 8` frames, each -feedback/128 of the one before. Quieter
+  samples lie around them.
+- *The other types* don't use the delay and the feedback: with 0 and 0 they give what they give with 127 and 127.
+- *The two switches* of `__sceSasRevVON` work each for itself: the first lets the sound itself through, the second lets
+  it into the effect. An effect that sounds when the second goes off dies away as if nothing had happened: `dry-t4` has
+  the eight hashes of `sas-rev-t4-l`.
+- *`__sceSasRevType`* ends an effect that sounds, with the same type too (`again-t4`, `other-t4`: silence from the call on).
+- *Without a type* (-1) the send comes out unchanged and at every frame. With both switches on the sound is there twice, cut
+  at `0x7fff`.
+- *A new volume is not taken whole.* Once in each cell both volumes of the effect go `x += (target - x) * 31 >> 5`: that of
+  `__sceSasRevEVOL` on a scale of 4096, and the second switch, which scales what goes in, on one of 32. Rounding down stops
+  them at 4095 and 31. A set-up without a type makes both exact. This is a fit. Every cell makes each call once, so these
+  two programs don't say which call makes the step: `PSP-SAS-013` does, and with its rules one model of the effect gives
+  all 84 effect cells in every hash.
+
+The noise at all 64 values of `__sceSasSetNoise` (#5864): with the value as 4a + r, a tick comes every (`0x4000` >> a) + 1
+frames from the sound's start on, and of eight ticks 4 + r move the register. What is heard is that register as a signed
+sample. It has 16 bits, starts at 0 and moves up one bit; a 1 comes in where an even number of the bits `0x4e00` is set.
+
+| r | Ticks, counted from 0, that move the register |
+| --- | --- |
+| 0 | 1, 3, 5, 7 |
+| 1 | 1, 3, 5, 6, 7 |
+| 2 | 1, 2, 3, 5, 6, 7 |
+| 3 | 1 to 7 |
+| any, with a value of 60 or more | 0, 2, 4, 6 |
+
+This gives all 680 changes the 64 rows record, the first 11 of each value or as many as came in 163,840 frames.
+
+### PSP-SAS-012 capture 2026-12-26
+
+`sas-voice` (case 226, `run_sas_rev` in `tests/fixtures/psp_oracle/probe.c`) plays one voice without an effect and records
+every sample of 41 cells, 90,624 frames, with the envelope's height beside them (#1296, #5653). The run is described above,
+under "PSP-3000 single-case runs of `sas-rev`, `sas-rev-set` and `sas-voice`". Every call returned 0 but the second key-off
+of `sas-voice-off`, on a voice in its release: `0x80420016`.
+
+- *Between two samples* a PSP plays the straight line, rounded up: `a - ((-(b - a) * f) >> 12)`, with f the low 12 bits of
+  the position. For a VAG the line goes from the sample before to the current one, so at pitch `0x1000` a sound is heard one
+  sample behind its position. For PCM it goes from the current sample to the next, and one sample further in both when the
+  last step reached no new sample. The VAG that begins 2048, 0, 14336 is heard at pitch `0x0800` as 0, 1024, 2046, 1023, 0,
+  7161, 14322 from frame 32 on.
+- *A PCM sound is never faster* than pitch `0x1000`: `pcm-p1800` equals `pcm-p1000`.
+- *Volume and height* make one factor, `(volume * height) >> 28`, and a sample is `(sample * factor) >> 14`, both rounded
+  down. The first sample heard is at the full height `0x40000000`, the next at `0x3ff00000`: a level of `0x7000` is 28672,
+  then 28644.
+- *A sound that plays once* ends without a fade, one sample early: the last sample of the VAG and of the PCM sound isn't
+  heard.
+- *A pause, and a key-on while the voice sounds,* fade what was heard: each sample has 5/8 of the factor of the one before,
+  the first the full one, for 21 samples (28644, 17902, 11187, 6993, 4369 and so on to 1). In a pause the sample stands
+  still, but a noise runs on; at a key-on the old sound moves on at its pitch. The envelope stands still in both. The
+  resume goes on at once where the pause began, and the new sound is heard 33 frames after the key-on.
+- *A PCM sound set over a VAG, and a VAG set over a PCM sound,* are silent at once, and the height is 0 after the next grain.
+- *A new volume or pitch* counts from the next grain on, without a ramp.
+- *Every noise voice* has a register of its own, which a key-on starts anew.
+- *An exponential release ends:* the height goes to 0 at a level between `0x35fa` and `0x40cc`, most likely `0x4000`. The
+  upper end is recorded (`curve-p1`), the lower one follows from the rate.
+
 ### PSP-GE-SIGNAL-001 capture 2026-11-10
 
 `ge-signal` (case 181, `run_ge_signal` in `tests/fixtures/psp_oracle/probe.c`) ran once on 2026-11-10 (UTC) on the
-PSP-3000, boot 179, in the XMB context, at `80e7c9eb`, an ancestor of this tree whose `ge-signal` section in
-`probe.c` and whose Makefile CASE line are identical to this tree's. Firmware: system software 6.61
+PSP-3000, boot 179, in the XMB context, at `80e7c9eb`. Firmware: system software 6.61
 (`flash0:/vsh/etc/version.txt`: `release:6.61:`, `system:58401@release_661,0x06060110:`); PSPLink `pspver`
 0x06060010, which the runner records as 6.6.0 and which `pspver` prints in the XMB context on this boot
 (0x06060110 in the game context); custom firmware ARK-5 with cIPL, version 5.1.0 (operator-declared, not read
@@ -4736,12 +7509,11 @@ acceptance-eligible: no completion marker, the loaded module not proven unloaded
 failed after it, and 8 records missing. The capture is therefore `CAPTURED` and establishes nothing about PSP
 behaviour; the values below are what it shows. A rerun of this revision cannot be acceptance-eligible either:
 the undefined behaviours (cells `b00` and `b04`) leave the GE busy and end `TIMEOUT`, and `rjump-un` stalled the
-console, with `rcall-un` after it. The expected reset has to become an outcome word of a passing record, and the
-two unaligned cells a case of their own, before the other 12 cells can be measured. The raw envelope, host0 log
-and decode stay in the private campaign directory.
+console, with `rcall-un` after it. Case 296 keeps the other 12 cells and records the expected reset as an
+outcome. The raw envelope, host0 log and decode stay in the private campaign directory.
 
 POWER RISK: `rjump-un` stalled the console until a power cycle, and `rcall-un` never ran; neither is to be
-re-run unattended. Whether the GE, the driver or something else stalled is not shown.
+re-run. Whether the GE, the driver or something else stalled is not shown.
 
 How to read it. The handler words were sampled inside the GE interrupt at the call, so they belong to this
 list. The marker reads after a cell are not that strong: in the XMB context the VSH's own lists write
@@ -4792,6 +7564,169 @@ Not shown: what an unaligned RJUMP or RCALL offset does; which of words 12 and 1
 compiled SDK version of 0x02000010 or lower; the teardown (marker restore, `sceGeUnsetCallback` results);
 more than one call of a handler (no count exceeded 1); the meaning of `0x80000020`; any of this in the game
 context.
+
+### PSP-HLE-PSMF-PLAYER-001 capture 2026-12-26
+
+Case 261 (`hle-psmf-player`, #6094), PSP-3000, firmware 6.61, game context. No utility module of the console brings
+`scePsmfPlayer`: `0x0304` to `0x0308` load without it, and `0x0309` to `0x030F` answer `0x80111101` (boot 402). The two
+library files were the operator's own, from a disc they own, named at build time; the library's version was not recorded.
+
+| Boot | Commit | Result |
+| --- | --- | --- |
+| 402 | `4c89c8d0d` | No library: 70 rows `SKIP`. |
+| 406 | `4c89c8d0d` | 77 records, eligible. The case did not call `sceMpegInit`, so no player existed. |
+| 410 | `e6af07f28` | 85 records, all `PASS`, no hang. Not acceptance-eligible: the teardown check found four threads (`ScePsmfPlayerMCThread`, `AbortThread`, `DecodeThread`, `ReadThread`) and about 290 KB still there. |
+
+**The leftover.** The third player was alive when `pp-create-over` was refused, and the refusal cleared the player word. The
+Delete after it then had no player to delete. That is the likely cause; a run that keeps a copy of the word would show it.
+
+**Without a player** every call answers `0x80616001`, whatever its other arguments are (boots 406 and 410).
+
+**Create.** The size is checked first (`0x285800 - 1` bytes: `0x80616005`), then the priority (`0x0F` and `0x6E`:
+`0x80616008`), then whether `sceMpegInit` was called (`0x80618009`). A good Create took 26 to 40 ms and leaves status 1.
+
+| Status | Calls and answers |
+| --- | --- |
+| 1, created | Update, Start, Stop and ReleasePsmf `0x80616001`; Break 0; GetAudioOutSize `0x2000`; ConfigPlayer loop 0 and 1, pixel mode -1, 0 and 3: 0; loop 2 and -1, pixel mode -2 and 4: `0x80616008`; keys 2 and -1 `0x80616006`; SetTempBuf 0, a second time too, and `0x80616008` for `0xFFFF` bytes; SetPsmfCB `0x800200D2` for a missing file, and 0 (5.5 ms) for the movie, also after that refusal |
+| 2, movie set | SetPsmfCB, SetTempBuf, Update and Stop `0x80616001`; Break 0; GetAudioOutSize `0x2000`; Start: video codec `0x0B` `0x80616003`, video stream 9 `0x80616006`, play mode 9 `0x80616008`, then 0 |
+| 4, playing | Start again 0; Update 0; ConfigPlayer 0; SetTempBuf `0x80616001`; GetAudioOutSize `0x2000`; Delete 0 (33 ms) |
+| 0x200, ended | Update 0, Break 0 twice, Stop 0 and status 2; Stop again `0x80616001`; Start 0 again; ReleasePsmf 0 (1.3 ms) and status 1; again `0x80616001`; Delete 0 (29 ms) |
+
+**Playing.** The movie has 60 pictures at 29.97 a second and no sound. One Update and one GetVideoData every 1/60 s took 123
+rounds to status `0x200`. GetVideoData gave 121 pictures and refused two calls, the first with `0x8061600C`; every Update answered 0.
+So each picture came about twice. PSPAutotests' `basic.expected`, with two Updates in each round, gives a new picture in every round. Both
+fit one picture for two Updates. That is a reading of the two runs; no run varied it.
+
+**A second Create over a living player** answers `0x80618005` and clears the player word. `sceMpegFinish` after it and after the Delete that found no
+player answered `0x80618009`, the answer of a library that is not initialised. The cause is open. The refused Create did not end `sceMpeg` in PSPAutotests:
+in `create.expected` a new Create works right after one, with no new `sceMpegInit`. Whether `sceMpegFinish` answers this while a player lives, case 260
+(`hle-mpeg-lifecycle`) can show.
+
+**Where this project's runtime differs** (`src/rt/hle_mpeg.c` on `main` `a45e344a5`). Create, SetPsmfCB, Start, Update, GetVideoData, Stop,
+ReleasePsmf and Delete were driven with the same movie through the media self-test; ConfigPlayer, SetTempBuf, Break, GetAudioOutSize and the missing
+file were compared by reading the code. The answers not in this table agree.
+
+| Call | PSP | Runtime |
+| --- | --- | --- |
+| Create without `sceMpegInit` | `0x80618009`, after the size and priority checks | 0, a player |
+| Create over a living player | `0x80618005`, the word cleared | 0, a new player |
+| `sceMpegFinish` after that | `0x80618009` | 0 |
+| SetPsmfCB, missing file | `0x800200D2` | `0x80616008` (read in the code, not run) |
+| Start, play mode 9 | `0x80616008` | `0x80616006` |
+| Start, a movie without sound, audio codec `0x0F` | 0 (PSPAutotests `start.expected`: every audio codec; case 261 used 0 only) | `0x80616003` |
+| One Update and one GetVideoData a round | 60 pictures in 123 rounds, each about twice | 60 pictures in 65 rounds, each once: about twice as fast |
+| Two Updates and one GetVideoData a round | a new picture in every round (PSPAutotests) | the same |
+| Calls refused before the first picture | at most 2 | 3 |
+| Time of SetPsmfCB, Stop, Create | 5.5 ms (from `host0:`), 0.7 ms, 26 to 40 ms | 3.1 ms, 3 ms, 20 ms |
+
+### Movie input and end of feed
+
+Run each case on its own boot in game context. Both revised probes are **NOT_RUN** on a PSP.
+
+Case 160 on boots 267 and 414 reached Decode with type 0 after Open, GetEDRAM, Init and SetMemory
+all returned 0. Decode returned `0x80628001` (context +8 was -6 on boot 414). The cause is still open.
+FFmpeg decodes the old pictures. Its CAVLC decoder accepts macroblock type 25 and reads aligned PCM
+(`libavcodec/h264_cavlc.c`). But one all-PCM slice made the first unit 196890 or 190328 bytes.
+That fits the probe's 224 KiB input and 256 KiB ES buffer but exceeds the 85 KiB buffer advertised
+by case 262. That size is a clue, not a measured limit on direct Decode. The old Baseline 3.0 stream
+sent SPS and PPS only once and used three-byte prefixes even where ITU-T H.264 Annex B requires
+a leading zero byte.
+
+The new ladder keeps that call order and a fresh context at each step. Each unit fits 2048 bytes.
+It uses four-byte start codes, a delimiter, Main 2.1 SPS (order type 2), CAVLC PPS and one IDR slice
+with deblocking off. Compare `grey` (DC prediction), `one` (one PCM block), `d480` (three) and
+`d464` (same pattern, narrower). The three d480 units match case 262 on boot 416 byte for byte.
+That run used `sceMpeg`. If direct Decode still fails, compare the input lengths, hashes and setup
+words before blaming the bitstream. The source row names the first decode with eight readable bands,
+counting from zero. A picture can arrive late.
+
+Case 263 uses four packs with the picture size table below. Only `early` queries the header.
+Compare with `mpeg_feed_stopped` in `src/rt/mpeg.c`. Each row records a call, not an expected answer.
+
+- `dry` supplies two of four packets and keeps asking for pictures.
+- `more` starts the same way and puts the other two after two getters.
+- `empty` supplies two of two and then asks to put zero with room left.
+- `early` supplies three of the four declared packs, then puts zero after the fourth getter.
+- `whole` supplies all four packs when asked for five.
+
+For put and next, read result as Put's return. The words give the request, free slots, callback count,
+packets requested by callbacks, packets supplied, total supplied and free slots after.
+For get0 through get5, result is GetAvcAu's return. The words give free slots, total supplied,
+PTS and DTS low words, AU bytes, attribute, Decode return (`0xffffffff` if omitted), picture count,
+first pixel, frame hash and free slots after. Drain uses DecodeStop instead and records its status
+in the count slot. Compare the pixel and hash with the last output before drain.
+
+### PSP-MPEG-YCBCR-001 capture 2026-12-26
+
+Case 262 (`hle-mpeg-ycbcr`, #302), PSP-3000, firmware 6.61, game context, boot 416, commit `e6af07f28`: 72 records and the done record, all `PASS`,
+acceptance-eligible, no hang. The movie is the probe's own: 480x272, 60 pictures, three 16x16 blocks of known samples in each, whose luma
+goes up by one from picture to picture. So a colour names its picture. An earlier run (boot 404, `4c89c8d0d`) decoded nothing and does not count:
+
+**The table of picture sizes.** That movie had no private stream 2 packet. `sceMpegGetAvcAu` answered `0x80618001` for every call and wrote the first
+picture's time and a size of 0. With the table, and nothing else to find the size from, it answers 0 and the size of the picture (`0x6A6`, `yc-m1-decode-1`).
+The table's layout is in the comment of `mv_group` in `tests/fixtures/psp_oracle/probe_hle_measure.c`. The access unit's time is 90000 for the first
+picture, which has a time stamp, and -1 for the later ones, which have none.
+
+**Sizes and Init** (480x272 in all): mode 1 `0x2FD80` bytes, mode 2 `0x80`, mode 3 `0x2FD00`; modes 0, 4 and -1 `0x806101FE`. Mode 3 answers for wider
+pictures too: 480x288 `0x32A00`, 496x272 and 512x272 `0x33000`, 720x480 `0x7E900`. Init in mode 1 writes the header with the eight plane pointers
+(`yc-m1-after-init`). In mode 2 it writes all 128 bytes: 2 into words 4 to 11 and 0 into words 0 to 3 and 12 to 15; the row lists no more words (`yc-m2-after-init`). In mode 3 it fills the buffer with a black
+frame, `0x10` for 480x272 bytes and `0x80` for the rest (`yc-m3-after-init`; the checksum of such a frame is the recorded one).
+
+**Decoding.** The decoder gives a picture one call late: the first call after Create answers 0 with no picture, for `sceMpegAvcDecodeYCbCr`
+(`yc-m1-decode-1`, `yc-m2-decode-1`) and, after `sceMpegAvcDecodeStopYCbCr`, for `sceMpegAvcDecode` too (`yc-direct-1`). Each stop gave one more picture
+(`yc-m1-stop`, `yc-m2-stop`, `yc-direct-stop`). `yc-csc-full`, `yc-direct-picture` and `yc-m2-csc` show the pictures 1, 3 and 0 of the movie, exactly.
+
+The recorded checksums (32-bit FNV-1a), which the media self-test holds. For a picture it runs over the 512x272 pixels of four bytes, which were filled with `0x5A`
+before; for the frame of mode 3 over the buffer from byte 128 on.
+
+| Row | Checksum | Pixels at (0, 0), (16, 16), (20, 20) and (100, 100) |
+| --- | --- | --- |
+| `yc-csc-full` (mode 1, picture 1) | `0x621FAE29` | `0x90`, `0x722C00`, `0xA05A0F`, `0x278A00` |
+| `yc-direct-picture` (picture 3) | `0x66A07AE2` | `0x92`, `0x742E00`, `0xA35C11`, `0x2A8C00` |
+| `yc-m2-csc` (mode 2, picture 0) | `0xB9D9CA63` | `0x8F`, `0x712A00`, `0x9F590E`, `0x268900` |
+| `yc-m3-after-init` | `0xD684E7C5` | |
+
+**Mode 2 holds a picture.** Its 128 bytes have no plane pointer, and `sceMpegAvcCsc` still converts the real picture (`yc-m2-csc`). The capture of boot 145 read
+a black one there. Its movie was private; a movie that starts black gives the same record, so that capture does not show that nothing is converted.
+
+**Mode 3, one decode** (`yc-m3-decode-1`): it answers 0 with no picture and leaves the buffer as Init did, and the handle can be closed after it. The
+second decode, which never returned on boots 145, 152 and 202, was not made.
+
+**`sceMpegAvcCsc`** on a mode 1 buffer:
+
+| Range or change | Answer |
+| --- | --- |
+| whole picture; `{16, y, 64, 64}` for y 0, 16, 32 and 160; `{16, 0, 464, 272}`; frame width 480; `{0, 16, 480, 256}` | 0; x selects the columns, y no rows |
+| x 1; w 63; y 1, 161 and 200; h 63 | `0x806101FE` |
+| w 496; h 288; x -16; y -16; frame width 256; `{0, 16, 480, 272}`; a header of zeros | `0x800001FE` |
+| `{0, 0, 0, 0}` | 0, nothing written |
+| planes filled with `0x80`; the first and third plane pointer exchanged | 0; it reads the game's own memory |
+| 5650, 5551 and 4444, `{0, 0, 64, 64}` | 0; blocks of 32 pixels, 64 pixels apart |
+
+**Compared with this project's runtime** (`src/rt/mpeg.c` at the head of #6059): the same movie went through the same calls in the media self-test. All mode 1 rows and
+all `sceMpegAvcCsc` rows agree bit for bit, checksums included (`yc-m1-picture`, `yc-csc-full` and the rest). These differ:
+
+| Call | PSP | Runtime |
+| --- | --- | --- |
+| `sceMpegAvcCsc` of a mode 2 buffer | the picture | black |
+| Init in mode 2 | words 4 to 11 are 2 | zeros |
+| Init in mode 3 | a black frame | writes nothing |
+| the first decode in mode 3 | 0, no picture | refused by name, `0x806101FE` |
+| mode 3 sizes wider than 480 | as above | refused by name, `0x806101FE` |
+| first `sceMpegAvcDecode` | 0, no picture; the next call gives it | the picture at once |
+| size of an access unit | its bytes | always `0x840` |
+| time of an access unit without a time stamp | -1 | one picture after the last |
+
+**Runtime after #302's boot 416 checks.** Mode 2 Init and conversion and mode 3 Init now match the rows above. Mode 3 movie decoding
+stays refused. The owner removed it from the issue on 28 December after the hangs. For the measured size queries, 1.5 times the
+width times the height works if 496x272 uses a row of 512 pixels. Rounding all widths to 32 pixels would give the wrong answer
+for 720x480. Above 480 pixels the runtime accepts only the three measured pairs. This does not extend Init.
+
+The runtime's `sceMpegGetAvcAu` checks that the 24-byte access unit is writable and aligned to four bytes. It writes the presentation time at byte 0,
+the decode time at byte 8 (high word first for both), and the picture's byte count at byte 20. A missing time stays -1. The probe
+read only the low word of the presentation time and the byte count. The runtime still finds picture boundaries without a size
+table. The playback clock fills gaps between stamps. After the YCbCr stop, two direct calls give no picture and then picture 3.
+The direct stop gives picture 4 in the test. The PSP row records only the count. A host decoder can take longer.
 
 ### PSP-MEMEDGE-001 capture 2026-11-02
 
@@ -5487,8 +8422,9 @@ proprietary connector), a **Memory Stick PRO Duo**, a data-capable cable, and ma
 2. **PSPLink** — extract the psplinkusb release to `ms0:/PSP/GAME`.
 3. **Windows driver** — with PSPLink running and USB connected, use Zadig: *Options → List All
    Devices*, select **`"PSP" type B`**, install the **`libusb-win32`** driver.
-4. **Connect** — run `usbhostfs_pc` and `pspsh` in two terminals, **both opened in the build
-   directory**. `pspsh` gives a `host0:/>` prompt.
+4. **Connect** — run `usbhostfs_pc -t 0` and `pspsh` in two terminals, **both opened in the build
+   directory**. `pspsh` gives a `host0:/>` prompt. Don't leave `-t 0` out:
+   [why](HARDWARE_RUNNER_AUTONOMY.md#the-usb-link-reads-without-a-time-limit).
 5. **Toolchain** — PSPSDK on the host; build homebrew as an unencrypted `.prx` with `BUILD_PRX=1`.
    Keep PSPSDK out of the native build, like the other optional tools in [SETUP.md](SETUP.md).
 

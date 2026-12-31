@@ -86,9 +86,12 @@ cited section has the rest of the rule.
 - One branch per pull request, named for its topic (`docs/...`, `fix/...`, `lle/...`, `oracle/...`) with a date or issue
   suffix. Leave other people's unmerged work alone.
 - By default, stop and report after a bounded implementation, its tests, or its pull request.
-- Honor existing claims. Open `good first issue` tasks are reserved for contributors. A maintainer's agent takes an
-  unclaimed one only when the maintainer names that specific task in the current turn. For a tracker with several
-  tasks, the maintainer names the individual line.
+- Honor existing claims: an issue with a comment taking it, an assignee or a linked pull request is never taken. Open
+  `good first issue` tasks are reserved for contributors. A maintainer's agent takes an unclaimed one only when the
+  maintainer names that specific task in the current turn. For a tracker with several tasks, the maintainer names the
+  individual line. Exception: from 7 days before a milestone's release date, which is the milestone's due date on
+  GitHub, the maintainer's agents may take an unclaimed one on that milestone without the maintainer naming it. A
+  milestone with no due date has no such window.
 - **Approval.** An approval covers an action only when the maintainer names it, or says yes to a list in the message
   being answered that named it. It covers the actions the maintainer accepted and nothing else. Generic requests to
   finish, ship, publish, integrate or do everything approve nothing and expand no mission authority.
@@ -141,7 +144,8 @@ swaps, cables) are the person's, never simulated or assumed. The device writes a
 Only the maintainer's admission adds or removes a public path; you cannot add a provenance entry. For each new file, say
 that you wrote it (with which AI tool, if any), or give its source project, exact upstream revision and
 GPL-3.0-or-later compatible licence. **Trusted provenance attestation** stays red until admission, which is expected. A
-new test the [test-file class rule](CONTRIBUTING.md#new-test-files) covers needs no admission. Before adding or removing
+new test the [test-file class rule](CONTRIBUTING.md#new-test-files) covers needs no admission, nor does a new page the
+[documentation class rule](CONTRIBUTING.md#new-documentation-pages) covers. Before adding or removing
 a path, or changing a byte-identical import, read
 [admission](CONTRIBUTING.md#what-admission-means-for-your-pull-request) and
 [byte-identical rows](docs/PUBLICATION_READINESS.md#byte-identical-manifest-rows).
@@ -275,12 +279,9 @@ Report each as `PASS`, `FAIL`, `SKIP`, `BLOCKED`, or `NOT_RUN`.
 - A merge of `main` preserves newer-main behavior, regenerates only the controls it requires, reruns the affected gates
   and freezes the exact head.
 - Every merge of `main` and every control refresh forces new hosted CI. Only a substantive correction needs a new
-  review. A CI-change approval carries across a merge of `main` when every CI-protected file the PR itself changes
-  keeps the bytes it had at the approved head; the integrator then records it for the new head without asking again.
-  A merge that changes the bytes of one of those files withdraws it
-  ([After a merge of `main`](docs/CI.md#after-a-merge-of-main)).
-- The maintainer may approve the CI changes of several PRs in one sentence that names each of them ("approve the CI
-  changes in #A and #B"). Each named PR still needs its own independent review at the head that is approved.
+  review. A CI-change approval survives a merge of `main` only when every CI-protected file the PR itself changes keeps
+  the bytes it had at the approved head; otherwise it is withdrawn. Recording it for the new head, and approving several
+  PRs in one sentence, are in [After a merge of `main`](docs/CI.md#after-a-merge-of-main).
 - **Integration** is the maintainer's: only the maintainer integrates and lands pull requests, directly or through the
   integrator in a landing they authorized. The integrator may merge `main` into a handed-off PR, resolve its
   generated-content conflicts and refresh its controls. Only a head whose full required hosted CI is green lands; green

@@ -103,6 +103,9 @@ void nk_ui_vk_get_stats(const NkUiVk *vk, NkUiVkStats *out) {
 #define NK_UI_VK_MAX_PAGES 8
 #define NK_UI_VK_PAD 1
 #define NK_UI_VK_MAX_GLYPHS_PER_RUN 8192
+/* Prepares before a glyph that failed to rasterise is tried again: about two
+   seconds at 60 frames a second. */
+#define NK_UI_VK_GLYPH_RETRY 120u
 /* The waves are soft, so they render on the CPU at a third of the element's
    size (at most 480 px wide) and are scaled up with a linear filter. */
 #define NK_UI_VK_WAVES_DIVISOR 3
@@ -203,7 +206,8 @@ typedef struct {
     int font;
     int px;
     uint32_t glyph;
-    int page;       /* -1: cached as empty or too large, nothing to draw */
+    int page;       /* -1: cached as empty, too large or failed, nothing to draw */
+    uint64_t retry_at;  /* a failed glyph: the prepare that tries it again; else 0 */
     int x;
     int y;
     int w;
@@ -310,6 +314,7 @@ struct NkUiVk {
        it drew whole, and the verdict render reports from. */
     NkUiVkTrack track;
     bool track_seen[NK_UI_VK_TRACK_MAX];
+    bool track_short[NK_UI_VK_TRACK_MAX];  /* a command of it was clipped away or not whole */
     bool command_tracked;
     bool command_whole;
     bool track_ok;
@@ -904,30 +909,38 @@ static int nk_ui_vk_place(NkUiVk *vk, int w, int h, int *x, int *y) {
 }
 
 /* Returns the cached entry for a glyph, rasterising it and queueing its upload
-   on first use. A full atlas is dropped and started again: the pages it drops
-   stay alive until this frame is done, so glyphs this frame already placed on
-   them still draw. Returns NULL only on allocation or Vulkan failure. */
+   on first use. A glyph the text backend could not draw is left out and tried
+   again every NK_UI_VK_GLYPH_RETRY prepares; a blank one is asked for once. A
+   full atlas is dropped and started again: the pages it drops stay alive until
+   this frame is done, so glyphs this frame already placed on them still draw.
+   Returns NULL only on allocation or Vulkan failure. */
 static NkUiVkEntry *nk_ui_vk_glyph(NkUiVk *vk, int font, int px, uint32_t glyph) {
     NkUiVkEntry *entry = nk_ui_vk_find(vk, font, px, glyph);
     NkUiGlyphBitmap bitmap;
     int page;
     int x = 0;
     int y = 0;
-    if (entry != NULL) {
+    bool drawn;
+    if (entry != NULL && (entry->retry_at == 0 || vk->serial < entry->retry_at)) {
         return entry;
     }
     memset(&bitmap, 0, sizeof(bitmap));
-    if (vk->text.raster == NULL ||
-        !vk->text.raster(vk->text.user, font, px, glyph, &bitmap) ||
-        bitmap.pixels == NULL || bitmap.width <= 0 || bitmap.height <= 0 ||
+    drawn = vk->text.raster(vk->text.user, font, px, glyph, &bitmap);
+    if (!drawn || bitmap.pixels == NULL || bitmap.width <= 0 || bitmap.height <= 0 ||
         bitmap.pitch < bitmap.width) {
-        /* Blank glyphs and failures are remembered, so they cost one call. */
-        return nk_ui_vk_add_entry(vk, font, px, glyph);
+        if (entry == NULL) {
+            entry = nk_ui_vk_add_entry(vk, font, px, glyph);
+        }
+        if (entry != NULL) {
+            entry->retry_at = drawn ? 0u : vk->serial + NK_UI_VK_GLYPH_RETRY;
+        }
+        return entry;
     }
     page = nk_ui_vk_place(vk, bitmap.width, bitmap.height, &x, &y);
     if (page == -2) {
         ++vk->stats.atlas_rebuilds;
         nk_ui_vk_drop_atlas(vk);
+        entry = NULL;   /* dropped with the atlas */
         page = nk_ui_vk_place(vk, bitmap.width, bitmap.height, &x, &y);
     }
     if (page == -3) {
@@ -939,10 +952,13 @@ static NkUiVkEntry *nk_ui_vk_glyph(NkUiVk *vk, int font, int px, uint32_t glyph)
                                (size_t)bitmap.width)) {
         return NULL;
     }
-    entry = nk_ui_vk_add_entry(vk, font, px, glyph);
+    if (entry == NULL) {
+        entry = nk_ui_vk_add_entry(vk, font, px, glyph);
+    }
     if (entry == NULL) {
         return NULL;
     }
+    entry->retry_at = 0;
     if (page < 0) {
         return entry; /* larger than a page: skipped, cached */
     }
@@ -1040,6 +1056,7 @@ static void nk_ui_vk_track_begin(NkUiVk *vk, const NkUiVkTrack *track) {
     uint32_t i;
     memset(&vk->track, 0, sizeof(vk->track));
     memset(vk->track_seen, 0, sizeof(vk->track_seen));
+    memset(vk->track_short, 0, sizeof(vk->track_short));
     vk->command_tracked = false;
     vk->track_ok = false;
     if (track == NULL) {
@@ -1628,6 +1645,9 @@ static bool nk_ui_vk_prepare_commands(NkUiVk *vk) {
             ++vk->delta.commands_clipped;
             if (slot >= 0) {
                 vk->track_ok = false;   /* a tracked command clipped away is not seen */
+                if ((uint32_t)slot < vk->track.required_count) {
+                    vk->track_short[slot] = true;
+                }
             }
             continue;
         }
@@ -1670,6 +1690,9 @@ static bool nk_ui_vk_prepare_commands(NkUiVk *vk) {
             }
             if ((uint32_t)slot < vk->track.required_count) {
                 vk->track_seen[slot] = true;
+                if (!vk->command_whole) {
+                    vk->track_short[slot] = true;
+                }
             }
         }
     }
@@ -1836,6 +1859,11 @@ bool nk_ui_vk_render_tracked(NkUiVk *vk, const NkUiDrawList *list,
     if (result) {
         result->any = draws != 0;
         result->tracked = vk->track_ok && tracked_drawn && !tracked_missed;
+        for (i = 0; i < vk->track.required_count; ++i) {
+            if (vk->track_seen[i] && !vk->track_short[i]) {
+                result->required_whole |= 1u << i;
+            }
+        }
     }
     vk->stats.draws_recorded += draws;
     return true;

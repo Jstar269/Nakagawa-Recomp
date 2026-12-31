@@ -10,6 +10,7 @@
 /* Input: sceCtrl sampling and sceHprm. Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "state_direct.h" /* direct save states: the pad (#2146) */
 
 /* Read on every controller sample and every presented frame. */
 static int s_inlog_enabled = -1;
@@ -79,6 +80,29 @@ static uint32_t h_HprmIsMicrophoneExist(CpuState *s) {
 #ifdef SR_HLE_THREAD_SELFTEST
 void sr_hle_test_hprm_set_microphone(int attached) { s_hprm_microphone_attached = attached != 0; }
 #endif
+
+/* sceHprmPeekCurrentKey(u32 *key): the key held on the headphone cable's remote (PSPSDK psphprm.h).
+ * MEASURED on a PSP-3000 with no remote plugged in (PSP-HLE-HPRM-002, 2026-12-23): returns 0 and
+ * writes one word, 0. The runtime has no remote, so that is always the answer. An output that cannot
+ * be written is refused, UNMEASURED: no bad pointer was passed on the PSP. SDL's event thread calls
+ * this about 60 times a second once its screen is open (#5678). */
+static uint32_t h_HprmPeekCurrentKey(CpuState *s) {
+    if (!A0 || !sr_guest_span_writable(A0, 4u)) return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
+    MEM_W32(A0, 0u);
+    return 0u;
+}
+
+/* sceHprmPeekLatch and sceHprmReadLatch(u32 *latch): the remote's key changes, four words
+ * (PSPSDK psphprm.h). MEASURED on a PSP-3000 with no remote plugged in (PSP-HLE-HPRM-002,
+ * 2026-12-23): both return 0 and write four words, all 0, in every order tried. The runtime has no
+ * remote, so that is always the answer, and both share this handler: with no key there is nothing
+ * for a read to clear. An output that cannot be written is refused, UNMEASURED: no bad pointer was
+ * passed on the PSP. */
+static uint32_t h_HprmLatch(CpuState *s) {
+    if (!A0 || !sr_guest_span_writable(A0, 16u)) return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
+    for (uint32_t i = 0; i < 4u; i++) MEM_W32(A0 + i * 4u, 0u);
+    return 0u;
+}
 
 /* sceCtrlGetIdleCancelThreshold(int *idlereset, int *idleback): report the
  * stored thresholds (power-on default: both "disabled", -1). */
@@ -198,6 +222,14 @@ static uint64_t s_ctrl_cycle_next_us;
 uint64_t s_ctrl_live_poll_ns;
 uint32_t s_ctrl_live_taps;
 int s_ctrl_live_keyboard;
+/* The stick in s_ctrl_live came through Ace's remap, and no guest sample has taken it yet. The
+ * remap is counted when one does, once per host sample (ace_note_stick_sample). */
+int s_ctrl_live_remapped;
+static int s_ctrl_newest_remapped;   /* the newest sample's stick was counted */
+/* The buttons that were down when a system dialog (the keyboard, the message or savedata dialog)
+ * took the pad's last sample, each until it is released (#5246, sr_ctrl_sample). The title sees
+ * none of them, in a VBLANK sample or a late refresh. */
+uint32_t s_ctrl_dialog_held;
 static uint64_t s_ctrl_ring_poll_ns[CTRL_RING];
 static uint32_t s_ctrl_newest_taps;
 static int s_ctrl_newest_refreshable;
@@ -205,6 +237,36 @@ static int s_ctrl_newest_delivered;
 static uint32_t s_ctrl_newest_refresh_taps;   /* pulses refreshes consumed into the newest sample */
 static uint64_t s_ctrl_read_seq;   /* guest calls handed the newest sample; never reset */
 static uint64_t s_ctrl_last_read_poll_ns;
+static uint32_t s_ctrl_handed_btn; /* the buttons of the newest sample a buffer call handed over */
+
+/* The window's presses (the pulses VBLANK samples took) that no guest call has been handed, by
+ * age, the newest first (#5637). The VBLANKs a stutter missed are delivered one after another,
+ * each with its own sample, before any guest thread runs, and most titles read only the newest
+ * sample: a press and release that arrived together must be in all of them. After those it stays
+ * for CTRL_TAP_SAMPLES samples in all, about as long as a person's tap (100 ms), so a title that
+ * reads once in a few VBLANKs gets it too. Not without end: a button tapped while a title loads
+ * and reads nothing for seconds must not act when it reads again, and on a PSP it would not. */
+#define CTRL_TAP_SAMPLES 6
+static uint32_t s_ctrl_taps[CTRL_TAP_SAMPLES];
+
+/* What a VBLANK sample must still carry of the presses before it. */
+uint32_t ctrl_unread_taps(void) {
+    uint32_t taps = 0u;
+    for (int i = 0; i < CTRL_TAP_SAMPLES; i++) taps |= s_ctrl_taps[i];
+    return taps;
+}
+
+/* A system dialog took the pad: it was handed what was pressed before it opened. */
+void ctrl_taps_drop(void) { memset(s_ctrl_taps, 0, sizeof s_ctrl_taps); }
+
+/* A VBLANK sample was latched with these new presses. They age by one sample, except between the
+ * VBLANKs of one catch-up (more_owed), where no guest thread could have read any. */
+void ctrl_taps_latched(uint32_t taps, int more_owed) {
+    s_ctrl_taps[0] |= taps;
+    if (more_owed) return;
+    memmove(s_ctrl_taps + 1, s_ctrl_taps, sizeof s_ctrl_taps - sizeof s_ctrl_taps[0]);
+    s_ctrl_taps[0] = 0u;
+}
 
 uint64_t ctrl_last_read_poll_ns(void) { return s_ctrl_last_read_poll_ns; }
 uint64_t ctrl_read_seq(void) { return s_ctrl_read_seq; }
@@ -214,7 +276,9 @@ uint64_t ctrl_read_seq(void) { return s_ctrl_read_seq; }
 static void ctrl_newest_handed(void) {
     s_ctrl_newest_delivered = 1;
     s_ctrl_read_seq++;
-    s_ctrl_last_read_poll_ns = s_ctrl_ring_poll_ns[(s_ctrl_w - 1 + CTRL_RING) % CTRL_RING];
+    const int newest = (s_ctrl_w - 1 + CTRL_RING) % CTRL_RING;
+    s_ctrl_last_read_poll_ns = s_ctrl_ring_poll_ns[newest];
+    for (int i = 0; i < CTRL_TAP_SAMPLES; i++) s_ctrl_taps[i] &= ~s_ctrl_ring[newest].btn;
 }
 
 /* Whether the newest sample may still take the host's input in place: the controller is sampled
@@ -235,6 +299,9 @@ int ctrl_refresh_allowed(void) {
  * sample was refreshed. */
 int ctrl_refresh_newest(uint32_t buttons, uint8_t lx, uint8_t ly, uint64_t poll_ns, uint32_t taps) {
     if (!ctrl_refresh_allowed()) return 0;
+    s_ctrl_dialog_held &= buttons;     /* still held: the dialog's until released */
+    buttons &= ~s_ctrl_dialog_held;
+    taps &= ~s_ctrl_dialog_held;
     const int newest = (s_ctrl_w - 1 + CTRL_RING) % CTRL_RING;
     buttons |= s_ctrl_newest_taps;
     s_ctrl_newest_taps |= taps | (buttons & ~s_ctrl_ring[newest].btn);
@@ -247,6 +314,12 @@ int ctrl_refresh_newest(uint32_t buttons, uint8_t lx, uint8_t ly, uint64_t poll_
     s_ctrl_live.lx = lx;
     s_ctrl_live.ly = ly;
     return 1;
+}
+
+void ctrl_refresh_note_remap(void) {
+    if (s_ctrl_newest_remapped) return;
+    s_ctrl_newest_remapped = 1;
+    ace_note_stick_sample();
 }
 
 /* A pulse is a press, or a press and release, that the next sample must show. A refresh that
@@ -274,6 +347,9 @@ void ctrl_push(const CtrlSample *smp, uint32_t ts) {
     s_ctrl_newest_refreshable = !s_ctrl_sampling_cycle && !s_ctrl_live_keyboard;
     s_ctrl_newest_delivered = 0;
     s_ctrl_newest_refresh_taps = 0u;
+    s_ctrl_newest_remapped = s_ctrl_live_remapped;
+    if (s_ctrl_live_remapped) ace_note_stick_sample();
+    s_ctrl_live_remapped = 0;
     s_ctrl_w = (s_ctrl_w + 1) % CTRL_RING;
     if (s_ctrl_w == s_ctrl_r) s_ctrl_r = (s_ctrl_r + 1) % CTRL_RING;  /* drop oldest on overflow */
     s_ctrl_sample_count++;
@@ -307,6 +383,40 @@ static void ctrl_cycle_set(uint32_t cycle) {
     ctrl_cycle_catch_up();
     s_ctrl_sampling_cycle = cycle;
     s_ctrl_cycle_next_us = cycle ? sched_vtime_us() + cycle : 0u;
+}
+
+/* Direct save states (state_direct.h). The host times of a poll (s_ctrl_live_poll_ns,
+ * s_ctrl_ring_poll_ns, s_ctrl_last_read_poll_ns) stay out: only late pad sampling reads them, and
+ * that is an Ace part, which refuses a direct state. So does the update of the last new press
+ * (hle_route.c s_enh_press_update): only a timing package's code asks for it. */
+void hle_ctrl_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_ctrl_sampling_mode);
+    SR_STATE_FIELD(io, s_ctrl_sampling_cycle);
+    SR_STATE_FIELD(io, s_ctrl_idle_reset);
+    SR_STATE_FIELD(io, s_ctrl_idle_back);
+    SR_STATE_FIELD(io, s_ctrl_ring);
+    SR_STATE_FIELD(io, s_ctrl_w);
+    SR_STATE_FIELD(io, s_ctrl_r);
+    SR_STATE_FIELD(io, s_ctrl_sample_count);
+    SR_STATE_FIELD(io, s_latch_prev_btn);
+    SR_STATE_FIELD(io, s_latch_seen_count);
+    SR_STATE_FIELD(io, s_ctrl_live);
+    SR_STATE_FIELD(io, s_ctrl_cycle_next_us);
+    SR_STATE_FIELD(io, s_ctrl_live_taps);
+    SR_STATE_FIELD(io, s_ctrl_live_keyboard);
+    SR_STATE_FIELD(io, s_ctrl_dialog_held);
+    SR_STATE_FIELD(io, s_ctrl_newest_taps);
+    SR_STATE_FIELD(io, s_ctrl_newest_refreshable);
+    SR_STATE_FIELD(io, s_ctrl_newest_delivered);
+    SR_STATE_FIELD(io, s_ctrl_newest_refresh_taps);
+    SR_STATE_FIELD(io, s_ctrl_read_seq);
+    SR_STATE_FIELD(io, s_ctrl_handed_btn);
+    SR_STATE_FIELD(io, s_ctrl_taps);
+    if (!io->failed && (s_ctrl_w < 0 || s_ctrl_w >= CTRL_RING || s_ctrl_r < 0 || s_ctrl_r >= CTRL_RING))
+        sr_state_fail(io, "a pad ring index is out of range");
+    /* What the next sample carries is decided from guest time by the scripted-input player. */
+    SR_STATE_FIELD(io, s_input);
+    hle_route_pulse_state_walk(io);
 }
 
 /* Every scripted input source -- the legacy table below, the route program's press steps and
@@ -416,8 +526,14 @@ static uint32_t ctrl_fill_n(uint32_t buf, uint32_t nbufs, int negate, int peek) 
      * whether the read cursor is advanced below, not in where the window starts. */
     int start = (s_ctrl_w - avail + CTRL_RING) % CTRL_RING;
     uint32_t newest_input = 0u;
+    uint32_t pressed = 0u;   /* down in a handed sample, up in the one handed before it */
     for (int i = 0; i < avail; i++) {
         CtrlSample smp = s_ctrl_ring[(start + i) % CTRL_RING];
+        /* A peek can hand over samples an earlier call did: only its newest is compared. */
+        if (!peek || i == avail - 1) {
+            pressed |= smp.btn & ~s_ctrl_handed_btn;
+            s_ctrl_handed_btn = smp.btn;
+        }
         if (smp.input_id > newest_input) newest_input = smp.input_id;
         uint32_t field = negate ? ~smp.btn : smp.btn;   /* negative mode inverts buttons only */
         uint32_t e = buf + (uint32_t)i * CTRL_SAMPLE_BYTES;
@@ -427,6 +543,7 @@ static uint32_t ctrl_fill_n(uint32_t buf, uint32_t nbufs, int negate, int peek) 
     }
     if (!peek) s_ctrl_r = s_ctrl_w;                /* consume */
     ctrl_newest_handed();                          /* the window always ends at the newest sample */
+    if (pressed) sr_enhancement_pad_press_handed();
     /* Scripted input advances in guest time: this read is what tells the script the guest
      * has seen the state it is holding (scripted_input.h). */
     if (sr_input_read(&s_input, newest_input) && hle_inlog_on())
@@ -488,6 +605,7 @@ static uint32_t ctrl_latch_compute(uint32_t out, int consume) {
             prev = cur;
         }
     }
+    if (make) sr_enhancement_pad_press_handed();
     if (consume) {
         s_latch_prev_btn = cur;
         s_latch_seen_count = s_ctrl_sample_count;
@@ -525,9 +643,14 @@ void sr_hle_test_ctrl_ring_reset(void) {
     s_ctrl_newest_refreshable = 0;
     s_ctrl_newest_delivered = 0;
     s_ctrl_last_read_poll_ns = 0u;
+    s_ctrl_handed_btn = 0u;
     s_ctrl_live_poll_ns = 0u;
     s_ctrl_live_taps = 0u;
     s_ctrl_live_keyboard = 0;
+    s_ctrl_live_remapped = 0;
+    s_ctrl_newest_remapped = 0;
+    s_ctrl_dialog_held = 0u;
+    ctrl_taps_drop();
     s_ctrl_live = (CtrlSample){ 0, 0, 128, 128, 0 };
     s_ctrl_cycle_next_us = s_ctrl_sampling_cycle ? sched_vtime_us() + s_ctrl_sampling_cycle : 0u;
 }
@@ -556,6 +679,9 @@ void hle_register_ctrl_sampling_handlers(void) {
     sr_hle_register(0x208db1bd, "sceHprmIsRemoteExist", h_HprmIsRemoteExist);
     sr_hle_register(0x7e69eda4, "sceHprmIsHeadphoneExist", h_HprmIsHeadphoneExist);
     sr_hle_register(0x219c58f1, "sceHprmIsMicrophoneExist", h_HprmIsMicrophoneExist);
+    sr_hle_register(0x1910b327, "sceHprmPeekCurrentKey", h_HprmPeekCurrentKey);
+    sr_hle_register(0x2bcec83e, "sceHprmPeekLatch", h_HprmLatch);
+    sr_hle_register(0x40d2f9f0, "sceHprmReadLatch", h_HprmLatch);
     sr_hle_register(0x1f4011e6, "sceCtrlSetSamplingMode", h_CtrlSetSamplingMode);
     sr_hle_register(0x6a2774f3, "sceCtrlSetSamplingCycle", h_CtrlSetSamplingCycle);
     sr_hle_register(0xa7144800, "sceCtrlSetIdleCancelThreshold", h_CtrlSetIdleCancelThreshold);

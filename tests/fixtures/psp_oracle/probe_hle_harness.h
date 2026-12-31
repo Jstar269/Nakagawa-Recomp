@@ -11,6 +11,94 @@
 #ifndef NK_PROBE_HLE_HARNESS_H
 #define NK_PROBE_HLE_HARNESS_H
 
+#ifdef NK_PROBE_MODULE_CALLS
+/* What the module-call cases (probe_kernel_semantics.c) and their helper module
+   (probe_hle_nostart_helper.c, -DNK_HELPER_MODULE_CALLS) agree on: the block module_start is given
+   and the words the helper writes back. */
+#define MC_SENTINEL 0xA5A5A5A5u
+#define MC_MAGIC 0x4E4B4D43u
+#define MC_START_MARK 0x5E1F0021u
+#define MC_STOP_MARK 0x5E1F0022u
+#define MC_THREAD_MARK 0x5E1F0023u
+#define MC_AFTER_MARK 0x5E1F0024u
+
+/* What the helper's own thread does, if module_start makes one. */
+#define MC_THREAD_NONE 0u
+#define MC_THREAD_SLEEPS 1u
+#define MC_THREAD_STOPS_ITSELF 2u        /* sceKernelStopUnloadSelfModuleWithStatus */
+#define MC_THREAD_SELF_STOPS 3u          /* sceKernelSelfStopUnloadModule */
+#define MC_THREAD_KIND 0xFFu
+#define MC_THREAD_BESIDE 0x100u          /* and module_start makes a second thread first, which sleeps */
+/* What module_start leaves armed (hle-unload-armed, #5333): self_argp is then an McArm. */
+#define MC_ARM_ALARM 0x200u
+#define MC_ARM_VTIMER 0x400u
+#define MC_ARM_VBLANK 0x800u
+#define MC_ARM_ANY (MC_ARM_ALARM | MC_ARM_VTIMER | MC_ARM_VBLANK)
+#define MC_VBLANK_SUBS 16u
+
+/* The block module_start gets. Every pointer is the probe's memory, which outlives the helper. */
+typedef struct {
+    uint32_t magic;
+    uint32_t *words;         /* MC_WORDS words */
+    uint32_t start_result;   /* what module_start returns */
+    uint32_t start_delay_us;
+    uint32_t thread;         /* MC_THREAD_* */
+    uint32_t self_exit;      /* sceKernelStopUnloadSelfModuleWithStatus: exit status, ... */
+    uint32_t self_args;
+    void *self_argp;
+    int *self_status;        /* never NULL when the call is made */
+} McBlock;
+
+/* The probe's memory too. */
+typedef struct {
+    uint32_t due_us;
+    void *handler;           /* the probe's own function; NULL: the one in the helper's code */
+    uint32_t *count;         /* the handler's argument: the word it counts in */
+    uint32_t object;         /* back: the alarm, the timer or the number of the VBLANK handler */
+    uint32_t rc[3];
+    uint32_t armed_at;
+    uint32_t code;           /* back: where the helper's own handlers are, and their size in words */
+    uint32_t code_words;
+} McArm;
+
+enum {
+    MC_W_START, MC_W_START_COUNT, MC_W_START_ARGS, MC_W_START_ARGP, MC_W_START_FIRST,
+    MC_W_START_TID, MC_W_START_PRIO, MC_W_START_STACK, MC_W_START_ATTR, MC_W_START_MODID,
+    MC_W_STOP, MC_W_STOP_COUNT, MC_W_STOP_ARGS, MC_W_STOP_ARGP, MC_W_STOP_FIRST,
+    MC_W_STOP_TID, MC_W_STOP_PRIO, MC_W_STOP_STACK, MC_W_STOP_ATTR, MC_W_STOP_MODID,
+    MC_W_ANCHOR, MC_W_DATA, MC_W_THREAD, MC_W_THREAD_MARK, MC_W_THREAD_MODID,
+    MC_W_SELF_RETURN, MC_W_SELF_AFTER,
+    MC_W_SET_STOP_RESULT,    /* the probe writes these two; module_stop reads them */
+    MC_W_SET_STOP_DELAY,
+    MC_W_BESIDE,             /* the second thread */
+    MC_WORDS
+};
+
+/* PSPSDK declares neither in its user headers. */
+extern int sceKernelGetModuleId(void);
+extern int sceKernelStopUnloadSelfModuleWithStatus(int exitstatus, SceSize argsize, void *argp,
+                                                   int *status, SceKernelSMOption *option);
+
+/* The complete user-mode ModuleMgrForUser import block, one contiguous stub run (see
+   threadman_user_imports.S). PSPSDK ships GetModuleId and StopUnloadSelfModuleWithStatus only as
+   kernel stubs, so those two NIDs are the ones src/rt/nid_names.h carries; the rest match PSPSDK. */
+__asm__(
+    ".include \"pspimport.s\"\n"
+    "IMPORT_START \"ModuleMgrForUser\", 0x40010000\n"
+    "IMPORT_FUNC \"ModuleMgrForUser\", 0x977DE386, sceKernelLoadModule\n"
+    "IMPORT_FUNC \"ModuleMgrForUser\", 0x50F0C1EC, sceKernelStartModule\n"
+    "IMPORT_FUNC \"ModuleMgrForUser\", 0xD1FF982A, sceKernelStopModule\n"
+    "IMPORT_FUNC \"ModuleMgrForUser\", 0x2E0911AA, sceKernelUnloadModule\n"
+    "IMPORT_FUNC \"ModuleMgrForUser\", 0xD675EBB8, sceKernelSelfStopUnloadModule\n"
+    "IMPORT_FUNC \"ModuleMgrForUser\", 0x8F2DF740, sceKernelStopUnloadSelfModuleWithStatus\n"
+    "IMPORT_FUNC \"ModuleMgrForUser\", 0xF0A26395, sceKernelGetModuleId\n"
+    "IMPORT_FUNC \"ModuleMgrForUser\", 0xD8B73127, sceKernelGetModuleIdByAddress\n"
+    "IMPORT_FUNC \"ModuleMgrForUser\", 0x748CBED9, sceKernelQueryModuleInfo\n"
+    ".text\n");
+#endif /* NK_PROBE_MODULE_CALLS */
+
+#ifndef NK_PROBE_MODULE_CALLS_HELPER   /* the helper module writes no record */
+
 static int s_log_failed;
 static uint32_t s_records;
 
@@ -152,5 +240,7 @@ static void hle_park_until_stop(void)
     sceKernelExitThread(0);
 }
 #endif /* PROBE_HLE_HARNESS_NO_LIFECYCLE */
+
+#endif /* NK_PROBE_MODULE_CALLS_HELPER */
 
 #endif /* NK_PROBE_HLE_HARNESS_H */

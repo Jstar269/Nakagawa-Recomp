@@ -25,7 +25,7 @@
 #endif
 
 #if defined(_WIN32) || defined(_WIN64)
-#include <windows.h>
+#include "nk_win32_path.h"
 #include <fcntl.h>
 #include <io.h>
 #endif
@@ -68,8 +68,7 @@ static FILE *xb_fopen_shared_read(const char *path) {
 #if defined(_WIN32) || defined(_WIN64)
     WCHAR wpath[32768];
     if (!path ||
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wpath,
-                            (int)(sizeof(wpath) / sizeof(wpath[0]))) <= 0) {
+        !nk_win32_path(path, wpath, 32768)) {
         return NULL;
     }
     HANDLE handle = CreateFileW(wpath, GENERIC_READ,
@@ -683,27 +682,29 @@ static bool xb_file_read_at(FILE *file, uint64_t offset, void *output,
 }
 
 #ifdef SR_HLE_THREAD_SELFTEST
+#include <stdatomic.h>
 /* Selftest observability: the host filesystem calls a lazy mount makes by path. Each
- * is a full name lookup, and a title mounts every archive it ships at boot. */
-static unsigned long long s_xb_test_lazy_path_calls;
+ * is a full name lookup, and a title mounts every archive it ships at boot. Atomic:
+ * Windows archive discovery opens archives on several threads at once (#4813). */
+static atomic_ullong s_xb_test_lazy_path_calls;
 unsigned long long nk_xb_test_lazy_path_calls(void);
 void nk_xb_test_reset_lazy_path_calls(void);
-unsigned long long nk_xb_test_lazy_path_calls(void) { return s_xb_test_lazy_path_calls; }
+unsigned long long nk_xb_test_lazy_path_calls(void) { return atomic_load(&s_xb_test_lazy_path_calls); }
 /* Lazy mounts whose metadata buffer held the whole archive, member data included;
  * reset with the path-call count. */
-static unsigned long long s_xb_test_lazy_whole_archive_buffers;
+static atomic_ullong s_xb_test_lazy_whole_archive_buffers;
 void nk_xb_test_reset_lazy_path_calls(void) {
-    s_xb_test_lazy_path_calls = 0u;
-    s_xb_test_lazy_whole_archive_buffers = 0u;
+    atomic_store(&s_xb_test_lazy_path_calls, 0u);
+    atomic_store(&s_xb_test_lazy_whole_archive_buffers, 0u);
 }
-#define XB_TEST_COUNT_LAZY_PATH_CALL() (s_xb_test_lazy_path_calls++)
+#define XB_TEST_COUNT_LAZY_PATH_CALL() ((void)atomic_fetch_add(&s_xb_test_lazy_path_calls, 1u))
 unsigned long long nk_xb_test_lazy_whole_archive_buffers(void);
 unsigned long long nk_xb_test_lazy_whole_archive_buffers(void) {
-    return s_xb_test_lazy_whole_archive_buffers;
+    return atomic_load(&s_xb_test_lazy_whole_archive_buffers);
 }
 #define XB_TEST_NOTE_LAZY_METADATA(archive) \
     ((archive)->data_size >= (archive)->source_size \
-         ? (void)s_xb_test_lazy_whole_archive_buffers++ : (void)0)
+         ? (void)atomic_fetch_add(&s_xb_test_lazy_whole_archive_buffers, 1u) : (void)0)
 #else
 #define XB_TEST_COUNT_LAZY_PATH_CALL() ((void)0)
 #define XB_TEST_NOTE_LAZY_METADATA(archive) ((void)0)
@@ -1209,40 +1210,12 @@ NkResult nk_xb_open_memory(const void *data, size_t data_size,
     return result;
 }
 
-/* Archive member identifiers are stored as Shift-JIS bytes. On POSIX those
- * bytes remain the filesystem name, matching the format-native VFS view. The
- * Win32 path backend is UTF-8, so transcode the validated identifier before
- * passing it to the wide-character writer. */
+/* Archive member identifiers are stored as Shift-JIS (CP932) bytes. Transcode
+ * through the platform seam: Windows and macOS (APFS/HFS+ requires UTF-8) convert
+ * CP932 to UTF-8, while other POSIX hosts keep the format-native bytes. */
 static bool xb_member_path_to_host_utf8(const char *member,
                                         char *out_path, size_t out_size) {
-    if (!member || !out_path || out_size == 0) return false;
-#if defined(_WIN32) || defined(_WIN64)
-    int wide_count = MultiByteToWideChar(932, MB_ERR_INVALID_CHARS, member, -1,
-                                         NULL, 0);
-    if (wide_count <= 0) return false;
-    WCHAR *wide = (WCHAR *)malloc((size_t)wide_count * sizeof(*wide));
-    if (!wide) return false;
-    bool okay = MultiByteToWideChar(932, MB_ERR_INVALID_CHARS, member, -1,
-                                    wide, wide_count) == wide_count;
-    if (okay) {
-        int utf8_count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-                                             wide, -1, NULL, 0, NULL, NULL);
-        if (utf8_count <= 0 || (size_t)utf8_count > out_size) {
-            okay = false;
-        } else {
-            okay = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-                                       wide, -1, out_path, utf8_count,
-                                       NULL, NULL) == utf8_count;
-        }
-    }
-    free(wide);
-    return okay;
-#else
-    size_t length = strlen(member);
-    if (length >= out_size) return false;
-    memcpy(out_path, member, length + 1);
-    return true;
-#endif
+    return nk_platform_sjis_to_host_path(member, out_path, out_size);
 }
 
 static char *xb_strdup(const char *value) {

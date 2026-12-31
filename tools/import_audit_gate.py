@@ -82,8 +82,8 @@ MALFORMED_FIXTURES = (
 # What the mixed public fixture must classify to, per (lib, nid).  The table keeps
 # one NID of each class so a classifier change that collapses two classes cannot
 # pass: the PSMF video getter moved from controlled unsupported to dedicated when
-# it started driving the media producer and the host codecs, and the SAS ATRAC3
-# voice setter replaced it as the controlled-unsupported example. The fake_success
+# it started driving the media producer and the host codecs, and the SAS triangular
+# wave setter replaced it as the controlled-unsupported example. The fake_success
 # example was sceAtracGetOutputChannel until it became a dedicated handler (it checks
 # its ID and writes the channel count); sceKernelReferThreadProfiler replaced it, a
 # handler whose body is a bare success return, kept on purpose (no profiler is
@@ -93,7 +93,7 @@ MIXED_EXPECTED = {
     ("ThreadManForUser", 0x349D6D6C): "dedicated",           # sceKernelCheckCallback
     ("ThreadManForUser", 0x64D4540E): "fake_success",        # sceKernelReferThreadProfiler
     ("scePsmfPlayer", 0x46F61F8B): "dedicated",              # scePsmfPlayerGetVideoData
-    ("sceSasCore", 0x4AA9EAD6): "controlled_unsupported",    # __sceSasSetVoiceATRAC3
+    ("sceSasCore", 0xA232CBE6): "controlled_unsupported",    # __sceSasSetTrianglarWave
     ("SynthLibA", 0x00C0FFEE): "missing",
     ("SynthLibA", 0x0BADF00D): "missing",
     ("SynthLibB", 0x0BADF00D): "missing",

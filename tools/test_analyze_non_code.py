@@ -39,7 +39,7 @@ BLOB_WORDS = 34000
 PROLOGUE = 0x27BDFFE0          # addiu sp, sp, -32
 RESERVED = 0x68000000          # opcode 0x1a: a reserved opcode
 JR_RA = 0x03E00008
-VSBZ_S = 0xD0364C10            # vsbz.s: valid; the emitter has no native form for it
+VCRS_S = 0x66800000            # vcrs.s: valid; the emitter has no native form for it
 VTABLE = 0x08C10000            # 64 KiB aligned: the sweep's vtable rule reads `lui` alone
 JUMP_TABLE = 0x08C20000
 
@@ -65,8 +65,8 @@ def real_function(rng, call=None):
 
 def unsupported_function():
     """A real function reached only by a call: its `bne $a0, $zero` is not taken in any run, and the
-    `vsbz.s` it would reach is a valid instruction the emitter does not support."""
-    return [PROLOGUE, 0x14800004, 0, 0x8FBF001C, JR_RA, 0x27BD0020, VSBZ_S, JR_RA, 0]
+    `vcrs.s` it would reach is a valid instruction the emitter does not support."""
+    return [PROLOGUE, 0x14800004, 0, 0x8FBF001C, JR_RA, 0x27BD0020, VCRS_S, JR_RA, 0]
 
 
 class Overlay:
@@ -190,7 +190,7 @@ class ReservedEncodingTest(unittest.TestCase):
         for rt in (0x00, 0x01, 0x02, 0x03, 0x10, 0x11, 0x12, 0x13):
             self.assertIsNone(analyze.reserved_encoding((1 << 26) | (rt << 16)), hex(rt))
         # COP3 and jalx are named by the PSP toolchain's disassembler: never judged.
-        for word in (0x18000000, 0x4C000000, 0x74000000, VSBZ_S, PROLOGUE, JR_RA):
+        for word in (0x18000000, 0x4C000000, 0x74000000, VCRS_S, PROLOGUE, JR_RA):
             self.assertIsNone(analyze.reserved_encoding(word))
 
 
@@ -277,12 +277,12 @@ class NonCodeOverlayTest(unittest.TestCase):
         callee = self.overlay.unsupported
         self.assertIn(callee, self.entries(self.module))
         self.assertNotIn(callee, {a for a, *_ in self.module.non_code})
-        # The emitter hands vsbz.s to the VFPU interpreter at run time: the body is translated,
+        # The emitter hands vcrs.s to the VFPU interpreter at run time: the body is translated,
         # word for word as without the change.
         self.assertNotIn(callee, dict(self.module.stubbed))
         text = dict(zip((a for a, _ in self.module.functions), self.module.texts, strict=True))[callee]
         stock = dict(zip((a for a, _ in self.stock.functions), self.stock.texts, strict=True))[callee]
-        self.assertIn(f"sr_vfpu_interp(s,0x{VSBZ_S:08x}u)", text)
+        self.assertIn(f"sr_vfpu_interp(s,0x{VCRS_S:08x}u)", text)
         self.assertEqual(str(text), str(stock))
 
     def test_body_sizes_and_codegen_are_bounded_by_the_code(self):
@@ -511,6 +511,47 @@ class WithdrawalRulesTest(unittest.TestCase):
         self.assertIn(x, report["non_code"])
         self.assertIn(s, starts)
         self.assertFalse({c, c + 4, c + 8} & report["non_code_words"])
+
+    def analyzed(self, words, **kwargs):
+        report = {}
+        with contextlib.redirect_stderr(io.StringIO()):
+            starts, _ = analyze.analyze(small_overlay(words), report=report, **kwargs)
+        return starts, report
+
+    def test_padding_before_withdrawn_code_is_withdrawn_with_it(self):
+        # The first instruction after a return's padding is an entry (#5708), so the padding's
+        # own body holds no reserved word. When that entry is data, so is the padding.
+        gap = TEXT + 24
+        for count in (1, 2, 5):
+            with self.subTest(padding_words=count):
+                data = gap + 4 * count
+                words = [PROLOGUE, ADDU, ADDU, ADDU, JR_RA, 0x27BD0020, *[0] * count,
+                         RESERVED, ADDU, JR_RA, 0]
+                starts, report = self.analyzed(words)
+                self.assertNotIn(gap, starts)
+                self.assertNotIn(data, starts)
+                why = (data, "reserved opcode 0x1a")
+                self.assertEqual({a: report["non_code"].get(a) for a in (gap, data)},
+                                 {gap: why, data: why})
+                self.assertEqual(report["non_code_words"], set(range(gap, data + 4, 4)))
+
+    def test_padding_before_an_entry_the_image_names_stays(self):
+        # The executable's entry point stays although its body holds a reserved word, and so
+        # does the padding before it.
+        gap, entry = TEXT + 24, TEXT + 32
+        blob = bytearray(fixed_executable([PROLOGUE, ADDU, ADDU, ADDU, JR_RA, 0x27BD0020, 0, 0,
+                                           ADDU, RESERVED, JR_RA, 0], TEXT))
+        struct.pack_into("<I", blob, 24, entry)                                      # e_entry
+        (starts, _spans, report), _ = analysis(bytes(blob), base=0)
+        self.assertLessEqual({gap, entry}, set(starts))
+        self.assertFalse({gap, entry} & report["non_code"].keys())
+
+    def test_padding_before_code_that_stays_is_an_entry_beside_it(self):
+        gap = TEXT + 24
+        starts, report = self.analyzed([PROLOGUE, ADDU, ADDU, ADDU, JR_RA, 0x27BD0020, 0, 0,
+                                        ADDU, JR_RA, 0, RESERVED])
+        self.assertLessEqual({TEXT, gap, gap + 8}, starts)
+        self.assertFalse({gap, gap + 8} & report["non_code"].keys())
 
     def test_each_verdict_is_the_one_its_body_gives_alone(self):
         # A calls T and runs on into it; B branches into the run before T. One walk over all
@@ -1052,13 +1093,10 @@ class BodyWalkDifferentialTest(unittest.TestCase):
             evidence = analyze._non_code_evidence(elf, ranges, {})
             verdicts = walk.reserved(sorted(known), evidence)
             for start in sorted(known):
-                try:
-                    unsplit = codegen._walk_body(elf, start, index, known, {}, set(withdrawn),
-                                                 False, None)[0]
-                    split = codegen._walk_body(elf, start, index, known, {}, set(withdrawn),
-                                               True, None)[0]
-                except AssertionError:
-                    continue   # conflicting continuations: the generator refuses the image
+                unsplit = codegen._walk_body(elf, start, index, known, {}, set(withdrawn),
+                                             False, None)[0]
+                split = codegen._walk_body(elf, start, index, known, {}, set(withdrawn),
+                                           True, None)[0]
                 bodies += 1
                 where = f"start 0x{start:08x}, words {[f'{w:08x}' for w in words]}"
                 # Every form of the generated body lies in the reach that protects it.
@@ -1319,9 +1357,13 @@ class PublicFixtureTest(unittest.TestCase):
     # MEM_R32(<stub+4>));` before its call. Only the PRX outputs carry import stubs (display_smoke
     # and production_smoke three each, snapshot one); nothing else in any output differs, and
     # unless SR_INSTRUCTION_TRACE or PERF_AOT_INSTRUCTIONS is set both hooks compile to nothing.
+    # #2172's cells for a resume behind a tail transfer (`rs_frame` and those after it) and their
+    # entry calls move the other cells. They come with no change to this output: on the old and on
+    # the expanded inputs main's codegen and this one write identical files.
+    # #5706 adds a nop before each predicate check and models the adjacent bc1 in cosim.
     MAIN_DIGESTS = {
-        ("cosim", "prx"): "9cb3b2b3305280b4e373f08ca981867c8c4f586756f2961d271c06e8cac3bedc",
-        ("cosim", "exec"): "23056c460be58ae0e83429f372f0182b8a5075ce653a1b64594f66955eaeaa45",
+        ("cosim", "prx"): "79ef80f6557aa489a506b99ef5cb0cf4a5d5a9e2b73265894a7104cb8c0a6642",
+        ("cosim", "exec"): "637a0343393faf611875a4a7369fadb11884f480ea1fa9ca2e0d2224e50a1c49",
         ("display_smoke", "prx"): "410e07d306cb8638788e556a7f77835834ac686b039718c45b6a266a149a6ab3",
         ("display_smoke", "exec"): "bf16654d5c6c04009194ebd52145c9392b773760e9e920fc7f08f1957d40201e",
         ("production_smoke", "prx"): "4540e104212f0ee2ff2ef6d10e129c48e61f85edbeb3d8aa06497be3254402b0",
@@ -1378,6 +1420,13 @@ class PublicFixtureTest(unittest.TestCase):
                     elf = analyze.Elf(path, base=0)
                 for lost in sorted(a for a in before if a in code and a not in entries):
                     body = codegen.function_flow(elf, lost, analyze.exec_ranges(elf), set(before))[0]
+                    # The entry after a return's padding (#5708) ends the padding's own body: the
+                    # body that ran on into the data is then the one that entry starts.
+                    after = max(body) + 4
+                    if not any(codegen.read32(elf, a) for a in body) and after in before:
+                        self.assertNotIn(after, entries)
+                        body = codegen.function_flow(elf, after, analyze.exec_ranges(elf),
+                                                     set(before))[0]
                     self.assertTrue(any(analyze.reserved_encoding(codegen.read32(elf, a))
                                         for a in body), hex(lost))
 

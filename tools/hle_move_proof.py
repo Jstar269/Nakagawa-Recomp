@@ -86,12 +86,12 @@ CONFIGS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 #: base side of that comparison is hle_power.c's production preprocessing.
 LINKED_AS_PRODUCTION: dict[str, tuple[str, ...]] = {"media-selftest": ("src/rt/hle_power.c",)}
 #: The Android build compiles the runtime with NDK clang for the ABIs the app ships
-#: (``android/app/build.gradle.kts``: ``nk.abis`` arm64-v8a and x86_64, minSdk 29) and CMake's ``rt_defs``.
+#: (``android/app/build.gradle.kts``: ``nk.abis`` arm64-v8a and x86_64, minSdk 30) and CMake's ``rt_defs``.
 _ANDROID = ("SR_SDL3VK", "SR_FLIGHT_RECORDER_LINKED", "PERF_AOT_INSTRUCTIONS=0", "SR_PUBLIC_SAFE", "SR_H264_FFMPEG",
             "NK_UI_WITH_SDL", "NK_UI_WITH_SDL3")
 NDK_CONFIGS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
-    "android-ndk-arm64": (_ANDROID, ("--target=aarch64-linux-android29",)),
-    "android-ndk-x86_64": (_ANDROID, ("--target=x86_64-linux-android29",)),
+    "android-ndk-arm64": (_ANDROID, ("--target=aarch64-linux-android30",)),
+    "android-ndk-x86_64": (_ANDROID, ("--target=x86_64-linux-android30",)),
 }
 #: Flags under which a missing declaration is an error on every compiler (GCC 13 only warns).
 DECLARATION_ERRORS = ("-Werror=implicit-function-declaration", "-Werror=implicit-int", "-Werror=int-conversion")

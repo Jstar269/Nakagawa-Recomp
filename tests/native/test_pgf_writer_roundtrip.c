@@ -122,8 +122,8 @@ static void helper_probe(const PGF *pgf, int code) {
         return;
     }
     buffer = helper_guest(HELPER_BUFFER_ADDR);
-    /* No valid expanded nibble equals this byte, so any unwritten pixel is visible. */
-    memset(buffer, 0x5a, pixels);
+    /* A letter is added to what the buffer holds: an empty one shows the letter alone. */
+    memset(buffer, 0, pixels);
     helper_set_image(2u, width, height, width, HELPER_BUFFER_ADDR);
     drawn = pgf_draw_glyph(pgf, code, 0, HELPER_IMAGE_ADDR);
     if (!drawn) {

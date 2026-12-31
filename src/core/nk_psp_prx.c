@@ -406,6 +406,22 @@ static int psp_decrypt_type1(NkPspCtx *ctx, const TagRecipe *r,
     return finish_cmd1(ctx, outbuf, header, size, decrypt_size);
 }
 
+/* Decode one bounded type 0/1 block with a caller-supplied expanded recipe.
+ * No tag lookup. The updater reader verifies its own tag and extent first. */
+int nk_prx_decode_block(NkPspCtx *ctx, u8 *block, u32 size, const u8 key144[144], int code)
+{
+    TagRecipe recipe = {0};
+    int matched = 0;
+    if (!ctx || !block || !key144 || size < PSP_HEADER_SIZE || size > INT32_MAX)
+        return NK_PSP_ERR_FORMAT;
+    recipe.key144 = key144;
+    recipe.code = code;
+    int rc = psp_decrypt_type0(ctx, &recipe, block, block, size, &matched);
+    if (!matched && rc == NK_PSP_ERR_INTEGRITY)
+        rc = psp_decrypt_type1(ctx, &recipe, block, block, size, &matched);
+    return rc;
+}
+
 static int psp_decrypt_type2(NkPspCtx *ctx, const TagRecipe *r,
                              const u8 *inbuf, u8 *outbuf, u32 size,
                              int *matched)

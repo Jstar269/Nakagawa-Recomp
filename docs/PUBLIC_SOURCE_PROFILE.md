@@ -10,8 +10,10 @@ check is an engineering containment result, not legal clearance.
 ## Excluded surfaces
 
 - Title-specific HST configuration and private/game-derived documentation.
-- PGF parser/font payloads and PGD/amctrl implementation/tooling pending
-  qualified provenance and distribution review.
+- PGF parser/font payloads, and the retired private PGD/amctrl backend with its tooling
+  (`src/rt/pgd.h`, `tools/pgd_*`, the `test_pgd_*` tests), pending
+  qualified provenance and distribution review. The disc PGD reader `src/rt/pgd.c` is a
+  different, public file ([how its path is held](PUBLICATION_READINESS.md#scope)).
 - The sal063-derived ISO/VFS and SDL audio backends pending their separate
   public review. `iso_public.c` provides a project-authored public ISO VFS backend
   satisfying the `iso.h` seam via `nk_iso`; `iso_unavailable.c` is an explicit fail-closed

@@ -180,6 +180,47 @@ static int check_all_keyed(void) {
     return ok;
 }
 
+/* One level by itself (nk_tex_mips_halve, for images of any size): at a power of two it is the chain
+ * builder's own level 1; an odd side's texels are shared by area, each worked out here from the curve; a
+ * texel with alpha 0 adds no colour; and a 1-texel side stays 1. */
+static int check_halve(void) {
+    uint32_t tex[16 * 8], got[8 * 4], levels = 0;
+    for (uint32_t i = 0; i < 128u; i++) tex[i] = rgba(i * 37u & 255u, i * 91u & 255u, i * 53u & 255u, i % 5u ? 255u : i & 255u);
+    int has_alpha = 0;
+    uint32_t *chain = build(tex, 16, 8, &has_alpha, &levels);
+    nk_tex_mips_halve(&s_curve, tex, 16, 8, got);
+    int ok = chain != NULL;
+    for (uint32_t i = 0; ok && i < 32u; i++)
+        for (int c = 0; c < 32; c += 8) {
+            const int d = (int)(got[i] >> c & 255u) - (int)(chain[i] >> c & 255u);
+            if (d < -1 || d > 1) {   /* the two sum in another order: one step of 8 bits at most */
+                fprintf(stderr, "tex mips selftest: FAIL halve 16x8 texel %u = %08x, the chain's is %08x\n", i, got[i], chain[i]);
+                ok = 0;
+                break;
+            }
+        }
+    free(chain);
+    /* 5 texels to 2: each takes two and a half, so the weights are 1, 1, 0.5 and 0.5, 1, 1. */
+    const uint32_t row[5] = { rgba(255, 0, 0, 255), rgba(255, 0, 0, 255), rgba(0, 0, 255, 255), rgba(0, 255, 0, 255),
+                              rgba(0, 255, 0, 255) };
+    const uint32_t two[2] = { rgba(nk_tex_mips_encode(&s_curve, 0.8f), 0, nk_tex_mips_encode(&s_curve, 0.2f), 255),
+                              rgba(0, nk_tex_mips_encode(&s_curve, 0.8f), nk_tex_mips_encode(&s_curve, 0.2f), 255) };
+    nk_tex_mips_halve(&s_curve, row, 5, 1, got);
+    ok = ok && got[0] == two[0] && got[1] == two[1];
+    nk_tex_mips_halve(&s_curve, row, 1, 5, got);
+    ok = ok && got[0] == two[0] && got[1] == two[1];
+    /* 3x3 to one texel: only the centre has alpha. */
+    uint32_t nine[9];
+    for (int i = 0; i < 9; i++) nine[i] = i == 4 ? rgba(10, 20, 30, 255) : rgba(255, 0, 255, 0);
+    nk_tex_mips_halve(&s_curve, nine, 3, 3, got);
+    ok = ok && got[0] == rgba(10, 20, 30, 28);
+    nk_tex_mips_halve(&s_curve, nine, 1, 1, got);
+    ok = ok && got[0] == nine[0];
+    if (ok) printf("tex mips selftest: PASS halve (the chain's level 1, odd sides by area, alpha-weighted)\n");
+    else fprintf(stderr, "tex mips selftest: FAIL halve\n");
+    return ok;
+}
+
 int main(void) {
     nk_tex_mips_curve_init(&s_curve);
     int ok = 1;
@@ -188,6 +229,7 @@ int main(void) {
     ok &= check_alpha_weighting();
     ok &= check_key_edge();
     ok &= check_all_keyed();
+    ok &= check_halve();
     puts(ok ? "tex mips selftest: OK" : "tex mips selftest: FAILED");
     return ok ? 0 : 1;
 }

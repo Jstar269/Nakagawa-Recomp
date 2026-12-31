@@ -1,6 +1,6 @@
 # decomp.me integration (decompilation track)
 
-**Status: a read-only exporter (`tools/decompme_export.py`) and notes on using decomp.me with it; steps 3 to 8 below are not built.** This is decompilation
+**Status: a read-only exporter (`tools/decompme_export.py`) with partial API context.** This is decompilation
 infrastructure. It does **not** touch the recompiler (`codegen.py`) or the
 runtime. Game-derived output stays outside the public candidate; see
 [`PUBLICATION_READINESS.md`](PUBLICATION_READINESS.md) for the boundary.
@@ -59,18 +59,21 @@ python tools/decompme_export.py place_game_here/EBOOT.elf --function 0x0005A648
   It is the default input: decomp.me disassembles it server-side, so a local MIPS
   objdump is not required (this host ships none). Pass `--objdump <mips-objdump>` to
   additionally emit GNU-syntax `target.s`.
-- **`context.c`** currently supplies base PSP typedefs. When it is given a list of
-  imported NIDs it now annotates each one with its known PSP function name, but
-  nothing collects that list yet, so today's exports carry typedefs only. Wiring the
-  exporter's import discovery to that list, and adding the PSP API database
-  (NID → prototype) and recovered game structs, is what grows this file — better
-  context yields better automatic decompilation.
+- **`context.c`** supplies base PSP typedefs and one declaration per known module
+  import. The exporter reads the same function stubs as the analyzer. The small
+  table in `analysis_ir.py` pairs library and NID from PSPSDK import assembly
+  with declarations from the headers at the [pinned revision](../assets/upstream/pspdev.lock.json).
+  Scalar aliases are expanded for the PSP ABI. An unmatched pair gets only an
+  unknown signature comment, even if another library has that NID.
 - **`metadata.json`** records provenance (address, size, byte sha256, source-input
-  sha256, commit) so a match can later be re-verified independently.
+  sha256, commit). Its `imports` list and the optional CFG carry each stub address,
+  library, NID, prototype, source revision and confidence. High confidence refers
+  to the public declaration alone. Unknown prototypes and sources are null.
+  Join on the stub address to find callers. The list covers the whole module.
 - **`--with-cfg`** additionally emits **`cfg.json`**, an advisory function view
   from `analyze.canonical_cfg_report`. It uses the same legacy analyzer entry set
   as byte extraction; it does not enable `--cfg-gate` or change the extracted
-  extent. The default bundle remains unchanged.
+  extent. The flag leaves the other bundle files alone except for metadata.
 - Re-exporting into the same output directory rewrites every bundle file and removes
   the optional outputs (`cfg.json`, `target.s`, `target.s.note`) that the current run
   does not produce, so a reused directory never mixes files from two runs.
@@ -110,9 +113,10 @@ selected function, and its cost grows linearly with the image's instruction coun
 small modules export in seconds, and a 2 MiB synthetic executable takes under a
 minute end to end. The function view is a projection, **not** a standalone
 canonical report accepted by `canonical_cfg_gate`. Ownership conflicts are retained
-as observations, not repaired or promoted into execution authority. This is a
-bounded step toward issue #305; typed dataflow, imported annotations, and pseudocode
-recovery remain future work. CFG output inherits the input's privacy boundary.
+as observations, not repaired or promoted into execution authority. For register
+and memory effects, annotations and advisory pseudocode, build the
+[module IR](GHIDRA_WORKFLOW.md#3-build-the-analysis-ir) from codegen's CFG report.
+CFG output inherits the input's privacy boundary.
 
 Local verification stays canonical: when a scratch reaches 100%, recompile the
 matched source with the identified PSP compiler locally and byte-compare against the
@@ -130,7 +134,7 @@ the default here) and/or contribute Allegrex assembler support upstream.
 
 ## Steps
 
-Step 2 is built. Steps 3 to 8 are not.
+Step 2 is built. Step 3 covers some public imports. Steps 4 to 8 remain open.
 
 1. **Self-host** decomp.me locally; manually create one PSP scratch from a simple HST
    function; try GCC / SNC / several CodeWarrior builds.

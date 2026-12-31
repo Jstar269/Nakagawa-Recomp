@@ -146,6 +146,7 @@ static void refused_at(const char *codes, uint32_t line, const char *needle) {
     if (before) memcpy(before, g_mem, sizeof(g_mem));
     CHECK(nk_cheats_apply(set, &k_host) == 0u, "a refused cheat does not apply");
     CHECK(before && memcmp(before, g_mem, sizeof(g_mem)) == 0, "a refused cheat writes nothing");
+    CHECK(!nk_cheats_toggle(set, 0u), "a refused cheat cannot be switched");
     free(before);
     nk_cheats_free(set);
 }
@@ -685,6 +686,10 @@ static void test_code_writes(void) {
         CHECK(g_report_count == 1 && strstr(g_reports[0], "is held: line 3") &&
                   strstr(g_reports[0], "0x08804000 is inside code the recompiler translated"),
               "and the hold is reported with its line and address");
+        CHECK(nk_cheats_info(set, 0u, &info) && info.held && strstr(info.reason, "translated"),
+              "the pause panel gets the hold reason too");
+        CHECK(nk_cheats_toggle(set, 0u) && nk_cheats_info(set, 0u, &info) && !info.held && !info.reason[0],
+              "and none once the cheat is turned off");
         nk_cheats_free(set);
     }
     CHECK(g_bad_access == 0, "no code-write test wrote into the code or outside what was checked");
@@ -964,6 +969,26 @@ static void test_frame_budget_of_the_file(void) {
           "a cheat that is off uses none of it");
     CHECK(nk_cheats_info(set, 7u, &info) && info.state == NK_CHEAT_REFUSED && !info.over_frame_limit,
           "a refusal for a line of the cheat's own is not counted as the limit");
+    CHECK(nk_cheats_toggle(set, 0) && nk_cheats_info(set, 4, &info) && info.state == NK_CHEAT_ON &&
+          nk_cheats_info(set, 5, &info) && info.over_frame_limit, "pause keeps the same frame budget");
+    nk_cheats_free(set);
+    set = load_as("_C0 Live\n_L 0x20000120 0x12345678\n", &k_config, &k_host);
+    CHECK(nk_cheats_toggle(set, 0) && nk_cheats_apply(set, &k_host) == 1 &&
+          r32(0x120u) == 0x12345678u, "CWCheat type 2 (nk_cheats.h) can start after load");
+    CHECK(nk_cheats_toggle(set, 0) && !nk_cheats_apply(set, &k_host), "pause stops writes");
+    nk_cheats_free(set);
+    /* A held cheat that no longer fits, then fits again: the old hold is over. */
+    used = 0u;
+    for (int i = 0; i < 4; i++) {
+        text_addf(text, cap, &used, "_C%d fill\n_L 0x80000200 0x10000001\n_L 0x00000000 0x00000000\n", i > 0);
+    }
+    text_addf(text, cap, &used, "_C1 pointer\n_L 0x60000600 0x00000022\n_L 0x00000001 0x00000008\n");
+    guest_reset();
+    set = load(text);
+    CHECK(nk_cheats_apply(set, &k_host) == 3u && nk_cheats_info(set, 4u, &info) && info.held &&
+              nk_cheats_toggle(set, 0u) && nk_cheats_info(set, 4u, &info) && info.over_frame_limit &&
+              nk_cheats_toggle(set, 0u) && nk_cheats_info(set, 4u, &info) && info.state == NK_CHEAT_ON && !info.held,
+          "a cheat that fits the frame again is not shown as held");
     nk_cheats_free(set);
     /* One cheat cannot have more writes than a frame has. */
     refused_at("_L 0x80005000 0x40010001\n_L 0x00000000 0x00000000\n", 2u, "more than 16384 writes");

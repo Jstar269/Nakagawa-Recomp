@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "nk_json.h"
+#include "nk_shared_helpers.h"
 
 bool nk_discord_application_id_valid(const char *id) {
     if (!id) return false;
@@ -204,7 +205,7 @@ size_t nk_discord_frame(unsigned char *out, size_t cap, uint32_t opcode, const v
 
 /* The default transport: the local pipe. */
 static bool pipe_open(void *ctx, const char *name) {
-    return nk_platform_local_pipe_open((NkLocalPipe *)ctx, name);
+    return !nk_offline() && nk_platform_local_pipe_open((NkLocalPipe *)ctx, name);
 }
 
 static bool pipe_write(void *ctx, const void *data, size_t len) {
@@ -267,7 +268,7 @@ static void client_connect(NkDiscordClient *client, uint64_t now_ms) {
     client->attempted = true;
     client->attempts++;
     client->next_attempt_ms = now_ms + NK_DISCORD_RETRY_MS;
-    if (!client->transport.open) return;
+    if (!client->transport.open || nk_offline()) return;
     for (int i = 0; i < NK_DISCORD_PIPE_COUNT; i++) {
         char name[64];
         snprintf(name, sizeof(name), "%s%d", client->pipe_prefix, i);

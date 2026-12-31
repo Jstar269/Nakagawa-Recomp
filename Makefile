@@ -17,7 +17,7 @@
 # Prefer tools/nk_manager.ps1 (sets the correct values automatically).
 # The title link writes its object list with $(file ...), which needs GNU Make 4.0 or newer.
 ifeq ($(filter 4.% 5.% 6.% 7.% 8.% 9.%,$(MAKE_VERSION)),)
-$(error GNU Make 4.0 or newer is required (found $(MAKE_VERSION)); install a current GNU Make such as MSYS2 UCRT64 mingw32-make)
+$(error GNU Make 4.0 or newer is required (found $(MAKE_VERSION)); install a current GNU Make such as MSYS2 UCRT64 mingw32-make or Homebrew GNU Make ('brew install make', invoked as gmake))
 endif
 
 GAME_NAME  ?= mygame
@@ -42,7 +42,7 @@ endif
 # ---------------------------------------------------------------------------
 # GENERIC TITLE CONTRACT (title-neutral, host-portable):
 #   GAME_NAME, GAME_ELF, GAME_BASE, GAME_ENTRY, GAME_EXTRA_ELFS, GAME_PSP_HEADER,
-#   TITLE_EXTRA_SPANS (extra executable span, at most one), BUILD_DIR,
+#   TITLE_EXTRA_SPANS (colon-separated lo,hi pairs), BUILD_DIR,
 #   FUNCS_PER_CHUNK, CODEGEN_PROFILE_ARG, etc., are all derived from a validated
 #   title manifest via tools/title_codegen_plan.py or TITLE_MANIFEST. Default
 #   values below are for a generic rebased ELF; Make does not infer title data.
@@ -164,6 +164,19 @@ NK_TARGET_OS := android
 else
 $(error NK_TARGET '$(NK_TARGET)' is not a target this Makefile builds; leave it empty to build for this host, or set NK_TARGET=android)
 endif
+# HOST_KIND names the build host's operating system for the few link options whose spelling
+# depends on the linker rather than the compiler: Windows_NT on Windows, otherwise what
+# `uname -s` prints (Linux, Darwin). A value from the command line or the environment wins,
+# so `make -n OS= HOST_KIND=Darwin <target>` shows a Mac's link lines (on Windows, OS= is
+# needed too, or the target stays Windows).
+# Defined here so POSIX_RUNTIME_LIBS, PLAYER_EXTRA_LIBS and runpath choices all see it.
+ifndef HOST_KIND
+ifeq ($(OS),Windows_NT)
+HOST_KIND := Windows_NT
+else
+HOST_KIND := $(shell uname -s 2>/dev/null)
+endif
+endif
 # Quote the executable in recipes so explicit Windows paths with spaces work.
 PYTHON     ?= python
 ifeq ($(OS),Windows_NT)
@@ -255,10 +268,12 @@ ifeq ($(NK_TARGET_OS),android)
 # headers and libraries are the NDK sysroot's, which CC already searches.
 ANDROID_SDL3_INCLUDE ?=
 ANDROID_SDL3_LIBDIR ?=
+# nk_file_there(path): the path when the file is there. $(wildcard) alone splits it at a space.
+nk_file_there = $(wildcard $(subst $() $(),\ ,$(subst \,/,$(1))))
 SDL3_DIR := $(ANDROID_SDL3_INCLUDE)
 SDL3_PROVIDER := android
-SDL3_VERSION := $(if $(wildcard $(ANDROID_SDL3_INCLUDE)/SDL3/SDL_version.h),$(strip $(shell "$(PYTHON)" -c "import re, sys; t = open(sys.argv[1], encoding='utf-8').read(); v = [re.search(r'define SDL_%s_VERSION\s+(\d+)' % k, t) for k in ('MAJOR', 'MINOR', 'MICRO')]; print('.'.join(m.group(1) for m in v) if all(v) else '')" "$(ANDROID_SDL3_INCLUDE)/SDL3/SDL_version.h")),)
-SDL3_ERROR := $(if $(SDL3_VERSION),$(if $(wildcard $(ANDROID_SDL3_LIBDIR)/libSDL3.so),,NK_TARGET=android needs ANDROID_SDL3_LIBDIR naming the folder that holds the APK's libSDL3.so (got '$(ANDROID_SDL3_LIBDIR)')),NK_TARGET=android needs ANDROID_SDL3_INCLUDE naming the folder that holds SDL3/SDL_version.h (got '$(ANDROID_SDL3_INCLUDE)'))
+SDL3_VERSION := $(if $(call nk_file_there,$(ANDROID_SDL3_INCLUDE)/SDL3/SDL_version.h),$(strip $(shell "$(PYTHON)" -c "import re, sys; t = open(sys.argv[1], encoding='utf-8').read(); v = [re.search(r'define SDL_%s_VERSION\s+(\d+)' % k, t) for k in ('MAJOR', 'MINOR', 'MICRO')]; print('.'.join(m.group(1) for m in v) if all(v) else '')" "$(ANDROID_SDL3_INCLUDE)/SDL3/SDL_version.h")),)
+SDL3_ERROR := $(if $(SDL3_VERSION),$(if $(call nk_file_there,$(ANDROID_SDL3_LIBDIR)/libSDL3.so),,NK_TARGET=android needs ANDROID_SDL3_LIBDIR naming the folder that holds the APK's libSDL3.so (got '$(ANDROID_SDL3_LIBDIR)')),NK_TARGET=android needs ANDROID_SDL3_INCLUDE naming the folder that holds SDL3/SDL_version.h (got '$(ANDROID_SDL3_INCLUDE)'))
 SDL3_DLL :=
 SDL3_INC_FLAGS := $(if $(ANDROID_SDL3_INCLUDE),-I"$(ANDROID_SDL3_INCLUDE)",)
 SDL3_LDFLAGS := $(if $(ANDROID_SDL3_LIBDIR),-L"$(ANDROID_SDL3_LIBDIR)",)
@@ -312,6 +327,15 @@ RUNTIME_OPT ?= -O0
 PERF_AOT_INSTRUCTIONS ?= 0
 CFLAGS     ?= $(RUNTIME_OPT) -fno-strict-aliasing -Isrc/rt -Isrc/core $(SDL3_INC_FLAGS) $(VULKAN_INC_FLAGS) -DSR_SDL3VK -D_CRT_SECURE_NO_WARNINGS -Wall -Wextra
 override CFLAGS += -DSR_FLIGHT_RECORDER_LINKED -DPERF_AOT_INSTRUCTIONS=$(PERF_AOT_INSTRUCTIONS)
+# One rounding per operation on every host (#5863): where the target has a joined
+# multiply-add (arm64), GCC forms it across statements and Clang within one expression, and its
+# single rounding differs from x86-64's two. Every flag set that compiles the runtime or
+# generated code (CFLAGS, GE_CFLAGS, RECOMP_FLAGS, PORTABLE_CORE_CFLAGS, LITE_CFLAGS) carries this
+# flag, the ones a caller can set through an override, so none can lose it; CMakeLists.txt sets
+# the same one, and tools/test_build_system_parity.py checks each way. An intended joined
+# operation is written fma().
+override FP_CONTRACT_FLAG := -ffp-contract=off
+override CFLAGS += $(FP_CONTRACT_FLAG)
 
 # ---------------------------------------------------------------------------
 # Application identity (#3395; docs/FORKING.md, "Give your build its own name").
@@ -380,16 +404,20 @@ endif
 endif
 # NK_APP_IDENTITY_KEY ("" for a default build) is what the identity stamps in mk/pipeline.mk
 # hold, so a changed identity rebuilds the player and the version resources.
-# The extracted HST archive tree has a title-specific extracted-data census
-# (HST: 56,672 files). The generic build has no census (0 = disabled); a
-# title-configured build carries the expectation via runtime_bindings
-# (expected_data_file_count) validated from the title manifest. See
-# tools/title_manifest.py, tools/title_runtime_config.py and docs/PORTING.md C-2.
+# An extracted-data file-count census is title data, not a Makefile define. The
+# generic build has no census (0 = disabled); a title manifest may set one through
+# runtime_bindings.expected_data_file_count, validated from the manifest. The
+# checked-in HST manifest sets none. See tools/title_manifest.py,
+# tools/title_runtime_config.py and docs/PORTING.md C-2.
 LDFLAGS ?= $(SDL3_LDFLAGS) $(if $(VULKAN_SDK),-L"$(VULKAN_SDK)/Lib" -L"$(VULKAN_SDK)/lib",)
 # Optional per-package linker map. Kept separate from LDFLAGS so package builds
 # can request it without replacing the SDK/library search paths.
 LINK_MAP ?=
+ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Darwin)
+LINK_MAP_VALUE = -Wl,-map,$(LINK_MAP)
+else
 LINK_MAP_VALUE = -Wl,-Map,$(LINK_MAP)
+endif
 LINK_MAP_ARG = $(if $(strip $(LINK_MAP)),$(LINK_MAP_VALUE),)
 # DirectInput (-ldinput8 -ldxguid) removed: gui.c controller input is now handled entirely by
 # the SDL3 gamepad subsystem (src/rt/gpu_sdl3vk). -lole32 stays (Media Foundation, h264_mf.c);
@@ -403,8 +431,10 @@ LINK_MAP_ARG = $(if $(strip $(LINK_MAP)),$(LINK_MAP_VALUE),)
 # (Linux loader). The two are NOT interchangeable, so the name is chosen per platform rather
 # than unified to one.
 # Detect Clang once so Windows COFF reproducibility and the generated-code
-# GCC-only flag share one compiler check (#317).
-RECOMP_CC_IS_CLANG := $(findstring clang version,$(shell "$(CC)" --version 2>&1))
+# GCC-only flag share one compiler check (#317). $(CC) stands here as in every
+# recipe, unquoted, so a launcher in front of it (CC="ccache clang") passes the
+# question on to the compiler.
+RECOMP_CC_IS_CLANG := $(findstring clang version,$(shell $(CC) --version 2>&1))
 
 ifeq ($(NK_TARGET_OS),windows)
 VULKAN_LIB_NAME := -lvulkan-1
@@ -456,9 +486,11 @@ LIBS       ?= -lSDL3 $(VULKAN_LIB_NAME) $(WIN_ONLY_LIBS) $(POSIX_RUNTIME_LIBS)
 # binds the library's own references, so the library exports only what is declared visible
 # (nk_android_title_main, JNI_OnLoad, the Java_* entry points) and a call between generated
 # bodies or a read of a runtime global goes through no PLT or GOT entry (#3968); CMake's
-# nk_add_title_runtime does the same.
+# nk_add_title_runtime does the same. -mno-outline-atomics: Android's Clang builds for the first
+# 64-bit Arm CPUs and turns each atomic operation into a call that picks the instructions at run
+# time; inline, the operation needs no newer CPU and no call (#4665).
 ifeq ($(NK_TARGET_OS),android)
-override CFLAGS += -fPIC -fvisibility=hidden
+override CFLAGS += -fPIC -fvisibility=hidden -mno-outline-atomics
 TITLE_OUTPUT = $(BUILD_DIR)/lib$(GAME_NAME).so
 TITLE_LINK_FLAGS := -shared -Wl,-Bsymbolic -Wl,--wrap=exit -Wl,--wrap=_exit -Wl,--wrap=_Exit -Wl,--wrap=atexit
 TITLE_ANDROID_OBJ = $(BUILD_DIR)/nk_android_title.o
@@ -468,23 +500,11 @@ TITLE_LINK_FLAGS :=
 TITLE_ANDROID_OBJ :=
 endif
 
-# HOST_KIND names the build host's operating system for the few link options whose spelling
-# depends on the linker rather than the compiler: Windows_NT on Windows, otherwise what
-# `uname -s` prints (Linux, Darwin). A value from the command line or the environment wins,
-# so `make -n OS= HOST_KIND=Darwin <target>` shows a Mac's link lines (on Windows, OS= is
-# needed too, or the target stays Windows).
-ifndef HOST_KIND
-ifeq ($(OS),Windows_NT)
-HOST_KIND := Windows_NT
-else
-HOST_KIND := $(shell uname -s 2>/dev/null)
-endif
-endif
-# Run paths of a Linux link (#306). The loader finds a shared library through a run path
+# Run paths of a Linux or macOS link (#306). The loader finds a shared library through a run path
 # recorded in the executable, and a run path that names a folder of the machine that linked it
 # (SDL3's pkg-config file would write /usr/local/lib) is wrong on every other machine. Both
-# variables list folders relative to the executable, as `$ORIGIN`-relative entries, so an
-# install keeps working wherever it is moved to; no entry is ever absolute.
+# variables list folders relative to the executable (`$ORIGIN` on Linux, `@loader_path` on macOS),
+# so an install keeps working wherever it is moved to; no entry is ever absolute.
 #   PLAYER_RUNPATH_ORIGIN   the player looks beside itself: the install's bin/ folder holds
 #                           the SDL3 libraries the way it holds the DLLs on Windows. An
 #                           ordinary build finds SDL3 in the system folders as before.
@@ -498,6 +518,10 @@ ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Linux)
 NK_RUNPATH_FLAGS = $(foreach d,$(1),-Wl,-rpath,'$$ORIGIN$(if $(filter-out .,$(d)),/$(d))')
 PLAYER_RUNPATH_FLAGS = $(call NK_RUNPATH_FLAGS,$(PLAYER_RUNPATH_ORIGIN))
 RUNTIME_RUNPATH_FLAGS = $(call NK_RUNPATH_FLAGS,$(RUNTIME_RUNPATH_ORIGIN))
+else ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Darwin)
+NK_RUNPATH_FLAGS = $(foreach d,$(1),-Wl,-rpath,'@loader_path$(if $(filter-out .,$(d)),/$(d))')
+PLAYER_RUNPATH_FLAGS = $(call NK_RUNPATH_FLAGS,$(PLAYER_RUNPATH_ORIGIN))
+RUNTIME_RUNPATH_FLAGS = $(call NK_RUNPATH_FLAGS,$(RUNTIME_RUNPATH_ORIGIN))
 else
 PLAYER_RUNPATH_FLAGS :=
 RUNTIME_RUNPATH_FLAGS :=
@@ -508,26 +532,32 @@ endif
 # choice reads the target (NK_TARGET_OS, #360) as well as the host. Every link line uses this
 # variable, never the raw option.
 # test_nk_zip counts the reads of its nested-header archive by wrapping fread (NK_ZIP_WRAP_FREAD,
-# the same linkers and the same SKIP on a Mac). test_disc_expand's and ge-patch-tess-selftest's failing-allocator cases wrap malloc: GNU ld,
+# the same linkers and the same SKIP on a Mac).
+# test_package_builder has the host refuse the terminate's SIGTERM by wrapping kill
+# (PACKAGE_BUILDER_WRAP_KILL, #4613; the same linkers and the same SKIP on a Mac). test_disc_expand's and ge-patch-tess-selftest's failing-allocator cases wrap malloc: GNU ld,
 # lld and the MinGW linker take -Wl,--wrap, ld64 has no such option, so a Mac's own build leaves
 # the define and the flag out and each test prints a named SKIP for its case (CMakeLists.txt
 # makes the same choice for test_disc_expand, the only one of the two it builds). The same
 # variable wraps nk_platform_file_lock_release for test_disc_expand, which checks that a failed
-# import deletes its lock file before it lets the lock go (NK_TEST_WRAP_LOCK_RELEASE). The
-# shared-helpers-selftest's bounded-reader out-of-memory case wraps malloc the same way
-# (SHARED_HELPERS_WRAP_MALLOC; CMakeLists.txt makes the same choice for test_shared_helpers).
+# import deletes its lock file before it lets the lock go (NK_TEST_WRAP_LOCK_RELEASE), and
+# nk_platform_sync_file and nk_platform_sync_dir, whose failure must fail an import
+# (NK_TEST_WRAP_SYNC). The shared-helpers-selftest's bounded-reader out-of-memory case wraps
+# malloc the same way (SHARED_HELPERS_WRAP_MALLOC; CMakeLists.txt makes the same choice for test_shared_helpers).
 ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Darwin)
 LD_GC_SECTIONS := -Wl,-dead_strip
+override CFLAGS += -D_DARWIN_C_SOURCE
 DISC_EXPAND_WRAP_MALLOC :=
 GE_PATCH_TESS_WRAP_MALLOC :=
 SHARED_HELPERS_WRAP_MALLOC :=
 NK_ZIP_WRAP_FREAD :=
+PACKAGE_BUILDER_WRAP_KILL :=
 else
 LD_GC_SECTIONS := -Wl,--gc-sections
-DISC_EXPAND_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc -DNK_TEST_WRAP_LOCK_RELEASE -Wl,--wrap=nk_platform_file_lock_release
+DISC_EXPAND_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc -DNK_TEST_WRAP_LOCK_RELEASE -Wl,--wrap=nk_platform_file_lock_release -DNK_TEST_WRAP_SYNC -Wl,--wrap=nk_platform_sync_file -Wl,--wrap=nk_platform_sync_dir
 GE_PATCH_TESS_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc
 SHARED_HELPERS_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc
 NK_ZIP_WRAP_FREAD := -DNK_TEST_WRAP_FREAD -Wl,--wrap=fread
+PACKAGE_BUILDER_WRAP_KILL := -DNK_TEST_WRAP_KILL -Wl,--wrap=kill
 endif
 
 # Portable H.264 backend (src/rt/h264_ffmpeg.c): the pinned FFmpeg n4.4 H.264 decoder subset
@@ -820,6 +850,12 @@ DISPLAY_SMOKE_DEMO_FRAMES := 1800
 DISPLAY_SMOKE_BASE0_NAME    := display-smoke-base0
 DISPLAY_SMOKE_BASE0_DIR     := $(BUILD_ROOT)/$(DISPLAY_SMOKE_BASE0_NAME)
 DISPLAY_SMOKE_BASE0_FIXTURE := $(DISPLAY_SMOKE_BASE0_DIR)/fixture
+# The guest of display-smoke-direct-state (#2146), translated with --state-resume. It
+# has no title manifest and is not launchable from the player. Keep the name equal to
+# DIRECT_BUILD_STEM in the generator.
+DISPLAY_SMOKE_DIRECT_NAME    := display-smoke-direct
+DISPLAY_SMOKE_DIRECT_DIR     := $(BUILD_ROOT)/$(DISPLAY_SMOKE_DIRECT_NAME)
+DISPLAY_SMOKE_DIRECT_FIXTURE := $(DISPLAY_SMOKE_DIRECT_DIR)/fixture
 # The same guest built with a synthetic timing package (category timing_frame_presentation), for
 # display-smoke-timing-package (#3946). It has no title manifest and is not launchable from the
 # player. Keep the name equal to TIMING_ARTIFACT_STEM in the generator.
@@ -893,7 +929,7 @@ override CFLAGS += -DSR_NAN_TRAP
 endif
 
 # The runtime builds only the public backends: the project-authored PGF reader and
-# ISO backend, the fail-closed PGD/amctrl backend and the SDL3 host-audio backend. The
+# ISO backend, the disc PGD reader and the SDL3 host-audio backend. The
 # private-backend mode (PUBLIC_SAFE=0) was retired on 2026-10-25; PUBLIC_SAFE=1 stays
 # accepted so existing command lines keep working.
 PUBLIC_SAFE ?= 1
@@ -901,8 +937,12 @@ ifneq ($(PUBLIC_SAFE),1)
 $(error PUBLIC_SAFE=0 was retired; the runtime builds only the public backends)
 endif
 PGF_BACKEND_SRC := src/rt/pgf_public.c
-PGD_BACKEND_SRC := src/rt/pgd_unavailable.c
-ISO_BACKEND_SRC := src/rt/iso_public.c
+PGD_BACKEND_SRC := src/rt/pgd.c
+PGD_CRYPTO_SRCS := src/core/nk_psp_crypto.c src/core/nk_psp_keystore.c \
+                   src/core/nk_psp_builtin_keys.c src/core/nk_psp_aes.c \
+                   src/core/nk_psp_sha1.c src/core/nk_psp_ec.c \
+                   src/core/nk_psp_kirk.c src/core/nk_psp_amctrl.c
+ISO_BACKEND_SRC := src/rt/iso_public.c src/rt/iso_dir_walk.c src/rt/iso_mods.c
 AUDIO_BACKEND_SRC := src/rt/audio_sdl3.c
 ASSET_COPY_ARGS := -ExcludeOptionalFonts
 # `override` on purpose: a plain += is discarded when a caller passes CFLAGS on the command

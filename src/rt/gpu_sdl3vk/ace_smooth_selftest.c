@@ -107,6 +107,19 @@ static int gpu_open(char *why, size_t cap) {
 #if defined(_WIN32)
     HMODULE lib = LoadLibraryA("vulkan-1.dll");
     if (lib) g.gipa = (PFN_vkGetInstanceProcAddr)(void (*)(void))GetProcAddress(lib, "vkGetInstanceProcAddr");
+#elif defined(__APPLE__)
+    static const char *const candidates[] = {
+        "libvulkan.1.dylib",
+        "libvulkan.dylib",
+        "/opt/homebrew/lib/libvulkan.1.dylib",
+        "/usr/local/lib/libvulkan.1.dylib",
+        "libMoltenVK.dylib",
+        "/opt/homebrew/lib/libMoltenVK.dylib",
+    };
+    void *lib = NULL;
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]) && !lib; i++)
+        lib = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
+    if (lib) *(void **)&g.gipa = dlsym(lib, "vkGetInstanceProcAddr");
 #else
     void *lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (lib) *(void **)&g.gipa = dlsym(lib, "vkGetInstanceProcAddr");
@@ -119,6 +132,32 @@ static int gpu_open(char *why, size_t cap) {
     memset(&ici, 0, sizeof(ici));
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ici.pApplicationInfo = &app;
+#if defined(__APPLE__)
+    /* Only macOS asks for portability drivers (MoltenVK is one); elsewhere it could list a translation
+     * driver next to the real one (#3390). */
+    PFN_vkEnumerateInstanceExtensionProperties enum_inst_ext =
+        (PFN_vkEnumerateInstanceExtensionProperties)g.gipa(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties");
+    const char *inst_ext[1];
+    if (enum_inst_ext) {
+        uint32_t nx = 0;
+        VkExtensionProperties *xs = NULL;
+        if (enum_inst_ext(NULL, &nx, NULL) == VK_SUCCESS && nx > 0 &&
+            (xs = (VkExtensionProperties *)calloc(nx, sizeof *xs)) != NULL) {
+            if (enum_inst_ext(NULL, &nx, xs) == VK_SUCCESS) {
+                for (uint32_t i = 0; i < nx; i++) {
+                    if (strcmp(xs[i].extensionName, "VK_KHR_portability_enumeration") == 0) {
+                        inst_ext[0] = "VK_KHR_portability_enumeration";
+                        ici.enabledExtensionCount = 1;
+                        ici.ppEnabledExtensionNames = inst_ext;
+                        ici.flags |= (VkInstanceCreateFlags)0x00000001u;
+                        break;
+                    }
+                }
+            }
+            free(xs);
+        }
+    }
+#endif
     if (!CreateInstance || CreateInstance(&ici, NULL, &g.instance) != VK_SUCCESS) {
         snprintf(why, cap, "no usable Vulkan driver");
         return 0;
@@ -152,11 +191,34 @@ static int gpu_open(char *why, size_t cap) {
     qci.queueFamilyIndex = g.family;
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
+    const char *dev_ext[1];
     VkDeviceCreateInfo dci;
     memset(&dci, 0, sizeof(dci));
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
+    {
+        PFN_vkEnumerateDeviceExtensionProperties enum_dev_ext =
+            (PFN_vkEnumerateDeviceExtensionProperties)g.gipa(g.instance, "vkEnumerateDeviceExtensionProperties");
+        if (enum_dev_ext) {
+            uint32_t nx = 0;
+            VkExtensionProperties *xs = NULL;
+            if (enum_dev_ext(g.physical, NULL, &nx, NULL) == VK_SUCCESS && nx > 0 &&
+                (xs = (VkExtensionProperties *)calloc(nx, sizeof *xs)) != NULL) {
+                if (enum_dev_ext(g.physical, NULL, &nx, xs) == VK_SUCCESS) {
+                    for (uint32_t i = 0; i < nx; i++) {
+                        if (strcmp(xs[i].extensionName, "VK_KHR_portability_subset") == 0) {
+                            dev_ext[0] = "VK_KHR_portability_subset";
+                            dci.enabledExtensionCount = 1;
+                            dci.ppEnabledExtensionNames = dev_ext;
+                            break;
+                        }
+                    }
+                }
+                free(xs);
+            }
+        }
+    }
     if (CreateDevice(g.physical, &dci, NULL, &g.device) != VK_SUCCESS) {
         /* A device with the queue is there, and could not be made: a failure, not a skip. */
         snprintf(why, cap, "vkCreateDevice failed");
@@ -518,6 +580,24 @@ static void cell_pan(void) {
         }
         printf("  pan: %d of %d px wrong\n", wrong, total);
         CHECK(wrong * 20 < total, "pan: %d of %d px wrong", wrong, total);
+        /* Synthetic 40 px pan, contract 10.5. Two more positions share the same search. */
+        for (int step = 1; step <= 3; step += 2) {
+            cmd_begin();
+            VkImage pic = ace_smooth_compose(s, g.cb, step * 0.25f);
+            cmd_end();
+            CHECK(pic != VK_NULL_HANDLE, "pan: missing quarter %d", step);
+            if (!pic) continue;
+            image_read(pic, w, h);
+            wrong = 0;
+            for (int y = 16; y < h - 16; y++)
+                for (int x = 48; x < w - 48; x++)
+                    if (abs((int)(floor_px(x + step * 10, y, 0) & 255u) -
+                            (int)(g.map[y * w + x] & 255u)) > 12) wrong++;
+            CHECK(wrong * 20 < total, "pan quarter %d: %d of %d px wrong", step, wrong, total);
+        }
+        AceSmoothAuxStats st = {0};
+        ace_smooth_aux_stats(s, &st);
+        CHECK(st.pairs == 1 && ace_smooth_between_serial(s) == 3, "pan: three pictures from one search");
     }
     DeviceWaitIdle(g.device);
     ace_smooth_destroy(s);
@@ -1565,7 +1645,9 @@ W_DESTROY(DestroyBuffer, VkBuffer)
 W_DESTROY(DestroySampler, VkSampler)
 W_DESTROY(DestroyDescriptorSetLayout, VkDescriptorSetLayout)
 W_DESTROY(DestroyDescriptorPool, VkDescriptorPool)
+W_CREATE(CreateQueryPool, VkQueryPoolCreateInfo, VkQueryPool)
 W_DESTROY(DestroyPipelineLayout, VkPipelineLayout)
+W_DESTROY(DestroyQueryPool, VkQueryPool)
 #undef W_CREATE
 #undef W_DESTROY
 
@@ -1617,7 +1699,8 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL w_GetDeviceProcAddr(VkDevice d, 
         W_ENTRY(CreatePipelineLayout), W_ENTRY(DestroyImage), W_ENTRY(FreeMemory),
         W_ENTRY(DestroyImageView), W_ENTRY(DestroyBuffer), W_ENTRY(DestroySampler),
         W_ENTRY(DestroyDescriptorSetLayout), W_ENTRY(DestroyDescriptorPool),
-        W_ENTRY(DestroyPipelineLayout), W_ENTRY(DeviceWaitIdle),
+        W_ENTRY(DestroyPipelineLayout), W_ENTRY(DeviceWaitIdle), W_ENTRY(CreateQueryPool),
+        W_ENTRY(DestroyQueryPool),
 #undef W_ENTRY
     };
     for (size_t i = 0; i < sizeof(k_wrapped) / sizeof(k_wrapped[0]); i++)
@@ -1675,6 +1758,57 @@ static void cell_failed_create(void) {
     w_reset();
     DestroyImage(g.device, src.image, NULL);
     FreeMemory(g.device, src.memory, NULL);
+}
+
+/* times: every in-between of the ring has its graphics time on a queue with timestamps. A pass whose
+ * query pool cannot be made (the last thing ace_smooth_create makes) still makes in-betweens, the
+ * same bytes, and their measure says 0: not timed. */
+static void cell_times(void) {
+    const int w = 480, h = 272;
+    VkQueueFamilyProperties qf[16];
+    uint32_t nq = 16;
+    ((PFN_vkGetPhysicalDeviceQueueFamilyProperties)g.gipa(g.instance, "vkGetPhysicalDeviceQueueFamilyProperties"))(
+        g.physical, &nq, qf);
+    const int has_times = g.family < nq && qf[g.family].timestampValidBits != 0u;
+    static uint32_t timed[480 * 272];
+    w_reset();
+    for (int fail = 0; fail < 2; fail++) {
+        Source src;
+        memset(&src, 0, sizeof(src));
+        const int last = w_.creates;
+        w_reset();
+        w_.fault_at = fail ? last : 0;
+        char error[160] = "";
+        AceBetween *s = smooth_wrapped(error, sizeof(error));
+        CHECK(s != NULL, "times: create failed: %s", error);
+        if (!s || !source_make(&src, w, h)) { CHECK(0, "times setup failed"); ace_smooth_destroy(s); return; }
+        const int made = w_.creates;
+        paint(w, h, 1, 0, 200, 1);
+        source_fill(&src, w, h, 1);
+        (void)feed(s, &src, w, h, 1);
+        VkImage mid = VK_NULL_HANDLE;
+        for (int i = 0; i < ACE_SMOOTH_MOTION_RING + 2; i++) {
+            paint(w, h, 1, 0, i & 1 ? 200 : 216, 1);
+            source_fill(&src, w, h, 0);
+            mid = feed(s, &src, w, h, 1);
+            AceSmoothMotion m;
+            memset(&m, 0xFF, sizeof(m));
+            const int read = mid && ace_smooth_motion(s, (uint64_t)i + 1u, &m);
+            CHECK(read && (fail || !has_times ? m.gpu_ns == 0u : m.gpu_ns > 0u && m.gpu_ns < 10000000000ull),
+                  "times%s: in-between %d: read %d, %llu ns", fail ? " (no query pool)" : "", i + 1, read,
+                  (unsigned long long)m.gpu_ns);
+        }
+        image_read(mid, w, h);
+        if (!fail) memcpy(timed, g.map, sizeof(timed));
+        else CHECK(memcmp(timed, g.map, sizeof(timed)) == 0, "times: the timestamps changed the in-between");
+        DeviceWaitIdle(g.device);
+        ace_smooth_destroy(s);
+        DestroyImage(g.device, src.image, NULL);
+        FreeMemory(g.device, src.memory, NULL);
+        CHECK(w_.poison_destroyed == 0, "times: an undefined query pool was destroyed");
+        w_.creates = made;
+    }
+    w_reset();
 }
 
 /* pool-sizes: a set takes a descriptor for every binding of its layout, written or not, so the pool
@@ -1770,6 +1904,7 @@ int main(int argc, char **argv) {
     if (!w_.gdpa) CHECK(0, "no vkGetDeviceProcAddr for the wrapped device");
     else {
         cell_failed_create();
+        cell_times();
         cell_pool_sizes();
         cell_size_fail();
     }

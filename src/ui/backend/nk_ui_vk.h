@@ -108,7 +108,9 @@ void nk_ui_vk_set_scale(NkUiVk *vk, float density);
    Text, images and waves are drawn as the SDL_Renderer backend draws them: a
    glyph atlas filled through the NkUiTextBackend, image textures cached by
    NkUiImage.serial (and drawn size, when shrunk), the waves through the CPU
-   reference at a third of their size. An image whose texture cannot be made is
+   reference at a third of their size. A glyph whose raster call returned false
+   is left out and tried again some prepares later; one that returned true with
+   no pixels is blank and not asked for again. An image whose texture cannot be made is
    left out and counted, not an error; other custom commands are skipped and
    counted. */
 /* The draw-list elements a caller needs evidence of (prepare_tracked). Each
@@ -126,10 +128,13 @@ typedef struct {
 /* `any`: render recorded at least one draw. `tracked`: the prepared list met
    the NkUiVkTrack, and render recorded the tracked draws. A draw whose clip
    becomes empty against the framebuffer fails tracking. Partial clipping of
-   the draw's geometry still counts as recorded. */
+   the draw's geometry still counts as recorded. `required_whole`: bit i is set
+   when required element i had a command and every one of them was prepared
+   whole, so a caller can tell which element an untracked list was short of. */
 typedef struct {
     bool any;
     bool tracked;
+    uint32_t required_whole;
 } NkUiVkDrawResult;
 bool nk_ui_vk_prepare_tracked(NkUiVk *vk, const NkUiDrawList *list,
                               struct VkCommandBuffer_T *command_buffer, uint32_t frame_slot,

@@ -62,7 +62,8 @@ def _seam_backend(macro):
     return text[idx:end]
 
 
-_POSIX_FILE_IO_EXTENSIONS = ("sr_cd_mkdir_leaf", "sr_cd_rename_file_ex", "sr_cd_delete_file")
+_POSIX_FILE_IO_EXTENSIONS = ("sr_cd_mkdir_leaf", "sr_cd_rename_file_ex", "sr_cd_rename_leaf",
+                             "sr_cd_delete_file_ex")
 
 
 def _c_function(code, name):
@@ -271,12 +272,16 @@ int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_c
     if (free_clusters) *free_clusters = 0;
     return 1;
 }
+void io_memstick_changed(void) {}
 /* src/rt/hle.c supplies the guest clock and the console time zone for save times. */
-uint64_t sr_savedata_guest_rtc_tick(void) { return 62135596800000000ull + 1000000000ull * 1000000ull; }
+uint64_t sr_savedata_stamp_tick(void) { return 62135596800000000ull + 1000000000ull * 1000000ull; }
 int32_t sr_savedata_console_offset_minutes(void) { return 0; }
 /* src/rt/replay_checkpoint.c gates user-file writes while a save state loads (#2146); no load
  * runs here. */
 void sr_savestate_user_write(const char *what) { (void)what; }
+/* src/rt/gui.c says a refused save in a short in-game toast (#4850, #4948); nothing is drawn
+ * here. */
+void gui_toast(const char *head, const char *text) { (void)head; (void)text; }
 
 #define RZ 64
 #define RZ_FILL 0xAA
@@ -873,7 +878,7 @@ class TestPortableContainedDeleteArchitecture(unittest.TestCase):
                                  f"{name} may only probe relative to a walked descriptor")
             _assert_absent(self, ("unlink", "rename", "mkdir", "stat", "lstat", "remove"),
                            body, name)
-        remove = _strip_c_comments(_c_function(posix, "sr_cd_delete_file"))
+        remove = _strip_c_comments(_c_function(posix, "sr_cd_delete_file_ex"))
         self.assertLess(remove.index("S_ISLNK"), remove.index("unlinkat("),
                         "sceIoRemove refuses a planted link before it deletes anything")
 

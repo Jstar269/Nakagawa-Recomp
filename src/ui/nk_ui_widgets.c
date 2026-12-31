@@ -137,11 +137,19 @@ bool nk_ui_button_between(NkUi *ui, NkUiId id, const char *label, uint32_t flags
     const NkUiTheme *theme;
     bool focused;
     bool activated;
+    bool busy;
     if (ui == NULL || label == NULL) {
         return false;
     }
     theme = nk_ui_theme(ui);
+    busy = (flags & NK_UI_BUTTON_BUSY) != 0u;
+    if (busy) flags |= NK_UI_BUTTON_NOT_DEFAULT;
     nk_ui_register_button_between(ui, id, flags, up, down);
+    if (busy) {
+        /* Taken and dropped: the press belongs to no other control. */
+        (void)nk_ui_take_activation(ui, id);
+        flags |= NK_UI_BUTTON_DISABLED;
+    }
     nk_ui_button_configuration(ui, flags, &layout, &style);
     focused = nk_ui_button_focused(ui, id);
     if ((flags & NK_UI_BUTTON_DISABLED) == 0u) {
@@ -166,9 +174,49 @@ bool nk_ui_button_between(NkUi *ui, NkUiId id, const char *label, uint32_t flags
     }
     activated = (flags & NK_UI_BUTTON_DISABLED) == 0u && nk_ui_take_activation(ui, id);
     text = nk_ui_type(nk_ui_button_role(flags), nk_ui_button_text_rgba(ui, flags));
+    nk_ui_access_set(ui, id, label); /* in its own case: a screen reader may spell out capitals */
     nk_ui_text(ui, id, nk_ui_caps(ui, label), &text);
     nk_ui_end_container(ui);
     return activated;
+}
+
+float nk_ui_toggle_width(NkUi *ui, const char *label) {
+    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_LABEL_S, 0u);
+    const char *word = label ? nk_ui_caps(ui, label) : NK_UI_STR(OVERLAY_SETTINGS_TOGGLE_OFF);
+    return ceilf(nk_ui_text_width(ui, word, &text)) + NK_UI_SPACE_2 + NK_UI_TOGGLE_WIDTH + 2 * NK_UI_SPACE_1;
+}
+
+bool nk_ui_toggle(NkUi *ui, NkUiId id, const char *label, bool on, uint32_t flags) {
+    return nk_ui_toggle_between(ui, id, label, on, flags, 0u, 0u);
+}
+
+bool nk_ui_toggle_between(NkUi *ui, NkUiId id, const char *label, bool on, uint32_t flags,
+                          NkUiId up, NkUiId down) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    bool disabled = (flags & NK_UI_BUTTON_DISABLED) != 0u;
+    bool focused = nk_ui_button_focused(ui, id);
+    NkUiSizing width = (flags & NK_UI_BUTTON_GROW) ? nk_ui_grow()
+                                                  : nk_ui_fixed(nk_ui_toggle_width(ui, label));
+    /* A switch takes the place of a button: it keeps that button's height (from the same
+       flags, the label's line box included), so no row grows when one replaces one. Its
+       width is its own (the word and the track), not the button's: where a row of controls
+       wraps (the game page's 60 FPS switch), the screen names the switch's Left and Right. */
+    NkUiLayout button;
+    NkUiStyle look;
+    nk_ui_register_button_between(ui, id, flags, up, down);
+    nk_ui_button_configuration(ui, flags, &button, &look);
+    NkUiLayout box = nk_ui_row(width, nk_ui_fixed(button.height.value), 0.0f);
+    NkUiStyle style = nk_ui_fill(disabled ? 0u : nk_ui_pressed(ui, id) ? theme->pressed
+                                  : focused || nk_ui_hovered(ui, id) ? theme->surface_high : 0u,
+                                  0u, NK_UI_RADIUS_CONTROL);
+    box.align_x = NK_UI_ALIGN_END;
+    box.padding_right = NK_UI_SPACE_1;
+    nk_ui_focus_changes(ui, id);
+    if (!nk_ui_begin_container(ui, id, &box, &style)) return false;
+    if (focused) nk_ui_focus_ring(ui, id, NK_UI_RADIUS_CONTROL);
+    nk_ui_toggle_content(ui, id, label, on, disabled);
+    nk_ui_end_container(ui);
+    return !disabled && nk_ui_take_activation(ui, id);
 }
 
 float nk_ui_button_width(NkUi *ui, const char *label, uint32_t flags) {
@@ -291,6 +339,14 @@ void nk_ui_tag(NkUi *ui, NkUiId id, const char *text) {
     }
 }
 
+/* A badge's side padding, and its width around `text` at the current text size. */
+#define NK_UI_BADGE_PAD 7.0f
+
+static float nk_ui_badge_width(NkUi *ui, const char *text) {
+    const NkUiTextStyle style = nk_ui_type(NK_UI_TYPE_MICRO, 0u);
+    return ceilf(nk_ui_text_width(ui, nk_ui_caps(ui, text), &style)) + 2.0f * NK_UI_BADGE_PAD;
+}
+
 void nk_ui_badge(NkUi *ui, NkUiId id, const char *text) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiLayout layout = nk_ui_row(nk_ui_fit(),
@@ -298,7 +354,7 @@ void nk_ui_badge(NkUi *ui, NkUiId id, const char *text) {
                                                                 NK_UI_TYPE_MICRO)),
                                   0.0f);
     NkUiStyle style = nk_ui_fill(theme->art_scrim, 0u, NK_UI_RADIUS_CHIP);
-    nk_ui_pad(&layout, 0.0f, 7.0f, 0.0f, 7.0f);
+    nk_ui_pad(&layout, 0.0f, NK_UI_BADGE_PAD, 0.0f, NK_UI_BADGE_PAD);
     if (nk_ui_begin_container(ui, id, &layout, &style)) {
         nk_ui_text_role(ui, nk_ui_child_id(id, 1u), nk_ui_caps(ui, text), NK_UI_TYPE_MICRO,
                         theme->paper);
@@ -563,7 +619,7 @@ static void nk_ui_art_content(NkUi *ui, NkUiId id, NkUiArtKind art, const NkUiIm
         float h = area_h * scale;
         float w = h * picture->view_w / picture->view_h;
         nk_ui_shapes(ui, nk_ui_child_id(id, 1u), nk_ui_fixed(w), nk_ui_fixed(h), picture);
-    } else {
+    } else if (area_h >= 54.0f || !nk_ui_bar_status(ui)->compact) {
         NkUiLayout box = nk_ui_row(nk_ui_fit(), nk_ui_fixed(54.0f), 0.0f);
         NkUiStyle style = nk_ui_fill(0u, theme->placeholder, 6.0f);
         nk_ui_pad(&box, 0.0f, 14.0f, 0.0f, 14.0f);
@@ -611,6 +667,13 @@ bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *spec) {
     nk_ui_register_button(ui, id, 0u);
     focused = nk_ui_button_focused(ui, id);
     art_h = (float)(int)(spec->width * NK_UI_TILE_ART_RATIO + 0.5f);
+    float name_h = nk_ui_tile_name_height(nk_ui_text_scale(ui));
+    if (spec->height > 0) {
+        NkUiTextStyle title = nk_ui_type(NK_UI_TYPE_TILE_TITLE, 0u);
+        float line = nk_ui_line_height(ui, &title);
+        art_h = spec->height - nk_ui_tile_body_height(nk_ui_text_scale(ui)) + name_h - line + NK_UI_SPACE_4;
+        name_h = line;
+    }
     layout = nk_ui_column(nk_ui_fixed(spec->width), nk_ui_fit(), 0.0f);
     style = nk_ui_fill(nk_ui_pressed(ui, id) ? theme->pressed :
                        nk_ui_hovered(ui, id) ? theme->surface_high : theme->surface_raised,
@@ -624,6 +687,14 @@ bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *spec) {
         nk_ui_focus_ring(ui, id, NK_UI_RADIUS_TILE);
     }
     activated = nk_ui_take_activation(ui, id);
+    /* The whole name first, then what the card's badges and meta row say. */
+    nk_ui_access_set(ui, id, spec->title != NULL && spec->title[0] != '\0'
+                                 ? spec->title : NK_UI_STR(SHARED_DISC_TILE_UNTITLED));
+    nk_ui_access_add(ui, id, spec->status_word);
+    nk_ui_access_add(ui, id, spec->note_badge);
+    nk_ui_access_add(ui, id, spec->badge_right);
+    nk_ui_access_add(ui, id, spec->badge);
+    nk_ui_access_add(ui, id, spec->disc_id);
 
     /* Art panel: flush with the card's top edge, square at the bottom. */
     layout = nk_ui_column(nk_ui_grow(), nk_ui_fixed(art_h), 0.0f);
@@ -637,13 +708,27 @@ bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *spec) {
                                ? spec->badge : NK_UI_STR(SHARED_DISC_TILE_BADGE);
         bool has_right = spec->badge_right != NULL && spec->badge_right[0] != '\0';
         bool has_note = spec->note_badge != NULL && spec->note_badge[0] != '\0';
+        const float room = spec->width - 2.0f * NK_UI_SPACE_2;
+        const NkUiTextStyle micro = nk_ui_type(NK_UI_TYPE_MICRO, 0u);
+        const float note_w = has_note ? nk_ui_badge_width(ui, spec->note_badge) : 0.0f;
+        /* The first badge and the note, with the gap element's own two gaps between them. */
+        const float both_w = nk_ui_badge_width(ui, badge) +
+                             (has_note ? 2.0f * NK_UI_SPACE_2 + note_w : 0.0f);
+        /* A row too narrow for every badge gives up the play mode first: the player chose it
+           and the game's page names it, while the note is news. Then it gives up what the
+           disc is, which the page shows too. */
+        if (has_right && both_w + (has_note ? 1.0f : 2.0f) * NK_UI_SPACE_2 +
+                                 nk_ui_badge_width(ui, spec->badge_right) > room) {
+            has_right = false;
+        }
+        const bool has_first = !has_note || both_w <= room;
         if (has_right || has_note) {
             /* The other badges sit at the top right, on the row of the first, as tall as
                it, so the art panel and the card keep their size. */
             NkUiLayout badges = nk_ui_row(nk_ui_grow(), nk_ui_fit(), NK_UI_SPACE_2);
             if (nk_ui_begin_container(ui, nk_ui_child_id(id, 11u), &badges, NULL)) {
                 NkUiLayout gap = nk_ui_row(nk_ui_grow(), nk_ui_fixed(1.0f), 0.0f);
-                nk_ui_badge(ui, nk_ui_child_id(id, 2u), badge);
+                if (has_first) nk_ui_badge(ui, nk_ui_child_id(id, 2u), badge);
                 if (nk_ui_begin_container(ui, nk_ui_child_id(id, 12u), &gap, NULL)) {
                     nk_ui_end_container(ui);
                 }
@@ -652,7 +737,9 @@ bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *spec) {
                 nk_ui_end_container(ui);
             }
         } else {
-            nk_ui_badge(ui, nk_ui_child_id(id, 2u), badge);
+            nk_ui_badge(ui, nk_ui_child_id(id, 2u),
+                        nk_ui_text_clamp(ui, nk_ui_caps(ui, badge), &micro,
+                                         room - 2.0f * NK_UI_BADGE_PAD, 1));
         }
         nk_ui_art_content(ui, nk_ui_child_id(id, 3u), spec->art, spec->icon, NULL,
                           art_h - NK_UI_SPACE_2 * 2.0f -
@@ -665,10 +752,11 @@ bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *spec) {
     /* Body: the name (two lines at most) and the meta row, each as tall as its
        text at the current text size (nk_ui_tile_body_height). */
     layout = nk_ui_column(nk_ui_grow(), nk_ui_fit(), NK_UI_SPACE_2);
-    nk_ui_pad(&layout, NK_UI_SPACE_3, 14.0f, 14.0f, 14.0f);
+    if (spec->height > 0) nk_ui_pad(&layout, NK_UI_SPACE_1, 14.0f, 6.0f, 14.0f);
+    else nk_ui_pad(&layout, NK_UI_SPACE_3, 14.0f, 14.0f, 14.0f);
     if (nk_ui_begin_container(ui, nk_ui_child_id(id, 4u), &layout, NULL)) {
         NkUiLayout name = nk_ui_column(nk_ui_grow(),
-                                       nk_ui_fixed(nk_ui_tile_name_height(nk_ui_text_scale(ui))),
+                                       nk_ui_fixed(name_h),
                                        0.0f);
         if (nk_ui_begin_container(ui, nk_ui_child_id(id, 5u), &name, NULL)) {
             NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_TILE_TITLE,
@@ -676,7 +764,7 @@ bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *spec) {
             const char *title = spec->title != NULL && spec->title[0] != '\0'
                 ? spec->title : NK_UI_STR(SHARED_DISC_TILE_UNTITLED);
             nk_ui_text(ui, nk_ui_child_id(id, 6u),
-                       nk_ui_text_clamp(ui, title, &text, spec->width - 28.0f, 2), &text);
+                       nk_ui_text_clamp(ui, title, &text, spec->width - 28.0f, spec->height > 0 ? 1 : 2), &text);
             nk_ui_end_container(ui);
         }
         layout = nk_ui_row(nk_ui_grow(),
@@ -689,12 +777,19 @@ bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *spec) {
             } else {
                 (void)snprintf(meta, sizeof(meta), NK_UI_STR(SHARED_DISC_TILE_STATUS), word);
             }
-            nk_ui_text_role(ui, nk_ui_child_id(id, 8u), meta, NK_UI_TYPE_LABEL_S,
-                            spec->status_rgba != 0u ? spec->status_rgba : theme->muted);
+            NkUiTextStyle meta_style = nk_ui_type(NK_UI_TYPE_LABEL_S,
+                spec->status_rgba != 0u ? spec->status_rgba : theme->muted);
+            nk_ui_text(ui, nk_ui_child_id(id, 8u), meta, &meta_style);
             nk_ui_spacer(ui, nk_ui_child_id(id, 9u), nk_ui_grow(), nk_ui_fixed(1.0f));
             if (spec->disc_id != NULL && spec->disc_id[0] != '\0') {
-                nk_ui_text_role(ui, nk_ui_child_id(id, 10u), spec->disc_id,
-                                NK_UI_TYPE_LABEL_S, theme->muted);
+                /* An image's file name in its place (#4415) can be longer than a disc ID:
+                   it keeps to the room the status leaves. */
+                NkUiTextStyle id_style = nk_ui_type(NK_UI_TYPE_LABEL_S, theme->muted);
+                float room = spec->width - 28.0f - NK_UI_SPACE_2 -
+                             nk_ui_text_width(ui, meta, &meta_style);
+                nk_ui_text(ui, nk_ui_child_id(id, 10u),
+                           nk_ui_text_clamp(ui, spec->disc_id, &id_style,
+                                            room > 1.0f ? room : 1.0f, 1), &id_style);
             }
             nk_ui_end_container(ui);
         }
@@ -717,10 +812,13 @@ bool nk_ui_add_tile(NkUi *ui, NkUiId id, const char *title, const char *detail,
     theme = nk_ui_theme(ui);
     nk_ui_register_button(ui, id, 0u);
     focused = nk_ui_button_focused(ui, id);
-    layout = nk_ui_column(nk_ui_fixed(width), nk_ui_fixed(height), NK_UI_SPACE_3);
+    bool compact = nk_ui_bar_status(ui)->compact;
+    layout = nk_ui_column(nk_ui_fixed(width), nk_ui_fixed(height),
+                          compact ? NK_UI_SPACE_1 : NK_UI_SPACE_3);
     layout.align_x = NK_UI_ALIGN_CENTER;
     layout.align_y = NK_UI_ALIGN_CENTER;
-    nk_ui_pad(&layout, NK_UI_SPACE_5, NK_UI_SPACE_5, NK_UI_SPACE_5, NK_UI_SPACE_5);
+    float pad = compact ? NK_UI_SPACE_2 : NK_UI_SPACE_5;
+    nk_ui_pad(&layout, pad, pad, pad, pad);
     style = nk_ui_fill(nk_ui_pressed(ui, id) ? theme->surface_high :
                        focused || nk_ui_hovered(ui, id) ? theme->surface_raised : theme->surface,
                        theme->line_strong, NK_UI_RADIUS_TILE);
@@ -733,7 +831,8 @@ bool nk_ui_add_tile(NkUi *ui, NkUiId id, const char *title, const char *detail,
     }
     activated = nk_ui_take_activation(ui, id);
     {
-        NkUiLayout icon = nk_ui_row(nk_ui_fixed(44.0f), nk_ui_fixed(44.0f), 0.0f);
+        float side = compact ? NK_UI_SPACE_6 : 44.0f;
+        NkUiLayout icon = nk_ui_row(nk_ui_fixed(side), nk_ui_fixed(side), 0.0f);
         NkUiStyle outline = nk_ui_fill(0u, theme->placeholder, NK_UI_RADIUS_TILE);
         outline.border_width = 2.0f;
         if (nk_ui_begin_container(ui, nk_ui_child_id(id, 1u), &icon, &outline)) {
@@ -743,10 +842,11 @@ bool nk_ui_add_tile(NkUi *ui, NkUiId id, const char *title, const char *detail,
     }
     {
         NkUiTextStyle heading = nk_ui_type(NK_UI_TYPE_TILE_TITLE, theme->paper);
-        heading.wrap = false;
+        heading.wrap = compact;
+        heading.center = compact;
         nk_ui_text(ui, nk_ui_child_id(id, 3u), title != NULL ? title : "", &heading);
     }
-    if (detail != NULL && detail[0] != '\0') {
+    if (!compact && detail != NULL && detail[0] != '\0') {
         NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
         text.wrap = false;
         nk_ui_text(ui, nk_ui_child_id(id, 4u), detail, &text);
@@ -776,7 +876,10 @@ void nk_ui_hero(NkUi *ui, NkUiId id, NkUiArtKind art, const char *art_key,
             nk_ui_badge(ui, nk_ui_child_id(id, 3u), caption);
         }
         nk_ui_spacer(ui, nk_ui_child_id(id, 4u), nk_ui_grow(), nk_ui_fixed(1.0f));
-        if (size_note != NULL && size_note[0] != '\0') {
+        NkUiTextStyle note = nk_ui_type(NK_UI_TYPE_MICRO, 0u);
+        if (size_note != NULL && size_note[0] != '\0' &&
+            (!nk_ui_bar_status(ui)->compact || !caption || nk_ui_badge_width(ui, caption) + nk_ui_text_width(ui, size_note, &note) +
+                         2 * (NK_UI_SPACE_3 + NK_UI_SPACE_2) <= width)) {
             nk_ui_text_role(ui, nk_ui_child_id(id, 5u), size_note, NK_UI_TYPE_MICRO,
                             theme->art_label);
         }
@@ -787,8 +890,8 @@ void nk_ui_hero(NkUi *ui, NkUiId id, NkUiArtKind art, const char *art_key,
 
 /* ---- Bars -------------------------------------------------------------------------- */
 
-int nk_ui_section_tabs(NkUi *ui, NkUiId id, const NkUiSection *sections, size_t count,
-                       float height) {
+static int section_tabs(NkUi *ui, NkUiId id, const NkUiSection *sections, size_t count,
+                        float height, NkUiTypeRole role, float pad) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiLayout layout = nk_ui_row(nk_ui_grow(), nk_ui_fixed(height), NK_UI_SPACE_1);
     NkUiId sections_id = nk_ui_child_id(id, 4u);
@@ -816,18 +919,20 @@ int nk_ui_section_tabs(NkUi *ui, NkUiId id, const NkUiSection *sections, size_t 
             label_style.fill_rgba = nk_ui_pressed(ui, label_id) ? theme->pressed :
                                     focused || hovered ? theme->surface_high : 0u;
             nk_ui_ease_fills(&label_style);
+            nk_ui_access_tab(ui, label_id, sections[i].active);
+            nk_ui_access_set(ui, label_id, sections[i].label);
         }
         if (!nk_ui_begin_container(ui, tab_id, &tab, NULL)) continue;
         nk_ui_spacer(ui, nk_ui_child_id(tab_id, 1u), nk_ui_fixed(1.0f), nk_ui_grow());
         {
-            NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_LABEL,
+            NkUiTextStyle text = nk_ui_type(role,
                                             sections[i].active || focused || hovered
                                                 ? theme->paper : theme->muted);
             NkUiLayout label = nk_ui_row(nk_ui_fit(),
                                          nk_ui_fixed(nk_ui_line_box(ui, 34.0f, &text)), 0.0f);
-            nk_ui_pad(&label, 0.0f, NK_UI_SPACE_3, 0.0f, NK_UI_SPACE_3);
+            nk_ui_pad(&label, 0.0f, pad, 0.0f, pad);
             label.align_y = NK_UI_ALIGN_CENTER;
-            text.letter_spacing = 1.2f;
+            if (role == NK_UI_TYPE_LABEL) text.letter_spacing = 1.2f;
             if (nk_ui_begin_container(ui, label_id, &label, &label_style)) {
                 if (focused) nk_ui_focus_ring(ui, label_id, NK_UI_RADIUS_CONTROL);
                 if (sections[i].id != 0u && nk_ui_take_activation(ui, label_id)) {
@@ -869,6 +974,12 @@ int nk_ui_section_tabs(NkUi *ui, NkUiId id, const NkUiSection *sections, size_t 
     return chosen;
 }
 
+int nk_ui_section_tabs(NkUi *ui, NkUiId id, const NkUiSection *sections, size_t count,
+                       float height) {
+    return section_tabs(ui, id, sections, count, height, NK_UI_TYPE_LABEL,
+                        nk_ui_bar_status(ui)->compact ? NK_UI_SPACE_1 : NK_UI_SPACE_3);
+}
+
 /* The input chip names the pad the way a player would: by the family its button
    labels follow, never by the glyph set's internal name. */
 const char *nk_ui_input_label(NkUiPromptStyle style) {
@@ -893,12 +1004,93 @@ static bool nk_ui_prompt_tappable(NkUiPromptAction action) {
     return action != NK_UI_PROMPT_ACT_CONFIRM && action != NK_UI_PROMPT_ACT_MOVE;
 }
 
+static void bar_build(NkUi *ui, NkUiBarStatus *bar, const char *percent) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    NkUiId id = bar->build;
+    NkUiLayout row = nk_ui_row(nk_ui_fit(), nk_ui_fixed(NK_UI_CONTROL_HEIGHT), NK_UI_SPACE_1);
+    NkUiShapeArt art = {0, 0, 28, 28, bar->ring, sizeof(bar->ring) / sizeof(bar->ring[0])};
+    nk_ui_register_button(ui, id, NK_UI_BUTTON_NOT_DEFAULT);
+    if (!nk_ui_begin_container(ui, id, &row, NULL)) return;
+    bar->open_queue = nk_ui_take_activation(ui, id);
+    nk_ui_access_set(ui, id, NK_UI_STR(LIBRARY_QUEUE));
+    if (*percent) nk_ui_access_add(ui, id, percent);
+    if (nk_ui_button_focused(ui, id)) nk_ui_focus_ring(ui, id, NK_UI_RADIUS_CONTROL);
+    for (size_t i = 0; i < art.count; ++i) {
+        float angle = 6.2831853f * i / art.count;
+        bool lit = bar->progress >= 0 && i * 100 < (size_t)bar->progress * art.count;
+        bar->ring[i] = (NkUiShape){NK_UI_SHAPE_CIRCLE, lit ? theme->accent_dark : theme->line_strong,
+                                   0, 0, {14 + 12 * sinf(angle), 14 - 12 * cosf(angle), 2}};
+    }
+    nk_ui_shapes(ui, nk_ui_child_id(id, 1), nk_ui_fixed(28), nk_ui_fixed(28), &art);
+    if (*percent) nk_ui_text_role(ui, nk_ui_child_id(id, 2), percent, NK_UI_TYPE_LABEL_L, theme->accent_dark);
+    nk_ui_end_container(ui);
+}
+
+static void bar_battery(NkUi *ui, NkUiId id, NkUiBarStatus *bar, const char *percent) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    NkUiLayout row = nk_ui_row(nk_ui_fit(), nk_ui_fit(), NK_UI_SPACE_1);
+    if (!nk_ui_begin_container(ui, id, &row, NULL)) return;
+    uint32_t ink = bar->charging ? theme->ready : theme->paper;
+    NkUiShapeArt art = {0, 0, 28, 16, bar->cell, 3};
+    bar->cell[0] = (NkUiShape){NK_UI_SHAPE_RECT, ink, 3, 0, {0, 0, 24, 16}};
+    bar->cell[1] = (NkUiShape){NK_UI_SHAPE_RECT, ink, 1, 0, {25, 5, 3, 6}};
+    bar->cell[2] = (NkUiShape){NK_UI_SHAPE_RECT, theme->surface, 1, 0, {2, 2, 20, 12}};
+    if (bar->charging) {
+        bar->cell[art.count++] = (NkUiShape){NK_UI_SHAPE_POLY, ink, 0, 3, {14, 2, 8, 9, 13, 9}};
+        bar->cell[art.count++] = (NkUiShape){NK_UI_SHAPE_POLY, ink, 0, 3, {10, 14, 16, 7, 11, 7}};
+    } else if (bar->charge > 0) {
+        bar->cell[art.count++] = (NkUiShape){NK_UI_SHAPE_RECT, ink, 0, 0, {3, 3, 18 * bar->charge / 100.0f, 10}};
+    }
+    nk_ui_shapes(ui, nk_ui_child_id(id, 1), nk_ui_fixed(28), nk_ui_fixed(16), &art);
+    if (*percent) nk_ui_text_role(ui, nk_ui_child_id(id, 2), percent, NK_UI_TYPE_LABEL_L, theme->paper);
+    nk_ui_end_container(ui);
+}
+
 int nk_ui_top_bar(NkUi *ui, NkUiId id, const NkUiSection *sections, size_t count,
                   const char *input_label, bool input_active) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiLayout layout = nk_ui_row(nk_ui_grow(), nk_ui_fixed(NK_UI_TOP_BAR_HEIGHT - 1.0f),
                                   NK_UI_SPACE_6);
-    int chosen = -1;
+    NkUiBarStatus *bar = nk_ui_bar_status(ui);
+    bool wide = nk_ui_layout_width(ui) >= 1200;
+    bool name = true, clock = bar->compact && bar->clock[0];
+    float mark = 28, pad = NK_UI_SPACE_3;
+    NkUiTypeRole tab = NK_UI_TYPE_LABEL, brand = NK_UI_TYPE_WORDMARK;
+    char build[16] = "", battery[16] = "";
+    if (bar->build && bar->progress >= 0)
+        snprintf(build, sizeof(build), NK_UI_STR(ADAPTER_INTERFACE_SIZE_PERCENT), bar->progress);
+    if (bar->compact) {
+        tab = wide ? NK_UI_TYPE_TAB_WIDE : NK_UI_TYPE_TAB;
+        brand = wide ? NK_UI_TYPE_BRAND_WIDE : NK_UI_TYPE_BRAND;
+        mark = wide ? 34 : 30;
+        pad = wide ? 26 : 22;
+        layout.gap = NK_UI_SPACE_4;
+        NkUiTextStyle label = nk_ui_type(tab, 0), word = nk_ui_type(brand, 0);
+        NkUiTextStyle number = nk_ui_type(NK_UI_TYPE_LABEL_L, 0);
+        float room = nk_ui_layout_width(ui) - 2 * NK_UI_GUTTER - mark - layout.gap;
+        for (size_t i = 0; i < count; ++i)
+            room -= ceilf(nk_ui_text_width(ui, nk_ui_caps(ui, sections[i].label), &label)) +
+                    2 * pad + (i ? NK_UI_SPACE_1 : 0);
+        if (bar->build) room -= layout.gap + 28 + NK_UI_SPACE_1 + nk_ui_text_width(ui, build, &number);
+        if (bar->battery) {
+            room -= layout.gap + 28;
+            if (bar->charge >= 0)
+                snprintf(battery, sizeof(battery), NK_UI_STR(ADAPTER_INTERFACE_SIZE_PERCENT), bar->charge);
+        }
+        float charge = *battery ? NK_UI_SPACE_1 + ceilf(nk_ui_text_width(ui, battery, &number)) : 0;
+        float time = clock ? layout.gap + ceilf(nk_ui_text_width(ui, bar->clock, &number)) : 0;
+        name = room >= charge + time + NK_UI_SPACE_3 +
+                       ceilf(nk_ui_text_width(ui, NK_UI_STR(SHARED_LAUNCHER_WORDMARK), &word));
+        if (room < charge + time) clock = false;
+        if (room < charge) battery[0] = 0;
+        if (room < 0 && count) {
+            pad = floorf(pad + room / (2 * count));
+            if (pad < 0) {
+                tab = NK_UI_TYPE_LABEL;
+                pad = NK_UI_SPACE_1;
+            }
+        }
+    }
     nk_ui_pad(&layout, 0.0f, NK_UI_GUTTER, 0.0f, NK_UI_GUTTER);
     if (!nk_ui_begin_container(ui, id, &layout, NULL)) {
         return -1;
@@ -906,16 +1098,24 @@ int nk_ui_top_bar(NkUi *ui, NkUiId id, const NkUiSection *sections, size_t count
     /* Brand: the N1 mark and the wordmark. */
     layout = nk_ui_row(nk_ui_fit(), nk_ui_fit(), NK_UI_SPACE_3);
     if (nk_ui_begin_container(ui, nk_ui_child_id(id, 1u), &layout, NULL)) {
-        nk_ui_shapes(ui, nk_ui_child_id(id, 2u), nk_ui_fixed(28.0f), nk_ui_fixed(28.0f),
+        nk_ui_shapes(ui, nk_ui_child_id(id, 2u), nk_ui_fixed(mark), nk_ui_fixed(mark),
                      nk_ui_art_n1_mark());
-        nk_ui_text_role(ui, nk_ui_child_id(id, 3u), NK_UI_STR(SHARED_LAUNCHER_WORDMARK), NK_UI_TYPE_WORDMARK,
-                        theme->paper);
+        if (name) nk_ui_text_role(ui, nk_ui_child_id(id, 3u), NK_UI_STR(SHARED_LAUNCHER_WORDMARK),
+                                  brand, theme->paper);
         nk_ui_end_container(ui);
     }
-    /* Reuse the shared tab strip; the top bar adds its own input chip. */
-    chosen = nk_ui_section_tabs(ui, id, sections, count, NK_UI_TOP_BAR_HEIGHT - 1.0f);
-    /* Input chip. */
-    if (input_label != NULL && input_label[0] != '\0') {
+    int chosen = section_tabs(ui, id, sections, count, NK_UI_TOP_BAR_HEIGHT - 1.0f, tab, pad);
+    if (bar->build) bar_build(ui, bar, build);
+    if (bar->compact && (bar->battery || clock)) {
+        layout = nk_ui_row(nk_ui_fit(), nk_ui_fit(), NK_UI_SPACE_4);
+        nk_ui_pad(&layout, 0.0f, 0.0f, 3.0f, 0.0f); /* level with the tabs, which stand on their line */
+        if (nk_ui_begin_container(ui, nk_ui_child_id(id, 12), &layout, NULL)) {
+            if (bar->battery) bar_battery(ui, nk_ui_child_id(id, 10), bar, battery);
+            if (clock) nk_ui_text_role(ui, nk_ui_child_id(id, 11), bar->clock, NK_UI_TYPE_LABEL_L, theme->paper);
+            nk_ui_end_container(ui);
+        }
+    }
+    if (!bar->compact && input_label != NULL && input_label[0] != '\0') {
         float chip_h = nk_ui_chip_height(ui, 30.0f, NK_UI_TYPE_LABEL_S);
         NkUiLayout chip = nk_ui_row(nk_ui_fit(), nk_ui_fixed(chip_h), NK_UI_SPACE_2);
         NkUiStyle fill = nk_ui_fill(theme->surface_raised, theme->line, chip_h * 0.5f);
@@ -934,6 +1134,34 @@ int nk_ui_top_bar(NkUi *ui, NkUiId id, const NkUiSection *sections, size_t count
     nk_ui_end_container(ui);
     nk_ui_divider(ui, nk_ui_child_id(id, 8u), true);
     return chosen;
+}
+
+/* The room the prompt bar's hint has: the window less its gutters and the prompts. */
+static float nk_ui_prompt_hint_room(NkUi *ui, const NkUiPromptItem *items, size_t count) {
+    NkUiTextStyle label = nk_ui_type(NK_UI_TYPE_LABEL, 0u);
+    const bool touch = nk_ui_touch_input(ui);
+    const uint32_t tap_flags = NK_UI_BUTTON_NOT_DEFAULT | NK_UI_BUTTON_POINTER_ONLY;
+    float room = nk_ui_layout_width(ui) - 2.0f * NK_UI_GUTTER;
+    bool first = true;
+    size_t i;
+    for (i = 0; items != NULL && i < count; ++i) {
+        if (touch && !nk_ui_prompt_tappable(items[i].action)) continue;
+        room -= (first ? NK_UI_SPACE_5 : 18.0f) +
+                (touch ? nk_ui_button_width(ui, items[i].label, tap_flags)
+                       : nk_ui_prompt_glyph_size(ui, items[i].action, NK_UI_GLYPH_SIZE) +
+                             NK_UI_SPACE_2 +
+                             nk_ui_text_width(ui, nk_ui_caps(ui, items[i].label), &label));
+        first = false;
+    }
+    return room > 1.0f ? room : 1.0f;
+}
+
+bool nk_ui_prompt_bar_hint_fits(NkUi *ui, const char *hint, const NkUiPromptItem *items,
+                                size_t count) {
+    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_CAPTION, 0u);
+    if (ui == NULL || hint == NULL || hint[0] == '\0') return true;
+    text.wrap = false;
+    return nk_ui_text_width(ui, hint, &text) <= nk_ui_prompt_hint_room(ui, items, count);
 }
 
 void nk_ui_prompt_bar(NkUi *ui, NkUiId id, const char *hint,
@@ -959,22 +1187,9 @@ void nk_ui_prompt_bar(NkUi *ui, NkUiId id, const char *hint,
                 /* The hint is one line in the room the prompts leave across the
                    window; at a larger text size it ends in an ellipsis there
                    instead of running under them. */
-                NkUiTextStyle label = nk_ui_type(NK_UI_TYPE_LABEL, 0u);
-                float room = nk_ui_layout_width(ui) - 2.0f * NK_UI_GUTTER;
-                bool first = true;
-                for (i = 0; items != NULL && i < count; ++i) {
-                    if (touch && !nk_ui_prompt_tappable(items[i].action)) continue;
-                    room -= (first ? NK_UI_SPACE_5 : 18.0f) +
-                            (touch ? nk_ui_button_width(ui, items[i].label, tap_flags)
-                                   : nk_ui_prompt_glyph_size(ui, items[i].action,
-                                                             NK_UI_GLYPH_SIZE) +
-                                         NK_UI_SPACE_2 +
-                                         nk_ui_text_width(ui, nk_ui_caps(ui, items[i].label),
-                                                          &label));
-                    first = false;
-                }
                 nk_ui_text(ui, nk_ui_child_id(id, 3u),
-                           nk_ui_text_clamp(ui, hint, &text, room > 1.0f ? room : 1.0f, 1),
+                           nk_ui_text_clamp(ui, hint, &text,
+                                            nk_ui_prompt_hint_room(ui, items, count), 1),
                            &text);
             }
             nk_ui_end_container(ui);
@@ -1012,17 +1227,60 @@ bool nk_ui_dialog_begin(NkUi *ui, NkUiId id, float width) {
     return nk_ui_dialog_begin_scroll(ui, id, width, 0.0f);
 }
 
+NkUiDialogSpace nk_ui_dialog_space(float max_height) {
+    static const NkUiDialogSpace usual = {NK_UI_DIALOG_PAD_TOP, NK_UI_DIALOG_PAD_BOTTOM,
+                                          NK_UI_DIALOG_GAP};
+    static const NkUiDialogSpace tight = {14.0f, 12.0f, NK_UI_FOCUS_RING_OUTSET};
+    return max_height > 0.0f && max_height < NK_UI_DIALOG_TIGHT_BELOW ? tight : usual;
+}
+
 bool nk_ui_dialog_begin_scroll(NkUi *ui, NkUiId id, float width, float max_height) {
     const NkUiTheme *theme = nk_ui_theme(ui);
-    NkUiLayout layout = nk_ui_column(nk_ui_fixed(width), nk_ui_fit(), NK_UI_DIALOG_GAP);
+    const NkUiDialogSpace space = nk_ui_dialog_space(max_height);
+    NkUiLayout layout = nk_ui_column(nk_ui_fixed(width), nk_ui_fit(), space.gap);
     NkUiStyle style = nk_ui_fill(theme->surface_raised, theme->line_strong, NK_UI_RADIUS_DIALOG);
-    nk_ui_pad(&layout, NK_UI_DIALOG_PAD_TOP, NK_UI_DIALOG_PAD_RIGHT, NK_UI_DIALOG_PAD_BOTTOM,
-              NK_UI_DIALOG_PAD_LEFT);
+    nk_ui_pad(&layout, space.top, NK_UI_DIALOG_PAD_RIGHT, space.bottom, NK_UI_DIALOG_PAD_LEFT);
     if (max_height > 0.0f) {
         layout.height.max = max_height;
         layout.scroll = true;
+        layout.scroll_bar = true;
     }
     return nk_ui_begin_modal(ui, id, &layout, &style);
+}
+
+/* The part of the gap between a card's text and its foot that scrolls with the text: room for
+   the ring of a control that ends it. The rest is the foot's, so text the edge cuts keeps off
+   the buttons. */
+#define DIALOG_FOOT_GAP_IN NK_UI_FOCUS_RING_OUTSET
+
+bool nk_ui_dialog_begin_footed(NkUi *ui, NkUiId id, NkUiId body, float width, float max_height) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    NkUiLayout card = nk_ui_column(nk_ui_fixed(width), nk_ui_fit(), 0.0f);
+    const NkUiDialogSpace space = nk_ui_dialog_space(max_height);
+    NkUiLayout layout = nk_ui_column(nk_ui_grow(), nk_ui_fit(), space.gap);
+    NkUiStyle style = nk_ui_fill(theme->surface_raised, theme->line_strong, NK_UI_RADIUS_DIALOG);
+    card.height.max = max_height;
+    if (!nk_ui_begin_modal(ui, id, &card, &style)) {
+        return false;
+    }
+    nk_ui_pad(&layout, space.top, NK_UI_DIALOG_PAD_RIGHT, DIALOG_FOOT_GAP_IN,
+              NK_UI_DIALOG_PAD_LEFT);
+    layout.scroll = true;
+    layout.scroll_bar = true;
+    if (!nk_ui_begin_container(ui, body, &layout, NULL)) {
+        nk_ui_end_container(ui);
+        return false;
+    }
+    return true;
+}
+
+bool nk_ui_dialog_foot(NkUi *ui, NkUiId id, float max_height) {
+    const NkUiDialogSpace space = nk_ui_dialog_space(max_height);
+    NkUiLayout layout = nk_ui_column(nk_ui_grow(), nk_ui_fit(), space.gap);
+    nk_ui_end_container(ui); /* the body */
+    nk_ui_pad(&layout, space.gap - DIALOG_FOOT_GAP_IN, NK_UI_DIALOG_PAD_RIGHT, space.bottom,
+              NK_UI_DIALOG_PAD_LEFT);
+    return nk_ui_begin_container(ui, id, &layout, NULL);
 }
 
 float nk_ui_progress_sweep_offset(float travel, double phase_s) {

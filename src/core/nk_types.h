@@ -79,12 +79,14 @@ typedef struct {
        later step reads; this path is only shown to the user. Empty for a disc
        added as an .iso. */
     char source_image_path[NK_MAX_PATH];
+    char document_name[256]; /* Android's display name. Never used to open or remove a file. */
     /* The whole image's hashes (nk_disc_verify.h; of the expansion for a
        compressed image), lowercase hex, empty when it was never hashed. With
        disc_id they key the library: a fan translation and its retail disc
        share a disc ID and stay two records (nk_library.h). */
     char content_sha1[41];
     char content_crc32[9];
+    char disc_stamp[65]; /* file identity and change times at verification, or empty */
     /* Which key disc_id is (NkIsoMetadata.disc_key_version): 1 or 2 for a content
        key, 0 for a disc's own ID or an entry written before versions were recorded.
        An entry keeps the key it was made with (nk_iso_library_key_match). */
@@ -98,6 +100,7 @@ typedef struct {
     uint64_t iso_size_bytes;
     NkGameSupportStatus status;
     bool is_experimental;
+    bool learn_from_play;
     uint32_t executable_eboot_kind;
     uint32_t executable_boot_kind;
     uint32_t executable_selection;
@@ -117,6 +120,8 @@ typedef struct {
     uint32_t extracted_visual_count;
     uint32_t extracted_layout_count;
     char last_played[32];
+    /* Player session only, like the package selection below. Never written to library.json. */
+    char last_startup_stop[96];
     /* A bundled demo or UI fixture, shown as SAMPLE. It exists only in memory:
        nk_library_save never writes it, so it cannot reach the user's library.json. */
     bool is_sample;

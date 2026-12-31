@@ -30,6 +30,12 @@ except ModuleNotFoundError:
     from tools.test_build_truth import _scratch_build_root
 
 
+def _find_gnu_make() -> str | None:
+    if sys.platform == "darwin":
+        return shutil.which("mingw32-make") or shutil.which("gmake") or shutil.which("make")
+    return shutil.which("mingw32-make") or shutil.which("make")
+
+
 class VulkanSdkDiscoveryTests(unittest.TestCase):
     def make_sdk(self, root: Path, name: str, *, complete: bool = True) -> Path:
         sdk = root / name
@@ -152,6 +158,37 @@ class VulkanSdkDiscoveryTests(unittest.TestCase):
                                            ucrt64_prefixes=prefixes)[1],
                 vulkan_sdk.SOURCE_EXPLICIT,
             )
+
+    def test_a_mac_takes_the_lunarg_folder_then_homebrew(self) -> None:
+        """A LunarG SDK keeps its files in macOS/, and Homebrew's packages come last (#3390)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            installs = root / "VulkanSDK"
+            brew = root / "homebrew"
+            lunarg = root / "lunarg"
+            for prefix, library in ((brew, "libvulkan.dylib"), (lunarg / "macOS", "libvulkan.1.dylib")):
+                (prefix / "include" / "vulkan").mkdir(parents=True)
+                (prefix / "include" / "vulkan" / "vulkan.h").write_text("// fixture\n", encoding="ascii")
+                (prefix / "lib").mkdir()
+                (prefix / "lib" / library).write_bytes(b"synthetic loader")
+            installs.mkdir()
+            self.assertFalse(is_usable_vulkan_sdk(brew))
+            with mock.patch.object(vulkan_sdk.sys, "platform", "darwin"), \
+                    mock.patch.object(vulkan_sdk, "default_ucrt64_prefixes", return_value=[]), \
+                    mock.patch.object(vulkan_sdk, "default_macos_prefixes",
+                                      return_value=[root / "absent", brew]):
+                self.assertEqual(
+                    discover_vulkan_sdk_source(lunarg, environment="", install_root=installs),
+                    ((lunarg / "macOS").resolve(), vulkan_sdk.SOURCE_EXPLICIT))
+                self.assertEqual(
+                    discover_vulkan_sdk_source(environment=str(lunarg), install_root=installs),
+                    ((lunarg / "macOS").resolve(), vulkan_sdk.SOURCE_ENVIRONMENT))
+                self.assertEqual(
+                    discover_vulkan_sdk_source(environment="", install_root=installs),
+                    (brew.resolve(), vulkan_sdk.SOURCE_HOMEBREW))
+                (brew / "lib" / "libvulkan.dylib").unlink()
+                with self.assertRaisesRegex(VulkanSdkError, "brew install vulkan-headers"):
+                    discover_vulkan_sdk(environment="", install_root=installs)
 
     def test_unusable_explicit_or_environment_never_falls_back_to_ucrt64(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -417,7 +454,7 @@ class VulkanSdkMakefileWiringTests(unittest.TestCase):
         # reasons that have nothing to do with SDK resolution. Asserting on the printed
         # recipe tests the actual unit and is portable; skipping when SDL3 is absent would
         # leave this asserting nothing exactly where it matters.
-        make = shutil.which("mingw32-make") or shutil.which("make")
+        make = _find_gnu_make()
         if not make:
             self.skipTest("GNU Make is required")
         with tempfile.TemporaryDirectory(prefix="td33-vk override-") as tmp:
@@ -435,7 +472,8 @@ class VulkanSdkMakefileWiringTests(unittest.TestCase):
             build_root = _scratch_build_root(self, "vulkan-sdk-player")
             proc = subprocess.run(
                 [make, "--no-print-directory", "-n", "CC=gcc", "player",
-                 f"BUILD_ROOT={build_root.as_posix()}"],
+                 f"BUILD_ROOT={build_root.as_posix()}",
+                 f"PYTHON={Path(sys.executable).as_posix()}"],
                 capture_output=True, text=True, env=env, check=False, cwd=str(ROOT),
             )
             blob = proc.stdout + proc.stderr
@@ -458,7 +496,7 @@ class VulkanSdkMakefileWiringTests(unittest.TestCase):
         # that environment the Makefile's Vulkan search paths name the bundle alone, even
         # where an installed SDK exists (the decoy here, and a real C:/VulkanSDK on a
         # developer PC, which discovery would otherwise pick).
-        make = shutil.which("mingw32-make") or shutil.which("make")
+        make = _find_gnu_make()
         if not make:
             self.skipTest("GNU Make is required")
         build_root = _scratch_build_root(self, "vulkan-sdk-bundle")
@@ -507,7 +545,7 @@ class VulkanSdkMakefileWiringTests(unittest.TestCase):
         # player before its compile with the same named reason discovery gives,
         # rather than a missing vulkan/vulkan.h from the compiler. The check runs
         # as the player's order-only prerequisite, probed alone so nothing compiles.
-        make = shutil.which("mingw32-make") or shutil.which("make")
+        make = _find_gnu_make()
         if not make:
             self.skipTest("GNU Make is required")
         build_root = _scratch_build_root(self, "vulkan-sdk-stale")

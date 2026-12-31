@@ -4,8 +4,8 @@
 /* Opt-in cover art from the libretro thumbnails set (issue #2632).
  *
  * Disabled by default: the player makes no connection unless the user explicitly
- * enables "Download cover art". When enabled, only Redump-verified discs are
- * matched by exact Redump <game name="..."> against Named_Boxarts for
+ * enables "Download cover art". Only names from Redump's list are
+ * matched against Named_Boxarts for
  * "Sony - PlayStation Portable" over HTTPS on thumbnails.libretro.com, using
  * the shared transport (package_builder.h). A clean fallback seam
  * (NkCoverArtProviders) allows RetroAchievements (#1316) to supply box art when
@@ -32,6 +32,8 @@ extern "C" {
 #define NK_COVER_ART_HOST "thumbnails.libretro.com"
 #define NK_COVER_ART_BOXARTS_URL_PREFIX \
     "https://" NK_COVER_ART_HOST "/Sony%20-%20PlayStation%20Portable/Named_Boxarts/"
+/* The client name the native transport sends with each request (resolve_transport). */
+#define NK_COVER_ART_USER_AGENT "NakagawaRecomp/CoverArt"
 
 #define NK_COVER_ART_MAX_BYTES (8u * 1024u * 1024u)
 #define NK_COVER_ART_MAX_SIDE 2048u
@@ -48,7 +50,11 @@ typedef enum {
     NK_COVER_ART_CANCELLED,
     NK_COVER_ART_UNSUPPORTED,
     NK_COVER_ART_IO_ERROR,
-    NK_COVER_ART_REDIRECT_REFUSED   /* the response came from a host outside the allowlist */
+    NK_COVER_ART_REDIRECT_REFUSED,  /* the response came from a host outside the allowlist */
+    NK_COVER_ART_UNREACHABLE,       /* no whole answer arrived, so nothing is known about a cover;
+                                       NOT_FOUND is the server's own "no such picture" */
+    NK_COVER_ART_UNCHANGED,         /* the picture there is the one that was downloaded */
+    NK_COVER_ART_OWN_PICTURE        /* the picture there is not known to be a download: kept */
 } NkCoverArtStatus;
 
 typedef enum {
@@ -75,7 +81,7 @@ typedef struct {
 
 typedef bool (*NkCoverArtCancelFn)(void *context);
 
-/* Serializes cache writes with whoever deletes the cache. A fetch takes the lock
+/* Serializes cache writes with whoever moves or deletes the cache. A fetch takes the lock
    around writing its PNG and checks its cancel callback again while it holds it,
    so a deleter that cancels the fetch first and then takes the lock knows that
    fetch never writes afterwards. NULL (or a NULL lock or unlock) writes without it. */
@@ -85,8 +91,9 @@ typedef struct {
     void *context;
 } NkCoverArtCacheLock;
 
-/* Discs whose cover art was not found this session, by content SHA-1, so a library
-   sync does not request them again; Refresh clears it. It holds a library's worth
+/* A set of discs, by content SHA-1. The player keeps those whose cover art was not found this
+   session, so a library sync does not request them again (Refresh clears it), and those a
+   refresh is done with. It holds a library's worth
    of discs; past that the oldest miss is forgotten and requested once more. */
 #define NK_COVER_ART_MISS_SLOTS NK_MAX_GAMES
 typedef struct {
@@ -113,15 +120,12 @@ bool nk_cover_art_boxart_url(const char *redump_name, char *out_url, size_t out_
 bool nk_cover_art_cache_dir(const char *data_root, char *out_dir, size_t out_size);
 bool nk_cover_art_cache_path(const char *data_root, const char *sha1_hex,
                              char *out_path, size_t out_size);
+/* Check the disc's cache before scheduling a request. Only Refresh asks again. */
+bool nk_cover_art_needs_download(const char *root, const char *sha1, bool refresh, bool *cached);
 
 /* Total bytes stored in `<data_root>/cache/cover-art` (0 if missing). */
 bool nk_cover_art_cache_size(const char *data_root, uint64_t *out_bytes);
 void nk_cover_art_format_size(uint64_t bytes, char *out, size_t out_size);
-
-/* Delete cached files in `<data_root>/cache/cover-art`. */
-bool nk_cover_art_clear_cache(const char *data_root,
-                              char *error_code, size_t error_code_size,
-                              char *error_message, size_t error_message_size);
 
 /* Check that `bytes` carries a valid PNG signature and IHDR width/height within
    1..max_side. */
@@ -129,18 +133,28 @@ bool nk_cover_art_validate_png_header(const uint8_t *bytes, size_t size,
                                       uint32_t max_side,
                                       uint32_t *out_width, uint32_t *out_height);
 
+/* The same, and that every chunk up to IEND is complete, that there is image data, and that the
+   chunks the picture is drawn from (the critical ones and tRNS) have the right CRC. A wrong CRC
+   in any other chunk, such as the color profile, is ignored. The picture isn't decoded here. */
+bool nk_cover_art_validate_png(const uint8_t *bytes, size_t size, uint32_t max_side);
+
 /* Fetch a PNG from an HTTPS URL allowed by `allowed_hosts` and atomically write
-   it to `dest_path`. Pass transport == NULL for the platform native transport. A
+   it to `dest_path`. Pass transport == NULL for the platform native transport, with
+   transport_context NULL or a PackageHttpOptions: its cancel ends a request that waits
+   on the network, which `should_cancel` alone cannot (#5665). A request that fails
+   once `should_cancel` says so is NK_COVER_ART_CANCELLED. A
    response whose final URL (after redirects) is not on `allowed_hosts` is refused
    with NK_COVER_ART_REDIRECT_REFUSED before any byte is read. `cache_lock` may be
-   NULL. */
+   NULL. What is at `dest_path` stays until a whole, checked picture has arrived, and is
+   replaced only if the player downloaded it (`dest_path`.sha256 records that): a
+   picture a person put there gives NK_COVER_ART_OWN_PICTURE. */
 NkCoverArtStatus nk_cover_art_fetch_url(PackageHttpOpen transport, void *transport_context,
                                         const char *url, const char *allowed_hosts,
                                         const char *dest_path,
                                         NkCoverArtCancelFn should_cancel, void *cancel_ctx,
                                         const NkCoverArtCacheLock *cache_lock);
 
-/* Resolve a Redump-verified disc by sha1/crc32 in `dat`, fetch its box art from
+/* Match the hashes first, then an unambiguous disc ID. Fetch up to four names from
    thumbnails.libretro.com (or `providers->fallback` when absent), validate and
    save to `<data_root>/cache/cover-art/<sha1>.png`. */
 NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *transport_context,

@@ -122,14 +122,15 @@ def hle_file_containing(needle: str) -> tuple[str, str]:
 
 def run_libfont_selftest(make: str, tmp_path: Path, manifest_path: Path,
                          hle_source: tuple[str, str] | None = None,
-                         build_root: Path | None = None) -> subprocess.CompletedProcess:
-    """Build and run the production HLE selftest against the synthetic libfont
+                         build_root: Path | None = None,
+                         mode: str = "libfont-startup") -> subprocess.CompletedProcess:
+    """Build and run the production HLE selftest against a fixed-address
     manifest. ``hle_source`` is (path, text): the text replaces that runtime HLE
     source through a private Makefile, so a mutation is executed in a temporary
     directory rather than described. ``build_root`` (unmutated runs only) is a
     build root shared with other cases that link the same configuration; the
     case's own files (manifest, module directory) stay in ``tmp_path``."""
-    tag = "mutant" if hle_source is not None else "libfont"
+    tag = "mutant" if hle_source is not None else mode.split("-")[0]
     assert build_root is None or hle_source is None, "a mutant links in its own case's tree"
     root = tmp_path if build_root is None else build_root
     out_dir = root / tag
@@ -170,7 +171,7 @@ def run_libfont_selftest(make: str, tmp_path: Path, manifest_path: Path,
     env = os.environ.copy()
     env = with_toolchain_path(make, env)
     env["SR_MODULE_DIR"] = str(tmp_path / "modules")
-    env["SR_TEST_GUEST_MODULE_LOAD"] = "libfont-startup"
+    env["SR_TEST_GUEST_MODULE_LOAD"] = mode
     return subprocess.run(command, cwd=ROOT, capture_output=True, text=True,
                           env=env, timeout=300)
 
@@ -238,14 +239,13 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
         self.assertIn("measured on a PSP-3000 running 6.6.1", issue_299)
         self.assertIn("not hardware measured", issue_299)
 
-    def test_stopped_module_restart_comment_is_labeled_as_inference(self):
-        source = hle_sources.text()
-        restart_comment = "\n".join(
-            line for line in source.splitlines()
-            if "stopped module" in line.lower() or "Inference, not" in line
-        )
-        self.assertIn("Inference, not hardware-measured:", restart_comment)
-        self.assertIn("stopped module is restartable", restart_comment)
+    def test_stopped_module_restart_refusal_names_its_recording(self):
+        """A stopped module is not restartable: the refusal cites the recording that settled it."""
+        start = hle_sources.text().split("static uint32_t h_StartModule(CpuState *s) {", 1)[1]
+        stopped = start.split("case MODULE_STATE_STOPPED:", 1)[1].split("case MODULE_STATE_STARTED:", 1)[0]
+        self.assertIn('startresult.expected "Start after stop"', stopped)
+        self.assertIn("SCE_KERNEL_ERROR_ERROR", stopped)
+        self.assertNotIn("Inference, not hardware-measured:", stopped)
 
     def test_generic_header_has_no_migrated_bindings(self):
         config = title_runtime_config.bindings_from_manifest(None)
@@ -393,8 +393,7 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
         )
 
     def test_libfont_start_respects_the_real_module_start_gate(self):
-        """SR_REAL_MODULE_START is a tri-state gate: "0" is the environmental kill
-        switch and has to cover libfont, "1" and the unset default run the translated
+        """SR_REAL_MODULE_START=0 has to cover libfont. "1" and the unset default run the translated
         entry. The mutant restores the pre-#652 gate, where "0" did not cover libfont."""
         make = selftest_make()
         with scratch_dir.TemporaryDirectory(prefix="nakagawa_libfont_gate_") as tmp:
@@ -407,7 +406,7 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
                 make, tmp_path, manifest_path,
                 hle_source=(relative, source_text.replace(
                     kill_switch,
-                    'if (strcmp(e, "0") == 0) return MODULE_START_LIBFONT_ONLY;', 1)),
+                    'if (strcmp(e, "0") == 0) return MODULE_START_DEFAULT;', 1)),
             )
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
@@ -422,6 +421,39 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
             "FAIL: SR_REAL_MODULE_START=0 does not execute translated module_start",
             mutant_output,
         )
+
+    def fixed_library_output(self, mode: str) -> str:
+        make = selftest_make()
+        with scratch_dir.TemporaryDirectory(prefix="nakagawa_fixed_libraries_") as tmp:
+            root = Path(tmp)
+            (root / "modules").mkdir()
+            manifest = synthetic_manifest()
+            manifest["modules"][:0] = [{
+                "name": name, "role": "guest-prx", "required": True,
+                "guest_path": f"disc0:/PSP_GAME/USRDIR/{name}",
+                "load_address": base, "load_address_evidence": "provisional",
+            } for name, base in (("reader.prx", 0x09F00000), ("library.prx", 0x09F10000))]
+            path = root / "fixed.json"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            result = run_libfont_selftest(make, root, path, mode=mode, build_root=self.shared_build_root())
+        output: str = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("0 failures", output)
+        return output
+
+    def test_fixed_library_default(self):
+        output = self.fixed_library_output("fixed-default")
+        self.assertIn("PRX_MODULE_HOST_SKIPPED_STOP:", output)
+        self.assertNotIn("PRX link: scePsmf", output)
+        self.assertNotIn("PRX link: sceMpeg", output)
+
+    def test_fixed_library_modules(self):
+        """With own, a fixed player takes over Create and calls the game's own scePsmf (#286)."""
+        output = self.fixed_library_output("fixed-libraries")
+        self.assertNotIn("unsupported value \"own\"", output)
+        self.assertIn("PRX link: sceMpegFinish (0x874624d6) -> guest 0x09f10090", output)
+        self.assertIn("PRX link: scePsmfVerifyPsmf (0x2673646b) -> guest 0x09f00090", output)
+        self.assertIn("PRX link: scePsmfPlayerCreate (0x235d8787) -> guest 0x09f10090", output)
 
     def test_manifest_module_load_honours_address_and_refuses_collision(self):
         make = selftest_make()
@@ -508,7 +540,8 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
     def test_runtime_placed_modules_load_bind_and_unload(self):
         """Guest-placed modules (#704) through the production loader: placement by the
         user-partition allocator, relocation, translation binding, start/stop with the
-        module's own $gp, unload and reuse, LoadModuleByID, and every named refusal."""
+        module's own $gp, unload and reuse, a second instance beside the first (#3974),
+        LoadModuleByID, a load from guest memory (#2640), and every named refusal."""
         make = selftest_make()
         with scratch_dir.TemporaryDirectory(prefix="nakagawa_hle_runtime_module_") as tmp:
             tmp_path = Path(tmp)
@@ -528,6 +561,9 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
                 runtime("rt-delta.prx", "disc0:/PSP_GAME/USRDIR/rt-delta.prx"),
                 runtime("rt-fixed.prx", "disc0:/PSP_GAME/USRDIR/rt-fixed.prx"),
                 runtime("rt-nostart.prx", "disc0:/PSP_GAME/USRDIR/rt-nostart.prx"),
+                # A program sceKernelLoadExec starts from the disc, and one it may not (#3519).
+                runtime("rt-program.prx", "disc0:/PSP_GAME/USRDIR/rt-program.prx"),
+                runtime("rt-flash.prx", "flash0:/kd/rt-flash.prx"),
                 # An upper-case libfont file name, as Gran Turismo spells it.
                 runtime("LIBFONT.PRX", "disc0:/PSP_GAME/USRDIR/MODULE/LIBFONT.PRX"),
                 *configured.get("modules", []),
@@ -562,11 +598,21 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
             for marker in (
                 "GUEST_MODULE_PLACED: rt-alpha.prx uid=0x",
                 "GUEST_MODULE_UNLOADED: rt-alpha.prx uid=0x",
-                "GUEST_MODULE_BOUNDARY: guest-module-second-instance module=rt-alpha.prx",
+                # A loaded module loads again (#3974), but not at a fixed address.
+                "GUEST_MODULE_BOUNDARY: guest-module-second-instance module=rt-fixed.prx",
                 "GUEST_MODULE_BOUNDARY: guest-module-untranslated module=rt-gamma.prx",
+                # sceKernelLoadModuleBufferUsbWlan (#2640).
+                "sceKernelLoadModuleBufferUsbWlan(\"ms0:/NKRT/RT_ALPHA.PRX\") -> uid=0x",
+                "GUEST_MODULE_BOUNDARY: guest-module-buffer-untranslated module=buffer@0x09100000",
                 "GUEST_MODULE_LOAD_NO_MEMORY: rt-alpha.prx",
+                "LOAD_EXEC_PROGRAM_STARTED: uid=0x",
                 # A started module takes over a host-served NID (#286).
                 "PRX link: scePsmfPlayerGetAudioOutSize (0x3ea82a4b) -> guest 0x",
+                "SR_COSIM_MATCH: nid 0x3ea82a4b",
+                "SR_COSIM_NOTE: nid 0x3ea82a4b scratch gpr=0300fff2 fpr=00000000 hi=1 lo=1",
+                "first difference f20 guest 0x80000000 hle 0x00000000; "
+                "first difference byte 0x089060c0 guest 0x5a hle 0x33",
+                "first difference byte 0x089060c0 guest 0x5a hle 0x33",
                 # An upper-case LIBFONT.PRX is libfont: its export runs, not the host handler.
                 "PRX link: sceFontGetCharGlyphImage (0x980f4895) -> guest 0x",
             ):

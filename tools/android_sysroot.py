@@ -50,8 +50,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import android_stubgen  # noqa: E402
 
 BIONIC_URL = "https://android.googlesource.com/platform/bionic"
-BIONIC_TAG = "android-16.0.0_r4"
-BIONIC_COMMIT = "f22516cbc67e81c13cf943ce02f01b8929a98726"
+BIONIC_TAG = "android-17.0.0_r2"
+BIONIC_COMMIT = "1e1721d77f0129d8c097bc7a745c65cece499ae1"
+
+# The pinned bionic drops API 21/22 availability annotations and CRT guards.
+BIONIC_MIN_API = 23
 
 ARCH = "arm64"
 TRIPLE_ARCH = "aarch64"
@@ -109,29 +112,6 @@ EXTRA_NOTICES = (
     ("license-list-data/text/GPL-2.0-only.txt", "NOTICES/linux-uapi/GPL-2.0-only.txt"),
     ("license-list-data/text/Linux-syscall-note.txt", "NOTICES/linux-uapi/Linux-syscall-note.txt"),
 )
-
-
-def title_only(name: str) -> bool:
-    """Whether the pinned input *name* is a header or licence text of the EXTRA_* tables: what
-    titles read, not what clang, lld and the runtimes are built against. The stub libraries
-    are not: the runtimes' configure links a check against liblog."""
-    return (name in {source for source, _ in EXTRA_HEADERS}
-            or any(name.startswith(f"{tree}/") for tree, _ in EXTRA_HEADER_TREES)
-            or name in {source for source, _ in EXTRA_NOTICES})
-
-
-def title_only_path(path: str) -> bool:
-    """Whether the sysroot path *path* (from its root, `/`-separated) is one a title-only
-    input writes."""
-    return (path in {dest for _, dest in EXTRA_HEADERS}
-            or any(path.startswith(f"{dest}/") for _, dest in EXTRA_HEADER_TREES)
-            or path in {dest for _, dest in EXTRA_NOTICES})
-
-
-def title_only_includes() -> tuple[str, ...]:
-    """The title-only headers as an #include names them: `jni.h`, `android/log.h`, `vulkan/`."""
-    return (*(dest.removeprefix("usr/include/") for _, dest in EXTRA_HEADERS),
-            *(f"{dest.removeprefix('usr/include/')}/" for _, dest in EXTRA_HEADER_TREES))
 
 
 @dataclass(frozen=True)
@@ -383,9 +363,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--extra", required=True, type=Path,
                         help=f"the inputs {INPUTS_FILE.name} pins, under their listed paths")
     parser.add_argument("--clang", required=True, type=Path, help="the clang that builds the objects")
-    parser.add_argument("--api", type=int, default=29)
+    parser.add_argument("--api", type=int, default=29,
+                        help=f"Android API level (at least {BIONIC_MIN_API}, default 29)")
     parser.add_argument("--out", required=True, type=Path, help="the sysroot tar to write")
     args = parser.parse_args(argv)
+    if args.api < BIONIC_MIN_API:
+        parser.error(
+            f"bionic {BIONIC_TAG} requires API {BIONIC_MIN_API} or newer because it removed the "
+            f"pre-{BIONIC_MIN_API} availability annotations and CRT guards"
+        )
     try:
         files = read_bionic(args.bionic)
         extra = read_extra(args.extra, load_pins())

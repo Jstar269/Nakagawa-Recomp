@@ -1,5 +1,5 @@
 {
-  "description": "Measured wall-clock seconds per tools/test_*.py module for tools/ci_test_shards.py, and per test class (MODULE.CLASS) for each module listed in split, which the planner schedules class by class. Taken from the `unittest -v` logs of the hosted python_tools shards of the seven newest pull-request CI runs, as of 2026-11-30 13:00 UTC, whose four shards all passed over the whole suite (runs 46417458281, 46408568450, 46394831660, 46388791762, 46387649616, 46369792520 and 46348225576, 2026-11-30 03:37 to 12:19 UTC, in the pull-request test tier and under coverage as the job runs them): every log line carries a timestamp, a test's seconds are the gap between its status line and the previous test's status line, and they are summed per module (per class for a split module). Each weight is the median over the seven runs, because one runner can be half again as slow as another. A module measured below 0.01 s is recorded as 0.01. Only the relative weights matter. Modules and classes missing here use default_seconds.",
+  "description": "Measured wall-clock seconds per tools/test_*.py module for tools/ci_test_shards.py, and per test class (MODULE.CLASS) for each module listed in split, which the planner schedules class by class. Taken from the `unittest -v` logs of the six hosted python_tools shards of three green landing-batch CI runs over the whole suite (runs 50946835550, 50837092295 and 50708886478, 2026-12-21 01:40 to 2026-12-22 03:08 UTC, in the pull-request test tier and under coverage as the job runs them): every log line carries a timestamp, a test's seconds are the gap between its status line and the previous test's status line, and they are summed per module (per class for a split module). Each weight is the median over the runs that ran the unit, because one runner can be half again as slow as another. A module measured below 0.01 s is recorded as 0.01. Only the relative weights matter. Modules and classes missing here use default_seconds. docs/CI.md, 'Python test sharding', says when and how to refresh this file.",
   "default_seconds": 0.5,
   "separate": [
     [
@@ -10,291 +10,892 @@
   "split": [
     "test_production_smoke"
   ],
+  "allowed_skips": [
+    {
+      "tests": [
+        "test_analysis_ir.AnalysisIrModuleGateTests"
+      ],
+      "reason": "the showcase PRXs need PSPDEV",
+      "runs_in": "native_tools: Run the analysis IR module gate on the showcase PRXs"
+    },
+    {
+      "tests": [
+        "test_gl_present"
+      ],
+      "reason": "no SDL3 development package",
+      "runs_in": "native_tools: Run the OpenGL presenter test on Mesa llvmpipe"
+    },
+    {
+      "tests": [
+        "test_hle_title_config_behavior"
+      ],
+      "reason": "no make with pkg-config sdl3 and vulkan",
+      "runs_in": "native_tools: Run title-configured HLE behaviour tests on Linux"
+    },
+    {
+      "tests": [
+        "test_homebrew_corpus.CorpusRuntimeSmokeTests.test_gu_cube_runtime_smoke"
+      ],
+      "reason": "opt in with NK_HOMEBREW_RUNTIME_REQUIRED=1",
+      "runs_in": "native_tools: Run the pinned gu-cube player smoke"
+    },
+    {
+      "tests": [
+        "test_profile_zero_e2e.ProfileZeroManifestTests.test_package_and_runtime_route_assert_all_profile_zero_cases"
+      ],
+      "reason": "public runtime link dependency is unavailable",
+      "runs_in": "native_tools: Build and run the profile-zero production route on Linux"
+    },
+    {
+      "tests": [
+        "test_native_host_backends.NativeHostBackendTests.test_audio_host_backend"
+      ],
+      "reason": "SDL3 headers not available",
+      "runs_in": "native_tools: Build and run the SDL3 audio output selftest"
+    },
+    {
+      "tests": [
+        "test_sched_invariants.NovbpaceSemanticsTests.test_pace_setup_binary_execution",
+        "test_sched_invariants.PauseRuntimeAssertionTests.test_time_refresh_aborts_inside_the_pause_loop"
+      ],
+      "reason": "run through `make sched-selftest`",
+      "runs_in": "native_tools: Run Linux scheduler selftest matrix"
+    },
+    {
+      "tests": [
+        "test_shader_embed.Fsr3FrameGenerationShaderSetTests.test_embeddings_recompile_with_the_pinned_dxc",
+        "test_shader_embed.Fsr3ShaderSetTests.test_embeddings_recompile_with_the_pinned_dxc"
+      ],
+      "reason": "no DXC",
+      "runs_in": "native_tools: Reproduce the FSR 3 shaders with the pinned DXC"
+    },
+    {
+      "tests": [
+        "test_shader_embed.ShaderEmbedTests.test_ui_shader_embeddings_recompile_with_pinned_tool"
+      ],
+      "reason": "glslc is unavailable",
+      "runs_in": "native_tools: Reproduce the GLSL shaders with the pinned glslc"
+    },
+    {
+      "tests": [
+        "test_contrib_check.TestStrictCompileIncludePath.test_every_unit_including_a_player_header_compiles",
+        "test_contrib_check.TestStrictCompileOnUnchangedMain.test_no_unchanged_source_fails_the_strict_compile"
+      ],
+      "reason": "is not installed",
+      "runs_in": "native_tools: Compile every C source as contrib-check does"
+    },
+    {
+      "tests": [
+        "test_contrib_check.TestStrictCompileOnUnchangedMain.test_no_unchanged_source_fails_the_strict_compile"
+      ],
+      "reason": "needs the generated header build/cosim/cosim_recomp_funcs.h",
+      "runs_in": "native_tools: Compile every C source as contrib-check does"
+    },
+    {
+      "tests": [
+        "test_showcase.LinuxLinkLineTests"
+      ],
+      "reason": "needs make and a system SDL3",
+      "runs_in": "native_tools: Run the Python tests that need SDL3 or a cross compiler"
+    },
+    {
+      "tests": [
+        "test_codegen_gate_b_encoding.TestGateBElfEncodingAudit"
+      ],
+      "reason": "mipsel-linux-gnu-gcc not available",
+      "runs_in": "native_tools: Run the Python tests that need SDL3 or a cross compiler",
+      "runner": "github-hosted"
+    },
+    {
+      "tests": [
+        "test_format_portability_check.TestFormatPortabilityCheck.test_float_math_flags_satisfy_the_core_fp_guard"
+      ],
+      "reason": "cannot build 32-bit x86",
+      "runs_in": "native_tools: Run the Python tests that need SDL3 or a cross compiler",
+      "runner": "github-hosted"
+    },
+    {
+      "tests": [
+        "test_homebrew_corpus.CorpusPinTests.test_installed_pspdev_carries_exactly_the_pinned_sources"
+      ],
+      "reason": "PSPDEV samples are not installed",
+      "runs_in": "native_tools: Run the Python tests that need SDL3 or a cross compiler"
+    },
+    {
+      "tests": [
+        "test_homebrew_corpus.CorpusPinTests.test_pinned_samples_build_to_guest_elfs"
+      ],
+      "reason": "corpus build was not requested",
+      "runs_in": "native_tools: Run the Python tests that need SDL3 or a cross compiler"
+    },
+    {
+      "tests": [
+        "test_showcase.ShowcaseRelocationTests"
+      ],
+      "reason": "needs a system SDL3",
+      "runs_in": "native_tools: Run the built showcase demos from another folder"
+    },
+    {
+      "tests": [
+        "test_miss_seeds.SymbolSeedTests.test_a_compiled_image_gives_the_same_extents_twice"
+      ],
+      "reason": "mipsel-linux-gnu-gcc, which builds a real symbol table, is not installed",
+      "runs_in": "native_tools: Run the Python tests that need SDL3 or a cross compiler",
+      "runner": "github-hosted"
+    },
+    {
+      "tests": [
+        "test_miss_seeds.PspsdkRoutineTests.test_the_routine_pairs"
+      ],
+      "reason": "the unicorn Python package is not installed",
+      "runs_in": "native_tools: Run the PSPSDK-built symbol and routine tests"
+    },
+    {
+      "tests": [
+        "test_miss_seeds.SymbolSeedTests.test_a_pspsdk_built_image"
+      ],
+      "reason": "this PSPSDK-built fixture needs PSPDEV",
+      "runs_in": "native_tools: Run the PSPSDK-built symbol and routine tests"
+    },
+    {
+      "tests": [
+        "test_codegen_pairs.RoutinePairTests.test_pspsdk_routines_match_an_independent_mips_core",
+        "test_codegen_pairs.RoutinePairTests.test_routines_match_an_independent_mips_core"
+      ],
+      "reason": "the unicorn Python package, the independent MIPS core, is not installed",
+      "why": "test_miss_seeds.PspsdkRoutineTests runs the whole class in native_tools' step \"Run the PSPSDK-built symbol and routine tests\", which installs Unicorn and fails on a skip."
+    },
+    {
+      "tests": [
+        "test_codegen_pairs.RoutinePairTests.test_pspsdk_routines_match_the_interpreter_and_their_definition"
+      ],
+      "reason": "this PSPSDK-built fixture needs PSPDEV",
+      "why": "test_miss_seeds.PspsdkRoutineTests runs the whole class in native_tools' step \"Run the PSPSDK-built symbol and routine tests\", which has PSPDEV and fails on a skip."
+    },
+    {
+      "tests": [
+        "test_platform_ladder.HostileEnvironmentTests.test_generator_ignores_ambient_runtime_output_controls",
+        "test_platform_ladder.HostileEnvironmentTests.test_zero_runs_with_empty_dataroot_and_wrong_cwd",
+        "test_platform_ladder.MutationKillTests.test_m3_generic_workload_does_not_require_dataroot",
+        "test_platform_ladder.MutationKillTests.test_m7_verify_refuses_a_build_whose_stubs_swap_two_nids",
+        "test_platform_ladder.MutationKillTests.test_m9_flipping_expected_result_kills_fpu_word_gate"
+      ],
+      "reason": "SDL3 dependency (headers or library) is missing",
+      "runs_in": "native_tools: Run the slow Python tests that need SDL3 (nightly)"
+    },
+    {
+      "tests": [
+        "test_production_smoke.TestProductionSmokePackage.test_a_data_folder_with_a_space_and_no_short_names_builds_twice",
+        "test_production_smoke.TestCodegenStageReuse.test_compiled_stage_packages_the_bytes_regeneration_packages"
+      ],
+      "reason": "SDL3 dependency is missing",
+      "runs_in": "native_tools: Run the slow Python tests that need SDL3 (nightly)"
+    },
+    {
+      "tests": [
+        "test_player_package_route.TestReadOnlyProgram.test_a_game_builds_from_a_program_that_never_changes"
+      ],
+      "reason": "a whole build needs SDL3 and Vulkan",
+      "runs_in": "native_tools: Run the slow Python tests that need SDL3 (nightly)"
+    },
+    {
+      "tests": [
+        "test_linux_portable.BuiltArchiveTests"
+      ],
+      "reason": "set NK_LINUX_PORTABLE_BUILD=1",
+      "runs_in": "native_tools: Run the slow Python tests that need SDL3 (nightly)"
+    },
+    {
+      "tests": [
+        "test_prep_fail_closed.CliFailClosedTests.test_cli_prepare_stages_an_archive_disc_through_the_player"
+      ],
+      "reason": "nakagawa_player is not built",
+      "runs_in": "native_tools: Run the slow Python tests that need SDL3 (nightly)"
+    },
+    {
+      "tests": [
+        "test_android_build"
+      ],
+      "reason": "a JDK (javac) is required",
+      "runs_in": "android_build: Run the Android tests that need a JDK or the NDK compiler",
+      "runner": "self-hosted"
+    },
+    {
+      "tests": [
+        "test_android_build.AndroidAppContractTests.test_disc_document",
+        "test_android_toolchain"
+      ],
+      "reason": "needs a JDK",
+      "runs_in": "android_build: Run the Android tests that need a JDK or the NDK compiler",
+      "runner": "self-hosted"
+    },
+    {
+      "tests": [
+        "test_android_build.AndroidAppContractTests.test_title_play_state"
+      ],
+      "reason": "a JDK is required",
+      "runs_in": "android_build: Run the Android tests that need a JDK or the NDK compiler",
+      "runner": "self-hosted"
+    },
+    {
+      "tests": [
+        "test_android_build.AndroidPageAlignmentCheckTests.test_zipalign_holds_a_stored_library_to_a_16_kb_boundary"
+      ],
+      "reason": "no zipalign",
+      "runs_in": "android_build: Run the Android tests that need a JDK or the NDK compiler",
+      "runner": "self-hosted"
+    },
+    {
+      "tests": [
+        "test_android_sysroot.BuildTests.test_crt_objects_and_stubs_are_built_for_the_api_level",
+        "test_android_sysroot.BuildTests.test_the_extra_stubs_are_built_unversioned"
+      ],
+      "reason": "set NK_ANDROID_LLVM_BIN",
+      "runs_in": "android_build: Run the Android tests that need a JDK or the NDK compiler"
+    },
+    {
+      "tests": [
+        "test_android_stubgen.LinkTests.test_the_stub_links_and_exports_the_versioned_symbols"
+      ],
+      "reason": "no clang and llvm-readelf",
+      "runs_in": "android_build: Run the Android tests that need a JDK or the NDK compiler",
+      "runner": "github-hosted"
+    },
+    {
+      "tests": [
+        "test_android_build.AndroidShowcaseBuildTests"
+      ],
+      "reason": "no Android showcase build to check",
+      "runs_in": "android_build: Check the showcase title libraries"
+    },
+    {
+      "tests": [
+        "test_android_build.AndroidApkLicenceTextTests"
+      ],
+      "reason": "NK_ANDROID_EXPORT_APK names no",
+      "runs_in": "android_build: Check the licence texts in the debug APK"
+    },
+    {
+      "tests": [
+        "test_android_build.AndroidPackageExportRouteTests"
+      ],
+      "reason": "NK_ANDROID_EXPORT_APK names no",
+      "runs_in": "android_build: Run the Build for Android export route"
+    },
+    {
+      "tests": [
+        "test_android_build.AndroidApkPageAlignmentTests"
+      ],
+      "reason": "NK_ANDROID_APK names no file",
+      "why": "It checks the release APK, which no hosted job builds; the release steps run it (docs/ANDROID_DEVELOPMENT.md, \"The release APK\")."
+    },
+    {
+      "tests": [
+        "test_android_build.AndroidJniLibsPageAlignmentTests"
+      ],
+      "reason": "NK_ANDROID_JNILIBS names no folder",
+      "why": "It checks a staged jniLibs folder, which no hosted job builds; the release steps run it (docs/ANDROID_DEVELOPMENT.md)."
+    },
+    {
+      "tests": [
+        "test_player_package_route.TestPlayerPackageRoute.test_homebrew_eboot_imports_and_builds_as_experimental",
+        "test_player_package_route.TestPlayerPackageRoute.test_homebrew_finds_its_own_files_in_its_memory_stick_folder",
+        "test_player_package_route.TestPlayerPackageRoute.test_homebrew_second_folder_stop_keeps_folders_out_of_the_report",
+        "test_player_package_route.TestPlayerPackageRoute.test_prepare_build_failure_stops_with_code_4",
+        "test_player_package_route.TestPlayerPackageRoute.test_prepare_on_an_uncatalogued_disc_stops_at_the_title_list",
+        "test_player_package_route.TestPlayerPackageRoute.test_prepare_refuses_another_disc_before_writing_anything",
+        "test_player_package_route.TestPlayerPackageRoute.test_prepare_refuses_another_disc_in_any_accepted_form_leaving_nothing",
+        "test_player_package_route.TestPlayerPackageRoute.test_sealed_disc_goes_from_cso_to_play_through_the_player",
+        "test_player_package_route.TestPlayerPackageRoute.test_sealed_disc_goes_from_psn_to_play_through_the_player"
+      ],
+      "reason": "requires mingw32-make",
+      "runs_in": "windows_runtime: Run the homebrew import routes on the fixtures built from source"
+    },
+    {
+      "tests": [
+        "test_player_package_route.TestPlayerPackageRoute.test_prepare_without_build_tools_stops_with_code_3"
+      ],
+      "reason": "the build tools download (and its consent card) is Windows-only",
+      "runs_in": "windows_runtime: Run the homebrew import routes on the fixtures built from source"
+    },
+    {
+      "tests": [
+        "test_player_package_route.TestPlayerPackageRoute.test_release_zip_builds_a_title_with_only_its_own_prereqs"
+      ],
+      "reason": "names no staged release prereqs/ folder",
+      "runs_in": "windows_runtime: Build a title with only the release ZIP's prerequisites"
+    },
+    {
+      "tests": [
+        "test_player_package_determinism.TestPlayerPackageDeterminism",
+        "test_player_package_route.TestPlayerPackageRoute.test_builds_share_compiled_objects_through_the_data_folder",
+        "test_player_package_route.TestPlayerPackageRoute.test_missing_prerequisites_fail_closed_with_documented_codes",
+        "test_player_package_route.TestPlayerPackageRoute.test_rebuild_with_play_discoveries",
+        "test_player_package_route.TestPlayerPackageRoute.test_release_package_layout_finds_public_cli",
+        "test_player_package_route.TestPlayerPackageRoute.test_sealed_disc_goes_from_iso_to_play_through_the_player",
+        "test_player_package_route.TestPlayerPackageRoute.test_source_owned_showcase_without_data_root_stages_without_data",
+        "test_player_package_route.TestPlayerPackageRoute.test_stage_only_on_an_uncatalogued_disc_says_what_it_left_behind",
+        "test_player_package_route.TestPlayerPackageRoute.test_synthetic_package_reliability_ten_builds_rebuild_and_reuse",
+        "test_player_package_route.TestPlayerPackageRoute.test_the_players_build_session_stops_a_damaged_capture_at_preflight",
+        "test_player_package_route.TestPlayerPackageRoute.test_uncatalogued_player_route_builds_with_generic_profile",
+        "test_production_smoke.TestProductionSmokePackage.test_a_title_scale_import_list_still_gets_a_package",
+        "test_production_smoke.TestProductionSmokePackage.test_library_cli_extracts_plaintext_elf_before_named_build_boundary",
+        "test_production_smoke.TestProductionSmokePackage.test_package_action_runs_production_smoke_and_emits_deterministic_contract",
+        "test_production_smoke.TestProductionSmokePackage.test_package_builds_from_inputs_under_a_path_with_spaces",
+        "test_production_smoke.TestProductionSmokePackage.test_package_builds_to_spaced_destination_via_nk_build_root",
+        "test_production_smoke.TestProductionSmokePackage.test_package_builds_to_spaced_destination_via_short_path_provider"
+      ],
+      "reason": "requires mingw32-make",
+      "runs_in": "windows_runtime: Run the Windows tests that build a package"
+    },
+    {
+      "tests": [
+        "test_player_package_route.TestRouteToolchainProbe.test_a_compiler_moved_aside_behind_the_same_path_is_noticed"
+      ],
+      "reason": "the real SDL3 provider probe needs mingw32-make",
+      "runs_in": "windows_runtime: Run the Windows tests that build a package"
+    },
+    {
+      "tests": [
+        "test_player_package_route.TestPlayerPackageRoute.test_build_validates_and_launches_through_the_player"
+      ],
+      "reason": "the Linux player route needs a Vulkan display",
+      "runs_in": "native_tools: Run the Linux player package route"
+    },
+    {
+      "tests": [
+        "test_player_package_route.TestPlayerPackageRoute"
+      ],
+      "reason": "NOT_RUN: the launcher needs",
+      "runs_in": "native_tools: Run the Linux player package route"
+    },
+    {
+      "tests": [
+        "test_release_notes_download_checks.DownloadChecksTest.test_attestation_check_windows_powershell",
+        "test_release_notes_download_checks.DownloadChecksTest.test_listed_files_check_windows_powershell",
+        "test_release_notes_download_checks.DownloadChecksTest.test_zip_check_windows_powershell"
+      ],
+      "reason": "powershell is not on PATH",
+      "runs_in": "windows_runtime: Run the Windows tests that build a package"
+    },
+    {
+      "tests": [
+        "test_native_driver_hardening.TestNativeDriverHardening.test_native_driver_malformed_inputs"
+      ],
+      "reason": "the stack-top placement uses a Win32 fiber",
+      "runs_in": "windows_runtime: Run the Windows tests that build a package"
+    },
+    {
+      "tests": [
+        "test_prep_fail_closed.InterruptedPreparationTests.test_link_retargeted_by_the_completion_callback_still_reports_the_real_install",
+        "test_prep_fail_closed.InterruptedPreparationTests.test_linked_games_root_installs_and_recovers_in_the_folder_it_names",
+        "test_prep_fail_closed.InterruptedPreparationTests.test_linked_games_root_is_resolved_once_for_the_whole_transaction",
+        "test_prep_fail_closed.InterruptedPreparationTests.test_linked_games_root_spelling_is_returned_unchanged_while_it_reaches_the_install",
+        "test_prep_fail_closed.InterruptedPreparationTests.test_retargeted_root_with_a_same_named_folder_still_reports_the_real_install"
+      ],
+      "reason": "junctions exist only on Windows",
+      "runs_in": "windows_runtime: Run the Windows tests that build a package"
+    },
+    {
+      "tests": [
+        "test_flash0_font.Flash0FontDeviceTests"
+      ],
+      "reason": "SDL3 headers are not installed",
+      "runs_in": "windows_runtime: Build and run flash0 font device selftest"
+    },
+    {
+      "tests": [
+        "test_flash0_font.Flash0FontDirRefusalNativeTests"
+      ],
+      "reason": "links on POSIX only",
+      "why": "The python_tools shards run it on Linux.",
+      "job": "windows_runtime"
+    },
+    {
+      "tests": [
+        "test_installer.RealCompilerTests",
+        "test_installer.RealProbeTests"
+      ],
+      "reason": "the pinned Inno Setup is not installed",
+      "runs_in": "windows_installer: Run the installer tests with the pinned compiler"
+    },
+    {
+      "tests": [
+        "test_site_mobile.SiteBrowserTests"
+      ],
+      "reason": "Playwright for Python is not installed",
+      "runs_in": "pages.yml/build: Test the site at phone and desktop widths"
+    },
+    {
+      "tests": [
+        "test_codegen_llvm",
+        "test_llvm_ir"
+      ],
+      "reason": "LLVM opt is not installed",
+      "why": "The LLVM backend is opt-in. The nk-wsl pool's image has it, so the landing batches run these there.",
+      "runner": "github-hosted"
+    },
+    {
+      "tests": [
+        "test_codegen_llvm.PackageCacheTests.test_llvm_key_names_the_lowering_sources_and_toolchain"
+      ],
+      "reason": "Clang or llvm-link is not installed",
+      "why": "The LLVM backend is opt-in. The nk-wsl pool's image has it, so the landing batches run these there.",
+      "runner": "github-hosted"
+    },
+    {
+      "tests": [
+        "test_ci_paths.CodeqlWorkflowCategoryTests.test_sarif_category_uniqueness_enforcement",
+        "test_public_ci_wiring.MergeQueueCodeqlWiringTests.test_the_retry_takes_only_5xx_and_fails_loudly_after_the_last_try"
+      ],
+      "reason": "node is not installed",
+      "why": "The nk-wsl pool has no Node.js. The hosted runners do: a pull request that changes a workflow runs them in quick_python, and the nightly in python_tools.",
+      "runner": "self-hosted"
+    },
+    {
+      "tests": [
+        "test_profile_zero_e2e.ProfileZeroManifestTests.test_committed_fixture_matches_its_digests_and_manifest_entries",
+        "test_vfpu_coverage_census"
+      ],
+      "reason": "profile-zero fixture bytes are absent",
+      "why": "quick_python does not build the fixture; python_tools downloads it and runs them.",
+      "job": "quick_python"
+    },
+    {
+      "tests": [
+        "test_analyze_tailcall.TestTailcallPromotionOnEboot",
+        "test_codegen_no_shadow_stubs.TestNoShadowStubs",
+        "test_decompme_export.TestExportAgainstRealEboot"
+      ],
+      "reason": "PRIVATE_INPUT: set NK_PRIVATE_TITLE_TESTS=1",
+      "why": "They read a retail game's decrypted executable, which never reaches a hosted runner."
+    },
+    {
+      "tests": [
+        "test_provenance_ledger.ProvenanceLedgerTest"
+      ],
+      "reason": "PRIVATE_INPUT: detailed implementation ledger not present",
+      "why": "The detailed ledger is in the private authority repository."
+    },
+    {
+      "tests": [
+        "test_admit_paths.RecompJsonRegressionTest.test_records_and_controls_are_byte_identical"
+      ],
+      "reason": "set NK_PRIVATE_AUTHORITY",
+      "why": "It needs a checkout of the private authority repository."
+    },
+    {
+      "tests": [
+        "test_incident_regression_private.TestExactIncidentRejected"
+      ],
+      "reason": "NAKAGAWA_INCIDENT_TREE_TAR not set",
+      "why": "It replays a private tree the maintainer keeps."
+    },
+    {
+      "tests": [
+        "test_publish_audit.TestPrivateRootDetection.test_workspace_topology_conformance"
+      ],
+      "reason": "Parent directory is not Nakagawa workspace",
+      "why": "It checks the maintainer's own workspace layout."
+    },
+    {
+      "tests": [
+        "test_admit_paths.HookCheckTest.test_the_file_name_types_a_file_before_its_content_as_identify_does"
+      ],
+      "reason": "identify is not installed",
+      "why": "It compares with pre-commit's own identify, which only the hygiene job installs, and that job runs no Python tests. A developer with pre-commit runs it."
+    },
+    {
+      "tests": [
+        "test_public_ci_wiring.VfpuFuzzShardTests.test_binary_refuses_malformed_or_empty_shards_before_any_case",
+        "test_public_ci_wiring.VfpuFuzzShardTests.test_binary_shards_cover_every_case_exactly_once"
+      ],
+      "reason": "NK_VFPU_FUZZ_BIN does not name",
+      "why": "The shard selector is for local runs; the hosted fuzzer runs every case at once."
+    },
+    {
+      "tests": [
+        "test_dmac_semantics.TestDmacMutationCampaign.test_every_mutant_is_killed_for_its_stated_reason"
+      ],
+      "reason": "run through `make dmac-mutants`",
+      "why": "One selftest build per mutant: left to local runs (docs/CI.md, \"What hosted CI does not run\")."
+    },
+    {
+      "tests": [
+        "test_enhancement_package.TestEnhancementPackageSchema.test_schema_aid_agrees_on_the_experimental_lane",
+        "test_enhancement_package.TestFormatVersion2.test_schema_aid_accepts_what_the_validator_accepts"
+      ],
+      "reason": "the jsonschema package is not installed",
+      "why": "jsonschema is optional and not in the pinned tool closure. The project's own validator, which decides, is tested on every run."
+    },
+    {
+      "tests": [
+        "test_recomplauncher_manifest.RecompLauncherManifestShapeTests.test_full_schema_when_a_downloaded_copy_is_given"
+      ],
+      "reason": "set NK_RECOMPLAUNCHER_SCHEMA",
+      "why": "The schema is on a third-party site, and tests use no network."
+    },
+    {
+      "tests": [
+        "test_intr_waits_matrix.TestMatrixTranscription"
+      ],
+      "reason": "pspautotests tests/intr/waits.expected not found",
+      "why": "The oracle file is in a third-party checkout that is not in the repository."
+    },
+    {
+      "tests": [
+        "test_psp_oracle.HleIssuesProbeTests.test_built_import_tables_match_the_pins_when_a_local_build_exists",
+        "test_psp_oracle.HleMeasureProbeTests.test_built_probe_import_tables_pass_the_gate_when_a_local_build_exists"
+      ],
+      "reason": "no local hle_",
+      "why": "They check a PSP probe that was just built for a measurement, before it goes to a PSP."
+    },
+    {
+      "tests": [
+        "test_sbom.TestToolchainPolicyVerification.test_live_toolchain_recorder_and_verification"
+      ],
+      "reason": "MSYS2 toolchain directory not present",
+      "why": "It reads the MSYS2 installation of a developer's or release PC at its default folder."
+    },
+    {
+      "tests": [
+        "test_third_party_notices.TestThirdPartyComponentInventory.test_recorded_pacman_package_owns_the_dll_and_its_license_text"
+      ],
+      "reason": "no MSYS2 toolchain on this host",
+      "why": "It reads the MSYS2 installation of a developer's or release PC, whose package versions the records name."
+    },
+    {
+      "tests": [
+        "test_title_qualification.PublicSmokeTests"
+      ],
+      "reason": "the public smoke needs the display fixture and native player",
+      "why": "The Linux run ends DISPLAY_PROGRESS_UNVERIFIED, and no Windows part builds both the fixture and the player. `make display-smoke player` prepares a local run."
+    },
+    {
+      "tests": [
+        "test_player_package_route.TestPlayerPackageRoute.test_player_cheats_file_choice_reaches_windowed_guest"
+      ],
+      "reason": "the windowed display-smoke-player-cheats gate runs this case",
+      "why": "`make display-smoke-player-cheats` runs it in a shown window on a Vulkan device, and no hosted job runs that gate; it is a local one (mk/smoke_gates.mk)."
+    },
+    {
+      "tests": [
+        "test_library_survey.SurveyRuntimeTests"
+      ],
+      "reason": "set NK_LIBRARY_SURVEY_REQUIRED=1",
+      "why": "It builds a homebrew program with PSPDEV and surveys the runtime, about two minutes, for the developer who runs tools/library_survey.py; no hosted step sets the variable yet."
+    },
+    {
+      "tests": [
+        "test_build_system_parity.BuildSystemParityTests.test_a_multiply_and_an_add_round_twice_on_arm64"
+      ],
+      "reason": "this host is not arm64 and has no aarch64-linux-gnu-gcc with qemu-aarch64",
+      "why": "No x86-64 runner installs the arm64 cross compiler and qemu, and linux_arm64 runs make targets only. An arm64 developer machine runs it."
+    }
+  ],
   "weights": {
-    "test_admit_paths": 14.97,
-    "test_analysis_ir": 8.77,
-    "test_analyze_import_stub_entries": 6.32,
-    "test_analyze_non_code": 98.93,
-    "test_analyze_tailcall": 3.79,
-    "test_analyze_toml_emit": 0.01,
-    "test_analyzer_span_scope": 9.55,
-    "test_android_build": 10.88,
+    "test_admit_paths": 15.32,
+    "test_analysis_ir": 5.06,
+    "test_analyze_import_stub_entries": 1.4,
+    "test_analyze_non_code": 71.36,
+    "test_analyze_tailcall": 0.01,
+    "test_analyze_toml_emit": 0.03,
+    "test_analyzer_span_scope": 9.05,
+    "test_android_build": 25.33,
     "test_android_stubgen": 0.01,
-    "test_android_sysroot": 0.31,
-    "test_android_toolchain": 4.13,
+    "test_android_sysroot": 0.34,
+    "test_android_toolchain": 5.34,
     "test_anime4k_port": 0.01,
-    "test_app_icon": 3.59,
-    "test_asset_index_c": 9.68,
-    "test_audit_public_issue_links": 0.05,
-    "test_binding_carry": 3.36,
-    "test_boot_gate": 0.01,
-    "test_build_graph_snapshot": 0.01,
-    "test_build_system_parity": 7.65,
-    "test_build_truth": 88.38,
-    "test_callback_correctness": 0.82,
-    "test_ci_paths": 22.97,
+    "test_app_icon": 4.64,
+    "test_app_identity": 37.01,
+    "test_asset_index_c": 7.17,
+    "test_audit_public_issue_links": 0.2,
+    "test_binding_carry": 4.49,
+    "test_boot_gate": 0.03,
+    "test_build_system_parity": 46.79,
+    "test_build_truth": 151.07,
+    "test_callback_correctness": 0.77,
+    "test_ci_paths": 28.94,
     "test_ci_required": 0.22,
-    "test_ci_test_shards": 57.65,
-    "test_ci_trust_verdict": 2.64,
-    "test_codegen_code_capture": 0.24,
-    "test_codegen_continuations": 0.07,
-    "test_codegen_entry_semantics": 4.31,
-    "test_codegen_fp_convert": 3.51,
-    "test_codegen_gate_b_encoding": 0.43,
-    "test_codegen_hst_stubs": 90.32,
-    "test_codegen_llvm": 2.23,
-    "test_codegen_madd_msub": 2.91,
-    "test_codegen_nan_trap": 14.69,
+    "test_ci_test_shards": 99.46,
+    "test_ci_trust_verdict": 4.15,
+    "test_codegen_code_capture": 0.26,
+    "test_codegen_continuations": 10.52,
+    "test_codegen_control_effects": 8.18,
+    "test_codegen_entry_semantics": 8.17,
+    "test_codegen_fp_convert": 3.46,
+    "test_codegen_gate_b_encoding": 0.6,
+    "test_codegen_hst_stubs": 102.6,
+    "test_codegen_llvm": 1.56,
+    "test_codegen_madd_msub": 3.87,
+    "test_codegen_nan_trap": 16.46,
     "test_codegen_no_shadow_stubs": 0.01,
-    "test_codegen_profile_isolation": 219.51,
+    "test_codegen_profile_isolation": 251.32,
     "test_codegen_register_promotion": 0.01,
-    "test_codegen_retail_allocator": 0.61,
-    "test_codegen_runtime_modules": 13.25,
+    "test_codegen_retail_allocator": 0.7,
+    "test_codegen_runtime_modules": 10.24,
     "test_codegen_static_verify": 0.01,
-    "test_codegen_transfer_target_timing": 0.01,
+    "test_codegen_transfer_target_timing": 0.43,
     "test_codegen_vfpu_fallback": 0.23,
-    "test_compat_manifest": 46.97,
-    "test_compat_table": 0.05,
+    "test_compat_manifest": 61.14,
+    "test_compat_table": 0.59,
     "test_compdb_relocate": 0.01,
-    "test_compiler_compare": 0.62,
-    "test_contrib_check": 42.31,
-    "test_contrib_refresh": 1.33,
-    "test_cosim_fixture": 0.18,
-    "test_cosim_mutation_gate_outcome": 2.77,
-    "test_cpu_lle": 11.84,
+    "test_compiler_compare": 0.72,
+    "test_contrib_check": 131.67,
+    "test_contrib_refresh": 1.63,
+    "test_cosim_fixture": 0.27,
+    "test_cosim_mutation_gate_outcome": 2.81,
+    "test_cpu_lle": 11.87,
     "test_dco_policy": 0.01,
-    "test_debug": 0.43,
-    "test_decompme_export": 0.4,
-    "test_direct_j_omission_mutation": 0.59,
-    "test_disc_expand": 8.49,
-    "test_disc_verify": 9.13,
-    "test_discovery_contract": 2.24,
-    "test_dispatch_c": 0.64,
-    "test_dispatch_call_boundary": 317.95,
-    "test_dispatch_fatal_policy": 1.72,
-    "test_dmac_semantics": 0.34,
-    "test_domain_mode": 5.07,
-    "test_elf_bounds": 1.69,
-    "test_enhancement_package": 8.48,
-    "test_entry_frame_balance": 0.02,
-    "test_env_registry": 1.27,
-    "test_evf_c": 0.13,
+    "test_debug": 1.67,
+    "test_decompme_export": 0.5,
+    "test_direct_j_omission_mutation": 0.9,
+    "test_disc_expand": 9.46,
+    "test_disc_verify": 14.4,
+    "test_discovery_contract": 3.16,
+    "test_dispatch_c": 1.03,
+    "test_dispatch_call_boundary": 197.72,
+    "test_dispatch_fatal_policy": 2.0,
+    "test_dmac_semantics": 0.38,
+    "test_domain_mode": 6.36,
+    "test_elf_bounds": 1.88,
+    "test_enhancement_package": 11.54,
+    "test_enhancement_package_build": 0.03,
+    "test_entry_frame_balance": 0.06,
+    "test_env_registry": 1.2,
+    "test_evf_c": 0.15,
     "test_evidence_model": 0.01,
     "test_extract_xb_gim": 0.01,
-    "test_extract_xb_probe_fallback": 0.12,
-    "test_extract_xb_security": 1.58,
-    "test_failure_codes": 2.82,
-    "test_flash0_font": 3.84,
-    "test_flight_build_identity": 6.88,
-    "test_flight_diff": 1.09,
-    "test_font_provisioning": 2.37,
-    "test_fork_init": 1.87,
-    "test_form_sweep": 4.19,
-    "test_format_portability_check": 0.65,
-    "test_fp_scalar_mutations": 2.6,
-    "test_frame_capture_check": 0.01,
-    "test_fsr3_port": 2.14,
-    "test_funcdiff_cmp": 1.42,
-    "test_gate_exit_resolution": 1.17,
-    "test_ge_capture": 0.77,
+    "test_extract_xb_probe_fallback": 0.05,
+    "test_extract_xb_security": 1.87,
+    "test_failure_codes": 3.9,
+    "test_flash0_font": 5.98,
+    "test_flight_build_identity": 17.45,
+    "test_flight_diff": 1.07,
+    "test_font_provisioning": 2.52,
+    "test_fork_init": 2.45,
+    "test_form_sweep": 6.23,
+    "test_format_portability_check": 1.44,
+    "test_fp_scalar_mutations": 4.23,
+    "test_frame_capture_check": 0.02,
+    "test_fsr3_port": 4.7,
+    "test_funcdiff_cmp": 1.57,
+    "test_gate_exit_resolution": 1.21,
+    "test_ge_capture": 1.15,
     "test_ge_draw_identity": 0.01,
-    "test_ge_flight_overhead": 0.02,
-    "test_ge_nonfinite_vertex": 2.6,
-    "test_ge_stat_windows": 2.53,
-    "test_ge_transition_trace": 2.7,
+    "test_ge_flight_overhead": 0.04,
+    "test_ge_nonfinite_vertex": 2.78,
+    "test_ge_renderer_table": 2.98,
+    "test_ge_stat_windows": 3.02,
+    "test_ge_transition_trace": 3.16,
     "test_gen_credits_table": 0.01,
     "test_gen_nidnames": 0.01,
-    "test_gen_ui_assets": 0.08,
-    "test_generate_benchmarks": 0.09,
-    "test_generic_title_planning_proof": 25.6,
-    "test_guest_printf": 1.25,
-    "test_guest_span_routing": 0.24,
-    "test_guestmem_c": 0.23,
-    "test_hardware_runner_protocol": 12.81,
-    "test_history_audit": 1.0,
-    "test_hle_focus_check": 1.4,
-    "test_hle_manifest": 488.67,
-    "test_hle_move_proof": 5.63,
-    "test_hle_sources": 11.75,
+    "test_gen_ui_assets": 0.07,
+    "test_generate_benchmarks": 0.1,
+    "test_generic_title_planning_proof": 30.94,
+    "test_git_history": 2.43,
+    "test_gl_present": 0.18,
+    "test_guest_printf": 1.39,
+    "test_guest_span_routing": 0.6,
+    "test_guestmem_c": 4.39,
+    "test_hardware_runner_protocol": 13.68,
+    "test_history_audit": 1.7,
+    "test_hle_focus_check": 2.51,
+    "test_hle_manifest": 32.04,
+    "test_hle_move_proof": 1.61,
+    "test_hle_permission_probes": 0.04,
+    "test_hle_sources": 13.21,
     "test_hle_title_config_behavior": 0.04,
-    "test_hle_title_isolation": 2.6,
-    "test_hle_umd_wakeup": 2.42,
-    "test_homebrew_corpus": 2.34,
-    "test_hst_doctor": 0.27,
-    "test_hst_doctor_hardening": 6.86,
-    "test_hst_manager_manifest": 63.52,
+    "test_hle_title_isolation": 3.11,
+    "test_hle_umd_wakeup": 3.84,
+    "test_homebrew_corpus": 2.37,
+    "test_hst_doctor": 0.42,
+    "test_hst_doctor_hardening": 2.66,
+    "test_hst_manager_manifest": 75.0,
     "test_hst_title_manifest": 0.08,
-    "test_import_audit": 49.22,
-    "test_import_name_safety": 0.53,
-    "test_import_stub_census": 0.37,
-    "test_imports": 0.03,
+    "test_import_audit": 3.52,
+    "test_import_name_safety": 0.59,
+    "test_import_stub_census": 0.35,
+    "test_imports": 0.04,
     "test_incident_regression_private": 0.07,
-    "test_insn_trace": 8.08,
-    "test_installer": 0.06,
-    "test_intr_waits_matrix": 5.93,
-    "test_iso_parity": 9.35,
-    "test_isolated_run": 0.11,
-    "test_key_scrub_tools": 0.58,
-    "test_library_build": 6.7,
+    "test_insn_trace": 10.23,
+    "test_installer": 0.12,
+    "test_intr_waits_matrix": 6.77,
+    "test_iso_parity": 19.66,
+    "test_isolated_run": 0.35,
+    "test_key_scrub_tools": 0.8,
+    "test_library_build": 8.68,
     "test_library_regress": 0.03,
-    "test_library_sweep": 1.66,
-    "test_lint_docs": 6.25,
+    "test_library_sweep": 2.43,
+    "test_lint_docs": 8.59,
+    "test_linux_portable": 0.38,
+    "test_lite_3ds": 0.49,
+    "test_lite_offline": 4.22,
+    "test_lite_pause_pacing": 0.61,
+    "test_lite_profile": 5.27,
     "test_llvm_ir": 0.01,
-    "test_lowering_plan": 0.87,
-    "test_manager_safety": 2.76,
+    "test_lowering_plan": 1.11,
+    "test_manager_safety": 5.74,
     "test_manager_symbol_docs": 0.01,
-    "test_matrix_disposition": 1.1,
+    "test_matrix_disposition": 2.08,
     "test_matrix_report": 0.01,
-    "test_mem_debug": 0.22,
-    "test_merge_append": 1.4,
+    "test_mem_debug": 0.19,
+    "test_merge_append": 2.05,
     "test_microtest_gate": 0.01,
-    "test_miss_seeds": 17.69,
-    "test_modified_file_notice_audit": 0.25,
-    "test_mp3_tone_fixture": 0.41,
+    "test_miss_seeds": 19.45,
+    "test_modified_file_notice_audit": 0.28,
+    "test_mp3_tone_fixture": 0.53,
     "test_mpeg_h264_bounds": 0.01,
-    "test_native_core_build": 2.62,
-    "test_native_driver_hardening": 3.54,
-    "test_native_gate_stub_link": 5.22,
-    "test_native_host_backends": 39.49,
-    "test_nid_name_proof": 0.01,
-    "test_nidseq": 0.58,
-    "test_nk_clean": 0.8,
-    "test_nk_cli_progress": 15.88,
-    "test_nk_core": 6.69,
+    "test_native_core_build": 13.46,
+    "test_native_driver_hardening": 10.0,
+    "test_native_gate_stub_link": 6.49,
+    "test_native_host_backends": 54.32,
+    "test_nid_name_proof": 0.03,
+    "test_nidseq": 0.73,
+    "test_nk_clean": 8.47,
+    "test_nk_cli_progress": 129.39,
+    "test_nk_core": 7.66,
     "test_nk_powershell": 0.01,
-    "test_nkstate": 0.02,
-    "test_oracle_matrix": 9.62,
-    "test_package_cache": 1.36,
-    "test_package_notices": 0.31,
-    "test_package_repro_check": 0.02,
+    "test_nkstate": 0.17,
+    "test_oracle_matrix": 10.49,
+    "test_package_cache": 2.64,
+    "test_package_notices": 1.36,
+    "test_package_repro_check": 0.06,
     "test_padscript_from_log": 0.01,
-    "test_parse_fuzz": 6.98,
-    "test_perf_attribution": 0.68,
-    "test_perf_summary_diff": 0.79,
-    "test_pgf_validate_parity": 0.4,
-    "test_pgf_writer": 0.37,
-    "test_picture_gate": 2.25,
-    "test_platform_ladder": 12.31,
-    "test_platform_seam": 0.04,
-    "test_player_package_determinism": 0.01,
-    "test_player_package_route": 2.21,
-    "test_pngcmp": 0.26,
-    "test_policy_sync": 0.01,
-    "test_portability_inventory": 53.61,
-    "test_ppmdiff_coverage": 0.71,
+    "test_parse_fuzz": 14.04,
+    "test_perf_attribution": 2.86,
+    "test_perf_summary_diff": 0.92,
+    "test_pgf_validate_parity": 0.67,
+    "test_pgf_writer": 0.43,
+    "test_picture_gate": 2.94,
+    "test_platform_ladder": 1.21,
+    "test_platform_seam": 0.38,
+    "test_player_package_determinism": 0.05,
+    "test_player_package_route": 4.68,
+    "test_pngcmp": 0.28,
+    "test_policy_sync": 0.1,
+    "test_ppmdiff_coverage": 0.44,
     "test_ppsspp_ref": 0.09,
-    "test_prep_fail_closed": 8.36,
-    "test_prereq_fetcher": 38.67,
-    "test_production_smoke.DisplaySmokeFirstFrameSidecarTests": 2.18,
-    "test_production_smoke.DisplaySmokeRecordingTests": 0.51,
-    "test_production_smoke.DisplaySmokeVramdumpCaptureTests": 0.01,
-    "test_production_smoke.TestBringupCaptureRounds": 112.89,
-    "test_production_smoke.TestBringupReportOpcodeNames": 0.48,
-    "test_production_smoke.TestCodegenStageReuse": 95.11,
-    "test_production_smoke.TestFlightSmokeProjection": 0.16,
-    "test_production_smoke.TestPresenterContract": 0.02,
-    "test_production_smoke.TestProductStatusCopy": 0.02,
-    "test_production_smoke.TestProductionSmoke": 0.46,
-    "test_production_smoke.TestProductionSmokePackage": 25.38,
-    "test_production_smoke.TestSanitizedBringup": 824.16,
-    "test_production_smoke.TestStagedRunFailClosed": 0.04,
-    "test_profile_zero_e2e": 0.03,
-    "test_progress_evidence": 0.03,
-    "test_progress_tracker": 2.21,
-    "test_provenance_attest_verify": 24.0,
-    "test_provenance_attestation_gate": 2.79,
-    "test_provenance_control_merge": 0.44,
-    "test_provenance_ledger": 21.35,
-    "test_provenance_mode": 89.14,
-    "test_provenance_record_gap": 1.07,
+    "test_prep_fail_closed": 6.36,
+    "test_prereq_fetcher": 47.11,
+    "test_production_smoke.DisplaySmokeFirstFrameSidecarTests": 0.66,
+    "test_production_smoke.DisplaySmokeRecordingTests": 0.55,
+    "test_production_smoke.DisplaySmokeVramdumpCaptureTests": 0.73,
+    "test_production_smoke.TestBringupCaptureRounds": 2.69,
+    "test_production_smoke.TestBringupReportOpcodeNames": 0.62,
+    "test_production_smoke.TestCodegenStageReuse": 9.32,
+    "test_production_smoke.TestExecutableName": 0.01,
+    "test_production_smoke.TestFlightSmokeProjection": 0.2,
+    "test_production_smoke.TestPresenterContract": 0.09,
+    "test_production_smoke.TestProductStatusCopy": 0.03,
+    "test_production_smoke.TestProductionSmoke": 0.49,
+    "test_production_smoke.TestProductionSmokePackage": 8.08,
+    "test_production_smoke.TestSanitizedBringup": 41.88,
+    "test_production_smoke.TestSharedObjectCache": 0.02,
+    "test_production_smoke.TestStagedRunFailClosed": 0.05,
+    "test_profile_zero_e2e": 0.04,
+    "test_progress_evidence": 0.04,
+    "test_progress_tracker": 2.82,
+    "test_provenance_attest_verify": 30.72,
+    "test_provenance_attestation_gate": 3.18,
+    "test_provenance_control_merge": 0.93,
+    "test_provenance_ledger": 34.03,
+    "test_provenance_mode": 113.06,
+    "test_provenance_record_gap": 1.19,
     "test_provenance_wildcard_regression": 0.01,
-    "test_prx_loader_cleanroom": 1.34,
-    "test_prx_reloc_model": 0.18,
+    "test_prx_loader_cleanroom": 1.51,
+    "test_prx_reloc_model": 0.14,
     "test_prxload_psp_header": 0.01,
     "test_prxload_relocations": 0.01,
-    "test_psp_decrypt": 16.02,
-    "test_psp_issue_matrix": 0.14,
-    "test_psp_leaf_parsers": 0.1,
-    "test_psp_oracle": 35.23,
-    "test_psp_parsers": 0.06,
-    "test_psp_readiness": 0.03,
-    "test_psp_threading_oracle": 0.24,
-    "test_pspdev_lock": 0.07,
-    "test_pspdev_probe": 0.23,
-    "test_pspsdk_sync": 0.07,
-    "test_public_candidate": 0.05,
-    "test_public_ci_wiring": 7.59,
-    "test_public_export": 146.35,
-    "test_public_title_isolation": 109.58,
-    "test_publication_policy_gate": 45.14,
-    "test_publish_audit": 68.46,
-    "test_purity_gate": 3.57,
-    "test_readme_images": 2.27,
-    "test_recomp_helper_inventory": 7.0,
-    "test_recomplauncher_manifest": 0.01,
-    "test_ref_run_elf_hardening": 4.0,
-    "test_regen_all": 54.0,
-    "test_release_manifest": 0.78,
-    "test_relocated_clone": 14.95,
-    "test_report_bundle": 1.59,
-    "test_savedata_security": 33.86,
-    "test_savedata_spans": 6.63,
-    "test_sbom": 0.15,
-    "test_sbom_binding": 0.34,
+    "test_psp_decrypt": 29.38,
+    "test_psp_issue_matrix": 0.15,
+    "test_psp_leaf_parsers": 0.12,
+    "test_psp_oracle": 61.49,
+    "test_psp_parsers": 0.07,
+    "test_psp_readiness": 0.01,
+    "test_psp_threading_oracle": 0.26,
+    "test_pspdev_lock": 0.03,
+    "test_pspdev_probe": 0.27,
+    "test_pspsdk_sync": 0.04,
+    "test_public_candidate": 0.06,
+    "test_public_ci_wiring": 14.9,
+    "test_public_export": 208.66,
+    "test_public_title_isolation": 195.61,
+    "test_publication_policy_gate": 45.16,
+    "test_publish_audit": 87.06,
+    "test_purity_gate": 4.99,
+    "test_readme_images": 2.87,
+    "test_recomp_helper_inventory": 6.79,
+    "test_recomplauncher_manifest": 0.02,
+    "test_ref_run_elf_hardening": 3.69,
+    "test_regen_all": 32.0,
+    "test_release_manifest": 0.67,
+    "test_release_notes_download_checks": 26.18,
+    "test_relocated_clone": 20.78,
+    "test_report_bundle": 3.12,
+    "test_savedata_security": 38.79,
+    "test_savedata_spans": 9.31,
+    "test_sbom": 0.16,
+    "test_sbom_binding": 0.29,
     "test_sbom_fail_closed": 0.05,
-    "test_sched_invariants": 3.91,
-    "test_scratch_dir": 0.01,
-    "test_scripted_input": 0.05,
-    "test_sdkver_c": 49.34,
-    "test_second_title_ingest": 1.28,
-    "test_shader_embed": 3.36,
-    "test_showcase": 0.77,
-    "test_sign_release_binaries": 0.16,
-    "test_site_mobile": 0.51,
-    "test_snapshot_format": 2.46,
-    "test_soak_audit": 1.68,
-    "test_stage_install": 1.48,
-    "test_stale_code_detect": 0.84,
-    "test_static_coverage": 0.14,
-    "test_sync_drift_check": 0.01,
+    "test_sched_invariants": 10.46,
+    "test_scratch_dir": 0.02,
+    "test_scripted_input": 0.06,
+    "test_sdkver_c": 3.56,
+    "test_sdl3_headless": 18.04,
+    "test_second_title_ingest": 1.81,
+    "test_selftest_link_once": 92.45,
+    "test_selftest_objects": 37.61,
+    "test_shader_embed": 3.79,
+    "test_showcase": 0.92,
+    "test_sign_release_binaries": 2.7,
+    "test_site_mobile": 0.53,
+    "test_snapshot_format": 4.82,
+    "test_soak_audit": 2.57,
+    "test_stage_install": 2.5,
+    "test_stale_code_detect": 0.94,
+    "test_static_coverage": 0.2,
+    "test_sync_drift_check": 0.02,
     "test_telemetry_export_security": 0.01,
-    "test_text_write_newlines": 0.06,
-    "test_third_party_notices": 1.34,
-    "test_title_catalog": 0.63,
-    "test_title_codegen_plan": 14.71,
-    "test_title_codegen_synthetic": 0.13,
-    "test_title_manager_adapter": 24.07,
-    "test_title_manager_plan": 0.15,
-    "test_title_manifest": 0.63,
-    "test_title_manifest_parity": 1.4,
+    "test_text_write_newlines": 0.04,
+    "test_third_party_notices": 1.62,
+    "test_timing_package": 0.17,
+    "test_title_catalog": 0.62,
+    "test_title_codegen_plan": 13.21,
+    "test_title_codegen_synthetic": 0.14,
+    "test_title_manager_adapter": 26.58,
+    "test_title_manager_plan": 0.14,
+    "test_title_manifest": 0.6,
+    "test_title_manifest_parity": 2.01,
     "test_title_protected_digest": 0.43,
-    "test_title_pspdev_phase5": 0.14,
-    "test_title_qualification": 4.05,
-    "test_title_runtime_config": 13.45,
+    "test_title_pspdev_phase5": 0.16,
+    "test_title_qualification": 4.12,
+    "test_title_runtime_config": 31.7,
     "test_trace_window_probe": 0.14,
     "test_tracediff_local_coverage": 0.46,
-    "test_tree_lint": 0.2,
-    "test_ttf2pgf": 63.39,
+    "test_tree_lint": 0.25,
+    "test_ttf2pgf": 78.23,
+    "test_two_step_sp_load": 15.9,
     "test_ui_font_assets": 0.01,
-    "test_validate_assets": 1.51,
-    "test_vblank_ledger": 0.02,
-    "test_verification_ledger": 109.65,
+    "test_validate_assets": 2.06,
+    "test_vblank_ledger": 0.04,
+    "test_verification_ledger": 80.12,
     "test_vfpu_addressing": 0.28,
-    "test_vfpu_coverage_census": 23.13,
+    "test_vfpu_coverage_census": 26.77,
     "test_vfpu_domain_boundary": 0.01,
     "test_vfpu_interp_guards": 0.01,
     "test_vfpu_nan_payload": 0.01,
     "test_vfpu_oracle": 0.01,
     "test_vfpu_provenance": 0.02,
-    "test_vfpu_synth_corpus": 0.35,
-    "test_vfpu_table_manifest": 0.05,
+    "test_vfpu_synth_corpus": 0.39,
+    "test_vfpu_table_manifest": 0.06,
     "test_vfpu_trace_bits": 0.01,
-    "test_vfs_c": 0.55,
-    "test_vfs_contained": 1.13,
-    "test_visual_oracle": 16.52,
-    "test_vulkan_sdk": 2.75,
-    "test_waits_census": 49.05,
-    "test_workspace_paths": 4.1,
-    "test_xb_probe": 0.02
+    "test_vfs_c": 0.77,
+    "test_vfs_contained": 2.34,
+    "test_visual_oracle": 15.42,
+    "test_vulkan_sdk": 9.62,
+    "test_waits_census": 4.52,
+    "test_workspace_paths": 3.88,
+    "test_xb_probe": 0.03
   }
 }

@@ -53,6 +53,20 @@ class LedgerTests(unittest.TestCase):
                 for entry in masks:
                     self.assertNotEqual(word & entry["mask"], entry["match"], row["form_id"])
 
+    def test_offline_imports_have_evidence_or_a_named_stop(self) -> None:
+        page = ledger_mod.render_markdown(self.ledger)
+        names = {e["name"] for e in json.loads((ROOT / "tools/nid_corpus.json").read_text())["entries"]}
+        registered = {r["name"] for r in self.ledger["hle"]}
+        self.assertFalse(registered.intersection(ledger_mod.meta.OFFLINE_STOPS))
+        for name in sorted(names):
+            if name.startswith(("sceNet", "sceHttp", "sceSsl", "sceWlan")) and not name.startswith("sceNetAdhoc"):
+                if name in registered:
+                    self.assertRegex(page, rf"(?m)^\| `{name}` \| .+ \| .+ \|$", name)
+                else:
+                    self.assertRegex(page, rf"(?m)^\| `{name}` \| [^|\n]+ \|$", name)
+        self.assertIn("tests/net/inet/errors.expected", page)
+        self.assertIn("PSP #4323 case 205", page)
+
     def test_committed_outputs_are_current(self) -> None:
         for path, text in (
             (ledger_mod.DOC, ledger_mod.render_markdown(self.ledger)),
@@ -88,6 +102,13 @@ class LedgerTests(unittest.TestCase):
         for row in self.ledger["hle"]:
             if row["nid"] in fake:
                 self.assertEqual(row["class"], "unverified", row)
+
+    def test_a_named_stop_alone_is_not_evidence(self) -> None:
+        classes = {int(row["nid"], 16): row["class"] for row in self.ledger["hle"]}
+        for nid in (0x9F9B46B9, 0x0ED48FE2, 0x2255551E, 0x7D1FBED3):
+            self.assertEqual(classes[nid], "unverified", hex(nid))
+        # sceRtcIsLeapYear stops for some years only: its other answers are tested.
+        self.assertEqual(classes[0x42307A17], "synthetic")
 
     def test_game_route_has_no_public_source(self) -> None:
         self.assertEqual(self.ledger["summary"]["hle"]["game-route"], 0)

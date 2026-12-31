@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright (C) 2026 the Nakagawa Recomp authors -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@color/launcher_ground" />
+    <item android:gravity="center" android:width="216dp" android:height="216dp"
+        android:drawable="@drawable/ic_launcher_foreground" />
+</layer-list>

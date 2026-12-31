@@ -205,16 +205,20 @@ class TestDispatchWiring(unittest.TestCase):
         self.assertIn("test_historical_target_shapes_fail_closed", isolation)
 
     def test_rejections_name_the_semantic_boundary_and_tracker(self):
-        self.assertIn("SEMANTIC_BOUNDARY: %s; in the works: #308", RECOMP_C)
+        self.assertIn("SEMANTIC_BOUNDARY: %s; not supported yet", RECOMP_C)
         self.assertIn('return "target-not-executable";', RECOMP_C)
         self.assertIn('getenv("SR_BOOT_EVENT_FILE")', RECOMP_C)
-        # One recorder shapes every stop line; each stop names the issue that tracks lifting it.
+        # One recorder shapes every stop line; the issue is optional.
         self.assertIn(
             "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u",
             RECOMP_C,
         )
-        self.assertIn("dispatch_record_semantic_stop_issue(boundary, 308u);", RECOMP_C)
-        self.assertIn("dispatch_record_semantic_stop_issue(boundary, 855u);", RECOMP_C)
+        # A stop for want of host memory is recorded too: the recorder opens no stdio stream.
+        recorder = _strip_comments(RECOMP_C).split(
+            "static void dispatch_record_semantic_stop_issue(", 1)[1].split("\n}\n", 1)[0]
+        self.assertNotRegex(recorder, r"\b(?:_?w?fopen|fprintf|malloc|calloc)\s*\(")
+        self.assertIn("dispatch_record_semantic_stop_issue(boundary, 0u);", RECOMP_C)
+        self.assertIn('dispatch_record_semantic_stop_issue("resume-fault", 2172u);', RECOMP_C)
         self.assertIn(
             "dispatch_record_semantic_stop(dispatch_semantic_boundary_name(interp_result));",
             RECOMP_C,
@@ -322,14 +326,14 @@ class ZeroBasedOffsetZeroPointers(unittest.TestCase):
                 rc = self.codegen.main(["codegen.py", str(image), str(Path(tmp) / "out.c"),
                                         "--base=0"])
             self.assertEqual(rc, 2)
-            self.assertIn("#1375", stderr.getvalue())
+            self.assertNotIn("#1375", stderr.getvalue())
             self.assertIn(f"word32 at 0x{addrs[0]:08x}", stderr.getvalue())
             self.assertFalse((Path(tmp) / "out.c").exists())
 
     def test_runtime_refuses_computed_null_at_the_transfer(self):
         code = _strip_comments(RECOMP_C)
         self.assertIn("void sr_null_code_pointer(CpuState *s, uint32_t transfer_pc)", code)
-        self.assertIn('dispatch_record_semantic_stop_issue("null-code-pointer", 1375u);', code)
+        self.assertIn('dispatch_record_semantic_stop_issue("null-code-pointer", 0u);', code)
         self.assertIn('case SR_GUEST_INTERP_NULL_CODE_POINTER: return "null-code-pointer";', code)
         self.assertIn("#1375", DISPATCH_H)
         self.assertNotIn("#20/#45", DISPATCH_H)
@@ -373,7 +377,7 @@ class HostEntriesReturnToTheHost(unittest.TestCase):
             ("sched.c", "coro_body"),                        # thread entries
             (HLE, "hle_dispatch_guest_scoped"),              # VTimer and GE callbacks
             ("mpeg.c", "call_guest3"),                       # the ringbuffer callback
-            ("driver.c", "main"),                            # the scheduler-less boot entry
+            ("driver.c", "sr_runtime_run"),                  # the scheduler-less boot entry
         },
         # A linked export (the importer's $ra) and a trace replay (the traced $ra).
         "sr_call_body": {
@@ -416,7 +420,7 @@ class HostEntriesReturnToTheHost(unittest.TestCase):
 
     def test_only_the_dispatch_boundaries_read_the_cosim_unwind_flag(self):
         """#2148 review S1, #2196: the COSIM guest lane's refused import unwinds through
-        dispatch_call_checked, dispatch_call_continue, the interpreter's linked call
+        dispatch_call_checked (dispatch_call_site), dispatch_call_continue, the interpreter's linked call
         (dispatch_call_interp), dispatch_tail_step and dispatch, and the interpreter's result
         for it is not reported as a rejection (dispatch_run_interp). Those are the only
         readers of the flag. #2201: the refusal itself (sr_guest_lane_refuse_import, which the
@@ -441,7 +445,7 @@ class HostEntriesReturnToTheHost(unittest.TestCase):
             self.assertIn("sr_dispatch_unwind_requested && s->flow_kind == SR_FLOW_FATAL",
                           lines[index], f"recomp.c:{index + 1} reads the flag without the "
                           "fatal-flow guard")
-        self.assertEqual(readers, {"dispatch_call_checked", "dispatch_call_continue",
+        self.assertEqual(readers, {"dispatch_call_site", "dispatch_call_continue",
                                    "dispatch_call_interp", "dispatch_tail_step", "dispatch",
                                    "dispatch_run_interp"})
         self.assertEqual(setters, ["sr_dispatch_unwind_requested = 1;"])

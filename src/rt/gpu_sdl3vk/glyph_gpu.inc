@@ -303,6 +303,13 @@ static int glyph_apply(Batch *b, TexEnt *e, float ul, float ur, float vt, float 
     const int f = s_scale;
     if ((e->w > e->h ? e->w : e->h) * f > NK_TEX_SCALE_MAX_DIM) return 0;
     NkGlyphSource src = { gl_format_of(s_ge->tex_fmt), is_vram(e->addr), 1 + (int)e->mip.max_level, f };
+    /* The rebuilt tile replaces level 0 only. A blend with another level still needs the chain. */
+    if (e->mip.max_level && !tex_lod_per_fragment(e->mip.mode)) {
+        uint32_t level;
+        int frac;
+        ge_tex_level_pick((int)(e->mip.bias * 16.0f), s_ge->tex_filter, e->mip.max_level, &level, &frac);
+        if (!level && !frac) src.mip_levels = 1;
+    }
     const NkGlyphVerdict sv = nk_glyph_source_check(&src);
     if (sv != NK_GLYPH_OK) {
         s_cnt_gl_refused[sv]++;
@@ -371,7 +378,10 @@ static int glyph_apply(Batch *b, TexEnt *e, float ul, float ur, float vt, float 
     /* Nearest: each device pixel centre is a tile texel centre, so nearest takes that texel exactly at any
      * factor, where linear snaps its weight down to 1/16 and a factor that is not a power of two (1/3 of a texel
      * is not on the shader's 1/4096 coordinate lattice) would leave a pixel up to 1/16 of a neighbour off. */
-    b->pc.cfg[0] = (int32_t)((((uint32_t)b->pc.cfg[0] & ~((uint32_t)7u << (F_TSCALE_SHIFT + 8))) |
+    /* The tile replaces a pack image bound so far, with the levels and the part of the page it stood for. */
+    b->pc.texsize[0] = (float)e->w;
+    b->pc.texsize[1] = (float)e->h;
+    b->pc.cfg[0] = (int32_t)((((uint32_t)b->pc.cfg[0] & ~(((uint32_t)7u << (F_TSCALE_SHIFT + 8)) | (uint32_t)F_HOSTMIP << 8)) |
                               ((uint32_t)(f - 1) << (F_TSCALE_SHIFT + 8))) | ((uint32_t)F_NEAREST << 8));
     s_cnt_gl_bound++;
     return 1;

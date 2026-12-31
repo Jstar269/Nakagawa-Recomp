@@ -15,6 +15,8 @@
 #ifdef __3DS__
 #include <3ds/svc.h>
 #include <sys/time.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
 #endif
 
 /* ---- host primitive seam -------------------------------------------------------
@@ -473,7 +475,7 @@ int sr_ensure_directory_utf8(const char *path) {
 FILE *ms0_fopen_existence_utf8(const char *host_path, const wchar_t *mode,
                                       Ms0OpenExistence existence) {
     if (!host_path || !mode || !mode[0]) return NULL;
-    wchar_t canonical[MAX_PATH * 2];
+    wchar_t canonical[SR_VFS_WIDE_CAP];
     if (!sr_vfs_canonical_root(sr_ms0_root(), canonical,
                                sizeof(canonical) / sizeof(wchar_t)))
         return NULL;
@@ -515,6 +517,11 @@ FILE *ms0_fopen_existence_utf8(const char *host_path, const wchar_t *mode,
 
 FILE *ms0_fopen_utf8(const char *host_path, const wchar_t *mode) {
     return ms0_fopen_existence_utf8(host_path, mode, MS0_OPEN_BY_MODE);
+}
+
+/* The legacy-flat import's destination: a new file, never one that is there (#5629). */
+static FILE *ms0_create_import_utf8(const char *host_path) {
+    return ms0_fopen_existence_utf8(host_path, L"w+b", MS0_OPEN_NEW);
 }
 
 /* Removes a file the legacy-flat import created beneath the unified root and could not finish. */
@@ -945,6 +952,27 @@ int sr_wide_module_dir_alloc(wchar_t **out) {
     /* A 3DSX ROMFS is mounted independently of the launching executable.
      * Without an explicit module directory there is no /proc/self/exe. */
     return 0;
+#elif defined(__APPLE__)
+    uint32_t raw_cap = 0;
+    (void)_NSGetExecutablePath(NULL, &raw_cap);
+    if (raw_cap == 0) return 0;
+    char *raw = (char *)malloc(raw_cap);
+    if (!raw) return 0;
+    if (_NSGetExecutablePath(raw, &raw_cap) != 0) {
+        free(raw);
+        return 0;
+    }
+    char *resolved = realpath(raw, NULL);
+    wchar_t *full = NULL;
+    int converted = sr_utf8_to_wide_alloc(resolved ? resolved : raw, &full);
+    free(resolved);
+    free(raw);
+    if (!converted) return 0;
+    wchar_t *dir = NULL;
+    int ok = sr_wide_parent_alloc(full, &dir);
+    free(full);
+    *out = dir;
+    return ok;
 #else
     char buf[4096];
     ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1u);
@@ -971,13 +999,12 @@ int sr_wide_module_font_root(wchar_t **out) {
         return ok;
     }
     free(configured);
-    wchar_t *module_dir = NULL, *repo_dir = NULL, *candidate = NULL;
+    /* Beside the executable, as on Windows: a build stages its fonts there (ASSET_COPY_STEP). */
+    wchar_t *module_dir = NULL, *candidate = NULL;
     int ok = sr_wide_module_dir_alloc(&module_dir) &&
-             sr_wide_parent_alloc(module_dir, &repo_dir) &&
-             sr_wide_join_alloc(repo_dir, L"font", &candidate) &&
+             sr_wide_join_alloc(module_dir, L"font", &candidate) &&
              sr_wide_extended_absolute_alloc(candidate, out);
     free(module_dir);
-    free(repo_dir);
     free(candidate);
     return ok;
 }
@@ -1102,13 +1129,13 @@ FILE *ms0_fopen_guest_utf8(const char *guest_path, const wchar_t *mode,
     return ms0_fopen_rel_utf8(rel, mode, existence, status_out);
 }
 
-/* Compatibility helper for the legacy-flat import, whose destination was
- * already resolved beneath the unified root. The final open still enters the
- * descriptor-relative seam and never opens the joined pathname. */
-FILE *ms0_fopen_utf8(const char *host_path, const wchar_t *mode) {
+/* The legacy-flat import's destination, already resolved beneath the unified
+ * root: a new file, never one that is there (#5629). The final open still
+ * enters the descriptor-relative seam and never opens the joined pathname. */
+static FILE *ms0_create_import_utf8(const char *host_path) {
     char rel[SR_CD_REL_MAX];
     if (ms0_posix_host_relpath(host_path, rel, sizeof(rel)) != SR_CD_OK) return NULL;
-    return ms0_fopen_rel_utf8(rel, mode, MS0_OPEN_BY_MODE, NULL);
+    return ms0_fopen_rel_utf8(rel, L"w+b", MS0_OPEN_NEW, NULL);
 }
 
 /* Removes a file the legacy-flat import created beneath the unified root and could not finish,
@@ -1177,7 +1204,7 @@ int ms0_try_legacy_flat_import(const char *guest_path, const char *host_path) {
     FILE *src = sr_fopen_utf8(flat, L"rb");
     free(flat);
     if (!src) return 0;
-    FILE *dst = ms0_fopen_utf8(host_path, L"w+b");
+    FILE *dst = ms0_create_import_utf8(host_path);
     if (!dst) {
         fclose(src);
         return 0;
@@ -1194,17 +1221,18 @@ int ms0_try_legacy_flat_import(const char *guest_path, const char *host_path) {
     if (ferror(src)) ok = 0;
     fclose(src);
     if (fclose(dst) != 0) ok = 0;
+    io_memstick_changed();
     if (!ok) {
         /* A partial copy left in place would be found by the next open, so the import would never
          * run again and the guest would read a truncated save as a whole one. */
         int removed = ms0_remove_import_utf8(host_path);
-        fprintf(stderr,
+        nk_guest_log(
                 "ms0: legacy flat import of '%s' from SR_FSDIR failed; the partial copy %s\n",
                 guest_path, removed ? "was removed" : "could not be removed");
         return 0;
     }
     atomic_fetch_add_explicit(&s_ms0_legacy_import_count, 1u, memory_order_release);
-    fprintf(stderr,
+    nk_guest_log(
             "ms0: imported legacy flat file '%s' from SR_FSDIR into unified Memory Stick root\n",
             guest_path);
     return 1;

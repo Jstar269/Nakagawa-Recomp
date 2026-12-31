@@ -163,21 +163,125 @@ static int validation_layer_installed(void) {
     return have;
 }
 
+/* The one message of the validation layer that this selftest knows (#6076). On the interlock
+ * destination-read path every draw of a run's render pass (ge_gpu.c record_rmw_range) loads and
+ * stores the pass's target, the storage image at set 2, binding 0 (psp.frag u_dsti), inside a
+ * pixel_interlock_ordered critical section. Vulkan runs those sections in rasterization order for
+ * the fragments of one pixel within a subpass
+ * (https://docs.vulkan.org/spec/latest/chapters/fragops.html#fragops-shader-interlock), so two
+ * draws of one render pass cannot race on a pixel. The layer's shader-access heuristic does not
+ * model the interlock and reports WRITE_AFTER_WRITE for every draw after the pass's first
+ * (https://github.com/KhronosGroup/Vulkan-ValidationLayers/issues/4387). The interlock orders
+ * nothing between two render passes; there the barrier of ge_gpu.c rmw_break does. So the same
+ * text for the first draw of a pass, or outside one, is an error like any other message.
+ * `pass_draws` is gegpu_selftest_interlock_pass_draws() in the callback, which the layer calls
+ * inside vkCmdDraw. The text is the Vulkan SDK 1.4.363 layer's; layer 1.3.275 reports no write
+ * after a write through descriptors at all. */
+static int validation_known_at(int pass_draws, const char *id_name, const char *message) {
+    static const char *const parts[] = {   /* all of them, in this order */
+        "vkCmdDraw(): WRITE_AFTER_WRITE hazard detected. Shader stage VK_SHADER_STAGE_FRAGMENT_BIT writes to "
+        "VkImageView ",
+        ", which was previously written by another vkCmdDraw command.",
+        "The image is referenced by descriptor binding 0 (VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) from descriptor set 2 (",
+        ", image layout VK_IMAGE_LAYOUT_GENERAL.",
+    };
+    if (pass_draws < 1 || !id_name || !message || strcmp(id_name, "SYNC-HAZARD-WRITE-AFTER-WRITE") != 0) return 0;
+    for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) {
+        message = strstr(message, parts[i]);
+        if (!message) return 0;
+        message += strlen(parts[i]);
+    }
+    return 1;
+}
+
+static int validation_known(const char *id_name, const char *message) {
+    return validation_known_at(gegpu_selftest_interlock_pass_draws(), id_name, message);
+}
+
+/* validation_known_at names that message and no other. Each row is a message as the SDK layer
+ * words it, with the handles shortened; the rows that are not known differ from the first in one
+ * thing. Needs no Vulkan device, and a wrong row fails every run of this program. */
+static int validation_known_ok(void) {
+#define NK_WAW(stage, target, prior, kind, binding, type, set, tail) \
+    "vkCmdDraw(): WRITE_AFTER_WRITE hazard detected. Shader stage " stage " writes to " target \
+    ", which was previously written by " prior ". \nThe " kind " is referenced by descriptor binding " binding \
+    " (" type ") from descriptor set " set " (VkDescriptorSet 0x2), VkPipeline 0x3" tail \
+    "\nNo sufficient synchronization is present to ensure that a write (VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT) at " \
+    "VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT does not conflict with a prior write of the same type at the same stage."
+#define NK_WAW_IMAGE(stage, prior, binding, set, layout) \
+    NK_WAW(stage, "VkImageView 0x1", prior, "image", binding, "VK_DESCRIPTOR_TYPE_STORAGE_IMAGE", set, \
+           ", image layout " layout ".")
+    static const char waw[] = "SYNC-HAZARD-WRITE-AFTER-WRITE";
+    static const char known[] = NK_WAW_IMAGE("VK_SHADER_STAGE_FRAGMENT_BIT", "another vkCmdDraw command", "0", "2",
+                                             "VK_IMAGE_LAYOUT_GENERAL");
+    static const struct { int pass_draws; const char *id_name, *message; int known; const char *what; } rows[] = {
+        { 1, waw, known, 1, "the second draw of an interlock pass" },
+        { 400, waw, known, 1, "a later draw of an interlock pass" },
+        { 0, waw, known, 0, "the first draw of an interlock pass: the write before it is another pass's" },
+        { -1, waw, known, 0, "no interlock pass is being recorded" },
+        { 1, "SYNC-HAZARD-READ-AFTER-WRITE", known, 0, "another hazard's ID" },
+        { 1, "VUID-vkCmdDraw-None-09600", known, 0, "another check's ID" },
+        { 1, NULL, known, 0, "no ID" },
+        { 1, waw, NULL, 0, "no text" },
+        { 1, waw, "", 0, "an empty text" },
+        { 1, waw, NK_WAW_IMAGE("VK_SHADER_STAGE_FRAGMENT_BIT", "another vkCmdDraw command", "1", "2",
+                               "VK_IMAGE_LAYOUT_GENERAL"), 0, "another binding" },
+        { 1, waw, NK_WAW_IMAGE("VK_SHADER_STAGE_FRAGMENT_BIT", "another vkCmdDraw command", "0", "0",
+                               "VK_IMAGE_LAYOUT_GENERAL"), 0, "another set" },
+        { 1, waw, NK_WAW_IMAGE("VK_SHADER_STAGE_FRAGMENT_BIT", "another vkCmdDraw command", "0", "2",
+                               "VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL"), 0, "another image layout" },
+        { 1, waw, NK_WAW_IMAGE("VK_SHADER_STAGE_VERTEX_BIT", "another vkCmdDraw command", "0", "2",
+                               "VK_IMAGE_LAYOUT_GENERAL"), 0, "another shader stage" },
+        { 1, waw, NK_WAW_IMAGE("VK_SHADER_STAGE_FRAGMENT_BIT", "vkCmdCopyBufferToImage", "0", "2",
+                               "VK_IMAGE_LAYOUT_GENERAL"), 0, "a copy wrote it before" },
+        { 1, waw, NK_WAW_IMAGE("VK_SHADER_STAGE_FRAGMENT_BIT", "vkCmdDispatch", "0", "2",
+                               "VK_IMAGE_LAYOUT_GENERAL"), 0, "a dispatch wrote it before" },
+        { 1, waw, NK_WAW("VK_SHADER_STAGE_FRAGMENT_BIT", "VkBuffer 0x1", "another vkCmdDraw command", "buffer", "1",
+                         "VK_DESCRIPTOR_TYPE_STORAGE_BUFFER", "2", "."), 0, "the shader-depth buffer" },
+        { 1, waw, NK_WAW("VK_SHADER_STAGE_FRAGMENT_BIT", "VkBuffer 0x1", "another vkCmdDraw command", "buffer", "0",
+                         "VK_DESCRIPTOR_TYPE_STORAGE_BUFFER", "2", "."), 0, "a buffer at the same binding" },
+        { 1, waw, "vkCmdCopyImage(): WRITE_AFTER_WRITE hazard detected. vkCmdCopyImage writes to VkImage 0x1, which "
+                  "was previously written by another vkCmdCopyImage command.", 0, "a copy after a copy" },
+        { 1, waw, "vkQueueSubmit(): WRITE_AFTER_WRITE hazard detected. Shader stage VK_SHADER_STAGE_FRAGMENT_BIT in "
+                  "vkCmdDraw (from VkCommandBuffer 0x4 submitted on the current VkQueue 0x5) writes to VkImageView "
+                  "0x1, which was previously written by another vkCmdDraw command (from VkCommandBuffer 0x6 "
+                  "submitted on VkQueue 0x5). \nThe image is referenced by descriptor binding 0 "
+                  "(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) from descriptor set 2 (VkDescriptorSet 0x2), VkPipeline 0x3, "
+                  "image layout VK_IMAGE_LAYOUT_GENERAL.", 0, "two command buffers at submit" },
+    };
+#undef NK_WAW_IMAGE
+#undef NK_WAW
+    int ok = 1;
+    for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+        if (validation_known_at(rows[i].pass_draws, rows[i].id_name, rows[i].message) == rows[i].known) continue;
+        fprintf(stderr, "gpu coherence selftest: FAIL validation-known row %u (%s) %s\n", (unsigned)i, rows[i].what,
+                rows[i].known ? "is not known" : "is known");
+        ok = 0;
+    }
+    return ok;
+}
+
 /* A run under the validation layer (SR_VULKAN_VALIDATION, which `--validation` sets) fails when the
  * layer reported an error: a message that only prints leaves a run "green" with undefined behaviour
  * in it, and standing messages hide new ones (#3479). The count is the process's, so it is read
  * after the renderer and the instance are gone and includes what their teardown reported. With the
- * layer off the count is 0 and nothing is printed. */
+ * layer off the count is 0 and nothing is printed. The message validation_known names is counted
+ * apart and said in the PASS line; every other message is an error. */
 static int validation_clean(void) {
     const char *on = getenv("SR_VULKAN_VALIDATION");
     if (!on || !on[0] || atoi(on) == 0) return 1;
-    const int errors = sdl3vk_validation_error_count();
+    const int errors = sdl3vk_validation_error_count(), known = sdl3vk_validation_known_count();
     if (errors != 0) {
         fprintf(stderr, "gpu coherence selftest: FAIL the Vulkan validation layer reported %d error(s) "
                 "(the [VulkanValidation] lines above)\n", errors);
         return 0;
     }
-    puts("gpu coherence selftest: PASS validation: the Vulkan validation layer reported no error");
+    if (known != 0)
+        printf("gpu coherence selftest: PASS validation: the Vulkan validation layer reported no error (%d known: "
+               "WRITE_AFTER_WRITE between two draws of one interlock render pass, which the fragment shader "
+               "interlock orders, #6076)\n", known);
+    else
+        puts("gpu coherence selftest: PASS validation: the Vulkan validation layer reported no error");
     return 1;
 }
 
@@ -196,13 +300,20 @@ static int validation_clean(void) {
  * as it would under a launcher's root; without it the harness turns the cache off, so a
  * selftest never reads or writes the user's cache folder.
  * `--dst-read snapshot|interlock` sets SR_GPU_DST_READ (#2109), which sdl3vk_init reads before it
- * makes the device. `--depth 32` turns Ace Mode on with the line's depth=32 (the 32-bit host depth
+ * makes the device. `--kill-variants 1` sets SR_GPU_KILL_VARIANTS (the discard-free pipelines, #2578).
+ * `--startup-check 1|fail` sets SR_GPU_STARTUP_CHECK; with fail the run checks only that the failed
+ * check left it to the software renderer.
+ * `--prewarm 1`, with `--pipeline-cache DIR`, sets SR_GPU_PREWARM (pipelines made ahead from DIR's list).
+ * `--depth 32` turns Ace Mode on with the line's depth=32 (the 32-bit host depth
  * buffer, #2051), and `--depth-ref PATH` sets SR_GPU_DEPTH_REF, the file host-depth writes in a
  * key-off run and compares against with the key on.
  * `--ssaa 2|4` turns Ace Mode on with that supersampling factor (#2073; it runs the host twin), and
  * `--ssaa-ref PATH` sets SR_GPU_SSAA_REF (ssaa-edge's reference: a run without supersampling writes
  * it, a supersampled run at the same scale checks it). `--ssaa-budget-mb N`, `--ssaa-max-dim N` and
  * `--ssaa-expect F` force the size check's limits and name the factor ssaa-limit expects.
+ * `--live-scale-ref PATH` sets SR_GPU_LIVE_SCALE_REF: the case live-scale-ref writes PATH.sN at each fixed
+ * `--scale N`, and the case live-scale (like live-scale-lost, -heavy, -slow, -last, -lower and -same) compares its changes of
+ * scale with them; all of these are always Enhanced runs.
  * `--init-fail` (with `--depth 32`) makes gegpu_init fail after every part is set up, runs no
  * cell, and checks that the Ace report found 32-bit depth never confirmed.
  * In the sharp game text build (SR_GPU_GLYPH_SELFTEST), `--glyphs on|off|absent` picks the Ace line's
@@ -213,6 +324,7 @@ static int validation_clean(void) {
  * renderer starts; `--soft-ref PATH` sets SR_GPU_SOFT_SHADOW_REF, the file the off run writes its
  * stock frames' hashes to and the others compare against; `--shadow-candidates V` sets
  * SR_ACE_SHADOW_CANDIDATES.
+ * `--smooth-lines on|off` turns Ace Mode on as an Ace run, with lines=smooth for on (smooth-lines).
  * `--tex-scale N` (2 to 6) puts texscale=N on the Ace line the run makes: texture scaling is the
  * launch line's key, and no variable turns it on. In the texture scaling build the line always
  * carries texscale (2 unless `--tex-scale` names another) and smart2d=on; in the coherence build
@@ -222,7 +334,9 @@ static int validation_clean(void) {
  * reported error fails the run (validation_clean); a machine without the layer prints a SKIP line
  * and runs nothing; it also turns on the layer's shader-access heuristic unless the shell set
  * VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC. SR_VULKAN_VALIDATION from the shell is
- * held to the same rule, with the layer settings the shell chose.
+ * held to the same rule, with the layer settings the shell chose. Either way the layer's limit on
+ * repeated messages is lifted unless the shell set VK_KHRONOS_VALIDATION_ENABLE_MESSAGE_LIMIT, and
+ * the one message validation_known names (#6076) is counted apart and is no error.
  * Recipes pass arguments, not a `VAR=value` prefix, which cmd.exe does not accept. */
 int main(int argc, char **argv) {
     int twin_arg = 0, twin_key = 0, twin_key_on = 0, authentic = 0, repl_only = 0, pcache_arg = 0, depth_arg = 0;
@@ -233,7 +347,7 @@ int main(int argc, char **argv) {
     unsigned long long ssaa_budget_mb = 0;
     unsigned ssaa_dim = 0;
     const char *glyphs_key = "on";
-    const char *soft_mode = NULL;
+    const char *soft_mode = NULL, *lines_mode = NULL;
     /* Only `--ace LINE` names an Ace line here: one inherited from the shell (the player's
      * SR_ACE) must not change the configuration a cell expects. */
     if (!set_env("SR_ACE", "unset")) return 2;
@@ -271,6 +385,14 @@ int main(int argc, char **argv) {
                 return 2;
             }
             soft_mode = argv[++i];
+            continue;
+        }
+        if (strcmp(argv[i], "--smooth-lines") == 0) {
+            if (i + 1 >= argc || (strcmp(argv[++i], "on") != 0 && strcmp(argv[i], "off") != 0)) {
+                fprintf(stderr, "gpu coherence selftest: --smooth-lines takes on or off\n");
+                return 2;
+            }
+            lines_mode = argv[i];
             continue;
         }
         if (strcmp(argv[i], "--authentic") == 0) { authentic = 1; continue; }
@@ -354,7 +476,11 @@ int main(int argc, char **argv) {
                          : strcmp(argv[i], "--shadow-candidates") == 0 ? "SR_ACE_SHADOW_CANDIDATES"
                          : strcmp(argv[i], "--depth-ref") == 0 ? "SR_GPU_DEPTH_REF"
                          : strcmp(argv[i], "--ssaa-ref") == 0 ? "SR_GPU_SSAA_REF"
+                         : strcmp(argv[i], "--live-scale-ref") == 0 ? "SR_GPU_LIVE_SCALE_REF"
                          : strcmp(argv[i], "--dst-read") == 0 ? "SR_GPU_DST_READ"
+                         : strcmp(argv[i], "--kill-variants") == 0 ? "SR_GPU_KILL_VARIANTS"
+                         : strcmp(argv[i], "--startup-check") == 0 ? "SR_GPU_STARTUP_CHECK"
+                         : strcmp(argv[i], "--prewarm") == 0 ? "SR_GPU_PREWARM"
                          : strcmp(argv[i], "--ace") == 0 ? "SR_ACE" : NULL;
         if (!name || i + 1 >= argc || !set_env(name, argv[++i])) {
             fprintf(stderr, "usage: gpu_coherence_selftest [--scale N] [--case scaled-upload|mip-lod]\n");
@@ -376,18 +502,28 @@ int main(int argc, char **argv) {
          * set it (false compares with the layer's default). A run under SR_VULKAN_VALIDATION from
          * the shell keeps what the shell chose: on the SDK layer the heuristic also reports the
          * interlock path's draws writing the target's storage image, which the fragment shader
-         * interlock orders (docs/DEBUGGING.md). */
+         * interlock orders and validation_known names (docs/DEBUGGING.md). */
         static const char heuristic[] = "VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC";
         const char *set = getenv(heuristic);
         if ((!set || !set[0]) && !set_env(heuristic, "true")) return 2;
+    }
+    {
+        /* The layer reports one message ID ten times and then no more. The known message would use
+         * those ten up, and a real WRITE_AFTER_WRITE after them would never arrive. So a run under
+         * the layer, by `--validation` or from the shell, lifts that limit unless the shell set it. */
+        static const char limit[] = "VK_KHRONOS_VALIDATION_ENABLE_MESSAGE_LIMIT";
+        const char *on = getenv("SR_VULKAN_VALIDATION"), *set = getenv(limit);
+        if (on && on[0] && atoi(on) != 0 && (!set || !set[0]) && !set_env(limit, "false")) return 2;
+        sdl3vk_validation_set_known(validation_known);
     }
     (void)repl_only;   /* read only in the texture scaling build */
     (void)scene_hash;  /* read only in the sharp game text build */
     (void)glyphs_key;
     (void)soft_mode;   /* read only in the coherence build, not the mips or Ace filtering build */
+    (void)lines_mode;
     (void)twin_refusal;
     (void)twin_event_path;
-    if (!host_mem_type_selection_ok()) return 1;
+    if (!host_mem_type_selection_ok() || !validation_known_ok()) return 1;
     uint8_t *arena = (uint8_t *)calloc(0x0c000000u, 1);
     if (!arena) return 2;
     g_mem = arena + 0x08000000u;
@@ -428,12 +564,25 @@ int main(int argc, char **argv) {
         }
     } else {
         char spec[192];
-        snprintf(spec, sizeof spec, "v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=%s%s%s%s",
+        snprintf(spec, sizeof spec, "v1%s%s;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=%s%s%s%s",
+                 lines_mode ? ";tier=ace" : "", lines_mode && strcmp(lines_mode, "on") == 0 ? ";lines=smooth" : "",
                  twin_key && twin_key_on ? "on" : "off", depth_arg ? ";depth=32" : "",
                  ssaa_arg == 4 ? ";ssaa=4" : ssaa_arg == 2 ? ";ssaa=2" : "", tex_scale_key);
-        if ((twin_arg || twin_key || depth_arg || ssaa_arg) && !authentic && !ace_init_spec(spec, NULL)) {
-            fprintf(stderr, "gpu coherence selftest: FAIL the Ace line for the host twin, depth=32 or "
-                    "supersampling was refused\n");
+        const char *only = getenv("SR_GPU_COHERENCE_CASE");
+        /* Every live-scale cell uses an Enhanced run, including the owed-frame and restart cells. So do the fixed runs that
+         * live-scale is compared with, as an Enhanced run filters finer above 1x (psp_exact). */
+        const int live_scale = only && (strcmp(only, "live-scale") == 0 ||
+                                        strcmp(only, "live-scale-ref") == 0 ||
+                                        strcmp(only, "live-scale-owed") == 0 ||
+                                        strcmp(only, "live-scale-heavy") == 0 ||
+                                        strcmp(only, "live-scale-slow") == 0 ||
+                                        strcmp(only, "live-scale-last") == 0 ||
+                                        strcmp(only, "live-scale-lower") == 0 ||
+                                        strcmp(only, "live-scale-same") == 0 ||
+                                        strcmp(only, "live-scale-lost") == 0);
+        if ((twin_arg || twin_key || depth_arg || ssaa_arg || lines_mode || live_scale) && !authentic && !ace_init_spec(spec, NULL)) {
+            fprintf(stderr, "gpu coherence selftest: FAIL the Ace line for the host twin, depth=32, "
+                    "supersampling, smooth lines or live-scale was refused\n");
             free(arena);
             return 1;
         }
@@ -523,6 +672,15 @@ int main(int argc, char **argv) {
      * pipelines or Ace Mode resources) is the project's failure, not an environment skip. */
     const int gpu_started = gegpu_init();
 #ifdef SR_GPU_COHERENCE_SELFTEST
+    {
+        const char *check = getenv("SR_GPU_STARTUP_CHECK");
+        if (check && strcmp(check, "fail") == 0) {
+            const int ok = gegpu_selftest_startup_fail(gpu_started);
+            sdl3vk_shutdown();
+            free(arena);
+            return ok && validation_clean() ? 0 : 1;
+        }
+    }
     if (twin_refusal) {
         const int ok = gpu_started == (twin_refusal < 7) &&
                        gegpu_selftest_twin_refusal_check(twin_refusal, twin_event_path);
@@ -567,7 +725,7 @@ int main(int argc, char **argv) {
 #endif
 #if !defined(SR_GPU_ACE_SELFTEST) && !defined(SR_GPU_TEXSCALE_SELFTEST) && !defined(SR_GPU_MIPS_SELFTEST)
     /* Ace Mode off (A2, src/rt/ace.h): every cell above ran with no anisotropic sampler,
-     * and the texture pool kept its MAX_TEX sets. */
+     * and the texture pool kept one set per cache entry. */
     {
         GeGpuAceStats ace;
         gegpu_ace_stats(&ace);
@@ -582,6 +740,15 @@ int main(int argc, char **argv) {
     }
 #endif
     gegpu_shutdown();
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    {
+        const int held = gegpu_selftest_init_left();
+        if (held) {
+            fprintf(stderr, "gpu coherence selftest: FAIL %d objects are still held after gegpu_shutdown\n", held);
+            ok = 0;
+        }
+    }
+#endif
     sdl3vk_shutdown();
     free(arena);
     if (!validation_clean()) ok = 0;

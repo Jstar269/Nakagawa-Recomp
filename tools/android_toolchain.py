@@ -4,16 +4,17 @@
 
 The APK ships clang, lld and a sysroot for aarch64-linux-android29, all built by the project;
 nothing comes from the Android NDK (android/toolchain/PROVENANCE.md). One LLVM release tarball,
-checked against its pinned SHA-256, is built three times:
+checked against its pinned SHA-256, supplies the source:
 
-1. host: clang, lld and the LLVM binary tools for the build machine, by its C++ compiler;
+1. host: clang, lld and the LLVM binary tools for the build machine. With --host-prebuilt,
+   LLVM supplies those programs and the build machine compiles only the TableGen tools;
 2. sysroot: tools/android_sysroot.py, with the host clang compiling the crt objects and stubs;
 3. runtimes: compiler-rt builtins, libunwind, libc++abi and libc++, static, by the host clang;
 4. device: clang and lld for Android, by the host clang, linked against those runtimes. The
    build refuses a binary that holds the NDK's libc++ (its inline namespace is `__ndk1`).
 5. make: GNU make 4.4.1 from its pinned release tarball, configured for the device and
    compiled by the host clang with make's own build.sh;
-6. python: the official CPython 3.15.2 Android release, checked by SHA-256 and shipped
+6. python: the official CPython 3.15.3 Android release, checked by SHA-256 and shipped
    unchanged, and libnk_python.so (android/toolchain/nk_python_launcher.c) built against it.
 
 `stage` then writes what the APK carries (Android runs only lib*.so files from an app's native
@@ -29,23 +30,49 @@ library folder):
   CREDITS.md and every component's licence text; stage_project_notices);
 - `toolchain-manifest.json`, listing every file's SHA-256.
 
-Each stage writes into its own folder under --work. Its stamps (`.inputs` when it starts,
-`.done` when it finishes) record every input of the build (Config.inputs(): the pinned versions
-and SHA-256s, bionic's commit and the pinned sysroot inputs, the API level, the configure
-options, the host compilers and the Python launcher's source). A stage runs only when the inputs
-it is built from (STAGE_INPUTS: its own fields and the stages it reads) differ from the ones its
-`.done` records, so an interrupted build resumes, and a stage folder whose inputs differ is
-cleared and built again: a pin bump that reuses --work never ships the old binaries under the new
-pins. clang, lld and the runtimes are built against the sysroot's C library and stub
-libraries, so a pin of a title-only sysroot input (android_sysroot.title_only: jni.h,
-android/log.h, the Vulkan headers, the licence texts) rebuilds the sysroot, make and Python, not
-clang; their configure logs and `ninja -t deps` then show the runtimes and the device build read
-none of those files, or the build stops (check_title_only_unread). `stage` empties --out first and refuses a non-empty
---out that this tool did not write. `--jobs` caps the compile jobs; links run one at a time, as
-one LLVM link can take several GB.
+Each stage writes into its own folder under --work. The folder's `.done` stamp holds the stage's
+identity (Config.identities()): the stage's own inputs, and the identity of every stage whose output
+it reads. A stage runs only when that stamp is missing or differs, so an interrupted build
+resumes, and a change rebuilds the stages built from it and no others. A stage folder that another
+identity wrote is cleared and built again, so a pin bump that reuses --work never ships the old
+binaries under the new pins.
+
+The identities are taken once, before the first stage. An input that changes while the build runs is
+therefore never recorded as built: finished stages keep the identity they were built from, and a
+stage whose own inputs are no longer the recorded ones stops the build (check_inputs()). The next
+run continues from the finished stages that the change does not reach.
+
+    stage        its own inputs                                             reads
+    -----------  ---------------------------------------------------------  -----------------------
+    llvm-source  LLVM's version and SHA-256                                 -
+    host         configure command, targets; C and C++ compiler, cmake,     llvm-source
+                 ninja, optional host archive and attestation pins, tools
+    sysroot      bionic's commit, every pin in sysroot-inputs.json, the     host
+                 API level, android_sysroot.py, android_stubgen.py; git
+    runtimes     configure command, library folder; cmake, ninja            llvm-source host sysroot
+    device       configure command, targets; cmake, ninja                   llvm-source host sysroot
+                                                                            runtimes
+    make-source  make's version and SHA-256                                 -
+    make         configure command; sh                                      make-source host sysroot
+                                                                            runtimes
+    python       CPython's version and SHA-256, nk_python_launcher.c, its   host sysroot runtimes
+                 link command
+
+After a semicolon: the programs the stage starts, each by name, path and SHA-256, so a compiler
+updated under the same name counts. A command is recorded whole, with its flags and folders; a
+--work that was moved is therefore built again. Where it is unclear whether a stage reads an input,
+the input counts: a needless rebuild costs hours, a missed one leaves a wrong toolchain that
+nobody notices. Not inputs: the paths of the tarballs, the bionic clone and --extra (the content is
+checked against its pin), and --jobs. Three things can change the output and are not recorded either:
+environment variables (LDFLAGS, say, reaches the host link on Linux), the programs that the named
+ones start themselves (as, ld, the tools make's configure runs), and the steps written in this file
+around those commands. After changing one of them, start with an empty --work.
+
+`stage` always runs. It empties --out first and refuses a non-empty --out that this tool did not
+write. `--jobs` caps the compile jobs; links run one at a time, as one LLVM link can take several GB.
 
 A second mode, `--build-tree OUT --repo REPO --sdl3-include DIR --sdl3-ttf-include DIR`, takes
-none of the toolchain arguments. It writes the two archives the phone builds a package from,
+none of the toolchain arguments. It writes the two archives a device builds a package from,
 deterministically (same fixed metadata as the sysroot tar): `build-tree.tar`, laid out as an
 install (package_notices.runtime_source_commit): the git-tracked files of REPO the title
 build needs (build_tree_selected) under `source/`, and beside it `.nakagawa-install.json`
@@ -61,6 +88,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -73,11 +101,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import android_sysroot  # noqa: E402
 
-LLVM_VERSION = "21.1.8"
+LLVM_VERSION = "23.1.8"
 LLVM_TARBALL = f"llvm-project-{LLVM_VERSION}.src.tar.xz"
 LLVM_URL = f"https://github.com/llvm/llvm-project/releases/download/llvmorg-{LLVM_VERSION}/{LLVM_TARBALL}"
-LLVM_SHA256 = "4633a23617fa31a3ea51242586ea7fb1da7140e426bd62fc164261fe036aa142"
+LLVM_SHA256 = "3c29e3e3f31b01df916fabbbf3590bb1901e6e88f96daa1891f9722a33916433"
 CLANG_MAJOR = LLVM_VERSION.split(".")[0]
+
+# Official x64 archives, their SHA-256 and the SHA-256 of the matching .jsonl attestation.
+# llvmorg-23.1.8 has Windows ARM64 only. Never substitute another target or release.
+HOST_PREBUILTS = {
+    "Linux": ("LLVM-23.1.8-Linux-X64.tar.xz",
+              "086f7f95f2273575072ad9adaabb5336eaa81ea3a9636543c08ef956de4e3d9e",
+              "ef3e55f5b900357a85d9bc39f62096d9079079573d32b7ae25dbfebbff7dae09"),
+}
+HOST_PROGRAMS = ("clang", "clang++", "ld.lld", "lld", "llvm-ar", "llvm-ranlib", "llvm-readobj",
+                 "llvm-objcopy", "llvm-nm", "llvm-strip", "llvm-readelf")
+HOST_TABLEGEN = ("llvm-min-tblgen", "llvm-tblgen", "clang-tblgen")
 
 MAKE_VERSION = "4.4.1"
 MAKE_TARBALL = f"make-{MAKE_VERSION}.tar.gz"
@@ -90,26 +129,26 @@ MAKE_CONFIGURE = (
     "--disable-dependency-tracking", "--disable-posix-spawn",
 )
 
-PYTHON_VERSION = "3.15.2"
+PYTHON_VERSION = "3.15.3"
 PYTHON_MINOR = ".".join(PYTHON_VERSION.split(".")[:2])
 PYTHON_TARBALL = f"python-{PYTHON_VERSION}-aarch64-linux-android.tar.gz"
 PYTHON_URL = f"https://www.python.org/ftp/python/{PYTHON_VERSION}/{PYTHON_TARBALL}"
-PYTHON_SHA256 = "cfd4f0fdaff465ba62ebf3c3df2c8c410d0802fef3f98897082460df704cfef6"
+PYTHON_SHA256 = "d15c5fd798d5e159754a75ac7a20af3915a6204f2afa49fbc82b49eb367dbdeb"
 #: The licences of the libraries the CPython release bundles, which its LICENSE.txt does not
 #: hold: (file under --extra, SHA-256, upstream URL at the pinned tag). Doc/license.rst lists
 #: the software incorporated into CPython itself (expat, libffi, libmpdec, mimalloc, zlib and
 #: the rest); SQLite 3.53.4 is in the public domain.
 PYTHON_NOTICES = (
     ("pylic/cpython-license.rst", "0d4c04850f7320219853c3c9d20cf9d2c6916524030e147f220f2b96b5ae8aeb",
-     "https://raw.githubusercontent.com/python/cpython/v3.15.2/Doc/license.rst"),
+     "https://raw.githubusercontent.com/python/cpython/v3.15.3/Doc/license.rst"),
     ("pylic/openssl-LICENSE.txt", "7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a",
-     "https://raw.githubusercontent.com/openssl/openssl/openssl-3.5.9/LICENSE.txt"),
+     "https://raw.githubusercontent.com/openssl/openssl/openssl-3.5.10/LICENSE.txt"),
     ("pylic/bzip2-LICENSE", "c6dbbf828498be844a89eaa3b84adbab3199e342eb5cb2ed2f0d4ba7ec0f38a3",
      "https://sourceware.org/git/?p=bzip2.git;a=blob_plain;f=LICENSE;hb=bzip2-1.0.8"),
     ("pylic/xz-COPYING", "29a1e305b2e34eefe5d4602d00cde1d528b71c5d9f2eec5106972cf6ddb6f73f",
      "https://raw.githubusercontent.com/tukaani-project/xz/v5.4.6/COPYING"),
     ("pylic/zstd-LICENSE", "7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8",
-     "https://raw.githubusercontent.com/facebook/zstd/v1.5.7/LICENSE"),
+     "https://raw.githubusercontent.com/facebook/zstd/v1.6.0/LICENSE"),
 )
 PYTHON_LAUNCHER = Path(__file__).resolve().parent.parent / "android" / "toolchain" / "nk_python_launcher.c"
 
@@ -133,8 +172,21 @@ LLVM_COMMON = (
     "-DCLANG_ENABLE_STATIC_ANALYZER=OFF", "-DCLANG_PLUGIN_SUPPORT=OFF",
     "-DLLVM_PARALLEL_LINK_JOBS=1",
 )
+#: The stages in build order, and for each the stages whose output it reads. make and Python's
+#: launcher read the runtimes too: clang links its builtins, from Config.resource, into both.
+STAGE_READS = {
+    "llvm-source": (),
+    "host": ("llvm-source",),
+    "sysroot": ("host",),
+    "runtimes": ("llvm-source", "host", "sysroot"),
+    "device": ("llvm-source", "host", "sysroot", "runtimes"),
+    "make-source": (),
+    "make": ("make-source", "host", "sysroot", "runtimes"),
+    "python": ("host", "sysroot", "runtimes"),
+}
 HOST_TOOLS = ("clang", "lld", "clang-resource-headers", "llvm-ar", "llvm-ranlib", "llvm-readobj",
               "llvm-objcopy", "llvm-nm", "llvm-strip", "llvm-readelf")
+DEVICE_TARGETS = ("clang", "lld", "clang-resource-headers")
 RUNTIMES = (
     "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY",
     "-DLLVM_ENABLE_RUNTIMES=compiler-rt;libunwind;libcxxabi;libcxx",
@@ -171,7 +223,7 @@ LLVM_THIRD_PARTY_FILES = (
 #: ... and notices that live only in a compiled source file's header: (path, first line,
 #: last line, text the excerpt must hold). They are joined into THIRD-PARTY-NOTICES.txt.
 LLVM_THIRD_PARTY_EXCERPTS = (
-    ("libcxx/src/charconv.cpp", 29, 33, "Copyright (c) Microsoft Corporation."),
+    ("libcxx/src/charconv.cpp", 33, 37, "Copyright (c) Microsoft Corporation."),
     ("libcxx/src/ryu/d2fixed.cpp", 9, 37, "Copyright 2018 Ulf Adams"),
     ("libcxx/src/ryu/d2s.cpp", 9, 37, "Copyright 2018 Ulf Adams"),
     ("libcxx/src/ryu/f2s.cpp", 9, 37, "Copyright 2018 Ulf Adams"),
@@ -195,6 +247,15 @@ class ToolchainError(RuntimeError):
     """An input is not the pinned one, or a stage failed; the message says which."""
 
 
+def host_pin() -> tuple[str, str, str]:
+    system, machine = platform.system(), platform.machine()
+    pin = HOST_PREBUILTS.get(system)
+    if machine.lower() not in ("amd64", "x86_64") or not pin or f"-{LLVM_VERSION}-" not in pin[0]:
+        raise ToolchainError(f"--host-prebuilt: no {system} {machine} pin for LLVM {LLVM_VERSION}. "
+                             "Leave out --host-prebuilt to build from source.")
+    return pin
+
+
 @dataclass(frozen=True)
 class Config:
     llvm_tarball: Path
@@ -209,6 +270,7 @@ class Config:
     make_tarball: Path
     sh: str
     python_tarball: Path
+    host_prebuilt: Path | None = None
 
     @property
     def src(self) -> Path:
@@ -225,7 +287,13 @@ class Config:
 
     @property
     def host_bin(self) -> Path:
+        if self.host_prebuilt:
+            return self.build / "host" / "release" / host_pin()[0].removesuffix(".tar.xz") / "bin"
         return self.build / "host" / "bin"
+
+    @property
+    def host_targets(self) -> tuple[str, ...]:
+        return HOST_TABLEGEN if self.host_prebuilt else HOST_TOOLS
 
     @property
     def sysroot(self) -> Path:
@@ -238,22 +306,46 @@ class Config:
     def tool(self, name: str) -> str:
         return str(self.host_bin / f"{name}{EXE}")
 
-    def inputs(self) -> dict[str, object]:
-        """Every input of the build, as each stage folder's stamps record it (stage_identity
-        picks each stage's own)."""
-        return {
-            "llvm": [LLVM_VERSION, LLVM_SHA256], "make": [MAKE_VERSION, MAKE_SHA256],
-            "python": [PYTHON_VERSION, PYTHON_SHA256], "bionic": android_sysroot.BIONIC_COMMIT,
-            "sysroot_inputs": android_sysroot.load_pins(), "api": API, "triple": TRIPLE,
-            "llvm_common": list(LLVM_COMMON), "host_tools": list(HOST_TOOLS),
-            "runtimes": list(RUNTIMES), "device_link": DEVICE_LINK,
-            "make_configure": list(MAKE_CONFIGURE), "host_cc": self.host_cc,
-            "host_cxx": self.host_cxx, "python_launcher": sha256_file(PYTHON_LAUNCHER),
-        }
+    def own_inputs(self, stage: str) -> dict[str, object]:
+        """What *stage* is built from besides the stages it reads: the module docstring's table."""
+        if stage == "llvm-source":
+            return {"llvm": [LLVM_VERSION, LLVM_SHA256]}
+        if stage == "host":
+            inputs: dict[str, object] = {
+                "configure": host_configure(self), "targets": list(self.host_targets),
+                "programs": _programs(self.host_cc, self.host_cxx, self.cmake, self.ninja)}
+            if self.host_prebuilt:
+                inputs["prebuilt"] = [host_pin(), HOST_PROGRAMS]
+            return inputs
+        if stage == "sysroot":
+            scripts = (android_sysroot.__file__, android_sysroot.android_stubgen.__file__)
+            return {"bionic": android_sysroot.BIONIC_COMMIT, "pins": android_sysroot.load_pins(),
+                    "api": API, "scripts": {Path(path).name: sha256_file(Path(path)) for path in scripts},
+                    "programs": _programs("git")}
+        if stage == "runtimes":
+            return {"configure": runtimes_configure(self), "library_folder": SYSROOT_LIB,
+                    "programs": _programs(self.cmake, self.ninja)}
+        if stage == "device":
+            return {"configure": device_configure(self), "targets": list(DEVICE_TARGETS),
+                    "programs": _programs(self.cmake, self.ninja)}
+        if stage == "make-source":
+            return {"make": [MAKE_VERSION, MAKE_SHA256]}
+        if stage == "make":
+            return {"configure": make_configure(self)[0], "programs": _programs(self.sh)}
+        if stage == "python":
+            # The libraries the link also names come from the pinned release.
+            return {"python": [PYTHON_VERSION, PYTHON_SHA256], "launcher": sha256_file(PYTHON_LAUNCHER),
+                    "link": python_launcher_command(self, [])}
+        raise ValueError(f"no stage {stage!r}")
 
-    def identity(self, stage: str) -> str:
-        """The inputs *stage* is built from, as text (stage_identity of inputs())."""
-        return stage_identity(stage, self.inputs())
+    def identities(self) -> dict[str, str]:
+        """Each stage's identity: its own inputs, and the SHA-256 of the identity of each stage it reads."""
+        found: dict[str, str] = {}
+        for stage, reads in STAGE_READS.items():
+            document = {"stage": stage, "inputs": self.own_inputs(stage),
+                        "reads": {name: hashlib.sha256(found[name].encode()).hexdigest() for name in reads}}
+            found[stage] = json.dumps(document, indent=2, sort_keys=True) + "\n"
+        return found
 
     def prefix_map_args(self) -> list[str]:
         """Build paths out of the binaries: the source and work folders get fixed names."""
@@ -272,6 +364,15 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _programs(*commands: str) -> list[list[str | None]]:
+    """Each of *commands* as [name, path, SHA-256] of the file it starts; None for one not found."""
+    found: list[list[str | None]] = []
+    for command in commands:
+        path = shutil.which(command)
+        found.append([command, path, sha256_file(Path(path)) if path else None])
+    return found
+
+
 def verify_tarball(path: Path, expected: str = LLVM_SHA256, url: str = LLVM_URL) -> None:
     if not path.is_file():
         raise ToolchainError(f"{path}: missing; fetch {url}")
@@ -280,136 +381,52 @@ def verify_tarball(path: Path, expected: str = LLVM_SHA256, url: str = LLVM_URL)
         raise ToolchainError(f"{path}: sha256 {actual}, pinned {expected}")
 
 
-#: Per stage: the fields of Config.inputs() it is built from, and the stages whose outputs it
-#: reads ("libc" is the C library part of the sysroot, _libc_inputs). A stage's identity
-#: includes those stages' identities, so a change reaches every stage built from it.
-STAGE_INPUTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
-    "source": (("llvm",), ()),
-    "host": (("llvm", "llvm_common", "host_tools", "host_cc", "host_cxx"), ("source",)),
-    # The crt objects are compiled by the host clang; the archive holds every pinned input.
-    "sysroot": (("bionic", "sysroot_inputs", "api", "triple"), ("host",)),
-    "rt": (("runtimes", "api", "triple"), ("source", "host", "libc")),
-    "device": (("llvm_common", "device_link", "api", "triple"), ("source", "host", "rt", "libc")),
-    "make-source": (("make",), ()),
-    "make": (("make_configure", "api", "triple"), ("make-source", "host", "sysroot")),
-    "python": (("python", "python_launcher", "api", "triple"), ("host", "sysroot")),
-}
-
-
-def _libc_inputs(document: dict[str, object]) -> dict[str, object]:
-    """The sysroot the compilers are built against: bionic, and every pinned input that is
-    not title-only (the stub libraries' symbol files)."""
-    pins = document["sysroot_inputs"]
-    if not isinstance(pins, dict):
-        raise TypeError("sysroot_inputs is not a table")
-    return {"bionic": document["bionic"], "api": document["api"], "triple": document["triple"],
-            "pins": {name: pin for name, pin in pins.items() if not android_sysroot.title_only(name)}}
-
-
-def stage_identity(stage: str, document: dict[str, object]) -> str:
-    """The inputs *stage* is built from, picked out of a Config.inputs() *document*, as text.
-
-    KeyError when *document* lacks one (a stamp older than that input): never equal to a
-    current identity, so that stage is built again.
-    """
-    fields, reads = STAGE_INPUTS[stage]
-    picked: dict[str, object] = {name: document[name] for name in fields}
-    for name in reads:
-        picked[f"stage:{name}"] = (_libc_inputs(document) if name == "libc"
-                                   else json.loads(stage_identity(name, document)))
-    return json.dumps(picked, indent=2, sort_keys=True) + "\n"
-
-
 def _stamp(path: Path) -> str | None:
     return path.read_text(encoding="utf-8") if path.is_file() else None
 
 
-def _inputs_text(cfg: Config) -> str:
-    return json.dumps(cfg.inputs(), indent=2, sort_keys=True) + "\n"
+def _done(folder: Path, identity: str) -> bool:
+    """True when *folder* holds a finished stage built from *identity*."""
+    return _stamp(folder / ".done") == identity
 
 
-def _stamp_matches(path: Path, stage: str, cfg: Config) -> bool:
-    """True when the stamp at *path* records the inputs *stage* is built from today."""
-    text = _stamp(path)
-    if text is None:
-        return False
-    try:
-        document = json.loads(text)
-        return isinstance(document, dict) and stage_identity(stage, document) == cfg.identity(stage)
-    except (ValueError, KeyError, TypeError):
-        return False   # an old bare stamp, or one without an input this stage now reads
+def _start(folder: Path, identity: str) -> None:
+    """Make *folder* ready for a stage built from *identity*.
 
-
-def _done(folder: Path, stage: str, cfg: Config) -> bool:
-    """True when *folder* holds a finished *stage* built from the inputs it is built from today."""
-    return _stamp_matches(folder / ".done", stage, cfg)
-
-
-def _start(folder: Path, stage: str, cfg: Config) -> None:
-    """Make *folder* ready for *stage* built from today's inputs.
-
-    A folder that other inputs started, or that records none, is cleared: its files were
-    built from them. One started from the same inputs is kept, so an interrupted stage resumes.
+    A folder that another identity started, or that records none, is cleared: its files were
+    built from other inputs. One this identity started is kept, so an interrupted stage resumes.
+    The stamps go first: a folder whose clearing stopped half way must not count as finished.
     """
-    if folder.exists() and not _stamp_matches(folder / ".inputs", stage, cfg):
+    (folder / ".done").unlink(missing_ok=True)
+    if folder.exists() and _stamp(folder / ".inputs") != identity:
+        (folder / ".inputs").unlink(missing_ok=True)
         shutil.rmtree(folder)
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / ".inputs").write_text(_inputs_text(cfg), encoding="utf-8", newline="\n")
+    (folder / ".inputs").write_text(identity, encoding="utf-8", newline="\n")
 
 
-def _mark(folder: Path, cfg: Config) -> None:
-    (folder / ".done").write_text(_inputs_text(cfg), encoding="utf-8", newline="\n")
+def _mark(folder: Path, identity: str) -> None:
+    (folder / ".done").write_text(identity, encoding="utf-8", newline="\n")
 
 
-def check_title_only_unread(cfg: Config, folder: Path, log: Path) -> None:
-    """Stop when the build in *folder* read a title-only sysroot file: a header a configure
-    check looked for (CMakeConfigureLog.yaml) or a file a compile read (`ninja -t deps`).
-
-    The runtimes and the device build are not rebuilt for a change of those files
-    (STAGE_INPUTS), which holds only while they read none of them.
-    """
-    configure_log = folder / "CMakeFiles" / "CMakeConfigureLog.yaml"
-    if not configure_log.is_file():
-        raise ToolchainError(f"{configure_log} is missing (CMake 3.26 or later writes it), so "
-                             "nothing shows the configure looked for no title-only header")
-    checks = configure_log.read_text(encoding="utf-8", errors="replace")
-    for name in android_sysroot.title_only_includes():
-        if name in checks:
-            raise ToolchainError(f"{configure_log} names {name}, a title-only sysroot header, so "
-                                 "the stage's stamp must name that input (STAGE_INPUTS)")
-    # A dependency line is indented and names a file, absolute or from the build folder; the
-    # sysroot's files are the ones under a folder of the sysroot's name. -n: read the logs
-    # without opening them for writing, which can compact them.
-    marker = f"/{cfg.sysroot.name}/"
-    log.parent.mkdir(parents=True, exist_ok=True)
-    with log.open("wb") as handle:
-        result = subprocess.run([cfg.ninja, "-C", str(folder), "-n", "-t", "deps"], stdout=handle,
-                                stderr=subprocess.STDOUT, check=False)
-    if result.returncode != 0:
-        raise ToolchainError(f"ninja -t deps in {folder} failed ({result.returncode}); see {log}")
-    with log.open("r", encoding="utf-8", errors="replace") as lines:
-        for line in lines:
-            if not line.startswith(" "):
-                continue
-            path = "/" + line.strip().replace("\\", "/")
-            if marker in path and android_sysroot.title_only_path(path.rsplit(marker, 1)[1]):
-                raise ToolchainError(f"{folder}: the build read {line.strip()}, a title-only sysroot "
-                                     "file, so its stamp must name that input (STAGE_INPUTS)")
+def check_inputs(cfg: Config, stage: str, identity: str) -> None:
+    """Refuse to build *stage* once its own inputs are no longer the ones *identity* records."""
+    recorded = json.loads(identity)["inputs"]
+    current = json.loads(json.dumps(cfg.own_inputs(stage)))
+    changed = sorted(name for name in recorded if recorded[name] != current[name])
+    if changed:
+        raise ToolchainError(f"{stage}: inputs changed while the build ran ({', '.join(changed)}); "
+                             "start it again, finished stages are kept")
 
 
-def _reuse_or_start(folder: Path, stage: str, cfg: Config) -> bool:
-    """True when *folder* holds *stage* built from today's inputs (nothing to do); else start it.
-
-    A stage finished under other title-only sysroot pins is reused once check_title_only_unread
-    shows it read none of them; its `.done` then records today's inputs.
-    """
-    if _done(folder, stage, cfg):
-        if _stamp(folder / ".done") != _inputs_text(cfg):
-            check_title_only_unread(cfg, folder, cfg.work / "logs" / f"{stage}-deps.log")
-            _mark(folder, cfg)
-        return True
-    _start(folder, stage, cfg)
-    return False
+def _finish(cfg: Config, stage: str, folder: Path, identity: str) -> None:
+    """Stamp *folder* as finished, unless an input changed under the stage: then none of it is kept."""
+    try:
+        check_inputs(cfg, stage, identity)
+    except ToolchainError:
+        (folder / ".inputs").unlink(missing_ok=True)   # so the next _start() clears it
+        raise
+    _mark(folder, identity)
 
 
 def _run(command: list[str], log: Path, what: str, cwd: Path | None = None,
@@ -423,18 +440,19 @@ def _run(command: list[str], log: Path, what: str, cwd: Path | None = None,
         raise ToolchainError(f"{what} failed ({result.returncode}); see {log}:\n{tail}")
 
 
-def extract_source(cfg: Config) -> None:
-    if _done(cfg.src, "source", cfg):
+def extract_source(cfg: Config, identities: dict[str, str]) -> None:
+    identity = identities["llvm-source"]
+    if _done(cfg.src, identity):
         return
     verify_tarball(cfg.llvm_tarball)
-    _start(cfg.src, "source", cfg)
+    _start(cfg.src, identity)
     target = cfg.src.parent
     target.mkdir(parents=True, exist_ok=True)
     with tarfile.open(cfg.llvm_tarball) as tar:
         tar.extractall(target, filter="data")
     if not (cfg.src / "llvm" / "CMakeLists.txt").is_file():
         raise ToolchainError(f"{cfg.llvm_tarball}: no llvm/CMakeLists.txt under {cfg.src.name}")
-    _mark(cfg.src, cfg)
+    _mark(cfg.src, identity)
 
 
 def host_configure(cfg: Config) -> list[str]:
@@ -485,7 +503,7 @@ def device_configure(cfg: Config) -> list[str]:
         *cross_common(cfg), *LLVM_COMMON,
         f"-DCMAKE_C_FLAGS={flags}", f"-DCMAKE_CXX_FLAGS={flags} -stdlib=libc++",
         f"-DCMAKE_EXE_LINKER_FLAGS={DEVICE_LINK}", f"-DCMAKE_SHARED_LINKER_FLAGS={DEVICE_LINK}",
-        f"-DLLVM_HOST_TRIPLE={TRIPLE}", f"-DLLVM_NATIVE_TOOL_DIR={cfg.host_bin}",
+        f"-DLLVM_HOST_TRIPLE={TRIPLE}", f"-DLLVM_NATIVE_TOOL_DIR={cfg.build / 'host' / 'bin'}",
         "-DLLVM_ENABLE_LIBCXX=ON",
     ]
 
@@ -503,21 +521,87 @@ def check_no_ndk_runtime(data: bytes, binary: str) -> None:
         raise ToolchainError(f"{binary}: no std::__1 type names, so not linked with the project's libc++")
 
 
-def stage_host(cfg: Config) -> None:
+def verify_host_prebuilt(archive: Path) -> None:
+    name, digest, attestation = host_pin()
+    url = LLVM_URL.removesuffix(LLVM_TARBALL) + name
+    bundle = Path(f"{archive}.jsonl")
+    verify_tarball(archive, digest, url)
+    verify_tarball(bundle, attestation, url + ".jsonl")
+    signer = ("https://github.com/llvm/llvm-project/.github/workflows/"
+              f"release-binaries.yml@refs/tags/llvmorg-{LLVM_VERSION}")
+    try:
+        result = subprocess.run(["gh", "attestation", "verify", str(archive), "--bundle", str(bundle),
+                                 "--repo", "llvm/llvm-project", "--cert-identity", signer],
+                                capture_output=True, text=True, check=False)
+    except OSError as error:
+        raise ToolchainError(f"{archive}: cannot check LLVM attestation with gh: {error}") from error
+    if result.returncode:
+        raise ToolchainError(f"{archive}: LLVM attestation failed: {result.stderr.strip()}")
+
+
+def unpack_host_prebuilt(archive: Path, target: Path) -> None:
+    """Keep the release separate from CMake's outputs. A retry starts with an empty tree."""
+    root = host_pin()[0].removesuffix(".tar.xz")
+    programs = {f"{root}/bin/{name}{EXE}" for name in (*HOST_PROGRAMS, f"clang-{CLANG_MAJOR}")}
+    headers = f"{root}/lib/clang/{CLANG_MAJOR}/include/"
+
+    def select(member: tarfile.TarInfo, dest: str) -> tarfile.TarInfo | None:
+        name = member.name
+        if (not (name == root or name.startswith(root + "/")) or ".." in name.split("/")
+                or "\\" in name or ":" in name):
+            raise ToolchainError(f"{archive}: unsafe path {name}")
+        if name in programs or name.startswith(headers):
+            return tarfile.data_filter(member, dest)
+        return None
+
+    if target.exists():
+        shutil.rmtree(target)
+    target.mkdir()
+    try:
+        with tarfile.open(archive) as tar:
+            tar.extractall(target, filter=select)
+    except tarfile.TarError as error:
+        raise ToolchainError(f"{archive}: unsafe or damaged archive: {error}") from error
+    for name in HOST_PROGRAMS:
+        program = target / root / "bin" / f"{name}{EXE}"
+        if not program.is_file() or not os.access(program, os.X_OK):
+            raise ToolchainError(f"{archive}: missing executable {program.name}")
+    if not (target / headers / "stddef.h").is_file():
+        raise ToolchainError(f"{archive}: missing clang headers under {headers}")
+    for name, banner in (("clang", "clang version"), ("ld.lld", "LLD")):
+        program = target / root / "bin" / f"{name}{EXE}"
+        result = subprocess.run([str(program), "--version"], capture_output=True, text=True, check=False)
+        expected = [*banner.split(), LLVM_VERSION]
+        if result.returncode or result.stdout.split()[:len(expected)] != expected:
+            raise ToolchainError(f"{program}: expected {banner} {LLVM_VERSION}, got {result.stdout.strip()!r}")
+
+
+def stage_host(cfg: Config, identities: dict[str, str]) -> None:
     folder = cfg.build / "host"
-    if _done(folder, "host", cfg):
+    identity = identities["host"]
+    if cfg.host_prebuilt:
+        verify_host_prebuilt(cfg.host_prebuilt)
+    if _done(folder, identity):
         return
-    _start(folder, "host", cfg)
+    check_inputs(cfg, "host", identity)
+    _start(folder, identity)
+    if cfg.host_prebuilt:
+        unpack_host_prebuilt(cfg.host_prebuilt, folder / "release")
     _run(host_configure(cfg), cfg.work / "logs" / "host-configure.log", "host configure")
-    _run([cfg.ninja, "-C", str(folder), f"-j{cfg.jobs}", *HOST_TOOLS],
+    _run([cfg.ninja, "-C", str(folder), f"-j{cfg.jobs}", *cfg.host_targets],
          cfg.work / "logs" / "host-build.log", "host build")
-    _mark(folder, cfg)
+    _finish(cfg, "host", folder, identity)
 
 
-def stage_sysroot(cfg: Config) -> None:
-    if _done(cfg.sysroot, "sysroot", cfg):
+def stage_sysroot(cfg: Config, identities: dict[str, str]) -> None:
+    identity = identities["sysroot"]
+    if _done(cfg.sysroot, identity):
         return
-    _start(cfg.sysroot, "sysroot", cfg)
+    check_inputs(cfg, "sysroot", identity)
+    # The runtimes stage puts libc++ into the sysroot folder, which is cleared here, so it runs
+    # again even when its own stamp matches (pins changed, the build was stopped, pins put back).
+    (cfg.build / "rt" / ".done").unlink(missing_ok=True)
+    _start(cfg.sysroot, identity)
     tar_path = cfg.build / "sysroot.tar"
     files = android_sysroot.read_bionic(cfg.bionic)
     extra = android_sysroot.read_extra(cfg.extra, android_sysroot.load_pins())
@@ -540,18 +624,21 @@ def stage_sysroot(cfg: Config) -> None:
         target = cfg.sysroot / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(entry.data)
-    _mark(cfg.sysroot, cfg)
+    _finish(cfg, "sysroot", cfg.sysroot, identity)
 
 
-def stage_runtimes(cfg: Config) -> None:
+def stage_runtimes(cfg: Config, identities: dict[str, str]) -> None:
     folder = cfg.build / "rt"
     install = cfg.build / "rt-install"
-    if _reuse_or_start(folder, "rt", cfg):
+    identity = identities["runtimes"]
+    if _done(folder, identity):
         return
-    _start(install, "rt", cfg)
+    check_inputs(cfg, "runtimes", identity)
+    _start(folder, identity)
+    _start(install, identity)
     if cfg.resource.exists():
         shutil.rmtree(cfg.resource)
-    shutil.copytree(cfg.build / "host" / "lib" / "clang" / CLANG_MAJOR / "include",
+    shutil.copytree(cfg.host_bin.parent / "lib" / "clang" / CLANG_MAJOR / "include",
                     cfg.resource / "include")
     _run(runtimes_configure(cfg), cfg.work / "logs" / "rt-configure.log", "runtimes configure")
     _run([cfg.ninja, "-C", str(folder), f"-j{cfg.jobs}", "install"],
@@ -563,37 +650,31 @@ def stage_runtimes(cfg: Config) -> None:
     (linux / "aarch64").mkdir(parents=True)
     shutil.copyfile(builtins[0], linux / "libclang_rt.builtins-aarch64-android.a")
     shutil.copyfile(install / "lib" / "libunwind.a", linux / "aarch64" / "libunwind.a")
-    check_title_only_unread(cfg, folder, cfg.work / "logs" / "rt-deps.log")
-    install_libcxx(cfg)
-    _mark(folder, cfg)
-
-
-def install_libcxx(cfg: Config) -> None:
-    """libc++ goes where clang's Android driver looks for it: the sysroot. Only the device
-    build reads it; the shipped sysroot tar is C only. A copy that an interrupted run left is
-    replaced, so the stage resumes. The device stage installs it again: a sysroot rebuilt for a
-    title-only pin after the runtimes has none."""
-    install = cfg.build / "rt-install"
+    # libc++ goes where clang's Android driver looks for it: the sysroot. Only the device
+    # build reads it; the shipped sysroot tar is C only. A copy that an interrupted run left
+    # is replaced, so the stage resumes.
     libcxx_headers = cfg.sysroot / "usr" / "include" / "c++" / "v1"
     if libcxx_headers.exists():
         shutil.rmtree(libcxx_headers)
     shutil.copytree(install / "include" / "c++" / "v1", libcxx_headers)
     shutil.copyfile(install / "lib" / "libc++.a", cfg.sysroot / SYSROOT_LIB / "libc++.a")
+    _finish(cfg, "runtimes", folder, identity)
 
 
-def stage_device(cfg: Config) -> None:
+def stage_device(cfg: Config, identities: dict[str, str]) -> None:
     folder = cfg.build / "android"
-    if _reuse_or_start(folder, "device", cfg):
+    identity = identities["device"]
+    if _done(folder, identity):
         return
-    install_libcxx(cfg)
+    check_inputs(cfg, "device", identity)
+    _start(folder, identity)
     _run(device_configure(cfg), cfg.work / "logs" / "device-configure.log", "device configure")
-    _run([cfg.ninja, "-C", str(folder), f"-j{cfg.jobs}", "clang", "lld", "clang-resource-headers"],
+    _run([cfg.ninja, "-C", str(folder), f"-j{cfg.jobs}", *DEVICE_TARGETS],
          cfg.work / "logs" / "device-build.log", "device build")
     for name in ("clang", "lld"):
         binary = (folder / "bin" / name).resolve()
         check_no_ndk_runtime(binary.read_bytes(), str(binary))
-    check_title_only_unread(cfg, folder, cfg.work / "logs" / "device-deps.log")
-    _mark(folder, cfg)
+    _finish(cfg, "device", folder, identity)
 
 
 def make_configure(cfg: Config) -> tuple[list[str], dict[str, str]]:
@@ -627,25 +708,28 @@ def check_device_executable(data: bytes, binary: str, work: Path) -> None:
             raise ToolchainError(f"{binary}: holds the build path {path}")
 
 
-def stage_make(cfg: Config) -> None:
+def stage_make(cfg: Config, identities: dict[str, str]) -> None:
     """GNU make for the device: configure, then make's own build.sh, which needs no make."""
     folder = cfg.build / "make"
-    if _done(folder, "make", cfg):
+    identity = identities["make"]
+    if _done(folder, identity):
         return
-    if not _done(cfg.make_src, "make-source", cfg):
+    check_inputs(cfg, "make", identity)
+    source_identity = identities["make-source"]
+    if not _done(cfg.make_src, source_identity):
         verify_tarball(cfg.make_tarball, MAKE_SHA256, MAKE_URL)
-        _start(cfg.make_src, "make-source", cfg)
+        _start(cfg.make_src, source_identity)
         with tarfile.open(cfg.make_tarball) as tar:
             tar.extractall(cfg.make_src.parent, filter="data")
         if not (cfg.make_src / "configure").is_file():
             raise ToolchainError(f"{cfg.make_tarball}: no configure under {cfg.make_src.name}")
-        _mark(cfg.make_src, cfg)
-    _start(folder, "make", cfg)
+        _mark(cfg.make_src, source_identity)
+    _start(folder, identity)
     command, env = make_configure(cfg)
     _run(command, cfg.work / "logs" / "make-configure.log", "make configure", folder, env)
     _run([cfg.sh, "./build.sh"], cfg.work / "logs" / "make-build.log", "make build", folder, env)
     check_device_executable((folder / "make").read_bytes(), str(folder / "make"), cfg.work)
-    _mark(folder, cfg)
+    _finish(cfg, "make", folder, identity)
 
 
 def make_source_notice(reference: dict[str, object]) -> str:
@@ -789,13 +873,15 @@ def python_launcher_command(cfg: Config, libraries: list[str]) -> list[str]:
             "-Wl,--no-as-needed", *(f"-l:{name}" for name in libraries), "-Wl,--as-needed"]
 
 
-def stage_python(cfg: Config) -> None:
+def stage_python(cfg: Config, identities: dict[str, str]) -> None:
     """The CPython release's libraries and standard library, and the launcher built against them."""
     folder = cfg.build / "python"
-    if _done(folder, "python", cfg):
+    identity = identities["python"]
+    if _done(folder, identity):
         return
+    check_inputs(cfg, "python", identity)
     package = read_python_package(cfg.python_tarball)
-    _start(folder, "python", cfg)
+    _start(folder, identity)
     files = [*((f"lib/{name}", data) for name, data in package.libraries.items()),
              *package.headers.items(), ("LICENSE.txt", package.license)]
     for relative, data in files:
@@ -805,7 +891,7 @@ def stage_python(cfg: Config) -> None:
     _run(python_launcher_command(cfg, sorted(package.libraries)),
          cfg.work / "logs" / "python-launcher.log", "building the python launcher")
     check_device_executable((folder / "libnk_python.so").read_bytes(), "libnk_python.so", cfg.work)
-    _mark(folder, cfg)
+    _finish(cfg, "python", folder, identity)
 
 
 def _tree_entries(root: Path, prefix: str) -> dict[str, android_sysroot.Entry]:
@@ -826,7 +912,83 @@ def third_party_notices(src: Path) -> str:
     return "".join(parts)
 
 
-# --- the build tree the phone compiles a package from -------------------------------------
+MANIFEST = "toolchain-manifest.json"
+#: Present in --out while stage_output writes it; removed just before the manifest is written.
+PARTIAL = ".nk-toolchain-partial"
+
+
+def clear_out(out: Path) -> None:
+    """Empty *out* for stage_output, so nothing from an earlier run is listed or shipped.
+
+    Only a folder this tool wrote (it holds the manifest, or the stamp of an interrupted
+    stage_output) is cleared; any other non-empty folder is refused.
+    """
+    if out.exists():
+        if any(out.iterdir()) and not ((out / MANIFEST).is_file() or (out / PARTIAL).is_file()):
+            raise ToolchainError(f"{out}: not empty and holds no {MANIFEST}; refusing to clear it for --out")
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    (out / PARTIAL).write_text("stage_output did not finish\n", encoding="utf-8", newline="\n")
+
+
+def stage_output(cfg: Config, out: Path) -> dict[str, str]:
+    """The APK's files under *out*, which is emptied first (clear_out); returns {path: sha256}."""
+    clear_out(out)
+    libs = out / "jniLibs" / "arm64-v8a"
+    assets = out / "assets" / "toolchain"
+    libs.mkdir(parents=True)
+    assets.mkdir(parents=True)
+    device = cfg.build / "android"
+    for name, target in (("clang", "libnk_clang.so"), ("lld", "libnk_lld.so")):
+        shutil.copyfile((device / "bin" / name).resolve(), libs / target)  # linked stripped
+    shutil.copyfile(cfg.build / "make" / "make", libs / "libnk_make.so")
+    python = cfg.build / "python"
+    for library in sorted((python / "lib").glob("*.so")):
+        shutil.copyfile(library, libs / library.name)  # the CPython release's own binaries
+    shutil.copyfile(python / "libnk_python.so", libs / "libnk_python.so")
+    shutil.copyfile(python / "python-stdlib.tar", assets / "python-stdlib.tar")
+    (assets / "NOTICES" / "python").mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(python / "LICENSE.txt", assets / "NOTICES" / "python" / "LICENSE.txt")
+    for relative, digest, url in PYTHON_NOTICES:
+        name = relative.removeprefix("pylic/")
+        (assets / "NOTICES" / "python" / name).write_bytes(read_pinned(cfg.extra / relative, digest, url))
+    _run([cfg.tool("clang"), f"--target={TRIPLE}", f"--sysroot={cfg.sysroot}",
+          f"-resource-dir={cfg.resource}", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+          "-fPIE", "-pie", "-fuse-ld=lld", "-Wl,--build-id=sha1", "-s", *cfg.prefix_map_args(),
+          "-o", str(libs / LAUNCHER_NAMES[0]), str(LAUNCHER)],
+         cfg.work / "logs" / "launcher.log", "building the ld launcher")
+    for name in LAUNCHER_NAMES[1:]:
+        shutil.copyfile(libs / LAUNCHER_NAMES[0], libs / name)  # the same bytes under another role's name
+    shutil.copyfile(cfg.build / "sysroot.tar", assets / "sysroot.tar")
+    import package_notices  # the desktop packages' source reference; imported only to stage
+    stage_make_notices(cfg.make_src, assets / "NOTICES", package_notices.source_reference())
+    stage_project_notices(assets / "NOTICES")
+    notices = assets / "NOTICES" / "llvm"
+    for project in LLVM_LICENSED:
+        (notices / project).mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(cfg.src / project / "LICENSE.TXT", notices / project / "LICENSE.TXT")
+    for relative in LLVM_THIRD_PARTY_FILES:
+        (notices / relative).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(cfg.src / relative, notices / relative)
+    (notices / "THIRD-PARTY-NOTICES.txt").write_text(third_party_notices(cfg.src),
+                                                    encoding="utf-8", newline="\n")
+    resource = _tree_entries(device / "lib" / "clang" / CLANG_MAJOR / "include", "include")
+    resource.update(_tree_entries(cfg.resource / "lib", "lib"))
+    android_sysroot.write_archive(resource, assets / "clang-resource.tar")
+    (out / PARTIAL).unlink()
+    manifest = {path.relative_to(out).as_posix(): sha256_file(path)
+                for path in sorted(out.rglob("*")) if path.is_file() and path.name != MANIFEST}
+    document = {"llvm": LLVM_VERSION, "llvm_sha256": LLVM_SHA256,
+                "make": MAKE_VERSION, "make_sha256": MAKE_SHA256,
+                "python": PYTHON_VERSION, "python_sha256": PYTHON_SHA256,
+                "bionic": android_sysroot.BIONIC_COMMIT, "api": API, "files": manifest}
+    if cfg.host_prebuilt:
+        document["host_prebuilt"] = host_pin()
+    (out / MANIFEST).write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8", newline="\n")
+    return manifest
+
+
+# --- the build tree a device compiles a package from --------------------------------------
 
 BUILD_TREE_SOURCE = "build-tree.tar"
 #: The folder of build-tree.tar that holds the tracked files, as an install names it.
@@ -1022,7 +1184,7 @@ def write_build_tree(out: Path, repo: Path, sdl3_include: Path, sdl3_ttf_include
 
 def build_tree_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="android_toolchain.py",
-                                     description="Write the archives the phone builds a package from.")
+                                     description="Write the archives a device builds a package from.")
     parser.add_argument("--build-tree", required=True, type=Path, metavar="OUT",
                         help=f"where {BUILD_TREE_SOURCE} and {BUILD_TREE_SDL} go")
     parser.add_argument("--repo", required=True, type=Path, help="the git checkout to take the source from")
@@ -1039,80 +1201,6 @@ def build_tree_main(argv: list[str]) -> int:
     for name, (count, digest) in written.items():
         print(f"android_toolchain: {digest}  {name}  {count} files")
     return 0
-
-
-MANIFEST = "toolchain-manifest.json"
-#: Present in --out while stage_output writes it; removed just before the manifest is written.
-PARTIAL = ".nk-toolchain-partial"
-
-
-def clear_out(out: Path) -> None:
-    """Empty *out* for stage_output, so nothing from an earlier run is listed or shipped.
-
-    Only a folder this tool wrote (it holds the manifest, or the stamp of an interrupted
-    stage_output) is cleared; any other non-empty folder is refused.
-    """
-    if out.exists():
-        if any(out.iterdir()) and not ((out / MANIFEST).is_file() or (out / PARTIAL).is_file()):
-            raise ToolchainError(f"{out}: not empty and holds no {MANIFEST}; refusing to clear it for --out")
-        shutil.rmtree(out)
-    out.mkdir(parents=True)
-    (out / PARTIAL).write_text("stage_output did not finish\n", encoding="utf-8", newline="\n")
-
-
-def stage_output(cfg: Config, out: Path) -> dict[str, str]:
-    """The APK's files under *out*, which is emptied first (clear_out); returns {path: sha256}."""
-    clear_out(out)
-    libs = out / "jniLibs" / "arm64-v8a"
-    assets = out / "assets" / "toolchain"
-    libs.mkdir(parents=True)
-    assets.mkdir(parents=True)
-    device = cfg.build / "android"
-    for name, target in (("clang", "libnk_clang.so"), ("lld", "libnk_lld.so")):
-        shutil.copyfile((device / "bin" / name).resolve(), libs / target)  # linked stripped
-    shutil.copyfile(cfg.build / "make" / "make", libs / "libnk_make.so")
-    python = cfg.build / "python"
-    for library in sorted((python / "lib").glob("*.so")):
-        shutil.copyfile(library, libs / library.name)  # the CPython release's own binaries
-    shutil.copyfile(python / "libnk_python.so", libs / "libnk_python.so")
-    shutil.copyfile(python / "python-stdlib.tar", assets / "python-stdlib.tar")
-    (assets / "NOTICES" / "python").mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(python / "LICENSE.txt", assets / "NOTICES" / "python" / "LICENSE.txt")
-    for relative, digest, url in PYTHON_NOTICES:
-        name = relative.removeprefix("pylic/")
-        (assets / "NOTICES" / "python" / name).write_bytes(read_pinned(cfg.extra / relative, digest, url))
-    _run([cfg.tool("clang"), f"--target={TRIPLE}", f"--sysroot={cfg.sysroot}",
-          f"-resource-dir={cfg.resource}", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-          "-fPIE", "-pie", "-fuse-ld=lld", "-Wl,--build-id=sha1", "-s", *cfg.prefix_map_args(),
-          "-o", str(libs / LAUNCHER_NAMES[0]), str(LAUNCHER)],
-         cfg.work / "logs" / "launcher.log", "building the ld launcher")
-    for name in LAUNCHER_NAMES[1:]:
-        shutil.copyfile(libs / LAUNCHER_NAMES[0], libs / name)  # the same bytes under another role's name
-    shutil.copyfile(cfg.build / "sysroot.tar", assets / "sysroot.tar")
-    import package_notices  # the desktop packages' source reference; imported only to stage
-    stage_make_notices(cfg.make_src, assets / "NOTICES", package_notices.source_reference())
-    stage_project_notices(assets / "NOTICES")
-    notices = assets / "NOTICES" / "llvm"
-    for project in LLVM_LICENSED:
-        (notices / project).mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(cfg.src / project / "LICENSE.TXT", notices / project / "LICENSE.TXT")
-    for relative in LLVM_THIRD_PARTY_FILES:
-        (notices / relative).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(cfg.src / relative, notices / relative)
-    (notices / "THIRD-PARTY-NOTICES.txt").write_text(third_party_notices(cfg.src),
-                                                    encoding="utf-8", newline="\n")
-    resource = _tree_entries(device / "lib" / "clang" / CLANG_MAJOR / "include", "include")
-    resource.update(_tree_entries(cfg.resource / "lib", "lib"))
-    android_sysroot.write_archive(resource, assets / "clang-resource.tar")
-    (out / PARTIAL).unlink()
-    manifest = {path.relative_to(out).as_posix(): sha256_file(path)
-                for path in sorted(out.rglob("*")) if path.is_file() and path.name != MANIFEST}
-    document = {"llvm": LLVM_VERSION, "llvm_sha256": LLVM_SHA256,
-                "make": MAKE_VERSION, "make_sha256": MAKE_SHA256,
-                "python": PYTHON_VERSION, "python_sha256": PYTHON_SHA256,
-                "bionic": android_sysroot.BIONIC_COMMIT, "api": API, "files": manifest}
-    (out / MANIFEST).write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8", newline="\n")
-    return manifest
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1133,6 +1221,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ninja", default="ninja")
     parser.add_argument("--host-cc", default="gcc")
     parser.add_argument("--host-cxx", default="g++")
+    parser.add_argument("--host-prebuilt", type=Path,
+                        help="use LLVM's pinned host archive with its .jsonl attestation beside it (requires gh)")
     parser.add_argument("--make-tarball", required=True, type=Path,
                         help=f"{MAKE_TARBALL} from {MAKE_URL}")
     parser.add_argument("--python-tarball", required=True, type=Path,
@@ -1144,15 +1234,17 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--jobs must be at least 1")
     cfg = Config(args.llvm_tarball.resolve(), args.bionic.resolve(), args.extra.resolve(),
                  args.work.resolve(), args.cmake, args.ninja, args.jobs, args.host_cc, args.host_cxx,
-                 args.make_tarball.resolve(), args.sh, args.python_tarball.resolve())
+                 args.make_tarball.resolve(), args.sh, args.python_tarball.resolve(),
+                 args.host_prebuilt.resolve() if args.host_prebuilt else None)
     try:
-        extract_source(cfg)
-        stage_host(cfg)
-        stage_sysroot(cfg)
-        stage_runtimes(cfg)
-        stage_device(cfg)
-        stage_make(cfg)
-        stage_python(cfg)
+        identities = cfg.identities()
+        extract_source(cfg, identities)
+        stage_host(cfg, identities)
+        stage_sysroot(cfg, identities)
+        stage_runtimes(cfg, identities)
+        stage_device(cfg, identities)
+        stage_make(cfg, identities)
+        stage_python(cfg, identities)
         manifest = stage_output(cfg, args.out.resolve())
     except (OSError, subprocess.CalledProcessError, ToolchainError, android_sysroot.SysrootError,
             android_sysroot.android_stubgen.SymbolFileError) as error:

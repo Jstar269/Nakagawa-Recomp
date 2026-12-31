@@ -209,6 +209,10 @@ static inline int32_t sr_u32_as_s32(uint32_t bits) {
  * unrecorded, since writing it traps there, and stays writable. The generated
  * C spells the same word as a literal (tools/codegen.py, ctc1). */
 #define SR_FCR31_CTC1_UNWRITABLE 0xfe7c0000u
+/* FCR31 as a new thread reads it: round to nearest, FS clear, the enable bits of invalid
+ * operation, division by zero and overflow set (PSP-FPU-001 fpu-boot-fcr31, read with cfc1 first
+ * thing in main on a PSP-3000; pspautotests fcr and fpu_branch record the same word, issue #5706). */
+#define SR_FCR31_THREAD_ENTRY 0x00000e00u
 /* The FCR0 (FIR, implementation and revision) word a guest cfc1 of register 0
  * reads; every other FCR but 31 reads 0. The reference and runtime interpreters
  * share this name; the generated C spells the same word as a literal
@@ -298,10 +302,9 @@ static inline uint32_t sr_fpu_sum_words(uint32_t a, uint32_t b, int subtract, ui
         return opposite && am == bm ? 0x7fc00000u : a;
     if (am == bm && opposite)
         return (fcr31 & SR_FCR31_RM_MASK) == SR_FP_ROUND_NEGATIVE ? 0x80000000u : 0;
-    if (!am) return a;
+    if (!bm) return a;  /* denormal.expected: adding zero bypasses FS */
     int ae, be;
     uint32_t as = sr_fpu_unpack_word(am, &ae) << 3;
-    if (!bm) return sr_fpu_pack_word(sign, ae, as, fcr31);
     uint32_t bs = sr_fpu_unpack_word(bm, &be) << 3;
     bs = (uint32_t)sr_fpu_shift_sticky(bs, (unsigned)(ae - be));
     uint32_t sig = opposite ? as - bs : as + bs;
@@ -528,7 +531,7 @@ static inline void sr_fpu_scalar_barrier(void) {
  * guest window:
  *   - a subnormal gradual result always means the result was tiny, so it flushes;
  *   - add/sub: a sum of two binary32 values is a multiple of 2^-149, so a tiny sum is exact and
- *     its gradual result is subnormal (or zero); the rule above is complete;
+ *     its gradual result is subnormal (or zero). A zero operand bypasses this step;
  *   - mul/div: a gradual result of exactly +-2^-126 is ambiguous (the unbounded-exponent result
  *     may be just below 2^-126), so the operation is repeated with one operand scaled by 2^64,
  *     which is exact and lands the result in the normal range where rounding is unbounded, and
@@ -634,6 +637,9 @@ static inline float sr_fpu_add_s(float a, float b, uint32_t fcr31) {
     volatile float vb = b;
     const uint32_t a_bits = sr_float_bits(va);
     const uint32_t b_bits = sr_float_bits(vb);
+    /* pspautotests denormal.expected: a denormal paired with zero bypasses FS. */
+    if ((b_bits << 1) == 0 && sr_fpu_soft_is_subnormal(a)) return a;
+    if ((a_bits << 1) == 0 && sr_fpu_soft_is_subnormal(b)) return b;
     const uint32_t saved = sr_fpu_env_save();
     sr_fpu_env_apply_guest(saved, fcr31);
     sr_fpu_scalar_barrier();
@@ -651,6 +657,9 @@ static inline float sr_fpu_sub_s(float a, float b, uint32_t fcr31) {
     volatile float vb = b;
     const uint32_t a_bits = sr_float_bits(va);
     const uint32_t b_bits = sr_float_bits(vb);
+    /* pspautotests denormal.expected: a denormal paired with zero bypasses FS. */
+    if ((b_bits << 1) == 0 && sr_fpu_soft_is_subnormal(a)) return a;
+    if ((a_bits << 1) == 0 && sr_fpu_soft_is_subnormal(b)) return -b;
     const uint32_t saved = sr_fpu_env_save();
     sr_fpu_env_apply_guest(saved, fcr31);
     sr_fpu_scalar_barrier();

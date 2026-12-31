@@ -42,8 +42,23 @@ void nk_library_init(NkLibrary *lib);
    A file (or, with no readable primary, a .bak) that a newer player wrote returns
    NK_ERROR_NEWER_SCHEMA with an empty library and newer_schema_version set; the
    older .bak is not used in its place, because saving it back would replace the
-   newer file. */
+   newer file. NK_OK with no records is the library of a folder where neither the
+   file nor its .bak exists. A file that cannot be read now, or a name the system
+   cannot answer for (access refused, a link that leads nowhere), returns
+   NK_ERROR_IO with an empty library: missing and refused are two things. */
 NkResult nk_library_load(NkLibrary *lib, const char *file_path);
+
+/* nk_library_load for a caller that deletes what the library does not name: NK_OK only when the
+   library file itself is there and was read whole. Its .bak, which is older, never stands in. */
+NkResult nk_library_load_primary(NkLibrary *lib, const char *file_path);
+
+/* nk_library_load, which also says in *was_read whether the records came from a
+   library file that was read whole (the file, or its .bak). NK_OK with *was_read
+   false means only that no library file was found where it was looked for, which
+   a folder on a drive that is not plugged in gives too: a caller that gives
+   something up because the library does not list a game asks for a library that
+   was really read. */
+NkResult nk_library_load_read(NkLibrary *lib, const char *file_path, bool *was_read);
 
 /* Save library to disk atomically, replacing whatever the file holds. A writer
    that shares the file with others changes it through nk_library_commit_entry or
@@ -93,6 +108,19 @@ NkResult nk_library_commit_remove_by_key(NkLibrary *lib, const char *disc_id,
 /* The same, for the entry of disc_id's image at iso_path (nk_library_remove_by_file). */
 NkResult nk_library_commit_remove_by_file(NkLibrary *lib, const char *disc_id,
                                           const char *iso_path, const char *file_path);
+
+/* Where the files of one record are now, when the folder they are in has another path. */
+typedef struct {
+    char disc_id[NK_MAX_DISC_ID_LEN];
+    char was[NK_MAX_PATH];           /* the record's iso_path; with disc_id it names the record */
+    char iso_path[NK_MAX_PATH];
+    char prepared_root[NK_MAX_PATH];
+} NkLibraryMove;
+
+/* Give the records their new paths, and nothing else, in the file under the library lock, all in one
+   save. lib has them in any case; the result says whether the file does. */
+NkResult nk_library_commit_moves(NkLibrary *lib, const NkLibraryMove *moves, int count,
+                                 const char *file_path);
 
 /* The library is keyed by disc ID plus the image's content hash
    (content_sha1), so two images with one disc ID, a retail disc and a fan

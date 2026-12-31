@@ -7,8 +7,9 @@ PSP and game inputs as untrusted. Parser and guest-span hardening is tracked in 
 
 | Version | Supported | Status / Support Policy |
 | :--- | :--- | :--- |
-| `main` | :white_check_mark: | Active development line, toward v0.1.0. Fixes for all security reports land here. |
-| `v0.0.4` | :white_check_mark: | Fourth experimental release ([release notes](docs/RELEASE_NOTES_v0.0.4.md)). Fixes land on `main` and ship in the next release; no backported point releases. |
+| `main` | :white_check_mark: | Active development line. Fixes for all security reports land here. |
+| `v0.1.0` | :white_check_mark: | First full release ([release notes](docs/RELEASE_NOTES_v0.1.0.md)). Fixes land on `main` and ship in the next release. |
+| `v0.0.4` | :x: | Fourth experimental release ([release notes](docs/RELEASE_NOTES_v0.0.4.md)). Superseded by `v0.1.0`. It receives no fixes. |
 | `v0.0.3` | :x: | Third experimental release ([release notes](docs/RELEASE_NOTES_v0.0.3.md)). Superseded by `v0.0.4`; it receives no fixes. |
 | `v0.0.2` | :x: | Second experimental release ([release notes](docs/RELEASE_NOTES_v0.0.2.md)). Superseded by `v0.0.3`; it receives no fixes. |
 | `v0.0.1` | :x: | First experimental release ([#278](https://github.com/Jstar269/nakagawa-recomp/issues/278)). Superseded by `v0.0.2`; it receives no fixes. |
@@ -16,7 +17,7 @@ PSP and game inputs as untrusted. Parser and guest-span hardening is tracked in 
 ### Release policy
 
 - The `main` branch remains the primary supported development line.
-- Each release so far is an experimental prerelease milestone, not an LTS or patch-supported line: fixes for security issues identified in a release land on `main` and flow into subsequent releases rather than receiving backported security point releases.
+- Security fixes ship in subsequent releases. There are no backported security point releases.
 - A release stops receiving security updates as soon as the next release is published; move to the newest
   release or to `main` to keep receiving fixes.
 
@@ -138,6 +139,10 @@ round constant, MD5's first sine constant). A file that only calls another file'
 | `tools/nk_cli.py` | CRC-32 | PNG chunk checksum | Keep: the format requires it |
 | `tools/ppm2png.py` | CRC-32 | PNG chunk checksum | Keep: the format requires it |
 | `tools/ppsspp_ref.py` | CRC-32 | PNG chunk checksum | Keep: the format requires it |
+| `tools/publish_audit.py` | CRC-32 | PNG chunk checksum of a screenshot the local hooks let through before admission ([#5111](https://github.com/Jstar269/Nakagawa-Recomp/issues/5111)); the file's integrity as a PNG, not a security check | Keep: the format requires it |
+| `tools/stage_install.py` | CRC-32 | The public CRC-32 table, computed as data, so that the scan of a release package for original game bytes ([#3907](https://github.com/Jstar269/Nakagawa-Recomp/issues/3907)) does not count it; nothing is hashed with it | Keep: not used as a checksum or a security check |
+| `src/rt/hle_kernel_utils.c` | MD5 | `sceKernelUtilsMd5*`: the digest a game asks the PSP's system library for (RFC 1321) | Keep: the PSP defines it, not a security check |
+| `src/rt/hle_kernel_utils.c` | SHA-1 | `sceKernelUtilsSha1*`: the digest a game asks the PSP's system library for (RFC 3174) | Keep: the PSP defines it, not a security check |
 | `src/rt/fbcap.c` | CRC-32 | PNG chunk checksum of F12 screenshots | Keep: the format requires it |
 | `src/player/player_ui_test.c` | CRC-32 | PNG chunk checksum of the UI regression player's synthetic sample badges | Keep: the format requires it |
 | `src/core/nk_psp_inflate.c` | CRC-32 | gzip member trailer of a decrypted PSP payload (RFC 1952) | Keep: the format requires it |
@@ -155,12 +160,15 @@ round constant, MD5's first sine constant). A file that only calls another file'
 | `src/rt/stale_code.c` | FNV-32 | Self-modifying-code detection (`sr_stale_fnv1a`), checked per block | Keep: performance-critical change detector |
 | `tools/psp_oracle/parse_golden.py` | FNV-64 | The GE corpus window digest (`ge_window_fnv1a64`): the ge-raster probe's on-device window digest, which `test_ge_raster_cells_match_psp` compares; the corpus's raw-record identity is SHA-256 | Keep: mirrors the on-device digest and is checked against the rows it covers |
 | `tools/psp_oracle/insn_trace.py` | FNV-32 | Checks that the insn-trace probe ran the header's fixture words, against the probe's own FNV-1a report; the trace identity itself is SHA-256 | Keep: mirrors the on-device check |
+| `src/rt/perf.c` | FNV-64 | Says whether a shown frame's colours are those of the last frame sampled (`sr_perf_content_frame`, `SR_CONTENT_CADENCE` only); FNV-1a's step on whole pixels with a shift | Keep: change detector for a developer count, not integrity; a collision counts one changed picture as repeated |
 | `src/rt/mpeg.c` | FNV-64 | Names a decoded YCbCr picture by its plane bytes, so the `SR_MPEGAV` measurement gives a copy the player converts the picture's presentation time; computed only while `SR_MPEGAV` is on | Keep: measurement key, not integrity |
 | `src/rt/hle_mpeg.c` | FNV-64 | Matches an audio block a guest player outputs to the sceMpeg block it copied (`psmf_av_content`, `SR_MPEGAV` only) | Keep: measurement key, not integrity |
+| `src/rt/h264_mf.c` | FNV-64 | Says whether Media Foundation gave a picture from long before for a movie unit that was cut off (`picture_mark`): the last 17 pictures' luma, kept in memory only; the last picture is then shown once more | Keep: tells pictures apart, not integrity; a collision could only repeat one picture where a movie was cut off |
 | `src/rt/ge.c` | FNV-64 | Two uses. Says whether an `SR_VRAMDUMP` raw image read back for the VRAM viewer's Capture row is still the image this run wrote (`ge_vram_capture_digest`); a missing, resized or changed file is refused, not shown. Change detection for a decoded movie picture the media HLE noted (`sr_movie_rows_hash`, #2111): a word-wise FNV-1a fold with a high-half fold after each multiply, checked again before a GE frame is taken for a movie frame; computed only while `SR_MOVIE_UPSCALE` is on. It is probabilistic: a collision keeps a changed note and only chooses the presentation upscaler. Whether a texture is a copy of a picture is decided by comparing bytes, not by this hash. `movie_mutant_fold` is the earlier fold, built only into the movie selftest's mutant | Keep: change detectors, not integrity or security checks: the capture digest is a debugging aid's check on the run's own file, the movie hash only chooses presentation |
 | `src/core/nk_cheats.c` | FNV-64 | Names a cheat in the Cheats panel's saved choices (`cheat_key`, #2639): FNV-1a over the cheat's name and its code lines, so a saved choice finds its cheat again after the file is edited around it; a choice that names no cheat in the list is ignored | Keep: a name for a saved choice, not an integrity or security check; it gates no data, and the cheat itself is checked before it runs |
 | `src/rt/savedata.c` | FNV-64 | Content identity in a SAVE's transaction record: crash recovery deletes or restores a save file only when its size and FNV-1a 64 match the recorded previous or new content, and the record's own hash finds a torn record | Keep: matches a save's own files after a crash, not a security check |
 | `src/rt/ge.c` | FNV-32 | GE transition trace draw identity and watched-buffer hash | Keep: trace key, not integrity |
+| `src/rt/gpu_sdl3vk/ace_ui.c` | FNV-64 | Says whether the notes beside the touch buttons are those of the present before (`note_key`, #5939): FNV-1a over their texts, the window and the buttons' area; kept in memory only | Keep: change detector, not integrity; a collision could only leave a note where the one before it stood |
 | `src/rt/gpu_sdl3vk/ge_gpu.c` | FNV-64 | Texture cache key | Keep: cache key, not integrity |
 | `src/rt/gpu_sdl3vk/pipeline_cache.h` | FNV-64 | Damage check of the on-disk Vulkan pipeline cache's driver data (`nk_pcache_fnv1a64`), and the name of the embedded shader set it was made for; `ge_gpu.c` also uses it to tell whether the driver's data changed before saving | Keep: catches a truncated or damaged cache file in the user's own folder, not a security check; the driver validates the data it is given |
 | `src/rt/motion_match.c` | FNV-64 | Sort and lookup key of a PRIM's signature and key in the draw matcher (`sig_hash`, `key_hash`); every hash match is confirmed by comparing the fields themselves | Keep: hash-table key, not integrity |
@@ -168,15 +176,18 @@ round constant, MD5's first sine constant). A file that only calls another file'
 | `src/rt/asset_index.h` | FNV-64 | Slot of a case-folded name in a directory listing's open-addressed name table (`sr_vfs_name_fold_hash`), so a merge finds an earlier spelling without scanning every entry; every slot match is confirmed with `sr_vfs_strcasecmp` | Keep: hash-table key, not integrity |
 | `src/core/nk_xb.c` | FNV-32 | In-memory path table that finds duplicate paths while writing an XB archive | Keep: hash-table key |
 | `src/core/nk_json.c` | FNV-64 | Per-object key table that finds a duplicate member key while parsing (`json_key_hash`); every hash match is confirmed by comparing the keys themselves | Keep: hash-table key, not integrity |
+| `src/core/nk_memstick_layout.c` | FNV-64 | Says whether the names, sizes and times of the old save folders changed between two steps of the first move to the shared Memory Stick (`move_stamp_mix`); each save is checked by SHA-256 before and after its copy, and all of them again before the stick is put in place | Keep: change detector, not integrity |
 | `src/core/nk_platform_win32.c` | FNV-64 | Non-cryptographic hash of the data-folder path (`single_instance_hash`), used only to name the launcher's single-instance mutex and its owner page | Keep: a name, not integrity; a collision only makes two data folders share one launcher |
 | `tools/nk_core/iso_inspect.py` | FNV-32 | Disc-path suffix that keeps two disc modules with the same file name apart in the per-title module folder (`disc_module_qualified_name`), mirrored by `src/player/player_state.c` | Keep: file-name key, not integrity |
 | `src/player/player_state.c` | FNV-32 | Same disc-path suffix for the player's disc check (`player_module_qualified_name`), matching `tools/nk_core/iso_inspect.py` | Keep: file-name key, not integrity |
+| `src/player/player_state.c` | FNV-64 | Names the image a build queue entry builds from (`player_rebuild_image_key`, #4923): FNV-1a over the image's path, compared with the library's images of the entry's disc ID; kept for the session only | Keep: picks one of a few library entries, not integrity or security; a collision between two images of one disc ID could only build from the first of them, as before #4923 |
 | `src/player/player_ui_test.c` | FNV-64 | Rendered-frame hash printed by the player's UI test mode | Keep: test fingerprint |
 | `src/ui/backend/nk_ui_sdlr.c` | FNV-32 | Glyph atlas cache key | Keep: cache key, not integrity |
 | `src/ui/backend/nk_ui_vk.c` | FNV-32 | Glyph atlas cache key, as in `nk_ui_sdlr.c` | Keep: cache key, not integrity |
 | `src/ui/nk_ui_widgets.c` | FNV-32 | Picks a placeholder art tint from a key | Keep: not a digest check |
 | `src/ui/nk_ui_dump.c` | FNV-64 | Digest of a frame's draw list (`nk_ui_draw_list_digest`, #4027): commands, vertices, indices, text, waves and image serials, so the launcher presents a frame only when it differs from the one shown | Keep: change detector, not integrity; a collision keeps the window on the previous picture until the next event or the one-second heartbeat |
 | `src/player/ui/player_ui_nk.c` | FNV-64 | The launcher's frame key (`player_ui_frame_key`, #4027): the draw-list digest with the window's pixel size, safe area and ground colour | Keep: change detector, not integrity, as `nk_ui_dump.c` |
+| `src/player/ui/scr_settings.c` | FNV-64 | Content key of the Settings licence viewer's wrapped-line cache (`settings_license_doc_hash`): FNV-1a over every line of the open licence document (not only the lines in view), compared with the cached key so the wrap is redone when the text, the document, the width, the text scale or the font changed | Keep: change detector, not integrity or security; the cache also compares the document kind, the line pointers (list, first, last) and the line count, and a collision could only show a stale wrap until the next change |
 | `src/platform/n3ds/lite_frame.h` | FNV-32 | Fingerprint of the 16 x 9 picture-centre samples of a presented New 3DS frame (`nk_lite_sample_top`), written to the `LITE_SCANOUT` device-log line so a run shows whether early frames changed | Keep: change detector in a device log, not integrity |
 
 Outside the scan: the vendored FFmpeg subset compiles its byte-identical `libavutil/sha.c`

@@ -18,7 +18,8 @@
  *    the names, types, sizes and sceRegGetKeys order of the /CONFIG tree in s_sreg_tree; directory
  *    entries report size 0; empty strings report size 1 and longer strings their length, so a
  *    string key's size follows its value; sceRegGetKeyInfo on an unknown key returns 0x8008271D;
- *    sceRegGetKeysNum on a forged handle returns 0x8008272E and leaves the count untouched; 256
+ *    sceRegGetKeysNum on a forged handle returns 0x8008272E and leaves the count untouched;
+ *    sceRegCloseRegistry on a closed or forged handle returns 0x80082715 (PSP-CPU-EDGES-001); 256
  *    further sceRegOpenRegistry calls succeeded while one handle was open; and a mode-1
  *    sceRegOpenCategory of a missing category returned 0 and the category then appeared in its
  *    parent with its 36-byte name cut to 26 bytes (two such entries were present, so an earlier
@@ -39,8 +40,9 @@
  *    sceRegFlushCategory and sceRegFlushRegistry before closing.
  *
  * UNMEASURED: the oracle never writes the registry, so every write semantic below is unmeasured.
- * Apart from the two measured codes (not-found 0x8008271D and bad handle 0x8008272E, applied to
- * every not-found and invalid-handle case by analogy with the one call each was measured on), the
+ * Apart from the three measured codes (not-found 0x8008271D and bad handle 0x8008272E, applied to
+ * every other not-found and invalid-handle case by analogy with the one call each was measured on,
+ * and sceRegCloseRegistry's own 0x80082715), the
  * error codes are errno-class (0x8001xxxx, newlib numbering) project choices, as is the check order.
  *
  * Model (project choices where the sources are silent; each one is unmeasured):
@@ -50,7 +52,7 @@
  *    sceUtilityGetSystemParamInt shares take their values from systemparam_int_value(), and the
  *    getter reads the registry back through sreg_systemparam_int(), so the two surfaces agree after
  *    a game writes a setting. The nickname, owner_name, is user-chosen (#2197): SR_NICKNAME, else
- *    the neutral "Player", and never derived from the operating system. Every other key holds a
+ *    empty for VSH or "Player" for games. Every other key holds a
  *    neutral placeholder (INT 0, an empty string, or zero bytes); the other personal keys
  *    (passwords, network and account keys) never hold a real value. Reading a placeholder logs
  *    once, naming the key. RegParam regtype and name are
@@ -97,6 +99,7 @@
 #define SREG_TAG_KEY 0x524b0000u /* 'RK' key handle; low 16 bits = the entry's node id */
 #define SREG_ERR_ILLEGAL_ADDR 0x80000103u /* SCE_KERNEL_ERROR_ILLEGAL_ADDR: bad guest pointer or span */
 #define SREG_ERR_BAD_HANDLE 0x8008272eu   /* measured: sceRegGetKeysNum on a forged handle */
+#define SREG_ERR_CLOSE_HANDLE 0x80082715u /* measured: sceRegCloseRegistry on a closed or forged handle */
 #define SREG_ERR_PERM 0x80010001u         /* EPERM: a default category cannot be removed */
 #define SREG_ERR_NOMEM 0x8001000cu        /* ENOMEM: handle slots exhausted */
 #define SREG_ERR_ACCES 0x8001000du        /* EACCES: a write through a mode-1 (read-only) handle */
@@ -180,7 +183,7 @@ static uint32_t sreg_lookup_entry(int slot, uint32_t name_addr, const char *call
     if (node < 0) {
         char path[SREG_PATH_BYTES];
         if (!sreg_node_path(s_sreg_cat[slot].node, path, sizeof(path))) path[0] = '\0';
-        fprintf(stderr, "%s: unknown key \"%s\" in category \"%s\" (virtual system registry fails closed)\n",
+        nk_guest_log("%s: unknown key \"%s\" in category \"%s\" (virtual system registry fails closed)\n",
                 caller, key, path);
         return SREG_ERR_NOT_FOUND;
     }
@@ -245,7 +248,7 @@ static uint32_t h_RegOpenRegistry(CpuState *s) {
 
 static uint32_t h_RegCloseRegistry(CpuState *s) {
     int slot = sreg_reg_slot(A0);
-    if (slot < 0) return SREG_ERR_BAD_HANDLE;
+    if (slot < 0) return SREG_ERR_CLOSE_HANDLE;
     s_sreg_reg[slot].open = 0;
     return 0;
 }
@@ -273,7 +276,7 @@ static uint32_t h_RegOpenCategory(CpuState *s) {
     if (slot < 0) return SREG_ERR_NOMEM;
     node = sreg_walk(path, 1, 0u, &err, &created);
     if (node < 0) {
-        fprintf(stderr, "sceRegOpenCategory: refused category path \"%s\" (0x%08x)\n", path, err);
+        nk_guest_log("sceRegOpenCategory: refused category path \"%s\" (0x%08x)\n", path, err);
         return err;
     }
     if (created) {
@@ -317,7 +320,7 @@ static uint32_t h_RegRemoveCategory(CpuState *s) {
     node = sreg_walk(path, 0, 0u, &err, NULL);
     if (node < 0) {
         if (err == SREG_ERR_NOT_FOUND)
-            fprintf(stderr, "sceRegRemoveCategory: unknown category \"%s\"\n", path);
+            nk_guest_log("sceRegRemoveCategory: unknown category \"%s\"\n", path);
         return err;
     }
     if (s_sreg_nodes[node].flags & SREG_NODE_READONLY) return sreg_refuse_generated("sceRegRemoveCategory", path);
@@ -449,6 +452,32 @@ static uint32_t h_RegCreateKey(CpuState *s) {
     return 0;
 }
 
+/* pspautotests misc/reg.cpp lists these names even after closing the handle.
+ * A slot keeps its mode until reset, so distinguish a closed slot from an unused one. */
+static const char *const s_reg_roots[] = {"REGISTRY", "CONFIG", "DATA", "SYSPROFILE"};
+static int sreg_root_handle(uint32_t handle) {
+    int slot = sreg_slot_index(handle, SREG_TAG_REG, SREG_REG_SLOTS);
+    return slot >= 0 && s_sreg_reg[slot].mode;
+}
+static uint32_t h_RegGetCategoryNumAtRoot(CpuState *s) {
+    if (!sreg_root_handle(A0) || !A1 || (A1 & 0x80000000u) || !sr_guest_span_writable(A1, 4u))
+        return hle_unmodelled_stop("sceRegGetCategoryNumAtRoot", "cannot write the root count for this handle");
+    MEM_W32(A1, sizeof s_reg_roots / sizeof s_reg_roots[0]);
+    return 0;
+}
+static uint32_t h_RegGetCategoryListAtRoot(CpuState *s) {
+    const uint32_t count = sizeof s_reg_roots / sizeof s_reg_roots[0];
+    if (!sreg_root_handle(A0) || (A2 != count && A2 != count + 1) ||
+        !A1 || (A1 & 0x80000000u) || !sr_guest_span_writable(A1, count * SREG_NAME_BYTES))
+        return hle_unmodelled_stop("sceRegGetCategoryListAtRoot", "cannot write the four root names");
+    for (uint32_t i = 0; i < count; ++i) {
+        const char *name = s_reg_roots[i];
+        for (uint32_t j = 0; j <= strlen(name); ++j)
+            MEM_W8(A1 + i * SREG_NAME_BYTES + j, (uint8_t)name[j]);
+    }
+    return 0;
+}
+
 /* sceRegGetKeysNum(REGHANDLE hd, int *num): the category's keys plus its child categories. */
 static uint32_t h_RegGetKeysNum(CpuState *s) {
     static int entries[SREG_MAX_NODES];
@@ -487,8 +516,7 @@ static uint32_t h_RegGetKeys(CpuState *s) {
 static uint32_t h_OpenPSIDGetOpenPSID(CpuState *s) {
     if (!A0 || !sr_guest_span_writable(A0, 16u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if (!console_profile_identity())
-        return hle_unmodelled_stop("sceOpenPSIDGetOpenPSID", "has no OpenPSID: the host's random "
-                                   "source is unavailable");
+        return hle_unmodelled_stop("sceOpenPSIDGetOpenPSID", "has no OpenPSID: %s", console_identity_error());
     for (int i = 0; i < 16; i++) MEM_W8(A0 + (uint32_t)i, s_console.psid[i]);
     return 0;
 }
@@ -516,6 +544,8 @@ void hle_register_sysreg_system(void) {
     sr_hle_register(0x30be0259, "sceRegGetKeyValueByName", h_RegGetKeyValueByName);
     sr_hle_register(0x17768e14, "sceRegSetKeyValue", h_RegSetKeyValue);
     sr_hle_register(0x57641a81, "sceRegCreateKey", h_RegCreateKey);
+    sr_hle_register(0xbe8c1263u, "sceRegGetCategoryNumAtRoot", h_RegGetCategoryNumAtRoot);
+    sr_hle_register(0x835ece6fu, "sceRegGetCategoryListAtRoot", h_RegGetCategoryListAtRoot);
     sr_hle_register(0x2c0db9dd, "sceRegGetKeysNum", h_RegGetKeysNum);
     sr_hle_register(0x2d211135, "sceRegGetKeys", h_RegGetKeys);
 }

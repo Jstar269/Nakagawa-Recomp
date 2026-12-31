@@ -86,9 +86,9 @@ image is open. `SEAM: pgf_open_w` exists only on Windows, matching the header's
 | `SEAM: pgf_has_char` | Returns 1 only for a non-null handle and a character that resolves to a present positive-area glyph; otherwise returns 0. It has no destination side effects. |
 | `SEAM: pgf_get_font_info` | For a non-null handle, writes the complete 0x108-byte `SceFontInfo` image described in §3.8. Null handle or invalid guest destination is a no-op. |
 | `SEAM: pgf_get_char_info` | With a valid destination, clears all 60 bytes before lookup; a resolved glyph replaces that zero record and returns 1, while a null handle or failed lookup returns 0 and leaves the zeros. An invalid destination receives no write and returns 0. |
-| `SEAM: pgf_draw_glyph` | Resolves the primary character, applies the fallback rule in §3.9, and performs the §3.11 draw. It returns 1 when the draw request is valid, even if clipping leaves no changed pixel, and 0 for every failure named in §§3.7, 3.9, or 3.11. |
+| `SEAM: pgf_draw_glyph` | Resolves the primary character, applies the fallback rule in §3.9, and performs the §3.11 draw. It returns 1 when the letter was drawn, and 0 for every failure named in §§3.7, 3.9, or 3.11, a letter wholly outside the buffer included. |
 | `SEAM: pgf_draw_glyph_by_id` | Performs the same validated draw directly for a zero-based glyph identifier in the parsed glyph table. It does not consult the character map. |
-| `SEAM: pgf_draw_glyph_status`, `pgf_draw_glyph_by_id_status` | The same draws, returning `PgfDrawStatus`: `PGF_DRAW_DONE` where the integer form returns 1, `PGF_DRAW_NOTHING` for a missing font or glyph, an empty glyph, a zero-sized buffer or a glyph wholly beside the buffer, `PGF_DRAW_BAD_IMAGE` for a `SceFontGlyphImage` that is not readable guest memory, names a pixel format above 4, or has a null `bufferPtr` with a nonzero size, and `PGF_DRAW_BAD_BUFFER` for a covered bitmap row that is not writable guest memory. The glyph image is read before the glyph is resolved. A negative status writes nothing; the integer forms return 0 for it. The HLE caller stops on a negative status (#1384). |
+| `SEAM: pgf_draw_glyph_status`, `pgf_draw_glyph_by_id_status` | The same draws, returning `PgfDrawStatus`: `PGF_DRAW_DONE` where the integer form returns 1, `PGF_DRAW_NOTHING` for a missing font or glyph, an empty glyph, a pixel format other than 0 and 2, a zero-sized buffer or a glyph wholly outside the buffer, `PGF_DRAW_BAD_IMAGE` for a `SceFontGlyphImage` that is not readable guest memory or has a null `bufferPtr` where the format and the size ask for a draw, and `PGF_DRAW_BAD_BUFFER` for a covered bitmap row that is not writable guest memory. The glyph image is read before the glyph is resolved. A negative status writes nothing; the integer forms return 0 for it. The HLE caller stops on a negative status (#1384). |
 
 The header fixes types and names, not ownership or detailed failure outcomes.
 The handle, copy, complete-record, and return conventions in the table are
@@ -303,19 +303,17 @@ the start of the primary glyph record; that prefix is bounds-checked at open
 (project decision: the 14-bit range and documented record adjacency make a
 glyph-local offset representable without a font-sized absolute offset). If a
 target is exactly at image end, this reader treats the optional shadow prefix
-as absent, supplies row order zero, and performs no read (project decision,
-unmeasured on PSP). A target beyond image end, or an
+as absent and performs no read (project decision, unmeasured on PSP). A target beyond image end, or an
 in-image target with fewer than six prefix bytes, is refused. The shadow bitmap
 remains packed because the current seam has no shadow-image draw call. A nonzero
 shadow identifier that is out of range, resolves to an absent character, or
 names an invalid in-image shadow record causes open failure, with one measured
 exception: a shadow-map entry holding character 0, when the map does not hold
-code 0, names no shadow glyph. The record is accepted with shadow row order 0, and
-no shadow record is read or bounds-checked (five records of the console's
-Japanese font carry such an entry; measured on the files named in §3.2). The resulting
-shadow's row-order bits and the one-based raw identifier populate the shadow
-fields in §3.9; this public seam does not expose a separate shadow-draw
-operation.
+code 0, names no shadow glyph. The record is accepted, and no shadow record is
+read or bounds-checked (five records of the console's Japanese font carry such an
+entry; measured on the files named in §3.2). §3.9 reports the one-based raw
+identifier and nothing of the shadow record itself; this public seam does not
+expose a separate shadow-draw operation.
 
 A 412-byte header's counts describe two consecutive arrays of 4-byte records,
 each record containing two little-endian 16-bit values; the public description
@@ -371,7 +369,7 @@ high nibbles [C3]. The fixed prefix is:
 | 45 | 1 | When 1, the X-adjustment group is an 8-bit table index; when 0, it is an inline 64-bit pair. |
 | 46 | 1 | When 1, the Y-adjustment group is an 8-bit table index; when 0, it is an inline 64-bit pair. |
 | 47 | 1 | When 1, the advance group is an 8-bit table index. Every measured console record sets it; a record with it clear is refused (an inline advance is unmeasured). |
-| 48–54 | 7 | Unassigned bits; ignored. |
+| 48–54 | 7 | Shadow flags of two, two and three bits, reported by §3.9 at `0x38` [C13]. |
 | 55–63 | 9 | Shadow identifier interpreted by §3.3. |
 
 **Console library use of bits 0–13 and bit 44 (measured, #1055).** In a console font file every glyph record's bits 0–13 equal the record's own length (12 bytes for a glyph without a bitmap), i.e. the distance to the next record in pointer order, rounded to 4 bytes (340 of 340 consecutive records checked in a console-derived font file). The console library sizes a per-glyph allocation as this field minus 8 for revision 2 and later; a font whose field was 0 made `sceFontGetCharInfo` and `sceFontGetCharGlyphImage` request `0xfffffff8` bytes and fail with `0x80460001` on a PSP-3000 / 6.61, and the same font with the field set to `12 + bitmap bytes` (and header `0x100` = 4) returned char info and drew. A writer that emits no shadow record writes the primary record's own length here. Bit 44 is not layout-neutral for this library (sixth boot, PSP-3000 / 6.61): with bit 44 clear and bits 45–47 set the char info metrics came back as raw table bytes and the bitmaps were scrambled; the same file with bit 44 set returned the project's own metrics and clean glyph bitmaps. The record-left/top fields (bits 28–41) are not needed to decode or draw: zeroing them left the metrics and bitmaps byte-identical and changed only the char info `bitmapLeft`/`bitmapTop`, which the library passes through (the console uses the rows above the baseline for the top). Header size, resolution, version, vertical advance, shadow-map width and byte `0x174` changed nothing in the drawn result (the header vertical advance reaches only the font info). A writer should therefore set bit 44 and fill left/top from the raster.
@@ -426,8 +424,8 @@ nonzero primary shadow offset is shadow. A shadow offset that is
 zero, points before the end of the primary record, wraps, or points inside the
 image with fewer than six bytes for its prefix causes open failure when a
 nonzero shadow identifier names it. If a target is exactly at image end, the
-reader treats the optional prefix as absent and supplies row order zero (project
-decision, unmeasured on PSP). Character information
+reader treats the optional prefix as absent (project decision, unmeasured on
+PSP). Character information
 remains available for mapped records with row
 order 0 or 3, but the current draw seam cannot rasterize row order 0 and does
 not silently change it to rows 1 or 2 (§3.6, §3.11).
@@ -477,7 +475,7 @@ public seam; §3.10 fixes the component placement, the combination rule, and
 for drawing with return 0 and no write (project decision: the description gives
 no meaning for it [C3]). A shadow record's bitmap
 uses the same RLE and row rules at its byte-aligned location, although the
-current seam exposes only its row-order bits and identifier.
+current seam exposes only the primary record's shadow flags and identifier.
 
 **Composite payload validation.** A row-order-3 record is validated at open, not
 at draw, and these checks are normative:
@@ -505,9 +503,8 @@ at draw, and these checks are normative:
 
 The resolved component identifiers are part of the validated handle, so a later
 draw performs no further character-map lookup and cannot observe a different
-resolution. A draw skips an absent part; the first present component is written
-as the first component is, and the later ones combine with it. The composite's own row order is not exposed because the ABI has no
-field for it.
+resolution. A draw skips an absent part. The composite's own row order is not
+exposed because the ABI has no field for it.
 
 ### 3.7 Open and validation
 
@@ -586,8 +583,8 @@ little-endian, matching the PSP ABI [C5].
 | `0x28`–`0x4F` | ten IEEE-754 binary32 words | The same ten values divided by 64 and encoded with the required IEEE-754 rounding to binary32, in the same order. No decimal conversion or host-locale operation is permitted. |
 | `0x50` | unsigned 16-bit | Header maximum glyph width. |
 | `0x52` | unsigned 16-bit | Header maximum glyph height. |
-| `0x54` | unsigned 32-bit | Header character-map entry count, as defined in §3.1 rather than a glyph count. |
-| `0x58` | unsigned 32-bit | Header shadow-map entry count. |
+| `0x54` | unsigned 32-bit | The glyph (character-pointer) count of §3.1, not the character-map entry count [C13]. |
+| `0x58` | unsigned 32-bit | Zero, for a font with a shadow map too [C13]. |
 | `0x5C`–`0x68` | four binary32 words | Header horizontal size, vertical size, horizontal resolution, and vertical resolution, each divided by 64, in that order. |
 | `0x6C` | binary32 | Positive zero weight. |
 | `0x70` | unsigned 16-bit | Font family 1, sans-serif. |
@@ -662,7 +659,7 @@ The resulting record is [C5]:
 | `0x2C` | signed 32-bit | Top-aligned Y adjustment in 26.6, also used as vertical bearing Y. |
 | `0x30` | signed 32-bit | Horizontal advance in 26.6. |
 | `0x34` | signed 32-bit | Vertical advance in 26.6. |
-| `0x38` | unsigned 16-bit | Referenced shadow row-order bits, or 0 when no shadow. |
+| `0x38` | unsigned 16-bit | The shadow flags of the glyph's own record (§3.5), with or without a shadow: bits 48–49 shifted left by 5, bits 50–51 shifted left by 3, and bits 52–54 [C13]. |
 | `0x3A` | unsigned 16-bit | Raw one-based shadow identifier, or 0. |
 
 Descender subtraction is checked. A primary record for which this derived
@@ -701,143 +698,102 @@ text layout and any pairwise kerning remain with `libfont` integration, #299).
 
 For a positive-area row-order-1 or row-order-2 glyph of *w* by *h* samples,
 let *x* be mathematical floor division of `xPos64` by 64 and *fx* the
-nonnegative remainder; define *y* and *fy* identically [project decision: the
-following sub-pixel rule for formats 0, 1, 3 and 4 is pinned by
-source-owned vectors in §8]. Let *S(ox,oy)* be source sample *ox,oy*, or zero
-outside the source rectangle. The interpolated output footprint is *ow* by
-*oh*, where *ow* is *w* plus one when *fx* is nonzero and *oh* is *h* plus one
-when *fy* is nonzero. For every footprint coordinate *ox,oy*:
+nonnegative remainder, and let *y* be the floor division of `yPos64` by 64. The
+vertical remainder has no effect. Let *C(ox,oy)* be the coverage of source
+sample *ox,oy*, which is 17 times its nibble, or zero outside the source
+rectangle. The footprint is *h* rows high and *w* columns wide, one column more
+when *fx* is nonzero. For every footprint coordinate *ox,oy* the ink is
 
-| Quantity | Mathematical value |
-| --- | --- |
-| upper blend | `fx × S(ox−1,oy−1) + (64−fx) × S(ox,oy−1)` |
-| lower blend | `fx × S(ox−1,oy) + (64−fx) × S(ox,oy)` |
-| interpolated sample | floor of `[upper × fy + lower × (64−fy)] ÷ 4096` |
+`floor(fx × C(ox−1,oy) ÷ 64) + ceil((64−fx) × C(ox,oy) ÷ 64)`
 
-The result is placed at integer pixel `x + ox`, `y + oy`. All intermediate
-products use a checked or sufficiently wide signed host type. At zero
-fraction the formula is exactly the original sample; at a nonzero fraction it
-uses the one extra source row and column. Source coordinates are determined by
-the decoded row order in §3.6. Negative `xPos64` or `yPos64` uses floor, not
-truncation toward zero, so the fractional remainder is always 0–63.
+and it belongs to integer pixel `x + ox`, `y + oy`. The two weights sum to 64,
+so the ink never exceeds 255, and at a zero fraction it is exactly the coverage.
+Source coordinates are determined by the decoded row order in §3.6. Negative
+`xPos64` or `yPos64` uses floor, not truncation toward zero, so the horizontal
+remainder is always 0–63.
 
-The footprint can reach 128 by 128, still below §3.11's 65,536-sample ceiling.
+The footprint can reach 128 by 127, still below §3.11's 65,536-sample ceiling.
 The advance values do not scale, round, or otherwise alter this bitmap
 placement; their fixed-point representation is queried independently.
 
-**8-bit coverage (format 2).** In the public integer-position capture [C12],
-the 8-bit value is 17 times the corresponding packed nibble at all 400
-positions examined, spanning every nibble value. This relation sets the units
-of the source coverage before horizontal placement. At horizontal fractions
-32 and 63 of 64, the captured byte agrees with the sum of two contributions:
-the preceding column's 8-bit coverage weighted by *fx*/64 and rounded down,
-and the current column's coverage weighted by (64 − *fx*)/64 and rounded up.
-The last source column can contribute to one more column. For the two positive
-vertical fractions in the same capture, the output equals the integer-Y image
-throughout the comparison region. Use the integer source row and an output
-height of *h* for format 2. Applying this rule to other fractions and
-project-generated glyph shapes is a project generalization of these observations.
-The comparison used cleared buffers and ordinary character drawing. It supplies
-no measurement of composite overlay, shadow drawing or nonzero-prefill handling.
+**What this rests on.** In the public integer-position capture [C12], the 8-bit
+value is 17 times the corresponding packed nibble at all 400 positions examined,
+spanning every nibble value. At horizontal fractions 32 and 63 of 64, the
+captured byte agrees with the rule above. For the two positive vertical
+fractions in the same capture, the output equals the integer-Y image throughout
+the comparison region. The project's own record [C13] has half a pixel in *x*
+and in *y* and agrees to the last byte. Applying the rule to other fractions, to
+a fraction at a negative position and to format 0 is a project generalization of
+these observations; in format 0 the ink is the 8-bit value without its low four
+bits.
 
-**Composite assembly.** A row-order-3 record is placed by the rule above applied
-three times, once per component, and combined per addressable sample:
+**Composite assembly.** A row-order-3 record's components make one letter:
 
 | Step | Behaviour |
 | --- | --- |
-| 1 | Components are drawn in file order, the first code first. |
-| 2 | Every component uses the *same* requested 26.6 position, floor fraction, bilinear rule, and clipping as the composite record would have used. The composite record's own width and height take no part in placement; each component uses its own. |
-| 3 | The first component writes its interpolated sample, exactly as an ordinary row-order-1 or row-order-2 glyph overwrites the destination. |
-| 4 | The second and third components write the larger of their interpolated sample and the destination sample already present at that addressable sample. For packed formats 0 and 1 the comparison is on the 4-bit nibble; for formats 2–4 it is on the sample byte, repeated into every component byte of the pixel. |
+| 1 | Every component is placed by the rule above at the *same* requested position. The composite record's own width and height take no part in the placement; each component uses its own. |
+| 2 | Where components overlap, the larger ink counts. |
+| 3 | The letter is added to the buffer once, as an ordinary glyph is (§3.11). |
 
-Steps 3 and 4 are a project decision, and the public description does not state
-them: it says only that the three components are “overlaid” [C3]. Overwrite in
-file order was rejected because a later component's transparent box would erase
-the earlier component's coverage, which cannot compose a base glyph with the
-marks laid over it, and because a rule that depends on component order would let
-two fonts' identical records render differently. A per-sample maximum is
-order-independent, never erases an existing sample, and gives the same result for
-a component drawn twice. The split between an overwriting first component and
-maximising later ones keeps a composite from inheriting the destination's prior
-contents through its first component. Physical-PSP evidence for the real
-placement, clipping, and combination of components remains required and is named
-as open question O-19 (first raised under #521, now closed); until it exists this rule is project
-behaviour, not hardware truth, and the source-owned vectors in §8 pin it.
+Steps 2 and 3 are a project decision, and the public description does not state
+them: it says only that the three components are “overlaid” [C3]. The larger
+value does not depend on the order of the components, never erases ink, and gives
+the same result for a component drawn twice. The other likely reading is that a
+PSP adds every component to the buffer on its own, which would make their
+overlaps darker. No PSP record has such a letter yet, so this is named as open
+question O-19 (first raised under #521, now closed); until it is answered the
+rule is project behaviour, not hardware truth, and the source-owned vectors in
+§8 pin it.
 
 Because the three components share one requested position, a composite's
-combined footprint is the union of the components' footprints, and each
-component keeps its own vertical clipping against `bufHeight`.
+footprint is the union of the components' footprints.
 
 ### 3.11 Pixel output and dirty notification
 
 A draw is all-or-nothing with respect to validation. Before the first pixel or
-dirty-region side effect, the reader verifies the handle and glyph resolution,
-the complete guest image record, a nonzero guest buffer address, nonzero width,
-height, and row byte count, a known pixel format, positive source dimensions,
-a source area no greater than 65,536 samples, row order 1 or 2 for the glyph or
-for every component of a composite, all checked
-address arithmetic, every distinct writable destination byte, and a nonempty
-intersection of the source footprint with the horizontally addressable buffer
-range. Any failure returns 0, leaves the image record and buffer unchanged,
-and sends no dirty notification [C1], [C2], [C8]. A valid request whose
-vertical interval lies wholly outside the buffer returns 1 with no pixel and
-no dirty-row effect; the asymmetric horizontal check is a project decision
-that prevents an empty range from being treated as a successful raster. For a
-composite, the preflight is repeated for all three components before the first
-pixel of the first component is written, so a component that cannot be placed
-leaves the whole draw untouched. Except
-for ABI field meanings and format-2 coverage [C12], this section's preflight, pixel writes, and dirty
-rules are project decisions: they make hostile geometry fail before guest
-memory changes and keep all platform implementations on one PSP-visible rule
-[C2].
+dirty-region side effect, the reader verifies the complete guest image record, a
+pixel format that is drawn, nonzero width and height, a nonzero guest buffer
+address, the handle and glyph resolution, positive source dimensions, a source
+area no greater than 65,536 samples, row order 1 or 2 for the glyph or for every
+component of a composite, a nonempty intersection of the footprint with the
+buffer, all checked address arithmetic, and every distinct writable destination
+byte. Any failure returns 0, leaves the image record and buffer unchanged,
+and sends no dirty notification [C1], [C2], [C8]. The preflight and the dirty
+rules are project decisions: they make hostile geometry fail before guest memory
+changes and keep all platform implementations on one PSP-visible rule [C2]. What
+a valid draw does to the buffer is measured [C12], [C13].
 
-Let *bpl* be `bytesPerLine`. For pixel formats 0 and 1, the maximum
-addressable horizontal coordinate supplied by one row is `2 × bpl`; for formats
-2, 3, and 4 it is `bpl`, `floor(bpl ÷ 3)`, or `floor(bpl ÷ 4)`, respectively. Integer division
-floors; a zero result makes the horizontal intersection empty and fails the
-request.
-Pixel writes require both *y* in `[0, bufHeight)` and *x* in
-`[0, min(bufWidth, addressableWidth))`. Negative coordinates are clipped, and
-no address is formed until these checks pass. For formats 0 and 1, the byte
-component is `floor(x ÷ 2)`; for formats 2, 3, and 4 it is respectively `x`,
-`3 × x`, and `4 × x`. The complete byte address is `bufferPtr + y × bpl` plus
-that component, with all arithmetic checked [project decision: these explicit
-integer rules avoid host-layout, C-language evaluation-order, and overflow
-dependence].
+**A letter is added to the buffer.** Each pixel of the footprint that lies in the
+buffer becomes the sum of its old value and the ink, 255 at most in format 2 and
+15 at most in format 0. Where the letter has no ink, the buffer keeps its value,
+so letters whose boxes overlap do not wipe out parts of each other. This is
+measured in format 2 over an empty buffer, over one filled with `0x5A`, and with
+rows that run into each other; for format 0 it is taken over without a
+measurement of its own.
 
-| Format | Addressable unit | Byte/nibble order and write |
+**Pixel formats.** Only two are drawn:
+
+| Format | Pixels | Result |
 | --- | --- | --- |
-| 0: packed 4-bit | 2 pixels/byte | Even *x* uses the low nibble; odd *x* uses the high nibble. |
-| 1: reversed packed 4-bit | 2 pixels/byte | Even *x* uses the high nibble; odd *x* uses the low nibble. |
-| 2: 8-bit | 1 byte/pixel | One byte of 8-bit coverage from §3.10 [C12]. |
-| 3: 24-bit | 3 bytes/pixel | Three bytes all equal to the interpolated sample. |
-| 4: 32-bit | 4 bytes/pixel | Four bytes all equal to the interpolated sample. |
+| 0 | 4 bits, 2 pixels/byte | Drawn. Even *x* uses the low nibble, odd *x* the high nibble; the other pixel of a byte keeps its value. |
+| 2 | 8 bits, 1 byte/pixel | Drawn. |
+| 1, 3, 4 | 4 bits with the nibbles reversed, 24 bits, 32 bits | Returns 0 and draws nothing. |
+| any other number | — | Returns 0 and draws nothing. |
 
-Packed 4-bit writes are read-modify-write operations and preserve the partner
-nibble, including on the first and last clipped pixel. The packed formats use the unsigned 4-bit
-result from §3.10. The 24-bit and 32-bit project forms repeat that raw value in every component;
-the latter is not an RGBA blend operation. The reserved record word at image
+**Rows and columns.** Pixel writes require *y* in `[0, bufHeight)` and *x* in
+`[0, bufWidth)`. The byte address is `bufferPtr + y × bytesPerLine` plus
+`floor(x ÷ 2)` in format 0 and plus *x* in format 2. `bytesPerLine` says only
+where the next row begins; it does not shorten a row. With fewer bytes per line
+than the width, rows run into each other, and with 0 they all lie on the first
+one and are added on top of each other. Negative coordinates are clipped, and no
+address is formed until these checks pass. The reserved record word at image
 offset `0x12` has no effect.
 
-After all in-range pixels are written, dirty notification occurs row by row
-through the unchanged VRAM seam [C9]. The row interval is the intersection of
-the source footprint with `[0, bufHeight)`. Let its integer destination base
-be *bx*, and let *aw* be the addressable width derived from *bpl*. Within each
-intersecting row, the dirty interval has exclusive endpoints
-`max(0,bx)` and `min(aw,bx+ow)`; the early check guarantees it is nonempty.
-This clips only to *aw*, not to *bufWidth*, intentionally permitting
-notification of row padding that received no pixel. Let *ppu* be the pixels per
-addressable unit: 2 for formats 0 and 1, and 1 for formats 2–4. Let *unit* be
-the addressable-unit size in bytes: 1 for formats 0–2, 3 for format 3, and 4
-for format 4. The reported row span starts at
-`bufferPtr + y × bpl + floor(start ÷ ppu) × unit` and has
-`(ceil(end ÷ ppu) − floor(start ÷ ppu)) × unit` bytes. A valid request with
-no intersecting vertical rows sends no notification. No notification is sent
-for a failed request. A composite reports each component's spans in component
-order, so one composite can produce up to three sets of row spans; a component
-with no intersecting row contributes none. The spans are computed and
-bounds-checked during the preflight, before any pixel is written, so a span
-that cannot be validated fails the whole draw.
+**Dirty notification** occurs row by row through the unchanged VRAM seam [C9],
+once for each row of the footprint in the buffer. The span is the written part
+of that row, rounded outward to whole bytes in format 0. A composite is one
+letter, so it reports each row once. No notification is sent for a request that
+draws nothing.
 
 Guest addresses throughout this section use 64-bit intermediate arithmetic and
 must lie wholly in writable guest memory after 32-bit wrap is ruled out. The
@@ -874,7 +830,7 @@ are the open questions in §7. See
 | Pairwise kerning | The seam exposes per-glyph advances only; “pairwise kerning is in the works with guest text layout.” | #299 |
 | Composite row-order-3 glyphs | Rendered through the public draw seam from the record's own three-code payload (§§3.6, 3.10), with the overlay rule a named project decision. “Physical-PSP composite placement and combination confirmation is in the works”; a composite whose payload, components, or reference graph is invalid is rejected at open by name. | #521 |
 | Revision and shadow-width extensions | The first revision-3 subcharmap index is decoded per §3.2, the second table is skipped (O-20), and an empty shadow map that declares the documented 16-bit width and a revision-3 font with no 412-byte extension are decoded. The remaining variants stay refused by name: “additional PGF revision/map variants are in the works”, covering any non-16 shadow-map width. | [#521](https://github.com/Jstar269/nakagawa-recomp/issues/521) |
-| Shadow drawing | This seam reports shadow identity/row state but exposes no shadow-image draw call; “shadow-image drawing is in the works with guest font integration.” | #299 |
+| Shadow drawing | This seam reports shadow identity and flags but exposes no shadow-image draw call; “shadow-image drawing is in the works with guest font integration.” | #299 |
 | Per-open reason reporting | The current open API returns only null; “named PGF rejection diagnostics are in the works.” §3.7 fixes the semantic classes meanwhile. | #349 |
 | Metric hardware confirmation | Source-owned tests establish this contract; “physical-PSP PGF metric confirmation is in the works.” | #349 |
 
@@ -974,8 +930,8 @@ the implementation workspace. The implementation inventory, public citations,
 similarity report, black-box
 results, hardware-envelope IDs, and exact base/head commits are required record
 fields. Evidence claimed by this draft is S for public container/ABI facts and
-`project decision` for §§3–4; no PGF hardware-measured claim is made yet. The
-maintainer alone supplies any provenance/legal attestation.
+`project decision` for §§3–4; what was measured on a PSP says so where it
+stands. The maintainer alone supplies any provenance/legal attestation.
 
 The deterministic documentation path is covered by the documentation
 classification and public-source profile once the orchestrator records the new
@@ -1055,7 +1011,11 @@ evidence and what remains open:
 10. **O-10 — draw rejection surface.** Should null buffer, unknown format,
     zero dimensions/row width, and nonpositive glyph area all return failure
     before writes, and should the three byte-per-pixel formats repeat the raw
-    4-bit value in every byte? Hardware/probe agreement is still required.
+    4-bit value in every byte? **Answered by measurement (#6231)** [C13]: a PSP
+    draws in formats 0 and 2 only. For formats 1, 3 and 4, for 5 and 255, for a
+    width or height of 0 and for a letter without pixels it answers 0 and draws
+    nothing. A row width of 0 bytes is drawn (§3.11). With a null buffer the
+    PSP's call did not return, so the reader's refusal stays a project decision.
 11. **O-11 — composite glyphs.** What is the exact overlay, positioning, and
     clipping order for a row-order-3 record? **Answered as project behaviour
     (#521):** the public description states that a row-order-3 record's glyph
@@ -1067,11 +1027,16 @@ evidence and what remains open:
     and an invalid composite is refused at open.
 12. **O-12 — shadow selection.** Confirm the one-based shadow identifier,
     glyph-local shadow-record offset, and shadow row-order reporting against a
-    source-owned PSP probe.
+    source-owned PSP probe. **Partly answered by measurement (#6231)** [C13]:
+    the word at `0x38` is not the shadow's row order but the seven flag bits of
+    the glyph's own record (§3.9). The identifier and the record's offset stay
+    open.
 13. **O-13 — sub-pixel placement.** Confirm floor behaviour for negative
     26.6 positions and the one-extra-row/column bilinear rule for both row
-    orders. Until then §3.10 is an explicit project decision, not hardware
-    truth.
+    orders. **Partly answered by measurement** [C12], [C13]: a horizontal
+    fraction blends two columns and adds one, and a vertical fraction does
+    nothing (§3.10). A fraction at a negative position and one in format 0 stay
+    open.
 14. **O-14 — style/language.** Can the U+3042 probe misclassify an authentic
     font, and which region/country/weight values should a hardware probe
     establish for Korean or Chinese fonts?
@@ -1084,9 +1049,9 @@ evidence and what remains open:
     whether real firmware layouts are sparse, which a source-owned PSP probe
     must report from the character-map and pointer counts of user-owned fonts.
 16. **O-16 — dirty extent.** Should notification include row bytes between
-    `bufWidth` and the width implied by `bytesPerLine`, as specified, or only
-    the declared image width? A homebrew VRAM-write probe can compare the
-    host-visible dirty contract without retaining font bytes.
+    `bufWidth` and the width implied by `bytesPerLine`, or only the declared
+    image width? **Answered (#6231):** a row ends at `bufWidth` [C13], and only
+    written bytes are reported (§3.11).
 17. **O-17 — per-open diagnostics.** What ABI-compatible, non-breaking
     accessor should expose the semantic rejection classes in §3.7 without
     changing the null-returning open functions? Named diagnostics remain in
@@ -1096,10 +1061,9 @@ evidence and what remains open:
     sequence did not match its control/sample nibbles. The vector now follows
     §3.6. Confirm this correction during spec review.
 19. **O-19 — composite hardware confirmation.** A source-owned PSP probe must
-    establish the real placement, clipping order, and sample-combination rule for
-    a row-order-3 record, including whether components share the composite's
-    requested position and how a component's transparent area treats an earlier
-    component's coverage. Until then §3.10's table is project behaviour pinned by
+    establish the real placement and sample-combination rule for a row-order-3
+    record, including whether components share the composite's requested position
+    and whether each one is added to the buffer on its own. Until then §3.10's table is project behaviour pinned by
     synthetic vectors (first raised under #521, now closed).
 20. **O-20 — revision-3 subcharmap reference semantics.** A source-owned PSP
     probe must establish what the second revision-3 table's pairs mean and
@@ -1110,8 +1074,7 @@ evidence and what remains open:
 Any hardware evidence is homebrew-only under campaign §8: a
 resident-runner probe may open user-supplied fonts and record ABI records,
 fractional/negative placement, format writes, and dirty extents, but fonts,
-traces, derived bytes, and paths remain outside the public tree. No physical
-PSP action was taken for this specification.
+traces, derived bytes, and paths remain outside the public tree.
 
 ## 8. Black-box test plan
 
@@ -1191,8 +1154,9 @@ and no shadow; mutations then vary one fact at a time.
    pinning O-4's project decision.
 6. Truncate a record at every byte of its fixed prefix and every variable
    group. Each mutation causes open failure before bitmap bytes are consulted.
-7. Set the 7 unassigned bits and the full 9-bit shadow field to boundary
-   patterns and assert that only the shadow identifier is observable.
+7. Set the 7 flag bits and the full 9-bit shadow field to boundary patterns and
+   assert that `0x38` and `0x3A` of the character information follow §3.9 and
+   that nothing else changes.
 
 **Shadow vectors.**
 
@@ -1204,11 +1168,11 @@ and no shadow; mutations then vary one fact at a time.
 3. Point valid and invalid primary records at a complete six-byte shadow
    prefix. Zero, a target before the primary record's end, a wrapped target,
    and an in-image target with fewer than six bytes fail; a valid target
-   succeeds. A target exactly at image end succeeds with shadow row order zero
-   and performs no read (project decision, unmeasured on PSP).
-4. Give valid and invalid shadow records row orders 1, 2, 3, and 0. The
-   identifier and row bits in `SceFontCharInfo` follow §3.9 even though no
-   shadow draw call exists.
+   succeeds. A target exactly at image end succeeds and performs no read
+   (project decision, unmeasured on PSP).
+4. Give three records, with and without a shadow, the flag bits of a console
+   font's `A`, space and `_`. `SceFontCharInfo` reports `0x51`, `0x46` and
+   `0x4E` [C13] even though no shadow draw call exists.
 
 **RLE and row-order vectors.**
 
@@ -1253,19 +1217,17 @@ and no shadow; mutations then vary one fact at a time.
 1. Build one composite record naming three raster components with distinct
    2-by-2 bitmaps, one in row order 1, one in row order 2, and one with a
    larger area, and render in 8-bit format at `fx = fy = 0`. Assert the exact
-   destination bytes: the first component's samples, the second and third
-   components' samples where they exceed what is already there, and the retained
-   earlier samples everywhere else. Assert the exact per-component dirty spans
-   in component order.
+   destination bytes in an empty buffer, which are the largest of the three
+   components' values, and one dirty span for each row.
 2. Render the same composite at `fx = 32`, at `fy = 32`, at both fractions, and
-   at a negative position, and assert the destination samples and the widened
-   footprint column and the format-2 height.
+   at a negative position, and assert the destination samples, the widened
+   footprint column and the unchanged height.
 3. Assert the composite's own `SceFontCharInfo` fields: its dimensions,
    adjustments, and advances, not its components'; and that
    `pgf_has_char` and `pgf_get_char_info` return 1 for it.
-4. Assert that a destination prefilled with a distinguishable value keeps that
-   value wherever no component writes: the first component overwrites its whole
-   footprint, including its transparent samples.
+4. Draw a composite over a destination prefilled with 16. Every byte is 16 more
+   than in an empty buffer: the letter is added once, and not once for each
+   component.
 5. Hostile composites, each refused at open with no handle: a payload with
    fewer than six bytes left in the image; a code below the first glyph; a code
    at or above the map count; a code carrying the absence sentinel; a code whose
@@ -1273,17 +1235,16 @@ and no shadow; mutations then vary one fact at a time.
    itself a composite; a component that names the composite itself; a component
    that names another composite which names it back; and a component with zero
    width or height.
-6. A composite whose second component cannot be placed — for example a
-   destination whose buffer geometry fails that component's preflight while the
-   first component's succeeds — returns 0 and leaves the whole buffer
-   unchanged, proving the per-component preflight precedes the first pixel.
+6. A composite with a row outside guest memory returns 0 and leaves the whole
+   buffer unchanged, proving that the preflight precedes the first pixel.
 
 **Font-information vectors.**
 
 1. Compare all 0x108 bytes for a known header, including zeros in every
    reserved field and bitwise-correct binary32 values for all fourteen
    divided metrics. Use values requiring normal binary32 rounding as well as
-   exact powers-of-two cases.
+   exact powers-of-two cases. Give the font one glyph, five character-map entries
+   and two shadow-map entries: `0x54` is 1 and `0x58` is 0.
 2. Build maps with and without U+3042 and assert Japanese versus Latin.
    Presence of an out-of-range map value does not select Japanese.
 3. Open a wide path with directory components and a multibyte final component;
@@ -1325,31 +1286,36 @@ and no shadow; mutations then vary one fact at a time.
    `fy = 32` verify the same source row and unchanged height. Repeat with both
    fractions, row order 2, and a negative coordinate whose floor and remainder
    are checked explicitly. Include unchanged bytes just outside the footprint.
-3. For format 0, prefill each destination byte with distinguishable partner
-   nibbles and overwrite even then odd pixels. Assert low/high order and
-   partner preservation. Repeat reversed for format 1.
+3. For format 0, prefill the destination with distinguishable nibbles and add
+   even then odd pixels. Assert low/high order, that the other pixel of a byte
+   keeps its value, and that a sum above 15 becomes 15.
 4. In format 2, assert the 8-bit coverage values across the complete nibble
-   range. For formats 3 and 4, assert three and four identical bytes equal
-   to the raw interpolated 4-bit sample. Pixel-format value 5 fails.
-5. Cover negative x/y, exact first/last edges, full horizontal clipping, and
-   a valid footprint wholly above/below the buffer. The latter returns 1 with
-   no write or dirty call. An empty horizontal intersection returns 0.
-6. Null font/buffer, zero width/height/row bytes, unmapped glyph, row order
-   0, and zero-area source all return 0 with the destination and its guard
-   pages unchanged. Include destination spans that cross a guest allocation
-   boundary to prove preflight write atomicity.
+   range. Add a letter to an empty buffer, twice to the same place, a column
+   beside itself, and to a buffer filled with `0x5A`; assert every byte, 255 as
+   the largest sum, and that a pixel without ink keeps its value.
+5. Formats 1, 3 and 4, 5 and `0xFFFFFFFF` return 0 and leave the buffer
+   unchanged.
+6. Draw a letter of 3 by 2 pixels with 1 byte per line and with 0: the second
+   row is added one byte behind the first, and on top of it. A buffer narrower
+   than its bytes per line leaves the rest of each line unchanged.
+7. Cover negative x/y, exact first/last edges, full horizontal clipping, and
+   a valid footprint wholly above/below the buffer. A footprint wholly outside
+   returns 0 with no write or dirty call.
+8. Null font/buffer, zero width/height, unmapped glyph, row order 0, and
+   zero-area source all return 0 with the destination and its guard pages
+   unchanged. Include destination spans that cross a guest allocation boundary
+   to prove preflight write atomicity.
 
 **Dirty-notification vectors.**
 
-1. Use a recording dirty seam. For every supported format and row order, assert
-   one exact whole-byte span for each vertically intersecting row and no call
-   for other rows.
+1. Use a recording dirty seam. For both formats and row orders, assert one exact
+   whole-byte span for each vertically intersecting row and no call for other
+   rows.
 2. Make `bytesPerLine` describe more pixels than `bufWidth`. Pixel comparison
-   must show no write in that row padding, while the recorded dirty span must
-   include the full addressable footprint, pinning O-16.
-3. Half-pixel clipping in packed formats must round the dirty interval outward
-   to whole bytes. Early-failure, empty-horizontal, and wholly-outside-vertical
-   cases record zero calls.
+   must show no write in that row padding, and the recorded dirty span ends at
+   `bufWidth` (O-16).
+3. Half-pixel clipping in format 0 must round the dirty interval outward to
+   whole bytes. Early-failure and wholly-outside cases record zero calls.
 
 **Lifetime, hostile input, and build gates.**
 
@@ -1429,6 +1395,12 @@ vector passes once §§3.1, 3.3, 3.6, 3.10, and 3.11 are implemented.
   and its [recorded output](https://github.com/hrydgard/pspautotests/blob/e37443a681c6a4d562f32b6b48e1f4e36cd69c97/tests/font/charglyphimage.expected).
   The pixel-format and positive X/Y position cases support the byte comparisons in
   §3.10. [Tracking issue](https://github.com/Jstar269/Nakagawa-Recomp/issues/3094).
+- [C13] [`docs/HARDWARE_ORACLE.md`](../HARDWARE_ORACLE.md),
+  `PSP-HLE-FONT-CALLS-001` — the project's own record of a game's font library on
+  a PSP-3000 with firmware 6.61 (2026-12-29): the font information, 11 character
+  informations and 27 pictures of the console's Latin font. For formats 5 and 255
+  and for a null buffer it is `PSP-HLE-FONT-CALLS-002`, a run that did not
+  complete.
 
 ## Sources read
 

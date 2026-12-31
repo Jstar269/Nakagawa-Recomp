@@ -11,7 +11,7 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import subprocess
@@ -28,6 +28,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 import ge_stat_windows  # noqa: E402
+import linux_portable  # noqa: E402
 import prxload  # noqa: E402
 import scratch_dir  # noqa: E402
 import vulkan_sdk  # noqa: E402
@@ -53,7 +54,7 @@ SAVE_BYTES = b"PROFILE_ZERO_SAVE_V1\n"
 VBLANK_SCRIPT = "12 4000 4\n240 0008 4\n"
 # What the profile-zero package produces on the deterministic guest clock
 # (SR_DETERMINISTIC_CLOCK=1), pinned once and checked on every host that runs the route: Windows
-# (windows_runtime, routes part) and Linux (native_tools, routes part) in hosted CI, and macOS
+# (windows_runtime, routes part) and Linux (native_tools, routes part, and linux_arm64) in hosted CI, and macOS
 # (#329) and Android (#360) as they arrive. Guest time there is a function of the guest's work
 # alone, so these are pure functions of the guest bytes and the runtime source. Values:
 # sha256 of RESULT.TXT and ROUNDTRIP.BIN, and the vblank and sha256 of the first frame
@@ -61,14 +62,18 @@ VBLANK_SCRIPT = "12 4000 4\n240 0008 4\n"
 # 2026-11-18: first_frame re-pinned. The GE now reads the VRAM word at 0x04084000 as VRAM, not as
 # the CPU's GE status shim, so pixel (0, 264) of the cleared frame holds the clear colour instead of
 # status bits; that one pixel is the only change (same digest on Windows and hosted Linux).
+# 2026-12-28: result_txt re-pinned. A display step on the virtual clock ends at the next VBLANK. It
+# used to add a whole period to the part that had already passed, which lost a VBLANK now and then
+# (#6101). So the program draws 236 frames, not 232, before the scripted START at VBLANK 240. FRAMES
+# and GE_PRIMITIVES, which repeats it, are the only lines that changed.
 CROSS_HOST_DIGESTS: dict[str, dict[str, str]] = {
     "synthetic-allegrex-v1": {
-        "result_txt": "233610c1d4af4c78d6ae41fb9f9fce9a7564f5b37dc5c0684e7850a4ef7f6b5f",
+        "result_txt": "271ca96e47d979552a2cc1a7890f6cdf58c6031e998d76faca251e3d49fad1b3",
         "save_bin": "52abb30ce3f156d815824a3f06c75fa094dd814c8fef673a0c72319d86581f99",
         "first_frame": "vblank=60 84b48de0710aa8df364ee3e26963d396aaed56d915f1718fef0dc8b067ce8168",
     },
     "synthetic-title2-v1": {
-        "result_txt": "233610c1d4af4c78d6ae41fb9f9fce9a7564f5b37dc5c0684e7850a4ef7f6b5f",
+        "result_txt": "271ca96e47d979552a2cc1a7890f6cdf58c6031e998d76faca251e3d49fad1b3",
         "save_bin": "52abb30ce3f156d815824a3f06c75fa094dd814c8fef673a0c72319d86581f99",
         "first_frame": "vblank=60 84b48de0710aa8df364ee3e26963d396aaed56d915f1718fef0dc8b067ce8168",
     },
@@ -89,6 +94,8 @@ PSPDEV_LOCK_PATH = ROOT / "assets" / "upstream" / "pspdev.lock.json"
 PSPDEV_EVIDENCE_PATH = ROOT / "assets" / "upstream" / "pspdev.evidence.json"
 PSPDEV_README_PATH = ROOT / "tests" / "fixtures" / "profile_zero" / "README.md"
 PSPDEV_REQUIRED_TOOLS = ("psp-config", "psp-gcc", "psp-prxgen", "pack-pbp")
+# Where docs/SETUP.md and docs/LINUX_DEVELOPMENT.md install PSPDEV.
+PSPDEV_DEFAULT_BIN = Path("/usr/local/pspdev/bin")
 
 
 def _manifest(path: Path) -> dict:
@@ -101,9 +108,18 @@ def _wsl_executable() -> str | None:
 
 
 def _pspdev_backend() -> tuple[str, str | None] | None:
-    required = ("psp-config", "psp-gcc", "psp-prxgen", "pack-pbp")
-    if all(shutil.which(tool) for tool in required):
+    """Where PSPDEV runs: ("host", its folder when that is not on PATH) or ("wsl", wsl.exe).
+
+    WSL holds the tools of a Windows host only. A Linux shell inside WSL finds wsl.exe too, but
+    its own PSPDEV is on the host it runs on, whose paths need no conversion (#4800).
+    """
+    if all(shutil.which(tool) for tool in PSPDEV_REQUIRED_TOOLS):
         return ("host", None)
+    if sys.platform != "win32":
+        folder = str(PSPDEV_DEFAULT_BIN)
+        if all(shutil.which(tool, path=folder) for tool in PSPDEV_REQUIRED_TOOLS):
+            return ("host", folder)
+        return None
     wsl = _wsl_executable()
     if not wsl:
         return None
@@ -133,7 +149,25 @@ def _pspdev_backend() -> tuple[str, str | None] | None:
     return ("wsl", wsl) if check.returncode == 0 else None
 
 
+def _pspdev_host_environment(folder: str | None) -> dict[str, str]:
+    """The environment of a PSPDEV build on this host, with its folder first on PATH when given.
+
+    The guest build is its own make, not a submake of `make profile-zero-e2e`: an inherited
+    MAKEFLAGS carries that command line's overrides (CC=gcc on Linux), which beat PSPSDK's
+    CC=psp-gcc and fail the build with "gcc: unrecognized option -G0".
+    """
+    environment = os.environ.copy()
+    for key in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES"):
+        environment.pop(key, None)
+    if folder:
+        environment["PATH"] = folder + os.pathsep + environment.get("PATH", "")
+    return environment
+
+
 def _wsl_path(wsl: str, path: Path) -> str:
+    """The path as Ubuntu in WSL spells it. A path that is not a Windows one is already that."""
+    if not PureWindowsPath(path).drive:
+        return path.as_posix()
     converted = subprocess.run(
         [wsl, "-d", "Ubuntu", "--", "wslpath", "-u", path.as_posix()],
         capture_output=True,
@@ -142,7 +176,9 @@ def _wsl_path(wsl: str, path: Path) -> str:
         check=False,
     )
     if converted.returncode:
-        raise AssertionError(f"WSL path conversion failed for {path}: {converted.stderr}")
+        raise AssertionError(
+            f"WSL path conversion failed (Windows to Linux) for {path}: {converted.stderr.strip()}"
+        )
     return converted.stdout.strip()
 
 
@@ -191,12 +227,7 @@ def _build_guest(manifest: dict, output_dir: Path, backend: tuple[str, str | Non
         make = shutil.which("mingw32-make") or shutil.which("make")
         if not make:
             raise AssertionError("PSPDEV is installed but GNU Make is unavailable")
-        environment = os.environ.copy()
-        # The guest build is its own make, not a submake of `make profile-zero-e2e`: an
-        # inherited MAKEFLAGS carries that command line's overrides (CC=gcc on Linux), which
-        # beat PSPSDK's CC=psp-gcc and fail the build with "gcc: unrecognized option -G0".
-        for key in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES"):
-            environment.pop(key, None)
+        environment = _pspdev_host_environment(backend[1])
         ucrt = Path("C:/msys64/ucrt64/bin")
         if os.name == "nt" and ucrt.is_dir():
             environment["PATH"] = str(ucrt) + os.pathsep + environment.get("PATH", "")
@@ -417,7 +448,7 @@ def _verify_backend_matches_authority(backend: tuple[str, str | None]) -> None:
             assert backend[1] is not None
             actual_size, actual_sha = _wsl_tool_identity(backend[1], name)
         else:
-            located = shutil.which(name)
+            located = shutil.which(name, path=backend[1])
             if not located:
                 raise AssertionError(f"PSPDEV tool {name} disappeared from PATH")
             resolved = Path(located)
@@ -594,6 +625,10 @@ def _run_package(manifest_path: Path, guest: Path, package_dir: Path,
     image = package_dir / f"{game_name}_image.bin"
     if not executable.is_file() or not image.is_file():
         raise AssertionError(f"package executable or guest image is missing for {manifest['id']}")
+    if expected := build_environment.get("NK_PROFILE_ZERO_EXPECT_MACHINE"):
+        machine = linux_portable.elf_facts(executable)[0]
+        if machine != expected:
+            raise AssertionError(f"{manifest['id']} executable: expected {expected}, got {machine}")
 
     memstick = package_dir / "memstick"
     memstick.mkdir()
@@ -853,6 +888,29 @@ class ProfileZeroManifestTests(unittest.TestCase):
                 self.assertIn(f'{PROFILE_ZERO_REQUIRED}: "1"', block)
                 self.assertIn(command, block)
 
+    def test_arm64_route_refuses_an_x86_64_package_before_launch(self) -> None:
+        # #3444: check the executable named by package.json, even on a host that can run both.
+        from test_linux_portable import _elf
+
+        path = MANIFEST_PATHS[0]
+        manifest = _manifest(path)
+        package = {"format": "nakagawa-aot-package", "title": {"id": manifest["id"]},
+                   "cache": {"codegen_options": {"profile": "none"}}, "runtime": {"run_entry": "0"},
+                   "executable": {"path": "game"}, "generated_objects": []}
+        report = {"artifacts": {"executable": "game", "compiled_objects": ["game.o"]}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_text(json.dumps(package), encoding="utf-8")
+            (root / "build-report.json").write_text(json.dumps(report), encoding="utf-8")
+            (root / "game").write_bytes(_elf(machine=62))
+            (root / f"{manifest['game_name']}_image.bin").touch()
+            with mock.patch.object(subprocess, "run", side_effect=[
+                subprocess.CompletedProcess([], 0), AssertionError("attempted to launch the wrong executable"),
+            ]) as run:
+                with self.assertRaisesRegex(AssertionError, "expected aarch64, got x86_64"):
+                    _run_package(path, root / "guest.prx", root, {"NK_PROFILE_ZERO_EXPECT_MACHINE": "aarch64"}, "make")
+                run.assert_called_once()
+
     def test_cross_host_digests_cover_every_manifest(self) -> None:
         ids = {_manifest(path)["id"] for path in MANIFEST_PATHS}
         self.assertEqual(set(CROSS_HOST_DIGESTS), ids)
@@ -906,6 +964,7 @@ class ProfileZeroManifestTests(unittest.TestCase):
 
     def test_pspdev_wsl_probe_timeout_leaves_the_backend_unavailable_for_this_call(self) -> None:
         with (
+            mock.patch.object(sys, "platform", "win32"),
             mock.patch.object(shutil, "which", side_effect={"wsl.exe": "wsl.exe"}.get),
             mock.patch.object(subprocess, "run", side_effect=[
                 subprocess.TimeoutExpired("wsl.exe", 20),
@@ -916,6 +975,45 @@ class ProfileZeroManifestTests(unittest.TestCase):
             self.assertIsNone(_pspdev_backend())
             self.assertIn("PSPDEV probe in WSL timed out", diagnostics.getvalue())
             self.assertEqual(_pspdev_backend(), ("wsl", "wsl.exe"))
+
+    def test_a_linux_host_uses_its_own_pspdev_and_never_wsl(self) -> None:
+        """#4800: Linux inside WSL finds wsl.exe on PATH. Failing before: its PSPDEV, installed
+        where the guide says but not on PATH, was run through wsl.exe with converted paths."""
+        with scratch_dir.TemporaryDirectory(prefix="pspdev_host_") as tmp:
+            folder = Path(tmp)
+
+            def which(tool: str, path: str | None = None) -> str | None:
+                if path is not None:
+                    found = Path(path) / tool
+                    return str(found) if found.is_file() else None
+                return "/mnt/c/Windows/System32/wsl.exe" if tool == "wsl.exe" else None
+
+            with (
+                mock.patch.object(sys, "platform", "linux"),
+                mock.patch.object(sys.modules[__name__], "PSPDEV_DEFAULT_BIN", folder),
+                mock.patch.object(shutil, "which", side_effect=which),
+                mock.patch.object(subprocess, "run", side_effect=AssertionError("ran wsl.exe")),
+            ):
+                self.assertIsNone(_pspdev_backend())
+                for tool in PSPDEV_REQUIRED_TOOLS:
+                    (folder / tool).write_bytes(b"")
+                self.assertEqual(_pspdev_backend(), ("host", str(folder)))
+            path = _pspdev_host_environment(str(folder))["PATH"]
+            self.assertEqual(path.split(os.pathsep)[0], str(folder))
+
+    def test_wsl_path_converts_a_windows_path_only(self) -> None:
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                "wsl.exe", 0, stdout="/mnt/d/src/repo\n", stderr="")) as run:
+            self.assertEqual(_wsl_path("wsl.exe", Path("/srv/repo")), "/srv/repo")
+            run.assert_not_called()
+            self.assertEqual(_wsl_path("wsl.exe", Path("D:/src/repo")), "/mnt/d/src/repo")
+            self.assertEqual(run.call_args.args[0][-3:], ["wslpath", "-u", "D:/src/repo"])
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                "wsl.exe", 1, stdout="", stderr="wslpath: bad path\n")):
+            with self.assertRaisesRegex(
+                    AssertionError,
+                    r"\(Windows to Linux\) for D:.src.repo: wslpath: bad path$"):
+                _wsl_path("wsl.exe", Path("D:/src/repo"))
 
     def test_required_route_fails_a_skip_raised_inside_a_manifest_subtest(self) -> None:
         """NK_PROFILE_ZERO_REQUIRED=1 turns a per-manifest SKIP into a failure.

@@ -136,6 +136,25 @@ def capture_file_name(capture):
     return f"code_capture_{capture.target:08x}_{fnv1a64(capture.data):016x}{SUFFIX}"
 
 
+def read_capture_list(path):
+    """One absolute file per line. Never rescan a folder after the cache check."""
+    try:
+        with Path(path).open(encoding="utf-8") as stream:
+            paths = []
+            for number, line in enumerate(stream, 1):
+                piece = Path(line.removesuffix("\n"))
+                if not piece.is_absolute():
+                    raise CaptureError(f"{path} needs a full file path on line {number}.")
+                if not piece.is_file():
+                    raise CaptureError(f"A file is missing or can't be read: {piece}")
+                paths.append(piece)
+    except (OSError, UnicodeError) as exc:
+        raise CaptureError(f"A file is missing or can't be read: {path}") from exc
+    if not paths:
+        raise CaptureError(f"The capture list {path} is empty.")
+    return paths
+
+
 def capture_paths(paths):
     """Every capture file ``paths`` names, a folder standing for its ``*.nkcap`` files."""
     found = []

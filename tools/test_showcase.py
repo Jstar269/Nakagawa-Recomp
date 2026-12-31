@@ -291,6 +291,59 @@ class ShowcaseFirstFrameCheckpointTests(unittest.TestCase):
         self.assertEqual(BREAKOUT["frame_counters"], ("spr2d", "px2d"))
 
 
+class ShowcaseSystemFontTests(unittest.TestCase):
+    """The smoke's font check: every system font served, each project font shipped in the package."""
+
+    @staticmethod
+    def _log(source: str = "project", missing: int | None = None) -> str:
+        return "".join(
+            f"flash0: Latin registry index={index} requested=f{index}.pgf backing=none source=none "
+            "fallback=missing\n" if index == missing else
+            f"flash0: Latin registry index={index} requested=f{index}.pgf backing=nk{index}.pgf "
+            f"source={source} selection=substitute fallback=project\n"
+            for index in range(showcase.SYSTEM_FONT_COUNT))
+
+    def _package(self) -> Path:
+        folder = tempfile.TemporaryDirectory(prefix="showcase-fonts-")
+        self.addCleanup(folder.cleanup)
+        fonts = Path(folder.name) / "font"
+        fonts.mkdir()
+        for index in range(showcase.SYSTEM_FONT_COUNT):
+            (fonts / f"nk{index}.pgf").write_bytes(b"synthetic")
+            (fonts / f"nk{index}-OFL.txt").write_bytes(b"synthetic")
+        return Path(folder.name)
+
+    def test_a_package_that_ships_and_serves_every_font_passes(self) -> None:
+        showcase.check_system_fonts("TEST00007", self._log(), self._package())
+
+    def test_a_font_the_runtime_did_not_find_is_named(self) -> None:
+        for output in (self._log(missing=17), self._log().rsplit("flash0:", 1)[0]):
+            with self.assertRaisesRegex(showcase.ShowcaseError, "registry index 17$"):
+                showcase.check_system_fonts("TEST00007", output, self._package())
+
+    def test_a_project_font_from_outside_the_package_is_refused(self) -> None:
+        for name in ("nk3.pgf", "nk3-OFL.txt"):
+            package = self._package()
+            (package / "font" / name).unlink()
+            with self.subTest(name=name), self.assertRaisesRegex(
+                    showcase.ShowcaseError, f"no font/{re.escape(name)}"):
+                showcase.check_system_fonts("TEST00007", self._log(), package)
+
+    def test_the_users_own_imported_fonts_need_no_package_file(self) -> None:
+        with tempfile.TemporaryDirectory() as empty:
+            showcase.check_system_fonts("TEST00007", self._log(source="user-imported"), Path(empty))
+
+    def test_the_smoke_stops_at_a_missing_font_and_names_its_log(self) -> None:
+        package = self._package()
+        with mock.patch.multiple(showcase, BUILD_ROOT=package / "build",
+                                 SCREENSHOT_ROOT=package / "screenshots"), \
+                mock.patch.object(showcase, "_runtime_command", return_value=([], {}, package)), \
+                mock.patch.object(showcase, "_run_runtime", return_value=self._log(missing=17)), \
+                self.assertRaisesRegex(showcase.ShowcaseError,
+                                       r"registry index 17; see .*runtime\.log$"):
+            showcase.smoke_all()
+
+
 class ShowcaseScriptedPressTests(unittest.TestCase):
     """A failed check that depends on a scripted press says whether the guest read it."""
 
@@ -357,6 +410,76 @@ class ShowcaseRuntimeRunTests(unittest.TestCase):
 
     def test_exit_budget_is_three_statistics_windows(self) -> None:
         self.assertEqual(showcase.SMOKE_EXIT_VBLANK, 3 * showcase.WINDOW_VBLANKS)
+
+
+class ShowcaseRestartTests(unittest.TestCase):
+    """The restart check's own rules (#5737): it fails for no save, another score or a late frame."""
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory(prefix="showcase-restart-")
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+
+    def _frame(self, score: int, best: int) -> Path:
+        """A frame with both numbers drawn as breakout/main.c draws them (draw_digit's rectangles)."""
+        pixels = [[bytes((16, 24, 32))] * 480 for _ in range(272)]
+        # Segment a to g: x, y, width and height from the digit's corner.
+        rects = ((2, 0, 12, 3), (14, 2, 3, 12), (14, 17, 3, 12), (2, 28, 12, 3), (-1, 17, 3, 12),
+                 (-1, 2, 3, 12), (2, 14, 12, 3))
+        lit = ("abcdef", "bc", "abdeg", "abcdg", "bcfg", "acdfg", "acdefg", "abc", "abcdefg", "abcdfg")
+        for value, (left, top, color) in ((score, showcase.BREAKOUT_SCORE_AT),
+                                          (best, showcase.BREAKOUT_BEST_AT)):
+            for place, digit in enumerate(f"{value:05d}"):
+                for segment in lit[int(digit)]:
+                    x, y, width, height = rects["abcdefg".index(segment)]
+                    for row in pixels[top + y:top + y + height]:
+                        start = left + place * 22 + x
+                        row[start:start + width] = [color] * width
+        path = self.root / "frame.ppm"
+        path.write_bytes(b"P6\n480 272\n255\n" + b"".join(b"".join(row) for row in pixels))
+        return path
+
+    def test_every_digit_is_read_off_the_frame(self) -> None:
+        for score, best in ((1234, 56789), (0, 98765)):
+            frame = self._frame(score, best)
+            self.assertEqual(showcase.read_breakout_number(frame, showcase.BREAKOUT_SCORE_AT), score)
+            self.assertEqual(showcase.read_breakout_number(frame, showcase.BREAKOUT_BEST_AT), best)
+
+    def test_a_frame_without_the_numbers_is_an_error_not_a_zero(self) -> None:
+        blank = self.root / "blank.ppm"
+        blank.write_bytes(b"P6\n480 272\n255\n" + bytes(480 * 272 * 3))
+        with self.assertRaisesRegex(showcase.ShowcaseError, "is no digit"):
+            showcase.read_breakout_number(blank, showcase.BREAKOUT_BEST_AT)
+
+    def test_a_start_that_shows_another_best_score_fails(self) -> None:
+        showcase.check_restart_frame(self._frame(10, 30), 30, "TEST00008")
+        for best in (0, 10, 20, 40):
+            with self.subTest(best=best), self.assertRaisesRegex(
+                    showcase.ShowcaseError, f"shows best score {best}, but 30 was saved"):
+                showcase.check_restart_frame(self._frame(0, best), 30, "TEST00008")
+
+    def test_a_game_that_reached_the_saved_score_itself_proves_nothing(self) -> None:
+        with self.assertRaisesRegex(showcase.ShowcaseError, "does not show that the save was loaded"):
+            showcase.check_restart_frame(self._frame(30, 30), 30, "TEST00008")
+
+    def test_the_saved_score_comes_from_a_whole_save(self) -> None:
+        with self.assertRaisesRegex(showcase.ShowcaseError, "did not create its save"):
+            showcase.breakout_saved_score(self.root)
+        save = self.root / showcase.BREAKOUT_SAVE
+        save.mkdir(parents=True)
+        (save / "SCORE.BIN").write_bytes((30).to_bytes(4, "little"))
+        with self.assertRaisesRegex(showcase.ShowcaseError, "did not create its save"):
+            showcase.breakout_saved_score(self.root)  # no PARAM.SFO: not a save the PSP lists
+        (save / "PARAM.SFO").write_bytes(b"synthetic")
+        self.assertEqual(showcase.breakout_saved_score(self.root), 30)
+        (save / "SCORE.BIN").write_bytes(b"")
+        with self.assertRaisesRegex(showcase.ShowcaseError, "has 0 bytes"):
+            showcase.breakout_saved_score(self.root)
+
+    def test_a_missing_launcher_fails_by_name(self) -> None:
+        with mock.patch.object(showcase, "PLAYER", self.root / "nakagawa_player"), \
+                self.assertRaisesRegex(showcase.ShowcaseError, "run `make player` first"):
+            showcase._smoke_restart(showcase.DEMOS[1], self.root)
 
 
 class ShowcaseImageTests(unittest.TestCase):
@@ -580,6 +703,7 @@ class ShowcasePrebuiltPrxTests(unittest.TestCase):
             self.assertEqual([call.args[0] for call in trim.call_args_list], installed)
             self.assertEqual([call.args[1] for call in trim.call_args_list],
                              ["showcase-scene", "showcase-breakout"])
+            self.assertEqual([call.kwargs for call in trim.call_args_list], [{"for_desktop": True}] * 2)
             for environment in environments:
                 self.assertEqual(environment["RUNTIME_RUNPATH_ORIGIN"], "../../..")
             for demo, command in zip(showcase.DEMOS, packaged, strict=True):
@@ -673,6 +797,7 @@ class ShowcasePrebuiltPrxTests(unittest.TestCase):
                 self.assertTrue(valid, reason)
                 self.assertEqual(showcase.files_naming(installed, [BUILD_HOME]), [])
                 self.assertTrue((installed / "libdemo_image.bin").is_file())
+                self.assertTrue((installed / "demo_recomp_0.c").is_file())  # nk.titles compiles it
                 self.assertEqual(sorted(path.name for path in installed.glob("*.d")), [])
                 self.assertTrue((stage / "demo_recomp_0.d").is_file())
                 listed = {entry["path"] for entry in json.loads(
@@ -982,7 +1107,7 @@ BUILD_HOME = "/srv/builder/nk-build-7f3a"
 
 
 def _synthetic_package(root: Path, build_dir: str = BUILD_HOME, executable: str = "demo",
-                       into: Path | None = None) -> Path:
+                       into: Path | None = None, fonts: dict[str, bytes] | None = None) -> Path:
     """A runtime package the way the planner leaves it: runtime files and the build's own.
 
     The `.d`, `.o` and `.map` files carry the folder the build ran in, as a compiler and
@@ -1005,7 +1130,10 @@ def _synthetic_package(root: Path, build_dir: str = BUILD_HOME, executable: str 
         link_flags="-lm")
     cache = package_cache.cache_metadata(key, {"profile": "none", "funcs_per_chunk": 2000})
     package_dir = into if into is not None else root / "package"
-    package_dir.mkdir(exist_ok=True)
+    package_dir.mkdir(parents=True, exist_ok=True)
+    for name, data in (fonts or {}).items():
+        (package_dir / "font").mkdir(exist_ok=True)
+        (package_dir / "font" / name).write_bytes(data)
     (package_dir / executable).write_bytes(b"\x7fELF native")
     (package_dir / f"{Path(executable).stem}_image.bin").write_bytes(b"image")
     (package_dir / "demo_recomp_0.c").write_text("/* generated */\n", encoding="utf-8")
@@ -1071,6 +1199,32 @@ class ShowcaseRuntimeOnlyPackageTests(unittest.TestCase):
                                     "sr_title_config.h"])
             valid, reason = package_cache.validate_package_cache(package_dir)
             self.assertTrue(valid, reason)
+
+    def test_the_desktop_demos_share_their_fonts_and_carry_no_generated_code(self) -> None:
+        """#5987: each demo carried its own 20 MB of fonts and generated C, and the download the same fonts
+        again. The fonts are in the demos folder once, or only beside the player when it has the same."""
+        fonts = {"nkltn.pgf": b"letters", "nkltn-OFL.txt": b"licence"}
+        for beside_player in (False, True):
+            with self.subTest(beside_player=beside_player), tempfile.TemporaryDirectory() as temp:
+                player = Path(temp) / "bin"
+                (player / "demos" / "font").mkdir(parents=True)
+                (player / "demos" / "font" / "nkltn.pgf").write_bytes(b"left by an earlier build")
+                if beside_player:
+                    (player / "font").mkdir()
+                    for name, data in fonts.items():
+                        (player / "font" / name).write_bytes(data)
+                shared = player / "font" if beside_player else player / "demos" / "font"
+                for disc in ("TEST00007", "TEST00008"):
+                    package_dir = _synthetic_package(Path(temp), into=player / "demos" / "packages" / disc, fonts=fonts)
+                    showcase.trim_to_runtime_package(package_dir, "demo", for_desktop=True)
+                    self.assertEqual(sorted(path.name for path in package_dir.iterdir()),
+                                     ["build-report.json", "completion-manifest.json", "demo", "demo_image.bin",
+                                      "package.json"])
+                    valid, reason = package_cache.validate_package_cache(package_dir)
+                    self.assertTrue(valid, reason)
+                    self.assertEqual(showcase.font_folder(package_dir), shared)
+                self.assertEqual({path.name: path.read_bytes() for path in shared.iterdir()}, fonts)
+                self.assertEqual((player / "demos" / "font").exists(), not beside_player)
 
     def test_a_trimmed_package_still_validates_from_another_folder(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -1187,6 +1341,43 @@ class ShowcaseRuntimeOnlyPackageTests(unittest.TestCase):
             self.assertEqual(outside.read_bytes(), b"keep")
 
 
+class PrivateViewTests(unittest.TestCase):
+    """Where an ordinary program may not hide the system's SDL3, only a GitHub job does it as root (#5731)."""
+
+    def _unresolved(self, github: str) -> tuple[list[list[str]], list[str] | None]:
+        """The commands run when the first way is refused, and what came of it (None: refused)."""
+        calls: list[list[str]] = []
+
+        def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(command)
+            if command[0] == "sudo":
+                return subprocess.CompletedProcess(command, 0, "libSDL3.so.0 => not found\n", "")
+            return subprocess.CompletedProcess(
+                command, 1, "", "unshare: write failed /proc/self/uid_map: Operation not permitted")
+
+        with (mock.patch.object(showcase, "system_library_files", return_value=[]),
+              mock.patch.object(showcase.subprocess, "run", side_effect=run),
+              mock.patch.object(showcase.os, "getuid", return_value=1001, create=True),
+              mock.patch.object(showcase.os, "getgid", return_value=1002, create=True),
+              mock.patch.dict(os.environ, {"GITHUB_ACTIONS": github})):
+            try:
+                return calls, showcase.unresolved_libraries(Path("demo"))
+            except showcase.ShowcaseError:
+                return calls, None
+
+    def test_a_github_job_makes_the_view_as_root_and_looks_as_itself(self) -> None:
+        calls, found = self._unresolved("true")
+        self.assertEqual(found, ["libSDL3.so.0 => not found"])
+        self.assertEqual([call[0] for call in calls], ["unshare", "sudo"])
+        self.assertEqual(calls[1][1], "-n", "it never asks for a password")
+        self.assertIn("setpriv --reuid=1001 --regid=1002 --clear-groups", calls[1])
+
+    def test_nothing_else_uses_root(self) -> None:
+        calls, found = self._unresolved("")
+        self.assertIsNone(found)
+        self.assertEqual([call[0] for call in calls], ["unshare"])
+
+
 @unittest.skipUnless(ON_LINUX, "the relocation check runs a Linux install")
 @unittest.skipUnless(_has_system_sdl3(), "needs a system SDL3")
 @unittest.skipUnless(HAS_GCC, "TOOLCHAIN_MISSING: no gcc on PATH to build the showcase")
@@ -1197,8 +1388,8 @@ class ShowcaseRelocationTests(unittest.TestCase):
     `make showcase-linux`, which runs the build, `showcase.py audit` and the smoke, but not this
     test), or are built here when NK_SHOWCASE_RELOCATION_BUILD=1 and PSPDEV is installed.
     Without either the test skips: a PSPDEV build takes minutes and is not started by an
-    ordinary test run, and no hosted job runs it. What a hosted job holds for the demo link
-    is `showcase.py audit` (the run-path tests above and the audit in `make showcase-linux`).
+    ordinary test run. In hosted CI native_tools' step "Run the built showcase demos from another
+    folder" runs it on the demos the step before it built (#5731).
     """
 
     def _built_demos(self, root: Path) -> tuple[Path, Path]:

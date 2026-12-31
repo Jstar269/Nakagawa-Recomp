@@ -851,6 +851,74 @@ bool nk_ui_draw_add_image(NkUiDrawBuffer *buffer, const NkUiImage *image,
     return nk_ui_append_command(buffer, command);
 }
 
+static uint32_t page_fade(uint32_t color, float alpha) {
+    uint32_t result = 0;
+    for (unsigned shift = 0; shift < 32; shift += 8)
+        result |= (uint32_t)(((color >> shift) & 255u) * alpha + 0.5f) << shift;
+    return result;
+}
+
+/* Copy a laid-out page. Its commands own disjoint runs of vertices. Keep the
+   waves stationary and draw the shared mark once, above both pages. */
+bool nk_ui_draw_page(NkUiDrawBuffer *b, const NkUiDrawList *src, NkUiPage page,
+                     float density, bool incoming) {
+    bool bar = page.divider != 0;
+    if (src->nv > UINT32_MAX - b->list.nv || src->ni > UINT32_MAX - b->list.ni ||
+        !nk_ui_reserve_vertices(b, b->list.nv + src->nv) ||
+        !nk_ui_reserve_indices(b, b->list.ni + src->ni)) return false;
+    nk_ui_sync_view(b);
+    for (uint32_t i = 0; i < src->ncmd; ++i) {
+        NkUiDrawCmd c = src->cmd[i];
+        if (c.kind == NK_UI_DRAW_CUSTOM && c.custom_kind == NK_UI_CUSTOM_WAVES) {
+            if (incoming && !nk_ui_append_command(b, c)) return false;
+            continue;
+        }
+        float x = bar ? 0 : roundf(page.x * density);
+        float alpha = bar && !page.mark ? 1 : page.alpha;
+        float y = roundf(page.y * density);
+        bool omit = bar && !incoming;
+        if (c.element_id == page.divider) bar = false;
+        if (omit || !alpha || (page.mark && c.element_id == page.mark)) continue;
+        for (int k = 0; k < 4; ++k) {
+            float offset = k % 2 ? y : x;
+            c.bounds[k] = (int)roundf(c.bounds[k] * page.zoom + offset);
+            c.clip[k] = (int)roundf(c.clip[k] * page.zoom + offset);
+        }
+        c.rgba_pm = page_fade(c.rgba_pm, alpha);
+        if (c.kind == NK_UI_DRAW_TEXT) {
+            const NkUiTextRun *r = c.custom;
+            NkUiPixelRect box = {c.bounds[0], c.bounds[1], c.bounds[2], c.bounds[3]};
+            if (!nk_ui_draw_add_text_spaced(b, box, r->text, r->length, r->font,
+                    (int)roundf(r->size_px * page.zoom), r->letter_spacing * page.zoom,
+                    0, c.element_id)) return false;
+            b->text_runs[b->text_run_count - 1]->center = r->center;
+            b->commands[b->list.ncmd - 1].rgba_pm = c.rgba_pm;
+            continue;
+        }
+        if (c.count) {
+            uint32_t first = UINT32_MAX, last = 0;
+            for (uint32_t j = 0; j < c.count; ++j) {
+                uint32_t index = src->idx[c.first + j];
+                if (index < first) first = index;
+                if (index > last) last = index;
+            }
+            for (uint32_t j = 0; j < c.count; ++j)
+                b->indices[b->list.ni + j] = b->list.nv + (src->idx[c.first + j] - first);
+            c.first = b->list.ni;
+            b->list.ni += c.count;
+            for (uint32_t j = first; j <= last; ++j) {
+                NkUiVertex v = src->v[j];
+                v.x = v.x * page.zoom + x;
+                v.y = v.y * page.zoom + y;
+                v.rgba_pm = page_fade(v.rgba_pm, alpha);
+                b->vertices[b->list.nv++] = v;
+            }
+        }
+        if (!nk_ui_append_command(b, c)) return false;
+    }
+    return true;
+}
+
 bool nk_ui_draw_add_scissor(NkUiDrawBuffer *buffer, bool start,
                             NkUiPixelRect bounds, uint32_t element_id) {
     NkUiDrawCmd command;

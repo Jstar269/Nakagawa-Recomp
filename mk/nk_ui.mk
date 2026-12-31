@@ -52,6 +52,8 @@ NK_UI_PLAYER_TITLE_SRCS := \
 	src/player/ui/scr_prereq.c \
 	src/player/ui/scr_error.c \
 	src/player/ui/scr_about.c \
+	src/player/ui/scr_news.c \
+	src/player/ui/scr_welcome.c \
 	src/player/ui/scr_wizard.c \
 	src/player/ui/scr_disc.c \
 	src/player/ui/scr_settings.c \
@@ -65,6 +67,7 @@ NK_UI_PLAYER_TITLE_SRCS := \
 
 NK_UI_PLAYER_C5_SRCS := \
 	src/player/ui/player_ui_nk.c \
+	src/player/ui/player_ui_access.c \
 	src/player/ui/ui_router.c \
 	src/player/ui/scr_library.c \
 	$(NK_UI_PLAYER_TITLE_SRCS)

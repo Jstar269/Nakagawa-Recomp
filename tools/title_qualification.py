@@ -63,9 +63,6 @@ MAX_PUBLIC_JSON_BYTES = 256 * 1024
 # acceptance needs the user's own game, so it is the private route's job, even for
 # the one retail manifest the repository carries (HST, public since 2026-10-27).
 PUBLIC_KINDS = frozenset({"synthetic", "homebrew"})
-# Bring-up issue numbers that the bring-up route attaches to a launch failure.
-# Maintenance: edit by hand; each number must be in the bring-up schema's issue_numbers enum (tested).
-LAUNCH_FAILURE_ISSUES = [308]
 # A public title is launchable only through a sample entry the native player
 # already bundles. Titles without an entry are refused by name, never guessed.
 # Maintenance rule (docs/TITLE_TESTING.md, "Launch surfaces"): add the bundled player entry
@@ -408,7 +405,6 @@ def _first_checkpoint(output: str) -> dict | None:
 def _stage_fail(report: dict, stage: str, failure: str, duration_ms: int) -> None:
     report["stages"][stage] = {"status": "FAIL", "duration_ms": duration_ms}
     report["failure_class"] = failure
-    report["issue_numbers"] = list(LAUNCH_FAILURE_ISSUES)
 
 
 def staging_failure_report(*, inspect_duration_ms: int = 0) -> dict:
@@ -417,7 +413,6 @@ def staging_failure_report(*, inspect_duration_ms: int = 0) -> dict:
     report["reached_stage"] = "inspect"
     report["stages"]["inspect"] = {"status": "FAIL", "duration_ms": inspect_duration_ms}
     report["failure_class"] = "ENTRY_NOT_COMPILED"
-    report["issue_numbers"] = list(LAUNCH_FAILURE_ISSUES)
     report["runtime_output_kind"] = "ENTRY_NOT_COMPILED"
     report["exit_classification"] = "NOT_RUN"
     returned: dict[str, Any] = report
@@ -454,7 +449,6 @@ def launch_report(
         report["exit_classification"] = "TIMED_OUT"
         report["stages"]["launch"] = {"status": "TIMED_OUT", "duration_ms": duration_ms}
         report["failure_class"] = "LAUNCH_TIMEOUT"
-        report["issue_numbers"] = list(LAUNCH_FAILURE_ISSUES)
         returned: dict[str, Any] = report
         return returned
     report["process_exit_code"] = returncode

@@ -31,7 +31,7 @@ We aim to respond promptly and will remove material where appropriate.
   GPL-2.0-or-later, with its own third-party notices. Several HLE, GE, VFPU and
   recompiler structures are translated or adapted through the sal063 lineage;
   the files that say so in their headers are `src/rt/hle.c`, the files split from it (`hle_audio.c`, `hle_audio_codec.c`, `hle_cache_dma.c`, `hle_data.c`, `hle_display.c`, `hle_font.c`, `hle_ge.c`, `hle_host.c`, `hle_input.c`, `hle_internal.h`, `hle_io.c`, `hle_kernel_interrupt.c`, `hle_kernel_memory.c`, `hle_kernel_module.c`, `hle_kernel_sync.c`, `hle_kernel_thread.c`, `hle_kernel_time.c`, `hle_kernel_utils.c`, `hle_mpeg.c`, `hle_network.c`, `hle_npdrm.c`, `hle_route.c`, `hle_rtc.c`, `hle_system.c`, `hle_umd.c`, `hle_utility.c`), `sce_kernel_errors.h`, `hle_power.c/.h`,
-  `ge.c`, `mpeg.c`, `recomp.c/.h`, `savedata.c`, `vfpu_interp.c` and `evf.h`. PPSSPP-origin data is retained only where the profile records
+  `ge.c`, `ge_shared.h`, `ge_vram_cli.c`, `motion_tap.c`, `tests/native/motion_tap_selftest.c`, `src/rt/gpu_sdl3vk/shaders/psp_tnl.vert`, `mpeg.c`, `recomp.c/.h`, `savedata.c`, `vfpu_interp.c` and `evf.h`. PPSSPP-origin data is retained only where the profile records
   its exact path, revision and notice. The per-file lineage, the pin status (the exact PPSSPP
   revision of the inherited files is unknown) and the GPL-2.0-or-later files under `src/` are
   listed in [`src/rt/PROVENANCE.md`](src/rt/PROVENANCE.md).
@@ -80,6 +80,20 @@ We aim to respond promptly and will remove material where appropriate.
   revision and conveyed as GPL-3.0-or-later; both are PPSSPP-derived, not
   PSP-measured. Per-file lineage: [`src/core/PROVENANCE.md`](src/core/PROVENANCE.md),
   [`src/rt/PROVENANCE.md`](src/rt/PROVENANCE.md).
+- **Local play's LAN host (#4085)** — the lobby in `src/core/nk_adhoc_lan_host.c` is translated from
+  the same `Core/HLE/proAdhocServer.cpp` (Copyright (c) 2014- PPSSPP Project, GPL-2.0-or-later) at the
+  same revision as the ad hoc transport above, conveyed as GPL-3.0-or-later.
+- **Other files adapted from PPSSPP at a pinned revision** — Copyright (c) 2012- PPSSPP Project,
+  GPL-2.0-or-later. `src/rt/sas_envelope.h` (the sceSasCore voice envelope, from `Core/HW/SasAudio.cpp`,
+  `Core/HW/SasAudio.h` and `Core/HLE/sceSas.cpp`) and `src/rt/texrepl.c` (texture replacement packs, from
+  `GPU/Common/`) are at `3bc60270eae3069f13dfbfdb7292a7e1375de6f6` and stay GPL-2.0-or-later;
+  `texrepl.c` also takes hash rules from PPSSPP 2.0
+  (`30ac244e064748164c2ea4a135a597761aa1ab63`). `src/rt/iso_dir_walk.c` (the disc directory walk, from
+  `Core/FileSystems/ISOFileSystem.cpp`) and `src/core/nk_psp_psar_fonts.c` (the fonts-only updater reader,
+  from `docs/PsarFileFormat.md`, `Core/Util/PSARUnpack.cpp`, Copyright (c) 2026- PPSSPP Project,
+  `Core/ELF/PBPReader.h`, Copyright (c) 2013- PPSSPP Project, and `Core/ELF/PrxDecrypter.cpp`) are at
+  `22ceb12c0afa96a801a48feb4f9f69bcbb986d19`, conveyed as GPL-3.0-or-later. Per-file lineage:
+  [`src/rt/PROVENANCE.md`](src/rt/PROVENANCE.md), [`src/core/PROVENANCE.md`](src/core/PROVENANCE.md).
 - **Cheat files (#2639)** — the CWCheat reader, the decode of each code form and
   the applier (`src/core/nk_cheats.c`, `src/core/nk_cheats.h`) are translated
   from PPSSPP's `Core/CwCheat.cpp` and `Core/CwCheat.h` at
@@ -87,6 +101,22 @@ We aim to respond promptly and will remove material where appropriate.
   GPL-3.0-or-later. Neither upstream file carries a notice of its own; the files
   here carry the notice of PPSSPP's source files (Copyright (c) 2012- PPSSPP
   Project, as `Core/Core.cpp` has it at that revision). Per-file lineage: [`src/core/PROVENANCE.md`](src/core/PROVENANCE.md).
+- **PSP save encryption** — `src/core/nk_psp_savecrypt.*` (#2577) is translated from
+  Yakumo at `0a506b81af44f4c70a3a197e81795891f5567968` (MIT, Copyright (c) 2026 PSPRecomp
+  contributors, Copyright (c) 2026 Yakumo contributors; the licence text is in
+  `nk_psp_savecrypt.c`), without its key values. Lineage:
+  [`src/core/PROVENANCE.md`](src/core/PROVENANCE.md).
+- **JPCSP and uOFW** — the Media Engine video and audio codec boundary in `src/rt/hle_videocodec.c`
+  is adapted from JPCSP at `00ac4d6daedd89c0492093ae83fb0d3d819af414` (the jpcsp authors,
+  GPL-3.0-or-later), and its sceAudiocodec checks from uOFW at
+  `28306bb5bd4fcdcc0c1d469bf1f3bdb885dde3e9` (`MIT`, Copyright (c) 2011, 2012 The uOFW team). The file
+  keeps both notices; uOFW's text is also in `third_party/licenses/uOFW.txt`.
+- **pataport (#3389)** — GPL-3.0-or-later, by Alessio Giacobbe and the pataport contributors, at
+  `8c47d59a93d52e25e4611635311ae8b0e7428bd5`. The in-window message dialog, `src/rt/msgdialog_overlay.c`,
+  `src/rt/msgdialog_overlay.h` and `tests/native/msgdialog_overlay_selftest.c`, is by Danilo Civati and
+  imported byte-identical, so those files do not name their author themselves. Parts of
+  `src/rt/dialog_ui.c`, `src/rt/dialog_ui.h` and the dialog's use in the runtime are adapted from it
+  ([`CREDITS.md`](CREDITS.md), [`src/rt/PROVENANCE.md`](src/rt/PROVENANCE.md)).
 - **PSPSDK / PSPDEV** — permissive per-component declarations and BSD-family
   notices for public ABI definitions and source-owned fixtures. The applicable
   notices are in `third_party/licenses/PSPSDK.txt` and `assets/upstream/`.
@@ -138,6 +168,25 @@ We aim to respond promptly and will remove material where appropriate.
   licence texts and the pinned manifest are under `third_party/libchdr/`. It is compiled into the native player, which uses it only
   to expand a CHD disc image into a plain `.iso` when the image is added; it is not in the
   runtime.
+  In miniz, the ZIP archive section of `miniz.c` also names Copyright 2016 Martin Raiber (`MIT`); the
+  project's builds leave that section out (`MINIZ_NO_ARCHIVE_APIS`).
+- **AMD FidelityFX SDK** — `MIT`, Copyright (C) 2026 Advanced Micro Devices, Inc. (2024 for
+  `ffx_core_glsl.h`). FSR 1, and FSR 3.1.6 upscaling and frame generation, from SDK v2.4.0
+  (`7539ae8b6568ad29ed78a753404351daf3b5cca7`), with `ffx_core_glsl.h` from SDK v1.1.4
+  (`c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`). SDK v2.4.0 lists its MIT files one by one; the listing is
+  kept as `LICENSE-AMD.md` beside `LICENSE.txt` and the pinned manifest under
+  `third_party/fidelityfx_sdk/`. The C host in `src/rt/fsr3_host.c/.h`,
+  `src/rt/fsr3_jitter.c/.h`, `src/rt/fsr3_fg_host.c/.h`, `src/rt/gpu_sdl3vk/fsr3_pass.c` and
+  `src/rt/gpu_sdl3vk/fsr3_fg_pass.c` is translated from the SDK's C++ and keeps AMD's notice.
+- **Anime4K v4.0.1** — `MIT`, Copyright (c) 2019-2021 bloc97. The byte-identical shader, its licence and
+  the pinned manifest are under `third_party/anime4k/`; `tools/anime4k_port.py` wraps its passes as
+  `src/rt/gpu_sdl3vk/shaders/anime4k_cnn_x2_m_*.comp`, which keep the notice.
+- **rcheevos 12.5.0** — `MIT`, Copyright (c) 2018 RetroAchievements.org. The vendored subset, its
+  `LICENSE` and the pinned manifest with its LOCAL DELTAs are under `third_party/rcheevos/`. Its MD5
+  (`src/rhash/md5.c`, `md5.h`) is L. Peter Deutsch's, `Zlib`, Copyright (C) 1999, 2000, 2002 Aladdin
+  Enterprises; that text is also in `third_party/licenses/rcheevos-MD5.txt`.
+- **OpenXR-SDK headers 1.1.65** — `Apache-2.0 OR MIT`, Copyright 2017-2026 The Khronos Group Inc. The
+  byte-identical headers, both licence texts and the pinned manifest are under `src/rt/xr/openxr/`.
 - **xBRZ 1.9** — `GPL-3.0-only`, Copyright (C) Zenju, with the author's linking exception for
   MAME, FreeFileSync, Snes9x and ePSXe kept unchanged. The pixel-art scaler is a C translation
   of the upstream C++ release (LOCAL DELTA), pinned to release 1.9 (`xBRZ_1.9.zip`, 2026-01-24;
@@ -157,7 +206,9 @@ We aim to respond promptly and will remove material where appropriate.
   `src/rt/h264_ffmpeg_sub/`. A few imported files are modified: each carries fixes from named
   upstream FFmpeg commits as a dated LOCAL DELTA, recorded in the file header and the
   manifest; the project API layer and configuration stand-ins there are
-  identified in `src/rt/h264_ffmpeg_sub/PROVENANCE.md`. It is the default H.264 decoder where no platform decoder
+  identified in `src/rt/h264_ffmpeg_sub/PROVENANCE.md`. One header, `libavutil/libm.h`, also holds a
+  fallback `erf` function from Boost (Copyright (c) 2006 John Maddock, Boost Software License 1.0, whose
+  text is in the header); this configuration leaves it out (`HAVE_ERF`). It is the default H.264 decoder where no platform decoder
   exists (`H264_FFMPEG=1`, the default off Windows); Windows uses Media Foundation, an operating
   system component, and links none of it. Build notes are in `docs/PLATFORM_PORTABILITY.md`.
 - **SDL3** — zlib; used by the optional host renderer/audio integration. The
@@ -165,15 +216,24 @@ We aim to respond promptly and will remove material where appropriate.
   links `src/rt/audio_sdl3.c` instead.
 - **Vulkan** — Apache-2.0 loader/header ecosystem; this repository does not
   redistribute a Vulkan SDK or loader binary.
+- **Windows embedded CPython prerequisites (#1285)** — the optional Windows build-tool
+  bundle stages the official CPython 3.15.3 AMD64 embeddable package (PSF-2.0). It keeps
+  the package's `LICENSE.txt`, including the Microsoft runtime redistribution terms, and
+  copies pinned library notices from the corresponding source archives. The
+  [bundled prerequisite licensing policy](docs/PREVIEW_RELEASE.md#bundled-prerequisite-licensing-policy)
+  lists the CPython build inputs and the files they provide.
 - **Android on-device C toolchain (#360)** — nothing vendored; the repository holds the
   pins, the build tools and their tests ([`android/toolchain/PROVENANCE.md`](android/toolchain/PROVENANCE.md)).
   `tools/android_toolchain.py` builds clang, lld, compiler-rt builtins, libunwind,
-  libc++abi and libc++ from the LLVM 21.1.8 release tarball (Apache-2.0 WITH
+  libc++abi and libc++ from the LLVM 23.1.8 release tarball (Apache-2.0 WITH
   LLVM-exception), and `tools/android_sysroot.py` builds the sysroot from AOSP
-  `android-16.0.0_r4` (bionic: BSD-style and Apache-2.0, its kernel uapi headers
+  `android-17.0.0_r2` (bionic: BSD-style and Apache-2.0, its kernel uapi headers
   GPL-2.0-only WITH Linux-syscall-note; liblog, libandroid and libvulkan symbol files,
-  `android/log.h` and libnativehelper's `jni.h`: Apache-2.0) and Khronos Vulkan-Headers v1.4.363 (Apache-2.0 OR
-  MIT). Every input is checked by commit or SHA-256. The sysroot archive ships each of
+  `android/log.h` and libnativehelper's `jni.h`: Apache-2.0) and Khronos Vulkan-Headers v1.4.372 (Apache-2.0 OR
+  MIT). The host compiler builds from the same LLVM source by default. On Linux x64,
+  `--host-prebuilt` can use LLVM's official 23.1.8 host tools and headers under the
+  same licence. The build checks LLVM's signed attestation. The host tools stay on the
+  build machine. Every input is checked by commit or SHA-256. The sysroot archive ships each of
   those licence texts under `NOTICES/`, including the GPL-2.0-only and
   Linux-syscall-note texts. No Android NDK file is shipped. The toolchain assets ship
   each LLVM project's `LICENSE.TXT` and the notices of the third-party code inside the
@@ -185,10 +245,10 @@ We aim to respond promptly and will remove material where appropriate.
   tarball, its SHA-256 and the build scripts' commit; a release that ships the APK
   carries that tarball, and `tools/android_toolchain.py` at the release's revision
   (it holds make's configure and build settings), as make's corresponding source.
-  It also stages the official CPython 3.15.2 Android release unchanged (PSF-2.0,
-  with OpenSSL 3.5.9 under Apache-2.0 and SQLite 3.53.4 in the public domain), with
+  It also stages the official CPython 3.15.3 Android release unchanged (PSF-2.0,
+  with OpenSSL 3.5.10 under Apache-2.0 and SQLite 3.53.4 in the public domain), with
   the release's `LICENSE.txt`, CPython's `Doc/license.rst`, and the licence files
-  of OpenSSL 3.5.9, bzip2 1.0.8, XZ Utils 5.4.6 and Zstandard 1.5.7.
+  of OpenSSL 3.5.10, bzip2 1.0.8, XZ Utils 5.4.6 and Zstandard 1.6.0.
 - **Opt-in LLVM IR backend toolchain (#330)** — nothing vendored, linked or shipped.
   `CODEGEN_BACKEND=llvm` runs the developer's own `clang` and `llvm-link` (MSYS2 UCRT64
   `mingw-w64-ucrt-x86_64-clang` and `mingw-w64-ucrt-x86_64-llvm-tools`, which MSYS2's
@@ -274,7 +334,13 @@ SBOM, and the release gate all read that one file.
   licenses from the same file, so the SBOM cannot drift from the notices.
 - `tools/test_third_party_notices.py` is the gate: it fails when a DLL a
   packaging route can copy, or any component in the source of truth, lacks a
-  license record or a license text.
+  license record or a license text, and when the player build, the Windows
+  staging tool (`tools/stage_runtime_dlls.py`) or the Android app copies an
+  `assets/` file that no record covers.
+
+One shipped file has no record there: the Redump disc list in `assets/redump/`. Its
+upstream calls the data public domain but names no license, so there is no SPDX
+identifier to record; `assets/redump/PROVENANCE.md` quotes the terms.
 
 ## Staged host runtime libraries (#421)
 
@@ -319,7 +385,7 @@ License choices and combination notes:
   three into `libfreetype-6.dll` but installs only `FTL.TXT`, so the package
   ships `src/bdf/README` and `src/pcf/README` from upstream at the packaged tag,
   and its notices repeat `fthash.c`'s copyright lines.
-- **SDL3** is zlib, but `SDL3.dll` also compiles `src/video/yuv2rgb`
+- **SDL3 3.4.22** uses the zlib licence. Its Windows DLL also compiles `src/video/yuv2rgb`
   (BSD-3-Clause, Adrien Descamps) and, on Windows, HIDAPI, which may be used
   under GPL-3.0, a BSD-style licence or its original licence; this distribution
   uses the **BSD-style** option. Both binary clauses ask for the text in the
@@ -328,7 +394,7 @@ License choices and combination notes:
   from upstream at the packaged tag.
 - **Graphite2** is granted under four licenses (LGPL-2.1+, MPL-2.0, GPL-2.0+,
   or MIT) by its upstream `LICENSE`; this distribution uses the **MIT** option.
-- **HarfBuzz**'s `COPYING` refers readers to `COPYING` files in subdirectories.
+- **HarfBuzz 15.2.0**'s `COPYING` refers readers to `COPYING` files in subdirectories.
   At the packaged tag, `src/ms-use/COPYING` (MIT, Microsoft Corporation) is the
   licence of the data from which the Universal Shaping Engine and vowel-constraint
   tables compiled into `libharfbuzz-0.dll` are generated, so the package ships it
@@ -350,8 +416,10 @@ package, which is what lets a user modify and relink it (issue #421).
 ## Public-safe exclusions
 
 The public source profile excludes the legacy PGF parser, all firmware font data
-and any PGD implementation; the project-authored PGF reader `src/rt/pgf_public.c`
-is public and reads only fonts the user supplies. It also excludes the sal063-
+and the retired private PGD backend; the project-authored PGF reader `src/rt/pgf_public.c`
+is public and reads only fonts the user supplies, and the disc PGD reader `src/rt/pgd.c`,
+adapted from PPSSPP (`src/core/PROVENANCE.md`), is public and takes its key from the
+game at run time. It also excludes the sal063-
 derived ISO/VFS and SDL audio implementations until their separate public review
 is complete. These exclusions are enforced by
 `assets/public_source_profile.json`, not by a disclaimer. The unavailable seams
@@ -401,11 +469,22 @@ game. Both files are listed with the SHA-256 of their exact bytes in assets/rele
 
 ## Launcher screenshots
 
-The PNG files docs/media/launcher-library.png and docs/media/launcher-building.png are presentation
-screenshots of the Nakagawa player from the v0.0.1 release build. The library shows the disc art of Hot Shots
-Tennis: Get a Grip and LocoRoco, and the build screen names Hot Shots Tennis; those games, their art and
-names belong to their publishers and are shown only to identify them. The repository contains no game data
-files, and users need their own copy of a game. Both files are listed with the SHA-256 of their exact bytes in
+The PNG files docs/media/launcher-library-2.png and docs/media/launcher-building-2.png are presentation screenshots of
+the Nakagawa launcher built from the development line toward v0.1.0. The library shows the disc art of Hot Shots
+Tennis: Get a Grip and God of War: Chains of Olympus. Those games, their art and names belong to their publishers, are
+not licensed under this repository's GPL-3.0-or-later declaration and are shown only to identify the games. The build
+screen is the launcher's own test view with sample progress for the project's Breakout demo, and shows no game. The
+repository contains no game data files, and users need their own copy of each game. Both files are listed with the
+SHA-256 of their exact bytes in assets/release_manifest.json.
+
+## Pictures in the first-game guide
+
+The PNG files docs/media/launcher-first-start.png, docs/media/launcher-game-page.png and docs/media/pause-menu.png are
+presentation screenshots of Nakagawa built from the development line toward v0.1.0. The game page shows the disc art
+of Hot Shots Tennis: Get a Grip, and the pause menu lies over a dimmed match of it. The game, its logo, artwork and
+name belong to its publisher, are not licensed under this repository's GPL-3.0-or-later declaration and are shown only
+to identify the game. The first-start picture shows only the project's own demos. The repository contains no game data
+files, and users need their own copy of the game. Each file is listed with the SHA-256 of its exact bytes in
 assets/release_manifest.json.
 
 ## Presentation screenshots of Hot Shots Tennis
@@ -418,13 +497,29 @@ pixels for the project website, under the same terms. The repository contains no
 users need their own copy of the game. Both files are listed with the SHA-256 of their exact bytes in
 assets/release_manifest.json.
 
+## Presentation screenshot of four games
+
+The PNG file docs/media/readme-four-games-960.png is a presentation screenshot, 960 by 544 pixels, of four games
+running in Nakagawa Recomp: Hot Shots Tennis: Get a Grip, God of War: Chains of Olympus, LittleBigPlanet and Guilty
+Gear XX Accent Core Plus. The games, their logos, artwork and on-screen text belong to their publishers and are not
+licensed under this repository's GPL-3.0-or-later declaration; the image is shown only to identify the games. The
+repository contains no game data files, and users need their own copy of each game. The file is listed with the SHA-256
+of its exact bytes in assets/release_manifest.json.
+
 ## Project website share card
 
-The PNG file docs/images/brand/og-card-2.png is the project-authored link-preview image of the project website:
+The PNG file docs/images/brand/og-card-3.png is the project-authored link-preview image of the project website:
 the N1 mark, a short MIPS listing written for the card, and text set in Chakra Petch, Geist and Geist Mono
 (SIL Open Font License 1.1, assets/fonts/ui/chakra-petch/OFL.txt, assets/fonts/ui/geist/OFL.txt and
 assets/fonts/ui/geist-mono/OFL.txt). It shows no game imagery and no game code. It is distributed under GPL-3.0-or-later and
 listed with the SHA-256 of its exact bytes in assets/release_manifest.json.
+
+## Android TV banner
+
+The PNG file android/app/src/main/res/drawable-xhdpi/tv_banner.png is the project-authored picture that stands
+for the app on Android TV's home screen: the N1 mark and the words NAKAGAWA RECOMP, set in Chakra Petch Bold
+(SIL Open Font License 1.1, assets/fonts/ui/chakra-petch/OFL.txt). It shows no game imagery and no game code. It is
+distributed under GPL-3.0-or-later and listed with the SHA-256 of its exact bytes in assets/release_manifest.json.
 
 ## Project-authored Nakagawa brand artwork
 
@@ -437,9 +532,12 @@ with the SHA-256 of each file's exact bytes in assets/release_manifest.json.
 
 ## Project UI fonts
 
-The fonts under assets/fonts/ui/ are Chakra Petch, Geist, Geist Mono, and Noto Sans JP,
-distributed under the SIL Open Font License 1.1. Each family's OFL text is beside its font
-files; only whitespace normalization was applied, with all license wording retained. Exact
+The fonts under assets/fonts/ui/ are Chakra Petch, Geist, Geist Mono, Noto Sans JP, and
+Noto Sans KR, distributed under the SIL Open Font License 1.1. Each family's OFL text is beside its font
+files; only whitespace normalization was applied, with all license wording retained
+(Noto Sans KR's file and license text are byte for byte their upstream release's; that
+license text carries no copyright line, and the font's name table gives it:
+`"© 2014-2021 Adobe (http://www.adobe.com/)."`). Exact
 upstream revisions, file hashes, static weights, and license hashes are recorded in
 docs/provenance/FONT_ORIGINS.md and assets/fonts/ui/manifest.json. These are project UI
 assets, not game data. The build also converts the Noto Sans JP file into the Japanese

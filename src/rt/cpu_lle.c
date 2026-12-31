@@ -28,7 +28,6 @@ static uint32_t s_vector_general = SR_LLE_VECTOR_GENERAL_DEFAULT;
 static uint32_t s_vector_interrupt = SR_LLE_VECTOR_INTERRUPT_DEFAULT;
 static uint32_t s_vector_bootstrap = SR_LLE_VECTOR_BOOTSTRAP_DEFAULT;
 static uint32_t s_prid_value;
-static uint32_t s_config_value;
 static int s_lle_enabled;
 
 /* INTC model state (spec 6.1). Synthetic; see cpu_lle.h. A system device, not
@@ -41,6 +40,16 @@ static struct {
     uint32_t pending;
     uint32_t enabled;
 } s_intc;
+
+static SrCpuCycleSource s_cycle_source;
+
+void sr_cpu_set_cycle_source(SrCpuCycleSource source) {
+    s_cycle_source = source;
+}
+
+static uint32_t sr_cpu_cycles(void) {
+    return s_cycle_source ? s_cycle_source() : 0u;
+}
 
 void sr_cpu_lle_set_enabled(int enabled) {
     s_lle_enabled = enabled != 0;
@@ -72,16 +81,11 @@ void sr_cpu_lle_set_prid(uint32_t prid) {
     s_prid_value = prid;
 }
 
-void sr_cpu_lle_set_config(uint32_t config) {
-    s_config_value = config;
-}
-
 void sr_cpu_lle_reset_config(void) {
     s_vector_general = SR_LLE_VECTOR_GENERAL_DEFAULT;
     s_vector_interrupt = SR_LLE_VECTOR_INTERRUPT_DEFAULT;
     s_vector_bootstrap = SR_LLE_VECTOR_BOOTSTRAP_DEFAULT;
     s_prid_value = 0u;
-    s_config_value = 0u;
     s_lle_enabled = 0;
     sr_intc_reset();
 }
@@ -274,7 +278,7 @@ static int sr_cpu_mtc0_safe_point(CpuState *s, uint32_t instr_pc) {
     if (s->in_delay_slot != 0u) {
         fprintf(stderr,
                 "SR_CPU_FATAL: mtc0 at 0x%08" PRIx32 " in a delay slot made an interrupt "
-                "deliverable; the delay-slot safe point is not modeled (issue #325)\n",
+                "deliverable; the delay-slot safe point is not modeled\n",
                 instr_pc);
         sr_flight_fatal(SR_FLIGHT_KIND_FATAL_CPU_FLOW, instr_pc,
                         s->cop0[SR_CP0_STATUS], SR_EXC_INT);
@@ -603,13 +607,16 @@ int sr_cp0_mfc0(
         value = s_prid_value;
         break;
     case SR_CP0_CONFIG:
-        value = s_config_value;
+        value = 0u; /* no configured value: see cpu_lle.h */
         break;
     case SR_CP0_CAUSE:
         /* The INTC-owned IP bit reports the current line (no-op when no
          * controller is configured). */
         (void)sr_intc_cpu_pending(s);
         value = s->cop0[SR_CP0_CAUSE];
+        break;
+    case SR_CP0_COUNT:
+        value = s->cop0[SR_CP0_COUNT] + sr_cpu_cycles();
         break;
     default:
         value = s->cop0[rd];
@@ -668,12 +675,15 @@ int sr_cp0_mtc0(
         /* A software IP bit can make an interrupt deliverable. */
         return sr_cpu_mtc0_safe_point(s, instr_pc);
     case SR_CP0_COUNT:
+        /* Count goes on from the value written. */
+        s->cop0[SR_CP0_COUNT] = value - sr_cpu_cycles();
+        break;
     case SR_CP0_COMPARE:
-        /* Stored plainly. Spec 6.2 routes these through a virtual-time timer
-         * model, but the count rate, width, reset value, rollover and compare
-         * rule are unmeasured (spec 6.3, Count/Compare row), so there is no
-         * timer: Count does not advance and no Compare match raises an
-         * interrupt. Timer expiry is BLOCKED, not guessed. */
+        /* Stored plainly. The rate of Count is measured: one count per CPU
+         * clock cycle at 222 and 333 MHz (PSP-INTR-CAUSE-001,
+         * PSP-CPU-EDGES-001). Its reset value and the compare rule are not
+         * (spec 6.3, Count/Compare row), so there is no timer: no Compare match
+         * raises an interrupt. Timer expiry is BLOCKED, not guessed. */
         s->cop0[rd] = value;
         break;
     case SR_CP0_PRID:

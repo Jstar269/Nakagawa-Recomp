@@ -16,6 +16,9 @@ Tests fail-closed boundaries:
 
 from __future__ import annotations
 
+from collections.abc import Callable
+import contextlib
+import functools
 import copy
 import decimal
 import difflib
@@ -75,6 +78,7 @@ from enhancement_package import (
     verify_and_resolve_data_sites,
     verify_and_resolve_sites,
 )
+from json_schema_subset import DeclarationValidator, SchemaViolation
 from nk_core import package_cache
 
 SCHEMA_PATH = ROOT / "assets" / "enhancement_package.schema.json"
@@ -1112,9 +1116,7 @@ class TestEnhancementPackageSchema(unittest.TestCase):
              "rng_policy: Unknown properties forbidden in rng_policy: ['extra']"),
             ({"reason": "r"}, "rng_policy: Missing required property 'mode' in rng_policy"),
             ({"mode": "subtick_30hz"}, "rng_policy: Missing required property 'reason' in rng_policy"),
-            ({"mode": 7, "reason": "r"},
-             "rng_policy.mode: Unknown rng_policy mode: 7; must be one of "
-             "['rescale_probability', 'subtick_30hz', 'unmodified']"),
+            ({"mode": 7, "reason": "r"}, "rng_policy.mode: rng_policy mode must be a string, got int"),
             ({"mode": "sometimes", "reason": "r"},
              "rng_policy.mode: Unknown rng_policy mode: 'sometimes'; must be one of "
              "['rescale_probability', 'subtick_30hz', 'unmodified']"),
@@ -1183,7 +1185,8 @@ class TestEnhancementPackageSchema(unittest.TestCase):
                 pkg["sites"][0]["id"] = bad_id
                 with self.assertRaisesRegex(
                         EnhancementPackageError,
-                        re.escape(f"sites[0].id: site id '{bad_id}' does not match required pattern "
+                        re.escape(f"sites[0].id: site id {enhancement_package.quoted(bad_id)} does not match "
+                                  "required pattern "
                                   f"{site_id_pattern}")):
                     validate_package(pkg)
         pkg = self._timing_pkg_b()
@@ -1372,8 +1375,7 @@ class TestEnhancementPackageSchema(unittest.TestCase):
                     enhancement_package._validate_data_sites([site])
         cases = (
             ({"bogus": 1}, "data_sites[0]: Unknown properties forbidden in data site: ['bogus']"),
-            ({"type": 7}, "data_sites[0].type: Unknown data type 7; must be one of "
-                          "['f32', 's16', 's32', 's8', 'u16', 'u32', 'u8']"),
+            ({"type": 7}, "data_sites[0].type: type must be a string, got int"),
             ({"type": "f64"}, "data_sites[0].type: Unknown data type 'f64'; must be one of "
                               "['f32', 's16', 's32', 's8', 'u16', 'u32', 'u8']"),
             ({"offset": -4}, "data_sites[0].offset: must be an integer in [0, 1048576], got -4"),
@@ -1388,10 +1390,7 @@ class TestEnhancementPackageSchema(unittest.TestCase):
              "data_sites[0].stock_digest: stock_digest must be a 64-character lowercase hex SHA-256 digest"),
             ({"stock_digest": 7},
              "data_sites[0].stock_digest: stock_digest must be a 64-character lowercase hex SHA-256 digest"),
-            ({"transform": 7},
-             "data_sites[0].transform: Transform 7 has no data rescale; must be one of "
-             "['accel_x0.25', 'count_x2', 'decay_k_to_1-sqrt(1-k)', 'f32_x3', "
-             "'probability_per_update_x0.5', 'retention_m_to_sqrt(m)', 'step_x0.5']"),
+            ({"transform": 7}, "data_sites[0].transform: transform must be a string, got int"),
             ({"transform": "f32_x3"},
              "data_sites[0].type: f32_x3 requires type 'f32'"),
             ({"symbol": None}, "data_sites[0].symbol: data site symbol must be a string, got NoneType"),
@@ -1430,9 +1429,10 @@ class TestEnhancementPackageSchema(unittest.TestCase):
                     _validate_data_files(value)
         long_path = "a/" + "b" * 260
         cases: tuple[tuple[dict[str, Any], str], ...] = (
-            ({"path": 7}, "data_files[0].path: path 7 must be a relative disc path of plain names separated by '/'"),
+            ({"path": 7}, "data_files[0].path: path must be a string, got int"),
             ({"path": long_path},
-             f"data_files[0].path: path '{long_path}' must be a relative disc path of plain names separated by '/'"),
+             f"data_files[0].path: path {enhancement_package.quoted(long_path)} must be a relative disc path of "
+             "plain names separated by '/'"),
             ({"path": "../x.csv"},
              "data_files[0].path: path '../x.csv' must be a relative disc path of plain names separated by '/'"),
             ({"path": "a//b.csv"},
@@ -1462,15 +1462,12 @@ class TestEnhancementPackageSchema(unittest.TestCase):
             ({"cells": [{"column": "V", "transform": "count_x2", "bogus": 1}]},
              "data_files[0].cells[0]: Unknown properties forbidden in csv cell: ['bogus']"),
             ({"cells": [{"column": 7, "transform": "count_x2"}]},
-             "data_files[0].cells[0].column: column 7 must be an ASCII header name matching "
-             "^[A-Za-z_][A-Za-z0-9_]{0,63}\\Z"),
+             "data_files[0].cells[0].column: column must be a string, got int"),
             ({"cells": [{"column": "9Bad", "transform": "count_x2"}]},
              "data_files[0].cells[0].column: column '9Bad' must be an ASCII header name matching "
              "^[A-Za-z_][A-Za-z0-9_]{0,63}\\Z"),
             ({"cells": [{"column": "V", "transform": 7}]},
-             "data_files[0].cells[0].transform: Transform 7 has no data rescale; must be one of "
-             "['accel_x0.25', 'count_x2', 'decay_k_to_1-sqrt(1-k)', 'probability_per_update_x0.5', "
-             "'retention_m_to_sqrt(m)', 'step_x0.5']"),
+             "data_files[0].cells[0].transform: transform must be a string, got int"),
             ({"cells": [{"column": "V", "transform": "count_x2", "rows": []}]},
              "data_files[0].cells[0].rows: rows must be a non-empty array of data-row indexes"),
             ({"cells": [{"column": "V", "transform": "count_x2", "rows": 0}]},
@@ -1927,6 +1924,23 @@ class _SynthTimingElfFixture(unittest.TestCase):
 
 class TestEnhancementAotCodegenAndCache(_SynthTimingElfFixture):
     """Verify authentic byte-identity, all 6 transform classes, fail-closed digest rejection, and AOT cache epoch."""
+
+    def test_media_hold_contract_precedes_admission(self) -> None:
+        """#3396 accepts the design only. The validator still refuses the field on a valid timing package."""
+        package, _ = self._make_package_and_symbols(b"synthetic")
+        validate_package(package)
+        for value in (False, True):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    EnhancementPackageError, r"Unknown properties forbidden: \['hold_during_media'\]"):
+                validate_package({**package, "hold_during_media": value})
+
+        contract = (ROOT / "docs" / "ENHANCEMENT_CONTRACT.md").read_text(encoding="utf-8")
+        entry = "#### 11.3.16. Media Hold (`hold_during_media`, Not Yet Admitted)"
+        self.assertEqual([line for line in contract.splitlines() if line.startswith("#### 11.3.16.")], [entry])
+        for heading in ("## 6.", "### 9.5.", "### 9.12."):
+            with self.subTest(heading=heading):
+                section = contract.partition("\n" + heading)[2].partition("\n#")[0]
+                self.assertIn("section 11.3.16", section)
 
     def test_timing_identity_preserves_positional_codegen_options(self) -> None:
         from codegen import CodegenOptions
@@ -3495,6 +3509,301 @@ class TestJsonNestingBound(unittest.TestCase):
         self.assertEqual(sorted(load_package(self._write(text))), ["v", "w"])
 
 
+# A list and a string too long to echo: a refusal that copied either would run to thousands of characters.
+_LONG_LIST = [7] * 5000
+_LONG_STRING = "x" * 5000
+
+
+def _field_paths(node: Any) -> list[tuple[Any, ...]]:
+    """The path of every field of a JSON value, once per shape: list indices are folded, so a shipped
+    package's hundreds of sites are walked as the few site shapes they have."""
+    paths: list[tuple[Any, ...]] = []
+    shapes: set[tuple[Any, ...]] = set()
+
+    def walk(value: Any, path: tuple[Any, ...]) -> None:
+        shape = tuple("*" if isinstance(key, int) else key for key in path)
+        if path and shape not in shapes:
+            shapes.add(shape)
+            paths.append(path)
+        items = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ()
+        for key, child in items:
+            walk(child, path + (key,))
+
+    walk(node, ())
+    return paths
+
+
+def _assert_refusals_do_not_echo(test: unittest.TestCase, pkg: dict[str, Any]) -> int:
+    """#3718: every field of the valid ``pkg`` set to a 5000-element list, and every string field set to a
+    5000-character string, is refused with an EnhancementPackageError that copies neither: a value not yet
+    known to be a string is named by its type, and a string is quoted only in part. A list is never
+    accepted; a long string only as free text. Returns how many refusals were checked."""
+    validate_package(copy.deepcopy(pkg))
+    checked = 0
+    for path in _field_paths(pkg):
+        holder: Any = pkg
+        for key in path[:-1]:
+            holder = holder[key]
+        values: list[Any] = [_LONG_LIST]
+        if isinstance(holder[path[-1]], str):
+            values.append(_LONG_STRING)
+        for value in values:
+            bad = copy.deepcopy(pkg)
+            target: Any = bad
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = copy.copy(value)
+            with test.subTest(path=path, value=type(value).__name__):
+                try:
+                    validate_package(bad)
+                except EnhancementPackageError as exc:
+                    message = str(exc)
+                    test.assertNotIn("7, 7, 7", message)
+                    test.assertNotIn("x" * (enhancement_package.QUOTED_VALUE_MAX + 1), message)
+                    checked += 1
+                else:
+                    test.assertIsInstance(value, str, "a list was accepted")
+    return checked
+
+
+def _assert_long_keys_are_not_echoed(test: unittest.TestCase, pkg: dict[str, Any]) -> int:
+    """Each object of ``pkg`` in turn, once per shape, gets a 5000-character key, then 5000 short keys: a
+    refusal quotes a key only in part and lists few of them. Returns how many refusals were checked."""
+    paths: list[tuple[Any, ...]] = [(), *_field_paths(pkg)]
+    checked = 0
+    for path in paths:
+        for keys in ([_LONG_STRING], [f"zz_{n}" for n in range(5000)]):
+            bad = copy.deepcopy(pkg)
+            target: Any = bad
+            for key in path:
+                target = target[key]
+            if not isinstance(target, dict):
+                continue
+            value = copy.deepcopy(next(iter(target.values()), "x"))
+            target.update({key: copy.deepcopy(value) for key in keys})
+            with test.subTest(path=path, keys=len(keys)):
+                try:
+                    validate_package(bad)
+                except EnhancementPackageError as exc:
+                    test.assertNotIn("x" * (enhancement_package.QUOTED_VALUE_MAX + 1), str(exc))
+                    test.assertLess(str(exc).count("zz_"), enhancement_package.KEYS_SHOWN_MAX + 1)
+                    checked += 1
+                else:  # An unpublished package's own site map may name symbols that no site uses.
+                    test.assertEqual((path, len(keys)), (("site_map",), 5000))
+    return checked
+
+
+class TestRefusalsDoNotEchoUncheckedValues(unittest.TestCase):
+    """#3718: a malformed package gets a named refusal, never another exception, and the refusal stays
+    short: no parser error escapes the loaders, and no refusal copies a long list or string."""
+
+    def _write(self, data: bytes) -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "doc.json"
+        path.write_bytes(data)
+        return path
+
+    def test_an_integer_literal_past_the_digit_limit_is_a_named_parse_refusal(self) -> None:
+        """An integer literal longer than the package's limit produces a named parse refusal."""
+        digits = b"1" * 5000
+        package = self._write(b'{"id": ' + digits + b"}")
+        for load in (load_package, enhancement_package.load_and_validate_package):
+            with self.subTest(load=load.__name__), self.assertRaises(EnhancementPackageError) as ctx:
+                load(package)
+            self.assertTrue(str(ctx.exception).startswith(f"Failed to parse JSON in {package}: "), ctx.exception)
+            self.assertLess(len(str(ctx.exception)), _SHORT_REFUSAL + len(str(package)))
+        symbols = self._write(b'{"symbols": {"f": ' + digits + b"}}")
+        for load in (enhancement_package.load_symbol_map, enhancement_package.load_symbol_map_with_digest):
+            with self.subTest(load=load.__name__), self.assertRaises(EnhancementPackageError) as ctx:
+                load(symbols)
+            self.assertTrue(str(ctx.exception).startswith(f"Failed to parse symbol map JSON {symbols}: "),
+                            ctx.exception)
+            self.assertLess(len(str(ctx.exception)), _SHORT_REFUSAL + len(str(symbols)))
+
+    def test_a_duplicate_key_is_still_refused_as_a_duplicate(self) -> None:
+        """The parse refusal does not swallow the loader's own refusals raised inside the decoder."""
+        path = self._write(b'{"id": "a", "id": "b"}')
+        with self.assertRaisesRegex(EnhancementPackageError, r"^Duplicate declaration key: 'id'\Z"):
+            load_package(path, reject_duplicate_keys=True)
+
+    def test_json_integer_boundary_does_not_depend_on_the_interpreter_limit(self) -> None:
+        # 4300 decimal digits is the package's limit, regardless of the Python setting.
+        boundary = b"1" + b"0" * 4298 + b"7"
+        previous_limit = sys.get_int_max_str_digits()
+        self.addCleanup(sys.set_int_max_str_digits, previous_limit)
+        for limit in (0, sys.int_info.str_digits_check_threshold):
+            sys.set_int_max_str_digits(limit)
+            for sign in (b"", b"-"):
+                expected = (10 ** 4299 + 7) * (-1 if sign else 1)
+                valid = self._write(b'{"f": ' + sign + boundary + b"}")
+                invalid = self._write(b'{"f": ' + sign + boundary + b"0}")
+                for load, value in ((load_package, expected),
+                                    (enhancement_package.load_symbol_map, expected & 0xFFFFFFFF),
+                                    (lambda path: enhancement_package.load_symbol_map_with_digest(path)[0],
+                                     expected & 0xFFFFFFFF)):
+                    with self.subTest(limit=limit, sign=sign, load=load.__name__):
+                        self.assertTrue(load(valid)["f"] == value)
+                        with self.assertRaisesRegex(EnhancementPackageError, r"4300"):
+                            load(invalid)
+
+    def test_a_boundary_integer_gets_a_bounded_schema_refusal(self) -> None:
+        previous_limit = sys.get_int_max_str_digits()
+        self.addCleanup(sys.set_int_max_str_digits, previous_limit)
+        sys.set_int_max_str_digits(sys.int_info.str_digits_check_threshold)
+        digits = b"9" * 4300
+        width = enhancement_package.QUOTED_VALUE_MAX
+        for sign in (b"", b"-"):
+            with self.subTest(sign=sign):
+                literal = sign + digits
+                path = self._write(b'{"schema_version": ' + literal + b"}")
+                display = literal[:width].decode("ascii")
+                omitted = len(literal) - width
+                expected = f"schema_version {display}... ({omitted} more characters omitted) is not known"
+                with self.assertRaises(EnhancementPackageError) as ctx:
+                    enhancement_package.load_and_validate_package(path)
+                self.assertIn(expected, str(ctx.exception))
+                self.assertLess(len(str(ctx.exception)), 2 * _SHORT_REFUSAL)
+                self.assertEqual(sys.get_int_max_str_digits(), sys.int_info.str_digits_check_threshold)
+
+    def test_a_long_invalid_hook_symbol_has_a_bounded_refusal(self) -> None:
+        package = self._version_1_package()
+        package["hooks"] = [{"symbol": "synth_hook", "type": "pre_call"}]
+        load = enhancement_package.load_and_validate_package
+        load(self._write(json.dumps(package).encode("utf-8")))
+        package["hooks"][0]["symbol"] = "-" + _LONG_STRING
+        path = self._write(json.dumps(package).encode("utf-8"))
+        with self.assertRaisesRegex(EnhancementPackageError, r"hooks\[0\]\.symbol: hook symbol") as ctx:
+            load(path)
+        self.assertLess(len(str(ctx.exception)), _SHORT_REFUSAL)
+
+    def test_a_long_unknown_hook_type_has_a_bounded_refusal(self) -> None:
+        package = self._version_1_package()
+        package["hooks"] = [{"symbol": "synth_hook", "type": _MIB_STRING}]
+        with self.assertRaises(EnhancementPackageError) as ctx:
+            validate_package(package)
+        self.assertEqual(str(ctx.exception), _long_refusal(
+            "hooks[0].type: Unknown hook type: ", f"; must be one of {sorted(enhancement_package.HOOK_TYPES)}"))
+
+    def test_a_long_duplicate_key_has_a_bounded_refusal(self) -> None:
+        path = self._write(f'{{"{_LONG_STRING}": 1, "{_LONG_STRING}": 2}}'.encode())
+        with self.assertRaisesRegex(EnhancementPackageError, r"^Duplicate declaration key: 'x+'\.\.\. \(4936 more"):
+            load_package(path, reject_duplicate_keys=True)
+
+    def test_a_long_symbol_map_name_has_a_bounded_refusal(self) -> None:
+        name = "0x" + "1" * 5000
+        path = self._write(json.dumps({"symbols": {name: "0x08804000"}}).encode("utf-8"))
+        for load in (enhancement_package.load_symbol_map, enhancement_package.load_symbol_map_with_digest):
+            with self.subTest(load=load.__name__), self.assertRaises(EnhancementPackageError) as ctx:
+                load(path)
+            self.assertEqual(
+                str(ctx.exception),
+                f"symbols.{name[:64]}... (4938 more characters omitted): Address-literal symbol name rejected: "
+                f"symbolic name required, found address literal or decompiler symbol {name[:64]!r}... "
+                "(4938 more characters omitted)")
+
+    def test_a_required_site_that_is_not_there_is_quoted_in_part(self) -> None:
+        package = self._version_1_package()
+        package["sites"][0]["requires"] = [_LONG_STRING]
+        with self.assertRaisesRegex(EnhancementPackageError, r"^sites\[0\]\.requires") as ctx:
+            validate_package(package)
+        self.assertLess(len(str(ctx.exception)), 2 * _SHORT_REFUSAL)
+
+    def test_a_long_key_in_any_object_of_a_version_1_package_is_not_echoed(self) -> None:
+        self.assertGreater(_assert_long_keys_are_not_echoed(self, self._version_1_package()), 8)
+
+    def test_keys_are_listed_as_before_until_they_are_many_or_long(self) -> None:
+        keys_shown = enhancement_package.keys_shown
+        few = [f"k{n}" for n in range(enhancement_package.KEYS_SHOWN_MAX)]
+        self.assertEqual(keys_shown(few), repr(few))
+        self.assertEqual(keys_shown(few + ["l", "m"]), repr(few)[:-1] + ", ... (2 more omitted)]")
+        self.assertEqual(enhancement_package.key_in_path("x" * 64), "x" * 64)
+
+    def test_a_long_invalid_symbol_map_address_has_a_bounded_refusal(self) -> None:
+        for invalid in (_LONG_LIST, _LONG_STRING, "0x" + _LONG_STRING):
+            path = self._write(json.dumps({"symbols": {"synth": invalid}}).encode("utf-8"))
+            for load in (enhancement_package.load_symbol_map, enhancement_package.load_symbol_map_with_digest):
+                with self.subTest(value=type(invalid).__name__, load=load.__name__):
+                    with self.assertRaisesRegex(EnhancementPackageError, "Invalid address") as ctx:
+                        load(path)
+                    self.assertLess(len(str(ctx.exception)), _SHORT_REFUSAL + len(str(path)))
+
+    def test_a_non_utf8_symbol_map_has_a_named_refusal(self) -> None:
+        path = self._write(b'{"symbols": {"\xff": 1}}')
+        for load in (enhancement_package.load_symbol_map, enhancement_package.load_symbol_map_with_digest):
+            with self.subTest(load=load.__name__), self.assertRaisesRegex(
+                    EnhancementPackageError, r"^Symbol map JSON is not valid UTF-8 in "):
+                load(path)
+
+    def _version_1_package(self) -> dict[str, Any]:
+        csv = b"V\n5\n"
+        stock = struct.pack("<2i", 15, 45)
+        return {
+            "schema_version": 1, "id": "synth.data", "display_name": "Synthetic data", "version": "1.0.0",
+            "category": "timing_frame_presentation", "target_title_id": "synthetic-allegrex-v1",
+            "game_version": "1.00", "executable_sha256": "a" * 64, "capabilities": ["count_x2"],
+            "rng_policy": {"mode": "subtick_30hz", "reason": "Every roll stays on alternate updates."},
+            "sites": [{"id": "S1", "function": "f", "insn_offset": 0, "stock_digest": "b" * 64,
+                       "transform": "count_x2"}],
+            "data_sites": [{"id": "D1", "symbol": "table", "offset": 4, "type": "s32", "count": 2,
+                            "stock_digest": hashlib.sha256(stock).hexdigest(), "transform": "count_x2"}],
+            "data_files": [{"id": "F1", "path": "data/p/t.csv", "sha256": hashlib.sha256(csv).hexdigest(),
+                            "format": "csv", "header_row": 0, "first_data_row": 1,
+                            "cells": [{"column": "V", "type": "u16", "transform": "count_x2"}]}],
+        }
+
+    def test_a_long_list_or_string_in_any_field_of_a_version_1_package_is_not_echoed(self) -> None:
+        self.assertGreater(_assert_refusals_do_not_echo(self, self._version_1_package()), 40)
+
+    def test_a_long_list_or_string_in_any_field_of_a_shipped_package_is_not_echoed(self) -> None:
+        """The shipped packages are published packages, so this walks the published format's fields."""
+        shipped = sorted((ROOT / "assets" / "enhancements").glob("*.json"))
+        self.assertTrue(shipped)
+        for path in shipped:
+            with self.subTest(package=path.name):
+                pkg = json.loads(path.read_text(encoding="utf-8"))
+                self.assertGreater(_assert_refusals_do_not_echo(self, pkg), 20)
+                self.assertGreater(_assert_long_keys_are_not_echoed(self, pkg), 4)
+                long_version = dict(pkg, version="1.0.0-" + _LONG_STRING)
+                with self.assertRaisesRegex(EnhancementPackageError, "^version: ") as ctx:
+                    validate_package(long_version)
+                self.assertLess(len(str(ctx.exception)), 2 * _SHORT_REFUSAL)
+
+    def test_a_long_list_as_a_site_transform_is_refused_by_its_type_name(self) -> None:
+        """The case the issue measured: a 5000-element list through load_and_validate_package() gave a
+        refusal of about 29 KB."""
+        for raw_name, raw in _RAW_LISTS.items():
+            with self.subTest(transform=raw_name):
+                bad = self._version_1_package()
+                bad["sites"][0]["transform"] = _RAW_VALUE
+                message = _refusal_of_raw_value(self, bad, raw)
+                self.assertEqual(message, "sites[0].transform: transform must be a string, got list")
+        bad = self._version_1_package()
+        bad["sites"][0]["transform"] = _MIB_STRING
+        with self.assertRaises(EnhancementPackageError) as ctx:
+            validate_package(bad)
+        self.assertEqual(str(ctx.exception), _long_refusal(
+            "sites[0].transform: Unknown site transform: ",
+            f"; must be one of {sorted(enhancement_package.SITE_TRANSFORMS)}"))
+
+    def test_shown_names_containers_by_type_and_cuts_long_scalars(self) -> None:
+        limit = enhancement_package.QUOTED_VALUE_MAX
+        shown = enhancement_package.shown
+        self.assertEqual(shown("abc"), "'abc'")
+        self.assertEqual(shown(_MIB_STRING), enhancement_package.quoted(_MIB_STRING))
+        for value, text in ((7, "7"), (1.5, "1.5"), (True, "True"), (None, "None"), (_LONG_LIST, "list"),
+                            ({"k": 1}, "dict")):
+            with self.subTest(value=text):
+                self.assertEqual(shown(value), text)
+        big = 10 ** 4000 - 1
+        previous_limit = sys.get_int_max_str_digits()
+        self.addCleanup(sys.set_int_max_str_digits, previous_limit)
+        sys.set_int_max_str_digits(sys.int_info.str_digits_check_threshold)
+        self.assertEqual(shown(big), f"{'9' * limit}... ({4000 - limit} more characters omitted)")
+        # Zeros inside the number: each decimal chunk keeps its leading zeros, so none is lost from the count.
+        self.assertEqual(shown(10 ** 4299 + 7), f"1{'0' * (limit - 1)}... ({4300 - limit} more characters omitted)")
+
+
 class TestEnhancementDataTransforms(unittest.TestCase):
     """Data values and CSV cells rescale exactly or refuse."""
 
@@ -4243,11 +4552,26 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
             {"ENHANCEMENT_PACKAGE": str(path)},
             {"CODEGEN_USER_ARGS": f"--static-verify --enhancement-package={path}"},
             {"MAKEFLAGS": f"-j3 ENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": f"ENHANCEMENT_PACKAGE:={path}"},
+            {"MAKEFLAGS": f"--eval=ENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": f"-EENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": f"\\ENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": f"ENHANCEMENT_PACKAGE\\ =\\ {path}"},
+            {"MAKEFLAGS": "$(HIDDEN)", "HIDDEN": f"ENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": "--eval=include\\ hidden.mk"},
+            {"CODEGEN_USER_ARGS": "$(HIDDEN)"},
+            {"MAKEFLAGS": "ENHANCEMENT_PACKAGE!=type\\ package.txt"},
+            {"MAKEFLAGS": f"CODEGEN_USER_ARGS+=--enhancement-package={path}"},
+            {"GNUMAKEFLAGS": f"-j3 ENHANCEMENT_PACKAGE={path}"},
+            {"ENHANCEMENT_PACKAGE": str(path), "MAKEFLAGS": "ENHANCEMENT_PACKAGE="},
         ):
             for explicit in (None, path):
                 with self.subTest(environment=environment, explicit=explicit):
                     with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "environment"):
                         self._select(explicit, environment=environment)
+        # Make's own flags as a build hands them on name none.
+        self.assertEqual(self._select(environment={"MAKEFLAGS": " -j4 --jobserver-auth=3,4 -- CC=gcc A=b$$$$c"}),
+                         (None, self.root / "packages" / self.DISC))
         # Empty values name no package.
         self.assertEqual(
             self._select(environment={"ENHANCEMENT_PACKAGE": " ", "CODEGEN_USER_ARGS": "--static-verify"}),
@@ -4368,7 +4692,6 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
     def test_published_package_refuses_another_disc_revision_or_image_by_name(self) -> None:
         cases = {
             "other_disc": dict(sfo_disc_id="ULES99999", disc_version="1.01"),
-            "other_revision": dict(sfo_disc_id=self.DISC, disc_version="1.00"),
             "modified_executable": dict(sfo_disc_id=self.DISC, disc_version="1.01", executable_sha256="cd" * 32),
         }
         for code, kwargs in cases.items():
@@ -4376,9 +4699,20 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
                 with self.assertRaisesRegex(self.nk_cli.PackageBuildError, rf"refused \({code}\)") as ctx:
                     self._select_published(**kwargs)
                 self.assertIn("Nothing was built", str(ctx.exception))
+        self._assert_other_revision(lambda: self._select_published(self.DISC, "1.00"), "synth.timing.60hz", "1.01", "1.00")
         # The disc is named before the title: another region's disc is other_disc, not a title mismatch.
         with self.assertRaisesRegex(self.nk_cli.PackageBuildError, r"refused \(other_disc\)"):
             self._select_published("ULES99999", "1.01", target_title_id="other-title")
+
+    def _assert_other_revision(self, select: Callable[[], Any], package_id: str, needed: str, version: str | None) -> None:
+        """The player reads one plain sentence. The refusal's name and the package's id are in the log."""
+        yours = f"Your disc is version {version}." if version else "Your disc doesn't name its version."
+        log = StringIO()
+        with contextlib.redirect_stderr(log), self.assertRaises(self.nk_cli.PackageBuildError) as refused:
+            select()
+        self.assertEqual(str(refused.exception), f"This Ace package is for version {needed} of the game. {yours}")
+        self.assertEqual(log.getvalue(), f"Ace package refused (other_revision): {package_id} needs disc version "
+                                         f"{needed}, got {version or 'unknown'}.\n")
 
     def _select_shipped(self) -> Any:
         return self.nk_cli._select_enhancement_package(
@@ -4447,22 +4781,21 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
         selected, target = select("2.00")
         self.assertEqual(selected, shipped.resolve())
         self.assertEqual(target, self.root / "packages" / "UCUS98744-enhanced-lbp.timing.native_60hz")
-        for code, kwargs in {
-            "other_revision": dict(disc_version="1.00"),
-            "modified_executable": dict(disc_version="2.00", executable_sha256="cd" * 32),
-        }.items():
-            with self.subTest(code):
-                with self.assertRaisesRegex(self.nk_cli.PackageBuildError, rf"refused \({code}\)") as ctx:
-                    select(**kwargs)
-                self.assertIn("Nothing was built", str(ctx.exception))
+        self._assert_other_revision(lambda: select("1.00"), package["id"], "2.00", "1.00")
+        with self.assertRaisesRegex(self.nk_cli.PackageBuildError, r"refused \(modified_executable\)") as ctx:
+            select("2.00", executable_sha256="cd" * 32)
+        self.assertIn("Nothing was built", str(ctx.exception))
         with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "requires an enhancement package"):
             select("2.00", disc_id="UCES99999")
 
     def test_published_package_needs_the_disc_identity(self) -> None:
-        for sfo_disc_id, disc_version in ((None, "1.01"), (self.DISC, None), ("", "")):
+        for sfo_disc_id, disc_version in ((None, "1.01"), ("", "")):
             with self.subTest(sfo_disc_id=sfo_disc_id, disc_version=disc_version):
                 with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "DISC_ID and DISC_VERSION"):
                     self._select_published(sfo_disc_id, disc_version)
+        for none in (None, ""):
+            self._assert_other_revision(functools.partial(self._select_published, self.DISC, none),
+                                        "synth.timing.60hz", "1.01", none)
 
     # The code-hook package beside the timing package (contract section 9.9).
 
@@ -4481,9 +4814,10 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
         path.write_text(json.dumps(hook), encoding="utf-8")
         return path
 
-    def _select_hook(self, package: Path | None = None, ace_cull: bool = False) -> Any:
+    def _select_hook(self, package: Path | None = None, ace_cull: bool = False,
+                     disc_version: str | None = "1.00") -> Any:
         return self.nk_cli._select_code_hook_package(
-            self.root, self.DISC, title_id=self.TITLE, executable_sha256=self.EXE_SHA,
+            self.root, self.DISC, title_id=self.TITLE, executable_sha256=self.EXE_SHA, disc_version=disc_version,
             code_hook_package=package, ace_cull=ace_cull, shipped_enhancements=self.root / "shipped")
 
     def _stacked(self, timing: Path | None, hook: Path | None) -> Any:
@@ -4509,6 +4843,16 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
             timing.resolve(), hook.resolve(),
             self.root / "packages" / f"{self.DISC}-enhanced-synth.timing.60hz+synth.widen.clip"))
 
+    def test_ace_hook_needs_the_disc_revision(self) -> None:
+        hook = self._hook_pkg("hook.json")
+        for version in (None, "1.01"):
+            self._assert_other_revision(functools.partial(self._select_hook, hook, disc_version=version),
+                                        "synth.widen.clip", "1.00", version)
+        with contextlib.redirect_stderr(StringIO()), \
+                self.assertRaisesRegex(self.nk_cli.PackageBuildError, "This Ace package is for version"):
+            self._select(hook)
+        self.assertEqual(self._select_hook(hook), hook.resolve())
+
     def test_a_code_hook_package_alone_is_the_one_package(self) -> None:
         hook = self._hook_pkg("hook.json")
         self.assertEqual(self._stacked(None, hook), (
@@ -4522,6 +4866,13 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
         path.write_text(json.dumps(data), encoding="utf-8")
         with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "has no sites"):
             self._select_hook(path)
+        # A package of file patches (section 9.6.1) has none either, and is no less a package.
+        patches = self._hook_pkg("patches.json", id="synth.story.text", capabilities=["disc_file_patch"],
+                                 sites=[], data_files=[{
+                                     "id": "story", "path": "PSP_GAME/USRDIR/story.bin", "format": "byte_ranges",
+                                     "stock_size": 16, "sha256": "0" * 64, "patched_sha256": "1" * 64,
+                                     "ranges": [{"offset": 3, "bytes_hex": "4f574e"}]}])
+        self.assertEqual(self._select_hook(patches), patches.resolve())
 
     def test_a_code_hook_package_is_checked_like_the_enhancement_package(self) -> None:
         cases = {
@@ -4544,6 +4895,49 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
         timing = self._write_pkg("pkg.json", id="t" * 40)
         with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "more than the 64"):
             self._stacked(timing, self._hook_pkg("hook.json", id="h" * 30))
+
+    def test_android_uses_the_selected_packages_and_the_apks_library(self) -> None:
+        """#6315. Use the source-owned timing and culling declarations from section 9.9."""
+        import types
+
+        from nk_core import package_cache
+
+        timing = self._write_pkg(f"enhancements/{self.DISC.lower()}-60hz.json")
+        hook = self._hook_pkg(f"enhancements/{self.DISC.lower()}-cull.json")
+        manifest = json.loads((ROOT / "assets/titles/synthetic.json").read_text(encoding="utf-8"))
+        path = self.root / "manifest.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        library = self.root / "libSDL3.so"
+        library.write_bytes(b"synthetic SDL")
+        identity = package_cache.build_title_input_identity(
+            manifest=manifest, executable_name="EBOOT.BIN", executable_sha256=self.EXE_SHA,
+            modules=[], disc_id=self.DISC, region="TEST", disc_version="1.00",
+            param_sfo={"DISC_ID": self.DISC, "DISC_VERSION": "1.00"},
+            container={"format": "iso9660", "volume_id": "TEST", "size_bytes": 2048,
+                       "pvd_sector": 16, "sector_size": 2048})
+        keys = set()
+        for use_timing, use_hook in ((False, False), (True, False), (False, True), (True, True)):
+            args = types.SimpleNamespace(target="android", experimental_60hz=use_timing, ace_cull=use_hook)
+            state = types.SimpleNamespace(
+                args=args, actual_hash=self.EXE_SHA, entry={"title_id": self.TITLE}, disc_id=self.DISC,
+                cache_dir=self.root / "cache/packages" / self.DISC, cached_header=None, module_dir=None,
+                manifest=manifest, manifest_cache_path=path, reporter=mock.Mock(is_json_stdout=True),
+                stage_observer=None, title_input_identity=identity, user_root=self.root,
+                identity_path=self.root / "identity.json", elf_path=self.root / "fixture.elf")
+            with mock.patch.dict(os.environ, ANDROID_SDL3_LIBDIR=str(self.root)):
+                self.nk_cli._package_cache_check(state)
+            ids = (["synth.timing.60hz"] if use_timing else []) + (["synth.widen.clip"] if use_hook else [])
+            name = self.DISC + ("-enhanced-" + "+".join(ids) if ids else "")
+            self.assertEqual(state.target_dir, self.root / "exports/android" / name / "packages" / self.DISC)
+            keys.add(state.cache_key["aot"]["digest"])
+            self.assertEqual(state.cache_key["native"]["components"]["sdl3_library_sha256"],
+                             package_cache.sha256_file(library))
+            planner = self.nk_cli._package_planner_command(state, self.root / "out")
+            self.assertEqual(planner[planner.index("--target") + 1], "android")
+            self.assertEqual(str(timing) in planner, use_timing)
+            self.assertEqual(str(hook) in planner, use_hook)
+            self.assertEqual("--code-hook-package" in planner, use_timing and use_hook)
+        self.assertEqual(len(keys), 4)
 
     def test_the_cache_key_names_the_code_hook_package_only_when_there_is_one(self) -> None:
         from nk_core import package_cache
@@ -4664,6 +5058,8 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
         for env, named in (({"ENHANCEMENT_CODE_HOOK_PACKAGE": "x.json"}, "ENHANCEMENT_CODE_HOOK_PACKAGE"),
                            ({"MAKEFLAGS": "-j4 ENHANCEMENT_CODE_HOOK_PACKAGE=x.json"},
                             "MAKEFLAGS ENHANCEMENT_CODE_HOOK_PACKAGE"),
+                           ({"GNUMAKEFLAGS": "ENHANCEMENT_CODE_HOOK_PACKAGE:=x.json", "MAKEFLAGS": "-j4"},
+                            "GNUMAKEFLAGS ENHANCEMENT_CODE_HOOK_PACKAGE"),
                            ({"CODEGEN_USER_ARGS": "--code-hook-package=x.json"},
                             "CODEGEN_USER_ARGS --code-hook-package")):
             with self.subTest(named):
@@ -4755,6 +5151,173 @@ class TestEnhancementRateComparison(unittest.TestCase):
                                    "--event", "lcg:seed:1103515245:12345", "--lcg-limit", "8", seconds=2)
         self.assertEqual(rc, 1, text)
         self.assertGreater(data["report"]["unresolved"], 0)
+
+    @staticmethod
+    def _rolls(hz: int, rolls_at: Callable[[float], int]) -> dict[str, Any]:
+        """240 s of a generator that rolls rolls_at(second) times in an update, and "wait", whether that is not 1."""
+        a, c = 214013, 2531011
+        seeds, second = [7], [0]
+        for n in range(240 * hz + hz):
+            x, rolls = seeds[-1], rolls_at(n / hz)
+            for _ in range(rolls):
+                x = (a * x + c) & 0xFFFFFFFF
+            seeds.append(x)
+            second.append(int(rolls != 1))
+        return {"seed": lambda n, v: str(seeds[n]), "wait": lambda n, v: str(second[n])}
+
+    ROLLS = "lcg:seed:214013:2531011=2"
+
+    def test_a_package_is_not_excused_by_its_own_bursts(self) -> None:
+        """#1732: a fault that comes in one burst makes the enhanced run uneven, and that is no excuse."""
+        stock = self._rolls(30, lambda t: 1)
+        burst = self._rolls(60, lambda t: 41 if 100 <= t < 105 else 1)
+        rc, text, data = self._run(stock, burst, "--event", self.ROLLS, seconds=240)
+        ev = data["report"]["phases"][0]["events"][0]
+        self.assertEqual((rc, ev["verdict"], ev["spread"]), (1, "FAIL", 1.0), text)
+        self.assertGreater(ev["ratio"], 3.5)
+        rc, text, _ = self._run(stock, burst, "--event", self.ROLLS, "--phase", "wait", seconds=240)
+        self.assertEqual(rc, 1, text)
+
+    def test_a_package_that_rolls_twice_or_half_as_often_never_passes(self) -> None:
+        """#1732: the rolls come in eight waits, or only in the first half. For the waits the wider interval
+        holds the expected ratio even when the package doubles or halves every roll."""
+        def waits(rolls: int) -> Callable[[float], int]:
+            return lambda t: rolls * (t % 30 < 2)
+
+        def first_half(rolls: int) -> Callable[[float], int]:
+            return lambda t: rolls * (t < 120)
+
+        unclear = (2, "NOT_JUDGED")
+        for rolls_at, twice in ((waits, unclear), (first_half, (1, "FAIL"))):
+            with self.subTest(rolls_at.__name__):
+                stock = self._rolls(30, rolls_at(1))
+                right = rolls_at(1)
+                for wrong, expected in ((rolls_at(2), twice), (lambda t, at=right: at(t) * (round(t * 60) % 2), unclear)):
+                    rc, text, data = self._run(stock, self._rolls(60, wrong), "--event", self.ROLLS, seconds=240)
+                    self.assertEqual((rc, data["report"]["phases"][0]["events"][0]["verdict"]), expected, text)
+                rc, text, _ = self._run(stock, self._rolls(60, right), "--event", self.ROLLS, seconds=240)
+                self.assertEqual(rc, 0, text)
+
+    def test_a_pass_from_few_events_says_what_it_cannot_rule_out(self) -> None:
+        """#1732: ten events against twenty pass, so the line must not be a bare PASS."""
+        words = "too few events to rule out half or twice the rate"
+        for updates, enhanced, clear in ((180, 180, False), (30, 60, True)):
+            with self.subTest(events=1800 // updates):
+                rc, text, data = self._run({"hits": lambda n, v, every=updates: str(n // every)},
+                                           {"hits": lambda n, v, every=enhanced: str(n // every)}, "--event", "count:hits")
+                ev = data["report"]["phases"][0]["events"][0]
+                self.assertEqual((rc, ev["verdict"], ev["clear"], words in text), (0, "PASS", clear, not clear), text)
+
+    def test_right_number_of_events_at_the_wrong_times_is_named(self) -> None:
+        """#1732: all of the enhanced run's events come in its second half. That changes no verdict, but it is printed."""
+        rc, text, data = self._run({"hits": lambda n, v: str(n // 3)}, {"hits": lambda n, v: str(max(0, n - 1800) // 3)},
+                                   "--event", "count:hits")
+        ev = data["report"]["phases"][0]["events"][0]
+        self.assertEqual((rc, ev["verdict"]), (0, "PASS"), text)
+        self.assertGreater(ev["enhanced_spread"], 100)
+        self.assertRegex(text, r"the enhanced run's own spread is 1\d\d\.\d where 1\.0 is expected")
+
+    def test_a_right_package_with_random_events_gets_no_note(self) -> None:
+        """#1732: both runs' events come at one rate, at random times. A spread is an estimate from 24 blocks, so
+        the enhanced run's is often a little above the stock run's. That says nothing about the package."""
+        def hits(hz: int, seed: int) -> dict[str, Any]:
+            rnd, counts = random.Random(seed), [0]
+            for _ in range(245 * hz):
+                counts.append(counts[-1] + (rnd.random() < 1 / hz))
+            return {"hits": lambda n, v: str(counts[n])}
+
+        above = 0
+        for seed in range(8):
+            _, text, data = self._run(hits(30, seed), hits(60, 100 + seed), "--event", "count:hits", seconds=240)
+            ev = data["report"]["phases"][0]["events"][0]
+            above += ev["enhanced_spread"] > ev["allowed_spread"] + 0.1
+            self.assertNotIn("own spread", text)
+        self.assertGreater(above, 0, "none of these runs tests the limit")
+
+    def test_a_short_stock_run_says_less_about_the_spread(self) -> None:
+        """#1732: the allowed spread is an estimate too. One from three blocks can be several times too low."""
+        enhanced = {block: (122 if block % 2 else 78, 600) for block in range(24)}
+        self.assertAlmostEqual(enhancement_package.rate_spread(enhanced), 5.05, places=2)
+        for blocks, above in ((24, True), (3, False)):
+            with self.subTest(stock_blocks=blocks):
+                stock = {block: (50, 300) for block in range(blocks)}
+                self.assertIs(enhancement_package.spread_exceeds(stock, enhanced, 1.0), above)
+
+    def test_the_spread_weighs_both_runs_over_blocks_of_game_time(self) -> None:
+        # The stock run's own 3, and 1 + 2 * (3 - 1) = 5 for the enhanced run: (3 * 400 + 5 * 100) / 500.
+        self.assertAlmostEqual(enhancement_package.compare_event_rate(100, 240, 400, 240, 2.0, 3.0)["spread"], 3.4)
+        rolls = [self._rolls(hz, lambda t: 1) for hz in (30, 60)]
+        _, _, data = self._run(rolls[0], rolls[1], "--event", self.ROLLS, seconds=240)
+        for side in ("stock", "enhanced"):
+            self.assertEqual(len(data[side]["phases"]["all"]["blocks"][self.ROLLS]), 24, side)
+
+    def test_rolls_that_come_in_stretches_are_not_independent_events(self) -> None:
+        # One roll per update, and a second one in every update of a wait. The package keeps both; only the waits of
+        # this run are longer, because the scripted player pressed later. As independent events, the counts would put
+        # the expected ratio of 2 outside the 99 % interval.
+        def rolls(hz: int, waits: tuple[tuple[int, float], ...], per_update: int = 1) -> dict[str, Any]:
+            return self._rolls(hz, lambda t: per_update + any(s <= t < s + length for s, length in waits))
+
+        starts = (10, 35, 60, 85, 110, 135, 160, 185)
+        stock = rolls(30, tuple(zip(starts, (2.0, 0.5, 3.0, 1.0, 0.6, 2.4, 0.7, 0.3), strict=True)))
+        waits = tuple(zip(starts, (3.0, 0.6, 5.5, 2.0, 1.8, 2.9, 1.2, 4.0), strict=True))
+        event = ("--event", self.ROLLS)
+        rc, text, data = self._run(stock, rolls(60, waits), *event, seconds=240)
+        ev = data["report"]["phases"][0]["events"][0]
+        self.assertEqual((rc, ev["verdict"]), (0, "PASS"), text)
+        self.assertGreater(ev["spread"], 2.0)
+        self.assertIn(f"PASS, spread {ev['spread']:.1f} (99 % {ev['plain_low']:.2f}..{ev['plain_high']:.2f} without it)", text)
+        own = enhancement_package.rate_spread(data["stock"]["phases"]["all"]["blocks"][self.ROLLS])
+        self.assertAlmostEqual(ev["allowed_spread"], 1 + 2 * (own - 1))
+        plain = enhancement_package.compare_event_rate(ev["stock"], 240.0, ev["enhanced"], 240.0, 2.0)
+        self.assertEqual(plain["verdict"], "FAIL")
+        # A generator that really rolls once too often in every update is still found.
+        rc, text, data = self._run(stock, rolls(60, waits, per_update=2), *event, seconds=240)
+        self.assertEqual((rc, data["report"]["phases"][0]["events"][0]["verdict"]), (1, "FAIL"), text)
+
+    def test_events_at_regular_times_keep_the_plain_interval(self) -> None:
+        _, text, data = self._run({"serves": lambda n, v: str(n // 45)}, {"serves": lambda n, v: str(n // 90)},
+                                  "--event", "count:serves")
+        ev = data["report"]["phases"][0]["events"][0]
+        self.assertEqual(ev["spread"], 1.0, text)
+        seconds = [data[side]["phases"]["all"]["event_game_seconds"]["count:serves"] for side in ("stock", "enhanced")]
+        plain = enhancement_package.compare_event_rate(ev["stock"], seconds[0], ev["enhanced"], seconds[1], 1.0)
+        self.assertEqual((ev["low"], ev["high"]), (plain["low"], plain["high"]))
+
+    def test_a_burst_counts_as_one_event_toward_the_minimum(self) -> None:
+        # 40 hits, all in one second of a minute: no more than a single burst was seen.
+        burst = {"hits": lambda n, v: str(min(max(n - 900, 0), 40))}
+        rc, text, data = self._run(burst, burst, "--event", "count:hits")
+        self.assertEqual((rc, data["report"]["phases"][0]["events"][0]["verdict"]), (2, "NOT_JUDGED"), text)
+        # So the minimum comes before the plain interval, which holds the expected ratio here.
+        verdicts = [enhancement_package.compare_event_rate(400, 240, 400, 240, 1.0, spread)["verdict"] for spread in (1.0, 50.0)]
+        self.assertEqual(verdicts, ["PASS", "NOT_JUDGED"])
+
+    def test_new_seeds_are_judged_as_an_event_when_named(self) -> None:
+        a, c = 214013, 2531011
+
+        def rolls(hz: int, reseed_s: float) -> dict[str, Any]:
+            seeds = [7]
+            for n in range(1, 120 * hz + hz):
+                new = int(n / hz / reseed_s) != int((n - 1) / hz / reseed_s)
+                seeds.append((n * 0x9E3779B1) & 0xFFFFFFFF if new else (a * seeds[-1] + c) & 0xFFFFFFFF)
+            return {"seed": lambda n, v: str(seeds[n])}
+
+        lcg, reseed = f"lcg:seed:{a}:{c}=2", f"reseed:seed:{a}:{c}"
+        limit = ("--lcg-limit", "64")
+        rc, text, data = self._run(rolls(30, 5), rolls(60, 5), "--event", lcg, *limit, seconds=120)
+        self.assertEqual((rc, data["report"]["phases"][0]["events"][0]["unresolved"]), (1, 48), text)
+        rc, text, data = self._run(rolls(30, 5), rolls(60, 5), "--event", lcg, "--event", reseed, *limit, seconds=120)
+        self.assertEqual((rc, data["report"]["unresolved"]), (0, 0), text)
+        ev = data["report"]["phases"][0]["events"][1]
+        self.assertEqual((ev["stock"], ev["enhanced"], ev["verdict"]), (24, 24, "PASS"))
+        # Another generator's reseeds don't cover it, and a package that sets seeds more often fails.
+        rc, text, data = self._run(rolls(30, 5), rolls(60, 5), "--event", lcg, "--event", f"reseed:seed:{a}:{c + 2}",
+                                   *limit, seconds=120)
+        self.assertEqual(rc, 1, text)
+        self.assertGreater(data["report"]["unresolved"], 0)
+        rc, text, data = self._run(rolls(30, 5), rolls(60, 1), "--event", lcg, "--event", reseed, *limit, seconds=120)
+        self.assertEqual((rc, data["report"]["phases"][0]["events"][1]["verdict"]), (1, "FAIL"), text)
 
     def test_slowed_logic_and_rare_events_are_incomplete_not_pass(self) -> None:
         rc, text, data = self._run({"serves": lambda n, v: str(n // 45)}, {"serves": lambda n, v: str(n // 90)},
@@ -4914,7 +5477,7 @@ class TestEnhancementRateComparison(unittest.TestCase):
         self.assertIn("no column serves", err.getvalue())
 
     def test_bad_event_specs_and_missing_columns_refuse(self) -> None:
-        for spec in ("count", "sum:x", "lcg:x:1", "count:x=0", "change:x:y", "lcg:x:1:1:65"):
+        for spec in ("count", "sum:x", "lcg:x:1", "reseed:x", "count:x=0", "change:x:y", "lcg:x:1:1:65"):
             with self.subTest(spec=spec), self.assertRaises(EnhancementPackageError):
                 enhancement_package.parse_rate_event(spec)
         _sample_csv(self.tmp / "s.csv", hz=30, seconds=1, columns={})
@@ -5793,10 +6356,14 @@ class TestAltGateStaticChecks(unittest.TestCase):
                 "leaf": self.LEAF, "other": self.OTHER}
 
     def _package(self, words: dict[int, int], sha256: str, *, alternates: list[str] | None = None,
-                 extra_sites: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+                 extra_sites: list[dict[str, Any]] | None = None,
+                 site_keys: dict[str, Any] | None = None) -> dict[str, Any]:
         site = {"id": "ALT", "function": "caller", "insn_offset": self.SITE - self.CALLER,
                 "stock_digest": compute_stock_words_digest([words[self.SITE]]), "transform": "gate_30hz_alt",
                 "alternates": alternates if alternates is not None else ["tick1", "tick2"]}
+        site.update(site_keys or {})
+        if site["transform"] != "gate_30hz_alt":
+            del site["alternates"]
         return {
             "schema_version": 1, "id": "synth.alt", "display_name": "Synthetic alternate gate",
             "version": "1.0.0", "category": "timing_frame_presentation",
@@ -5931,7 +6498,8 @@ class TestAltGateStaticChecks(unittest.TestCase):
                 _addiu(V0, V0, 1), _sw(V0, 0x1B0, S1), _move(A0, S1), _jal(t1), NOP, _jal(t2), _move(A0, S1),
                 _lw(S1, 8, SP), _lw(RA, 12, SP), JR_RA, _addiu(SP, SP, 16)]
 
-    def _site_statement(self, tmp: Path, name: str, with_package: bool) -> str:
+    def _site_statement(self, tmp: Path, name: str, with_package: bool,
+                        site_keys: dict[str, Any] | None = None) -> str:
         """Generate the fixture with the package (or without, the Authentic build) and return the
         site's statement: from the jal's trace hook to the end of its call."""
         words = self._words(target=self._run_target(), table=[])
@@ -5939,7 +6507,8 @@ class TestAltGateStaticChecks(unittest.TestCase):
         args = []
         if with_package:
             pkg_path = tmp / f"{name}.json"
-            pkg_path.write_text(json.dumps(self._package(words, hashlib.sha256(elf).hexdigest())), encoding="utf-8")
+            pkg_path.write_text(json.dumps(self._package(words, hashlib.sha256(elf).hexdigest(),
+                                                         site_keys=site_keys)), encoding="utf-8")
             (tmp / f"{name}.symbols.json").write_text(
                 json.dumps({k: f"0x{v:08x}" for k, v in self._symbols().items()}), encoding="utf-8")
             args = [f"--enhancement-package={pkg_path}"]
@@ -5950,7 +6519,9 @@ class TestAltGateStaticChecks(unittest.TestCase):
         lines = b"\n".join(files.values()).decode("utf-8").splitlines()
         at = next(i for i, line in enumerate(lines) if f"sr_begin(s, 0x{self.SITE:08x}u" in line)
         if with_package:
-            end = next(i for i in range(at, len(lines)) if lines[i] == "    } }")
+            # The alternate gate and a gate with runs_on_press end with a block; a plain gate does not.
+            closing = ("    } }", "    }")
+            end = next(i for i in range(at, len(lines)) if lines[i] in closing)
         else:
             end = next(i for i in range(at, len(lines)) if "sr_aot_return_boundary_end" in lines[i])
         return "\n".join(lines[at:end + 1])
@@ -6057,6 +6628,182 @@ class TestAltGateStaticChecks(unittest.TestCase):
             # update 7's two visits both take the alternates; after the gap at 9, update 10 is stock.
             self.assertEqual(part(out, "on"), expect("on", "SASA" "SAAS" "SASA"))
 
+    @unittest.skipUnless(GCC, "TOOLCHAIN_MISSING: needs a host C compiler")
+    def test_follows_gate_runs_the_gates_inside_the_gated_function(self) -> None:
+        """#5612: the shipped guide site (S1084) gates a function that itself reaches gated
+        statements through virtual calls. A gate_30hz_alt site keeps a phase of its own, so when a
+        scene began on an odd update every stock call fell on an update the inner gates skip: an
+        inner count never moved, and the window that waits for it never took a press. With the
+        shipped site's options the inner gate runs with the stock call whatever update the site is
+        first reached on, and after every gap."""
+        shipped = json.loads((ROOT / "assets" / "enhancements" / "ucus98701-60hz.json").read_text("utf-8"))
+        shipped_site = next(site for site in shipped["sites"] if site["id"] == "S1084")
+        keys = {key: shipped_site[key] for key in ("follows_gate",) if key in shipped_site}
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            statement = self._site_statement(tmp, "inner", with_package=True, site_keys=keys)
+            callees = list(dict.fromkeys(re.findall(r"(\w+)\(s\); SR_TAIL_DRAIN", statement)))
+            self.assertEqual(len(callees), 3, statement)
+            harness = tmp / "inner.c"
+            harness.write_text(
+                "#include \"recomp.h\"\n"
+                "#undef SR_TAIL_DRAIN\n#define SR_TAIL_DRAIN(s) ((void)0)\n"
+                "#define sr_aot_return_boundary_begin(s, r, c, k) 0\n"
+                "#define sr_aot_return_boundary_end(s) 0\n"
+                "int nk_enhancement_on(void) { return 1; }\n"
+                "uint32_t nk_enhancement_updates;\n"
+                "static inline int nk_enhancement_gate_30hz(void) "
+                "{ return (nk_enhancement_updates & 1u) == 0u; }\n"
+                "/* The gated function: its own work, then a gated unit step (an inner count). */\n"
+                f"static void {callees[0]}(CpuState *s) {{ (void)s; putchar(nk_enhancement_gate_30hz() "
+                "? 'C' : 's'); }\n"
+                f"static void {callees[1]}(CpuState *s) {{ (void)s; putchar('-'); }}\n"
+                f"static void {callees[2]}(CpuState *s) {{ (void)s; }}\n"
+                f"static void site(CpuState *s) {{\n{statement}\n}}\n"
+                "int main(int argc, char **argv) {\n"
+                "    CpuState st; CpuState *s = &st; memset(&st, 0, sizeof st);\n"
+                "    if (argc != 3) return 2;\n"
+                "    nk_enhancement_updates = (uint32_t)atoi(argv[1]) - 1u;\n"
+                "    for (const char *u = argv[2]; *u; u++) {\n"
+                "        nk_enhancement_updates++;\n"
+                "        if (*u == '1') site(s); else putchar(' ');\n"
+                "    }\n"
+                "    putchar('\\n');\n"
+                "    return 0;\n"
+                "}\n", encoding="utf-8")
+            exe = tmp / "inner.exe"
+            assert GCC is not None, "skipUnless(GCC) runs this test only with a compiler"
+            built = _run([GCC, "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function",
+                          "-Wno-misleading-indentation", "-Wno-unused-variable",
+                          f"-I{ROOT / 'src' / 'rt'}", "-o", str(exe), str(harness)],
+                         capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
+
+            def run(first: int, updates: str) -> str:
+                return _run([str(exe), str(first), updates], check=True, capture_output=True,
+                            text=True).stdout.rstrip("\n")
+
+            # C: the stock call with the inner gate open, s: the stock call with it shut, -: the alternates.
+            self.assertEqual(run(100, "1" * 8), "C-C-C-C-")
+            self.assertEqual(run(101, "1" * 8), "sC-C-C-C")
+            self.assertEqual(run(100, "1110111"), "C-C C-C")
+            self.assertEqual(run(101, "1110111"), "sC- sC-")
+
+    def test_runs_on_press_refusals(self) -> None:
+        plain = {"transform": "gate_30hz"}
+        cases: tuple[tuple[str, dict[str, Any], str], ...] = (
+            ("another transform", {"transform": "gate_30hz_hold", "runs_on_press": True},
+             "runs_on_press belongs only to gate_30hz, gate_30hz_alt"),
+            ("false", {**plain, "runs_on_press": False}, "runs_on_press must be true"),
+            ("one", {**plain, "runs_on_press": 1}, "runs_on_press must be true"),
+            ("flag alone", {**plain, "press_flag_offset": 4}, "belongs only to a site with runs_on_press"),
+            ("negative flag", {**plain, "runs_on_press": True, "press_flag_offset": -1}, "a byte offset in"),
+            ("flag too far", {**plain, "runs_on_press": True, "press_flag_offset": 65537}, "a byte offset in"),
+            ("follows_gate on a plain gate", {**plain, "follows_gate": True}, "belongs only to gate_30hz_alt"),
+            ("follows_gate false", {"follows_gate": False}, "follows_gate must be true"),
+            ("flag not a number", {**plain, "runs_on_press": True, "press_flag_offset": True}, "a byte offset in"),
+        )
+        words = self._words()
+        for name, keys, why in cases:
+            with self.subTest(name), self.assertRaisesRegex(EnhancementPackageError, re.escape(why)):
+                validate_package(self._package(words, "a" * 64, site_keys=keys))
+        validate_package(self._package(words, "a" * 64, site_keys={"runs_on_press": True}))
+        jalr = {"id": "J", "function": "caller", "insn_offset": self.SITE - self.CALLER, "word_count": 1,
+                "transform": "gate_30hz", "runs_on_press": True}
+        with self.assertRaisesRegex(EnhancementPackageError, "with runs_on_press takes a jal"):
+            enhancement_package.plan_site_rewrite(jalr, _r(25, 0, RA, 0, 0x09))
+        with self.assertRaisesRegex(EnhancementPackageError, "with runs_on_press takes a jal"):
+            enhancement_package.plan_site_rewrite(jalr, _addiu(V0, V0, 1))
+
+    #: The two gated calls of the shipped Hot Shots Tennis package whose functions act on a button
+    #: press: the guide's talk (S1084) and the speech panel's typing (S0568).
+    _HST_PRESS_SITES = ("S0568", "S1084")
+
+    @unittest.skipUnless(GCC, "TOOLCHAIN_MISSING: needs a host C compiler")
+    def test_a_press_reaches_the_shipped_gated_message_calls_in_every_update(self) -> None:
+        """#5600: a title that computes its button edges once per update shows a press in that update
+        only, so a gated function that acts on it lost every press on an update its gate skipped.
+
+        Each site takes its transform and options from the shipped Hot Shots Tennis package. The
+        emitted statement runs over a schedule of updates; the gated function takes a press when it
+        runs in the update that shows it. Without a press the schedule is the plain gate's. With one,
+        in an even or an odd update, once or at every even interval, no press is lost, and the
+        updates after it keep the gate's phase. A flag the package names (a button repeat) does the
+        same. Toggle off, the call is made in every update."""
+        shipped = json.loads((ROOT / "assets" / "enhancements" / "ucus98701-60hz.json").read_text("utf-8"))
+        for site_id in self._HST_PRESS_SITES:
+            shipped_site = next(site for site in shipped["sites"] if site["id"] == site_id)
+            keys = {key: shipped_site[key] for key in
+                    ("transform", "follows_gate", "runs_on_press", "press_flag_offset") if key in shipped_site}
+            with self.subTest(site=site_id), tempfile.TemporaryDirectory() as tmp_dir:
+                tmp = Path(tmp_dir)
+                statement = self._site_statement(tmp, "press", with_package=True, site_keys=keys)
+                callees = list(dict.fromkeys(re.findall(r"(\w+)\(s\); SR_TAIL_DRAIN", statement)))
+                self.assertTrue(callees, statement)
+                stubs = f"static void {callees[0]}(CpuState *s) {{ (void)s; ran = 1; }}\n" + "".join(
+                    f"static void {fn}(CpuState *s) {{ (void)s; }}\n" for fn in callees[1:])
+                harness = tmp / "press.c"
+                harness.write_text(
+                    "#include \"recomp.h\"\n"
+                    "#undef SR_TAIL_DRAIN\n#define SR_TAIL_DRAIN(s) ((void)0)\n"
+                    "#define sr_aot_return_boundary_begin(s, r, c, k) 0\n"
+                    "#define sr_aot_return_boundary_end(s) 0\n"
+                    "static int on, ran, press, flag;\nstatic uint32_t flag_at;\n"
+                    "static uint8_t guest_byte(uint32_t a) { flag_at = a; return (uint8_t)flag; }\n"
+                    "#undef MEM_R8\n#define MEM_R8(a) guest_byte(a)\n"
+                    "int nk_enhancement_on(void) { return on; }\n"
+                    "uint32_t nk_enhancement_updates;\n"
+                    "static inline int nk_enhancement_gate_30hz(void) "
+                    "{ return (nk_enhancement_updates & 1u) == 0u; }\n"
+                    "int sr_enhancement_pad_press(void) { return press; }\n"
+                    f"{stubs}"
+                    f"static void site(CpuState *s) {{\n{statement}\n}}\n"
+                    "int main(int argc, char **argv) {\n"
+                    "    /* on, the first update's number, then one character per update: . P(ress) F(lag) */\n"
+                    "    CpuState st; CpuState *s = &st; memset(&st, 0, sizeof st);\n"
+                    "    if (argc != 4) return 2;\n"
+                    "    on = atoi(argv[1]); nk_enhancement_updates = (uint32_t)atoi(argv[2]) - 1u;\n"
+                    "    for (const char *u = argv[3]; *u; u++) {\n"
+                    "        nk_enhancement_updates++; press = *u == 'P'; flag = *u == 'F'; ran = 0;\n"
+                    "        s->r[4] = 0x1000u; site(s); putchar(ran ? 'S' : '-');\n"
+                    "    }\n"
+                    "    printf(\" %u\\n\", (unsigned)flag_at);\n"
+                    "    return 0;\n"
+                    "}\n", encoding="utf-8")
+                exe = tmp / "press.exe"
+                assert GCC is not None, "skipUnless(GCC) runs this test only with a compiler"
+                built = _run([GCC, "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function",
+                              "-Wno-misleading-indentation", "-Wno-unused-variable",
+                              f"-I{ROOT / 'src' / 'rt'}", "-o", str(exe), str(harness)],
+                             capture_output=True, text=True)
+                self.assertEqual(built.returncode, 0, built.stderr)
+
+                def run(toggle: int, first: int, updates: str, exe: Path = exe) -> tuple[str, int]:
+                    done = _run([str(exe), str(toggle), str(first), updates],
+                                check=True, capture_output=True, text=True)
+                    made, at = done.stdout.split()
+                    return made, int(at)
+
+                for first in (100, 101):
+                    plain = run(1, first, "." * 24)[0]
+                    # An alternate gate makes its call on the first update it is reached on, too.
+                    even = "S-" * 12 if first % 2 == 0 else "-S" * 12
+                    self.assertEqual(plain, even if site_id == "S0568" else "S" + even[1:])
+                    for events in ("....P" + "." * 19, "...P" + "." * 20, "...P...P...P...P...P....",
+                                   "....P...P...P...P...P...", "PP" + "." * 22):
+                        made = run(1, first, events)[0]
+                        self.assertEqual([made[i] for i, e in enumerate(events) if e == "P"],
+                                         ["S"] * events.count("P"), f"a press was lost: {events} -> {made}")
+                        self.assertEqual([m for m, e in zip(made, events, strict=True) if e != "P"],
+                                         [p for p, e in zip(plain, events, strict=True) if e != "P"],
+                                         "the press run moved the gate's phase")
+                    flagged, at = run(1, first, "...F....F..." + "." * 12)
+                    if "press_flag_offset" in keys:
+                        self.assertEqual((flagged[3], flagged[8], at), ("S", "S", 0x1000 + keys["press_flag_offset"]))
+                    else:
+                        self.assertEqual((flagged, at), (plain, 0))
+                    self.assertEqual(run(0, first, "..P.F.")[0], "S" * 6)
+
 
 class TestClipXWiden(unittest.TestCase):
     """clip_x_widen (contract section 10.8): a guest_memory_code_hook site that runs the runtime's
@@ -6099,7 +6846,8 @@ class TestClipXWiden(unittest.TestCase):
             "sites": [entry],
         }
 
-    def _build(self, tmp: Path, pkg: dict[str, Any] | None, name: str) -> tuple[int, str, str]:
+    def _build(self, tmp: Path, pkg: dict[str, Any] | None, name: str,
+               *arguments: str) -> tuple[int, str, str]:
         elf_path = tmp / "synth.elf"
         if not elf_path.exists():
             self.elf_bytes = _write_synthetic_mips_elf(elf_path, self.words, self.ENTRY)
@@ -6109,9 +6857,27 @@ class TestClipXWiden(unittest.TestCase):
         if pkg is not None:
             (tmp / f"{name}.json").write_text(json.dumps(pkg), encoding="utf-8")
             (tmp / f"{name}.symbols.json").write_text(json.dumps(self.symbols), encoding="utf-8")
-            extra = [f"--enhancement-package={tmp / (name + '.json')}"]
+            extra = [f"--enhancement-package={tmp / (name + '.json')}", *arguments]
         rc, out, files = TestEnhancementAotCodegenAndCache._run_codegen(elf_path, out_dir / "out.c", extra)
         return rc, out, b"\n".join(files.values()).decode("utf-8")
+
+    def test_stock_rate_ace(self) -> None:
+        """#3522, contract 9.9. Export a synthetic hook and build it without timing."""
+        from analyze import Elf
+
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder)
+            self._build(tmp, None, "stock")
+            read_words, read_data = enhancement_package.elf_readers(Elf(self.elf_bytes, base=0))
+            published = enhancement_package.publish_package(
+                self._package(self.elf_bytes), {k: int(v, 16) for k, v in self.symbols.items()},
+                executable=self.elf_bytes, disc_id="ULUS99998", disc_version="1.00",
+                read_words_fn=read_words, read_data_fn=read_data)
+            self.assertEqual(enhancement_package.published_package_findings(published), [])
+            rc, log, text = self._build(tmp, published, "ace")
+            self.assertEqual(rc, 0, log)
+            self.assertIn("sr_enhancement_widen_clip_x", text)
+            self.assertNotIn("sr_timing_package_activate", text)
 
     def test_widen_runs_after_the_call_and_authentic_output_is_untouched(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -6129,6 +6895,181 @@ class TestClipXWiden(unittest.TestCase):
             self.assertLess(call, widened.index("sr_enhancement_widen_clip_x(s->r["))
             # It is not the 60 Hz toggle: no gate, no logic-update counter.
             self.assertNotIn("nk_enhancement_gate_30hz()) {", widened)
+
+    # Every value here is synthetic: a "stock" file made of a counter, and text written for this test.
+    PATCH_PATH = "PSP_GAME/USRDIR/text/story.bin"
+
+    def _file_patch_package(self, tmp: Path, edits: dict[int, bytes] | None = None) -> dict[str, Any]:
+        """A file-patch package drafted from a synthetic stock file and its edited copy under tmp/disc."""
+        stock = b"".join(struct.pack("<I", 0x01020304 + i * 0x01000193 & 0xFFFFFFFF) for i in range(1024))
+        edited = bytearray(stock)
+        for offset, data in (edits or {0: b"A new first line", 2040: b"across the middle", 4095: b"!"}).items():
+            edited[offset:offset + len(data)] = data
+        self.stock, self.edited = stock, bytes(edited)
+        disc = tmp / "disc" / Path(self.PATCH_PATH).parent
+        disc.mkdir(parents=True, exist_ok=True)
+        (disc / "STORY.BIN").write_bytes(stock)
+        (tmp / "edited.bin").write_bytes(edited)
+        with contextlib.redirect_stdout(StringIO()) as printed:
+            self.assertEqual(enhancement_package.main([
+                "--file-patch", str(disc / "STORY.BIN"), str(tmp / "edited.bin"),
+                "--disc-path", self.PATCH_PATH, "--id", "story_text"]), 0)
+        pkg = self._package(getattr(self, "elf_bytes", b""))
+        pkg.update(id="synth.story.text", capabilities=["disc_file_patch"], sites=[],
+                   data_files=[json.loads(printed.getvalue())])
+        return pkg
+
+    def test_a_file_patch_package_is_checked_whole(self) -> None:
+        """Contract section 9.6.1: a file patch is the package's only content, its ranges are ordered,
+        inside the file and within budget, and nothing about it is guessed."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            good = self._file_patch_package(Path(tmp_dir))
+        validate_package(copy.deepcopy(good))
+        self.assertTrue(enhancement_package.is_file_patch_package(good))
+
+        def entry(**change: Any) -> Any:
+            return lambda pkg: pkg["data_files"][0].update(change)
+
+        def ranges(*items: tuple[Any, Any]) -> Any:
+            return entry(ranges=[{"offset": o, "bytes_hex": b} for o, b in items])
+
+        many = [(i * 2, "aa") for i in range(enhancement_package.FILE_PATCH_RANGES_MAX + 1)]
+        big = "ab" * (enhancement_package.FILE_PATCH_RANGE_BYTES_MAX + 1)
+        for why, change in {
+            r"sites: a package of file patches holds nothing else":
+                lambda pkg: pkg.update(sites=self._package(b"")["sites"]),
+            r"hooks: a package of file patches holds nothing else":
+                lambda pkg: pkg.update(hooks=[{"symbol": "synth_scene_cache", "type": "pre_call"}]),
+            r"capabilities: .*'disc_file_patch'": lambda pkg: pkg.update(capabilities=["widen_visibility"]),
+            r"category: Fields \['data_sites'\]": lambda pkg: pkg.update(data_sites=[]),
+            r"category: Fields \['data_files'\]": lambda pkg: pkg.update(ace_parts={"soft_shadows": {}}),
+            r"\[0\]\.format: format must be 'byte_ranges'": entry(format="csv"),
+            r"Unknown properties forbidden in file patch: \['cells'\]": entry(cells=[]),
+            r"under PSP_GAME/USRDIR/": entry(path="PSP_GAME/SYSDIR/EBOOT.BIN"),
+            r"story.bin' must be the file's whole path": entry(path="text/story.bin"),
+            r"path 'PSP_GAME/USRDIR/\.\./": entry(path="PSP_GAME/USRDIR/../SYSDIR/EBOOT.BIN"),
+            r"is patched twice": lambda pkg: pkg["data_files"].append(
+                dict(pkg["data_files"][0], id="again", path=self.PATCH_PATH.upper())),
+            r"\.patched_sha256: ": entry(patched_sha256="A" * 64),
+            r"\.stock_size: must be an integer": entry(stock_size=True),
+            r"ranges: ranges must be a non-empty array": ranges(),
+            r"ranges\[1\]: offset 7 overlaps the range before it": ranges((4, "aabbccdd"), (7, "ee")),
+            r"ranges\[1\]: offset 4 overlaps the range before it, or comes before it": ranges((9, "aa"), (4, "bb")),
+            r"2 bytes at 4095 reach past the end of a 4096-byte file": ranges((4095, "aabb")),
+            r"1 bytes at 4096 reach past the end": ranges((4096, "aa")),
+            r"\.offset: must be an integer": ranges((-1, "aa")),
+            r"\.bytes_hex: bytes_hex must be a non-empty string": ranges((0, "abc")),
+            r"\.bytes_hex: bytes_hex must be lowercase hex": ranges((0, "AB")),
+            r"\.bytes_hex: a range holds at most 1048576 bytes": ranges((0, big)),
+            r"\.ranges: a package holds at most 4096 ranges": lambda pkg: (
+                entry(stock_size=1 << 20)(pkg), ranges(*many)(pkg)),
+        }.items():
+            pkg = copy.deepcopy(good)
+            change(pkg)
+            with self.subTest(why), self.assertRaisesRegex(EnhancementPackageError, why):
+                validate_package(pkg)
+        # Neighbours that touch are two ranges, not an overlap.
+        touching = copy.deepcopy(good)
+        ranges((4, "aabb"), (6, "cc"))(touching)
+        validate_package(touching)
+        # A timing package keeps its CSV form only, and nothing publishes a file patch yet.
+        timing = {k: v for k, v in good.items() if k != "sites"} | {
+            "category": "timing_frame_presentation", "rng_policy": {"mode": "unmodified", "reason": "none"},
+            "sites": [], "data_sites": [{"id": "a", "symbol": "b", "offset": 0, "type": "u8",
+                                         "stock_digest": "0" * 64, "transform": "count_x2"}]}
+        with self.assertRaisesRegex(EnhancementPackageError, "forbidden in data file"):
+            validate_package(timing)
+        with self.assertRaisesRegex(EnhancementPackageError, "no published form yet"):
+            enhancement_package.publish_package(good, {}, executable=b"", disc_id="UCUS12345", disc_version="1.00",
+                                                read_words_fn=lambda _a, _n: None)
+
+    def test_a_file_patch_never_carries_the_games_own_bytes(self) -> None:
+        """The payload is compared with the user's own copy of the file: bytes the file already has
+        there, and a copy of any other part of it, refuse the package. So does a wrong file."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            entry = self._file_patch_package(tmp)["data_files"][0]
+            self.assertEqual(b"".join(d for _o, d in enhancement_package.verify_file_patch(entry, tmp / "disc")),
+                             b"".join(bytes.fromhex(r["bytes_hex"]) for r in entry["ranges"]))
+            stock = self.stock
+
+            def refused(why: str, changed: dict[str, Any]) -> None:
+                with self.subTest(why), self.assertRaisesRegex(EnhancementPackageError, why):
+                    enhancement_package.verify_file_patch(dict(entry, **changed), tmp / "disc")
+
+            def over(offset: int, data: bytes) -> dict[str, Any]:
+                result = stock[:offset] + data + stock[offset + len(data):]
+                return {"ranges": [{"offset": offset, "bytes_hex": data.hex()}],
+                        "patched_sha256": hashlib.sha256(result).hexdigest()}
+
+            own = b"written for this"
+            flip = bytes(b ^ 0x55 for b in stock[64:80])
+            refused("bytes the game's file already has there", over(64, stock[64:65] + own))
+            refused("bytes the game's file already has there", over(64, own + stock[80:81]))
+            refused("bytes the game's file already has there", over(64, flip + stock[80:88] + bytes(b ^ 0x55 for b in stock[88:92])))
+            refused(r"hold a copy of .*story\.bin at offset", over(64, own + stock[1001:1032] + own))
+            # Seven equal bytes happen by chance, and a run of one filler byte is nobody's data.
+            chance = flip + stock[80:87] + bytes([stock[87] ^ 1])
+            for data in (chance, own + bytes(64) + own):
+                enhancement_package.verify_file_patch(dict(entry, **over(64, data)), tmp / "disc")
+            refused("does not match its sha256", {"sha256": "0" * 64})
+            refused("does not match patched_sha256", {"patched_sha256": "0" * 64})
+            refused("is 4096 bytes, not the 4097", {"stock_size": 4097})
+            refused("is not under the title's data", {"path": "PSP_GAME/USRDIR/other.bin"})
+            refused("is not under the title's data", {"path": "PSP_GAME/USRDIR/story.bin"})
+            # Two edits closer than eight equal bytes are drafted as one range, others apart.
+            edited = bytearray(stock)
+            for at in (100, 108, 117):
+                edited[at] ^= 0xFF
+            (tmp / "edited.bin").write_bytes(edited)
+            drafted = enhancement_package.draft_file_patch(
+                tmp / "disc" / self.PATCH_PATH.replace("story.bin", "STORY.BIN"), tmp / "edited.bin",
+                disc_path=self.PATCH_PATH, entry_id="near")
+            self.assertEqual([(r["offset"], len(r["bytes_hex"]) // 2) for r in drafted["ranges"]],
+                             [(100, 9), (117, 1)])
+            enhancement_package.verify_file_patch(drafted, tmp / "disc")
+
+    def test_a_file_patch_builds_into_tables_the_launch_line_turns_on(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            self._build(tmp, None, "authentic")
+            pkg = self._file_patch_package(tmp)
+            rc, out, _ = self._build(tmp, pkg, "no_root")
+            self.assertNotEqual(rc, 0)
+            self.assertIn("need --enhancement-data-root", out)
+            rc, out, text = self._build(tmp, pkg, "patched", f"--enhancement-data-root={tmp / 'disc'}")
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(text.count("    if (!sr_file_patch_register(&nk_file_patch_0)) exit(1);"), 1)
+            self.assertNotIn("sr_timing_package_activate", text)
+            # The generated tables are C, and hold exactly the ranges.
+            compiler = shutil.which(os.environ.get("CC", "gcc"))
+            if compiler is None:
+                self.skipTest("no C compiler for the generated tables")
+            begin = text.index("static const uint8_t nk_file_patch_bytes_0[]")
+            tables = text[begin:text.index("};", text.index("static const SrFilePatch nk_file_patch_0")) + 2]
+            header = (ROOT / "src/rt/recomp.h").read_text(encoding="utf-8")
+            types = header[header.index("typedef struct {\n    uint32_t offset, size;"):
+                           header.index("} SrFilePatch;") + len("} SrFilePatch;")]
+            (tmp / "tables.c").write_text(
+                "#include <stdint.h>\n#include <stdio.h>\n" + types + "\n" + tables + """
+int main(void) {
+    const SrFilePatch *p = &nk_file_patch_0;
+    printf("%s %s %s %u\\n", p->package_id, p->file_id, p->disc_path, (unsigned)p->stock_size);
+    for (uint32_t i = 0; i < p->range_count; i++) {
+        printf("%u ", (unsigned)p->ranges[i].offset);
+        for (uint32_t k = 0; k < p->ranges[i].size; k++) printf("%02x", p->ranges[i].bytes[k]);
+        printf("\\n");
+    }
+    return 0;
+}
+""", encoding="utf-8")
+            exe = tmp / ("tables.exe" if os.name == "nt" else "tables")
+            subprocess.run([compiler, "-std=c11", "-Wall", "-Werror", str(tmp / "tables.c"), "-o", str(exe)],
+                           check=True, timeout=60)
+            printed = subprocess.run([str(exe)], check=True, capture_output=True, text=True, timeout=60).stdout
+            self.assertEqual(printed.splitlines(), [
+                f"synth.story.text story_text {self.PATCH_PATH} 4096",
+                *(f"{r['offset']} {r['bytes_hex']}" for r in pkg["data_files"][0]["ranges"])])
 
     def test_a_code_hook_package_does_not_activate_a_timing_package(self) -> None:
         """#3946 review: only a timing package rewrites game logic, so only it tells the runtime a
@@ -7209,8 +8150,8 @@ class TestPublishedPackages(_SynthTimingElfFixture):
     _SHIPPED_PACKAGE_PINS = {
         "ucus98701-60hz.json": (
             "hst.timing.native_60hz",
-            "815665ad03ba40875d1a231815653825853d08132b2cd7c70c02e74298a5cc82",
-            "434f184c88dae29a0de4ad82a611d62766d7d780f50f5f1250930fc691bc137c",
+            "999a6b5903041938ccf627508ff9c13cd63a485c7dd42e1abebc861fdef728d6",
+            "97d3a281b12349ec6732f4d6db5935da8d5eda7cf3f373adb4fd910fbc170024",
         ),
         "ucus98744-60hz.json": (
             "lbp.timing.native_60hz",
@@ -7385,7 +8326,8 @@ class TestPublishedPackages(_SynthTimingElfFixture):
             "extra address": (broken(site_map=dict(site_map, synth_other="0x00004000")), "no site uses"),
             "address-literal name": (broken(site_map=dict(site_map, sub_00001200="0x00001200")), "Address-literal"),
             "misaligned address": (broken(site_map=dict(site_map, synth_timer_duration="0x00001202")), "aligned"),
-            "decimal address": (broken(site_map=dict(site_map, synth_timer_duration=4608)), "hex string"),
+            "decimal address": (broken(site_map=dict(site_map, synth_timer_duration=4608)),
+                                "address must be a string, got int"),
             "digest scheme": (broken(digest_scheme="sha256"), "digest_scheme"),
             "disc id": (broken(disc_id="ulus99999"), "disc_id"),
             "disc version": (broken(disc_version="1"), "disc_version"),
@@ -7457,6 +8399,36 @@ class TestPublishedPackages(_SynthTimingElfFixture):
         # The package schema is not a package.
         schema = {"assets/enhancement_package.schema.json": (SCHEMA_PATH.read_bytes(), None)}
         self.assertEqual(publish_audit.check_enhancement_packages(schema), [])
+
+    def test_publication_gate_names_a_package_it_cannot_decode(self) -> None:
+        """Nesting past the decoder's stack (#4277) and an integer past Python's digit limit (#5473) are a
+        finding on the file, not a traceback, also outside the folder, where the file may still be a package."""
+        import publish_audit
+
+        def package_with(value: str) -> bytes:
+            return ('{"schema_version": 1, "sites": ' + value + "}\n").encode("utf-8")
+
+        def nested(depth: int) -> str:
+            return "[" * depth + "]" * depth
+
+        limit = enhancement_package.MAX_JSON_NESTING
+        in_folder = "assets/enhancements/ulus99999-60hz.json"
+        texts = {
+            "nested 200000 deep": (nested(200000), "deeper than 64 levels"),
+            # The root object is level 1.
+            "nested one past the bound": (nested(limit), "deeper than 64 levels"),
+            "integer of 5000 digits": ("9" * 5000, "integer string conversion"),
+        }
+        for label, (value, reason) in texts.items():
+            for path in (in_folder, "docs/synth-60hz.json"):
+                with self.subTest(label, path=path):
+                    findings = publish_audit.check_enhancement_packages({path: (package_with(value), None)})
+                    self.assertEqual([(f.code, f.path) for f in findings], [("ENHANCEMENT_PACKAGE_UNREADABLE", path)])
+                    self.assertIn(reason, findings[0].detail)
+        # At the bound the file is decoded and judged as before.
+        at_bound = {"docs/synth-60hz.json": (package_with(nested(limit - 1)), None)}
+        self.assertEqual([f.code for f in publish_audit.check_enhancement_packages(at_bound)],
+                         ["ENHANCEMENT_PACKAGE_OUTSIDE_DIR"])
 
     def test_publication_gate_checks_every_string_and_every_file_in_the_folder(self) -> None:
         import publish_audit
@@ -7650,11 +8622,12 @@ class TestTwoUpdateTransforms(unittest.TestCase):
     CAPABILITIES = ("two_update_motion", "launch_velocity_write")
 
     def _world(self) -> list[int]:
-        return [_lui(V0, 0), _lvs(self.G_VREG, self.DATA, V0), _lui(V0, 0), _lwc1(self.F0, self.DATA + 4, V0),
+        hi = self.DATA >> 16
+        return [_lui(V0, hi), _lvs(self.G_VREG, self.DATA, V0), _lui(V0, hi), _lwc1(self.F0, self.DATA + 4, V0),
                 JR_RA, NOP]
 
     def _integrate(self) -> list[int]:
-        return [_lui(V0, 0), _lwc1(self.F13, self.DATA + 0xC, V0), _lvq(self.GRAVITY_VREG, 0x40, A0),
+        return [_lui(V0, self.DATA >> 16), _lwc1(self.F13, self.DATA + 0xC, V0), _lvq(self.GRAVITY_VREG, 0x40, A0),
                 _lwc1(self.F2, 0x50, A0), _lwc1(self.F4, self.DATA + 8, V0), _fpu_s(0x02, self.F2, self.F2, self.F4),
                 _lwc1(self.F0, self.DATA + 0x10, V0), _fpu_s(0x01, self.F3, self.F0, self.F2), JR_RA, NOP]
 
@@ -7848,7 +8821,7 @@ class TestTwoUpdateTransforms(unittest.TestCase):
         words = self._words()
         sites = self._sites(words)
         for name in ("GRAVITY", "COMPARE", "CALL", "MAGNITUDE", "SURGE", "LAUNCH"):
-            site = dict(sites[name], word_count=1)
+            site: dict[str, Any] = dict(sites[name], word_count=1)
             addr = self._symbols()[site["function"]] + site["insn_offset"]
             with self.subTest(name), self.assertRaisesRegex(EnhancementPackageError, "resolve the package"):
                 plan_site_rewrite(site, words[addr])
@@ -8445,6 +9418,38 @@ class TestTwoUpdateTransforms(unittest.TestCase):
                     self.assertIn(why, output)
                     self.assertEqual(text, "")
 
+    def test_a_reference_resolves_in_a_program_loaded_at_the_usual_address(self) -> None:
+        """analyze.Elf moves the sections of a relocatable program to its load address, so the constant
+        reader takes them as they are (#5704): the same references resolve at 0 and at 0x08804000."""
+        from analyze import Elf
+
+        expected = {name: self._resolve()[name] for name in ("GRAVITY", "LAUNCH", "BOOST")}
+        for base in (0, 0x08804000):
+            with self.subTest(base=hex(base)), tempfile.TemporaryDirectory() as tmp_dir:
+                loaded = type(self)()   # the same guest, its words as the loader leaves them at base
+                for name in ("ENTRY", "WORLD", "INTEGRATE", "STATE", "IMPULSE", "LAUNCH", "TUNE", "SURGE",
+                             "END", "DATA"):
+                    setattr(loaded, name, getattr(self, name) + base)
+                words = loaded._words()
+                image = {addr - base: word for addr, word in words.items()}
+                image.update({self.DATA + 4 * i: w for i, w in enumerate(struct.unpack("<5I", self._data()))})
+                elf_bytes = _write_synthetic_mips_elf(
+                    Path(tmp_dir) / "loaded.prx", image, self.ENTRY,
+                    sections=((".text", self.ENTRY, self.END - self.ENTRY, 6), (".rodata", self.DATA, 20, 2)),
+                    elf_type=0xFFA0)
+                elf = Elf(elf_bytes, base=base)
+                read_const = enhancement_package.elf_constant_reader(elf)
+                self.assertEqual(read_const(loaded.DATA, 20), self._data())
+                self.assertIsNone(read_const(loaded.DATA + 20, 4))       # past the section
+                self.assertIsNone(read_const(loaded.ENTRY, 4))           # code is no constant
+                sha256 = hashlib.sha256(elf_bytes).hexdigest()
+                resolved = verify_and_resolve_sites(
+                    loaded._package(words, sha256), executable_sha256=sha256, symbol_to_addr=loaded._symbols(),
+                    read_words_fn=enhancement_package.elf_readers(elf)[0], read_const_fn=read_const,
+                    known_functions=loaded._known())
+                rewrites = {entry["id"]: entry["rewrite"] for entry in resolved.values()}
+                self.assertEqual({name: rewrites[name] for name in expected}, expected)
+
     def test_phase_follows_the_states_float32_time_for_hours(self) -> None:
         """The phase is the parity of the number of updates since the state's time was zero, read
         off the time by matching it exactly against the state's own float32 sum.
@@ -8581,14 +9586,14 @@ class TestTwoUpdateTransforms(unittest.TestCase):
             + f"static const uint32_t times[] = {{{', '.join(f'0x{_f32_bits_of(t):08x}u' for t in times)}}};\n"
             "static const float velocities[][4] = {"
             + ", ".join("{" + ", ".join(f"{v!r}f" for v in row) + "}" for row in velocities) + "};\n"
-            "static const char *const modes[] = {\"off\", \"held\", \"on\"};\n"
+            "static const char *const modes[] = {\"off\", \"held\", \"on\", \"stock\"};\n"
             "int main(void) {\n"
             "    CpuState st; CpuState *s = &st; memset(&st, 0, sizeof st);\n"
             f"    const uint32_t state = 0x{self.STATE_AT:x}u, body = 0x{self.BODY_AT:x}u;\n"
             f"    const uint32_t at = (body + {self.VELOCITY_AT}u - 0x4000u) / 4u;\n"
             f"    const float size = {self.SIZE!r}f;\n"
-            "    for (int mode = 0; mode < 3; mode++) {\n"
-            "        on = mode > 0; ready = mode > 1;\n"
+            "    for (int mode = 0; mode < 4; mode++) {\n"
+            "        on = mode == 1 || mode == 2; ready = mode > 1;\n"
             "        for (unsigned i = 0; i < sizeof times / sizeof times[0]; i++) {\n"
             "            s->r[16] = state; s->r[17] = state;\n"
             f"            page[(state + {self.TIME_AT}u - 0x4000u) / 4u] = times[i];\n"
@@ -8730,6 +9735,8 @@ class TestTwoUpdateTransforms(unittest.TestCase):
         for name, (out, err) in runs.items():
             with self.subTest(name):
                 self.assertEqual(self._mode(out, "off"), off)
+                # A shared Ace package must also run stock with every prerequisite ready.
+                self.assertEqual(self._mode(out, "stock"), off)
                 flag, axis = (1, 0) if name == "flipped" else (0, 1)
                 enhanced = time_lines(flag, True) + launch_lines(axis)
                 self.assertEqual(self._mode(out, "on"), enhanced)
@@ -9380,11 +10387,11 @@ class _AcePartsFixture(unittest.TestCase):
             disc_id="ULUS99998", disc_version="1.00", read_words_fn=read_words, read_data_fn=read_data)
         return published
 
-    def _codegen_with_hook(self, tmp: Path, offset: int, site_id: str,
-                           pkg: dict[str, Any] | None = None) -> tuple[int, str, dict[str, str]]:
-        """Codegen with the load package (or `pkg`) and a code-hook package whose clip_x_widen site is
-        the jal at synth_loader+offset (contract section 9.9)."""
-        hook = {
+    def _codegen_with_hook(self, tmp: Path, offset: int, site_id: str, pkg: dict[str, Any] | None = None,
+                           hook: dict[str, Any] | None = None) -> tuple[int, str, dict[str, str]]:
+        """Codegen with the load package (or `pkg`) and a code-hook package (or `hook`) whose
+        clip_x_widen site is the jal at synth_loader+offset (contract section 9.9)."""
+        hook = hook or {
             "schema_version": 1, "id": "synth.widen.clip", "display_name": "Synthetic clip widen",
             "version": "1.0.0", "category": "guest_memory_code_hook", "target_title_id": "synthetic-allegrex-v1",
             "game_version": "1.00", "executable_sha256": hashlib.sha256(self.elf).hexdigest(),
@@ -9403,6 +10410,24 @@ class _AcePartsFixture(unittest.TestCase):
 class TestAcePartsLoad(_AcePartsFixture):
     """ace_parts.load and its vblank_wait_skip transform (ENHANCEMENT_CONTRACT.md sections 9.8 and
     11.3.10)."""
+
+    def test_verified_ace_load_wait_stays_in_c(self) -> None:
+        address = f"0x{self.loader:08x}"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            for ace in (False, True):
+                with self.subTest(ace=ace):
+                    rc, output, files = self._codegen(
+                        tmp, f"ace-{ace}", self.package(ace=ace), self.symbols(),
+                        extra=("--backend=llvm",))
+                    self.assertEqual(rc, 0, output)
+                    manifest = json.loads(files["out_llvm.json"])
+                    if ace:
+                        self.assertIn({"address": address, "reason": "enhancement-package ace_parts site"},
+                                      manifest["fallbacks"])
+                        self.assertNotIn(address, manifest["lowered"])
+                    else:
+                        self.assertIn(address, manifest["lowered"])
 
     def test_llvm_keeps_update_boundary_function_in_c(self) -> None:
         pkg = self.package()
@@ -9562,7 +10587,7 @@ class TestAcePartsLoad(_AcePartsFixture):
         def _(p):
             p["ace_parts"]["load"]["sites"] = []
 
-        @case("a code-hook package", "not valid for category 'guest_memory_code_hook'")
+        @case("a code hook without the load guard", "A package with ace_parts.load must declare update_boundary")
         def _(p):
             p["category"] = "guest_memory_code_hook"
             del p["rng_policy"]
@@ -10015,6 +11040,7 @@ class TestVblankWaitTestFirst(_AcePartsFixture):
                 "}\n"
                 f"static void {callee.group(1)}(CpuState *s) {{ s->r[2] = 7u; waits++; advance(next_vblank); }}\n"
                 "int sched_wait_permitted(void) { return wait_permitted; }\n"
+                "int sched_is_intr_context(void) { return 0; }\n"
                 "/* Late pad sampling's wait hook; this harness runs no pad plan. */\n"
                 "void sr_enhancement_update_waits(void) {}\n"
                 "void sched_delay_current_dispatching(uint64_t usec) {\n"
@@ -10161,7 +11187,7 @@ SrGuestLaneHold sr_guest_lane_hold;
 SrTailTransfer sr_tail_transfer;
 int nk_enhancement_on(void) { return 1; }
 uint32_t nk_enhancement_updates;
-static uint32_t s_pad_update_uid, s_pad_update_speed, counter, s_vcount;
+static uint32_t s_pad_update_uid, s_pad_update_speed, s_pad_update_epoch, counter, s_vcount;
 static uint64_t s_pad_update_pauses, now, next_vblank = PERIOD_NS, last_hold;
 static unsigned calls, blocks, skips;
 static int s_dispatch_enabled = 1, s_interrupts_enabled = 1;
@@ -10170,18 +11196,25 @@ static uint32_t guest_word(uint32_t a) { if (a != COUNTER_ADDR) abort(); return 
 static int ge_log_on(void) { return 0; }
 uint32_t sched_current_uid(void) { return 0x101u; }
 int sched_is_intr_context(void) { return 0; }
+int sched_servicing_interrupts(void) { return 0; }
 int sched_pause_pending(void) { return 0; }
 uint64_t sched_pause_count(void) { return 0; }
 int sched_fast_forward_on(void) { return 0; }
 uint32_t sched_fast_forward_speed(void) { return 1; }
+uint32_t sched_fast_forward_epoch(void) { return 0; }
 uint64_t sched_host_now_ns(void) { return now; }
 uint64_t sched_vblank_deadline_ns(void) { return next_vblank; }
 uint64_t sched_vblank_period_ns(void) { return PERIOD_NS; }
 static int pad_refresh_possible(void) { return 1; }
 static int pad_refresh_live(void) { return 1; }
 static void vtime_refresh(void) {}
+static void sched_vblank_wait_ended(void) {}  /* only the multi-period wait reads its record */
+static uint64_t s_vblank_episodes_served;
+int sr_perf_enabled;
+void sr_perf_vblank_wait(uint32_t uid, uint32_t owed) { (void)uid; (void)owed; }
+void sr_perf_update_begin(uint32_t uid) { (void)uid; }
 static void scheduler_service_pending(void) {
-    while (next_vblank <= now) { counter++; next_vblank += PERIOD_NS; }
+    while (next_vblank <= now) { counter++; s_vblank_episodes_served++; next_vblank += PERIOD_NS; }
 }
 void sched_block_on(uint32_t obj) {
     (void)obj;
@@ -10200,6 +11233,7 @@ void sched_delay_current_dispatching(uint64_t us) {
             f"{wait_source}\n"
             f"{hle_sources.function_text('void sr_enhancement_update_begin(void)')}\n"
             f"{hle_sources.function_text('void sr_enhancement_update_waits(void)')}\n"
+            f"{hle_sources.function_text('uint32_t hle_wait_refused(void)')}\n"
             f"{hle_sources.function_text('static uint32_t h_DisplayWaitVblankStart(')}\n"
             f"{self._skip_helper_source()}\n"
             f"{hle_sources.function_text('int nk_ace_load_skip_wait(')}\n"
@@ -10371,6 +11405,136 @@ class TestAcePartsSoftShadows(_AcePartsFixture):
             "textures": textures if textures is not None else [self._texture(0), self._texture(1, edge=4)]}
         return pkg
 
+    def _stock_rate(self, *, load: bool = True, clip: bool = False) -> dict[str, Any]:
+        pkg = self.shadow_package(load=load)
+        del pkg["rng_policy"]
+        if not load:
+            del pkg["update_boundary"]
+        pkg.update(category="guest_memory_code_hook", sites=[], capabilities=list(pkg["ace_parts"]))
+        if clip:
+            pkg["capabilities"].append("widen_visibility")
+            pkg["sites"].append(dict(self._site(24, "SYNTH_CLIP"), transform="clip_x_widen",
+                                     clip_register="v0", clip_offsets=[640]))
+        return pkg
+
+    def test_stock_rate_parts(self) -> None:
+        """#3522, contract 9.8. Publish and generate each part without a timing transform."""
+        import publish_audit
+
+        waits = self._stock_rate()
+        del waits["ace_parts"]["soft_shadows"]
+        waits["capabilities"] = ["load"]
+        for pkg in (waits, self._stock_rate(load=False), self._stock_rate(), self._stock_rate(clip=True)):
+            parts = pkg["ace_parts"]
+            with self.subTest(parts=list(parts), clip=bool(pkg["sites"])), tempfile.TemporaryDirectory() as folder:
+                published = self._publish(pkg)
+                content = {"assets/enhancements/ulus99998-ace.json": (json.dumps(published).encode(), None)}
+                self.assertEqual(publish_audit.check_enhancement_packages(content), [])
+                self.assertEqual(bool(published["site_map"]), "load" in parts or bool(pkg["sites"]))
+                rc, log, files = self._codegen(Path(folder), "ace", published)
+                self.assertEqual(rc, 0, log)
+                text = "\n".join(files.values())
+                self.assertNotIn("sr_timing_package_activate", text)
+                self.assertEqual('nk_ace_load_skip_wait(s, "SYNTH_LOAD_WAIT"' in text, "load" in parts)
+                self.assertEqual("nk_ace_load_update()" in text, "load" in parts)
+                self.assertEqual("nk_ace_soft_shadows_declare(nk_ace_shadow_key" in text, "soft_shadows" in parts)
+                self.assertEqual("sr_enhancement_widen_clip_x" in text, bool(pkg["sites"]))
+
+    def test_stock_rate_disc(self) -> None:
+        import nk_cli
+
+        pkg = self._publish(self._stock_rate(load=False))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "ulus99998-ace.json"
+            path.write_text(json.dumps(pkg), encoding="utf-8")
+
+            def select(version: str) -> None:
+                selected, _ = nk_cli._select_enhancement_package(
+                    path.parent, pkg["disc_id"], title_id=pkg["target_title_id"],
+                    executable_sha256=pkg["executable_sha256"], enhancement_package=path,
+                    experimental_60hz=False, environment={}, sfo_disc_id=pkg["disc_id"], disc_version=version)
+                self.assertEqual(selected, path.resolve())
+
+            select("1.00")
+            with contextlib.redirect_stderr(StringIO()), \
+                    self.assertRaisesRegex(nk_cli.PackageBuildError, "for version 1.00 of the game"):
+                select("1.01")
+            # A private package has no disc_version. Its game_version is as exact without culling sites.
+            path.write_text(json.dumps(self._stock_rate(load=False)), encoding="utf-8")
+            select("1.00")
+            with contextlib.redirect_stderr(StringIO()), \
+                    self.assertRaisesRegex(nk_cli.PackageBuildError, "for version 1.00 of the game"):
+                select("1.01")
+
+    def test_stock_rate_refusals(self) -> None:
+        pkg = self._stock_rate(clip=True)
+        changes: dict[str, Any]
+        for changes in ({"ace_parts": {}}, {"ace_parts": {"camera": {}}}, {"unknown": 1},
+                        {"target_title_id": "*"}, {"game_version": "latest"}, {"executable_sha256": "a" * 63},
+                        {"data_sites": []}, {"rng_policy": self.package()["rng_policy"]},
+                        {"sites": self.package()["sites"]}, {"update_boundary": self._site(8)}):
+            with self.subTest(fields=list(changes)), self.assertRaises(EnhancementPackageError):
+                validate_package({**pkg, **changes})
+        for key in ("sites", "game_version", "executable_sha256", "update_boundary"):
+            with self.subTest(missing=key), self.assertRaises(EnhancementPackageError):
+                validate_package({k: v for k, v in pkg.items() if k != key})
+        with self.assertRaisesRegex(EnhancementPackageError, "update_boundary"):
+            validate_package(dict(self._stock_rate(load=False), update_boundary=pkg["update_boundary"]))
+        with self.assertRaisesRegex(EnhancementPackageError, "already covers"):
+            validate_package(dict(pkg, sites=[dict(pkg["sites"][0], insn_offset=8)]))
+        published = self._publish(pkg)
+        for changes in ({"disc_version": "1.01"}, {"site_map": {}}):
+            with self.subTest(fields=list(changes)), self.assertRaises(EnhancementPackageError):
+                validate_package({**published, **changes})
+        with self.assertRaisesRegex(EnhancementPackageError, "disc_version and game_version must be the same in an Ace"):
+            validate_package({**published, "disc_version": "1.01"})
+        with self.assertRaisesRegex(EnhancementPackageError, r"such as 1\.01 \(DISC_VERSION in the disc's PARAM\.SFO\)\."):
+            validate_package({**pkg, "game_version": "latest"})
+        shadows = self._publish(self._stock_rate(load=False))
+        with self.assertRaisesRegex(EnhancementPackageError, "no site uses"):
+            validate_package(dict(shadows, site_map=self.symbols()))
+        with self.assertRaisesRegex(EnhancementPackageError, "site_map"):
+            validate_package(dict(self._publish(self.shadow_package()), site_map={}))
+        with self.assertRaisesRegex(EnhancementPackageError, "executable_sha256"):
+            self._publish(dict(self._stock_rate(load=False), executable_sha256="b" * 64))
+        with tempfile.TemporaryDirectory() as folder:
+            rc, log, files = self._codegen_with_hook(Path(folder), 24, "SECOND", self._stock_rate())
+            self.assertEqual(rc, 1, log)
+            self.assertIn("at most one", log)
+            self.assertFalse(files)
+        for second in (self._stock_rate(clip=True), self._stock_rate(load=False, clip=True)):
+            with self.subTest(second=list(second["ace_parts"])), tempfile.TemporaryDirectory() as folder:
+                rc, log, files = self._codegen_with_hook(Path(folder), 24, "SECOND", hook=second)
+                self.assertEqual(rc, 1, log)
+                self.assertIn(f"Package {second['id']} has Ace parts ({', '.join(sorted(second['ace_parts']))}). They work "
+                              "only when it is the main package. Pass it with --enhancement-package, not with "
+                              "--code-hook-package.", log)
+                self.assertFalse(files)
+
+    def test_stock_rate_schema(self) -> None:
+        """Checked with the project's own schema checker, so it runs on every host."""
+        checker = DeclarationValidator(json.loads(SCHEMA_PATH.read_text(encoding="utf-8")))
+        pkg = self._stock_rate()
+        shadows = self._stock_rate(load=False)
+        for valid in (pkg, shadows, self._stock_rate(clip=True), self._publish(shadows)):
+            checker.validate(valid)
+        refused: dict[str, dict[str, Any]] = {
+            "game_version": dict(pkg, game_version="any"),
+            "rng_policy": dict(pkg, rng_policy=self.package()["rng_policy"]),
+            "ace_parts": dict(pkg, ace_parts={"other": {}}),
+            "shadows with update_boundary": dict(shadows, update_boundary=pkg["update_boundary"]),
+            "shadows with other parts": dict(shadows, ace_parts=pkg["ace_parts"]),
+            "shadows with sites": dict(shadows, sites=self.package()["sites"]),
+            "target_title_id": dict(pkg, target_title_id="*"),
+            "data_sites": dict(pkg, data_sites=[{}]),
+            "data_files": dict(pkg, data_files=[{}]),
+            "published soft shadows with site_map": dict(self._publish(self.shadow_package()), site_map={}),
+            "published with site_map": dict(self._publish(pkg), site_map={}),
+        }
+        for name, package in refused.items():
+            with self.subTest(name), self.assertRaises(SchemaViolation):
+                checker.validate(package)
+
     # ---- the validator ------------------------------------------------------------------------
 
     def test_validator_accepts_soft_shadows(self) -> None:
@@ -10384,6 +11548,21 @@ class TestAcePartsSoftShadows(_AcePartsFixture):
         self.assertEqual(enhancement_package.ace_part_sites(alone), [])
         self.assertEqual(enhancement_package.soft_shadow_textures(validate_package(self.package())), [])
         validate_package(self.shadow_package([self._texture(i) for i in range(256)]))
+
+    def test_a_long_list_or_string_in_any_field_is_not_echoed(self) -> None:
+        """#3718: every field of a package with both ace parts: the load part's sites and the soft shadow
+        textures, beside the version 1 fields."""
+        self.assertGreater(_assert_refusals_do_not_echo(self, self.shadow_package()), 40)
+
+    def test_a_long_list_as_an_ace_part_transform_is_refused_by_its_type_name(self) -> None:
+        for raw_name, raw in _RAW_LISTS.items():
+            for part, path in (("load", ("load", "sites")), ("soft_shadows", ("soft_shadows", "textures"))):
+                with self.subTest(part=part, value=raw_name):
+                    bad = self.shadow_package()
+                    bad["ace_parts"][path[0]][path[1]][0]["transform"] = _RAW_VALUE
+                    self.assertEqual(_refusal_of_raw_value(self, bad, raw),
+                                     f"ace_parts.{path[0]}.{path[1]}[0].transform: transform must be a string, "
+                                     "got list")
 
     def test_validator_refusals(self) -> None:
         def tex(pkg: dict[str, Any]) -> dict[str, Any]:
@@ -10419,11 +11598,14 @@ class TestAcePartsSoftShadows(_AcePartsFixture):
         for name, digest in (("uppercase", _synthetic_texture_digest("0").upper()),
                              ("63 digits", _synthetic_texture_digest("0")[:63]),
                              ("65 digits", _synthetic_texture_digest("0") + "0"),
-                             ("not hex", "g" * 64),
-                             ("a number", 7)):
+                             ("not hex", "g" * 64)):
             @case(f"a digest: {name}", "texture_digest must be 64 lowercase hex digits")
             def _(p, digest=digest):
                 tex(p)["texture_digest"] = digest
+
+        @case("a digest: a number", "texture_digest must be a string, got int")
+        def _(p):
+            tex(p)["texture_digest"] = 7
 
         for edge in (0, 5, -1, True, 2.0, "2"):
             @case(f"edge_texels {edge!r}", "edge_texels must be an integer from 1 to 4")
@@ -11274,6 +12456,26 @@ class TestFormatVersion2(unittest.TestCase):
                 self.assertEqual(message, "data_files[0].format: format must be a string, got list")
                 self.assertLess(len(message), _SHORT_REFUSAL)
 
+    def test_a_long_list_or_string_in_any_field_is_not_echoed(self) -> None:
+        """#3718: every field of the design examples and the interval fragments, through the version 2
+        validator."""
+        for name in ("_towers", "_racer", "_selector", "_two_loops"):
+            with self.subTest(package=name):
+                self.assertGreater(_assert_refusals_do_not_echo(self, getattr(self, name)()), 30)
+
+    def test_a_long_key_in_any_object_is_not_echoed(self) -> None:
+        for name in ("_towers", "_racer", "_selector", "_two_loops"):
+            with self.subTest(package=name):
+                self.assertGreater(_assert_long_keys_are_not_echoed(self, getattr(self, name)()), 10)
+
+    def test_a_long_list_as_timing_model_or_tier_is_refused_by_its_type_name(self) -> None:
+        for key in ("timing_model", "tier"):
+            for raw_name, raw in _RAW_LISTS.items():
+                with self.subTest(key=key, value=raw_name):
+                    bad = self._towers()
+                    bad[key] = _RAW_VALUE
+                    self.assertEqual(_refusal_of_raw_value(self, bad, raw), f"{key}: {key} must be a string, got list")
+
     def test_a_one_mebibyte_version_2_data_file_format_or_cell_type_is_quoted_in_part(self) -> None:
         pkg = self._towers()
         pkg["data_files"] = [
@@ -11389,9 +12591,10 @@ class TestFormatVersion2(unittest.TestCase):
             "tier": ("_towers", lambda p: p.update(tier="full"), r"tier must be one of \['scaffold'\]"),
             # A value of another JSON type is a named refusal, not a failed set lookup.
             "timing_model list": ("_towers", lambda p: p.update(timing_model=["frame_counted"]),
-                                  "timing_model must be one of"),
-            "tier list": ("_towers", lambda p: p.update(tier=["scaffold"]), r"tier must be one of \['scaffold'\]"),
-            "tier object": ("_towers", lambda p: p.update(tier={}), r"tier must be one of \['scaffold'\]"),
+                                  "timing_model must be a string, got list"),
+            "tier list": ("_towers", lambda p: p.update(tier=["scaffold"]),
+                          r"^tier: tier must be a string, got list\Z"),
+            "tier object": ("_towers", lambda p: p.update(tier={}), r"^tier: tier must be a string, got dict\Z"),
             "long description": ("_towers", lambda p: p.update(description="d" * 1025),
                                  "description must be plain text of 1 to 1024 characters"),
             "description with a line break": ("_towers", lambda p: p.update(description="one\ntwo"),
@@ -12194,7 +13397,7 @@ class TestFormatVersion2(unittest.TestCase):
         self.assertEqual(set(csv_cell["properties"]), enhancement_package.CSV_CELL_KEYS | {"bound"})
         self.assertEqual(csv_cell["properties"]["transform"]["enum"], list(ep.V2_CELL_TRANSFORMS))
         # Apart from the cell's transform names and its bound, a csv file is version 1's, word for word.
-        v1_file = copy.deepcopy(schema_aid(1)["properties"]["data_files"]["items"])
+        v1_file = copy.deepcopy(schema_aid(1)["properties"]["data_files"]["items"]["else"])
         for file_schema in (csv_file, v1_file):
             file_schema.pop("description", None)
             cell_schema = file_schema["properties"]["cells"]["items"]
@@ -12340,9 +13543,37 @@ class TestFormatVersion2(unittest.TestCase):
                     validate_package(copy.deepcopy(doc))
                 self.assertNotEqual(errors(doc), [])
 
-    # -- building is a later change -----------------------------------------------------------
+    def test_a_gate_keeps_the_button_press_options(self) -> None:
+        """runs_on_press, press_flag_offset and follows_gate (#5720) in version 2 words, under the
+        version 1 rules for them."""
+        def gated(transform: str, **fields: Any) -> dict[str, Any]:
+            pkg = self._towers()
+            site = next(s for s in pkg["sites"] if s["id"] == "A1")
+            site.update(transform=transform, **fields)
+            return pkg
 
-    def test_a_build_refuses_a_version_2_package_by_name(self) -> None:
+        keys = ("runs_on_press", "press_flag_offset", "follows_gate")
+        for options in ({"runs_on_press": True}, {"runs_on_press": True, "press_flag_offset": 12},
+                        {"follows_gate": True, "runs_on_press": True}):
+            pkg = (gated("gate_alt", alternates=["syn_unit_move"], **options) if "follows_gate" in options
+                   else gated("gate", **options))
+            validate_package(copy.deepcopy(pkg))
+            published = self._publish(pkg)
+            resolved, _ = enhancement_package.resolve_published_package(
+                published, executable=self.EXECUTABLE, read_words_fn=self._read_words, read_data_fn=self._read_data)
+            site = next(s for s in resolved["sites"] if s["id"] == "A1")
+            self.assertEqual({key: site[key] for key in keys if key in site}, options)
+        for pkg, message in (
+            (gated("gate_hold", runs_on_press=True), r"runs_on_press belongs only to gate, gate_alt"),
+            (gated("gate", follows_gate=True), r"follows_gate belongs only to gate_alt"),
+            (gated("gate", press_flag_offset=4), r"press_flag_offset belongs only to a site with runs_on_press"),
+            (gated("gate", runs_on_press=False), r"leave it out for a plain gate"),
+        ):
+            self._refused(pkg, message)
+
+    # -- the version 1 resolvers never read it -----------------------------------------------
+
+    def test_a_version_1_resolver_refuses_a_version_2_package_by_name(self) -> None:
         private = self._towers()
         published = self._publish(private)
         resolved, symbols = enhancement_package.resolve_published_package(
@@ -12375,26 +13606,29 @@ class TestPackageRefusalStatus(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
 
-    def _refusal(self, output: str) -> Any:
-        """Run the package compile step with a planner that refused at status 2."""
+    def _compile(self, output: str, stream: str = "stdout") -> tuple[Any, Any]:
+        """Run the package compile step with a planner that ended with status 2."""
         from types import SimpleNamespace
 
+        reporter = mock.Mock(log_file=None)
         st = SimpleNamespace(
             aot_stage_dir=None,
             args=SimpleNamespace(no_shared_libraries=True, target="windows"),
             build_environment={},
             command=["planner"],
-            log_command=lambda _command: None,
-            reporter=self.nk_cli._BuildProgressReporter(None),
+            reporter=reporter,
             reuse_source=None,
             reuse_cache_stage=False,
             stage_observer=None,
             user_root=Path(self._tmp.name),
         )
-        completed = subprocess.CompletedProcess(["planner"], 2, stdout=output, stderr="")
+        completed = subprocess.CompletedProcess(["planner"], 2, **{"stdout": "", "stderr": "", stream: output})
         with mock.patch.object(self.nk_cli.subprocess, "run", return_value=completed):
-            with self.assertRaises(self.nk_cli.PackageBuildError) as caught:
-                self.nk_cli._package_compile(st)
+            return self.nk_cli._package_compile(st), reporter
+
+    def _refusal(self, output: str) -> Any:
+        with self.assertRaises(self.nk_cli.PackageBuildError) as caught:
+            self._compile(output)
         return caught.exception
 
     def test_a_refused_path_keeps_the_planners_status(self) -> None:
@@ -12404,6 +13638,26 @@ class TestPackageRefusalStatus(unittest.TestCase):
     def test_a_missing_private_backend_keeps_the_planners_status(self) -> None:
         exc = self._refusal("PUBLIC_SAFE=0 requires the private PGF and PGD backends\n")
         self.assertEqual(getattr(exc, "status", None), 2)
+
+    def test_output_that_quotes_a_refusal_is_an_ordinary_build_failure(self) -> None:
+        """#4571: only a line that starts with the marker is that refusal."""
+        for marker in ("PACKAGE_UNSUPPORTED_PATH: C:/a b",
+                       "PUBLIC_SAFE=0 requires the private PGF and PGD backends"):
+            for stream in ("stdout", "stderr"):
+                with self.subTest(marker=marker, stream=stream):
+                    status, reporter = self._compile(
+                        f'part0.c:12:5: error: unknown name in "{marker}"\n   12 | "{marker}"\n', stream)
+                    self.assertEqual(status, 2)
+                    stage, state, message = reporter.report.call_args.args
+                    self.assertEqual((stage, state), ("compile", "FAIL"))
+                    self.assertRegex(message, r"^PACKAGE_BUILD_FAILED: part0\.c:12:5: error: ")
+
+    def test_a_refusal_after_other_output_keeps_its_own_reason(self) -> None:
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream=stream), self.assertRaisesRegex(
+                    self.nk_cli.PackageBuildError, r"^output-dir 'C:/a b' is not usable$"):
+                self._compile("note: planning\nPACKAGE_UNSUPPORTED_PATH: output-dir 'C:/a b' is not usable\n",
+                              stream)
 
     def test_the_build_wrapper_returns_the_refusal_status(self) -> None:
         from types import SimpleNamespace

@@ -115,6 +115,7 @@ PlayerUiAction player_ui_screen_developer_log(NkUi *ui, const PlayerUiDeveloperL
     offset = s_follow || !known ? end : scroll.offset;
     paged = false;
     while (nk_ui_take_event(ui, NK_UI_EV_PAGE, &page)) {
+        if (!known) continue; /* pressed before the log showed: it opens on its newest lines */
         offset += page == NK_UI_DIR_RIGHT ? lines_height - line_h : line_h - lines_height;
         paged = true;
     }
@@ -181,9 +182,9 @@ PlayerUiAction player_ui_screen_developer_log(NkUi *ui, const PlayerUiDeveloperL
                 if (nk_ui_button(ui, PLAYER_UI_ID_DEVELOPER_LOG_SAVE, NK_UI_STR(DEVLOG_SAVE), 0u)) {
                     result = developer_log_op(PLAYER_UI_DEVELOPER_LOG_SAVE);
                 }
-                if (nk_ui_button(ui, PLAYER_UI_ID_DEVELOPER_LOG_INSPECT,
+                if (nk_ui_toggle(ui, PLAYER_UI_ID_DEVELOPER_LOG_INSPECT,
                                  model->inspecting ? NK_UI_STR(DEVLOG_INSPECTOR_ON)
-                                                   : NK_UI_STR(DEVLOG_INSPECTOR_OFF), 0u)) {
+                                                   : NK_UI_STR(DEVLOG_INSPECTOR_OFF), model->inspecting, 0u)) {
                     result = developer_log_op(PLAYER_UI_DEVELOPER_LOG_INSPECT);
                 }
                 if (nk_ui_button(ui, PLAYER_UI_ID_DEVELOPER_LOG_CLOSE, NK_UI_STR(DEVLOG_CLOSE),
@@ -196,7 +197,7 @@ PlayerUiAction player_ui_screen_developer_log(NkUi *ui, const PlayerUiDeveloperL
                        larger text size. */
                     float buttons = nk_ui_button_width(ui, NK_UI_STR(DEVLOG_COPY), 0u) +
                                     nk_ui_button_width(ui, NK_UI_STR(DEVLOG_SAVE), 0u) +
-                                    nk_ui_button_width(ui, NK_UI_STR(DEVLOG_INSPECTOR_OFF), 0u) +
+                                    nk_ui_toggle_width(ui, NK_UI_STR(DEVLOG_INSPECTOR_OFF)) +
                                     nk_ui_button_width(ui, NK_UI_STR(DEVLOG_CLOSE), NK_UI_BUTTON_PRIMARY) +
                                     4.0f * NK_UI_SPACE_3;
                     float room = inner - (buttons > 500.0f ? buttons : 500.0f);

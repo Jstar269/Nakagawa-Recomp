@@ -530,6 +530,34 @@ static void test_manifest_mutations(void) {
     assert(!nk_title_manifest_parse_buffer(bad_evidence, strlen(bad_evidence), false, &entry, err, sizeof(err)));
     assert(strstr(err, "unsupported evidence class") != NULL);
 
+    /* 21b. The documented default load address is the main executable's own (#5740): a module
+       refuses it, and each message names the field and the values it allows. */
+    for (int on_module = 0; on_module < 2; on_module++) {
+        static const char * const classes[] = {
+            "measured-hw", "measured-ppsspp", "provisional", "documented-psp-default", "trust-me"
+        };
+        for (int i = 0; i < 5; i++) {
+            char json[1024];
+            int n = snprintf(json, sizeof(json),
+                "{\"schema_version\": 1, \"id\": \"evidence-test\", \"display_name\": \"T\", \"kind\": \"synthetic\", "
+                "\"executable\": {\"base\": 142622720, \"entry\": 0, \"bss_metadata_source\": \"none\", \"extra_executable_spans\": [], "
+                "\"load_address\": 142622720, \"load_address_evidence\": \"%s\"}, "
+                "\"modules\": [{\"name\": \"a.prx\", \"load_address\": 146800640, \"required\": true, \"role\": \"guest-prx\", "
+                "\"load_address_evidence\": \"%s\"}], "
+                "\"filesystem\": {\"data_root\": \"d\", \"memory_stick_root\": \"m\", \"device_prefixes\": [\"host0:\"]}, "
+                "\"hle_profile\": \"std\", \"feature_requirements\": [], \"verification_profile\": \"v\"}",
+                on_module ? "provisional" : classes[i], on_module ? classes[i] : "provisional");
+            assert(n > 0 && (size_t)n < sizeof(json));
+            bool ok = nk_title_manifest_parse_buffer(json, (size_t)n, false, &entry, err, sizeof(err));
+            assert(ok == (i < (on_module ? 3 : 4)));
+            if (!ok) assert(strcmp(err, on_module
+                ? "$.modules[0].load_address_evidence: unsupported evidence class; "
+                  "allowed: measured-hw, measured-ppsspp, provisional"
+                : "$.executable.load_address_evidence: unsupported evidence class; "
+                  "allowed: measured-hw, measured-ppsspp, provisional, documented-psp-default") == 0);
+        }
+    }
+
     /* 22. Leading zero in JSON number -> REJECT (RFC 8259) */
     const char *leading_zero = "{\"schema_version\": 01, \"id\": \"test\", \"display_name\": \"T\", \"kind\": \"synthetic\", \"executable\": {\"base\": 0, \"entry\": 0, \"bss_metadata_source\": \"none\", \"extra_executable_spans\": []}, \"modules\": [], \"filesystem\": {\"data_root\": \"d\", \"memory_stick_root\": \"m\", \"device_prefixes\": [\"host0:\"]}, \"hle_profile\": \"std\", \"feature_requirements\": [], \"verification_profile\": \"v\"}";
     assert(!nk_title_manifest_parse_buffer(leading_zero, strlen(leading_zero), false, &entry, err, sizeof(err)));
@@ -843,6 +871,127 @@ static void test_manifest_text_fields_match_python(void) {
     printf("[MANIFEST_TEST] display_name and notes character rules PASSED!\n");
 }
 
+/* A JSON string holding \u0000 is cut at the NUL by nk_json_parse; the manifest parser must
+   refuse it in every text field, just as tools/title_manifest.py does, while accepting a literal
+   escaped backslash followed by u0000 (#6248). */
+static void test_manifest_refuses_hidden_nul_strings(void) {
+    printf("[MANIFEST_TEST] Testing hidden NUL refusal in manifest text fields...\n");
+    static char json[4096];
+    char err[512];
+    NkTitleEntry entry;
+    static const char kSha[] =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    nk_title_catalog_clear_overlay();
+
+    /* Literal "\\u0000" text is not a NUL byte and stays accepted. */
+    text_manifest(json, sizeof(json), "Dot\\\\u0000ok", "Note\\\\u0000ok");
+    assert(nk_title_manifest_parse_buffer(json, strlen(json), false, &entry, err, sizeof(err)));
+    assert(strcmp(entry.display_name, "Dot\\u0000ok") == 0);
+
+    /* display_name: middle, trailing and leading \u0000. */
+    static const char * const nul_names[] = {"Dot\\u0000hidden", "Dot\\u0000", "\\u0000Dot"};
+    for (size_t i = 0; i < sizeof(nul_names) / sizeof(nul_names[0]); i++) {
+        text_manifest(json, sizeof(json), nul_names[i], NULL);
+        assert(!nk_title_manifest_parse_buffer(json, strlen(json), false, &entry, err, sizeof(err)));
+        assert(strstr(err, "$.display_name") != NULL);
+        assert(strstr(err, "must not contain control characters") != NULL);
+    }
+
+    /* notes. */
+    text_manifest(json, sizeof(json), "Notes", "Dot\\u0000hidden");
+    assert(!nk_title_manifest_parse_buffer(json, strlen(json), false, &entry, err, sizeof(err)));
+    assert(strstr(err, "$.notes") != NULL);
+    assert(strstr(err, "must not contain control characters") != NULL);
+
+    /* id. */
+    int n = snprintf(json, sizeof(json),
+        "{\"schema_version\": 1, \"id\": \"dot\\u0000hidden\", \"display_name\": \"Dot\", "
+        "\"kind\": \"synthetic\", "
+        "\"executable\": {\"base\": 0, \"entry\": 0, \"bss_metadata_source\": \"none\", \"extra_executable_spans\": []}, "
+        "\"modules\": [], \"filesystem\": {\"data_root\": \"d\", \"memory_stick_root\": \"m\", \"device_prefixes\": [\"host0:\"]}, "
+        "\"hle_profile\": \"std\", \"feature_requirements\": [], \"verification_profile\": \"v\"}");
+    assert(n > 0 && (size_t)n < sizeof(json));
+    assert(!nk_title_manifest_parse_buffer(json, strlen(json), false, &entry, err, sizeof(err)));
+    assert(strstr(err, "$.id") != NULL);
+
+    /* Retail disc.builds[].label (control: clean label with literal "\\u0000" in reason passes). */
+    n = snprintf(json, sizeof(json),
+        "{\"schema_version\": 1, \"id\": \"nul-build-test\", \"display_name\": \"Build\", "
+        "\"kind\": \"retail\", \"disc\": {\"id\": \"UCUS99941\", \"region\": \"NA\", "
+        "\"revision_policy\": \"exact-disc-id\", \"builds\": [{\"executable_sha256\": \"%s\", "
+        "\"status\": \"supported\", \"label\": \"Build 1\", \"reason\": \"Dot\\\\u0000ok\"}]}, "
+        "\"executable\": {\"base\": 0, \"entry\": 0, \"bss_metadata_source\": \"none\", \"extra_executable_spans\": []}, "
+        "\"modules\": [], \"filesystem\": {\"data_root\": \"d\", \"memory_stick_root\": \"m\", \"device_prefixes\": [\"host0:\"]}, "
+        "\"hle_profile\": \"std\", \"feature_requirements\": [], \"verification_profile\": \"v\"}",
+        kSha);
+    assert(n > 0 && (size_t)n < sizeof(json));
+    assert(nk_title_manifest_parse_buffer(json, strlen(json), false, &entry, err, sizeof(err)));
+
+    nk_title_catalog_clear_overlay();
+    n = snprintf(json, sizeof(json),
+        "{\"schema_version\": 1, \"id\": \"nul-build-test\", \"display_name\": \"Build\", "
+        "\"kind\": \"retail\", \"disc\": {\"id\": \"UCUS99941\", \"region\": \"NA\", "
+        "\"revision_policy\": \"exact-disc-id\", \"builds\": [{\"executable_sha256\": \"%s\", "
+        "\"status\": \"supported\", \"label\": \"Build\\u0000hidden\"}]}, "
+        "\"executable\": {\"base\": 0, \"entry\": 0, \"bss_metadata_source\": \"none\", \"extra_executable_spans\": []}, "
+        "\"modules\": [], \"filesystem\": {\"data_root\": \"d\", \"memory_stick_root\": \"m\", \"device_prefixes\": [\"host0:\"]}, "
+        "\"hle_profile\": \"std\", \"feature_requirements\": [], \"verification_profile\": \"v\"}",
+        kSha);
+    assert(n > 0 && (size_t)n < sizeof(json));
+    assert(!nk_title_manifest_parse_buffer(json, strlen(json), false, &entry, err, sizeof(err)));
+    assert(strstr(err, "$.disc.builds[0].label") != NULL);
+
+    /* disc.builds[].reason. */
+    n = snprintf(json, sizeof(json),
+        "{\"schema_version\": 1, \"id\": \"nul-build-test\", \"display_name\": \"Build\", "
+        "\"kind\": \"retail\", \"disc\": {\"id\": \"UCUS99941\", \"region\": \"NA\", "
+        "\"revision_policy\": \"exact-disc-id\", \"builds\": [{\"executable_sha256\": \"%s\", "
+        "\"status\": \"supported\", \"label\": \"Build 1\", \"reason\": \"Bad\\u0000hidden\"}]}, "
+        "\"executable\": {\"base\": 0, \"entry\": 0, \"bss_metadata_source\": \"none\", \"extra_executable_spans\": []}, "
+        "\"modules\": [], \"filesystem\": {\"data_root\": \"d\", \"memory_stick_root\": \"m\", \"device_prefixes\": [\"host0:\"]}, "
+        "\"hle_profile\": \"std\", \"feature_requirements\": [], \"verification_profile\": \"v\"}",
+        kSha);
+    assert(n > 0 && (size_t)n < sizeof(json));
+    assert(!nk_title_manifest_parse_buffer(json, strlen(json), false, &entry, err, sizeof(err)));
+    assert(strstr(err, "$.disc.builds[0].reason") != NULL);
+
+    /* A few other validated string fields: hle_profile, modules[0].name, filesystem.data_root. */
+    n = snprintf(json, sizeof(json),
+        "{\"schema_version\": 1, \"id\": \"nul-field-test\", \"display_name\": \"Dot\", "
+        "\"kind\": \"synthetic\", "
+        "\"executable\": {\"base\": 0, \"entry\": 0, \"bss_metadata_source\": \"none\", \"extra_executable_spans\": []}, "
+        "\"modules\": [], \"filesystem\": {\"data_root\": \"d\", \"memory_stick_root\": \"m\", \"device_prefixes\": [\"host0:\"]}, "
+        "\"hle_profile\": \"std\\u0000hidden\", \"feature_requirements\": [], \"verification_profile\": \"v\"}");
+    assert(n > 0 && (size_t)n < sizeof(json));
+    assert(!nk_title_manifest_parse_buffer(json, strlen(json), false, &entry, err, sizeof(err)));
+    assert(strstr(err, "$.hle_profile") != NULL);
+
+    n = snprintf(json, sizeof(json),
+        "{\"schema_version\": 1, \"id\": \"nul-field-test\", \"display_name\": \"Dot\", "
+        "\"kind\": \"synthetic\", "
+        "\"executable\": {\"base\": 0, \"entry\": 0, \"bss_metadata_source\": \"none\", \"extra_executable_spans\": []}, "
+        "\"modules\": [{\"name\": \"mod.prx\\u0000hidden\", \"required\": true, \"role\": \"hle-capability\", \"load_address\": 146800640}], "
+        "\"filesystem\": {\"data_root\": \"d\", \"memory_stick_root\": \"m\", \"device_prefixes\": [\"host0:\"]}, "
+        "\"hle_profile\": \"std\", \"feature_requirements\": [], \"verification_profile\": \"v\"}");
+    assert(n > 0 && (size_t)n < sizeof(json));
+    assert(!nk_title_manifest_parse_buffer(json, strlen(json), false, &entry, err, sizeof(err)));
+    assert(strstr(err, "$.modules[0].name") != NULL);
+
+    n = snprintf(json, sizeof(json),
+        "{\"schema_version\": 1, \"id\": \"nul-field-test\", \"display_name\": \"Dot\", "
+        "\"kind\": \"synthetic\", "
+        "\"executable\": {\"base\": 0, \"entry\": 0, \"bss_metadata_source\": \"none\", \"extra_executable_spans\": []}, "
+        "\"modules\": [], \"filesystem\": {\"data_root\": \"d\\u0000hidden\", \"memory_stick_root\": \"m\", \"device_prefixes\": [\"host0:\"]}, "
+        "\"hle_profile\": \"std\", \"feature_requirements\": [], \"verification_profile\": \"v\"}");
+    assert(n > 0 && (size_t)n < sizeof(json));
+    assert(!nk_title_manifest_parse_buffer(json, strlen(json), false, &entry, err, sizeof(err)));
+    assert(strstr(err, "$.filesystem.data_root") != NULL);
+
+    nk_title_catalog_clear_overlay();
+    printf("[MANIFEST_TEST] hidden NUL refusal in manifest text fields PASSED!\n");
+}
+
 /* An overlay may declare as many modules as tools/title_manifest.py MAX_TITLE_MODULES; the
    catalog snapshot that every find_by_* lookup returns must hold them all (audit 2026-11-17). */
 static void test_overlay_with_many_modules_is_found(void) {
@@ -990,6 +1139,47 @@ static void test_overlay_capacity_refuses_new_identity(void) {
     nk_title_catalog_clear_overlay();
     assert(nk_platform_remove_tree(root, NULL));
     printf("[MANIFEST_TEST] Full overlay pool refusal PASSED!\n");
+}
+
+/* A refused file takes none of the eight places: the eight good ones after it all load (#5740). */
+static void test_refused_overlay_takes_no_place(void) {
+    printf("[MANIFEST_TEST] Testing that a refused manifest takes no overlay place...\n");
+    char root[1024], name[64], id[64], disc[32], line[256];
+    static char json[4096];
+    static char report[8192];
+
+    nk_title_catalog_clear_overlay();
+    overlay_probe_dir(root, sizeof(root), "manifest_overlay_refused_probe");
+    overlay_probe_manifest(json, sizeof(json), "overlay-refused", "UCUS99860");
+    char *modules = strstr(json, "\"modules\": []");
+    assert(modules);
+    char tail[1024];
+    snprintf(tail, sizeof(tail), "%s", modules + strlen("\"modules\": []"));
+    snprintf(modules, sizeof(json) - (size_t)(modules - json),
+             "\"modules\": [{\"name\": \"a.prx\", \"load_address\": 146800640, \"required\": true, "
+             "\"role\": \"guest-prx\", \"load_address_evidence\": \"documented-psp-default\"}]%s", tail);
+    assert(overlay_probe_write(root, "a-refused.json", json));
+    for (int i = 0; i < NK_TITLE_MAX_OVERLAYS; i++) {
+        snprintf(name, sizeof(name), "m%d.json", i);
+        snprintf(id, sizeof(id), "overlay-after-refused-%d", i);
+        snprintf(disc, sizeof(disc), "UCUS9986%d", i + 1);
+        overlay_probe_manifest(json, sizeof(json), id, disc);
+        assert(overlay_probe_write(root, name, json));
+    }
+
+    assert(nk_title_manifest_load_overlay_dir(root, report, sizeof(report)) == NK_TITLE_MAX_OVERLAYS);
+    snprintf(line, sizeof(line), "a-refused.json (disc UCUS99860): $.modules[0].load_address_evidence: ");
+    assert(strncmp(report, line, strlen(line)) == 0);
+    assert(strchr(report, '\n') == report + strlen(report) - 1); /* the one refusal, nothing skipped */
+    assert(!overlay_probe_loaded("overlay-refused"));
+    for (int i = 0; i < NK_TITLE_MAX_OVERLAYS; i++) {
+        snprintf(id, sizeof(id), "overlay-after-refused-%d", i);
+        assert(overlay_probe_loaded(id));
+    }
+
+    nk_title_catalog_clear_overlay();
+    assert(nk_platform_remove_tree(root, NULL));
+    printf("[MANIFEST_TEST] Refused manifest takes no place PASSED!\n");
 }
 
 /* Which manifests a folder loads depends on their names alone: every *.json name
@@ -1197,6 +1387,18 @@ int main(int argc, char *argv[]) {
              ? declaration.symbol_map_sha256 : declaration.fingerprint);
         return 0;
     }
+    if (argc == 3 && strcmp(argv[1], "--source-identity") == 0) {
+        /* What a build from the source tree argv[2] records (#5696): the analyzer, codegen and
+           planner digests, one a line. */
+        NkPackageBuildIdentity identity;
+        if (!nk_title_manifest_source_build_identity(argv[2], &identity)) {
+            puts("NO_IDENTITY");
+            return 1;
+        }
+        printf("%s\n%s\n%s\n", identity.analyzer_sha256, identity.codegen_sha256,
+               identity.planner_sha256);
+        return 0;
+    }
     if (argc >= 2 && strcmp(argv[1], "--launch-loose-roots") == 0) {
         return launch_loose_roots_transport(argc, argv);
     }
@@ -1229,6 +1431,21 @@ int main(int argc, char *argv[]) {
         }
         nk_title_manifest_describe_build(&id, text, sizeof(text));
         printf("%s|%s|%s|%s\n", names[id.status], id.label, id.sha256, text);
+        return 0;
+    }
+    if (argc >= 3 && strcmp(argv[1], "--load-dir") == 0) {
+        /* --load-dir <folder> <disc id>...: load the folder as the player does at startup, then
+           print the count and "<disc id>=<title id>" for each disc (no id: not known). */
+        static char report[16384];
+        printf("LOADED=%d\n", nk_title_manifest_load_overlay_dir(argv[2], report, sizeof(report)));
+        for (int i = 3; i < argc; i++) {
+            NkTitleEntrySnapshot snapshot;
+            memset(&snapshot, 0, sizeof(snapshot));
+            bool found = nk_title_catalog_find_by_disc_id(argv[i], &snapshot);
+            printf("%s=%s\n", argv[i], found ? snapshot.entry.id : "");
+            if (found) nk_title_catalog_snapshot_release(&snapshot);
+        }
+        fputs(report, stderr);
         return 0;
     }
     if (argc >= 3 && strcmp(argv[1], "--check") == 0) {
@@ -1294,8 +1511,10 @@ int main(int argc, char *argv[]) {
     test_overlay_clear_releases_storage();
     test_overlay_capacity_refuses_new_title();
     test_manifest_text_fields_match_python();
+    test_manifest_refuses_hidden_nul_strings();
     test_overlay_with_many_modules_is_found();
     test_overlay_capacity_refuses_new_identity();
+    test_refused_overlay_takes_no_place();
     test_overlay_dir_loads_by_name_order();
     test_overlay_dir_long_name_is_loaded();
     test_disc_image_reserved_devices();

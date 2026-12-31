@@ -33,6 +33,7 @@
 #include "nk_platform.h"
 #include "generated/nk_title_catalog.h"
 #include "native_test_isolation.h"
+#include "pgf_golden_vectors.h"
 #include "nk_shared_helpers.h"
 #include "nk_title_manifest.h"
 #include <time.h>
@@ -224,6 +225,34 @@ static void test_nk_library_save_load_escaping_and_samples(void) {
     assert(lg1->extracted_layout_count == g1.extracted_layout_count);
 
     assert(nk_library_find_by_disc_id(&loaded, "TEST00002") == NULL);
+}
+
+/* A Linux folder's name can be any bytes. A game in one is refused, since library.json could not
+   name its file; and whatever a record holds, the saved file loads again with every game.
+   MUTANT: the bytes are written as they are: the next load refuses the file, every game with it. */
+static void test_nk_library_only_holds_utf8(void) {
+    printf("[NATIVE_TEST] Testing that library.json holds UTF-8 only...\n");
+    char path[NATIVE_TEST_PATH_MAX];
+    snprintf(path, sizeof(path), "%s%clibrary_utf8.json", native_test_get_root(),
+             nk_platform_path_separator());
+    static NkLibrary lib;
+    nk_library_init(&lib);
+    NkGameEntry good, bad;
+    seed_game_entry(&good, "TEST00004", "Pok\xC3\xA9");
+    seed_game_entry(&bad, "TEST00005", "Latin 1 folder");
+    snprintf(bad.iso_path, sizeof(bad.iso_path), "/games/Pok\xE9/disc.iso");
+    assert(nk_library_add_fresh(&lib, &good) == NK_OK);
+    assert(nk_library_add_fresh(&lib, &bad) == NK_ERROR_IO);
+    assert(nk_library_add_or_update(&lib, &bad) == NK_ERROR_IO);
+    assert(nk_library_count(&lib) == 1);
+
+    lib.entries[lib.count++] = bad;
+    assert(nk_library_save(&lib, path) == NK_OK);
+    static NkLibrary loaded;
+    nk_library_init(&loaded);
+    assert(nk_library_load(&loaded, path) == NK_OK && nk_library_count(&loaded) == 2);
+    assert(strcmp(nk_library_find_by_disc_id(&loaded, "TEST00004")->title_name, good.title_name) == 0);
+    assert(strcmp(nk_library_find_by_disc_id(&loaded, "TEST00005")->iso_path, "/games/Pok?/disc.iso") == 0);
 }
 
 /* F-c01f8c97: last_played is escaped like every other string field. The loader
@@ -682,6 +711,154 @@ static void test_nk_library_unreadable_primary_kept(void) {
     remove(bak);
 }
 
+/* Review of the launcher bundle, finding 12: a library file the system would not
+ * show was read as "no library yet". The loader asked only whether a file is
+ * there, and "no" also answered refused access, a link that leads nowhere and a
+ * name that is no file. The empty library it handed back let a game's own
+ * controls be given up, and let a commit write one game over the whole library.
+ * Missing and refused are two things: only a name the system says is missing is
+ * an empty library, and only a file that was read whole counts as read. */
+static void library_two_games(const char *path, char *text, size_t text_size) {
+    static NkLibrary lib;
+    NkGameEntry entry;
+    nk_library_init(&lib);
+    seed_game_entry(&entry, "KEEP00001", "First");
+    assert(nk_library_add_or_update(&lib, &entry) == NK_OK);
+    seed_game_entry(&entry, "KEEP00002", "Second");
+    assert(nk_library_add_or_update(&lib, &entry) == NK_OK);
+    assert(nk_library_save(&lib, path) == NK_OK);
+    assert(library_read_text(path, text, text_size) > 0);
+}
+
+/* The library at path can't be told to be there or not: it loads as an error, never as an
+ * empty library, and a commit writes nothing. */
+static void library_assert_unknown(const char *path, const char *what) {
+    static NkLibrary lib;
+    static NkLibrary mine;
+    NkGameEntry entry;
+    bool was_read = true;
+    nk_library_init(&lib);
+    NkResult loaded = nk_library_load_read(&lib, path, &was_read);
+    printf("[NATIVE_TEST]   %s: load %d, read %d, games %d\n", what, (int)loaded, (int)was_read,
+           nk_library_count(&lib));
+    assert(loaded == NK_ERROR_IO);
+    assert(!was_read && nk_library_count(&lib) == 0);
+    assert(nk_library_load(&lib, path) == NK_ERROR_IO);
+    nk_library_init(&mine);
+    seed_game_entry(&entry, "KEEP00003", "Committed while unknown");
+    assert(nk_library_commit_entry(&mine, &entry, path) == NK_ERROR_IO);
+}
+
+#if !defined(_WIN32) && !defined(_WIN64)
+/* One change of a path's mode. Two of them on one path in one function read as a race to CodeQL. */
+static inline void test_path_mode(const char *path, mode_t mode) {
+    assert(chmod(path, mode) == 0);
+}
+#endif
+
+static void test_nk_library_refused_is_not_missing(void) {
+    printf("[NATIVE_TEST] Testing a library the system would not show is not an empty one...\n");
+    static NkLibrary lib;
+    char folder[NATIVE_TEST_PATH_MAX];
+    char path[NATIVE_TEST_PATH_MAX + 32];
+    char bak[NATIVE_TEST_PATH_MAX + 40];
+    char before[8192];
+    char after[8192];
+    bool was_read = true;
+    library_test_path(folder, sizeof(folder), "refused_lib");
+    assert(nk_platform_mkdir_p(folder));
+    snprintf(path, sizeof(path), "%s%clibrary.json", folder, nk_platform_path_separator());
+    snprintf(bak, sizeof(bak), "%s.bak", path);
+    remove(path);
+    remove(bak);
+
+    /* Nothing there: the empty library of a new folder, and nothing was read. */
+    assert(nk_library_load_read(&lib, path, &was_read) == NK_OK);
+    assert(!was_read && nk_library_count(&lib) == 0);
+    /* Read whole: from the file, and from its .bak when the file is damaged or gone. */
+    library_two_games(path, before, sizeof(before));
+    assert(nk_library_load_read(&lib, path, &was_read) == NK_OK);
+    assert(was_read && nk_library_count(&lib) == 2);
+    library_two_games(path, before, sizeof(before));   /* the second save leaves a .bak */
+    assert(nk_platform_file_exists(bak));
+    library_write_text(path, "{");
+    was_read = false;
+    assert(nk_library_load_read(&lib, path, &was_read) == NK_OK);
+    assert(was_read && nk_library_count(&lib) == 2);
+    assert(remove(path) == 0);
+    was_read = false;
+    assert(nk_library_load_read(&lib, path, &was_read) == NK_OK);
+    assert(was_read && nk_library_count(&lib) == 2);
+    /* Damaged, with no .bak: an error, and nothing was read. */
+    assert(remove(bak) == 0);
+    library_write_text(path, "{");
+    was_read = true;
+    assert(nk_library_load_read(&lib, path, &was_read) == NK_ERROR_GENERIC && !was_read);
+    assert(remove(path) == 0);
+
+    /* Something that is no file has the library's name, or its .bak's. */
+    assert(nk_platform_mkdir_p(path));
+    library_assert_unknown(path, "a folder has the library's name");
+    assert(nk_platform_dir_exists(path));
+    assert(nk_platform_remove_empty_dir(path));
+    assert(nk_platform_mkdir_p(bak));
+    library_assert_unknown(path, "a folder has the name of its .bak");
+    assert(nk_platform_dir_exists(bak) && nk_platform_path_missing(path));
+    assert(nk_platform_remove_empty_dir(bak));
+
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* The library is a link to a file on a drive that is not plugged in. The link stays. */
+    char elsewhere[NATIVE_TEST_PATH_MAX + 32];
+    char target[NATIVE_TEST_PATH_MAX + 32];
+    snprintf(elsewhere, sizeof(elsewhere), "%s/not-plugged-in/library.json", folder);
+    assert(symlink(elsewhere, path) == 0);
+    library_assert_unknown(path, "a link that leads nowhere");
+    ssize_t length = readlink(path, target, sizeof(target) - 1u);
+    assert(length > 0);
+    target[length] = '\0';
+    assert(strcmp(target, elsewhere) == 0);
+    assert(unlink(path) == 0);
+    /* So does its .bak, with no library beside it. */
+    assert(symlink(elsewhere, bak) == 0);
+    library_assert_unknown(path, "a .bak that leads nowhere");
+    assert(nk_platform_path_missing(path));
+    assert(unlink(bak) == 0);
+    /* Its folder is a link that leads in a circle. */
+    char circle[NATIVE_TEST_PATH_MAX + 32];
+    char inside[NATIVE_TEST_PATH_MAX + 64];
+    snprintf(circle, sizeof(circle), "%s/circle", folder);
+    snprintf(inside, sizeof(inside), "%s/library.json", circle);
+    assert(symlink(circle, circle) == 0);
+    library_assert_unknown(inside, "a folder that leads in a circle");
+    assert(unlink(circle) == 0);
+
+    /* The reviewer's case: the folder refuses to be searched, with the library in it. */
+    library_two_games(path, before, sizeof(before));
+    if (geteuid() == 0) {
+        printf("[NATIVE_TEST] SKIP: this host enters any folder (root); the refused-folder case is not run\n");
+    } else {
+        test_path_mode(folder, 0);
+        nk_library_init(&lib);
+        NkResult loaded = nk_library_load_read(&lib, path, &was_read);
+        static NkLibrary mine;
+        NkGameEntry entry;
+        nk_library_init(&mine);
+        seed_game_entry(&entry, "KEEP00003", "Committed while refused");
+        NkResult committed = nk_library_commit_entry(&mine, &entry, path);
+        test_path_mode(folder, 0700);
+        printf("[NATIVE_TEST]   a folder that refuses a search: load %d, read %d\n",
+               (int)loaded, (int)was_read);
+        assert(loaded == NK_ERROR_IO && !was_read && nk_library_count(&lib) == 0);
+        assert(committed == NK_ERROR_IO);
+        assert(library_read_text(path, after, sizeof(after)) > 0 && strcmp(after, before) == 0);
+    }
+    assert(nk_library_load(&lib, path) == NK_OK && nk_library_count(&lib) == 2);
+#endif
+    (void)after;
+    remove(path);
+    remove(bak);
+}
+
 /* The default library path (the data folder plus library.json) that does not
  * fit is refused by name, not cut to a file of another name. */
 static void test_nk_library_default_path_too_long(void) {
@@ -835,6 +1012,178 @@ static void test_nk_font_classify_verdict(void) {
     assert(nk_font_classify_verdict(&verdict, small_buf, sizeof(small_buf)) == -1);
     assert(strcmp(small_buf, "cove") == 0);
 }
+
+/* ---- The list of imported fonts (#5949) ---- */
+typedef struct {
+    char root[NATIVE_TEST_PATH_MAX];
+    char folder[NATIVE_TEST_PATH_MAX + 16];
+    char cache[NATIVE_TEST_PATH_MAX + 32];
+    char manifest[NATIVE_TEST_PATH_MAX + 64];
+} FontListTest;
+
+static void font_list_write(const char *folder, const char *name, const void *bytes, size_t length) {
+    char path[NATIVE_TEST_PATH_MAX + 64];
+    snprintf(path, sizeof(path), "%s/%s", folder, name);
+    FILE *f = fopen(path, "wb");
+    assert(f != NULL);
+    assert(fwrite(bytes, 1, length, f) == length);
+    assert(fclose(f) == 0);
+}
+
+static bool font_list_import(const FontListTest *test, const char *name, char *error, size_t error_len) {
+    static NkFontImportResult result;
+    error[0] = '\0';
+    return nk_font_import_named_file(test->root, test->folder, name, &result, error, error_len) &&
+           result.imported_count == 1;
+}
+
+/* A Japanese and a Latin font are imported, and a Korean one is ready to be added. */
+static void font_list_begin(FontListTest *test, const char *name) {
+    char error[NK_FONT_DETAIL_MAX];
+    library_test_path(test->root, sizeof(test->root), name);
+    snprintf(test->folder, sizeof(test->folder), "%s/source", test->root);
+    assert(nk_platform_mkdir_p(test->folder));
+    font_list_write(test->folder, "jpn0.pgf", kGoldenJapanesePgf, sizeof(kGoldenJapanesePgf));
+    font_list_write(test->folder, "latin.pgf", kGoldenLatinPgf, sizeof(kGoldenLatinPgf));
+    font_list_write(test->folder, "kr0.pgf", kGoldenKoreanPgf, sizeof(kGoldenKoreanPgf));
+    assert(font_list_import(test, "jpn0.pgf", error, sizeof(error)));
+    assert(font_list_import(test, "latin.pgf", error, sizeof(error)));
+    assert(nk_font_get_cache_dir(test->root, test->cache, sizeof(test->cache)));
+    snprintf(test->manifest, sizeof(test->manifest), "%s/%s", test->cache, NK_FONT_MANIFEST_NAME);
+}
+
+/* Which of the three slots the user's own fonts serve; the list itself must be valid. */
+static void font_list_expect(const FontListTest *test, bool korean) {
+    char message[NK_FONT_TEXT_MAX];
+    static NkFontSlotState states[NK_FONT_SLOT_COUNT];
+    assert(nk_font_check_cache(test->root, message, sizeof(message)) == NK_FONT_STATUS_OK);
+    nk_font_slot_states(test->root, NULL, states);
+    assert(states[NK_FONT_SLOT_JAPANESE].source == NK_FONT_SOURCE_USER);
+    assert(states[NK_FONT_SLOT_LATIN].source == NK_FONT_SOURCE_USER);
+    assert((states[NK_FONT_SLOT_KOREAN].source == NK_FONT_SOURCE_USER) == korean);
+}
+
+/* While the list is there and cannot be read, adding a font and removing one font both stop
+ * and change nothing. Afterwards both old fonts load, and the third is added beside them. */
+static void font_list_check_blocked(const FontListTest *test, bool (*block)(const char *, bool)) {
+    const bool remove_latin[NK_FONT_SLOT_COUNT] = { false, true, false };
+    char error[NK_FONT_DETAIL_MAX];
+    char removal[NK_FONT_DETAIL_MAX] = "";
+    assert(block(test->manifest, true));
+    bool imported = font_list_import(test, "kr0.pgf", error, sizeof(error));
+    int removed = nk_font_remove_imports(test->root, remove_latin, removal, sizeof(removal));
+    assert(block(test->manifest, false));
+    assert(!imported);
+    assert(strstr(error, "couldn't be read") != NULL);
+    assert(removed == -1);
+    assert(strstr(removal, "couldn't be read") != NULL);
+    font_list_expect(test, false);
+    assert(font_list_import(test, "kr0.pgf", error, sizeof(error)));
+    font_list_expect(test, true);
+}
+
+#if !defined(_WIN32) && !defined(_WIN64)
+/* The list's name leads to itself, so it is there and no open of it works, for root too. */
+static bool font_list_block_by_loop(const char *path, bool block) {
+    char aside[NATIVE_TEST_PATH_MAX + 80];
+    snprintf(aside, sizeof(aside), "%s.aside", path);
+    if (block) return rename(path, aside) == 0 && symlink(path, path) == 0;
+    return rename(aside, path) == 0;
+}
+#endif
+
+#if defined(__linux__)
+/* A kernel file that says it is one page long and gives only a few bytes: a read that stops early. */
+#define FONT_LIST_SHORT_FILE "/sys/kernel/uevent_seqnum"
+static bool font_list_short_file_present(void) {
+    char bytes[64];
+    struct stat st;
+    FILE *f = fopen(FONT_LIST_SHORT_FILE, "rb");
+    if (!f) return false;
+    size_t length = fread(bytes, 1, sizeof(bytes), f);
+    bool present = fstat(fileno(f), &st) == 0 && length > 0 && (off_t)length < st.st_size;
+    fclose(f);
+    return present;
+}
+
+static bool font_list_block_by_short_read(const char *path, bool block) {
+    char aside[NATIVE_TEST_PATH_MAX + 80];
+    snprintf(aside, sizeof(aside), "%s.aside", path);
+    if (block) return rename(path, aside) == 0 && symlink(FONT_LIST_SHORT_FILE, path) == 0;
+    return rename(aside, path) == 0;
+}
+#endif
+
+static void test_nk_font_import_keeps_an_unreadable_list(void) {
+    printf("[NATIVE_TEST] Testing a font import while the font list cannot be read...\n");
+    static FontListTest test;
+    font_list_begin(&test, "font-list-blocked");
+    if (library_block_reading(test.manifest, true)) {
+        assert(library_block_reading(test.manifest, false));
+        font_list_check_blocked(&test, library_block_reading);
+    } else {
+        printf("[NATIVE_TEST] SKIP: this host reads any file (root); the held font list is not run\n");
+    }
+#if !defined(_WIN32) && !defined(_WIN64)
+    font_list_begin(&test, "font-list-loop");
+    font_list_check_blocked(&test, font_list_block_by_loop);
+#endif
+#if defined(__linux__)
+    if (font_list_short_file_present()) {
+        font_list_begin(&test, "font-list-short");
+        font_list_check_blocked(&test, font_list_block_by_short_read);
+    } else {
+        printf("[NATIVE_TEST] SKIP: no " FONT_LIST_SHORT_FILE " here; the short read of the font list is not run\n");
+    }
+#endif
+}
+
+/* A damaged list is not replaced by an import either. The refusal names the way out, and that
+ * way works: removing the imported fonts clears the list. */
+static void test_nk_font_import_refuses_a_damaged_list(void) {
+    printf("[NATIVE_TEST] Testing a font import over a damaged font list...\n");
+    static const char *const damaged[] = { "", "{ \"schema_version\": 2, \"files\": {" };
+    const bool remove_all[NK_FONT_SLOT_COUNT] = { true, true, true };
+    static FontListTest test;
+    char error[NK_FONT_DETAIL_MAX];
+    char text[256];
+    font_list_begin(&test, "font-list-damaged");
+    for (size_t i = 0; i < sizeof(damaged) / sizeof(damaged[0]); i++) {
+        library_write_text(test.manifest, damaged[i]);
+        assert(!font_list_import(&test, "kr0.pgf", error, sizeof(error)));
+        assert(strstr(error, "is damaged") != NULL);
+        assert(strstr(error, "Remove imported fonts") != NULL);
+        FILE *f = fopen(test.manifest, "rb");
+        assert(f != NULL);
+        size_t length = fread(text, 1, sizeof(text), f);
+        assert(fclose(f) == 0);
+        assert(length == strlen(damaged[i]) && memcmp(text, damaged[i], length) == 0);
+        assert(nk_font_remove_imports(test.root, remove_all, error, sizeof(error)) == 2);
+        assert(!nk_platform_file_exists(test.manifest));
+        assert(font_list_import(&test, "jpn0.pgf", error, sizeof(error)));
+        assert(font_list_import(&test, "latin.pgf", error, sizeof(error)));
+        font_list_expect(&test, false);
+    }
+}
+
+#if !defined(_WIN32) && !defined(_WIN64)
+/* A font whose bytes cannot be put on the disk is not listed. The staged name leads to
+ * /dev/null, which takes every write and refuses the sync. */
+static void test_nk_font_import_refuses_an_unsynced_font(void) {
+    printf("[NATIVE_TEST] Testing a font that cannot be synced is not listed...\n");
+    static FontListTest test;
+    char error[NK_FONT_DETAIL_MAX];
+    char staged[NATIVE_TEST_PATH_MAX + 64];
+    struct stat st;
+    font_list_begin(&test, "font-list-unsynced");
+    snprintf(staged, sizeof(staged), "%s/%s.tmp", test.cache, NK_FONT_SLOT_KOREAN_FILE);
+    assert(symlink("/dev/null", staged) == 0);
+    assert(!font_list_import(&test, "kr0.pgf", error, sizeof(error)));
+    assert(strstr(error, "could not be written") != NULL);
+    assert(lstat(staged, &st) != 0);
+    font_list_expect(&test, false);
+}
+#endif
 
 /* ---- Source media: the display memo and the full check (audit 2026-11-17, F-6e4d1bc2) ----
  * A synthetic image (no game data): PSP_GAME/SYSDIR/EBOOT.BIN, a little over 2.5 MiB so
@@ -1097,6 +1446,7 @@ int main(void) {
     test_nk_library_add_update_remove_bounds();
     test_nk_library_save_load_escaping_and_samples();
     test_nk_library_last_played_escaped();
+    test_nk_library_only_holds_utf8();
     test_nk_library_full_library_round_trip();
     test_nk_library_null_path_default_routing();
     test_nk_library_corrupt_load_and_backup_recovery();
@@ -1105,11 +1455,17 @@ int main(void) {
     test_nk_library_overlong_field_cut_cleanly();
     test_nk_library_partial_backup_without_primary();
     test_nk_library_unreadable_primary_kept();
+    test_nk_library_refused_is_not_missing();
     test_nk_library_default_path_too_long();
 #if !defined(_WIN32) && !defined(_WIN64)
     test_nk_library_save_refuses_unsynced_file();
 #endif
     test_nk_font_classify_verdict();
+    test_nk_font_import_keeps_an_unreadable_list();
+    test_nk_font_import_refuses_a_damaged_list();
+#if !defined(_WIN32) && !defined(_WIN64)
+    test_nk_font_import_refuses_an_unsynced_font();
+#endif
     test_source_media_display_memo_and_full_check();
 
     /* Catalog SIZE is deliberately not asserted here. It is a literal that every

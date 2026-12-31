@@ -51,6 +51,9 @@ static const core_file_callbacks k_chd_file_callbacks = {
     chd_file_size, chd_file_read, chd_file_close, chd_file_seek
 };
 
+#define NK_CHD_NO_MEMORY                                                                   \
+    "There is not enough memory to read this CHD disc image. Close other apps and try again."
+
 static bool chd_status(NkDiscExpandStatus *status, const char *code, const char *message,
                        const char *detail) {
     if (status) {
@@ -89,18 +92,20 @@ static bool chd_open_failed(NkDiscExpandStatus *status, chd_error err) {
     case CHDERR_REQUIRES_PARENT:
         return chd_status(status, NK_DISC_CHD_UNSUPPORTED,
                           "This CHD disc image only stores its differences from a parent "
-                          "image. Nakagawa reads complete CHD images only.", NULL);
+                          "image. Nakagawa reads complete CHD images only. Add a complete "
+                          "CHD image or the game's .iso instead.", NULL);
     case CHDERR_UNSUPPORTED_VERSION:
         return chd_status(status, NK_DISC_CHD_UNSUPPORTED,
-                          "This CHD disc image is a format version Nakagawa can't read.",
+                          "This CHD disc image is a format version Nakagawa can't read. "
+                          "Add the game's .iso instead.",
                           chd_error_string(err));
     case CHDERR_UNSUPPORTED_FORMAT:
         return chd_status(status, NK_DISC_CHD_UNSUPPORTED,
-                          "This CHD disc image uses a compression Nakagawa can't read.",
+                          "This CHD disc image uses a compression Nakagawa can't read. "
+                          "Add the game's .iso instead.",
                           chd_error_string(err));
     case CHDERR_OUT_OF_MEMORY:
-        return chd_status(status, NK_DISC_INTERNAL,
-                          "There is not enough memory to read this CHD disc image.",
+        return chd_status(status, NK_DISC_INTERNAL, NK_CHD_NO_MEMORY,
                           chd_error_string(err));
     default:
         return chd_status(status, NK_DISC_CHD_INVALID,
@@ -158,7 +163,8 @@ static bool chd_backend_open(const char *path, void **handle, uint64_t *logical_
         chd_close(chd);
         return chd_status(status, NK_DISC_CHD_UNSUPPORTED,
                           "This CHD disc image only stores its differences from a parent "
-                          "image. Nakagawa reads complete CHD images only.", NULL);
+                          "image. Nakagawa reads complete CHD images only. Add a complete "
+                          "CHD image or the game's .iso instead.", NULL);
     }
     err = chd_find_metadata(chd, DVD_METADATA_TAG);
     if (err != CHDERR_NONE && err != CHDERR_METADATA_NOT_FOUND) {
@@ -211,8 +217,7 @@ static bool chd_backend_read_hunk(void *handle, uint32_t index, uint8_t *dst,
     if (err == CHDERR_OUT_OF_MEMORY) {
         /* A codec's working memory (the HUFF codec's bitstream and small tree)
            is allocated per block; the block itself is not damaged. */
-        return chd_status(status, NK_DISC_INTERNAL,
-                          "There is not enough memory to read this CHD disc image.",
+        return chd_status(status, NK_DISC_INTERNAL, NK_CHD_NO_MEMORY,
                           chd_error_string(err));
     }
     if (err != CHDERR_NONE) {

@@ -40,6 +40,7 @@ TOOLS = ROOT / "tools"
 sys.path.insert(0, str(TOOLS))
 
 import analysis_ir  # noqa: E402
+import decompme_export  # noqa: E402
 
 LADDER = ROOT / "tests" / "fixtures" / "platform_ladder"
 sys.path.insert(0, str(LADDER))
@@ -169,6 +170,7 @@ class AnalysisIrTests(unittest.TestCase):
                 del slot[field]
                 legacy = analysis_ir.load_ir(analysis_ir.canonical_json(ir))
                 self.assertIn("  delay slot of 0x00001010", analysis_ir.explain(legacy, slot_address))
+                self.assertIn("annulment unknown", "\n".join(analysis_ir.pseudocode(legacy, BASE)))
 
     def test_codegen_report_ignores_ambient_title_spans(self):
         baseline = self._report(CALL_LOOP_WORDS, "clean-environment")
@@ -187,6 +189,30 @@ class AnalysisIrTests(unittest.TestCase):
         codes = {f["code"] for f in analysis_ir.ownership_parity(ir, report)}
         self.assertIn("function-missing", codes)
 
+    def test_parity_checks_the_resume_owner(self):
+        # The one-way tail in test_entry_frame_balance.DirectJumpAuditTests.
+        words = (0x27BDFFE0, 0xAFBF001C, 0x08000404, NOP, 0x8FBF001C, 0x27BD0020, JR_RA, NOP)
+        report = self._report(words)
+        ir = analysis_ir.build_ir(report)
+        resume = ir["functions"][1]
+        self.assertEqual((resume["kind"], resume["owner"]), ("resume", BASE))
+        self.assertEqual(analysis_ir.ownership_parity(ir, report), [])
+        resume["owner"] = resume["entry"]
+        self.assertIn({"code": "function-owner", "address": resume["entry"]},
+                      analysis_ir.ownership_parity(ir, report))
+
+    def test_parity_checks_each_functions_continuations(self):
+        # The first instruction falls through to a second entry discovered by jal.
+        report = self._report((0x24020005, JR_RA, NOP, jal(BASE + 4), NOP, JR_RA, NOP))
+        ir = analysis_ir.build_ir(report)
+        self.assertEqual(analysis_ir.ownership_parity(ir, report), [])
+        first, second = ir["functions"][:2]
+        second["continuations"].append(first["continuations"].pop())
+        self.assertEqual(analysis_ir.ownership_parity(ir, report), [
+            {"code": "function-continuations", "address": BASE},
+            {"code": "function-continuations", "address": BASE + 4},
+        ])
+
     def test_ownership_parity_indexes_blocks_in_one_pass(self):
         class CountingBlocks(list):
             def __init__(self, rows):
@@ -204,16 +230,16 @@ class AnalysisIrTests(unittest.TestCase):
         report = {
             "schema_version": analysis_ir.CFG_SCHEMA_VERSION,
             "emitted_ownership_map": {"regions": [
-                {"start": 0x1000, "classification": "callable"},
-                {"start": 0x2000, "classification": "resume"},
+                {"start": 0x1000, "classification": "callable", "owners": [0x1000]},
+                {"start": 0x2000, "classification": "resume", "owners": [0x1000]},
             ]},
             "instructions": [], "edges": [], "entries": [],
             "continuation_edges": [], "interior_entries": [],
         }
         ir = {
             "functions": [
-                {"entry": 0x1000, "kind": "callable", "blocks": [0x1000]},
-                {"entry": 0x2000, "kind": "resume", "blocks": [0x2000]},
+                {"entry": 0x1000, "kind": "callable", "owner": 0x1000, "blocks": [0x1000], "continuations": []},
+                {"entry": 0x2000, "kind": "resume", "owner": 0x1000, "blocks": [0x2000], "continuations": []},
             ],
             "blocks": blocks,
             "instructions": [], "continuations": [],
@@ -327,6 +353,41 @@ class AnalysisIrTests(unittest.TestCase):
         self.assertIn("unresolved indirect transfer", text)
         self.assertIn("annotation (advisory): indirect-targets from manual", text)
 
+    def test_explain_refuses_verdicts_from_another_ir(self):
+        ir = analysis_ir.build_ir(self._report(CALL_LOOP_WORDS))
+        notes = analysis_ir.export_annotations(ir)
+        report = analysis_ir.apply_annotations(ir, analysis_ir.load_annotations(notes))
+        other = analysis_ir.build_ir(self._report((JR_RA, NOP), "other"))
+        with self.assertRaisesRegex(analysis_ir.IRError, "ANNOTATION_IR_MISMATCH"):
+            analysis_ir.explain(other, BASE, report)
+
+    def test_unknown_imports_do_not_borrow_a_signature(self):
+        # The same NID in another library is not PSPSDK's sceDisplayWaitVblankStart.
+        cfg = self._report(CALL_LOOP_WORDS)
+        cfg["imports"] = [{"address": BASE, "library": "other", "nid": 0x984C27E7},
+                          {"address": BASE + 8, "library": "sceDisplay", "nid": 0xDEADBEEF}]
+        cfg["exports"] = [{"address": BASE, "nid": 42}]
+        ir = analysis_ir.build_ir(cfg)
+        self.assertEqual(ir["exports"], cfg["exports"])
+        for row in ir["imports"]:
+            self.assertIsNone(row["prototype"])
+            self.assertEqual(row["confidence"], "unknown")
+        context = decompme_export.gen_context_c(ir["imports"])
+        self.assertNotIn("sceDisplayWaitVblankStart", context)
+        self.assertEqual(context.count("unknown signature"), 2)
+
+    def test_reviewed_constants_and_stack_variables_stay_advisory(self):
+        ir = analysis_ir.build_ir(self._report((0x27BDFFF0, 0xAFA40004, JR_RA, NOP)))
+        before = analysis_ir.canonical_json(ir)
+        source = {"source": "manual review", "confidence": "medium", "evidence_class": "manual"}
+        rows = [{**source, "address": BASE, "kind": "constant", "value": -16},
+                {**source, "address": BASE + 4, "kind": "stack-variable", "offset": 4, "name": "saved"}]
+        result = analysis_ir.apply_annotations(ir, self._annotations(rows))
+        self.assertEqual([item["annotation"] for item in result["advisories"]], rows)
+        self.assertEqual(analysis_ir.canonical_json(ir), before)
+        with self.assertRaises(analysis_ir.IRError):
+            self._annotations([{**rows[1], "offset": None}])
+
     def test_command_line_build_verify_and_explain(self):
         report = self._report(CALL_LOOP_WORDS)
         report_path = self.root / "report.json"
@@ -342,6 +403,50 @@ class AnalysisIrTests(unittest.TestCase):
         self.assertIn("ANALYSIS_IR_PARITY PASS", verified.stdout)
         explained = run("explain", "--ir", str(ir_path), "0x1020")
         self.assertIn("reached from 0x00001004 by call (jal)", explained.stdout)
+
+        view = run("pseudocode", "--ir", str(ir_path), "0x1000")
+        self.assertEqual(view.returncode, 0, view.stderr)
+        self.assertIn("Advisory", view.stdout)
+        self.assertIn("r29 = r29 - 16", view.stdout)
+        self.assertIn("call 0x00001020", view.stdout)
+        self.assertIn("if r4 != r5", view.stdout)
+        self.assertNotIn("r2 = 5", view.stdout)  # another owner
+        self.assertEqual(run("pseudocode", "--ir", str(ir_path), "0x1004").returncode, 2)
+
+    def test_pseudocode_keeps_delay_slots_and_unknowns(self):
+        # MIPS32 Instruction Set, BEQL, LW and JR. A computed jump has no known target.
+        words = (0x50850002, 0x8FA20004, 0x70000000, 0x03200008, NOP)
+        ir = analysis_ir.build_ir(self._report(words))
+        before = analysis_ir.canonical_json(ir)
+        view = "\n".join(analysis_ir.pseudocode(ir, BASE))
+        self.assertIn("taken only", view)
+        self.assertIn("r2 = load32(r29 + 4)", view)
+        self.assertIn("unknown", view)
+        self.assertIn("unresolved-indirect", view)
+        self.assertEqual(analysis_ir.canonical_json(ir), before)
+
+    def test_pseudocode_shows_the_condition_of_every_conditional_branch(self):
+        # MIPS32: BEQ, BNE, BLEZ, BGTZ, BLTZ, BGEZ, their likely forms and BC1T go to the first
+        # return, BLTZAL calls the second one.
+        branches = ((0x10850000, "if r4 == r5 goto"), (0x14850000, "if r4 != r5 goto"),
+                    (0x50850000, "if r4 == r5 goto"), (0x54850000, "if r4 != r5 goto"),
+                    (0x18800000, "if r4 <= 0 goto"), (0x1C800000, "if r4 > 0 goto"),
+                    (0x04800000, "if r4 < 0 goto"), (0x04810000, "if r4 >= 0 goto"),
+                    (0x58800000, "if r4 <= 0 goto"), (0x5C800000, "if r4 > 0 goto"),
+                    (0x04820000, "if r4 < 0 goto"), (0x04830000, "if r4 >= 0 goto"),
+                    (0x45010000, "if unknown condition (0x45010003) goto"),
+                    (0x04900000, "if r4 < 0 call"))
+        first = 2 * len(branches)
+        words = []
+        for i, (word, text) in enumerate(branches):
+            target = first + (2 if text.endswith("call") else 0)
+            words += [word | (target - 2 * i - 1), NOP]
+        view = analysis_ir.pseudocode(
+            analysis_ir.build_ir(self._report((*words, JR_RA, NOP, JR_RA, NOP))), BASE)
+        for i, (_, text) in enumerate(branches):
+            target = BASE + 4 * (first + (2 if text.endswith("call") else 0))
+            with self.subTest(branch=i):
+                self.assertIn(f"0x{BASE + 8 * i:08x}  {text} 0x{target:08x}", view)
 
 
 # Single-image ladder workloads. ladder-gap leaves a deliberate hole, ladder-title2-negative is a
@@ -484,6 +589,29 @@ class AnalysisIrModuleGateTests(unittest.TestCase):
         for module in self._showcase():
             with self.subTest(module=module.name), tempfile.TemporaryDirectory() as tmp:
                 self._verify_passes(module, Path(tmp))
+
+    def test_module_imports_match_the_export_bundle(self):
+        # PSPSDK src/user/IoFileMgrForUser.S and pspiofilemgr.h at the project lock.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            module = self._ladder_module("ladder-fs", root)
+            _, path = self._chain(module, root)
+            ir = analysis_ir.load_ir(path.read_text())
+            bundle = root / "bundle"
+            meta = decompme_export.export_function(str(module.elf), module.base + ladder.L5_ENTRY_OFF,
+                                                  module.base, bundle, "entry", with_cfg=True)
+            context = (bundle / "context.c").read_text()
+            self.assertIn("int sceIoRead(int, void *, unsigned int);", context)
+            self.assertEqual(meta["imports"], ir["imports"])
+            self.assertEqual(json.loads((bundle / "cfg.json").read_text())["imports"], ir["imports"])
+            self.assertEqual([r["nid"] for r in ir["imports"]], [0x109F50BC, 0x6A638D83, 0x810C4BC3])
+            read = ir["imports"][1]
+            self.assertIn(read["address"], {r["target"] for r in ir["xrefs"]})
+            lock = json.loads((ROOT / "assets/upstream/pspdev.lock.json").read_text())
+            self.assertIn(lock["components"]["pspsdk"]["commit"], read["source"])
+            self.assertEqual(read["confidence"], "high")
+            self.assertIn(read["prototype"], context)
+            self.assertIn(read["prototype"], "\n".join(analysis_ir.explain(ir, read["address"])))
 
     def test_analysis_output_leaves_the_generated_c_unchanged(self):
         with tempfile.TemporaryDirectory() as tmp:

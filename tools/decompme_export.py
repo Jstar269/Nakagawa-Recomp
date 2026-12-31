@@ -12,7 +12,7 @@ recompiler (codegen.py) and WITHOUT any network access.
 Output (default under build/<game>/decompme/f_<addr>/, which is gitignored):
 
     metadata.json  provenance: address, size, sha256, source-input sha256, commit
-    context.c      decomp.me `context` (base PSP typedefs; extend via the API DB)
+    context.c      base PSP typedefs and known module import prototypes
     function.bin   raw guest function bytes
     target.o       minimal little-endian MIPS ELF object (decomp.me `target_obj`)
     target.s       GNU-syntax disassembly - ONLY when --objdump <mips-objdump> is
@@ -86,13 +86,10 @@ def func_extent(addr: int, starts, ranges):
     return addr, end
 
 
-def gen_context_c() -> str:
-    """decomp.me `context`: base PSP typedefs. Prototypes from the NID->signature
-    API database and recovered game structs are progressively added later (#DB)."""
+def gen_context_c(imports=()) -> str:
+    """Emit each known declaration once. Unknown imports stay comments."""
     lines = [
-        "/* decomp.me context - base PSP typedefs. Extend with the PSP API database",
-        " * (NID -> prototype) and recovered game types as decompilation proceeds.",
-        " * See docs/DECOMPME_INTEGRATION.md. */",
+        "/* PSP types and module imports. See docs/DECOMPME_INTEGRATION.md. */",
         "typedef unsigned char  u8;",
         "typedef unsigned short u16;",
         "typedef unsigned int   u32;",
@@ -103,7 +100,17 @@ def gen_context_c() -> str:
         "typedef double         f64;",
         "",
     ]
-    return "\n".join(lines)
+    seen = set()
+    for stub in imports:
+        key = (stub["library"], stub["nid"])
+        if key in seen:
+            continue
+        seen.add(key)
+        evidence = f"{stub['source']} ({stub['confidence']})" if stub["prototype"] else "unknown signature"
+        lines.append(f"/* {stub['library']} 0x{stub['nid']:08x} {evidence} */")
+        if stub["prototype"]:
+            lines.append(stub["prototype"])
+    return "\n".join(lines) + "\n"
 
 
 # ELF constants
@@ -227,11 +234,13 @@ def export_function(elf_path: str, addr: int, base: int, outdir: Path,
     if TOOLS_DIR not in sys.path:
         sys.path.insert(0, TOOLS_DIR)
     import analyze  # noqa: E402  (repo tool, resolved via sys.path above)
-    from imports import ImportTableError, format_boundary  # noqa: E402
+    from analysis_ir import import_fact
+    from imports import ImportTableError, format_boundary, parse_imports
 
     elf = analyze.Elf(elf_path, base=base)
     try:
         starts, ranges = analyze.analyze(elf, extra_spans=analyze.analyzer_span_from_env())
+        stubs = parse_imports(elf) if analyze.has_import_table(elf) else {}
     except ImportTableError as exc:
         raise SystemExit(format_boundary(exc)) from exc
     if addr not in set(starts):
@@ -258,12 +267,14 @@ def export_function(elf_path: str, addr: int, base: int, outdir: Path,
         "base": base,
         "extent_method": "next-start-or-range-end",
         "function_confidence": "start",
+        "imports": [import_fact(address, library, nid) for address, (library, nid) in sorted(stubs.items())],
     }
 
     cfg_bytes = None
     if with_cfg:
         report = analyze.canonical_cfg_report(elf, ranges=ranges, entries=starts)
         view = function_cfg_view(report, start, end)
+        view["imports"] = meta["imports"]
         view["evidence"] = {
             "status": "ANALYZER_INFERRED",
             "entry_basis": "legacy-analyzer-entry-set",
@@ -282,7 +293,7 @@ def export_function(elf_path: str, addr: int, base: int, outdir: Path,
         (outdir / "cfg.json").write_bytes(cfg_bytes)
     (outdir / "function.bin").write_bytes(data)
     (outdir / "metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-    (outdir / "context.c").write_text(gen_context_c(), encoding="utf-8")
+    (outdir / "context.c").write_text(gen_context_c(meta["imports"]), encoding="utf-8")
     (outdir / "target.o").write_bytes(min_mips_elf_object(data, name=name))
     (outdir / "starter.c").write_text(
         "/* Retail-derived. Do not upload externally without a deliberate decision.\n"

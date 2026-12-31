@@ -14,10 +14,11 @@ closed if any bundled binary lacks a license record.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
-from functools import lru_cache
+from functools import lru_cache, wraps
 from pathlib import Path
 import re
 import shutil
@@ -25,7 +26,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from typing import Any, Collection, NamedTuple
+from typing import Any, Callable, Collection, Concatenate, Iterator, NamedTuple, ParamSpec, TypeVar
 
 # Python's embeddable distribution, which the release ZIP bundles for BUILD PACKAGE, never puts the
 # script's own folder on sys.path (its ._pth file wins). tools/copy_build_assets.ps1 runs this script at
@@ -35,6 +36,7 @@ if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
 from makefile_text import read_makefile  # noqa: E402
+from nk_core import plain_names  # noqa: E402
 from nk_core.prereq_fetcher import PrerequisiteFetchError, default_data_root  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -104,13 +106,21 @@ def notice_file_name(record: dict[str, Any]) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", record["name"]).strip("_") + ".txt"
 
 
+#: Set to 1 by the Make targets that build for this computer (player, the package compile).
+#: The release staging runs tools/copy_build_assets.ps1 and stage_runtime_dlls.py itself, without it.
+LOCAL_BUILD_ENV = "NK_LOCAL_BUILD_NOTICES"
+
+
 def component_license_sources(
-    record: dict[str, Any], toolchain_root: Path | None, repo_root: Path
+    record: dict[str, Any], toolchain_root: Path | None, repo_root: Path, *, local_build: bool = False
 ) -> list[tuple[Path, str]]:
     """Resolve every declared license text, preferring in-tree copies.
 
     Each inventory entry is required. The local toolchain is a per-entry
     fallback; finding one declared text must not hide another missing notice.
+    A toolchain text that differs from the recorded one stops a release, whose
+    library versions are fixed. A ``local_build`` copies the libraries of the
+    user's own toolchain, so it takes the text that came with them (#5710).
     """
     sources: list[tuple[Path, str]] = []
     missing: list[str] = []
@@ -128,6 +138,11 @@ def component_license_sources(
                     f"LICENSE_TEXT_DRIFT: cannot read the toolchain license for "
                     f"{record.get('name', 'component')} ({toolchain_rel}): {exc}",
                 ) from exc
+            if actual_sha256 != expected_sha256 and local_build and toolchain_copy.read_bytes().strip():
+                print(f"LICENSE_TEXT_LOCAL: {record.get('name', 'component')}: this build takes the licence "
+                      f"text of your build tools ({toolchain_rel}), which differs from the recorded one")
+                sources.append((toolchain_copy, entry["file"]))
+                continue
             if actual_sha256 != expected_sha256:
                 raise PackageRouteError(
                     "PACKAGE_LICENSE_TEXT_MISSING",
@@ -271,6 +286,62 @@ def installed_package_version(toolchain_root: Path | None, package: str | None) 
         if wanted.match(values.get("%NAME%", "")):
             return values.get("%VERSION%", "unknown")
     return "unknown"
+
+
+def _pacman_sections(path: Path) -> dict[str, list[str]]:
+    """The ``%NAME%`` sections of a pacman database file, each with its lines."""
+    sections: dict[str, list[str]] = {}
+    for block in path.read_text(encoding="utf-8", errors="replace").split("\n\n"):
+        lines = block.strip().splitlines()
+        if lines and lines[0].startswith("%"):
+            sections[lines[0]] = [line.strip() for line in lines[1:]]
+    return sections
+
+
+def toolchain_dll_record(toolchain_root: Path | None, binary: Path) -> dict[str, Any] | None:
+    """A license record for a DLL the inventory does not know, from the MSYS2 package that installed it.
+
+    An MSYS2 update can add a library to SDL3_ttf before the inventory names it. A build on
+    that computer then takes the package's own license files, license name and version from
+    pacman's database (#5710). None when no package owns these exact bytes, or it installed
+    no license text: the DLL stays refused.
+    """
+    if toolchain_root is None:
+        return None
+    installed = toolchain_root / "bin" / binary.name
+    local_db = toolchain_root.parent / "var" / "lib" / "pacman" / "local"
+    if not installed.is_file() or not local_db.is_dir() or installed.read_bytes() != binary.read_bytes():
+        return None
+    prefix = f"{toolchain_root.name}/"
+    owned = f"{prefix}bin/{binary.name}".lower()
+    for entry in sorted(local_db.iterdir()):
+        if not (entry / "files").is_file() or not (entry / "desc").is_file():
+            continue
+        files = _pacman_sections(entry / "files").get("%FILES%", [])
+        if owned not in (name.lower() for name in files):
+            continue
+        desc = _pacman_sections(entry / "desc")
+        package = "".join(desc.get("%NAME%", [])[:1])
+        short_name = re.sub(r"^mingw-w64-[a-z0-9_]+-x86_64-", "", package)
+        texts = [name.removeprefix(prefix) for name in files
+                 if name.startswith(f"{prefix}share/licenses/") and not name.endswith("/")]
+        licenses = [
+            name.removeprefix("spdx:") if name.startswith("spdx:")
+            else "LicenseRef-MSYS2-" + re.sub(r"[^A-Za-z0-9.-]+", "-", name)
+            for name in desc.get("%LICENSE%", [])
+        ]
+        if not package or not texts or not licenses:
+            return None
+        url = "".join(desc.get("%URL%", [])[:1])
+        return {
+            "name": short_name,
+            "spdx_id": licenses[0] if len(licenses) == 1 else " AND ".join(f"({name})" for name in licenses),
+            "pacman_package": short_name,
+            "upstream_origin": url if url.startswith("https://") else f"https://packages.msys2.org/package/{package}",
+            "disposition": "copied_into_package",
+            "license_texts": [{"file": name, "toolchain_license_rel": name} for name in texts],
+        }
+    return None
 
 
 PREREQUISITE_INSTALL_RECORD = "installed.json"
@@ -454,8 +525,10 @@ def parse_pe_imports(binary_path: Path) -> list[str]:
             if import_size != 0:
                 raise _pe_import_failure(binary_path, "empty import RVA has a nonzero size")
             return []
-        if import_size < 20 or import_size % 20:
-            raise _pe_import_failure(binary_path, "import table size is not a descriptor span")
+        # GNU ld records the size of the whole import section here, names and lookup tables included, so the
+        # table ends at its empty descriptor, not at a multiple of 20 (#5997).
+        if import_size < 20:
+            raise _pe_import_failure(binary_path, "import table size holds no descriptor")
 
         section_offset = optional_end
         sections: list[tuple[int, int, int, int]] = []
@@ -690,11 +763,14 @@ def get_binary_imports(binary_path: Path, toolchain_root: Path | None = None) ->
             objdump = str(candidate)
 
     if objdump:
+        # objdump, as the rest of binutils, can't read every folder name on Windows (#5618).
         try:
+            folder = plain_names.NAMES.name(binary_path.parent)
             res = subprocess.run(
-                [objdump, "-p", str(binary_path)],
+                [objdump, "-p", str(folder / binary_path.name)],
                 capture_output=True,
                 text=True,
+                errors="replace",
                 check=True,
             )
             dlls: list[str] = []
@@ -706,7 +782,7 @@ def get_binary_imports(binary_path: Path, toolchain_root: Path | None = None) ->
                         dlls.append(dll_name)
             if dlls:
                 return sorted(set(dlls))
-        except (subprocess.SubprocessError, OSError):
+        except (subprocess.SubprocessError, OSError, plain_names.PlainNameError):
             pass
 
     return sorted(set(parse_pe_imports(binary_path)))
@@ -790,7 +866,7 @@ def _git_text(repo_root: Path, *args: str) -> str | None:
     try:
         completed = subprocess.run(
             ["git", "-C", str(repo_root), *args],
-            capture_output=True, text=True, timeout=30, check=False,
+            capture_output=True, text=True, errors="replace", timeout=30, check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -854,7 +930,7 @@ def source_reference(repo_root: Path = ROOT) -> dict[str, Any]:
     resolved = runtime_source_commit(repo_root)
     commit = resolved["commit"]
     from_git = resolved["origin"] == "git"
-    tag = _git_text(repo_root, "describe", "--tags", "--exact-match", "HEAD") if from_git else None
+    tag = _git_text(repo_root, "describe", "--tags", "--match", "v*", "--exact-match", "HEAD") if from_git else None
     status = _git_text(repo_root, "status", "--porcelain", "--untracked-files=no") if from_git else None
     return {
         "repository": PROJECT_REPOSITORY_URL,
@@ -897,8 +973,7 @@ def render_source_notice(
     source_components = [
         component for component in (components or [])
         if component.get("disposition") in ("copied_into_package", "statically_linked_subset")
-        and ("LGPL" in str(component.get("spdx_id", ""))
-             or "GPL-" in str(component.get("spdx_id", "")))
+        and "GPL" in str(component.get("spdx_id", ""))
     ]
     if source_components:
         lines.extend([
@@ -1023,8 +1098,94 @@ def _validate_spdx_id(spdx_id: Any, comp_type: str, comp_name: str) -> None:
 PROJECT_NOTICE_FILES = ("NOTICE.md", "CREDITS.md")
 
 
+def _wait_for_sole_writer(package_dir: Path) -> Callable[[], None]:
+    """Wait until no other process writes notices into ``package_dir``; return what lets the next one in."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.ReleaseMutex.argtypes = (wintypes.HANDLE,)
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        wait_object, wait_abandoned, wait_timeout = 0x0, 0x80, 0x102
+
+        folder = os.path.normcase(package_dir).encode("utf-8", "surrogatepass")
+        mutex = kernel32.CreateMutexW(None, False, f"Global\\nakagawa-notices-{hashlib.sha256(folder).hexdigest()}")
+        if not mutex:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            # Short waits, so that Ctrl+C still ends a build that waits.
+            while (state := kernel32.WaitForSingleObject(mutex, 200)) == wait_timeout:
+                pass
+            if state not in (wait_object, wait_abandoned):  # abandoned: its owner was killed, and it is ours now
+                raise ctypes.WinError(ctypes.get_last_error())
+        except BaseException:
+            kernel32.CloseHandle(mutex)
+            raise
+
+        def release() -> None:
+            kernel32.ReleaseMutex(mutex)
+            kernel32.CloseHandle(mutex)
+    else:
+        import fcntl
+
+        directory = os.open(package_dir, os.O_RDONLY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX)
+        except BaseException:
+            os.close(directory)
+            raise
+
+        def release() -> None:
+            os.close(directory)
+    return release
+
+
+@contextlib.contextmanager
+def _sole_writer(package_dir: Path) -> Iterator[None]:
+    """Let one process at a time read ``package_dir`` and replace its notices; the next one waits (#6229).
+
+    Two launchers are staged into one build folder, by one make call or from two windows, and
+    :func:`_promote_notice_bundle` expects to be alone there. The lock is the system's own (a named
+    mutex on Windows, ``flock`` on the folder elsewhere): it ends with the process that holds it, so a
+    killed build leaves nothing that blocks the next one, and it puts no file into a package.
+    """
+    try:
+        release = _wait_for_sole_writer(package_dir)
+    except OSError as exc:
+        raise PackageRouteError(
+            "PACKAGE_BUILD_FAILED",
+            f"cannot replace the generated notice bundle ({type(exc).__name__})",
+        ) from exc
+    try:
+        yield
+    finally:
+        release()
+
+
+_Options = ParamSpec("_Options")
+_Result = TypeVar("_Result")
+
+
+def _one_at_a_time(
+    generate: Callable[Concatenate[Path, _Options], _Result],
+) -> Callable[Concatenate[Path, _Options], _Result]:
+    """Run ``generate`` for a package folder while no other process does."""
+    @wraps(generate)
+    def alone(package_dir: Path, /, *args: _Options.args, **kwargs: _Options.kwargs) -> _Result:
+        with _sole_writer(package_dir.resolve()):
+            return generate(package_dir, *args, **kwargs)
+    return alone
+
+
 def _promote_notice_bundle(package_dir: Path, staged_root: Path) -> None:
-    """Replace all generated notice outputs as a rollback-capable transaction."""
+    """Replace all generated notice outputs as a rollback-capable transaction.
+
+    The caller is the only one that writes notices into ``package_dir`` (:func:`_sole_writer`)."""
     outputs = ("THIRD_PARTY_NOTICES", "SOURCE.txt", "RELINK.md", "THIRD_PARTY_NOTICES.txt", *PROJECT_NOTICE_FILES)
     backup_root = staged_root / ".previous-notices"
     backup_root.mkdir()
@@ -1095,6 +1256,7 @@ def _is_package_executable(path: Path) -> bool:
     return parse_elf_dynamic(path).soname is None
 
 
+@_one_at_a_time
 def generate_package_notices(
     package_dir: Path,
     *,
@@ -1102,6 +1264,7 @@ def generate_package_notices(
     toolchain_root: Path | None = None,
     custom_license_map: dict[str, dict[str, Any]] | None = None,
     project_outputs: Collection[str] = (),
+    local_build: bool | None = None,
 ) -> dict[str, Any]:
     """Generate THIRD_PARTY_NOTICES bundle, copy verbatim license texts, and enforce licensing gates.
 
@@ -1111,6 +1274,10 @@ def generate_package_notices(
     executable, not by a third-party record. A name that is also a recorded third-party
     runtime library is refused, so a caller cannot relabel one.
 
+    ``local_build`` says that the package is for this computer, not a release: a library of
+    the user's own MSYS2 brings its own license text (component_license_sources,
+    toolchain_dll_record). None reads LOCAL_BUILD_ENV, which the Make targets set.
+
     Raises:
         PackageRouteError("PACKAGE_LICENSE_RECORD_MISSING", ...): if any bundled binary lacks a license.
         PackageRouteError("PACKAGE_LICENSE_TEXT_MISSING", ...): if required license text is missing.
@@ -1118,6 +1285,8 @@ def generate_package_notices(
     package_dir = package_dir.resolve()
     if toolchain_root is None:
         toolchain_root = resolve_toolchain_root()
+    if local_build is None:
+        local_build = os.environ.get(LOCAL_BUILD_ENV) == "1"
 
     # Discover all bundled binaries: PE (.exe and .dll) and ELF (shared objects by name,
     # executables by content).
@@ -1279,6 +1448,11 @@ def generate_package_notices(
             record = custom_license_map[bin_lower]
         elif bin_lower in runtime_dlls:
             record = runtime_dlls[bin_lower]
+        elif local_build:
+            record = toolchain_dll_record(toolchain_root, binary)
+            if record is not None:
+                print(f"LICENSE_RECORD_LOCAL: {bin_name}: no licence is recorded for it, so this build takes "
+                      f"those of its MSYS2 package {record['name']}")
 
         if record is None:
             raise PackageRouteError(
@@ -1293,7 +1467,8 @@ def generate_package_notices(
         if "license_path" in record and Path(record["license_path"]).is_file():
             bundled_sources.append((Path(record["license_path"]), record["license_path"]))
         else:
-            bundled_sources = component_license_sources(record, toolchain_root, repo_root)
+            bundled_sources = component_license_sources(
+                record, toolchain_root, repo_root, local_build=local_build)
 
         if not bundled_sources:
             declared = [entry["file"] for entry in record.get("license_texts", [])]
@@ -1311,7 +1486,7 @@ def generate_package_notices(
 
         msys2_package = record.get("pacman_package")
         spdx_id = str(record["spdx_id"])
-        requires_source_offer = "LGPL" in spdx_id or "GPL-" in spdx_id
+        requires_source_offer = "GPL" in spdx_id
         upstream_origin = record.get("upstream_origin", "NOASSERTION")
         source_offer_copy = (
             record.get("disposition") == "copied_into_package" and requires_source_offer
@@ -1366,6 +1541,9 @@ def generate_package_notices(
         license_files_to_copy.append((target_lic_name, bundled_sources[0][0], record["name"]))
         for extra_src, extra_display in bundled_sources[1:]:
             extra_name = f"{Path(clean_slug).stem}-{Path(extra_display).name}"
+            if extra_name in components[-1].get("additional_license_files", []):
+                # A package can hold two texts of one name in different folders.
+                extra_name = f"{Path(clean_slug).stem}-{'-'.join(Path(extra_display).parts)}"
             components[-1].setdefault("additional_license_files", []).append(extra_name)
             license_files_to_copy.append(
                 (extra_name, extra_src, f"{record['name']} ({Path(extra_display).name})")

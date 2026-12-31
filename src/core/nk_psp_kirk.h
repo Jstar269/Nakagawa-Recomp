@@ -176,6 +176,17 @@ int kirk_init(NkPspCtx *ctx);
 int kirk4(NkPspCtx *ctx, u8 *outbuff, const u8 *inbuff, size_t size, int keyId);
 int kirk7(NkPspCtx *ctx, u8 *outbuff, const u8 *inbuff, size_t size, int keyId);
 
+/* The same raw passes under the per-console key of KIRK commands 5 (kirk5,
+ * encrypt) and 8 (kirk8, decrypt), derived from the user's own Fuse ID
+ * (NK_PSP_CONSOLE_FUSE_ID) and "kirk.cmd16.key" (#5126). Without the user's
+ * Fuse ID they return NK_PSP_ERR_CONTEXT with ctx's message saying what is
+ * needed; nothing runs with a default. The message never holds the value.
+ * Returns 0 or an NK_PSP_* code. */
+int kirk5(NkPspCtx *ctx, u8 *outbuff, const u8 *inbuff, size_t size);
+int kirk8(NkPspCtx *ctx, u8 *outbuff, const u8 *inbuff, size_t size);
+/* 1 when ctx's KeyStore holds the user's Fuse ID, else 0. */
+int kirk_console_value_present(const NkPspCtx *ctx);
+
 /* sce-like dispatch (ctx-threaded port of sceUtilsBufferCopyWithRange) */
 int sceUtilsBufferCopyWithRange(NkPspCtx *ctx, u8 *outbuff, int outsize,
                                 u8 *inbuff, int insize, int cmd);

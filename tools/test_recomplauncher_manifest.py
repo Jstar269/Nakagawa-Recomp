@@ -275,6 +275,10 @@ class RecompLauncherManifestPlayerTests(unittest.TestCase):
         assert isinstance(schema_version, (int, str)), schema_version
         version = int(schema_version)
         self.assertTrue(1 <= version <= current, version)
+        # Without the key the player takes the file for one of v0.1.0 and moves Authentic with a
+        # higher resolution to Enhanced (#6091). Here the play mode is the one chosen in the launcher.
+        self.assertEqual(config["ensure"]["authentic_draws_at_1x"], "true")
+        self.assertIn("authentic_draws_at_1x", player_settings_keys())
         # The player never updates itself under the launcher, which brings every release.
         self.assertEqual(config["always"], {"check_updates_at_start": "false"})
         self.assertIn("check_updates_at_start", player_settings_keys())
@@ -323,13 +327,9 @@ class RecompLauncherManifestPlayerTests(unittest.TestCase):
         self.assertIn('nk_json_obj_get(root, "title_play")', source)
 
     def test_the_enhanced_block_it_makes_keeps_the_players_defaults(self) -> None:
-        """In an "enhanced" block a part it does not name reads as off
-        (docs/ENHANCEMENT_CONTRACT.md), and the ensured parts make the block exist from the
-        launcher's first start. So every part whose fresh default is not off is ensured with
-        that default, written by a setting or not: otherwise a block the launcher makes turns
-        crisp text, the game badge or texture filtering off (#3183 reviews). A setting's own
-        default for a part is the player's. Nothing else of the block is ensured: a value the
-        player saved is the user's."""
+        """Ensure the player's fresh defaults without replacing saved choices.
+        Only Loading speed keeps its default when missing from an existing block
+        (enhancement contract 10.9)."""
         (config,) = self.manifest["config"]
         ensured = {key.split("/", 1)[1]: json_literal(value)
                    for key, value in config["ensure"].items() if key.startswith("enhanced/")}
@@ -356,9 +356,9 @@ class RecompLauncherManifestPlayerTests(unittest.TestCase):
             self.assertEqual(len(values), len(words), part)
             self.assertIn(default, values, part)
             defaults[part] = words[values.index(default)]
-            if defaults[part] not in ("off", "0"):
+            if default != "0" and defaults[part] not in ("off", "0", "adaptive"):
                 expected[part] = defaults[part]
-        self.assertEqual(expected, {"af": "16", "text": "on", "notice": "on"})
+        self.assertEqual(expected, {"af": "16", "text": "on", "notice": "on", "load": "auto"})
         self.assertEqual(ensured, expected)
         for part, value in setting_defaults.items():
             self.assertEqual(value, defaults[part], part)

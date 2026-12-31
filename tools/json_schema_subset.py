@@ -24,9 +24,8 @@ Supported keywords
 * Annotations, ignored on purpose because they assert nothing: ``$schema``, ``$id``, ``$comment``,
   ``title``, ``description``, ``default``, ``examples``.
 
-Any other keyword (``oneOf``, ``anyOf``, ``patternProperties``, ``format``, ``exclusiveMinimum``,
-``multipleOf``, a tuple-form ``items`` and so on) raises ``UnsupportedKeywordError`` when the validator is
-built, before any value is checked.
+The title and enhancement schemas opt into five more keywords through ``DeclarationValidator``.
+Other unsupported keywords raise ``UnsupportedKeywordError`` before any value is checked.
 
 Semantics worth knowing
 
@@ -183,6 +182,10 @@ class SchemaValidator:
     that no value reaches. ``validate`` raises ``SchemaViolation`` (a ``ValueError``) for a bad value.
     """
 
+    keywords = SUPPORTED_KEYWORDS
+    schema_lists: tuple[str, ...] = _SCHEMA_LIST_KEYWORDS
+    schemas: tuple[str, ...] = _SCHEMA_KEYWORDS
+
     def __init__(self, schema: Any) -> None:
         if not _is_schema(schema):
             raise SchemaDefinitionError("a schema is a JSON object or a boolean")
@@ -197,7 +200,7 @@ class SchemaValidator:
         if not isinstance(schema, dict):
             raise SchemaDefinitionError(f"{pointer}: a schema is a JSON object or a boolean")
         for keyword in schema:
-            if keyword not in SUPPORTED_KEYWORDS:
+            if keyword not in self.keywords:
                 raise UnsupportedKeywordError(pointer, keyword)
         self._check_keyword_values(schema, pointer)
         for keyword in _SCHEMA_MAP_KEYWORDS:
@@ -207,14 +210,14 @@ class SchemaValidator:
                     raise SchemaDefinitionError(f"{pointer}/{keyword}: expected an object of schemas")
                 for name, child in children.items():
                     self._check(child, f"{pointer}/{keyword}/{name}")
-        for keyword in _SCHEMA_LIST_KEYWORDS:
+        for keyword in self.schema_lists:
             if keyword in schema:
                 children = schema[keyword]
                 if not isinstance(children, list) or not children:
                     raise SchemaDefinitionError(f"{pointer}/{keyword}: expected a non-empty list of schemas")
                 for position, child in enumerate(children):
                     self._check(child, f"{pointer}/{keyword}/{position}")
-        for keyword in _SCHEMA_KEYWORDS:
+        for keyword in self.schemas:
             if keyword in schema:
                 self._check(schema[keyword], f"{pointer}/{keyword}")
         if "$ref" in schema:
@@ -374,6 +377,44 @@ class SchemaValidator:
                 raise _fail(path, f"property {key!r} is not allowed")
             elif additional is not True:
                 self._validate(item, additional, f"{path}.{key}")
+
+
+class DeclarationValidator(SchemaValidator):
+    """The additional constraints on title manifests and enhancement packages."""
+
+    keywords = SUPPORTED_KEYWORDS | {"oneOf", "anyOf", "multipleOf", "contains", "dependentRequired"}
+    schema_lists = _SCHEMA_LIST_KEYWORDS + ("oneOf", "anyOf")
+    schemas = _SCHEMA_KEYWORDS + ("contains",)
+
+    def _check_keyword_values(self, schema: dict[str, Any], pointer: str) -> None:
+        super()._check_keyword_values(schema, pointer)
+        if "multipleOf" in schema and not (_is_int(schema["multipleOf"]) and schema["multipleOf"] > 0):
+            raise SchemaDefinitionError(f"{pointer}/multipleOf: expected a positive integer")
+        required = schema.get("dependentRequired", {})
+        if not isinstance(required, dict) or not all(
+            isinstance(names, list) and all(isinstance(name, str) for name in names)
+            for names in required.values()
+        ):
+            raise SchemaDefinitionError(f"{pointer}/dependentRequired: expected lists of property names")
+
+    def _validate(self, value: Any, schema: Any, path: str) -> None:
+        super()._validate(value, schema, path)
+        if isinstance(schema, bool):
+            return
+        if "oneOf" in schema and sum(self._matches(value, child, path) for child in schema["oneOf"]) != 1:
+            raise _fail(path, "expected exactly one matching schema")
+        if "anyOf" in schema and not any(self._matches(value, child, path) for child in schema["anyOf"]):
+            raise _fail(path, "no matching schema")
+        if "multipleOf" in schema and _is_number(value) and value % schema["multipleOf"]:
+            raise _fail(path, "number is not a multiple of the required unit")
+        if "contains" in schema and isinstance(value, list) and not any(
+            self._matches(item, schema["contains"], path) for item in value
+        ):
+            raise _fail(path, "array lacks a required item")
+        if isinstance(value, dict):
+            for key, names in schema.get("dependentRequired", {}).items():
+                if key in value and not all(name in value for name in names):
+                    raise _fail(path, f"missing properties required by {key!r}")
 
 
 def validate(value: Any, schema: Any, path: str = "$") -> None:

@@ -15,12 +15,13 @@
  * thread is running. SR_YIELD (emitted by codegen at function entry and loop back-edges) burns
  * the timeslice and switches when it reaches zero, giving preemption without a real timer.
  *
- * This is a simplified model: highest-priority ready thread runs; equal priority round-robins;
+ * The highest-priority ready thread runs; ready threads of one priority run in the order they
+ * became ready (pick_next), and one whose slice ends goes behind the others;
  * sceKernelDelayThread blocks until enough yields have elapsed. It is enough to interleave the
  * boot threads the way the game's startup expects, not a cycle-accurate kernel.
  */
 
-/* Without SDL3 (SCHED_HOST_SDL3 below) the host clock and sleep are POSIX clock_gettime and
+/* Without a thread adapter the host clock and sleep are POSIX clock_gettime and
  * nanosleep, which strict -std=c99/c11 builds hide unless the feature macro is set. */
 #if !defined(SR_SDL3VK) && !defined(__3DS__) && !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
@@ -30,15 +31,24 @@
 #define _CRT_SECURE_NO_WARNINGS
 #endif
 #include "recomp.h"
+#if defined(__ANDROID__) && defined(SR_SDL3VK)
+#include "gpu_sdl3vk/sdl3vk.h"
+#endif
+#include "../core/nk_shared_helpers.h"
 #include "sce_kernel_errors.h"
 #include "sr_coro.h"     /* portable cooperative-coroutine primitive (replaces Win32 fibers) */
 #include "perf.h"
 #include "title_config.h"   /* optional, validated title bindings (roles + counter words) */
+#include "state_direct.h"   /* direct save states: the walk and its hooks (#2146) */
 #include "nested_frames.h"  /* reserved region for nested host->guest call frames */
 #include "flight_recorder.h"
 #include "ace.h"            /* Ace Mode observation counters (Ace on only) */
 #include "replay_checkpoint.h" /* sched_for_each_thread_cpu (#2147) */
 #include "cpu_lle.h"          /* sr_guest_lane_hold: the COSIM guest lane (#2201) */
+#if defined(__linux__)   /* the nice value a raised host thread was granted (#4578, #4668) */
+#include <errno.h>
+#include <sys/resource.h>
+#endif
 
 /* Test-only scheduler liveness instrumentation (#290). Declared here, not in recomp.h, so the
  * CPU-state ABI header (and every title's generated-code build profile) stays unchanged. */
@@ -89,19 +99,56 @@ void sched_liveness_set_starvation_limit(unsigned limit);
 /* The scheduler's host services: a monotonic clock, a precise sleep, the video driver's name and
  * two helper threads (the preemption timer and the host worker). Every runtime that has SDL3
  * takes them from SDL3: the SDL3/Vulkan runtime (SR_SDL3VK) and the 3DS Lite build, which
- * compiles SDL3 for the 3DS without the desktop presenter. The host-neutral objects
- * (PORTABLE_CORE_SRCS, the runtime's no-SDL3 configuration) have neither, so they read the host's
- * monotonic clock and sleep on it directly, report no video driver, and start no helper thread:
- * the preemption timer and the host worker say by name that they are unavailable, as they do
- * when SDL3 cannot make the thread (#3734). */
-#if defined(SR_SDL3VK) || defined(__3DS__)
-#define SCHED_HOST_SDL3 1
+ * compiles SDL3 for the 3DS without the desktop presenter. A port without SDL3 names a header,
+ * NK_SCHED_HOST_HEADER, that gives the names below the arguments and the ownership rules of the
+ * SDL3 operations (#3406). The host-neutral objects (PORTABLE_CORE_SRCS, the runtime's no-SDL3
+ * configuration) have neither, so they read the host's monotonic clock and sleep on it directly,
+ * report no video driver, and start no helper thread: the preemption timer and the host worker
+ * say by name that they are unavailable, as they do when SDL3 cannot make the thread (#3734). */
+#ifdef NK_SCHED_HOST_HEADER
+#define NK_HOST_THREADS 1
+#include NK_SCHED_HOST_HEADER
+#elif defined(SR_SDL3VK) || defined(__3DS__)
+#define NK_HOST_THREADS 1
 #include <SDL3/SDL_mutex.h>
 #include <SDL3/SDL_thread.h>
 #include <SDL3/SDL_timer.h>
 #include <SDL3/SDL_video.h>
+#ifdef _WIN32
+#include <SDL3/SDL_loadso.h>   /* avrt.dll, for the MMCSS task (#4275) */
+#endif
+#define NK_THREAD_CALL SDLCALL
+#define nk_high_priority() SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH)
+#define nk_thread_join(t) SDL_WaitThread(t, NULL)
+#define NkHostThreadID SDL_ThreadID
+#define NkHostThread SDL_Thread
+#define NkHostMutex SDL_Mutex
+#define NkHostCondition SDL_Condition
+#define nk_mutex_create SDL_CreateMutex
+#define nk_condition_create SDL_CreateCondition
+#define nk_mutex_destroy SDL_DestroyMutex
+#define nk_condition_destroy SDL_DestroyCondition
+#define nk_thread_create SDL_CreateThread
+#define nk_thread_id SDL_GetCurrentThreadID
+#define nk_lock SDL_LockMutex
+#define nk_unlock SDL_UnlockMutex
+#define nk_wait_ms SDL_WaitConditionTimeout
+#define nk_wait SDL_WaitCondition
+#define nk_signal SDL_SignalCondition
+#define nk_broadcast SDL_BroadcastCondition
+#define nk_thread_error SDL_GetError
+#define nk_delay_ns SDL_DelayNS
+#define nk_delay_precise SDL_DelayPrecise
+#define nk_video_driver SDL_GetCurrentVideoDriver
 #else
-#define SCHED_HOST_SDL3 0
+#define NK_HOST_THREADS 0
+#endif
+#if NK_HOST_THREADS
+#if defined(__3DS__)
+#include <3ds/result.h>   /* the preemption timer's thread priority */
+#include <3ds/svc.h>
+#endif
+#else
 #include <errno.h>
 #include <time.h>
 #ifdef _WIN32
@@ -172,9 +219,19 @@ _Static_assert(SR_VBLANK_STACK_TOP == SR_NESTED_FRAME_BASE,
                "the VBLANK reservation must end exactly at the nested-frame region base");
 /* The arena's free ranges are disjoint and coalesced, so a live extent separates any two of them:
  * there is at most one more range than live extents. The extents are the thread stacks (one per
- * TCB, MAXTHREADS) and the user partition's High blocks (sched_partition_alloc_high, at most
- * SR_SCHED_ARENA_HIGH_BLOCK_MAX live, recomp.h), so neither a release nor a split finds it full. */
-#define SR_STACK_RANGE_MAX   (MAXTHREADS + SR_SCHED_ARENA_HIGH_BLOCK_MAX + 1)
+ * TCB, MAXTHREADS, and up to SCHED_STACK_EXTEND_MAX extensions of each) and the user partition's
+ * High blocks (sched_partition_alloc_high, at most SR_SCHED_ARENA_HIGH_BLOCK_MAX live, recomp.h), so
+ * neither a release nor a split finds it full. */
+#define SCHED_STACK_EXTEND_MAX 4
+#define SR_STACK_RANGE_MAX   (MAXTHREADS * (1 + SCHED_STACK_EXTEND_MAX) + SR_SCHED_ARENA_HIGH_BLOCK_MAX + 1)
+
+/* One guest stack: its user-visible range, the bytes taken for it and where they came from. */
+typedef struct {
+    uint32_t base;
+    uint32_t size;
+    uint32_t reservation;
+    int      in_partition;
+} SchedStack;
 
 typedef struct {
     uint32_t base;
@@ -203,16 +260,9 @@ typedef struct {
     uint32_t sp_init, k0_init;   /* initial sp/k0 (to re-seed registers on a restart) */
     uint32_t gp_init;            /* initial $gp; module entry threads override the creator's */
     CpuState saved;              /* register file while not running */
-    jmp_buf  unwind_jmp;         /* unwind point for clean fiber exit */
-    int      has_unwind_jmp;     /* 1 when jump buffer is valid */
     int      hle_depth;          /* HLE execution depth when suspended */
-    SrAotReturnBoundaryStack aot_return_boundary_stack; /* native return frames owned by this fiber */
-    int      rt_phase;           /* runtime phase (perf.h) when suspended: attribution
-                                  * must follow the RUNNING context, not the last one
-                                  * to touch the global, or a blocking syscall's tag
-                                  * would be blamed for the code that ran next */
-    int      exec_tier;          /* execution-share tier (perf.h SrExecTier) when suspended */
     int      is_cb_wait;         /* 1 when thread is in callback-aware wait */
+    int      callback_depth;     /* callback bodies this thread is inside */
     int      guest_delay;        /* 1 while blocked in sceKernelDelayThread[CB]'s own delay
                                   * (sched_delay_thread_current); 0 for a runtime-internal delay */
     int      deleted;             /* kernel object has been removed; slot may be recycled */
@@ -224,9 +274,12 @@ typedef struct {
                                    * (callback wake or other), _TIMEOUT (deadline promotion) or
                                    * _SIGNAL (signal, cancel, delete, release).  Recorded at the
                                    * moment of release so a delayed resume cannot change it. */
-    int      rot_head;            /* sceKernelRotateThreadReadyQueue moved this thread to the back of
-                                   * its priority's queue: the next selection at that priority
-                                   * starts scanning after it.  One-shot, cleared by that selection. */
+    int64_t  ready_place;         /* place among the ready threads of its priority, lowest first
+                                   * (sched_ready_at_back, sched_ready_at_front) */
+    uint64_t wait_order;          /* when its current wait began, among all waits */
+    int      to_back;             /* the running thread went behind its equals (a rotation or a
+                                   * change of its priority) while it could not be switched out:
+                                   * it queues there, not at the front, at its next interruption */
     SrWaitHandle active_wait;    /* only the currently attached semantic block */
     int      resources_released;  /* libc/reent/callback ownership released exactly once */
     int      stack_released;      /* guest stack reservation returned exactly once */
@@ -243,11 +296,16 @@ typedef struct {
     uint32_t stack_reservation;   /* user stack plus synthetic TLS reservation */
     int      stack_in_partition;  /* the stack is a block taken from the user partition's free
                                    * list below its bump pointer, not from the arena above it */
+    /* sceKernelExtendThreadStack: the stacks under the current one, outermost first. While a
+     * function runs on an extension the four fields above describe that extension. */
+    SchedStack under[SCHED_STACK_EXTEND_MAX];
+    int      extensions;
     /* Flight-recorder thread snapshot (schema 6). import_active/import_nid hold this
      * thread's sr_import_active/sr_import_nid while it is switched out, so a block records
      * the import the thread itself is inside, never another thread's. */
     int      import_active;
     uint32_t import_nid;
+    SrServiceCall service_call;   /* sr_service_call, saved the same way (#5330) */
     int      pc_stale;            /* switched out inside a call: saved.pc is its last yield */
     int      yield_switched;      /* switched out by sr_yield's own switch and not resumed since:
                                    * the one state in which the thread is parked (#2172) */
@@ -267,7 +325,32 @@ typedef struct {
     void    *service_arg;
     int      service_waiting;     /* parked in sched_service_wait's delay, which a kick ends */
     int      service_kicked;      /* kicked while not waiting: the next wait returns at once */
+    int      vblank_waited;       /* a VBLANK wait of this thread has ended (vblank_wait_vcount) */
+    uint32_t vblank_wait_vcount;  /* VCOUNT when its last one ended: sceDisplayWaitVblankStartMulti
+                                   * counts its periods from there (sched_wait_vblank_periods) */
+    int      park_wait;           /* SrParkWait: the block this thread is in whose continuation is
+                                   * data (sched_finish_parked_wait), else SR_PARK_NONE */
+    int      park_next;           /* SrParkWait: what the next block is (sched_park_next_block) */
+    uint64_t park_words[SR_PARK_WORDS]; /* the handler's locals, or sched_preempt_answer's answer */
+    uint64_t park_deadline;       /* the deadline of a timed block */
+    /* From here on the host's own, which no save state holds. */
+    jmp_buf  unwind_jmp;         /* unwind point for clean fiber exit */
+    int      has_unwind_jmp;     /* 1 when jump buffer is valid */
+    SrAotReturnBoundaryStack aot_return_boundary_stack; /* native return frames owned by this fiber */
+    /* A thread a direct state restored (state_direct.h): where its host frames start again. */
+    SrResumeFrame *resume_frames; /* owned; freed with the coroutine */
+    uint32_t resume_count;
+    int      resume_pending;      /* its coroutine has not run since the load */
+    int      rt_phase;           /* runtime phase (perf.h) when suspended: attribution
+                                  * must follow the RUNNING context, not the last one
+                                  * to touch the global, or a blocking syscall's tag
+                                  * would be blamed for the code that ran next */
+    int      exec_tier;          /* execution-share state (perf.h sr_exec_slice_end) when suspended */
 } TCB;
+/* How many bytes that is: the comparison of a loaded process with the one that saved reads it from here
+ * (display_smoke/generate.py). */
+extern uint32_t sched_state_thread_host_bytes;
+uint32_t sched_state_thread_host_bytes = (uint32_t)(sizeof(TCB) - offsetof(TCB, unwind_jmp));
 
 static TCB      s_tcb[MAXTHREADS];
 
@@ -275,11 +358,18 @@ static TCB      s_tcb[MAXTHREADS];
  * its handler and restores the outer pair on return; sched_run swaps it per thread. */
 uint32_t sr_import_nid;
 int      sr_import_active;
+SrServiceCall sr_service_call;
 
 static int sched_flight_thread_source(uint32_t index, SrFlightThread *out);
 
 int (*sr_sched_stop_requested)(void) = NULL;
 const SrPauseHost *sr_sched_pause_host = NULL;
+void (*sr_sched_pause_keep_alive)(void) = NULL;
+
+static int sched_backgrounded(void) {
+    return sr_sched_pause_host && sr_sched_pause_host->backgrounded &&
+           sr_sched_pause_host->drain && sr_sched_pause_host->backgrounded();
+}
 
 typedef struct {
     uint32_t vcount;
@@ -298,9 +388,34 @@ static uint64_t s_pause_requested_duration_ms;
 static int s_pause_script_timed;
 static uint64_t s_pause_total_ns;
 static uint64_t s_pause_count;
+/* #4515, #5929: an away period that no pause covered: its background and
+ * foreground edges came in one host poll, so the scheduler never saw the
+ * background level, or the level showed and the guest could not be switched
+ * out (dispatch suspended) before a poll that SDL held until the return. Every
+ * clock read leaves the period out until the next scheduler boundary turns it
+ * into one ordinary hold. */
+static uint64_t s_away_pending_ns;
+/* The away periods the presenter reported while a host event pump was open
+ * (s_host_pump_depth). Whether the pump was held, and when it began and ended, decide how
+ * much of them is still owed, so they wait here until the outermost pump returns
+ * (sched_host_pump_leave). The batch size limits one callback only. Keep every endpoint until
+ * the union is measured, so neither a batch boundary nor a nested poll can fill a gap. */
+#define SCHED_AWAY_BATCH 32u
+static SrAwayPeriod *s_pump_away;
+static size_t s_pump_away_n, s_pump_away_cap;
+static void sched_away_clear(void) {
+    free(s_pump_away);
+    s_pump_away = NULL;
+    s_pump_away_n = s_pump_away_cap = 0u;
+}
+/* Host time before this has already been excluded, reported or seen by the guest: the end of the
+ * last pause, held pump and away period taken, and the last guest clock read
+ * (vtime_take_host_sample). A period never counts anything before it again. */
+static uint64_t s_away_floor_ns;
 /* A host event pump the window system held (#4335, sched_host_pump_leave): how deep the pump
  * calls are nested, and the holds counted so far. */
 static unsigned s_host_pump_depth;
+static int s_host_pump_held;         /* the window system reported a hold in the outermost pump */
 static int s_host_pump_audio_held;   /* audio_hold ran during the outermost pump */
 static uint64_t s_host_block_count;
 static int s_pause_exit_reason;
@@ -371,6 +486,10 @@ static void sched_destroy_thread_coro(TCB *t) {
         t->coro = NULL;
     }
     sr_aot_return_boundary_stack_destroy(&t->aot_return_boundary_stack);
+    free(t->resume_frames);
+    t->resume_frames = NULL;
+    t->resume_count = 0u;
+    t->resume_pending = 0;
 }
 
 /* Heap-owned semantic records survive nonlocal C-frame abandonment. TCB slots
@@ -382,6 +501,9 @@ typedef struct WaitInvocation {
     uint32_t owner_uid, object;
     uint64_t deadline;
     int callback_enabled, result_valid, thread_join;
+    int callback_woke;            /* a callback notification ended the current block */
+    int released;                 /* a block has ended, at released_us of virtual time */
+    uint64_t released_us;
     uint32_t result;
     SrWaitState state;
     SrWaitDetach detach;
@@ -394,7 +516,12 @@ static void sched_wait_record_wake(TCB *owner, int terminal, uint32_t result);
 
 static int      s_ntcb = 0;
 static int      s_cur = -1;      /* index of running thread, -1 = scheduler */
-static int      s_last_pick = -1;/* rotation cursor (file-scope so the selftest can reset it) */
+/* The ready queue. PSP-recorded, pspautotests at 49ed32c, tests/threads/scheduling/
+ * readyqueue.expected and vblankwake.expected: ready threads of one priority run first in, first
+ * out. A thread that becomes ready (woken, started, resumed after a suspension, or given a
+ * priority) goes to the back; one that a better thread interrupted goes on first afterwards. */
+static int64_t  s_ready_back, s_ready_front;   /* last places given at either end */
+static uint64_t s_wait_order;
 /* The thread whose delay wait may not expire in the next scheduling decision
  * (sched_delay_current_dispatching); -1 when none. pick_next clears it once it has promoted. */
 static int      s_hold_expiry = -1;
@@ -403,6 +530,7 @@ static uint32_t s_watchdog_spin_observations;
  * false, an interrupt-disabled state cannot migrate to another guest thread. */
 static int      s_interrupts_enabled = 1;
 static int      s_dispatch_enabled = 1;
+static uint32_t s_dispatch_suspender;      /* UID that last turned dispatch off; 0 outside a thread */
 /* At least one display source period elapsed while the CPU interrupt bit was
  * clear, and its single coalesced delivery has not been credited yet.  This is
  * a flag rather than a count on purpose: the measured resume credit is one
@@ -418,6 +546,7 @@ static int      s_servicing_interrupts;
 static SrCoro  *s_sched_coro = NULL;
 CpuState *s_cpu = NULL;
 static SrSchedThreadExitHook s_thread_exit_hook;
+static SrSchedWaitExpiredHook s_wait_expired_hook;
 /* Read by tools/mem_debug.py: a live debugger refuses CpuState access unless the
  * attached image reports the ABI it was compiled against. */
 const uint32_t sr_cpustate_abi_version __attribute__((used)) = SR_CPUSTATE_ABI_VERSION;
@@ -630,6 +759,8 @@ static void vtime_refresh(void);
 static uint32_t s_pending_vblanks;
 /* Undelivered episodes in the batch detached by scheduler_service_pending. */
 static uint32_t s_vblank_batch_remaining;
+/* In a VBLANK episode: another one follows before any guest thread runs. */
+int sched_vblank_more_owed(void) { return s_vblank_batch_remaining != 0u; }
 #if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
 /* The software scanout snapshot is repeated within a detached VBLANK batch.
  * Reuse its exact observation until a guest interrupt or a host writer can
@@ -650,12 +781,40 @@ static uint64_t s_readout_old_vblanks;
 static uint64_t s_readout_old_clock_us;
 
 static void scheduler_service_pending(void);
+/* VBLANK episodes scheduler_service_pending has handed to the guest, ever. Read only by
+ * sched_vblank_block, which counts how many a wait's own service point delivered (#4656). */
+static uint64_t s_vblank_episodes_served;
 static void sched_auto_load_reset(void);
 static void sched_preempt_timer_arm(void);
 static void sched_preempt_timer_rearm(void);
 static void sched_alarm_reset(void);
+static void scheduler_service_window_timers(void);
 static void scheduler_add_time(uint64_t delta);
 static uint64_t scheduler_deadline_after(uint64_t delta);
+
+static void sched_ready_at_back(TCB *t) {
+    t->state = TH_READY;
+    t->ready_place = ++s_ready_back;
+    t->to_back = 0;
+}
+static void sched_ready_at_front(TCB *t) {
+    if (t->to_back) { sched_ready_at_back(t); return; }
+    t->state = TH_READY;
+    t->ready_place = --s_ready_front;
+}
+/* The thread blocked on obj whose wait began next after `after`'s (NULL: the first). A wake of
+ * all of them readies them in this order. Waits that began together go by slot. */
+static TCB *sched_next_waiter(uint32_t obj, const TCB *after) {
+    TCB *next = NULL;
+    for (int i = 0; i < s_ntcb; i++) {
+        TCB *t = &s_tcb[i];
+        if (t->deleted || t->state != TH_WAIT_OBJ || t->wait_obj != obj) continue;
+        if (after && (t->wait_order < after->wait_order ||
+                      (t->wait_order == after->wait_order && t <= after))) continue;
+        if (!next || t->wait_order < next->wait_order) next = t;
+    }
+    return next;
+}
 
 static TCB *tcb_by_uid(uint32_t uid) {
     for (int i = 0; i < s_ntcb; i++)
@@ -701,6 +860,12 @@ uint32_t sched_guest_stack_floor_above(uint32_t addr) {
         if (t->stack_reservation == 0u || t->stack_released || t->stack_in_partition) continue;
         if (t->stack_base >= addr && t->stack_base < floor) floor = t->stack_base;
     }
+    for (int i = 0; i < s_ntcb; i++) {
+        const TCB *t = &s_tcb[i];
+        for (int k = 0; k < t->extensions; k++)
+            if (!t->under[k].in_partition && t->under[k].base >= addr && t->under[k].base < floor)
+                floor = t->under[k].base;
+    }
     return floor;
 }
 
@@ -712,6 +877,8 @@ int sched_guest_stack_overlaps(uint32_t base, uint32_t end) {
         const TCB *t = &s_tcb[i];
         if (t->stack_reservation == 0u || t->stack_released) continue;
         if (t->stack_base < end && t->stack_base + t->stack_reservation > base) return 1;
+        for (int k = 0; k < t->extensions; k++)
+            if (t->under[k].base < end && t->under[k].base + t->under[k].reservation > base) return 1;
     }
     return 0;
 }
@@ -857,9 +1024,9 @@ int sched_partition_alloc_high(uint32_t size, uint32_t ceiling, uint32_t *base_o
 
 /* The same with the block's low address rounded down to `align` (a power of two; 1 for none), the
  * HighAligned (4) rule measured by PSP-KERNEL-PARTITION-001: (top - size) rounded down. A range
- * that holds the block only unaligned is passed over for the next lower one: inferred, not measured
- * (the measurement had one free range). The block never starts below its range, which would put it
- * over memory in use. */
+ * that holds the block only unaligned is passed over for the next lower one, and of several ranges
+ * that hold it the highest is taken, not the best fit (PSP-KERNEL-PARTITION-003, measured). The
+ * block never starts below its range, which would put it over memory in use. */
 int sched_partition_alloc_high_aligned(uint32_t size, uint32_t align, uint32_t ceiling,
                                        uint32_t *base_out) {
     if (!s_stack_allocator_ready) stack_ranges_reset();
@@ -917,7 +1084,7 @@ void sched_partition_release_high(uint32_t base, uint32_t size) { stack_range_re
  * is NOT compiled into the production binary.
  *
  * What sched_init resets: TCB array, scheduling
- *   counters (s_ntcb, s_cur, s_last_pick, s_tick), s_root_seen, interrupt
+ *   counters (s_ntcb, s_cur, the ready and wait order, s_tick), s_root_seen, interrupt
  *   state, and the sr_timeslice.
  * What sched_init intentionally does NOT reset (they must persist after init
  *   or are owned by the caller):
@@ -957,7 +1124,8 @@ void sched_init(CpuState *cpu) {
     memset(s_tcb, 0, sizeof(s_tcb));
     s_ntcb = 0;
     s_cur = -1;
-    s_last_pick = -1;
+    s_ready_back = s_ready_front = 0;
+    s_wait_order = 0;
     s_hold_expiry = -1;
     s_watchdog_spin_observations = 0;
     s_root_seen = 0;
@@ -973,6 +1141,9 @@ void sched_init(CpuState *cpu) {
     s_pause_script_timed = 0;
     s_pause_total_ns = 0;
     s_pause_count = 0;
+    s_away_pending_ns = 0;
+    sched_away_clear();
+    s_away_floor_ns = 0u;
     s_pause_exit_reason = SR_PAUSE_EXIT_NONE;
     memset(s_pause_refusal_reported, 0, sizeof(s_pause_refusal_reported));
     s_pause_clock_regression_reported = 0;
@@ -1006,6 +1177,10 @@ void sched_request_guest_reset(void) {
 
 void sched_set_thread_exit_hook(SrSchedThreadExitHook hook) {
     s_thread_exit_hook = hook;
+}
+
+void sched_set_wait_expired_hook(SrSchedWaitExpiredHook hook) {
+    s_wait_expired_hook = hook;
 }
 
 int sched_thread_set_gp(uint32_t uid, uint32_t gp) {
@@ -1129,10 +1304,14 @@ void sched_resume_interrupts(uint32_t state) {
      * would be misclassified as enabled time and spuriously advance VCOUNT even
      * though the complete interval elapsed under the mask. */
     int was_enabled = s_interrupts_enabled;
+    int timers_first = 0;
     if (!was_enabled)
         scheduler_progress_time();
     s_interrupts_enabled = 1;
     if (!was_enabled && s_vblank_masked_pending) {
+        /* The window's own VBLANK runs after the timers that came due with it. An episode owed
+         * from before the window is older than both and keeps its place in front. */
+        timers_first = s_pending_vblanks == 0u;
         /* HARDWARE_MEASURED (PSP-3001 / 6.61-ARK, 12/12 trials at each of
          * 4/16.7/30/50 ms): however many source periods elapsed under the mask,
          * resume credits VCOUNT exactly ONE -- +1 when one period crossed, +1
@@ -1155,9 +1334,10 @@ void sched_resume_interrupts(uint32_t state) {
     }
     if (was_enabled)
         scheduler_progress_time();
+    if (timers_first) scheduler_service_window_timers();
     scheduler_latch_due_events();
     scheduler_service_pending();
-    sched_preempt();
+    (void)sched_preempt_answer(0u);   /* the call's last act, and its answer */
 }
 
 int sched_interrupts_enabled(void) {
@@ -1174,24 +1354,44 @@ int sched_is_intr_context(void) {
     return s_cur < 0;
 }
 
+/* A guest handler that a PSP runs in an interrupt, called from a thread's own import (a GE signal
+ * handler, hle_route.c): between the two calls it is an interrupt episode like the scheduler's own.
+ * No thread switch and no other interrupt comes before the handler returns. The caller makes the
+ * switch the handler owes (sched_preempt) once its own state allows one. */
+SrSchedHandlerFrame sched_interrupt_handler_enter(void) {
+    const SrSchedHandlerFrame frame = { s_cur, s_servicing_interrupts };
+    s_cur = -1;
+    s_servicing_interrupts = 1;
+    return frame;
+}
+
+void sched_interrupt_handler_leave(SrSchedHandlerFrame frame) {
+    s_cur = frame.cur;
+    s_servicing_interrupts = frame.servicing;
+}
+
 uint32_t sched_suspend_dispatch(void) {
     if (!s_interrupts_enabled) return 0x80020066u; /* SCE_KERNEL_ERROR_CPUDI */
     uint32_t previous = s_dispatch_enabled ? 1u : 0u;
     s_dispatch_enabled = 0;
+    s_dispatch_suspender = sched_current_uid();
     return previous;
 }
 
 uint32_t sched_resume_dispatch(uint32_t state) {
     if (!s_interrupts_enabled) return 0x80020066u; /* SCE_KERNEL_ERROR_CPUDI */
     s_dispatch_enabled = state ? 1 : 0;
-    if (s_dispatch_enabled) {
-        sched_preempt();
-    }
+    if (s_dispatch_enabled) return sched_preempt_answer(0u);
+    s_dispatch_suspender = sched_current_uid();
     return 0u;
 }
 
 int sched_dispatch_enabled(void) {
     return s_dispatch_enabled;
+}
+
+int sched_current_suspended_dispatch(void) {
+    return s_cur >= 0 && !s_dispatch_enabled && s_dispatch_suspender == s_tcb[s_cur].uid;
 }
 
 /* Is the CPU in a state where a thread is allowed to enter a genuine wait?
@@ -1345,7 +1545,7 @@ static void sched_dump_thread_detail(const TCB *t) {
                  sched_nid_label(t->last_import_nid, nl, sizeof nl), t->last_import_ret,
                  t->last_import_repeats);
     if (obj[0] || blocked[0] || last[0])
-        fprintf(stderr, "    uid=0x%x waits%s%s%s;%s\n", t->uid, obj[0] || blocked[0] ? "" : " -",
+        nk_guest_log("    uid=0x%x waits%s%s%s;%s\n", t->uid, obj[0] || blocked[0] ? "" : " -",
                 obj, blocked, last[0] ? last : " no import returned yet");
     (void)nb; (void)nl;
 }
@@ -1502,7 +1702,22 @@ int sr_vblank_subintr(uint32_t no, uint32_t *handler, uint32_t *arg);
  * paced idle loop resets it every iteration and can never approach it. */
 #define SCHED_IDLE_NO_PROGRESS_LIMIT 64
 
+/* A guest VBLANK handler may ready a thread, so while one is enabled an idle run with no other wake
+ * source goes on, for this many guest VBLANKs on which a handler ran and no thread became ready
+ * (#5926). They count from the last moment a thread ran or another wake source was still ahead: that
+ * source's own handler may have told the VBLANK handler to wake somebody. Then the run ends under the
+ * same name as without a handler: a handler that wakes nobody must not turn a deadlock into an endless
+ * wait. The exception is a handler that itself sets an alarm at least once every 64 VBLANKs: each alarm
+ * starts the count again, so a game stuck like that goes on without the name GUEST_DEADLOCK, as with a
+ * timer that repeats. A pass can deliver a VBLANK before the alarm in it, so the limit can be up to two
+ * VBLANKs short. The count is of guest VBLANKs, never of host time.
+ * The bound is this runtime's, not the PSP's, where such a program would wait for ever. */
+#define SCHED_IDLE_HANDLER_VBLANK_LIMIT SCHED_IDLE_NO_PROGRESS_LIMIT
+
 static uint64_t s_vbl_count = 0;     /* vblanks delivered so far */
+static uint32_t s_vbl_handler_count; /* ...of them, those on which a guest VBLANK handler ran */
+static uint32_t s_vbl_handler_mark;  /* ...and how many of those there were when a thread last ran or more
+                                      * than a handler was ahead */
 /* Guest-time stamp of the most recent delivered VBLANK. Retained separately from
  * the scheduled source edge for diagnostics and the interrupt-masked scope rule. */
 static uint64_t s_vbl_last_us = 0;
@@ -1541,7 +1756,9 @@ static uint32_t sr_rt_current_uid(void) {
  * waited exactly the remainder of the period in progress, and advanced VCOUNT by
  * exactly 1 -- never 0, and never 2 even when two whole edges had been missed.
  * A late caller is not owed the edges it slept through. So there is no such
- * latch, and no TCB field to back one.
+ * latch. (sceDisplayWaitVblankStartMulti does remember where the thread's last
+ * VBLANK wait ended; that never lets it return without blocking either. See
+ * sched_wait_vblank_periods.)
  *
  * The source itself is not memoryless, though. Edges are latched at a service
  * point, so an edge that falls due during a stretch with no service point stays
@@ -1574,14 +1791,30 @@ static void sched_vblank_block(void) {
      * scheduler_progress_time(): in turbo the latter injects its fixed quantum, and an
      * observation point must not move the turbo clock. In paced mode the two are the
      * same host-clock sample and latch. */
+    const uint64_t served_before = s_vblank_episodes_served;
     vtime_refresh();
     scheduler_service_pending();
+    /* Counters only (#4656): a service point that delivered a VBLANK here found it due and not yet
+     * delivered, so the caller waits for the next edge, a period more than it would have if that
+     * edge had been delivered when it came due. The count reads no state the wait uses. */
+    if (sr_perf_enabled)
+        sr_perf_vblank_wait(sched_current_uid(), (uint32_t)(s_vblank_episodes_served - served_before));
     sched_block_on(VBLANK_WAIT_OBJ);
+}
+
+/* A VBLANK wait of the running thread ends: the next multi-period wait counts from this VCOUNT.
+ * VCOUNT, not s_vbl_count: a caller already inside the VBLANK interval returns when the edge was
+ * latched, which can be before the episode is delivered. */
+static void sched_vblank_wait_ended(void) {
+    if (s_cur < 0 || s_cur >= s_ntcb) return;
+    s_tcb[s_cur].vblank_waited = 1;
+    s_tcb[s_cur].vblank_wait_vcount = sr_display_vcount();
 }
 
 /* sceDisplayWaitVblankStart: block until the NEXT vblank start edge, always. */
 void sched_wait_vblank_start(void) {
     sched_vblank_block();
+    sched_vblank_wait_ended();
 }
 
 /* sceDisplayWaitVblank: identical, except that a caller already inside the
@@ -1592,9 +1825,11 @@ int sched_wait_vblank(void) {
         /* The caller reached its display wait: its 60 FPS logic update ends here as at a wait
          * that blocks (sched_vblank_block), or late pad sampling would drop it unmeasured. */
         sr_enhancement_update_waits();
+        sched_vblank_wait_ended();
         return 1;
     }
     sched_vblank_block();
+    sched_vblank_wait_ended();
     return 0;
 }
 
@@ -1622,6 +1857,7 @@ int sched_wait_vblank_cb(int wait_start) {
             /* Met by a callback that ran across a VBLANK before any wait here: the caller's update
              * ends at this display wait all the same (sched_vblank_block ends it otherwise). */
             if (!waited) sr_enhancement_update_waits();
+            sched_vblank_wait_ended();
             return 0;
         }
 
@@ -1632,6 +1868,31 @@ int sched_wait_vblank_cb(int wait_start) {
         sched_set_current_cb_wait(0);
         if (returned_in_vblank) return 1;
     }
+}
+
+/* sceDisplayWaitVblankStartMulti[CB](periods): return at the VBLANK start `periods` after the one
+ * the thread's last VBLANK wait ended in, whatever that wait was, and after at least one VBLANK.
+ * A frame that took 1.3 periods of work is therefore still shown after 2. A thread that has not
+ * waited for a VBLANK yet returns at the next one. pspautotests tests/display/multiphase.expected
+ * (recorded on a PSP). The caller has checked the count and the wait context. Returns 0, or -1
+ * when there is no current thread. */
+int sched_wait_vblank_periods(uint32_t periods, int callbacks) {
+    if (s_cur < 0 || s_cur >= s_ntcb) return -1;
+    /* VCOUNT then counts every period that began before this call, its episode delivered or not. */
+    vtime_refresh();
+    const TCB *t = &s_tcb[s_cur];
+    const uint32_t from = t->vblank_wait_vcount;
+    const uint32_t passed = sr_display_vcount() - from;
+    const uint32_t target = sr_display_vcount() +
+                            (t->vblank_waited && passed < periods ? periods - passed : 1u);
+    /* VCOUNT decides, not the number of waits: the thread can resume after more than one VBLANK,
+     * behind a stronger one, and a callback-aware wait can return without blocking, when a callback
+     * ran across the delivery of an edge that VCOUNT had counted before this call. */
+    do {
+        if (!callbacks) sched_wait_vblank_start();
+        else if (sched_wait_vblank_cb(1) < 0) return -1;
+    } while ((int32_t)(sr_display_vcount() - target) < 0);
+    return 0;
 }
 
 /* ---- virtual time ------------------------------------------------------------------------
@@ -1655,14 +1916,46 @@ static uint64_t s_det_slice_us = SCHED_DET_SLICE_US_DEFAULT;
 static uint64_t s_clock_epoch_ns;
 static uint64_t s_vbl_next_ns;       /* absolute SDL monotonic deadline */
 static uint32_t s_vbl_period_rem;    /* rational-period remainder, denominator 60000 */
-static uint32_t s_vtime_period_rem;  /* turbo-mode microsecond remainder, denominator 60000 */
 static uint64_t s_vbl_next_us = 0;   /* guest-time deadline for the next VBLANK source event */
 static uint32_t s_vbl_event_period_rem; /* 59.94 Hz event period carry, denominator 60000 */
 
-/* The host's monotonic clock and precise sleep (SCHED_HOST_SDL3 at the includes says which). */
-#if SCHED_HOST_SDL3
-static uint64_t sched_host_clock_ns(void) { return SDL_GetTicksNS(); }
-static void sched_host_delay_ns(uint64_t ns) { SDL_DelayPrecise(ns); }
+/* The host's monotonic clock and precise sleep (NK_HOST_THREADS at the includes says which). */
+#if NK_HOST_THREADS || defined(SR_HOST_DELAY_NS)
+extern uint64_t SR_HOST_CLOCK(void);
+#endif
+#if NK_HOST_THREADS
+static uint64_t sched_host_clock_ns(void) { return SR_HOST_CLOCK(); }
+
+/* SDL_DelayPrecise sleeps in 1 ms steps, learns from them how late this host wakes, and spins for
+ * the last part: about 15 sleeps for a VBLANK period, each a system call and a timer interrupt
+ * (#4668). Where s_host_long_sleep is set, one sleep covers all but the last SCHED_DELAY_END_NS and
+ * nk_delay_precise does the rest: 3 sleeps.
+ *
+ * It is set on Linux and Android, once the scheduler's thread has the nice value SDL asks for at
+ * high priority, SCHED_LONG_SLEEP_NICE, read back from the host: on Android SDL reports success
+ * whatever the thread was granted (#4578).
+ * Measured on Linux 6.18 (x86-64), the 99th percentile of how late a wait ended: with every core
+ * busy at nice -10, 47 us against 25 us for the steps (5 ms waits), and on an idle host 114 us
+ * against 41 us (16.7 ms waits). At nice 0 with every core busy a long sleep ended over 1 ms late
+ * in 9 % of the waits, the steps in under 1 %, so without the priority the steps stay. Neither a
+ * nice value between the two nor another host is measured, so those keep them too. */
+enum { SCHED_DELAY_END_NS = 2000000, SCHED_LONG_SLEEP_NICE = -10 };
+static int s_host_long_sleep;
+
+static void sched_host_delay_ns(uint64_t ns) {
+    if (s_host_long_sleep && ns > SCHED_DELAY_END_NS + 1000000u) {
+        const uint64_t until = sched_host_clock_ns() + ns;
+        nk_delay_ns(ns - SCHED_DELAY_END_NS);
+        const uint64_t now = sched_host_clock_ns();
+        if (now >= until) return;
+        ns = until - now;
+    }
+    nk_delay_precise(ns);
+}
+#elif defined(SR_HOST_DELAY_NS)
+extern void SR_HOST_DELAY_NS(uint64_t ns);
+static uint64_t sched_host_clock_ns(void) { return SR_HOST_CLOCK(); }
+static void sched_host_delay_ns(uint64_t ns) { SR_HOST_DELAY_NS(ns); }
 #elif defined(_WIN32)
 /* No SDL3 on Windows: the performance counter, and Sleep, which counts whole milliseconds and
  * wakes on the system timer's tick, so the last millisecond yields the core until the deadline. */
@@ -1710,8 +2003,131 @@ static void sched_host_delay_ns(uint64_t ns) {
  * outside this translation unit can redirect the runtime clock, and the production
  * path is the NULL branch (a plain sched_host_clock_ns call). */
 static uint64_t (*s_host_ns_fn)(void) = NULL;
+
+static uint64_t sat_add_u64(uint64_t a, uint64_t b) { return b > UINT64_MAX - a ? UINT64_MAX : a + b; }
+
+static int sched_away_by_start(const void *a, const void *b) {
+    const SrAwayPeriod *x = a, *y = b;
+    return (x->start_ns > y->start_ns) - (x->start_ns < y->start_ns);
+}
+
+/* The host time in `list` that is owed: the measure of the union of its intervals, cut at
+ * `floor`, minus what lies inside the hold [hold_lo, hold_hi) when has_hold (a held pump took
+ * that whole interval out already). Nothing is counted twice and nothing outside the list is
+ * counted. The list is sorted by start in place. */
+static uint64_t sched_away_owed_ns(SrAwayPeriod *list, size_t n, uint64_t floor_ns,
+                                   int has_hold, uint64_t hold_lo, uint64_t hold_hi) {
+    if (n > 1u) qsort(list, n, sizeof(*list), sched_away_by_start);
+    uint64_t owed = 0u, cur_lo = 0u, cur_hi = 0u;
+    int open = 0;
+    for (size_t i = 0u; i <= n; i++) {
+        uint64_t lo = 0u, hi = 0u;
+        if (i < n) {
+            lo = list[i].start_ns > floor_ns ? list[i].start_ns : floor_ns;
+            hi = list[i].end_ns;
+            if (hi <= lo) continue;
+        }
+        if (open && (i == n || lo > cur_hi)) {
+            uint64_t len = cur_hi - cur_lo;
+            if (has_hold) {
+                const uint64_t ol = cur_lo > hold_lo ? cur_lo : hold_lo;
+                const uint64_t oh = cur_hi < hold_hi ? cur_hi : hold_hi;
+                if (oh > ol) len -= oh - ol;
+            }
+            owed = sat_add_u64(owed, len);
+            open = 0;
+        }
+        if (i == n) break;
+        if (!open) { cur_lo = lo; cur_hi = hi; open = 1; }
+        else if (hi > cur_hi) cur_hi = hi;
+    }
+    return owed;
+}
+
+static void sched_away_settle(int held, uint64_t entry, uint64_t leave) {
+    if (!s_pause_active) {
+        const uint64_t owed = sched_away_owed_ns(s_pump_away, s_pump_away_n, s_away_floor_ns,
+                                                 held, entry, leave);
+        s_away_pending_ns = sat_add_u64(s_away_pending_ns, owed);
+        if (leave > s_away_floor_ns) s_away_floor_ns = leave;
+        for (size_t i = 0; i < s_pump_away_n; i++)
+            if (s_pump_away[i].end_ns > s_away_floor_ns) s_away_floor_ns = s_pump_away[i].end_ns;
+    }
+    s_pump_away_n = 0u;
+}
+
+/* Drain the presenter's reports. An active pause already covers them. Otherwise settle the
+ * full union at once outside a pump, or after the outermost pump's hold is known. */
+static void sched_away_take(void) {
+    if (!sr_sched_pause_host || !sr_sched_pause_host->take_away_periods) return;
+    SrAwayPeriod got[SCHED_AWAY_BATCH];
+    unsigned n;
+    do {
+        n = sr_sched_pause_host->take_away_periods(got, SCHED_AWAY_BATCH);
+        if (!n || s_pause_active) continue;
+        if (n > SCHED_AWAY_BATCH) {
+            fprintf(stderr, "SR_PAUSE: presenter returned more away periods than requested\n");
+            exit(EXIT_FAILURE);
+        }
+        if (s_pump_away_cap - s_pump_away_n < n) {
+            const size_t cap = s_pump_away_cap ? 2u * s_pump_away_cap : SCHED_AWAY_BATCH;
+            SrAwayPeriod *more = cap <= SIZE_MAX / sizeof(*more)
+                ? realloc(s_pump_away, cap * sizeof(*more)) : NULL;
+            if (!more) {
+                fprintf(stderr, "SR_PAUSE: cannot store the pump's away periods\n");
+                exit(EXIT_FAILURE);
+            }
+            s_pump_away = more;
+            s_pump_away_cap = cap;
+        }
+        memcpy(s_pump_away + s_pump_away_n, got, n * sizeof(*got));
+        s_pump_away_n += n;
+    } while (n == SCHED_AWAY_BATCH);
+    if (!s_host_pump_depth && s_pump_away_n) sched_away_settle(0, 0u, 0u);
+}
+
+static int sched_away_pending(void) {
+    sched_away_take();
+    return s_away_pending_ns != 0u;
+}
+
+/* The host clock before any away time is taken out of it. */
+static uint64_t host_raw_ns(void) { return s_host_ns_fn ? s_host_ns_fn() : sched_host_clock_ns(); }
+
+static uint64_t host_adjusted_ns(uint64_t now) {
+    return now > s_away_pending_ns ? now - s_away_pending_ns : 0u;
+}
+
+/* The PC slept (#5658). On Windows the host clock counts on through a sleep, so the first read
+ * after a night finds hours that nobody played, a VBLANK owed for each 1/60 second of them, and
+ * every alarm and timer call. Host time this long since the last guest clock read, with no pause,
+ * held pump or reported away period to explain it, is taken out like an away period: the guest
+ * goes on where it stood, after one hold. Every read outside a pump and the pause looks for it
+ * first, so no anchor ever moves with the jump. A run stopped for as long in any other way (a
+ * debugger, a host thread that got no CPU) looks the same and is treated the same. A shorter gap
+ * stays guest time and is caught up, as always: ten seconds are 600 VBLANKs, soon delivered.
+ * Only the paced clock has anything to take out: the turbo and the deterministic clock never read
+ * the host's, so a sleep adds nothing to them, and nothing moves the floor while they play. */
+#define SCHED_HOST_SLEEP_NS 10000000000u
+
+static void sched_host_sleep_take(uint64_t raw) {
+    if (s_pace_on <= 0) return;
+    if (!s_away_floor_ns || raw <= s_away_floor_ns) return;   /* no guest read yet, or none since */
+    const uint64_t gap_ns = raw - s_away_floor_ns;
+    if (gap_ns < SCHED_HOST_SLEEP_NS) return;
+    s_away_pending_ns = sat_add_u64(s_away_pending_ns, gap_ns);
+    s_away_floor_ns = raw;
+    fprintf(stderr, "SR_PAUSE: the host clock went on by %llu s with no guest running (the PC slept, or "
+                    "the run was stopped); the guest is paused for it\n",
+            (unsigned long long)(gap_ns / 1000000000u));
+    fflush(stderr);
+}
+
 static uint64_t host_now_ns(void) {
-    return s_host_ns_fn ? s_host_ns_fn() : sched_host_clock_ns();
+    const uint64_t now = host_raw_ns();
+    sched_away_take();
+    if (!s_host_pump_depth && !s_pause_active) sched_host_sleep_take(now);
+    return host_adjusted_ns(now);
 }
 
 /* ---- fast forward (recomp.h) -----------------------------------------------------------
@@ -1720,29 +2136,57 @@ static uint64_t host_now_ns(void) {
  * and pace_ns() is host_now_ns() exactly, so a run that never uses it paces as before. A
  * speed change re-anchors at the current paced time, so guest time stays continuous and only
  * its rate changes. The pause runs at speed 1, so its host-interval anchor shifts stay exact.
- * Waits convert a paced interval back to host time with pace_to_host_ns(). */
+ * Waits convert a paced interval back to host time with pace_to_host_ns().
+ *
+ * One VBLANK period of guest time takes s_pace_period3 of host time, in thirds of a nanosecond,
+ * so the PSP's own 1001/60 ms is a whole number. It is the PSP's except while the pace follows
+ * the screen (pace_follow_screen, #5856); guest time counts 60000/1001 VBLANKs a second always. */
+#define PACE_PSP_PERIOD3 50050000u
+static uint32_t s_pace_period3 = PACE_PSP_PERIOD3;
+static int      s_pace_follows;   /* the period is the screen's, whatever `lean` makes of it */
 static uint32_t s_ff_speed = 1u;
+static uint32_t s_ff_setting = SCHED_FAST_FORWARD_SPEED;   /* what the keys turn on (pace_setup) */
 static uint64_t s_ff_host_anchor_ns;
 static uint64_t s_ff_pace_anchor_ns;
 static uint32_t s_ff_epoch;
 
 static uint64_t pace_ns_at(uint64_t host_ns) {
-    if (s_ff_speed == 1u && s_ff_pace_anchor_ns == s_ff_host_anchor_ns) return host_ns;
-    const uint64_t since = host_ns > s_ff_host_anchor_ns ? host_ns - s_ff_host_anchor_ns : 0u;
+    if (s_ff_speed == 1u && s_pace_period3 == PACE_PSP_PERIOD3 &&
+        s_ff_pace_anchor_ns == s_ff_host_anchor_ns) return host_ns;
+    uint64_t since = host_ns > s_ff_host_anchor_ns ? host_ns - s_ff_host_anchor_ns : 0u;
+    if (s_pace_period3 != PACE_PSP_PERIOD3)
+        since = since / s_pace_period3 * PACE_PSP_PERIOD3 +
+                since % s_pace_period3 * PACE_PSP_PERIOD3 / s_pace_period3;
     return s_ff_pace_anchor_ns + since * s_ff_speed;
 }
 
 static uint64_t pace_ns(void) { return pace_ns_at(host_now_ns()); }
 
+/* Rounded up while the pace follows the screen: a wait that ended a nanosecond short of a VBLANK
+ * would find it not due and wait out the next period too. */
 static uint64_t pace_to_host_ns(uint64_t pace_interval_ns) {
-    return pace_interval_ns / s_ff_speed;
+    const uint64_t ns = pace_interval_ns / s_ff_speed;
+    if (s_pace_period3 == PACE_PSP_PERIOD3) return ns;
+    const uint64_t whole = ns / PACE_PSP_PERIOD3;
+    if (whole >= UINT64_MAX / s_pace_period3) return UINT64_MAX;
+    return whole * s_pace_period3 +
+           (ns % PACE_PSP_PERIOD3 * s_pace_period3 + PACE_PSP_PERIOD3 - 1u) / PACE_PSP_PERIOD3;
+}
+
+/* Before the rate changes: guest time goes on from where it stands. */
+static void pace_rebase(void) {
+    const uint64_t host = host_now_ns();
+    s_ff_pace_anchor_ns = pace_ns_at(host);
+    s_ff_host_anchor_ns = host;
 }
 
 static void pace_set_speed(uint32_t speed) {
     if (speed == s_ff_speed) return;
-    const uint64_t host = host_now_ns();
-    s_ff_pace_anchor_ns = pace_ns_at(host);
-    s_ff_host_anchor_ns = host;
+    /* Input read by an event pump can change the speed before the pump returns. A sleep inside
+     * that pump is taken out here, or the anchor below would keep it as guest time. A held pump
+     * takes its whole interval out itself. */
+    if (s_host_pump_depth && !s_host_pump_held && !s_pause_active) sched_host_sleep_take(host_raw_ns());
+    pace_rebase();
     if (g_ace_on && speed == 1u) {
         /* Owed episodes and any as-yet unlatched edges through this
          * virtual time came from the old pace. Delivery still runs normally. */
@@ -1755,7 +2199,328 @@ static void pace_set_speed(uint32_t speed) {
     /* The preemption timer's deadline is a host time converted at the old speed. */
     sched_preempt_timer_rearm();
     ace_note_fast_forward(speed > 1u);
-    fprintf(stderr, "FAST_FORWARD: %s\n", speed > 1u ? "on" : "off");
+    if (speed > 1u) fprintf(stderr, "FAST_FORWARD: on %ux\n", (unsigned)speed);
+    else fprintf(stderr, "FAST_FORWARD: off\n");
+}
+
+/* SR_FAST_FORWARD_SPEED: a whole number, taken to the nearest of SCHED_FAST_FORWARD_MIN to _MAX;
+ * unset or empty is the default. Returns 0 for a text that is not a number, which keeps it too. */
+static int sched_ff_speed_parse(const char *text, uint32_t *speed) {
+    *speed = SCHED_FAST_FORWARD_SPEED;
+    if (!text || !text[0]) return 1;
+    char *end = NULL;
+    const long v = strtol(text, &end, 10);
+    if (end == text || *end != '\0') return 0;
+    *speed = v < (long)SCHED_FAST_FORWARD_MIN ? SCHED_FAST_FORWARD_MIN
+           : v > (long)SCHED_FAST_FORWARD_MAX ? SCHED_FAST_FORWARD_MAX : (uint32_t)v;
+    return 1;
+}
+
+static void sched_ff_setup(void) {
+    const char *text = getenv("SR_FAST_FORWARD_SPEED");
+    const int number = sched_ff_speed_parse(text, &s_ff_setting);
+    char used[16];
+    snprintf(used, sizeof used, "%u", (unsigned)s_ff_setting);
+    if (text && text[0] && strcmp(text, used) != 0)
+        fprintf(stderr, "SR_FAST_FORWARD_SPEED: '%.16s' is not %s; %sx is used\n", text,
+                number ? "2 to 8" : "a number from 2 to 8", used);
+}
+
+/* ---- one step of the game on one refresh of the screen (#5856) -------------------------------
+ * A PSP shows 60000/1001 pictures a second and most screens 60, so about every 17 seconds one
+ * picture stays on the screen for two refreshes. In an Enhanced or Ace run one VBLANK period then
+ * takes the screen's own period times a whole number, when that is within 0.6 % of the PSP's. Only
+ * the host time of guest time changes; the sound goes with it (audio_rate).
+ *
+ * The screen is measured, because the rate its mode names can be rounded. The presenter reports
+ * when each picture was handed over and when it reached the screen (SrPauseHost.take_shown). The
+ * second lies on the screen's refreshes whatever the game's pace is; the first only repeats that
+ * pace. The mode's rate serves to count the refreshes between two pictures, and a line through
+ * (refreshes, time) gives the period. It counts once it covers SCREEN_SPAN_NS and the pictures lie
+ * on it, and it is fitted again each time that much more has passed.
+ *
+ * An equal rate alone would hold the pictures wherever they were against the refreshes, and just
+ * before one a little jitter shows every few pictures late, for good. So the pace also leans
+ * towards handing them over two thirds of a period ahead of a refresh (`lean`, at most 0.1 %).
+ *
+ * With one refresh a VBLANK the pictures that wait for the screen never get fewer by themselves: one
+ * late picture, or an unlucky start, would leave every later one a whole refresh longer in the queue.
+ * So the lean counts the whole wait, and works a refresh too many off in about half a minute; no
+ * picture stays longer for it, since the next one is always waiting. Some screens hold every picture
+ * longer (a compositor, or a GPU that needs most of a refresh). There the wait does not get shorter:
+ * a picture handed over on time misses its refresh. Two such misses at the same wait within a minute,
+ * with no picture shown sooner, make that wait the least this screen has (`least`), and the pace
+ * keeps two thirds of a period above it, or half of the room the queue has left. That is no fact for
+ * good: a heavy scene ends. A picture shown sooner disproves it, and after ten minutes the pace tries
+ * without it. Where the screen still holds pictures, that try costs a missed refresh, so each one
+ * that fails doubles the time to the next. Pictures that come less often than the refreshes empty
+ * the queue themselves; for them only the place between two refreshes counts.
+ *
+ * A screen with a variable rate shows a picture when it comes, so it measures as the pace itself:
+ * a period within SCREEN_SAME of the PSP's is not followed. Pictures off the line, a period that
+ * moves by more than SCREEN_MOVED while it is followed, and another screen, mode or swapchain all
+ * put the PSP's period back in force, and the measurement starts over. */
+#define SCREEN_SPAN_NS 4000000000ull
+#define SCREEN_GAP_NS   500000000ull   /* without a picture for longer, the count starts over */
+#define SCREEN_FOLLOW 0.006
+#define SCREEN_SAME   0.0001
+#define SCREEN_MOVED  0.0002
+#define SCREEN_LEAN_MAX 0.001
+#define SCREEN_LEAN_NS 8e9             /* a phase error is worked off at this rate */
+#define SCREEN_AHEAD (2.0 / 3.0)       /* refreshes a picture should wait, above the least */
+#define SCREEN_NOISE (1.0 / 32.0)      /* refreshes by which two equal waits may measure apart */
+#define SCREEN_SAME_WAIT 0.15          /* two misses this near each other are at the same wait */
+#define SCREEN_MISS_NS   60000000000ull   /* a miss this long ago says nothing any more */
+#define SCREEN_RETRY_NS 600000000000ull   /* the first try without a least wait comes after this */
+enum { SCREEN_PICTURES = 2048, SCREEN_MIN_PICTURES = 50, SCREEN_NEWEST = 8, SCREEN_STRAYS_IN_A_ROW = 8 };
+
+typedef struct {
+    SrScreen screen;
+    SrShown  pic[SCREEN_PICTURES];
+    uint64_t refresh[SCREEN_PICTURES];   /* the refresh each was shown on, counted from the first */
+    unsigned n, fitted, strays, strays_in_a_row;   /* fitted: pictures the last fit saw */
+    uint64_t next_fit_ns;
+    double   period_ns;                  /* what the pace follows; 0: nothing */
+    double   first_ns;                   /* the period it began to follow */
+    double   lean;                       /* the share the pace is slower by, to move the phase */
+    double   missed;                     /* the wait at which one last missed its refresh; 0: none */
+    uint64_t missed_ns;                  /* when that was */
+    double   least;                      /* the shortest wait this screen has, in refreshes; 0: none known */
+    uint64_t retry_ns, retry_after_ns;   /* when to try without it; how long after the next */
+} ScreenMeter;
+static ScreenMeter s_screen;
+
+static void screen_restart(ScreenMeter *m) {
+    m->n = m->fitted = m->strays = m->strays_in_a_row = 0u;
+    m->lean = 0.0;
+}
+
+static void screen_forget(ScreenMeter *m) {
+    screen_restart(m);
+    m->period_ns = 0.0;
+}
+
+/* The refreshes of the screen in one VBLANK period. */
+static double screen_refreshes(double period_ns) {
+    return (double)(unsigned)((double)PACE_PSP_PERIOD3 / 3.0 / period_ns + 0.5);
+}
+
+/* Least squares over the pictures. Returns the period, or 0 when they do not lie on one, and in
+ * *wait how long the pictures now wait for the screen, in periods: the place between two refreshes
+ * from all since the last fit. */
+static double screen_fit(const ScreenMeter *m, double *wait) {
+    const double n = (double)m->n, named = (double)m->screen.period_ns;
+    const uint64_t t0 = m->pic[0].shown_ns, r0 = m->refresh[0];
+    double mx = 0.0, my = 0.0, sxx = 0.0, sxy = 0.0, off = 0.0;
+    for (unsigned i = 0; i < m->n; i++) {
+        mx += (double)(m->refresh[i] - r0) / n;
+        my += (double)(m->pic[i].shown_ns - t0) / n;
+    }
+    for (unsigned i = 0; i < m->n; i++) {
+        const double x = (double)(m->refresh[i] - r0) - mx;
+        sxx += x * x;
+        sxy += x * ((double)(m->pic[i].shown_ns - t0) - my);
+    }
+    const double period = sxy / sxx;
+    for (unsigned i = 0; i < m->n; i++) {
+        const double y = (double)(m->pic[i].shown_ns - t0) - my -
+                         period * ((double)(m->refresh[i] - r0) - mx);
+        off += y * y;
+    }
+    /* The pictures' distance from the line: 1 ms, or an eighth of a short period. */
+    const double limit = named / 8.0 < 1e6 ? named / 8.0 : 1e6;
+    if (off / n > limit * limit || period < named * 0.98 || period > named * 1.02) return 0.0;
+
+    /* The phase is a position on a circle: each picture's is taken as near the first one's as it
+     * goes, so that pictures on both sides of a refresh do not average out to the middle. */
+    double base = 0.0, sum = 0.0, waits = 0.0;
+    for (unsigned i = m->fitted; i < m->n; i++) {
+        double p = ((double)(int64_t)(m->pic[i].queued_ns - t0) - my) / period + mx;
+        if (i + SCREEN_NEWEST >= m->n) waits += (double)(m->refresh[i] - r0) - p;
+        if (i == m->fitted) base = p;
+        p -= base;
+        p -= (double)(int64_t)p;
+        sum += p > 0.5 ? p - 1.0 : p < -0.5 ? p + 1.0 : p;
+    }
+    double at = base + sum / (double)(m->n - m->fitted);
+    at -= (double)(int64_t)at;
+    const double ahead = at > 0.0 ? 1.0 - at : -at;
+    /* The whole refreshes before that one, as the newest pictures have them: a missed refresh or a
+     * dropped picture changes their number, and a mean over both sides of that is neither. */
+    const double whole = waits / (double)SCREEN_NEWEST - ahead;
+    *wait = ahead + (whole > 0.0 ? (double)(unsigned)(whole + 0.5) : 0.0);
+    return period;
+}
+
+/* How long the pictures should wait, in refreshes. Where the queue has no room for two thirds of a
+ * refresh above the least wait, half of the room there is: a full queue drops pictures. */
+static double screen_target(const ScreenMeter *m) {
+    double ahead = SCREEN_AHEAD;
+    const double half = ((double)m->screen.room - m->least) / 2.0;
+    if (m->screen.room && half < ahead) ahead = half > 0.0 ? half : 0.0;
+    return m->least + ahead;
+}
+
+/* Too long a wait: a longer period brings the next pictures nearer to their refresh. */
+static void screen_set_lean(ScreenMeter *m, double excess) {
+    m->lean = excess * m->period_ns / SCREEN_LEAN_NS;
+    if (m->lean > SCREEN_LEAN_MAX) m->lean = SCREEN_LEAN_MAX;
+    if (m->lean < -SCREEN_LEAN_MAX) m->lean = -SCREEN_LEAN_MAX;
+}
+
+static void screen_measure(ScreenMeter *m) {
+    double wait = 0.0;
+    const double period = m->n - m->fitted >= SCREEN_MIN_PICTURES && m->strays * 10u <= m->n
+                              ? screen_fit(m, &wait) : 0.0;
+    const double pace = screen_refreshes(period > 0.0 ? period : 1e9) * period * 3.0 / PACE_PSP_PERIOD3 - 1.0;
+    const double moved = m->period_ns > 0.0 ? period / m->first_ns - 1.0 : 0.0;
+    m->strays = 0u;
+    if (period <= 0.0 || pace < -SCREEN_FOLLOW || pace > SCREEN_FOLLOW ||
+        moved < -SCREEN_MOVED || moved > SCREEN_MOVED ||
+        (m->period_ns <= 0.0 && pace > -SCREEN_SAME && pace < SCREEN_SAME)) {
+        screen_forget(m);
+        return;
+    }
+    if (m->period_ns <= 0.0) m->first_ns = period;
+    m->period_ns = period;
+    /* The load may have gone that held the pictures. Where it has not, one more miss at the same wait
+     * brings the least wait back. */
+    if (m->least > 0.0 && m->pic[m->n - 1u].shown_ns >= m->retry_ns) {
+        m->missed = m->least;
+        m->missed_ns = m->pic[m->n - 1u].shown_ns;
+        m->least = 0.0;
+    }
+    /* Below the least wait there is only the way up: the short way across a refresh is the uneven
+     * picture this is here to avoid. */
+    double above = wait - m->least;
+    const int every = (m->refresh[m->n - 1u] - m->refresh[m->fitted]) * 2u < (m->n - m->fitted) * 3u;
+    if (!every) {
+        above -= (double)(int64_t)above;
+        if (above < 0.0) above += 1.0;
+    }
+    m->fitted = m->n;
+    screen_set_lean(m, above + m->least - screen_target(m));
+}
+
+static double screen_wait(const ScreenMeter *m, SrShown pic) {
+    return (double)(int64_t)(pic.shown_ns - pic.queued_ns) / m->period_ns;
+}
+
+/* What the wait of `pic`, shown `refreshes` after the one before it, says of the least wait. */
+static void screen_watch_wait(ScreenMeter *m, SrShown pic, uint64_t refreshes) {
+    if (m->period_ns <= 0.0) return;
+    const double wait = screen_wait(m, pic);
+    /* Shown sooner than a wait that was missed, or was taken for the least: that one was wrong. */
+    if (wait < m->missed - SCREEN_NOISE || pic.shown_ns - m->missed_ns > SCREEN_MISS_NS) m->missed = 0.0;
+    if (wait < m->least - SCREEN_NOISE) m->least = m->missed = 0.0;
+    if (m->missed <= 0.0 && m->least <= 0.0) m->retry_after_ns = SCREEN_RETRY_NS;
+    if (refreshes < 2u) return;
+    /* The wait at which it missed the refresh after the last picture's. A screen that needs longer
+     * showed none sooner than that lately; a single slow picture mostly had sooner ones before it, and
+     * one that came late itself is far below them. */
+    const double missed = wait - (double)(refreshes - 1u);
+    double soonest = wait;
+    for (unsigned i = m->n; i-- && pic.shown_ns - m->pic[i].shown_ns < SCREEN_SPAN_NS;) {
+        const double w = screen_wait(m, m->pic[i]);
+        if (w < soonest) soonest = w;
+    }
+    if (missed > soonest + SCREEN_NOISE || missed < soonest - SCREEN_SAME_WAIT) return;
+    const double apart = missed - m->missed;
+    if (m->missed > 0.0 && apart > -SCREEN_SAME_WAIT && apart < SCREEN_SAME_WAIT) {
+        if (m->least <= 0.0) {
+            m->retry_ns = pic.shown_ns + m->retry_after_ns;
+            m->retry_after_ns *= 2u;
+        }
+        m->least = soonest;
+        /* A wait the queue has no room for ends in a dropped picture, and the next waits as before. */
+        screen_set_lean(m, (m->screen.room && wait > m->screen.room ? missed : wait) - screen_target(m));
+    }
+    m->missed = missed;
+    m->missed_ns = pic.shown_ns;
+}
+
+static void screen_shown(ScreenMeter *m, SrShown pic) {
+    const uint64_t named = m->screen.period_ns;
+    uint64_t refreshes = 0u;
+    if (m->n) {
+        const uint64_t last = m->pic[m->n - 1u].shown_ns;
+        const uint64_t gap = pic.shown_ns > last ? pic.shown_ns - last : 0u;
+        refreshes = (gap + named / 2u) / named;
+        if (!refreshes) return;   /* one of the two was noticed late */
+        const uint64_t at = refreshes * named;
+        if (gap > SCREEN_GAP_NS) {
+            screen_restart(m);
+        } else if ((gap > at ? gap - at : at - gap) > named / 4u) {
+            m->strays++;
+            if (++m->strays_in_a_row >= SCREEN_STRAYS_IN_A_ROW) screen_forget(m);
+            return;
+        }
+    }
+    m->strays_in_a_row = 0u;
+    if (m->n) screen_watch_wait(m, pic, refreshes);
+    if (m->n == SCREEN_PICTURES) {   /* the older half goes */
+        const unsigned half = SCREEN_PICTURES / 2u;
+        memmove(m->pic, m->pic + half, half * sizeof(m->pic[0]));
+        memmove(m->refresh, m->refresh + half, half * sizeof(m->refresh[0]));
+        m->n = half;
+        m->fitted = m->fitted > half ? m->fitted - half : 0u;
+    }
+    m->refresh[m->n] = m->n ? m->refresh[m->n - 1u] + refreshes : 0u;
+    m->pic[m->n] = pic;
+    if (!m->n++) m->next_fit_ns = pic.shown_ns + SCREEN_SPAN_NS;
+    if (pic.shown_ns < m->next_fit_ns) return;
+    m->next_fit_ns = pic.shown_ns + SCREEN_SPAN_NS;
+    screen_measure(m);
+}
+
+/* The host time one VBLANK period takes on the measured screen; the PSP's while none is followed. */
+static uint32_t screen_pace_period3(const ScreenMeter *m) {
+    if (m->period_ns <= 0.0) return PACE_PSP_PERIOD3;
+    return (uint32_t)(3.0 * screen_refreshes(m->period_ns) * m->period_ns * (1.0 + m->lean) + 0.5);
+}
+
+static void pace_set_period(uint32_t period3, int follows) {
+    if (follows != s_pace_follows) {
+        s_pace_follows = follows;
+        if (follows) fprintf(stderr, "PACE: follows the screen, measured at %.3f Hz\n", 1e9 / s_screen.period_ns);
+        else         fprintf(stderr, "PACE: the PSP's own rate\n");
+    }
+    if (period3 == s_pace_period3) return;
+    pace_rebase();
+    s_pace_period3 = period3;
+    sched_preempt_timer_rearm();   /* its deadline is a host time converted at the old rate */
+    if (sr_sched_pause_host && sr_sched_pause_host->audio_rate)
+        sr_sched_pause_host->audio_rate((double)PACE_PSP_PERIOD3 / (double)period3);
+}
+
+/* Online play and Local play are set for a whole run. */
+static int sched_room_play(void) {
+    const char *on = getenv("SR_ADHOC_ENABLED");
+    return on && strcmp(on, "1") == 0;
+}
+
+/* At each paced VBLANK, once the speed is settled. Fast forward and a room (where both sides run
+ * at the same speed) keep the PSP's period; the presenter reports no screen without VSync or while
+ * a video is recorded; the deterministic and turbo clocks never come here. */
+static void pace_follow_screen(void) {
+    int follows = 0;
+    if (g_ace_on && sr_sched_pause_host && sr_sched_pause_host->take_shown) {
+        SrShown shown[32];
+        SrScreen screen;
+        unsigned n;
+        do {
+            n = sr_sched_pause_host->take_shown(shown, 32u, &screen);
+            if (screen.period_ns != s_screen.screen.period_ns || screen.epoch != s_screen.screen.epoch) {
+                s_screen.screen = screen;
+                s_screen.missed = s_screen.least = 0.0;
+                screen_forget(&s_screen);
+            }
+            for (unsigned i = 0; screen.period_ns && i < n; i++) screen_shown(&s_screen, shown[i]);
+        } while (n == 32u);
+        follows = s_screen.period_ns > 0.0 && s_ff_speed == 1u && !s_det_clock && !s_pause_active &&
+                  !sched_room_play();
+    }
+    pace_set_period(follows ? screen_pace_period3(&s_screen) : PACE_PSP_PERIOD3, follows);
 }
 
 int sched_fast_forward_on(void) { return s_ff_speed > 1u; }
@@ -1890,6 +2655,7 @@ static void pace_setup(void) {
     }
     s_det_clock = det;
     s_pace_on = det ? 0 : paced;
+    sched_ff_setup();
     if (det)
         fprintf(stderr, "pace_setup: s_pace_on = %d (SR_NOVBPACE = %s) deterministic_clock = 1 slice_us = %llu\n",
                 s_pace_on, e ? e : "<unset>", (unsigned long long)s_det_slice_us);
@@ -1898,9 +2664,12 @@ static void pace_setup(void) {
                 s_pace_on, e ? e : "<unset>");
     fflush(stderr);
     s_clock_epoch_ns = pace_ns();
+    /* Guest time begins here, so a player who left while the game was still starting and comes
+     * back later loses no host time from before it: the clock would run backwards (#5929). */
+    const uint64_t epoch_raw_ns = host_raw_ns();
+    if (epoch_raw_ns > s_away_floor_ns) s_away_floor_ns = epoch_raw_ns;
     s_vbl_next_ns = s_clock_epoch_ns;
     s_vbl_period_rem = 0;
-    s_vtime_period_rem = 0;
     s_vbl_next_us = 0;
     s_vbl_event_period_rem = 0;
 }
@@ -1920,7 +2689,7 @@ static int sched_auto_load_manual_requested(void) {
     if (!ace_ff_requested()) return 0;
     sched_auto_load_set(0);
     if (!s_pause_requested && !s_pause_active && !s_auto_load_quitting)
-        pace_set_speed(SCHED_FAST_FORWARD_SPEED);
+        pace_set_speed(s_ff_setting);
     return 1;
 }
 
@@ -1932,8 +2701,7 @@ static void sched_auto_load_vblank(void) {
     if (!s_auto_load_checked) {
         s_auto_load_checked = 1;
         pace_setup();
-        const char *online = getenv("SR_ADHOC_ENABLED");
-        if (s_det_clock || !s_pace_on || (online && strcmp(online, "1") == 0)) {
+        if (s_det_clock || !s_pace_on || sched_room_play()) {
             ace_feature_unavailable(ACE_FEATURE_LOAD, s_det_clock ? "deterministic clock"
                 : !s_pace_on ? "turbo clock" : "online play enabled");
             return;
@@ -1945,7 +2713,7 @@ static void sched_auto_load_vblank(void) {
     if (s_auto_load_disc_ticks) --s_auto_load_disc_ticks;
     if (s_auto_load_audio_ticks) --s_auto_load_audio_ticks;
     if (sched_auto_load_manual_requested()) return;
-    if (s_ff_speed == SCHED_FAST_FORWARD_SPEED) pace_set_speed(1u);
+    if (s_ff_speed == s_ff_setting) pace_set_speed(1u);
     const int allowed = recent_disc && quiet && !s_auto_load_input && can_run;
     if (!allowed) {
         sched_auto_load_set(0);
@@ -1966,7 +2734,7 @@ static void sched_auto_load_vblank(void) {
  * itself at the last VBLANK latch (shifted only by a pause, which stops guest time too), and
  * one period after it caps the deadline, so no deadline is ever more than a period out. */
 uint64_t sched_host_now_ns(void) { return host_now_ns(); }
-uint64_t sched_vblank_period_ns(void) { return 16683333u; }   /* 1001/60 ms, 59.94 Hz */
+uint64_t sched_vblank_period_ns(void) { return s_pace_period3 / 3u; }   /* 1001/60 ms, or the screen's */
 uint64_t sched_vblank_deadline_ns(void) {
     pace_setup();
     if (s_pace_on <= 0 || !s_vbl_latch_ns || s_vbl_next_us == UINT64_MAX ||
@@ -1986,10 +2754,20 @@ static uint64_t host_us(void) {
     return (pace_ns() - s_clock_epoch_ns) / 1000u;
 }
 
-/* A paced run's guest clock follows the host clock and never steps back. */
+/* A paced run's guest clock follows the host clock and never steps back. The guest has then seen
+ * the host clock up to this reading, so an away period reported after it is cut there (#4719): it
+ * takes out no host time from before the reading, as no period takes out again what a hold already
+ * did (s_away_floor_ns). The presenter starts a period at the background event, and the game ran on
+ * from there until the poll that reports it; without the cut, the next reading would come back
+ * earlier by as long as the game ran, and guest time and alarms would wait for the host clock to
+ * catch up. A reading inside a host pump or the pause is not the guest's and leaves the floor. */
 static void vtime_take_host_sample(void) {
-    uint64_t t = host_us();
+    const uint64_t raw = host_raw_ns();
+    sched_away_take();
+    if (!s_host_pump_depth && !s_pause_active) sched_host_sleep_take(raw);
+    const uint64_t t = (pace_ns_at(host_adjusted_ns(raw)) - s_clock_epoch_ns) / 1000u;
     if (t > s_vtime_us) s_vtime_us = t;
+    if (!s_host_pump_depth && !s_pause_active && raw > s_away_floor_ns) s_away_floor_ns = raw;
 }
 
 /* Observe host time without manufacturing guest time in deterministic mode.  All
@@ -2234,13 +3012,32 @@ void sr_hle_refresh(void) {
     scheduler_latch_due_events();
 }
 
+/* Keep one host deadline. Recomputing a timed wait in whole microseconds
+ * after each refresh would change the guest's wake time. */
+static void pace_wait_ns(uint64_t ns) {
+    if (!ace_match_pump) {
+        sched_host_delay_ns(ns);
+        return;
+    }
+    uint64_t now = host_now_ns();
+    const uint64_t end = now + ns;
+    while (now < end) {
+        uint64_t next = ace_match_pump ? ace_match_pump(now) : 0;
+        if (!next || next >= end) next = end;
+        now = host_now_ns();
+        if (now < next) sched_host_delay_ns(next - now);
+        if (next == end) break;
+        now = host_now_ns();
+    }
+}
+
 /* Sleep (host) until the virtual clock reaches target_us. Real-time mode only. */
 static void sleep_until_us(uint64_t target_us) {
     sr_rt_phase = SR_RT_PHASE_HOST_WAIT;
     for (;;) {
         uint64_t now = host_us();
         if (now >= target_us) break;
-        sched_host_delay_ns(pace_to_host_ns((target_us - now) * 1000u));
+        pace_wait_ns(pace_to_host_ns((target_us - now) * 1000u));
     }
     sr_rt_phase = SR_RT_PHASE_SCHED;
     vtime_refresh();
@@ -2255,12 +3052,10 @@ static void sleep_until_us(uint64_t target_us) {
 static void vblank_pace(void) {
     pace_setup();
     if (!s_pace_on) {
-        scheduler_add_time(SR_DISPLAY_PERIOD_US);
-        s_vtime_period_rem += 20000u;
-        if (s_vtime_period_rem >= 60000u) {
-            scheduler_add_time(1u);
-            s_vtime_period_rem -= 60000u;
-        }
+        /* The source owns the fractional carry. A partial period may already
+         * have elapsed while the guest computed or waited for another event. */
+        if (s_vbl_next_us != UINT64_MAX && s_vbl_next_us > s_vtime_us)
+            s_vtime_us = s_vbl_next_us;
         return;
     }
     /* Fast forward (recomp.h): an Enhanced or Ace run on this paced clock, outside the pause. */
@@ -2268,17 +3063,25 @@ static void vblank_pace(void) {
         (void)sched_auto_load_manual_requested();
     else
         pace_set_speed(g_ace_on && !s_det_clock && !s_pause_active && ace_ff_requested()
-                           ? SCHED_FAST_FORWARD_SPEED : 1u);
+                           ? s_ff_setting : 1u);
+    pace_follow_screen();
     uint64_t now = pace_ns();
     if (s_vbl_next_ns > now) {
         uint64_t wait_started = sr_perf_now_ns();
         uint64_t exec_wait_started = sr_exec_now_ns();
         sr_rt_phase = SR_RT_PHASE_HOST_WAIT;
-        sched_host_delay_ns(pace_to_host_ns(s_vbl_next_ns - now));
+        /* Round up: at 3x, one nanosecond short on the host can leave
+         * the source unlatched while the pacer advances a whole frame. */
+        const uint64_t left = s_vbl_next_ns - now;
+        pace_wait_ns(1u + pace_to_host_ns(left - 1u));
         sr_perf_guest_idle_wait(wait_started);
         sr_exec_idle(exec_wait_started);
         sr_rt_phase = SR_RT_PHASE_SCHED;
         now = pace_ns();
+        if (now < s_vbl_next_ns) {
+            vtime_refresh();
+            return;
+        }
     }
     /* 59.94 Hz is 60000/1001 Hz. Carry the fractional nanoseconds so the
      * accumulated deadline has no floating-point or per-frame rounding drift. */
@@ -2359,21 +3162,21 @@ static int s_host_pump_valid;
 static void sched_pump_host_window(void) {
     if (!gui_on()) return;
     uint64_t now = host_now_ns();
-    if (s_host_pump_valid && now - s_host_pump_ns < SCHED_HOST_PUMP_PERIOD_NS) return;
+    if (ace_match_pump) ace_match_pump(now);
+    if (s_host_pump_valid && now - s_host_pump_ns < SCHED_HOST_PUMP_PERIOD_NS) {
+#if defined(__ANDROID__) && defined(SR_SDL3VK)
+        if (!sdl3vk_touch_pending()) return;
+#else
+        return;
+#endif
+    }
     s_host_pump_ns = now;
     s_host_pump_valid = 1;
     sched_host_pump_enter();
     gui_pump();
     sched_host_pump_leave();
-}
-
-/* Microseconds of virtual time until the next vblank is due (0 when overdue). */
-static uint64_t vblank_due_us(void) {
-    pace_setup();
-    if (!s_pace_on) return 0;
-    uint64_t now = pace_ns();
-    if (now >= s_vbl_next_ns) return 0;
-    return (s_vbl_next_ns - now) / 1000u;
+    if (sr_sched_pause_host && sr_sched_pause_host->menu_frame && !sched_backgrounded())
+        sr_sched_pause_host->menu_frame();
 }
 
 /* Interrupt handlers run guest code on the fiber that was interrupted. Give
@@ -2455,12 +3258,15 @@ static void det_host_pace(void) {
     }
 }
 
+static void sched_mmcss_look(uint64_t now);
+
 static void deliver_vblank(void) {
     sched_pause_assert_no_guest("deliver_vblank");
     /* Reset the host-clock quantum so the OOB source check in sr_yield won't double-fire. */
     vblank_pace_quantum_init();
     vblank_clock_reset();
     s_vbl_count++;
+    sched_mmcss_look(s_last_vblank_ns);
     if (g_ace_on) {
         const int normal_epoch = s_readout_old_vblanks == 0;
         if (!normal_epoch) s_readout_old_vblanks--;
@@ -2511,6 +3317,7 @@ static void deliver_vblank(void) {
     int save_cur = s_cur; s_cur = -1;    /* interrupt context: SR_YIELD must not switch */
     uint32_t interrupt_fatal_target = 0u;
     int interrupt_fatal = 0;
+    int handler_ran = 0;
     /* Every registered and enabled VBLANK sub-interrupt handler runs on this VBLANK, in
      * sub-interrupt number order whatever order they were registered in: handlers registered
      * on 3, 0, 2 and 1 run as 0, 1, 2, 3 on every VBLANK, each with its own (no, arg)
@@ -2521,6 +3328,7 @@ static void deliver_vblank(void) {
         int sub = sr_vblank_subintr(no, &h, &arg);
         if (sub < 0) break;
         if (sub == 0) continue;
+        handler_ran = 1;
 #if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
         sched_scanout_invalidate();
 #endif
@@ -2557,6 +3365,7 @@ static void deliver_vblank(void) {
             fflush(stderr);
         }
     }
+    if (handler_ran) s_vbl_handler_count++;
     /* The VBLANK callback hook. sr_vblank_dispatch_registered() is a deliberate no-op (the
      * vblank interrupt dispatches no callbacks); its return-boundary scope stays so that a
      * future hook running guest code is bounded the same way as the handlers above. */
@@ -2629,8 +3438,13 @@ static int vblank_event_producible(void) {
  *     delivery does: scheduler_service_pending(), which only runs while CPU interrupts
  *     are enabled and never re-enters itself.  An alarm that comes due under a
  *     CpuSuspendIntr window therefore runs at the matching resume, and a handler runs
- *     to completion before any other interrupt source or thread.  VBLANK episodes are
- *     delivered ahead of alarms; due alarms run in deadline order, oldest set first.
+ *     to completion before any other interrupt source or thread, as on a PSP
+ *     (PSP-HLE-INTR-002, hold-*).  Due alarms run in deadline order, oldest set first
+ *     (mask-alarms-*; the tie is unmeasured).  VBLANK episodes are delivered ahead of
+ *     alarms, except when both came due inside one CpuSuspendIntr window: a PSP runs the
+ *     alarm first then, whichever was due first (mask-vbl-alarm, mask-alarm-vbl;
+ *     scheduler_service_window_timers).  Its handler already reads the VCOUNT that the resume
+ *     credits for the window; what a PSP shows there is unmeasured.
  *   - The handler gets the `common` word in $a0.  Its $v0 is the re-arm period in
  *     microseconds: non-zero re-arms the SAME alarm UID that many microseconds after
  *     the call's SCHEDULED time, not the time it was delivered (docs/HARDWARE_ORACLE.md:
@@ -2646,13 +3460,15 @@ static int vblank_event_producible(void) {
  *
  * Handlers run with s_cur == -1, so sched_is_intr_context() is true and every API that
  * refuses a blocking wait from interrupt context refuses it here too. */
-#define SCHED_ALARM_MAX 64u
+/* A PSP has no small alarm table: PSP-ALARM-001 (alarm-table-exhaustion) set 4289 and 4286 alarms
+ * before NO_MEMORY, and pspautotests tests/threads/alarm/set (issue #5681) over 1000. The console's count follows
+ * its free kernel memory, which is not modelled; this is the smaller of the two. */
+#define SCHED_ALARM_MAX 4286u
 /* Unknown alarm id.  Measured on hardware (docs/HARDWARE_ORACLE.md, kernel-object table:
  * Alarm 0x8002019F) and named SCE_KERNEL_ERROR_UNKNOWN_ALMID in the public PSPSDK
  * pspkerror.h. */
 #define SCHED_ERROR_UNKNOWN_ALMID 0x8002019fu
-/* The alarm table is exhausted.  The project's shared out-of-resources code
- * (SCE_KERNEL_ERROR_NO_MEMORY); no alarm-specific limit is measured. */
+/* The alarm table is exhausted: SCE_KERNEL_ERROR_NO_MEMORY, measured (PSP-ALARM-001). */
 #define SCHED_ERROR_ALARM_NO_MEMORY 0x80020190u
 
 typedef struct {
@@ -2660,11 +3476,12 @@ typedef struct {
     uint32_t handler;    /* guest entry */
     uint32_t common;     /* guest word handed to the handler in $a0 */
     uint64_t deadline;   /* guest-time deadline; SCHED_WAIT_FOREVER while its handler runs */
+    uint64_t schedule;   /* remains visible to sceKernelReferAlarmStatus during delivery */
     uint64_t seq;        /* set order, the tie-break between equal deadlines */
 } SchedAlarm;
 
 static SchedAlarm s_alarms[SCHED_ALARM_MAX];
-static unsigned s_alarm_live;     /* slots in use, so the service point's common case is O(1) */
+static unsigned s_alarm_live;     /* slots in use: a scan ends at the last live one, not at the table's end */
 static uint64_t s_alarm_seq;
 
 static void sched_alarm_reset(void) {
@@ -2673,7 +3490,21 @@ static void sched_alarm_reset(void) {
     s_alarm_seq = 0;
 }
 
-uint32_t sched_alarm_set(uint32_t clock_us, uint32_t handler, uint32_t common) {
+uint32_t sched_alarm_info(uint32_t uid, uint32_t words[5]) {
+    for (unsigned i = 0; uid && i < SCHED_ALARM_MAX; ++i) {
+        const SchedAlarm *a = &s_alarms[i];
+        if (a->uid != uid) continue;
+        words[0] = 20;
+        words[1] = (uint32_t)a->schedule;
+        words[2] = (uint32_t)(a->schedule >> 32);
+        words[3] = a->handler;
+        words[4] = a->common;
+        return 0;
+    }
+    return SCHED_ERROR_UNKNOWN_ALMID;
+}
+
+uint32_t sched_alarm_set(uint64_t clock_us, uint32_t handler, uint32_t common) {
     int slot = -1;
     for (unsigned i = 0; i < SCHED_ALARM_MAX; i++)
         if (s_alarms[i].uid == 0u) { slot = (int)i; break; }
@@ -2685,7 +3516,8 @@ uint32_t sched_alarm_set(uint32_t clock_us, uint32_t handler, uint32_t common) {
     a->uid = uid;
     a->handler = handler;
     a->common = common;
-    a->deadline = scheduler_deadline_after(clock_us);
+    /* threads/alarm/set records a near-zero interval for UINT64_MAX - 1. */
+    a->deadline = a->schedule = s_vtime_us + clock_us;
     a->seq = ++s_alarm_seq;
     s_alarm_live++;
     return uid;
@@ -2707,8 +3539,11 @@ uint32_t sched_alarm_cancel(uint32_t uid) {
 static uint64_t sched_alarm_next_deadline(void) {
     uint64_t next = SCHED_WAIT_FOREVER;
     if (!s_alarm_live) return next;
-    for (unsigned i = 0; i < SCHED_ALARM_MAX; i++)
-        if (s_alarms[i].uid && s_alarms[i].deadline < next) next = s_alarms[i].deadline;
+    for (unsigned i = 0, left = s_alarm_live; left && i < SCHED_ALARM_MAX; i++) {
+        if (!s_alarms[i].uid) continue;
+        left--;
+        if (s_alarms[i].deadline < next) next = s_alarms[i].deadline;
+    }
     return next;
 }
 
@@ -2721,9 +3556,11 @@ static uint64_t sched_alarm_wake_deadline(void) {
 static int scheduler_alarm_due_slot(void) {
     if (!s_alarm_live) return -1;
     int best = -1;
-    for (unsigned i = 0; i < SCHED_ALARM_MAX; i++) {
+    for (unsigned i = 0, left = s_alarm_live; left && i < SCHED_ALARM_MAX; i++) {
         const SchedAlarm *a = &s_alarms[i];
-        if (!a->uid || a->deadline > s_vtime_us) continue;
+        if (!a->uid) continue;
+        left--;
+        if (a->deadline > s_vtime_us) continue;
         if (best < 0 || a->deadline < s_alarms[best].deadline ||
             (a->deadline == s_alarms[best].deadline && a->seq < s_alarms[best].seq))
             best = (int)i;
@@ -2780,16 +3617,13 @@ static void scheduler_alarm_deliver(int slot) {
         s_alarm_live--;
         return;
     }
-    a->deadline = period > UINT64_MAX - scheduled ? UINT64_MAX : scheduled + period;
+    a->deadline = a->schedule = period > UINT64_MAX - scheduled ? UINT64_MAX : scheduled + period;
 }
 
-/* The interrupt-service loop's alarm step: deliver the most overdue alarm.  Returns 1
- * when one was delivered. */
-static int scheduler_alarm_service_one(void) {
+/* The interrupt-service loop's alarm step: deliver the most overdue alarm, if one is due. */
+static void scheduler_alarm_service_one(void) {
     int slot = scheduler_alarm_due_slot();
-    if (slot < 0) return 0;
-    scheduler_alarm_deliver(slot);
-    return 1;
+    if (slot >= 0) scheduler_alarm_deliver(slot);
 }
 
 /* ---- opt-in GE completion timing (hle.c, SR_GE_TIMING) ---------------------------------
@@ -2799,7 +3633,9 @@ static int scheduler_alarm_service_one(void) {
  * is an interrupt source like an alarm: it is delivered only from
  * scheduler_service_pending(), after any owed VBLANK episode and ahead of alarms, in
  * interrupt context (s_cur == -1), and while somebody waits its deadline is an idle wake
- * source.  hle.c registers the hooks; a build without it keeps them NULL. */
+ * source.  The exception is the resume of a masked window that owes a VBLANK: the timers due
+ * there run first, then the VBLANK, then the completion (scheduler_service_window_timers).
+ * A completion's order against either is an unmeasured choice.  hle.c registers the hooks; a build without it keeps them NULL. */
 static SrSchedGeNextDeadline s_ge_timing_next;
 static SrSchedGeServiceDue s_ge_timing_service;
 
@@ -2847,11 +3683,14 @@ static void scheduler_ge_service(void) {
  * from scheduler_service_pending(), in interrupt context, at the alarms' priority, and while
  * somebody waits its deadline is an idle wake source. */
 static SrSchedVtimerNextDeadline s_vtimer_next;
+static SrSchedVtimerListDue s_vtimer_list_due;
 static SrSchedVtimerServiceOne s_vtimer_service;
 
 void sched_set_vtimer_hooks(SrSchedVtimerNextDeadline next_deadline,
+                            SrSchedVtimerListDue list_due,
                             SrSchedVtimerServiceOne service_one) {
     s_vtimer_next = next_deadline;
+    s_vtimer_list_due = list_due;
     s_vtimer_service = service_one;
 }
 
@@ -2867,11 +3706,11 @@ static int scheduler_vtimer_due(void) {
     return s_vtimer_service && sched_vtimer_next_deadline() <= s_vtime_us;
 }
 
-/* One interrupt episode: the most overdue VTimer handler.  hle.c saves and restores the
- * interrupted register file around the guest handler itself. */
-static void scheduler_vtimer_service(void) {
+/* One interrupt episode: the handler of VTimer `uid` if it is due, or the most overdue one for
+ * uid 0.  hle.c saves and restores the interrupted register file around the guest handler. */
+static void scheduler_vtimer_service(uint32_t uid) {
     int save_cur = s_cur; s_cur = -1;     /* interrupt context: SR_YIELD must not switch */
-    s_vtimer_service();
+    s_vtimer_service(uid);
     s_cur = save_cur;
     sr_cpu_link_clear(s_cpu);
 }
@@ -2909,8 +3748,19 @@ typedef struct {
                               * VBLANK_WAIT_OBJ, or on CTRL_WAIT_OBJ, which the sample
                               * taken at each VBLANK wakes (sr_ctrl_sample) */
     int vblank_can_wake;     /* ...and the source can still fire AND be serviced */
+    int handler_can_wake;    /* a thread waits and an enabled guest VBLANK handler will still run:
+                              * it may ready the thread (sched_run bounds how long it may take) */
     int unwakeable;          /* nothing the runtime can do will ready anyone */
 } SchedIdleState;
+
+/* A guest VBLANK handler is registered and enabled. */
+static int sched_vblank_handler_enabled(void) {
+    uint32_t handler = 0u, arg = 0u;
+    int sub;
+    for (uint32_t no = 0u; (sub = sr_vblank_subintr(no, &handler, &arg)) >= 0; no++)
+        if (sub > 0) return 1;
+    return 0;
+}
 
 static SchedIdleState sched_classify_idle(void) {
     SchedIdleState st;
@@ -2918,6 +3768,9 @@ static SchedIdleState sched_classify_idle(void) {
     st.waiting_on_vblank = 0;
     int any_waiting = 0;
     for (int i = 0; i < s_ntcb; i++) {
+        /* Ready but suspended waits for a resume, which a handler may still make: a wake source for
+         * it is one for the run (#4083, #5926). It has no deadline of its own. */
+        if (s_tcb[i].state == TH_READY && s_tcb[i].suspended) any_waiting = 1;
         if (s_tcb[i].state != TH_WAIT_DELAY && s_tcb[i].state != TH_WAIT_OBJ) continue;
         any_waiting = 1;
         if (s_tcb[i].wake < st.soonest) st.soonest = s_tcb[i].wake;
@@ -2935,7 +3788,11 @@ static SchedIdleState sched_classify_idle(void) {
     /* Object identity alone is not a licence to keep spinning: the source has to
      * still be able to fire and to be serviced. */
     st.vblank_can_wake = st.waiting_on_vblank && vblank_event_producible();
-    st.unwakeable = (st.soonest == SCHED_WAIT_FOREVER) && !st.vblank_can_wake;
+    /* A handler that stopped the run wakes nobody any more. */
+    st.handler_can_wake = any_waiting && vblank_event_producible() &&
+                          s_cpu->flow_kind != SR_FLOW_FATAL && sched_vblank_handler_enabled();
+    st.unwakeable = (st.soonest == SCHED_WAIT_FOREVER) && !st.vblank_can_wake &&
+                    !st.handler_can_wake;
     return st;
 }
 
@@ -2946,7 +3803,8 @@ static SchedIdleState sched_classify_idle(void) {
  *     ends: the PSP idiom for a thread whose work is done, such as a callback thread waiting
  *     for an exit request that no one will send in this run;
  *   - otherwise a thread waits on a kernel object, another thread's end, the pad or the
- *     VBLANK, and nothing left can deliver it: a deadlock, which ends the run as a failure.
+ *     VBLANK, or is ready but suspended and so waits for a resume (#4083), and nothing left can
+ *     deliver it: a deadlock, which ends the run as a failure.
  * The first two end the run as before, with status 0, under their own names. */
 typedef enum {
     SCHED_END_THREADS_ENDED,
@@ -2956,7 +3814,7 @@ typedef enum {
 
 typedef struct {
     SchedEndKind kind;
-    int waiting;   /* threads in a wait */
+    int waiting;   /* threads in a wait, or ready but suspended */
     int asleep;    /* ...of them, asleep in sceKernelSleepThread[CB] */
 } SchedEndState;
 
@@ -2965,6 +3823,12 @@ typedef struct {
  * player in a Unicode environment, so on Windows it is read and opened wide. */
 #define SCHED_GUEST_DEADLOCK_BOUNDARY "guest-deadlock"
 static void sched_record_deadlock_stop(void) {
+    /* When the launcher relays this process's output (#3750), the line goes to stderr, in
+       order with the rest, and the launcher writes the file. */
+    if (nk_shared_output_relayed_env()) {
+        nk_shared_relayed_stop(SCHED_GUEST_DEADLOCK_BOUNDARY, 0u);
+        return;
+    }
 #if defined(_WIN32)
     const wchar_t *path = _wgetenv(L"SR_BOOT_EVENT_FILE");
     FILE *events = path && *path ? _wfopen(path, L"ab") : NULL;
@@ -2973,8 +3837,8 @@ static void sched_record_deadlock_stop(void) {
     FILE *events = path && *path ? fopen(path, "ab") : NULL;
 #endif
     if (!events) return;
-    fprintf(events, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n",
-            SCHED_GUEST_DEADLOCK_BOUNDARY, 3382u);
+    fprintf(events, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s\n",
+            SCHED_GUEST_DEADLOCK_BOUNDARY);
     fclose(events);
 }
 
@@ -2982,13 +3846,90 @@ static SchedEndState sched_classify_end(void) {
     SchedEndState end = { SCHED_END_THREADS_ENDED, 0, 0 };
     for (int i = 0; i < s_ntcb; i++) {
         const TCB *t = &s_tcb[i];
-        if (t->state != TH_WAIT_DELAY && t->state != TH_WAIT_OBJ) continue;
+        if (t->state != TH_WAIT_DELAY && t->state != TH_WAIT_OBJ &&
+            !(t->state == TH_READY && t->suspended)) continue;
         end.waiting++;
         if (t->state == TH_WAIT_OBJ && t->sleeping && t->wait_obj == t->uid) end.asleep++;
     }
     if (end.waiting > 0)
         end.kind = end.asleep == end.waiting ? SCHED_END_THREADS_ASLEEP : SCHED_END_DEADLOCK;
     return end;
+}
+
+/* Run the most overdue timer, an alarm or a VTimer handler; the earlier deadline goes first
+ * (PSP-HLE-INTR-002, mask-vtimer-alarm and mask-alarm-vtimer). */
+static void scheduler_timer_service_one(void) {
+    const int alarm = scheduler_alarm_due_slot();
+    if (scheduler_vtimer_due() &&
+        (alarm < 0 || sched_vtimer_next_deadline() < s_alarms[alarm].deadline)) {
+        scheduler_vtimer_service(0u);
+    } else {
+        scheduler_alarm_service_one();
+    }
+}
+
+/* A timer that is due when a masked window ends. */
+typedef struct {
+    uint64_t deadline;
+    uint64_t order;      /* the tie-break within a kind: an alarm's set order, a VTimer's slot order */
+    uint32_t uid;
+    int is_vtimer;       /* an alarm goes first at equal deadlines, as in the service loop */
+} SchedWindowTimer;
+
+static int sched_window_timer_before(const SchedWindowTimer *a, const SchedWindowTimer *b) {
+    if (a->deadline != b->deadline) return a->deadline < b->deadline;
+    if (a->is_vtimer != b->is_vtimer) return a->is_vtimer < b->is_vtimer;
+    return a->order < b->order;
+}
+
+/* Run the handler of alarm `uid` if it is still armed and due. */
+static void scheduler_alarm_service_uid(uint32_t uid) {
+    for (unsigned i = 0, left = s_alarm_live; left && i < SCHED_ALARM_MAX; i++) {
+        if (!s_alarms[i].uid) continue;
+        left--;
+        if (s_alarms[i].uid != uid) continue;
+        if (s_alarms[i].deadline <= s_vtime_us) scheduler_alarm_deliver((int)i);
+        return;
+    }
+}
+
+/* The resume of a CpuSuspendIntr window that owes a VBLANK: every alarm and VTimer due at the resume
+ * runs before it, by due time (PSP-HLE-INTR-002: 18 of 18 windows with one alarm, due before or after
+ * the VBLANK). Each gets one call, by UID, so a timer that reschedules itself into the past neither
+ * takes another one's turn nor holds the VBLANK back; its later calls are left to the service loop. A
+ * PSP's next call of such an alarm came about 215 us later; how it orders against the VBLANK is
+ * unmeasured. A timer that an earlier handler cancelled or moved past now is not called. */
+static void scheduler_service_window_timers(void) {
+    if (!s_interrupts_enabled || s_servicing_interrupts) return;
+    /* About 100 KB with the alarm table, too much for a guest thread's host stack. One list is enough:
+     * s_servicing_interrupts keeps a handler from coming back here. */
+    static SchedWindowTimer due[SCHED_ALARM_MAX + SR_SCHED_VTIMER_DUE_MAX];
+    unsigned n = 0;
+    for (unsigned i = 0, left = s_alarm_live; left && i < SCHED_ALARM_MAX; i++) {
+        const SchedAlarm *a = &s_alarms[i];
+        if (!a->uid) continue;
+        left--;
+        if (a->deadline <= s_vtime_us)
+            due[n++] = (SchedWindowTimer){ .deadline = a->deadline, .order = a->seq, .uid = a->uid };
+    }
+    if (scheduler_vtimer_due()) {
+        SrSchedVtimerDue vtimers[SR_SCHED_VTIMER_DUE_MAX];
+        const unsigned count = s_vtimer_list_due(vtimers, SR_SCHED_VTIMER_DUE_MAX);
+        for (unsigned i = 0; i < count; i++)
+            due[n++] = (SchedWindowTimer){ .deadline = vtimers[i].deadline, .order = i,
+                                           .uid = vtimers[i].uid, .is_vtimer = 1 };
+    }
+    s_servicing_interrupts = 1;
+    while (n && s_interrupts_enabled) {   /* a handler may return with interrupts suspended */
+        unsigned first = 0;
+        for (unsigned i = 1; i < n; i++)
+            if (sched_window_timer_before(&due[i], &due[first])) first = i;
+        const SchedWindowTimer next = due[first];
+        due[first] = due[--n];
+        if (next.is_vtimer) scheduler_vtimer_service(next.uid);
+        else scheduler_alarm_service_uid(next.uid);
+    }
+    s_servicing_interrupts = 0;
 }
 
 /* Deliver every VBLANK episode the display source has raised.
@@ -3012,15 +3953,10 @@ static void scheduler_service_pending(void) {
            ((s_pending_interrupts & SCHED_INTR_VBLANK) || s_pending_vblanks ||
             scheduler_ge_due() || scheduler_alarm_due_slot() >= 0 || scheduler_vtimer_due())) {
         /* Timers are the lowest-priority source here: only once no VBLANK episode is owed.
-         * A due GE completion (opt-in model) sits between the two. Between a due alarm and
-         * a due VTimer handler the earlier deadline runs first (an unmeasured order). */
+         * A due GE completion (opt-in model) sits between the two. */
         if (!(s_pending_interrupts & SCHED_INTR_VBLANK) && !s_pending_vblanks) {
-            int alarm = scheduler_alarm_due_slot();
             if (scheduler_ge_due()) scheduler_ge_service();
-            else if (scheduler_vtimer_due() &&
-                     (alarm < 0 || sched_vtimer_next_deadline() < s_alarms[alarm].deadline))
-                scheduler_vtimer_service();
-            else scheduler_alarm_service_one();
+            else scheduler_timer_service_one();
             continue;
         }
         s_pending_interrupts &= ~SCHED_INTR_VBLANK;
@@ -3064,6 +4000,7 @@ static void scheduler_service_pending(void) {
         sched_scanout_invalidate();
 #endif
         sr_perf_vblank_service(episodes);
+        s_vblank_episodes_served += episodes;
     }
     s_servicing_interrupts = 0;
 }
@@ -3102,22 +4039,40 @@ static void sched_turbo_advance_to_vblank(void) {
     scheduler_service_pending();
 }
 
+void (*sr_sched_resume_thread)(CpuState *s, uint32_t uid, const SrResumeFrame *frames, uint32_t count);
+
+/* The body of a thread a direct state restored: its host frames are made again from its resume
+ * frames and it goes on from there, until the thread's entry returns as in dispatch_from_host. */
+static void sched_run_restored(TCB *t) {
+    t->resume_pending = 0;
+    if (t->yield_switched) {
+        /* What sr_yield does when its own switch returns. */
+        t->yield_switched = 0;
+        s_pause_switch_from_yield = 0;
+    }
+    sr_sched_resume_thread(s_cpu, t->uid, t->resume_frames, t->resume_count);
+}
+
 static void coro_body(void *param) {
     TCB *t = (TCB *)param;
     for (;;) {
         /* Entry into the thread body: set up args and the host return address. A guest
          * thread whose entry is 0 faults on the PSP at its first fetch (#1375); a loader
          * entry of 0 is a zero-based image's offset-0 function and runs. */
-        s_cpu->r[4] = t->arglen;
-        s_cpu->r[5] = t->argp;
-        s_cpu->r[31] = SR_HOST_RETURN_PC;
-        if (t->entry == 0u && t->entry_code_pointer) sr_null_code_entry(s_cpu, "thread");
+        if (!t->resume_pending) {
+            s_cpu->r[4] = t->arglen;
+            s_cpu->r[5] = t->argp;
+            s_cpu->r[31] = SR_HOST_RETURN_PC;
+            if (t->entry == 0u && t->entry_code_pointer) sr_null_code_entry(s_cpu, "thread");
+        }
         if (sched_uid_is_worker(t->uid)) fprintf(stderr, "DISPATCH uid=0x%x entry=0x%08x\n", t->uid, t->entry);
         t->has_unwind_jmp = 1;
         if (sr_setjmp(t->unwind_jmp) == 0) {
             if (t->service_body) {
                 t->service_body(s_cpu, t->service_arg);   /* a host body: until it returns */
                 s_cpu->r[2] = 0u;
+            } else if (t->resume_pending) {
+                sched_run_restored(t);
             } else {
                 dispatch_from_host(s_cpu, t->entry);  /* runs until the thread returns or exits */
             }
@@ -3178,6 +4133,15 @@ extern void sr_hle_release_thread_resources(uint32_t thread_uid);
 static TCB *tcb_by_uid(uint32_t uid);
 static uint32_t sched_create_thread_finish(TCB *t, uint32_t entry, int priority, uint32_t stack_size);
 
+/* The recorded service calls `t` is inside end now, because it ends or its frames are discarded:
+ * none of them returns (#5330). Those frames hold the outer calls, so this comes before the
+ * thread's coroutine is destroyed or unwound. */
+static void sched_end_service_calls(TCB *t) {
+    SrServiceCall *call = s_cur >= 0 && t == &s_tcb[s_cur] ? &sr_service_call : &t->service_call;
+    sr_flight_service_thread_end(call, sched_current_uid());
+    *call = (SrServiceCall){0u, 0u, 0u, NULL};
+}
+
 /* Thread-owned host resources have one owner and one release point.  Exit and
  * termination release the callback and wait state, while DeleteThread also
  * returns the guest stack range.  The flags live on the TCB so a repeated
@@ -3187,6 +4151,7 @@ static void sched_transfer_forget(uint32_t uid);
 static void sched_release_thread_resources(TCB *t) {
     unsigned stranded;
     if (!t || t->resources_released) return;
+    sched_end_service_calls(t);
     sr_callback_unregister_owner(t->uid);
     sched_wait_abandon_owner(t);
     sched_transfer_forget(t->uid);
@@ -3221,8 +4186,19 @@ static void stack_reservation_release(uint32_t base, uint32_t size, int in_parti
     s_partition_hole_release(base, size);
 }
 
+/* Give the extension the thread's code ran on back and make the stack under it current. */
+static void sched_pop_stack_extension(TCB *t) {
+    stack_reservation_release(t->stack_base, t->stack_reservation, t->stack_in_partition);
+    const SchedStack *under = &t->under[--t->extensions];
+    t->stack_base = under->base;
+    t->stack_size = under->size;
+    t->stack_reservation = under->reservation;
+    t->stack_in_partition = under->in_partition;
+}
+
 static void sched_release_thread_stack(TCB *t) {
     if (!t || t->stack_released) return;
+    while (t->extensions > 0) sched_pop_stack_extension(t);
     stack_reservation_release(t->stack_base, t->stack_reservation, t->stack_in_partition);
     t->stack_released = 1;
 }
@@ -3414,6 +4390,90 @@ void sched_service_kick(uint32_t uid) {
 /* Continuation of sched_create_thread: stack/UID seeding + libc/reent registration.
  * Split out from the main function so the MAXTHREADS-reclaim path can share it
  * without a goto-forward-over-init. Returns the new thread's uid. */
+/* Take `reservation` bytes for a guest stack where a PSP does: the highest free range of the user
+ * partition that holds them, a block the guest freed included. 1 with the low end and its source;
+ * 0 when nothing holds it, said once on stderr for each refused range. */
+static int sched_carve_stack(const char *who, uint32_t reservation, uint32_t *base_out,
+                             int *in_partition_out) {
+    uint32_t user_base = 0;
+    int in_partition = 0;
+    int overlapped = 0;
+    uint32_t overlap_base = 0;
+    int stack_ok = stack_range_alloc(reservation, &user_base);
+    if (stack_ok && s_stack_range_refusal &&
+        s_stack_range_refusal(user_base, user_base + reservation)) {
+        /* The descending arena reached memory the user partition has handed out: no range
+         * above the partition's bump pointer holds the stack. The range never had an owner, so it
+         * goes back to the arena without telling the partition (stack_range_return): the hook
+         * would hand the partition pieces a live stack in a freed block holds. */
+        overlapped = 1;
+        overlap_base = user_base;
+        stack_range_return(user_base, reservation);
+        stack_ok = 0;
+    }
+    if (!stack_ok && s_partition_hole_alloc && s_partition_hole_alloc(reservation, &user_base)) {
+        /* The PSP's rule (stack_range_alloc) is the highest free block that holds the stack,
+         * and a block the guest freed below the bump pointer is one. */
+        in_partition = 1;
+        stack_ok = 1;
+    }
+    if (!stack_ok && overlapped)
+        fprintf(stderr, "%s: stack [0x%08x,0x%08x) would overlap live "
+                "user-partition memory and no free partition block holds it -- failing "
+                "(maps to SCE_KERNEL_ERROR_NO_MEMORY)\n",
+                who, overlap_base, overlap_base + reservation);
+    /* The 0xFF fill and the k0/TLS seeding below write through host pointers over the
+     * whole reservation, so the span is checked before anything is written. */
+    if (stack_ok && !sr_guest_span_writable(user_base, reservation)) {
+        fprintf(stderr, "%s: stack [0x%08x,0x%08x) is not writable guest "
+                "memory -- failing (maps to SCE_KERNEL_ERROR_NO_MEMORY)\n",
+                who, user_base, user_base + reservation);
+        /* Nobody owned it yet: a freed partition block goes back to the partition, an arena
+         * range to the arena without the release hook. */
+        if (in_partition) stack_reservation_release(user_base, reservation, 1);
+        else stack_range_return(user_base, reservation);
+        stack_ok = 0;
+    }
+    *base_out = user_base;
+    *in_partition_out = in_partition;
+    return stack_ok;
+}
+
+/* What a new stack holds: evidence at sched_thread_stack_free_size and PSP-THREAD-K0-001. */
+static void sched_fill_stack(const TCB *t, uint32_t base, uint32_t size) {
+    if (t->attr & SCHED_THREAD_ATTR_NO_FILLSTACK) return;
+    memset(SR_HOST(base), SCHED_STACK_FILL_BYTE, size);
+    MEM_W32(base, t->uid);
+}
+
+/* sceKernelExtendThreadStack's stack (hle_kernel_thread.c has the evidence). The calling thread's
+ * stack becomes a new one of `size` bytes, taken, rounded and filled as at creation; its k0 block stays
+ * in the first stack. 1 with the function's first $sp: 16 bytes under the top, the o32 argument area.
+ * 0 when no free memory holds it; -1 when the thread is already SCHED_STACK_EXTEND_MAX deep. */
+int sched_extend_stack(uint32_t size, uint32_t *sp_out) {
+    TCB *t = tcb_by_uid(resolve_thread_uid(0u));
+    if (!t || t->stack_reservation == 0u || size > UINT32_MAX - 0xffu) return 0;
+    if (t->extensions >= SCHED_STACK_EXTEND_MAX) return -1;
+    const uint32_t rounded = (size + 0xffu) & ~0xffu;
+    uint32_t base = 0;
+    int in_partition = 0;
+    if (!sched_carve_stack("sceKernelExtendThreadStack", rounded, &base, &in_partition)) return 0;
+    t->under[t->extensions++] =
+        (SchedStack){ t->stack_base, t->stack_size, t->stack_reservation, t->stack_in_partition };
+    t->stack_base = base;
+    t->stack_size = t->stack_reservation = rounded;
+    t->stack_in_partition = in_partition;
+    sched_fill_stack(t, base, rounded);
+    *sp_out = base + rounded - 0x10u;
+    return 1;
+}
+
+/* The function returned: its stack goes back and the one under it is current again. */
+void sched_end_stack_extension(void) {
+    TCB *t = tcb_by_uid(resolve_thread_uid(0u));
+    if (t && t->extensions > 0) sched_pop_stack_extension(t);
+}
+
 static uint32_t sched_create_thread_finish(TCB *t, uint32_t entry, int priority, uint32_t stack_size) {
     (void)priority;
     /* Stack fit check FIRST: a create whose stack cannot be carved out of the descending
@@ -3445,43 +4505,7 @@ static uint32_t sched_create_thread_finish(TCB *t, uint32_t entry, int priority,
     uint32_t reservation = user_sz;
     uint32_t user_base = 0;
     int in_partition = 0;
-    int overlapped = 0;
-    uint32_t overlap_base = 0;
-    int stack_ok = stack_range_alloc(reservation, &user_base);
-    if (stack_ok && s_stack_range_refusal &&
-        s_stack_range_refusal(user_base, user_base + reservation)) {
-        /* The descending arena reached memory the user partition has handed out: no range
-         * above the partition's bump pointer holds the stack. The range never had an owner, so it
-         * goes back to the arena without telling the partition (stack_range_return): the hook
-         * would hand the partition pieces a live stack in a freed block holds. */
-        overlapped = 1;
-        overlap_base = user_base;
-        stack_range_return(user_base, reservation);
-        stack_ok = 0;
-    }
-    if (!stack_ok && s_partition_hole_alloc && s_partition_hole_alloc(reservation, &user_base)) {
-        /* The PSP's rule (stack_range_alloc) is the highest free block that holds the stack,
-         * and a block the guest freed below the bump pointer is one. */
-        in_partition = 1;
-        stack_ok = 1;
-    }
-    if (!stack_ok && overlapped)
-        fprintf(stderr, "sched_create_thread: stack [0x%08x,0x%08x) would overlap live "
-                "user-partition memory and no free partition block holds it -- failing create "
-                "(maps to SCE_KERNEL_ERROR_NO_MEMORY)\n",
-                overlap_base, overlap_base + reservation);
-    /* The 0xFF fill and the k0/TLS seeding below write through host pointers over the
-     * whole reservation, so the span is checked before anything is written. */
-    if (stack_ok && !sr_guest_span_writable(user_base, reservation)) {
-        fprintf(stderr, "sched_create_thread: stack [0x%08x,0x%08x) is not writable guest "
-                "memory -- failing create (maps to SCE_KERNEL_ERROR_NO_MEMORY)\n",
-                user_base, user_base + reservation);
-        /* Nobody owned it yet: a freed partition block goes back to the partition, an arena
-         * range to the arena without the release hook. */
-        if (in_partition) stack_reservation_release(user_base, reservation, 1);
-        else stack_range_return(user_base, reservation);
-        stack_ok = 0;
-    }
+    int stack_ok = sched_carve_stack("sched_create_thread", reservation, &user_base, &in_partition);
     if (!stack_ok) {
         fprintf(stderr, "sched_create_thread: stack_size=0x%08x exceeds available "
                 "free guest stack ranges below s_stack_top=0x%08x (entry=0x%08x) -- failing create "
@@ -3530,15 +4554,13 @@ static uint32_t sched_create_thread_finish(TCB *t, uint32_t entry, int priority,
     t->stack_size = user_sz;
     t->stack_reservation = reservation;
     t->stack_in_partition = in_partition;
+    t->extensions = 0;
     t->stack_released = 0;
     /* A new stack is filled with 0xFF unless the creation attribute has NO_FILLSTACK
      * (evidence at sched_thread_stack_free_size). On a filled stack the lowest word holds the
      * thread's UID (PSP-THREAD-K0-001, default attribute; the next word reads 0xFFFFFFFF, the
      * fill). Whether a NO_FILLSTACK stack gets that word is not measured, so it is not written. */
-    if (!(t->attr & SCHED_THREAD_ATTR_NO_FILLSTACK)) {
-        memset(SR_HOST(user_base), SCHED_STACK_FILL_BYTE, user_sz);
-        MEM_W32(user_base, t->uid);
-    }
+    sched_fill_stack(t, user_base, user_sz);
     /* The kernel writes the whole block for every attribute, also over a reused stack that a
      * previous thread dirtied (PSP-THREAD-K0-001 K0-REUSE-*): zero except the UID, the stack
      * base and two all-ones words. In particular k0+4 starts at 0: a title's libc stores its
@@ -3556,7 +4578,7 @@ static uint32_t sched_create_thread_finish(TCB *t, uint32_t entry, int priority,
     t->saved.r[28] = s_cpu && s_cpu->r[28] ? s_cpu->r[28] : s_gp;
     t->gp_init = t->saved.r[28];
     t->saved.pc = entry;                         /* the thread's first pc is its entry */
-    sr_vfpu_thread_ctrl_init(&t->saved);
+    sr_thread_ctrl_init(&t->saved);
 
     if (getenv("SR_THLOG"))
         fprintf(stderr, "DEBUG: sched_create_thread uid=0x%x entry=0x%x k0=0x%x stack=[0x%x,0x%x)\n",
@@ -3582,8 +4604,11 @@ uint32_t sched_start_thread(uint32_t uid, uint32_t arglen, uint32_t argp) {
      * register file so the scheduler re-enters the body fresh. */
     if (t->started && t->state == TH_DORMANT) {
         sched_destroy_thread_coro(t);
+        /* A thread that ended inside sceKernelExtendThreadStack starts again on its own stack. */
+        while (t->extensions > 0) sched_pop_stack_extension(t);
         t->started = 0;
         t->wakeups = 0; t->sleeping = 0; t->wait_obj = 0; t->wake = 0; t->guest_delay = 0;
+        t->park_wait = t->park_next = SR_PARK_NONE;
         /* The re-seeded pc is the entry, where the thread really resumes: the "switched out
          * inside a call" mark from its last run must not hide it from unload safety (#286). */
         t->pc_stale = 0;
@@ -3592,13 +4617,14 @@ uint32_t sched_start_thread(uint32_t uid, uint32_t arglen, uint32_t argp) {
          * saved at the last switch-out (an exit from inside sr_hle_call keeps a depth of 1)
          * go back to their creation values, or sched_run would load them for the new body. */
         t->hle_depth = 0;
+        t->callback_depth = 0;   /* a thread that ended inside a callback never left it */
         t->rt_phase = SR_RT_PHASE_OTHER;
         t->exec_tier = SR_EXEC_TIER_NONE;
         memset(&t->saved, 0, sizeof(t->saved));
         t->saved.r[26] = t->k0_init;
         t->saved.r[29] = t->sp_init;
         t->saved.r[28] = t->gp_init;
-        sr_vfpu_thread_ctrl_init(&t->saved);
+        sr_thread_ctrl_init(&t->saved);
         t->saved.pc = t->entry;
     }
     /* sceKernelStartThread copies the caller-supplied argument block onto the new
@@ -3669,14 +4695,13 @@ uint32_t sched_start_thread(uint32_t uid, uint32_t arglen, uint32_t argp) {
     t->join_target = 0;
     t->join_result = 0;
     t->suspended = 0;
-    t->rot_head = 0;
     t->import_active = 0;
     t->import_nid = 0;
     t->has_block_nid = 0;
     t->block_nid = 0;
     t->block_start_valid = 0;
     t->block_start_us = 0;
-    t->state = TH_READY;
+    sched_ready_at_back(t);
     return 0;
 }
 
@@ -3816,27 +4841,40 @@ static void sched_transfer_window_step(void) {
  * step of thread selection: sched_preempt() has to see it too, or an expired thread with a
  * numerically stronger priority sits behind a running weaker one until that thread happens
  * to yield or block (#70 slice C). Idempotent, and deliberately state-only: it decides
- * nothing about who runs next, it only restores the truth about who is runnable. */
+ * nothing about who runs next, it only restores the truth about who is runnable.
+ *
+ * Several waits can have expired since the last look. Each ends at its own deadline, so they
+ * are taken in that order: when the first one's end lets a thread queued behind it have the
+ * object (s_wait_expired_hook), that thread is served even if its own deadline has passed too. */
 static void sched_promote_expired_waits(void) {
-    for (int i = 0; i < s_ntcb; i++) {
-        if (i == s_hold_expiry) continue;   /* until the next pick (sched_delay_current_dispatching) */
-        if ((s_tcb[i].state == TH_WAIT_DELAY || s_tcb[i].state == TH_WAIT_OBJ) &&
-            /* An infinite wait has no deadline and can only be released by a
-             * signal. Without this guard a virtual clock that reached the
-             * sentinel would "expire" every untimed wait at once -- a thread
-             * parked in a display wait could resume having been delivered no
-             * VBLANK at all. The clock must never satisfy a wait nothing
-             * signalled. */
-            s_tcb[i].wake != SCHED_WAIT_FOREVER &&
-            s_vtime_us >= s_tcb[i].wake) {
-            sched_wait_record_wake(&s_tcb[i], 0, 0u);
-            s_tcb[i].wake_cause = SCHED_WAKE_TIMEOUT;
-            s_tcb[i].state = TH_READY;   /* delay expired, or a timed wait timed out */
-            SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_SCHED, SR_FLIGHT_KIND_SCHED_WAKE, s_tcb[i].uid, s_tcb[i].uid, s_tcb[i].wait_obj, 1u);
-#ifdef SR_SCHED_LIVENESS_TEST
-            sched_liveness_record_wake(s_tcb[i].wait_obj, 1u);
-#endif
+    for (;;) {
+        int next = -1;
+        for (int i = 0; i < s_ntcb; i++) {
+            if (i == s_hold_expiry) continue;   /* until the next pick (sched_delay_current_dispatching) */
+            if ((s_tcb[i].state == TH_WAIT_DELAY || s_tcb[i].state == TH_WAIT_OBJ) &&
+                /* An infinite wait has no deadline and can only be released by a
+                 * signal. Without this guard a virtual clock that reached the
+                 * sentinel would "expire" every untimed wait at once -- a thread
+                 * parked in a display wait could resume having been delivered no
+                 * VBLANK at all. The clock must never satisfy a wait nothing
+                 * signalled. */
+                s_tcb[i].wake != SCHED_WAIT_FOREVER &&
+                s_vtime_us >= s_tcb[i].wake &&
+                (next < 0 || s_tcb[i].wake < s_tcb[next].wake ||
+                 (s_tcb[i].wake == s_tcb[next].wake && s_tcb[i].wait_order < s_tcb[next].wait_order)))
+                next = i;
         }
+        if (next < 0) return;
+        TCB *t = &s_tcb[next];
+        const uint32_t object = t->state == TH_WAIT_OBJ ? t->wait_obj : 0u;
+        sched_wait_record_wake(t, 0, 0u);
+        t->wake_cause = SCHED_WAKE_TIMEOUT;
+        sched_ready_at_back(t);   /* delay expired, or a timed wait timed out */
+        SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_SCHED, SR_FLIGHT_KIND_SCHED_WAKE, t->uid, t->uid, t->wait_obj, 1u);
+#ifdef SR_SCHED_LIVENESS_TEST
+        sched_liveness_record_wake(t->wait_obj, 1u);
+#endif
+        if (object && s_wait_expired_hook) s_wait_expired_hook(object);
     }
 }
 
@@ -3850,89 +4888,52 @@ static void sched_promote_expired_waits(void) {
  * pick promotes it. Sending it to the vblank branch instead held it until the next vblank,
  * up to a whole period late (#1296: the audio thread's release from a blocking output, its
  * host queue running dry meanwhile). Only a non-suspended thread counts, since the pick
- * then always runs it; a due alarm or GE deadline keeps the waits below. */
+ * then always runs it. A due timer also returns immediately for service. */
 static void sched_idle_wait(void) {
     if (s_auto_load_running) (void)sched_auto_load_manual_requested();
-    uint64_t soonest = (uint64_t)-1;
-    uint64_t soonest_runnable = (uint64_t)-1;
+    /* A virtual idle pass executes no guest slice. Charging one here can
+     * cross both an edge and a deadline before the first pick (#6101). */
+    s_dispatches_since_time = 0;   /* end the uninterrupted run of dispatches */
+    vtime_refresh();
+    if (s_interrupts_enabled && s_pending_vblanks) return;
+    uint64_t soonest = SCHED_WAIT_FOREVER;
     int any_waiting = 0;
-    for (int i = 0; i < s_ntcb; i++)
-        if (s_tcb[i].state == TH_WAIT_DELAY || s_tcb[i].state == TH_WAIT_OBJ) {
-            any_waiting = 1;
-            if (s_tcb[i].wake < soonest) soonest = s_tcb[i].wake;
-            if (!s_tcb[i].suspended && s_tcb[i].wake < soonest_runnable)
-                soonest_runnable = s_tcb[i].wake;
-        }
-    /* An armed alarm (or another timed source) is a timed wake like a delay, while someone
-     * is waiting for it. */
-    if (any_waiting) {
-        const uint64_t source = sched_timed_source_soonest();
-        if (source < soonest) soonest = source;
+    for (int i = 0; i < s_ntcb; i++) {
+        const TCB *t = &s_tcb[i];
+        if (t->state == TH_READY && t->suspended) any_waiting = 1;
+        if (t->state != TH_WAIT_DELAY && t->state != TH_WAIT_OBJ) continue;
+        any_waiting = 1;
+        if (t->suspended && t->wake <= s_vtime_us) continue;
+        if (t->wake < soonest) soonest = t->wake;
     }
-    scheduler_progress_time();
-    /* A wait that came due, by the host clock or by the slice just charged, runs now, on every
-     * clock. On a virtual clock it must not fall into the display-period step below, where a
-     * wait no longer than a slice (100 us on the deterministic clock) would cost 16.7 ms and a
-     * VBLANK whenever its thread is the only one (#1296). */
-    if (soonest_runnable != SCHED_WAIT_FOREVER && soonest_runnable <= s_vtime_us)
-        return;
-    if (s_pace_on && soonest != (uint64_t)-1 && soonest > s_vtime_us &&
-        soonest - s_vtime_us < vblank_due_us())
-        { sleep_until_us(soonest); scheduler_progress_time(); }
-    else if (!s_pace_on) {
-        /* A virtual clock with nothing to run (#1296). A deadline the slice reached that is
-         * not a thread's to run (an alarm, a GE completion, a VTimer, a transfer window's end)
-         * is the caller's to serve now. Otherwise the clock goes to the next deadline still
-         * ahead when that comes before the next VBLANK, and no VBLANK comes due on the way; a
-         * suspended thread's deadline already behind the clock holds nothing. Only when the
-         * next deadline is at or past the next VBLANK does the clock step a display period:
-         * stepping one every time would make a load of a thousand disc reads, each waiting
-         * for the drive, take a thousand VBLANKs under the deterministic clock. */
-        uint64_t ahead = SCHED_WAIT_FOREVER;
-        int source_due = 0;
-        for (int i = 0; i < s_ntcb; i++)
-            if ((s_tcb[i].state == TH_WAIT_DELAY || s_tcb[i].state == TH_WAIT_OBJ) &&
-                s_tcb[i].wake > s_vtime_us && s_tcb[i].wake < ahead)
-                ahead = s_tcb[i].wake;
-        if (any_waiting) {
-            /* Read after the time charged above, which the due test compares with. */
-            uint64_t sources[SCHED_TIMED_SOURCES];
-            sched_timed_source_deadlines(sources);
-            for (int i = 0; i < SCHED_TIMED_SOURCES; i++) {
-                if (sources[i] <= s_vtime_us) source_due = 1;
-                else if (sources[i] < ahead) ahead = sources[i];
-            }
-        }
-        if (source_due) return;
-        if (ahead < s_vbl_next_us) s_vtime_us = ahead;
-        else {
-            vblank_pace();
-            scheduler_latch_due_events();
-        }
-    }
-    else {
+    if (!any_waiting) return;
+    const uint64_t source = sched_timed_source_soonest();
+    if (source < soonest) soonest = source;
+    if (soonest != SCHED_WAIT_FOREVER && soonest <= s_vtime_us) return;
+    /* At equality latch the edge. sched_run services it before picking
+     * threads, then re-reads deadlines a handler may have changed. */
+    if (soonest < s_vbl_next_us) {
+        if (s_pace_on) sleep_until_us(soonest);
+        else s_vtime_us = soonest;
+    } else {
         vblank_pace();
         scheduler_latch_due_events();
     }
 }
 
-/* Where the equal-priority scan at `priority` begins.  Normally one slot after the previous
- * winner; a thread that sceKernelRotateThreadReadyQueue moved to the back of this priority's
- * queue (rot_head) takes precedence, so the scan starts after it and it is reached last. */
-static int sched_rotation_scan_start(int priority) {
-    if (s_ntcb <= 0) return 0;
-    for (int i = 0; i < s_ntcb; i++)
-        if (s_tcb[i].rot_head && !s_tcb[i].deleted && s_tcb[i].priority == priority)
-            return (i + 1) % s_ntcb;
-    return (s_last_pick >= 0) ? (s_last_pick + 1) % s_ntcb : 0;
-}
-
-/* Record `head` as the thread rotated to the back of its priority's queue, replacing any
- * earlier record at the same priority. */
-static void sched_rotation_mark(int head) {
-    for (int i = 0; i < s_ntcb; i++)
-        if (s_tcb[i].priority == s_tcb[head].priority) s_tcb[i].rot_head = 0;
-    s_tcb[head].rot_head = 1;
+/* The next ready thread to run at `priority`, or at the best priority when it is negative; -1
+ * when there is none. A suspended thread is not in the queue. Equal places (never given out by
+ * the two functions above) go by slot. */
+static int sched_ready_head(int priority) {
+    int head = -1;
+    for (int i = 0; i < s_ntcb; i++) {
+        const TCB *t = &s_tcb[i];
+        if (t->state != TH_READY || t->suspended || (priority >= 0 && t->priority != priority)) continue;
+        if (head < 0 || t->priority < s_tcb[head].priority ||
+            (t->priority == s_tcb[head].priority && t->ready_place < s_tcb[head].ready_place))
+            head = i;
+    }
+    return head;
 }
 
 /* Pick the highest-priority runnable thread (lowest PSP priority number). Wakes delayed
@@ -3950,10 +4951,9 @@ static void sched_rotation_mark(int head) {
  * A timed wait whose deadline has passed is a RUNNABLE thread, so promoting it is part
  * of every scheduling decision -- not just this one. See sched_promote_expired_waits().
  *
- * Equal-priority peers round-robin deterministically: the scan starts one slot after the
- * previous winner, so among READY threads at the best priority the next one in cyclic slot
- * order wins. Selection depends only on TCB states and the rotation cursor -- identical
- * state yields an identical decision. Returns an index or -1 if nothing is runnable. */
+ * Equal-priority threads go by their place in the ready queue (sched_ready_head).  Selection
+ * depends only on TCB states -- identical state yields an identical decision, and asking again
+ * gives the same answer.  Returns an index or -1 if nothing is runnable. */
 static int pick_next(void) {
     sched_promote_expired_waits();
     /* A held delay (sched_delay_current_dispatching) sits out exactly this decision's promotion.
@@ -3961,40 +4961,12 @@ static int pick_next(void) {
      * due, and the next pick promotes it: a lone thread resumes one decision later. */
     s_hold_expiry = -1;
     sched_transfer_window_step();
-    int best_pri = 0;
-    int have_ready = 0;
-    for (int i = 0; i < s_ntcb; i++) {
-        if (s_tcb[i].state != TH_READY || s_tcb[i].suspended) continue;
-        if (!have_ready || s_tcb[i].priority < best_pri) best_pri = s_tcb[i].priority;
-        have_ready = 1;
-    }
-    if (!have_ready) {
-#ifdef SR_SCHED_LIVENESS_TEST
-        SCHED_LIVENESS_NOTE(SR_SCHED_LIVENESS_PICK, -1, 0u);
-#endif
-        SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_SCHED, SR_FLIGHT_KIND_SCHED_PICK,
-                                s_cur >= 0 && s_cur < s_ntcb ? s_tcb[s_cur].uid : 0u, 0u, 0u, 0u);
-        return -1;
-    }
-    int start = sched_rotation_scan_start(best_pri);
-    for (int step = 0; step < s_ntcb; step++) {
-        int i = (start + step) % s_ntcb;
-        if (s_tcb[i].state == TH_READY && !s_tcb[i].suspended && s_tcb[i].priority == best_pri) {
-            s_last_pick = i;
-            /* A rotation at this priority is consumed by this selection. */
-            for (int j = 0; j < s_ntcb; j++)
-                if (s_tcb[j].priority == best_pri) s_tcb[j].rot_head = 0;
-            SCHED_LIVENESS_NOTE(SR_SCHED_LIVENESS_PICK, i, 0u);
-            SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_SCHED, SR_FLIGHT_KIND_SCHED_PICK,
-                                    s_cur >= 0 && s_cur < s_ntcb ? s_tcb[s_cur].uid : 0u,
-                                    s_tcb[i].uid, 0u, 0u);
-            return i;
-        }
-    }
-#ifdef SR_SCHED_LIVENESS_TEST
-    SCHED_LIVENESS_NOTE(SR_SCHED_LIVENESS_PICK, -1, 0u);
-#endif
-    return -1;   /* unreachable: have_ready guarantees a match above */
+    const int head = sched_ready_head(-1);
+    SCHED_LIVENESS_NOTE(SR_SCHED_LIVENESS_PICK, head, 0u);
+    SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_SCHED, SR_FLIGHT_KIND_SCHED_PICK,
+                            s_cur >= 0 && s_cur < s_ntcb ? s_tcb[s_cur].uid : 0u,
+                            head >= 0 ? s_tcb[head].uid : 0u, 0u, 0u);
+    return head;
 }
 
 static SrPerfSchedState sched_perf_state(void) {
@@ -4050,50 +5022,6 @@ static void switch_to_scheduler(void) {
     sr_coro_switch(s_sched_coro);
 }
 
-static int s_t111_on = -1;
-static int s_t111_max = 256;
-typedef struct { uint32_t pc, ra; uint64_t tick; } T111Rec;
-static T111Rec s_t111[256];
-static int s_t111_n = 0;
-static uint32_t s_t111_last_pc = 0;
-static int s_t111_latched = 0;
-static void t111_trace(CpuState *s) {
-    if (s_t111_on < 0) {
-        const char *e = getenv("SR_T111PC");
-        s_t111_on = e ? 1 : 0;
-        const char *m = getenv("SR_T111PC_MAX");
-        if (m) { int v = atoi(m); if (v > 0 && v <= 256) s_t111_max = v; }
-        fprintf(stderr, "T111: trace init on=%d max=%d\n", s_t111_on, s_t111_max);
-    }
-    if (!s_t111_on || s_cur < 0) return;
-    TCB *t = &s_tcb[s_cur];
-    if (!sched_uid_is_launcher(t->uid)) return;
-    uint32_t pc = s->pc ? s->pc : t->saved.pc;
-    uint32_t ra = s->r[31] ? s->r[31] : t->saved.r[31];
-    if (pc == s_t111_last_pc && s_t111_n > 0) return;
-    s_t111_last_pc = pc;
-    if (s_t111_n >= s_t111_max) return;
-    s_t111[s_t111_n].pc = pc;
-    s_t111[s_t111_n].ra = ra;
-    s_t111[s_t111_n].tick = s_tick;
-    s_t111_n++;
-    if (s_t111_n == s_t111_max && !s_t111_latched) {
-        s_t111_latched = 1;
-        fprintf(stderr, "T111: latch reached (%d entries). Recent PCs:\n", s_t111_max);
-        for (int i = 0; i < s_t111_n; i++)
-            fprintf(stderr, "  tick=%llu pc=0x%08x ra=0x%08x\n",
-                    (unsigned long long)s_t111[i].tick, s_t111[i].pc, s_t111[i].ra);
-        fflush(stderr);
-    }
-}
-void sr_t111_dump(void) {
-    fprintf(stderr, "T111: dump (%d entries)\n", s_t111_n);
-    for (int i = 0; i < s_t111_n; i++)
-        fprintf(stderr, "  tick=%llu pc=0x%08x ra=0x%08x\n",
-                (unsigned long long)s_t111[i].tick, s_t111[i].pc, s_t111[i].ra);
-    fflush(stderr);
-}
-
 /* ---- preemption timer (#1296) --------------------------------------------------------
  * The PSP's thread scheduler is preemptive: when the delay or timed wait of a thread
  * stronger than the running one runs out, the timer interrupt hands it the CPU at once,
@@ -4113,9 +5041,14 @@ void sr_t111_dump(void) {
  * deterministic selftests see the same yields as before. */
 enum { SCHED_PREEMPT_TIMER_OFF = 0, SCHED_PREEMPT_TIMER_THREAD, SCHED_PREEMPT_TIMER_MANUAL };
 static int s_preempt_timer_mode;
-#if SCHED_HOST_SDL3   /* THREAD mode: only a build with SDL3 has the host thread */
-static SDL_Mutex *s_preempt_timer_mutex;
-static SDL_Condition *s_preempt_timer_cond;
+#if NK_HOST_THREADS   /* THREAD mode */
+static NkHostMutex *s_preempt_timer_mutex;
+static NkHostCondition *s_preempt_timer_cond;
+/* The deadline the timer thread is asleep for, under the mutex: UINT64_MAX while it waits for one,
+ * 0 while it is awake, when it reads the published deadline again before it sleeps. */
+static uint64_t s_preempt_timer_asleep_for_ns;
+static NkHostThread *s_preempt_timer_thread;
+static int s_preempt_timer_quit;   /* under the mutex: the thread returns at its next look */
 #endif
 static uint64_t s_preempt_timer_at_ns = UINT64_MAX;   /* host ns; under the mutex in THREAD mode */
 static uint64_t s_preempt_timer_published = UINT64_MAX;   /* the guest thread's last published value */
@@ -4141,7 +5074,7 @@ static uint64_t sched_preempt_timer_target_us(void) {
 
 /* End the running slice when the published deadline has come: the interrupt edge. The timer
  * thread calls it, and so does the scheduler selftest's MANUAL mode, which builds with SDL3. */
-#if SCHED_HOST_SDL3
+#if NK_HOST_THREADS
 static void sched_preempt_timer_check(uint64_t now_ns) {
     if (s_preempt_timer_at_ns == UINT64_MAX || now_ns < s_preempt_timer_at_ns) return;
     s_preempt_timer_at_ns = UINT64_MAX;
@@ -4173,22 +5106,22 @@ static void sched_preempt_timer_publish(int force) {
     if (s_preempt_timer_mode == SCHED_PREEMPT_TIMER_OFF) return;
     const uint64_t at_ns = sched_preempt_timer_host_ns(sched_preempt_timer_target_us());
     if (!force && !s_preempt_timer_spent && at_ns == s_preempt_timer_published) return;
-    const int earlier = force || at_ns < s_preempt_timer_published;
     s_preempt_timer_spent = 0;
     s_preempt_timer_published = at_ns;
     if (s_preempt_timer_mode == SCHED_PREEMPT_TIMER_MANUAL) {
         s_preempt_timer_at_ns = at_ns;
         return;
     }
-#if SCHED_HOST_SDL3
-    SDL_LockMutex(s_preempt_timer_mutex);
+#if NK_HOST_THREADS
+    nk_lock(s_preempt_timer_mutex);
     s_preempt_timer_at_ns = at_ns;
-    /* A later deadline needs no wake: the timer thread finds it when its current
-     * wait ends, and goes back to sleep without ending a slice. */
-    if (earlier) SDL_SignalCondition(s_preempt_timer_cond);
-    SDL_UnlockMutex(s_preempt_timer_mutex);
-#else
-    (void)earlier;   /* no THREAD mode without SDL3: sched_preempt_timer_start never sets it */
+    /* Only a deadline before the one the timer thread is asleep for needs a wake: it finds a later
+     * one when its current wait ends, and goes back to sleep without ending a slice. The last
+     * published value does not say that. Each switch into a thread with no stronger waiter, and each
+     * slice that ends, takes it to "none", so the next switch published the same deadline again as
+     * an earlier one and woke the timer thread for nothing (#4665). */
+    if (at_ns < s_preempt_timer_asleep_for_ns) nk_signal(s_preempt_timer_cond);
+    nk_unlock(s_preempt_timer_mutex);
 #endif
 }
 
@@ -4203,10 +5136,201 @@ static void sched_preempt_timer_spend(void) {
 /* A fast-forward speed change: the same guest deadline now falls at another host time. */
 static void sched_preempt_timer_rearm(void) { sched_preempt_timer_publish(1); }
 
+/* ---- MMCSS: the "Games" task for the scheduler's thread (#4275) ----------------------------
+ * On Windows the paced scheduler's thread also registers with the Multimedia Class Scheduler
+ * Service under the task "Games" (AvSetMmThreadCharacteristicsW, avrt.dll), the standard way for a
+ * game's main thread to keep its timing on a busy PC. MMCSS raises the thread while its window is
+ * in the foreground and lowers it when the thread has used its share of the CPU (the
+ * SystemResponsiveness reserve), so other programs keep running. Nothing persistent changes, the
+ * process's priority class is left alone and no privilege is needed; a refusal is logged once
+ * and the thread keeps the priority sched_host_thread_raise gave it. A pause leaves the task and
+ * the resume joins it again, unless the run is stopping; the end of the run leaves it on the same
+ * thread (sched_host_thread_end). When the system refuses to take the thread out, the handle is
+ * kept: the thread is still in the task, so nothing joins it a second time and the next leave
+ * tries again. A thread that was in the task and is refused later asks again five seconds after,
+ * while it needs no more than three quarters of a core. One refused at the start doesn't ask again.
+ * SR_MMCSS=0 turns it off (unset, empty or 1: on; any other value is logged once and leaves it
+ * off). Linux is unchanged.
+ *
+ * The lowering costs a heavy game more than the task gives it. With a load on every core, frames of
+ * 6 and 13 ms of work kept their length in the task, and frames of 15.5 ms took 19 ms instead of 15.
+ * So the thread's own CPU time is read twice a second: a thread that used more than three quarters
+ * of a core leaves the task, and it joins again no sooner than five seconds later, once it needs
+ * less than two thirds. CPU time, not elapsed time: a thread that waits for its core is not busy.
+ * A half second counts only between two readings with no pause and no missing time in it.
+ *
+ * The selftests replace SCHED_MMCSS_SET, SCHED_MMCSS_REVERT and SCHED_MMCSS_CPU_NS before they
+ * include this file. */
+#if NK_HOST_THREADS && !defined(NK_SCHED_HOST_HEADER) && (defined(_WIN32) || defined(SR_SCHED_MMCSS_TEST))
+#ifndef SCHED_MMCSS_SET
+typedef void *(__stdcall *SchedAvSetFn)(const wchar_t *task, unsigned long *index);
+typedef int (__stdcall *SchedAvRevertFn)(void *handle);
+typedef unsigned long (__stdcall *SchedLastErrorFn)(void);
+typedef int (__stdcall *SchedThreadTimesFn)(void *thread, uint64_t *made, uint64_t *ended,
+                                            uint64_t *kernel, uint64_t *user);
+static SchedAvSetFn s_av_set;
+static SchedAvRevertFn s_av_revert;
+static SchedLastErrorFn s_last_error;
+static SchedThreadTimesFn s_thread_times;
+
+static int sched_mmcss_load(void) {
+    static int loaded = -1;
+    if (loaded >= 0) return loaded;
+    SDL_SharedObject *avrt = SDL_LoadObject("avrt.dll");
+    SDL_SharedObject *kernel = SDL_LoadObject("kernel32.dll");
+    if (avrt) {
+        s_av_set = (SchedAvSetFn)SDL_LoadFunction(avrt, "AvSetMmThreadCharacteristicsW");
+        s_av_revert = (SchedAvRevertFn)SDL_LoadFunction(avrt, "AvRevertMmThreadCharacteristics");
+    }
+    if (kernel) {
+        s_last_error = (SchedLastErrorFn)SDL_LoadFunction(kernel, "GetLastError");
+        s_thread_times = (SchedThreadTimesFn)SDL_LoadFunction(kernel, "GetThreadTimes");
+    }
+    loaded = s_av_set && s_av_revert;
+    return loaded;
+}
+
+/* The task handle, or NULL with the system's error code (0 when avrt.dll is missing). */
+static void *sched_mmcss_system_set(unsigned long *error) {
+    *error = 0;
+    if (!sched_mmcss_load()) return NULL;
+    unsigned long index = 0;   /* 0 on the first call, as the API asks */
+    void *handle = s_av_set(L"Games", &index);
+    if (!handle && s_last_error) *error = s_last_error();
+    return handle;
+}
+
+/* 1 when the thread left the task; 0 with the system's error code when it did not. */
+static int sched_mmcss_system_revert(void *handle, unsigned long *error) {
+    *error = 0;
+    if (s_av_revert(handle)) return 1;
+    if (s_last_error) *error = s_last_error();
+    return 0;
+}
+
+/* The CPU time this thread has used; 0 when the system does not say. */
+static uint64_t sched_mmcss_system_cpu_ns(void) {
+    uint64_t made, ended, kernel = 0, user = 0;   /* FILETIMEs: 100 ns units, in steps of a tick */
+    if (!s_thread_times || !s_thread_times((void *)(intptr_t)-2, &made, &ended, &kernel, &user))
+        return 0;   /* -2 is GetCurrentThread() */
+    return (kernel + user) * 100u;
+}
+#define SCHED_MMCSS_SET sched_mmcss_system_set
+#define SCHED_MMCSS_REVERT sched_mmcss_system_revert
+#define SCHED_MMCSS_CPU_NS sched_mmcss_system_cpu_ns
+#endif
+
+#define SCHED_MMCSS_LOOK_NS 500000000u
+#define SCHED_MMCSS_LOOKS_OUT 10
+static void *s_mmcss_handle;
+static int s_mmcss_wanted = -1;   /* -1 until the scheduler's thread first asks */
+static int s_mmcss_was_in;        /* it has been in the task in this run */
+static int s_mmcss_out;           /* out for its load or a later refusal; the looks left before it may join */
+static int s_mmcss_heavy;         /* out for its load: back only under two thirds of a core */
+static uint64_t s_mmcss_look_ns, s_mmcss_look_cpu_ns;   /* the last look; no CPU time: nothing to compare with */
+
+static void sched_mmcss_join(void) {
+    if (s_mmcss_wanted < 0) {
+        const char *v = getenv("SR_MMCSS");
+        s_mmcss_wanted = !v || !v[0] || strcmp(v, "1") == 0;
+        if (v && strcmp(v, "0") != 0 && !s_mmcss_wanted)
+            fprintf(stderr, "sched: SR_MMCSS=%s is neither 0 nor 1; the scheduler's thread does not "
+                            "join MMCSS\n", v);
+        fflush(stderr);
+    }
+    if (!s_mmcss_wanted || s_mmcss_handle || s_mmcss_out) return;
+    static int s_said[2];
+    unsigned long error = 0;
+    s_mmcss_handle = SCHED_MMCSS_SET(&error);
+    const int in = s_mmcss_handle != NULL;
+    s_mmcss_heavy = 0;
+    if (in) s_mmcss_was_in = 1;
+    else if (s_mmcss_was_in) s_mmcss_out = SCHED_MMCSS_LOOKS_OUT;
+    else s_mmcss_wanted = 0;
+    if (s_said[in]) return;
+    s_said[in] = 1;
+    if (in)
+        fprintf(stderr, "sched: the scheduler's thread joined the MMCSS task Games (SR_MMCSS=0 turns "
+                        "this off)\n");
+    else
+        fprintf(stderr, "sched: MMCSS refused the task Games for the scheduler's thread (error %lu); "
+                        "it keeps the priority it has\n", error);
+    fflush(stderr);
+}
+
+static int sched_mmcss_run_is_ending(void) {
+    return sr_sched_stop_requested && sr_sched_stop_requested();
+}
+
+static void sched_mmcss_leave(void) {
+    if (!s_mmcss_handle) return;
+    unsigned long error = 0;
+    if (SCHED_MMCSS_REVERT(s_mmcss_handle, &error)) {
+        s_mmcss_handle = NULL;
+        return;
+    }
+    static int s_said;
+    if (s_said) return;
+    s_said = 1;
+    fprintf(stderr, "sched: MMCSS did not take the scheduler's thread out of the task Games (error "
+                    "%lu); the thread stays in it and does not join again\n", error);
+    fflush(stderr);
+}
+
+/* After a pause: only a thread that asked before asks again. A pause that ends the run does not,
+ * and neither does one the player resumed in the same frame that asked for the stop. */
+static void sched_mmcss_rejoin(int pause_exit_reason) {
+    if (s_mmcss_wanted <= 0 || pause_exit_reason != SR_PAUSE_EXIT_RESUME) return;
+    if (sched_mmcss_run_is_ending()) return;
+    sched_mmcss_join();
+}
+
+/* An interval in which no guest ran says nothing about the game's load. */
+static void sched_mmcss_forget_look(void) { s_mmcss_look_cpu_ns = 0; }
+
+/* At every VBLANK, on the scheduler's thread. */
+static void sched_mmcss_look(uint64_t now) {
+    if (s_mmcss_wanted <= 0 || now - s_mmcss_look_ns < SCHED_MMCSS_LOOK_NS) return;
+    const uint64_t before = s_mmcss_look_cpu_ns, cpu = SCHED_MMCSS_CPU_NS();
+    const uint64_t span = now - s_mmcss_look_ns, used = cpu - before;
+    s_mmcss_look_ns = now;
+    s_mmcss_look_cpu_ns = cpu;
+    if (!before || cpu < before || span > 2u * SCHED_MMCSS_LOOK_NS) return;
+    if (s_mmcss_handle && used * 4u > span * 3u) {
+        sched_mmcss_leave();
+        if (s_mmcss_handle) return;   /* still in the task: the next look tries again */
+        s_mmcss_heavy = 1;
+        s_mmcss_out = SCHED_MMCSS_LOOKS_OUT;
+        static int s_said;
+        if (s_said) return;
+        s_said = 1;
+        fprintf(stderr, "sched: this game needs most of a core; the scheduler's thread is out of "
+                        "the MMCSS task Games while it does\n");
+        fflush(stderr);
+    } else if (s_mmcss_out > 1) {
+        s_mmcss_out--;
+    } else if (s_mmcss_out && (s_mmcss_heavy ? used * 3u < span * 2u : used * 4u <= span * 3u) &&
+               !sched_mmcss_run_is_ending()) {
+        s_mmcss_out = 0;
+        sched_mmcss_join();
+    }
+}
+#else
+static void sched_mmcss_look(uint64_t now) { (void)now; }
+static inline void sched_mmcss_forget_look(void) {}
+static inline void sched_mmcss_join(void) {}
+static inline void sched_mmcss_leave(void) {}
+static inline void sched_mmcss_rejoin(int pause_exit_reason) { (void)pause_exit_reason; }
+#endif
+
+/* The run has ended; called on the scheduler's thread, by the driver once its last sched_run has
+ * returned and by sr_run_end before its _Exit. Does nothing when the thread is in no task. */
+void sched_host_thread_end(void) { sched_mmcss_leave(); }
+
 /* The two host threads that keep guest time (#1296): the scheduler's, which runs every guest
  * thread and sleeps until the next deadline when none is ready, and the preemption timer's. At
  * normal priority a busy host keeps either one from its core after its sleep ends: with every
- * core busy, a 1-16 ms SDL_DelayPrecise on the reference PC ended a median 20 ms and up to 52 ms
+ * core busy, a 1-16 ms nk_delay_precise on the reference PC ended a median 20 ms and up to 52 ms
  * late, against under 1 ms at high priority or on an idle host. Each late wake makes the guest
  * thread due then late, and the priority-16 sound threads of Hot Shots Tennis let the host queue
  * run dry. Each thread raises itself once. What HIGH means depends on the host: on Windows a
@@ -4214,27 +5338,68 @@ static void sched_preempt_timer_rearm(void) { sched_preempt_timer_publish(1); }
  * which an ordinary session refuses ("setpriority() failed" on Ubuntu 24.04 with RLIMIT_NICE 0
  * and no rtkit), and which threads the raised thread creates later inherit. A host that
  * refuses keeps normal priority, and the first refusal is reported once, with its cause. */
-#if SCHED_HOST_SDL3
-static void sched_host_thread_raise(const char *which) {
+#if NK_HOST_THREADS
+/* Returns 1 when the host granted it and one long sleep then ends a paced wait on time
+ * (s_host_long_sleep). */
+static int sched_host_thread_raise(const char *which) {
     static atomic_flag s_said = ATOMIC_FLAG_INIT;
-    if (SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH)) return;
-    if (atomic_flag_test_and_set(&s_said)) return;
+    if (nk_high_priority()) {
+#if defined(__linux__)
+        /* What Android granted is not in SDL's return value (#4578), so the thread's own nice value
+         * decides. On Linux and Android PRIO_PROCESS with 0 names the calling thread. */
+        errno = 0;
+        const int nice_now = getpriority(PRIO_PROCESS, 0);
+        const int nice_error = errno;
+#if defined(__ANDROID__)
+        /* Each thread says it once, as it raises itself, so a log shows whether the raise took
+         * effect. */
+        fprintf(stderr, "sched: the host granted high priority to the %s thread (nice %d%s)\n",
+                which, nice_now, nice_error ? ", read back failed" : "");
+        fflush(stderr);
+#endif
+        return !nice_error && nice_now <= SCHED_LONG_SLEEP_NICE;
+#else
+        return 0;   /* not measured on this host */
+#endif
+    }
+    if (atomic_flag_test_and_set(&s_said)) return 0;
     fprintf(stderr, "sched: the host refused high priority for the %s thread (%s); on a busy host "
-                    "a timed wake can come late\n", which, SDL_GetError());
+                    "a timed wake can come late\n", which, nk_thread_error());
     fflush(stderr);
+    return 0;
 }
 
-static int SDLCALL sched_preempt_timer_main(void *unused) {
+#if defined(__3DS__)
+/* On the 3DS, SDL gives both threads the same priority, and threads of equal priority on one core
+ * never interrupt each other there: the timer ran only once the scheduler's thread slept, so a
+ * stronger guest thread waited for the running one. The timer therefore gets the priority one
+ * step above the scheduler's (a smaller number is stronger). It sleeps until a deadline, raises
+ * its flags and sleeps again. */
+static int32_t s_sched_thread_priority;
+static void sched_preempt_timer_above_scheduler(void) {
+    const Result set = svcSetThreadPriority(CUR_THREAD_HANDLE, s_sched_thread_priority - 1);
+    if (R_FAILED(set))
+        fprintf(stderr, "sched: the 3DS refused the preemption timer a priority above the scheduler's "
+                        "(0x%08lx); a stronger due thread can wait for the running one\n", (unsigned long)set);
+}
+#endif
+
+static int NK_THREAD_CALL sched_preempt_timer_main(void *unused) {
     (void)unused;
-    sched_host_thread_raise("preemption timer");
-    SDL_LockMutex(s_preempt_timer_mutex);
-    for (;;) {
+    (void)sched_host_thread_raise("preemption timer");
+#if defined(__3DS__)
+    sched_preempt_timer_above_scheduler();
+#endif
+    nk_lock(s_preempt_timer_mutex);
+    while (!s_preempt_timer_quit) {
         const uint64_t at = s_preempt_timer_at_ns;
         if (at == UINT64_MAX) {
-            SDL_WaitCondition(s_preempt_timer_cond, s_preempt_timer_mutex);
+            s_preempt_timer_asleep_for_ns = UINT64_MAX;
+            nk_wait(s_preempt_timer_cond, s_preempt_timer_mutex);
+            s_preempt_timer_asleep_for_ns = 0u;
             continue;
         }
-        const uint64_t now = SDL_GetTicksNS();
+        const uint64_t now = SR_HOST_CLOCK();
         if (now >= at) {
             sched_preempt_timer_check(now);
             continue;
@@ -4244,36 +5409,65 @@ static int SDLCALL sched_preempt_timer_main(void *unused) {
             /* A far deadline: a condition wait that an earlier one can cut short. Its
              * millisecond timeout is coarse, so stop short and finish below. */
             const uint64_t ms = (wait - 3000000u) / 1000000u;
-            SDL_WaitConditionTimeout(s_preempt_timer_cond, s_preempt_timer_mutex,
+            s_preempt_timer_asleep_for_ns = at;
+            nk_wait_ms(s_preempt_timer_cond, s_preempt_timer_mutex,
                                      ms > INT32_MAX ? INT32_MAX : (int32_t)ms);
+            s_preempt_timer_asleep_for_ns = 0u;
         } else {
             /* A near deadline: a precise host sleep, in steps short enough that a still
              * earlier deadline published meanwhile is seen within one step. */
-            SDL_UnlockMutex(s_preempt_timer_mutex);
-            SDL_DelayNS(wait < 1000000u ? wait : 1000000u);
-            SDL_LockMutex(s_preempt_timer_mutex);
+            nk_unlock(s_preempt_timer_mutex);
+            nk_delay_ns(wait < 1000000u ? wait : 1000000u);
+            nk_lock(s_preempt_timer_mutex);
         }
     }
+    nk_unlock(s_preempt_timer_mutex);
     return 0;
 }
 #endif
 
+/* End the timer's thread and wait for it. The driver's teardown calls this before the host window
+ * goes away, and every exit() does (sched_preempt_timer_start registers it). No SDL_Quit may run
+ * before it: after one, SDL_WaitThread returns without waiting. The 3DS needs
+ * it most: there the program gives its memory back before the process ends, and a timer still
+ * running then writes to a stack that is gone. The thread wakes within a millisecond. The mutex and
+ * the condition stay: an exit() from another host thread may find the scheduler publishing. */
+void sched_preempt_timer_stop(void) {
+#if NK_HOST_THREADS
+    if (!s_preempt_timer_thread) return;
+    nk_lock(s_preempt_timer_mutex);
+    s_preempt_timer_quit = 1;
+    nk_signal(s_preempt_timer_cond);
+    nk_unlock(s_preempt_timer_mutex);
+    nk_thread_join(s_preempt_timer_thread);
+    s_preempt_timer_thread = NULL;
+#endif
+}
+
 void sched_preempt_timer_start(void) {
     pace_setup();
     if (!s_pace_on || s_preempt_timer_mode != SCHED_PREEMPT_TIMER_OFF) return;
-#if SCHED_HOST_SDL3
-    sched_host_thread_raise("scheduler");   /* the driver calls this on the scheduler's thread */
-    s_preempt_timer_mutex = SDL_CreateMutex();
-    s_preempt_timer_cond = SDL_CreateCondition();
-    SDL_Thread *thread = s_preempt_timer_mutex && s_preempt_timer_cond
-        ? SDL_CreateThread(sched_preempt_timer_main, "nk-preempt-timer", NULL) : NULL;
+#if NK_HOST_THREADS
+    s_host_long_sleep = sched_host_thread_raise("scheduler");   /* the driver calls this on the scheduler's thread */
+    sched_mmcss_join();
+#if defined(__3DS__)
+    s32 own = 0x30;   /* the main thread's usual priority, if the call below fails */
+    (void)svcGetThreadPriority(&own, CUR_THREAD_HANDLE);
+    s_sched_thread_priority = own;
+#endif
+    s_preempt_timer_mutex = nk_mutex_create();
+    s_preempt_timer_cond = nk_condition_create();
+    NkHostThread *thread = s_preempt_timer_mutex && s_preempt_timer_cond
+        ? nk_thread_create(sched_preempt_timer_main, "nk-preempt-timer", NULL) : NULL;
     if (!thread) {
         fprintf(stderr, "sched: preemption timer unavailable (no host thread); a stronger due thread "
                         "waits for the running thread's next scheduler boundary\n");
         return;
     }
-    SDL_DetachThread(thread);
+    s_preempt_timer_thread = thread;
     s_preempt_timer_mode = SCHED_PREEMPT_TIMER_THREAD;
+    if (atexit(sched_preempt_timer_stop) != 0)
+        fprintf(stderr, "sched: no exit handler for the preemption timer; an exit() leaves its thread running\n");
 #else
     fprintf(stderr, "sched: preemption timer unavailable (this build has no SDL3, so no host "
                     "thread); a stronger due thread waits for the running thread's next scheduler "
@@ -4294,74 +5488,88 @@ void sched_preempt_timer_start(void) {
  * time stays a function of the guest's work.
  *
  * One mutex guards the queue and every item's state. An item belongs to its submitter until
- * it is finished (after done) or abandoned (the submitter's thread ended while it waited):
- * an abandoned item is dropped by whoever comes last, the worker when it finishes the call or
- * the abandoning thread when the call had already finished. run and drop are called with the
- * mutex released; run never touches guest state, which only the scheduler's thread may. */
+ * it is finished or abandoned. The worker drops an abandoned item when it finishes or
+ * cancels the call. If that happened first, the submitter drops it on abandonment.
+ * Both callbacks run outside the mutex. Only the scheduler's thread may touch guest state. */
 struct SrHostWork {
     SrHostWorkFn run, drop;
     void *ctx;
-    int done, abandoned;
+    int done, abandoned, cancelled;
     uint64_t host_ns;   /* how long run took */
     struct SrHostWork *next;
 };
-static int s_host_work_state;   /* 0 not started, 1 running, -1 unavailable */
+/* An exit handler may stop the worker from another host thread. */
+static atomic_int_least32_t s_host_work_state;   /* 0 not started, 1 running, -1 unavailable or stopped */
 #ifdef SR_HLE_THREAD_SELFTEST
 static int s_host_work_test_force;   /* a fixture on a virtual clock asks for the worker anyway */
 #endif
 
-#if SCHED_HOST_SDL3
-static SDL_Mutex *s_host_work_mutex;
-static SDL_Condition *s_host_work_cond;
+#if NK_HOST_THREADS
+static NkHostThread *s_host_work_thread;   /* the handle and the id below belong to the mutex once it exists */
+static NkHostThreadID s_host_work_id;
+static NkHostMutex *s_host_work_mutex;
+static NkHostCondition *s_host_work_cond;
 static SrHostWork *s_host_work_head, *s_host_work_tail;
 
-static int SDLCALL sched_host_work_main(void *unused) {
+static int NK_THREAD_CALL sched_host_work_main(void *unused) {
     (void)unused;
     sr_perf_exclude_thread();   /* the perf counters are the scheduler thread's alone */
-    SDL_LockMutex(s_host_work_mutex);
-    for (;;) {
+    nk_lock(s_host_work_mutex);
+    s_host_work_id = nk_thread_id();
+    while (s_host_work_state >= 0 || s_host_work_head) {
         SrHostWork *w = s_host_work_head;
         if (!w) {
-            SDL_WaitCondition(s_host_work_cond, s_host_work_mutex);
+            nk_wait(s_host_work_cond, s_host_work_mutex);
             continue;
         }
         s_host_work_head = w->next;
         if (!s_host_work_head) s_host_work_tail = NULL;
-        SDL_UnlockMutex(s_host_work_mutex);
-        const uint64_t from = SDL_GetTicksNS();
-        w->run(w->ctx);
-        const uint64_t host_ns = SDL_GetTicksNS() - from;
-        SDL_LockMutex(s_host_work_mutex);
-        w->host_ns = host_ns;
-        w->done = 1;
+        if (s_host_work_state < 0) {
+            /* The GUI may still hold the item until gui_shutdown abandons it. */
+            w->cancelled = 1;
+        } else {
+            nk_unlock(s_host_work_mutex);
+            const uint64_t from = SR_HOST_CLOCK();
+            w->run(w->ctx);
+            const uint64_t host_ns = SR_HOST_CLOCK() - from;
+            nk_lock(s_host_work_mutex);
+            w->host_ns = host_ns;
+            w->done = 1;
+        }
         if (w->abandoned) {
-            SDL_UnlockMutex(s_host_work_mutex);
+            nk_unlock(s_host_work_mutex);
             if (w->drop) w->drop(w->ctx);
             free(w);
-            SDL_LockMutex(s_host_work_mutex);
+            nk_lock(s_host_work_mutex);
         }
     }
+    nk_unlock(s_host_work_mutex);
     return 0;
 }
 
 static int sched_host_work_start(void) {
     if (s_host_work_state) return s_host_work_state > 0;
-    s_host_work_mutex = SDL_CreateMutex();
-    s_host_work_cond = SDL_CreateCondition();
-    SDL_Thread *thread = s_host_work_mutex && s_host_work_cond
-        ? SDL_CreateThread(sched_host_work_main, "nk-host-work", NULL) : NULL;
+    s_host_work_mutex = nk_mutex_create();
+    s_host_work_cond = nk_condition_create();
+    NkHostThread *thread = s_host_work_mutex && s_host_work_cond
+        ? nk_thread_create(sched_host_work_main, "nk-host-work", NULL) : NULL;
     if (!thread) {
         fprintf(stderr, "sched: host worker unavailable (%s); a blocking host read runs on the "
-                        "scheduler's thread, as before\n", SDL_GetError());
-        if (s_host_work_cond) SDL_DestroyCondition(s_host_work_cond);
-        if (s_host_work_mutex) SDL_DestroyMutex(s_host_work_mutex);
+                        "scheduler's thread, as before\n", nk_thread_error());
+        if (s_host_work_cond) nk_condition_destroy(s_host_work_cond);
+        if (s_host_work_mutex) nk_mutex_destroy(s_host_work_mutex);
         s_host_work_cond = NULL;
         s_host_work_mutex = NULL;
         s_host_work_state = -1;
         return 0;
     }
-    SDL_DetachThread(thread);
+    s_host_work_thread = thread;
     s_host_work_state = 1;
+    if (atexit(sched_host_work_stop) != 0) {
+        fprintf(stderr, "sched: no exit handler for the host worker; using synchronous calls\n");
+        sched_host_work_stop();
+        return 0;
+    }
     return 1;
 }
 #else
@@ -4376,6 +5584,34 @@ static int sched_host_work_start(void) {
 }
 #endif
 
+/* Stop before SDL_Quit. Only the call already taken off the queue may finish.
+ * Keep the mutex for submitters that abandon their items during teardown.
+ * One caller joins the thread and the others wait for it, so each returns only once the worker
+ * has ended. A call on the worker itself closes the queue and returns: it cannot join itself. */
+void sched_host_work_stop(void) {
+#if NK_HOST_THREADS
+    static int joining;
+    if (!s_host_work_state || !s_host_work_mutex) return;
+    nk_lock(s_host_work_mutex);
+    s_host_work_state = -1;
+    nk_broadcast(s_host_work_cond);
+    if (s_host_work_id != nk_thread_id()) {
+        while (joining) nk_wait(s_host_work_cond, s_host_work_mutex);
+        if (s_host_work_thread) {
+            joining = 1;
+            nk_unlock(s_host_work_mutex);
+            nk_thread_join(s_host_work_thread);
+            nk_lock(s_host_work_mutex);
+            s_host_work_thread = NULL;
+            s_host_work_id = 0;   /* the host may give the id to another thread */
+            joining = 0;
+            nk_broadcast(s_host_work_cond);
+        }
+    }
+    nk_unlock(s_host_work_mutex);
+#endif
+}
+
 int sched_host_work_usable(void) {
     pace_setup();
     int wanted = s_pace_on > 0;
@@ -4388,18 +5624,23 @@ int sched_host_work_usable(void) {
 
 SrHostWork *sched_host_work_submit(SrHostWorkFn run, SrHostWorkFn drop, void *ctx) {
     if (!run || !sched_host_work_start()) return NULL;
-#if SCHED_HOST_SDL3
+#if NK_HOST_THREADS
     SrHostWork *w = (SrHostWork *)calloc(1, sizeof(*w));
     if (!w) return NULL;
     w->run = run;
     w->drop = drop;
     w->ctx = ctx;
-    SDL_LockMutex(s_host_work_mutex);
+    nk_lock(s_host_work_mutex);
+    if (s_host_work_state < 0) {
+        nk_unlock(s_host_work_mutex);
+        free(w);
+        return NULL;
+    }
     if (s_host_work_tail) s_host_work_tail->next = w;
     else s_host_work_head = w;
     s_host_work_tail = w;
-    SDL_SignalCondition(s_host_work_cond);
-    SDL_UnlockMutex(s_host_work_mutex);
+    nk_signal(s_host_work_cond);
+    nk_unlock(s_host_work_mutex);
     return w;
 #else
     (void)drop;
@@ -4410,12 +5651,12 @@ SrHostWork *sched_host_work_submit(SrHostWorkFn run, SrHostWorkFn drop, void *ct
 
 int sched_host_work_done(SrHostWork *w) {
     if (!w) return 1;
-#if SCHED_HOST_SDL3
-    SDL_LockMutex(s_host_work_mutex);
+#if NK_HOST_THREADS
+    nk_lock(s_host_work_mutex);
 #endif
     const int done = w->done;
-#if SCHED_HOST_SDL3
-    SDL_UnlockMutex(s_host_work_mutex);
+#if NK_HOST_THREADS
+    nk_unlock(s_host_work_mutex);
 #endif
     return done;
 }
@@ -4429,15 +5670,15 @@ uint64_t sched_host_work_finish(SrHostWork *w) {
 
 void sched_host_work_abandon(SrHostWork *w) {
     if (!w) return;
-#if SCHED_HOST_SDL3
-    SDL_LockMutex(s_host_work_mutex);
+#if NK_HOST_THREADS
+    nk_lock(s_host_work_mutex);
 #endif
-    const int done = w->done;
+    const int release = w->done || w->cancelled;
     w->abandoned = 1;
-#if SCHED_HOST_SDL3
-    SDL_UnlockMutex(s_host_work_mutex);
+#if NK_HOST_THREADS
+    nk_unlock(s_host_work_mutex);
 #endif
-    if (!done) return;   /* the worker drops it when the call returns */
+    if (!release) return;   /* the worker still owns the call */
     if (w->drop) w->drop(w->ctx);
     free(w);
 }
@@ -4516,9 +5757,8 @@ void sr_yield(CpuState *s) {
         return;                            /* not in a thread */
     }
     s_tick++;
-    t111_trace(s);
-    /* Pump messages if we are spinning/loading and not calling gui_present. */
-    sched_pump_host_window();
+    /* Once Home has arrived, the next poll belongs inside the timed hold. */
+    if (!sched_backgrounded()) sched_pump_host_window();
     /* The PSP VBLANK is an interrupt source: time crossing its deadline latches
      * the bit, and only the eligible-delivery phase runs the handler. */
     scheduler_latch_due_events();
@@ -4560,7 +5800,8 @@ void sr_yield(CpuState *s) {
     /* A pending player pause is a scheduler rendezvous even when this is the only
      * runnable guest. It uses the same legal switch path as an ordinary peer; the
      * interrupt, handler-context and dispatch-suspended gates above still defer it. */
-    if (s_pause_requested) other = 1;
+    if (sched_pause_pending()) other = 1;
+    if (sr_sched_state_due && sr_sched_state_due()) other = 1;   /* so is a save state asked for */
     /* So is a stop request (the player quit, #1377): the scheduler loop sees it and returns
      * before resuming anyone, where a lone runner would otherwise keep the CPU. */
     const int stopping = sr_sched_stop_requested && sr_sched_stop_requested();
@@ -4685,7 +5926,8 @@ void sr_yield(CpuState *s) {
      * closed. */
     if (!s_dispatch_enabled && !stopping) { sched_preempt_timer_arm(); return; }
     memcpy(&t->saved, s, sizeof(CpuState));
-    if (t->state == TH_RUNNING) t->state = TH_READY;
+    /* The slice is over: behind the ready threads of this priority. */
+    if (t->state == TH_RUNNING) sched_ready_at_back(t);
     s_pause_switch_from_yield = 1;
     t->yield_switched = 1;
     switch_to_scheduler();
@@ -4723,6 +5965,412 @@ SrResumeStatus sched_resume_switched_out(uint32_t uid, const SrAotReturnBoundary
     return SR_RESUME_OK;
 }
 
+/* ---- direct save states (#2146, state_direct.h) ------------------------------------------ */
+
+void (*sr_sched_state_point)(void);
+int (*sr_sched_state_due)(void);
+int (*sr_sched_state_restore)(void);
+
+static uint32_t sched_thread_sleep_result(void);
+static uint32_t sched_thread_sleep_cb_loop(TCB *t);
+static int sched_block_timed_out(TCB *t);
+static WaitInvocation *sched_wait_find(SrWaitHandle handle);
+static void sched_wait_block_ended(WaitInvocation *w);
+
+uint32_t sched_finish_parked_wait(void) {
+    if (s_cur < 0) return 0u;
+    TCB *t = &s_tcb[s_cur];
+    const int wait = t->park_wait;
+    t->park_wait = SR_PARK_NONE;
+    if (wait == SR_PARK_ANSWER) return (uint32_t)t->park_words[0];
+    if (wait == SR_PARK_SLEEP) return sched_thread_sleep_result();
+    if (wait == SR_PARK_SLEEP_CB) {
+        t->is_cb_wait = 0;
+        return sched_thread_sleep_cb_loop(t);
+    }
+    if (wait == SR_PARK_DELAY) {
+        uint32_t released = 0u;
+        t->guest_delay = 0;
+        return sched_take_wake_result(&released) ? released : 0u;
+    }
+    if (wait == SR_PARK_VBLANK) sched_vblank_wait_ended();
+    return 0u;   /* a display wait answers 0 however it ended */
+}
+
+void sched_park_next_block(SrParkWait kind, uint64_t word0, uint64_t word1) {
+    if (s_cur < 0) return;
+    TCB *t = &s_tcb[s_cur];
+    t->park_next = kind;
+    t->park_words[0] = word0;
+    t->park_words[1] = word1;
+    t->park_words[2] = 0u;
+}
+
+void sched_park_next_third(uint64_t word2) {
+    if (s_cur >= 0) s_tcb[s_cur].park_words[2] = word2;
+}
+
+int sched_finish_parked_block(int timed, uint64_t words[SR_PARK_WORDS]) {
+    TCB *t = &s_tcb[s_cur];
+    t->park_wait = SR_PARK_NONE;
+    for (uint32_t i = 0; i < SR_PARK_WORDS; i++) words[i] = t->park_words[i];
+    return timed ? sched_block_timed_out(t) : 0;
+}
+
+int sched_finish_parked_wait_block(int timed, uint64_t words[SR_PARK_WORDS], SrWaitHandle *handle) {
+    *handle = s_tcb[s_cur].active_wait;
+    const int expired = sched_finish_parked_block(timed, words);
+    WaitInvocation *w = sched_wait_find(*handle);
+    if (!w) abort();   /* sched_state_walk checked it */
+    sched_wait_block_ended(w);
+    return expired;
+}
+
+int sched_finish_parked_delay(uint64_t *word0, uint32_t *released) {
+    TCB *t = &s_tcb[s_cur];
+    t->park_wait = SR_PARK_NONE;
+    t->guest_delay = 0;
+    *word0 = t->park_words[0];
+    return sched_take_wake_result(released);
+}
+
+SrParkWait sched_parked_wait(void) { return s_cur >= 0 ? (SrParkWait)s_tcb[s_cur].park_wait : SR_PARK_NONE; }
+
+void sched_parked_words(uint64_t words[SR_PARK_WORDS]) {
+    for (uint32_t i = 0; i < SR_PARK_WORDS; i++) words[i] = s_cur >= 0 ? s_tcb[s_cur].park_words[i] : 0u;
+}
+
+uint32_t sched_preempt_answer(uint32_t answer) {
+    if (s_cur < 0) return answer;   /* sched_preempt does nothing either */
+    sched_preempt_parked(SR_PARK_ANSWER, answer, 0u);
+    return answer;
+}
+
+void sched_preempt_parked(SrParkWait kind, uint64_t word0, uint64_t word1) {
+    if (s_cur < 0) return;
+    TCB *t = &s_tcb[s_cur];
+    t->park_wait = kind;
+    t->park_words[0] = word0;
+    t->park_words[1] = word1;
+    t->park_words[2] = 0u;
+    sched_preempt();
+    t->park_wait = SR_PARK_NONE;
+}
+
+void sched_delay_parked(uint64_t usec, SrParkWait kind, uint64_t word0, uint64_t word1) {
+    if (s_cur < 0) return;
+    TCB *t = &s_tcb[s_cur];
+    t->park_wait = kind;
+    t->park_words[0] = word0;
+    t->park_words[1] = word1;
+    t->park_words[2] = 0u;
+    sched_delay_current(usec);
+    t->park_wait = SR_PARK_NONE;
+}
+
+const SrWaitDetach *sr_sched_state_detach;
+
+/* A wait record's object policy as a number: 0 none, then its place in sr_sched_state_detach, -1 for one
+ * whose table no segment holds. */
+static int sched_wait_policy(const WaitInvocation *w) {
+    if (!w->detach) return 0;
+    for (int i = 0; sr_sched_state_detach && sr_sched_state_detach[i]; i++)
+        if (sr_sched_state_detach[i] == w->detach) return i + 1;
+    return -1;
+}
+static SrWaitDetach sched_wait_policy_of(int number) {
+    for (int i = 0; number > 0 && sr_sched_state_detach && sr_sched_state_detach[i]; i++)
+        if (i + 1 == number) return sr_sched_state_detach[i];
+    return NULL;
+}
+static int sched_wait_object_policy(void) {
+    for (WaitInvocation *w = s_wait_invocations; w; w = w->next)
+        if (sched_wait_policy(w) < 0) return 1;
+    return 0;
+}
+
+int sched_state_quiet(char *why, size_t cap) {
+    const char *what = NULL;
+    if (s_cur >= 0) what = "a guest thread is running";
+    else if (s_servicing_interrupts) what = "an interrupt is being served";
+    else if (s_guest_reset_requested) what = "the program is being replaced (sceKernelLoadExec)";
+    else if (s_xfer_obj != 0u || s_xfer_queued) what = "a DMA transfer is pending";
+    else if (sched_wait_object_policy()) what = "a wait on an object that no state holds is open";
+    else if (sr_nested_frame_live()) what = "a nested guest call is live";
+    else if (sr_guest_lane_hold.held) what = "the comparison lane holds the scheduler";
+    for (int i = 0; what == NULL && i < s_ntcb; i++) {
+        const TCB *t = &s_tcb[i];
+        if (t->deleted) continue;
+        if (t->service_body) what = "a runtime service thread exists";
+        else if (t->state != TH_DORMANT && t->callback_depth > 0) what = "a callback is running";
+    }
+    if (what == NULL) return 1;
+    snprintf(why, cap, "scheduler: %s", what);
+    return 0;
+}
+
+/* One thread. Left out, because a load makes them again: the coroutine, its unwind buffer and
+ * call records (the FRMS segment), the registers (the CPU segment), the performance counters'
+ * phase and tier. Left out for good: the recorded service call it is inside (#5330), which is the
+ * flight recorder's and points into a host frame; a restored thread is inside none, so the rest
+ * of its call is not recorded. sched_state_quiet refuses a service thread. */
+static void sched_state_walk_thread(SrStateIo *io, TCB *t) {
+    SR_STATE_FIELD(io, t->uid);
+    SR_STATE_FIELD(io, t->state);
+    SR_STATE_FIELD(io, t->priority);
+    SR_STATE_FIELD(io, t->init_priority);
+    SR_STATE_FIELD(io, t->attr);
+    SR_STATE_FIELD(io, t->name);
+    if (!io->failed && memchr(t->name, 0, sizeof t->name) == NULL)
+        sr_state_fail(io, "a thread's name does not end");
+    SR_STATE_FIELD(io, t->entry);
+    SR_STATE_FIELD(io, t->arglen);
+    SR_STATE_FIELD(io, t->argp);
+    SR_STATE_FIELD(io, t->started);
+    SR_STATE_FIELD(io, t->wake);
+    SR_STATE_FIELD(io, t->wait_obj);
+    SR_STATE_FIELD(io, t->wait_kind);
+    SR_STATE_FIELD(io, t->pending_wait_kind);
+    SR_STATE_FIELD(io, t->wake_result);
+    SR_STATE_FIELD(io, t->wake_result_valid);
+    SR_STATE_FIELD(io, t->wakeups);
+    SR_STATE_FIELD(io, t->sleeping);
+    SR_STATE_FIELD(io, t->exit_status);
+    SR_STATE_FIELD(io, t->sp_init);
+    SR_STATE_FIELD(io, t->k0_init);
+    SR_STATE_FIELD(io, t->gp_init);
+    SR_STATE_FIELD(io, t->hle_depth);
+    SR_STATE_FIELD(io, t->is_cb_wait);
+    SR_STATE_FIELD(io, t->callback_depth);
+    SR_STATE_FIELD(io, t->guest_delay);
+    SR_STATE_FIELD(io, t->deleted);
+    SR_STATE_FIELD(io, t->suspended);
+    SR_STATE_FIELD(io, t->wake_cause);
+    SR_STATE_FIELD(io, t->ready_place);
+    SR_STATE_FIELD(io, t->wait_order);
+    SR_STATE_FIELD(io, t->to_back);
+    SR_STATE_FIELD(io, t->resources_released);
+    SR_STATE_FIELD(io, t->stack_released);
+    SR_STATE_FIELD(io, t->module_start);
+    SR_STATE_FIELD(io, t->entry_code_pointer);
+    SR_STATE_FIELD(io, t->join_waiting);
+    SR_STATE_FIELD(io, t->join_result_valid);
+    SR_STATE_FIELD(io, t->join_target);
+    SR_STATE_FIELD(io, t->join_result);
+    SR_STATE_FIELD(io, t->stack_base);
+    SR_STATE_FIELD(io, t->stack_size);
+    SR_STATE_FIELD(io, t->stack_reservation);
+    SR_STATE_FIELD(io, t->stack_in_partition);
+    SR_STATE_FIELD(io, t->under);
+    SR_STATE_FIELD(io, t->extensions);
+    if (!io->failed && (t->extensions < 0 || t->extensions > SCHED_STACK_EXTEND_MAX))
+        sr_state_fail(io, "a thread's stack extensions are out of range");
+    SR_STATE_FIELD(io, t->import_active);
+    SR_STATE_FIELD(io, t->import_nid);
+    SR_STATE_FIELD(io, t->pc_stale);
+    SR_STATE_FIELD(io, t->yield_switched);
+    SR_STATE_FIELD(io, t->has_block_nid);
+    SR_STATE_FIELD(io, t->block_nid);
+    SR_STATE_FIELD(io, t->block_start_valid);
+    SR_STATE_FIELD(io, t->block_start_us);
+    SR_STATE_FIELD(io, t->last_import_valid);
+    SR_STATE_FIELD(io, t->last_import_nid);
+    SR_STATE_FIELD(io, t->last_import_ret);
+    SR_STATE_FIELD(io, t->last_import_repeats);
+    SR_STATE_FIELD(io, t->vblank_waited);
+    SR_STATE_FIELD(io, t->vblank_wait_vcount);
+    SR_STATE_FIELD(io, t->park_wait);
+    SR_STATE_FIELD(io, t->park_next);
+    SR_STATE_FIELD(io, t->park_words);
+    SR_STATE_FIELD(io, t->park_deadline);
+    SR_STATE_FIELD(io, t->active_wait);
+}
+
+/* The record that a thread's call goes on with, once it runs again, is there and its own
+ * (sched_finish_parked_wait_block; of a call that is in no block, SR_PARK_VPL_GRANTED, its words name it). */
+static int sched_state_wait_ok(const TCB *t) {
+    SrWaitHandle handle = t->active_wait;
+    if (t->started && t->state != TH_DORMANT) {   /* one that was ended in its wait keeps park_wait */
+        const int wait = t->park_wait;
+        if (wait == SR_PARK_VPL_GRANTED) {
+            if (handle) return 0;
+            handle = t->park_words[1];
+        }
+        if (!handle && (wait == SR_PARK_JOIN || wait == SR_PARK_PIPE || wait == SR_PARK_VPL || wait == SR_PARK_VPL_GRANTED ||
+                        wait == SR_PARK_VOLATILE || wait == SR_PARK_MUTEX || wait == SR_PARK_TLSPL))
+            return 0;
+    }
+    const WaitInvocation *w = handle ? sched_wait_find(handle) : NULL;
+    return !handle || (w && w->owner == t);
+}
+
+/* The wait records, in list order: a thread that ends completes its waiters in that order. */
+static void sched_state_walk_waits(SrStateIo *io) {
+    uint32_t count = 0u;
+    for (WaitInvocation *w = s_wait_invocations; w; w = w->next) count++;
+    SR_STATE_FIELD(io, count);
+    if (!io->failed && count > MAXTHREADS) sr_state_fail(io, "%u wait records", count);
+    if (io->failed) return;
+    if (io->loading) {
+        while (s_wait_invocations) {
+            WaitInvocation *w = s_wait_invocations;
+            s_wait_invocations = w->next;
+            free(w);
+        }
+    }
+    WaitInvocation **link = &s_wait_invocations;
+    for (uint32_t i = 0; i < count && !io->failed; i++) {
+        if (io->loading) *link = (WaitInvocation *)calloc(1, sizeof **link);
+        WaitInvocation *w = *link;
+        if (!w) { sr_state_fail(io, "out of memory"); return; }
+        SR_STATE_FIELD(io, w->handle);
+        SR_STATE_FIELD(io, w->owner_uid);
+        SR_STATE_FIELD(io, w->object);
+        SR_STATE_FIELD(io, w->deadline);
+        SR_STATE_FIELD(io, w->callback_enabled);
+        SR_STATE_FIELD(io, w->result_valid);
+        SR_STATE_FIELD(io, w->thread_join);
+        SR_STATE_FIELD(io, w->callback_woke);
+        SR_STATE_FIELD(io, w->released);
+        SR_STATE_FIELD(io, w->released_us);
+        SR_STATE_FIELD(io, w->result);
+        SR_STATE_FIELD(io, w->state);
+        int policy = sched_wait_policy(w);
+        SR_STATE_FIELD(io, policy);
+        if (io->failed) return;
+        if (io->loading) {
+            w->owner = tcb_by_uid(w->owner_uid);
+            w->detach = sched_wait_policy_of(policy);
+        }
+        /* No callback runs at a save point, so every record is one its owner is blocked in, or one it is
+         * about to block in and holds as a word (SR_PARK_VPL_GRANTED). */
+        if (!w->owner || !w->handle || (uint32_t)w->state > SR_WAIT_TERMINAL || (policy != 0) != (w->detach != NULL) ||
+            (w->owner->active_wait != w->handle &&
+             (w->owner->park_wait != SR_PARK_VPL_GRANTED || w->owner->park_words[1] != w->handle)))
+            sr_state_fail(io, "a wait record belongs to no blocked thread");
+        link = &w->next;
+    }
+    for (int i = 0; i < s_ntcb && !io->failed; i++)
+        if (!sched_state_wait_ok(&s_tcb[i])) sr_state_fail(io, "a thread waits in a record that is not there");
+}
+
+void sched_state_walk(SrStateIo *io) {
+    /* The clock's own setting decides guest results: a state goes on under the one it was made
+     * with. The host clock's samples and the pacing grid are the host's and start anew. */
+    uint64_t slice_us = s_det_slice_us;
+    SR_STATE_FIELD(io, slice_us);
+    if (!io->failed && slice_us != s_det_slice_us)
+        sr_state_fail(io, "SR_DETERMINISTIC_SLICE_US is %llu, the state's is %llu",
+                      (unsigned long long)s_det_slice_us, (unsigned long long)slice_us);
+    int count = s_ntcb;
+    SR_STATE_FIELD(io, count);
+    if (!io->failed && (count < 0 || count > MAXTHREADS)) sr_state_fail(io, "%d threads", count);
+    if (io->failed) return;
+    if (io->loading) {
+        for (int i = 0; i < s_ntcb; i++) sched_destroy_thread_coro(&s_tcb[i]);
+        memset(s_tcb, 0, sizeof s_tcb);
+        s_ntcb = count;
+        s_cur = -1;
+    }
+    for (int i = 0; i < count; i++) sched_state_walk_thread(io, &s_tcb[i]);
+    sched_state_walk_waits(io);
+    SR_STATE_FIELD(io, s_ready_back);
+    SR_STATE_FIELD(io, s_ready_front);
+    SR_STATE_FIELD(io, s_wait_order);
+    SR_STATE_FIELD(io, s_hold_expiry);
+    SR_STATE_FIELD(io, s_interrupts_enabled);
+    SR_STATE_FIELD(io, s_dispatch_enabled);
+    SR_STATE_FIELD(io, s_dispatch_suspender);
+    SR_STATE_FIELD(io, s_vblank_masked_pending);
+    SR_STATE_FIELD(io, s_vblank_resume_anchor_pending);
+    SR_STATE_FIELD(io, s_pending_interrupts);
+    SR_STATE_FIELD(io, s_pending_vblanks);
+    SR_STATE_FIELD(io, s_vblank_episodes_served);
+    SR_STATE_FIELD(io, s_tick);
+    SR_STATE_FIELD(io, s_gp);
+    SR_STATE_FIELD(io, s_stack_top);
+    SR_STATE_FIELD(io, s_stack_free);
+    SR_STATE_FIELD(io, s_stack_free_count);
+    SR_STATE_FIELD(io, s_stack_allocator_ready);
+    SR_STATE_FIELD(io, g_root_uid);
+    SR_STATE_FIELD(io, g_worker_uid);
+    SR_STATE_FIELD(io, g_launcher_uid);
+    SR_STATE_FIELD(io, s_root_seen);
+    SR_STATE_FIELD(io, s_vbl_count);
+    SR_STATE_FIELD(io, s_vbl_handler_count);
+    SR_STATE_FIELD(io, s_vbl_handler_mark);
+    SR_STATE_FIELD(io, s_vbl_last_us);
+    SR_STATE_FIELD(io, s_vbl_edge_us);
+    SR_STATE_FIELD(io, s_vbl_edge_valid);
+    SR_STATE_FIELD(io, s_vbl_delivery_anchor_us);
+    SR_STATE_FIELD(io, s_vbl_delivery_anchor_valid);
+    SR_STATE_FIELD(io, s_vtime_us);
+    SR_STATE_FIELD(io, s_vbl_next_us);
+    SR_STATE_FIELD(io, s_vbl_event_period_rem);
+    SR_STATE_FIELD(io, s_dispatches_since_time);
+    SR_STATE_FIELD(io, s_alarms);
+    SR_STATE_FIELD(io, s_alarm_live);
+    SR_STATE_FIELD(io, s_alarm_seq);
+    if (!io->failed && s_alarm_live > SCHED_ALARM_MAX) sr_state_fail(io, "%u kernel alarms", s_alarm_live);
+    SR_STATE_FIELD(io, s_wait_sequence);
+    for (const WaitInvocation *w = s_wait_invocations; w && !io->failed; w = w->next)
+        if (w->handle > s_wait_sequence) sr_state_fail(io, "a wait record has a handle that a later wait gets too");
+    SR_STATE_FIELD(io, s_pause_switch_from_yield);
+    if (!io->failed && (s_stack_free_count < 0 || s_stack_free_count > SR_STACK_RANGE_MAX ||
+                        s_hold_expiry < -1 || s_hold_expiry >= MAXTHREADS))
+        sr_state_fail(io, "a scheduler index is out of range");
+}
+
+uint32_t sched_state_threads(SrStateThreadRef *out) {
+    _Static_assert(SR_STATE_MAX_THREADS >= MAXTHREADS, "every thread must fit a direct state");
+    uint32_t n = 0u;
+    for (int i = 0; i < s_ntcb; i++) {
+        TCB *t = &s_tcb[i];
+        if (t->deleted) continue;
+        out[n].uid = t->uid;
+        out[n].cpu = &t->saved;
+        out[n].has_frames = t->started && t->state != TH_DORMANT;
+        out[n].in_import = t->import_active != 0;
+        out[n].nid = t->import_nid;
+        out[n].wait = (SrParkWait)t->park_wait;
+        n++;
+    }
+    return n;
+}
+
+SrResumeStatus sched_state_park(uint32_t uid, SrStateThreadPark *out, const char **why_out) {
+    TCB *t = tcb_by_uid(uid);
+    memset(out, 0, sizeof *out);
+    *why_out = "";
+    if (t != NULL && t->resume_pending) {
+        /* Restored and not run yet: its frames are still the ones it was given. */
+        out->pending = t->resume_frames;
+        out->pending_count = t->resume_count;
+        return SR_RESUME_OK;
+    }
+    if (t == NULL || !t->started || t->coro == NULL || t->state == TH_DORMANT ||
+        (int)(t - s_tcb) == s_cur || !t->import_active)
+        return sched_resume_switched_out(uid, &out->stack, why_out);
+    out->stack = &t->aot_return_boundary_stack;
+    out->in_import = 1;
+    out->nid = t->import_nid;
+    out->wait = (SrParkWait)t->park_wait;
+    return SR_RESUME_OK;
+}
+
+int sched_state_attach(uint32_t uid, const SrResumeFrame *frames, uint32_t count) {
+    TCB *t = tcb_by_uid(uid);
+    if (t == NULL || !t->started || t->state == TH_DORMANT || t->coro != NULL || count == 0u) return 0;
+    t->resume_frames = (SrResumeFrame *)malloc(count * sizeof *frames);
+    t->coro = t->resume_frames ? sr_coro_create(coro_body, t, SR_GUEST_CORO_STACK_SIZE) : NULL;
+    if (t->coro == NULL) return 0;
+    memcpy(t->resume_frames, frames, count * sizeof *frames);
+    t->resume_count = count;
+    t->resume_pending = 1;
+    sr_host_stack_window_clear();   /* as sched_run does for a stack it makes */
+    return 1;
+}
+
 /* PSP scheduling is strict-priority preemptive: the moment a higher-priority thread becomes
  * ready (e.g. sceKernelStartThread starts one), it runs instead of the current thread. Without
  * this, a low-priority boot thread that starts a high-priority worker and busy-waits on its
@@ -4758,7 +6406,7 @@ void sched_preempt(void) {
         SCHED_LIVENESS_NOTE(SR_SCHED_LIVENESS_PREEMPT, best, 0u);
 #endif
         memcpy(&cur->saved, s_cpu, sizeof(CpuState));
-        cur->state = TH_READY;
+        sched_ready_at_front(cur);
         switch_to_scheduler();
     }
 #ifdef SR_SCHED_LIVENESS_TEST
@@ -4816,12 +6464,30 @@ static int sched_blocklog_on(void) {
 
 /* Every path that parks a thread in TH_WAIT_DELAY or TH_WAIT_OBJ notes the block here, for
  * the flight recorder's thread snapshot: the import the thread is inside (none when it
- * blocks outside any import, never a stale NID) and the virtual time its wait began. */
-static void sched_note_block(TCB *t) {
+ * blocks outside any import, never a stale NID) and the virtual time its wait began. A wait
+ * inside a recorded service call (#5330) is a record of that call; obj is what it waits on, 0
+ * for a delay. */
+static void sched_note_block(TCB *t, uint32_t obj) {
+    t->wait_order = ++s_wait_order;
+    t->to_back = 0;
     t->has_block_nid = sr_import_active != 0;
     t->block_nid = sr_import_active ? sr_import_nid : 0u;
     t->block_start_us = s_vtime_us;
     t->block_start_valid = 1;
+    t->wake_cause = SCHED_WAKE_NONE;   /* the cause of an earlier wait is not this one's */
+    if (sr_service_call.id != 0u) sr_flight_service_wait(&sr_service_call, obj);
+}
+
+/* The other end of sched_note_block, on the thread itself once it runs again: its wait inside a
+ * recorded service call is over. With no coroutine to switch to (a white-box fixture) the
+ * thread is still parked here, and nothing has ended. */
+static void sched_note_unblock(TCB *t) {
+    if (sr_service_call.id == 0u || t->state != TH_RUNNING) return;
+    sr_flight_service_wait_end(&sr_service_call,
+                               t->wake_cause == SCHED_WAKE_SIGNAL    ? SR_FLIGHT_SERVICE_SIGNALLED
+                               : t->wake_cause == SCHED_WAKE_TIMEOUT ? SR_FLIGHT_SERVICE_DEADLINE
+                                                                     : SR_FLIGHT_SERVICE_RESUMED,
+                               s_vtime_us - t->block_start_us);
 }
 
 void sched_delay_current(uint64_t usec) {
@@ -4840,11 +6506,12 @@ void sched_delay_current(uint64_t usec) {
     memcpy(&t->saved, s_cpu, sizeof(CpuState));
     SCHED_LIVENESS_NOTE(SR_SCHED_LIVENESS_BLOCK, s_cur, 0u);
     SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_SCHED, SR_FLIGHT_KIND_SCHED_BLOCK, t->uid, t->uid, 0u, 0u);
-    sched_note_block(t);
+    sched_note_block(t, 0u);
     t->state = TH_WAIT_DELAY;
     /* Real microseconds of virtual time; any positive delay yields at least once. */
     t->wake = wake;
     switch_to_scheduler();
+    sched_note_unblock(t);
 }
 
 /* A delay wait whose block always hands the CPU to another ready thread, of any priority, before
@@ -4855,7 +6522,7 @@ void sched_delay_current(uint64_t usec) {
  * lower-priority thread the caller waits for would not run. The hold covers that one decision's
  * promotion only; from the next one on the wait ends at its deadline as sched_delay_current's.
  * With no other thread ready, the waiter resumes at the next decision, after the idle path has
- * found its deadline due (on the virtual clock that path charges its own quantum first). Ace's load skip
+ * found its deadline due or gone to it. Ace's load skip
  * (nk_ace_load_skip_wait, ENHANCEMENT_CONTRACT.md section 11.3.10) promises that ready threads of
  * any priority run while it blocks; sceKernelDelayThread keeps sched_delay_current. */
 void sched_delay_current_dispatching(uint64_t usec) {
@@ -4872,8 +6539,12 @@ int sched_delay_thread_current(uint64_t usec, uint32_t *result_out) {
     if (s_cur < 0) return 0;
     s_tcb[s_cur].wake_result_valid = 0;   /* only a release of this delay is answered */
     s_tcb[s_cur].guest_delay = 1;
+    /* The rest is sched_finish_parked_wait's too, or the handler's own (sched_park_next_block). */
+    s_tcb[s_cur].park_wait = s_tcb[s_cur].park_next ? s_tcb[s_cur].park_next : SR_PARK_DELAY;
+    s_tcb[s_cur].park_next = SR_PARK_NONE;
     sched_delay_current(usec);
     if (s_cur < 0) return 0;
+    s_tcb[s_cur].park_wait = SR_PARK_NONE;
     s_tcb[s_cur].guest_delay = 0;
     return sched_take_wake_result(result_out);
 }
@@ -4890,7 +6561,7 @@ int sched_release_thread_delay(uint32_t thread_uid, uint32_t result) {
     t->wake_result = result;
     t->wake_result_valid = 1;
     t->wake_cause = SCHED_WAKE_SIGNAL;
-    t->state = TH_READY;
+    sched_ready_at_back(t);
     SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_SCHED, SR_FLIGHT_KIND_SCHED_WAKE,
                            s_cur >= 0 && s_cur < s_ntcb ? s_tcb[s_cur].uid : 0u, t->uid, 0u, 1u);
     return 1;
@@ -4903,14 +6574,35 @@ void sched_block_on(uint32_t obj) {
     memcpy(&t->saved, s_cpu, sizeof(CpuState));
     SCHED_LIVENESS_NOTE(SR_SCHED_LIVENESS_BLOCK, s_cur, obj);
     SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_SCHED, SR_FLIGHT_KIND_SCHED_BLOCK, t->uid, t->uid, obj, 0u);
-    sched_note_block(t);
+    sched_note_block(t, obj);
     t->state = TH_WAIT_OBJ;
     t->wait_obj = obj;
     t->wait_kind = t->pending_wait_kind;
     t->pending_wait_kind = 0;
     t->wake_result_valid = 0;
     t->wake = SCHED_WAIT_FOREVER;     /* infinite: only sched_wake releases it */
+    /* A display wait has only its VCOUNT to note after this block and to answer 0, so a direct
+     * save state can finish it from data (sched_finish_parked_wait). */
+    t->park_wait = obj == VBLANK_WAIT_OBJ ? SR_PARK_VBLANK : t->park_next;
+    t->park_next = SR_PARK_NONE;
     switch_to_scheduler();
+    t->park_wait = SR_PARK_NONE;
+    sched_note_unblock(t);
+}
+
+/* What a timed block answers once the thread is back. */
+static int sched_block_timed_out(TCB *t) {
+    vtime_refresh();
+    sched_note_unblock(t);
+    /* The outcome was recorded when the wait was released: a deadline promotion is a
+     * timeout, a signal/cancel/delete/release is not, however late this thread resumes
+     * (it may sit READY behind a stronger thread, or suspended).  A release the scheduler
+     * did not classify (a callback wake) keeps the clock test. */
+    int cause = t->wake_cause;
+    t->wake_cause = SCHED_WAKE_NONE;
+    if (cause == SCHED_WAKE_TIMEOUT) return 1;
+    if (cause == SCHED_WAKE_SIGNAL) return 0;
+    return s_vtime_us >= t->park_deadline;
 }
 
 /* Block on obj, but also wake after usec of virtual time (a timed sema/event wait). Returns 1
@@ -4923,25 +6615,19 @@ int sched_block_on_timeout(uint32_t obj, uint32_t usec) {
     memcpy(&t->saved, s_cpu, sizeof(CpuState));
     SCHED_LIVENESS_NOTE(SR_SCHED_LIVENESS_BLOCK, s_cur, obj);
     SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_SCHED, SR_FLIGHT_KIND_SCHED_BLOCK, t->uid, t->uid, obj, 0u);
-    sched_note_block(t);
+    sched_note_block(t, obj);
     t->state = TH_WAIT_OBJ;
     t->wait_obj = obj;
     t->wait_kind = t->pending_wait_kind;
     t->pending_wait_kind = 0;
     t->wake_result_valid = 0;
-    t->wake = deadline;
+    t->wake = t->park_deadline = deadline;
     t->wake_cause = SCHED_WAKE_NONE;
+    t->park_wait = t->park_next;
+    t->park_next = SR_PARK_NONE;
     switch_to_scheduler();
-    vtime_refresh();
-    /* The outcome was recorded when the wait was released: a deadline promotion is a
-     * timeout, a signal/cancel/delete/release is not, however late this thread resumes
-     * (it may sit READY behind a stronger thread, or suspended).  A release the scheduler
-     * did not classify (a callback wake) keeps the clock test. */
-    int cause = t->wake_cause;
-    t->wake_cause = SCHED_WAKE_NONE;
-    if (cause == SCHED_WAKE_TIMEOUT) return 1;
-    if (cause == SCHED_WAKE_SIGNAL) return 0;
-    return s_vtime_us >= deadline;
+    t->park_wait = SR_PARK_NONE;
+    return sched_block_timed_out(t);
 }
 
 static WaitInvocation *sched_wait_find(SrWaitHandle handle) {
@@ -5001,6 +6687,8 @@ int sched_wait_state(SrWaitHandle handle, SrWaitState *state, uint32_t *owner) {
 static void sched_wait_record_wake(TCB *owner, int terminal, uint32_t result) {
     WaitInvocation *w = sched_wait_find(owner->active_wait);
     if (!w || w->owner != owner) return;
+    w->released = 1;
+    w->released_us = s_vtime_us;
     if (terminal && !w->result_valid) {
         w->result = result;
         w->result_valid = 1;
@@ -5019,16 +6707,26 @@ int sched_wait_block(SrWaitHandle handle, uint32_t remaining, int timed) {
     WaitInvocation *w = sched_wait_find(handle);
     if (!w || s_cur < 0 || w->owner != &s_tcb[s_cur] ||
         w->owner->active_wait || w->owner->uid != w->owner_uid) abort();
-    if (w->result_valid) return 0;
+    if (w->result_valid) {
+        s_tcb[s_cur].park_next = SR_PARK_NONE;   /* the block it named does not happen */
+        return 0;
+    }
     TCB *owner = w->owner;
     owner->active_wait = handle;
     owner->is_cb_wait = w->callback_enabled;
+    w->callback_woke = 0;
     w->state = SR_WAIT_BLOCKED;
     int expired = 0;
     if (timed) expired = sched_block_on_timeout(w->object, remaining);
     else sched_block_on(w->object);
-    /* No callbacks execute between block return and outcome capture. The
-     * existing thread result slot is transport, not durable invocation storage. */
+    sched_wait_block_ended(w);
+    return expired;
+}
+
+/* No callbacks execute between block return and outcome capture. The
+ * existing thread result slot is transport, not durable invocation storage. */
+static void sched_wait_block_ended(WaitInvocation *w) {
+    TCB *owner = w->owner;
     uint32_t result = 0;
     if (sched_take_wake_result(&result) && !w->result_valid) {
         w->result = result;
@@ -5037,7 +6735,12 @@ int sched_wait_block(SrWaitHandle handle, uint32_t remaining, int timed) {
     owner->active_wait = 0u;
     owner->is_cb_wait = 0;
     w->state = w->result_valid ? SR_WAIT_TERMINAL : SR_WAIT_EXECUTING;
-    return expired;
+    /* A callback ended the block and the wait was completed before this thread ran again: the
+     * callback was due first, so it runs before the caller sees the result. A PSP does so for
+     * sceKernelWaitSemaCB (pspautotests tests/threads/callbacks/combos.expected, "Notify, then
+     * signal"); the calls that wait here have no recording of that order. */
+    if (w->callback_woke && w->result_valid && sr_thread_has_pending_callbacks(owner->uid))
+        sr_thread_dispatch_callbacks();
 }
 
 void sched_wait_callback(SrWaitHandle handle, int active) {
@@ -5045,6 +6748,23 @@ void sched_wait_callback(SrWaitHandle handle, int active) {
     if (!w || s_cur < 0 || w->owner != &s_tcb[s_cur] || w->owner->active_wait)
         abort();
     if (!w->result_valid) w->state = active ? SR_WAIT_CALLBACK : SR_WAIT_EXECUTING;
+}
+
+/* What was left of a timed wait when its last block ended: for a callback, the object or the timeout. A
+ * callback that then runs, or the time until this thread runs again, costs nothing of it. Before any
+ * block, what is left now. */
+uint32_t sched_wait_time_left(SrWaitHandle handle) {
+    const WaitInvocation *w = sched_wait_find(handle);
+    if (!w) return 0u;
+    const uint64_t at = w->released ? w->released_us : s_vtime_us;
+    return at < w->deadline ? (uint32_t)(w->deadline - at) : 0u;
+}
+
+/* Whether the thread waits in the callback form of sceKernelWaitThreadEnd. */
+int sched_thread_waits_cb_join(uint32_t uid) {
+    const TCB *t = tcb_by_uid(resolve_thread_uid(uid));
+    const WaitInvocation *w = t && t->state == TH_WAIT_OBJ ? sched_wait_find(t->active_wait) : NULL;
+    return w && w->thread_join && w->callback_enabled;
 }
 
 int sched_wait_take_result(SrWaitHandle handle, uint32_t *result) {
@@ -5112,7 +6832,8 @@ int sched_reset_for_loadexec(void) {
     memset(s_tcb, 0, sizeof(s_tcb));
     s_ntcb = 0;
     s_cur = -1;
-    s_last_pick = -1;
+    s_ready_back = s_ready_front = 0;
+    s_wait_order = 0;
     s_hold_expiry = -1;
     s_watchdog_spin_observations = 0;
     s_root_seen = 0;
@@ -5142,6 +6863,11 @@ int sched_reset_for_loadexec(void) {
     s_pause_script_timed = 0;
     s_pause_total_ns = 0u;
     s_pause_count = 0u;
+    sched_away_clear();
+    /* The guest clock (s_vtime_us, s_clock_epoch_ns) goes on in the next program, so s_away_floor_ns
+     * does too: a period reported after the reset takes back no clock read before it (#4719).
+     * s_away_pending_ns stays as well: the next program's first pause boundary takes out the time
+     * still owed, which the next clock read would otherwise count as guest time (#5426). */
     s_pause_exit_reason = SR_PAUSE_EXIT_NONE;
     memset(s_pause_refusal_reported, 0, sizeof(s_pause_refusal_reported));
     s_pause_clock_regression_reported = 0;
@@ -5181,9 +6907,11 @@ void sched_wait_cancel_object(uint32_t object, uint32_t result) {
         if (w->object != object) continue;
         if (!w->result_valid) { w->result = result; w->result_valid = 1; }
         w->state = SR_WAIT_TERMINAL;
-        /* A callback-parked parent cannot wake its unrelated inner wait. */
-        if (w->owner->active_wait == w->handle)
-            (void)sched_wake_one_object_waiter(w->object, w->owner_uid);
+    }
+    /* A callback-parked parent cannot wake its unrelated inner wait. */
+    for (TCB *t = NULL; (t = sched_next_waiter(object, t)) != NULL; ) {
+        const WaitInvocation *w = sched_wait_find(t->active_wait);
+        if (w && w->object == object) (void)sched_wake_one_object_waiter(object, t->uid);
     }
 }
 
@@ -5219,8 +6947,14 @@ int sched_take_current_join_result(uint32_t uid, uint32_t *result_out) {
 }
 
 static void sched_wake_thread_joiners(uint32_t uid, uint32_t result) {
-    for (WaitInvocation *w = s_wait_invocations; w; w = w->next) {
-        if (!w->thread_join || w->object != uid) continue;
+    /* In the order the joins began; a handle is never reused, and grows. */
+    for (SrWaitHandle after = 0u;;) {
+        WaitInvocation *w = NULL;
+        for (WaitInvocation *k = s_wait_invocations; k; k = k->next)
+            if (k->thread_join && k->object == uid && k->handle > after &&
+                (!w || k->handle < w->handle)) w = k;
+        if (!w) break;
+        after = w->handle;
         if (sched_wait_complete(w->handle, result) &&
             w->owner->active_wait == w->handle) {
             TCB *waiter = w->owner;
@@ -5241,7 +6975,7 @@ static void sched_wake_thread_joiners(uint32_t uid, uint32_t result) {
         waiter->join_result_valid = 1;
         waiter->join_waiting = 0;
         waiter->wake_cause = SCHED_WAKE_SIGNAL;
-        waiter->state = TH_READY;
+        sched_ready_at_back(waiter);
 #ifdef SR_SCHED_LIVENESS_TEST
         sched_liveness_record_wake(uid, 1u);
 #endif
@@ -5258,18 +6992,17 @@ void sched_wake(uint32_t obj) {
 #ifdef SR_SCHED_LIVENESS_TEST
     int readied = 0;
 #endif
-    for (int i = 0; i < s_ntcb; i++)
-        if (!s_tcb[i].deleted && s_tcb[i].state == TH_WAIT_OBJ && s_tcb[i].wait_obj == obj) {
-            sched_wait_record_wake(&s_tcb[i], 0, 0u);
-            s_tcb[i].wake_cause = SCHED_WAKE_SIGNAL;
-            s_tcb[i].state = TH_READY;
-            SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_SCHED, SR_FLIGHT_KIND_SCHED_WAKE,
-                                    s_cur >= 0 && s_cur < s_ntcb ? s_tcb[s_cur].uid : 0u,
-                                    s_tcb[i].uid, obj, 1u);
+    for (TCB *t = NULL; (t = sched_next_waiter(obj, t)) != NULL; ) {
+        sched_wait_record_wake(t, 0, 0u);
+        t->wake_cause = SCHED_WAKE_SIGNAL;
+        sched_ready_at_back(t);
+        SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_SCHED, SR_FLIGHT_KIND_SCHED_WAKE,
+                                s_cur >= 0 && s_cur < s_ntcb ? s_tcb[s_cur].uid : 0u,
+                                t->uid, obj, 1u);
 #ifdef SR_SCHED_LIVENESS_TEST
-            readied++;
+        readied++;
 #endif
-        }
+    }
 #ifdef SR_SCHED_LIVENESS_TEST
     sched_liveness_record_wake(obj, (uint64_t)readied);
 #endif
@@ -5288,18 +7021,15 @@ void sched_wake_with_result(uint32_t obj, uint32_t result) {
 #ifdef SR_SCHED_LIVENESS_TEST
     int readied = 0;
 #endif
-    for (int i = 0; i < s_ntcb; i++) {
-        TCB *w = &s_tcb[i];
-        if (!w->deleted && w->state == TH_WAIT_OBJ && w->wait_obj == obj) {
-            sched_wait_record_wake(w, 1, result);
-            w->wake_result = result;
-            w->wake_result_valid = 1;
-            w->wake_cause = SCHED_WAKE_SIGNAL;
-            w->state = TH_READY;
+    for (TCB *w = NULL; (w = sched_next_waiter(obj, w)) != NULL; ) {
+        sched_wait_record_wake(w, 1, result);
+        w->wake_result = result;
+        w->wake_result_valid = 1;
+        w->wake_cause = SCHED_WAKE_SIGNAL;
+        sched_ready_at_back(w);
 #ifdef SR_SCHED_LIVENESS_TEST
-            readied++;
+        readied++;
 #endif
-        }
     }
 #ifdef SR_SCHED_LIVENESS_TEST
     sched_liveness_record_wake(obj, (uint64_t)readied);
@@ -5325,7 +7055,7 @@ int sched_wake_one_object_waiter(uint32_t obj, uint32_t thread_uid) {
     if (t && !t->deleted && t->state == TH_WAIT_OBJ && t->wait_obj == obj) {
         sched_wait_record_wake(t, 0, 0u);
         t->wake_cause = SCHED_WAKE_SIGNAL;
-        t->state = TH_READY;
+        sched_ready_at_back(t);
 #ifdef SR_SCHED_LIVENESS_TEST
         sched_liveness_record_wake(obj, 1u);
 #endif
@@ -5358,13 +7088,20 @@ int sched_wake_one_object_waiter_with_result(uint32_t thread_uid, uint32_t resul
         t->wake_result_valid = 1;
         t->wake_cause = SCHED_WAKE_SIGNAL;
         if (t->sleeping && t->wait_obj == t->uid) t->sleeping = 0;
-        t->state = TH_READY;
+        sched_ready_at_back(t);
 #ifdef SR_SCHED_LIVENESS_TEST
         sched_liveness_record_wake(t->wait_obj, 1u);
 #endif
         return 1;
     }
     return 0;
+}
+
+/* The same, but only for a thread parked on `obj` itself: a CB waiter that is still queued on a pool can
+ * be parked on another object from inside its callback, and that wait is not the pool's to end. */
+int sched_wake_waiter_of_object_with_result(uint32_t obj, uint32_t thread_uid, uint32_t result) {
+    const TCB *t = tcb_by_uid(thread_uid);
+    return t && t->wait_obj == obj && sched_wake_one_object_waiter_with_result(thread_uid, result);
 }
 
 uint64_t sched_vtime_us(void) {
@@ -5432,7 +7169,7 @@ uint32_t sched_display_accumulated_hcount(void) {
  * the existing interrupt-masked scope: hardware scanout continues there, while
  * this predicate holds its prior value until the interrupt source can be serviced.
  * Before any edge has been latched or delivered, there is no interval to observe. */
-int sched_display_is_vblank(void) {
+static int display_blank_after(uint32_t start_us) {
     vtime_refresh();
     if (!s_vbl_count && !s_vbl_edge_valid) return 0;
 
@@ -5445,7 +7182,16 @@ int sched_display_is_vblank(void) {
             anchor = s_vbl_delivery_anchor_us;
     }
     if (s_vtime_us < anchor) return 0;
-    return (s_vtime_us - anchor) < (uint64_t)SCHED_DISPLAY_VBLANK_WINDOW_US;
+    const uint64_t elapsed = s_vtime_us - anchor;
+    return elapsed >= start_us && elapsed < SCHED_DISPLAY_VBLANK_WINDOW_US;
+}
+
+int sched_display_is_vblank(void) { return display_blank_after(0); }
+
+/* pspautotests display/isstate.cpp places sync about 631.5 us into blank.
+ * Its exact end is not measured. Use the end of the measured blank interval. */
+int sched_display_is_vsync(void) {
+    return display_blank_after(632);
 }
 
 void sched_set_current_cb_wait(int cb_wait) {
@@ -5454,11 +7200,25 @@ void sched_set_current_cb_wait(int cb_wait) {
     }
 }
 
+void sched_current_callback_enter(void) {
+    if (s_cur >= 0) s_tcb[s_cur].callback_depth++;
+}
+
+void sched_current_callback_leave(void) {
+    if (s_cur >= 0 && s_tcb[s_cur].callback_depth > 0) s_tcb[s_cur].callback_depth--;
+}
+
+int sched_current_in_callback(void) {
+    return s_cur >= 0 && s_tcb[s_cur].callback_depth > 0;
+}
+
 void sched_wake_callbacks(uint32_t thread_uid) {
     TCB *t = tcb_by_uid(thread_uid);
     if (t && (t->state == TH_WAIT_OBJ || t->state == TH_WAIT_DELAY) && t->is_cb_wait) {
+        WaitInvocation *w = sched_wait_find(t->active_wait);
+        if (w) w->callback_woke = 1;
         sched_wait_record_wake(t, 0, 0u);
-        t->state = TH_READY;
+        sched_ready_at_back(t);
         t->wake = s_vtime_us;
 #ifdef SR_SCHED_LIVENESS_TEST
         sched_liveness_record_wake(t->wait_obj, 1u);
@@ -5487,12 +7247,15 @@ uint32_t sched_thread_sleep(void) {
     if (t->wakeups > 0) { t->wakeups--; return 0u; }   /* pending wakeup: don't block */
     t->sleeping = 1;
     memcpy(&t->saved, s_cpu, sizeof(CpuState));
-    sched_note_block(t);
+    sched_note_block(t, t->uid);
     t->state = TH_WAIT_OBJ;
     t->wait_obj = t->uid;       /* sleep marker: woken by sched_thread_wakeup(uid) or a release */
     t->wake = SCHED_WAIT_FOREVER;
     t->wake_result_valid = 0;
+    t->park_wait = SR_PARK_SLEEP;   /* the rest is sched_finish_parked_wait's too */
     switch_to_scheduler();
+    t->park_wait = SR_PARK_NONE;
+    sched_note_unblock(t);
     return sched_thread_sleep_result();
 }
 
@@ -5503,13 +7266,32 @@ uint32_t sched_thread_sleep_cb(void) {
         fprintf(stderr, "DEBUG_SLEEP_CB: thread=0x%x wakeups=%d state=%d\n", t->uid, t->wakeups, t->state);
     }
     if (t->wakeups > 0) {
-        t->wakeups--;
-        return 0u;
+        /* A pending callback runs before a stored wakeup is used: pspautotests
+         * tests/threads/callbacks/afterwait.expected, "After sceKernelSleepThreadCB with a
+         * pending callback" (PSP-recorded). It may cancel the wakeup, and the call then sleeps.
+         * With waits not permitted that sleep could not be, and what a PSP does there is not
+         * recorded: the wakeup is used and the callback stays pending. */
+        if (sched_wait_permitted() && sr_thread_has_pending_callbacks(t->uid))
+            sr_thread_dispatch_callbacks();
+        if (t->wakeups > 0) {
+            t->wakeups--;
+            return 0u;
+        }
     }
     t->sleeping = 1;
     t->wake_result_valid = 0;
+    return sched_thread_sleep_cb_loop(t);
+}
+
+static uint32_t sched_thread_sleep_cb_loop(TCB *t) {
     while (t->sleeping) {
-        /* A wakeup delivered while this thread was dispatching callbacks (below)
+        /* First, also when a wakeup came after the callback that ended the sleep: the order
+         * recorded for a stored wakeup above. */
+        if (sr_thread_has_pending_callbacks(t->uid)) {
+            sr_thread_dispatch_callbacks();
+            continue;
+        }
+        /* A wakeup delivered while this thread was dispatching callbacks (above)
          * cannot take the sched_thread_wakeup fast path -- state is not yet
          * TH_WAIT_OBJ during dispatch -- so it banks into t->wakeups. Consume a
          * banked wakeup here instead of blocking on it, matching the entry check
@@ -5520,17 +7302,16 @@ uint32_t sched_thread_sleep_cb(void) {
             t->sleeping = 0;
             break;
         }
-        if (sr_thread_has_pending_callbacks(t->uid)) {
-            sr_thread_dispatch_callbacks();
-            continue;
-        }
         memcpy(&t->saved, s_cpu, sizeof(CpuState));
-        sched_note_block(t);
+        sched_note_block(t, t->uid);
         t->state = TH_WAIT_OBJ;
         t->wait_obj = t->uid;
         t->wake = SCHED_WAIT_FOREVER;
         t->is_cb_wait = 1;
+        t->park_wait = SR_PARK_SLEEP_CB;
         switch_to_scheduler();
+        t->park_wait = SR_PARK_NONE;
+        sched_note_unblock(t);
         t->is_cb_wait = 0;
     }
     return sched_thread_sleep_result();
@@ -5555,7 +7336,8 @@ uint32_t sched_thread_wakeup(uint32_t uid) {
 #endif
         if (t->sleeping && t->state == TH_WAIT_OBJ && t->wait_obj == uid) {
             t->sleeping = 0;
-            t->state = TH_READY;
+            t->wake_cause = SCHED_WAKE_SIGNAL;
+            sched_ready_at_back(t);
             t->wait_obj = 0;
             t->wake = 0;
 #ifdef SR_SCHED_LIVENESS_TEST
@@ -5771,7 +7553,10 @@ static int sched_pc_in_module(uint32_t pc, uint32_t start, uint32_t end) {
  * caller of this check among them, still shows where its last slice ended. That can be the
  * image: a title that deletes its player and unloads the module from its own code was refused
  * for a pc it had left, and its next load of the player failed for good (#286). Such a thread
- * goes on at $ra, the check that stays.
+ * goes on at $ra, the check that stays. The callers further out are in its live calls: a thread
+ * that went from this image into another, and there called on, names the image only there (#3974).
+ * A call that the interpreter makes inline has no record, so a caller further out than $ra that made
+ * one does not hold the image.
  */
 int sched_module_range_busy(uint32_t start, uint32_t end, uint32_t ignored_uid) {
     if (start >= end) return 0;
@@ -5783,7 +7568,9 @@ int sched_module_range_busy(uint32_t start, uint32_t end, uint32_t ignored_uid) 
                               ? s_cpu : &t->saved;
         int pc_stale = i == s_cur || t->pc_stale;
         if ((!pc_stale && sched_pc_in_module(state->pc, start, end)) ||
-            sched_pc_in_module(state->r[31], start, end))
+            sched_pc_in_module(state->r[31], start, end) ||
+            sr_aot_return_boundary_returns_into(
+                i == s_cur ? NULL : &t->aot_return_boundary_stack, start, end))
             return 1;
     }
     return 0;
@@ -5815,7 +7602,7 @@ static void sched_exit_current_impl(int32_t status, int delete_object) {
      * finished thread would keep its 64 MB stack reservation for the whole session. */
     t->state = TH_DORMANT;
     t->suspended = 0;
-    t->rot_head = 0;
+    t->to_back = 0;
     t->sleeping = 0;
     t->wait_obj = 0;
     t->wake = 0;
@@ -5857,6 +7644,7 @@ void sched_unwind_current(void) {
     if (s_cur >= 0) {
         TCB *t = &s_tcb[s_cur];
         if (t->has_unwind_jmp) {
+            sched_end_service_calls(t);
             longjmp(t->unwind_jmp, 1);
         }
     }
@@ -5889,8 +7677,9 @@ int sched_current_priority(void) { return s_cur >= 0 ? s_tcb[s_cur].priority : 3
  *     line comes before "Current");
  *   - otherwise a ready thread now strictly stronger than the caller takes the CPU
  *     (the 0x08, 0x09 and 0x17 cells); an equal one does not ("Ready", the 0x00 cell).
- *     Where another target lands in its new priority's queue is not measured: its
- *     rotation marker, which belongs to the old priority, is cleared as before.
+ *     A ready target goes to the back of the queue, even when the value is unchanged
+ *     (readyqueue.expected, "A, B ready, A changed to its own priority: MBA" and "A 0x30,
+ *     B 0x28, A raised to 0x28: MBA").
  * Either switch is deferred, like every other one, while interrupts or dispatch are
  * disabled. */
 #define SCHED_USER_PRIORITY_MIN 0x08
@@ -5910,12 +7699,11 @@ uint32_t sched_set_priority(uint32_t uid, int priority) {
     t->priority = priority;
     if (s_cur >= 0 && t == &s_tcb[s_cur]) {
         sched_promote_expired_waits();
-        sched_rotation_mark(s_cur);
         sched_yield_current_behind_peers();
         sched_preempt_timer_arm();   /* which waiters are stronger than it has changed */
     } else {
-        t->rot_head = 0;
-        sched_preempt();
+        if (t->state == TH_READY) sched_ready_at_back(t);
+        (void)sched_preempt_answer(0u);
         sched_preempt_timer_arm();   /* a waiter may now be stronger than the running thread */
     }
     return 0;
@@ -5978,7 +7766,7 @@ uint32_t sched_terminate_thread(uint32_t uid) {
      * the dormant object until the corresponding DeleteThread operation. */
     sched_destroy_thread_coro(t);
     t->state = TH_DORMANT;
-    t->suspended = 0; t->rot_head = 0;   /* termination ends a suspension */
+    t->suspended = 0; t->to_back = 0;   /* termination ends a suspension */
     t->exit_status = (int32_t)SCE_KERNEL_ERROR_THREAD_TERMINATED;
     t->sleeping = 0; t->wait_obj = 0; t->wake = 0;
     t->wait_kind = 0; t->pending_wait_kind = 0;
@@ -6013,7 +7801,7 @@ uint32_t sched_delete_thread(uint32_t uid) {
     t->argp = 0;
     t->exit_status = (int32_t)SCE_KERNEL_ERROR_DORMANT;
     t->suspended = 0;
-    t->rot_head = 0;
+    t->to_back = 0;
     t->sleeping = 0;
     t->wait_obj = 0;
     t->wake = 0;
@@ -6061,30 +7849,33 @@ uint32_t sched_suspend_thread(uint32_t uid) {
  * one whose wait completed meanwhile is runnable now.  The caller applies strict-priority
  * preemption (sched_preempt) after a successful resume.
  *
- * Errors: UNKNOWN_THID, DORMANT and NOT_SUSPEND (resume of a thread that is not
- * suspended; measured, docs/HARDWARE_ORACLE.md "Threads / Status codes").  UID 0 names
- * the calling thread, which is running and therefore not suspended (not separately
- * measured). */
+ * Errors: UNKNOWN_THID; ILLEGAL_THID for UID 0 (measured, PSP-THREAD-003
+ * thread-resume-idle) and for the calling thread; and NOT_SUSPEND for a thread that is not
+ * suspended (measured, docs/HARDWARE_ORACLE.md "Threads / Status codes"), one that never
+ * started or has ended included (PSP-THREAD-003 thread-suspend-idle out2 for an ended one).
+ * pspautotests tests/threads/threads/suspend, as read in issue #5681, records all of them. */
 uint32_t sched_resume_thread(uint32_t uid) {
-    uid = resolve_thread_uid(uid);
+    if (uid == 0) return SCE_KERNEL_ERROR_ILLEGAL_THID;
     TCB *t = tcb_by_uid(uid);
     if (!t) return SCE_KERNEL_ERROR_UNKNOWN_THID;
-    if (t->state == TH_DORMANT) return SCE_KERNEL_ERROR_DORMANT;
+    if (s_cur >= 0 && t == &s_tcb[s_cur]) return SCE_KERNEL_ERROR_ILLEGAL_THID;
     if (!t->suspended) return SCE_KERNEL_ERROR_NOT_SUSPEND;
     t->suspended = 0;
+    /* It enters the ready queue now: readyqueue.expected, "A, B ready, A suspended and
+     * resumed: MBA". */
+    if (t->state == TH_READY) sched_ready_at_back(t);
     return 0;
 }
 
 /* sceKernelRotateThreadReadyQueue(priority); priority 0 means the calling thread's
  * priority (the public PSPSDK convention for this call).
  *
- * The ready queue of a priority is the cyclic slot order that pick_next scans, starting
- * after the previous winner.  Rotating moves the head of that queue to the back:
+ * Rotating moves the head of that priority's ready queue (sched_ready_head) to the back:
  *   - if the caller runs at that priority it IS the head (the running thread leads its
  *     priority's queue), so it goes behind its ready peers and yields to the first of
  *     them;
- *   - otherwise the head is the first ready, non-suspended thread of that priority; it is
- *     recorded as rotated so the next selection at that priority starts after it.
+ *   - otherwise the head is the first ready, non-suspended thread of that priority.
+ * PSP-recorded: readyqueue.expected, "sceKernelRotateThreadReadyQueue" (ABM, ABM, MBA).
  * Suspended threads are not in the ready queue and are never rotated.  The yield is
  * deferred, like every other switch, while interrupts or dispatch are disabled; the
  * rotation itself still takes effect.  A priority with no ready thread is a successful
@@ -6099,45 +7890,33 @@ uint32_t sched_rotate_thread_ready_queue(int priority) {
         return SCE_KERNEL_ERROR_ILLEGAL_PRIORITY;
     }
     sched_promote_expired_waits();
-    int head = -1;
     if (s_cur >= 0 && s_tcb[s_cur].priority == priority) {
-        head = s_cur;
-    } else {
-        int start = sched_rotation_scan_start(priority);
-        for (int step = 0; step < s_ntcb; step++) {
-            int i = (start + step) % s_ntcb;
-            if (s_tcb[i].state == TH_READY && !s_tcb[i].suspended && s_tcb[i].priority == priority) {
-                head = i;
-                break;
-            }
-        }
-    }
-    if (head < 0) return 0;
-    sched_rotation_mark(head);
-    if (head != s_cur) {
-        sched_preempt();   /* a rotated stronger queue may now owe the CPU */
+        sched_yield_current_behind_peers();
         return 0;
     }
-    sched_yield_current_behind_peers();
+    const int head = sched_ready_head(priority);
+    if (head >= 0) sched_ready_at_back(&s_tcb[head]);
+    (void)sched_preempt_answer(0u);   /* a wait that just ended may owe a stronger thread the CPU */
     return 0;
 }
 
-/* The running caller, already marked as the back of its priority's queue, gives the CPU
- * to the scheduler when a ready, non-suspended peer of that priority or a stronger one
- * exists; with no such peer the queue is just the caller and it keeps running.  Deferred,
- * like every other switch, while interrupts or dispatch are disabled. */
+/* The running caller goes to the back of its priority's queue: it gives the CPU to the scheduler
+ * when a ready, non-suspended peer of that priority or a stronger one exists; with no such peer
+ * the queue is just the caller and it keeps running.  The switch is deferred, like every other
+ * one, while interrupts or dispatch are disabled; the caller then goes to the back when it is
+ * next interrupted. */
 static void sched_yield_current_behind_peers(void) {
-    if (s_cur < 0 || !s_interrupts_enabled || !s_dispatch_enabled) return;
-    const int priority = s_tcb[s_cur].priority;
-    int peer_ready = 0;
-    for (int i = 0; i < s_ntcb; i++)
-        if (i != s_cur && s_tcb[i].state == TH_READY && !s_tcb[i].suspended &&
-            s_tcb[i].priority <= priority) { peer_ready = 1; break; }
-    if (!peer_ready) return;
+    if (s_cur < 0) return;
     TCB *cur = &s_tcb[s_cur];
+    const int head = sched_ready_head(-1);
+    if (head < 0 || s_tcb[head].priority > cur->priority) return;
+    if (!s_interrupts_enabled || !s_dispatch_enabled) { cur->to_back = 1; return; }
     memcpy(&cur->saved, s_cpu, sizeof(CpuState));
-    cur->state = TH_READY;
+    sched_ready_at_back(cur);
+    cur->park_wait = SR_PARK_ANSWER;   /* as sched_preempt_answer: both callers have only to answer 0 */
+    cur->park_words[0] = 0u;
     switch_to_scheduler();
+    cur->park_wait = SR_PARK_NONE;
 }
 
 int sched_is_dormant(uint32_t uid) {
@@ -6161,6 +7940,7 @@ static const char *sched_pause_source_name(SrPauseSource source) {
         case SR_PAUSE_SRC_PAD_LOST: return "pad_lost";
         case SR_PAUSE_SRC_SCRIPT: return "script";
         case SR_PAUSE_SRC_BACKGROUND: return "background";
+        case SR_PAUSE_SRC_FOCUS_LOST: return "focus_lost";
         default: return "unknown";
     }
 }
@@ -6198,8 +7978,8 @@ static int sched_pause_presenter_available(void) {
     if (!sr_sched_pause_host || !sr_sched_pause_host->frame || !gui_on()) return 0;
     if (sched_pause_env_nonzero("SR_HEADLESS")) return 0;
     if (video && (!strcmp(video, "offscreen") || !strcmp(video, "gdi"))) return 0;
-#if SCHED_HOST_SDL3
-    driver = SDL_GetCurrentVideoDriver();
+#if NK_HOST_THREADS
+    driver = nk_video_driver();
 #else
     driver = NULL;   /* no SDL3, so no video driver to name */
 #endif
@@ -6233,13 +8013,32 @@ static void sched_pause_log_refusal(SrPauseSource source, SrPauseVerdict verdict
     fflush(stderr);
 }
 
+/* Whether this request must leave the game running (SrPauseHost.game_goes_on, #5853). */
+static int sched_pause_game_goes_on(SrPauseSource source) {
+    return (source == SR_PAUSE_SRC_USER || source == SR_PAUSE_SRC_PAD_LOST) &&
+           sr_sched_pause_host && sr_sched_pause_host->game_goes_on &&
+           sr_sched_pause_host->menu_open && sr_sched_pause_host->game_goes_on();
+}
+
+/* The menu without a pause: no clock anchor, slice, sound or guest state changes. */
+static SrPauseVerdict sched_pause_open_menu_over_game(SrPauseSource source) {
+    if (!sr_sched_pause_host->menu_open(source)) {
+        sched_pause_log_refusal(source, SR_PAUSE_REFUSED_NO_PRESENTER);
+        return SR_PAUSE_REFUSED_NO_PRESENTER;
+    }
+    fprintf(stderr, "SR_PAUSE: the menu is open over the running game source=%s vcount=%u\n",
+            sched_pause_source_name(source), (unsigned)sr_display_vcount());
+    fflush(stderr);
+    return SR_PAUSE_MENU_OVER_GAME;
+}
+
 static SrPauseVerdict sched_pause_latch_request(SrPauseSource source,
                                                 uint64_t request_ns,
                                                 uint32_t request_vcount,
                                                 int log_request) {
     if (s_pause_requested || s_pause_active) return SR_PAUSE_ALREADY;
     if (source != SR_PAUSE_SRC_USER && source != SR_PAUSE_SRC_PAD_LOST &&
-        source != SR_PAUSE_SRC_SCRIPT && source != SR_PAUSE_SRC_BACKGROUND) {
+        source != SR_PAUSE_SRC_SCRIPT && source != SR_PAUSE_SRC_FOCUS_LOST) {
         sched_pause_log_refusal(source, SR_PAUSE_REFUSED_STOPPING);
         return SR_PAUSE_REFUSED_STOPPING;
     }
@@ -6248,6 +8047,7 @@ static SrPauseVerdict sched_pause_latch_request(SrPauseSource source,
         sched_pause_log_refusal(source, verdict);
         return verdict;
     }
+    if (sched_pause_game_goes_on(source)) return sched_pause_open_menu_over_game(source);
     s_pause_source = source;
     s_pause_request_ns = request_ns;
     s_pause_requested = 1;
@@ -6263,12 +8063,24 @@ static SrPauseVerdict sched_pause_latch_request(SrPauseSource source,
 }
 
 SrPauseVerdict sched_pause_request(SrPauseSource source) {
+    /* The edge only shortens the current slice. The host state itself asks
+     * for the hold, even when a menu owns input and there was no edge. */
+    if (source == SR_PAUSE_SRC_BACKGROUND) {
+        if (!sched_backgrounded() && !sched_away_pending()) return SR_PAUSE_REFUSED_NO_PRESENTER;
+        atomic_store_explicit(&sr_timeslice, 1, memory_order_relaxed);
+        return SR_PAUSE_ACCEPTED;
+    }
     return sched_pause_latch_request(source, host_now_ns(), sr_display_vcount(), 1);
 }
 
 int sched_pause_active(void) { return s_pause_active; }
-SrPauseSource sched_pause_source(void) { return s_pause_source; }
-int sched_pause_pending(void) { return s_pause_requested || s_pause_active; }
+SrPauseSource sched_pause_source(void) {
+    return !s_pause_requested && !s_pause_active && (sched_backgrounded() || sched_away_pending())
+        ? SR_PAUSE_SRC_BACKGROUND : s_pause_source;
+}
+int sched_pause_pending(void) {
+    return s_pause_requested || s_pause_active || sched_backgrounded() || sched_away_pending();
+}
 uint64_t sched_pause_total_ns(void) { return s_pause_total_ns; }
 uint64_t sched_pause_count(void) { return s_pause_count; }
 
@@ -6420,16 +8232,20 @@ static uint64_t sched_pause_begin(void) {
     s_auto_load_disc_ticks = 0u;
     sched_auto_load_set(0);
     pace_set_speed(1u);
+    /* A missed away period is still left out of this reading, so the hold
+     * starts where that period did and its end shifts every anchor past it. */
     const uint64_t t0 = host_now_ns();
     const uint64_t latency_us = t0 >= s_pause_request_ns
         ? (t0 - s_pause_request_ns) / 1000u : 0u;
     s_pause_active = 1;
+    sched_mmcss_leave();
+    s_away_pending_ns = 0u;
     if (g_ace_on) ace_pause_readout();
     s_pause_exit_reason = SR_PAUSE_EXIT_NONE;
     sr_rt_phase = SR_RT_PHASE_HOST_WAIT;
     if (sr_sched_pause_host && sr_sched_pause_host->audio_enter)
         sr_sched_pause_host->audio_enter();
-    if (sr_sched_pause_host && sr_sched_pause_host->enter)
+    if (s_pause_requested && sr_sched_pause_host && sr_sched_pause_host->enter)
         sr_sched_pause_host->enter();
     const int saving = sr_savedata_pause_busy();
     fprintf(stderr, "SR_PAUSE: entered source=%s vcount=%u vbl=%llu vtime_us=%llu latency_us=%llu quit_allowed=%d reason=%s\n",
@@ -6470,14 +8286,19 @@ static void sched_pause_exclude(uint64_t host_delta_ns, uint64_t pace_delta_ns) 
         abort();
     }
     s_pause_total_ns += host_delta_ns;
+    sched_mmcss_forget_look();
 }
 
 static void sched_pause_end(uint64_t t0, int reason) {
-    if (sr_sched_pause_host && sr_sched_pause_host->leave)
+    if (s_pause_requested && sr_sched_pause_host && sr_sched_pause_host->leave)
         sr_sched_pause_host->leave();
     if (sr_sched_pause_host && sr_sched_pause_host->audio_leave)
         sr_sched_pause_host->audio_leave();
-    const uint64_t t1 = host_now_ns();
+    const uint64_t raw_ns = host_raw_ns();
+    sched_away_take();
+    const uint64_t t1 = host_adjusted_ns(raw_ns);
+    /* The pause took out everything up to here, so none of it is a sleep of the PC too. */
+    if (raw_ns > s_away_floor_ns) s_away_floor_ns = raw_ns;
     uint64_t delta_ns = 0;
     if (t1 >= t0) {
         delta_ns = t1 - t0;
@@ -6486,8 +8307,9 @@ static void sched_pause_end(uint64_t t0, int reason) {
         fflush(stderr);
         s_pause_clock_regression_reported = 1;
     }
-    /* The pause runs at speed 1 (sched_pause_begin), so its paced interval is its host one. */
-    sched_pause_exclude(delta_ns, delta_ns);
+    /* The rate does not change while paused (sched_pause_begin), so the paced clock gives the
+     * paced interval: the host one, but for a pace that follows the screen. */
+    sched_pause_exclude(delta_ns, delta_ns ? pace_ns_at(t1) - pace_ns_at(t0) : 0u);
     if (s_pause_count == UINT64_MAX) {
         fprintf(stderr, "SR_PAUSE: pause diagnostics overflow\n");
         fflush(stderr);
@@ -6496,6 +8318,7 @@ static void sched_pause_end(uint64_t t0, int reason) {
     s_pause_count++;
     s_pause_exit_reason = reason;
     s_pause_active = 0;
+    sched_mmcss_rejoin(reason);
     s_pause_requested = 0;
     s_pause_requested_duration_ms = 0;
     s_pause_script_timed = 0;
@@ -6514,7 +8337,8 @@ static void sched_pause_end(uint64_t t0, int reason) {
  * the button is down, and the pump returns only on release. The game's guest threads are fibers
  * of that thread, so nothing ran for the hold. Only a hold the window system reports from inside
  * the pump counts (sched_host_pump_held); a pump that is merely slow (a driver stall, a fullscreen
- * sync) and reports nothing stays guest time, as it always was.
+ * sync) and reports nothing stays guest time, as it always was, unless the paced clock finds ten
+ * seconds or more gone: that is a sleep of the PC (sched_host_sleep_take).
  * A pump that reports a hold was held from its entry: the system's loop took the thread inside
  * that call, and a report from a live-resize expose can arrive after the loop has started. So
  * the clocks are read when the outermost pump is entered and again when it returns, and the
@@ -6528,9 +8352,9 @@ static void sched_pause_end(uint64_t t0, int reason) {
  * inside another is the outermost's. Inside an open pause the pause already accounts for the
  * time. Runs on whatever fiber called the pump: it moves clock anchors only, runs no guest code,
  * and logs one line per hold. */
-static int s_host_pump_held;
 static uint64_t s_host_pump_entry_host_ns;
 static uint64_t s_host_pump_entry_pace_ns;
+static uint64_t s_host_pump_entry_raw_ns;   /* the pump's entry on the raw host clock */
 static int s_host_pump_audio_stopped;     /* the device stopped for the last hold (the log's audio=) */
 static int s_host_audio_restart_owed;     /* a restart failed; it is tried once more */
 
@@ -6538,7 +8362,11 @@ void sched_host_pump_enter(void) {
     if (s_host_pump_depth++ == 0u) {
         s_host_pump_held = 0;
         s_host_pump_audio_held = 0;
-        s_host_pump_entry_host_ns = host_now_ns();
+        /* Duration and overlap must use the same instant even if the thread is preempted. */
+        s_host_pump_entry_raw_ns = host_raw_ns();
+        sched_away_take();
+        if (!s_pause_active) sched_host_sleep_take(s_host_pump_entry_raw_ns);
+        s_host_pump_entry_host_ns = host_adjusted_ns(s_host_pump_entry_raw_ns);
         s_host_pump_entry_pace_ns = pace_ns_at(s_host_pump_entry_host_ns);
     }
 }
@@ -6585,17 +8413,29 @@ void sched_host_pump_leave(void) {
         fflush(stderr);
         return;
     }
-    if (--s_host_pump_depth != 0u) return;
+    /* What the pump's own poll reported is taken while the pump is still open, then settled
+     * below once it is known whether the pump was held. */
+    if (s_host_pump_depth > 1u) {
+        s_host_pump_depth--;
+        return;
+    }
+    sched_away_take();
+    /* A clock read during audio restart must still defer the pump's reports. */
     if (s_host_pump_audio_held) {
         s_host_pump_audio_held = 0;
         if (s_host_pump_audio_stopped || s_host_audio_restart_owed) sched_host_audio_restart();
     } else if (s_host_audio_restart_owed) {
         sched_host_audio_restart();
     }
-    if (!s_host_pump_held) return;
+    s_host_pump_depth--;
+    if (!s_host_pump_held || s_pause_active) {
+        s_host_pump_held = 0;
+        sched_away_settle(0, 0u, 0u);
+        return;
+    }
     s_host_pump_held = 0;
-    if (s_pause_active) return;
-    const uint64_t t1 = host_now_ns();
+    const uint64_t leave_raw_ns = host_raw_ns();
+    const uint64_t t1 = host_adjusted_ns(leave_raw_ns);
     const uint64_t p1 = pace_ns_at(t1);
     const uint64_t held_ns = t1 >= s_host_pump_entry_host_ns ? t1 - s_host_pump_entry_host_ns : 0u;
     const uint64_t held_pace_ns = p1 >= s_host_pump_entry_pace_ns ? p1 - s_host_pump_entry_pace_ns : 0u;
@@ -6606,6 +8446,11 @@ void sched_host_pump_leave(void) {
         ? (s_host_pump_entry_pace_ns - s_clock_epoch_ns) / 1000u : 0u;
     if (s_readout_old_clock_us > entry_us) s_readout_old_clock_us = entry_us;
     sched_pause_exclude(held_ns, held_pace_ns);
+    /* The hold took out the pump's whole interval [entry, leave) on the raw host clock. What is
+     * still owed of the away periods is their union outside that interval: a period that began
+     * before the pump, or ran past it, loses only the part the hold covers, however many
+     * periods or nested pumps there were. */
+    sched_away_settle(1, s_host_pump_entry_raw_ns, leave_raw_ns);
     if (s_pause_count == UINT64_MAX) {
         fprintf(stderr, "SR_PAUSE: pause diagnostics overflow\n");
         fflush(stderr);
@@ -6632,28 +8477,68 @@ static SrPauseFrame sched_pause_script_frame(uint64_t deadline_ns) {
     return host_now_ns() >= deadline_ns ? SR_PAUSE_FRAME_RESUME : SR_PAUSE_FRAME_CONTINUE;
 }
 
+/* The request opens no pause after all: the running thread gets its slice back. */
+static void sched_pause_drop_request(void) {
+    s_pause_requested = 0;
+    s_pause_requested_duration_ms = 0;
+    s_pause_script_timed = 0;
+    atomic_store_explicit(&sr_timeslice, TIMESLICE, memory_order_relaxed);
+}
+
+/* Going to another window never stops an online session (#5865). The window asks when it makes the
+ * request; one may have opened since. */
+static int sched_pause_not_in_session(SrPauseSource source) {
+    return source == SR_PAUSE_SRC_FOCUS_LOST && sr_sched_pause_host &&
+           sr_sched_pause_host->online_session && sr_sched_pause_host->online_session();
+}
+
 static int sched_pause_run(void) {
-    if (!s_pause_requested) return SR_PAUSE_EXIT_NONE;
-    const SrPauseVerdict verdict = sched_pause_check(s_pause_source);
+    if (s_pause_requested && sched_pause_not_in_session(s_pause_source)) {
+        sched_pause_drop_request();
+        fprintf(stderr, "SR_PAUSE: dropped reason=online_session source=%s vcount=%u\n",
+                sched_pause_source_name(s_pause_source), (unsigned)sr_display_vcount());
+        fflush(stderr);
+    }
+    /* A pause asked for before the game went into its room: the menu opens over the game. */
+    if (s_pause_requested && sched_pause_check(s_pause_source) == SR_PAUSE_ACCEPTED &&
+        sched_pause_game_goes_on(s_pause_source)) {
+        sched_pause_drop_request();
+        (void)sched_pause_open_menu_over_game(s_pause_source);
+    }
+    const SrPauseVerdict verdict = s_pause_requested ? sched_pause_check(s_pause_source)
+                                                    : SR_PAUSE_ACCEPTED;
     if (verdict != SR_PAUSE_ACCEPTED) {
         sched_pause_log_refusal(s_pause_source, verdict);
-        s_pause_requested = 0;
-        s_pause_requested_duration_ms = 0;
-        s_pause_script_timed = 0;
-        atomic_store_explicit(&sr_timeslice, TIMESLICE, memory_order_relaxed);
+        sched_pause_drop_request();
         s_pause_exit_reason = verdict == SR_PAUSE_REFUSED_STOPPING
             ? SR_PAUSE_EXIT_STOP : SR_PAUSE_EXIT_NONE;
-        return s_pause_exit_reason;
+        if (s_pause_exit_reason == SR_PAUSE_EXIT_STOP) return s_pause_exit_reason;
+    }
+    if (!s_pause_requested) {
+        if (!sched_backgrounded() && !sched_away_pending()) return SR_PAUSE_EXIT_NONE;
+        s_pause_source = SR_PAUSE_SRC_BACKGROUND;
+        s_pause_request_ns = host_now_ns();
     }
 
     const uint64_t t0 = sched_pause_begin();
     const uint64_t duration_ns = s_pause_requested_duration_ms * 1000000u;
     const uint64_t deadline_ns = duration_ns > UINT64_MAX - t0 ? UINT64_MAX : t0 + duration_ns;
     int reason = SR_PAUSE_EXIT_RESUME;
+    int resume = !s_pause_requested;
     for (;;) {
+        const int away = sched_backgrounded();
+        if (resume && !away) break;
         if (sr_sched_stop_requested && sr_sched_stop_requested()) {
             reason = SR_PAUSE_EXIT_STOP;
             break;
+        }
+        if (sr_sched_pause_host && sr_sched_pause_host->paused_pass) sr_sched_pause_host->paused_pass();
+        if (sr_sched_pause_keep_alive) sr_sched_pause_keep_alive();
+        /* Neither the menu nor the guest gets input while away. Keep the
+         * same audio hold and time interval even if Resume was just chosen. */
+        if (away) {
+            sr_sched_pause_host->drain();
+            continue;
         }
         SrPauseFrame frame = (sr_sched_pause_host && sr_sched_pause_host->frame)
             ? sr_sched_pause_host->frame()
@@ -6662,7 +8547,11 @@ static int sched_pause_run(void) {
          * when its pause ends. */
         if (frame != SR_PAUSE_FRAME_RESUME && s_pause_script_timed && host_now_ns() >= deadline_ns)
             frame = SR_PAUSE_FRAME_RESUME;
-        if (frame == SR_PAUSE_FRAME_RESUME) break;
+        if (frame == SR_PAUSE_FRAME_RESUME) {
+            resume = 1;
+            if (sr_sched_pause_host && sr_sched_pause_host->drain)
+                sr_sched_pause_host->drain();
+        }
     }
     sched_pause_end(t0, reason);
     return reason;
@@ -6681,11 +8570,13 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
     }
 #endif
     sched_pause_script_load();
-    uint32_t uid = sched_create_thread_ex(entry, s_module_start_priority,
+    const int restored = sr_sched_state_restore && sr_sched_state_restore();
+    /* A restored run (state_direct.h) already has its threads, the module_start one included. */
+    uint32_t uid = restored ? 0u : sched_create_thread_ex(entry, s_module_start_priority,
                                           s_module_start_stack_size, s_module_start_attr,
                                           s_module_start_name);
     TCB *t0 = uid ? tcb_by_uid(uid) : NULL;
-    if (!t0) {
+    if (!restored && !t0) {
         /* The module record's thread parameters (sched_set_module_start_thread) are the
          * title's: a stack no free range holds, or a priority creation refuses, stops here by
          * name instead of running nothing. */
@@ -6695,14 +8586,16 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
         fflush(stderr);
         return SCHED_RUN_NO_ENTRY_THREAD;
     }
-    t0->module_start = 1;
-    /* The entry (module_start) keeps the driver-seeded state -- real sp, gp, and module args
-     * -- rather than the synthetic thread stack. With no seeded $gp it starts with the
-     * module's own, as the module manager sets it before creating the thread. */
-    memcpy(&t0->saved, s_cpu, sizeof(CpuState));
-    if (!t0->saved.r[28] && s_module_start_gp) t0->saved.r[28] = t0->gp_init = s_module_start_gp;
-    arglen = s_cpu->r[4]; argp = s_cpu->r[5];
-    sched_start_thread(uid, arglen, argp);
+    if (t0) {
+        t0->module_start = 1;
+        /* The entry (module_start) keeps the driver-seeded state -- real sp, gp, and module args
+         * -- rather than the synthetic thread stack. With no seeded $gp it starts with the
+         * module's own, as the module manager sets it before creating the thread. */
+        memcpy(&t0->saved, s_cpu, sizeof(CpuState));
+        if (!t0->saved.r[28] && s_module_start_gp) t0->saved.r[28] = t0->gp_init = s_module_start_gp;
+        arglen = s_cpu->r[4]; argp = s_cpu->r[5];
+        sched_start_thread(uid, arglen, argp);
+    }
 
     static const char *stn[] = {"DORMANT", "READY", "RUNNING", "WAIT_DELAY", "WAIT_OBJ"};
     unsigned long long iters = 0;
@@ -6711,14 +8604,18 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
     /* Idle no-progress accounting; see the guard in the idle path below. */
     uint64_t idle_vbl_mark = s_vbl_count;
     int idle_no_progress = 0;
+    /* a thread ran, or more than a handler was ahead */
+    if (!restored) s_vbl_handler_mark = s_vbl_handler_count;
     if (sr_perf_enabled) sr_perf_sched_state(SR_PERF_SCHED_IDLE, 0u);
     for (;;) {
         if (s_guest_reset_requested) break;
         /* An opt-in player acceptance run stops after its requested number of
          * successful window presentations. The guest is not resumed again. */
         if (sr_sched_stop_requested && sr_sched_stop_requested()) break;
-        if (s_pause_requested && sched_pause_run() == SR_PAUSE_EXIT_STOP) break;
+        if (sched_pause_pending() && sched_pause_run() == SR_PAUSE_EXIT_STOP) break;
         sched_pump_host_window();   /* every pass, so a guest that only waits still pumps */
+        if (sched_backgrounded() || sched_away_pending()) continue;
+        if (sr_sched_state_point) sr_sched_state_point();   /* no guest thread runs here */
         if (sched_dump && (++iters % 400000) == 0) {
             fprintf(stderr, "--- sched dump (tick=%llu) ---\n", (unsigned long long)s_tick);
             for (int i = 0; i < s_ntcb; i++)
@@ -6740,7 +8637,16 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
             const SchedIdleState idle = sched_classify_idle();
             const uint64_t soonest = idle.soonest;
 
-            if (idle.unwakeable) {
+            /* Only a guest VBLANK handler can still ready a thread (#5926). */
+            const int handler_only = soonest == SCHED_WAIT_FOREVER && !idle.vblank_can_wake;
+            const uint32_t handler_vblanks = s_vbl_handler_count - s_vbl_handler_mark;
+
+            if (idle.unwakeable ||
+                (handler_only && handler_vblanks >= SCHED_IDLE_HANDLER_VBLANK_LIMIT)) {
+                char handler_note[80] = "";
+                if (handler_vblanks)
+                    snprintf(handler_note, sizeof(handler_note),
+                             " (a VBLANK handler ran on %u VBLANKs and woke none)", handler_vblanks);
                 /* Nothing the runtime can still wake: name how the run ends (#3382), then
                  * the thread table. Only a deadlock ends it as a failure. */
                 const SchedEndState end = sched_classify_end();
@@ -6749,20 +8655,20 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                                     "is left to run\n");
                 else if (end.kind == SCHED_END_THREADS_ASLEEP)
                     fprintf(stderr, "GUEST_THREADS_ASLEEP: %d guest thread(s) sleep and nothing "
-                                    "left can wake one; nothing is left to run\n", end.asleep);
+                                    "left can wake one%s; nothing is left to run\n",
+                            end.asleep, handler_note);
                 else if (idle.waiting_on_vblank)
                     fprintf(stderr, "GUEST_DEADLOCK: %d guest thread(s) wait and nothing the "
                                     "runtime runs can wake one (a wait on VBLANK, whose source "
                                     "cannot fire: interrupts_enabled=%d vbl_next_us=%s); the "
-                                    "run stops here (#3382)\n",
+                                    "run stops here\n",
                             end.waiting, s_interrupts_enabled,
                             s_vbl_next_us == UINT64_MAX ? "saturated" : "live");
                 else
                     fprintf(stderr, "GUEST_DEADLOCK: %d guest thread(s) wait and nothing the "
-                                    "runtime runs can wake one; the run stops here (#3382)\n",
-                            end.waiting);
+                                    "runtime runs can wake one%s; the run stops here\n",
+                            end.waiting, handler_note);
                 sched_dump_threads();
-                if (s_t111_on && s_t111_n) sr_t111_dump();
                 if (end.kind == SCHED_END_DEADLOCK) {
                     sched_record_deadlock_stop();
                     run_status = SCHED_RUN_GUEST_DEADLOCK;
@@ -6781,11 +8687,12 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
             if (soonest == SCHED_WAIT_FOREVER &&
                 s_vbl_count == idle_vbl_mark) {
                 if (++idle_no_progress >= SCHED_IDLE_NO_PROGRESS_LIMIT) {
-                    fprintf(stderr, "SCHED: %d idle iterations delivered no VBLANK and readied "
-                                    "no thread. Dumping thread states:\n",
+                    fprintf(stderr, "GUEST_DEADLOCK: %d idle iterations delivered no VBLANK and "
+                                    "readied no thread; the run stops here\n",
                             SCHED_IDLE_NO_PROGRESS_LIMIT);
                     sched_dump_threads();
-                    if (s_t111_on && s_t111_n) sr_t111_dump();
+                    sched_record_deadlock_stop();
+                    run_status = SCHED_RUN_GUEST_DEADLOCK;
                     break;
                 }
             } else {
@@ -6793,10 +8700,17 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                 idle_no_progress = 0;
             }
 
+            /* The next pass steps the clock to the next VBLANK (sched_idle_wait) on every clock. */
+            if (handler_only) continue;
+            s_vbl_handler_mark = s_vbl_handler_count;   /* its limit starts once nothing else is ahead */
+
             if (!s_pace_on) {                     /* turbo: jump the clock over the wait */
                 if (soonest == SCHED_WAIT_FOREVER && idle.vblank_can_wake) {
                     sched_turbo_advance_to_vblank();
                 } else if (soonest > s_vtime_us) {
+                    /* A long wait may span more edges. Let the next idle
+                     * pass deliver each one before advancing past it. */
+                    if (soonest >= s_vbl_next_us) continue;
                     s_vtime_us = soonest;
                 }
                 /* The jump may have reached an alarm, GE or VTimer deadline (the timer sources
@@ -6805,12 +8719,12 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                 if (s_alarm_live || sched_ge_next_deadline() != SCHED_WAIT_FOREVER ||
                     scheduler_vtimer_due())
                     scheduler_service_pending();
+                /* A deadline reached need not ready anyone: a timer's handler that only counts,
+                 * or a wait of a suspended thread (#4083). The next pass waits for what is still
+                 * ahead, gives an enabled VBLANK handler its limit (#5926), or
+                 * names the end when nothing is. */
                 idx = pick_next();
-                if (idx < 0) {
-                    fprintf(stderr, "SCHED: no runnable threads left after time jump. Dumping thread states:\n");
-                    sched_dump_threads();
-                    break;
-                }
+                if (idx < 0) continue;
             } else {
                 continue;   /* paced: keep delivering vblanks; real time reaches the deadline */
             }
@@ -6818,12 +8732,13 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
             idle_no_progress = 0;
             idle_vbl_mark = s_vbl_count;
         }
+        s_vbl_handler_mark = s_vbl_handler_count;   /* a thread is ready, also when the jump made it so */
         /* The idle path above can deliver the VBLANK that latches a pause request
          * (the pause script, a presenter request) and ready that edge's waiter in
          * the same iteration. Rendezvous at the loop top before resuming anyone:
          * the switch-in below grants a fresh slice, which would let the woken
          * thread run a whole frame past the request boundary. */
-        if (s_pause_requested) continue;
+        if (sched_pause_pending()) continue;
         /* So is a stop raised in this pass (by the window pumped above, a pause that ended on
          * a quit, a GE capture finished in an idle VBLANK): no thread gets a fresh slice after
          * it (#1377). */
@@ -6857,6 +8772,8 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                 fprintf(stderr, "LITE_GUEST_STACK_UNAVAILABLE uid=0x%x bytes=%zu\n",
                         t->uid, SR_GUEST_CORO_STACK_SIZE);
                 exit(EXIT_FAILURE);
+#elif defined(SR_CORO_HOST_STACK)
+                exit(EXIT_FAILURE);
 #else
                 abort();
 #endif
@@ -6869,6 +8786,7 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
         sr_rt_phase = t->rt_phase;
         sr_import_active = t->import_active;
         sr_import_nid = t->import_nid;
+        sr_service_call = t->service_call;
         if (sr_perf_enabled) {
             sr_perf_sched_state(SR_PERF_SCHED_RUNNING, t->uid);
             sr_perf_sched_switch(previous_uid, t->uid);
@@ -6885,8 +8803,10 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
         t->rt_phase = sr_rt_phase;
         t->import_active = sr_import_active;
         t->import_nid = sr_import_nid;
+        t->service_call = sr_service_call;
         sr_import_active = 0;
         sr_import_nid = 0;
+        sr_service_call = (SrServiceCall){0u, 0u, 0u, NULL};
         g_hle_depth = 0;
         /* A coroutine cannot destroy itself from inside sched_exit_current;
          * reap it as soon as control is back on the scheduler coroutine. This

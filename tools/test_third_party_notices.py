@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
 import package_notices
+import stage_runtime_dlls
 from package_notices import PackageRouteError
 
 INVENTORY_IDENTITY = "assets/third_party_components.json"
@@ -272,38 +273,76 @@ class TestThirdPartyComponentInventory(unittest.TestCase):
             with self.subTest(holder=holder):
                 self.assertIn(holder, notices)
 
+    def test_pcre2_pacman_ownership_uses_the_installed_version(self) -> None:
+        package = "mingw-w64-ucrt-x86_64-pcre2"
+        notice = ROOT / "third_party/licenses/PCRE2.txt"
+        for version, filename in (("10.49-1", "LICENCE.md"), ("10.50-2", "LICENSE.md")):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                toolchain = root / "ucrt64"
+                installed = root / "var/lib/pacman/local" / f"{package}-{version}"
+                installed.mkdir(parents=True)
+                (installed / "desc").write_text(
+                    f"%NAME%\n{package}\n\n%VERSION%\n{version}\n", encoding="utf-8",
+                )
+                rel = f"share/licenses/pcre2/{filename}"
+                (installed / "files").write_text(
+                    f"%FILES%\nucrt64/bin/libpcre2-8-0.dll\nucrt64/{rel}\n", encoding="utf-8",
+                )
+                license_path = toolchain / rel
+                license_path.parent.mkdir(parents=True)
+                license_path.write_bytes(notice.read_bytes())
+                self._check_pacman_ownership(toolchain)
+
     def test_recorded_pacman_package_owns_the_dll_and_its_license_text(self) -> None:
         """The named MSYS2 package, where installed, really carries the DLL and toolchain_license_rel."""
         toolchain_root = package_notices.resolve_toolchain_root()
         if toolchain_root is None:
             self.skipTest("no MSYS2 toolchain on this host")
+        self._check_pacman_ownership(toolchain_root)
+
+    def _check_pacman_ownership(self, toolchain_root: Path) -> None:
         local_db = toolchain_root.parent / "var" / "lib" / "pacman" / "local"
         if not local_db.is_dir():
             self.skipTest("the toolchain has no pacman database")
-        owned: dict[str, set[str]] = {}
+        owned: dict[str, tuple[str, set[str]]] = {}
         for entry in local_db.iterdir():
             desc, files = entry / "desc", entry / "files"
             if not desc.is_file() or not files.is_file():
                 continue
-            name = re.search(r"%NAME%\n([^\n]+)", desc.read_text(encoding="utf-8", errors="replace"))
-            if name:
-                owned[name.group(1).strip()] = set(files.read_text(encoding="utf-8", errors="replace").split())
+            metadata = desc.read_text(encoding="utf-8", errors="replace")
+            name = re.search(r"%NAME%\n([^\n]+)", metadata)
+            version = re.search(r"%VERSION%\n([^\n]+)", metadata)
+            if name and version:
+                owned[name.group(1).strip()] = (
+                    version.group(1).strip(),
+                    set(files.read_text(encoding="utf-8", errors="replace").lower().split()),
+                )
         prefix = toolchain_root.name + "/"
         checked = 0
         for dll_name, record in self.data["native"]["dlls"].items():
             package = record.get("pacman_package")
-            matches = [files for name, files in owned.items()
+            matches = [installed for name, installed in owned.items()
                        if package and re.fullmatch(rf"mingw-w64-[a-z0-9_]+-x86_64-{re.escape(package)}", name)]
             if not matches:
                 continue
-            files = {path.lower() for path in matches[0]}
-            with self.subTest(dll=dll_name, package=package):
+            installed_version, installed_files = matches[0]
+            with self.subTest(dll=dll_name, package=package, version=installed_version):
                 checked += 1
-                self.assertIn((prefix + "bin/" + dll_name).lower(), files)
+                self.assertIn((prefix + "bin/" + dll_name).lower(), installed_files)
                 for entry in record.get("license_texts", []):
                     rel = entry.get("toolchain_license_rel")
-                    if rel:
-                        self.assertIn((prefix + rel).lower(), files)
+                    if not rel:
+                        continue
+                    # PCRE2 10.49-1 shipped the same notice under its old spelling.
+                    if package == "pcre2" and installed_version == "10.49-1":
+                        rel = Path(rel).with_name("LICENCE.md").as_posix()
+                    self.assertIn((prefix + rel).lower(), installed_files)
+                    if package == "pcre2":
+                        self.assertEqual(
+                            hashlib.sha256((toolchain_root / rel).read_bytes()).hexdigest(),
+                            entry["sha256"],
+                        )
         if not checked:
             self.skipTest("none of the recorded MSYS2 packages is installed on this host")
 
@@ -379,12 +418,13 @@ class TestThirdPartyComponentInventory(unittest.TestCase):
                 self.assertFalse(package_notices.is_host_library(name))
 
     def test_system_dll_patterns_cover_the_measured_player_imports(self) -> None:
-        """Every DLL the measured player imports is either a system library or recorded."""
+        """Every DLL the measured player imports is either a system library or recorded. The last one is what
+        vulkan-1.dll loads: the release ZIP holds that file, and no package can be made while a name is unknown."""
         recorded = package_notices.known_runtime_dlls()
         for dll_name in (
             "KERNEL32.dll", "SHELL32.dll", "api-ms-win-crt-runtime-l1-1-0.dll",
             "SDL3.dll", "vulkan-1.dll", "libwinpthread-1.dll", "libgcc_s_seh-1.dll",
-            "libstdc++-6.dll",
+            "libstdc++-6.dll", "CFGMGR32.dll",
         ):
             with self.subTest(dll=dll_name):
                 self.assertTrue(
@@ -436,6 +476,34 @@ def _vendored_directories_in_runtime() -> dict[Path, list[str]]:
             if directory is not None:
                 reached.setdefault(directory, []).append(source.relative_to(ROOT).as_posix())
     return reached
+
+
+class TestAndroidToolchainCredits(unittest.TestCase):
+    """CREDITS.md names the versions android/toolchain/PROVENANCE.md pins (they drifted apart when the pins moved)."""
+
+    #: How PROVENANCE.md's table pins each version, and how CREDITS.md's Android entries name it.
+    PINS = (
+        (r"\| `llvmorg-([\d.]+)`, release tarball", "**LLVM {} — the LLVM Project**"),
+        (r"\| ([\d.]+), release tarball `make-", "**GNU make {} — "),
+        (r"\| ([\d.]+), the official release `python-", "**CPython {} — "),
+        (r"\| `openssl-([\d.]+)`", "OpenSSL {} (Apache-2.0)"),
+        (r"it bundles \(OpenSSL [\d.]+ and SQLite ([\d.]+)\)", "SQLite {} (public domain)"),
+        (r"\| `bzip2-([\d.]+)`", "bzip2 {} (bzip2-1.0.6 licence)"),
+        (r"tukaani-project/xz\) \| `v([\d.]+)`", "XZ Utils {} (liblzma"),
+        (r"facebook/zstd\) \| `v([\d.]+)`", "Zstandard {} (BSD-3-Clause) code in its `_bz2`"),
+        # Four AOSP rows, which CREDITS.md names by one version, so they have to agree.
+        (r"\[AOSP [^\]]+\]\([^)]*\) \| `(android-[\w.]+)`", "**Android Open Source Project, `{}`**"),
+        (r"Khronos Vulkan-Headers\]\([^)]*\) \| `v([\d.]+)`", "**Khronos Vulkan-Headers v{}**"),
+    )
+
+    def test_the_android_credits_name_the_pinned_versions(self) -> None:
+        pins = (ROOT / "android/toolchain/PROVENANCE.md").read_text(encoding="utf-8")
+        credits = " ".join((ROOT / "CREDITS.md").read_text(encoding="utf-8").split())
+        for pattern, form in self.PINS:
+            with self.subTest(pin=pattern):
+                versions = set(re.findall(pattern, pins))
+                self.assertEqual(len(versions), 1, f"PROVENANCE.md should pin one version: {versions}")
+                self.assertIn(form.format(versions.pop()), credits)
 
 
 class TestRuntimeLinkedComponents(unittest.TestCase):
@@ -492,12 +560,13 @@ _HEADER_LINES = 40
 _STOP_DIRECTORIES = ("src", "src/rt", "src/core", "third_party", "third_party/licenses")
 
 
-def _tracked_source_files() -> list[Path]:
-    """Tracked source, shader and build files under src/ and third_party/ (not licence texts or data)."""
+def _tracked_source_files(*roots: str) -> list[Path]:
+    """Tracked source, shader and build files (not licence texts or data), by default under src/ and third_party/."""
     import subprocess
 
     listing = subprocess.run(
-        ["git", "ls-files", "src", "third_party"], cwd=ROOT, capture_output=True, text=True, check=True
+        ["git", "ls-files", "--", *(roots or ("src", "third_party"))],
+        cwd=ROOT, capture_output=True, text=True, check=True,
     ).stdout.splitlines()
     return [ROOT / name for name in listing if Path(name).suffix.lower() in _SOURCE_SUFFIXES and (ROOT / name).is_file()]
 
@@ -532,6 +601,49 @@ def _vendored_directories() -> list[Path]:
             if re.search(r"(?im)^#+\s*upstream|^- (?:repository|project):", text):
                 found.append(directory)
     return found
+
+
+#: How each build file names an asset it copies into the package. Gradle can copy through a variable
+#: (``val vfpuTables = File(repoRoot, "assets/vfpu")``), so every asset path it builds from the checkout counts.
+_ASSET_COPIES = {
+    "CMakeLists.txt": re.compile(r'"\$\{CMAKE_CURRENT_SOURCE_DIR\}/(assets(?:/[^"]+)?)"\s+"\$<TARGET_FILE_DIR:'),
+    "android/app/build.gradle.kts": re.compile(r'\b(?:repoRoot|playerRoot)(?:, "|\.resolve\("|\}?/)(assets(?:/[^"]+)?)"'),
+}
+_CMAKE_SET = re.compile(r'\bset\((\w+)\s+"([^"]*)"\)')
+#: Copied files the project wrote itself.
+_PROJECT_ASSETS = frozenset({
+    "assets/enhancements/ucus98701-60hz.json",
+    "assets/enhancements/ucus98744-60hz.json",
+    "assets/fonts/ui/manifest.json",
+    "assets/redump/PROVENANCE.md",
+})
+#: Copied folders whose upstream names no licence, so no SPDX identifier can be recorded, and the
+#: sentence of their PROVENANCE.md that says so. A maintainer decides on a new one.
+_ASSETS_WITHOUT_A_LICENCE = {"assets/redump/": "No page found states a licence for the datfiles."}
+
+
+def _tracked_asset_files() -> list[str]:
+    import subprocess
+
+    return subprocess.run(
+        ["git", "ls-files", "assets"], cwd=ROOT, capture_output=True, text=True, check=True
+    ).stdout.splitlines()
+
+
+def _copied_assets(build_file: str, text: str) -> list[str]:
+    """The files and folders under assets/ that *build_file*, whose content is *text*, copies into the package."""
+    if build_file == "CMakeLists.txt":
+        for name, value in _CMAKE_SET.findall(text):
+            text = text.replace("${" + name + "}", value)
+    return _ASSET_COPIES[build_file].findall(text)
+
+
+def _staged_assets() -> list[str]:
+    """The files under assets/ that tools/stage_runtime_dlls.py puts beside the player."""
+    with tempfile.TemporaryDirectory() as temp:
+        target = Path(temp)
+        stage_runtime_dlls._stage_bundled_player_data(target)
+        return sorted(path.relative_to(target).as_posix() for path in target.rglob("*") if path.is_file())
 
 
 class TestEveryUpstreamComponentHasARecord(unittest.TestCase):
@@ -626,6 +738,57 @@ class TestEveryUpstreamComponentHasARecord(unittest.TestCase):
                     f"{relative} is vendored but no component in {INVENTORY_IDENTITY} covers it",
                 )
 
+    def test_every_asset_a_build_copies_into_the_package_has_a_record(self) -> None:
+        """#5060: the UI fonts and the launcher music shipped beside the player with no record."""
+        tracked = _tracked_asset_files()
+        copies = {name: _copied_assets(name, (ROOT / name).read_text(encoding="utf-8")) for name in _ASSET_COPIES}
+        copies["tools/stage_runtime_dlls.py"] = _staged_assets()
+        for build_file, copied in copies.items():
+            self.assertTrue(any(source.startswith("assets/fonts/ui") for source in copied),
+                            f"{build_file}: the scan no longer finds the UI fonts")
+            for source in copied:
+                files = [name for name in tracked if name == source or name.startswith(source + "/")]
+                self.assertTrue(files, f"{build_file} copies {source}, which holds no tracked file")
+                for name in files:
+                    if name in _PROJECT_ASSETS or name.startswith(tuple(_ASSETS_WITHOUT_A_LICENCE)):
+                        continue
+                    with self.subTest(build_file=build_file, asset=name):
+                        self.assertTrue(self.covering(self.records, name),
+                                        f"{build_file} copies {name}, which no record in {INVENTORY_IDENTITY} covers")
+
+    def test_a_copy_through_a_variable_is_found(self) -> None:
+        """The Android build copies assets/vfpu as ``from(vfpuTables)``, which the scan once missed."""
+        gradle = "android/app/build.gradle.kts"
+        self.assertIn("assets/vfpu", _copied_assets(gradle, (ROOT / gradle).read_text(encoding="utf-8")))
+        destination = '"$<TARGET_FILE_DIR:nakagawa_player>/assets/newpack"'
+        cases = {
+            'from(File(repoRoot, "assets/newpack"))': gradle,
+            'val newPack = File(repoRoot, "assets/newpack")\nfrom(newPack)': gradle,
+            'val newPack = repoRoot.resolve("assets/newpack")\nfrom(newPack)': gradle,
+            'from("$repoRoot/assets/newpack")': gradle,
+            'from("${repoRoot}/assets/newpack")': gradle,
+            '"${CMAKE_CURRENT_SOURCE_DIR}/assets/newpack"\n    ' + destination: "CMakeLists.txt",
+            'set(NEW_PACK "${CMAKE_CURRENT_SOURCE_DIR}/assets/newpack")\n"${NEW_PACK}" ' + destination: "CMakeLists.txt",
+        }
+        for text, build_file in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(_copied_assets(build_file, text), ["assets/newpack"])
+        self.assertEqual(_copied_assets(gradle, 'from(fonts) { into("app/assets/newpack") }'), [])
+
+    def test_an_unrecorded_asset_is_a_finding_and_each_exception_still_holds(self) -> None:
+        """Vacuity guard: without its record each font is uncovered, and the exceptions are not stale."""
+        for record in self.records:
+            for prefix in record.get("source_paths", []):
+                if prefix.startswith("assets/"):
+                    others = [other for other in self.records if other is not record]
+                    self.assertEqual(self.covering(others, prefix + "x"), [], f"{prefix} has two records")
+        self.assertEqual(self.covering(self.records, "assets/fonts/ui/new-family/New-Regular.ttf"), [])
+        for prefix, statement in _ASSETS_WITHOUT_A_LICENCE.items():
+            with self.subTest(exception=prefix):
+                manifest = (ROOT / prefix / "PROVENANCE.md").read_text(encoding="utf-8")
+                self.assertIn(statement, " ".join(manifest.split()))
+                self.assertEqual(self.covering(self.records, prefix + "x"), [])
+
     def test_every_source_has_a_record_for_its_licence_and_its_upstream(self) -> None:
         """No file carries a licence other than the project's, or a derivation, that no record names."""
         sources = _tracked_source_files()
@@ -687,6 +850,118 @@ class TestEveryUpstreamComponentHasARecord(unittest.TestCase):
             self.assertEqual(_vendored_directories(), [directory])
 
 
+class TestNoticeNamesWhatTheFilesSay(unittest.TestCase):
+    """NOTICE.md names each linked component and the origins the files' own headers state (#5829)."""
+
+    def setUp(self) -> None:
+        text = (ROOT / "NOTICE.md").read_text(encoding="utf-8")
+        self.notice = " ".join(text.split())
+        self.entries = re.split(r"(?m)^(?=- \*\*|#)", text)
+
+    def entry(self, name: str) -> str:
+        """The one NOTICE.md list entry whose bold title starts with `name`."""
+        found = [entry for entry in self.entries if entry.startswith(f"- **{name}")]
+        self.assertEqual(len(found), 1, f"NOTICE.md needs one entry for {name}")
+        return found[0]
+
+    @staticmethod
+    def has_notice_of(header: str, holder: str) -> bool:
+        """A copyright line of the holder, not prose that cites one: "(GPL-2.0-or-later, Copyright (c) 2013- X)"."""
+        return re.search(rf"(?im)^[\s/*#]*copyright \(c\).*{re.escape(holder)}(?!\))", header) is not None
+
+    @staticmethod
+    def names_file(notice: str, relative: str) -> bool:
+        """A backticked name, path, `<stem>.*` or `<stem>.c/.h` names the file; a wider pattern does not."""
+        for token in re.findall(r"`([^`]+)`", notice):
+            if "*" in token.removesuffix(".*"):
+                continue
+            for pattern in (token, *([token[:-3], token[:-5] + ".h"] if token.endswith(".c/.h") else [])):
+                if fnmatch.fnmatchcase(relative, pattern) or fnmatch.fnmatchcase(relative.rsplit("/", 1)[-1], pattern):
+                    return True
+        return False
+
+    @staticmethod
+    def names_component(notice: str, record: dict) -> bool:
+        """The notice has the upstream repository's name, or the vendored directory of a licence text."""
+        repository = record["upstream_origin"].split()[0].rstrip("/").rsplit("/", 1)[-1]
+        if re.search(rf"\b{re.escape(repository.replace('-', ' '))}\b", notice.replace("-", " "), re.IGNORECASE):
+            return True
+        parts = [entry["file"].split("/") for entry in record["license_texts"]]
+        return any(
+            "/".join(names[:end]) + "/" in notice
+            for names in parts for end in range(2, len(names))
+            if "/".join(names[:end]) not in _STOP_DIRECTORIES
+        )
+
+    def test_every_linked_component_is_in_the_notice(self) -> None:
+        for record in inventory()["native"]["linked_components"]:
+            with self.subTest(component=record["id"]):
+                self.assertTrue(self.names_component(self.notice, record), f"NOTICE.md does not name {record['name']}")
+
+    def test_every_file_with_a_ppsspp_copyright_is_in_the_notice(self) -> None:
+        named = 0
+        for path in _tracked_source_files("android", "src", "tests", "tools"):
+            relative = path.relative_to(ROOT).as_posix()
+            if self.has_notice_of("".join(_header(path)), "PPSSPP Project"):
+                named += 1
+                with self.subTest(file=relative):
+                    self.assertTrue(self.names_file(self.notice, relative), f"NOTICE.md does not name {relative}")
+        self.assertGreater(named, 0, "no PPSSPP copyright line was found")
+
+    def test_the_amd_entry_names_exactly_the_files_with_amds_notice(self) -> None:
+        entry = self.entry("AMD FidelityFX SDK")
+        for path in _tracked_source_files("src"):
+            relative = path.relative_to(ROOT).as_posix()
+            carries = self.has_notice_of("".join(_header(path)), "Advanced Micro Devices")
+            if carries or self.names_file(entry, relative):
+                with self.subTest(file=relative):
+                    self.assertTrue(self.names_file(entry, relative), f"the AMD entry does not name {relative}")
+                    self.assertTrue(carries, f"{relative} has no AMD notice")
+
+    def test_the_pataport_entry_names_the_imported_files_and_their_author(self) -> None:
+        """The files carry only the project's copyright line, so the ledger's import record lists them."""
+        entry = self.entry("pataport")
+        ledger = json.loads((ROOT / "assets/public_provenance_ledger.json").read_text(encoding="utf-8"))
+        imported = [
+            row["path"] for row in ledger["entries"] if "pataport-import" in (row["evidence"].get("record_id") or "")
+        ]
+        self.assertTrue(imported, "the ledger has no pataport import")
+        for relative in imported:
+            with self.subTest(file=relative):
+                self.assertTrue(self.names_file(entry, relative), f"the pataport entry does not name {relative}")
+        self.assertIn("Danilo Civati", entry)
+
+    def test_holders_and_licences_inside_vendored_files_are_in_the_notice(self) -> None:
+        """A notice further down a vendored file, which that component's licence text does not repeat."""
+        miniz = "third_party/libchdr/deps/miniz-3.1.2/miniz.c"
+        libm = "src/rt/h264_ffmpeg_sub/libavutil/libm.h"
+        # Holder and licence stand together: another entry also names the Boost licence.
+        boost = "Copyright (c) 2006 John Maddock, Boost Software License 1.0"
+        for relative, statement, named in (
+            (miniz, "Copyright 2016 Martin Raiber", "Copyright 2016 Martin Raiber (`MIT`)"),
+            (libm, "Copyright (c) 2006 John Maddock", boost),
+            (libm, "Boost Software License, Version 1.0", boost),
+        ):
+            with self.subTest(file=relative, statement=statement):
+                self.assertIn(statement, (ROOT / relative).read_text(encoding="utf-8"))
+                self.assertIn(named, self.notice)
+
+    def test_an_unnamed_component_or_file_is_reported(self) -> None:
+        record = {"upstream_origin": "https://example.invalid/foo/bar", "license_texts": [{"file": "third_party/bar/LICENSE"}]}
+        self.assertFalse(self.names_component("Foo", record))
+        self.assertTrue(self.names_component("under `third_party/bar/`", record))
+        self.assertFalse(self.names_file("`other.c`", "src/rt/one.c"))
+        self.assertTrue(self.names_file("`one.c/.h`", "src/rt/one.h"))
+        self.assertTrue(self.names_file("`one.*`", "src/rt/one.h"))
+        self.assertFalse(self.names_file("`src/rt/on*`", "src/rt/one.c"))
+        self.assertFalse(self.names_file("`src/rt/*.*`", "src/rt/one.c"))
+        for header in ("// Copyright (c) 2012- PPSSPP Project", "# Copyright (c) 2012- PPSSPP Project"):
+            self.assertTrue(self.has_notice_of(header, "PPSSPP Project"))
+        # Prose that cites a copyright is not a notice, with or without a parenthesis around it.
+        for prose in ("// from (Copyright (c) 2013- PPSSPP Project)", "// derived from: Copyright (c) 2013- PPSSPP Project"):
+            self.assertFalse(self.has_notice_of(prose, "PPSSPP Project"))
+
+
 class TestNativePackageNoticesGate(unittest.TestCase):
     """The native package gate fails closed for an unrecorded or textless DLL."""
 
@@ -744,6 +1019,32 @@ class TestNativePackageNoticesGate(unittest.TestCase):
                 for extra in entry.get("additional_license_files", []):
                     self.assertTrue((notices / extra).is_file())
                 (self.pkg_dir / dll_name).unlink()
+
+    def test_package_notices_hold_each_shipped_asset_component_once(self) -> None:
+        """#5060: each font family, the launcher music and the VFPU tables have one section, with their licence text."""
+        result = package_notices.generate_package_notices(self.pkg_dir, repo_root=ROOT)
+        combined = (self.pkg_dir / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
+        wanted = [record for record in inventory()["native"]["linked_components"]
+                  if any(path.startswith("assets/") for path in record.get("source_paths", []))]
+        self.assertEqual(len(wanted), 7)
+        notice = " ".join((ROOT / "NOTICE.md").read_text(encoding="utf-8").split())
+        for record in wanted:
+            with self.subTest(component=record["id"]):
+                self.assertEqual(combined.count(f"Component: {record['name']}\n"), 1)
+                entries = [c for c in result["components"] if c["name"] == record["name"]]
+                self.assertEqual(len(entries), 1)
+                self.assertEqual(entries[0]["copyright_notices"], record["copyright_notices"])
+                text = (self.pkg_dir / "THIRD_PARTY_NOTICES" / entries[0]["license_file"]).read_text(encoding="utf-8")
+                self.assertEqual(text.strip(), (ROOT / record["license_texts"][0]["file"]).read_text(encoding="utf-8").strip())
+                if record["id"] == "ui-font-noto-sans-kr":
+                    # Its licence text has no copyright line; NOTICE.md gives the one of the font's name table.
+                    self.assertNotIn("opyright", text.splitlines()[0])
+                    self.assertIn(f'"{record["copyright_notices"][0]}"', notice)
+                elif record["spdx_id"] == "OFL-1.1":
+                    self.assertEqual(record["copyright_notices"], [text.splitlines()[0]])
+        files = [name for c in result["components"]
+                 for name in (c["license_file"], *c.get("additional_license_files", []))]
+        self.assertEqual(len(files), len(set(files)), "two components write the same notice file")
 
     def test_harfbuzz_package_notices_carry_the_ms_use_licence(self) -> None:
         """A package with libharfbuzz-0.dll ships both HarfBuzz texts and names both in the notices."""

@@ -81,13 +81,29 @@
  * (sr_cheats_marker_drawn): from the next VBLANK on nothing is applied for the rest of the
  * run. A run without a window has stderr alone.
  *
+ * Evidence (#4117). The first VBLANK on which a cheat applies whole writes one
+ * "BOOT_EVENT phase=cheats_applied" and stamps every later flight bundle with
+ * runtime.enhancements.cheats_applied: the run is no longer the game as it is, so
+ * tools/boot_gate.py and tools/flight_diff.py refuse it. A cheat whose condition is false on
+ * that VBLANK counts as applied; one that is held or refused does not. The first frame that
+ * was presented with the marker drawn in it writes one "BOOT_EVENT phase=cheats_marker_drawn"
+ * (sr_cheats_marker_presented). A run whose cheats were all refused shows a marker too, so
+ * that event alone refuses nothing.
+ *
  * Holds. A cheat that cannot apply whole on a VBLANK is held for it (nk_cheats.h). Each cause
  * is said once per cheat, and "applies again" once; sr_cheats_run_end gives the counts.
  *
  * RetroAchievements (#1316) has no hardcore mode on this runtime yet. sr_cheats_set_hardcore
- * is the seam for it: while it is set nothing is applied and no marker shows. */
+ * is the seam for it: while it is set nothing is applied and no marker shows. Clearing it, which
+ * would apply the cheats again, is refused during an online session (#5841). */
 
-#include <stdint.h>
+#include "../core/nk_cheats.h"
+
+size_t sr_cheats_count(void);
+bool sr_cheats_info(size_t index, NkCheatInfo *out);
+bool sr_cheats_toggle(size_t index);
+void sr_cheats_register_patch(void);
+bool sr_cheats_patch_ready(void);
 
 /* The marker's longest text, with its terminator. */
 #define SR_CHEATS_MARKER_MAX 64
@@ -118,6 +134,9 @@ void sr_cheats_marker_unavailable(const char *why);
  * not drawn. May be called from the thread that presents. After a 0 the next VBLANK refuses
  * the cheats for the rest of the run, with one line: none is applied unmarked. */
 void sr_cheats_marker_drawn(int drawn);
+/* A frame with the marker drawn in it was presented (gui.c, after vkQueuePresentKHR succeeds).
+ * May be called from the thread that presents. */
+void sr_cheats_marker_presented(void);
 /* The end of the run: for each cheat that was held on some VBLANK, how many it was held on and
  * how many it applied on (the hold lines themselves are said once per cause). Called at main's
  * end (driver.c) and at sceKernelExitGame, which ends the process without it; said once a run. */
@@ -125,5 +144,9 @@ void sr_cheats_run_end(void);
 /* The RetroAchievements hardcore seam: nonzero refuses cheats until it is cleared. */
 void sr_cheats_set_hardcore(int on);
 void sr_cheats_status(SrCheatsStatus *out);
+/* 1 while the run's cheats are applied, and for the rest of the run once they have been: what they
+ * wrote stays in the game's memory after they stop. Such a run does not go online (hle_network.c).
+ * Reads the switch and the file first when nothing has yet (a run with no window). */
+int sr_cheats_used(void);
 
 #endif /* SR_CHEATS_H */

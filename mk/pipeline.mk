@@ -34,12 +34,23 @@ ENHANCEMENT_PACKAGE_PATH := $(subst \,/,$(strip $(ENHANCEMENT_PACKAGE)))
 ENHANCEMENT_PACKAGE_PREREQ := $(ENHANCEMENT_PACKAGE_PATH) $(subst \,/,$(strip $(ENHANCEMENT_CODE_HOOK_PACKAGE))) \
 	$(if $(ENHANCEMENT_PACKAGE_PATH),$(wildcard $(basename $(ENHANCEMENT_PACKAGE_PATH)).symbols.json))
 
+# Editing an import regenerates the code (#5696). Only the package planner needs title_manifest.py.
+# Codegen reads the VFPU table and uses the NID corpus for import names and timing packages.
+# test_package_cache checks the imports below (#5696).
+CODEGEN_SOURCES := $(addprefix tools/,codegen.py \
+	analyze.py analyze_cfg.py build_profile.py code_capture.py codegen_hst_stubs.py \
+	compat_overrides.py elf_bounds.py enhancement_package.py entry_frame_balance.py \
+	gen_nidnames.py host_stubs.py imports.py lowering_plan.py miss_seeds.py \
+	nid_name_proof.py prx_reloc_model.py prxload.py psp_import_table.py \
+	timing_package.py)
+CODEGEN_SOURCES += src/rt/hle_evidence.h tools/nid_corpus.json
+
 ifeq ($(NK_AOT_PREGENERATED),1)
 $(BUILD_DIR)/$(GAME_NAME)_recomp.c $(BUILD_DIR)/$(GAME_NAME)_recomp_funcs.h:
 	$(if $(wildcard $@),,$(error NK_AOT_PREGENERATED requires $@))
 else
 CODEGEN_RUN = "$(PYTHON)" $(CODEGEN_TOOL) --env-elf $(BUILD_DIR)/$(GAME_NAME)_recomp.c --base=$(GAME_BASE) $(CODEGEN_PROFILE_ARG) $(EXTRA_SPAN_ARG) $(EXTRA_ELF_ENV_ARG) --funcs-per-chunk=$(FUNCS_PER_CHUNK) $(CHUNK_BYTES_ARG) $(SYMBOL_MAP_ARG) $(NAME_IMPORTS_ARG) $(ENHANCEMENT_PACKAGE_ARG) $(CODEGEN_USER_ARGS)
-$(BUILD_DIR)/$(GAME_NAME)_recomp.c: $(GAME_INPUT_PREREQ) $(CODEGEN_TOOL) tools/codegen.py tools/analyze.py tools/analyze_cfg.py tools/entry_frame_balance.py tools/prxload.py tools/host_stubs.py tools/codegen_hst_stubs.py tools/imports.py $(CODEGEN_LLVM_PREREQ) $(CODEGEN_PROFILE_STAMP) $(SYMBOL_MAP) $(NAME_IMPORTS_PREREQ) $(ENHANCEMENT_PACKAGE_PREREQ)
+$(BUILD_DIR)/$(GAME_NAME)_recomp.c: $(GAME_INPUT_PREREQ) $(CODEGEN_TOOL) $(CODEGEN_SOURCES) $(CODEGEN_LLVM_PREREQ) $(CODEGEN_PROFILE_STAMP) $(SYMBOL_MAP) $(NAME_IMPORTS_PREREQ) $(ENHANCEMENT_PACKAGE_PREREQ)
 	$(CODEGEN_RUN)
 # Codegen keeps the shared header, like each chunk, when its bytes are unchanged (#3399), so a
 # regeneration recompiles only the chunks that changed. _recomp.c, which it always rewrites,
@@ -95,6 +106,11 @@ $(BUILD_DIR)/$(GAME_NAME)_recomp.o: $(BUILD_DIR)/$(GAME_NAME)_recomp.c src/rt/re
 # its macros expand to). Each chunk's IR is linked with only the shim functions it
 # uses, internalized as the C chunks' static inline helpers are; llvm-link verifies the
 # input and the linked module, and Clang compiles the result at RECOMP_OPT.
+#
+# Rounding (#5863): in the last step Clang joins a multiply and an add only where the IR
+# allows it (a `contract` or `fast` mark, or llvm.fmuladd), and -ffp-contract there changes
+# nothing. So FP_CONTRACT_FLAG acts in LLVM_RECOMP_FLAGS, which keeps the marks out of the
+# shim's bitcode, and tools/codegen_llvm.py writes none (tools/test_codegen_llvm.py).
 LLVM_RECOMP_FLAGS = $(filter-out -ftrack-macro-expansion=0,$(RECOMP_FLAGS))
 LLVM_ABI_BC := $(BUILD_DIR)/llvm_abi.bc
 $(LLVM_ABI_BC): src/rt/llvm_abi.c src/rt/llvm_abi.h src/rt/recomp.h $(TRACE_STAMP) $(RECOMP_PROFILE_STAMP)
@@ -120,6 +136,26 @@ $(BUILD_DIR)/%.o: src/rt/gpu_sdl3vk/%.c src/rt/recomp.h $(RUNTIME_PROFILE_STAMP)
 
 $(BUILD_DIR)/%.o: src/core/%.c $(RUNTIME_PROFILE_STAMP)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
+
+# A port's own C files (NK_PORT_SOURCES, mk/runtime_sources.mk), one object each. The object has the
+# file's name without its folder, so the files of the last build are recorded and every object depends
+# on a stamp that is written again when they change: another port's start.c, however old, never passes
+# for the one compiled before. The record itself has no rule, or make would rebuild it as a makefile.
+ifneq ($(NK_PORT_FILES),)
+NK_PORT_RECORD := $(BUILD_DIR)/port-sources.record
+NK_PORT_STAMP := $(BUILD_DIR)/port-sources.stamp
+NK_PORT_RECORDED :=
+-include $(NK_PORT_RECORD)
+.PHONY: NK_PORT_FILES_CHANGED
+$(NK_PORT_STAMP): $(if $(call nk_command_stale,$(NK_PORT_RECORDED),$(abspath $(NK_PORT_FILES)),$(NK_PORT_RECORD)),NK_PORT_FILES_CHANGED)
+	$(call nk_record_command,$(NK_PORT_RECORD),NK_PORT_RECORDED,$(abspath $(NK_PORT_FILES)))
+	$(call nk_record_command,$(NK_PORT_STAMP),NK_PORT_STAMPED,$(abspath $(NK_PORT_FILES)))
+endif
+define NK_PORT_RULE
+$(BUILD_DIR)/port_$(basename $(notdir $(1))).o: $(1) $(NK_PORT_STAMP) src/rt/nk_port.h $(RUNTIME_PROFILE_STAMP)
+	$$(CC) $$(CFLAGS) $$(DEPFLAGS) -c $$< -o $$@
+endef
+$(foreach file,$(NK_PORT_FILES),$(eval $(call NK_PORT_RULE,$(file))))
 
 # The xBRZ texture scaler (third_party/xbrz) runs on worker threads in every build: -O2 keeps
 # it about six times faster than -O0, and its output is the same at every level (its selftest
@@ -172,8 +208,10 @@ $(PORTABLE_CORE_PROFILE_STAMP): $(BUILD_PROFILE_TOOL) FORCE
 $(PORTABLE_CORE_DIR)/title_config.o: src/rt/title_config.c src/rt/title_config.h $(TITLE_CONFIG_HEADER) $(PORTABLE_CORE_PROFILE_STAMP)
 	$(CC) $(PORTABLE_CORE_CFLAGS) -I$(TITLE_CONFIG_DIR) $(DEPFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/nk_jpeg.o $(BUILD_DIR)/hle_mpeg.o: src/rt/nk_jpeg.h
+
 $(HLE_OBJS): $(BUILD_DIR)/%.o: src/rt/%.c $(HLE_HDRS) src/rt/audio_resample.h src/rt/osk_overlay.h src/rt/osk_text_entry.h src/rt/msgdialog_overlay.h src/rt/dialog_ui.h src/rt/flash0_font.h src/rt/asset_index.h src/rt/archive_vfs.h src/rt/pgf_api.h src/rt/atrac3p_bridge.h src/rt/mp3_bridge.h src/rt/gpu_sdl3vk/ge_gpu.h src/rt/scripted_input.h src/rt/recomp.h $(RUNTIME_PROFILE_STAMP)
-	$(CC) $(CFLAGS) $(HLE_INCLUDES) $(DEPFLAGS) -c $< -o $@
+	$(CC) $(HLE_INCLUDES) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 $(BUILD_DIR)/pgf_public.o: src/rt/pgf_public.c src/rt/pgf_api.h src/rt/recomp.h src/rt/ge_shared.h
 
 runtime-objects: shader-verify $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o
@@ -203,7 +241,7 @@ portable-core-sdl3-audit: $(TITLE_CONFIG_HEADER)
 	done; \
 	if [ -n "$$reached" ]; then \
 		echo "portable-core-sdl3-audit: FAIL: these no-SDL3 sources reach an SDL3 header:$$reached" >&2; \
-		echo "  Guard the SDL3 use by the runtime that has SDL3 (see SCHED_HOST_SDL3 in src/rt/sched.c)," >&2; \
+		echo "  Guard the SDL3 use by the runtime that has SDL3 (see NK_HOST_THREADS in src/rt/sched.c)," >&2; \
 		echo "  or take the source out of PORTABLE_CORE_SRCS." >&2; \
 		exit 1; \
 	fi; \
@@ -220,9 +258,16 @@ format-portability-check:
 # Only the flight recorder embeds the reproducible build identity. A stamp named
 # after the identity makes flight_recorder.o rebuild when the commit or
 # SOURCE_DATE_EPOCH changes, without touching the other runtime objects.
-FLIGHT_IDENTITY_STAMP := $(BUILD_DIR)/.flight-identity-$(or $(SR_SOURCE_COMMIT),none)-$(or $(SR_SOURCE_DATE_EPOCH),none)
-$(FLIGHT_IDENTITY_STAMP):
-	@"$(PYTHON)" -c "from pathlib import Path; p = Path(r'$@'); p.parent.mkdir(parents=True, exist_ok=True); [s.unlink() for s in p.parent.glob('.flight-identity-*') if s != p]; p.touch()"
+# The stamp is one of the profile stamps that mk/housekeeping.mk includes as a
+# generated makefile, and a new identity's stamp deletes both recorder objects
+# (#4889). As a plain prerequisite it did nothing: `.SECONDARY:` with no names
+# (mk/public_targets.mk) makes a missing prerequisite with no prerequisites of
+# its own count as made, so an incremental build kept the recorder of the last
+# identity.
+FLIGHT_IDENTITY := $(or $(SR_SOURCE_COMMIT),none)-$(or $(SR_SOURCE_DATE_EPOCH),none)
+FLIGHT_IDENTITY_STAMP := $(BUILD_DIR)/.flight-identity-$(FLIGHT_IDENTITY)
+$(FLIGHT_IDENTITY_STAMP): $(BUILD_PROFILE_TOOL)
+	"$(PYTHON)" $(BUILD_PROFILE_TOOL) stamp --output "$@" --stale-glob ".flight-identity-*" --value "$(FLIGHT_IDENTITY)" --invalidate "$(BUILD_DIR)/flight_recorder.o" --invalidate "$(PORTABLE_CORE_DIR)/flight_recorder.o"
 
 # Explicit rules (not target-specific variables, which would also leak into the
 # runtime-profile stamp prerequisite and record a different CFLAGS than it hashes).
@@ -299,7 +344,7 @@ $(LIBCHDR_LIB): $(LIBCHDR_OBJS)
 
 PLAYER_EXE ?= $(BUILD_ROOT)/nakagawa_player$(EXE_EXT)
 PLAYER_UI_TEST_EXE ?= $(BUILD_ROOT)/nakagawa_player_ui_test$(EXE_EXT)
-PLAYER_CORE_SOURCES := src/core/nk_shared_helpers.c src/core/nk_font.c src/rt/pgf_public.c src/rt/texrepl.c src/core/nk_pgf_host.c src/core/nk_iso.c src/core/nk_library.c src/core/nk_launch.c src/core/nk_title_manifest.c src/core/nk_xb.c src/core/nk_input_profile.c src/core/nk_json.c src/core/nk_adhoc_relay.c src/core/nk_cheats.c src/core/nk_psp_crypto.c src/core/nk_psp_keystore.c src/core/nk_psp_builtin_keys.c src/core/nk_psp_aes.c src/core/nk_psp_sha1.c src/core/nk_psp_ec.c src/core/nk_psp_kirk.c src/core/nk_psp_prx.c src/core/nk_psp_kle.c src/core/nk_psp_inflate.c src/core/nk_psp_container.c src/core/nk_psp_amctrl.c src/core/nk_psp_lzrc.c src/core/nk_psp_npumdimg.c src/core/nk_pbp_homebrew.c src/core/nk_disc_expand.c src/core/nk_disc_verify.c src/core/nk_zip.c src/core/nk_steam_shortcuts.c src/core/nk_data_migrate.c src/core/nk_memstick_layout.c src/core/generated/nk_title_catalog.c
+PLAYER_CORE_SOURCES := src/core/nk_shared_helpers.c src/core/nk_font.c src/rt/pgf_public.c src/rt/texrepl.c src/rt/texrepl_dds.c src/core/nk_pgf_host.c src/core/nk_iso.c src/core/nk_library.c src/core/nk_launch.c src/core/nk_title_manifest.c src/core/nk_xb.c src/core/nk_input_profile.c src/core/nk_json.c src/core/nk_adhoc_relay.c src/core/nk_cheats.c src/core/nk_psp_crypto.c src/core/nk_psp_keystore.c src/core/nk_psp_builtin_keys.c src/core/nk_psp_aes.c src/core/nk_psp_sha1.c src/core/nk_psp_ec.c src/core/nk_psp_kirk.c src/core/nk_psp_prx.c src/core/nk_psp_kle.c src/core/nk_psp_inflate.c src/core/nk_psp_container.c src/core/nk_psp_amctrl.c src/core/nk_psp_lzrc.c src/core/nk_psp_npumdimg.c src/core/nk_psp_psar_fonts.c src/core/nk_pbp_homebrew.c src/core/nk_disc_expand.c src/core/nk_disc_verify.c src/core/nk_zip.c src/core/nk_steam_shortcuts.c src/core/nk_data_migrate.c src/core/nk_memstick_layout.c src/core/generated/nk_title_catalog.c
 PLAYER_RCHEEVOS_SOURCES := $(wildcard third_party/rcheevos/src/*.c) \
 	$(wildcard third_party/rcheevos/src/rapi/*.c) \
 	$(wildcard third_party/rcheevos/src/rcheevos/*.c) \
@@ -385,7 +430,7 @@ $(error the update-signing keys $(NK_UPDATE_KEY_FILE) and $(NK_UPDATE_KEY_PQ_FIL
 endif
 NK_UPDATE_KEY_DEFS := $(if $(NK_UPDATE_KEY_LINE),-DNK_UPDATE_SIGNING_KEY=\"$(NK_UPDATE_KEY_LINE)\" -DNK_UPDATE_SIGNING_KEY_PQ=\"$(NK_UPDATE_KEY_PQ_LINE)\",)
 NK_UPDATE_KEY_DEPS := $(wildcard $(NK_UPDATE_KEY_FILE) $(NK_UPDATE_KEY_PQ_FILE))
-PLAYER_SRCS := src/player/main.c src/player/player_host.c src/player/player_state.c src/player/input_settings.c src/player/iso_reader.c src/player/setup_staging.c src/player/package_builder.c src/player/update_check.c src/player/discord_presence.c $(PLAYER_ACHIEVEMENTS_SOURCES) src/player/cover_art.c src/player/adhoc_servers.c src/player/cheat_db.c $(UPDATE_SIG_SRCS) $(PLAYER_NK_UI_SRCS) $(PLAYER_CORE_SRCS)
+PLAYER_SRCS := src/player/main.c src/player/player_host.c src/player/player_state.c src/player/input_settings.c src/player/iso_reader.c src/player/setup_staging.c src/player/package_builder.c src/player/update_check.c src/player/discord_presence.c $(PLAYER_ACHIEVEMENTS_SOURCES) src/player/cover_art.c src/player/steam_art.c src/player/adhoc_servers.c src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_lan_host.c src/player/cheat_db.c src/player/news.c $(UPDATE_SIG_SRCS) $(PLAYER_NK_UI_SRCS) $(PLAYER_CORE_SRCS)
 # The UI regression tests and pseudo launcher use the same scripted-event harness.
 PLAYER_UI_TEST_SRCS := src/player/player_ui_test.c
 PLAYER_INCLUDES := -Isrc/player -Isrc/player/ui -Isrc/ui -Ithird_party/clay -Isrc/core -Isrc/core/generated -Isrc/rt -Ithird_party/monocypher -Ithird_party/rcheevos/include -Ithird_party/rcheevos/src $(SDL3_INC_FLAGS) $(PLAYER_VULKAN_INC)
@@ -470,34 +515,72 @@ $(sort $(PLAYER_ICON_OBJ) $(TITLE_ICON_OBJ)): %/nakagawa_icon.o: %/nakagawa_icon
 	$(WINDRES) --input-format=rc --output-format=coff --include-dir=assets/brand -i $< -o $@
 endif
 
+# Only the Windows player and title links need the startup check. Selftests
+# that use SDL directly keep the normal import library.
+ifeq ($(NK_TARGET_OS),windows)
+NK_SDL_STARTUP := src/core/nk_sdl_startup_win32.c
+NK_SDL_DELAY := $(BUILD_ROOT)/nk_sdl_delay.a
+# The library that the discovery found: an SDL3 folder can keep it in lib/x64 or call it SDL3.lib.
+# Without an SDL3 it is empty, and sdl3-check says what to install.
+$(NK_SDL_DELAY): tools/stage_runtime_dlls.py $(subst $(nk_space),\ ,$(SDL3_IMPORT_LIB)) | sdl3-check
+	"$(PYTHON)" $< --target "$@" --sdl-delay-lib "$(SDL3_IMPORT_LIB)"
+NK_SDL_LINK := -Isrc/ui -Ithird_party/clay $(NK_SDL_STARTUP) $(NK_SDL_DELAY) -ldelayimp
+# A game has its own copies of the DLLs, so its startup text names another repair.
+NK_SDL_GAME_LINK := -DNK_SDL_STARTUP_GAME $(NK_SDL_LINK)
+$(PLAYER_EXE) compile: $(NK_SDL_STARTUP) $(NK_SDL_DELAY)
+else
+NK_SDL_LINK := -lSDL3
+NK_SDL_GAME_LINK := $(NK_SDL_LINK)
+endif
+
 $(PLAYER_EXE): | player-vulkan-check sdl3-check
 
-$(PLAYER_EXE): $(PLAYER_SRCS) $(PLAYER_UI_OBJS) $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS) $(PLAYER_CHD_SRCS) $(LIBCHDR_LIB) $(LIBCHDR_PUBLIC_HDRS) $(PLAYER_IDENTITY_STAMP) $(NK_APP_PLAYER_IDENTITY_STAMP) src/core/nk_disc_expand.h src/core/nk_disc_chd.h src/player/player_state.h src/player/player_host.h src/player/input_settings.h src/player/iso_reader.h src/player/setup_staging.h src/player/ui/player_ui_nk.h src/ui/nk_ui.h src/ui/nk_ui_text.h src/ui/backend/nk_ui_sdlr.h src/player/package_builder.h src/player/update_check.h src/player/discord_presence.h src/player/cover_art.h src/player/adhoc_servers.h src/player/cheat_db.h src/core/nk_types.h src/core/nk_font.h src/core/nk_iso.h src/core/nk_library.h src/core/nk_launch.h src/core/nk_title_manifest.h src/core/nk_xb.h src/core/nk_input_profile.h src/core/nk_json.h src/core/generated/nk_title_catalog.h src/core/nk_user_data_schema.h src/core/nk_sig.h $(NK_UPDATE_KEY_DEPS) $(PLAYER_ICON_OBJ)
+$(PLAYER_EXE): $(PLAYER_SRCS) $(PLAYER_UI_OBJS) $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS) $(PLAYER_CHD_SRCS) $(LIBCHDR_LIB) $(LIBCHDR_PUBLIC_HDRS) $(PLAYER_IDENTITY_STAMP) $(NK_APP_PLAYER_IDENTITY_STAMP) src/core/nk_disc_expand.h src/core/nk_disc_chd.h src/player/player_state.h src/player/player_host.h src/player/input_settings.h src/player/iso_reader.h src/player/setup_staging.h src/player/ui/player_ui_nk.h src/ui/nk_ui.h src/ui/nk_ui_text.h src/ui/backend/nk_ui_sdlr.h src/player/package_builder.h src/player/update_check.h src/player/discord_presence.h src/player/cover_art.h src/player/steam_art.h src/player/adhoc_servers.h src/player/cheat_db.h src/player/news.h src/core/nk_types.h src/core/nk_font.h src/core/nk_iso.h src/core/nk_library.h src/core/nk_launch.h src/core/nk_title_manifest.h src/core/nk_xb.h src/core/nk_input_profile.h src/core/nk_json.h src/core/generated/nk_title_catalog.h src/core/nk_user_data_schema.h src/core/nk_sig.h $(NK_UPDATE_KEY_DEPS) $(PLAYER_ICON_OBJ)
 	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(file >$(PLAYER_LINK_RSP),$(subst \,/,$(PLAYER_UI_OBJS) $(PLAYER_LINK_SRCS)))
-	$(CC) $(RUNTIME_OPT) -Wall -Wextra $(PLAYER_NK_UI_DEFS) $(NK_UPDATE_KEY_DEFS) $(PLAYER_INCLUDES) $(LDFLAGS) $(PLAYER_VULKAN_LIB) $(PLAYER_GUI_LDFLAGS) $(PLAYER_CHD_SRCS) $(LIBCHDR_INC) @$(PLAYER_LINK_RSP) $(PLAYER_ICON_OBJ) -lSDL3 $(LIBCHDR_LIB) $(PLAYER_EXTRA_LIBS) $(REPRODUCIBLE_LINK_FLAG) $(PLAYER_RUNPATH_FLAGS) -o $@
+	$(CC) $(RUNTIME_OPT) -Wall -Wextra $(PLAYER_NK_UI_DEFS) $(NK_UPDATE_KEY_DEFS) $(PLAYER_INCLUDES) $(LDFLAGS) $(PLAYER_VULKAN_LIB) $(PLAYER_GUI_LDFLAGS) $(PLAYER_CHD_SRCS) $(LIBCHDR_INC) @$(PLAYER_LINK_RSP) $(PLAYER_ICON_OBJ) $(NK_SDL_LINK) $(LIBCHDR_LIB) $(PLAYER_EXTRA_LIBS) $(REPRODUCIBLE_LINK_FLAG) $(PLAYER_RUNPATH_FLAGS) -o $@
 
 # Stage the SDL3/SDL3_ttf runtime DLL closure and its licence notices beside
 # the player (#421) so launches from Explorer or a plain cmd.exe (no MSYS2 on
 # PATH) find the SDL3_ttf the launcher needs.
+# NK_LOCAL_BUILD_NOTICES: a player for this computer takes the licence texts of its own
+# MSYS2 libraries (tools/package_notices.py); the release staging compares them (#5710).
 .PHONY: player
+player: export NK_LOCAL_BUILD_NOTICES := 1
 player: $(PLAYER_EXE)
 	"$(PYTHON)" tools/stage_runtime_dlls.py --target $(patsubst %/,%,$(dir $(PLAYER_EXE))) --include-ui-fonts --refresh
 
-PLAYER_UI_TEST_DEPS := $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS) $(PLAYER_UI_TEST_SRCS) $(PLAYER_CHD_SRCS) $(LIBCHDR_LIB) $(LIBCHDR_PUBLIC_HDRS) $(PLAYER_IDENTITY_STAMP) $(NK_APP_PLAYER_IDENTITY_STAMP) src/player/player_ui_test.h src/core/nk_disc_expand.h src/core/nk_disc_chd.h src/player/player_state.h src/player/player_host.h src/player/input_settings.h src/player/iso_reader.h src/player/setup_staging.h src/player/ui/player_ui_nk.h src/ui/nk_ui.h src/ui/nk_ui_text.h src/ui/backend/nk_ui_sdlr.h src/player/package_builder.h src/player/update_check.h src/player/discord_presence.h src/player/cover_art.h src/player/adhoc_servers.h src/player/cheat_db.h src/core/nk_types.h src/core/nk_font.h src/core/nk_iso.h src/core/nk_library.h src/core/nk_launch.h src/core/nk_title_manifest.h src/core/nk_xb.h src/core/nk_input_profile.h src/core/nk_json.h src/core/generated/nk_title_catalog.h src/core/nk_user_data_schema.h src/core/nk_sig.h $(NK_UPDATE_KEY_DEPS)
+# linux-portable (#4257, Experimental) writes a tar.gz of the player that runs without a compiler:
+# the bundled SDL3 and SDL3_ttf, the fonts, the notices, source/ and the nakagawa-recomp launcher
+# (tools/linux_portable.py). LINUX_PORTABLE_OUT moves the output folder.
+LINUX_PORTABLE_OUT ?= $(BUILD_ROOT)/linux-portable
+linux-portable: player
+	"$(PYTHON)" tools/linux_portable.py --player $(PLAYER_EXE) --out-dir $(LINUX_PORTABLE_OUT)
+
+PLAYER_UI_TEST_DEPS := $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS) $(PLAYER_UI_TEST_SRCS) $(PLAYER_CHD_SRCS) $(LIBCHDR_LIB) $(LIBCHDR_PUBLIC_HDRS) $(PLAYER_IDENTITY_STAMP) $(NK_APP_PLAYER_IDENTITY_STAMP) src/player/player_ui_test.h src/core/nk_disc_expand.h src/core/nk_disc_chd.h src/player/player_state.h src/player/player_host.h src/player/input_settings.h src/player/iso_reader.h src/player/setup_staging.h src/player/ui/player_ui_nk.h src/ui/nk_ui.h src/ui/nk_ui_text.h src/ui/backend/nk_ui_sdlr.h src/player/package_builder.h src/player/update_check.h src/player/discord_presence.h src/player/cover_art.h src/player/steam_art.h src/player/adhoc_servers.h src/player/cheat_db.h src/player/news.h src/core/nk_types.h src/core/nk_font.h src/core/nk_iso.h src/core/nk_library.h src/core/nk_launch.h src/core/nk_title_manifest.h src/core/nk_xb.h src/core/nk_input_profile.h src/core/nk_json.h src/core/generated/nk_title_catalog.h src/core/nk_user_data_schema.h src/core/nk_sig.h $(NK_UPDATE_KEY_DEPS)
 PLAYER_UI_TEST_LINK_FLAGS = $(NK_UPDATE_KEY_DEFS) $(PLAYER_INCLUDES) $(LDFLAGS) $(PLAYER_VULKAN_LIB)
-PLAYER_UI_TEST_SUPPORT = $(PLAYER_UI_TEST_SRCS) $(PLAYER_CHD_SRCS) $(LIBCHDR_INC) $(LIBCHDR_LIB) -lSDL3 $(PLAYER_EXTRA_LIBS)
+PLAYER_UI_TEST_SUPPORT = $(PLAYER_UI_TEST_SRCS) $(PLAYER_CHD_SRCS) $(LIBCHDR_INC) $(LIBCHDR_LIB) $(NK_SDL_LINK) $(PLAYER_EXTRA_LIBS)
 PLAYER_UI_PSEUDO_EXE := $(BUILD_ROOT)/nakagawa_player_ui_pseudo_test$(EXE_EXT)
 PLAYER_UI_PSEUDO_DIR := $(BUILD_ROOT)/player-ui-pseudo
 PLAYER_UI_PSEUDO_CATALOG := $(PLAYER_UI_PSEUDO_DIR)/nk_ui_pseudo_text.h
 
-$(PLAYER_UI_TEST_EXE) $(PLAYER_UI_PSEUDO_EXE): | player-vulkan-check sdl3-check
+$(PLAYER_UI_TEST_EXE) $(PLAYER_UI_PSEUDO_EXE): $(NK_SDL_STARTUP) $(NK_SDL_DELAY) | player-vulkan-check sdl3-check
 
+$(PLAYER_UI_TEST_EXE): export NK_LOCAL_BUILD_NOTICES := 1
 $(PLAYER_UI_TEST_EXE): $(PLAYER_SRCS) $(PLAYER_UI_TEST_OBJS) $(PLAYER_UI_TEST_DEPS)
 	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(file >$(PLAYER_UI_TEST_LINK_RSP),$(subst \,/,$(PLAYER_UI_TEST_OBJS) $(PLAYER_LINK_SRCS)))
 	$(CC) $(RUNTIME_OPT) -Wall -Wextra -DNK_PLAYER_UI_REGRESSION_TEST $(PLAYER_NK_UI_DEFS) \
 		$(PLAYER_UI_TEST_LINK_FLAGS) @$(PLAYER_UI_TEST_LINK_RSP) $(PLAYER_UI_TEST_SUPPORT) $(REPRODUCIBLE_LINK_FLAG) -o $@
+# The build-tools tests run this player with an empty PATH to hide the host's tools, so on
+# Windows it finds SDL3 and its closure only in its own folder: stage them there, as the player
+# target does (#5295). Elsewhere the system loader finds them without PATH.
+ifeq ($(OS),Windows_NT)
+	"$(PYTHON)" tools/stage_runtime_dlls.py --target $(patsubst %/,%,$(dir $@)) --include-ui-fonts --refresh
+# One call that also makes the player makes it first, order-only (#6229). Each stages the same files into
+# the same folder and reads every program and DLL there, and one that is still being written can't be read.
+$(PLAYER_UI_TEST_EXE): | $(if $(filter player display-smoke-player showcase-smoke $(PLAYER_EXE),$(MAKECMDGOALS)),player)
+endif
 
 $(PLAYER_UI_PSEUDO_CATALOG): src/ui/nk_ui_text.h tests/native/test_player_ui.py
 	"$(PYTHON)" tests/native/test_player_ui.py --write-pseudo-catalog "$@"
@@ -575,6 +658,6 @@ LIBRARY_OBJS = $(patsubst %.c,%.o,$(wildcard $(BUILD_DIR)/nk_lib_*.c))
 # reported a missing ".../atrac3p" input. GCC reads backslashes in a response file
 # as escapes, so the paths are written with forward slashes; BUILD_DIR is already
 # refused when it contains whitespace, so each object stays one argument.
-LINK_OBJECTS = $(BUILD_DIR)/$(GAME_NAME)_recomp.o $(CHUNK_OBJS) $(LIBRARY_OBJS) $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(TITLE_ICON_OBJ) $(TITLE_ANDROID_OBJ)
+LINK_OBJECTS = $(BUILD_DIR)/$(GAME_NAME)_recomp.o $(CHUNK_OBJS) $(LIBRARY_OBJS) $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(TITLE_ICON_OBJ) $(TITLE_ANDROID_OBJ) $(NK_PORT_OBJS)
 LINK_OBJECTS_RSP = $(BUILD_DIR)/link-objects.rsp
-DEP_FILES = $(patsubst %.o,%.d,$(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(PORTABLE_CORE_OBJS) $(LIBCHDR_OBJS) $(CHUNK_OBJS) $(LIBRARY_OBJS) $(BUILD_DIR)/$(GAME_NAME)_recomp.o $(BUILD_DIR)/vfpu_fuzz.o)
+DEP_FILES = $(patsubst %.o,%.d,$(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(PORTABLE_CORE_OBJS) $(LIBCHDR_OBJS) $(CHUNK_OBJS) $(LIBRARY_OBJS) $(BUILD_DIR)/$(GAME_NAME)_recomp.o $(BUILD_DIR)/vfpu_fuzz.o $(NK_PORT_OBJS))

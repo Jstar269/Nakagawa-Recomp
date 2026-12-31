@@ -33,8 +33,7 @@ The schema covers manifest identity and kind, retail disc identity, executable l
 `filesystem.data_root` is a safe relative path when the title needs separate
 host data. The empty string explicitly means that no separate data directory
 is required. A declared non-empty path must resolve before launch; otherwise
-the player and Python launcher report the missing-data reason tracked by
-[#308](https://github.com/Jstar269/nakagawa-recomp/issues/308).
+the player and Python launcher say that the data is missing.
 
 ### Typed loose-content roots (#289)
 

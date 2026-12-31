@@ -84,6 +84,8 @@ MODULE_ATTR_KERNEL = 0x1000
 # marks the nameless module-lifecycle entry, which no module can import.
 LIB_ATTR_SYSCALL_EXPORT = 0x4000
 LIB_ATTR_SYSLIB = 0x8000
+NID_MODULE_START = 0xD632ACDB
+NID_MODULE_BOOTSTART = 0xD3744BE0
 
 MODULE_INFO_SECTION = b".rodata.sceModuleInfo"
 MODULE_INFO_SIZE = 52
@@ -130,6 +132,10 @@ class ImportTable:
     funcs: list[ImportedFunc] = field(default_factory=list)
     libraries: list[str] = field(default_factory=list)
     findings: list[str] = field(default_factory=list)
+    # (library, count) for each stub entry that declares variable imports. Their NIDs
+    # are not decoded here (imports.variable_imports models them); a gate that pins a
+    # whole import list uses this to refuse any variable import it cannot pin.
+    variables: list[tuple[str, int]] = field(default_factory=list)
     # SceModuleInfo.attribute (the first u16 of the module info record). The
     # PSP_MODULE_KERNEL bit (0x1000) marks a kernel-mode module; every other
     # module runs in user mode and may import only user (syscall) libraries.
@@ -144,6 +150,7 @@ class ExportedLibrary:
     attributes: int
     function_nids: tuple[int, ...]
     variable_nids: tuple[int, ...]
+    function_addresses: tuple[int, ...] = ()  # as linked, one per function NID
 
 
 @dataclass(frozen=True)
@@ -154,6 +161,17 @@ class ExportTable:
     @property
     def kernel_mode(self) -> bool:
         return bool(self.module_attributes & MODULE_ATTR_KERNEL)
+
+    def start_routine(self) -> int | None:
+        """Where the module starts by its exports, or None: then it starts at the ELF entry.
+
+        The loader's rule (sr_prx_start_entry_from_table in src/rt/prx_loader.h): module_start,
+        else module_bootstart, of the first nameless entry with functions, the last one listed."""
+        for library in self.libraries:
+            if library.name is None and library.function_nids:
+                found = dict(zip(library.function_nids, library.function_addresses, strict=True))
+                return found.get(NID_MODULE_START, found.get(NID_MODULE_BOOTSTART))
+        return None
 
     def user_callable_libraries(self) -> tuple[ExportedLibrary, ...]:
         """Libraries a user-mode importer can link against.
@@ -450,13 +468,17 @@ def parse_export_table(data: bytes) -> ExportTable | None:
             )
         name = _read_guest_cstr(data, gmap, name_ptr, f"{what} library name") if name_ptr else None
         nids: tuple[int, ...] = ()
+        addresses: tuple[int, ...] = ()
         if count:
             if entry_table == 0:
                 raise ImportTableError(f"{what}: {count} exports but null entry table pointer")
             nid_blob = _read_guest(data, gmap, entry_table, count * 4, f"{what} NID table")
-            _read_guest(data, gmap, entry_table + count * 4, count * 4, f"{what} address table")
+            address_blob = _read_guest(
+                data, gmap, entry_table + count * 4, count * 4, f"{what} address table")
             nids = struct.unpack_from(f"<{count}I", nid_blob)
-        libraries.append(ExportedLibrary(name, attributes, nids[:num_funcs], nids[num_funcs:]))
+            addresses = struct.unpack_from(f"<{num_funcs}I", address_blob)
+        libraries.append(ExportedLibrary(
+            name, attributes, nids[:num_funcs], nids[num_funcs:], addresses))
         pos = next_pos
     return ExportTable(module_attributes, tuple(libraries))
 
@@ -898,6 +920,8 @@ def parse_import_table(data: bytes) -> ImportTable:
                     f"{what} declares {num_vars} variables but its variable-stub table "
                     f"pointer 0x{vstub_table:08x} is null or misaligned", code=CODE_TABLE_INVALID)
             _read_guest(data, gmap, vstub_table, 4, f"{what} variable-stub table")
+            assert libname is not None  # read above for any window that imports something
+            table.variables.append((libname, num_vars))
         if num_funcs:
             # Per-window pointer validation. The stub span check (first_sym ..
             # first_sym + num_funcs*8) requires 4-byte alignment, no 32-bit

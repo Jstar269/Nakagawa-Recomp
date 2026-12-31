@@ -11,7 +11,8 @@
 #include <string.h>
 
 #ifdef _WIN32
-#include <windows.h>
+#include <errno.h>
+#include "../core/nk_win32_path.h"
 #define sr_vfs_strnicmp(a, b, n) _strnicmp((a), (b), (n))
 #else
 #include <strings.h>
@@ -252,7 +253,9 @@ static inline int sr_vfs_host_flat_path(const char *root, const char *guest, cha
  * Memory Stick operation fails closed instead of using another folder. The
  * returned string is per thread and stays valid until this thread calls again. */
 #ifdef _WIN32
-#define SR_MS0_ROOT_WIDE_MAX (MAX_PATH * 2)
+/* Leave room in the 4096-byte host paths for the UTF-8 root and save names. */
+#define SR_MS0_ROOT_WIDE_MAX 1024
+#define SR_VFS_WIDE_CAP 4096
 static inline const char *sr_ms0_root(void) {
     static _Thread_local char utf8[SR_MS0_ROOT_WIDE_MAX * 3 + 1];
     static volatile LONG reported;
@@ -313,6 +316,13 @@ static inline int sr_ms0_classify(const char *guest, const char **rel) {
         return SR_MS0_OWNED;
     }
     return SR_MS0_FOREIGN;
+}
+
+/* 1 when `guest` names the Memory Stick by its device: ms0: or fatms0:, in either case, with or
+ * without a slash after the colon. sr_ms0_classify also owns a path that names no device; this
+ * does not. Every rule for a Memory Stick descriptor asks this one question. */
+static inline int sr_ms0_device_path(const char *guest) {
+    return guest && strchr(guest, ':') && sr_ms0_classify(guest, NULL) == SR_MS0_OWNED;
 }
 
 /* 1 when a component of the relative Memory Stick path `rel` ends in '.' or ' ' (the
@@ -379,17 +389,55 @@ static inline int sr_ms0_resolve(const char *root, const char *guest, char *out,
 static inline wchar_t *sr_vfs_utf8_to_wide_slashes(const char *utf8, int *len_out) {
     if (len_out) *len_out = 0;
     if (!utf8) return NULL;
-    int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, NULL, 0);
-    if (need <= 0) return NULL;
-    wchar_t *wide = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
+    wchar_t *wide = (wchar_t *)malloc(SR_VFS_WIDE_CAP * sizeof(wchar_t));
     if (!wide) return NULL;
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, wide, need) != need) {
+    if (!nk_win32_path(utf8, wide, SR_VFS_WIDE_CAP)) {
+        fprintf(stderr, "Memory Stick: cannot use the host path (limit %u UTF-16 units)\n",
+                SR_VFS_WIDE_CAP - 1u);
         free(wide);
         return NULL;
     }
-    for (wchar_t *p = wide; *p; p++) if (*p == L'/') *p = L'\\';
-    if (len_out) *len_out = need;
+    if (len_out) *len_out = (int)wcslen(wide) + 1;
     return wide;
+}
+
+/* MinGW's _wopendir can list an ancestor of a long save directory (#6050).
+ * Keep the whole search pattern and distinguish a short read from the end. */
+typedef struct {
+    HANDLE find;
+    WIN32_FIND_DATAW entry;
+    bool first;
+} SrVfsListing;
+
+static inline bool sr_vfs_listing_open(SrVfsListing *list, const char *dir) {
+    wchar_t *wide = sr_vfs_utf8_to_wide_slashes(dir, NULL);
+    if (!wide) return false;
+    size_t n = wcslen(wide);
+    if (n + 3u > SR_VFS_WIDE_CAP) {
+        fprintf(stderr, "Memory Stick: the folder path is too long to list\n");
+        free(wide);
+        return false;
+    }
+    wcscat(wide, n && wide[n - 1] == L'\\' ? L"*" : L"\\*");
+    list->find = FindFirstFileW(wide, &list->entry);
+    DWORD error = GetLastError();
+    free(wide);
+    list->first = list->find != INVALID_HANDLE_VALUE;
+    return list->first || error == ERROR_FILE_NOT_FOUND;
+}
+
+static inline const wchar_t *sr_vfs_listing_next(SrVfsListing *list, int *error) {
+    if (list->find == INVALID_HANDLE_VALUE) return NULL;
+    if (!list->first && !FindNextFileW(list->find, &list->entry)) {
+        if (GetLastError() != ERROR_NO_MORE_FILES) *error = EIO;
+        return NULL;
+    }
+    list->first = false;
+    return list->entry.cFileName;
+}
+
+static inline void sr_vfs_listing_close(SrVfsListing *list) {
+    if (list->find != INVALID_HANDLE_VALUE) FindClose(list->find);
 }
 
 /* Canonical root identity (Windows).
@@ -407,7 +455,7 @@ static inline wchar_t *sr_vfs_utf8_to_wide_slashes(const char *utf8, int *len_ou
  * where the object actually lives, and only holding that handle keeps the
  * verification and the operation pinned to the same object.
  *
- * F114-3: every buffer here is fixed (MAX_PATH*2 wchar). GetFinalPathNameByHandleW
+ * F114-3: every final path must fit in full. GetFinalPathNameByHandleW
  * reports the required length; anything longer fails CLOSED (the operation is
  * refused), never falls back to an unverified by-name call.
  *
@@ -453,7 +501,7 @@ static inline int sr_vfs_canonical_root(const char *root_utf8, wchar_t *out, siz
  * after the shared run is 'b', not the root's trailing separator. */
 static inline int sr_vfs_handle_is_contained(HANDLE h, const wchar_t *canonical_root) {
     if (h == INVALID_HANDLE_VALUE || !canonical_root) return 0;
-    wchar_t final_path[MAX_PATH * 2];
+    wchar_t final_path[SR_VFS_WIDE_CAP];
     DWORD len = GetFinalPathNameByHandleW(h, final_path, (DWORD)(sizeof(final_path)/sizeof(wchar_t)),
                                           FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
     if (len == 0 || len >= sizeof(final_path)/sizeof(final_path[0])) return 0;
@@ -681,14 +729,14 @@ static inline int sr_vfs_delete_contained_leaf(const char *path_utf8, const wcha
  * A pre-planted junction therefore causes rejection before any out-of-root
  * creation. Residual swap race (a link planted between two verifications) is
  * bounded by per-level verification and documented in the PR. Buffer growth
- * beyond MAX_PATH*2 fails closed (F114-3). */
+ * beyond SR_VFS_WIDE_CAP fails closed (F114-3). */
 static inline int sr_vfs_mkdirs_contained(const char *owned_rel_utf8,
                                           const wchar_t *canonical_root) {
     if (!owned_rel_utf8 || !canonical_root) return 0;
     size_t root_len = wcslen(canonical_root);
     if (root_len == 0 || canonical_root[root_len - 1] != L'\\') return 0;
 
-    wchar_t partial[MAX_PATH * 2];
+    wchar_t partial[SR_VFS_WIDE_CAP];
     if (root_len + 1u > sizeof(partial)/sizeof(partial[0])) return 0;
     memcpy(partial, canonical_root, root_len * sizeof(wchar_t));
     size_t plen = root_len;
@@ -701,7 +749,7 @@ static inline int sr_vfs_mkdirs_contained(const char *owned_rel_utf8,
         while (*p && *p != '/' && *p != '\\') p++;
         size_t comp_len = (size_t)(p - start);
 
-        char narrow[MAX_PATH];
+        char narrow[MAX_PATH * 3 + 1];
         if (comp_len == 0 || comp_len >= sizeof(narrow)) return 0;
         memcpy(narrow, start, comp_len);
         narrow[comp_len] = '\0';
