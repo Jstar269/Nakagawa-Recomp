@@ -4,19 +4,24 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
+import io
 import json
+import multiprocessing
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
+import threading
 import types
 import unittest
-from typing import Any
+from typing import Any, Callable, Iterator, cast
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -27,7 +32,7 @@ import publication_policy
 import publish_audit
 import nk_cli
 import title_codegen_plan
-from nk_core import package_cache
+from nk_core import decrypt_tool, disc_expand_tool, package_cache
 from nk_doctor_checks import check_runtime_package_cache
 from nk_doctor_core import Report
 from makefile_text import read_makefile  # noqa: E402
@@ -50,7 +55,7 @@ def _per_module_import_rows(module_count: int, nid_count: int,
             "name": name,
             "classification": "missing",
             "status": "in the works",
-            "tracking_issue": 308,
+            "tracking_issue": None,
         }
         for module in range(module_count)
         for nid in range(0x200000, 0x200000 + nid_count)
@@ -95,6 +100,71 @@ def _link_folder(link: Path, target: Path) -> None:
         _winapi.CreateJunction(str(target), str(link))
     else:
         link.symlink_to(target, target_is_directory=True)
+
+
+_barrier: Any = None
+
+
+def _use_barrier(barrier: Any) -> None:
+    global _barrier
+    _barrier = barrier
+
+
+def _run_rounds(work: Callable[[Path], None], roots: list[Path]) -> list[str]:
+    errors = []
+    for root in roots:
+        _barrier.wait(60)
+        try:
+            work(root)
+        except Exception as exc:  # The other processes wait for this one's next round.
+            errors.append(f"{root.name}: {type(exc).__name__}: {exc}")
+    return errors
+
+
+def in_four_processes(work: Callable[[Path], None], roots: list[Path]) -> list[str]:
+    """Run ``work``, a function of a module, on each root in four processes at once.
+
+    Returns what went wrong in any of them.
+    """
+    context = multiprocessing.get_context("spawn")
+    with context.Pool(4, _use_barrier, (context.Barrier(4),)) as pool:
+        runs = pool.starmap_async(_run_rounds, [(work, roots)] * 4, chunksize=1)
+        return [error for errors in runs.get(120) for error in errors]
+
+
+TOOL_BYTES = b"synthetic tool " * 4096
+
+
+def _slow_compiler(command: list[str], **_options: Any) -> types.SimpleNamespace:
+    """Write the output a piece at a time, as a compiler does, and link only whole objects."""
+    for argument in command:
+        if argument.endswith(".o") and "-c" not in command and Path(argument).read_bytes() != TOOL_BYTES:
+            return types.SimpleNamespace(returncode=1, stdout="", stderr=f"{argument} is not whole")
+    with open(command[command.index("-o") + 1], "wb", buffering=0) as output:
+        for start in range(0, len(TOOL_BYTES), 1024):
+            output.write(TOOL_BYTES[start:start + 1024])
+    return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+
+def _build_both_tools(root: Path) -> None:
+    for module in (decrypt_tool, disc_expand_tool):
+        with mock.patch.object(module, "_compiler", return_value="synthetic-cc"), \
+                mock.patch.object(module.subprocess, "run", side_effect=_slow_compiler):
+            tool = module.find_or_build_tool(root)
+        # Another process that still builds would change the tool under this one's reads.
+        for _ in range(20):
+            for attempts_left in range(20, -1, -1):
+                try:
+                    data = tool.read_bytes()
+                    break
+                except PermissionError:
+                    # Windows can refuse Python's open() while another process is still renaming
+                    # the finished tool into place.
+                    if not attempts_left:
+                        raise
+                    time.sleep(0.05)
+            if data != TOOL_BYTES:
+                raise AssertionError(f"{tool.name} is not whole")
 
 
 class PackageCacheTests(unittest.TestCase):
@@ -838,6 +908,80 @@ class PackageCacheTests(unittest.TestCase):
         self.assertEqual(package_cache.compare_cache_keys(built, built).action, "reuse")
         self.assertEqual(package_cache.compare_cache_keys(built, current).action, "native-recompile")
 
+    def _sdl3_ttf_keys(self, environment: dict[str, str]) -> tuple[Any, Any]:
+        """The package key as the CLI and as the planner derive it, in ``environment``."""
+        manifest_path = self.root / "manifest.json"
+        manifest_path.write_text("{}", encoding="utf-8")
+        manifest = {"modules": [], "executable": {"base": 0x08804000, "entry": 0x08804000}}
+        identity = package_cache.build_title_input_identity(
+            manifest={"id": "synthetic-cache-test", "schema_version": 1},
+            executable_name="EBOOT.BIN", executable_sha256="2" * 64, modules=[],
+        )
+        plan = {"environment": {"GAME_BASE": "0x08804000", "GAME_ENTRY": "0x08804000",
+                                "TITLE_EXTRA_SPANS": ""}, "codegen_profile": "none"}
+        with mock.patch.dict(os.environ, environment), \
+                mock.patch.object(package_cache, "android_sdl3_library_sha256", return_value="3" * 64), \
+                mock.patch.object(package_cache, "compiler_identity", return_value="synthetic"), \
+                mock.patch.object(package_cache, "compiler_target", return_value="synthetic"):
+            cli = nk_cli._current_package_cache_key(
+                manifest, manifest_path, "2" * 64, None, None, identity, target="android")
+            planner, _options, _tools = title_codegen_plan._cache_key_for_build(
+                input_hashes={"manifest": {"sha256": package_cache.sha256_file(manifest_path)},
+                              "executable": {"sha256": "2" * 64}, "modules": [], "psp_header": None},
+                title_input_identity=identity, plan=plan, selected_optional=set(),
+                funcs_per_chunk=2000, compiler_name="clang", target="android")
+        return cli, planner
+
+    def test_a_package_is_built_anew_once_sdl3_ttf_is_installed(self) -> None:
+        # #5959: a package built without SDL3_ttf has no text in its pause menu, and was reused
+        # after SDL3_ttf was installed.
+        deps = self.root / "deps"
+        environment = {"ANDROID_SDL3_INCLUDE": (deps / "SDL" / "include").as_posix()}
+        with mock.patch.dict(os.environ):
+            os.environ.pop("ANDROID_SDL3_TTF_INCLUDE", None)
+            without, planner = self._sdl3_ttf_keys(environment)
+            self.assertEqual(without, planner)
+            headers = deps / "SDL_ttf" / "include" / "SDL3_ttf"
+            headers.mkdir(parents=True)
+            (headers / "SDL_ttf.h").write_text("", encoding="utf-8")
+            self.assertEqual(self._sdl3_ttf_keys(environment)[0], without, "Make needs both headers")
+            (headers / "SDL_textengine.h").write_text("", encoding="utf-8")
+            built, planner = self._sdl3_ttf_keys(environment)
+            self.assertEqual(built, planner)
+            named = {**environment, "ANDROID_SDL3_TTF_INCLUDE": (deps / "none").as_posix()}
+            self.assertEqual(self._sdl3_ttf_keys(named)[0], without)
+        decision = package_cache.compare_cache_keys(without, built)
+        self.assertEqual(decision.reasons, ("native:compile_flags",))
+        self.assertTrue(decision.generated_c_reusable)
+        # A build without SDL3_ttf keeps the flags, and so the key, that it had.
+        self.assertEqual(package_cache.native_compile_flags(environment={}, sdl3_ttf=False),
+                         package_cache.native_compile_flags(environment={}))
+
+    def test_sdl3_ttf_is_found_where_make_finds_it(self) -> None:
+        if os.name != "nt":
+            for status in (0, 1):
+                tool = self.root / f"tools-{status}" / "pkg-config"
+                tool.parent.mkdir()
+                tool.write_text(f'#!/bin/sh\n[ "$*" = "--exists sdl3-ttf" ] && exit {status}\nexit 3\n',
+                                encoding="utf-8")
+                tool.chmod(0o755)
+                self.assertEqual(package_cache.sdl3_ttf_available(
+                    {"PATH": str(tool.parent)}, target="host"), status == 0)
+            self.assertFalse(package_cache.sdl3_ttf_available({"PATH": str(self.root)}, target="host"))
+        # The rule on Windows, which reads the SDL3 folder that Make uses.
+        sdl3 = self.root / "SDL3 folder"
+        for part in ("include/SDL3/SDL.h", "lib/libSDL3.dll.a", "include/SDL3_ttf/SDL_ttf.h",
+                     "lib/libSDL3_ttf.dll.a"):
+            (sdl3 / part).parent.mkdir(parents=True, exist_ok=True)
+            (sdl3 / part).write_bytes(b"")
+        environment = {**os.environ, "SDL3_DIR": str(sdl3)}
+        self.assertFalse(package_cache._windows_sdl3_ttf_available(environment))
+        (sdl3 / "bin").mkdir()
+        (sdl3 / "bin" / "SDL3_ttf.dll").write_bytes(b"")
+        self.assertTrue(package_cache._windows_sdl3_ttf_available(environment))
+        self.assertFalse(package_cache._windows_sdl3_ttf_available(
+            {**environment, "SDL3_DIR": str(self.root / "missing")}))
+
     def test_both_spellings_of_the_default_identity_share_one_key(self) -> None:
         # Nakagawa Recomp's own name and ID, spelled out, are the default build
         # (build_profile.app_identity), so the package built with neither set is reused.
@@ -1247,7 +1391,7 @@ class PackageCacheTests(unittest.TestCase):
                                             "status", "tracking_issue")},
             {"boundary": "PSP import main:0x00200000", "library": "main", "nid": "0x00200000",
              "name": "sceSyntheticName", "classification": "controlled_unsupported",
-             "status": "in the works", "tracking_issue": 308},
+             "status": "in the works", "tracking_issue": None},
         )
         self.assertEqual(
             [(row["classification"], row["module_count"]) for row in listed[:2]],
@@ -1569,6 +1713,68 @@ class PackageCacheTests(unittest.TestCase):
                     ):
                         package_cache._llvm_tool_identity("clang", environment, "-v")
 
+    def test_makes_flags_are_read_as_make_reads_them(self) -> None:
+        """Each spelling of a setting in MAKEFLAGS and GNUMAKEFLAGS, compared with GNU make itself."""
+        cases: tuple[dict[str, str], ...] = (
+            {}, {"V": "env"}, {"V": "", "MAKEFLAGS": "V?=a"},
+            {"MAKEFLAGS": "V=a"}, {"MAKEFLAGS": "V:=a"}, {"MAKEFLAGS": "V::=a"}, {"MAKEFLAGS": "V+=a"},
+            {"MAKEFLAGS": "V?=a"}, {"MAKEFLAGS": "-j2 -- V=a"}, {"MAKEFLAGS": "k V=a"}, {"MAKEFLAGS": "-j2"},
+            {"MAKEFLAGS": "W=a XV=b V.c=d"}, {"MAKEFLAGS": "V=W=a"},
+            {"MAKEFLAGS": "V=a V:=b"}, {"MAKEFLAGS": "V:=a V+=b"}, {"MAKEFLAGS": "V=a V?=b"}, {"MAKEFLAGS": "V=a V="},
+            {"MAKEFLAGS": "V=a\\ b c"}, {"MAKEFLAGS": "V=a\\\\ b"}, {"MAKEFLAGS": "V=a\\\\\\ b"},
+            {"V": "env", "MAKEFLAGS": "V=a"}, {"V": "env", "MAKEFLAGS": "V+=a"}, {"V": "env", "MAKEFLAGS": "V?=a"},
+            {"V": "env", "MAKEFLAGS": "V="},
+            {"GNUMAKEFLAGS": "V=a"}, {"GNUMAKEFLAGS": "V=a", "MAKEFLAGS": "V=b"},
+            {"GNUMAKEFLAGS": "V=a", "MAKEFLAGS": "V+=b"}, {"GNUMAKEFLAGS": "V=a", "MAKEFLAGS": "V?=b"},
+            {"MAKEFLAGS": "--eval=V:=a"}, {"MAKEFLAGS": "--eval=V=a -j2"}, {"MAKEFLAGS": "--eval V=a"},
+            {"MAKEFLAGS": "--ev=V=a"}, {"MAKEFLAGS": "-EV=a"}, {"MAKEFLAGS": "-kEV=a"}, {"MAKEFLAGS": "kE V=a"},
+            {"MAKEFLAGS": "--eval=V\\ =\\ a"}, {"MAKEFLAGS": "--eval=W=b V=a"},
+            {"MAKEFLAGS": "V\\ =\\ a"}, {"MAKEFLAGS": "V\\ :=a"}, {"MAKEFLAGS": "V=a\\ "},
+            {"MAKEFLAGS": "\\V=a"}, {"MAKEFLAGS": "V\\=a"}, {"MAKEFLAGS": r"V=ll\vm"}, {"MAKEFLAGS": r"V=C:\Games\x"},
+            {"MAKEFLAGS": "V=a\nb"}, {"MAKEFLAGS": "V=a$$$$b"}, {"V": "a$$b"},
+            {"MAKEFLAGS": "-j2 --no-print-directory --output-sync=none -- V=a"},
+            {"MAKEFLAGS": "\n-EV=llvm"}, {"MAKEFLAGS": "\r\v\f-EV=a"}, {"MAKEFLAGS": "\nV=a"},
+        )
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if make is None:
+            self.skipTest("TOOLCHAIN_MISSING: no make on PATH")
+        makefile = self.root / "flags.mk"
+        makefile.write_text("$(info [$(V)]end)\nall:\n", encoding="utf-8")
+        plain = {name: value for name, value in os.environ.items()
+                 if name.upper() not in ("V", "MAKEFLAGS", "GNUMAKEFLAGS", "MFLAGS", "MAKELEVEL")}
+        for case in cases:
+            with self.subTest(case=case):
+                run = subprocess.run([make, "-f", str(makefile), f"BUILD_ROOT={(self.root / 'build').as_posix()}"],
+                                     env=plain | case, capture_output=True, text=True, timeout=60)
+                self.assertEqual(run.stdout.partition("]end")[0],
+                                 f"[{package_cache._package_make_variable(case, 'V')}", run.stderr)
+
+    def test_a_value_only_make_can_work_out_is_refused(self) -> None:
+        """What the reader doesn't follow is never "not set": no gate and no cache key guesses. Most of
+        these set V in Make itself, and the others are refused because they look as if they did."""
+        for case in (
+                "V!=echo\\ a", "V=$(W)", "V=$(W) V+=b", "V=a$$b", "$(X)", "V$(N)=a", "V$$(N)=a", "kI V=a", "W=$(X)", "--eval=$(X)",
+                "--eval=override\\ V=a", "--eval=include\\ x.mk", "--eval=undefine\\ V", "--eval=V=a\\ \\#c",
+                "--eval=V+=a", "--eval=V=a V+=b", "V=b --eval=V=a", "-- --eval=V=a", "--eval=", "-E",
+                "-I V=a", "-W V=a", "-o V=a", "-C V=a", "--directory V=a"):
+            for flags in ("MAKEFLAGS", "GNUMAKEFLAGS"):
+                with self.subTest(flags=flags, case=case), self.assertRaisesRegex(
+                        package_cache.PackageCacheError,
+                        f"{flags} holds something only Make can work out .* V isn't known here; take it out of {flags}$"):
+                    package_cache._package_make_variable({flags: case}, "V")
+        for environment in ({"V": "$(W)"}, {"V": "env", "MAKEFLAGS": "--eval=V=a"}):
+            with self.subTest(environment=environment), self.assertRaises(package_cache.PackageCacheError):
+                package_cache._package_make_variable(environment, "V")
+        with self.assertRaisesRegex(package_cache.PackageCacheError, "^V holds .*; set V to the plain value$"):
+            package_cache._package_make_variable({"V": "$(W)"}, "V")
+        # `:::=` came with GNU make 4.4; an older one ignores it, and a setting too many is the safe side.
+        self.assertEqual(package_cache._package_make_variable({"MAKEFLAGS": "V:::=a"}, "V"), "a")
+
+    def test_a_trapped_build_is_seen_in_makes_flags(self) -> None:
+        for environment in ({"NAN_TRAP": "1"}, {"MAKEFLAGS": "NAN_TRAP=1"}, {"GNUMAKEFLAGS": "NAN_TRAP:=1"}):
+            self.assertTrue(package_cache.nan_trap_enabled(environment), environment)
+        self.assertFalse(package_cache.nan_trap_enabled({"NAN_TRAP": "1", "MAKEFLAGS": "NAN_TRAP=0"}))
+
     def test_enhancement_package_location_is_shared_by_guard_and_cache_key(self) -> None:
         package_path = self.root / "synthetic-enhancement.json"
         package_path.write_text(json.dumps({
@@ -1578,12 +1784,14 @@ class PackageCacheTests(unittest.TestCase):
             "capabilities": ["hud_overlay", "fps_counter"],
         }), encoding="utf-8")
         environments = (
-            ({"MAKEFLAGS": f"-j3 ENHANCEMENT_PACKAGE={package_path}"},
+            ({"MAKEFLAGS": f"-j3 ENHANCEMENT_PACKAGE={package_path.as_posix()}"},
              "MAKEFLAGS ENHANCEMENT_PACKAGE"),
             ({"CODEGEN_USER_ARGS": f"--enhancement-package {package_path}"},
              "CODEGEN_USER_ARGS --enhancement-package"),
             ({"CODEGEN_USER_ARGS": f"--enhancement-package={package_path}"},
              "CODEGEN_USER_ARGS --enhancement-package"),
+            ({"MAKEFLAGS": f"CODEGEN_USER_ARGS=--enhancement-package={package_path.as_posix()}"},
+             "MAKEFLAGS CODEGEN_USER_ARGS --enhancement-package"),
         )
         for environment, expected_source in environments:
             with self.subTest(environment=environment):
@@ -1595,6 +1803,24 @@ class PackageCacheTests(unittest.TestCase):
                 self.assertEqual(
                     options["enhancement_package_id"], "synthetic.enhancement"
                 )
+
+    def test_an_ambient_refusal_says_what_is_known_and_where_it_is_set(self) -> None:
+        def refusal(environment: dict[str, str]) -> str:
+            place = package_cache.ambient_enhancement_package(environment)
+            assert place is not None
+            return cast(str, package_cache.ambient_package_refusal(place))
+
+        self.assertEqual(refusal({"ENHANCEMENT_PACKAGE": "x"}),
+                         "the environment names an enhancement package (ENHANCEMENT_PACKAGE); unset it")
+        self.assertEqual(refusal({"CODEGEN_USER_ARGS": "--enhancement-package=x"}),
+                         "the environment names an enhancement package (CODEGEN_USER_ARGS --enhancement-package); unset it")
+        self.assertEqual(refusal({"GNUMAKEFLAGS": "\n-EENHANCEMENT_PACKAGE=x"}),
+                         "the environment names an enhancement package (GNUMAKEFLAGS ENHANCEMENT_PACKAGE); "
+                         "take it out of GNUMAKEFLAGS")
+        # An unrelated reference: nobody but Make knows whether it names a package.
+        self.assertEqual(refusal({"MAKEFLAGS": "W=$(X)"}),
+                         "the environment may name an enhancement package (MAKEFLAGS, which only Make can work out); "
+                         "take it out of MAKEFLAGS")
 
     def test_completion_manifest_checks_aot_key_components_once(self) -> None:
         package_dir, key, _ = self._new_package_dir("single-aot-key-check")
@@ -1743,6 +1969,53 @@ class PackageCacheTests(unittest.TestCase):
             programs["as"].unlink()
             self.assertIsNone(package_cache.object_compiler_identity(environment["CC"], environment=environment))
         self.assertIn("|as:unavailable|", self._identity(environment, programs, root=self.root))
+
+    def test_clang_is_named_by_the_program_its_driver_runs(self) -> None:
+        # #5959: Clang has no cc1, so no object it compiled was ever reused. An NDK's driver is
+        # a script with the same text in every NDK: the Clang it starts tells two of them apart.
+        environment, programs = self._fake_toolchain(self.root)
+        driver = self.root / environment["CC"]
+        clang, linker = programs["cc1"], programs["ld"]
+        report = "Vendor (1, +pgo) clang version 18.0.3 (https://example.invalid/llvm 5e96)\nTarget: x\n"
+
+        def run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if argv[1] == "--version":
+                return subprocess.CompletedProcess(argv, 0, stdout=report, stderr="")
+            if argv[1] == "-v":
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr=report)
+            if argv[1] == "-###":
+                quoted = [json.dumps(str(path)) for path in ([clang] if "-c" in argv else [clang, linker])]
+                lines = [f' {name} "-o" "x"' for name in quoted]
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout="", stderr="\n".join([report, " (in-process)", *lines]))
+            if argv[1].startswith("-print-prog-name="):  # a bare name: Clang found none
+                return subprocess.CompletedProcess(argv, 0, stdout=argv[1].partition("=")[2], stderr="")
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="no input files")
+
+        def which(name: str, path: str | None = None) -> str | None:
+            named = driver if name == environment["CC"] else Path(name)
+            return str(named) if named.is_absolute() and named.is_file() else None
+
+        def identities() -> tuple[str | None, str]:
+            return (package_cache.object_compiler_identity(environment["CC"], environment=environment),
+                    package_cache.compiler_identity(environment=environment))
+
+        with mock.patch.object(package_cache.shutil, "which", side_effect=which), \
+                mock.patch.object(package_cache.subprocess, "run", side_effect=run):
+            compiled, package = identities()
+            self.assertIsNotNone(compiled)
+            self.assertIn("|version=18.0.3|", package)
+            self.assertNotIn("unavailable", package)
+            self.assertNotIn("/", package)
+            self.assertEqual(identities(), (compiled, package))
+            linker.write_bytes(b"another linker")
+            self.assertEqual(identities()[0], compiled, "an object needs no linker")
+            self.assertNotEqual(identities()[1], package)
+            clang.write_bytes(b"another Clang")
+            self.assertNotEqual(identities()[0], compiled)
+            clang.unlink()
+            self.assertIsNone(identities()[0], "a Clang that can't be named reuses nothing")
+            self.assertIn("|cc1:unavailable|", identities()[1])
 
     def test_compiler_identity_changes_the_native_key_alone(self) -> None:
         old = self.key(compiler="gcc:" + "1" * 64)
@@ -1899,6 +2172,33 @@ class PackageCacheTests(unittest.TestCase):
         # native-only reuse of a package's generated C allows.
         native_change = self._stage_decision(stage, self.key(compiler="gcc:other"))
         self.assertTrue(native_change.accepted, native_change)
+
+    def test_a_change_to_any_generator_file_refuses_the_old_generated_code(self) -> None:
+        """An update that changes one file the generator uses translates the game again (#5696)."""
+        root = self.root / "source"
+        for name in package_cache.ANALYZER_SOURCES:
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, root / name)
+        unrelated = root / "src/rt/hle.c"
+        unrelated.write_bytes(b"before")
+
+        def current():
+            return self.key(analyzer_sha256=package_cache.analyzer_sources_sha256(root),
+                            runtime_source_digest=package_cache.source_tree_digest(root))
+
+        stage, _key = self._aot_stage("before-the-update", current())
+        self.assertTrue(self._stage_decision(stage, current()).accepted)
+        unrelated.write_bytes(b"after")
+        self.assertTrue(self._stage_decision(stage, current()).accepted)
+        for name in package_cache.ANALYZER_SOURCES:
+            with self.subTest(name=name):
+                original = (root / name).read_bytes()
+                (root / name).write_bytes(original + b"# fixed\n")
+                decision = self._stage_decision(stage, current())
+                (root / name).write_bytes(original)
+                self.assertFalse(decision.accepted)
+                self.assertEqual(decision.code, package_cache.AOT_STAGE_GENERATOR_CHANGED)
+                self.assertEqual(decision.reasons, ("aot:analyzer_sha256",))
 
     def test_every_aot_stage_refusal_is_named(self) -> None:
         stage, key = self._aot_stage("refusals")
@@ -2113,25 +2413,53 @@ class PackageCacheTests(unittest.TestCase):
                 self.assertEqual([p.name for p in target_dir.parent.iterdir()], ["ABCD12345"])
                 self.assertTrue((entry_package / "package.json").is_file())
 
+    def test_failed_first_record_leaves_no_installed_package(self) -> None:
+        root = self.root.resolve()
+        cache, entry, target = self._promotion_fixture(root)
+        target.rename(root / "uninstalled")
+        record = mock.Mock(side_effect=OSError(28, "No space left on device"))
+        with self.assertRaises(OSError):
+            self._promote_with_record(root, cache, entry, target, record)
+        record.assert_called_once()
+        self.assertFalse(target.exists())
+        self.assertTrue((entry / "package.json").is_file())
+
+    def test_interrupted_rollback_recovers_only_the_committed_package(self) -> None:
+        root = self.root.resolve()
+        cache, entry, target = self._promotion_fixture(root)
+        move = nk_cli._replace_package_folder
+
+        def interrupt(source: Path, destination: Path) -> None:
+            if source.name.startswith("previous-"):
+                raise KeyboardInterrupt
+            move(source, destination)
+
+        record = mock.Mock(side_effect=OSError(28, "No space left on device"))
+        with mock.patch.object(nk_cli, "_replace_package_folder", side_effect=interrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self._promote_with_record(root, cache, entry, target, record)
+        self.assertFalse(target.exists())
+        self.assertEqual(len(list(cache.glob("previous-*"))), 1)
+        self.assertIsNotNone(nk_cli._restore_interrupted_swap(target, cache))
+        self.assertEqual((target / "package.json").read_text(), '{"previous": true}')
+
     def test_a_record_failure_with_no_way_back_keeps_the_backup(self) -> None:
         """#4660: if putting the previous package back fails as well, the first error
         is the one reported and the backup stays for _restore_interrupted_swap."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             cache_dir, entry_package, target_dir = self._promotion_fixture(root)
-            real_swap = nk_cli._swap_in_package_folder
-            swaps: list[Path] = []
+            move = nk_cli._replace_package_folder
 
-            def swap(staging: Path, target: Path, cache: Path):
-                swaps.append(staging)
-                if len(swaps) > 1:
+            def refuse_restore(source: Path, destination: Path) -> None:
+                if source.name.startswith("previous-"):
                     raise PermissionError(13, "Access is denied")
-                return real_swap(staging, target, cache)
+                move(source, destination)
 
             def record() -> None:
                 raise OSError(28, "No space left on device")
 
-            with mock.patch.object(nk_cli, "_swap_in_package_folder", side_effect=swap):
+            with mock.patch.object(nk_cli, "_replace_package_folder", side_effect=refuse_restore):
                 with self.assertRaises(OSError) as raised:
                     self._promote_with_record(root, cache_dir, entry_package, target_dir, record)
             self.assertEqual(raised.exception.errno, 28)
@@ -2140,8 +2468,7 @@ class PackageCacheTests(unittest.TestCase):
             self.assertEqual(
                 (backups[0] / "package.json").read_text(encoding="utf-8"), '{"previous": true}'
             )
-            # With the new package gone from its place, the next build puts the backup back.
-            shutil.rmtree(target_dir)
+            self.assertFalse(target_dir.exists())
             self.assertIsNotNone(nk_cli._restore_interrupted_swap(target_dir, cache_dir))
             self.assertEqual(
                 (target_dir / "package.json").read_text(encoding="utf-8"), '{"previous": true}'
@@ -2172,6 +2499,161 @@ class PackageCacheTests(unittest.TestCase):
             )
             self.assertEqual(list(cache_dir.glob("previous-ABCD12345-*")), [])
             self.assertEqual([p.name for p in target_dir.parent.iterdir()], ["ABCD12345"])
+
+    def test_a_build_whose_record_write_fails_or_stops_leaves_the_old_game_valid(self) -> None:
+        """#5958: a full disk or Ctrl+C at the record of a new build puts the old package back."""
+        package_cache.write_local_title_input_identity(self.root, self.identity)
+        record = package_cache.local_title_input_identity_path(self.root.resolve(), "TEST00001")
+        old_record = record.read_bytes()
+        target = self.root / "packages" / "TEST00001"
+        target.parent.mkdir()
+        old, key = self._completed_package("old")
+        old.rename(target)
+        old_manifest = (target / "completion-manifest.json").read_bytes()
+        build = self.root / "build"
+        shutil.copytree(target, build)
+        (build / "assets" / "nested.bin").write_bytes(b"new")
+        package_cache.write_completion_manifest(build, key)
+        cache = self.root / "cache" / "packages" / "TEST00001"
+        cache.mkdir(parents=True)
+        state = types.SimpleNamespace(
+            args=types.SimpleNamespace(target="host"), build_dir=build, cache_dir=cache,
+            cache_key=key, disc_id="TEST00001", entry_root=None, native_only=False,
+            package_started=0.0, reporter=mock.Mock(is_json_stdout=True), stage_observer=None,
+            target_dir=target, title_input_identity=self.identity, user_root=self.root)
+        for failure in (OSError(28, "No space left on device"), KeyboardInterrupt()):
+            with self.subTest(failure=type(failure).__name__):
+                with mock.patch.object(package_cache, "_atomic_write", side_effect=failure), \
+                        self.assertRaises(type(failure)):
+                    nk_cli._package_promote(state)
+                self.assertEqual((target / "completion-manifest.json").read_bytes(), old_manifest)
+                self.assertEqual(package_cache.validate_package_cache(target, expected_key=key)[0], True)
+                self.assertEqual(record.read_bytes(), old_record)
+                self.assertEqual(list(cache.iterdir()), [])
+                self.assertEqual([path.name for path in target.parent.iterdir()], ["TEST00001"])
+        self.assertEqual(nk_cli._package_promote(state), 0)
+        self.assertEqual((target / "assets" / "nested.bin").read_bytes(), b"new")
+
+    def test_four_processes_that_build_the_tools_at_once_each_get_a_whole_one(self) -> None:
+        """#5958: no process starts a tool that another one is still writing."""
+        sources = {
+            *decrypt_tool.CLI_SOURCES, *disc_expand_tool.CORE_SOURCES,
+            disc_expand_tool._platform_source(), *disc_expand_tool.CORE_HEADERS,
+            *disc_expand_tool.LIBCHDR_SOURCES,
+        }
+        roots = [self.root / f"round-{index}" for index in range(20)]
+        for root in roots:
+            for relative in sources:
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(relative.encode("utf-8"))
+        self.assertEqual(in_four_processes(_build_both_tools, roots), [])
+        for root in roots:
+            # Each tool's folder is named by what the tool is made from (find_or_build_helper_tool).
+            folders = {path.name.rpartition("-")[0]: path for path in (root / "build").iterdir()}
+            self.assertEqual(sorted(folders), ["nk_decrypt", "nk_disc_expand"])
+            self.assertEqual(len(list((root / "build").iterdir())), 2)
+            suffix = ".exe" if os.name == "nt" else ""
+            for tool, folder in folders.items():
+                # No object file stays beside the tool.
+                self.assertEqual({path.name for path in folder.iterdir()}, {tool + suffix, ".complete"})
+
+    def test_a_folder_in_use_is_kept_when_whole_and_passed_over_when_not(self) -> None:
+        """#5958: Windows refuses to replace a folder or a file that somebody has open."""
+        place = self.root / "cache" / "shared"
+
+        def make(folder: Path) -> None:
+            (folder / "file").write_bytes(b"whole")
+
+        def second(folder: Path) -> None:
+            make(folder)
+            package_cache.make_folder_once(place, make)  # Another process is done first.
+
+        self.assertEqual(package_cache.make_folder_once(place, second), place)
+        self.assertEqual([path.name for path in place.parent.iterdir()], ["shared"])
+        # Whoever may read the folder around it may read this one.
+        self.assertEqual(stat.S_IMODE(place.stat().st_mode), stat.S_IMODE(place.parent.stat().st_mode))
+
+        (place / "file").write_bytes(b"half")
+        with mock.patch.object(package_cache, "_OPEN_FILE_RETRY_DELAYS_S", ()), \
+                mock.patch.object(package_cache.os, "replace",
+                                  side_effect=PermissionError(13, "Access is denied")):
+            own = package_cache.make_folder_once(place, make)
+        self.assertNotEqual(own, place)
+        self.assertEqual((own / "file").read_bytes(), b"whole")
+        self.assertEqual(sorted(path.name for path in place.iterdir()), [".complete", "file"])
+        # Once nobody has it open it is made whole, and a new key gives it new files.
+        self.assertEqual(package_cache.make_folder_once(place, make), place)
+        self.assertEqual((place / "file").read_bytes(), b"whole")
+        with mock.patch.object(package_cache, "_copy_files_over",
+                               wraps=package_cache._copy_files_over) as copy:
+            self.assertEqual(package_cache.make_folder_once(place, make, "newer"), place)
+        copy.assert_called_once()
+
+    def _repair_a_folder_in_use(self, *, another_build_is_faster: bool) -> list[float]:
+        """Repair a folder whose damaged file is open at first; return how long it waited."""
+        place = self.root / "cache" / "shared"
+
+        def make(folder: Path) -> None:
+            for name in ("first", "second"):
+                (folder / name).write_bytes(b"whole")
+
+        real_replace = os.replace
+        replaced: list[str] = []
+        waited: list[float] = []
+
+        def replace(source: Path, target: Path) -> None:
+            if Path(target) == place or (Path(target).name == "second" and len(waited) < 2):
+                raise PermissionError(13, "Access is denied")
+            real_replace(source, target)
+            replaced.append(Path(target).name)
+
+        def wait(seconds: float) -> None:
+            waited.append(seconds)
+            if another_build_is_faster:
+                (place / "second").write_bytes(b"whole")
+
+        package_cache.make_folder_once(place, make)
+        (place / "second").write_bytes(b"half")
+        with mock.patch.object(package_cache, "_OPEN_FILE_RETRY_DELAYS_S", (0.1, 0.2, 0.3)), \
+                mock.patch.object(package_cache.time, "sleep", side_effect=wait), \
+                mock.patch.object(package_cache.os, "replace", side_effect=replace):
+            self.assertEqual(package_cache.make_folder_once(place, make), place)
+        self.assertEqual((place / "second").read_bytes(), b"whole")
+        self.assertEqual([path.name for path in place.parent.iterdir()], ["shared"])
+        # A file that is right already is left alone: somebody may be reading it.
+        self.assertNotIn("first", replaced)
+        return waited
+
+    def test_a_file_that_is_open_for_a_moment_costs_no_second_folder(self) -> None:
+        """#5958: a refused replace is tried again, unless another build was faster."""
+        self.assertEqual(self._repair_a_folder_in_use(another_build_is_faster=False), [0.1, 0.2])
+        self.assertEqual(self._repair_a_folder_in_use(another_build_is_faster=True), [0.1])
+
+    def test_a_stopped_copy_leaves_nothing_and_a_killed_one_goes_a_day_later(self) -> None:
+        """#5958: a work folder goes only when its process has ended and it is a day old."""
+        place = self.root / "cache" / "shared"
+
+        def stopped(folder: Path) -> None:
+            (folder / "file").write_bytes(b"half")
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            package_cache.make_folder_once(place, stopped)
+        self.assertEqual(list(place.parent.iterdir()), [])
+
+        ended = subprocess.Popen([sys.executable, "-c", ""])
+        ended.wait()
+        folders = {}
+        for name, pid, hours in (("killed", ended.pid, 25), ("just killed", ended.pid, 0),
+                                 ("running", os.getpid(), 25)):
+            folders[name] = place.parent / f".other.{pid}-{name.replace(' ', '_')}.new"
+            folders[name].mkdir()
+            made = folders[name].stat().st_mtime - hours * 60 * 60
+            os.utime(folders[name], (made, made))
+        package_cache.make_folder_once(place, lambda folder: None)
+        self.assertEqual({name for name, folder in folders.items() if folder.exists()},
+                         {"just killed", "running"})
 
     def test_reusing_a_cache_entry_writes_the_record_before_the_previous_package_goes(self) -> None:
         """#4660 on the build's own route: _package_cache_check promotes a cache entry
@@ -2215,10 +2697,81 @@ class PackageCacheTests(unittest.TestCase):
                 (target_dir / "package.json").read_text(encoding="utf-8"), '{"previous": true}'
             )
 
+    def test_a_new_build_that_cannot_write_its_record_puts_the_previous_package_back(self) -> None:
+        """A build that fails at its last step, the title's identity record, leaves the package
+        the player had in place: it is not left aside in the cache under a previous-* name
+        with the unrecorded new one in its place, and the build does not say the package is
+        ready."""
+        root = self.root.resolve() / "last-step"
+        cache_dir = root / "cache" / "packages" / "TEST00001"
+        build_dir, target_dir = root / "build", root / "packages" / "TEST00001"
+        for folder, text in ((build_dir, '{"new": true}'), (target_dir, '{"previous": true}')):
+            folder.mkdir(parents=True)
+            (folder / "package.json").write_text(text, encoding="utf-8")
+        cache_dir.mkdir(parents=True)
+        # What stops the record in a real data folder: its folder's name is taken by a file.
+        (root / package_cache.LOCAL_IDENTITIES_DIR).write_text("not a folder", encoding="ascii")
+        reporter = mock.Mock(is_json_stdout=True)
+        state = types.SimpleNamespace(
+            args=types.SimpleNamespace(target="host"), build_dir=build_dir, cache_dir=cache_dir,
+            cache_key={}, disc_id="TEST00001", entry_root=None, native_only=False,
+            package_started=0.0, reporter=reporter, stage_observer=None, target_dir=target_dir,
+            title_input_identity=self.identity, user_root=root, reuse_cache_stage=False,
+            cache_stage_planner_accepted=False)
+        with mock.patch.object(package_cache, "validate_package_cache", return_value=(True, "")), \
+                self.assertRaises(OSError):
+            nk_cli._package_promote(state)
+        self.assertEqual((target_dir / "package.json").read_text(encoding="utf-8"),
+                         '{"previous": true}')
+        self.assertEqual([path.name for path in cache_dir.iterdir()], [], "nothing left aside")
+        self.assertEqual([path.name for path in target_dir.parent.iterdir()], ["TEST00001"])
+        self.assertNotIn(mock.call("package", "PASS", mock.ANY), reporter.report.call_args_list)
+
+    def test_a_reused_package_is_called_ready_only_once_its_record_is_written(self) -> None:
+        """The package is already built and only its identity record is written again: when
+        that write fails, the build has not said "package PASS" before it fails."""
+        root = self.root.resolve() / "reused"
+        cache_dir = root / "cache" / "packages" / "TEST00001"
+        target_dir = root / "packages" / "TEST00001"
+        for folder in (cache_dir, target_dir):
+            folder.mkdir(parents=True)
+        (target_dir / "package.json").write_text('{"current": true}', encoding="utf-8")
+        (root / package_cache.LOCAL_IDENTITIES_DIR).write_text("not a folder", encoding="ascii")
+        key = {"aot": {"digest": "a" * 64}, "native": {"digest": "b" * 64}}
+        reporter = mock.Mock(is_json_stdout=True)
+        state = types.SimpleNamespace(
+            actual_hash="a" * 64,
+            args=mock.Mock(target="host", enhancement_package=None, experimental_60hz=False,
+                           code_hook_package=None, ace_cull=False, instruction_trace=False,
+                           aot_stage_dir=None),
+            cache_dir=cache_dir, cached_header=None, disc_id="TEST00001",
+            entry={"title_id": "synthetic-allegrex-v1"}, manifest={},
+            manifest_cache_path=root / "manifest.json", module_dir=None,
+            reporter=reporter, stage_observer=None, title_input_identity=self.identity,
+            user_root=root,
+        )
+        with mock.patch.object(nk_cli, "_select_enhancement_package",
+                               return_value=(None, target_dir)), \
+                mock.patch.object(nk_cli, "_current_package_cache_key", return_value=key), \
+                mock.patch.object(package_cache, "package_cache_key", return_value=key), \
+                mock.patch.object(package_cache, "compare_cache_keys",
+                                  return_value=types.SimpleNamespace(action="reuse", reasons=[])), \
+                mock.patch.object(package_cache, "validate_package_cache",
+                                  return_value=(True, "")), \
+                mock.patch.object(package_cache, "package_manifest_schema_version",
+                                  return_value=3), \
+                self.assertRaises(OSError):
+            nk_cli._package_cache_check(state)
+        self.assertNotIn(mock.call("package", "PASS", mock.ANY), reporter.report.call_args_list)
+        self.assertEqual([call for call in reporter.log.call_args_list
+                          if "PACKAGE_REUSED" in str(call)], [])
+        self.assertEqual((target_dir / "package.json").read_text(encoding="utf-8"),
+                         '{"current": true}')
+
     def test_a_failed_export_message_never_undoes_a_recorded_package(self) -> None:
-        """#4660: telling the player where an Android export is comes after both identity
-        records are written, so a failing log write leaves the new package, whose records
-        are on disk, in place rather than pairing it with the previous package."""
+        """#4660: telling the player where an Android export is comes after its identity
+        record is written, so a failing log write leaves the new package, whose record
+        is on disk, in place rather than pairing it with the previous package."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             cache_dir = root / "cache" / "packages" / "ABCD12345"
@@ -2265,7 +2818,7 @@ class PackageCacheTests(unittest.TestCase):
                 with self.assertRaises(OSError):
                     nk_cli._package_cache_check(state)
             self.assertTrue(reporter.log.call_args.args[0].startswith("ANDROID_EXPORT:"))
-            self.assertEqual(written, [root, nk_cli.android_export_root(root, "ABCD12345")])
+            self.assertEqual(written, [nk_cli.android_export_root(root, "ABCD12345")])
             self.assertEqual(
                 (target_dir / "package.json").read_text(encoding="utf-8"), '{"new": true}'
             )
@@ -2385,6 +2938,75 @@ class PackageCacheTests(unittest.TestCase):
             self.assertEqual(waits, [0.1])
             # The package that was in place before stays in place.
             self.assertEqual((target / "package.json").read_text(encoding="utf-8"), '{"new": true}')
+
+    def test_planner_promotion_waits_for_a_program_that_reads_the_new_files(self) -> None:
+        """#5694: a scanner holds a file of the finished package open for a moment, which
+        on Windows refuses the rename of its folder; the package still arrives."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            (workspace / "game.exe").write_bytes(b"new")
+            destination = root / "package"
+            destination.mkdir()
+            (destination / "game.exe").write_bytes(b"previous")
+            real_copytree = shutil.copytree
+            scans: list[threading.Timer] = []
+
+            def scanned_copytree(source, target, **options):
+                copied = real_copytree(source, target, **options)
+                for folder in (Path(target), destination):
+                    handle = open(folder / "game.exe", "rb")
+                    scans.append(threading.Timer(0.3, handle.close))
+                    scans[-1].start()
+                return copied
+
+            try:
+                with mock.patch.object(title_codegen_plan.shutil, "copytree",
+                                       side_effect=scanned_copytree):
+                    title_codegen_plan._promote_package(workspace, destination)
+            finally:
+                for scan in scans:
+                    scan.join()
+            self.assertEqual(len(scans), 2)
+            self.assertEqual((destination / "game.exe").read_bytes(), b"new")
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["package", "workspace"])
+
+    def test_planner_promotion_that_stays_locked_keeps_the_previous_package(self) -> None:
+        """#5694: after the last try the build names the reason, and the package that was
+        there stays."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            (workspace / "game.exe").write_bytes(b"new")
+            destination = root / "package"
+            destination.mkdir()
+            (destination / "game.exe").write_bytes(b"previous")
+            real_replace = os.replace
+            tries: list[str] = []
+
+            def locked_replace(source, target):
+                if ".staging-" in Path(source).name:
+                    tries.append(Path(source).name)
+                    raise PermissionError(13, "Access is denied")
+                real_replace(source, target)
+
+            with mock.patch.object(package_cache, "FOLDER_RENAME_RETRY_DELAYS_S", (0.0, 0.0)), \
+                    mock.patch.object(package_cache.os, "replace", side_effect=locked_replace):
+                with self.assertRaises(title_codegen_plan.PackageRouteError) as raised:
+                    title_codegen_plan._promote_package(workspace, destination)
+            self.assertEqual(len(tries), 3)
+            self.assertEqual(raised.exception.code, "PACKAGE_FOLDER_LOCKED")
+            self.assertIn("Windows kept the new package folder in use", str(raised.exception))
+            self.assertEqual((destination / "game.exe").read_bytes(), b"previous")
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["package", "workspace"])
+            # The player shows the planner's sentence, not only an exit code.
+            stderr = f"note\n{raised.exception.code}: {raised.exception}\n"
+            self.assertEqual(
+                nk_cli._package_build_failure_message(stderr, 2, root / "build.log"),
+                f"PACKAGE_FOLDER_LOCKED: {raised.exception}",
+            )
 
     def test_next_build_restores_a_package_an_interrupted_swap_left_aside(self) -> None:
         """A build stopped between the swap's two renames leaves the old package in the
@@ -2545,6 +3167,51 @@ class PackageCacheTests(unittest.TestCase):
                                                 "Build lock folder escaped the per-user data directory"):
                         nk_cli._require_child(root, child, "Build lock folder")
 
+    def test_an_answer_with_the_extended_prefix_is_compared_in_one_form(self) -> None:
+        r"""#6012: while another build makes the folder, Windows answers with a \\?\ prefix.
+
+        The paths are Windows ones on every host; each resolves to the answer it is given."""
+        class Answers(PureWindowsPath):
+            answer = ""
+
+            def resolve(self, strict: bool = False) -> PureWindowsPath:
+                return PureWindowsPath(self.answer)
+
+        def check(root_answer: str, child_answer: str) -> str:
+            root, child = Answers("root"), Answers("child")
+            root.answer, child.answer = root_answer, child_answer
+            return str(nk_cli._require_child(cast(Path, root), cast(Path, child), "SDL3 cache"))
+
+        drive, share = "C:\\Data\\nk", "\\\\server\\share\\nk"
+        long_drive, long_share = "\\\\?\\C:\\Data\\nk", "\\\\?\\UNC\\server\\share\\nk"
+        for root, child in ((drive, drive), (drive, long_drive), (long_drive, drive),
+                            (long_drive, long_drive), (share, share), (share, long_share),
+                            (share, long_share.replace("UNC", "unc")),
+                            (long_share, share), (long_share, long_share)):
+            with self.subTest(root=root, child=child):
+                # The answer keeps the root's form, so no prefix reaches a build tool.
+                self.assertEqual(check(root, child + "\\cache\\sdl3"), root + "\\cache\\sdl3")
+                self.assertEqual(check(root, child), root)
+        # Outside stays outside in every form.
+        for root in (drive, long_drive, share, long_share):
+            for child in ("C:\\Data", "C:\\Data\\nk-other\\sdl3", "D:\\Data\\nk\\sdl3",
+                          "\\\\?\\C:\\Data", "\\\\?\\C:\\Data\\nk-other\\sdl3", "\\\\?\\D:\\Data\\nk\\sdl3",
+                          "\\\\server\\other\\nk\\sdl3", "\\\\?\\UNC\\server\\other\\nk\\sdl3",
+                          "\\\\?\\UNC\\C:\\Data\\nk\\sdl3", "\\\\?\\server\\share\\nk\\sdl3",
+                          "\\\\.\\C:\\Data\\nk\\sdl3",
+                          "\\\\?\\Volume{01234567-0000-0000-0000-000000000000}\\nk\\sdl3"):
+                with self.subTest(root=root, child=child), \
+                        self.assertRaisesRegex(nk_cli.PackageBuildError,
+                                               "SDL3 cache escaped the per-user data directory"):
+                    check(root, child)
+        # After the prefix these are names of their own; without it they lead elsewhere.
+        for name in ("..\\elsewhere", "cache\\..\\..\\elsewhere", "cache.", "cache "):
+            for root in (drive, share):
+                prefixed = long_drive if root == drive else long_share
+                with self.subTest(root=root, name=name), \
+                        self.assertRaisesRegex(nk_cli.PackageBuildError, "escaped"):
+                    check(root, prefixed + "\\" + name)
+
     def test_a_link_inside_the_root_that_points_outside_it_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "root"
@@ -2552,10 +3219,7 @@ class PackageCacheTests(unittest.TestCase):
             root.mkdir()
             outside.mkdir()
             link = root / "locks"
-            try:
-                os.symlink(outside, link, target_is_directory=True)
-            except (OSError, NotImplementedError):
-                self.skipTest("symbolic links are unavailable on this host")
+            _link_folder(link, outside)
             for child in (link, link / "build.lock"):
                 with self.subTest(child=child.name):
                     with self.assertRaisesRegex(nk_cli.PackageBuildError,
@@ -2618,6 +3282,45 @@ class PackageCacheTests(unittest.TestCase):
         other = {"aot": {"digest": "a" * 64}, "native": {"digest": "c" * 64}}
         self.assertNotEqual(package_cache.cache_entry_key(other), entry.name)
 
+    def test_the_launcher_checks_the_longest_name_of_a_build(self) -> None:
+        """#6040, #6050: package_builder_path_problem (src/player/package_builder.c) refuses a data folder
+        before any tool starts. It spells the longest name itself: the settings stamp in the package's folder, or
+        in the one that _promote_package fills beside it when Make could not build in the package's folder."""
+        source = (ROOT / "src/player/package_builder.c").read_text(encoding="utf-8")
+        check = source.split("const char *package_builder_path_problem(", 1)[1].split("\n}\n", 1)[0]
+        with mock.patch.object(tempfile, "mkdtemp", side_effect=InterruptedError) as made, \
+                self.assertRaises(InterruptedError):
+            title_codegen_plan._promote_package(self.root / "work", self.root / "package")
+        self.assertIn("TITLE_CONFIG_STAMP := $(TITLE_CONFIG_DIR)/.title-config-$(TITLE_CONFIG_IDENTITY)\n",
+                      read_makefile(ROOT))
+        key = {"aot": {"digest": "a" * 64}, "native": {"digest": "b" * 64}}
+        root = self.root.resolve()
+        entry = package_cache.cache_entry_root(package_cache.cache_root(root, "TEST00001"), key)
+        folders = re.search(r'package_folder_suits_make\(build\) \? "([^"]*)" : "([^"]*)";', check)
+        spelled = re.search(r'int longest = snprintf\(stamp, sizeof\(stamp\),\s*"([^"]*)"', check)
+        assert folders is not None and spelled is not None
+        self.assertEqual(folders.groups(), ("package", made.call_args.kwargs["prefix"] + "0" * 8))
+        for folder in folders.groups():
+            longest = entry.parent / ("0" * len(entry.name)) / folder / (
+                ".title-config-" + "0" * hashlib.sha256().digest_size * 2)
+            self.assertEqual(spelled[1] % (root.as_posix(), "TEST00001", folder, 0), longest.as_posix())
+
+        # The launcher and the planner agree on the paths that Make can build in.
+        suits = source.split("static bool package_folder_suits_make(", 1)[1].split("\n}\n", 1)[0]
+        special = re.search(r'strchr\("((?:[^"\\]|\\.)*)", \*c\)', suits)
+        room = re.search(r"strlen\(path\) \+ (\d+)u >= (\d+)u", suits)
+        assert special is not None and room is not None
+        with mock.patch.object(os, "name", "nt"), mock.patch.object(sys, "platform", "win32"):
+            unsafe = {chr(code) for code in range(0x21, 0x7f)
+                      if title_codegen_plan._make_unsafe("C:/d" + chr(code))}
+            others = [title_codegen_plan._make_unsafe("C:/d" + char) for char in (" ", "\t", "\u00e9")]
+            last = int(room[2]) - int(room[1]) - 1
+            long = [title_codegen_plan._too_long_for_make("d" * length) for length in (last, last + 1)]
+        self.assertEqual(set(special[1].replace('\\"', '"')), unsafe)
+        self.assertEqual(set(title_codegen_plan._MAKE_UNSAFE_PATH_CHARS), unsafe)
+        self.assertEqual(others, [True] * 3)
+        self.assertEqual(long, [False, True])
+
     def test_cache_cleanup_is_bounded_and_preserves_protected_entry(self) -> None:
         cache_root = package_cache.cache_root(self.root / "user-data", "TEST00001")
         entries_root = cache_root / "entries"
@@ -2668,6 +3371,260 @@ class PackageCacheTests(unittest.TestCase):
         self.assertTrue(entries[5].is_dir(), "the newest unreferenced entry is the one previous build kept")
         self.assertFalse(entries[1].exists())
         self.assertFalse(entries[3].exists())
+
+    @contextlib.contextmanager
+    def _real_link(self, path: Path) -> Iterator[None]:
+        """Path moved away, with a real link in its place: a junction on Windows."""
+        moved = self.root.resolve() / "moved"
+        path.rename(moved)
+        _link_folder(path, moved)
+        try:
+            yield
+        finally:
+            if sys.platform == "win32":
+                path.rmdir()
+            else:
+                path.unlink()
+            moved.rename(path)
+
+    @contextlib.contextmanager
+    def _junction_mark(self, path: Path) -> Iterator[None]:
+        """Path with the mark that Windows gives a junction, which is_symlink() does not know."""
+        lstat = Path.lstat
+
+        def marked(checked: Path) -> Any:
+            # MSYS2's Python writes a resolved path with other separators.
+            if os.path.normpath(checked) == os.path.normpath(path):
+                return types.SimpleNamespace(st_mode=stat.S_IFDIR, st_reparse_tag=JUNCTION_TAG)
+            return lstat(checked)
+
+        with mock.patch.object(Path, "lstat", marked):
+            yield
+
+    def test_cache_cleanup_leaves_linked_folders_alone(self) -> None:
+        """#5447: a junction is a link too. Nothing is pruned through one."""
+        for link in (self._junction_mark, self._real_link):
+            cache_root = package_cache.cache_root(self.root / link.__name__, "TEST00001")
+            for name, prune, keep_one in (
+                ("entries", package_cache.prune_cache, {"max_entries": 1}),
+                ("aot-stages", package_cache.prune_aot_stages, {"max_previous": 1}),
+            ):
+                parent = cache_root / name
+                folders = [parent / (digit * 16) for digit in "123"]
+                for index, folder in enumerate(folders):
+                    folder.mkdir(parents=True)
+                    os.utime(folder, (index + 1, index + 1))
+                with self.subTest(name, link=link.__name__):
+                    with link(cache_root):
+                        self.assertEqual(prune(cache_root, **keep_one), (0, 0))
+                    with link(parent):
+                        self.assertEqual(prune(cache_root, **keep_one), (0, 0))
+                    with link(folders[0]):
+                        self.assertEqual(prune(cache_root, **keep_one), (1, 1),
+                                         "a linked folder is not one of the cache's")
+                    self.assertEqual([folder.is_dir() for folder in folders], [True, False, True])
+
+            objects = package_cache.ObjectCache(self.root / link.__name__ / "objects")
+            source = self.root / "a.o"
+            source.write_bytes(b"object bytes")
+            key = "1" * 64
+            self.assertTrue(objects.store(key, source))
+            with self.subTest("object folder", link=link.__name__), link(objects.path_for(key).parent):
+                self.assertEqual(objects.entries(), [])
+                self.assertEqual((objects.size(), objects.prune(0), objects.clear()), (0, 0, 0))
+                # What cleanup cannot see is not read or written either, so it cannot grow.
+                self.assertFalse(objects.fetch(key, self.root / "b.o"))
+                self.assertFalse(objects.store("11" + "2" * 62, source))
+            self.assertEqual([path.resolve() for path in objects.entries()], [objects.path_for(key).resolve()])
+
+    def test_an_object_cache_moved_to_another_drive_keeps_its_limit(self) -> None:
+        """The user may link the cache's own folder: reads, writes and cleanup all go through."""
+        source = self.root / "a.o"
+        source.write_bytes(b"object bytes")
+        keys = [digit * 64 for digit in "1234"]
+        for link in (self._junction_mark, self._real_link):
+            objects = package_cache.ObjectCache(self.root.resolve() / link.__name__ / "objects")
+            objects.root.mkdir(parents=True)
+            with self.subTest(link=link.__name__), link(objects.root):
+                for index, key in enumerate(keys):
+                    self.assertTrue(objects.store(key, source))
+                    os.utime(objects.path_for(key), (index + 1, index + 1))
+                old = objects.path_for(keys[0]).with_suffix(".o")
+                old.write_bytes(b"an object without a digest")
+                size = objects.path_for(keys[0]).stat().st_size
+                self.assertEqual(objects.size(), 4 * size + old.stat().st_size)
+                self.assertEqual(objects.prune(2 * size), 3)
+                self.assertEqual(objects.size(), 2 * size)
+                self.assertFalse(objects.fetch(keys[0], self.root / "b.o"))
+                self.assertTrue(objects.fetch(keys[3], self.root / "b.o"))
+                self.assertEqual(objects.clear(), 2)
+                self.assertEqual([path for path in objects.root.rglob("*") if path.is_file()], [])
+
+    def test_package_walks_refuse_linked_folders(self) -> None:
+        """#5447: a Windows junction has a directory mode and a mount point reparse tag."""
+        for link in (self._junction_mark, self._real_link):
+            package, key = self._completed_package(link.__name__)
+            staging = self.root / (link.__name__ + "-copy")
+            for folder in (package, package / "assets"):
+                with link(folder):
+                    with self.subTest("validate", folder=folder):
+                        self.assertFalse(package_cache.validate_package_cache(package)[0])
+                        self.assertFalse(package_cache.validate_completion_manifest(package)[0])
+                    if folder != package:
+                        with self.subTest("resolve", folder=folder), self.assertRaises(package_cache.PackageCacheError):
+                            package_cache._resolve_within(package, "assets/nested.bin")
+                    with self.subTest("record", folder=folder), self.assertRaises(package_cache.PackageCacheError):
+                        package_cache.write_completion_manifest(package, key, title_input_identity=self.identity)
+                    with self.subTest("size", folder=folder), self.assertRaises(nk_cli.PackageBuildError):
+                        nk_cli._package_tree_file_bytes(package)
+                    with self.subTest("outputs", folder=folder), self.assertRaises(nk_cli.PackageBuildError):
+                        nk_cli._package_build_output_paths(package)
+                    with self.subTest("copy", folder=folder), self.assertRaises(nk_cli.PackageBuildError):
+                        nk_cli._copy_package_tree_with_space_diagnostics(package, staging / folder.name, self.root, 0)
+                    with self.subTest("no copy", folder=folder):
+                        self.assertFalse((staging / folder.name / "assets" / "nested.bin").exists())
+            stage, key = self._aot_stage(link.__name__ + "-stage")
+            with self.subTest("stage", link=link.__name__), link(stage):
+                self.assertEqual(self._stage_decision(stage, key).code, package_cache.AOT_STAGE_RECORD_MISSING)
+
+    def test_cleanup_rechecks_folders_after_listing_build_outputs(self) -> None:
+        for link in (self._junction_mark, self._real_link):
+            root = self.root / link.__name__
+            folder = root / "staged-inputs" / "nested"
+            for parent in (folder, folder.parent):
+                folder.mkdir(parents=True, exist_ok=True)
+                with self.subTest("empty", parent=parent), link(parent):
+                    nk_cli._remove_package_build_outputs(root, "test", frozenset())
+                    self.assertTrue(folder.is_dir())
+            with self.subTest("root", root=root), link(root), self.assertRaises(nk_cli.PackageBuildError):
+                nk_cli._remove_package_build_outputs(root, "test", frozenset())
+            folder.mkdir(parents=True, exist_ok=True)
+            output = folder / "file.o"
+            output.write_bytes(b"keep")
+            outputs = nk_cli._package_build_output_paths(root)
+            with self.subTest("listed", link=link.__name__), link(folder.parent):
+                with self.assertRaises(nk_cli.PackageBuildError):
+                    nk_cli._remove_package_build_outputs(root, "test", outputs)
+                self.assertEqual(output.read_bytes(), b"keep")
+
+    def test_linked_module_cache_is_never_emptied(self) -> None:
+        from test_iso_parity import build_plain_mips_elf
+
+        for link in (self._junction_mark, self._real_link):
+            cache = self.root / link.__name__
+            modules = cache / "modules"
+            modules.mkdir(parents=True)
+            keep = modules / "old.prx"
+            keep.write_bytes(b"keep")
+            manifest = {"modules": [{"role": "guest-prx", "required": True, "name": "new.prx"}]}
+            (cache / "new.prx").write_bytes(build_plain_mips_elf())
+            with self.subTest(link=link.__name__), link(modules):
+                with self.assertRaisesRegex(nk_cli.PackageBuildError, "link"):
+                    nk_cli._copy_optional_modules(self.root / "unused.iso", manifest, cache, cache)
+                self.assertEqual(keep.read_bytes(), b"keep")
+
+    def test_android_library_cache_refuses_a_linked_folder(self) -> None:
+        from test_android_build import _arm64_library, _fake_apk
+
+        apk = _fake_apk(self.root / "app.apk", {nk_cli.ANDROID_APK_SDL3_MEMBER: _arm64_library()})
+        folder = nk_cli._android_sdl3_from_apk(apk, self.root)
+        for link in (self._junction_mark, self._real_link):
+            with self.subTest(link=link.__name__), link(folder), self.assertRaises(nk_cli.PackageBuildError):
+                nk_cli._android_sdl3_from_apk(apk, self.root)
+
+    def test_source_digest_follows_a_linked_source_folder_and_no_link_below(self) -> None:
+        """Make compiles through a linked src, src/rt or mk, so a changed file there makes a new package."""
+        for link in (self._junction_mark, self._real_link):
+            root = self.root / link.__name__
+            self._digest_tree(root)
+            for relative, name, counts in (
+                ("mk", "extra.mk", True), ("src/rt", "extra.h", True), ("src", "rt/other.h", True),
+                ("third_party", "stb/extra.h", True), ("assets", "vfpu/extra.bin", True),
+                ("src/rt/sub", "extra.h", False), ("assets/vfpu", "more.bin", False),
+            ):
+                folder = root / relative
+                (folder / name).parent.mkdir(parents=True, exist_ok=True)
+                plain = package_cache.source_tree_digest(root)
+                with self.subTest(folder=folder), link(folder):
+                    linked = package_cache.source_tree_digest(root)
+                    if counts:
+                        self.assertEqual(linked, plain, "the same files behind a link")
+                    (folder / name).write_bytes(b"changed")
+                    self.assertEqual(package_cache.source_tree_digest(root) != linked, counts)
+
+    def test_a_file_where_a_folder_belongs_makes_the_package_invalid(self) -> None:
+        package, _ = self._completed_package("damaged")
+        (package / "assets").rename(self.root / "moved-assets")
+        (package / "assets").write_bytes(b"a file")
+        self.assertFalse(package_cache.is_link(package / "assets" / "nested.bin"))
+        self.assertFalse(package_cache.validate_package_cache(package)[0])
+
+    def test_title_identity_is_not_written_into_a_linked_folder(self) -> None:
+        for link in (self._junction_mark, self._real_link):
+            user_root = self.root.resolve() / link.__name__
+            path = package_cache.write_local_title_input_identity(user_root, self.identity)
+            for folder in (path.parent, path.parent.parent):
+                with self.subTest("read", folder=folder), link(folder):
+                    self.assertIsNone(package_cache.read_local_title_input_identity(user_root, path.parent.name))
+            path.unlink()
+            for folder in (path.parent, path.parent.parent):
+                with self.subTest(folder.name, link=link.__name__), link(folder):
+                    # Inside the data folder, so only the link check can refuse it.
+                    with self.assertRaisesRegex(package_cache.PackageCacheError, "is a link"):
+                        package_cache.write_local_title_input_identity(user_root, self.identity)
+                self.assertFalse(path.exists())
+
+    def test_installed_packages_behind_a_link_stop_the_cleanup(self) -> None:
+        user_root = self.root.resolve() / "user-data"
+        cache_root = package_cache.cache_root(user_root, "TEST00001")
+        key = self.key()
+        entry = package_cache.cache_entry_root(cache_root, key)
+        entry.mkdir(parents=True)
+        package = user_root / "packages" / "TEST00001"
+        package.mkdir(parents=True)
+        document = package / "package.json"
+        document.write_text(package_cache.canonical_json({
+            "format": "nakagawa-aot-package", "schema_version": 3, "cache": {"key": key},
+        }), encoding="utf-8")
+        stages = {package_cache.aot_stage_cache_key(key)}
+        references = nk_cli._installed_package_cache_references
+        self.assertEqual(references(cache_root), ({entry}, stages))
+        export = nk_cli.android_export_root(user_root, "TEST00001")
+        export.mkdir(parents=True)
+        for link in (self._junction_mark, self._real_link):
+            for path in (cache_root.parent.parent, cache_root.parent, cache_root, package.parent, package,
+                         export, export.parent, export.parent.parent):
+                with self.subTest(path.name, link=link.__name__), link(path):
+                    self.assertIsNone(references(cache_root))
+            with self.subTest("entry", link=link.__name__), link(entry):
+                self.assertEqual(references(cache_root), (set(), stages))
+        with self._junction_mark(document):
+            self.assertIsNone(references(cache_root))
+
+        # A folder that cannot be looked at may be a link: nothing is pruned, and the build goes on.
+        with mock.patch.object(Path, "lstat", side_effect=PermissionError(13, "Permission denied")), \
+                mock.patch.object(package_cache, "prune_cache") as prune, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            nk_cli._prune_package_cache(cache_root)
+        prune.assert_not_called()
+        self.assertIn("CACHE_PRUNE_SKIPPED", output.getvalue())
+
+    def test_cheat_variant_is_never_authentic(self) -> None:
+        folder, _, _ = self._runtime_v3_package("patched")
+        options = {"cheat_stock_sha256": "a" * 64}
+        key = self.key(codegen_options=options)
+        cache = package_cache.cache_metadata(key, options)
+        path = folder / "package.json"
+        package = json.loads(path.read_text(encoding="utf-8"))
+        package["cache"] = cache
+        path.write_text(package_cache.canonical_json(package), encoding="utf-8")
+        (folder / "build-report.json").write_text(_aot_gap_report(cache, 0), encoding="utf-8")
+        package_cache.write_completion_manifest(folder, key, title_input_identity=self.identity)
+        valid, reason = package_cache.validate_package_cache(folder)
+        self.assertTrue(valid, reason)
+        valid, reason = package_cache.validate_package_cache(folder, require_authentic=True)
+        self.assertFalse(valid)
+        self.assertIn("authentic", reason)
 
     def test_runtime_package_v3_validates_without_generated_objects(self) -> None:
         package_dir, key, cache = self._new_package_dir("runtime-v3")
@@ -2745,7 +3702,8 @@ class PackageCacheTests(unittest.TestCase):
         manifest["game_name"] = "synthetic"
         package_dir, key, _cache = self._runtime_v3_package("android-stamps")
         self._write_build_outputs(package_dir)
-        stamps = (f".flight-identity-{'0' * 40}-none", ".recomp-trace-0")
+        stamps = (f".flight-identity-{'0' * 40}-none", ".recomp-trace-0", ".app-identity-title",
+                  ".a-stamp-no-list-names")
         for name in stamps:
             self.assertTrue((package_dir / name).is_file(), name)
         nk_cli._package_validate(types.SimpleNamespace(
@@ -2787,6 +3745,8 @@ class PackageCacheTests(unittest.TestCase):
             ".codegen-profile-12345678": "stamp",
             f".flight-identity-{'0' * 40}-none": "stamp",
             ".recomp-trace-0": "stamp",
+            ".app-identity-title": "stamp",
+            ".a-stamp-no-list-names": "stamp",
         }.items():
             (package_dir / name).write_text(text, encoding="utf-8")
         staged_inputs = package_dir / "staged-inputs"
@@ -2799,7 +3759,7 @@ class PackageCacheTests(unittest.TestCase):
         (package_dir / "SDL3.dll").write_bytes(b"runtime dll")
         modules = package_dir / "modules"
         modules.mkdir()
-        for name in ("guest.prx", "STAGE.MAP", "overlay.d", "boot.o", "title.rc", "menu.c"):
+        for name in ("guest.prx", "STAGE.MAP", "overlay.d", "boot.o", "title.rc", "menu.c", ".dot.prx"):
             (modules / name).write_bytes(b"guest module " + name.encode())
         assets = package_dir / "assets"
         assets.mkdir()
@@ -2826,7 +3786,7 @@ class PackageCacheTests(unittest.TestCase):
 
         self.assertGreater(removed, 0)
         self.assertTrue(valid, reason)
-        for name in ("guest.prx", "STAGE.MAP", "overlay.d", "boot.o", "title.rc", "menu.c"):
+        for name in ("guest.prx", "STAGE.MAP", "overlay.d", "boot.o", "title.rc", "menu.c", ".dot.prx"):
             self.assertTrue((package_dir / "modules" / name).is_file(),
                             f"guest module {name} was removed as a build output")
         self.assertTrue((package_dir / "assets" / "font.rsp").is_file())
@@ -2838,7 +3798,8 @@ class PackageCacheTests(unittest.TestCase):
             "synthetic_recomp.d", "synthetic.map", "link-objects.rsp",
             "synthetic_recomp_opt.mk", "synthetic_recomp_funcs.h", "synthetic_imports.toml",
             "synthetic_recomp_coverage.json", "codegen_profile.json",
-            "runtime_profile.json", ".codegen-profile-12345678",
+            "runtime_profile.json", ".codegen-profile-12345678", ".app-identity-title",
+            ".a-stamp-no-list-names",
         ):
             self.assertFalse((package_dir / name).exists(), name)
         self.assertFalse((package_dir / "staged-inputs").exists())
@@ -2874,6 +3835,82 @@ class PackageCacheTests(unittest.TestCase):
             title_codegen_plan._read_static_coverage(rebuild / "synthetic_recomp_coverage.json"),
             {"functions": 3},
         )
+
+    def test_a_stage_another_program_holds_costs_no_finished_build(self) -> None:
+        """#5694: the copy of the generated code only makes a later rebuild faster."""
+        package_dir, key, _cache = self._runtime_v3_package("held-stage")
+        self._write_build_outputs(package_dir)
+        build_outputs = nk_cli._package_build_output_paths(package_dir)
+        stage_dir = package_cache.aot_stage_root(self.root / "cache", key)
+        real_replace = os.replace
+
+        def replace(source, target) -> None:
+            if Path(target) == stage_dir:
+                tries.append(target)
+                raise PermissionError(13, "Access is denied")
+            real_replace(source, target)
+
+        tries: list[object] = []
+        out = io.StringIO()
+        with (
+            mock.patch.object(package_cache, "FOLDER_RENAME_RETRY_DELAYS_S", (0.0, 0.0)),
+            mock.patch.object(package_cache.os, "replace", side_effect=replace),
+            contextlib.redirect_stdout(out),
+        ):
+            stage = nk_cli._cache_aot_stage(
+                package_dir, build_outputs, stage_dir, key, self.identity, "synthetic",
+                planner_accepted=False,
+            )
+        self.assertIsNone(stage)
+        self.assertEqual(len(tries), 3)
+        self.assertIn("AOT_STAGE_NOT_CACHED: another program kept", out.getvalue())
+        self.assertEqual(list(stage_dir.parent.iterdir()), [], "nothing half-made stays")
+        nk_cli._trim_runtime_package(package_dir, "synthetic", stage, build_outputs)
+        package_cache.write_completion_manifest(
+            package_dir, key, title_input_identity=self.identity)
+        valid, reason = package_cache.validate_package_cache(package_dir, expected_key=key)
+        self.assertTrue(valid, reason)
+        for name in ("synthetic.exe", "synthetic_image.bin", "synthetic_recomp_stubs.txt"):
+            self.assertTrue((package_dir / name).is_file(), name)
+
+    def test_a_stage_another_program_holds_stops_a_3ds_build_with_that_reason(self) -> None:
+        """#5694 and Build for 3DS: that route has its generated code nowhere but in the stage,
+        so it stops there, and it says that another program had the folder in use."""
+        package_dir, key, _cache = self._runtime_v3_package("held-3ds-stage")
+        stage_dir = package_cache.aot_stage_root(self.root / "cache", key)
+        real_replace = os.replace
+
+        def replace(source, target) -> None:
+            if Path(target) == stage_dir:
+                tries.append(target)
+                raise PermissionError(13, "Access is denied")
+            real_replace(source, target)
+
+        def generate(_state, generated: Path, _environment) -> int:
+            shutil.copytree(package_dir, generated)
+            self._write_build_outputs(generated)
+            return 0
+
+        tries: list[object] = []
+        state = types.SimpleNamespace(
+            manifest={"game_name": "synthetic"}, manifest_cache_path=None, actual_hash="2" * 64,
+            module_dir=None, cached_header=None, title_input_identity=self.identity,
+            cache_dir=self.root / "cache", user_root=self.root, reporter=mock.Mock(),
+        )
+        with (
+            mock.patch.object(nk_cli, "_current_package_cache_key", return_value=key),
+            mock.patch.object(nk_cli, "_generate_aot_stage", side_effect=generate),
+            mock.patch.object(package_cache, "FOLDER_RENAME_RETRY_DELAYS_S", (0.0, 0.0)),
+            mock.patch.object(package_cache.os, "replace", side_effect=replace),
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaises(nk_cli.PackageBuildError) as stopped,
+        ):
+            nk_cli._n3ds_generated_code(state, {})
+        self.assertEqual(len(tries), 3)
+        self.assertIn("PACKAGE_FOLDER_LOCKED: ", str(stopped.exception))
+        self.assertIn("Wait a moment, then build again.", str(stopped.exception))
+        self.assertNotIn("did not write every generated-code file", str(stopped.exception))
+        self.assertEqual(list(stage_dir.parent.iterdir()), [], "nothing half-made stays")
 
     def test_damaged_or_refused_stage_is_replaced_never_re_signed(self) -> None:
         for planner_accepted in (True, False):
@@ -2957,6 +3994,9 @@ class PackageCacheTests(unittest.TestCase):
         valid, reason = package_cache.validate_package_cache(package_dir, expected_key=key)
         self.assertTrue(valid, reason)
         nk_cli._require_packaged_modules(package_dir, package)
+        for link in (self._junction_mark, self._real_link):
+            with self.subTest(link=link.__name__), link(modules), self.assertRaises(nk_cli.PackageBuildError):
+                nk_cli._require_packaged_modules(package_dir, package)
 
         (modules / "STAGE.MAP").unlink()
         package_cache.write_completion_manifest(
@@ -3429,6 +4469,19 @@ class NanTrapCacheKeyTests(unittest.TestCase):
                     self.assertNotIn("nan_trap", cli)
                     self.assertNotIn("nan_trap", planner)
 
+    def test_both_option_builders_write_several_spans_alike(self):
+        # Failing before: the CLI joined the spans with commas and the planner with colons, so a
+        # finished build of a title with two spans never matched the key the launcher looks for.
+        spans = [{"start": 0x08810000, "end": 0x08810100}, {"start": 0x08820000, "end": 0x08820040}]
+        for count, expected in ((0, ""), (1, "0x08810000,0x08810100"),
+                                (2, "0x08810000,0x08810100:0x08820000,0x08820040")):
+            with self.subTest(spans=count):
+                executable = {**self.MANIFEST["executable"], "extra_executable_spans": spans[:count]}
+                cli = nk_cli._package_codegen_options({"executable": executable}, {})
+                rendered = title_codegen_plan._span_environment({"executable": executable})
+                self.assertEqual(rendered["TITLE_EXTRA_SPANS"], expected)
+                self.assertEqual(cli["title_extra_spans"], expected)
+
     def test_ace_mode_never_changes_codegen_or_the_package_key(self):
         # Ace Mode (src/rt/ace.h) is a runtime launch line only: no codegen option, native
         # flag or package cache key may read it (invariant A6).
@@ -3524,6 +4577,18 @@ class ObjectCacheTests(unittest.TestCase):
                                       compiler="gcc:2"))
         self.assertRegex(base, r"^[0-9a-f]{64}$")
 
+    def test_a_folder_name_that_is_not_utf8_has_a_key(self) -> None:
+        # Python hands such a name over with its bytes escaped ("surrogateescape").
+        def key(folder: bytes) -> str:
+            name = folder.decode("utf-8", errors="surrogateescape")
+            command = package_cache.parse_compile_command(f"gcc -I/{name}/inc -c a.c -o /b/a.o")
+            assert command is not None
+            return str(package_cache.object_cache_key(
+                command, compiler_identity_text="gcc:1", build_dir="/b", preprocessed=b"int x;\n"))
+
+        self.assertEqual(key(b"jos\xe9"), key(b"jos\xe9"))
+        self.assertNotEqual(key(b"jos\xe9"), key(b"jos\xe8"))
+
     def test_store_fetch_prune_and_clear_touch_only_cached_objects(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch) / "objects"
@@ -3544,16 +4609,166 @@ class ObjectCacheTests(unittest.TestCase):
             self.assertEqual(destination.read_bytes(), b"\x01" * 100)
             self.assertFalse(cache.fetch(format(8, "064x"), destination))
 
+            stored_size = cache.path_for(keys[0]).stat().st_size
             unrelated = root / keys[1][:2] / "notes.txt"
             unrelated.write_text("kept", encoding="utf-8")
             # keys[0] was just used, so the oldest unused object goes first.
-            self.assertEqual(cache.prune(200), 1)
+            self.assertEqual(cache.prune(2 * stored_size), 1)
             self.assertFalse(cache.path_for(keys[1]).exists())
             self.assertTrue(cache.path_for(keys[0]).exists())
-            self.assertEqual(cache.size(), 200)
+            self.assertEqual(cache.size(), 2 * stored_size)
             self.assertEqual(cache.clear(), 2)
             self.assertEqual(cache.entries(), [])
             self.assertEqual(unrelated.read_text(encoding="utf-8"), "kept")
+
+    def test_a_damaged_object_is_removed_and_never_handed_out(self) -> None:
+        """#5702: a file with the right name and wrong bytes, such as a power cut leaves."""
+        with tempfile.TemporaryDirectory() as scratch:
+            cache = package_cache.ObjectCache(Path(scratch) / "objects")
+            source = Path(scratch) / "a.o"
+            source.write_bytes(b"object bytes" * 100)
+            key = format(1, "064x")
+            cached = cache.path_for(key)
+            destination = Path(scratch) / "build" / "a.o"
+            self.assertTrue(cache.store(key, source))
+            whole = cached.read_bytes()
+            header = whole[:-len(source.read_bytes())]
+            for name, damage in {
+                "zeros": bytes(len(whole)),
+                "zeros after the digest": header + bytes(len(whole) - len(header)),
+                "cut": whole[:-1],
+                "cut in the digest": whole[:20],
+                "only the digest": header,
+                "a digest of nothing": header.replace(
+                    package_cache.sha256_bytes(source.read_bytes()).encode("ascii"),
+                    package_cache.sha256_bytes(b"").encode("ascii")),
+                "empty": b"",
+                "no digest": source.read_bytes(),
+                "one bit": whole[:-1] + bytes([whole[-1] ^ 1]),
+            }.items():
+                with self.subTest(name):
+                    cached.write_bytes(damage)
+                    before = cache.damaged
+                    self.assertFalse(cache.fetch(key, destination))
+                    self.assertEqual(cache.damaged, before + 1)
+                    self.assertFalse(destination.exists())
+                    self.assertFalse(cached.exists())
+                    self.assertFalse(cache.fetch(key, destination))
+                    self.assertEqual(cache.damaged, before + 1, "a missing object is not damaged")
+                    self.assertTrue(cache.store(key, source))
+                    self.assertTrue(cache.fetch(key, destination))
+                    self.assertEqual(destination.read_bytes(), source.read_bytes())
+                    destination.unlink()
+
+            # Another build has the damaged file open, which Windows does not let go of: it is a
+            # miss all the same, and the new object takes its place.
+            cached.write_bytes(b"")
+            with mock.patch.object(Path, "unlink", side_effect=PermissionError(13, "in use")):
+                self.assertFalse(cache.fetch(key, destination))
+            self.assertTrue(cache.store(key, source))
+            self.assertTrue(cache.fetch(key, destination))
+
+    def test_a_file_system_error_in_a_fetch_never_ends_the_build(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            cache = package_cache.ObjectCache(Path(scratch) / "objects")
+            source = Path(scratch) / "a.o"
+            source.write_bytes(b"object bytes")
+            key = format(1, "064x")
+            destination = Path(scratch) / "build" / "a.o"
+            self.assertTrue(cache.store(key, source))
+            for error in (PermissionError(13, "Permission denied"), OSError(5, "I/O error")):
+                with self.subTest("read", error=error), \
+                        mock.patch.object(Path, "read_bytes", side_effect=error):
+                    self.assertFalse(cache.fetch(key, destination))
+                self.assertFalse(destination.exists())
+                self.assertEqual(cache.damaged, 0, "an unreadable object is not known to be damaged")
+                self.assertTrue(cache.path_for(key).is_file())
+
+            # The object is in place although its last use could not be recorded.
+            with mock.patch.object(package_cache.os, "utime",
+                                   side_effect=PermissionError(13, "Permission denied")) as utime:
+                self.assertTrue(cache.fetch(key, destination))
+            utime.assert_called_once()
+            self.assertEqual(destination.read_bytes(), source.read_bytes())
+
+    def test_a_folder_that_cannot_be_listed_counts_as_empty(self) -> None:
+        """The cache's own folder, or one inside it: cleanup and size go on with the others."""
+        listed = Path.iterdir
+        with tempfile.TemporaryDirectory() as scratch:
+            cache = package_cache.ObjectCache(Path(scratch) / "objects")
+            source = Path(scratch) / "a.o"
+            source.write_bytes(b"object bytes")
+            closed, readable = (cache.path_for(digit * 64) for digit in "12")
+            for digit in "12":
+                self.assertTrue(cache.store(digit * 64, source))
+            size = readable.stat().st_size
+
+            def refuse(folder: Path) -> Any:
+                def iterdir(path: Path) -> Any:
+                    if path == folder:
+                        raise PermissionError(13, "Permission denied")
+                    return listed(path)
+                return mock.patch.object(Path, "iterdir", iterdir)
+
+            with refuse(cache.root):
+                self.assertEqual((cache.entries(), cache.size(), cache.prune(0), cache.clear()), ([], 0, 0, 0))
+            with refuse(closed.parent):
+                self.assertEqual((cache.entries(), cache.size()), ([readable], size))
+                self.assertEqual(cache.prune(0), 1)
+            self.assertEqual(cache.entries(), [closed])
+
+    def test_an_object_is_on_the_disk_before_it_has_its_name(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            cache = package_cache.ObjectCache(Path(scratch) / "objects")
+            source = Path(scratch) / "a.o"
+            source.write_bytes(b"object bytes")
+            key = format(1, "064x")
+            steps = []
+            fsync, replace = os.fsync, os.replace
+
+            def flushed(descriptor: int) -> None:
+                steps.append(("flush", os.fstat(descriptor).st_size))
+                fsync(descriptor)
+
+            def renamed(old: Any, new: Any) -> None:
+                steps.append(("rename", Path(old).stat().st_size))
+                replace(old, new)
+
+            with mock.patch.object(package_cache.os, "fsync", flushed), \
+                    mock.patch.object(package_cache.os, "replace", renamed):
+                self.assertTrue(cache.store(key, source))
+            size = cache.path_for(key).stat().st_size
+            self.assertEqual(steps, [("flush", size), ("rename", size)])
+
+            # A write that fails leaves no part of an object behind, and the build goes on.
+            other = format(2, "064x")
+            with mock.patch.object(package_cache.os, "fsync", side_effect=OSError(28, "disk full")):
+                self.assertFalse(cache.store(other, source))
+            self.assertEqual([path.name for path in cache.root.rglob("*") if path.is_file()],
+                             [cache.path_for(key).name])
+
+    def test_objects_of_older_versions_are_not_used_and_are_removed(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            cache = package_cache.ObjectCache(Path(scratch) / "objects")
+            source = Path(scratch) / "a.o"
+            source.write_bytes(b"object bytes")
+            old_key, key = format(1, "064x"), format(2, "064x")
+            old = cache.path_for(old_key).with_suffix(".o")
+            old.parent.mkdir(parents=True)
+            old.write_bytes(b"an object without a digest")
+            unrelated = old.with_name("notes.o")
+            unrelated.write_bytes(b"kept")
+            self.assertTrue(cache.store(key, source))
+
+            self.assertFalse(cache.fetch(old_key, Path(scratch) / "b.o"))
+            self.assertEqual(cache.entries(), [cache.path_for(key)])
+            self.assertEqual(cache.size(), old.stat().st_size + cache.path_for(key).stat().st_size)
+            self.assertEqual(cache.prune(10**9), 1)
+            self.assertFalse(old.exists())
+            self.assertTrue(cache.path_for(key).exists())
+            old.write_bytes(b"an object without a digest")
+            self.assertEqual(cache.clear(), 2)
+            self.assertEqual(unrelated.read_bytes(), b"kept")
 
     def test_limit_and_root(self) -> None:
         self.assertEqual(package_cache.object_cache_limit({}), package_cache.DEFAULT_OBJECT_CACHE_MAX_BYTES)
@@ -3583,6 +4798,238 @@ class ObjectCacheTests(unittest.TestCase):
         builder = (ROOT / "src" / "player" / "package_builder.c").read_text(encoding="utf-8")
         self.assertIn('if (session->no_shared_libraries) argv[argc++] = "--no-shared-libraries";',
                       builder)
+
+
+class SharedBuildRootTests(unittest.TestCase):
+    """The folder every package build shares the project fonts in (#5697)."""
+
+    def test_the_name_follows_what_the_fonts_are_made_from(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            program, user = Path(scratch) / "program", Path(scratch) / "user"
+            for name in package_cache.SHARED_BUILD_INPUT_FILES:
+                (program / name).parent.mkdir(parents=True, exist_ok=True)
+                (program / name).write_bytes(b"first")
+            face = program / "assets" / "fonts" / "face.ttf"
+            face.parent.mkdir(parents=True)
+            face.write_bytes(b"first")
+            first = package_cache.shared_build_root(user, program)
+            self.assertEqual(first.parent, user.resolve().joinpath("cache", "build-shared"))
+            self.assertFalse(user.exists(), "naming the folder writes nothing")
+            # Another release: other bytes with an older file time, which Make can't see.
+            for path in (face, program / "tools" / "ttf2pgf.py"):
+                path.write_bytes(b"other")
+                os.utime(path, (1, 1))
+                other = package_cache.shared_build_root(user, program)
+                self.assertNotEqual(other, first)
+                path.write_bytes(b"first")
+                self.assertEqual(package_cache.shared_build_root(user, program), first)
+
+    def test_every_prerequisite_of_a_shared_font_names_the_folder(self) -> None:
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if make is None:
+            self.skipTest("NOT_RUN: needs GNU Make to read the font rules")
+        with tempfile.TemporaryDirectory(prefix="nk-font-rules-") as scratch:
+            # The rules alone: a stub Makefile, so that nothing is looked up or built.
+            stub = Path(scratch) / "stub.mk"
+            stub.write_text("MAKECMDGOALS := clean-preview\ninclude mk/housekeeping.mk\n", encoding="utf-8")
+            listed = subprocess.run([make, "-pnq", "-f", str(stub), "project-fonts",
+                                     f"BUILD_ROOT={Path(scratch).as_posix()}"], cwd=ROOT,
+                                    capture_output=True, text=True, errors="replace").stdout
+        fonts = re.findall(r"(?m)^.*/project-font/\S+\.pgf: (.+)$", listed)
+        self.assertEqual(len(fonts), 18, listed[-2000:])
+        prerequisites = {name for font in fonts for name in font.split()}
+        # A missing manifest or licence forces a rebuild; FORCE is a phony target,
+        # not a source file in the shared build key.
+        self.assertIn("FORCE", prerequisites)
+        prerequisites.remove("FORCE")
+        for prerequisite in prerequisites:
+            self.assertTrue(
+                prerequisite in package_cache.SHARED_BUILD_INPUT_FILES
+                or any(prerequisite.startswith(f"{directory}/")
+                       for directory in package_cache.SHARED_BUILD_INPUT_DIRECTORIES),
+                f"shared_build_root does not cover {prerequisite}")
+
+    def test_the_folder_is_no_part_of_the_package_key(self) -> None:
+        manifest_path = ROOT / "assets" / "titles" / "synthetic.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        identity = package_cache.build_title_input_identity(
+            manifest=manifest, executable_name="synthetic.elf", executable_sha256="a" * 64, modules=[])
+        keys = []
+        with mock.patch.object(package_cache, "compiler_identity", return_value="gcc:fixture"), \
+                mock.patch.object(package_cache, "compiler_target", return_value="fixture"):
+            for root in ({}, {"BUILD_ROOT": "/one"}, {"BUILD_ROOT": "/two"}):
+                environment = {k: v for k, v in os.environ.items() if k != "BUILD_ROOT"} | root
+                with mock.patch.dict(os.environ, environment, clear=True):
+                    keys.append(nk_cli._current_package_cache_key(
+                        manifest, manifest_path, "a" * 64, None, None, identity, target="host"))
+        self.assertEqual(keys[0], keys[1])
+        self.assertEqual(keys[1], keys[2])
+
+
+class HelperToolTests(unittest.TestCase):
+    """nk_decrypt and nk_disc_expand, built for the Python tools (#5697)."""
+
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.program = Path(scratch.name).resolve() / "program"
+        self.user = Path(scratch.name).resolve() / "user"
+        self.tools = self.user / "cache" / "build-shared" / "tools"
+        self.builds = 0
+
+    def find(self, key: str = "a" * 64, user: Path | None = None, content: bytes = b"tool") -> Path:
+        def build(work: Path, out: Path) -> None:
+            self.builds += 1
+            (work / "part.o").write_bytes(b"object")
+            out.write_bytes(content[:1])
+            # Half written: nobody may find it under a tool's name.
+            self.assertEqual(self.finished(), self.before)
+            out.write_bytes(content)
+
+        self.before = self.finished()
+        tool: Path = package_cache.find_or_build_helper_tool("nk_tool", key, self.program, user, build)
+        return tool
+
+    def finished(self) -> list[Path]:
+        return sorted(path for path in self.tools.glob("nk_tool-*/*") if path.name != ".complete")
+
+    def test_a_tool_is_built_once_in_the_data_folder_and_appears_whole(self) -> None:
+        tool = self.find(user=self.user)
+        self.assertEqual(tool.parent.parent, self.tools)
+        self.assertEqual(tool.read_bytes(), b"tool")
+        self.assertEqual(self.find(user=self.user), tool)
+        self.assertEqual(self.builds, 1)
+        self.assertCountEqual(self.tools.glob("*/*"), [tool, tool.parent / ".complete"])
+        self.assertFalse(self.program.exists())
+        # Other sources make another tool; the first may still be running.
+        other = self.find("b" * 64, self.user)
+        self.assertNotEqual(other, tool)
+        self.assertEqual(self.finished(), sorted([tool, other]))
+
+    def test_damaged_tools_are_rebuilt_once(self) -> None:
+        tool = self.find(user=self.user)
+        for damage in (b"", b"to", b"bad!"):
+            with self.subTest(damage=damage):
+                tool.write_bytes(damage)
+                builds = self.builds
+                with contextlib.redirect_stderr(io.StringIO()) as log:
+                    self.assertEqual(self.find(user=self.user).read_bytes(), b"tool")
+                self.assertIn("Rebuilding nk_tool", log.getvalue())
+                self.assertEqual(self.find(user=self.user), tool)
+                self.assertEqual(self.builds, builds + 1)
+
+    def test_a_missing_record_or_wrong_size_cannot_bless_a_tool(self) -> None:
+        tool = self.find(user=self.user)
+        record = tool.parent / ".complete"
+        digest = package_cache.sha256_file(tool)
+        self.assertEqual(record.read_bytes(), f"4 {digest}".encode("ascii"))
+        record.unlink()
+        self.assertEqual(self.find(user=self.user), tool)
+        record.write_bytes(f"5 {digest}".encode("ascii"))
+        self.assertEqual(self.find(user=self.user), tool)
+        self.assertEqual(self.builds, 3)
+
+    def test_bad_program_copy_is_left_alone(self) -> None:
+        packaged = self.find()
+        packaged.write_bytes(b"")
+        tool = self.find(user=self.user)
+        self.assertEqual(tool.parent.parent, self.tools)
+        self.assertEqual(tool.read_bytes(), b"tool")
+        self.assertEqual(packaged.read_bytes(), b"")
+        self.assertEqual(self.find(user=self.user), tool)
+        self.assertEqual(self.builds, 2)
+
+    def test_directory_in_place_of_tool_is_not_replaced(self) -> None:
+        tool = self.find(user=self.user)
+        tool.unlink()
+        tool.mkdir()
+        with self.assertRaises(IsADirectoryError):
+            self.find(user=self.user)
+        self.assertTrue(tool.is_dir())
+        self.assertEqual(self.builds, 1)
+
+    def test_start_failure_rebuilds_once_but_an_exit_status_does_not(self) -> None:
+        launch = mock.Mock()
+        for module in (decrypt_tool, disc_expand_tool):
+            with self.subTest(module=module.__name__), \
+                    mock.patch.object(module, "_compiler", return_value="synthetic-cc"), \
+                    mock.patch.object(subprocess, "run") as run:
+                def compile_or_run(command, **options):
+                    if command[0] == "synthetic-cc":
+                        if "-c" not in command:
+                            self.builds += 1
+                        return _slow_compiler(command)
+                    return launch(command)
+
+                run.side_effect = compile_or_run
+                self.builds = 0
+                tool = module.find_or_build_tool(ROOT, self.user)
+                refused = subprocess.CompletedProcess([], 1, "", "refused")
+                launch.side_effect = [refused]
+                self.assertIs(package_cache.run_helper_tool(tool, [], mock.Mock()), refused)
+                launch.reset_mock()
+                launch.side_effect = [PermissionError("blocked"), refused]
+                with contextlib.redirect_stderr(io.StringIO()) as log:
+                    if module is disc_expand_tool:
+                        with self.assertRaisesRegex(RuntimeError, "exit 1.*refused"):
+                            module.run_tool("probe", data_root=self.user)
+                    else:
+                        self.assertEqual(decrypt_tool._run_tool_member(
+                            tool, self.program, "member", self.user, self.user), (1, "refused"))
+                self.assertIn("Rebuilding nk_", log.getvalue())
+                self.assertEqual((self.builds, launch.call_count), (2, 2))
+                launch.reset_mock()
+                launch.side_effect = OSError("still blocked")
+                with self.assertRaisesRegex(OSError, "still blocked"):
+                    if module is disc_expand_tool:
+                        module.run_tool("probe", data_root=self.user)
+                    else:
+                        decrypt_tool._run_tool_member(tool, self.program, "member", self.user, self.user)
+                self.assertEqual((self.builds, launch.call_count), (3, 2))
+
+    def test_a_tool_the_program_already_has_is_used(self) -> None:
+        tool = self.find()
+        self.assertEqual(tool.parent.parent, self.program / "build")
+        self.assertEqual(self.find(user=self.user), tool)
+        self.assertEqual(self.builds, 1)
+        self.assertFalse(self.user.exists())
+
+    def test_a_failed_build_leaves_nothing(self) -> None:
+        def build(work: Path, out: Path) -> None:
+            out.write_bytes(b"half")
+            raise RuntimeError("compiler failed")
+
+        with self.assertRaisesRegex(RuntimeError, "compiler failed"):
+            package_cache.find_or_build_helper_tool("nk_tool", "a" * 64, self.program, self.user, build)
+        self.assertEqual(list(self.tools.glob("*/*")), [])
+
+    def test_a_refused_rename_takes_the_other_commands_tool_or_tries_again(self) -> None:
+        """Windows refuses to rename onto a finished tool, and to rename a file a scanner holds."""
+        rename = os.rename
+
+        def another_was_first(source, target):
+            target.mkdir()
+            winner = target / next(p.name for p in source.iterdir() if p.name != ".complete")
+            winner.write_bytes(b"theirs")
+            (target / ".complete").write_text("6 " + package_cache.sha256_file(winner), encoding="ascii")
+            if damaged:
+                winner.write_bytes(b"broken")
+            raise refusal
+
+        for key, refusal, damaged in (("a", PermissionError, False), ("d", FileExistsError, False),
+                                     ("e", PermissionError, True), ("f", FileExistsError, True)):
+            with self.subTest(refusal=refusal, damaged=damaged), \
+                    mock.patch.object(package_cache.os, "rename", side_effect=another_was_first):
+                self.assertEqual(self.find(key * 64, self.user).read_bytes(),
+                                 b"tool" if damaged else b"theirs")
+        with mock.patch.object(package_cache.time, "sleep"):
+            with mock.patch.object(package_cache.os, "rename",
+                                   side_effect=[PermissionError, mock.DEFAULT], wraps=rename):
+                self.assertEqual(self.find("b" * 64, self.user).read_bytes(), b"tool")
+            with mock.patch.object(package_cache.os, "rename", side_effect=PermissionError):
+                with self.assertRaises(PermissionError):
+                    self.find("c" * 64, self.user)
+        self.assertEqual(len(list(self.tools.glob("*/*"))), 10)
 
 
 class PackageOptimizationTests(unittest.TestCase):
@@ -3788,18 +5235,159 @@ class DecryptedElfRefusalTests(unittest.TestCase):
             self.assertEqual(sorted(path.name for path in cache.iterdir()), [])
 
 
+def _tools_imports(path: Path, tools: Path) -> set[str]:
+    """The files under ``tools`` that ``path`` imports anywhere in it, functions included.
+
+    Read from the source, not by running it. An ``if TYPE_CHECKING:`` body never runs, so it does
+    not count; its ``else`` does."""
+    names: set[str] = set()
+    pending: list[ast.AST] = [ast.parse(path.read_text(encoding="utf-8"), filename=str(path))]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.If) and ast.unparse(node.test) in ("TYPE_CHECKING", "typing.TYPE_CHECKING"):
+            pending.extend(node.orelse)
+            continue
+        pending.extend(ast.iter_child_nodes(node))
+        if isinstance(node, ast.Import):
+            names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            package = path.relative_to(tools).parts[:-1]
+            parent = package[:len(package) - node.level + 1] if node.level else ()
+            module = ".".join((*parent, *([node.module] if node.module else [])))
+            names.add(module)
+            names.update(f"{module}.{alias.name}" if module else alias.name for alias in node.names)
+        elif isinstance(node, ast.Call) and ast.unparse(node.func) in (
+                "__import__", "import_module", "importlib.import_module", "runpy.run_path", "runpy.run_module"):
+            raise AssertionError(f"{path.name}:{node.lineno} imports by a computed name, which this walk cannot follow")
+    files: set[str] = set()
+    for name in names:
+        parts = name.removeprefix("tools.").split(".")
+        for end in range(1, len(parts) + 1):
+            module_path = tools.joinpath(*parts[:end])
+            for file in (module_path.with_suffix(".py"), module_path / "__init__.py"):
+                if file.is_file():
+                    files.add(file.relative_to(tools).as_posix())
+    return files
+
+
 class AnalyzerSourcesKeyTests(unittest.TestCase):
-    """The analyzer cache key covers every analyzer source file, not only analyze.py (#1531)."""
+    """The analyzer cache key covers every analyzer source file, not only analyze.py (#1531), and
+    every other file that decides the generated code (#5696)."""
+
+    TOOLS = Path(__file__).resolve().parent
+
+    #: The files with a digest of their own in the key (codegen_sha256, planner_sha256).
+    OWN_DIGEST = ("codegen.py", "title_codegen_plan.py")
+
+    #: What the generator imports that the digest leaves out on purpose, and why. The walk does not
+    #: go on through these.
+    LEFT_OUT = {
+        "codegen_llvm.py": "writes only --backend=llvm output, whose key names it (LLVM_BACKEND_SOURCES)",
+        "makefile_text.py": "read by compat_overrides' test-reference census, which codegen never calls",
+        "nk_core/__init__.py": "names the package's modules and holds no build step",
+        "nk_core/package_cache.py": "the key itself; the options and flags it picks are recorded in the key",
+        "nk_core/plain_names.py": "gives folders another name for Make; the files in them are the same",
+        "hle_manifest.py": "sorts imports for the build report's list of unsupported ones",
+        "import_audit.py": "sorts imports for the build report's list of unsupported ones",
+        "nk_doctor_checks.py": "checks for the PC's libraries before a build",
+        "nk_powershell.py": "sets the environment for PowerShell",
+        "package_notices.py": "writes the licence notices beside the package",
+        "publication_policy.py": "used by the public title catalog, not by a build",
+    }
+
+    def generator_files(self, *roots: str) -> tuple[set[str], set[str]]:
+        """What ``roots`` import, directly or through another file (themselves included), and the
+        LEFT_OUT files met on the way."""
+        found: set[str] = set()
+        left_out: set[str] = set()
+        pending = list(roots)
+        while pending:
+            name = pending.pop()
+            if name in self.LEFT_OUT:
+                left_out.add(name)
+            elif name not in found:
+                found.add(name)
+                pending.extend(_tools_imports(self.TOOLS / name, self.TOOLS))
+        return found, left_out
+
+    def translation_inputs(self) -> set[str]:
+        """Record project files read by open() and pathlib during a synthetic translation."""
+        import codegen
+        from test_analyzer_span_scope import write_elf
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            elf = work / "main.elf"
+            # lv.s, jr ra, nop from test_codegen_vfpu_fallback.UnverifiedVfpuFormReportTests.
+            write_elf(elf, words=(0x32 << 26, 0x03E00008, 0))
+            # A previous translation in this process may have read a different table.
+            with (mock.patch.object(codegen, "_PATTERNS_CACHE", [[]]),
+                  mock.patch("builtins.open", wraps=open) as direct,
+                  mock.patch("io.open", wraps=io.open) as via_path,
+                  contextlib.redirect_stdout(io.StringIO()),
+                  contextlib.redirect_stderr(io.StringIO()) as err):
+                status = codegen.main(["codegen.py", str(elf), str(work / "game_recomp.c"),
+                                       "--base=0", "--name-imports"])
+            self.assertEqual(status, 0, err.getvalue())
+            reads = set()
+            for call in direct.call_args_list + via_path.call_args_list:
+                path = Path(call.args[0]).resolve()
+                if path.is_relative_to(ROOT) and not path.is_relative_to(work):
+                    reads.add(path.relative_to(ROOT).as_posix())
+            self.assertIn("src/rt/hle_evidence.h", reads)
+            self.assertIn("tools/nid_corpus.json", reads)
+            return reads
+
+    def test_the_key_names_every_file_the_generator_imports(self) -> None:
+        found, left_out = self.generator_files("analyze.py", *self.OWN_DIGEST)
+        self.assertEqual(
+            {"tools/" + name for name in found} | self.translation_inputs(),
+            set(package_cache.ANALYZER_SOURCES) | {"tools/" + name for name in self.OWN_DIGEST},
+            "add a missing file to package_cache.ANALYZER_SOURCES and to PACKAGE_ANALYZER_SOURCES in "
+            "src/core/nk_title_manifest.c, or to LEFT_OUT here with the reason it cannot change the code")
+        self.assertEqual(len(set(package_cache.ANALYZER_SOURCES)), len(package_cache.ANALYZER_SOURCES))
+        self.assertEqual(left_out, set(self.LEFT_OUT), "LEFT_OUT names a file nothing imports")
+
+    def test_the_walk_sees_an_import_inside_a_function(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tools = Path(tmp)
+            (tools / "pkg").mkdir()
+            for name in ("top.py", "inner.py", "typed.py", "live.py", "pkg/__init__.py", "pkg/part.py"):
+                (tools / name).write_text("", encoding="utf-8")
+            root = tools / "root.py"
+            root.write_text(
+                "import os, top\nif TYPE_CHECKING:\n    import typed\nelse:\n    import live\n"
+                "def f():\n    if os:\n        from inner import x\n    from pkg import part\n", encoding="utf-8")
+            self.assertEqual(_tools_imports(root, tools),
+                             {"top.py", "inner.py", "live.py", "pkg/__init__.py", "pkg/part.py"})
+            (tools / "pkg" / "part.py").write_text("from . import other\nfrom .. import top\n", encoding="utf-8")
+            (tools / "pkg" / "other.py").write_text("", encoding="utf-8")
+            self.assertEqual(_tools_imports(tools / "pkg" / "part.py", tools),
+                             {"pkg/__init__.py", "pkg/other.py", "top.py"})
+            root.write_text("def f(name):\n    return importlib.import_module(name)\n", encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, "computed name"):
+                _tools_imports(root, tools)
+
+    def test_the_make_rules_depend_on_every_file_codegen_imports(self) -> None:
+        text = (self.TOOLS.parent / "mk" / "pipeline.mk").read_text(encoding="utf-8").replace("\\\n", " ")
+        sources = re.search(r"^CODEGEN_SOURCES := \$\(addprefix tools/,([^)]*)\)$", text, re.M)
+        assert sources is not None
+        self.assertEqual(set(sources.group(1).split()), self.generator_files("codegen.py")[0])
+        data = re.findall(r"^CODEGEN_SOURCES \+= (.*)$", text, re.M)
+        self.assertLessEqual(self.translation_inputs() - {"tools/" + name for name in sources.group(1).split()},
+                             set(" ".join(data).split()))
+        self.assertRegex(text, r"(?m)^\$\(BUILD_DIR\)/\$\(GAME_NAME\)_recomp\.c: .*\$\(CODEGEN_SOURCES\)")
 
     def digest_after(self, edit_name: str | None) -> str:
         with tempfile.TemporaryDirectory() as tmp:
-            tools = Path(tmp)
+            root = Path(tmp)
             for name in package_cache.ANALYZER_SOURCES:
-                (tools / name).write_text("# " + name + "\n", encoding="utf-8")
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text("# " + name + "\n", encoding="utf-8")
             if edit_name is not None:
-                with (tools / edit_name).open("a", encoding="utf-8") as handle:
+                with (root / edit_name).open("a", encoding="utf-8") as handle:
                     handle.write("# edited\n")
-            return str(package_cache.analyzer_sources_sha256(tools))
+            return str(package_cache.analyzer_sources_sha256(root))
 
     def test_a_change_to_any_analyzer_source_changes_the_key(self) -> None:
         base = self.digest_after(None)
@@ -3807,11 +5395,6 @@ class AnalyzerSourcesKeyTests(unittest.TestCase):
         for name in package_cache.ANALYZER_SOURCES:
             with self.subTest(name=name):
                 self.assertNotEqual(base, self.digest_after(name))
-
-    def test_the_split_cfg_module_is_covered(self) -> None:
-        self.assertIn("analyze_cfg.py", package_cache.ANALYZER_SOURCES)
-        for name in package_cache.ANALYZER_SOURCES:
-            self.assertTrue((Path(__file__).resolve().parent / name).is_file(), name)
 
     def test_both_key_builders_use_the_analyzer_sources(self) -> None:
         for module in (nk_cli, title_codegen_plan):
@@ -3858,8 +5441,9 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         os.environ.pop("CODEGEN_USER_ARGS", None)
+        self.entry: dict[str, Any] = {}
 
-    def _build(self, **extra: Any) -> dict[str, Any]:
+    def _build(self, *, translate=None, **extra: Any) -> dict[str, Any]:
         import argparse
         import contextlib
         import io
@@ -3870,12 +5454,19 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
         def preflight(st: Any) -> None:
             # The real preflight's last check (_package_preflight); the rest needs a disc image.
             st.code_captures = nk_cli._package_code_captures(st, user_root)
+            st.entry = self.entry
             st.user_root = user_root
+            st.cache_dir = user_root / "cache" / "packages" / self.DISC
 
         def cache_check(st: Any) -> int:
             seen["cache_checks"] += 1
             seen["user_args"] = os.environ.get("CODEGEN_USER_ARGS")
             seen["options"] = nk_cli._package_codegen_options(self.MANIFEST, dict(os.environ))
+            if seen["user_args"] and "--code-capture-list=" in seen["user_args"]:
+                listing = Path(seen["user_args"].split("--code-capture-list=")[1].split()[0])
+                seen["listed"] = listing.read_text(encoding="utf-8").splitlines()
+            if translate:
+                translate()
             return 0
 
         progress = self.root / f"progress-{len(list(self.root.iterdir()))}.jsonl"
@@ -3907,16 +5498,226 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
     def _codegen_args(paths: list[Path]) -> str:
         return " ".join(f"--code-capture={path.as_posix()}" for path in paths)
 
+    def test_make_translates_200_captures_with_the_old_key(self):
+        self._translate_captures("Jane $HOME # & 雪")
+
+    def test_make_translates_captures_under_parentheses(self):
+        self._translate_captures("Jane(2)")
+
+    def _translate_captures(self, folder):
+        # #6307, the project's display-smoke guest and synthetic capture format.
+        from test_player_package_route import display_smoke_generator
+
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if not make:
+            self.skipTest("needs make")
+        self.user_root = self.root / folder
+        self.folder = nk_cli.bringup_capture_dir(self.user_root, self.DISC)
+        captures = [_write_synthetic_capture(self.folder, 0x08A10000 + i * 16, (0x03E00008, 0))
+                    for i in range(200)]
+        self.entry["learn_from_play"] = True
+        manifest = ROOT / "assets" / "titles" / "synthetic.json"
+        base = json.loads(manifest.read_bytes())["executable"]["base"]
+        (self.folder.parent / "miss-1.txt").write_text(f"0x{base:x}\n")
+        elf = self.user_root / "game.elf"
+        elf.write_bytes(display_smoke_generator.build_prx())
+        out = self.user_root / "stage"
+
+        def translate() -> None:
+            result = subprocess.run(
+                [sys.executable, "tools/title_codegen_plan.py", str(manifest), "--package", "--aot-stage",
+                 "--game-elf", str(elf), "--output-dir", str(out), "--python-command", sys.executable,
+                 "--make-command", make], cwd=ROOT, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            command, = [line for line in result.stdout.splitlines() if "codegen.py --env-elf" in line]
+            self.assertLess(len(command), 8191)
+            coverage = json.loads((out / "synthetic_recomp_coverage.json").read_bytes())["total"]
+            self.assertEqual(coverage["code_captures"]["applied"], 200)
+            self.assertEqual(coverage["miss_seeds"]["known"], 1)
+            stage = json.loads((out / package_cache.COMPLETION_MANIFEST).read_bytes())
+            # The old spelling needs a folder Make can read.
+            old = shutil.copytree(self.folder.parent, self.root / "old")
+            legacy = " ".join(f'--code-capture="{old.as_posix()}/captures/{p.name}"' for p in captures)
+            legacy += f' --miss-seeds="{old.as_posix()}/seeds.txt"'
+
+            def key():
+                return nk_cli._current_package_cache_key(
+                    json.loads(manifest.read_bytes()), manifest, package_cache.sha256_file(elf),
+                    None, None, stage["title_input_identity"])
+
+            self.assertEqual(key(), stage["cache_key"])
+            with mock.patch.object(nk_cli, "_runtime_build_environment",
+                                   return_value=dict(os.environ, CODEGEN_USER_ARGS=legacy)):
+                self.assertEqual(key(), stage["cache_key"])
+            captures[0].write_bytes(captures[1].read_bytes())
+            self.assertNotEqual(key(), stage["cache_key"])
+
+        seen = self._build(translate=translate)
+        self.assertEqual(seen["status"], 0, seen["stderr"])
+        self.assertEqual(seen["listed"], [path.as_posix() for path in captures])
+
+    def test_bad_capture_lists_stop_the_key_and_translation(self):
+        import codegen
+
+        listing = self.root / "captures.txt"
+        option = f"--code-capture-list={listing.as_posix()}"
+        piece = _write_synthetic_capture(self.folder, 0x08A10000, (0x03E00008, 0))
+        gone = self.root / "gone.nkcap"
+        for data, name in ((None, listing.name), (b"\xff", listing.name), (b"", listing.name),
+                           (b"relative.nkcap\n", listing.name), (f"{piece}\n\n{piece}\n".encode(), listing.name),
+                           (f"{gone}\n".encode(), gone.name), ("directory", listing.name)):
+            with self.subTest(data=data):
+                if data == "directory":
+                    listing.unlink()
+                    listing.mkdir()
+                elif isinstance(data, bytes):
+                    listing.write_bytes(data)
+                with self.assertRaisesRegex(package_cache.CodeCaptureCacheError, name):
+                    package_cache.code_capture_options(f'"{option}"', repository_root=ROOT)
+                with contextlib.redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(codegen.main(["codegen", "game.elf", "out.c", option]), 2)
+                self.assertIn(name, errors.getvalue())
+
+    def test_play_seeds_are_private_sorted_and_opt_in(self):
+        folder = self.folder.parent
+        folder.mkdir(parents=True)
+        run = folder / "miss-1.txt"
+        run.write_text("0x10028\n0x10000\n0x10028\n")
+        self.assertIsNone(self._build()["user_args"])
+        self.entry["learn_from_play"] = True
+        first = self._build()
+        self.assertIn("--miss-seeds=", first["user_args"])
+        self.assertEqual(first["options"]["miss_seeds"], 2)
+        self.assertNotIn(str(folder), str(first["options"]))
+        run.write_text("0x10000\n")
+        self.assertEqual(self._build()["options"], first["options"])
+        run.write_text("0x10004\n")
+        self.assertNotEqual(self._build()["options"], first["options"])
+        kept = self._build()["options"]
+        short, large, other = "it is cut short", "it is over 32 KiB", "it isn't a list of code addresses"
+        for bad, why in ((b"", short), (b"# miss_targets=2 entry_points_overflow=0\n0x10008\n", short),
+                         (b"0x10008\n0x1000", short), (b"0x10008\n" * 4097, large), (b"broken\n", other),
+                         (b"\xff\n", other), (bytes(4096), other),   # the last: zeros after a power cut
+                         (b"# entry_points_overflow=" + b"9" * 5000 + b"\n", other)):
+            with self.subTest(list=bad[:40]):
+                run.write_bytes(bad)
+                seen = self._build()
+                self.assertEqual(seen["options"], kept)
+                self.assertIn(f"Left out miss-1.txt: {why}.\n", seen["stderr"])
+                self.assertFalse(run.exists())
+        # Another program holds the list: the build goes on without it, and the list waits.
+        run.write_text("0x1000c\n")
+        read: Callable[[Path], bytes] = Path.read_bytes
+
+        def held(path: Path) -> bytes:
+            if path.name == run.name:
+                raise PermissionError(13, "in use", str(path))
+            return read(path)
+
+        with mock.patch.object(Path, "read_bytes", held):
+            seen = self._build()
+        self.assertEqual((seen["status"], seen["options"]), (0, kept))
+        self.assertIn("miss-1.txt can't be read now", seen["stderr"])
+        self.assertTrue(run.exists())
+        with run.open("rb"):   # Windows can read this one, not remove it
+            self.assertEqual(self._build()["options"]["miss_seeds"], kept["miss_seeds"] + 1)
+        # The longest list a game can write, half of the runtime's table in Windows lines, is taken.
+        table = re.search(r"#define SR_EXEC_ENTRY_POINT_SLOTS (\d+)u",
+                          (ROOT / "src" / "rt" / "perf.c").read_text(encoding="utf-8"))
+        most = int(table[1]) // 2
+        run.write_bytes(b"".join(
+            [b"# nakagawa-miss-seeds-v1\r\n",
+             b"# miss_targets=%d entry_points_overflow=18446744073709551615\r\n" % most,
+             *(b"0x%08x\r\n" % (0x10000 + 4 * i) for i in range(most))]))
+        self.assertEqual(self._build()["options"]["miss_seeds"], most)
+        self.entry["learn_from_play"] = False
+        self.assertIsNone(self._build()["user_args"])
+
+    def test_unusable_play_notes_name_the_setting_and_keep_the_cause_in_the_log(self):
+        """Five causes, one thing to do. The build's log says which it was."""
+        folder = self.folder.parent
+        folder.mkdir(parents=True)
+        self.entry["learn_from_play"] = True
+        seeds, run = folder / "seeds.txt", folder / "miss-1.txt"
+
+        def many() -> None:
+            for i in range(9):
+                (folder / f"miss-{i}.txt").write_text("0x10000\n")
+
+        for cause, arrange in (
+                ("Too many code path lists.", many),
+                ("The code path list must be a regular file.", run.mkdir),
+                ("The code path list is too large.", lambda: seeds.write_bytes(bytes(2097153))),
+                ("Could not read the saved code addresses.", lambda: seeds.write_text("broken\n")),
+                ("The code path list is full.", lambda: seeds.write_text(
+                    "".join(f"0x{0x10000 + 4 * i:x}\n" for i in range(65537))))):
+            with self.subTest(cause=cause):
+                for old in folder.glob("*.txt"):
+                    old.rmdir() if old.is_dir() else old.unlink()
+                arrange()
+                seen = self._build()
+                self.assertEqual(seen["status"], 1)
+                self.assertIn(f"{cause}\n", seen["stderr"])
+                self.assertIn("Package build refused: Nakagawa can't use the notes it kept while you played this game. "
+                              "Turn off Learn from play on the game's page, then build again.\n", seen["stderr"])
+
+    def test_only_new_proved_entries_offer_a_rebuild(self):
+        # The frame and closure contract of docs/DEBUGGING.md, on our synthetic ELF.
+        from test_miss_seeds import ENTRY, TARGET, WORDS, _synthetic_elf
+
+        folder = self.folder.parent
+        folder.mkdir(parents=True)
+        self.entry["learn_from_play"] = True
+        cache = self.user_root / "cache" / "packages" / self.DISC
+        cache.mkdir(parents=True)
+        (cache / "manifest.json").write_text(json.dumps({"executable": {"base": ENTRY}}))
+        (cache / "selected.elf").write_bytes(_synthetic_elf(WORDS, ENTRY))
+        run = folder / "miss-1.txt"
+        bad = _write_synthetic_capture(self.folder, 0x08A10000, (0x4C000000, 0))
+        run.write_text("0x10000\n0x10014\n0x10029\n0x20000\n")
+        nk_cli._review_play(self.user_root, self.DISC)
+        self.assertFalse((folder / "rebuild").exists())
+        run.write_text(f"0x{TARGET:x}\n")
+        nk_cli._review_play(self.user_root, self.DISC)
+        self.assertTrue((folder / "rebuild").is_file())
+        evidence = json.loads((folder / "review.json").read_bytes())
+        self.assertEqual(evidence["code_captures"][bad.name], "no-translation")
+        self.assertEqual(evidence["executable_ranges"], [[ENTRY, ENTRY + 4 * len(WORDS)]])
+        review = evidence["miss_seeds"]
+        self.assertEqual(review["0x00010000"], "known")
+        self.assertIn("not-callable", review["0x00010014"])
+        self.assertEqual(review["0x00010029"], "unaligned")
+        self.assertEqual(review["0x00020000"], "outside-executable-ranges")
+        self.assertEqual(review["0x00010028"], "applied")
+        self.assertEqual(self._build()["status"], 0)
+        run.write_text(f"0x{TARGET:x}\n")
+        nk_cli._review_play(self.user_root, self.DISC)
+        self.assertFalse((folder / "rebuild").exists())
+
     def test_build_package_translates_the_titles_recorded_captures_in_name_order(self) -> None:
         later = _write_synthetic_capture(self.folder, 0x08A20000, (0x03E00008, 0))
         first = _write_synthetic_capture(self.folder, 0x08A10000, (0x03E00008, 0))
         (self.folder / "code_capture_08a30000_0000000000000000.nkcap.part").write_bytes(b"partial")
         seen = self._build()
         self.assertEqual(seen["status"], 0, seen["stderr"])
-        self.assertEqual(seen["user_args"], self._codegen_args(sorted([later, first])))
+        self.assertEqual(seen["listed"], [first.as_posix(), later.as_posix()])
         self.assertEqual(seen["options"]["code_captures"], 2)
         self.assertIn(f"CODE_CAPTURES: translating 2 recorded code capture(s) of {self.DISC}",
                       seen["log"])
+
+    def test_private_paths_stay_out_of_the_recipe(self) -> None:
+        self.user_root = self.root / "Jane `id` Doe" / "user-data"
+        self.folder = nk_cli.bringup_capture_dir(self.user_root, self.DISC)
+        captures = [_write_synthetic_capture(self.folder, target, (0x03E00008, 0))
+                    for target in (0x08A10000, 0x08A20000)]
+        self.entry["learn_from_play"] = True
+        (self.folder.parent / "miss-1.txt").write_text("0x10028\n")
+        seen = self._build()
+        self.assertEqual(seen["status"], 0, seen["stderr"])
+        self.assertEqual(seen["listed"], [path.as_posix() for path in captures])
+        self.assertEqual(seen["options"]["code_captures"], 2)
+        self.assertEqual(seen["options"]["miss_seeds"], 1)
+        self.assertNotIn("Jane", seen["user_args"])
 
     def test_a_title_without_captures_builds_exactly_as_before(self) -> None:
         stock = nk_cli._package_codegen_options(self.MANIFEST, dict(os.environ))
@@ -3974,7 +5775,7 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
         (self.folder / "code_capture_08a20000_0123456789abcdef.nkcap").write_bytes(b"damaged")
         seen = self._build(code_captures=[given])
         self.assertEqual(seen["status"], 0, seen["stderr"])
-        self.assertEqual(seen["user_args"], self._codegen_args([given]))
+        self.assertEqual(seen["listed"], [given.as_posix()])
 
     def test_the_callers_own_codegen_arguments_are_kept_and_restored(self) -> None:
         # A value the caller set (here an --omit-aot) stays in front of the captures during the
@@ -3987,7 +5788,8 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
         capture = _write_synthetic_capture(self.folder, 0x08A10000, (0x03E00008, 0))
         seen = self._build()
         self.assertEqual(seen["status"], 0, seen["stderr"])
-        self.assertEqual(seen["user_args"], f"{callers} {self._codegen_args([capture])}")
+        self.assertTrue(seen["user_args"].startswith(f"{callers} --code-capture-list="))
+        self.assertEqual(seen["listed"], [capture.as_posix()])
         self.assertEqual(seen["options"]["code_captures"], 1)
         self.assertEqual(os.environ.get("CODEGEN_USER_ARGS"), callers)
 
@@ -3997,8 +5799,7 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CODEGEN_USER_ARGS": callers}):
             with self.assertRaises(RuntimeError):
                 with nk_cli._code_captures_in_codegen_args([capture]):
-                    self.assertEqual(os.environ["CODEGEN_USER_ARGS"],
-                                     f"{callers} {self._codegen_args([capture])}")
+                    self.assertTrue(os.environ["CODEGEN_USER_ARGS"].startswith(f"{callers} --code-capture-list="))
                     raise RuntimeError("the build stopped")
             self.assertEqual(os.environ.get("CODEGEN_USER_ARGS"), callers)
         os.environ.pop("CODEGEN_USER_ARGS", None)
@@ -4027,7 +5828,7 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
             environment = {"CODEGEN_USER_ARGS": f"--omit-aot=0x08804200 {capture_arg}"}
             with (
                 mock.patch.dict(os.environ, environment),
-                mock.patch.object(nk_cli, "_runtime_build_environment", return_value=environment),
+                mock.patch.object(nk_cli, "_runtime_build_environment", return_value=dict(os.environ)),
                 mock.patch.object(package_cache, "compiler_identity", return_value="synthetic-compiler"),
                 mock.patch.object(package_cache, "compiler_target", return_value="synthetic-target"),
             ):

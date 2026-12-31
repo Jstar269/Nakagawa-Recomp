@@ -5,16 +5,28 @@ package io.github.jstar269.nakagawa;
 
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.graphics.Rect;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.os.FileObserver;
 import android.os.Bundle;
+import android.os.IBinder;
+import android.os.Parcel;
+import android.os.ParcelFileDescriptor;
 import android.os.Process;
+import android.os.RemoteException;
 import android.util.Log;
+import android.view.MotionEvent;
 
 import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.function.BooleanSupplier;
+
+import io.github.jstar269.nakagawa.LauncherActivity.StickLock;
 
 import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLSurface;
@@ -28,7 +40,7 @@ import org.libsdl.app.SDLSurface;
  * library folder for a title the APK ships; the absolute path of a title the player built, in the
  * app's files folder), args (String[]), env (String[] of KEY=VALUE), cwd, log. TitleLibrary decides
  * which libraries may load; any other refuses the launch with exit status {@link #EXIT_REFUSED}.
- * A library that does not start records {@link #EXIT_NOT_STARTED}, so the launcher never waits
+ * A title that does not start records {@link #EXIT_NOT_STARTED}, so the launcher never waits
  * for a run that did not begin. Only the variables the launcher sets are taken from env, its
  * status and boot-event files only in the app's cache folder (TitleLibrary.launchVariable), and
  * log only when it is that boot-event file. args other than the launcher's argument list
@@ -43,10 +55,14 @@ public class TitleActivity extends SDLActivity {
     /** The exit status of a refused library: what a POSIX shell gives a command it cannot run. */
     static final int EXIT_REFUSED = 126;
     /**
-     * The exit status of a library that did not start (SDL could not load it, or it has no
-     * nk_android_title_main): what a POSIX shell gives a command it cannot find.
+     * The exit status of a title that did not start: its library could not be loaded or has no
+     * nk_android_title_main, it was stopped before its process existed, or its process ID could
+     * not be recorded. What a POSIX shell gives a command it cannot find.
      */
     static final int EXIT_NOT_STARTED = 127;
+
+    /** The shared stick's lock, held until this process ends, even if Android destroys the activity. */
+    private static ParcelFileDescriptor sStickLock;
 
     /** The launcher's exit file for this launch, from the env extra, or null. */
     private String mExitFile;
@@ -55,6 +71,34 @@ public class TitleActivity extends SDLActivity {
     private String mLibraryName = "";
     private String mLibraryPath = "";
     private String[] mArgs = new String[0];
+
+    /**
+     * The same activity on a handheld held one way up (#6103). Android turns the screen to the
+     * orientation of an activity's manifest entry before the activity's process exists, so
+     * holdHandheldLandscape in onCreate comes too late: another direction could show first. These
+     * two entries name the one landscape itself.
+     */
+    public static final class Landscape extends TitleActivity {
+    }
+
+    /** {@link Landscape} for a screen mounted the other way. */
+    public static final class ReverseLandscape extends TitleActivity {
+    }
+
+    /**
+     * The entry the launcher starts, for its own NakagawaHost.deviceLandscape. A running title
+     * covers the launcher in their one task, so no other entry starts beside it.
+     */
+    static Class<? extends TitleActivity> entry(int landscape) {
+        switch (landscape) {
+            case ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE:
+                return Landscape.class;
+            case ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE:
+                return ReverseLandscape.class;
+            default:
+                return TitleActivity.class;   // follows the user's rotation setting
+        }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -65,14 +109,20 @@ public class TitleActivity extends SDLActivity {
         String[] env = getIntent().getStringArrayExtra(EXTRA_ENV);
         String cwd = getIntent().getStringExtra(EXTRA_CWD);
         String log = getIntent().getStringExtra(EXTRA_LOG);
+        String pidFile = null;
         if (args != null) mArgs = args;
         // A debug build lets adb start this activity (src/debug/AndroidManifest.xml), so only
         // the launcher's own variables and files are taken (#5129).
         String cache = new File(NakagawaHost.dataDir(this), "cache").getPath();
         if (env != null) {
-            for (String entry : env) {
-                int eq = entry.indexOf('=');
-                if (eq <= 0) continue;
+            for (int i = 0; i < env.length; i++) {
+                String entry = env[i];
+                int eq = entry == null ? -1 : entry.indexOf('=');
+                if (eq <= 0) {
+                    Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY skipped env entry " + i
+                            + ": no name before '='");
+                    continue;
+                }
                 String name = entry.substring(0, eq);
                 String value = entry.substring(eq + 1);
                 if (!TitleLibrary.launchVariable(name, value, cache)) {
@@ -81,8 +131,27 @@ public class TitleActivity extends SDLActivity {
                     continue;
                 }
                 if (name.equals("NK_ANDROID_EXIT_FILE")) mExitFile = value;
+                if (name.equals("NK_ANDROID_PID_FILE")) pidFile = value;
                 NakagawaHost.setenv(name, value);
             }
+        }
+        // Before any game code is loaded: the launcher may have stopped this title already.
+        if (pidFile != null) {
+            TitleLibrary.StartFailure reason = TitleLibrary.recordStart(pidFile, Process.myPid(),
+                    e -> Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY could not write its process ID", e));
+            if (reason != null) {
+                Log.w(NakagawaHost.TAG, "TITLE_ACTIVITY not started: " + reason);
+                endProcess(EXIT_NOT_STARTED, reason);
+                return;
+            }
+        }
+        // On the shared Memory Stick no game code runs without the stick's lock (#3919).
+        if (StickLock.KEY.equals(getIntent().getAction()) && sStickLock == null
+                && !takeStickLock(getIntent())) {
+            Log.e(NakagawaHost.TAG, "STICK_HANDOFF_FAILED: the launcher did not give this title the"
+                    + " shared Memory Stick's lock, so it does not start");
+            endProcess(EXIT_NOT_STARTED, TitleLibrary.StartFailure.STICK);   // does not return
+            return;
         }
         if (log != null && TitleLibrary.bootEventsFile(log, cache) == null) {
             Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY ignored log " + log
@@ -91,11 +160,12 @@ public class TitleActivity extends SDLActivity {
         }
         if (library != null) {
             TitleLibrary.Choice choice = TitleLibrary.resolve(
-                    library, getApplicationInfo().nativeLibraryDir, getFilesDir().getPath());
+                    library, getApplicationInfo().nativeLibraryDir, getFilesDir().getPath(),
+                    e -> Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY could not read library " + library, e));
             if (choice == null) {
                 Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY refused library " + library
                         + ": not a library the APK ships nor one built in the app's files folder");
-                endProcess(EXIT_REFUSED);   // does not return
+                endProcess(EXIT_REFUSED, null);   // does not return
                 return;
             }
             mLibraryName = choice.bundledName;
@@ -105,7 +175,7 @@ public class TitleActivity extends SDLActivity {
         if (!TitleLibrary.launchArguments(mArgs, getFilesDir().getPath())) {
             Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY refused args: not the launcher's argument list,"
                     + " --image <image in the app's files folder> <base> <entry> none none --gui|--sched");
-            endProcess(EXIT_REFUSED);   // does not return
+            endProcess(EXIT_REFUSED, null);   // does not return
             return;
         }
         // The working directory stays the app's files folder, where SDL also resolves relative
@@ -120,7 +190,7 @@ public class TitleActivity extends SDLActivity {
             // dialog, which would leave this process alive with no status for the launcher.
             Log.e(NakagawaHost.TAG, "TITLE_LIBRARY_LOAD_FAILED library=" + mLibraryPath
                     + ": the runtime did not start");
-            endProcess(EXIT_NOT_STARTED);
+            endProcess(EXIT_NOT_STARTED, TitleLibrary.StartFailure.LIBRARY);
             return;
         }
         // Edge to edge (#4001): the runtime makes the game window fullscreen, which SDL turns
@@ -129,7 +199,28 @@ public class TitleActivity extends SDLActivity {
         // edge of the cutout as it applies the fullscreen style, on every supported version.
         // Back pauses the game (the runtime takes SDLK_AC_BACK as Esc); it never ends the run.
         NakagawaHost.sendBackToSdl(this);
-        if (log != null && mExitFile != null) watchStartup(new File(log));
+        // watchStartup() is not called: a run that really stopped ends its process, which brings the
+        // launcher back, and Quit from the raised launcher leaves the old game's activity in the way.
+    }
+
+    /** Asks the launcher for the shared stick's locked descriptor (LauncherActivity.StickLock). */
+    private static boolean takeStickLock(Intent intent) {
+        Bundle extras = intent.getExtras();
+        IBinder launcher = extras == null ? null : extras.getBinder(StickLock.KEY);
+        if (launcher == null) return false;
+        Parcel request = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            if (!launcher.transact(StickLock.TAKE, request, reply, 0)) return false;
+            sStickLock = reply.readFileDescriptor();
+            return sStickLock != null;
+        } catch (RemoteException | RuntimeException e) {
+            Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY got no answer for the Memory Stick's lock", e);
+            return false;
+        } finally {
+            reply.recycle();
+            request.recycle();
+        }
     }
 
     /* Android pauses the launcher's SDL loop behind this activity. Bring that same
@@ -202,14 +293,24 @@ public class TitleActivity extends SDLActivity {
     /**
      * On SDL's thread. nk_android_title_main ends the process itself when the run ends
      * (nk_android_title.c), so SDL's main returns here only when it never ran: SDL could not
-     * dlopen() the library, or the library has no nk_android_title_main.
+     * dlopen() the library, or the library has no nk_android_title_main. SDL does not say which,
+     * so a package's library is loaded once more here, which gives the loader's own error.
      */
     @Override
     protected void main() {
         super.main();
+        TitleLibrary.StartFailure reason = TitleLibrary.StartFailure.ENTRY;
+        if (mLibraryName.isEmpty()) {
+            try {
+                System.load(mLibraryPath);
+            } catch (UnsatisfiedLinkError | SecurityException e) {
+                Log.e(NakagawaHost.TAG, "TITLE_LIBRARY_LOAD_FAILED library=" + mLibraryPath, e);
+                reason = TitleLibrary.StartFailure.LIBRARY;
+            }
+        }
         Log.e(NakagawaHost.TAG, "TITLE_MAIN_NOT_RUN library=" + mLibraryPath
                 + ": nk_android_title_main did not run, so the runtime did not start");
-        endProcess(EXIT_NOT_STARTED);
+        endProcess(EXIT_NOT_STARTED, reason);
     }
 
     /**
@@ -219,8 +320,9 @@ public class TitleActivity extends SDLActivity {
      * first: Android starts an activity on screen again when its process ends without that, and it
      * would only refuse again, without end, over the launcher and its message (#5484).
      */
-    private void endProcess(int status) {
-        if (mExitFile != null && !TitleLibrary.writeStatus(mExitFile, status)) {
+    private void endProcess(int status, TitleLibrary.StartFailure reason) {
+        if (mExitFile != null && !TitleLibrary.writeStatus(mExitFile, status, reason,
+                e -> Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY could not write " + mExitFile, e))) {
             Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY could not record the exit status " + status
                     + " in " + mExitFile);
         }
@@ -229,23 +331,70 @@ public class TitleActivity extends SDLActivity {
         System.exit(status);
     }
 
-    /**
-     * The orientations SDL may turn a title's window to: both landscapes, never portrait. SDL
-     * asks the activity for a rotation each time it creates a resizable window (the runtime's
-     * game window is one), and with no list of orientations it asks for every rotation, which
-     * would override the manifest's sensorLandscape and let a phone turned upright show the
-     * title's 480x272 picture sideways.
-     */
-    static final String LANDSCAPE_ORIENTATIONS = "LandscapeLeft LandscapeRight";
+    /** SDL asks for fullUser on a resizable window that allows both orientations (#5862). */
+    static final String TITLE_ORIENTATIONS = "LandscapeLeft LandscapeRight Portrait PortraitUpsideDown";
 
-    /**
-     * SDL's request for the window's rotation, always with {@link #LANDSCAPE_ORIENTATIONS}, unless
-     * the device is a handheld held one way up.
-     */
     @Override
     public void setOrientationBis(int w, int h, boolean resizable, String hint) {
         if (NakagawaHost.holdHandheldLandscape(this)) return;
-        super.setOrientationBis(w, h, resizable, LANDSCAPE_ORIENTATIONS);
+        super.setOrientationBis(w, h, resizable, TITLE_ORIENTATIONS);
+    }
+
+    private boolean mResumed, mPlaying, mFocusHeld;
+    private int[] mEdges = new int[0];
+    private final AudioFocusRequest mFocus = new AudioFocusRequest.Builder(
+            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT).build();
+
+    /** Called by the title's SDL thread when play or the touch layout changes. */
+    public void setPlayState(boolean playing, int[] edges) {
+        runOnUiThread(() -> {
+            mPlaying = playing;
+            mEdges = edges;
+            applyPlayState();
+        });
+    }
+
+    private void applyPlayState() {
+        boolean active = mResumed && mPlaying;
+        if (active != mFocusHeld) {
+            AudioManager audio = getSystemService(AudioManager.class);
+            if (!active) {
+                audio.abandonAudioFocusRequest(mFocus);
+                mFocusHeld = false;
+            } else {
+                mFocusHeld = audio.requestAudioFocus(mFocus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+                if (!mFocusHeld) Log.w(NakagawaHost.TAG, "Android denied audio focus");
+            }
+        }
+        ArrayList<Rect> rects = new ArrayList<>();
+        if (active) {
+            for (int i = 0; i < mEdges.length; i += 4) {
+                rects.add(new Rect(mEdges[i], mEdges[i + 1], mEdges[i + 2], mEdges[i + 3]));
+            }
+        }
+        if (mSurface != null) mSurface.setSystemGestureExclusionRects(rects);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        mResumed = true;
+        applyPlayState();
+    }
+
+    @Override
+    protected void onPause() {
+        mResumed = false;
+        applyPlayState();
+        super.onPause();
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        if (mSurface != null && event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            mSurface.requestUnbufferedDispatch(event);
+        }
+        return super.dispatchTouchEvent(event);
     }
 
     /** SDL3 always; a library the APK ships by name, while SDL dlopen()s a built one by path. */

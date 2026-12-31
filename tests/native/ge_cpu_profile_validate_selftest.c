@@ -332,9 +332,9 @@ static void build_lists(void) {
     prim(4, 5, tris);
     W(0x17, 0);
     W(0x12, VT_TRANSFORM);
-    prim(7, 3, tris);                                    /* reserved type: no primitives */
+    prim(7, 3, tris);                                    /* goes on with the indexed strip */
     prim(3, 0, tris);
-    prim(4, 2, strip);                                   /* strip too short for a triangle */
+    prim(4, 2, strip + 2u * VSTRIDE);                    /* strip too short for a triangle */
     W(0x01, patch);
     W(0x36, (2u << 8) | 2u);                             /* PATCHDIVISION 2x2 */
     W(0x37, 0);                                          /* PATCHPRIMITIVE triangles */
@@ -344,6 +344,11 @@ static void build_lists(void) {
     W(0x37, 2);                                          /* PATCHPRIMITIVE points */
     W(0x06, 0x0404);                                     /* SPLINE 4x4 */
     W(0x12, VT_THROUGH);
+    prim(7, 1, t_points);                                /* after a vertex behind the eye: no primitives */
+    W(0x12, VT_TRANSFORM);
+    prim(2, 1, strip);
+    W(0x12, VT_THROUGH);
+    prim(7, 1, t_points);                                /* goes on with the transform-mode line strip */
     prim(0, 3, t_points);
     prim(1, 5, t_lines);
     prim(2, 4, t_line_strip);
@@ -351,7 +356,7 @@ static void build_lists(void) {
     prim(4, 6, t_strip);
     prim(5, 5, t_fan);
     prim(6, 5, t_sprites);
-    prim(7, 2, t_points);
+    prim(7, 2, t_points);                                /* goes on with the odd sprite corner */
     W(0x12, VT_THROUGH | VT_INDEX16);
     W(0x02, INDICES + 16u);
     prim(4, 4, t_strip);
@@ -509,7 +514,7 @@ static void test_ge_vram_depth_bit13_absolute_xor(void) {
 }
 
 /* ---- Texture mip levels (#1373) ----
- * A through-mode sprite samples an 8x8 8888 texture whose levels 0-3 are one colour each,
+ * A through-mode sprite or triangle strip samples an 8x8 8888 texture whose levels 0-3 are one colour each,
  * so the colour drawn names the level the sampler chose. Level 1 stores its 4 texels per
  * row in a buffer 8 wide with magenta beyond them, which only a sampler ignoring that
  * level's own buffer width reaches. Levels 2 and 3 use buffer width 4: a linear texture's
@@ -540,15 +545,12 @@ static void mip_fill_texture(void) {
     }
 }
 
-/* Draw the texture (UV 0-8) onto a size x size sprite; return the one RGB colour the sprite
- * holds (framebuffer alpha is the stencil, which these draws leave alone), or 0 when it is
- * not uniform or the list did not end. */
-/* The route that submits the textured draw (#1373): PRIM, a BEZIER patch or immediate vertices.
- * Each reaches the sampler through its own entry in ge.c, and each must reach the mip-use count. */
-enum { MIP_ROUTE_PRIM, MIP_ROUTE_PATCH, MIP_ROUTE_IMMEDIATE };
+/* Each route into the sampler must reach the mip-use count (#1373). */
+enum { MIP_ROUTE_PRIM, MIP_ROUTE_STRIP, MIP_ROUTE_LARGE, MIP_ROUTE_PATCH, MIP_ROUTE_IMMEDIATE };
 
+/* Return the RGB colour of the size x size window, or 0 if it is not uniform. */
 static uint32_t mip_draw_route(int route, uint32_t max_level, uint32_t level_word,
-                               uint32_t min_filter, unsigned size) {
+                               uint32_t filter, unsigned size) {
     const float verts[10] = { 0.0f, 0.0f, (float)MIP_X, (float)MIP_Y, 0.0f,
                               8.0f, 8.0f, (float)(MIP_X + size), (float)(MIP_Y + size), 0.0f };
     memcpy(SR_HOST(MIP_VERTS), verts, sizeof verts);
@@ -572,7 +574,7 @@ static uint32_t mip_draw_route(int route, uint32_t max_level, uint32_t level_wor
     }
     W(0xC2, max_level << 16);               /* TEXMODE: highest level, unswizzled */
     W(0xC3, 3u);                            /* TEXFORMAT 8888 */
-    W(0xC6, min_filter);                    /* TEXFILTER, magnification nearest */
+    W(0xC6, filter);                        /* TEXFILTER */
     W(0xC7, 0u);                            /* TEXWRAP repeat */
     W(0xC8, level_word);                    /* TEXLEVEL */
     W(0xC9, 3u | 0x100u);                   /* TEXFUNC replace, RGBA */
@@ -601,10 +603,19 @@ static uint32_t mip_draw_route(int route, uint32_t max_level, uint32_t level_wor
         W(0xF7, (7u << 8) | 0xFFu | flags);                  /* second corner flushes the sprite */
     } else {
         W(0x12, 3u | (3u << 7) | (1u << 23));   /* float UV and position, through mode */
-        prim(6u, 2u, MIP_VERTS);
+        if (route == MIP_ROUTE_STRIP || route == MIP_ROUTE_LARGE) {
+            const float side = route == MIP_ROUTE_LARGE ? 6144.0f : (float)size;
+            const float x = MIP_X, y = MIP_Y;
+            const float strip[20] = { 0, 0, x, y, 0,         8, 0, x + side, y, 0,
+                                      0, 8, x, y + side, 0,  8, 8, x + side, y + side, 0 };
+            memcpy(SR_HOST(MIP_VERTS), strip, sizeof strip);
+            prim(4u, 4u, MIP_VERTS);
+        } else {
+            prim(6u, 2u, MIP_VERTS);
+        }
     }
     W(0x0C, 0u);
-    if (ge_run_list(MIP_LIST, 0) != 0) return 0u;
+    expect(ge_run_list(MIP_LIST, 0) == 0, "mip_draw", "list did not reach END");
     uint32_t first = MEM_R32(MIP_FB + (MIP_Y * 512u + MIP_X) * 4u) & 0x00FFFFFFu;
     for (unsigned y = 0; y < size; y++)
         for (unsigned x = 0; x < size; x++)
@@ -613,9 +624,130 @@ static uint32_t mip_draw_route(int route, uint32_t max_level, uint32_t level_wor
     return first;
 }
 
-static uint32_t mip_draw(uint32_t max_level, uint32_t level_word, uint32_t min_filter,
-                         unsigned size) {
-    return mip_draw_route(MIP_ROUTE_PRIM, max_level, level_word, min_filter, size);
+/* ---- Sprites clamped to the scissor (#3407, path 5) ----
+ * A through-mode sprite shades only the pixels the scissor and the target let it write: the
+ * pixels drawn are the same as with the full-screen scissor, nothing is written outside the
+ * scissor, and the sprite's other pixels are never shaded (ge_sprite_selftest_shaded_pixels). */
+#define SCIS_LIST  0x08170000u
+#define SCIS_VERTS 0x08174000u
+#define SCIS_TEX   0x08178000u
+#define SCIS_FB    0x04150000u
+#define SCIS_SIZE  64u
+
+uint64_t ge_sprite_selftest_shaded_pixels(void);
+
+/* Draw a SCIS_SIZE-square textured sprite at (x, y) under the scissor (x1,y1)-(x2,y2), after
+ * zeroing the 128x128 framebuffer corner; returns the pixels it shaded, or UINT64_MAX when the
+ * list did not end. */
+static uint64_t scissor_sprite_draw(float x, float y, unsigned x1, unsigned y1, unsigned x2,
+                                    unsigned y2) {
+    const float verts[10] = { 0.0f, 0.0f, x, y, 0.0f,
+                              16.0f, 16.0f, x + (float)SCIS_SIZE, y + (float)SCIS_SIZE, 0.0f };
+    memcpy(SR_HOST(SCIS_VERTS), verts, sizeof verts);
+    for (unsigned row = 0; row < 128u; row++)
+        for (unsigned col = 0; col < 128u; col++)
+            MEM_W32(SCIS_FB + (row * 512u + col) * 4u, 0u);
+    s_pc = SCIS_LIST;
+    W(0x10, 0x080000u);                     /* BASE */
+    W(0x9C, SCIS_FB & 0x00FFFFFFu);         /* FRAMEBUFPTR */
+    W(0x9D, 512u);
+    W(0xD2, 3u);                            /* 8888 */
+    W(0xD4, (y1 << 10) | x1);               /* SCISSOR1 */
+    W(0xD5, (y2 << 10) | x2);               /* SCISSOR2 */
+    W(0xD3, 0u);                            /* not clear mode */
+    W(0x21, 0u); W(0x22, 0u); W(0x23, 0u); W(0x24, 0u); W(0x27, 0u); W(0x28, 0u);
+    W(0xA0, SCIS_TEX & 0x00FFFFFFu);        /* TEXADDR0 */
+    W(0xA8, ((SCIS_TEX >> 8) & 0x00FF0000u) | 16u);
+    W(0xB8, (4u << 8) | 4u);                /* TEXSIZE0 16x16 */
+    W(0xC2, 0u);                            /* TEXMODE: one level, unswizzled */
+    W(0xC3, 3u);                            /* TEXFORMAT 8888 */
+    W(0xC6, 1u | (1u << 8));                /* TEXFILTER linear, both ways */
+    W(0xC7, 0u);                            /* TEXWRAP repeat */
+    W(0xC8, 0u);
+    W(0xC9, 3u | 0x100u);                   /* TEXFUNC replace, RGBA */
+    W(0x1E, 1u);                            /* TEXTUREMAPENABLE */
+    W(0x12, 3u | (3u << 7) | (1u << 23));   /* float UV and position, through mode */
+    prim(6u, 2u, SCIS_VERTS);
+    W(0x0C, 0u);
+    uint64_t before = ge_sprite_selftest_shaded_pixels();
+    if (ge_run_list(SCIS_LIST, 0) != 0) return UINT64_MAX;
+    return ge_sprite_selftest_shaded_pixels() - before;
+}
+
+static void test_ge_sprite_scissor_clamp(void) {
+    for (unsigned v = 0; v < 16u; v++)
+        for (unsigned u = 0; u < 16u; u++)
+            MEM_W32(SCIS_TEX + (v * 16u + u) * 4u,
+                    0xFF000000u | (u * 0x11u) | ((v * 0x11u) << 8) | (((u ^ v) * 0x0Fu) << 16));
+    static uint32_t full[128u * 128u];
+    uint64_t shaded = scissor_sprite_draw(20.0f, 24.0f, 0u, 0u, 479u, 271u);
+    char detail[160];
+    snprintf(detail, sizeof detail, "full scissor shaded %" PRIu64 " pixels, expected %u",
+             shaded, SCIS_SIZE * SCIS_SIZE);
+    expect(shaded == (uint64_t)SCIS_SIZE * SCIS_SIZE, "sprite_scissor_clamp", detail);
+    for (unsigned row = 0; row < 128u; row++)
+        for (unsigned col = 0; col < 128u; col++)
+            full[row * 128u + col] = MEM_R32(SCIS_FB + (row * 512u + col) * 4u);
+
+    static const struct { unsigned x1, y1, x2, y2; uint64_t want; const char *name; } cases[] = {
+        { 30u, 40u, 45u, 50u, 16u * 11u, "inside the sprite" },
+        { 0u, 0u, 23u, 27u, 4u * 4u, "over the sprite's top-left corner" },
+        { 70u, 80u, 127u, 127u, 14u * 8u, "over the sprite's bottom-right corner" },
+        { 100u, 100u, 120u, 120u, 0u, "beside the sprite" },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        shaded = scissor_sprite_draw(20.0f, 24.0f, cases[i].x1, cases[i].y1, cases[i].x2,
+                                     cases[i].y2);
+        snprintf(detail, sizeof detail, "scissor %s shaded %" PRIu64 " pixels, expected %" PRIu64,
+                 cases[i].name, shaded, cases[i].want);
+        expect(shaded == cases[i].want, "sprite_scissor_clamp", detail);
+        unsigned wrong = 0u;
+        for (unsigned row = 0; row < 128u; row++) {
+            for (unsigned col = 0; col < 128u; col++) {
+                int inside = col >= cases[i].x1 && col <= cases[i].x2 &&
+                             row >= cases[i].y1 && row <= cases[i].y2;
+                uint32_t want = inside ? full[row * 128u + col] : 0u;
+                if (MEM_R32(SCIS_FB + (row * 512u + col) * 4u) != want) wrong++;
+            }
+        }
+        snprintf(detail, sizeof detail, "scissor %s: %u pixels differ from the full-scissor draw "
+                 "inside it, or are written outside it", cases[i].name, wrong);
+        expect(wrong == 0u, "sprite_scissor_clamp", detail);
+    }
+}
+
+/* A transform-mode sprite with w 1 at 100.5 to 112.5 covers 12 pixels. With 12 texels it keeps the pixels' edges, so
+ * the first pixel reads the first texel, also when float maths made the 12 a hair too large (13/256 and 25/256 times
+ * 256). With more texels than pixels it keeps the distance from its corner to the first pixel's centre (#2808). */
+static void test_ge_sprite_one_to_one(void) {
+    static const struct { float a, b, ca, cb; int low, step; const char *name; } cases[] = {
+        { 100.5f, 112.5f, 13.0f, 25.0f, 13, 1, "12 texels" },
+        { 100.5f, 112.5f, 12.999999f, 25.0f, 13, 1, "a hair over 12 texels" },
+        { 112.5f, 100.5f, 25.0f, 12.999999f, 13, 1, "the corners the other way round" },
+        { 100.5f, 112.5f, 25.0f, 12.999999f, 24, -1, "mirrored" },
+    };
+    char detail[160];
+    for (int columns = 0; columns < 2; columns++) {
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            int first = 0, end = 0, wrong = 0;
+            float from = 0.0f, to = 0.0f;
+            ge_sprite_span(cases[i].a, 1.0f, cases[i].b, 1.0f, 1, columns, cases[i].ca, cases[i].cb, &first, &end, &from, &to);
+            for (int k = 0; k < 12; k++) {
+                const float at = from + (to - from) * ((float)k + 0.5f) / 12.0f;
+                wrong += (int)floorf(at) != cases[i].low + k * cases[i].step;
+            }
+            snprintf(detail, sizeof detail, "%s: pixels %d to %d, coordinate %.7f to %.7f, %d wrong texels",
+                     cases[i].name, first, end, (double)from, (double)to, wrong);
+            expect(first == 100 && end == 112 && !wrong, "sprite_one_to_one", detail);
+        }
+        /* An eighth of a texel more than 12 is a shrinking texture: half a pixel's step before the corner's texel. */
+        int first = 0, end = 0;
+        float from = 0.0f, to = 0.0f;
+        ge_sprite_span(100.5f, 1.0f, 112.5f, 1.0f, 1, columns, 12.875f, 25.0f, &first, &end, &from, &to);
+        snprintf(detail, sizeof detail, "12.125 texels: coordinate %.7f to %.7f", (double)from, (double)to);
+        expect(fabsf(from - (12.875f - 12.125f / 24.0f)) < 1e-4f && fabsf(to - (25.0f - 12.125f / 24.0f)) < 1e-4f,
+               "sprite_one_to_one", detail);
+    }
 }
 
 /* The mip-use count is the evidence that a title enables mipmapping (#1373), so a route that
@@ -649,7 +781,250 @@ static void test_ge_mip_use_trace_routes(void) {
            "the GE mip: line was not printed exactly once");
 }
 
-static void test_ge_texture_mip_levels(void) {
+/* ---- Projected texture coordinates (#5673) ----
+ *
+ * Texture map mode 1 gives s, t and q from a matrix. Each case draws a quad of two triangles whose
+ * q changes along x, over a 256 x 8 texture whose texel holds its own u and v, and checks every
+ * pixel against s / q and t / q worked out at that pixel's centre; where q is zero or below, the
+ * PSP takes the last texel (the public pspautotests recording gpu/texmtx/negq). The same formula
+ * is checked across a line and at points. Every vertex lands on the 1/16 pixel grid. */
+#define PRJ_LIST  0x08116000u
+#define PRJ_VERTS 0x08118000u
+#define PRJ_TEX   0x08320000u
+#define PRJ_FB    0x04150000u
+#define PRJ_TW    256u
+#define PRJ_TH    8u
+#define PRJ_ROWS  16u
+#define PRJ_NONE  0xFF00FF00u   /* the target before the draw: no texel has a green of 255 */
+
+typedef struct {
+    const char *name;
+    float s1, s0, q1, q0;     /* s = s1 * x + s0, q = q1 * x + q0, t = 1/2 + y/2 */
+    float w1;                 /* clip w = 1 + w1 * (x + 1) */
+    float near_x;             /* pixels whose x lies below this are cut by the near plane */
+    uint32_t type;            /* 4 a strip of two triangles, 1 a line, 0 points */
+    uint32_t wrap;            /* TEXWRAP: 0x101 clamps both axes */
+} ProjCase;
+
+static void proj_draw(const ProjCase *c) {
+    static const float identity43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    const float tgen[12] = { c->s1, 0, c->q1,  0, 0.5f, 0,  0, 0, 0,  c->s0, 0.5f, c->q0 };
+    /* w = 1 + w1 + w1 x; z puts the near plane (z + w = 0) at near_x. */
+    const float cz = c->near_x > -1.0f ? -(1.0f + c->w1 + c->w1 * c->near_x) : 0.0f;
+    const float proj[16] = { 1, 0, 0, c->w1,  0, 1, 0, 0,  0, 0, 0, 0,  0, 0, cz, 1.0f + c->w1 };
+    const unsigned count = c->type == 0u ? 9u : c->type == 1u ? 2u : 4u;
+    for (unsigned i = 0; i < count; i++) {
+        float v[3] = { (i & 1u) ? 1.0f : -1.0f, (i & 2u) ? 1.0f : -1.0f, 0.0f };
+        if (c->type == 0u) v[0] = -0.875f + 0.21f * (float)i;
+        if (c->type != 4u) v[1] = 0.0625f;
+        memcpy(SR_HOST(PRJ_VERTS + i * 12u), v, sizeof v);
+    }
+    for (uint32_t i = 0; i < 256u * PRJ_ROWS; i++) MEM_W32(PRJ_FB + i * 4u, PRJ_NONE);
+    s_pc = PRJ_LIST;
+    W(0x10, 0x080000); W(0x13, 0);
+    W(0x9C, PRJ_FB & 0xFFFFFFu); W(0x9D, ((PRJ_FB >> 8) & 0xFF0000u) | 256u);
+    W(0xD2, 3); W(0xD3, 0);
+    W(0xD4, 0); W(0xD5, ((PRJ_ROWS - 1u) << 10) | 255u);
+    W(0xD6, 0); W(0xD7, 0xFFFF);
+    W(0x1C, 1); W(0x1D, 0); W(0x17, 0); W(0x1F, 0);
+    for (uint32_t r = 0x20; r <= 0x28; r++) W(r, 0);
+    W(0xE7, 1); W(0xE8, 0); W(0xE9, 0); W(0x50, 1);
+    W(0x42, f24(128.0f)); W(0x43, f24(8.0f)); W(0x44, f24(100.0f));   /* x -1..1 over columns 0..255 */
+    W(0x45, f24(128.0f)); W(0x46, f24(8.0f)); W(0x47, f24(30000.0f));
+    W(0x4C, 0); W(0x4D, 0);
+    matrix(0x3A, 0x3B, identity43, 12);
+    matrix(0x3C, 0x3D, identity43, 12);
+    matrix(0x3E, 0x3F, proj, 16);
+    matrix(0x40, 0x41, tgen, 12);
+    W(0xA0, PRJ_TEX & 0xFFFFFFu); W(0xA8, ((PRJ_TEX >> 8) & 0xFF0000u) | PRJ_TW);
+    W(0xB8, (3u << 8) | 8u);
+    W(0xC0, 1); W(0xC2, 0); W(0xC3, 3); W(0xC6, 0); W(0xC7, c->wrap); W(0xC8, 0);
+    W(0xC9, 3u | 0x100u); W(0xCB, 0);
+    W(0x54, 0xFFFFFF); W(0x55, 0xFFFFFF); W(0x58, 0xFF);
+    W(0x1E, 1);
+    W(0x12, 3u << 7);                                /* float position, transform mode */
+    prim(c->type, count, PRJ_VERTS);
+    W(0x0C, 0);
+    expect(ge_run_list(PRJ_LIST, 0) == 0, c->name, "list did not reach END");
+}
+
+static double proj_texel(double num, double q, uint32_t size, uint32_t clamped) {
+    double f = num / q * (double)size;
+    if (!clamped) f -= floor(f / (double)size) * (double)size;
+    return f < 0.0 ? 0.0 : f > (double)size - 0.5 ? (double)size - 0.5 : f;
+}
+
+/* Whether `got` is the texel that holds coordinate `f`, or the next one within rounding of it. */
+static int proj_texel_is(uint32_t got, double f) {
+    return got == (uint32_t)floor(f - 0.005 < 0.0 ? 0.0 : f - 0.005) || got == (uint32_t)floor(f + 0.005);
+}
+
+static void test_ge_projected_texture(void) {
+    static const ProjCase cases[] = {
+        { "projected_texture[in-front]", 0.5f, 0.5f, 1.0f, 1.5f, 0.0f, -2.0f, 4u, 0x101u },
+        { "projected_texture[repeat]", 3.0f, 0.5f, 1.0f, 1.5f, 0.0f, -2.0f, 4u, 0u },
+        { "projected_texture[crossing]", 0.125f, 0.125f, 1.0f, 0.25f, 0.0f, -2.0f, 4u, 0x101u },
+        { "projected_texture[crossing, repeat]", 0.125f, 0.125f, -1.0f, 0.25f, 0.0f, -2.0f, 4u, 0u },
+        { "projected_texture[behind]", 0.5f, 0.5f, 1.0f, -2.0f, 0.0f, -2.0f, 4u, 0x101u },
+        { "projected_texture[perspective]", 0.5f, 0.5f, 1.0f, 1.5f, 0.5f, -2.0f, 4u, 0x101u },
+        { "projected_texture[perspective, crossing]", 0.125f, 0.125f, 1.0f, 0.25f, 0.5f, -2.0f, 4u, 0x101u },
+        { "projected_texture[near plane]", 0.5f, 0.5f, 1.0f, 1.5f, 0.5f, -1.0f / 3.0f, 4u, 0x101u },
+        { "projected_texture[parallel]", 0.5f, 0.5f, 0.0f, 2.0f, 0.5f, -2.0f, 4u, 0x101u },
+        { "projected_texture[line]", 0.5f, 0.5f, 1.0f, 1.5f, 0.0f, -2.0f, 1u, 0x101u },
+        { "projected_texture[line, crossing]", 0.125f, 0.125f, 1.0f, 0.25f, 0.5f, -2.0f, 1u, 0x101u },
+        { "projected_texture[points]", 0.125f, 0.125f, 1.0f, 0.25f, 0.0f, -2.0f, 0u, 0x101u },
+    };
+    for (uint32_t v = 0; v < PRJ_TH; v++)
+        for (uint32_t u = 0; u < PRJ_TW; u++)
+            MEM_W32(PRJ_TEX + (v * PRJ_TW + u) * 4u, 0xFF000000u | u | (v << 8));
+    for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        const ProjCase *c = &cases[k];
+        proj_draw(c);
+        unsigned drawn = 0, wrong = 0, behind = 0;
+        char what[200] = "";
+        for (uint32_t y = 0; y < PRJ_ROWS; y++)
+            for (uint32_t px = 0; px < 256u; px++) {
+                const uint32_t got = MEM_R32(PRJ_FB + (y * 256u + px) * 4u);
+                /* The pixel's centre in clip space over w, and the x and y it came from; a point
+                 * samples its own vertex. */
+                double n = ((double)px + 0.5 - 128.0) / 128.0, m = ((double)y + 0.5 - 8.0) / 8.0;
+                if (c->type != 4u) m = 0.0625;
+                double x = n * (1.0 + c->w1) / (1.0 - n * c->w1);
+                if (c->type == 0u) x = -0.875 + 0.21 * floor((x + 0.875) / 0.21 + 0.5);
+                const double w = 1.0 + c->w1 + c->w1 * x, yy = c->type == 4u ? m * w : m;
+                if (got == PRJ_NONE) {
+                    if (c->type == 4u && x > (c->near_x > -1.0f ? c->near_x : -1.0f) + 0.02 && x < 0.98 &&
+                        fabs(yy) < 0.98 && !wrong++)
+                        snprintf(what, sizeof what, "pixel (%u,%u) was not drawn", (unsigned)px, (unsigned)y);
+                    continue;
+                }
+                drawn++;
+                const double q = c->q1 * x + c->q0;
+                if (fabs(q) < 0.004) continue;       /* q = 0 passes through this pixel */
+                double u = 255.5, v = 7.5;           /* behind the projection: the last texel */
+                if (q > 0.0) {
+                    u = proj_texel(c->s1 * x + c->s0, q, PRJ_TW, c->wrap & 1u);
+                    v = proj_texel(0.5 * yy + 0.5, q, PRJ_TH, (c->wrap >> 8) & 1u);
+                } else {
+                    behind++;
+                }
+                if ((!proj_texel_is(got & 0xFFu, u) || !proj_texel_is((got >> 8) & 0xFFu, v)) && !wrong++)
+                    snprintf(what, sizeof what, "pixel (%u,%u) shows texel (%u,%u), s/q and t/q there give (%.2f,%.2f)",
+                             (unsigned)px, (unsigned)y, (unsigned)(got & 0xFFu), (unsigned)((got >> 8) & 0xFFu), u, v);
+            }
+        char all[256];
+        snprintf(all, sizeof all, "%u of %u pixels wrong, the first: %s", wrong, drawn, what);
+        expect(wrong == 0u, c->name, all);
+        expect(drawn >= (c->type == 0u ? 9u : c->type == 1u ? 120u : 900u), c->name, "too little drawn to compare");
+        if (c->q0 < c->q1 || c->q1 < 0.0f) expect(behind > 0u, c->name, "no pixel behind the projection");
+    }
+    /* A matrix whose q row gives 0 for every vertex keeps q = 1, as before #5673 (unmeasured). */
+    const ProjCase flat = { "projected_texture[no q row]", 0.5f, 0.5f, 0.0f, 0.0f, 0.0f, -2.0f, 4u, 0x101u };
+    proj_draw(&flat);
+    const uint32_t mid = MEM_R32(PRJ_FB + (8u * 256u + 128u) * 4u);
+    expect((mid & 0xFFu) == 128u, flat.name, "a matrix that leaves q at 0 does not sample s itself");
+    printf("PROJECTED_TEXTURE cases=%u\n", (unsigned)(sizeof cases / sizeof cases[0]) + 1u);
+}
+
+/* ---- Textures declared larger than 512 (#5675) ----
+ *
+ * The coordinates follow the size TEXSIZE declares, but the GE reads 512 texels a side: a clamped
+ * axis repeats texel 511 past it (the public pspautotests recording gpu/textures/size) and a
+ * repeating one takes the index modulo 512. The texture's rows and columns past 511 hold a colour
+ * no pixel may show. */
+#define TSZ_LIST  0x08116000u
+#define TSZ_VERTS 0x08118000u
+#define TSZ_TEX   0x08800000u
+#define TSZ_FB    0x04150000u
+#define TSZ_STRAY 0xFFFF00FFu
+
+static void test_ge_texture_declared_size(void) {
+    static const struct {
+        const char *name;
+        uint32_t wlog2, hlog2, wrap;
+        int along_v, xform;       /* the coordinate that runs over the declared size; transform mode */
+        uint32_t filter;
+    } cases[] = {
+        { "declared_size[1024x1 clamp]", 10u, 0u, 0x101u, 0, 0, 0u },
+        { "declared_size[1024x1 clamp, linear]", 10u, 0u, 0x101u, 0, 0, 0x101u },
+        { "declared_size[1024x1 repeat]", 10u, 0u, 0u, 0, 0, 0u },
+        { "declared_size[1x1024 clamp]", 0u, 10u, 0x101u, 1, 0, 0u },
+        { "declared_size[1x1024 repeat]", 0u, 10u, 0u, 1, 0, 0u },
+        { "declared_size[32768x1 clamp]", 15u, 0u, 0x101u, 0, 0, 0u },
+        { "declared_size[1024x1 clamp, transform]", 10u, 0u, 0x101u, 0, 1, 0u },
+        { "declared_size[512x1 clamp]", 9u, 0u, 0x101u, 0, 0, 0u },
+    };
+    static const float identity43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    static const float identity44[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        const uint32_t w = 1u << cases[k].wlog2, h = 1u << cases[k].hlog2;
+        const uint32_t bufw = w < 4u ? 4u : w > 1024u ? 1024u : w;
+        const uint32_t rows = h > 1024u ? 1024u : h, size = cases[k].along_v ? h : w;
+        for (uint32_t y = 0; y < rows; y++)
+            for (uint32_t x = 0; x < bufw; x++) {
+                const uint32_t i = cases[k].along_v ? y : x;
+                MEM_W32(TSZ_TEX + (y * bufw + x) * 4u, i > 511u ? TSZ_STRAY : 0xFF000000u | (i & 0xFFu) | ((i >> 8) << 8));
+            }
+        for (uint32_t i = 0; i < 256u * 2u; i++) MEM_W32(TSZ_FB + i * 4u, 0u);
+        const float s1 = cases[k].xform ? 1.0f : (float)size;
+        const float x0 = cases[k].xform ? -1.0f : 0.0f, x1 = cases[k].xform ? 1.0f : 256.0f;
+        const float y0 = cases[k].xform ? -1.0f : 0.0f, y1 = cases[k].xform ? 1.0f : 2.0f;
+        for (unsigned i = 0; i < 4u; i++) {
+            const float a = (i & 1u) ? s1 : 0.0f;
+            const float v[5] = { cases[k].along_v ? 0.0f : a, cases[k].along_v ? a : 0.0f,
+                                 (i & 1u) ? x1 : x0, (i & 2u) ? y1 : y0, 0.0f };
+            memcpy(SR_HOST(TSZ_VERTS + i * 20u), v, sizeof v);
+        }
+        s_pc = TSZ_LIST;
+        W(0x10, 0x080000); W(0x13, 0);
+        W(0x9C, TSZ_FB & 0xFFFFFFu); W(0x9D, ((TSZ_FB >> 8) & 0xFF0000u) | 256u);
+        W(0xD2, 3); W(0xD3, 0);
+        W(0xD4, 0); W(0xD5, (1u << 10) | 255u);
+        W(0xD6, 0); W(0xD7, 0xFFFF);
+        W(0x1C, 1); W(0x1D, 0); W(0x17, 0); W(0x1F, 0);
+        for (uint32_t r = 0x20; r <= 0x28; r++) W(r, 0);
+        W(0xE7, 1); W(0xE8, 0); W(0xE9, 0); W(0x50, 1);
+        W(0x42, f24(128.0f)); W(0x43, f24(1.0f)); W(0x44, f24(100.0f));
+        W(0x45, f24(128.0f)); W(0x46, f24(1.0f)); W(0x47, f24(30000.0f));
+        W(0x4C, 0); W(0x4D, 0);
+        matrix(0x3A, 0x3B, identity43, 12);
+        matrix(0x3C, 0x3D, identity43, 12);
+        matrix(0x3E, 0x3F, identity44, 16);
+        W(0x48, f24(1.0f)); W(0x49, f24(1.0f)); W(0x4A, 0); W(0x4B, 0);
+        W(0xA0, TSZ_TEX & 0xFFFFFFu); W(0xA8, ((TSZ_TEX >> 8) & 0xFF0000u) | bufw);
+        W(0xB8, (cases[k].hlog2 << 8) | cases[k].wlog2);
+        W(0xC0, 0); W(0xC2, 0); W(0xC3, 3); W(0xC6, cases[k].filter); W(0xC7, cases[k].wrap); W(0xC8, 0);
+        W(0xC9, 3u | 0x100u); W(0xCB, 0);
+        W(0x1E, 1);
+        W(0x12, 3u | (3u << 7) | (cases[k].xform ? 0u : 1u << 23));
+        prim(4u, 4u, TSZ_VERTS);
+        W(0x0C, 0);
+        expect(ge_run_list(TSZ_LIST, 0) == 0, cases[k].name, "list did not reach END");
+        unsigned wrong = 0;
+        char what[160] = "";
+        for (uint32_t px = 0; px < 256u; px++) {
+            const uint32_t got = MEM_R32(TSZ_FB + px * 4u) & 0xFFFFFFu;   /* alpha keeps the stencil */
+            /* Texel floor(u); linear: the tap floor(u - 0.5) and, at a step of 2, half the next one. */
+            const double u = ((double)px + 0.5) * (double)size / 256.0;
+            const int clamped = cases[k].wrap != 0u;
+            int texel = (int)floor(cases[k].filter ? u - 0.5 : u), next = texel + 1;
+            texel = clamped ? (texel > 511 ? 511 : texel) : texel & 511;
+            next = clamped ? (next > 511 ? 511 : next) : next & 511;
+            int r = texel & 0xFF, g = texel >> 8;
+            if (cases[k].filter) { r = (r + (next & 0xFF)) / 2; g = (g + (next >> 8)) / 2; }
+            const uint32_t want = (uint32_t)r | ((uint32_t)g << 8);
+            if (got != want && !wrong++)
+                snprintf(what, sizeof what, "pixel %u shows %06x, texel %d is %06x", (unsigned)px, (unsigned)got,
+                         texel, (unsigned)want);
+        }
+        char all[200];
+        snprintf(all, sizeof all, "%u of 256 pixels wrong, the first: %s", wrong, what);
+        expect(wrong == 0u, cases[k].name, all);
+    }
+    printf("TEXTURE_DECLARED_SIZE cases=%u\n", (unsigned)(sizeof cases / sizeof cases[0]));
+}
+
+static void test_ge_texture_mip_levels(int route, const char *shape) {
     enum { RED = 0, GREEN = 1, BLUE = 2 };
     static const struct {
         const char *name;
@@ -680,11 +1055,11 @@ static void test_ge_texture_mip_levels(void) {
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         uint32_t want = (cases[i].level >= 0 ? k_mip_color[cases[i].level] : 0x007F7Fu) & 0x00FFFFFFu;
         unsigned long mip_before = g_ge_mip_draws;
-        uint32_t got = mip_draw(cases[i].max_level, cases[i].level_word, cases[i].min_filter,
-                                cases[i].size);
+        uint32_t got = mip_draw_route(route, cases[i].max_level, cases[i].level_word,
+                                      cases[i].min_filter, cases[i].size);
         char detail[128];
-        snprintf(detail, sizeof detail, "sprite colour 0x%08" PRIx32 ", expected 0x%08" PRIx32,
-                 got, want);
+        snprintf(detail, sizeof detail, "%s colour 0x%08" PRIx32 ", expected 0x%08" PRIx32,
+                 shape, got, want);
         expect(got == want, cases[i].name, detail);
         /* The run's mip-use trace counts exactly the draws that sample levels: a mip filter and a
          * highest level above 0. It is the evidence that a title enables mipmapping (#1373). */
@@ -693,13 +1068,39 @@ static void test_ge_texture_mip_levels(void) {
                  g_ge_mip_draws - mip_before, mip_expected);
         expect(g_ge_mip_draws - mip_before == mip_expected, "mip_use_trace", detail);
     }
-    printf("MIP cases=%u (software rasterizer)\n", (unsigned)(sizeof cases / sizeof cases[0]));
+    printf("MIP cases=%u (%s)\n", (unsigned)(sizeof cases / sizeof cases[0]), shape);
 }
 
-/* The depth-surface span is cached per (base, stride) because every CPU VRAM access asks for it
- * (#1296). Six surfaces cycled through a smaller cache must keep returning their own bounds, each
- * the exact XOR image of the surface's even addresses (widened by at most one byte per end), and an
- * unsupported stride must stay refused after a cached success for the same base. */
+/* PSP-GE-MIP-001 uses solid colours. These checks preserve the software GE's filter
+ * choice and wide edges, neither of which that PSP recording measures. */
+static void test_ge_triangle_filters(void) {
+    static const uint32_t filters[] = { 0u, 0x101u, 1u, 0x100u };
+    static const unsigned sizes[] = { 4u, 16u };
+    uint32_t tile[4][16 * 16];
+    for (unsigned i = 0; i < 64u; i++)
+        MEM_W32(MIP_TEX + i * 4u, 0xFF000001u + i * 0x030201u);
+    for (unsigned s = 0; s < 2u; s++) {
+        const unsigned size = sizes[s], minified = size < 8u;
+        for (unsigned f = 0; f < 4u; f++) {
+            mip_draw_route(MIP_ROUTE_STRIP, 0u, 0u, filters[f], size);
+            for (unsigned i = 0; i < size * size; i++)
+                tile[f][i] = MEM_R32(MIP_FB + ((MIP_Y + i / size) * 512u + MIP_X + i % size) * 4u);
+        }
+        const size_t bytes = size * size * sizeof tile[0][0];
+        expect(memcmp(tile[0], tile[1], bytes) != 0, "triangle_filter", "nearest and linear look alike");
+        expect(memcmp(tile[2], tile[minified], bytes) == 0, "triangle_filter", "wrong minification filter");
+        expect(memcmp(tile[3], tile[!minified], bytes) == 0, "triangle_filter", "wrong magnification filter");
+    }
+    /* At the first corner the edge is nearly (6144 * 16)^2. The whole window
+     * samples texel (0, 0) unless the weight lost its high bits. */
+    expect(mip_draw_route(MIP_ROUTE_LARGE, 0u, 0u, 0u, 16u) == 1u,
+           "triangle_large", "wide edge changed the texel");
+}
+
+/* The span of a depth surface depends only on (base, stride) (#1296, #4664). Six surfaces asked for
+ * in turn must each return their own bounds, the exact XOR image of the surface's even addresses
+ * (widened by at most one byte per end), and an unsupported stride must be refused after a success
+ * for the same base. */
 static void test_ge_zbuf_span_bounds_cache(void) {
     static const struct { uint32_t base, stride; } surfaces[] = {
         { 0x040CE000u, 512u }, { 0x04088000u, 480u }, { 0x04000000u, 512u },
@@ -716,9 +1117,9 @@ static void test_ge_zbuf_span_bounds_cache(void) {
         }
         uint32_t first = 0u, end = 0u;
         expect(ge_zbuf_guest_span_bounds(surfaces[i].base, surfaces[i].stride, &first, &end),
-               "zbuf_span_cache", "a supported depth surface had no span");
+               "zbuf_span", "a supported depth surface had no span");
         expect(first <= lo && lo - first <= 1u && end >= hi + 2u && end - (hi + 2u) <= 1u,
-               "zbuf_span_cache", "the span is not the XOR image of the surface");
+               "zbuf_span", "the span is not the XOR image of the surface");
         want_first[i] = first;
         want_end[i] = end;
     }
@@ -727,11 +1128,11 @@ static void test_ge_zbuf_span_bounds_cache(void) {
             unsigned i = (k * 5u + round) % N;
             uint32_t first = 0u, end = 0u;
             int ok = ge_zbuf_guest_span_bounds(surfaces[i].base, surfaces[i].stride, &first, &end);
-            expect(ok && first == want_first[i] && end == want_end[i], "zbuf_span_cache",
+            expect(ok && first == want_first[i] && end == want_end[i], "zbuf_span",
                    "a repeated query returned another surface's span");
             uint32_t ignored_first, ignored_end;
             expect(!ge_zbuf_guest_span_bounds(surfaces[i].base, 513u, &ignored_first, &ignored_end),
-                   "zbuf_span_cache", "a stride above 512 was accepted after a cached query");
+                   "zbuf_span", "a stride above 512 was accepted after a query for the same base");
         }
     }
 }
@@ -1121,6 +1522,15 @@ static void test_ge_zbuf_installed_span(void) {
     expect(raw_depth_word(word_b) == 0x3490u && g_sr_vram_read_pending, scenario,
            "a read of the old owner's span flushed the rebound owner");
 
+    /* #6176, rtt-rows-random 92. A bulk colour write between depth clears owns
+     * the adjacent word (depth address XOR from PSP-VRAM-MIRROR-001). */
+    const uint16_t colour = 0xB5A3u;
+    sr_ge_vram_write_prepare(word_b + 2u, sizeof colour);
+    memcpy(SR_HOST(word_b + 2u), &colour, sizeof colour);
+    sr_gpu_vram_dirty(word_b + 2u, sizeof colour);
+    expect(ge_run_list(LIST_FB_DIRECT, 0) == 0 && MEM_R16(word_b) == 0x78B0u &&
+           MEM_R16(word_b + 2u) == colour, scenario, "depth write-back replaced newer colour");
+
     MEM_W16(b + 0x00200000u, 0x9AC0u);
     depth = ge_zbuf_ptr();
     expect(depth && depth[0] == 0x9AC0u && raw_depth_word(word_b) == 0x9AC0u, scenario,
@@ -1135,6 +1545,111 @@ static void test_ge_zbuf_installed_span(void) {
            "external adoption kept the old owner's span");
     expect(MEM_R16(a + 0x00200000u) == 0x9AC0u && !g_sr_vram_read_pending, scenario,
            "the adopted depth layout did not publish the linear depth data");
+}
+
+/* ge.c loads and writes back a depth surface in runs of up to 32 pixels (ge_zbuf_copy_row). Every pixel
+ * must still be the word at its own address under the XOR, also where a row or the surface starts
+ * inside a 64-byte block and where the stride is no multiple of 32, and no other byte may change. */
+static void test_ge_zbuf_row_runs(void) {
+    const char *scenario = "zbuf_row_runs";
+    static const struct { uint32_t base, stride; } surfaces[] = {
+        { 0x04060000u, 512u }, { 0x04060010u, 512u }, { 0x04060030u, 500u }, { 0x04060020u, 33u }, { 0x04062000u, 1u },
+    };
+    static const uint16_t seed_depth[272u * 512u];
+    static uint8_t want[0x48000u];
+    const uint32_t lo = 0x04060000u;
+    for (unsigned i = 0; i < sizeof surfaces / sizeof surfaces[0]; i++) {
+        const uint32_t base = surfaces[i].base, stride = surfaces[i].stride;
+        const GeState seed = { .zbp = base, .zbw = stride };
+        ge_replay_restore(&seed, seed_depth);
+        uint32_t word = 0x9E3779B9u;
+        for (uint32_t a = 0; a < sizeof want; a++) {
+            word = word * 1664525u + 1013904223u;
+            want[a] = (uint8_t)(word >> 24);
+        }
+        memcpy(SR_HOST(lo), want, sizeof want);
+        uint16_t *depth = ge_zbuf_ptr();
+        expect(depth != NULL, scenario, "the surface was refused");
+        if (!depth) return;
+        uint32_t wrong = 0;
+        for (uint32_t p = 0; p < stride * 272u; p++) {
+            const uint32_t at = ((base + 2u * p) ^ 0x2040u) - lo;
+            uint16_t value;
+            memcpy(&value, want + at, sizeof value);
+            wrong += depth[p] != value;
+            depth[p] = value = (uint16_t)(p * 40503u + i);
+            memcpy(want + at, &value, sizeof value);
+        }
+        expect(wrong == 0u, scenario, "a pixel was not loaded from its own address");
+        ge_zbuf_note_external_write();
+        expect(ge_zbuf_materialize_current() && memcmp(SR_HOST(lo), want, sizeof want) == 0, scenario,
+               "the write-back did not put each pixel at its own address, or changed another byte");
+    }
+}
+
+/* A 256-wide depth buffer at VRAM offset 0x1E0000: its 256 rows end exactly where VRAM ends (#5670;
+ * a PSP-3000 draws with it as with one at 0x1C0000). A tested sprite is drawn in every row the
+ * buffer has and stores its depth there; a farther one drawn over it fails the test. A tested pixel
+ * in a row past the buffer is dropped, and nothing is stored past the end of VRAM. Before, every
+ * draw with the depth test on was dropped. */
+static void test_ge_zbuf_near_vram_end(void) {
+    const char *scenario = "zbuf_near_vram_end";
+    const uint32_t fb = 0x04100000u, zb = 0x041E0000u, stride = 256u;
+    const uint32_t near_color = 0xFF112233u, far_color = 0xFF445566u;
+    const uint32_t sprite = VRAM_TEST_VERTS + 0x700u;
+    memset(SR_HOST(fb), 0, stride * 272u * 4u);
+    sr_gpu_vram_dirty(fb, stride * 272u * 4u);
+    memset(SR_HOST(zb), 0, 0x20000u);
+    ge_zbuf_invalidate_guest_span(zb, 0x20000u);
+    /* Rows 256 to 271 would lie here (their address XOR 0x2040), in bytes no guest address reads:
+     * a pattern shows any store, one of zero included. */
+    static uint8_t past_before[0x4000], past_seed[sizeof past_before];
+    uint8_t *const beyond = (uint8_t *)SR_HOST_LINEAR(0x04200000u);
+    memcpy(past_before, beyond, sizeof past_before);
+    memset(past_seed, 0xA5, sizeof past_seed);
+    memcpy(beyond, past_seed, sizeof past_seed);
+    uint32_t vertex = depth_test_vertex(sprite, 0u, 250u, 0x2000u, near_color);
+    vertex = depth_test_vertex(vertex, 8u, 272u, 0x2000u, near_color);
+    vertex = depth_test_vertex(vertex, 4u, 250u, 0x1000u, far_color);
+    (void)depth_test_vertex(vertex, 12u, 272u, 0x1000u, far_color);
+    s_pc = LIST_FB_DIRECT;
+    W(0x10, 0x080000u);
+    W(0x9C, fb & 0x00FFFFFFu);
+    W(0x9D, stride);
+    W(0xD2, 3u);
+    W(0x9E, zb & 0x00FFFFFFu);
+    W(0x9F, stride);
+    W(0xD4, 0u);
+    W(0xD5, (271u << 10) | 255u);
+    for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) W(cmd, 0u);   /* every unit off */
+    W(0xD3, 0u);
+    W(0xE7, 0u);
+    W(0xE8, 0u);
+    W(0xE9, 0u);
+    W(0x23, 1u);
+    W(0xDE, 7u);                                                /* greater or equal */
+    W(0x12, (7u << 2) | (2u << 7) | (1u << 23));
+    prim(6u, 2u, sprite);
+    prim(6u, 2u, sprite + 24u);
+    W(0x23, 0u);
+    W(0x0C, 0u);
+    expect(ge_run_list(LIST_FB_DIRECT, 0) == 0, scenario, "list did not reach END");
+    unsigned rows = 0, past = 0;
+    for (uint32_t y = 250u; y < 272u; y++) {
+        const uint32_t left = MEM_R32(fb + (y * stride + 5u) * 4u) & 0x00FFFFFFu;
+        const uint32_t right = MEM_R32(fb + (y * stride + 9u) * 4u) & 0x00FFFFFFu;
+        if (y < 256u)
+            rows += left == (near_color & 0x00FFFFFFu) && right == (far_color & 0x00FFFFFFu) &&
+                    MEM_R16((zb + (y * stride + 5u) * 2u) ^ 0x2040u) == 0x2000u &&
+                    MEM_R16((zb + (y * stride + 9u) * 2u) ^ 0x2040u) == 0x1000u;
+        else
+            past += left == 0u && right == 0u;
+    }
+    expect(rows == 6u, scenario, "a row inside the depth buffer was not drawn and stored as tested");
+    expect(past == 16u, scenario, "a tested pixel past the depth buffer's last row was drawn");
+    expect(memcmp(beyond, past_seed, sizeof past_seed) == 0, scenario,
+           "a depth word was stored past the end of VRAM");
+    memcpy(beyond, past_before, sizeof past_before);
 }
 
 /* Immediate-mode vertices arrive as VSCX/VSCY/VSCZ/VTCS/VTCT/VTCQ/VCV/VFC/VSCV
@@ -1398,21 +1913,19 @@ static void expect(int ok, const char *scenario, const char *what) {
 
 /* ---- Black specular terms (#1296) ----
  *
- * light_vertex skips the power of a specular term where, in each channel, the light's or the
- * material's specular colour is zero, so the term adds +0, but only for ndh <= 1, where the power is
- * finite. One lit triangle per case through the production T&L, its lit vertex colours read at
- * a backend stand-in: a red-only, a green-only and a blue-only material specular (the skip must
- * test every channel), the specular colour from the vertex (MATERIALUPDATE bit 2) over a black
- * register, a black material specular beside a lit diffuse colour, and a black specular term
- * whose power is infinite. Two cases also read g_ge_specular_skips, the power calls avoided (the
- * output alone cannot show a skip that never happens): light 0 with a black specular beside light
- * 1 with a white one, where each vertex avoids light 0's power call and makes light 1's (3), and
- * a black material at coefficients 0 and -1, where no path calls a power, so none is avoided (0). The
- * infinite normal is (t, 0, t) with t = (1 + 2^-10) * 2^-72: t * t rounds in the
- * subnormal range, the normalized normal comes out longer than 1, and against light (1, 0, 0)
- * ndh is about 1.001, so a 2^100 coefficient makes the power infinite, the term 0 * inf NaN
- * and the vertex non-finite: the triangle must stay dropped. ge-specular-skip-mutants requires
- * each SR_GE_SPECULAR_SKIP_MUTANT to fail here with its own message. */
+ * light_vertex skips the half vector and power of a specular term where, in each channel, the
+ * light's or the material's specular colour is zero, so the term adds +0. One lit triangle per
+ * case through the production T&L, its lit vertex colours read at a backend stand-in: a red-only,
+ * a green-only and a blue-only material specular (the skip must test every channel), the specular
+ * colour from the vertex (MATERIALUPDATE bit 2) over a black register, and a black material
+ * specular beside a lit diffuse colour. One case also reads g_ge_specular_skips, the terms skipped
+ * (the output alone cannot show a skip that never happens): light 0 with a black specular beside
+ * light 1 with a white one, where each vertex skips light 0's term and computes light 1's (3).
+ * Last, a power that would be infinite: the normal (t, 0, t) with t = (1 + 2^-10) * 2^-72 has t * t
+ * rounding in the subnormal range, so the normalized normal comes out longer than 1 and N.H is
+ * about 1.001 against light (1, 0, 0); a 2^100 exponent must still give 1, as every power
+ * at or above 1 does (ge_light_pow). ge-specular-skip-mutants requires each
+ * SR_GE_SPECULAR_SKIP_MUTANT to fail here with its own message. */
 #define LIST_SPECULAR  0x08140000u
 #define SPECULAR_VERTS 0x08148000u
 
@@ -1428,9 +1941,8 @@ typedef struct {
     const char *name;
     uint32_t mat_update, mat_diffuse, mat_specular, light_specular, vertex_color;
     float normal[3], light[3], coef;
-    int drawn;          /* 0: the triangle must be dropped as non-finite */
-    int r, g, b;        /* the lit colour of every vertex when drawn */
-    int skips;          /* the power calls the draw must avoid, or -1: not checked */
+    int r, g, b;        /* the lit colour of every vertex */
+    int skips;          /* the terms the draw must skip, or -1: not checked */
     int light1;         /* 1: light 1 on too, directional along +z, specular light1_specular */
     uint32_t light1_specular;
 } SpecCase;
@@ -1450,7 +1962,7 @@ static void spec_run(const SpecCase *k) {
     W(0x92, 0); W(0x93, 0); W(0x94, k->light1_specular);
     W(0x53, k->mat_update);
     W(0x54, 0);                                        /* emissive */
-    W(0x56, k->mat_diffuse);                           /* also sets the ambient register */
+    W(0x56, k->mat_diffuse);
     W(0x55, 0);                                        /* ambient */
     W(0x57, k->mat_specular);
     W(0x58, 0xFF);                                     /* material alpha */
@@ -1483,10 +1995,6 @@ static void spec_run(const SpecCase *k) {
     expect(ge_run_list(LIST_SPECULAR, 0) == 0, scenario, "list did not reach END");
     ge_set_gpu_hooks(NULL);
     s_scenarios++;
-    if (!k->drawn) {
-        expect(s_spec_tris == 0u, scenario, "a vertex whose specular power is infinite was drawn");
-        return;
-    }
     if (s_spec_tris != 1u) {
         expect(0, scenario, "the lit triangle did not reach the backend once");
         return;
@@ -1502,10 +2010,9 @@ static void spec_run(const SpecCase *k) {
     }
     expect(!bad, scenario, "a lit colour is not the specular term's");
     if (k->skips >= 0 && g_ge_specular_skips - skips_before != (unsigned long)k->skips) {
-        fprintf(stderr, "specular_skip[%s]: %lu specular powers skipped, want %d\n", k->name,
+        fprintf(stderr, "specular_skip[%s]: %lu specular terms skipped, want %d\n", k->name,
                 g_ge_specular_skips - skips_before, k->skips);
-        expect(0, scenario, k->skips > 0 ? "a black specular term's power was computed"
-                                         : "a power call no path makes was counted as avoided");
+        expect(0, scenario, "a black specular term's power was computed");
     }
 }
 
@@ -1513,25 +2020,514 @@ static void test_ge_specular_skip(void) {
     const float t = ldexpf(1.0f + ldexpf(1.0f, -10), -72);
     const SpecCase cases[] = {
         { "red-material", 0u, 0x000000u, 0x0000FFu, 0xFFFFFFu, 0xFFFFFFFFu,
-          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 255, 0, 0, -1, 0, 0u },
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 255, 0, 0, -1, 0, 0u },
         { "green-material", 0u, 0x000000u, 0x00FF00u, 0xFFFFFFu, 0xFFFFFFFFu,
-          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 0, 255, 0, -1, 0, 0u },
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 0, 255, 0, -1, 0, 0u },
         { "blue-material", 0u, 0x000000u, 0xFF0000u, 0xFFFFFFu, 0xFFFFFFFFu,
-          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 0, 0, 255, -1, 0, 0u },
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 0, 0, 255, -1, 0, 0u },
         { "vertex-colour", 4u, 0x000000u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
-          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 255, 255, 255, -1, 0, 0u },
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 255, 255, 255, -1, 0, 0u },
         { "black-material", 0u, 0x000080u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
-          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 128, 0, 0, -1, 0, 0u },
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 128, 0, 0, -1, 0, 0u },
         { "mixed-lights", 0u, 0x000000u, 0xFFFFFFu, 0x000000u, 0xFFFFFFFFu,
-          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 255, 255, 255, 3, 1, 0xFFFFFFu },
-        { "black-material-coef0", 0u, 0x000080u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
-          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 0.0f, 1, 128, 0, 0, 0, 0, 0u },
-        { "black-material-coef-negative", 0u, 0x000080u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
-          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, -1.0f, 1, 128, 0, 0, 0, 0, 0u },
-        { "infinite-power", 0u, 0x000080u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
-          { t, 0.0f, t }, { 1.0f, 0.0f, 0.0f }, ldexpf(1.0f, 100), 0, 0, 0, 0, -1, 0, 0u },
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 255, 255, 255, 3, 1, 0xFFFFFFu },
+        { "infinite-power", 0u, 0x000000u, 0xFFFFFFu, 0xFFFFFFu, 0xFFFFFFFFu,
+          { t, 0.0f, t }, { 1.0f, 0.0f, 0.0f }, ldexpf(1.0f, 100), 255, 255, 255, -1, 0, 0u },
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) spec_run(&cases[i]);
+}
+
+/* ---- Lighting against PSP recordings ----
+ *
+ * One lit triangle per cell through the production T&L, read at the backend stand-in. light_draw
+ * writes the common state, then the cell's own command words, then a triangle whose vertices share
+ * one normal and, when `color` is given, one 8888 colour. */
+#define LIST_LIGHT  0x08150000u
+#define LIGHT_VERTS 0x08158000u
+#define LIGHT_WORDS 24
+#define LIST_HIGHLIGHT  0x08160000u
+#define HIGHLIGHT_VERTS 0x08168000u
+#define HIGHLIGHT_TEX   0x08170000u
+
+static int light_draw(const char *scenario, const uint32_t *words, int n, const float normal[3],
+                      const uint32_t *color) {
+    s_pc = LIST_LIGHT;
+    emit_setup();
+    W(0x1D, 0);                                        /* no culling */
+    W(0x50, 1);                                        /* gouraud */
+    W(0x17, 1);                                        /* LIGHTINGENABLE */
+    W(0x18, 0); W(0x19, 0); W(0x1A, 0); W(0x1B, 0);
+    W(0x53, 0);                                        /* MATERIALUPDATE */
+    for (uint32_t cmd = 0x54; cmd <= 0x57; cmd++) W(cmd, 0);
+    W(0x58, 0xFF); W(0x5B, f24(1.0f));
+    W(0xC0, 0);                                        /* texture map mode 0 */
+    W(0x5C, 0); W(0x5D, 0xFF); W(0x5E, 0);
+    W(0x5F, 0);                                        /* light 0 directional along +z */
+    W(0x63, f24(0.0f)); W(0x64, f24(0.0f)); W(0x65, f24(1.0f));
+    W(0x7B, f24(1.0f)); W(0x7C, 0); W(0x7D, 0);
+    W(0x8F, 0); W(0x90, 0); W(0x91, 0);
+    W(0x1E, 0);
+    for (int i = 0; i < n; i++)
+        if (words[i]) W(words[i] >> 24, words[i] & 0xFFFFFFu);
+    W(0x12, color ? VT_TRANSFORM : VT_TRANSFORM & ~(7u << 2));
+    static const float pos[3][2] = { { -1.0f, -1.0f }, { 1.0f, -1.0f }, { 0.0f, 1.0f } };
+    uint32_t at = LIGHT_VERTS;
+    for (int i = 0; i < 3; i++) {
+        const float p[3] = { pos[i][0], pos[i][1], FRONT };
+        if (color) { memcpy(SR_HOST(at), color, 4); at += 4u; }
+        memcpy(SR_HOST(at), normal, 12); at += 12u;
+        memcpy(SR_HOST(at), p, 12); at += 12u;
+    }
+    prim(3, 3, LIGHT_VERTS);
+    W(0x17, 0);
+    W(0x0F, 0);                                        /* FINISH */
+    W(0x0C, 0);                                        /* END */
+
+    GeGpuHooks hooks;
+    memset(&hooks, 0, sizeof hooks);
+    hooks.tri = spec_tri;
+    hooks.flush = hook_flush;
+    hooks.vram_dirty = hook_vram_dirty;
+    s_spec_tris = 0;
+    ge_set_gpu_hooks(&hooks);
+    expect(ge_run_list(LIST_LIGHT, 0) == 0, scenario, "list did not reach END");
+    ge_set_gpu_hooks(NULL);
+    s_scenarios++;
+    if (s_spec_tris == 1u) return 1;
+    expect(0, scenario, "the triangle did not reach the backend once");
+    return 0;
+}
+
+/* The material's ambient and diffuse colours are two registers, in whichever order they are set, and
+ * MATERIALUPDATE does nothing for a vertex without a colour. MEASURED on a PSP-3000 (#5669, the
+ * probe's ma-* cells; colours below are GE words, 0xBBGGRR). */
+static void test_ge_material_colours(void) {
+    static const float front[3] = { 0.0f, 0.0f, 1.0f };
+    static const uint32_t vertex = 0xFF4080C0u;
+    static const struct { const char *name; uint32_t w[LIGHT_WORDS]; int color; int r, g, b; } cells[] = {
+        { "ambient-diffuse-lit", { 0x5CFFFFFFu, 0x550000FFu, 0x5600FF00u }, 0, 0xFF, 0, 0 },
+        { "diffuse-ambient-lit", { 0x5CFFFFFFu, 0x5600FF00u, 0x550000FFu }, 0, 0xFF, 0, 0 },
+        { "ambient-diffuse-unlit", { 0x17000000u, 0x550000FFu, 0x5600FF00u }, 0, 0xFF, 0, 0 },
+        { "diffuse-ambient-unlit", { 0x17000000u, 0x5600FF00u, 0x550000FFu }, 0, 0xFF, 0, 0 },
+        { "update-without-colour", { 0x53000007u, 0x5C404040u, 0x550000FFu, 0x5600FF00u, 0x18000001u,
+                                     0x90FFFFFFu }, 0, 0x40, 0xFF, 0 },
+        { "update-with-colour", { 0x53000007u, 0x5C404040u, 0x550000FFu, 0x5600FF00u, 0x18000001u,
+                                  0x90FFFFFFu }, 1, 0xF0, 0xA0, 0x50 },
+    };
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
+        char scenario[64];
+        snprintf(scenario, sizeof scenario, "material[%s]", cells[i].name);
+        if (!light_draw(scenario, cells[i].w, LIGHT_WORDS, front, cells[i].color ? &vertex : NULL)) continue;
+        const GeVtx *v = &s_spec_vtx[0];
+        if (v->r != cells[i].r || v->g != cells[i].g || v->b != cells[i].b) {
+            fprintf(stderr, "%s: %02x%02x%02x, a PSP gives %02x%02x%02x\n", scenario, (unsigned)v->r,
+                    (unsigned)v->g, (unsigned)v->b, (unsigned)cells[i].r, (unsigned)cells[i].g, (unsigned)cells[i].b);
+            expect(0, scenario, "the colour is not the PSP's");
+        }
+    }
+}
+
+/* A camera turned by `deg` about y, as the recordings below turn it. Only the view matrix: the
+ * stand-in reads lit vertices, so where they land does not matter. */
+static int light_words_view(uint32_t *w, int deg) {
+    const float a = (float)deg * (3.14159265f / 180.0f), c = cosf(a), s = sinf(a);
+    const float view[12] = { c, 0, -s, 0, 1, 0, s, 0, c, 0, 0, 0 };
+    int n = 0;
+    w[n++] = 0x3C000000u;
+    for (int i = 0; i < 12; i++) w[n++] = (0x3Du << 24) | f24(view[i]);
+    return n;
+}
+
+/* Highlights and powered diffuse light as a PSP computes them (#5687): every cell of the public
+ * recording pspautotests gpu/lighting/specular (tests at revision 49ed32cd, normals (nx, 0, nz)),
+ * which prints each value as a step of four. */
+static void test_ge_specular_recording(void) {
+    static const struct { float e; int comp, slanted, view_deg; float nx, nz; int lo; } cells[] = {
+        { 1.0f, 1, 0, 0, 0.31936815f, 0.9476307f, 240 },
+        { 1.0f, 1, 0, 0, 0.49396285f, 0.86948299f, 220 },
+        { 1.0f, 1, 0, 0, 0.64987391f, 0.76004201f, 192 },
+        { 2.0f, 1, 0, 0, 0.31118634f, 0.95034891f, 228 },
+        { 2.0f, 1, 0, 0, 0.48907378f, 0.87224239f, 188 },
+        { 2.0f, 1, 0, 0, 0.64666802f, 0.76277161f, 132 },
+        { 4.0f, 1, 0, 0, 0.29552022f, 0.95533651f, 208 },
+        { 4.0f, 1, 0, 0, 0.47960147f, 0.87748641f, 128 },
+        { 4.0f, 1, 0, 0, 0.64666802f, 0.76277161f, 68 },
+        { 8.0f, 1, 0, 0, 0.29858342f, 0.95438355f, 160 },
+        { 8.0f, 1, 0, 0, 0.47960147f, 0.87748641f, 64 },
+        { 8.0f, 1, 0, 0, 0.64987391f, 0.76004201f, 16 },
+        { 16.0f, 1, 0, 0, 0.29858342f, 0.95438355f, 96 },
+        { 16.0f, 1, 0, 0, 0.49396285f, 0.86948299f, 12 },
+        { 16.0f, 1, 0, 0, 0.64421767f, 0.76484221f, 0 },
+        { 5.1f, 1, 0, 0, 0.29628628f, 0.95509917f, 196 },
+        { 5.1f, 1, 0, 0, 0.47942555f, 0.87758255f, 112 },
+        { 5.1f, 1, 0, 0, 0.65215683f, 0.75808406f, 48 },
+        { 0.3f, 1, 0, 0, 0.3703618f, 0.92888761f, 248 },
+        { 0.3f, 1, 0, 0, 0.48188704f, 0.87623334f, 244 },
+        { 0.3f, 1, 0, 0, 0.64421767f, 0.76484221f, 236 },
+        { 4.0f, 1, 1, 0, -0.29552022f, 0.95533651f, 72 },
+        { 4.0f, 1, 1, 0, 0.10322432f, 0.99465811f, 212 },
+        { 4.0f, 1, 1, 0, 0.47942555f, 0.87758255f, 248 },
+        { 4.0f, 1, 1, 0, 0.84492022f, 0.53489232f, 96 },
+        { 4.0f, 1, 1, 0, -0.80000001f, 0.60000002f, 0 },
+        { 4.0f, 1, 0, 30, -0.56464249f, 0.82533562f, 196 },
+        { 4.0f, 1, 0, 30, 0.0094234198f, 0.99995559f, 216 },
+        { 4.0f, 1, 0, 30, 0.3050825f, 0.95232594f, 108 },
+        { 4.0f, 2, 1, 0, 0.2080922f, 0.97810924f, 108 },
+        { 4.0f, 2, 1, 0, 0.47942555f, 0.87758255f, 212 },
+        { 4.0f, 2, 1, 0, 0.89120734f, 0.45359612f, 204 },
+    };
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
+        const float l = cells[i].slanted ? 0.70710677f : 0.0f;
+        const float normal[3] = { cells[i].nx, 0.0f, cells[i].nz };
+        uint32_t w[32];
+        int n = light_words_view(w, cells[i].view_deg);
+        w[n++] = 0x56FFFFFFu; w[n++] = 0x57FFFFFFu;
+        w[n++] = (0x5Bu << 24) | f24(cells[i].e);
+        w[n++] = 0x18000001u;
+        w[n++] = 0x5F000000u | (uint32_t)cells[i].comp;
+        w[n++] = (0x63u << 24) | f24(l);
+        w[n++] = (0x65u << 24) | f24(cells[i].slanted ? l : 1.0f);
+        w[n++] = cells[i].comp == 2 ? 0x90FFFFFFu : 0x91FFFFFFu;
+        char scenario[64];
+        snprintf(scenario, sizeof scenario, "specular_recording[%u]", (unsigned)i);
+        if (!light_draw(scenario, w, n, normal, NULL)) continue;
+        const GeVtx *v = &s_spec_vtx[0];
+        if (v->r < cells[i].lo || v->r > cells[i].lo + 3 || v->g != v->r || v->b != v->r) {
+            fprintf(stderr, "%s: e=%g view=%d N=(%.3f, 0, %.3f): %d, a PSP gives %d to %d\n", scenario,
+                    (double)cells[i].e, cells[i].view_deg, (double)normal[0], (double)normal[2], v->r, cells[i].lo,
+                    cells[i].lo + 3);
+            expect(0, scenario, "the highlight is not the PSP's");
+        }
+    }
+    /* The power itself where the recording does not reach. */
+    expect(ge_light_pow_for_test(0.0f, 0.0f) == 1.0f && ge_light_pow_for_test(-1.0f, 0.0f) == 1.0f &&
+               ge_light_pow_for_test(0.0f, 2.0f) == 0.0f && ge_light_pow_for_test(0.5f, -1.0f) == 1.0f &&
+               ge_light_pow_for_test(0.5f, 0x1p64f) == 0.0f && ge_light_pow_for_test(1.0f, 0x1p64f) == 1.0f &&
+               ge_light_pow_for_test(0.75f, 2.0f) == 0.5f,
+           "specular_recording", "the power's edges are not the PSP's");
+    /* The exponent's cut to 4 mantissa bits, which the recording's source states and none of its
+     * values shows: 17.9 acts as 17, so N.H = 0.96 gives 105 where an uncut 17.9 gives 100. */
+    const float normal[3] = { 0.28f, 0.0f, 0.96f };
+    const uint32_t w[] = { 0x57FFFFFFu, (0x5Bu << 24) | f24(17.9f), 0x18000001u, 0x5F000001u, 0x91FFFFFFu };
+    if (light_draw("specular_exponent_cut", w, (int)(sizeof w / sizeof w[0]), normal, NULL))
+        expect(s_spec_vtx[0].r == 105, "specular_exponent_cut", "the exponent keeps more than 4 mantissa bits");
+}
+
+/* Texture map mode 2 as a PSP computes it (#5687): every cell of the public recording pspautotests
+ * gpu/lighting/shademap (same revision, normals (nx, 0.6, nz)). S comes from a light along
+ * (size, 0, size) and T from one along (0, 0, size); the recorded values are texels of 256. */
+static void test_ge_shade_map_recording(void) {
+    static const struct { int comp, size, lighting, lights, view_deg; float nx, nz; int s, t; } cells[] = {
+        { 0, 1, 1, 1, 0, -0.57388484f, 0.55736536f, 126, 199 },
+        { 0, 1, 1, 1, 0, -0.22385438f, 0.76804245f, 177, 226 },
+        { 0, 1, 1, 1, 0, 0.15893546f, 0.78405327f, 213, 228 },
+        { 0, 1, 1, 1, 0, 0.53834993f, 0.59175956f, 230, 203 },
+        { 1, 1, 1, 1, 0, -0.57122761f, 0.5600884f, 166, 199 },
+        { 1, 1, 1, 1, 0, -0.22539194f, 0.76759267f, 207, 226 },
+        { 1, 1, 1, 1, 0, 0.15893546f, 0.78405327f, 228, 228 },
+        { 1, 1, 1, 1, 0, 0.51537412f, 0.61187375f, 225, 206 },
+        { 2, 1, 1, 1, 0, -0.57388484f, 0.55736536f, 126, 199 },
+        { 2, 1, 1, 1, 0, -0.22385438f, 0.76804245f, 177, 226 },
+        { 2, 1, 1, 1, 0, 0.15893546f, 0.78405327f, 213, 228 },
+        { 2, 1, 1, 1, 0, 0.53834993f, 0.59175956f, 230, 203 },
+        { 1, 1, 0, 1, 0, -0.57122761f, 0.5600884f, 166, 199 },
+        { 1, 1, 0, 1, 0, -0.22539194f, 0.76759267f, 207, 226 },
+        { 1, 1, 0, 1, 0, 0.15893546f, 0.78405327f, 228, 228 },
+        { 1, 1, 0, 1, 0, 0.51537412f, 0.61187375f, 225, 206 },
+        { 1, 1, 1, 0, 0, -0.57122761f, 0.5600884f, 166, 199 },
+        { 1, 1, 1, 0, 0, -0.22539194f, 0.76759267f, 207, 226 },
+        { 1, 1, 1, 0, 0, 0.15893546f, 0.78405327f, 228, 228 },
+        { 1, 1, 1, 0, 0, 0.51537412f, 0.61187375f, 225, 206 },
+        { 1, 0, 1, 1, 0, -0.57388484f, 0.55736536f, 199, 199 },
+        { 1, 0, 1, 1, 0, -0.22539194f, 0.76759267f, 226, 226 },
+        { 1, 0, 1, 1, 0, 0.15893546f, 0.78405327f, 228, 228 },
+        { 1, 0, 1, 1, 0, 0.51537412f, 0.61187375f, 206, 206 },
+        { 1, 3, 1, 1, 0, -0.57122761f, 0.5600884f, 166, 199 },
+        { 1, 3, 1, 1, 0, -0.22539194f, 0.76759267f, 207, 226 },
+        { 1, 3, 1, 1, 0, 0.15893546f, 0.78405327f, 228, 228 },
+        { 1, 3, 1, 1, 0, 0.51537412f, 0.61187375f, 225, 206 },
+        { 1, 1, 1, 1, 30, -0.57038575f, 0.56094569f, 189, 216 },
+        { 1, 1, 1, 1, 30, -0.23258708f, 0.76544315f, 221, 230 },
+        { 1, 1, 1, 1, 30, 0.19302012f, 0.7763654f, 229, 217 },
+        { 1, 1, 1, 1, 30, 0.51537412f, 0.61187375f, 214, 186 },
+    };
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
+        const float normal[3] = { cells[i].nx, 0.6f, cells[i].nz };
+        const float len = cells[i].size == 1 ? 0.70710677f : (float)cells[i].size;
+        uint32_t w[48];
+        int n = light_words_view(w, cells[i].view_deg);
+        w[n++] = 0x17000000u | (uint32_t)cells[i].lighting;
+        for (uint32_t l = 0; l < 2u; l++) {
+            w[n++] = ((0x18u + l) << 24) | (uint32_t)cells[i].lights;
+            w[n++] = ((0x5Fu + l) << 24) | (uint32_t)cells[i].comp;
+            w[n++] = ((0x63u + 3u * l) << 24) | f24(l ? len : 0.0f);
+            w[n++] = ((0x64u + 3u * l) << 24);
+            w[n++] = ((0x65u + 3u * l) << 24) | f24(l ? len : (float)cells[i].size);
+        }
+        w[n++] = 0xC0000002u;                         /* texture map mode 2 */
+        w[n++] = 0xC1000001u;                         /* S from light 1, T from light 0 */
+        w[n++] = 0xB8000808u;                         /* 256 x 256 */
+        char scenario[64];
+        snprintf(scenario, sizeof scenario, "shade_map_recording[%u]", (unsigned)i);
+        if (!light_draw(scenario, w, n, normal, NULL)) continue;
+        const int s = (int)floorf(s_spec_vtx[0].u / s_spec_vtx[0].rw), t = (int)floorf(s_spec_vtx[0].v / s_spec_vtx[0].rw);
+        if (s != cells[i].s || t != cells[i].t) {
+            fprintf(stderr, "%s: S %d T %d, a PSP gives S %d T %d\n", scenario, s, t, cells[i].s, cells[i].t);
+            expect(0, scenario, "the texel is not the PSP's");
+        }
+    }
+}
+
+/* One light of each type and component set as a PSP lights with it (#5671): the public recording
+ * pspautotests gpu/commands/light (same revision). Left out are "Attenuation large" and "Spot 1.0
+ * cutoff=1.0", whose values hang on where inside a two-pixel quad the PSP samples. `add` is the light's position from the vertex (its direction for a
+ * directional light); the spot and exponent registers are raw words, so that NaN and infinity are
+ * the recording's. Every cell runs on each of the four lights in turn; the other three stay off, with
+ * a direction, exponent and cutoff that would leave a spot light dark. Colours are GE words, 0xBBGGRR: ambient blue, diffuse green, specular red. A
+ * value may be one unit off: the PSP rounds its products in a way the recording does not explain. */
+static void test_ge_light_recording(void) {
+    enum { NONE = -1 };
+    static const struct {
+        const char *name; float add[3], att[3]; uint32_t dir[3], spot_exp, spot_cut, coef; int nz;
+        int want[9];        /* directional, point, spot: each diffuse, + specular, powered diffuse */
+    } cells[] = {
+        { "Diffuse 1.0", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { 0xFFFF00, 0xFFFFFF, 0xFFFF00, 0xFFFF00, 0xFFFFFF, 0xFFFF00, 0xFFFF00, 0xFFFFFF, 0xFFFF00 } },
+        { "Diffuse 0.0", { 0.5f, 0.5f, 0 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { 0xFF0000, 0xFF00B5, 0xFF0000, 0xFF0000, 0xFF00B5, 0xFF0000, 0x000000, 0x000000, 0x000000 } },
+        { "Diffuse 0.5", { 1, 1, 0.817f }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { 0xFF8000, 0xFF80DD, 0xFF8000, 0xFF7F00, 0xFF7FDD, 0xFF7F00, 0x7F3F00, 0x7F3F6E, 0x7F3F00 } },
+        { "Diffuse -0.5", { 1, 1, -0.817f }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { 0xFF0000, 0xFF0000, 0xFF0000, 0xFF0000, 0xFF0000, 0xFF0000, 0x000000, 0x000000, 0x000000 } },
+        { "Attenuation 0.5", { 0, 0, 2 }, { 0, 1, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { 0xFFFF00, 0xFFFFFF, 0xFFFF00, 0x808000, 0x808080, 0x808000, 0x808000, 0x808080, 0x808000 } },
+        { "Attenuation pow(0.5)", { 0, 0, 2 }, { 0, 0, 1 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { 0xFFFF00, 0xFFFFFF, 0xFFFF00, 0x3F3F00, 0x3F3F3F, 0x3F3F00, 0x3F3F00, 0x3F3F3F, 0x3F3F00 } },
+        { "Attenuation tiny", { 0, 0, 1000 }, { 0, 1, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { 0xFFFF00, 0xFFFFFF, 0xFFFF00, 0x000000, 0x000000, 0x000000, 0x000000, 0x000000, 0x000000 } },
+        { "Attenuation -1.0", { 0, 0, 1 }, { -1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { 0xFFFF00, 0xFFFFFF, 0xFFFF00, 0x000000, 0x000000, 0x000000, 0x000000, 0x000000, 0x000000 } },
+        { "Spot z=1", { 0, 0, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x949400, 0x949494, 0x949400 } },
+        { "Spot z=-1", { 0, 0, -1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot xyz=1", { 1, 1, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFF9300, 0xFF93E3, 0xFF9300 } },
+        { "Spot z=0", { 1, 0, 0 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot zero vector", { 1, 1, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x000000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot NAN", { 1, 1, 1 }, { 1, 0, 0 }, { 0x7FC000u, 0x7FC000u, 0x7FC000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFF9300, 0xFF93E3, 0xFF9300 } },
+        { "Spot -NAN", { 1, 1, 1 }, { 1, 0, 0 }, { 0xFFC000u, 0xFFC000u, 0xFFC000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot INFINITY", { 1, 1, 1 }, { 1, 0, 0 }, { 0x7F8000u, 0x7F8000u, 0x7F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFF9300, 0xFF93E3, 0xFF9300 } },
+        { "Spot -INFINITY", { 1, 1, 1 }, { 1, 0, 0 }, { 0xFF8000u, 0xFF8000u, 0xFF8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot e=2", { 0, 0, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x400000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x545400, 0x545454, 0x545400 } },
+        { "Spot e=0.5", { 0, 0, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x3F0000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xCACA00, 0xCACACA, 0xCACA00 } },
+        { "Spot e=0.0", { 0, 0, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFFFF00, 0xFFFFFF, 0xFFFF00 } },
+        { "Spot zero vector e=0.0", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x000000u },
+          0x000000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFFFF00, 0xFFFFFF, 0xFFFF00 } },
+        { "Spot e=NAN", { 0, 0, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x7FC000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot e=-NAN", { 0, 0, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0xFFC000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFFFF00, 0xFFFFFF, 0xFFFF00 } },
+        { "Spot e=INF", { 0, 0, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x7F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot e=-INF", { 0, 0, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0xFF8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFFFF00, 0xFFFFFF, 0xFFFF00 } },
+        { "Spot negative cutoff + e=0.0", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0xBF8000u },
+          0x000000u, 0xC2C800u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFFFF00, 0xFFFFFF, 0xFFFF00 } },
+        { "Spot negative cutoff + e=2.0", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0xBF8000u },
+          0x400000u, 0xC2C800u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot 1.0 cutoff=2.0", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x000000u, 0x400000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot 1.0 cutoff=-NAN", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x000000u, 0xFFC000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFFFF00, 0xFFFFFF, 0xFFFF00 } },
+        { "Spot 1.0 cutoff=-INF", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x000000u, 0xFF8000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFFFF00, 0xFFFFFF, 0xFFFF00 } },
+        { "Spot 1.0 cutoff=NAN", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x000000u, 0x7FC000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot 1.0 cutoff=INF", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x000000u, 0x7F8000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Diffuse 1.0 pow e=1.0", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, 0xFFFF00, NONE, NONE, 0xFFFF00, NONE, NONE, 0xFFFF00 } },
+        { "Diffuse 1.0 pow e=0.0", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x000000u, 1, { NONE, NONE, 0xFFFF00, NONE, NONE, 0xFFFF00, NONE, NONE, 0xFFFF00 } },
+        { "Diffuse -1.0 pow e=0.0", { 0, 0, -1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x000000u, 1, { NONE, NONE, 0xFFFF00, NONE, NONE, 0xFFFF00, NONE, NONE, 0xFFFF00 } },
+        { "Diffuse -1.0 pow e=2.0", { 0, 0, -1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x400000u, 1, { NONE, NONE, 0xFF0000, NONE, NONE, 0xFF0000, NONE, NONE, 0xFF0000 } },
+        { "Diffuse 0.5 pow e=2.0", { 1, 1, 0.817f }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x400000u, 1, { NONE, NONE, 0xFF4000, NONE, NONE, 0xFF3F00, NONE, NONE, 0x7F1F00 } },
+        { "Diffuse 0.5 pow e=0.5", { 1, 1, 0.817f }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F0000u, 1, { NONE, NONE, 0xFFC000, NONE, NONE, 0xFFBF00, NONE, NONE, 0x7F5F00 } },
+        { "Diffuse 0.5 pow e=-1.0", { 1, 1, 0.817f }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0xBF8000u, 1, { NONE, NONE, 0xFFFF00, NONE, NONE, 0xFFFF00, NONE, NONE, 0x7F7F00 } },
+        { "Diffuse 0.0 spec e=0.0", { 0.5f, 0.5f, 0 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x000000u, 1, { NONE, 0xFF00FF, NONE, NONE, 0xFF00FF, NONE, NONE, 0xFF00FF, NONE } },
+        { "Diffuse -0.5 spec e=0.0", { 1, 1, -0.817f }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x000000u, 1, { NONE, 0xFF0000, NONE, NONE, 0xFF0000, NONE, NONE, 0xFF0000, NONE } },
+        { "Diffuse 0.5 spec e=0.5", { 1, 1, 0.817f }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x3F0000u, 1, { NONE, 0xFF80EE, NONE, NONE, 0xFF7FEE, NONE, NONE, 0xFF7FEE, NONE } },
+        { "Diffuse 0.5 spec e=2.0", { 1, 1, 0.817f }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x400000u, 1, { NONE, 0xFF80BB, NONE, NONE, 0xFF7FBB, NONE, NONE, 0xFF7FBB, NONE } },
+        { "Diffuse 0.5 spec e=-2.0", { 1, 1, 0.817f }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0xC00000u, 1, { NONE, 0xFF80FF, NONE, NONE, 0xFF7FFF, NONE, NONE, 0xFF7FFF, NONE } },
+        { "Diffuse 0.5 spec=-0.5 e=0.0", { 1, 1, -0.817f }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x000000u, -1, { NONE, 0xFF80FF, NONE, NONE, 0xFF7FFF, NONE, NONE, 0xFF7FFF, NONE } },
+        { "Diffuse 0.5 spec=-0.5 e=1.0", { 1, 1, -0.817f }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x3F8000u, -1, { NONE, 0xFF8000, NONE, NONE, 0xFF7F00, NONE, NONE, 0xFF7F00, NONE } },
+        { "Diffuse 0.5 spec=-0.5 e=2.0", { 1, 1, -0.817f }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x400000u, -1, { NONE, 0xFF8000, NONE, NONE, 0xFF7F00, NONE, NONE, 0xFF7F00, NONE } },
+    };
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
+        for (uint32_t run = 0; run < 36u; run++) {
+            const uint32_t k = run % 9u, light = run / 9u;
+            if (cells[i].want[k] == NONE) continue;
+            const uint32_t type = k / 3u, comp = k % 3u;
+            const float at[3] = { -1.0f, -1.0f, FRONT };      /* light_draw's first vertex */
+            const float normal[3] = { 0.0f, 0.0f, (float)cells[i].nz };
+            uint32_t w[48];
+            int n = 0;
+            w[n++] = 0x55FFFFFFu; w[n++] = 0x56FFFFFFu; w[n++] = 0x57FFFFFFu;
+            w[n++] = 0x5B000000u | cells[i].coef;
+            for (uint32_t other = 0; other < 4u; other++) {
+                if (other == light) continue;
+                for (uint32_t c = 0; c < 3u; c++) w[n++] = ((0x6Fu + 3u * other + c) << 24) | f24(-1.0f);
+                w[n++] = ((0x87u + other) << 24) | f24(64.0f);
+                w[n++] = ((0x8Bu + other) << 24) | f24(2.0f);
+            }
+            w[n++] = ((0x18u + light) << 24) | 1u;
+            w[n++] = ((0x5Fu + light) << 24) | (type << 8) | comp;
+            for (uint32_t c = 0; c < 3u; c++) {
+                w[n++] = ((0x63u + 3u * light + c) << 24) | f24(cells[i].add[c] + (type ? at[c] : 0.0f));
+                w[n++] = ((0x6Fu + 3u * light + c) << 24) | cells[i].dir[c];
+                w[n++] = ((0x7Bu + 3u * light + c) << 24) | f24(cells[i].att[c]);
+            }
+            w[n++] = ((0x87u + light) << 24) | cells[i].spot_exp;
+            w[n++] = ((0x8Bu + light) << 24) | cells[i].spot_cut;
+            w[n++] = ((0x8Fu + 3u * light) << 24) | 0xFF0000u;
+            w[n++] = ((0x90u + 3u * light) << 24) | 0x00FF00u;
+            w[n++] = ((0x91u + 3u * light) << 24) | 0x0000FFu;
+            char scenario[96];
+            snprintf(scenario, sizeof scenario, "light_recording[light%u/%s/%u]", (unsigned)light, cells[i].name,
+                     (unsigned)k);
+            if (!light_draw(scenario, w, n, normal, NULL)) continue;
+            const GeVtx *v = &s_spec_vtx[0];
+            const int want = cells[i].want[k];
+            if (abs(v->r - (want & 0xFF)) > 1 || abs(v->g - ((want >> 8) & 0xFF)) > 1 ||
+                abs(v->b - (want >> 16)) > 1) {
+                fprintf(stderr, "%s: %02x%02x%02x, a PSP gives %06x\n", scenario, (unsigned)v->b, (unsigned)v->g,
+                        (unsigned)v->r, (unsigned)want);
+                expect(0, scenario, "the light is not the PSP's");
+            }
+        }
+    }
+}
+
+/* LIGHTMODE 1 keeps the highlight out of a textured draw's vertex colour and hands it over apart; an
+ * untextured draw lights as with LIGHTMODE 0. MEASURED on a PSP-3000 (#5671): grey light 404040 and a
+ * full highlight of 606060. The pixels are gpu-coherence-selftest's lighting case. */
+static void test_ge_separate_highlight(void) {
+    static const float front[3] = { 0.0f, 0.0f, 1.0f };
+    static const struct { uint32_t mode, tex; int rgb; uint32_t highlight; } cells[] = {
+        { 0u, 1u, 0xA0, 0u }, { 1u, 1u, 0x40, 0x606060u }, { 0u, 0u, 0xA0, 0u }, { 1u, 0u, 0xA0, 0u },
+    };
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
+        const uint32_t w[] = { 0x5E000000u | cells[i].mode, 0x1E000000u | cells[i].tex, 0x56FFFFFFu, 0x57FFFFFFu,
+                               0x18000001u, 0x5F000001u, 0x90404040u, 0x91606060u };
+        char scenario[64];
+        snprintf(scenario, sizeof scenario, "separate_highlight[mode%u-tex%u]", (unsigned)cells[i].mode,
+                 (unsigned)cells[i].tex);
+        if (!light_draw(scenario, w, (int)(sizeof w / sizeof w[0]), front, NULL)) continue;
+        const GeVtx *v = &s_spec_vtx[0];
+        expect(v->r == cells[i].rgb && v->g == v->r && v->b == v->r && v->highlight == cells[i].highlight,
+               scenario, "the vertex colour and the highlight are not the PSP's");
+    }
+}
+
+/* A separate highlight that differs from vertex to vertex, drawn by the software renderer as each
+ * primitive that carries one. The vertex colour is the specular material (MATERIALUPDATE bit 2)
+ * under a full highlight, and every other term is black, so with LIGHTMODE 1 and a texture the
+ * picture is the highlight alone, and with LIGHTMODE 0 and no texture it is the same colours as
+ * vertex colours. The two must be one picture: the highlight is interpolated, clipped and picked
+ * per primitive as a vertex colour is. The Vulkan half is gpu-coherence-selftest's lighting case. */
+static void test_ge_highlight_shapes(void) {
+    static const struct { const char *name; uint32_t type; int flat; int n; float p[3][3]; int px, colours; } shapes[] = {
+        { "triangle", 3, 0, 3, { { -1, -1, FRONT }, { 1, -1, FRONT }, { 0, 1, FRONT } }, 1000, 100 },
+        { "flat-triangle", 3, 1, 3, { { -1, -1, FRONT }, { 1, -1, FRONT }, { 0, 1, FRONT } }, 1000, 1 },
+        { "near-crossing", 3, 0, 3, { { -1, -1, FRONT }, { 1, -1, FRONT }, { 0, 1, BEHIND } }, 1000, 100 },
+        { "line", 1, 0, 2, { { -1, -1, FRONT }, { 1, 0.5f, FRONT } }, 60, 60 },
+        { "sprite", 6, 0, 2, { { -1, 1, FRONT }, { 1, -1, FRONT } }, 1000, 1 },
+        { "point", 0, 0, 1, { { 0, 0, FRONT } }, 1, 1 },
+    };
+    static const uint32_t colour[3] = { 0xFF0020F0u, 0xFF40C010u, 0xFFE06080u };
+    static uint32_t picture[2][512u * 272u];
+    for (size_t i = 0; i < sizeof shapes / sizeof shapes[0]; i++) {
+        char scenario[64];
+        snprintf(scenario, sizeof scenario, "highlight_shape[%s]", shapes[i].name);
+        for (uint32_t separate = 0; separate < 2u; separate++) {
+            s_pc = LIST_HIGHLIGHT;
+            emit_setup();
+            W(0xD6, 0); W(0xD7, 0xFFFF);
+            W(0x1D, 0);
+            W(0x50, shapes[i].flat ? 0u : 1u);
+            W(0x17, 1);
+            W(0x18, 1); W(0x19, 0); W(0x1A, 0); W(0x1B, 0);
+            W(0x53, 4);                                /* specular material from the vertex */
+            for (uint32_t cmd = 0x54; cmd <= 0x57; cmd++) W(cmd, 0);
+            W(0x58, 0xFF); W(0x5B, f24(1.0f));
+            W(0x5C, 0); W(0x5D, 0xFF); W(0x5E, separate);
+            W(0x5F, 1);                                /* directional along +z, with a highlight */
+            W(0x63, 0); W(0x64, 0); W(0x65, f24(1.0f));
+            W(0x8F, 0); W(0x90, 0); W(0x91, 0xFFFFFFu);
+            W(0xC0, 0);
+            W(0x1E, separate);
+            W(0xA0, HIGHLIGHT_TEX & 0x00FFFFFFu);
+            W(0xA8, 8u | ((HIGHLIGHT_TEX & 0xFF000000u) >> 8));
+            W(0xB8, (3u << 8) | 3u);
+            W(0xC2, 0); W(0xC3, 3); W(0xC6, 0); W(0xC7, 0); W(0xC9, 0); W(0xCB, 0);
+            memset(SR_HOST(HIGHLIGHT_TEX), 0xFF, 64u * 4u);
+            W(0x12, VT_TRANSFORM);
+            const float normal[3] = { 0.0f, 0.0f, 1.0f };
+            for (int v = 0; v < shapes[i].n; v++) {
+                const uint32_t at = HIGHLIGHT_VERTS + (uint32_t)v * VSTRIDE;
+                memcpy(SR_HOST(at), &colour[v], 4);
+                memcpy(SR_HOST(at + 4u), normal, 12);
+                memcpy(SR_HOST(at + 16u), shapes[i].p[v], 12);
+            }
+            prim(shapes[i].type, (uint32_t)shapes[i].n, HIGHLIGHT_VERTS);
+            W(0x17, 0); W(0x1E, 0); W(0x5E, 0); W(0x53, 0); W(0x50, 1);
+            W(0x0F, 0);                                /* FINISH */
+            W(0x0C, 0);                                /* END */
+            memset(SR_HOST(0x04044000u), 0, sizeof picture[0]);
+            ge_set_gpu_hooks(NULL);
+            expect(ge_run_list(LIST_HIGHLIGHT, 0) == 0, scenario, "list did not reach END");
+            memcpy(picture[separate], SR_HOST(0x04044000u), sizeof picture[0]);
+            s_scenarios++;
+        }
+        int px = 0, colours = 0, off = 0;
+        uint32_t last = 0u;
+        for (size_t at = 0; at < sizeof picture[0] / sizeof picture[0][0]; at++) {
+            const uint32_t want = picture[0][at] & 0xFFFFFFu, got = picture[1][at] & 0xFFFFFFu;
+            if (want) { px++; if (want != last) { colours++; last = want; } }
+            for (int sh = 0; sh < 24; sh += 8) {
+                const int d = abs((int)((want >> sh) & 0xFFu) - (int)((got >> sh) & 0xFFu));
+                if (d > off) off = d;
+            }
+        }
+        if (px < shapes[i].px || colours < shapes[i].colours || off > 1) {
+            fprintf(stderr, "%s: %d pixels, %d colour changes, %d off at most\n", scenario, px, colours, off);
+            expect(0, scenario, off > 1 ? "the highlight is not drawn as the vertex colour is"
+                                        : "the primitive drew too little to show its highlight");
+        }
+    }
 }
 
 /* Widescreen Fill (#1881), the software rasterizer's wing canvases. One list on a display
@@ -1660,8 +2656,12 @@ static void build_wide_list(int flags) {
     W(0x4D, (2048u - 136u) << 4);
     W(0x12, transform);
     if (flags & WF_CAPTURE) {
-        /* Corners off the 1/16 grid (guest x about -50.3, 39.6, 520.4 and -10.3), so the
-         * 28.4 snap before the wing shift is visible in what the wing hook receives. */
+        /* Corners between sixteenths of a pixel (guest x about -50.3, 39.6, 520.4 and -10.3), with w 2.
+         * The projection puts them on the 28.4 grid before the wing hook gets them (#5832, #6099). */
+        float half[16];
+        for (int i = 0; i < 16; i++) half[i] = 2.0f * ident44[i];
+        half[10] = 1.0f;
+        wide_matrix(0x3E, half, 16);
         at = s_wide_vc;
         wide_vtx(WIDE_QUAD, -1.2095833f, 0.5f); wide_vtx(WIDE_QUAD, -0.835f, 0.5f);
         wide_vtx(WIDE_QUAD, -1.2095833f, -0.5f);
@@ -1740,7 +2740,7 @@ static size_t wide_check_canvas(const char *name, int wing, int flags, const uin
     const uint32_t d = (uint32_t)wing;
     if (!(flags & WF_FADE)) {
         static const struct { int gx, y, shape; } spots[] = {
-            { -40, 10, 0 }, { -12, 45, 2 }, { -1, 60, 3 }, { 520, 215, 4 }, { 491, 250, 6 }, { 480, 263, 7 },
+            { -40, 10, 0 }, { -11, 45, 2 }, { -1, 60, 3 }, { 520, 215, 4 }, { 491, 250, 6 }, { 480, 263, 7 },
         };
         for (size_t i = 0; i < sizeof spots / sizeof spots[0]; i++) {
             const uint32_t x = (uint32_t)(spots[i].gx < 0 ? spots[i].gx + wing : spots[i].gx - 480 + wing);
@@ -1752,9 +2752,9 @@ static size_t wide_check_canvas(const char *name, int wing, int flags, const uin
                 bad++;
             }
         }
-        /* The sprite from -11.25 covers guest column -12, not -13 (floor, not truncation). */
-        if (d >= 13u && !((c[45u * GE_WIDE_CANVAS_W + d - 13u] ^ k_wide_shapes[2].c1) & 0x00FFFFFFu)) {
-            fprintf(stderr, "wide_fill: %s sprite reaches guest column -13\n", name);
+        /* The sprite from -11.25 covers guest column -11, whose centre is inside it, not -12. */
+        if (d >= 12u && !((c[45u * GE_WIDE_CANVAS_W + d - 12u] ^ k_wide_shapes[2].c1) & 0x00FFFFFFu)) {
+            fprintf(stderr, "wide_fill: %s sprite reaches guest column -12\n", name);
             bad++;
         }
     }
@@ -1822,7 +2822,7 @@ static void test_ge_wide_capture(uint8_t *vram) {
         for (int i = 0; i < 3; i++) {
             const float x = s_cap_auth[t][i].x;
             const float want = floorf(x * 16.0f + 0.375f) / 16.0f + (float)shift;
-            if (x * 16.0f != floorf(x * 16.0f)) off_grid = 1;
+            off_grid |= x * 16.0f != floorf(x * 16.0f);
             if (s_cap_wing[t][i].x != want || s_cap_wing[t][i].y != s_cap_auth[t][i].y) {
                 fprintf(stderr, "wide_fill: wing vertex x %.6f, want %.6f (guest %.6f)\n",
                         (double)s_cap_wing[t][i].x, (double)want, (double)x);
@@ -1830,11 +2830,11 @@ static void test_ge_wide_capture(uint8_t *vram) {
             }
         }
     }
-    expect(off_grid, "wide_fill", "the capture list has corners off the 28.4 grid");
+    expect(!off_grid, "wide_fill", "the projection leaves a corner off the 28.4 grid");
     expect(s_cap_cols[2][0] == 0 && s_cap_cols[2][1] == d - 1, "wide_fill", "the sprite reaches the left wing");
     for (int i = 0; i < 2; i++)
-        expect(s_cap_wing[2][i].x == floorf(s_cap_auth[2][i].x) + (float)d, "wide_fill",
-               "a transform sprite's corners are floored, then shifted");
+        expect(s_cap_wing[2][i].x == floorf(s_cap_auth[2][i].x * 16.0f + 0.375f) / 16.0f + (float)d, "wide_fill",
+               "a transform sprite's corners are snapped to 28.4, then shifted");
     ge_wide_set_wing(0);
 }
 
@@ -1875,14 +2875,15 @@ static int wide_check_picture(int wing, const uint32_t *vram, int want_wings) {
 }
 
 static void test_ge_wide_fill(void) {
-    /* Window sizes at 16:9, 21:9 and 32:9 and the wing each gives. The PSP's 480x272 is 30:17,
+    /* Window sizes and the wing each gives. The PSP's 480x272 is 30:17,
      * which a 16:9 window widens by under 4 pixels, so 16:9 has no wings. */
     static const struct { int w, h, wing; const char *name; } aspects[] = {
-        { 1920, 1080, 0, "16:9" }, { 2520, 1080, WIDE_D, "21:9" }, { 3840, 1080, 240, "32:9" },
+        { 1440, 1080, 0, "4:3" }, { 1920, 1080, 0, "16:9" },
+        { 2520, 1080, WIDE_D, "21:9" }, { 3840, 1080, 240, "32:9" },
     };
     for (size_t i = 0; i < sizeof aspects / sizeof aspects[0]; i++)
         expect(ge_wide_wing_for(aspects[i].w, aspects[i].h) == aspects[i].wing, "wide_fill",
-               "the wing width of a 16:9, 21:9 or 32:9 window");
+               "the wing width for this window");
     expect(ge_wide_wing_for(1280, 1024) == 0, "wide_fill", "a window narrower than 30:17 has no wings");
     expect(ge_wide_wing_for(7680, 1080) == GE_WIDE_MAX_WING, "wide_fill", "the wing is capped");
     expect(ge_wide_set_wing(77) == 76 && ge_wide_set_wing(0) == 0, "wide_fill",
@@ -1925,7 +2926,7 @@ static void test_ge_wide_fill(void) {
             expect(fade || bar == WIDE_BAR, "wide_fill", "the bar is in the frame");
             if (!wing) {
                 expect(!ge_wide_canvas(WIDE_FB, NULL) && !ge_wide_drawn(WIDE_FB), "wide_fill",
-                       "a 16:9 window makes no canvas");
+                       "a 4:3 or 16:9 window makes no canvas");
                 continue;
             }
             expect(ge_wide_drawn(WIDE_FB), "wide_fill", "Fill on draws the canvas");
@@ -1989,10 +2990,859 @@ static void test_ge_wide_fill(void) {
     free(on);
 }
 
+/* A whole-screen effect drawn in strips (#5870). Each case draws WIDE_BG over the screen, then its
+ * strips. A case with colours must leave each wing as one sprite over the whole screen in that colour
+ * leaves it, blended once; a case with none must leave both wings as the background clear did, or,
+ * where the frame was shown between two strips (SM_SHOWN), black: a new frame has begun. */
+#define STRIP_C 0x80c08040u   /* half transparent, so an effect drawn twice shows */
+enum { SM_CLEAR = 1, SM_SHORT = 2, SM_ADD = 4, SM_THEN = 8, SM_TEX = 16, SM_MASK = 32, SM_TRI = 64, SM_XFORM = 128, SM_SHOWN = 256,
+       SM_LOW = 512, SM_SMALL = 1024, SM_OTHER = 2048, SM_TEST = 4096, SM_LINE = 8192,
+       SM_TALL = 16384, SM_PICTURE = 32768, SM_BAR = 65536, SM_TILE = 131072,
+       SM_POINT = 1 << 18, SM_COPY = 1 << 19, SM_NAN = 1 << 20, SM_OFF = 1 << 21, SM_HIGH = 1 << 22, SM_MIP = 1 << 23,
+       SM_ROW = 1 << 24, SM_COLUMN = 1 << 25 };
+typedef struct { float x0, x1; int s0, s1; uint32_t c; int mode; } WideStrip;   /* s0..s1: its clip columns */
+typedef struct { const char *name; uint32_t left, right; int n; WideStrip s[8]; } WideStripCase;
+static const WideStripCase k_wide_strip_cases[] = {
+    { "eight strips, each with its own clip area",
+      STRIP_C, STRIP_C, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, 0 },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, 0 } } },
+    { "a whole-screen sprite through eight clip areas",
+      STRIP_C, STRIP_C, 8, {
+      { 0.0f, 480.0f, 0, 63, STRIP_C, 0 },
+      { 0.0f, 480.0f, 64, 127, STRIP_C, 0 },
+      { 0.0f, 480.0f, 128, 191, STRIP_C, 0 },
+      { 0.0f, 480.0f, 192, 255, STRIP_C, 0 },
+      { 0.0f, 480.0f, 256, 319, STRIP_C, 0 },
+      { 0.0f, 480.0f, 320, 383, STRIP_C, 0 },
+      { 0.0f, 480.0f, 384, 447, STRIP_C, 0 },
+      { 0.0f, 480.0f, 448, 479, STRIP_C, 0 } } },
+    { "eight strips under the screen's clip area",
+      STRIP_C, STRIP_C, 8, {
+      { 0.0f, 64.0f, 0, 479, STRIP_C, 0 },
+      { 64.0f, 128.0f, 0, 479, STRIP_C, 0 },
+      { 128.0f, 192.0f, 0, 479, STRIP_C, 0 },
+      { 192.0f, 256.0f, 0, 479, STRIP_C, 0 },
+      { 256.0f, 320.0f, 0, 479, STRIP_C, 0 },
+      { 320.0f, 384.0f, 0, 479, STRIP_C, 0 },
+      { 384.0f, 448.0f, 0, 479, STRIP_C, 0 },
+      { 448.0f, 512.0f, 0, 479, STRIP_C, 0 } } },
+    { "eight strips from right to left",
+      STRIP_C, STRIP_C, 8, {
+      { 448.0f, 512.0f, 448, 479, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 } } },
+    /* Fill policy: ENHANCEMENT_CONTRACT.md 10.8. Pixel coverage: PSP-GE-FAMILY-003. */
+    { "a small texture replaces the vertex colour",
+      STRIP_C, STRIP_C, 3, {
+      { 0.5f, 160.0f, 0, 159, WIDE_BAR, SM_SMALL },
+      { 160.0f, 320.0f, 160, 319, WIDE_BAR, SM_SMALL },
+      { 320.0f, 479.75f, 320, 479, WIDE_BAR, SM_SMALL } } },
+    { "two players with the same tint",
+      0u, 0u, 2, {
+      { 0.0f, 240.0f, 0, 239, STRIP_C, 0 },
+      { 240.0f, 480.0f, 240, 479, STRIP_C, 0 } } },
+    { "a gradient changes colour between strips",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, 0x8010e040u, 0 },
+      { 64.0f, 128.0f, 64, 127, 0x8028c840u, 0 },
+      { 128.0f, 192.0f, 128, 191, 0x8040b040u, 0 },
+      { 192.0f, 256.0f, 192, 255, 0x80589840u, 0 },
+      { 256.0f, 320.0f, 256, 319, 0x80708040u, 0 },
+      { 320.0f, 384.0f, 320, 383, 0x80886840u, 0 },
+      { 384.0f, 448.0f, 384, 447, 0x80a05040u, 0 },
+      { 448.0f, 512.0f, 448, 479, 0x80b83840u, 0 } } },
+    { "eight clear-mode strips, each with its own clip area",
+      STRIP_C, STRIP_C, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, SM_CLEAR },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, SM_CLEAR },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, SM_CLEAR },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, SM_CLEAR },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, SM_CLEAR },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, SM_CLEAR },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, SM_CLEAR },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, SM_CLEAR } } },
+    { "one sprite from half a pixel",
+      STRIP_C, STRIP_C, 1, {
+      { 0.5f, 480.0f, 0, 479, STRIP_C, 0 } } },
+    { "one sprite that ends in the last pixel's far half",
+      STRIP_C, STRIP_C, 1, {
+      { 0.0f, 479.75f, 0, 479, STRIP_C, 0 } } },
+    { "one sprite that starts past the first pixel's centre",
+      0u, 0u, 1, {
+      { 0.75f, 480.0f, 0, 479, STRIP_C, 0 } } },
+    { "a menu's clip area",
+      0u, 0u, 1, {
+      { 0.0f, 480.0f, 100, 163, STRIP_C, SM_SHORT } } },
+    /* Fill rules in ENHANCEMENT_CONTRACT.md section 10.8 (#5870). */
+    { "a full-width menu clipped to part of the screen height",
+      0u, 0u, 1, {
+      { 0.0f, 480.0f, 0, 479, STRIP_C, SM_SHORT } } },
+    { "a full-width menu clipped to the lower part of the screen",
+      0u, 0u, 1, {
+      { 0.0f, 480.0f, 0, 479, STRIP_C, SM_LOW } } },
+    { "one small texture over the screen", STRIP_C, STRIP_C, 1, {
+      { 0.5f, 479.75f, 0, 479, WIDE_BAR, SM_SMALL } } },
+    { "a small view into the picture", 0u, 0u, 1, {
+      { 0.0f, 480.0f, 0, 479, STRIP_C, SM_SMALL | SM_PICTURE } } },
+    { "a different texture with the same texels", 0u, 0u, 2, {
+      { 0, 160, 0, 479, STRIP_C, SM_SMALL }, { 160, 480, 0, 479, STRIP_C, SM_SMALL | SM_OTHER } } },
+    { "a change of alpha test", 0u, 0u, 2, {
+      { 0, 160, 0, 479, STRIP_C, 0 }, { 160, 480, 0, 479, STRIP_C, SM_TEST } } },
+    { "a line between strips", 0u, 0u, 2, {
+      { 0, 160, 0, 479, STRIP_C, SM_LINE }, { 160, 480, 0, 479, STRIP_C, 0 } } },
+    { "a point between strips", 0u, 0u, 2, {
+      { 0, 160, 0, 479, STRIP_C, SM_POINT }, { 160, 480, 0, 479, STRIP_C, 0 } } },
+    { "a block transfer between strips", 0u, 0u, 2, {
+      { 0, 160, 0, 479, STRIP_C, SM_COPY }, { 160, 480, 0, 479, STRIP_C, 0 } } },
+    { "a sprite with no position between strips", 0u, 0u, 2, {
+      { 0, 160, 0, 479, STRIP_C, SM_NAN }, { 160, 480, 0, 479, STRIP_C, 0 } } },
+    { "a sprite off the screen between strips", 0u, 0u, 2, {
+      { 0, 160, 0, 479, STRIP_C, SM_OFF }, { 160, 480, 0, 479, STRIP_C, 0 } } },
+    { "menu boxes with different top edges", 0u, 0u, 2, {
+      { 0, 160, 0, 479, STRIP_C, SM_HIGH }, { 160, 480, 0, 479, STRIP_C, 0 } } },
+    { "a small texture with mip levels", 0u, 0u, 1, {
+      { 0, 480, 0, 479, STRIP_C, SM_SMALL | SM_MIP } } },
+    { "menu boxes with different bottom edges", 0u, 0u, 2, {
+      { 0, 160, 0, 479, STRIP_C, 0 }, { 160, 480, 0, 479, STRIP_C, SM_TALL } } },
+    { "top and bottom letterbox bars", 0u, 0u, 2, {
+      { 0, 480, 0, 479, STRIP_C, SM_BAR }, { 0, 480, 0, 479, STRIP_C, SM_BAR | SM_LOW } } },
+    { "a map of four tiles", 0u, 0u, 4, {
+      { 0, 240, 0, 479, STRIP_C, SM_SMALL | SM_TILE }, { 240, 480, 0, 479, STRIP_C, SM_SMALL | SM_TILE },
+      { 0, 240, 0, 479, STRIP_C, SM_SMALL | SM_TILE | SM_LOW },
+      { 240, 480, 0, 479, STRIP_C, SM_SMALL | SM_TILE | SM_LOW } } },
+    { "the last textured strip never comes", 0u, 0u, 2, {
+      { 0, 160, 0, 479, STRIP_C, SM_SMALL }, { 160, 320, 0, 479, STRIP_C, SM_SMALL } } },
+    { "one textured whole-screen sprite",
+      0u, 0u, 1, {
+      { 0.0f, 480.0f, 0, 479, STRIP_C, SM_TEX } } },
+    { "a texture 128 texels wide and 4 high", 0u, 0u, 1, {
+      { 0.0f, 480.0f, 0, 479, STRIP_C, SM_TEX | SM_ROW } } },
+    { "a texture 4 texels wide and 128 high", 0u, 0u, 1, {
+      { 0.0f, 480.0f, 0, 479, STRIP_C, SM_TEX | SM_COLUMN } } },
+    { "a panel over the left edge, full height",
+      0u, 0u, 1, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 } } },
+    { "one half of a split screen",
+      0u, 0u, 1, {
+      { 0.0f, 480.0f, 0, 239, STRIP_C, 0 } } },
+    { "strips that stop before the right edge",
+      0u, 0u, 7, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, 0 },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 } } },
+    { "strips with a gap of one pixel",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 193.0f, 256.0f, 192, 255, STRIP_C, 0 },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, 0 } } },
+    { "a row of buttons clipped to part of the height",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, SM_SHORT },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, SM_SHORT },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, SM_SHORT },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, SM_SHORT },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, SM_SHORT },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, SM_SHORT },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, SM_SHORT },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, SM_SHORT } } },
+    { "strips whose blend changes half way",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, 0 },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, SM_ADD },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, SM_ADD },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, SM_ADD },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, SM_ADD } } },
+    { "strips with another sprite in between",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, SM_THEN },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, 0 } } },
+    { "strips whose colour mask changes half way",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, 0 },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, SM_MASK },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, SM_MASK },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, SM_MASK },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, SM_MASK } } },
+    { "strips with a triangle in between",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, SM_TRI },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, 0 } } },
+    { "strips with a transform-mode sprite in between",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, SM_XFORM },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, 0 } } },
+    { "strips with a shown frame in between",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, SM_SHOWN },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, 0 } } },
+    { "textured strips",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, SM_TEX },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, SM_TEX },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, SM_TEX },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, SM_TEX },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, SM_TEX },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, SM_TEX },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, SM_TEX },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, SM_TEX } } },
+};
+#define WIDE_NSTRIPS (sizeof k_wide_strip_cases / sizeof k_wide_strip_cases[0])
+
+/* Run the strips with wing width `wing`; copy guest VRAM and, with Fill on, the canvas. */
+static void run_wide_strips(int wing, const WideStrip *s, int n, uint8_t *vram, uint32_t *canvas) {
+    static const float ident43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    static const float ident44[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    const uint32_t through = (7u << 2) | (3u << 7) | (1u << 23);   /* 8888 colour, float position, through */
+    memset(SR_HOST(WIDE_VRAM), 0, WIDE_VRAM_SIZE);
+    ge_wide_set_wing(0);   /* no canvas is left from the last run */
+    expect(ge_wide_set_wing(wing) == wing, "wide_strips", "the wing width is taken as given");
+    ge_wide_note_display(WIDE_FB);
+    s_pc = LIST_WIDE;
+    s_wide_vc = WIDE_VERTS;
+    W(0x10, 0x080000u);
+    W(0x13, 0u);
+    W(0x9C, WIDE_FB & 0x00FFFFFFu);
+    W(0x9D, 512u);
+    W(0xD2, 3u);
+    W(0x15, 0u);
+    W(0x16, (271u << 10) | 479u);
+    W(0xD4, 0u);
+    W(0xD5, (271u << 10) | 479u);
+    W(0xD6, 0u);
+    W(0xD7, 0xFFFFu);
+    for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) W(cmd, 0u);   /* every unit off */
+    W(0x50, 0u);
+    W(0xE8, 0u);
+    W(0xE9, 0u);
+    wide_matrix(0x3A, ident43, 12);                             /* SM_XFORM's: clip space is the screen */
+    wide_matrix(0x3C, ident43, 12);
+    wide_matrix(0x3E, ident44, 16);
+    W(0x42, f24(240.0f)); W(0x43, f24(-136.0f)); W(0x44, f24(-32000.0f));
+    W(0x45, f24(2048.0f)); W(0x46, f24(2048.0f)); W(0x47, f24(32767.5f));
+    W(0x4C, (2048u - 240u) << 4);
+    W(0x4D, (2048u - 136u) << 4);
+    W(0x12, through);
+    uint32_t at = s_wide_vc;
+    wide_vtx(WIDE_BG, 0.0f, 0.0f);
+    wide_vtx(WIDE_BG, 480.0f, 272.0f);
+    W(0xD3, 0x301u);
+    W(0x01, at & 0x00FFFFFFu);
+    W(0x04, (6u << 16) | 2u);
+    for (int i = 0; i < n; i++) {
+        W(0xE8, (s[i].mode & SM_MASK) ? 0x0000FFu : 0u);        /* red stays as it is */
+        W(0xD3, (s[i].mode & SM_CLEAR) ? 0x301u : 0u);
+        W(0x21, 1u);
+        W(0xDF, (s[i].mode & SM_ADD) ? 0xA2u : 0x32u);          /* source alpha, then 1 - alpha or FIX */
+        W(0x1E, (s[i].mode & (SM_TEX | SM_SMALL)) ? 1u : 0u);
+        if (s[i].mode & (SM_TEX | SM_SMALL)) {
+            const uint32_t tex = (s[i].mode & SM_PICTURE) ? WIDE_FB + 16u :
+                                 WIDE_VRAM + ((s[i].mode & SM_OTHER) ? 0x190000u : 0x180000u);
+            if (!(s[i].mode & SM_PICTURE))
+                for (int j = 0; j < 128 * 128; j++) ((uint32_t *)SR_HOST(tex))[j] = STRIP_C;
+            W(0xA0, tex & 0xFFFFFFu);
+            W(0xA8, ((tex >> 8) & 0xFF0000u) | ((s[i].mode & SM_SMALL) ? 4u : 128u));
+            W(0xB8, (s[i].mode & SM_SMALL) ? 0x202u : (s[i].mode & SM_ROW) ? 0x207u :
+                    (s[i].mode & SM_COLUMN) ? 0x702u : 0x707u);
+            W(0xC2, (s[i].mode & SM_MIP) ? 1u << 16 : 0u); W(0xC3, 3u);
+            W(0xC6, (s[i].mode & SM_MIP) ? 4u : 0u); W(0xC7, 0u);
+            W(0xA1, tex & 0xFFFFFFu); W(0xA9, ((tex >> 8) & 0xFF0000u) | 4u); W(0xB9, 0x101u);
+            W(0xC9, (s[i].mode & SM_PICTURE) ? 0u : 0x103u);   /* replace with RGBA */
+        }
+        W(0xD4, ((s[i].mode & SM_LOW) ? 72u << 10 : 0u) | (uint32_t)s[i].s0);
+        W(0xD5, ((s[i].mode & SM_SHORT) ? 200u << 10 : 271u << 10) | (uint32_t)s[i].s1);
+        at = s_wide_vc;
+        const float height = (s[i].mode & SM_BAR) ? 32.0f : (s[i].mode & SM_TILE) ? 136.0f :
+                             (s[i].mode & SM_TALL) ? 280.0f : 272.0f;
+        const float top = (s[i].mode & SM_LOW) ? 272.0f - height : 0.0f;
+        wide_vtx(s[i].c, s[i].x0, (s[i].mode & SM_HIGH) ? top - 8.0f : top);
+        wide_vtx(s[i].c, s[i].x1, top + height);
+        W(0x22, (s[i].mode & SM_TEST) ? 1u : 0u);
+        W(0xDB, 1u);   /* always pass */
+        W(0x01, at & 0x00FFFFFFu);
+        W(0x04, (6u << 16) | 2u);
+        if (s[i].mode & SM_LINE) {
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, (1u << 16) | 2u);
+        }
+        if (s[i].mode & SM_POINT) {
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, 1u);
+        }
+        if (s[i].mode & SM_COPY) {                              /* bytes that no picture holds */
+            W(0xB2, 0x1A0000u); W(0xB3, (0x04u << 16) | 64u);
+            W(0xB4, 0x1C0000u); W(0xB5, (0x04u << 16) | 64u);
+            W(0xEB, 0u); W(0xEC, 0u); W(0xEE, 0u); W(0xEA, 1u);
+        }
+        if (s[i].mode & (SM_NAN | SM_OFF)) {
+            const float x = (s[i].mode & SM_NAN) ? NAN : 500.0f;
+            at = s_wide_vc;
+            wide_vtx(STRIP_C, x, 0.0f);
+            wide_vtx(STRIP_C, x + 10.0f, 272.0f);
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, (6u << 16) | 2u);
+        }
+        if (s[i].mode & SM_THEN) {
+            at = s_wide_vc;
+            wide_vtx(WIDE_BAR, 200.0f, 100.0f);
+            wide_vtx(WIDE_BAR, 210.0f, 110.0f);
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, (6u << 16) | 2u);
+        }
+        if (s[i].mode & SM_TRI) {
+            at = s_wide_vc;
+            wide_vtx(WIDE_BAR, 200.0f, 100.0f);
+            wide_vtx(WIDE_BAR, 210.0f, 100.0f);
+            wide_vtx(WIDE_BAR, 200.0f, 110.0f);
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, (3u << 16) | 3u);
+        }
+        if (s[i].mode & SM_XFORM) {
+            at = s_wide_vc;
+            wide_vtx(WIDE_BAR, (200.0f - 240.0f) / 240.0f, (136.0f - 100.0f) / 136.0f);
+            wide_vtx(WIDE_BAR, (210.0f - 240.0f) / 240.0f, (136.0f - 110.0f) / 136.0f);
+            W(0x12, through & ~(1u << 23));
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, (6u << 16) | 2u);
+            W(0x12, through);
+        }
+        if (s[i].mode & SM_SHOWN) {                             /* the rest is the next frame, in the same buffer */
+            W(0x0F, 0u);
+            W(0x0C, 0u);
+            expect(ge_run_list(LIST_WIDE, 0) == 0, "wide_strips", "list did not reach END");
+            ge_wide_shown(WIDE_FB);
+            s_pc = LIST_WIDE;
+        }
+    }
+    W(0xE8, 0u);
+    W(0xD3, 0u);
+    W(0x21, 0u);
+    W(0x1E, 0u);
+    W(0x0F, 0u);
+    W(0x0C, 0u);
+    expect(ge_run_list(LIST_WIDE, 0) == 0, "wide_strips", "list did not reach END");
+    memcpy(vram, SR_HOST(WIDE_VRAM), WIDE_VRAM_SIZE);
+    const uint32_t *c = ge_wide_canvas(WIDE_FB, NULL);
+    expect((c != NULL) == (wing != 0), "wide_strips", "Fill on draws the canvas, Fill off makes none");
+    if (c && canvas) memcpy(canvas, c, (size_t)GE_WIDE_CANVAS_W * 272u * 4u);
+}
+
+static void test_ge_wide_strips(void) {
+    const size_t px = (size_t)GE_WIDE_CANVAS_W * 272u;
+    uint8_t *off = (uint8_t *)malloc(WIDE_VRAM_SIZE), *on = (uint8_t *)malloc(WIDE_VRAM_SIZE);
+    uint32_t *got = (uint32_t *)malloc(px * 4u), *want[2] = { (uint32_t *)malloc(px * 4u), (uint32_t *)malloc(px * 4u) };
+    for (size_t k = 0; off && on && got && want[0] && want[1] && k < WIDE_NSTRIPS; k++) {
+        const WideStripCase *c = &k_wide_strip_cases[k];
+        for (int side = 0; side < 2; side++) {   /* one sprite over the screen, or the background alone */
+            const uint32_t colour = side ? c->right : c->left;
+            const WideStrip one = { 0.0f, 480.0f, 0, 479, colour, c->s[0].mode & ~SM_SMALL };
+            run_wide_strips(WIDE_D, &one, colour ? 1 : 0, on, want[side]);
+            if (c->s[3].mode & SM_SHOWN) memset(want[side], 0, px * 4u);
+        }
+        run_wide_strips(0, c->s, c->n, off, NULL);
+        run_wide_strips(WIDE_D, c->s, c->n, on, got);
+        expect(memcmp(off, on, WIDE_VRAM_SIZE) == 0, "wide_strips", "Fill leaves guest VRAM unchanged");
+        if (c->s[0].c != c->s[c->n - 1].c)
+            expect(((uint32_t *)on)[0] != ((uint32_t *)on)[479], "wide_strips", "the gradient stays in the frame");
+        size_t bad = 0;
+        for (size_t i = 0; i < px; i++) {
+            const size_t x = i % GE_WIDE_CANVAS_W;
+            const uint32_t w = want[x >= WIDE_D][i];
+            if (got[i] == w) continue;
+            if (!bad++) fprintf(stderr, "wide_strips: %s: canvas (%zu,%zu) = %08x, want %08x\n", c->name, x,
+                                i / GE_WIDE_CANVAS_W, (unsigned)got[i], (unsigned)w);
+        }
+        expect(bad == 0, "wide_strips", c->name);
+    }
+    expect(off && on && got && want[0] && want[1], "wide_strips", "no memory");
+    ge_wide_set_wing(0);
+    free(off); free(on); free(got); free(want[0]); free(want[1]);
+}
+
+/* A textured transform-mode sprite with corners off the pixel grid (#5938): it covers the pixel
+ * centres inside its corners and samples there, on both sides of the screen's left and top edge,
+ * the rule a through-mode sprite follows (ge_sprite_axis). From -0.5 to 20 with one texel per pixel
+ * and texel 0.25 at the corner, pixel k samples texel k + 1. The texel is not measured on a PSP; which
+ * pixels are covered is, for w 1 as here (PSP-GE-FAMILY-003, #5832), and by that rule these corners
+ * cover the same ones. */
+static void test_ge_sprite_transform_corners(void) {
+    enum { N = 32 };
+    static const float ident43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    static const float ident44[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    const uint32_t tex = WIDE_VERTS + 0x1000u;
+    for (uint32_t i = 0; i < N * N; i++) MEM_W32(tex + 4u * i, 0xFF000000u | ((i / N) << 8) | (i % N));
+    memset(SR_HOST(WIDE_VRAM), 0, WIDE_VRAM_SIZE);
+    const float lo = -0.5f, hi = 20.0f;
+    const float v[2][5] = {
+        { 0.25f / N, 0.25f / N, (lo - 240.0f) / 240.0f, (136.0f - lo) / 136.0f, 0.0f },
+        { 20.75f / N, 20.75f / N, (hi - 240.0f) / 240.0f, (136.0f - hi) / 136.0f, 0.0f },
+    };
+    memcpy(SR_HOST(WIDE_VERTS), v, sizeof v);
+    s_pc = LIST_WIDE;
+    W(0x10, 0x080000u);
+    W(0x13, 0u);
+    W(0x9C, WIDE_FB & 0x00FFFFFFu);
+    W(0x9D, 512u);
+    W(0xD2, 3u);
+    W(0xD3, 0u);
+    W(0x15, 0u);
+    W(0x16, (271u << 10) | 479u);
+    W(0xD4, 0u);
+    W(0xD5, (271u << 10) | 479u);
+    W(0xD6, 0u);
+    W(0xD7, 0xFFFFu);
+    for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) W(cmd, 0u);   /* every unit off */
+    W(0xE8, 0u);
+    W(0xE9, 0u);
+    wide_matrix(0x3A, ident43, 12);
+    wide_matrix(0x3C, ident43, 12);
+    wide_matrix(0x3E, ident44, 16);
+    W(0x42, f24(240.0f)); W(0x43, f24(-136.0f)); W(0x44, f24(-32000.0f));
+    W(0x45, f24(2048.0f)); W(0x46, f24(2048.0f)); W(0x47, f24(32767.5f));
+    W(0x4C, (2048u - 240u) << 4);
+    W(0x4D, (2048u - 136u) << 4);
+    W(0x48, f24(1.0f)); W(0x49, f24(1.0f)); W(0x4A, 0u); W(0x4B, 0u);
+    W(0xA0, tex & 0x00FFFFFFu);
+    W(0xA8, ((tex >> 8) & 0x00FF0000u) | (uint32_t)N);
+    W(0xB8, (5u << 8) | 5u);
+    W(0xC0, 0u); W(0xC2, 0u); W(0xC3, 3u); W(0xC6, 0u); W(0xC7, 0u); W(0xC8, 0u);
+    W(0xC9, 3u | 0x100u);                       /* replace, RGBA */
+    W(0x1E, 1u);
+    W(0x12, 3u | (3u << 7));                    /* float UV and position, transform mode */
+    prim(6u, 2u, WIDE_VERTS);
+    W(0x1E, 0u);
+    W(0x0F, 0u);
+    W(0x0C, 0u);
+    expect(ge_run_list(LIST_WIDE, 0) == 0, "sprite_transform_corners", "list did not reach END");
+    unsigned bad = 0;
+    for (uint32_t y = 0; y < 24u; y++)
+        for (uint32_t x = 0; x < 24u; x++) {
+            const uint32_t got = MEM_R32(WIDE_FB + (y * 512u + x) * 4u);   /* alpha is the stencil: kept, 0 */
+            const uint32_t want = x < 20u && y < 20u ? ((y + 1u) << 8) | (x + 1u) : 0u;
+            if (got != want && !bad++)
+                fprintf(stderr, "sprite_transform_corners: (%u,%u) = %08x, want %08x\n", (unsigned)x, (unsigned)y,
+                        (unsigned)got, (unsigned)want);
+        }
+    expect(bad == 0, "sprite_transform_corners", "a sprite from -0.5 to 20 samples each pixel at its centre");
+}
+
+/* A sprite far larger than the screen (#5938) costs only the pixels the screen and the scissor let
+ * through, and each of those still samples the texel the whole sprite gives it: from -30000 to 30000 at
+ * one texel per pixel over a 32x32 repeating texture, pixel x samples texel (x + 30000) mod 32. The
+ * limit is on the pixels shaded (ge_sprite_selftest_shaded_pixels, #3407), not on time. */
+uint64_t ge_sprite_selftest_shaded_pixels(void);
+static void test_ge_sprite_huge(void) {
+    static const struct { uint32_t x1, y1, x2, y2; } clips[] = { { 0, 0, 479, 271 }, { 100, 50, 163, 60 } };
+    const uint32_t tex = WIDE_VERTS + 0x1000u;
+    const float half = 30000.0f;
+    const float v[2][5] = { { 0.0f, 0.0f, -half, -half, 0.0f }, { 2.0f * half, 2.0f * half, half, half, 0.0f } };
+    for (uint32_t i = 0; i < 1024u; i++) MEM_W32(tex + 4u * i, ((i / 32u + 1u) << 8) | (i % 32u + 1u));
+    for (size_t k = 0; k < sizeof clips / sizeof clips[0]; k++) {
+        const uint32_t area = (clips[k].x2 - clips[k].x1 + 1u) * (clips[k].y2 - clips[k].y1 + 1u);
+        memset(SR_HOST(WIDE_VRAM), 0, WIDE_VRAM_SIZE);
+        memcpy(SR_HOST(WIDE_VERTS), v, sizeof v);
+        s_pc = LIST_WIDE;
+        W(0x10, 0x080000u);
+        W(0x13, 0u);
+        W(0x9C, WIDE_FB & 0x00FFFFFFu);
+        W(0x9D, 512u);
+        W(0xD2, 3u);
+        W(0xD3, 0u);
+        W(0x15, 0u);
+        W(0x16, (271u << 10) | 479u);
+        W(0xD4, (clips[k].y1 << 10) | clips[k].x1);
+        W(0xD5, (clips[k].y2 << 10) | clips[k].x2);
+        for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) W(cmd, 0u);   /* every unit off */
+        W(0xE8, 0u);
+        W(0xE9, 0u);
+        W(0xA0, tex & 0x00FFFFFFu);
+        W(0xA8, ((tex >> 8) & 0x00FF0000u) | 32u);
+        W(0xB8, (5u << 8) | 5u);
+        W(0xC2, 0u); W(0xC3, 3u); W(0xC6, 0u); W(0xC7, 0u); W(0xC8, 0u);
+        W(0xC9, 3u);                                /* replace, RGB */
+        W(0x1E, 1u);
+        W(0x12, 3u | (3u << 7) | (1u << 23));       /* float UV and position, through mode */
+        prim(6u, 2u, WIDE_VERTS);
+        W(0x1E, 0u);
+        W(0x0F, 0u);
+        W(0x0C, 0u);
+        const uint64_t before = ge_sprite_selftest_shaded_pixels();
+        expect(ge_run_list(LIST_WIDE, 0) == 0, "sprite_huge", "list did not reach END");
+        const uint64_t shaded = ge_sprite_selftest_shaded_pixels() - before;
+        if (shaded != area) fprintf(stderr, "sprite_huge: %" PRIu64 " pixels shaded, want %u\n", shaded, (unsigned)area);
+        expect(shaded == area, "sprite_huge", "a sprite shades only the pixels that can be seen");
+        unsigned bad = 0;
+        for (uint32_t y = 0; y < 272u; y++)
+            for (uint32_t x = 0; x < 480u; x++) {
+                const int in = x >= clips[k].x1 && x <= clips[k].x2 && y >= clips[k].y1 && y <= clips[k].y2;
+                const uint32_t want = in ? (((y + 30000u) % 32u + 1u) << 8) | ((x + 30000u) % 32u + 1u) : 0u;
+                uint32_t got;   /* not a guest load: one of 0x04084000 reads a GE status */
+                memcpy(&got, SR_HOST(WIDE_FB + (y * 512u + x) * 4u), sizeof got);
+                bad += (got & 0x00FFFFFFu) != want;
+            }
+        expect(bad == 0, "sprite_huge", "each visible pixel samples the whole sprite's texel");
+    }
+}
+
+/* What a PSP interpolates over a triangle and along a line (#6099): the raw pictures of PSP-GE-EXACT-006, drawn from the
+ * probe's own vertices. A picture's FNV-1a 64 digest, a pixel's red, green and blue a step, must be the PSP's. In persp1
+ * twelve of the 8,192 texel numbers are known to be one off; a listed one that comes right fails the test. */
+#define IP_TEX 0x08600000u
+static uint32_t *s_ip_v;
+static uint32_t s_ip_n;
+static void ip_vert(float u, float v, uint32_t colour, float x, float y, float z) {
+    uint32_t *o = s_ip_v + s_ip_n * 6u;
+    memcpy(&o[0], &u, 4); memcpy(&o[1], &v, 4); o[2] = colour;
+    memcpy(&o[3], &x, 4); memcpy(&o[4], &y, 4); memcpy(&o[5], &z, 4);
+    s_ip_n++;
+}
+static void ip_prim(uint32_t type, uint32_t first) {
+    const uint32_t at = WIDE_VERTS + first * 24u;
+    W(0x10, (at >> 8) & 0x000F0000u); W(0x01, at & 0x00FFFFFFu); W(0x04, (type << 16) | (s_ip_n - first));
+}
+static void ip_begin(void) {
+    memset(SR_HOST(0x04100000u), 0, 512u * 256u * 4u);
+    s_ip_v = (uint32_t *)SR_HOST(WIDE_VERTS); s_ip_n = 0; s_pc = LIST_WIDE;
+    W(0x13, 0u); W(0x9C, 0x100000u); W(0x9D, 512u); W(0xD2, 3u); W(0xD4, 0u); W(0xD5, (255u << 10) | 255u);
+    W(0x15, 0u); W(0x16, (255u << 10) | 255u); W(0x4C, 0u); W(0x4D, 0u); W(0xD6, 0u); W(0xD7, 0xFFFFu);
+    for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) W(cmd, 0u);
+    W(0xD3, 0u); W(0xE7, 1u); W(0xE8, 0u); W(0xE9, 0u); W(0x1E, 0u); W(0x50, 1u); W(0x12, 0x0080019Fu);
+}
+static uint64_t ip_digest(uint32_t w, uint32_t y0, uint32_t y1) {
+    const uint32_t *fb = (const uint32_t *)SR_HOST(0x04100000u);
+    uint64_t d = 0xCBF29CE484222325ull;
+    for (uint32_t y = y0; y < y1; y++)
+        for (uint32_t x = 0; x < w; x++) d = (d ^ (fb[y * 512u + x] & 0xFFFFFFu)) * 0x100000001B3ull;
+    return d;
+}
+static void ip_check(const char *what, uint32_t w, uint32_t y0, uint32_t y1, uint64_t psp) {
+    const uint64_t d = ip_digest(w, y0, y1);
+    char text[128];
+    snprintf(text, sizeof text, "%s: digest %016" PRIx64 ", a PSP's is %016" PRIx64, what, d, psp);
+    expect(d == psp, "interpolation_psp", text);
+}
+/* Transform mode over the 256 x 256 picture, clip w = view z (the probe's gq_transform). */
+static void ip_transform(void) {
+    static const float world[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    float proj[16] = { 0 };
+    proj[0] = proj[5] = proj[11] = 1.0f;
+    wide_matrix(0x3A, world, 12); wide_matrix(0x3C, world, 12); wide_matrix(0x3E, proj, 16);
+    W(0x42, f24(128.0f)); W(0x43, f24(128.0f)); W(0x44, 0u); W(0x45, f24(2048.0f)); W(0x46, f24(2048.0f)); W(0x47, f24(32768.0f));
+    W(0x4C, (2048u - 128u) << 4); W(0x4D, (2048u - 128u) << 4); W(0x12, 0x0000019Fu);
+}
+static void ip_run(void) {
+    W(0x0F, 0u); W(0x0C, 0u);
+    expect(ge_run_list(LIST_WIDE, 0) == 0, "interpolation_psp", "a list did not reach END");
+}
+static void test_ge_interpolation_psp(void) {
+    static const float width[6] = { 256.0f, 255.0f, 100.0f, 37.0f, 200.5f, 3.0f };
+    static const uint64_t ramp[6] = { 0xF9312851805E1B25ull, 0xC6B109AA08F0F028ull, 0xB2306E04521D759Dull,
+                                      0x22FB0CCA36AE4926ull, 0x0A156132D6CB114Bull, 0x8AB8269A13F8A762ull };
+    const uint32_t left = 0xFF14FF00u, right = 0xFF2800FFu;
+    char what[32];
+    ip_begin();
+    for (uint32_t i = 0; i < 6u; i++) {
+        const uint32_t first = s_ip_n;
+        const float x = i == 4u ? 0.5f : 0.0f, y = (float)(2u * i);
+        ip_vert(0, 0, left, x, y, 0); ip_vert(0, 0, right, width[i], y, 0);
+        ip_vert(0, 0, left, x, y + 1.0f, 0); ip_vert(0, 0, right, width[i], y + 1.0f, 0);
+        ip_prim(4u, first);
+    }
+    const uint32_t lines = s_ip_n;
+    ip_vert(0, 0, left, 0.0f, 12.5f, 0); ip_vert(0, 0, right, 200.0f, 12.5f, 0);
+    ip_vert(0, 0, left, 0.0f, 13.5f, 0); ip_vert(0, 0, right, 37.0f, 13.5f, 0);
+    ip_prim(1u, lines);
+    ip_run();
+    for (uint32_t i = 0; i < 6u; i++) {
+        snprintf(what, sizeof what, "a ramp %.1f wide", (double)width[i]);
+        ip_check(what, 256u, 2u * i, 2u * i + 1u, ramp[i]);
+    }
+    ip_check("a line 200 long", 256u, 12u, 13u, 0x84BABF3436BFAD65ull);
+    ip_check("a line 37 long", 256u, 13u, 14u, 0x22FB0CCA36AE4926ull);
+
+    for (uint32_t i = 0; i < 2u; i++) {
+        static const float x[3] = { 3.25f, 60.75f, 20.0f }, y[3] = { 2.5f, 20.0f, 62.125f };
+        static const uint32_t colour[3] = { 0xFF0000FFu, 0xFF00FF00u, 0xFFFF0000u };
+        ip_begin();
+        for (uint32_t k = 0; k < 3u; k++) { const uint32_t v = i ? 2u - k : k; ip_vert(0, 0, colour[v], x[v], y[v], 0); }
+        ip_prim(3u, 0u);
+        ip_run();
+        ip_check(i ? "a triangle, wound the other way" : "a triangle", 64u, 0u, 64u, 0x31EA6E41305DFBFFull);
+    }
+
+    ip_begin();
+    ip_transform();
+    ip_vert(0, 0, left, -1.0f, -1.0f, 1.0f); ip_vert(0, 0, right, 4.0f, -4.0f, 4.0f);
+    ip_vert(0, 0, left, -1.0f, -0.984375f, 1.0f); ip_vert(0, 0, right, 4.0f, -3.9375f, 4.0f);
+    ip_prim(4u, 0u);
+    ip_run();
+    ip_check("a ramp whose w goes from 1 to 4", 256u, 0u, 1u, ramp[0]);
+
+    uint32_t *tex = (uint32_t *)SR_HOST(IP_TEX), *fb = (uint32_t *)SR_HOST(0x04100000u);
+    for (uint32_t i = 0; i < 256u * 256u; i++) tex[i] = 0xFF000000u | i;     /* red and green name the texel */
+    for (uint32_t i = 0; i < 2u; i++) {
+        static const float w[2][4] = { { 1.0f, 4.0f, 1.0f, 4.0f }, { 1.0f, 2.5f, 3.0f, 1.25f } };
+        /* x, y, and what ge.c's texel number is over a PSP's, in the picture's units. */
+        static const struct { uint8_t x, y; int16_t over; } known[12] = {
+            { 62, 1, 1 }, { 46, 3, 1 }, { 52, 4, -256 }, { 24, 12, 256 }, { 48, 16, -256 }, { 42, 34, -256 },
+            { 33, 35, -1 }, { 51, 36, -256 }, { 0, 39, -256 }, { 38, 42, -1 }, { 36, 47, -1 }, { 3, 52, -256 } };
+        ip_begin();
+        W(0x1E, 1u); W(0xC0, 0u); W(0xC2, 0u); W(0xC3, 3u); W(0xA0, IP_TEX & 0x00FFFFFFu);
+        W(0xA8, ((IP_TEX >> 8) & 0x000F0000u) | 256u); W(0xB8, 8u | (8u << 8)); W(0xC6, 0u); W(0xC7, 0x101u); W(0xC8, 0u);
+        W(0xC9, 0x103u); W(0xCB, 0u); W(0x48, f24(1.0f)); W(0x49, f24(1.0f)); W(0x4A, 0u); W(0x4B, 0u); W(0x50, 0u);
+        ip_transform();
+        for (uint32_t k = 0; k < 4u; k++) {
+            const float z = w[i][k], x = k & 1u ? 64.0f : 0.0f, y = k & 2u ? 64.0f : 0.0f;
+            ip_vert(k & 1u ? 1.0f : 0.0f, k & 2u ? 1.0f : 0.0f, 0xFFFFFFFFu, (x / 128.0f - 1.0f) * z, (y / 128.0f - 1.0f) * z, z);
+        }
+        ip_prim(4u, 0u);
+        ip_run();
+        for (uint32_t k = 0; i && k < 12u; k++) fb[known[k].y * 512u + known[k].x] -= (uint32_t)known[k].over;
+        ip_check(i ? "a texture in perspective, w 1, 2.5, 3 and 1.25, but for the 12 known texels" : "a texture in perspective, w 1 and 4",
+                 64u, 0u, 64u, i ? 0x70F0F623E6BFDD08ull : 0xB36C2F585C8535A5ull);
+    }
+}
+
+/* Synthetic checks of case 289 (ge_shared.h GePlane says how far it is measured). At equal w the largest absolute u
+ * leaves just whole texels in the 15-bit plane. Through mode skips the plane, but
+ * both paths cut towards zero to sixteenths before rounding down. */
+static void test_ge_interpolation_outside(void) {
+    GeVtx a = { .rw = 1.0f }, b = { .rw = 1.0f / 1000.0f }, c = { .rw = 1.0f };
+    expect(ge_uvq_measured(&a, &b, &c, 256, 256), "interpolation_outside", "w from 1 to 1000");
+    const GeVtx tiny = { .rw = 0x1p-102f };
+    expect(!ge_uvq_measured(&tiny, &tiny, &tiny, 256, 256), "interpolation_outside", "1/w below the plane's range");
+    b.rw = 0.0005f;
+    expect(!ge_uvq_measured(&a, &b, &c, 256, 256), "interpolation_outside", "unmeasured w ratio");
+    b.rw = 1.0f; b.u = -25600.0f; b.v = 25600.0f;
+    expect(ge_uvq_measured(&a, &b, &c, 256, 256), "interpolation_outside", "100 textures in either direction");
+    /* The pu-100 row spans u = 100 to 101. */
+    b.u = 101.0f * 256.0f;
+    expect(ge_uvq_measured(&a, &b, &c, 256, 256), "interpolation_outside", "far edge of pu-100");
+    b.u += 1.0f;
+    expect(!ge_uvq_measured(&a, &b, &c, 256, 256), "interpolation_outside", "beyond pu-100");
+    const GeTriGrid grid = ge_tri_grid(300, 10, 500, 400, 20, 200, 147200);
+    expect(grid.first == 1, "interpolation_outside", "start opposite the middle corner on the left");
+    uint32_t *tex = (uint32_t *)SR_HOST(IP_TEX);
+    const uint32_t *fb = (const uint32_t *)SR_HOST(0x04100000u);
+    for (uint32_t i = 0; i < 256u * 256u; i++) tex[i] = 0xFF000000u | i;     /* red and green name the texel */
+    for (int through = 0; through < 2; through++) {
+        ip_begin();
+        W(0x1E, 1u); W(0xC0, 0u); W(0xC2, 0u); W(0xC3, 3u); W(0xA0, IP_TEX & 0x00FFFFFFu);
+        W(0xA8, ((IP_TEX >> 8) & 0x000F0000u) | 256u); W(0xB8, 8u | (8u << 8)); W(0xC6, 0u); W(0xC7, 0u); W(0xC8, 0u);
+        W(0xC9, 0x103u); W(0xCB, 0u); W(0x48, f24(1.0f)); W(0x49, f24(1.0f)); W(0x4A, 0u); W(0x4B, 0u); W(0x50, 0u);
+        if (!through) ip_transform();
+        for (int k = 0; k < 3; k++) {
+            const float x = k == 1 ? 64.0f : 0.0f, y = k == 2 ? 64.0f : 0.0f;
+            if (through) ip_vert(-0.03125f, -1.0625f, 0xFFFFFFFFu, x, y, 0);
+            else ip_vert(-25344.75f / 256, -1.03125f / 256, 0xFFFFFFFFu, x / 128 - 1, y / 128 - 1, 1);
+        }
+        ip_prim(3u, 0u);
+        ip_run();
+        unsigned wrong = 0;
+        for (int y = 0; y < 63; y++)
+            for (int x = 0; x + y < 63; x++)
+                wrong += (fb[y * 512 + x] & 0xFFFFFFu) != (through ? 0xFE00u : 0xFF00u);
+        expect(!wrong, "interpolation_outside", through ? "negative through coordinates" : "negative equal-w plane");
+    }
+}
+
 /* An RGB-only clear (#3492) that touches the screen's left edge, 32 pixels wide and 16 rows
  * high, is written in place on the frame, and its wing pass draws only the left wing: canvas
  * columns 0 to WIDE_D - 1 take its colour and keep their alpha, and guest VRAM must equal what
  * Fill off leaves, beyond the sprite's 32 columns too. */
+/* The counted texture cache (SR_GPU_STATS=2; ge.c's texcache_*) against PSP-GE-TEXCACHE-001's cells, a PSP-3000's answers:
+ * a page is read, its texels are written anew, one thing or nothing is done, and it is read again in another list. A cell
+ * whose second read showed an old texel on the PSP must count one, and any other none. */
+#define TXC_TEX 0x08700000u
+#define TXC_OTHER 0x08740000u
+#define TXC_VTEX 0x04124000u
+static void txc_sprite(uint32_t u, uint32_t v, uint32_t w, uint32_t h, uint32_t y) {
+    const float f[10] = { (float)u, (float)v, 0.0f, (float)y, 0.0f, (float)(u + w), (float)(v + h), (float)w, (float)(y + h), 0.0f };
+    memcpy(SR_HOST(s_wide_vc), f, sizeof f);
+    W(0x1E, 1u); W(0x12, 0x00800183u); W(0x10, (s_wide_vc >> 8) & 0x000F0000u);
+    W(0x01, s_wide_vc & 0x00FFFFFFu); W(0x04, (6u << 16) | 2u);
+    s_wide_vc += (uint32_t)sizeof f;
+}
+static void txc_flat(uint32_t w, uint32_t h) {
+    const uint32_t at = s_wide_vc;
+    wide_vtx(0xFF00C000u, 0.0f, 0.0f);
+    wide_vtx(0xFF00C000u, (float)w, (float)h);
+    W(0x1E, 0u); W(0x12, (7u << 2) | (3u << 7) | (1u << 23)); W(0x10, (at >> 8) & 0x000F0000u);
+    W(0x01, at & 0x00FFFFFFu); W(0x04, (6u << 16) | 2u);
+}
+static void txc_bind(uint32_t at, uint32_t w, uint32_t h, uint32_t bufw, uint32_t fmt) {
+    uint32_t lw = 0, lh = 0;
+    while ((1u << lw) < w) lw++;
+    while ((1u << lh) < h) lh++;
+    W(0xA0, at & 0x00FFFFFFu); W(0xA8, ((at >> 8) & 0x000F0000u) | bufw); W(0xB8, lh << 8 | lw); W(0xC3, fmt);
+}
+static void txc_target(uint32_t at, uint32_t stride) {
+    W(0x9C, at & 0x00FFFFFFu); W(0x9D, stride); W(0xD2, 3u);
+}
+static void txc_run(void) {
+    W(0x0F, 0u); W(0x0C, 0u);
+    expect(ge_run_list(LIST_WIDE, 0) == 0, "texcache_counts", "a list did not reach END");
+    s_pc = LIST_WIDE;
+    s_wide_vc = WIDE_VERTS;
+}
+static void test_ge_texcache_counts(void) {
+    enum { BARE, FLUSH, SYNC, ADDR, OTHERS };
+    enum { STORE, DRAWN, COPIED };
+    static const struct { const char *name; uint8_t vram, how, x, kib, t8, one, cold; uint16_t w, h; uint8_t old; } cell[] = {
+        { "ram-next-bare", 0, STORE, BARE, 0, 0, 0, 0, 32, 32, 1 }, { "ram-next-flush", 0, STORE, FLUSH, 0, 0, 0, 0, 32, 32, 0 },
+        { "ram-next-sync", 0, STORE, SYNC, 0, 0, 0, 0, 32, 32, 1 }, { "ram-next-addr", 0, STORE, ADDR, 0, 0, 0, 0, 32, 32, 1 },
+        { "ram-next-o1", 0, STORE, OTHERS, 1, 0, 0, 0, 32, 32, 1 }, { "ram-next-o8", 0, STORE, OTHERS, 8, 0, 0, 0, 32, 32, 1 },
+        { "ram-next-o16", 0, STORE, OTHERS, 16, 0, 0, 0, 32, 32, 0 }, { "k1-o8", 0, STORE, OTHERS, 8, 0, 0, 0, 16, 16, 1 },
+        { "k1-o16", 0, STORE, OTHERS, 16, 0, 0, 0, 16, 16, 0 }, { "big-ram-next-bare", 0, STORE, BARE, 0, 0, 0, 0, 128, 64, 0 },
+        { "line-one", 0, STORE, BARE, 0, 0, 1, 0, 32, 32, 1 }, { "t8-next-bare", 0, STORE, BARE, 0, 1, 0, 0, 32, 32, 1 },
+        { "t8-next-flush", 0, STORE, FLUSH, 0, 1, 0, 0, 32, 32, 0 },
+        { "vram-next-bare", 1, STORE, BARE, 0, 0, 0, 0, 32, 32, 1 }, { "vram-next-flush", 1, STORE, FLUSH, 0, 0, 0, 0, 32, 32, 0 },
+        { "vram-next-o16", 1, STORE, OTHERS, 16, 0, 0, 0, 32, 32, 0 },
+        { "rtt-next-bare", 1, DRAWN, BARE, 0, 0, 0, 0, 32, 16, 1 }, { "rtt-next-flush", 1, DRAWN, FLUSH, 0, 0, 0, 0, 32, 16, 0 },
+        { "over-cold-next-bare", 1, DRAWN, BARE, 0, 0, 0, 1, 32, 16, 0 },
+        { "xfer-next-bare", 1, COPIED, BARE, 0, 0, 0, 0, 32, 16, 1 }, { "xfer-next-flush", 1, COPIED, FLUSH, 0, 0, 0, 0, 32, 16, 0 },
+    };
+    s_pc = LIST_WIDE;
+    s_wide_vc = WIDE_VERTS;
+    for (size_t i = 0; i < sizeof cell / sizeof cell[0]; i++) {
+        const uint32_t at = cell[i].vram ? TXC_VTEX : TXC_TEX, bufw = cell[i].w < 64u && cell[i].vram ? 64u : cell[i].w;
+        const uint32_t fmt = cell[i].t8 ? 5u : 3u, bytes = bufw * 64u * 4u;
+        GeTexcacheCounts a, b;
+        memset(SR_HOST(at), 0x31, bytes);
+        ge_texcache_count_enable(1);
+        W(0x13, 0u);
+        for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) W(cmd, 0u);
+        W(0xD3, 0u); W(0xD4, 0u); W(0xD5, (255u << 10) | 127u); W(0xC0, 0u); W(0xC2, 0u); W(0xC6, 0u); W(0xC7, 0x101u); W(0xC8, 0u);
+        W(0xC9, 0x103u); W(0xE8, 0u); W(0xE9, 0u); W(0xE7, 1u);
+        txc_target(0x04100000u, 128u);
+        txc_bind(at, cell[i].w, cell[i].h, bufw, fmt);
+        W(0xCB, 0u);
+        if (!cell[i].cold) txc_sprite(cell[i].one ? 5u : 0u, cell[i].one ? 3u : 0u, cell[i].one ? 1u : cell[i].w, cell[i].one ? 1u : cell[i].h, 0u);
+        txc_run();
+        if (cell[i].how == STORE) {
+            memset(SR_HOST(at), 0x62, bytes);
+            if (cell[i].vram) sr_gpu_vram_dirty(at, bytes);
+        } else if (cell[i].how == DRAWN) {
+            txc_target(at, 64u);
+            txc_flat(64u, 64u);
+            txc_target(0x04100000u, 128u);
+        } else {
+            W(0xB2, TXC_OTHER & 0x00FFFFF0u); W(0xB3, ((TXC_OTHER >> 8) & 0x00FF0000u) | 64u);
+            W(0xB4, at & 0x00FFFFF0u); W(0xB5, ((at >> 8) & 0x00FF0000u) | 64u);
+            W(0xEB, 0u); W(0xEC, 0u); W(0xEE, 63u | (63u << 10)); W(0xEA, 1u);
+        }
+        if (cell[i].x == FLUSH) W(0xCB, 0u);
+        if (cell[i].x == SYNC) W(0xCC, 0u);
+        if (cell[i].x == OTHERS) {
+            txc_bind(TXC_OTHER, 32u, 8u * cell[i].kib, 32u, 3u);
+            txc_sprite(0u, 0u, 32u, 8u * cell[i].kib, 128u);
+        }
+        if (cell[i].x == OTHERS || cell[i].x == ADDR) txc_bind(at, cell[i].w, cell[i].h, bufw, fmt);
+        ge_texcache_counts(&a);
+        txc_sprite(0u, 0u, cell[i].w, cell[i].h, 64u);
+        txc_run();
+        ge_texcache_counts(&b);
+        char what[96];
+        const unsigned long long old = (b.old_ram - a.old_ram) + (b.old_vram - a.old_vram);
+        snprintf(what, sizeof what, "%s: %llu PRIMs with old texels, a PSP shows %s", cell[i].name, old, cell[i].old ? "some" : "none");
+        expect(old == cell[i].old && (cell[i].vram ? b.old_ram == a.old_ram : b.old_vram == a.old_vram), "texcache_counts", what);
+    }
+    ge_texcache_count_enable(0);
+}
+
+/* Bilinear filtering's rounding (#6099): PSP-GE-EXACT-006's eight quad-* pictures. Each of the 256 x 256 pixels mixes four
+ * random texels at one of the 256 weight pairs, and the picture's FNV-1a 64 digest, a word a step, must be the PSP's. */
+#define BLX_TEX 0x08600000u
+static uint32_t blx_hash(uint32_t i) {
+    uint32_t x = i * 0x9E3779B9u + 0x165667B1u;
+    x ^= x >> 15; x *= 0x2C1B3C6Du; x ^= x >> 12; x *= 0x297A2D39u;
+    return x ^ (x >> 15);
+}
+static void test_ge_bilinear_psp(void) {
+    static const uint64_t psp[8] = { 0x664CCA5F61F375C6ull, 0x628390C4267AE92Bull, 0xB59C228D569836F7ull, 0x14ABE07FE83D34D2ull,
+                                     0x4797FF069FC79864ull, 0x1AACDC325101D2CDull, 0x5E1158CA4BB0E3A1ull, 0xC3A2ED0DB8093AE3ull };
+    static const uint32_t format[4] = { 3u, 2u, 1u, 0u };
+    uint32_t *fb = (uint32_t *)SR_HOST(0x04100000u);
+    for (uint32_t k = 0; k < 8u; k++) {
+        for (uint32_t i = 0; i < 512u * 256u; i++) {
+            const uint32_t t = blx_hash(i + k * 0x100000u);
+            fb[i] = 0x3C000000u;
+            if (format[k / 2u] == 3u) ((uint32_t *)SR_HOST(BLX_TEX))[i] = t;
+            else ((uint16_t *)SR_HOST(BLX_TEX))[i] = (uint16_t)(t >> 16);
+        }
+        s_pc = LIST_WIDE;
+        W(0x13, 0u); W(0x9C, 0x100000u); W(0x9D, 512u); W(0xD2, 3u); W(0xD4, 0u); W(0xD5, (255u << 10) | 255u);
+        for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) W(cmd, 0u);
+        W(0xD3, 0u); W(0xE7, 1u); W(0xE8, 0u); W(0xE9, 0u); W(0x1E, 1u); W(0xC0, 0u); W(0xC2, 0u); W(0xC3, format[k / 2u]);
+        W(0xA0, BLX_TEX & 0x00FFFFFFu); W(0xA8, ((BLX_TEX >> 8) & 0x000F0000u) | 512u); W(0xB8, 9u | (8u << 8));
+        W(0xC6, 0x101u); W(0xC7, 0x101u); W(0xC8, 0u); W(0xC9, 0x103u); W(0xCB, 0u);
+        for (uint32_t i = 0; i < 256u; i++) {
+            const float x = (float)(i % 16u * 16u), y = (float)(i / 16u * 16u), wx = (float)(i % 16u) / 16.0f, wy = (float)(i / 16u) / 16.0f;
+            const float v[10] = { x + wx, y + wy, x, y, 0.0f, x + 16.0f + wx, y + 16.0f + wy, x + 16.0f, y + 16.0f, 0.0f };
+            memcpy(SR_HOST(WIDE_VERTS + i * 40u), v, sizeof v);
+        }
+        W(0x12, 0x00800183u); W(0x10, (WIDE_VERTS >> 8) & 0x000F0000u); W(0x01, WIDE_VERTS & 0x00FFFFFFu);
+        W(0x04, (6u << 16) | 512u); W(0x1E, 0u); W(0x0C, 0u);
+        expect(ge_run_list(LIST_WIDE, 0) == 0, "bilinear_psp", "a list did not reach END");
+        uint64_t digest = 0xCBF29CE484222325ull;
+        for (uint32_t y = 0; y < 256u; y++)
+            for (uint32_t x = 0; x < 256u; x++) digest = (digest ^ fb[y * 512u + x]) * 0x100000001B3ull;
+        char what[96];
+        snprintf(what, sizeof what, "picture %" PRIu32 ": digest %016" PRIx64 ", a PSP's is %016" PRIx64, k, digest, psp[k]);
+        expect(digest == psp[k], "bilinear_psp", what);
+    }
+}
+
 static void test_ge_wide_rgb_clear(void) {
     const char *scenario = "wide_rgb_clear";
     const uint32_t through = (7u << 2) | (3u << 7) | (1u << 23);
@@ -2268,6 +4118,279 @@ static void test_ge_raster_stride_bounds(void) {
     rsb_check_depth("raster_stride_depth_clear", 256u, rsb_want_scissored_clear);
 }
 
+/* Where the corners of triangles and sprites go (#5832; the rule is in ge_shared.h). The 48 cells of the
+ * probe case ge-corner-grid, PSP-GE-FAMILY-003, with the count of pixels a PSP-3000 lit in each. A cell
+ * draws 16 rectangles in a 64x32 window. One edge of rectangle i lies (i - 8) / 64 of a pixel past a
+ * pixel's centre, the other three on whole pixels, so the count gives the first i whose pixel by that
+ * edge changes, and with it the whole picture. arg: bit 0 through mode, bit 1 sprites, bit 2 the top or
+ * bottom edge instead of the left or right one, bit 3 the far side of the viewport's centre (x 32, y 16),
+ * bit 4 a negative viewport scale, bits 5 and 6 the centre's x at 1000 or 3000 instead of 2048, bit 7 the
+ * right or bottom edge. */
+static const struct { uint8_t arg; uint16_t lit; } k_corner_cells[48] = {
+    {0u, 242u}, {8u, 248u}, {4u, 356u}, {12u, 368u}, {1u, 248u}, {9u, 248u}, {5u, 368u}, {13u, 368u},
+    {2u, 250u}, {10u, 256u}, {6u, 356u}, {14u, 368u}, {3u, 256u}, {11u, 256u}, {7u, 368u}, {15u, 368u},
+    {16u, 242u}, {24u, 248u}, {20u, 356u}, {28u, 368u}, {32u, 248u}, {40u, 248u}, {64u, 242u}, {72u, 248u},
+    {128u, 206u}, {136u, 200u}, {132u, 156u}, {140u, 144u}, {129u, 200u}, {137u, 200u}, {133u, 144u},
+    {141u, 144u}, {130u, 206u}, {138u, 200u}, {134u, 156u}, {142u, 144u}, {131u, 200u}, {139u, 200u},
+    {135u, 144u}, {143u, 144u}, {18u, 250u}, {26u, 256u}, {34u, 256u}, {42u, 256u}, {146u, 206u}, {154u, 200u},
+    {162u, 200u}, {170u, 200u},
+};
+#define CORNER_COLOR 0xff4080c0u
+
+/* The rectangle i of a cell, in pixels of the window. */
+static void corner_rect(uint32_t arg, uint32_t i, float r[4]) {
+    const int down = (arg & 4u) != 0u, high = (arg & 8u) != 0u, end = (arg & 128u) != 0u;
+    const float edge = (down ? high ? 20.5f : 4.5f : high ? 44.5f : 12.5f) + ((float)i - 8.0f) / 64.0f;
+    const float whole = end ? down ? high ? 18.0f : 2.0f : high ? 38.0f : 6.0f
+                            : down ? high ? 26.0f : 10.0f : high ? 52.0f : 20.0f;
+    const float from = down ? 4.0f * (float)i : 2.0f * (float)i, to = from + (down ? 4.0f : 2.0f);
+    r[0] = down ? from : end ? whole : edge;
+    r[1] = down ? end ? whole : edge : from;
+    r[2] = down ? to : end ? edge : whole;
+    r[3] = down ? end ? edge : whole : to;
+}
+
+/* Is pixel (x, y) of the window lit on a PSP? */
+static int corner_lit(uint32_t arg, uint32_t lit, uint32_t x, uint32_t y) {
+    const int down = (arg & 4u) != 0u, high = (arg & 8u) != 0u, end = (arg & 128u) != 0u;
+    const uint32_t i = down ? x / 4u : y / 2u, at = down ? y : x;
+    const uint32_t centre = down ? high ? 20u : 4u : high ? 44u : 12u;   /* the pixel by the edge */
+    const uint32_t deep = down ? end ? 2u : 5u : end ? 6u : 7u;          /* the pixels beside it */
+    const uint32_t wide = down ? 4u : 2u, n = lit / wide - 16u * deep;   /* rectangles that light it */
+    if (at == centre) return end ? i >= 16u - n : i < n;
+    return end ? at < centre && at + deep >= centre : at > centre && at <= centre + deep;
+}
+
+/* A mesh of 10 x 6 quads over x 20..460, y 16..256, its inner points moved by up to a third of a quad and
+ * each quad cut along either diagonal, wound either way. Vertex k of triangle t; form 0 through mode, 1
+ * transform mode with w 1, 2 with w 1 and 2 in the same triangles (the model z). */
+#define MESH_TRIS 120u
+#define MESH_FORMS 3
+static uint32_t mesh_hash(uint32_t seed, uint32_t i) {
+    uint32_t x = seed * 0x9e3779b9u + i * 0x85ebca6bu + 0x165667b1u;
+    x ^= x >> 15; x *= 0x2c1b3c6du; x ^= x >> 12; x *= 0x297a2d39u; x ^= x >> 15;
+    return x;
+}
+static void mesh_vertex(uint32_t seed, int form, uint32_t t, uint32_t k, float pos[3]) {
+    static const uint8_t cut[2][6] = { { 0, 1, 2, 2, 1, 3 }, { 0, 1, 3, 3, 2, 0 } };
+    const uint32_t quad = t / 2u, h = mesh_hash(seed, 1000u + quad);
+    if (((h >> (1u + t % 2u)) & 1u) != 0u) k = 2u - k;                  /* the other winding */
+    const uint32_t corner = cut[h & 1u][(t % 2u) * 3u + k];
+    const uint32_t gx = quad % 10u + (corner & 1u), gy = quad / 10u + (corner >> 1), g = gy * 11u + gx;
+    float x = 20.0f + 44.0f * (float)gx, y = 16.0f + 40.0f * (float)gy;
+    if (gx > 0u && gx < 10u) x += ((float)(mesh_hash(seed, 2u * g) & 0xffffu) / 32768.0f - 1.0f) * 14.6f;
+    if (gy > 0u && gy < 6u) y += ((float)(mesh_hash(seed, 2u * g + 1u) & 0xffffu) / 32768.0f - 1.0f) * 13.3f;
+    const float w = form == 2 && (mesh_hash(seed, 500u + g) & 1u) != 0u ? 2.0f : 1.0f;
+    pos[0] = form ? (x - 240.0f) / 240.0f * w : x;
+    pos[1] = form ? (136.0f - y) / 136.0f * w : y;
+    pos[2] = form ? w - 1.0f : 0.0f;
+}
+
+/* Transform mode over the rsb_begin target: identity world and view, a projection whose w is 1 plus the
+ * model z, and a viewport that puts pixel (0, 0) of the drawing at the target's first. */
+static void corner_viewport(float sx, float sy, float cx, float cy, float half_w, float half_h) {
+    static const float ident43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    static const float proj[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1 };
+    wide_matrix(0x3A, ident43, 12);
+    wide_matrix(0x3C, ident43, 12);
+    wide_matrix(0x3E, proj, 16);
+    W(0x42, f24(sx)); W(0x43, f24(sy)); W(0x44, 0u);
+    W(0x45, f24(cx)); W(0x46, f24(cy)); W(0x47, f24(32768.0f));
+    W(0x4C, (uint32_t)((cx - half_w) * 16.0f));
+    W(0x4D, (uint32_t)((cy - half_h) * 16.0f));
+    W(0x12, (7u << 2) | (3u << 7));
+}
+
+static void test_ge_corner_cells(void) {
+    for (uint32_t c = 0; c < sizeof k_corner_cells / sizeof k_corner_cells[0]; c++) {
+        const uint32_t arg = k_corner_cells[c].arg;
+        const int through = (arg & 1u) != 0u, sprite = (arg & 2u) != 0u, down = (arg & 4u) != 0u;
+        const float neg = (arg & 16u) != 0u ? -1.0f : 1.0f;
+        memset(SR_HOST(RSB_FB), 0, 512u * 33u * 4u);
+        rsb_begin(512u, 512u, 479u);
+        if (!through)
+            corner_viewport(down ? 32.0f : 32.0f * neg, down ? 16.0f * neg : 16.0f,
+                            (arg & 32u) ? 1000.0f : (arg & 64u) ? 3000.0f : 2048.0f, 2048.0f, 32.0f, 16.0f);
+        const uint32_t at = s_wide_vc;
+        for (uint32_t i = 0; i < 16u; i++) {
+            float q[4];
+            corner_rect(arg, i, q);
+            for (uint32_t k = 0; k < 4u && !through; k++) {
+                q[k] = (k & 1u) ? (q[k] - 16.0f) / 16.0f : (q[k] - 32.0f) / 32.0f;
+                if ((int)(k & 1u) == down) q[k] *= neg;
+            }
+            static const uint8_t corner[8] = { 0, 1, 2, 2, 1, 3, 0, 3 };
+            for (uint32_t k = sprite ? 6u : 0u; k < (sprite ? 8u : 6u); k++)
+                rsb_vtx(CORNER_COLOR, q[(corner[k] & 1u) * 2u], q[(corner[k] >> 1) * 2u + 1u], 0.0f);
+        }
+        W(0x01, at & 0x00FFFFFFu);
+        W(0x04, sprite ? (6u << 16) | 32u : (3u << 16) | 96u);
+        rsb_end("corner_cells");
+        uint32_t lit = 0, bad = 0;
+        for (uint32_t i = 0; i < 512u * 33u; i++) {
+            const uint32_t x = i % 512u, y = i / 512u, on = (rsb_fb(i) & 0x00FFFFFFu) != 0u;
+            const int want = x < 64u && y < 32u && corner_lit(arg, k_corner_cells[c].lit, x, y);
+            lit += on;
+            bad += (int)on != want;
+        }
+        if (bad || lit != k_corner_cells[c].lit) {
+            fprintf(stderr, "corner_cells: cell %u (arg %u): %u pixels lit, %u on a PSP; %u differ\n", (unsigned)c,
+                    (unsigned)arg, (unsigned)lit, (unsigned)k_corner_cells[c].lit, (unsigned)bad);
+            expect(0, "corner_cells", "an edge lies where a PSP puts it");
+        }
+    }
+}
+
+/* Triangles that share an edge light each pixel along it once: every pixel of the mesh's rectangle is
+ * counted by adding 1 to it. */
+static void test_ge_corner_mesh(void) {
+    for (int form = 0; form < MESH_FORMS; form++)
+        for (uint32_t seed = 1; seed <= 12u; seed++) {
+            memset(SR_HOST(RSB_FB), 0, 512u * 272u * 4u);
+            rsb_begin(512u, 512u, 479u);
+            W(0x21, 1u);                             /* add: FIX white times source and destination */
+            W(0xDF, 0xAAu);
+            W(0xE0, 0xFFFFFFu);
+            W(0xE1, 0xFFFFFFu);
+            if (form) corner_viewport(240.0f, -136.0f, 2048.0f, 2048.0f, 240.0f, 136.0f);
+            const uint32_t at = s_wide_vc;
+            for (uint32_t t = 0; t < MESH_TRIS; t++)
+                for (uint32_t k = 0; k < 3u; k++) {
+                    float pos[3];
+                    mesh_vertex(seed, form, t, k, pos);
+                    rsb_vtx(0xff010101u, pos[0], pos[1], pos[2]);
+                }
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, (3u << 16) | (3u * MESH_TRIS));
+            rsb_end("corner_mesh");
+            uint32_t gaps = 0, twice = 0, outside = 0;
+            for (uint32_t i = 0; i < 512u * 272u; i++) {
+                const uint32_t x = i % 512u, y = i / 512u, n = rsb_fb(i) & 0xFFu;
+                if (x < 20u || x >= 460u || y < 16u || y >= 256u) outside += n != 0u;
+                else if (n != 1u) { if (n) twice++; else gaps++; }
+            }
+            if (gaps || twice || outside) {
+                fprintf(stderr, "corner_mesh: form %d seed %u: %u pixels missing, %u drawn twice, %u outside\n", form,
+                        (unsigned)seed, (unsigned)gaps, (unsigned)twice, (unsigned)outside);
+                expect(0, "corner_mesh", "triangles that share an edge neither overlap nor leave a gap");
+            }
+        }
+}
+
+/* The other ways to the rasterizer take the same rule: a triangle cut by the near plane (its corners keep w 1),
+ * and a curved patch, which is this file's choice, not a measurement. The left edge at 12.53 goes to 12.5625 with
+ * w 1, past the centre of column 12; rounded down alone it would light that column. */
+static void test_ge_corner_routes(void) {
+    static const float ident44[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    static const uint8_t corner[6] = { 0, 1, 2, 2, 1, 3 };
+    const float left = (12.53f - 32.0f) / 32.0f, right = (52.0f - 32.0f) / 32.0f;
+    for (int patch = 0; patch < 3; patch++) {        /* 2: a patch that the near plane cuts at row 16 */
+        memset(SR_HOST(RSB_FB), 0, 512u * 33u * 4u);
+        rsb_begin(512u, 512u, 479u);
+        W(0x1C, 1u);                                 /* the near plane cuts */
+        corner_viewport(32.0f, 16.0f, 2048.0f, 2048.0f, 32.0f, 16.0f);
+        wide_matrix(0x3E, ident44, 16);
+        const uint32_t at = s_wide_vc;
+        if (patch) {                                 /* rows 16 to 28 */
+            for (int k = 0; k < 16; k++)
+                rsb_vtx(CORNER_COLOR, k % 4 == 3 ? right : left + (right - left) * (float)(k % 4) / 3.0f,
+                        patch == 1 ? 0.75f * (float)(k / 4) / 3.0f : -0.75f + 0.5f * (float)(k / 4),
+                        patch == 1 ? 0.0f : -2.0f + 2.0f * (float)(k / 4) / 3.0f);
+            W(0x36, 0x0101u);                        /* one step each way */
+            W(0x37, 0u);                             /* as triangles */
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x05, 0x0404u);
+        } else {                                     /* rows 4 to 28, cut at row 16 */
+            for (int k = 0; k < 6; k++)
+                rsb_vtx(CORNER_COLOR, (corner[k] & 1u) ? right : left, corner[k] >= 2u ? 0.75f : -0.75f,
+                        corner[k] >= 2u ? 0.0f : -2.0f);
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, (3u << 16) | 6u);
+        }
+        rsb_end("corner_routes");
+        uint32_t bad = 0;
+        for (uint32_t i = 0; i < 512u * 33u; i++) {
+            const uint32_t x = i % 512u, y = i / 512u;
+            bad += ((rsb_fb(i) & 0x00FFFFFFu) != 0u) != (x >= 13u && x < 52u && y >= 16u && y < 28u);
+        }
+        if (bad) {
+            fprintf(stderr, "corner_routes: %s: %u pixels differ\n", !patch ? "near cut" : patch == 1 ? "patch" : "cut patch",
+                    (unsigned)bad);
+            expect(0, "corner_routes", "a cut triangle and a patch follow the corner rule");
+        }
+    }
+    /* With the position further from the centre than the centre is from 0, its last bit is the one that counts. */
+    expect(line_end_grid(1500.03f, 1000.046875f) == 2500.0f, "corner_routes", "the larger operand sets the last bit");
+}
+
+/* The texel of a sprite's extra column (unmeasured, so this only pins the choice): the sprite's own line read at
+ * the pixel's centre. From 12.5625 with u 1 at one texel per pixel, column x shows texel x - 12. */
+static void test_ge_corner_extra_column(void) {
+    const uint32_t tex = 0x08150000u;
+    for (uint32_t i = 0; i < 16u; i++) {
+        const uint32_t texel = 0xff000001u + i;
+        memcpy(SR_HOST(tex + 4u * i), &texel, 4);
+    }
+    memset(SR_HOST(RSB_FB), 0, 512u * 33u * 4u);
+    rsb_begin(512u, 512u, 479u);
+    W(0x1E, 1u);
+    W(0xC2, 0u); W(0xC3, 3u);
+    W(0xA0, tex & 0x00FFFFFFu); W(0xA8, ((tex >> 8) & 0x000F0000u) | 16u); W(0xB8, 4u);
+    W(0xC6, 0u); W(0xC7, 0x101u); W(0xC8, 0u); W(0xC9, 0x103u); W(0xCB, 0u);
+    const float v[2][5] = { { 1.0f, 0.0f, 12.5625f, 4.0f, 0.0f }, { 9.0f, 1.0f, 20.5625f, 8.0f, 0.0f } };
+    const uint32_t at = s_wide_vc;
+    memcpy(SR_HOST(at), v, sizeof v);
+    s_wide_vc += sizeof v;
+    W(0x12, 3u | (3u << 7) | (1u << 23));            /* float texture and position, through */
+    W(0x01, at & 0x00FFFFFFu);
+    W(0x04, (6u << 16) | 2u);
+    rsb_end("corner_extra_column");
+    for (uint32_t x = 11u; x < 22u; x++) {
+        const uint32_t want = x >= 12u && x < 21u ? x - 11u : 0u, got = rsb_fb(4u * 512u + x) & 0xFFu;
+        if (got == want) continue;
+        fprintf(stderr, "corner_extra_column: column %u holds %u, want %u\n", (unsigned)x, (unsigned)got,
+                (unsigned)want);
+        expect(0, "corner_extra_column", "each column shows the texel at its centre");
+    }
+}
+
+/* Rectangles on whole pixels keep their pixels: in through mode, and through the 480x272 orthographic
+ * projection games use, whose float arithmetic puts a corner a hair beside its pixel. */
+static void test_ge_corner_whole_pixels(void) {
+    static const float ident43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    static const float ortho[16] = { 2.0f / 480.0f, 0, 0, 0, 0, -2.0f / 272.0f, 0, 0, 0, 0, 1, 0, -1, 1, 0, 1 };
+    static const int rects[][4] = { { 0, 0, 480, 272 }, { 1, 1, 479, 271 }, { 239, 135, 241, 137 }, { 7, 11, 300, 201 },
+                                    { 299, 60, 433, 61 }, { 100, 100, 101, 230 }, { 453, 253, 480, 272 } };
+    for (size_t c = 0; c < 4u * (sizeof rects / sizeof rects[0]); c++) {
+        const int *q = rects[c / 4u], transform = (c & 1u) != 0u, sprite = (c & 2u) != 0u;
+        memset(SR_HOST(RSB_FB), 0, 512u * 272u * 4u);
+        rsb_begin(512u, 512u, 479u);
+        if (transform) {
+            corner_viewport(240.0f, -136.0f, 2048.0f, 2048.0f, 240.0f, 136.0f);
+            wide_matrix(0x3A, ident43, 12);
+            wide_matrix(0x3E, ortho, 16);
+        }
+        const uint32_t at = s_wide_vc;
+        static const uint8_t corner[8] = { 0, 1, 2, 2, 1, 3, 0, 3 };
+        for (uint32_t k = sprite ? 6u : 0u; k < (sprite ? 8u : 6u); k++)
+            rsb_vtx(CORNER_COLOR, (float)q[(corner[k] & 1u) * 2u], (float)q[(corner[k] >> 1) * 2u + 1u], 0.0f);
+        W(0x01, at & 0x00FFFFFFu);
+        W(0x04, sprite ? (6u << 16) | 2u : (3u << 16) | 6u);
+        rsb_end("corner_whole_pixels");
+        uint32_t bad = 0;
+        for (int i = 0; i < 512 * 272; i++) {
+            const int x = i % 512, y = i / 512;
+            const uint32_t want = x >= q[0] && x < q[2] && y >= q[1] && y < q[3];
+            bad += ((rsb_fb((uint32_t)i) & 0x00FFFFFFu) != 0u) != want;
+        }
+        if (bad) {
+            fprintf(stderr, "corner_whole_pixels: (%d,%d)-(%d,%d) %s %s: %u pixels differ\n", q[0], q[1], q[2], q[3],
+                    transform ? "transform" : "through", sprite ? "sprite" : "triangles", (unsigned)bad);
+            expect(0, "corner_whole_pixels", "a rectangle on whole pixels covers exactly those pixels");
+        }
+    }
+}
+
 /* Antialiased lines (ANTIALIASENABLE, 0x25; #3325). The expected values are the published PSP
  * measurements of PSP-GE-AALINE-001 (PSP-3000, system software 6.61; #3325, issuecomment-7266785572),
  * on that comment's lines and textures:
@@ -2301,8 +4424,8 @@ static void test_ge_raster_stride_bounds(void) {
  * replaces the vertex alpha outright.
  * Through and transform mode draw the same steep line at the same drawing coordinates; the steep
  * line's last pixel (41, 17) is drawn, as measured, by the diamond-exit rule (#3340, below). Not
- * covered: mip levels, wrap modes, and clear mode, which is unmeasured and where ge.c's choice (the
- * bit off) cannot show yet: a clear-mode line there writes no fragment alpha (#3249).
+ * covered: mip levels, wrap modes, and clear mode, which is unmeasured. test_ge_clear_prims holds
+ * ge.c's choice there (the bit off).
  * ge-aa-line-mutants requires these cases to kill each SR_GE_AA_LINE_MUTANT in ge.c. */
 #define AAL_FB     0x04000000u   /* 8888, 512 wide, 512 rows (the self-texture case reads all of them) */
 #define AAL_ZB     0x04180000u
@@ -2351,11 +4474,11 @@ static void aal_texture(uint32_t addr, uint32_t wl, uint32_t hl, uint32_t tfilte
     W(0x1E, 1u);
 }
 
-/* An 8888 target at AAL_FB, every unit off, antialiasing on (aa), and in transform mode identity
- * matrices with a viewport that puts drawing coordinates where through mode puts them. */
+/* Keep the same drawing coordinates as through mode. Scale down in the projection
+ * and back up in the viewport so the vertices stay inside the X/Y planes. */
 static void aal_begin(int aa) {
     static const float identity43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
-    static const float identity44[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    static const float proj[16] = { 1.0f/4096, 0, 0, 0, 0, 1.0f/4096, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
     s_pc = LIST_WIDE;
     s_wide_vc = WIDE_VERTS;
     W(0x10, 0x080000u);
@@ -2378,12 +4501,12 @@ static void aal_begin(int aa) {
     W(0x48, f24(1.0f)); W(0x49, f24(1.0f)); W(0x4A, 0u); W(0x4B, 0u);
     if (s_aal_transform) {
         W(0x1C, 1u);
-        W(0x42, f24(1.0f)); W(0x43, f24(1.0f)); W(0x44, 0u);
+        W(0x42, f24(4096.0f)); W(0x43, f24(4096.0f)); W(0x44, 0u);
         W(0x45, f24(2048.0f)); W(0x46, f24(2048.0f)); W(0x47, 0u);
         W(0x4C, 2048u << 4); W(0x4D, 2048u << 4);
         matrix(0x3A, 0x3B, identity43, 12);
         matrix(0x3C, 0x3D, identity43, 12);
-        matrix(0x3E, 0x3F, identity44, 16);
+        matrix(0x3E, 0x3F, proj, 16);
         W(0x12, AAL_VT);
     } else {
         W(0x12, AAL_VT | (1u << 23));
@@ -2553,7 +4676,7 @@ static void test_ge_aa_lines_mode(int transform) {
 
 /* Which pixels a line or line strip draws (#3340): a segment draws pixel (x, y) when it leaves the
  * pixel's diamond |X - (x + 0.5)| + |Y - (y + 0.5)| < 1/2 past its start and strictly before its
- * end, exact ties broken as if the vertices sat an infinitesimal step toward +x and +y, and a strip
+ * end. Ties move both ends toward +y if longer in x, toward +x otherwise (#6057). A strip
  * draws each segment on its own, so a pixel two segments both leave is drawn twice. The rule was
  * fitted to and predicts every measured draw of PSP-GE-AALINE-001 (PSP-3000, system software 6.61;
  * #3340, issuecomment-7290360090 and issuecomment-7291340849), antialiased or not, through or
@@ -2630,6 +4753,99 @@ static const LinePixCase k_line_pix[] = {
       {37, 11, 1}, {45, 11, 1}, {38, 12, 1}, {46, 12, 1}, {38, 13, 1}, {46, 13, 1}, {38, 14, 1}, {46, 14, 1},
       {39, 15, 2}, {47, 15, 1}, {40, 16, 1}, {41, 16, 1}, {42, 16, 1}, {43, 16, 1}, {44, 16, 1}, {45, 16, 1},
       {47, 16, 1}, {46, 17, 1}, {47, 17, 1}}},
+    /* PSP-GE-EXACT-008, ln-thru-a/b and ln-xf-a/b (PSP-3000 6.61, boot 452), moved by (32, 2).
+     * X8 lists the rows of eight consecutive columns, Y8 the columns of eight consecutive rows. */
+#define X8(x,a,b,c,d,e,f,g,h) {x,a,1},{x+1,b,1},{x+2,c,1},{x+3,d,1},{x+4,e,1},{x+5,f,1},{x+6,g,1},{x+7,h,1}
+#define Y8(y,a,b,c,d,e,f,g,h) {a,y,1},{b,y+1,1},{c,y+2,1},{d,y+3,1},{e,y+4,1},{f,y+5,1},{g,y+6,1},{h,y+7,1}
+    {"ln00", 2, {{36.5, 6}, {44.5, 14}}, 8, {X8(37,6,7,8,9,10,11,12,13)}},
+    {"ln01", 2, {{44.5, 14}, {36.5, 6}}, 8, {X8(37,6,7,8,9,10,11,12,13)}},
+    {"ln02", 2, {{36, 6.5}, {44, 14.5}}, 8, {X8(36,6,7,8,9,10,11,12,13)}},
+    {"ln03", 2, {{44, 14.5}, {36, 6.5}}, 8, {X8(37,7,8,9,10,11,12,13,14)}},
+    {"ln04", 2, {{36.25, 5.75}, {44.25, 13.75}}, 8, {X8(36,5,6,7,8,9,10,11,12)}},
+    {"ln05", 2, {{44.25, 13.75}, {36.25, 5.75}}, 8, {X8(37,6,7,8,9,10,11,12,13)}},
+    {"ln06", 2, {{36.75, 6.25}, {44.75, 14.25}}, 8, {X8(37,6,7,8,9,10,11,12,13)}},
+    {"ln07", 2, {{44.75, 14.25}, {36.75, 6.25}}, 8, {X8(37,6,7,8,9,10,11,12,13)}},
+    {"ln08", 2, {{35.75, 6.25}, {43.75, 14.25}}, 8, {X8(36,6,7,8,9,10,11,12,13)}},
+    {"ln09", 2, {{43.75, 14.25}, {35.75, 6.25}}, 8, {X8(36,6,7,8,9,10,11,12,13)}},
+    {"ln10", 2, {{36.25, 6.75}, {44.25, 14.75}}, 8, {X8(36,6,7,8,9,10,11,12,13)}},
+    {"ln11", 2, {{44.25, 14.75}, {36.25, 6.75}}, 8, {X8(37,7,8,9,10,11,12,13,14)}},
+    {"ln12", 2, {{36.5, 6}, {42.25, 11.75}}, 5, {{37,6,1},{38,7,1},{39,8,1},{40,9,1},{41,10,1}}},
+    {"ln13", 2, {{42.25, 11.75}, {36.5, 6}}, 6, {{37,6,1},{38,7,1},{39,8,1},{40,9,1},{41,10,1},{42,11,1}}},
+    {"ln14", 2, {{36.5, 6}, {37, 6.5}}, 0, {{0,0,0}}},
+    {"ln15", 2, {{37, 6.5}, {36.5, 6}}, 1, {{37,6,1}}},
+    {"ln16", 2, {{44.5, 6}, {36.5, 14}}, 8, {X8(37,13,12,11,10,9,8,7,6)}},
+    {"ln17", 2, {{36.5, 14}, {44.5, 6}}, 8, {X8(37,13,12,11,10,9,8,7,6)}},
+    {"ln18", 2, {{44, 6.5}, {36, 14.5}}, 8, {X8(37,13,12,11,10,9,8,7,6)}},
+    {"ln19", 2, {{36, 14.5}, {44, 6.5}}, 8, {X8(36,14,13,12,11,10,9,8,7)}},
+    {"ln20", 2, {{44.25, 6.25}, {36.25, 14.25}}, 8, {X8(37,13,12,11,10,9,8,7,6)}},
+    {"ln21", 2, {{36.25, 14.25}, {44.25, 6.25}}, 8, {X8(36,14,13,12,11,10,9,8,7)}},
+    {"ln22", 2, {{44.75, 5.75}, {36.75, 13.75}}, 8, {X8(37,13,12,11,10,9,8,7,6)}},
+    {"ln23", 2, {{36.75, 13.75}, {44.75, 5.75}}, 8, {X8(37,13,12,11,10,9,8,7,6)}},
+    {"ln24", 2, {{43.75, 6.75}, {35.75, 14.75}}, 8, {X8(36,14,13,12,11,10,9,8,7)}},
+    {"ln25", 2, {{35.75, 14.75}, {43.75, 6.75}}, 8, {X8(36,14,13,12,11,10,9,8,7)}},
+    {"ln26", 2, {{44.5, 6}, {38.75, 11.75}}, 6, {{44,6,1},{43,7,1},{42,8,1},{41,9,1},{40,10,1},{39,11,1}}},
+    {"ln27", 2, {{38.75, 11.75}, {44.5, 6}}, 6, {{44,6,1},{43,7,1},{42,8,1},{41,9,1},{40,10,1},{39,11,1}}},
+    {"ln28", 2, {{44, 8.5}, {36, 8.5}}, 8, {X8(36,8,8,8,8,8,8,8,8)}},
+    {"ln29", 2, {{36, 8.5}, {44, 8.5}}, 8, {X8(36,8,8,8,8,8,8,8,8)}},
+    {"ln30", 2, {{44, 8.5}, {36, 11}}, 8, {X8(36,10,10,10,9,9,9,8,8)}},
+    {"ln31", 2, {{36, 11}, {44, 8.5}}, 8, {X8(36,10,10,10,9,9,9,8,8)}},
+    {"ln32", 2, {{44, 8.5}, {36, 6}}, 8, {X8(36,6,6,6,7,7,7,8,8)}},
+    {"ln33", 2, {{36, 6}, {44, 8.5}}, 8, {X8(36,6,6,6,7,7,7,8,8)}},
+    {"ln34", 2, {{38.5, 14}, {38.5, 6}}, 8, {Y8(6,38,38,38,38,38,38,38,38)}},
+    {"ln35", 2, {{38.5, 6}, {38.5, 14}}, 8, {Y8(6,38,38,38,38,38,38,38,38)}},
+    {"ln36", 2, {{44.25, 8.75}, {36, 8.75}}, 8, {X8(36,8,8,8,8,8,8,8,8)}},
+    {"ln37", 2, {{36, 8.75}, {44.25, 8.75}}, 8, {X8(36,8,8,8,8,8,8,8,8)}},
+    {"ln38", 2, {{38.25, 6.75}, {38.25, 15}}, 9, {{38,6,1},Y8(7,38,38,38,38,38,38,38,38)}},
+    {"ln39", 2, {{38.25, 15}, {38.25, 6.75}}, 8, {Y8(7,38,38,38,38,38,38,38,38)}},
+    {"ln40", 2, {{44.25, 8.75}, {36, 11}}, 8, {X8(36,10,10,10,10,9,9,9,8)}},
+    {"ln41", 2, {{36, 11}, {44.25, 8.75}}, 8, {X8(36,10,10,10,10,9,9,9,8)}},
+    {"ln42", 2, {{44.25, 8.75}, {36, 6.5}}, 8, {X8(36,6,6,7,7,7,8,8,8)}},
+    {"ln43", 2, {{36, 6.5}, {44.25, 8.75}}, 8, {X8(36,6,6,7,7,7,8,8,8)}},
+    {"ln44", 2, {{38.25, 6.75}, {41, 15}}, 9, {{38,6,1},Y8(7,38,38,39,39,39,40,40,40)}},
+    {"ln45", 2, {{41, 15}, {38.25, 6.75}}, 8, {Y8(7,38,38,39,39,39,40,40,40)}},
+    {"ln46", 2, {{36, 8.25}, {44.75, 8.25}}, 8, {X8(36,8,8,8,8,8,8,8,8)}},
+    {"ln47", 2, {{44.75, 8.25}, {36, 8.25}}, 9, {X8(36,8,8,8,8,8,8,8,8),{44,8,1}}},
+    {"ln48", 2, {{38.75, 15}, {38.75, 6.25}}, 9, {{38,6,1},Y8(7,38,38,38,38,38,38,38,38)}},
+    {"ln49", 2, {{38.75, 6.25}, {38.75, 15}}, 9, {{38,6,1},Y8(7,38,38,38,38,38,38,38,38)}},
+    {"ln50", 2, {{36, 6}, {44.75, 8.25}}, 8, {X8(36,6,6,6,6,7,7,7,7)}},
+    {"ln51", 2, {{44.75, 8.25}, {36, 6}}, 9, {X8(36,6,6,6,6,7,7,7,7),{44,8,1}}},
+    {"ln52", 2, {{36, 11}, {44.75, 8.25}}, 8, {X8(36,10,10,10,9,9,9,8,8)}},
+    {"ln53", 2, {{44.75, 8.25}, {36, 11}}, 9, {X8(36,10,10,10,9,9,9,8,8),{44,8,1}}},
+    {"ln54", 2, {{41, 15}, {38.75, 6.25}}, 9, {{38,6,1},Y8(7,39,39,39,39,40,40,40,40)}},
+    {"ln55", 2, {{38.75, 6.25}, {41, 15}}, 9, {{38,6,1},Y8(7,39,39,39,39,40,40,40,40)}},
+    {"ln56", 2, {{36.5, 6}, {44.5, 10}}, 8, {X8(36,6,6,7,7,8,8,9,9)}},
+    {"ln57", 2, {{44.5, 10}, {36.5, 6}}, 8, {X8(37,6,7,7,8,8,9,9,10)}},
+    {"ln58", 2, {{36.5, 6}, {44.5, 7}}, 8, {X8(36,6,6,6,6,6,6,6,6)}},
+    {"ln59", 2, {{44.5, 7}, {36.5, 6}}, 8, {X8(37,6,6,6,6,6,6,6,7)}},
+    {"ln60", 2, {{36.5, 6.5}, {44.5, 14.5}}, 8, {X8(36,6,7,8,9,10,11,12,13)}},
+    {"ln61", 2, {{44.5, 14.5}, {36.5, 6.5}}, 8, {X8(37,7,8,9,10,11,12,13,14)}},
+    {"ln62", 2, {{36, 6}, {44, 14}}, 8, {X8(36,6,7,8,9,10,11,12,13)}},
+    {"ln63", 2, {{44, 14}, {36, 6}}, 8, {X8(36,6,7,8,9,10,11,12,13)}},
+    {"strip00", 3, {{44, 8.5}, {40, 8.5}, {36, 8.5}}, 8, {X8(36,8,8,8,8,8,8,8,8)}},
+    {"strip01", 3, {{36, 8.5}, {40, 8.5}, {44, 8.5}}, 8, {X8(36,8,8,8,8,8,8,8,8)}},
+    {"strip02", 3, {{47, 8.75}, {44.25, 8.75}, {36, 8.75}}, 11, {X8(36,8,8,8,8,8,8,8,8),{44,8,1},{45,8,1},{46,8,1}}},
+    {"strip03", 3, {{36, 8.75}, {44.25, 8.75}, {47, 8.75}}, 11, {X8(36,8,8,8,8,8,8,8,8),{44,8,1},{45,8,1},{46,8,1}}},
+    {"strip04", 3, {{36, 8.25}, {44.75, 8.25}, {47, 8.25}}, 11, {X8(36,8,8,8,8,8,8,8,8),{44,8,1},{45,8,1},{46,8,1}}},
+    {"strip05", 3, {{47, 8.25}, {44.75, 8.25}, {36, 8.25}}, 11, {X8(36,8,8,8,8,8,8,8,8),{44,8,1},{45,8,1},{46,8,1}}},
+    {"strip06", 3, {{36.5, 6}, {40.5, 10}, {44.5, 14}}, 8, {X8(37,6,7,8,9,10,11,12,13)}},
+    {"strip07", 3, {{44.5, 14}, {40.5, 10}, {36.5, 6}}, 8, {X8(37,6,7,8,9,10,11,12,13)}},
+    {"strip08", 3, {{36.5, 6}, {40.5, 10}, {44.5, 6}}, 8, {X8(37,6,7,8,9,9,8,7,6)}},
+    {"strip09", 3, {{44.5, 6}, {40.5, 10}, {36.5, 6}}, 8, {X8(37,6,7,8,9,9,8,7,6)}},
+    {"strip10", 3, {{36, 6.5}, {40, 10.5}, {44, 6.5}}, 8, {X8(36,6,7,8,9,10,9,8,7)}},
+    {"strip11", 3, {{44, 6.5}, {40, 10.5}, {36, 6.5}}, 8, {X8(37,7,8,9,10,9,8,7,6)}},
+    {"strip12", 5, {{40.5, 5}, {45.5, 10}, {40.5, 15}, {35.5, 10}, {40.5, 5}}, 20,
+        {Y8(5,40,39,38,37,36,36,37,38),{39,13,1},{40,14,1},
+        Y8(5,41,42,43,44,45,45,44,43),{42,13,1},{41,14,1}}},
+    {"strip13", 5, {{40.5, 5}, {35.5, 10}, {40.5, 15}, {45.5, 10}, {40.5, 5}}, 20,
+        {Y8(5,40,39,38,37,36,36,37,38),{39,13,1},{40,14,1},
+        Y8(5,41,42,43,44,45,45,44,43),{42,13,1},{41,14,1}}},
+    {"strip14", 3, {{44.5, 14}, {40.5, 10}, {36.5, 14}}, 8, {X8(37,13,12,11,10,10,11,12,13)}},
+    {"strip15", 3, {{36.5, 14}, {40.5, 10}, {44.5, 14}}, 8, {X8(37,13,12,11,10,10,11,12,13)}},
+    /* Not measured: a 45-degree segment and a flatter one that meet on a pixel's left corner. Each is measured on
+     * its own (ln18's end and ln30's start leave that pixel out), so the strip has a gap at (44, 10). */
+    {"strip-turn", 3, {{48, 6.5}, {44, 10.5}, {36, 13}}, 12, {{48,6,1},{47,7,1},{46,8,1},{45,9,1},X8(36,12,12,12,11,11,11,10,10)}},
+#undef X8
+#undef Y8
 };
 
 static void test_ge_line_pixels_mode(int transform, int aa) {
@@ -2651,7 +4867,8 @@ static void test_ge_line_pixels_mode(int transform, int aa) {
                  aa ? "aa" : "plain");
         aal_end(name);
         uint32_t once = 0u, twice = 0u;
-        for (int y = 0; y < 25; y++)
+        int failed = 0;
+        for (int y = 0; y < 25 && !failed; y++)
             for (int x = 30; x < 51; x++) {
                 int want = 0;
                 for (int i = 0; i < c->npx; i++)
@@ -2666,17 +4883,932 @@ static void test_ge_line_pixels_mode(int transform, int aa) {
                     expect(0, name, want == 0   ? "a pixel the segment never leaves the diamond of was drawn"
                                     : got == 0u ? "a pixel the segment leaves the diamond of was not drawn"
                                                 : "a pixel is not drawn as many times as the rule says");
-                    s_aal_transform = 0;
-                    return;
+                    failed = 1;
+                    break;
                 }
             }
     }
     s_aal_transform = 0;
 }
 
+/* The pixels one white line draws alone, in a 64x64 corner of the target: *n of them, in the order of
+ * its major axis, from its start to its end. */
+static int line_alone(const float v[4], int px[80][2]) {
+    for (int y = 0; y < 64; y++) memset(SR_HOST(AAL_FB + (uint32_t)y * 512u * 4u), 0, 64u * 4u);
+    aal_begin(0);
+    aal_line(0xFFFFFFFFu, v[0], v[1], v[2], v[3]);
+    aal_end("line_ties");
+    const int xmajor = fabsf(v[2] - v[0]) >= fabsf(v[3] - v[1]);
+    const int back = xmajor ? v[2] < v[0] : v[3] < v[1];
+    int n = 0;
+    for (int i = 0; i < 64; i++)
+        for (int j = 0; j < 64; j++) {
+            const int p = back ? 63 - i : i, x = xmajor ? p : j, y = xmajor ? j : p;
+            if (aal_px(x, y) == 0u || n == 80) continue;
+            px[n][0] = x; px[n][1] = y; n++;
+        }
+    return n;
+}
+
+/* Direct diamond intersection in x+y and x-y. For half-pixel endpoints at most 30 pixels
+ * apart, 1/1024 is smaller than any nonzero distance from a line to a diamond corner. */
+static int line_exits(const float v[4], int x, int y) {
+    const double dx = v[2] - v[0], dy = v[3] - v[1];
+    const int step_x = fabs(dx) <= fabs(dy);
+    const double ax = v[0] - x - 0.5 + (step_x ? 1.0 / 1024 : 0);
+    const double ay = v[1] - y - 0.5 + (step_x ? 0 : 1.0 / 1024);
+    double enter = 0, leave = 1;
+    for (int s = -1; s <= 1; s += 2) {
+        const double a = ax + s * ay, d = dx + s * dy;
+        if (d == 0) {
+            if (fabs(a) >= 0.5) return 0;
+        } else {
+            const double t0 = (-0.5 - a) / d, t1 = (0.5 - a) / d;
+            enter = fmax(enter, fmin(t0, t1));
+            leave = fmin(leave, fmax(t0, t1));
+        }
+    }
+    return enter < leave && leave < 1;
+}
+
+/* PSP-GE-EXACT-008 (#6057): lines between pixels and strips that share a corner. */
+static void test_ge_line_ties(void) {
+    /* Start, end, and the first and last pixel of a line that draws one pixel per column or row. */
+    static const struct { const char *name; float v[4]; int n, first[2], last[2]; } lines[] = {
+        {"down-right between pixels", {10.5f, 10.0f, 50.5f, 50.0f}, 40, {11, 10}, {50, 49}},
+        {"up-left between pixels", {50.5f, 50.0f, 10.5f, 10.0f}, 40, {50, 49}, {11, 10}},
+        {"down-right, a half lower", {10.0f, 10.5f, 50.0f, 50.5f}, 40, {10, 10}, {49, 49}},
+        {"up-left, a half lower", {50.0f, 50.5f, 10.0f, 10.5f}, 40, {50, 50}, {11, 11}},
+        {"up-right", {10.5f, 50.0f, 50.5f, 10.0f}, 40, {11, 49}, {50, 10}},
+        {"down-left", {50.5f, 10.0f, 10.5f, 50.0f}, 40, {50, 10}, {11, 49}},
+        {"on whole pixels", {10.0f, 10.0f, 50.0f, 50.0f}, 40, {10, 10}, {49, 49}},
+        {"on whole pixels, back", {50.0f, 50.0f, 10.0f, 10.0f}, 40, {49, 49}, {10, 10}},
+        /* ln-long-back of PSP-GE-FAMILY-001 (#5718): a PSP leaves out the pixel whose left corner a
+         * flat line starts on when it runs left. The far end lies off the screen there. */
+        {"left from a pixel's left corner", {50.0f, 9.5f, 10.0f, 9.5f}, 40, {49, 9}, {10, 9}},
+        {"left and down from a pixel's left corner", {12.0f, 6.5f, 4.0f, 9.0f}, 8, {11, 6}, {4, 8}},
+        {"left and up from a pixel's left corner", {12.0f, 6.5f, 4.0f, 4.0f}, 8, {11, 6}, {4, 4}},
+        {"up from a pixel's top corner", {9.5f, 50.0f, 9.5f, 10.0f}, 40, {9, 49}, {9, 10}},
+        {"left from a lower left edge", {12.25f, 6.75f, 4.0f, 6.75f}, 8, {11, 6}, {4, 6}},
+        {"down from a lower left edge", {6.25f, 4.75f, 6.25f, 13.0f}, 9, {6, 4}, {6, 12}},
+        {"right to an upper right edge", {4.0f, 6.25f, 12.75f, 6.25f}, 8, {4, 6}, {11, 6}},
+        {"up to an upper right edge", {6.75f, 13.0f, 6.75f, 4.25f}, 9, {6, 12}, {6, 4}},
+    };
+    int px[80][2];
+    char name[96];
+    s_aal_transform = 0;
+    for (size_t k = 0; k < sizeof lines / sizeof lines[0]; k++) {
+        const int n = line_alone(lines[k].v, px);
+        snprintf(name, sizeof name, "line_ties[%s]", lines[k].name);
+        const int ok = n == lines[k].n && px[0][0] == lines[k].first[0] && px[0][1] == lines[k].first[1] &&
+                       px[n - 1][0] == lines[k].last[0] && px[n - 1][1] == lines[k].last[1];
+        if (!ok)
+            fprintf(stderr, "%s: %d pixels, (%d,%d) to (%d,%d)\n", name, n, n ? px[0][0] : -1, n ? px[0][1] : -1,
+                    n ? px[n - 1][0] : -1, n ? px[n - 1][1] : -1);
+        expect(ok, name, "the line does not draw its pixels");
+    }
+
+    /* Strip 904 has strip-turn's gap, at (42,19). Check every pixel of all 4000 segments. */
+    uint32_t seed = 5935u;
+    int wrong = 0;
+    for (int strip = 0; strip < 1000; strip++) {
+        const uint32_t span = (strip & 1) ? 5u : 61u;
+        float v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        for (int i = 0; i < 5; i++) {
+            v[0] = v[2]; v[1] = v[3];
+            seed = seed * 1664525u + 1013904223u; v[2] = 16.0f + 0.5f * (float)((seed >> 16) % span);
+            seed = seed * 1664525u + 1013904223u; v[3] = 16.0f + 0.5f * (float)((seed >> 16) % span);
+            if (i == 0) continue;
+            line_alone(v, px);
+            for (int y = 0; y < 64; y++)
+                for (int x = 0; x < 64; x++)
+                    if ((aal_px(x, y) != 0) != line_exits(v, x, y) && !wrong++)
+                        fprintf(stderr, "line_ties[strips]: strip %d line %d, wrong pixel (%d,%d)\n", strip, i, x, y);
+        }
+    }
+    expect(wrong == 0, "line_ties[strips]", "strip pixels differ from diamond exits");
+
+    /* Lines shorter than a tenth of a pixel, off the 1/16 grid: a pixel one draws is the one it lies in,
+     * to within the 1/32 that rounding to the grid can move an end. */
+    int drawn = 0, away = 0;
+    for (int i = 0; i < 4000; i++) {
+        float r[4], v[4];
+        for (int j = 0; j < 4; j++) { seed = seed * 1664525u + 1013904223u; r[j] = (float)(seed >> 12) / 1048576.0f; }
+        v[0] = 30.0f + r[0]; v[1] = 30.0f + r[1];
+        v[2] = v[0] + (r[2] - 0.5f) * 0.14f; v[3] = v[1] + (r[3] - 0.5f) * 0.14f;
+        const int n = line_alone(v, px);
+        drawn += n;
+        for (int j = 0; j < n; j++) {
+            const float lx = fminf(v[0], v[2]), hx = fmaxf(v[0], v[2]), ly = fminf(v[1], v[3]), hy = fmaxf(v[1], v[3]);
+            if ((float)px[j][0] <= hx + 0.03125f && (float)px[j][0] + 1.0f >= lx - 0.03125f &&
+                (float)px[j][1] <= hy + 0.03125f && (float)px[j][1] + 1.0f >= ly - 0.03125f) continue;
+            if (!away++)
+                fprintf(stderr, "line_ties[tiny]: (%.4f,%.4f) to (%.4f,%.4f) draws (%d,%d)\n", (double)v[0], (double)v[1],
+                        (double)v[2], (double)v[3], px[j][0], px[j][1]);
+        }
+    }
+    if (away) fprintf(stderr, "line_ties[tiny]: %d of %d pixels lie elsewhere\n", away, drawn);
+    expect(drawn > 100 && away == 0, "line_ties[tiny]", "a tiny line's pixel is not where the line is");
+}
+
 static void test_ge_line_pixels(void) {
+    test_ge_line_ties();
     for (int transform = 0; transform < 2; transform++)
         for (int aa = 0; aa < 2; aa++) test_ge_line_pixels_mode(transform, aa);
+}
+
+/* #5674: a line that starts or ends far off the screen is drawn on it to its end. A PSP drew all 16
+ * columns of a window more than 3,700 pixels from one end of such a line and close to the other, from
+ * either direction and on a slightly sloped line too. Each case is one line and the pixels along its
+ * major axis that must be lit, inside a scissor of columns 100 to 399 where it has one; the pixels
+ * beside them stay black. */
+static void test_ge_long_lines(void) {
+    static const struct { const char *name; float x0, y0, x1, y1; int scissor, lo, hi; } cases[] = {
+        {"to-the-right", -1790.0f, 100.5f, 410.0f, 100.5f, 0, 0, 409},
+        {"to-the-left", 410.0f, 100.5f, -1790.0f, 100.5f, 0, 0, 409},
+        {"across", -2040.0f, 100.5f, 2040.0f, 100.5f, 0, 0, 511},
+        {"across-to-the-left", 2040.0f, 100.5f, -2040.0f, 100.5f, 0, 0, 511},
+        {"sloped", -2040.0f, 60.25f, 480.0f, 110.75f, 0, 0, 479},
+        {"down", 200.5f, -2040.0f, 200.5f, 250.0f, 0, 0, 249},
+        {"up", 200.5f, 2040.0f, 200.5f, 20.25f, 0, 21, 271},   /* ends before it leaves pixel 20's diamond (#3340) */
+        {"scissor", -2040.0f, 100.5f, 2040.0f, 100.5f, 1, 100, 399},
+        {"off-screen", -2040.0f, 100.5f, -3.0f, 100.5f, 0, 0, -1},
+    };
+    for (int transform = 0; transform < 2; transform++) {
+        s_aal_transform = transform;
+        for (int aa = 0; aa < 2; aa++) {
+            for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+                char name[64];
+                snprintf(name, sizeof name, "long_line[%s-%s%s]", cases[k].name, transform ? "transform" : "through",
+                         aa ? "-aa" : "");
+                const int xmajor = fabsf(cases[k].x1 - cases[k].x0) > fabsf(cases[k].y1 - cases[k].y0);
+                const int n = xmajor ? 512 : 272;
+                aal_fill(aal_black, 272);
+                aal_begin(aa);
+                if (cases[k].scissor) { W(0xD4, 100u); W(0xD5, (271u << 10) | 399u); }
+                aal_line(0xFFFFFFFFu, cases[k].x0, cases[k].y0, cases[k].x1, cases[k].y1);
+                aal_end(name);
+                for (int p = 0; p < n; p++) {
+                    int lit = 0;
+                    for (int q = 0; q < (xmajor ? 272 : 512); q++)
+                        lit += (xmajor ? aal_px(p, q) : aal_px(q, p)) != 0u;
+                    const int want = p >= cases[k].lo && p <= cases[k].hi;
+                    if (lit != want) {
+                        fprintf(stderr, "%s: %s %d has %d pixels, want %d\n", name, xmajor ? "column" : "row", p, lit,
+                                want);
+                        expect(0, name, "a long line is not drawn to its end");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    s_aal_transform = 0;
+}
+
+/* The current list's vertices from `at` as PRIMs: `n` of them, the first command with `first` and each
+ * later one, of type 7, with up to `step`. VADDR is set once, or for every command with `resend`. */
+static void prim_split(uint32_t type, uint32_t at, uint32_t n, uint32_t first, uint32_t step, int resend) {
+    W(0x01, at & 0x00FFFFFFu);
+    W(0x04, (type << 16) | first);
+    for (uint32_t done = first; done < n;) {
+        const uint32_t k = n - done < step ? n - done : step;
+        if (resend) W(0x01, (at + done * 24u) & 0x00FFFFFFu);
+        W(0x04, (7u << 16) | k);
+        done += k;
+    }
+}
+
+/* #5672: a PRIM of type 7 that has nothing it can go on with draws nothing, and still uses up its
+ * vertices: before any PRIM of the run (so this runs first), and in through mode after a transform-mode
+ * vertex outside the GE's drawing space, which has no place on the screen. Neither is measured. */
+static void test_ge_prim_continue_nothing(int first) {
+    const char *name = first ? "prim_continue[no-primitive]" : "prim_continue[no-place]";
+    s_aal_transform = !first;
+    aal_fill(aal_black, 272);
+    aal_begin(0);
+    const uint32_t at = s_wide_vc;
+    if (!first) aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, -3000.0f, 50.0f);
+    for (int i = 0; i < 4; i++) aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, 100.0f + 40.0f * (float)(i & 1), 50.0f + 40.0f * (float)(i >> 1));
+    W(0x01, at & 0x00FFFFFFu);
+    uint32_t used = 4u;
+    if (!first) {
+        W(0x04, (4u << 16) | 1u);
+        W(0x12, AAL_VT | (1u << 23));
+        used = 5u;
+    }
+    W(0x04, (7u << 16) | 4u);
+    aal_end(name);
+    s_aal_transform = 0;
+    int lit = 0;
+    for (int y = 0; y < 272; y++)
+        for (int x = 0; x < 512; x++) lit += aal_px(x, y) != 0u;
+    expect(lit == 0, name, "a type 7 with nothing to go on with drew something");
+    expect(ge_state_ptr()->vaddr == at + used * 24u, name, "its vertices were not used up");
+}
+
+/* A first vertex whose index or bytes lie outside guest memory leaves nothing to go on with. */
+static void test_ge_prim_continue_outside(void) {
+    for (int indexed = 0; indexed < 2; indexed++) {
+        const char *name = indexed ? "prim_continue[index-outside]" : "prim_continue[vertex-outside]";
+        aal_fill(aal_black, 272);
+        aal_begin(0);
+        const uint32_t at = s_wide_vc;
+        aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, 140.0f, 50.0f);
+        aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, 100.0f, 90.0f);
+        W(0x01, at & 0x00FFFFFFu);
+        if (indexed) {
+            W(0x12, AAL_VT | (2u << 11) | (1u << 23));
+            W(0x10, 0x0C0000u); W(0x02, 0u);                          /* the first byte past main RAM */
+        } else {
+            W(0x10, 0x0B0000u); W(0x01, 0xFFFFF8u);                   /* its last 8 bytes */
+        }
+        W(0x04, (3u << 16) | 1u);
+        W(0x12, AAL_VT | (1u << 23));
+        W(0x10, 0x080000u); W(0x01, at & 0x00FFFFFFu);
+        W(0x04, (7u << 16) | 2u);
+        aal_end(name);
+        int lit = 0;
+        for (int y = 0; y < 272; y++)
+            for (int x = 0; x < 512; x++) lit += aal_px(x, y) != 0u;
+        expect(lit == 0, name, "a type 7 went on with a vertex outside guest memory");
+    }
+}
+
+/* #5672: a PRIM of type 7 goes on with the primitive before it. First the draws of a PSP recording
+ * (pspautotests gpu/primitives/continue): the corners of a 40x40 square, one in the first command and the
+ * rest in the second. `lit` is how many pixels the recording shows, and `on` and `off` a pixel of the
+ * square it shows lit and one it shows black. Then every type cut into commands in several ways, through
+ * and transform mode, with and without indices, each kind of triangle culled both ways: the picture must
+ * be the one PRIM's. */
+static void test_ge_prim_continue(void) {
+    static const struct { const char *name; uint32_t type, n; int resend, lit, on[2], off[2]; } cases[] = {
+        {"points", 0u, 4u, 1, 4, {0, 0}, {39, 0}},
+        {"lines", 1u, 4u, 1, 80, {39, 0}, {39, 20}},
+        {"line-strip", 2u, 4u, 1, 120, {20, 0}, {0, 20}},
+        {"triangles", 3u, 4u, 1, 820, {20, 20}, {10, 30}},
+        {"strip", 4u, 4u, 1, 1220, {10, 30}, {0, 20}},
+        {"fan", 5u, 4u, 1, 1600, {0, 20}, {-1, 0}},
+        {"sprite", 6u, 2u, 1, 1600, {10, 30}, {-1, 0}},
+        {"fan-one-address", 5u, 4u, 0, 1600, {0, 20}, {-1, 0}},
+    };
+    static const float corner[4][2] = { {0.0f, 0.0f}, {40.0f, 0.0f}, {40.0f, 40.0f}, {0.0f, 40.0f} };
+    char name[96];
+    for (int transform = 0; transform < 2; transform++) {
+        s_aal_transform = transform;
+        for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+            snprintf(name, sizeof name, "prim_continue[%s-%s]", cases[k].name, transform ? "transform" : "through");
+            aal_fill(aal_black, 272);
+            aal_begin(0);
+            const uint32_t at = s_wide_vc;
+            for (uint32_t i = 0; i < cases[k].n; i++) {
+                const float *c = corner[cases[k].type == 6u ? 2u * i : i];
+                aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, 100.0f + c[0], 50.0f + c[1]);
+            }
+            prim_split(cases[k].type, at, cases[k].n, 1u, 3u, cases[k].resend);
+            aal_end(name);
+            int lit = 0;
+            for (int y = 0; y < 272; y++)
+                for (int x = 0; x < 512; x++) lit += aal_px(x, y) != 0u;
+            if (lit != cases[k].lit || !aal_px(100 + cases[k].on[0], 50 + cases[k].on[1]) ||
+                aal_px(100 + cases[k].off[0], 50 + cases[k].off[1])) {
+                fprintf(stderr, "%s: %d pixels, recorded %d\n", name, lit, cases[k].lit);
+                expect(0, name, "the continued primitive is not the recorded one");
+            }
+        }
+
+        static uint32_t whole[96][160];
+        static const uint32_t cuts[][2] = { {1u, 1u}, {2u, 1u}, {3u, 2u}, {4u, 3u}, {5u, 9u}, {0u, 4u} };
+        for (uint32_t type = 0; type < 7u; type++)
+            for (uint32_t cull = 0; cull < 3u; cull++)              /* off, and each front face */
+                for (int indexed = 0; indexed < 2; indexed++) {
+                    unsigned drawn = 0;
+                    for (size_t cut = 0; cut < 1u + sizeof cuts / sizeof cuts[0]; cut++) {
+                        snprintf(name, sizeof name, "prim_continue[type-%u-cull-%u-%s-%s-cut-%u]", type, cull,
+                                 indexed ? "indexed" : "plain", transform ? "transform" : "through", (unsigned)cut);
+                        aal_fill(aal_black, 272);
+                        aal_begin(0);
+                        W(0x1D, cull ? 1u : 0u);
+                        W(0x9B, cull == 2u ? 1u : 0u);
+                        const uint32_t at = s_wide_vc;
+                        for (uint32_t i = 0; i < 12u; i++) {        /* a zigzag, or a turn around the hub */
+                            const float a = 0.5f * (float)i;
+                            const float x = type == 5u && i ? 70.0f + 40.0f * cosf(a) : 10.0f + 10.0f * (float)i;
+                            const float y = type == 5u && i ? 45.0f + 40.0f * sinf(a) : i & 1u ? 80.0f : 10.0f + 2.0f * (float)i;
+                            aal_vtx(0xFF000000u | (i * 20u) << 8 | (255u - i * 20u), 0.0f, 0.0f, x, y);
+                            const uint8_t index = (uint8_t)i;
+                            memcpy(SR_HOST(AAL_NARROW + i), &index, 1);
+                        }
+                        if (indexed) {
+                            W(0x12, (AAL_VT | (1u << 11)) | (transform ? 0u : 1u << 23));
+                            W(0x02, AAL_NARROW & 0x00FFFFFFu);
+                            W(0x10, (AAL_NARROW >> 8) & 0x0F0000u);
+                            W(0x02, AAL_NARROW & 0x00FFFFFFu);
+                            W(0x10, 0x080000u);
+                        }
+                        const uint32_t n = 12u;
+                        /* An indexed command moves IADDR alone, so VADDR is set once. */
+                        if (cut == 0) prim_split(type, at, n, n, 1u, 0);
+                        else prim_split(type, at, n, cuts[cut - 1][0], cuts[cut - 1][1], 0);
+                        aal_end(name);
+                        for (int y = 0; y < 96; y++)
+                            for (int x = 0; x < 160; x++) {
+                                if (cut == 0) {
+                                    whole[y][x] = aal_px(x, y);
+                                    drawn += whole[y][x] != 0u;
+                                } else if (aal_px(x, y) != whole[y][x]) {
+                                    fprintf(stderr, "%s: pixel (%d,%d) reads %06x, in one PRIM %06x\n", name, x, y,
+                                            aal_px(x, y), whole[y][x]);
+                                    expect(0, name, "a primitive cut into commands is not the one PRIM's");
+                                    y = 96;
+                                    break;
+                                }
+                            }
+                    }
+                    /* A zigzag strip faces one way, so one of the culled pictures may be empty. */
+                    if (!cull) expect(drawn >= 6u, name, "vacuous: the PRIM draws nothing");
+                }
+    }
+    s_aal_transform = 0;
+}
+
+/* #5776: what lies between a primitive and the type 7 that goes on with it. On a PSP-3000 the vertices
+ * before the change stay as they were transformed and the new ones follow it. Each row draws a primitive
+ * in two commands with one change between them, for a strip, a fan, a line strip, a sprite and a triangle
+ * whose vertices are split, and holds the picture to one PRIM whose new vertices are already where (and
+ * what) the change makes them. The last two rows are not measured by themselves: the kept vertices of a
+ * triangle the near plane cuts stay in place too. */
+enum { PCS_WORLD, PCS_VIEW, PCS_CENTRE, PCS_OFFSET, PCS_TEXSCALE, PCS_FORMAT, PCS_SMOOTH, PCS_TO_THROUGH,
+       PCS_TO_TRANSFORM, PCS_LIST_END, PCS_CENTRE_CUT, PCS_TO_TRANSFORM_CUT, PCS_CASES };
+
+static void pcs_change(int kind) {
+    static const float moved[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 16, 0, 0 };
+    switch (kind) {
+        case PCS_WORLD:      matrix(0x3A, 0x3B, moved, 12); break;
+        case PCS_VIEW:       matrix(0x3C, 0x3D, moved, 12); break;
+        case PCS_CENTRE:
+        case PCS_CENTRE_CUT: W(0x45, f24(2064.0f)); break;
+        case PCS_OFFSET:     W(0x4C, 2032u << 4); break;
+        case PCS_TEXSCALE:   W(0x48, f24(0.5f)); W(0x49, f24(0.5f)); break;
+        case PCS_FORMAT:     W(0x12, 3u | (4u << 2) | (3u << 7)); break;
+        case PCS_SMOOTH:     W(0x50, 1u); break;
+        case PCS_TO_THROUGH: W(0x12, AAL_VT | (1u << 23)); break;
+        case PCS_TO_TRANSFORM:
+        case PCS_TO_TRANSFORM_CUT: W(0x12, AAL_VT); break;
+        default: break;
+    }
+}
+
+/* A line strip that a type 7 goes on with starts where the first PRIM's last line ended, on the grid a PSP puts
+ * that end on (project_line_cvtx, #5777), also when the vertex lies between two pixels: the picture is the
+ * one of a single PRIM. MUTANT: keep the vertex where project_cvtx puts it -- lines differ. */
+static void test_ge_prim_continue_between_pixels(void) {
+    static uint32_t whole[96][240];
+    unsigned differ = 0, drawn = 0;
+    s_aal_transform = 1;
+    for (int k = 0; k < 40; k++)
+        for (int split = 0; split < 2; split++) {
+            aal_fill(aal_black, 96);
+            aal_begin(0);
+            const uint32_t at = s_wide_vc;
+            aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, 12.0f, 20.0f);
+            aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, 60.0f + 0.043f * (float)k, 30.0f + 0.11f * (float)k);
+            aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, 230.0f, 33.0f + 0.13f * (float)k);
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, (2u << 16) | (split ? 2u : 3u));
+            if (split) W(0x04, (7u << 16) | 1u);
+            aal_end("prim_continue[between-pixels]");
+            for (int y = 0; y < 96; y++)
+                for (int x = 0; x < 240; x++) {
+                    if (!split) { whole[y][x] = aal_px(x, y); drawn += whole[y][x] != 0u; }
+                    else differ += aal_px(x, y) != whole[y][x];
+                }
+        }
+    s_aal_transform = 0;
+    if (differ) fprintf(stderr, "prim_continue[between-pixels]: %u pixels differ\n", differ);
+    expect(drawn > 8000u && differ == 0u, "prim_continue[between-pixels]",
+           "a continued line does not start where the line before it ended");
+}
+
+/* A vertex with a projected coordinate (texture map mode 1, #5673) that a type 7 goes on with in through mode takes
+ * the texel it showed: s and t over its q. The picture is that of one through-mode PRIM with those texels. What a PSP
+ * does there is not measured: it is this renderer's choice, kept by this test. */
+static void test_ge_prim_continue_projected(void) {
+    static const float tgen[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0.5f };   /* s = u, t = v, q = 1/2 */
+    static const float pos[3][2] = { { 10.0f, 5.0f }, { 150.0f, 8.0f }, { 30.0f, 90.0f } };
+    static const float texel[3][2] = { { 200.0f, 60.0f }, { 20.0f, 300.0f }, { 400.0f, 130.0f } };
+    static uint32_t whole[96][160];
+    unsigned differ = 0, drawn = 0;
+    aal_textures();
+    for (int split = 0; split < 2; split++) {
+        aal_fill(aal_black, 96);
+        s_aal_transform = split;
+        aal_begin(0);
+        aal_texture(AAL_COORD, 9u, 9u, 0u, 0x003u);
+        W(0xC0, 1u | (1u << 8));
+        matrix(0x40, 0x41, tgen, 12);
+        const uint32_t at = s_wide_vc;
+        for (int i = 0; i < 3; i++) {
+            const float over = split && !i ? 0.5f / 512.0f : 1.0f;        /* the kept one: normalized, times q */
+            aal_vtx(0xFFFFFFFFu, texel[i][0] * over, texel[i][1] * over, pos[i][0], pos[i][1]);
+        }
+        W(0x01, at & 0x00FFFFFFu);
+        W(0x04, (3u << 16) | (split ? 1u : 3u));
+        if (split) { W(0x12, AAL_VT | (1u << 23)); W(0x04, (7u << 16) | 2u); }
+        W(0xC0, 0u);
+        aal_end("prim_continue[projected-to-through]");
+        for (int y = 0; y < 96; y++)
+            for (int x = 0; x < 160; x++) {
+                if (!split) { whole[y][x] = aal_px(x, y); drawn += whole[y][x] != 0u; }
+                else differ += aal_px(x, y) != whole[y][x];
+            }
+    }
+    s_aal_transform = 0;
+    if (differ) fprintf(stderr, "prim_continue[projected-to-through]: %u of %u pixels differ\n", differ, drawn);
+    expect(drawn > 4000u && differ == 0u, "prim_continue[projected-to-through]",
+           "a kept projected vertex does not take the texel it showed");
+}
+
+static void test_ge_prim_continue_state(void) {
+    static const char *const names[PCS_CASES] = {
+        "world", "view", "viewport-centre", "offset", "texture-scale", "vertex-format", "flat-to-smooth",
+        "to-through", "to-transform", "list-end", "viewport-centre-cut", "to-transform-cut",
+    };
+    static const struct { const char *name; uint32_t type; int n, first; } prims[] = {
+        {"strip", 4u, 6, 4}, {"fan", 5u, 6, 4}, {"line-strip", 2u, 4, 2}, {"sprite", 6u, 2, 1}, {"triangles", 3u, 6, 4},
+        {"strip-of-1", 4u, 6, 1},
+    };
+    static const uint32_t colours[6] = { 0xFF0000FFu, 0xFF00FF00u, 0xFFFF0000u, 0xFF00FFFFu, 0xFFFF00FFu, 0xFFFFFF00u };
+    static const uint16_t colours565[6] = { 0x001Fu, 0x07E0u, 0xF800u, 0x07FFu, 0xF81Fu, 0xFFE0u };
+    static uint32_t whole[96][160];
+    aal_textures();
+    s_aal_transform = 1;
+    for (int kind = 0; kind < PCS_CASES; kind++)
+        for (size_t k = 0; k < sizeof prims / sizeof prims[0]; k++) {
+            const int n = prims[k].n, first = prims[k].first;
+            const int cut = kind == PCS_CENTRE_CUT || kind == PCS_TO_TRANSFORM_CUT;
+            const int from_through = kind == PCS_TO_TRANSFORM || kind == PCS_TO_TRANSFORM_CUT;
+            if (cut && prims[k].type == 6u) continue;                 /* a sprite is dropped whole */
+            char name[96];
+            snprintf(name, sizeof name, "prim_continue[%s-after-%s]", prims[k].name, names[kind]);
+            unsigned drawn = 0;
+            for (int split = 0; split < 2; split++) {
+                aal_fill(aal_black, 96);
+                aal_begin(0);
+                if (kind == PCS_TEXSCALE) {
+                    aal_texture(AAL_COORD, 9u, 9u, 0u, 0x003u);
+                    W(0x48, f24(1.0f)); W(0x49, f24(1.0f));
+                }
+                if (kind == PCS_SMOOTH) W(0x50, 0u);
+                if (split && from_through) W(0x12, AAL_VT | (1u << 23));
+                const uint32_t at = s_wide_vc;
+                for (int i = 0; i < n; i++) {
+                    const int late = i >= first;
+                    const int moves = kind <= PCS_OFFSET || kind == PCS_CENTRE_CUT;
+                    const float shift = !split && late && moves ? 16.0f : 0.0f;
+                    const float x = prims[k].type == 5u && i ? 70.0f + 40.0f * cosf(0.9f * (float)i) : 20.0f + 14.0f * (float)i;
+                    const float y = prims[k].type == 5u && i ? 45.0f + 40.0f * sinf(0.9f * (float)i) : i & 1 ? 80.0f : 10.0f + 3.0f * (float)i;
+                    const float uv = split && late && kind == PCS_TEXSCALE ? 2.0f : 1.0f;
+                    const uint32_t v = s_wide_vc;
+                    aal_vtx(colours[i], uv * (float)i / 16.0f, uv * (float)(i + 1) / 32.0f, x + shift, y);
+                    if (cut && late) { const float z = -2.0f; memcpy(SR_HOST(v + 20u), &z, 4); }
+                    if (split && late && kind == PCS_FORMAT) memcpy(SR_HOST(v + 8u), &colours565[i], 2);
+                }
+                if (!split) {
+                    W(0x01, at & 0x00FFFFFFu);
+                    W(0x04, (prims[k].type << 16) | (uint32_t)n);
+                } else {
+                    W(0x01, at & 0x00FFFFFFu);
+                    W(0x04, (prims[k].type << 16) | (uint32_t)first);
+                    if (kind == PCS_LIST_END) {                       /* and its vertices are gone by then */
+                        W(0x0F, 0u); W(0x0C, 0u);
+                        expect(ge_run_list(LIST_WIDE, 0) == 0, name, "the first list did not reach END");
+                        memset(SR_HOST(at), 0, (size_t)first * 24u);
+                        s_pc = LIST_WIDE;
+                    } else {
+                        pcs_change(kind);
+                    }
+                    W(0x04, (7u << 16) | (uint32_t)(n - first));
+                }
+                aal_end(name);
+                for (int y = 0; y < 96; y++)
+                    for (int x = 0; x < 160; x++) {
+                        if (!split) {
+                            whole[y][x] = aal_px(x, y);
+                            drawn += whole[y][x] != 0u;
+                        } else if (aal_px(x, y) != whole[y][x]) {
+                            fprintf(stderr, "%s: pixel (%d,%d) reads %06x, want %06x\n", name, x, y, aal_px(x, y),
+                                    whole[y][x]);
+                            expect(0, name, "the earlier vertices did not stay as they were transformed");
+                            y = 96;
+                            break;
+                        }
+                    }
+            }
+            expect(drawn >= 20u, name, "vacuous: the PRIM draws nothing");
+        }
+    s_aal_transform = 0;
+}
+
+/* #5776, PSP-3000 6.61, boot 452 (ge-exact-prims, nx-*). Compare a strip split at
+ * column 32 with one drawn whole. Only fog-col uses the new colour for the reference.
+ * The PSP drew them in transform mode; through mode follows the same rule here. */
+static void test_ge_prim_continue_strip(int transform) {
+    static const struct { const char *name; uint32_t cmd, before, after; } cases[] = {
+        { "to-flat",   0x50, 1, 0 }, { "to-smooth", 0x50, 0, 1 },
+        { "fog-on",    0x1F, 0, 1 }, { "fog-off",   0x1F, 1, 0 },
+        { "tex-on",    0x1E, 0, 1 }, { "tex-off",   0x1E, 1, 0 },
+        { "lit-amb",   0x5C, 0x80, 0xFF }, { "fog-col", 0xCF, 0x00FF00, 0xFF0000 },
+    };
+    s_aal_transform = transform;
+    aal_textures();
+    for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        const uint32_t cmd = cases[k].cmd, after = cases[k].after;
+        if (!transform && cmd != 0x50 && cmd != 0x1E) continue;   /* no light and no fog there */
+        char name[48];
+        snprintf(name, sizeof name, "prim_continue_strip[%s-%s]", cases[k].name, transform ? "transform" : "through");
+        uint32_t whole[16][64];
+        for (int split = 0; split < 2; split++) {
+            aal_fill(aal_black, 16);
+            aal_begin(0);
+            if (cmd == 0x1E) aal_texture(AAL_COORD, 9u, 9u, 0u, 3u);
+            if (cmd == 0x1F || cmd == 0xCF) {
+                W(0x1F, 1); W(0xCD, 0); W(0xCE, f24(1.0f)); W(0xCF, 0x00FF00);
+            }
+            if (cmd == 0x5C) {
+                W(0x17, 1); W(0x53, 0); W(0x54, 0); W(0x55, 0xFFFFFF);
+                W(0x58, 0xFF); W(0x5D, 0xFF);
+            }
+            W(cmd, !split && cmd == 0xCF ? after : cases[k].before);
+            for (int i = 0; i < 6; i++) {
+                const float x = (float)(i / 2) * 32.0f;
+                aal_vtx(i & 1 ? 0xFF0000FFu : 0xFFFFFFFFu, transform ? x / 512.0f : x, 0, x, i & 1 ? 16.0f : 0);
+            }
+            prim(4, split ? 4 : 6, WIDE_VERTS);
+            if (split) {
+                W(cmd, after);
+                W(0x04, (7u << 16) | 2u);
+            }
+            W(0x0F, 0); W(0x0C, 0);
+            expect(ge_run_list(LIST_WIDE, 0) == 0, name, "list did not reach END");
+            if (!split) {
+                for (int y = 0; y < 16; y++)
+                    for (int x = 0; x < 64; x++) whole[y][x] = aal_px(x, y);
+                expect(whole[8][47] != 0, name, "the reference strip is empty");
+            }
+        }
+        const GeState *g = ge_state_ptr();
+        if (cmd == 0x50) expect(g->shade_gouraud == (int)after, name, "shade mode not restored");
+        if (cmd == 0x1F) expect(g->fog_enable == (int)after, name, "fog enable not restored");
+        if (cmd == 0x1E) expect(g->tex_enable == (int)after, name, "texture enable not restored");
+        if (cmd == 0x5C) {
+            expect((aal_px(32, 8) & 255u) == 129 && (aal_px(47, 8) & 255u) == 189 &&
+                   (aal_px(63, 8) & 255u) == 253, name, "wrong red ramp across the new half");
+            continue;
+        }
+        unsigned differ = 0;
+        for (int y = 0; y < 16; y++)
+            for (int x = cmd == 0xCF ? 32 : 0; x < 64; x++) {
+                const int held = cmd == 0x1E && !after && x >= 32;
+                differ += aal_px(x, y) != whole[y][held ? 32 : x];
+            }
+        expect(!differ, name, "continued strip differs from the PSP result");
+    }
+    s_aal_transform = 0;
+}
+
+/* A primitive the backend's GPU T&L drew leaves its last vertices too, and the type 7 after it does not
+ * go to the GPU T&L, which knows only the command's own vertices. */
+static unsigned s_pct_tnl, s_pct_tris;
+static GeVtx s_pct_tri[4][3];
+static int pct_hook_tnl(const GeTnlPrim *p) { (void)p; s_pct_tnl++; return 1; }
+static int pct_hook_tri(const GeVtx *a, const GeVtx *b, const GeVtx *c, int persp) {
+    (void)persp;
+    if (s_pct_tris < 4u) { s_pct_tri[s_pct_tris][0] = *a; s_pct_tri[s_pct_tris][1] = *b; s_pct_tri[s_pct_tris][2] = *c; }
+    s_pct_tris++;
+    return 1;
+}
+
+static void test_ge_prim_continue_tnl(void) {
+    const char *name = "prim_continue[gpu-transform]";
+    const int was_on = ge_tnl_enabled();
+    GeGpuHooks hooks;
+    memset(&hooks, 0, sizeof hooks);
+    hooks.tri = pct_hook_tri; hooks.sprite = hook_sprite; hooks.line = hook_line; hooks.point = hook_point;
+    hooks.flush = hook_flush; hooks.vram_dirty = hook_vram_dirty; hooks.tnl_prim = pct_hook_tnl;
+    s_pct_tnl = s_pct_tris = 0;
+    s_aal_transform = 1;
+    aal_begin(0);
+    const uint32_t at = s_wide_vc;
+    for (int i = 0; i < 7; i++) aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, 20.0f + 10.0f * (float)i, i & 1 ? 80.0f : 10.0f);
+    W(0x01, at & 0x00FFFFFFu);
+    W(0x04, (4u << 16) | 4u);
+    pcs_change(PCS_WORLD);
+    W(0x47, f24(100.0f));                                         /* the viewport's depth centre */
+    W(0x04, (7u << 16) | 3u);
+    ge_tnl_set_enabled(1);
+    ge_set_gpu_hooks(&hooks);
+    aal_end(name);
+    ge_set_gpu_hooks(NULL);
+    ge_tnl_set_enabled(was_on);
+    s_aal_transform = 0;
+    if (s_pct_tnl != 1u || s_pct_tris != 3u) {
+        fprintf(stderr, "%s: %u GPU T&L primitives and %u triangles, want 1 and 3\n", name, s_pct_tnl, s_pct_tris);
+        expect(0, name, "the type 7 did not take the CPU transform");
+        return;
+    }
+    const GeVtx *t = s_pct_tri[0];
+    expect(t[0].x == 40.0f && t[1].x == 50.0f && t[2].x == 76.0f &&
+           t[0].z == 0.0f && t[1].z == 0.0f && t[2].z == 100.0f, name, "the kept vertices are not where they were drawn");
+}
+
+/* #5668: which way a sprite's texture lies, by the corners its two vertices name. Texels 1 to 4 are a
+ * 2x2 picture, row by row; each row below is one 2x2 sprite from its first vertex, texel (0, 0), to its
+ * second, texel (2, 2), as a PSP drew it (pspautotests gpu/textures/rotate.expected, the same in through
+ * and transform mode): from the top right or the bottom left corner the picture is turned by 90 degrees. */
+static void test_ge_sprite_corner_orders(void) {
+    static const struct { const char *name; float x0, y0, x1, y1; uint32_t want[4]; } cases[] = {
+        {"top-left", 0.0f, 0.0f, 2.0f, 2.0f, {0x0100FFu, 0x02FF00u, 0x03FF00u, 0x0400FFu}},
+        {"top-right", 2.0f, 0.0f, 0.0f, 2.0f, {0x03FF00u, 0x0100FFu, 0x0400FFu, 0x02FF00u}},
+        {"bottom-left", 0.0f, 2.0f, 2.0f, 0.0f, {0x02FF00u, 0x0400FFu, 0x0100FFu, 0x03FF00u}},
+        {"bottom-right", 2.0f, 2.0f, 0.0f, 0.0f, {0x0400FFu, 0x03FF00u, 0x02FF00u, 0x0100FFu}},
+    };
+    static const uint32_t tex[16] = { 0x0100FFu, 0x02FF00u, 0u, 0u, 0x03FF00u, 0x0400FFu };
+    memcpy(SR_HOST(AAL_WHITE), tex, sizeof tex);
+    for (int transform = 0; transform < 2; transform++) {
+        s_aal_transform = transform;
+        const float uv = transform ? 0.5f : 2.0f;                     /* TEXSCALE 1 over a 4x4 texture */
+        for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+            char name[64];
+            snprintf(name, sizeof name, "sprite_corners[%s-%s]", cases[k].name, transform ? "transform" : "through");
+            aal_fill(aal_black, 32);
+            aal_begin(0);
+            aal_texture(AAL_WHITE, 2u, 2u, 0u, 0x003u);
+            const uint32_t at = s_wide_vc;
+            aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, 20.0f + cases[k].x0, 10.0f + cases[k].y0);
+            aal_vtx(0xFFFFFFFFu, uv, uv, 20.0f + cases[k].x1, 10.0f + cases[k].y1);
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, (6u << 16) | 2u);
+            aal_end(name);
+            for (int i = 0; i < 4; i++) {
+                const uint32_t got = aal_px(20 + (i & 1), 10 + (i >> 1)) & 0x00FFFFFFu;
+                if (got != cases[k].want[i]) {
+                    fprintf(stderr, "%s: pixel (%d,%d) reads %06x, recorded %06x\n", name, i & 1, i >> 1, got,
+                            cases[k].want[i]);
+                    expect(0, name, "the texture does not lie as a PSP lays it");
+                    break;
+                }
+            }
+        }
+    }
+    s_aal_transform = 0;
+}
+
+/* PSP-3000 6.61, boot 452, ge-exact-prims (#3249). Each row has one point and a four-pixel line: every choice of
+ * CLEAR's three bits, then all three under a pixel mask. The last row draws with antialiasing on. That is not measured:
+ * clear mode leaves it off here, so the line keeps its own alpha. */
+static void test_ge_clear_prims(void) {
+    static const struct { unsigned bits; uint32_t rgba; } cases[] = {
+        {0, 0x33204060u}, {0x100, 0x3380C0A0u}, {0x200, 0x5A204060u}, {0x300, 0x5A80C0A0u},
+        {0x400, 0x33204060u}, {0x500, 0x3380C0A0u}, {0x600, 0x5A204060u}, {0x700, 0x5A80C0A0u},
+        {0x700, 0x5380C060u}, {0x700, 0x5A80C0A0u},
+    };
+    aal_begin(0);
+    W(0x12, (7u << 2) | (2u << 7) | (1u << 23));
+    uint32_t at = WIDE_VERTS;
+    uint32_t v = depth_test_vertex(at, 0, 0, 0x1234, 0x33204060u);
+    v = depth_test_vertex(v, 8, 16, 0x1234, 0x33204060u);
+    W(0xD3, 0x701);
+    prim(6, 2, at);
+    aal_texture(AAL_WHITE, 4, 4, 0, 3);
+    W(0x21, 1); W(0x28, 1); W(0xE6, 0); W(0xE7, 1);
+    W(0x22, 1); W(0x23, 1); W(0x24, 1); W(0x27, 1);
+    W(0xDB, 0); W(0xDE, 0); W(0xDC, 0); W(0xDD, 1); W(0xD8, 0);   /* never, zero stencil on fail */
+    for (unsigned y = 0; y < sizeof cases / sizeof cases[0]; y++) {
+        W(0xE8, y == 8 ? 0xFF : 0); W(0xE9, y == 8 ? 0x0F : 0);
+        W(0x25, y == 9);
+        W(0xD3, cases[y].bits | 1u);
+        at = v;
+        v = depth_test_vertex(v, 1, y, 0x5678, 0x5A80C0A0u);
+        prim(0, 1, at);
+        at = v;
+        v = depth_test_vertex(v, 3, y, 0x5678, 0x5A80C0A0u);
+        v = depth_test_vertex(v, 7, y, 0x5678, 0x5A80C0A0u);
+        prim(1, 2, at);
+    }
+    W(0x25, 0); W(0xD3, 0x301);
+    at = v;
+    v = depth_test_vertex(v, 8, 0, 0, 0);
+    v = depth_test_vertex(v, 12, 0, 0, 0x7F7F7F7Fu);
+    prim(1, 2, at);
+    at = v;
+    v = depth_test_vertex(v, 8, 1, 0, 0);
+    v = depth_test_vertex(v, 12, 1, 0, 0x7F7F7F7Fu);
+    depth_test_vertex(v, 8, 5, 0, 0);
+    prim(3, 3, at);
+    W(0xD3, 0); W(0xE7, 0); W(0x23, 0); W(0x24, 0); W(0x27, 0); W(0x28, 0);
+    aal_end("clear_prims");
+    const uint16_t *z = ge_zbuf_ptr();
+    for (unsigned y = 0; y < sizeof cases / sizeof cases[0]; y++)
+        for (int x = 0; x < 8; x++) {
+            const int hit = x == 1 || (x >= 3 && x < 7);
+            expect(aal_px(x, y) == (hit ? cases[y].rgba : 0x33204060u), "clear_prims", "wrong colour or alpha");
+            expect(z && z[y * 512 + x] == (hit && (cases[y].bits & 0x400) ? 0x5678 : 0x1234),
+                   "clear_prims", "wrong depth");
+        }
+    /* A line pixel at 111.125 and a triangle's at 47.625, cut to whole steps as outside clear mode
+     * (PSP-GE-EXACT-006). In clear mode boot 452 gives the two corners, not the rounding. */
+    expect(aal_px(11, 0) == 0x6F6F6F6Fu && aal_px(9, 1) == 0x2F2F2F2Fu, "clear_prims", "wrong smooth colour");
+}
+
+/* #2808. Rules of the patch code that the public recordings do not tell apart. */
+static void test_patch_points_and_colours(void) {
+    /* Points of two patches, one above the other, added up: the row they share is drawn once. */
+    s_aal_transform = 0;
+    for (int spline = 0; spline < 2; spline++) {
+        aal_begin(0);
+        aal_fill(aal_black, 64);
+        W(0x21, 1u); W(0xE0, 0xFFFFFFu); W(0xE1, 0xFFFFFFu);
+        W(0xDF, 0xAAu);
+        const uint32_t at = s_wide_vc;
+        const int rows = spline ? 5 : 7;
+        for (int j = 0; j < rows; j++)
+            for (int i = 0; i < 4; i++) aal_vtx(0xFF101010u, 0, 0, 10.0f + 10.0f * i, 4.0f + 6.0f * j);
+        W(0x36, 0x0202u); W(0x37, 2u); W(0x01, at & 0x00FFFFFFu);
+        W(spline ? 0x06 : 0x05, (spline ? 15u << 16 : 0u) | (uint32_t)rows << 8 | 4u);
+        aal_end("patch points");
+        unsigned drawn = 0, wrong = 0;
+        for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) {
+            const uint32_t got = aal_px(x, y) & 0xFFFFFFu;
+            drawn += got != 0; wrong += got != 0 && got != 0x101010u;
+        }
+        expect(drawn == 15 && !wrong, "patch points", "a shared point is drawn twice, or one is missing");
+    }
+    /* Colours round up, so a sum of weights a hair above 1 must not raise a constant one. */
+    for (int div = 3; div < 32; div += 4) {
+        aal_begin(0);
+        aal_fill(aal_black, 64);
+        const uint32_t at = s_wide_vc;
+        for (int j = 0; j < 4; j++)
+            for (int i = 0; i < 4; i++) aal_vtx(0xFF64C864u, 0, 0, 10.0f * i, 10.0f * j);
+        W(0x36, (uint32_t)(div << 8 | div)); W(0x37, 0u); W(0x01, at & 0x00FFFFFFu);
+        W(0x05, 0x0404u);
+        aal_end("patch colour");
+        unsigned wrong = 0;
+        for (int y = 0; y < 30; y++) for (int x = 0; x < 30; x++) wrong += (aal_px(x, y) & 0xFFFFFFu) != 0x64C864u;
+        expect(!wrong, "patch colour", "a constant colour changes across a patch");
+    }
+}
+
+/* #6088, unchanged outside PSP-GE-EXACT-008. At pixels 1 and 10 of 12,
+ * 8 texels land on 1 and 7. Keep one axis on those ties when moving the other.
+ * Set the unused linear filter so the sampled texel still has a number.
+ * A drawing region that starts at column 4 moves a plain picture there and changes none of its
+ * texels: a PSP-3000 drew both the same (#6244, region start x = 4). */
+static void test_picture_unchanged(void) {
+    enum { PLAIN, REGION, MAG, MINIFY, MIP, X, Y, U, V, TURN, SKEW_X, SKEW_Y, SKEW_U, SKEW_V, FLAT_U, FLAT_V };
+    static const char *const names[] = {
+        "plain", "region", "mag", "min", "mip", "x", "y", "u", "v", "turn", "skew-x", "skew-y", "skew-u", "skew-v",
+        "flat-u", "flat-v"
+    };
+    uint32_t plain[64 * 32];
+    /* Through lists always supply rw = 1. Exercise the guard at its own boundary. */
+    GeState g = {0};
+    GeVtx a = { .rw = 1 }, b = a, c = a;
+    b.x = c.y = 12;
+    b.u = c.v = 8;
+    c.rw = 0.5f;
+    const int accepted = ge_picture_triangle(&g, &a, &b, &c) || ge_picture_triangle(&g, &b, &c, &a) ||
+                         ge_picture_triangle(&g, &c, &a, &b);
+    s_aal_transform = 0;
+    expect(!accepted, "picture unchanged", "accepted rw = 0.5");
+    for (int k = PLAIN; k <= FLAT_V; k++) {
+        const int t = k == MAG ? 16 : 8;
+        const unsigned filter = k == MAG ? 0x100 : k == MINIFY ? 1 : k == MIP ? 4 : 0;
+        aal_begin(0);
+        memset(SR_HOST(AAL_FB), 0, 64 * 32 * 4);
+        aal_texture(AAL_COORD, 9, 9, filter, 3);
+        W(0x9D, 0x040040); W(0xD5, (31 << 10) | 63); W(0x15, k == REGION ? 4 : 0);
+        W(0xA1, AAL_COORD & 0xFFFFFFu); W(0xA9, 0x090200); W(0xB9, 0x808);
+        W(0xC2, k == MIP ? 1 << 16 : 0); W(0xC8, 1);
+        for (int mirror = 0; mirror < 2; mirror++) {
+            const uint32_t at = s_wide_vc;
+            for (int i = 0; i < 4; i++) {
+                const int r = i & 1, d = i >> 1;
+                const float x = 8 + 24 * mirror + 12 * r + (k == X ? 0.25f : k == SKEW_X ? d : 0);
+                const float y = 8 + 12 * d + (k == Y ? 0.25f : k == SKEW_Y ? r : 0);
+                const int col = mirror ^ (k == TURN ? d : r), row = mirror ^ (k == TURN ? 1 - r : d);
+                const float u = 32 + (k == FLAT_U ? 0 : t * col) + (k == U ? 0.25f : k == SKEW_U ? d : 0);
+                const float v = 32 + (k == FLAT_V ? 0 : t * row) + (k == V ? 0.25f : k == SKEW_V ? r : 0);
+                aal_vtx(0, u, v, x, y);
+            }
+            prim(4, 4, at);
+        }
+        aal_end("picture unchanged");
+        if (k == PLAIN) memcpy(plain, SR_HOST(AAL_FB), sizeof plain);
+        if (k == REGION) {
+            unsigned wrong = 0;
+            for (int i = 0; i < 64 * 32; i++) wrong += i % 64 < 60 && MEM_R32(AAL_FB + 4 * i) != plain[i + 4];
+            expect(!wrong, "picture unchanged", "a region start changes a picture's texels");
+        }
+        if (k < MAG) continue;
+        for (int mirror = 0; mirror < 2; mirror++) for (int j = 0; j < 2; j++) {
+            const int x = 9 + 24 * mirror + 9 * j, y = 9 + 9 * j;
+            const unsigned n = 32 + (mirror ^ j ? 7 : 1) * (t / 8);
+            const unsigned u = k == FLAT_U ? 32 : n - ((k == X || k == SKEW_X) && !mirror);
+            const unsigned v = k == FLAT_V ? 32 : k == TURN ? 72 - n : n - ((k == Y || k == SKEW_Y) && !mirror);
+            const uint32_t got = MEM_R32(AAL_FB + (64 * y + x) * 4) & 0xFFFFFFu;
+            if (got != (u | (v << 8))) {
+                fprintf(stderr, "picture unchanged %s (%d,%d): %06x want (%u,%u)\n", names[k], x, y, got, u, v);
+                expect(0, "picture unchanged", "wrong texel");
+            }
+        }
+    }
+}
+
+/* PSP-3000 6.61, boot 452, ge-exact-prims (#6088). Read both axes, including turned sprites. */
+static void test_ge_texel_borders(void) {
+    static const struct { int texels, width, forward[30], mirror[30]; } cases[] = {
+        {20, 30, {0,0,1,2,2,3,4,4,5,6,6,7,8,8,9,10,10,11,12,12,13,14,14,15,16,16,17,18,18,19},
+                 {19,19,18,17,17,16,15,15,14,13,13,12,11,11,10,9,9,8,7,7,6,5,5,4,3,3,2,1,1,0}},
+        {4, 6, {0,0,1,2,2,3}, {3,3,2,1,1,0}},
+        {8, 12, {0,0,1,2,2,3,4,4,5,6,6,7}, {7,7,6,5,5,4,3,3,2,1,1,0}},
+        {16, 12, {0,1,3,4,5,7,8,9,11,12,13,15}, {15,14,12,11,10,8,7,6,4,3,2,0}},
+        {12, 14, {0,1,2,2,3,4,5,6,7,8,8,9,10,11}, {11,10,9,9,8,7,6,5,4,3,3,2,1,0}},
+        {8, 4, {1,3,5,7}, {7,5,3,1}},
+    };
+    aal_textures();
+    test_picture_unchanged();
+    test_patch_points_and_colours();
+    for (int mode = 0; mode < 8; mode++) {
+        s_aal_transform = mode & 1;
+        const int turn = mode & 2, back = mode & 4;
+        const float scale = s_aal_transform ? 1.0f / 512.0f : 1.0f;
+        for (unsigned k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+            const int w = cases[k].width, t = cases[k].texels;
+            aal_begin(0);
+            aal_texture(AAL_COORD, 9, 9, 0, 3);
+            aal_vtx(0, 7 * scale, (7 + t) * scale, 100 + (back ? w : 0), 10 + (turn ? w : 0));
+            aal_vtx(0, (7 + t) * scale, 7 * scale, 100 + (back ? 0 : w), 10 + (turn ? 0 : w));
+            prim(6, 2, WIDE_VERTS);
+            aal_end("sprite_borders");
+            for (int i = 0; i < w; i++) {
+                const int j = w - 1 - i, turned = !!turn != !!back;
+                const unsigned u = 7 + (turn ? cases[k].mirror : cases[k].forward)[turned ? j : i];
+                const unsigned v = 7 + (back ? cases[k].forward : cases[k].mirror)[turned ? i : j];
+                if ((aal_px(100 + i, 10 + j) & 0xFFFFu) != (u | (v << 8))) {
+                    fprintf(stderr, "sprite_borders: mode %d, %d on %d, pixel %d wants (%u,%u)\n", mode, t, w, i, u, v);
+                    expect(0, "sprite_borders", "wrong texel");
+                    break;
+                }
+            }
+
+            /* Apply the PSP-GE-EXACT-008 rule to both axes of a square.
+             * The lower triangle starts v at the bottom left, counting back up. */
+            aal_begin(0);
+            aal_texture(AAL_COORD, 9, 9, 0, 3);
+            for (int i = 0; i < 4; i++) {
+                const int corner = back ? 3 - i : i;
+                const int x = corner & 1, y = corner >> 1;
+                aal_vtx(0, (7 + (turn ? 1 - x : x) * t) * scale, (7 + (back ? y : 1 - y) * t) * scale,
+                        100 + x * w, 10 + y * w);
+            }
+            prim(4, 4, WIDE_VERTS);
+            aal_end("triangle_borders");
+            for (int i = 0; i < w; i++) {
+                const int lower = i >= w / 2;
+                const unsigned u = 7 + (turn ? cases[k].mirror : cases[k].forward)[i];
+                const int *rows = (!!back != lower) ? cases[k].forward : cases[k].mirror;
+                const unsigned v = 7 + rows[lower ? w - 1 - i : i];
+                if ((aal_px(100 + i, 10 + i) & 0xFFFFu) != (u | (v << 8))) {
+                    fprintf(stderr, "triangle_borders: mode %d, %d on %d, pixel %d wants (%u,%u)\n", mode, t, w, i, u, v);
+                    expect(0, "triangle_borders", "wrong texel");
+                    break;
+                }
+            }
+        }
+    }
+    s_aal_transform = 0;
+    /* Synthetic: far beyond the measured sizes the texel under a centre is still the exact one, at 200003 / 200001 and at
+     * -16777216 + 3 * 33554429 / 4 = 8388605.75. */
+    static const struct { float x0, x1, u0, u1; int x; unsigned u; } wide[] = {
+        {-100001, 100000, 0, 2, 0, 1}, {0, 2, -16777216, 16777213, 1, 8388605u % 512u},
+    };
+    for (unsigned k = 0; k < sizeof wide / sizeof wide[0]; k++) {
+        aal_begin(0);
+        aal_texture(AAL_COORD, 9, 9, 0, 3);
+        W(0xC7, 0);   /* repeat */
+        aal_vtx(0, wide[k].u0, 0, wide[k].x0, 10);
+        aal_vtx(0, wide[k].u1, 1, wide[k].x1, 11);
+        prim(6, 2, WIDE_VERTS);
+        aal_end("sprite_borders");
+        const uint32_t c = aal_px(wide[k].x, 10);
+        const unsigned u = (c & 0xFFu) | (c >> 16 & 1u) << 8;
+        if (u != wide[k].u) {
+            fprintf(stderr, "sprite_borders: wide case %u reads texel %u, wants %u\n", k, u, wide[k].u);
+            expect(0, "sprite_borders", "wrong texel far from the edge");
+        }
+    }
 }
 
 static void test_ge_aa_lines(void) {
@@ -2918,8 +6050,8 @@ static void test_ge_aa_lines(void) {
     aal_end("aa_line[alpha-flat-shading]");
     aal_check_steep_alpha_msg("aa_line[alpha-flat-shading]", -1, "a coverage alpha is not the rule's");
 
-    /* ge.c's own choices where the measurement is silent (see line_aa_alpha, line_aa_grid and
-     * line_aa_dist in ge.c), held so that a change to one is made on purpose, not by accident:
+    /* ge.c's own choices where the measurement is silent (see ge_line_aa_alpha,
+     * ge_line_aa_grid and ge_line_aa_dist in ge_shared.h), held so that a change to one is made on purpose, not by accident:
      * none of these values is a PSP measurement. */
     /* the alpha's last unit rounds to the nearest: (100, 50) to (103, 51) puts the centres of
      * (100, 50) and (102, 50) a third of a pixel off the line, 128 - 256/3 = 42.67 -> 43 */
@@ -2964,19 +6096,18 @@ static void test_ge_aa_lines(void) {
                 y = 62;
                 break;
             }
-    /* a centre more than half a pixel off the line takes alpha 0, not less: on the grid the line
-     * (100, 51.03125) to (116, 50.02) passes (100, 50)'s centre 0.53 below it, and an alpha test
-     * that passes alpha 0 alone draws that pixel */
+    /* the row and the coverage come from the same line, the one on the grid (#5935): (100, 51.03125) to
+     * (116, 50.02) is (100, 51.0625) to (116, 50) there, which lies in row 51 at column 100's centre,
+     * 0.4707 above the pixel's own (alpha 8), though the exact line lies in row 50 */
     aal_fill(aal_black, 272);
     aal_begin(1);
-    W(0x22, 1u);
-    W(0xDB, 2u | (0xFFu << 16));                                  /* alpha test: equal to 0 */
+    aal_alpha_readout();
     aal_line(0xFFFFFFFFu, 100.0f, 51.03125f, 116.0f, 50.02f);
-    aal_end("aa_line[choice-alpha-clamp]");
-    if ((aal_px(100, 50) & 0x00FFFFFFu) != 0x00FFFFFFu) {
-        fprintf(stderr, "aa_line[choice-alpha-clamp]: pixel (100,50) is %08x, the rule's alpha 0 draws it\n",
-                aal_px(100, 50));
-        expect(0, "aa_line[choice-alpha-clamp]", "a coverage alpha below 0 was not clamped to 0");
+    aal_end("aa_line[choice-row-grid]");
+    if ((aal_px(100, 51) & 0xFFu) != 8u || (aal_px(100, 50) & 0x00FFFFFFu) != 0u) {
+        fprintf(stderr, "aa_line[choice-row-grid]: pixel (100,51) is %08x and (100,50) %08x, the rule draws the "
+                        "first with alpha 8\n", aal_px(100, 51), aal_px(100, 50));
+        expect(0, "aa_line[choice-row-grid]", "a line's row and coverage do not come from the same line");
     }
     /* 0x25 reads its bit 0 alone, as the other enables do: 2 leaves antialiasing off */
     aal_fill(aal_black, 272);
@@ -3113,15 +6244,19 @@ static void expect_full_coverage(const char *scenario, const GeCpuProfileStats *
            scenario, "rejects and a skipped sprite-corner decode");
     /* The vertex cache serves the scene's repeated triangle vertices: the fan's shared first
      * vertex and the indexed strip's repeated index 0, plus, without the strip cache, every
-     * strip vertex after the first triangle (see build_lists). */
-    expect(s->primitive_profile_vertex_cache_hits == (!vertex_cache ? 0u : strip_cache ? 5u : 15u),
+     * strip vertex after the first triangle (see build_lists). Of the strip a type 7 goes on with,
+     * those are the 3 repeats among the command's own 3 vertices: the 2 kept from the command before
+     * are not read again. */
+    expect(s->primitive_profile_vertex_cache_hits == (!vertex_cache ? 0u : strip_cache ? 5u : 18u),
            scenario, "vertex cache hits are the scene's repeated triangle vertices");
+    /* Without the strip cache every reference decodes a vertex, except the 5 references to vertices that
+     * an earlier command left for a type 7: 3 in the strip, 1 in the line strip, 1 in the sprite. */
     expect(strip_cache ? (s->primitive_profile_strip_cache_commands > 0 &&
                           s->strip_vertices_reused > 0 &&
                           s->primitive_profile_vertex_references > s->primitive_profile_vertices)
                        : (s->primitive_profile_strip_cache_commands == 0 &&
                           s->strip_vertices_reused == 0 &&
-                          s->primitive_profile_vertex_references == s->primitive_profile_vertices),
+                          s->primitive_profile_vertex_references == s->primitive_profile_vertices + 5u),
            scenario, "strip-cache population matches the cache switch");
     for (unsigned i = 0; i < GE_PRIM_PROFILE_PHASE_COUNT; i++)
         expect(s->primitive_profile_phase[i].calls > 0 && s->primitive_profile_eligible[i] > 0,
@@ -3990,12 +7125,12 @@ static void test_ge_bounding_box_branch(void) {
         { "partial",   VT_TRANSFORM, box_on,    16, 0, 0, 0 },   /* box_on then box_right */
         { "indexed",   VT_TRANSFORM | VT_INDEX8, box_on, 8, 0, 0, 1 },
         { "stalled",   VT_TRANSFORM, box_right,  8, 0, 1, 1 },
+        { "zero",      VT_TRANSFORM, box_right,  0, 0, 0, 1 },
         /* UNMEASURED on the PSP, so the object runs (the behaviour before BJUMP was
-         * emulated): no single edge, a corner behind the eye, through mode, zero count. */
+         * emulated): no single edge, a corner behind the eye, through mode. */
         { "spans",     VT_TRANSFORM, box_spans,  8, 0, 0, 0 },
         { "behind",    VT_TRANSFORM, box_behind, 8, 0, 0, 0 },
         { "through",   BBOX_THROUGH16, box_through, 2, 0, 0, 0 },
-        { "zero",      VT_TRANSFORM, box_right,  0, 0, 0, 0 },
         /* Vertices past the end of guest memory: no test is possible, so the object runs. */
         { "outside",   VT_TRANSFORM, 0x0BFFFFF0u, 8, 0, 0, 0 },
     };
@@ -4053,6 +7188,232 @@ static void test_ge_bounding_box_branch(void) {
     }
     ge_set_gpu_hooks(NULL);
     printf("BBOX cases=%u (software and GPU hooks)\n", (unsigned)(sizeof cases / sizeof cases[0]));
+}
+
+/* The rows of the public PSP recordings pspautotests gpu/bounding count.expected and
+ * planes.expected (#5778), each under its own name: the box, then a BJUMP past a red sprite. */
+#define BBOX_REC_VERTS  0x08700000u          /* up to 0xFFFF positions of three floats */
+
+static void bbox_rec_vertex(uint32_t i, float x, float y, float z) {
+    const float p[3] = { x, y, z };
+    memcpy(SR_HOST(BBOX_REC_VERTS + i * 12u), p, sizeof p);
+}
+
+/* `proj` NULL keeps emit_setup's perspective. */
+static void bbox_rec_run(const char *group, const char *row, const float *proj, int clip,
+                         uint32_t count, int skip) {
+    GeGpuHooks hooks;
+    memset(&hooks, 0, sizeof hooks);
+    hooks.tri = hook_tri; hooks.sprite = hook_sprite; hooks.line = hook_line;
+    hooks.point = hook_point; hooks.flush = hook_flush; hooks.vram_dirty = hook_vram_dirty;
+    for (int hooked = 0; hooked < 2; hooked++) {
+        char name[128];
+        snprintf(name, sizeof name, "bbox_%s[%s] %s", group, row, hooked ? "gpu_hooks" : "software");
+        s_pc = LIST_BBOX;
+        emit_setup();
+        W(0x9C, BBOX_FB_A & 0xFFFFFFu); W(0x9D, 512u); W(0xD2, 3u);
+        W(0x1D, 0); W(0x1F, 0); W(0x20, 0); W(0x21, 0); W(0x22, 0);   /* cull, fog, dither, */
+        W(0x24, 0); W(0x27, 0); W(0x28, 0); W(0xD3, 0);               /* blend, tests, logic op, */
+        W(0xE8, 0); W(0xE9, 0);                                       /* clear mode, masks off */
+        if (proj) matrix(0x3E, 0x3F, proj, 16);
+        W(0x1C, clip ? 1u : 0u);
+        W(0x12, 3u << 7);
+        W(0x10, (BBOX_REC_VERTS >> 8) & 0x0F0000u);
+        W(0x01, BBOX_REC_VERTS & 0xFFFFFFu);
+        W(0x07, count);
+        W(0x09, (s_pc + 16u) & 0xFFFFFFu);                            /* BJUMP past the PRIM */
+        W(0x12, BBOX_THROUGH16);
+        prim(6u, 2u, BBOX_SPRITES);
+        W(0x0F, 0); W(0x0C, 0);
+        MEM_W32(bbox_px(BBOX_FB_A, 11u, 11u), BBOX_SENTINEL);
+        ge_set_gpu_hooks(hooked ? &hooks : NULL);
+        unsigned hook_prims = s_hook_prims;
+        expect(ge_run_list(LIST_BBOX, 0) == 0, name, "list did not reach END");
+        expect(g_ge_prim_count == (skip ? 0ul : 1ul), name,
+               skip ? "the object of a box that is not visible ran"
+                    : "the object of a visible box was skipped");
+        if (hooked)
+            expect(s_hook_prims - hook_prims == (skip ? 0u : 1u), name,
+                   "GPU hooks did not receive the same primitives");
+        else
+            expect(MEM_R32(bbox_px(BBOX_FB_A, 11u, 11u)) == (skip ? BBOX_SENTINEL : BBOX_RED), name,
+                   "the object's pixel does not match the box's answer");
+    }
+    ge_set_gpu_hooks(NULL);
+}
+
+static void test_ge_bounding_box_recordings(void) {
+    uint32_t v = depth_test_vertex(BBOX_SPRITES, 10u, 10u, 0u, BBOX_RED);
+    (void)depth_test_vertex(v, 14u, 14u, 0u, BBOX_RED);
+
+    /* count.expected: `count` vertices at the centre of the screen (inside) or at -999 on every
+     * axis, `swapped` of them from `from` on the other way round. */
+    static const struct { const char *row; uint32_t count; int inside; uint32_t from, swapped; int skip; } counts[] = {
+        { "Single inside", 1u, 1, 0u, 0u, 0 },
+        { "Single outside", 1u, 0, 0u, 0u, 1 },
+        { "Zero", 0u, 1, 0u, 0u, 1 },
+        { "0x100 inside", 0x100u, 1, 0u, 0u, 0 },
+        { "0x100 outside", 0x100u, 0, 0u, 0u, 1 },
+        { "0x1000 inside", 0x1000u, 1, 0u, 0u, 0 },
+        { "0x1000 outside", 0x1000u, 0, 0u, 0u, 1 },
+        { "0xFFFF inside", 0xFFFFu, 1, 0u, 0u, 0 },
+        { "0xFFFF outside", 0xFFFFu, 0, 0u, 0u, 1 },
+        { "0x10000 inside", 0x10000u, 1, 0u, 0u, 1 },
+        { "0x10000 outside", 0x10000u, 0, 0u, 0u, 1 },
+        { "0x10100 inside", 0x10100u, 1, 0u, 0u, 0 },
+        { "0x10100 outside", 0x10100u, 0, 0u, 0u, 1 },
+        { "0xFF outside, 0xFF00 inside", 0xFFFFu, 0, 0xFFu, 0xFF00u, 0 },
+        { "0x100 outside, 0xFEFF inside", 0xFFFFu, 0, 0x100u, 0xFEFFu, 0 },
+        { "0x101 outside, 0xFEFE inside", 0xFFFFu, 0, 0x101u, 0xFEFEu, 0 },
+        { "0xE00 outside, 0x100 inside, 0x100 outside", 0x1000u, 0, 0xE00u, 0x100u, 0 },
+        { "0xE00 outside, 1 inside, 0x1FF outside", 0x1000u, 0, 0xE00u, 1u, 0 },
+        { "0xEFF outside, 1 inside, 0x100 outside", 0x1000u, 0, 0xEFFu, 1u, 0 },
+        { "0xF00 outside, 1 inside, 0xFF outside", 0x1000u, 0, 0xF00u, 1u, 1 },
+        { "0x1E00 outside, 0x100 inside, 0x100 outside", 0x2000u, 0, 0x1E00u, 0x100u, 0 },
+        { "0x1DFF outside, 1 inside, 0x200 outside", 0x2000u, 0, 0x1DFFu, 1u, 1 },
+        { "0x1E00 outside, 1 inside, 0x1FF outside", 0x2000u, 0, 0x1E00u, 1u, 0 },
+        { "0x1EFF outside, 1 inside, 0x100 outside", 0x2000u, 0, 0x1EFFu, 1u, 0 },
+        { "0x1F00 outside, 1 inside, 0xFF outside", 0x2000u, 0, 0x1F00u, 1u, 1 },
+        { "0x100 inside, last outside", 0x100u, 1, 0xFFu, 1u, 0 },
+        { "0x100 outside, last inside", 0x100u, 0, 0xFFu, 1u, 0 },
+        { "0x101 inside, last outside", 0x101u, 1, 0x100u, 1u, 0 },
+        { "0x101 outside, last inside", 0x101u, 0, 0x100u, 1u, 1 },
+        { "1 inside, 0x100 outside", 0x101u, 1, 1u, 0x100u, 0 },
+        { "1 outside, 0x100 inside", 0x101u, 0, 1u, 0x100u, 1 },
+        { "0xFFFF inside, last outside", 0xFFFFu, 1, 0xFFFEu, 1u, 0 },
+        { "0xFFFF outside, last inside", 0xFFFFu, 0, 0xFFFEu, 1u, 1 },
+        /* The names of these two say the reverse of what the recorded program sent: one vertex
+         * outside, all others inside. */
+        { "0xFDFE outside, 1 inside, 0x200 outside", 0xFFFFu, 1, 0xFDFEu, 1u, 0 },
+        { "0xFDFF outside, 1 inside, 0x1FF outside", 0xFFFFu, 1, 0xFDFFu, 1u, 0 },
+    };
+    float proj[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    for (size_t k = 0; k < sizeof counts / sizeof counts[0]; k++) {
+        /* The program's array holds as many vertices as the count it names, 0x10000 included. */
+        for (uint32_t i = 0; i < counts[k].count; i++) {
+            int swap = i >= counts[k].from && i - counts[k].from < counts[k].swapped;
+            float p = counts[k].inside != swap ? 0.0f : -999.0f;
+            bbox_rec_vertex(i, p, p, p);
+        }
+        bbox_rec_run("count", counts[k].row, proj, 1, counts[k].count, counts[k].skip);
+    }
+
+    /* planes.expected: one vertex at (1, 1, 1) and an identity projection with one diagonal entry
+     * changed. */
+    static const struct { const char *row; int axis; float value; int clip; int skip; } planes[] = {
+        { "X outside negative", 0, -1.01f, 1, 1 },
+        { "X inside negative", 0, -1.0f, 1, 0 },
+        { "X inside positive", 0, 1.0f, 1, 0 },
+        { "X outside positive", 0, 1.01f, 1, 1 },
+        { "Y outside negative", 1, -1.01f, 1, 1 },
+        { "Y inside negative", 1, -1.0f, 1, 0 },
+        { "Y inside positive", 1, 1.0f, 1, 0 },
+        { "Y outside positive", 1, 1.01f, 1, 1 },
+        { "Z outside negative, clamp", 2, -1.01f, 1, 1 },
+        { "Z inside negative, clamp", 2, -1.0f, 1, 0 },
+        { "Z inside positive, clamp", 2, 1.0f, 1, 0 },
+        { "Z outside positive, clamp", 2, 1.01f, 1, 1 },
+        { "Z inside very negative, noclamp", 2, -65535.999f, 0, 0 },
+        { "Z inside negative, noclamp", 2, -1.0f, 0, 0 },
+        { "Z inside positive, noclamp", 2, 1.0f, 0, 0 },
+        { "Z inside very positive, noclamp", 2, 65535.999f, 0, 0 },
+        { "W outside negative", 3, -0.01f, 1, 1 },
+        { "W inside negative", 3, -0.0f, 1, 1 },
+        { "W inside positive", 3, 1.0f, 1, 0 },
+        { "W inside very positive", 3, 65535.999f, 1, 0 },
+    };
+    for (size_t k = 0; k < sizeof planes / sizeof planes[0]; k++) {
+        bbox_rec_vertex(0u, 1.0f, 1.0f, 1.0f);
+        proj[planes[k].axis * 5] = planes[k].value;
+        bbox_rec_run("planes", planes[k].row, proj, planes[k].clip, 1u, planes[k].skip);
+        proj[planes[k].axis * 5] = 1.0f;
+    }
+
+    /* Not in the recordings: whole boxes under a perspective with near 1 and far 100, half of the
+     * corners at depth `a` and half at depth `b`. A box is skipped only when all of it is past one
+     * plane, and never on a case the recordings leave open. */
+    static const struct { const char *name; float a, b; int clip; int skip; } boxes[] = {
+        { "past-far", -110.0f, -120.0f, 1, 1 },
+        { "past-far-clip-off", -110.0f, -120.0f, 0, 0 },
+        { "across-far", -90.0f, -120.0f, 1, 0 },
+        { "before-near", -0.2f, -0.8f, 1, 1 },
+        { "before-near-clip-off", -0.2f, -0.8f, 0, 0 },
+        { "across-near", -0.5f, -2.0f, 1, 0 },
+        { "near-to-far", -0.5f, -120.0f, 1, 0 },
+        { "around-camera", 5.0f, -5.0f, 1, 0 },
+        { "behind-camera", 5.0f, 6.0f, 1, 1 },
+        { "behind-camera-clip-off", 5.0f, 6.0f, 0, 0 },
+    };
+    for (size_t k = 0; k < sizeof boxes / sizeof boxes[0]; k++) {
+        for (uint32_t i = 0; i < 8u; i++)
+            bbox_rec_vertex(i, (i & 1u) ? 0.1f : -0.1f, (i & 2u) ? 0.1f : -0.1f,
+                            (i & 4u) ? boxes[k].b : boxes[k].a);
+        bbox_rec_run("whole", boxes[k].name, NULL, boxes[k].clip, 8u, boxes[k].skip);
+    }
+    printf("BBOX_RECORDINGS count=%u planes=%u whole=%u (software and GPU hooks)\n",
+           (unsigned)(sizeof counts / sizeof counts[0]), (unsigned)(sizeof planes / sizeof planes[0]),
+           (unsigned)(sizeof boxes / sizeof boxes[0]));
+}
+
+/* #5690: BOUNDINGBOX uses up its vertices as a draw does. Each row is one box and how far a PSP moved
+ * VADDR and IADDR over it (pspautotests gpu/bounding/vertexaddr.expected); then a box and a sprite
+ * share one vertex array with VADDR set once, and the sprite is drawn from the vertices after the
+ * box's. */
+static void test_ge_bounding_box_advance(void) {
+    static const struct { const char *name; uint32_t vtype; uint32_t count, vertices, indices; } cases[] = {
+        {"float", 3u << 7, 1u, 12u, 0u},
+        {"s16", 2u << 7, 1u, 6u, 0u},
+        {"s8", 1u << 7, 1u, 3u, 0u},
+        {"through", (3u << 7) | (1u << 23), 1u, 12u, 0u},
+        {"normal-texcoord-s8", (1u << 7) | (1u << 5) | 1u, 1u, 8u, 0u},
+        {"weights-8", 3u | (7u << 2) | (3u << 5) | (3u << 7) | (3u << 9) | (7u << 14), 1u, 68u, 0u},
+        {"morphs-8", 3u | (7u << 2) | (3u << 5) | (3u << 7) | (3u << 9) | (7u << 18), 1u, 320u, 0u},
+        {"weights-and-morphs", 3u | (7u << 2) | (3u << 5) | (3u << 7) | (3u << 9) | (7u << 14) | (7u << 18), 1u,
+         544u, 0u},
+        {"index16", (3u << 7) | (2u << 11), 64u, 0u, 128u},
+        {"index8", (3u << 7) | (1u << 11), 64u, 0u, 64u},
+        {"index32", (3u << 7) | (3u << 11), 64u, 0u, 256u},
+    };
+    memset(SR_HOST(BBOX_VERTS), 0, 0x400u);
+    memset(SR_HOST(BBOX_INDICES), 0, 0x100u);
+    for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        char name[64];
+        snprintf(name, sizeof name, "bbox_advance[%s]", cases[k].name);
+        s_pc = LIST_BBOX;
+        emit_setup();
+        W(0x12, cases[k].vtype);
+        W(0x01, BBOX_VERTS & 0xFFFFFFu);
+        W(0x02, BBOX_INDICES & 0xFFFFFFu);
+        W(0x07, cases[k].count);
+        W(0x0F, 0); W(0x0C, 0);
+        run_list(LIST_BBOX, name);
+        const GeState *g = ge_state_ptr();
+        if (g->vaddr != BBOX_VERTS + cases[k].vertices || g->iaddr != BBOX_INDICES + cases[k].indices) {
+            fprintf(stderr, "%s: VADDR moved by %d and IADDR by %d, recorded %u and %u\n", name,
+                    (int)(g->vaddr - BBOX_VERTS), (int)(g->iaddr - BBOX_INDICES), cases[k].vertices, cases[k].indices);
+            expect(0, name, "BOUNDINGBOX did not use up its vertices as a PSP does");
+        }
+    }
+
+    uint32_t v = depth_test_vertex(BBOX_SPRITES, 10u, 10u, 0u, BBOX_RED);   /* the box */
+    v = depth_test_vertex(v, 14u, 14u, 0u, BBOX_RED);
+    v = depth_test_vertex(v, 30u, 10u, 0u, BBOX_GREEN);                     /* the object */
+    (void)depth_test_vertex(v, 34u, 14u, 0u, BBOX_GREEN);
+    MEM_W32(bbox_px(BBOX_FB_A, 11u, 11u), BBOX_SENTINEL);
+    MEM_W32(bbox_px(BBOX_FB_A, 31u, 11u), BBOX_SENTINEL);
+    s_pc = LIST_BBOX;
+    emit_setup();
+    W(0x9C, BBOX_FB_A & 0xFFFFFFu); W(0x9D, 512u); W(0xD2, 3u);
+    W(0x21, 0); W(0x22, 0); W(0x24, 0); W(0x27, 0); W(0x28, 0); W(0xD3, 0); W(0xE8, 0); W(0xE9, 0);
+    W(0x12, BBOX_THROUGH16);
+    W(0x01, BBOX_SPRITES & 0xFFFFFFu);
+    W(0x07, 2u);
+    W(0x04, (6u << 16) | 2u);
+    W(0x0F, 0); W(0x0C, 0);
+    run_list(LIST_BBOX, "bbox_advance[draw]");
+    expect(MEM_R32(bbox_px(BBOX_FB_A, 31u, 11u)) == BBOX_GREEN &&
+           MEM_R32(bbox_px(BBOX_FB_A, 11u, 11u)) == BBOX_SENTINEL, "bbox_advance[draw]",
+           "the draw after a box did not go on after the box's vertices");
 }
 
 /* ---- Render-state motion tap (#2081) on the production GE object ----
@@ -4184,7 +7545,7 @@ static void build_motion_list(int flags, int frame) {
     wide_matrix(0x3E, ident44, 16);
     W(0x42, f24(240.0f));
     W(0x43, f24(-136.0f));
-    W(0x44, f24(-16000.0f));
+    W(0x44, f24(-16001.0f));
     W(0x45, f24(2048.0f));
     W(0x46, f24(2048.0f));
     W(0x47, f24(32768.0f));
@@ -4447,7 +7808,7 @@ static int motion_hook_wing_sprite(uint32_t fb, int x0, int x1, const GeVtx *p0,
 static void motion_hook_flush(const char *reason) { (void)reason; }
 static void motion_hook_vram_dirty(uint32_t addr, uint32_t bytes) { (void)addr; (void)bytes; }
 
-static const float k_motion_viewport[6] = { 240.0f, -136.0f, -16000.0f, 2048.0f, 2048.0f, 32768.0f };
+static const float k_motion_viewport[6] = { 240.0f, -136.0f, -16001.0f, 2048.0f, 2048.0f, 32768.0f };
 
 /* The store after frame `frame` of the list: the PRIMs, references, triangles and decisions. */
 static void motion_expect_store(const MotionTapFrame *f, int flags, int frame) {
@@ -4688,18 +8049,21 @@ static void test_ge_motion_tap(void) {
     motion_expect_store(f, MS_UNNAMED, 0);
 
     /* Two frames, matched, and frame B built at t = 1 against what ge.c handed over for it: the
-     * list with the transform-mode sprites (MS_SPRITE3D), that list again with Fill on, and the
-     * list as it is, which the checks after the loop use. With Fill on the stand-in also takes
-     * the wing hooks, and no primitive may be current during a wing copy. */
+     * list with the transform-mode sprites (MS_SPRITE3D), that list again with Fill on, once more
+     * with the whole depth of the 32-bit depth buffer (g_ge_whole_depth), and the list as it is,
+     * which the checks after the loop use. With Fill on the stand-in also takes the wing hooks, and
+     * no primitive may be current during a wing copy. */
     MotionMatchFrame ma, mb;
     MotionMatchParams params;
     MotionMatchResult match;
     MotionTapView vb;
     int32_t pair[8];
     const MotionBuildResult *res = motion_build_result(build);
-    unsigned checked = 0, fans = 0;
-    static const struct { int flags, wing; } runs[3] = { { MS_SPRITE3D, 0 }, { MS_SPRITE3D, 64 }, { 0, 0 } };
-    for (int run = 0; run < 3; run++) {
+    unsigned checked = 0, fans = 0, parts = 0;
+    static const struct { int flags, wing, whole; } runs[4] = {
+        { MS_SPRITE3D, 0, 0 }, { MS_SPRITE3D, 64, 0 }, { MS_SPRITE3D, 0, 1 }, { 0, 0, 0 },
+    };
+    for (int run = 0; run < 4; run++) {
         const int rflags = runs[run].flags, sprite3d = (rflags & MS_SPRITE3D) != 0;
         const uint32_t nlisted = sprite3d ? 6u : 5u;
         hooks.wing_tri = runs[run].wing ? motion_hook_wing_tri : NULL;
@@ -4710,6 +8074,7 @@ static void test_ge_motion_tap(void) {
             ge_wide_note_display(MOTION_VRAM);
         }
         ge_set_gpu_hooks(&hooks);
+        g_ge_whole_depth = runs[run].whole;
         motion_tap_frame_reset(fa);
         motion_tap_frame_reset(fb);
         s_motion_store = fa;
@@ -4722,6 +8087,7 @@ static void test_ge_motion_tap(void) {
         motion_run(rflags, 1, on);
         ge_motion_tap_set(NULL);
         ge_set_gpu_hooks(NULL);
+        g_ge_whole_depth = 0;
         if (runs[run].wing) {
             expect(s_motion_wing_calls > 0u && s_motion_wing_current == 0u, "motion_tap",
                    "Fill copied primitives into a wing, and no wing copy was taken for the primitive it copies");
@@ -4754,12 +8120,13 @@ static void test_ge_motion_tap(void) {
          * moved. The dropped transform-mode sprite did not move either, so it is nothing. */
         expect(res->built == (sprite3d ? 8u : 7u) && res->copied == 2u, "motion_tap",
                "the moving primitives are built, two are B's own");
-        checked = fans = 0;
+        checked = fans = parts = 0;
         for (unsigned i = 0; i < s_motion_nseen && i < 64u; i++) {
             const MotionSeen *s = &s_motion_seen[i];
             MotionBuiltVert sub[3], out[3];
             expect(s->current, "motion_tap", "every primitive of frame B has a source");
             if (!s->current) continue;
+            for (int c = 0; c < s->n; c++) parts += s->v[c].z != floorf(s->v[c].z);
             const int kind = motion_build_prim(build, s->cur.tri, 1.0f, out, NULL);
             if (s->cur.kind == MOTION_CUR_FAN) {
                 expect(kind == MOTION_ITEM_COPY_B, "motion_tap", "a still near-clipped triangle's pieces are B's own");
@@ -4786,9 +8153,10 @@ static void test_ge_motion_tap(void) {
         }
         expect(checked == (sprite3d ? 8u : 7u) && fans == 2u && res->t1_mismatch == 0u && res->why == 0u, "motion_tap",
                "every moving primitive was compared at t = 1");
+        expect((parts != 0u) == runs[run].whole, "motion_tap", "only the whole depth has parts of a step in this list");
     }
     /* Halfway: the quad's first vertex at clip x 0.25 + 0.1875, screen x 345; the sprite's
-     * corners at 301.5 and 342, floored. */
+     * corners at 301.5 and 342: pixels 301 to 341. */
     MotionBuiltVert out[3];
     expect(motion_build_prim(build, vb.prims[2].first_tri, 0.5f, out, NULL) == MOTION_ITEM_BUILT &&
            out[0].x == 345.0f && out[0].y == 170.0f && out[0].rw == 1.0f, "motion_tap",
@@ -4799,12 +8167,12 @@ static void test_ge_motion_tap(void) {
     /* Frame B again, with the Bezier patch drawn as triangles, lines and points, then with an
      * immediate-mode triangle, line and point: ge.c draws them with no PRIM, so nothing places
      * them in the frame between, and the plan refuses it. The patch is one quad: two
-     * triangles, three lines or one point. */
+     * triangles, three lines or four points. */
     static const struct { int flags; const char *what; uint32_t unnamed; } legs[6] = {
         { MS_PATCH, "a Bezier patch", 2u },
         { MS_IMMEDIATE, "an immediate-mode triangle", 1u },
         { MS_PATCH_LINES, "a Bezier patch drawn as lines", 3u },
-        { MS_PATCH_POINTS, "a Bezier patch drawn as points", 1u },
+        { MS_PATCH_POINTS, "a Bezier patch drawn as points", 4u },
         { MS_IMM_LINE, "an immediate-mode line", 1u },
         { MS_IMM_POINT, "an immediate-mode point", 1u },
     };
@@ -4922,10 +8290,18 @@ static void bench_workload(const char *name, uint32_t list, uint32_t prims, uint
     free(samples);
 }
 
-static int bench_main(uint32_t rounds) {
+static void bench_frontend(uint32_t rounds, int wide);
+
+static int bench_main(uint32_t rounds, int frontend) {
     uint8_t *arena = (uint8_t *)calloc(0x0c000000u, 1);
     if (!arena) return 2;
     g_mem = arena + 0x08000000u;
+    if (frontend) {
+        bench_frontend(rounds, 0);
+        bench_frontend(rounds, 1);
+        free(arena);
+        return s_failures ? 1 : 0;
+    }
     build_lists();
     bench_build_list();
 #ifdef SR_FLIGHT_RECORDER_LINKED
@@ -5051,7 +8427,8 @@ static void vc_state(void) {
     static const float perspective[16] = {
         1, 0, 0, 0,  0, 1, 0, 0,  0, 0, -101.0f / 99.0f, -1,  0, 0, -200.0f / 99.0f, 0,
     };
-    static const float tgen[12] = { 0.31f, 0.05f, 0, -0.04f, 0.27f, 0, 0.11f, 0.09f, 1, 0.5f, 0.25f, 0 };
+    /* q = -z, above 0 for the vertices drawn: below it every pixel shows one texel (#5673). */
+    static const float tgen[12] = { 0.31f, 0.05f, 0, -0.04f, 0.27f, 0, 0.11f, 0.09f, -1, 0.5f, 0.25f, 0 };
     static const float bones[24] = {
         1, 0, 0,  0, 1, 0,  0, 0, 1,  0, 0, 0,
         0.9f, 0.2f, 0,  -0.2f, 0.9f, 0,  0, 0, 1,  0.1f, -0.05f, 0.2f,
@@ -5136,8 +8513,8 @@ static void vc_build_indices(void) {
     uint16_t q[96];
     unsigned n = vc_quads(1, 4, 2, 4, q);                  /* 32 triangles, 25 vertices */
     for (unsigned i = 0; i < n; i++) s_vc_u8_list[i] = (uint8_t)q[i];
-    /* u16: grid quads over vertices 0-31, then triangles over 256-282, whose slots are those
-     * of 0-26: a cache that ignored the address would hand back grid vertices. */
+    /* u16: grid quads over vertices 0-31, then triangles over 256-282, which share slots
+     * with the grid. A cache that ignored the address would hand back grid vertices. */
     n = vc_quads(0, 1, 0, 15, s_vc_u16_list);              /* 90 indices */
     for (unsigned j = 0; j < 12u; j++) {
         s_vc_u16_list[n++] = (uint16_t)(256u + j);
@@ -5436,7 +8813,7 @@ static void vc_change_bones(void) {
     matrix(0x2A, 0x2B, bones, 24);
 }
 static void vc_change_texgen(void) {
-    static const float tgen[12] = { -0.2f, 0.4f, 0, 0.3f, 0.1f, 0, 0.05f, -0.2f, 1, 0.1f, 0.6f, 0 };
+    static const float tgen[12] = { -0.2f, 0.4f, 0, 0.3f, 0.1f, 0, 0.05f, -0.2f, -1, 0.1f, 0.6f, 0 };
     matrix(0x40, 0x41, tgen, 12);
 }
 static void vc_change_viewport(void) { W(0x42, f24(48.0f)); W(0x43, f24(-52.0f)); }
@@ -5779,7 +9156,15 @@ static void lw_bones(unsigned k) {
 }
 
 /* The skinned case's list at LW_LIST, its sub-lists and indices. */
-static void lw_build_skinned(void) {
+static void lw_build_skinned(int wide) {
+    /* In the wide layout the same second row is 256 vertices from the first.
+     * Both grids have 64 KiB each. Even the larger copy ends at 496 * 88 bytes. */
+    if (wide) {
+        memcpy(SR_HOST(VC_PLAIN + 256u * VC_PLAIN_STRIDE), SR_HOST(VC_PLAIN + 16u * VC_PLAIN_STRIDE),
+               240u * VC_PLAIN_STRIDE);
+        memcpy(SR_HOST(VC_SKIN + 256u * 2u * VC_SKIN_ONE), SR_HOST(VC_SKIN + 16u * 2u * VC_SKIN_ONE),
+               240u * 2u * VC_SKIN_ONE);
+    }
     s_pc = LW_VSUB;
     W(0x63, f24(-0.6f)); W(0x64, f24(0.4f)); W(0x65, f24(-1.5f));   /* light 0 position */
     W(0x93, 0x30C060);                                             /* light 1 diffuse */
@@ -5804,6 +9189,9 @@ static void lw_build_skinned(void) {
             uint16_t q[12];
             uint32_t ia = LW_INDICES + k * 32u;
             unsigned n = vc_quads(r, 1u, c, 2u, q);
+            if (wide)
+                for (unsigned i = 0; i < n; i++)
+                    if (q[i] >= (r + 1u) * 16u) q[i] += 240u;
             memcpy(SR_HOST(ia), q, n * 2u);
             W(0x12, (k % 2u ? VT_VC_SKIN : VT_VC_PLAIN) | VT_INDEX16);
             W(0x02, ia & 0xFFFFFFu);
@@ -5823,7 +9211,7 @@ static void lw_run_skinned(int window, int hooked, uint32_t *fb, uint16_t *zb, G
     env_set("SR_GE_LIST_WINDOW_DISABLE", window ? NULL : "1");
     ge_list_window_reload_env();
     vc_clear();
-    lw_build_skinned();   /* after the clear: its depth switch writes back the last surface */
+    lw_build_skinned(0);   /* after the clear: its depth switch writes back the last surface */
     if (hooked) ge_set_gpu_hooks(&hooks);
     unsigned long w0 = g_ge_list_vram_words, c0 = g_ge_list_vram_checks;
     expect(ge_run_list(LW_LIST, 0) == 0, "list_window[skinned]", "list did not reach END");
@@ -5834,7 +9222,7 @@ static void lw_run_skinned(int window, int hooked, uint32_t *fb, uint16_t *zb, G
     memcpy(state, ge_state_ptr(), sizeof *state);
 }
 
-static void test_ge_list_window_skinned(void) {
+static void test_ge_list_window_skinned(int strip_cache) {
     enum { PIXELS = 128 * 128 };
     uint32_t *fb = (uint32_t *)malloc((size_t)4u * PIXELS * 4u);
     uint16_t *zb = (uint16_t *)malloc((size_t)4u * PIXELS * 2u);
@@ -5879,6 +9267,20 @@ static void test_ge_list_window_skinned(void) {
                name, words[on], checks[on], checks[off], drawn, fb_diff + z_diff);
     }
     expect(s_lw_reads > 0u, "list_window[skinned-backend]", "the backend stand-in was never asked");
+    /* #6164. Each of 107 indexed draws has six distinct corners. With the rolling pair
+     * off, the vertex cache also sees each of the 53 strips of eight vertices. */
+    vc_clear();
+    lw_build_skinned(1);
+    unsigned long before = g_ge_vertex_cache_misses;
+    run_list(LW_LIST, "vertex[rows]");
+    unsigned long misses = g_ge_vertex_cache_misses - before;
+    unsigned limit = 107u * 6u + (strip_cache ? 0u : 53u * 8u);
+    char what[96];
+    snprintf(what, sizeof what, "%lu transforms for %u distinct corners", misses, limit);
+    expect(misses == limit, "vertex[rows]", what);
+    vc_snap(fb + PIXELS, zb + PIXELS);
+    expect(!memcmp(fb, fb + PIXELS, PIXELS * sizeof *fb) && !memcmp(zb, zb + PIXELS, PIXELS * sizeof *zb),
+           "vertex[rows]", "moving the second row changed colour or depth");
     free(fb); free(zb); free(state);
 }
 
@@ -6123,6 +9525,61 @@ static void test_ge_list_window_backend(void) {
     ge_list_window_reload_env();
 }
 
+/* #3267. The oracle is ge.c's scalar read path. A clear leaves depth in software.
+ * The backend stand-in owns just the last field and padding of the other vertex. */
+static void test_vertex_vram_reads(void) {
+    GeGpuHooks hooks = { .tri = hook_tri, .vram_read = lwb_vram_read,
+                         .vram_read_quiet = lwb_vram_quiet, .vram_pending = lwb_vram_pending };
+    for (int queued = 0; queued <= 1; queued++) {
+        const char *name = queued ? "vertex[queued-tail]" : "vertex[software-depth]";
+        uint32_t base = queued ? LWB_LIST : VC_ZB - 24u;
+        depth_test_vertex(base + 24u, 8, 8, 123, LW_RED);
+        vc_clear();
+        expect(raw_depth_word(base + 32u) == 123, name, "stale depth missing");
+        s_pc = VC_LIST;
+        W(0x10, 0x040000); W(0x12, VT_LW_SPRITE); W(0x23, 0);
+        prim(3, 3, base);
+        W(0x0C, 0);
+        s_hook_prims = 0;
+        ge_set_gpu_hooks(&hooks);
+        if (queued) {
+            s_lwb_word = base + 32u;
+            lwb_arm();
+        }
+        run_list(VC_LIST, name);
+        ge_set_gpu_hooks(NULL);
+        expect(s_hook_prims == 1 && s_hook_last_tri_c.z == (queued ? (float)LWB_FRESH : 0.0f),
+               name, "the vertex used stale depth");
+    }
+}
+
+/* Time 6400 small draws per round. Stop at the triangle hook, before rasterization. */
+static void bench_frontend(uint32_t rounds, int wide) {
+    GeGpuHooks hooks = { .tri = hook_tri };
+    configure(NULL, NULL, NULL, NULL);
+    if (!wide) vc_fill();
+    vc_clear();
+    lw_build_skinned(wide);
+    ge_set_gpu_hooks(&hooks);
+    s_hook_prims = 0;
+    run_list(LW_LIST, "frontend");
+    unsigned triangles = s_hook_prims;
+    expect(triangles >= 600, "frontend", "too few triangles reached the hook");
+    for (uint32_t r = 0; r < rounds; r++) {
+        s_hook_prims = 0;
+        unsigned long checks = g_ge_list_vram_checks;
+        uint64_t start = bench_now_ns();
+        for (unsigned i = 0; i < BENCH_RUNS_PER_ROUND; i++) run_list(LW_LIST, "frontend");
+        uint64_t elapsed = bench_now_ns() - start;
+        expect(s_hook_prims == triangles * BENCH_RUNS_PER_ROUND, "frontend", "triangle count changed");
+        expect(g_ge_list_vram_checks - checks <= 200u * BENCH_RUNS_PER_ROUND,
+               "frontend", "more than 200 list checks per 160 draws");
+        printf("GE_FRONTEND stride=%d draws=%u triangles=%u ns=%" PRIu64 "\n",
+               wide ? 256 : 16, 160u * BENCH_RUNS_PER_ROUND, s_hook_prims, elapsed);
+    }
+    ge_set_gpu_hooks(NULL);
+}
+
 static void test_ge_vertex_cache_benchmark(void) {
     const char *tmp = getenv("TMPDIR");
     if (!tmp || !*tmp) tmp = getenv("TEMP");
@@ -6171,15 +9628,50 @@ static void test_ge_vertex_cache_benchmark(void) {
     remove(path);
 }
 
+#include "ge_public_recordings.h"
+
+static int dc_submit(uint32_t list, int depth) {
+    (void)depth;
+    return ge_run_list(list, 0) == 0;
+}
+
+static int tr_submit(unsigned format) {
+    (void)format;
+    return ge_run_list(TR_LIST, 0) == 0;
+}
+
+/* #2808. gpu/depth/precision measures w where only z and a constant add to it: a small negative z term is cut off.
+ * With an x or y term nobody has measured the sum, so it stays plain arithmetic (translated_w in ge.c). Here the
+ * x term itself is too small to change w, and the depth still shows which sum was taken. */
+static void test_w_with_an_x_term(void) {
+    static const struct { int term; uint16_t depth; } cases[] = { { 11, 0x1234 }, { 3, 0x1233 }, { 7, 0x1233 } };
+    const int16_t corners[] = { -32768, 32767, 0x6dcc, 32767, -32768, 0x6dcc };
+    memcpy(SR_HOST(DC_V), corners, sizeof corners);
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        DcTest t = {0};
+        dc_begin(&t, "w with an x term", (int)i, 0, 240, -136, -32767.5f, 32767.5f, cases[i].depth);
+        dc_word(&t, 0x3e, (uint32_t)cases[i].term);
+        dc_float(&t, 0x3f, 1e-30f);
+        dc_word(&t, 0x3e, 11);
+        dc_float(&t, 0x3f, -.00002f);
+        dc_word(&t, 0x23, 1);
+        dc_word(&t, 0xde, 2);   /* equal */
+        dc_prim(&t, 0x100, DC_V, 6, 2);
+        dc_run(&t, 0);
+        expect(!t.failed && (MEM_R32(DC_FB) & 0xffffffu) == 0xffffffu, "w with an x term",
+               "the sum for w is not the one its matrix asks for");
+    }
+}
+
 int main(int argc, char **argv) {
     int strip_cache = 1;
-    if (argc == 3 && strcmp(argv[1], "--bench") == 0) {
+    if (argc == 3 && (!strcmp(argv[1], "--bench") || !strcmp(argv[1], "--frontend"))) {
         long rounds = strtol(argv[2], NULL, 10);
         if (rounds < 1 || rounds > 100000) {
-            fprintf(stderr, "usage: %s --bench ROUNDS (1 to 100000)\n", argv[0]);
+            fprintf(stderr, "usage: %s --bench|--frontend ROUNDS (1 to 100000)\n", argv[0]);
             return 2;
         }
-        return bench_main((uint32_t)rounds);
+        return bench_main((uint32_t)rounds, !strcmp(argv[1], "--frontend"));
     }
     /* The scenes below run with the vertex cache as the arguments set it, never as the caller's
      * environment left it, so each Makefile run covers the leg it names (the third run passes
@@ -6203,17 +9695,50 @@ int main(int argc, char **argv) {
         return 2;
     }
     g_mem = arena + 0x08000000u;
+    test_ge_prim_continue_nothing(1);
     test_vram_mirror_cpu_stores();
     test_ge_zbuf_span_bounds_cache();
-    test_ge_texture_mip_levels();
+    test_ge_projected_texture();
+    test_ge_texture_declared_size();
+    test_ge_texture_mip_levels(MIP_ROUTE_PRIM, "sprite");
+    test_ge_texture_mip_levels(MIP_ROUTE_STRIP, "triangles");
+    test_ge_triangle_filters();
     test_ge_mip_use_trace_routes();
+    test_ge_sprite_one_to_one();
+    test_ge_sprite_scissor_clamp();
     test_ge_matrix_cursors();
+    test_ge_sprite_scissor_clamp();
     test_ge_immediate_mode();
     test_ge_immediate_stream();
     test_ge_wide_fill();
+    test_ge_wide_strips();
+    test_ge_sprite_transform_corners();
+    test_ge_sprite_huge();
     test_ge_wide_rgb_clear();
+    test_ge_texcache_counts();
+    test_ge_interpolation_psp();
+    test_ge_interpolation_outside();
+    test_ge_bilinear_psp();
     test_ge_wide_raster_timing();
     test_ge_raster_stride_bounds();
+    test_ge_corner_cells();
+    test_ge_corner_mesh();
+    test_ge_corner_routes();
+    test_ge_corner_extra_column();
+    test_ge_corner_whole_pixels();
+    test_ge_sprite_corner_orders();
+    test_ge_texel_borders();
+    test_ge_clear_prims();
+    test_ge_prim_continue();
+    test_ge_prim_continue_nothing(0);
+    test_ge_prim_continue_state();
+    test_ge_prim_continue_strip(1);
+    test_ge_prim_continue_strip(0);
+    test_ge_prim_continue_between_pixels();
+    test_ge_prim_continue_projected();
+    test_ge_prim_continue_tnl();
+    test_ge_prim_continue_outside();
+    test_ge_long_lines();
     test_ge_aa_lines();
     build_lists();
     expect_api_contract();
@@ -6335,6 +9860,8 @@ int main(int argc, char **argv) {
     test_ge_fb_direct_access();
     test_ge_vram_depth_bit13_absolute_xor();
     test_ge_bounding_box_branch();
+    test_ge_bounding_box_recordings();
+    test_ge_bounding_box_advance();
     test_ge_vram_view_decode();
     test_ge_vram_view_sources();
     test_ge_vertex_cache(strip_cache);
@@ -6358,14 +9885,26 @@ int main(int argc, char **argv) {
         test_ge_vram_capture(dir);
     }
     test_ge_motion_tap();
-    test_ge_list_window_skinned();
+    test_ge_list_window_skinned(strip_cache);
     test_ge_list_window_depth();
     test_ge_list_window_backend();
+    test_vertex_vram_reads();
     test_ge_vertex_cache_benchmark();
     test_ge_zbuf_installed_span();
+    test_ge_zbuf_row_runs();
+    test_ge_zbuf_near_vram_end();
     test_ge_rgb_only_clear();
     test_ge_rgb_clear_twin();
     test_ge_specular_skip();
+    test_ge_material_colours();
+    test_ge_specular_recording();
+    test_ge_shade_map_recording();
+    test_ge_light_recording();
+    test_ge_separate_highlight();
+    test_ge_highlight_shapes();
+    if (!dc_recordings()) s_failures++;
+    if (!tr_recordings()) s_failures++;
+    test_w_with_an_x_term();
 
     printf("ge_cpu_profile_validate_selftest: strip_cache=%s vertex_cache=%s scenarios=%u faults=%u "
            "failures=%d\n", strip_cache ? "on" : "off", vertex_cache ? "on" : "off", s_scenarios,

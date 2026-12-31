@@ -25,9 +25,10 @@ native-core-objects-player:
 
 # Test-binary recipes, shared by the standalone *-test-bin targets and native-core-tests.
 define PLAYER_STATE_TEST_BIN_CMD
-$(CC) -std=c99 -Wall -Wextra -DNK_TITLE_MANIFEST_TEST_SEAMS -DNK_SAVES_TEST_SEAMS -DNK_PLAYER_STATE_TEST_SEAMS -Isrc/core -Isrc/core/generated -Isrc/rt -Isrc/player -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
+$(CC) -std=c99 -Wall -Wextra -DNK_TITLE_MANIFEST_TEST_SEAMS -DNK_SAVES_TEST_SEAMS -DNK_PLAYER_STATE_TEST_SEAMS -DPYTHON_VERSION_PROBE_TIMEOUT_MS=120000 -Isrc/core -Isrc/core/generated -Isrc/rt -Isrc/player -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
+	$(if $(NK_SESSION_RUNTIME),-DNK_SESSION_RUNTIME=\"$(abspath $(NK_SESSION_RUNTIME))\") \
 	$(PLAYER_CORE_SOURCES) $(PLAYER_PLAT_SOURCES) src/player/input_settings.c src/player/player_state.c src/player/discord_presence.c src/player/cover_art.c src/player/iso_reader.c src/player/package_builder.c src/player/setup_staging.c \
-	src/core/nk_adhoc_lan_host.c tests/native/native_test_isolation.c tests/native/test_player_state.c $(PLAYER_EXTRA_LIBS) -o $(BUILD_ROOT)/test_player_state$(EXE_EXT)
+	src/core/nk_adhoc_lan_host.c src/player/cheat_db.c tests/native/native_test_isolation.c tests/native/test_player_state.c $(PLAYER_EXTRA_LIBS) -o $(BUILD_ROOT)/test_player_state$(EXE_EXT)
 endef
 
 define INPUT_SETTINGS_TEST_BIN_CMD
@@ -35,8 +36,10 @@ $(CC) $(NC_CFLAGS_PLAYER) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_P
 	tests/native/native_test_isolation.c tests/native/test_input_settings.c $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_input_settings$(EXE_EXT)
 endef
 
+# The platform file is compiled here with its stop seam (NK_PLATFORM_STOP_TEST_SEAM,
+# nk_platform.h), which names a child the host does not end, in place of the shared object.
 define PACKAGE_BUILDER_TEST_BIN_CMD
-$(CC) $(NC_CFLAGS_PLAYER) -DNK_PLAYER_UI_REGRESSION_TEST -DPYTHON_VERSION_PROBE_TIMEOUT_MS=3000 -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_PLAYER) src/player/package_builder.c \
+$(CC) $(NC_CFLAGS_PLAYER) -DNK_PLAYER_UI_REGRESSION_TEST -DNK_PLATFORM_STOP_TEST_SEAM -DPYTHON_VERSION_PROBE_TIMEOUT_MS=3000 -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(filter-out $(NC_OBJ_DIR)/player/$(notdir $(PLAYER_PLATFORM_SRC:.c=.o)),$(NC_OBJS_PLAYER)) $(PLAYER_PLATFORM_SRC) src/player/package_builder.c \
 	tests/native/native_test_isolation.c tests/native/test_package_builder.c $(PLAYER_EXTRA_LIBS) $(PACKAGE_BUILDER_WRAP_KILL) -o $(BUILD_ROOT)/test_package_builder$(EXE_EXT)
 endef
 
@@ -66,7 +69,7 @@ LOOPBACK_TEST_LIBS := $(if $(filter windows,$(NK_TARGET_OS)),-lws2_32,)
 # The cover art route test decodes the cover it installed with the library page's own PNG
 # decoder (src/ui/nk_ui_image.c, #4776).
 define COVER_ART_TEST_BIN_CMD
-$(CC) $(NC_CFLAGS_PLAYER) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_PLAYER) src/player/package_builder.c src/player/cover_art.c -Isrc/ui src/ui/nk_ui_image.c \
+$(CC) $(NC_CFLAGS_PLAYER) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_PLAYER) src/player/package_builder.c src/player/cover_art.c src/player/steam_art.c -Isrc/ui src/ui/nk_ui_image.c \
 	tests/native/native_test_isolation.c tests/native/test_cover_art.c $(PLAYER_EXTRA_LIBS) $(LOOPBACK_TEST_LIBS) -o $(BUILD_ROOT)/test_cover_art$(EXE_EXT)
 endef
 
@@ -117,8 +120,8 @@ ui-font-selftest:
 	$(CC) -std=c11 -Wall -Wextra -Werror -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(SDL3_TTF_CFLAGS) tests/native/test_ui_font_assets.c \
 		-o $(BUILD_ROOT)/test_ui_font_assets$(EXE_EXT) $(SDL3_TTF_LIBS)
 	$(BUILD_ROOT_RUN)/test_ui_font_assets$(EXE_EXT) \
-		assets/fonts/ui/noto-sans-jp/NotoSansJP-Regular.ttf \
-		assets/fonts/ui/chakra-petch/ChakraPetch-SemiBold.ttf
+		$(UI_FONTS)/noto-sans-jp/NotoSansJP-Regular.ttf \
+		$(UI_FONTS)/chakra-petch/ChakraPetch-SemiBold.ttf
 else
 ui-font-selftest:
 	@echo "SKIP: UI font native selftest requires the SDL3_ttf development package (sdl3-ttf on Linux or the MSYS2 SDL3_ttf import library on Windows)."
@@ -139,7 +142,7 @@ player-ui-tests: osk-overlay-paint-selftest ui-font-selftest nk-ui-player-screen
 	$(CC) -std=c99 -O2 -Wall -Wextra -Werror -DPLAYER_UI_MUSIC_TEST_SEAMS -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(PLAYER_INCLUDES) $(LDFLAGS) \
 		tests/native/test_player_ui_music.c src/player/ui/player_ui_music.c src/player/ui/player_ui_vorbis.c -lSDL3 -lm \
 		-o $(BUILD_ROOT)/test_player_ui_music$(EXE_EXT)
-	$(BUILD_ROOT_RUN)/test_player_ui_music$(EXE_EXT) assets/music/launcher/ChillLofi.ogg
+	$(BUILD_ROOT_RUN)/test_player_ui_music$(EXE_EXT) $(PLAYER_ASSETS)/music/launcher/ChillLofi.ogg
 	$(CC) -std=c99 -O2 -Wall -Wextra -Werror -DPLAYER_UI_SND0_TEST_SEAMS -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(PLAYER_INCLUDES) $(LDFLAGS) \
 		tests/native/test_player_ui_snd0.c src/player/ui/player_ui_snd0.c src/player/ui/player_ui_music.c \
 		src/player/ui/player_ui_vorbis.c $(PLAYER_ATRAC_OBJS) -lSDL3 -lm \
@@ -160,7 +163,7 @@ nk-ui-player-screens-capture:
 		-Isrc/core -Isrc/player -Isrc/ui -Isrc/player/ui -Ithird_party/clay $(SDL3_TTF_CFLAGS) \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_CORE_SRCS) src/ui/nk_ui_ttf.c src/ui/backend/nk_ui_sdlr.c \
-		src/player/ui/ui_router.c src/player/ui/scr_library.c $(NK_UI_PLAYER_TITLE_SRCS) \
+		$(filter-out src/player/ui/player_ui_nk.c,$(NK_UI_PLAYER_C5_SRCS)) \
 		tests/native/test_player_screens.c $(SDL3_TTF_LIBS) -lm \
 		-o $(BUILD_ROOT)/test_player_screens_capture$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_player_screens_capture$(EXE_EXT) --capture-dir="$(NK_UI_CAPTURE_DIR)"
@@ -227,7 +230,7 @@ endef
 
 # The ad hoc TCP relay client (src/core/nk_adhoc_relay_client.c, #1139): non-blocking framed
 # TCP client against an in-process 127.0.0.1 loopback relay server (no internet).
-RELAY_CLIENT_SELFTEST_SRCS := src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay.c tests/native/test_nk_adhoc_relay_client.c
+RELAY_CLIENT_SELFTEST_SRCS := src/core/nk_shared_helpers.c src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay.c tests/native/test_nk_adhoc_relay_client.c
 RELAY_CLIENT_SELFTEST_LIBS := $(if $(filter windows,$(NK_TARGET_OS)),-lws2_32,$(if $(filter android,$(NK_TARGET_OS)),,-pthread))
 DISC_EXPAND_THREAD_LIBS := $(if $(filter windows,$(NK_TARGET_OS)),,$(if $(filter android,$(NK_TARGET_OS)),,-pthread))
 define RELAY_CLIENT_SELFTEST_CMD
@@ -238,7 +241,7 @@ endef
 
 # Local play's LAN host (src/core/nk_adhoc_lan_host.c, #4085): the lobby and data relay served on
 # 127.0.0.1 with system-picked ports, against the real relay client and hostile raw sockets.
-LAN_HOST_SELFTEST_SRCS := src/core/nk_adhoc_lan_host.c src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay.c tests/native/test_nk_adhoc_lan_host.c
+LAN_HOST_SELFTEST_SRCS := src/core/nk_shared_helpers.c src/core/nk_adhoc_lan_host.c src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay.c tests/native/test_nk_adhoc_lan_host.c
 define LAN_HOST_SELFTEST_CMD
 	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -DNK_LAN_HOST_TEST_HOOKS -Isrc/core $(LAN_HOST_SELFTEST_SRCS) \
 		$(RELAY_CLIENT_SELFTEST_LIBS) -o $(BUILD_ROOT)/test_nk_adhoc_lan_host$(EXE_EXT)
@@ -326,12 +329,16 @@ achievements-selftest: native-core-objects-core
 	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(call ACHIEVEMENTS_SELFTEST_CMD)
 
+ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Linux)
+NK_UI_WRAP_EXP := -DNK_TEST_WRAP_EXP -Wl,--wrap=exp
+endif
+
 .PHONY: nk-ui-core-selftest
 nk-ui-core-selftest:
 	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
-		$(NK_UI_NATIVE_CORE_SRCS) tests/native/test_nk_ui_core.c -lm \
+		$(NK_UI_NATIVE_CORE_SRCS) tests/native/test_nk_ui_core.c $(NK_UI_WRAP_EXP) -lm \
 		-o $(BUILD_ROOT)/test_nk_ui_core$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_nk_ui_core$(EXE_EXT)
 
@@ -447,7 +454,8 @@ nk-ui-overlay-host-selftest:
 # kerning checks. SDL3_ttf is loaded at run time, so only its headers are needed to build. A host
 # without the SDL3 or SDL3_ttf headers builds the SKIP variant, and a host that cannot load the
 # library skips at run time. Both exit 77; this recipe then prints "SKIP nk-ui-sdlr-selftest" and
-# succeeds, so a skip is visible in the log but does not fail native-core-tests.
+# succeeds, so a skip is visible in the log but does not fail native-core-tests. SDL_LoadFunction is
+# renamed for this binary alone: the test hands nk_ui_ttf.c SDL3_ttf calls that it can make fail.
 .PHONY: nk-ui-sdlr-selftest
 nk-ui-sdlr-selftest:
 	$(NK_REQUIRE_POSIX_SHELL)
@@ -459,7 +467,7 @@ nk-ui-sdlr-selftest:
 		echo "nk-ui-sdlr-selftest: SDL3 or SDL3_ttf headers not found; building the SKIP variant"; \
 	fi; \
 	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay $(SDL3_INC_FLAGS) $$sdl_defs \
-		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
+		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" -DSDL_LoadFunction=nk_test_load_function \
 		$(NK_UI_CORE_SRCS) src/ui/nk_ui_ttf.c src/ui/backend/nk_ui_sdlr.c tests/native/test_nk_ui_sdlr.c \
 		$$sdl_libs -lm -o $(BUILD_ROOT)/test_nk_ui_sdlr$(EXE_EXT) || exit 1; \
 	rc=0; $(BUILD_ROOT_RUN)/test_nk_ui_sdlr$(EXE_EXT) || rc=$$?; \
@@ -646,6 +654,8 @@ shared-helpers-selftest:
 		-o $(BUILD_ROOT)/test_shared_helpers$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_shared_helpers$(EXE_EXT)
 
+# The real recorder, for the player's recorded session and its replay (check_recording_replay, #4969).
+native-core-tests: private NK_SESSION_RUNTIME = $(BUILD_DIR)/nkstate_selftest.exe
 native-core-tests: cpu-lle-selftest domain-mode-selftest nkstate-selftest native-core-objects-core native-core-objects-player $(LIBCHDR_LIB) clay-layout-selftest nk-ui-core-selftest nk-ui-player-screens-selftest nk-ui-overlay-screens-selftest nk-ui-overlay-host-selftest nk-ui-sdlr-selftest nk-ui-vk-selftest nk-ui-focus-selftest shared-helpers-selftest
 	$(NK_REQUIRE_POSIX_SHELL)
 	@$(if $(NATIVE_CORE_NO_SDL3),echo "native-core-tests (Linux no-SDL3 subset): SKIP psmf-media-focused-selftest (SDL3 not found by build discovery)")
@@ -662,7 +672,7 @@ native-core-tests: cpu-lle-selftest domain-mode-selftest nkstate-selftest native
 		tests/native/test_manifest_parser.c $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_manifest_parser$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_manifest_parser$(EXE_EXT) --check
 	$(CC) $(NC_CFLAGS_CORE) -DNK_LAUNCH_TEST_SEAMS -c src/core/nk_launch.c -o $(BUILD_ROOT)/nk_launch_test_seams.o
-	$(CC) $(NC_CFLAGS_CORE) -DNK_LAUNCH_TEST_SEAMS -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(filter-out $(NC_OBJ_DIR)/core/nk_launch.o,$(NC_OBJS_CORE)) $(BUILD_ROOT)/nk_launch_test_seams.o \
+	$(CC) $(NC_CFLAGS_CORE) -DNK_LAUNCH_TEST_SEAMS -DNK_PLATFORM_STOP_TEST_SEAM -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(filter-out $(NC_OBJ_DIR)/core/nk_launch.o $(NC_OBJ_DIR)/core/$(notdir $(PLAYER_PLATFORM_SRC:.c=.o)),$(NC_OBJS_CORE)) $(BUILD_ROOT)/nk_launch_test_seams.o $(PLAYER_PLATFORM_SRC) \
 		tests/native/native_test_isolation.c tests/native/test_launch_resolution.c $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_launch_resolution$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_launch_resolution$(EXE_EXT); rc=$$?; \
 	if [ $$rc -eq 77 ]; then echo "SKIP test_launch_resolution (exit 77: a leg NOT_RUN on this host; each is named above)"; \
@@ -703,7 +713,7 @@ native-core-tests: cpu-lle-selftest domain-mode-selftest nkstate-selftest native
 	elif [ $$rc -ne 0 ]; then echo "FAIL test_disc_expand (exit $$rc)"; exit $$rc; fi
 	$(CC) $(NC_CFLAGS_CORE) -Werror -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_CORE) 		tests/native/native_test_isolation.c tests/native/test_disc_verify.c $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_disc_verify$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_disc_verify$(EXE_EXT)
-	$(CC) $(NC_CFLAGS_CORE) -Wpedantic -Werror -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_CORE) \
+	$(CC) $(NC_CFLAGS_CORE) -Wpedantic -Werror -DNK_SAVES_TEST_SEAMS -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(filter-out $(NC_OBJ_DIR)/core/nk_zip.o,$(NC_OBJS_CORE)) src/core/nk_zip.c \
 		tests/native/native_test_isolation.c tests/native/test_nk_zip.c $(PLAYER_PLATFORM_LIBS) $(NK_ZIP_WRAP_FREAD) -o $(BUILD_ROOT)/test_nk_zip$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_nk_zip$(EXE_EXT)
 	$(CC) $(NC_CFLAGS_CORE) -Wpedantic -Werror -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_CORE) \

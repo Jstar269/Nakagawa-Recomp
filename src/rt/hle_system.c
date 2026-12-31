@@ -52,7 +52,7 @@
  *    sceUtilityGetSystemParamInt shares take their values from systemparam_int_value(), and the
  *    getter reads the registry back through sreg_systemparam_int(), so the two surfaces agree after
  *    a game writes a setting. The nickname, owner_name, is user-chosen (#2197): SR_NICKNAME, else
- *    the neutral "Player", and never derived from the operating system. Every other key holds a
+ *    empty for VSH or "Player" for games. Every other key holds a
  *    neutral placeholder (INT 0, an empty string, or zero bytes); the other personal keys
  *    (passwords, network and account keys) never hold a real value. Reading a placeholder logs
  *    once, naming the key. RegParam regtype and name are
@@ -452,6 +452,32 @@ static uint32_t h_RegCreateKey(CpuState *s) {
     return 0;
 }
 
+/* pspautotests misc/reg.cpp lists these names even after closing the handle.
+ * A slot keeps its mode until reset, so distinguish a closed slot from an unused one. */
+static const char *const s_reg_roots[] = {"REGISTRY", "CONFIG", "DATA", "SYSPROFILE"};
+static int sreg_root_handle(uint32_t handle) {
+    int slot = sreg_slot_index(handle, SREG_TAG_REG, SREG_REG_SLOTS);
+    return slot >= 0 && s_sreg_reg[slot].mode;
+}
+static uint32_t h_RegGetCategoryNumAtRoot(CpuState *s) {
+    if (!sreg_root_handle(A0) || !A1 || (A1 & 0x80000000u) || !sr_guest_span_writable(A1, 4u))
+        return hle_unmodelled_stop("sceRegGetCategoryNumAtRoot", "cannot write the root count for this handle");
+    MEM_W32(A1, sizeof s_reg_roots / sizeof s_reg_roots[0]);
+    return 0;
+}
+static uint32_t h_RegGetCategoryListAtRoot(CpuState *s) {
+    const uint32_t count = sizeof s_reg_roots / sizeof s_reg_roots[0];
+    if (!sreg_root_handle(A0) || (A2 != count && A2 != count + 1) ||
+        !A1 || (A1 & 0x80000000u) || !sr_guest_span_writable(A1, count * SREG_NAME_BYTES))
+        return hle_unmodelled_stop("sceRegGetCategoryListAtRoot", "cannot write the four root names");
+    for (uint32_t i = 0; i < count; ++i) {
+        const char *name = s_reg_roots[i];
+        for (uint32_t j = 0; j <= strlen(name); ++j)
+            MEM_W8(A1 + i * SREG_NAME_BYTES + j, (uint8_t)name[j]);
+    }
+    return 0;
+}
+
 /* sceRegGetKeysNum(REGHANDLE hd, int *num): the category's keys plus its child categories. */
 static uint32_t h_RegGetKeysNum(CpuState *s) {
     static int entries[SREG_MAX_NODES];
@@ -490,8 +516,7 @@ static uint32_t h_RegGetKeys(CpuState *s) {
 static uint32_t h_OpenPSIDGetOpenPSID(CpuState *s) {
     if (!A0 || !sr_guest_span_writable(A0, 16u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if (!console_profile_identity())
-        return hle_unmodelled_stop("sceOpenPSIDGetOpenPSID", "has no OpenPSID: the host's random "
-                                   "source is unavailable");
+        return hle_unmodelled_stop("sceOpenPSIDGetOpenPSID", "has no OpenPSID: %s", console_identity_error());
     for (int i = 0; i < 16; i++) MEM_W8(A0 + (uint32_t)i, s_console.psid[i]);
     return 0;
 }
@@ -519,6 +544,8 @@ void hle_register_sysreg_system(void) {
     sr_hle_register(0x30be0259, "sceRegGetKeyValueByName", h_RegGetKeyValueByName);
     sr_hle_register(0x17768e14, "sceRegSetKeyValue", h_RegSetKeyValue);
     sr_hle_register(0x57641a81, "sceRegCreateKey", h_RegCreateKey);
+    sr_hle_register(0xbe8c1263u, "sceRegGetCategoryNumAtRoot", h_RegGetCategoryNumAtRoot);
+    sr_hle_register(0x835ece6fu, "sceRegGetCategoryListAtRoot", h_RegGetCategoryListAtRoot);
     sr_hle_register(0x2c0db9dd, "sceRegGetKeysNum", h_RegGetKeysNum);
     sr_hle_register(0x2d211135, "sceRegGetKeys", h_RegGetKeys);
 }

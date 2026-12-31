@@ -149,6 +149,7 @@ def makefile_link_recipes(makefile, source):
 # tools/*.py files that quote a runtime source and pass "-o" for some other compile, but
 # never link guest_interp.c: they audit link surfaces or compile one unrelated TU.
 PYTHON_LINK_AUDIT_ONLY = frozenset({
+    "test_build_system_parity.py",  # reads compile commands; compiles a small rounding program alone
     "test_dispatch_c.py",           # compiles tests/native/dispatch_selftest.c alone
     "test_domain_mode.py",          # audits Makefile recipes; compiles a generated import stub alone
     "test_title_runtime_config.py", # audits Makefile recipes; compiles title_config.c alone
@@ -717,6 +718,7 @@ _INTEGRATION_STUBS = r'''#include "recomp.h"
 
 uint64_t SDL_GetTicksNS(void) { return 0u; }
 void SDL_DelayPrecise(uint64_t ns) { (void)ns; }
+void SDL_DelayNS(uint64_t ns) { (void)ns; }
 const char *SDL_GetCurrentVideoDriver(void) { return NULL; }
 /* Only the preemption timer's host thread mode locks; these fixtures never start the timer. */
 void SDL_LockMutex(void *mutex) { (void)mutex; abort(); }
@@ -1049,8 +1051,8 @@ class LleSchedulerIntegrationTests(unittest.TestCase):
             0x5008: lw(9, 8),
             0x500C: addiu(9, 9, 1),
             0x5010: sw(9, 8),
-            0x5014: NOP,
-        }, 0x5018)
+            0x5014: JR_RA, 0x5018: NOP,
+        }, 0x501C)
         followup = emit(0x6000, {
             0x6000: addiu(2, 0, 0x321),
             0x6004: JR_RA, 0x6008: NOP,
@@ -1115,7 +1117,7 @@ int main(void) {
         !sr_exec_span_register(0x2000u, 0x2028u) ||
         !sr_exec_span_register(0x3000u, 0x3004u) ||
         !sr_exec_span_register(0x4000u, 0x4018u) ||
-        !sr_exec_span_register(0x5000u, 0x5018u) ||
+        !sr_exec_span_register(0x5000u, 0x501cu) ||
         !sr_exec_span_register(0x6000u, 0x600cu)) return 2;
     sr_register(OUTER, f_00001000);
     sr_register(MIDDLE, f_00002000);
@@ -1345,7 +1347,7 @@ class IntcLleTests(unittest.TestCase):
                                 "static int sr_cpu_mtc0_safe_point(CpuState *s, uint32_t instr_pc)")
         delay = body.split("if (s->in_delay_slot != 0u) {", 1)[1].split("return -2;", 1)[0]
         self.assertIn("SR_FLOW_FATAL", delay)
-        self.assertIn("issue #325", delay)
+        self.assertIn("the delay-slot safe point is not modeled", delay)
         self.assertIn("sr_cpu_take_interrupt(s, instr_pc + 4u)", body)
 
     def test_generated_delivery_fixture_uses_the_lle_helpers(self):

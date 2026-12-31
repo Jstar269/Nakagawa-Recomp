@@ -1058,6 +1058,69 @@ class EnvironmentContractTests(unittest.TestCase):
                 self.assertIn(named, failures[0].summary + " " + (failures[0].detail or ""))
                 self.assertTrue(failures[0].remediation)
 
+    def test_linux_build_tool_limits(self) -> None:
+        # docs/SETUP.md. Check the tools on PATH independently of the Python running Doctor.
+        versions = {"gcc": (0, "gcc (GNU) 4.9.0"), "make": (0, "GNU Make 4.0"), "python": (0, "Python 3.14.0")}
+        report = self.linux_build_report(self.LINUX_TOOLS, versions)
+        passed = {item.code for item in report.results if item.status == "PASS"}
+        self.assertLessEqual({"TOOL_GCC", "TOOL_MAKE", "TOOL_PYTHON"}, passed)
+        self.assertIsNone(_CHECKS_MODULE.linux_tool_version_gap("TOOL_GCC", "clang version 3.8.0"))
+        for tool, banner in (("gcc", "gcc (GNU) 4.8.5"), ("make", "GNU Make 3.82"), ("make", "GNU Make 3.99"),
+                             ("python", "Python 3.13.9"), ("python", "Python 3.16.0"),
+                             ("gcc", "x86_64-linux-gnu-gcc-4.8 (GNU) 4.8.5"), ("gcc", "cc 4.8.5")):
+            with self.subTest(banner=banner):
+                report = self.linux_build_report(self.LINUX_TOOLS, {**versions, tool: (0, banner)})
+                item = next(item for item in report.results if item.code == "TOOL_" + tool.upper())
+                self.assertEqual(item.status, "FAIL", item)
+                if tool != "python":
+                    summary = item.summary
+                    self.assertIn("GNU Make 4.0" if tool == "make" else "GCC 4.9", summary)
+                    self.assertIn(".".join(banner.split()[-1].split(".")[:2]), summary)
+
+    def test_linux_distribution_tools(self) -> None:
+        # Ubuntu 22.04 and Debian 12 amd64 package versions. See docs/SETUP.md.
+        for gcc, python in (("11.2.0", "3.10.4"), ("12.2.0", "3.11.2")):
+            versions = {"gcc": (0, f"gcc (distribution) {gcc}"), "make": (0, "GNU Make 4.3"),
+                        "python": (0, f"Python {python}")}
+            report = self.linux_build_report(self.LINUX_TOOLS, versions)
+            self.assertEqual([item.code for item in report.results if item.status == "FAIL"], ["TOOL_PYTHON"])
+        for tool, old in (("gcc", "gcc (GNU) 4.8.5"), ("make", "GNU Make 3.82")):
+            versions = {name: (0, text) for name, text in self.LINUX_VERSIONS.items()}
+            report = self.linux_build_report(self.LINUX_TOOLS, {**versions, tool: (0, old)})
+            self.assertEqual([item.code for item in report.results if item.status == "FAIL"],
+                             ["TOOL_" + tool.upper()])
+
+    def test_mac_build_scope_wants_a_current_make_and_python(self) -> None:
+        """A Mac's own `make` is GNU Make 3.81, and it has no `python` (#3390)."""
+        versions = {"/usr/bin/clang": "Apple clang version 21.0.0", "/usr/bin/make": "GNU Make 3.81",
+                    "/brew/gmake": "GNU Make 4.4.1", "/usr/bin/python3": "Python 3.9.6",
+                    "/brew/python3.15": "Python 3.15.3"}
+        apple = {"clang": "/usr/bin/clang", "make": "/usr/bin/make", "python3": "/usr/bin/python3"}
+        homebrew = {**apple, "gmake": "/brew/gmake", "python3.15": "/brew/python3.15"}
+        for tools, failed in ((homebrew, []), (apple, ["TOOL_MAKE", "TOOL_PYTHON"]),
+                              ({}, ["TOOL_GCC", "TOOL_MAKE", "TOOL_PYTHON"])):
+            report = nk_doctor.Report(Path.cwd(), "build")
+            with self.subTest(tools=sorted(tools)), \
+                    mock.patch.object(_CHECKS_MODULE, "_is_windows_host", return_value=False), \
+                    mock.patch.object(_CHECKS_MODULE.platform, "system", return_value="Darwin"), \
+                    mock.patch.object(_CHECKS_MODULE.platform, "machine", return_value="arm64"), \
+                    mock.patch.object(_CHECKS_MODULE.shutil, "which", side_effect=tools.get), \
+                    mock.patch.object(_CHECKS_MODULE, "_run_version",
+                                      side_effect=lambda command, **_kwargs: (0, versions[command[0]])), \
+                    mock.patch.object(_CHECKS_MODULE, "discover_sdl3_provider",
+                                      side_effect=_CHECKS_MODULE.Sdl3ProviderError("none")), \
+                    mock.patch.object(_CHECKS_MODULE, "discover_vulkan_sdk",
+                                      side_effect=_CHECKS_MODULE.VulkanSdkError("none")), \
+                    mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("PYTHON", None)
+                os.environ.pop("CC", None)
+                _CHECKS_MODULE.check_platform(report)
+                _CHECKS_MODULE.check_build_toolchain(report, Path("/usr/bin"), None, Path.cwd())
+                by_code = {item.code: item for item in report.results}
+                self.assertEqual(by_code["HOST_X64"].status, "PASS")
+                self.assertEqual([item.code for item in report.results if item.status == "FAIL"], failed)
+                self.assertEqual({by_code[code].status for code in ("DEP_SDL3", "DEP_VULKAN")}, {"WARN"})
+
     def test_linux_run_scope_still_fails_on_the_host(self) -> None:
         """Games run on Windows only: the run scope keeps FAIL HOST_WINDOWS on Linux."""
         report = nk_doctor.Report(Path.cwd(), "run")

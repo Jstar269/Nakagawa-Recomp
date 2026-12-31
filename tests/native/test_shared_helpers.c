@@ -13,12 +13,17 @@
 #ifndef SR_SELFTEST_BUILD_ROOT
 #define SR_SELFTEST_BUILD_ROOT "build"
 #endif
+#define SELFTEST_OFFLINE_FILE SR_SELFTEST_BUILD_ROOT "/shared-helpers.go-offline"
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
 #include <fcntl.h> /* _O_BINARY: the test pipe */
 #include <io.h>    /* _pipe, _write, _close */
 #else
+#include <time.h>
+#include <signal.h>
+#include <sys/socket.h> /* a datagram pair: one write is one record */
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -306,9 +311,13 @@ static void test_boot_events(void) {
     CHECK(set_boot_event_path(path) == 0, "boot event output path is set");
     emit_boot_event(console, 17u, "event=%s", "ready");
     emit_boot_event(console, 0u, "event=untimed");
-    char long_message[2049];
+    /* The longest event keeps every byte; one byte more is refused by name, not cut. */
+    char long_message[NK_EVENT_LINE_MAX + 2u];
     memset(long_message, 'L', sizeof(long_message) - 1u);
     long_message[sizeof(long_message) - 1u] = '\0';
+    static const char refused_start[] =
+        "BOOT_EVENT phase=event_not_written reason=too_long bytes=1024 limit=1023 event=LLL";
+    emit_boot_event(console, 0u, "%s", long_message + 1);
     emit_boot_event(console, 0u, "%s", long_message);
     rewind(console);
     char console_contents[2300];
@@ -317,13 +326,15 @@ static void test_boot_events(void) {
     CHECK(strstr(console_contents,
                  "event=stderr-only\nevent=ready t_ns=17\nevent=untimed\n") != NULL,
           "boot event writer preserves stderr records and timestamps");
-    CHECK(strlen(console_contents) ==
-              strlen("event=stderr-only\nevent=ready t_ns=17\nevent=untimed\n") +
-                  strlen(long_message) + 1u,
-          "boot event writer does not truncate stderr records");
+    const char *longest = strstr(console_contents, long_message + 1);
+    CHECK(longest != NULL && longest[NK_EVENT_LINE_MAX] == '\n',
+          "boot event writer does not truncate the longest stderr record");
+    CHECK(longest != NULL && strncmp(longest + NK_EVENT_LINE_MAX + 1u, refused_start,
+                                     sizeof(refused_start) - 1u) == 0,
+          "a longer event is refused by name on stderr");
     fclose(console);
 
-    char contents[2300];
+    char contents[2300] = "";
     FILE *file = nk_fopen_utf8(path, "rb");
     CHECK(file != NULL, "boot event writer creates append file");
     if (file) {
@@ -332,9 +343,25 @@ static void test_boot_events(void) {
         fclose(file);
         CHECK(strstr(contents, "event=ready t_ns=17\nevent=untimed\n") != NULL,
               "boot event writer preserves timestamp and untimed record formats");
-        CHECK(strlen(contents) == strlen("event=ready t_ns=17\nevent=untimed\n") +
-                                  strlen(long_message) + 1u,
-              "boot event writer does not truncate an overlong record");
+        longest = strstr(contents, long_message + 1);
+        CHECK(longest != NULL && longest[NK_EVENT_LINE_MAX] == '\n' &&
+                  strncmp(longest + NK_EVENT_LINE_MAX + 1u, refused_start,
+                          sizeof(refused_start) - 1u) == 0,
+              "the event file has the longest record whole and the longer one refused by name");
+    }
+    /* #4253: direct timing appends once without a blank line. */
+    nk_shared_timing_run_observed(false, "TEST", "1", "a", "b", "c", "d");
+    nk_shared_timing_run_observed(true, long_message, "1", "a", "b", "c", "d");
+    file = nk_fopen_utf8(path, "rb");
+    CHECK(file != NULL, "read the appended timing records");
+    if (file) {
+        char line[NK_EVENT_LINE_BUFFER_BYTES];
+        CHECK(fseek(file, (long)strlen(contents), SEEK_SET) == 0 &&
+                  fgets(line, sizeof(line), file) && strstr(line, "BOOT_EVENT phase=timing_package") == line &&
+                  fgets(line, sizeof(line), file) && strstr(line, "BOOT_EVENT phase=event_not_written "
+                      "reason=too_long") == line && fgetc(file) == EOF,
+              "direct timing and an oversized record each take one line");
+        fclose(file);
     }
     CHECK(remove_test_file(path) == 0, "boot event test file cleanup succeeds");
     clear_boot_event_path();
@@ -388,6 +415,182 @@ static void test_boot_events(void) {
           "boot path formatter clears output when the cache directory is unavailable");
 }
 
+static size_t format_event_line(char *out, size_t out_capacity, bool fresh_line,
+                                uint64_t timestamp_ns, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    size_t length = nk_shared_event_line_format(out, out_capacity, fresh_line, timestamp_ns,
+                                                format, args);
+    va_end(args);
+    return length;
+}
+
+/* #4253: the whole line, the line end before it included, is one buffer. */
+static void test_event_line_format(void) {
+    char line[NK_EVENT_LINE_BUFFER_BYTES];
+    char text[NK_EVENT_LINE_MAX + 1u];
+    CHECK(format_event_line(line, sizeof(line), true, 17u, "BOOT_EVENT phase=%s", "init") == 31u &&
+              strcmp(line, "\nBOOT_EVENT phase=init t_ns=17\n") == 0,
+          "a fresh line starts with a line end");
+    CHECK(format_event_line(line, sizeof(line), false, 0u, "BOOT_EVENT phase=init") == 22u &&
+              strcmp(line, "BOOT_EVENT phase=init\n") == 0,
+          "an untimed event is its text and a line end");
+    CHECK(format_event_line(line, sizeof(line) - 1u, false, 0u, "x") == 0u,
+          "a buffer that cannot hold the longest line is refused");
+    /* The bound counts the timestamp: the text alone would fit. */
+    memset(text, 'L', sizeof(text) - 1u);
+    text[sizeof(text) - 1u] = '\0';
+    memcpy(text, "BOOT_EVENT phase=stop ", 22u);
+    size_t length = format_event_line(line, sizeof(line), true, 17u, "%s", text);
+    static const char refused[] = "\nBOOT_EVENT phase=event_not_written reason=too_long "
+                                  "bytes=1031 limit=1023 event=phase=stop LL";
+    CHECK(length > 0u && length <= NK_EVENT_LINE_MAX + 2u && line[length - 1u] == '\n' &&
+              strncmp(line, refused, sizeof(refused) - 1u) == 0 &&
+              strstr(line, " t_ns=17\n") != NULL,
+          "an event too long with its timestamp is refused by name");
+    CHECK(strstr(line, "BOOT_EVENT phase=stop") == NULL,
+          "the refused event's line cannot be read as that event");
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+/* The next message waiting in the pipe is exactly this text. */
+static bool pipe_message_is(HANDLE reader, const char *expected) {
+    char record[256];
+    DWORD waiting = 0;
+    DWORD got = 0;
+    return PeekNamedPipe(reader, NULL, 0, NULL, &waiting, NULL) && waiting > 0 &&
+           ReadFile(reader, record, sizeof(record), &got, NULL) && got == strlen(expected) &&
+           memcmp(record, expected, got) == 0;
+}
+#endif
+
+/* #4253: an event reaches its stream in one write, so nothing another writer sends to the same
+   pipe lands inside it. */
+static void test_boot_event_is_one_write(void) {
+#if defined(_WIN32) || defined(_WIN64)
+    /* A message pipe keeps every write apart. Both an even and an odd length: failing before, the
+       Windows C runtime sent an unbuffered stream's odd last byte, the line end, on its own. */
+    char name[64];
+    snprintf(name, sizeof(name), "\\\\.\\pipe\\nk-one-write-%lu", test_process_id());
+    HANDLE reader = CreateNamedPipeA(name, PIPE_ACCESS_INBOUND,
+                                     PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE |
+                                         PIPE_REJECT_REMOTE_CLIENTS,
+                                     1, 0, 65536, 0, NULL);
+    HANDLE writer = CreateFileA(name, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(reader != INVALID_HANDLE_VALUE && writer != INVALID_HANDLE_VALUE, "message pipe opens");
+    if (reader == INVALID_HANDLE_VALUE || writer == INVALID_HANDLE_VALUE) return;
+    FILE *stream = _fdopen(_open_osfhandle((intptr_t)writer, _O_BINARY), "wb");
+    CHECK(stream != NULL, "message stream opens");
+    clear_boot_event_path();
+    for (int buffered = 0; stream && buffered < 2; buffered++) {
+        CHECK(setvbuf(stream, NULL, buffered ? _IOFBF : _IONBF, buffered ? 4096u : 0u) == 0,
+              "stream buffering is set");
+        for (int odd = 0; odd < 2; odd++) {
+            if (buffered) (void)fputs("held text", stream);
+            emit_boot_event(stream, 17u, "BOOT_EVENT phase=%s", odd ? "one_write" : "one_writes");
+            if (buffered) {
+                CHECK(pipe_message_is(reader, "held text"),
+                      "what the stream held is written before the event");
+            }
+            CHECK(pipe_message_is(reader, odd ? "BOOT_EVENT phase=one_write t_ns=17\n"
+                                              : "BOOT_EVENT phase=one_writes t_ns=17\n"),
+                  "the event, its timestamp and its line end are one write");
+            DWORD waiting = 1;
+            CHECK(PeekNamedPipe(reader, NULL, 0, NULL, &waiting, NULL) && waiting == 0,
+                  "nothing follows the event");
+        }
+    }
+    if (stream) fclose(stream);
+    CloseHandle(reader);
+#else
+    enum { EVENTS = 2000 };
+    int pair[2];
+    clear_boot_event_path();
+    CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == 0, "datagram pair opens");
+    for (int buffered = 0; buffered < 2; buffered++) {
+        char record[256];
+        FILE *stream = fdopen(dup(pair[1]), "w");
+        CHECK(stream != NULL, "datagram stream opens");
+        if (!stream) break;
+        CHECK(setvbuf(stream, NULL, buffered ? _IOFBF : _IONBF, buffered ? 4096u : 0u) == 0,
+              "stream buffering is set");
+        if (buffered) (void)fputs("held text", stream);
+        emit_boot_event(stream, 17u, "BOOT_EVENT phase=%s", "one_write");
+        ssize_t got = recv(pair[0], record, sizeof(record) - 1u, MSG_DONTWAIT);
+        if (buffered) {
+            CHECK(got == 9 && memcmp(record, "held text", 9u) == 0,
+                  "what the stream held is written before the event");
+            got = recv(pair[0], record, sizeof(record) - 1u, MSG_DONTWAIT);
+        }
+        record[got > 0 ? got : 0] = '\0';
+        CHECK(strcmp(record, "BOOT_EVENT phase=one_write t_ns=17\n") == 0,
+              "the event, its timestamp and its line end are one write");
+        CHECK(recv(pair[0], record, sizeof(record), MSG_DONTWAIT) < 0,
+              "nothing follows the event");
+        fclose(stream);
+    }
+    /* Timing goes straight to stderr. One datagram must include both line ends. */
+    int saved = dup(STDERR_FILENO);
+    CHECK(saved >= 0 && dup2(pair[1], STDERR_FILENO) >= 0, "capture timing writes");
+    setenv(NK_OUTPUT_RELAY_ENV, NK_OUTPUT_RELAY_VERSION, 1);
+    nk_shared_timing_run_observed(false, "TEST", "1", "a", "b", "c", "d");
+    unsetenv(NK_OUTPUT_RELAY_ENV);
+    CHECK(dup2(saved, STDERR_FILENO) >= 0, "restore stderr");
+    close(saved);
+    static const char timing[] = "\nBOOT_EVENT phase=timing_package mode=stock disc_id=TEST "
+        "disc_version=1 executable_sha256=a declaration_id=b declaration_sha256=c symbol_map_sha256=d\n";
+    char packet[sizeof(timing)];
+    CHECK(recv(pair[0], packet, sizeof(packet), MSG_DONTWAIT) == (ssize_t)sizeof(timing) - 1 &&
+              memcmp(packet, timing, sizeof(timing) - 1u) == 0,
+          "relayed timing is one write including the leading newline");
+    close(pair[0]);
+    close(pair[1]);
+
+    /* The same on a pipe that another writer floods with text that ends no line. */
+    int pipe_fds[2];
+    CHECK(pipe(pipe_fds) == 0, "event pipe opens");
+    fflush(NULL);
+    pid_t flood = fork();
+    if (flood == 0) {
+        close(pipe_fds[0]);
+        for (;;) {
+            if (write(pipe_fds[1], "no line end ", 12u) < 0) _exit(0);
+        }
+    }
+    pid_t writer = fork();
+    if (writer == 0) {
+        FILE *events = fdopen(pipe_fds[1], "w");
+        if (!events || setvbuf(events, NULL, _IONBF, 0u) != 0) _exit(1);
+        for (int i = 1; i <= EVENTS; i++) {
+            emit_boot_event(events, (uint64_t)i, "BOOT_EVENT phase=flood event=%d", i);
+        }
+        _exit(0);
+    }
+    CHECK(flood > 0 && writer > 0, "flood and event writers start");
+    close(pipe_fds[1]);
+    /* A line ends only where an event does, so each line must end with one whole event. */
+    FILE *reader = fdopen(pipe_fds[0], "r");
+    char *line = NULL;
+    size_t capacity = 0u;
+    int whole = 0;
+    while (reader && flood > 0 && writer > 0 && whole < EVENTS) {
+        char expected[96];
+        ssize_t length = getline(&line, &capacity, reader);
+        int size = snprintf(expected, sizeof(expected), "BOOT_EVENT phase=flood event=%d t_ns=%d\n",
+                            whole + 1, whole + 1);
+        if (length < size || strcmp(line + length - size, expected) != 0) break;
+        whole++;
+    }
+    CHECK(whole == EVENTS, "every event stays whole while another writer floods the pipe");
+    if (writer > 0) (void)kill(writer, SIGKILL);
+    if (flood > 0) (void)kill(flood, SIGKILL);
+    if (reader) fclose(reader);
+    free(line);
+    if (writer > 0) (void)waitpid(writer, NULL, 0);
+    if (flood > 0) (void)waitpid(flood, NULL, 0);
+#endif
+}
+
 /* #2151: each start-up outcome gives its path, and the event line the runtime writes reads
    back as that path in the player. */
 static void test_preset_refusal_events(void) {
@@ -437,6 +640,40 @@ static void test_preset_refusal_events(void) {
           nk_fsr1_refusal_event_parse("BOOT_EVENT phase=present_upscale_refused mode=anime4k reason=new_reason") == NK_FSR1_REFUSAL_NONE &&
           nk_fsr1_refusal_event_parse("stderr: BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=new_reason") == NK_FSR1_REFUSAL_NONE,
           "empty reasons and unrelated lines are not FSR 1 refusals");
+}
+
+/* An optional display part's answer goes from the runtime to the player whole: each event names
+   its part and state, a time suffix is allowed, and any other line is not one. */
+static void test_display_option_events(void) {
+    for (int i = 0; i < NK_DISPLAY_OPTION_COUNT; ++i) {
+        for (int on = 0; on < 2; ++on) {
+            char line[160];
+            NkDisplayOption option = NK_DISPLAY_OPTION_COUNT;
+            const char *event = nk_display_option_event((NkDisplayOption)i, on != 0);
+            CHECK(event != NULL, "every display option has both events");
+            snprintf(line, sizeof line, "%s t_ns=12", event);
+            CHECK(nk_display_option_event_parse(event, &option) == on && (int)option == i,
+                  "a display option event reads back as itself");
+            option = NK_DISPLAY_OPTION_COUNT;
+            CHECK(nk_display_option_event_parse(line, &option) == on && (int)option == i,
+                  "a display option event reads back with its time");
+            snprintf(line, sizeof line, "%sx", event);
+            CHECK(nk_display_option_event_parse(line, &option) == -1,
+                  "a longer state is not a display option event");
+        }
+    }
+    NkDisplayOption none = NK_DISPLAY_OPTION_COUNT;
+    CHECK(strcmp(nk_display_option_event(NK_DISPLAY_OPTION_LOW_LATENCY, false),
+                 "BOOT_EVENT phase=display_option option=low_latency state=unavailable") == 0,
+          "the low latency event's words are the contract's");
+    CHECK(strcmp(nk_display_option_event(NK_DISPLAY_OPTION_HDR, true),
+                 "BOOT_EVENT phase=display_option option=hdr state=on") == 0,
+          "the HDR event's words are the contract's");
+    CHECK(nk_display_option_event(NK_DISPLAY_OPTION_COUNT, true) == NULL &&
+          nk_display_option_event_parse(NULL, &none) == -1 &&
+          nk_display_option_event_parse("BOOT_EVENT phase=display_option option=other state=on", &none) == -1 &&
+          none == NK_DISPLAY_OPTION_COUNT,
+          "an unknown display option is neither written nor read");
 }
 
 /* #4584: a refused save folder's event carries the folder's own name and back, with no two
@@ -670,7 +907,7 @@ static void test_render_missing_features(void) {
 static void test_render_fallback_event(void) {
     static const char *const names[NK_RENDER_EFFECT_COUNT] = {
         "stencil", "color_test", "logic_op", "write_mask", "ram_fb", "wide_stride", "mips",
-        "line", "point"
+        "line", "point", "texture"
     };
     static const char *const refused[] = {
         "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none",
@@ -1125,6 +1362,104 @@ static void test_utf8_char_len(void) {
     CHECK(mismatches == 0, "UTF-8 length agrees with the decoding reference on every sequence");
 }
 
+/* #5130: UTF-8 to UTF-16 and back. Every code point goes through both ways; the rest is what must
+ * be refused. */
+static void test_utf16_text(void) {
+    uint16_t units[8];
+    char text[16];
+    size_t count = 0;
+    unsigned long wrong = 0;
+    for (uint32_t cp = 1u; cp <= 0x10FFFFu; cp++) {
+        char want[8] = { 0 };
+        const bool surrogate = cp >= 0xD800u && cp <= 0xDFFFu;
+        if (cp < 0x80u) {
+            want[0] = (char)cp;
+        } else if (cp < 0x800u) {
+            want[0] = (char)(0xC0u | (cp >> 6));
+            want[1] = (char)(0x80u | (cp & 0x3Fu));
+        } else if (cp < 0x10000u) {
+            want[0] = (char)(0xE0u | (cp >> 12));
+            want[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            want[2] = (char)(0x80u | (cp & 0x3Fu));
+        } else {
+            want[0] = (char)(0xF0u | (cp >> 18));
+            want[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+            want[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            want[3] = (char)(0x80u | (cp & 0x3Fu));
+        }
+        const bool there = nk_utf8_to_utf16(want, false, units, 8u, &count);
+        if (surrogate) {
+            const uint16_t lone = (uint16_t)cp;
+            wrong += there || count != 0u || nk_utf8_to_utf16(want, true, units, 8u, &count) ||
+                     nk_utf16_to_utf8(&lone, 1u, text, sizeof text) || text[0] != '\0';
+            continue;
+        }
+        const uint32_t back = count == 2u ? 0x10000u + ((units[0] - 0xD800u) << 10) + (units[1] - 0xDC00u)
+                                          : units[0];
+        wrong += !there || count != (cp > 0xFFFFu ? 2u : 1u) || back != cp ||
+                 !nk_utf16_to_utf8(units, count, text, sizeof text) || strcmp(text, want) != 0;
+    }
+    CHECK(wrong == 0, "every code point goes to UTF-16 and back, and no surrogate alone does");
+
+    static const struct { const char *name, *text; bool strict, pairs; } cases[] = {
+        { "empty text", "", true, true },
+        { "a path with a character past U+FFFF", "/a/\xF0\x9F\x8E\xAE/b", true, true },
+        { "that character as Java's pair", "/a/\xED\xA0\xBC\xED\xBE\xAE/b", false, true },
+        { "a pair the wrong way round", "\xED\xBE\xAE\xED\xA0\xBC", false, false },
+        { "a pair cut in its second half", "\xED\xA0\xBC\xED\xBE", false, false },
+        { "a high surrogate, then a letter", "\xED\xA0\xBC""abc", false, false },
+        { "a stray byte", "a\xFF", false, false },
+        { "a stray continuation byte", "a\x80""b", false, false },
+        { "an overlong slash", "\xC0\xAF", false, false },
+        { "Java's two-byte NUL", "a\xC0\x80""b", false, false },
+        { "an overlong three-byte form", "\xE0\x80\xAF", false, false },
+        { "an overlong four-byte form", "\xF0\x80\x80\xAF", false, false },
+        { "past U+10FFFF", "\xF4\x90\x80\x80", false, false },
+        { "four bytes cut to three", "a\xF0\x9F\x8E", false, false },
+        { "two bytes cut to one", "\xC3", false, false },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        uint16_t out[32];
+        size_t n = 99u;
+        const bool strict = nk_utf8_to_utf16(cases[i].text, false, out, 32u, &n);
+        const bool strict_count = strict || n == 0u;
+        const bool pairs = nk_utf8_to_utf16(cases[i].text, true, out, 32u, &n);
+        if (strict != cases[i].strict || pairs != cases[i].pairs || !strict_count || (!pairs && n != 0u)) {
+            fprintf(stderr, "FAIL: UTF-16 of %s: strict %d (want %d), pairs %d (want %d)\n",
+                    cases[i].name, strict, cases[i].strict, pairs, cases[i].pairs);
+            failures++;
+        }
+    }
+    CHECK(nk_utf8_to_utf16("\xED\xA0\xBC\xED\xBE\xAE", true, units, 2u, &count) && count == 2u &&
+          units[0] == 0xD83Cu && units[1] == 0xDFAEu, "Java's pair is the one character U+1F3AE");
+
+    /* The limit: exactly full is taken, one unit or byte less is refused and nothing is written
+     * past it. */
+    units[2] = 0x5555u;
+    CHECK(nk_utf8_to_utf16("ab", false, units, 2u, &count) && count == 2u && units[2] == 0x5555u,
+          "text that fills the units exactly is taken");
+    CHECK(!nk_utf8_to_utf16("abc", false, units, 2u, &count) && count == 0u && units[2] == 0x5555u,
+          "one unit too many is refused");
+    CHECK(!nk_utf8_to_utf16("a\xF0\x9F\x8E\xAE", false, units, 2u, &count) && units[2] == 0x5555u,
+          "a pair is not split at the limit");
+    const uint16_t pad[3] = { 'a', 0xD83Cu, 0xDFAEu };
+    memset(text, 'x', sizeof text);
+    CHECK(nk_utf16_to_utf8(pad, 3u, text, 6u) && strcmp(text, "a\xF0\x9F\x8E\xAE") == 0 && text[6] == 'x',
+          "UTF-8 that fills the bytes exactly is taken");
+    CHECK(!nk_utf16_to_utf8(pad, 3u, text, 5u) && text[0] == '\0' && text[5] == '\0',
+          "UTF-8 with no room for its end is refused");
+    CHECK(!nk_utf16_to_utf8(pad, 2u, text, sizeof text), "a pair cut by the count is refused");
+    const uint16_t unpaired[2] = { 0xD83Cu, 'a' };
+    CHECK(!nk_utf16_to_utf8(unpaired, 2u, text, sizeof text) && text[0] == '\0',
+          "a high surrogate, then a letter, is refused");
+    const uint16_t nul[3] = { 'a', 0u, 'b' };
+    CHECK(!nk_utf16_to_utf8(nul, 3u, text, sizeof text) && text[0] == '\0',
+          "a NUL inside the text is refused, not cut there");
+    CHECK(nk_utf16_to_utf8(NULL, 0u, text, 1u) && text[0] == '\0', "no units are the empty text");
+    CHECK(!nk_utf8_to_utf16(NULL, false, units, 2u, &count) && !nk_utf16_to_utf8(NULL, 1u, text, 4u) &&
+          !nk_utf16_to_utf8(pad, 1u, text, 0u), "no text and no room are refused");
+}
+
 static bool write_test_bytes(const char *path, const unsigned char *bytes, size_t size) {
     FILE *file = nk_fopen_utf8(path, "wb");
     bool ok;
@@ -1305,6 +1640,10 @@ static void test_device_form(void) {
     CHECK(nk_device_form_from(&facts) == NK_DEVICE_PHONE_OR_TABLET, "nk_device_form_from(&facts) == NK_DEVICE_PHONE_OR_TABLET");
     facts.android_form = "tv";
     CHECK(nk_device_form_from(&facts) == NK_DEVICE_TV, "nk_device_form_from(&facts) == NK_DEVICE_TV");
+    facts.android_form = "handheld";
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_HANDHELD, "Android with a built-in gamepad");
+    facts.android_form = "touch";
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_PHONE_OR_TABLET, "Android without a built-in gamepad");
     facts.android_form = "TV";                           /* the launcher's word, exactly */
     CHECK(nk_device_form_from(&facts) == NK_DEVICE_PHONE_OR_TABLET, "nk_device_form_from(&facts) == NK_DEVICE_PHONE_OR_TABLET");
     facts.steam_deck = "1";                              /* not an Android signal */
@@ -1316,19 +1655,98 @@ static void test_device_form(void) {
     CHECK(strcmp(nk_device_form_name(NK_DEVICE_HANDHELD), "handheld") == 0, "strcmp(nk_device_form_name(NK_DEVICE_HANDHELD), \"handheld\") == 0");
     CHECK(strcmp(nk_device_form_name(NK_DEVICE_TV), "TV") == 0, "strcmp(nk_device_form_name(NK_DEVICE_TV), \"TV\") == 0");
     CHECK(strcmp(nk_device_form_name(99), "unknown") == 0, "strcmp(nk_device_form_name(99), \"unknown\") == 0");
+
+}
+
+/* Go offline (#4959): the switch is a file, and each process looks for it itself. */
+static void offline_file(const char *path, bool there) {
+    if (there) {
+        FILE *f = fopen(path, "wb");
+        CHECK(f != NULL, "the switch's file is written");
+        if (f) (void)fclose(f);
+    } else {
+        (void)remove(path);
+    }
+}
+
+static void offline_wait(void) {
+#if defined(_WIN32) || defined(_WIN64)
+    Sleep(NK_OFFLINE_LOOK_MS + 100u);
+#else
+    const struct timespec wait = {0, (long)(NK_OFFLINE_LOOK_MS + 100u) * 1000000L};
+    (void)nanosleep(&wait, NULL);
+#endif
+}
+
+static void test_offline(void) {
+    static const char inherited[] = SELFTEST_OFFLINE_FILE ".game", used[] = SELFTEST_OFFLINE_FILE;
+    char too_long[NK_OFFLINE_FILE_MAX + 1u];
+    offline_file(inherited, false);
+    offline_file(used, false);
+    /* A game: the launcher names the file, and what turns it on is not asked. It is on within one
+       look, and stays on for the game also when the file goes. First here: the name is read once. */
+#if defined(_WIN32) || defined(_WIN64)
+    (void)_putenv_s("SR_OFFLINE_FILE", inherited);
+#else
+    (void)setenv("SR_OFFLINE_FILE", inherited, 1);
+#endif
+    CHECK(!nk_offline() && strcmp(nk_offline_file(), inherited) == 0, "a game: online without the file");
+    offline_file(inherited, true);
+    offline_wait();
+    CHECK(nk_offline(), "a game: offline once the file is there");
+    offline_file(inherited, false);
+    offline_wait();
+    CHECK(nk_offline() && nk_offline_look_now(), "a game stays offline until it ends");
+
+    /* A launcher follows its own file both ways, whatever it inherited. */
+    CHECK(nk_offline_use_file(used) && !nk_offline(), "a launcher: online without the file");
+    offline_file(used, true);
+    CHECK(!nk_offline(), "between two looks the last answer holds");
+    CHECK(nk_offline_look_now() && nk_offline(), "looked for now: offline");
+    offline_file(used, false);
+    offline_wait();
+    CHECK(!nk_offline(), "another process took the file away: online");
+    offline_file(used, true);
+    CHECK(nk_offline_use_file(used) && nk_offline(), "the file is looked for as soon as it is named");
+    CHECK(nk_offline_use_file(SELFTEST_OFFLINE_FILE "/below") && !nk_offline(),
+          "a name below a file does not exist");
+    offline_file(used, false);
+    CHECK(nk_offline_use_file(".") && nk_offline(), "anything of that name counts");
+#if !defined(_WIN32) && !defined(_WIN64)
+    {
+        /* A name the system can't look up: nobody knows whether the file is there, so it counts. */
+        char part[320];
+        memset(part, 'a', sizeof(part) - 1u);
+        part[sizeof(part) - 1u] = '\0';
+        CHECK(nk_offline_use_file(part) && nk_offline(), "a name that can't be looked up counts as there");
+    }
+#endif
+    CHECK(nk_offline_use_file(NULL) && !nk_offline() && nk_offline_file()[0] == '\0', "no file: never offline");
+    memset(too_long, 'a', sizeof(too_long) - 1u);
+    too_long[sizeof(too_long) - 1u] = '\0';
+    CHECK(!nk_offline_use_file(too_long) && !nk_offline(), "a name that does not fit is refused");
+    nk_offline_force_for_test(true);
+    CHECK(nk_offline(), "the tests' own switch");
+    nk_offline_force_for_test(false);
+    CHECK(!nk_offline(), "and off again");
 }
 
 int main(void) {
+    test_offline();
     test_device_form();
     test_path_joins();
     test_legacy_path_contracts();
     test_text_copy();
     test_utf8_open();
     test_utf8_char_len();
+    test_utf16_text();
     test_read_file_bounded();
     test_size_format();
     test_boot_events();
+    test_event_line_format();
+    test_boot_event_is_one_write();
     test_preset_refusal_events();
+    test_display_option_events();
     test_savedata_events();
     test_render_path();
     test_render_missing_features();

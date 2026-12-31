@@ -26,7 +26,8 @@ Only a folder this tool created (it holds a ``.nakagawa-install.json`` that pass
 checks ``--uninstall`` applies) is ever replaced, so pointing ``--dest`` at an unrelated
 folder fails closed. Staging again over a portable install (a ``bin/portable.txt``) moves
 ``bin/portable.txt`` and ``bin/data`` into the new ``bin/``, also out of a ``bin.old`` a
-crashed update left, so an update never deletes the user's data. A folder the
+crashed update left, so an update never deletes the user's data. An update that cannot put
+every part in place puts the old copy back whole (#5962). A folder the
 Windows installer set up (it holds ``unins000.exe``) is refused for staging and for
 ``--uninstall`` (``INSTALL_DESTINATION_INSTALLER_OWNED``), and a shortcut that starts a
 different existing copy is never replaced (``INSTALL_SHORTCUT_OTHER_COPY``, checked for
@@ -54,9 +55,11 @@ recorded entry starts is refused unless a shortcut flag rewrites the entry (#392
 The entry and its icon are written whole, as a new file that takes the name, and never
 through a symbolic link: a link at either name or at a folder between the data folder and
 it is refused (``INSTALL_DESKTOP_ENTRY_LINK``), and so is an existing entry this tool did
-not write (``INSTALL_DESKTOP_ENTRY_NOT_OURS``). A percent sign in the install folder or
+not write (``INSTALL_DESKTOP_ENTRY_NOT_OURS``) or that starts another copy that is still
+there (``INSTALL_DESKTOP_ENTRY_OTHER_COPY``). A percent sign in the install folder or
 the player's file name is refused (``INSTALL_DESKTOP_ENTRY_PERCENT``): GNOME drops such
-an entry.
+an entry. Staging with a shortcut flag makes every one of these checks before it changes
+anything (#5962).
 
 ``--uninstall --dest <folder>`` removes what this tool wrote and nothing else (#2003,
 #324): ``bin/``, ``source/``, the icon, the marker, any half-finished ``.old`` or
@@ -66,10 +69,11 @@ cache live under ``%LOCALAPPDATA%\\Nakagawa`` (on Linux ``~/.local/share/Nakagaw
 ``~/.local/share/nakagawa-recomp`` for an earlier install),
 not in the install. In portable mode (a ``bin/portable.txt``) the data folder
 ``bin/data``, the portable marker and the install marker stay where they are, so the
-user's data is never removed with the program. A recorded path whose name this tool would
-not have written is skipped, so an edited marker cannot make it delete another file; the one
-exception is a ``.lnk`` (a ``--shortcut`` of your own name) that starts this install's player. A
-folder with no marker is refused. ``--dry-run`` lists what would go.
+user's data is never removed with the program. ``bin/data`` stays without the marker too
+(#5576). A recorded shortcut or entry goes only while it starts a program in this
+install's ``bin/``, whatever its name is, and the entry's icon goes with it. One that starts
+another copy, or that cannot be read, is skipped and listed (#5962). So is any other file, so
+an edited marker cannot make it delete one. A folder with no marker is refused. ``--dry-run`` lists what would go.
 
 The install's ``bin/`` also carries ``runtime-manifest.json``
 (``tools/stage_runtime_dlls.py``): the size, SHA-256 and imports of the player
@@ -87,6 +91,14 @@ entries sorted by path, all dated ``SOURCE_DATE_EPOCH`` (the source commit's
 time unless set), with fixed permissions, no extra fields and no comment.
 Links, absolute or parent-relative names and Git metadata (a `.git` entry,
 which the source export rewrites on every run) are refused.
+The ZIP of a stage that carries the build tools (``prereqs/bundle-inventory.txt``)
+holds most of ``source/`` and ``prereqs/`` in two ZIPs of their own, ``source.zip``
+and ``prereqs/build-tools.zip``, so that unpacking the download takes seconds
+(#4266). ``prereqs/unpack-list.txt`` names every file of the two folders with its
+size and SHA-256: the player unpacks them once, when a build first needs them, and
+checks each file against it. What the library reads, the licence texts and every
+page a reader can open, with all it links, stay outside. The stage itself stays
+whole; the installer is built from it.
 
 ``--portable-tar`` writes the Linux archive (``nakagawa-recomp-<version>-linux-x64.tar.gz``)
 from a stage made on Linux, with the same checks, reference audit and record (#306):
@@ -101,7 +113,17 @@ Usage::
     python tools/stage_install.py --dest "<install folder>" --desktop-shortcut --start-menu-shortcut
     python tools/stage_install.py --portable-zip <out.zip> --zip-stage <staged folder> --artifact-reference <pins>
     python tools/stage_install.py --portable-tar <out.tar.gz> --archive-stage <staged folder> --artifact-reference <pins>
+    python tools/stage_install.py --scan-package <package> --original-bytes <disc image or module folder>
     python tools/stage_install.py --check-assets <release folder, or file names>
+
+``--original-bytes`` (repeatable) makes either archive writer compare every file of the
+finished archive with a game's own files and refuse one that shares a run of 64 or more
+bytes (``ORIGINAL_BYTES_FOUND``, #3907). Filler and public tables do not count, and simple
+data, such as a mask or a flat picture, counts only when there is enough of it: "Scan for original game bytes" in
+``docs/PREVIEW_RELEASE.md`` has the exact limits. Without the option the printed event says
+``"original_bytes_scan": "NOT_RUN"``.
+``--scan-package`` runs the same scan on a package that already exists. The inputs are
+private: they are read here and never named, copied or sent.
 
 ``--check-assets`` checks the names of a release's files against the one-archive-
 per-platform contract in ``docs/PREVIEW_RELEASE.md`` (#1876).
@@ -110,23 +132,32 @@ per-platform contract in ``docs/PREVIEW_RELEASE.md`` (#1876).
 from __future__ import annotations
 
 import argparse
+from array import array
 from datetime import datetime, timezone
 import gzip
+import hashlib
 import io
+import itertools
 import json
 import contextlib
+import functools
+import heapq
+import math
+import mmap
 import os
 from pathlib import Path, PurePosixPath
 import shutil
 import re
 import secrets
 import stat
+import string
+import struct
 import subprocess
 import sys
 import tempfile
 import tarfile
 import time
-from typing import Callable, NamedTuple, NoReturn
+from typing import Callable, Iterable, Iterator, NamedTuple, NoReturn, Sequence
 import zipfile
 import zlib
 
@@ -137,7 +168,7 @@ if str(ROOT / "tools") not in sys.path:
 import build_profile  # noqa: E402
 import lint_docs  # noqa: E402
 import make_app_icon  # noqa: E402
-from nk_core.package_cache import sha256_file  # noqa: E402
+from nk_core.package_cache import sha256_file, source_build_identity  # noqa: E402
 from nk_powershell import powershell_env, powershell_exe  # noqa: E402
 import package_notices  # noqa: E402
 import publish_audit  # noqa: E402
@@ -216,6 +247,28 @@ def export_source(repo: Path, destination: Path, revision: str = "HEAD") -> str:
         raise InstallError("INSTALL_SOURCE_EXPORT_FAILED: the export has no tools/nk_cli.py")
     returned: str = commit
     return returned
+
+
+#: The player's fonts, music and disc list, by file type. A package holds each once, in ``bin/assets``, where a
+#: build from its ``source/`` finds them too (mk/housekeeping.mk). Their licences and other texts stay in both.
+ASSET_ONCE_SUFFIXES = (".ogg", ".ttf", ".zip")
+
+
+def assets_held_twice(layout: Path) -> list[Path]:
+    """The asset files of a layout's ``source/`` that its ``bin/assets`` holds too."""
+    return [layout / "source" / shipped.relative_to(layout / "bin")
+            for shipped in sorted((layout / "bin" / "assets").rglob("*"))
+            if shipped.suffix in ASSET_ONCE_SUFFIXES
+            and (layout / "source" / shipped.relative_to(layout / "bin")).is_file()]
+
+
+def keep_assets_once(layout: Path) -> int:
+    """Take each of them that is the same file, byte for byte, out of ``source/`` (#5987); return how many."""
+    same = [copy for copy in assets_held_twice(layout)
+            if sha256_file(copy) == sha256_file(layout / "bin" / copy.relative_to(layout / "source"))]
+    for copy in same:
+        copy.unlink()
+    return len(same)
 
 
 PLAYER_BUILD_BUILT_FOR = "BUILT_FOR"
@@ -330,7 +383,20 @@ def _check_destination(dest: Path) -> None:
     raise InstallError("INSTALL_DESTINATION_INVALID: the install must be outside the source tree")
 
 
-def _carry_entries(old: Path, final: Path, carry: tuple[str, ...]) -> None:
+class _MoveFailed(Exception):
+    """A rename of an update failed; the text says which one."""
+
+
+def _move(source: Path, target: Path, what: str, moves: list[tuple[Path, Path]]) -> None:
+    """Rename ``source`` to ``target`` and note it in ``moves``, so that it can be undone."""
+    try:
+        source.rename(target)
+    except OSError as exc:
+        raise _MoveFailed(f"{what} ({exc})") from exc
+    moves.append((source, target))
+
+
+def _carry_entries(old: Path, final: Path, carry: tuple[str, ...], moves: list[tuple[Path, Path]]) -> None:
     """Move each ``carry`` entry of ``old`` into ``final``. One both hold is refused untouched."""
     for name in carry:
         source = old / name
@@ -342,43 +408,111 @@ def _carry_entries(old: Path, final: Path, carry: tuple[str, ...]) -> None:
                 f"INSTALL_PORTABLE_DATA_CONFLICT: both {source} and {target} exist; a crashed update "
                 "left two copies of the portable data. Keep the one you want, move the other out of "
                 "the install, and run the install again")
-        try:
-            source.rename(target)
-        except OSError as exc:
-            raise InstallError(
-                f"INSTALL_IN_USE: {source} could not be moved into {final} ({exc}); close the player "
-                "and run the install again") from exc
+        _move(source, target, f"{name} could not be moved into the new {final.name} folder", moves)
 
 
-def _replace_owned(staged: Path, final: Path, carry: tuple[str, ...] = ()) -> None:
-    """Swap a freshly staged folder into place; the old copy is removed only after.
+def _old_name(final: Path) -> Path:
+    return final.with_name(final.name + ".old")
 
-    The ``carry`` entries (the portable marker and data folder in ``bin/``) belong to the user:
-    they move from the replaced copy into the new one before it is removed. A leftover ``.old``
-    copy from a crashed update hands its entries on the same way, so an update never deletes them."""
-    old = final.with_name(final.name + ".old")
-    if old.exists():
-        if carry and any((old / name).exists() or (old / name).is_symlink() for name in carry):
-            if final.exists():
-                _carry_entries(old, final, carry)
-            else:
-                # The crash came between the two renames: the leftover is the live copy.
-                old.rename(final)
-        if old.exists():
-            shutil.rmtree(old)
-    if final.exists():
-        try:
-            final.rename(old)
-        except OSError as exc:
-            raise InstallError(
-                f"INSTALL_IN_USE: {final} could not be replaced ({exc}); close the player "
-                "and run the install again"
-            ) from exc
-    staged.rename(final)
-    if old.exists():
-        if carry:
-            _carry_entries(old, final, carry)
+
+def _discard_old(old: Path, carry: tuple[str, ...] | None) -> None:
+    if carry is None:
+        old.unlink()
+    else:
         shutil.rmtree(old)
+
+
+def _recover_leftover(final: Path, carry: tuple[str, ...] | None) -> None:
+    """Deal with the ``.old`` copy a crashed update left, so that its name is free."""
+    old = _old_name(final)
+    if not old.exists() and not old.is_symlink():
+        return
+    try:
+        if final.exists() or final.is_symlink():
+            if carry:
+                _carry_entries(old, final, carry, [])
+            try:
+                _discard_old(old, carry)
+            except OSError as exc:
+                raise _MoveFailed(f"{old} could not be removed ({exc})") from exc
+        else:
+            # The update stopped between its renames: the leftover is the only copy.
+            _move(old, final, f"{old} could not be renamed to {final.name}", [])
+    except _MoveFailed as exc:
+        raise InstallError(f"INSTALL_IN_USE: {exc}; close the player and run the install again") from exc
+
+
+def _undo_swaps(swapped: list[tuple[Path, list[tuple[Path, Path]]]]) -> list[tuple[Path, OSError]]:
+    """Undo the renames in reverse order and return the entries that stay changed.
+
+    A folder's first rename that fails ends its undo: the user's data may still be in the new folder,
+    which must then not go back to the staging folder, where it would be deleted."""
+    stuck = []
+    for final, moves in reversed(swapped):
+        for source, target in reversed(moves):
+            try:
+                target.rename(source)
+            except OSError as exc:
+                stuck.append((final, exc))
+                break
+    return stuck
+
+
+def _replace_owned(entries: list[tuple[Path, Path, tuple[str, ...] | None]], marker: tuple[Path, Path]) -> None:
+    """Put a freshly staged copy in place, whole or not at all (#5962).
+
+    ``entries`` are (staged, final, carry), with None for a single file. The portable marker and data
+    folder in ``bin/`` belong to the user and move from the replaced folder into the new one. A leftover
+    ``.old`` folder from a crashed update hands its entries on the same way, so an update never deletes
+    them. Keep all old entries until the final atomic replacement of the install marker."""
+    for _staged, final, carry in entries:
+        _recover_leftover(final, carry)
+    had_old = any(final.exists() for _staged, final, _carry in entries)
+    files = {final for _, final, carry in entries if carry is None}
+    swapped: list[tuple[Path, list[tuple[Path, Path]]]] = []
+    try:
+        for staged, final, carry in entries:
+            moves: list[tuple[Path, Path]] = []
+            swapped.append((final, moves))
+            if final.is_symlink() or (final.is_file() if final in files else final.exists()):
+                _move(final, _old_name(final), f"{final} could not be replaced", moves)
+            name = final.name if carry is None else f"{final.name} folder"
+            _move(staged, final, f"the new {name} could not be moved into place", moves)
+        for (_staged, final, carry), (_final, moves) in zip(entries, swapped, strict=True):
+            if carry:
+                _carry_entries(_old_name(final), final, carry, moves)
+        try:
+            os.replace(*marker)
+        except OSError as exc:
+            raise _MoveFailed(f"the new {marker[1].name} could not be moved into place ({exc})") from exc
+    except BaseException as exc:
+        stuck = _undo_swaps(swapped)
+        if stuck:
+            details = []
+            for final, undo in stuck:
+                old = _old_name(final)
+                detail = (f"{final} could not be replaced ({undo})." if final in files else
+                          f"The {final.name} folder could not be put back ({undo}).")
+                if old.exists() or old.is_symlink():
+                    detail += f" The old one is in {old}."
+                    if final not in files and not final.exists():
+                        detail += f" You can also rename that folder to {final.name}."
+                details.append(detail)
+            raise InstallError(f"INSTALL_OLD_COPY_MOVED: {str(exc) or type(exc).__name__}. Close the player and run the "
+                               f"install again. {' '.join(details)}") from exc
+        if isinstance(exc, _MoveFailed):
+            still = "The old one is still there. " if had_old else ""
+            raise InstallError(f"INSTALL_IN_USE: {exc}. {still}Close the player and run the install again") from exc
+        raise
+    for _staged, final, carry in entries:
+        old = _old_name(final)
+        if old.exists() or old.is_symlink():
+            try:
+                _discard_old(old, carry)
+            except OSError as exc:
+                # The new copy is complete, so this is no failure.
+                print(f"stage_install: WARNING: {old} could not be removed ({exc}); the next install or "
+                      "--uninstall removes it", file=sys.stderr)
 
 
 def stage_install(dest: Path, player: Path, *, repo: Path = ROOT,
@@ -449,6 +583,7 @@ def stage_install(dest: Path, player: Path, *, repo: Path = ROOT,
                 raise InstallError(f"INSTALL_RUNTIME_STAGE_FAILED: {exc}") from exc
             runtime_stage = "STAGED"
         commit = export_source(repo, stage / "source", commit)
+        keep_assets_once(stage)
         (stage / "nakagawa.ico").write_bytes(app_icon())
         record = {
             "schema_version": SCHEMA_VERSION,
@@ -462,16 +597,21 @@ def stage_install(dest: Path, player: Path, *, repo: Path = ROOT,
             "staged_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
         }
         if not (dest / MARKER).is_file():
-            # A first install is marked before its swaps: one that fails between them leaves
+            # A first install is marked before its swaps: one that is stopped between them leaves
             # bin/ without source/, and only a marked folder can be staged again or uninstalled.
             _write_marker(dest, record)
-        _replace_owned(bin_dir, dest / "bin", carry=(PORTABLE_DATA_LEAF, PORTABLE_MARKER))
-        _replace_owned(stage / "source", dest / "source")
-        os.replace(stage / "nakagawa.ico", dest / "nakagawa.ico")
-    finally:
-        if stage.exists():
-            shutil.rmtree(stage)
-    _write_marker(dest, record)
+        _write_marker(stage, record)
+        # The marker is last: it names the player, so it changes only together with bin/.
+        _replace_owned([(bin_dir, dest / "bin", (PORTABLE_DATA_LEAF, PORTABLE_MARKER)),
+                        (stage / "source", dest / "source", ()),
+                        (stage / "nakagawa.ico", dest / "nakagawa.ico", None)],
+                       (stage / MARKER, dest / MARKER))
+    except BaseException:
+        # Whatever holds a staged file may also stop its removal; that must not replace the error that
+        # says what happened. --uninstall removes a .staging-* folder that stays.
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+    shutil.rmtree(stage)
     return record
 
 
@@ -670,20 +810,55 @@ def _write_entry_file(base: Path, target: Path, data: bytes) -> None:
         os.close(folder)
 
 
+def _in_this_bin(program: Path, dest: Path) -> bool:
+    """Whether ``program`` is a file of ``dest/bin``, which is what makes a shortcut or an entry this
+    copy's. The file's name doesn't count: a player can have any (#5962)."""
+    return os.path.normcase(os.path.realpath(program.parent)) == os.path.normcase(os.path.realpath(dest / "bin"))
+
+
+def check_desktop_entry(dest: Path, arguments: str, player_name: str) -> None:
+    """Refuse everything :func:`write_desktop_entry` would refuse, and change nothing.
+
+    The existing entry is replaced only when it starts this copy, or when this tool wrote it for a
+    copy that is gone, as after its folder was moved.
+    """
+    dest = dest.resolve()
+    data = xdg_data_home()
+    entry, icon = desktop_entry_paths()
+    check_desktop_entry_values(**{"install folder": str(dest), "player name": player_name,
+                                  "player arguments": arguments, "data folder": str(data)})
+    check_desktop_entry_command(**{"install folder": str(dest), "player name": player_name})
+    _refuse_entry_links(data, entry)
+    _refuse_entry_links(data, icon)
+    if not entry.exists():
+        return
+    current = desktop_entry_player(entry)
+    if current is not None and _in_this_bin(current, dest):
+        return
+    # Every release of this tool wrote the player's folder as Path. Without it the entry is the user's own, and
+    # the advice to remove another copy's entry would delete it.
+    if current is None or _desktop_entry_value(entry, "Path") != str(current.parent):
+        raise InstallError(
+            f"INSTALL_DESKTOP_ENTRY_NOT_OURS: {entry} is a menu entry this tool did not write. "
+            "Nothing was changed. Move or rename that file, then try again"
+        )
+    if current.is_file():
+        raise InstallError(
+            f"INSTALL_DESKTOP_ENTRY_OTHER_COPY: {entry} starts {current}, another copy that is "
+            "still there; remove that copy's entry first (--remove-desktop-entry with its folder "
+            "as --dest)"
+        )
+
+
 def write_desktop_entry(dest: Path, arguments: str = DEFAULT_ARGUMENTS,
                         player_name: str = "nakagawa_player") -> list[Path]:
     """Write the per-user application entry and its 256 px icon; return both paths."""
     dest = dest.resolve()
     data = xdg_data_home()
-    entry = data / "applications" / DESKTOP_ENTRY_NAME
-    icon = data / "icons" / "hicolor" / "256x256" / "apps" / DESKTOP_ICON_NAME
+    entry, icon = desktop_entry_paths()
     player = dest / "bin" / player_name
-    check_desktop_entry_values(**{"install folder": str(dest), "player name": player_name,
-                                  "player arguments": arguments, "data folder": str(data)})
-    check_desktop_entry_command(**{"install folder": str(dest), "player name": player_name})
-    # Both refusals before either write, so a refused icon leaves no new entry behind.
-    _refuse_entry_links(data, entry)
-    _refuse_entry_links(data, icon)
+    # Every refusal before either write, so a refused icon leaves no new entry behind.
+    check_desktop_entry(dest, arguments, player_name)
     command = _exec_quote(str(player)) + (f" {arguments.strip()}" if arguments.strip() else "")
     lines = [
         "[Desktop Entry]",
@@ -719,17 +894,25 @@ def _entry_string_value(raw: str) -> str:
     return "".join(out)
 
 
-def desktop_entry_player(entry: Path) -> Path | None:
-    """The player file a written entry starts (its ``TryExec``), or None when it names none."""
+def _desktop_entry_value(entry: Path, key: str) -> str | None:
+    """The first ``key`` of an entry, read back through its escapes, or None without one."""
     try:
         lines = entry.read_text(encoding="utf-8").split("\n")
     except (OSError, UnicodeDecodeError):
         return None
     for line in lines:
-        if line.startswith("TryExec="):
-            value = _entry_string_value(line.removeprefix("TryExec="))
-            return Path(value) if value else None
+        if line.startswith(f"{key}="):
+            return _entry_string_value(line.removeprefix(f"{key}="))
     return None
+
+
+def desktop_entry_player(entry: Path) -> Path | None:
+    """The player file a written entry starts (its ``TryExec``), or None when it names none.
+
+    This tool writes the whole path. A name without a folder is looked up in ``$PATH``, so an entry
+    that has one is somebody else's (#5962)."""
+    value = _desktop_entry_value(entry, "TryExec")
+    return Path(value) if value and Path(value).is_absolute() else None
 
 
 def desktop_entry_paths() -> tuple[Path, Path]:
@@ -756,23 +939,6 @@ def add_desktop_entry(dest: Path, arguments: str = DEFAULT_ARGUMENTS,
         raise InstallError(
             f"INSTALL_PLAYER_MISSING: {player} was not found; --dest names the folder that "
             "holds bin/, such as the unpacked release archive"
-        )
-    entry, icon = desktop_entry_paths()
-    data = xdg_data_home()
-    _refuse_entry_links(data, entry)
-    _refuse_entry_links(data, icon)
-    current = desktop_entry_player(entry)
-    if current is None and entry.exists():
-        raise InstallError(
-            f"INSTALL_DESKTOP_ENTRY_NOT_OURS: {entry} exists and names no player this tool can "
-            "read (every entry it writes has a TryExec line), so it was not written by this "
-            "tool; nothing was changed. Move that file away first"
-        )
-    if current is not None and current != player and current.is_file():
-        raise InstallError(
-            f"INSTALL_DESKTOP_ENTRY_OTHER_COPY: {entry} starts {current}, another copy that is "
-            "still there; remove that copy's entry first (--remove-desktop-entry with its folder "
-            "as --dest)"
         )
     paths = write_desktop_entry(dest, arguments, player_name)
     if (dest / MARKER).is_file():
@@ -971,7 +1137,7 @@ def _shell_path(path: Path) -> str:
 
 def read_shortcut_app_id(shortcut: Path) -> str:
     """The AppUserModelID a .lnk carries, or "" when it has none (Windows only)."""
-    if os.name != "nt":
+    if not IS_WINDOWS:
         raise InstallError("INSTALL_SHORTCUT_UNSUPPORTED: shortcuts are read on Windows only")
     environment = {**os.environ, "NK_LNK": _shell_path(shortcut), "NK_APP_ID_CS": _APP_ID_CSHARP}
     result = _run_powershell(_READ_APP_ID_SCRIPT, "INSTALL_SHORTCUT_UNREADABLE", environment)
@@ -989,7 +1155,7 @@ _READ_TARGET_SCRIPT = (
 
 def read_shortcut_target(shortcut: Path) -> str:
     """The program a .lnk starts, or "" when it cannot be read (Windows only)."""
-    if os.name != "nt":
+    if not IS_WINDOWS:
         raise InstallError("INSTALL_SHORTCUT_UNSUPPORTED: shortcuts are read on Windows only")
     result = _run_powershell(_READ_TARGET_SCRIPT, "INSTALL_SHORTCUT_UNREADABLE",
                              {**os.environ, "NK_LNK": _shell_path(shortcut)})
@@ -998,43 +1164,64 @@ def read_shortcut_target(shortcut: Path) -> str:
 
 def _check_shortcut_not_another_copys(shortcut: Path, dest: Path) -> None:
     """Refuse to replace the shortcut of a different, existing copy (the Windows installer writes the same
-    name with the same taskbar identity, so replacing it would break that copy's shortcut, and removing either
-    copy would remove the other's). The same copy, a stale shortcut whose program is gone, and one that cannot
-    be read are replaced."""
+    name with the same taskbar identity, so replacing it would break that copy's shortcut). One that cannot be
+    read may be the user's own and is refused too (#5962). The same copy's, and a stale shortcut whose program
+    is gone, are replaced."""
     if not shortcut.is_file():
         return
     target = read_shortcut_target(shortcut)
     if not target:
-        print(f"stage_install: note: could not read where {shortcut} points, so it is replaced", file=sys.stderr)
-        return
-    ours = dest / "bin" / "nakagawa_player.exe"
+        raise InstallError(
+            f"INSTALL_SHORTCUT_UNREADABLE: could not read what {shortcut} starts. Nothing was changed. "
+            "Move or rename that file, then try again")
     existing = Path(target)
-    if existing.is_file() and os.path.normcase(os.path.realpath(existing)) != os.path.normcase(
-            os.path.realpath(ours)):
+    if existing.is_file() and not _in_this_bin(existing, dest):
         raise InstallError(
             f"INSTALL_SHORTCUT_OTHER_COPY: {shortcut} already starts another copy of {APP_PROSE_NAME} ({existing}); "
             "writing it here would replace that copy's shortcut. Uninstall or delete that copy and its "
             "shortcut first, or choose another shortcut with --shortcut")
 
 
-def write_shortcut(shortcut: Path, dest: Path, arguments: str = DEFAULT_ARGUMENTS) -> None:
-    """Write a .lnk that starts bin/nakagawa_player.exe the way Explorer does, with the
-    player's AppUserModelID. Refuses to replace another copy's shortcut."""
-    if os.name != "nt":
-        raise InstallError("INSTALL_SHORTCUT_UNSUPPORTED: shortcuts are written on Windows only")
+def check_recorded_shortcuts(dest: Path, player_name: str, rewritten: list[Path]) -> None:
+    """:func:`check_recorded_desktop_entry` for Windows: refuse a restage that would leave a recorded
+    shortcut starting a removed file. ``rewritten`` are the shortcuts this run writes anew."""
     dest = dest.resolve()
-    _check_shortcut_not_another_copys(shortcut, dest)
-    environment = os.environ.copy()
-    environment.update({
+    for shortcut in map(Path, _recorded_integration(dest)):
+        if shortcut in rewritten or shortcut.suffix.lower() != ".lnk" or not shortcut.is_file():
+            continue
+        target = read_shortcut_target(shortcut)
+        current = Path(target)
+        if (target and current.is_file() and _in_this_bin(current, dest)
+                and os.path.normcase(current.name) != os.path.normcase(player_name)):
+            raise InstallError(
+                f"INSTALL_SHORTCUT_STALE: {shortcut} starts {current}, and staging {player_name} would "
+                "remove that file. Delete the shortcut, or run the same command with the option that "
+                "writes it (--desktop-shortcut, --start-menu-shortcut or --shortcut)")
+
+
+def shortcut_values(shortcut: Path, dest: Path, arguments: str, player_name: str) -> dict[str, str]:
+    """What ``_SHORTCUT_SCRIPT`` writes into the .lnk, as its environment variables."""
+    return {
         "NK_LNK": _shell_path(shortcut),
-        "NK_TARGET": str(dest / "bin" / "nakagawa_player.exe"),
+        "NK_TARGET": str(dest / "bin" / player_name),
         "NK_ARGS": arguments,
         "NK_WORKDIR": str(dest / "bin"),
         "NK_ICON": str(dest / "nakagawa.ico"),
         "NK_APP_ID": APP_USER_MODEL_ID,
         "NK_SHORTCUT_DESCRIPTION": APP_NAME,
         "NK_APP_ID_CS": _APP_ID_CSHARP,
-    })
+    }
+
+
+def write_shortcut(shortcut: Path, dest: Path, arguments: str = DEFAULT_ARGUMENTS,
+                   player_name: str = "nakagawa_player.exe") -> None:
+    """Write a .lnk that starts bin/<player_name> the way Explorer does, with the
+    player's AppUserModelID. Refuses to replace another copy's shortcut."""
+    if not IS_WINDOWS:
+        raise InstallError("INSTALL_SHORTCUT_UNSUPPORTED: shortcuts are written on Windows only")
+    dest = dest.resolve()
+    _check_shortcut_not_another_copys(shortcut, dest)
+    environment = {**os.environ, **shortcut_values(shortcut, dest, arguments, player_name)}
     result = _run_powershell(_SHORTCUT_SCRIPT, "INSTALL_SHORTCUT_FAILED", environment)
     if result.returncode != 0 or not shortcut.is_file():
         raise InstallError(
@@ -1126,6 +1313,67 @@ def _stage_tree(stage: Path) -> tuple[list[tuple[str, Path]], list[str]]:
     return sorted(files, key=lambda item: order(item[0])), sorted(empty, key=order)
 
 
+#: The file that says a stage carries the build tools, so its ZIP holds them and the source tree packed (#4266).
+BUNDLE_INVENTORY = "prereqs/bundle-inventory.txt"
+#: What the player itself reads in the two folders before a build unpacks them: the library's enhancements, and the
+#: tool list and licence texts the Third-party notices page shows. The documentation is for a reader to open, and so is
+#: every licence text of the source tree; prereqs/notices/ has those of the build tools.
+_UNPACKED_FOLDERS = ("source/docs/", "source/assets/enhancements/", "source/third_party/licenses/", "prereqs/notices/")
+_UNPACKED_FILES = ("source/assets/prereq_manifest.json", "prereqs/installed.json")
+_LICENCE_TEXT = re.compile(r"source/(?:.*[/.-])?(?:copying|licen[cs]e|notice|copyright|ofl)(?:\.(?:txt|md))?", re.IGNORECASE)
+_PAGE_SUFFIXES = (".md", ".html")
+
+
+def files_outside_the_packs(stage: Path, names: Iterable[str]) -> set[str]:
+    """Which of a layout's files stay unpacked in its Windows ZIP (#4266).
+
+    Everything but ``source/`` and ``prereqs/``, what the player reads there itself, the licence texts, and each file a
+    page that stays out links, as well as the files directly in a folder it links: no link of a page a reader can open
+    leads nowhere.
+    """
+    names = set(names)
+    packs = tuple(publish_audit.ARTIFACT_PACKS.values())
+    outside = {name for name in names if not name.startswith(packs) or name.startswith(_UNPACKED_FOLDERS)
+               or name in _UNPACKED_FILES or _LICENCE_TEXT.fullmatch(name)}
+    # The notices are other projects' pages: they stay whole, and what they link is their own.
+    pages = [name for name in outside if name.endswith(_PAGE_SUFFIXES) and not name.startswith("prereqs/")]
+    while pages:
+        for target in lint_docs.linked_files(stage / pages.pop()):
+            if not target.is_relative_to(stage):
+                continue
+            linked = target.relative_to(stage).as_posix()
+            added = ({linked} if linked in names else {name for name in names if name.rpartition("/")[0] == linked}) - outside
+            outside |= added
+            pages += [name for name in added if name.endswith(_PAGE_SUFFIXES)]
+    return outside
+
+
+def _packed_zip(files: Sequence[tuple[str, Path]], date_time) -> bytes:
+    """A ZIP of ``files`` under their names, with the entry form of the release ZIP."""
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w") as archive:
+        for name, path in files:
+            archive.writestr(_zip_info(name, date_time, directory=False), path.read_bytes())
+    return packed.getvalue()
+
+
+def _packed_contents(stage: Path, files: Sequence[tuple[str, Path]], date_time) -> dict[str, Path | bytes]:
+    """What the ZIP of a stage that carries the build tools holds (#4266): the files that stay outside, the two
+    archives with the others, the unpack list, and a ``SHA256SUMS.txt`` over all of these."""
+    pins = {name: publish_audit.ArtifactPin("", path.stat().st_size, sha256_file(path)) for name, path in files
+            if name != SUMS_NAME}
+    outside = files_outside_the_packs(stage, pins)
+    own = {pack: _packed_zip([(name, path) for name, path in files if name.startswith(folder) and name not in outside],
+                             date_time)
+           for pack, folder in publish_audit.ARTIFACT_PACKS.items()}
+    own[publish_audit.ARTIFACT_UNPACK_LIST] = publish_audit.artifact_unpack_list(
+        pins, source_build_identity(stage / "source"))
+    held = {name: pins[name] for name in outside}
+    held.update((name, publish_audit.artifact_pin(name, data)) for name, data in own.items())
+    own[SUMS_NAME] = publish_audit.artifact_sums(held)
+    return {name: path for name, path in files if name in outside} | own
+
+
 def write_sha256sums(stage: Path) -> int:
     """Rewrite ``SHA256SUMS.txt`` over every other file in ordinal path order; return the count."""
     files, _ = _stage_tree(stage)
@@ -1147,6 +1395,671 @@ def _zip_info(name: str, date_time, *, directory: bool, size: int = 0) -> zipfil
         # Known before the write, so the Zip64 decision depends on the size alone.
         info.file_size = size
     return info
+
+
+# ---- Original game bytes in a finished package (#3907) ----------------------
+
+#: A package file that shares a run of this many identical bytes with an original input is refused.
+ORIGINAL_RUN_BYTES = 64
+#: The unit both sides are compared in. Any 64-byte run holds a whole 32-byte block of the package
+#: file at a multiple of 32, wherever the run starts in either file, so no alignment hides one.
+_ORIGINAL_BLOCK = ORIGINAL_RUN_BYTES // 2
+#: Data of few byte values has no 64 telling bytes in a row, so a long shared stretch is judged as a
+#: whole. A stretch of ``ORIGINAL_LONG_RUN_BYTES`` holds this window, whole, on one side or the other
+#: of every block in it.
+ORIGINAL_LONG_RUN_BYTES = 1024
+_ORIGINAL_LONG_WINDOW = ORIGINAL_LONG_RUN_BYTES // 2
+#: What such a stretch must still need after deflate, its plain parts (``_is_plain``) left out.
+_ORIGINAL_LONG_DEFLATED = 128
+#: Pictures and maps of flat areas are plain nearly everywhere, and what they say is where each area
+#: ends. Wider windows beside a block join such data across its flat parts. What no other rule reports
+#: of a file is then judged together: this many bytes, whose outline needs this many after deflate.
+_ORIGINAL_WINDOWS = (_ORIGINAL_LONG_WINDOW, 8 * _ORIGINAL_LONG_WINDOW, 64 * _ORIGINAL_LONG_WINDOW)
+_ORIGINAL_TOGETHER_BYTES = 4096
+_ORIGINAL_TOGETHER_DEFLATED = 400
+#: How much of the package is indexed at a time (about 2 GB of memory at the peak, more when
+#: most of it is masks or pictures of few values), and how much of an original is compared with that
+#: index in one step.
+_ORIGINAL_BATCH_BYTES = 256 << 20
+_ORIGINAL_STEP_BYTES = 1 << 20
+#: How many shared blocks of the package are compared byte by byte at a time (4 MB of it, about 1 GB
+#: of memory). The scan stops after a group that holds original bytes, so a package full of them
+#: is refused without the memory or the time to list them all.
+_ORIGINAL_GROUP_BLOCKS = 1 << 17
+#: A compressed disc image shares no run with what it holds, so scanning one would prove nothing.
+_COMPRESSED_DISC_MAGIC = (b"CISO", b"ZISO", b"JISO", b"DAX\0", b"MComprHD")
+_COMPRESSED_FILE_MAGIC = (b"PK\x03\x04", b"7z\xbc\xaf\x27\x1c", b"Rar!", b"\x1f\x8b", b"\xfd7zXZ", b"\x28\xb5\x2f\xfd")
+#: An encrypted module, and the outer header some disc libraries carry in front of one.
+_ENCRYPTED_MODULE_MAGIC = (b"~PSP", b"~SCE")
+_ELF_MAGIC = b"\x7fELF"
+
+
+def _scaled_pi(bits: int) -> int:
+    """pi * 2**bits, rounded down, by Machin's formula."""
+    def arctan_inverse(value: int) -> int:
+        term = total = (1 << (bits + 32)) // value
+        for divisor in itertools.count(3, 2):
+            term //= -value * value
+            if term in (0, -1):
+                return total
+            total += term // divisor
+        raise AssertionError("unreachable")
+    return 4 * (4 * arctan_inverse(5) - arctan_inverse(239)) >> 32
+
+
+def _prime_root_fractions(count: int, bits: int) -> list[int]:
+    """The first ``bits`` bits of the fractions of the cube roots of the first ``count`` primes."""
+    primes: list[int] = []
+    for number in itertools.count(2):
+        if len(primes) == count:
+            break
+        if all(number % prime for prime in primes):
+            primes.append(number)
+    words = []
+    for prime in primes:
+        root, scaled = 0, prime << (3 * bits)  # the cube root of prime * 2**(3 * bits), rounded down
+        for bit in reversed(range(bits + 4)):
+            if (root | 1 << bit) ** 3 <= scaled:
+                root |= 1 << bit
+        words.append(root & ((1 << bits) - 1))
+    return words
+
+
+def _reversed_bits(value: int, bits: int) -> int:
+    return sum((value >> bit & 1) << (bits - 1 - bit) for bit in range(bits))
+
+
+def _deflate_tables() -> dict[str, bytes]:
+    """The tables of RFC 1951 that the scan has reported, in the form in which zlib keeps them."""
+    length_extra = [0] * 8 + [extra for extra in range(1, 6) for _ in range(4)] + [0]
+    length_base = [3 + sum(1 << extra for extra in length_extra[:code]) for code in range(28)] + [258]
+    distance_extra = [0] * 4 + [extra for extra in range(1, 14) for _ in range(2)]
+    distance_base = [1 + sum(1 << extra for extra in distance_extra[:code]) for code in range(30)]
+    # Section 3.2.6: the fixed code of every literal and length, as (bits, first code) of its range.
+    fixed = [(bits, first + symbol - start) for start, end, bits, first in (
+        (0, 144, 8, 0x30), (144, 256, 9, 0x190), (256, 280, 7, 0), (280, 288, 8, 0xC0)) for symbol in range(start, end)]
+    # inffixed.h: what the next 9 (5) bits decode to, as operation, code bits and value.
+    literals = [(0, symbol) for symbol in range(256)] + [(96, 0)]
+    literals += [(16 + extra, base) for extra, base in zip(length_extra, length_base, strict=True)] + [(64, 0)] * 2
+    lengths = [b""] * 512
+    for (bits, code), (operation, value) in zip(fixed, literals, strict=True):
+        for index in range(_reversed_bits(code, bits), 512, 1 << bits):
+            lengths[index] = struct.pack("<BBH", operation, bits, value)
+    distances = [(16 + extra, base) for extra, base in zip(distance_extra, distance_base, strict=True)] + [(64, 0)] * 2
+    decoded = [struct.pack("<BBH", distances[code][0], 5, distances[code][1])
+               for code in (_reversed_bits(index, 5) for index in range(32))]
+    return {
+        "RFC 1951, inflate's fixed literal and length table (zlib's inffixed.h, lenfix)": b"".join(lengths),
+        "RFC 1951, inflate's fixed distance table (zlib's inffixed.h, distfix)": b"".join(decoded),
+        "RFC 1951, deflate's fixed literal and length codes (zlib's trees.h, static_ltree)":
+            b"".join(struct.pack("<2H", _reversed_bits(code, bits), bits) for bits, code in fixed),
+        "RFC 1951, deflate's fixed distance codes (zlib's trees.h, static_dtree)":
+            b"".join(struct.pack("<2H", _reversed_bits(code, 5), 5) for code in range(30)),
+        "RFC 1951, length bases (zlib's inftrees.c, lbase)": struct.pack("<31H", *length_base, 0, 0),
+        "RFC 1951, distance bases (zlib's inftrees.c, dbase)": struct.pack("<32H", *distance_base, 0, 0),
+    }
+
+
+def _public_tables() -> dict[str, bytes]:
+    """The reviewed exceptions of the original bytes scan, by their public source.
+
+    C runtimes and common libraries carry these tables, so a game and this package can both hold one.
+    Each is computed from its definition or written as numbers, never copied from a game. Add one only
+    when the scan has reported it and a public source defines every byte of it.
+    """
+    crc = list(range(256))
+    for _bit in range(8):
+        crc = [value >> 1 ^ (0xEDB88320 if value & 1 else 0) for value in crc]
+    slices = [crc]  # slices[k][n] is the CRC of byte n with k zero bytes after it
+    for _slice in range(7):
+        slices.append([crc[value & 0xFF] ^ value >> 8 for value in slices[-1]])
+    forward = [value << 24 for value in range(256)]
+    for _bit in range(8):
+        forward = [(value << 1 ^ (0x04C11DB7 if value >> 31 else 0)) & 0xFFFFFFFF for value in forward]
+    # The diagonals of an 8 by 8 block from the first coefficient to the last, every other one upwards.
+    zigzag = sorted(range(64), key=lambda at: (at // 8 + at % 8, at % 8 if (at // 8 + at % 8) % 2 == 0 else at // 8))
+    places = [zigzag.index(at) for at in range(64)]
+    pi_words = _scaled_pi(32 * 1042) & ((1 << 32 * 1042) - 1)
+    two_over_pi = (2 << 3200) // _scaled_pi(1600)  # 2/pi * 2**1600
+    half_pi = _scaled_pi(1599)  # pi/2 * 2**1600
+    multiples = [n * math.pi / 2 for n in range(1, 33)]
+    floats = struct.unpack("<32I", struct.pack("<32f", *multiples))
+    doubles = struct.unpack("<64I", struct.pack("<32d", *multiples))
+    sections = ("sceStub.text", "lib.ent.top", "lib.ent", "rel.lib.ent", "lib.ent.btm", "lib.stub.top", "lib.stub",
+                "rel.lib.stub", "lib.stub.btm", "rodata.sceModuleInfo", "rel.rodata.sceModuleInfo",
+                "rodata.sceResident", "rel.rodata.sceResident", "rodata.sceNid", "rodata")
+    return {
+        "powers of ten, 1e0 to 1e22 (David M. Gay's dtoa.c, tens)":
+            struct.pack("<23d", *(float(10 ** power) for power in range(23))),
+        "the three constants of dtoa's first estimate, after 1.5 (David M. Gay's dtoa.c)":
+            struct.pack("<4d", 1.5, 0.289529654602168, 0.1760912590558, 0.301029995663981),
+        **{f"CRC-32, reflected polynomial 0xEDB88320 (ISO 3309, RFC 1952 section 8), {count} zero byte(s) after each":
+           struct.pack("<256I", *table) for count, table in enumerate(slices)},
+        "CRC-32, polynomial 0x04C11DB7 from the top bit (ISO 13818-1 annex A; bzip2 and Ogg)":
+            struct.pack("<256I", *forward),
+        "SHA-256 K (FIPS 180-4 section 4.2.2)": struct.pack("<64I", *_prime_root_fractions(64, 32)),
+        "SHA-512 K (FIPS 180-4 section 4.2.3)": struct.pack("<80Q", *_prime_root_fractions(80, 64)),
+        "Blowfish P and S: the fraction of pi (Schneier 1993)":
+            struct.pack("<1042I", *(pi_words >> 32 * (1041 - word) & 0xFFFFFFFF for word in range(1042))),
+        "base64 alphabet (RFC 4648 section 4)":
+            (string.ascii_uppercase + string.ascii_lowercase + string.digits + "+/").encode("ascii"),
+        "the bits of every byte reversed": bytes(_reversed_bits(value, 8) for value in range(256)),
+        "masks of 0 to 32 low bits": struct.pack("<33I", *((1 << bits) - 1 for bits in range(33))),
+        "zigzag order of an 8 by 8 block (ITU-T T.81 figure A.6)": bytes(zigzag),
+        "places of an 8 by 8 block in the zigzag order (ITU-T T.81 figure A.6)": bytes(places),
+        **_deflate_tables(),
+        "MD5 T[1] to T[64] (RFC 1321 section 3.4)":
+            struct.pack("<64I", *(int(abs(math.sin(n)) * 2 ** 32) for n in range(1, 65))),
+        "2/pi in 24-bit digits (Sun fdlibm e_rem_pio2.c, two_over_pi)":
+            struct.pack("<66I", *(two_over_pi >> (1600 - 24 * n) & 0xFFFFFF for n in range(1, 67))),
+        "multiples of pi/2 as rounded floats (fdlibm's float port ef_rem_pio2.c, npio2_hw)":
+            struct.pack("<32I", *(bits & 0xFFFFFF00 for bits in floats)),
+        "multiples of pi/2, the high words of doubles (Sun fdlibm e_rem_pio2.c, npio2_hw)":
+            struct.pack("<32I", *doubles[1::2]),
+        "pi/2 in 24-bit pieces (Sun fdlibm k_rem_pio2.c, PIo2)":
+            struct.pack("<8d", *(math.ldexp(half_pi >> (1577 - 24 * n) & 0xFFFFFF, -23 - 24 * n) for n in range(8))),
+        "pio2_1, pio2_1t, pio2_2, pio2_2t, invpio2, half, pio2_3 and pio2_3t (Sun fdlibm e_rem_pio2.c)":
+            struct.pack("<8Q", 0x3FF921FB54400000, 0x3DD0B4611A626331, 0x3DD0B4611A600000, 0x3BA3198A2E037073,
+                        0x3FE45F306DC9C883, 0x3FE0000000000000, 0x3BA3198A2E000000, 0x397B839A252049C1),
+        "ivln2, two53, L6 and L5 (Sun fdlibm e_pow.c)":
+            struct.pack("<4Q", 0x3FF71547652B82FE, 0x4340000000000000, 0x3FCA7E284A454EEF, 0x3FCD864A93C9DB65),
+        "section names of a PSP module (PSPSDK's linkfile.prx)":
+            b"".join(b"." + name.encode("ascii") + b"\0" for name in sections),
+    }
+
+
+@functools.cache
+def _public_blocks() -> frozenset[bytes]:
+    return frozenset(table[at:at + _ORIGINAL_BLOCK] for table in _public_tables().values()
+                     for at in range(len(table) - _ORIGINAL_BLOCK + 1))
+
+
+def _is_filler(block: bytes) -> bool:
+    """Whether a 32-byte block is padding that unrelated files share: fewer than 8 different byte
+    values, a pattern repeated every 16 bytes or less, or one constant step from byte to byte."""
+    different = len(set(block))
+    if different < 8:
+        return True
+    if different <= 16:
+        return any(block[period:] == block[:-period] for period in range(8, 17))
+    return different == len(block) and len({(b - a) & 0xFF for a, b in zip(block, block[1:], strict=False)}) == 1
+
+
+def _has_constant_step(block: bytes) -> bool:
+    """Whether 32 bytes are 16-, 32- or 64-bit numbers of either byte order with one constant step."""
+    for order in "<>":
+        for code, bits in (("16H", 16), ("8I", 32), ("4Q", 64)):
+            numbers = struct.unpack(order + code, block)
+            step = numbers[1] - numbers[0]
+            if all((b - a - step) % (1 << bits) == 0 for a, b in itertools.pairwise(numbers)):
+                return True
+    return False
+
+
+def _is_regular(block: bytes) -> bool:
+    """Whether 32 bytes are one pattern repeated every 16 bytes or less, or have one constant step."""
+    return (any(block[period:] == block[:-period] for period in range(9, 17))  # 9 to 16 hold a multiple of 1 to 8
+            or len({(b - a) & 0xFF for a, b in itertools.pairwise(block)}) == 1
+            or _has_constant_step(block))
+
+
+def _is_plain(block: bytes) -> bool:
+    """Whether 32 bytes say nothing even in a long stretch: they are regular or a piece of a public
+    table. Few byte values alone are not plain."""
+    return _is_regular(block) or block in _public_blocks()
+
+
+def _is_common(block: bytes) -> bool:
+    """Whether 32 bytes of a shared run say nothing about where it came from: filler, 24 or more zero
+    bytes, whole 16-, 32- or 64-bit numbers with one constant step, or a piece of a public table."""
+    return (_is_filler(block) or block.count(0) >= 24 or block in _public_blocks()
+            or _has_constant_step(block))
+
+
+def _holds_original_run(run: bytes) -> bool:
+    """Whether ``ORIGINAL_RUN_BYTES`` in a row are left in ``run`` outside its common stretches."""
+    start = 0
+    for at in range(len(run) - _ORIGINAL_BLOCK + 1):
+        if at - start >= ORIGINAL_RUN_BYTES:
+            return True  # no later stretch reaches back to the bytes before ``at``
+        if _is_common(run[at:at + _ORIGINAL_BLOCK]):
+            start = at + _ORIGINAL_BLOCK
+    return len(run) - start >= ORIGINAL_RUN_BYTES
+
+
+def _long_run_outline(run: bytes) -> bytes | None:
+    """None when a long ``run`` says something by itself, however few byte values it has: what is left of
+    it outside its plain parts still needs ``_ORIGINAL_LONG_DEFLATED`` bytes after deflate.
+
+    Otherwise its outline, for ``_say_enough_together``: that rest, and of every regular part the first 16
+    bytes and the length. A whole ramp is one short entry there, a flat picture one for each edge. A piece of
+    a public table that is not regular is none, or a file with many tables would say enough.
+    """
+    rest, outline = bytearray(), bytearray()
+    kept, enough = 0, 4096  # everything before ``kept`` is in ``rest`` or plain
+    first = last = -_ORIGINAL_BLOCK  # where the first and the latest block of the current regular part begin
+    for at in range(len(run) - _ORIGINAL_BLOCK + 1):
+        if _is_plain(run[at:at + _ORIGINAL_BLOCK]):
+            rest += run[kept:at]
+            outline += run[kept:at]
+            kept = at + _ORIGINAL_BLOCK
+            if not _is_regular(run[at:kept]):
+                continue
+            if at - last > 8:  # a number ramp is regular only where a whole number begins
+                outline += (last - first).to_bytes(4, "little") + run[at:at + _ORIGINAL_BLOCK // 2]
+                first = at
+            last = at
+        elif at - kept >= _ORIGINAL_BLOCK:  # no later plain block reaches back to these bytes
+            rest += run[kept:at]
+            outline += run[kept:at]
+            kept = at
+        if len(rest) >= enough:
+            if len(zlib.compress(rest, 9)) >= _ORIGINAL_LONG_DEFLATED:
+                return None
+            enough *= 2
+    if len(zlib.compress(rest + run[kept:], 9)) >= _ORIGINAL_LONG_DEFLATED:
+        return None
+    return bytes(outline + (last - first).to_bytes(4, "little") + run[kept:])
+
+
+def _say_enough_together(simple: dict[_OriginalRun, bytes]) -> bool:
+    """Whether the simple shared runs of one file, given with their outlines, say something together.
+    Runs with the same outline count once."""
+    once = {outline: run.length for run, outline in simple.items()}
+    return (sum(once.values()) >= _ORIGINAL_TOGETHER_BYTES
+            and len(zlib.compress(b"".join(once), 9)) >= _ORIGINAL_TOGETHER_DEFLATED)
+
+
+#: The whole note that the player keeps beside a copy it decrypted (#5583): the SHA-256 of the disc's file
+#: and of the copy.
+_DECRYPTED_COPY_NOTE = re.compile(rb"sha256:([0-9a-f]{64}) sha256:([0-9a-f]{64})\n")
+_DECRYPTED_COPY_NOTE_BYTES = 144
+
+
+def _decrypted_copy_source(path: Path) -> str | None:
+    """The SHA-256 of the disc's file in the note beside a decrypted copy, or None when a file is no such
+    note or that copy is not the one it names.
+
+    Only then is its content known without trusting its name: the copy itself is an original input.
+    """
+    copy = path.with_suffix("")
+    if path.suffix != ".source" or any(file.is_symlink() or not file.is_file() for file in (path, copy)):
+        return None
+    with path.open("rb") as stream:
+        note = _DECRYPTED_COPY_NOTE.fullmatch(stream.read(_DECRYPTED_COPY_NOTE_BYTES + 1))
+    if note is None or note[2].decode("ascii") != sha256_file(copy):
+        return None
+    return note[1].decode("ascii")
+
+
+def _is_project_record(path: Path) -> bool:
+    """Whether a file is one of this project's own records, which a title's folder keeps beside its modules:
+    a JSON record, or the note beside a decrypted copy. A release carries that copy's checksum too, in an
+    enhancement declaration."""
+    if _decrypted_copy_source(path) is not None:
+        return True
+    if path.suffix.lower() != ".json":
+        return False
+    try:
+        record = json.loads(path.read_bytes())
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(record, dict) and type(record.get("schema_version")) is int
+
+
+def _encrypted_module(path: Path) -> tuple[bytes, set[int]] | None:
+    """The module name in the ``~PSP`` header of an encrypted module, also behind a ``~SCE`` header (whose
+    second word is its own size), and the sizes its decrypted file may have, or None without such a header.
+
+    Those are the module's size in the header and, unless the data is compressed (bit 0 at 0x06), the size of
+    the encrypted data at 0xB0: a decryptor writes that much (``finish_cmd1`` in src/core/nk_psp_prx.c)."""
+    with path.open("rb") as stream:
+        header = stream.read(0xB4)
+        if header.startswith(b"~SCE") and len(header) >= 8:
+            stream.seek(int.from_bytes(header[4:8], "little"))
+            header = stream.read(0xB4)
+    if len(header) < 0x30 or not header.startswith(b"~PSP"):
+        return None
+    sizes = {int.from_bytes(header[0x28:0x2C], "little")}
+    if len(header) == 0xB4 and not header[0x06] & 1:
+        sizes.add(int.from_bytes(header[0xB0:0xB4], "little"))
+    return header[0x0A:0x26].split(b"\0")[0], sizes
+
+
+def _without_decrypted(encrypted: list[Path], decrypted: list[Path]) -> list[int]:
+    """The places in ``encrypted`` (from 1) of the modules that no file of ``decrypted`` is.
+
+    A decrypted module has a size that the encrypted header gives and holds the module's name, or the
+    note beside it names the encrypted file by its checksum. A file too short to be scanned is none.
+    """
+    decrypted = [path for path in decrypted if path.stat().st_size >= ORIGINAL_RUN_BYTES]
+    by_size: dict[int, list[Path]] = {}
+    for path in decrypted:
+        by_size.setdefault(path.stat().st_size, []).append(path)
+    noted = {_decrypted_copy_source(path.with_name(f"{path.name}.source")) for path in decrypted}
+    missing = []
+    for place, path in enumerate(encrypted, 1):
+        name, sizes = _encrypted_module(path) or (b"", set())
+        if not (name and any(name + b"\0" in other.read_bytes() for size in sizes for other in by_size.get(size, ()))
+                or sha256_file(path) in noted):
+            missing.append(place)
+    return missing
+
+
+def original_input_files(inputs: Sequence[Path]) -> list[tuple[int, Path]]:
+    """Every file of the original inputs with the number of the input it belongs to.
+
+    An input is an uncompressed disc image, a decrypted module or a folder of them, in which this
+    project's own records (``_is_project_record``) are left out: they are not the game's. A folder may keep an encrypted
+    module only beside its decrypted one. The inputs are private, so a
+    refusal names one by its place on the command line, never by its path.
+    """
+    found: list[tuple[int, Path]] = []
+    for number, given in enumerate(inputs, 1):
+        files: list[Path] = []
+        refused: tuple[bytes, ...] = _COMPRESSED_DISC_MAGIC
+        try:
+            if Path(given).is_dir():
+                def stop(error: OSError) -> NoReturn:
+                    raise error
+                for folder, folders, names in os.walk(given, onerror=stop):
+                    if any((Path(folder) / name).is_symlink() or (Path(folder) / name).is_junction()
+                           for name in folders):
+                        raise InstallError(f"ORIGINAL_BYTES_INPUT_LINK: original input {number} holds a link to a "
+                                           "folder, which would be left out; give that folder itself")
+                    files += [Path(folder) / name for name in names]
+                files = [path for path in files if not _is_project_record(path)]
+            else:
+                files = [Path(given)]
+                refused += _COMPRESSED_FILE_MAGIC
+            files.sort()
+            encrypted: list[Path] = []
+            decrypted: list[Path] = []
+            for path in files:
+                with path.open("rb") as stream:
+                    magic = stream.read(8)
+                if magic.startswith(refused):
+                    raise InstallError(f"ORIGINAL_BYTES_INPUT_COMPRESSED: original input {number} is or holds a "
+                                       "compressed image; give the plain disc image")
+                if magic.startswith(_ENCRYPTED_MODULE_MAGIC):
+                    encrypted.append(path)
+                elif magic.startswith(_ELF_MAGIC):
+                    decrypted.append(path)
+            # A title's folder may keep each encrypted file beside its decrypted one.
+            missing = _without_decrypted(encrypted, decrypted)
+            if missing:
+                raise InstallError(
+                    f"ORIGINAL_BYTES_INPUT_ENCRYPTED: original input {number} holds {len(missing)} encrypted "
+                    f"module(s) without the decrypted one (number {', '.join(map(str, missing))} of its "
+                    f"{len(encrypted)} encrypted file(s), sorted by path); give every module decrypted")
+            files = [path for path in files if path.stat().st_size >= ORIGINAL_RUN_BYTES]
+        except OSError as exc:
+            raise InstallError(f"ORIGINAL_BYTES_INPUT_UNREADABLE: original input {number} "
+                               f"({type(exc).__name__})") from exc
+        if not files:
+            raise InstallError(f"ORIGINAL_BYTES_INPUT_EMPTY: original input {number} holds no file of "
+                               f"{ORIGINAL_RUN_BYTES} bytes or more")
+        found += [(number, path) for path in files]
+    return found
+
+
+def _packed_files(archive: zipfile.ZipFile) -> Iterator[tuple[str, bytes]]:
+    for info in archive.infolist():
+        if not info.is_dir():
+            yield info.filename, archive.read(info)
+
+
+def _with_packed_files(files: Iterable[tuple[str, bytes]]) -> Iterator[tuple[str, bytes]]:
+    """``files``, and after each archive of the packed Windows ZIP (#4266) the files inside it."""
+    for name, data in files:
+        yield name, data
+        if name in publish_audit.ARTIFACT_PACKS:
+            with zipfile.ZipFile(io.BytesIO(data)) as inner:
+                yield from _packed_files(inner)
+
+
+def _package_files(package: Path) -> Iterator[tuple[str, bytes]]:
+    """Each file of a package folder, ZIP, APK or ``.tar.gz``, by its name in the package."""
+    if package.is_dir():
+        yield from _with_packed_files((name, path.read_bytes()) for name, path in _stage_tree(package)[0])
+    elif zipfile.is_zipfile(package):
+        with zipfile.ZipFile(package) as archive:
+            yield from _with_packed_files(_packed_files(archive))
+    else:
+        with tarfile.open(package, mode="r:gz") as tar:
+            for member in tar:
+                if member.isdir():
+                    continue
+                stream = tar.extractfile(member) if member.isreg() else None
+                if stream is None:
+                    raise InstallError(f"ORIGINAL_BYTES_PACKAGE_UNREADABLE: {member.name!r} is not a regular file")
+                yield member.name, stream.read()
+
+
+def _outside_zip_entries(package: Path) -> Iterator[tuple[str, bytes]]:
+    """Each stretch of a ZIP or APK that is no entry's data, by its offset in the archive: bytes before
+    the first entry or between two, headers, a folder entry's data, a signing block and the comment."""
+    if package.is_dir() or not zipfile.is_zipfile(package):
+        return
+    with zipfile.ZipFile(package) as archive, package.open("rb") as stream:
+        spans = []
+        for info in archive.infolist():
+            if not info.is_dir():
+                stream.seek(info.header_offset + 26)  # the lengths of the local header's name and extra field
+                start = info.header_offset + 30 + sum(struct.unpack("<2H", stream.read(4)))
+                spans.append((start, start + info.compress_size))
+        size, at = package.stat().st_size, 0
+        for start, end in [*sorted(spans), (size, size)]:
+            if start - at >= ORIGINAL_RUN_BYTES:
+                stream.seek(at)
+                yield f"(archive bytes outside the entries, from {at})", stream.read(start - at)
+            at = max(at, end)
+
+
+class _OriginalRun(NamedTuple):
+    name: str
+    offset: int
+    length: int
+    number: int
+
+
+def _long_starts(size: int, at: int) -> list[int]:
+    """Where the long windows that end and that start with the block at ``at`` begin, if they fit in ``size``."""
+    return [start for start in (at + _ORIGINAL_BLOCK - _ORIGINAL_LONG_WINDOW, at)
+            if 0 <= start <= size - _ORIGINAL_LONG_WINDOW]
+
+
+def _windows(data: bytes | mmap.mmap, at: int,
+             known: Callable[[int | bytes], object]) -> Iterator[tuple[int, int, int | bytes]]:
+    """Every window around the block at ``at`` as (start, length, key) whose key is ``known``: the long
+    ones on each side, by their hash and only while the next shorter one is known, and unless the block
+    is filler each one of ``ORIGINAL_RUN_BYTES`` that holds it."""
+    for before in (True, False):
+        for length in _ORIGINAL_WINDOWS:
+            start = at + _ORIGINAL_BLOCK - length if before else at
+            if start < 0 or start + length > len(data):
+                break
+            key = hash(data[start:start + length])
+            if not known(key):
+                break
+            yield start, length, key
+    if not _is_filler(data[at:at + _ORIGINAL_BLOCK]):
+        for start in range(max(0, at - _ORIGINAL_BLOCK), min(at, len(data) - ORIGINAL_RUN_BYTES) + 1):
+            window = data[start:start + ORIGINAL_RUN_BYTES]
+            if known(window):
+                yield start, ORIGINAL_RUN_BYTES, window
+
+
+def _flat_edges(data: bytes, plain: set[bytes]) -> Iterator[int]:
+    """Where a 32-byte piece begins that holds the end of one plain part and the start of another, when
+    both blocks beside that edge are plain. Without it, flat areas in whole blocks have nothing to look up."""
+    parts = struct.unpack_from(f"{_ORIGINAL_BLOCK}s" * (len(data) // _ORIGINAL_BLOCK), data)
+    half = _ORIGINAL_BLOCK // 2
+    for place, (left, right) in enumerate(itertools.pairwise(parts)):
+        if (left != right or left[:half] != left[half:]) and left in plain and right in plain:
+            if not _is_plain(left[half:] + right[:half]):
+                yield place * _ORIGINAL_BLOCK + half
+
+
+def _original_runs(batch: list[tuple[str, bytes]],
+                   originals: list[tuple[int, Path]]) -> tuple[list[_OriginalRun], bool]:
+    """Every run of ``batch`` that holds original bytes, and whether that is all of them."""
+    blocks: set[bytes] = set()
+    for _name, data in batch:
+        blocks.update(struct.unpack_from(f"{_ORIGINAL_BLOCK}s" * (len(data) // _ORIGINAL_BLOCK), data))
+    plain = {block for block in blocks if _is_filler(block) and _is_plain(block)}
+    few = {block for block in blocks if _is_filler(block) and block not in plain}
+    blocks = {block for block in blocks if not _is_filler(block)}
+    # A block of few byte values is in every picture and table. It counts only with a long window beside it.
+    beside = {hash(data[start:start + _ORIGINAL_LONG_WINDOW]) for _name, data in batch
+              for at in range(0, len(data) - _ORIGINAL_BLOCK + 1, _ORIGINAL_BLOCK)
+              if data[at:at + _ORIGINAL_BLOCK] in few for start in _long_starts(len(data), at)}
+    edges = [list(_flat_edges(data, plain)) for _name, data in batch]
+    for (_name, data), places_here in zip(batch, edges, strict=True):
+        for at in places_here:
+            few.add(data[at:at + _ORIGINAL_BLOCK])
+            beside.update(hash(data[start:start + _ORIGINAL_LONG_WINDOW]) for start in _long_starts(len(data), at))
+    shared: set[bytes] = set()
+    places: list[tuple[int, Path, array[int]]] = []  # where each original holds a shared block
+    layouts: dict[int, struct.Struct] = {}
+    for number, path in originals:
+        found = array("Q")
+        with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as original:
+            for step in range(0, len(original), _ORIGINAL_STEP_BYTES):
+                for start in range(step, step + _ORIGINAL_BLOCK):
+                    count = min(_ORIGINAL_STEP_BYTES, len(original) - start) // _ORIGINAL_BLOCK
+                    if count <= 0:
+                        break
+                    if count not in layouts:
+                        layouts[count] = struct.Struct(f"{_ORIGINAL_BLOCK}s" * count)
+                    window = layouts[count].unpack_from(original, start)
+                    if not blocks.isdisjoint(window):
+                        shared.update(blocks.intersection(window))
+                        found.extend(itertools.compress(itertools.count(start, _ORIGINAL_BLOCK),
+                                                        map(blocks.__contains__, window)))
+                    if beside and not few.isdisjoint(window):
+                        for at in itertools.compress(itertools.count(start, _ORIGINAL_BLOCK),
+                                                     map(few.__contains__, window)):
+                            if any(hash(original[left:left + _ORIGINAL_LONG_WINDOW]) in beside
+                                   for left in _long_starts(len(original), at)):
+                                shared.add(original[at:at + _ORIGINAL_BLOCK])
+                                found.append(at)
+        if found:
+            places.append((number, path, found))
+    del blocks, plain, few, beside
+    spots = ((name, data, at) for (name, data), places_here in zip(batch, edges, strict=True)
+             for at in heapq.merge(range(0, len(data) - _ORIGINAL_BLOCK + 1, _ORIGINAL_BLOCK), places_here)
+             if data[at:at + _ORIGINAL_BLOCK] in shared)
+    group = list(itertools.islice(spots, _ORIGINAL_GROUP_BLOCKS))
+    while group:
+        runs = _group_runs(group, places)
+        group = list(itertools.islice(spots, _ORIGINAL_GROUP_BLOCKS))
+        if runs:
+            return runs, not group
+    return [], True
+
+
+def _group_runs(group: list[tuple[str, bytes, int]],
+                places: list[tuple[int, Path, array[int]]]) -> list[_OriginalRun]:
+    """The runs around one group of shared blocks.
+
+    Every window around those blocks (``_windows``) is looked up once from each side. The cost grows with
+    the two sides added, not multiplied, however often one block repeats in both.
+    """
+    blocks = {data[at:at + _ORIGINAL_BLOCK] for _name, data, at in group}
+    windows = {key: 0 for _name, data, at in group for _start, _length, key in _windows(data, at, lambda _key: True)}
+    for number, path, found in places:
+        with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as original:
+            for at in found:
+                if original[at:at + _ORIGINAL_BLOCK] not in blocks:
+                    continue
+                for _start, _length, key in _windows(original, at, windows.__contains__):
+                    windows[key] = windows[key] or number
+    runs: list[_OriginalRun] = []
+    for _file, spots in itertools.groupby(group, key=lambda spot: id(spot[1])):
+        places_here = list(spots)
+        name, data, _at = places_here[0]
+        shared = {(start, length, windows[key]) for _name, _data, at in places_here
+                  for start, length, key in _windows(data, at, windows.__getitem__)}
+        found_here: list[_OriginalRun] = []
+        for start, length, number in sorted(shared):
+            # Windows that touch or overlap are listed as one run, wherever each lies in the originals.
+            last = found_here[-1] if found_here else None
+            if last is not None and start <= last.offset + last.length:
+                found_here[-1] = last._replace(length=max(last.length, start + length - last.offset))
+            else:
+                found_here.append(_OriginalRun(name, start, length, number))
+        simple: dict[_OriginalRun, bytes] = {}
+        for run in found_here:
+            content = data[run.offset:run.offset + run.length]
+            if _holds_original_run(content):
+                runs.append(run)
+            elif run.length >= _ORIGINAL_LONG_WINDOW:
+                outline = _long_run_outline(content)
+                if outline is None:
+                    runs.append(run)
+                else:
+                    simple[run] = outline
+        if _say_enough_together(simple):
+            runs += simple
+    return runs
+
+
+def scan_original_bytes(package: Path, originals: list[tuple[int, Path]]) -> int:
+    """Refuse ``package`` when a file in it holds a run of an original's bytes; return the files scanned.
+
+    ``originals`` comes from ``original_input_files``. Every shared run of ``ORIGINAL_RUN_BYTES`` or more
+    is found wherever it starts; it counts when that many bytes in a row are left outside its common
+    stretches (``_is_common``: filler, constant steps and the public tables of ``_public_tables``). A
+    long shared stretch also counts as a whole, however few byte values it has (``_long_run_outline``),
+    and simple stretches of one file count together (``_say_enough_together``). A file is compared as the
+    package stores it: what a compressed or encrypted file inside the package holds is not seen. The two
+    archives of the packed Windows ZIP are the exception (``_with_packed_files``): their files are scanned
+    too. Other public code or data that a game also carries is a hit like any other. The refusal lists each
+    run by the package's own file name, offset and length, and nothing of an original.
+    """
+    if not originals:
+        raise InstallError("ORIGINAL_BYTES_INPUT_EMPTY: no original input was given")
+    runs: list[_OriginalRun] = []
+    complete = True
+    batch: list[tuple[str, bytes]] = []
+    files = pending = 0
+
+    def compare() -> None:
+        nonlocal complete
+        found, all_found = _original_runs(batch, originals)
+        runs.extend(found)
+        complete = complete and all_found
+
+    try:
+        entries = ((True, *entry) for entry in _package_files(package))
+        outside = ((False, *entry) for entry in _outside_zip_entries(package))
+        for is_file, name, data in itertools.chain(entries, outside):
+            files += is_file
+            if batch and pending + len(data) > _ORIGINAL_BATCH_BYTES:
+                compare()
+                batch, pending = [], 0
+                if not complete:
+                    break
+            batch.append((name, data))
+            pending += len(data)
+        if complete:
+            compare()
+    except (OSError, EOFError, RuntimeError, ValueError, zipfile.BadZipFile, tarfile.TarError, zlib.error) as exc:
+        if isinstance(exc, InstallError):
+            raise
+        raise InstallError(f"ORIGINAL_BYTES_SCAN_UNREADABLE: the package or an original input could not be read "
+                           f"({type(exc).__name__})") from exc
+    if not files:
+        raise InstallError("ORIGINAL_BYTES_PACKAGE_EMPTY: the package holds no file")
+    if runs:
+        listed = "".join(f"\n  {run.name!r} at offset {run.offset}, {run.length} bytes (original input {run.number})"
+                         for run in runs)
+        more = "" if complete else ("\n  The list ends here: the package shares too much with the originals to "
+                                    "compare the rest.")
+        raise InstallError(f"ORIGINAL_BYTES_FOUND: {len({run.name for run in runs})} package file(s) hold a run of "
+                           f"{ORIGINAL_RUN_BYTES} or more original bytes:{listed}{more}")
+    return files
 
 
 #: The attested toolchain record the release recipe copies to the stage root; its
@@ -1181,47 +2094,57 @@ def staged_source_commit(stage: Path) -> str:
 def write_portable_zip(stage: Path, zip_path: Path, *, source_date_epoch: int,
                        verify_runtime=None, expected_commit: str | None = None,
                        artifact_reference: Path | None = None, approved_bundle: Path | None = None,
-                       approved_prereqs: Path | None = None, attested_bundle: Path | None = None) -> dict:
+                       approved_prereqs: Path | None = None, attested_bundle: Path | None = None,
+                       original_bytes: Sequence[Path] = ()) -> dict:
     """Write ``stage`` as a byte-reproducible ZIP at ``zip_path``; return its summary.
 
     ``SHA256SUMS.txt`` is rewritten first and ``bin/runtime-manifest.json`` is
     verified (``verify_runtime`` replaces that check; tests pass their own).
     Entries carry no root folder, the layout ``ZipFile.CreateFromDirectory``
-    produced for v0.0.1: one per file and one per empty folder. The summary
+    produced for v0.0.1: one per file and one per empty folder. A stage that
+    carries the build tools is written packed (``_packed_contents``, #4266). The summary
     names the source commit from the stage's ``toolchain.json``, which must be
     ``expected_commit`` when that is given. The closed ZIP must match the
-    independently approved reference before it is promoted.
+    independently approved reference before it is promoted, and hold no run of
+    bytes from the ``original_bytes`` inputs when any are given.
     """
     prepared = _prepare_portable(stage, zip_path, "ZIP", verify_runtime=verify_runtime,
                                  expected_commit=expected_commit, artifact_reference=artifact_reference,
                                  approved_bundle=approved_bundle, approved_prereqs=approved_prereqs,
-                                 attested_bundle=attested_bundle)
+                                 attested_bundle=attested_bundle, original_bytes=original_bytes)
     stage, zip_path, partial = prepared.stage, prepared.out, prepared.partial
     write_sha256sums(stage)
     files, empty = _stage_tree(stage)
     date_time = _zip_date_time(source_date_epoch)
-    entries = [(name, path) for name, path in files] + [(name, None) for name in empty]
+    held: dict[str, Path | bytes] = dict(files)
+    if (stage / BUNDLE_INVENTORY).is_file():
+        held = _packed_contents(stage, files, date_time)
+    entries: list[tuple[str, Path | bytes | None]] = [*held.items(), *((name, None) for name in empty)]
     entries.sort(key=lambda item: item[0].encode("utf-8"))
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     total = 0
     try:
         with zipfile.ZipFile(partial, "w", allowZip64=True) as archive:
-            for name, path in entries:
-                if path is None:
+            for name, content in entries:
+                if content is None:
                     archive.writestr(_zip_info(name, date_time, directory=True), b"")
                     continue
-                size = path.stat().st_size
-                with path.open("rb") as source, \
-                        archive.open(_zip_info(name, date_time, directory=False, size=size), "w") as output:
+                size = len(content) if isinstance(content, bytes) else content.stat().st_size
+                info = _zip_info(name, date_time, directory=False, size=size)
+                if name in publish_audit.ARTIFACT_PACKS:
+                    info.compress_type = zipfile.ZIP_STORED  # its files are compressed already
+                with (io.BytesIO(content) if isinstance(content, bytes) else content.open("rb")) as source, \
+                        archive.open(info, "w") as output:
                     shutil.copyfileobj(source, output, 1 << 20)
                 total += size
-        _audit_and_promote(partial, zip_path, prepared.reference)
+        _audit_and_promote(partial, zip_path, prepared)
     finally:
         partial.unlink(missing_ok=True)
     return {
         "zip": str(zip_path),
         "zip_bytes": zip_path.stat().st_size,
-        **_portable_summary(stage, zip_path, files, empty, total, source_date_epoch, prepared.source_commit),
+        **_portable_summary(held[SUMS_NAME], zip_path, len(held), empty, total, source_date_epoch,
+                            prepared.source_commit),
     }
 
 
@@ -1231,11 +2154,13 @@ class _PortableInputs(NamedTuple):
     partial: Path
     reference: publish_audit.ArtifactReference
     source_commit: str
+    originals: list[tuple[int, Path]]
 
 
 def _prepare_portable(stage: Path, out: Path, kind: str, *, verify_runtime, expected_commit: str | None,
                       artifact_reference: Path | None, approved_bundle: Path | None,
-                      approved_prereqs: Path | None, attested_bundle: Path | None) -> _PortableInputs:
+                      approved_prereqs: Path | None, attested_bundle: Path | None,
+                      original_bytes: Sequence[Path]) -> _PortableInputs:
     """The checks a portable ZIP and the Linux archive share, before anything is written.
 
     ``kind`` (``ZIP`` or ``TAR``) names the output in the refusal codes. The stage must
@@ -1265,6 +2190,9 @@ def _prepare_portable(stage: Path, out: Path, kind: str, *, verify_runtime, expe
             verify_runtime(bin_dir)
     except stage_runtime_dlls.StageError as exc:
         raise InstallError(f"PORTABLE_RUNTIME_UNVERIFIED: {exc}") from exc
+    if twice := assets_held_twice(stage):
+        raise InstallError(f"PORTABLE_ASSET_TWICE: bin/ holds {twice[0].relative_to(stage).as_posix()} too; "
+                           "--assets-once leaves it out of source/ when it is the same file")
     if artifact_reference is None:
         raise InstallError("PORTABLE_ARTIFACT_REFERENCE_REQUIRED: supply an independent release reference")
     partial = out.with_name(out.name + ".part")
@@ -1279,32 +2207,33 @@ def _prepare_portable(stage: Path, out: Path, kind: str, *, verify_runtime, expe
         raise InstallError(f"PORTABLE_ARTIFACT_UNVERIFIED: {exc}") from exc
     if reference.source_commit != source_commit:
         raise InstallError("PORTABLE_ARTIFACT_REFERENCE_COMMIT: the reference and stage identify different commits")
-    return _PortableInputs(stage, out, partial, reference, source_commit)
+    return _PortableInputs(stage, out, partial, reference, source_commit, original_input_files(original_bytes))
 
 
-def _audit_and_promote(partial: Path, out: Path, reference: publish_audit.ArtifactReference,
-                       tar_root: str | None = None) -> None:
-    """Audit the closed archive against the reference, then move it to its final name."""
+def _audit_and_promote(partial: Path, out: Path, prepared: _PortableInputs, tar_root: str | None = None) -> None:
+    """Audit the closed archive against the reference, scan it for original bytes, then give it its final name."""
     try:
         if tar_root is None:
-            publish_audit.audit_artifact(partial, reference)
+            publish_audit.audit_artifact(partial, prepared.reference)
         else:
-            publish_audit.audit_artifact(partial, reference, tar_root=tar_root)
+            publish_audit.audit_artifact(partial, prepared.reference, tar_root=tar_root)
     except publish_audit.ArtifactAuditError as exc:
         raise InstallError(f"PORTABLE_ARTIFACT_UNVERIFIED: {exc}") from exc
+    if prepared.originals:
+        scan_original_bytes(partial, prepared.originals)
     os.replace(partial, out)
 
 
-def _portable_summary(stage: Path, out: Path, files: list, empty: list, total: int,
+def _portable_summary(sums: Path | bytes, out: Path, files: int, empty: list, total: int,
                       source_date_epoch: int, source_commit: str) -> dict:
     return {
         "sha256": sha256_file(out),
-        "files": len(files),
+        "files": files,
         "empty_folders": len(empty),
         "unpacked_bytes": total,
         "source_date_epoch": source_date_epoch,
         "source_commit": source_commit,
-        "sha256sums_sha256": sha256_file(stage / SUMS_NAME),
+        "sha256sums_sha256": hashlib.sha256(sums).hexdigest() if isinstance(sums, bytes) else sha256_file(sums),
         "zlib": zlib.ZLIB_RUNTIME_VERSION,
     }
 
@@ -1351,10 +2280,10 @@ def write_portable_tar(stage: Path, tar_path: Path, *, source_date_epoch: int,
                        verify_runtime=None, executable: Callable[[Path], bool] | None = None,
                        expected_commit: str | None = None, artifact_reference: Path | None = None,
                        approved_bundle: Path | None = None, approved_prereqs: Path | None = None,
-                       attested_bundle: Path | None = None) -> dict:
+                       attested_bundle: Path | None = None, original_bytes: Sequence[Path] = ()) -> dict:
     """Write ``stage`` as the byte-reproducible Linux archive at ``tar_path``; return its summary.
 
-    The checks, ``SHA256SUMS.txt`` and the reference audit are the portable ZIP's. Every
+    The checks, ``SHA256SUMS.txt``, the reference audit and the original-bytes scan are the portable ZIP's. Every
     entry sits under one folder named after the archive (``<name>.tar.gz`` holds
     ``<name>/``) and every folder has its own entry. ``executable`` says whether a
     staged file is a program (mode 0755); by default it reads the stage's execute bits,
@@ -1367,7 +2296,7 @@ def write_portable_tar(stage: Path, tar_path: Path, *, source_date_epoch: int,
     prepared = _prepare_portable(stage, tar_path, "TAR", verify_runtime=verify_runtime,
                                  expected_commit=expected_commit, artifact_reference=artifact_reference,
                                  approved_bundle=approved_bundle, approved_prereqs=approved_prereqs,
-                                 attested_bundle=attested_bundle)
+                                 attested_bundle=attested_bundle, original_bytes=original_bytes)
     stage, tar_path, partial = prepared.stage, prepared.out, prepared.partial
     if tar_path.name != requested:
         # The folder is named after the file the archive lands in, which a link would rename.
@@ -1404,7 +2333,7 @@ def write_portable_tar(stage: Path, tar_path: Path, *, source_date_epoch: int,
                 with path.open("rb") as source:
                     archive.addfile(info, source)
                 total += size
-        _audit_and_promote(partial, tar_path, prepared.reference, tar_root=root)
+        _audit_and_promote(partial, tar_path, prepared, tar_root=root)
     finally:
         partial.unlink(missing_ok=True)
     return {
@@ -1412,7 +2341,8 @@ def write_portable_tar(stage: Path, tar_path: Path, *, source_date_epoch: int,
         "tar_bytes": tar_path.stat().st_size,
         "root_folder": root,
         "executable_files": programs,
-        **_portable_summary(stage, tar_path, files, empty, total, source_date_epoch, prepared.source_commit),
+        **_portable_summary(stage / SUMS_NAME, tar_path, len(files), empty, total, source_date_epoch,
+                            prepared.source_commit),
     }
 
 
@@ -1495,8 +2425,24 @@ _ARCHIVE_SUFFIXES = (".zip", ".7z", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.
 RELEASE_DOCS = ("PREVIEW_RELEASE.md", "SETUP.md", "SMOKE_TEST.md", "FAILURE_CODES.md", "COMPATIBILITY.md")
 
 
-def stage_release_docs(layout: Path, version: str) -> None:
-    """Stage the Windows ZIP's reader pages and check their links before either layout is sealed."""
+def _leave_out_unshown_media(source: Path, pages: list[Path]) -> list[str]:
+    """Remove the pictures and clips in ``source``'s docs/media that none of ``pages`` links or shows (#5987).
+
+    They are the project website's, which has its own copies. Returns the names removed.
+    """
+    shown = {path for page in pages for path in lint_docs.linked_files(page)}
+    media = source / "docs" / "media"
+    unshown = sorted(path for path in media.rglob("*") if path.is_file() and path not in shown)
+    for path in unshown:
+        path.unlink()
+    return [path.relative_to(media).as_posix() for path in unshown]
+
+
+def stage_release_docs(layout: Path, version: str) -> list[str]:
+    """Stage a release archive's reader pages and check their links before either layout is sealed.
+
+    Returns the files of source/docs/media left out because no page in the layout shows them.
+    """
     if not re.fullmatch(_VERSION, version):
         raise InstallError(f"Invalid release version: {version}")
     layout = layout.resolve()
@@ -1515,19 +2461,25 @@ def stage_release_docs(layout: Path, version: str) -> None:
         if linked != text:
             page.write_text(linked, encoding="utf-8", newline="\n")
     # The approved bundle's notices are already attested. Never edit them here.
-    for page in (*copies, *(layout / "bin").glob("*.md"), *source.rglob("*.md")):
+    pages = [*copies, *(layout / "bin").glob("*.md"), *source.rglob("*.md")]
+    left_out = _leave_out_unshown_media(source, [*pages, *source.rglob("*.html")])
+    for page in pages:
         root = source if page.is_relative_to(source) else layout
         problems = lint_docs.lint_doc_links_and_topology(page, root)
         if problems:
             raise InstallError("\n".join(problems))
+    linux = (layout / "bin/nakagawa_player").is_file()
+    path = f"docs/{notes}" if linux else f"docs\\{notes}"
+    archive, player = ("tar.gz", "nakagawa_player") if linux else ("ZIP", "nakagawa_player.exe")
     (layout / "START HERE.txt").write_text(
         f"Nakagawa Recomp {version}\n\n"
-        f"To check your download, open docs\\{notes}.\n"
-        "Extract the whole ZIP into a new folder. This can take a few minutes.\n"
-        "Open the bin folder and run nakagawa_player.exe.\n"
+        f"To check your download, open {path}.\n"
+        f"Extract the whole {archive} into a new folder.\n"
+        f"Open the bin folder and run {player}.\n"
         "To play a PSP game, you need your own copy.\n",
         encoding="utf-8", newline="\r\n",
     )
+    return left_out
 
 
 def is_auxiliary_asset(name: str) -> bool:
@@ -1627,8 +2579,6 @@ def check_release_assets(names) -> list[str]:
 #: What this tool writes directly under ``dest`` (besides the marker). ``--uninstall`` removes
 #: these and nothing else, so a file the user put beside them survives.
 OWNED_ENTRIES = ("bin", "source", "nakagawa.ico")
-#: The file names a recorded integration path may have: the ones this tool writes.
-INTEGRATION_NAMES = frozenset({SHORTCUT_NAME, DESKTOP_ENTRY_NAME, DESKTOP_ICON_NAME})
 #: In portable mode these stay in ``bin/`` (``NK_PORTABLE_MARKER`` and ``NK_PORTABLE_DATA_LEAF``
 #: in src/core/nk_portable.h): the marker the user created and their data folder.
 PORTABLE_MARKER = "portable.txt"
@@ -1725,14 +2675,27 @@ def _check_uninstall_destination(dest: Path) -> None:
             "name the folder the install was staged into")
 
 
-def _starts_this_install(shortcut: Path, player: Path) -> bool:
-    """True for a Windows .lnk file that starts ``player``: the one proof that a recorded shortcut whose name
-    this tool does not always write (``--shortcut <path>``) is its own."""
-    if not IS_WINDOWS or shortcut.suffix.lower() != ".lnk" or not shortcut.is_file():
+def _starts_this_install(path: Path, dest: Path) -> bool:
+    """Whether a recorded shortcut or entry starts a program in ``dest/bin``: the one proof that it is
+    this copy's. Another copy installed later may have written its own under the same name (#5962)."""
+    if path.suffix.lower() == ".lnk":
+        target = read_shortcut_target(path) if IS_WINDOWS else ""
+        return bool(target) and _in_this_bin(Path(target), dest)
+    if path.suffix == ".desktop":
+        player = desktop_entry_player(path)
+        return player is not None and _in_this_bin(player, dest)
+    return False
+
+
+def _icon_of_this_install(path: Path, dest: Path) -> bool:
+    """Whether a recorded path is the icon of an entry that starts this copy, or this tool's icon with no
+    entry left to use it. Every copy's entry names the same icon file."""
+    if path.suffix != ".png" or path.parts[-5:-1] != ("icons", "hicolor", "256x256", "apps"):
         return False
-    target = read_shortcut_target(shortcut)
-    return bool(target) and os.path.normcase(os.path.realpath(target)) == os.path.normcase(
-        os.path.realpath(player))
+    entry = path.parents[4] / "applications" / f"{path.stem}.desktop"
+    if entry.exists() or entry.is_symlink():
+        return _starts_this_install(entry, dest)
+    return path.name == DESKTOP_ICON_NAME
 
 
 def plan_uninstall(dest: Path) -> dict:
@@ -1752,14 +2715,18 @@ def plan_uninstall(dest: Path) -> dict:
     keep: list[Path] = []
     # Use the host's name comparison for paths the player opens by their lowercase names.
     portable_names = (PORTABLE_DATA_LEAF, PORTABLE_MARKER)
-    portable = (dest / "bin" / PORTABLE_MARKER).is_file()
+    portable = False
     for name in OWNED_ENTRIES:
         entry = dest / name
         if not (entry.exists() or entry.is_symlink()):
             continue
-        if name == "bin" and portable and entry.is_dir() and not entry.is_symlink() and not entry.is_junction():
-            # Portable mode: the program goes, the user's data and their marker stay.
-            for child in sorted(entry.iterdir()):
+        inner = (sorted(entry.iterdir()) if name == "bin" and entry.is_dir() and not entry.is_symlink()
+                 and not entry.is_junction() else [])
+        if any(os.path.normcase(child.name) in portable_names for child in inner):
+            # Portable mode: the program goes, the user's data and their marker stay. The data stays
+            # without the marker too: the guide says to set it aside to leave that mode (#5576).
+            portable = True
+            for child in inner:
                 if os.path.normcase(child.name) in portable_names:
                     keep.append(child)
                 else:
@@ -1787,11 +2754,9 @@ def plan_uninstall(dest: Path) -> dict:
         path = Path(recorded)
         if not path.is_absolute() or path.is_dir() or path.is_symlink():
             skipped.append(recorded)
-        elif path.name in INTEGRATION_NAMES:
-            if path.exists():
-                integration.append(path)
-        elif _starts_this_install(path, dest / record["player"]):
-            # A --shortcut of the user's own name: removed only while it starts this install.
+        elif not path.exists():
+            continue  # deleted by hand
+        elif _starts_this_install(path, dest) or _icon_of_this_install(path, dest):
             integration.append(path)
         else:
             skipped.append(recorded)
@@ -1832,7 +2797,11 @@ def main(argv=None) -> int:
     parser.add_argument("--dest", type=Path,
                         help="install folder outside the source tree")
     parser.add_argument("--stage-release-docs", nargs=2, metavar=("LAYOUT", "VERSION"),
-                        help="stage the Windows release notes and check the packaged pages offline")
+                        help="stage the release notes, leave out the docs/media files no packaged page shows, "
+                             "and check the packaged pages offline")
+    parser.add_argument("--assets-once", type=Path, metavar="LAYOUT",
+                        help="instead of installing, take the fonts, the music and the disc list out of a release "
+                             "layout's source/, where its bin/assets holds the same files")
     parser.add_argument("--portable-zip", type=Path,
                         help="instead of installing, write this reproducible portable ZIP from "
                              "--zip-stage")
@@ -1853,6 +2822,15 @@ def main(argv=None) -> int:
                         help="separately verified pre-sign bundle for a signed layout reference")
     parser.add_argument("--approved-prereqs", type=Path,
                         help="separately reconstructed pinned prerequisites for a layout reference")
+    parser.add_argument("--original-bytes", action="append", type=Path, metavar="PATH", default=[],
+                        help="with --portable-zip, --portable-tar or --scan-package: an uncompressed disc image, a "
+                             "decrypted module or a folder of them, on this device only; a package file that shares "
+                             f"{ORIGINAL_RUN_BYTES} or more bytes in a row with one is refused, filler and public tables "
+                             f"left out; simple data, such as masks and flat pictures, counts only when there "
+                             "is enough of it (limits: docs/PREVIEW_RELEASE.md; repeat for each input)")
+    parser.add_argument("--scan-package", type=Path, metavar="PACKAGE",
+                        help="instead of installing, scan a finished package (a folder, .zip, .apk or .tar.gz) for "
+                             "bytes of the --original-bytes inputs")
     parser.add_argument("--record", type=Path,
                         help="with --portable-zip or --portable-tar, also write the archive's record (file "
                              "name, size, SHA-256, source commit) to this new file, the evidence a release "
@@ -1897,8 +2875,18 @@ def main(argv=None) -> int:
             parser.error("--stage-release-docs takes only the layout and release version")
         layout, version = args.stage_release_docs
         try:
-            stage_release_docs(Path(layout), version)
+            for name in stage_release_docs(Path(layout), version):
+                print(f"stage_install: left out source/docs/media/{name}; no page in the package shows it")
         except (InstallError, OSError, UnicodeError) as exc:
+            print(f"stage_install: FAIL: {exc}", file=sys.stderr)
+            return 1
+        return 0
+    if args.assets_once is not None:
+        if len(sys.argv[1:] if argv is None else argv) != 2:
+            parser.error("--assets-once takes only the layout")
+        try:
+            print(f"stage_install: {keep_assets_once(args.assets_once.resolve())} second copies left out of source/")
+        except (InstallError, OSError) as exc:
             print(f"stage_install: FAIL: {exc}", file=sys.stderr)
             return 1
         return 0
@@ -1911,6 +2899,19 @@ def main(argv=None) -> int:
                                (args.artifact_reference, args.approved_bundle, args.approved_prereqs,
                                 args.attested_bundle)):
         parser.error("release reference options go with --portable-zip or --portable-tar")
+    if args.original_bytes and archive is None and args.scan_package is None:
+        parser.error("--original-bytes goes with --portable-zip, --portable-tar or --scan-package")
+    if args.scan_package is not None:
+        given = [item.split("=", 1)[0] for item in (sys.argv[1:] if argv is None else argv) if item.startswith("--")]
+        if not args.original_bytes or not {"--scan-package", "--original-bytes"}.issuperset(given):
+            parser.error("--scan-package needs --original-bytes and goes with no other option")
+        try:
+            files = scan_original_bytes(args.scan_package, original_input_files(args.original_bytes))
+        except InstallError as exc:
+            print(f"stage_install: FAIL: {exc}", file=sys.stderr)
+            return 1
+        print(f"stage_install: original bytes scan: PASS ({files} package files)")
+        return 0
     if args.dry_run and not args.uninstall:
         parser.error("--dry-run goes with --uninstall")
     if args.add_desktop_entry or args.remove_desktop_entry:
@@ -1975,7 +2976,7 @@ def main(argv=None) -> int:
             summary = writer(args.zip_stage, archive, source_date_epoch=epoch,
                              expected_commit=expected_commit, artifact_reference=args.artifact_reference,
                              approved_bundle=args.approved_bundle, approved_prereqs=args.approved_prereqs,
-                             attested_bundle=args.attested_bundle)
+                             attested_bundle=args.attested_bundle, original_bytes=args.original_bytes)
             if record_path is not None:
                 try:
                     record_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1987,7 +2988,9 @@ def main(argv=None) -> int:
         except InstallError as exc:
             print(f"stage_install: FAIL: {exc}", file=sys.stderr)
             return 1
-        print(json.dumps({"event": f"portable-{key}", **summary}, sort_keys=True))
+        # Only in this event: the record two builds compare must not depend on who held a game.
+        scan = "PASS" if args.original_bytes else "NOT_RUN"
+        print(json.dumps({"event": f"portable-{key}", "original_bytes_scan": scan, **summary}, sort_keys=True))
         return 0
     if args.dest is None:
         parser.error("--dest is required unless --portable-zip or --portable-tar is given")
@@ -1996,6 +2999,7 @@ def main(argv=None) -> int:
             raise InstallError("INSTALL_SHORTCUT_UNSUPPORTED: --shortcut writes a Windows .lnk; "
                                "on Linux use --desktop-shortcut")
         shortcuts: list[Path] = []
+        player_name = args.player.resolve().name  # the staged name, which follows a link
         if IS_WINDOWS:
             if args.shortcut is not None:
                 # Absolute, as uninstall accepts only an absolute recorded path.
@@ -2009,14 +3013,12 @@ def main(argv=None) -> int:
             # nothing half done.
             for shortcut in shortcuts:
                 _check_shortcut_not_another_copys(shortcut, args.dest.resolve())
+            check_recorded_shortcuts(args.dest, player_name, shortcuts)
         elif args.desktop_shortcut or args.start_menu_shortcut:
-            # Before staging, so a name the entry cannot hold leaves nothing half done.
-            check_desktop_entry_values(**{"install folder": str(args.dest.resolve()),
-                                          # The staged name, which follows a link.
-                                          "player name": args.player.resolve().name,
-                                          "player arguments": args.arguments})
+            # Before staging, so an entry that is refused leaves nothing half done.
+            check_desktop_entry(args.dest, args.arguments, player_name)
         else:
-            check_recorded_desktop_entry(args.dest, args.player.resolve().name)
+            check_recorded_desktop_entry(args.dest, player_name)
         record = stage_install(
             args.dest, args.player, revision=args.revision,
             allow_player_source_mismatch=args.allow_player_source_mismatch,
@@ -2025,13 +3027,12 @@ def main(argv=None) -> int:
               f"into {args.dest.resolve()}")
         if not IS_WINDOWS:
             if args.desktop_shortcut or args.start_menu_shortcut:
-                entry, icon = write_desktop_entry(args.dest, args.arguments,
-                                                  Path(record["player"]).name)
+                entry, icon = write_desktop_entry(args.dest, args.arguments, player_name)
                 record_integration(args.dest, [entry, icon])
                 print(f"stage_install: desktop entry {entry}")
         else:
             for shortcut in shortcuts:
-                write_shortcut(shortcut, args.dest, args.arguments)
+                write_shortcut(shortcut, args.dest, args.arguments, player_name)
                 # Recorded as each is written, so --uninstall removes it even if a later one fails.
                 record_integration(args.dest, [shortcut])
                 print(f"stage_install: shortcut {shortcut}")

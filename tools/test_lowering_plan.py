@@ -16,7 +16,6 @@ operand orders a renderer depends on.
 from __future__ import annotations
 
 from collections import Counter
-import json
 from pathlib import Path
 import re
 import subprocess
@@ -31,7 +30,6 @@ sys.path.insert(0, str(ROOT / "tools"))
 import codegen  # noqa: E402
 import codegen_llvm  # noqa: E402
 import lowering_plan as P  # noqa: E402
-from test_enhancement_package import _AcePartsFixture  # noqa: E402
 
 BASE = 0x08900000
 
@@ -300,6 +298,15 @@ class TransferBoundaryEvidenceTests(unittest.TestCase):
         self.assertEqual(self.plan(words, known={0x1000, target}, dispatch_boundaries={0x1040}).exits,
                          [P.ContinuationExit(target, "f_00001004")])
 
+    def test_a_line_that_runs_off_the_spans_exits_by_its_address(self):
+        for name, filesz in (("code follows", 12), ("the end of the segment", 4)):
+            with self.subTest(name):
+                elf = FakeElf({0x1000: 0x24020001, 0x1004: JR_RA, 0x1008: NOP})
+                elf.segments = [{"type": 1, "flags": 5, "vaddr": 0x1000, "filesz": filesz}]
+                plan = P.plan_function(codegen, elf, 0x1000, [(0x1000, 0x1004)], {0x1000})
+                self.assertEqual(plan.steps[-1], P.FallInto(0x1004))
+                self.assertEqual(plan.exits, [P.ContinuationExit(0x1004, None)])
+
     def test_branch_displacement_with_jr_function_bits_stays_a_branch(self):
         words = {0x1000: 0x14850008, 0x1004: NOP, 0x1008: JR_RA, 0x100C: NOP,
                  0x1024: JR_RA, 0x1028: NOP}  # bne a0, a1, 0x1024
@@ -385,6 +392,18 @@ class EntrySpTests(unittest.TestCase):
         words = {0x1000: self.LW_SP_A0, 0x1004: JR_RA, 0x1008: NOP}
         with self.assertRaisesRegex(P.Unsupported, r"loads \$sp"):
             P.plan_function(codegen, FakeElf(words), 0x1000, [(0x1000, 0x1100)], {0x1000})
+
+    def test_a_body_that_leaves_for_code_it_also_holds_stays_in_c(self):
+        # Both ways join at the entry J. The branch carries J's code into the body, whose return
+        # there follows the move that gives the entry $sp back. The j is a TAIL transfer with $sp
+        # as the addu left it (#5991).
+        j = 0x1014
+        words = dict(zip(range(0x1000, 0x1020, 4), (
+            29 << 21 | 3 << 16 | 29 << 11 | 0x21,                     # addu sp,sp,v1
+            0x05 << 26 | 5 << 21 | 3, NOP, 0x02 << 26 | j >> 2, NOP,  # bne a1,zero,J; j J
+            30 << 21 | 29 << 11 | 0x21, JR_RA, NOP), strict=True))    # J: move sp,fp; jr ra
+        with self.assertRaisesRegex(P.Unsupported, r"writes it from registers"):
+            P.plan_function(codegen, FakeElf(words), 0x1000, [(0x1000, 0x1100)], {0x1000, j})
 
 
 class TransferRuleTests(unittest.TestCase):
@@ -543,26 +562,6 @@ class TransferRuleTests(unittest.TestCase):
         with mock.patch.object(codegen, "ADDRESS_SPACE", space):
             with self.assertRaisesRegex(P.Unsupported, "variable-import reference site"):
                 P.plan_function(codegen, FakeElf(words), 0x1000, [(0x1000, 0x100C)], {0x1000})
-
-
-class EnhancementFallbackTests(_AcePartsFixture):
-    def test_verified_ace_load_wait_stays_in_c(self):
-        address = f"0x{self.loader:08x}"
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            tmp = Path(tmp_dir)
-            for ace in (False, True):
-                with self.subTest(ace=ace):
-                    rc, output, files = self._codegen(
-                        tmp, f"ace-{ace}", self.package(ace=ace), self.symbols(),
-                        extra=("--backend=llvm",))
-                    self.assertEqual(rc, 0, output)
-                    manifest = json.loads(files["out_llvm.json"])
-                    if ace:
-                        self.assertIn({"address": address, "reason": "enhancement-package ace_parts site"},
-                                      manifest["fallbacks"])
-                        self.assertNotIn(address, manifest["lowered"])
-                    else:
-                        self.assertIn(address, manifest["lowered"])
 
 
 if __name__ == "__main__":

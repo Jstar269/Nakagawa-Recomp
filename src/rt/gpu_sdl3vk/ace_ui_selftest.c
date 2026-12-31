@@ -13,6 +13,9 @@
  *           key table is in it): at every window and display scale every word of every part
  *           is drawn, whole items on each line, inside the chip and the safe area, with no
  *           ellipsis; the keyboard or a list past the chip's lines ends in "and N more".
+ *           Online play's refusal, a message of three lines, in the launcher's fonts: every
+ *           word of it in the toast, on two lines over the keyboard and the save list, and the
+ *           keyboard or a dialog whole under it.
  *           The slowed-logic warning at every one of those windows and scales: under the
  *           readout, left-aligned with it and apart from it (it once sat under the readout's
  *           chip), its words whole, clear of the launch notice, the keyboard and the render
@@ -24,7 +27,10 @@
  *           inside the panel, the cursor's row among them wherever the cursor is; a title too
  *           long for its row drawn as a whole-character prefix and the three bytes of an
  *           ellipsis, nothing else; a list whose question is up shows the question; a closed
- *           dialog draws nothing.
+ *           dialog draws nothing. Long and empty messages (#5931): 12 lines show whole, 60 lines
+ *           and a long text without spaces scroll with every character shown once on the way,
+ *           a question without text shows its two buttons, and with every chip on the question
+ *           and its buttons keep their place while the chips give way.
  *   gpu     on a headless Vulkan device: the pass loads an image cleared to one colour, draws
  *           the chips and the keyboard over it, and leaves every other pixel as it was. The
  *           image is written to <dir>/ace_ui_selftest.ppm for review. Then the render notice
@@ -48,8 +54,10 @@
 #include "ace_ui.h"
 #if !defined(ACE_UI_SELFTEST_S1)
 #include "../ace.h"
+#include "../nk_port.h"
 #endif
 
+#include "../../core/nk_shared_helpers.h" /* the words of the toast over a refused room */
 #include "nk_ui_draw.h"
 #include "nk_ui_theme.h"
 #include "nk_ui_image.h"
@@ -116,18 +124,21 @@ static bool text_raster(void *user, int font, int px, uint32_t glyph, NkUiGlyphB
     return true;
 }
 
-static const NkUiTextBackend k_blocks = {NULL, text_measure, text_shape, text_raster};
+static const NkUiTextBackend k_blocks = {NULL, text_measure, text_shape, text_raster, NULL};
 
-/* The block glyphs with one character the text engine cannot rasterise (#3507). */
+/* The block glyphs with one character the text engine cannot rasterise (#3507), and, with
+ * s_refused_box, without the box that stands for such a character (its first byte, as this
+ * backend shapes a glyph a byte). */
 static char s_refused;
+static int s_refused_box;
 static bool text_raster_refusing(void *user, int font, int px, uint32_t glyph, NkUiGlyphBitmap *out) {
-    if (glyph == (uint32_t)(unsigned char)s_refused) {
+    if (glyph == (uint32_t)(unsigned char)s_refused || (s_refused_box && glyph == 0xE2u)) {
         memset(out, 0, sizeof(*out));
         return false;
     }
     return text_raster(user, font, px, glyph, out);
 }
-static const NkUiTextBackend k_blocks_refusing = {NULL, text_measure, text_shape, text_raster_refusing};
+static const NkUiTextBackend k_blocks_refusing = {NULL, text_measure, text_shape, text_raster_refusing, NULL};
 
 /* The same glyphs measured as a shaping font measures: a run shaped whole comes out wider than
  * its words measured one by one (here a twelfth of the type size for every eight bytes of a run).
@@ -139,7 +150,7 @@ static NkUiTextSize text_measure_shaped(void *user, int font, int px, const char
     return size;
 }
 
-static const NkUiTextBackend k_shaped = {NULL, text_measure_shaped, text_shape, text_raster};
+static const NkUiTextBackend k_shaped = {NULL, text_measure_shaped, text_shape, text_raster, NULL};
 
 /* ---- frames ---------------------------------------------------------------------------------- */
 
@@ -170,7 +181,7 @@ static AceUiFrame frame_full(int w, int h, float scale) {
     f.notice_head = "Enhanced";
     f.notice ="16x filtering \xC2\xB7 crisp keyboard \xC2\xB7 speed readout";
     f.notice_alpha = 1.0f;
-    f.readout = "\xE2\x96\xB2 87%  26 FPS  PC LIMITED";
+    f.readout = "\xE2\x96\xB2 87%  26 FPS  DEVICE LIMITED";
     f.readout_warning = 1;
     f.keyboard = &s_keyboard;
     return f;
@@ -303,6 +314,10 @@ static void check_key_clipping(void) {
     f.keyboard_hits = &hits;
     CHECK(!ace_ui_record(NULL, NULL, &f, NULL, NULL) && osk_hit_cell(&hits, 12, 12) == -1,
           "a failed recording left a stale key");
+    DialogHitMap dialog = { .question = 5, .rows = 9, .button = {{0, 0, 30, 30}} };
+    f.dialog_hits = &dialog;
+    CHECK(!ace_ui_record(NULL, NULL, &f, NULL, NULL) && !dialog.question && !dialog.rows &&
+          dialog_hit_target(&dialog, 12, 12) == DIALOG_TAP_NONE, "a failed recording left a stale button");
 }
 
 static void cell_layout(void) {
@@ -514,7 +529,7 @@ static void cell_layout(void) {
 
 /* ---- the slowed-logic warning under the readout ------------------------------------------------ */
 
-static const char k_logic[] = "60 FPS logic: 52/s - SLOWED";
+static const char k_logic[] = "60 FPS logic: 52/60 - SLOWED";
 
 static int rects_meet(const int a[4], const int b[4]) {
     return a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
@@ -766,6 +781,71 @@ static void cell_cheats_marker(void) {
     nk_ui_destroy(ui);
 }
 
+/* ---- the movie caption (#3401): one chip at the bottom centre, above the render notice --------- */
+static const char k_caption[] = "The first line of a synthetic caption\nand a second line that is long enough to "
+                                "wrap between its words in a small window";
+static void cell_caption(void) {
+    static const struct { int w, h; float scale; } sizes[] = {
+        {960, 544, 1.0f}, {480, 272, 1.0f}, {320, 180, 1.0f}, {640, 1136, 1.0f}, {1920, 1080, 1.5f},
+        {2560, 1080, 1.0f}, {5120, 1440, 2.0f}, {3840, 2160, 2.0f}, {480, 272, 2.0f},
+    };
+    NkUiConfig config;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_OVERLAY;
+    config.text = &k_shaped;
+    NkUi *ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "nk_ui_create (caption)");
+    if (!ui) return;
+    keyboard_open();
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        for (int v = 0; v < 3; v++) {        /* alone, over the render notice, with the keyboard open */
+            AceUiFrame f = frame_full(sizes[s].w, sizes[s].h, sizes[s].scale);
+            f.caption = k_caption;
+            if (v != 2) f.keyboard = NULL;
+            if (v == 1) {
+                f.host_notice_head = k_host_head;
+                f.host_notice = k_host_words;
+                f.host_notice_hint = k_host_hint;
+            }
+            float density = 1.0f;
+            const NkUiDrawList *list = build(ui, &f, &density);
+            int chip[4], words[4], other[4];
+            CHECK(list != NULL, "caption %d %dx%d: the frame was dropped", v, f.pixel_w, f.pixel_h);
+            if (!list) continue;
+            const int found = element_bounds(list, ACE_UI_ID_CAPTION, chip);
+            CHECK(found == (v != 2), "caption %d %dx%d: found=%d", v, f.pixel_w, f.pixel_h, found);
+            if (!found) continue;
+            const int safe = (int)(16.0f * density) - 1, off = chip[0] + chip[2] - f.pixel_w;
+            CHECK(chip[0] >= safe && chip[1] >= safe && chip[2] <= f.pixel_w - safe && chip[3] <= f.pixel_h - safe &&
+                      off >= -2 && off <= 2 && (v == 1 || chip[3] >= f.pixel_h - safe - 3),
+                  "caption %d %dx%d: (%d,%d)-(%d,%d) is not at the bottom centre inside the safe area", v,
+                  f.pixel_w, f.pixel_h, chip[0], chip[1], chip[2], chip[3]);
+            int lines = 0;
+            for (int i = 0; i < ACE_UI_CAPTION_LINES; i++) {
+                if (!element_bounds(list, ACE_UI_ID_CAPTION_TEXT + (NkUiId)i, words)) break;
+                CHECK(words[0] >= chip[0] && words[1] >= chip[1] && words[2] <= chip[2] && words[3] <= chip[3],
+                      "caption %d %dx%d: line %d leaves its chip", v, f.pixel_w, f.pixel_h, i);
+                lines++;
+            }
+            CHECK(lines >= 2, "caption %d %dx%d: %d lines", v, f.pixel_w, f.pixel_h, lines);
+            if (v == 1)
+                CHECK(element_bounds(list, ACE_UI_ID_HOST_NOTICE, other) && chip[3] <= other[1],
+                      "caption %dx%d: it is not above the render notice", f.pixel_w, f.pixel_h);
+        }
+    }
+    AceUiFrame alone;
+    memset(&alone, 0, sizeof(alone));
+    alone.pixel_w = 960;
+    alone.pixel_h = 544;
+    alone.display_scale = 1.0f;
+    alone.caption = k_caption;
+    CHECK(ace_ui_frame_wants(&alone), "a caption alone is not wanted");
+    alone.caption = NULL;
+    CHECK(!ace_ui_frame_wants(&alone), "a frame without a caption is wanted");
+    osk_overlay_reset(&s_keyboard);
+    nk_ui_destroy(ui);
+}
+
 /* ---- the message dialog and the save list (#3389): synthetic messages and rows ---------------- */
 
 static MsgDialogOverlay s_dialog;
@@ -832,6 +912,17 @@ static int modal_panel(const NkUiDrawList *list, NkUiId id, const AceUiFrame *f,
     return 1;
 }
 
+/* `box` is where `target` can be tapped, up to its edges and no further. */
+static void dialog_target_check(const DialogHitMap *hits, const int box[4], int target, const char *what) {
+    const double x = (box[0] + box[2]) * 0.5, y = (box[1] + box[3]) * 0.5;
+    CHECK(dialog_hit_target(hits, x, y) == target && dialog_hit_target(hits, box[0], box[1]) == target &&
+          dialog_hit_target(hits, box[2] - 0.25, box[3] - 0.25) == target,
+          "%s: the middle or an inside edge misses target %d", what, target);
+    CHECK(dialog_hit_target(hits, box[0] - 0.25, y) != target && dialog_hit_target(hits, box[2], y) != target &&
+          dialog_hit_target(hits, x, box[1] - 0.25) != target && dialog_hit_target(hits, x, box[3]) != target,
+          "%s: a tap beside target %d takes it", what, target);
+}
+
 static void dialog_check(NkUi *ui, const AceUiFrame *f, const char *what) {
     float density = 1.0f;
     const NkUiDrawList *list = build(ui, f, &density);
@@ -840,6 +931,7 @@ static void dialog_check(NkUi *ui, const AceUiFrame *f, const char *what) {
     CHECK(ace_ui_frame_wants(f), "%s: an open dialog is not wanted", what);
     if (!modal_panel(list, ACE_UI_ID_DIALOG, f, density, panel, what)) return;
     int lines = 0;
+    const int words = d->error_mode || d->len > 0;
     for (int line = 0; line < ACE_UI_DIALOG_LINES + 1; line++) {
         if (!element_bounds(list, ACE_UI_ID_DIALOG_TEXT + (NkUiId)line, box)) continue;
         lines++;
@@ -848,7 +940,7 @@ static void dialog_check(NkUi *ui, const AceUiFrame *f, const char *what) {
               "[%d,%d,%d,%d]", what, f->pixel_w, f->pixel_h, f->display_scale, line, box[0], box[1], box[2],
               box[3], panel[0], panel[1], panel[2], panel[3]);
     }
-    CHECK(lines >= 1, "%s: the dialog has no message line", what);
+    CHECK((lines >= 1) == words, "%s: the dialog has %d message lines", what, lines);
     CHECK(element_bounds(list, ACE_UI_ID_DIALOG_BUTTON, box) && modal_inside(box, panel),
           "%s at %dx%d@%.2f: the first button is not inside the panel", what, f->pixel_w, f->pixel_h,
           f->display_scale);
@@ -859,8 +951,23 @@ static void dialog_check(NkUi *ui, const AceUiFrame *f, const char *what) {
         CHECK(modal_inside(other, panel) && other[0] >= box[2],
               "%s at %dx%d@%.2f: No [%d,%d] is not beside Yes [%d,%d] inside the panel", what, f->pixel_w,
               f->pixel_h, f->display_scale, other[0], other[2], box[0], box[2]);
-    CHECK(element_bounds(list, ACE_UI_ID_DIALOG_HINT, box) && modal_inside(box, panel),
-          "%s: the controls line is not inside the panel", what);
+    /* What a finger can tap (#5933): each button, and nothing else in the window. */
+    DialogHitMap hits;
+    ace_ui_dialog_hits(&hits, list, f->pixel_w, f->pixel_h, NULL, NULL);
+    CHECK(hits.rows == 0, "%s: a question gave rows to tap", what);
+    dialog_target_check(&hits, box, DIALOG_TAP_YES, what);
+    if (second) dialog_target_check(&hits, other, DIALOG_TAP_NO, what);
+    CHECK(dialog_hit_target(&hits, panel[0] + 2, panel[1] + 2) == DIALOG_TAP_NONE &&
+          dialog_hit_target(&hits, 1, 1) == DIALOG_TAP_NONE &&
+          (second || dialog_hit_target(&hits, box[2] + 20, (box[1] + box[3]) / 2) == DIALOG_TAP_NONE),
+          "%s: a tap beside the buttons is taken", what);
+    /* The controls line gives way to a message that then shows whole, in a window under 100 px. */
+    const int no_hint = f->pixel_h < 100 && !element_bounds(list, ACE_UI_ID_DIALOG_HINT, other) &&
+                        !element_bounds(list, ACE_UI_ID_DIALOG_MORE, other);
+    CHECK(no_hint || (element_bounds(list, ACE_UI_ID_DIALOG_HINT, box) && modal_inside(box, panel)),
+          "%s at %dx%d@%.2f: the controls line [%d,%d,%d,%d] is not inside the panel [%d,%d,%d,%d]", what,
+          f->pixel_w, f->pixel_h, f->display_scale, box[0], box[1], box[2], box[3], panel[0], panel[1],
+          panel[2], panel[3]);
 }
 
 static void save_list_check(NkUi *ui, const AceUiFrame *f, const char *what) {
@@ -872,22 +979,43 @@ static void save_list_check(NkUi *ui, const AceUiFrame *f, const char *what) {
     if (!modal_panel(list, ACE_UI_ID_SAVE_LIST, f, density, panel, what)) return;
     const int want = l->count < ACE_UI_SAVE_LIST_ROWS ? l->count : ACE_UI_SAVE_LIST_ROWS;
     int shown = 0;
+    DialogHitMap hits;
+    ace_ui_dialog_hits(&hits, list, f->pixel_w, f->pixel_h, l, NULL);
+    CHECK(hits.rows == l->count && dialog_hit_target(&hits, panel[0] + 2, panel[1] + 2) == DIALOG_TAP_NONE,
+          "%s: the list's size or a tap on its heading is wrong", what);
     for (int i = 0; i < ACE_UI_SAVE_LIST_ROWS + 1; i++) {
         if (!element_bounds(list, ACE_UI_ID_SAVE_LIST_ROWS + (NkUiId)(4 * i), row)) continue;
         CHECK(modal_inside(row, panel), "%s at %dx%d@%.2f: row %d [%d,%d,%d,%d] leaves the panel", what,
               f->pixel_w, f->pixel_h, f->display_scale, i, row[0], row[1], row[2], row[3]);
         CHECK(!shown || row[1] >= before[3], "%s at %dx%d@%.2f: row %d is not under the row before it",
               what, f->pixel_w, f->pixel_h, f->display_scale, i);
+        dialog_target_check(&hits, row, DIALOG_TAP_ROW + savelist_first_row_of(l, hits.shown) + i, what);
         memcpy(before, row, sizeof(before));
         shown++;
     }
-    CHECK(shown == want, "%s at %dx%d@%.2f: %d rows are shown, not %d", what, f->pixel_w, f->pixel_h,
-          f->display_scale, shown, want);
+    /* Every row the list may show, except where a small window or the chips leave it fewer. */
+    const int chips = f->readout || f->logic_notice || f->cheats_marker || f->notice || f->host_toast;
+    const int least = !chips && f->pixel_h >= 100       ? want
+                      : want < ACE_UI_SAVE_LIST_ROWS_MIN ? want : ACE_UI_SAVE_LIST_ROWS_MIN;
+    CHECK(shown >= least && shown <= want, "%s at %dx%d@%.2f: %d rows are shown, not %d to %d", what,
+          f->pixel_w, f->pixel_h, f->display_scale, shown, least, want);
+    CHECK(hits.shown == shown, "%s: %d rows can be tapped, %d are shown", what, hits.shown, shown);
     /* The window of rows follows the cursor: its row is one of those shown. */
-    int first = l->cursor - ACE_UI_SAVE_LIST_ROWS / 2;
-    if (first > l->count - ACE_UI_SAVE_LIST_ROWS) first = l->count - ACE_UI_SAVE_LIST_ROWS;
-    if (first < 0) first = 0;
-    CHECK(l->cursor >= first && l->cursor < first + want, "%s: the cursor's row %d is outside the rows shown",
+    int marked = 0;
+    for (uint32_t i = 0; i < list->ncmd; i++) {
+        const NkUiDrawCmd *c = &list->cmd[i];
+        char name[48];
+        if (c->kind != NK_UI_DRAW_TEXT || c->element_id < ACE_UI_ID_SAVE_LIST_ROWS ||
+            c->element_id >= ACE_UI_ID_SAVE_LIST_ROWS + 4u * ACE_UI_SAVE_LIST_ROWS ||
+            (c->element_id - ACE_UI_ID_SAVE_LIST_ROWS) % 4u != 1u) continue;
+        const NkUiTextRun *run = (const NkUiTextRun *)c->custom;
+        snprintf(name, sizeof(name), "Synthetic\xC2\xA0save\xC2\xA0%d:", l->cursor + 1);
+        marked |= strncmp(run->text, name, strlen(name)) == 0;
+    }
+    CHECK(marked || strncmp(l->rows[l->cursor].title, "Synthetic save ", 15u) != 0,
+          "%s: the cursor's row %d is not among the rows shown", what, l->cursor);
+    const int first = savelist_first_row_of(l, hits.shown);
+    CHECK(l->cursor >= first && l->cursor < first + hits.shown, "%s: the cursor's row %d is outside the rows shown",
           what, l->cursor);
     CHECK(element_bounds(list, ACE_UI_ID_SAVE_LIST_HEAD, row) && modal_inside(row, panel) &&
           element_bounds(list, ACE_UI_ID_SAVE_LIST_HINT, row) && modal_inside(row, panel),
@@ -903,6 +1031,342 @@ static const char k_dialog_long[] =
 /* No spaces: every character must still be shown, on as many lines as it needs. */
 static const char k_dialog_unbroken[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+/* Sixty short lines, twelve longer ones, and a Japanese text with no spaces: UTF-8, opened as a
+ * title's message is (hle_utility.c). */
+static char s_lines_60[512], s_lines_12[512], s_kana[512];
+static void dialog_long_texts(void) {
+    s_lines_60[0] = s_lines_12[0] = s_kana[0] = '\0';
+    for (int i = 1; i <= 60; i++)
+        snprintf(s_lines_60 + strlen(s_lines_60), 16u, "Row %02d%s", i, i < 60 ? "\n" : "");
+    for (int i = 1; i <= 12; i++)
+        snprintf(s_lines_12 + strlen(s_lines_12), 40u, "Rule %02d of this game%s", i, i < 12 ? "\n" : "");
+    /* 160 characters, three bytes each: U+3042 to U+3090. */
+    for (int i = 0; i < 160; i++) {
+        const unsigned cp = 0x3042u + (unsigned)(i % 79);
+        const char c[4] = {(char)0xE3, (char)(0x80u | ((cp >> 6) & 0x3Fu)), (char)(0x80u | (cp & 0x3Fu)), 0};
+        strcat(s_kana, c);
+    }
+}
+
+static void dialog_open_utf8(const char *utf8, uint32_t options) {
+    uint16_t units[MSGDIALOG_TEXT_MAX];
+    int n = 0;
+    while (*utf8 && n < MSGDIALOG_TEXT_MAX - 1) {
+        const unsigned char *b = (const unsigned char *)utf8;
+        if (b[0] < 0x80u) { units[n++] = b[0]; utf8 += 1; continue; }
+        units[n++] = (uint16_t)(((b[0] & 0x0Fu) << 12) | ((b[1] & 0x3Fu) << 6) | (b[2] & 0x3Fu));
+        utf8 += 3;
+    }
+    units[n] = 0;
+    msgdialog_overlay_reset(&s_dialog);
+    msgdialog_overlay_open(&s_dialog, units, 0, 0u, options);
+}
+
+/* `text` without the spaces and line breaks a wrap may take out or put in. */
+static size_t solid(const char *text, size_t n, char *out, size_t used, size_t cap) {
+    for (size_t i = 0; i < n && used + 1u < cap; i++) {
+        if (text[i] == ' ' || text[i] == '\n') continue;
+        if ((unsigned char)text[i] == 0xC2u && i + 1u < n && (unsigned char)text[i + 1u] == 0xA0u) { i++; continue; }
+        out[used++] = text[i];
+    }
+    out[used] = '\0';
+    return used;
+}
+
+/* Read a message from its first line to its end, one panel of lines at a time. Every panel is
+ * checked like any other dialog's, its text is never smaller than the controls line's, and the
+ * line that says more follows is there exactly while it is true. Returns the panels it took. */
+static int dialog_read(NkUi *ui, AceUiFrame *f, const char *text, const char *what) {
+    static char want[MSGDIALOG_TEXT_MAX * 3], got[MSGDIALOG_TEXT_MAX * 3];
+    size_t used = 0;
+    int panels = 0;
+    (void)solid(text, strlen(text), want, 0u, sizeof(want));
+    got[0] = '\0';
+    f->dialog_top = 0;
+    for (; panels < 100; panels++) {
+        float density = 1.0f;
+        int lines = 0;
+        const char *more = "";
+        char said[64];
+        dialog_check(ui, f, what);
+        const size_t before = used;
+        const NkUiDrawList *list = build(ui, f, &density);
+        for (uint32_t i = 0; i < list->ncmd; i++) {
+            const NkUiDrawCmd *c = &list->cmd[i];
+            if (c->kind != NK_UI_DRAW_TEXT) continue;
+            const NkUiTextRun *run = (const NkUiTextRun *)c->custom;
+            if (c->element_id == ACE_UI_ID_DIALOG_MORE) {
+                snprintf(said, sizeof(said), "%.*s", (int)run->length, run->text);
+                more = said;
+            }
+            if (c->element_id < ACE_UI_ID_DIALOG_TEXT ||
+                c->element_id >= ACE_UI_ID_DIALOG_TEXT + ACE_UI_DIALOG_LINES) continue;
+            CHECK((float)run->size_px >= 13.0f * density - 1.0f, "%s at %dx%d@%.2f: the text is %d px, too "
+                  "small to read", what, f->pixel_w, f->pixel_h, f->display_scale, run->size_px);
+            used = solid(run->text, run->length, got, used, sizeof(got));
+            lines++;
+        }
+        const int all = strcmp(got, want) == 0;
+        CHECK((strstr(more, "below") != NULL) == !all && (strstr(more, "bove") != NULL) == (panels > 0),
+              "%s at %dx%d@%.2f, panel %d: it says \"%s\"", what, f->pixel_w, f->pixel_h, f->display_scale,
+              panels, more);
+        if (all) { panels++; break; }
+        /* The last step may overlap: step so that the panel after it starts where this one ended. */
+        const int next = f->dialog_top + lines;
+        f->dialog_top = next + lines;
+        list = build(ui, f, &density);
+        /* When a whole panel no longer follows, read the rest line by line. */
+        f->dialog_top = next;
+        list = build(ui, f, &density);
+        char first[256] = "";
+        for (uint32_t i = 0; i < list->ncmd; i++)
+            if (list->cmd[i].kind == NK_UI_DRAW_TEXT && list->cmd[i].element_id == ACE_UI_ID_DIALOG_TEXT) {
+                const NkUiTextRun *run = (const NkUiTextRun *)list->cmd[i].custom;
+                (void)solid(run->text, run->length, first, 0u, sizeof(first));
+            }
+        /* Drop from `got` what this last panel repeats. */
+        while (used > before && strncmp(want + used, first, strlen(first)) != 0) used--;
+        got[used] = '\0';
+    }
+    CHECK(strcmp(got, want) == 0, "%s at %dx%d@%.2f: %zu of its %zu characters can be read", what,
+          f->pixel_w, f->pixel_h, f->display_scale, strlen(got), strlen(want));
+    f->dialog_top = 0;
+    return panels;
+}
+
+/* Where a finger drags a long message (#6014): the panel over its buttons, a line at a time.
+ * MUTANT: the lines' distance is left at 0 -- no line is that far under the last one. */
+static void dialog_drag_check(NkUi *ui, const AceUiFrame *f, int total, const char *what) {
+    float density = 1.0f;
+    const NkUiDrawList *list = build(ui, f, &density);
+    int panel[4], button[4], box[4], before[4] = {0, 0, 0, 0}, shown = 0;
+    if (!modal_panel(list, ACE_UI_ID_DIALOG, f, density, panel, what)) return;
+    CHECK(element_bounds(list, ACE_UI_ID_DIALOG_BUTTON, button), "%s: no button", what);
+    while (shown < ACE_UI_DIALOG_LINES && element_bounds(list, ACE_UI_ID_DIALOG_TEXT + (NkUiId)shown, box))
+        shown++;
+    const DialogUiLines lines = { f->dialog_top, shown, total };
+    DialogHitMap hits;
+    ace_ui_dialog_hits(&hits, list, f->pixel_w, f->pixel_h, NULL, &lines);
+    CHECK(shown > 0 && hits.rows == total && hits.first == f->dialog_top && hits.shown == shown,
+          "%s at %dx%d@%.2f: a finger drags %d of %d from %d", what, f->pixel_w, f->pixel_h,
+          f->display_scale, hits.shown, hits.rows, hits.first);
+    CHECK(hits.text[0] == panel[0] && hits.text[2] == panel[2] && hits.text[1] == panel[1] &&
+              hits.text[3] == button[1],
+          "%s at %dx%d@%.2f: the text to drag is [%d,%d,%d,%d]", what, f->pixel_w, f->pixel_h,
+          f->display_scale, hits.text[0], hits.text[1], hits.text[2], hits.text[3]);
+    for (int i = 0; i < shown; i++) {
+        (void)element_bounds(list, ACE_UI_ID_DIALOG_TEXT + (NkUiId)i, box);
+        CHECK(box[1] >= hits.text[1] && box[3] <= hits.text[3] &&
+                  (!i || fabsf((float)(box[1] - before[1]) - hits.line) <= 1.0f),
+              "%s at %dx%d@%.2f: line %d is not %.2f px under the last one, on the text to drag", what,
+              f->pixel_w, f->pixel_h, f->display_scale, i, (double)hits.line);
+        memcpy(before, box, sizeof(before));
+    }
+    const DialogUiLines whole = { 0, shown, shown };
+    ace_ui_dialog_hits(&hits, list, f->pixel_w, f->pixel_h, NULL, &whole);
+    CHECK(!hits.rows && hits.text[2] == 0, "%s: a message that shows whole can be dragged", what);
+}
+
+/* A character the fonts cannot draw is shown as a box, in a question, in the save a list question
+ * is about and in a list's rows, so the dialog is read and answered instead of hidden. Without
+ * the box the words stay as they are (and the present says the question was not shown whole).
+ * MUTANT: with_boxes copies its text unchanged -- the runs keep the refused letter. */
+static const char *run_text(const NkUiDrawList *list, NkUiId id, char *out, size_t cap) {
+    out[0] = '\0';
+    for (uint32_t i = 0; i < list->ncmd; i++) {
+        const NkUiDrawCmd *c = &list->cmd[i];
+        if (c->kind != NK_UI_DRAW_TEXT || c->element_id != id) continue;
+        const NkUiTextRun *run = (const NkUiTextRun *)c->custom;
+        snprintf(out, cap, "%.*s", (int)run->length, run->text);
+    }
+    return out;
+}
+
+static void cell_dialog_boxes(void) {
+    static const char box[] = "\xE2\x96\xA1";
+    NkUiConfig config;
+    char got[256], want[64];
+    float density = 1.0f;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_OVERLAY;
+    config.text = &k_blocks_refusing;
+    NkUi *ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "nk_ui_create (boxes)");
+    if (!ui) return;
+    AceUiFrame f = frame_modal(1280, 720, 1.0f);
+    for (int without_box = 0; without_box < 2; without_box++) {
+        s_refused = 'D';
+        s_refused_box = without_box;
+        CHECK(!nk_ui_text_covers(ui, NK_UI_FONT_BODY, 'D') && nk_ui_text_covers(ui, NK_UI_FONT_BODY, 'e') &&
+              nk_ui_text_covers(ui, NK_UI_FONT_BODY, 0x25A1u) == !without_box,
+              "the text backend covers the refused letter, or not the others");
+        dialog_open_utf8("Delete it? Do.", 0x10u);
+        f.dialog = &s_dialog;
+        f.save_list = NULL;
+        snprintf(want, sizeof(want), "%selete\xC2\xA0it?\xC2\xA0%so.", without_box ? "D" : box, without_box ? "D" : box);
+        (void)run_text(build(ui, &f, &density), ACE_UI_ID_DIALOG_TEXT, got, sizeof(got));
+        CHECK(strcmp(got, want) == 0, "a question with a letter the fonts lack reads \"%s\"", got);
+        /* The save a list question is about, and the rows. */
+        s_refused = 'y';
+        save_list_open_rows(SAVELIST_MODE_DELETE, 3, 0);
+        f.dialog = NULL;
+        f.save_list = &s_save_list;
+        snprintf(want, sizeof(want), "S%snthetic", without_box ? "y" : box);
+        (void)run_text(build(ui, &f, &density), ACE_UI_ID_SAVE_LIST_ROWS + 1u, got, sizeof(got));
+        CHECK(strncmp(got, want, strlen(want)) == 0, "a save's title with a letter the fonts lack reads \"%s\"", got);
+        (void)savelist_overlay_press(&s_save_list, MSGDIALOG_KEY_SELECT);
+        (void)run_text(build(ui, &f, &density), ACE_UI_ID_DIALOG_HEAD, got, sizeof(got));
+        CHECK(strncmp(got, want, strlen(want)) == 0, "the save a question is about reads \"%s\"", got);
+    }
+    /* A zero-width space and a word joiner the fonts lack are left out, not drawn as boxes (this
+     * backend refuses their first byte, and the box's with it). */
+    s_refused = (char)0xE2;
+    s_refused_box = 0;
+    dialog_open_utf8("A\xE2\x80\x8B" "B\xE2\x81\xA0" "C?", 0x10u);
+    f.dialog = &s_dialog;
+    f.save_list = NULL;
+    (void)run_text(build(ui, &f, &density), ACE_UI_ID_DIALOG_TEXT, got, sizeof(got));
+    CHECK(strcmp(got, "ABC?") == 0, "a question with marks that draw nothing reads \"%s\"", got);
+    s_refused = 0;
+    s_refused_box = 0;
+    msgdialog_overlay_reset(&s_dialog);
+    savelist_overlay_reset(&s_save_list);
+    nk_ui_destroy(ui);
+}
+
+/* #5931: long and empty messages, in the smallest windows and at 100% and 150% display scale.
+ * MUTANT: ACE_UI_DIALOG_LINES 10 -- the 12 lines scroll.
+ * MUTANT: message_break cuts instead of breaking between characters -- the kana lose text.
+ * MUTANT: the chips keep their room under a message -- the buttons leave the window. */
+static void cell_dialog_long(void) {
+    static const struct { int w, h; float scale; } sizes[] = {
+        {160, 90, 1.0f}, {320, 180, 1.0f}, {480, 272, 1.0f}, {480, 272, 1.5f}, {960, 544, 1.0f},
+        {960, 544, 1.5f}, {1280, 720, 1.0f}, {1280, 720, 1.5f}, {640, 1136, 1.0f}, {3840, 2160, 1.5f},
+    };
+    NkUiConfig config;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_OVERLAY;
+    config.text = &k_shaped;
+    NkUi *ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "nk_ui_create (long dialogs)");
+    if (!ui) return;
+    dialog_long_texts();
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        for (int chips = 0; chips < 2; chips++) {
+            AceUiFrame f = frame_modal(sizes[s].w, sizes[s].h, sizes[s].scale);
+            const int tiny = sizes[s].h < 100;   /* below the density floor the room itself shrinks */
+            f.dialog = &s_dialog;
+            if (chips) {
+                f.readout = "100%  30 FPS";
+                f.logic_notice = "60 FPS logic: 52/s - SLOWED";
+                f.cheats_marker = k_cheats;
+                f.notice = "one \xC2\xB7 two \xC2\xB7 three \xC2\xB7 four";
+                f.notice_alpha = 1.0f;
+            }
+            dialog_open_utf8(s_lines_12, 0x10u);
+            const int twelve = dialog_read(ui, &f, s_lines_12, "a question of 12 lines");
+            CHECK(tiny || twelve == 1, "a question of 12 lines at %dx%d@%.2f takes %d panels", sizes[s].w,
+                  sizes[s].h, sizes[s].scale, twelve);
+            dialog_open_utf8(s_lines_60, 0x110u);
+            CHECK(dialog_read(ui, &f, s_lines_60, "a question of 60 lines") > 1, "60 lines fit one panel");
+            dialog_open_utf8(s_lines_60, 0u);
+            (void)dialog_read(ui, &f, s_lines_60, "a notice of 60 lines");
+            for (f.dialog_top = 0; f.dialog_top <= 7; f.dialog_top += 7)
+                dialog_drag_check(ui, &f, 60, "a long message to drag");
+            f.dialog_top = 0;
+            dialog_open_utf8(s_kana, 0x10u);
+            (void)dialog_read(ui, &f, s_kana, "a Japanese question without spaces");
+            dialog_open_utf8("", 0x10u);
+            dialog_check(ui, &f, "a question without text");
+            dialog_open_utf8("Delete it?", 0x10u);
+            dialog_check(ui, &f, "an ordinary question after them");
+            float density = 1.0f;
+            int box[4];
+            const NkUiDrawList *list = build(ui, &f, &density);
+            CHECK(tiny || element_bounds(list, ACE_UI_ID_CHEATS, box) == chips,
+                  "%dx%d@%.2f: the cheats marker is not over a short question", sizes[s].w, sizes[s].h,
+                  sizes[s].scale);
+        }
+    }
+    msgdialog_overlay_reset(&s_dialog);
+    nk_ui_destroy(ui);
+}
+
+/* A save list or a message under every mix of the chips at the top: the panel stays inside the
+ * safe area, the list shows its cursor's row, its heading and its controls, and a chip that shows
+ * stands clear of the panel. A toast shows over a list wherever the smallest layout has its room.
+ * MUTANT: the chips' room is not taken from the list's rows -- the panel leaves the safe area.
+ * MUTANT: the toast keeps its place over a long message -- so does its panel. */
+static void cell_dialog_chips(void) {
+    static const struct { int w, h; float scale; } sizes[] = {
+        {160, 90, 1.0f}, {320, 180, 1.0f}, {480, 272, 1.0f}, {640, 360, 1.0f}, {960, 544, 1.0f},
+        {960, 544, 2.0f}, {1280, 720, 1.0f}, {1280, 720, 2.0f}, {640, 1136, 1.0f}, {1920, 1080, 1.5f},
+    };
+    NkUiConfig config;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_OVERLAY;
+    config.text = &k_shaped;
+    NkUi *ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "nk_ui_create (dialogs under chips)");
+    if (!ui) return;
+    dialog_long_texts();
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        for (unsigned mix = 0; mix < 32u; mix++) {
+            AceUiFrame f = frame_modal(sizes[s].w, sizes[s].h, sizes[s].scale);
+            if (mix & 1u) f.readout = "100%  30 FPS";
+            if (mix & 2u) f.logic_notice = "60 FPS logic: 52/s - SLOWED";
+            if (mix & 4u) f.cheats_marker = k_cheats;
+            if (mix & 8u) {
+                f.notice = "one \xC2\xB7 two \xC2\xB7 three \xC2\xB7 four";
+                f.notice_alpha = 1.0f;
+            }
+            if (mix & 16u) {
+                f.host_toast_head = "Achievement unlocked";
+                f.host_toast = "A synthetic title that is long enough to take more than one line of it";
+                f.host_toast_detail = "25 points";
+                f.host_toast_alpha = 1.0f;
+            }
+            int toast_shown = -1;
+            f.host_toast_shown = &toast_shown;
+            for (int k = 0; k < 4; k++) {
+                char what[96];
+                float density = 1.0f;
+                int panel[4], chip[4];
+                snprintf(what, sizeof(what), "%s under chips %u", k < 3 ? "a save list" : "12 lines", mix);
+                f.dialog = NULL;
+                f.save_list = NULL;
+                if (k < 3) {
+                    save_list_open_rows(SAVELIST_MODE_LOAD, k == 0 ? 1 : k == 1 ? 6 : 99, k == 1 ? 5 : k * 25);
+                    if (k == 0) s_save_list.cursor = 0;
+                    f.save_list = &s_save_list;
+                    save_list_check(ui, &f, what);
+                } else {
+                    dialog_open_utf8(s_lines_12, 0x10u);
+                    f.dialog = &s_dialog;
+                    dialog_check(ui, &f, what);
+                }
+                const NkUiDrawList *list = build(ui, &f, &density);
+                if (!element_bounds(list, k < 3 ? ACE_UI_ID_SAVE_LIST : ACE_UI_ID_DIALOG, panel)) continue;
+                static const NkUiId chips[] = { ACE_UI_ID_READOUT, ACE_UI_ID_LOGIC, ACE_UI_ID_CHEATS,
+                                                ACE_UI_ID_NOTICE, ACE_UI_ID_HOST_TOAST };
+                for (size_t c = 0; c < sizeof(chips) / sizeof(chips[0]); c++)
+                    CHECK(!element_bounds(list, chips[c], chip) || chip[3] <= panel[1] + 1,
+                          "%s at %dx%d@%.2f: chip %zu (to %d) covers the panel (from %d)", what, sizes[s].w,
+                          sizes[s].h, sizes[s].scale, c, chip[3], panel[1]);
+                CHECK(k == 3 || sizes[s].h < 100 || !(mix & 16u) ||
+                          element_bounds(list, ACE_UI_ID_HOST_TOAST, chip),
+                      "%s at %dx%d@%.2f: the toast does not show", what, sizes[s].w, sizes[s].h, sizes[s].scale);
+                CHECK(toast_shown == element_bounds(list, ACE_UI_ID_HOST_TOAST, chip),
+                      "%s at %dx%d@%.2f: the toast is reported %s", what, sizes[s].w, sizes[s].h, sizes[s].scale,
+                      toast_shown ? "shown, and it is not there" : "not shown, and it is there");
+            }
+        }
+    }
+    savelist_overlay_reset(&s_save_list);
+    msgdialog_overlay_reset(&s_dialog);
+    nk_ui_destroy(ui);
+}
 
 static void cell_dialogs(void) {
     static const struct { int w, h; float scale; } sizes[] = {
@@ -964,6 +1428,27 @@ static void cell_dialogs(void) {
             save_list_open_rows(k % 2 ? SAVELIST_MODE_SAVE : SAVELIST_MODE_LOAD, lists[k].count, lists[k].cursor);
             f.save_list = &s_save_list;
             save_list_check(ui, &f, "the save list");
+        }
+        /* Dragged by a finger, every one of twenty saves is on some page and can be tapped, also
+         * where a small window shows fewer rows: the list hears how many, as from a present. */
+        {
+            unsigned reached = 0;
+            save_list_open_rows(SAVELIST_MODE_LOAD, 20, 0);
+            float page_density = 1.0f;
+            DialogHitMap page;
+            ace_ui_dialog_hits(&page, build(ui, &f, &page_density), f.pixel_w, f.pixel_h, &s_save_list, NULL);
+            s_save_list.page = page.shown;
+            for (int first = 0; first < 20 && page.shown; first += page.shown) {
+                savelist_overlay_scroll(&s_save_list, first);
+                save_list_check(ui, &f, "a list a finger scrolled");
+                float density = 1.0f;
+                DialogHitMap hits;
+                ace_ui_dialog_hits(&hits, build(ui, &f, &density), f.pixel_w, f.pixel_h, &s_save_list, NULL);
+                for (int r = 0; r < hits.shown; r++)
+                    reached |= 1u << (dialog_hit_target(&hits, (hits.row[r][0] + hits.row[r][2]) / 2,
+                                                        (hits.row[r][1] + hits.row[r][3]) / 2) - DIALOG_TAP_ROW);
+            }
+            CHECK(reached == 0xFFFFFu, "the rows reached on the pages of %d rows are 0x%X", page.shown, reached);
         }
         /* A title too long for its row is cut between characters and ends in an ellipsis. The
          * bytes drawn are checked one by one: a wrong ellipsis literal once drew three stray
@@ -1044,7 +1529,8 @@ static void cell_dialogs(void) {
 /* ---- the on-screen touch pad (#4211) --------------------------------------------------------
  * The pad's views: phones in landscape with no strips, with a display cutout's strip and with
  * the system's gesture strips; a 16:9 window; and a small one, where the layout is the smallest
- * one and drawn smaller. */
+ * one and drawn smaller, both of no known size; and screens whose size on the glass moves the pad
+ * (#5859): a small phone, a foldable open, a 13-inch tablet and a nearly square handheld. */
 typedef struct {
     int w, h;
     float scale;
@@ -1052,12 +1538,18 @@ typedef struct {
     const char *name;
 } TouchPadCase;
 
+/* What nk_touch_per_mm gives for a display scale, as a constant. */
+#define PER_MM(scale) ((scale) * 160.0f / 25.4f)
 static const TouchPadCase k_touch_pad_cases[] = {
-    {2400, 1080, 2.75f, {0.0f, 0.0f, 2400.0f, 1080.0f}, "phone"},
-    {2400, 1080, 2.75f, {110.0f, 0.0f, 2290.0f, 1080.0f}, "phone_cutout"},
-    {2340, 1080, 2.5f, {0.0f, 0.0f, 2244.0f, 1017.0f}, "phone_gestures"},
-    {1920, 1080, 1.0f, {48.0f, 24.0f, 1824.0f, 984.0f}, "wide_strips"},
-    {960, 544, 1.0f, {0.0f, 0.0f, 960.0f, 544.0f}, "small"},
+    {2400, 1080, 2.75f, {0.0f, 0.0f, 2400.0f, 1080.0f, PER_MM(2.75f)}, "phone"},
+    {2400, 1080, 2.75f, {110.0f, 0.0f, 2290.0f, 1080.0f, PER_MM(2.75f)}, "phone_cutout"},
+    {2340, 1080, 2.5f, {0.0f, 0.0f, 2244.0f, 1017.0f, PER_MM(2.5f)}, "phone_gestures"},
+    {1920, 1080, 1.0f, {48.0f, 24.0f, 1824.0f, 984.0f, 0.0f}, "wide_strips"},
+    {960, 544, 1.0f, {0.0f, 0.0f, 960.0f, 544.0f, 0.0f}, "small"},
+    {1136, 640, 2.0f, {0.0f, 0.0f, 1136.0f, 640.0f, PER_MM(2.0f)}, "small_phone"},
+    {2152, 2076, 2.4375f, {0.0f, 130.0f, 2152.0f, 1946.0f, PER_MM(2.4375f)}, "foldable_open"},
+    {2880, 1920, 2.0f, {0.0f, 48.0f, 2880.0f, 1824.0f, PER_MM(2.0f)}, "tablet"},
+    {1240, 1080, 2.5f, {0.0f, 0.0f, 1240.0f, 1080.0f, PER_MM(2.5f)}, "handheld_square"},
 };
 
 static AceUiFrame frame_touch_pad(const TouchPadCase *c, NkTouchPadView *view, uint32_t pressed,
@@ -1117,7 +1609,7 @@ static bool touch_label_raster(void *user, int font, int px, uint32_t glyph,
 static void touch_pad_label_fit(const NkUiTextBackend *text, const TouchPadCase *c,
                                 const char *what, int report) {
     TouchLabelProbe probe;
-    NkUiTextBackend probing = {&probe, touch_label_measure, touch_label_shape, touch_label_raster};
+    NkUiTextBackend probing = {&probe, touch_label_measure, touch_label_shape, touch_label_raster, NULL};
     NkUiConfig config;
     NkTouchPadView view;
     NkTouchZone z[NK_TOUCH_ZONE_COUNT];
@@ -1254,6 +1746,15 @@ static void cell_touch_pad(void) {
         AceUiFrame f = frame_touch_pad(c, &view, 0u, 128, 128);
         NkTouchZone z[NK_TOUCH_ZONE_COUNT];
         NkUiShape shapes[ACE_UI_TOUCH_PAD_SHAPES];
+        NkTouchLayout layout = {0};
+        layout.button[NK_TOUCH_ZONE_CROSS] = (NkTouchButton){500, 500, 150};
+        view.layout = &layout;
+        nk_touch_layout_zones(&view.area, view.layout, z);
+        const NkUiShape *cross = &shapes[NK_TOUCH_ZONE_CROSS];
+        CHECK(ace_ui_touch_pad_shapes(&view, shapes, ACE_UI_TOUCH_PAD_SHAPES) > NK_TOUCH_ZONE_CROSS &&
+              cross->v[0] == z[NK_TOUCH_ZONE_CROSS].cx && cross->v[1] == z[NK_TOUCH_ZONE_CROSS].cy &&
+              cross->v[2] == z[NK_TOUCH_ZONE_CROSS].r, "%s: custom Cross missed its zone", c->name);
+        view.layout = NULL;
         nk_touch_zones(&view.area, z);
         CHECK(ace_ui_frame_wants(&f), "%s: a frame with only the touch pad is not wanted", c->name);
         const size_t n = ace_ui_touch_pad_shapes(&view, shapes, ACE_UI_TOUCH_PAD_SHAPES);
@@ -1295,18 +1796,42 @@ static void cell_touch_pad(void) {
               art[3] >= (int)(ext[3] + 0.5f) - 1 && art[3] <= (int)(ext[3] + 0.5f) + 1,
               "%s: the pad's art covers %d,%d-%d,%d, its zones %.1f,%.1f-%.1f,%.1f", c->name, art[0],
               art[1], art[2], art[3], (double)ext[0], (double)ext[1], (double)ext[2], (double)ext[3]);
-        /* Two upright bars between the shoulders identify Pause, even on the smallest pad. */
-        const float middle = c->area.x + 0.5f * c->area.w;
+        /* Two upright bars level with the shoulders identify Pause, even on the smallest pad. */
+        const float middle = z[NK_TOUCH_ZONE_PAUSE].cx;
         int bars = 0;
         for (size_t i = NK_TOUCH_ZONE_COUNT; i < n; i++) {
             const NkUiShape *s = &shapes[i];
             if (s->kind != NK_UI_SHAPE_RECT || s->v[3] <= s->v[2]) continue;
             if (s->v[1] < z[NK_TOUCH_ZONE_L].cy && s->v[1] + s->v[3] > z[NK_TOUCH_ZONE_L].cy &&
-                fabsf(s->v[0] - middle) < 0.065f * c->area.h)
+                fabsf(s->v[0] - middle) < z[NK_TOUCH_ZONE_PAUSE].r)
                 bars |= s->v[0] + s->v[2] < middle ? 1 : s->v[0] > middle ? 2 : 0;
         }
         CHECK(bars == 3, "%s: Pause is missing its two bars", c->name);
+        CHECK(!strcmp(c->name, "tablet") || !strcmp(c->name, "foldable_open") ||
+                  fabsf(middle - (c->area.x + 0.5f * c->area.w)) < 0.01f,
+              "%s: Pause is not midway between L and R", c->name);
         touch_pad_symbols(c, z, shapes, n);
+        /* A held stick is drawn round the thumb (#5858), its knob in it; no other shape moves. */
+        {
+            NkUiShape moved[ACE_UI_TOUCH_PAD_SHAPES];
+            const NkTouchZone *q = &z[NK_TOUCH_ZONE_STICK];
+            view.stick_down = true;
+            view.stick_x = q->cx + 0.7f * q->r;
+            view.stick_y = q->cy - 0.4f * q->r;
+            const size_t m = ace_ui_touch_pad_shapes(&view, moved, ACE_UI_TOUCH_PAD_SHAPES);
+            CHECK(m == n, "%s: a held stick changes the number of shapes", c->name);
+            for (size_t i = 0; i < n && m == n; i++) {
+                const int stick = i == (size_t)NK_TOUCH_ZONE_STICK || i + 1u == n;
+                const float x = stick ? view.stick_x : shapes[i].v[0];
+                const float y = stick ? view.stick_y : shapes[i].v[1];
+                CHECK(fabsf(moved[i].v[0] - x) < 0.01f && fabsf(moved[i].v[1] - y) < 0.01f &&
+                          moved[i].v[2] == shapes[i].v[2],
+                      "%s: with the stick held at %.1f,%.1f shape %u is at %.1f,%.1f", c->name,
+                      (double)view.stick_x, (double)view.stick_y, (unsigned)i, (double)moved[i].v[0],
+                      (double)moved[i].v[1]);
+            }
+            view.stick_down = false;
+        }
         touch_pad_label_fit(&k_blocks, c, c->name, 0);
         static const int named[] = {NK_TOUCH_ZONE_L, NK_TOUCH_ZONE_R, NK_TOUCH_ZONE_SELECT,
                                     NK_TOUCH_ZONE_START};
@@ -1338,6 +1863,261 @@ static void cell_touch_pad(void) {
         f.touch_pad = NULL;
         CHECK(!ace_ui_frame_wants(&f), "a frame with nothing on it is wanted");
     }
+    nk_ui_destroy(ui);
+}
+
+/* ---- the notes beside the touch pad (#5939) -------------------------------------------------- */
+
+static const TouchPadCase k_note_cases[] = {
+    {1280, 720, 2.0f, {.x = 0.0f, .y = 0.0f, .w = 1280.0f, .h = 720.0f}, "small phone"},
+    {2400, 1080, 2.75f, {.x = 110.0f, .y = 0.0f, .w = 2290.0f, .h = 1080.0f}, "phone, camera left"},
+    {2400, 1080, 2.75f, {.x = 0.0f, .y = 0.0f, .w = 2290.0f, .h = 1080.0f}, "phone, camera right"},
+    {2208, 1840, 2.625f, {.x = 0.0f, .y = 0.0f, .w = 2208.0f, .h = 1840.0f}, "foldable"},
+    {2560, 1600, 2.0f, {.x = 0.0f, .y = 0.0f, .w = 2560.0f, .h = 1600.0f}, "tablet"},
+};
+
+static const struct { NkUiId id; const char *name; } k_notes[] = {
+    {ACE_UI_ID_READOUT, "readout"}, {ACE_UI_ID_LOGIC, "slowed-logic warning"},
+    {ACE_UI_ID_CHEATS, "cheats marker"}, {ACE_UI_ID_NOTICE, "launch notice"},
+    {ACE_UI_ID_HOST_TOAST, "toast"}, {ACE_UI_ID_HOST_NOTICE, "render notice"},
+    {ACE_UI_ID_CAPTION, "movie caption"},
+};
+#define NOTE_COUNT (sizeof(k_notes) / sizeof(k_notes[0]))
+#define NOTE_TOP_CHIPS 0x07u
+#define NOTE_ALL_TOAST 0x37u    /* everything that can show at once: the toast takes the launch notice's place */
+#define NOTE_ALL_LAUNCH 0x2Fu
+#define NOTE_CAPTION_OVER_HOST 0x60u
+static const char k_pad_caption[] = "A short line of a caption\nand the other half of it.";
+
+/* The notes in `mask` (bits of k_notes), at the longest their texts get. */
+static AceUiFrame frame_notes(const TouchPadCase *c, NkTouchPadView *view, unsigned mask) {
+    AceUiFrame f = frame_touch_pad(c, view, 0u, 128, 128);
+    if (mask & 1u) f.readout = "\xE2\x96\xB2 87%  26 FPS  DEVICE LIMITED";
+    if (mask & 2u) f.logic_notice = k_logic;
+    if (mask & 4u) f.cheats_marker = k_cheats;
+    if (mask & 8u) {
+        f.notice_head = "Enhanced";
+        f.notice = "16x filtering \xC2\xB7 crisp keyboard \xC2\xB7 speed readout \xC2\xB7 smooth motion";
+        f.notice_alpha = 1.0f;
+    }
+    if (mask & 16u) {
+        f.host_toast_head = "Achievement unlocked";
+        f.host_toast = "Finish the first cup without a single retry";
+        f.host_toast_detail = "25 points";
+        f.host_toast_unlock = 1;
+        f.host_toast_alpha = 1.0f;
+    }
+    if (mask & 32u) {
+        f.host_notice_head = k_host_head;
+        f.host_notice = k_host_words;
+        f.host_notice_hint = k_host_hint;
+    }
+    if (mask & 64u) f.caption = k_pad_caption;
+    return f;
+}
+
+static const NkUiDrawList *build_at_text_size(NkUi *ui, const AceUiFrame *f, int pct) {
+    NkUiViewport vp;
+    ace_ui_viewport(f, &vp);
+    vp.text_size_pct = pct;
+    nk_ui_set_viewport(ui, &vp);
+    nk_ui_begin(ui, f->now_s);
+    ace_ui_layout(ui, f);
+    return nk_ui_end(ui);
+}
+
+/* Whether any run of the list ends in an ellipsis: words that do not show. */
+static int notes_cut(const NkUiDrawList *list) {
+    for (uint32_t i = 0; i < list->ncmd; i++) {
+        const NkUiDrawCmd *c = &list->cmd[i];
+        if (c->kind != NK_UI_DRAW_TEXT) continue;
+        const NkUiTextRun *run = (const NkUiTextRun *)c->custom;
+        if (run->length >= 3u && memcmp(run->text + run->length - 3u, "\xE2\x80\xA6", 3u) == 0) return 1;
+    }
+    return 0;
+}
+
+/* Each note of the mask is drawn, whole, inside the pad's area, and meets no zone and no other
+ * note. `crowded`: more than fits beside the zones, so a note may lie over them. */
+static void notes_check(NkUi *ui, const TouchPadCase *c, unsigned mask, int pct, int crowded) {
+    NkTouchPadView view;
+    AceUiFrame f = frame_notes(c, &view, mask);
+    NkTouchZone z[NK_TOUCH_ZONE_COUNT];
+    int box[NOTE_COUNT][4];
+    nk_touch_zones(&view.area, z);
+    const NkUiDrawList *list = build_at_text_size(ui, &f, pct);
+    CHECK(list != NULL, "%s, notes 0x%x at %d %%: the frame was dropped", c->name, mask, pct);
+    if (!list) return;
+    CHECK(crowded || !notes_cut(list), "%s, notes 0x%x at %d %%: words are cut", c->name, mask, pct);
+    for (size_t n = 0; n < NOTE_COUNT; n++) {
+        if (!(mask & (1u << n))) continue;
+        const int found = element_bounds(list, k_notes[n].id, box[n]);
+        const int *b = box[n];
+        CHECK(found, "%s, notes 0x%x at %d %%: no %s", c->name, mask, pct, k_notes[n].name);
+        if (!found) return;
+        CHECK((float)b[0] >= c->area.x && (float)b[1] >= c->area.y &&
+              (float)b[2] <= c->area.x + c->area.w && (float)b[3] <= c->area.y + c->area.h,
+              "%s, notes 0x%x at %d %%: the %s (%d,%d)-(%d,%d) leaves the pad's area", c->name, mask,
+              pct, k_notes[n].name, b[0], b[1], b[2], b[3]);
+        if (crowded) continue;
+        for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++)
+            CHECK((float)b[0] >= z[i].x + z[i].w || (float)b[2] <= z[i].x ||
+                  (float)b[1] >= z[i].y + z[i].h || (float)b[3] <= z[i].y,
+                  "%s, notes 0x%x at %d %%: the %s (%d,%d)-(%d,%d) meets zone %d (%.0f,%.0f)-(%.0f,%.0f)",
+                  c->name, mask, pct, k_notes[n].name, b[0], b[1], b[2], b[3], i, (double)z[i].x,
+                  (double)z[i].y, (double)(z[i].x + z[i].w), (double)(z[i].y + z[i].h));
+        for (size_t m = 0; m < n; m++)
+            if (mask & (1u << m))
+                CHECK(!rects_meet(b, box[m]), "%s, notes 0x%x at %d %%: the %s and the %s overlap",
+                      c->name, mask, pct, k_notes[n].name, k_notes[m].name);
+    }
+}
+
+static void notes_beside_touch_pad(const NkUiTextBackend *text) {
+    NkUiConfig config;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_OVERLAY;
+    config.text = text;
+    NkUi *ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "notes: nk_ui_create failed");
+    if (!ui) return;
+    for (size_t k = 0; k < sizeof(k_note_cases) / sizeof(k_note_cases[0]); k++) {
+        const TouchPadCase *c = &k_note_cases[k];
+        const int small = k == 0, tablet = k + 1u == sizeof(k_note_cases) / sizeof(k_note_cases[0]);
+        for (int pct = 100; pct <= 150; pct += 50) {
+            for (size_t n = 0; n < NOTE_COUNT; n++) notes_check(ui, c, 1u << n, pct, 0);
+            notes_check(ui, c, NOTE_TOP_CHIPS, pct, 0);
+            /* Together they are one column where a place takes it: on a phone, at 100 %. */
+            if (k == 1 && pct == 100) {
+                NkTouchPadView view;
+                AceUiFrame f = frame_notes(c, &view, NOTE_TOP_CHIPS);
+                int b[3][4] = {{0}};
+                const NkUiDrawList *list = build_at_text_size(ui, &f, pct);
+                for (int n = 0; list && n < 3; n++) (void)element_bounds(list, k_notes[n].id, b[n]);
+                CHECK(b[0][0] == b[1][0] && b[1][0] == b[2][0] && b[1][1] > b[0][3] && b[2][1] > b[1][3],
+                      "%s: the chips at %d,%d %d,%d and %d,%d are not a column", c->name, b[0][0], b[0][1],
+                      b[1][0], b[1][1], b[2][0], b[2][1]);
+            }
+            /* Everything at once: at 150 % too much for all but a tablet, and with a toast for a
+             * small phone at any size. */
+            const int crowded = pct > 100 && !tablet;
+            /* MUTANT: pad_notes leaves the caption out -- no movie caption. */
+            notes_check(ui, c, NOTE_CAPTION_OVER_HOST, pct, crowded);
+            notes_check(ui, c, NOTE_ALL_TOAST, pct, crowded || small);
+            notes_check(ui, c, NOTE_ALL_LAUNCH, pct, crowded);
+        }
+    }
+    /* No place beside the zones: the note is over the picture's top middle, whole. */
+    {
+        static const TouchPadCase tiny = {640, 420, 1.0f, {.x = 0.0f, .y = 0.0f, .w = 640.0f, .h = 420.0f},
+                                          "tiny"};
+        NkTouchPadView view;
+        AceUiFrame f = frame_notes(&tiny, &view, 32u);
+        int b[4] = {0, 0, 0, 0};
+        const NkUiDrawList *list = build_at_text_size(ui, &f, 150);
+        CHECK(list && element_bounds(list, ACE_UI_ID_HOST_NOTICE, b), "tiny: no render notice");
+        CHECK(b[1] <= 20 && abs(b[0] + b[2] - 640) <= 3 && !notes_cut(list),
+              "tiny: the render notice (%d,%d)-(%d,%d) is not whole at the top middle", b[0], b[1],
+              b[2], b[3]);
+    }
+    /* Without the pad the notes are where they were: the corners. */
+    {
+        NkTouchPadView view;
+        AceUiFrame f = frame_notes(&k_note_cases[1], &view, 0x31u);
+        int left[4] = {0, 0, 0, 0}, right[4] = {0, 0, 0, 0}, foot[4] = {0, 0, 0, 0};
+        float density = 1.0f;
+        f.touch_pad = NULL;
+        const NkUiDrawList *list = build(ui, &f, &density);
+        const int edge = (int)(16.0f * density + 0.5f);
+        CHECK(list && element_bounds(list, ACE_UI_ID_READOUT, left) &&
+              element_bounds(list, ACE_UI_ID_HOST_TOAST, right) &&
+              element_bounds(list, ACE_UI_ID_HOST_NOTICE, foot), "no pad: a note is missing");
+        CHECK(abs(left[0] - edge) <= 1 && abs(left[1] - edge) <= 1 &&
+              abs(right[2] - (2400 - edge)) <= 1 && abs(right[1] - edge) <= 1 &&
+              abs(foot[0] - edge) <= 1 && abs(foot[3] - (1080 - edge)) <= 1,
+              "no pad: the readout (%d,%d), the toast (%d,%d) or the render notice (%d,%d) left its corner",
+              left[0], left[1], right[2], right[1], foot[0], foot[3]);
+    }
+    nk_ui_destroy(ui);
+}
+
+/* The places kept between presents: the second present of the same notes measures only what drawing
+ * them needs, and a present that differs in one thing is drawn as one laid out anew. */
+static unsigned s_measured;
+static NkUiTextSize text_measure_counted(void *user, int font, int px, const char *s, size_t n) {
+    s_measured++;
+    return text_measure_shaped(user, font, px, s, n);
+}
+
+static const NkUiDrawList *build_kept(NkUi *ui, AceUiNotes *notes, const AceUiFrame *f) {
+    NkUiViewport vp;
+    ace_ui_viewport(f, &vp);
+    nk_ui_set_viewport(ui, &vp);
+    nk_ui_begin(ui, f->now_s);
+    ace_ui_layout_kept(ui, notes, f);
+    return nk_ui_end(ui);
+}
+
+static void cell_notes_kept(void) {
+    static const NkUiTextBackend counted = {NULL, text_measure_counted, text_shape, text_raster, NULL};
+    static const char *const k_changes[] = {
+        "nothing", "readout", "logic", "cheats", "host head", "host words", "host hint", "toast head", "toast",
+        "toast detail", "no toast", "launch head", "launch words", "camera side", "window", "density", "fade",
+        "size on the glass", "movie caption"};
+    NkUiConfig config;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_OVERLAY;
+    config.text = &counted;
+    NkUi *ui = nk_ui_create(&config), *anew = nk_ui_create(&config);
+    AceUiNotes *notes = ace_ui_notes_create();
+    CHECK(ui && anew && notes, "kept notes: nothing to lay out with");
+    if (!ui || !anew || !notes) return;
+    for (int launch = 0; launch < 2; launch++) {
+        for (size_t c = 0; c < sizeof(k_changes) / sizeof(k_changes[0]); c++) {
+            TouchPadCase at = k_note_cases[1];
+            const unsigned mask = launch ? NOTE_ALL_LAUNCH : NOTE_ALL_TOAST;
+            NkTouchPadView view;
+            AceUiFrame f = frame_notes(&at, &view, mask);
+            s_measured = 0;
+            CHECK(build_kept(ui, notes, &f) != NULL, "kept notes: the frame was dropped");
+            const unsigned first = s_measured;
+            if (c == 13) at.area.x = 0.0f;
+            if (c == 14) { at.w = 2208; at.h = 1840; at.area.w = 2098.0f; at.area.h = 1840.0f; }
+            if (c == 15) at.scale = 2.0f;
+            if (c == 17) at.area.per_mm = PER_MM(1.5f);   /* the pad is smaller and sits lower (#5859) */
+            f = frame_notes(&at, &view, mask);
+            if (c == 1) f.readout = "100%";
+            if (c == 2) f.logic_notice = "Slow";
+            if (c == 3) f.cheats_marker = NULL;
+            if (c == 4) f.host_notice_head = NULL;
+            if (c == 5) f.host_notice = "Short.";
+            if (c == 6) f.host_notice_hint = NULL;
+            if (c == 7) f.host_toast_head = NULL;
+            if (c == 8) f.host_toast = "Done";
+            if (c == 9) f.host_toast_detail = NULL;
+            if (c == 10) f.host_toast_alpha = 0.0f;
+            if (c == 11) f.notice_head = "A heading that is wider than each of the lines of the list";
+            if (c == 12) f.notice = "16x filtering";
+            if (c == 16) f.notice_alpha = f.host_toast_alpha = 0.5f;
+            if (c == 18) f.caption = k_pad_caption;
+            s_measured = 0;
+            const NkUiDrawList *kept = build_kept(ui, notes, &f);
+            const unsigned again = s_measured;
+            const NkUiDrawList *fresh = build_kept(anew, NULL, &f);
+            CHECK(kept && fresh, "kept notes, %s: the frame was dropped", k_changes[c]);
+            if (!kept || !fresh) continue;
+            if (c == 0 || c == 16)
+                CHECK(again * 2u < first, "kept notes, %s: %u measurements, %u for the first present", k_changes[c],
+                      again, first);
+            int same = kept->ncmd == fresh->ncmd;
+            for (uint32_t i = 0; same && i < kept->ncmd; i++)
+                same = kept->cmd[i].element_id == fresh->cmd[i].element_id &&
+                       memcmp(kept->cmd[i].bounds, fresh->cmd[i].bounds, sizeof(kept->cmd[i].bounds)) == 0;
+            CHECK(same, "kept notes, another %s (%s): not as laid out anew", k_changes[c], launch ? "launch notice" : "toast");
+        }
+    }
+    ace_ui_notes_destroy(notes);
+    nk_ui_destroy(anew);
     nk_ui_destroy(ui);
 }
 
@@ -1388,6 +2168,19 @@ static int gpu_open(char *why, size_t cap, int w, int h) {
 #if defined(_WIN32)
     HMODULE lib = LoadLibraryA("vulkan-1.dll");
     if (lib) g.gipa = (PFN_vkGetInstanceProcAddr)(void (*)(void))GetProcAddress(lib, "vkGetInstanceProcAddr");
+#elif defined(__APPLE__)
+    static const char *const candidates[] = {
+        "libvulkan.1.dylib",
+        "libvulkan.dylib",
+        "/opt/homebrew/lib/libvulkan.1.dylib",
+        "/usr/local/lib/libvulkan.1.dylib",
+        "libMoltenVK.dylib",
+        "/opt/homebrew/lib/libMoltenVK.dylib",
+    };
+    void *lib = NULL;
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]) && !lib; i++)
+        lib = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
+    if (lib) *(void **)&g.gipa = dlsym(lib, "vkGetInstanceProcAddr");
 #else
     void *lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (lib) *(void **)&g.gipa = dlsym(lib, "vkGetInstanceProcAddr");
@@ -1400,6 +2193,32 @@ static int gpu_open(char *why, size_t cap, int w, int h) {
     memset(&ici, 0, sizeof(ici));
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ici.pApplicationInfo = &app;
+#if defined(__APPLE__)
+    /* Only macOS asks for portability drivers (MoltenVK is one); elsewhere it could list a translation
+     * driver next to the real one (#3390). */
+    PFN_vkEnumerateInstanceExtensionProperties enum_inst_ext =
+        (PFN_vkEnumerateInstanceExtensionProperties)g.gipa(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties");
+    const char *inst_ext[1];
+    if (enum_inst_ext) {
+        uint32_t nx = 0;
+        VkExtensionProperties *xs = NULL;
+        if (enum_inst_ext(NULL, &nx, NULL) == VK_SUCCESS && nx > 0 &&
+            (xs = (VkExtensionProperties *)calloc(nx, sizeof *xs)) != NULL) {
+            if (enum_inst_ext(NULL, &nx, xs) == VK_SUCCESS) {
+                for (uint32_t i = 0; i < nx; i++) {
+                    if (strcmp(xs[i].extensionName, "VK_KHR_portability_enumeration") == 0) {
+                        inst_ext[0] = "VK_KHR_portability_enumeration";
+                        ici.enabledExtensionCount = 1;
+                        ici.ppEnabledExtensionNames = inst_ext;
+                        ici.flags |= (VkInstanceCreateFlags)0x00000001u;
+                        break;
+                    }
+                }
+            }
+            free(xs);
+        }
+    }
+#endif
     if (!CreateInstance || CreateInstance(&ici, NULL, &g.instance) != VK_SUCCESS) {
         snprintf(why, cap, "no usable Vulkan driver");
         return 0;
@@ -1429,11 +2248,34 @@ static int gpu_open(char *why, size_t cap, int w, int h) {
     qci.queueFamilyIndex = g.family;
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
+    const char *dev_ext[1];
     VkDeviceCreateInfo dci;
     memset(&dci, 0, sizeof(dci));
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
+    {
+        PFN_vkEnumerateDeviceExtensionProperties enum_dev_ext =
+            (PFN_vkEnumerateDeviceExtensionProperties)g.gipa(g.instance, "vkEnumerateDeviceExtensionProperties");
+        if (enum_dev_ext) {
+            uint32_t nx = 0;
+            VkExtensionProperties *xs = NULL;
+            if (enum_dev_ext(g.physical, NULL, &nx, NULL) == VK_SUCCESS && nx > 0 &&
+                (xs = (VkExtensionProperties *)calloc(nx, sizeof *xs)) != NULL) {
+                if (enum_dev_ext(g.physical, NULL, &nx, xs) == VK_SUCCESS) {
+                    for (uint32_t i = 0; i < nx; i++) {
+                        if (strcmp(xs[i].extensionName, "VK_KHR_portability_subset") == 0) {
+                            dev_ext[0] = "VK_KHR_portability_subset";
+                            dci.enabledExtensionCount = 1;
+                            dci.ppEnabledExtensionNames = dev_ext;
+                            break;
+                        }
+                    }
+                }
+                free(xs);
+            }
+        }
+    }
     if (CreateDevice(g.physical, &dci, NULL, &g.device) != VK_SUCCESS) {
         /* A device with the queue is there, and could not be made: a failure, not a skip. */
         snprintf(why, cap, "vkCreateDevice failed");
@@ -1529,8 +2371,14 @@ static void barrier(VkImageLayout from, VkImageLayout to, VkAccessFlags src, VkA
     CmdPipelineBarrier(g.cb, src_stage, dst_stage, 0, 0, NULL, 0, NULL, 1, &b);
 }
 
-/* Whether the last present drew its open dialog whole (ace_ui_record's dialog_drawn, #3507). */
-static int s_dialog_drawn;
+/* What the last present says became of its open dialog (ace_ui_record, #3507, #5931). */
+static DialogUiReport s_dialog_report;
+/* A list of another AceUi's, recorded after the pass in the same present, as the menu over a running
+ * game is (#5853), and whether it drew. NULL: none. */
+static AceUi *s_over_ui;
+static const NkUiDrawList *s_over_list;
+static float s_over_density;
+static int s_over_drew;
 
 /* One present: clear to the "game frame" colour, the pass, read back. Returns the pass's result. */
 static int present(AceUi *ui, const AceUiFrame *f, int w, int h, uint32_t slot) {
@@ -1555,7 +2403,8 @@ static int present(AceUi *ui, const AceUiFrame *f, int w, int h, uint32_t slot) 
     t.image_count = 1;
     t.image_index = 0;
     t.swapchain_gen = 1;
-    int drew = ace_ui_record(ui, &t, f, &s_dialog_drawn, NULL);
+    int drew = ace_ui_record(ui, &t, f, &s_dialog_report, NULL);
+    s_over_drew = s_over_ui ? ace_ui_record_list(s_over_ui, &t, s_over_list, s_over_density) : 0;
     barrier(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -1674,13 +2523,34 @@ static NkUiTtf *fonts_open(const char *root) {
         }
     }
     for (int font = 0; font < NK_UI_FONT_COUNT; font++) {
-        if (font == NK_UI_FONT_CJK) continue;
+        if (font == NK_UI_FONT_CJK || font == NK_UI_FONT_KOREAN) continue;
         if (font != NK_UI_FONT_BODY) (void)nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_BODY);
         (void)nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_CJK);
+        (void)nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_KOREAN);
     }
     return ttf;
 }
 #endif
+
+static int box_inside(const int inner[4], const int outer[4]) {
+    return inner[0] >= outer[0] && inner[1] >= outer[1] && inner[2] <= outer[2] &&
+           inner[3] <= outer[3];
+}
+
+/* With the block glyphs, whose runs are wider than any font's here, and the launcher's fonts. */
+static void cell_notes_beside_touch_pad(const char *fonts_root) {
+    notes_beside_touch_pad(&k_shaped);
+#if defined(NK_UI_WITH_SDL_TTF)
+    NkUiTtf *ttf = fonts_root ? fonts_open(fonts_root) : NULL;
+    if (ttf) {
+        NkUiTextBackend ttf_text = nk_ui_ttf_backend(ttf);
+        notes_beside_touch_pad(&ttf_text);
+        nk_ui_ttf_destroy(ttf);
+    }
+#else
+    (void)fonts_root;
+#endif
+}
 
 #if !defined(ACE_UI_SELFTEST_S1)
 /* ---- the launch notice with every part on ---------------------------------------------------- */
@@ -1737,7 +2607,7 @@ static NkUiTextSize text_measure_chars(void *user, int font, int px, const char 
     return size;
 }
 
-static const NkUiTextBackend k_chars = {NULL, text_measure_chars, text_shape, text_raster};
+static const NkUiTextBackend k_chars = {NULL, text_measure_chars, text_shape, text_raster, NULL};
 
 static AceUiFrame frame_notice(int w, int h, float scale, const char *words) {
     AceUiFrame f = frame_full(w, h, scale);
@@ -1841,8 +2711,12 @@ static void notice_every_part(const NkUiTextBackend *text, const char *fonts) {
         const double scale = (double)sizes[s].scale;
         /* Every word of every part, beside the readout: nothing cut, counted or left out. */
         AceUiFrame f = frame_notice(w, h, sizes[s].scale, s_every);
+        NkUiViewport vp;
+        ace_ui_viewport(&f, &vp);
+        const int allowed = nk_ui_scale_for_viewport(&vp).logical_h < ACE_UI_NOTICE_LOW_H ? ACE_UI_NOTICE_LINES_LOW
+                                                                                        : ACE_UI_NOTICE_LINES;
         int lines = notice_lines(ui, text, &f, fonts, joined, sizeof(joined));
-        CHECK(lines <= ACE_UI_NOTICE_LINES && strcmp(joined, s_every) == 0,
+        CHECK(lines <= allowed && strcmp(joined, s_every) == 0,
               "%s %dx%d@%.2f: every part on reads, on %d line(s), \"%s\"; the parts are \"%s\"", fonts, w, h,
               scale, lines, joined, s_every);
         if (lines > most) most = lines;
@@ -1868,8 +2742,7 @@ static void notice_every_part(const NkUiTextBackend *text, const char *fonts) {
         f.host_notice_hint = k_host_hint;
         lines = notice_lines(ui, text, &f, fonts, joined, sizeof(joined));
         const int cut = strcmp(joined, many) != 0;
-        CHECK(lines <= ACE_UI_NOTICE_LINES &&
-              (!cut || (lines == ACE_UI_NOTICE_LINES && ends_counted(joined, many))),
+        CHECK(lines <= allowed && (!cut || (lines == allowed && ends_counted(joined, many))),
               "%s %dx%d@%.2f: 90 parts read, on %d line(s), \"%s\"", fonts, w, h, scale, lines, joined);
         counted += cut;
     }
@@ -1910,6 +2783,85 @@ static void cell_notice_every_part(const char *fonts_root) {
             notice_every_part(&ttf_text, "the launcher's fonts");
             nk_ui_ttf_destroy(ttf);
         }
+    }
+#else
+    (void)fonts_root;
+#endif
+}
+/* Online play's refusal (ace.h), a message that takes three lines, in the launcher's fonts
+ * at small and large windows: the player reads every word of it, over a game's dialog too. Over the
+ * keyboard and the save list the toast has two lines, and the keyboard and the dialog stay whole
+ * under it, inside the safe area.
+ * MUTANT: ACE_UI_HOST_TOAST_LINES 2 -- the message ends in an ellipsis.
+ * MUTANT: three lines over the keyboard -- a small window's keyboard leaves the safe area. */
+#if defined(NK_UI_WITH_SDL_TTF)
+static void toast_online_refusal(const NkUiTextBackend *text, const char *refusal) {
+    static const struct { int w, h; float scale; } sizes[] = {
+        {480, 272, 1.0f}, {640, 480, 1.0f}, {640, 480, 1.5f}, {960, 544, 1.0f}, {960, 544, 1.5f},
+        {1280, 720, 1.0f}, {1280, 720, 1.5f}, {1920, 1080, 1.0f}, {1920, 1080, 1.5f},
+        {3840, 2160, 1.0f}, {3840, 2160, 1.5f},
+    };
+    NkUiConfig config;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_OVERLAY;
+    config.text = text;
+    NkUi *ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "nk_ui_create (the online refusal)");
+    if (!ui) return;
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        const int w = sizes[s].w, h = sizes[s].h;
+        const double scale = (double)sizes[s].scale;
+        for (int under = 0; under < 4; under++) {
+            static const char *const k_under[] = {"alone", "over the keyboard", "over a dialog",
+                                               "over the save list"};
+            AceUiFrame f = frame_modal(w, h, sizes[s].scale);
+            f.host_toast_head = ACE_ONLINE_REFUSED_HEAD;
+            f.host_toast = refusal;
+            f.host_toast_alpha = 1.0f;
+            keyboard_open();
+            dialog_open_text("Save the game?", 0x10u);
+            if (under == 1) f.keyboard = &s_keyboard;
+            if (under == 2) f.dialog = &s_dialog;
+            save_list_open_rows(SAVELIST_MODE_LOAD, 12, 0);
+            if (under == 3) f.save_list = &s_save_list;
+            float density = 1.0f;
+            const NkUiDrawList *list = build(ui, &f, &density);
+            const int safe = (int)(16.0f * density) - 1;
+            int chip[4] = {0, 0, 0, 0}, words[4] = {0, 0, 0, 0}, other[4] = {0, 0, 0, 0};
+            char head[64] = "", joined[sizeof ACE_ONLINE_REFUSED_TEXT + 8u] = "";   /* the longer of the two */
+            CHECK(list && element_bounds(list, ACE_UI_ID_HOST_TOAST, chip) && chip[0] >= safe &&
+                      chip[1] >= safe && chip[2] <= w - safe && chip[3] <= h - safe,
+                  "%dx%d@%.2f: the online refusal %s leaves the safe area: %d,%d-%d,%d", w, h, scale,
+                  k_under[under], chip[0], chip[1], chip[2], chip[3]);
+            if (!list) continue;
+            (void)chip_words(list, ACE_UI_ID_HOST_TOAST_HEAD, 1, "online refusal's head", text, words, head,
+                             sizeof head, w, h);
+            const int lines = chip_words(list, ACE_UI_ID_HOST_TOAST_TEXT, ACE_UI_HOST_TOAST_LINES,
+                                         "online refusal", text, words, joined, sizeof joined, w, h);
+            const int whole = strcmp(joined, refusal) == 0;
+            CHECK(strcmp(head, ACE_ONLINE_REFUSED_HEAD) == 0 && box_inside(words, chip) &&
+                      (under == 1 || under == 3 ? lines == ACE_UI_HOST_TOAST_LINES_SHORT : whole),
+                  "%dx%d@%.2f: the online refusal %s reads \"%s\" over \"%s\" on %d line(s)", w, h, scale,
+                  k_under[under], head, joined, lines);
+            if (under != 1 && under != 2) continue;
+            CHECK(element_bounds(list, under == 1 ? ACE_UI_ID_KEYBOARD : ACE_UI_ID_DIALOG, other) &&
+                      other[1] >= chip[3] && other[3] <= h - safe,
+                  "%dx%d@%.2f: the online refusal (to y %d) %s, which is at %d to %d", w, h, scale, chip[3],
+                  k_under[under], other[1], other[3]);
+        }
+    }
+    nk_ui_destroy(ui);
+}
+#endif
+
+static void cell_toast_online_refusal(const char *fonts_root) {
+#if defined(NK_UI_WITH_SDL_TTF)
+    NkUiTtf *ttf = fonts_root ? fonts_open(fonts_root) : NULL;
+    if (ttf) {
+        NkUiTextBackend text = nk_ui_ttf_backend(ttf);
+        toast_online_refusal(&text, ACE_ONLINE_REFUSED_TEXT);
+        toast_online_refusal(&text, NK_PORT_ONLINE_REFUSED_TEXT);   /* a port's own code (#3400) */
+        nk_ui_ttf_destroy(ttf);
     }
 #else
     (void)fonts_root;
@@ -1970,29 +2922,28 @@ static int near_colour(uint32_t c, const uint8_t want[3], int within) {
     return 1;
 }
 
-static int box_inside(const int inner[4], const int outer[4]) {
-    return inner[0] >= outer[0] && inner[1] >= outer[1] && inner[2] <= outer[2] &&
-           inner[3] <= outer[3];
-}
-
 /* One picture of the achievement toast alone, with the sample badge (variant 1), the drawn
  * trophy (variant 0), a completed set's toast with the drawn trophy (variant 2), or a loaded
- * set's (variant 3): drawn inside the window and its safe area at the toast's fixed width, the accent edge
+ * set's (variant 3), or the runtime's message that a Local play room refused this console (variant 4,
+ * no detail line): drawn inside the window and its safe area at the toast's fixed width, the accent edge
  * at its left, the icon slot inside it, every word of the eyebrow, the title (on at most two
  * lines) and the points whole and unclipped, the badge's own pixels in the slot, and nothing else
  * of the frame changed. Written to
- * <dir>/ace_ui_selftest_toast[_drawn|_completed|_loaded]_<w>x<h>_<scale %>.ppm. */
+ * <dir>/ace_ui_selftest_toast[_drawn|_completed|_loaded|_same_id]_<w>x<h>_<scale %>.ppm. */
 static void toast_picture_one(AceUi *ui, const NkUiTextBackend *text, int w, int h, float scale,
                               uint32_t frame_colour, const char *dir, int variant) {
     const int badge = variant == 1;
     const char *const want_head = variant == 2   ? k_toast_completed_head
                                   : variant == 3 ? k_toast_loaded_head
+                                  : variant == 4 ? NK_LOCAL_PLAY_SAME_ID_HEAD
                                                  : k_toast_head;
     const char *const want_words = variant == 2   ? k_toast_completed_words
                                    : variant == 3 ? k_toast_loaded_words
+                                   : variant == 4 ? NK_LOCAL_PLAY_SAME_ID_TEXT
                                                   : k_toast_words;
     const char *const want_detail = variant == 2   ? k_toast_completed_detail
                                     : variant == 3 ? k_toast_loaded_detail
+                                    : variant == 4 ? ""
                                                    : k_toast_detail;
     AceUiFrame tf;
     memset(&tf, 0, sizeof(tf));
@@ -2005,11 +2956,12 @@ static void toast_picture_one(AceUi *ui, const NkUiTextBackend *text, int w, int
     tf.host_toast = want_words;
     tf.host_toast_detail = want_detail;
     tf.host_toast_badge = badge ? toast_badge() : NULL;
-    tf.host_toast_unlock = 1;
+    tf.host_toast_unlock = variant != 4;
     tf.host_toast_alpha = 1.0f;
     const char *kind = badge ? "badge"
                        : variant == 2 ? "completed set"
                        : variant == 3 ? "loaded set"
+                       : variant == 4 ? "room refused"
                                       : "drawn trophy";
     NkUiConfig config;
     memset(&config, 0, sizeof(config));
@@ -2040,7 +2992,7 @@ static void toast_picture_one(AceUi *ui, const NkUiTextBackend *text, int w, int
               scale * 100.0f);
         /* Every word of the eyebrow, the title and the points shows, unclipped and not shortened. */
         int head_box[4], text_box[4], detail_box[4];
-        char head[64], words[sizeof k_toast_words + 8u], detail[80];
+        char head[64], words[128], detail[80];
         CHECK(chip_words(list, ACE_UI_ID_HOST_TOAST_HEAD, 1, "toast eyebrow", text, head_box,
                          head, sizeof head, w, h) == 1 &&
                   strcmp(head, want_head) == 0 && box_inside(head_box, chip),
@@ -2048,17 +3000,19 @@ static void toast_picture_one(AceUi *ui, const NkUiTextBackend *text, int w, int
               scale * 100.0f, head, want_head);
         const int lines = chip_words(list, ACE_UI_ID_HOST_TOAST_TEXT, ACE_UI_HOST_TOAST_LINES,
                                      "toast title", text, text_box, words, sizeof words, w, h);
-        CHECK(lines >= 1 && lines <= 2 && strcmp(words, want_words) == 0 &&
+        CHECK(lines >= 1 && lines <= ACE_UI_HOST_TOAST_LINES && strcmp(words, want_words) == 0 &&
                   box_inside(text_box, chip) && text_box[1] >= head_box[3],
               "the toast at %dx%d, %.0f%% reads \"%s\" on %d line(s), not the whole title under "
               "the eyebrow", w, h, scale * 100.0f, words, lines);
-        CHECK(chip_words(list, ACE_UI_ID_HOST_TOAST_DETAIL, 1, "toast points", text, detail_box,
-                         detail, sizeof detail, w, h) == 1 &&
-                  strcmp(detail, want_detail) == 0 &&
-                  box_inside(detail_box, chip) && detail_box[1] >= text_box[3],
-              "the toast at %dx%d, %.0f%% reads \"%s\" under the title, not \"%s\"", w, h,
-              scale * 100.0f, detail, want_detail);
-        CHECK(slot[2] <= head_box[0] && slot[2] <= text_box[0] && slot[2] <= detail_box[0],
+        if (want_detail[0])
+            CHECK(chip_words(list, ACE_UI_ID_HOST_TOAST_DETAIL, 1, "toast points", text, detail_box,
+                             detail, sizeof detail, w, h) == 1 &&
+                      strcmp(detail, want_detail) == 0 &&
+                      box_inside(detail_box, chip) && detail_box[1] >= text_box[3],
+                  "the toast at %dx%d, %.0f%% reads \"%s\" under the title, not \"%s\"", w, h,
+                  scale * 100.0f, detail, want_detail);
+        CHECK(slot[2] <= head_box[0] && slot[2] <= text_box[0] &&
+                  (!want_detail[0] || slot[2] <= detail_box[0]),
               "the toast at %dx%d, %.0f%%: the words overlap the icon slot", w, h, scale * 100.0f);
         CHECK(chip[0] >= 16 && chip[1] >= 16 && chip[2] <= w - 16 && chip[3] <= h - 16,
               "the toast at %dx%d, %.0f%% leaves the safe area: %d,%d-%d,%d", w, h,
@@ -2082,7 +3036,8 @@ static void toast_picture_one(AceUi *ui, const NkUiTextBackend *text, int w, int
         char path[600];
         snprintf(path, sizeof(path), "%s%sace_ui_selftest_toast%s_%dx%d_%d.ppm", dir ? dir : "",
                  dir ? "/" : "",
-                 badge ? "" : variant == 2 ? "_completed" : variant == 3 ? "_loaded" : "_drawn", w, h,
+                 badge ? "" : variant == 2 ? "_completed" : variant == 3 ? "_loaded"
+                             : variant == 4 ? "_same_id" : "_drawn", w, h,
                  (int)(scale * 100.0f + 0.5f));
         write_ppm(path, w, h);
         printf("ace-ui-selftest: the toast (%s) written to %s\n", kind, path);
@@ -2096,6 +3051,7 @@ static void toast_picture(AceUi *ui, const NkUiTextBackend *text, int w, int h, 
     toast_picture_one(ui, text, w, h, scale, frame_colour, dir, 0);
     toast_picture_one(ui, text, w, h, scale, frame_colour, dir, 2);
     toast_picture_one(ui, text, w, h, scale, frame_colour, dir, 3);
+    toast_picture_one(ui, text, w, h, scale, frame_colour, dir, 4);
 }
 
 /* The toast in a 960x540 window, on a device of that size. */
@@ -2146,7 +3102,8 @@ static int touch_pad_frame_at(int w, int h, float x, float y, uint32_t frame_col
  * covers the frame two pixels inside each edge (the disc's rim, the rectangle's sides) and
  * leaves it alone two pixels outside, a strip outside the area is the frame's, and nothing is
  * drawn outside the list's commands. Then, at the phone's size, with Cross, Up and Start held
- * and the stick pushed up and right. Each picture is written to
+ * and the stick pushed up and right, drawn under a thumb that landed beside its middle (#5858).
+ * Each picture is written to
  * <dir>/ace_ui_selftest_touch_<case>.ppm for review. */
 static void touch_pad_picture(AceUi *ui, const NkUiTextBackend *text, const TouchPadCase *c,
                               uint32_t pressed, uint8_t lx, uint8_t ly, const char *suffix,
@@ -2156,6 +3113,14 @@ static void touch_pad_picture(AceUi *ui, const NkUiTextBackend *text, const Touc
     NkTouchZone z[NK_TOUCH_ZONE_COUNT];
     AceUiFrame f = frame_touch_pad(c, &view, pressed, lx, ly);
     nk_touch_zones(&view.area, z);
+    if (lx != 128 || ly != 128) {
+        NkTouchZone *q = &z[NK_TOUCH_ZONE_STICK];
+        q->cx += 0.9f * q->r;
+        q->cy += 0.2f * q->r;
+        view.stick_down = true;
+        view.stick_x = q->cx;
+        view.stick_y = q->cy;
+    }
     CHECK(present(ui, &f, w, h, 0) == 1, "%s%s: the touch pad did not draw", c->name, suffix);
     for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++) {
         const NkTouchZone *q = &z[i];
@@ -2242,6 +3207,16 @@ static void cell_gpu_touch_pad(const char *dir, const NkUiTextBackend *text) {
                 touch_pad_picture(ui, text, c,
                                   NK_PSP_BTN_CROSS_BIT | NK_PSP_BTN_UP_BIT | NK_PSP_BTN_START_BIT,
                                   220, 40, "_held", frame_colour, dir);
+            if (k == 1) {
+                NkTouchPadView view;
+                AceUiFrame f = frame_notes(c, &view, NOTE_ALL_TOAST);
+                char path[600];
+                CHECK(present(ui, &f, c->w, c->h, 0) == 1, "the notes beside the pad did not draw");
+                check_outside(text, &f, c->w, c->h, frame_colour, "notes beside the pad");
+                snprintf(path, sizeof(path), "%s%sace_ui_selftest_touch_notes.ppm", dir ? dir : "", dir ? "/" : "");
+                write_ppm(path, c->w, c->h);
+                printf("ace-ui-selftest: the notes beside the touch pad written to %s\n", path);
+            }
             ace_ui_destroy(ui);
         }
         gpu_close();
@@ -2326,6 +3301,44 @@ static int cell_gpu(const char *dir, const char *fonts_root) {
         snprintf(path, sizeof(path), "%s%sace_ui_selftest.ppm", dir ? dir : "", dir ? "/" : "");
         write_ppm(path, w, h);
         printf("ace-ui-selftest: gpu frame written to %s\n", path);
+        /* The menu over a running game (#5853): a list laid out elsewhere, drawn by an AceUi of its
+         * own over the first one's frame. Here it is the render notice's chip over the readout's
+         * present: both show, the same list again for the next present too, and no list draws nothing. */
+        {
+            AceUiFrame under, over;
+            memset(&under, 0, sizeof(under));
+            under.pixel_w = w;
+            under.pixel_h = h;
+            under.display_scale = 1.0f;
+            over = under;
+            under.readout = "100%  30 FPS";
+            over.host_notice_head = k_host_head;
+            over.host_notice = k_host_words;
+            NkUiConfig config;
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_OVERLAY;
+            config.text = text;
+            NkUi *pages = nk_ui_create(&config);
+            s_over_ui = ace_ui_create(&init, error, sizeof(error));
+            CHECK(pages && s_over_ui, "the menu's own UI: %s", error);
+            if (pages && s_over_ui) {
+                s_over_list = NULL;
+                CHECK(present(ui, &under, w, h, 0) == 1 && !s_over_drew, "no list drew something");
+                CHECK(pixel(w, 24, h - 24) == frame_colour, "no list changed the image");
+                s_over_list = build(pages, &over, &s_over_density);
+                for (int again = 0; again < 2; again++) {
+                    CHECK(present(ui, &under, w, h, 0) == 1 && s_over_drew == 1,
+                          "the list did not draw over the in-game UI (present %d)", again);
+                    CHECK(pixel(w, 22, 22) != frame_colour && pixel(w, 24, h - 24) != frame_colour,
+                          "the present lacks the in-game UI or the list over it (present %d)", again);
+                    CHECK(pixel(w, w / 2, h / 2) == frame_colour, "the list changed the frame outside it");
+                }
+            }
+            ace_ui_destroy(s_over_ui);
+            s_over_ui = NULL;
+            s_over_list = NULL;
+            nk_ui_destroy(pages);
+        }
         /* An authentic run's render notice alone (#2151): its chip covers the bottom left; the
          * rest of the frame, the top corners and the safe area stay the game's. Hidden again,
          * the pass draws nothing and the frame is the game's everywhere. */
@@ -2385,6 +3398,38 @@ static int cell_gpu(const char *dir, const char *fonts_root) {
                 snprintf(path, sizeof(path), "%s%sace_ui_selftest_logic.ppm", dir ? dir : "", dir ? "/" : "");
                 write_ppm(path, w, h);
                 printf("ace-ui-selftest: the warning under the readout written to %s\n", path);
+            }
+            nk_ui_destroy(probe);
+        }
+        /* A movie caption: its chip is drawn, and every pixel outside it stays the frame's. */
+        {
+            AceUiFrame cf;
+            memset(&cf, 0, sizeof(cf));
+            cf.pixel_w = w;
+            cf.pixel_h = h;
+            cf.display_scale = 1.0f;
+            cf.now_s = 1.0;
+            cf.caption = k_caption;
+            NkUiConfig config;
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_OVERLAY;
+            config.text = text;
+            NkUi *probe = nk_ui_create(&config);
+            float density = 1.0f;
+            const NkUiDrawList *list = probe ? build(probe, &cf, &density) : NULL;
+            int chip[4] = {0, 0, 0, 0};
+            const int laid = list && element_bounds(list, ACE_UI_ID_CAPTION, chip);
+            CHECK(laid && present(ui, &cf, w, h, 0) == 1, "the caption frame did not draw");
+            if (laid) {
+                int outside = 0;
+                for (int y = 0; y < h; y++)
+                    for (int x = 0; x < w; x++)
+                        outside += (x < chip[0] - 1 || x > chip[2] || y < chip[1] - 1 || y > chip[3]) &&
+                                   pixel(w, x, y) != frame_colour;
+                CHECK(outside == 0 && pixel(w, chip[0] + 6, (chip[1] + chip[3]) / 2) != frame_colour,
+                      "the caption changed %d pixels outside its chip", outside);
+                cf.caption = NULL;
+                CHECK(present(ui, &cf, w, h, 0) == 0, "a frame without a caption drew the UI pass");
             }
             nk_ui_destroy(probe);
         }
@@ -2448,7 +3493,7 @@ static int cell_gpu(const char *dir, const char *fonts_root) {
                 CHECK(present(ui, &modal, w, h, 0) == 1, "the %s dialog did not draw", names[k]);
                 /* With every glyph rasterised, the panel, and for the delete question the save,
                  * every line and both labels, count as shown (#3507): the question is unlocked. */
-                CHECK(s_dialog_drawn == 1, "the %s dialog drew but did not count as shown", names[k]);
+                CHECK(s_dialog_report.result == DIALOG_UI_DRAWN, "the %s dialog drew but did not count as shown", names[k]);
                 CHECK(pixel(w, 8, 8) != frame_colour && pixel(w, w - 8, h - 8) != frame_colour,
                       "the %s dialog: the frame around it is not dimmed", names[k]);
                 CHECK(pixel(w, w / 2 - 250, h / 2) != pixel(w, 8, 8),
@@ -2461,20 +3506,94 @@ static int cell_gpu(const char *dir, const char *fonts_root) {
             msgdialog_overlay_reset(&s_dialog);
             savelist_overlay_reset(&s_save_list);
         }
-        /* The delete question with one character the text engine cannot draw (#3507): the
-         * question (D), the save it is about (S), Yes (Y) or No (N) missing a glyph leaves the
-         * question unread, so the present draws but does not count as showing it; a glyph missing
-         * from the controls hint (C) does not. Each case has its own UI, so no glyph a case
-         * cached answers for the next. */
+        /* Long and empty questions (#5931), each followed by an ordinary question and a save list
+         * the same UI still shows. Only the window without room for the buttons shows none, and
+         * says that it is the question's. A target that cannot be drawn into is the display's. */
         {
-            static const struct { char refused; int shown; } cases[] = {
-                { 'D', 0 }, { 'S', 0 }, { 'Y', 0 }, { 'N', 0 }, { 'C', 1 },
+            static const struct { const char *name; const char *text; int w, h; float scale; DialogUiResult result; } cases[] = {
+                { "12_lines", s_lines_12, 1280, 720, 1.0f, DIALOG_UI_DRAWN },
+                { "60_lines", s_lines_60, 1280, 720, 1.0f, DIALOG_UI_DRAWN },
+                { "60_lines_150", s_lines_60, 1280, 720, 1.5f, DIALOG_UI_DRAWN },
+                { "60_lines_small", s_lines_60, 480, 272, 1.0f, DIALOG_UI_DRAWN },
+                { "kana_150", s_kana, 960, 544, 1.5f, DIALOG_UI_DRAWN },
+                { "no_text", "", 1280, 720, 1.0f, DIALOG_UI_DRAWN },
+                { "smallest", s_lines_12, 160, 90, 1.0f, DIALOG_UI_DRAWN },
+                { "no_room", "Delete it?", 48, 24, 1.0f, DIALOG_UI_NO_ROOM },
+                { "narrow", "Delete it?", 30, 200, 1.0f, DIALOG_UI_NO_ROOM },
+                { "blank_lines", "\nA\n\nB\n\nC?", 100, 60, 1.0f, DIALOG_UI_DRAWN },
+            };
+            dialog_long_texts();
+            for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+                AceUiFrame modal = frame_modal(cases[c].w, cases[c].h, cases[c].scale);
+                modal.dialog = &s_dialog;
+                modal.cheats_marker = k_cheats;
+                modal.readout = "100%  30 FPS";
+                dialog_open_utf8(cases[c].text, 0x10u);
+                CHECK(present(ui, &modal, cases[c].w, cases[c].h, 0) == 1, "%s did not draw", cases[c].name);
+                CHECK(s_dialog_report.result == cases[c].result, "%s reports %d", cases[c].name,
+                      (int)s_dialog_report.result);
+                CHECK(strncmp(cases[c].name, "60", 2u) != 0 ||
+                          (s_dialog_report.lines.total == 60 && s_dialog_report.lines.shown < 60),
+                      "%s shows %d of %d lines", cases[c].name, s_dialog_report.lines.shown,
+                      s_dialog_report.lines.total);
+                snprintf(path, sizeof(path), "%s%sace_ui_selftest_dialog_%s.ppm", dir ? dir : "",
+                         dir ? "/" : "", cases[c].name);
+                write_ppm(path, cases[c].w, cases[c].h);
+                AceUiFrame after = frame_modal(w, h, 1.0f);
+                dialog_open_utf8("Delete it?", 0x10u);
+                after.dialog = &s_dialog;
+                CHECK(present(ui, &after, w, h, 0) == 1 && s_dialog_report.result == DIALOG_UI_DRAWN,
+                      "the question after %s is not shown", cases[c].name);
+                save_list_open_rows(SAVELIST_MODE_LOAD, 12, 4);
+                after.dialog = NULL;
+                after.save_list = &s_save_list;
+                CHECK(present(ui, &after, w, h, 0) == 1 && s_dialog_report.result == DIALOG_UI_DRAWN,
+                      "the save list after %s is not shown", cases[c].name);
+            }
+            /* A list and a notice in a window with no room for their panel: theirs alone. */
+            for (int k = 0; k < 2; k++) {
+                AceUiFrame small = frame_modal(48, 24, 1.0f);
+                save_list_open_rows(SAVELIST_MODE_LOAD, 6, 5);
+                dialog_open_utf8(s_lines_60, 0u);
+                if (k) small.dialog = &s_dialog;
+                else small.save_list = &s_save_list;
+                (void)present(ui, &small, 48, 24, 0);
+                CHECK(s_dialog_report.result == DIALOG_UI_NO_ROOM, "%s in a 48x24 window reports %d",
+                      k ? "a notice" : "a save list", (int)s_dialog_report.result);
+            }
+            AceUiFrame modal = frame_modal(w, h, 1.0f);
+            dialog_open_utf8("", 0x10u);
+            modal.dialog = &s_dialog;
+            AceUiTarget none;
+            memset(&none, 0, sizeof(none));
+            none.cmd = g.cb;
+            s_dialog_report.result = DIALOG_UI_DRAWN;
+            CHECK(ace_ui_record(ui, &none, &modal, &s_dialog_report, NULL) == 0 &&
+                      s_dialog_report.result == DIALOG_UI_FAILED, "a target with no image is not a failed draw");
+            msgdialog_overlay_reset(&s_dialog);
+            savelist_overlay_reset(&s_save_list);
+        }
+        /* The delete question with one character the text engine cannot draw (#3507). In the
+         * question (D) or the save it is about (S) a box stands for it and the question is shown.
+         * Without the box as well (d, s) the question is unread, so the present draws but does
+         * not count as showing it. A glyph missing from the controls hint (C) does not matter.
+         * Each case has its own UI, so no glyph a case cached answers for the next. */
+        {
+            /* A label that cannot be drawn is the display's failure, for every question has it;
+             * a character of the question or the save's title is this question's alone (#5931).
+             * MUTANT: result FAILED for a missing glyph of the question -- d and s fail.
+             * MUTANT: with_boxes copies its text unchanged -- D and S are not shown. */
+            static const struct { char refused; int no_box; DialogUiResult result; } cases[] = {
+                { 'D', 0, DIALOG_UI_DRAWN }, { 'S', 0, DIALOG_UI_DRAWN },
+                { 'D', 1, DIALOG_UI_NO_GLYPH }, { 'S', 1, DIALOG_UI_NO_GLYPH },
+                { 'Y', 0, DIALOG_UI_FAILED }, { 'N', 0, DIALOG_UI_FAILED }, { 'C', 0, DIALOG_UI_DRAWN },
             };
             AceUiInit refusing = init;
             refusing.text = &k_blocks_refusing;
             for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
                 char error_refusing[256];
                 s_refused = cases[c].refused;
+                s_refused_box = cases[c].no_box;
                 AceUi *probe = ace_ui_create(&refusing, error_refusing, sizeof(error_refusing));
                 CHECK(probe != NULL, "ace_ui_create without '%c': %s", cases[c].refused, error_refusing);
                 if (!probe) continue;
@@ -2484,13 +3603,65 @@ static int cell_gpu(const char *dir, const char *fonts_root) {
                 modal.save_list = &s_save_list;
                 CHECK(present(probe, &modal, w, h, 0) == 1, "the delete question without '%c' drew nothing",
                       cases[c].refused);
-                CHECK(s_dialog_drawn == cases[c].shown, "the delete question without '%c' %s",
-                      cases[c].refused, cases[c].shown ? "did not count as shown" : "counted as shown");
+                CHECK(s_dialog_report.result == cases[c].result, "the delete question without '%c'%s reports %d",
+                      cases[c].refused, cases[c].no_box ? " or the box" : "", (int)s_dialog_report.result);
+                if (c == 0) {
+                    snprintf(path, sizeof(path), "%s%sace_ui_selftest_dialog_box.ppm", dir ? dir : "",
+                             dir ? "/" : "");
+                    write_ppm(path, w, h);
+                    /* A long question whose "More below" cannot be drawn is not shown whole. */
+                    s_refused = 'M';
+                    AceUi *more = ace_ui_create(&refusing, error_refusing, sizeof(error_refusing));
+                    modal.save_list = NULL;
+                    modal.dialog = &s_dialog;
+                    dialog_open_utf8(s_lines_60, 0x10u);
+                    CHECK(more && present(more, &modal, w, h, 0) == 1 &&
+                              s_dialog_report.result == DIALOG_UI_NO_GLYPH,
+                          "a long question without its \"More below\" reports %d", (int)s_dialog_report.result);
+                    ace_ui_destroy(more);
+                    msgdialog_overlay_reset(&s_dialog);
+                }
                 ace_ui_destroy(probe);
                 savelist_overlay_reset(&s_save_list);
             }
             s_refused = 0;
+            s_refused_box = 0;
         }
+#if defined(NK_UI_WITH_SDL_TTF)
+        /* In the launcher's fonts: a Korean question is drawn in Hangul, from the Korean face
+         * after the Japanese one, and a character no bundled font has (Devanagari) as a box. Both
+         * are shown and can be answered. */
+        if (ttf) {
+            static const char hangul[] = "\xEC\xA0\x80\xEC\x9E\xA5\xED\x95\x98\xEC\x8B\x9C\xEA\xB2\xA0"
+                                         "\xEC\x8A\xB5\xEB\x8B\x88\xEA\xB9\x8C?";   /* "Save?" */
+            static const char devanagari[] = "\xE0\xA4\x95\xE0\xA4\xAF\xE0\xA4\xBE?";
+            NkUiGlyph glyphs[16];
+            const int count = ttf_text.shape(ttf_text.user, NK_UI_FONT_BODY, 16, hangul, sizeof(hangul) - 2u,
+                                             glyphs, 16);
+            int korean = count == 8;
+            for (int i = 0; i < count && i < 16; i++)
+                korean = korean && (glyphs[i].glyph >> 24) == 2u && (glyphs[i].glyph & 0x00FFFFFFu) != 0u;
+            CHECK(korean, "the Hangul of a question is not drawn from the Korean face (%d glyphs)", count);
+            CHECK(ttf_text.covers(ttf_text.user, NK_UI_FONT_BODY, 0xC800u) &&
+                  ttf_text.covers(ttf_text.user, NK_UI_FONT_BODY, 0x25A1u) &&
+                  !ttf_text.covers(ttf_text.user, NK_UI_FONT_BODY, 0x0915u),
+                  "the fonts' own account of Hangul, the box and a Devanagari letter is wrong");
+            static const struct { const char *name, *text; } scripts[] = {
+                { "hangul", hangul }, { "no_font", devanagari },
+            };
+            for (size_t k = 0; k < sizeof(scripts) / sizeof(scripts[0]); k++) {
+                AceUiFrame modal = frame_modal(w, h, 1.0f);
+                modal.dialog = &s_dialog;
+                dialog_open_utf8(scripts[k].text, 0x10u);
+                CHECK(present(ui, &modal, w, h, 0) == 1 && s_dialog_report.result == DIALOG_UI_DRAWN,
+                      "the %s question is not shown (%d)", scripts[k].name, (int)s_dialog_report.result);
+                snprintf(path, sizeof(path), "%s%sace_ui_selftest_dialog_%s.ppm", dir ? dir : "",
+                         dir ? "/" : "", scripts[k].name);
+                write_ppm(path, w, h);
+            }
+            msgdialog_overlay_reset(&s_dialog);
+        }
+#endif
 #if !defined(ACE_UI_SELFTEST_S1)
         /* The launch notice with every part on: its chip grows down from the top right, and the
          * frame beside it, under it and in the safe area stays the game's. */
@@ -2527,10 +3698,17 @@ int main(int argc, char **argv) {
     cell_layout();
     cell_logic_notice();
     cell_cheats_marker();
+    cell_caption();
     cell_dialogs();
+    cell_dialog_long();
+    cell_dialog_boxes();
+    cell_dialog_chips();
     cell_touch_pad();
+    cell_notes_beside_touch_pad(fonts);
+    cell_notes_kept();
 #if !defined(ACE_UI_SELFTEST_S1)
     cell_notice_every_part(fonts);
+    cell_toast_online_refusal(fonts);
 #endif
     int gpu = cell_gpu(dir, fonts);
     if (s_fail) {

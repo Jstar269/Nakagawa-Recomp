@@ -38,7 +38,8 @@
  *          checked (ISO9660 volume descriptor, PARAM.SFO DISC_ID equal to the
  *          package's), then renamed into place.  A PSOne Classic prints
  *          PSONE_CLASSIC_UNSUPPORTED and an updater FIRMWARE_OUT_OF_SCOPE
- *          before any key lookup; console-bound DRM prints CONTEXT_REQUIRED.
+ *          before any key lookup. Only the key the package carries is used:
+ *          the conversion never asks for a console-bound value.
  */
 
 /* The font importer links the platform backend. Game commands retain their
@@ -366,7 +367,7 @@ static int load_keys(NkKeystore *ks, const char *key_path)
         return 0;
     }
     if (nk_keystore_load_file(ks, key_path, key_err, sizeof(key_err)) != NK_PSP_OK) {
-        printf("KEYFILE_INVALID %s\n", key_err);
+        printf("KEY_FILE_INVALID %s\n", key_err);
         return 6;
     }
     return 0;

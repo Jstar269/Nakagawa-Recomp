@@ -17,12 +17,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from xml.etree import ElementTree
 from unittest.mock import patch
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import make_app_icon  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
+import stage_runtime_dlls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 WIDGETS_C = ROOT / "src" / "ui" / "nk_ui_widgets.c"
@@ -311,10 +313,20 @@ class BuildWiringTests(unittest.TestCase):
         # The response file carries the player sources. The icon stays on the link command.
         links = [line for line in recipe if line.startswith("\t$(CC) ") and line.endswith(" -o $@")]
         self.assertEqual(len(links), 1, links)
-        self.assertIn("@$(PLAYER_LINK_RSP) $(PLAYER_ICON_OBJ) -lSDL3", links[0])
+        self.assertIn("@$(PLAYER_LINK_RSP) $(PLAYER_ICON_OBJ) $(NK_SDL_LINK)", links[0])
         link_objects = makefile.split("\nLINK_OBJECTS = ", 1)[1].split("\n", 1)[0].split()
         self.assertIn("$(TITLE_ICON_OBJ)", link_objects)
         self.assertIn("%/nakagawa_icon.o: %/nakagawa_icon.rc assets/brand/nakagawa.rc assets/brand/nakagawa.ico", makefile)
+        # When Windows can't load SDL3, the player and a game name different repairs (#6168).
+        self.assertIn("$(patsubst -lSDL3,$(NK_SDL_GAME_LINK),$(LIBS))",
+                      makefile.split("\ncompile: shader-verify ", 1)[1].split("\n\n", 1)[0])
+        self.assertIn("\nNK_SDL_GAME_LINK := -DNK_SDL_STARTUP_GAME $(NK_SDL_LINK)\n", makefile)
+        self.assertNotIn("NK_SDL_STARTUP_GAME", makefile.split("\nNK_SDL_LINK := -Isrc/ui", 1)[1].split("\n", 1)[0])
+        startup = (ROOT / "src" / "core" / "nk_sdl_startup_win32.c").read_text(encoding="utf-8")
+        self.assertIn("#ifdef NK_SDL_STARTUP_GAME\n#define STARTUP_REPAIR NK_SDL_REPAIR_GAME\n"
+                      "#else\n#define STARTUP_REPAIR NK_SDL_REPAIR\n#endif\n", startup)
+        self.assertEqual(re.findall(r"startup_error\((NK_\w+) STARTUP_REPAIR, (\w+)\)", startup),
+                         [("NK_SDL_LOAD_ERROR", "NK_LAUNCH_EXIT_SDL"), ("NK_TTF_LOAD_ERROR", "NK_LAUNCH_EXIT_TTF")])
 
         cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         self.assertIn("target_sources(nakagawa_player PRIVATE assets/brand/nakagawa.rc)", cmake)
@@ -334,6 +346,122 @@ TITLE_MANIFEST = ROOT / "assets" / "titles" / "hst-ucus98701.json"
 
 
 # Tracks #2001: the VERSIONINFO that names the executables for Task Manager and Explorer.
+class SdlDelayLibraryTests(unittest.TestCase):
+    def test_a_library_without_sdl_is_refused(self) -> None:
+        with patch.object(stage_runtime_dlls.subprocess, "check_output", return_value=b"TTF_Init\nmy_SDL_Init\n"):
+            with self.assertRaisesRegex(stage_runtime_dlls.StageError, "No SDL_Init in lib"):
+                stage_runtime_dlls.build_sdl_delay_library(Path("never"), Path("lib"))
+
+
+@unittest.skipUnless(sys.platform == "win32", "SKIP: only a Windows program has this start check")
+class WindowsSdlStartupTests(unittest.TestCase):
+    """#6168: a small program and a stand-in SDL3.dll, linked with the library the Makefile makes."""
+
+    folder: Path
+    LIBRARY = """
+__declspec(dllexport) int SDL_Init(void) { return 101; }
+__declspec(dllexport) int SDL_Alpha(void) { return 102; }
+#ifndef INCOMPLETE
+__declspec(dllexport) int SDL_Zulu(void) { return 103; }
+#endif
+"""
+    PROGRAM = r"""
+#include <windows.h>
+#include <stdio.h>
+static int WINAPI test_box(HWND window, LPCSTR text, LPCSTR caption, UINT type) {
+    (void)window; (void)caption; (void)type;
+    printf("BOX %s\n", text);
+    return IDOK;
+}
+#define MessageBoxA test_box
+/* Where Windows would show its own box for a damaged file, load nothing: no test opens a window. */
+static HMODULE WINAPI test_load(LPCWSTR path, HANDLE file, DWORD flags) {
+    if (GetThreadErrorMode() & SEM_FAILCRITICALERRORS) return LoadLibraryExW(path, file, flags);
+    puts("WINDOWS BOX");
+    return NULL;
+}
+#define LoadLibraryExW test_load
+#include "core/nk_sdl_startup_win32.c"
+const char *const *nk_ui_ttf_symbols(void) {
+    static const char *const names[] = {"TTF_Init", NULL};
+    return getenv("TEST_TTF") ? names : NULL;
+}
+int SDL_Init(void), SDL_Alpha(void), SDL_Zulu(void);
+int main(void) {
+    if (GetThreadErrorMode()) return 1;
+    printf("%d %d %d\n", SDL_Zulu(), SDL_Init(), SDL_Alpha());
+    return 0;
+}
+"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        gcc = shutil.which("gcc")
+        if not gcc:
+            raise unittest.SkipTest("TOOLCHAIN_MISSING: gcc is needed")
+        if not all(shutil.which(tool) for tool in ("nm", "dlltool", "objcopy")):
+            raise unittest.SkipTest("NOT_RUN: nm, dlltool and objcopy are needed")
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        cls.folder = folder = Path(temp.name)
+        (folder / "sdl.c").write_text(cls.LIBRARY, encoding="ascii")
+        (folder / "program.c").write_text(cls.PROGRAM, encoding="ascii")
+
+        def build(*arguments: str) -> None:
+            subprocess.run([gcc, *arguments], cwd=folder, check=True)
+
+        build("-shared", "sdl.c", "-o", "whole.dll", "-Wl,--out-implib,whole.a")
+        build("-shared", "-DINCOMPLETE", "sdl.c", "-o", "incomplete.dll")
+        whole = (folder / "whole.dll").read_bytes()
+        for name, data in (("empty.dll", b""), ("cut.dll", whole[:2048]), ("noise.dll", b"\xa5" * 4096)):
+            (folder / name).write_bytes(data)
+        stage_runtime_dlls.build_sdl_delay_library(folder / "delay.a", folder / "whole.a")
+        includes = [f"-I{ROOT / name}" for name in ("src", "src/core", "src/ui", "third_party/clay")]
+        for name, define in (("game.exe", ["-DNK_SDL_STARTUP_GAME"]), ("player.exe", [])):
+            build(*define, *includes, "program.c", "delay.a", "-ldelayimp", "-o", name)
+
+    def start(self, name: str, library: str, variables: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        """Start a copy in a folder of its own, with `library` as its SDL3.dll. PATH can hold a real one."""
+        with tempfile.TemporaryDirectory() as temp:
+            program = shutil.copy2(self.folder / name, temp)
+            if library:
+                shutil.copy2(self.folder / library, Path(temp) / "SDL3.dll")
+            clean = {key: value for key, value in os.environ.items() if not key.startswith(("SR_", "TEST_"))}
+            # Without the flag the program takes over whether this process asked Windows for no boxes.
+            return subprocess.run([program], env={**clean, **variables}, capture_output=True, text=True,
+                                  timeout=60, creationflags=getattr(subprocess, "CREATE_DEFAULT_ERROR_MODE", 0))
+
+    def test_each_function_reaches_its_own_name(self) -> None:
+        for name in ("game.exe", "player.exe"):
+            with self.subTest(name=name):
+                done = self.start(name, "whole.dll", {})
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "103 101 102\n", ""))
+
+    def test_a_damaged_file_gets_no_box_of_windows_own(self) -> None:
+        """Failing before: Windows' "Bad Image" box came first, also for a game that the launcher started."""
+        line = "Windows couldn't load SDL3.dll for this game. Rebuild the game.\n"
+        for library in ("empty.dll", "cut.dll", "noise.dll"):
+            with self.subTest(library=library):
+                done = self.start("game.exe", library, {"SR_BOOT_EVENT_FILE": "run.txt"})
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (10, "", line))
+
+    def test_a_game_that_the_launcher_started_opens_no_box(self) -> None:
+        """Failing before: the box waited for a click. After 15 seconds the launcher stopped the game,
+        and its card said "The game didn't start"."""
+        game, player = " for this game. Rebuild the game.", ". Unpack or install Nakagawa again."
+        launched, hidden = {"SR_BOOT_EVENT_FILE": "run.txt"}, {"SR_WINDOW_HIDDEN": "1"}
+        for name, variables, repair, box in (
+                ("game.exe", launched, game, False), ("game.exe", hidden, game, False), ("game.exe", {}, game, True),
+                ("player.exe", launched, player, True), ("player.exe", hidden, player, False)):
+            for library, text, code, missing in (("", {}, 10, "SDL3.dll"), ("incomplete.dll", {}, 10, "SDL3.dll"),
+                                                 ("whole.dll", {"TEST_TTF": "1"}, 11, "SDL3_ttf.dll")):
+                with self.subTest(name=name, variables=variables, library=library):
+                    line = f"Windows couldn't load {missing}{repair}\n"
+                    done = self.start(name, library, {**variables, **text})
+                    self.assertEqual((done.returncode, done.stderr), (code, line))
+                    self.assertEqual(done.stdout, f"BOX {line}" if box else "")
+
+
 class VersionInfoScriptTests(unittest.TestCase):
     def test_version_is_the_one_the_about_page_shows(self) -> None:
         version = make_app_icon.read_version()
@@ -400,6 +528,23 @@ class VersionInfoScriptTests(unittest.TestCase):
         self.assertIn("FILEFLAGS 0x2L", text, "a -dev build is marked pre-release")
         self.assertIn("FILEFLAGS 0x0L", make_app_icon.render_version_rc("x", "x.exe", "1.0.0"))
 
+    def test_both_manifests_allow_long_paths_only_titles_select_utf8(self) -> None:
+        app = "{urn:schemas-microsoft-com:asm.v3}"
+        long_paths = "{http://schemas.microsoft.com/SMI/2016/WindowsSettings}longPathAware"
+        code_page = "{http://schemas.microsoft.com/SMI/2019/WindowsSettings}activeCodePage"
+        for title in (False, True):
+            with self.subTest(title=title):
+                text = make_app_icon.render_version_rc("x", "x.exe", "1.0.0", utf8_paths=title)
+                self.assertEqual(text.count("\n1 24\nBEGIN\n"), 1)
+                body = text.split("\n1 24\nBEGIN\n")[1].split("\nEND\n")[0]
+                manifest = "".join(json.loads(line) for line in body.splitlines())
+                root = ElementTree.fromstring(manifest)
+                settings = root.findall(f"{app}application/{app}windowsSettings/*")
+                expected = [(long_paths, "true")]
+                if title:
+                    expected.append((code_page, "UTF-8"))
+                self.assertCountEqual([(node.tag, node.text) for node in settings], expected)
+
     def test_script_is_reproducible_and_holds_no_host_detail(self) -> None:
         first = make_app_icon.render_version_rc("Nakagawa Recomp", "nakagawa_player.exe", "0.0.2-dev")
         self.assertEqual(first, make_app_icon.render_version_rc("Nakagawa Recomp", "nakagawa_player.exe", "0.0.2-dev"))
@@ -437,6 +582,7 @@ class VersionInfoCommandLineTests(unittest.TestCase):
         self.assertIn(f'VALUE "FileDescription", "{display_name} (Nakagawa Recomp)"', text)
         self.assertIn('VALUE "OriginalFilename", "hst-ucus98701-v1.exe"', text)
         self.assertIn('VALUE "ProductName", "Nakagawa Recomp"', text)
+        self.assertIn("activeCodePage", text)
 
     def test_title_without_a_manifest_uses_the_given_name(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -469,6 +615,7 @@ class VersionInfoCommandLineTests(unittest.TestCase):
             out = Path(tmp) / "t.rc"
             args = ("--player", "--original-filename", "nakagawa_player.exe")
             self.assertEqual(self.run_tool(out, *args).returncode, 0)
+            self.assertNotIn("activeCodePage", out.read_text("utf-8"))
             # Move the first write well away from the filesystem's current timestamp tick.
             # A redundant second write must then change the observed mtime on coarse filesystems too.
             sentinel_mtime_ns = 946_684_800_000_000_000  # 2000-01-01 UTC
@@ -508,7 +655,8 @@ class VersionInfoWindowsExecutableTests(unittest.TestCase):
             raise unittest.SkipTest("TOOLCHAIN_MISSING: gcc is needed beside windres")
         cls.windres, cls.gcc, cls.powershell = windres, gcc, powershell
 
-    def build_exe(self, tmp: Path, name: str, *tool_args: str) -> Path:
+    def build_exe(self, tmp: Path, name: str, *tool_args: str,
+                  source: str = "int main(void) { return 0; }\n", extra_args: tuple[str, ...] = ()) -> Path:
         rc, obj, src, exe = (tmp / "nakagawa_icon.rc", tmp / "nakagawa_icon.o",
                              tmp / "main.c", tmp / name)
         subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "make_app_icon.py"),
@@ -516,8 +664,8 @@ class VersionInfoWindowsExecutableTests(unittest.TestCase):
         subprocess.run([self.windres, "--input-format=rc", "--output-format=coff",
                         f"--include-dir={ROOT / 'assets' / 'brand'}", "-i", str(rc), "-o", str(obj)],
                        check=True)
-        src.write_text("int main(void) { return 0; }\n", encoding="ascii")
-        subprocess.run([self.gcc, str(src), str(obj), "-o", str(exe)], check=True)
+        src.write_text(source, encoding="ascii")
+        subprocess.run([self.gcc, str(src), str(obj), *extra_args, "-o", str(exe)], check=True)
         return exe
 
     def version_info(self, exe: Path) -> dict[str, str]:
@@ -556,6 +704,81 @@ class VersionInfoWindowsExecutableTests(unittest.TestCase):
                 exe = self.build_exe(Path(tmp), "title.exe", "--title-name", title)
                 self.assertEqual(self.version_info(exe)["FileDescription"],
                                  f"{title} (Nakagawa Recomp)")
+
+    def test_a_title_opens_files_in_any_folder(self) -> None:
+        """#5618: the name in argv and in the environment, through fopen, as the runtime does."""
+        source = (
+            "#include <stdio.h>\n#include <stdlib.h>\n"
+            "static int opens(const char *p) { FILE *f = p ? fopen(p, \"rb\") : 0;\n"
+            "    if (f) fclose(f);\n    return f != 0; }\n"
+            "int main(int argc, char **argv) {\n"
+            "    return argc == 2 && opens(argv[1]) && opens(getenv(\"NK_TEST_FILE\")) ? 0 : 1; }\n")
+        # The class runs on Windows only; the check is for type checkers on other systems.
+        if sys.platform != "win32" or sys.getwindowsversion().build < 18362:
+            self.skipTest("SKIP: Windows reads activeCodePage from version 1903 on")
+        with tempfile.TemporaryDirectory() as tmp:
+            title = self.build_exe(Path(tmp), "title.exe", "--title-name", "x", source=source)
+            for folder in ("Lukas", "José", "Łukasz", "Иван", "山田"):
+                with self.subTest(folder=folder):
+                    file = Path(tmp) / folder / "image.bin"
+                    file.parent.mkdir()
+                    file.write_bytes(b"x")
+                    done = subprocess.run([str(title), str(file)], check=False,
+                                          env={**os.environ, "NK_TEST_FILE": str(file)})
+                    self.assertEqual(done.returncode, 0)
+
+    def test_long_paths_follow_windows_policy(self) -> None:
+        """Link the player's file operations with each manifest. test_player_state links no resource."""
+        from nk_doctor_checks import query_windows_long_paths_enabled
+
+        source = r"""
+#include "nk_platform.h"
+#include "nk_types.h"
+
+#define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "failed: %s\n", #expr); return 1; } } while (0)
+
+static bool find_save(const char *name, void *ctx) {
+    if (strcmp(name, "slot.sav") == 0) *(bool *)ctx = true;
+    return true;
+}
+
+int main(int argc, char **argv) {
+    char dir[NK_MAX_PATH], temp[NK_MAX_PATH], save[NK_MAX_PATH];
+    bool found = false;
+    CHECK(argc == 2);
+    bool allowed = strcmp(argv[1], "allow") == 0;
+    CHECK(nk_platform_env_utf8("NK_TEST_DIR", dir, sizeof(dir)) == 1);
+    CHECK(strlen(dir) + sizeof("\\slot.sav") <= sizeof(save));
+    snprintf(temp, sizeof(temp), "%s\\slot.tmp", dir);
+    snprintf(save, sizeof(save), "%s\\slot.sav", dir);
+    CHECK(nk_platform_external_path_too_long(save, false) == !allowed);
+    CHECK(!nk_platform_path_exceeds_limit(dir, true));
+    CHECK(!nk_platform_path_exceeds_limit(save, false));
+    CHECK(nk_platform_mkdir_p(dir));
+    FILE *file = nk_fopen_utf8(temp, "wb");
+    CHECK(file && fputc('x', file) == 'x' && fclose(file) == 0);
+    CHECK(nk_rename_utf8(temp, save) == 0 && nk_platform_path_missing(temp));
+    CHECK(nk_platform_list_files(dir, find_save, &found) && found);
+    file = nk_fopen_utf8(save, "rb");
+    CHECK(file && fgetc(file) == 'x' && fgetc(file) == EOF && fclose(file) == 0);
+    CHECK(nk_remove_utf8(save) == 0 && nk_platform_path_missing(save));
+    CHECK(nk_platform_remove_empty_dir(dir));
+    return 0;
+}
+"""
+        core = ROOT / "src" / "core"
+        extra = ("-std=c99", f"-I{core}", str(core / "nk_platform_win32.c"),
+                 str(core / "nk_shared_helpers.c"), "-lshell32", "-lole32", "-luuid", "-ladvapi32")
+        policy = query_windows_long_paths_enabled()
+        for args in (("--player",), ("--title-name", "x")):
+            with self.subTest(args=args, policy=policy), tempfile.TemporaryDirectory() as tmp:
+                exe = self.build_exe(Path(tmp), "paths.exe", *args, source=source, extra_args=extra)
+                parent = Path(tmp) / ("d" * max(1, 149 - len(tmp)))
+                deep = parent / ("s" * (299 - len(str(parent))))
+                self.assertEqual(len(str(deep)), 300)
+                for folder, allowed in ((Path(tmp) / "short", True), (deep, policy)):
+                    subprocess.run([str(exe), "allow" if allowed else "refuse"], check=True,
+                                   env={**os.environ, "NK_TEST_DIR": str(folder)})
 
     def test_the_icon_survives_next_to_the_version(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

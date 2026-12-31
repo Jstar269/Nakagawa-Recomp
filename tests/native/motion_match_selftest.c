@@ -9,14 +9,16 @@
  * previous frame, invalid arguments, the LCS and large-leaf paths, and a randomized pass over the
  * invariants and determinism.
  *
- * Built from motion_match.c and this file alone, with nothing else of the runtime.
+ * Also checks the host matrix pass (#1272) on the matcher's pairs and cuts.
  */
+#include "ge_interp.h"
 #include "motion_match.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <float.h>
 
 static int s_fail;
 
@@ -859,6 +861,429 @@ static void cell_random_invariants(void) {
     }
 }
 
+/* Host policy only. Matrix order and active slots come from ge_scene.h's
+ * version 1 record and ge_shared.h's GeState. No PSP timing claim. */
+static GeInterpDraw snapshot(float degrees, float x) {
+    MotionCamera c;
+    cam_identity(&c);
+    GeState g = {0};
+    memcpy(g.view, c.view, sizeof g.view);
+    memcpy(g.proj, c.proj, sizeof g.proj);
+    cam_yaw(&c, degrees);
+    memcpy(g.world, c.view, sizeof g.world);
+    g.world[9] = x;
+    memcpy(g.bone, g.world, sizeof g.world);
+    memcpy(g.bone + 12, g.view, sizeof g.view);
+    memcpy(g.tgen, g.world, sizeof g.world);
+    g.tex_enable = g.tex_map_mode = 1;
+    GeSceneRecord rec = { .version = GE_SCENE_RECORD_VERSION, .size = sizeof rec, .ge = &g, .weights = 2 };
+    GeInterpDraw d = {0};
+    CHECK(ge_interp_capture(&d, &rec, 1), "capture");
+    return d;
+}
+
+static void cell_turns(void) {
+    MotionPrim p = prim(0, 1, 0, 0);
+    CHECK(match(&p, 1, &p, 1) == 0, "turn pair");
+    const float angles[] = {10, 90, 170};
+    GeInterpDraw a = snapshot(0, 0);
+    a.m.world[10] = 0.0f;
+    GeInterpResult o = {0};
+    for (unsigned i = 0; i < 3; i++) {
+        GeInterpDraw b = snapshot(angles[i], 12), mid = snapshot(angles[i] / 2, 6);
+        b.m.world[10] = -0.0f;
+        b.m.bone[21] = 4;
+        b.m.proj[0] = 1.6f;
+        b.m.bone[95] = -0.0f;
+        for (int end = 0; end <= 1; end++)
+            CHECK(ge_interp(&a, 1, &b, 1, g_pa, &g_r, end, &o) && o.mix &&
+                  !memcmp(&o.m, end ? &b.m : &a.m, sizeof o.m), "exact endpoint %d", end);
+        CHECK(ge_interp(&a, 1, &b, 1, g_pa, &g_r, 0.5f, &o) && o.mix, "fast ball");
+        for (int k = 0; k < 12; k++)
+            CHECK(fabs(o.m.world[k] - mid.m.world[k]) < 1e-5 && fabs(o.m.tgen[k] - mid.m.tgen[k]) < 1e-5,
+                  "%.0f degree turn, entry %d", angles[i], k);
+        float tip[3], child[3] = {o.m.bone[21], 0, 0};
+        ge_eye(o.m.bone, child, tip);
+        CHECK(child[0] == 2 && fabs(tip[0] - (6 + 2 * mid.m.world[0])) < 1e-5 &&
+              fabs(tip[2] - 2 * mid.m.world[2]) < 1e-5 && fabs(o.m.proj[0] - 1.55) < 1e-5,
+              "bone chain and projection");
+    }
+    GeInterpDraw b = snapshot(-170, 0);
+    a = snapshot(170, 0);
+    CHECK(ge_interp(&a, 1, &b, 1, g_pa, &g_r, 0.5f, &o) && o.mix && o.m.world[0] < -0.99999f,
+          "turn continues across 180");
+    a = b = snapshot(0, 0);
+    b.m.world[0] = b.m.world[8] = -1;
+    CHECK(ge_interp(&a, 1, &b, 1, g_pa, &g_r, 0.5f, &o) && o.mix &&
+          o.m.world[2] == -1 && o.m.world[0] == 0, "zero dot keeps the positive yaw");
+}
+
+/* Slow reference. Rotate each starting column about a known axis by Rodrigues'
+ * formula, then apply its own scale. The core only sees the two end matrices. */
+static void reference(float *out, const float *start, const double *u, double angle, double t) {
+    for (int j = 0; j < 3; j++) {
+        const float *v = start + 3 * j;
+        double dot = 0;
+        for (int k = 0; k < 3; k++) dot += u[k] * v[k];
+        for (int k = 0; k < 3; k++) {
+            int r = (k + 1) % 3, s = (k + 2) % 3;
+            double c = cos(t * angle), cross = u[r] * v[s] - u[s] * v[r];
+            out[3 * j + k] = (float)((v[k] * c + cross * sin(t * angle) + u[k] * dot * (1 - c)) * (1 + j * t));
+        }
+    }
+}
+
+static void cell_random_turns(void) {
+    MotionPrim p = prim(0, 1, 0, 0);
+    CHECK(match(&p, 1, &p, 1) == 0, "random pair");
+    for (int i = 0; i < 512; i++) {
+        GeInterpDraw a = snapshot(rnd(360), 1), b = a;
+        double u[3] = {rnd(2001) - 1000.0, rnd(2001) - 1000.0, 1.0 + rnd(1000)};
+        double len = sqrt(u[0]*u[0] + u[1]*u[1] + u[2]*u[2]);
+        for (int k = 0; k < 3; k++) u[k] /= len;
+        double angle = (rnd(6281) - 3140.0) / 1000;
+        float t = (1 + rnd(999)) / 1000.0f, expected[9];
+        reference(b.m.world, a.m.world, u, angle, 1);
+        reference(expected, a.m.world, u, angle, t);
+        GeInterpResult o = {0};
+        CHECK(ge_interp(&a, 1, &b, 1, g_pa, &g_r, t, &o) && o.mix, "random turn %d", i);
+        for (int k = 0; k < 9; k++)
+            CHECK(fabs(o.m.world[k] - expected[k]) < 1e-5, "random turn %d entry %d", i, k);
+    }
+}
+
+static void cell_scene(void) {
+    MotionPrim p[4], q[4];
+    GeInterpDraw a[4], b[4];
+    GeInterpResult o[4] = {0};
+    for (int i = 0; i < 4; i++) {
+        p[i] = q[i] = prim(0, 1 + i, i * 10, 0);
+        a[i] = b[i] = snapshot(0, i * 4);
+        b[i].m.view[9] = 100;
+    }
+    /* Two copies cross and swap draw order. Keep the matcher's identities. */
+    q[0] = moved(p[1], -10, 0);
+    q[1] = moved(p[0], 10, 0);
+    b[0].m.view[9] = -100;
+    CHECK(match(p, 4, q, 4) == 0 && g_pa[0] == 1 && g_pa[1] == 0, "crossing pairs");
+    CHECK(ge_interp(a, 4, b, 4, g_pa, &g_r, 0.25f, o) && !o[0].mix && o[1].mix &&
+          o[1].m.world[9] == 1 && o[1].m.view[9] == 25 && o[2].m.world[9] == 8 &&
+          !memcmp(o[1].m.view, o[2].m.view, sizeof o[1].m.view), "one pan despite first outlier");
+    b[1].m.view[9] = -100;
+    CHECK(ge_interp(a, 4, b, 4, g_pa, &g_r, 0.5f, o) && !o[0].mix && !o[2].mix, "no camera majority");
+    b[0].m.view[9] = b[1].m.view[9] = 100;
+    CHECK(ge_interp(a, 4, b, 4, g_pa, &g_r, 0.25f, o) && o[0].mix && o[0].m.world[9] == 3 &&
+          o[1].mix && o[1].m.world[9] == 1, "crossing keeps both copies");
+    MotionCamera ca, cb;
+    cam_identity(&ca);
+    cb = ca;
+    cam_yaw(&cb, 20);
+    for (int i = 0; i < 2; i++) memcpy(b[i].m.view, cb.view, sizeof cb.view);
+    CHECK(match_cam(&ca, &cb, NULL) == 0 && ge_interp(a, 2, b, 2, g_pa, &g_r, 0.5f, o) &&
+          o[0].mix && fabs(o[0].m.view[0] - cos(10 * 3.14159265 / 180)) < 1e-5, "camera arc");
+    cam_yaw(&cb, 45);
+    for (int i = 0; i < 2; i++) memcpy(b[i].m.view, cb.view, sizeof cb.view);
+    CHECK(match_cam(&ca, &cb, NULL) == 0 && (g_r.flags & MOTION_MATCH_CUT_ROTATE) &&
+          ge_interp(a, 2, b, 2, g_pa, &g_r, 0.5f, o) && !o[0].mix && !o[1].mix, "cut holds all");
+    p[2].through = q[2].through = 1;
+    GeState g = {0};
+    GeSceneRecord rec = { .version = GE_SCENE_RECORD_VERSION, .size = sizeof rec, .ge = &g, .through = 1 };
+    CHECK(ge_interp_capture(&a[2], &rec, 1) && a[2].skip, "through mode");
+    b[2] = a[2];
+    rec.version++;
+    CHECK(!ge_interp_capture(&a[2], &rec, 1), "unknown scene version");
+    q[3].tex_addr++;
+    CHECK(match(p, 4, q, 4) == 0 && !g_r.flags && g_pa[3] < 0 &&
+          ge_interp(a, 4, b, 4, g_pa, &g_r, 0.5f, o) && o[0].mix && !o[2].mix && !o[3].mix,
+          "hold UI and texture swap");
+    /* With the same vertex address too, the matcher keeps draw order. */
+    p[1].vaddr = p[0].vaddr;
+    q[0] = moved(p[0], 10, 0);
+    q[1] = moved(p[1], -10, 0);
+    b[0] = a[1];
+    b[1] = a[0];
+    CHECK(match(p, 2, q, 2) == 0 && g_r.fills == 2 && ge_interp(a, 2, b, 2, g_pa, &g_r, 0.25f, o) &&
+          o[0].mix && o[0].m.world[9] == 1 && o[1].mix && o[1].m.world[9] == 3, "shared mesh crossing");
+    CHECK(match(p, 1, p, 1) == 0, "guard pair");
+    for (int i = 0; i < 7; i++) {
+        b[0] = a[0];
+        if (i == 0) b[0].m.world[0] = -1;
+        if (i == 1) b[0].m.bone[16] = 0;
+        if (i == 2) b[0].m.tgen[4] = NAN;
+        if (i == 3) b[0].m.view[8] = -1;
+        if (i == 4) b[0].m.proj[0] = 0;
+        if (i == 5) b[0].m.world[9] = 1000;
+        if (i == 6) b[0].m.world[1] = 1;
+        CHECK(ge_interp(a, 1, b, 1, g_pa, &g_r, 0.5f, o) && !o->mix &&
+              !memcmp(&o->m, &b->m, sizeof o->m), "hold whole draw %d", i);
+    }
+    CHECK(!ge_interp(a, 1, b, 1, g_pa, &g_r, NAN, o), "bad fraction");
+    b[0] = snapshot(0, 24);
+    CHECK(ge_interp(a, 1, b, 1, g_pa, &g_r, 0.5f, o) && !o->mix, "one jump cannot raise its own limit");
+    a[0].diameter = b[0].diameter = 2;
+    CHECK(ge_interp(a, 1, b, 1, g_pa, &g_r, 0.5f, o) && o->mix, "same travel for a larger object");
+    b[0].weights = a[0].weights = b[0].texgen = a[0].texgen = 0;
+    memset(b->m.bone, 0, sizeof b->m.bone);
+    memset(b->m.tgen, 0, sizeof b->m.tgen);
+    CHECK(ge_interp(a, 1, b, 1, g_pa, &g_r, 0.5f, o) && o->mix && !o->m.bone[0] && !o->m.tgen[0],
+          "unused slots keep B's bytes");
+    g_pa[1] = 1;
+    o->m.world[0] = 42;
+    CHECK(!ge_interp(a, 1, b, 2, g_pa, &g_r, 0.5f, o) && o->m.world[0] == 42, "no partial frame");
+}
+
+uint64_t ge_interp_steps;
+static int fail_alloc;
+
+void *ge_interp_alloc(size_t bytes) {
+    return fail_alloc ? NULL : malloc(bytes);
+}
+
+static void cell_capture(void) {
+    GeState g = {0};
+    GeSceneRecord r = { .version = GE_SCENE_RECORD_VERSION, .size = sizeof r, .ge = &g };
+    GeInterpDraw d = {0};
+    CHECK(!ge_interp_capture(NULL, &r, 1) && !ge_interp_capture(&d, NULL, 1), "missing capture input");
+    r.size--;
+    CHECK(!ge_interp_capture(&d, &r, 1), "short record");
+    r.size++;
+    r.ge = NULL;
+    CHECK(!ge_interp_capture(&d, &r, 1), "no state");
+    r.ge = &g;
+    r.weights = GE_SCENE_MAX_WEIGHTS + 1;
+    CHECK(!ge_interp_capture(&d, &r, 1), "too many weights");
+    r.weights--;
+    CHECK(!ge_interp_capture(&d, &r, -1) && !ge_interp_capture(&d, &r, NAN) &&
+          !ge_interp_capture(&d, &r, INFINITY), "bad diameter");
+    g.clear = 1;
+    g.tex_map_mode = 1;
+    CHECK(ge_interp_capture(&d, &r, 0) && d.skip && !d.texgen && !d.diameter, "clear, texture off");
+    g.clear = 0;
+    g.tex_enable = 1;
+    g.tex_map_mode = 2;
+    CHECK(ge_interp_capture(&d, &r, 1) && !d.texgen, "environment map");
+    g.tex_map_mode = 0x201;
+    g.world[11] = 1;
+    g.view[11] = 2;
+    g.proj[15] = 3;
+    g.bone[95] = 4;
+    g.tgen[11] = 5;
+    CHECK(ge_interp_capture(&d, &r, 3) && !d.skip && d.texgen && d.diameter == 3 &&
+          d.weights == GE_SCENE_MAX_WEIGHTS, "texture source bits and size");
+    CHECK(d.m.world[11] == 1 && d.m.view[11] == 2 && d.m.proj[15] == 3 &&
+          d.m.bone[95] == 4 && d.m.tgen[11] == 5, "capture every matrix through its last entry");
+}
+
+static void cell_bad_calls(void) {
+    GeInterpDraw d = snapshot(0, 0);
+    GeInterpResult o = {.mix = 17};
+    MotionMatchResult m = {0};
+    int32_t pair = 0;
+    uint32_t big = MOTION_MATCH_MAX_PRIMS + 1;
+    CHECK(!ge_interp(NULL, 1, &d, 1, &pair, &m, 0, &o) &&
+          !ge_interp(&d, 1, NULL, 1, &pair, &m, 0, &o) &&
+          !ge_interp(&d, 1, &d, 1, NULL, &m, 0, &o) &&
+          !ge_interp(&d, 1, &d, 1, &pair, NULL, 0, &o) &&
+          !ge_interp(&d, 1, &d, 1, &pair, &m, 0, NULL), "missing argument");
+    CHECK(!ge_interp(&d, big, &d, 1, &pair, &m, 0, &o) &&
+          !ge_interp(&d, 1, &d, big, &pair, &m, 0, &o), "oversized frame");
+    CHECK(!ge_interp(&d, 1, &d, 1, &pair, &m, -1, &o) &&
+          !ge_interp(&d, 1, &d, 1, &pair, &m, 2, &o), "fraction outside frame");
+    pair = -2;
+    CHECK(!ge_interp(&d, 1, &d, 1, &pair, &m, 0, &o), "bad negative pair");
+    pair = 0;
+    m.flags = MOTION_MATCH_FAILED;
+    CHECK(!ge_interp(&d, 1, &d, 1, &pair, &m, 0, &o) && o.mix == 17, "matcher failed");
+    m.flags = 0;
+    fail_alloc = 1;
+    CHECK(!ge_interp(&d, 1, &d, 1, &pair, &m, 0.5f, &o) && o.mix == 17, "allocation failed");
+    fail_alloc = 0;
+    m.flags = MOTION_MATCH_NO_PREVIOUS;
+    CHECK(ge_interp(&d, 1, &d, 1, &pair, &m, 0.5f, &o) && !o.mix, "no previous frame");
+}
+
+/* Supply known pairs to isolate the matrix rules from the matcher's own gates. */
+static void expect_mix(const char *name, GeInterpDraw *a, GeInterpDraw *b, uint32_t n, unsigned mask) {
+    const int32_t pairs[] = {0, 1, 2, 3};
+    MotionMatchResult m = {0};
+    GeInterpResult out[4] = {0};
+    CHECK(ge_interp(a, n, b, n, pairs, &m, 0.5f, out), "%s failed", name);
+    for (uint32_t i = 0; i < n; i++)
+        CHECK(out[i].mix == (int)((mask >> i) & 1) &&
+              (out[i].mix || !memcmp(&out[i].m, &b[i].m, sizeof b[i].m)), "%s draw %u", name, i);
+}
+
+static void cell_bounds(void) {
+    GeInterpDraw a[4], b[4];
+    for (int i = 0; i < 4; i++) a[i] = b[i] = snapshot(0, 0);
+    a->diameter = 2;
+    b->m.world[11] = 16;
+    expect_mix("16 diameters", a, b, 1, 1);
+    b->m.world[11] = 16.5f;
+    expect_mix("smaller diameter", a, b, 1, 0);
+    b->m.world[11] = a->diameter = 0;
+    expect_mix("unknown size", a, b, 1, 0);
+    a->diameter = 1;
+    b[0].m.world[9] = 32;
+    b[1].m.world[9] = 8;
+    b[2].m.world[9] = INFINITY;
+    expect_mix("two finite steps", a, b, 3, 2);
+    b[2].m.world[9] = 5;
+    expect_mix("four median steps", a, b, 3, 7);
+    b[0].m.world[9] = 33;
+    expect_mix("past four steps", a, b, 3, 6);
+    b[0].m.world[9] = 24;
+    b[3].m.world[9] = 4;
+    expect_mix("lower median", a, b, 4, 14);
+    b[0].m.world[9] = 64;
+    b[1].m.world[9] = b[2].m.world[9] = 20;
+    expect_mix("64 diameters", a, b, 3, 7);
+    b[0].m.world[9] = 64.5f;
+    expect_mix("past 64 diameters", a, b, 3, 6);
+}
+
+static void cell_votes(void) {
+    GeInterpDraw a[4], b[4];
+    for (int i = 0; i < 4; i++) a[i] = b[i] = snapshot(0, 0);
+    b[0].m.view[9] = 1;
+    b[1].m.proj[0] = 2;
+    expect_mix("last candidate has only half", a, b, 4, 0);
+    a[0].skip = b[1].skip = 1;
+    expect_mix("skipped draws cannot vote", a, b, 4, 12);
+    b[0] = b[2];
+    b[1].m = b[2].m;
+    expect_mix("skip on either side", a, b, 4, 12);
+    a[0].skip = b[1].skip = 0;
+    a[0].m.view[9] = 1;
+    expect_mix("old camera outlier", a, b, 4, 14);
+}
+
+/* More cameras than the core counts. The one most draws share is found while it is among the
+ * first, and the table never grows past its end. Coming after too many others, it is held. */
+static void cell_cameras(void) {
+    enum { OTHERS = 40, SHARED = 50, ALL = OTHERS + SHARED };
+    static GeInterpDraw a[ALL], b[ALL];
+    static GeInterpResult out[ALL];
+    int32_t pairs[ALL];
+    const MotionMatchResult m = {0};
+    for (int shared_first = 0; shared_first < 2; shared_first++) {
+        for (int i = 0; i < ALL; i++) {
+            const int other = shared_first ? i - SHARED : i;
+            pairs[i] = i;
+            a[i] = b[i] = snapshot(0, 0);
+            if (other >= 0 && other < OTHERS) a[i].m.view[9] = b[i].m.view[9] = 100.0f + (float)other;
+        }
+        CHECK(ge_interp(a, ALL, b, ALL, pairs, &m, 0.5f, out), "many cameras failed");
+        for (int i = 0; i < ALL; i++)
+            CHECK(out[i].mix == (shared_first && i < SHARED), "camera of draw %d, shared first %d", i, shared_first);
+    }
+}
+
+static void cell_static_pan(void) {
+    GeInterpDraw a = snapshot(0, 0);
+    a.m.world[1] = 0.25f;
+    a.m.bone[0] = -1;
+    a.m.tgen[4] = 0;
+    GeInterpDraw b = a;
+    b.m.view[9] = 8;
+    GeInterpMatrices expected = a.m;
+    expected.view[9] = 4;
+    int32_t pair = 0;
+    MotionMatchResult m = {0};
+    GeInterpResult out = {0};
+    CHECK(ge_interp(&a, 1, &b, 1, &pair, &m, 0.5f, &out) && out.mix &&
+          !memcmp(&expected, &out.m, sizeof expected), "unchanged matrices follow the pan");
+    b.m.world[9] = 1;
+    expect_mix("changing sheared world holds the whole draw", &a, &b, 1, 0);
+    a = b = snapshot(0, 0);
+    a.m.view[0] = b.m.view[0] = -1;
+    expect_mix("invalid shared view", &a, &b, 1, 0);
+    a = b = snapshot(0, 0);
+    a.m.tgen[9] = b.m.tgen[9] = INFINITY;
+    expect_mix("unchanged infinity", &a, &b, 1, 0);
+    a.m.tgen[9] = b.m.tgen[9] = NAN;
+    expect_mix("unchanged NaN", &a, &b, 1, 0);
+}
+
+static void cell_matrices(void) {
+    GeInterpDraw a = snapshot(0, 0), b = a;
+    b.weights--;
+    expect_mix("weight count changed", &a, &b, 1, 0);
+    a.weights = b.weights = GE_SCENE_MAX_WEIGHTS + 1;
+    expect_mix("bad saved count", &a, &b, 1, 0);
+    a = b = snapshot(0, 0);
+    b.texgen = 0;
+    expect_mix("texture mode changed", &a, &b, 1, 0);
+    b = a;
+    b.m.bone[11] = INFINITY;
+    expect_mix("infinite bone position", &a, &b, 1, 0);
+    b = a;
+    b.m.proj[8] = INFINITY;
+    expect_mix("infinite projection", &a, &b, 1, 0);
+    b = a;
+    b.m.proj[5] = -1;
+    expect_mix("flipped projection", &a, &b, 1, 0);
+    b = a;
+    b.m.proj[7] = 1;
+    expect_mix("oblique projection", &a, &b, 1, 0);
+    b = a;
+    b.m.proj[14] = 0;
+    expect_mix("singular perspective", &a, &b, 1, 0);
+    b.m.proj[14] = -a.m.proj[14];
+    expect_mix("singular midpoint", &a, &b, 1, 0);
+    a.m.proj[11] = 0;
+    a.m.proj[15] = 1;
+    b = a;
+    expect_mix("orthographic", &a, &b, 1, 1);
+    b.m.proj[10] = 0;
+    expect_mix("singular orthographic", &a, &b, 1, 0);
+    a = b = snapshot(0, 0);
+    b.m.world[0] = b.m.world[4] = -1;
+    int32_t pair = 0;
+    MotionMatchResult m = {0};
+    GeInterpResult o = {0};
+    CHECK(ge_interp(&a, 1, &b, 1, &pair, &m, 0.5f, &o) && o.mix && o.m.world[1] == 1, "half turn about z");
+    a = snapshot(-45, 0);
+    b = snapshot(45, 0);
+    for (int k = 0; k < 3; k++) {
+        a.m.world[k] *= FLT_MAX;
+        b.m.world[k] *= FLT_MAX;
+        a.m.world[k] *= 1.25f;
+        b.m.world[k] *= 1.25f;
+    }
+    expect_mix("midpoint exceeds float range", &a, &b, 1, 0);
+}
+
+static uint64_t scene_work(uint32_t n) {
+    enum { N = 10000 };
+    static GeInterpDraw a[N], b[N];
+    static GeInterpResult out[N];
+    static MotionPrim p[N];
+    static int32_t pairs[N];
+    for (uint32_t i = 0; i < n; i++) {
+        p[i] = prim(0, i + 1, 0, 0);
+        a[i] = snapshot(0, 0);
+        b[i] = snapshot(90, i < 2 ? 24 : 8);
+    }
+    a[1].diameter = b[1].diameter = 0.125f;
+    MotionMatchFrame f = frame(p, n);
+    MotionMatchParams params;
+    motion_match_default_params(&params);
+    ge_interp_steps = 0;
+    CHECK(!motion_match(&f, &f, &params, NULL, pairs, NULL, &g_r) &&
+          ge_interp(a, n, b, n, pairs, &g_r, 0.5f, out), "large scene");
+    CHECK(out[0].mix && !out[1].mix && out[n - 1].mix && out[n - 1].m.world[9] == 4,
+          "median motion allows fast travel within the size bound");
+    return ge_interp_steps;
+}
+
+static void cell_many(void) {
+    /* Count camera comparisons, distances and sort comparisons in ge_interp. */
+    uint64_t small = scene_work(5000), large = scene_work(10000);
+    CHECK(small && large > small && large < 3 * small, "work at 5000 and 10000 draws: %llu and %llu",
+          (unsigned long long)small, (unsigned long long)large);
+}
+
 int main(void) {
     cell_identical();
     cell_reorder();
@@ -890,6 +1315,17 @@ int main(void) {
     cell_cut_coverage();
     cell_random_permutation();
     cell_random_invariants();
+    cell_turns();
+    cell_random_turns();
+    cell_scene();
+    cell_capture();
+    cell_bad_calls();
+    cell_bounds();
+    cell_votes();
+    cell_cameras();
+    cell_static_pan();
+    cell_matrices();
+    cell_many();
     if (s_fail) {
         fprintf(stderr, "motion_match_selftest: %d failure(s)\n", s_fail);
         return 1;

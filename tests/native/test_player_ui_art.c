@@ -15,6 +15,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32) || defined(_WIN64)
+#include <process.h>
+#define test_process_id() ((unsigned long)_getpid())
+#else
+#include <unistd.h>
+#define test_process_id() ((unsigned long)getpid())
+#endif
+
+#ifndef SR_SELFTEST_BUILD_ROOT
+#define SR_SELFTEST_BUILD_ROOT "build"
+#endif
 
 #define CHECK(condition, message) do { \
     if (!(condition)) { \
@@ -212,16 +223,15 @@ static int test_cover_art_decodes_and_invalidates(void) {
     PlayerUiArt *art = player_ui_art_create(fake_reader);
     const NkUiImage *icon = NULL;
     const NkUiImage *cover = NULL;
-#ifdef SR_SELFTEST_BUILD_ROOT
-    const char *cover_file = SR_SELFTEST_BUILD_ROOT "/test_cover_art_ui.png";
-#else
-    const char *cover_file = "test_cover_art_ui.png";
-#endif
+    char cover_file[512];
     size_t png_size = 0u;
     uint8_t *png_bytes = embedded_copy("input-prompts/xbox_button_a.png", &png_size);
     FILE *f;
     CHECK(art != NULL && png_bytes != NULL && png_size > 0u,
           "create loader and copy PNG fixture for cover test");
+    /* A name of this run's own: two runs at once in one checkout shared one. */
+    (void)snprintf(cover_file, sizeof(cover_file), "%s/test_cover_art_ui_%lu.png",
+                   SR_SELFTEST_BUILD_ROOT, test_process_id());
     f = fopen(cover_file, "wb");
     CHECK(f != NULL && fwrite(png_bytes, 1u, png_size, f) == png_size, "write cover PNG file");
     fclose(f);

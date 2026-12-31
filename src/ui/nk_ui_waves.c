@@ -90,13 +90,16 @@ bool nk_ui_waves_palette(unsigned tint_index, NkUiWavePalette *out) {
     }
     /* The waves sit on the N1 page; its theme token is the one surface they are
        solved against, never a second copy of the colour. */
-    out->cap = nk_ui_waves_compute_cap(out, nk_ui_theme_n1()->surface);
+    uint32_t surface = nk_ui_theme_n1()->surface;
+    out->cap = nk_ui_waves_compute_cap(out, surface, NK_UI_WAVES_LUMINANCE_MAX,
+                                       NK_UI_WAVES_ALPHA_CAP_MAX);
+    out->welcome_cap = nk_ui_waves_compute_cap(out, surface, NK_UI_WAVES_WELCOME_MAX, 0.6f);
     return true;
 }
 
-float nk_ui_waves_compute_cap(const NkUiWavePalette *palette, uint32_t surface_rgba) {
+float nk_ui_waves_compute_cap(const NkUiWavePalette *palette, uint32_t surface_rgba,
+                              float limit, float high) {
     float low = 0.0f;
-    float high = NK_UI_WAVES_ALPHA_CAP_MAX;
     unsigned iteration;
     unsigned i;
     if (palette == NULL) {
@@ -106,8 +109,7 @@ float nk_ui_waves_compute_cap(const NkUiWavePalette *palette, uint32_t surface_r
         float middle = (low + high) * 0.5f;
         bool within_limit = true;
         for (i = 0; i < NK_UI_WAVES_RIBBON_COUNT; ++i) {
-            if (nk_ui_composite_luminance(surface_rgba, palette->rgba[i], middle) >
-                NK_UI_WAVES_LUMINANCE_MAX) {
+            if (nk_ui_composite_luminance(surface_rgba, palette->rgba[i], middle) > limit) {
                 within_limit = false;
                 break;
             }
@@ -175,7 +177,8 @@ bool nk_ui_waves_contrast_ok(const NkUiWavePalette *palette, uint32_t surface_rg
     if (palette == NULL || !isfinite(luminance_limit) || luminance_limit <= 0.0f) {
         return false;
     }
-    cap = nk_ui_waves_compute_cap(palette, surface_rgba);
+    cap = nk_ui_waves_compute_cap(palette, surface_rgba, NK_UI_WAVES_LUMINANCE_MAX,
+                                  NK_UI_WAVES_ALPHA_CAP_MAX);
     if (cap < 0.0f || cap > NK_UI_WAVES_ALPHA_CAP_MAX + 1e-6f) {
         return false;
     }
@@ -241,7 +244,7 @@ static uint8_t nk_ui_to_byte(float value) {
     } else if (scaled > 255.0f) {
         scaled = 255.0f;
     }
-    return (uint8_t)floorf(scaled + 0.5f);
+    return (uint8_t)(scaled + 0.5f);
 }
 
 bool nk_ui_waves_render_rgba(const NkUiWavePalette *palette, double now_s,
@@ -260,7 +263,9 @@ bool nk_ui_waves_render_rgba(const NkUiWavePalette *palette, double now_s,
 bool nk_ui_waves_render_command(const NkUiWavesCommand *source, uint32_t width,
                                 uint32_t height, uint8_t *pixels, size_t stride) {
     NkUiWavesCommand command;
-    float colors[NK_UI_WAVES_RIBBON_COUNT][4];
+    enum { steps = 2048, rows = 256 };
+    float profile[steps + 1];
+    float peak[NK_UI_WAVES_RIBBON_COUNT];
     uint32_t x;
     uint32_t y;
     if (source == NULL || pixels == NULL || width == 0u || height == 0u ||
@@ -272,11 +277,22 @@ bool nk_ui_waves_render_command(const NkUiWavesCommand *source, uint32_t width,
         return false;
     }
     command = *source;
-    memcpy(colors, command.color_rgba, sizeof(colors));
+    /* All ribbons share one profile. Sample it once per picture so concurrent
+       renders need no shared state. Beyond its edge even the bell is below 1e-13. */
+    for (unsigned k = 0; k <= steps; ++k) {
+        double d = (double)k / steps;
+        double body = 1.0 - nk_ui_smoothstep((float)d);
+        profile[k] = (float)(0.45 * body * body + 0.55 * exp(-30.0 * d * d));
+    }
+    for (unsigned i = 0; i < NK_UI_WAVES_RIBBON_COUNT; ++i) {
+        peak[i] = (float)((0.12 + 0.07 * g_ribbon_depth[i]) * (1.0 + 2.0 * command.level));
+        command.color_rgba[i][3] = 1.0f;
+    }
     for (x = 0; x < width; ++x) {
         double horizontal = (double)x / (double)height;
         double centers[NK_UI_WAVES_RIBBON_COUNT];
-        double half_widths[NK_UI_WAVES_RIBBON_COUNT];
+        double scales[NK_UI_WAVES_RIBBON_COUNT];
+        uint32_t first[NK_UI_WAVES_RIBBON_COUNT], end[NK_UI_WAVES_RIBBON_COUNT];
         unsigned i;
         for (i = 0; i < NK_UI_WAVES_RIBBON_COUNT; ++i) {
             double wave = 0.0;
@@ -288,41 +304,48 @@ bool nk_ui_waves_render_command(const NkUiWavesCommand *source, uint32_t width,
                         sin(g_tau * g_wave_frequency[j] * horizontal +
                             command.phase[i][j]);
             }
-            centers[i] = g_ribbon_base[i] + depth_scale * wave;
+            centers[i] = (g_ribbon_base[i] + depth_scale * wave) * height;
             width_breath = 1.0 + 0.25 *
                 sin(g_tau * 0.23 * horizontal + command.width_phase[i]);
-            half_widths[i] = g_ribbon_width[i] * width_breath;
+            double radius = g_ribbon_width[i] * width_breath * height;
+            if (!isfinite(centers[i]) || !isfinite(radius)) return false;
+            scales[i] = steps / radius;
+            first[i] = (uint32_t)fmax(0, ceil(centers[i] - radius));
+            end[i] = (uint32_t)fmin(height, ceil(centers[i] + radius));
         }
-        for (y = 0; y < height; ++y) {
-            float composite[3] = {0.0f, 0.0f, 0.0f};
-            float alpha = 0.0f;
-            double vertical = (double)y / (double)height;
-            uint8_t *pixel = pixels + (size_t)y * stride + (size_t)x * 4u;
+        /* Blend in ribbon order. Work in short column sections even on tall targets. */
+        for (uint32_t top = 0; top < height; ) {
+            uint32_t bottom = height - top > rows ? top + rows : height;
+            float column[rows][4];
+            memset(column, 0, (bottom - top) * sizeof(column[0]));
             for (i = 0; i < NK_UI_WAVES_RIBBON_COUNT; ++i) {
-                double distance = (vertical - centers[i]) / half_widths[i];
-                double absolute_distance = fabs(distance);
-                double body = 1.0 - (double)nk_ui_smoothstep((float)absolute_distance);
-                double peak = 0.12 + 0.07 * g_ribbon_depth[i];
-                float ribbon_alpha = (float)(peak *
-                    (0.45 * body * body + 0.55 * exp(-30.0 * distance * distance)));
-                unsigned channel;
-                for (channel = 0; channel < 3u; ++channel) {
-                    composite[channel] = composite[channel] * (1.0f - ribbon_alpha) +
-                                         colors[i][channel] * ribbon_alpha;
+                uint32_t stop = end[i] < bottom ? end[i] : bottom;
+                for (y = first[i] > top ? first[i] : top; y < stop; ++y) {
+                    unsigned k = (unsigned)(fabs(y - centers[i]) * scales[i] + 0.5);
+                    float a = peak[i] * profile[k];
+                    float *rgba = column[y - top];
+                    for (unsigned c = 0; c < 4; ++c) {
+                        rgba[c] = rgba[c] * (1.0f - a) + command.color_rgba[i][c] * a;
+                    }
                 }
-                alpha = alpha * (1.0f - ribbon_alpha) + ribbon_alpha;
             }
-            if (alpha > command.cap && alpha > 0.0f) {
-                float reduction = command.cap / alpha;
-                composite[0] *= reduction;
-                composite[1] *= reduction;
-                composite[2] *= reduction;
-                alpha = command.cap;
+            for (y = top; y < bottom; ++y) {
+                float *rgba = column[y - top];
+                uint8_t *pixel = pixels + (size_t)y * stride + (size_t)x * 4u;
+                if (rgba[3] == 0.0f) {
+                    memset(pixel, 0, 4);
+                    continue;
+                }
+                if (rgba[3] > command.cap && rgba[3] > 0.0f) {
+                    float reduction = command.cap / rgba[3];
+                    rgba[0] *= reduction;
+                    rgba[1] *= reduction;
+                    rgba[2] *= reduction;
+                    rgba[3] = command.cap;
+                }
+                for (unsigned c = 0; c < 4; ++c) pixel[c] = nk_ui_to_byte(rgba[c]);
             }
-            pixel[0] = nk_ui_to_byte(composite[0]);
-            pixel[1] = nk_ui_to_byte(composite[1]);
-            pixel[2] = nk_ui_to_byte(composite[2]);
-            pixel[3] = nk_ui_to_byte(alpha);
+            top = bottom;
         }
     }
     return true;

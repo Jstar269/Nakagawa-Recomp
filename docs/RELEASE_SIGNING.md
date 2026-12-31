@@ -7,7 +7,7 @@ SLH-DSA-SHA2-128s (FIPS 205). This page is the owner's procedure: making the key
 release, and replacing a key. The signing tool is [minisign](https://github.com/jedisct1/minisign) 2.0.0 or
 later. The player reads minisign's Ed25519 format (`nk_minisign_verify` in `src/core/nk_sig.c`; minisign 2 still
 writes it with `-E`) and minisign 2's SLH-DSA format (`nk_minisign2_verify`, same file). Signing happens on an
-offline machine. No secret key, password or signing step is ever in the repository or in CI.
+offline machine. All release keys and passwords stay out of the repository and CI.
 
 ## What is signed and what the player checks
 
@@ -48,8 +48,10 @@ When the user selects **DOWNLOAD**, the player (`src/player/update_check.c`):
 6. fetches the ZIP and keeps it only if its SHA-256 matches, and matches GitHub's own digest of the asset when
    GitHub lists one.
 
-Any failure stops the download with a card in plain words and leaves the release page open to the user:
-`UPDATE_NO_SIGNING_KEY` (this build lacks a key), `UPDATE_SIGNATURE_MISSING` (the release lacks one or both
+Any failure stops the download with a card in plain words. The card offers the release page, except when
+the signature is wrong or made with an unknown key, the ZIP does not match its SHA-256, or the signed checksum and
+GitHub's own disagree: the player does not send anyone to a release it has a reason to distrust. The signature
+codes: `UPDATE_NO_SIGNING_KEY` (this build lacks a key), `UPDATE_SIGNATURE_MISSING` (the release lacks one or both
 signatures; a release signed only the Ed25519 way is refused), `UPDATE_SIGNATURE_UNREADABLE` (a signature file
 is not in its minisign form, or the two are swapped), `UPDATE_SIGNATURE_UNKNOWN_KEY` (signed with another key)
 and `UPDATE_SIGNATURE_INVALID` (the checksum file or the trusted comment was changed). The player checks the
@@ -75,13 +77,14 @@ commit carry the same keys. A file that is there but is not a minisign public ke
 ("is not a minisign public key"; for the SLH-DSA file the Makefile says "is not a minisign 2 SLH-DSA public
 key"), and so does one file without the other ("committed together or not at all").
 
-Until the owner commits both files, the build carries no key. Such a player still checks for updates and shows
-the newer version, but says "This build can't check update signatures" and offers only the release page; a
-download it is asked for fails with `UPDATE_NO_SIGNING_KEY` before any request. There is no placeholder key:
+Both files are in the repository since v0.1.0. A build without them, as v0.0.4 and earlier are, carries no key.
+Such a player still checks for updates and shows the newer version, but says "This build can't check update
+signatures" and offers only the release page; a download it is asked for fails with `UPDATE_NO_SIGNING_KEY`
+before any request. There is no placeholder key:
 each file holds the owner's real public key or does not exist.
 
 `mingw32-make --no-print-directory native-core-tests` runs `test_update_check`, which, when the files are
-there, checks that the keys the build embedded read back.
+there, checks that the keys the build embedded read back and that they verify v0.1.0's published signatures.
 
 ## Make the keys
 
@@ -147,6 +150,25 @@ After the package step in [`PREVIEW_RELEASE.md`](PREVIEW_RELEASE.md#recreate-the
    the trusted comment `nakagawa-recomp <version> linux-x64 tar.gz checksum`, and attach its three files next
    to the archive.
 
+### Check the v0.1.1 update on Windows
+
+For v0.1.1 the owner signs `nakagawa-recomp-0.1.1-windows-x64.zip.sha256` with both release keys
+offline as above. Keep both private keys out of CI.
+
+1. After publication, start the player from the v0.1.0 ZIP on Windows 11 x64. In **Settings > Updates**,
+   choose **Check for updates**, then **DOWNLOAD**. The player must verify both signatures with its
+   built-in keys, download the v0.1.1 ZIP and check its SHA-256 against the signed file.
+2. Choose **INSTALL**. Start `bin\nakagawa_player.exe` from the new folder. Check that
+   **Settings > Updates** shows 0.1.1 as the running version.
+3. Test refusals offline with the v0.1.0 Windows UI test build. Point `NK_UI_TEST_UPDATE_DIR` at a
+   folder with GitHub's `releases/latest` response saved as `releases.json`, the v0.1.1 ZIP, its
+   checksum and both signatures. Leave out key files so the player uses its built-in keys. Repeat
+   the download with intact copies first, then change one file at a time. A changed checksum or a
+   wrong signature of either kind must stop the download before the player requests the ZIP.
+   A changed ZIP must fail the checksum check. In each case the player must refuse to install.
+4. Post the v0.1.1 release record on [#4978](https://github.com/Jstar269/Nakagawa-Recomp/issues/4978).
+   Give the Windows version, both player versions and the result of each step, including each refusal.
+
 ## Replace a key
 
 Both public keys are compiled into each player, so a player trusts exactly the keys it was built with. These
@@ -156,11 +178,14 @@ old one.
 - **Planned change.** Make the new key pair as above and commit the new `.pub`. The first release built with
   the new key is signed with the **old** key, so installed players can download it; every release after it is
   signed with the new key. Players older than that release see "Signed with another key" for later releases
-  and are sent to the release page, so keep the changeover release as the newest one for a while before
+  and get no link to the release page, so keep the changeover release as the newest one for a while before
   publishing the next.
+- **The test that holds a signed release.** `test_published_release` in `tests/native/test_update_check.c` checks
+  v0.1.0's signatures with the keys in the build, so the commit that replaces a key takes that test out, and the
+  first release signed with the new key brings it back with that release's checksum file and signatures.
 - **Lost key or password.** Make a new key pair, commit it and sign the next release with it. Installed players
-  refuse that release ("Signed with another key") and offer its release page, so users download it by hand once.
-  Say so in the release notes.
+  refuse that release ("Signed with another key") and don't offer its release page, so users have to download it by
+  hand once, from the project's page on GitHub. Say so in the release notes and where users are told of releases.
 - **Leaked key.** Do the same as for a lost key, and also publish a security advisory naming the leaked key ID.
   A leaked key alone does not let anyone sign an update the player accepts, because the other key's signature
   is still needed; replace it anyway, before the other key could leak too. Players built with the leaked key
@@ -171,7 +196,7 @@ old one.
 
 This is a separate signature. The minisign signatures above protect the player's update download.
 An Authenticode signature is what Windows reads: it names the publisher in the file's Properties and in
-SmartScreen. v0.0.1, v0.0.2, v0.0.3 and v0.0.4 ship without one; the release notes explain the SmartScreen prompt. The procedure below
+SmartScreen. Releases through v0.1.0 lack that signature. The release notes explain the SmartScreen prompt. The procedure below
 applies once the maintainer has a code-signing certificate. It signs on the maintainer's machine:
 no certificate, key or password is in the repository, CI or a script argument.
 
@@ -248,10 +273,12 @@ The Android app is released as an APK
 ([#4004](https://github.com/Jstar269/Nakagawa-Recomp/issues/4004)), signed with the owner's Android
 signing key: a third key, apart from the two minisign keys, made and kept the same way. Android reads
 the APK's signature, not minisign's: it installs only a signed APK, and it installs an update only
-when the update is signed with the certificate of the installed copy. The in-app update check does
-not work on Android yet: the app has no HTTPS client for it
-([permissions](ANDROID_DEVELOPMENT.md#permissions-5103)), so an update is installed by hand or
-through a tool such as Obtainium, which reads the release's assets and checks the same certificate.
+when the update is signed with the certificate of the installed copy. The in-app update check on
+Android (Experimental, [`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#update-check)) downloads the APK only
+after the release's `.sha256` file verifies against both update-signing keys and the APK matches it, and
+hands it to the system installer only when it is signed with the installed app's certificate. An update
+can also be installed by hand or through a tool such as Obtainium, which reads the release's assets and
+checks the same certificate.
 
 **The same certificate signs every release, forever.** An APK signed with another key does not
 install over the old one: the user has to uninstall the app, and its data (the user's saves,
@@ -358,19 +385,72 @@ Instead of step 2, the owner's own signing machine can let Gradle sign the relea
 settings in [`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md#the-release-apk) name the keystore
 and alias, with both passwords in the environment, and Gradle writes `app-release.apk`, signed with
 the v2 scheme. Either route's APK updates the other's, because Android compares the certificate, not
-the scheme. Hosted CI
-never signs: a keystore held as a CI secret would put the key within reach of every workflow change,
-and is the owner's decision alone.
+the scheme. Hosted CI never signs the normal app.
+
+## The key for nightly Android apps
+
+The owner does this once with PowerShell 7.4 or later, a JDK on PATH and `gh` signed in.
+Use a private folder outside the checkout and an encrypted USB drive. Never use the release key.
+
+The `nightly-android` environment already allows only the `main` branch. **Only for a new environment**,
+set that rule before adding secrets.
+
+```powershell
+$api = 'repos/Jstar269/Nakagawa-Recomp/environments/nightly-android'
+'{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}' |
+    gh api -X PUT $api --input - --silent
+gh api -X POST "$api/deployment-branch-policies" -f name=main -f type=branch --silent
+```
+
+Run this block once. If an upload fails, retry with the saved files. Keep the drive offline.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$repo = 'Jstar269/Nakagawa-Recomp'
+$dir = Join-Path $HOME 'nakagawa-keys\nightly-android'
+$usb = Read-Host 'Folder on the USB drive for the second copy'
+New-Item -ItemType Directory -Path $dir | Out-Null
+icacls $dir /inheritance:r /grant:r "$([Security.Principal.WindowsIdentity]::GetCurrent().Name):(OI)(CI)F" | Out-Null
+$key = Join-Path $dir 'nakagawa-nightly.keystore'
+$cert = Join-Path $dir 'nakagawa-nightly.cer'
+$env:NK_NIGHTLY_PASS = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+try {
+    keytool -genkeypair -keystore $key -storetype PKCS12 -alias nakagawa-nightly -keyalg RSA `
+        -keysize 4096 -validity 12775 -dname 'CN=Nakagawa Nightly' -storepass:env NK_NIGHTLY_PASS
+    [IO.File]::WriteAllText("$dir\password.txt", $env:NK_NIGHTLY_PASS)
+    keytool -exportcert -keystore $key -alias nakagawa-nightly -file $cert -storepass:env NK_NIGHTLY_PASS
+    Copy-Item $dir $usb -Recurse
+    [Convert]::ToBase64String([IO.File]::ReadAllBytes($key)) |
+        gh secret set NK_NIGHTLY_ANDROID_KEYSTORE --env nightly-android --repo $repo
+    $env:NK_NIGHTLY_PASS | gh secret set NK_NIGHTLY_ANDROID_PASSWORD --env nightly-android --repo $repo
+    (Get-FileHash $cert -Algorithm SHA256).Hash.ToLowerInvariant()
+} finally { Remove-Item Env:NK_NIGHTLY_PASS }
+```
+
+Put only the printed public hash in `NK_NIGHTLY_ANDROID_CERT_SHA256` in
+[`nightly.yml`](../.github/workflows/nightly.yml). Keep both secrets at environment scope only.
+If the key or password is lost, use a new app ID or have people reinstall and risk losing their data.
+
+Someone with the key and password can sign a false nightly update.
+If installed, it could read or erase the nightly app's saves.
+The key alone gives no right to publish on GitHub.
+Android keeps the normal app's data under a separate ID.
+Even an APK made with the normal ID cannot update it without its own release certificate.
 
 ## Tests
 
-The tests never touch the internet and never use the update-signing keys. `tests/native/test_nk_sig.c` checks
+The tests never touch the internet and never sign with the update-signing keys. `tests/native/test_nk_sig.c` checks
 `nk_minisign_verify` against real minisign 0.12 output made with a TEST-ONLY key whose secret half was deleted,
 and `nk_slhdsa_sha2_128s_verify` against NIST's ACVP SLH-DSA-SHA2-128s known answers (key generation, signing
 and the accept and reject cases of signature verification, from `usnistgov/ACVP-Server` at revision
 `c719d09ba78c58c8a2083f0967c23fafb2e088bc`). It checks `nk_minisign2_verify` on `.minisig2` files written in
-minisign 2.0.0's format by a TEST-ONLY signer; no file made by the `minisign` program itself is in the tests
-yet. `tests/native/test_update_check.c` and `tests/native/test_player_ui.py` sign with TEST-ONLY keys derived
+minisign 2.0.0's format by a TEST-ONLY signer. `tests/native/test_update_check.c` also holds one real release's
+files, v0.1.0's Windows checksum file with the `.minisig` and the `.minisig2` that the `minisign` program made with
+the update-signing keys. It checks them through the player's own functions with the public keys the build embeds, and
+refuses them after one changed character
+([#4978](https://github.com/Jstar269/nakagawa-recomp/issues/4978)). No test downloads or installs that release's
+283 MB ZIP. `tests/native/test_update_check.c` and `tests/native/test_player_ui.py` sign with TEST-ONLY keys derived
 from a fixed label at run time: valid `ED`, `Ed` and `SL` signatures, a changed checksum file or trusted
 comment, another key ID, another key, cut or garbled base64, a missing `.minisig` or `.minisig2` (a release
 signed only the Ed25519 way included), the two swapped, a build without both keys, and another release's

@@ -15,6 +15,9 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
 import android.util.Log;
 
 import java.io.IOException;
@@ -217,14 +220,23 @@ public final class BuildService extends Service {
     }
 
     private void watch() {
-        String stat;
+        boolean exited;
         try {
-            stat = new String(Files.readAllBytes(Paths.get("/proc/" + mProcess + "/stat")),
-                              StandardCharsets.UTF_8);
-        } catch (IOException | SecurityException gone) {
-            stat = null;
+            String stat = new String(Files.readAllBytes(Paths.get("/proc/" + mProcess + "/stat")),
+                                     StandardCharsets.UTF_8);
+            exited = processEnded(stat);
+        } catch (IOException | SecurityException hidden) {
+            // Android can hide a live build's stat file (#6317).
+            try {
+                Os.kill(mProcess, 0);
+                exited = LauncherActivity.childExitedWithoutReaping(mProcess);
+            } catch (ErrnoException e) {
+                exited = e.errno == OsConstants.ESRCH;
+            } catch (UnsatisfiedLinkError unavailable) {
+                exited = false;
+            }
         }
-        if (processEnded(stat)) {
+        if (exited) {
             end(true);
         } else {
             mHandler.postDelayed(mWatch, WATCH_MS);

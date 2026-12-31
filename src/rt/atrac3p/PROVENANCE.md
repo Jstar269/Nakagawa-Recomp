@@ -135,9 +135,9 @@ Each file below keeps its upstream licence header unchanged and carries, just
 under it, the dated notice `Modified by Nakagawa Recomp contributors, <date>.`
 (LGPL-2.1 section 2(a)); its changes are marked `LOCAL DELTA` in the file. The
 notices were added on 2026-11-17 and date each file's changes: `atrac3.c`
-2026-10-20 (the plain AT3 import, #1109), 2026-11-17 and 2026-11-21, `atrac3plus.c` and `sinewin.c`
-2026-08-11 (the first public release), `atrac3plusdec.c` 2026-08-11 and
-2026-11-17.
+2026-10-20 (the plain AT3 import, #1109), 2026-11-17, 2026-11-21 and 2026-12-26, `atrac3plus.c` and `sinewin.c`
+2026-08-11 (the first public release), `atrac3plusdec.c` 2026-08-11,
+2026-11-17 and 2026-12-26.
 
 ### `libavcodec/atrac3.c`
 
@@ -177,6 +177,10 @@ notices were added on 2026-11-17 and date each file's changes: `atrac3.c`
   `tests/native/atrac3p_selftest.c` decodes one synthetic mono sound unit per
   such subband through `atrac3_decode()`; on the n4.4 line each decodes to
   all-zero PCM. This is FFmpeg's fix, not a PSP measurement.
+
+- 2026-12-26 (new bytes need the maintainer's approval at landing): `atrac3_context_state()`, project-authored, moves
+  the decoder's history for a save state (#2146) and checks the values the next frame indexes by. Upstream has no
+  counterpart; no upstream line changed.
 
 ### `libavcodec/atrac3plus.c`
 
@@ -233,6 +237,9 @@ notices were added on 2026-11-17 and date each file's changes: `atrac3.c`
   `ipqf_ctx`, `wave_synth_hist`, and per-channel `spectrum`,
   `wnd_shape_hist`, `gain_data_hist`, `tones_info_hist`) while keeping the
   transform/DSP contexts and static VLC tables alive.
+- `atrac3p_context_state()` (2026-12-26; new bytes need the maintainer's approval at landing): project-authored, as
+  `atrac3_context_state()` above. A channel unit's pointers into its own two-frame histories are moved as which half is
+  the current one. No upstream line changed.
 - The upstream `AVCodec ff_atrac3p_decoder` / `ff_atrac3pal_decoder`
   registrations are kept in an `#if 0` block; the standalone subset is not a
   registered FFmpeg codec.
@@ -288,6 +295,8 @@ contract:
   low-level exports `atrac3p_context_size/init/decode_frame/flush_context/
   close`. No PSP HLE state, no guest pointers, no C++ exceptions; `create`
   forces `AV_CODEC_FLAG_BITEXACT`.
+- `atrac3p_state()` and `atrac3_state()` (2026-12-26) hand the history of a handle's decoder to a caller piece by piece,
+  or take it, for a save state of the same build.
 - `atrac3p_api.c` — thin C wrapper: handle struct holds the `AVCodecContext`,
   planar float decode buffer, per-channel plane pointers, and a padded
   scratch copy of the input frame; the ATRAC3+ float→s16 conversion is
@@ -337,37 +346,44 @@ contract:
   negation is project-authored and MEASURED on a PSP-3000 (firmware 6.61,
   #1096, probe `at3-decode`): the PSP decoder's waveform is FFmpeg's negated.
   It never routes AT3 data through the ATRAC3+ context.
-- HLE's first-frame trimming from an 8-byte RIFF `fact` chunk's delay `d` is
-  MEASURED on a PSP-3000 (firmware 6.61, #1096, PSP-AT3-002
-  `at3-delay-sweep`) and lives in `src/rt/hle_audio_codec.c`
-  (`atrac3_first_frame_skip()`, `atrac3_first_frame_rule()`): for `d == 0`
-  or `955 <= d <= 1797` the first decode drops the leading
-  `(d + 69) mod 1024` samples of the first frame; for `1 <= d <= 954`
-  `sceAtracDecodeData` returns `0x80630002` with no samples.
-- `sceAtracSetData`'s fit rule is MEASURED on a PSP-3000 (system software
-  6.61, #3703, PSP-AT3-002 `at3-delay-sweep`, 2026-12-04,
+- PSP `at3-starts` (2026-12-27, menu, boot 458, #5685, #5634, #3703) matched
+  ATRAC3 output to decoded file sample `d + 69`, including after seeks and
+  loops. The offset `d` is word three of a 12- or 16-byte `fact` chunk or word
+  two of an 8-byte one. Zero, a 4-byte chunk and no chunk mean 1024. Without
+  the chunk the remaining samples fill the data frames. The refusals at
+  offsets 1 to 954 in #1096 were on one stream. Their cause is unknown.
+  ATRAC3+ was skipped in the menu.
+- `atrac_parse_track()` checks the fit for ATRAC3 and for ATRAC3+ with an
+  8-byte `fact` chunk. The track fits when its fact samples + `d` + the
+  decoder delay (69 for ATRAC3, 368 for ATRAC3+) fit its data frames × the
+  samples per frame, where `d == 0` counts as one whole frame. One sample over
+  is refused with `0x80630008`, keeping no data. Evidence: hrydgard/pspautotests
+  49ed32cd5890d3817d18d253fa7ea95b7faa8279,
+  `tests/audio/atrac/headerfields.expected`, recorded on a PSP (six offsets for
+  each codec, both sides of the limit, `sceAtracSetDataAndGetID` and
+  `sceAtracSetHalfwayBufferAndGetID`); and a PSP-3000 (system software 6.61,
+  XMB context, #3703, PSP-AT3-002 `at3-delay-sweep`, 2026-12-04,
   [the measurement](https://github.com/Jstar269/Nakagawa-Recomp/issues/3703#issuecomment-7420436404))
-  and lives in `atrac_parse_track()`: a plain AT3 track with an 8-byte `fact`
-  chunk is accepted exactly when its fact samples + `d` + 69 fit its data
-  frames × 1024, and refused with `0x80630008`, keeping no data, one sample
-  over. Fitting tracks were accepted at every delay tried, `1387 .. 3072`,
-  with no upper delay bound; overruns were refused at `1797 .. 1979`. The HLE
-  applies the rule from `d >= 1387`. Delay 0 and the delays below 1387 keep
-  their acceptance whatever the data length: the synthetic delay-0 tracks
-  were refused on the PSP for a reason not yet established. Caveats: only the
-  XMB context was measured (the game context is `NOT_MEASURED`); only
-  `sceAtracSetData` over a whole track was measured, so the other Set forms
-  sharing the analysis (`sceAtracSetDataAndGetID`, the halfway buffers, the
-  MOut calls) stay `NOT_MEASURED`; counting a partial last frame (the data
-  bytes rounded up to frames) stays `INFERRED`, because every measured track
-  held whole frames; and bounding the data chunk by the RIFF size is
-  project-authored. The HLE's first-call count matches the sweep's for every
-  fitting track from 1387 to 3072, and every call matches where the samples
-  fill the data exactly; where the data holds more, the HLE ends one call
-  early with a whole frame (#3776). Which decoded samples the calls carry is
-  not measured (the frames are silent). Delays `1798 .. 1854` (the length
-  rule is applied) and a 12-byte `fact` chunk (the full decoder frame is
-  kept) stay `NOT_MEASURED`, and the HLE reports `ATRAC3_NOT_MEASURED` once.
+  for ATRAC3 through `sceAtracSetData` at `1387 .. 3072`, with no upper delay
+  bound. The data chunk's own size counts, also past the RIFF size or the
+  file's end (`headerfields.expected` and `c0mono.expected`, ATRAC3).
+  `INFERRED` (#5930): a track whose RIFF size is too small for its data chunk
+  plays all the data the buffer holds, and so does one whose data chunk claims
+  too much, up to the end of the buffer; a first piece of 44 bytes or more that
+  ends before the data chunk's header is refused with `0x80630011`, which
+  `setdata.expected` has for no bytes at all (a shorter one gets that code from
+  the calls that take an ID, and `0x80630006` from those that give one); a whole file without a data chunk is refused with
+  `0x80630006`, which it has for zeroed data. No PSP run covers the three.
+  `NOT_MEASURED` for the MOut calls and for ATRAC3+ with 4-byte and 12-byte
+  `fact` chunks. Counting a partial last frame
+  (the data bytes rounded up to frames) stays `INFERRED`, because those tracks
+  held whole frames. The HLE matches every call of the sweep's fitting tracks
+  from 1387 to 3072, with the end flag, the position between the calls and
+  `0x80630024` after the end (#3776).
+- PSP-AT3-003 (2026-12-23, #3703) measured which samples the calls returned
+  on whole ATRAC3 tracks with sound at delays up to 3072. The comment above
+  `atrac_decoder_delay()` maps the probe's relative frame numbers to the file.
+  A game's own use was not measured.
 
 ## Licensing notes
 

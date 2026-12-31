@@ -68,8 +68,8 @@ The player decrypts a UMD disc's encrypted executable and modules locally with b
 ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)). The player and CLI refuse an encrypted
 `~PSP`/`~SCE` executable or PRX that has no plain copy after that as `ENCRYPTED_EXECUTABLE`
 or `ENCRYPTED_MODULE`, and the analyzer requires plain ELF/PRX inputs. PGD-protected game data
-on the user's disc image is decrypted in memory by the runtime's disc PGD reader, which is always on;
-console-bound PGD remains unsupported.
+on the user's disc image is decrypted in memory by the runtime's disc PGD reader, which is always on.
+Console-bound PGD files also need [your PSP's Fuse ID](SETUP.md#console-bound-content-your-psps-fuse-id).
 
 ---
 
@@ -112,6 +112,42 @@ ahead of time without a load address and laid out only when the game loads it
   `PSP_SMEM_Low` does -- relocates the image with the project PRX loader, clears its
   BSS, binds the translation at that base and registers the module's exports. The
   bound image is the only dispatch and fetch authority for its range.
+  `sceKernelLoadModuleBufferUsbWlan` places a module from guest memory the same way
+  (#2640; PPSSPP-derived, not PSP-measured). The buffer must hold exactly the bytes of
+  a file the build translated, by size and SHA-256. The build records the decrypted
+  file, so a buffer that holds a module as the disc keeps it, encrypted, is refused.
+- **Second instance.** A module the game loads again while it is loaded gets a new UID
+  and an image of its own, as a PSP-3000 measures (PSP-HLE-MODULE-NOSTART-001 and
+  PSP-HLE-MODULE-RESULT-001, #3974).
+  Its one translation is bound to both images. The generated bodies name every address
+  through one base variable, so from the second image on that variable belongs to the
+  running guest thread: whatever enters a body from outside its module names the image
+  that holds it (`sr_module_enter`), and the scheduler swaps the variable with the
+  thread. Generated code does not change. A run that never loads a module twice pays one
+  test of a counter for each entry and one of a saved pointer for each return. Unloading
+  one instance leaves the others
+  bound and in place. What the second instance may do follows the kernel's module
+  manager and loader core, read from uOFW at
+  `f7b0623168842f02cddbdbf9437ac0c2380c51c8` (`modulemgr.c`, `ModuleRegisterLibraries`;
+  `loadcore.c`, `doRegisterLibrary`; `module.c`, `sceKernelAssignModule`) and not
+  measured; PPSSPP has none of these checks:
+  - A loaded module whose attribute is exactly `0x0002` (a single load and nothing else)
+    refuses another module of its internal name with `0x80020139`.
+  - A started instance holds the module's library names. Another instance loads, but its
+    start is refused with `0x8002013B` and runs nothing until the holder has stopped.
+  - A module with no named library starts beside itself (measured), and so does one whose
+    libraries are all weak (attribute `0x0002` of the library); those stay with the
+    instance that registered them first.
+
+  An import of the module's functions runs the started instance that holds the library. An
+  import of one of its variables stays with the first loaded instance and passes to the next
+  one when that unloads. Two other designs cost more:
+  - *A base for each instance in generated code* (a second compiled copy, or a base read
+    through `CpuState`) changes the code of every runtime-placed module. A copy also has
+    to be chosen when the game is built, and doubles that module's compile time and size.
+  - *The interpreter for the second image* would run only what the interpreter floor
+    covers, so a second instance would stop at its first unsupported instruction, after
+    the game was told that the load succeeded.
 - **Lifecycle.** `module_start` and `module_stop` each run with the module's own `$gp`
   on a scheduler-managed guest thread of their own, which gets a copy of the
   `arglen`/`argp` block on its stack; the caller waits for that thread, the runtime
@@ -128,28 +164,40 @@ ahead of time without a load address and laid out only when the game loads it
   entry with no argument, and an entry that ends with `sceKernelExitDeleteThread` has
   ended: its exit status is the status word (uOFW, not measured). Stop keeps the image and export authority loaded. Unload
   unbinds dispatch/fetch authority and stale code, unlinks exports and imports, and
-  frees the image. PSP-3000 measurement #1106
+  frees the image. When two resident modules export one NID, each keeps its own
+  registration: a second provider that is only loaded, fails to start or unloads leaves
+  the running one linked (#5333). Of two started providers the later loaded one answers,
+  which is not measured; two instances of one module follow the rule under Second instance.
+  PSP-3000 measurement #1106
   shows module-owned waiters and kernel objects can survive unload, so they remain
   intact; a ready/running continuation into the image is refused with a named
-  synthetic `NOT_IMPLEMENTED` result. `sceKernelSelfStopUnloadModule` runs the same
-  stop path and retires its caller's image only after the caller thread exits; its
-  accepted argument form is synthetic pending hardware measurement.
+  synthetic `NOT_IMPLEMENTED` result. The entries' results follow pspautotests recordings made
+  on a PSP (`modules/startresult`, `modules/selfunload`): a `module_start` that does
+  not return 0 unloads its module, a `module_stop` that does not return 0 leaves it
+  running, and a stopped module cannot be started again. A start the host skipped
+  returned no value and unloads nothing. `sceKernelSelfStopUnloadModule`, and
+  `sceKernelStopUnloadSelfModuleWithStatus` from a module that a call loaded, run the
+  same stop path, end the caller's thread with the status it passed, and retire the
+  image only after that thread exits; from the main program the second call ends only
+  its thread.
 - **Memory policy.** Nothing is reserved for modules at build time and modules need
   not fit together; a main image must lie inside user memory, and a load the
   partition cannot hold fails at run time with `SCE_KERNEL_ERROR_NO_MEMORY`.
+  The runtime's own tables are not the PSP's memory: a full one is a named boundary, or
+  stops the run by name, and is never reported as `NO_MEMORY` (#4614).
 - **Named boundaries.** A module the build did not translate, a staged file that is
-  not the translated one, a module codegen could not translate (for example one
-  with GPREL16 relocations), a second live instance of one translation, and a load
-  option asking for another partition fail closed with `SCE_KERNEL_ERROR_NOTIMP` and
-  a `GUEST_MODULE_BOUNDARY` line. A relocatable module with `PSP_SMEM_High`
+  not the translated one, a buffer that holds no translated file, a module codegen
+  could not translate (for example one with GPREL16 relocations), a second instance of
+  a fixed-address module, and a load option asking for another partition fail closed
+  with `SCE_KERNEL_ERROR_NOTIMP` and a `GUEST_MODULE_BOUNDARY` line. So does a second
+  instance once 16 modules have been loaded twice in a run, and a module whose variables
+  the linker has no room for. A relocatable module with `PSP_SMEM_High`
   placement is placed through `alloc_block_high`, and is refused only when the
   partition base lies below the runtime stacks.
 
-Remaining work on this path: module entry return values have no broader start-state
-policy beyond the status output (uOFW stops and unloads a module whose `module_start`
-does not return 0; that case is not measured), a fixed-address module's declared
-`module_start_thread_parameter` is not read, one translation binds one live
-image, fixed `PSP_SMEM_Addr` module placement is not modelled, and the runtime's
+Remaining work on this path: the kernel's rule that a library name is registered once is
+applied to two instances of one module but not to two different modules, fixed
+`PSP_SMEM_Addr` module placement is not modelled, and the runtime's
 thread stacks and nested-call frames occupy a fixed region near
 the top of user memory instead of partition blocks, so the allocator neither
 counts nor avoids them. Package-local `sceKernelLoadExec` is limited to required,
@@ -217,8 +265,47 @@ Executing guest PSMF middleware does not require software-emulating an H.264 vid
 
 #### Implemented Boundary Today (public source)
 
-The downward boundary exists in the current source, one layer below the player, and is exercised
-end to end by source-owned tests:
+With `SR_REAL_MODULE_START` unset, only `libfont.prx` starts at a manifest address. The host
+serves the player and MPEG there. Stop logs `PRX_MODULE_HOST_SKIPPED_STOP` for a skipped
+start and runs no stop entry. At runtime addresses, translated modules start unless the
+host serves an export outside `scePsmfPlayer` or `sceMpeg`. Libfont starts at either placement.
+
+Developers can set `SR_REAL_MODULE_START=own` before loading the modules (#286). At either
+placement, the game can then run its own `scePsmfPlayer`, `scePsmf` and `sceMpeg`. The loader
+checks library names in the export table. A module that also exports a host function from
+`sceMp3` stays on the host. There are no host handlers for `scePsmf`, so the game needs its
+reader too. `1` allows all translated starts. `0` blocks all starts, including libfont.
+
+After a successful start, each translated export takes priority over its host handler until
+the image unloads. Stop runs the guest stop entry if present and keeps the links until unload.
+A library with no start routine links at start too. If a fixed module
+declares a start routine with no translated body, the runtime logs the gap and leaves its
+exports unlinked. Two handles at one manifest address share the image until the last unload.
+The file identity check and separate images in section 3.2 apply to runtime placement.
+
+[The host registrations](../src/rt/hle_mpeg.c) cover these `scePsmfPlayer` calls. Each name
+below omits that prefix.
+
+| Call | NID | Call | NID |
+| --- | --- | --- | --- |
+| Create | `235d8787` | Delete | `9b71a274` |
+| SetPsmf | `3d6d25a9` | SetPsmfCB | `58b83577` |
+| SetTempBuf | `2d0e4e0a` | ConfigPlayer | `1e57a8e7` |
+| Start | `95a84ee5` | ChangePlayMode | `a3d81169` |
+| Update | `a0b8ca55` | Break | `2beb1569` |
+| Stop | `1078c008` | ReleasePsmf | `e792cd94` |
+| GetVideoData | `46f61f8b` | GetAudioData | `b9848a74` |
+| GetAudioOutSize | `3ea82a4b` | GetPsmfInfo | `df089680` |
+| GetCurrentStatus | `f8ef08a6` | GetCurrentPts | `3ed62233` |
+
+`test_fixed_library_modules` checks that guest Create calls the guest reader and leaves the
+host player free. This synthetic test does not play a movie. The Hot Shots Tennis run reported
+on [the draft](https://github.com/Jstar269/Nakagawa-Recomp/pull/5851) froze during the first
+movie. Before changing the default, run Hot Shots Tennis and Dead or Alive Paradise with `own`.
+In each, play the first movie to the end with sound, test a skip and play a second movie.
+Check the `PRX link` lines to confirm the guest handled the calls.
+Use `SR_SYSLOG=1` and `SR_WAKELOG=1` to trace calls and wakes, and `SR_MPEGLOG=1` for decoder
+progress. The thread dump shows each wait and the last import.
 
 - `src/rt/psmf_producer.c` reads a PSMF/MPEG-PS stream through a bounded byte source (ISO sector
   read, loose VFS entry, or in-memory fixture), forms PSP-shaped access units (aud-delimited
@@ -226,18 +313,13 @@ end to end by source-owned tests:
   per-track compressed-access-unit queues with backpressure, bounded parsing, and fail-closed
   malformed-input handling. Its H.264 boundary accepts both Annex-B start-code forms:
   `00 00 01` and `00 00 00 01` (the latter keeps its leading zero in the first access unit).
-- `scePsmfPlayer` is a guest-owned library: a title that ships and translates
-  `libpsmfplayer.prx` runs it as guest code through `guest_module_owns_library` in
-  `src/rt/hle_kernel_module.c` (#1782). The host `scePsmfPlayer*` handlers remain only for
-  titles that do not stage and translate the module and for the public synthetic fixtures
-  (#286); there they own the guest control block and the output contract, and drive that
-  producer plus the host codecs (Media
-  Foundation H.264 for pictures, the project's ATRAC3plus decoder import for audio). A getter
+- When no started guest body serves a call, the host `scePsmfPlayer*` handlers remain
+  available, including for synthetic tests. They manage the guest control block and use
+  the producer and host codecs for pictures and sound. A getter
   returns success only for output a decoder actually produced; a compressed access unit is never
   presented as a decoded frame or PCM block, and a track that runs dry reports `NO_MORE_DATA`
   rather than silence.
-- `sceMpeg` is a guest-owned library: a title that ships and translates `mpeg.prx` runs it as guest
-  code once it starts (`guest_module_owns_library` in `src/rt/hle_kernel_module.c`), over the
+- When the start rule above links the game's `sceMpeg` exports, its `mpeg.prx` runs over the
   Media Engine floor in `src/rt/hle_videocodec.c` (#286). That floor's context words are JPCSP's,
   synthetic until the PSP request W-LLE-1 measures them; `tests/native/videocodec_selftest.c`
   covers it with source-authored H.264 and ATRAC3plus fixtures.
@@ -245,8 +327,8 @@ end to end by source-owned tests:
   `tests/native/psmf_producer_selftest.c` against fixtures built byte-for-byte by that file (tier S), and
   the decoder seam by `tests/native/psmf_media_selftest.c`, which constructs a baseline-profile H.264
   stream whose every macroblock is `I_PCM` and checks the decoded picture deterministically. The
-  host-HLE player itself has no hardware-comparison measurement, so both getters carry the
-  `partial` status in `tools/hle_registry_meta.py` rather than `complete`.
+  host player has PSP recordings for some calls and silent playback. Both media getters
+  still carry the `partial` status in `tools/hle_registry_meta.py`.
 
 ---
 
@@ -273,8 +355,7 @@ Directly reading assets from the `data.xb` container without extracting 56,672 f
 
 Where a title ships a library as its own module and the runtime also has HLE handlers for it, the
 two can be compared call by call (#2148). The check is the `SR_MODE_COSIM` lane of the import seam
-(`src/rt/domain_mode.c`, LLE Phase 1); the guest-export registry
-(`sr_import_register_export`) is its pair table, so only NIDs with a registered export are compared.
+(`src/rt/domain_mode.c`, LLE Phase 1). It accepts explicit C registrations and started module exports.
 
 - **Guest lane.** The export runs through the production linked-call boundary. An import it
   reaches, through its stub or a runtime-bound stub the late-import bridge resolves to a
@@ -295,16 +376,19 @@ two can be compared call by call (#2148). The check is the `SR_MODE_COSIM` lane 
   flag, not the guest-visible interrupt state, which the lane leaves untouched.
 - **HLE lane.** Guest memory and CPU state go back to the input state and the handler runs as in
   `SR_MODE_HLE`. Its result is what the guest keeps, so a difference never changes a run.
-- **Compared.** `v0`, the callee-saved registers (`s0`-`s7`, `gp`, `sp`, `fp`) and every byte of
-  scratchpad, eDRAM and RAM except the dead stack below the caller's `$sp` (64 KiB by default).
-  `v1`, caller-saved registers and FPU results are not compared, so a float-returning call is not
-  checked yet.
+- **Compared.** `v0`, saved registers (`s0` through `s7`, `gp`, `sp`, `fp`, `f20` through `f31`)
+  and scratchpad, eDRAM and RAM outside the dead stack below `$sp` (64 KiB by default).
+  Only known wide returns (seek and clocks) count `v1`. Only known float returns (display,
+  power and font conversions) count `f0`. FPRs compare by bits. Other changes to `v1`,
+  `f0` through `f19`, `at`, arguments, temporaries, `hi`, `lo` and vector registers are notes.
+  They never affect the verdict, counters or first difference. HLE poisons scratch registers.
 - **Report.** `SR_COSIM_DIFF` names the call, `a0`-`a3`, both `v0` values, the first differing
-  register or byte with both values, and the number of differing bytes. `SR_COSIM_NOT_COMPARED`
-  names the reason: no guest export, the guest lane reached an import, dispatch refused the
-  export, a cosim call inside another, no snapshot memory, or an HLE lane that did not end
-  normally (its guest callback failed or it left a transfer pending). `SR_COSIM_MATCH` is logged
-  once per NID. None of these is ever counted as another.
+  register and the first differing byte with both values, and the number of differing bytes. `SR_COSIM_NOT_COMPARED`
+  names the reason: no guest and host pair, the guest lane reached an import, dispatch refused the
+  export, a cosim call inside another, no snapshot memory, a guest lane that the end of the run cut
+  off, or an HLE lane that did not end normally (the run ended in it, its guest callback failed or it
+  left a transfer pending). `SR_COSIM_MATCH` is logged once per NID. A selected call outside the seam
+  or without a live pair is reported once. If the selected NID never runs, shutdown reports it.
 - **VRAM.** The eDRAM window is VRAM. The snapshot first reads back what the renderer holds, and
   every VRAM page the rollback restores is committed to the renderer, so a COSIM call leaves the
   renderer and the host copy in agreement.
@@ -315,12 +399,15 @@ two can be compared call by call (#2148). The check is the `SR_MODE_COSIM` lane 
   held yields instead of being compared. A handler
   that switches guest threads inside the call is not a clean comparison: other threads' stores
   count as the HLE lane's. Arena bytes outside the three windows are neither rolled back nor
-  compared. A started module's export is also what `sr_syscall` runs first
-  (`link_started_export`), so pairing started-module exports needs an HLE-only entry for the HLE
-  lane before it can compare anything.
-- **Scope.** COSIM is off by default and is selected only through the C API, so only the
-  synthetic selftest (`domain-mode-selftest`) runs it. Running it on a title needs a build
-  with `--lle-import-seam` and started-module exports in the registry, which is not done.
+  compared.
+- **Scope.** COSIM is off by default. Build the caller and module with `--lle-import-seam`.
+  Set `SR_COSIM_NID` to eight hex digits before module start. Choose a leaf whose host handler
+  keeps no private state. Module start and state load register the live export lookup.
+  Only a translated module export with a host handler can pair. Unload drops its address
+  and exposes any previous provider. The host lane skips the usual guest link for this call.
+  Every selftest case that must match first runs with a wrong return value and a wrong
+  store. Both must be reported as differences, and the output says so (`cosim control`);
+  `tools/test_domain_mode.py` refuses a match accepted without them (#3911).
   A match proves only the compared call with those inputs. A difference is evidence for fixing the
   handler or for moving the library to LLE, not a hardware result.
 

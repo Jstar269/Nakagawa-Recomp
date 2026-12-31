@@ -56,19 +56,24 @@ EXPECTED_PRX_SHA256 = {
     "ladder-reloc": "7ea700a4af56737e6f6f61dd3c211d402118d3a6db40726395db72d4ba6513a2",
     "ladder-gap": "f8004a6f62babb4d819337c41fbb9feb0963beb6056413837e6f6bf7866bb55f",
     "ladder-sched": "00fd299577c9cc11f53c5402e794916c3d659e6a11320327120c34a299247373",
-    "ladder-fpu": "a4bae6e8b8e0f6ce2064fb9ed249dd32f2a00f666fab3300f04e87ee91aaa986",
+    "ladder-fpu": "8b83a5543b901776edde398617af4dd4da0859c2c8cc2be4bdd0e5248ff90eaa",
     "ladder-fs": "08c03b1b17693e943554be1e3d3a611ce139d87f07bfa734783de1ef95d1e76e",
     "ladder-title2": "db7b7b26b7b0283f13fc8fd1db540a94011fdc17ccf868cab83678a5249304da",
     "ladder-title2-negative": "a35dffbda426acf3e2faa0a366be98bb181cca57c94521d9512ebec73054b219",
     "ladder-overlay": "2c0fbea70eb5cab838ad952819269e586a29ef554620e7534fe04d50b3dbead1",
+    "ladder-twins": "018465bbd3af7d4fed4853b5131ed609dd07dff5460001044d915b00a18e5a64",
 }
 
-# The three runtime-placed overlay modules ladder-overlay loads (#704).
+# The three runtime-placed overlay modules ladder-overlay loads (#704). The third has a stub section named for
+# its library (#6071).
 EXPECTED_OVERLAY_SHA256 = {
     "overlay_a.prx": "e52ea474ca5f793657e0b188c23dfdf6ae645f6112340f970ed66344b5f73364",
     "overlay_b.prx": "025fd1946b6d50ad691c51bfdb8021d70eda1ff08dddc65c62b2353238b9ac19",
-    "overlay_c.prx": "238dfe2b37951fb6283c1a3e397cd9a419c621675994d4370857937d5293b6e5",
+    "overlay_c.prx": "198a0be5e216ff4663af3d1794fbac1b578e247fc64d750b6c9081a1d58a3d26",
 }
+
+# The module ladder-twins loads twice (#3974), and once more from memory (#2640).
+EXPECTED_TWIN_SHA256 = "38e4aece9f12d278218d7c260b45a8614d53b39535305e32a6baee42a8b2474d"
 
 # Cross-platform differential: prxload output for ladder-zero is byte-identical
 # between Windows (mingw32 host) and Linux (gcc-13/WSL2) toolchains.
@@ -1024,18 +1029,18 @@ class LadderOverlayTests(unittest.TestCase):
                     f"0x{address + 0x901000:08x}) gp=0x0 start=0x0 stop=0x0\n")
 
         a, b, c = (spec.file_name for spec in generator.OVERLAYS)
-        unload = "".join(f"GUEST_MODULE_UNLOADED: {name} uid=0x1 image=[0x0,0x1)\n"
-                         for name in (a, b, c, a))
         no_memory = f"GUEST_MODULE_LOAD_NO_MEMORY: {c} needs 0x901000 bytes\n"
-        good = (placed(a, 0x08807000, 1) + placed(b, 0x09108000, 2) + no_memory
-                + placed(c, 0x08807000, 3) + placed(a, 0x0880F100, 4) + unload)
+        records = (placed(a, 0x08807000, 1) + placed(b, 0x09108000, 2)
+                   + placed(c, 0x08807000, 3) + placed(a, 0x0880F100, 4))
+        good = records + no_memory + records.replace("PLACED", "UNLOADED")
         self.assertEqual(generator.overlay_runtime_evidence_gaps(good), [])
         cases = {
             "C placed elsewhere": good.replace(placed(c, 0x08807000, 3), placed(c, 0x09A09000, 3)),
             "A reloaded at its first base": good.replace(placed(a, 0x0880F100, 4),
                                                          placed(a, 0x08807000, 4)),
             "no NO_MEMORY refusal": good.replace(no_memory, ""),
-            "a missing unload": good.replace(f"GUEST_MODULE_UNLOADED: {b} uid=0x1 image=[0x0,0x1)\n", ""),
+            "a missing unload": good.replace(f"UNLOADED: {b}", "missing"),
+            "wrong owner": good.replace(f"UNLOADED: {b}", f"UNLOADED: {a}"),
             "out-of-order placements": good.replace(placed(b, 0x09108000, 2), "")
             + placed(b, 0x09108000, 2),
         }
@@ -1057,6 +1062,73 @@ class LadderOverlayTests(unittest.TestCase):
         # module_stop runs in its own thread, which receives a copy of the argument
         # block: a store into a1 itself would be lost, so none may remain.
         self.assertNotIn(0xACA20000, stop_words)                # sw v0, 0(a1)
+
+
+class LadderTwinsTests(unittest.TestCase):
+    """ladder-twins: one guest-placed module with several live instances (#3974), the last one
+    loaded from guest memory (#2640)."""
+
+    def test_module_is_pinned_and_lies_in_the_guest_as_well(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            self.assertEqual(generator.generate(out_dir, "ladder-twins"), 0)
+            twin = (out_dir / "twin.prx").read_bytes()
+            guest = (out_dir / "guest.prx").read_bytes()
+            title = json.loads((out_dir / "title.json").read_text(encoding="ascii"))
+        self.assertEqual(generator.hashlib.sha256(twin).hexdigest(), EXPECTED_TWIN_SHA256)
+        # The buffer the guest passes to sceKernelLoadModuleBufferUsbWlan holds the same bytes.
+        offset = generator.DATA_FILE_OFFSET + generator.TWINS_FILE_OFF
+        self.assertEqual(guest[offset:offset + len(twin)], twin)
+        self.assertEqual(generator.TWINS_FILE_OFF % 64, 0)
+        import title_manifest
+        self.assertEqual(title_manifest.validate_manifest(title)["modules"], [
+            {"name": "twin.prx", "required": True, "role": "guest-prx", "placement": "runtime",
+             "guest_path": "disc0:/PSP_GAME/USRDIR/twin.prx"}])
+
+    def test_sixteen_word_result_block_is_address_pinned(self):
+        expectations = generator.twins_result_expectations(generator.PLANS["ladder-twins"])
+        self.assertEqual([address for address, _ in expectations],
+                         [0x08B02400 + 4 * index for index in range(16)])
+        self.assertEqual([value for _, value in expectations], [
+            0x00000001, 0x0000A000,                      # another UID, an image above the first
+            0x00000008, 0x00000008,                      # each worker counted in its own image
+            0x11110010, 0x22220020, 0x11110030,          # both by address; the import: the first one
+            0x11110000, 0x22220040,                      # the first one gone, the second still there
+            0x00014000, 0x33330050, 0x33330060,          # from memory, above both, and the import's
+            0x22220000, 0x33330070, 0x33330000,          # the second gone, then the third
+            0x0E4E0D7E,                                  # complete, every other answer as expected
+        ])
+
+    def test_runtime_evidence_names_every_instance(self):
+        def placed(address, uid):
+            return (f"GUEST_MODULE_PLACED: twin.prx uid=0x{uid:x} image=[0x{address:08x},"
+                    f"0x{address + 0xA000:08x}) gp=0x0 start=0x0 stop=0x0\n")
+
+        one, two, three = placed(0x08B03000, 1), placed(0x08B0D000, 2), placed(0x08B17000, 3)
+        beside = ("sceKernelStartModule(uid=0x2, path='x') -> its library is registered by the "
+                  "instance uid=0x1; it is weak and stays there (uOFW-read, not PSP-measured)\n")
+        memory = ('sceKernelLoadModuleBufferUsbWlan("disc0:/PSP_GAME/USRDIR/twin.prx") '
+                  "-> uid=0x3\n")
+        unload = one.replace("PLACED", "UNLOADED")
+        good = one + two + beside + memory + three + (three + two + one).replace("PLACED", "UNLOADED")
+        self.assertEqual(generator.twins_runtime_evidence_gaps(good), [])
+        cases = {
+            "the second load refused": good.replace(
+                two, "GUEST_MODULE_BOUNDARY: guest-module-second-instance module=twin.prx: x\n"),
+            "one UID for two instances": good.replace(two, placed(0x08B0D000, 1)),
+            "the second instance over the first": good.replace(two, placed(0x08B03000, 2)),
+            "the third where the first lay": good.replace(three, placed(0x08B03000, 3)),
+            "the second start took the library": good.replace(beside, ""),
+            "no load from memory": good.replace(memory, ""),
+            "a missing unload": good.replace(unload, "", 1),
+            "duplicate unload": good.replace(two.replace("PLACED", "UNLOADED"), unload),
+            "wrong range": good.replace(unload, unload.replace("08b03000", "08b03004")),
+            "wrong buffer UID": good.replace(memory, memory.replace("0x3", "0x2")),
+            "wrong holder": good.replace(beside, beside.replace("0x1", "0x3")),
+        }
+        for label, log in cases.items():
+            with self.subTest(case=label):
+                self.assertNotEqual(generator.twins_runtime_evidence_gaps(log), [])
 
 
 if __name__ == "__main__":

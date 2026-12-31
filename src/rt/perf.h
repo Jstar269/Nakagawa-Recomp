@@ -12,6 +12,15 @@
 extern "C" {
 #endif
 
+/* Profiling always needs the raw clock, including when perf counters are off. */
+#ifndef SR_HOST_CLOCK
+#ifdef SR_SOFTWARE_ONLY
+#define SR_HOST_CLOCK sr_exec_now_ns
+#else
+#define SR_HOST_CLOCK SDL_GetTicksNS
+#endif
+#endif
+
 /* One PSP display period in microseconds (60000/1001 Hz, rounded down): the one definition the
  * scheduler, perf, video recording and audio code share. It lives here because recomp.h already
  * includes this header. The scheduler itself carries each period's 1/3 us remainder
@@ -144,8 +153,9 @@ int sr_perf_window_skips_vertex_cache(void);
  * it changes, so an AOT-to-AOT dispatch reads no clock. A guest thread's tier is saved
  * across scheduler switches (sr_exec_slice_begin/end). Host idle waits inside a slice are
  * not guest work (sr_exec_idle). The time share overstates the interpreter's share of
- * instructions, because it is slower per instruction; the exact instruction share needs a
- * PERF_AOT_INSTRUCTIONS=1 build. Nothing here changes guest behaviour. */
+ * instructions, because it is slower per instruction; a PERF_AOT_INSTRUCTIONS=1 build also
+ * counts the generated instructions and reports the exact instruction share. Nothing here
+ * changes guest behaviour. */
 typedef enum SrExecTier {
     SR_EXEC_TIER_NONE = 0,
     SR_EXEC_TIER_AOT,
@@ -155,6 +165,7 @@ typedef enum SrExecTier {
 
 extern int sr_exec_tier;
 extern uint64_t sr_exec_interp_instructions;
+extern uint64_t sr_exec_aot_instructions;    /* stays 0 without PERF_AOT_INSTRUCTIONS=1 */
 
 /* Inlined even in the default -O0 runtime build: an AOT dispatch pays one compare. */
 #if defined(__GNUC__)
@@ -172,9 +183,16 @@ SR_EXEC_INLINE int sr_exec_enter(int tier) {
 SR_EXEC_INLINE void sr_exec_leave(int previous) {
     if (sr_exec_tier != previous) sr_exec_tier_switch(previous);
 }
-void     sr_exec_interp_entry(uint32_t entry_pc);
-void     sr_exec_interp_exit(int returned_to_aot, int call_return);
-void     sr_exec_slice_begin(int tier);
+/* Why the next interpreter entry happens, by its name in the report (SR_STOP_AT_FLOOR). */
+const char *sr_exec_entry_reason(void);
+/* Interpreted instructions are also counted per entry PC (#2809), each to the innermost
+ * interpreter run on the running thread. An entry returns the run it interrupts and its exit
+ * takes that back, so a run nested in another keeps its own count. */
+unsigned sr_exec_interp_entry(uint32_t entry_pc);
+void     sr_exec_interp_exit(int returned_to_aot, int call_return, unsigned previous_run);
+/* A suspended thread's execution state is one opaque number: the tier and the interpreter run
+ * it was in. SR_EXEC_TIER_NONE is the state of a thread that is in neither. */
+void     sr_exec_slice_begin(int state);
 int      sr_exec_slice_end(void);
 uint64_t sr_exec_now_ns(void);
 void     sr_exec_idle(uint64_t started_ns);
@@ -240,6 +258,7 @@ typedef enum SrPerfGpuReplayCounter {
     SR_PERF_GPU_FALLBACK_MIPS,
     SR_PERF_GPU_FALLBACK_LINE,
     SR_PERF_GPU_FALLBACK_POINT,
+    SR_PERF_GPU_FALLBACK_TEXTURE,
     SR_PERF_GPU_STENCIL_SPLITS,            /* stencil primitives split off to read their own writes */
     SR_PERF_GPU_REPLAY_COUNT,
 } SrPerfGpuReplayCounter;
@@ -288,9 +307,14 @@ void     sr_perf_present_done(uint64_t started_ns, int result);
  * only add to the PERF_PACING line; the present's total above is unchanged. */
 void     sr_perf_present_acquire(uint64_t started_ns);
 void     sr_perf_present_queue(uint64_t started_ns);
-/* One VBLANK wait that blocked (#4656): owed_episodes is how many VBLANKs its own service point
- * delivered before the thread registered (0 when none was owed). Counts only. */
-void     sr_perf_vblank_wait(uint32_t owed_episodes);
+/* One VBLANK wait of thread uid that blocked (#4656): owed_episodes is how many VBLANKs its own
+ * service point delivered before the thread registered (0 when none was owed). Counts only. */
+void     sr_perf_vblank_wait(uint32_t uid, uint32_t owed_episodes);
+/* A 60 FPS game logic update of thread uid begins (#4656). Its first VBLANK wait that blocks is then
+ * counted by what came before it in the update: no VBLANK, a delivered one (a plain overrun), one
+ * that was due and not delivered (owed), or both. Counts only; perf.c has the PERF_UPDATE_WAITS
+ * line that prints them for a second, a route window and the run. */
+void     sr_perf_update_begin(uint32_t uid);
 void     sr_perf_present_skip(void);
 /* A game frame the presenter returned not shown because the presentation engine could not take it
  * without waiting (SDL3VK_PRESENT_DISPLAY_BUSY); kept apart from the output-cap skips above. */
@@ -307,6 +331,16 @@ void     sr_perf_note_render(uint32_t addr, uint32_t bytes);
  * scheduler thread, which runs the guest, GE lists and the presenter: the CPU time that thread
  * used from one new frame to the next is the frame's host work. */
 void     sr_perf_present_frame(uint32_t buffer, uint32_t bytes, uint32_t vcount);
+/* SR_CONTENT_CADENCE=1 (developer only, off by default, needs the counters on): whether the
+ * picture itself changed from one shown frame to the next, which neither presents nor new_frames
+ * says. sr_perf_content_on is the one test a presenter makes. For each frame it showed it passes
+ * the host pixels it already has (0xXXRRGGBB words, `stride` of them per row), or NULL when the
+ * frame exists only on the GPU: that one counts as missing, and nothing is read back for it. Only
+ * the colours of the width x height picture count, not the top byte or the words past the
+ * width. A sample is compared with the last frame sampled, so with frames missing in between
+ * `changed` is a lower bound. Costs host time on the calling thread; no guest clock is touched. */
+extern int sr_perf_content_on;
+void     sr_perf_content_frame(const uint32_t *px, uint32_t width, uint32_t height, uint32_t stride);
 void     sr_perf_aot_begin(uint32_t pc);
 void     sr_perf_aot_end(void);
 void     sr_perf_aot_instruction(uint32_t pc, uint32_t opcode);
@@ -367,6 +401,9 @@ typedef struct SrPerfLiveInterval {
     uint64_t vk_pipeline_ns;
     uint64_t vk_readback_ns;
     uint64_t audio_underruns;     /* summed over the PERF_AUDIO channels */
+    uint64_t content_changed;     /* the PERF_CONTENT line's counts; all 0 without SR_CONTENT_CADENCE */
+    uint64_t content_repeated;
+    uint64_t content_missing;
 } SrPerfLiveInterval;
 
 /* The closed intervals, newest last, in a fixed ring: a full ring drops its oldest. */

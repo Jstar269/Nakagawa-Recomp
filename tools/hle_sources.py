@@ -529,12 +529,36 @@ def _names_hle_source(value: str, not_runtime: set[str]) -> bool:
     return " " not in value and bool(_HLE_SOURCE_NAME_RE.search(value)) and value.rsplit("/", 1)[-1] not in not_runtime
 
 
+def software_sources(root: Path) -> list[str]:
+    """Share the title build's lists, leaving the platform and devices to the port."""
+    cmake = (root / "CMakeLists.txt").read_text(encoding="utf-8")
+    result = []
+    for group in ("SOURCES", "GE_SOURCE", "ATRAC3P_BRIDGE_SOURCE", "ATRAC3P_SOURCES"):
+        match = re.search(rf"(?m)^set\(NK_RUNTIME_{group}\s+([^)]+)\)", cmake)
+        if not match:
+            raise HleSourcesError(f"missing NK_RUNTIME_{group}")
+        for path in match[1].split():
+            if "/gpu_sdl3vk/" in path or path.startswith("third_party/xbrz/") or Path(path).name in {
+                "nk_platform_posix.c", "gui.c", "audio_sdl3.c", "osk_overlay_paint.c", "h264_mf.c",
+                "h264_ffmpeg.c", "nk_adhoc_lan_host.c", "nk_adhoc_relay_client.c", "nk_memstick_layout.c",
+            }:
+                continue
+            if not path.endswith(".c") or not (root / path).is_file() or path in result:
+                raise HleSourcesError(f"invalid software runtime source {path}")
+            result.append(path)
+    return result
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     parser.add_argument("--root", type=Path, default=ROOT, help="repository root (default: this checkout)")
     parser.add_argument("--defining-file", metavar="NAME", help="print the file that defines NAME")
+    parser.add_argument("--software", action="store_true", help="print software runtime sources")
     args = parser.parse_args(argv)
     try:
+        if args.software:
+            print(*software_sources(args.root), sep="\n")
+            return 0
         if args.defining_file:
             print(defining_file(args.defining_file, args.root))
             return 0

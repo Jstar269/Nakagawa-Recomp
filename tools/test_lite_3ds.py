@@ -4,6 +4,7 @@
 
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -13,13 +14,89 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import hle_sources  # noqa: E402
+import makefile_text  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CC = shutil.which("gcc")
 
 
+def _code(path: str) -> str:
+    """The file's C code without comments and string literals."""
+    text = (ROOT / path).read_text(encoding="utf-8")
+    return re.sub(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"', " ", text, flags=re.S)
+
+
+def _linked_sources() -> list[str]:
+    """The project's C files that mk/lite_3ds.mk links, with each list it names read where the Makefile has it."""
+    text = makefile_text.read_makefile() + (ROOT / "mk/lite_3ds.mk").read_text(encoding="utf-8")
+    lists = dict(re.findall(r"^(\w+)\s*:?=\s*(.*)$", text.replace("\\\n", " "), flags=re.M))
+    core = " ".join(f"src/core/{name}.c" for name in lists["LITE_CORE"].split())
+    files = lists["LITE_SRCS"].replace("$(LITE_CORE)", core)
+    while name := re.search(r"\$\((\w+)\)", files):
+        files = files.replace(name[0], lists[name[1]])
+    return sorted(set(re.findall(r"\bsrc/[\w/]+\.c\b", files)))
+
+
+class LiteLinkTests(unittest.TestCase):
+    def test_presenter_defines_every_gui_function_the_driver_uses(self) -> None:
+        """mk/lite_3ds.mk links driver.c with lite_present.c in place of gui.c, and no hosted
+        job builds that link."""
+        recipe = (ROOT / "mk/lite_3ds.mk").read_text(encoding="utf-8")
+        self.assertIn("src/platform/n3ds/lite_present.c", recipe)
+        self.assertNotIn("src/rt/gui.c", recipe)
+        driver = _code("src/rt/driver.c")
+        variables = set(re.findall(r"\b(gui_\w+)\s*=[^=]", driver))
+        used = set(re.findall(r"\bgui_\w+", driver)) - variables
+        defined = set(re.findall(r"^(?!static\b)[A-Za-z_][\w \t*]*?\b(gui_\w+)\([^;{}]*\)\s*\{",
+                                 _code("src/platform/n3ds/lite_present.c"), flags=re.M))
+        self.assertIn("gui_init", used)
+        self.assertEqual(sorted(used - defined), [], "undefined in the New 3DS link")
+
+    def test_the_runtime_asks_for_no_clock_the_device_lacks(self) -> None:
+        """devkitARM's time.h declares timespec_get, and its C library has none."""
+        linked = _linked_sources()
+        self.assertIn("src/rt/nkstate.c", linked)
+        self.assertEqual([path for path in linked if "timespec_get" in _code(path)], [])
+
+
+class LiteDialogContractTests(unittest.TestCase):
+    def test_an_unseen_question_on_the_device_is_answered_no(self) -> None:
+        """A person holds the 3DS and Lite draws no dialogs, so its dialog host goes through the
+        shared rule that gives an unseen question No (dialog-ui-selftest runs the rule; this file
+        cannot be compiled without libctru)."""
+        presenter = (ROOT / "src/platform/n3ds/lite_present.c").read_text(encoding="utf-8")
+        self.assertIn("int gui_dialog_host(void) { return sr_dialog_ui_host_undrawn(s_ready); }", presenter)
+        self.assertEqual(len(re.findall(r"\bint gui_dialog_host\(void\)", presenter)), 1)
+        build = (ROOT / "mk/lite_3ds.mk").read_text(encoding="utf-8")
+        self.assertIn("src/rt/dialog_ui.c", build)
+        rule = (ROOT / "src/rt/dialog_ui.c").read_text(encoding="utf-8")
+        body = rule.split("int sr_dialog_ui_host_undrawn(int person) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("== DIALOG_UI_UNSHOWN)", body)
+        self.assertIn("sr_dialog_ui_abandon(", body)
+        self.assertTrue(body.rstrip().endswith("return 0;"))
+
+
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: C compiler unavailable")
 class LiteHostTests(unittest.TestCase):
+    def test_software_ge_is_compiled_for_speed(self) -> None:
+        """Check the last -O for each object without a 3DS toolchain."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if not make:
+            self.skipTest("TOOLCHAIN_MISSING: make unavailable")
+        with tempfile.TemporaryDirectory(prefix="nk-lite-flags-") as tmp:
+            root = Path(tmp).as_posix()
+            objects = [f"{root}/lite-3ds/cube/arm/src/rt/{name}.o" for name in ("ge", "sched")]
+            command = [make, "-n", "-f", "mk/lite_3ds.mk", f"BUILD_ROOT={root}",
+                       f"PYTHON={Path(sys.executable).as_posix()}", *objects]
+            builds = [subprocess.run(command + flags, cwd=ROOT, capture_output=True,
+                                     text=True, timeout=180, check=True).stdout
+                      for flags in ([], ["LITE_GE_CFLAGS=-Os"])]
+        for name, level in (("ge", "-O2"), ("sched", "-Os")):
+            line = next(line for line in builds[0].splitlines() if f'-c "src/rt/{name}.c"' in line)
+            self.assertEqual([word for word in line.split() if word.startswith("-O")][-1], level, name)
+        stamps = [re.findall(r"\.lite-compile-[0-9a-f]+", build)[0] for build in builds]
+        self.assertNotEqual(stamps[0], stamps[1])
+
     def test_virtual_pad_latch_ignores_host_pump_order(self) -> None:
         assert CC is not None
         presenter = (ROOT / "src/platform/n3ds/lite_present.c").read_text(encoding="utf-8")
@@ -364,6 +441,53 @@ int main(void) {
             )
             subprocess.run([str(exe)], check=True)
 
+    def test_preemption_timer_runs_above_the_scheduler(self) -> None:
+        # Threads of equal priority on one core of the 3DS never interrupt each other, and there a
+        # smaller number is the stronger priority. The function as written, over a libctru stand-in.
+        assert CC is not None
+        code = (ROOT / "src/rt/sched.c").read_text(encoding="utf-8")
+        start = code.index("static int32_t s_sched_thread_priority;")
+        timer = code[start:code.index("\n}\n", start) + 3]
+        body = code[code.index("static int NK_THREAD_CALL sched_preempt_timer_main("):]
+        self.assertIn("sched_preempt_timer_above_scheduler();", body[:body.index("while (!s_preempt_timer_quit)")])
+        # The scheduler's priority must be read after it was raised: before that it is the program's
+        # own, and the timer would end up weaker than the scheduler. The start's lines as written.
+        begin = code.index("#if NK_HOST_THREADS\n", code.index("void sched_preempt_timer_start(void) {"))
+        begin = code.index("\n", begin) + 1
+        read = code[begin:code.index("    s_preempt_timer_mutex = nk_mutex_create();", begin)]
+        harness = r"""
+#define __3DS__ 1
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef int32_t s32;
+typedef int32_t Result;
+typedef uint32_t Handle;
+#define CUR_THREAD_HANDLE 0xFFFF8000u
+#define R_FAILED(r) ((r) < 0)
+static s32 asked;
+static Handle asked_for;
+static Result svcSetThreadPriority(Handle thread, s32 priority) { asked_for = thread; asked = priority; return 0; }
+static s32 scheduler_priority = 0x30;   /* as the program starts */
+static int s_host_long_sleep;
+static int sched_host_thread_raise(const char *which) { (void)which; scheduler_priority = 0x19; return 1; }
+static Result svcGetThreadPriority(s32 *out, Handle thread) { (void)thread; *out = scheduler_priority; return 0; }
+""" + timer + "static void scheduler_starts(void) {\n" + read + r"""}
+int main(void) {
+    scheduler_starts();
+    sched_preempt_timer_above_scheduler();
+    assert(asked_for == CUR_THREAD_HANDLE && asked == 0x18);
+    assert(s_host_long_sleep == 1);   /* the raise's answer is kept */
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as scratch:
+            src = Path(scratch) / "timer.c"
+            exe = Path(scratch) / ("timer.exe" if os.name == "nt" else "timer")
+            src.write_text(harness, encoding="utf-8")
+            subprocess.run([CC, "-std=c11", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
     def test_every_failing_exit_reaches_the_stop_screen(self) -> None:
         code = (ROOT / "src/platform/n3ds/lite_main.c").read_text(encoding="utf-8")
 
@@ -384,6 +508,18 @@ int main(void) {
         self.assertIn("aptMainLoop()", screen)
         # The title log device records the last named line for codes the screen does not know.
         self.assertIn("nk_lite_track_named(&named_line, bytes, size);", body("static ssize_t lite_log_write("))
+
+    def test_immediate_exit_stops_host_threads_before_releasing_memory(self) -> None:
+        code = (ROOT / "src/platform/n3ds/lite_main.c").read_text(encoding="utf-8")
+        start = code.index("_Noreturn void __wrap__Exit(")
+        body = code[start:code.index("\n}\n", start)]
+        body = re.sub(r"/\*.*?\*/|//[^\n]*", " ", body, flags=re.S)   # a call in a comment is no call
+        # _Exit skips atexit. A disc read must also end before finish_log unmounts RomFS.
+        self.assertLess(body.index("finish_log();"), body.index("__real__Exit(result);"))
+        for call in ("sched_preempt_timer_stop();", "sched_host_work_stop();", "sr_audio_cleanup();"):
+            with self.subTest(call=call):
+                self.assertIn(call, body)
+                self.assertLess(body.index(call), body.index("finish_log();"))
 
     def test_stop_screen_shows_the_code_and_waits_for_start(self) -> None:
         # lite_show_stop and lite_stop_if_failed as written, over libctru stand-ins that record
@@ -492,6 +628,115 @@ int main(void) {
             run = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertIn("LITE_STOP_SHOWN code=UNREGISTERED_NID: sceFoo 0x1234", run.stderr)
+
+    def test_bottom_screen_names_the_build_its_controls_and_how_to_quit(self) -> None:
+        # gui_init and the panel as written, over libctru stand-ins that record the bottom
+        # screen. The button rows are compared with the mapping the pad really uses.
+        assert CC is not None
+        code = (ROOT / "src/platform/n3ds/lite_present.c").read_text(encoding="utf-8")
+
+        def body(signature: str) -> str:
+            start = code.index(signature)
+            return code[start:code.index("\n}\n", start) + 3]
+
+        names = code[code.index("#ifdef SR_LITE_TITLE_DISC_ID\n#define LITE_PANEL_TITLE"):]
+        names = names[:names.index("#endif\n") + len("#endif\n")]
+        support = r"""
+#include "lite_frame.h"
+#include <assert.h>
+#include <inttypes.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#define GFX_BOTTOM 1
+#define GSP_BGR8_OES 1
+#define GSP_RGB565_OES 2
+#define GSPGPU_EVENT_VBlank0 0
+#define LITE_FAILURE 1
+#define R_FAILED(x) ((x) < 0)
+static int s_ready, s_quit, s_hid, s_gfx, s_display_hook, s_display_hooked;
+static NkLitePad s_pad;
+static int consoles, flushes, bottom_swaps, top_ok = 1, shutdowns;
+static uint8_t top[4];
+static char screen[2048];
+static int hidInit(void) { return 0; }
+static void lite_quit(const char *reason, int mode) { (void)reason; s_quit = mode; }
+static void gfxInit(int a, int b, bool vram) { assert(a == GSP_BGR8_OES && b == GSP_RGB565_OES && !vram); }
+static int lite_top_buffer(uint8_t **buffer) { *buffer = top; return top_ok; }
+static void nk_lite_vblank(void *arg) { (void)arg; }
+static void gspSetEventCallback(int event, void (*fn)(void *), void *ctx, bool once) {
+    (void)event; (void)fn; (void)ctx; (void)once;
+}
+static void lite_apt_hook(int event, void *arg) { (void)event; (void)arg; }
+static void aptHook(int *hook, void (*fn)(int, void *), void *arg) { (void)hook; (void)fn; (void)arg; }
+static void gui_shutdown(void) { shutdowns++; }
+static void consoleInit(int id, void *console) { assert(id == GFX_BOTTOM && !console && s_gfx); consoles++; }
+static void gfxFlushBuffers(void) { assert(screen[0]); flushes++; }
+static void gfxScreenSwapBuffers(int id, bool stereo) {
+    assert(id == GFX_BOTTOM && !stereo && flushes == 1);
+    bottom_swaps++;
+}
+static int screen_printf(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    size_t used = strlen(screen);
+    int n = vsnprintf(screen + used, sizeof screen - used, format, args);
+    va_end(args);
+    return n;
+}
+#define printf screen_printf
+"""
+        exercise = r"""
+#undef printf
+static void row(char key, uint32_t raw, uint32_t psp, const char *name) {
+    char line[48];
+    assert(nk_lite_buttons(raw) == psp);
+    snprintf(line, sizeof line, "\n%-16c%s\n", key, name);
+    assert(strstr(screen, line));
+}
+
+int main(void) {
+    gui_init("caption");
+    assert(s_ready && consoles == 1 && flushes == 1 && bottom_swaps == 1);
+    assert(strstr(screen, "Nakagawa Lite (Experimental)\n" EXPECTED_TITLE "\n"));
+    row('A', 1u << 0, NK_PSP_BTN_CIRCLE_BIT, "Circle");
+    row('B', 1u << 1, NK_PSP_BTN_CROSS_BIT, "Cross");
+    row('X', 1u << 10, NK_PSP_BTN_TRIANGLE_BIT, "Triangle");
+    row('Y', 1u << 11, NK_PSP_BTN_SQUARE_BIT, "Square");
+    assert(strstr(screen, "To quit, press START + SELECT together."));
+    assert(strstr(screen, "Sound is off in this build."));
+    /* libctru's console is 40 columns by 30 rows; a longer line would wrap. */
+    size_t rows = 0;
+    for (const char *line = screen; *line; ++rows) {
+        const char *end = strchr(line, '\n');
+        assert(end && end - line <= 40);
+        line = end + 1;
+    }
+    assert(rows < 30);
+    /* A second call while running draws nothing more, and a refused start shows no panel. */
+    gui_init("caption");
+    assert(consoles == 1);
+    s_ready = s_gfx = top_ok = 0;
+    gui_init("caption");
+    assert(s_quit && shutdowns == 1 && consoles == 1);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as scratch:
+            source = Path(scratch) / "panel.c"
+            exe = Path(scratch) / ("panel.exe" if os.name == "nt" else "panel")
+            source.write_text(support + names + body("static void lite_show_panel(void)") +
+                              body("void gui_init(") + exercise, encoding="utf-8")
+            for flags, title in (([], "GU Cube (PSPSDK sample)"),
+                                 (['-DSR_LITE_TITLE_DISC_ID="TEST01234"'], "TEST01234")):
+                with self.subTest(title=title):
+                    build = subprocess.run(
+                        [CC, "-std=c11", "-Wall", "-Wextra", "-Werror", *flags,
+                         f'-DEXPECTED_TITLE="{title}"', "-I", str(ROOT / "src/platform/n3ds"),
+                         str(source), "-o", str(exe)], capture_output=True, text=True)
+                    self.assertEqual(build.returncode, 0, build.stderr[-4000:])
+                    run = subprocess.run([str(exe)], capture_output=True, text=True)
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_only_completed_frame_intervals_are_averaged(self) -> None:
         assert CC is not None

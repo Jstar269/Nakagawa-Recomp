@@ -396,6 +396,10 @@ class SharedHarnessStubTests(unittest.TestCase):
     # One definition of each kind the two programs used to repeat.
     SHARED = (
         "volatile int g_sr_vram_read_pending;",
+        # Codegen emits a call to each for a `cache` instruction, so a harness whose module has one
+        # does not link without them (form-sweep-selftest, #5732).
+        "void sr_dcache_line_notify_gpu(uint32_t addr) {",
+        "void sr_dcache_all_notify_gpu(void) {",
         "uint32_t sched_current_uid(void) {",
         "uint64_t snapshot_runner_ticks_ns(void) {",
         "void sr_note_mem_write(uint32_t addr, uint32_t width, uint32_t val, uint32_t pc) {",

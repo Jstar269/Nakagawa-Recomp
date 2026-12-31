@@ -115,6 +115,26 @@ def _issue_number_literal_failures(rel_path: str, source: str) -> list[str]:
     return failures
 
 
+#: The player calls the machine it runs on "this device", whatever that is (#4319). "A computer" or
+#: "your computer" is another one, where a game is built.
+_THIS_PC_RE = re.compile(r"\b(?:this PC|your PC|this computer|the computer|PC LIMITED)\b", re.I)
+_C_STRINGS_RE = re.compile(r'"(?:\\.|[^"\\])*"(?:[\s\\]*"(?:\\.|[^"\\])*")*')
+
+
+def _device_word_failures(rel_path: str, source: str) -> list[str]:
+    """Each C string of source that calls the device a PC, as path:line: words."""
+    # Comments and characters blank, their lines kept; the pieces of one literal are joined.
+    text = _C_TOKEN_RE.sub(
+        lambda t: t[0] if t[0].startswith('"') else "\n" * t[0].count("\n") + " ", source)
+    failures: list[str] = []
+    for literal in _C_STRINGS_RE.finditer(text):
+        words = "".join(piece[1:-1] for piece in _C_TOKEN_RE.findall(literal[0]))
+        if _THIS_PC_RE.search(words):
+            line = text.count("\n", 0, literal.start()) + 1
+            failures.append(f"{rel_path}:{line}: {words}")
+    return failures
+
+
 def _python_non_docstring_literals(path: Path) -> list[tuple[int, str]]:
     source = path.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(path))
@@ -282,6 +302,43 @@ class NkCoreTests(unittest.TestCase):
             ["src/player/x.c: draw_issue_links"],
         )
 
+    def test_the_device_word_rule_reads_what_a_person_sees(self) -> None:
+        cases = {
+            "a literal": ('f("Runs on this PC.");', 1),
+            "a literal in two pieces": ('f("Copied to your "\n  "PC; done.");', 1),
+            "a macro over two lines": ('#define TEXT "It stays on " \\\n    "this computer."', 1),
+            "the word computer": ('f("Restart the computer.");', 1),
+            "the speed readout": ('f("PC LIMITED");', 1),
+            "the device": ('f("Runs on this device.");', 0),
+            "another computer": ('f("Build it again on your computer, or on a computer.");', 0),
+            "two literals": ('f("your ", "PC");', 0),
+            "a comment": ("/* on this PC */ f('\"'); // your PC", 0),
+        }
+        for name, (source, count) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(len(_device_word_failures("src/player/x.c", source)), count)
+
+    def test_the_player_calls_its_machine_this_device(self) -> None:
+        """#4319: the same words on a desktop, a handheld, a TV and a phone, in the launcher, the
+        game, the build, the installer and the problem report. No list of exceptions."""
+        root = Path(__file__).resolve().parents[1]
+        failures: list[str] = []
+        for folder in ("src/player", "src/core", "src/ui", "src/rt", "android/app/src"):
+            for path in sorted((root / folder).rglob("*")):
+                rel = path.relative_to(root).as_posix()
+                if path.suffix not in {".c", ".h", ".inc", ".java"} or "h264_ffmpeg" in rel \
+                        or "selftest" in rel or "player_ui_test" in rel:
+                    continue
+                failures += _device_word_failures(rel, path.read_text(encoding="utf-8"))
+        for name in ("android/app/src/main/res/values/strings.xml", "recomplauncher.json"):
+            failures += [f"{name}: {line.strip()}" for line in
+                         (root / name).read_text(encoding="utf-8").splitlines() if _THIS_PC_RE.search(line)]
+        for path in [root / "tools/nk_cli.py", root / "tools/stage_install.py",
+                     root / "tools/linux_portable.py", root / "tools/verify_installer.py", *sorted((root / "tools/nk_core").glob("*.py"))]:
+            failures += [f"{path.name}:{line}: {words}" for line, words in
+                         _python_non_docstring_literals(path) if _THIS_PC_RE.search(words)]
+        self.assertEqual(failures, [])
+
     def test_user_facing_text_does_not_cite_issue_numbers(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
         failures: list[str] = []
@@ -329,12 +386,12 @@ class NkCoreTests(unittest.TestCase):
         # Failing before: an encrypted program stopped bring-up with a bare failure code, a
         # running game that hit the launch limit read as an unexplained failure, and the
         # decryption message said Nakagawa does not decrypt games (the player does).
-        def summary(failure_class: str, **extra: object) -> str:
+        def summary(failure_class: str, *, no_decrypt: bool = False, **extra: object) -> str:
             report: dict[str, Any] = {
                 "preflight_checks": [], "failure_class": failure_class,
                 "issue_numbers": [308], "reached_stage": "inspect"}
             report.update(extra)
-            text: str = nk_cli._bringup_human_summary(report)
+            text: str = nk_cli._bringup_human_summary(report, no_decrypt=no_decrypt)
             return text
 
         decrypt = summary("GUEST_MODULE_DECRYPTION_REQUIRED")
@@ -345,6 +402,13 @@ class NkCoreTests(unittest.TestCase):
             self.assertNotIn("--decrypt-with-disc-check", text)
             self.assertNotIn("open this disc in the player", text)
             self.assertIn("named above", text)
+            self.assertIn("--user-data-root", text)
+        # With --no-decrypt no check ran and nothing is named above (#5957).
+        for failure_class in ("EXECUTABLE_UNSUPPORTED", "GUEST_MODULE_DECRYPTION_REQUIRED"):
+            text = summary(failure_class, no_decrypt=True)
+            self.assertNotIn("disc check", text)
+            self.assertNotIn("named above", text)
+            self.assertIn("decrypted nothing (--no-decrypt)", text)
             self.assertIn("--user-data-root", text)
         running = summary("LAUNCH_TIMEOUT", reached_stage="launch",
                           presentation={"frame_submissions": 310})
@@ -397,6 +461,55 @@ class NkCoreTests(unittest.TestCase):
 
         self.assertEqual(registry.lookup_by_disc_id("TEST00001"), narrowed)
         self.assertIsNone(registry.lookup_by_disc_id("TEST00002"))
+
+    def _local_manifest(self, folder: Path, name: str, disc_id: str) -> None:
+        manifest = _legacy_retail_manifest()
+        manifest["id"] = f"local-{disc_id.lower()}"
+        manifest["disc"] = {"id": disc_id, "region": "OTHER", "revision_policy": "exact-disc-id"}
+        (folder / name).write_text(json.dumps(manifest), encoding="utf-8")
+
+    def test_a_deeply_nested_local_manifest_does_not_hide_the_next_one(self) -> None:
+        folder = self.temp_dir / "manifests"
+        folder.mkdir()
+        (folder / "a.json").write_text("[" * 100_000 + "]" * 100_000, encoding="utf-8")
+        self._local_manifest(folder, "b.json", "ULUS90001")
+        registry = TitleRegistry(include_defaults=False)
+        registry.load_local_manifests(folder)
+        self.assertIsNotNone(registry.lookup_by_disc_id("ULUS90001"))
+
+    def test_local_manifests_stop_at_the_players_limit_in_byte_order(self) -> None:
+        """The player loads eight (NK_TITLE_MAX_OVERLAYS). A refused file takes no place."""
+        folder = self.temp_dir / "manifests"
+        folder.mkdir()
+        (folder / "A.json").write_text("{}", encoding="utf-8")
+        # "Z.JSON" sorts before every lower-case name, as strcmp puts it in the player.
+        names = ["Z.JSON", *(f"m{i}.json" for i in range(8))]
+        for i, name in enumerate(names):
+            self._local_manifest(folder, name, f"ULUS9000{i}")
+        registry = TitleRegistry(include_defaults=False)
+        registry.load_local_manifests(folder)
+        self.assertEqual([registry.lookup_by_disc_id(f"ULUS9000{i}") is not None for i in range(9)],
+                         [True] * 8 + [False])
+        self.assertEqual(registry.profile_refusal_for_disc("ULUS90008"),
+                         "m7.json: skipped, at most 8 title manifests are loaded")
+        self.assertIsNone(registry.profile_refusal_for_disc("ULUS90007"))
+
+    def test_a_later_local_manifest_replaces_the_same_title(self) -> None:
+        """As in the player: the later file wins, both files count, and loading the folder
+        again changes nothing."""
+        folder = self.temp_dir / "manifests"
+        folder.mkdir()
+        self._local_manifest(folder, "m0 - Copy.json", "ULUS90000")
+        for i in range(8):
+            self._local_manifest(folder, f"m{i}.json", f"ULUS9000{i}")
+        registry = TitleRegistry(include_defaults=False)
+        for _ in range(2):
+            registry.load_local_manifests(folder)
+            self.assertEqual([registry.lookup_by_disc_id(f"ULUS9000{i}") is not None for i in range(8)],
+                             [True] * 7 + [False])
+            self.assertIsNone(registry.profile_refusal_for_disc("ULUS90000"))
+            self.assertEqual(registry.profile_refusal_for_disc("ULUS90007"),
+                             "m7.json: skipped, at most 8 title manifests are loaded")
 
     def test_iso_inspection_success(self) -> None:
         iso_file = self.temp_dir / "test_game.iso"
@@ -912,7 +1025,12 @@ class NkCoreTests(unittest.TestCase):
         self.assertEqual(env["SR_BOOT_PATH"], "disc0:/PSP_GAME/SYSDIR/EBOOT.OLD")
         self.assertEqual(env["SR_FPS_CAP"], "60")
         self.assertEqual(env["SR_GPU_GE"], "1")
-        self.assertEqual(env["SR_DEBUG"], "0x20")
+        # Benchmark records performance figures, as the tools/nk_manager.ps1 profile does, and
+        # logs nothing else (#5399). Failing before: SR_DEBUG was 0x20, which logs every file operation.
+        self.assertEqual(env["SR_DEBUG"], "0")
+        self.assertEqual(env["SR_PERF"], "1")
+        self.assertEqual(env["SR_PERF_CSV"], str(self.temp_dir / "logs" / "perf.csv"))
+        self.assertEqual(env["SR_PERF_JSON"], str(self.temp_dir / "logs" / "perf.json"))
 
         # src/rt/driver.c takes image mode as
         #   --image <image> <base-hex> <entry-hex> <ref-trace> <out-trace> [--sched]
@@ -1656,6 +1774,44 @@ class GenericLauncherHostileTests(unittest.TestCase):
             RuntimeLauncher(repo_root=self.temp_dir).build_launch_plan(game_dir)
         self.assertIn("object", str(cm.exception))
 
+    def test_a_repeated_session_key_is_refused(self) -> None:
+        _write_title_runtime(self.temp_dir, self.TITLE2_GAME, exe_ext=".exe")
+        game_dir = self._game_dir({})
+        for body, reason in (
+            (f'{{"title_id": "synthetic-allegrex-v1", "title_id": "{self.TITLE2}"}}', "duplicate.*title_id"),
+            ("[" * 100_000, "unreadable"),
+        ):
+            with self.subTest(reason=reason):
+                (game_dir / "manifest.json").write_text(body, encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeLaunchError, reason):
+                    RuntimeLauncher(repo_root=self.temp_dir).build_launch_plan(game_dir)
+
+    def test_an_empty_value_of_the_wrong_type_is_refused(self) -> None:
+        _write_title_runtime(self.temp_dir, self.TITLE2_GAME, exe_ext=".exe")
+        values: tuple[object, ...] = ([], {}, 0, False)
+        for field in ("iso_path", "boot_executable", "selected_executable"):
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    message = self._error(self._title2_manifest(**{field: value}))
+                    self.assertIn(f"'{field}' must be a string", message)
+
+    def test_a_relative_iso_path_is_refused_by_name(self) -> None:
+        """#3653: never probed against the working directory, and never replaced by the
+        prepared folder's own image."""
+        _write_title_runtime(self.temp_dir, self.TITLE2_GAME, exe_ext=".exe")
+        data = self._title2_manifest(iso_path=self.iso.name)
+        fallback = self._game_dir(data) / "disc" / "game.iso"
+        fallback.parent.mkdir()
+        fallback.write_bytes(b"iso")
+        cwd = os.getcwd()
+        try:
+            os.chdir(self.temp_dir)
+            message = self._error(data)
+        finally:
+            os.chdir(cwd)
+        self.assertIn("'iso_path' must be a full path", message)
+        self.assertIn(self.iso.name, message)
+
     # Hostile 10: moving the repository root or the process cwd never changes
     # the selected identity or its addresses; it only changes where a
     # correctly identified runtime can be found (or reports it missing).
@@ -1755,6 +1911,40 @@ class GenericLauncherHostileTests(unittest.TestCase):
         with self.assertRaises(RuntimeLaunchError) as cm:
             public_only.build_launch_plan(self._game_dir(data, name="LEGACY"))
         self.assertIn("No title profile", str(cm.exception))
+
+
+    def test_the_launch_command_knows_the_users_own_manifests(self) -> None:
+        """#3653: a title that only <user data>/manifests holds is planned like a built-in one."""
+        # Beside the checkout, never in it: the command refuses a data folder inside it.
+        user_root = Path(tempfile.mkdtemp(prefix="nk_launch_user_data_"))
+        self.addCleanup(shutil.rmtree, user_root, ignore_errors=True)
+        (user_root / "manifests").mkdir()
+        (user_root / "manifests" / "own.json").write_text(
+            json.dumps(_legacy_retail_manifest()), encoding="utf-8")
+        exe, _ = _write_title_runtime(self.temp_dir, "hst", exe_ext=".exe")
+        args = argparse.Namespace(
+            game_dir=str(self._game_dir({"disc_id": "UCES01402"}, name="OWN")), profile="Standard",
+            fps_cap=-1, software=False, user_data_root=user_root)
+        out, err = io.StringIO(), io.StringIO()
+        with (patch.object(nk_cli, "ROOT", self.temp_dir), redirect_stdout(out),
+              patch.object(sys, "stderr", err)):
+            status = nk_cli.cmd_launch(args)
+        self.assertEqual((status, err.getvalue()), (0, ""))
+        self.assertIn(f"Executable: {exe}", out.getvalue())
+
+        # A refused manifest is named with its reason, not only as a missing title.
+        refused = _legacy_retail_manifest()
+        refused["disc"]["region"] = "MOON"
+        (user_root / "manifests" / "own.json").write_text(json.dumps(refused), encoding="utf-8")
+        for session in ({"disc_id": "UCES01402"},
+                        {"disc_id": "UCES01402", "title_id": refused["id"]}):
+            args.game_dir = str(self._game_dir(session, name="OWN"))
+            err = io.StringIO()
+            with (patch.object(nk_cli, "ROOT", self.temp_dir), redirect_stdout(io.StringIO()),
+                  patch.object(sys, "stderr", err)):
+                self.assertEqual(nk_cli.cmd_launch(args), 1)
+            self.assertIn("No title profile for disc 'UCES01402'", err.getvalue())
+            self.assertRegex(err.getvalue(), r"Its manifest was refused: own\.json: .*region")
 
 
 #: What nk_launch.c links beyond the launcher core: it starts a homebrew program from its
@@ -2544,6 +2734,61 @@ class BoundedLibraryJsonTests(unittest.TestCase):
         self.assertEqual(sorted(item.name for item in self.temp_dir.iterdir()), sorted(["locks", path.name]))
         self.assertEqual(GameLibrary.load(path).count(), 1)
 
+    def test_a_library_the_system_will_not_show_is_not_an_empty_one(self) -> None:
+        # Review of the launcher bundle, finding 12, the same fault in the tools: the loader
+        # asked only whether a file is there, and "no" also answered refused access and a name
+        # that is no file. That read as an empty library, and a save then wrote one game where
+        # the player's library was.
+        path = self.temp_dir / "library.json"
+        path.mkdir()
+        with self.assertRaisesRegex(ValueError, "library JSON is unreadable"):
+            GameLibrary.load(path)
+        lib = GameLibrary(storage_file=path)
+        lib.add_or_update_game(LibraryGameRecord(
+            disc_id="TEST80003", title_name="Synthetic", iso_path="synthetic.iso",
+        ))
+        with self.assertRaisesRegex(ValueError, "library JSON is unreadable"):
+            lib.save()
+        self.assertTrue(path.is_dir())
+        path.rmdir()
+
+        # The system refuses to say whether the file is there.
+        path.write_text(self._library_text(self._record()), encoding="utf-8")
+        before = path.read_bytes()
+        real_stat = os.stat
+
+        def refused(target, *args, **kwargs):
+            if os.fspath(target) == os.fspath(path):
+                raise PermissionError(13, "Permission denied", os.fspath(path))
+            return real_stat(target, *args, **kwargs)
+
+        with patch("nk_core.library.os.stat", side_effect=refused):
+            with self.assertRaisesRegex(ValueError, "library JSON is unreadable"):
+                GameLibrary.load(path)
+            with self.assertRaisesRegex(ValueError, "library JSON is unreadable"):
+                lib.save()
+        self.assertEqual(path.read_bytes(), before)
+
+        # Another program holds the file while it is saved: nothing is written over it.
+        import nk_core.library as library_module
+        real_read = library_module.read_bounded_json
+
+        def held(target, **limits):
+            if Path(target) == path:
+                raise PermissionError(13, "The file is in use", os.fspath(path))
+            return real_read(target, **limits)
+
+        with patch("nk_core.library.read_bounded_json", side_effect=held):
+            with self.assertRaisesRegex(ValueError, "library JSON is unreadable"):
+                lib.save()
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(GameLibrary.load(path).count(), 1)
+        # Missing is still an empty library, and the first save writes it.
+        path.unlink()
+        self.assertEqual(GameLibrary.load(path).count(), 0)
+        lib.save()
+        self.assertEqual(GameLibrary.load(path).count(), 1)
+
     def test_save_never_replaces_a_library_a_newer_player_wrote(self) -> None:
         # Rewriting a newer file as schema 1 would drop whatever the newer schema
         # added; the native writer refuses it the same way (nk_user_data_schema.h).
@@ -2569,8 +2814,34 @@ class BoundedLibraryJsonTests(unittest.TestCase):
         self.assertEqual(entry["boot_executable"], "BOOT.BIN")
         self.assertEqual(entry["title_id"], "synthetic_one")
 
-    def test_v002_and_v003_player_libraries_round_trip(self) -> None:
-        for release in ("v0.0.2", "v0.0.3"):
+    def test_every_listed_release_has_a_user_data_set_the_tests_load(self) -> None:
+        # The table in tests/fixtures/user_data/README.md lists the releases (docs/PREVIEW_RELEASE.md
+        # adds a row for each). A release listed there without its files, files without a row, and a
+        # set the native tests never load all fail here, by name.
+        root = REPO_ROOT / "tests" / "fixtures" / "user_data"
+        names = ("input_profile.json", "library.json", "settings.json")
+        rows = re.findall(r"^\| `(v\d+\.\d+\.\d+)/([a-z_]+\.json)` \|", (root / "README.md").read_text(encoding="utf-8"),
+                          re.MULTILINE)
+        listed = sorted({release for release, _name in rows})
+        self.assertIn("v0.0.4", listed)
+        self.assertEqual(sorted(rows), [(release, name) for release in listed for name in names])
+        on_disk = [(path.parent.name, path.name) for path in root.glob("v*/*")]
+        self.assertEqual(sorted(on_disk), sorted(rows))
+        profile_test = (REPO_ROOT / "tests" / "native" / "test_input_profile.c").read_text(encoding="utf-8")
+        state_test = (REPO_ROOT / "tests" / "native" / "test_player_state.c").read_text(encoding="utf-8")
+        for release in listed:
+            with self.subTest(release=release):
+                self.assertIn(f'versioned_profile_case("tests/fixtures/user_data/{release}/input_profile.json"', profile_test)
+                if release == "v0.0.1":
+                    continue  # its settings and library cases have checks of their own
+                self.assertIn(f'test_preview_settings(app, "{release}"', state_test)
+                self.assertIn(f'test_preview_library(&library, &reloaded, "{release}"', state_test)
+
+    def test_player_libraries_since_v002_round_trip(self) -> None:
+        releases = sorted(path.name for path in (REPO_ROOT / "tests" / "fixtures" / "user_data").glob("v*"))
+        releases.remove("v0.0.1")  # other games: test_v001_player_library_reads_through_the_cli_route
+        self.assertIn("v0.0.4", releases)
+        for release in releases:
             with self.subTest(release=release):
                 fixture = REPO_ROOT / "tests" / "fixtures" / "user_data" / release / "library.json"
                 original = fixture.read_bytes()

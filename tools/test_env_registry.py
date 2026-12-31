@@ -300,6 +300,61 @@ class EnvRegistryTests(unittest.TestCase):
         self.assertEqual(len(names), len(set(names)), "duplicate row")
         self.assertEqual(names, sorted(names), "rows must stay sorted by name")
 
+    def test_a_variable_that_runs_a_game_unattended_never_gets_a_message_box(self):
+        """The runtime's one message box holds the scheduler's thread, so a run that ends, drives
+        or answers itself must never open it (src/rt/dialog_ui.h, dialog_ui_unwatched_env and
+        dialog_ui_automation_env). Every name on those lists is a registry row, and every row
+        whose name says exit, script, replay, record, load or save at a point, headless or no
+        input is on one of them or is exempted here by name, so a new such variable is not
+        forgotten."""
+        rule = (RT / "dialog_ui.h").read_text(encoding="utf-8")
+        macro = rule.split("#define DIALOG_UI_UNWATCHED_ENV(X)", 1)[1].split("static inline", 1)[0]
+        unwatched = set(re.findall(r'X\("(SR_[A-Z0-9_]+)"\)', macro))
+        automation = set(re.findall(
+            r'"(SR_[A-Z0-9_]+)"',
+            rule.split("static inline int dialog_ui_automation_env(void) {", 1)[1].split("\n}\n", 1)[0]))
+        automation.discard("SR_RECORD_PLAYED")   # what makes a recording a person's
+        self.assertEqual(len(unwatched), 12)
+        self.assertEqual(len(automation), 6)
+        names = {e["name"] for e in self.entries}
+        self.assertEqual((unwatched | automation) - names, set())
+        self.assertEqual(unwatched & automation, set())
+        looks_unattended = re.compile(
+            r"_EXIT$|_EXIT_AT_|SCRIPT$|^SR_REPLAY$|^SR_RECORD$|^SR_PAD$|^SR_LOADSTATE$|_AT$|^SR_HEADLESS|NOINPUT"
+            r"|^SR_PERF_|^SR_DETERMINISTIC_|_SELECT$|^SR_VIDEOREC_START$")
+        exempt = {
+            "SR_ROUTE_NO_EXIT": "keeps a failed route's process running; it ends no run",
+            "SR_DETERMINISTIC_SLICE_US": "a size for the deterministic clock, which is itself listed",
+            "SR_PERF_AB": "chooses what SR_PERF_WINDOWS measures; such a run is a scripted route",
+            "SR_PERF_CSV": "counters a person's run may write as well; it ends nothing",
+            "SR_PERF_JSON": "the performance report's path; it ends nothing",
+            "SR_PERF_RUN_ID": "a label for the performance report",
+            "SR_PERF_WINDOWS": "route step ranges: only a scripted route has them",
+        }
+        self.assertEqual(set(exempt) - names, set())
+        missed = sorted(name for name in names
+                        if looks_unattended.search(name) and name not in unwatched | automation | set(exempt))
+        self.assertEqual(missed, [], "add to DIALOG_UI_UNWATCHED_ENV in src/rt/dialog_ui.h, or exempt with a reason")
+
+    def test_a_session_a_person_records_is_tested_as_the_launcher_starts_it(self):
+        """The launcher records a person's play with SR_RECORD, SR_RECORD_PLAYED=1 and the
+        deterministic clock together, and that person must still get the message box
+        (dialog_ui_unwatched_env). dialog-ui-selftest sets a table for that start; it must be what
+        src/core/nk_launch.c sets. The two cannot share one list: the launcher is not part of the
+        runtime's sources, and the selftest is built from src/rt alone."""
+        launch = (SRC / "core" / "nk_launch.c").read_text(encoding="utf-8")
+        block = launch.split("/* Record this run while a person plays it", 1)[1]
+        block = block.split("if (session->config.record_path[0]) {", 1)[1].split("\n    }\n", 1)[0]
+        launcher = dict(re.findall(r'"(SR_[A-Z0-9_]+)=([^"%]*)"', block))
+        self.assertIn('"SR_RECORD=%s"', block)
+        selftest = (NATIVE_TESTS / "dialog_ui_selftest.c").read_text(encoding="utf-8")
+        table = selftest.split("k_launcher_recorded_play[] = {", 1)[1].split("};", 1)[0]
+        tested = dict(re.findall(r'\{ "(SR_[A-Z0-9_]+)", "([^"]*)" \}', table))
+        self.assertEqual(tested.pop("SR_RECORD"), "run.nkrec")
+        self.assertEqual(tested, launcher)
+        self.assertEqual(launcher.get("SR_RECORD_PLAYED"), "1")
+        self.assertEqual(launcher.get("SR_DETERMINISTIC_CLOCK"), "1")
+
     def test_every_name_the_runtime_reads_has_a_row(self):
         missing = sorted(
             name for name in self.used
@@ -308,6 +363,16 @@ class EnvRegistryTests(unittest.TestCase):
         )
         self.assertEqual(missing, [], "read in the runtime but missing from src/rt/env_registry.h: %s"
                          % ", ".join(missing))
+
+    def test_the_game_title_is_never_read_in_the_code_page(self):
+        """The launcher hands SR_GAME_TITLE over as Unicode; on Windows the narrow getenv gives the
+        PC's code page, and the title loses its accented and Japanese letters (#5636)."""
+        narrow = re.compile(r'(?<!\w)(?:secure_)?getenv\s*\(\s*"SR_GAME_TITLE"')
+        for path in source_files():
+            if path.parent == NATIVE_TESTS:
+                continue
+            with self.subTest(file=reader_name(path)):
+                self.assertIsNone(narrow.search(path.read_text(encoding="utf-8", errors="replace")))
 
     def test_runtime_linked_core_files_are_scanned(self):
         """The input profile's switches are read in src/core, which the runtime links."""

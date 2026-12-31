@@ -3,7 +3,7 @@
 Status: CURRENT. This guide explains what the native player needs to play a PSP
 game you own, what it does for you, and its current limits.
 
-> **Which version is this?** These pages describe the development version (`main`), so a feature described here may be newer than the latest release. To read the pages as they were at a release, pick that release's tag in the branch menu on GitHub, for example [`v0.0.4`](https://github.com/Jstar269/Nakagawa-Recomp/tree/v0.0.4/docs).
+> **Which version is this?** These pages describe the development version (`main`), so a feature described here may be newer than the latest release. To read the pages as they were at a release, pick that release's tag in the branch menu on GitHub, for example [`v0.1.0`](https://github.com/Jstar269/Nakagawa-Recomp/tree/v0.1.0/docs).
 
 ## Status of retail games
 
@@ -49,7 +49,7 @@ Importing a disc doesn't change its status. On the library card and the title pa
 
 Before you add a game, you can check that Nakagawa runs on your PC. When the
 showcase demos come with your copy of the player, the library lists them in
-their own **Test this PC** row, apart from your games. On Windows,
+their own **Test this device** row, apart from your games. On Windows,
 [Your first game](FIRST_GAME.md) checks the download and tests the demos, with
 the keyboard and controller controls; [`SHOWCASE.md`](SHOWCASE.md) has the demos' own detail.
 
@@ -62,15 +62,16 @@ player first decrypts the game's program from your own disc, on your PC. Buildin
 toolchain: CPython, GCC and GNU Make. The full Windows release ZIP carries its pinned tools.
 On Windows, a build that supports the optional tool download can ask for consent when tools are missing.
 Linux uses the system tools instead ([`SETUP.md`](SETUP.md)). Many games still stop at a
-named limit, when the package is built or when the game first starts ([whole library](COMPATIBILITY.md#whole-library),
-[#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)).
+named limit, when the package is built or when the game first starts
+([whole library](COMPATIBILITY.md#whole-library)).
 
 ## What the player does automatically
 
 1. Add the ISO: drag it into the player window, or click **START SETUP WIZARD**
    (on an empty library) or the **Add a disc image you own** card at the end of
    your games. Re-adding the same image can reuse the files already unpacked from it.
-   A different image with the same disc ID, revision and size is not necessarily the same copy.
+   If you move a disc image and add it again, the player and `bringup` keep one card once
+   the checksums match. Two images with the same disc ID but different checksums keep separate cards.
 2. The player reads the disc's own `PARAM.SFO` to find the game's title and disc ID.
    When it starts, the player also loads every title manifest in `<user data>/manifests`
    (up to 8, in alphabetical order), so a game described by a manifest you added
@@ -227,7 +228,7 @@ A plain copy you put in the folder yourself is always used and never replaced.
 
 A PSN release of a UMD game (an `EBOOT.PBP` from the PlayStation Store whose
 game is a disc image inside the package) can be added like a disc: pick the
-`EBOOT.PBP`. The player turns it back into its disc image once, on this PC, in
+`EBOOT.PBP`. The player turns it back into its disc image once, on this device, in
 `<user data>/discs/<DISC_ID>/<DISC_ID>.iso`, checks that the result is a valid
 disc image whose disc ID matches the package, and then adds that image exactly as
 if you had picked it. The conversion shows progress and can be cancelled. Reusing
@@ -245,18 +246,24 @@ aren't supported.
 PSP homebrew (programs the community wrote, with no game from a shop in them) is added the same way: pick its
 `EBOOT.PBP`. The player accepts unencrypted homebrew, which needs no keys, and signed homebrew, whose encrypted
 program it decrypts with the built-in game tables as it does a disc's. The player writes a small disc image
-from the package once, on this PC, in `<user data>/discs/<key>/<key>.iso`, holding the program and its icon, and
+from the package once, on this device, in `<user data>/discs/<key>/<key>.iso`, holding the program and its icon, and
 adds that image as if you had picked it. The folder the `EBOOT.PBP` is in comes with it, copied beside the image
 (`<key>.ms0`): the program runs from `ms0:/PSP/GAME/<folder>/` on the launch's Memory Stick, so it finds its files.
 Desktop packages normally use the [shared Memory Stick](SETUP.md#your-saves-the-shared-memory-stick).
 On that stick, Nakagawa refuses to start if the same `PSP/GAME` folder is identified as another program's or
-its ownership check fails. The player can copy in missing files from the sidecar on a start.
+its ownership check fails; the details name the folder and, when its `EBOOT.PBP` gives a title, the program that
+has it. The player can copy in missing files from the sidecar on a start.
 If a release changes only files beside the program, first back up the original program folder and its saves.
 Then copy the changed files into the program folder and pick its `EBOOT.PBP` again. The next start can replace
 files it seeded that the program left unchanged, while keeping the files the program changed or wrote.
 A release whose program changed is another title, with its own key and
-its own library entry. On a shared stick, an existing program can still own the same folder name. A program added
-before its folder came along stops with a message asking you to pick it again.
+its own library entry. Picked from the same folder as the version before, it takes over that version's `PSP/GAME`
+folder the same way: files Nakagawa put there are replaced, and what the program wrote stays. While both versions are
+in the library, that folder is shared by both: removing one of them with its saves leaves it, and so does restoring a
+backup. A program picked from another folder is another program, even if its `PSP/GAME` folder would have the same
+name. A program added
+before its folder came along stops with a message asking you to pick it again. Until then Nakagawa can't tell which
+folder on the Memory Stick is its own, so removing other homebrew with its saves leaves those folders there.
 Keep each program in its own folder, as `PSP/GAME/<folder>/` on a PSP's Memory Stick has it, and named
 `EBOOT.PBP` in capitals, the one name a PSP starts a program from; a package with another name is refused with
 a message saying so. The key is made from the program and its title, so the same homebrew is
@@ -264,8 +271,7 @@ the same game wherever you add it from, and the library shows it as **Beta / uno
 one folder: the same `EBOOT.PBP` picked in a second folder stops with a message naming the first folder,
 when it is known, and what clears the stop, which is removing the title with **Also delete the decrypted files and disc copy**
 ticked or, once the title has left the library, **Delete kept copy** on the message. Either way the files the
-program wrote on its Memory Stick stay; files an earlier start put there then count as the program's own and
-are kept, also when a later release changes them. Two different
+program wrote on its Memory Stick stay. Two different
 programs can, very rarely, get the same key: the second is then refused by name, and nothing of the first
 is replaced. Homebrew is
 **Experimental**: nobody has checked a program unless [`COMPATIBILITY.md`](COMPATIBILITY.md#homebrew-limits)
@@ -294,33 +300,80 @@ It matches the `.json` extension case-insensitively. For non-experimental librar
 eight-overlay cap. Use lowercase `.json` so both tools can find the file on case-sensitive systems.
 Experimental entries require the manifest from their saved profile.
 
+## Authentic limits
+
+Authentic comes close to a PSP, but a few things still differ. The log lists them at the start of each run, in lines
+that begin with `AUTHENTIC:`.
+
+**Colours.** With Vulkan, a colour can be one or two steps off in these tests:
+
+- Blending colours — `b-sa-isa`, `b-dc-sc`, `b-idc-isc`, `b-da-ida`, `b-sub-sa-fix`, `b-rsub-sa-isa`.
+- Mixing a texture with a colour — `tf-mod-rgb`, `tf-mod-rgb-x2`, `tf-mod-rgba`, `tf-mod-rgba-x2`,
+  `tf-dec-rgba`, `tf-dec-rgba-x2`, `tf-bld-rgb`, `tf-bld-rgb-x2`, `tf-bld-rgba`, `tf-bld-rgba-x2`,
+  `tf-mod-rgba-1`, `tfa-mod-rgba`, `tfa-bld-rgba`, `tfa-add-rgba`.
+- Highlights on a texture — `sp-one`.
+- Blending compressed textures — `al-dxt1`, `al-dxt3`, `al-dxt5-a`, `al-dxt5-b`.
+
+**Speed.** The processor and the graphics chip don't keep a PSP's exact timing. `SR_GE_TIMING=1` turns that on for the
+graphics chip. Reading from the Memory Stick takes no extra time, and the times for reading a disc are estimates.
+
+When Vulkan can't draw something and the software renderer takes over, the log gives each reason once. Enhanced and
+Ace don't write these lines.
+
 ## Graphics presets
 
 **Settings > Enhanced > Graphics preset** picks a set of display settings and up to three Enhanced options in one choice. A
-preset is used only when a game plays in Enhanced or Ace. In Authentic, a game always runs with your own **Resolution**,
-**Scaling**, **VSync** and **Game fullscreen** settings, whatever the preset, because a larger render scale also
-changes what the game can copy from its own screen, such as a save picture. Choosing a preset doesn't change those
-settings. Changing **Resolution**, **Scaling** or **VSync** yourself, or **Game fullscreen** under Handheld (the one
-preset that sets it), sets the preset back to **Custom**, which uses your settings everywhere.
+preset is used only when a game plays in Enhanced or Ace. In Authentic, a game always draws at the PSP's own 480x272,
+because a larger picture also changes what the game can copy from its own screen, such as a save picture. **Resolution**
+counts in Enhanced and Ace. **Scaling**, **VSync** and **Game fullscreen** are your own settings in Authentic too,
+whatever the preset. Choosing a preset doesn't change any of them. Changing **Resolution**, **Scaling** or **VSync**
+yourself, or **Game fullscreen** under Handheld (the one preset that sets it), sets the preset back to **Custom**, which
+uses your settings everywhere.
+
+Up to v0.1.0, Authentic used your **Resolution**. If you played in Authentic at 2x or more, the update moves the library,
+or the one game, to Enhanced at that resolution with everything else off, so the game is drawn as before. If you had
+chosen a graphics preset and only one game moves, that game also takes the preset's **Scaling**, **VSync** and **Game
+fullscreen**. In Enhanced, Tab and F9 fast-forward a game, which they don't do in Authentic. To play the original, choose
+Authentic again.
 
 The Graphics preset and Play mode stay above six tabs on Settings > Enhanced and on a game's **Enhanced options**
 page: **Picture** (Texture filtering, Widescreen, Sharper enlarging, Texture pack, Full 32-bit colour, Supersampling,
-Smooth far textures, Texture scaling, Smart 2D filter, 32-bit depth and Crisp system text), **Motion** (Smooth motion and Frame
-pacing), **Sound** (Clean pitched sound and Unclipped sound), **Controls** (Stick dead zone), **On-screen** (Speed
-readout and Game badge), and **Advanced** (Finer patches, Wider culling, Loading speed, Late pad sampling and Soft
-shadows). Each option is one row: move between rows with Up and Down, change the focused row's value with Left and
-Right, or click the value you want. A panel on the right gives the focused option's value, description and caveats.
-On a game's page, inherited values are shown as `Library (value)` in muted text and an override is highlighted.
-Ace-only options carry a tag; options that cannot apply as the page stands stay visible but dimmed, with the reason
-in the panel. A game's **Texture pack folder** and **Remove texture pack** rows are the last rows of Picture.
+Smooth far textures, Texture scaling, Smart 2D filter, 32-bit depth, Crisp system text, Sharp game text, Sharper
+movies and HDR output), **Motion** (Smooth motion, Low latency and Frame pacing), **Sound** (Clean pitched sound and Unclipped sound),
+**Controls** (Stick dead zone), **On-screen** (Speed readout and Game badge), and **Advanced** (Finer patches, Wider
+culling, Loading speed, Late pad sampling, Soft shadows and Fast forward speed). Each option is one row: move between
+rows with Up and Down, change the focused row's value with Left and Right, or click the value you want. A panel on the
+right gives the focused option's value, description and caveats. On a game's page, inherited values are shown as
+`Library (value)` in muted text and an override is highlighted. Ace-only and Experimental options carry a tag; options
+that cannot apply as the page stands stay visible but dimmed, with the reason in the panel. A game's **Texture pack
+folder** and **Remove texture pack** rows are the last rows of Picture.
+
+**Sharp game text** (Experimental) makes a game's text sharper when the render scale is above 1x. Some soft shapes may
+get double edges. Save pictures show the sharp text too.
+
+**Sharper movies** (Experimental) uses Anime4K or FSR 1 to make a game's movies sharper. Screenshots and save pictures
+keep movies as they are. If the graphics card can't run the GPU renderer and the game is drawn in
+software, it enlarges the whole game's picture instead.
 
 **Widescreen** shows more of a game's 3D scene on a screen wider than 16:9. Objects a game skips off screen can pop
 in at the edges. With **Smooth motion** on, Widescreen is unavailable.
 
-To speed up silent disc reads, open **Advanced > Loading speed** and choose **Automatic**. Choose it on the library
-page for all games or on a game's page for that game. Enhanced and Ace can both use it. Loading speed defaults
-to **Off**. Older game packages keep their other enhancements and need a rebuild to use Automatic.
+If your device can't keep up with **Smooth motion**, the game goes on without it for a while and tells you once.
+
+**HDR output** (Experimental) shows a game's normal picture on an HDR display, with white at the brightness you
+choose. Turn HDR on in your system's display settings first; without it the option has no effect, and its panel says so after a game has run.
+
+**Low latency** (Experimental) skips a frame when finished frames stay in line for the display, so what you see
+follows your input sooner. It needs **VSync** and a graphics driver that tells when a frame was shown; after a game has run without one,
+the option's panel says that it has no effect.
+
+In Enhanced and Ace, **Advanced > Loading speed** starts at **Automatic**, which speeds up disc loading while
+the game is silent. Choose **Off** for the library or for one game to keep normal speed. A game you built with
+an older Nakagawa needs a rebuild for this. Its other enhancements work without one.
 The older **Short loads** setting appears here as **Short waits (Ace)** and keeps its saved value.
+
+**Advanced > Fast forward speed** sets how fast a game runs while you hold `Tab` or turn fast forward on with `F9` in
+Enhanced or Ace. It starts at **3x**. Games you built before this setting stay at 3x until you rebuild them.
 
 | Preset | Resolution | Scaling | VSync | Game fullscreen | Crisp system text | Sharper enlarging | Full 32-bit colour |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -339,28 +392,72 @@ window is larger than the game's picture, and where the graphics card can't run 
 other Enhanced options, such as **Smooth motion**, **Widescreen** and **Texture filtering**, stay as you set them under
 every preset.
 
-If a session cannot use a preset's FSR 1 or Full 32-bit colour, focus **Graphics preset** to read
+If a session cannot use a preset's resolution, FSR 1 or Full 32-bit colour, focus **Graphics preset** to read
 the reason in its detail panel. The preset stays selected and saved. A Full 32-bit colour refusal
-uses native colour; an FSR 1 startup refusal uses normal scaling. If FSR 1 starts but cannot make
+uses native colour; an FSR 1 startup refusal uses normal scaling; without the GPU renderer the game
+is drawn at 1x. If FSR 1 starts but cannot make
 an image at a later size, the note says that affected frames used normal scaling; another size may
-still work. Both reasons appear when both parts fail. Starting a new session clears these session
+still work. Every reason appears when several parts fail. Starting a new session clears these session
 notes. An Authentic launch or a game's explicit Full 32-bit colour **Off** does not produce a
 preset-refusal note for that part.
+
+## Performance mode
+
+**Settings > Performance mode** is one switch for slower PCs, handhelds and phones. It turns off extras so that games get
+the most speed:
+
+- games start at **1x**, whatever your **Resolution**, preset or the game's own **Render scale** says, in Authentic too.
+  A render scale you pick in the pause menu lasts until you close the game;
+- the Enhanced options that cost time or memory are off in every game, such as Smooth motion, Supersampling, Sharper
+  enlarging and texture packs;
+- the launcher drops its animations, background pictures, music and sounds, and doesn't download cover art.
+
+The page lists everything it turns off and what that saves. The launcher changes at once, and a game changes the next
+time it starts. Your own settings are kept: you can still change them, a setting it holds says so, and they come back
+when you turn Performance mode off. It doesn't change how a game plays or skip any of its frames. Ace features, such as
+60 FPS game logic, stay as you set them; they can slow a game down, so turn them off too if a game is still slow. On
+one Android handheld, a tennis match at 2x with the extras on took 11 ms of graphics time per picture. With Performance
+mode it took 4.5 ms.
 
 ## Texture packs
 
 A texture pack replaces a game's textures with sharper images while the game plays in Enhanced or Ace. Nakagawa
 ships no pack and downloads none: a pack is a folder you made yourself or got from a community for your game, in
-the layout PSP emulators use (a `textures.ini` and PNG files named for the textures they replace). A folder that
-holds a `textures.zip` is read from that ZIP.
+the layout PSP emulators use (a `textures.ini` and PNG or DDS files named for the textures they replace). A folder
+that holds a `textures.zip` is read from that ZIP. An image can be any size up to 2048 pixels a side. DDS files are
+read in DXT1, DXT3, DXT5, BC7 and plain 24 or
+32-bit colour.
 
 Texture replacement is **Experimental** and off until you choose a pack or turn it on. Performance and the
 absence of regressions with a real game and pack have not been measured.
 
-1. Put the pack's folder anywhere on your PC.
+**From a .zip.** On the game's page, open **Enhanced options** > **Picture**, choose **Add a texture pack (.zip)** and
+pick the pack's ZIP as you downloaded it. Nakagawa copies it into its own data folder
+(`texture-packs/<disc ID>/textures.zip`), checks every file in the copy and reads the pack from there without unpacking
+it. **Texture pack** turns on for that game, and the pack is used from the next time you start the game. You can leave
+the page while it copies, and **Cancel** stops it.
+
+- The pack's `textures.ini` must be at the top of the ZIP or in its one top-level folder. A ZIP that has its
+  `textures.ini` deeper, or only has images, works as a folder: unpack it and use **Texture pack folder**.
+- So does a ZIP over about 4 GB, with more than 65,534 files or in the ZIP64 format, which Nakagawa doesn't read.
+- A damaged ZIP, one with a file name that would leave its folder, one made for another game, or one that doesn't fit in
+  the free space is refused before anything changes. A pack you already added stays as it was.
+- Each game has one pack. Adding another ZIP replaces the last one once the new copy is complete and checked, and
+  choosing a folder deletes the copy. Choosing the copy's own folder in **Texture pack folder** changes nothing.
+- **Remove texture pack** deletes Nakagawa's copy. The ZIP you picked is never changed or deleted. Removing the game
+  from the library deletes the copy too, and the Remove page lists its size.
+- A pack isn't changed while a game runs: stop the game first. One that finishes copying then waits until you stop it.
+- Don't keep files of your own in the `imports` and `texture-packs` folders of Nakagawa's data folder, because Nakagawa
+  replaces and deletes files there.
+
+**From a folder.**
+
+1. Put the pack's folder anywhere on your PC. In a portable copy, a pack inside the copy's own folder moves with it.
 2. On the game's page, open **Enhanced options** and choose **Texture pack folder**. Pick the folder that holds the
-   `textures.ini`, the PNG files or the `textures.zip`. The row then shows the folder's name and how many textures
-   it lists, and **Texture pack** turns on for that game.
+   `textures.ini`, the image files or the `textures.zip`. You can also pick a memory stick folder that has the pack in
+   `PSP/TEXTURES/<disc ID>`, or the folder the pack was unpacked into: Nakagawa finds the pack there and uses it in
+   place. The row then shows the folder's name and how many textures it lists, and **Texture pack** turns on for that
+   game. If the pack names images it doesn't hold, the row says how many.
 3. Play the game in Enhanced or Ace. In Authentic, the pack is not used.
 
 Choose an ordinary filesystem folder. On Windows, device-namespace paths and paths with a reserved name such as
@@ -374,7 +471,7 @@ file, the ZIP is damaged, or the `textures.ini` has a line it does not understan
 another game (its `[games]` section lists other games only, or more than 64), it says why and does not use the
 pack. When that happens as you start the game, **Play without the pack** starts it without the pack this time and
 keeps your choice. To use the pack again, fix it where it is or choose another; **Remove texture pack** or turning
-**Texture pack** off stops Nakagawa asking. **Remove texture pack** forgets the folder for that game and does not
+**Texture pack** off stops Nakagawa asking. **Remove texture pack** forgets a folder you chose for that game and does not
 delete it.
 
 An image the pack lists is read the first time the game draws its texture. An image that is missing, damaged, too
@@ -390,10 +487,10 @@ The details, including what a pack made for an emulator cannot match here, are i
 ## Cheats
 
 The player can apply a CWCheat file you supply for a game, such as one you already use with
-PPSSPP. Cheats are off until you turn them on, the game's window marks a run that applies one,
-and a code that would patch the game's instructions is refused by name, because a recompiled
-game does not read its code from memory again. Where the file goes, the code forms that run and
-what is refused are in [`SETUP.md`](SETUP.md#cheats-cwcheat-files).
+PPSSPP. Cheats are **Experimental** and off until you turn them on. A game with them on isn't called Authentic, its
+window marks a run that applies one, and the pause menu lets you change data cheats.
+Cheats that change the game's code need a [separate build](TITLE_CODEGEN_PLAN.md#private-code-patches).
+See [Setup](SETUP.md#cheats-cwcheat-files) for file names, code types and limits.
 
 ## Keep it to your own games
 
@@ -426,9 +523,10 @@ files (its own texture scaling works while the game draws and writes no files), 
    changes one of the smaller copies of a texture it stores at several sizes (a mip level), the dump replaces the
    file it wrote for that copy. A file you edited, or one another program saved, is never replaced. To be safe,
    turn **Dump textures** off and copy the folder before you edit its files.
-3. Enlarge the PNG files with your upscaler, a whole number from 2 to 6 times their size (the same on both sides),
-   with no side over 2048 pixels, keeping each file's name: a 512-pixel side can grow 4 times at most. A texture
-   the game stores at several sizes is saved but not replaced yet, so enlarging its files changes nothing
+3. Enlarge the PNG files with your upscaler, to any size with no side over 2048 pixels, keeping each file's name: a
+   512-pixel side can grow 4 times at most. A texture the game stores at several sizes is saved as one file for each
+   size, the smaller ones ending in `_1`, `_2` and so on. Enlarge all of them by the same amount, or enlarge the first
+   and delete the rest: Nakagawa then makes the smaller ones from it
    ([the limits](ENHANCEMENT_CONTRACT.md#1012-texture-replacement)). Delete the files you don't want to change.
 4. Choose that folder as the game's texture pack (the game's **Enhanced options** > **Texture pack folder**).
 
@@ -452,18 +550,19 @@ When a game needs something Nakagawa doesn't support, it usually stops and
 names the missing piece. Some games end without naming a cause, and some
 keep running on a black screen.
 
-If you see `SAS_REVERB_UNMODELED`, the game asked for the PSP's sound
-reverb, which Nakagawa doesn't play yet. You hear the sound without the
-echo, even if the game asked for the echo alone. The game keeps running.
-The warning appears once per run
-([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
+If you see `SAS_REVERB_UNMODELED`, the game mixes its sound from four
+channels itself and asked for the PSP's reverb on them, which Nakagawa
+doesn't add there yet. You may hear that game without its echo. The game
+keeps running, and the warning appears once per run
+([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)). Games
+with stereo output have their reverb.
 
 - **Game not in the built-in list:** a valid PSP disc with no profile yet is
   imported, and its card reads **UNTESTED** (see [Status of retail games](#status-of-retail-games)).
   The card says compatibility is unknown, the checklist shows what is missing,
   and **PLAY** stays unavailable until a matching runtime package exists.
   Most games stop early, usually at a named limit
-  ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). A disc image
+  ([whole library](COMPATIBILITY.md#whole-library)). A disc image
   with no `PSP_GAME` folder isn't a PSP game disc and is refused as `DISC_NOT_PSP`.
 - **Compressed disc image:** a `.cso`, `.zso` or `.chd` file is expanded once,
   when you add it, into a plain `.iso` in Nakagawa's data folder, so it needs
@@ -529,9 +628,9 @@ every part of the PSP, with the issues that track them.
 
 | Area | Today | Tracking |
 | --- | --- | --- |
-| Encrypted programs and PRX modules | The player decrypts UMD disc images (`.iso`) with built-in tables, and turns PSN releases of UMD games (`EBOOT.PBP`) into their disc image first. A homebrew `EBOOT.PBP` whose program is encrypted (signed homebrew) is decrypted the same way. A file it can't decrypt is named, and a decrypted copy from your own disc can stand in. PGD-protected data files on your disc are read in memory while the game runs, with no setting. Other PSN packages aren't decrypted. | [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
+| Encrypted programs and PRX modules | The player decrypts UMD disc images (`.iso`) with built-in tables, and turns PSN releases of UMD games (`EBOOT.PBP`) into their disc image first. A homebrew `EBOOT.PBP` whose program is encrypted (signed homebrew) is decrypted the same way. A file it can't decrypt is named, and a decrypted copy from your own disc can stand in. PGD-protected data files on your disc are read in memory while the game runs, with no setting. Other PSN packages aren't decrypted. | [Encrypted executables](SETUP.md#encrypted-executables) |
 | Commercial-game packages in public builds | Packages build with the public runtime, and public builds draw imported PGF fonts through the project-authored reader for supported inputs (PR [#474](https://github.com/Jstar269/nakagawa-recomp/pull/474)). The reader draws supported composite glyphs and uses ranges for glyph lookup when the first compressed character-map subtable has ranges ([#521](https://github.com/Jstar269/nakagawa-recomp/issues/521)). A populated shadow map requires 16-bit entries. An empty shadow map allows a declared entry width of 0 or 16 bits. | [PGF_SPEC.md §4](cleanroom/PGF_SPEC.md#4-non-requirements-and-named-boundaries) |
-| Games other than the maintainer-tested ones | Other games import as **UNTESTED**, and read **EXPERIMENTAL** only once someone has seen them start. | [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
+| Games other than the maintainer-tested ones | Other games import as **UNTESTED**, and read **EXPERIMENTAL** only once someone has seen them start. | [Whole library](COMPATIBILITY.md#whole-library) |
 
 See [`SETUP.md`](SETUP.md) for developer setup and the command-line tools.
 
@@ -569,11 +668,11 @@ any command with `--help` for its exact options. The runtime's environment switc
 | `inspect <iso> [--json] [--user-data-root DIR]` | A PSP `.iso` and its `PSP_GAME/PARAM.SFO` | Title, disc ID, executable kind and whether packages, fonts and decrypted inputs are present |
 | `prepare <iso> [--dest DIR] [--user-data-root DIR] [--player EXE]` | A PSP `.iso` | Adds the disc to the library (raw discs may go to `--dest`); archive discs are set up through the player executable |
 | `build-package <disc_id> [--module-dir DIR] [--psp-header HDR] [--progress-json [FILE]] [--log-file FILE]` | The selected library entry and its build inputs | Builds or reuses a package. `--progress-json` emits one JSON object per progress event. |
-| `launch <game_dir> [--profile NAME] [--fps-cap N] [--software]` | A prepared game directory with its `manifest.json` | Prints a summary with the executable, ISO, content data root, loose-content roots, planned FPS cap, user data root and font directory. `--profile` sets the runtime's debug logging in the plan: `Standard` leaves `SR_DEBUG` as the environment sets it, `Performance` turns it off, `Benchmark` logs file operations (`SR_DEBUG=0x20`) and `Diagnostics` logs every category (`SR_DEBUG=0xFF`). `--software` selects the software GE rasterizer in the plan. The summary omits the profile's debug setting and the renderer setting. |
+| `launch <game_dir> [--profile NAME] [--fps-cap N] [--software]` | A prepared game directory with its `manifest.json` | Prints a summary with the executable, ISO, content data root, loose-content roots, planned FPS cap, user data root and font directory. `--profile` sets the runtime's debug logging in the plan: `Standard` leaves `SR_DEBUG` as the environment sets it, `Performance` turns it off, `Benchmark` turns it off and records performance figures (`SR_PERF=1`) in `logs/perf.csv` and `logs/perf.json`, and `Diagnostics` logs every category (`SR_DEBUG=0xFF`). `--software` selects the software GE rasterizer in the plan. The summary omits what the profile sets and the renderer setting. |
 | `fonts import <folder> [--choose SLOT=FILE] [--json]` | `.pgf` font files you dumped from your own PSP | Copies them into the player data for the `japanese`, `latin` and `korean` slots |
 | `fonts status [--project-root DIR] [--json]` | The player data and project `font/` folder | The source of each font slot |
 | `fonts remove (--slot SLOT \| --all)` | The player data | Removes fonts this tool imported |
-| `bringup <iso> --work-dir DIR --report FILE [--launch-timeout S] [--instruction-trace] [--capture-rounds N]` | A PSP `.iso` | Runs bring-up in a private work folder with a launch timeout and a local JSON report. A stop at a new code capture can trigger another build within the `N`-round limit ([code capture](DEBUGGING.md)). It first runs the player's disc check to decrypt supported programs and modules from the disc into the [per-title folder](SETUP.md#per-title-decrypted-input-folder-standalone-player-and-cli), as `inspect` and `build-package` do. |
+| `bringup <iso> --work-dir DIR --report FILE [--launch-timeout S] [--instruction-trace] [--capture-rounds N] [--no-decrypt]` | A PSP `.iso` | Runs bring-up in a private work folder with a launch timeout and a local JSON report. A stop at a new code capture can trigger another build within the `N`-round limit ([code capture](DEBUGGING.md)). It first runs the player's disc check to decrypt supported programs and modules from the disc into the [per-title folder](SETUP.md#per-title-decrypted-input-folder-standalone-player-and-cli), as `inspect` and `build-package` do; `--no-decrypt` leaves that step out and uses only files that are already there. |
 | `vram <image> --addr A --width W --height H --format F [...] --output PNG` | A 2 MiB raw VRAM capture | Decodes one surface to PNG; `--from-sidecar FILE --out-dir DIR` exports every surface a runtime capture describes |
 
 ### Privacy boundary

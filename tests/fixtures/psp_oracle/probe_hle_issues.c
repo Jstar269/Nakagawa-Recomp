@@ -53,6 +53,14 @@
 //   CASE=vfpu-reserved-widths (PSP-VFPU-RESERVED-001): #326 raw words after the hand-encoded
 //     vus2i/vs2i .t and .q words psp-as refuses, register-only; a reserved word may raise an
 //     exception that stops the launch.
+//   CASE=vfpu-prefix-forms (PSP-VFPU-PREFIX-002): #326 the forms that vfpu-prefix-state left out, each
+//     under the source, target and destination prefixes, register-only.
+//   CASE=vfpu-prefix-widths (PSP-VFPU-PREFIX-003): the same cells for the pair, triple and matrix widths of those
+//     forms, for the forms no record had with a prefix, and for vcrsp.t and vqmul.q written over an operand.
+//   CASE=vfpu-prefix-rest (PSP-VFPU-PREFIX-004): what those two left open: vcmp, a lane from outside the width at .s
+//     and .p, a scalar in rows 1 to 3, forms of several steps written over an operand, vsbz.s and vlgb.s.
+//   CASE=io-times (PSP-IO-TIMES-001): #6092 how long the Memory Stick and the flash take to answer; it
+//     writes one file of its own on the Memory Stick, reads it and removes it.
 //   CASE=null-code-registration (PSP-NULLCODE-001): #1375 entry $ra/$sp/$gp and ABI
 //     argument registers for thread, callback, alarm, VTimer and VBLANK sub-interrupt
 //     entries, followed by NULL registration results; interrupt/GE handlers are not invoked;
@@ -82,8 +90,8 @@
 #include <string.h>
 
 PSP_MODULE_INFO("PSP_HLE_MEASURE", 0, 1, 0);
-#if PSP_ORACLE_CASE == 106 || PSP_ORACLE_CASE == 108 || PSP_ORACLE_CASE == 121 || PSP_ORACLE_CASE == 122 || PSP_ORACLE_CASE == 125 || PSP_ORACLE_CASE == 163 || PSP_ORACLE_CASE == 165 || PSP_ORACLE_CASE == 168 || PSP_ORACLE_CASE == 169 || PSP_ORACLE_CASE == 170 || PSP_ORACLE_CASE == 171 || PSP_ORACLE_CASE == 173 || PSP_ORACLE_CASE == 174 || PSP_ORACLE_CASE == 175 || PSP_ORACLE_CASE == 176 || PSP_ORACLE_CASE == 182 || PSP_ORACLE_CASE == 183 || PSP_ORACLE_CASE == 184
-/* hle-issues-batch, vfpu-forms, vfpu-funnel, vfpu-sort, vfpu-forms2, vfpu-unmodeled, vfpu-quad-wb, vfpu-basic-arith, vfpu-cc-cmov, vfpu-convert, vfpu-vus2i, vfpu-wide-dot-matrix, vfpu-mfv-mtv, vfpu-constants, vfpu-round-sep, vfpu-prefix-state, vfpu-wider-ops and vfpu-reserved-widths run VFPU words on the main thread;
+#if PSP_ORACLE_CASE == 106 || PSP_ORACLE_CASE == 108 || PSP_ORACLE_CASE == 121 || PSP_ORACLE_CASE == 122 || PSP_ORACLE_CASE == 125 || PSP_ORACLE_CASE == 163 || PSP_ORACLE_CASE == 165 || PSP_ORACLE_CASE == 168 || PSP_ORACLE_CASE == 169 || PSP_ORACLE_CASE == 170 || PSP_ORACLE_CASE == 171 || PSP_ORACLE_CASE == 173 || PSP_ORACLE_CASE == 174 || PSP_ORACLE_CASE == 175 || PSP_ORACLE_CASE == 176 || PSP_ORACLE_CASE == 182 || PSP_ORACLE_CASE == 183 || PSP_ORACLE_CASE == 184 || PSP_ORACLE_CASE == 293 || PSP_ORACLE_CASE == 298 || PSP_ORACLE_CASE == 303 || PSP_ORACLE_CASE == 285 || PSP_ORACLE_CASE == 286 || PSP_ORACLE_CASE == 287 || PSP_ORACLE_CASE == 248
+/* hle-issues-batch, vfpu-forms, vfpu-funnel, vfpu-sort, vfpu-forms2, vfpu-unmodeled, vfpu-quad-wb, vfpu-basic-arith, vfpu-cc-cmov, vfpu-convert, vfpu-vus2i, vfpu-wide-dot-matrix, vfpu-mfv-mtv, vfpu-constants, vfpu-round-sep, vfpu-prefix-state, vfpu-wider-ops, vfpu-reserved-widths, vfpu-prefix-forms, vfpu-prefix-widths, vfpu-prefix-rest, cpu-costs, cpu-loops and scratch-costs run VFPU words on the main thread, and thread-costs switches from it;
    without the VFPU attribute the first VFPU instruction traps (probe.c's vfpu-compare case, measured). */
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 #else
@@ -114,8 +122,18 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_VFPU_PREFIX_STATE 182
 #define HLE_CASE_VFPU_WIDER_OPS 183
 #define HLE_CASE_VFPU_RESERVED_WIDTHS 184
+#define HLE_CASE_VFPU_PREFIX_FORMS 293
+#define HLE_CASE_VFPU_PREFIX_WIDTHS 298
+#define HLE_CASE_VFPU_PREFIX_REST 303
 #define HLE_CASE_INTR_CAUSE 120
 #define HLE_CASE_CPU_EDGES 209
+#define HLE_CASE_INTR_ORDER 216
+#define HLE_CASE_CPU_COSTS 285
+#define HLE_CASE_THREAD_COSTS 286
+#define HLE_CASE_SCRATCH_COSTS 287
+#define HLE_CASE_WAIT_KINDS 288
+#define HLE_CASE_CPU_LOOPS 248
+#define HLE_CASE_IO_TIMES 299
 #define HLE_CASE_NULL_CODE_REGISTRATION 128
 #define HLE_CASE_NULL_THREAD_INVOCATION 129
 #define HLE_CASE_NULL_CALLBACK_INVOCATION 130
@@ -192,6 +210,18 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "vfpu-wider-ops"
 #define HLE_TEST_ID "PSP-VFPU-WIDEROPS-001"
 #define HLE_LOG "host0:/vfpu_wider_ops_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_FORMS
+#define HLE_CAMPAIGN_ID "vfpu-prefix-forms"
+#define HLE_TEST_ID "PSP-VFPU-PREFIX-002"
+#define HLE_LOG "host0:/vfpu_prefix_forms_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_WIDTHS
+#define HLE_CAMPAIGN_ID "vfpu-prefix-widths"
+#define HLE_TEST_ID "PSP-VFPU-PREFIX-003"
+#define HLE_LOG "host0:/vfpu_prefix_widths_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_REST
+#define HLE_CAMPAIGN_ID "vfpu-prefix-rest"
+#define HLE_TEST_ID "PSP-VFPU-PREFIX-004"
+#define HLE_LOG "host0:/vfpu_prefix_rest_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_VFPU_RESERVED_WIDTHS
 #define HLE_CAMPAIGN_ID "vfpu-reserved-widths"
 #define HLE_TEST_ID "PSP-VFPU-RESERVED-001"
@@ -200,10 +230,38 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "intr-cause"
 #define HLE_TEST_ID "PSP-INTR-CAUSE-001"
 #define HLE_LOG "host0:/intr_cause_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_INTR_ORDER
+#define HLE_CAMPAIGN_ID "hle-intr-order"
+#define HLE_TEST_ID "PSP-HLE-INTR-002"
+#define HLE_LOG "host0:/hle_intr_order_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_CPU_EDGES
 #define HLE_CAMPAIGN_ID "cpu-edges"
 #define HLE_TEST_ID "PSP-CPU-EDGES-001"
 #define HLE_LOG "host0:/cpu_edges_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_CPU_COSTS
+#define HLE_CAMPAIGN_ID "cpu-costs"
+#define HLE_TEST_ID "PSP-CPU-COSTS-001"
+#define HLE_LOG "host0:/cpu_costs_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_THREAD_COSTS
+#define HLE_CAMPAIGN_ID "thread-costs"
+#define HLE_TEST_ID "PSP-THREAD-COSTS-001"
+#define HLE_LOG "host0:/thread_costs_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_SCRATCH_COSTS
+#define HLE_CAMPAIGN_ID "scratch-costs"
+#define HLE_TEST_ID "PSP-CPU-COSTS-002"
+#define HLE_LOG "host0:/scratch_costs_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_WAIT_KINDS
+#define HLE_CAMPAIGN_ID "wait-kinds"
+#define HLE_TEST_ID "PSP-WAIT-KINDS-001"
+#define HLE_LOG "host0:/wait_kinds_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_CPU_LOOPS
+#define HLE_CAMPAIGN_ID "cpu-loops"
+#define HLE_TEST_ID "PSP-CPU-COSTS-003"
+#define HLE_LOG "host0:/cpu_loops_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_IO_TIMES
+#define HLE_CAMPAIGN_ID "io-times"
+#define HLE_TEST_ID "PSP-IO-TIMES-001"
+#define HLE_LOG "host0:/io_times_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_NULL_CODE_REGISTRATION
 #define HLE_CAMPAIGN_ID "null-code-registration"
 #define HLE_TEST_ID "PSP-NULLCODE-001"
@@ -4701,6 +4759,497 @@ static int hle_run(void)
 
 #endif /* HLE_CASE_VFPU_RESERVED_WIDTHS */
 
+#if PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_FORMS || PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_WIDTHS || PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_REST
+
+/* #326 VFPU forms under vpfxs, vpfxt and vpfxd (PSP-VFPU-PREFIX-002), register-only: what each form that
+   vfpu-prefix-state (182) left out does with a prefix; case 298 (PSP-VFPU-PREFIX-003) has the other widths of those
+   forms. Every form of these two ran on a PSP before without a prefix. Case 303 (PSP-VFPU-PREFIX-004) has the cells
+   that docs/HARDWARE_ORACLE.md calls extended by rule or refused, in words the PSP toolchain can write.
+   One cell: the register image (32 lv.q), VFPU_CC 0x15, RCX0 to 7, then the four words at pf_slot:
+   vpfxs, vpfxt and vpfxd, each always there, and the form's word. Then VFPU_PFXS, PFXT, PFXD, CC and RCX are read
+   and the image is stored. The four words are written before each cell, and the caches told of it. The
+   destination is C200, a sentinel before; a matrix goes to M200, and its last column (C230, C220 or C210) is
+   recorded; PF_OVER forms write over an operand, a column of matrix 0, and PF_OVER_M ones over the whole M000. The
+   first operand is in C000, the second in C010; vscl and vsbn.s take theirs from S010, vtfm and vhtfm
+   from C100, vmscl from S100, vmmul from M100.
+   Rows: `prefixes-st` the eight words that the `-s` and the `-t` rows give to vpfxs and to vpfxt; `prefixes-d` the
+   three words of each of the eight `-d` cells; `operands-<kind>` three sets of eight operand words. Per form, result =
+   its word: `<form>-n` no prefix, sets 0 to 2; `<form>-s0`, `-s1`, `-t0`, `-t1`, `-d0`, `-d1` the eight cells of a kind
+   over set 0 or 1. Out0: bit c a register beside the destination changed in cell c, bit 8 + c VFPU_CC changed, bit
+   16 + c a prefix was left, bit 24 + c a second run of the cell gave something else. Out1: bit c the matrix's other
+   columns, bit 8 + c RCX, differs from the same set's run without a prefix. Then four words a cell: those of the
+   destination, or for vrnds.s RCX0, RCX4, RCX3 and RCX7.
+   Case 303 besides: `values` 32 operand words, `vsbz-s-values` and `vlgb-s-values` their results. A vcmp cell runs all
+   16 conditions: byte k % 4 of its word k / 4 is VFPU_CC after condition k; out0 bit 8 + c a bit above the six, out1 0.
+   `<form>-m`, for a matrix over an operand: M000 as a whole over set 0, without a prefix and with S negated. */
+
+#include "hle_vfpu_cells.h"
+
+#define PF_DST 32u
+#define PF_SETS 3u
+#define PF_CELLS 8u
+#define PF_CTL 12u              /* VFPU_PFXS, PFXT, PFXD, CC, RCX0 to 7 */
+#define PF_VALUES 32u
+#if PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_WIDTHS
+#define PF_FORMS 66u
+#elif PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_REST
+#define PF_FORMS 52u
+#else
+#define PF_FORMS 69u
+#endif
+
+enum { PF_FLOAT, PF_COMPARE, PF_WORD, PF_VALUE };       /* the operand sets; one of s_pf_values in S000 */
+/* Where the result is: C200, RCX, M200, a column of matrix 0, M000, VFPU_CC. */
+enum { PF_PLAIN, PF_SEED, PF_MATRIX, PF_OVER, PF_OVER_M, PF_CC };
+
+struct pf_form {
+    const char *name;
+    uint32_t word;
+    uint8_t operands, result;
+};
+
+/* The forms that change a whole matrix come last. */
+static const struct pf_form s_pf_forms[PF_FORMS] = {
+#if PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_WIDTHS
+    {"vdiv-t", 0x63818008u, PF_FLOAT, PF_PLAIN},
+    {"vscl-t", 0x65018008u, PF_FLOAT, PF_PLAIN},
+    {"vhdp-p", 0x66010088u, PF_FLOAT, PF_PLAIN},
+    {"vhdp-t", 0x66018008u, PF_FLOAT, PF_PLAIN},
+    {"vdet-t", 0x67018008u, PF_FLOAT, PF_PLAIN},
+    {"vdet-q", 0x67018088u, PF_FLOAT, PF_PLAIN},
+    {"vdot-p", 0x64810088u, PF_FLOAT, PF_PLAIN},
+    {"vdot-t", 0x64818008u, PF_FLOAT, PF_PLAIN},
+    {"vsge-t", 0x6f018008u, PF_COMPARE, PF_PLAIN},
+    {"vslt-t", 0x6f818008u, PF_COMPARE, PF_PLAIN},
+    {"vscmp-t", 0x6e818008u, PF_COMPARE, PF_PLAIN},
+    {"vmin-t", 0x6d018008u, PF_COMPARE, PF_PLAIN},
+    {"vmax-t", 0x6d818008u, PF_COMPARE, PF_PLAIN},
+    {"vsbn-s-word", 0x61010008u, PF_WORD, PF_PLAIN},
+    {"vmov-t", 0xd0008008u, PF_FLOAT, PF_PLAIN},
+    {"vabs-t", 0xd0018008u, PF_FLOAT, PF_PLAIN},
+    {"vneg-t", 0xd0028008u, PF_FLOAT, PF_PLAIN},
+    {"vsat0-t", 0xd0048008u, PF_FLOAT, PF_PLAIN},
+    {"vsat1-t", 0xd0058008u, PF_FLOAT, PF_PLAIN},
+    {"vidt-p", 0xd0030088u, PF_FLOAT, PF_PLAIN},
+    {"vidt-q", 0xd0038088u, PF_FLOAT, PF_PLAIN},
+    {"vzero-q", 0xd0068088u, PF_FLOAT, PF_PLAIN},
+    {"vone-q", 0xd0078088u, PF_FLOAT, PF_PLAIN},
+    {"vrcp-p", 0xd0100088u, PF_FLOAT, PF_PLAIN},
+    {"vrcp-t", 0xd0108008u, PF_FLOAT, PF_PLAIN},
+    {"vnrcp-t", 0xd0188008u, PF_FLOAT, PF_PLAIN},
+    {"vnsin-q", 0xd01a8088u, PF_FLOAT, PF_PLAIN},
+    {"vrexp2-t", 0xd01c8008u, PF_FLOAT, PF_PLAIN},
+    {"vsgn-p", 0xd04a0088u, PF_FLOAT, PF_PLAIN},
+    {"vsgn-t", 0xd04a8008u, PF_FLOAT, PF_PLAIN},
+    {"vocp-t", 0xd0448008u, PF_FLOAT, PF_PLAIN},
+    {"vf2iz-t", 0xd2258008u, PF_FLOAT, PF_PLAIN},
+    {"vi2f-t", 0xd2838008u, PF_WORD, PF_PLAIN},
+    {"vcmovt-t-1", 0xd2a18008u, PF_FLOAT, PF_PLAIN},
+    {"vcmovt-t-6", 0xd2a68008u, PF_FLOAT, PF_PLAIN},
+    {"vrndi-p", 0xd0210088u, PF_WORD, PF_PLAIN},
+    {"vrndi-t", 0xd0218008u, PF_WORD, PF_PLAIN},
+    {"vrndf1-p", 0xd0220088u, PF_WORD, PF_PLAIN},
+    {"vrndf1-t", 0xd0228008u, PF_WORD, PF_PLAIN},
+    {"vrndf2-s", 0xd0230008u, PF_WORD, PF_PLAIN},
+    {"vsbz-s", 0xd0360008u, PF_FLOAT, PF_PLAIN},
+    {"vlgb-s", 0xd0370008u, PF_FLOAT, PF_PLAIN},
+    {"vcst-t", 0xd0628008u, PF_FLOAT, PF_PLAIN},
+    {"vcst-q", 0xd0628088u, PF_FLOAT, PF_PLAIN},
+    {"vrot-p", 0xf3a10088u, PF_FLOAT, PF_PLAIN},
+    {"vrot-t", 0xf3a68008u, PF_FLOAT, PF_PLAIN},
+    {"vtfm2-p", 0xf0840088u, PF_FLOAT, PF_PLAIN},
+    {"vhtfm2-p", 0xf0840008u, PF_FLOAT, PF_PLAIN},
+    {"vtfm3-t", 0xf1048008u, PF_FLOAT, PF_PLAIN},
+    {"vhtfm3-t", 0xf1040088u, PF_FLOAT, PF_PLAIN},
+    {"vcrsp-t-ds", 0xf2818000u, PF_FLOAT, PF_OVER},
+    {"vcrsp-t-dt", 0xf2818001u, PF_FLOAT, PF_OVER},
+    {"vqmul-q-ds", 0xf2818080u, PF_FLOAT, PF_OVER},
+    {"vqmul-q-dt", 0xf2818081u, PF_FLOAT, PF_OVER},
+    {"vmmov-p", 0xf3800088u, PF_FLOAT, PF_MATRIX},
+    {"vmmov-t", 0xf3808008u, PF_FLOAT, PF_MATRIX},
+    {"vmidt-p", 0xf3830088u, PF_FLOAT, PF_MATRIX},
+    {"vmidt-t", 0xf3838008u, PF_FLOAT, PF_MATRIX},
+    {"vmzero-t", 0xf3868008u, PF_FLOAT, PF_MATRIX},
+    {"vmzero-q", 0xf3868088u, PF_FLOAT, PF_MATRIX},
+    {"vmone-p", 0xf3870088u, PF_FLOAT, PF_MATRIX},
+    {"vmone-q", 0xf3878088u, PF_FLOAT, PF_MATRIX},
+    {"vmscl-p", 0xf2040088u, PF_FLOAT, PF_MATRIX},
+    {"vmscl-t", 0xf2048008u, PF_FLOAT, PF_MATRIX},
+    {"vmmul-p", 0xf0042088u, PF_FLOAT, PF_MATRIX},
+    {"vmmul-t", 0xf004a008u, PF_FLOAT, PF_MATRIX},
+#elif PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_REST
+    /* the conditions */
+    {"vcmp-s", 0x6c010000u, PF_FLOAT, PF_CC},
+    {"vcmp-p", 0x6c010080u, PF_FLOAT, PF_CC},
+    {"vcmp-t", 0x6c018000u, PF_FLOAT, PF_CC},
+    {"vcmp-q", 0x6c018080u, PF_FLOAT, PF_CC},
+    /* a lane from outside the width, over operands that give something else than +0 there */
+    {"vsub-p", 0x60810088u, PF_FLOAT, PF_PLAIN},
+    {"vmul-t", 0x64018008u, PF_FLOAT, PF_PLAIN},
+    {"vscl-p", 0x65010088u, PF_COMPARE, PF_PLAIN},
+    {"vmov-p", 0xd0000088u, PF_FLOAT, PF_PLAIN},
+    {"vneg-s", 0xd0020008u, PF_FLOAT, PF_PLAIN},
+    {"vneg-p", 0xd0020088u, PF_FLOAT, PF_PLAIN},
+    {"vabs-s", 0xd0010008u, PF_FLOAT, PF_PLAIN},
+    {"vabs-p", 0xd0010088u, PF_FLOAT, PF_PLAIN},
+    {"vsat1-p", 0xd0050088u, PF_FLOAT, PF_PLAIN},
+    {"vmax-s", 0x6d810008u, PF_FLOAT, PF_PLAIN},
+    {"vmin-p", 0x6d010088u, PF_FLOAT, PF_PLAIN},
+    {"vsge-s", 0x6f010008u, PF_COMPARE, PF_PLAIN},
+    {"vsge-p", 0x6f010088u, PF_COMPARE, PF_PLAIN},
+    {"vslt-p", 0x6f810088u, PF_FLOAT, PF_PLAIN},
+    {"vscmp-s", 0x6e810008u, PF_FLOAT, PF_PLAIN},
+    {"vcmovt-s-0", 0xd2a00008u, PF_FLOAT, PF_PLAIN},
+    {"vcmovt-s-1", 0xd2a10008u, PF_FLOAT, PF_PLAIN},
+    {"vcmovt-p-6", 0xd2a60088u, PF_FLOAT, PF_PLAIN},
+    {"vcmovt-t-0", 0xd2a08008u, PF_FLOAT, PF_PLAIN},
+    {"vcmovf-t-1", 0xd2a98008u, PF_FLOAT, PF_PLAIN},
+    {"vcmovf-t-6", 0xd2ae8008u, PF_FLOAT, PF_PLAIN},
+    /* both operands in a lane past the width (the -d rows) */
+    {"vtfm2-p", 0xf0840088u, PF_FLOAT, PF_PLAIN},
+    {"vhtfm2-p", 0xf0840008u, PF_FLOAT, PF_PLAIN},
+    {"vtfm3-t", 0xf1048008u, PF_FLOAT, PF_PLAIN},
+    {"vhtfm3-t", 0xf1040088u, PF_FLOAT, PF_PLAIN},
+    /* the scalar in S011, S012 and S013 */
+    {"vscl-t-r1", 0x65218008u, PF_FLOAT, PF_PLAIN},
+    {"vscl-q-r1", 0x65218088u, PF_FLOAT, PF_PLAIN},
+    {"vscl-q-r2", 0x65418088u, PF_FLOAT, PF_PLAIN},
+    {"vscl-q-r3", 0x65618088u, PF_FLOAT, PF_PLAIN},
+    /* C000 from R003 or R002, C030 from R000: an operand holds one lane of the destination */
+    {"vrcp-q-03", 0xd010a380u, PF_FLOAT, PF_OVER},
+    {"vrcp-q-30", 0xd010a083u, PF_FLOAT, PF_OVER},
+    {"vdiv-q-s03", 0x6384a380u, PF_FLOAT, PF_OVER},
+    {"vdiv-q-s30", 0x6384a083u, PF_FLOAT, PF_OVER},
+    {"vdiv-q-t03", 0x63a38480u, PF_FLOAT, PF_OVER},
+    {"vqmul-q-s03", 0xf284a380u, PF_FLOAT, PF_OVER},
+    {"vcrsp-t-t02", 0xf2a28400u, PF_FLOAT, PF_OVER},
+    /* C000 over the vector, and over a column of the matrix */
+    {"vtfm4-q-dt", 0xf1808480u, PF_FLOAT, PF_OVER},
+    {"vtfm4-q-ds", 0xf1848080u, PF_FLOAT, PF_OVER},
+    /* the scalar in S102; the scalar in S011, an infinity in set 1; the outside lane of a negated column */
+    {"vmscl-q-r2", 0xf2448088u, PF_FLOAT, PF_MATRIX},
+    {"vmscl-t-inf", 0xf2218408u, PF_FLOAT, PF_MATRIX},
+    {"vmmov-t", 0xf3808008u, PF_FLOAT, PF_MATRIX},
+    /* M000 over S, over T, over E000, and over the scalar in S000 or S033 */
+    {"vmmul-q-ds", 0xf004a080u, PF_FLOAT, PF_OVER_M},
+    {"vmmul-q-dt", 0xf000a480u, PF_FLOAT, PF_OVER_M},
+    {"vmscl-q-e", 0xf204a080u, PF_FLOAT, PF_OVER_M},
+    {"vmscl-q-k00", 0xf2008480u, PF_FLOAT, PF_OVER_M},
+    {"vmscl-q-k33", 0xf2638480u, PF_FLOAT, PF_OVER_M},
+    {"vmmov-q-e", 0xf380a080u, PF_FLOAT, PF_OVER_M},
+    {"vmmov-t-e", 0xf380a000u, PF_FLOAT, PF_OVER_M},
+#else
+    {"vsgn-q", 0xd04a8088u, PF_FLOAT, PF_PLAIN},
+    {"vbfy1-p", 0xd0420088u, PF_FLOAT, PF_PLAIN},
+    {"vbfy1-q", 0xd0428088u, PF_FLOAT, PF_PLAIN},
+    {"vbfy2-q", 0xd0438088u, PF_FLOAT, PF_PLAIN},
+    {"vsrt1-q", 0xd0408088u, PF_FLOAT, PF_PLAIN},
+    {"vsrt2-q", 0xd0418088u, PF_FLOAT, PF_PLAIN},
+    {"vsrt3-q", 0xd0488088u, PF_FLOAT, PF_PLAIN},
+    {"vsrt4-q", 0xd0498088u, PF_FLOAT, PF_PLAIN},
+    {"vfad-p", 0xd0460088u, PF_FLOAT, PF_PLAIN},
+    {"vfad-t", 0xd0468008u, PF_FLOAT, PF_PLAIN},
+    {"vfad-q", 0xd0468088u, PF_FLOAT, PF_PLAIN},
+    {"vavg-p", 0xd0470088u, PF_FLOAT, PF_PLAIN},
+    {"vavg-t", 0xd0478008u, PF_FLOAT, PF_PLAIN},
+    {"vavg-q", 0xd0478088u, PF_FLOAT, PF_PLAIN},
+    {"vocp-p", 0xd0440088u, PF_FLOAT, PF_PLAIN},
+    {"vocp-q", 0xd0448088u, PF_FLOAT, PF_PLAIN},
+    {"vsocp-s", 0xd0450008u, PF_FLOAT, PF_PLAIN},
+    {"vsocp-p", 0xd0450088u, PF_FLOAT, PF_PLAIN},
+    {"vwbn-s", 0xd3800008u, PF_FLOAT, PF_PLAIN},
+    {"vrcp-q", 0xd0108088u, PF_FLOAT, PF_PLAIN},
+    {"vnrcp-q", 0xd0188088u, PF_FLOAT, PF_PLAIN},
+    {"vrexp2-q", 0xd01c8088u, PF_FLOAT, PF_PLAIN},
+    {"vf2h-p", 0xd0320088u, PF_FLOAT, PF_PLAIN},
+    {"vf2h-q", 0xd0328088u, PF_FLOAT, PF_PLAIN},
+    {"vf2iz-q", 0xd2258088u, PF_FLOAT, PF_PLAIN},
+    {"vdet-p", 0x67010088u, PF_FLOAT, PF_PLAIN},
+    {"vsbn-s", 0x61010008u, PF_FLOAT, PF_PLAIN},
+    {"vcrs-t", 0x66818008u, PF_FLOAT, PF_PLAIN},
+    {"vhdp-q", 0x66018088u, PF_FLOAT, PF_PLAIN},
+    {"vscl-q", 0x65018088u, PF_FLOAT, PF_PLAIN},
+    {"vdiv-q", 0x63818088u, PF_FLOAT, PF_PLAIN},
+    {"vcmovt-q-1", 0xd2a18088u, PF_FLOAT, PF_PLAIN},
+    {"vcmovt-q-6", 0xd2a68088u, PF_FLOAT, PF_PLAIN},
+    {"vqmul-q", 0xf2818088u, PF_FLOAT, PF_PLAIN},
+    {"vcrsp-t", 0xf2818008u, PF_FLOAT, PF_PLAIN},
+    {"vrot-q", 0xf3a48088u, PF_FLOAT, PF_PLAIN},
+    {"vtfm4-q", 0xf1848088u, PF_FLOAT, PF_PLAIN},
+    {"vhtfm4-q", 0xf1848008u, PF_FLOAT, PF_PLAIN},
+    {"vsge-q", 0x6f018088u, PF_COMPARE, PF_PLAIN},
+    {"vslt-q", 0x6f818088u, PF_COMPARE, PF_PLAIN},
+    {"vscmp-q", 0x6e818088u, PF_COMPARE, PF_PLAIN},
+    {"vt4444-q", 0xd0598088u, PF_WORD, PF_PLAIN},
+    {"vt5551-q", 0xd05a8088u, PF_WORD, PF_PLAIN},
+    {"vt5650-q", 0xd05b8088u, PF_WORD, PF_PLAIN},
+    {"vh2f-s", 0xd0330008u, PF_WORD, PF_PLAIN},
+    {"vh2f-p", 0xd0330088u, PF_WORD, PF_PLAIN},
+    {"vc2i-s", 0xd0390008u, PF_WORD, PF_PLAIN},
+    {"vuc2i-s", 0xd0380008u, PF_WORD, PF_PLAIN},
+    {"vus2i-s", 0xd03a0008u, PF_WORD, PF_PLAIN},
+    {"vus2i-p", 0xd03a0088u, PF_WORD, PF_PLAIN},
+    {"vs2i-s", 0xd03b0008u, PF_WORD, PF_PLAIN},
+    {"vs2i-p", 0xd03b0088u, PF_WORD, PF_PLAIN},
+    {"vi2uc-q", 0xd03c8088u, PF_WORD, PF_PLAIN},
+    {"vi2c-q", 0xd03d8088u, PF_WORD, PF_PLAIN},
+    {"vi2us-p", 0xd03e0088u, PF_WORD, PF_PLAIN},
+    {"vi2us-q", 0xd03e8088u, PF_WORD, PF_PLAIN},
+    {"vi2s-p", 0xd03f0088u, PF_WORD, PF_PLAIN},
+    {"vi2s-q", 0xd03f8088u, PF_WORD, PF_PLAIN},
+    {"vi2f-q", 0xd2838088u, PF_WORD, PF_PLAIN},
+    {"vrndi-s", 0xd0210008u, PF_WORD, PF_PLAIN},
+    {"vrndi-q", 0xd0218088u, PF_WORD, PF_PLAIN},
+    {"vrndf1-s", 0xd0220008u, PF_WORD, PF_PLAIN},
+    {"vrndf1-q", 0xd0228088u, PF_WORD, PF_PLAIN},
+    {"vrndf2-q", 0xd0238088u, PF_WORD, PF_PLAIN},
+    {"vrnds-s", 0xd0200000u, PF_WORD, PF_SEED},
+    {"vmmov-q", 0xf3808088u, PF_FLOAT, PF_MATRIX},
+    {"vmidt-q", 0xf3838088u, PF_FLOAT, PF_MATRIX},
+    {"vmscl-q", 0xf2048088u, PF_FLOAT, PF_MATRIX},
+    {"vmmul-q", 0xf004a088u, PF_FLOAT, PF_MATRIX},
+#endif
+};
+
+/* For vpfxs and vpfxt: negate; abs; y,x,w,z; w,z,y,x; x,x,x,x; 0,1,2,1/2; 3,1/3,1/4,1/6; x,x,-1,w. */
+static const uint32_t s_pf_source[PF_CELLS] = {
+    0xf00e4u, 0x00fe4u, 0x000b1u, 0x0001bu, 0x00000u, 0x0f0e4u, 0x0ffe4u, 0x440d0u,
+};
+/* The `-d` cells, vpfxs, vpfxt and vpfxd each: [0:1]; [-1:1]; ,m,,m; m,,m,; [0:1],m,[-1:1], ; negate both operands;
+   abs of the first and constants for the second; both swizzled, with [-1:1]. Case 303 has in the last four: constants
+   for both, 0,1,2,1/2 and 1,0,1/2,2; both w,z,y,x; the first alone -w,-z,-y,-x; the second alone. */
+static const uint32_t s_pf_dest[PF_CELLS][3] = {
+    {0xe4u, 0xe4u, 0x055u}, {0xe4u, 0xe4u, 0x0ffu}, {0xe4u, 0xe4u, 0xa00u}, {0xe4u, 0xe4u, 0x500u},
+#if PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_REST
+    {0x0f0e4u, 0x0f0b1u, 0u}, {0x0001bu, 0x0001bu, 0u}, {0xf001bu, 0xe4u, 0u}, {0xe4u, 0xf001bu, 0u},
+#else
+    {0xe4u, 0xe4u, 0x231u}, {0xf00e4u, 0xf00e4u, 0u}, {0x00fe4u, 0x0f0e4u, 0u}, {0x0001bu, 0x000b1u, 0x0ffu},
+#endif
+};
+static const uint32_t s_pf_none[3] = {0xe4u, 0xe4u, 0u};
+
+/* Three sets a kind, the first operand (C000), then the second (C010). */
+static const uint32_t s_pf_sets[3][PF_SETS][8] = {
+    {
+        {0x3fc00000u, 0xc0100000u, 0x40400000u, 0x3f200000u,    /* 1.5, -2.25, 3, 0.625 */
+         0x3f400000u, 0x40800000u, 0xbfc00000u, 0x40200000u},   /* 0.75, 4, -1.5, 2.5 */
+        {0xffc00022u, 0x7f800000u, 0x00000001u, 0x80000000u,    /* -qNaN, +inf, smallest denormal, -0 */
+         0x3f800000u, 0xff800000u, 0x80000001u, 0x00000000u},   /* 1, -inf, its negative, +0 */
+        {0x00000000u, 0x7f800033u, 0x807fffffu, 0xbf800000u,    /* +0, +sNaN, -largest denormal, -1 */
+         0x80000000u, 0x40000000u, 0x7f800000u, 0x7fc00011u},   /* -0, 2, +inf, +qNaN */
+    },
+    {   /* where a denormal that counts as a zero gives another answer than one that does not */
+        {0x00000001u, 0x80000001u, 0x00000000u, 0x007fffffu,    /* +-smallest denormal, +0, largest denormal */
+         0x00000000u, 0x00000000u, 0x00000001u, 0x00800000u},   /* +0, +0, smallest denormal, smallest normal */
+        {0x807fffffu, 0x00800000u, 0x80000000u, 0x3fc00000u,    /* -largest denormal, smallest normal, -0, 1.5 */
+         0x80000000u, 0x007fffffu, 0x80000001u, 0x3fc00000u},   /* -0, largest and -smallest denormal, 1.5 */
+        {0x7fc00000u, 0x00000001u, 0xff800000u, 0x80800000u,    /* qNaN, smallest denormal, -inf, -smallest normal */
+         0x00000001u, 0x7fc00000u, 0x80000001u, 0x807fffffu},   /* smallest denormal, qNaN, its negative, -largest */
+    },
+    {   /* bytes, halves and words whose results lie outside [-1:1] when they are read as numbers */
+        {0x82404120u, 0x7f80ff01u, 0x01020304u, 0x60dcba98u, 0x3c00c000u, 0x7bff0400u, 0x41204280u, 0xc120c0a0u},
+        {0x41208480u, 0xc0a0c0a0u, 0x42c83e00u, 0x7c01fe00u, 0x80402010u, 0x00ff00ffu, 0x7fffffffu, 0x80000000u},
+        {0x00000000u, 0xffffffffu, 0x3f800000u, 0xbf800000u, 0x00000001u, 0x00018000u, 0x7fff8000u, 0x12345678u},
+    },
+};
+
+/* +-0, +-infinity, denormals, the ends of the normal numbers, five more numbers, quiet and signaling NaNs. */
+static const uint32_t s_pf_values[PF_VALUES] = {
+    0x00000000u, 0x80000000u, 0x7f800000u, 0xff800000u, 0x00000001u, 0x80000001u, 0x00012345u, 0x00400000u,
+    0x007fffffu, 0x807fffffu, 0x00800000u, 0x80800000u, 0x00ffffffu, 0x7f7fffffu, 0xff7fffffu, 0x3f800000u,
+    0x3f7fffffu, 0x3f000000u, 0x35800000u, 0x71c00001u, 0x7fc00000u, 0xffc00000u, 0x7fc00001u, 0x7fd55555u,
+    0x7fffffffu, 0xffffffffu, 0x7f800001u, 0xff800001u, 0x7f800100u, 0x7f812345u, 0x7fa00000u, 0xffaaaaaau,
+};
+
+static const uint32_t s_pf_rcx[8] = {
+    0x2468ace0u, 0x13579bdfu, 0x907f6e50u, 0xc4d5e6d8u, 0x3f800001u, 0x55555555u, 0x0f1e2d3cu, 0x7fc00000u,
+};
+
+static uint32_t s_pf_in[TN_IMAGE_WORDS] __attribute__((aligned(64)));
+static uint32_t s_pf_out[3][TN_IMAGE_WORDS] __attribute__((aligned(64)));      /* no prefix, the cell, again */
+static uint32_t s_pf_ctl[3][PF_CTL] __attribute__((aligned(16)));
+extern uint32_t pf_slot[4];     /* in pf_cell */
+
+__attribute__((noinline, noclone))
+static void pf_cell(const uint32_t *in, uint32_t *out, uint32_t *ctl)
+{
+    __asm__ volatile(
+        "li $t0, 0x15\n\t"
+        ".word 0x48e80083\n\t"             /* mtvc $t0, VFPU_CC */
+        TN_RCX_WRITE("%[rcx]")
+        TN_LOAD_ALL
+        ".globl pf_slot\n"
+        "pf_slot:\n\t"
+        ".word 0xdc0000e4\n\t.word 0xdd0000e4\n\t.word 0xde000000\n\t.word 0xffff0000\n\t"
+        ".word 0x48690080\n\tsw $t1, 0(%[ctl])\n\t.word 0x48690081\n\tsw $t1, 4(%[ctl])\n\t"
+        ".word 0x48690082\n\tsw $t1, 8(%[ctl])\n\t.word 0x48690083\n\tsw $t1, 12(%[ctl])\n\t"
+        TN_RCX_READ("%[after]")
+        ".word 0xdc0000e4\n\t.word 0xdd0000e4\n\t.word 0xde000000\n\t"
+        TN_STORE_ALL
+        :
+        : [in] "r"(in), [out] "r"(out), [ctl] "r"(ctl), [after] "r"(ctl + 4), [rcx] "r"(s_pf_rcx)
+        : "t0", "t1", "memory");
+}
+
+/* One run over operand set `set`, or over value `set`, into output `to`. */
+static void pf_run(const struct pf_form *f, unsigned set, const uint32_t *prefix, unsigned to)
+{
+    for (unsigned i = 0; i < TN_IMAGE_WORDS; i++) {
+        s_pf_in[i] = 0x3f800000u | (i << 16);
+    }
+    if (f->operands == PF_VALUE) {
+        s_pf_in[0] = s_pf_values[set];
+    } else {
+        memcpy(s_pf_in, s_pf_sets[f->operands][set], sizeof(s_pf_sets[0][0]));
+    }
+    for (unsigned i = 0; i < 4u; i++) {
+        s_pf_in[PF_DST + i] = TN_SENTINEL;
+    }
+    pf_slot[0] = 0xdc000000u | prefix[0];
+    pf_slot[1] = 0xdd000000u | prefix[1];
+    pf_slot[2] = 0xde000000u | prefix[2];
+    pf_slot[3] = f->word;
+    sceKernelDcacheWritebackAll();
+    sceKernelIcacheInvalidateAll();
+    pf_cell(s_pf_in, s_pf_out[to], s_pf_ctl[to]);
+}
+
+/* Cell `c` of a row: run it twice, note what changed in w[0] and w[1], and add its four words. */
+static void pf_note(const struct pf_form *f, unsigned set, const uint32_t *prefix, unsigned c, uint32_t *w)
+{
+    /* A matrix has as many columns as its form has lanes (size bits 7 and 15). */
+    const int matrix = f->result == PF_MATRIX || f->result == PF_OVER_M;
+    const unsigned at = f->result == PF_SEED ? PF_DST : ((f->word >> 2) & 7u) * 16u + (f->word & 3u) * 4u;
+    const unsigned end = at + (matrix ? 4u + ((f->word >> 5) & 4u) + ((f->word >> 12) & 8u) : 4u);
+    const uint32_t *const out = s_pf_out[1], *const ctl = s_pf_ctl[1];
+    unsigned beside = 0, columns = 0, rcx = 0;
+    pf_run(f, set, prefix, 1u);
+    pf_run(f, set, prefix, 2u);
+    for (unsigned i = 0; i < TN_IMAGE_WORDS; i++) {
+        beside |= (i < at || i >= end) && out[i] != s_pf_in[i];
+        columns |= i >= at && i + 4u < end && out[i] != s_pf_out[0][i];
+    }
+    for (unsigned i = 4; i < PF_CTL; i++) {
+        rcx |= ctl[i] != s_pf_ctl[0][i];
+    }
+    const unsigned again = memcmp(s_pf_out[1], s_pf_out[2], sizeof(s_pf_out[1])) != 0 ||
+                           memcmp(s_pf_ctl[1], s_pf_ctl[2], sizeof(s_pf_ctl[1])) != 0;
+    const unsigned left = ctl[0] != 0xe4u || ctl[1] != 0xe4u || ctl[2] != 0u;
+    w[0] |= (uint32_t)beside << c | (uint32_t)(ctl[3] != 0x15u) << (8u + c) | (uint32_t)left << (16u + c) |
+            (uint32_t)again << (24u + c);
+    w[1] |= (uint32_t)(matrix && columns) << c | (uint32_t)rcx << (8u + c);
+    for (unsigned i = 0; i < 4u; i++) {
+        static const uint8_t seed[4] = {4u, 8u, 7u, 11u};
+        w[2u + 4u * c + i] = f->result == PF_SEED ? ctl[seed[i]] : out[end - 4u + i];
+    }
+}
+
+/* Cell `c` of a vcmp row: its 16 conditions, each run twice. */
+static void pf_note_cc(const struct pf_form *f, unsigned set, const uint32_t *prefix, unsigned c, uint32_t *w)
+{
+    for (unsigned cond = 0; cond < 16u; cond++) {
+        const struct pf_form one = {f->name, f->word | cond, f->operands, f->result};
+        const uint32_t *const ctl = s_pf_ctl[1];
+        pf_run(&one, set, prefix, 1u);
+        pf_run(&one, set, prefix, 2u);
+        const unsigned beside = memcmp(s_pf_out[1], s_pf_in, sizeof(s_pf_in)) != 0;
+        const unsigned left = ctl[0] != 0xe4u || ctl[1] != 0xe4u || ctl[2] != 0u;
+        const unsigned again = memcmp(s_pf_out[1], s_pf_out[2], sizeof(s_pf_out[1])) != 0 ||
+                               memcmp(s_pf_ctl[1], s_pf_ctl[2], sizeof(s_pf_ctl[1])) != 0;
+        w[0] |= (uint32_t)beside << c | (uint32_t)(ctl[3] > 0x3fu) << (8u + c) | (uint32_t)left << (16u + c) |
+                (uint32_t)again << (24u + c);
+        w[2u + 4u * c + cond / 4u] |= (ctl[3] & 0xffu) << (8u * (cond % 4u));
+    }
+}
+
+/* Row <form>-m: M000 as a whole over set 0, without a prefix and with S negated. */
+static void pf_whole(const struct pf_form *f)
+{
+    static const uint32_t negated[3] = {0xf00e4u, 0xe4u, 0u};
+    char name[32];
+    uint32_t w[2u + 2u * 16u] = {0};
+    snprintf(name, sizeof(name), "%s-m", f->name);
+    hle_step(name);
+    for (unsigned c = 0; c < 2u; c++) {
+        pf_run(f, 0u, c == 0u ? s_pf_none : negated, 1u);
+        pf_run(f, 0u, c == 0u ? s_pf_none : negated, 2u);
+        w[0] |= (uint32_t)(memcmp(s_pf_out[1], s_pf_out[2], sizeof(s_pf_out[1])) != 0) << (24u + c);
+        memcpy(&w[2u + 16u * c], s_pf_out[1], 16u * sizeof(w[0]));
+    }
+    hle_record(name, "PASS", f->word, w, 2u + 2u * 16u);
+}
+
+/* Row <form>-<kind><set>: kind s, t or d, eight cells; kind n: the three sets without a prefix. */
+static void pf_row(const struct pf_form *f, char kind, unsigned set)
+{
+    char name[32];
+    uint32_t w[2u + 4u * PF_CELLS] = {0};
+    const unsigned count = kind == 'n' ? PF_SETS : PF_CELLS;
+    if (kind == 'n') {
+        snprintf(name, sizeof(name), "%s-n", f->name);
+    } else {
+        snprintf(name, sizeof(name), "%s-%c%u", f->name, kind, set);
+    }
+    hle_step(name);
+    for (unsigned c = 0; c < count; c++) {
+        const unsigned from = kind == 'n' ? c : set;
+        const uint32_t prefix[3] = {
+            kind == 's' ? s_pf_source[c] : kind == 'd' ? s_pf_dest[c][0] : s_pf_none[0],
+            kind == 't' ? s_pf_source[c] : kind == 'd' ? s_pf_dest[c][1] : s_pf_none[1],
+            kind == 'd' ? s_pf_dest[c][2] : s_pf_none[2],
+        };
+        if (f->result == PF_CC) {
+            pf_note_cc(f, from, prefix, c, w);
+            continue;
+        }
+        if (c == 0u || kind == 'n') {
+            pf_run(f, from, s_pf_none, 0u);
+        }
+        pf_note(f, from, prefix, c, w);
+    }
+    hle_record(name, "PASS", f->word, w, 2u + 4u * count);
+}
+
+static int hle_run(void)
+{
+    static const char *const kind[3] = {"operands-float", "operands-compare", "operands-word"};
+    /* Traps off before the first VFPU cell, as in the vfpu-compare case. */
+    __asm__ volatile("ctc1 $0, $31" ::: "memory");
+    hle_step("prefixes");
+    hle_record("prefixes-st", "PASS", 0u, s_pf_source, PF_CELLS);
+    hle_record("prefixes-d", "PASS", 0u, s_pf_dest[0], 3u * PF_CELLS);
+    for (unsigned i = 0; i < 3u; i++) {
+        hle_record(kind[i], "PASS", i, s_pf_sets[i][0], 8u * PF_SETS);
+    }
+#if PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_REST
+    static const struct pf_form alone[2] = {
+        {"vsbz-s-values", 0xd0360008u, PF_VALUE, PF_PLAIN}, {"vlgb-s-values", 0xd0370008u, PF_VALUE, PF_PLAIN},
+    };
+    hle_record("values", "PASS", 0u, s_pf_values, PF_VALUES);
+    for (unsigned i = 0; i < 2u; i++) {
+        uint32_t w[PF_VALUES];
+        hle_step(alone[i].name);
+        for (unsigned v = 0; v < PF_VALUES; v++) {
+            pf_run(&alone[i], v, s_pf_none, 1u);
+            w[v] = s_pf_out[1][PF_DST];
+        }
+        hle_record(alone[i].name, "PASS", alone[i].word, w, PF_VALUES);
+    }
+#endif
+    for (unsigned i = 0; i < PF_FORMS; i++) {
+        pf_row(&s_pf_forms[i], 'n', 0u);
+        for (unsigned k = 0; k < 6u; k++) {
+            pf_row(&s_pf_forms[i], "std"[k / 2u], k % 2u);
+        }
+        if (s_pf_forms[i].result == PF_OVER_M) {
+            pf_whole(&s_pf_forms[i]);
+        }
+    }
+    return 1;
+}
+
+#endif /* HLE_CASE_VFPU_PREFIX_FORMS, HLE_CASE_VFPU_PREFIX_WIDTHS, HLE_CASE_VFPU_PREFIX_REST */
+
 #if PSP_ORACLE_CASE == HLE_CASE_VFPU_CC_CMOV
 
 /* #326 VFPU condition codes and conditional moves (PSP-VFPU-CCCMOV-001), two passes,
@@ -6219,6 +6768,1946 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_CPU_EDGES */
+
+#if PSP_ORACLE_CASE == HLE_CASE_INTR_ORDER
+
+/* #325 interrupt order and nesting (PSP-HLE-INTR-002), one launch, user mode. hle-intr-cells
+   measured one source at a time; here two sources meet:
+   - what a resume delivers when a VBLANK and an alarm, two alarms, or an alarm and a VTimer all
+     came due inside a sceKernelCpuSuspendIntr window, in which order, and whether the first handler
+     runs before the statement after the resume;
+   - how many calls a rescheduling alarm that fell behind inside a window makes, and when;
+   - whether an interrupt that comes due while another handler runs waits for it to return.
+   Every handler appends one entry (which source, the interrupted code's step, entry and exit time) to
+   one log. A cell sets its alarms relative to a VBLANK entry, waits with bounded waits, cancels its
+   alarms and writes one record per pass. A window is 12 or 20 ms and a held handler 3 ms, inside the
+   50 ms and 25 ms hle-intr-cells measured; no COP0 or timer register is touched. */
+
+#include <pspintrman.h>
+
+#define IO_LOG 12u
+#define IO_PASSES 3u
+#define IO_FRAME_US 16683u
+#define IO_SOURCES 5u
+#define IO_WORDS (6u + 3u * IO_LOG)
+enum { IO_VBL = 1, IO_ALARM_A, IO_ALARM_B, IO_VTIMER };
+
+struct io_entry {
+    volatile uint32_t source, step, in, out;
+};
+static struct io_entry s_io_log[IO_LOG];
+static volatile uint32_t s_io_count;        /* handler entries */
+static volatile uint32_t s_io_on;           /* the log takes entries */
+static volatile uint32_t s_io_step;         /* what the interrupted thread is doing */
+static volatile uint32_t s_io_vbl;          /* VBLANK handler entries, always counted */
+static volatile uint32_t s_io_vbl_at;       /* time of the last one */
+static volatile uint32_t s_io_hold[IO_SOURCES];  /* microseconds the next call of a source holds */
+static volatile uint32_t s_io_again;        /* reschedules left for alarm A */
+
+static void io_spin(uint32_t from, uint32_t us)
+{
+    while ((uint32_t)(sceKernelGetSystemTimeLow() - from) < us) {
+    }
+}
+
+static void io_enter(uint32_t source)
+{
+    const uint32_t t = sceKernelGetSystemTimeLow();
+    const uint32_t n = s_io_count;
+    const uint32_t hold = s_io_hold[source];
+    if (source == IO_VBL) {
+        s_io_vbl_at = t;
+        s_io_vbl++;
+    }
+    if (s_io_on == 0u) {
+        return;
+    }
+    s_io_count = n + 1u;
+    if (n < IO_LOG) {
+        s_io_log[n].source = source;
+        s_io_log[n].step = s_io_step;
+        s_io_log[n].in = t;
+    }
+    if (hold != 0u) {
+        s_io_hold[source] = 0u;
+        io_spin(t, hold);
+    }
+    if (n < IO_LOG) {
+        s_io_log[n].out = sceKernelGetSystemTimeLow();
+    }
+}
+
+static int io_vbl_handler(int sub, void *arg)
+{
+    (void)sub;
+    (void)arg;
+    io_enter(IO_VBL);
+    return -1;
+}
+
+static SceUInt io_alarm_a(void *common)
+{
+    (void)common;
+    io_enter(IO_ALARM_A);
+    if (s_io_again != 0u) {
+        s_io_again--;
+        return 2000u;
+    }
+    return 0u;
+}
+
+static SceUInt io_alarm_b(void *common)
+{
+    (void)common;
+    io_enter(IO_ALARM_B);
+    return 0u;
+}
+
+static SceUInt io_vtimer(SceUID uid, SceKernelSysClock *sched, SceKernelSysClock *actual, void *common)
+{
+    (void)uid;
+    (void)sched;
+    (void)actual;
+    (void)common;
+    io_enter(IO_VTIMER);
+    return 0u;
+}
+
+/* Delays relative to the VBLANK entry the pass starts at; 0: not used. again: how often alarm A
+   reschedules itself by 2 ms. window: the suspension, from that entry on. hold: which source holds
+   its call for 3 ms. first_b: alarm B is set before alarm A. */
+struct io_cell {
+    const char *name;
+    uint32_t alarm_a, alarm_b, vtimer, again, window, hold, first_b;
+};
+static const struct io_cell k_io_cells[] = {
+    {"free-alarms", 4000u, 8000u, 0u, 0u, 0u, 0u, 0u},                /* the control: nothing is masked */
+    {"mask-vbl-alarm", 4000u, 0u, 0u, 0u, 20000u, 0u, 0u},            /* the alarm is due first */
+    {"mask-alarm-vbl", 18000u, 0u, 0u, 0u, 20000u, 0u, 0u},           /* the VBLANK is due first */
+    {"mask-alarms-ab", 4000u, 8000u, 0u, 0u, 12000u, 0u, 0u},
+    {"mask-alarms-ba", 8000u, 4000u, 0u, 0u, 12000u, 0u, 0u},
+    {"mask-alarms-late-first", 8000u, 4000u, 0u, 0u, 12000u, 0u, 1u},
+    {"mask-vtimer-alarm", 8000u, 0u, 4000u, 0u, 12000u, 0u, 0u},
+    {"mask-alarm-vtimer", 4000u, 0u, 8000u, 0u, 12000u, 0u, 0u},
+    {"mask-alarm-again", 5000u, 0u, 0u, 5u, 12000u, 0u, 0u},          /* due at 5, 7, 9, 11, 13, 15 ms */
+    {"hold-vbl-alarm", IO_FRAME_US + 1000u, 0u, 0u, 0u, 0u, IO_VBL, 0u},
+    {"hold-alarm-vbl", IO_FRAME_US - 1000u, 0u, 0u, 0u, 0u, IO_ALARM_A, 0u},
+    {"hold-alarm-alarm", 4000u, 5000u, 0u, 0u, 0u, IO_ALARM_A, 0u},
+};
+#define IO_CELL_COUNT (sizeof(k_io_cells) / sizeof(k_io_cells[0]))
+
+/* What is left until `due` microseconds after `from`, or 0 when that is less than 100 us away: the
+   thread wakes up to 3.4 ms after the VBLANK it waited for, and a due time that has passed would
+   wrap into a delay of over an hour. */
+static uint32_t io_left(uint32_t from, uint32_t due)
+{
+    const uint32_t gone = sceKernelGetSystemTimeLow() - from;
+    return gone + 100u < due ? due - gone : 0u;
+}
+
+/* An alarm `due` microseconds after `from`; -1 when the cell has none or it is too late for it. */
+static SceUID io_alarm(uint32_t from, uint32_t due, SceKernelAlarmHandler handler)
+{
+    const uint32_t left = io_left(from, due);
+    return left != 0u ? sceKernelSetAlarm(left, handler, NULL) : -1;
+}
+
+/* Record <name>-p<pass>: result = the handler entries; out0..5 = the suspension's start and end after
+   the pass's VBLANK entry, the entries seen before the resume, the time right after it, the
+   suspend word and what is armed (bit 0 alarm A, bit 1 alarm B, bit 2 the VTimer); FAIL when the pass
+   started too late to arm all the cell names; out6..41 = up to IO_LOG entries
+   of source << 8 | step, entry and exit time, from the same VBLANK entry. Steps: 1 the wait or the
+   window, 2 the statement after the resume, 3 the time after that was read. */
+static void io_pass(const struct io_cell *c, uint32_t pass)
+{
+    static char name[48];
+    uint32_t w[IO_WORDS];
+    uint32_t start = 0u, end = 0u, before = 0u, after = 0u, flags = 0u;
+    for (uint32_t i = 0; i < IO_WORDS; i++) {
+        w[i] = 0xffffffffu;
+    }
+    snprintf(name, sizeof(name), "%s-p%u", c->name, (unsigned int)pass);
+    hle_step(name);
+    s_io_on = 0u;
+    s_io_count = 0u;
+    s_io_step = 1u;
+    s_io_again = c->again;
+    for (uint32_t i = 0; i < IO_SOURCES; i++) {
+        s_io_hold[i] = 0u;
+    }
+    const SceUID vt = c->vtimer != 0u ? sceKernelCreateVTimer("io_vt", NULL) : -1;
+    /* Start right after a VBLANK entry (bounded: 100 ms). */
+    const uint32_t seen = s_io_vbl;
+    for (uint32_t i = 0; i < 1000u; i++) {
+        if (s_io_vbl != seen) {
+            break;
+        }
+        sceKernelDelayThread(100);
+    }
+    const uint32_t t0 = s_io_vbl_at;
+    const uint32_t vt_left = vt >= 0 ? io_left(t0, c->vtimer) : 0u;
+    if (vt_left != 0u) {
+        SceKernelSysClock due;
+        due.low = vt_left;
+        due.hi = 0u;
+        (void)sceKernelSetVTimerHandler(vt, &due, io_vtimer, NULL);
+        (void)sceKernelStartVTimer(vt);
+    }
+    SceUID b = c->first_b != 0u ? io_alarm(t0, c->alarm_b, io_alarm_b) : -1;
+    const SceUID a = io_alarm(t0, c->alarm_a, io_alarm_a);
+    if (c->first_b == 0u) {
+        b = io_alarm(t0, c->alarm_b, io_alarm_b);
+    }
+    if (c->hold != 0u) {
+        s_io_hold[c->hold] = 3000u;
+    }
+    s_io_on = 1u;
+    if (c->window != 0u) {
+        flags = sceKernelCpuSuspendIntr();
+        start = sceKernelGetSystemTimeLow();
+        io_spin(t0, c->window);
+        before = s_io_count;
+        end = sceKernelGetSystemTimeLow();
+        sceKernelCpuResumeIntr(flags);
+        s_io_step = 2u;
+        after = sceKernelGetSystemTimeLow();
+        s_io_step = 3u;
+    } else {
+        start = sceKernelGetSystemTimeLow();
+        end = start;
+        after = start;
+    }
+    sceKernelDelayThread(30000);
+    s_io_on = 0u;
+    if (a >= 0) {
+        (void)sceKernelCancelAlarm(a);
+    }
+    if (b >= 0) {
+        (void)sceKernelCancelAlarm(b);
+    }
+    if (vt >= 0) {
+        (void)sceKernelStopVTimer(vt);
+        (void)sceKernelDeleteVTimer(vt);
+    }
+    const uint32_t entries = s_io_count;
+    const uint32_t n = entries < IO_LOG ? entries : IO_LOG;
+    w[0] = start - t0;
+    w[1] = end - t0;
+    w[2] = before;
+    w[3] = after - t0;
+    w[4] = flags;
+    w[5] = (a >= 0 ? 1u : 0u) | (b >= 0 ? 2u : 0u) | (vt_left != 0u ? 4u : 0u);
+    const uint32_t armed = (c->alarm_a != 0u ? 1u : 0u) | (c->alarm_b != 0u ? 2u : 0u) |
+                           (c->vtimer != 0u ? 4u : 0u);
+    for (uint32_t i = 0; i < n; i++) {
+        w[6u + 3u * i] = (s_io_log[i].source << 8) | s_io_log[i].step;
+        w[7u + 3u * i] = s_io_log[i].in - t0;
+        w[8u + 3u * i] = s_io_log[i].out - t0;
+    }
+    hle_record(name, w[5] == armed ? "PASS" : "FAIL", entries, w, IO_WORDS);
+}
+
+static int hle_run(void)
+{
+    /* Slot 0 of VBLANK is taken in the XMB context: the first free slot, as in hle-intr-cells. */
+    hle_step("vbl-register");
+    int slot = -1, reg = -1;
+    for (int s = 0; s < 16; s++) {
+        reg = sceKernelRegisterSubIntrHandler(PSP_VBLANK_INT, s, (void *)io_vbl_handler, NULL);
+        if (reg >= 0) {
+            slot = s;
+            break;
+        }
+    }
+    const int en = slot >= 0 ? sceKernelEnableSubIntr(PSP_VBLANK_INT, slot) : -1;
+    const uint32_t w[2] = {(uint32_t)slot, (uint32_t)en};
+    hle_record("vbl-register", slot >= 0 && en >= 0 ? "PASS" : "FAIL", (uint32_t)reg, w, 2);
+    if (slot >= 0 && en >= 0) {
+        for (uint32_t i = 0; i < IO_CELL_COUNT; i++) {
+            for (uint32_t pass = 0; pass < IO_PASSES; pass++) {
+                io_pass(&k_io_cells[i], pass);
+            }
+        }
+    }
+    /* A registered handler is released on every path. */
+    if (slot >= 0) {
+        hle_step("vbl-release");
+        const int dis = sceKernelDisableSubIntr(PSP_VBLANK_INT, slot);
+        const int rel = sceKernelReleaseSubIntrHandler(PSP_VBLANK_INT, slot);
+        const uint32_t r[2] = {(uint32_t)dis, (uint32_t)rel};
+        hle_record("vbl-release", "PASS", (uint32_t)rel, r, 2);
+    }
+    return slot >= 0 && en >= 0;
+}
+
+#endif /* HLE_CASE_INTR_ORDER */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_CPU_COSTS || PSP_ORACLE_CASE == HLE_CASE_THREAD_COSTS || \
+    PSP_ORACLE_CASE == HLE_CASE_SCRATCH_COSTS || PSP_ORACLE_CASE == HLE_CASE_WAIT_KINDS
+
+/* PSP-CPU-COSTS-001, PSP-CPU-COSTS-002, PSP-THREAD-COSTS-001 and PSP-WAIT-KINDS-001 (#6092): what things cost on the console, in CPU cycles
+   from COP0 Count (one a cycle, PSP-CPU-EDGES-001), at 222/111 and at 333/166 MHz. PSP-CPU-TIMING-001
+   has the independent integer, FPU and VFPU instructions, the cache hits, the streamed misses and six
+   API calls at 333 MHz; nothing of that is repeated but two rows that tie the two methods together.
+
+   Every measured body runs in user mode. Only the read of Count is kernel code, through kuKernelCall,
+   as cpu-edges does it; it writes nothing. A body runs
+   once with interrupts on (that reading is the row's last word), CC_WARM times more, then CC_REPEATS times
+   with interrupts suspended around it alone, some 10 to 60 microseconds. The row has the smallest,
+   middle and largest reading as they were read: the two bridge calls are in every one, and the row
+   "empty" is their price. A cost is (row - empty) / units; a row that begins cold or dirty takes empty-cold,
+   empty-dirty or empty-cold-code in place of empty.
+
+   Memory is the probe's own and 8 KiB of eDRAM at 0x041c0000, put back; scratch-costs, a launch of its
+   own, uses 16 bytes of the scratchpad and puts them back, unless its thread had to be ended. The eDRAM rows are skipped when the displayed buffer reaches there. The clocks are put back at
+   the end. Nothing is written but the host0 log. */
+
+#include <kubridge.h>
+#include <psppower.h>
+#include <psputils.h>
+#include <pspdisplay.h>
+
+#define CC_WARM 2u
+#define CC_REPEATS 15u
+#define CC_WORDS 5u
+
+static int cc_count_read(uint32_t *out)
+{
+    uint32_t count;
+    __asm__ volatile("mfc0 %0, $9" : "=r"(count));
+    out[0] = count;
+    return 0;
+}
+
+static uint32_t cc_count(void)
+{
+    static KernelCallArg arg;
+    static uint32_t count;
+    arg.arg1 = (uint32_t)&count;
+    (void)kuKernelCall((void *)cc_count_read, &arg);
+    return *(volatile uint32_t *)&count;
+}
+
+static void cc_sort(uint32_t *v, uint32_t n)
+{
+    for (uint32_t i = 1; i < n; i++) {
+        const uint32_t x = v[i];
+        uint32_t j = i;
+        for (; j > 0u && v[j - 1u] > x; j--) v[j] = v[j - 1u];
+        v[j] = x;
+    }
+}
+
+/* Row cost-<mhz>-<name>, 5 words: the smallest, middle and largest reading, the units in one reading,
+   and `extra`. result = the smallest. */
+static int s_cc_mhz;
+static void cc_row(const char *name, const char *status, uint32_t *v, uint32_t units, uint32_t extra)
+{
+    static char row[64];
+    cc_sort(v, CC_REPEATS);
+    const uint32_t w[CC_WORDS] = {v[0], v[CC_REPEATS / 2u], v[CC_REPEATS - 1u], units, extra};
+    snprintf(row, sizeof(row), "cost-%d-%s", s_cc_mhz, name);
+    hle_record(row, status, v[0], w, CC_WORDS);
+}
+
+static int cc_clock(int cpu, int bus)
+{
+    const int rc = scePowerSetClockFrequency(cpu, cpu, bus);
+    (void)sceKernelDelayThread(20000);
+    const uint32_t w[3] = {(uint32_t)rc, (uint32_t)scePowerGetCpuClockFrequencyInt(),
+                           (uint32_t)scePowerGetBusClockFrequencyInt()};
+    s_cc_mhz = cpu;
+    hle_record(cpu == 222 ? "clock-222" : "clock-333", rc >= 0 ? "PASS" : "FAIL", (uint32_t)rc, w, 3u);
+    return rc >= 0;
+}
+
+static void cc_measure_all(void);
+
+static int hle_run(void)
+{
+    hle_step("clock-found");
+    const int cpu = scePowerGetCpuClockFrequencyInt();
+    const int bus = scePowerGetBusClockFrequencyInt();
+    uint32_t w[3] = {(uint32_t)cpu, (uint32_t)bus, 0u};
+    hle_record("clock-found", "PASS", (uint32_t)cpu, w, 3u);
+    if (cc_clock(222, 111)) cc_measure_all();
+    if (cc_clock(333, 166)) cc_measure_all();
+    hle_step("clock-restored");
+    w[2] = (uint32_t)scePowerSetClockFrequency(cpu, cpu, bus);
+    w[0] = (uint32_t)scePowerGetCpuClockFrequencyInt();
+    w[1] = (uint32_t)scePowerGetBusClockFrequencyInt();
+    const int restored = (int)w[0] == cpu;
+    hle_record("clock-restored", restored ? "PASS" : "FAIL", w[2], w, 3u);
+    return restored;
+}
+
+#if PSP_ORACLE_CASE == HLE_CASE_CPU_COSTS || PSP_ORACLE_CASE == HLE_CASE_SCRATCH_COSTS
+
+#define CC_LINE 64u
+#define CC_LINES 128u           /* lines a cold walk visits: 8 KiB, half of the data cache */
+#define CC_CACHE (16u * 1024u)
+#define CC_FAR 4160u            /* a page and a line: every step of the far walk leaves its DRAM row */
+#define CC_FAR_BYTES (CC_LINES * CC_FAR + CC_LINE)
+#define CC_UNCACHED 0x40000000u
+#define CC_SCRATCH 0x00010000u
+#define CC_ATTR_SCRATCH 0x00008000      /* the thread may use the scratchpad */
+#define CC_VRAM 0x041c0000u
+#define CC_VRAM_BYTES (CC_LINES * CC_LINE)
+
+static uint8_t s_cc_near[CC_LINES * CC_LINE] __attribute__((aligned(4096)));
+static uint8_t s_cc_dirt[CC_CACHE] __attribute__((aligned(4096)));
+static uint8_t s_cc_far[CC_FAR_BYTES] __attribute__((aligned(4096)));
+#if PSP_ORACLE_CASE == HLE_CASE_CPU_COSTS
+static uint32_t s_cc_code[CC_LINES * CC_LINE / 4u + 16u] __attribute__((aligned(4096)));
+static uint8_t s_cc_saved[CC_VRAM_BYTES] __attribute__((aligned(64)));
+#endif
+static uint32_t s_cc_hot[16] __attribute__((aligned(64)));  /* word 0 points at itself */
+
+/* A body: SETUP once, then REP n times. %0 is its argument. */
+#define CC_BODY(NAME, SETUP, N, REP)                                                              \
+    static void NAME(void *p)                                                                     \
+    {                                                                                             \
+        __asm__ volatile(".set push\n\t.set noreorder\n\t.set noat\n\t" SETUP "\n\t.rept " #N     \
+                         "\n\t" REP "\n\t.endr\n\t.set pop"                                       \
+                         :                                                                        \
+                         : "r"(p)                                                                 \
+                         : "$1", "$8", "$9", "$10", "$11", "$12", "$13", "$14", "$15", "hi",      \
+                           "lo", "$f0", "$f1", "$f2", "$f3", "$f4", "$f5", "$f6", "$f7",          \
+                           "memory");                                                             \
+    }
+
+#define CC_INTS "li $8, 7\n\tli $9, 3\n\tli $10, 1\n\tli $11, 5"
+#define CC_ONES "lui $8, 0x3f80\n\tmtc1 $8, $f0\n\tmtc1 $8, $f1\n\tmtc1 $8, $f2\n\tmtc1 $8, $f3\n\tmtc1 $8, $f4\n\tnop"
+#define CC_VONES "vone.q C000\n\tvone.q C010\n\tvone.q C020\n\tvone.q C030\n\tvidt.q C100\n\tvmidt.q M100\n\tvmidt.q M200\n\tvmidt.q M300\n\tvone.q C400\n\tvone.q C410\n\tvone.q C420\n\tvone.q C430"
+
+/* The bodies both cases with memory rows use. */
+static void cc_empty(void *p) { (void)p; }
+CC_BODY(cc_load_hit, "", 256, "lw $8, 0(%0)")
+CC_BODY(cc_chase_128, "move $8, %0", 128, "lw $8, 0($8)")
+CC_BODY(cc_store_word_64, "", 64, "sw $zero, 32(%0)")
+
+#if PSP_ORACLE_CASE == HLE_CASE_CPU_COSTS
+
+/* Integer. */
+CC_BODY(cc_nop, "", 256, "nop")
+CC_BODY(cc_addu_chain, CC_INTS, 256, "addu $8, $8, $9")
+CC_BODY(cc_mult, CC_INTS, 128, "mult $8, $9")
+CC_BODY(cc_mult_mflo_chain, CC_INTS, 128, "mult $8, $9\n\tmflo $8")
+CC_BODY(cc_mult_4_mflo, CC_INTS, 64, "mult $8, $9\n\tnop\n\tnop\n\tnop\n\tnop\n\tmflo $12")
+CC_BODY(cc_madd, CC_INTS, 128, "madd $8, $9")
+CC_BODY(cc_div_small, CC_INTS, 32, "div $zero, $8, $9\n\tmflo $12")
+CC_BODY(cc_div_large, "li $8, -1\n\tli $9, 1", 32, "divu $zero, $8, $9\n\tmflo $12")
+CC_BODY(cc_div_32_mflo, CC_INTS, 32, "div $zero, $8, $9\n\t.rept 32\n\tnop\n\t.endr\n\tmflo $12")
+CC_BODY(cc_div_40_mflo, CC_INTS, 32, "div $zero, $8, $9\n\t.rept 40\n\tnop\n\t.endr\n\tmflo $12")
+CC_BODY(cc_clz, CC_INTS, 128, "clz $8, $8")
+CC_BODY(cc_ext, CC_INTS, 128, "ext $8, $8, 1, 7")
+CC_BODY(cc_seb, CC_INTS, 128, "seb $8, $8")
+CC_BODY(cc_movz, CC_INTS, 128, "movz $8, $9, $10")
+CC_BODY(cc_min, CC_INTS, 128, "min $8, $8, $9")
+
+/* Branches; PSP-CPU-TIMING-001 has the taken and the not taken beq. */
+CC_BODY(cc_jump, "", 128, "j 1f\n\tnop\n1:")
+CC_BODY(cc_call, "move $15, $31\n\tb 3f\n\tnop\n2:\tjr $31\n\tnop\n3:", 1,
+        ".rept 64\n\tjal 2b\n\tnop\n\t.endr\n\tmove $31, $15")
+CC_BODY(cc_likely_not_taken, CC_INTS, 128, "beql $8, $9, 1f\n\tnop\n1:")
+CC_BODY(cc_likely_taken, CC_INTS, 128, "bnel $8, $9, 1f\n\tnop\n1:")
+CC_BODY(cc_branch_on_load, "", 128, "lw $8, 0(%0)\n\tbeq $8, $zero, 1f\n\tnop\n1:")
+CC_BODY(cc_branch_on_alu, CC_INTS, 128, "addu $8, $8, $9\n\tbeq $8, $zero, 1f\n\tnop\n1:")
+
+/* Loads: `chase` waits for each one, `lines` does not. */
+CC_BODY(cc_chase_64, "move $8, %0", 64, "lw $8, 0($8)")
+CC_BODY(cc_load_use, "", 128, "lw $8, 0(%0)\n\taddu $9, $8, $8")
+CC_BODY(cc_load_1_use, "", 128, "lw $8, 0(%0)\n\tnop\n\taddu $9, $8, $8")
+CC_BODY(cc_load_2_use, "", 128, "lw $8, 0(%0)\n\tnop\n\tnop\n\taddu $9, $8, $8")
+CC_BODY(cc_byte_chain, CC_INTS, 128, "lbu $8, 32(%0)\n\taddu $9, $8, $8")
+CC_BODY(cc_store_load, CC_INTS, 128, "sw $8, 32(%0)\n\tlw $9, 32(%0)")
+CC_BODY(cc_load_lines_128, "move $9, %0", 128, "lw $8, 0($9)\n\taddiu $9, $9, 64")
+CC_BODY(cc_store_lines_128, "move $9, %0", 128, "sw $zero, 4($9)\n\taddiu $9, $9, 64")
+CC_BODY(cc_load_words_64, "move $9, %0", 64, "lw $8, 0($9)\n\taddiu $9, $9, 4")
+CC_BODY(cc_store_words_64, "addiu $9, %0, 64", 64, "sw $zero, 4($9)\n\taddiu $9, $9, 8")
+CC_BODY(cc_store_word_8_load, "", 8, "sw $zero, 32(%0)\n\t.rept 7\n\tsw $zero, 32(%0)\n\t.endr\n\tlw $8, 32(%0)")
+
+/* FPU; PSP-CPU-TIMING-001 has add, mul and div without waiting. */
+CC_BODY(cc_fadd_chain, CC_ONES, 128, "add.s $f0, $f0, $f1")
+CC_BODY(cc_fmul_chain, CC_ONES, 128, "mul.s $f0, $f0, $f1")
+CC_BODY(cc_fdiv_chain, CC_ONES, 32, "div.s $f0, $f0, $f1")
+CC_BODY(cc_fsqrt_chain, CC_ONES, 32, "sqrt.s $f0, $f0")
+CC_BODY(cc_fsqrt, CC_ONES, 32, "sqrt.s $f2, $f0")
+CC_BODY(cc_fdiv_alu, CC_ONES, 32, "div.s $f2, $f0, $f1\n\t.rept 24\n\tnop\n\t.endr")
+CC_BODY(cc_fmov, CC_ONES, 128, "mov.s $f2, $f0")
+CC_BODY(cc_fcvt, CC_ONES, 64, "cvt.w.s $f2, $f0\n\tcvt.s.w $f3, $f2")
+CC_BODY(cc_fcmp_branch, CC_ONES, 64, "c.lt.s $f0, $f1\n\tnop\n\tbc1t 1f\n\tnop\n1:")
+CC_BODY(cc_mtc1_mfc1, CC_ONES, 64, "mtc1 $8, $f2\n\tnop\n\tmfc1 $8, $f2\n\tnop")
+CC_BODY(cc_lwc1_use, CC_ONES, 64, "lwc1 $f2, 32(%0)\n\tnop\n\tadd.s $f3, $f2, $f2")
+
+/* VFPU: `chain` feeds each result to the next operation, `row` writes four places in turn. */
+CC_BODY(cc_vaddq_chain, CC_VONES, 64, "vadd.q C000, C000, C010")
+CC_BODY(cc_vaddq_row, CC_VONES, 16, "vadd.q C400, C000, C010\n\tvadd.q C410, C000, C010\n\tvadd.q C420, C000, C010\n\tvadd.q C430, C000, C010")
+CC_BODY(cc_vadds_chain, CC_VONES, 64, "vadd.s S000, S000, S010")
+CC_BODY(cc_vmulq_chain, CC_VONES, 64, "vmul.q C000, C000, C010")
+CC_BODY(cc_vmulq_row, CC_VONES, 16, "vmul.q C400, C000, C010\n\tvmul.q C410, C000, C010\n\tvmul.q C420, C000, C010\n\tvmul.q C430, C000, C010")
+CC_BODY(cc_vdotq_chain, CC_VONES, 64, "vdot.q S000, C000, C010")
+CC_BODY(cc_vdotq_row, CC_VONES, 16, "vdot.q S400, C000, C010\n\tvdot.q S410, C000, C010\n\tvdot.q S420, C000, C010\n\tvdot.q S430, C000, C010")
+CC_BODY(cc_vsclq_chain, CC_VONES, 64, "vscl.q C000, C000, S010")
+CC_BODY(cc_vsclq_row, CC_VONES, 16, "vscl.q C400, C000, S010\n\tvscl.q C410, C000, S010\n\tvscl.q C420, C000, S010\n\tvscl.q C430, C000, S010")
+CC_BODY(cc_vcrspt_chain, CC_VONES, 32, "vcrsp.t C000, C010, C020\n\tvcrsp.t C010, C000, C020")
+CC_BODY(cc_vtfm4_chain, CC_VONES, 32, "vtfm4.q C000, M100, C010\n\tvtfm4.q C010, M100, C000")
+CC_BODY(cc_vtfm4_row, CC_VONES, 16, "vtfm4.q C400, M100, C000\n\tvtfm4.q C410, M100, C000\n\tvtfm4.q C420, M100, C000\n\tvtfm4.q C430, M100, C000")
+CC_BODY(cc_vmmulq_chain, CC_VONES, 16, "vmmul.q M200, M300, M100\n\tvmmul.q M300, M200, M100")
+CC_BODY(cc_vmmulq_row, CC_VONES, 16, "vmmul.q M200, M100, M100\n\tvmmul.q M300, M100, M100")
+CC_BODY(cc_vdivs_chain, CC_VONES, 32, "vdiv.s S000, S000, S010")
+CC_BODY(cc_vdivs_row, CC_VONES, 8, "vdiv.s S400, S000, S010\n\tvdiv.s S410, S000, S010\n\tvdiv.s S420, S000, S010\n\tvdiv.s S430, S000, S010")
+CC_BODY(cc_vdivq_row, CC_VONES, 8, "vdiv.q C400, C000, C010\n\tvdiv.q C410, C000, C010")
+CC_BODY(cc_vsqrts_chain, CC_VONES, 32, "vsqrt.s S000, S000")
+CC_BODY(cc_vsqrts_row, CC_VONES, 16, "vsqrt.s S400, S000\n\tvsqrt.s S410, S000")
+CC_BODY(cc_vrcps_chain, CC_VONES, 32, "vrcp.s S000, S000")
+CC_BODY(cc_vrcps_row, CC_VONES, 16, "vrcp.s S400, S000\n\tvrcp.s S410, S000")
+CC_BODY(cc_vrcpq_row, CC_VONES, 16, "vrcp.q C400, C000\n\tvrcp.q C410, C000")
+CC_BODY(cc_vrsqs_chain, CC_VONES, 32, "vrsq.s S000, S000")
+CC_BODY(cc_vsins_row, CC_VONES, 16, "vsin.s S400, S000\n\tvsin.s S410, S000")
+CC_BODY(cc_vsins_chain, CC_VONES, 32, "vsin.s S000, S000")
+CC_BODY(cc_vexp2s_row, CC_VONES, 16, "vexp2.s S400, S000\n\tvexp2.s S410, S000")
+CC_BODY(cc_vlog2s_row, CC_VONES, 16, "vlog2.s S400, S000\n\tvlog2.s S410, S000")
+CC_BODY(cc_vi2fq_row, CC_VONES, 16, "vi2f.q C400, C000, 0\n\tvi2f.q C410, C000, 0")
+CC_BODY(cc_vf2inq_row, CC_VONES, 16, "vf2in.q C400, C000, 0\n\tvf2in.q C410, C000, 0")
+CC_BODY(cc_vmovq_row, CC_VONES, 16, "vmov.q C400, C000\n\tvmov.q C410, C000")
+CC_BODY(cc_vcmp_vcmovt, CC_VONES, 32, "vcmp.q EQ, C000, C010\n\tvcmovt.q C400, C000, 6")
+CC_BODY(cc_lvq_row, CC_VONES, 16, "lv.q C400, 0(%0)\n\tlv.q C410, 16(%0)\n\tlv.q C420, 32(%0)\n\tlv.q C430, 48(%0)")
+CC_BODY(cc_lvq_use, CC_VONES, 32, "lv.q C400, 0(%0)\n\tvadd.q C410, C400, C400")
+CC_BODY(cc_svq_row, CC_VONES, 32, "sv.q C000, 16(%0)\n\tsv.q C010, 32(%0)")
+CC_BODY(cc_lvs_row, CC_VONES, 32, "lv.s S400, 0(%0)\n\tlv.s S410, 4(%0)")
+CC_BODY(cc_mtv_row, CC_VONES, 64, "mtv $8, S400")
+CC_BODY(cc_mfv_use, CC_VONES, 64, "mfv $8, S000\n\taddu $9, $8, $8")
+CC_BODY(cc_mtv_mfv, CC_VONES, 32, "mtv $8, S400\n\tmfv $8, S400")
+CC_BODY(cc_vnop, "", 64, "vnop")
+
+/* The generated code walk: one jump to the next line in each of CC_LINES lines, then a return. */
+static void cc_walk_code(void *p)
+{
+    (void)p;
+    ((void (*)(void))(uintptr_t)s_cc_code)();
+}
+
+/* Calls: one unit is one call, or one pair where the name has two. */
+static void cc_get_thread_id(void *p) { (void)p; for (int i = 0; i < 16; i++) (void)sceKernelGetThreadId(); }
+static void cc_system_time(void *p) { (void)p; for (int i = 0; i < 16; i++) (void)sceKernelGetSystemTimeLow(); }
+static void cc_suspend_resume(void *p)
+{
+    (void)p;
+    for (int i = 0; i < 16; i++) sceKernelCpuResumeIntr(sceKernelCpuSuspendIntr());
+}
+static void cc_writeback_all(void *p) { (void)p; sceKernelDcacheWritebackAll(); }
+static void cc_writeback_invalidate_all(void *p) { (void)p; sceKernelDcacheWritebackInvalidateAll(); }
+static void cc_writeback_64(void *p) { sceKernelDcacheWritebackRange(p, 64); }
+static void cc_writeback_1k(void *p) { sceKernelDcacheWritebackRange(p, 1024); }
+static void cc_writeback_16k(void *p) { sceKernelDcacheWritebackRange(p, CC_CACHE); }
+static void cc_writeback_invalidate_1k(void *p) { sceKernelDcacheWritebackInvalidateRange(p, 1024); }
+static void cc_invalidate_1k(void *p) { sceKernelDcacheInvalidateRange(p, 1024); }
+static void cc_icache_invalidate_all(void *p) { (void)p; sceKernelIcacheInvalidateAll(); }
+#endif /* HLE_CASE_CPU_COSTS */
+
+/* What is done, untimed, before every reading. */
+enum { CC_ASIS, CC_COLD, CC_DIRTY, CC_COLD_CODE };
+#define CC_IRQ_ON 0x100         /* a call that is timed with interrupts on */
+
+typedef struct CcCell {
+    const char *name;
+    void (*body)(void *);
+    void *arg;
+    uint16_t units;
+    uint16_t before;
+} CcCell;
+
+#define CC_AT(address) ((void *)(uintptr_t)(address))
+#if PSP_ORACLE_CASE == HLE_CASE_SCRATCH_COSTS
+/* Two rows of ordinary memory to compare with, then the scratchpad. */
+static const CcCell k_cc_cells[] = {
+    {"empty", cc_empty, NULL, 1, 0},
+    {"load-hit", cc_load_hit, s_cc_hot, 256, 0},
+    {"load-hit-chase", cc_chase_128, s_cc_hot, 128, 0},
+    {"scratch-chase", cc_chase_128, CC_AT(CC_SCRATCH), 128, 0},
+    {"scratch-load", cc_load_hit, CC_AT(CC_SCRATCH), 256, 0},
+    {"scratch-store", cc_store_word_64, CC_AT(CC_SCRATCH - 28u), 64, 0},
+};
+#else
+static const CcCell k_cc_cells[] = {
+    {"empty", cc_empty, NULL, 1, 0},
+    {"empty-cold", cc_empty, NULL, 1, CC_COLD},
+    {"empty-dirty", cc_empty, NULL, 1, CC_DIRTY},
+    {"empty-cold-code", cc_empty, NULL, 1, CC_COLD_CODE},
+    {"nop", cc_nop, NULL, 256, 0},
+    {"addu-chain", cc_addu_chain, NULL, 256, 0},
+    {"mult", cc_mult, NULL, 128, 0},
+    {"mult-mflo-chain", cc_mult_mflo_chain, NULL, 128, 0},
+    {"mult-4nop-mflo", cc_mult_4_mflo, NULL, 64, 0},
+    {"madd", cc_madd, NULL, 128, 0},
+    {"div-small-mflo", cc_div_small, NULL, 32, 0},
+    {"divu-large-mflo", cc_div_large, NULL, 32, 0},
+    {"div-32nop-mflo", cc_div_32_mflo, NULL, 32, 0},
+    {"div-40nop-mflo", cc_div_40_mflo, NULL, 32, 0},
+    {"clz", cc_clz, NULL, 128, 0},
+    {"ext", cc_ext, NULL, 128, 0},
+    {"seb", cc_seb, NULL, 128, 0},
+    {"movz", cc_movz, NULL, 128, 0},
+    {"min", cc_min, NULL, 128, 0},
+    {"jump", cc_jump, NULL, 128, 0},
+    {"call-return", cc_call, NULL, 64, 0},
+    {"likely-not-taken", cc_likely_not_taken, NULL, 128, 0},
+    {"likely-taken", cc_likely_taken, NULL, 128, 0},
+    {"load-branch", cc_branch_on_load, s_cc_hot, 128, 0},
+    {"addu-branch", cc_branch_on_alu, NULL, 128, 0},
+    {"load-hit", cc_load_hit, s_cc_hot, 256, 0},
+    {"load-hit-chase", cc_chase_128, s_cc_hot, 128, 0},
+    {"load-use", cc_load_use, s_cc_hot, 128, 0},
+    {"load-1nop-use", cc_load_1_use, s_cc_hot, 128, 0},
+    {"load-2nop-use", cc_load_2_use, s_cc_hot, 128, 0},
+    {"byte-load-use", cc_byte_chain, s_cc_hot, 128, 0},
+    {"store-load-same", cc_store_load, s_cc_hot, 128, 0},
+    {"miss-chase", cc_chase_128, s_cc_near, 128, CC_COLD},
+    {"miss-chase-far", cc_chase_128, s_cc_far, 128, CC_COLD},
+    {"miss-chase-dirty", cc_chase_128, s_cc_near, 128, CC_DIRTY},
+    {"miss-load-lines", cc_load_lines_128, s_cc_near, 128, CC_COLD},
+    {"miss-store-lines", cc_store_lines_128, s_cc_near, 128, CC_COLD},
+    {"code-hit", cc_walk_code, NULL, 128, 0},
+    {"code-miss", cc_walk_code, NULL, 128, CC_COLD_CODE},
+    {"uncached-chase", cc_chase_64, NULL, 64, 0},
+    {"uncached-chase-far", cc_chase_64, NULL, 64, 0},
+    {"uncached-load-words", cc_load_words_64, NULL, 64, 0},
+    {"uncached-store-word", cc_store_word_64, NULL, 64, 0},
+    {"uncached-store-words", cc_store_words_64, NULL, 64, 0},
+    {"uncached-8stores-load", cc_store_word_8_load, NULL, 8, 0},
+    {"vram-miss-chase", cc_chase_128, CC_AT(CC_VRAM), 128, CC_COLD},
+    {"vram-uncached-chase", cc_chase_64, CC_AT(CC_VRAM | CC_UNCACHED), 64, 0},
+    {"vram-uncached-load-words", cc_load_words_64, CC_AT(CC_VRAM | CC_UNCACHED), 64, 0},
+    {"vram-uncached-store-word", cc_store_word_64, CC_AT(CC_VRAM | CC_UNCACHED), 64, 0},
+    {"vram-uncached-store-words", cc_store_words_64, CC_AT(CC_VRAM | CC_UNCACHED), 64, 0},
+    {"vram-store-lines", cc_store_lines_128, CC_AT(CC_VRAM), 128, CC_COLD},
+    {"writeback-all-clean", cc_writeback_all, NULL, 1, CC_COLD},
+    {"writeback-all-dirty", cc_writeback_all, NULL, 1, CC_DIRTY},
+    {"writeback-invalidate-all-dirty", cc_writeback_invalidate_all, NULL, 1, CC_DIRTY},
+    {"writeback-64-dirty", cc_writeback_64, s_cc_dirt, 1, CC_DIRTY},
+    {"writeback-1k-clean", cc_writeback_1k, s_cc_dirt, 1, CC_COLD},
+    {"writeback-1k-dirty", cc_writeback_1k, s_cc_dirt, 1, CC_DIRTY},
+    {"writeback-16k-dirty", cc_writeback_16k, s_cc_dirt, 1, CC_DIRTY},
+    {"writeback-invalidate-1k-dirty", cc_writeback_invalidate_1k, s_cc_dirt, 1, CC_DIRTY},
+    {"invalidate-1k", cc_invalidate_1k, s_cc_dirt, 1, CC_COLD},
+    {"code-invalidate-all", cc_icache_invalidate_all, NULL, 1, 0},
+    {"fpu-add-chain", cc_fadd_chain, NULL, 128, 0},
+    {"fpu-mul-chain", cc_fmul_chain, NULL, 128, 0},
+    {"fpu-div-chain", cc_fdiv_chain, NULL, 32, 0},
+    {"fpu-div-24nop", cc_fdiv_alu, NULL, 32, 0},
+    {"fpu-sqrt-chain", cc_fsqrt_chain, NULL, 32, 0},
+    {"fpu-sqrt", cc_fsqrt, NULL, 32, 0},
+    {"fpu-mov", cc_fmov, NULL, 128, 0},
+    {"fpu-to-int-to-float", cc_fcvt, NULL, 64, 0},
+    {"fpu-compare-branch", cc_fcmp_branch, NULL, 64, 0},
+    {"mtc1-mfc1", cc_mtc1_mfc1, NULL, 64, 0},
+    {"fpu-load-1nop-add", cc_lwc1_use, s_cc_hot, 64, 0},
+    {"vnop", cc_vnop, NULL, 64, 0},
+    {"vadd-s-chain", cc_vadds_chain, NULL, 64, 0},
+    {"vadd-q-chain", cc_vaddq_chain, NULL, 64, 0},
+    {"vadd-q-row", cc_vaddq_row, NULL, 64, 0},
+    {"vmul-q-chain", cc_vmulq_chain, NULL, 64, 0},
+    {"vmul-q-row", cc_vmulq_row, NULL, 64, 0},
+    {"vdot-q-chain", cc_vdotq_chain, NULL, 64, 0},
+    {"vdot-q-row", cc_vdotq_row, NULL, 64, 0},
+    {"vscl-q-chain", cc_vsclq_chain, NULL, 64, 0},
+    {"vscl-q-row", cc_vsclq_row, NULL, 64, 0},
+    {"vcrsp-t-chain", cc_vcrspt_chain, NULL, 64, 0},
+    {"vtfm4-q-chain", cc_vtfm4_chain, NULL, 64, 0},
+    {"vtfm4-q-row", cc_vtfm4_row, NULL, 64, 0},
+    {"vmmul-q-chain", cc_vmmulq_chain, NULL, 32, 0},
+    {"vmmul-q-row", cc_vmmulq_row, NULL, 32, 0},
+    {"vdiv-s-chain", cc_vdivs_chain, NULL, 32, 0},
+    {"vdiv-s-row", cc_vdivs_row, NULL, 32, 0},
+    {"vdiv-q-row", cc_vdivq_row, NULL, 16, 0},
+    {"vsqrt-s-chain", cc_vsqrts_chain, NULL, 32, 0},
+    {"vsqrt-s-row", cc_vsqrts_row, NULL, 32, 0},
+    {"vrcp-s-chain", cc_vrcps_chain, NULL, 32, 0},
+    {"vrcp-s-row", cc_vrcps_row, NULL, 32, 0},
+    {"vrcp-q-row", cc_vrcpq_row, NULL, 32, 0},
+    {"vrsq-s-chain", cc_vrsqs_chain, NULL, 32, 0},
+    {"vsin-s-chain", cc_vsins_chain, NULL, 32, 0},
+    {"vsin-s-row", cc_vsins_row, NULL, 32, 0},
+    {"vexp2-s-row", cc_vexp2s_row, NULL, 32, 0},
+    {"vlog2-s-row", cc_vlog2s_row, NULL, 32, 0},
+    {"vi2f-q-row", cc_vi2fq_row, NULL, 32, 0},
+    {"vf2in-q-row", cc_vf2inq_row, NULL, 32, 0},
+    {"vmov-q-row", cc_vmovq_row, NULL, 32, 0},
+    {"vcmp-vcmovt-q", cc_vcmp_vcmovt, NULL, 32, 0},
+    {"lv-q-row", cc_lvq_row, s_cc_hot, 64, 0},
+    {"lv-q-vadd-use", cc_lvq_use, s_cc_hot, 32, 0},
+    {"sv-q-row", cc_svq_row, s_cc_hot, 64, 0},
+    {"lv-s-row", cc_lvs_row, s_cc_hot, 64, 0},
+    {"mtv-row", cc_mtv_row, NULL, 64, 0},
+    {"mfv-use", cc_mfv_use, NULL, 64, 0},
+    {"mtv-mfv", cc_mtv_mfv, NULL, 32, 0},
+    {"call-suspend-resume", cc_suspend_resume, NULL, 16, 0},
+    {"call-get-thread-id", cc_get_thread_id, NULL, 16, CC_IRQ_ON},
+    {"call-system-time", cc_system_time, NULL, 16, CC_IRQ_ON},
+};
+#endif
+#define CC_CELLS (sizeof(k_cc_cells) / sizeof(k_cc_cells[0]))
+
+/* `count` pointers, `step` bytes apart from `at`, each to the next and the last to the first, stored
+   as addresses with `bits` set. */
+static void cc_chain(uint8_t *at, uint32_t step, uint32_t count, uint32_t bits)
+{
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t next = (uint32_t)(uintptr_t)(at + ((i + 1u) % count) * step) | bits;
+        *(volatile uint32_t *)(at + i * step) = next;
+    }
+}
+
+#if PSP_ORACLE_CASE == HLE_CASE_CPU_COSTS
+static void cc_make_code(void)
+{
+    for (uint32_t i = 0; i < CC_LINES; i++) {
+        uint32_t *line = &s_cc_code[i * (CC_LINE / 4u)];
+        const uint32_t next = (uint32_t)(uintptr_t)(line + CC_LINE / 4u);
+        for (uint32_t k = 0; k < CC_LINE / 4u; k++) line[k] = 0u;       /* nop */
+        line[0] = 0x08000000u | ((next >> 2) & 0x03ffffffu);            /* j next */
+    }
+    s_cc_code[CC_LINES * CC_LINE / 4u] = 0x03e00008u;                   /* jr $ra */
+    s_cc_code[CC_LINES * CC_LINE / 4u + 1u] = 0u;
+    sceKernelDcacheWritebackInvalidateAll();
+    sceKernelIcacheInvalidateAll();
+}
+#endif
+
+static void cc_before(int what)
+{
+    if (what == CC_COLD || what == CC_DIRTY) sceKernelDcacheWritebackInvalidateAll();
+    if (what == CC_DIRTY) {
+        for (uint32_t i = 0; i < CC_CACHE; i += CC_LINE) *(volatile uint32_t *)(s_cc_dirt + i) = i;
+    }
+    if (what == CC_COLD_CODE) sceKernelIcacheInvalidateAll();
+}
+
+static uint32_t cc_reading(const CcCell *cell, void *arg, int hold)
+{
+    cc_before(cell->before & 0xff);
+    const unsigned int flags = hold ? sceKernelCpuSuspendIntr() : 0u;
+    const uint32_t before = cc_count();
+    cell->body(arg);
+    const uint32_t after = cc_count();
+    if (hold) sceKernelCpuResumeIntr(flags);
+    return after - before;
+}
+
+/* The chains are built for the cell that walks them, since cached, uncached and far walks differ. */
+static void *cc_argument(const CcCell *cell)
+{
+    if (cell->arg == s_cc_near) cc_chain(s_cc_near, CC_LINE, CC_LINES, 0u);
+    if (cell->arg == s_cc_far) cc_chain(s_cc_far, CC_FAR, CC_LINES, 0u);
+    if (cell->arg == s_cc_hot) {
+        s_cc_hot[0] = (uint32_t)(uintptr_t)s_cc_hot;
+        s_cc_hot[8] = 0x3f800000u;   /* 1.0 for fpu-load-1nop-add: store-load-same leaves a 7, a denormal */
+    }
+    if (strncmp(cell->name, "uncached-", 9) == 0) {
+        const int far = strcmp(cell->name, "uncached-chase-far") == 0;
+        uint8_t *at = far ? s_cc_far : s_cc_near;
+        cc_chain(at, far ? CC_FAR : CC_LINE, 64u, CC_UNCACHED);
+        sceKernelDcacheWritebackInvalidateAll();
+        return CC_AT((uint32_t)(uintptr_t)at | CC_UNCACHED);
+    }
+    if (strncmp(cell->name, "scratch-", 8) == 0) *(volatile uint32_t *)CC_AT(CC_SCRATCH) = CC_SCRATCH;
+    if (strcmp(cell->name, "vram-miss-chase") == 0) {
+        cc_chain((uint8_t *)CC_AT(CC_VRAM), CC_LINE, CC_LINES, 0u);
+    } else if (strncmp(cell->name, "vram-", 5) == 0) {
+        cc_chain((uint8_t *)CC_AT(CC_VRAM), CC_LINE, 64u, CC_UNCACHED);
+        sceKernelDcacheWritebackInvalidateAll();
+    }
+    return cell->arg;
+}
+
+#if PSP_ORACLE_CASE == HLE_CASE_CPU_COSTS
+/* 1 when no buffer that is on the screen reaches the eDRAM the probe uses. */
+static int cc_vram_free(void)
+{
+    void *top = NULL;
+    int width = 0, format = 0;
+    if (sceDisplayGetFrameBuf(&top, &width, &format, PSP_DISPLAY_SETBUF_IMMEDIATE) < 0) return 0;
+    const uint32_t at = (uint32_t)(uintptr_t)top & 0x1fffffffu;
+    return at < 0x04000000u || at + 512u * 272u * 4u <= CC_VRAM || at >= CC_VRAM + CC_VRAM_BYTES;
+}
+#endif
+
+/* One cell: a first reading with interrupts on, so that a body that faults does it there, then the warm
+   ones and the CC_REPEATS that count. */
+static void cc_cell(const CcCell *cell, int skip)
+{
+    static uint32_t v[CC_REPEATS];
+    static char step[64];
+    const int hold = !(cell->before & CC_IRQ_ON);
+    uint32_t first = HLE_SENTINEL;
+    snprintf(step, sizeof(step), "%d-%s", s_cc_mhz, cell->name);
+    hle_step(step);
+    for (uint32_t k = 0; k < CC_REPEATS; k++) v[k] = HLE_SENTINEL;
+    if (!skip) {
+        void *arg = cc_argument(cell);
+        first = cc_reading(cell, arg, 0);
+        for (uint32_t k = 0; k < CC_WARM; k++) (void)cc_reading(cell, arg, hold);
+        for (uint32_t k = 0; k < CC_REPEATS; k++) v[k] = cc_reading(cell, arg, hold);
+    }
+    cc_row(cell->name, skip ? "SKIP" : "PASS", v, cell->units, first);
+}
+
+#if PSP_ORACLE_CASE == HLE_CASE_CPU_COSTS
+
+static void cc_measure_all(void)
+{
+    const int vram = cc_vram_free();
+    cc_make_code();
+    if (vram) memcpy(s_cc_saved, CC_AT(CC_VRAM | CC_UNCACHED), CC_VRAM_BYTES);
+    for (uint32_t i = 0; i < CC_CELLS; i++) {
+        cc_cell(&k_cc_cells[i], !vram && strncmp(k_cc_cells[i].name, "vram-", 5) == 0);
+    }
+    if (vram) {
+        sceKernelDcacheWritebackInvalidateAll();
+        memcpy(CC_AT(CC_VRAM | CC_UNCACHED), s_cc_saved, CC_VRAM_BYTES);
+    }
+}
+
+#else /* HLE_CASE_SCRATCH_COSTS */
+
+/* The scratchpad in a thread of its own that asks for it: whether a user thread may touch it directly is
+   not measured yet, and a sceIoWrite from it once hung the console (PSP-MEMEDGE-001). A thread that hung
+   once is not tried again at the other clock. */
+static volatile int s_cc_scratch_done;
+static int cc_scratch_thread(SceSize args, void *argp)
+{
+    uint32_t saved[4];
+    (void)args;
+    (void)argp;
+    hle_step("scratch-touch");
+    memcpy(saved, CC_AT(CC_SCRATCH), sizeof(saved));
+    for (uint32_t i = 0; i < CC_CELLS; i++) {
+        if (strncmp(k_cc_cells[i].name, "scratch-", 8) == 0) cc_cell(&k_cc_cells[i], 0);
+    }
+    memcpy(CC_AT(CC_SCRATCH), saved, sizeof(saved));
+    s_cc_scratch_done = 1;
+    return 0;
+}
+
+static void cc_measure_all(void)
+{
+    static int s_hung;
+    SceUInt timeout = 5000000u;
+    uint32_t w[3] = {HLE_SENTINEL, HLE_SENTINEL, HLE_SENTINEL};
+    const char *const row = s_cc_mhz == 222 ? "scratch-thread-222" : "scratch-thread-333";
+    for (uint32_t i = 0; i < CC_CELLS; i++) {
+        if (strncmp(k_cc_cells[i].name, "scratch-", 8) != 0) cc_cell(&k_cc_cells[i], 0);
+    }
+    if (s_hung) {
+        hle_record(row, "SKIP", HLE_SENTINEL, w, 3u);
+        return;
+    }
+    s_cc_scratch_done = 0;
+    const SceUID thread = sceKernelCreateThread("nk_cost_scratch", cc_scratch_thread, 0x30, 0x4000,
+                                                PSP_THREAD_ATTR_USER | PSP_THREAD_ATTR_VFPU | CC_ATTR_SCRATCH,
+                                                NULL);
+    const int started = thread >= 0 ? sceKernelStartThread(thread, 0, NULL) : -1;
+    const int waited = started >= 0 ? sceKernelWaitThreadEnd(thread, &timeout) : -1;
+    if (thread >= 0) {
+        if (waited >= 0) (void)sceKernelDeleteThread(thread);
+        else (void)sceKernelTerminateDeleteThread(thread);
+    }
+    w[0] = (uint32_t)thread;
+    w[1] = (uint32_t)started;
+    w[2] = (uint32_t)waited;
+    s_hung = !s_cc_scratch_done;
+    hle_record(row, s_hung ? "HANG" : "PASS", (uint32_t)waited, w, 3u);
+}
+
+#endif /* HLE_CASE_CPU_COSTS */
+
+#elif PSP_ORACLE_CASE == HLE_CASE_THREAD_COSTS
+
+/* Two threads that hand the CPU to each other, a thread's whole life, and how long a delay and a
+   timed-out wait really take. Every wait has a limit; the partner is asked to end and, when it does
+   not within a second, is terminated. */
+#define CT_ROUNDS 32u
+#define CT_WAIT_US 200000u
+#define CT_PARTNER_PRIORITY 0x18
+enum { CT_SEMA, CT_WAKEUP };
+
+static SceUID s_ct_go = -1, s_ct_back = -1;
+static volatile int s_ct_stop;
+static int s_ct_kind;
+
+/* Waits for its turn, then gives it back: the partner has the better priority, so each of these is a
+   switch to it and a switch back. */
+static int ct_partner(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    while (!s_ct_stop) {
+        if (s_ct_kind == CT_SEMA) {
+            SceUInt timeout = CT_WAIT_US;
+            if (sceKernelWaitSema(s_ct_go, 1, &timeout) < 0) break;
+            (void)sceKernelSignalSema(s_ct_back, 1);
+        } else {
+            (void)sceKernelSleepThread();
+        }
+    }
+    return 0;
+}
+
+static int ct_nothing(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    return 0;
+}
+
+/* Row cost-<mhz>-switch-*: CT_ROUNDS round trips in one reading, two switches each. */
+static void ct_switches(const char *name, int kind, int attributes)
+{
+    static uint32_t v[CC_REPEATS];
+    uint32_t failed = 0u;
+    hle_step(name);
+    for (uint32_t k = 0; k < CC_REPEATS; k++) v[k] = HLE_SENTINEL;
+    s_ct_stop = 0;
+    s_ct_kind = kind;
+    s_ct_go = sceKernelCreateSema("nk_cost_go", 0, 0, 1, NULL);
+    s_ct_back = sceKernelCreateSema("nk_cost_back", 0, 0, 1, NULL);
+    const SceUID partner = sceKernelCreateThread("nk_cost_partner", ct_partner, CT_PARTNER_PRIORITY, 0x2000,
+                                                 attributes, NULL);
+    const int ready = s_ct_go >= 0 && s_ct_back >= 0 && partner >= 0 &&
+                      sceKernelStartThread(partner, 0, NULL) >= 0;
+    if (ready) {
+        for (uint32_t k = 0; k < CC_WARM + CC_REPEATS && !failed; k++) {
+            const uint32_t before = cc_count();
+            for (uint32_t i = 0; i < CT_ROUNDS && !failed; i++) {
+                if (kind == CT_SEMA) {
+                    SceUInt timeout = CT_WAIT_US;
+                    failed |= sceKernelSignalSema(s_ct_go, 1) < 0;
+                    failed |= sceKernelWaitSema(s_ct_back, 1, &timeout) < 0;
+                } else {
+                    failed |= sceKernelWakeupThread(partner) < 0;
+                }
+            }
+            const uint32_t after = cc_count();
+            if (k >= CC_WARM) v[k - CC_WARM] = after - before;
+        }
+    }
+    s_ct_stop = 1;
+    if (partner >= 0) {
+        SceUInt timeout = 1000000u;
+        if (ready) {
+            if (kind == CT_SEMA) (void)sceKernelSignalSema(s_ct_go, 1);
+            else (void)sceKernelWakeupThread(partner);
+        }
+        if (ready && sceKernelWaitThreadEnd(partner, &timeout) >= 0) (void)sceKernelDeleteThread(partner);
+        else (void)sceKernelTerminateDeleteThread(partner);
+    }
+    if (s_ct_go >= 0) (void)sceKernelDeleteSema(s_ct_go);
+    if (s_ct_back >= 0) (void)sceKernelDeleteSema(s_ct_back);
+    cc_row(name, ready && !failed ? "PASS" : "FAIL", v, CT_ROUNDS, failed);
+}
+
+/* Calls that switch nothing. */
+static void ct_calls(void)
+{
+    static uint32_t v[CC_REPEATS];
+    hle_step("signal-poll");
+    const SceUID sema = sceKernelCreateSema("nk_cost_calls", 0, 0, 1, NULL);
+    for (uint32_t k = 0; k < CC_REPEATS; k++) {
+        const uint32_t before = cc_count();
+        for (uint32_t i = 0; i < 16u; i++) {
+            (void)sceKernelSignalSema(sema, 1);
+            (void)sceKernelPollSema(sema, 1);
+        }
+        v[k] = cc_count() - before;
+    }
+    if (sema >= 0) (void)sceKernelDeleteSema(sema);
+    cc_row("signal-poll", sema >= 0 ? "PASS" : "FAIL", v, 16u, 0u);
+    hle_step("empty");
+    for (uint32_t k = 0; k < CC_REPEATS; k++) {
+        const uint32_t before = cc_count();
+        v[k] = cc_count() - before;
+    }
+    cc_row("empty", "PASS", v, 1u, 0u);
+    /* Created, started, run at once, ended, waited for and deleted. */
+    uint32_t failed = 0u;
+    hle_step("thread-life");
+    for (uint32_t k = 0; k < CC_REPEATS; k++) {
+        SceUInt timeout = CT_WAIT_US;
+        const uint32_t before = cc_count();
+        const SceUID thread = sceKernelCreateThread("nk_cost_life", ct_nothing, CT_PARTNER_PRIORITY, 0x1000,
+                                                    PSP_THREAD_ATTR_USER, NULL);
+        failed |= thread < 0 || sceKernelStartThread(thread, 0, NULL) < 0 ||
+                  sceKernelWaitThreadEnd(thread, &timeout) < 0;
+        if (thread >= 0) failed |= sceKernelDeleteThread(thread) < 0;
+        v[k] = cc_count() - before;
+    }
+    cc_row("thread-life", failed ? "FAIL" : "PASS", v, 1u, failed);
+}
+
+/* Rows delay-<us> and timeout-<us>: the readings are microseconds of system time, not cycles; the last
+   word is the smallest reading in cycles. */
+static void ct_delays(void)
+{
+    static const uint32_t us[] = {1u, 2u, 5u, 10u, 20u, 50u, 100u, 150u, 200u, 210u, 250u, 300u, 400u, 500u,
+                                  700u, 1000u};
+    static uint32_t v[CC_REPEATS];
+    static char name[32];
+    const SceUID sema = sceKernelCreateSema("nk_cost_never", 0, 0, 1, NULL);
+    for (int wait = 0; wait < 2; wait++) {
+        for (uint32_t i = 0; i < sizeof(us) / sizeof(us[0]); i++) {
+            uint32_t cycles = 0xffffffffu;
+            snprintf(name, sizeof(name), "%s-%u", wait ? "timeout" : "delay", (unsigned int)us[i]);
+            hle_step(name);
+            for (uint32_t k = 0; k < CC_REPEATS; k++) {
+                /* Not in step with the last one: a different part of a millisecond each time. */
+                (void)sceKernelDelayThread(1000u + 137u * k);
+                SceUInt timeout = us[i];
+                const uint32_t count = cc_count();
+                const uint32_t start = sceKernelGetSystemTimeLow();
+                if (wait) (void)sceKernelWaitSema(sema, 1, &timeout);
+                else (void)sceKernelDelayThread(us[i]);
+                const uint32_t end = sceKernelGetSystemTimeLow();
+                const uint32_t spent = cc_count() - count;
+                v[k] = end - start;
+                if (spent < cycles) cycles = spent;
+            }
+            cc_row(name, sema >= 0 || !wait ? "PASS" : "FAIL", v, us[i], cycles);
+        }
+    }
+    if (sema >= 0) (void)sceKernelDeleteSema(sema);
+}
+
+static void cc_measure_all(void)
+{
+    ct_calls();
+    ct_switches("switch-sema", CT_SEMA, PSP_THREAD_ATTR_USER);
+    ct_switches("switch-sema-vfpu", CT_SEMA, PSP_THREAD_ATTR_USER | PSP_THREAD_ATTR_VFPU);
+    ct_switches("switch-wakeup", CT_WAKEUP, PSP_THREAD_ATTR_USER);
+    ct_delays();
+}
+
+#else /* HLE_CASE_WAIT_KINDS */
+
+/* PSP-WAIT-KINDS-001: do the other ways to wait follow the rule thread-costs found for sceKernelDelayThread
+   and a timed semaphore wait? Each is asked for 10 and for 500 microseconds, with those two again beside
+   them; an alarm and a VTimer handler are set as far ahead. Then a semaphore round trip between two threads
+   whose waits have a limit, and one whose waits have none.
+   The main thread waits for nothing without a limit. The waits without one are made by two threads of the
+   probe's own, a fixed number of times, and the main thread ends them when they take longer than two
+   seconds. The two handlers read the system time and return 0, which ends the alarm and the VTimer's
+   series. No interrupt is suspended. */
+#define WK_ROUNDS 32u
+#define WK_LIMIT_US 200000u
+#define WK_HANDLER_US 3000u     /* how long a reading waits for its handler, by delay */
+#define WK_WAIT_TIMEOUT 0x800201a8u
+
+enum { WK_DELAY, WK_DELAY_CB, WK_DELAY_CLOCK, WK_DELAY_CLOCK_CB, WK_SEMA, WK_EVENT, WK_MBX, WK_THREAD,
+       WK_ALARM, WK_VTIMER, WK_KINDS };
+static const char *const k_wk_names[WK_KINDS] = {
+    "delay", "delay-cb", "delay-clock", "delay-clock-cb", "timeout-sema", "timeout-event", "timeout-mbx",
+    "timeout-thread", "alarm", "vtimer",
+};
+
+static SceUID s_wk_sema = -1, s_wk_event = -1, s_wk_mbx = -1, s_wk_sleeper = -1, s_wk_vtimer = -1;
+static volatile uint32_t s_wk_fired, s_wk_fired_at;
+
+static SceUInt wk_alarm(void *common)
+{
+    (void)common;
+    s_wk_fired_at = sceKernelGetSystemTimeLow();
+    s_wk_fired++;
+    return 0u;
+}
+
+static SceUInt wk_vtimer(SceUID uid, SceKernelSysClock *due, SceKernelSysClock *now, void *common)
+{
+    (void)uid;
+    (void)due;
+    (void)now;
+    return wk_alarm(common);
+}
+
+/* Sleeps until it is woken, then ends. */
+static int wk_sleeper(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    (void)sceKernelSleepThread();
+    return 0;
+}
+
+/* One wait of `us`: microseconds from before the call to after it, or to the handler. `code` is what the
+   call returned, or for a handler how often it ran. */
+static uint32_t wk_reading(int kind, uint32_t us, uint32_t *code)
+{
+    SceUInt timeout = us;
+    SceKernelSysClock clock = {us, 0u};
+    u32 bits = 0u;
+    void *message = NULL;
+    int rc = -1;
+    s_wk_fired = 0u;
+    if (kind == WK_ALARM || kind == WK_VTIMER) {
+        SceUID alarm = -1;
+        const uint32_t start = sceKernelGetSystemTimeLow();
+        if (kind == WK_ALARM) {
+            alarm = sceKernelSetAlarm(us, wk_alarm, NULL);
+        } else if (sceKernelGetVTimerTime(s_wk_vtimer, &clock) >= 0) {
+            /* The probe's VTimer started less than a minute ago: the low word does not wrap. */
+            clock.low += us;
+            (void)sceKernelSetVTimerHandler(s_wk_vtimer, &clock, wk_vtimer, NULL);
+        }
+        (void)sceKernelDelayThread(WK_HANDLER_US);
+        if (alarm >= 0 && !s_wk_fired) (void)sceKernelCancelAlarm(alarm);
+        *code = s_wk_fired;
+        return s_wk_fired ? s_wk_fired_at - start : HLE_SENTINEL;
+    }
+    const uint32_t start = sceKernelGetSystemTimeLow();
+    switch (kind) {
+        case WK_DELAY: rc = sceKernelDelayThread(us); break;
+        case WK_DELAY_CB: rc = sceKernelDelayThreadCB(us); break;
+        case WK_DELAY_CLOCK: rc = sceKernelDelaySysClockThread(&clock); break;
+        case WK_DELAY_CLOCK_CB: rc = sceKernelDelaySysClockThreadCB(&clock); break;
+        case WK_SEMA: rc = sceKernelWaitSema(s_wk_sema, 1, &timeout); break;
+        case WK_EVENT: rc = sceKernelWaitEventFlag(s_wk_event, 1u, PSP_EVENT_WAITOR, &bits, &timeout); break;
+        case WK_MBX: rc = sceKernelReceiveMbx(s_wk_mbx, &message, &timeout); break;
+        default: rc = sceKernelWaitThreadEnd(s_wk_sleeper, &timeout); break;
+    }
+    const uint32_t end = sceKernelGetSystemTimeLow();
+    *code = (uint32_t)rc;
+    return end - start;
+}
+
+/* Rows <name>-10 and <name>-500: microseconds, the number asked for, and the last reading's code. */
+static void wk_kind(int kind, uint32_t us)
+{
+    static uint32_t v[CC_REPEATS];
+    static char name[32];
+    const uint32_t wanted = kind >= WK_ALARM ? 1u : kind >= WK_SEMA ? WK_WAIT_TIMEOUT : 0u;
+    uint32_t code = 0u, wrong = 0u;
+    snprintf(name, sizeof(name), "%s-%u", k_wk_names[kind], (unsigned int)us);
+    hle_step(name);
+    for (uint32_t k = 0; k < CC_REPEATS; k++) {
+        /* Not in step with the last one: a different part of a millisecond each time. */
+        (void)sceKernelDelayThread(1000u + 137u * k);
+        v[k] = wk_reading(kind, us, &code);
+        wrong |= code != wanted;
+    }
+    cc_row(name, wrong ? "FAIL" : "PASS", v, us, code);
+}
+
+/* The round trips: 0 when a wait has a limit, else 1. */
+static int s_wk_no_limit;
+static SceUID s_wk_go = -1, s_wk_back = -1;
+static uint32_t s_wk_trips[CC_REPEATS];
+static volatile uint32_t s_wk_failed;
+
+static void wk_take(SceUID sema)
+{
+    SceUInt timeout = WK_LIMIT_US;
+    s_wk_failed |= sceKernelWaitSema(sema, 1, s_wk_no_limit ? NULL : &timeout) < 0;
+}
+
+static int wk_partner(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    for (uint32_t i = 0; i < (CC_WARM + CC_REPEATS) * WK_ROUNDS && !s_wk_failed; i++) {
+        wk_take(s_wk_go);
+        (void)sceKernelSignalSema(s_wk_back, 1);
+    }
+    return 0;
+}
+
+static int wk_player(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    for (uint32_t k = 0; k < CC_WARM + CC_REPEATS && !s_wk_failed; k++) {
+        const uint32_t before = cc_count();
+        for (uint32_t i = 0; i < WK_ROUNDS && !s_wk_failed; i++) {
+            (void)sceKernelSignalSema(s_wk_go, 1);
+            wk_take(s_wk_back);
+        }
+        const uint32_t after = cc_count();
+        if (k >= CC_WARM) s_wk_trips[k - CC_WARM] = after - before;
+    }
+    return 0;
+}
+
+/* Ends a thread of the probe's own: 1 when it ended by itself within `limit` microseconds. */
+static int wk_end(SceUID thread, int started, uint32_t limit)
+{
+    SceUInt timeout = limit;
+    if (thread < 0) return 0;
+    const int ended = started && sceKernelWaitThreadEnd(thread, &timeout) >= 0;
+    if (ended || !started) (void)sceKernelDeleteThread(thread);
+    else (void)sceKernelTerminateDeleteThread(thread);
+    return ended;
+}
+
+/* Both threads are weaker than the main thread, which waits for them, and the partner is the stronger of
+   the two: each trip is a switch to it and one back, as in thread-costs. */
+static void wk_trip(const char *name, int no_limit)
+{
+    hle_step(name);
+    for (uint32_t k = 0; k < CC_REPEATS; k++) s_wk_trips[k] = HLE_SENTINEL;
+    s_wk_failed = 0u;
+    s_wk_no_limit = no_limit;
+    s_wk_go = sceKernelCreateSema("nk_wait_go", 0, 0, 1, NULL);
+    s_wk_back = sceKernelCreateSema("nk_wait_back", 0, 0, 1, NULL);
+    const SceUID partner = sceKernelCreateThread("nk_wait_partner", wk_partner, 0x28, 0x2000,
+                                                 PSP_THREAD_ATTR_USER, NULL);
+    const SceUID player = sceKernelCreateThread("nk_wait_player", wk_player, 0x30, 0x2000,
+                                                PSP_THREAD_ATTR_USER, NULL);
+    const int ready = s_wk_go >= 0 && s_wk_back >= 0 && partner >= 0 && player >= 0;
+    const int partner_runs = ready && sceKernelStartThread(partner, 0, NULL) >= 0;
+    const int player_runs = partner_runs && sceKernelStartThread(player, 0, NULL) >= 0;
+    const int player_ended = wk_end(player, player_runs, 2000000u);
+    const int partner_ended = wk_end(partner, partner_runs, player_ended ? 1000000u : 1000u);
+    if (s_wk_go >= 0) (void)sceKernelDeleteSema(s_wk_go);
+    if (s_wk_back >= 0) (void)sceKernelDeleteSema(s_wk_back);
+    cc_row(name, player_ended && partner_ended && !s_wk_failed ? "PASS" : "FAIL", s_wk_trips, WK_ROUNDS,
+           s_wk_failed);
+}
+
+static void cc_measure_all(void)
+{
+    static const uint32_t us[] = {10u, 500u};
+    static uint32_t v[CC_REPEATS];
+    hle_step("empty");
+    for (uint32_t k = 0; k < CC_REPEATS; k++) {
+        const uint32_t before = cc_count();
+        v[k] = cc_count() - before;
+    }
+    cc_row("empty", "PASS", v, 1u, 0u);
+    hle_step("wait-objects");
+    s_wk_sema = sceKernelCreateSema("nk_wait_sema", 0, 0, 1, NULL);
+    s_wk_event = sceKernelCreateEventFlag("nk_wait_event", 0, 0, NULL);
+    s_wk_mbx = sceKernelCreateMbx("nk_wait_mbx", 0, NULL);
+    s_wk_sleeper = sceKernelCreateThread("nk_wait_sleeper", wk_sleeper, 0x18, 0x1000, PSP_THREAD_ATTR_USER, NULL);
+    const int sleeps = s_wk_sleeper >= 0 && sceKernelStartThread(s_wk_sleeper, 0, NULL) >= 0;
+    s_wk_vtimer = sceKernelCreateVTimer("nk_wait_vtimer", NULL);
+    if (s_wk_vtimer >= 0) (void)sceKernelStartVTimer(s_wk_vtimer);
+    for (int kind = 0; kind < WK_KINDS; kind++) {
+        for (uint32_t i = 0; i < sizeof(us) / sizeof(us[0]); i++) wk_kind(kind, us[i]);
+    }
+    hle_step("wait-objects-end");
+    if (s_wk_vtimer >= 0) {
+        (void)sceKernelStopVTimer(s_wk_vtimer);
+        (void)sceKernelDeleteVTimer(s_wk_vtimer);
+    }
+    if (sleeps) (void)sceKernelWakeupThread(s_wk_sleeper);
+    (void)wk_end(s_wk_sleeper, sleeps, 1000000u);
+    if (s_wk_mbx >= 0) (void)sceKernelDeleteMbx(s_wk_mbx);
+    if (s_wk_event >= 0) (void)sceKernelDeleteEventFlag(s_wk_event);
+    if (s_wk_sema >= 0) (void)sceKernelDeleteSema(s_wk_sema);
+    wk_trip("switch-sema", 0);
+    wk_trip("switch-sema-no-limit", 1);
+}
+
+#endif
+
+#endif /* HLE_CASE_CPU_COSTS || HLE_CASE_THREAD_COSTS || HLE_CASE_SCRATCH_COSTS || HLE_CASE_WAIT_KINDS */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_CPU_LOOPS
+
+/* PSP-CPU-COSTS-003 (#6092): what an instruction costs. PSP-CPU-COSTS-001 ran each body once between two reads of COP0
+   Count through a kernel call, whose own cost hid all but 29 of its 110 rows. Here a body is repeated until a reading
+   takes about CL_READ_US of system time, and a user program reads that clock for some 160 cycles.
+
+   Row cost-<mhz>-<name>: the smallest, middle and largest of CL_REPEATS readings in microseconds, the units in one
+   round, and the rounds in one reading. result: the smallest. Cycles a unit = (smallest * mhz / rounds, less the same of
+   the row "loop") / units. Interrupts stay on: one that falls into a reading makes it longer, so the smallest counts.
+
+   Names: `-row`: operations that do not wait for each other. `-chain`: each takes the result of the one before.
+   `-Nnop-`: N other instructions in between. Everything is user mode. Memory is the probe's own, and 64 KiB of eDRAM from
+   0x04100000 on (rows of the menu's second frame buffer), which is read; its first 64 bytes are written and put back. The
+   clocks and the thread's priority are put back too. It runs in the menu as well. */
+
+#include <psppower.h>
+#include <psputils.h>
+
+#define CL_READ_US 1500u
+#define CL_REPEATS 15u
+#define CL_MAX_ROUNDS 0x40000u
+#define CL_PRIORITY 0x10                /* above the menu's threads for the time of the readings */
+#define CL_LINE 64u
+#define CL_LINES 1024u                  /* 64 KiB: four times a cache */
+#define CL_NEAR_LINES 128u              /* 8 KiB: half of one */
+#define CL_UNCACHED 0x40000000u
+#define CL_VRAM 0x04100000u
+
+typedef void (*ClBody)(void *arg, uint32_t rounds);
+enum { CL_NONE, CL_HOT, CL_HOT_UNCACHED, CL_BIG, CL_EDRAM, CL_EDRAM_UNCACHED, CL_CODE_NEAR, CL_CODE_FAR };
+
+static uint32_t s_cl_big[CL_LINES * CL_LINE / 4u] __attribute__((aligned(4096)));
+static uint32_t s_cl_code[CL_LINES * CL_LINE / 4u + 16u] __attribute__((aligned(4096)));
+static uint32_t s_cl_hot[16] __attribute__((aligned(64)));      /* word 0 points at itself, word 8 is 1.0 */
+
+#define CL_INTS "li $8, 7\n\tli $9, 3\n\tli $10, 1\n\tli $11, 5"
+#define CL_LARGE "li $8, -1\n\tli $9, 1"
+#define CL_AT "move $8, %0"
+#define CL_ONES "lui $8, 0x3f80\n\tmtc1 $8, $f0\n\tmtc1 $8, $f1\n\tmtc1 $8, $f2\n\tmtc1 $8, $f3\n\tnop"
+#define CL_VONES "vone.q C000\n\tvone.q C010\n\tvone.q C020\n\tvone.q C030\n\tvmidt.q M100\n\tvmidt.q M200\n\tvmidt.q M300\n\tvone.q C400\n\tvone.q C410\n\tvone.q C420\n\tvone.q C430"
+#define CL_CALLEE "b 3f\n\tnop\n2:\tjr $31\n\tnop\n3:"
+#define CL_NOPS(N) "\n\t.rept " #N "\n\tnop\n\t.endr\n\t"
+#define CL_FOUR(OP, REST) OP " C400, " REST "\n\t" OP " C410, " REST "\n\t" OP " C420, " REST "\n\t" OP " C430, " REST
+#define CL_FOUR_S(OP, REST) OP " S400, " REST "\n\t" OP " S410, " REST "\n\t" OP " S420, " REST "\n\t" OP " S430, " REST
+
+/* X(name, argument, once before the loop, at the start of each round, repeats in a round, units in a repeat, the repeat).
+   The row's name is the same with '-' for '_'. %0 is the argument. */
+#define CL_ROWS(X)                                                                                        \
+    X(nop, CL_NONE, "", "", 128, 1, "nop")                                                                \
+    X(addu_row, CL_NONE, CL_INTS, "", 128, 1, "addu $12, $8, $9")                                         \
+    X(addu_chain, CL_NONE, CL_INTS, "", 128, 1, "addu $8, $8, $9")                                        \
+    X(sll_chain, CL_NONE, CL_INTS, "", 128, 1, "sll $8, $8, 1")                                           \
+    X(rotr_chain, CL_NONE, CL_INTS, "", 128, 1, "rotr $8, $8, 3")                                         \
+    X(clz_chain, CL_NONE, CL_INTS, "", 128, 1, "clz $8, $8")                                              \
+    X(ext_chain, CL_NONE, CL_INTS, "", 128, 1, "ext $8, $8, 1, 7")                                        \
+    X(ins_chain, CL_NONE, CL_INTS, "", 128, 1, "ins $8, $9, 4, 8")                                        \
+    X(seb_chain, CL_NONE, CL_INTS, "", 128, 1, "seb $8, $8")                                              \
+    X(bitrev_chain, CL_NONE, CL_INTS, "", 128, 1, "bitrev $8, $8")                                        \
+    X(movz_chain, CL_NONE, CL_INTS, "", 128, 1, "movz $8, $9, $10")                                       \
+    X(min_chain, CL_NONE, CL_INTS, "", 128, 1, "min $8, $8, $9")                                          \
+    X(mult_row, CL_NONE, CL_INTS, "", 128, 1, "mult $8, $9")                                              \
+    X(mult_mflo, CL_NONE, CL_INTS, "", 64, 1, "mult $8, $9\n\tmflo $12")                                  \
+    X(mult_mflo_chain, CL_NONE, CL_INTS, "", 64, 1, "mult $8, $9\n\tmflo $8")                             \
+    X(mult_2nop_mflo, CL_NONE, CL_INTS, "", 64, 1, "mult $8, $9" CL_NOPS(2) "mflo $12")                   \
+    X(mult_4nop_mflo, CL_NONE, CL_INTS, "", 64, 1, "mult $8, $9" CL_NOPS(4) "mflo $12")                   \
+    X(mult_6nop_mflo, CL_NONE, CL_INTS, "", 64, 1, "mult $8, $9" CL_NOPS(6) "mflo $12")                   \
+    X(madd_row, CL_NONE, CL_INTS, "", 128, 1, "madd $8, $9")                                              \
+    X(madd_mflo, CL_NONE, CL_INTS, "", 64, 1, "madd $8, $9\n\tmflo $12")                                  \
+    X(div_mflo, CL_NONE, CL_INTS, "", 32, 1, "div $zero, $8, $9\n\tmflo $12")                             \
+    X(divu_large_mflo, CL_NONE, CL_LARGE, "", 32, 1, "divu $zero, $8, $9\n\tmflo $12")                    \
+    X(div_30nop_mflo, CL_NONE, CL_INTS, "", 32, 1, "div $zero, $8, $9" CL_NOPS(30) "mflo $12")            \
+    X(div_36nop_mflo, CL_NONE, CL_INTS, "", 32, 1, "div $zero, $8, $9" CL_NOPS(36) "mflo $12")            \
+    X(div_42nop_mflo, CL_NONE, CL_INTS, "", 32, 1, "div $zero, $8, $9" CL_NOPS(42) "mflo $12")            \
+    X(jump, CL_NONE, "", "", 64, 1, "j 1f\n\tnop\n1:")                                                    \
+    X(call_return, CL_NONE, CL_CALLEE, "", 64, 1, "jal 2b\n\tnop")                                        \
+    X(branch_taken, CL_NONE, CL_INTS, "", 64, 1, "bne $8, $9, 1f\n\tnop\n1:")                             \
+    X(branch_not_taken, CL_NONE, CL_INTS, "", 64, 1, "beq $8, $9, 1f\n\tnop\n1:")                         \
+    X(branch_alternates, CL_NONE, CL_INTS, "", 65, 1, "xori $10, $10, 1\n\tbeq $10, $zero, 1f\n\tnop\n1:") \
+    X(likely_taken, CL_NONE, CL_INTS, "", 64, 1, "bnel $8, $9, 1f\n\tnop\n1:")                            \
+    X(likely_not_taken, CL_NONE, CL_INTS, "", 64, 1, "beql $8, $9, 1f\n\tnop\n1:")                        \
+    X(addu_branch, CL_NONE, CL_INTS, "", 64, 1, "addu $12, $8, $9\n\tbeq $12, $zero, 1f\n\tnop\n1:")      \
+    X(load_branch, CL_HOT, "", "", 64, 1, "lw $8, 0(%0)\n\tbeq $8, $zero, 1f\n\tnop\n1:")                 \
+    X(load_row, CL_HOT, "", "", 128, 1, "lw $8, 0(%0)")                                                   \
+    X(load_chain, CL_HOT, CL_AT, "", 128, 1, "lw $8, 0($8)")                                              \
+    X(load_use, CL_HOT, "", "", 64, 1, "lw $8, 0(%0)\n\taddu $9, $8, $8")                                 \
+    X(load_1nop_use, CL_HOT, "", "", 64, 1, "lw $8, 0(%0)" CL_NOPS(1) "addu $9, $8, $8")                  \
+    X(load_2nop_use, CL_HOT, "", "", 64, 1, "lw $8, 0(%0)" CL_NOPS(2) "addu $9, $8, $8")                  \
+    X(byte_load_use, CL_HOT, "", "", 64, 1, "lbu $8, 32(%0)\n\taddu $9, $8, $8")                          \
+    X(unaligned_load, CL_HOT, "", "", 64, 1, "lwl $8, 36(%0)\n\tlwr $8, 33(%0)")                          \
+    X(store_row, CL_HOT, "", "", 128, 1, "sw $zero, 48(%0)")                                              \
+    X(store_load, CL_HOT, "", "", 64, 1, "sw $zero, 48(%0)\n\tlw $9, 48(%0)")                             \
+    X(miss_chain, CL_BIG, CL_AT, "", 256, 1, "lw $8, 0($8)")                                              \
+    X(miss_row, CL_BIG, "", CL_AT, 1024, 1, "lw $9, 0($8)\n\taddiu $8, $8, 64")                           \
+    X(miss_store_row, CL_BIG, "", CL_AT, 1024, 1, "sw $zero, 4($8)\n\taddiu $8, $8, 64")                  \
+    X(miss_load_store_row, CL_BIG, "", CL_AT, 1024, 1, "lw $9, 0($8)\n\tsw $9, 4($8)\n\taddiu $8, $8, 64") \
+    X(uncached_load_row, CL_HOT_UNCACHED, "", "", 64, 1, "lw $8, 0(%0)")                                  \
+    X(uncached_load_chain, CL_HOT_UNCACHED, CL_AT, "", 64, 1, "lw $8, 0($8)")                             \
+    X(uncached_load_words, CL_HOT_UNCACHED, "", CL_AT, 16, 1, "lw $9, 0($8)\n\taddiu $8, $8, 4")          \
+    X(uncached_store_row, CL_HOT_UNCACHED, "", "", 64, 1, "sw $zero, 48(%0)")                             \
+    X(uncached_store_words, CL_HOT_UNCACHED, "", CL_AT, 7, 1, "sw $zero, 36($8)\n\taddiu $8, $8, 4")      \
+    X(uncached_8stores_load, CL_HOT_UNCACHED, "", "", 8, 1, ".rept 8\n\tsw $zero, 48(%0)\n\t.endr\n\tlw $8, 0(%0)") \
+    X(edram_miss_row, CL_EDRAM, "", CL_AT, 1024, 1, "lw $9, 0($8)\n\taddiu $8, $8, 64")                   \
+    X(edram_miss_chain, CL_EDRAM, "", CL_AT, 1024, 1, "lw $9, 0($8)\n\tand $9, $9, $zero\n\taddu $8, $8, $9\n\taddiu $8, $8, 64") \
+    X(edram_uncached_load_row, CL_EDRAM_UNCACHED, "", "", 64, 1, "lw $8, 0(%0)")                          \
+    X(edram_uncached_load_chain, CL_EDRAM_UNCACHED, CL_AT, "", 64, 1, "lw $9, 0($8)\n\tand $9, $9, $zero\n\taddu $8, $8, $9") \
+    X(edram_uncached_store_row, CL_EDRAM_UNCACHED, "", "", 64, 1, "sw $zero, 48(%0)")                     \
+    X(code_near, CL_CODE_NEAR, "", "", 1, 128, "jalr %0\n\tnop")                                          \
+    X(code_far, CL_CODE_FAR, "", "", 1, 1024, "jalr %0\n\tnop")                                           \
+    X(fpu_add_row, CL_NONE, CL_ONES, "", 128, 1, "add.s $f2, $f0, $f1")                                   \
+    X(fpu_add_chain, CL_NONE, CL_ONES, "", 128, 1, "add.s $f0, $f0, $f1")                                 \
+    X(fpu_mul_row, CL_NONE, CL_ONES, "", 128, 1, "mul.s $f2, $f0, $f1")                                   \
+    X(fpu_mul_chain, CL_NONE, CL_ONES, "", 128, 1, "mul.s $f0, $f0, $f1")                                 \
+    X(fpu_div_row, CL_NONE, CL_ONES, "", 32, 1, "div.s $f2, $f0, $f1")                                    \
+    X(fpu_div_chain, CL_NONE, CL_ONES, "", 32, 1, "div.s $f0, $f0, $f1")                                  \
+    X(fpu_div_20nop, CL_NONE, CL_ONES, "", 32, 1, "div.s $f2, $f0, $f1" CL_NOPS(20) "nop")                \
+    X(fpu_div_30nop, CL_NONE, CL_ONES, "", 32, 1, "div.s $f2, $f0, $f1" CL_NOPS(30) "nop")                \
+    X(fpu_sqrt_row, CL_NONE, CL_ONES, "", 32, 1, "sqrt.s $f2, $f0")                                       \
+    X(fpu_sqrt_chain, CL_NONE, CL_ONES, "", 32, 1, "sqrt.s $f0, $f0")                                     \
+    X(fpu_mov_row, CL_NONE, CL_ONES, "", 128, 1, "mov.s $f2, $f0")                                        \
+    X(fpu_to_int_row, CL_NONE, CL_ONES, "", 128, 1, "cvt.w.s $f2, $f0")                                   \
+    X(fpu_to_int_to_float_chain, CL_NONE, CL_ONES, "", 64, 1, "cvt.w.s $f2, $f0\n\tcvt.s.w $f0, $f2")     \
+    X(fpu_compare_row, CL_NONE, CL_ONES, "", 128, 1, "c.lt.s $f0, $f1")                                   \
+    X(fpu_compare_branch, CL_NONE, CL_ONES, "", 64, 1, "c.lt.s $f0, $f1\n\tnop\n\tbc1t 1f\n\tnop\n1:")    \
+    X(mtc1_row, CL_NONE, CL_ONES, "", 128, 1, "mtc1 $8, $f2")                                             \
+    X(mfc1_row, CL_NONE, CL_ONES, "", 128, 1, "mfc1 $8, $f0")                                             \
+    X(mfc1_use, CL_NONE, CL_ONES, "", 64, 1, "mfc1 $8, $f0" CL_NOPS(1) "addu $9, $8, $8")                 \
+    X(fpu_load_row, CL_HOT, CL_ONES, "", 128, 1, "lwc1 $f2, 32(%0)")                                      \
+    X(fpu_load_1nop_add, CL_HOT, CL_ONES, "", 64, 1, "lwc1 $f2, 32(%0)" CL_NOPS(1) "add.s $f3, $f2, $f1") \
+    X(fpu_store_row, CL_HOT, CL_ONES, "", 128, 1, "swc1 $f0, 52(%0)")                                     \
+    X(vnop, CL_NONE, CL_VONES, "", 128, 1, "vnop")                                                        \
+    X(vadd_s_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR_S("vadd.s", "S000, S010"))                        \
+    X(vadd_s_chain, CL_NONE, CL_VONES, "", 64, 1, "vadd.s S000, S000, S010")                              \
+    X(vadd_t_chain, CL_NONE, CL_VONES, "", 64, 1, "vadd.t C000, C000, C010")                              \
+    X(vadd_q_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR("vadd.q", "C000, C010"))                          \
+    X(vadd_q_chain, CL_NONE, CL_VONES, "", 64, 1, "vadd.q C000, C000, C010")                              \
+    X(vadd_q_prefixed_row, CL_NONE, CL_VONES, "", 64, 1, ".word 0xdc0f00e4\n\tvadd.q C400, C000, C010")   \
+    X(vmul_q_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR("vmul.q", "C000, C010"))                          \
+    X(vmul_q_chain, CL_NONE, CL_VONES, "", 64, 1, "vmul.q C000, C000, C010")                              \
+    X(vdot_q_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR_S("vdot.q", "C000, C010"))                        \
+    X(vdot_q_chain, CL_NONE, CL_VONES, "", 64, 1, "vdot.q S000, C000, C010")                              \
+    X(vhdp_q_chain, CL_NONE, CL_VONES, "", 64, 1, "vhdp.q S000, C000, C010")                              \
+    X(vfad_q_chain, CL_NONE, CL_VONES, "", 64, 1, "vfad.q S000, C000")                                    \
+    X(vscl_q_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR("vscl.q", "C000, S010"))                          \
+    X(vscl_q_chain, CL_NONE, CL_VONES, "", 64, 1, "vscl.q C000, C000, S010")                              \
+    X(vmax_q_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR("vmax.q", "C000, C010"))                          \
+    X(vcrsp_t_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR("vcrsp.t", "C000, C010"))                        \
+    X(vcrsp_t_chain, CL_NONE, CL_VONES, "", 32, 2, "vcrsp.t C000, C010, C020\n\tvcrsp.t C010, C000, C020") \
+    X(vqmul_q_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR("vqmul.q", "C000, C010"))                        \
+    X(vqmul_q_chain, CL_NONE, CL_VONES, "", 32, 2, "vqmul.q C000, C010, C020\n\tvqmul.q C010, C000, C020") \
+    X(vtfm3_t_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR("vtfm3.t", "M100, C000"))                        \
+    X(vtfm3_t_chain, CL_NONE, CL_VONES, "", 32, 2, "vtfm3.t C000, M100, C010\n\tvtfm3.t C010, M100, C000") \
+    X(vtfm4_q_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR("vtfm4.q", "M100, C000"))                        \
+    X(vtfm4_q_chain, CL_NONE, CL_VONES, "", 32, 2, "vtfm4.q C000, M100, C010\n\tvtfm4.q C010, M100, C000") \
+    X(vmmul_t_row, CL_NONE, CL_VONES, "", 32, 2, "vmmul.t M200, M100, M100\n\tvmmul.t M300, M100, M100")  \
+    X(vmmul_q_row, CL_NONE, CL_VONES, "", 32, 2, "vmmul.q M200, M100, M100\n\tvmmul.q M300, M100, M100")  \
+    X(vmmul_q_chain, CL_NONE, CL_VONES, "", 32, 2, "vmmul.q M200, M300, M100\n\tvmmul.q M300, M200, M100") \
+    X(vdiv_s_row, CL_NONE, CL_VONES, "", 16, 4, CL_FOUR_S("vdiv.s", "S000, S010"))                        \
+    X(vdiv_s_chain, CL_NONE, CL_VONES, "", 64, 1, "vdiv.s S000, S000, S010")                              \
+    X(vdiv_s_20nop, CL_NONE, CL_VONES, "", 32, 1, "vdiv.s S400, S000, S010" CL_NOPS(20) "nop")            \
+    X(vdiv_q_row, CL_NONE, CL_VONES, "", 16, 4, CL_FOUR("vdiv.q", "C000, C010"))                          \
+    X(vsqrt_s_row, CL_NONE, CL_VONES, "", 16, 4, CL_FOUR_S("vsqrt.s", "S000"))                            \
+    X(vsqrt_s_chain, CL_NONE, CL_VONES, "", 64, 1, "vsqrt.s S000, S000")                                  \
+    X(vrcp_s_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR_S("vrcp.s", "S000"))                              \
+    X(vrcp_s_chain, CL_NONE, CL_VONES, "", 64, 1, "vrcp.s S000, S000")                                    \
+    X(vrcp_q_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR("vrcp.q", "C000"))                                \
+    X(vrsq_s_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR_S("vrsq.s", "S000"))                              \
+    X(vrsq_s_chain, CL_NONE, CL_VONES, "", 64, 1, "vrsq.s S000, S000")                                    \
+    X(vsin_s_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR_S("vsin.s", "S000"))                              \
+    X(vsin_s_chain, CL_NONE, CL_VONES, "", 64, 1, "vsin.s S000, S000")                                    \
+    X(vasin_s_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR_S("vasin.s", "S000"))                            \
+    X(vexp2_s_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR_S("vexp2.s", "S000"))                            \
+    X(vlog2_s_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR_S("vlog2.s", "S000"))                            \
+    X(vrot_q_row, CL_NONE, CL_VONES, "", 64, 1, "vrot.q C400, S000, [c,s,0,0]")                           \
+    X(vi2f_q_row, CL_NONE, CL_VONES, "", 64, 1, "vi2f.q C400, C000, 0")                                   \
+    X(vf2in_q_row, CL_NONE, CL_VONES, "", 64, 1, "vf2in.q C400, C000, 0")                                 \
+    X(vmov_q_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR("vmov.q", "C000"))                                \
+    X(vmov_q_chain, CL_NONE, CL_VONES, "", 64, 2, "vmov.q C010, C000\n\tvmov.q C000, C010")               \
+    X(vmidt_q_row, CL_NONE, CL_VONES, "", 32, 2, "vmidt.q M200\n\tvmidt.q M300")                          \
+    X(viim_s_row, CL_NONE, CL_VONES, "", 64, 1, "viim.s S400, 1")                                         \
+    X(vcmp_vcmovt_q, CL_NONE, CL_VONES, "", 32, 1, "vcmp.q EQ, C000, C010\n\tvcmovt.q C400, C000, 6")     \
+    X(vcmp_branch, CL_NONE, CL_VONES, "", 64, 1, "vcmp.s EQ, S000, S010\n\tnop\n\tbvt 0, 1f\n\tnop\n1:")  \
+    X(lv_q_row, CL_HOT, CL_VONES, "", 64, 1, "lv.q C400, 32(%0)")                                         \
+    X(lv_q_use, CL_HOT, CL_VONES, "", 64, 1, "lv.q C400, 32(%0)\n\tvadd.q C410, C400, C010")              \
+    X(sv_q_row, CL_HOT, CL_VONES, "", 64, 1, "sv.q C010, 48(%0)")                                         \
+    X(lv_s_row, CL_HOT, CL_VONES, "", 64, 1, "lv.s S400, 32(%0)")                                         \
+    X(sv_s_row, CL_HOT, CL_VONES, "", 64, 1, "sv.s S010, 52(%0)")                                         \
+    X(mtv_row, CL_NONE, CL_VONES, "", 64, 1, "mtv $8, S400")                                              \
+    X(mfv_row, CL_NONE, CL_VONES, "", 64, 1, "mfv $8, S000")                                              \
+    X(mfv_use, CL_NONE, CL_VONES, "", 64, 1, "mfv $8, S000\n\taddu $9, $8, $8")                           \
+    X(vadd_s_mfv, CL_NONE, CL_VONES, "", 64, 1, "vadd.s S400, S000, S010\n\tmfv $8, S400")
+
+#define CL_BODY(ID, ARG, SETUP, HEAD, N, UNITS, REP)                                                      \
+    static void cl_##ID(void *arg, uint32_t rounds)                                                       \
+    {                                                                                                     \
+        __asm__ volatile(".set push\n\t.set noreorder\n\t.set noat\n\t" SETUP "\n\t.p2align 6\n9:\n\t"    \
+                         HEAD "\n\t.rept " #N "\n\t" REP "\n\t.endr\n\taddiu %1, %1, -1\n\tbnez %1, 9b\n\tnop\n\t.set pop" \
+                         : "+r"(arg), "+r"(rounds)                                                        \
+                         :                                                                                \
+                         : "$1", "$8", "$9", "$10", "$11", "$12", "$13", "$14", "$15", "$24", "$25",      \
+                           "$31", "hi", "lo", "$f0", "$f1", "$f2", "$f3", "memory");                      \
+    }
+CL_BODY(loop, CL_NONE, "", "", 0, 1, "")
+CL_ROWS(CL_BODY)
+
+/* Calls: CL_CALLS of them in a round. */
+#define CL_CALLS 8u
+#define CL_CALL(ID, CALL)                                                                                 \
+    static void cl_##ID(void *arg, uint32_t rounds)                                                       \
+    {                                                                                                     \
+        (void)arg;                                                                                        \
+        while (rounds-- != 0u) {                                                                          \
+            for (uint32_t i = 0; i < CL_CALLS; i++) { CALL; }                                             \
+        }                                                                                                 \
+    }
+static SceUID s_cl_sema = -1;
+CL_CALL(call_thread_id, (void)sceKernelGetThreadId())
+CL_CALL(call_system_time, (void)sceKernelGetSystemTimeLow())
+CL_CALL(call_signal_poll_sema, (void)sceKernelSignalSema(s_cl_sema, 1); (void)sceKernelPollSema(s_cl_sema, 1))
+CL_CALL(call_writeback_64, sceKernelDcacheWritebackRange(s_cl_hot, 64))
+CL_CALL(call_writeback_all, sceKernelDcacheWritebackAll())
+
+typedef struct ClCell {
+    const char *name;
+    ClBody body;
+    uint16_t units;
+    uint8_t arg;
+} ClCell;
+#define CL_ENTRY(ID, ARG, SETUP, HEAD, N, UNITS, REP) {#ID, cl_##ID, (N) * (UNITS), ARG},
+static const ClCell k_cl_cells[] = {
+    {"loop", cl_loop, 1, CL_NONE},
+    CL_ROWS(CL_ENTRY)
+    {"call_thread_id", cl_call_thread_id, CL_CALLS, CL_NONE},
+    {"call_system_time", cl_call_system_time, CL_CALLS, CL_NONE},
+    {"call_signal_poll_sema", cl_call_signal_poll_sema, CL_CALLS, CL_NONE},
+    {"call_writeback_64", cl_call_writeback_64, CL_CALLS, CL_NONE},
+    {"call_writeback_all", cl_call_writeback_all, CL_CALLS, CL_NONE},
+};
+
+/* One jump to the next line in each of the lines, then a return. */
+static void cl_make_code(void)
+{
+    for (uint32_t i = 0; i < CL_LINES; i++) {
+        uint32_t *line = &s_cl_code[i * (CL_LINE / 4u)];
+        line[0] = 0x08000000u | ((uint32_t)(uintptr_t)(line + CL_LINE / 4u) >> 2 & 0x03ffffffu);    /* j */
+    }
+    s_cl_code[CL_LINES * CL_LINE / 4u] = 0x03e00008u;       /* jr $ra */
+    sceKernelDcacheWritebackInvalidateAll();
+    sceKernelIcacheInvalidateAll();
+}
+
+static void *cl_argument(uint32_t kind)
+{
+    const uint32_t hot = (uint32_t)(uintptr_t)s_cl_hot | (kind == CL_HOT_UNCACHED ? CL_UNCACHED : 0u);
+    s_cl_hot[0] = hot;
+    s_cl_hot[8] = 0x3f800000u;
+    for (uint32_t i = 0; kind == CL_BIG && i < CL_LINES; i++) {
+        s_cl_big[i * (CL_LINE / 4u)] = (uint32_t)(uintptr_t)&s_cl_big[(i + 1u) % CL_LINES * (CL_LINE / 4u)];
+    }
+    if (kind == CL_HOT_UNCACHED) sceKernelDcacheWritebackInvalidateAll();
+    const uint32_t at[8] = {hot, hot, hot, (uint32_t)(uintptr_t)s_cl_big, CL_VRAM, CL_VRAM | CL_UNCACHED,
+                            (uint32_t)(uintptr_t)&s_cl_code[(CL_LINES - CL_NEAR_LINES) * (CL_LINE / 4u)],
+                            (uint32_t)(uintptr_t)s_cl_code};
+    return (void *)(uintptr_t)at[kind];
+}
+
+static uint32_t cl_time(const ClCell *cell, void *arg, uint32_t rounds)
+{
+    const uint32_t from = sceKernelGetSystemTimeLow();
+    cell->body(arg, rounds);
+    return sceKernelGetSystemTimeLow() - from;
+}
+
+static void cl_cell(int mhz, const ClCell *cell)
+{
+    static char row[64];
+    uint32_t v[CL_REPEATS], rounds = 4u;
+    void *const arg = cl_argument(cell->arg);
+    snprintf(row, sizeof(row), "cost-%d-%s", mhz, cell->name);
+    for (char *c = row; *c != '\0'; c++) *c = *c == '_' ? '-' : *c;
+    hle_step(row);
+    uint32_t us = cl_time(cell, arg, rounds);
+    for (uint32_t i = 0; i < 6u && us < CL_READ_US / 2u && rounds < CL_MAX_ROUNDS; i++) {
+        rounds *= us < 20u ? 16u : CL_READ_US / us + 1u;
+        if (rounds > CL_MAX_ROUNDS) rounds = CL_MAX_ROUNDS;
+        us = cl_time(cell, arg, rounds);
+    }
+    for (uint32_t k = 0; k < CL_REPEATS; k++) {
+        uint32_t j = k;
+        const uint32_t now = cl_time(cell, arg, rounds);
+        for (; j > 0u && v[j - 1u] > now; j--) v[j] = v[j - 1u];
+        v[j] = now;
+    }
+    const uint32_t w[5] = {v[0], v[CL_REPEATS / 2u], v[CL_REPEATS - 1u], cell->units, rounds};
+    hle_record(row, "PASS", v[0], w, 5u);
+}
+
+static void cl_measure(int cpu, int bus)
+{
+    const int rc = scePowerSetClockFrequency(cpu, cpu, bus);
+    (void)sceKernelDelayThread(20000);
+    const uint32_t w[3] = {(uint32_t)rc, (uint32_t)scePowerGetCpuClockFrequencyInt(),
+                           (uint32_t)scePowerGetBusClockFrequencyInt()};
+    hle_record(cpu == 222 ? "clock-222" : "clock-333", rc >= 0 ? "PASS" : "FAIL", (uint32_t)rc, w, 3u);
+    for (uint32_t i = 0; rc >= 0 && i < sizeof(k_cl_cells) / sizeof(k_cl_cells[0]); i++) cl_cell(cpu, &k_cl_cells[i]);
+}
+
+static int hle_run(void)
+{
+    static uint32_t saved[16];
+    volatile uint32_t *const edram = (volatile uint32_t *)(uintptr_t)(CL_VRAM | CL_UNCACHED);
+    const int cpu = scePowerGetCpuClockFrequencyInt(), bus = scePowerGetBusClockFrequencyInt();
+    const int priority = sceKernelGetThreadCurrentPriority();
+    uint32_t w[3] = {(uint32_t)cpu, (uint32_t)bus, (uint32_t)priority};
+    hle_step("clock-found");
+    hle_record("clock-found", "PASS", (uint32_t)cpu, w, 3u);
+    cl_make_code();
+    s_cl_sema = sceKernelCreateSema("cl_sema", 0, 0, 1, NULL);
+    for (uint32_t i = 0; i < 16u; i++) saved[i] = edram[i];
+    (void)sceKernelChangeThreadPriority(sceKernelGetThreadId(), CL_PRIORITY);
+    cl_measure(222, 111);
+    cl_measure(333, 166);
+    (void)sceKernelChangeThreadPriority(sceKernelGetThreadId(), priority);
+    for (uint32_t i = 0; i < 16u; i++) edram[i] = saved[i];
+    if (s_cl_sema >= 0) (void)sceKernelDeleteSema(s_cl_sema);
+    hle_step("clock-restored");
+    w[2] = (uint32_t)scePowerSetClockFrequency(cpu, cpu, bus);
+    w[0] = (uint32_t)scePowerGetCpuClockFrequencyInt();
+    w[1] = (uint32_t)scePowerGetBusClockFrequencyInt();
+    const int restored = (int)w[0] == cpu;
+    hle_record("clock-restored", restored ? "PASS" : "FAIL", w[2], w, 3u);
+    return restored;
+}
+#endif /* HLE_CASE_CPU_LOOPS */
+
+#if PSP_ORACLE_CASE == HLE_CASE_IO_TIMES
+
+/* PSP-IO-TIMES-001 (#6092): how long the Memory Stick and the flash take to answer a user program, and what the other
+   threads can do meanwhile. The disc needs a UMD in the drive and is not asked here.
+
+   The program writes one file of its own, ms0:/NKIOTIME.BIN (2 MiB), reads it and removes it. It refuses (a STEP line,
+   no record, COMPLETE FAIL) when that file is there already. flash0:/font/ltn0.pgf is only read; its rows are SKIP
+   when it does not open.
+
+   A row of times: the calls, how many did not answer as asked, the smallest, middle and largest in microseconds, their
+   sum, the first call's, the bytes of a call. result: the smallest.
+   - card: sceIoDevctl(0x02425818)'s answer and its five words (clusters, free clusters, the most sectors, bytes a
+     sector, sectors a cluster), then the CPU and bus clocks the rows below were measured with.
+   - write-<bytes> into the new file, with write-open and write-close.
+   - read-<bytes>: one after the other from the start. random-: each at another multiple of 32 KiB, after an lseek that
+     is not timed. same-: always the file's start. odd-place-: from byte 1 on. odd-buffer-: into an address that is one
+     past a multiple of 64. flash- and flash-random-: the same from the flash.
+   - call-open, -lseek, -close, -getstat, -open-missing.
+   - async-call-: sceIoReadAsync itself; async-done-: from its call to sceIoWaitAsync's return.
+   - share: a 256 KiB read's time and what a weaker thread counted during it; the same time asleep and its count then.
+   - wait-state: the reader's status, wait type and whether it has a wait id, seen 1 ms and 5 ms into such a read.
+   - two-readers: one 256 KiB read alone, then two threads' reads begun together: the starts and ends since then, and
+     the bytes both got.
+   - clock-333, read-333-<bytes>, clock-restored.
+   - remove: its time and answer, and what sceIoGetstat says afterwards. */
+
+#include <psppower.h>
+
+#define IO_FILE "ms0:/NKIOTIME.BIN"
+#define IO_MISSING "ms0:/NKIOTIM0.BIN"
+#define IO_FLASH "flash0:/font/ltn0.pgf"
+#define IO_FILE_BYTES (2u * 1024u * 1024u)
+#define IO_BIG (256u * 1024u)
+#define IO_ROUNDS 24u
+#define IO_GRID 32768u
+#define IO_WAIT_US 5000000u
+
+enum { IO_ROW, IO_RANDOM, IO_SAME, IO_ODD_PLACE, IO_ODD_BUFFER };
+typedef struct {
+    uint32_t n, bad, total, first, v[IO_ROUNDS];
+} IoRow;
+typedef struct {
+    const char *name;
+    const char *path;
+    uint32_t bytes, mode;
+} IoReads;
+
+static uint8_t s_io_buffer[2][IO_BIG + 64u] __attribute__((aligned(64)));
+static volatile uint32_t s_io_count;
+static volatile int s_io_stop;
+static SceUID s_io_go = -1;
+static uint32_t s_io_seen[8];
+static struct {
+    volatile uint32_t start, end;
+    volatile int got;
+} s_io_reader[2];
+
+/* `from`: the clock before the call whose outcome is `ok`. */
+static void io_add(IoRow *row, uint32_t from, int ok)
+{
+    const uint32_t us = sceKernelGetSystemTimeLow() - from;
+    uint32_t j = row->n;
+    if (row->n >= IO_ROUNDS) return;
+    if (row->n == 0u) row->first = us;
+    for (; j > 0u && row->v[j - 1u] > us; j--) row->v[j] = row->v[j - 1u];
+    row->v[j] = us;
+    row->n++;
+    row->bad += !ok;
+    row->total += us;
+}
+
+static void io_record(const char *name, const IoRow *row, uint32_t bytes, int there)
+{
+    const uint32_t w[8] = {row->n, row->bad, row->v[0], row->v[row->n / 2u], row->n ? row->v[row->n - 1u] : 0u,
+                           row->total, row->first, bytes};
+    hle_record(name, !there ? "SKIP" : row->n != 0u && row->bad == 0u ? "PASS" : "FAIL", w[2], w, 8u);
+}
+
+static void io_reads(const IoReads *c)
+{
+    IoRow row;
+    uint32_t at = 0u, rounds = IO_FILE_BYTES / c->bytes;
+    memset(&row, 0, sizeof(row));
+    hle_step(c->name);
+    const SceUID fd = sceIoOpen(c->path, PSP_O_RDONLY, 0);
+    const int size = fd < 0 ? 0 : sceIoLseek32(fd, 0, PSP_SEEK_END);
+    if (fd >= 0) (void)sceIoLseek32(fd, 0, PSP_SEEK_SET);
+    if (rounds > IO_ROUNDS) rounds = IO_ROUNDS;
+    for (uint32_t i = 0; size > (int)c->bytes && i < rounds; i++) {
+        uint32_t place = at;
+        if (c->mode == IO_SAME) place = 0u;
+        if (c->mode == IO_ODD_PLACE) place = i * c->bytes + 1u;
+        if (c->mode == IO_RANDOM) place = (i * 37u + 11u) % (((uint32_t)size - c->bytes) / IO_GRID + 1u) * IO_GRID;
+        if (place + c->bytes > (uint32_t)size) place = 0u;
+        if (place != at) (void)sceIoLseek32(fd, (int)place, PSP_SEEK_SET);
+        uint8_t *const to = s_io_buffer[0] + (c->mode == IO_ODD_BUFFER ? 1u : 0u);
+        const uint32_t from = sceKernelGetSystemTimeLow();
+        const int got = sceIoRead(fd, to, c->bytes);
+        io_add(&row, from, got == (int)c->bytes);
+        at = place + c->bytes;
+    }
+    if (fd >= 0) (void)sceIoClose(fd);
+    io_record(c->name, &row, c->bytes, fd >= 0);
+}
+
+static void io_card(void)
+{
+    uint32_t w[8] = {0u, 0u, 0u, 0u, 0u, 0u, (uint32_t)scePowerGetCpuClockFrequencyInt(),
+                     (uint32_t)scePowerGetBusClockFrequencyInt()};
+    uint32_t *info = &w[1];
+    hle_step("card");
+    w[0] = (uint32_t)sceIoDevctl("ms0:", 0x02425818, &info, sizeof(info), NULL, 0);
+    hle_record("card", "PASS", w[0], w, 8u);
+}
+
+static void io_writes(void)
+{
+    static const uint32_t sizes[3] = {4096u, 16384u, 65536u};
+    static const char *const names[3] = {"write-4096", "write-16384", "write-65536"};
+    static IoRow rows[5];   /* open, the three sizes, close */
+    uint32_t written = 0u;
+    memset(rows, 0, sizeof(rows));
+    for (uint32_t i = 0; i < IO_BIG; i++) s_io_buffer[0][i] = (uint8_t)(i * 7u + (i >> 9));
+    hle_step("write");
+    uint32_t from = sceKernelGetSystemTimeLow();
+    const SceUID fd = sceIoOpen(IO_FILE, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    io_add(&rows[0], from, fd >= 0);
+    for (uint32_t s = 0; fd >= 0 && s < 3u; s++) {
+        for (uint32_t i = 0; i < IO_ROUNDS; i++) {
+            from = sceKernelGetSystemTimeLow();
+            const int got = sceIoWrite(fd, s_io_buffer[0], sizes[s]);
+            io_add(&rows[1u + s], from, got == (int)sizes[s]);
+            written += got > 0 ? (uint32_t)got : 0u;
+        }
+    }
+    if (fd >= 0) {
+        if (written < IO_FILE_BYTES && IO_FILE_BYTES - written <= IO_BIG)
+            (void)sceIoWrite(fd, s_io_buffer[0], IO_FILE_BYTES - written);
+        from = sceKernelGetSystemTimeLow();
+        const int closed = sceIoClose(fd);
+        io_add(&rows[4], from, closed >= 0);
+    }
+    io_record("write-open", &rows[0], 0u, 1);
+    for (uint32_t s = 0; s < 3u; s++) io_record(names[s], &rows[1u + s], sizes[s], 1);
+    io_record("write-close", &rows[4], 0u, 1);
+}
+
+static void io_calls(void)
+{
+    static IoRow rows[5];
+    static const char *const names[5] = {"call-open", "call-lseek", "call-close", "call-getstat", "call-open-missing"};
+    SceIoStat st;
+    memset(rows, 0, sizeof(rows));
+    hle_step("calls");
+    for (uint32_t i = 0; i < IO_ROUNDS; i++) {
+        uint32_t from = sceKernelGetSystemTimeLow();
+        SceUID fd = sceIoOpen(IO_FILE, PSP_O_RDONLY, 0);
+        io_add(&rows[0], from, fd >= 0);
+        const int place = (int)(i % 8u * IO_GRID);
+        from = sceKernelGetSystemTimeLow();
+        int rc = sceIoLseek32(fd, place, PSP_SEEK_SET);
+        io_add(&rows[1], from, rc == place);
+        from = sceKernelGetSystemTimeLow();
+        rc = sceIoClose(fd);
+        io_add(&rows[2], from, rc >= 0);
+        memset(&st, 0, sizeof(st));
+        from = sceKernelGetSystemTimeLow();
+        rc = sceIoGetstat(IO_FILE, &st);
+        io_add(&rows[3], from, rc >= 0);
+        from = sceKernelGetSystemTimeLow();
+        fd = sceIoOpen(IO_MISSING, PSP_O_RDONLY, 0);
+        io_add(&rows[4], from, fd < 0);
+        if (fd >= 0) (void)sceIoClose(fd);
+    }
+    for (uint32_t k = 0; k < 5u; k++) io_record(names[k], &rows[k], 0u, 1);
+}
+
+static void io_async(void)
+{
+    static IoRow rows[2];
+    memset(rows, 0, sizeof(rows));
+    hle_step("async");
+    const SceUID fd = sceIoOpen(IO_FILE, PSP_O_RDONLY, 0);
+    for (uint32_t i = 0; fd >= 0 && i < IO_ROUNDS; i++) {
+        SceInt64 got = 0;
+        const uint32_t from = sceKernelGetSystemTimeLow();
+        const int rc = sceIoReadAsync(fd, s_io_buffer[0], 65536u);
+        io_add(&rows[0], from, rc >= 0);
+        if (rc < 0) break;
+        const int waited = sceIoWaitAsync(fd, &got);
+        io_add(&rows[1], from, waited >= 0 && got == 65536);
+    }
+    if (fd >= 0) (void)sceIoClose(fd);
+    io_record("async-call-65536", &rows[0], 65536u, 1);
+    io_record("async-done-65536", &rows[1], 65536u, 1);
+}
+
+static int io_counter(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    while (!s_io_stop) s_io_count++;
+    return 0;
+}
+
+static int io_observer(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    for (uint32_t k = 0; k < 2u; k++) {
+        SceKernelThreadInfo info;
+        memset(&info, 0, sizeof(info));
+        info.size = sizeof(info);
+        (void)sceKernelDelayThread(k == 0u ? 1000u : 4000u);
+        s_io_seen[4u * k] = (uint32_t)sceKernelReferThreadStatus(s_hle_main_thread, &info);
+        s_io_seen[4u * k + 1u] = (uint32_t)info.status;
+        s_io_seen[4u * k + 2u] = (uint32_t)info.waitType;
+        s_io_seen[4u * k + 3u] = info.waitId != 0;
+    }
+    return 0;
+}
+
+static int io_reader(SceSize args, void *argp)
+{
+    const uint32_t slot = args == sizeof(uint32_t) && *(const uint32_t *)argp == 1u ? 1u : 0u;
+    const SceUID fd = sceIoOpen(IO_FILE, PSP_O_RDONLY, 0);
+    if (fd >= 0) (void)sceIoLseek32(fd, (int)(slot * 4u * IO_BIG), PSP_SEEK_SET);
+    SceUInt limit = IO_WAIT_US;
+    (void)sceKernelWaitSema(s_io_go, 1, &limit);
+    s_io_reader[slot].start = sceKernelGetSystemTimeLow();
+    s_io_reader[slot].got = fd < 0 ? fd : sceIoRead(fd, s_io_buffer[slot], IO_BIG);
+    s_io_reader[slot].end = sceKernelGetSystemTimeLow();
+    if (fd >= 0) (void)sceIoClose(fd);
+    return 0;
+}
+
+static SceUID io_start(const char *name, SceKernelThreadEntry entry, int priority, uint32_t argument)
+{
+    const SceUID thread = sceKernelCreateThread(name, entry, priority, 0x2000, THREAD_ATTR_USER, NULL);
+    if (thread >= 0) (void)sceKernelStartThread(thread, sizeof(argument), &argument);
+    return thread;
+}
+
+static void io_end(SceUID thread)
+{
+    SceUInt limit = IO_WAIT_US;
+    if (thread < 0) return;
+    if (sceKernelWaitThreadEnd(thread, &limit) < 0) (void)sceKernelTerminateDeleteThread(thread);
+    else (void)sceKernelDeleteThread(thread);
+}
+
+/* One read of 256 KiB from the file's start; its time. */
+static uint32_t io_big_read(SceUID fd, int *got)
+{
+    (void)sceIoLseek32(fd, 0, PSP_SEEK_SET);
+    const uint32_t from = sceKernelGetSystemTimeLow();
+    *got = sceIoRead(fd, s_io_buffer[0], IO_BIG);
+    return sceKernelGetSystemTimeLow() - from;
+}
+
+static void io_threads(void)
+{
+    const int priority = sceKernelGetThreadCurrentPriority();
+    const SceUID fd = sceIoOpen(IO_FILE, PSP_O_RDONLY, 0);
+    uint32_t w[9];
+    int got = 0;
+    hle_step("share");
+    s_io_stop = 0;
+    const SceUID counter = io_start("nk_io_counter", io_counter, priority + 1, 0u);
+    uint32_t count = s_io_count;
+    w[0] = io_big_read(fd, &got);
+    w[1] = s_io_count - count;
+    count = s_io_count;
+    const uint32_t from = sceKernelGetSystemTimeLow();
+    (void)sceKernelDelayThread(w[0]);
+    w[2] = sceKernelGetSystemTimeLow() - from;
+    w[3] = s_io_count - count;
+    s_io_stop = 1;
+    io_end(counter);
+    hle_record("share", counter >= 0 && got == (int)IO_BIG ? "PASS" : "FAIL", (uint32_t)got, w, 4u);
+
+    hle_step("wait-state");
+    const SceUID observer = io_start("nk_io_observer", io_observer, priority - 1, 0u);
+    w[0] = io_big_read(fd, &got);
+    io_end(observer);
+    memcpy(&w[1], s_io_seen, sizeof(s_io_seen));
+    hle_record("wait-state", observer >= 0 && got == (int)IO_BIG ? "PASS" : "FAIL", (uint32_t)got, w, 9u);
+
+    hle_step("two-readers");
+    w[0] = io_big_read(fd, &got);
+    s_io_go = sceKernelCreateSema("nk_io_go", 0, 0, 2, NULL);
+    const SceUID first = io_start("nk_io_reader0", io_reader, priority, 0u);
+    const SceUID second = io_start("nk_io_reader1", io_reader, priority, 1u);
+    (void)sceKernelDelayThread(50000);
+    const uint32_t begin = sceKernelGetSystemTimeLow();
+    (void)sceKernelSignalSema(s_io_go, 2);
+    io_end(first);
+    io_end(second);
+    for (uint32_t k = 0; k < 2u; k++) {
+        w[1u + 3u * k] = s_io_reader[k].start - begin;
+        w[2u + 3u * k] = s_io_reader[k].end - begin;
+        w[3u + 3u * k] = (uint32_t)s_io_reader[k].got;
+    }
+    (void)sceKernelDeleteSema(s_io_go);
+    hle_record("two-readers", w[3] == IO_BIG && w[6] == IO_BIG ? "PASS" : "FAIL", (uint32_t)got, w, 7u);
+    if (fd >= 0) (void)sceIoClose(fd);
+}
+
+static int io_clock(const char *name, int cpu, int bus)
+{
+    hle_step(name);
+    const int rc = scePowerSetClockFrequency(cpu, cpu, bus);
+    (void)sceKernelDelayThread(20000);
+    const uint32_t w[3] = {(uint32_t)rc, (uint32_t)scePowerGetCpuClockFrequencyInt(),
+                           (uint32_t)scePowerGetBusClockFrequencyInt()};
+    hle_record(name, rc >= 0 && (int)w[1] == cpu ? "PASS" : "FAIL", (uint32_t)rc, w, 3u);
+    return rc >= 0 && (int)w[1] == cpu;
+}
+
+static int hle_run(void)
+{
+    static const IoReads reads[] = {
+        {"read-512", IO_FILE, 512u, IO_ROW}, {"read-2048", IO_FILE, 2048u, IO_ROW},
+        {"read-4096", IO_FILE, 4096u, IO_ROW}, {"read-16384", IO_FILE, 16384u, IO_ROW},
+        {"read-32768", IO_FILE, 32768u, IO_ROW}, {"read-65536", IO_FILE, 65536u, IO_ROW},
+        {"read-131072", IO_FILE, 131072u, IO_ROW}, {"read-262144", IO_FILE, 262144u, IO_ROW},
+        {"random-512", IO_FILE, 512u, IO_RANDOM}, {"random-4096", IO_FILE, 4096u, IO_RANDOM},
+        {"random-32768", IO_FILE, 32768u, IO_RANDOM}, {"random-65536", IO_FILE, 65536u, IO_RANDOM},
+        {"same-512", IO_FILE, 512u, IO_SAME}, {"same-4096", IO_FILE, 4096u, IO_SAME},
+        {"odd-place-2048", IO_FILE, 2048u, IO_ODD_PLACE}, {"odd-place-65536", IO_FILE, 65536u, IO_ODD_PLACE},
+        {"odd-buffer-2048", IO_FILE, 2048u, IO_ODD_BUFFER}, {"odd-buffer-65536", IO_FILE, 65536u, IO_ODD_BUFFER},
+        {"flash-512", IO_FLASH, 512u, IO_ROW}, {"flash-4096", IO_FLASH, 4096u, IO_ROW},
+        {"flash-65536", IO_FLASH, 65536u, IO_ROW}, {"flash-random-4096", IO_FLASH, 4096u, IO_RANDOM},
+    };
+    static const IoReads fast[] = {{"read-333-4096", IO_FILE, 4096u, IO_ROW}, {"read-333-65536", IO_FILE, 65536u, IO_ROW}};
+    const int cpu = scePowerGetCpuClockFrequencyInt(), bus = scePowerGetBusClockFrequencyInt();
+    SceIoStat st;
+    memset(&st, 0, sizeof(st));
+    if (sceIoGetstat(IO_FILE, &st) >= 0) {
+        hle_step("refused-file-exists");
+        return 0;
+    }
+    io_card();
+    io_writes();
+    for (uint32_t i = 0; i < sizeof(reads) / sizeof(reads[0]); i++) io_reads(&reads[i]);
+    io_calls();
+    io_async();
+    io_threads();
+    (void)io_clock("clock-333", 333, 166);
+    for (uint32_t i = 0; i < 2u; i++) io_reads(&fast[i]);
+    const int restored = io_clock("clock-restored", cpu, bus);
+    hle_step("remove");
+    uint32_t w[3];
+    const uint32_t from = sceKernelGetSystemTimeLow();
+    w[1] = (uint32_t)sceIoRemove(IO_FILE);
+    w[0] = sceKernelGetSystemTimeLow() - from;
+    w[2] = (uint32_t)sceIoGetstat(IO_FILE, &st);
+    const int removed = (int)w[1] >= 0 && (int)w[2] < 0;
+    hle_record("remove", removed ? "PASS" : "FAIL", w[1], w, 3u);
+    return restored && removed;
+}
+#endif /* HLE_CASE_IO_TIMES */
 
 /* ------------------------------------------------------------------------- */
 

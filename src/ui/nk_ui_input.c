@@ -61,6 +61,27 @@ void nk_ui_input_reset(NkUiInput *input) {
     input->pointer_down = false;
 }
 
+size_t nk_ui_input_set_confirm_east(NkUiInput *input, bool east, NkUiEvent *out, size_t cap) {
+    static const NkUiInputButton swapped[2] = {NK_UI_BTN_CONFIRM, NK_UI_BTN_BACK};
+    size_t used = 0u;
+    size_t i;
+    if (input == NULL || input->confirm_east == east) {
+        return 0u;
+    }
+    for (i = 0u; i < 2u; ++i) {
+        const NkUiInputButton button = swapped[i];
+        if (input->down[button]) {
+            const int device = input->down_device[button];
+            used += nk_ui_input_button(input, button, false, device,
+                                       input->have_device && input->last_device == device
+                                           ? input->last_family : NK_UI_PAD_NEUTRAL,
+                                       0.0, out != NULL ? out + used : NULL, cap - used);
+        }
+    }
+    input->confirm_east = east;
+    return used;
+}
+
 static NkUiEvent nk_ui_input_make_event(NkUiEventType type, int device, NkUiPadFamily family) {
     NkUiEvent event;
     memset(&event, 0, sizeof(event));
@@ -338,10 +359,20 @@ size_t nk_ui_input_stick(NkUiInput *input, float x, float y, int device,
     if (previous != NK_UI_DIR_NONE) {
         nk_ui_input_dir_release(input, 1, previous, device, now_s);
     }
-    if (next != NK_UI_DIR_NONE) {
+    if (next != NK_UI_DIR_NONE && !input->sticks_held) {
         used = nk_ui_input_dir_press(input, 1, next, device, family, now_s, out, cap, used);
     }
     return used;
+}
+
+void nk_ui_input_hold_sticks(NkUiInput *input, bool hold, double now_s) {
+    if (input == NULL || input->sticks_held == hold) {
+        return;
+    }
+    input->sticks_held = hold;
+    if (hold && input->stick_dir != NK_UI_DIR_NONE) {
+        nk_ui_input_dir_release(input, 1, input->stick_dir, input->repeat_device, now_s);
+    }
 }
 
 size_t nk_ui_input_scroll(NkUiInput *input, float y, int device, NkUiPadFamily family,
@@ -353,7 +384,7 @@ size_t nk_ui_input_scroll(NkUiInput *input, float y, int device, NkUiPadFamily f
         (input->scroll_push != 0.0f && input->scroll_device != device)) {
         return 0u;
     }
-    push = fabsf(y) <= NK_UI_STICK_SCROLL_DEAD ? 0.0f
+    push = input->sticks_held || fabsf(y) <= NK_UI_STICK_SCROLL_DEAD ? 0.0f
          : (fminf(fabsf(y), 1.0f) - NK_UI_STICK_SCROLL_DEAD) / (1.0f - NK_UI_STICK_SCROLL_DEAD);
     push = copysignf(push, y);
     if (push == input->scroll_push) {
@@ -405,6 +436,16 @@ size_t nk_ui_input_pointer(NkUiInput *input, float x, float y, bool down,
 
 size_t nk_ui_input_touch(NkUiInput *input, float x, float y, bool down,
                          NkUiEvent *out, size_t cap) {
+    size_t n = nk_ui_input_pointer_from(input, x, y, down, true, out, cap);
+    if (n && out[n - 1u].type == NK_UI_EV_POINTER) {
+        out[n - 1u].finger = true;
+        input->have_pointer = down;
+    }
+    return n;
+}
+
+size_t nk_ui_input_pen(NkUiInput *input, float x, float y, bool down,
+                       NkUiEvent *out, size_t cap) {
     return nk_ui_input_pointer_from(input, x, y, down, true, out, cap);
 }
 
@@ -547,6 +588,13 @@ size_t nk_ui_input_poll(NkUiInput *input, double now_s, NkUiEvent *out, size_t c
     return used;
 }
 
+void nk_ui_input_end_repeat(NkUiInput *input) {
+    if (input != NULL) {
+        input->repeating = false;
+        input->repeat_dir = NK_UI_DIR_NONE;
+    }
+}
+
 bool nk_ui_input_next_wake(const NkUiInput *input, double *at_s) {
     if (input == NULL || !input->repeating) {
         return false;
@@ -567,7 +615,15 @@ NkUiPromptStyle nk_ui_input_prompt_style(const NkUiInput *input) {
     if (input->pad_count > 0u) {
         return nk_ui_prompt_style_for_family(input->pad_families[input->pad_count - 1u]);
     }
-    return NK_UI_PROMPT_KEYCAPS;
+    return input->pad_first ? NK_UI_PROMPT_LETTERS_A_SOUTH : NK_UI_PROMPT_KEYCAPS;
+}
+
+void nk_ui_input_touched_elsewhere(NkUiInput *input) {
+    if (input == NULL) return;
+    input->have_device = true;
+    input->last_device = NK_UI_DEVICE_KEYBOARD_MOUSE;   /* the device touch shares */
+    input->last_family = NK_UI_PAD_KEYBOARD;
+    input->touch = true;
 }
 
 bool nk_ui_input_touch_active(const NkUiInput *input) {

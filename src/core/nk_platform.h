@@ -19,6 +19,15 @@
 extern "C" {
 #endif
 
+/* A runtime with no child processes must not even include spawn.h. */
+#ifndef NK_HAS_SPAWN
+#if defined(__3DS__) || defined(NK_NEWLIB_DATA)
+#define NK_HAS_SPAWN 0
+#else
+#define NK_HAS_SPAWN 1
+#endif
+#endif
+
 /* Standardized structured data directory categories */
 typedef enum {
     NK_PATH_CONFIG,  /* User preferences & settings */
@@ -57,24 +66,62 @@ int nk_rename_utf8(const char *from, const char *to);
  * (a player's edited image, say) is never replaced, even one made between a check and the move.
  * Returns 0 when moved, 1 when `to` already exists (`from` is left where it is), -1 on any other
  * failure. Win32: MoveFileExW without MOVEFILE_REPLACE_EXISTING. POSIX: link() and then unlink()
- * of `from`; on a Linux file system without hard links, renameat2 with RENAME_NOREPLACE; with
- * neither the move is refused (-1), never done by a rename that could replace. Directories
- * work on Win32 and where Linux's RENAME_NOREPLACE is available. */
+ * of `from`; on a file system without hard links, Linux's renameat2 with RENAME_NOREPLACE or
+ * macOS's renamex_np with RENAME_EXCL; with neither a file's move is refused (-1), never done by
+ * a rename that could replace. A directory is then moved by rename(), which can only take the
+ * place of an empty directory. */
 int nk_rename_noreplace_utf8(const char *from, const char *to);
+/* The same move for a folder that only Nakagawa writes, while the caller holds the lock every
+ * Nakagawa takes to write there (the stick lock). A file system that has neither hard links nor a
+ * no-replace rename (some shared folders of virtual machines, some FUSE file systems) says so for
+ * both; a file is then moved by rename() after a check that `to` is not there. The lock is what
+ * keeps `to` from appearing in between, so never call this without it. After any other error the
+ * move is refused (-1). Win32: the same as nk_rename_noreplace_utf8. */
+int nk_rename_noreplace_locked_utf8(const char *from, const char *to);
+
+/* The same move for a finished folder. On Windows a folder cannot be moved while any program has
+ * a file in it open, as a virus scanner has for a moment after it was written, so the move is
+ * tried again for up to three seconds (#5571). Not for the UI thread. Elsewhere an open file
+ * blocks no move, and it is tried once. */
+int nk_rename_wait_utf8(const char *from, const char *to);
+/* The same wait for a move that replaces a file at `to`, as nk_rename_utf8 does: Windows refuses
+ * it also while a program has the old or the new file open (#5900). It replaces what is there when
+ * the wait ends, so never use it where something else could have come to `to` meanwhile. */
+int nk_replace_wait_utf8(const char *from, const char *to);
+/* What several moves in a row may wait, all together: each takes from it what it waited, and with
+ * nothing left a move is tried once. */
+typedef struct {
+    uint32_t left_ms;
+    bool also_when_closing;   /* nk_platform_end_move_waits doesn't end it */
+} NkMoveWait;
+/* nk_rename_noreplace_locked_utf8, waiting as above within `wait`. The caller holds that lock. */
+int nk_rename_locked_within_utf8(const char *from, const char *to, NkMoveWait *wait);
+/* nk_replace_wait_utf8 within `wait`. */
+int nk_replace_within_utf8(const char *from, const char *to, NkMoveWait *wait);
+/* The launcher closes: every wait of these moves ends after one more try, on any thread, and later
+ * ones try once. `end` is false only in a test. */
+void nk_platform_end_move_waits(bool end);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* Test seams: whether a program holds `from` or `to` at `now_ms`, on every host. With it set the
+ * waits run on a clock of their own, which only their pauses move, so a test takes no time. */
+extern bool (*g_nk_platform_test_move_held)(const char *from, const char *to, uint64_t now_ms);
+extern uint64_t g_nk_platform_test_move_clock_ms;
+#endif
 
 /* Filesystem and path utilities (all paths in UTF-8) */
 char nk_platform_path_separator(void);
 /* The separator between entries of a PATH-style list: ';' on Windows, ':' elsewhere. */
 char nk_platform_path_list_separator(void);
 /* Whether the host compares file names without regard to case: true on Windows
-   (NTFS folds case), false on POSIX hosts, whose realpath() names are compared
-   byte for byte. */
+   (NTFS folds case) and macOS (APFS and HFS+ do by default), false on other POSIX
+   hosts, whose realpath() names are compared byte for byte. */
 bool nk_platform_paths_fold_case(void);
 /* Orders two UTF-8 file names the way the host's file system matches them, so 0 means
    the host opens both as one file. Win32: the UTF-16 names compared ordinally with case
    ignored through the system's upper-case table (CompareStringOrdinal), so two names
    that differ only in case, or that are different UTF-8 for one UTF-16 text, order
-   equal; POSIX: the bytes (strcmp). Returns <0, 0 or >0, one consistent order fit for
+   equal; macOS: the Unicode names with case ignored (CFStringCompare); other POSIX:
+   the bytes (strcmp). Returns <0, 0 or >0, one consistent order fit for
    sorting. On Win32 a name that is not valid UTF-8 or has NK_PLATFORM_FILE_NAME_UNITS
    UTF-16 units or more is ordered by its bytes after every name that converts; a name
    shorter than NK_PLATFORM_FILE_NAME_UNITS UTF-8 bytes always converts when valid. */
@@ -89,7 +136,9 @@ bool nk_platform_dir_usable(const char *path);
 /* True only when the OS says the name does not exist: ENOENT or ENOTDIR on POSIX, and
  * ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND on Win32. Any other failure (access denied, an
  * unreadable parent) is not missing, so a caller about to delete a name must not take it for
- * gone. An entry of any kind, a directory included, is not missing. */
+ * gone. An entry of any kind, a directory included, is not missing. Win32 gives the same two
+ * errors for a path over MAX_PATH that is there, so such a path is asked for in the extended
+ * form (#6040). */
 bool nk_platform_path_missing(const char *path);
 /* Inspect the final component without following links or junctions. Callers
  * checking a relative path must inspect its parents first. MISSING is the
@@ -105,7 +154,8 @@ NkEntryKind nk_platform_inspect_target(const char *path, uint64_t *size);
 
 /* Call fn(name, ctx) for each regular file directly inside dir (names in UTF-8,
  * unsorted; subdirectories are skipped). Stops early when fn returns false.
- * Returns false when dir cannot be opened. */
+ * Returns false when dir cannot be opened, or when the listing stops on a read
+ * error part way: then fn has seen only some of the files. */
 typedef bool (*NkDirFileFn)(const char *name, void *ctx);
 bool nk_platform_list_files(const char *dir, NkDirFileFn fn, void *ctx);
 /* Call fn(name, is_dir, ctx) for each regular file and each directory directly
@@ -144,23 +194,33 @@ typedef struct {
     /* A file's number of names (hard links) on its volume: st_nlink on POSIX. 0 on
        Win32, whose listing does not carry it. */
     uint32_t links;
+    /* When a file was last written and last changed in any way, in the file system's own
+       units: only good for telling whether they differ from an earlier listing's. */
+    uint64_t written, changed;
 } NkDirSizedEntry;
 typedef bool (*NkDirSizedFn)(const NkDirSizedEntry *entry, void *ctx);
 /* nk_platform_list_dir_report_skipped for a walk that adds up sizes, with no call
    per file. A symlink or a junction is a NK_DIR_ENTRY_LINK, never followed; any
-   other reparse point, a cloud file not on this computer and any other kind of
-   entry go to skipped_name (required). */
+   other reparse point, a cloud file not on this computer, any other kind of
+   entry and, unlike that walk, a name with no UTF-8 form go to skipped_name
+   (required). */
 bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn skipped_name,
                                 void *ctx);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* Test builds only: from now on, listing any folder of this name stops with a read error after
+ * its first entry. NULL turns it off. */
+void nk_platform_test_break_listing(const char *folder_name);
+#endif
 /* Flush f's buffered bytes and have the operating system put them on the disk
- * (fflush, then FlushFileBuffers or fsync). False when either fails. */
+ * (fflush, then FlushFileBuffers or fsync). False when either fails, or when an earlier write
+ * or flush of f did. */
 bool nk_platform_sync_file(FILE *f);
 /* Fill out with n bytes from the operating system's random source (rand_s, which uses
  * RtlGenRandom, on Win32; /dev/urandom on POSIX). False when the source cannot be read. */
 bool nk_platform_random_bytes(void *out, size_t n);
 /* Put dir's own entries (names added, renamed or removed in it) on the disk:
  * fsync on the directory on POSIX, where a file system that cannot sync a
- * directory (EINVAL) counts as done. FlushFileBuffers on the directory's handle
+ * directory (EINVAL, ENOSYS, ENOTSUP) counts as done. FlushFileBuffers on the directory's handle
  * on Win32, where a file system that has no such flush counts as done too. */
 bool nk_platform_sync_dir(const char *dir);
 /* Call fn(root, ctx) for the root of each drive the computer has mounted that a user could
@@ -190,10 +250,18 @@ typedef enum {
  * another volume is mounted on), its kind comes from GetDriveTypeW, the same query the drive
  * scan makes, and an empty card reader raises no system dialog. POSIX: the kind is
  * NK_VOLUME_NOT_CHECKED, and a folder is a volume's top folder when it is "/" or a mount point
- * (its device differs from its parent's). False, with nothing set, when the path does not
- * exist or cannot be resolved. */
+ * (its device differs from its parent's and, on Linux, the mount table names it, so a btrfs
+ * subvolume inside a drive is an ordinary folder). False, with nothing set, when the path does
+ * not exist or cannot be resolved. */
 bool nk_platform_volume_info(const char *path, NkVolumeKind *kind, bool *is_volume_root,
                              char *resolved, size_t resolved_size);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* Test seam, Win32 only: the listing levels that give file IDs fail, as on a drive without them. */
+void nk_platform_test_set_no_file_ids(bool refuse);
+/* Test seam, POSIX only: `path` counts as on another device than its parent, and the mount table
+ * is read from `mount_table` (NULL: the system's). NULL for both turns it off. */
+void nk_platform_test_set_other_device(const char *path, const char *mount_table);
+#endif
 /* The space the regular files under path take (path itself when it is a file):
  * each file once, however many names (hard links) it has there (#4557). Built on
  * nk_platform_list_dir_sized, so the sizes come from the listing. A symlink,
@@ -218,13 +286,21 @@ typedef struct {
        file it cannot open keeps 0 (not known) and still counts, instead of failing
        the walk. */
     bool want_links;
+    /* Set before the first walk to be able to end one: asked at each file, and true
+       fails the walk (#5531). */
+    bool (*stop)(void *ctx);
+    void *stop_ctx;
     /* Every name met: what a copy of the trees writes, links not kept. */
+    /* Every name met: what a copy of the trees writes, links not kept. A walk that would
+       take it past 64 bits fails. */
     uint64_t name_bytes;
+    /* Entries the listings could not size (skipped_name of nk_platform_list_dir_sized). */
+    size_t unsized;
     NkTreeName *names;
     size_t count, capacity;
 } NkTreeTally;
 /* Adds the regular files under path (path itself when it is a file, which then
- * has no identity), as nk_platform_tree_size walks them, tagged walk (below 32).
+ * has an identity and a number of names only with want_links), as nk_platform_tree_size walks them, tagged walk (below 32).
  * A missing path adds nothing and is true. False when a part could not be read;
  * nothing of this walk is kept then. */
 bool nk_platform_tree_tally(NkTreeTally *tally, const char *path, const char *skip_child,
@@ -241,6 +317,13 @@ void nk_platform_tree_tally_free(NkTreeTally *tally);
  * top-level child named skip_child (NULL for none) is kept, and then so is
  * path. A missing path is already gone: true. */
 bool nk_platform_remove_tree(const char *path, const char *skip_child);
+/* Asked after each file, link or folder nk_platform_remove_tree_steps deleted;
+ * false stops the removal there. */
+typedef bool (*NkRemoveStepFn)(void *ctx);
+/* nk_platform_remove_tree with a step (NULL for none). False too when a step
+ * stopped it: what is left can be removed by another call (#5531). */
+bool nk_platform_remove_tree_steps(const char *path, const char *skip_child,
+                                   NkRemoveStepFn step, void *ctx);
 /* Remove the directory at path only when it is empty: one call the host refuses
  * for a directory that holds anything, so an entry another program adds at the
  * same moment is never removed (Win32 RemoveDirectoryW, POSIX rmdir). False when
@@ -250,6 +333,29 @@ int64_t nk_platform_get_file_size(const char *path);
 /* Bytes this user can still write on the volume holding `path`, an existing file or
  * directory. False, leaving *available alone, when the volume cannot be asked. */
 bool nk_platform_available_disk_bytes(const char *path, uint64_t *available);
+/* Where a request to stay awake stands: there is none, or nothing took it; nobody answered yet; or
+ * it holds. */
+typedef enum { NK_AWAKE_NO = 0, NK_AWAKE_ASKING, NK_AWAKE_YES } NkAwake;
+/* Ask the system not to sleep by itself (on), or take that back (off). The display may still go
+ * dark. Never waits for an answer. While it says NK_AWAKE_ASKING, ask again now and then: the
+ * request is the same one. Once NK_AWAKE_NO was the answer, the next "on" is a new request. An "off"
+ * may come at any time, also before the answer, and says NK_AWAKE_YES only when the system refused
+ * to take the request back.
+ * Win32 ties the request to the calling thread, so one thread that outlives the request makes all
+ * calls. Linux asks the desktop (GNOME's session manager, or the request Plasma and Xfce share),
+ * else logind, on a thread of its own, and no answer in ten seconds is a no. macOS takes a power
+ * assertion. The request ends with this process on every host. Android always says yes: the app's
+ * build service already holds the processor awake. */
+NkAwake nk_platform_keep_awake(bool on);
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+/* Test seams, which nk_platform_posix.c alone has: the function `name` of a system library, in
+ * place of the real one, either host's request on any POSIX host, how long an answer may take, and
+ * whether Linux's thread still has something to do or to hold. */
+extern void *(*g_nk_platform_test_awake_symbol)(const char *library, const char *name);
+extern int g_nk_platform_test_awake_answer_ms;
+NkAwake nk_platform_test_keep_awake(bool mac, bool on);
+bool nk_platform_test_awake_busy(void);
+#endif
 /* Create a directory and its missing parents. False when it is not there afterwards; the OS
  * error (nk_platform_last_os_error) is then the one that stopped it. */
 bool nk_platform_mkdir_p(const char *dir_path);
@@ -617,6 +723,50 @@ void nk_platform_file_lock_release(NkFileLock *lock);
    descriptor (nk_platform_spawn_locked_process) keeps the lock until it exits. Win32 has no
    inherited reference, so this is nk_platform_file_lock_release there. */
 void nk_platform_file_lock_drop(NkFileLock *lock);
+/* A worker's pause between two tries, under a second. Never on the thread that draws. */
+void nk_platform_sleep_ms(unsigned ms);
+
+#ifdef NK_PLATFORM_MOVE_WAIT
+/* The waiting moves' one loop, for the hosts' own files alone: each defines what is below it. */
+static uint64_t move_clock_ms(void);
+static bool move_waits_ended(void);
+/* One try. *held: a program has one of the two open, so a later try may do. */
+static int move_try(const char *from, const char *to, int (*move)(const char *, const char *), bool *held);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* The error of a move that a test's file refuses. */
+static void move_refused_as_held(void);
+#endif
+
+static int move_wait(const char *from, const char *to, int (*move)(const char *, const char *),
+                     NkMoveWait *wait) {
+    uint64_t before = 0u;
+    for (bool first = true;; first = false) {
+        bool held;
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+        const bool on_test_clock = g_nk_platform_test_move_held != NULL;
+        if (on_test_clock && g_nk_platform_test_move_held(from, to, g_nk_platform_test_move_clock_ms)) {
+            held = true;
+            move_refused_as_held();
+        } else
+#endif
+        {
+            const int moved = move_try(from, to, move, &held);
+            if (!held) return moved;
+        }
+        /* The system's error is the last try's, for a caller that names it. */
+        if (wait->left_ms == 0u || (!wait->also_when_closing && move_waits_ended())) return -1;
+        if (first) before = move_clock_ms();
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+        if (on_test_clock) g_nk_platform_test_move_clock_ms += 50u;
+        else
+#endif
+        nk_platform_sleep_ms(50u);
+        const uint64_t now = move_clock_ms();
+        wait->left_ms = now - before < wait->left_ms ? wait->left_ms - (uint32_t)(now - before) : 0u;
+        before = now;
+    }
+}
+#endif
 
 /* Structured path routing */
 bool nk_platform_get_path(NkPathType type, char *out_path, size_t max_len);
@@ -637,10 +787,16 @@ bool nk_platform_local_time_zone(int *standard_minutes, bool *daylight_now);
  * without a restart. On Windows, reduced motion is "Animation effects" turned off
  * (SPI_GETCLIENTAREAANIMATION) and high contrast is a contrast theme in use (SPI_GETHIGHCONTRAST).
  * On Android, reduced motion is "Remove animations" turned on (ValueAnimator.areAnimatorsEnabled
- * false, read through JNI on the calling thread) and high contrast is false. Elsewhere the player
+ * false, read through JNI on the calling thread) and high contrast is false. Only the launcher
+ * asks there: a game may run on a guest's stack, where no Java call is allowed (sr_coro.h), so it
+ * gets the launcher's answer in SR_REDUCE_MOTION (#5951). Elsewhere the player
  * reads no such setting and both are false. */
 bool nk_platform_prefers_reduced_motion(void);
 bool nk_platform_high_contrast(void);
+/* Whether the connection in use may charge for data (#5103). Android answers from its own
+ * metered flag (AppUpdate.connectionMayCharge, through JNI), and true when it can't say, so the
+ * player asks. Elsewhere false: the desktops ask nothing before a download. */
+bool nk_platform_connection_may_charge(void);
 /* Resolve the canonical per-user data directory without creating it. */
 bool nk_platform_resolve_app_data_dir(char *out_path, size_t max_len);
 /* nk_platform_get_path's folder for `type`, without creating it. */
@@ -650,6 +806,10 @@ bool nk_platform_resolve_path(NkPathType type, char *out_path, size_t max_len);
 bool nk_platform_get_executable_path(char *out_path, size_t max_len);
 /* Get/create the canonical per-user data directory. */
 bool nk_platform_get_app_data_dir(char *out_path, size_t max_len);
+/* What a refusal says when a path under that folder does not fit (#4886). */
+#define NK_DATA_FOLDER_PATH_LONG_TEXT \
+    "The path to Nakagawa's data folder is too long. Use a shorter data folder location, "  \
+    "then try again."
 /* Resolve the pre-canonical Windows profile location used by older builds.
  * Returns false on non-Windows hosts or when USERPROFILE is unavailable. */
 bool nk_platform_get_legacy_app_data_dir(char *out_path, size_t max_len);
@@ -684,6 +844,9 @@ typedef enum {
  * folder. */
 bool nk_platform_get_personal_dir(NkPersonalDir which, char *out_path, size_t max_len);
 #if defined(_WIN32) || defined(_WIN64)
+/* nk_platform_sync_dir with flush in place of FlushFileBuffers (its signature, without
+ * windows.h), so a test can give it an error that no local drive returns. */
+bool nk_platform_win32_sync_dir_with(const char *dir, int (__stdcall *flush)(void *handle));
 /* The NkVolumeKind of a GetDriveTypeW result (DRIVE_FIXED and so on), as
  * nk_platform_volume_info reports it. Unit-testable without the drive itself. */
 NkVolumeKind nk_platform_volume_kind_from_drive_type(unsigned int drive_type);
@@ -697,6 +860,11 @@ bool nk_platform_resolve_windows_data_base(
     size_t max_len
 );
 #endif
+
+/* Convert a validated Shift-JIS (CP932) archive member path to the host path encoding.
+ * Windows and macOS (APFS/HFS+ requires valid UTF-8 filenames) transcode CP932 to UTF-8;
+ * other POSIX hosts copy the format-native bytes unchanged. */
+bool nk_platform_sjis_to_host_path(const char *member, char *out_path, size_t out_size);
 
 /* Resolve `path` to an absolute path in `out_path`.
  *
@@ -722,6 +890,10 @@ bool nk_platform_real_path(const char *path, char *out_path, size_t max_len);
  * the open handle, so the file cannot be swapped for a link between a check and the
  * open. NULL on refusal or failure. */
 FILE *nk_platform_open_regular_file(const char *path);
+/* The same open for a file another program may be writing to. On Windows
+ * nk_platform_open_regular_file refuses such a file, and keeps others from writing while it is
+ * open; this one does neither (#5900). The caller checks that the bytes stayed as they were. */
+FILE *nk_platform_open_regular_file_shared(const char *path);
 
 typedef struct {
     int64_t seconds;
@@ -730,6 +902,10 @@ typedef struct {
 
 /* Last-write time of an open regular file, in Unix seconds and nanoseconds. */
 bool nk_platform_file_write_time(FILE *file, NkFileWriteTime *out);
+/* Gives an open file that last-write time. Call it after the last write to `file`, which would
+ * move the time again. False when the host or the file system does not take it. It flushes the
+ * file first; nk_platform_sync_file afterwards still reports a flush that failed here. */
+bool nk_platform_set_file_write_time(FILE *file, NkFileWriteTime when);
 
 /* Open the file at `path` for reading in binary mode and, while the stream stays
  * open, keep other programs from changing it where the platform can. Windows:
@@ -771,13 +947,32 @@ FILE *nk_platform_open_read_deny_writes(const char *path, bool *opened_shared);
 void nk_platform_file_change_identity(const char *path, uint64_t *changed, uint64_t *volume,
                                       uint64_t *file_id);
 
+/* Change times move only with the system's clock tick (a few milliseconds, up
+ * to 16 on Windows), so a second change in the tick of the first leaves the
+ * same time. Returns once that clock is past `changed` (a change time from
+ * nk_platform_file_change_identity): any later change then gets a new time, on
+ * a local volume that keeps times as fine as that clock. One with coarser times
+ * (FAT two seconds, HFS+ one) can still give a change and its undoing the same
+ * time. At once for 0 and for a file not changed just now; otherwise it waits
+ * for the rest of that tick. False, without waiting, for a time more
+ * than a tenth of a second ahead (another computer's clock, or this one was set
+ * back), and after 100 pauses of about a millisecond. */
+bool nk_platform_file_clock_past(uint64_t changed);
+
 /* Whether `path` is longer than the file APIs this process uses accept, so a
- * create or open of it fails for its length alone. On Win32 that is MAX_PATH
- * (260 with the terminator; 248 for a new directory) unless the process has
- * long paths enabled; on POSIX, PATH_MAX. A caller may ask after a create or
+ * create or open of it fails for its length alone. Windows uses extended
+ * names even with long paths off. A caller may ask after a create or
  * open failed, to tell a too-long path apart from a damaged input, or before it
  * creates anything, as Bring In does for every path it would write (#3854). */
 bool nk_platform_path_exceeds_limit(const char *path, bool is_directory);
+
+/* External tools lack our path conversion. Make creates folders and the game
+ * loads libraries under its own manifest. */
+bool nk_platform_external_path_too_long(const char *path, bool build);
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+void nk_platform_test_classic_limits(bool on);
+#endif
 
 /* Process handle abstraction */
 typedef struct {
@@ -792,6 +987,9 @@ typedef struct {
        code on demand, so it never sets these. */
     bool has_cached_exit;
     int cached_exit_code;
+    /* Android: the word the title's process recorded with exit status 127 (TitleLibrary.StartFailure),
+       or "". */
+    char android_start_failure[16];
     /* Why the last nk_platform_spawn_process into this handle failed, as the
        OS said it: GetLastError() after CreateProcessW on Win32, errno on POSIX,
        where a failed exec (EACCES, ENOENT, ENOEXEC) or child set-up fails the
@@ -802,6 +1000,13 @@ typedef struct {
        child and a title is another app process: the process calls below take this handle
        down the fork/exec route instead of the title route. False everywhere else. */
     bool tool_child;
+    /* Set by nk_platform_terminate_process: the process was asked to end. While it is still
+       seen running, a look (nk_platform_is_process_running) forces its end again without a
+       wait: about once a second (NK_PLATFORM_FORCE_AGAIN_MS since stop_forced_ms, a time on the
+       backend's own clock), and for an Android title, whose process may not exist yet, at every
+       look, which ends it or keeps it from starting. */
+    bool stop_requested;
+    uint64_t stop_forced_ms;
 } NkProcessHandle;
 
 /* What the OS error a refused process start carries says about the refusal.
@@ -843,22 +1048,27 @@ bool nk_platform_spawn_process(
 
 /* Start a game while its launcher holds the shared Memory Stick's lock (#2744). POSIX desktop
  * gives the child a duplicate of the locked descriptor across exec, so the stick stays held
- * while the runtime lives even if the launcher ends first. Win32 and Android start the child
- * as nk_platform_spawn_process does: the launcher's handle holds the lock, and on Win32 the
- * child runs in the launcher's kill-on-close job. The caller keeps its own reference until it
- * sees the child exit. False, starting nothing, when the lock is not held. */
+ * while the runtime lives even if the launcher ends first. On Android the title asks the launcher
+ * for one before it loads any game code, and ends itself (127, STICK_HANDOFF_FAILED in its log)
+ * without it. On Win32 the launcher's handle holds the lock, and the child runs in the
+ * launcher's kill-on-close job. The caller keeps its own reference until it
+ * sees the child exit. False, starting nothing, when the lock is not held.
+ *
+ * A game started by this call or by nk_platform_spawn_process ends with its launcher, however
+ * the launcher goes (closed, crashed or killed), so it never plays on unseen: on Win32 by the
+ * job, on Linux by the parent-death signal ("A game ends with its launcher" in
+ * nk_platform_posix.c), where it holds the stick until it has ended. macOS has neither and is
+ * as it was; an Android title is another app process and lives by Android's rules. */
 bool nk_platform_spawn_locked_process(const char *executable_path,
                                       const char *const *argv, const char *const *envp,
                                       const char *working_directory, const char *output_log_path,
                                       const NkFileLock *lock, NkProcessHandle *out_process);
 
 /* Whether a game started by nk_platform_spawn_locked_process keeps the shared Memory Stick
- * held for as long as it runs, even when its launcher ends first (#2744): true on POSIX
- * desktop (the child inherits the locked descriptor) and Win32 (the child dies with the
- * launcher's job). False on Android, where the game is an app process of its own and the lock
- * stays in the launcher's, which Android may end while the game plays: there a package launch
- * keeps the game's own save folder (SHARED_STICK_DEFERRED). The player's Saves page does not
- * ask: with no first move there is no layout record, so it shows the per-game folders too. */
+ * held for as long as it runs, even when its launcher ends first (#2744): true on POSIX desktop
+ * (the child inherits the locked descriptor), Android (the title takes a duplicate of it, #3919)
+ * and Win32 (the child dies with the launcher's job). Where it is false, a package launch keeps
+ * the game's own save folder (SHARED_STICK_DEFERRED). */
 bool nk_platform_title_holds_launch_lock(void);
 
 /* The scheduling priority a spawned process starts at. Its children inherit it, so a
@@ -942,6 +1152,56 @@ bool nk_platform_get_bundled_files_dir(char *out_path, size_t max_len);
  * The launcher activity sets this environment value before starting the player. */
 const char *nk_platform_android_package_inbox(void);
 
+/* Android only: the backend that defines these is nk_platform_posix.c's Android build, and only
+ * Android code calls them; other hosts declare them and never link them.
+ *
+ * One HTTPS GET through the system's own client (HttpsGet.java), for the opt-in features that
+ * connect (#5102): it follows no redirect, and sends the request line, user_agent and the
+ * client's own headers. True when an answer arrived: head, and answer, which reads the body and
+ * is closed once, on the same thread. False when no answer arrived (no connection, a TLS
+ * failure, a timeout), when go_on ended it, or when the app's HttpsGet was not found.
+ *
+ * go_on is asked on the calling thread about every NK_ANDROID_HTTPS_WAIT_MS while the call, or a
+ * read of the answer, waits for the network. False gives the request up at once, whatever the
+ * network does (#5211). It and its context are used until the answer is closed; NULL never
+ * gives up. */
+#define NK_ANDROID_HTTPS_WAIT_MS 100
+typedef struct NkAndroidHttps NkAndroidHttps;
+typedef bool (*NkAndroidHttpsGoOn)(void *context);
+typedef struct {
+    int status;
+    char location[2048];   /* Location; empty when absent or too long to keep */
+    char media_type[96];   /* Content-Type; empty when absent, "?" when too long to keep */
+    bool has_length;       /* whether the answer has a Content-Length */
+    uint64_t length;
+} NkAndroidHttpsHead;
+bool nk_platform_android_https_get(const char *url, const char *user_agent,
+                                   NkAndroidHttpsGoOn go_on, void *go_on_context,
+                                   NkAndroidHttpsHead *head, NkAndroidHttps **answer);
+/* Up to capacity bytes of the body; 0 bytes read with true at its end. False when the read
+ * failed or go_on ended it, and then no later read is made. */
+bool nk_platform_android_https_read(NkAndroidHttps *answer, unsigned char *buffer,
+                                    size_t capacity, size_t *bytes_read);
+void nk_platform_android_https_close(NkAndroidHttps *answer);
+
+/* What AppUpdate.install answered (AppUpdate.java): the system installed the update, the player
+ * was sent to the "install unknown apps" setting, the file is not this app or another certificate
+ * signed it, the player declined Android's prompt, Android refused it, or there was no launcher
+ * window to ask from, or the download changed or disappeared. The values are AppUpdate's constants. */
+enum {
+    NK_ANDROID_UPDATE_INSTALLED = 0,
+    NK_ANDROID_UPDATE_NEEDS_PERMISSION = 1,
+    NK_ANDROID_UPDATE_NOT_THIS_APP = 2,
+    NK_ANDROID_UPDATE_CANCELLED = 3,
+    NK_ANDROID_UPDATE_FAILED = 4,
+    NK_ANDROID_UPDATE_NO_WINDOW = 5,
+    NK_ANDROID_UPDATE_CHANGED = 6,
+    NK_ANDROID_UPDATE_MISSING = 7
+};
+/* Android only, as above: hands the APK at apk_path to the system installer and waits for its
+ * answer, one of the values above. On the update's own thread, never the UI's. */
+int nk_platform_android_install_update(const char *apk_path, const char *expected_sha256);
+
 /* True when path resolves, symbolic links followed, to a regular file directly inside dir (not
  * in a folder below it): the rule nk_platform_spawn_tool applies on Android. Windows has no
  * bundled tool folder, and its backend answers false. */
@@ -954,19 +1214,143 @@ int nk_platform_wait_process(NkProcessHandle *process, int timeout_ms);
    False when the child has no such window yet, or where there is no window
    system to ask (the POSIX build). */
 bool nk_platform_bring_process_window_to_front(const NkProcessHandle *process);
-/* Ends the process and its children, then waits a bounded time for it to go, so a stopped
-   process is not still writing once the caller goes on. POSIX sends SIGTERM, then SIGKILL,
-   and reaps the child (up to about 3 s). Win32 terminates its job and the process and waits
-   up to NK_PLATFORM_TERMINATE_WAIT_MS. On both, is_active stays true when it had not ended
-   by then, and the handle stays valid for a later nk_platform_is_process_running. The
-   caller's thread blocks for that wait. */
+/* Ends the process and what it started, then waits a bounded time for it to go, so a stopped
+   process is not still writing once the caller goes on. POSIX asks first (SIGTERM, and SIGCONT
+   for a stopped program), forces two seconds later (SIGKILL) and reaps the child (up to about
+   3 s): both go to the child's process group, to the child itself when it has left the group,
+   and on Linux and Android to the processes it started outside the group. Win32 has no request
+   that a program must honour, so it forces at once: the job, the process (opened again by its
+   number when the handle may not end it and the creation times match) and the processes it
+   started outside the job; then it waits up to NK_PLATFORM_TERMINATE_WAIT_MS. On both,
+   is_active stays true when it had not ended by then, and the handle stays valid for a later
+   nk_platform_is_process_running. The caller's thread blocks for that wait. An Android title
+   gets SIGKILL and up to 1 s, after a ".stop" file that keeps a process Android starts again
+   for the same launch from playing; one whose process does not exist yet is told not to start
+   that way, and counts as ended only once it is. No signal and no terminate goes to a process
+   by a number alone: see "Whose number it is" (POSIX), "What a stop reaches" (Win32) and the
+   title's launch lock (Android) in the backends.
+   A process that has not ended by then is not left at that: every NK_PLATFORM_FORCE_AGAIN_MS
+   the next nk_platform_is_process_running that still sees it forces its end again (POSIX:
+   SIGKILL; Win32: the job and the process are terminated), after the look, so only the
+   process the handle follows is hit, and without a wait, so a look takes no longer for it.
+
+   What is left after all that is what the system itself cannot end, and only that. A forced
+   close asks nothing of the program, but the system carries it out when the program's threads
+   leave the kernel. Windows: TerminateProcess "stops execution of all threads within the
+   process and requests cancellation of all pending I/O. The terminated process cannot exit
+   until all pending I/O has been completed or canceled" (Microsoft Learn, TerminateProcess
+   function, Remarks). Linux: SIGKILL "cannot be caught, blocked, or ignored" (signal(7)), but
+   a thread in an uninterruptible sleep, state D in ps(1) and proc_pid_stat(5), takes no signal
+   before the call it sleeps in returns. So a thread stuck inside a driver keeps its process,
+   on either system, until the driver lets go; the forced close goes on being repeated, and
+   takes effect when it does. The player is told that the game could not be stopped and may
+   still be running (GAME_STOP_FAILED), and no more than that: no text the player reads
+   promises that a forced close always ends a game. A host policy that refuses every signal
+   (EPERM, reported as PROCESS_STOP_REFUSED) is the system's own refusal in the same way. */
 #define NK_PLATFORM_TERMINATE_WAIT_MS 2000
+#define NK_PLATFORM_FORCE_AGAIN_MS 1000u
 void nk_platform_terminate_process(NkProcessHandle *process);
 void nk_platform_close_process(NkProcessHandle *process);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_PLATFORM_STOP_TEST_SEAM)
+/* Test seam: a child the host does not end. While `process_id` is named here, the backend
+   leaves out every end it would ask of or force on that process, its group or job and the
+   processes it started; its waits and looks run as always. A test then has a child that
+   outlives a stop without a gap in the stop to stage one with. 0 names none; one at a time.
+   Win32 and the POSIX fork/exec children have it; an Android title does not. */
+#define NK_PLATFORM_HAS_STOP_TEST_SEAM 1
+void nk_platform_test_set_unstoppable(int process_id);
+/* Test seam, POSIX: the system has no pidfds, as before Linux 5.3 or in a sandbox that refuses
+   them, so every process is taken by its number and start time. */
+void nk_platform_test_set_no_pidfd(bool none);
+#endif
 /* Whether nk_platform_bring_process_window_to_front can work on this host at all. Win32 can;
    no POSIX backend raises another process's window (X11 and Wayland leave focus to the
    window manager), so a false from the raise there is expected rather than a failure. */
 bool nk_platform_can_front_process_windows(void);
+
+/* ---- A game's output through its launcher (#3750) --------------------------------------
+ *
+ * A game's stdout and stderr go to a pipe that the launcher reads, instead of straight into a
+ * file, so the launcher sees every line and can keep the file it writes within a fixed size
+ * (nk_launch.h, NK_LAUNCH_RUN_LOG_MAX_BYTES). */
+
+/* Whether this host starts a game as a child whose output a pipe can carry: true on the
+   desktop. False on Android, where a title is an app process of its own that writes its run
+   log itself (NK_ANDROID_LOG_FILE), and on hosts that start no games. */
+bool nk_platform_can_relay_game_output(void);
+
+/* The read end of a relayed child's output pipe; opaque. */
+typedef struct NkOutputPipe NkOutputPipe;
+
+/* nk_platform_spawn_process (lock NULL) or nk_platform_spawn_locked_process (lock held), with
+   the child's stdout and stderr both sent to a new pipe whose read end is returned in
+   *out_pipe. Nothing else inherits the write end, so the read sees end of file once the child
+   and the processes it started have closed it. False, starting nothing and with *out_pipe
+   NULL, when the pipe or the process cannot be made (spawn_error says why, as for the
+   other spawns), or where nk_platform_can_relay_game_output() is false (ENOTSUP). */
+bool nk_platform_spawn_relayed_process(const char *executable_path,
+                                       const char *const *argv, const char *const *envp,
+                                       const char *working_directory, const NkFileLock *lock,
+                                       NkOutputPipe **out_pipe, NkProcessHandle *out_process);
+
+/* Read what the pipe holds, waiting up to timeout_ms for something to arrive. Returns the
+   number of bytes read (at most capacity), 0 at end of file (every writer has closed it),
+   NK_OUTPUT_PIPE_TIMEOUT when nothing came in time, or NK_OUTPUT_PIPE_ERROR with the OS
+   error in *os_error (when given). One thread reads a pipe at a time. */
+#define NK_OUTPUT_PIPE_TIMEOUT (-2L)
+#define NK_OUTPUT_PIPE_ERROR (-1L)
+long nk_platform_output_pipe_read(NkOutputPipe *pipe, void *buffer, size_t capacity,
+                                  unsigned timeout_ms, int *os_error);
+/* Close the read end and free the pipe; NULL is allowed. A writer still running then gets
+   EPIPE or ERROR_NO_DATA on its next write. A POSIX writer that has not ignored SIGPIPE is
+   ended by it instead; the runtime ignores it when relayed (nk_shared_output_relay_prepare),
+   so on POSIX a game whose launcher ends or stops reading goes on running (#2744). */
+void nk_platform_output_pipe_close(NkOutputPipe *pipe);
+
+/* A thread of this process, for the launcher's output relay; opaque. */
+typedef struct NkThread NkThread;
+/* Start fn(argument) on a new thread. False, starting nothing, when the OS refuses. */
+bool nk_platform_thread_start(NkThread **out_thread, void (*fn)(void *argument), void *argument);
+/* Wait for the thread to end and free it; NULL is allowed. */
+void nk_platform_thread_join(NkThread *thread);
+
+/* A mutex that is not recursive; opaque. */
+typedef struct NkMutex NkMutex;
+/* NULL when there is no memory for one. */
+NkMutex *nk_platform_mutex_create(void);
+void nk_platform_mutex_lock(NkMutex *mutex);
+void nk_platform_mutex_unlock(NkMutex *mutex);
+/* NULL is allowed. */
+void nk_platform_mutex_destroy(NkMutex *mutex);
+
+/* Open the launcher's run file for reading and writing, creating it (owner-only on POSIX) when
+   it does not exist and keeping what it holds when it does, positioned at its start. While it
+   is open, nk_platform_remove_left_behind_file refuses it: on Win32 the handle does not share
+   delete access, and on POSIX it holds an exclusive flock. A path that is a symbolic link is
+   refused (POSIX O_NOFOLLOW; on Win32 a reparse point is refused after the open). NULL on
+   failure, with the OS error in nk_platform_last_os_error(). */
+FILE *nk_platform_run_file_open(const char *path);
+/* Cut an open file to `size` bytes, after flushing what the stream holds. */
+bool nk_platform_file_truncate(FILE *file, uint64_t size);
+
+/* Whether a process with this ID exists now. A process ID can be reused, so a true answer may
+   name another program; a caller that removes something on a false answer is then only too
+   careful. False for 0 and negative IDs. */
+bool nk_platform_process_id_running(int process_id);
+
+/* Remove a file that a launcher which ended left behind, and only such a file. */
+typedef enum {
+    NK_LEFT_BEHIND_REMOVED = 0,
+    NK_LEFT_BEHIND_HELD,       /* a live launcher still has it open (nk_platform_run_file_open) */
+    NK_LEFT_BEHIND_NOT_PLAIN,  /* a link, a folder or another kind of file: left alone */
+    NK_LEFT_BEHIND_GONE,       /* nothing there any more */
+    NK_LEFT_BEHIND_FAILED      /* the OS refused the removal; nk_platform_last_os_error() says why */
+} NkLeftBehindResult;
+/* Removes path when it is a plain file that no live launcher holds. A symbolic link or other
+   reparse point is never followed and never removed, and the file removed is the one checked:
+   Win32 deletes through the handle it checked, POSIX unlinks only when the name still names
+   the checked file. */
+NkLeftBehindResult nk_platform_remove_left_behind_file(const char *path);
 
 /* ---- Host seam ------------------------------------------------------------------------
  *
@@ -986,6 +1370,17 @@ typedef enum {
 } NkHostKind;
 
 NkHostKind nk_platform_host_kind(void);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
+/* Test builds only: nk_platform_host_kind answers `host` from now on, so that a test on a PC
+   runs the player's own callers as on an Android device (#4922). Nothing else changes host. */
+void nk_platform_test_set_host_kind(NkHostKind host);
+#endif
+
+/* Whether nobody can write to this folder because its file system is read-only, rather than
+   for want of permission: true for /usr on a Linux system that is updated as one image, where
+   the usual package install does not work. False when the folder is missing or the host
+   does not say (Windows). */
+bool nk_platform_folder_is_read_only(const char *path);
 
 /* What kind of device this is, beside which system it runs (#5109): a Steam Deck is a Linux PC
    and a TV box runs Android, but neither is used like a desk computer. Decided once, from what
@@ -1007,7 +1402,7 @@ typedef struct {
     const char *board_vendor;  /* Linux: /sys/devices/virtual/dmi/id/board_vendor */
     const char *product_name;  /* Linux: /sys/devices/virtual/dmi/id/product_name */
     const char *steam_deck;    /* SteamDeck, which Steam sets to 1 on a Steam Deck */
-    const char *android_form;  /* NK_ANDROID_DEVICE_FORM from the launcher: "tv" or "touch" */
+    const char *android_form;  /* NK_ANDROID_DEVICE_FORM from the launcher: "tv", "handheld" or "touch" */
 } NkDeviceFacts;
 
 /* True when fact, its trailing whitespace ignored, is exactly word. */
@@ -1023,7 +1418,7 @@ static inline bool nk_device_fact_is(const char *fact, const char *word) {
 
 /* The device form (an NkDeviceForm) for facts: a Steam Deck (Valve's board, product Jupiter or
    Galileo, or SteamDeck=1) is a handheld; another Windows, Linux or macOS machine a desktop; an
-   Android device a TV when the launcher says so, else a phone or tablet; anything else unknown.
+   Android device a TV or handheld when the launcher says so, else a phone or tablet; anything else unknown.
    Trailing whitespace in a fact is ignored, as /sys files end with a newline. Inline, so a
    harness that builds one platform file alone links nothing more. */
 static inline int nk_device_form_from(const NkDeviceFacts *facts) {
@@ -1040,7 +1435,9 @@ static inline int nk_device_form_from(const NkDeviceFacts *facts) {
             }
             return NK_DEVICE_DESKTOP;
         case NK_HOST_ANDROID:
-            return nk_device_fact_is(facts->android_form, "tv") ? NK_DEVICE_TV : NK_DEVICE_PHONE_OR_TABLET;
+            if (nk_device_fact_is(facts->android_form, "tv")) return NK_DEVICE_TV;
+            if (nk_device_fact_is(facts->android_form, "handheld")) return NK_DEVICE_HANDHELD;
+            return NK_DEVICE_PHONE_OR_TABLET;
         default:
             return NK_DEVICE_UNKNOWN;
     }
@@ -1058,6 +1455,10 @@ static inline const char *nk_device_form_name(int form) {
 }
 
 NkDeviceForm nk_platform_device_form(void);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
+/* Test builds only: nk_platform_device_form answers this NkDeviceForm; -1 ends it. */
+void nk_platform_test_set_device_form(int form);
+#endif
 
 /* Linux Steam integration: discover the common per-user Steam root and conservatively check
    `$HOME/.steam/steam.pid`. The supplied account check distinguishes usable roots from ones
@@ -1137,17 +1538,46 @@ long nk_platform_local_pipe_read(NkLocalPipe *pipe, void *buf, size_t cap);
 /* Close it; safe on a zeroed or closed pipe. */
 void nk_platform_local_pipe_close(NkLocalPipe *pipe);
 
+/* Opening many files side by side. Microsoft Defender scans a file it holds no current verdict for
+   when the file is opened, about 10 ms each on an NVMe SSD, and scans of different files run at the
+   same time (#4813, #4820).
+   nk_platform_file_open_threads: how many threads, at most `most`, to open `count` files on; 1 where
+   more threads save nothing (few files, one processor, or not Win32).
+   nk_platform_run_slots: calls run(ctx, slot) once for each slot below count and returns when every
+   call has ended. With threads above 1 on Win32 the calls overlap, on that many threads, this one
+   included; fewer when a thread cannot start. Elsewhere they run in turn on this thread. Returns the
+   threads it started. */
+size_t nk_platform_file_open_threads(size_t count, size_t most);
+size_t nk_platform_run_slots(size_t count, size_t threads, void (*run)(void *ctx, size_t slot),
+                             void *ctx);
+
 /* The OS error code of the last failed nk_platform or nk_*_utf8 file call on this thread:
    GetLastError() on Win32, errno on POSIX. Read it straight after the failing call. */
 int nk_platform_last_os_error(void);
+/* Makes `os_error` the last one again, for a caller that reads it after a clean-up of its own. */
+void nk_platform_set_last_os_error(int os_error);
 /* The same for a C stream call (fopen, fwrite, fflush, fclose), which Win32 reports apart from
    GetLastError(); 0 when the call named none. Clear it just before the call: a call that works
    leaves an older error in place. */
 void nk_platform_clear_stream_error(void);
 int nk_platform_last_stream_error(void);
-/* Whether an OS error code says that the disk is full, or that a path is too long. */
+/* Whether an OS error code says that the disk, or the user's share of it, is full, or that a
+   path is too long. */
 bool nk_platform_os_error_is_disk_full(int os_error);
 bool nk_platform_os_error_is_path_too_long(int os_error);
+/* Whether the OS error code of a move or a delete that failed can mean that a program has the file, or
+   a file in the folder, open. Win32: a sharing or lock violation, and access denied, which a folder's
+   rename reports for an open file in it, but which can also be a missing permission. POSIX: never,
+   since an open file stops neither there. */
+bool nk_platform_os_error_is_held(int os_error);
+/* The same for a file that could not be opened or read. Win32: a sharing or lock violation only, since
+   access denied is then a missing permission. POSIX: never. */
+bool nk_platform_os_error_is_open_elsewhere(int os_error);
+/* Stops the calling thread for about this long: for a wait between tries, never on the UI thread. */
+void nk_platform_pause(unsigned int milliseconds);
+/* Whether it says that this account may not use the file or folder, or that it is on something
+   that cannot be written. On Windows a folder opened as a file gives the same code. */
+bool nk_platform_os_error_is_denied(int os_error);
 
 /* The first system UI font file found (Win32: the open-source fonts in the per-user fonts
    folder, then %WINDIR%\Fonts; macOS and Linux: a short table of system font paths).
@@ -1173,9 +1603,10 @@ bool nk_platform_harden_library_search(void);
 /* Give a GUI program usable stdout and stderr. Win32 (a -mwindows program has no console):
    standard handles it was started with are kept; otherwise the streams go to the parent
    terminal's console when there is one, else to `fallback_log_name` in the NK_PATH_LOGS
-   folder, rewritten each run. Both streams are then unbuffered, since the Windows CRT has no
-   line buffering (#1303). POSIX streams already reach the terminal or the launcher's log:
-   nothing changes, except on Android, where they reach only the system log
+   folder, rewritten each run, or added to while another process still writes to it (#5590).
+   Both streams are then unbuffered, since the Windows CRT has no line buffering (#1303).
+   POSIX streams already reach the terminal or the launcher's log: nothing changes, except on
+   Android, where they reach only the system log
    (nk_platform_host_startup): a process there that the launcher gave no run log (the launcher
    itself) also copies them to `fallback_log_name` in the NK_PATH_LOGS folder, keeping the
    earlier runs' files beside it (nk_platform_rotate_log_files) and setting the file aside
@@ -1201,6 +1632,38 @@ bool nk_platform_rotate_log_files(const char *path, unsigned keep);
    False, after an NK_ENV_IMPORT_FAILED line in the system log, when a variable could not be
    applied. Everywhere else it does nothing and returns true. */
 bool nk_platform_android_import_environment(void *jni_env);
+
+/* The library holds a key for a picked ISO. The URI stays in Android's private preferences. */
+#define NK_DISC_DOCUMENT "/nk-disc/"
+#if defined(__ANDROID__)
+struct stat;
+static inline bool nk_disc_document(const char *path) {
+    return path && strncmp(path, NK_DISC_DOCUMENT, sizeof(NK_DISC_DOCUMENT) - 1u) == 0;
+}
+int nk_android_disc_stat(const char *path, struct stat *st);
+int nk_android_open_disc(const char *key, const char *picked, int64_t expected);
+const char *nk_android_disc_error(const char *path);
+#else
+static inline bool nk_disc_document(const char *path) {
+    (void)path;
+    return false;
+}
+static inline const char *nk_android_disc_error(const char *path) {
+    (void)path;
+    return NULL;
+}
+#endif
+
+/* Android only, and defined only there: the Java string (a jstring local reference) for UTF-8
+   `text`, through jni_env, the calling thread's JNIEnv. JNI's NewStringUTF wants Modified UTF-8 and
+   does not check it, so text from native code goes through here instead (#5130). NULL when the text
+   is not well-formed or Java has no memory for it, after an NK_JAVA_TEXT_REFUSED line in the system
+   log that names the value by `what` ("argument 3"), never by its content; no Java exception is
+   left pending, and errno is EILSEQ for text that is not well-formed, else ENOMEM. from_java also
+   takes text Java gave through JNI's GetStringUTFChars, as SDL's strings are: Modified UTF-8 may
+   write a character past U+FFFF as two surrogates. */
+void *nk_platform_android_new_string(void *jni_env, const char *text, const char *what,
+                                     bool from_java);
 
 /* The SR_GPU_GE value a title gets when its launch names none: what in-app Play sets
    (nk_launch_start), and what a title started straight through Android's TitleActivity gets as its

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from datetime import datetime
 from functools import lru_cache
 import json
 import os
@@ -30,8 +31,7 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
-import time
-from typing import TYPE_CHECKING, Iterable, Literal, Mapping, Sequence, TypedDict
+from typing import TYPE_CHECKING, Callable, Iterable, Literal, Mapping, Sequence, TypedDict
 import urllib.request
 
 if TYPE_CHECKING:
@@ -247,6 +247,44 @@ def _is_windows_only_test(path: str) -> bool:
         return False
     modules = _windows_only_test_modules()
     return modules is None or pure.stem in modules
+
+
+@lru_cache(maxsize=1)
+def _tests_listed_by_job() -> dict[str, frozenset[str]] | None:
+    """The ``tools/test_*.py`` modules ``allowed_skips`` (``tools/ci_test_weights.json``) lists for
+    each job's steps, by job, or ``None`` when the list cannot be read.
+
+    The other Python steps skip those tests, and the step an entry names runs them, so this is
+    where to read which modules such a step runs.
+    """
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import ci_test_shards
+
+        listed: dict[str, set[str]] = {}
+        for entry in ci_test_shards.load_weight_data().allowed_skips:
+            if entry.runs_in:
+                listed.setdefault(entry.runs_in.partition(": ")[0], set()).update(
+                    test.split(".", 1)[0] for test in entry.tests)
+        return {job: frozenset(modules) for job, modules in listed.items()}
+    except Exception:
+        return None
+
+
+def _is_android_job_test(path: str) -> bool:
+    """True for a test module ``android_build`` runs, or the ``tools/<subject>.py`` it tests; an
+    unreadable list fails closed (every ``tools/test_*.py`` module).
+
+    The self-hosted pool has no JDK, so on a landing batch the Python shards skip those tests and
+    only ``android_build`` runs them (#5498). ``run_native`` is the flag that starts it.
+    """
+    pure = PurePosixPath(_normalise(path))
+    if pure.parent != PurePosixPath("tools") or pure.suffix != ".py":
+        return False
+    listed = _tests_listed_by_job()
+    if listed is None:
+        return pure.name.startswith("test_")
+    return bool({pure.stem, f"test_{pure.stem}"} & listed.get("android_build", frozenset()))
 
 
 def _is_public_surface(path: str) -> bool:
@@ -614,7 +652,7 @@ def _is_native_tool(path: str) -> bool:
     )
     if name.startswith(prefixes) or name.endswith("_c.py"):
         return True
-    closure = _codegen_import_closure()
+    closure = _native_tool_import_closure()
     if closure is None:
         return True
     return logical_path in closure or any(
@@ -622,9 +660,10 @@ def _is_native_tool(path: str) -> bool:
     )
 
 
-#: The code generator and the analyzer: every tools module they import, directly or not,
-#: shapes the generated C, so editing it must run the native and Windows gates.
-_CODEGEN_ROOTS = ("codegen", "analyze", "imports")
+#: The code generator and the analyzer, whose modules shape the generated C, and the command
+#: (``nk_cli.py``) that builds a game's package in the native, Windows and Android jobs: editing
+#: one of them, or a tools module one imports, directly or not, must run those gates.
+_NATIVE_TOOL_ROOTS = ("codegen", "analyze", "imports", "nk_cli")
 
 
 def _tools_module_path(name: str) -> str | None:
@@ -637,35 +676,46 @@ def _tools_module_path(name: str) -> str | None:
     return None
 
 
+def _tool_imports(source: Path) -> Iterable[str]:
+    """Resolve script and package imports to names directly under tools/."""
+    depth = len(source.relative_to(ROOT / "tools").parts)
+    tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                yield alias.name.removeprefix("tools.").split(".", 1)[0]
+        elif isinstance(node, ast.ImportFrom):
+            if node.level and node.level != depth:
+                continue  # Imports within a package are covered by scanning the whole package.
+            if not node.module or (not node.level and node.module == "tools"):
+                yield from (alias.name for alias in node.names)
+            else:
+                module = node.module if node.level else node.module.removeprefix("tools.")
+                yield module.split(".", 1)[0]
+
+
 @lru_cache(maxsize=1)
-def _codegen_import_closure() -> frozenset[str] | None:
-    """The tools modules the code generator and the analyzer load, or None when unreadable.
+def _native_tool_import_closure() -> frozenset[str] | None:
+    """The tools modules ``_NATIVE_TOOL_ROOTS`` load, or None when unreadable.
 
     Read from the imports themselves, so a new helper module (``entry_frame_balance``,
     ``elf_bounds``) routes the native gates without a name prefix being added here. A
-    package is named by its folder (``tools/<name>/``). None makes every tools module a
-    native tool.
+    package is named by its folder (``tools/<name>/``) and counts whole, with what each of
+    its modules imports. None makes every tools module a native tool.
     """
 
     found: set[str] = set()
-    pending = [path for path in (_tools_module_path(name) for name in _CODEGEN_ROOTS) if path]
+    pending = [path for path in (_tools_module_path(name) for name in _NATIVE_TOOL_ROOTS) if path]
     try:
         while pending:
             path = pending.pop()
             if path in found:
                 continue
             found.add(path)
-            source = ROOT / (path + "__init__.py" if path.endswith("/") else path)
-            tree = ast.parse(source.read_text(encoding="utf-8"), filename=path)
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    names = [alias.name for alias in node.names]
-                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                    names = [node.module]
-                else:
-                    continue
-                for module in names:
-                    target = _tools_module_path(module.split(".", 1)[0])
+            sources = sorted((ROOT / path).rglob("*.py")) if path.endswith("/") else [ROOT / path]
+            for source in sources:
+                for module in _tool_imports(source):
+                    target = _tools_module_path(module)
                     if target is not None and target not in found:
                         pending.append(target)
     except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
@@ -948,9 +998,14 @@ def _native_gate_sources() -> str | None:
     """Text of the build and CI descriptors and tool scripts, or None when unreadable.
 
     Test modules and this classifier are left out: a test that merely names another test
-    is not a gate that runs it. None makes ``_is_unexecuted_test`` answer False, so an
-    unreadable tree keeps every native route.
+    is not a gate that runs it. The modules ``allowed_skips`` lists for a step are added, because
+    a step can read its tests from that list and name none itself. None makes
+    ``_is_unexecuted_test`` answer False, so an unreadable tree keeps every native route.
     """
+
+    listed = _tests_listed_by_job()
+    if listed is None:
+        return None
 
     chunks: list[str] = []
     try:
@@ -963,6 +1018,7 @@ def _native_gate_sources() -> str | None:
             chunks.append(path.read_text(encoding="utf-8", errors="replace"))
     except OSError:
         return None
+    chunks.extend(sorted(frozenset().union(*listed.values())))
     return "\n".join(chunks)
 
 
@@ -1242,7 +1298,10 @@ SELF_HOSTED_UNTRUSTED_PREFIXES = ("carry/", "desk/")
 #: The pool's supervisor refreshes NK_SELF_HOSTED_HEARTBEAT every two minutes while the
 #: pool is healthy. An older heartbeat means the supervisor, the PC or the pool is gone,
 #: and trusted runs go back to hosted runners instead of waiting for a runner that will
-#: not come. A heartbeat from the future beyond clock skew is not trusted either.
+#: not come. A heartbeat from the future beyond clock skew is not trusted either. A run
+#: attempt keeps the variables it was created with, so the age is counted at that moment
+#: (``attempt_started``): counted at the classifier's own start, a healthy pool's heartbeat
+#: would look as old as the attempt's wait for a runner.
 SELF_HOSTED_HEARTBEAT_MAX_AGE = 600
 SELF_HOSTED_HEARTBEAT_MAX_SKEW = 120
 
@@ -1369,8 +1428,12 @@ def batch_run(event_name: str, event: Mapping[str, object], *, ref: str) -> bool
     return isinstance(head_ref, str) and head_ref.startswith(SELF_HOSTED_LANDING_PREFIXES)
 
 
-def self_hosted_pool_available(switch: str, heartbeat: str, now: float) -> bool:
-    """Whether the pool's switch is open (``on``, ``landing`` or ``batch``) and its supervisor reported in recently."""
+def self_hosted_pool_available(switch: str, heartbeat: str, started: Callable[[], float | None]) -> bool:
+    """Whether the pool's switch was open and its heartbeat fresh when this run attempt was created.
+
+    ``started`` gives that moment, or None when it cannot be read, which is not available.
+    It is called only when the switch and the heartbeat leave the answer to it.
+    """
 
     if self_hosted_switch(switch) == "off":
         return False
@@ -1378,7 +1441,10 @@ def self_hosted_pool_available(switch: str, heartbeat: str, now: float) -> bool:
         beat = int(heartbeat.strip())
     except ValueError:
         return False
-    age = now - beat
+    created = started()
+    if created is None:
+        return False
+    age = created - beat
     return -SELF_HOSTED_HEARTBEAT_MAX_SKEW <= age <= SELF_HOSTED_HEARTBEAT_MAX_AGE
 
 
@@ -1438,7 +1504,7 @@ class _RunnerPoolKwargs(TypedDict):
     ref: str
     switch: str
     heartbeat: str
-    now: float
+    started: Callable[[], float | None]
 
 
 def codeql_runner(
@@ -1449,7 +1515,7 @@ def codeql_runner(
     ref: str,
     switch: str,
     heartbeat: str,
-    now: float,
+    started: Callable[[], float | None],
 ) -> str:
     """The ``runs-on`` value, as JSON, for Trusted CodeQL's analyses.
 
@@ -1460,8 +1526,8 @@ def codeql_runner(
 
     if (
         codeql_trusted_target(event_name, event, repository=repository, ref=ref)
-        and self_hosted_pool_available(switch, heartbeat, now)
         and (self_hosted_switch(switch) == SELF_HOSTED_SWITCH_ON or codeql_landing_target(event_name, event, ref=ref))
+        and self_hosted_pool_available(switch, heartbeat, started)
     ):
         return json.dumps(list(SELF_HOSTED_LINUX_RUNNER), separators=(",", ":"))
     return json.dumps(HOSTED_CODEQL_RUNNER)
@@ -1496,7 +1562,7 @@ def linux_runner(
     ref: str,
     switch: str,
     heartbeat: str,
-    now: float,
+    started: Callable[[], float | None],
     hosted: str = HOSTED_LINUX_RUNNER,
 ) -> str:
     """The ``runs-on`` value, as JSON, for the jobs that read a ``linux_runner*`` output.
@@ -1517,11 +1583,29 @@ def linux_runner(
         admitted = False
     if (
         trusted_for_self_hosted(event_name, event, repository=repository, ref=ref)
-        and self_hosted_pool_available(switch, heartbeat, now)
         and admitted
+        and self_hosted_pool_available(switch, heartbeat, started)
     ):
         return json.dumps(list(SELF_HOSTED_LINUX_RUNNER), separators=(",", ":"))
     return json.dumps(hosted)
+
+
+def _pull_request_base(sha: str, head_sha: object) -> str | None:
+    """The commit of the base branch that GitHub's merge commit ``sha`` was made on, or None.
+
+    That is its first parent, once its second is the pull request's head. None for any other
+    commit, or when the history cannot be read.
+    """
+
+    if not isinstance(head_sha, str) or not head_sha:
+        return None
+    try:
+        result = subprocess.run(
+            ["git", "rev-list", "--parents", "-n", "1", sha], cwd=ROOT, check=True, capture_output=True, text=True)
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    commits = result.stdout.split()
+    return commits[1] if len(commits) == 3 and commits[2] == head_sha else None
 
 
 def _diff_endpoints(event_name: str, event: Mapping[str, object]) -> tuple[str, str] | None:
@@ -1531,6 +1615,10 @@ def _diff_endpoints(event_name: str, event: Mapping[str, object]) -> tuple[str, 
     scheduled run, or a push whose ``before`` is absent or all zeros (a new ref).
     A merge group names both ends of its range in the payload, so it never uses
     the push fallback.
+
+    A pull request is what its merge commit adds to the base it was made on, which can be
+    newer than the event's base: diffed against the older one, the merge commit also shows
+    what ``main`` changed since (#4888). The event's base is the fallback, and only widens.
     """
 
     if event_name in {"workflow_dispatch", "schedule"}:
@@ -1539,7 +1627,9 @@ def _diff_endpoints(event_name: str, event: Mapping[str, object]) -> tuple[str, 
     if event_name == "pull_request":
         pull_request = event.get("pull_request")
         base_sha = pull_request.get("base", {}).get("sha") if isinstance(pull_request, dict) else None
-        return str(base_sha or "HEAD^"), sha
+        head = pull_request.get("head") if isinstance(pull_request, dict) else None
+        merged_onto = _pull_request_base(sha, head.get("sha") if isinstance(head, dict) else None)
+        return str(merged_onto or base_sha or "HEAD^"), sha
     if event_name == "merge_group":
         group = event.get("merge_group")
         if not isinstance(group, dict):
@@ -1613,7 +1703,10 @@ FULL_TIER_LABEL = "ci-full-matrix"
 #: on the classify step alone and nothing else reads it, so a test or a local run never
 #: calls GitHub by accident.
 LABEL_TOKEN_VARIABLE = "NK_CI_LABEL_TOKEN"
-LABEL_READ_TIMEOUT = 15
+#: The same token for the read of the run attempt's creation time (``attempt_started``), under
+#: its own name because Trusted CodeQL's runner step makes that read and no label read.
+RUN_TOKEN_VARIABLE = "NK_CI_RUN_TOKEN"
+GITHUB_READ_TIMEOUT = 15
 _REPOSITORY_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 
@@ -1705,13 +1798,20 @@ def live_labels(event: Mapping[str, object], *, repository: str, token: str, api
 
     pull_request = event.get("pull_request")
     number = pull_request.get("number") if isinstance(pull_request, dict) else None
-    if not token or not isinstance(number, int) or isinstance(number, bool) or number <= 0:
+    if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
         return None
+    return _label_names(_github_read(
+        f"issues/{number}/labels?per_page=100", repository=repository, token=token, api_root=api_root))
+
+
+def _github_read(path: str, *, repository: str, token: str, api_root: str) -> object:
+    """One GET below ``/repos/<repository>/`` with the job's token, decoded, or None when it fails."""
+
     root = api_root.rstrip("/")
-    if not root.startswith("https://") or not _REPOSITORY_NAME.fullmatch(repository):
+    if not token or not root.startswith("https://") or not _REPOSITORY_NAME.fullmatch(repository):
         return None
     request = urllib.request.Request(
-        f"{root}/repos/{repository}/issues/{number}/labels?per_page=100",
+        f"{root}/repos/{repository}/{path}",
         headers={
             "Accept": "application/vnd.github+json",
             "Authorization": f"Bearer {token}",
@@ -1720,11 +1820,45 @@ def live_labels(event: Mapping[str, object], *, repository: str, token: str, api
         },
     )
     try:
-        with urllib.request.urlopen(request, timeout=LABEL_READ_TIMEOUT) as response:
-            answer = json.loads(response.read().decode("utf-8"))
+        with urllib.request.urlopen(request, timeout=GITHUB_READ_TIMEOUT) as response:
+            answer: object = json.loads(response.read().decode("utf-8"))
     except (OSError, ValueError):
         return None
-    return _label_names(answer)
+    return answer
+
+
+def attempt_started(run_id: str, attempt: str, *, repository: str, token: str, api_root: str) -> float | None:
+    """When GitHub created this run attempt, as a Unix time, or None when it cannot be read.
+
+    ``run_started_at`` of the attempt: a first attempt's is the run's creation, a re-run's its
+    own, and no wait for a runner moves it. No context or default variable holds it. The run
+    and attempt numbers are the runner's own variables and the answer is GitHub's, so a pull
+    request's files can no more change it than they can the switch or the heartbeat.
+    """
+
+    if not all(re.fullmatch(r"[1-9][0-9]*", number, re.ASCII) for number in (run_id, attempt)):
+        return None
+    answer = _github_read(f"actions/runs/{run_id}/attempts/{attempt}", repository=repository, token=token,
+                          api_root=api_root)
+    started = answer.get("run_started_at") if isinstance(answer, dict) else None
+    if not isinstance(started, str) or not started.endswith("Z"):
+        return None
+    try:
+        return datetime.fromisoformat(started).timestamp()
+    except ValueError:
+        return None
+
+
+def _this_attempt_started() -> float | None:
+    """``attempt_started`` for the run this process belongs to."""
+
+    return attempt_started(
+        os.environ.get("GITHUB_RUN_ID", ""),
+        os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+        repository=os.environ.get("GITHUB_REPOSITORY", ""),
+        token=os.environ.get(RUN_TOKEN_VARIABLE, ""),
+        api_root=os.environ.get("GITHUB_API_URL", "https://api.github.com"),
+    )
 
 
 def pull_request_labels(event: Mapping[str, object]) -> tuple[list[str], str]:
@@ -1911,7 +2045,14 @@ def classify(
     )
     # A recipe-only Makefile edit still runs every native and Windows gate: those are
     # the jobs that execute recipes, and the edited target may be one of them.
-    run_native = native_without_recipe or makefile_recipe_only or native_test_read_docs
+    # No other job of a landing batch runs the Android job's own tests, so a change to one of
+    # them starts that job, whose condition is this flag.
+    run_native = (
+        native_without_recipe
+        or makefile_recipe_only
+        or native_test_read_docs
+        or any(_is_android_job_test(path) for path in files)
+    )
     # ``security_publication`` was computed and exported but fed no decision at
     # all, so a change to the publication contract itself -- docs/PUBLICATION*,
     # tools/publish_audit.py, the notice audit -- routed no Python gate.  It now
@@ -2090,7 +2231,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "ref": os.environ.get("GITHUB_REF", ""),
         "switch": os.environ.get("NK_SELF_HOSTED_LINUX", ""),
         "heartbeat": os.environ.get("NK_SELF_HOSTED_HEARTBEAT", ""),
-        "now": time.time(),
+        "started": lru_cache(maxsize=None)(_this_attempt_started),
     }
     if args.codeql_runner:
         runner = codeql_runner(args.event_name, event, **pool)

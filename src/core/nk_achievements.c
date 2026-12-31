@@ -181,6 +181,39 @@ bool nk_ach_url_allowed(const char *url) {
     return url != NULL && strncmp(url, prefix, sizeof prefix - 1u) == 0;
 }
 
+static bool copy_whole(char *out, size_t out_size, const char *text) {
+    const int n = out && text ? snprintf(out, out_size, "%s", text) : -1;
+    return n > 0 && (size_t)n < out_size;
+}
+
+bool nk_ach_check_request(char *url, size_t url_size, char *post_data, size_t post_size,
+                          char *content_type, size_t content_type_size) {
+    rc_api_resolve_hash_request_t params;
+    rc_api_request_t request;
+    memset(&params, 0, sizeof params);
+    params.game_hash = "00000000000000000000000000000000";
+    if (rc_api_init_resolve_hash_request(&request, &params) != RC_OK) return false;
+    const bool ok = nk_ach_url_allowed(request.url) && copy_whole(url, url_size, request.url) &&
+                    copy_whole(post_data, post_size, request.post_data) &&
+                    copy_whole(content_type, content_type_size, request.content_type);
+    rc_api_destroy_request(&request);
+    return ok;
+}
+
+bool nk_ach_check_answer_ok(const char *body, size_t size, int http_status) {
+    rc_api_server_response_t answer;
+    rc_api_resolve_hash_response_t found;
+    if (!body || size == 0u || http_status != 200) return false;
+    memset(&answer, 0, sizeof answer);
+    answer.body = body;
+    answer.body_length = size;
+    answer.http_status_code = http_status;
+    const bool ok = rc_api_process_resolve_hash_server_response(&found, &answer) == RC_OK &&
+                    found.response.succeeded;
+    rc_api_destroy_resolve_hash_response(&found);
+    return ok;
+}
+
 bool nk_ach_psp_hash_iso(const char *iso_path, char out_hash[33]) {
     static const char *const paths[] = {
         "PSP_GAME/PARAM.SFO",
@@ -1476,6 +1509,30 @@ bool nk_ach_restore_pending_unlock(NkAch *ach, const NkAchPendingUnlock *unlock,
     return restored;
 }
 
+size_t nk_ach_drop_pending_game(NkAch *ach, const char *game_hash) {
+    if (!ach || !ach_hash_ok(game_hash)) return 0u;
+    ach_enter(ach);
+    const AchPendingReplay *replay = ach->pending_replay_current;
+    size_t kept = 0u;
+    for (size_t i = 0u; i < ach->pending_unlock_count; i++) {
+        const NkAchPendingEntry *entry = &ach->pending_unlocks[i];
+        const bool on_its_way =
+            entry->client_award_inflight ||
+            (replay && replay->achievement_id == entry->unlock.achievement_id &&
+             strcmp(replay->game_hash, entry->unlock.game_hash) == 0);
+        if (strcmp(entry->unlock.game_hash, game_hash) != 0 || on_its_way)
+            ach->pending_unlocks[kept++] = *entry;
+    }
+    const size_t dropped = ach->pending_unlock_count - kept;
+    if (dropped) {
+        memset(&ach->pending_unlocks[kept], 0, dropped * sizeof ach->pending_unlocks[0]);
+        ach->pending_unlock_count = kept;
+        ach_push(ach, NK_ACH_EVENT_QUEUE_CHANGED, 0u, 0u, 0u, NULL, NULL);
+    }
+    ach_leave(ach);
+    return dropped;
+}
+
 static void RC_CCONV ach_pending_replay_done(const NkAchResponse *response, void *done_ctx) {
     AchPendingReplay *replay = (AchPendingReplay *)done_ctx;
     NkAch *ach = replay->ach;
@@ -1537,24 +1594,37 @@ static void RC_CCONV ach_pending_replay_done(const NkAchResponse *response, void
     ach_leave(ach);
 }
 
-static void ach_replay_pending_unlocks(NkAch *ach, uint64_t now_ms) {
+/* The record that is sent now, and the account that sends it; SIZE_MAX when none is due. */
+static size_t ach_replay_due_index(NkAch *ach, uint64_t now_ms, const rc_client_user_t **sender) {
     if (!ach->transport || ach->offline || ach->pending_replay_current ||
-        ach->pending_replay_blocked || now_ms < ach->pending_replay_after_ms) return;
+        ach->pending_replay_blocked || now_ms < ach->pending_replay_after_ms) return SIZE_MAX;
     const rc_client_user_t *user = rc_client_get_user_info(ach->client);
-    if (!user || !user->username || !user->token) return;
+    if (!user || !user->username || !user->token) return SIZE_MAX;
     /* Only the account the records belong to sends them. */
     char tag[NK_ACH_ACCOUNT_TAG_SIZE];
     if (ach->pending_unlock_count == 0u || !nk_ach_account_tag(user->username, tag) ||
-        strcmp(tag, ach->pending_owner) != 0) return;
-
+        strcmp(tag, ach->pending_owner) != 0) return SIZE_MAX;
+    *sender = user;
     /* A record rc_client is sending itself waits: its answer settles the record (ach_done). */
-    size_t index = SIZE_MAX;
     for (size_t i = 0u; i < ach->pending_unlock_count; i++) {
-        if (ach->pending_unlocks[i].restored && !ach->pending_unlocks[i].client_award_inflight) {
-            index = i;
-            break;
-        }
+        if (ach->pending_unlocks[i].restored && !ach->pending_unlocks[i].client_award_inflight)
+            return i;
     }
+    return SIZE_MAX;
+}
+
+bool nk_ach_replay_due(NkAch *ach, uint64_t now_ms) {
+    if (!ach) return false;
+    const rc_client_user_t *user = NULL;
+    ach_enter(ach);
+    const bool due = ach_replay_due_index(ach, now_ms, &user) != SIZE_MAX;
+    ach_leave(ach);
+    return due;
+}
+
+static void ach_replay_pending_unlocks(NkAch *ach, uint64_t now_ms) {
+    const rc_client_user_t *user = NULL;
+    const size_t index = ach_replay_due_index(ach, now_ms, &user);
     if (index == SIZE_MAX) return;
 
     const NkAchPendingUnlock unlock = ach->pending_unlocks[index].unlock;
@@ -2006,7 +2076,19 @@ bool nk_ach_load_queue_file(NkAch *ach, const char *path, NkAchQueueLoad *out) {
     memset(&report, 0, sizeof report);
     if (out) *out = report;
     if (!ach || !path || !path[0]) return false;
-    if (!nk_platform_file_exists(path)) return true;
+    if (!nk_platform_file_exists(path)) {
+        if (nk_platform_path_missing(path)) return true;
+        /* Not a missing file: the system will not show it (access refused, a link that
+           leads nowhere), or it is no file. It may hold unlocks, and is not this player's
+           to move: it stays as it is, and nothing is saved over it in this run. */
+        report.unreadable = true;
+        report.save_blocked = true;
+        ach_enter(ach);
+        ach->queue_save_blocked = true;
+        ach_leave(ach);
+        if (out) *out = report;
+        return false;
+    }
 
     uint8_t *bytes = NULL;
     size_t size = 0u;

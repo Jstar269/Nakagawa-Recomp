@@ -9,6 +9,9 @@
 #include "overlay_host.h"
 
 #include "nk_platform.h"
+#ifdef SR_SDL3VK
+#include "sr_coro.h"
+#endif
 #include "nk_ui_input.h"
 #include "nk_ui_theme.h"
 #include "backend/nk_ui_sdlr.h"
@@ -24,6 +27,11 @@
 #define OVERLAY_TTF_LIBRARY "SDL3_ttf.dll"
 #elif defined(__APPLE__)
 #define OVERLAY_TTF_LIBRARY "libSDL3_ttf.0.dylib"
+#define OVERLAY_TTF_EXTRA_LIBRARIES \
+    "libSDL3_ttf.dylib", \
+    "/opt/homebrew/lib/libSDL3_ttf.0.dylib", \
+    "/opt/homebrew/lib/libSDL3_ttf.dylib", \
+    "/usr/local/lib/libSDL3_ttf.0.dylib"
 #elif defined(__ANDROID__)
 /* The APK's library carries no version. */
 #define OVERLAY_TTF_LIBRARY "libSDL3_ttf.so"
@@ -85,12 +93,14 @@ static bool overlay_fonts_from_working_folder(void) {
 #endif
 }
 
-/* The design system's eight font slots, from the first folder that has the face: the
-   player's, the runtime's own, then (a test build only) the working directory. The roots are
+/* The design system's font slots, from the first folder that has the face: the
+   player's, the runtime's own, then (a test build only) the working directory. The Japanese
+   and Korean faces are read later and keep every folder's copy, so an unreadable copy is passed
+   over for the next (#5934). The roots are
    UTF-8 (SDL's base path, the launcher's SR_UI_ROOT), so the probe reads them as UTF-8, as
    SDL_LoadFile does; a narrow fopen would read them in the ANSI code page and miss a
-   non-ASCII folder. Every face falls back to Geist for Latin and to Noto Sans JP for Japanese
-   names, as in the player. False with the reason in `error`: a face no folder has is missing,
+   non-ASCII folder. Every face falls back to Geist for Latin, to Noto Sans JP for Japanese
+   names and then to Noto Sans KR for Korean ones, as in the player. False with the reason in `error`: a face no folder has is missing,
    but one that is there and cannot be read (empty, truncated, too large) is named by its
    path, so a damaged install is not reported as a missing one. */
 static bool register_fonts(NkUiTtf *ttf, const char *const *roots, size_t root_count,
@@ -104,18 +114,22 @@ static bool register_fonts(NkUiTtf *ttf, const char *const *roots, size_t root_c
         bool added = false;
         size_t r;
         unreadable[0] = '\0';
-        for (r = 0; r < search_count && !added; ++r) {
+        for (r = 0; r < search_count &&
+                    (!added || font == NK_UI_FONT_CJK || font == NK_UI_FONT_KOREAN); ++r) {
             const char *candidate = path;
+            bool taken;
             if (r == root_count) {
                 candidate = relative;
             } else if (!join(roots[r], relative, path, sizeof(path))) {
                 continue;
             }
             if (!nk_platform_file_exists(candidate)) continue;
-            /* The Japanese face is read when a text first needs it (#4027). */
-            added = font == NK_UI_FONT_CJK ? nk_ui_ttf_add_font_deferred(ttf, font, candidate)
-                                           : nk_ui_ttf_add_font(ttf, font, candidate);
-            if (!added && unreadable[0] == '\0') {
+            /* The Japanese and Korean faces are read only when text first needs them. */
+            taken = font == NK_UI_FONT_CJK || font == NK_UI_FONT_KOREAN
+                        ? nk_ui_ttf_add_font_deferred(ttf, font, candidate)
+                        : nk_ui_ttf_add_font(ttf, font, candidate);
+            added = added || taken;
+            if (!taken && unreadable[0] == '\0') {
                 snprintf(unreadable, sizeof(unreadable), "%s", candidate);
             }
         }
@@ -131,9 +145,10 @@ static bool register_fonts(NkUiTtf *ttf, const char *const *roots, size_t root_c
         }
     }
     for (font = 0; font < NK_UI_FONT_COUNT; ++font) {
-        if (font == NK_UI_FONT_CJK) continue;
+        if (font == NK_UI_FONT_CJK || font == NK_UI_FONT_KOREAN) continue;
         if ((font != NK_UI_FONT_BODY && !nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_BODY)) ||
-            !nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_CJK)) {
+            !nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_CJK) ||
+            !nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_KOREAN)) {
             host_error(error, error_size, "the UI fonts' fallback chain could not be set");
             return false;
         }
@@ -159,7 +174,12 @@ static NkUiTtf *open_fonts(const char *ui_root, char *error, size_t error_size) 
     const char *roots[2];
     size_t root_count = 0u;
     char libraries[2][OVERLAY_PATH_MAX];
+#if defined(OVERLAY_TTF_EXTRA_LIBRARIES)
+    static const char *const extra_libraries[] = { OVERLAY_TTF_EXTRA_LIBRARIES };
+    const char *library_paths[2 + sizeof(extra_libraries) / sizeof(extra_libraries[0])];
+#else
     const char *library_paths[2];
+#endif
     size_t library_count = 0u;
     NkUiTtf *ttf;
     if (!nk_ui_ttf_available()) {
@@ -168,15 +188,22 @@ static NkUiTtf *open_fonts(const char *ui_root, char *error, size_t error_size) 
     }
     if (ui_root != NULL && ui_root[0] != '\0') roots[root_count++] = ui_root;
     if (base != NULL && base[0] != '\0') roots[root_count++] = base;
-    /* SDL3_ttf beside the player (a user may drop it there), beside the runtime, then
-       the platform's default search. */
+    /* On Windows the player's folder supplies fonts only. */
     for (size_t r = 0; r < root_count; ++r) {
+#if defined(_WIN32)
+        if (roots[r] != base) continue;
+#endif
         if (library_root_usable(roots[r]) &&
             join(roots[r], OVERLAY_TTF_LIBRARY, libraries[library_count], OVERLAY_PATH_MAX)) {
             library_paths[library_count] = libraries[library_count];
             ++library_count;
         }
     }
+#if defined(OVERLAY_TTF_EXTRA_LIBRARIES)
+    for (size_t e = 0; e < sizeof(extra_libraries) / sizeof(extra_libraries[0]); ++e) {
+        library_paths[library_count++] = extra_libraries[e];
+    }
+#endif
     ttf = nk_ui_ttf_create(library_count ? library_paths : NULL, library_count);
     if (ttf == NULL) {
         host_error(error, error_size, nk_ui_ttf_last_error());
@@ -356,6 +383,29 @@ static void host_note_opened_pads(NkOverlayHost *host, SDL_JoystickID gone) {
     SDL_free(pads);
 }
 
+/* Lists the game's pad in use last, so the pages name its buttons whenever no pad was the device
+   used last: after a key press, or once another pad in use has gone. The device used last stays.
+   True when the list changed. */
+static bool host_list_pad_in_use_last(NkOverlayHost *host, uint32_t pad_in_use) {
+    NkUiInput *input = &host->input.input;
+    const bool had_device = input->have_device;
+    const bool touch = input->touch;
+    const int device = nk_ui_input_last_device(input);
+    const NkUiPadFamily family = nk_ui_input_last_family(input);
+    NkUiEvent ignored[4];
+    if (pad_in_use == 0u || SDL_GetGamepadFromID((SDL_JoystickID)pad_in_use) == NULL) return false;
+    if (input->pad_count > 0u && input->pad_ids[input->pad_count - 1u] == (int)pad_in_use) {
+        return false;
+    }
+    host_note_pad(host, SDL_EVENT_GAMEPAD_ADDED, (SDL_JoystickID)pad_in_use);
+    if (had_device && device != (int)pad_in_use) {
+        (void)nk_ui_input_device_change(input, device, family, true, ignored,
+                                        sizeof(ignored) / sizeof(ignored[0]));
+        input->touch = touch;
+    }
+    return true;
+}
+
 void nk_overlay_host_open(NkOverlayHost *host, NkOverlayOpenReason reason, uint32_t pad_in_use) {
     int count = 0;
     SDL_JoystickID *pads;
@@ -366,6 +416,7 @@ void nk_overlay_host_open(NkOverlayHost *host, NkOverlayOpenReason reason, uint3
        went to the game's input while it ran. A pad it left closed sends no input, so it is
        not one (#4981); the pad in use is told last, so the prompts follow it. */
     nk_ui_sdl_input_init(&host->input);
+    (void)nk_ui_input_set_confirm_east(&host->input.input, nk_overlay_confirm_east(), NULL, 0u);
     pads = SDL_GetGamepads(&count);
     for (int i = 0; pads != NULL && i < count; ++i) {
         if (pads[i] != pad_in_use && SDL_GetGamepadFromID(pads[i]) != NULL) {
@@ -376,6 +427,10 @@ void nk_overlay_host_open(NkOverlayHost *host, NkOverlayOpenReason reason, uint3
     if (pad_in_use != 0u && SDL_GetGamepadFromID((SDL_JoystickID)pad_in_use) != NULL) {
         host_note_pad(host, SDL_EVENT_GAMEPAD_ADDED, (SDL_JoystickID)pad_in_use);
     }
+}
+
+void nk_overlay_host_opened_by_touch(NkOverlayHost *host) {
+    if (host != NULL) nk_ui_input_touched_elsewhere(&host->input.input);
 }
 
 void nk_overlay_host_close(NkOverlayHost *host) {
@@ -394,9 +449,13 @@ bool nk_overlay_host_is_open(const NkOverlayHost *host) {
     return host != NULL && host->state.open;
 }
 
-bool nk_overlay_host_event(NkOverlayHost *host, const SDL_Event *event) {
+bool nk_overlay_host_event(NkOverlayHost *host, const SDL_Event *event, uint32_t pad_in_use) {
     NkUiEvent translated[8];
     size_t count;
+    bool keep_device = false;
+    bool relisted;
+    int kept_device = NK_UI_DEVICE_KEYBOARD_MOUSE;
+    NkUiPadFamily kept_family = NK_UI_PAD_NEUTRAL;
     if (host == NULL || event == NULL) return false;
     if (event->type == SDL_EVENT_RENDER_DEVICE_RESET) {
         /* Every texture the backend made is gone (SDL3: they must be recreated), open
@@ -418,26 +477,49 @@ bool nk_overlay_host_event(NkOverlayHost *host, const SDL_Event *event) {
     /* A controller that takes over from a remote closes it (pad_consider in sdl3vk.c). Dropped
        here, the remote lets go of all it held (#5408). */
     if (event->type == SDL_EVENT_GAMEPAD_ADDED) host_drop_closed_pads(host);
+    /* One the game opens beside the pad in use (a second controller, #4982) counts as
+       connected, but the device used last keeps the prompts until the new pad is used. */
+    if (event->type == SDL_EVENT_GAMEPAD_ADDED && pad_in_use != 0u &&
+        (uint32_t)event->gdevice.which != pad_in_use && host->input.input.have_device) {
+        keep_device = true;
+        kept_device = nk_ui_input_last_device(&host->input.input);
+        kept_family = nk_ui_input_last_family(&host->input.input);
+    }
     count = nk_ui_sdl_input_translate(&host->input, event, (double)SDL_GetTicksNS() / 1e9,
                                       translated, sizeof(translated) / sizeof(translated[0]));
     for (size_t i = 0u; i < count; ++i) nk_ui_push_event(host->ui, &translated[i]);
+    if (keep_device) {
+        size_t kept = nk_ui_input_device_change(&host->input.input, kept_device, kept_family,
+                                                true, translated,
+                                                sizeof(translated) / sizeof(translated[0]));
+        for (size_t i = 0u; i < kept; ++i) nk_ui_push_event(host->ui, &translated[i]);
+    }
     /* When the pad in use goes, the game's input opens another connected pad in its place
        (pad_rescan in sdl3vk.c) before this event comes here, and no added event follows for
        it: told now, it counts as connected and the prompts follow it (#4981). */
     if (event->type == SDL_EVENT_GAMEPAD_REMOVED) {
         host_note_opened_pads(host, event->gdevice.which);
     }
+    relisted = host_list_pad_in_use_last(host, pad_in_use);
     /* A pad coming or going changes the controller dialog and the prompt set even
        when it brings no UI event. */
-    return count > 0u || event->type == SDL_EVENT_GAMEPAD_ADDED ||
+    return count > 0u || relisted || event->type == SDL_EVENT_GAMEPAD_ADDED ||
            event->type == SDL_EVENT_GAMEPAD_REMOVED;
 }
 
 bool nk_overlay_host_due(const NkOverlayHost *host, double now_s) {
     double at = 0.0;
+    return nk_overlay_host_next_wake(host, now_s, &at) && now_s >= at;
+}
+
+bool nk_overlay_host_next_wake(const NkOverlayHost *host, double now_s, double *at_s) {
     if (host == NULL || !host->state.open) return false;
-    if (host->page_frames < 2 || nk_ui_in_motion(host->ui)) return true;
-    return nk_ui_input_next_wake(&host->input.input, &at) && now_s >= at;
+    nk_ui_input_read(host->ui, now_s);
+    if (host->page_frames < 2 || nk_ui_in_motion(host->ui)) {
+        *at_s = now_s;
+        return true;
+    }
+    return nk_ui_input_next_wake(&host->input.input, at_s);
 }
 
 bool nk_overlay_system_choice(const char *choice, bool system) {
@@ -446,29 +528,46 @@ bool nk_overlay_system_choice(const char *choice, bool system) {
     return system;
 }
 
-bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float display_scale,
-                          float pixels_per_point, const NkOverlayCanvas *canvas,
-                          NkOverlayModel *model, NkOverlayAction *action) {
-    int pixel_w = 0;
-    int pixel_h = 0;
+static void read_system_motion(void *arg) {
+    *(bool *)arg = nk_platform_prefers_reduced_motion();
+}
+
+/* The Android launcher sends on or off. A direct launch can still ask for Automatic,
+   which calls Java from a frame drawn by a guest thread (#360). */
+bool nk_overlay_reduced_motion(void) {
+    const char *motion = getenv("SR_REDUCE_MOTION");
+    if (nk_overlay_system_choice(motion, false)) return true;
+    if (!nk_overlay_system_choice(motion, true)) return false;
+    bool reduce;
+#ifdef SR_SDL3VK
+    sr_coro_call_on_thread_stack(read_system_motion, &reduce);
+#else
+    read_system_motion(&reduce);
+#endif
+    return reduce;
+}
+
+bool nk_overlay_confirm_east(void) {
+    const char *choice = getenv("SR_CONFIRM_BUTTON");
+    return choice != NULL && strcmp(choice, "east") == 0;
+}
+
+/* The most layouts one picture takes: a page's first brings the focused control into view for
+   the one after it, and that one's own place can move it once more. */
+#define HOST_SETTLE_FRAMES 3
+
+/* One laid-out frame of the open pages for an image of pixel_w x pixel_h; NULL when it could
+   not be laid out. */
+static const NkUiDrawList *host_frame(NkOverlayHost *host, int pixel_w, int pixel_h,
+                                      float display_scale, float pixels_per_point,
+                                      const NkOverlayCanvas *canvas, NkOverlayModel *model,
+                                      NkOverlayAction *action, float *density) {
     NkUiScale scale;
     NkUiPrefs prefs;
     NkUiEvent repeats[8];
     size_t repeat_count;
     const NkUiDrawList *list;
-    NkOverlayScreen before;
     double now_s;
-    if (action != NULL) *action = nk_overlay_action(NK_OVERLAY_ACT_NONE, 0);
-    if (host == NULL || renderer == NULL || model == NULL || !host->state.open) return false;
-    if (!SDL_GetRenderOutputSize(renderer, &pixel_w, &pixel_h) || pixel_w <= 0 || pixel_h <= 0) {
-        return false;
-    }
-    if (host->bound != renderer) {
-        nk_overlay_host_unbind(host);
-        host->backend = nk_ui_sdlr_create(renderer, &host->text);
-        if (host->backend == NULL) return false;
-        host->bound = renderer;
-    }
     host->viewport.pixel_w = pixel_w;
     host->viewport.pixel_h = pixel_h;
     host->viewport.display_scale = display_scale > 0.0f ? display_scale : 1.0f;
@@ -477,9 +576,9 @@ bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float dis
     scale = nk_ui_scale_for_viewport(&host->viewport);
     memset(&prefs, 0, sizeof(prefs));
     prefs.prompt_style = nk_ui_input_prompt_style(&host->input.input);
-    /* The player's choice, or with it on Automatic the system's setting as it is now. */
-    prefs.reduce_motion = nk_overlay_system_choice(getenv("SR_REDUCE_MOTION"),
-                                                   nk_platform_prefers_reduced_motion());
+    prefs.confirm_east = nk_ui_sdl_input_confirm_east(&host->input);
+    prefs.touch = nk_ui_input_touch_active(&host->input.input);
+    prefs.reduce_motion = nk_overlay_reduced_motion();
     prefs.high_contrast_focus = nk_overlay_system_choice(getenv("SR_HIGH_CONTRAST_FOCUS"),
                                                          nk_platform_high_contrast());
     nk_ui_set_prefs(host->ui, &prefs);
@@ -488,7 +587,7 @@ bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float dis
                                                              : host->viewport.display_scale) /
                                         scale.density);
     nk_ui_set_viewport(host->ui, &host->viewport);
-    nk_ui_sdlr_set_scale(host->backend, scale.density);
+    *density = scale.density;
     now_s = (double)SDL_GetTicksNS() / 1e9;
     repeat_count = nk_ui_input_poll(&host->input.input, now_s, repeats,
                                     sizeof(repeats) / sizeof(repeats[0]));
@@ -503,22 +602,81 @@ bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float dis
         model->logical_height = canvas->logical_h;
     }
     model->pad_connected = nk_ui_input_pad_connected(&host->input.input);
-    before = host->state.screen;
-    nk_ui_begin(host->ui, now_s);
-    {
-        NkOverlayAction chosen = nk_overlay_frame(host->ui, &host->state, model);
+    for (int layouts = 1;; ++layouts) {
+        const NkOverlayScreen before = host->state.screen;
+        const bool opening = host->page_frames < 2;
+        NkOverlayAction chosen;
+        nk_ui_begin(host->ui, now_s);
+        chosen = nk_overlay_frame(host->ui, &host->state, model);
         if (action != NULL) *action = chosen;
+        list = nk_ui_end(host->ui);
+        /* A tapped Back or Resume is the next frame's Back, as Esc is, and that frame is due now. */
+        if (nk_ui_take_prompt_back(host->ui)) {
+            NkUiEvent back;
+            memset(&back, 0, sizeof(back));
+            back.type = NK_UI_EV_BACK;
+            back.down = true;
+            nk_ui_push_event(host->ui, &back);
+            host->page_frames = 0;
+            return list;
+        }
+        /* Focus moves by the rectangles of the frame before, so a page needs two frames
+           drawn before it can be navigated, and a focus to give back lands on the next. */
+        if (host->state.screen != before) {
+            host->page_frames = 0;
+            return list;
+        }
+        if (host->page_frames < 2) ++host->page_frames;
+        /* A page that opens is not shown before it has scrolled to its focus: its first picture
+           would have the focused entry below the card's edge (#6056). */
+        if (!opening || list == NULL || chosen.kind != NK_OVERLAY_ACT_NONE ||
+            layouts >= HOST_SETTLE_FRAMES || nk_ui_scroll_settled(host->ui)) {
+            return list;
+        }
+        nk_ui_last_frame_unseen(host->ui);
     }
-    list = nk_ui_end(host->ui);
-    /* Focus moves by the rectangles of the frame before, so a page needs two frames
-       drawn before it can be navigated, and a focus to give back lands on the next. */
-    if (host->state.screen != before) {
-        host->page_frames = 0;
-    } else if (host->page_frames < 2) {
-        ++host->page_frames;
+}
+
+bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float display_scale,
+                          float pixels_per_point, const NkOverlayCanvas *canvas,
+                          NkOverlayModel *model, NkOverlayAction *action) {
+    int pixel_w = 0;
+    int pixel_h = 0;
+    float density = 1.0f;
+    const NkUiDrawList *list;
+    if (action != NULL) *action = nk_overlay_action(NK_OVERLAY_ACT_NONE, 0);
+    if (host == NULL || renderer == NULL || model == NULL || !host->state.open) return false;
+    if (!SDL_GetRenderOutputSize(renderer, &pixel_w, &pixel_h) || pixel_w <= 0 || pixel_h <= 0) {
+        return false;
     }
+    if (host->bound != renderer) {
+        nk_overlay_host_unbind(host);
+        host->backend = nk_ui_sdlr_create(renderer, &host->text);
+        if (host->backend == NULL) return false;
+        host->bound = renderer;
+    }
+    list = host_frame(host, pixel_w, pixel_h, display_scale, pixels_per_point, canvas, model,
+                      action, &density);
     if (list == NULL) return false;
+    nk_ui_sdlr_set_scale(host->backend, density);
     return nk_ui_sdlr_render_changes(host->backend, list);
+}
+
+const NkUiDrawList *nk_overlay_host_build(NkOverlayHost *host, int pixel_w, int pixel_h,
+                                          float display_scale, float pixels_per_point,
+                                          NkOverlayModel *model, NkOverlayAction *action,
+                                          float *density) {
+    if (action != NULL) *action = nk_overlay_action(NK_OVERLAY_ACT_NONE, 0);
+    if (host == NULL || model == NULL || density == NULL || !host->state.open || pixel_w <= 0 ||
+        pixel_h <= 0) {
+        return NULL;
+    }
+    return host_frame(host, pixel_w, pixel_h, display_scale, pixels_per_point, NULL, model, action,
+                      density);
+}
+
+const NkUiTextBackend *nk_overlay_host_text(const NkOverlayHost *host) {
+    return host != NULL ? &host->text : NULL;
 }
 
 NkOverlayCanvas nk_overlay_canvas_for(int window_w, int window_h, float display_scale) {

@@ -8,13 +8,15 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* SDL may present a keyboard or TV remote as a gamepad. Keep the first usable
- * device until a controller can replace a remote, without displacing a peer. */
+/* SDL may present a keyboard or TV remote as a gamepad. The selected pad is the one in use: it
+ * names the controller in Settings and leads the prompts. Keep the first usable device until a
+ * controller can replace a remote, without displacing a peer. */
 typedef struct NkPadCandidate {
     uint32_t id;
     int axes;
@@ -30,11 +32,56 @@ static inline bool nk_pad_should_select(NkPadCandidate current, NkPadCandidate c
            (!current.id || (!nk_pad_is_controller(current) && nk_pad_is_controller(candidate)));
 }
 
-/* A button event queued by a device that is no longer the selected one (a remote a controller
- * replaced, or a pad that has gone) is stale: the game and the launcher ignore it (#4517). Id 0
- * is SDL's "no device", which no real device has, so an event that names none is not stale. */
-static inline bool nk_pad_event_is_stale(uint32_t selected_id, uint32_t which) {
-    return which != 0 && which != selected_id;
+/* Every connected controller is open and plays, not only the selected one (#4982): a second
+ * controller beside the first works too. A remote stays open only while it is the selected
+ * pad, so a controller still replaces it (#4287). */
+static inline bool nk_pad_should_keep_open(NkPadCandidate current, NkPadCandidate candidate) {
+    return nk_pad_is_controller(candidate) || nk_pad_should_select(current, candidate);
+}
+
+/* A pad is in use from its press, or from a stick or trigger it pushes halfway (#4982): the
+ * point at which the menus take a stick or a trigger as a move (NK_UI_STICK_ENGAGE, half of
+ * full travel), so the pad that moves the menus is the pad in use, and a resting stick's drift
+ * claims nothing. */
+#define NK_PAD_IN_USE_AXIS 16384
+static inline bool nk_pad_axis_claims_use(int value) {
+    return value >= NK_PAD_IN_USE_AXIS || value <= -NK_PAD_IN_USE_AXIS;
+}
+
+/* A button event queued by a device that is not open now (a remote a controller replaced, or a
+ * pad that has gone) is stale: the game and the launcher ignore it (#4517). Every controller is
+ * open, so a press from one that is not selected is heard (#4982). Id 0 is SDL's "no device",
+ * which no real device has, so an event that names none is not stale. */
+static inline bool nk_pad_event_from_closed_pad(bool device_open, uint32_t which) {
+    return which != 0 && !device_open;
+}
+
+/* A pad button that acts only once it has been held: B on the launcher's Controls page. */
+#define NK_PAD_HOLD_MS 1000u
+
+typedef struct NkPadHold {
+    bool down;
+    uint32_t pad;
+    uint64_t since_ms;
+} NkPadHold;
+
+static inline void nk_pad_hold_press(NkPadHold *hold, uint32_t pad, uint64_t now_ms) {
+    hold->down = true;
+    hold->pad = pad;
+    hold->since_ms = now_ms;
+}
+
+/* True once, when the button has been down for NK_PAD_HOLD_MS. The hold ends with the pad: none
+ * is left once its pad has gone or another pad is the one in use. */
+static inline bool nk_pad_hold_due(NkPadHold *hold, uint32_t selected_id, uint64_t now_ms) {
+    if (!hold->down) return false;
+    if (hold->pad != 0 && hold->pad != selected_id) {
+        hold->down = false;
+        return false;
+    }
+    if (now_ms - hold->since_ms < NK_PAD_HOLD_MS) return false;
+    hold->down = false;
+    return true;
 }
 
 /* Schema 1 was the single global mapping written to <config>/input_profile.json.
@@ -60,8 +107,15 @@ static inline bool nk_pad_event_is_stale(uint32_t selected_id, uint32_t which) {
  * Schema 7 adds the optional "touch_pad" member to every mapping: false turns the Android
  * on-screen touch pad off (#4239). A schema 1 to 6 file still loads with the pad on, and
  * cannot carry "touch_pad": an older build would ignore it silently, and the newer
- * schema_version keeps that build from saving over the file and dropping the choice. */
-#define NK_INPUT_PROFILE_SCHEMA_VERSION 7
+ * schema_version keeps that build from saving over the file and dropping the choice.
+ * Schema 8 adds the optional "second_stick" member to every mapping, and "second_stick" to
+ * "aim": the PSP buttons the controller's second stick presses, and whether mouse movement
+ * presses them too (#1791). A schema 1 to 7 file still loads with neither, and cannot carry
+ * them: a build that knows no second stick refuses the name.
+ * A document is written as the lowest schema that says all of it, 6 when it turns no pad off
+ * and gives the second stick no button, so a game built by v0.0.3 or v0.0.4 still reads it
+ * (#5727): nk_input_profile_file_needs_schema. */
+#define NK_INPUT_PROFILE_SCHEMA_VERSION 8
 #define NK_INPUT_PROFILE_MIN_SCHEMA_VERSION 1
 /* The schema that introduced each optional member. */
 #define NK_INPUT_PROFILE_PER_TITLE_SCHEMA_VERSION 2
@@ -70,6 +124,7 @@ static inline bool nk_pad_event_is_stale(uint32_t selected_id, uint32_t which) {
 #define NK_INPUT_PROFILE_AIM_SCHEMA_VERSION 5 /* first version with the aim member */
 #define NK_INPUT_PROFILE_MOUSE_BUTTONS_SCHEMA_VERSION 6 /* first version with mouse buttons */
 #define NK_INPUT_PROFILE_TOUCH_PAD_SCHEMA_VERSION 7 /* first version with the touch_pad member */
+#define NK_INPUT_PROFILE_SECOND_STICK_SCHEMA_VERSION 8 /* first version with the second_stick members */
 /* The largest profile file the loader reads. A newer schema_version than this
  * build's is refused with NK_ERROR_NEWER_SCHEMA and the save path will not
  * replace it; an older file is kept as <file>.v<n>.bak by the first save. */
@@ -213,8 +268,9 @@ typedef struct {
     int index; /* NkHostGamepadButton or NkHostGamepadAxis */
     /* A stick direction's own threshold (1-32767), or 0 for the profile's
      * trigger_threshold. Written "+rightx@20000". Mouse movement as a direction
-     * ("mouse:+x@4") is reserved for #1791 and refused until it is supported; the
-     * mouse buttons are keys (NK_HOST_KEY_MOUSE_*), bound in keyboard_bindings. */
+     * ("mouse:+x@4") is refused: it presses buttons through the second stick's
+     * directions (NkSecondStick, #1791). The mouse buttons are keys
+     * (NK_HOST_KEY_MOUSE_*), bound in keyboard_bindings. */
     int16_t threshold;
 } NkBindingSource;
 
@@ -296,9 +352,10 @@ typedef enum {
  * Each input poll, the mouse movement since the last poll (host counts, raw, with no
  * acceleration) is turned into a nub deflection: NK_AIM_FULL_DEFLECTION_COUNTS counts in
  * one reference poll (1/60 s) at 100% sensitivity push the nub to its edge, and the nub
- * returns to centre when the mouse stops. The host polls once per presented frame, so it
- * scales the movement by the time since the last poll before it calls nk_aim_apply: the
- * same hand speed gives the same nub at any frame rate. There is no deadzone: one count at
+ * returns to centre when the mouse stops. The host scales the movement by the time since the
+ * last nk_aim_apply before it calls it again: the same hand speed gives the same nub at any
+ * frame rate. A game may read its input more often than a mouse reports, so the host keeps the
+ * last nub until the next call has a whole report to measure. There is no deadzone: one count at
  * 100% is already about 7 of the nub's 127 units. A moving mouse replaces the controller's
  * or keyboard's value on that axis; a still one leaves it alone. Aiming is off under
  * SR_PADSCRIPT, where a script drives the pad.
@@ -315,6 +372,7 @@ typedef struct {
     bool invert_x;
     bool invert_y;         /* mouse up pushes the nub up unless inverted */
     uint8_t smoothing;     /* 0 = raw, up to NK_AIM_SMOOTHING_MAX: share of the last poll kept */
+    bool second_stick;     /* the movement presses the second stick's buttons, not the nub (schema 8) */
 } NkAimConfig;
 
 /* The smoothing carried from one poll to the next, in 1/256 mouse counts. */
@@ -322,6 +380,62 @@ typedef struct {
     int32_t sx;
     int32_t sy;
 } NkAimState;
+
+/**
+ * The second stick (#1791, layer 1): the controller stick that does not drive the nub presses
+ * one PSP button per direction, beside whatever button already presses it. It only makes
+ * ordinary PSP presses, so the game stays authentic, and it is off until a direction has a
+ * button.
+ *
+ * A direction presses its button once the stick is pushed past `threshold` that way, and lets
+ * go once it is back within `deadzone`, so a stick held near one of them presses once and not
+ * again and again. Two neighbouring directions press together on a diagonal. The travel is the
+ * raw axis, 0 to 32767.
+ */
+#define NK_SECOND_STICK_DEFAULT_DEADZONE 9831   /* 30% */
+#define NK_SECOND_STICK_DEFAULT_THRESHOLD 16384 /* 50% */
+/* The furthest press point, 70%: a stick pushed to a corner reaches about 71% both ways, so every
+ * diagonal can press two. A file's higher one is read as this, its dead zone then as 65% at most. */
+#define NK_SECOND_STICK_THRESHOLD_MAX 22937
+#define NK_SECOND_STICK_DEADZONE_MAX 21299
+
+typedef struct {
+    uint8_t control[NK_PSP_STICK_DIR_COUNT]; /* the PSP button + 1 (NkPspButton), 0: none */
+    int16_t deadzone;                        /* 0 or more, below the threshold */
+    int16_t threshold;                       /* 1 to NK_SECOND_STICK_THRESHOLD_MAX */
+} NkSecondStick;
+
+/* What one source (the stick, or the mouse) holds from one poll to the next. */
+typedef struct {
+    uint8_t held;       /* one bit per NkPspStickDir */
+    bool wait_centre;   /* nothing presses until the source was within the dead zone once */
+} NkSecondStickState;
+
+/* The order is also the button number in saved layouts. Pause stays fixed. */
+typedef enum {
+    NK_TOUCH_ZONE_L,
+    NK_TOUCH_ZONE_R,
+    NK_TOUCH_ZONE_SELECT,
+    NK_TOUCH_ZONE_START,
+    NK_TOUCH_ZONE_TRIANGLE,
+    NK_TOUCH_ZONE_CROSS,
+    NK_TOUCH_ZONE_SQUARE,
+    NK_TOUCH_ZONE_CIRCLE,
+    NK_TOUCH_ZONE_DPAD,
+    NK_TOUCH_ZONE_STICK,
+    NK_TOUCH_ZONE_PAUSE,
+    NK_TOUCH_ZONE_COUNT
+} NkTouchZoneId;
+
+enum { NK_TOUCH_MIN_SIZE = 60, NK_TOUCH_MAX_SIZE = 150 };
+typedef struct {
+    int x, y; /* centre in thousandths of the safe pad area */
+    int size; /* percent of the default size, zero keeps the whole default zone */
+} NkTouchButton;
+
+typedef struct {
+    NkTouchButton button[NK_TOUCH_ZONE_PAUSE];
+} NkTouchLayout;
 
 /**
  * Versioned host input profile.
@@ -342,6 +456,8 @@ typedef struct {
     NkKeyBinding stick_keys[NK_PSP_STICK_DIR_COUNT]; /* host keys that push the analog stick (schema 4) */
     NkAimConfig aim; /* mouse aiming (schema 5) */
     bool touch_pad_off; /* the Android on-screen touch pad is off (schema 7; older files: on) */
+    NkTouchLayout touch[2]; /* sideways, upright. Older readers skip these optional members. */
+    NkSecondStick second_stick; /* the second stick's buttons (schema 8; older files: none) */
 } NkInputProfile;
 
 /**
@@ -569,6 +685,15 @@ NkResult nk_input_profile_file_parse_json(
 );
 
 /**
+ * The schema_version a save writes `doc` with (nk_input_profile_needs_schema: one mapping): NK_INPUT_PROFILE_SECOND_STICK_SCHEMA_VERSION when a
+ * mapping uses the second stick (nk_input_profile_uses_second_stick), else
+ * NK_INPUT_PROFILE_TOUCH_PAD_SCHEMA_VERSION when one turns the touch pad off, else
+ * NK_INPUT_PROFILE_MOUSE_BUTTONS_SCHEMA_VERSION.
+ */
+int nk_input_profile_file_needs_schema(const NkInputProfileFile *doc);
+int nk_input_profile_needs_schema(const NkInputProfile *profile);
+
+/**
  * @brief Save a whole profile document atomically (write to .tmp then rename).
  *
  * Every global mapping and per-title entry is validated first, so a refused
@@ -734,6 +859,42 @@ bool nk_aim_apply(
     uint8_t *ly
 );
 
+/* Whether a direction of the second stick may press this PSP button: every one but HOME and
+ * HOLD, which are the system's. */
+bool nk_second_stick_can_press(NkPspButton btn);
+
+/* True when a direction has a button. */
+bool nk_second_stick_has_button(const NkSecondStick *second);
+
+/* True when the mapping says anything about the second stick that is not the default, the
+ * mouse's use of it included. nk_input_profile_clear_second_stick puts the defaults back. */
+bool nk_input_profile_uses_second_stick(const NkInputProfile *profile);
+void nk_input_profile_clear_second_stick(NkInputProfile *profile);
+
+/* The host axes of the stick that does not drive the nub: the left one when either of the nub's
+ * axes is on the right stick, else the right one. */
+void nk_second_stick_axes(const NkInputProfile *profile, NkHostGamepadAxis *x, NkHostGamepadAxis *y);
+
+/* Lets go of everything. Nothing presses again until the source was back in the middle: after a
+ * focus loss or another controller, a stick still pushed is no new press. */
+void nk_second_stick_state_reset(NkSecondStickState *state);
+
+/**
+ * @brief The PSP buttons one poll of the second stick holds.
+ *
+ * `x` and `y` are the source's travel, -32768 to 32767, right and down positive. `others` are
+ * the PSP buttons every other input holds: a PSP's d-pad can't be pressed left and right, or up
+ * and down, at once, so a d-pad direction whose opposite is held is left out here. With a NULL
+ * `cfg` or `state` nothing is held.
+ */
+uint32_t nk_second_stick_buttons(
+    const NkSecondStick *cfg,
+    NkSecondStickState *state,
+    int32_t x,
+    int32_t y,
+    uint32_t others
+);
+
 /**
  * @brief Evaluate player navigation actions from host gamepad state.
  */
@@ -781,15 +942,21 @@ void nk_input_gate_apply(NkInputGate *gate, uint32_t *held, uint32_t *pressed,
  * D-pad and the stick on the left, the face buttons on the right, Select and
  * Start either side of the bottom middle.
  *
- * `aspect` is the window's width divided by its height. The layout is measured
- * in window heights, so every zone keeps its shape in pixels on any landscape
- * screen, and a drag of the same length moves the stick as far along either
- * axis. The left-hand zones keep their distance from the left edge, the
- * right-hand ones from the right edge. An aspect that is not above 0 stands for
- * the PSP screen's, NK_TOUCH_DEFAULT_ASPECT.
+ * `shape` is the window's width divided by its height, and its height on the
+ * glass. Positions are measured in window heights, so every zone keeps its shape
+ * in pixels on any screen, and a drag of the same length moves the stick as far
+ * along either axis. A window narrower than 4:3 gets a smaller pad, so that no
+ * two zones overlap (#5951). The left-hand zones keep their distance from the left edge,
+ * the right-hand ones from the right edge. An aspect that is not above 0 stands
+ * for the PSP screen's, NK_TOUCH_DEFAULT_ASPECT.
  *
- * The first finger to go down in the stick zone is the stick until it lifts,
- * wherever it moves; another finger there presses nothing. Up to
+ * The first finger to go down in the stick zone, or beside it and clear of every
+ * other zone, is the stick until it lifts, wherever it moves; another finger
+ * there presses nothing. The stick is centred where that finger lands, and its
+ * centre comes along when the finger goes past the rim, so the stick stays fully
+ * pushed that way and a turn back acts at once (#5858). A finger lets go of a
+ * button a little outside its edge; one that slides onto another button holds
+ * that one instead. Up to
  * NK_TOUCH_MAX_FINGERS fingers are tracked at once, and a further finger is
  * ignored. A DOWN for a finger already down (its UP was lost) starts that
  * finger over. A finger whose UP never comes stays down until the next DOWN
@@ -802,27 +969,36 @@ void nk_input_gate_apply(NkInputGate *gate, uint32_t *held, uint32_t *pressed,
 #define NK_TOUCH_DEFAULT_ASPECT (480.0f / 272.0f)
 
 typedef struct {
+    float aspect;       /* width divided by height */
+    float height_mm;    /* the height on the glass in millimetres, 0 when it is not known */
+} NkTouchShape;
+
+typedef struct {
     bool active;
     bool is_stick;
     int64_t finger_id;
-    float x;            /* window heights from the left edge */
-    float y;            /* window heights from the top edge */
+    int zone;           /* the zone it holds (NkTouchZoneId), NK_TOUCH_ZONE_COUNT for none */
     uint32_t buttons;
+    float cx, cy;       /* the stick finger: the stick's centre, in window heights */
+    uint8_t lx, ly;     /* and the stick bytes */
 } NkTouchFinger;
 
 typedef struct {
     NkTouchFinger fingers[NK_TOUCH_MAX_FINGERS];
+    const NkTouchLayout *layout;
 } NkTouchControls;
 
 void nk_touch_controls_init(NkTouchControls *tc);
 /* True only for a fresh press on Pause. The host consumes that finger for the menu. */
 bool nk_touch_controls_finger_down(NkTouchControls *tc, int64_t finger_id, float x, float y,
-                                   float aspect);
+                                   NkTouchShape shape);
 void nk_touch_controls_finger_motion(NkTouchControls *tc, int64_t finger_id, float x, float y,
-                                     float aspect);
+                                     NkTouchShape shape);
 void nk_touch_controls_finger_up(NkTouchControls *tc, int64_t finger_id);
 void nk_touch_controls_sample(const NkTouchControls *tc, uint32_t *out_buttons,
                               uint8_t *out_lx, uint8_t *out_ly);
+/* Whether a finger is the stick; then its centre, in window heights from the left and top edges. */
+bool nk_touch_controls_stick_centre(const NkTouchControls *tc, float *cx, float *cy);
 
 /* ---- the touch pad's zones (#4211) -------------------------------------------
  * Where each zone of the layout above lies. nk_touch_zones is the one table: the
@@ -834,31 +1010,38 @@ void nk_touch_controls_sample(const NkTouchControls *tc, uint32_t *out_buttons,
  * The pad lies in an area of the window (NkTouchArea, in any unit: the
  * presenter's is the window's pixels), the window less the strips along its
  * edges where a display cutout or the system's own gestures take the touches.
- * The layout is measured in that area's height, as it is in the window's
- * without one. The finger functions above take a finger in the area's own
- * normalised coordinates and the area's aspect: nk_touch_area_point gives
+ * The layout is measured in one length, the pad's height: the area's height,
+ * held between NK_TOUCH_PAD_MIN_MM and NK_TOUCH_PAD_MAX_MM on the glass when
+ * the area says how large it is (#5859). The finger functions above take a finger in the
+ * area's own normalised coordinates and the area's shape: nk_touch_area_point gives
  * them for a finger in the window's, so a finger in a strip outside the area
  * presses nothing.
  * -------------------------------------------------------------------------- */
 
-typedef enum {
-    NK_TOUCH_ZONE_L,
-    NK_TOUCH_ZONE_R,
-    NK_TOUCH_ZONE_SELECT,
-    NK_TOUCH_ZONE_START,
-    NK_TOUCH_ZONE_TRIANGLE,
-    NK_TOUCH_ZONE_CROSS,
-    NK_TOUCH_ZONE_SQUARE,
-    NK_TOUCH_ZONE_CIRCLE,
-    NK_TOUCH_ZONE_DPAD,
-    NK_TOUCH_ZONE_STICK,
-    NK_TOUCH_ZONE_PAUSE,
-    NK_TOUCH_ZONE_COUNT
-} NkTouchZoneId;
-
 typedef struct {
     float x, y, w, h;
+    float per_mm;       /* the area's units in a millimetre of glass, 0 when it is not known */
 } NkTouchArea;
+
+/* The pad's height on the glass, in millimetres (#5859). A phone lies between the two, and its pad
+ * is as high as its screen. A smaller screen's buttons stop shrinking, and a larger one's stop
+ * growing: a face button is 8.4 to 10.8 mm across, the stick 15.7 to 20.2 mm. */
+#define NK_TOUCH_PAD_MIN_MM 56.0f
+#define NK_TOUCH_PAD_MAX_MM 72.0f
+/* Select's and Start's middles are at most this far from the side edge, where a thumb gets to. */
+#define NK_TOUCH_MENU_REACH_MM 62.0f
+/* From this height on (600 dp, where Android's tablets begin) the middle of the top edge is out of
+ * both thumbs' reach, and Pause sits beside L. */
+#define NK_TOUCH_TABLET_MM 95.25f
+/* What a screen's height can be; a density that gives anything else is not believed. */
+#define NK_TOUCH_AREA_MIN_MM 30.0f
+#define NK_TOUCH_AREA_MAX_MM 400.0f
+
+/* Pixels in a millimetre at a display scale, where 1 is 160 pixels in an inch: Android's dp, and
+ * what SDL gives there as the display's scale. 0, not known, for a scale no screen has. */
+static inline float nk_touch_per_mm(float display_scale) {
+    return display_scale >= 0.5f && display_scale <= 8.0f ? display_scale * 160.0f / 25.4f : 0.0f;
+}
 
 typedef struct {
     bool round;         /* a disc round (cx, cy) of radius r; else the rectangle x, y, w, h */
@@ -866,14 +1049,20 @@ typedef struct {
     float x, y, w, h;   /* its bounds; a disc's are its square */
     float cx, cy, r;    /* a disc's middle and radius */
     float dead_r;       /* the D-pad: the disc of this radius in its middle presses nothing */
+    float slack;        /* how far past its edge a finger that holds it still does, always short of
+                         * the next zone; the stick: how far past its rim a finger may land on it */
 } NkTouchZone;
 
 /* What the in-game UI draws the pad from (src/rt/gpu_sdl3vk/ace_ui.h): the area in the image's
- * pixels, the buttons fingers hold, and the stick's bytes (128, 128 at rest). */
+ * pixels, the buttons fingers hold, the stick's bytes (128, 128 at rest), and while a finger is
+ * the stick its centre in the image's pixels, where the stick is drawn then. */
 typedef struct {
     NkTouchArea area;
+    const NkTouchLayout *layout;
     uint32_t pressed;
     uint8_t lx, ly;
+    bool stick_down;
+    float stick_x, stick_y;
 } NkTouchPadView;
 
 static inline NkTouchZone nk_touch_zone_disc_(uint32_t buttons, float cx, float cy, float r,
@@ -889,6 +1078,7 @@ static inline NkTouchZone nk_touch_zone_disc_(uint32_t buttons, float cx, float 
     z.w = 2.0f * z.r;
     z.h = 2.0f * z.r;
     z.dead_r = 0.0f;
+    z.slack = 0.0f;
     return z;
 }
 
@@ -905,37 +1095,61 @@ static inline NkTouchZone nk_touch_zone_rect_(uint32_t buttons, float x, float y
     z.cy = y + 0.5f * h;
     z.r = 0.0f;
     z.dead_r = 0.0f;
+    z.slack = 0.0f;
     return z;
 }
 
-/* The zones of a pad in `area`, in its unit. The layout in area heights: L and R this wide from
- * their edge and this tall from the top; the D-pad and the stick placed from the left edge, the
- * face buttons' diamond (each button its arm from the middle) from the right edge; Select and
- * Start from near the middle to far from it on either side, from their top down to the bottom
- * edge. An area that is not above 0 high or wide gives the PSP screen's shape at unit height. */
+/* The zones of a pad in `area`, in its unit. The layout in pad heights, u: L and R this wide from
+ * their edge and this tall from the pad's top; the D-pad and the stick placed from the left edge,
+ * the face buttons' diamond (each button its arm from the middle) from the right edge; Select and
+ * Start from near the middle to far from it on either side. All but L, R and Pause are placed from
+ * the pad's bottom edge. An area that is not above 0 high or wide gives the PSP screen's shape at
+ * unit height. */
 static inline void nk_touch_zones(const NkTouchArea *area, NkTouchZone out[NK_TOUCH_ZONE_COUNT]) {
     const float shoulder_w = 0.30f, shoulder_h = 0.18f;
-    const float dpad_x = 0.26f, dpad_y = 0.45f, dpad_r = 0.12f, dpad_dead_r = 0.02f;
-    const float stick_x = 0.26f, stick_y = 0.78f, stick_r = 0.14f;
-    const float face_x = 0.26f, face_y = 0.56f, face_arm = 0.15f, face_r = 0.075f;
-    const float menu_near = 0.04f, menu_far = 0.22f, menu_top = 0.84f;
-    NkTouchArea a = {0.0f, 0.0f, NK_TOUCH_DEFAULT_ASPECT, 1.0f};
+    const float dpad_x = 0.26f, dpad_y = 0.55f, dpad_r = 0.12f, dpad_dead_r = 0.02f;
+    const float stick_x = 0.26f, stick_y = 0.22f, stick_r = 0.14f;
+    const float face_x = 0.26f, face_y = 0.44f, face_arm = 0.15f, face_r = 0.075f;
+    const float menu_near = 0.04f, menu_far = 0.22f, menu_h = 0.16f;
+    const float let_go = 0.03f, stick_land = 0.12f;
+    /* The pad fits its area with a gap between any two zones: it is at most this much higher than
+     * the area (the D-pad then comes up towards L), and the area at least this many pad heights
+     * wide (Select would reach the stick). */
+    const float squeeze = 0.90f, narrowest = 1.32f;
+    NkTouchArea a = {0.0f, 0.0f, NK_TOUCH_DEFAULT_ASPECT, 1.0f, 0.0f};
     if (area && area->w > 0.0f && area->h > 0.0f) a = *area;
-    const float u = a.h;
-    const float left = a.x, top = a.y, right = a.x + a.w, middle = a.x + 0.5f * a.w;
-    const float face_cx = right - face_x * u, face_cy = top + face_y * u;
+    const float mm = a.per_mm > 0.0f && a.h >= NK_TOUCH_AREA_MIN_MM * a.per_mm &&
+                     a.h <= NK_TOUCH_AREA_MAX_MM * a.per_mm ? a.per_mm : 0.0f;
+    float u = a.h;
+    if (mm > 0.0f && u < NK_TOUCH_PAD_MIN_MM * mm) u = NK_TOUCH_PAD_MIN_MM * mm;
+    if (mm > 0.0f && u > NK_TOUCH_PAD_MAX_MM * mm) u = NK_TOUCH_PAD_MAX_MM * mm;
+    if (u > a.h / squeeze) u = a.h / squeeze;
+    if (u > a.w / narrowest) u = a.w / narrowest;
+    /* On a screen higher than the largest pad, the pad sits low, where the hands hold the device,
+     * and a little up from the edge for the thumbs. On any other, L and R stay at the top edge. */
+    const float spare = mm > 0.0f && a.h > NK_TOUCH_PAD_MAX_MM * mm ? a.h - u : 0.0f;
+    const float lift = 0.2f * spare < 0.15f * u ? 0.2f * spare : 0.15f * u;
+    const float left = a.x, right = a.x + a.w, middle = a.x + 0.5f * a.w;
+    const float top = a.y + spare - lift, bottom = a.y + a.h - lift;
+    const float face_cx = right - face_x * u, face_cy = bottom - face_y * u;
     out[NK_TOUCH_ZONE_L] = nk_touch_zone_rect_(NK_PSP_BTN_LTRIGGER_BIT, left, top, shoulder_w * u,
                                                shoulder_h * u);
     out[NK_TOUCH_ZONE_R] = nk_touch_zone_rect_(NK_PSP_BTN_RTRIGGER_BIT, right - shoulder_w * u,
                                                top, shoulder_w * u, shoulder_h * u);
-    /* Pause sits between the shoulders, clear of both thumbs and the top edge. */
-    out[NK_TOUCH_ZONE_PAUSE] = nk_touch_zone_disc_(0u, middle, top + 0.5f * shoulder_h * u, 0.065f, u);
-    out[NK_TOUCH_ZONE_SELECT] = nk_touch_zone_rect_(NK_PSP_BTN_SELECT_BIT, middle - menu_far * u,
-                                                    top + menu_top * u, (menu_far - menu_near) * u,
-                                                    (1.0f - menu_top) * u);
-    out[NK_TOUCH_ZONE_START] = nk_touch_zone_rect_(NK_PSP_BTN_START_BIT, middle + menu_near * u,
-                                                   top + menu_top * u, (menu_far - menu_near) * u,
-                                                   (1.0f - menu_top) * u);
+    /* Pause sits between the shoulders, clear of both thumbs and the top edge; on a tablet beside
+     * L, with room between them. */
+    const float pause_x = mm > 0.0f && a.h >= NK_TOUCH_TABLET_MM * mm ? left + 0.515f * u : middle;
+    out[NK_TOUCH_ZONE_PAUSE] = nk_touch_zone_disc_(0u, pause_x, top + 0.5f * shoulder_h * u, 0.065f, u);
+    /* Select's and Start's middles, as far from the middle of the area, or nearer the thumbs. */
+    const float menu_w = (menu_far - menu_near) * u;
+    float menu_x = 0.5f * a.w - 0.5f * (menu_far + menu_near) * u;
+    if (mm > 0.0f && menu_x > NK_TOUCH_MENU_REACH_MM * mm) menu_x = NK_TOUCH_MENU_REACH_MM * mm;
+    out[NK_TOUCH_ZONE_SELECT] = nk_touch_zone_rect_(NK_PSP_BTN_SELECT_BIT,
+                                                    left + menu_x - 0.5f * menu_w,
+                                                    bottom - menu_h * u, menu_w, menu_h * u);
+    out[NK_TOUCH_ZONE_START] = nk_touch_zone_rect_(NK_PSP_BTN_START_BIT,
+                                                   right - menu_x - 0.5f * menu_w,
+                                                   bottom - menu_h * u, menu_w, menu_h * u);
     out[NK_TOUCH_ZONE_TRIANGLE] = nk_touch_zone_disc_(NK_PSP_BTN_TRIANGLE_BIT, face_cx,
                                                       face_cy - face_arm * u, face_r, u);
     out[NK_TOUCH_ZONE_CROSS] = nk_touch_zone_disc_(NK_PSP_BTN_CROSS_BIT, face_cx,
@@ -946,30 +1160,148 @@ static inline void nk_touch_zones(const NkTouchArea *area, NkTouchZone out[NK_TO
                                                     face_cy, face_r, u);
     out[NK_TOUCH_ZONE_DPAD] = nk_touch_zone_disc_(NK_PSP_BTN_UP_BIT | NK_PSP_BTN_DOWN_BIT |
                                                       NK_PSP_BTN_LEFT_BIT | NK_PSP_BTN_RIGHT_BIT,
-                                                  left + dpad_x * u, top + dpad_y * u, dpad_r, u);
+                                                  left + dpad_x * u, bottom - dpad_y * u, dpad_r, u);
     out[NK_TOUCH_ZONE_DPAD].dead_r = dpad_dead_r * u;
-    out[NK_TOUCH_ZONE_STICK] = nk_touch_zone_disc_(0u, left + stick_x * u, top + stick_y * u,
+    out[NK_TOUCH_ZONE_STICK] = nk_touch_zone_disc_(0u, left + stick_x * u, bottom - stick_y * u,
                                                    stick_r, u);
+    for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++) out[i].slack = let_go * u;
+    out[NK_TOUCH_ZONE_PAUSE].slack = 0.0f;   /* a press, never held */
+    out[NK_TOUCH_ZONE_STICK].slack = stick_land * u;
+}
+
+/* Apply the same limits in the editor, the painter and the finger path. The largest
+ * button is 0.45 pad heights wide. There is always room to the right of Pause. */
+static inline void nk_touch_apply_layout_(const NkTouchArea *a, const NkTouchLayout *layout,
+                                          NkTouchZone out[NK_TOUCH_ZONE_COUNT]) {
+    if (!layout || !a || a->w <= 0 || a->h <= 0) return;
+    const NkTouchZone *pause = &out[NK_TOUCH_ZONE_PAUSE];
+    const float gap = pause->r * 0.2f;
+    for (int i = 0; i < NK_TOUCH_ZONE_PAUSE; ++i) {
+        const NkTouchButton b = layout->button[i];
+        if (!b.size) continue;
+        NkTouchZone *z = &out[i];
+        const float scale = b.size * 0.01f;
+        z->w *= scale;
+        z->h *= scale;
+        z->r *= scale;
+        z->dead_r *= scale;
+        z->slack *= scale;
+        z->x = a->x + a->w * (b.x * 0.001f) - z->w * 0.5f;
+        z->y = a->y + a->h * (b.y * 0.001f) - z->h * 0.5f;
+        if (z->x < a->x) z->x = a->x;
+        if (z->y < a->y) z->y = a->y;
+        if (z->x + z->w > a->x + a->w) z->x = a->x + a->w - z->w;
+        if (z->y + z->h > a->y + a->h) z->y = a->y + a->h - z->h;
+        const float left = pause->x - gap - z->w, right = pause->x + pause->w + gap;
+        if (z->x > left && z->x < right && z->y < pause->y + pause->h + gap &&
+            z->y + z->h > pause->y - gap) {
+            z->x = left >= a->x && z->x - left < right - z->x ? left : right;
+        }
+        z->cx = z->x + z->w * 0.5f;
+        z->cy = z->y + z->h * 0.5f;
+    }
+}
+
+static inline void nk_touch_layout_zones(const NkTouchArea *a, const NkTouchLayout *layout,
+                                         NkTouchZone out[NK_TOUCH_ZONE_COUNT]) {
+    nk_touch_zones(a, out);
+    nk_touch_apply_layout_(a, layout, out);
+}
+
+/* Android Back exclusions, four pixel coordinates per zone. The default D-pad
+ * rim is the furthest in of the old edge controls (0.14 pad heights). Measure
+ * from the safe edge, then extend across the gesture strip to the window edge.
+ * View.setSystemGestureExclusionRects waives the 200 dp height limit while
+ * SDL keeps the navigation bar hidden in sticky immersive mode. */
+enum { NK_TOUCH_EDGE_INTS = 4 * NK_TOUCH_ZONE_COUNT };
+static inline int nk_touch_edges(const NkTouchArea *a, float w, float h,
+                                 const NkTouchLayout layouts[2], int edges[NK_TOUCH_EDGE_INTS]) {
+    if (a->w <= 0 || a->h <= 0) return 0;
+    NkTouchZone zones[NK_TOUCH_ZONE_COUNT];
+    nk_touch_zones(a, zones);
+    const float left = zones[NK_TOUCH_ZONE_DPAD].x;
+    const float right = a->x + a->w - (left - a->x);
+    nk_touch_apply_layout_(a, &layouts[h > w], zones);
+    int n = 0;
+    for (int i = 0; i < NK_TOUCH_ZONE_COUNT; ++i) {
+        const NkTouchZone z = zones[i];
+        const float end = z.x + z.w, bottom = z.y + z.h;
+        if (z.x > left && end < right) continue;
+        /* Round the nonnegative bounds out to whole pixels. */
+        edges[n++] = z.x <= left ? 0 : (int)z.x;
+        edges[n++] = (int)z.y;
+        edges[n++] = end >= right ? (int)w : (int)end + (end > (int)end);
+        edges[n++] = (int)bottom + (bottom > (int)bottom);
+    }
+    return n;
 }
 
 /* A finger at (x, y) in the normalised coordinates of a window win_w x win_h (in the area's
- * unit), in the area's normalised coordinates, with the area's aspect: what the finger
+ * unit), in the area's normalised coordinates, with the area's shape: what the finger
  * functions above take. A NULL or empty area is the whole window. */
 static inline void nk_touch_area_point(const NkTouchArea *area, float win_w, float win_h,
                                        float x, float y, float *out_x, float *out_y,
-                                       float *out_aspect) {
-    NkTouchArea a = {0.0f, 0.0f, win_w, win_h};
+                                       NkTouchShape *out_shape) {
+    NkTouchArea a = {0.0f, 0.0f, win_w, win_h, 0.0f};
+    out_shape->aspect = 0.0f;
+    out_shape->height_mm = 0.0f;
     if (area && area->w > 0.0f && area->h > 0.0f) a = *area;
     if (a.w <= 0.0f || a.h <= 0.0f) {
         *out_x = x;
         *out_y = y;
-        *out_aspect = 0.0f;
         return;
     }
     *out_x = (x * win_w - a.x) / a.w;
     *out_y = (y * win_h - a.y) / a.h;
-    *out_aspect = a.w / a.h;
+    out_shape->aspect = a.w / a.h;
+    out_shape->height_mm = a.per_mm > 0.0f ? a.h / a.per_mm : 0.0f;
 }
+
+/* -----------------------------------------------------------------------------
+ * Controllers SDL has no layout for (#2576)
+ *
+ * <config>/gamecontrollerdb.txt holds one mapping a line in the text format SDL documents for
+ * SDL_AddGamepadMapping: "GUID,name,a:b0,...,platform:Windows,". The Controls page writes it, and
+ * a person may put lines of their own in it, so it may hold anything. The launcher and the game
+ * read it at start, and only when it exists: with no file, SDL's mapping functions are never
+ * called. SDL itself is the caller's (nk_input_profile.c knows none).
+ * -------------------------------------------------------------------------- */
+
+#define NK_PAD_MAPPINGS_FILE "gamecontrollerdb.txt"
+#define NK_PAD_MAPPINGS_MAX_BYTES (4L * 1024L * 1024L)
+/* The longest line handed to SDL, with its end. A line of every button and axis is under 700. */
+#define NK_PAD_MAPPING_LINE_MAX 2048
+/* The refused lines the log names one by one; the rest are counted. */
+#define NK_PAD_MAPPINGS_REFUSALS_NAMED 8
+
+/* <config>/gamecontrollerdb.txt. */
+NkResult nk_pad_mappings_path(char *out_path, size_t out_path_sz);
+
+/* Gives one line to SDL (SDL_AddGamepadMapping): NULL when it took it, else why not. */
+typedef const char *(*NkPadMappingAdd)(void *user, const char *line);
+
+/* Reads the file and gives `add` each mapping for `platform` (SDL_GetPlatform's name) or for no
+ * named platform, in the file's order. Blank lines, comments (#) and other platforms' lines are
+ * passed over. `log` gets a line, after `log_prefix`, for each line refused here or by SDL, by its
+ * number. The count taken; 0, with `add` never called and nothing logged, when there is no file;
+ * -1 when the file is too large, no regular file or not readable, which is logged. */
+int nk_pad_mappings_load(const char *path, const char *platform, NkPadMappingAdd add, void *user,
+                         FILE *log, const char *log_prefix);
+
+/* `text` with `line` in place of the first mapping of the same GUID for the same platform and
+ * without any later one, or with `line` at its end. Every other byte stays: comments, other
+ * controllers, other platforms and the file's own line ends. NULL when `line` has no GUID or name
+ * or memory ran out; the caller frees it. */
+char *nk_pad_mappings_replace(const char *text, size_t text_len, const char *line, size_t *out_len);
+
+/* Writes `line` into the file as nk_pad_mappings_replace does. The new file takes the old one's
+ * place only once it is whole on disk; a file that cannot be read stays as it is, and `diag_buf`
+ * says why. */
+NkResult nk_pad_mappings_save(const char *path, const char *line, char *diag_buf,
+                              size_t diag_buf_sz);
+
+/* Whether the file has a mapping of this GUID for `platform`: a controller set up here before. */
+bool nk_pad_mappings_has(const char *path, const char *guid, const char *platform);
 
 #ifdef __cplusplus
 }

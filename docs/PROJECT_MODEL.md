@@ -93,18 +93,17 @@ See [`LLE_FIDELITY_ARCHITECTURE.md`](LLE_FIDELITY_ARCHITECTURE.md) for the fidel
 The project intends to:
 
 - keep publishing Windows releases with build provenance attestations, as v0.0.1 (2026-10-28) and v0.0.2 did;
-- broaden title support through generic fixes rather than per-title patches
-  ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). PAC-MAN Championship Edition reaches
+- broaden title support through generic fixes rather than per-title patches. PAC-MAN Championship Edition reaches
   its menu, plays a stage, and saves, closes and resumes in the native player with no title-specific branch
   or HLE override ([#1126](https://github.com/Jstar269/nakagawa-recomp/issues/1126), met 2026-10-28);
 - extend the [title qualification route](TITLE_TESTING.md) past boot, so menus, gameplay, saving, loading, movies,
   rendering and recovery are each reported, and a stage that was not proven reads `NOT_RUN`, `BLOCKED` or `SKIP`.
   Retail titles stay local-only: a run on a user's own game is recorded outside the public tree, and only a
   public-safe summary is published;
-- deliver one-click play from a PSP ISO the user owns, without the developer toolchain
-  ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)), within the lawful-input and fail-closed rules;
+- deliver one-click play from a PSP ISO the user owns, without the developer toolchain, within the lawful-input
+  and fail-closed rules;
 - move more of the runtime from high-level emulation to low-level emulation, measured against a physical PSP;
-- take the Linux and Android player builds, which exist as development builds, to full support ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306),
+- take the Linux and Android player builds, which are Experimental in v0.1.0, to full support ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306),
   [#360](https://github.com/Jstar269/nakagawa-recomp/issues/360); see [LINUX_DEVELOPMENT.md](LINUX_DEVELOPMENT.md) and
   [ANDROID_DEVELOPMENT.md](ANDROID_DEVELOPMENT.md)) and bring the player to macOS
   ([#329](https://github.com/Jstar269/nakagawa-recomp/issues/329)).
@@ -169,10 +168,9 @@ The repository ships source code, documentation and the notices listed in
 firmware files, keys bound to a console or a user, or private traces; its only
 key material is the public game-decryption tables PPSSPP also ships
 (`src/core/nk_psp_builtin_keys.c`). The user supplies the game
-files. Nakagawa decrypts the user's own disc locally with built-in tables and is built to refuse PSP system software
-([how](SETUP.md#encrypted-executables)). The rules also allow the user's own firmware, decrypted and kept on the
-user's machine as PPSSPP 2.0 does ([Your own firmware](SETUP.md#your-own-firmware)); the code does not support it
-yet. This section is not
+files. [Game decryption](SETUP.md#encrypted-executables) is built to refuse PSP system software.
+PPSSPP 2.0 can run firmware its user installs. Nakagawa currently only
+[imports fonts from the user's own updater](SETUP.md#your-own-firmware). This section is not
 legal advice. Check the rules where you live.
 
 The project's operational rules are:
@@ -216,10 +214,10 @@ Windows program. It doesn't include any game.
 
 - **No game data in this repository.** There are no game files, no code generated from a game, no keys tied to a
   console, no PSP firmware and none of the PSP's system fonts. The only keys here come from the public
-  decryption tables PPSSPP also ships ([credits](../CREDITS.md)). Nakagawa is built to refuse PSP system software
-  today. The project's rules now allow using your own firmware on your own computer, as PPSSPP 2.0 does; that
-  support is not built yet ([#4143](https://github.com/Jstar269/nakagawa-recomp/issues/4143)).
-  The development version (`main`) refuses those files by tag, by form and, in a disc image, by path, and since
+  decryption tables PPSSPP also ships ([credits](../CREDITS.md)). The Experimental
+  [font importer](SETUP.md#your-own-firmware) runs only when you ask. Running firmware is still planned
+  ([#4143](https://github.com/Jstar269/nakagawa-recomp/issues/4143)).
+  Game decryption refuses system software by tag, by form and, in a disc image, by path, and since
   2026-11-19 carries no key for the tags on its refusal list, except two user-module tags that the library modules
   games ship on their own disc also carry, which it opens only for a file it reads from that disc
   ([how](SETUP.md#encrypted-executables)). The v0.0.4 download is the first release with that change; the
@@ -280,7 +278,7 @@ under the GPL 2.0 (and later), and its files carry their own notices. It works o
 ([network use](SETUP.md#network-use)).
 
 For general PSP play on a PC, phone or handheld, especially if you want save states, **use PPSSPP.**
-Nakagawa is an experimental pre-release with one playable retail game.
+Nakagawa is a work in progress with one playable retail game.
 
 ## How it differs
 
@@ -292,7 +290,7 @@ game from your own disc: Nakagawa includes no games, game data, firmware or syst
 
 | Approach | How the game runs | Which games | What you get |
 | :--- | :--- | :--- | :--- |
-| **Nakagawa Recomp** | Its code is translated into C on your PC, ahead of time, and compiled into a native program. | The same steps for every disc: import, build, play. Most games are untested or stop early, usually naming what is missing. One retail game is playable so far. | **Authentic** play as released, **Enhanced** options for any game (supersampling, texture packs, Widescreen and more), and **Ace** packages for one game at a time. |
+| **Nakagawa Recomp** | Its code is translated into C on your own device, ahead of time, and compiled into a native program. | The same steps for every disc: import, build, play. Most games are untested or stop early, usually naming what is missing. One retail game is playable so far. | **Authentic:** The original game, as close to a real PSP as possible. **Enhanced:** The same game, looking, sounding and running better. **Ace:** Improvements made for this one game. |
 | Recompiled port of one game | Also translated ahead of time, in a project made for that one game. | One game per project. | Whatever its authors build, including deep changes to the game. |
 | Emulator such as PPSSPP | The game's code is translated or interpreted while it runs (as of PPSSPP 2.0, every JIT is IR-based). | Compatibility varies by game. Check [PPSSPP's compatibility reports](https://report.ppsspp.org/games). | Save states, online and ad hoc play, upscaling, texture packs and more. As of PPSSPP 2.0, it can also run a firmware its user installs: the XMB, PS1 games through the firmware's emulator, and UMD Video and UMD Music discs. |
 
@@ -303,7 +301,7 @@ game from your own disc: Nakagawa includes no games, game data, firmware or syst
 Nakagawa translates the game's machine code into C ahead of time and compiles it together with a runtime that stands
 in for the PSP's system software, graphics and sound. The player is written in C with SDL3 and Vulkan.
 
-- **Authentic** is the default play mode. **Enhanced** offers options
+- Every game starts in **Authentic**. **Enhanced** offers options
   such as texture filtering, Smooth motion (for games that run at 30 FPS), Widescreen (for 3D
   scenes) and sharper enlarging with AMD FSR 1, and each one can be turned off.
 - When a game needs something Nakagawa doesn't support, it usually stops and names the missing piece, but not
@@ -312,11 +310,8 @@ in for the PSP's system software, graphics and sound. The player is written in C
   own open fonts ([#313](https://github.com/Jstar269/nakagawa-recomp/issues/313)) unless you import the fonts from
   your own PSP in Settings > **PSP FONTS** (from a source checkout, `python tools/nk_cli.py fonts import <folder>`
   also works; [how to copy them](SETUP.md#copying-the-fonts-from-your-psp)).
-- The player works offline, and every connection it can make is opt-in and off by default. In v0.0.4 those are
-  fetching build tools when they aren't already present, checking for a newer version when you ask, and the
-  features new since v0.0.3: achievements, cover art, online play and a cheat database download. v0.0.4 doesn't
-  download updates itself, and links to the release page instead. [Network use](SETUP.md#network-use) lists
-  each connection, the host it reaches and when.
+- The player works offline, and every connection it can make is opt-in and off by default.
+  [Network use](SETUP.md#network-use) lists each connection, the host it reaches and when.
 
 [`docs/ARCHITECTURE.md`](ARCHITECTURE.md#pipeline) describes the pipeline, and
 [`docs/CODE_TOUR.md`](CODE_TOUR.md) follows one game through the code.

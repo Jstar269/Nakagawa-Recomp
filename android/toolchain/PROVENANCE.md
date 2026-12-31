@@ -38,7 +38,7 @@ What the archive holds:
 - headers, laid out as the NDK lays them out: bionic's, the kernel's (`asm-arm64/asm` under
   `aarch64-linux-android/asm`), `android/log.h`, and the Vulkan headers;
 - crt objects (`crtbegin_dynamic.o`, `crtbegin_so.o`, `crtend_android.o`, `crtend_so.o`, `crt_pad_segment.o`)
-  compiled from bionic's sources by the project's clang;
+  compiled from bionic's sources by the host clang;
 - stub shared libraries generated from the symbol files: `libc.so`, `libm.so` and `libdl.so` versioned, and `liblog.so`,
   `libandroid.so` and `libvulkan.so` unversioned, as the NDK ships them. A stub holds only symbol definitions; the
   device's own libraries run.
@@ -56,11 +56,36 @@ matched the NDK r30 arm64 stubs in every exported name, type and binding from AP
 | --- | --- | --- | --- |
 | [LLVM](https://github.com/llvm/llvm-project) | `llvmorg-23.1.8`, release tarball `llvm-project-23.1.8.src.tar.xz`, SHA-256 `3c29e3e3f31b01df916fabbbf3590bb1901e6e88f96daa1891f9722a33916433` | clang and lld (AArch64 target only); compiler-rt builtins, libunwind, libc++abi and libc++, all static | Apache-2.0 WITH LLVM-exception |
 
-`tools/android_toolchain.py` checks the tarball's SHA-256 and builds the same source three times. First it builds a
-host clang and lld with the build machine's C++ compiler (MSYS2 GCC on Windows). That host clang then builds the
-runtimes for `aarch64-linux-android29`. Last, it builds the device's clang and lld, linked against those runtimes. The
-build refuses a device binary that holds the NDK's libc++, whose symbols are in `std::__ndk1`. The device clang needs
-only `libc.so`, `libm.so` and `libdl.so`.
+`tools/android_toolchain.py` checks the source tarball's SHA-256. By default the build machine's C++ compiler
+(MSYS2 GCC on Windows) builds the host tools from that source. This needs no host archive or host pin.
+On either route the host clang builds the runtimes for `aarch64-linux-android29`, then the device clang and lld
+linked against them. The build refuses a device binary that holds the NDK's libc++ (`std::__ndk1`).
+The device clang needs only `libc.so`, `libm.so` and `libdl.so`.
+
+### Optional host compiler
+
+The [llvmorg-23.1.8 release](https://github.com/llvm/llvm-project/releases/tag/llvmorg-23.1.8) lists Linux x64
+in XZ and Zstandard formats. Its Windows builds are ARM64 only as of 29 December 2026. Windows x64 stays on
+the source route until LLVM publishes a matching archive. The kit accepts the Linux x64 XZ archive with
+`--host-prebuilt` (Apache-2.0 WITH LLVM-exception).
+
+| File | SHA-256 |
+| --- | --- |
+| `LLVM-23.1.8-Linux-X64.tar.xz` | `086f7f95f2273575072ad9adaabb5336eaa81ea3a9636543c08ef956de4e3d9e` |
+| `LLVM-23.1.8-Linux-X64.tar.xz.jsonl` | `ef3e55f5b900357a85d9bc39f62096d9079079573d32b7ae25dbfebbff7dae09` |
+
+The driver checks both hashes and uses `gh attestation verify` to check that LLVM's
+`llvm/llvm-project/.github/workflows/release-binaries.yml` signed the archive for `refs/tags/llvmorg-23.1.8`.
+If verification fails or cannot run, the build stops before unpacking the host archive.
+
+- The archive supplies `clang` (a link to `clang-23`), `clang++`, `lld`, `ld.lld`, `llvm-ar`, `llvm-ranlib`,
+  `llvm-nm`, `llvm-strip`, `llvm-objcopy`, `llvm-readobj`, `llvm-readelf` and clang's resource headers.
+- It has `llvm-tblgen` and `clang-tblgen` but lacks `llvm-min-tblgen`. The build machine compiles all three
+  from the pinned source for the device build.
+- The host programs stay on the PC. The APK's clang headers come from the device build.
+  `toolchain-manifest.json` records the optional archive name and both hashes under `host_prebuilt`.
+
+### Staged files
 
 What the APK carries, from `tools/android_toolchain.py`'s staging step:
 

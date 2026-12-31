@@ -41,8 +41,9 @@ uint32_t nk_ui_repeat_interval_ms(const NkUiRepeatConfig *config, NkUiRepeatRate
 /* Input model                                                          */
 /* ------------------------------------------------------------------ */
 
-/* Logical buttons every device maps onto. Confirm is positional SOUTH, Back is EAST,
-   Options is WEST and Details is NORTH, whatever the pad prints on them. */
+/* Logical buttons every device maps onto. On a pad they are positions, whatever it prints on
+   them: Confirm is SOUTH and Back is EAST, or the other way round with
+   nk_ui_input_set_confirm_east; Options is WEST and Details is NORTH. */
 typedef enum {
     NK_UI_BTN_UP = 0,
     NK_UI_BTN_DOWN,
@@ -98,6 +99,7 @@ typedef struct {
     uint32_t dir_seq[4];       /* press order of the held directions */
     uint32_t seq;
     NkUiNavDir stick_dir;
+    bool sticks_held;          /* nk_ui_input_hold_sticks */
     float scroll_push;         /* the right stick past its dead zone, and the pad holding it */
     int scroll_device;
     bool repeating;
@@ -106,6 +108,9 @@ typedef struct {
     int repeat_device;
     NkUiPadFamily repeat_family;
     bool have_device;
+    /* Set by the owner after nk_ui_input_init: this device has a controller built in (#5109),
+       so with no input used yet and no pad reported the prompts name its buttons. */
+    bool pad_first;
     int last_device;
     NkUiPadFamily last_family;
     bool have_pointer;
@@ -118,12 +123,20 @@ typedef struct {
     int pad_ids[NK_UI_INPUT_MAX_PADS];       /* connected pads, oldest first */
     NkUiPadFamily pad_families[NK_UI_INPUT_MAX_PADS];
     size_t pad_count;
+    bool confirm_east;         /* a pad's east button confirms and its south one goes back */
 } NkUiInput;
 
 void nk_ui_input_init(NkUiInput *input);
 void nk_ui_input_set_repeat_rate(NkUiInput *input, NkUiRepeatRate rate);
 /* Releases everything held (focus loss, pad removed): no stale repeat survives. */
 void nk_ui_input_reset(NkUiInput *input);
+/* Which face button of a pad confirms in Nakagawa's own menus: south (false, the default) or
+   east; the other one goes back (#2576). Keys, the system's Back and a remote's keys stay as
+   they are. When the choice changes, a Confirm or Back held down is let go: a pad's button does
+   the other job from now on, so the release still to come must not end, and a stuck press must
+   not swallow, a press made after the change. Writes the NK_UI_EV_ACTIVATE release of a held
+   Confirm. */
+size_t nk_ui_input_set_confirm_east(NkUiInput *input, bool east, NkUiEvent *out, size_t cap);
 
 /* Every function below writes at most `cap` events to `out` and returns the count.
    Presses carry down=true. Releases are reported only for NK_UI_EV_ACTIVATE (down=false),
@@ -140,6 +153,11 @@ size_t nk_ui_input_button(NkUiInput *input, NkUiInputButton button, bool down,
 size_t nk_ui_input_stick(NkUiInput *input, float x, float y, int device,
                          NkUiPadFamily family, double now_s,
                          NkUiEvent *out, size_t cap);
+/* While `hold` is true the page reads the sticks itself: they press no direction and start no
+   scroll, but are still followed, so one let go meanwhile is known to be let go. A direction
+   the stick held when the hold began ends there, and comes back only when the stick is pushed
+   again. Buttons and keys work as always. */
+void nk_ui_input_hold_sticks(NkUiInput *input, bool hold, double now_s);
 /* The right stick's vertical axis, down positive, in [-1, 1]: emits NK_UI_EV_SCROLL when the
    push past NK_UI_STICK_SCROLL_DEAD changes, scaled so it starts from 0 there. The stick
    leaving its rest makes its pad the active input. While one pad holds it, another pad's
@@ -151,10 +169,13 @@ size_t nk_ui_input_scroll(NkUiInput *input, float y, int device, NkUiPadFamily f
    event whose down is true while the previous event's was false. Hover never focuses. */
 size_t nk_ui_input_pointer(NkUiInput *input, float x, float y, bool down,
                            NkUiEvent *out, size_t cap);
-/* A finger or pen press or release at x, y (logical px): the NK_UI_EV_POINTER a click
+/* A finger press or release at x, y (logical px): the NK_UI_EV_POINTER a click
    makes, and touch becomes the active input (nk_ui_input_touch_active). */
 size_t nk_ui_input_touch(NkUiInput *input, float x, float y, bool down,
                          NkUiEvent *out, size_t cap);
+/* A pen uses touch prompts too, but can hover after release. */
+size_t nk_ui_input_pen(NkUiInput *input, float x, float y, bool down,
+                       NkUiEvent *out, size_t cap);
 /* The system's Back (Android's back button or gesture): NK_UI_EV_BACK on the press, from
    the input that is active, which stays active, so Back after a tap keeps the touch
    prompts and Back after a pad press keeps the pad's. */
@@ -178,6 +199,9 @@ size_t nk_ui_input_device_change(NkUiInput *input, int device, NkUiPadFamily fam
 /* Repeat events that are due at now_s (NK_UI_EV_NAV with repeat=true). Call once per
    frame; a long stall coalesces instead of flooding. */
 size_t nk_ui_input_poll(NkUiInput *input, double now_s, NkUiEvent *out, size_t cap);
+/* The held direction repeats no more until it is pressed again: another page took the place
+   of the one it was pressed on. */
+void nk_ui_input_end_repeat(NkUiInput *input);
 /* When the next repeat is due; false when nothing is held. */
 bool nk_ui_input_next_wake(const NkUiInput *input, double *at_s);
 
@@ -188,11 +212,15 @@ int nk_ui_input_last_device(const NkUiInput *input);
    - the device last used (a key, a click, the wheel, a pad button or stick);
      a pad that connects counts as used, so connecting one switches at once;
    - with no device used yet, or after the last-used pad disconnects: the most
-     recently connected pad still present, else the keyboard and mouse.
+     recently connected pad still present, else the keyboard and mouse (with
+     pad_first, the letter buttons a handheld has built in).
    Pointer motion alone never switches, so a nudged mouse does not override a
    controller. Keyboard and mouse give NK_UI_PROMPT_KEYCAPS; a pad gives its
    family's set (nk_ui_prompt_style_for_family). */
 NkUiPromptStyle nk_ui_input_prompt_style(const NkUiInput *input);
+/* A touch was the last press, made where this model did not see it: the game had the input until
+   the pause menu opened. No event. */
+void nk_ui_input_touched_elsewhere(NkUiInput *input);
 /* True while a touch was the last press: the prompt bar draws its actions as buttons to
    tap (NkUiPrefs.touch). nk_ui_input_prompt_style then gives NK_UI_PROMPT_KEYCAPS, the
    keyboard and mouse set the next key would use. */
@@ -250,6 +278,12 @@ typedef enum {
     NK_UI_PROMPT_ACT_COUNT
 } NkUiPromptAction;
 
+/* The action whose glyph is the button that does `action` now: with confirm on the pad's east
+   button (NkUiPrefs.confirm_east) CONFIRM and BACK change places, in every style but the
+   keyboard's. */
+NkUiPromptAction nk_ui_prompt_face(NkUiPromptStyle style, NkUiPromptAction action,
+                                   bool confirm_east);
+
 /* The text drawn inside the glyph (a letter or a key name), or NULL when the glyph is
    pure geometry. The strings are static. */
 const char *nk_ui_prompt_text(NkUiPromptStyle style, NkUiPromptAction action);
@@ -274,8 +308,8 @@ typedef struct {
 
 /* The embedded Kenney glyph (nk_ui_assets.h name, "input-prompts/<file>.png")
    for a style and action, or NULL for NK_UI_PROMPT_NEUTRAL, which keeps its
-   project-drawn dots. Confirm and back follow the button position, as the
-   input model does: confirm is the south button, so a pad with A east shows B. */
+   project-drawn dots. CONFIRM is the south button and BACK the east one, so a pad
+   with A east shows B for CONFIRM; nk_ui_prompt_face gives the button to ask for. */
 const char *nk_ui_prompt_asset_name(NkUiPromptStyle style, NkUiPromptAction action);
 
 /* Every glyph image a host can hand nk_ui_set_prompt_images. */
@@ -312,6 +346,9 @@ typedef struct {
     int stick_device;         /* the pad whose stick values these are; it owns a held direction */
     bool trigger_down[2];     /* left, right: pressed past the stick thresholds */
     int trigger_device[2];    /* the pad holding each trigger while trigger_down is set */
+    bool finger_down;
+    uint64_t touch_id;
+    uint64_t finger_id;
     float wheel_acc_x;
     float wheel_acc_y;
 } NkUiSdlInput;
@@ -330,6 +367,14 @@ void nk_ui_sdl_input_set_event_origin(NkUiSdlInput *state, float x, float y);
 /* Converts an SDL_GetGamepadButtonLabel value (an SDL_GamepadButtonLabel) to the
    project vocabulary. Unknown values give NK_UI_LABEL_UNKNOWN. */
 NkUiButtonLabel nk_ui_sdl_button_label(int sdl_gamepad_button_label);
+/* The face button whose job `sdl_button` (an SDL_GamepadButton) of the pad `which` does in the
+   menus: SOUTH confirms and EAST goes back, so with confirm on the east button the two change
+   places (nk_ui_input_set_confirm_east). Any other button is itself, and so are the two of a
+   remote, which SDL reports as a pad with no sticks and no hat. For a host that answers a button
+   before the UI sees it. */
+int nk_ui_sdl_input_face(const NkUiSdlInput *state, uint32_t which, int sdl_button);
+/* NkUiPrefs.confirm_east for the device in use: the choice, unless a remote is that device. */
+bool nk_ui_sdl_input_confirm_east(const NkUiSdlInput *state);
 /* Translates one SDL_Event. Returns the number of events written to out (zero for an
    event this layer does not use, an OS key repeat, or the fullscreen keys F11 and
    Alt+Enter, which stay with the host). Without SDL3 it always returns zero. */

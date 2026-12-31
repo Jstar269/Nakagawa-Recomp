@@ -21,14 +21,17 @@
  * glyphs=on (sharp game text, #2110), mips=on and texpack=on (the title's texture pack, 11.3.4) do
  * not. Every other
  * key is required in v1, in any order, each once. A key or value for a feature this build
- * does not carry (smooth=match) is still parsed and refused. Anything else (an unknown version, key
+ * does not carry is still parsed and refused. Anything else (an unknown version, key
  * or value, a duplicate, a missing key, an empty field) refuses the whole line: Ace is off for
  * the run and one "ACE_MODE: refused (<reason>)" line says why. Unset is off and says nothing.
  * pad (late or off, 11.3.9) may be left out too: a missing pad or pad=off is off, pad=late needs
  * tier=ace, and any other value refuses the line.
  * texscale (off, or the xBRZ factor 2 to 6) and smart2d (on or off) may be left out as well (10.10,
  * 11.3.3): a missing one, or texscale=off or smart2d=off, is off; neither needs tier=ace, and any
- * other value (texscale=1, texscale=7, smart2d=yes) refuses the line.
+ * other value (texscale=1, texscale=7, smart2d=yes) refuses the line. files (patch or off, 11.3.15)
+ * and captions (on or off, 10.28) may be left out too, and are off then; files=patch needs tier=ace.
+ * lines (smooth or off, 10.29, 11.3.14) may be left out too: a missing lines or lines=off is off, and
+ * lines=smooth needs tier=ace.
  *
  * Off is authentic: every Ace branch in the runtime sits behind g_ace_on, which stays 0, so the
  * Vulkan device, every sampler, the guest shaders, the presents and the observation counters
@@ -40,7 +43,8 @@
  * lie within one 16-bit depth step; with peak=limit, only the host's sound: the guest's SAS bytes
  * stay the PSP's; with glyphs=on at a render scale of 2 to 4, the pixels of small text sprites in
  * the frames the guest keeps; with texscale=2..6 or smart2d=on, the pixels of textured draws in
- * those frames), and
+ * those frames; with lines=smooth at a render scale above 1x, the pixels of sloped lines in them; with
+ * files=patch, the bytes a package puts in the disc files the guest reads), and
  * the run says so ("ACE_MODE: on (...)" at start, an exit line, and the flight recorder's
  * runtime.enhancements block).
  *
@@ -68,7 +72,7 @@
 /* Features that are part of this build. A feature that is not must be off in SR_ACE. */
 #define ACE_HAS_WIDE 1          /* wide=fill: widescreen Fill (#1881), the 3D scene in wings */
 #define ACE_HAS_SMOOTH 1        /* smooth=x2: one in-between per 30 Hz frame */
-#define ACE_HAS_SMOOTH_MATCH 0  /* smooth=match: the monitor's rate */
+#define ACE_HAS_SMOOTH_MATCH 1  /* smooth=match: the monitor's rate */
 #define ACE_HAS_SAS 1           /* sas=sinc: band-limited SAS voice resampling (#2054) */
 #define ACE_HAS_TESS 1          /* tess=2..4: finer Bezier and spline patches (#2053) */
 #define ACE_HAS_SHADOW 1        /* shadow=soft: soft edges on a title's declared blob shadows (11.3.13) */
@@ -86,6 +90,9 @@
 #define ACE_HAS_TEXSCALE 1      /* texscale=2..6: xBRZ copies of the textures a game draws (10.10, 11.3.3) */
 #define ACE_TEXSCALE_MAX 6      /* texscale's largest factor (tex_scale.h NK_TEX_SCALE_MAX) */
 #define ACE_HAS_SMART2D 1       /* smart2d=on: nearest sampling for 1:1 2D draws above 1x (10.10, 11.3.3) */
+#define ACE_HAS_LINES 1         /* lines=smooth: a sloped line is one strip above 1x (10.29, 11.3.14) */
+#define ACE_HAS_FILES 1         /* files=patch: a package's byte ranges over disc files (11.3.15) */
+#define ACE_HAS_CAPTIONS 1      /* captions=on: the user's own captions over a game's movies (10.28) */
 
 typedef enum { ACE_WIDE_OFF = 0, ACE_WIDE_FILL = 1 } AceWide;
 /* Widescreen Fill picture shape (#4966, contract 10.8): 0 adaptive (follow the window),
@@ -142,7 +149,12 @@ typedef struct {
                         guest textures by (guest-visible, 10.10 and 11.3.3) */
     int smart2d;     /* smart2d=on: a textured draw that maps one texel to one pixel samples nearest at a
                         render scale above 1x (guest-visible, 10.10 and 11.3.3) */
+    int files;       /* files=patch: the build's package patches the disc files it names (guest-visible,
+                        11.3.15) */
+    int captions;    /* captions=on: the file SR_MOVIE_CAPTIONS names is shown over movies (host-only, 10.28) */
     int wide_shape;  /* AceWideShape (#4966): 0 adaptive (follow the window), else 16:9, 21:9 or 32:9 */
+    int lines;       /* lines=smooth: a sloped line is one strip, one PSP pixel wide, at a render scale
+                        above 1x (guest-visible, 10.29 and 11.3.14) */
 } AceConfig;
 
 typedef enum {
@@ -168,6 +180,9 @@ typedef enum {
     ACE_FEATURE_SHADOW,
     ACE_FEATURE_TEXSCALE,
     ACE_FEATURE_SMART2D,
+    ACE_FEATURE_LINES,
+    ACE_FEATURE_FILES,
+    ACE_FEATURE_CAPTIONS,
     ACE_FEATURE_COUNT
 } AceFeature;
 
@@ -186,7 +201,7 @@ size_t ace_longest_line(char *out, size_t cap);
 /* Writes a line with every part on, from the parser's table alone, and returns its length (0
    when it does not fit or this build takes no such line): the longest line made one this build
    parses (smooth=match only where the build has it, tier=ace for the Ace-only keys), then each
-   key at the first of on, fill, x2, sinc, 16, 4 and ace the parser takes in its place. A run of
+   key at the first of on, fill, x2, sinc, 16, 4, ace and smooth the parser takes in its place. A run of
    it has the longest ace_feature_words there is, so the tests that size what a run shows turn a
    new part on with no edit. */
 size_t ace_every_part_line(char *out, size_t cap);
@@ -262,6 +277,48 @@ void ace_confirm(AceFeature feature);
     "partial: more than 4096 widened matrices were in guest memory at once, later matrices were left alone"
 /* Matrix uses the culling hook left alone (its table was full): the report's cull_untracked. */
 void ace_set_cull_untracked(unsigned long n);
+/* ---- movie captions (captions=on, contract section 10.28) ------------------------------------
+ *
+ * The user's own caption file, read once at start, gives cues for movies. A movie is known by the
+ * SHA-256 of the 2048-byte PSMF header the game hands the decoder, and a cue by the numbers of the
+ * decoded pictures it covers, the first being 0. The presenter draws the words over the presented
+ * frame; no decoded picture and no guest byte changes. The file, UTF-8:
+ *
+ *     nakagawa-captions 1
+ *     # a comment
+ *     movie <64 lowercase hex digits>
+ *     <first picture> <last picture> <words>      \n in the words starts a new line, \\ is a \
+ *
+ * A movie's cues come in rising order and do not overlap. Anything else refuses the whole file.
+ * The decoders and the presenter call these on the one thread that runs the guest and presents. */
+#define ACE_CAPTIONS_FILE_MAX (1024u * 1024u)
+#define ACE_CAPTIONS_MOVIES_MAX 256u
+#define ACE_CAPTIONS_CUES_MAX 8192u
+#define ACE_CAPTION_WORDS_MAX 240u        /* bytes of one cue's words */
+#define ACE_CAPTION_LINES_MAX 3u
+
+/* Reads a caption file's text. Returns 1, or 0 with nothing loaded and the line and the reason in
+ * `why` (never the file's words). A later call replaces the file; NULL drops it. */
+int ace_captions_load(const char *text, size_t length, char *why, size_t why_cap);
+/* The file SR_MOVIE_CAPTIONS names, for a run with captions=on: loads it, or names what is wrong
+ * and turns the feature off for the run. Does nothing for any other run. */
+void ace_captions_init(const char *path);
+/* 1 while a file is loaded: the decoders hash a header only then. */
+int ace_captions_on(void);
+/* Decoder `owner` (its guest address) starts the movie with this header digest. */
+void ace_captions_movie(uint32_t owner, const uint8_t header_sha256[32]);
+/* `owner` delivered its next picture. Returns the cue that starts showing with it, counted from 1
+ * over the whole file, or 0; *picture (when given) is the picture's number. */
+uint32_t ace_captions_picture(uint32_t owner, uint32_t *picture);
+/* `owner` is gone, or plays its movie again from the start (the next picture is number 0). */
+void ace_captions_forget(uint32_t owner);
+void ace_captions_rewind(uint32_t owner);
+/* Save this tag with the decoded picture. A pause repeats it. A rewind invalidates it. */
+uint64_t ace_captions_current(uint32_t owner);
+/* The CPU or GE presenter sets the tag for this frame before the UI pass. */
+extern uint64_t g_ace_frame_caption;
+const char *ace_captions_words(uint64_t caption);
+
 /* ---- soft shadows: the package's declaration (contract sections 10.23 and 11.3.13) ----------- */
 
 /* Textures one declaration may name. */
@@ -320,9 +377,13 @@ int ace_stick_host_counts(int deadzone_inner_x, int deadzone_inner_y);
  * zone either way. Pure: no state, no I/O. */
 void ace_stick_remap(uint8_t *lx, uint8_t *ly, int game_counts, int host_counts);
 /* The run's remap of one live host sample: does nothing unless Ace is on with stick=<counts>.
- * Counts the samples off rest it passed through the curve (the report's samples_remapped),
- * confirms the feature at the first one, and keeps host_counts for the report. */
-void ace_stick_sample(uint8_t *lx, uint8_t *ly, int host_counts);
+ * Returns 1 when the sample was off rest and went through the curve, and keeps host_counts for
+ * the report. */
+int ace_stick_sample(uint8_t *lx, uint8_t *ly, int host_counts);
+/* A guest sample took a stick ace_stick_sample returned 1 for. Counts it (the report's
+ * samples_remapped) and confirms the feature. A route or a replay that replaces the live stick
+ * leaves nothing to count, so such a run reports the remap unavailable. */
+void ace_note_stick_sample(void);
 
 /* A vblank_wait_skip site of the title's Ace load part (contract 9.8 and 11.3.10), asked by
  * nk_ace_load_skip_wait() (recomp.h, src/rt/hle_display.c) once that call would block: nonzero
@@ -366,8 +427,13 @@ void ace_set_twin_running(void);
 void ace_set_af_effective(int af, const char *reason);
 /* The supersampling factor the renderer could give (ENHANCEMENT_CONTRACT.md 10.21): below the
  * request, the run records the factor and `reason` and says so in one "ACE_MODE: ssaa" line; 1 or
- * less marks supersampling unavailable with `reason`. Does nothing unless ssaa was asked for. */
+ * less marks supersampling unavailable with `reason`. The request itself, after a lower factor (a
+ * change of render scale, #3391), ends that record. Does nothing unless ssaa was asked for. */
 void ace_set_ssaa_effective(int factor, const char *reason);
+/* The render scale the renderer draws at, for lines=smooth, which smooths only above 1x
+ * (ENHANCEMENT_CONTRACT.md 10.29): at 1x the part is unavailable, above it on. The scale can change in
+ * a run (#3391), so this may be called again. Does nothing unless lines=smooth was asked for. */
+void ace_set_lines_scale(int render_scale);
 /* The active features in words, joined by " \xC2\xB7 " ("16x filtering \xC2\xB7 crisp keyboard"),
  * for the pause menu caption and the launch notice. Empty with Ace off. */
 size_t ace_feature_words(char *out, size_t cap);
@@ -470,7 +536,7 @@ typedef struct {
     double shown_fps;          /* with it on, pictures that reached the screen per second */
     double motion_fps;         /* with it on, the real pictures per second plus each in-between's
                                 * motion weight: what "SMOOTH n" prints */
-    char text[64];             /* "100%  30 FPS", "\xE2\x96\xB2 87%  26 FPS  PC LIMITED", "\xE2\x80\x94 27 FPS" */
+    char text[64];             /* "100%  30 FPS", "\xE2\x96\xB2 87%  26 FPS  DEVICE LIMITED", "\xE2\x80\x94 27 FPS" */
 } AceReadoutView;
 
 /* Judge display service against wall time, independently of the game's frame
@@ -522,6 +588,60 @@ typedef struct {
 } AceCounters;
 void ace_counters(AceCounters *out);
 
+/* ---- the game's own rate in every mode, and the work limit from it (#5939) ------------------- */
+
+/* The display flipped to the buffer at `fb`, with Ace on or off. A flip to another buffer than the
+ * one before it is a new picture; the drawing is not watched, so a title that redraws one buffer
+ * and flips to it again counts no pictures here, and its rate stays unknown. Costs a comparison a
+ * flip and a sum over ACE_DET_WINDOW intervals a picture. */
+void ace_note_title_flip(uint32_t fb, uint32_t vcount);
+/* The class the game's new pictures come at: ace_flip's detector with Ace on, which sees the
+ * drawing too, else the flips above. And how many new pictures there were. */
+AceRate ace_title_rate(void);
+uint64_t ace_title_pictures(void);
+
+/* The work limit a presenter gives the system for one picture (Android's performance hint, #4578),
+ * and the work it reports against it. The limit is that of 59.94, or that of the rate the screen
+ * gets pictures at (ace_display_rate_hz) while that is slower and the work shows that the game
+ * means it. The rate alone does not: a 60 FPS game that needs 20 ms for a picture misses every
+ * second VBLANK and reads as 30 too, and with a longer limit nothing would tell the system that
+ * it is late. So:
+ *  - A longer limit needs ACE_WORK_LIMIT_PICTURES in a row at the class, most of them with less
+ *    work than the 59.94 limit: such a game could have shown more pictures, and did not. All the
+ *    work since the picture before counts, however often the title set its buffer meanwhile.
+ *  - It is dropped when that has not been seen again for ACE_WORK_LIMIT_HOLD_NS. With the longer
+ *    limit the system may slow the thread until the pictures no longer fit; under the short one
+ *    a game that means its rate then shows it again within a second or two, and one that has
+ *    since become a slow 60 FPS game does not.
+ *  - A faster class, or none, takes it away at once, and then a longer one waits for the same
+ *    time, so a game that goes back and forth does not send one change after another.
+ *  - STATIC says nothing about the game's rate, so a still picture leaves the limit alone.
+ * The work is the thread's own processor time. A 60 FPS game held back by something else, such as
+ * the GPU, still reads as one that means its rate. */
+#define ACE_WORK_LIMIT_HOLD_NS 30000000000ull
+#define ACE_WORK_LIMIT_PICTURES 32u
+typedef struct {
+    int64_t ns;              /* the limit in force; 0 before the first present */
+    int64_t cpu_ns;          /* the thread's processor time at the last present */
+    int64_t work_ns;         /* the work not reported yet */
+    int64_t picture_work_ns; /* all work since the last new picture, reported or not */
+    uint64_t pictures;       /* ace_title_pictures at the last present, */
+    uint64_t picture_ns;     /* and when it last changed */
+    AceRate judged;          /* the class the pictures below came at */
+    uint32_t seen, fitting;  /* pictures judged so far, and those within the 59.94 limit */
+    int means_it;            /* the last ACE_WORK_LIMIT_PICTURES fitted */
+    uint64_t means_it_ns;    /* when that was last so with the longer limit in force */
+    int held;                /* a faster class took a longer limit away, at held_ns */
+    uint64_t held_ns;
+} AceWorkLimit;
+/* One present at now_ns, after `pictures` new ones, with the thread's processor time at cpu_ns (0
+ * when it cannot be read). Sets l->ns and returns the work to report against it, or 0 for none: a
+ * title may hand the window the same picture again, so with a longer limit the work of such a
+ * present belongs to the next new picture. A picture that stands for longer than two limits is no
+ * longer being worked on: from then on each present counts for itself. */
+int64_t ace_work_limit_present(AceWorkLimit *l, AceRate rate, int smooth, uint64_t pictures,
+                               uint64_t now_ns, int64_t cpu_ns);
+
 /* ---- smooth motion: which frame each present shows ------------------------------------------- */
 
 /* A title that flips a new frame every second VBLANK leaves every other VBLANK without a present.
@@ -530,13 +650,12 @@ void ace_counters(AceCounters *out);
  * the guest. Host side only: these presents read private copies (gpu_sdl3vk/ace_smooth.h), and
  * the flip's own present still gives the capture and guest VRAM the real frame.
  *
- * Only the detector's stable 30 Hz class interpolates, and only a frame that does not run ahead
- * of that pace (ace_det_holds). Anything else shows each frame as it comes
- * (and keeps a copy, so the first frame of a 30 Hz stretch has a predecessor). */
+ * x2 needs steady 30 FPS. Match display also accepts steady 60 FPS.
+ * Outside those rates, show each frame and keep a copy for the next pair. */
 typedef enum {
     ACE_SHOW_REAL = 0,     /* no new frame, or smooth off: this present is today's */
-    ACE_SHOW_KEEP,         /* a new frame outside 30 Hz: show it and keep a copy */
-    ACE_SHOW_BETWEEN,      /* a new 30 Hz frame: show the in-between, hold the frame */
+    ACE_SHOW_KEEP,         /* show the new frame and keep a copy */
+    ACE_SHOW_BETWEEN,      /* show an in-between and hold the real frame */
     ACE_SHOW_OWED          /* a new frame while the one before it is owed: show that one, hold
                             * this one */
 } AceShow;
@@ -618,6 +737,12 @@ uint64_t ace_pace_held_shown(AcePace *p);
  * to be shown after the newer ones. */
 void ace_pace_held_missed(AcePace *p, int retry);
 
+/* A flip while smooth motion has stepped aside (AceStep) and no frame is held: its present shows
+ * the frame as it comes, as with smooth motion off, and the pass keeps no copy. The frame still
+ * counts, so the first frame after the pause is not paired with one from before it
+ * (ace_pace_take makes it KEEP, counted in `unpaired`). */
+void ace_pace_aside(AcePace *p, int new_frame, uint64_t now_ns);
+
 typedef enum {
     ACE_PRESENT_REAL = 0,  /* the flip's own frame */
     ACE_PRESENT_BETWEEN,   /* an in-between */
@@ -661,6 +786,9 @@ void ace_smooth_shown_owed(uint64_t now_ns);
 void ace_smooth_owed_failed(void);
 /* ace_pace_untake for the run. */
 void ace_smooth_untake(void);
+/* 1 when the held frame is the newest one flipped, so smooth motion itself brings the newest
+ * picture to the screen: at the next VBLANK, or, while the display is busy, at a later one. */
+int ace_smooth_holds_newest(void);
 /* One VBLANK: 1 when the held frame should be presented now. Off, it reads nothing. */
 int ace_smooth_vblank(uint32_t vcount);
 /* The held frame's present did not show it (ace_pace_held_missed). */
@@ -675,6 +803,152 @@ void ace_smooth_flip_busy(void);
 void ace_smooth_note_present(AcePresentKind kind, uint64_t now_ns);
 void ace_pace_stats(AcePaceStats *out);
 void ace_pace_stats_add(AcePaceStats *s, AcePresentKind kind, uint64_t now_ns);
+
+/* ---- smooth motion: stepping aside when the device cannot keep up ---------------------------- */
+
+/* An in-between is extra work for the graphics chip, and the held present after it is one more for
+ * the display. A device that has no room for them shows fewer pictures than it would without, and
+ * a present that blocks holds up the thread that also makes the sound (#5721). This rule watches
+ * for that and makes fewer in-betweens, at last none, then tries again after a pause.
+ *
+ * It is arithmetic on what it is told and reads no clock. Time is cut into slices of a quarter
+ * second. A slice is slow when an eighth or more of its real frames had trouble: never shown,
+ * shown more than ACE_STEP_LATE_NS after their in-between, or their in-between dropped because
+ * the graphics chip was behind. It is dear when its in-betweens took the graphics chip more than
+ * their share each: half of the time between two presented pictures, since the game's own
+ * drawing needs the rest. Three slow or three dear slices of the newest four are too many. So a
+ * steady shortage is answered in about a second, and one hitch of up to a slice, which spoils two
+ * slices at most, never is.
+ *
+ * Each step down halves the in-betweens between two real frames, so the one of smooth=x2 becomes
+ * none. The pause before the next try starts at ACE_STEP_PAUSE_NS and doubles up to
+ * ACE_STEP_PAUSE_MAX_NS. It starts over once a try has lasted a minute and as long as the pause
+ * before it. */
+#define ACE_STEP_SLICE_NS 250000000ull
+#define ACE_STEP_SLICES 4u
+#define ACE_STEP_BAD_SLICES 3u
+#define ACE_STEP_MIN_FRAMES 4u          /* a slice with fewer real frames is not judged */
+#define ACE_STEP_LATE_NS 25025000ull    /* one and a half VBLANKs; a held frame is due after one */
+#define ACE_STEP_PAUSE_NS 10000000000ull
+#define ACE_STEP_PAUSE_MAX_NS 640000000000ull
+#define ACE_STEP_SETTLED_NS 60000000000ull
+typedef enum { ACE_STEP_NONE = 0, ACE_STEP_SLOW, ACE_STEP_DEAR, ACE_STEP_WHYS } AceStepWhy;
+
+typedef struct {
+    uint32_t full;          /* in-betweens between two real frames when nothing is wrong */
+    uint32_t now;           /* how many may be made; 0: smooth motion has stepped aside */
+    uint64_t pair_ns;       /* the time between two real frames */
+    int open;               /* a slice is running */
+    uint64_t slice_ns;      /* when it began */
+    uint32_t frames, trouble;
+    uint64_t cost_ns;
+    uint32_t costs;
+    uint32_t slow, dear;    /* one bit for each of the newest slices, the newest lowest */
+    uint64_t pause_ns;      /* the latest pause, 0 before the first */
+    uint64_t retry_ns;      /* when to try more again, while now < full */
+    uint64_t since_ns;      /* when the present number was first tried */
+    int started;
+    uint64_t steps[ACE_STEP_WHYS]; /* steps down, by reason */
+} AceStep;
+
+void ace_step_reset(AceStep *s, uint32_t full, uint64_t pair_ns);
+/* A new real frame was flipped at now_ns; `trouble` real frames were found lost, late or without
+ * their in-between since the last call. Returns the reason for a step down, ACE_STEP_NONE
+ * otherwise; `now` holds the number after a step down or a new try. */
+AceStepWhy ace_step_frame(AceStep *s, uint64_t now_ns, uint32_t trouble);
+/* An in-between took the graphics chip `ns`. */
+void ace_step_cost(AceStep *s, uint64_t ns);
+/* The frames that come next say nothing about the ones before (another frame rate, a pause, fast
+ * forward, a window that shows nothing): the open slice and the ones kept are dropped. The pause
+ * goes on. */
+void ace_step_break(AceStep *s);
+/* What an in-between may take now. */
+uint64_t ace_step_share_ns(const AceStep *s);
+
+/* ---- smooth motion at the display's own rate: which picture each refresh shows (#5196) -------- */
+
+/* The presenter also serves refreshes between guest VBLANKs.
+ *
+ * Real frames are numbered from 1 as they arrive. A point x runs through them by the same step at
+ * each refresh: the refresh over the time between two real frames, or 1/n exactly when the display
+ * is within 1% of n times the game (29.97 on 60 is 2, on 90 is 3). Nothing is predicted: an in-between
+ * is named only once both of its frames have arrived, so the first frame has none. A refresh whose x
+ * is within half a step of a real frame shows that frame itself, so each real frame has one refresh of
+ * its own, in order; any other shows the in-between at x. When the next frame is late, the screen
+ * keeps the real frame it has, and x goes on from there: the pictures then run one refresh later,
+ * which also takes up a jitter of the arrivals. Once ACE_MATCH_WINDOW frames in a row have come with
+ * most of a refresh to spare, or more than one whole frame waits, an in-between is left out to catch
+ * up, never a real frame.
+ *
+ * With one in-between allowed on a 60 Hz display this is what smooth=x2 shows. */
+#define ACE_MATCH_WINDOW 32u
+typedef enum {
+    ACE_MATCH_HOLD = 0,    /* nothing new: the screen keeps its picture */
+    ACE_MATCH_REAL,        /* the real frame `frame` */
+    ACE_MATCH_BETWEEN      /* between `frame` - 1 and `frame`, `at` of the way, 0 < at < 1 */
+} AceMatchKind;
+
+typedef struct {
+    AceMatchKind kind;
+    uint64_t frame;
+    double at;
+} AceMatchShow;
+
+typedef struct {
+    double step;           /* what x moves by; 1 or more: only real frames are shown */
+    uint32_t every;        /* refreshes for each picture, more than 1 with fewer in-betweens */
+    uint32_t tick;
+    uint64_t newest;       /* the newest real frame that arrived */
+    uint64_t shown;        /* the newest one shown */
+    double x;
+    double spare;          /* the least room before an arrival since the window began */
+    uint32_t window;       /* arrivals in it */
+    int skip;              /* leave out one in-between */
+    uint64_t late;         /* refreshes that waited for a late frame */
+    uint64_t skipped;      /* in-betweens left out to catch up */
+    uint64_t lost;         /* real frames never shown: several came within one refresh */
+} AceMatch;
+
+/* Optional host work on the scheduler thread. Returns the next host deadline, or zero. */
+extern uint64_t (*ace_match_pump)(uint64_t now_ns);
+/* NULL enables interpolation. Otherwise show real frames and any nonempty reason. */
+const char *ace_match_configure(AceMatch *m, uint64_t refresh_ns);
+void ace_match_reset(AceMatch *m);
+/* The most in-betweens two real frames `pair_ns` apart have room for on this display. */
+uint32_t ace_match_most(uint64_t refresh_ns, uint64_t pair_ns);
+/* The rates, whenever one changes. pair_ns is 0 while the title holds no steady rate: each real
+ * frame is then shown as it comes. `betweens` is the most in-betweens to make between two real
+ * frames (AceStep.now); 0 shows real frames alone, with no added delay. */
+void ace_match_rates(AceMatch *m, uint64_t refresh_ns, uint64_t pair_ns, uint32_t betweens);
+/* A real frame arrived. */
+void ace_match_frame(AceMatch *m);
+/* One refresh of the display. */
+AceMatchShow ace_match_present(AceMatch *m);
+
+/* The run's rule. It judges only while the scheduler paces the guest to real time and the title
+ * holds 30, so a deterministic-clock run keeps every in-between whatever the host's speed. */
+/* The flip's in-between was dropped: the graphics chip had not finished the presents before. */
+void ace_smooth_note_dropped(void);
+/* The graphics time of an in-between that reached the screen. */
+void ace_smooth_note_cost(uint64_t gpu_ns);
+/* The host time one present of an in-between or a held frame took from its show pass to its end:
+ * recording, submission and vkQueuePresentKHR, on the thread that runs the game. */
+void ace_smooth_note_present_time(uint64_t host_ns);
+/* 1 once in a run, after smooth motion first stepped aside: the player is told then. */
+int ace_smooth_aside_notice(void);
+/* After every flip's present: whether the window can show nothing now (sdl3vk_present_unseen).
+ * While it can't, a frame that is not shown is no evidence about the device, so nothing is judged
+ * and no try is made. */
+void ace_smooth_note_unseen(int unseen);
+typedef struct {
+    uint64_t steps[ACE_STEP_WHYS];
+    uint64_t dropped;
+    uint64_t cost_count, cost_sum_ns, cost_max_ns;
+    uint64_t present_count, present_sum_ns, present_max_ns;
+    uint64_t aside_ns;      /* with no in-betweens, up to the newest flip */
+    int aside;              /* now */
+} AceStepStats;
+void ace_step_stats(AceStepStats *out);
 
 /* ---- smooth motion: what an in-between moved ------------------------------------------------- */
 
@@ -846,9 +1120,10 @@ AcePadPlan *ace_pad_plan(void);
 /* Input latency, the runtime's own measure: for each presented new guest frame the guest set
  * after a pad read (any read path, peeks and latches included) that no earlier measured frame was
  * charged with, the host time from the input poll behind the newest sample read to the runtime's
- * present of the frame. Every other present, a repeat of the frame already shown or a new frame
- * set with no such read, is counted in without_read and not measured: the age of an older read is
- * not the latency of that frame. Half-millisecond bins; the last bin holds everything above. */
+ * present of the frame. Every other present, a repeat of the frame already shown, pixels the CPU
+ * changed in it or a new frame set with no such read, is counted in without_read and not measured:
+ * the age of an older read is not the latency of that frame. A present the presenter refused is in
+ * neither. Half-millisecond bins; the last bin holds everything above. */
 #define ACE_LAT_BIN_NS 500000ull
 #define ACE_LAT_BINS 160u
 typedef struct {
@@ -894,6 +1169,15 @@ void ace_set_finish_hook(void (*hook)(void));
  * the scheduler decides at each VBLANK whether this run may fast forward. */
 void ace_ff_hold(int on);
 void ace_ff_toggle(void);
-int ace_ff_requested(void);   /* 1 while the hold or the toggle is on */
+int ace_ff_requested(void);   /* 1 while the hold or the toggle is on, and never in an online room */
+/* The game joined (1) or left (0) a room in Online play or Local play (hle_network.c). In a room the
+ * game runs at a PSP's speed (#5841): fast forward's keys ask for nothing, and load=fast skips no
+ * wait. A toggle that is on works again once the game has left, a lost lobby included. */
+void ace_online_room(int in_room);
+/* What the player reads when a run with 60 FPS game logic or cheats may not go online (hle_network.c).
+ * Here, so ace-ui-selftest lays out the same words the runtime shows. */
+#define ACE_ONLINE_REFUSED_HEAD "Can't play online"
+#define ACE_ONLINE_REFUSED_TEXT \
+    "Turn off 60 FPS and cheats for this game, then start it again. Online, everyone plays the original game."
 
 #endif /* SR_ACE_H */

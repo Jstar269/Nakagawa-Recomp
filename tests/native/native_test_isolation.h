@@ -4,6 +4,7 @@
 #ifndef NATIVE_TEST_ISOLATION_H
 #define NATIVE_TEST_ISOLATION_H
 
+#include "nk_platform.h"
 #include "nk_types.h"
 #include <stdbool.h>
 #include <stddef.h>
@@ -76,6 +77,18 @@ bool native_test_remove_tree(const char *path);
  * When clearing, removes the variable from both CRT (getenv) and Win32
  * (GetEnvironmentVariableW) environments on Windows, or via unsetenv on POSIX. */
 void native_test_set_env(const char *name, const char *value);
+
+#if defined(NK_PLATFORM_HAS_STOP_TEST_SEAM)
+/* Makes a running child one that nk_platform_terminate_process cannot end, as a program the
+ * system itself cannot end. The backend's own seam does it (nk_platform_test_set_unstoppable):
+ * the handle stays the child's own, and every end the backend would ask of or force on the
+ * child is left out. real keeps a copy of the handle as it was. One at a time. Only in a build
+ * whose platform file has the seam. */
+void native_test_make_unstoppable(NkProcessHandle *process, NkProcessHandle *real);
+
+/* Undoes native_test_make_unstoppable: the child, still running, can be ended again. */
+void native_test_make_stoppable(NkProcessHandle *process, const NkProcessHandle *real);
+#endif
 
 #ifdef __cplusplus
 }

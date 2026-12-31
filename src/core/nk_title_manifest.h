@@ -82,6 +82,9 @@ typedef struct {
     NkEnhancementDeclarationIdentity enhancement_declaration;
     NkEnhancementDeclarationIdentity code_hook_declaration;
     bool enhancement_explicit_symbol_map;
+    /* The build report counts imports that open an ad hoc socket or a peer search
+     * (coverage.ad_hoc_play_import_count). False too for a package built before the count. */
+    bool ad_hoc_play;
 } NkRuntimePackageInfo;
 
 /* Read an owned title snapshot from a package that passed normal validation.
@@ -311,29 +314,57 @@ typedef enum {
     NK_INBOX_NESTED,
     NK_INBOX_MISSING_IDENTITY,
     NK_INBOX_MISSING_MANIFEST,
-    NK_INBOX_READY
+    NK_INBOX_READY,
+    /* The page's, never nk_title_manifest_inspect_inbox's: the inbox has a build, but an installed
+       one with files missing is in Import's way (player_ui_inbox_answer). */
+    NK_INBOX_INSTALLED_INCOMPLETE
 } NkInboxCopy;
 
 NkInboxCopy nk_title_manifest_inspect_inbox(const char *inbox, const char *disc_id);
 /* The same two records, without searching subfolders, for the launch gate. */
 bool nk_title_manifest_inbox_ready(const char *inbox, const char *disc_id);
+/* Names the build of `disc_id` that is in `inbox` now, by its records and the metadata of the files
+ * they list: another build, or a file that was changed, has another stamp. False while a listed
+ * file is missing or unreadable. */
+bool nk_title_manifest_inbox_stamp(const char *inbox, const char *disc_id, char out[65]);
+
+/* True when `root` has no installed build of the disc: no packages/<DISC> folder, or one without
+ * the package.json every build has. A removal that was stopped leaves such a folder, since
+ * nk_title_manifest_retire_package goes first; Import takes its place. */
+bool nk_title_manifest_no_package(const char *root, const char *disc_id);
+/* Before a package folder is deleted: deletes its package.json, so what a stopped deletion leaves
+ * is no build. A link, a file or a folder without one is left alone. */
+void nk_title_manifest_retire_package(const char *package_dir);
 
 /* The single exported file (#4212): <disc-id>.nkandroid, one uncompressed archive of the two
  * folders the PC export writes (packages/<disc>/ and title-input-identities/<disc>/). The file is
  * hostile input. On true, both folders for `disc_id` are in `inbox` (the same layout
  * nk_title_manifest_inspect_inbox reads), a folder already there for that disc replaced. On false
- * nothing in `inbox` changed and `error` holds one plain sentence for the player. The archive is
- * never trusted: format in docs/ANDROID_DEVELOPMENT.md, "The exported file". */
-#define NK_ANDROID_FILE_EXTENSION ".nkandroid"
+ * nothing in `inbox` changed and `error` holds one plain sentence for the player. An unpacked copy
+ * gets the inbox's unpack record (unpacked-packages/<DISC>.json), which says it is the app's own
+ * (#4577). The archive is never trusted: format in docs/ANDROID_DEVELOPMENT.md, "The exported file".
+ * `stamp` (65 bytes, may be NULL) is, on true, the nk_title_manifest_inbox_stamp of the build this
+ * call unpacked, "" when it could not be read. */
 #define NK_ANDROID_FILE_MAX_BYTES (2ULL * 1024ULL * 1024ULL * 1024ULL)
 bool nk_title_manifest_unpack_android_file(const char *file_path, const char *disc_id,
-                                           const char *inbox, char *error, size_t error_size);
+                                           const char *inbox, char *stamp, char *error,
+                                           size_t error_size);
+/* Removes the inbox's .unpack folder, up to 2 GiB that a killed unpack left (#5085). Call it only
+ * while no unpack or import can run: at the start, once this launcher holds the data folder's
+ * single-instance lock. NULL (a host with no inbox) does nothing. */
+void nk_title_manifest_clear_android_unpack(const char *inbox);
 
 /* Import a stock PC-built arm64 Android package for an existing library disc.
  * The inbox mirrors packages/ and title-input-identities/. Validate a private
  * staging copy against the live disc before publishing it, without replacing a
- * package or a different identity already in the library. Once it is in place, the
- * import record (imported-packages/<DISC>.json) names it for the title page (#4942). */
+ * package already in the library, or a different identity record that a package there
+ * needs; one that no installed package needs is replaced. What a stopped removal left of a
+ * package (nk_title_manifest_no_package) is not one, and goes. Once the new one is in place, the
+ * import record (imported-packages/<DISC>.json) names it for the title page (#4942), and the inbox
+ * copy is removed when this app unpacked it there itself and it holds only the package's own
+ * files (#4577). A copy a person put there stays.
+ * On false `reason` is "ANDROID_IMPORT_<WHAT>: <detail>", for the details; the player's sentence
+ * for each code is player_android_import_refusal_text's. */
 bool nk_title_manifest_import_android_package(
     const char *inbox, const char *user_data_root, const char *disc_id,
     const char *title_id, bool is_experimental, const char *selected_executable,
@@ -351,6 +382,19 @@ bool nk_title_manifest_replace_android_package(
     const char *title_id, bool is_experimental, const char *selected_executable,
     const char *disc_version, const char *iso_path, uint32_t player_abi_version,
     char *reason, size_t reason_size);
+
+/* Remove from library's last step for a disc (#5902): deletes its identity record,
+ * title-input-identities/<DISC>/title-input-identity.json, and the folder when that leaves it
+ * empty. Nothing else is deleted, and nothing through a link. The record stays, and this is
+ * true, while packages/ holds a package of the disc or can't be read. False only when the
+ * record could not be looked up or deleted; calling it again is safe. */
+bool nk_title_manifest_remove_unused_identity(const char *user_data_root, const char *disc_id);
+
+/* Settles the private staging folders (.android-import-*) that an import or a replace left when the
+ * app was killed (#5414). A build that a replace had set aside goes back when its game has no
+ * installed package; then the folder is removed. A build that cannot be put back is kept where it
+ * is. At startup, skip recovery if an import or another recovery holds the import lock. */
+void nk_title_manifest_settle_android_imports(const char *user_data_root);
 
 /* How a validation checks the source disc image against the digests its title input identity
  * records (its "source_media": the executable and the modules).
@@ -401,7 +445,8 @@ typedef enum {
     NK_ANDROID_INBOX_ARRIVING,  /* inbox files missing, or changing while read */
     NK_ANDROID_INBOX_UNUSABLE,  /* complete and unchanged, but Import would refuse it */
     NK_ANDROID_INBOX_BLOCKED,   /* differs, but Import refuses its identity record */
-    NK_ANDROID_INBOX_CANCELLED
+    NK_ANDROID_INBOX_CANCELLED,
+    NK_ANDROID_INBOX_UNREADABLE /* a folder can't be searched: nothing is known of a build */
 } NkAndroidInboxComparison;
 
 /* Why a result is UNKNOWN. READ is looked at again on every check; the others hold for
@@ -416,10 +461,13 @@ typedef struct {
     NkAndroidInboxDoubt doubt; /* for UNKNOWN */
     bool installed_plays; /* the installed package passed the launch validator */
     bool library_shared;  /* the player's: the library file holds another image of the disc */
-    /* DIFFERENT, with an installed package that plays: the inbox copy is the one Import last
-       installed (its import record, imported-packages/<DISC>.json), so the installed build
-       has replaced it since (#4942). */
+    /* DIFFERENT or UNUSABLE, with an installed package that plays: the inbox copy is the one
+       Import last installed (its import record, imported-packages/<DISC>.json), so it is not
+       needed: the installed build has replaced it since (#4942), or this version of the app
+       refuses the copy and not the installed build (#5423). Never a copy of the build that is
+       installed now. */
     bool inbox_imported;
+    bool just_added; /* the player's: this answers the file the user just chose (#5532) */
     bool stamp_ok;
     char stamp[65];       /* file metadata of both trees and the disc image */
 } NkAndroidInboxReport;
@@ -463,6 +511,11 @@ uint64_t nk_title_manifest_source_media_hash_count(void);
  * validation starts; NULL (the default) never cancels. */
 typedef bool (*NkTitleManifestCancelFn)(void *user);
 void nk_title_manifest_set_cancel_check(NkTitleManifestCancelFn cancelled, void *user);
+/* The same for what the calling thread reads, beside that check: a worker's own Cancel. A
+ * worker sets it before it reads and sets NULL again after. */
+void nk_title_manifest_set_thread_cancel_check(NkTitleManifestCancelFn cancelled, void *user);
+/* Whether that check stops the calling thread's work now, for what a worker reads or writes itself. */
+bool nk_title_manifest_thread_cancelled(void);
 
 /* Build a metadata identity for package status caches. It covers package.json,
  * build-report.json, the declared executable, every artifact in the completion
@@ -491,7 +544,8 @@ bool nk_title_manifest_aot_package_cache_identity(
  *   runtime_source_digest  cache.key.native.components: the runtime, core and
  *                          player C sources, the Makefile and assets/vfpu
  *                          (tools/nk_core/package_cache.py source_tree_digest)
- *   analyzer_sha256        cache.key.aot.components: tools/analyze.py and tools/analyze_cfg.py
+ *   analyzer_sha256        cache.key.aot.components: tools/analyze.py and the other project files
+ *                          that decide the generated code (package_cache.ANALYZER_SOURCES)
  *   codegen_sha256         cache.key.aot.components: tools/codegen.py
  *   planner_sha256         cache.codegen_options: tools/title_codegen_plan.py
  *
@@ -529,6 +583,19 @@ bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
                                                   const char *enhancement_package_id,
                                                   NkPackageBuildIdentity *out);
 
+/* Whether one package of a game (as above) was built from the disc image at iso_path: *matches
+ * is true when the image holds the executable and modules the package records. False when there
+ * is no package or it records no source media. Reads the whole executable and modules afresh, so
+ * never on the thread that draws; a cancelled read is no match. */
+bool nk_title_manifest_aot_package_source_disc(const char *user_data_root, const char *disc_id,
+                                               const char *enhancement_package_id,
+                                               const char *iso_path, bool *matches);
+
+/* Whether that package records the disc it was built from, so that an image can be checked
+ * against it. Reads package.json, no image. */
+bool nk_title_manifest_aot_package_records_disc(const char *user_data_root, const char *disc_id,
+                                                const char *enhancement_package_id);
+
 bool nk_package_build_identity_equal(const NkPackageBuildIdentity *a,
                                      const NkPackageBuildIdentity *b);
 
@@ -544,20 +611,41 @@ bool nk_package_build_identity_equal(const NkPackageBuildIdentity *a,
 typedef void (*NkPackageValidationCheckpointFn)(void *ctx);
 void nk_title_manifest_test_set_validation_checkpoint(
     NkPackageValidationCheckpointFn checkpoint, void *ctx);
-/* Fail the nth write or move of nk_title_manifest_unpack_android_file (0 turns it off). */
+/* Fail the nth folder or file creation, write or move of nk_title_manifest_unpack_android_file
+   (0 turns it off). */
 void nk_title_manifest_test_fail_android_file_step(unsigned step);
 /* Folders for which this returns false are as unusable as one another user owns (#5535). */
 extern bool (*nk_title_manifest_test_folder_usable)(const char *path);
+/* Folders for which this returns true can't be searched for the inbox comparison (#5902). */
+extern bool (*nk_title_manifest_test_folder_denied)(const char *folder);
 /* Fail the steps of nk_title_manifest_replace_android_package's swap whose bits are set: 1 the
    installed package's move aside, 2 the new one's move into place, 4 the old one's move back
-   after that fails, 8 the packages folder's sync after both moves (0 turns it off). */
+   after that fails, 8 the packages folder's sync after both moves, 16 the deletion of the staging
+   folder, there and at the next start, as if the app stopped right before it (0 turns it off). */
 void nk_title_manifest_test_fail_android_replace_steps(unsigned steps);
+/* Stands in for the free space Import reads before it copies (NULL: the real one). */
+extern bool (*nk_title_manifest_test_available_bytes)(const char *path, uint64_t *available);
+/* Fail the writes of Import's staging copy with this errno (0 turns it off). */
+extern int nk_title_manifest_test_import_write_error;
+/* Runs before each read of a disc image member that is hashed, on the thread that reads. */
+extern void (*nk_title_manifest_test_media_read)(void);
+/* Advance only the display memo's clock, leaving the file identity intact. */
+extern unsigned nk_title_manifest_test_media_age_seconds;
 /* Runs where the inbox comparison has its result and is about to read every input's
-   stamp again before giving it. */
+   stamp again before giving it, and where Import has found a record in the library and is
+   about to look again whether it may replace it. */
 void nk_title_manifest_test_set_android_inbox_checkpoint(
     NkPackageValidationCheckpointFn checkpoint, void *ctx);
+/* Runs once Import has moved the inbox copy it is about to remove into `stage`. */
+extern void (*nk_title_manifest_test_inbox_copy_moved)(const char *stage);
+/* Runs where a start takes away the identity folder such a removal left in the inbox: step 1 before
+   its file is deleted, 2 before the folder is. True stops there, as a killed app would. */
+extern bool (*nk_title_manifest_test_inbox_copy_finish)(const char *folder, int step);
 /* How many files package_hash_file has hashed in this process. */
 size_t nk_title_manifest_test_hashed_files(void);
+/* The opens ahead of the source digest (#4820): the threads to open on (0: as many as it chooses,
+   1: no opens ahead), and what runs just before and after each open, on the opening thread. */
+void nk_title_manifest_test_source_opens(size_t threads, void (*hook)(bool entering));
 bool nk_title_manifest_test_package_cache_entry(uint64_t *out_catalog_epoch,
                                                 char out_status_identity[65]);
 bool nk_title_manifest_test_source_iso_path_valid(const char *path);

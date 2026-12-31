@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import sys
 import subprocess
 import tempfile
@@ -259,6 +260,41 @@ class TestDocFreshnessLinter(unittest.TestCase):
             self.assertTrue(any(error.endswith(f"missing repository-relative link target: {name}")
                                 for error in errors), (name, errors))
 
+    def test_a_linked_badge_whose_alt_text_ends_in_a_bracket_is_relocated_once(self) -> None:
+        """#5553: the packaged README got source/source/... for an image after "(Experimental)]"."""
+        badge = "[![Platform: A (Experimental)](docs/a.svg)](docs/B.md) ![C (d)](docs/c.svg)"
+        self.assertEqual(
+            lint_docs.relocate_doc_links(badge, "source"),
+            "[![Platform: A (Experimental)](source/docs/a.svg)](source/docs/B.md) ![C (d)](source/docs/c.svg)")
+
+    def test_parentheses_in_a_badge_do_not_hide_its_link(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            doc = root / "README.md"
+            remote = 'https://example.org/a.svg "Release (beta)"'
+            for image, staged in ((remote, remote), ("a(v2).svg", "source/a(v2).svg"),
+                                  ("<a (v2).svg> (title)", "<source/a (v2).svg> (title)")):
+                with self.subTest(image=image):
+                    badge = f"[![A]({image})](missing(v2).md)"
+                    doc.write_text(badge, encoding="utf-8")
+                    errors = lint_doc_links_and_topology(doc, root)
+                    self.assertTrue(any(error.endswith("target: missing(v2).md") for error in errors), errors)
+                    self.assertEqual(lint_docs.relocate_doc_links(badge, "source"),
+                                     f"[![A]({staged})](source/missing(v2).md)")
+
+    def test_an_escaped_quote_in_a_title_does_not_hide_the_link(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            doc = root / "README.md"
+            for title in (r'"a \"quote\""', r"'it\'s'", r"(a \) b)", '"plain"'):
+                with self.subTest(title=title):
+                    badge = f"[![A](https://example.org/a.svg)](missing.md {title})"
+                    doc.write_text(badge, encoding="utf-8")
+                    errors = lint_doc_links_and_topology(doc, root)
+                    self.assertTrue(any(error.endswith("target: missing.md") for error in errors), errors)
+                    self.assertEqual(lint_docs.relocate_doc_links(badge, "source"),
+                                     f"[![A](https://example.org/a.svg)](source/missing.md {title})")
+
     def test_a_link_differing_only_in_letter_case_is_rejected(self) -> None:
         """Failing-before on a case-insensitive file system: docs/setup.md found docs/SETUP.md."""
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -403,11 +439,11 @@ class TestPlayerGuideReview(unittest.TestCase):
         assert label is not None
         self.assertIn(f"**{label[1]}**, and choose **Nickname**", guide)
 
-    def test_first_game_distinguishes_release_and_main_cancellation(self) -> None:
+    def test_first_game_says_cancel_build_asks_first(self) -> None:
         guide = (self.root / "docs/FIRST_GAME.md").read_text(encoding="utf-8")
-        cancel = next(p for p in guide.split("\n\n") if p.startswith("While a build runs"))
-        self.assertRegex(" ".join(cancel.split()), r"In the v0\.0\.4 ZIP, .*cancels immediately")
-        self.assertRegex(" ".join(cancel.split()), r"On main, .*\*\*Cancel the build\?\*\*.*\*\*Keep building\*\*")
+        cancel = " ".join(next(p for p in guide.split("\n\n") if p.startswith("While a build runs")).split())
+        self.assertRegex(cancel, r"\*\*Cancel build\*\*\. It asks \*\*Cancel the build\?\*\* first\..*\*\*Keep building\*\*")
+        self.assertNotIn("cancels immediately", cancel, "only v0.0.4 and older cancelled without asking")
 
     def test_first_game_retries_only_a_failed_update_check(self) -> None:
         guide = (self.root / "docs/FIRST_GAME.md").read_text(encoding="utf-8")
@@ -646,6 +682,136 @@ class TestDocTruthInvariants(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(lint_toolchain_baseline_marker(root), [])
+
+
+class TestHostNeutralSeamMap(unittest.TestCase):
+    """docs/ARCHITECTURE.md's map of host-neutral parts holds in the source (#4968)."""
+
+    HEADING = "### Host-neutral parts and their seams\n"
+    #: Headers that tie a unit to the guest, the player or a host window, GPU or audio device.
+    TIED = re.compile(r"(?:^|/)(?:recomp|hle_internal|player_state)\.h$|^(?:SDL3|vulkan)/")
+    INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*([<"])([^>"]+)[>"]', re.MULTILINE)
+
+    def mapped_rows(self) -> dict[str, str]:
+        """Each mapped unit with its "Also needs at link time" cell."""
+        text = (ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
+        self.assertEqual(text.count(self.HEADING), 1, "the seam map is missing")
+        section = re.split(r"^#{2,3} ", text.split(self.HEADING)[1], maxsplit=1, flags=re.MULTILINE)[0]
+        return dict(re.findall(r"^\| [^|]+ \| `(src/[^`]+\.c)` \| [^|]+ \| ([^|]+) \|$", section, re.MULTILINE))
+
+    def include_folders(self) -> list[str]:
+        """The project folders the player's build searches for headers (PLAYER_INCLUDES)."""
+        makefile = (ROOT / "mk" / "pipeline.mk").read_text(encoding="utf-8")
+        flags = re.search(r"^PLAYER_INCLUDES := (.+)$", makefile, re.MULTILINE)
+        assert flags is not None, "mk/pipeline.mk no longer sets PLAYER_INCLUDES on one line"
+        return re.findall(r"-I(\S+)", flags[1])
+
+    def ties(self, unit: str, root: pathlib.Path = ROOT) -> list[str]:
+        """Each tied header that ``unit`` reaches through project includes, with its includer.
+
+        A quoted include that no searched folder holds is reported too: the scan cannot follow it.
+        """
+        root = root.resolve()
+        folders = [root / folder for folder in self.include_folders()]
+        found: list[str] = []
+        seen: set[pathlib.Path] = set()
+        queue = [root / unit]
+        while queue:
+            path = queue.pop().resolve()
+            if path in seen:
+                continue
+            seen.add(path)
+            where = path.relative_to(root).as_posix()
+            for quote, name in self.INCLUDE.findall(path.read_text(encoding="utf-8")):
+                if self.TIED.search(name):
+                    found.append(f"{where} includes {name}")
+                    continue
+                header = next((f / name for f in (path.parent, *folders) if (f / name).is_file()), None)
+                if header is not None:
+                    queue.append(header)
+                elif quote == '"':
+                    found.append(f"{where} includes {name}, which no include folder holds")
+        return found
+
+    def link_errors(self, compiler: str, unit: str, needs: str, scratch: pathlib.Path, *flags: str) -> list[str]:
+        """What is missing when ``unit`` is linked with only the files ``needs`` names."""
+        names = re.findall(r"`(\w+\.c)`", needs)
+        if "platform layer" in needs:
+            names.append("nk_platform_posix.c")
+        sources = [ROOT / unit]
+        for name in dict.fromkeys(names):
+            sources += [folder / name for folder in (ROOT / "src/core", ROOT / "src/core/generated")
+                        if (folder / name).is_file()]
+        self.assertEqual(len(sources), 1 + len(set(names)), f"{unit}: a file its row names is missing: {needs}")
+        includes = [f"-I{ROOT / folder}" for folder in self.include_folders()]
+        includes.append(f"-I{ROOT / 'third_party/libchdr/include'}")
+        objects: list[str] = []
+        for source in sources:
+            obj = scratch / f"{source.stem}{''.join(flags)}.o"
+            if not obj.is_file():
+                built = subprocess.run([compiler, "-std=c99", "-O0", *flags, *includes, "-c", str(source), "-o", str(obj)],
+                                       capture_output=True, text=True, check=False)
+                self.assertEqual(built.returncode, 0, built.stderr)
+            objects.append(str(obj))
+        main = scratch / "main.c"
+        main.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+        linked = subprocess.run([compiler, str(main), *objects, "-lm", "-o", str(scratch / "linked")],
+                                capture_output=True, text=True, check=False, env={**os.environ, "LC_ALL": "C"})
+        missing = sorted(set(re.findall(r"undefined reference to [`']([^`']+)'", linked.stderr)))
+        if linked.returncode and not missing:
+            return [linked.stderr]
+        # libchdr is a library of its own, so its row is held to everything but libchdr's functions.
+        return [name for name in missing if not ("libchdr" in needs and name.startswith("chd_"))]
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "links with nk_platform_posix.c on Linux")
+    def test_every_mapped_unit_links_with_only_what_its_row_names(self) -> None:
+        compiler = shutil.which("gcc") or shutil.which("cc")
+        if not compiler:
+            self.skipTest("TOOLCHAIN_MISSING: no C compiler on PATH")
+        rows = self.mapped_rows()
+        expand = rows["src/core/nk_disc_expand.c"]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            scratch = pathlib.Path(temp_dir)
+            for unit, needs in rows.items():
+                if "every file its row names" in needs:
+                    needs = f"{needs}, {expand}"
+                with self.subTest(unit=unit):
+                    self.assertEqual(self.link_errors(compiler, unit, needs, scratch), [], needs)
+            alone = rows["src/core/nk_iso.c"].split(";")[0]
+            with self.subTest(unit="src/core/nk_iso.c without the player's extras"):
+                self.assertNotIn("nk_title_catalog.c", alone)
+                self.assertEqual(self.link_errors(
+                    compiler, "src/core/nk_iso.c", alone, scratch, "-DNK_ISO_NO_PLAYER_EXTRAS"), [], alone)
+
+    def test_the_scan_follows_the_players_include_folders_and_reports_what_it_cannot_find(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            for name, text in (
+                ("src/core/unit.c", '#include "iso_reader.h"\n#include <stdio.h>\n'),
+                ("src/player/iso_reader.h", '#include "player_state.h"\n'),
+                ("src/core/lost.c", '#include "nowhere.h"\n'),
+            ):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text, encoding="utf-8")
+            self.assertEqual(self.ties("src/core/unit.c", root), ["src/player/iso_reader.h includes player_state.h"])
+            self.assertEqual(self.ties("src/core/lost.c", root),
+                             ["src/core/lost.c includes nowhere.h, which no include folder holds"])
+
+    def test_every_mapped_unit_is_free_of_guest_player_and_device_headers(self) -> None:
+        units = self.mapped_rows()
+        self.assertGreaterEqual(len(units), 8, units)
+        for unit in units:
+            with self.subTest(unit=unit):
+                self.assertEqual(self.ties(unit), [])
+
+    def test_the_scan_sees_the_ties_the_map_names(self) -> None:
+        for unit, header in (
+            ("src/player/iso_reader.c", "player_state.h"),
+            ("src/rt/gpu_sdl3vk/sdl3vk.h", "recomp.h"),
+            ("src/rt/audio_sdl3.c", "SDL3/SDL.h"),
+        ):
+            with self.subTest(unit=unit):
+                self.assertTrue(any(tie.endswith(header) for tie in self.ties(unit)), self.ties(unit))
 
 
 class TestHleCensusDocGuard(unittest.TestCase):
@@ -2060,6 +2226,25 @@ class TestDigestInventory(unittest.TestCase):
                              [f"{DIGEST_DOC}: missing; it holds the digest inventory"])
 
 
+class TestPpssppComparisons(unittest.TestCase):
+    def test_texture_pack_differences(self) -> None:
+        # PPSSPP v2.0 (30ac244e), IniFile.cpp, TextureReplacer.cpp and ReplacedTexture.cpp.
+        page = (ROOT / "docs/ENHANCEMENT_CONTRACT.md").read_text(encoding="utf-8")
+        pack = " ".join(page.split("**The pack.**", 1)[1].split("**How it draws.**", 1)[0].split())
+        for rule in ("first identical key", "skips a line containing `|`", "zero or over 8192",
+                     "separate 32-bit field", "no password for encrypted entries", "bundled libpng17"):
+            with self.subTest(rule=rule):
+                self.assertTrue(rule in pack, f"Missing texture pack rule: {rule}")
+        self.assertNotIn("PPSSPP uploads them", pack)
+
+    def test_sas_gain_scope(self) -> None:
+        # PSP-SAS-003 and PPSSPP v2.0 Core/HLE/sceSas.cpp, _sceSasCoreWithMix.
+        page = (ROOT / "docs/COMPATIBILITY.md").read_text(encoding="utf-8")
+        audio = next(line for line in page.splitlines() if line.startswith("| Audio output (SAS"))
+        self.assertIn("PSP-SAS-003", audio)
+        self.assertNotIn("mix gain follow PPSSPP", audio)
+
+
 class RecompListingMetadataTests(unittest.TestCase):
     """.recomp.json is published metadata recomp.fyi consumes; its notes must say what
     README.md's Legal section says, not deny what the player does with the user's own disc."""
@@ -2079,6 +2264,7 @@ class RecompListingMetadataTests(unittest.TestCase):
         self.assertIn("decrypts your own disc locally", notes)
         self.assertIn("it is built to refuse PSP system software", notes)
         for text in (readme, notes):
+            self.assertIn("refuse PSP system software when opening a game", text)
             self.assertNotIn("never decrypts firmware", text)
         # The key claim names the console-bound keys the project never ships, not the public
         # game key tables src/core/nk_psp_builtin_keys.c does ship.
@@ -2108,11 +2294,11 @@ class TestFontUpdaterLimit(unittest.TestCase):
         self.assertEqual(lint_font_updater_limit(ROOT), [])
 
     def test_a_changed_limit_or_doc_is_reported(self) -> None:
-        moved = self.lint_with(self.HEADER, '"3.52"', '"3.80"')
+        moved = self.lint_with(self.HEADER, '"6.61"', '"6.62"')
         self.assertEqual([error.split(":", 1)[0] for error in moved], list(self.DOCS))
         for rel in self.DOCS:
             with self.subTest(doc=rel):
-                errors = self.lint_with(rel, "updaters up to version 3.52", "updaters")
+                errors = self.lint_with(rel, "updaters up to version 6.61", "updaters")
                 self.assertEqual([error.split(":", 1)[0] for error in errors], [rel])
         # Said elsewhere in the guide, it no longer covers the section that needs it.
         moved = self.lint_with("docs/SETUP.md", "\n### Your own firmware\n",

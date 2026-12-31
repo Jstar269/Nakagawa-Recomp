@@ -48,9 +48,8 @@ microseconds. The driver checks each stop against its timing window. Frame ``n``
 at vblank ``n`` (59.94 Hz, 1001/60 ms per period, counted from boot): a capture is taken half
 a period after vblank ``n``, and a scripted press for frame ``n`` is set half a period before
 it, so the controller sample at vblank ``n`` is the first to see it. Nakagawa's scripted input
-also waits for the guest to read each press (docs/DEBUGGING.md); PPSSPP does not, so a route
-whose presses only land because of that wait can disagree, and that disagreement is a FAIL,
-not a tolerance.
+also waits for the guest to read each press (docs/DEBUGGING.md). This driver sends presses by
+time alone, so the same script can produce different frames.
 
 For capture, use PPSSPP 2.0 or later. The driver checks debugger features, regardless of the
 version string. It needs the process id (``pid``) in ``version``, emulated time (``us``) in
@@ -172,10 +171,6 @@ class DebuggerError(Exception):
 
 
 # ---- timing ---------------------------------------------------------------------------------
-
-def vblank_us(frame: int) -> float:
-    return frame * PERIOD_US_NUM / PERIOD_US_DEN
-
 
 def capture_us(frame: int) -> int:
     """Half a display period after vblank ``frame``: inside the period that frame is shown."""

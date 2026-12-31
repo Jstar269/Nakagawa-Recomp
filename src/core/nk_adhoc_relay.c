@@ -48,10 +48,14 @@
  *     packet with an unknown opcode, or a PDP or PTP length above the protocol's largest (10240
  *     and 51200 bytes), ends that stream, and the relay client's last error names it.
  *
+ * The reason a Local play host gives for refusing a login (nk_lobby_login_refusal and
+ * nk_lobby_login_refused; #5896, 2026-12-24) is this project's own use of the CHAT packet.
+ *
  * Local play's address rules at the end of the file (nk_relay_parse_ipv4,
  * nk_relay_parse_ipv4_prefix, nk_relay_lan_address_ok, nk_relay_lan_peer_ok and
  * nk_relay_lan_join_ok; #4085, 2026-12-16) are this project's own: the player, the launcher and the
- * runtime check a Local play address with the same code the host does. */
+ * runtime check a Local play address with the same code the host does. So is the room tag
+ * (nk_room_tag_*; #4952, 2026-12-23 and 2026-12-24). */
 
 #include "nk_adhoc_relay.h"
 
@@ -114,6 +118,27 @@ bool nk_relay_nickname_field_ok(const uint8_t field[NK_RELAY_NICKNAME_LEN]) {
     return field != NULL && field[0] != 0u;
 }
 
+/* Nakagawa's mark on the name (#5842, 2026-12-23): this project's own, no part of PPSSPP's checks. */
+bool nk_relay_name_has_mark(const char *name, size_t len) {
+    return name != NULL && len > NK_RELAY_NAME_MARK_LEN && len <= NK_RELAY_MARKED_NAME_MAX &&
+           name[len - 1u] == ' ' && name[len - 2u] == ' ';
+}
+
+bool nk_relay_name_add_mark(char out[NK_RELAY_NICKNAME_LEN + 1u], const char *name) {
+    out[0] = '\0';
+    if (!nk_relay_nickname_ok(name)) return false;
+    const size_t len = strlen(name); /* at most NK_RELAY_NICKNAME_LEN, checked */
+    memcpy(out, name, len + 1u);
+    if (len + NK_RELAY_NAME_MARK_LEN > NK_RELAY_MARKED_NAME_MAX) return false;
+    memcpy(out + len, "  ", NK_RELAY_NAME_MARK_LEN + 1u); /* the mark and the terminator */
+    return true;
+}
+
+void nk_relay_name_remove_mark(char *name) {
+    const size_t len = name ? strlen(name) : 0u;
+    if (nk_relay_name_has_mark(name, len)) memset(name + len - NK_RELAY_NAME_MARK_LEN, 0, NK_RELAY_NAME_MARK_LEN);
+}
+
 size_t nk_lobby_login(uint8_t out[NK_LOBBY_LOGIN_SIZE], const uint8_t mac[NK_RELAY_MAC_LEN],
                       const char *nickname, const char *product) {
     if (!out || !nk_relay_product_ok(product) || !nk_relay_mac_ok(mac) || !nk_relay_nickname_ok(nickname))
@@ -141,6 +166,59 @@ size_t nk_lobby_bare(uint8_t out[NK_LOBBY_BARE_SIZE], NkLobbyOpcode opcode) {
         return 0u;
     out[0] = (uint8_t)opcode;
     return NK_LOBBY_BARE_SIZE;
+}
+
+static const uint8_t s_tag_mark[4] = {'N', 'K', 'R', 'T'};
+#define TAG_AT (NK_RELAY_NICKNAME_LEN - NK_ROOM_TAG_SIZE) /* in the nickname field */
+
+bool nk_room_tag_parse_build(const char *text, uint8_t build[NK_ROOM_TAG_BUILD_LEN]) {
+    if (!build) return false;
+    memset(build, 0, NK_ROOM_TAG_BUILD_LEN);
+    if (!text) return false;
+    uint8_t out[NK_ROOM_TAG_BUILD_LEN] = {0u};
+    for (size_t i = 0u; i < 2u * NK_ROOM_TAG_BUILD_LEN; i++) {
+        const char ch = text[i];
+        unsigned digit;
+        if (ch >= '0' && ch <= '9') digit = (unsigned)(ch - '0');
+        else if (ch >= 'a' && ch <= 'f') digit = (unsigned)(ch - 'a') + 10u;
+        else return false; /* a short text's terminator too */
+        out[i / 2u] = (uint8_t)((unsigned)(out[i / 2u] << 4) | digit);
+    }
+    if (text[2u * NK_ROOM_TAG_BUILD_LEN] != '\0') return false;
+    memcpy(build, out, sizeof out);
+    return true;
+}
+
+void nk_room_tag_put(uint8_t field[NK_RELAY_NICKNAME_LEN], const NkRoomTag *tag) {
+    if (!field || !tag) return;
+    if (!memchr(field, 0, TAG_AT)) {
+        size_t end = TAG_AT - 1u;
+        while (end > 0u && (field[end] & 0xc0u) == 0x80u) end--;
+        if (end == 0u) end = TAG_AT - 1u; /* no UTF-8 at all */
+        memset(field + end, 0, NK_RELAY_NICKNAME_LEN - end);
+    }
+    memcpy(field + TAG_AT, s_tag_mark, sizeof s_tag_mark);
+    memcpy(field + TAG_AT + sizeof s_tag_mark, tag->build, NK_ROOM_TAG_BUILD_LEN);
+}
+
+bool nk_room_tag_get(const uint8_t field[NK_RELAY_NICKNAME_LEN], NkRoomTag *tag) {
+    if (!tag) return false;
+    memset(tag, 0, sizeof *tag);
+    if (!field) return false;
+    /* A name that reaches the tag's place is a name, whatever its last bytes spell. */
+    if (!memchr(field, 0, TAG_AT) || memcmp(field + TAG_AT, s_tag_mark, sizeof s_tag_mark) != 0)
+        return false;
+    memcpy(tag->build, field + TAG_AT + sizeof s_tag_mark, NK_ROOM_TAG_BUILD_LEN);
+    return true;
+}
+
+NkRoomMismatch nk_room_tag_compare(const NkRoomTag *own, const NkRoomTag *other, bool cross_play) {
+    static const uint8_t unknown[NK_ROOM_TAG_BUILD_LEN] = {0u};
+    if (!cross_play && !other) return NK_ROOM_TAGGED_ONLY;
+    if (cross_play && (!own || !other)) return NK_ROOM_MATCH;
+    if (!own || memcmp(own->build, unknown, sizeof unknown) == 0 || memcmp(own->build, other->build, sizeof unknown) != 0)
+        return NK_ROOM_OTHER_BUILD;
+    return NK_ROOM_MATCH;
 }
 
 /* The whole 128-byte field, which a server may send with no terminator, then one. */
@@ -174,6 +252,7 @@ int nk_lobby_parse(const uint8_t *buf, size_t len, NkLobbyEvent *ev) {
         copy_name(ev->nickname, buf + 1);
         memcpy(ev->mac, buf + 1 + NK_RELAY_NICKNAME_LEN, NK_RELAY_MAC_LEN);
         ev->peer_id = get32(buf + 1 + NK_RELAY_NICKNAME_LEN + NK_RELAY_MAC_LEN);
+        ev->has_tag = nk_room_tag_get(buf + 1, &ev->tag);
         break;
     case NK_LOBBY_DISCONNECT:
         ev->peer_id = get32(buf + 1);
@@ -188,6 +267,31 @@ int nk_lobby_parse(const uint8_t *buf, size_t len, NkLobbyEvent *ev) {
         break;
     }
     return (int)need;
+}
+
+#define CHAT_MESSAGE_LEN 64u
+static const uint8_t s_refusal_mark[4] = {'N', 'K', 'L', 'R'};
+#define REFUSAL_AT (1u + CHAT_MESSAGE_LEN - sizeof s_refusal_mark - 1u) /* the mark, then the reason */
+
+size_t nk_lobby_login_refusal(uint8_t out[NK_LOBBY_S2C_CHAT_SIZE], NkLobbyLoginRefusal why) {
+    static const char text[] = "Another player in the room has the same MAC address.";
+    static const char from[] = "Nakagawa";
+    if (!out || why != NK_LOBBY_REFUSED_SAME_ADDRESS) return 0u;
+    memset(out, 0, NK_LOBBY_S2C_CHAT_SIZE);
+    out[0] = NK_LOBBY_CHAT;
+    memcpy(out + 1, text, sizeof text); /* ends before REFUSAL_AT, with its zero byte */
+    memcpy(out + REFUSAL_AT, s_refusal_mark, sizeof s_refusal_mark);
+    out[REFUSAL_AT + sizeof s_refusal_mark] = (uint8_t)why;
+    memcpy(out + 1u + CHAT_MESSAGE_LEN, from, sizeof from);
+    return NK_LOBBY_S2C_CHAT_SIZE;
+}
+
+NkLobbyLoginRefusal nk_lobby_login_refused(const uint8_t packet[NK_LOBBY_S2C_CHAT_SIZE]) {
+    if (!packet || packet[0] != NK_LOBBY_CHAT || packet[REFUSAL_AT - 1u] != 0u ||
+        memcmp(packet + REFUSAL_AT, s_refusal_mark, sizeof s_refusal_mark) != 0 ||
+        packet[REFUSAL_AT + sizeof s_refusal_mark] != NK_LOBBY_REFUSED_SAME_ADDRESS)
+        return NK_LOBBY_NOT_REFUSED;
+    return NK_LOBBY_REFUSED_SAME_ADDRESS;
 }
 
 size_t nk_relay_init(uint8_t out[NK_RELAY_INIT_SIZE], NkRelayInit type,

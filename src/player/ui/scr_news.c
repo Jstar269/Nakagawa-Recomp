@@ -47,10 +47,14 @@ PlayerUiAction player_ui_news_card(NkUi *ui, const PlayerUiAboutModel *model, fl
                                 (PlayerUiPrimaryAction)PLAYER_UI_SETTINGS_OPEN_NEWS_LINK);
                 result.choice_index = (int)i;
             }
+            access_row(ui, PLAYER_UI_ID_ABOUT_NEWS_LINK_BASE + (NkUiId)i, item->title, NULL,
+                       NK_UI_STR(ABOUT_NEWS_READ_MORE));
             nk_ui_end_container(ui);
         }
     }
-    if (loading) {
+    if (model->go_offline) {
+        status = NK_UI_STR(SHARED_OFFLINE_REASON);
+    } else if (loading) {
         status = NK_UI_STR(ABOUT_NEWS_LOADING);
     } else if (model->news_state == NK_NEWS_FAILED) {
         status = safe_text(model->news_error, NK_UI_STR(ABOUT_NEWS_FAILED));
@@ -61,7 +65,8 @@ PlayerUiAction player_ui_news_card(NkUi *ui, const PlayerUiAboutModel *model, fl
         nk_ui_text_role(ui, NEWS_ID_STATUS, status, NK_UI_TYPE_CAPTION, theme->muted);
     }
     if (nk_ui_button(ui, PLAYER_UI_ID_ABOUT_NEWS_REFRESH, NK_UI_STR(ABOUT_NEWS_REFRESH),
-                     loading ? NK_UI_BUTTON_DISABLED : 0u)) {
+                     (loading ? NK_UI_BUTTON_BUSY : 0u) |
+                     (model->go_offline ? NK_UI_BUTTON_DISABLED : 0u))) {
         result = action(PLAYER_UI_ACTION_SETTINGS, 0u,
                         (PlayerUiPrimaryAction)PLAYER_UI_SETTINGS_REFRESH_NEWS);
     }

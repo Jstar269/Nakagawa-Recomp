@@ -5,7 +5,8 @@
 
 A user who hits a problem gets one ZIP they can attach to an issue themselves. The bundle holds
 the player's own logs and settings, a summary of the flight recorder and the ``nk_doctor``
-results, and ``about.txt`` with the versions and the machine. It is built from an **allow-list**:
+results, and ``about.txt`` with the moments the player marked in the game (#3404), the versions and
+the machine. It is built from an **allow-list**:
 only files this module names are ever opened, so nothing is "everything but a few exclusions".
 Each file is then checked against the exclusion rules (game files, decrypted modules, saves, frame
 or memory dumps, traces, keys and console-bound values) and must be plain text, and every line is
@@ -32,7 +33,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 import zipfile
 
 try:
@@ -51,6 +52,9 @@ MAX_SMALL_BYTES = 1024 * 1024
 #: How many of a title's runtime logs the bundle keeps (the last run and the one before).
 RUNTIME_LOG_COUNT = 2
 
+#: The problem marks (#3404) ``about.txt`` lists for one log; the rest are counted.
+MAX_MARKS_LISTED = 20
+
 #: Folder names whose contents are never taken, at any depth.
 EXCLUDED_DIR_NAMES = frozenset({
     "saves", "savedata", "memstick", "ms0", "keys", "key", "decrypted", "discs", "oracle", "fs",
@@ -64,7 +68,7 @@ EXCLUDED_SUFFIXES = frozenset({
     ".mdmp", ".dump", ".trace", ".tr", ".etl", ".key", ".keys", ".pem", ".pfx", ".p12", ".der",
     ".sav", ".dat", ".sfo", ".pgf", ".at3", ".atrac", ".pmf", ".mp4", ".wav", ".zip", ".7z",
     ".rar", ".gz", ".exe", ".dll", ".o", ".obj", ".so", ".psarc", ".db", ".sqlite", ".ghidra",
-    ".gzf", ".rep",
+    ".gzf", ".rep", ".nkrec",
 })
 #: Words in a file name that mark console-bound or key material.
 EXCLUDED_NAME_WORDS = ("fuseid", "fuse_id", "secure_install", "secureinstall", "idstorage",
@@ -85,28 +89,63 @@ class ReportError(Exception):
 
 _SEP = r"[\\/]+"
 _WORD_AFTER = r"(?![A-Za-z0-9_\-])"
+# A log line can quote JSON. There an escape ("\\n", "\\u00fc") ends in a letter or a digit, which is no
+# part of the word after it, and a letter outside ASCII in a name can be an escape itself.
+_AFTER_ESCAPE = r"(?<=\\[nrtbfNRTBF])|(?<=\\[uU][0-9a-fA-F]{4})"
+_ESCAPED_CHAR = r"\\[uU][0-9a-fA-F]{4}"
+# In "O'Neil" it belongs to the name; as a quote it has no letter on one of its sides.
+_APOSTROPHE = r"(?<=[A-Za-z0-9\x80-\U0010ffff])'(?=[A-Za-z\x80-\U0010ffff])"
+# ``\\?\`` or ``\\.\``, also JSON-escaped.
+_DEVICE_PREFIX = r"\\{2,4}[?.]\\{1,2}"
+# In "a user folder to another drive" the name takes the words, but not the drive: without its letter
+# the rest is no path any more. Nor the prefix, which a POSIX name could take for its own letters.
+_NEXT_PATH = r"(?:(?<![A-Za-z0-9])|" + _AFTER_ESCAPE + r")[A-Za-z]:[\\/]|" + _DEVICE_PREFIX
 _USERS_DIR = re.compile(
-    r"(?:\\\\\?\\|\\\\\.\\|file:/+)?"
+    r"(?:" + _DEVICE_PREFIX + r"|file:/+)?"
     r"(?:(?:/mnt/[A-Za-z]|[A-Za-z]:))?"
     r"[\\/]+(?:Users|Documents and Settings)[\\/]+"
     # Spaces belong to a profile name; line breaks and tabs end it.
-    r"(?P<name>[^\\/\"'<>|:*?,;(){}\[\]\r\n\t]+)",
+    r"(?P<name>(?:(?!" + _NEXT_PATH + r")(?:[^\\/\"'<>|:*?,;(){}\[\]\r\n\t]|" + _ESCAPED_CHAR + r"|" +
+    _APOSTROPHE + r"))+)",
     re.IGNORECASE)
 _POSIX_HOME = re.compile(
-    r"(?<![A-Za-z0-9_.\-])(?:/var)?/(?:home|Users)/(?P<name>[^/\"'<>|:*?,;(){}\[\]\r\n\t]+)"
+    r"(?:(?<![A-Za-z0-9_.\-])|" + _AFTER_ESCAPE + r")(?:/var)?/(?:home|Users)/"
+    r"(?P<name>(?:(?!" + _NEXT_PATH + r")(?:[^/\"'<>|:*?,;(){}\[\]\r\n\t]|" + _APOSTROPHE + r"))+)"
 )
 # A path outside the profile folder (#4327): a drive (with a ``\\?\``, ``\\.\`` or ``file:///``
-# prefix, or a WSL ``/mnt/x`` mount) or a UNC share, in either slash, JSON-escaped or not. It runs
-# to the end of its line or to a quote, ``<``, ``>``, ``|``, ``*``, ``?``, ``;``, ``,`` or ``:``, so a
-# folder name with spaces or brackets is replaced whole and a comma or colon ends the path.
+# prefix, or a WSL ``/mnt/x`` mount) or a UNC share (also ``\\?\UNC\``), JSON-escaped or not.
+# _outside_path_end says where it ends.
+_UNC_HOST = r"(?:\\\\){1,2}(?:[A-Za-z0-9_$]|[^\x00-\x7f]|" + _ESCAPED_CHAR + r")" \
+            r"(?:[A-Za-z0-9._$-]|[^\x00-\x7f]|" + _ESCAPED_CHAR + r")*"
 _OUTSIDE_PATH_START = re.compile(
+    # A folder below the profile folder, JSON-escaped ("~\\AppData\\Local"): its double backslashes
+    # are no UNC share (#5960). No folder name ends in a space, so after one a share can start.
+    r"(?P<below>~(?:\\\\(?!\\)(?:(?:[^\\/\r\n\t\"'<>|:*?,;]|" + _ESCAPED_CHAR + r")*"
+    r"(?:[^\\/\r\n\t\"'<>|:*?,; ]|" + _ESCAPED_CHAR + r")(?=\\\\(?!\\)))?)+)|"
     # A serialized diagnostic can put a path after a JSON-escaped line break ("\\n", "\\r" or
     # "\\t"). Its last character is a letter, so the ordinary word boundary rejects the path.
-    r"(?:(?<![A-Za-z0-9_.\\\-])|(?<=\\[nrt]))"
-    r"(?:(?:\\\\\?\\|\\\\\.\\|file:/+)?[A-Za-z]:|/mnt/[A-Za-z]|(?:\\\\){1,2}[A-Za-z0-9_$][A-Za-z0-9._$-]*)"
-    r"[\\/]+"
+    r"(?:(?<![A-Za-z0-9_.\\\-])|(?<=\\[nrt]))(?:"
+    r"(?:(?:" + _DEVICE_PREFIX + r"|file:/+)?[A-Za-z]:|" + _DEVICE_PREFIX + r"[Uu][Nn][Cc]|"
+    r"/mnt/[A-Za-z]|" + _UNC_HOST + r")[\\/]+"
+    # A user folder directly on the server is "\\NAS~" by now.
+    r"|" + _UNC_HOST + r"(?=~))"
 )
-_OUTSIDE_PATH_END = re.compile(r"[\r\n\t\"'<>|:*?,;]")
+# A colon after a lone letter and before a slash is the next drive in "one drive to another", and a
+# question mark between backslashes the next "\\?\".
+_OUTSIDE_PATH_END = re.compile(r"(?!" + _APOSTROPHE + r")[\r\n\t\"'<>|*,;]|(?<!\\)\?|\?(?!\\)|"
+                               r"(?<![^A-Za-z0-9][A-Za-z]):|:(?![\\/])")
+_BACKSLASHES = re.compile(r"\\+")
+# What a doubled separator follows; after a space, two backslashes start a share.
+_FOLDER_END = re.compile(r"[A-Za-z0-9_:)\]\x80-\U0010ffff]")
+_FILE_SUFFIX = r"\.(?:iso|cso|chd|zip|7z|pbp|prx|elf|bin|exe|dll|jsonl?|txt|log|py)"
+_FILE_THEN_TEXT = re.compile(_FILE_SUFFIX + r"(?= )", re.IGNORECASE)
+# What comes first after a file: the end of its line or quoted text, or more of a path.
+_LINE_END_OR_PATH = re.compile(
+    r"(?P<line_end>[\r\n\"])|[\\/]|" + _FILE_SUFFIX + r"(?![A-Za-z0-9])", re.IGNORECASE)
+# The company in One Drive's folder name, after " - " (after "-" on macOS). In pieces, as the
+# publication audit refuses the folder's name in source.
+_ONEDRIVE_COMPANY = re.compile(
+    r"((?<=[\\/])One" + r"Drive ?+- ?+)(?:[^\\/\r\n\t\"<>|:*?]|" + _ESCAPED_CHAR + r")+", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -131,6 +170,14 @@ class Identity:
                 homes.append(os.environ[var])
         if os.environ.get("HOMEDRIVE") and os.environ.get("HOMEPATH"):
             homes.append(os.environ["HOMEDRIVE"] + os.environ["HOMEPATH"])
+        # A home behind a link (/home is one on some Linux systems), or one given by a short 8.3
+        # name on Windows: a resolved path in a log starts with the other spelling.
+        for home in tuple(homes):
+            try:
+                if os.path.isabs(home):
+                    homes.append(os.path.realpath(home, strict=True))
+            except OSError:
+                pass  # it does not exist, so no path in a log was resolved through it
         try:
             names.append(getpass.getuser())
         except (KeyError, OSError, ImportError):
@@ -147,6 +194,18 @@ class Identity:
                    tuple(dict.fromkeys(h for h in hosts if h)))
 
 
+def _literal(text: str) -> str:
+    """A pattern for the text. A letter outside ASCII matches in either case, as it is or as JSON
+    escapes it."""
+    def one(char: str) -> str:
+        if char < "\x80":
+            return re.escape(char)
+        cases = [case for case in (char, char.lower(), char.upper()) if len(case) == 1]
+        return "(?:" + "|".join(re.escape(form) for case in dict.fromkeys(cases)
+                                for form in (case, json.dumps(case)[1:-1])) + ")"
+    return "".join(map(one, text))
+
+
 def _path_regex(path: str) -> re.Pattern[str] | None:
     """A pattern for a folder in any spelling a log might hold: either slash, doubled slashes
     (JSON escapes), the ``\\\\?\\`` and ``file:///`` prefixes, a ``/mnt/c`` mount."""
@@ -157,27 +216,63 @@ def _path_regex(path: str) -> re.Pattern[str] | None:
     drive = re.match(r"^([A-Za-z]):[\\/]*", text)
     if drive:
         parts = [p for p in re.split(r"[\\/]+", text[drive.end():]) if p]
-        head = (r"(?:\\\\\?\\|\\\\\.\\|file:/+|/)?(?:/mnt/)?" +
+        head = (r"(?:" + _DEVICE_PREFIX + r"|file:/+|/mnt/|/)?" +
                 re.escape(drive.group(1)) + r":" + (_SEP if parts else ""))
         flags = re.IGNORECASE
     else:
         parts = [p for p in re.split(r"[\\/]+", text) if p]
-        head = r"(?<![A-Za-z0-9_.\-])" + (_SEP if text[0] in "\\/" else "")
+        head = r"(?:(?<![A-Za-z0-9_.\-])|" + _AFTER_ESCAPE + r")" + (_SEP if text[0] in "\\/" else "")
     if not parts:
         return None
-    body = _SEP.join(re.escape(p) for p in parts)
+    body = _SEP.join(map(_literal, parts))
     return re.compile(head + body + _WORD_AFTER, flags)
 
 
 def _name_regex(name: str) -> re.Pattern[str] | None:
-    """A name of two characters or more as a whole word in any case, as Copy details masks it
-    (#5038): a single letter is left, so the words "a" and "I" stay."""
+    """A name of two UTF-8 bytes or more as a whole word in any case, as Copy details masks it
+    (#5038): a single ASCII letter is left, so the words "a" and "I" stay. The player's
+    player_dev_log_redact counts bytes too, so a name of one Chinese character is masked."""
     name = name.strip()
-    if len(name) < 2:
+    size = len(name.encode("utf-8", "surrogatepass"))
+    if size < 2:
         return None
-    if len(name) < 3:
-        return re.compile(r"(?<![A-Za-z0-9])" + re.escape(name) + r"(?![A-Za-z0-9])", re.IGNORECASE)
-    return re.compile(r"(?<![A-Za-z0-9_])" + re.escape(name) + r"(?![A-Za-z0-9_])", re.IGNORECASE)
+    if size < 3:
+        word = "[A-Za-z0-9]"
+    else:
+        word = "[A-Za-z0-9_]"
+    return re.compile(rf"(?:(?<!{word})|{_AFTER_ESCAPE}){_literal(name)}(?!{word})", re.IGNORECASE)
+
+
+def _outside_path_end(text: str, start: int, body: int) -> int:
+    """Where the outside path at ``start`` ends; ``body`` is past its drive or server. It runs to
+    the end of its line or to a character no Windows file name has, so a folder name with spaces
+    or brackets is hidden whole. It ends sooner only where the text shows it (#5960):
+
+    - at a JSON escape for a line break or a quote, when every backslash before it is doubled. For a
+      line break two of them must be: one can come from joining a drive's root to a folder, and the
+      escape can then be the start of the next folder's name;
+    - after a file's suffix and a space, when nothing after it on the line is part of a path."""
+    found = _OUTSIDE_PATH_END.search(text, body)
+    end = found.start() if found is not None else len(text)
+    line_end = len(text)
+    doubled = 0
+    for run in _BACKSLASHES.finditer(text, start, end):
+        size = run.end() - run.start()
+        if size == 2 and (run.start() == start or not _FOLDER_END.match(text, run.start() - 1)):
+            break  # a share or a device path as it is, not JSON-escaped
+        if size % 2 == 0:
+            doubled += 1
+            continue
+        after = text[run.end():run.end() + 1]
+        if (after == '"' and doubled) or (after in ("n", "r", "t") and doubled > 1):
+            end = line_end = run.end() - 1
+        break
+    files = list(_FILE_THEN_TEXT.finditer(text, body, end))
+    if files:
+        found = _LINE_END_OR_PATH.search(text, files[-1].end(), line_end)
+        if found is None or found.group("line_end") is not None:
+            return files[-1].end()
+    return end
 
 
 def _redact_outside_paths(text: str) -> str:
@@ -186,19 +281,31 @@ def _redact_outside_paths(text: str) -> str:
     copied = 0
     search_from = 0
     while (start := _OUTSIDE_PATH_START.search(text, search_from)) is not None:
+        if start.group("below") is not None:
+            search_from = start.end()
+            continue
         shape = _USERS_DIR.match(text, start.start())
         if shape is not None and shape.group("name").lower() in GENERIC_PROFILE_NAMES:
             # Resume inside the diagnostic so another path on this line can still be redacted.
             search_from = shape.end()
             continue
-        end = _OUTSIDE_PATH_END.search(text, start.end())
         parts.extend((text[copied:start.start()], "<path>"))
-        copied = search_from = end.start() if end is not None else len(text)
+        copied = search_from = _outside_path_end(text, start.start(), start.end())
     parts.append(text[copied:])
     return "".join(parts)
 
 
-_MARKERS = frozenset({"<path>", "<user>", "<host>"})
+_MARKERS = frozenset({"<path>", "<user>", "<host>", "<device>"})
+
+# The quoted names on an "audio:" log line (src/rt/audio_sdl3.c, audio_device_line), up to the
+# line's last quote since a name can hold quotes itself, or to its end when none closes it.
+_AUDIO_DEVICE = re.compile(r'((?:(?<![A-Za-z0-9_])|' + _AFTER_ESCAPE + r')audio: [^"\r\n]*)'
+                           r'"(?:([^\r\n]*)"|[^\r\n]*)')
+
+
+def _mask_audio_device(match: re.Match[str]) -> str:
+    was = '" (was "' in (match.group(2) or "")
+    return match.group(1) + ('"<device>" (was "<device>"' if was else '"<device>"')
 
 
 def _marker_or(replacement: str) -> Callable[[re.Match[str]], str]:
@@ -212,32 +319,69 @@ def _marker_or(replacement: str) -> Callable[[re.Match[str]], str]:
     return replace
 
 
+def _spellings(values: Iterable[str]) -> list[str]:
+    """Each value as it is and as JSON escapes it (``\\u00fc`` for u-umlaut), longest first, so a
+    JSON line quoted in a log hides a name like any other line."""
+    found = [spelling for value in values for spelling in (value, json.dumps(value)[1:-1])]
+    return sorted(dict.fromkeys(found), key=len, reverse=True)
+
+
 def redact_text(text: str, identity: Identity) -> str:
     """The text with the home folder as ``~``, the account name as ``<user>`` and the machine
     name as ``<host>``. The home folder is found both as the known value and by shape
     (a Windows profile folder with or without a drive or ``/mnt/c`` mount, a Linux ``home`` or
     macOS ``Users`` folder), so a report from another account on the same machine is covered
-    too. A path on another drive or a UNC share is ``<path>``, the rest of its line too (#4327)."""
-    for home in sorted(identity.home_dirs, key=len, reverse=True):
+    too. A path on another drive or a UNC share is ``<path>`` (#4327), as is the company in a
+    One Drive folder's name; the folders below ``~`` and the text after a path stay (#5960).
+    The sound device an ``audio:`` line names is ``<device>``."""
+    text = _AUDIO_DEVICE.sub(_mask_audio_device, text)
+    for home in _spellings(identity.home_dirs):
         pattern = _path_regex(home)
         if pattern is not None:
             text = pattern.sub("~", text)
 
     def users_dir(match: re.Match[str]) -> str:
-        return match.group(0) if match.group("name").lower() in GENERIC_PROFILE_NAMES else "~"
+        name = match.group("name")
+        if name.lower() in GENERIC_PROFILE_NAMES:
+            return match.group(0)
+        # No folder name ends in these: they part it from the next path. Without one, a share there
+        # would touch the "~" and look like a JSON-escaped folder below it.
+        return "~" + name[-1] if name[-1] in " =" else "~"
 
     text = _USERS_DIR.sub(users_dir, text)
     text = _POSIX_HOME.sub(users_dir, text)
     text = _redact_outside_paths(text)
-    for name in sorted(identity.user_names, key=len, reverse=True):
+    text = _ONEDRIVE_COMPANY.sub(r"\1<path>", text)
+    for name in _spellings(identity.user_names):
         pattern = _name_regex(name)
         if pattern is not None:
             text = pattern.sub(_marker_or("<user>"), text)
-    for host in sorted(identity.host_names, key=len, reverse=True):
+    for host in _spellings(identity.host_names):
         pattern = _name_regex(host)
         if pattern is not None:
             text = pattern.sub(_marker_or("<host>"), text)
     return text
+
+
+def _redact_json(value: object, identity: Identity) -> object:
+    """Parsed JSON with every string redacted, keys included. The values are redacted, never the
+    serialized text: its escapes split a name that is not plain ASCII, so only part of it matched.
+    Keys that become equal are numbered, so none is lost."""
+    if isinstance(value, str):
+        return redact_text(value, identity)
+    if isinstance(value, list):
+        return [_redact_json(item, identity) for item in value]
+    if isinstance(value, dict):
+        out: dict[str, object] = {}
+        for key, item in value.items():
+            shown = base = redact_text(str(key), identity)
+            count = 1
+            while shown in out:
+                count += 1
+                shown = f"{base} ({count})"
+            out[shown] = _redact_json(item, identity)
+        return out
+    return value
 
 
 # --------------------------------------------------------------------------------------------
@@ -339,6 +483,7 @@ class ReportInputs:
     flight_recorder: Path | None = None
     #: The source commit the player was built from (its About page shows it); "" when unknown.
     build_commit: str = ""
+    include_power_and_refresh: bool = False
 
 
 def resolve_layout(user_data_root: Path, logs_dir: Path | None = None,
@@ -365,8 +510,9 @@ def _slug(text: str, fallback: str) -> str:
 
 
 def _read_allowed(path: Path, limit: int, plan: BundlePlan, label: str,
-                  identity: Identity) -> BundleEntry | None:
-    """Read one allow-listed file: refuse it by rule, require plain text, keep a tail, redact."""
+                  identity: Identity | None) -> BundleEntry | None:
+    """Read one allow-listed file: refuse it by rule, require plain text, keep a tail, redact.
+    With no ``identity`` the text comes back as read, for a caller that redacts it as JSON."""
     # The rules judge the name inside the bundle, not the folders above the source file.
     reason = exclusion_reason(label)
     if reason:
@@ -393,7 +539,12 @@ def _read_allowed(path: Path, limit: int, plan: BundlePlan, label: str,
     if not looks_like_text(text.encode("utf-8") if encoding else raw):
         plan.skipped.append((label, "is not plain text"))
         return None
-    text = redact_text(text, identity)
+    # A replay is text. Refuse it even under a log name or with its header outside the tail.
+    if re.search(r"^(?:NKREC|NKPAD|NKANSW|NKDLG|NKCLK|NKCKPT|NKREC_END) ", text, re.MULTILINE):
+        plan.skipped.append((label, "contains replay data"))
+        return None
+    if identity is not None:
+        text = redact_text(text, identity)
     note = f"first {cut} bytes left out" if cut else ""
     if cut:
         text = f"[{cut} earlier bytes left out]\n" + text
@@ -428,7 +579,7 @@ def flight_recorder_summary(path: Path, identity: Identity) -> str:
                 summary[f"{key}_count"] = len(value)
     else:
         summary["note"] = "the file is not a JSON object"
-    return redact_text(json.dumps(_scrub_json(summary), indent=2, sort_keys=True), identity)
+    return json.dumps(_redact_json(_scrub_json(summary), identity), indent=2, sort_keys=True)
 
 
 def _newest(paths: Iterable[Path]) -> list[Path]:
@@ -449,6 +600,38 @@ def runtime_logs(logs_dir: Path, title_id: str) -> list[Path]:
         return [logs_dir / n for n in names if (logs_dir / n).is_file()]
     found = [p for p in logs_dir.glob("game-*-last.txt") if p.is_file()]
     return _newest(found)[:RUNTIME_LOG_COUNT]
+
+
+#: The line "Mark a problem here" on the pause menu writes (PAUSE_MARK_FORMAT in src/rt/gui.c).
+_MARK = re.compile(
+    r"SR_MARK: problem=(?P<kind>audio|video|input|other) "
+    r"utc=(?P<date>\d{4}-\d{2}-\d{2})T(?P<time>\d{2}:\d{2}:\d{2})Z "
+    r"run_ms=(?P<ms>\d{1,20}) vblank=(?P<vblank>\d{1,10}) mode=(?P<mode>authentic|enhanced|ace)")
+#: What went wrong, in the words of the mark page's buttons.
+_MARK_WORDS = {"audio": "Sound", "video": "Picture", "input": "Controls", "other": "Something else"}
+
+
+def problem_marks(path: Path) -> list[str]:
+    """The moments the player marked in a runtime log, oldest first, one line each. The whole log is
+    read, a piece of a line at a time: a mark from early in a long run stays listed although the
+    bundle keeps only the log's tail. A log the launcher cut has the earlier marks at its top
+    (nk_launch_keep_run_log_in). Only the fields the game writes are used, never other text."""
+    marks: list[str] = []
+    try:
+        with path.open("rb") as stream:
+            encoding = "utf-16" if stream.read(2) in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+        with path.open("r", encoding=encoding, errors="replace") as log:
+            for line in iter(lambda: log.readline(4096), ""):
+                found = _MARK.fullmatch(line.rstrip("\r\n")) if line.startswith("SR_MARK: ") else None
+                if found is None:
+                    continue
+                seconds = int(found["ms"]) // 1000
+                marks.append(f"{found['date']} {found['time']}Z  {_MARK_WORDS[found['kind']]}  "
+                             f"{seconds // 3600}:{seconds // 60 % 60:02d}:{seconds % 60:02d} into the run, "
+                             f"VBLANK {int(found['vblank'])}, {found['mode'].capitalize()}")
+    except OSError:
+        return marks
+    return marks
 
 
 def settings_files(config_dir: Path) -> list[Path]:
@@ -537,6 +720,8 @@ def _gpu_lines() -> list[str]:
         env: dict[str, str] | None = None
         if sys.platform == "win32":
             command = [powershell_exe(), "-NoProfile", "-NonInteractive", "-Command",
+                       # Without this the names come in the console's code page (#5714).
+                       "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
                        "Get-CimInstance Win32_VideoController | ForEach-Object "
                        "{ $_.Name + ' | driver ' + $_.DriverVersion }"]
             env = powershell_env()
@@ -544,13 +729,146 @@ def _gpu_lines() -> list[str]:
             command = ["lspci"]
         else:
             return []
-        done = subprocess.run(command, capture_output=True, text=True, timeout=20, env=env, check=False)
+        done = subprocess.run(command, capture_output=True, timeout=20, env=env, check=False)
     except (OSError, subprocess.SubprocessError):
         return []
-    lines = [ln.strip() for ln in done.stdout.splitlines() if ln.strip()]
+    # Decoded here: with text=True a byte that is not UTF-8 leaves stdout None on Windows.
+    text = (done.stdout or b"").decode("utf-8", errors="replace")
+    # A control character in a name becomes a space, never part of the report.
+    shown = ("".join(ch if ch.isprintable() else " " for ch in ln) for ln in text.split("\n"))
+    lines = [ln.strip() for ln in shown if ln.strip()]
     if sys.platform.startswith("linux"):
         lines = [ln for ln in lines if re.search(r"VGA|3D|Display", ln)]
     return lines[:4]
+
+
+def _power_text(plugged_in: bool | None, percent: int | None) -> str:
+    if plugged_in is None:
+        return "unknown"
+    text = "plugged in" if plugged_in else "on battery"
+    return text if percent is None else f"{text}, {percent}% charged"
+
+
+def _windows_power(kernel32: Any) -> str:
+    """GetSystemPowerStatus: 255 is unknown for each field, battery flag 128 is no battery."""
+    import ctypes
+
+    class PowerStatus(ctypes.Structure):
+        _fields_ = [("ac_line", ctypes.c_uint8), ("battery_flag", ctypes.c_uint8),
+                    ("percent", ctypes.c_uint8), ("system_flag", ctypes.c_uint8),
+                    ("life", ctypes.c_uint32), ("full_life", ctypes.c_uint32)]
+
+    status = PowerStatus()
+    if not kernel32.GetSystemPowerStatus(ctypes.byref(status)):
+        return "unknown"
+    battery = status.battery_flag == 255 or not status.battery_flag & 128
+    return _power_text({0: False, 1: True}.get(status.ac_line),
+                       status.percent if battery and status.percent <= 100 else None)
+
+
+def _linux_power(supplies: Path) -> str:
+    """The PC's own supplies under sysfs; a mouse's or a controller's battery has scope Device."""
+    def value(supply: Path, name: str) -> str:
+        try:
+            return (supply / name).read_text(encoding="ascii", errors="replace").strip()
+        except OSError:
+            return ""
+
+    online: list[bool] = []
+    batteries: set[str] = set()
+    percent: int | None = None
+    for supply in sorted(supplies.iterdir()):
+        if value(supply, "scope") == "Device":
+            continue
+        kind = value(supply, "type")
+        if kind == "Battery":
+            batteries.add(value(supply, "status"))
+            capacity = value(supply, "capacity")
+            if percent is None and capacity.isdecimal() and int(capacity) <= 100:
+                percent = int(capacity)
+        elif kind in ("Mains", "USB") and value(supply, "online") in ("0", "1"):
+            online.append(value(supply, "online") != "0")
+    # A supply that is offline proves no battery: a desktop's empty USB-C port is one too.
+    if any(online):
+        return _power_text(True, percent)
+    if "Discharging" in batteries:
+        return _power_text(False, percent)
+    charged = {"Charging"} if online else {"Charging", "Full", "Not charging"}
+    return _power_text(True if batteries & charged else None, percent)
+
+
+def _power_state() -> str:
+    """Whether the PC runs on its battery, which slows many laptops; best effort and read-only."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            return _windows_power(ctypes.windll.kernel32)
+        if sys.platform.startswith("linux"):
+            return _linux_power(Path("/sys/class/power_supply"))
+    except (OSError, AttributeError):
+        pass
+    return "unknown"
+
+
+def _windows_refresh_rates(user32: Any) -> list[str]:
+    """The current rate of each display on the desktop, the main one first. A driver answers 0
+    or 1 for its default rate, which names no number."""
+    import ctypes
+
+    class DisplayDevice(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_uint32), ("name", ctypes.c_uint16 * 32),
+                    ("description", ctypes.c_uint16 * 128), ("state", ctypes.c_uint32),
+                    ("id", ctypes.c_uint16 * 128), ("key", ctypes.c_uint16 * 128)]
+
+    class DisplayMode(ctypes.Structure):  # DEVMODEW, 220 bytes
+        _fields_ = [("name", ctypes.c_uint16 * 32), ("versions", ctypes.c_uint16 * 2),
+                    ("size", ctypes.c_uint16), ("extra", ctypes.c_uint16),
+                    ("fields", ctypes.c_uint32), ("position", ctypes.c_uint32 * 4),
+                    ("printer", ctypes.c_uint16 * 5), ("form", ctypes.c_uint16 * 32),
+                    ("log_pixels", ctypes.c_uint16), ("bits", ctypes.c_uint32),
+                    ("width", ctypes.c_uint32), ("height", ctypes.c_uint32),
+                    ("flags", ctypes.c_uint32), ("frequency", ctypes.c_uint32),
+                    ("rest", ctypes.c_uint32 * 8)]
+
+    attached, primary, current_settings = 1, 4, 0xFFFFFFFF
+    rates: list[tuple[bool, str]] = []
+    for index in range(16):
+        device = DisplayDevice(size=ctypes.sizeof(DisplayDevice))
+        if not user32.EnumDisplayDevicesW(None, index, ctypes.byref(device), 0):
+            break
+        mode = DisplayMode(size=ctypes.sizeof(DisplayMode))
+        if (device.state & attached
+                and user32.EnumDisplaySettingsW(device.name, current_settings, ctypes.byref(mode))
+                and mode.frequency > 1):
+            rates.append((not device.state & primary, f"{mode.frequency} Hz"))
+    return [rate for _secondary, rate in sorted(rates, key=lambda item: item[0])]
+
+
+def _xrandr_refresh_rates(text: str) -> list[str]:
+    """The rate ``xrandr --current`` marks with ``*`` for each output, the primary one first."""
+    rates: list[tuple[bool, str]] = []
+    is_primary = False
+    for line in text.splitlines():
+        if line[:1].strip():
+            is_primary = " connected primary " in line
+        elif match := re.search(r"\s(\d+(?:\.\d+)?)\*", line):
+            rates.append((not is_primary, f"{match.group(1)} Hz"))
+    return [rate for _secondary, rate in sorted(rates, key=lambda item: item[0])]
+
+
+def _refresh_rates() -> list[str]:
+    """The displays' refresh rates the OS reports, best effort and read-only."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            return _windows_refresh_rates(ctypes.windll.user32)
+        if sys.platform.startswith("linux"):
+            done = subprocess.run(["xrandr", "--current"], capture_output=True, text=True,
+                                  timeout=20, check=False)
+            return _xrandr_refresh_rates(done.stdout)
+    except (OSError, AttributeError, subprocess.SubprocessError):
+        pass
+    return []
 
 
 def _project_identity(project_root: Path, build_commit: str = "") -> tuple[str, str]:
@@ -596,18 +914,32 @@ def _tools_version(project_root: Path) -> str:
 def build_about(inputs: ReportInputs, entries: Sequence[BundleEntry], project_root: Path,
                 now: _dt.datetime, gpu: Callable[[], list[str]] = _gpu_lines,
                 memory: Callable[[], int | None] = _memory_bytes,
-                redact: Callable[[str], str] = lambda text: text) -> str:
-    """``about.txt``: versions, machine, title, package state and the file list with times.
+                redact: Callable[[str], str] = lambda text: text,
+                power: Callable[[], str] = _power_state,
+                refresh: Callable[[], list[str]] = _refresh_rates,
+                marks: Sequence[tuple[str, Sequence[str]]] = ()) -> str:
+    """``about.txt``: problem marks, versions, machine, title, package state and the file list with times.
     ``redact`` is applied to each value the file quotes, never to its own words, so they stay
     whatever the account or machine is called (#4648)."""
     version, commit = _project_identity(project_root, inputs.build_commit)
     ram = memory()
     lines = [
         "Nakagawa Recomp problem report",
-        f"Made: {now.strftime('%Y-%m-%d %H:%M:%SZ')} on this PC. Nothing was uploaded.",
-        "Redacted: your home folder is shown as ~, your account name as <user> and this PC's",
+        f"Made: {now.strftime('%Y-%m-%d %H:%M:%SZ')} on this device. Nothing was uploaded.",
+        "Redacted: your home folder is shown as ~, your account name as <user> and this device's",
         "name as <host>. Game files, saves, dumps, traces and keys are never included.",
         "",
+    ]
+    if marks:
+        lines.append("Problems marked in the game:")
+        for name, moments in marks:
+            left = len(moments) - MAX_MARKS_LISTED
+            lines.append(f"  {redact(name)}")
+            if left > 0:
+                lines.append(f"    {left} earlier not listed")
+            lines += [f"    {moment}" for moment in moments[-MAX_MARKS_LISTED:]]
+        lines.append("")
+    lines += [
         f"Report format: {SCHEMA_VERSION}",
         f"Nakagawa version: {redact(version)}",
         f"Source commit: {redact(commit)}",
@@ -620,6 +952,11 @@ def build_about(inputs: ReportInputs, entries: Sequence[BundleEntry], project_ro
     adapters = [redact(adapter) for adapter in gpu()]
     lines.append("GPU and driver: " + (adapters[0] if adapters else "unknown"))
     lines.extend("                " + extra for extra in adapters[1:])
+    if inputs.include_power_and_refresh:
+        lines += [
+            f"Display refresh rate: {', '.join(refresh()) or 'unknown'}",
+            f"Power: {power()}",
+        ]
     state, package_times = _package_state(inputs)
     lines += [
         f"Title id: {redact(inputs.title_id) if inputs.title_id else 'none chosen'}",
@@ -694,7 +1031,9 @@ def build_plan(inputs: ReportInputs, identity: Identity, project_root: Path,
                now: _dt.datetime | None = None,
                doctor: Callable[[Path], str] = run_doctor,
                gpu: Callable[[], list[str]] = _gpu_lines,
-               memory: Callable[[], int | None] = _memory_bytes) -> BundlePlan:
+               memory: Callable[[], int | None] = _memory_bytes,
+               power: Callable[[], str] = _power_state,
+               refresh: Callable[[], list[str]] = _refresh_rates) -> BundlePlan:
     """Collect, check and redact everything the report will hold; write nothing."""
     now = now or _dt.datetime.now(_dt.timezone.utc)
     if inputs.title_id and not _ID_OK.match(inputs.title_id):
@@ -711,18 +1050,23 @@ def build_plan(inputs: ReportInputs, identity: Identity, project_root: Path,
             plan.entries.append(entry)
 
     logs = inputs.logs_dir
+    marks: list[tuple[str, list[str]]] = []
     if logs.is_dir():
         for path in runtime_logs(logs, inputs.title_id):
+            taken = len(plan.entries)
             take(path, f"logs/{path.name}", MAX_LOG_BYTES)
+            if len(plan.entries) > taken and (moments := problem_marks(path)):
+                marks.append((f"logs/{path.name}", moments))
         for name in ("player-output.txt", "developer-log.txt"):
             if (logs / name).is_file():
                 take(logs / name, f"logs/{name}", MAX_LOG_BYTES)
     for path in settings_files(inputs.config_dir):
-        entry = _read_allowed(path, MAX_SMALL_BYTES, plan, f"settings/{path.name}", identity)
+        entry = _read_allowed(path, MAX_SMALL_BYTES, plan, f"settings/{path.name}", None)
         if entry is None:
             continue
         try:
-            scrubbed = json.dumps(_scrub_json(json.loads(entry.data.decode("utf-8"))), indent=2, sort_keys=True)
+            settings = _scrub_json(json.loads(entry.data.decode("utf-8")))
+            scrubbed = json.dumps(_redact_json(settings, identity), indent=2, sort_keys=True)
             entry = BundleEntry(entry.arcname, (scrubbed + "\n").encode("utf-8"), entry.note)
         except ValueError:
             # Not valid JSON, so its keys cannot be found to redact: it could carry the nickname
@@ -751,10 +1095,15 @@ def build_plan(inputs: ReportInputs, identity: Identity, project_root: Path,
             except (OSError, ValueError) as exc:
                 plan.skipped.append(("flight-recorder summary", f"could not be summarised ({exc})"))
 
-    doctor_text = redact_text(doctor(project_root), identity)
+    # nk_doctor prints JSON; a sentence saying why there are no results is plain text.
+    doctor_text = doctor(project_root)
+    try:
+        doctor_text = json.dumps(_redact_json(json.loads(doctor_text), identity), indent=2, sort_keys=True)
+    except ValueError:
+        doctor_text = redact_text(doctor_text, identity)
     plan.entries.append(BundleEntry("nk_doctor.txt", (doctor_text.rstrip() + "\n").encode("utf-8")))
     about = build_about(inputs, plan.entries, project_root, now, gpu, memory,
-                        lambda text: redact_text(text, identity))
+                        lambda text: redact_text(text, identity), power, refresh, marks)
     plan.entries.insert(0, BundleEntry("about.txt", about.encode("utf-8")))
     return plan
 

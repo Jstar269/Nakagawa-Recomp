@@ -47,20 +47,21 @@ void nk_ui_sdl_input_set_event_origin(NkUiSdlInput *state, float x, float y) {
     }
 }
 
-/* A window-event position in logical UI pixels: from the UI's origin, then scaled. */
-static inline float nk_ui_sdl_x(const NkUiSdlInput *state, float x) {
-    return (x - state->event_origin_x) * state->event_scale;
-}
-
-static inline float nk_ui_sdl_y(const NkUiSdlInput *state, float y) {
-    return (y - state->event_origin_y) * state->event_scale;
-}
-
 #ifndef NK_UI_WITH_SDL3
 
 NkUiButtonLabel nk_ui_sdl_button_label(int sdl_gamepad_button_label) {
     (void)sdl_gamepad_button_label;
     return NK_UI_LABEL_UNKNOWN;
+}
+
+int nk_ui_sdl_input_face(const NkUiSdlInput *state, uint32_t which, int sdl_button) {
+    (void)state;
+    (void)which;
+    return sdl_button;
+}
+
+bool nk_ui_sdl_input_confirm_east(const NkUiSdlInput *state) {
+    return state != NULL && state->input.confirm_east;
 }
 
 size_t nk_ui_sdl_input_translate(NkUiSdlInput *state, const union SDL_Event *event,
@@ -84,6 +85,15 @@ size_t nk_ui_sdl_input_host_press(NkUiSdlInput *state, const union SDL_Event *ev
 
 #else
 
+/* A window-event position in logical UI pixels: from the UI's origin, then scaled. */
+static inline float nk_ui_sdl_x(const NkUiSdlInput *state, float x) {
+    return (x - state->event_origin_x) * state->event_scale;
+}
+
+static inline float nk_ui_sdl_y(const NkUiSdlInput *state, float y) {
+    return (y - state->event_origin_y) * state->event_scale;
+}
+
 NkUiButtonLabel nk_ui_sdl_button_label(int label) {
     switch (label) {
     case SDL_GAMEPAD_BUTTON_LABEL_A: return NK_UI_LABEL_A;
@@ -96,6 +106,27 @@ NkUiButtonLabel nk_ui_sdl_button_label(int label) {
     case SDL_GAMEPAD_BUTTON_LABEL_TRIANGLE: return NK_UI_LABEL_TRIANGLE;
     default: return NK_UI_LABEL_UNKNOWN;
     }
+}
+
+/* A remote is an open pad with neither a stick nor a hat, as nk_pad_is_controller
+   (src/core/nk_input_profile.h) tells it from a controller: its OK key is SOUTH. */
+static bool nk_ui_sdl_is_remote(SDL_JoystickID id) {
+    SDL_Gamepad *pad = id != 0u ? SDL_GetGamepadFromID(id) : NULL;
+    SDL_Joystick *joy = pad != NULL ? SDL_GetGamepadJoystick(pad) : NULL;
+    return joy != NULL && SDL_GetNumJoystickAxes(joy) < 2 && SDL_GetNumJoystickHats(joy) < 1;
+}
+
+bool nk_ui_sdl_input_confirm_east(const NkUiSdlInput *state) {
+    return state != NULL && state->input.confirm_east &&
+           !nk_ui_sdl_is_remote((SDL_JoystickID)nk_ui_input_last_device(&state->input));
+}
+
+int nk_ui_sdl_input_face(const NkUiSdlInput *state, uint32_t which, int sdl_button) {
+    if (state != NULL && state->input.confirm_east && !nk_ui_sdl_is_remote(which)) {
+        if (sdl_button == SDL_GAMEPAD_BUTTON_SOUTH) return SDL_GAMEPAD_BUTTON_EAST;
+        if (sdl_button == SDL_GAMEPAD_BUTTON_EAST) return SDL_GAMEPAD_BUTTON_SOUTH;
+    }
+    return sdl_button;
 }
 
 /* The family comes from the label printed on the south button, never from the pad name. */
@@ -196,7 +227,7 @@ static size_t nk_ui_sdl_key(NkUiSdlInput *state, const SDL_KeyboardEvent *key, d
 static size_t nk_ui_sdl_pad_button(NkUiSdlInput *state, const SDL_GamepadButtonEvent *b,
                                    double now_s, NkUiEvent *out, size_t cap) {
     NkUiInputButton button;
-    switch (b->button) {
+    switch (nk_ui_sdl_input_face(state, b->which, b->button)) {
     case SDL_GAMEPAD_BUTTON_DPAD_UP: button = NK_UI_BTN_UP; break;
     case SDL_GAMEPAD_BUTTON_DPAD_DOWN: button = NK_UI_BTN_DOWN; break;
     case SDL_GAMEPAD_BUTTON_DPAD_LEFT: button = NK_UI_BTN_LEFT; break;
@@ -334,18 +365,39 @@ size_t nk_ui_sdl_input_translate(NkUiSdlInput *state, const union SDL_Event *eve
         return used + nk_ui_input_device_change(&state->input, device, family, false,
                                                 out + used, cap - used);
     }
+    /* SDL_SendTouch sends the first finger's mouse events before its finger events.
+       Wait for its own lift or cancellation before accepting that mouse release. */
+    case SDL_EVENT_FINGER_DOWN:
+        if (!state->finger_down && state->input.pointer_down && state->input.touch &&
+            event->tfinger.touchID != SDL_PEN_TOUCHID && event->tfinger.touchID != SDL_MOUSE_TOUCHID) {
+            state->finger_down = true;
+            state->touch_id = event->tfinger.touchID;
+            state->finger_id = event->tfinger.fingerID;
+        }
+        return 0u;
+    case SDL_EVENT_FINGER_UP:
+    case SDL_EVENT_FINGER_CANCELED:
+        if (!state->finger_down || state->touch_id != event->tfinger.touchID ||
+            state->finger_id != event->tfinger.fingerID) return 0u;
+        state->finger_down = false;
+        n = nk_ui_input_touch(&state->input, state->input.pointer_x, state->input.pointer_y,
+                              false, out, cap);
+        if (n && out[n - 1u].type == NK_UI_EV_POINTER)
+            out[n - 1u].cancelled = event->type == SDL_EVENT_FINGER_CANCELED;
+        return n;
     case SDL_EVENT_MOUSE_MOTION:
+        if (event->motion.which == SDL_TOUCH_MOUSEID && !state->input.pointer_down) return 0u;
         return nk_ui_input_pointer(&state->input, nk_ui_sdl_x(state, event->motion.x),
                                    nk_ui_sdl_y(state, event->motion.y),
                                    state->input.pointer_down, out, cap);
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
-        /* SDL reports a tap or a pen press as the left button of a mouse it names
-           SDL_TOUCH_MOUSEID or SDL_PEN_MOUSEID. Only these are read, not the finger and
-           pen events themselves, so one tap is never taken twice. */
-        if ((event->button.which == SDL_TOUCH_MOUSEID ||
-             event->button.which == SDL_PEN_MOUSEID) &&
-            event->button.button == SDL_BUTTON_LEFT) {
+        if (event->button.which == SDL_PEN_MOUSEID && event->button.button == SDL_BUTTON_LEFT) {
+            return nk_ui_input_pen(&state->input, nk_ui_sdl_x(state, event->button.x),
+                                   nk_ui_sdl_y(state, event->button.y), event->button.down, out, cap);
+        }
+        if (event->button.which == SDL_TOUCH_MOUSEID && event->button.button == SDL_BUTTON_LEFT) {
+            if (!event->button.down && state->finger_down) return 0u;
             return nk_ui_input_touch(&state->input, nk_ui_sdl_x(state, event->button.x),
                                      nk_ui_sdl_y(state, event->button.y),
                                      event->button.down, out, cap);

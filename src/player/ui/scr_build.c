@@ -225,8 +225,7 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
                      finished ? NK_UI_STR(BUILD_PACKAGE_BUILT)
                      : model->built ? NK_UI_STR(BUILD_CHECKING) : NK_UI_STR(BUILD_BUILDING_PACKAGE),
                      finished ? theme->ready : theme->accent_dark);
-    nk_ui_text_role(ui, FLOW_ID_TITLE, safe_text(model->title_line, NK_UI_STR(BUILD_PACKAGE_BUILD)),
-                    NK_UI_TYPE_TITLE, theme->paper);
+    scr_flow_title(ui, safe_text(model->title_line, NK_UI_STR(BUILD_PACKAGE_BUILD)), inner);
     {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
                                      NK_UI_SPACE_2);
@@ -371,7 +370,9 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
    in their columns (a first or last game's Up or Down is off, not gone). One
    button pauses the queue and resumes it; a paused queue says so in its title,
    its lead and its hint. A build cannot stop halfway, so Pause lets the one
-   that runs finish. */
+   that runs finish. The page opens on Back, and the focus goes there when its
+   button leaves the page: no other button is the default, so a press too many
+   changes nothing (#5910). */
 PlayerUiAction player_ui_screen_queue(NkUi *ui, const PlayerUiQueueModel *model) {
     static const NkUiPromptItem prompts[] = {
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(BUILD_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(BUILD_SELECT)},
@@ -410,7 +411,8 @@ PlayerUiAction player_ui_screen_queue(NkUi *ui, const PlayerUiQueueModel *model)
     if (model->total == 0u) {
         lead = NK_UI_STR(BUILD_QUEUE_ADD_HELP);
     } else if (tools_cancelled) {
-        lead = NK_UI_STR(BUILD_QUEUE_TOOLS_CANCELLED);
+        lead = model->tools_packed ? NK_UI_STR(BUILD_QUEUE_UNPACK_CANCELLED)
+                                   : NK_UI_STR(BUILD_QUEUE_TOOLS_CANCELLED);
     } else if (model->paused) {
         lead = NK_UI_STR(BUILD_QUEUE_START_FAILED);
     } else if (model->held && model->building) {
@@ -433,7 +435,7 @@ PlayerUiAction player_ui_screen_queue(NkUi *ui, const PlayerUiQueueModel *model)
                 NkUiLayout line = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
                                               NK_UI_SPACE_3);
                 NkUiTextStyle name = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
-                uint32_t small = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_ROW;
+                uint32_t small = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_ROW | NK_UI_BUTTON_NOT_DEFAULT;
                 float buttons = row->building ? 0.0f
                     : nk_ui_button_width(ui, NK_UI_STR(BUILD_QUEUE_MOVE_UP), small) +
                       nk_ui_button_width(ui, NK_UI_STR(BUILD_QUEUE_MOVE_DOWN), small) +
@@ -471,6 +473,13 @@ PlayerUiAction player_ui_screen_queue(NkUi *ui, const PlayerUiQueueModel *model)
                         result = action(PLAYER_UI_ACTION_QUEUE, row->title_index,
                                         (PlayerUiPrimaryAction)PLAYER_UI_QUEUE_REMOVE);
                     }
+                    const char *game = safe_text(row->title, NK_UI_STR(BUILD_QUEUE_GAME_FALLBACK));
+                    access_row(ui, (NkUiId)(PLAYER_UI_ID_QUEUE_UP_BASE + (NkUiId)i), game, NULL,
+                               NK_UI_STR(BUILD_QUEUE_MOVE_UP));
+                    access_row(ui, (NkUiId)(PLAYER_UI_ID_QUEUE_DOWN_BASE + (NkUiId)i), game, NULL,
+                               NK_UI_STR(BUILD_QUEUE_MOVE_DOWN));
+                    access_row(ui, (NkUiId)(PLAYER_UI_ID_QUEUE_REMOVE_BASE + (NkUiId)i), game, NULL,
+                               NK_UI_STR(BUILD_QUEUE_REMOVE));
                 }
                 nk_ui_end_container(ui);
             }
@@ -495,7 +504,7 @@ PlayerUiAction player_ui_screen_queue(NkUi *ui, const PlayerUiQueueModel *model)
             if (model->total > 0u) {
                 /* One button, so the focus stays on it: Pause, then Resume. */
                 const char *label = stopped ? NK_UI_STR(BUILD_QUEUE_RESUME) : NK_UI_STR(BUILD_QUEUE_PAUSE);
-                uint32_t look = stopped ? NK_UI_BUTTON_PRIMARY : 0u;
+                uint32_t look = NK_UI_BUTTON_NOT_DEFAULT | (stopped ? NK_UI_BUTTON_PRIMARY : 0u);
                 nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, label, look));
                 if (nk_ui_button(ui, PLAYER_UI_ID_QUEUE_PAUSE, label, look)) {
                     result = action(PLAYER_UI_ACTION_QUEUE, 0u,
@@ -504,8 +513,8 @@ PlayerUiAction player_ui_screen_queue(NkUi *ui, const PlayerUiQueueModel *model)
                 }
             }
             if (earlier || later) {
-                uint32_t back = earlier ? 0u : NK_UI_BUTTON_DISABLED;
-                uint32_t next = later ? 0u : NK_UI_BUTTON_DISABLED;
+                uint32_t back = NK_UI_BUTTON_NOT_DEFAULT | (earlier ? 0u : NK_UI_BUTTON_DISABLED);
+                uint32_t next = NK_UI_BUTTON_NOT_DEFAULT | (later ? 0u : NK_UI_BUTTON_DISABLED);
                 nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(BUILD_QUEUE_EARLIER), back));
                 if (nk_ui_button(ui, PLAYER_UI_ID_QUEUE_PAGE_BACK, NK_UI_STR(BUILD_QUEUE_EARLIER), back)) {
                     result = action(PLAYER_UI_ACTION_QUEUE, 0u,

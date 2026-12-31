@@ -6,8 +6,8 @@ the native player and record the result. It covers public synthetic and homebrew
 titles only. Retail titles, including the checked-in HST manifest, are not qualified
 here: `validate` names a checked-in retail manifest as `SKIP`.
 
-Umbrella
-for title intake: [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308).
+How far each game gets is in [`COMPATIBILITY.md`](COMPATIBILITY.md).
+A bring-up report lists only matching open issues in `issue_numbers`. An empty list means no known link.
 
 ## What the route proves
 
@@ -84,7 +84,7 @@ does not attempt either operation.
 `assets/input_profiles/standard-gamepad.json` is the public default mapping. It is
 the runtime's own built-in gamepad default written out in the schema-2 profile format,
 and the route stages it into the sandbox config folder for the run. The player now
-saves `<config>/input_profile.json` at schema 7. Schema 3 added `keyboard_bindings`
+saves `<config>/input_profile.json` at schema 6, 7 when it turns the touch pad off, or 8 when it uses the second stick. Schema 3 added `keyboard_bindings`
 ([#1299](https://github.com/Jstar269/nakagawa-recomp/issues/1299)), and schema 4 adds
 the analog stick's four directions to that list (`stick_up`, `stick_down`,
 `stick_left`, `stick_right`, with the same `primary` and `secondary` keys). A schema 2
@@ -96,6 +96,10 @@ and aiming is off under `SR_PADSCRIPT`, where a script drives the pad. In the pl
 Schema 6 lets `keyboard_bindings` name the mouse buttons (`mouse:left`, `mouse:middle`,
 `mouse:right`, `mouse:x1` and `mouse:x2`) like keys, for buttons and stick directions alike; no
 default binds one, and a schema 1 to 5 file cannot name one.
+Schema 8 adds an optional `second_stick` member to each mapping: a PSP button's name or `none` for `up`, `down`, `left`
+and `right` of the controller stick that does not drive the nub, `deadzone` and `threshold` (the dead zone
+below the threshold, which is read as 22937, 70%, at most), and `second_stick` in `aim`, with which mouse movement presses those buttons instead of moving the
+nub. A direction presses past the threshold and lets go within the dead zone. Under `SR_PADSCRIPT` it presses nothing.
 
 Rules the validator enforces, in addition to the runtime parser's:
 
@@ -232,8 +236,7 @@ claim it.
 - **Input responsiveness.** The standard profile is validated, but no input is sent to
   the title. The `input-responsive` stage is not reported.
 - **Generic intake.** Only the display fixture has a launch surface. Other public
-  titles need a bundled entry or a generic launch path, tracked under
-  [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308).
+  titles need a bundled entry or a generic launch path.
 - **Hardware.** Nothing here runs on a PSP. Hardware claims need the oracle route
   in [`HARDWARE_ORACLE.md`](HARDWARE_ORACLE.md).
 
@@ -303,11 +306,12 @@ References and diff images are game pixels: the tool refuses an output folder in
   early or up to the next vblank's margin late. A stop outside that window is a `FAIL`, and each
   run prints how far its stops strayed.
 - **Input.** Only the legacy `<frame> <mask> <width> [<lx> <ly>]` table is accepted, with the same
-  rules for overlapping rows as the runtime. The driver refuses route programs because it
-  cannot evaluate their conditions. Nakagawa's scripted input waits for the guest to read each press
+  rules for overlapping rows as the runtime. PPSSPP 2.0's debugger can read guest memory, but the
+  driver cannot evaluate route conditions and refuses route programs. Nakagawa's scripted input
+  waits for the guest to read each press
   ([Scripted input is delivered in guest time](DEBUGGING.md#scripted-input-is-delivered-in-guest-time)),
-  and PPSSPP does not. A route whose presses land only because of that wait therefore disagrees,
-  and the disagreement is a `FAIL`.
+  while the driver sends presses by time alone. A difference in the resulting frames beyond the
+  scene's tolerance is a `FAIL`.
 - **Determinism.** `capture` runs PPSSPP twice by default (`--runs N`) and stores a scene only when
   every run produced the same pixels. The settings it pins (software renderer, no frame skipping, no
   update check, no cheats, no state loading) and the PPSSPP version go into each reference's
@@ -376,7 +380,7 @@ reviewed first. A scripted or headless repro of an experimental title uses a lib
 & .\nakagawa_player.exe --launch-title=<disc ID> --headless-launch
 ```
 
-An experimental entry whose package is not built yet exits 3 with "not built for this PC yet".
+An experimental entry whose package is not built yet exits 3 with "not built for this device yet".
 `--headless-accept-presented-frames=N` and `--headless-timeout-ms=N` work as in the section above.
 The child runtime inherits your environment, apart from what the launch sets itself (it clears
 `SR_NOVBPACE`, for example), so diagnostic switches such as `SR_EXIT_AT_VBLANK=<V>`, `SR_PERF=1`

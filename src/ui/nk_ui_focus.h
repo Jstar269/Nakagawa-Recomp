@@ -25,9 +25,20 @@ enum {
                                          action): reached only by moving to it */
     NK_UI_FOCUS_OWNS_HORIZONTAL = 1u << 4, /* left and right change this control (a segmented
                                               control, a slider): they never move focus off it */
-    NK_UI_FOCUS_POINTER_ONLY = 1u << 5     /* a pointer target inside a control that takes the keys
+    NK_UI_FOCUS_POINTER_ONLY = 1u << 5,    /* a pointer target inside a control that takes the keys
                                               (one choice in a row of choices): a press focuses
                                               it, but no move, Tab or first focus lands on it */
+    NK_UI_FOCUS_NOT_FIRST = 1u << 6,   /* not a DEFAULT and never the nearest stand-in for a lost
+                                          control (nk_ui_focus_end_frame) */
+    NK_UI_FOCUS_CHANGES = 1u << 7,     /* a press changes a setting (a switch): not a stand-in for
+                                          a lost control while the scope has another */
+    /* Pass the two column bits through unchanged from the widget. */
+    NK_UI_FOCUS_COLUMN_MASK = NK_UI_BUTTON_LEFT_COLUMN | NK_UI_BUTTON_RIGHT_COLUMN,
+    NK_UI_FOCUS_READS = 1u << 8            /* a list to read, with no control of its own and often
+                                              taller than its container: up and down scroll it
+                                              through before they leave it at its ends. For keys
+                                              only: no pointer press and no left or right move
+                                              lands on it */
 };
 
 /* Scopes stack from the bottom: root, overlay, drawer, dialog. The highest scope that
@@ -103,6 +114,9 @@ bool nk_ui_focus_register(NkUiFocusGraph *graph, const NkUiFocusEntry *entry);
 /* Names where a left and a right move from `id`, registered this frame, land (0: by
    position). Returns false when `id` is not registered. */
 bool nk_ui_focus_link_beside(NkUiFocusGraph *graph, NkUiId id, NkUiId left, NkUiId right);
+/* Says that a press on `id`, registered this frame, changes a setting (NK_UI_FOCUS_CHANGES).
+   Returns false when `id` is not registered. */
+bool nk_ui_focus_mark_changes(NkUiFocusGraph *graph, NkUiId id);
 /* Names an element, such as the card `id` sits in, that a scroll bringing `id` into view shows
    with it: the whole context where it fits the containers around `id`, else `id` and as much
    of the context above it as fits. A pointer press (nk_ui_focus_press) shows `id` alone. The
@@ -143,8 +157,16 @@ NkUiId nk_ui_focus_remembered(const NkUiFocusGraph *graph, uint32_t scope);
 /* Focuses id when it is registered, enabled and in the active scope. Does not scroll. */
 bool nk_ui_focus_set(NkUiFocusGraph *graph, NkUiId id);
 /* nk_ui_focus_set for a pointer press or release on id: only id is scrolled into view, not the
-   context it names, which would move id from under the pointer and lose the click. */
+   context it names, which would move id from under the pointer and lose the click. An id that
+   is whole in view scrolls nothing, not even for its focus ring, and while it keeps the focus
+   a layout that moves it in its content is followed, so it stays under the pointer (#4833). */
 bool nk_ui_focus_press(NkUiFocusGraph *graph, NkUiId id);
+/* A page opens: until the player moves the focus or presses something, its first three layouts
+   scroll nothing, so the page shows from its top wherever its first focus is (#4817). */
+void nk_ui_focus_open_page(NkUiFocusGraph *graph);
+/* The page that opens is one the player returns to: the focus it gets back is brought into
+   view, as on any page. */
+void nk_ui_focus_page_returns(NkUiFocusGraph *graph);
 /* Directional move within the active scope. Returns the newly focused id, or 0 when
    no move happened (nothing in that direction, or nothing focused). An entry its scroll
    container clips away whole is reached only from inside that container, which a control
@@ -158,6 +180,10 @@ NkUiId nk_ui_focus_move(NkUiFocusGraph *graph, NkUiNavDir direction);
    declaration order, wrapping, passing over NK_UI_FOCUS_POINTER_ONLY entries. With
    nothing focused it picks the first (or last). */
 NkUiId nk_ui_focus_cycle(NkUiFocusGraph *graph, bool reverse);
+/* nk_ui_focus_press for a pointer that goes down on id and is still held: focuses it and scrolls
+   nothing, or an id its container cuts would leave the pointer before the release. Whoever
+   calls it brings id into view with nk_ui_focus_press once the pointer is let go. */
+bool nk_ui_focus_hold(NkUiFocusGraph *graph, NkUiId id);
 
 /* The scroll containers around entry id, innermost first. Returns how many were written. */
 size_t nk_ui_focus_containers(const NkUiFocusGraph *graph, NkUiId id, NkUiId *out, size_t cap);

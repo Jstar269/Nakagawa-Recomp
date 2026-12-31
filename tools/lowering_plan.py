@@ -308,7 +308,8 @@ def plan_function(cg, elf, start, ranges, known, *, resume_owners=None, resumabl
         raise Unsupported("empty body")
     if not space.patched.keys().isdisjoint(insns):
         raise Unsupported("variable-import reference site (its immediate is read from memory)")
-    if not resumable and cg.guest_owns_entry_sp(elf, start, insns, labels, ranges):
+    edges = cg._BodyEdges(labels, continuations, known, resume_owners)
+    if not resumable and cg.guest_owns_entry_sp(elf, start, insns, labels, ranges, edges):
         # Its exits leave $sp to the guest and the stack census leaves it unwrapped
         # (codegen.GUEST_SP_ENTRIES); the C backend owns that contract.
         raise Unsupported("loads $sp or writes it from registers, so its exits leave $sp to the "
@@ -392,8 +393,8 @@ def plan_function(cg, elf, start, ranges, known, *, resume_owners=None, resumabl
         plan.steps.append(_transfer(cg, elf, ranges, addr, w, ds, word(ds), known, resume_owners,
                                     labels, continuations, dup_slot_skips, symbol, options))
     for target in sorted(set(continuations.values())):
-        boundary = bool(dispatch_boundaries) and target in dispatch_boundaries
-        plan.exits.append(ContinuationExit(target, None if boundary else symbol(target)))
+        dispatched = cg.continuation_is_dispatched(target, known, resume_owners, dispatch_boundaries)
+        plan.exits.append(ContinuationExit(target, None if dispatched else symbol(target)))
     return plan
 
 

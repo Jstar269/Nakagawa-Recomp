@@ -4,8 +4,8 @@
 /* Check for updates (AGENTS.md section 5).
  *
  * The player asks GitHub's public Releases API which Nakagawa versions exist,
- * only when the user presses Check for updates or has turned on the check at
- * start. The request is anonymous: no ID, no hardware or game information.
+ * only when the user presses Check for updates, has turned on the check at
+ * start, or starts a game with Online play on, whose card says so (#5839). The request is anonymous: no ID, no hardware or game information.
  * Downloading the newer Windows ZIP is a second, separate click. It first fetches
  * the release's checksum file "<zip>.sha256" and its two minisign signatures, the
  * Ed25519 "<zip>.sha256.minisig" and the post-quantum SLH-DSA "<zip>.sha256.minisig2"
@@ -28,9 +28,10 @@
  * player then copies into it (nk_update_portable_install_folder).
  *
  * Every network call goes through a PackageHttpOpen transport (package_builder.h):
- * NULL selects the native one (WinHTTP on Windows, the system's libcurl on Linux, none
- * elsewhere), and tests pass their own, so no test touches the internet. Nothing here
- * starts a thread; the player runs these calls on its own worker. */
+ * NULL selects the native one (WinHTTP on Windows, the system's libcurl on Linux, the
+ * system's own client on Android, none elsewhere), and tests pass their own, so no test
+ * touches the internet. Nothing here starts a thread; the player runs these calls on its
+ * own worker. */
 
 #ifndef NAKAGAWA_UPDATE_CHECK_H
 #define NAKAGAWA_UPDATE_CHECK_H
@@ -131,8 +132,10 @@ typedef struct {
     char title[96];
     char message[512];
     /* The transport's own words for a request that got no answer (a TLS failure, a timeout),
-       or "": for the developer log, never for the page. */
+       the status of one GitHub refused ("HTTP 403") or a proxy's sign-in stopped (HTTP 407), or
+       "": for the developer log, never for the page. */
     char detail[160];
+    bool retry_install;  /* Android kept the verified download available for Install. */
 } NkUpdateError;
 
 typedef struct {
@@ -224,13 +227,30 @@ bool nk_update_expected_sha256(const NkUpdateRelease *release, const NkUpdateSig
                                const char *signature_pq_text, size_t signature_pq_length,
                                char out_sha256[65], NkUpdateError *error);
 
+/* The transport to use, with its context. For the native one that is native: the update's own
+   user agent, and the cancel of the PackageHttpOptions the caller gave, if any. */
+PackageHttpOpen nk_update_transport(PackageHttpOpen transport, void **context,
+                                    PackageHttpOptions *native);
+
+/* Whether a check can reach GitHub at all: transport is given, or this host has a native one. */
+bool nk_update_check_available(PackageHttpOpen transport);
+
 /* Asks GitHub for the latest full release (NK_UPDATE_RELEASES_URL) and compares it, for
    target (NULL: nk_update_host_target()), with current_version. A NULL transport is the
    native one: where there is none the check is UPDATE_PLATFORM_UNSUPPORTED, and where the
-   host's HTTPS client is missing (Linux without libcurl) it is UPDATE_TRANSPORT_MISSING. */
+   host's HTTPS client is missing (Linux without libcurl 7.66 or newer) it is
+   UPDATE_TRANSPORT_MISSING. GitHub answering with an error is UPDATE_GITHUB_REFUSED, here and
+   in nk_update_download; UPDATE_OFFLINE is only for GitHub not reached.
+   With the native transport, transport_context is NULL or a PackageHttpOptions whose cancel
+   ends its requests from another thread; the user agent is always NK_UPDATE_USER_AGENT. */
 bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
                      void *transport_context, const char *current_version,
                      NkUpdateCheckResult *result, NkUpdateError *error);
+
+/* False where nk_update_check with the native transport is UPDATE_PLATFORM_UNSUPPORTED (a host
+   the player has no HTTPS client for), so the player does not offer the check there (#5840).
+   Connects to nothing. */
+bool nk_update_check_supported(void);
 
 typedef struct {
     char sha256[65];
@@ -241,23 +261,36 @@ typedef struct {
    verifies it: the checksum file and its two signatures first (nk_update_expected_sha256,
    with keys; NULL asks for nothing and fails with UPDATE_NO_SIGNING_KEY), then the file.
    On success out_zip_path names the verified file and out_identity, if supplied, receives
-   the authenticated digest and checked size. On any failure nothing is left behind.
-   progress may cancel by returning false. */
+   the authenticated digest and checked size; on failure it stays cleared. On any failure
+   nothing is left behind.
+   progress may cancel by returning false. It is called after each part of the file, and once
+   more, with 0 received, when a request fails: false then says the user stopped it, and the
+   error is UPDATE_DOWNLOAD_CANCELLED. transport and transport_context are nk_update_check's. */
 bool nk_update_download(PackageHttpOpen transport, void *transport_context,
                         const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
                         const char *downloads_dir, PackageDownloadContinue progress,
                         void *progress_context, char *out_zip_path, size_t out_zip_path_size,
                         NkUpdateArchiveIdentity *out_identity, NkUpdateError *error);
 
+/* Android startup removes downloaded APKs and their .part files for the running version
+   or older. An unrecognised running version removes nothing. Returns how many files went. */
+size_t nk_update_remove_installed_apks(const char *downloads_dir, const char *running_version);
+
 /* Whether code (NkUpdateError.code) says the release's files may not be the project's own:
-   UPDATE_SIGNATURE_INVALID, UPDATE_SIGNATURE_UNKNOWN_KEY or UPDATE_HASH_MISMATCH. Its text
-   tells the player not to download it by hand, so the player offers no release page then. */
+   UPDATE_SIGNATURE_INVALID, UPDATE_SIGNATURE_UNKNOWN_KEY, UPDATE_HASH_MISMATCH or
+   UPDATE_CHECKSUM_CONFLICT. The player then offers no release page for that release
+   (player_update_release_refused). */
 bool nk_update_error_distrusts_release(const char *code);
 
 /* Whether an install that failed with code leaves a download that was checked again, so the
-   player may show its folder to unpack by hand. False when the file changed, is gone
+   player may install it again or show its folder to unpack by hand. False when the file changed, is gone
    (UPDATE_DOWNLOAD_REMOVED) or could not be read (UPDATE_INSTALL_ARCHIVE_UNVERIFIED). */
 bool nk_update_error_leaves_checked_download(const char *code);
+
+/* Whether zip_path is still the file nk_update_download checked: the check nk_update_install
+   makes before it unpacks, here without changing or deleting anything. False on a host that
+   cannot install. */
+bool nk_update_download_unchanged(const char *zip_path, const NkUpdateArchiveIdentity *identity);
 
 /* The folder Install unpacks zip_name into: beside the running version's folder
    when the player runs from a release folder's bin folder (exe_dir: <install>/bin, with
@@ -289,6 +322,30 @@ bool nk_update_portable_install_folder(const char *exe_dir, const char *zip_name
    UPDATE_INSTALL_LEFTOVER. Any host. */
 bool nk_update_claim_staging(const char *staging, NkUpdateError *error);
 
+/* The last step of an install on Windows (#5900): takes staging's mark away and renames staging to
+   target_dir. While a program such as a virus scanner has a file in staging open, Windows refuses
+   the rename, or the mark's removal when it is the mark, so both are tried up to
+   NK_UPDATE_MOVE_TRIES times, about five seconds in all. Only an error host->held names, on a
+   staging folder that is there and a target_dir that is not, is tried again; any other fails at
+   once. The mark is back in staging during each wait, so a player
+   closed meanwhile leaves a folder the next install removes. Not for the UI thread.
+   On failure staging is marked again and removed. A NULL host is this computer. Any host. */
+#define NK_UPDATE_MOVE_TRIES 8
+typedef enum {
+    NK_UPDATE_MOVE_DONE = 0,
+    NK_UPDATE_MOVE_MARK_LEFT,   /* the mark could not be taken away */
+    NK_UPDATE_MOVE_FAILED
+} NkUpdateMoveResult;
+typedef struct {
+    int (*remove)(void *context, const char *path, int *os_error);                  /* 0: removed */
+    int (*rename)(void *context, const char *from, const char *to, int *os_error);  /* 0: moved */
+    bool (*held)(void *context, int os_error);
+    void (*pause)(void *context, unsigned milliseconds);
+    void *context;
+} NkUpdateMoveHost;
+NkUpdateMoveResult nk_update_move_staging(const char *staging, const char *target_dir,
+                                          const NkUpdateMoveHost *host);
+
 /* Unpacks the verified release file into target_dir, which must not exist yet: first into
    "<target_dir>.partial" (nk_update_claim_staging), then checks that every file the
    release's SHA256SUMS.txt lists arrived, then renames it into place. Until that rename
@@ -301,7 +358,7 @@ bool nk_update_claim_staging(const char *staging, NkUpdateError *error);
    read UPDATE_INSTALL_ARCHIVE_UNVERIFIED.
    Windows: Windows' own tar.exe (System32) unpacks the ZIP, which is held open
    so that nothing can change it meanwhile; the staging folder, its mark removed, becomes
-   target_dir.
+   target_dir (nk_update_move_staging).
    Linux (#5102): the system's tar (/usr/bin/tar, then /bin/tar; never a PATH lookup)
    unpacks a sealed snapshot that matches the download's identity, using a fixed environment.
    The archive's files sit under one folder named like target_dir's last
@@ -309,7 +366,10 @@ bool nk_update_claim_staging(const char *staging, NkUpdateError *error);
    folder, and nothing under it may be a link (symbolic or hard), a device, a pipe or a
    socket, else UPDATE_INSTALL_INCOMPLETE; bin/nakagawa_player must be a program.
    That folder then becomes target_dir and the staging folder, holding only its mark, is
-   removed. The unpacker's arguments are nk_update_unpack_argv's. Elsewhere
+   removed. The unpacker's arguments are nk_update_unpack_argv's.
+   Android: zip_path is the verified APK, which goes to the system installer
+   (nk_platform_android_install_update) after the staged APK matches identity->sha256.
+   Android asks the player to confirm, and target_dir and log_path are not used. Elsewhere
    UPDATE_PLATFORM_UNSUPPORTED. */
 bool nk_update_install(const char *zip_path, const char *target_dir, const char *log_path,
                        const NkUpdateArchiveIdentity *identity, NkUpdateError *error);
@@ -340,13 +400,19 @@ bool nk_update_installed_by_setup(const char *exe_dir);
 bool nk_update_refuse_for_setup_copy(const char *exe_dir, NkUpdateError *error);
 /* Whether nk_update_install can work on this host: Windows and, Experimental until it
    has run on a real Linux desktop (#5102), Linux x86-64, the hosts with a release file to
-   unpack. */
+   unpack; and Android, through the system installer. */
 bool nk_update_install_supported(void);
 /* Whether the Settings page offers Download on this host: Windows and Linux, where the
-   verified file lands in a folder the player can open. Where Install is not supported the
-   page then names that folder and leaves the unpacking to the player. Elsewhere it offers
-   the release page. */
+   verified file lands in a folder the player can open, and Android, which installs it.
+   Where Install is not supported the page then names that folder and leaves the unpacking
+   to the player. Elsewhere it offers the release page. */
 bool nk_update_download_supported(void);
+/* The result of an Android install, one of NK_ANDROID_UPDATE_* (nk_platform.h), as
+   nk_update_install reports it: true only for INSTALLED; otherwise error says what happened in
+   the player's words (UPDATE_INSTALL_PERMISSION, UPDATE_INSTALL_CANCELLED,
+   UPDATE_INSTALL_NOT_THIS_APP, UPDATE_INSTALL_REFUSED, UPDATE_HASH_MISMATCH or
+   UPDATE_DOWNLOAD_REMOVED). Any host, so it is tested off Android. */
+bool nk_update_android_install_outcome(int outcome, NkUpdateError *error);
 
 #ifdef __cplusplus
 }

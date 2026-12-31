@@ -7,16 +7,19 @@
 each code, and the emitters are the bring-up (``nk_cli.py``, ``title_qualification.py``), the
 tool routes, game-file staging, built-in decryption, the disc checks, the player's problem
 report and the library tools. Each test reads the emitter's source, so a code added anywhere
-without its entry fails here.
+without its entry fails here. ``CitedRecordTests`` holds the PSP records that sources and pages
+cite to their rows in the same way.
 """
 
 from __future__ import annotations
 
 import ast
+import functools
 import json
 import re
 import sys
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -153,11 +156,11 @@ def _c_body(text: str, name: str, relative: str) -> str:
 ROUTE_SOURCES = (
     "tools/nk_cli.py", "tools/title_codegen_plan.py", "tools/package_notices.py",
     "tools/imports.py", "tools/psp_import_table.py", "tools/analyze.py", "tools/codegen.py",
-    "tools/nk_core/iso_inspect.py",
+    "tools/nk_core/iso_inspect.py", "tools/nk_core/n3ds_export.py",
 )
 ROUTE_EXCEPTIONS = {
     "PackageRouteError": 0, "ImportTableError": 0, "ExperimentalModuleIntakeError": 0,
-    "ExperimentalProfileBuildError": 0,
+    "ExperimentalProfileBuildError": 0, "N3dsExportError": 0,
 }
 
 #: Player and core sources whose literals the problem report can show.
@@ -171,8 +174,10 @@ PLAYER_NOT_CODES = {
     # preflight check names (the bring-up report's preflight_checks[].code)
     "AUDIO_OUTPUT", "DATA_ROOT", "DISC_SFO", "GAME_BUILD", "GUEST_MODULES", "RUNTIME_PACKAGE", "SYSTEM_FONTS",
     "TITLE_PROFILE",
+    # countries that write Traditional Chinese (player_device_language)
+    "HK", "MO", "TW",
     # PARAM.SFO keys, disc folders and placeholders
-    "DISC_ID", "DISC_VERSION", "PSP_GAME",
+    "DISC_ID", "DISC_VERSION", "PSP_GAME", "SAVEDATA_PARAMS",
     # the success status of a decrypt (nk_psp_status_name for NK_PSP_OK)
     "VALIDATED_DECRYPTED",
     # how a disc check ended, in the player's DISC_CHECK log line (NkDiscVerifyResult)
@@ -181,20 +186,24 @@ PLAYER_NOT_CODES = {
     "DPAD_DOWN", "DPAD_LEFT", "DPAD_RIGHT", "DPAD_UP", "LEFT_SHOULDER", "RIGHT_SHOULDER",
     "MOUSE_DOWN", "MOUSE_UP", "MOUSE_X1", "MOUSE_X1_DOWN", "MOUSE_X1_UP", "OPEN_FOLDER",
     "AC_BACK", "TOUCH_DOWN", "TOUCH_UP",
-    "ASSERT_GAME_RUNNING", "DROP_BEGIN", "DROP_COMPLETE", "FOCUS_GAINED", "FOCUS_LOST",
+    "ASSERT_GAME_RUNNING", "GAME_STOPPING", "DROP_BEGIN", "DROP_COMPLETE", "FOCUS_GAINED", "FOCUS_LOST",
     "INVALIDATE_PACKAGE_CACHE", "RENDER_DEVICE_RESET", "WINDOW_EXPOSED", "WINDOW_MINIMIZED",
     "WINDOW_RESTORED", "MODAL_EXPOSE", "FAIL_JOB_WITH_RETURN", "FINISH_JOB_WITH_RETURN",
-    "QUEUE_BEHIND_BUILD_CHECK", "SYNC_DURING_BUILD_CHECK",
-    "DISPLAY_SCALE_CHANGED", "KEY_RETURN", "MODAL_EXPOSE_AFTER_RETURN", "KEY_RIGHT",
+    "QUEUE_BEHIND_BUILD_CHECK", "SYNC_DURING_BUILD_CHECK", "SETTINGS_WRITABLE",
+    "PICK_CANCEL", "CONTENT_RELEASE",
+    "DISPLAY_SCALE_CHANGED", "KEY_DOWN", "KEY_UP", "PAD_DPAD_DOWN", "KEY_RETURN", "MODAL_EXPOSE_AFTER_RETURN", "KEY_RIGHT",
     "MODAL_EXPOSE_AFTER_RIGHT", "KEY_CTRL_F", "KEY_CTRL_V", "START_OTHER_PACKAGE_BUILD",
-    "END_OTHER_PACKAGE_BUILD",
+    "END_OTHER_PACKAGE_BUILD", "FINISH_ORIGINAL_BUILD", "PICK_HOLD", "PICK_HELD", "RELEASE_REMOVAL",
+    "RELEASE_BUILD_DISC",
     # an environment variable the package builder reads to find the MSYS2 UCRT64 bin, and the
     # one it removes from a release-bundle build's environment (#4199)
     "MSYS_PATH", "VK_SDK_PATH",
-    # cover art: fetch status names (nk_cover_art_status_name, used by tests only) and the cache-clear
-    # error code, which the Refresh notice replaces with its own text; neither reaches the problem report
-    "COVER_ART_CLEAR_FAILED", "INVALID_PNG", "IO_ERROR", "NOT_FOUND", "NO_MATCH", "REDIRECT_REFUSED",
-    "TOO_LARGE",
+    # cover art: fetch status names (nk_cover_art_status_name), which the developer log carries
+    # and the problem report does not
+    "INVALID_PNG", "IO_ERROR", "NOT_FOUND", "NO_MATCH", "OWN_PICTURE", "REDIRECT_REFUSED",
+    "TOO_LARGE", "UNCHANGED", "UNREACHABLE",
+    # Check online features (#4759): the detail under a line that failed, on that page only
+    "CUT_SHORT", "CUT_SHORT_OR_TOO_LARGE", "NOT_A_PICTURE", "NOT_REACHED", "OTHER_HOST", "UNREADABLE",
     # Remove build tools with no download folder: a success the Settings notice words itself
     # (#4798); it never reaches the problem report
     "TOOLS_NOT_DOWNLOADED",
@@ -218,8 +227,13 @@ PLAYER_NOT_CODES = {
     "APPDATA", "COMPUTERNAME", "HOSTNAME", "PATH", "PYTHON", "USER", "USERNAME", "USERPROFILE",
     # the second half of an environment variable's name: nk_launch.c writes SR_CHEATS_FILE and
     # SR_CHEATS_CHOICES as two adjacent literals, the markers it looks for in a package's
-    # executable
-    "FILE", "CHOICES",
+    # executable; SR_ADHOC_CROSS_PLAY is split across adjacent literals the same way
+    "FILE", "CHOICES", "CROSS_PLAY",
+    # the word the launcher's output relay looks for in a game's output line (#3750)
+    "BOOT_EVENT",
+    # why a game's process on Android ended before the game ran, recorded beside its exit status 127
+    # (TitleLibrary.StartFailure); the card shows a sentence for each (player_early_exit_details)
+    "LIBRARY", "ENTRY", "PROCESS", "STICK",
     # disc folders, PARAM.SFO keys, module and folder names, file magic and disc-format names
     "EXTRACTED", "KMODULE", "PPSSPP", "SYSDIR", "TEST", "TITLE", "USRDIR", "CD001", "CISO", "CSO",
     "ELF", "IHDR", "ZISO", "ZSO",
@@ -288,10 +302,10 @@ class DocumentTests(unittest.TestCase):
 
     def test_the_document_lists_every_stop_boundary(self) -> None:
         section = DOC.split("## Stop boundaries", 1)[1].split("\n## ", 1)[0]
-        documented = dict(re.findall(r"^\| `([a-z0-9<>-]+)` \| (\d+) \|", section, re.M))
+        documented = dict(re.findall(r"^\| `([a-z0-9<>-]+)` \| (\d+|—) \|", section, re.M))
         boundaries = REGISTRY["stop_boundaries"]
-        expected = {name: str(entry["issue"]) for name, entry in boundaries["names"].items()}
-        expected.update({prefix + "<name>": str(entry["issue"])
+        expected = {name: str(entry["issue"] or "—") for name, entry in boundaries["names"].items()}
+        expected.update({prefix + "<name>": str(entry["issue"] or "—")
                          for prefix, entry in boundaries["prefixes"].items()})
         self.assertEqual(documented, expected)
 
@@ -422,6 +436,12 @@ class DecryptTests(unittest.TestCase):
         self.assertLessEqual(set(exits.values()), codes_in("decrypt"))
         self.assertIsNone(decrypt_tool.status_code(0))
         self.assertEqual(decrypt_tool.status_code(2), "INTERNAL_ERROR")
+
+    def test_the_key_file_message_uses_the_registered_code(self) -> None:
+        """#5059: load_keys prints its own line, so the check of print_diagnostic never saw it."""
+        emitted = set(re.findall(r'"([A-Z_]+) %s\\n"', _c_function("src/core/nk_decrypt_main.c", "load_keys")))
+        self.assertIn("KEY_FILE_INVALID", emitted)
+        self.assertLessEqual(emitted, codes_in("decrypt"))
 
 
 class DiscTests(unittest.TestCase):
@@ -880,7 +900,7 @@ def _additional_player_codes() -> set[str]:
     for function in (
         "player_scan_module_entry", "player_assign_module_host_names",
         "player_scan_disc_modules", "player_check_guest_modules",
-        "player_build_compatibility_preflight_for_game", "player_app_build_package_preflight",
+        "player_build_compatibility_preflight_for_game", "player_package_preflight_for_game",
     ):
         codes |= _c_details(_c_body(source, function, relative), function)
     loader = "package_builder_load_prerequisites"
@@ -902,6 +922,247 @@ def _additional_player_codes() -> set[str]:
 
 def _player_route_evidence(legacy: set[str], dedicated: set[str]) -> set[str]:
     return (legacy - _PLAYER_ROUTE_REQUIRED) | dedicated
+
+
+#: A clause that tells the player what to do: a verb in the imperative at the start of a sentence
+#: or after a comma, a semicolon or "then". "Use Copy details" and "report it" count:
+#: Copy details is a button of every card.
+_CARD_STEP = re.compile(
+    r"(?:^|[.;:,)]\s+|%s\s+(?-i:(?=[A-Z]))|\bthen\s+|\band\s+(?=use Copy details))"
+    r"(?:add|build|check|choose|close|connect|copy|download|drop|extract|free|install|locate|make|"
+    r"move|open|pick|play|press|put|reinstall|remove|reset|restart|review|select|set|start|stop|try|"
+    r"turn|update|use|wait)\b", re.IGNORECASE)
+#: The calls that open an error card: where each has its code, sentence and main button.
+_CARD_CALLS = {
+    "player_app_set_error": (1, 3, 4),
+    "player_app_set_error_with_details": (1, 3, 5),
+    "player_app_set_saves_error": (1, 3, 4),          # the sentence follows a code and ": "
+    "player_app_set_pick_again_error": (1, 3, None),  # its button opens the file picker
+    "player_app_prereq_fail": (1, 2, None),           # its button is Retry download
+}
+_C_NAME = re.compile(r"[A-Za-z_]\w*")
+
+
+def _ui_text() -> dict[str, str]:
+    """Each English launcher text by its NK_UI_STR name."""
+    header = (ROOT / "src/ui/nk_ui_text.h").read_text(encoding="utf-8")
+    return {name: "".join(re.findall(r'"((?:\\.|[^"\\])*)"', value))
+            for name, value in re.findall(r"^#define NK_UI_EN_(\w+) (.*)$", header, re.M)}
+
+
+def _c_functions(tokens: list[str]) -> dict[str, tuple[int, int]]:
+    """Each function definition's name and where its body starts and ends."""
+    found: dict[str, tuple[int, int]] = {}
+    pos = 0
+    while pos < len(tokens):
+        if tokens[pos] != "{":
+            pos += 1
+            continue
+        end = _c_statement_end(tokens, pos) or len(tokens)
+        if tokens[pos - 1:pos] == [")"]:
+            depth, head = 1, pos - 2
+            while depth:
+                depth += {")": 1, "(": -1}.get(tokens[head], 0)
+                head -= 1
+            found[tokens[head]] = (pos, end)
+        pos = end
+    return found
+
+
+def _c_arms(expr: list[str]) -> list[list[str]]:
+    """The values a C expression can have: each arm of its conditional operators."""
+    depth = 0
+    question = None
+    nested = 0
+    for pos, part in enumerate(expr):
+        depth += {"(": 1, "[": 1, ")": -1, "]": -1}.get(part, 0)
+        if depth:
+            continue
+        if part == "?":
+            question = pos if question is None else question
+            nested += 1
+        elif part == ":" and question is not None:
+            nested -= 1
+            if nested == 0:
+                return _c_arms(expr[question + 1:pos]) + _c_arms(expr[pos + 1:])
+    return [expr]
+
+
+def _c_flow_after(body: list[str], start: int) -> list[str]:
+    """The tokens that can run after ``start``: up to a return, without the other branches."""
+    after: list[str] = []
+    pos, depth = start, 0
+    while pos < len(body):
+        part = body[pos]
+        if part == "return" and depth == 0:
+            break
+        if part == "}" and depth == 0:
+            pos += 1
+            while body[pos:pos + 1] == ["else"]:
+                pos = _c_statement_end(body, pos + 1) or len(body)
+            continue
+        depth += {"{": 1, "}": -1}.get(part, 0)
+        after.append(part)
+        pos += 1
+    return after
+
+
+class _CardSource:
+    """One player source file: the error cards it opens and the sentences they can show."""
+
+    def __init__(self, text: str, ui_text: dict[str, str]) -> None:
+        self.tokens = _c_tokens(text)
+        self.ui_text = ui_text
+        self.functions = _c_functions(self.tokens)
+        inside = [False] * len(self.tokens)
+        for start, end in self.functions.values():
+            inside[start:end] = [True] * (end - start)
+        self.file_scope = [part for part, skip in zip(self.tokens, inside, strict=True) if not skip]
+
+    def _stored(self, name: str, body: list[str]) -> list[list[str]]:
+        """What ``body`` writes to the text variable ``name``: assignments and formats."""
+        values = []
+        for pos, part in enumerate(body):
+            if part != name:
+                continue
+            after = pos + 1
+            if body[after:after + 1] == ["["]:
+                after = body.index("]", after) + 1
+            if body[after:after + 1] == ["="] and body[after + 1:after + 2] != ["="]:
+                values.append(body[after + 1:body.index(";", after)])
+        for args in _c_calls(body, "snprintf"):
+            if len(args) > 2 and args[0] == [name]:
+                values.append(args[3] if args[2] == ['"%s"'] and len(args) > 3 else args[2])
+        return values
+
+    def sentences(self, expr: list[str], body: list[str], depth: int = 0) -> set[str | None]:
+        """The texts ``expr`` can be; None stands for one that this scan cannot read."""
+        found: set[str | None] = set()
+        for arm in _c_arms(expr):
+            if arm and all(part.startswith('"') or part in self.ui_text or
+                           part in {"NK_UI_STR", "(", ")"} for part in arm):
+                text = "".join(self.ui_text.get(part, part[1:-1]) for part in arm
+                               if part.startswith('"') or part in self.ui_text)
+                if text:
+                    found.add(text)
+            elif depth < 3 and len(arm) == 1 and _C_NAME.fullmatch(arm[0]):
+                stored = self._stored(arm[0], body) or self._stored(arm[0], self.file_scope)
+                written = any(arm[0] in "".join(body[at:at + 1]) and body[at + 1:at + 4] ==
+                              [",", "sizeof", "("] and body[at - 1:at] == [","]
+                              for at in range(1, len(body)))
+                for value in stored:
+                    if value not in (['""'], ["NULL"], ["{", "0", "}"]):
+                        found |= self.sentences(value, body, depth + 1)
+                if written or not stored:
+                    found.add(None)
+            else:
+                found.add(None)
+        return found or {None}
+
+    def cards(self) -> Iterator[tuple[str, str, bool, set[str | None]]]:
+        """Each card: its function, its code, whether it has a button beside Back, its texts."""
+        for function, (start, end) in self.functions.items():
+            if function in _CARD_CALLS:
+                continue
+            body = self.tokens[start:end]
+            sites = sorted((at, stop, name, args) for name in _CARD_CALLS
+                           for at, stop, args in _c_call_sites(body, name))
+            for _, stop, name, args in sites:
+                code_at, text_at, label_at = _CARD_CALLS[name]
+                code = ("/".join(part[1:-1] for part in args[code_at] if part.startswith('"')) or
+                        "".join(args[code_at]))
+                rest = _c_flow_after(body, stop)
+                labels = [] if label_at is None else [
+                    text or "" for text in self.sentences(args[label_at], body)]
+                button = (label_at is None or
+                          bool(labels) and not any(re.match("Back|$", text) for text in labels) or
+                          any(part.startswith("PLAYER_ERROR_RETRY_") and
+                              part != "PLAYER_ERROR_RETRY_NONE" for part in rest) or
+                          code in _reported_codes())
+                yield function, code, button, self.sentences(args[text_at], body)
+
+
+@functools.cache
+def _reported_codes() -> frozenset[str]:
+    """The codes whose cards have Report this game."""
+    return frozenset(C_CODE.findall(
+        _c_function("src/player/player_state.c", "player_error_offers_report")))
+
+
+def _cards_without_a_step(text: str, ui_text: dict[str, str]) -> dict[tuple[str, str], str]:
+    """The cards of one source with no button beside Back and a text that names no next step."""
+    found: dict[tuple[str, str], str] = {}
+    for function, code, button, sentences in _CardSource(text, ui_text).cards():
+        if button:
+            continue
+        for sentence in sentences:
+            if sentence is None:
+                found.setdefault((function, code), "<text made elsewhere>")
+            elif not _CARD_STEP.search(sentence):
+                found[function, code] = sentence
+    return found
+
+
+#: Cards whose text this scan cannot read whole, checked by hand: every text names a step.
+_CARD_STEP_ELSEWHERE = {
+    ("player_app_launch_finish", "block.code"):
+        "nk_launch_describe_spawn_block says what to check, whom to ask and where to report",
+    ("player_app_run_package_build", "block.code"):
+        "nk_launch_describe_spawn_block, as above",
+    ("player_python_blocked", "block.code"):
+        "nk_launch_describe_spawn_block, as above",
+    ("player_app_run_package_build", "BUILD_TOOLCHAIN_MISSING"):
+        "package_builder_toolchain_missing names what to install",
+    ("player_build_places", "DATA_DIR_UNAVAILABLE"):
+        "player_data_dir_unavailable_text says what to set or how to start Nakagawa",
+    ("player_app_open_prerequisite_about", "DATA_DIR_UNAVAILABLE"):
+        "player_data_dir_unavailable_text, as above",
+    ("player_app_request_user_folder", "DATA_DIR_UNAVAILABLE"):
+        "player_data_dir_unavailable_text, as above",
+    ("player_app_save_copy_failed", "SAVES_ADD_FAILED"):
+        "each sentence of its table says what to choose, check or wait for",
+    ("player_app_stick_start_failure", "STICK_IN_USE"):
+        "both of its sentences end with what to close and start; the scan reads the other "
+        "card's message of this function too",
+}
+#: Cards that can still stop without a next step, and why each is not mended here. Take a card
+#: off when it gets its step; add one only with the reason.
+_CARD_WITHOUT_STEP = {
+    ("player_ui_open_save_folder", "FOLDER_OPEN_FAILED"): "its fallback sentence is #4886's",
+    ("player_ui_saves_work_show", "SAVES_ADD_FAILED"): "#4886's sentence",
+    ("player_ui_saves_work_show", "SAVES_BACKUP_FAILED"): "#4886's sentence",
+    ("player_ui_saves_work_show", "SAVES_RESTORE_FAILED"): "its fallback sentence, beside #4886's",
+    ("player_ui_saves_set_aside", "SAVES_SET_ASIDE_FAILED"):
+        "the reason why the save could not be moved, or a fallback that names no step (#4850)",
+    ("player_app_launch_begin", "SAVES_LAYOUT_IO"):
+        "the save recovery's own reason; a lock file that can't be opened has no step",
+    ("player_take_picked_disc_from", "EXPERIMENTAL_PROFILE_FAILED"):
+        "the profile writer's reason or a fallback; the step depends on the cause",
+    ("player_take_texpack_folder_pick", "TEXTURE_PACK_PICKER_FAILED"):
+        "the folder picker did not open; the other pickers' cards say to try again",
+    ("player_take_texpack_zip_pick", "TEXTURE_PACK_PICKER_FAILED"):
+        "the .zip's picker did not open, as for the folder's",
+    ("texpack_card", "TEXTURE_PACK_REFUSED"):
+        "some refusals only say what the .zip is, such as a pack for a different game",
+    ("android_file_refused", "ANDROID_FILE_FAILED"):
+        "some refusals only say what the file is, such as one for a different game",
+    ("player_removal_failed", "REMOVE_FAILED"):
+        "the removal's reason; a library file that could not be read has no step",
+    ("player_ui_nk_render", "REMOVE_PLAN_FAILED"):
+        "a folder path that is too long, or a game that can't be removed",
+    ("player_load_library", "GAME_FILES_NOT_READY"):
+        "the setup's own reason or a fallback; the step depends on the cause",
+    ("player_app_title_play_store", "TITLE_SETTINGS_FULL"):
+        "the list of game settings is full; what to clear is not decided",
+    ("player_app_launch_finish", "RUNTIME_PACKAGE_NOT_READY"):
+        "Replace and play points at the details only",
+    ("player_app_rebuild_package", "PACKAGE_REBUILD_NOT_INCOMPATIBLE"):
+        "the package check's reason or a fallback",
+    ("player_app_remove_prerequisites", "TOOLS_REMOVE_FAILED"):
+        "some of the package builder's refusals, such as a path that is too long",
+    ("player_app_delete_kept_from_error", "HOMEBREW_KEPT_COPY_NOT_DELETED"):
+        "the reason why a file could not be deleted",
+}
 
 
 class PlayerTests(unittest.TestCase):
@@ -1094,6 +1355,54 @@ def _registered_literals(text: str) -> set[str]:
     return set(C_CODE.findall(text)) & set(REGISTRY["codes"])
 
 
+class CardStepTests(unittest.TestCase):
+    """#5056: every error card has a button beside Back or a sentence with a next step."""
+
+    def test_every_card_names_a_next_step(self) -> None:
+        ui_text = _ui_text()
+        found: dict[tuple[str, str], str] = {}
+        cards = 0
+        for path in sorted((ROOT / "src" / "player").rglob("*.c")):
+            if path.name == "player_ui_test.c":  # the UI test's synthetic cards
+                continue
+            text = path.read_text(encoding="utf-8")
+            cards += sum(1 for _ in _CardSource(text, ui_text).cards())
+            found |= _cards_without_a_step(text, ui_text)
+        self.assertGreater(cards, 80, "the scan no longer finds the player's cards")
+        listed = _CARD_STEP_ELSEWHERE.keys() | _CARD_WITHOUT_STEP.keys()
+        self.assertEqual({}, {card: text for card, text in found.items() if card not in listed},
+                         "end the sentence with what to do, or give the card a button")
+        self.assertEqual(set(), listed - found.keys(), "these name a step now: unlist them")
+
+    def _without(self, body: str) -> dict[tuple[str, str], str]:
+        return _cards_without_a_step("static void card(PlayerApp *app) {" + body + "}",
+                                     {"PLAIN": "The game stopped.", "STEP": "Free some space."})
+
+    def test_a_card_that_only_says_what_failed_is_found(self) -> None:
+        call = 'player_app_set_error(app, "SYNTHETIC_CODE", "Title", %s, "%s", VIEW_LIBRARY);'
+        key = ("card", "SYNTHETIC_CODE")
+        for text in ('"The build stopped. Nothing was changed."', "NK_UI_STR(PLAIN)",
+                     'full ? NK_UI_STR(STEP) : "It failed."', "unknown_text(app)"):
+            with self.subTest(text=text):
+                self.assertIn(key, self._without(call % (text, "Back to library")))
+                self.assertEqual({}, self._without(call % (text, "Retry download")))
+        message = 'char message[64]; snprintf(message, sizeof(message), "%s", 3);'
+        self.assertIn(key, self._without(message % "%d files failed." + call % ("message", "Back")))
+        self.assertEqual({}, self._without(
+            message % "%d files failed. Close them, then try again." + call % ("message", "Back")))
+
+    def test_a_retry_counts_only_for_the_card_it_is_set_on(self) -> None:
+        call = 'player_app_set_error(app, "%s", "Title", "It failed.", "Back", VIEW_LIBRARY);'
+        retry = "app->last_error.retry = PLAYER_ERROR_RETRY_BUILD;"
+        self.assertEqual({}, self._without(call % "FIRST_CODE" + "if (game) { " + retry + " }"))
+        self.assertEqual({("card", "FIRST_CODE")}, self._without(
+            "if (early) { " + call % "FIRST_CODE" + " return; } "
+            + call % "OTHER_CODE" + retry).keys())
+        self.assertEqual({("card", "FIRST_CODE")}, self._without(
+            "if (early) { " + call % "FIRST_CODE" + " } else { "
+            + call % "OTHER_CODE" + retry + " }").keys())
+
+
 class EstablishedCauseTests(unittest.TestCase):
     """#5217: a player card's code names what its branch established, and nothing more."""
 
@@ -1149,6 +1458,182 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(sorted(found - codes_in("library", "report", "decrypt")), [])
 
 
+#: What ends the run, or raises the fatal flow that does.
+_RUN_END = re.compile(
+    r"\b(?:exit|_Exit|_exit|abort|longjmp|sr_run_end|driver_run_end|aot_return_stop)\s*\("
+    r"|\bflow_kind\s*=\s*SR_FLOW_FATAL\b")
+_RUN_END_OR_RETURN = re.compile(_RUN_END.pattern + r"|\breturn\b(?!\s+driver_run_end)")
+#: What writes a stop event: the runtime's recorders, or the event line itself.
+_STOP_EVENT = re.compile(
+    r"BOOT_EVENT phase=stop |\b(?:dispatch_record_\w+|aot_return_stop|sched_record_deadlock_stop"
+    r"|hle_record_unsupported_import_stop)\s*\(")
+_LOG_LINE = re.compile(
+    r'\b(?:f?printf\s*\(\s*stderr\s*,|nk_guest_log\s*\(|fputs\s*\()'
+    r'\s*((?:"(?:\\.|[^"\\])*"|\s|PRI[a-zA-Z]\d+)+)')
+#: The name a log line starts with: NAME_WITH_PARTS, or any name after "SEMANTIC_BOUNDARY: ".
+_LOG_NAME = re.compile(
+    r"\s*(?:SEMANTIC_BOUNDARY: (%s|[A-Za-z][\w-]*)|([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+))(?=[:; ])")
+_SELFTEST_ARM = re.compile(r"[ \t]*#[ \t]*(if|ifdef|ifndef|else|elif|endif)\b(.*)")
+#: Parts of src/rt that are other projects' libraries, or that no game's run links.
+_NOT_A_GAME_RUN = re.compile(r"/(?:h264_ffmpeg_sub|atrac3p)/|selftest|_harness\.c$|/funcdiff\.c$")
+
+
+def _without_selftest_arms(text: str) -> str:
+    """The arms a shipped build compiles: a condition on a selftest macro is false there."""
+    kept: list[str] = []
+    dead: list[bool] = []
+    arms: list[bool] = []   # whether the open condition is a selftest's; else both arms may ship
+    for line in text.splitlines(keepends=True):
+        if match := _SELFTEST_ARM.match(line):
+            kind, condition = match.groups()
+            selftest = re.search(r"\w*(?:SELFTEST|LIVENESS_TEST)\b", condition) is not None
+            if kind in {"if", "ifdef", "ifndef"}:
+                negated = kind == "ifndef" or re.search(r"!\s*defined", condition) is not None
+                dead.append(selftest and not negated)
+                arms.append(selftest)
+            elif kind in {"else", "elif"} and arms[-1]:
+                dead[-1] = not dead[-1]
+            elif kind == "endif":
+                dead.pop()
+                arms.pop()
+            kept.append("\n")
+        else:
+            kept.append("\n" if any(dead) else line)
+    return "".join(kept)
+
+
+def _named_stops(text: str) -> list[tuple[str, bool]]:
+    """(name, whether a stop event is written) for each named log line that a run ends after.
+
+    A line counts when the run ends after it, in the same function and before any return: an
+    error the game gets back is no stop. A line printed by a helper whose caller ends the run is
+    not seen here.
+    """
+    code = _without_selftest_arms(_C_COMMENT_OR_LITERAL.sub(
+        lambda m: m[0] if m[0].startswith(('"', "'")) else re.sub(r"[^\n]", " ", m[0]), text))
+    stops = []
+    for line in _LOG_LINE.finditer(code):
+        words = "".join(re.findall(r'"((?:\\.|[^"\\])*)"', line[1]))
+        name = _LOG_NAME.match(words)
+        if name is None:
+            continue
+        close = re.compile(r"^\}", re.M).search(code, line.end())
+        rest = code[line.end():close.start() if close else len(code)]
+        # The words of a string end nothing.
+        plain = _C_COMMENT_OR_LITERAL.sub(lambda m: " " * len(m[0]), rest)
+        end = _RUN_END_OR_RETURN.search(plain)
+        if end is None or end[0] == "return":
+            continue
+        # A fatal flow ends the run after the function's return: the event may follow it.
+        after = re.compile(r"\breturn\b").search(plain, end.end())
+        limit = end.end() if "flow_kind" not in end[0] else after.start() if after else len(rest)
+        event = _STOP_EVENT.search(rest, 0, limit) is not None
+        found = [name[1] or name[2]]
+        if found == ["%s"]:
+            # The name is the function's argument: its callers give it.
+            heads = re.findall(r"^\w[\w \t*]*?\b(\w+)\([^;{}]*\)\s*\{", code[:line.start()], re.M)
+            found = re.findall(rf'\b{heads[-1]}\(\s*"([\w-]+)"', code) or [heads[-1]]
+        stops += [(one, event) for one in found]
+    return stops
+
+
+#: Every named stop in src/rt that writes no stop event, by the reason. A new one belongs here only
+#: with a reason of its own: a stop a game can reach needs an event, or the launcher shows no name.
+STOPS_WITHOUT_EVENT = {
+    "it follows a stop that has written its own event": {
+        "HLE_BOUNDARY_STOP", "adhocctl-handler-fault", "matching-handler-fault",
+    },
+    "a developer's switch or script was refused, or ended the run as it was asked to": {
+        "DIRECTSTATE_LOAD_REFUSED", "DIRECTSTATE_REFUSED", "DRIVER_EXPECT_U32", "GE_CAPTURE",
+        "INTERP_FLOOR_STOP",   # SR_STOP_AT_FLOOR
+        "LOADSTATE_REFUSED", "LOADSTATE_STOPPED",
+        "PORT_CHECK_UNAVAILABLE", "PORT_WROTE_GUEST_MEMORY",   # make NK_PORT_CHECK=1, a port author's build
+        "REPLAY_REFUSED", "ROUTE_FAIL", "SAVESTATE_REFUSED", "SR_COSIM_FATAL", "SR_DEBUG_COMMANDS",
+        "SR_DETERMINISTIC_CLOCK", "SR_DETERMINISTIC_SLICE_US", "SR_DIRECT_STATE", "SR_DIRECT_STATE_IMAGE",
+        "SR_FBDUMP", "SR_NOVBPACE", "SR_PAUSE_SCRIPT",
+        "SR_REPLAY_CHECKPOINTS", "SR_REPLAY_CHECKPOINT_EVERY", "SR_SAMPLE_SPEC", "SR_SAVESTATE_AT",
+        "STALE_CODE_DETECT",
+    },
+    "the line reports state; the run's end after it is the watchdog's or the game's own": {
+        "BOOT_EVENT", "TRACE_EXIT", "WATCHDOG_DISPLAY", "WATCHDOG_MPEG", "WATCHDOG_PSMF",
+    },
+    "a Lite build has no launcher that reads events": {
+        "LITE_64M_RAM_REQUIRED", "LITE_DISC_METADATA_UNSUPPORTED", "LITE_ENTRY_INVALID",
+        "LITE_GUEST_ADDRESS_OUT_OF_RANGE", "LITE_GUEST_STACK_UNAVAILABLE",
+        "LITE_HOST_HEAP_UNAVAILABLE", "LITE_LOAD_SEGMENT_OUT_OF_RANGE", "LITE_METADATA_UNREADABLE",
+        "LITE_PARTITION_UNAVAILABLE", "LITE_STACK_GUARD_UNMAP_FAILED",
+        "LITE_TITLE_IMAGE_SIZE_MISMATCH",
+    },
+    "a gap: the launcher shows this stop without its name once a frame was drawn": {
+        "DISPATCH_TABLE_FULL", "ENHANCEMENT_DATA_MISMATCH", "GE_CALL_GUEST", "GE_CALL_GUEST_RV",
+        "GE_THREAD",   # after one of the two VRAM stops below, when the GE thread made it
+        "GUEST_MEMORY_CHANNEL_UNAVAILABLE", "HLE_REGISTRY_FULL",
+        "LOAD_EXEC_ARGUMENT_STAGE_REFUSED", "LOAD_EXEC_SCHEDULER_RESET_REFUSED", "MPEG_CALL_GUEST",
+        "SR_CPU_FATAL",
+        "SR_IMPORT_FATAL", "SR_PAUSE", "SR_PROCESS_END", "TAIL_TRANSFER_FAULT",
+        "RAM_RENDERER_READBACK_FAILED",   # the same exit as the two VRAM stops below
+        "VARIABLE_IMPORT_INVALID", "VRAM_DEPTH_WRITEBACK_FAILED", "VRAM_RENDERER_READBACK_FAILED",
+        "VTIMER_HANDLER",
+    },
+}
+
+
+class NamedStopEventTests(unittest.TestCase):
+    def test_every_named_stop_of_the_runtime_writes_an_event_or_has_a_reason(self) -> None:
+        silent: dict[str, set[str]] = {}
+        recorded: set[str] = set()
+        for path in sorted((ROOT / "src" / "rt").rglob("*.[ch]")):
+            where = path.relative_to(ROOT).as_posix()
+            if _NOT_A_GAME_RUN.search(where):
+                continue
+            for name, event in _named_stops(path.read_text(encoding="utf-8")):
+                if event:
+                    recorded.add(name)
+                else:
+                    silent.setdefault(name, set()).add(where)
+        reasons = [name for names in STOPS_WITHOUT_EVENT.values() for name in names]
+        self.assertEqual(len(reasons), len(set(reasons)), "a name has two reasons")
+        new = {name: sorted(files) for name, files in silent.items() if name not in reasons}
+        self.assertEqual(new, {}, "a named stop writes no stop event for the launcher")
+        self.assertEqual(set(reasons) - set(silent), set(), "no such stop any more")
+        self.assertLessEqual(
+            {"AOT_RETURN_SCOPE_CORRUPT", "AOT_RETURN_SCOPE_POP", "AOT_RETURN_TARGET_MISMATCH",
+             "AOT_RETURN_TRACKING_CORRUPT", "AOT_RETURN_TRACKING_UNAVAILABLE", "GUEST_DEADLOCK",
+             "RESUME_FAULT", "UNSUPPORTED_IMPORT", "null-data-pointer"}, recorded)
+
+    def test_a_new_named_stop_without_an_event_is_found(self) -> None:
+        def stops(body: str) -> list[tuple[str, bool]]:
+            return _named_stops("static void f(CpuState *s) {\n" + body + "\n}\n")
+        line = 'fprintf(stderr, "SEMANTIC_BOUNDARY: NEW_STOP: at 0x%08" PRIx32 "\\n", pc);\n'
+        record = 'dispatch_record_semantic_stop_issue("new-stop", 1u);\n'
+        self.assertEqual(stops(line + "exit(1);"), [("NEW_STOP", False)])
+        self.assertEqual(stops(line + "s->flow_kind = SR_FLOW_FATAL;\nreturn;"), [("NEW_STOP", False)])
+        self.assertEqual(stops(line + record + "exit(1);"), [("NEW_STOP", True)])
+        self.assertEqual(stops(line + "exit(1);\n" + record), [("NEW_STOP", False)])
+        self.assertEqual(stops(line + "/* " + record.strip() + " */ exit(1);"), [("NEW_STOP", False)])
+        self.assertEqual(stops(line + "return;"), [])   # an error the game gets back
+        self.assertEqual(stops(line + 'puts("no return here");\nexit(1);'), [("NEW_STOP", False)])
+        self.assertEqual(stops("#ifdef SR_X_SELFTEST\n" + line + "#endif\nexit(1);"), [])
+        named = ('static void g(const char *code) {\n'
+                 'fprintf(stderr, "SEMANTIC_BOUNDARY: %s; x\\n", code);\nexit(1);\n}\n'
+                 'void h(void) {\ng("ONE_STOP");\n}\n')
+        self.assertEqual(_named_stops(named), [("ONE_STOP", False)])
+
+    def test_the_player_reads_both_spellings_of_a_stop_as_one(self) -> None:
+        """A stop whose log line is spelled otherwise is in the table the player folds names by."""
+        player = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
+        table = player.split("k_processor_stops[] = {", 1)[1].split("};", 1)[0]
+        folded = set(re.findall(r'"([a-z0-9-]+)"', table))
+        spelled = set()
+        for path in sorted((ROOT / "src" / "rt").rglob("*.[ch]")):
+            for log in re.findall(r"SEMANTIC_BOUNDARY: ([A-Z][A-Z0-9_]+)",
+                                  path.read_text(encoding="utf-8")):
+                spelled.add(log.lower().replace("_", "-"))
+        both = spelled & set(REGISTRY["stop_boundaries"]["names"])
+        self.assertIn("aot-return-target-mismatch", both)
+        self.assertLessEqual(both, folded)
+
+
 class StopBoundaryTests(unittest.TestCase):
     def test_every_stop_boundary_the_runtime_writes_is_registered(self) -> None:
         body = _c_function("src/rt/recomp.c", "dispatch_semantic_boundary_name")
@@ -1159,11 +1644,17 @@ class StopBoundaryTests(unittest.TestCase):
         recorded = dict(re.findall(
             r'dispatch_record_semantic_stop_issue\(\s*"([a-z0-9-]+)",\s*(\d+)u\)', recomp))
         self.assertGreater(len(recorded), 1)
-        # The scheduler names a deadlock end the same way, with its issue (#3382).
+        # The linked-call tracking's stops go through aot_return_stop, under the same issue.
+        helper = _c_function("src/rt/recomp.c", "aot_return_stop")
+        self.assertIn("dispatch_record_semantic_stop_issue(boundary, 0u);", helper)
+        recorded.update(dict.fromkeys(re.findall(r'"(aot-return-[a-z-]+)"', recomp), "0"))
+        # The scheduler names a deadlock end the same way, without an issue.
         sched = (ROOT / "src" / "rt" / "sched.c").read_text(encoding="utf-8")
         deadlock = re.findall(r'#define SCHED_GUEST_DEADLOCK_BOUNDARY\s+"([a-z0-9-]+)"', sched)
-        deadlock_issue = re.findall(r'SCHED_GUEST_DEADLOCK_BOUNDARY, (\d+)u\);', sched)
-        self.assertEqual((len(deadlock), len(deadlock_issue)), (1, 1))
+        # Both the relayed stop and the event file omit the issue.
+        self.assertNotIn("boundary=%s issue=", sched)
+        deadlock_issue = sorted(set(re.findall(r'SCHED_GUEST_DEADLOCK_BOUNDARY, (\d+)u\);', sched)))
+        self.assertEqual((len(deadlock), deadlock_issue), (1, ["0"]))
         recorded[deadlock[0]] = deadlock_issue[0]
         names |= set(recorded)
         hle = hle_sources.text()
@@ -1185,7 +1676,7 @@ class StopBoundaryTests(unittest.TestCase):
         boundaries = REGISTRY["stop_boundaries"]
         self.assertEqual(names, set(boundaries["names"]))
         for name, issue in recorded.items():
-            self.assertEqual(boundaries["names"][name]["issue"], int(issue), name)
+            self.assertEqual(boundaries["names"][name]["issue"], int(issue) or None, name)
         self.assertEqual(prefixes, set(boundaries["prefixes"]))
 
 
@@ -1234,6 +1725,32 @@ class LiveCodeTests(unittest.TestCase):
         quoted = _player_route_evidence(quoted, _additional_player_codes())
         self.assertEqual(sorted(set(REGISTRY["codes"]) - quoted), [],
                          "move a code no emitter uses to \"retired\"")
+
+
+class CitedRecordTests(unittest.TestCase):
+    """A PSP record that a source or a page cites has its row in ``tools/psp_oracle/manifest.json``."""
+
+    #: Cited records that have no row: older runs, a program that prints an id of its own and the host's stand-in for a
+    #: probe.
+    WITHOUT_ROW = frozenset({
+        "PSP-AT3-002", "PSP-AT3-003", "PSP-FONTFILES-001", "PSP-HLE-MODULE-RESULT-001",
+        "PSP-MPEG-001", "PSP-REGISTRY-002", "PSP-SAS-001", "PSP-THREAD-K0-001", "PSP-VFPU-001",
+    })
+
+    def test_every_cited_record_has_a_row(self) -> None:
+        document = json.loads((TOOLS / "psp_oracle" / "manifest.json").read_text(encoding="utf-8"))
+        rows = {test["id"] for test in document["tests"]}
+        cited: dict[str, str] = {}
+        for folder in ("src", "docs", "tests/native"):
+            for path in sorted((ROOT / folder).rglob("*")):
+                if path.suffix in {".c", ".h", ".md", ".py", ".inc", ".vert", ".frag", ".comp"}:
+                    for record in re.findall(r"\bPSP-[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*-\d{3}\b", path.read_text(encoding="utf-8")):
+                        cited.setdefault(record, path.relative_to(ROOT).as_posix())
+        self.assertIn("PSP-VFPU-PREFIX-004", cited)
+        self.assertEqual({record: where for record, where in cited.items()
+                          if record not in rows and record not in self.WITHOUT_ROW}, {})
+        self.assertEqual({record for record in self.WITHOUT_ROW if record in rows or record not in cited}, set(),
+                         "these have a row now, or nothing cites them: take them out of WITHOUT_ROW")
 
 
 class DestinationConflictStepsTests(unittest.TestCase):

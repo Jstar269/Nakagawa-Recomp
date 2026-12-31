@@ -115,6 +115,8 @@ typedef bool (*NkUiClayScissorEnd)(void *user, NkUiId id, NkUiRect viewport,
    counts them. `list` must be valid (nk_ui_draw_list_valid) and `index` inside it. */
 uint64_t nk_ui_draw_command_digest(const NkUiDrawList *list, uint32_t index);
 
+bool nk_ui_draw_page(NkUiDrawBuffer *buffer, const NkUiDrawList *source, NkUiPage page,
+                     float density, bool incoming);
 void nk_ui_draw_buffer_reset(NkUiDrawBuffer *buffer);
 void nk_ui_draw_buffer_destroy(NkUiDrawBuffer *buffer);
 bool nk_ui_draw_add_rect(NkUiDrawBuffer *buffer, NkUiRect rect, float density,

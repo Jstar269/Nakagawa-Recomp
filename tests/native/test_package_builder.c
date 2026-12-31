@@ -10,6 +10,9 @@
 #include "nk_achievements.h"
 #include "nk_json.h"
 #include "nk_platform.h"
+#include "nk_shared_helpers.h"
+#include "nk_title_manifest.h"
+#include "nk_zip.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -18,6 +21,7 @@
 #include <errno.h>
 #include <signal.h>
 #if defined(_WIN32) || defined(_WIN64)
+#include <winsock2.h>
 #include <windows.h>
 #include <aclapi.h>
 #include <wchar.h>
@@ -31,6 +35,7 @@
 #include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 #include <stdio.h>
@@ -71,16 +76,21 @@ static void nk_tb_set_env(const char *key, const char *value) {
 
 /* With NK_TEST_WRAP_KILL the link wraps kill (-Wl,--wrap=kill: PACKAGE_BUILDER_WRAP_KILL in
  * the Makefile, and CMake where the linker has --wrap), so a test can have the host refuse
- * the terminate's SIGTERM to one process group with EPERM, as a sandbox or a host policy
- * does (#4613). Every other signal, the child's own included, goes to the real kill. */
+ * with EPERM every signal a stop sends to one child or its process group, as a sandbox or a
+ * host policy does (#4613); s_kill_refused counts the refused SIGTERMs to the group. A look
+ * (signal 0) and every other process's signals go to the real kill. */
 #if defined(NK_TEST_WRAP_KILL) && !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
 int __real_kill(pid_t pid, int sig);
 int __wrap_kill(pid_t pid, int sig);
 static pid_t s_kill_refuse_term_group = 0;
 static int s_kill_refused = 0;
+/* The host refuses what asks a program to end and lets the forced close through. */
+static bool s_kill_let_sigkill_through = false;
 int __wrap_kill(pid_t pid, int sig) {
-    if (s_kill_refuse_term_group > 0 && pid == -s_kill_refuse_term_group && sig == SIGTERM) {
-        s_kill_refused++;
+    if (s_kill_refuse_term_group > 0 && sig != 0 &&
+        !(sig == SIGKILL && s_kill_let_sigkill_through) &&
+        (pid == -s_kill_refuse_term_group || pid == s_kill_refuse_term_group)) {
+        if (pid < 0 && sig == SIGTERM) s_kill_refused++;
         errno = EPERM;
         return -1;
     }
@@ -900,6 +910,10 @@ static void test_session_cancellation(void) {
 #define ROUTE_BUILD_TIMEOUT_MS 900000
 #define ROUTE_POLL_INTERVAL_MS 50
 
+/* The wait for a child that should end. It only ends a test that would hang, so it is long: a child
+   at background priority has taken 25 s just to start and end on a busy PC (#6214). */
+#define CHILD_END_LIMIT_MS 300000u
+
 static uint64_t route_now_ms(void) {
 #if defined(_WIN32) || defined(_WIN64)
     return (uint64_t)GetTickCount64();
@@ -921,6 +935,53 @@ static void route_pause_ms(int ms) {
 #endif
 }
 
+static bool route_unpack_progress(void *context, uint64_t done, uint64_t total) {
+    (void)context;
+    if (done == total) printf("PACKAGE_UNPACK_ROUTE bytes=%llu\n", (unsigned long long)done);
+    return true;
+}
+
+/* What the player does before a build or a report: the root the finders take, unpacked first when
+   the ZIP holds its tools packed (#4266). */
+static bool route_tools_root(const char *install_root, const char *user_data_root, char *out,
+                             size_t out_size) {
+    char error[512];
+    char code[48];
+    PackageUnpackState state = package_builder_tools_root(install_root, user_data_root, out, out_size,
+                                                          error, sizeof(error));
+    if (state == PACKAGE_UNPACK_NEEDED) {
+        if (package_builder_unpack_tools(install_root, user_data_root, route_unpack_progress, NULL, code,
+                                         sizeof(code), error, sizeof(error)) != PACKAGE_UNPACK_DONE) {
+            printf("PACKAGE_UNPACK_ROUTE status=FAIL code=%s boundary=%s\n", code, error);
+            return false;
+        }
+        state = package_builder_tools_root(install_root, user_data_root, out, out_size, error,
+                                           sizeof(error));
+    }
+    printf("PACKAGE_UNPACK_ROUTE state=%d root=%s\n", (int)state, out);
+    return state == PACKAGE_UNPACK_NONE || state == PACKAGE_UNPACK_READY;
+}
+
+/* Unpacks a packed ZIP's tools and compares the build identity its list names with the one the
+   unpacked source tree has. */
+static int run_unpack_route(const char *install_root, const char *user_data_root) {
+    char root[NK_MAX_PATH];
+    char listed[4][65];
+    NkPackageBuildIdentity tree;
+    if (!package_builder_tools_packed(install_root) ||
+        !route_tools_root(install_root, user_data_root, root, sizeof(root)) ||
+        !package_builder_packed_build_identity(install_root, listed) ||
+        !nk_title_manifest_source_build_identity(root, &tree)) {
+        puts("PACKAGE_UNPACK_ROUTE status=FAIL");
+        return 1;
+    }
+    bool same = strcmp(listed[0], tree.runtime_source_digest) == 0 &&
+                strcmp(listed[1], tree.analyzer_sha256) == 0 &&
+                strcmp(listed[2], tree.codegen_sha256) == 0 && strcmp(listed[3], tree.planner_sha256) == 0;
+    printf("PACKAGE_UNPACK_ROUTE status=%s\n", same ? "PASS" : "FAIL reason=build-identity");
+    return same ? 0 : 1;
+}
+
 /* Drive the BUILD PACKAGE action the way the player does: discover the
  * interpreter and the CLI through the player's own lookups, start the build
  * through the player's own session, and report the state the UI would show.
@@ -928,10 +989,15 @@ static void route_pause_ms(int ms) {
  * analysis, codegen and compile. A release zip's prereqs/ beside install_root
  * outranks PATH and is refused by name when damaged, as in
  * player_app_start_package_build (#3458). */
-static int run_build_package_route(const char *install_root,
+static int run_build_package_route(const char *install_folder,
                                    const char *user_data_root,
                                    const char *disc_id,
                                    const char *log_dir) {
+    char install_root[NK_MAX_PATH];
+    if (!route_tools_root(install_folder, user_data_root, install_root, sizeof(install_root))) {
+        printf("PACKAGE_BUILD_ROUTE status=FAIL reason=unpack\n");
+        return 2;
+    }
     char cli_path[NK_MAX_PATH];
     bool have_cli = package_builder_find_cli(install_root, cli_path, sizeof(cli_path));
     PackageBundledTools bundled;
@@ -1268,6 +1334,14 @@ static int run_python_probe_stub(int argc, char *argv[]) {
         fprintf(log, "%s\n", argv[0]);
         fclose(log);
     }
+    /* The probe must run isolated, or a module beside the player would run with it; the app's own
+     * Python on Android needs PYTHONHOME, which isolation ignores. */
+#if !defined(__ANDROID__)
+    if (argc < 2 || strcmp(argv[1], "-I") != 0) return 97;
+    argv[1] = argv[0];
+    argc--;
+    argv++;
+#endif
     if (argc != 3 || strcmp(argv[1], "-c") != 0) return 97;
     bool is_315_probe = strcmp(argv[2], probe_315) == 0;
     if (!is_315_probe && strcmp(argv[2], probe_314_or_315) != 0) return 97;
@@ -1313,7 +1387,7 @@ static void test_clean_exit_without_completion_is_a_failure(void) {
                                           NULL, &session.process);
     assert(spawned);
 
-    uint64_t deadline = route_now_ms() + 30000u;
+    uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
     while (session.is_building && route_now_ms() < deadline) {
         package_builder_poll(&session, route_now_ms());
         if (session.is_building) route_pause_ms(10);
@@ -1433,12 +1507,12 @@ static void test_toolchain_preflight(void) {
     char tool[32];
     char msg[1024];
 
-    assert(!package_builder_toolchain_missing(true, true, true,
+    assert(!package_builder_toolchain_missing(true, true, true, false,
                                               tool, sizeof(tool), msg, sizeof(msg)));
     assert(tool[0] == '\0');
     assert(msg[0] == '\0');
 
-    assert(package_builder_toolchain_missing(true, false, true,
+    assert(package_builder_toolchain_missing(true, false, true, false,
                                              tool, sizeof(tool), msg, sizeof(msg)));
     assert(strcmp(tool, "gcc") == 0);
     assert(strstr(msg, "BUILD_TOOLCHAIN_MISSING") != NULL);
@@ -1471,7 +1545,7 @@ static void test_toolchain_preflight(void) {
 #else
     assert(strcmp(package_builder_make_tool_name(), "make") == 0);
 #endif
-    assert(package_builder_toolchain_missing(true, true, false,
+    assert(package_builder_toolchain_missing(true, true, false, false,
                                              tool, sizeof(tool), msg, sizeof(msg)));
     assert(strcmp(tool, package_builder_make_tool_name()) == 0);
     assert(strstr(msg, package_builder_make_tool_name()) != NULL);
@@ -1479,7 +1553,7 @@ static void test_toolchain_preflight(void) {
     assert(strstr(msg, "mingw32-make") == NULL);
 #endif
 
-    assert(package_builder_toolchain_missing(false, true, true,
+    assert(package_builder_toolchain_missing(false, true, true, false,
                                              tool, sizeof(tool), msg, sizeof(msg)));
     assert(strcmp(tool, "python") == 0);
     assert(strstr(msg, "python") != NULL);
@@ -1489,9 +1563,25 @@ static void test_toolchain_preflight(void) {
 #endif
 
     /* With several absent, the compiler is named first. */
-    assert(package_builder_toolchain_missing(true, false, false,
+    assert(package_builder_toolchain_missing(true, false, false, false,
                                              tool, sizeof(tool), msg, sizeof(msg)));
     assert(strcmp(tool, "gcc") == 0);
+
+    /* #4057: the usual package install does not work on a Linux system with read-only files, so
+       every missing tool gets the container route there, and no other host does. */
+    for (int missing = 0; missing < 3; missing++) {
+        assert(package_builder_toolchain_missing(missing != 0, missing != 1, missing != 2, true,
+                                                 tool, sizeof(tool), msg, sizeof(msg)));
+        const bool container = strstr(msg, "distrobox create --name nakagawa") != NULL;
+        assert(container == (nk_platform_host_kind() == NK_HOST_LINUX));
+        assert(strstr(msg, tool) != NULL);
+        if (container) {
+            assert(strstr(msg, "Build games on a read-only system") != NULL);
+            assert(strstr(msg, "build-essential") == NULL && strstr(msg, "deadsnakes") == NULL);
+        }
+    }
+    assert(!package_builder_toolchain_missing(true, true, true, true,
+                                              tool, sizeof(tool), msg, sizeof(msg)));
 
     /* PATH lookup refuses a name that cannot exist anywhere. */
     char found[NK_MAX_PATH];
@@ -1558,7 +1648,7 @@ static const char *toolchain_child_log(const char *prerequisites_root, const cha
     }
     assert(package_builder_start(&session, s_self_executable, "--print-child-path", data_root,
                                  log_dir) == NK_OK);
-    uint64_t deadline = route_now_ms() + 30000u;
+    uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
     while (session.is_building && route_now_ms() < deadline) {
         package_builder_poll(&session, route_now_ms());
         if (session.is_building) route_pause_ms(10);
@@ -1582,7 +1672,7 @@ static const char *toolchain_child_note(const char *data_root, const char *log_d
     package_builder_init_session(&session, "TEST80010", "Synthetic Toolchain Path Fixture");
     assert(package_builder_start(&session, s_self_executable, "--print-child-path", data_root,
                                  log_dir) == NK_OK);
-    uint64_t deadline = route_now_ms() + 30000u;
+    uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
     while (session.is_building && route_now_ms() < deadline) {
         package_builder_poll(&session, route_now_ms());
         if (session.is_building) route_pause_ms(10);
@@ -1754,6 +1844,58 @@ static void test_build_path_leads_with_ucrt64(void) {
     nk_tb_set_env("PATH", saved_path);
     free(saved_path);
 }
+
+#if defined(_WIN32) || defined(_WIN64)
+/* #5558: a PATH folder with a letter outside plain English, as the account of someone called José
+ * puts there, stopped every build: PATH was read in the code page, and the spawn refused it.
+ * The child starts, gets the whole PATH, and a tool in such a folder is found. (Where the system's
+ * code page is UTF-8 this passed before as well.) */
+static void test_build_path_keeps_non_english_folders(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: PATH folders outside plain English reach the build "
+           "(#5558)\n");
+    char root[200];
+    char prefix[NK_MAX_PATH / 2], ucrt_bin[NK_MAX_PATH], headers[NK_MAX_PATH];
+    char named[NK_MAX_PATH], data_root[NK_MAX_PATH], log_dir[NK_MAX_PATH];
+    char path_env[NK_MAX_PATH * 3], expected[NK_MAX_PATH * 4], child_path[NK_MAX_PATH * 4];
+    char found[NK_MAX_PATH];
+    int n = snprintf(root, sizeof(root), "%s\\letters-path", native_test_get_root());
+    assert(n > 0 && (size_t)n < sizeof(root));
+    snprintf(prefix, sizeof(prefix), "%s\\msys64\\ucrt64", root);
+    snprintf(ucrt_bin, sizeof(ucrt_bin), "%s\\bin", prefix);
+    snprintf(headers, sizeof(headers), "%s\\include\\SDL3", prefix);
+    static const char account[] = "Jos\xc3\xa9 \xe4\xb8\xad\xe5\xb7\x9d";
+    snprintf(named, sizeof(named), "%s\\%s\\WindowsApps", root, account);
+    snprintf(data_root, sizeof(data_root), "%s\\data", root);
+    snprintf(log_dir, sizeof(log_dir), "%s\\logs", root);
+    toolchain_path_touch(ucrt_bin, "gcc.exe");
+    toolchain_path_touch(headers, "SDL.h");
+    assert(nk_platform_mkdir_p(data_root));
+    assert(nk_platform_mkdir_p(named));
+    {
+        char tool[NK_MAX_PATH + 32];
+        snprintf(tool, sizeof(tool), "%s\\nk_letters_tool.exe", named);
+        FILE *f = nk_fopen_utf8(tool, "wb");
+        assert(f != NULL && fclose(f) == 0);
+    }
+
+    const wchar_t *before = _wgetenv(L"PATH");
+    wchar_t *saved = before ? _wcsdup(before) : NULL;
+    wchar_t wide[NK_MAX_PATH * 3];
+    snprintf(path_env, sizeof(path_env), "%s;%s", named, ucrt_bin);
+    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path_env, -1, wide,
+                               (int)(sizeof(wide) / sizeof(wide[0]))) > 0);
+    assert(_wputenv_s(L"PATH", wide) == 0);
+
+    toolchain_path_child_path(data_root, log_dir, child_path, sizeof(child_path));
+    snprintf(expected, sizeof(expected), "%s;%s", ucrt_bin, path_env);
+    assert(strcmp(child_path, expected) == 0);
+    assert(package_builder_find_tool("nk_letters_tool", found, sizeof(found)));
+    assert(strncmp(found, named, strlen(named)) == 0);
+
+    assert(_wputenv_s(L"PATH", saved ? saved : L"") == 0);
+    free(saved);
+}
+#endif
 
 /* Check both the compiler selection and SDK in the same spawned child. A NULL
  * pin means the developer's environment must pass through unchanged. */
@@ -2341,7 +2483,7 @@ static void test_remove_downloaded_tools_preserves_other_app_data(void) {
     char error_message[256];
     assert(package_builder_remove_downloaded_tools(
         data_root, error_code, sizeof(error_code),
-        error_message, sizeof(error_message)));
+        error_message, sizeof(error_message), NULL, 0));
     assert(error_code[0] == '\0');
     assert(error_message[0] == '\0');
     assert(!nk_platform_dir_exists(prerequisites_root));
@@ -2350,7 +2492,7 @@ static void test_remove_downloaded_tools_preserves_other_app_data(void) {
        nothing was there to remove, so the player does not report tools removed. */
     assert(package_builder_remove_downloaded_tools(
         data_root, error_code, sizeof(error_code),
-        error_message, sizeof(error_message)));
+        error_message, sizeof(error_message), NULL, 0));
     assert(strcmp(error_code, "TOOLS_NOT_DOWNLOADED") == 0);
     assert(error_message[0] == '\0');
     assert(nk_platform_file_exists(retained_file));
@@ -2747,6 +2889,908 @@ restore:
     free(saved_mode);
 }
 
+/* ---- The packed tools of the Windows ZIP (#4266) ------------------------- */
+
+enum { PACKED_SOURCE = 0, PACKED_TOOLS, PACKED_OUTSIDE, PACKED_BIN_ASSET };
+#define PACKED_GENERATED 300  /* more than two rounds of files put on the disk */
+
+typedef struct {
+    char path[64];
+    char text[64];
+    int place;
+} PackedFile;
+
+typedef struct {
+    char package[NATIVE_TEST_PATH_MAX];
+    char install_root[NATIVE_TEST_PATH_MAX];
+    char whole[NATIVE_TEST_PATH_MAX];   /* what the two folders unpack to */
+    char data[NATIVE_TEST_PATH_MAX];
+    char folder[NATIVE_TEST_PATH_MAX];  /* <data>/tools/<name> */
+    PackedFile files[PACKED_GENERATED + 16];
+    size_t count;
+    char *list;
+} PackedFixture;
+
+static int packed_compare(const void *left, const void *right) {
+    return strcmp(((const PackedFile *)left)->path, ((const PackedFile *)right)->path);
+}
+
+static void packed_sha256(const void *data, size_t size, char out[65]) {
+    NkSha256 hash;
+    uint8_t digest[32];
+    nk_sha256_init(&hash);
+    nk_sha256_update(&hash, (const uint8_t *)data, size);
+    nk_sha256_finish(&hash, digest);
+    for (size_t i = 0; i < sizeof(digest); i++) snprintf(out + i * 2u, 3u, "%02x", digest[i]);
+}
+
+static PackedFile *packed_file(PackedFixture *fx, const char *path) {
+    for (size_t i = 0; i < fx->count; i++) {
+        if (strcmp(fx->files[i].path, path) == 0) return &fx->files[i];
+    }
+    assert(!"the made-up package holds this file");
+    abort();
+}
+
+static void packed_folder(const PackedFixture *fx, const char *suffix, char *out, size_t size) {
+    int n = snprintf(out, size, "%s%s", fx->folder, suffix);
+    assert(n > 0 && (size_t)n < size);
+}
+
+static void packed_write_list(PackedFixture *fx, const char *text) {
+    char digest[65];
+    char tools[NATIVE_TEST_PATH_MAX];
+    bundle_test_write(fx->package, "prereqs/unpack-list.txt", text);
+    packed_sha256(text, strlen(text), digest);
+    digest[12] = '\0';
+    bundle_test_path(tools, sizeof(tools), fx->data, "tools");
+    bundle_test_path(fx->folder, sizeof(fx->folder), tools, digest);
+}
+
+static void packed_write_archive(const PackedFixture *fx, int place, const PackedFile *extra) {
+    static const char *const names[] = {"source.zip", "prereqs/build-tools.zip"};
+    char path[NATIVE_TEST_PATH_MAX];
+    NkZipWriter *writer = NULL;
+    bundle_test_path(path, sizeof(path), fx->package, names[place]);
+    assert(nk_zip_writer_open(&writer, path, 0x0021u, 0u, NULL) == NK_ZIP_OK);
+    for (size_t i = 0; i < fx->count; i++) {
+        const PackedFile *file = &fx->files[i];
+        if (file->place != place) continue;
+        assert(nk_zip_writer_add_bytes(writer, file->path, file->text, strlen(file->text), NULL) == NK_ZIP_OK);
+    }
+    if (extra) {
+        assert(nk_zip_writer_add_bytes(writer, extra->path, extra->text, strlen(extra->text), NULL) == NK_ZIP_OK);
+    }
+    assert(nk_zip_writer_finish(writer, NULL) == NK_ZIP_OK);
+}
+
+/* A small release ZIP as unpacked by the reader: <root>/<tag>/{bin,source,prereqs}, with the
+   files of `release`, and a data folder of its own unless `data` names one. */
+static void packed_create(PackedFixture *fx, const char *tag, const char *release, const char *data) {
+    static const PackedFile base[] = {
+        {"prereqs/installed.json", "{}\n", PACKED_OUTSIDE},
+        {"prereqs/notices/gcc/COPYING", "a licence\n", PACKED_OUTSIDE},
+        {"prereqs/python/empty.txt", "", PACKED_TOOLS},
+        {"prereqs/python/python.exe", "synthetic python", PACKED_TOOLS},
+        {"source/assets/enhancements/a.json", "{}\n", PACKED_OUTSIDE},
+        {"source/assets/music/m.ogg", "synthetic music", PACKED_BIN_ASSET},
+        {"source/docs/SETUP.md", "# Setup\n", PACKED_OUTSIDE},
+        {"source/src/rt.c", "int beside_the_folder;\n", PACKED_SOURCE},
+        {"source/src/rt/a.c", "int a;\n", PACKED_SOURCE},
+        {"source/tools/nk_cli.py", "# synthetic CLI\n", PACKED_SOURCE},
+    };
+    char digest[65];
+    memset(fx, 0, sizeof(*fx));
+    bundle_test_path(fx->package, sizeof(fx->package), native_test_get_root(), tag);
+    if (nk_platform_dir_exists(fx->package)) assert(native_test_remove_tree(fx->package));
+    bundle_test_path(fx->install_root, sizeof(fx->install_root), fx->package, "bin");
+    bundle_test_path(fx->whole, sizeof(fx->whole), fx->package, "whole");
+    bundle_test_path(fx->data, sizeof(fx->data), fx->package, "bin/data");
+    if (data) snprintf(fx->data, sizeof(fx->data), "%s", data);
+    assert(nk_platform_mkdir_p(fx->install_root) && nk_platform_mkdir_p(fx->data));
+    memcpy(fx->files, base, sizeof(base));
+    fx->count = sizeof(base) / sizeof(base[0]);
+    for (int i = 0; i < PACKED_GENERATED; i++) {
+        PackedFile *file = &fx->files[fx->count++];
+        snprintf(file->path, sizeof(file->path), "source/src/gen/f%03d.c", i);
+        snprintf(file->text, sizeof(file->text), "int f%03d_%s;\n", i, release);
+        file->place = PACKED_SOURCE;
+    }
+    qsort(fx->files, fx->count, sizeof(fx->files[0]), packed_compare);
+    fx->list = (char *)malloc(fx->count * 160u + 300u);
+    assert(fx->list != NULL);
+    size_t at = (size_t)sprintf(fx->list, "nakagawa-unpack-list 1 %064d %064d %064d %064d\n", 1, 2, 3, 4);
+    for (size_t i = 0; i < fx->count; i++) {
+        const PackedFile *file = &fx->files[i];
+        packed_sha256(file->text, strlen(file->text), digest);
+        at += (size_t)sprintf(fx->list + at, "%s %u %s\n", digest, (unsigned)strlen(file->text), file->path);
+        bundle_test_write(fx->whole, file->path, file->text);
+        if (file->place == PACKED_OUTSIDE) bundle_test_write(fx->package, file->path, file->text);
+        if (file->place == PACKED_BIN_ASSET) {
+            char path[80];
+            snprintf(path, sizeof(path), "bin/%s", file->path + strlen("source/"));
+            bundle_test_write(fx->package, path, file->text);
+        }
+    }
+    packed_write_list(fx, fx->list);
+    packed_write_archive(fx, PACKED_SOURCE, NULL);
+    packed_write_archive(fx, PACKED_TOOLS, NULL);
+}
+
+/* What the test does between two files. */
+typedef struct {
+    PackedFixture *fx;
+    int calls;
+    int stop_at;             /* false at this call; 0: never */
+    const char *must_exist;  /* the folder of the release before */
+    const char *full_from;   /* Linux: the disk is full from this file on */
+    NkFileLock *held;        /* another window's lock, let go at the third call */
+    const char *finished;    /* the folder that window puts in place just before */
+    uint64_t last_done;
+    uint64_t total;
+    bool scanner;            /* packed_scan looks at each call */
+#if defined(_WIN32) || defined(_WIN64)
+    HANDLE taken[PACKED_GENERATED + 16];  /* by the fixture's files */
+#else
+    bool taken[PACKED_GENERATED + 16];
+#endif
+} PackedWatch;
+
+/* A virus scanner on a file that was just written: it takes each one as soon as it can, and no
+   one opens it again. Windows: a handle that shares only reading, which a file still open for
+   writing refuses. Elsewhere there is no such handle, so a folder takes the file's name, which
+   no open gets past, root's neither. After the last file all must be there to take, and each
+   gets its name back before the folder is moved. */
+static void packed_scan(PackedWatch *watch) {
+    const PackedFixture *fx = watch->fx;
+    const bool last = watch->calls > (int)fx->count;
+    char part[NATIVE_TEST_PATH_MAX];
+    packed_folder(fx, ".part", part, sizeof(part));
+    for (size_t i = 0; i < fx->count; i++) {
+        char path[NATIVE_TEST_PATH_MAX];
+        bundle_test_path(path, sizeof(path), part, fx->files[i].path);
+#if defined(_WIN32) || defined(_WIN64)
+        if (!watch->taken[i]) {
+            HANDLE taken = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+            if (taken != INVALID_HANDLE_VALUE) watch->taken[i] = taken;
+        }
+        if (last) assert(watch->taken[i] && CloseHandle(watch->taken[i]));
+#else
+        char aside[NATIVE_TEST_PATH_MAX];
+        int n = snprintf(aside, sizeof(aside), "%s.taken", path);
+        assert(n > 0 && (size_t)n < sizeof(aside));
+        if (!watch->taken[i] && nk_rename_utf8(path, aside) == 0) {
+            assert(nk_platform_mkdir_p(path));
+            watch->taken[i] = true;
+        }
+        if (last) assert(watch->taken[i] && nk_platform_remove_empty_dir(path) && nk_rename_utf8(aside, path) == 0);
+#endif
+    }
+}
+
+static bool packed_progress(void *context, uint64_t done, uint64_t total) {
+    PackedWatch *watch = (PackedWatch *)context;
+    watch->calls++;
+    assert(done >= watch->last_done && done <= total);
+    watch->last_done = done;
+    watch->total = total;
+    /* The folder has no name before every file in it is checked and on the disk. */
+    if (!watch->finished) assert(nk_platform_path_missing(watch->fx->folder));
+    if (watch->must_exist) assert(nk_platform_dir_exists(watch->must_exist));
+    if (watch->held && watch->calls == 3) {
+        if (watch->finished) assert(nk_rename_utf8(watch->finished, watch->fx->folder) == 0);
+        nk_platform_file_lock_release(watch->held);
+    }
+#if defined(__linux__)
+    if (watch->full_from) {
+        char part[NATIVE_TEST_PATH_MAX];
+        char path[NATIVE_TEST_PATH_MAX];
+        packed_folder(watch->fx, ".part", part, sizeof(part));
+        bundle_test_path(path, sizeof(path), part, watch->full_from);
+        if (nk_platform_path_missing(path)) assert(symlink("/dev/full", path) == 0);
+    }
+#endif
+    if (watch->scanner) packed_scan(watch);
+    return watch->stop_at == 0 || watch->calls < watch->stop_at;
+}
+
+static PackageUnpackResult packed_unpack(PackedFixture *fx, PackedWatch *watch, char code[48],
+                                         char message[512]) {
+    watch->fx = fx;
+    PackageUnpackResult result = package_builder_unpack_tools(
+        fx->install_root, fx->data, packed_progress, watch, code, 48u, message, 512u);
+    printf("[PACKAGE_BUILDER_UNPACK] result=%d calls=%d code=%s message=%s\n", (int)result,
+           watch->calls, code, message);
+    fflush(stdout);
+    return result;
+}
+
+static PackageUnpackState packed_state(const PackedFixture *fx, char *root, size_t size) {
+    char error[512];
+    PackageUnpackState state = package_builder_tools_root(fx->install_root, fx->data, root, size,
+                                                          error, sizeof(error));
+    assert((state == PACKAGE_UNPACK_READY) == (root[0] != '\0'));
+    /* Damage is named: the list's, or the file that has gone from the unpacked folder. */
+    assert((state == PACKAGE_UNPACK_INVALID || (state == PACKAGE_UNPACK_NEEDED &&
+                                                nk_platform_dir_exists(fx->folder))) == (error[0] != '\0'));
+    return state;
+}
+
+/* No file of the unpacked tree is left open. Windows shows it by itself: it removes no open
+   file, so its folder would still be there. */
+static void assert_packed_none_open(const PackedFixture *fx) {
+#if defined(__linux__)
+    DIR *open_files = opendir("/proc/self/fd");
+    assert(open_files != NULL);
+    for (struct dirent *entry = readdir(open_files); entry; entry = readdir(open_files)) {
+        char link[64 + sizeof(entry->d_name)];
+        char target[NATIVE_TEST_PATH_MAX];
+        snprintf(link, sizeof(link), "/proc/self/fd/%s", entry->d_name);
+        ssize_t length = readlink(link, target, sizeof(target) - 1u);
+        if (length < 0) continue;
+        target[length] = '\0';
+        assert(strstr(target, fx->folder + strlen(fx->data)) == NULL);  /* "/tools/<name>" */
+    }
+    closedir(open_files);
+#else
+    (void)fx;
+#endif
+}
+
+static void assert_packed_nothing_left(const PackedFixture *fx) {
+    char part[NATIVE_TEST_PATH_MAX];
+    char root[NK_MAX_PATH];
+    packed_folder(fx, ".part", part, sizeof(part));
+    assert_packed_none_open(fx);
+    assert(nk_platform_path_missing(fx->folder) && nk_platform_path_missing(part));
+    assert(packed_state(fx, root, sizeof(root)) == PACKAGE_UNPACK_NEEDED);
+}
+
+static void assert_packed_whole(const PackedFixture *fx) {
+    uint8_t want[32];
+    uint8_t got[32];
+    char part[NATIVE_TEST_PATH_MAX];
+    char root[NK_MAX_PATH];
+    char source[NATIVE_TEST_PATH_MAX];
+    assert(nk_zip_folder_digest(fx->whole, want, NULL) == NK_ZIP_OK);
+    assert(nk_zip_folder_digest(fx->folder, got, NULL) == NK_ZIP_OK);
+    assert(memcmp(want, got, sizeof(want)) == 0);
+    packed_folder(fx, ".part", part, sizeof(part));
+    assert(nk_platform_path_missing(part));
+    assert(packed_state(fx, root, sizeof(root)) == PACKAGE_UNPACK_READY);
+    bundle_test_path(source, sizeof(source), fx->folder, "source");
+    assert(strcmp(root, source) == 0);
+}
+
+static void packed_unpacks(PackedFixture *fx) {
+    char code[48];
+    char message[512];
+    PackedWatch watch = {0};
+    assert(packed_unpack(fx, &watch, code, message) == PACKAGE_UNPACK_DONE);
+    assert(code[0] == '\0' && message[0] == '\0');
+    assert_packed_whole(fx);
+}
+
+static void packed_refused(PackedFixture *fx, const char *expected) {
+    char code[48];
+    char message[512];
+    PackedWatch watch = {0};
+    assert(packed_unpack(fx, &watch, code, message) == PACKAGE_UNPACK_FAILED);
+    assert(strcmp(code, "PREREQUISITE_BUNDLE_INVALID") == 0);
+    assert(strstr(message, expected) != NULL && strstr(message, "Extract the release zip again") != NULL);
+}
+
+static void test_packed_tools_unpack_once_and_the_finders_use_them(void) {
+    PackedFixture fx;
+    char root[NK_MAX_PATH];
+    char path[NK_MAX_PATH];
+    char want[NATIVE_TEST_PATH_MAX];
+    char identity[4][65];
+    char code[48];
+    char message[512];
+    uint8_t before[32];
+    uint8_t after[32];
+    printf("[PACKAGE_BUILDER_TEST] packed tools: unpacked once, then found\n");
+    /* The data folder is <package>/bin/data: a portable copy. Its folder comes on top of the
+       package, so the package without it is what must not change. */
+    packed_create(&fx, "packed-once", "one", NULL);
+    char other_data[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(other_data, sizeof(other_data), native_test_get_root(), "packed-data");
+    assert(nk_platform_mkdir_p(other_data));
+    assert(package_builder_tools_packed(fx.install_root));
+    assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_NEEDED);
+    assert(package_builder_packed_build_identity(fx.install_root, identity));
+    for (int i = 0; i < 4; i++) assert(atoi(identity[i] + 55) == i + 1 && strlen(identity[i]) == 64u);
+
+    PackedWatch watch = {0};
+    assert(packed_unpack(&fx, &watch, code, message) == PACKAGE_UNPACK_DONE);
+    assert_packed_whole(&fx);
+    assert(watch.calls > (int)fx.count && watch.last_done == watch.total && watch.total > 0u);
+
+    /* A second call finds them ready and writes nothing. */
+    bundle_test_write(fx.folder, "source/mark", "still here");
+    PackedWatch again = {0};
+    again.finished = fx.folder;
+    assert(packed_unpack(&fx, &again, code, message) == PACKAGE_UNPACK_DONE && again.calls == 0);
+    bundle_test_path(want, sizeof(want), fx.folder, "source/mark");
+    assert(nk_platform_file_exists(want));
+
+    /* The finders take the unpacked source folder as they take bin/. */
+    assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_READY);
+    bundle_test_path(want, sizeof(want), fx.folder, "source/tools/nk_cli.py");
+    assert(package_builder_find_cli(root, path, sizeof(path)) && strcmp(path, want) == 0);
+    assert(!package_builder_find_cli(fx.install_root, path, sizeof(path)));
+    bundle_test_path(want, sizeof(want), fx.package, "source/tools/nk_cli.py");
+    assert(package_builder_find_shipped_cli(fx.install_root, path, sizeof(path)) && strcmp(path, want) == 0);
+    assert(!nk_platform_file_exists(want));
+    bundle_test_path(want, sizeof(want), fx.folder, "prereqs");
+    assert(package_builder_bundled_prerequisites_root(root, path, sizeof(path)) && strcmp(path, want) == 0);
+
+    /* The program folder is only read, so it can be read-only. */
+    snprintf(fx.data, sizeof(fx.data), "%s", other_data);
+    packed_write_list(&fx, fx.list);
+    assert(nk_zip_folder_digest(fx.package, before, NULL) == NK_ZIP_OK);
+    packed_unpacks(&fx);
+    assert(nk_zip_folder_digest(fx.package, after, NULL) == NK_ZIP_OK);
+    assert(memcmp(before, after, sizeof(before)) == 0);
+
+    /* A folder without a list is used as it is: the installer, the Linux archive, a checkout. */
+    bundle_test_path(want, sizeof(want), fx.package, "prereqs/unpack-list.txt");
+    assert(nk_remove_utf8(want) == 0);
+    assert(!package_builder_tools_packed(fx.install_root));
+    assert(!package_builder_packed_build_identity(fx.install_root, identity));
+    assert(package_builder_tools_root(fx.install_root, fx.data, root, sizeof(root), message,
+                                      sizeof(message)) == PACKAGE_UNPACK_NONE);
+    assert(strcmp(root, fx.install_root) == 0 && message[0] == '\0');
+    free(fx.list);
+}
+
+static void test_packed_tools_stopped_anywhere_leave_nothing(void) {
+    static const int stops[] = {1, 2, 5, 63, 64, 65, 200, PACKED_GENERATED + 9, PACKED_GENERATED + 10,
+                                PACKED_GENERATED + 11};
+    PackedFixture fx;
+    char part[NATIVE_TEST_PATH_MAX];
+    char code[48];
+    char message[512];
+    printf("[PACKAGE_BUILDER_TEST] packed tools: canceled, crashed and full disk at each step\n");
+    packed_create(&fx, "packed-stop", "one", NULL);
+    for (size_t i = 0; i < sizeof(stops) / sizeof(stops[0]); i++) {
+        PackedWatch watch = {0};
+        watch.stop_at = stops[i];
+        assert(packed_unpack(&fx, &watch, code, message) == PACKAGE_UNPACK_STOPPED);
+        assert(watch.calls == stops[i] && code[0] == '\0' && message[0] == '\0');
+        assert_packed_nothing_left(&fx);
+    }
+    /* A crash or a power cut leaves the .part folder, whole or not. It is never used, and nothing
+       of it reaches the next unpack. */
+    packed_folder(&fx, ".part", part, sizeof(part));
+    bundle_test_write(part, "source/tools/nk_cli.py", "half");
+    bundle_test_write(part, "source/tools/not-in-the-list.py", "left over");
+    char root[NK_MAX_PATH];
+    assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_NEEDED);
+    packed_unpacks(&fx);
+
+    /* A file the player's virus scanner took, or one cut short: unpacked again, not used. */
+    char path[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(path, sizeof(path), fx.folder, "source/src/rt/a.c");
+    assert(nk_remove_utf8(path) == 0);
+    assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_NEEDED);
+    PackedWatch repair = {0};
+    repair.finished = fx.folder;  /* the damaged folder keeps the name until the new one is whole */
+    assert(packed_unpack(&fx, &repair, code, message) == PACKAGE_UNPACK_DONE);
+    assert_packed_whole(&fx);
+    bundle_test_write(fx.folder, "source/src/rt/a.c", "int");
+    assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_NEEDED);
+    bundle_test_path(path, sizeof(path), fx.folder, "prereqs/python/empty.txt");
+    bundle_test_write(fx.folder, "source/src/rt/a.c", "int a;\n");
+    assert(nk_remove_utf8(path) == 0 && nk_platform_mkdir_p(path));  /* a folder is no empty file */
+    assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_NEEDED);
+    assert(native_test_remove_tree(fx.folder));
+
+    /* Too little room: said before anything is written. */
+    char *big = (char *)malloc(strlen(fx.list) + 64u);
+    assert(big != NULL);
+    char *row = strstr(fx.list, " prereqs/installed.json\n");
+    assert(row != NULL && row[-1] == '3' && row[-2] == ' ');
+    sprintf(big, "%.*s1000000000000000000%s", (int)(row - 1 - fx.list), fx.list, row);
+    packed_write_list(&fx, big);
+    PackedWatch room = {0};
+    assert(packed_unpack(&fx, &room, code, message) == PACKAGE_UNPACK_FAILED);
+    assert(room.calls == 0 && strcmp(code, "DISK_FULL") == 0);
+    assert(strcmp(message, "The disk is full, so Nakagawa couldn't unpack the build tools. Free some disk "
+                           "space, then try again.") == 0);
+    assert_packed_nothing_left(&fx);
+    free(big);
+    packed_write_list(&fx, fx.list);
+#if defined(__linux__)
+    /* Full in the middle: the write fails, and what was written goes. */
+    static const char *const full[] = {"prereqs/python/python.exe", "source/src/gen/f150.c", "source/docs/SETUP.md"};
+    for (size_t i = 0; i < sizeof(full) / sizeof(full[0]); i++) {
+        PackedWatch watch = {0};
+        watch.full_from = full[i];
+        assert(packed_unpack(&fx, &watch, code, message) == PACKAGE_UNPACK_FAILED);
+        assert(strcmp(code, "DISK_FULL") == 0 && strstr(message, "unpack the build tools") != NULL);
+        assert_packed_nothing_left(&fx);
+    }
+#else
+    puts("[PACKAGE_BUILDER_TEST] SKIP a disk that fills in the middle: needs Linux's /dev/full");
+#endif
+    /* The next try works. */
+    packed_unpacks(&fx);
+
+    /* A data folder that cannot be written: refused with the reason. */
+    assert(native_test_remove_tree(fx.folder));
+    bundle_test_path(path, sizeof(path), fx.data, "tools");
+    assert(nk_platform_remove_empty_dir(path));
+    bundle_test_write(fx.data, "tools", "a file where the folder goes");
+    PackedWatch blocked = {0};
+    assert(packed_unpack(&fx, &blocked, code, message) == PACKAGE_UNPACK_FAILED);
+    assert(strcmp(code, "DISK_WRITE_FAILED") == 0);
+    assert(strstr(message, "Nakagawa couldn't unpack the build tools") == message);
+    /* No data folder at all: nothing goes to the drive's root. */
+    fx.data[0] = '\0';
+    assert(packed_unpack(&fx, &blocked, code, message) == PACKAGE_UNPACK_FAILED && blocked.calls == 0);
+    assert(strcmp(code, "DISK_WRITE_FAILED") == 0);
+    /* One so long that no path in it fits, also where Windows takes long paths. */
+    memset(fx.data, 'd', NK_MAX_PATH - 2u);
+    fx.data[NK_MAX_PATH - 2u] = '\0';
+    assert(packed_unpack(&fx, &blocked, code, message) == PACKAGE_UNPACK_FAILED);
+    assert(strcmp(code, "PATH_TOO_LONG") == 0);
+    free(fx.list);
+}
+
+static void test_packed_tools_written_files_are_not_opened_again(void) {
+    PackedFixture fx;
+    char code[48];
+    char message[512];
+    printf("[PACKAGE_BUILDER_TEST] packed tools: a virus scanner takes each written file\n");
+    packed_create(&fx, "packed-scan", "one", NULL);
+    PackedWatch watch = {0};
+    watch.scanner = true;
+    assert(packed_unpack(&fx, &watch, code, message) == PACKAGE_UNPACK_DONE);
+    assert_packed_whole(&fx);
+    assert_packed_none_open(&fx);
+    free(fx.list);
+}
+
+/* The flush of every file of this many bytes fails, as on a full disk. */
+static long s_packed_flush_fails;
+
+static bool packed_flush(FILE *file) {
+    if (ftell(file) != s_packed_flush_fails) return nk_platform_sync_file(file);
+    /* As a full disk fails nk_platform_sync_file. */
+#if defined(_WIN32) || defined(_WIN64)
+    nk_platform_set_last_os_error(ERROR_DISK_FULL);
+#else
+    errno = ENOSPC;
+#endif
+    return false;
+}
+
+static void test_packed_tools_a_failed_flush_leaves_nothing(void) {
+    /* Files of the first batch, one in the middle and one in the last. */
+    static const char *const fail[] = {"source/src/gen/f000.c", "source/src/rt.c", "source/docs/SETUP.md"};
+    PackedFixture fx;
+    printf("[PACKAGE_BUILDER_TEST] packed tools: a file that cannot be put on the disk\n");
+    packed_create(&fx, "packed-flush", "one", NULL);
+    package_builder_unpack_flush = packed_flush;
+    for (size_t i = 0; i < sizeof(fail) / sizeof(fail[0]); i++) {
+        char code[48];
+        char message[512];
+        PackedWatch watch = {0};
+        s_packed_flush_fails = (long)strlen(packed_file(&fx, fail[i])->text);
+        assert(packed_unpack(&fx, &watch, code, message) == PACKAGE_UNPACK_FAILED);
+        assert(strcmp(code, "DISK_FULL") == 0 && strstr(message, "unpack the build tools") != NULL);
+        assert_packed_nothing_left(&fx);
+    }
+    package_builder_unpack_flush = nk_platform_sync_file;
+    packed_unpacks(&fx);
+    free(fx.list);
+}
+
+/* What is left of a crash is gone before the free space is measured: it may be what fills the
+   disk. */
+static const PackedFixture *s_packed_measured;
+static int s_packed_measures;
+
+static bool packed_free_space(const char *path, uint64_t *available) {
+    char part[NATIVE_TEST_PATH_MAX];
+    char other[NATIVE_TEST_PATH_MAX];
+    packed_folder(s_packed_measured, ".part", part, sizeof(part));
+    assert(nk_platform_path_missing(part));
+    bundle_test_path(other, sizeof(other), s_packed_measured->data, "tools/0123456789ab.part");
+    assert(nk_platform_path_missing(other));
+    bundle_test_path(other, sizeof(other), s_packed_measured->data, "tools/0123456789ab.old");
+    assert(nk_platform_path_missing(other));
+    s_packed_measures++;
+    return nk_platform_available_disk_bytes(path, available);
+}
+
+static void test_packed_tools_leftovers_go_before_the_space_is_measured(void) {
+    PackedFixture fx;
+    char part[NATIVE_TEST_PATH_MAX];
+    printf("[PACKAGE_BUILDER_TEST] packed tools: a crashed unpack goes before the space is measured\n");
+    packed_create(&fx, "packed-leftovers", "one", NULL);
+    packed_folder(&fx, ".part", part, sizeof(part));
+    bundle_test_write(part, "source/tools/nk_cli.py", "half");
+    bundle_test_write(fx.data, "tools/0123456789ab.part/a.txt", "another release's crashed unpack");
+    bundle_test_write(fx.data, "tools/0123456789ab.old/a.txt", "a release half removed");
+    s_packed_measured = &fx;
+    s_packed_measures = 0;
+    package_builder_unpack_free_space = packed_free_space;
+    packed_unpacks(&fx);
+    package_builder_unpack_free_space = nk_platform_available_disk_bytes;
+    assert(s_packed_measures == 1);
+    free(fx.list);
+}
+
+static void test_packed_tools_changed_files_are_refused(void) {
+    static const PackedFile extra = {"source/extra.txt", "not in the list", 0};
+    static const PackedFile twice = {"source/docs/SETUP.md", "# Setup\n", 0};
+    PackedFixture fx;
+    char path[NATIVE_TEST_PATH_MAX];
+    printf("[PACKAGE_BUILDER_TEST] packed tools: changed and missing files\n");
+    packed_create(&fx, "packed-changed", "one", NULL);
+
+    /* The same size, and a checksum that fits the ZIP: only the list tells. */
+    PackedFile *file = packed_file(&fx, "source/src/rt/a.c");
+    snprintf(file->text, sizeof(file->text), "int b;\n");
+    packed_write_archive(&fx, PACKED_SOURCE, NULL);
+    packed_refused(&fx, "a file is not the one the release holds: source/src/rt/a.c");
+    assert_packed_nothing_left(&fx);
+    snprintf(file->text, sizeof(file->text), "int abc;\n");
+    packed_write_archive(&fx, PACKED_SOURCE, NULL);
+    packed_refused(&fx, "a file has the wrong size: source/src/rt/a.c");
+    /* Left out of the archive, and nowhere else either. */
+    file->place = PACKED_OUTSIDE;
+    packed_write_archive(&fx, PACKED_SOURCE, NULL);
+    packed_refused(&fx, "a file is missing or cannot be read: source/src/rt/a.c");
+    assert_packed_nothing_left(&fx);
+    snprintf(file->text, sizeof(file->text), "int a;\n");
+    file->place = PACKED_SOURCE;
+    packed_write_archive(&fx, PACKED_SOURCE, &extra);
+    packed_refused(&fx, "an archive holds a file the unpack list does not name: source.zip");
+
+    /* A changed byte inside the archive, and an archive that is gone. */
+    packed_write_archive(&fx, PACKED_SOURCE, NULL);
+    bundle_test_path(path, sizeof(path), fx.package, "prereqs/build-tools.zip");
+    FILE *archive = nk_fopen_utf8(path, "r+b");
+    assert(archive != NULL && fseek(archive, 30L + (long)strlen("prereqs/python/empty.txt") + 30L +
+                                    (long)strlen("prereqs/python/python.exe") + 2L, SEEK_SET) == 0);
+    assert(fputc('X', archive) == 'X' && fclose(archive) == 0);
+    packed_refused(&fx, "an archive is damaged: prereqs/build-tools.zip");
+    assert_packed_nothing_left(&fx);
+    assert(nk_remove_utf8(path) == 0);
+    packed_refused(&fx, "an archive could not be opened: prereqs/build-tools.zip");
+    packed_write_archive(&fx, PACKED_TOOLS, NULL);
+
+    /* The files beside the archives are checked too, wherever they come from. */
+    bundle_test_write(fx.package, "source/docs/SETUP.md", "# setup\n");
+    packed_refused(&fx, "a file is not the one the release holds: source/docs/SETUP.md");
+    bundle_test_write(fx.package, "source/docs/SETUP.md", "# Setup, longer\n");
+    packed_refused(&fx, "a file has the wrong size: source/docs/SETUP.md");
+    bundle_test_write(fx.package, "source/docs/SETUP.md", "# Setup\n");
+    bundle_test_write(fx.package, "bin/assets/music/m.ogg", "another music..");
+    packed_refused(&fx, "a file is not the one the release holds: source/assets/music/m.ogg");
+    bundle_test_write(fx.package, "bin/assets/music/m.ogg", "synthetic music");
+    assert_packed_nothing_left(&fx);
+    /* A file held twice is taken once, from the archive. */
+    packed_write_archive(&fx, PACKED_SOURCE, &twice);
+    packed_unpacks(&fx);
+    free(fx.list);
+}
+
+static void test_packed_tools_damaged_list_is_refused(void) {
+    static const char digest[] = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    static const struct { const char *name; const char *rows; } bad[] = {
+        {"no file", ""},
+        {"no line end", "%s 0 source/a"},
+        {"short digest", "%.63s 0 source/a\n"},
+        {"negative size", "%s -1 source/a\n"},
+        {"no size", "%s  source/a\n"},
+        {"size too large", "%s 99999999999999999999999 source/a\n"},
+        {"sizes add up too far", "%1$s 18446744073709551615 source/a\n%1$s 1 source/b\n"},
+        {"no path", "%s 0 \n"},
+        {"text after the size", "%s 0x source/a\n"},
+        {"parent folder", "%s 0 source/../bin/a\n"},
+        {"empty folder name", "%s 0 source//a\n"},
+        {"absolute", "%s 0 /source/a\n"},
+        {"backslash", "%s 0 source\x5c" "a\n"},
+        {"drive", "%s 0 source/c:a\n"},
+        {"another folder", "%s 0 bin/a\n"},
+        {"twice", "%1$s 0 source/a\n%1$s 0 source/a\n"},
+        {"not sorted", "%1$s 0 source/b\n%1$s 0 source/a\n"},
+    };
+    PackedFixture fx;
+    char text[1024];
+    char root[NK_MAX_PATH];
+    char identity[4][65];
+    printf("[PACKAGE_BUILDER_TEST] packed tools: a damaged list\n");
+    packed_create(&fx, "packed-list", "one", NULL);
+    size_t head = (size_t)(strchr(fx.list, '\n') + 1 - fx.list);
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        memcpy(text, fx.list, head);
+        const char *from = bad[i].rows;
+        size_t at = head;
+        /* "%s" and "%1$s" are the digest; "%.63s" is one digit short. */
+        while (*from) {
+            if (*from == '%') {
+                bool cut = strncmp(from, "%.63s", 5) == 0;
+                at += (size_t)snprintf(text + at, sizeof(text) - at, "%.*s", cut ? 63 : 64, digest);
+                from = strchr(from, 's') + 1;
+            } else {
+                text[at++] = *from++;
+            }
+        }
+        text[at] = '\0';
+        packed_write_list(&fx, text);
+        printf("[PACKAGE_BUILDER_UNPACK] list=%s\n", bad[i].name);
+        fflush(stdout);
+        assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_INVALID);
+        assert(!package_builder_packed_build_identity(fx.install_root, identity));
+        packed_refused(&fx, "the unpack list");
+    }
+    /* Another head line: a later form of the list, or none. */
+    static const char *const heads[] = {"", "\n", "nakagawa-unpack-list 1 short\n"};
+    for (size_t i = 0; i < sizeof(heads) / sizeof(heads[0]); i++) {
+        packed_write_list(&fx, heads[i]);
+        assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_INVALID);
+    }
+    char *version = fx.list + strlen("nakagawa-unpack-list ");
+    assert(*version == '1');
+    *version = '2';
+    packed_write_list(&fx, fx.list);
+    assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_INVALID);
+    *version = '1';
+    packed_write_list(&fx, fx.list);
+    assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_NEEDED);
+    char *upper = strstr(fx.list, " prereqs/installed.json\n") - 3;
+    while (*upper < 'a' || *upper > 'f') upper--;
+    *upper = (char)(*upper - 'a' + 'A');
+    packed_write_list(&fx, fx.list);
+    assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_INVALID);
+    char tools[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(tools, sizeof(tools), fx.data, "tools");
+    assert(nk_platform_path_missing(tools));
+    free(fx.list);
+}
+
+static void packed_lock_path(const PackedFixture *fx, const char *name, char *out, size_t size) {
+    char locks[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(locks, sizeof(locks), fx->data, "locks");
+    assert(nk_platform_mkdir_p(locks));
+    bundle_test_path(out, size, locks, name);
+}
+
+static void test_packed_tools_two_windows_at_once(void) {
+    PackedFixture fx;
+    NkFileLock lock;
+    char path[NATIVE_TEST_PATH_MAX];
+    char aside[NATIVE_TEST_PATH_MAX];
+    char code[48];
+    char message[512];
+    printf("[PACKAGE_BUILDER_TEST] packed tools: two windows at once\n");
+    packed_create(&fx, "packed-two", "one", NULL);
+    packed_lock_path(&fx, "unpack-tools.lock", path, sizeof(path));
+    /* The other window is stopped: this one waits for it, then does the work. */
+    memset(&lock, 0, sizeof(lock));
+    assert(nk_platform_file_lock_acquire(&lock, path, 0u));
+    PackedWatch waits = {0};
+    waits.held = &lock;
+    assert(packed_unpack(&fx, &waits, code, message) == PACKAGE_UNPACK_DONE);
+    assert_packed_whole(&fx);
+    /* The other window finishes: its folder is used as it is. */
+    packed_folder(&fx, ".aside", aside, sizeof(aside));
+    bundle_test_write(fx.folder, "source/mark", "the other window's");
+    assert(nk_rename_utf8(fx.folder, aside) == 0);
+    assert(nk_platform_file_lock_acquire(&lock, path, 0u));
+    PackedWatch late = {0};
+    late.held = &lock;
+    late.finished = aside;
+    assert(packed_unpack(&fx, &late, code, message) == PACKAGE_UNPACK_DONE && late.last_done == 0u);
+    bundle_test_path(aside, sizeof(aside), fx.folder, "source/mark");
+    assert(nk_platform_file_exists(aside));
+    /* Cancel works while it waits. */
+    assert(native_test_remove_tree(fx.folder));
+    assert(nk_platform_file_lock_acquire(&lock, path, 0u));
+    PackedWatch stopped = {0};
+    stopped.stop_at = 2;
+    assert(packed_unpack(&fx, &stopped, code, message) == PACKAGE_UNPACK_STOPPED);
+    nk_platform_file_lock_release(&lock);
+    assert_packed_nothing_left(&fx);
+#if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
+    pid_t children[4];
+    fflush(stdout);
+    for (size_t i = 0; i < 4u; i++) {
+        children[i] = fork();
+        assert(children[i] >= 0);
+        if (children[i] == 0) {
+            _exit(package_builder_unpack_tools(fx.install_root, fx.data, NULL, NULL, code, sizeof(code),
+                                               message, sizeof(message)) == PACKAGE_UNPACK_DONE ? 0 : 1);
+        }
+    }
+    for (size_t i = 0; i < 4u; i++) {
+        int status = -1;
+        assert(waitpid(children[i], &status, 0) == children[i] && status == 0);
+    }
+    assert_packed_whole(&fx);
+#else
+    puts("[PACKAGE_BUILDER_TEST] SKIP four processes at once: needs fork");
+#endif
+    free(fx.list);
+}
+
+/* A drive with room for one release's tools only: there is none while the other's folder is there. */
+static bool packed_room_for_one(const char *path, uint64_t *available) {
+    char other[NATIVE_TEST_PATH_MAX];
+    (void)path;
+    bundle_test_path(other, sizeof(other), s_packed_measured->data, "tools/0123456789ab");
+    *available = nk_platform_path_missing(other) ? (uint64_t)1 << 40 : 0u;
+    return true;
+}
+
+/* After an update on a full drive, what the older release unpacked goes first, as it goes anyway once the
+   new folder is whole. It stays while a build may use it, and then the card says that the disk is full. */
+static void test_packed_tools_of_another_release_make_room(void) {
+    static const char others[] = "tools/0123456789ab/a.txt";
+    PackedFixture fx;
+    PackedWatch watch = {0};
+    NkFileLock build;
+    char path[NATIVE_TEST_PATH_MAX];
+    char code[48];
+    char message[512];
+    printf("[PACKAGE_BUILDER_TEST] packed tools: another release's folder makes room\n");
+    packed_create(&fx, "packed-room", "one", NULL);
+    bundle_test_write(fx.data, others, "the tools of an older release");
+    s_packed_measured = &fx;
+    package_builder_unpack_free_space = packed_room_for_one;
+    packed_lock_path(&fx, "build-package-UCUS00001.lock", path, sizeof(path));
+    memset(&build, 0, sizeof(build));
+    assert(nk_platform_file_lock_acquire(&build, path, 0u));
+    assert(packed_unpack(&fx, &watch, code, message) == PACKAGE_UNPACK_FAILED);
+    assert(strcmp(code, "DISK_FULL") == 0);
+    assert_packed_nothing_left(&fx);
+    nk_platform_file_lock_release(&build);
+    bundle_test_path(path, sizeof(path), fx.data, others);
+    assert(nk_platform_file_exists(path));
+    packed_unpacks(&fx);
+    assert(nk_platform_path_missing(path));
+    package_builder_unpack_free_space = nk_platform_available_disk_bytes;
+    free(fx.list);
+}
+
+static void test_packed_tools_update_and_older_data_folder(void) {
+    PackedFixture old;
+    PackedFixture next;
+    PackedFixture last;
+    NkFileLock build;
+    char data[NATIVE_TEST_PATH_MAX];
+    char path[NATIVE_TEST_PATH_MAX];
+    char code[48];
+    char message[512];
+    printf("[PACKAGE_BUILDER_TEST] packed tools: an update over an older data folder\n");
+    bundle_test_path(data, sizeof(data), native_test_get_root(), "packed-older-data");
+    if (nk_platform_dir_exists(data)) assert(native_test_remove_tree(data));
+    /* An older Nakagawa's download, and folders of the person's own. */
+    bundle_test_write(data, "prerequisites/installed.json", "{}");
+    bundle_test_write(data, "tools/my tools/a.txt", "mine");
+    bundle_test_write(data, "tools/0123456789ab-mine/a.txt", "mine");
+    bundle_test_write(data, "tools/0123456789ab.part/a.txt", "an unpack that crashed");
+    packed_create(&old, "packed-old", "old", data);
+    packed_unpacks(&old);
+    packed_create(&next, "packed-next", "next", data);
+    assert(strcmp(old.folder, next.folder) != 0);
+
+    /* With room for both, the old folder stays until the new one is checked: a failed or stopped
+       update costs nothing. */
+    PackedWatch stopped = {0};
+    stopped.must_exist = old.folder;
+    stopped.stop_at = PACKED_GENERATED;
+    assert(packed_unpack(&next, &stopped, code, message) == PACKAGE_UNPACK_STOPPED);
+    assert_packed_nothing_left(&next);
+    assert_packed_whole(&old);
+    PackedWatch update = {0};
+    update.must_exist = old.folder;
+    assert(packed_unpack(&next, &update, code, message) == PACKAGE_UNPACK_DONE);
+    assert_packed_whole(&next);
+    assert(nk_platform_path_missing(old.folder));
+
+    /* A build of another window may run from the folder in use: it stays. */
+    packed_lock_path(&next, "build-package-UCUS00001.lock", path, sizeof(path));
+    memset(&build, 0, sizeof(build));
+    assert(nk_platform_file_lock_acquire(&build, path, 0u));
+    packed_create(&last, "packed-last", "last", data);
+    packed_unpacks(&last);
+    assert_packed_whole(&next);
+    nk_platform_file_lock_release(&build);
+    packed_unpacks(&old);
+    assert(nk_platform_path_missing(next.folder) && nk_platform_path_missing(last.folder));
+
+    bundle_test_path(path, sizeof(path), data, "prerequisites/installed.json");
+    assert(nk_platform_file_exists(path));
+    bundle_test_path(path, sizeof(path), data, "tools/my tools/a.txt");
+    assert(nk_platform_file_exists(path));
+    bundle_test_path(path, sizeof(path), data, "tools/0123456789ab-mine/a.txt");
+    assert(nk_platform_file_exists(path));
+    bundle_test_path(path, sizeof(path), data, "tools/0123456789ab.part");
+    assert(nk_platform_path_missing(path));
+
+    /* Remove build tools: the download and the unpacked folders, and nothing of the person's.
+       Not while a build or another window's unpack runs. */
+    packed_lock_path(&old, "unpack-tools.lock", path, sizeof(path));
+    assert(nk_platform_file_lock_acquire(&build, path, 0u));
+    assert(!package_builder_remove_downloaded_tools(data, code, sizeof(code), message, sizeof(message),
+                                                    NULL, 0u));
+    assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
+    nk_platform_file_lock_release(&build);
+    assert_packed_whole(&old);
+    assert(package_builder_remove_downloaded_tools(data, code, sizeof(code), message, sizeof(message),
+                                                   NULL, 0u));
+    assert(code[0] == '\0' && nk_platform_path_missing(old.folder));
+    bundle_test_path(path, sizeof(path), data, "tools/my tools/a.txt");
+    assert(nk_platform_file_exists(path));
+    assert(package_builder_remove_downloaded_tools(data, code, sizeof(code), message, sizeof(message),
+                                                   NULL, 0u));
+    assert(strcmp(code, "TOOLS_NOT_DOWNLOADED") == 0);
+    /* Only unpacked tools, no download: they go, and so does the empty folder. */
+    assert(native_test_remove_tree(data));
+    packed_create(&next, "packed-next", "next", data);
+    packed_unpacks(&next);
+    assert(package_builder_remove_downloaded_tools(data, code, sizeof(code), message, sizeof(message),
+                                                   NULL, 0u));
+    assert(code[0] == '\0');
+    bundle_test_path(path, sizeof(path), data, "tools");
+    assert(nk_platform_path_missing(path));
+    free(old.list);
+    free(next.list);
+    free(last.list);
+}
+
+/* The ZIP extracted over an older release's folder: that one's loose source, its tools and its second
+   copies of the assets are still there, and none of them is used. */
+static void test_packed_tools_over_an_older_release(void) {
+    PackedFixture fx;
+    char root[NK_MAX_PATH];
+    char path[NK_MAX_PATH];
+    char want[NATIVE_TEST_PATH_MAX];
+    printf("[PACKAGE_BUILDER_TEST] packed tools: extracted over an older release\n");
+    packed_create(&fx, "packed-over", "one", NULL);
+    bundle_test_write(fx.package, "source/tools/nk_cli.py", "# older CLI\n");
+    bundle_test_write(fx.package, "source/src/rt/a.c", "int older;\n");
+    bundle_test_write(fx.package, "source/assets/music/m.ogg", "the older music"); /* the same size */
+    bundle_test_write(fx.package, "prereqs/bundle-inventory.txt", "older\n");
+    bundle_test_write(fx.package, "prereqs/python/python.exe", "older python");
+    assert(package_builder_tools_packed(fx.install_root));
+    assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_NEEDED);
+    packed_unpacks(&fx);
+    assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_READY);
+    bundle_test_path(want, sizeof(want), fx.folder, "source/tools/nk_cli.py");
+    assert(package_builder_find_cli(root, path, sizeof(path)) && strcmp(path, want) == 0);
+    /* The older copy is not a way around a damaged one. */
+    assert(native_test_remove_tree(fx.folder));
+    bundle_test_write(fx.package, "bin/assets/music/m.ogg", "another music..");
+    packed_refused(&fx, "a file is not the one the release holds: source/assets/music/m.ogg");
+    /* Two equal copies: either one will do. */
+    bundle_test_write(fx.package, "source/assets/music/m.ogg", "synthetic music");
+    packed_unpacks(&fx);
+    free(fx.list);
+}
+
+static void test_packed_tools(void) {
+    test_packed_tools_unpack_once_and_the_finders_use_them();
+    test_packed_tools_stopped_anywhere_leave_nothing();
+    test_packed_tools_written_files_are_not_opened_again();
+    test_packed_tools_a_failed_flush_leaves_nothing();
+    test_packed_tools_leftovers_go_before_the_space_is_measured();
+    test_packed_tools_changed_files_are_refused();
+    test_packed_tools_damaged_list_is_refused();
+    test_packed_tools_two_windows_at_once();
+    test_packed_tools_of_another_release_make_room();
+    test_packed_tools_update_and_older_data_folder();
+    test_packed_tools_over_an_older_release();
+    puts("[PACKAGE_BUILDER_TEST] packed tools PASS");
+}
+
 #if !defined(__ANDROID__)
 #if defined(_WIN32) || defined(_WIN64)
 #define OWN_PYTHON_PLANTED_NAME "python.exe"
@@ -2792,6 +3836,105 @@ static void own_python_case(const char *case_name, const char *install_root,
         assert(!ok);
         assert(found[0] == '\0');
     }
+}
+
+static void replace_tree_write(const char *dir, const char *text) {
+    char path[NATIVE_TEST_PATH_MAX];
+    assert(nk_platform_mkdir_p(dir));
+    bundle_test_path(path, sizeof(path), dir, "python.exe");
+    FILE *file = nk_fopen_utf8(path, "wb");
+    assert(file && fputs(text, file) >= 0 && fclose(file) == 0);
+}
+
+static void replace_tree_expect(const char *dir, const char *text) {
+    char path[NATIVE_TEST_PATH_MAX], found[32] = "";
+    bundle_test_path(path, sizeof(path), dir, "python.exe");
+    FILE *file = nk_fopen_utf8(path, "rb");
+    assert(file && fgets(found, sizeof(found), file) && fclose(file) == 0);
+    assert(strcmp(found, text) == 0);
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+static DWORD WINAPI replace_tree_let_go(void *handle) {
+    Sleep(400);
+    return CloseHandle((HANDLE)handle) ? 0u : 1u;
+}
+
+static HANDLE replace_tree_hold(const char *dir) {
+    char path[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(path, sizeof(path), dir, "python.exe");
+    HANDLE held = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(held != INVALID_HANDLE_VALUE);
+    return held;
+}
+#endif
+
+/* #5571: the installed Python was deleted before the new one was moved in, and one failed move
+   left none. Now the old one stays until the new one is in place, and a file that a scanner
+   holds for a moment does not stop the move. */
+static void test_replacing_a_tree_never_leaves_none(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a new Python takes the old one's place, or the old one stays\n");
+    char root[NATIVE_TEST_PATH_MAX], staged[NATIVE_TEST_PATH_MAX], final[NATIVE_TEST_PATH_MAX];
+    char old[NATIVE_TEST_PATH_MAX];
+    snprintf(root, sizeof(root), "%.200s/replace-tree", native_test_get_root());
+    bundle_test_path(staged, sizeof(staged), root, "python.pending");
+    bundle_test_path(final, sizeof(final), root, "python");
+    bundle_test_path(old, sizeof(old), root, "python.old");
+
+    replace_tree_write(staged, "first");
+    assert(package_builder_replace_tree(staged, final));
+    replace_tree_expect(final, "first");
+    replace_tree_write(staged, "second");
+    assert(package_builder_replace_tree(staged, final));
+    replace_tree_expect(final, "second");
+    assert(nk_platform_path_missing(staged) && nk_platform_path_missing(old));
+
+    /* Nothing to move in: the old one is back. */
+    assert(!package_builder_replace_tree(staged, final));
+    replace_tree_expect(final, "second");
+    assert(nk_platform_path_missing(old));
+    /* A stop between the two moves left it aside: it is put back first. */
+    assert(nk_rename_noreplace_utf8(final, old) == 0);
+    assert(!package_builder_replace_tree(staged, final));
+    replace_tree_expect(final, "second");
+
+#if defined(_WIN32) || defined(_WIN64)
+    /* Held for a moment, the new one or the old one: the move waits. */
+    for (int which = 0; which < 2; which++) {
+        replace_tree_write(staged, which ? "fourth" : "third");
+        HANDLE thread = CreateThread(NULL, 0, replace_tree_let_go,
+                                     replace_tree_hold(which ? final : staged), 0, NULL);
+        assert(thread != NULL);
+        assert(package_builder_replace_tree(staged, final));
+        assert(WaitForSingleObject(thread, INFINITE) == WAIT_OBJECT_0 && CloseHandle(thread));
+        replace_tree_expect(final, which ? "fourth" : "third");
+    }
+    /* Held for good: it fails, and the old one is still there. */
+    replace_tree_write(staged, "fifth");
+    HANDLE held = replace_tree_hold(staged);
+    assert(!package_builder_replace_tree(staged, final));
+    replace_tree_expect(final, "fourth");
+    assert(CloseHandle(held));
+    /* The only whole tree is the one a stop left aside, and it is held for good: it stays whole
+       there, and the new one stays too. Let go, the next call puts it back and goes on. */
+    char extra[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(extra, sizeof(extra), final, "a.dll");
+    FILE *file = nk_fopen_utf8(extra, "wb");
+    assert(file && fclose(file) == 0);
+    assert(nk_rename_noreplace_utf8(final, old) == 0);
+    held = replace_tree_hold(old);
+    assert(!package_builder_replace_tree(staged, final));
+    assert(nk_platform_path_missing(final));
+    replace_tree_expect(old, "fourth");
+    bundle_test_path(extra, sizeof(extra), old, "a.dll");
+    assert(nk_platform_file_exists(extra));
+    replace_tree_expect(staged, "fifth");
+    assert(CloseHandle(held));
+    assert(package_builder_replace_tree(staged, final));
+    replace_tree_expect(final, "fifth");
+#endif
+    assert(native_test_remove_tree(root));
 }
 
 /* #3749: a Windows release install starts only the Python it came with (prereqs/) or the
@@ -2854,6 +3997,13 @@ static void test_release_install_runs_only_its_own_python(void) {
     /* 3. Neither: no Python, and nothing outside was started. */
     assert(nk_remove_utf8(own) == 0);
     own_python_case("release-no-own-python", fx.install_root, data_root, record, NULL);
+    assert(own_python_starts(record, NULL) == 0);
+    /* 4. A ZIP that still holds its source and tools packed (#4266) is a release all the same. */
+    bundle_test_path(own, sizeof(own), fx.root, "source/tools/nk_cli.py");
+    assert(nk_remove_utf8(own) == 0 && !package_builder_release_install(fx.install_root));
+    fclose(bundle_test_open(fx.root, "source.zip", "wb")); /* also with its list of files gone */
+    assert(package_builder_release_install(fx.install_root));
+    own_python_case("packed-no-own-python", fx.install_root, data_root, record, NULL);
     assert(own_python_starts(record, NULL) == 0);
 #else
     /* No build-tools download exists off Windows: the build uses the system's Python by
@@ -3397,7 +4547,7 @@ static void run_failed_child(PackageBuildSession *session, const char *const *ch
     bool spawned = nk_platform_spawn_tool(s_self_executable, child_argv, NULL, NULL, NULL,
                                           &session->process);
     assert(spawned);
-    uint64_t deadline = route_now_ms() + 30000u;
+    uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
     while (session->is_building && route_now_ms() < deadline) {
         package_builder_poll(session, route_now_ms());
         if (session->is_building) route_pause_ms(10);
@@ -3520,7 +4670,7 @@ static void run_failed_build_fixture(PackageBuildSession *session, const char *m
     session->disk_full_limit_bytes = disk_full_limit_bytes;
     assert(package_builder_start(session, s_self_executable, mode, native_test_get_root(),
                                  native_test_get_root()) == NK_OK);
-    uint64_t deadline = route_now_ms() + 30000u;
+    uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
     while (session->is_building && route_now_ms() < deadline) {
         package_builder_poll(session, route_now_ms());
         if (session->is_building) route_pause_ms(10);
@@ -3673,7 +4823,7 @@ static int run_one_event_build(int argc, char *argv[]) {
 static void run_session_to_end(PackageBuildSession *session, const char *mode) {
     assert(package_builder_start(session, s_self_executable, mode, native_test_get_root(),
                                  native_test_get_root()) == NK_OK);
-    uint64_t deadline = route_now_ms() + 30000u;
+    uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
     while (session->is_building && route_now_ms() < deadline) {
         package_builder_poll(session, route_now_ms());
         if (session->is_building) route_pause_ms(10);
@@ -3863,7 +5013,7 @@ static void test_pass_then_failed_exit_is_not_complete(void) {
                                           NULL, &session.process);
     assert(spawned);
 
-    uint64_t deadline = route_now_ms() + 30000u;
+    uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
     while (session.is_building && route_now_ms() < deadline) {
         package_builder_poll(&session, route_now_ms());
         if (session.is_building) route_pause_ms(10);
@@ -3905,7 +5055,7 @@ static void test_install_complete_is_not_a_package_build(void) {
                                           NULL, &session.process);
     assert(spawned);
 
-    uint64_t deadline = route_now_ms() + 30000u;
+    uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
     while (session.is_building && route_now_ms() < deadline) {
         package_builder_poll(&session, route_now_ms());
         if (session.is_building) route_pause_ms(10);
@@ -3983,7 +5133,7 @@ static void test_bootstrap_start_refuses_a_running_worker(void) {
     bool succeeded = true;
     char code[48] = "";
     char message[512] = "";
-    uint64_t deadline = route_now_ms() + 30000u;
+    uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
     while (!finished && route_now_ms() < deadline) {
         assert(package_builder_bootstrap_python_poll(&session, NULL, &finished, &succeeded,
                                                      code, sizeof(code),
@@ -4073,11 +5223,10 @@ static int run_child_hold_build_lock(const char *lock_path, const char *ready,
 }
 
 #if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
-/* Child of test_cancel_keeps_a_build_that_has_not_ended: leaves the process group the spawn
- * gave it for the parent's, so the terminate's group signals find nobody and it outlives
- * the terminate wait, as a build stuck in the kernel or out of its group does. */
-static int run_child_leave_group(const char *ready, const char *release) {
-    if (setpgid(0, getpgid(getppid())) != 0) return 4;
+/* Child of test_cancel_keeps_a_build_that_has_not_ended: waits for its release. The test names
+ * it to the platform's seam (nk_platform_test_set_unstoppable), so no stop reaches it and it
+ * outlives the terminate wait, as a build stuck in the kernel does. */
+static int run_child_outlive_stop(const char *ready, const char *release) {
     return child_wait_for_release(ready, release);
 }
 
@@ -4100,7 +5249,7 @@ static void test_cancel_keeps_a_build_that_has_not_ended(void) {
     assert(n > 0 && (size_t)n < sizeof(release));
     (void)remove(ready);
     (void)remove(release);
-    const char *child_argv[] = { s_self_executable, "--child-leave-group", ready, release, NULL };
+    const char *child_argv[] = { s_self_executable, "--child-outlive-stop", ready, release, NULL };
 
     PackageBuildSession session;
     package_builder_init_session(&session, "TEST80012", "Unending Cancel Fixture");
@@ -4111,6 +5260,7 @@ static void test_cancel_keeps_a_build_that_has_not_ended(void) {
     assert(pid > 0);
     assert(wait_for_path(ready, 10000));
 
+    nk_platform_test_set_unstoppable(pid);
     package_builder_cancel(&session);
     assert(session.is_cancelled);
     assert(!session.is_building);
@@ -4129,14 +5279,22 @@ static void test_cancel_keeps_a_build_that_has_not_ended(void) {
     package_builder_poll(&session, before);
     assert(route_now_ms() - before < 1000u);
     assert(session.stop_pending && session.process.is_active);
+    /* #5921: it is alive for whoever asks, and a wait that lasts is told apart. */
+    assert(package_builder_is_alive(&session) && !session.stop_overdue);
+    package_builder_poll(&session, before + PACKAGE_BUILD_STOP_OVERDUE_MS - 1u);
+    assert(!session.stop_overdue);
+    package_builder_poll(&session, before + PACKAGE_BUILD_STOP_OVERDUE_MS);
+    assert(session.stop_overdue && session.stop_pending);
 
     assert(touch_path(release));
-    uint64_t deadline = route_now_ms() + 30000u;
+    uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
     while (session.stop_pending && route_now_ms() < deadline) {
         route_pause_ms(20);
         package_builder_poll(&session, route_now_ms());
     }
-    assert(!session.stop_pending);
+    nk_platform_test_set_unstoppable(0);
+    assert(!session.stop_pending && !session.stop_overdue);
+    assert(!package_builder_is_alive(&session));
     assert(session.process.native_handle == NULL && !session.process.is_active);
     assert(session.is_cancelled && !session.is_failed && !session.is_building);
     assert(session.current_stage == PACKAGE_BUILD_STAGE_CANCELLED);
@@ -4149,12 +5307,6 @@ static void test_cancel_keeps_a_build_that_has_not_ended(void) {
 #endif
 
 #if defined(NK_TB_HAS_KILL_WRAP)
-/* Child of test_cancel_keeps_a_build_whose_stop_was_refused: stays in the process group the
- * spawn gave it and waits for the release. */
-static int run_child_wait_for_release(const char *ready, const char *release) {
-    return child_wait_for_release(ready, release);
-}
-
 /* #4613: when the host refused the terminate's SIGTERM with any error but ESRCH, the POSIX
  * terminate cleared is_active without seeing the build end, so the cancel closed the handle
  * and stop_pending stayed false: a new start (and Remove build tools, which reads the same
@@ -4228,7 +5380,7 @@ static void test_cancel_keeps_a_build_whose_stop_was_refused(void) {
     assert(session.stop_pending && session.process.process_id == pid);
 
     assert(touch_path(release));
-    uint64_t deadline = route_now_ms() + 30000u;
+    uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
     while (session.stop_pending && route_now_ms() < deadline) {
         route_pause_ms(20);
         package_builder_poll(&session, route_now_ms());
@@ -4241,6 +5393,57 @@ static void test_cancel_keeps_a_build_whose_stop_was_refused(void) {
     (void)remove(ready);
     (void)remove(release);
     (void)remove(log_path);
+}
+
+/* A host that refuses the request to end and not the forced close: the stop went no further
+ * than the refused SIGTERM, so the build ran on though SIGKILL would have ended it. Failing
+ * before: stop_pending is true after the cancel and the child lives. The forced close comes no
+ * earlier for it than for any other build: after the two seconds the request has. */
+static void test_cancel_ends_a_build_whose_request_was_refused(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a cancelled build whose request to end was refused "
+           "is ended by the forced close\n");
+    char ready[NK_MAX_PATH];
+    char release[NK_MAX_PATH];
+    const char *root = native_test_get_root();
+    char sep = nk_platform_path_separator();
+    int n;
+    assert(s_self_executable && s_self_executable[0] && root && root[0]);
+    n = snprintf(ready, sizeof(ready), "%s%crefused-request.ready", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(ready));
+    n = snprintf(release, sizeof(release), "%s%crefused-request.release", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(release));
+    (void)remove(ready);
+    (void)remove(release);
+    const char *child_argv[] = { s_self_executable, "--child-wait-for-release", ready, release,
+                                 NULL };
+
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80014", "Refused Request Fixture");
+    assert(nk_platform_spawn_tool(s_self_executable, child_argv, NULL, NULL, NULL,
+                                  &session.process));
+    session.is_building = true;
+    const int pid = session.process.process_id;
+    assert(pid > 0);
+    assert(wait_for_path(ready, 10000));
+
+    s_kill_refuse_term_group = (pid_t)pid;
+    s_kill_let_sigkill_through = true;
+    s_kill_refused = 0;
+    const uint64_t before = route_now_ms();
+    package_builder_cancel(&session);
+    const uint64_t took = route_now_ms() - before;
+    s_kill_refuse_term_group = 0;
+    s_kill_let_sigkill_through = false;
+
+    assert(s_kill_refused == 1);
+    assert(session.is_cancelled && !session.is_building);
+    assert(!session.stop_pending);
+    assert(session.process.native_handle == NULL && !session.process.is_active);
+    assert(took >= 1900u);
+    errno = 0;
+    assert(kill((pid_t)pid, 0) != 0 && errno == ESRCH);
+    (void)remove(ready);
+    (void)remove(release);
 }
 #endif
 
@@ -4347,7 +5550,7 @@ static void test_remove_tools_refuses_a_build_lock_held_elsewhere(void) {
     assert(wait_for_path(ready, 10000));
 
     assert(!package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                    message, sizeof(message)));
+                                                    message, sizeof(message), NULL, 0));
     assert(strcmp(code, "TOOLS_IN_USE") == 0);
     /* The holder here is not a build, and the card does not say it is one: the probe saw
        only that the lock is held (#4456 review). Failing before: it said a build for the
@@ -4366,7 +5569,7 @@ static void test_remove_tools_refuses_a_build_lock_held_elsewhere(void) {
     nk_platform_close_process(&holder);
     assert(nk_platform_file_exists(lock_path));
     assert(package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                   message, sizeof(message)));
+                                                   message, sizeof(message), NULL, 0));
     assert(nk_platform_path_missing(prerequisites_root));
     assert(nk_platform_file_exists(lock_path));
 
@@ -4382,54 +5585,45 @@ static void test_remove_tools_refuses_a_build_lock_held_elsewhere(void) {
     /* Permission bits do not stop root. */
     probe_blocked = probe_blocked && geteuid() != 0;
 #endif
-    /* The card puts the instruction first and the path last. At the size where the whole
-       lock path fits, it names the file; one byte less, it names the locks folder and speaks
-       of the lock files in it (never "this lock file" beside a folder), and only the path
-       is shortened. Failing before: the path came mid-sentence, so a long one cut off the
-       instruction, and a folder could be shown as "that file". */
+    /* A path one byte too long for Details names its folder instead. */
     static const char file_text[] =
         "Nakagawa couldn't check a build lock, so no files were removed. If no build is "
-        "running, delete this lock file, then try again: ";
+        "running, delete this lock file, then try again.";
     static const char folder_text[] =
         "Nakagawa couldn't check a build lock in this folder, so no files were removed. If no "
-        "build is running, delete the build-package lock files in it, then try again: ";
-    char expected[sizeof(message)];
+        "build is running, delete the build-package lock files in it, then try again.";
+    char details[NK_MAX_PATH];
     char fitting[sizeof(message)];
     char short_by_one[sizeof(message)];
-    n = snprintf(expected, sizeof(expected), "%s%s", file_text, lock_path);
-    assert(n > 0 && (size_t)n < sizeof(expected));
-    const size_t exact = (size_t)n + 1u;
+    char exact_path[NK_MAX_PATH], short_path[NK_MAX_PATH];
+    const size_t exact = strlen(lock_path) + 1u;
     bool refused = false;
     bool refused_fitting = false;
     bool refused_short = false;
     bool marker_kept = false;
     if (probe_blocked) {
         refused = !package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                           message, sizeof(message));
+                                                           message, sizeof(message), details, sizeof(details));
         refused_fitting = !package_builder_remove_downloaded_tools(
-            data_root, code, sizeof(code), fitting, exact);
+            data_root, code, sizeof(code), fitting, sizeof(fitting), exact_path, exact);
         refused_short = !package_builder_remove_downloaded_tools(
-            data_root, code, sizeof(code), short_by_one, exact - 1u);
+            data_root, code, sizeof(code), short_by_one, sizeof(short_by_one), short_path, exact - 1u);
         marker_kept = nk_platform_file_exists(marker);
     }
     assert(write_deny_end(&deny));
     if (probe_blocked) {
         assert(refused && refused_fitting && refused_short && marker_kept);
         assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
-        assert(strcmp(message, expected) == 0);
-        assert(strcmp(fitting, expected) == 0);
-        const size_t lead = sizeof(folder_text) - 1u;
-        assert(strncmp(short_by_one, folder_text, lead) == 0);
-        assert(strstr(short_by_one, "delete this lock file") == NULL);
-        assert(strlen(short_by_one) > lead &&
-               strncmp(short_by_one + lead, locks_dir, strlen(short_by_one) - lead) == 0);
+        assert(!strcmp(message, file_text) && !strcmp(details, lock_path));
+        assert(!strcmp(fitting, file_text) && !strcmp(exact_path, lock_path));
+        assert(!strcmp(short_by_one, folder_text) && !strcmp(short_path, locks_dir));
     } else {
         printf("[PACKAGE_BUILDER_TEST] an unreadable build lock refuses the removal SKIP "
                "(permission bits do not stop this user)\n");
         s_not_run_checks++;
     }
     assert(package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                   message, sizeof(message)));
+                                                   message, sizeof(message), details, sizeof(details)));
     assert(nk_platform_path_missing(prerequisites_root));
     assert(native_test_remove_tree(data_root));
     (void)remove(ready);
@@ -4481,6 +5675,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     char prerequisites_root[NK_MAX_PATH];
     char marker[NK_MAX_PATH];
     char locks_dir[NK_MAX_PATH];
+    char details[NK_MAX_PATH];
     char entry[NK_MAX_PATH];
     char outside[NK_MAX_PATH];
     char ready[NK_MAX_PATH];
@@ -4523,7 +5718,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     assert(nk_platform_spawn_tool(s_self_executable, child_argv, NULL, NULL, NULL, &holder));
     assert(wait_for_path(ready, 10000));
     removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                      message, sizeof(message));
+                                                      message, sizeof(message), details, sizeof(details));
     marker_kept = nk_platform_file_exists(marker);
     assert(touch_path(release));
     assert(nk_platform_wait_process(&holder, 30000) == 0);
@@ -4554,7 +5749,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
 #endif
     if (linked) {
         removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                          message, sizeof(message));
+                                                          message, sizeof(message), details, sizeof(details));
         marker_kept = nk_platform_file_exists(marker);
 #if defined(_WIN32) || defined(_WIN64)
         bool unlinked = RemoveDirectoryA(entry) != 0;
@@ -4563,7 +5758,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
 #endif
         assert(unlinked && !removed && marker_kept);
         assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
-        assert(strstr(message, entry) != NULL);
+        assert(!strstr(message, entry) && !strcmp(details, entry));
         assert(strstr(message, "no files were removed") != NULL);
         /* One step (#5056) that works for a link and for a folder that can't be searched
            alike, since the scan can't tell them apart: check the folder, then delete the
@@ -4591,13 +5786,13 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
                               FILE_ATTRIBUTE_NORMAL, NULL);
     assert(made != INVALID_HANDLE_VALUE && CloseHandle(made));
     removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                      message, sizeof(message));
+                                                      message, sizeof(message), details, sizeof(details));
     marker_kept = nk_platform_file_exists(marker);
     assert(DeleteFileW(wide_entry));
     assert(!removed && marker_kept);
     assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
     assert(strstr(message, "couldn't read the list of build locks") != NULL);
-    assert(strstr(message, locks_dir) != NULL);
+    assert(!strstr(message, locks_dir) && !strcmp(details, locks_dir));
 #else
     n = snprintf(entry, sizeof(entry), "%s%cbuild-package-TEST80016.lock", locks_dir, sep);
     assert(n > 0 && (size_t)n < sizeof(entry));
@@ -4608,7 +5803,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     bool searchable_only_by_root = geteuid() != 0 && fchmod(dir_fd, S_IRUSR) == 0;
     if (searchable_only_by_root) {
         removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                          message, sizeof(message));
+                                                          message, sizeof(message), details, sizeof(details));
         marker_kept = nk_platform_file_exists(marker);
     }
     assert(fchmod(dir_fd, S_IRWXU) == 0 && close(dir_fd) == 0);
@@ -4622,7 +5817,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
         const char *folder_step = strstr(message, "Check that you can open its folder.");
         const char *delete_step = strstr(message, "delete this lock file");
         assert(folder_step != NULL && delete_step != NULL && folder_step < delete_step);
-        assert(strstr(message, entry) != NULL);
+        assert(!strstr(message, entry) && !strcmp(details, entry));
     } else {
         printf("[PACKAGE_BUILDER_TEST] an unsearchable locks folder refuses the removal SKIP "
                "(permission bits do not stop this user)\n");
@@ -4644,7 +5839,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     vanish.target = entry;
     package_builder_test_set_lock_probe_hook(remove_lock_before_probe, &vanish);
     removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                      message, sizeof(message));
+                                                      message, sizeof(message), details, sizeof(details));
     package_builder_test_set_lock_probe_hook(NULL, NULL);
     marker_kept = nk_platform_file_exists(marker);
     bool not_made_again = nk_platform_path_missing(entry);
@@ -4656,7 +5851,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     assert(not_made_again && !probe_free && probe_failure == NK_FILE_LOCK_IO && still_missing);
     assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
     assert(strstr(message, "Nakagawa couldn't check a build lock") == message);
-    assert(strstr(message, entry) != NULL);
+    assert(!strstr(message, entry) && !strcmp(details, entry));
     /* The scan reached this lock's folder, so the step is the delete alone. */
     assert(strstr(message, "delete this lock file, then try again") != NULL);
     assert(strstr(message, "open its folder") == NULL);
@@ -4676,7 +5871,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     swap.target = elsewhere;
     package_builder_test_set_lock_probe_hook(link_lock_before_probe, &swap);
     removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                      message, sizeof(message));
+                                                      message, sizeof(message), details, sizeof(details));
     package_builder_test_set_lock_probe_hook(NULL, NULL);
     marker_kept = nk_platform_file_exists(marker);
     if (swap.swapped) {
@@ -4684,7 +5879,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
         assert(!removed && marker_kept);
         assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
         assert(strstr(message, "Nakagawa couldn't check a build lock") == message);
-        assert(strstr(message, entry) != NULL);
+        assert(!strstr(message, entry) && !strcmp(details, entry));
     } else {
         printf("[PACKAGE_BUILDER_TEST] a build lock swapped for a link refuses the removal SKIP "
                "(this host made no file link)\n");
@@ -4693,7 +5888,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
 
     /* Every leg undone: nothing holds a lock, and the tools go. */
     assert(package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                   message, sizeof(message)));
+                                                   message, sizeof(message), details, sizeof(details)));
     assert(nk_platform_path_missing(prerequisites_root));
     assert(native_test_remove_tree(data_root));
     (void)remove(ready);
@@ -4757,7 +5952,7 @@ static void test_build_speed_reaches_the_child(void) {
             assert(f != NULL);
             fclose(f);
         }
-        uint64_t deadline = route_now_ms() + 30000u;
+        uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
         while (session.is_building && route_now_ms() < deadline) {
             package_builder_poll(&session, route_now_ms());
             if (session.is_building) route_pause_ms(10);
@@ -4824,7 +6019,7 @@ static void run_probe_build(PackageBuildSession *session, const char *self,
         assert(f != NULL);
         fclose(f);
     }
-    uint64_t deadline = route_now_ms() + 30000u;
+    uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
     while (session->is_building && route_now_ms() < deadline) {
         package_builder_poll(session, route_now_ms());
         if (session->is_building) route_pause_ms(10);
@@ -5059,6 +6254,77 @@ static void test_allowed_hosts_overflow_is_named(void) {
     assert(strcmp(error, "PREREQUISITE_MANIFEST_INVALID: the allow-listed hosts are too long.") == 0);
 }
 
+/* #5540: the words a failed WinHTTP request leaves for the developer log, by its error number, so
+ * that a certificate that is not accepted reads differently from a missing network. The numbers
+ * are Microsoft's; the Windows build checks them against winhttp.h, and every host the words. */
+static void test_winhttp_failure_words(void) {
+    static const struct {
+        uint32_t error;
+        const char *words;
+    } k_cases[] = {
+        {12002u, "the request timed out"},
+        {12007u, "the host name was not found"},
+        {12029u, "the connection was refused or the host could not be reached"},
+        {12030u, "the connection was closed"},
+        {12037u, "the host's certificate was not accepted"}, /* out of date */
+        {12038u, "the host's certificate was not accepted"}, /* another host's */
+        {12045u, "the host's certificate was not accepted"}, /* an unknown issuer */
+        {12057u, "the host's certificate was not accepted"}, /* revocation not checked */
+        {12169u, "the host's certificate was not accepted"},
+        {12170u, "the host's certificate was not accepted"}, /* revoked */
+        {12175u, "the host's certificate was not accepted"},
+        {12179u, "the host's certificate was not accepted"}, /* not for a server */
+        {12152u, "WinHTTP error 12152"},
+        {12157u, "WinHTTP error 12157"},
+        {0u, "WinHTTP error 0"},
+        {UINT32_MAX, "WinHTTP error 4294967295"},
+    };
+    PackageHttpResponse response;
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a failed WinHTTP request names its reason\n");
+    for (size_t i = 0; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+        memset(&response, 0, sizeof(response));
+        const char *words = package_http_winhttp_failure(k_cases[i].error, response.failure_text,
+                                                         sizeof(response.failure_text));
+        printf("   %lu: %s\n", (unsigned long)k_cases[i].error, words);
+        assert(strcmp(words, k_cases[i].words) == 0);
+    }
+    assert(strcmp(package_http_winhttp_failure(12152u, NULL, 0u), "WinHTTP failed") == 0);
+}
+
+/* #5540: what such a request leaves in its response: a cancel, else the status of an answer that
+ * can't be used, else the error's words, and only one of the three. */
+static void test_winhttp_open_failure_says_one_reason(void) {
+    static const struct {
+        bool cancelled;
+        int http_status;
+        uint32_t error;
+        const char *refused;
+        int status;
+        const char *failure;
+    } k_cases[] = {
+        {true, 0, 12017u, NULL, 0, "the request was cancelled"},
+        {true, 302, 0u, NULL, 0, "the request was cancelled"},
+        {false, 302, 0u, NULL, 302, NULL},
+        {false, 302, 12005u, NULL, 302, NULL}, /* the address a redirect names is not usable */
+        {false, 0, 12175u, NULL, 0, "the host's certificate was not accepted"},
+        {false, 0, 12152u, NULL, 0, "WinHTTP error 12152"},
+    };
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a failed WinHTTP request says one reason\n");
+    for (size_t i = 0; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+        PackageHttpResponse response;
+        memset(&response, 0, sizeof(response));
+        package_http_winhttp_open_failure(&response, k_cases[i].cancelled, k_cases[i].http_status,
+                                          k_cases[i].error);
+        printf("   %s, status %d, %s\n", response.refused ? response.refused : "(not refused)",
+               response.http_status, response.failure ? response.failure : "(no failure)");
+        assert(!response.refused == !k_cases[i].refused);
+        assert(!response.refused || strcmp(response.refused, k_cases[i].refused) == 0);
+        assert(response.http_status == k_cases[i].status);
+        assert(!response.failure == !k_cases[i].failure);
+        assert(!response.failure || strcmp(response.failure, k_cases[i].failure) == 0);
+    }
+}
+
 #if defined(_WIN32) || defined(_WIN64)
 /* Review 2026-11-20: the WinHTTP user agent was a 64-unit buffer while nk_ach_user_agent
  * writes up to NK_ACH_USER_AGENT_MAX - 1 bytes, so a long RetroAchievements user agent failed
@@ -5111,12 +6377,27 @@ static void test_native_transport_user_agent_limit(void) {
     assert(!response.refused); /* refused for its host, which names no user agent */
 }
 
+/* #5540: the native transport names its failure. The address passes the host's check but is not
+ * UTF-8, so WinHTTP's session opens and the request ends before it connects: nothing is sent. */
+static void test_native_transport_names_its_failure(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a failed native request names its reason\n");
+    PackageHttpResponse response;
+    assert(!package_builder_native_transport_request(NULL, "https://example.invalid/\xff",
+                                                     "example.invalid", "GET", NULL, NULL, 0u,
+                                                     &response));
+    printf("   an address that can't be used: %s\n",
+           response.failure ? response.failure : "(none)");
+    assert(response.failure && strcmp(response.failure, "WinHTTP error 12005") == 0);
+    assert(!response.refused && response.http_status == 0);
+    assert(!response.context && !response.read && !response.close);
+}
+
 /* Audit F-32444050: the player's shutdown waited for a RetroAchievements request on its way,
- * up to WinHTTP's timeouts. A cancel ends the request using it (its handle is closed, which
- * ends the blocked call) and refuses every later one before anything is opened. Nothing can be
- * sent here: no request names an allowed host, so the refusal's text tells the cancel's check,
- * which comes first, from the host's. A request blocked on the network is not made: tests send
- * nothing. */
+ * up to WinHTTP's timeouts. A cancel ends the request using it (its own thread sees the cancel
+ * and closes it) and refuses every later one before anything is opened. Nothing can be sent
+ * here: no request names an allowed host, so the refusal's text tells the cancel's check, which
+ * comes first, from the host's. A request that waits for the network is canceled further down,
+ * against this test's own server. */
 static void test_native_transport_cancel(void) {
     printf("[PACKAGE_BUILDER_TEST] Subtest: a cancelled native request is refused unsent\n");
     PackageHttpCancel *cancel = package_http_cancel_create();
@@ -5141,9 +6422,10 @@ static void test_native_transport_cancel(void) {
 }
 
 /* Review of #2890: the cancel closed the request's handle and the worker went on calling WinHTTP
- * with it, a value Windows may since have given another request. The transport's protocol, with
- * a fake handle: the cancel closes only the handle of a call in progress, no call starts after a
- * cancel, and each handle is closed once, by one side. */
+ * with it, a value Windows may since have given another request. Review of the launcher bundle,
+ * finding 8: closing it during a call was no better, as the close could come before the call
+ * had taken the handle. The transport's protocol, with a fake handle: the cancel closes no
+ * handle, no call starts after a cancel, and each handle is closed once, by its request. */
 typedef struct {
     int closes;
     int calls;
@@ -5158,6 +6440,36 @@ static void fake_handle_close(void *handle) {
     strncat(log->order, "x", sizeof log->order - strlen(log->order) - 1u);
 }
 
+/* #5540: a call that failed keeps Windows' own number, and one that worked keeps none, with and
+ * without a cancel object. */
+static void test_native_transport_call_keeps_its_error(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a failed call on a request keeps its error\n");
+    for (int with_cancel = 0; with_cancel < 2; with_cancel++) {
+        PackageHttpCancel *cancel = with_cancel ? package_http_cancel_create() : NULL;
+        assert(!with_cancel || cancel != NULL);
+        memset(&s_fake_handle_log, 0, sizeof s_fake_handle_log);
+        PackageHttpCallSlot slot = {&s_fake_handle_log, fake_handle_close, false};
+        uint32_t error = 1u;
+        assert(package_http_call_begin(cancel, &slot));
+        SetLastError(12029u);
+        assert(!package_http_call_finish(cancel, &slot, false, &error));
+        assert(error == 12029u);
+        assert(package_http_call_begin(cancel, &slot)); /* the call before has ended */
+        SetLastError(12029u);
+        assert(package_http_call_finish(cancel, &slot, true, &error));
+        assert(error == 0u);
+        if (cancel) {
+            /* It worked, but a cancel came during it: no call follows. */
+            assert(package_http_call_begin(cancel, &slot));
+            package_http_cancel(cancel);
+            assert(!package_http_call_finish(cancel, &slot, true, &error));
+        }
+        package_http_call_release(cancel, &slot);
+        assert(s_fake_handle_log.closes == 1);
+        package_http_cancel_destroy(cancel);
+    }
+}
+
 /* One call on the slot, as the transport makes it: the cancel may come during it. */
 static bool fake_call(PackageHttpCancel *cancel, PackageHttpCallSlot *slot, bool cancel_during) {
     if (!package_http_call_begin(cancel, slot)) return false;
@@ -5165,12 +6477,17 @@ static bool fake_call(PackageHttpCancel *cancel, PackageHttpCallSlot *slot, bool
     assert(log->closes == 0); /* a call never starts on a closed handle */
     log->calls++;
     strncat(log->order, "c", sizeof log->order - strlen(log->order) - 1u);
-    if (cancel_during) package_http_cancel(cancel); /* the other thread, while this call blocks */
+    if (cancel_during) {
+        package_http_cancel(cancel); /* the other thread, while this call waits */
+        /* The cancel is a flag: it closed nothing under the call. */
+        assert(log->closes == 0 && !slot->closed_by_cancel);
+    }
     return package_http_call_end(cancel, slot);
 }
 
 static void test_native_transport_cancel_ordering(void) {
-    printf("[PACKAGE_BUILDER_TEST] Subtest: a cancel closes only a call in progress, once\n");
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a cancel closes no handle; its request closes it, "
+           "once\n");
     for (int when = 0; when < 4; when++) {
         /* 0: no cancel; 1: before the first call; 2: during the second; 3: after the second */
         PackageHttpCancel *cancel = package_http_cancel_create();
@@ -5202,6 +6519,491 @@ static void test_native_transport_cancel_ordering(void) {
     package_http_call_release(NULL, &own);
     assert(strcmp(s_fake_handle_log.order, "cx") == 0);
     assert(!package_http_call_begin(NULL, &own)); /* released: no handle */
+
+    /* One cancel belongs to a batch, not one request's in-progress call. */
+    PackageHttpCancel *batch = package_http_cancel_create();
+    FakeHandleLog first = {0};
+    FakeHandleLog second = {0};
+    PackageHttpCallSlot slots[] = {
+        {&first, fake_handle_close, false},
+        {&second, fake_handle_close, false},
+    };
+    assert(batch != NULL);
+    assert(package_http_call_begin(batch, &slots[0]));
+    assert(package_http_call_begin(batch, &slots[1]));
+    package_http_cancel(batch);
+    for (size_t i = 0; i < 2; i++) {
+        assert(!package_http_call_end(batch, &slots[i]));
+        package_http_call_release(batch, &slots[i]);
+        assert(!package_http_call_begin(batch, &slots[i]));
+    }
+    assert(first.closes == 1 && second.closes == 1);
+    package_http_cancel_destroy(batch);
+}
+
+/* Review of the launcher bundle, finding 8: a cancel ended a request by closing its handle from
+ * the thread that canceled, while the request's own thread was inside a synchronous WinHTTP
+ * call on it. Microsoft's page on WinHttpCloseHandle says never to do that: the close can come
+ * before the call has taken the handle, and the call then runs on a value WinHTTP may have given
+ * to another request. The requests are asynchronous now. Their own thread waits for WinHTTP in
+ * short steps, sees the cancel between them and closes the handle itself.
+ *
+ * The cases below run the real transport against a server of their own on 127.0.0.1 that stalls
+ * where each one says (package_builder_test_http_loopback sends every request there, without
+ * TLS). Nothing leaves this computer. */
+typedef enum {
+    LOOPBACK_STALL_CONNECT, /* the connection is never taken up */
+    LOOPBACK_STALL_HEADERS, /* the request is read, and no answer comes */
+    LOOPBACK_STALL_BODY,    /* the headers and the first bytes come, then nothing */
+    LOOPBACK_ANSWER,        /* the whole answer */
+    LOOPBACK_REDIRECT       /* a redirect to another address, which gives the whole answer */
+} LoopbackMode;
+
+#define LOOPBACK_BODY_SIZE 200000u
+#define LOOPBACK_FIRST_BYTES 1000u
+/* What "at once" means for a cancel: the request's thread looks every 100 ms. */
+#define LOOPBACK_PROMPT_MS 1000u
+
+typedef struct {
+    SOCKET listener;
+    unsigned short port;
+    LoopbackMode mode;
+    HANDLE thread;
+    HANDLE stalled; /* set once the server has reached the point where it sends no more */
+    HANDLE release; /* set by the test: the server ends */
+    int requests;
+    char request[2048]; /* the head of the request it read last */
+} LoopbackServer;
+
+static unsigned char loopback_byte(size_t index) {
+    return (unsigned char)(index * 31u + 7u);
+}
+
+static bool loopback_read_head(SOCKET peer, char *head, size_t size) {
+    size_t used = 0;
+    head[0] = '\0';
+    while (used + 1u < size) {
+        int got = recv(peer, head + used, (int)(size - 1u - used), 0);
+        if (got <= 0) return false;
+        used += (size_t)got;
+        head[used] = '\0';
+        const char *end = strstr(head, "\r\n\r\n");
+        if (end) {
+            /* With a body, all of it: the test compares what was sent. */
+            const char *length = strstr(head, "\r\nContent-Length: ");
+            const size_t body = length && length < end ? (size_t)atoi(length + 18) : 0u;
+            if (used >= (size_t)(end + 4 - head) + body) return true;
+        }
+    }
+    return false;
+}
+
+static void loopback_send(SOCKET peer, const char *bytes, size_t size) {
+    while (size > 0) {
+        int sent = send(peer, bytes, (int)(size > 65536u ? 65536u : size), 0);
+        if (sent <= 0) return;
+        bytes += sent;
+        size -= (size_t)sent;
+    }
+}
+
+static void loopback_send_body(SOCKET peer, size_t count) {
+    static char body[LOOPBACK_BODY_SIZE];
+    for (size_t i = 0; i < count; i++) body[i] = (char)loopback_byte(i);
+    loopback_send(peer, body, count);
+}
+
+/* Says that all was sent, waits for the other side to close, and closes. */
+static void loopback_finish(SOCKET peer) {
+    char rest[256];
+    DWORD wait_ms = 2000;
+    (void)shutdown(peer, SD_SEND);
+    (void)setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, (const char *)&wait_ms, sizeof wait_ms);
+    while (recv(peer, rest, sizeof rest, 0) > 0) {
+    }
+    closesocket(peer);
+}
+
+static DWORD WINAPI loopback_server_thread(void *context) {
+    LoopbackServer *server = (LoopbackServer *)context;
+    char head[256];
+    if (server->mode == LOOPBACK_STALL_CONNECT) {
+        /* SO_CONDITIONAL_ACCEPT: nothing answers a connection until accept is called, and it
+           never is. */
+        SetEvent(server->stalled);
+        WaitForSingleObject(server->release, INFINITE);
+        return 0;
+    }
+    for (;;) {
+        SOCKET peer = INVALID_SOCKET;
+        while (peer == INVALID_SOCKET) {
+            fd_set readable;
+            struct timeval step = {0, 50000};
+            FD_ZERO(&readable);
+            FD_SET(server->listener, &readable);
+            if (select(0, &readable, NULL, NULL, &step) > 0) {
+                peer = accept(server->listener, NULL, NULL);
+                if (peer == INVALID_SOCKET) return 1;
+            } else if (WaitForSingleObject(server->release, 0) == WAIT_OBJECT_0) {
+                return 0;
+            }
+        }
+        if (!loopback_read_head(peer, server->request, sizeof server->request)) {
+            closesocket(peer);
+            return 1;
+        }
+        server->requests++;
+        if (server->mode == LOOPBACK_STALL_HEADERS) {
+            SetEvent(server->stalled);
+            WaitForSingleObject(server->release, INFINITE);
+            closesocket(peer);
+            return 0;
+        }
+        if (server->mode == LOOPBACK_REDIRECT && server->requests == 1) {
+            static const char moved[] =
+                "HTTP/1.1 302 Found\r\nLocation: https://example.invalid/whole\r\n"
+                "Content-Length: 0\r\nConnection: close\r\n\r\n";
+            loopback_send(peer, moved, sizeof moved - 1u);
+            loopback_finish(peer);
+            continue;
+        }
+        int length = snprintf(head, sizeof head,
+                              "HTTP/1.1 200 OK\r\nContent-Length: %u\r\nConnection: close\r\n\r\n",
+                              (unsigned)LOOPBACK_BODY_SIZE);
+        loopback_send(peer, head, (size_t)length);
+        if (server->mode == LOOPBACK_STALL_BODY) {
+            loopback_send_body(peer, LOOPBACK_FIRST_BYTES);
+            SetEvent(server->stalled);
+            WaitForSingleObject(server->release, INFINITE);
+            closesocket(peer);
+            return 0;
+        }
+        loopback_send_body(peer, LOOPBACK_BODY_SIZE);
+        loopback_finish(peer);
+        SetEvent(server->stalled);
+        return 0;
+    }
+}
+
+static void loopback_start(LoopbackServer *server, LoopbackMode mode) {
+    WSADATA winsock;
+    struct sockaddr_in address;
+    int address_size = (int)sizeof address;
+    memset(server, 0, sizeof *server);
+    server->mode = mode;
+    assert(WSAStartup(MAKEWORD(2, 2), &winsock) == 0);
+    server->listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    assert(server->listener != INVALID_SOCKET);
+    if (mode == LOOPBACK_STALL_CONNECT) {
+        BOOL conditional = TRUE;
+        assert(setsockopt(server->listener, SOL_SOCKET, SO_CONDITIONAL_ACCEPT,
+                          (const char *)&conditional, sizeof conditional) == 0);
+    }
+    memset(&address, 0, sizeof address);
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(bind(server->listener, (const struct sockaddr *)&address, sizeof address) == 0);
+    assert(listen(server->listener, 4) == 0);
+    assert(getsockname(server->listener, (struct sockaddr *)&address, &address_size) == 0);
+    server->port = ntohs(address.sin_port);
+    server->stalled = CreateEventW(NULL, TRUE, FALSE, NULL);
+    server->release = CreateEventW(NULL, TRUE, FALSE, NULL);
+    assert(server->stalled && server->release);
+    server->thread = CreateThread(NULL, 0, loopback_server_thread, server, 0, NULL);
+    assert(server->thread != NULL);
+    package_builder_test_http_loopback(server->port);
+}
+
+static void loopback_stop(LoopbackServer *server) {
+    package_builder_test_http_loopback(0);
+    SetEvent(server->release);
+    assert(WaitForSingleObject(server->thread, 10000) == WAIT_OBJECT_0);
+    CloseHandle(server->thread);
+    CloseHandle(server->stalled);
+    CloseHandle(server->release);
+    closesocket(server->listener);
+    WSACleanup();
+}
+
+/* One request by the native transport on a thread of its own, as the player makes them. */
+typedef struct {
+    PackageHttpCancel *cancel;
+    HANDLE thread;
+    HANDLE reading; /* set once the first bytes of the body were read */
+    bool post;      /* one POST with a body, as a RetroAchievements request is sent */
+    DWORD thread_id;
+    bool opened;
+    bool read_failed;
+    bool body_matches;
+    bool has_content_length;
+    uint64_t content_length;
+    int http_status;
+    size_t received;
+    char refused[64];
+    char failure[64];
+    char final_url[128];
+} LoopbackClient;
+
+static DWORD WINAPI loopback_client_thread(void *context) {
+    LoopbackClient *client = (LoopbackClient *)context;
+    PackageHttpOptions options = {NULL, client->cancel};
+    PackageHttpResponse response;
+    static unsigned char buffer[8192];
+    client->thread_id = GetCurrentThreadId();
+    if (client->post) {
+        /* The body is the caller's for the length of the call only: the transport keeps its own. */
+        char body[8] = "r=ping";
+        client->opened = package_builder_native_transport_request(
+            &options, "https://example.invalid/file", "example.invalid", "POST",
+            "application/x-www-form-urlencoded", body, 6u, &response);
+        memset(body, 'x', sizeof body);
+    } else {
+        client->opened = package_builder_native_transport()(
+            &options, "https://example.invalid/file", "example.invalid", &response);
+    }
+    snprintf(client->refused, sizeof client->refused, "%s", response.refused ? response.refused : "");
+    snprintf(client->failure, sizeof client->failure, "%s", response.failure ? response.failure : "");
+    client->http_status = response.http_status;
+    if (!client->opened) return 0;
+    snprintf(client->final_url, sizeof client->final_url, "%s",
+             response.final_url ? response.final_url : "");
+    client->has_content_length = response.has_content_length;
+    client->content_length = response.content_length;
+    client->body_matches = true;
+    for (;;) {
+        size_t got = 0;
+        if (!response.read(response.context, buffer, sizeof buffer, &got)) {
+            client->read_failed = true;
+            break;
+        }
+        if (got == 0) break;
+        for (size_t i = 0; i < got; i++) {
+            if (buffer[i] != loopback_byte(client->received + i)) client->body_matches = false;
+        }
+        client->received += got;
+        if (client->received >= LOOPBACK_FIRST_BYTES) SetEvent(client->reading);
+    }
+    response.close(response.context);
+    return 0;
+}
+
+static void loopback_client_start(LoopbackClient *client, PackageHttpCancel *cancel, bool post) {
+    memset(client, 0, sizeof *client);
+    client->cancel = cancel;
+    client->post = post;
+    client->reading = CreateEventW(NULL, TRUE, FALSE, NULL);
+    assert(client->reading != NULL);
+    (void)package_builder_test_winhttp_close_thread(); /* forget the requests before */
+    client->thread = CreateThread(NULL, 0, loopback_client_thread, client, 0, NULL);
+    assert(client->thread != NULL);
+}
+
+/* Waits for the client's thread. False when it has not ended within limit_ms. */
+static bool loopback_client_join(LoopbackClient *client, DWORD limit_ms) {
+    const bool ended = WaitForSingleObject(client->thread, limit_ms) == WAIT_OBJECT_0;
+    if (ended) {
+        CloseHandle(client->thread);
+        CloseHandle(client->reading);
+    }
+    return ended;
+}
+
+/* What every request shares with WinHTTP is given back once WinHTTP has let go of the handle. */
+static void loopback_assert_nothing_left(void) {
+    for (int tries = 0; tries < 300 && package_builder_test_winhttp_calls_alive() != 0; tries++) {
+        Sleep(10);
+    }
+    assert(package_builder_test_winhttp_calls_alive() == 0);
+}
+
+static void test_winhttp_loopback_answers(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: the native transport reads a whole answer and "
+           "follows a redirect\n");
+    for (int kind = 0; kind < 3; kind++) {
+        const bool redirect = kind == 1;
+        const bool post = kind == 2;
+        LoopbackServer server;
+        LoopbackClient client;
+        loopback_start(&server, redirect ? LOOPBACK_REDIRECT : LOOPBACK_ANSWER);
+        loopback_client_start(&client, NULL, post);
+        assert(loopback_client_join(&client, 20000));
+        const unsigned long closed_by = package_builder_test_winhttp_close_thread();
+        loopback_stop(&server);
+        printf("   %s: status %d, %u of %u bytes, %d request(s)\n",
+               redirect ? "redirect" : post ? "POST" : "answer", client.http_status,
+               (unsigned)client.received, (unsigned)LOOPBACK_BODY_SIZE, server.requests);
+        assert(client.opened && client.http_status == 200 && !client.read_failed);
+        assert(client.has_content_length && client.content_length == LOOPBACK_BODY_SIZE);
+        assert(client.received == LOOPBACK_BODY_SIZE && client.body_matches);
+        assert(server.requests == (redirect ? 2 : 1));
+        assert(strcmp(client.final_url, redirect ? "https://example.invalid/whole"
+                                                 : "https://example.invalid/file") == 0);
+        assert(strstr(server.request, redirect ? "GET /whole HTTP/1.1\r\n"
+                                      : post ? "POST /file HTTP/1.1\r\n"
+                                             : "GET /file HTTP/1.1\r\n") == server.request);
+        if (post) {
+            const char *sent = strstr(server.request, "\r\n\r\n");
+            assert(sent != NULL && strcmp(sent + 4, "r=ping") == 0);
+            assert(strstr(server.request,
+                          "\r\nContent-Type: application/x-www-form-urlencoded\r\n"));
+            assert(strstr(server.request, "\r\nContent-Length: 6\r\n"));
+        }
+        assert(strstr(server.request, "\r\nUser-Agent: NakagawaRecomp/PrerequisiteBootstrap\r\n"));
+        assert(closed_by == client.thread_id);
+        loopback_assert_nothing_left();
+    }
+}
+
+static void test_winhttp_cancel_at_each_stage(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a cancel ends a stalled request at once, and its "
+           "own thread closes it\n");
+    static const struct {
+        LoopbackMode mode;
+        const char *name;
+    } stages[] = {
+        {LOOPBACK_STALL_CONNECT, "connecting"},
+        {LOOPBACK_STALL_HEADERS, "waiting for the headers"},
+        {LOOPBACK_STALL_BODY, "in the body"},
+    };
+    /* Every stage runs before the first one is judged, so that a run that fails says how each
+       of them went. */
+    LoopbackClient clients[sizeof stages / sizeof stages[0]];
+    ULONGLONG took[sizeof stages / sizeof stages[0]];
+    unsigned long closed_by[sizeof stages / sizeof stages[0]];
+    bool ended[sizeof stages / sizeof stages[0]];
+    for (size_t i = 0; i < sizeof stages / sizeof stages[0]; i++) {
+        LoopbackServer server;
+        LoopbackClient *client = &clients[i];
+        PackageHttpCancel *cancel = package_http_cancel_create();
+        assert(cancel != NULL);
+        loopback_start(&server, stages[i].mode);
+        loopback_client_start(client, cancel, false);
+        assert(WaitForSingleObject(server.stalled, 10000) == WAIT_OBJECT_0);
+        if (stages[i].mode == LOOPBACK_STALL_BODY) {
+            assert(WaitForSingleObject(client->reading, 10000) == WAIT_OBJECT_0);
+        }
+        Sleep(400); /* the request's thread is waiting for the server now */
+        assert(WaitForSingleObject(client->thread, 0) == WAIT_TIMEOUT);
+
+        const ULONGLONG asked = GetTickCount64();
+        package_http_cancel(cancel);
+        package_http_cancel(cancel); /* a second cancel changes nothing */
+        ended[i] = loopback_client_join(client, 60000);
+        took[i] = GetTickCount64() - asked;
+        closed_by[i] = package_builder_test_winhttp_close_thread();
+        printf("   %s: ended %s%u ms after the cancel; the handle was closed by %s\n",
+               stages[i].name, ended[i] ? "" : "not within ", (unsigned)took[i],
+               closed_by[i] == client->thread_id ? "the request's own thread"
+               : closed_by[i] == GetCurrentThreadId() ? "THE THREAD THAT CANCELED"
+                                                      : "another thread");
+        fflush(stdout);
+        assert(ended[i]);
+        loopback_stop(&server);
+        loopback_assert_nothing_left();
+        package_http_cancel_destroy(cancel);
+    }
+    for (size_t i = 0; i < sizeof stages / sizeof stages[0]; i++) {
+        const LoopbackClient *client = &clients[i];
+        assert(took[i] < LOOPBACK_PROMPT_MS);
+        assert(closed_by[i] == client->thread_id);
+        if (stages[i].mode == LOOPBACK_STALL_BODY) {
+            assert(client->opened && client->http_status == 200 && client->read_failed);
+            assert(client->received >= LOOPBACK_FIRST_BYTES &&
+                   client->received < LOOPBACK_BODY_SIZE);
+            assert(client->body_matches);
+        } else {
+            /* The request may already have been sent, so a cancel here is no refusal. */
+            assert(!client->opened && client->http_status == 0 && client->refused[0] == '\0');
+            assert(strcmp(client->failure, "the request was cancelled") == 0);
+        }
+    }
+}
+
+/* Go offline uses no per-request cancel, including while a body read is stalled. Every
+ * request must end promptly, and only its worker may close its WinHTTP handle. */
+static void test_winhttp_go_offline_ends_stalled_download(void) {
+    static const LoopbackMode stages[] = {LOOPBACK_STALL_HEADERS, LOOPBACK_STALL_BODY};
+    for (size_t i = 0; i < sizeof stages / sizeof stages[0]; i++) {
+        LoopbackServer server;
+        LoopbackClient client;
+        loopback_start(&server, stages[i]);
+        loopback_client_start(&client, NULL, false);
+        assert(WaitForSingleObject(server.stalled, 10000) == WAIT_OBJECT_0);
+        if (stages[i] == LOOPBACK_STALL_BODY)
+            assert(WaitForSingleObject(client.reading, 10000) == WAIT_OBJECT_0);
+        assert(WaitForSingleObject(client.thread, 0) == WAIT_TIMEOUT);
+        const ULONGLONG asked = GetTickCount64();
+        nk_offline_force_for_test(true);
+        package_http_end_all();
+        const bool ended = loopback_client_join(&client, 10000);
+        const ULONGLONG took = GetTickCount64() - asked;
+        const unsigned long closed_by = package_builder_test_winhttp_close_thread();
+        nk_offline_force_for_test(false);
+        loopback_stop(&server);
+        assert(ended && took < LOOPBACK_PROMPT_MS);
+        assert(closed_by == client.thread_id);
+        if (stages[i] == LOOPBACK_STALL_BODY) {
+            assert(client.opened && client.read_failed &&
+                   client.received < LOOPBACK_BODY_SIZE);
+        } else {
+            assert(!client.opened && client.http_status == 0);
+            assert(strcmp(client.refused, PACKAGE_HTTP_REFUSED_OFFLINE) == 0);
+        }
+        loopback_assert_nothing_left();
+    }
+    puts("[PACKAGE_BUILDER_TEST] Go offline ends stalled WinHTTP downloads: PASS");
+}
+
+/* The build tools' own download had no cancel at all: Cancel and closing the launcher set a flag
+ * that was read between two reads, so a download that had stalled kept both waiting until
+ * WinHTTP's own limit of 30 seconds ran out. */
+static void test_bootstrap_download_cancel_is_prompt(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: Cancel ends a stalled build tools download at once\n");
+    static PackageBootstrapSession session;
+    LoopbackServer server;
+    PackagePrerequisite item;
+    char data_root[NK_MAX_PATH];
+    char code[48];
+    char message[512];
+    bool finished = false;
+    bool succeeded = true;
+    int n = snprintf(data_root, sizeof data_root, "%s\\bootstrap-cancel", native_test_get_root());
+    assert(n > 0 && (size_t)n < sizeof data_root);
+    assert(nk_platform_mkdir_p(data_root));
+    memset(&item, 0, sizeof item);
+    snprintf(item.id, sizeof item.id, "cpython-embed-amd64");
+    snprintf(item.name, sizeof item.name, "Synthetic Python");
+    snprintf(item.filename, sizeof item.filename, "python.zip");
+    snprintf(item.url, sizeof item.url, "https://example.invalid/python.zip");
+    snprintf(item.host, sizeof item.host, "example.invalid");
+    snprintf(item.allowed_hosts, sizeof item.allowed_hosts, "example.invalid");
+    snprintf(item.sha256, sizeof item.sha256, "%064d", 0);
+    item.size_bytes = LOOPBACK_BODY_SIZE;
+
+    loopback_start(&server, LOOPBACK_STALL_BODY);
+    memset(&session, 0, sizeof session);
+    assert(package_builder_bootstrap_python_start(&session, &item, data_root));
+    assert(WaitForSingleObject(server.stalled, 10000) == WAIT_OBJECT_0);
+    Sleep(400); /* the download is waiting for bytes that never come */
+    assert(package_builder_bootstrap_python_poll(&session, NULL, &finished, &succeeded, code,
+                                                 sizeof code, message, sizeof message));
+    assert(!finished);
+
+    const ULONGLONG asked = GetTickCount64();
+    package_builder_bootstrap_python_cancel(&session);
+    package_builder_bootstrap_python_close(&session); /* as closing the launcher does */
+    const ULONGLONG took = GetTickCount64() - asked;
+    loopback_stop(&server);
+    assert(package_builder_bootstrap_python_poll(&session, NULL, &finished, &succeeded, code,
+                                                 sizeof code, message, sizeof message));
+    printf("   ended %u ms after Cancel: %s: %s\n", (unsigned)took, code, message);
+    fflush(stdout);
+    assert(finished && !succeeded);
+    assert(took < LOOPBACK_PROMPT_MS);
+    assert(strcmp(code, "INSTALL_CANCELLED") == 0);
+    assert(strcmp(message, "The download was canceled. Temporary bytes were discarded.") == 0);
+    assert(!nk_platform_file_exists(session.archive_path));
+    loopback_assert_nothing_left();
 }
 #endif
 
@@ -5255,6 +7057,53 @@ static void test_host_state_follows_the_build(void) {
     printf("[PACKAGE_BUILDER_TEST] the host is told when a build starts, moves and ends PASS\n");
 }
 
+/* #5665: closing the player waited for the build tools' fetcher without a limit, so one stuck on its
+ * connection kept the window open. This child never looks at the cancel file; the stop leaves the
+ * signal, ends the child after its grace and returns. 10 seconds is the grace, the terminate wait
+ * and room for a busy PC; the child itself would wait CHILD_RELEASE_WAIT_MS. */
+static void test_prerequisite_stop_ends_a_fetch_that_ignores_the_cancel(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: closing ends a build tools fetch that is stuck\n");
+    char ready[NK_MAX_PATH];
+    char release[NK_MAX_PATH];
+    const char *root = native_test_get_root();
+    char sep = nk_platform_path_separator();
+    int n = snprintf(ready, sizeof(ready), "%s%cstuck-fetch.ready", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(ready));
+    n = snprintf(release, sizeof(release), "%s%cstuck-fetch.release", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(release));
+    (void)remove(ready);
+    (void)remove(release);
+    const char *child_argv[] = { s_self_executable, "--child-wait-for-release", ready, release,
+                                 NULL };
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80014", "Stuck Fetch Fixture");
+    n = snprintf(session.cancel_file_path, sizeof(session.cancel_file_path),
+                 "%s%cstuck-fetch.signal", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(session.cancel_file_path));
+    (void)remove(session.cancel_file_path);
+    assert(nk_platform_spawn_tool(s_self_executable, child_argv, NULL, NULL, NULL,
+                                  &session.process));
+    session.is_building = true;
+    assert(wait_for_path(ready, 10000));
+
+    uint64_t before = route_now_ms();
+    package_builder_stop_prerequisite_fetch(&session);
+    assert(route_now_ms() - before < 10000u);
+    assert(nk_platform_file_exists(session.cancel_file_path));
+    assert(!session.is_building && session.is_cancelled && !session.stop_pending);
+    assert(!session.process.is_active);
+
+    /* One that ends by itself within the grace is reaped with its own result, not ended. */
+    (void)remove(ready);
+    package_builder_init_session(&session, "TEST80015", "Ending Fetch Fixture");
+    assert(touch_path(release));
+    assert(nk_platform_spawn_tool(s_self_executable, child_argv, NULL, NULL, NULL,
+                                  &session.process));
+    session.is_building = true;
+    package_builder_stop_prerequisite_fetch(&session);
+    assert(!session.is_building && !session.is_cancelled && session.exit_code == 0);
+}
+
 static void test_prerequisite_fetch_refuses_a_running_session(void) {
     printf("[PACKAGE_BUILDER_TEST] Subtest: build tools fetch refuses a running session\n");
     PackageBuildSession session;
@@ -5270,22 +7119,114 @@ static void test_prerequisite_fetch_refuses_a_running_session(void) {
     assert(session.failure_code[0] == '\0');
 }
 
+/* tools/test_native_host_backends.py owns both loopback ports. The second is bound
+   but never listens. Plain HTTP exercises the client, not certificate validation. */
+static void test_native_http(unsigned short port, unsigned short closed) {
+    const char *url = "https://one.invalid/file";
+    const char *hosts = "one.invalid;two.invalid";
+    char plain[32]; /* the same address without the s */
+    PackageHttpOptions options = {"NakagawaRecomp/Test", package_http_cancel_create()};
+    PackageHttpResponse r;
+    unsigned char data[8];
+    size_t got;
+    assert(port && closed && options.cancel);
+    package_builder_test_http_loopback(closed);
+    assert(!package_builder_native_transport_request(&options, url, hosts, "GET", NULL, NULL, 0, &r));
+    assert(r.failure && !r.refused);
+    package_builder_test_http_loopback(port);
+    assert(!package_builder_native_transport_request(&options, url, "two.invalid", "GET", NULL, NULL, 0, &r));
+    snprintf(plain, sizeof plain, "%.4s%s", url, url + strlen("https"));
+    assert(!package_builder_native_transport_request(&options, plain, hosts, "GET", NULL, NULL, 0, &r));
+#if defined(__linux__)
+    assert(!package_builder_native_transport_request(&options, url, hosts, "POST",
+                                                      "application/x-www-form-urlencoded", "a=b", 3, &r));
+#endif
+    /* A single request returns the redirect itself, even to an allowed host. */
+    assert(package_builder_native_transport_request(&options, url, hosts, "GET", NULL, NULL, 0, &r));
+    assert(r.http_status == 302 && strcmp(r.final_url, url) == 0);
+    r.close(r.context);
+    assert(package_builder_native_transport_get_following(&options, url, hosts, &r));
+    assert(r.http_status == 200 && strcmp(r.final_url, "https://two.invalid/answer") == 0);
+    assert(r.has_content_length && r.content_length == 1);
+    assert(r.read(r.context, data, sizeof data, &got) && got == 1 && data[0] == 'x');
+    assert(r.read(r.context, data, sizeof data, &got) && got == 0);
+    r.close(r.context);
+    /* The rejected destination is reported for the caller's final-URL check. */
+    assert(package_builder_native_transport_get_following(&options, url, "one.invalid", &r));
+    assert(r.http_status == 302 && strcmp(r.final_url, "https://two.invalid/answer") == 0);
+    assert(!package_builder_url_allowed(r.final_url, "one.invalid"));
+    r.close(r.context);
+    /* A short body can fail during open, on read or at the caller's length check. */
+    if (package_builder_native_transport_request(&options, "https://one.invalid/short", hosts,
+                                                  "GET", NULL, NULL, 0, &r)) {
+        assert(r.http_status == 200 && r.has_content_length && r.content_length == 2);
+        size_t total = 0;
+        while (r.read(r.context, data, sizeof data, &got) && got) total += got;
+        assert(total < r.content_length);
+        r.close(r.context);
+    } else {
+        assert(r.failure && !r.refused);
+    }
+    assert(!package_builder_native_transport_request(&options, "https://one.invalid/slow", hosts,
+                                                      "GET", NULL, NULL, 0, &r));
+    assert(r.failure && !r.refused);
+    assert(package_builder_native_transport_request(&options, "https://one.invalid/cancel", hosts,
+                                                     "GET", NULL, NULL, 0, &r));
+    assert(r.read(r.context, data, sizeof data, &got) && got == 1 && data[0] == 'x');
+    package_http_cancel(options.cancel);
+    assert(!r.read(r.context, data, sizeof data, &got));
+    r.close(r.context);
+    package_http_cancel_destroy(options.cancel);
+    package_builder_test_http_loopback(0);
+}
+
 int main(int argc, char *argv[]) {
+    /* As the player does: a route test passes folders the PC's code page can't hold (#5618). */
+    (void)nk_platform_init_utf8_main(&argc, &argv);
     if (argc == 2 && strcmp(argv[1], "--child-exit-zero") == 0) return 0;
     if (argc == 2 && strcmp(argv[1], "--child-exit-three") == 0) return 3;
+    if (argc == 4 && strcmp(argv[1], "--native-http") == 0) {
+        native_test_create_root("native-http");
+        native_test_isolate_user_data_roots();
+        if (!package_builder_can_download()) {
+            puts("SKIP native HTTP needs WinHTTP or system libcurl");
+            return 77;
+        }
+        test_native_http((unsigned short)atoi(argv[2]), (unsigned short)atoi(argv[3]));
+        return 0;
+    }
+#if defined(_WIN32) || defined(_WIN64)
+    if ((argc == 2 || argc == 3) && strcmp(argv[1], "--winhttp-cancel") == 0) {
+        /* The native transport's cancel alone, against this test's own server on 127.0.0.1;
+           with a second word, one part of it. */
+        const char *part = argc == 3 ? argv[2] : "";
+        native_test_create_root("winhttp-cancel");
+        native_test_isolate_user_data_roots();
+        if (!part[0] || strcmp(part, "protocol") == 0) {
+            test_native_transport_call_keeps_its_error();
+            test_native_transport_cancel();
+            test_native_transport_cancel_ordering();
+        }
+        if (!part[0] || strcmp(part, "answers") == 0) test_winhttp_loopback_answers();
+        if (!part[0] || strcmp(part, "stages") == 0) test_winhttp_cancel_at_each_stage();
+        if (!part[0] || strcmp(part, "offline") == 0)
+            test_winhttp_go_offline_ends_stalled_download();
+        if (!part[0] || strcmp(part, "tools") == 0) test_bootstrap_download_cancel_is_prompt();
+        puts("[PACKAGE_BUILDER_TEST] the native transport's cancel PASS");
+        return 0;
+    }
+#endif
     if (argc == 5 && strcmp(argv[1], "--child-hold-build-lock") == 0) {
         return run_child_hold_build_lock(argv[2], argv[3], argv[4]);
     }
 #if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
-    if (argc == 4 && strcmp(argv[1], "--child-leave-group") == 0) {
-        return run_child_leave_group(argv[2], argv[3]);
+    if (argc == 4 && strcmp(argv[1], "--child-outlive-stop") == 0) {
+        return run_child_outlive_stop(argv[2], argv[3]);
     }
 #endif
-#if defined(NK_TB_HAS_KILL_WRAP)
     if (argc == 4 && strcmp(argv[1], "--child-wait-for-release") == 0) {
-        return run_child_wait_for_release(argv[2], argv[3]);
+        return child_wait_for_release(argv[2], argv[3]);
     }
-#endif
     static const char *const failed_build_modes[] = {
         "--interrupted-build", "--reported-failure", "--disk-full-build",
         "--errno-28-build", "--disk-full-oserror-build", "--disk-full-make-build",
@@ -5313,16 +7254,18 @@ int main(int argc, char *argv[]) {
     if (argc > 2 && strcmp(argv[1], "--build-speed-probe") == 0) {
         return run_build_speed_probe(argc, argv);
     }
-    if (argc == 3 && strcmp(argv[1], "-c") == 0) return run_python_probe_stub(argc, argv);
+    if ((argc == 3 && strcmp(argv[1], "-c") == 0) || (argc == 4 && strcmp(argv[2], "-c") == 0))
+        return run_python_probe_stub(argc, argv);
     s_self_executable = argv[0];
     /* Child of test_build_path_leads_with_ucrt64: stands in for python and reports
      * the PATH package_builder_start gave it (argv[1] is the cli_path slot). */
     if (argc >= 3 && strcmp(argv[1], "--print-child-path") == 0 &&
         strcmp(argv[2], "build-package") == 0) {
-        const char *child_path = getenv("PATH");
+        static char child_path[32767u * 3u + 1u]; /* in UTF-8 (#5558) */
         const char *child_vulkan = getenv("VULKAN_SDK");
         const char *child_vk_path = getenv("VK_SDK_PATH");
-        printf("CHILD_PATH=%s\n", child_path ? child_path : "");
+        (void)nk_platform_env_utf8("PATH", child_path, sizeof(child_path));
+        printf("CHILD_PATH=%s\n", child_path);
         /* test_build_vulkan_selection (#4199, #4205). */
         printf("CHILD_VULKAN_SDK=%s\n", child_vulkan ? child_vulkan : "(unset)");
         printf("CHILD_VK_SDK_PATH=%s\n", child_vk_path ? child_vk_path : "(unset)");
@@ -5338,13 +7281,25 @@ int main(int argc, char *argv[]) {
         printf("PACKAGE_BUILDER_CLI status=PASS path=%s\n", cli_path);
         return 0;
     }
+    if (argc == 2 && strcmp(argv[1], "--packed-tools") == 0) {
+        native_test_create_root("packed-tools");
+        native_test_isolate_user_data_roots();
+        native_test_assert_cache_root_isolated();
+        native_test_assert_config_root_isolated();
+        test_packed_tools();
+        return 0;
+    }
+    if (argc == 4 && strcmp(argv[1], "--unpack-tools") == 0) {
+        return run_unpack_route(argv[2], argv[3]);
+    }
     if (argc == 6 && strcmp(argv[1], "--build-package") == 0) {
         return run_build_package_route(argv[2], argv[3], argv[4], argv[5]);
     }
     /* Per-run cache isolation (#735 item 8): the fixtures below resolve their
      * cache paths inside a temporary root. The modes above return before any
      * fixture is written, and their child processes inherit this isolation. */
-    native_test_create_root("package-builder");
+    /* Short on purpose: a Windows build refuses a data folder of over 104 characters (#6050). */
+    native_test_create_root("pb");
     native_test_isolate_user_data_roots();
     native_test_assert_cache_root_isolated();
     native_test_assert_config_root_isolated();
@@ -5359,15 +7314,16 @@ int main(int argc, char *argv[]) {
 #if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
     test_cancel_keeps_a_build_that_has_not_ended();
 #else
-    puts("[PACKAGE_BUILDER_TEST] SKIP a cancelled build that has not ended: the child leaves "
-         "its POSIX process group to outlive the terminate wait, which Windows has no "
-         "equivalent of");
+    puts("[PACKAGE_BUILDER_TEST] SKIP a cancelled build that has not ended: the case asks "
+         "kill() whether the child lives and is reaped, which only the POSIX desktop has");
 #endif
 #if defined(NK_TB_HAS_KILL_WRAP)
     test_cancel_keeps_a_build_whose_stop_was_refused();
+    test_cancel_ends_a_build_whose_request_was_refused();
 #else
-    puts("[PACKAGE_BUILDER_TEST] SKIP a cancelled build whose stop was refused: the case "
-         "wraps kill at link time (-Wl,--wrap=kill), which this build or host does not do");
+    puts("[PACKAGE_BUILDER_TEST] SKIP a cancelled build whose stop was refused, and one whose "
+         "request to end was refused: the cases "
+         "wrap kill at link time (-Wl,--wrap=kill), which this build or host does not do");
 #endif
     test_failed_build_reason();
     test_reused_session_forgets_the_last_failure();
@@ -5379,6 +7335,7 @@ int main(int argc, char *argv[]) {
     test_late_pass_keeps_the_failure_message();
     test_allowed_hosts_overflow_is_named();
     test_prerequisite_fetch_refuses_a_running_session();
+    test_prerequisite_stop_ends_a_fetch_that_ignores_the_cancel();
     test_download_storage_failure_names_its_cause();
     test_build_tools_folder_failure_names_its_cause();
 #if defined(_WIN32) || defined(_WIN64)
@@ -5407,6 +7364,9 @@ int main(int argc, char *argv[]) {
     test_cli_search_order_and_guidance();
     test_toolchain_preflight();
     test_build_path_leads_with_ucrt64();
+#if defined(_WIN32) || defined(_WIN64)
+    test_build_path_keeps_non_english_folders();
+#endif
     test_build_vulkan_selection();
     test_pinned_prerequisite_manifest();
     test_remove_downloaded_tools_preserves_other_app_data();
@@ -5414,7 +7374,9 @@ int main(int argc, char *argv[]) {
     test_remove_tools_lock_scan_sees_every_entry();
     test_clear_shared_library_cache_keeps_other_caches();
     test_bundled_prerequisites();
+    test_packed_tools();
 #if !defined(__ANDROID__)
+    test_replacing_a_tree_never_leaves_none();
     test_release_install_runs_only_its_own_python();
 #else
     puts("[PACKAGE_BUILDER_TEST] SKIP release-install Python search (#3749): Android runs only "
@@ -5424,11 +7386,19 @@ int main(int argc, char *argv[]) {
     test_prereq_lookup_refused_is_not_missing();
     test_gcc_folder_reads_the_pinned_version();
     test_host_state_follows_the_build();
+    test_winhttp_failure_words();
+    test_winhttp_open_failure_says_one_reason();
 #if defined(_WIN32) || defined(_WIN64)
     test_native_download_verification();
     test_native_transport_user_agent_limit();
+    test_native_transport_names_its_failure();
+    test_native_transport_call_keeps_its_error();
     test_native_transport_cancel();
     test_native_transport_cancel_ordering();
+    test_winhttp_loopback_answers();
+    test_winhttp_cancel_at_each_stage();
+    test_winhttp_go_offline_ends_stalled_download();
+    test_bootstrap_download_cancel_is_prompt();
 #else
     puts("[PACKAGE_BUILDER_TEST] SKIP native WinHTTP/SHA-256 transport tests (non-Windows host)");
 #endif

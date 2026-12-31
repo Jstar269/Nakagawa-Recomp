@@ -20,10 +20,12 @@
  *
  * Usage: driver <elf> <ref-trace> <out-trace> [--sched] [--gui] [--expect-u32=ADDR:VALUE]
  *        driver --image <image.bin> <base-hex> <entry-hex> <ref-trace> <out-trace> [...]
+ *        driver --vsh=PSP-1000|PSP-2000 <installed-image>
  */
 
 #define _CRT_SECURE_NO_WARNINGS
 #include "recomp.h"
+#include "sr_coro.h"
 #ifdef SR_SDL3VK
 #include "gpu_sdl3vk/sdl3vk.h"
 #endif
@@ -34,9 +36,12 @@
 #include "prx_loader.h"
 #include "ace.h"
 #include "cheats.h"
+#include "nk_port.h"           /* a port's own code (#3400) */
 #include "ge_shared.h"
+#include "gpu_sdl3vk/ge_gpu.h"
 #include "videorec.h"
 #include "nested_frames.h"
+#include "state_direct.h"
 #ifdef SR_LITE_TITLE_DISC_ID
 #include "iso.h"
 #endif
@@ -56,6 +61,7 @@ extern void sr_audio_pause_leave(void);
 extern int sr_audio_pause_script_ready(void);
 extern int sr_audio_host_hold(void);
 extern int sr_audio_host_release(void);
+extern void sr_audio_set_rate(double rate);
 extern int sr_audio_init(void);
 /* Ace Mode's peak=limit (#2137): the host audio backend's true-peak limiter (audio_sdl3.c). */
 extern int sr_audio_set_true_peak_limiter(int on);
@@ -72,6 +78,10 @@ static void driver_peak_stats_to_ace(void) {
     ace_set_peak_stats(pushes, frames, limited, min_gain);
 }
 
+/* The window already waited out the gap between sessions. Drop its pending focus pause
+ * if a new session started since then. A lost lobby cannot accept another room. */
+static int driver_rooms_possible(void) { return !sr_net_rooms_over(); }
+
 /* The window's overlay callbacks join once gui_init has a presenter that can draw it. */
 static SrPauseHost s_driver_pause_host = {
     .audio_enter = sr_audio_pause_enter,
@@ -80,6 +90,8 @@ static SrPauseHost s_driver_pause_host = {
     .busy_reason = gui_pause_busy_reason,
     .audio_hold = sr_audio_host_hold,
     .audio_release = sr_audio_host_release,
+    .paused_pass = sr_net_paused_look,
+    .audio_rate = sr_audio_set_rate,
 };
 
 /* A scheduler run that ends without the guest ending it stops at the scheduler's next
@@ -98,6 +110,11 @@ static int driver_stop_requested(void) {
  * Every return from main after the window or the trace opened comes through here.
  * Returning from main flushes stdio and runs every atexit handler (#1377). */
 static void driver_run_teardown(void) {
+    ge_thread_gate(GE_THREAD_WAIT_END);
+    /* Before the window goes. gui_shutdown quits only SDL's subsystems. No SDL_Quit may ever run
+     * before these calls: after one, SDL_WaitThread returns at once and the threads would live on. */
+    sched_preempt_timer_stop();
+    sched_host_work_stop();
     sr_perf_shutdown();
     gui_shutdown();
     sr_trace_close();
@@ -106,6 +123,7 @@ static void driver_run_teardown(void) {
 /* An end of main once the guest has run: a recording (#1273) names it and the exit status
  * main is about to return, so record.json tells a clean end from a failed one. */
 static int driver_run_end(int status, const char *how) {
+    ge_thread_gate(GE_THREAD_WAIT_END);
     sr_cheats_run_end();        /* the counts behind the cheats' hold lines (cheats.h) */
     sr_texdump_exit_finish();   /* the texture dump's files land and its exit line prints */
     (void)sr_videorec_finish_status(how, status);
@@ -121,6 +139,28 @@ static void sr_driver_boot_event(const char *format, ...) {
     va_start(args, format);
     nk_shared_boot_event_vwrite(stderr, timestamp_ns, format, args);
     va_end(args);
+}
+
+static void driver_log_cells(const char *step, const char *const *cells, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (i % 5 == 0) fprintf(stderr, "AUTHENTIC: %s:", step);
+        fprintf(stderr, " %s", cells[i]);
+        if (i % 5 == 4 || i + 1 == count) fputc('\n', stderr);
+    }
+}
+
+/* Once per run, after registration has identified any timing package and before the first draw. */
+static void driver_log_authentic_limits(void) {
+    if (g_ace_on || g_timing_package_on) return;
+    const char *timing = getenv("SR_GE_TIMING");
+    fprintf(stderr, "AUTHENTIC: Vulkan colours can differ by 1 or %u steps per channel.\n", GR_VK_DIVERGENT_MAX_DELTA);
+    driver_log_cells("Blending and texture colours", k_gr_vk_divergent, sizeof k_gr_vk_divergent / sizeof *k_gr_vk_divergent);
+    driver_log_cells("Highlights", k_gf_vk_near, sizeof k_gf_vk_near / sizeof *k_gf_vk_near);
+    driver_log_cells("DXT alpha", k_dxt_vk_near, sizeof k_dxt_vk_near / sizeof *k_dxt_vk_near);
+    fprintf(stderr, "AUTHENTIC: The CPU follows host time.\n");
+    fprintf(stderr, "AUTHENTIC: %s\n", timing && strcmp(timing, "1") == 0
+            ? "The GE uses the PSP timing model." : "The GE follows host time unless SR_GE_TIMING=1.");
+    fprintf(stderr, "AUTHENTIC: Memory Stick reads are immediate. Disc read times are estimates.\n");
 }
 
 /* The software renderer could not allocate the Full 32-bit colour twin the launch asked for:
@@ -220,6 +260,12 @@ static LONG WINAPI sr_crash_filter(EXCEPTION_POINTERS *ep) {
         fprintf(stderr, "hi=0x%08x  lo=0x%08x  fcr31=0x%08x\n", s_cpu->hi, s_cpu->lo, s_cpu->fcr31);
     }
 
+    const char *graphics_loss = "";
+    const unsigned graphics_losses = gui_graphics_losses(&graphics_loss);
+    if (graphics_losses)
+        fprintf(stderr, "\nGraphics device lost %u time(s) in this run; the last: %s\n", graphics_losses,
+                graphics_loss);
+
     fprintf(stderr, "\n=== END CRASH REPORT ===\n");
     fflush(stderr);
 
@@ -238,6 +284,68 @@ static uint16_t rd16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v;
 
 static inline int range_within(size_t total, uint64_t offset, uint64_t length) {
     return offset <= total && length <= (uint64_t)total - offset;
+}
+
+/* Nakagawa's private, relocated menu image (docs/DEBUGGING.md). Read the metadata
+ * and module from one open file before starting any part of the session. */
+static const char vsh_magic[8] = "NKVSH1";
+typedef struct VshImage {
+    uint32_t base, entry, size;
+    uint8_t *bytes;
+} VshImage;
+
+static int read_vsh_image(const char *model, const char *path, VshImage *image) {
+    SrVshModel selected;
+    if (!strcmp(model, "PSP-1000")) selected = SR_VSH_PSP_1000;
+    else if (!strcmp(model, "PSP-2000")) selected = SR_VSH_PSP_2000;
+    else {
+        fprintf(stderr, "VSH_MODEL_UNSUPPORTED: Choose PSP-1000 or PSP-2000.\n");
+        return 0;
+    }
+    uint8_t header[28];
+    FILE *file = fopen(path, "rb");
+    if (!file || fread(header, 1, sizeof header, file) != sizeof header ||
+        memcmp(header, vsh_magic, sizeof vsh_magic)) {
+        if (file) fclose(file);
+        fprintf(stderr, "VSH_METADATA_INVALID: Cannot read the installed menu header.\n");
+        return 0;
+    }
+    uint32_t installed = rd32(header + 8), ram = rd32(header + 12);
+    unsigned mib = selected == SR_VSH_PSP_1000 ? 32u : 64u;
+    /* user_partition_init rounds the image end up to a page. Its heap must
+     * start below the stack ceiling on both models, even with extended RAM. */
+    const uint32_t partition_top = 0x0a000000u;
+    image->base = rd32(header + 16);
+    image->entry = rd32(header + 20);
+    image->size = rd32(header + 24);
+    if (installed != (uint32_t)selected) {
+        fprintf(stderr, "VSH_MODEL_MISMATCH: Selected %s, but the installed menu specifies model %u.\n",
+                model, installed);
+    } else if (ram != mib * 1024u * 1024u) {
+        fprintf(stderr, "VSH_RAM_MISMATCH: %s needs %u MiB of RAM. The menu specifies %u bytes.\n",
+                model, mib, ram);
+    } else if (ram != SR_GUEST_RAM_SIZE) {
+        fprintf(stderr, "VSH_RUNTIME_RAM_MISMATCH: %s needs %u MiB of RAM. This build has %u MiB.\n",
+                model, mib, SR_GUEST_RAM_SIZE >> 20);
+    } else if (getenv("SR_HEAP_BASE") || getenv("SR_PARTITION_TOP")) {
+        fprintf(stderr, "VSH_MEMORY_OVERRIDE: Remove SR_HEAP_BASE and SR_PARTITION_TOP for VSH.\n");
+    } else if (image->base < SR_RAM_BASE || image->size < 4u ||
+               !range_within(partition_top - 4096u, image->base, image->size) ||
+               (image->entry & 3u) || image->entry - image->base > image->size - 4u) {
+        fprintf(stderr, "VSH_IMAGE_INVALID: Check the menu address, size and entry point.\n");
+    } else {
+        image->bytes = malloc(image->size);
+        if (image->bytes && fread(image->bytes, 1, image->size, file) == image->size &&
+            fgetc(file) == EOF && !ferror(file)) {
+            fclose(file);
+            sr_vsh_model = selected;
+            return 1;
+        }
+        free(image->bytes);
+        fprintf(stderr, "VSH_IMAGE_INVALID: Cannot read the declared menu image.\n");
+    }
+    fclose(file);
+    return 0;
 }
 
 static int sr_redirect_quiet_stream(FILE *stream, const char *path, const char *name) {
@@ -631,6 +739,9 @@ static void seed_from_init(const char *trace_path, CpuState *s) {
         if (strncmp(buf, "# init", 6) != 0)
             continue;
         found = 1;
+        /* The trace writer names only registers that are not zero (src/ref/interp.cpp), so an
+         * FCR31 it leaves out was 0, not the thread-entry word. */
+        s->fcr31 = 0u;
         char *tok = strtok(buf + 6, " \t\n");
         while (tok) {
             char *eq = strchr(tok, '=');
@@ -715,20 +826,53 @@ static int sr_driver_seed_loadexec_arguments(CpuState *state,
     return 1;
 }
 
+#ifndef SR_RUNTIME_LIBRARY
 #ifdef SR_SELFTEST_ONLY
 int driver_main(int argc, char **argv) {
 #else
 int main(int argc, char **argv) {
 #endif
+    SrRuntimeArgs args = { argc, argv, 0 };
+    return sr_runtime_run(&args);
+}
+#endif
+
+int sr_runtime_run(const SrRuntimeArgs *args) {
+    if (!args || args->argc < 1 || !args->argv || !args->argv[0]) return 2;
+#ifdef SR_CORO_HOST_STACK
+    if (!args->stack_required || !sr_coro_main()) {
+        fputs("HOST_STACK_BUDGET_UNAVAILABLE\n", stderr);
+        return 2;
+    }
+#endif
+    if (SR_GUEST_CORO_STACK_SIZE <= SR_DISPATCH_STACK_SAFETY_MARGIN ||
+        args->stack_required > SR_GUEST_CORO_STACK_SIZE - SR_DISPATCH_STACK_SAFETY_MARGIN) {
+        fprintf(stderr, "HOST_STACK_TOO_SMALL: chain=%zu reserve=%zu stack=%zu\n",
+                args->stack_required, SR_DISPATCH_STACK_SAFETY_MARGIN, (size_t)SR_GUEST_CORO_STACK_SIZE);
+        return 2;
+    }
+    int argc = args->argc;
+    char **argv = args->argv;
     uint32_t entry;
     const char *ref_trace, *out;
     DriverExpectedU32 expectations[DRIVER_MAX_EXPECT_U32];
     memset(expectations, 0, sizeof(expectations));
+    /* Before any thread: a relayed game outlives a launcher that stops reading (#3750). */
+    nk_shared_output_relay_prepare();
 #ifdef SR_LITE_PROFILE
     /* Nakagawa Lite (#3492): no launcher starts this build, so it fixes the settings an Authentic
      * launch exports (ace.h) before anything below reads one. */
     if (ace_lite_profile_apply() < 0) return 1;
 #endif
+    VshImage vsh = {0};
+    if (argc > 1 && !strncmp(argv[1], "--vsh", 5)) {
+        if (argc != 3 || argv[1][5] != '=') {
+            fprintf(stderr, "usage: driver --vsh=PSP-1000|PSP-2000 <installed-image>\n");
+            return 2;
+        }
+        if (!read_vsh_image(argv[1] + 6, argv[2], &vsh)) return 2;
+        argc = 1;  /* The image path cannot also be a game option. */
+    }
     sr_flight_init();
     /* The run recorder records only on the scheduler's deterministic clock (videorec.h). */
     sr_videorec_set_clock(sched_clock_deterministic);
@@ -840,6 +984,15 @@ int main(int argc, char **argv) {
     }
 #endif
 
+    if (vsh.bytes) {
+        sr_mem_init();
+        sr_load_segment(vsh.base, vsh.bytes, vsh.size);
+        free(vsh.bytes);
+        entry = vsh.entry;
+        ref_trace = out = "none";
+        goto have_image;
+    }
+
     /* Image mode: a pre-relocated flat image (e.g. a rebased PRX from tools/prxload.py) is
      * loaded at <base> and run from <entry>. Required for relocatable PRXs, which must be
      * rebased + relocated before they have concrete addresses.
@@ -871,6 +1024,11 @@ int main(int argc, char **argv) {
             exit(2);
         }
 #endif
+        if (len >= sizeof vsh_magic && !memcmp(img, vsh_magic, sizeof vsh_magic)) {
+            fprintf(stderr, "VSH_MODEL_REQUIRED: Select a PSP model with --vsh.\n");
+            free(img);
+            return 2;
+        }
         sr_mem_init();
         sr_load_segment(base, img, (uint32_t)len);
 #ifdef SR_LITE_COMPACT_MEMORY
@@ -901,7 +1059,7 @@ have_image:;
 
     CpuState s;
     memset(&s, 0, sizeof(s));
-    sr_vfpu_thread_ctrl_init(&s);  /* identity S/T, no D prefix, measured RCX0-7 */
+    sr_thread_ctrl_init(&s);  /* FCR31, identity S/T, no D prefix, measured RCX0-7 */
     /* The direct entry is a host entry (#1375): its $ra is the host return address unless the
      * reference trace recorded one, which then seeds both sides of the comparison (the
      * reference runner, src/ref/run_elf.cpp, starts the same way). */
@@ -914,6 +1072,24 @@ have_image:;
     fprintf(stderr, "Calling sr_register_all()...\n");
     sr_register_all();
     fprintf(stderr, "sr_register_all() returned\n");
+    /* files=patch (contract 11.3.15): every patched disc file is checked now, before the guest
+     * runs. A run that asked for the patches never goes on without them: not when one is refused,
+     * and not when the line that asked was (Ace is off for that run). */
+    {
+        const char *line = getenv("SR_ACE");
+        const int wanted = ace_effective()->files;
+        const int patched = sr_file_patches_start(wanted);
+        if (!g_ace_on && line && strstr(line, "files=patch")) {
+            fprintf(stderr, "ENHANCEMENT_DATA_MISMATCH: the launch line that asks for files=patch was "
+                            "refused; the run stops here\n");
+            return 1;
+        }
+        if (patched < 0) {
+            fprintf(stderr, "ENHANCEMENT_DATA_MISMATCH: the run stops here\n");
+            return 1;
+        }
+        if (patched > 0) ace_confirm(ACE_FEATURE_FILES);
+    }
     sr_driver_boot_event("BOOT_EVENT phase=runtime_registered entry=0x%08x", entry);
     /* "none" as the out path disables tracing -- much faster for HLE bring-up, where the goal
      * is to reach the next unimplemented import rather than diff a trace. */
@@ -930,7 +1106,7 @@ have_image:;
          * wrapper whose first instruction is a syscall the analyzer treats as a HLE boundary).
          * A title configuration may name that module-start address; with no configured
          * fallback there is nothing generic to try, so the existing failure path stands. */
-        uint32_t fallback = sr_title_config_fallback_entry();
+        uint32_t fallback = sr_vsh_model ? 0u : sr_title_config_fallback_entry();
         if (!fallback) {
             fprintf(stderr, "no recompiled function at entry 0x%08x "
                             "(no title fallback entry is configured)\n", entry);
@@ -946,6 +1122,8 @@ have_image:;
         s.pc = entry;
     }
 
+    driver_log_authentic_limits();
+
     /* Cold extracted-data census: prepare BEFORE the GUI, the scheduler, or any
      * direct guest invocation exists. This is the last safe point -- title and
      * runtime configuration are final here (image loaded, sr_register_all done,
@@ -958,7 +1136,7 @@ have_image:;
     sr_driver_boot_event("BOOT_EVENT phase=index_prepare_end state=%d ready=%zu",
             data_state, sr_host_data_entry_count());
 
-    int use_sched = 0;
+    int use_sched = sr_vsh_model != SR_VSH_NONE;
     int gui_requested = 0;
     /* Set when the run without the scheduler stopped at an HLE stop (an unsupported import,
      * a guest fault, the libfont start-up stop): each longjmps to g_hle_jmp. */
@@ -969,12 +1147,15 @@ have_image:;
     for (int i = 1; i < argc; i++) if (strcmp(argv[i], "--sched") == 0) use_sched = 1;
     for (int i = 1; i < argc; i++) if (strcmp(argv[i], "--gui") == 0) {
         char caption[SR_WINDOW_TITLE_CAP];
-        sr_window_title_format(getenv("SR_GAME_TITLE"), caption, sizeof(caption));
+        char game_title[SR_WINDOW_TITLE_GAME_MAX + 1];
+        (void)sr_window_title_from_env(game_title, sizeof(game_title));
+        sr_window_title_format(game_title, caption, sizeof(caption));
         gui_init(caption);
         gui_requested = 1;
         use_sched = 1;
     }
 
+    if (!sr_cheats_patch_ready()) return 2;
     if (gui_headless_acceptance_requested() &&
         (!gui_requested || !gui_headless_acceptance_ready())) {
         sr_driver_boot_event("BOOT_EVENT phase=headless_acceptance status=FAIL reason=window_presenter_unavailable");
@@ -994,6 +1175,7 @@ have_image:;
         driver_run_teardown();
         return driver_run_end(2, "no presenter could open the game window");
     }
+    sr_mods_start();
     /* An acceptance launch ends the scheduler once its requested frames were presented; a
      * quit or a finished GE capture ends it the same way, at a scheduler boundary. */
     if (use_sched) {
@@ -1004,10 +1186,15 @@ have_image:;
         s_driver_pause_host.enter = gui_pause_enter;
         s_driver_pause_host.frame = gui_pause_frame;
         s_driver_pause_host.leave = gui_pause_leave;
+        s_driver_pause_host.game_goes_on = sr_net_in_room;   /* the menu over the running game (#5853) */
+        s_driver_pause_host.menu_open = gui_running_menu_open;
+        s_driver_pause_host.menu_frame = gui_running_menu_frame;
+        s_driver_pause_host.online_session = driver_rooms_possible;
 #ifdef SR_SDL3VK
         s_driver_pause_host.backgrounded = sdl3vk_app_backgrounded;
         s_driver_pause_host.drain = gui_pump;
         s_driver_pause_host.take_away_periods = sdl3vk_take_away_periods;
+        s_driver_pause_host.take_shown = sdl3vk_take_shown;
 #endif
     }
     sr_sched_pause_host = &s_driver_pause_host;
@@ -1034,6 +1221,19 @@ have_image:;
          * program keeps the open device. A run without the scheduler (below) opens the device
          * at its first audio call. */
         (void)sr_audio_init();
+#ifdef SR_SDL3VK
+        /* SR_DIRECT_STATE=1 (state_direct.h): the scheduler saves or loads the running guest. The
+         * headless gate and this file's own harnesses build without the subsystems it holds. */
+        sr_direct_state_install(1);
+#endif
+#ifdef NK_PORT_API
+        /* A port's own code (nk_port.h) starts here, once: every check of the start has passed and the
+         * game's first thread runs next. A replacement program (LoadExec) doesn't start it again. */
+        if (nk_port_run_start() != 0) {
+            driver_run_teardown();
+            return driver_run_end(2, "the port's own code refused to start");
+        }
+#endif
         for (;;) {
             sr_driver_boot_event("BOOT_EVENT phase=guest_start mode=scheduler entry=0x%08x", entry);
             /* No entry thread (the title's module_start parameters refused): nothing ran, so
@@ -1093,7 +1293,7 @@ have_image:;
                 break;
             }
             memset(&s, 0, sizeof(s));
-            sr_vfpu_thread_ctrl_init(&s);
+            sr_thread_ctrl_init(&s);
             if (!sr_driver_seed_loadexec_arguments(&s, &request, next_entry, next_gp)) {
                 sr_hle_loadexec_release(&request);
                 run_refusal = "LoadExec could not pass the replacement its arguments";
@@ -1109,6 +1309,15 @@ have_image:;
          * thread leaves before the teardown (#4275). */
         sched_host_thread_end();
     } else {
+#ifdef NK_PORT_API
+        /* A direct run would play the game without its port and say nothing. */
+        nk_port_refuse_direct_run();
+        driver_run_teardown();
+        return driver_run_end(2, "a port's own code needs a run with the scheduler");
+#endif
+#ifdef SR_SDL3VK
+        sr_direct_state_install(0);   /* asked for: the game would start at its beginning and say nothing */
+#endif
         const char *boot_path = getenv("SR_BOOT_PATH");
         if (boot_path && boot_path[0]) {
             /* The block begins at r[5]; start the direct entry below it so its

@@ -11,10 +11,12 @@
  * Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "state_direct.h" /* direct save states: input and GE callbacks (#2146) */
 #if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
 #include "../platform/n3ds/lite_log.h"
 #endif
 #include "../core/nk_shared_helpers.h"
+#include <float.h>
 #include "ge_scene.h"
 #include "nid_names.h"   /* sr_nid_name(): names unknown NIDs in the trap below */
 #include "replay_checkpoint.h" /* sr_replay_pad_skip, sr_replay_pad_sample */
@@ -135,45 +137,28 @@ static int input_read_budget_from_env(uint32_t *out) {
  * stays title-neutral.
  *
  * sr_syscall() is the single point every guest import passes through, so the observation is
- * one store there and one compare here. The ring holds the most recent dispatches; a step
- * matches only an entry newer than the moment the step began, so an event that already
- * happened cannot satisfy a later step. Set when the running step is a WAIT_NID, so a build
- * with no route pays one predictable branch per import. PRESS_UNTIL_NID does not read the ring
- * (see s_route_until_seen). */
-#define ROUTE_NID_RING 64
-static uint32_t s_route_nid_ring[ROUTE_NID_RING];
+ * one compare there. Set while the running step is a WAIT_NID or a PRESS_UNTIL_NID, so a build
+ * with no route pays one predictable branch per import. */
 static unsigned long s_route_nid_pos;      /* total dispatches observed, ever */
-int      s_route_watch_nid;         /* a running WAIT_NID step wants the ring */
+int      s_route_watch_nid;         /* a running step waits for an import */
 static unsigned long s_route_nid_start;    /* dispatch count when that step began */
 
-/* PRESS_UNTIL_NID: the import a running step presses until, and whether the guest has called it
- * since that step was armed. The ring is WAIT_NID's window, and a burst of more than ROUTE_NID_RING
- * imports between two route ticks would push an awaited call out of it, so this step keeps its own
- * flag. route_note_nid sets it; that runs only while the NID watch is on, and a PRESS_UNTIL_NID step
- * turns the watch on when it arms, so the two agree. Guest threads are coroutines on the scheduler's
- * host thread (sr_coro.h), so the import hook and the route tick never run at once and the flag needs
- * no lock, as the ring does not. */
-static int      s_route_until_armed;       /* a running PRESS_UNTIL_NID step is waiting */
-static uint32_t s_route_until_nid;         /* the import that step presses until */
-static int      s_route_until_seen;        /* that import was called since the step was armed */
+/* The import a running WAIT_NID or PRESS_UNTIL_NID step waits for, and whether the guest has called
+ * it since that step was armed. A flag of its own, set at the call, so it does not matter how many
+ * imports the guest makes before the next route tick: Hot Shots Tennis makes about 62 per VBLANK,
+ * and a look back over the last 64 at each tick missed some of the calls it waited for.
+ * route_note_nid sets it; that runs only while the NID watch is on, and both steps turn the watch
+ * on when they arm. Guest threads are coroutines on the scheduler's host thread (sr_coro.h), so the
+ * import hook and the route tick never run at once and the flag needs no lock. */
+static int      s_route_await_armed;       /* a running step is waiting */
+static uint32_t s_route_await_nid;         /* the import it waits for */
+static int      s_route_await_seen;        /* that import was called since the step was armed */
 
-/* The one place the ring is written, so the dispatcher's gate and the selftest's feed are
- * the same code. The PRESS_UNTIL_NID flag is set here for the same reason. */
+/* The one place the flag is set, so the dispatcher's gate and the selftest's feed are the same
+ * code. */
 void route_note_nid(uint32_t nid) {
-    s_route_nid_ring[s_route_nid_pos % ROUTE_NID_RING] = nid;
     s_route_nid_pos++;
-    if (s_route_until_armed && nid == s_route_until_nid) s_route_until_seen = 1;
-}
-
-/* Has the guest called `nid` since the running step began? */
-static int route_nid_since(uint32_t nid) {
-    unsigned long seen = s_route_nid_pos - s_route_nid_start;
-    if (seen > ROUTE_NID_RING) seen = ROUTE_NID_RING;
-    for (unsigned long i = 0; i < seen; i++) {
-        unsigned long idx = s_route_nid_pos - 1 - i;
-        if (s_route_nid_ring[idx % ROUTE_NID_RING] == nid) return 1;
-    }
-    return 0;
+    if (s_route_await_armed && nid == s_route_await_nid) s_route_await_seen = 1;
 }
 
 static void route_nid_watch(int on) {
@@ -181,13 +166,13 @@ static void route_nid_watch(int on) {
     s_route_nid_start = s_route_nid_pos;
 }
 
-/* Arm the PRESS_UNTIL_NID flag for the step that is starting (`on` set, `nid` its import), or
- * clear it when a step begins or ends without one. Arming resets the flag, so a call made before
- * the step began, or during an earlier step, never counts. */
-static void route_until_nid_arm(int on, uint32_t nid) {
-    s_route_until_armed = on;
-    s_route_until_nid = nid;
-    s_route_until_seen = 0;
+/* Arm the flag for the WAIT_NID or PRESS_UNTIL_NID step that is starting (`on` set, `nid` its
+ * import), or clear it when a step begins or ends without one. Arming resets the flag, so a call
+ * made before the step began, or during an earlier step, never counts. */
+static void route_await_nid_arm(int on, uint32_t nid) {
+    s_route_await_armed = on;
+    s_route_await_nid = nid;
+    s_route_await_seen = 0;
 }
 
 /* The SR_AUDIOSTAT statistics that both _Exit paths print before they finalise the SR_AUDIODUMP
@@ -247,7 +232,11 @@ void hle_exit_close_audio_dump(void) {
  * label is one token ([a-z0-9_]+): it is the reason= value of the space-separated key=value
  * PSMF_AV_PRESENT_FINAL and MPEG_PICTURES lines. reason is the sentence the recording's
  * run_end="..." field quotes. */
+void (*sr_run_end_note)(void);
 _Noreturn void sr_run_end(int status, const char *label, const char *reason) {
+    ge_thread_gate(GE_THREAD_WAIT_END);
+    if (sr_run_end_note) sr_run_end_note();   /* what an exit handler would have said */
+    sr_cosim_finish();
 #if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
     nk_lite_exit_reason(label, status != 0);
 #endif
@@ -281,7 +270,7 @@ static void route_fail(const char *fmt, ...) {
     va_list ap;
     s_route_state = ROUTE_FAILED;
     route_nid_watch(0);
-    route_until_nid_arm(0, 0u);
+    route_await_nid_arm(0, 0u);
     fputs("ROUTE_FAIL: ", stderr);
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
@@ -979,7 +968,7 @@ void sr_route_reset(void) {
     s_route_while_seen = 0;
     s_route_last_attempt = 0;
     s_route_have_attempt = 0;
-    route_until_nid_arm(0, 0u);
+    route_await_nid_arm(0, 0u);
     s_route_loaded = 0;
     sr_input_reset(&s_input);
     s_route_legacy_nseg = s_route_legacy_pos = s_route_legacy_reported = 0;
@@ -999,7 +988,7 @@ int sr_route_load(const char *path) {
     s_route_pc = 0;
     s_route_step_started = 0;
     route_file_settings_reset();
-    route_until_nid_arm(0, 0u);
+    route_await_nid_arm(0, 0u);
     s_route_keys = 0;
     s_route_stick_digital_noted = 0;
     s_route_while_seen = 0;
@@ -1235,7 +1224,7 @@ static void route_advance(uint32_t v) {
                             paced, sched_fast_forward_epoch());
     }
     s_route_step_started = 0;
-    route_until_nid_arm(0, 0u);
+    route_await_nid_arm(0, 0u);
 }
 
 /* The repeated press of PRESS_UNTIL / PRESS_WHILE in guest time: `width` samples pressed
@@ -1273,7 +1262,7 @@ uint32_t sr_route_step(uint32_t v, const uint8_t *sig) {
         if (s_route_pc >= s_route_nsteps) {
             s_route_state = ROUTE_DONE;
             route_nid_watch(0);
-            route_until_nid_arm(0, 0u);
+            route_await_nid_arm(0, 0u);
             if (sr_perf_windows_enabled) sr_perf_window_route_done();
             fprintf(stderr, "ROUTE_OK: %d steps completed by vblank %u\n", s_route_nsteps, v);
             return keys;
@@ -1285,7 +1274,8 @@ uint32_t sr_route_step(uint32_t v, const uint8_t *sig) {
             /* The NID watch is armed by the step that wants it, so "called since this step
              * began" is measured from this vblank and not from the start of the route. */
             route_nid_watch(st->op == ROUTE_OP_NID || st->op == ROUTE_OP_UNTIL_NID);
-            route_until_nid_arm(st->op == ROUTE_OP_UNTIL_NID, st->nid);
+            route_await_nid_arm(st->op == ROUTE_OP_NID || st->op == ROUTE_OP_UNTIL_NID,
+                                st->op == ROUTE_OP_NID ? st->b : st->nid);
             /* Input belongs to the step that makes it: a pressing step starts its first
              * segment here, every other step leaves the pad released. */
             if (st->op == ROUTE_OP_PRESS || st->op == ROUTE_OP_UNTIL || st->op == ROUTE_OP_WHILE ||
@@ -1340,7 +1330,7 @@ uint32_t sr_route_step(uint32_t v, const uint8_t *sig) {
              * step began; an import that happened before then does not count (the flag is armed
              * with the step, and route_note_nid sets it only for a call made after that). */
             const char *nm = sr_nid_name(st->nid);
-            if (s_route_until_seen) {
+            if (s_route_await_seen) {
                 fprintf(stderr, "ROUTE: guest called %s (0x%08x) at vblank %u (step %d, after %u "
                                 "vblanks; the press repeated until then)\n",
                         nm ? nm : "an unnamed import", st->nid, v, s_route_pc, el);
@@ -1432,7 +1422,7 @@ uint32_t sr_route_step(uint32_t v, const uint8_t *sig) {
         }
         case ROUTE_OP_NID: {
             const char *nm = sr_nid_name(st->b);
-            if (route_nid_since(st->b)) {
+            if (s_route_await_seen) {
                 fprintf(stderr, "ROUTE: guest called %s (0x%08x) at vblank %u (step %d, after "
                                 "%u vblanks)\n",
                         nm ? nm : "an unnamed import", st->b, v, s_route_pc, el);
@@ -1452,7 +1442,7 @@ uint32_t sr_route_step(uint32_t v, const uint8_t *sig) {
         case ROUTE_OP_END:
             s_route_state = ROUTE_DONE;
             route_nid_watch(0);
-            route_until_nid_arm(0, 0u);
+            route_await_nid_arm(0, 0u);
             if (sr_perf_windows_enabled) sr_perf_window_route_done();
             fprintf(stderr, "ROUTE_OK: %d steps completed by vblank %u\n", s_route_pc + 1, v);
             return keys;
@@ -1550,6 +1540,77 @@ static uint32_t auto_pulse_keys(uint32_t mask, uint32_t period, uint32_t width, 
     return mask;
 }
 
+/* Direct save states (state_direct.h). An input script is a list that starts at boot: a state holds the
+ * place in it and a SHA-256 of the script, so a load goes on with the same script or is refused. */
+int hle_ctrl_state_quiet(char *why, size_t cap) {
+    route_load_once();
+    if (!s_route_learn) return 1;
+    snprintf(why, cap, "a route is being recorded (SR_ROUTE_LEARN)");
+    return 0;
+}
+
+/* All zero without a script. What is read is what runs: the parsed steps, screens and table rows. */
+static void route_digest(uint8_t digest[32]) {
+    memset(digest, 0, 32u);
+    if (s_route_state == ROUTE_OFF) return;
+    const struct { const void *bytes; size_t size; } parts[] = {
+        { s_route_prog, (size_t)s_route_nsteps * sizeof s_route_prog[0] },
+        { s_route_cp, (size_t)s_route_ncp * sizeof s_route_cp[0] },
+        { s_route_legacy, (size_t)s_route_nlegacy * sizeof s_route_legacy[0] },
+        { &s_route_tol, sizeof s_route_tol }, { &s_route_sample_every, sizeof s_route_sample_every },
+        { &s_input_budget, sizeof s_input_budget },
+    };
+    enum { PARTS = sizeof parts / sizeof parts[0] };
+    uint8_t each[PARTS][32];
+    for (size_t i = 0; i < PARTS; i++)
+        sr_vfpu_sha256((const uint8_t *)parts[i].bytes, parts[i].size, each[i]);
+    sr_vfpu_sha256(each[0], sizeof each, digest);
+}
+
+static void route_state_walk(SrStateIo *io) {
+    static const uint8_t none[32];
+    uint8_t digest[32], held[32];
+    route_load_once();
+    route_digest(digest);
+    memcpy(held, digest, sizeof held);
+    sr_state_bytes(io, held, sizeof held);
+    if (!io->failed && memcmp(held, digest, sizeof held) != 0) {
+        sr_state_fail(io, memcmp(held, none, sizeof none) == 0 ? "a pad script (SR_PADSCRIPT) runs here and none did when it was saved" :
+                          memcmp(digest, none, sizeof none) == 0 ? "it was saved with a pad script (SR_PADSCRIPT), and none runs here" :
+                          "the pad script (SR_PADSCRIPT) here is not the one it was saved with");
+        return;
+    }
+    if (io->failed || memcmp(digest, none, sizeof none) == 0) return;
+    SR_STATE_FIELD(io, s_route_state);
+    SR_STATE_FIELD(io, s_route_pc);
+    SR_STATE_FIELD(io, s_route_step_start);
+    SR_STATE_FIELD(io, s_route_step_started);
+    SR_STATE_FIELD(io, s_route_keys);
+    SR_STATE_FIELD(io, s_route_last_attempt);
+    SR_STATE_FIELD(io, s_route_have_attempt);
+    SR_STATE_FIELD(io, s_route_while_seen);
+    SR_STATE_FIELD(io, s_route_seen);
+    SR_STATE_FIELD(io, s_route_legacy_pos);
+    SR_STATE_FIELD(io, s_route_legacy_reported);
+    SR_STATE_FIELD(io, s_route_nid_pos);
+    SR_STATE_FIELD(io, s_route_nid_start);
+    SR_STATE_FIELD(io, s_route_watch_nid);
+    SR_STATE_FIELD(io, s_route_await_armed);
+    SR_STATE_FIELD(io, s_route_await_nid);
+    SR_STATE_FIELD(io, s_route_await_seen);
+    if (!io->failed && (s_route_state <= ROUTE_OFF || s_route_state > ROUTE_FAILED || s_route_pc < 0 ||
+                        s_route_pc > s_route_nsteps || s_route_legacy_pos < 0 ||
+                        s_route_legacy_pos > s_route_legacy_nseg ||
+                        memchr(s_route_seen, 0, sizeof s_route_seen) == NULL))
+        sr_state_fail(io, "a place in the pad script that it has not");
+}
+
+void hle_route_pulse_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_pulse);
+    SR_STATE_FIELD(io, s_live_input_seen);
+    route_state_walk(io);
+}
+
 static uint32_t h_CtrlButtons(void) {
     /* Live keyboard (windowed mode) is OR'd with the auto-input pulse below -- in this headless
      * window environment no key is ever pressed, so without the pulse the intro movie never gets
@@ -1568,7 +1629,7 @@ static uint32_t h_CtrlButtons(void) {
      *
      * The same holds from the first vblank in a real window (gui_interactive()): the pulse
      * starts at vblank 0 and fires for 4 vblanks every 240, so a player who has not yet touched a
-     * key would still be handed a phantom START -- the "Test this PC" demos quit on START and
+     * key would still be handed a phantom START -- the "Test this device" demos quit on START and
      * closed on their first frame (walkthrough B16, reproduced with a plain mouse click). There
      * the pulse runs only when the user named it (SR_PAD, SR_PADPERIOD, SR_PADWIDTH or
      * SR_PADSTART). Headless runs (the offscreen sink, a dummy video driver, an acceptance
@@ -1610,12 +1671,14 @@ static uint32_t h_CtrlButtons(void) {
 
 /* The live host part of a pad sample: the buttons (the window's, OR'd with a route's keys or
  * the headless START pulse, h_CtrlButtons) and, in analog mode, the window's stick as the guest
- * gets it. Digital mode reads the stick centred whatever holds it (measured, see hle.c). The
+ * gets it. *remapped says whether Ace's stick remap shaped that stick. Digital mode reads the
+ * stick centred whatever holds it (measured, see hle.c). The
  * VBLANK latch and late pad sampling's refresh both build their sample from this, so a refreshed
  * sample holds what a latch of the same host input would. */
-static int ctrl_host_sample(uint32_t *buttons, uint8_t *lx, uint8_t *ly) {
+static int ctrl_host_sample(uint32_t *buttons, uint8_t *lx, uint8_t *ly, int *remapped) {
     const int analog = s_ctrl_sampling_mode == 1u;
     int stick_active = 0;
+    *remapped = 0;
     *lx = 128u;
     *ly = 128u;
     if (analog || sched_auto_load_enabled()) {
@@ -1626,12 +1689,13 @@ static int ctrl_host_sample(uint32_t *buttons, uint8_t *lx, uint8_t *ly) {
              * stick only. It does nothing unless the run's line asked for it, so every other run
              * latches the bytes the window gave. A route's stick and a replay's recorded sample
              * are already the guest's bytes and pass through unchanged (sr_ctrl_sample). */
-            if (analog && g_ace_on) ace_stick_sample(lx, ly, gui_stick_dead_zone());
+            if (analog && g_ace_on) *remapped = ace_stick_sample(lx, ly, gui_stick_dead_zone());
         }
 #ifdef SR_HLE_THREAD_SELFTEST
         if (s_ctrl_test_stick) {
             *lx = s_ctrl_test_lx;
             *ly = s_ctrl_test_ly;
+            *remapped = 0;
             stick_active = *lx != 128u || *ly != 128u;
         }
 #endif
@@ -1660,9 +1724,10 @@ void sr_ctrl_sample(void) {
     uint32_t buttons = 0u;
     uint8_t route_lx = 128u, route_ly = 128u;
     int route_stick = s_route_state != ROUTE_OFF && sr_input_stick(&s_input, &route_lx, &route_ly);
-    const int live_input = ctrl_host_sample(&buttons, &lx, &ly);
+    int remapped = 0;   /* the sample's stick is the live one, through Ace's remap */
+    const int live_input = ctrl_host_sample(&buttons, &lx, &ly, &remapped);
     if (s_ctrl_sampling_mode == 1u) {
-        if (route_stick) { lx = route_lx; ly = route_ly; }
+        if (route_stick) { lx = route_lx; ly = route_ly; remapped = 0; }
     } else if (route_stick && !s_route_stick_digital_noted) {
         s_route_stick_digital_noted = 1;
         fprintf(stderr, "ROUTE: vblank %u: a step holds the left stick at %u,%u, but the guest samples "
@@ -1683,6 +1748,13 @@ void sr_ctrl_sample(void) {
      * lets one dialog run at a time, so one press cannot answer two. */
     const int dialog_took_sample = sr_dialog_ui_active();
     sr_dialog_ui_pad(scripted_keys, pulses);
+    if (sr_dialog_ui_msg_scrolls()) {
+        /* A long message moves with the stick too (#5931), also in a game that reads none. */
+        uint8_t stick_x = lx, stick_y = ly;
+        if (route_stick) stick_y = route_ly;
+        else if (s_ctrl_sampling_mode != 1u && gui_on()) gui_analog(&stick_x, &stick_y);
+        sr_dialog_ui_scroll_held(buttons, stick_y);
+    }
     /* The keyboard owns every sample taken while it is open, including the one whose press
      * confirms or cancels it: that press closed the dialog and must not reach the title as a
      * START or CIRCLE. Masking the pad while the keyboard is open is a project choice, not yet
@@ -1710,9 +1782,13 @@ void sr_ctrl_sample(void) {
         refresh_taps = ctrl_unread_refresh_taps();
     }
     buttons |= refresh_taps;
+    /* So does a tap no guest call was handed yet: every sample of a catch-up has it (#5637). */
+    if (keyboard_took_sample) ctrl_taps_drop();
+    const uint32_t unread_taps = ctrl_unread_taps();
+    buttons |= unread_taps;
     /* The sample is final here: SR_RECORD writes it down and SR_REPLAY hands back the recorded
      * one, before anything below reads it (replay_checkpoint.h). */
-    sr_replay_pad_sample(&buttons, &lx, &ly, &keyboard_took_sample);
+    if (sr_replay_pad_sample(&buttons, &lx, &ly, &keyboard_took_sample)) remapped = 0;
     sched_auto_load_input(live_input || buttons || lx != 128u || ly != 128u ||
                           (route_stick && (route_lx != 128u || route_ly != 128u)) ||
                           keyboard_took_sample || pulses);
@@ -1739,12 +1815,15 @@ void sr_ctrl_sample(void) {
      * the VBLANK itself latches none. */
     if (s_ctrl_sampling_cycle) ctrl_cycle_catch_up();
     s_ctrl_live = (CtrlSample){ buttons, 0u, lx, ly, input_id };
+    s_ctrl_live_remapped = remapped;   /* counted when a guest sample takes it (hle_input.c) */
     /* Host-side only (late pad sampling, ace.h): when the host input behind this sample was
      * polled, whether the keyboard took it, and the buttons it carries from the pulses consumed
      * here, which a refresh of this sample must keep. */
     s_ctrl_live_poll_ns = gui_on() ? gui_input_poll_ns() : sched_host_now_ns();
     s_ctrl_live_keyboard = keyboard_took_sample;
-    s_ctrl_live_taps = (gui_on() ? buttons & gui_consume_button_pulses() : 0u) | refresh_taps;
+    const uint32_t new_taps = (gui_on() ? buttons & gui_consume_button_pulses() : 0u) | refresh_taps;
+    s_ctrl_live_taps = new_taps | unread_taps;
+    ctrl_taps_latched(new_taps, sched_vblank_more_owed());
     if (s_ctrl_sampling_cycle) return;
     /* Stamped with the low 32 bits of the guest microsecond clock at latch. */
     ctrl_push(&s_ctrl_live, (uint32_t)sched_vtime_us());
@@ -1912,8 +1991,8 @@ uint32_t sr_display_vcount(void) { return s_vcount; }
  * `<label> <type> <address> [<offset>...]`: start at <address>, and for each <offset> read the
  * guest word there as a pointer and add <offset>. <type> is u8, s8, u16, s16, u32, s32 or f32.
  * At the end of every serviced vblank one CSV row `vblank,<value>...` is appended to
- * SR_SAMPLE_OUT (default samples.csv); a value whose pointer chain leaves readable guest
- * memory is left empty. A spec the reader cannot use stops the run before it starts. Unset,
+ * SR_SAMPLE_OUT (default samples.csv); a value is left empty when any of its reads leaves
+ * readable guest memory or touches VRAM, which could make the renderer read the GPU back. A spec the reader cannot use stops the run before it starts. Unset,
  * nothing is read or written. */
 enum { HLE_SAMPLE_MAX = 32, HLE_SAMPLE_MAX_OFFSETS = 6 };
 typedef struct {
@@ -1999,11 +2078,14 @@ void hle_state_sample_vblank(uint32_t vcount) {
         uint32_t addr = sample->base;
         int ok = 1;
         for (int k = 0; ok && k < sample->offset_count; k++) {
-            ok = sr_guest_span_readable(addr, 4u);
+            ok = sr_guest_span_readable(addr, 4u) && !sr_vram_cpu_span_touches(addr, 4u);
             if (ok) addr = MEM_R32(addr) + sample->offsets[k];
         }
         uint32_t width = sample->type[1] == '8' ? 1u : sample->type[1] == '1' ? 2u : 4u;
-        if (!ok || !sr_guest_span_readable(addr, width)) { fputc(',', s_sample_out); continue; }
+        if (!ok || !sr_guest_span_readable(addr, width) || sr_vram_cpu_span_touches(addr, width)) {
+            fputc(',', s_sample_out);
+            continue;
+        }
         if (strcmp(sample->type, "u8") == 0) fprintf(s_sample_out, ",%u", (unsigned)MEM_R8(addr));
         else if (strcmp(sample->type, "s8") == 0) fprintf(s_sample_out, ",%d", (int)(int8_t)MEM_R8(addr));
         else if (strcmp(sample->type, "u16") == 0) fprintf(s_sample_out, ",%u", (unsigned)MEM_R16(addr));
@@ -2027,13 +2109,335 @@ void hle_state_sample_close(void) {
     }
 }
 
+/* SR_DEBUG_COMMANDS=<file>: read-only debug commands for a running game (#2809,
+ * docs/DEBUGGING.md, "Looking at guest memory while the game runs"). The file is read as it
+ * grows: each complete line added to it runs once, at the end of the next serviced vblank. No
+ * command writes guest state. Results go to logs/debug_commands.txt and dumps to
+ * logs/debug-<name>.bin, never to stderr, because a game's log can reach a problem report and
+ * guest memory must not. A command that cannot run says why there and the run goes on. Unset,
+ * nothing is read or written. */
+enum { HLE_DEBUG_LINE_MAX = 256, HLE_DEBUG_TOKENS = 6, HLE_DEBUG_SHOWN = 32 };
+#define HLE_DEBUG_LOG "logs/debug_commands.txt"
+typedef struct {
+    char name[4];
+    uint32_t width;
+    double min, max;
+} HleDebugType;
+static const HleDebugType s_debug_types[] = {
+    {"u8", 1u, 0.0, 255.0},          {"s8", 1u, -128.0, 127.0},
+    {"u16", 2u, 0.0, 65535.0},       {"s16", 2u, -32768.0, 32767.0},
+    {"u32", 4u, 0.0, 4294967295.0},  {"s32", 4u, -2147483648.0, 2147483647.0},
+    {"f32", 4u, -FLT_MAX, FLT_MAX},
+};
+static struct {
+    int state;                 /* 0 not configured, 1 reading, -1 off */
+    const char *path;
+    FILE *log;
+    long offset;               /* bytes of the command file already read */
+    char line[HLE_DEBUG_LINE_MAX];
+    size_t length;
+    int unusable;              /* the line being read is too long or not plain ASCII */
+    /* The last find: the values it saw and one bit per value that still matches. */
+    const HleDebugType *type;
+    uint32_t start, count;
+    uint8_t *seen, *matches;
+} s_debug_cmd;
+
+/* Every type is exact in a double. Guest memory is little-endian on every host. */
+static double debug_value(const HleDebugType *type, const uint8_t *bytes) {
+    uint32_t raw = 0u;
+    for (uint32_t i = 0; i < type->width; i++) raw |= (uint32_t)bytes[i] << (8u * i);
+    if (type->name[0] == 'f') {
+        float value;
+        memcpy(&value, &raw, sizeof value);
+        return (double)value;
+    }
+    if (type->name[0] == 'u') return (double)raw;
+    return type->width == 1u ? (double)(int8_t)raw
+         : type->width == 2u ? (double)(int16_t)raw : (double)(int32_t)raw;
+}
+
+static int debug_number(const char *text, uint32_t *out) {
+    char *end = NULL;
+    errno = 0;
+    unsigned long long value = strtoull(text, &end, 0);
+    if (text[0] < '0' || text[0] > '9' || *end || errno || value > UINT32_MAX) return 0;
+    *out = (uint32_t)value;
+    return 1;
+}
+
+static int debug_typed_value(const HleDebugType *type, const char *text, double *out) {
+    char *end = NULL;
+    double value;
+    errno = 0;
+    if (type->name[0] == 'f') {
+        value = strtod(text, &end);
+        if (value >= type->min && value <= type->max) value = (double)(float)value;
+    } else {
+        value = (double)strtoll(text, &end, 0);
+    }
+    if (end == text || *end || errno || !(value >= type->min && value <= type->max)) return 0;
+    *out = value;
+    return 1;
+}
+
+static const HleDebugType *debug_type(const char *name) {
+    for (size_t i = 0; i < sizeof s_debug_types / sizeof s_debug_types[0]; i++)
+        if (strcmp(name, s_debug_types[i].name) == 0) return &s_debug_types[i];
+    return NULL;
+}
+
+/* A host copy of guest bytes, or NULL after naming the reason in the log. */
+static uint8_t *debug_copy(uint32_t address, uint32_t length) {
+    if (length == 0u || !sr_inrange_n(address, length)) {
+        fprintf(s_debug_cmd.log, "  error: 0x%08x to 0x%08llx is not readable guest memory\n",
+                (unsigned)address, (unsigned long long)address + length);
+        return NULL;
+    }
+    uint8_t *copy = malloc(length);
+    if (!copy || !sr_guest_copy_in(copy, address, length)) {
+        fprintf(s_debug_cmd.log, "  error: %u bytes could not be copied\n", (unsigned)length);
+        free(copy);
+        return NULL;
+    }
+    return copy;
+}
+
+static void debug_print_value(uint32_t address, const HleDebugType *type, const uint8_t *bytes) {
+    fprintf(s_debug_cmd.log, "  0x%08x %s %.9g 0x", (unsigned)address, type->name,
+            debug_value(type, bytes));
+    for (uint32_t i = type->width; i > 0u; i--) fprintf(s_debug_cmd.log, "%02x", bytes[i - 1u]);
+    fputc('\n', s_debug_cmd.log);
+}
+
+static void debug_find_forget(void) {
+    free(s_debug_cmd.seen);
+    free(s_debug_cmd.matches);
+    s_debug_cmd.seen = s_debug_cmd.matches = NULL;
+    s_debug_cmd.count = 0u;
+}
+
+/* Prints how many values still match and the first of them. */
+static void debug_find_report(void) {
+    uint32_t matches = 0u;
+    const HleDebugType *type = s_debug_cmd.type;
+    for (uint32_t i = 0; i < s_debug_cmd.count; i++) {
+        if (!(s_debug_cmd.matches[i / 8u] >> (i % 8u) & 1u)) continue;
+        if (matches++ < HLE_DEBUG_SHOWN)
+            debug_print_value(s_debug_cmd.start + i * type->width, type,
+                              s_debug_cmd.seen + (size_t)i * type->width);
+    }
+    fprintf(s_debug_cmd.log, "  matches: %u%s\n", (unsigned)matches,
+            matches > HLE_DEBUG_SHOWN ? " (the first 32 are listed)" : "");
+}
+
+static const char *debug_find(char **tokens, int count) {
+    const HleDebugType *type = count == 5 ? debug_type(tokens[1]) : NULL;
+    uint32_t address, length;
+    double wanted = 0.0;
+    if (!type) return "expected find <type> <value|any> <address> <length>";
+    int any = strcmp(tokens[2], "any") == 0;
+    if (!any && !debug_typed_value(type, tokens[2], &wanted)) return "the value does not fit the type";
+    if (!debug_number(tokens[3], &address) || !debug_number(tokens[4], &length) ||
+        address % type->width || length < type->width)
+        return "the address must be aligned to the type, and the length hold one value";
+    length -= length % type->width;
+    uint8_t *seen = debug_copy(address, length);
+    if (!seen) return NULL;
+    uint32_t values = length / type->width;
+    uint8_t *matches = calloc(values / 8u + 1u, 1u);
+    if (!matches) {
+        free(seen);
+        return "not enough memory";
+    }
+    for (uint32_t i = 0; i < values; i++)
+        if (any || debug_value(type, seen + (size_t)i * type->width) == wanted)
+            matches[i / 8u] |= (uint8_t)(1u << (i % 8u));
+    debug_find_forget();
+    s_debug_cmd.type = type;
+    s_debug_cmd.start = address;
+    s_debug_cmd.count = values;
+    s_debug_cmd.seen = seen;
+    s_debug_cmd.matches = matches;
+    debug_find_report();
+    return NULL;
+}
+
+/* Keeps the matches whose value now compares as asked with the value the last find or compare
+ * saw, or equals the given value. */
+static const char *debug_compare(char **tokens, int count) {
+    enum { SAME, CHANGED, LESS, GREATER, VALUE } how;
+    const HleDebugType *type = s_debug_cmd.type;
+    double wanted = 0.0;
+    if (count != 2) return "expected compare <same|changed|less|greater|value>";
+    if (!s_debug_cmd.seen) return "nothing to compare: run find first";
+    if (strcmp(tokens[1], "same") == 0) how = SAME;
+    else if (strcmp(tokens[1], "changed") == 0) how = CHANGED;
+    else if (strcmp(tokens[1], "less") == 0) how = LESS;
+    else if (strcmp(tokens[1], "greater") == 0) how = GREATER;
+    else if (debug_typed_value(type, tokens[1], &wanted)) how = VALUE;
+    else return "expected compare <same|changed|less|greater|value>";
+    uint8_t *now = debug_copy(s_debug_cmd.start, s_debug_cmd.count * type->width);
+    if (!now) return NULL;
+    for (uint32_t i = 0; i < s_debug_cmd.count; i++) {
+        const uint8_t *new_bytes = now + (size_t)i * type->width;
+        const uint8_t *old_bytes = s_debug_cmd.seen + (size_t)i * type->width;
+        int same = memcmp(new_bytes, old_bytes, type->width) == 0;
+        double value = debug_value(type, new_bytes), old = debug_value(type, old_bytes);
+        int keep = how == SAME ? same : how == CHANGED ? !same
+                 : how == LESS ? value < old : how == GREATER ? value > old : value == wanted;
+        if (!keep) s_debug_cmd.matches[i / 8u] &= (uint8_t)~(1u << (i % 8u));
+    }
+    free(s_debug_cmd.seen);
+    s_debug_cmd.seen = now;
+    debug_find_report();
+    return NULL;
+}
+
+static const char *debug_peek(char **tokens, int count) {
+    const HleDebugType *type = count == 3 || count == 4 ? debug_type(tokens[1]) : NULL;
+    uint32_t address, values = 1u;
+    if (!type) return "expected peek <type> <address> [<count>]";
+    if (!debug_number(tokens[2], &address) || address % type->width)
+        return "the address must be aligned to the type";
+    if (count == 4 && (!debug_number(tokens[3], &values) || values == 0u || values > 256u))
+        return "the count must be 1 to 256";
+    uint8_t *bytes = debug_copy(address, values * type->width);
+    if (!bytes) return NULL;
+    for (uint32_t i = 0; i < values; i++)
+        debug_print_value(address + i * type->width, type, bytes + (size_t)i * type->width);
+    free(bytes);
+    return NULL;
+}
+
+static const char *debug_dump(char **tokens, int count) {
+    uint32_t address, length;
+    char path[96];
+    if (count != 4 || !debug_number(tokens[1], &address) || !debug_number(tokens[2], &length))
+        return "expected dump <address> <length> <name>";
+    /* The name is one file name in the logs folder, whatever the command says. */
+    size_t named = strspn(tokens[3], "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-");
+    if (tokens[3][named] || named > 48u) return "the name may hold only letters, digits, - and _ (at most 48)";
+    snprintf(path, sizeof path, "logs/debug-%s.bin", tokens[3]);
+    FILE *out = fopen(path, "rb");
+    if (out) {
+        fclose(out);
+        return "that dump exists already; choose another name";
+    }
+    uint8_t *bytes = debug_copy(address, length);
+    if (!bytes) return NULL;
+    out = fopen(path, "wb");
+    int written = out && fwrite(bytes, 1, length, out) == length;
+    if (out && fclose(out) != 0) written = 0;
+    free(bytes);
+    if (!written) return "the dump could not be written";
+    fprintf(s_debug_cmd.log, "  wrote %u bytes to %s\n", (unsigned)length, path);
+    return NULL;
+}
+
+static const char *debug_watch(char **tokens, int count) {
+    uint32_t address, length;
+    if (count != 3 || !debug_number(tokens[1], &address) || !debug_number(tokens[2], &length))
+        return "expected watch <address> <length>";
+    int moved = sr_watch_repoint(address, length);
+    if (moved == 0) return "no watch is armed: start the run with SR_WATCH";
+    if (moved == -2) return "SR_FLIGHT records the watch, and a recording holds one range";
+    if (moved < 0) return "the watch cannot hold that range";
+    fprintf(s_debug_cmd.log, "  the watch covers 0x%08x to 0x%08llx\n", (unsigned)address,
+            (unsigned long long)address + length);
+    return NULL;
+}
+
+static void debug_run_line(uint32_t vcount) {
+    static const struct {
+        const char *name;
+        const char *(*run)(char **tokens, int count);
+    } commands[] = {{"find", debug_find}, {"compare", debug_compare}, {"peek", debug_peek},
+                    {"dump", debug_dump}, {"watch", debug_watch}};
+    const char *error = "unknown command; expected find, compare, peek, dump or watch";
+    char *tokens[HLE_DEBUG_TOKENS];
+    int count = 0;
+    s_debug_cmd.line[s_debug_cmd.length] = '\0';
+    if (s_debug_cmd.unusable) {
+        fprintf(s_debug_cmd.log, "vblank %u: a line was not run\n", (unsigned)vcount);
+        error = "it is longer than 255 characters or not plain ASCII text";
+    } else {
+        char *hash = strchr(s_debug_cmd.line, '#');
+        if (hash) *hash = '\0';
+        if (!s_debug_cmd.line[strspn(s_debug_cmd.line, " \t")]) return;
+        fprintf(s_debug_cmd.log, "vblank %u: %s\n", (unsigned)vcount, s_debug_cmd.line);
+        for (char *t = strtok(s_debug_cmd.line, " \t"); t && count < HLE_DEBUG_TOKENS;
+             t = strtok(NULL, " \t"))
+            tokens[count++] = t;
+        for (size_t i = 0; i < sizeof commands / sizeof commands[0]; i++)
+            if (strcmp(tokens[0], commands[i].name) == 0) error = commands[i].run(tokens, count);
+    }
+    if (error) fprintf(s_debug_cmd.log, "  error: %s\n", error);
+    fflush(s_debug_cmd.log);
+}
+
+static void debug_commands_open(void) {
+    s_debug_cmd.state = -1;
+    const char *path = getenv("SR_DEBUG_COMMANDS");
+    if (!path || !path[0]) return;
+    const char *why = NULL;
+    FILE *in = fopen(path, "rb");
+    if (in) fclose(in);
+    else why = "the command file cannot be read";
+    if (!why && (!nk_platform_mkdir_p("logs") || !(s_debug_cmd.log = fopen(HLE_DEBUG_LOG, "w"))))
+        why = HLE_DEBUG_LOG " cannot be written";
+    if (why) {
+        fprintf(stderr, "SR_DEBUG_COMMANDS: %s; the run stops here\n", why);
+        sr_run_end(2, "debug_commands_refused", "SR_DEBUG_COMMANDS was refused");
+    }
+    s_debug_cmd.path = path;
+    s_debug_cmd.state = 1;
+    fprintf(stderr, "SR_DEBUG_COMMANDS: reading commands; results go to " HLE_DEBUG_LOG "\n");
+}
+
+void hle_debug_commands_vblank(uint32_t vcount) {
+    if (s_debug_cmd.state == 0) debug_commands_open();
+    if (s_debug_cmd.state < 0) return;
+    /* Opened anew each time, so a buffer never answers for a file that was replaced. One that
+     * cannot be opened now, say while an editor saves it, is read at a later vblank. */
+    FILE *in = fopen(s_debug_cmd.path, "rb");
+    if (!in) return;
+    long size = fseek(in, 0, SEEK_END) == 0 ? ftell(in) : -1;
+    if (size >= 0 && size < s_debug_cmd.offset) {   /* shorter than what was read: a new file */
+        s_debug_cmd.offset = 0;
+        s_debug_cmd.length = 0u;
+        s_debug_cmd.unusable = 0;
+    }
+    if (size > s_debug_cmd.offset && fseek(in, s_debug_cmd.offset, SEEK_SET) == 0) {
+        int ch;
+        while (s_debug_cmd.offset < size && (ch = getc(in)) != EOF) {
+            s_debug_cmd.offset++;
+            if (ch == '\n') {
+                debug_run_line(vcount);
+                s_debug_cmd.length = 0u;
+                s_debug_cmd.unusable = 0;
+            } else if (ch == '\r') {
+                continue;
+            } else if (((ch >= 0x20 && ch < 0x7f) || ch == '\t') &&
+                       s_debug_cmd.length + 1u < sizeof s_debug_cmd.line) {
+                s_debug_cmd.line[s_debug_cmd.length++] = (char)ch;
+            } else {
+                s_debug_cmd.unusable = 1;
+            }
+        }
+    }
+    fclose(in);
+}
+
 /* 60 FPS logic speed (docs/ENHANCEMENT_CONTRACT.md section 9.5). An enhancement build with
- * the toggle on registers its logic-update counter. Once a second the runtime compares it with
- * the previous second: logic that runs but stays under 57 updates for three seconds in a row
- * plays slower than the original game (its per-update steps were halved), so it is reported
- * on stderr and through sr_enhancement_logic_slowed() for the presenter to show. A second with
- * no update at all (a load, a pause) is not a slowdown and clears the state. */
-enum { HLE_ENH_SLOW_BELOW = 57, HLE_ENH_SLOW_SECONDS = 3 };
+ * the toggle on registers its logic-update counter. Every 60 guest VBLANKs (about a second at normal
+ * speed, a third of one in fast forward) the runtime counts the updates of that window: logic that
+ * runs but stays under 57 for three windows in a row plays slower than the original game (its
+ * per-update steps were halved), so it is reported on stderr and through
+ * sr_enhancement_logic_slowed() for the presenter to show. The game falls behind its own VBLANKs,
+ * not the host's clock, so this is no rate per real second (#4293). A window with no update at all
+ * (a load, a pause) is not a slowdown and clears the state. */
+enum { HLE_ENH_WINDOW = 60, HLE_ENH_SLOW_BELOW = 57, HLE_ENH_SLOW_WINDOWS = 3 };
 static const volatile uint32_t *s_enh_updates;
 #ifdef SR_SDL3VK
 /* Guest thread only. Data-only timing packages register a counter too, but never begin
@@ -2047,8 +2451,8 @@ static uint32_t s_enh_hud_last;
 #endif
 static uint32_t s_enh_updates_last;
 static uint32_t s_enh_vblank_mark;
-static uint32_t s_enh_slow_seconds;
-static atomic_uint s_enh_slow_rate;   /* updates in the last second while slowed, else 0 */
+static uint32_t s_enh_slow_windows;
+static atomic_uint s_enh_slow_rate;   /* updates per 60 VBLANKs while slowed, else 0 */
 
 /* Late pad sampling (docs/ENHANCEMENT_CONTRACT.md section 11.3.9, ace.h). The generated update
  * boundary calls sr_enhancement_update_begin() once per logic update while 60 FPS game logic is
@@ -2068,6 +2472,7 @@ static atomic_uint s_enh_slow_rate;   /* updates in the last second while slowed
 static uint32_t s_pad_update_uid;   /* the thread that passed the boundary; 0: no update open */
 static uint64_t s_pad_update_pauses;   /* sched_pause_count() at that boundary */
 static uint32_t s_pad_update_speed;    /* sched_fast_forward_speed() at that boundary */
+static uint32_t s_pad_update_epoch;    /* sched_fast_forward_epoch() at that boundary */
 
 /* Whether a refresh could take live input now: a window a person is at (gui_interactive: not
  * the offscreen sink or a headless presenter). ctrl_pulse_would_be_suppressed is the evidence
@@ -2100,13 +2505,15 @@ static int pad_refresh_live(void) {
      * Ace's dead-zone remap (stick=<counts>) applied as the latch applies it. */
     uint32_t buttons = 0u;
     uint8_t lx = 128u, ly = 128u;
-    const int live_input = ctrl_host_sample(&buttons, &lx, &ly);
+    int remapped = 0;
+    const int live_input = ctrl_host_sample(&buttons, &lx, &ly, &remapped);
     const uint64_t poll_ns = gui_input_poll_ns();
     /* The pulses in these buttons go to this sample, as they would to the next one without the
      * part, and it keeps them if it is refreshed again. */
     const uint32_t taps = buttons & gui_consume_button_pulses();
     if (live_input || taps) sched_auto_load_input(1);
     if (!ctrl_refresh_newest(buttons, lx, ly, poll_ns, taps)) return 0;
+    if (remapped) ctrl_refresh_note_remap();
     if (hle_inlog_on())
         fprintf(stderr, "ctrl_refresh: vcount=%u buttons 0x%04x lx=%u ly=%u\n", s_vcount_fwd,
                 s_ctrl_live.btn, lx, ly);
@@ -2127,6 +2534,8 @@ void sr_enhancement_update_begin(void) {
         sr_perf_hud_publish_updates(1, s_enh_hud_total);
     }
 #endif
+    /* Before a late pad hold: a VBLANK the hold runs across is one this update crossed. */
+    if (sr_perf_enabled) sr_perf_update_begin(sched_current_uid());
     if (!ace_pad_requested()) return;
     AcePadPlan *plan = ace_pad_plan();
     const int late = ace_effective()->pad != 0;
@@ -2148,6 +2557,7 @@ void sr_enhancement_update_begin(void) {
                                                   * may overwrite s_pad_update_pauses during the hold */
     s_pad_update_pauses = pauses;
     s_pad_update_speed = sched_fast_forward_speed();
+    s_pad_update_epoch = sched_fast_forward_epoch();
     if (hold >= 1000u) {
         sched_delay_current(hold / 1000u);
         /* A pause that opened and closed during the hold leaves the sample as latched: its input
@@ -2163,18 +2573,36 @@ void sr_enhancement_update_waits(void) {
     const uint32_t uid = sched_current_uid();
     if ((uid ? uid : UINT32_MAX) != s_pad_update_uid) return;
     s_pad_update_uid = 0u;
-    /* A pause, or a change of speed (fast forward on or off), between the boundary and this wait
-     * moved the VBLANK schedule under the update: its host time is neither its cost nor a miss of
+    /* A pause, or a change of speed (fast forward on or off, or both in turn: a return to a fast
+     * speed is a new epoch), between the boundary and this wait moved the VBLANK schedule under
+     * the update: its host time is neither its cost nor a miss of
      * the deadline it had, so the plan drops it (ace_pad_plan_interrupt) and keeps its costs,
      * back-off and margin as they were. */
-    if (sched_pause_count() != s_pad_update_pauses || sched_fast_forward_speed() != s_pad_update_speed) {
+    if (sched_pause_count() != s_pad_update_pauses || sched_fast_forward_speed() != s_pad_update_speed ||
+        sched_fast_forward_epoch() != s_pad_update_epoch) {
         ace_pad_plan_interrupt(ace_pad_plan());
         return;
     }
     (void)ace_pad_plan_wait(ace_pad_plan(), sched_host_now_ns());
 }
 
+/* The logic update in which a guest call was last handed a new button press (contract section
+ * 9.2, runs_on_press). Host state only: nothing the guest reads changes. */
+static uint32_t s_enh_press_update;
+static int s_enh_press_seen;
+
+void sr_enhancement_pad_press_handed(void) {
+    if (!s_enh_updates) return;
+    s_enh_press_update = *s_enh_updates;
+    s_enh_press_seen = 1;
+}
+
+int sr_enhancement_pad_press(void) {
+    return s_enh_press_seen && s_enh_updates && s_enh_press_update == *s_enh_updates;
+}
+
 void sr_enhancement_register_updates(const volatile uint32_t *counter) {
+    s_enh_press_seen = 0;
 #ifdef SR_SDL3VK
     /* Re-registering the same observed counter can legitimately expose a reset to zero. */
     if (counter != s_enh_updates || !g_timing_package_on) s_enh_boundary_seen = 0;
@@ -2191,7 +2619,7 @@ void sr_enhancement_register_updates(const volatile uint32_t *counter) {
     sr_perf_hud_publish_updates(s_enh_boundary_seen, s_enh_boundary_seen ? s_enh_hud_total : 0u);
 #endif
     s_enh_vblank_mark = s_vcount;
-    s_enh_slow_seconds = 0u;
+    s_enh_slow_windows = 0u;
     atomic_store(&s_enh_slow_rate, 0u);
 }
 
@@ -2219,23 +2647,28 @@ int sr_enhancement_logic_slowed(unsigned *rate) {
 }
 
 void hle_enhancement_speed_vblank(uint32_t vcount) {
-    if (!s_enh_updates || vcount - s_enh_vblank_mark < 60u) return;
+    const uint32_t vblanks = vcount - s_enh_vblank_mark;
+    if (!s_enh_updates || vblanks < HLE_ENH_WINDOW) return;
     s_enh_vblank_mark = vcount;
     uint32_t now = *s_enh_updates;
-    uint32_t delta = now - s_enh_updates_last;
+    const uint32_t delta = now - s_enh_updates_last;
     s_enh_updates_last = now;
+    /* A tick after a stall credits several VBLANKs at once, so the window can be longer than 60:
+     * its count is scaled to 60, and stays above 0 when there was an update at all. */
+    unsigned rate = (unsigned)(((uint64_t)delta * HLE_ENH_WINDOW + vblanks / 2u) / vblanks);
+    if (delta && !rate) rate = 1u;
     unsigned was = atomic_load(&s_enh_slow_rate);
-    if (delta > 0u && delta < HLE_ENH_SLOW_BELOW) {
-        if (++s_enh_slow_seconds >= HLE_ENH_SLOW_SECONDS) {
+    if (rate > 0u && rate < HLE_ENH_SLOW_BELOW) {
+        if (++s_enh_slow_windows >= HLE_ENH_SLOW_WINDOWS) {
             if (!was)
-                fprintf(stderr, "ENHANCEMENT_LOGIC_SLOWED: 60 FPS logic is running at %u updates/s; "
-                                "the game plays slower than the original\n", (unsigned)delta);
-            atomic_store(&s_enh_slow_rate, (unsigned)delta);
+                fprintf(stderr, "ENHANCEMENT_LOGIC_SLOWED: 60 FPS logic is running at %u updates per 60 VBLANKs; "
+                                "the game plays slower than the original\n", rate);
+            atomic_store(&s_enh_slow_rate, rate);
         }
         return;
     }
-    if (was) fprintf(stderr, "ENHANCEMENT_LOGIC_SLOWED: cleared (%u updates/s)\n", (unsigned)delta);
-    s_enh_slow_seconds = 0u;
+    if (was) fprintf(stderr, "ENHANCEMENT_LOGIC_SLOWED: cleared (%u updates per 60 VBLANKs)\n", rate);
+    s_enh_slow_windows = 0u;
     atomic_store(&s_enh_slow_rate, 0u);
 }
 
@@ -2244,6 +2677,13 @@ void sr_hle_test_state_sample_vblank(uint32_t vcount) { hle_state_sample_vblank(
 void sr_hle_test_state_sample_reset(void) {
     hle_state_sample_close();
     s_sample_count = -1;
+}
+void sr_hle_test_debug_commands_vblank(uint32_t vcount) { hle_debug_commands_vblank(vcount); }
+/* Forgets the command file, so the next vblank reads SR_DEBUG_COMMANDS again. */
+void sr_hle_test_debug_commands_reset(void) {
+    if (s_debug_cmd.log) fclose(s_debug_cmd.log);
+    debug_find_forget();
+    memset(&s_debug_cmd, 0, sizeof s_debug_cmd);
 }
 void sr_hle_test_enhancement_speed_vblank(uint32_t vcount) { hle_enhancement_speed_vblank(vcount); }
 GeCallback s_ge_cb[16];
@@ -2348,15 +2788,13 @@ unsigned sr_hle_test_ge_finish_reports(int reset) {
 }
 #endif
 
-/* Run the guest's registered finish callback for a completed display list, or log why
- * none ran. The runtime advances no title counter of its own here.
- *
- * The callback is called as finish_func(id, arg) (PSPSDK pspge.h PspGeCallback), where id is
- * the 16-bit argument of the list's FINISH command, not the queue ID: libpspgu's callbackFin
- * passes id & 0xffff on as sceGuFinishId's id. The PSP hands a SIGNAL's argument to the signal
- * callback the same way (PSP-GE-TIMING-001 c4, measured on a PSP-3000); the FINISH id itself
- * is UNMEASURED. A title that marks one kind of frame with its own FINISH id waited forever
- * for a callback that, given the queue ID, never saw it. */
+/* PSP-GE-SIGNAL-002: an unset SDK uses the modern callback ABI. */
+static int ge_old_sdk(void) {
+    const uint32_t sdk = sr_sdkver_get(&g_sdk_version);
+    return sdk != 0u && sdk <= 0x02000010u;
+}
+
+/* user_arg carries the third callback argument through both completion queues. */
 static void ge_finish_callback_run(CpuState *s, uint32_t cbid, uint32_t finish_id, uint32_t user_arg) {
     const size_t cb_max = sizeof(s_ge_cb) / sizeof(s_ge_cb[0]);
     /* sceGeListEnQueue's callback ID is a signed int, and a negative one (the SDK's -1) is a
@@ -2379,11 +2817,7 @@ static void ge_finish_callback_run(CpuState *s, uint32_t cbid, uint32_t finish_i
     if (ge_log_on())
         fprintf(stderr, "GE_FINISH_CB: cbid=%u id=0x%04x fn=0x%08x arg=0x%08x\n",
                 cbid, finish_id, cb->finish_func, cb->finish_arg);
-    /* The callback gets the argument it was registered with (sceGeSetCallback's finish_arg),
-     * 0 included. user_arg is sceGeListEnQueue's optional SceGeListArgs pointer: it is not a
-     * callback argument, and handing it on gave a callback registered with 0 an address. */
-    (void)user_arg;
-    ge_call_guest(s, cb->finish_func, finish_id, cb->finish_arg, cbid);
+    ge_call_guest(s, cb->finish_func, finish_id, cb->finish_arg, user_arg);
     if (ge_log_on())
         fprintf(stderr, "GE_FINISH_CB: callback fn=0x%08x returned\n", cb->finish_func);
 }
@@ -2439,6 +2873,10 @@ static GeFinishRun *ge_finish_run_of(uint32_t owner) {
  *     UNMEASURED: this runtime runs the waiting completions after each owed VBLANK episode, so
  *     between owed VBLANKs, then as a GE interrupt ahead of any due alarm or VTimer, and again
  *     after an alarm or VTimer episode whose handler raised one (scheduler_service_pending()).
+ *     When the masked window itself owes a VBLANK and none was owed before it, the alarms and
+ *     VTimers due at the resume run first, one call each, as a PSP runs an alarm before that
+ *     VBLANK (PSP-HLE-INTR-002); the completions still follow the VBLANK, so they come after
+ *     those timers (scheduler_service_window_timers()).
  * Here the list runs at once inside sceGeListEnQueue, so without this a guest that keeps
  * interrupts off around its own GE queue bookkeeping (enqueue a list, then advance its queue) had
  * the callback run inside that bookkeeping: a callback that runs the same queue again found the
@@ -2482,9 +2920,17 @@ static int s_ge_finish_from_ge_interrupt;
 /* A GE signal handler is running (1 at most), on the thread s_ge_signal_owner: see
  * ge_signal_callback_run below. */
 static int s_ge_signal_depth;
+static int s_ge_old_suspend;
 static uint32_t s_ge_signal_owner;
 
-int ge_finish_masked_pending(void) { return s_ge_finish_masked_count != 0u; }
+int ge_finish_masked_pending(void) { return s_ge_finish_masked_count || ge_signal_masked_pending(); }
+
+/* No GE callback runs, waits or is owed (hle_ge_state_quiet). */
+int hle_ge_finish_state_quiet(void) {
+    for (int i = 0; i < GE_FINISH_RUNS_MAX; i++)
+        if (s_ge_finish_runs[i].active) return 0;
+    return !ge_finish_masked_pending() && s_ge_signal_depth == 0 && !s_ge_finish_from_ge_interrupt;
+}
 
 /* The next ge_finish_callback() is raised by the GE finish interrupt itself (the SR_GE_TIMING=1
  * model's completion service), not by a list that ran to its end inside the guest's own call. */
@@ -2528,6 +2974,7 @@ static void ge_finish_callback_now(CpuState *s, uint32_t cbid, uint32_t finish_i
 /* Run the completions that waited for an interrupt to be taken, in completion order, while the
  * CPU's interrupts stay enabled; a callback that suspends them leaves the rest waiting. */
 void ge_finish_deliver_masked(CpuState *s) {
+    ge_signal_deliver_masked(s);
     /* A GE interrupt handler (a signal handler) is running: when the PSP takes the finish
      * interrupt behind it is not measured, so the run stops by name instead of nesting it. */
     if (s_ge_finish_masked_count && s_ge_signal_depth && s->flow_kind != SR_FLOW_FATAL) {
@@ -2563,6 +3010,7 @@ void sr_hle_test_ge_finish_masked_reset(void) {
 #endif
 
 void ge_finish_callback(CpuState *s, uint32_t cbid, uint32_t finish_id, uint32_t user_arg) {
+    if (ge_old_sdk()) user_arg = 0u;
     const int ge_interrupt = s_ge_finish_from_ge_interrupt;
     s_ge_finish_from_ge_interrupt = 0;
     if ((int32_t)cbid < 0) {
@@ -2570,8 +3018,7 @@ void ge_finish_callback(CpuState *s, uint32_t cbid, uint32_t finish_id, uint32_t
         return;
     }
     if (s_ge_signal_depth) {
-        /* Only the SR_GE_TIMING model's GE interrupt can complete a list while a signal handler
-         * runs (every list call of sceGe stops by name then): see ge_finish_deliver_masked. */
+        /* A finish interrupt must not nest inside the signal handler. */
         (void)hle_unmodelled_stop("GE finish callback",
                                   "raised while a GE signal handler runs has no measured result");
         return;
@@ -2668,32 +3115,42 @@ static void ge_finish_callback_now(CpuState *s, uint32_t cbid, uint32_t finish_i
     run->active = 0;
 }
 
-/* GE signal handlers: a SIGNAL HANDLER_SUSPEND (0x01) or HANDLER_CONTINUE (0x02) on a list whose
- * callback has a signal function (hle_ge.c ge_list_run makes the calls ge.c queued).
- *
- * The call is signal_func(id, signal_arg, a2):
- *   - id: the SIGNAL's 16-bit argument. PSP-GE-TIMING-001 c4, MEASURED on a PSP-3000 (CONTINUE);
- *     PSP-GE-SIGNAL-001 b01 and b02 (CAPTURED, not accepted) agree for both behaviours.
- *   - signal_arg: the argument sceGeSetCallback registered (PSP-GE-SIGNAL-001 b01/b02, CAPTURED).
- *   - a2: the address of the word after the END that follows the SIGNAL, under a compiled SDK
- *     version above 0x02000010 or none set (PSP-GE-SIGNAL-001 b01/b02, CAPTURED, from a PSPSDK
- *     probe that sets none and read 0x06060110; that it is this address is an inference, as no
- *     record holds the list base). Under a version set to 0x02000010 or lower, 0: uofw f7b06231
- *     src/kd/ge/ge.c _sceGeListInterrupt (MIT, reference only), UNMEASURED; the caller chooses
- *     (hle_ge.c ge_list_run).
- * The PSP runs the handler in the GE interrupt; here it runs on the thread that ran the list, as
- * the finish callback does. So this runtime takes one only where an interrupt could be taken and
- * no GE interrupt handler is running: with the CPU's interrupts enabled, outside an interrupt
- * handler, outside a finish callback and its waiting completions, and outside another signal
- * handler (one at a time, so a handler is never entered from inside one and the host never
- * recurses). Anywhere else, and for a callback slot with no signal function, the run stops by
- * name: when the PSP would take that interrupt is not measured. While a handler runs, the list
- * calls of sceGe stop by name too (hle_ge.c ge_signal_reentry_stop), as does a finish
- * completion that would be delivered then. */
+/* PSP-GE-SIGNAL-002: signal_func(id, signal_arg, after_end).
+ * The PSP runs the handler in the GE interrupt, and a thread it readies runs only after the
+ * interrupt: uofw f7b06231 (MIT, reference only, UNMEASURED) calls the signal function from the GE
+ * interrupt (src/kd/ge/ge.c _sceGeListInterrupt, sceKernelCallSubIntrHandler), and its interrupt
+ * manager asks for another thread's context only where the outermost interrupt returns
+ * (src/kd/interruptman/start.S, the hook at mod_0400). The finish callback of the same interrupt
+ * gets the interrupt-context code from a GE wait on a PSP (pspautotests tests/gpu/ge/intrsuspend).
+ * Here it runs on the host stack of the thread that ran the list, but as an interrupt episode
+ * (sched_interrupt_handler_enter): no thread switch and no other interrupt before it returns, and a
+ * call that would wait is refused as in any interrupt handler (hle.c hle_wait_refused).
+ * The queue holds a masked signal until resume. Nested callbacks still stop by name. */
 int ge_signal_handler_running(void) { return s_ge_signal_depth != 0; }
+int ge_signal_old_suspend(void) { return s_ge_signal_depth && s_ge_old_suspend; }
+
+/* 1 when the caller is inside an interrupt handler as a PSP counts one: an interrupt episode, or a
+ * GE finish or signal handler, which a PSP runs in the GE interrupt and this runtime runs on the
+ * thread that ran the list. The records: a finish handler waits for the CPU's interrupts
+ * (display-ge-mask, docs/ARCHITECTURE.md) and gets the interrupt-context code 0x80020064 from both
+ * GE waits (pspautotests tests/gpu/ge/intrsuspend, as read in the review of issue #5681). That a
+ * signal handler counts too is inferred: the GE driver calls it from the same interrupt. Another
+ * thread that runs while such a handler blocks is not inside it. */
+int hle_in_interrupt_handler(void) {
+    const uint32_t uid = sched_current_uid();
+    return sched_servicing_interrupts() || ge_finish_run_of(uid) != NULL ||
+           (s_ge_signal_depth && s_ge_signal_owner == uid);
+}
+
+static int s_ge_signal_from_ge_interrupt;
+void ge_signal_from_ge_interrupt(void) { s_ge_signal_from_ge_interrupt = 1; }
 
 int ge_signal_callback_run(CpuState *s, uint32_t cbid, uint32_t behaviour, uint32_t id, uint32_t a2) {
-    const char *name = behaviour == 0x01u ? "GE SIGNAL HANDLER_SUSPEND" : "GE SIGNAL HANDLER_CONTINUE";
+    const int ge_interrupt = s_ge_signal_from_ge_interrupt;
+    s_ge_signal_from_ge_interrupt = 0;
+    if (ge_old_sdk()) a2 = 0u;
+    const char *name = behaviour == 1u ? "GE SIGNAL HANDLER_SUSPEND" :
+                       behaviour == 2u ? "GE SIGNAL HANDLER_CONTINUE" : "GE SIGNAL HANDLER_PAUSE";
     const size_t cb_max = sizeof(s_ge_cb) / sizeof(s_ge_cb[0]);
     const uint32_t owner = sched_current_uid();
     const char *why = NULL;
@@ -2703,9 +3160,9 @@ int ge_signal_callback_run(CpuState *s, uint32_t cbid, uint32_t behaviour, uint3
         why = "while another GE signal handler runs";
     else if (!sched_interrupts_enabled())
         why = "while the CPU's interrupts are suspended";
-    else if (sched_servicing_interrupts())
+    else if (sched_servicing_interrupts() && !ge_interrupt)
         why = "inside an interrupt handler";
-    else if (ge_finish_run_of(owner) || s_ge_finish_masked_count)
+    else if (ge_finish_run_of(owner) || (s_ge_finish_masked_count && !ge_interrupt))
         why = "inside a GE finish callback or with finish completions waiting";
     if (why) {
         (void)hle_unmodelled_stop(name, "handler dispatch %s has no measured result", why);
@@ -2716,9 +3173,12 @@ int ge_signal_callback_run(CpuState *s, uint32_t cbid, uint32_t behaviour, uint3
     if (ge_log_on())
         fprintf(stderr, "GE_SIGNAL_CB: cbid=%u behaviour=0x%02x id=0x%04x fn=0x%08x arg=0x%08x a2=0x%08x\n",
                 cbid, behaviour, id, fn, arg, a2);
+    s_ge_old_suspend = behaviour == 1u && ge_old_sdk();
     s_ge_signal_depth = 1;
     s_ge_signal_owner = owner;
+    const SrSchedHandlerFrame frame = sched_interrupt_handler_enter();
     ge_call_guest(s, fn, id, arg, a2);
+    sched_interrupt_handler_leave(frame);
     s_ge_signal_depth = 0;
     return s->flow_kind != SR_FLOW_FATAL;
 }

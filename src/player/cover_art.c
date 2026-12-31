@@ -17,7 +17,8 @@
 static PackageHttpOpen resolve_transport(PackageHttpOpen transport, void **context) {
     static const PackageHttpOptions options = { NK_COVER_ART_USER_AGENT, NULL };
     if (transport) return transport;
-    if (context) *context = (void *)&options;
+    /* The caller's PackageHttpOptions carry its cancel (cover_art.h). */
+    if (context && !*context) *context = (void *)&options;
     return package_builder_native_transport();
 }
 
@@ -58,6 +59,9 @@ const char *nk_cover_art_status_name(NkCoverArtStatus status) {
         case NK_COVER_ART_UNSUPPORTED: return "UNSUPPORTED";
         case NK_COVER_ART_IO_ERROR: return "IO_ERROR";
         case NK_COVER_ART_REDIRECT_REFUSED: return "REDIRECT_REFUSED";
+        case NK_COVER_ART_UNREACHABLE: return "UNREACHABLE";
+        case NK_COVER_ART_UNCHANGED: return "UNCHANGED";
+        case NK_COVER_ART_OWN_PICTURE: return "OWN_PICTURE";
         default: return "UNKNOWN";
     }
 }
@@ -202,39 +206,6 @@ void nk_cover_art_format_size(uint64_t bytes, char *out, size_t out_size) {
     }
 }
 
-bool nk_cover_art_clear_cache(const char *data_root,
-                              char *error_code, size_t error_code_size,
-                              char *error_message, size_t error_message_size) {
-    char dir[NK_MAX_PATH];
-    if (error_code && error_code_size > 0u) error_code[0] = '\0';
-    if (error_message && error_message_size > 0u) error_message[0] = '\0';
-    if (!data_root || !data_root[0]) {
-        if (error_code && error_code_size > 0u) snprintf(error_code, error_code_size, "DATA_DIR_UNAVAILABLE");
-        if (error_message && error_message_size > 0u) {
-            snprintf(error_message, error_message_size,
-                     "Nakagawa's data folder isn't available. No cover art was removed.");
-        }
-        return false;
-    }
-    if (!nk_cover_art_cache_dir(data_root, dir, sizeof(dir))) {
-        if (error_code && error_code_size > 0u) snprintf(error_code, error_code_size, "PATH_TOO_LONG");
-        if (error_message && error_message_size > 0u) {
-            snprintf(error_message, error_message_size,
-                     "The cover art cache path is too long. No files were removed.");
-        }
-        return false;
-    }
-    if (!nk_platform_remove_tree(dir, NULL)) {
-        if (error_code && error_code_size > 0u) snprintf(error_code, error_code_size, "COVER_ART_CLEAR_FAILED");
-        if (error_message && error_message_size > 0u) {
-            snprintf(error_message, error_message_size,
-                     "Couldn't delete every file in the cover art cache at %s.", dir);
-        }
-        return false;
-    }
-    return true;
-}
-
 bool nk_cover_art_validate_png_header(const uint8_t *bytes, size_t size,
                                       uint32_t max_side,
                                       uint32_t *out_width, uint32_t *out_height) {
@@ -252,6 +223,27 @@ bool nk_cover_art_validate_png_header(const uint8_t *bytes, size_t size,
     if (out_width) *out_width = width;
     if (out_height) *out_height = height;
     return true;
+}
+
+bool nk_cover_art_validate_png(const uint8_t *bytes, size_t size, uint32_t max_side) {
+    size_t at = 8u;
+    bool pixels = false;
+    if (!nk_cover_art_validate_png_header(bytes, size, max_side, NULL, NULL)) return false;
+    /* Each chunk: a length, a type, its data and the CRC of type and data. */
+    while (size - at >= 12u) {
+        const uint8_t *type = bytes + at + 4u;
+        const uint32_t length = read_be32(bytes + at);
+        if (length > size - at - 12u) return false;
+        if (nk_crc32_update(0u, type, (size_t)length + 4u) != read_be32(type + 4u + length)) {
+            /* A small first letter marks a note beside the picture, such as its color profile.
+               Some covers carry one with a wrong CRC (#6219). Transparency is drawn. */
+            if ((type[0] & 0x20u) == 0u || memcmp(type, "tRNS", 4u) == 0) return false;
+        }
+        if (memcmp(type, "IDAT", 4u) == 0 && length > 0u) pixels = true;
+        if (memcmp(type, "IEND", 4u) == 0) return pixels;
+        at += (size_t)length + 12u;
+    }
+    return false;
 }
 
 static bool ensure_parent_dir_for_file(const char *file_path) {
@@ -280,9 +272,82 @@ static bool write_file_atomic(const char *dest_path, const uint8_t *bytes, size_
     if (!f) return false;
     bool ok = fwrite(bytes, 1u, size, f) == size && nk_platform_sync_file(f);
     if (fclose(f) != 0) ok = false;
-    if (ok) ok = nk_rename_utf8(tmp, dest_path) == 0;
+    if (ok) ok = nk_replace_wait_utf8(tmp, dest_path) == 0;
     if (!ok) (void)nk_remove_utf8(tmp);
     return ok;
+}
+
+/* Beside each picture the player downloaded, "<picture>.sha256" holds that picture's SHA-256.
+   A picture that doesn't match its record, or has none, may be the person's own. */
+#define NK_COVER_ART_RECORD_SUFFIX ".sha256"
+
+static void digest_hex(NkSha256 *sha, char out[65]) {
+    uint8_t digest[32];
+    nk_sha256_finish(sha, digest);
+    for (size_t i = 0u; i < sizeof(digest); i++) {
+        snprintf(out + 2u * i, 3u, "%02x", (unsigned)digest[i]);
+    }
+}
+
+static bool file_digest(const char *path, char out[65]) {
+    uint8_t chunk[NK_COVER_ART_READ_CHUNK];
+    NkSha256 sha;
+    size_t got;
+    FILE *f = nk_fopen_utf8(path, "rb");
+    if (!f) return false;
+    nk_sha256_init(&sha);
+    while ((got = fread(chunk, 1u, sizeof(chunk), f)) > 0u) nk_sha256_update(&sha, chunk, got);
+    const bool ok = !ferror(f);
+    fclose(f);
+    if (ok) digest_hex(&sha, out);
+    return ok;
+}
+
+static bool record_matches(const char *record_path, const char *digest) {
+    char recorded[65] = "";
+    FILE *f = nk_fopen_utf8(record_path, "rb");
+    if (!f) return false;
+    const size_t got = fread(recorded, 1u, 64u, f);
+    fclose(f);
+    return got == 64u && strcmp(recorded, digest) == 0;
+}
+
+/* Puts a checked picture at dest_path, in place of nothing or of one the player downloaded.
+   The record is taken away before the swap and written after it, so a player that ends in
+   between leaves a picture with no record, which the next refresh compares again. */
+static NkCoverArtStatus install_picture(const char *dest_path, const uint8_t *bytes, size_t size) {
+    char record_path[NK_MAX_PATH + 8];
+    char digest[65];
+    char old_digest[65] = "";
+    uint64_t old_size = 0u;
+    NkSha256 sha;
+    int n = snprintf(record_path, sizeof(record_path), "%s" NK_COVER_ART_RECORD_SUFFIX, dest_path);
+    if (n < 0 || (size_t)n >= sizeof(record_path)) return NK_COVER_ART_IO_ERROR;
+    nk_sha256_init(&sha);
+    nk_sha256_update(&sha, bytes, size);
+    digest_hex(&sha, digest);
+
+    const NkEntryKind there = nk_platform_inspect_entry(dest_path, &old_size);
+    /* An empty file is no picture: a write cut off by a power loss leaves one. */
+    if (there != NK_ENTRY_MISSING && !(there == NK_ENTRY_FILE && old_size == 0u)) {
+        if (there != NK_ENTRY_FILE || !file_digest(dest_path, old_digest)) {
+            return NK_COVER_ART_OWN_PICTURE;
+        }
+        const bool recorded = record_matches(record_path, old_digest);
+        if (strcmp(old_digest, digest) == 0) {
+            /* Downloaded by a version that kept no record: it has one from now on. */
+            if (!recorded) (void)write_file_atomic(record_path, (const uint8_t *)digest, 64u);
+            return NK_COVER_ART_UNCHANGED;
+        }
+        if (!recorded) return NK_COVER_ART_OWN_PICTURE;
+    }
+    (void)nk_remove_utf8(record_path);
+    if (!write_file_atomic(dest_path, bytes, size)) {
+        if (old_digest[0]) (void)write_file_atomic(record_path, (const uint8_t *)old_digest, 64u);
+        return NK_COVER_ART_IO_ERROR;
+    }
+    (void)write_file_atomic(record_path, (const uint8_t *)digest, 64u);
+    return NK_COVER_ART_OK;
 }
 
 NkCoverArtStatus nk_cover_art_fetch_url(PackageHttpOpen transport, void *transport_context,
@@ -294,7 +359,7 @@ NkCoverArtStatus nk_cover_art_fetch_url(PackageHttpOpen transport, void *transpo
     uint8_t *buffer = NULL;
     size_t used = 0u;
     size_t capacity = 0u;
-    NkCoverArtStatus status = NK_COVER_ART_NOT_FOUND;
+    NkCoverArtStatus status = NK_COVER_ART_UNREACHABLE;
 
     if (!url || strncmp(url, "https://", 8u) != 0 || !allowed_hosts || !allowed_hosts[0] ||
         !dest_path || !dest_path[0]) {
@@ -307,7 +372,12 @@ NkCoverArtStatus nk_cover_art_fetch_url(PackageHttpOpen transport, void *transpo
 
     memset(&response, 0, sizeof(response));
     if (!transport(transport_context, url, allowed_hosts, &response)) {
-        return NK_COVER_ART_NOT_FOUND;
+        /* Both transports report an interrupted connection as refused (#5168). */
+        if (should_cancel && should_cancel(cancel_ctx)) return NK_COVER_ART_CANCELLED;
+        if (response.refused) return NK_COVER_ART_UNSUPPORTED;
+        /* The server says it has no such picture. Any other failure says nothing about that. */
+        return response.http_status == 404 || response.http_status == 410
+                   ? NK_COVER_ART_NOT_FOUND : NK_COVER_ART_UNREACHABLE;
     }
     /* A transport that followed redirects reports where the bytes come from; a
        host outside the allowlist is refused here, whatever the transport did. */
@@ -338,7 +408,8 @@ NkCoverArtStatus nk_cover_art_fetch_url(PackageHttpOpen transport, void *transpo
             goto cleanup;
         }
         if (!response.read || !response.read(response.context, chunk, sizeof(chunk), &bytes_read)) {
-            status = NK_COVER_ART_NOT_FOUND;
+            status = should_cancel && should_cancel(cancel_ctx) ? NK_COVER_ART_CANCELLED
+                                                                : NK_COVER_ART_UNREACHABLE;
             goto cleanup;
         }
         if (bytes_read == 0u) break;
@@ -367,13 +438,13 @@ NkCoverArtStatus nk_cover_art_fetch_url(PackageHttpOpen transport, void *transpo
         status = NK_COVER_ART_CANCELLED;
         goto cleanup;
     }
-    /* A body that ended before its declared length is a broken download, not a picture:
-       the header check reads only its first 33 bytes, and the cache keeps what it is given. */
+    /* A body that ended before its declared length is a broken download, whatever it holds. */
     if (response.has_content_length && (uint64_t)used != response.content_length) {
-        status = NK_COVER_ART_NOT_FOUND;
+        status = NK_COVER_ART_UNREACHABLE;
         goto cleanup;
     }
-    if (!nk_cover_art_validate_png_header(buffer, used, NK_COVER_ART_MAX_SIDE, NULL, NULL)) {
+    if (!package_http_type_matches(&response, "image/png") ||
+        !nk_cover_art_validate_png(buffer, used, NK_COVER_ART_MAX_SIDE)) {
         status = NK_COVER_ART_INVALID_PNG;
         goto cleanup;
     }
@@ -383,10 +454,8 @@ NkCoverArtStatus nk_cover_art_fetch_url(PackageHttpOpen transport, void *transpo
         /* Checked again under the lock: a deleter cancels before it takes the lock. */
         if (should_cancel && should_cancel(cancel_ctx)) {
             status = NK_COVER_ART_CANCELLED;
-        } else if (!write_file_atomic(dest_path, buffer, used)) {
-            status = NK_COVER_ART_IO_ERROR;
         } else {
-            status = NK_COVER_ART_OK;
+            status = install_picture(dest_path, buffer, used);
         }
         if (locked) cache_lock->unlock(cache_lock->context);
     }
@@ -395,6 +464,82 @@ cleanup:
     if (response.close) response.close(response.context);
     free(buffer);
     return status;
+}
+
+bool nk_cover_art_needs_download(const char *root, const char *sha1, bool refresh, bool *cached) {
+    char path[NK_MAX_PATH];
+    *cached = nk_cover_art_cache_path(root, sha1, path, sizeof(path)) && nk_platform_file_exists(path);
+    return refresh || !*cached;
+}
+
+#define COVER_LIMIT 4u
+
+static size_t title_length(const char *name) {
+    const char *suffix = strstr(name, " (");
+    return suffix ? (size_t)(suffix - name) : strlen(name);
+}
+
+static bool same_game(const NkDiscDat *dat, const NkDiscDatGame *a, const NkDiscDatGame *b) {
+    const char *left = dat->names + a->name_offset;
+    const char *right = dat->names + b->name_offset;
+    size_t n = title_length(left);
+    if (!n || n != title_length(right) || strncmp(left, right, n) ||
+        strcmp(a->category, b->category)) return false;
+    /* Some lists put the kind of disc in the name alone. */
+    static const char *const kinds[] = {
+        "(Demo)", "(Trade Demo)", "(Taikenban)", "(Senkou Taikenban)", "(Video)",
+        "(UMD Video)", "(Beta)", "(Proto)", "(Bonus Disc)", "(Data Install Senyou Disc)"};
+    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+        if (!!strstr(left + n, kinds[i]) != !!strstr(right + n, kinds[i])) return false;
+    }
+    return true;
+}
+
+static bool same_region(const char *a, const char *b) {
+    const char *region = strstr(a, " (");
+    const char *end = region ? strchr(region, ')') : NULL;
+    return end && !strncmp(region, b + title_length(b), (size_t)(end - region + 1));
+}
+
+static void add_name(const char **names, size_t *count, const char *name) {
+    if (*count == COVER_LIMIT) return;
+    for (size_t i = 0; i < *count; i++) {
+        if (!strcmp(names[i], name)) return;
+    }
+    names[(*count)++] = name;
+}
+
+static bool has_serial(const NkDiscDat *dat, const NkDiscDatGame *row, const char *id) {
+    for (size_t i = 0; i < row->serial_count; i++) {
+        if (!nk_ascii_casecmp(dat->row_serials[row->first_serial + i], id)) return true;
+    }
+    return false;
+}
+
+static size_t cover_names(const NkDiscDat *dat, const char *exact, const char *id, const char **names) {
+    if (!dat || !dat->names || (!exact && !nk_disc_dat_has_serial(dat, id))) return 0;
+    const NkDiscDatGame *game = NULL;
+    size_t count = 0;
+    /* Check every row for ambiguity, even after filling all four slots. */
+    for (size_t i = 0; i < dat->row_count; i++) {
+        const NkDiscDatGame *row = &dat->rows[i];
+        const char *name = dat->names + row->name_offset;
+        if (exact ? name != exact : !has_serial(dat, row, id)) continue;
+        if (!*name || (game && !same_game(dat, game, row))) return 0;
+        if (!game) game = row;
+        add_name(names, &count, name);
+        if (exact) break;
+    }
+    if (!game) return 0;
+    for (int local = 1; local >= 0; local--) {
+        for (size_t i = 0; i < dat->row_count && count < COVER_LIMIT; i++) {
+            const NkDiscDatGame *row = &dat->rows[i];
+            const char *name = dat->names + row->name_offset;
+            if (same_game(dat, game, row) && same_region(names[0], name) == local)
+                add_name(names, &count, name);
+        }
+    }
+    return count;
 }
 
 NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *transport_context,
@@ -409,7 +554,7 @@ NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *tr
                                              NkCoverArtSource *out_source) {
     char dest_path[NK_MAX_PATH];
     char url[NK_COVER_ART_URL_MAX];
-    const char *redump_name = NULL;
+    const char *names[COVER_LIMIT];
     NkCoverArtStatus primary_status = NK_COVER_ART_NO_MATCH;
 
     if (out_source) *out_source = NK_COVER_ART_SOURCE_NONE;
@@ -418,23 +563,23 @@ NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *tr
         return NK_COVER_ART_NO_MATCH;
     }
 
-    if (dat) {
-        redump_name = nk_disc_dat_find_game_name(dat, sha1_hex, crc32_hex, 0u);
-    }
-    if (redump_name && nk_cover_art_boxart_url(redump_name, url, sizeof(url))) {
+    const char *exact = nk_disc_dat_find_game_name(dat, sha1_hex, crc32_hex, 0u);
+    /* A disc with one of its two hashes in the list is no unlisted copy: ask for nothing. */
+    const bool half = !exact && nk_disc_dat_has_hash(dat, sha1_hex, crc32_hex);
+    size_t count = half ? 0u : cover_names(dat, exact, disc_id, names);
+    for (size_t i = 0; i < count; i++) {
+        if (!nk_cover_art_boxart_url(names[i], url, sizeof(url))) continue;
         primary_status = nk_cover_art_fetch_url(transport, transport_context, url,
                                                 NK_COVER_ART_HOST, dest_path,
                                                 should_cancel, cancel_ctx, cache_lock);
-        if (primary_status == NK_COVER_ART_OK) {
+        if (primary_status == NK_COVER_ART_OK || primary_status == NK_COVER_ART_UNCHANGED) {
             if (out_source) *out_source = NK_COVER_ART_SOURCE_LIBRETRO;
-            return NK_COVER_ART_OK;
-        }
-        if (primary_status == NK_COVER_ART_CANCELLED ||
-            primary_status == NK_COVER_ART_UNSUPPORTED) {
             return primary_status;
         }
+        if (primary_status != NK_COVER_ART_NOT_FOUND) return primary_status;
     }
 
+    if (count == COVER_LIMIT) return primary_status;
     if (should_cancel && should_cancel(cancel_ctx)) return NK_COVER_ART_CANCELLED;
 
     /* RetroAchievements (#1316) fallback seam: only queried when primary lookup
@@ -454,11 +599,12 @@ NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *tr
             NkCoverArtStatus fb_status = nk_cover_art_fetch_url(
                 transport, transport_context, fb_url, fb_hosts, dest_path,
                 should_cancel, cancel_ctx, cache_lock);
-            if (fb_status == NK_COVER_ART_OK) {
+            if (fb_status == NK_COVER_ART_OK || fb_status == NK_COVER_ART_UNCHANGED) {
                 if (out_source) *out_source = NK_COVER_ART_SOURCE_RETROACHIEVEMENTS;
-                return NK_COVER_ART_OK;
+                return fb_status;
             }
-            if (fb_status == NK_COVER_ART_CANCELLED || fb_status == NK_COVER_ART_UNSUPPORTED) {
+            if (fb_status == NK_COVER_ART_CANCELLED || fb_status == NK_COVER_ART_OWN_PICTURE ||
+                fb_status == NK_COVER_ART_UNSUPPORTED) {
                 return fb_status;
             }
         }

@@ -299,9 +299,17 @@ size_t nk_ach_copy_pending_unlocks(const NkAch *ach, NkAchPendingUnlock *out, si
  * record or tag, a full queue, or a queue that already holds another account's records. */
 bool nk_ach_restore_pending_unlock(NkAch *ach, const NkAchPendingUnlock *unlock,
                                    const char *owner_tag);
+/* Drops the waiting records of one game (its RA hash) and returns how many: for a game whose
+ * achievements cannot be right in this player (#5693). Every other game's stay. A record whose
+ * request is already on its way stays too: its answer settles it, or a later call drops it. */
+size_t nk_ach_drop_pending_game(NkAch *ach, const char *game_hash);
 /* The tag of the account the waiting records belong to; false when none waits. */
 bool nk_ach_copy_pending_owner(const NkAch *ach, char out[NK_ACH_ACCOUNT_TAG_SIZE]);
+/* Sends the first waiting record that is due, one at a time. */
 void nk_ach_replay_pending_unlocks(NkAch *ach, uint64_t now_ms);
+/* Whether nk_ach_replay_pending_unlocks would send a record now, for a caller that has to look at
+ * the records first (#5693). */
+bool nk_ach_replay_due(NkAch *ach, uint64_t now_ms);
 
 /* The queue file. All integers are little-endian.
  *   0   8 bytes  "NKRAQ001"
@@ -407,6 +415,14 @@ bool nk_ach_online(const NkAch *ach);
 #define NK_ACH_USER_AGENT_MAX 192u
 #define NK_ACH_USER_AGENT_SYSTEM_MAX 96u
 bool nk_ach_user_agent(const char *version, const char *system, char *out, size_t out_size);
+
+/* "Check online features" (#4759): the one request it sends to RetroAchievements, the look-up
+ * of a game by its hash (rcheevos' rc_api_resolve_hash). It carries no account, token or game of
+ * the user's: the hash is 32 zeros, which names no game, and a look-up stores nothing. False
+ * when it does not fit. nk_ach_check_answer_ok is whether body is an answer to it. */
+bool nk_ach_check_request(char *url, size_t url_size, char *post_data, size_t post_size,
+                          char *content_type, size_t content_type_size);
+bool nk_ach_check_answer_ok(const char *body, size_t size, int http_status);
 
 /* What rc_client asks of an emulator (rc_client.h, rc_client_reset and the progress functions):
  * a caller that resets the guest (a title restarted from its start) calls nk_ach_reset before the

@@ -81,6 +81,8 @@ static bool test_raster(void *user, int font, int px, uint32_t glyph, NkUiGlyphB
 }
 
 static NkUiTextBackend g_text;
+static NkOverlayVram synthetic_vram(void);
+static NkOverlayProfile synthetic_profile(void);
 
 static NkUi *overlay_ui(int width, int height, float display_scale) {
     NkUiConfig config;
@@ -141,12 +143,15 @@ static void push(NkUi *ui, NkUiEventType type, NkUiNavDir dir) {
     nk_ui_push_event(ui, &event);
 }
 
+/* The time of the frames frame_with draws. */
+static double g_frame_now_s;
+
 /* One frame, after `type` (when not -1) was queued. */
 static NkOverlayAction frame_with(NkUi *ui, NkOverlayState *state, const NkOverlayModel *model,
                                   int type, NkUiNavDir dir) {
     NkOverlayAction action;
     if (type >= 0) push(ui, (NkUiEventType)type, dir);
-    nk_ui_begin(ui, 0.0);
+    nk_ui_begin(ui, g_frame_now_s);
     action = nk_overlay_frame(ui, state, model);
     CHECK(nk_ui_end(ui) != NULL, "an overlay frame completes");
     return action;
@@ -185,6 +190,19 @@ static bool frame_has_text(NkUi *ui, NkOverlayState *state, const NkOverlayModel
     return strstr(dump, needle) != NULL;
 }
 
+static bool cheat_row(size_t index, NkCheatInfo *row) {
+    *row = (NkCheatInfo){.name = index ? "Code" : "Coins", .refused_line = index ? 7 : 0,
+                        .reason = index ? "writes into translated code" : ""};
+    return true;
+}
+
+static bool held_cheat_row(size_t index, NkCheatInfo *row) {
+    (void)index;
+    *row = (NkCheatInfo){.name = "Coins", .state = NK_CHEAT_ON, .held = true, .held_line = 4,
+                         .reason = "its pointer leads to 0x00000008, outside user memory"};
+    return true;
+}
+
 static void test_menu(void) {
     NkUi *ui = overlay_ui(1280, 800, 1.0f);
     NkOverlayModel model = base_model(1280.0f, 800.0f);
@@ -212,6 +230,35 @@ static void test_menu(void) {
     CHECK(nk_ui_focused(ui) == NK_OVERLAY_ID_QUIT, "QUIT TO LIBRARY is the last menu entry");
     model.title_name = NULL;
     CHECK(frame_has_text(ui, &state, &model, "\"Paused\""), "an unnamed game's menu says Paused");
+    model.cheat_count = 2;
+    model.cheat_info = cheat_row;
+    model.can_mark = true;
+    for (int i = 0; i < 2; ++i) {
+        const NkUiId entry = i ? NK_OVERLAY_ID_MARK : NK_OVERLAY_ID_CHEATS;
+        CHECK(frame_has(ui, &state, &model, entry), "Cheats and the problem mark stand in the menu together");
+        nk_overlay_go(&state, NK_OVERLAY_SCREEN_MENU, entry);
+        (void)settle(ui, &state, &model);
+        (void)frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+        CHECK(state.screen == (i ? NK_OVERLAY_SCREEN_MARK : NK_OVERLAY_SCREEN_CHEATS),
+              "each of the two entries opens its own page");
+        nk_overlay_go(&state, NK_OVERLAY_SCREEN_MENU, 0u);
+        (void)settle(ui, &state, &model);
+    }
+    model.can_mark = false;
+    CHECK(frame_has(ui, &state, &model, NK_OVERLAY_ID_CHEATS), "a loaded file adds Cheats");
+    nk_overlay_go(&state, NK_OVERLAY_SCREEN_MENU, NK_OVERLAY_ID_CHEATS);
+    (void)settle(ui, &state, &model);
+    (void)frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+    (void)settle(ui, &state, &model);
+    CHECK(frame_has_text(ui, &state, &model, "Coins"), "pause lists the first cheat");
+    CHECK(frame_has_text(ui, &state, &model, "CHEATS (EXPERIMENTAL) 1 OF 2"), "pause labels experimental cheats");
+    action = frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+    CHECK(action.kind == NK_OVERLAY_ACT_TOGGLE_CHEAT && action.value == 0, "live change");
+    (void)frame_with(ui, &state, &model, NK_UI_EV_NAV, NK_UI_DIR_DOWN);
+    (void)frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+    CHECK(frame_has_text(ui, &state, &model, "Line 7 of the file writes"), "code refusal details");
+    model.cheat_info = held_cheat_row;
+    CHECK(frame_has_text(ui, &state, &model, "Line 4: its pointer leads to"), "a hold's cause reads as a sentence");
     nk_overlay_close(&state);
     CHECK(!state.open, "closing clears the overlay");
     nk_ui_destroy(ui);
@@ -302,6 +349,47 @@ static void test_ace(void) {
     model.ace_readout = 2;
     action = frame_with(ui, &state, &model, NK_UI_EV_NAV, NK_UI_DIR_LEFT);
     CHECK(action.kind == NK_OVERLAY_ACT_SET_READOUT && action.value == 0, "left turns it off");
+    nk_ui_destroy(ui);
+    /* The render scale's row (ge_gpu.h, #3391): none in an authentic run (a zeroed model); in an
+       Enhanced or Ace run left and right step along 1x to 4x and stop at the ends, Confirm wraps,
+       and a refused change says what to do in place of the description. */
+    ui = overlay_ui(1280, 800, 1.0f);
+    if (ui == NULL) return;
+    model = base_model(1280.0f, 800.0f);
+    memset(&state, 0, sizeof(state));
+    nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
+    state.screen = NK_OVERLAY_SCREEN_SETTINGS;
+    CHECK(!frame_has_text(ui, &state, &model, NK_UI_EN_OVERLAY_SETTINGS_RENDER_SCALE),
+          "an authentic run has no render scale row");
+    model.render_scale = 2;
+    CHECK(frame_has_text(ui, &state, &model, NK_UI_EN_OVERLAY_SETTINGS_RENDER_SCALE) &&
+              frame_has_text(ui, &state, &model, "Higher looks sharper but needs a faster graphics card.") &&
+              !frame_has_text(ui, &state, &model, "for this game."),
+          "an Enhanced run offers the render scale, and does not say it is saved where it is not");
+    model.render_scale_saved = true;
+    CHECK(frame_has_text(ui, &state, &model, "for this game."), "the row says when the launcher keeps it");
+    (void)settle(ui, &state, &model);
+    (void)frame_with(ui, &state, &model, NK_UI_EV_NAV, NK_UI_DIR_DOWN);
+    CHECK(nk_ui_focused(ui) == NK_OVERLAY_ID_RENDER_SCALE, "down from Game scaling reaches the render scale");
+    {
+        static const struct { int scale; NkUiEventType event; NkUiNavDir dir; int want; } steps[] = {
+            {2, NK_UI_EV_NAV, NK_UI_DIR_RIGHT, 3}, {2, NK_UI_EV_NAV, NK_UI_DIR_LEFT, 1},
+            {1, NK_UI_EV_NAV, NK_UI_DIR_LEFT, 0},  {4, NK_UI_EV_NAV, NK_UI_DIR_RIGHT, 0},
+            {3, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE, 4}, {4, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE, 1},
+        };
+        for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); ++i) {
+            model.render_scale = steps[i].scale;
+            (void)settle(ui, &state, &model);
+            action = frame_with(ui, &state, &model, steps[i].event, steps[i].dir);
+            CHECK(steps[i].want ? action.kind == NK_OVERLAY_ACT_SET_RENDER_SCALE && action.value == steps[i].want
+                                : action.kind == NK_OVERLAY_ACT_NONE,
+                  "a step names the scale it goes to, and there is none past 1x or 4x");
+        }
+    }
+    model.render_scale_note = "Couldn't change it. Try a lower scale.";
+    CHECK(frame_has_text(ui, &state, &model, "Couldn't change it. Try a lower scale.") &&
+              !frame_has_text(ui, &state, &model, "Higher looks sharper"),
+          "a refused change says what to do on the row");
     nk_ui_destroy(ui);
     /* The texture dump's row (ge_gpu.h): none in an authentic run (a zeroed model), a switch in an
        Enhanced or Ace run, and the reason a start was refused in place of its description. */
@@ -481,8 +569,9 @@ static void test_display_rows(void) {
     nk_ui_destroy(ui);
 
     {
-        static const struct { int w; int h; float scale; } sizes[] = {
-            {960, 600, 1.0f}, {1280, 800, 1.0f}, {1920, 1200, 1.5f}
+        static const struct { int w; int h; float scale; bool running; } sizes[] = {
+            {960, 600, 1.0f, false}, {1280, 800, 1.0f, false}, {1920, 1200, 1.5f, false},
+            {960, 600, 1.0f, true}, {1280, 800, 1.0f, true}, {1920, 1200, 1.5f, true}
         };
         for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
             NkUi *fit = overlay_ui(sizes[s].w, sizes[s].h, sizes[s].scale);
@@ -496,8 +585,11 @@ static void test_display_rows(void) {
             int bar_top = sizes[s].h - (int)(NK_UI_PROMPT_BAR_HEIGHT * sizes[s].scale + 0.5f);
             int edge = (int)(NK_UI_SAFE_AREA_MIN * sizes[s].scale + 0.5f);
             if (fit == NULL) continue;
+            full.running = sizes[s].running;   /* the same rows in a room (#5853) */
             full.fullscreen = 2;
             full.pacing = 1 + NK_OVERLAY_PACING_UNCAPPED;
+            full.render_scale = 4;
+            full.render_scale_saved = true;
             full.ace_readout = 2;
             full.texdump = 2;
             /* The longest description the row can show while on. */
@@ -548,6 +640,48 @@ static void test_display_rows(void) {
             nk_ui_destroy(fit);
         }
     }
+    {
+        /* A window too low for every row, at 150%: the page scrolls, and the row that has the focus is
+           whole, its longest description too, over a paused game and over a running one. */
+        static const char refused[] = NK_UI_EN_OVERLAY_SETTINGS_RENDER_SCALE_FAILED;
+        for (int round = 0; round < 4; ++round) {
+            const float scale = 1.5f;
+            const int w = 1280, h = 720;
+            const int edge = (int)(NK_UI_SAFE_AREA_MIN * scale + 0.5f);
+            const int bar_top = h - (int)(NK_UI_PROMPT_BAR_HEIGHT * scale + 0.5f);
+            const bool dump = round >= 2;
+            const NkUiId focus = dump ? NK_OVERLAY_ID_TEXDUMP : NK_OVERLAY_ID_RENDER_SCALE;
+            /* overlay_quick.c part_id(row, 1) and (row, 2): the row's label and description. */
+            const NkUiId label = NK_UI_ID(NK_UI_ID_SCREEN_OVERLAY, 0x002100u + (dump ? 5u : 6u) * 0x40u + 1u);
+            NkUi *low = overlay_ui(w, h, scale);
+            NkOverlayModel full = base_model((float)w / scale, (float)h / scale);
+            NkOverlayState st;
+            const NkUiDrawList *list = NULL;
+            if (low == NULL) continue;
+            full.running = round % 2 != 0;
+            full.fullscreen = full.pacing = full.ace_readout = full.texdump = 2;
+            full.render_scale = 4;
+            full.render_scale_saved = true;
+            full.render_scale_note = full.running ? refused : NULL;
+            full.texdump_saved = 1000000u;
+            full.texdump_stopped = "the run's dump budget is used up";
+            memset(&st, 0, sizeof(st));
+            nk_overlay_open(&st, NK_OVERLAY_OPEN_USER);
+            nk_overlay_go(&st, NK_OVERLAY_SCREEN_SETTINGS, focus);
+            for (int frame = 0; frame < 6; ++frame) {
+                nk_ui_begin(low, (double)frame);
+                (void)nk_overlay_frame(low, &st, &full);
+                list = nk_ui_end(low);
+            }
+            CHECK(list != NULL && nk_ui_focused(low) == focus &&
+                      list_shows_whole(list, label, edge, bar_top) &&
+                      list_shows_whole(list, label + 1u, edge, bar_top),
+                  "the row with the focus is whole in a low window at 150%");
+            CHECK(dump || frame_has_text(low, &st, &full, full.running ? refused : "Saved for this game."),
+                  "its description is not cut");
+            nk_ui_destroy(low);
+        }
+    }
 }
 
 static void test_controls(void) {
@@ -595,7 +729,7 @@ static bool list_union(const NkUiDrawList *list, NkUiId id, int kind, int out[4]
 }
 
 /* A remapped profile's long bindings stay in their cells: the keyboard and controller
-   text of every row is cut to its cell, ending in an ellipsis, and never runs into the
+   text of every row goes on in the next line, whole, and never runs into the
    next column or past the card, in the one-table layout and in the two tables a short
    window splits the list into. */
 static void test_controls_long_bindings_fit_their_cells(void) {
@@ -663,10 +797,10 @@ static void test_controls_long_bindings_fit_their_cells(void) {
             }
         }
         (void)nk_ui_dump(ui, dump, sizeof(dump));
-        snprintf(what, sizeof what, "%dx%d: a binding too long for its cell ends in an ellipsis",
+        snprintf(what, sizeof what, "%dx%d: a binding too long for one line is there to its end",
                  sizes[s][0], sizes[s][1]);
-        CHECK(strstr(dump, "Right Ctrl") != NULL && strstr(dump, "\xE2\x80\xA6") != NULL &&
-                  strstr(dump, "Up Arrow\"") == NULL, what);
+        CHECK(strstr(dump, "Right Ctrl") != NULL && strstr(dump, "\xE2\x80\xA6") == NULL &&
+                  strstr(dump, "Arrow\"") != NULL && strstr(dump, "press\"") != NULL, what);
         nk_ui_destroy(ui);
     }
 }
@@ -693,7 +827,13 @@ static void test_quit(void) {
     (void)frame_with(ui, &state, &model, NK_UI_EV_NAV, NK_UI_DIR_RIGHT);
     CHECK(nk_ui_focused(ui) == NK_OVERLAY_ID_QUIT_CONFIRM, "right reaches QUIT TO LIBRARY");
     action = frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+    CHECK(action.kind == NK_OVERLAY_ACT_NONE && state.screen == NK_OVERLAY_SCREEN_QUIT,
+          "a press in the question's first second does not quit: what is not saved is lost");
+    g_frame_now_s = 1.5;
+    (void)settle(ui, &state, &model);
+    action = frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
     CHECK(action.kind == NK_OVERLAY_ACT_QUIT, "confirming quits");
+    g_frame_now_s = 0.0;
     action = frame_with(ui, &state, &model, NK_UI_EV_BACK, NK_UI_DIR_NONE);
     CHECK(action.kind == NK_OVERLAY_ACT_NONE && state.screen == NK_OVERLAY_SCREEN_MENU,
           "Back on the quit dialog keeps the game paused, on the menu");
@@ -717,6 +857,63 @@ static void test_quit(void) {
         if (state.screen != NK_OVERLAY_SCREEN_QUIT) break;
     }
     nk_ui_destroy(ui);
+}
+
+/* #3404: "Mark a problem here" asks what went wrong and hands the host one mark of that kind.
+   The page says "marked" only once the host wrote it. */
+static void test_mark_a_problem(void) {
+    for (int kind = 0; kind < NK_OVERLAY_MARK_COUNT; ++kind) {
+        for (int written = 0; written < 2; ++written) {
+            NkUi *ui = overlay_ui(1280, 800, 1.0f);
+            NkOverlayModel model = base_model(1280.0f, 800.0f);
+            NkOverlayState state;
+            NkOverlayAction action;
+            int marks = 0;
+            if (ui == NULL) return;
+            nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
+            CHECK(!frame_has(ui, &state, &model, NK_OVERLAY_ID_MARK),
+                  "no report can list a mark: the menu has no entry for one");
+            model.can_mark = true;
+            nk_ui_focus(ui, NK_OVERLAY_ID_MARK);
+            (void)settle(ui, &state, &model);
+            CHECK(frame_has_text(ui, &state, &model, "MARK A PROBLEM HERE"), "the menu offers a mark");
+            action = frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+            CHECK(action.kind == NK_OVERLAY_ACT_NONE && state.screen == NK_OVERLAY_SCREEN_MARK,
+                  "the entry asks what went wrong first");
+            (void)settle(ui, &state, &model);
+            CHECK(nk_ui_focused(ui) == NK_OVERLAY_ID_MARK_KIND, "the page starts on its first choice");
+            if (kind & 1) (void)frame_with(ui, &state, &model, NK_UI_EV_NAV, NK_UI_DIR_RIGHT);
+            if (kind & 2) (void)frame_with(ui, &state, &model, NK_UI_EV_NAV, NK_UI_DIR_DOWN);
+            CHECK(nk_ui_focused(ui) == NK_OVERLAY_ID_MARK_KIND + (NkUiId)kind,
+                  "the directions reach every choice");
+            action = frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+            CHECK(action.kind == NK_OVERLAY_ACT_MARK_PROBLEM && action.value == kind,
+                  "a choice asks the host for a mark of its kind");
+            model.mark_written = written != 0;
+            for (int i = 0; i < 4; ++i) {
+                if (frame_with(ui, &state, &model, -1, NK_UI_DIR_NONE).kind == NK_OVERLAY_ACT_MARK_PROBLEM)
+                    ++marks;
+            }
+            CHECK(marks == 0, "one choice is one mark");
+            CHECK(frame_has_text(ui, &state, &model, "This moment is marked") == (written != 0) &&
+                      frame_has_text(ui, &state, &model, "This moment isn't marked") == (written == 0),
+                  "the page says what the host did");
+            CHECK(nk_ui_focused(ui) == NK_OVERLAY_ID_MARK_RESUME, "RESUME has the focus then");
+            action = frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+            CHECK(action.kind == NK_OVERLAY_ACT_RESUME, "and resumes");
+            action = frame_with(ui, &state, &model, NK_UI_EV_BACK, NK_UI_DIR_NONE);
+            CHECK(action.kind == NK_OVERLAY_ACT_NONE && state.screen == NK_OVERLAY_SCREEN_MENU,
+                  "Back keeps the game paused, on the menu");
+            (void)settle(ui, &state, &model);
+            CHECK(nk_ui_focused(ui) == NK_OVERLAY_ID_MARK, "the menu comes back focused on the entry");
+            (void)frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+            CHECK(frame_has_text(ui, &state, &model, "What went wrong?"), "a second mark asks again");
+            model.can_mark = false;
+            (void)frame_with(ui, &state, &model, -1, NK_UI_DIR_NONE);
+            CHECK(state.screen == NK_OVERLAY_SCREEN_MENU, "the page is never up without its entry");
+            nk_ui_destroy(ui);
+        }
+    }
 }
 
 static void test_pad_lost(void) {
@@ -743,6 +940,101 @@ static void test_pad_lost(void) {
     CHECK(action.kind == NK_OVERLAY_ACT_RESUME, "RESUME on the dialog resumes");
     action = frame_with(ui, &state, &model, NK_UI_EV_MENU, NK_UI_DIR_NONE);
     CHECK(action.kind == NK_OVERLAY_ACT_RESUME, "F1 or Start resumes from the dialog too");
+    nk_ui_destroy(ui);
+}
+
+/* The colour of the first command that fills the whole w x h window, 0 for none. */
+static uint32_t whole_window_fill(NkUi *ui, NkOverlayState *state, const NkOverlayModel *model, int w,
+                                  int h) {
+    const NkUiDrawList *list;
+    nk_ui_begin(ui, 0.0);
+    (void)nk_overlay_frame(ui, state, model);
+    list = nk_ui_end(ui);
+    for (uint32_t i = 0u; list != NULL && i < list->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &list->cmd[i];
+        if (cmd->kind == NK_UI_DRAW_RECTANGLE && cmd->bounds[0] <= 0 && cmd->bounds[1] <= 0 &&
+            cmd->bounds[2] >= w && cmd->bounds[3] >= h) {
+            return cmd->rgba_pm;
+        }
+    }
+    return 0u;
+}
+
+/* Host policy from #6066. Each call samples sr_net_rooms_over on the menu's clock. */
+static void test_rooms_over(void) {
+    uint64_t deadline = 0;
+    CHECK(nk_overlay_rooms_over(&deadline, true, 0), "offline play can pause at once");
+    CHECK(!nk_overlay_rooms_over(&deadline, false, 0), "the menu opens over a running game");
+    CHECK(!nk_overlay_rooms_over(&deadline, true, 1000000000ull), "Term leaves the menu running");
+    CHECK(!nk_overlay_rooms_over(&deadline, false, 1300000000ull), "Init after 0.3 s cancels the pause");
+    CHECK(!nk_overlay_rooms_over(&deadline, false, 3100000000ull), "the next room keeps running");
+    CHECK(!nk_overlay_rooms_over(&deadline, true, 4000000000ull) &&
+          !nk_overlay_rooms_over(&deadline, true, 5999000000ull) &&
+          nk_overlay_rooms_over(&deadline, true, 6000000000ull), "Term alone allows a pause after two seconds");
+}
+
+/* In a room the game goes on behind the menu (#5853): no page says it is paused, each lays the
+   scrim over the moving picture itself, and the VRAM viewer, which needs a paused game, is off with
+   the reason. The paused pages keep their words and their lists (the goldens). */
+static void test_running_game(void) {
+    static const NkOverlayScreen screens[] = {
+        NK_OVERLAY_SCREEN_MENU, NK_OVERLAY_SCREEN_SETTINGS, NK_OVERLAY_SCREEN_CONTROLS,
+        NK_OVERLAY_SCREEN_QUIT, NK_OVERLAY_SCREEN_PAD_LOST, NK_OVERLAY_SCREEN_PROFILE,
+        /* Mark a problem: the question, and its answer with the mark written and not. */
+        NK_OVERLAY_SCREEN_MARK, NK_OVERLAY_SCREEN_MARK
+    };
+    NkUi *ui = overlay_ui(1280, 800, 1.0f);
+    NkOverlayModel model = base_model(1280.0f, 800.0f);
+    NkOverlayVram vram = synthetic_vram();
+    NkOverlayState state;
+    NkOverlayAction action;
+    if (ui == NULL) return;
+    model.developer = true;
+    model.vram = &vram;
+    for (size_t i = 0; i < sizeof(screens) / sizeof(screens[0]); ++i) {
+        for (int variant = 0; variant < 2; ++variant) {
+            nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
+            state.screen = screens[i];
+            state.marked = i + 1u == sizeof(screens) / sizeof(screens[0]);
+            model.can_mark = true;
+            model.mark_written = variant != 0;
+            model.saving = model.pad_connected = variant != 0;
+            model.title_name = variant != 0 ? "Synthetic Showcase Scene" : NULL;
+            model.running = false;
+            CHECK(whole_window_fill(ui, &state, &model, 1280, 800) == 0u,
+                  "a paused page leaves the scrim to the presenter");
+            model.running = true;
+            CHECK(whole_window_fill(ui, &state, &model, 1280, 800) != 0u,
+                  "a page over a running game draws the scrim");
+            CHECK(!frame_has_text(ui, &state, &model, "PAUSE") &&
+                      !frame_has_text(ui, &state, &model, "ause") &&
+                      !frame_has_text(ui, &state, &model, "RESUME") &&
+                      !frame_has_text(ui, &state, &model, "Resume"),
+                  "no page over a running game speaks of a pause");
+            CHECK(screens[i] == NK_OVERLAY_SCREEN_QUIT ||
+                      frame_has_text(ui, &state, &model, "GAME STILL RUNNING"),
+                  "the page says that the game runs");
+        }
+    }
+    model.saving = false;
+    model.pad_connected = true;
+    nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
+    CHECK(frame_has_text(ui, &state, &model, NK_UI_EN_OVERLAY_MENU_HINT_RUNNING), "the menu says why");
+    CHECK(frame_has_text(ui, &state, &model, "NOT IN A ROOM"), "the VRAM viewer's entry says why it is off");
+    (void)settle(ui, &state, &model);
+    nk_ui_focus(ui, NK_OVERLAY_ID_VRAM);
+    (void)settle(ui, &state, &model);
+    (void)frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+    CHECK(state.screen == NK_OVERLAY_SCREEN_MENU, "the VRAM viewer does not open over a running game");
+    nk_overlay_go(&state, NK_OVERLAY_SCREEN_VRAM, 0u);
+    CHECK(!frame_has(ui, &state, &model, NK_OVERLAY_ID_VRAM_SOURCE) &&
+              state.screen == NK_OVERLAY_SCREEN_MENU,
+          "the VRAM page is not drawn over a running game");
+    nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
+    (void)settle(ui, &state, &model);
+    CHECK(nk_ui_focused(ui) == NK_OVERLAY_ID_RESUME, "the menu starts on BACK TO GAME");
+    action = frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+    CHECK(action.kind == NK_OVERLAY_ACT_RESUME, "BACK TO GAME closes the menu");
     nk_ui_destroy(ui);
 }
 
@@ -796,7 +1088,7 @@ static void test_menu_fits_small_windows(void) {
         {960, 544, true}, {480, 272, false}
     };
     static const NkUiId entries[] = {
-        NK_OVERLAY_ID_RESUME, NK_OVERLAY_ID_SETTINGS, NK_OVERLAY_ID_CONTROLS,
+        NK_OVERLAY_ID_RESUME, NK_OVERLAY_ID_SETTINGS, NK_OVERLAY_ID_CONTROLS, NK_OVERLAY_ID_MARK,
         NK_OVERLAY_ID_VRAM, NK_OVERLAY_ID_PROFILE, NK_OVERLAY_ID_QUIT
     };
     const NkUiId title_id = NK_UI_ID(NK_UI_ID_SCREEN_OVERLAY, 0x001002u);  /* MENU_ID_TITLE */
@@ -818,6 +1110,7 @@ static void test_menu_fits_small_windows(void) {
             model.title_name = "Synthetic Showcase Scene: A Rather Long Name for the Pause Card";
             model.ace_caption = "Enhanced: 16x filtering \xC2\xB7 crisp keyboard";
             model.developer = developer != 0;
+            model.can_mark = true;
             nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
             (void)settle(ui, &state, &model);
             nk_ui_begin(ui, 0.0);
@@ -887,12 +1180,15 @@ static void test_menu_fits_small_windows(void) {
    real spacing shows here as a cut entry. */
 static void test_menu_height_sweep(void) {
     static const NkUiId entries[] = {
-        NK_OVERLAY_ID_RESUME, NK_OVERLAY_ID_SETTINGS, NK_OVERLAY_ID_CONTROLS,
+        NK_OVERLAY_ID_RESUME, NK_OVERLAY_ID_SETTINGS, NK_OVERLAY_ID_CONTROLS, NK_OVERLAY_ID_MARK,
         NK_OVERLAY_ID_VRAM, NK_OVERLAY_ID_PROFILE, NK_OVERLAY_ID_QUIT
     };
     const NkUiId title_id = NK_UI_ID(NK_UI_ID_SCREEN_OVERLAY, 0x001002u); /* MENU_ID_TITLE */
     const NkUiId card_id = NK_UI_ID(NK_UI_ID_SCREEN_OVERLAY, 0x000003u);  /* OVERLAY_ID_CARD */
     const NkUiTheme *theme = nk_ui_theme_n1();
+    /* A taller window never scrolls a menu that a lower one showed whole: the menu goes from its
+       compact card to the full one only where the full one fits, every entry counted. */
+    bool shown_whole[2] = {false, false};
     for (int height = 272; height <= 800; height += 8) {
         for (int developer = 0; developer < 2; ++developer) {
             NkUi *ui = overlay_ui(960, height, 1.0f);
@@ -909,6 +1205,7 @@ static void test_menu_height_sweep(void) {
             model.title_name = "Synthetic Showcase Scene: A Rather Long Name for the Pause Card";
             model.ace_caption = "Enhanced: 16x filtering \xC2\xB7 crisp keyboard";
             model.developer = developer != 0;
+            model.can_mark = true;
             nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
             (void)settle(ui, &state, &model);
             nk_ui_begin(ui, 0.0);
@@ -940,6 +1237,8 @@ static void test_menu_height_sweep(void) {
                         scrolls ? "scrolls" : "does not scroll");
             }
             CHECK(ok, "the pause menu fits, or scrolls with RESUME shown, at every height");
+            CHECK(!(scrolls && shown_whole[developer]), "a taller window keeps the whole menu in view");
+            shown_whole[developer] = shown_whole[developer] || !scrolls;
             nk_ui_destroy(ui);
         }
     }
@@ -1033,6 +1332,7 @@ static int caption_lines(const NkUiDrawList *list, int top, int bottom, char *jo
    "and N more", and the game's name and RESUME stay whole with RESUME focused. */
 static void test_ace_caption_every_part(void) {
     static const struct { int w; int h; float scale; } sizes[] = {
+        {1080, 2400, 3.0f}, {1800, 1900, 2.0f},
         {960, 600, 1.0f}, {1280, 800, 1.0f}, {1920, 1200, 1.5f}, {960, 544, 1.0f}, {960, 540, 1.0f},
         {1280, 720, 1.0f}, {1280, 720, 1.25f}, {1920, 1080, 1.0f}, {1920, 1080, 1.5f}
     };
@@ -1063,6 +1363,7 @@ static void test_ace_caption_every_part(void) {
             model.title_name = "Synthetic Showcase Scene: A Rather Long Name for the Pause Card";
             model.ace_caption = caption;
             model.developer = developer != 0;
+            model.can_mark = true;
             nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
             (void)settle(ui, &state, &model);
             nk_ui_begin(ui, 0.0);
@@ -1116,7 +1417,9 @@ static void test_fits_every_window(void) {
         int bar_top = sizes[s].h - (int)(NK_UI_PROMPT_BAR_HEIGHT * sizes[s].scale + 0.5f);
         int edge = (int)(NK_UI_SAFE_AREA_MIN * sizes[s].scale + 0.5f);
         if (ui == NULL) continue;
-        for (int screen = 0; screen < NK_OVERLAY_SCREEN_COUNT; ++screen) {
+        model.can_mark = true;
+        for (int page = 0; page < 2 * NK_OVERLAY_SCREEN_COUNT; ++page) {
+            const int screen = page / 2, running = page % 2;
             NkOverlayState state;
             const NkUiDrawList *list;
             char label[96];
@@ -1126,6 +1429,9 @@ static void test_fits_every_window(void) {
             nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
             state.screen = (NkOverlayScreen)screen;
             model.saving = screen == NK_OVERLAY_SCREEN_QUIT && s == 0u;
+            model.running = running != 0;
+            model.cheat_count = screen == NK_OVERLAY_SCREEN_CHEATS ? 2 : 0;
+            model.cheat_info = cheat_row;
             nk_ui_begin(ui, 0.0);
             (void)nk_overlay_frame(ui, &state, &model);
             list = nk_ui_end(ui);
@@ -1160,6 +1466,333 @@ static void test_fits_every_window(void) {
     }
 }
 
+/* ---- A 960 x 544 window at 100, 150 and 200 % (#6056) --------------------------------- */
+
+#define READ_IDS_MAX 256u
+
+typedef struct {
+    NkUiId id[READ_IDS_MAX];
+    bool shown[READ_IDS_MAX];
+    size_t count;
+} TextIds;
+
+static const NkUiDrawList *draw_page(NkUi *ui, NkOverlayState *state, const NkOverlayModel *model,
+                                     int type, NkUiNavDir dir) {
+    if (type >= 0) push(ui, (NkUiEventType)type, dir);
+    nk_ui_begin(ui, 0.0);
+    (void)nk_overlay_frame(ui, state, model);
+    return nk_ui_end(ui);
+}
+
+/* The lines of text on the page, by their elements; the prompt bar is not part of it. */
+static void text_ids(const NkUiDrawList *list, int bar_top, TextIds *out) {
+    memset(out, 0, sizeof(*out));
+    for (uint32_t i = 0u; list != NULL && i < list->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &list->cmd[i];
+        size_t at = 0u;
+        if (cmd->kind != NK_UI_DRAW_TEXT || cmd->bounds[1] >= bar_top) continue;
+        while (at < out->count && out->id[at] != cmd->element_id) ++at;
+        if (at == out->count && out->count < READ_IDS_MAX) out->id[out->count++] = cmd->element_id;
+    }
+}
+
+/* Marks the texts `list` shows whole: no edge of the card or the window cuts one, and none runs
+   into the card's padding. */
+static void mark_shown(const NkUiDrawList *list, int bar_top, int right, TextIds *ids) {
+    for (size_t t = 0u; t < ids->count; ++t) {
+        int text[4];
+        if (!ids->shown[t] && list_shows_whole(list, ids->id[t], 0, bar_top) &&
+            list_union(list, ids->id[t], NK_UI_DRAW_TEXT, text)) {
+            ids->shown[t] = text[2] <= right;
+        }
+    }
+}
+
+/* The right edge of what a page's card holds: the card less its padding. */
+static int content_right(const NkUiDrawList *list, float scale) {
+    int card[4] = {0, 0, 0, 0};
+    (void)list_union(list, NK_OVERLAY_ID(0x000003u), NK_UI_DRAW_RECTANGLE, card);
+    return card[2] - (int)(NK_UI_DIALOG_PAD_RIGHT * scale);
+}
+
+/* One page as a person with four arrows and no wheel, stick or pointer meets it: from the
+   opening picture down to the end and back up, the control in focus is whole in every picture, every
+   text was whole in one of them, and none ends in an ellipsis. */
+static void check_page_reachable(float scale, NkOverlayScreen screen, bool running, bool pad,
+                                 const NkOverlayControlRow *controls, const char *title) {
+    const int w = 960, h = 544;
+    const int bar_top = h - (int)(NK_UI_PROMPT_BAR_HEIGHT * scale + 0.5f);
+    static char dump[TEXT_DUMP_CAP];
+    const NkOverlayVram vram = synthetic_vram();
+    const NkOverlayProfile profile = synthetic_profile();
+    NkUi *tall = overlay_ui((int)((float)w / scale), 2000, 1.0f);
+    NkUi *ui = overlay_ui(w, h, scale);
+    NkOverlayModel model = base_model((float)w / scale, 2000.0f);
+    NkOverlayState state;
+    TextIds ids;
+    char what[200];
+    bool top_again;
+    if (ui == NULL || tall == NULL) {
+        CHECK(false, "the pages' contexts open");
+        return;
+    }
+    model.title_name = title;
+    model.developer = true;
+    model.running = running;
+    model.pad_connected = pad;
+    model.controls = controls;
+    model.vram = &vram;
+    model.profile = &profile;
+    model.fullscreen = 1;
+    model.pacing = 1 + NK_OVERLAY_PACING_PSP;
+    model.render_scale = 2;
+    model.render_scale_saved = true;
+    model.ace_readout = model.texdump = 1;
+    /* What the page says, from a window of the same width with room for all of it (and, at 100 %,
+       with the Controls page's two tables). */
+    if (scale == 1.0f) model.logical_height = 719.0f;
+    nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
+    nk_overlay_go(&state, screen, 0u);
+    (void)settle(tall, &state, &model);
+    text_ids(draw_page(tall, &state, &model, -1, NK_UI_DIR_NONE), 2000 - 56, &ids);
+    nk_ui_destroy(tall);
+    CHECK(ids.count > 3u && ids.count < READ_IDS_MAX, "the page has text to look for");
+
+    model.logical_height = (float)h / scale;
+    nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
+    nk_overlay_go(&state, screen, 0u);
+    (void)settle(ui, &state, &model);
+    for (int step = 0; step < 160; ++step) {
+        const NkUiNavDir dir = step < 80 ? NK_UI_DIR_DOWN : NK_UI_DIR_UP;
+        const NkUiDrawList *list = draw_page(ui, &state, &model, -1, NK_UI_DIR_NONE);
+        const int right = content_right(list, scale);
+        int focus[4] = {0, 0, 0, 0};
+        (void)nk_ui_dump(ui, dump, sizeof(dump));
+        snprintf(what, sizeof(what), "960x544 at %d %%, page %d%s%s, step %d", (int)(scale * 100.0f),
+                 (int)screen, running ? " over a running game" : "", pad ? "" : ", no pad", step);
+        if (strstr(dump, "\xE2\x80\xA6") != NULL) {
+            fprintf(stderr, "  %s: a text is cut with an ellipsis\n", what);
+            CHECK(false, "no page cuts its words");
+            break;
+        }
+        (void)list_union(list, nk_ui_focused(ui), NK_UI_DRAW_RECTANGLE, focus);
+        if (nk_ui_focused(ui) == 0u || focus[2] > right ||
+            !list_shows_whole(list, nk_ui_focused(ui), 0, bar_top)) {
+            fprintf(stderr, "  %s: the control in focus (%08X) is cut\n", what,
+                    (unsigned)nk_ui_focused(ui));
+            CHECK(false, "the control in focus is whole");
+            break;
+        }
+        mark_shown(list, bar_top, right, &ids);
+        (void)draw_page(ui, &state, &model, NK_UI_EV_NAV, dir);
+        (void)draw_page(ui, &state, &model, -1, NK_UI_DIR_NONE);
+    }
+    top_again = ids.count > 0u &&
+                list_shows_whole(draw_page(ui, &state, &model, -1, NK_UI_DIR_NONE), ids.id[0], 0, bar_top);
+    if (!top_again) fprintf(stderr, "  %s: up does not come back to the page's first line\n", what);
+    CHECK(top_again, "up comes back to the top of the page");
+    for (size_t t = 0u; t < ids.count; ++t) {
+        /* A tight card's Controls page leaves its title to the line above it. */
+        if (ids.shown[t] || (scale == 2.0f && ids.id[t] == NK_OVERLAY_ID(0x003002u))) continue;
+        fprintf(stderr, "  %s: text %08X is never whole\n", what, (unsigned)ids.id[t]);
+        CHECK(false, "every text can be read with up and down alone");
+    }
+    nk_ui_destroy(ui);
+}
+
+static void test_pages_at_225_percent(void) {
+    const float scale = 2.25f;
+    const int bar = 544 - (int)(NK_UI_PROMPT_BAR_HEIGHT * scale);
+    const NkOverlayVram vram = synthetic_vram();
+    NkUi *ui = overlay_ui(960, 544, scale);
+    NkOverlayModel model = base_model(960.0f / scale, 544.0f / scale);
+    NkOverlayState state;
+    const NkUiDrawList *list;
+    const NkUiId source = NK_OVERLAY_ID(0x006102u);
+    int row[4], value[4];
+    CHECK(ui != NULL, "the 225 percent window opens");
+    if (ui == NULL) return;
+    model.developer = true;
+    model.vram = &vram;
+    nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
+    nk_overlay_go(&state, NK_OVERLAY_SCREEN_VRAM, NK_OVERLAY_ID_VRAM_SOURCE);
+    (void)settle(ui, &state, &model);
+    list = draw_page(ui, &state, &model, -1, NK_UI_DIR_NONE);
+    CHECK(nk_ui_focused(ui) == NK_OVERLAY_ID_VRAM_SOURCE &&
+          list_union(list, NK_OVERLAY_ID_VRAM_SOURCE, NK_UI_DRAW_RECTANGLE, row) &&
+          list_union(list, source, NK_UI_DRAW_TEXT, value) && list_shows_whole(list, source, 0, bar) &&
+          value[3] - value[1] > nk_ui_type(NK_UI_TYPE_DATA, 0u).line_height * scale &&
+          value[0] >= row[0] && value[1] >= row[1] && value[2] <= row[2] && value[3] <= row[3],
+          "Display framebuffer and its arrows fit the focused row");
+    model.title_name = "Synthetic Showcase Scene With A Very Long Game Name";
+    nk_overlay_go(&state, NK_OVERLAY_SCREEN_QUIT, NK_OVERLAY_ID_QUIT_STAY);
+    (void)settle(ui, &state, &model);
+    list = draw_page(ui, &state, &model, -1, NK_UI_DIR_NONE);
+    CHECK(list_shows_whole(list, NK_OVERLAY_ID(0x004002u), 0, bar) &&
+          list_shows_whole(list, NK_OVERLAY_ID(0x004003u), 0, bar) &&
+          list_shows_whole(list, NK_OVERLAY_ID_QUIT_STAY, 0, bar) &&
+          list_shows_whole(list, NK_OVERLAY_ID_QUIT_CONFIRM, 0, bar) &&
+          frame_has_text(ui, &state, &model, NK_UI_STR(OVERLAY_QUIT_BODY)),
+          "the quit warning and both choices show without scrolling");
+    nk_ui_destroy(ui);
+}
+
+static void test_a_small_window_reaches_everything(void) {
+    static const float scales[] = {1.0f, 1.5f, 2.0f};
+    static NkOverlayControlRow remapped[10];
+    for (size_t r = 0u; r < 10u; ++r) {
+        remapped[r] = k_controls[r];
+        remapped[r].keyboard = "Right Ctrl / Left Click / Page Down";
+        remapped[r].controller = "Left paddle 1 / Right shoulder";
+    }
+    for (size_t s = 0u; s < sizeof(scales) / sizeof(scales[0]); ++s) {
+        for (int page = 0; page < 4 * NK_OVERLAY_SCREEN_COUNT; ++page) {
+            const bool running = page % 2 != 0, pad = page / 2 % 2 == 0;
+            const NkOverlayScreen screen = (NkOverlayScreen)(page / 4);
+            if (screen == NK_OVERLAY_SCREEN_VRAM && running) continue; /* off over a running game */
+            check_page_reachable(scales[s], screen, running, pad, k_controls, "Synthetic Showcase Scene");
+        }
+        check_page_reachable(scales[s], NK_OVERLAY_SCREEN_CONTROLS, false, true, remapped,
+                             "Synthetic Showcase Scene");
+        check_page_reachable(scales[s], NK_OVERLAY_SCREEN_QUIT, false, true, k_controls,
+                             "Synthetic Showcase Scene: A Rather Long Name");
+    }
+}
+
+/* The Controls page's two tables stand side by side only where each binding has room: at 200 % the
+   right one ran out of the card, its controller column never to be seen. */
+static void test_controls_tables_side_by_side_need_room(void) {
+    static const struct { int w; int h; float scale; bool split; } sizes[] = {
+        {1280, 800, 1.0f, false}, {960, 600, 1.0f, true}, {960, 544, 1.0f, true},
+        {960, 544, 1.5f, false}, {960, 544, 2.0f, false}, {760, 600, 1.0f, false}
+    };
+    for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+        NkUi *ui = overlay_ui(sizes[s].w, sizes[s].h, sizes[s].scale);
+        NkOverlayModel model = base_model((float)sizes[s].w / sizes[s].scale,
+                                          (float)sizes[s].h / sizes[s].scale);
+        NkOverlayState state;
+        const NkUiDrawList *list;
+        NkUiRect second;
+        char what[96];
+        if (ui == NULL) return;
+        nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
+        nk_overlay_go(&state, NK_OVERLAY_SCREEN_CONTROLS, 0u);
+        (void)settle(ui, &state, &model);
+        list = draw_page(ui, &state, &model, -1, NK_UI_DIR_NONE);
+        snprintf(what, sizeof(what), "%dx%d at %d %%: %s", sizes[s].w, sizes[s].h,
+                 (int)(sizes[s].scale * 100.0f), sizes[s].split ? "two tables" : "one table");
+        CHECK(list != NULL && nk_ui_element_rect(ui, NK_OVERLAY_ID(0x003110u), &second) == sizes[s].split,
+              what);
+        nk_ui_destroy(ui);
+    }
+}
+
+/* An explanation in Settings beside its control was a column 120 px wide there, a few words on each
+   of many lines. In a narrow card it has the row's whole width. */
+static void test_settings_explanations_have_the_row(void) {
+    static const float scales[] = {1.5f, 2.0f};
+    for (size_t s = 0u; s < sizeof(scales) / sizeof(scales[0]); ++s) {
+        NkUi *ui = overlay_ui(960, 544, scales[s]);
+        NkOverlayModel model = base_model(960.0f / scales[s], 544.0f / scales[s]);
+        NkOverlayState state;
+        const NkUiDrawList *list;
+        int row[4] = {0, 0, 0, 0}, words[4] = {0, 0, 0, 0};
+        if (ui == NULL) return;
+        nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
+        nk_overlay_go(&state, NK_OVERLAY_SCREEN_SETTINGS, 0u);
+        (void)settle(ui, &state, &model);
+        list = draw_page(ui, &state, &model, -1, NK_UI_DIR_NONE);
+        CHECK(list_union(list, NK_OVERLAY_ID_SCALING, NK_UI_DRAW_RECTANGLE, row) &&
+                  list_union(list, NK_OVERLAY_ID(0x002102u), NK_UI_DRAW_TEXT, words) &&
+                  4 * (words[2] - words[0]) > 3 * (row[2] - row[0]),
+              "an explanation runs across its row");
+        nk_ui_destroy(ui);
+    }
+}
+
+/* "Your controller disconnected" is what a person sees without having asked for it: at 200 % the whole
+   card shows at once, words and both buttons, with nothing to scroll. */
+static void test_the_controller_dialog_shows_whole(void) {
+    static const NkUiId parts[] = {
+        NK_OVERLAY_ID(0x004001u), NK_OVERLAY_ID(0x004002u), NK_OVERLAY_ID(0x004003u),
+        NK_OVERLAY_ID_PAD_RESUME, NK_OVERLAY_ID_PAD_MENU
+    };
+    for (int pad = 0; pad < 4; ++pad) {
+        NkUi *ui = overlay_ui(960, 544, 2.0f);
+        NkOverlayModel model = base_model(480.0f, 272.0f);
+        NkOverlayState state;
+        const NkUiDrawList *list;
+        if (ui == NULL) return;
+        model.pad_connected = pad % 2 != 0;
+        model.running = pad / 2 != 0;
+        nk_overlay_open(&state, NK_OVERLAY_OPEN_PAD_LOST);
+        (void)settle(ui, &state, &model);
+        list = draw_page(ui, &state, &model, -1, NK_UI_DIR_NONE);
+        for (size_t i = 0u; i < sizeof(parts) / sizeof(parts[0]); ++i) {
+            CHECK(list_shows_whole(list, parts[i], 0, 432), "the controller dialog is whole at once");
+        }
+        nk_ui_destroy(ui);
+    }
+}
+
+/* Up and down scroll only when no control lies that way: a move to one that is in view already leaves
+   the page where it is. */
+static void test_a_move_to_a_control_in_view_scrolls_nothing(void) {
+    static const NkUiNavDir moves[] = {NK_UI_DIR_DOWN, NK_UI_DIR_DOWN, NK_UI_DIR_UP, NK_UI_DIR_UP};
+    static const NkUiId reached[] = {NK_OVERLAY_ID_SETTINGS, NK_OVERLAY_ID_CONTROLS,
+                                     NK_OVERLAY_ID_SETTINGS, NK_OVERLAY_ID_RESUME};
+    NkUi *ui = overlay_ui(960, 544, 1.5f);
+    NkOverlayModel model = base_model(640.0f, 544.0f / 1.5f);
+    NkOverlayState state;
+    NkUiScrollState scroll;
+    if (ui == NULL) return;
+    model.developer = true;
+    nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
+    (void)settle(ui, &state, &model);
+    for (size_t i = 0u; i < sizeof(moves) / sizeof(moves[0]); ++i) {
+        (void)frame_with(ui, &state, &model, NK_UI_EV_NAV, moves[i]);
+        (void)settle(ui, &state, &model);
+        CHECK(nk_ui_focused(ui) == reached[i] && nk_ui_scroll_state(ui, NK_OVERLAY_ID(0x000003u), &scroll) &&
+                  scroll.max_offset > 0.0f && scroll.offset == 0.0f,
+              "a move to a control in view scrolls nothing");
+    }
+    nk_ui_destroy(ui);
+}
+
+/* Every page is the same card, so one that scrolled left the next one scrolled as far: after
+   Back from the end of Controls the menu's first picture was an empty card. */
+static void test_a_page_opens_at_its_top(void) {
+    NkUi *ui = overlay_ui(960, 544, 2.0f);
+    NkOverlayModel model = base_model(480.0f, 272.0f);
+    NkOverlayState state;
+    const NkUiDrawList *list;
+    if (ui == NULL) return;
+    nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
+    nk_overlay_go(&state, NK_OVERLAY_SCREEN_SETTINGS, 0u);
+    (void)settle(ui, &state, &model);
+    for (int i = 0; i < 8; ++i) (void)frame_with(ui, &state, &model, NK_UI_EV_NAV, NK_UI_DIR_DOWN);
+    (void)settle(ui, &state, &model);
+    CHECK(!frame_has(ui, &state, &model, NK_OVERLAY_ID(0x002001u)) ||
+              !list_shows_whole(draw_page(ui, &state, &model, -1, NK_UI_DIR_NONE),
+                                NK_OVERLAY_ID(0x002001u), 0, 432),
+          "Settings is scrolled away from its first line");
+    CHECK(frame_with(ui, &state, &model, NK_UI_EV_BACK, NK_UI_DIR_NONE).kind == NK_OVERLAY_ACT_NONE &&
+              state.screen == NK_OVERLAY_SCREEN_MENU, "Back goes to the menu");
+    list = draw_page(ui, &state, &model, -1, NK_UI_DIR_NONE);
+    CHECK(list_shows_whole(list, NK_OVERLAY_ID(0x001002u), 0, 432) &&
+              list_shows_whole(list, NK_OVERLAY_ID_RESUME, 0, 432),
+          "the menu's first picture has its name and its first entry");
+    nk_overlay_go(&state, NK_OVERLAY_SCREEN_MENU, NK_OVERLAY_ID_QUIT);
+    (void)settle(ui, &state, &model);
+    CHECK(list_shows_whole(draw_page(ui, &state, &model, -1, NK_UI_DIR_NONE), NK_OVERLAY_ID_QUIT, 0, 432),
+          "and a focus given back below the edge is scrolled to");
+    nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
+    list = draw_page(ui, &state, &model, -1, NK_UI_DIR_NONE);
+    CHECK(list_shows_whole(list, NK_OVERLAY_ID(0x001002u), 0, 432),
+          "the next pause opens at the top as well");
+    nk_ui_destroy(ui);
+}
+
 /* A runtime window has no minimum size, so its logical width can fall just past the 80 px
    floor nk_overlay_page_begin falls back below. There the card's inner width is at most zero,
    and a page that took that as "nothing was opened" left the page frame open: every frame
@@ -1169,6 +1802,7 @@ static void test_narrow_window_pages_complete(void) {
         NkUi *ui = overlay_ui(width, 600, 1.0f);
         NkOverlayModel model = base_model((float)width, 600.0f);
         if (ui == NULL) continue;
+        model.can_mark = true;
         for (int screen = 0; screen < NK_OVERLAY_SCREEN_COUNT; ++screen) {
             NkOverlayState state;
             const NkUiDrawList *list;
@@ -1605,6 +2239,13 @@ static void test_developer_pages_fit(void) {
     NkOverlayVram vram = synthetic_vram();
     NkOverlayProfile profile = synthetic_profile();
     profile.bar_count = NK_OVERLAY_PROFILE_BARS;
+    /* Every row a run can have, SR_PROFILE's hot blocks included, and their longer note. */
+    while (profile.row_count < NK_OVERLAY_PROFILE_ROWS) {
+        profile.rows[profile.row_count].label = "Hot block 3";
+        profile.rows[profile.row_count++].value = "0x08804120  100.0% of block entries";
+    }
+    profile.note = "The last closed second; the transition PCs and hot blocks cover the whole run. "
+                   "Hot blocks are counted by entries, not by time.";
     for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
         NkUi *ui = overlay_ui(sizes[s].w, sizes[s].h, sizes[s].scale);
         NkOverlayModel model = base_model((float)sizes[s].w / sizes[s].scale,
@@ -1741,6 +2382,27 @@ static void test_describe_controls(void) {
     CHECK(row_is(&controls, "L", "Q", "LB / LT"), "describe: primary then secondary");
     CHECK(row_is(&controls, "R", "W", ""), "describe: an unbound control is empty");
     CHECK(row_is(&controls, "Select", "Shift", "View"), "describe: Xbox-style back is View");
+
+    /* The second stick's buttons (#1791): the stick joins the rows it presses. */
+    profile.second_stick.control[NK_PSP_STICK_UP] = NK_PSP_BTN_CROSS + 1;
+    profile.second_stick.control[NK_PSP_STICK_LEFT] = NK_PSP_BTN_LEFT + 1;
+    profile.second_stick.control[NK_PSP_STICK_RIGHT] = NK_PSP_BTN_RIGHT + 1;
+    nk_overlay_describe_controls(&controls, &profile, NK_UI_PAD_LETTERS_A_SOUTH);
+    CHECK(row_is(&controls, "Cross", "X", "A / Right stick") &&
+              row_is(&controls, "D-pad", "Arrow keys", "D-pad / Left stick / Right stick") &&
+              row_is(&controls, "R", "W", ""),
+          "describe: the second stick is named once in each row it presses");
+    /* With the PSP stick on the right one the second is the left one. */
+    {
+        NkInputProfile swapped = profile;
+        swapped.axes[NK_PSP_AXIS_ANALOG_X].host_axis = NK_HOST_AXIS_RIGHTX;
+        swapped.axes[NK_PSP_AXIS_ANALOG_Y].host_axis = NK_HOST_AXIS_RIGHTY;
+        nk_overlay_describe_controls(&controls, &swapped, NK_UI_PAD_LETTERS_A_SOUTH);
+        CHECK(row_is(&controls, "Cross", "X", "A / Left stick") &&
+                  row_is(&controls, "Analog stick", "", "Right stick"),
+              "describe: with the two sticks swapped the second one is the left stick");
+    }
+    memset(profile.second_stick.control, 0, sizeof(profile.second_stick.control));
 
     nk_overlay_describe_controls(&controls, &profile, NK_UI_PAD_SHAPES);
     CHECK(row_is(&controls, "Cross", "X", "Cross"), "describe: a PlayStation-style pad says Cross");
@@ -1917,6 +2579,24 @@ static bool build_golden(char *out, size_t cap, size_t *used) {
     narrow.texdump_saved = 540u;
     nk_overlay_go(&state, NK_OVERLAY_SCREEN_SETTINGS, NK_OVERLAY_ID_TEXDUMP);
     ok = ok && append_case(out, cap, used, "settings-texdump-on-960x600", small, &state, &narrow);
+    /* The Render scale row (#3391) beside every other row of an Enhanced run, focused. */
+    model.render_scale = narrow.render_scale = 2;
+    model.render_scale_saved = narrow.render_scale_saved = true;
+    nk_overlay_go(&state, NK_OVERLAY_SCREEN_SETTINGS, NK_OVERLAY_ID_RENDER_SCALE);
+    ok = ok && append_case(out, cap, used, "settings-render-scale", ui, &state, &model);
+    nk_overlay_go(&state, NK_OVERLAY_SCREEN_SETTINGS, NK_OVERLAY_ID_RENDER_SCALE);
+    ok = ok && append_case(out, cap, used, "settings-render-scale-960x600", small, &state, &narrow);
+    /* Mark a problem (#3404): its menu entry, its page and what it says after, appended so the
+       cases above keep their bytes. */
+    model.can_mark = true;
+    model.mark_written = true;
+    nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
+    ok = ok && append_case(out, cap, used, "menu-mark", ui, &state, &model);
+    nk_overlay_go(&state, NK_OVERLAY_SCREEN_MARK, 0u);
+    ok = ok && append_case(out, cap, used, "mark", ui, &state, &model);
+    state.marked = true;
+    nk_overlay_go(&state, NK_OVERLAY_SCREEN_MARK, NK_OVERLAY_ID_MARK_RESUME);
+    ok = ok && append_case(out, cap, used, "mark-written", ui, &state, &model);
     nk_ui_destroy(ui);
     nk_ui_destroy(small);
     return ok;
@@ -1962,10 +2642,11 @@ static void compare_golden(const char *path, const char *actual, size_t actual_s
    of a run with every part on (overlay-menu-every-part-<w>x<h>.bmp). */
 static int capture_overlay(const char *directory) {
     static const char *const names[NK_OVERLAY_SCREEN_COUNT] = {
-        "menu", "settings", "controls", "quit", "pad-lost", "vram", "profile"
+        "menu", "settings", "controls", "quit", "pad-lost", "vram", "profile", "mark", "cheats"
     };
     static const struct { int w; int h; float scale; } sizes[] = {
-        {960, 600, 1.0f}, {1280, 800, 1.0f}, {1920, 1200, 1.5f}
+        {960, 600, 1.0f}, {1280, 800, 1.0f}, {1920, 1200, 1.5f}, {960, 544, 1.0f}, {960, 544, 1.5f},
+        {960, 544, 2.0f}
     };
     static NkUiPromptImages prompt_images;
     static char every_part[ACE_WORDS_MAX + 40];
@@ -1994,9 +2675,10 @@ static int capture_overlay(const char *directory) {
         if (!nk_ui_ttf_add_font(ttf, i, nk_ui_font_path(i))) goto done;
     }
     for (int i = 0; i < NK_UI_FONT_COUNT; ++i) {
-        if (i == NK_UI_FONT_CJK) continue;
+        if (i == NK_UI_FONT_CJK || i == NK_UI_FONT_KOREAN) continue;
         if (i != NK_UI_FONT_BODY && !nk_ui_ttf_set_fallback(ttf, i, NK_UI_FONT_BODY)) goto done;
         if (!nk_ui_ttf_set_fallback(ttf, i, NK_UI_FONT_CJK)) goto done;
+        if (!nk_ui_ttf_set_fallback(ttf, i, NK_UI_FONT_KOREAN)) goto done;
     }
     text = nk_ui_ttf_backend(ttf);
     if (nk_ui_prompt_images_load(&prompt_images) == 0u) goto done;
@@ -2011,6 +2693,8 @@ static int capture_overlay(const char *directory) {
         NkUiPrefs prefs;
         NkOverlayModel model = base_model((float)sizes[s].w / sizes[s].scale,
                                           (float)sizes[s].h / sizes[s].scale);
+        const NkOverlayVram vram = synthetic_vram();
+        const NkOverlayProfile profile = synthetic_profile();
         bool size_ok = backend != NULL;
         memset(&config, 0, sizeof(config));
         config.host = NK_UI_HOST_OVERLAY;
@@ -2033,11 +2717,24 @@ static int capture_overlay(const char *directory) {
             NkOverlayState state;
             const NkUiDrawList *list = NULL;
             char path[4096];
-            int written = snprintf(path, sizeof(path), "%s%coverlay-%s-%dx%d.bmp", directory,
+            int written = snprintf(path, sizeof(path), "%s%coverlay-%s-%dx%d@%d.bmp", directory,
                                    separator, every ? "menu-every-part" : names[screen],
-                                   sizes[s].w, sizes[s].h);
+                                   sizes[s].w, sizes[s].h, (int)(sizes[s].scale * 100.0f + 0.5f));
             model.developer = !every;
+            model.cheat_count = screen == NK_OVERLAY_SCREEN_CHEATS ? 2 : 0;
+            model.cheat_info = cheat_row;
+            /* The settings page with every row an Enhanced run has. */
+            model.fullscreen = 1;
+            model.pacing = 1 + NK_OVERLAY_PACING_PSP;
+            model.render_scale = 2;
+            model.render_scale_saved = true;
+            model.ace_readout = model.texdump = 1;
             model.ace_caption = every ? every_part : NULL;
+            model.pad_connected = screen != NK_OVERLAY_SCREEN_PAD_LOST;
+            /* The developer pages with what a run gives them. */
+            model.vram = &vram;
+            model.profile = &profile;
+            model.can_mark = true;
             nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
             state.screen = every ? NK_OVERLAY_SCREEN_MENU : (NkOverlayScreen)screen;
             /* Twice: the focus graph places what the first frame laid out. */
@@ -2163,9 +2860,19 @@ int main(int argc, char **argv) {
     test_controls();
     test_controls_long_bindings_fit_their_cells();
     test_quit();
+    test_mark_a_problem();
     test_pad_lost();
+    test_rooms_over();
+    test_running_game();
+    test_pages_at_225_percent();
     test_fits_every_window();
     test_narrow_window_pages_complete();
+    test_a_small_window_reaches_everything();
+    test_controls_tables_side_by_side_need_room();
+    test_settings_explanations_have_the_row();
+    test_the_controller_dialog_shows_whole();
+    test_a_move_to_a_control_in_view_scrolls_nothing();
+    test_a_page_opens_at_its_top();
     test_menu_fits_small_windows();
     test_menu_height_sweep();
     test_ace_caption_every_part();

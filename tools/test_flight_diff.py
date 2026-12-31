@@ -435,6 +435,24 @@ class ComparabilityContractTests(unittest.TestCase):
         recorder = (ROOT / "src" / "rt" / "flight_recorder.c").read_text(encoding="utf-8")
         self.assertRegex(recorder, r"(?m)^static char s_flight_timing\[65\];")
 
+    def test_applied_cheats_stamp_is_valid_and_never_comparable(self):
+        _, clean = self._comparable_pair()
+        for stamps in ({"cheats_applied": True},
+                       {"ace": self.ACE_LINE, "present_upscale": "fsr1",
+                        "timing": "synth.timing.60hz", "cheats_applied": True}):
+            with self.subTest(stamps=stamps):
+                cheated = copy.deepcopy(clean)
+                cheated["runtime"]["enhancements"] = stamps
+                flight_diff.validate_bundle(cheated)
+                with self.assertRaisesRegex(flight_diff.BundleIncomparable, "cheats_applied"):
+                    flight_diff.diff_bundles(clean, cheated, "sequence")
+        for value in (False, 1, "true"):
+            with self.subTest(value=value):
+                invalid = copy.deepcopy(clean)
+                invalid["runtime"]["enhancements"] = {"cheats_applied": value}
+                with self.assertRaises(ValueError):
+                    flight_diff.validate_bundle(invalid)
+
     def test_ace_line_limit_is_the_parsers_limit(self):
         # The bundle keeps any line the runtime accepts (#2050): ace_parse refuses a
         # line of ACE_SPEC_MAX characters or more, flight_recorder.c stores the line
@@ -579,6 +597,22 @@ class GePresentFlightTests(unittest.TestCase):
         result = self._run_cli(baseline, candidate)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("MATCH: 2 events aligned by sequence", result.stdout)
+
+    def test_a_lost_graphics_device_is_a_present_event(self):
+        """Kind 39 (#5857): valid in the present class, refused in another, and named in a report."""
+        baseline = self._display_bundle()
+        baseline["events"].append(event(3, "present", kind=39, arg0=1, arg1=0, version=4))
+        baseline["recorder"]["recorded"] = 3
+        baseline["terminal"]["sequence"] = 3
+        flight_diff.validate_bundle(baseline)
+        candidate = copy.deepcopy(baseline)
+        candidate["events"][2]["arg1"] = 1
+        result = self._run_cli(baseline, candidate)
+        self.assertEqual(result.returncode, flight_diff.EXIT_DIVERGENCE, result.stdout + result.stderr)
+        self.assertIn("graphics-lost (39)", result.stdout)
+        baseline["events"][2]["class"] = "ge"
+        with self.assertRaises(flight_diff.FlightDiffError):
+            flight_diff.validate_bundle(baseline)
 
     def test_first_ge_draw_count_divergence_names_event_and_field(self):
         baseline = self._display_bundle()
@@ -1374,7 +1408,9 @@ class ThreadSnapshotTests(unittest.TestCase):
 
     def test_schema_pins_the_recorder_version_and_thread_cap(self):
         header = (ROOT / "src" / "rt" / "flight_recorder.h").read_text(encoding="utf-8")
-        version = int(re.search(r"SR_FLIGHT_SCHEMA_VERSION = (\d+)u", header).group(1))
+        # A bundle with the service class on has a version of its own (#5330).
+        version = int(re.search(r"SR_FLIGHT_SCHEMA_VERSION_SERVICE = (\d+)u", header).group(1))
+        self.assertEqual(int(re.search(r"SR_FLIGHT_SCHEMA_VERSION = (\d+)u", header).group(1)), version - 1)
         cap = int(re.search(r"SR_FLIGHT_MAX_THREADS = (\d+)u", header).group(1))
         schema = json.loads(flight_diff.SCHEMA_PATH.read_text(encoding="utf-8"))
         self.assertEqual(max(schema["properties"]["schema_version"]["enum"]), version)
@@ -1509,6 +1545,20 @@ class TriggerPolicySchemaTests(unittest.TestCase):
         with self.assertRaises(flight_diff.FlightDiffError):
             flight_diff.validate_bundle(bundle)
 
+    def test_every_recorder_kind_has_its_name_and_class_here(self):
+        """The C enum, the names this tool prints and the class table agree, the last kind included."""
+        header = (ROOT / "src" / "rt" / "flight_recorder.h").read_text(encoding="utf-8")
+        kinds = {int(value): name.lower().replace("_", "-") for name, value in
+                 re.findall(r"^\s*SR_FLIGHT_KIND_(\w+) = (\d+)u", header, re.M)}
+        self.assertEqual(kinds, flight_diff.EVENT_KIND_NAMES)
+        last = re.search(r"SR_FLIGHT_KIND_LAST = SR_FLIGHT_KIND_(\w+)", header)
+        assert last is not None
+        self.assertEqual(kinds[max(kinds)], last.group(1).lower().replace("_", "-"))
+        self.assertEqual([kind for kind in kinds if flight_diff._kind_class(kind) is None], [])
+        schema = json.loads(flight_diff.SCHEMA_PATH.read_text(encoding="utf-8"))
+        checkpoint = schema["properties"]["recorder"]["properties"]["triggers"]["properties"]["checkpoint"]
+        self.assertEqual(checkpoint["properties"]["kind"]["maximum"], max(kinds))
+
     def test_trigger_policy_rejects_kinds_it_cannot_record(self):
         for case, triggers, classes in (
             ("watch class disabled", v7_triggers("watch"), ["sched"]),
@@ -1517,6 +1567,8 @@ class TriggerPolicySchemaTests(unittest.TestCase):
              ["fatal"]),
             ("checkpoint class disabled", v7_triggers("checkpoint", checkpoint={"kind": 3, "occurrence": 1, "after": 0}),
              ["hle"]),
+            ("a service kind without the service class", v7_triggers("checkpoint", checkpoint={"kind": 33, "occurrence": 1, "after": 0}),
+             ["present"]),
         ):
             with self.subTest(case=case):
                 bundle = v7_bundle([], triggers=triggers, classes=classes)
@@ -1695,6 +1747,179 @@ class TriggerPolicySchemaTests(unittest.TestCase):
         self.assertIn("address=0x08a00000 width=4 value=0x11223344 first-write", result.stdout)
 
 
+def v8_service(sequence, kind, *, call=1, nid=0x6D212BAC, uid=0x113, value=0):
+    return event(sequence, "service", kind=kind, arg0=nid, arg1=uid, arg2=call, arg3=value, version=8)
+
+
+def v8_bundle(events, *, calls, open_calls=0, dropped=0, service_filter=(), limit=16):
+    for number, record in enumerate(events, start=dropped + 1):
+        record["sequence"] = number
+        record["schema_version"] = 8
+    bundle = v7_bundle(events, classes=["service"], limit=limit, dropped=dropped,
+                       sequence=events[-1]["sequence"])
+    for record in events:
+        record["schema_version"] = 8
+    bundle["schema_version"] = 8
+    bundle["recorder"]["service_filter"] = list(service_filter)
+    bundle["services"] = {"calls": calls, "open": open_calls, "dropped": dropped}
+    return bundle
+
+
+class ServiceRecordTests(unittest.TestCase):
+    """Schema 8 (#5330): an import's entry, waits and return as separate records."""
+
+    ENTRY, WAIT, END, RETURN, THREAD_END = 32, 33, 34, 35, 36
+
+    def _waited(self):
+        """A wait with callbacks: a callback was due, then the semaphore was signalled."""
+        return [v8_service(1, self.ENTRY, value=0x08804010), v8_service(2, self.WAIT, value=0x115),
+                v8_service(3, self.ENTRY, call=2, nid=0x3F53E640, uid=0x116),
+                v8_service(4, self.END, value=250), v8_service(5, self.WAIT, value=0x115),
+                v8_service(6, self.RETURN, call=2, nid=0x3F53E640, uid=0x116),
+                v8_service(7, self.END, value=(1 << 30) | 5000), v8_service(8, self.RETURN)]
+
+    def test_a_waiting_call_validates_and_reads_in_order(self):
+        bundle = v8_bundle(self._waited(), calls=2)
+        flight_diff.validate_bundle(bundle)
+        lines = flight_diff.service_history(bundle)
+        self.assertEqual([line.split()[1] for line in lines if " call=1 " in line],
+                         ["service-entry", "service-wait", "service-wait-end", "service-wait",
+                          "service-wait-end", "service-return"])
+        self.assertTrue(all("sceKernelWaitSemaCB" in line and " uid=0x113 " in line
+                            for line in lines if " call=1 " in line))
+        self.assertIn("outcome=resumed waited_us=250", lines[3])
+        self.assertIn("outcome=signalled waited_us=5000", lines[6])
+        self.assertEqual(lines[-1], "services: calls=2 open=0 dropped=0")
+
+    def test_the_open_call_and_its_wait_are_named(self):
+        # The stall: the last thing the call did is wait, and nothing ended it.
+        bundle = v8_bundle(self._waited()[:5], calls=2, open_calls=2)
+        flight_diff.validate_bundle(bundle)
+        lines = flight_diff.service_history(bundle)
+        self.assertIn("open: call=1 sceKernelWaitSemaCB uid=0x113: waiting on object 0x115 since event 5", lines)
+        self.assertIn("open: call=2 sceKernelSignalSema uid=0x116: running since event 3", lines)
+
+    def test_a_call_whose_thread_ended_is_not_open(self):
+        # One thread exits, one is terminated in its wait. Neither call returns, and neither is
+        # the stalled one, which the list names alone.
+        events = [v8_service(1, self.ENTRY, nid=0xAA73C935, uid=0x111),
+                  v8_service(2, self.THREAD_END, nid=0xAA73C935, uid=0x111, value=0x111),
+                  v8_service(3, self.ENTRY, call=2), v8_service(4, self.WAIT, call=2, value=0x115),
+                  v8_service(5, self.THREAD_END, call=2, value=0x116),
+                  v8_service(6, self.ENTRY, call=3, uid=0x117),
+                  v8_service(7, self.WAIT, call=3, uid=0x117, value=0x115)]
+        bundle = v8_bundle(events, calls=3, open_calls=1)
+        flight_diff.validate_bundle(bundle)
+        lines = flight_diff.service_history(bundle)
+        self.assertIn("service-thread-end sceKernelExitThread nid=0xaa73c935 call=1 uid=0x111 ended_by=0x111",
+                      lines[1])
+        self.assertIn("call=2 uid=0x113 ended_by=0x116", lines[4])
+        self.assertEqual(lines[7:], [
+            "services: calls=3 open=1 dropped=0",
+            "open: call=3 sceKernelWaitSemaCB uid=0x117: waiting on object 0x115 since event 7"])
+        events[5].update(arg0=0x6D212BAC, arg1=0x113, arg2=2)   # an entry after the end
+        with self.assertRaisesRegex(flight_diff.FlightDiffError, "cannot follow service-thread-end"):
+            flight_diff.validate_bundle(bundle)
+
+    def test_a_dropped_entry_is_a_gap_that_keeps_its_caller(self):
+        bundle = v8_bundle(self._waited()[4:], calls=3, open_calls=1, dropped=4, limit=4)
+        flight_diff.validate_bundle(bundle)
+        lines = flight_diff.service_history(bundle)
+        self.assertIn("gap: call=1 sceKernelWaitSemaCB uid=0x113: its entry was dropped", lines)
+        self.assertIn("gap: call=2 sceKernelSignalSema uid=0x116: its entry was dropped", lines)
+        self.assertIn("gap: 1 open calls have no retained event", lines)
+
+    def test_inconsistent_service_records_are_malformed(self):
+        def relabel(bundle):
+            bundle["events"][7]["arg1"] = 0x116
+
+        def reorder(bundle):
+            bundle["events"][1]["kind"] = self.END
+
+        def after_return(bundle):
+            bundle["events"][4]["kind"] = self.RETURN
+
+        def headless(bundle):
+            bundle["events"][0]["kind"] = self.WAIT
+
+        def outcome(bundle):
+            bundle["events"][3]["arg3"] = 3 << 30
+
+        cases = {
+            "has its NID and its caller": relabel,
+            "service-wait-end cannot follow service-entry": reorder,
+            "service-wait-end cannot follow service-return": after_return,
+            "starts at its entry": headless,
+            "a wait ends resumed": outcome,
+            "calls and open are the retained entries and ends": lambda b: b["services"].update(calls=3),
+            "open calls are calls": lambda b: b["services"].update(open=9),
+            "dropped service events": lambda b: b["services"].update(dropped=1),
+            "leaves this NID out": lambda b: b["recorder"].update(service_filter=[0x3F53E640]),
+            "missing required property 'services'": lambda b: b.pop("services"),
+            "records the service class": lambda b: (b["recorder"].update(enabled_classes=["hle"]),
+                                                   b.update(events=[], terminal={**b["terminal"], "sequence": 0},
+                                                            recorder={**b["recorder"], "recorded": 0})),
+        }
+        for reason, mutate in cases.items():
+            with self.subTest(reason=reason):
+                bundle = v8_bundle(self._waited(), calls=2)
+                mutate(bundle)
+                with self.assertRaisesRegex(flight_diff.FlightDiffError, re.escape(reason)):
+                    flight_diff.validate_bundle(bundle)
+
+    def test_older_bundles_carry_no_service_records(self):
+        for name, mutate in {
+                "class": lambda b: b["recorder"]["enabled_classes"].append("service"),
+                "filter": lambda b: b["recorder"].update(service_filter=[]),
+                "counts": lambda b: b.update(services={"calls": 0, "open": 0, "dropped": 0})}.items():
+            with self.subTest(name=name):
+                bundle = v7_bundle([event(1, "sched", kind=3, version=7)], classes=["sched"])
+                flight_diff.validate_bundle(bundle)
+                mutate(bundle)
+                with self.assertRaises(flight_diff.FlightDiffError):
+                    flight_diff.validate_bundle(bundle)
+
+    def test_different_service_filters_are_incomparable(self):
+        events = [v8_service(1, self.ENTRY), v8_service(2, self.RETURN)]
+        left = v8_bundle(copy.deepcopy(events), calls=1)
+        self.assertIsNone(flight_diff.diff_bundles(left, copy.deepcopy(left), "sequence"))
+        right = v8_bundle(copy.deepcopy(events), calls=1, service_filter=[0x6D212BAC])
+        with self.assertRaisesRegex(flight_diff.BundleIncomparable, "service filters differ"):
+            flight_diff.diff_bundles(left, right, "sequence")
+
+    def test_kinds_names_and_limits_are_the_recorders(self):
+        header = (ROOT / "src" / "rt" / "flight_recorder.h").read_text(encoding="utf-8")
+        for name in ("ENTRY", "WAIT", "WAIT_END", "RETURN", "THREAD_END"):
+            value = int(re.search(rf"SR_FLIGHT_KIND_SERVICE_{name} = (\d+)u", header).group(1))
+            self.assertEqual(value, getattr(flight_diff, f"SERVICE_{name}"))
+            self.assertEqual(flight_diff._kind_class(value), "service")
+        limit = int(re.search(r"SR_FLIGHT_SERVICE_NIDS_MAX = (\d+)u", header).group(1))
+        schema = json.loads(flight_diff.SCHEMA_PATH.read_text(encoding="utf-8"))
+        recorder = schema["properties"]["recorder"]["properties"]
+        self.assertEqual(recorder["service_filter"]["maxItems"], limit)
+        self.assertEqual(recorder["triggers"]["properties"]["checkpoint"]["properties"]["kind"]["maximum"],
+                         max(flight_diff.EVENT_KIND_NAMES))
+
+    def test_cli_prints_one_bundles_services(self):
+        with tempfile.TemporaryDirectory() as folder:
+            services, older = Path(folder) / "services.json", Path(folder) / "older.json"
+            services.write_text(json.dumps(v8_bundle(self._waited(), calls=2)), encoding="utf-8")
+            older.write_text(json.dumps(v7_bundle([event(1, "sched", kind=3)])), encoding="utf-8")
+
+            def run(*arguments):
+                return subprocess.run([sys.executable, str(ROOT / "tools" / "flight_diff.py"), *arguments],
+                                      capture_output=True, text=True, check=False)
+
+            shown = run("--services", str(services))
+            self.assertEqual(shown.returncode, 0, shown.stderr)
+            self.assertIn("service-entry    sceKernelWaitSemaCB nid=0x6d212bac call=1 ", shown.stdout)
+            refused = run("--services", str(older))
+            self.assertEqual(refused.returncode, 2)
+            self.assertIn("no service records", refused.stderr)
+            self.assertEqual(run(str(services)).returncode, 2)
+            self.assertEqual(run("--services", str(services), str(older)).returncode, 2)
+
+
 # Host primitives that sleep, yield the host thread or wait, and the guest scheduler's own
 # entry points. The recorder runs inside guest scheduling decisions, so calling any of them
 # would let logging change guest-visible timing (#320 acceptance 5).
@@ -1705,7 +1930,8 @@ _RECORDER_FORBIDDEN_CALL = re.compile(
 # ace.h is declarations, constants and pure inline arithmetic; the recorder takes ACE_SPEC_MAX from it.
 # windows.h is included on Win32 only, for MoveFileExA (the bundle's atomic replace); the call
 # check above still refuses Sleep, SwitchToThread and the WaitFor* family it declares.
-_RECORDER_INCLUDES = {"flight_recorder.h", "ace.h", "recomp.h", "errno.h", "stdio.h", "stdlib.h",
+# The cheats stamp uses an atomic int with a compile-time requirement that it is lock-free.
+_RECORDER_INCLUDES = {"flight_recorder.h", "ace.h", "recomp.h", "errno.h", "stdatomic.h", "stdio.h", "stdlib.h",
                       "string.h", "windows.h"}
 _C_COMMENT_OR_LITERAL = re.compile(
     r"/\*.*?\*/|//[^\n]*|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'", re.DOTALL)

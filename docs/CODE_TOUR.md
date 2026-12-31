@@ -17,9 +17,16 @@ because they change with every pull request.
 | `src/core/` | C | Code the player and the tools share: reading disc images, decryption, title manifests, starting a game. |
 | `tools/` | Python | Analysis and code generation, the `nk_cli.py` command line, and the test suite (`tools/test_*.py`). |
 | `src/rt/` | C | The runtime: everything linked into each built game, standing in for the PSP's system software and hardware. |
+| `src/ref/` | C++ | The [reference interpreter](ARCHITECTURE.md#srcref--reference-interpreter). |
+| `src/platform/` | C | Code that only one platform needs. So far that is `n3ds`, for the [New Nintendo 3DS](PLATFORMS.md#support-tiers). |
+| `src/psp_companion/` | C | Nakagawa Font Copy, a small program that runs on a PSP. |
+| `android/` | Java, Gradle | The Android app ([how to build it](ANDROID_DEVELOPMENT.md)). |
 | `tests/native/`, `tests/fuzzers/` | C | The native self-tests and their shared helpers, built only by test targets such as `native-core-tests`, and the fuzz targets. |
 | `Makefile`, `mk/` | GNU Make | The build. The top-level `Makefile` includes one `mk/*.mk` file per concern, for example `mk/runtime_sources.mk` (what goes into a game's executable) and `mk/selftests.mk` (the native self-tests). |
 | `build/` | generated | Generated C and objects. Never committed, never edited by hand. |
+
+Some of these files can be used without the rest of the player or runtime:
+[Host-neutral parts and their seams](ARCHITECTURE.md#host-neutral-parts-and-their-seams) lists them.
 
 ## 1. The user adds a disc
 
@@ -61,9 +68,9 @@ and decrypted output never leaves the user's machine.
 
 The Experimental **Get fonts from a game disc** action and `nk_decrypt psar-fonts` call
 `nk_psp_import_fonts()` in `src/core/nk_psp_psar_fonts.c` ([#4314](https://github.com/Jstar269/nakagawa-recomp/issues/4314)).
-This separate reader walks the updater's descriptions, skips unrelated payloads by size, and passes the
-validated PGFs through `nk_font_import_folder()` in staging. The game reads the published cache through
-`src/rt/flash0_font.c`. [Your own firmware](SETUP.md#your-own-firmware) lists the limits.
+This separate reader walks the updater's descriptions, finds the fonts by path or through the updater's file list,
+skips unrelated payloads by size, and passes the validated PGFs through `nk_font_import_folder()` in staging. The
+game reads the published cache through `src/rt/flash0_font.c`. [Your own firmware](SETUP.md#your-own-firmware) lists the limits.
 
 ## 3. Building the runtime package
 
@@ -147,9 +154,10 @@ is the exact contract.
 
 PSP games run several threads at once. The scheduler runs each guest thread on its own coroutine
 (`src/rt/sr_coro.c`: Win32 fibers on Windows, `ucontext` on Linux, and its own small assembly switch on Android, macOS and the New 3DS) and switches between them: the
-highest-priority ready thread runs, and equal priorities take turns. Translated code calls
+highest-priority ready thread runs, and threads of equal priority run in the order they became
+ready, as recorded on a PSP. Translated code calls
 `SR_YIELD` at function entries and loop back-edges, which uses up the running thread's time slice
-and lets the scheduler switch. Threads that wait on a semaphore, an event flag or a delay block
+and lets the scheduler switch; the interpreter does the same at a taken backward jump. Threads that wait on a semaphore, an event flag or a delay block
 until the scheduler wakes them.
 
 ## 10. System calls: `src/rt/hle.c` and the subsystem files
@@ -183,11 +191,24 @@ primitive to the Vulkan backend in `src/rt/gpu_sdl3vk/ge_gpu.c` through the `GeG
 keeps for each PSP framebuffer, so drawing never copies pixels back to guest memory unless
 something on the PSP side reads them.
 
+For a draw without texture coordinates or normals, the GE uses the last ones it read, even
+across lists. It applies the new draw's texture scale and normal direction. In 3D a shape
+wholly past one side of the viewport is dropped. A corner on that plane counts as inside.
+Depth uses 16 significant bits at each step from clip Z to the viewport sum. Only the optional
+32-bit depth buffer (`depth=32`) keeps the rest.
+
+The display lists in `test_ge_shape_inputs_match_psp_recordings` check #5691 against
+[pspautotests](https://github.com/hrydgard/pspautotests/tree/master/tests/gpu). The depth
+recordings cover w of 1 and 3. The reciprocal for other values is an approximation.
+The initial UV and normal before any read, and the order of morphing and reversal for
+carried normals, are unmeasured. Older GE captures start with UV (0, 0) and normal (0, 0, 1).
+
 ## 12. A frame on screen
 
 When the game shows a finished frame it calls `sceDisplaySetFrameBuf` (`h_DisplaySetFrameBuf`
 in `hle_display.c`). The frame is presented at once or at the next vblank (`sr_vblank_tick()`); either
-way `display_present_active()` hands it to `gui_present()` in `src/rt/gui.c`. `gui_present()` paces output to the PSP's 59.94 Hz display rate, then asks the
+way `display_present_active()` hands it to `gui_present()` in `src/rt/gui.c`. `gui_present()` paces output to the PSP's 59.94 Hz display rate,
+or in an Enhanced or Ace run that follows a screen near 60 Hz to that screen's, then asks the
 Vulkan backend for the frame: `gegpu_present()` in `ge_gpu.c` finds the GPU image for that
 framebuffer and `sdl3vk_present_image_ex()` in `src/rt/gpu_sdl3vk/sdl3vk.c` copies it to the
 window's swapchain. A frame the CPU drew directly into memory takes the software path instead:

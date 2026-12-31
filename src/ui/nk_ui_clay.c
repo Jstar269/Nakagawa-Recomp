@@ -71,6 +71,13 @@ typedef struct {
     } starts[NK_UI_SCROLL_MAX];
     size_t start_count;
     bool transitioning;         /* a transition ran in the last layout */
+    /* The held pointer's drag: the scroll container it moves (a Clay element id, 0 for none),
+       the pointer's y when that container last followed it, how far its content has moved with
+       the pointer since the press, and whether that ever went past NK_UI_CLAY_DRAG_SLOP. */
+    uint32_t drag_id;
+    float drag_y;
+    float drag_moved;
+    bool dragged;
     /* The text styles of the runs since the measure cache was last emptied:
        a run's Clay fontId is its style's index here. */
     NkUiClayTextStyle text_styles[NK_UI_CLAY_TEXT_STYLE_MAX];
@@ -89,6 +96,9 @@ static bool nk_ui_clay_ease(Clay_TransitionCallbackArguments arguments) {
 
 /* Clay moves a scroll container 10 px per unit of wheel delta. */
 #define NK_UI_CLAY_WHEEL_UNIT 10.0f
+/* A press that has moved content by no more than this, in logical px, is still a click: a
+   hand is never quite still. */
+#define NK_UI_CLAY_DRAG_SLOP 8.0f
 
 static Clay_ElementId nk_ui_clay_container_id(NkUiId id) {
     return Clay_GetElementIdWithIndex(CLAY_STRING("nk_ui.container"), id);
@@ -307,6 +317,13 @@ static float nk_ui_clay_word_width(const NkUiClay *clay, int font, int device_px
     space = clay->text.measure(clay->text.user, font, device_px, " ", 1u).width;
     grown = through - before - space * (float)(word - gap);
     return isfinite(grown) && grown > 0.0f ? grown : alone;
+}
+
+/* The same for `word` in a text that starts at `text`, for the code that breaks its lines. */
+float nk_ui_clay_word_px(void *opaque_clay, int font, int device_px, const char *text,
+                         const char *word, size_t length, float alone) {
+    const Clay_StringSlice slice = {.length = (int32_t)length, .chars = word, .baseChars = text};
+    return nk_ui_clay_word_width((const NkUiClay *)opaque_clay, font, device_px, slice, alone);
 }
 
 static Clay_Dimensions nk_ui_clay_measure(Clay_StringSlice text,
@@ -825,7 +842,8 @@ bool nk_ui_clay_text_styled(void *opaque_clay, NkUiId id, const char *text, size
     text_config.lineHeight = line_height;
     text_config.wrapMode = style->wrap ? CLAY_TEXT_WRAP_WORDS : CLAY_TEXT_WRAP_NONE;
     text_config.userData = (void *)(uintptr_t)id;
-    text_config.textAlignment = CLAY_TEXT_ALIGN_LEFT;
+    declaration.layout.childAlignment.x = style->center ? CLAY_ALIGN_X_CENTER : CLAY_ALIGN_X_LEFT;
+    text_config.textAlignment = style->center ? CLAY_TEXT_ALIGN_CENTER : CLAY_TEXT_ALIGN_LEFT;
     contents.isStaticallyAllocated = false;
     contents.length = (int32_t)length;
     contents.chars = text;
@@ -834,6 +852,142 @@ bool nk_ui_clay_text_styled(void *opaque_clay, NkUiId id, const char *text, size
     Clay__OpenTextElement(contents, text_config);
     Clay__CloseElement();
     return true;
+}
+
+/* The scroll data Clay keeps for element id in the current context, or NULL. */
+static Clay__ScrollContainerDataInternal *nk_ui_clay_scroll_data(uint32_t id) {
+    Clay__ScrollContainerDataInternalArray *all =
+        &Clay_GetCurrentContext()->scrollContainerDatas;
+    int32_t i;
+    for (i = 0; id != 0u && i < all->length; ++i) {
+        if (all->internalArray[i].elementId == id && all->internalArray[i].layoutElement != NULL) {
+            return &all->internalArray[i];
+        }
+    }
+    return NULL;
+}
+
+/* A flick on the old page must not move the new one when Clay reuses a container.
+   Leave the new page's requested starting offsets alone. */
+void nk_ui_clay_open_page(void *opaque_clay) {
+    NkUiClay *clay = (NkUiClay *)opaque_clay;
+    if (clay == NULL || clay->context == NULL) return;
+    Clay__ScrollContainerDataInternalArray *all = &clay->context->scrollContainerDatas;
+    for (int32_t i = 0; i < all->length; ++i) {
+        Clay__ScrollContainerDataInternal *data = &all->internalArray[i];
+        data->scrollPosition.y = 0.0f;
+        data->scrollMomentum.y = 0.0f;
+        data->pointerScrollActive = false;
+    }
+}
+
+/* Where in `over`, Clay's list of what is under the pointer, the innermost
+   vertical scroll container stands that has more content than room, or -1. The
+   list has each element after its ancestors. */
+static int32_t nk_ui_clay_scroll_target(Clay_ElementIdArray over) {
+    int32_t i;
+    for (i = over.length - 1; i >= 0; --i) {
+        Clay_ScrollContainerData data = Clay_GetScrollContainerData(over.internalArray[i]);
+        if (data.found && data.config.vertical &&
+            data.contentDimensions.height > data.scrollContainerDimensions.height) break;
+    }
+    return i;
+}
+
+/* The scroll container the wheel and a drag move in the current context (nk_ui_clay_scroll_target,
+   which nk_ui_clay_update_scroll gives Clay), or NULL. */
+static Clay__ScrollContainerDataInternal *nk_ui_clay_drag_target(void) {
+    const Clay_ElementIdArray over = Clay_GetPointerOverIds();
+    const int32_t at = nk_ui_clay_scroll_target(over);
+    return at >= 0 ? nk_ui_clay_scroll_data(over.internalArray[at].id) : NULL;
+}
+
+/* y as Clay clamps a scroll position: inside the last layout's content. */
+static float nk_ui_clay_scroll_clamp(const Clay__ScrollContainerDataInternal *data, float y) {
+    const float room = data->contentSize.height - data->layoutElement->dimensions.height;
+    return fminf(0.0f, fmaxf(y, room > 0.0f ? -room : 0.0f));
+}
+
+/* Clay puts a dragged container where the drag began plus the pointer's travel. When something
+   else has moved it since it last followed the pointer (nk_ui_clay_scroll_to), or content that
+   grew leaves room for travel past the old end, the drag goes on from where the container is:
+   else the next update would take that move back, or scroll on with the pointer at rest. */
+static void nk_ui_clay_keep_drag(const NkUiClay *clay) {
+    Clay__ScrollContainerDataInternal *data = nk_ui_clay_scroll_data(clay->drag_id);
+    if (data != NULL && data->openThisFrame && data->pointerScrollActive) {
+        const float at = data->scrollOrigin.y + clay->drag_y - data->pointerOrigin.y;
+        if (fabsf(nk_ui_clay_scroll_clamp(data, at) - data->scrollPosition.y) > 0.01f) {
+            data->scrollOrigin.y = data->scrollPosition.y;
+            data->pointerOrigin.y = clay->drag_y;
+            data->momentumTime = 0.0f;
+        }
+    }
+}
+
+/* The pointer, already at the press (nk_ui_clay_set_pointer), went down: starts measuring its
+   drag, and stops every container under it that a fling still moves. Returns whether one was
+   moving: that press only stops it. One whose momentum has run into its end is at rest. */
+bool nk_ui_clay_press(void *opaque_clay) {
+    NkUiClay *clay = (NkUiClay *)opaque_clay;
+    Clay_Context *restore;
+    Clay_ElementIdArray over;
+    Clay__ScrollContainerDataInternal *data;
+    bool stopped = false;
+    int32_t i;
+    if (clay == NULL || clay->context == NULL || clay->frame_open) {
+        return false;
+    }
+    restore = Clay_GetCurrentContext();
+    Clay_SetCurrentContext(clay->context);
+    over = Clay_GetPointerOverIds();
+    for (i = 0; i < over.length; ++i) {
+        data = nk_ui_clay_scroll_data(over.internalArray[i].id);
+        if (data != NULL && data->scrollMomentum.y != 0.0f) {
+            const float next = data->scrollPosition.y + data->scrollMomentum.y;
+            if (nk_ui_clay_scroll_clamp(data, next) != data->scrollPosition.y) stopped = true;
+            data->scrollMomentum.y = 0.0f;
+        }
+    }
+    data = nk_ui_clay_drag_target();
+    clay->drag_id = data != NULL ? data->elementId : 0u;
+    clay->drag_y = clay->context->pointerInfo.position.y;
+    clay->drag_moved = 0.0f;
+    clay->dragged = false;
+    if (data != NULL) {
+        /* The drag starts here, not where the pointer is at the next update, nor where one let
+           go since the last update started. */
+        data->pointerScrollActive = true;
+        data->scrollOrigin = data->scrollPosition;
+        data->pointerOrigin = clay->context->pointerInfo.position;
+        data->momentumTime = 0.0f;
+    }
+    Clay_SetCurrentContext(restore);
+    return stopped;
+}
+
+/* Whether the held pointer has scrolled something since its press, by more than
+   NK_UI_CLAY_DRAG_SLOP. Counts what the next update would scroll for where the pointer is now,
+   so a quick flick between two frames is a drag as it is over several. */
+bool nk_ui_clay_dragged(void *opaque_clay) {
+    NkUiClay *clay = (NkUiClay *)opaque_clay;
+    Clay_Context *restore;
+    Clay__ScrollContainerDataInternal *data;
+    if (clay == NULL || clay->context == NULL || clay->frame_open || clay->dragged) {
+        return clay != NULL && clay->dragged;
+    }
+    restore = Clay_GetCurrentContext();
+    Clay_SetCurrentContext(clay->context);
+    nk_ui_clay_keep_drag(clay);
+    data = nk_ui_clay_drag_target();
+    if (data != NULL && data->elementId == clay->drag_id && data->pointerScrollActive) {
+        const float to = data->scrollOrigin.y + clay->context->pointerInfo.position.y -
+                         data->pointerOrigin.y;
+        const float moves = nk_ui_clay_scroll_clamp(data, to) -
+                            nk_ui_clay_scroll_clamp(data, data->scrollPosition.y);
+        clay->dragged = fabsf(clay->drag_moved + moves) > NK_UI_CLAY_DRAG_SLOP;
+    }
+    Clay_SetCurrentContext(restore);
+    return clay->dragged;
 }
 
 /* Tells Clay where the pointer is, between frames, as its lifecycle asks:
@@ -853,8 +1007,9 @@ void nk_ui_clay_set_pointer(void *opaque_clay, float x, float y, bool down) {
 }
 
 /* Moves scroll container id to show its content from offset down: Clay's own
-   offset when Clay knows the container, clamped to its last content, or the
-   start it opens at. */
+   offset when Clay knows the container and its content, clamped to that, or the
+   start it opens at. A container's first layout can leave its content unknown, and
+   clamping to that would put it back at its top. */
 void nk_ui_clay_scroll_to(void *opaque_clay, NkUiId id, float offset) {
     NkUiClay *clay = (NkUiClay *)opaque_clay;
     Clay_Context *restore;
@@ -870,7 +1025,7 @@ void nk_ui_clay_scroll_to(void *opaque_clay, NkUiId id, float offset) {
     Clay_SetCurrentContext(clay->context);
     data = Clay_GetScrollContainerData(nk_ui_clay_container_id(id));
     Clay_SetCurrentContext(restore);
-    if (data.found) {
+    if (data.found && data.contentDimensions.height > 0.0f) {
         float max = data.contentDimensions.height - data.scrollContainerDimensions.height;
         data.scrollPosition->y = -(offset < max ? offset : (max > 0.0f ? max : 0.0f));
         return;
@@ -911,31 +1066,24 @@ bool nk_ui_clay_scroll_state(void *opaque_clay, NkUiId id, NkUiScrollState *out)
     return true;
 }
 
-/* Whether the wheel at the pointer scrolls something: a vertical scroll
-   container under it (a screen's, or one in Clay's layout inspector) has more
-   content than room. */
 bool nk_ui_clay_transitioning(void *opaque_clay) {
     const NkUiClay *clay = (const NkUiClay *)opaque_clay;
     return clay != NULL && clay->transitioning;
 }
 
+/* Whether the wheel at the pointer scrolls something: a vertical scroll
+   container under it (a screen's, or one in Clay's layout inspector) has more
+   content than room. */
 bool nk_ui_clay_wheel_scrolls(void *opaque_clay) {
     NkUiClay *clay = (NkUiClay *)opaque_clay;
     Clay_Context *restore;
-    Clay_ElementIdArray over;
-    bool scrolls = false;
-    int32_t i;
+    bool scrolls;
     if (clay == NULL || clay->context == NULL) {
         return false;
     }
     restore = Clay_GetCurrentContext();
     Clay_SetCurrentContext(clay->context);
-    over = Clay_GetPointerOverIds();
-    for (i = 0; i < over.length && !scrolls; ++i) {
-        Clay_ScrollContainerData data = Clay_GetScrollContainerData(over.internalArray[i]);
-        scrolls = data.found && data.config.vertical &&
-                  data.contentDimensions.height > data.scrollContainerDimensions.height;
-    }
+    scrolls = nk_ui_clay_scroll_target(Clay_GetPointerOverIds()) >= 0;
     Clay_SetCurrentContext(restore);
     return scrolls;
 }
@@ -976,14 +1124,23 @@ bool nk_ui_clay_debug(void *opaque_clay) {
    the container in ids that moved most has moved. by_player, when not NULL, gets
    for each container in ids how far the wheel, a drag or its momentum moved it:
    Clay also pulls a container back inside content that has become shorter, and
-   that pull is not counted there. */
+   that pull is not counted there, nor is a held pointer's travel until it is a
+   drag (nk_ui_clay_dragged).
+
+   Of the scroll containers under the pointer Clay gives the wheel and the drag to
+   the one it listed last, which can be an outer one with no room to move. So for
+   this call its list holds only the innermost one that can scroll. */
 float nk_ui_clay_update_scroll(void *opaque_clay, const NkUiId *ids, size_t count,
                                float wheel_px, float delta_s, float *by_player) {
     NkUiClay *clay = (NkUiClay *)opaque_clay;
     Clay_Context *restore;
     float before[NK_UI_SCROLL_MAX];
     float inside[NK_UI_SCROLL_MAX];
+    bool follows[NK_UI_SCROLL_MAX];     /* the held pointer already drags it */
     float moved = 0.0f;
+    bool held;
+    Clay_ElementIdArray over;
+    int32_t target;
     size_t i;
     if (by_player != NULL) {
         for (i = 0; ids != NULL && i < count && i < NK_UI_SCROLL_MAX; ++i) by_player[i] = 0.0f;
@@ -994,8 +1151,14 @@ float nk_ui_clay_update_scroll(void *opaque_clay, const NkUiId *ids, size_t coun
     }
     restore = Clay_GetCurrentContext();
     Clay_SetCurrentContext(clay->context);
+    nk_ui_clay_keep_drag(clay);
+    held = clay->context->pointerInfo.state == CLAY_POINTER_DATA_PRESSED ||
+           clay->context->pointerInfo.state == CLAY_POINTER_DATA_PRESSED_THIS_FRAME;
     for (i = 0; i < count; ++i) {
+        const Clay__ScrollContainerDataInternal *drag =
+            nk_ui_clay_scroll_data(nk_ui_clay_container_id(ids[i]).id);
         Clay_ScrollContainerData data = Clay_GetScrollContainerData(nk_ui_clay_container_id(ids[i]));
+        follows[i] = held && drag != NULL && drag->pointerScrollActive;
         before[i] = data.found ? data.scrollPosition->y : 0.0f;
         /* Where Clay's own clamp to the last layout's content puts it (as
            Clay_UpdateScrollContainers clamps): the start for the player's part. */
@@ -1007,14 +1170,33 @@ float nk_ui_clay_update_scroll(void *opaque_clay, const NkUiId *ids, size_t coun
             if (inside[i] > 0.0f) inside[i] = 0.0f;
         }
     }
+    over = clay->context->pointerOverIds;
+    target = nk_ui_clay_scroll_target(over);
+    if (target >= 0) {
+        clay->context->pointerOverIds.internalArray = &over.internalArray[target];
+        clay->context->pointerOverIds.length = 1;
+    }
     Clay_UpdateScrollContainers(true, (Clay_Vector2){0.0f, wheel_px / NK_UI_CLAY_WHEEL_UNIT},
                                 delta_s);
+    clay->context->pointerOverIds = over;
+    if (held) {
+        for (i = 0; i < count; ++i) {
+            const Clay__ScrollContainerDataInternal *drag =
+                nk_ui_clay_scroll_data(nk_ui_clay_container_id(ids[i]).id);
+            if (follows[i] && drag != NULL) clay->drag_moved += drag->scrollPosition.y - inside[i];
+        }
+        if (fabsf(clay->drag_moved) > NK_UI_CLAY_DRAG_SLOP) clay->dragged = true;
+        if (target >= 0) {
+            clay->drag_id = over.internalArray[target].id;
+            clay->drag_y = clay->context->pointerInfo.position.y;
+        }
+    }
     for (i = 0; i < count; ++i) {
         Clay_ScrollContainerData data = Clay_GetScrollContainerData(nk_ui_clay_container_id(ids[i]));
         if (data.found && fabsf(data.scrollPosition->y - before[i]) > moved) {
             moved = fabsf(data.scrollPosition->y - before[i]);
         }
-        if (data.found && by_player != NULL) {
+        if (data.found && by_player != NULL && (!follows[i] || clay->dragged)) {
             by_player[i] = fabsf(data.scrollPosition->y - inside[i]);
         }
     }
@@ -1085,6 +1267,45 @@ bool nk_ui_clay_element_rect(void *opaque_clay, NkUiId id, NkUiRect *out) {
     return true;
 }
 
+/* An edge a whole number of device px from the control's is drawn exactly that many from where
+   the control's own edge is drawn. Rounded on its own, an edge halfway between two px can land
+   on the other one: the two sums differ by a hair in floats. */
+static float nk_ui_clay_ring_edge(float edge, float control, float density) {
+    const float away = (edge - control) * density;
+    const float whole = floorf(away + 0.5f);
+    if (!(fabsf(away - whole) < 0.01f)) return edge;
+    return ((float)nk_ui_round_edge(control, density) + whole) / density;
+}
+
+/* Where a border that carries control `id`'s id is drawn. The focus ring's bands lie outside
+   their control; a band still easing over from another one is at no whole distance. */
+static NkUiRect nk_ui_clay_ring_rect(NkUiRect rect, uint32_t id, float density) {
+    const Clay_ElementData control = Clay_GetElementData(nk_ui_clay_container_id(id));
+    const Clay_BoundingBox at = control.boundingBox;
+    float right;
+    float bottom;
+    if (!control.found) return rect;
+    right = nk_ui_clay_ring_edge(rect.x + rect.w, at.x + at.width, density);
+    bottom = nk_ui_clay_ring_edge(rect.y + rect.h, at.y + at.height, density);
+    rect.x = nk_ui_clay_ring_edge(rect.x, at.x, density);
+    rect.y = nk_ui_clay_ring_edge(rect.y, at.y, density);
+    rect.w = right - rect.x;
+    rect.h = bottom - rect.y;
+    return rect;
+}
+
+/* The width of a border that carries control `id`'s id, in `rect` from nk_ui_clay_ring_rect. Clay
+   keeps whole logical px, which can round to one device px more or less than the band was given:
+   a band that fills the way to its control ends exactly at the control's drawn edge. */
+static float nk_ui_clay_ring_width(float width, NkUiRect rect, uint32_t id, float density) {
+    const Clay_ElementData control = Clay_GetElementData(nk_ui_clay_container_id(id));
+    float away;
+    if (!control.found) return width;
+    away = (float)(nk_ui_round_edge(control.boundingBox.x, density) -
+                   nk_ui_round_edge(rect.x, density)) / density;
+    return away > 0.0f && fabsf(width - away) <= 0.501f ? away : width;
+}
+
 bool nk_ui_clay_end(void *opaque_clay, NkUiDrawBuffer *draw, float density,
                     float delta_s, NkUiClayPaint paint, NkUiClayScissorEnd on_scissor_end,
                     void *paint_user) {
@@ -1138,7 +1359,9 @@ bool nk_ui_clay_end(void *opaque_clay, NkUiDrawBuffer *draw, float density,
             const Clay_CornerRadius *corner = &command->renderData.border.cornerRadius;
             const float radii[4] = {corner->topLeft, corner->topRight,
                                     corner->bottomRight, corner->bottomLeft};
-            ok = nk_ui_draw_add_border_corners(draw, rect, density, (float)thickness, radii,
+            rect = nk_ui_clay_ring_rect(rect, id, density);
+            ok = nk_ui_draw_add_border_corners(draw, rect, density,
+                nk_ui_clay_ring_width((float)thickness, rect, id, density), radii,
                 nk_ui_clay_color(command->renderData.border.color), id);
             break;
         }

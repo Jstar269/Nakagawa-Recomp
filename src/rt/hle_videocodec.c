@@ -62,9 +62,10 @@
  * Every value marked plain "synthetic" below is JPCSP's value at 00ac4d6d, not a PSP measurement by
  * this project; PSP request W-LLE-1 measures them. Values marked "synthetic, unrecorded read" come
  * from a W-LLE-1 read (zeroed contexts, the ATRAC3plus work area given the halfwords 0x5C28,
- * 0x5C5C and 0 at +40) that the hardware register does not record: docs/HARDWARE_ORACLE.md lists
- * PSP-VCODEC-001 as NOT_RUN. They cover Open, GetEDRAM, Init, SetMemory and Stop before any decode,
- * and sceAudiocodecCheckNeedMem, and count as synthetic until PSP-VCODEC-001 records a capture.
+ * 0x5C5C and 0 at +40) that the hardware register does not record. They cover Open, GetEDRAM, Init,
+ * SetMemory and Stop before any decode, and sceAudiocodecCheckNeedMem. The PSP-VCODEC-001 capture of
+ * 2026-12-26 has the same words (docs/HARDWARE_ORACLE.md), but it is not acceptance-eligible, so they
+ * still count as synthetic.
  * The decode words, the band layout, the CSC conversion and the copy sizes are synthetic, pending
  * W-LLE-1. Unknown codec types, a context the runtime did not open, a span that starts in ME RAM
  * and leaves it, an address in neither ME RAM nor guest memory, zero-length packets and a build
@@ -72,8 +73,8 @@
  *
  *   - sceAudiocodec decodes the movie's ATRAC3plus frames with the project's ATRAC3plus decoder
  *     (atrac3p_bridge.h), by the same frame rules sceMpegAtracDecode uses in mpeg.c. Its EDRAM
- *     comes from the same ME RAM model. Only codec 0x1000 (ATRAC3plus) is modelled: it is the
- *     one a PSMF movie carries.
+ *     comes from the same ME RAM model. Only codec 0x1000 decodes. For 0x1001 and 0x1002
+ *     the boot 414 capture covers only CheckNeedMem.
  *
  * sceVideocodec and sceMpegbase are reached through a disc mpeg.prx: sceMpeg is a guest-owned
  * library (guest_module_owns_library in hle_kernel_module.c), so a title that ships mpeg.prx runs
@@ -87,7 +88,7 @@
 
 /* ---- named results (all synthetic: the codes a PSP returns for these refusals are not measured;
  * W-LLE-1) ---- */
-/* JPCSP sceVideocodecDecode returns -1 for a type other than 0 or 1; type 1 is not modelled here. */
+/* JPCSP sceVideocodecDecode returns -1 for a type other than 0 or 1. Only type 0 decodes here. */
 #define VC_ERR_TYPE           0xFFFFFFFFu
 /* JPCSP sceVideocodecGetEDRAM returns -1 when its ME allocation fails. */
 #define VC_ERR_NO_ME_MEMORY   0xFFFFFFFFu
@@ -282,6 +283,7 @@ static int vc_guest_words(uint32_t addr, uint32_t bytes) {
 typedef struct {
     int used;
     uint32_t ctx;        /* guest address of the 96-byte context */
+    uint32_t type;
     uint32_t edram;      /* raw ME allocation behind context +92; 0 = none */
     int h264;            /* host decoder instance; -1 = none */
     uint32_t frame_count;
@@ -301,12 +303,15 @@ static VcContext *vc_find(uint32_t ctx) {
 }
 
 /* The checks every context call shares: codec type, an opened context, a readable context. */
-static uint32_t vc_context_for(const char *call, uint32_t ctx, uint32_t type, int check_type,
+typedef enum { VC_UNTYPED, VC_SETUP, VC_AVC_ONLY } VcOperation;
+static uint32_t vc_context_for(const char *call, uint32_t ctx, uint32_t type, VcOperation op,
                                VcContext **out) {
-    if (check_type && type != VC_TYPE_AVC)
-        return vc_refuse(call, "codec type other than 0 (AVC) is not modelled", VC_ERR_TYPE);
+    if (type > VC_TYPE_SECOND || (op == VC_AVC_ONLY && type != VC_TYPE_AVC))
+        return vc_refuse(call, "this operation is not modelled for the codec type", VC_ERR_TYPE);
     VcContext *c = vc_find(ctx);
     if (!c) return vc_refuse(call, "context the runtime did not open", VC_ERR_NOT_OPEN);
+    if (op != VC_UNTYPED && type != c->type)
+        return vc_refuse(call, "codec type differs from Open", VC_ERR_TYPE);
     if (!vc_guest_words(ctx, VC_CONTEXT_BYTES))
         return vc_refuse(call, "context is not a writable 96-byte guest span", VC_ERR_GUEST_ADDRESS);
     *out = c;
@@ -344,20 +349,14 @@ static void vc_note_reopen(void) {
 
 static uint32_t h_VideocodecOpen(CpuState *s) {
     const uint32_t ctx = A0, type = A1;
-    if (type == VC_TYPE_SECOND && vc_guest_words(ctx, VC_CONTEXT_BYTES) && !vc_find(ctx)) {
-        /* synthetic, unrecorded read: type 1 is refused here after three words are written. The later
-         * calls on a type 1 context are not modelled and stay refused. */
-        MEM_W32(ctx, VC_OPEN_WORD0);
-        MEM_W32(ctx + 8u, VC_OPEN_T1_WORD8);
-        MEM_W32(ctx + 24u, VC_OPEN_T1_EDRAM_BYTES);
-        return vc_refuse("sceVideocodecOpen", "codec type 1 is refused (synthetic, unrecorded read)", VC_OPEN_T1_RESULT);
-    }
-    if (type != VC_TYPE_AVC)
-        return vc_refuse("sceVideocodecOpen", "codec type other than 0 (AVC) is not modelled", VC_ERR_TYPE);
+    if (type > VC_TYPE_SECOND)
+        return vc_refuse("sceVideocodecOpen", "unknown codec type", VC_ERR_TYPE);
     if (!vc_guest_words(ctx, VC_CONTEXT_BYTES))
         return vc_refuse("sceVideocodecOpen", "context is not a writable 96-byte guest span", VC_ERR_GUEST_ADDRESS);
     VcContext *c = vc_find(ctx);
     if (c) {
+        if (type != VC_TYPE_AVC || c->type != VC_TYPE_AVC)
+            return vc_refuse("sceVideocodecOpen", "reopening type 1 is not measured", VC_ERR_TYPE);
         vc_note_reopen();
         vc_stop_decoder(c);
         c->frame_count = 0u;
@@ -371,9 +370,16 @@ static uint32_t h_VideocodecOpen(CpuState *s) {
         memset(c, 0, sizeof(*c));
         c->used = 1;
         c->ctx = ctx;
+        c->type = type;
         c->h264 = -1;
     }
     MEM_W32(ctx, VC_OPEN_WORD0);
+    /* PSP-VCODEC-001, boot 414: setup continues after the type 1 Open error. */
+    if (type == VC_TYPE_SECOND) {
+        MEM_W32(ctx + 8u, VC_OPEN_T1_WORD8);
+        MEM_W32(ctx + 24u, VC_OPEN_T1_EDRAM_BYTES);
+        return vc_refuse("sceVideocodecOpen", "type 1 keeps its setup context", VC_OPEN_T1_RESULT);
+    }
     MEM_W32(ctx + 8u, VC_OPEN_WORD8);
     MEM_W32(ctx + 24u, VC_OPEN_EDRAM_BYTES);
     return 0u;
@@ -383,7 +389,7 @@ static uint32_t h_VideocodecOpen(CpuState *s) {
  * ctx+20 = the 64-byte-aligned address, ctx+92 = the raw address. */
 static uint32_t h_VideocodecGetEDRAM(CpuState *s) {
     VcContext *c;
-    uint32_t r = vc_context_for("sceVideocodecGetEDRAM", A0, A1, 1, &c);
+    uint32_t r = vc_context_for("sceVideocodecGetEDRAM", A0, A1, VC_SETUP, &c);
     if (r) return r;
     if (c->edram)
         return vc_refuse("sceVideocodecGetEDRAM", "context already holds its ME memory", VC_ERR_STATE);
@@ -402,7 +408,7 @@ static uint32_t h_VideocodecGetEDRAM(CpuState *s) {
 /* sceVideocodecReleaseEDRAM(ctx) */
 static uint32_t h_VideocodecReleaseEDRAM(CpuState *s) {
     VcContext *c;
-    uint32_t r = vc_context_for("sceVideocodecReleaseEDRAM", A0, 0u, 0, &c);
+    uint32_t r = vc_context_for("sceVideocodecReleaseEDRAM", A0, 0u, VC_UNTYPED, &c);
     if (r) return r;
     MEM_W32(c->ctx + 20u, 0u);
     MEM_W32(c->ctx + 92u, 0u);
@@ -411,13 +417,12 @@ static uint32_t h_VideocodecReleaseEDRAM(CpuState *s) {
     return 0u;
 }
 
-/* sceVideocodecInit(ctx, type): +12 = +20 and +8 = 0 (synthetic, unrecorded read:
- * PSP-VCODEC-001, type 0). */
+/* PSP-VCODEC-001, boot 414: type 1 starts eight bytes into the aligned block. */
 static uint32_t h_VideocodecInit(CpuState *s) {
     VcContext *c;
-    uint32_t r = vc_context_for("sceVideocodecInit", A0, A1, 1, &c);
+    uint32_t r = vc_context_for("sceVideocodecInit", A0, A1, VC_SETUP, &c);
     if (r) return r;
-    MEM_W32(c->ctx + 12u, MEM_R32(c->ctx + 20u));
+    MEM_W32(c->ctx + 12u, MEM_R32(c->ctx + 20u) + (c->type == VC_TYPE_SECOND ? 8u : 0u));
     MEM_W32(c->ctx + 8u, 0u);
     return 0u;
 }
@@ -427,7 +432,7 @@ static uint32_t h_VideocodecInit(CpuState *s) {
  * (synthetic: W-LLE-1 item 1 records every word after the call). */
 static uint32_t h_VideocodecSetMemory(CpuState *s) {
     VcContext *c;
-    return vc_context_for("sceVideocodecSetMemory", A0, A1, 1, &c);
+    return vc_context_for("sceVideocodecSetMemory", A0, A1, VC_SETUP, &c);
 }
 
 /* synthetic: JPCSP sceVideocodecGetVersion writes this at context +4, citing its own JpcspTrace
@@ -437,7 +442,7 @@ static uint32_t h_VideocodecSetMemory(CpuState *s) {
 /* sceVideocodecGetVersion(ctx, type): context +4 = the version word; nothing else changes. */
 static uint32_t h_VideocodecGetVersion(CpuState *s) {
     VcContext *c;
-    uint32_t r = vc_context_for("sceVideocodecGetVersion", A0, A1, 1, &c);
+    uint32_t r = vc_context_for("sceVideocodecGetVersion", A0, A1, VC_AVC_ONLY, &c);
     if (r) return r;
     MEM_W32(c->ctx + 4u, VC_VERSION_WORD);
     return 0u;
@@ -448,7 +453,7 @@ static uint32_t h_VideocodecGetVersion(CpuState *s) {
 static uint32_t h_VideocodecGetSEI(CpuState *s) {
     static const char call[] = "sceVideocodecGetSEI";
     VcContext *c;
-    uint32_t r = vc_context_for(call, A0, A1, 1, &c);
+    uint32_t r = vc_context_for(call, A0, A1, VC_AVC_ONLY, &c);
     if (r) return r;
     const uint32_t sei = MEM_R32(c->ctx + 80u);
     if (!vc_guest_words(sei, VC_SEI_BYTES))
@@ -463,8 +468,9 @@ static uint32_t h_VideocodecGetSEI(CpuState *s) {
  * type 0). */
 static uint32_t h_VideocodecStop(CpuState *s) {
     VcContext *c;
-    uint32_t r = vc_context_for("sceVideocodecStop", A0, A1, 1, &c);
+    uint32_t r = vc_context_for("sceVideocodecStop", A0, A1, VC_SETUP, &c);
     if (r) return r;
+    if (c->type == VC_TYPE_SECOND) return 0u;
     if (c->h264 < 0 && c->frame_count == 0u)
         return vc_refuse("sceVideocodecStop", "no access unit was decoded since Open", VC_ERR_STATE);
     vc_stop_decoder(c);
@@ -476,7 +482,7 @@ static uint32_t h_VideocodecStop(CpuState *s) {
  * 40 ms; it returns at once here (synthetic timing: W-LLE-1). */
 static uint32_t h_VideocodecDelete(CpuState *s) {
     VcContext *c;
-    uint32_t r = vc_context_for("sceVideocodecDelete", A0, A1, 1, &c);
+    uint32_t r = vc_context_for("sceVideocodecDelete", A0, A1, VC_SETUP, &c);
     if (r) return r;
     vc_stop_decoder(c);
     if (c->band_base) (void)me_free(c->band_base, ME_OWNER_VIDEO, c->ctx);
@@ -588,7 +594,7 @@ static void vc_store_picture(VcContext *c, int slot, uint32_t w, uint32_t h) {
 static uint32_t h_VideocodecDecode(CpuState *s) {
     static const char call[] = "sceVideocodecDecode";
     VcContext *c;
-    uint32_t r = vc_context_for(call, A0, A1, 1, &c);
+    uint32_t r = vc_context_for(call, A0, A1, VC_AVC_ONLY, &c);
     if (r) return r;
     const uint32_t ctx = c->ctx;
     const uint32_t au_addr = MEM_R32(ctx + 36u), au_size = MEM_R32(ctx + 40u);
@@ -982,10 +988,7 @@ static uint32_t h_MpegBaseCscAvcRange(CpuState *s) {
 /* uofw error codes. */
 #define AC_ERR_NOT_RAM          0x807F0002u
 #define AC_ERR_NOT_SUPPORTED    0x80000004u /* SCE_ERROR_NOT_SUPPORTED, for a codec outside 0x1000-0x1005 */
-/* project-chosen, synthetic: uofw goes on for an in-range codec (0x1001-0x1005) that this boundary
- * does not model, and the W-LLE-1 read returned 0 from sceAudiocodecCheckNeedMem for 0x1001 and
- * 0x1002 (synthetic, unrecorded read: PSP-VCODEC-001). Such a codec is refused here, fail-closed, with
- * the same code as an out-of-range one. */
+/* Synthetic refusal for an unmodelled operation on an in-range codec. */
 #define AC_ERR_NOT_MODELLED     0x80000004u
 #define AC_ERR_PRIV_REQUIRED    0x80000023u /* SCE_ERROR_PRIV_REQUIRED */
 #define AC_ERR_EDRAM            0x807F0003u
@@ -1064,6 +1067,13 @@ static uint32_t h_AudiocodecCheckNeedMem(CpuState *s) {
         { 0x5C5Cu, 0x1F6C0u, 48000u, 7u },
     };
     const uint32_t work = A0;
+    /* PSP-VCODEC-001, boot 414. No later call was recorded for either codec. */
+    if (A1 == 0x1001u || A1 == 0x1002u) {
+        if (!vc_guest_words(work, AC_WORK_BYTES))
+            return vc_refuse(call, "work area is not a writable guest span", AC_ERR_NOT_RAM);
+        MEM_W32(work + 16u, A1 == 0x1001u ? 0x3de0u : 0x3b68u);
+        return 0u;
+    }
     const uint32_t r = ac_check(call, work, A1, AC_WORK_BYTES);
     if (r) return r;
     const uint16_t param = MEM_R16(work + AC_AT3P_PARAM_OFF);

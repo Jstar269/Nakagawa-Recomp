@@ -11,6 +11,7 @@
  * 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "state_direct.h" /* direct save states: the scanout (#2146) */
 #include "ge_scene.h"
 #include "replay_checkpoint.h" /* SR_REPLAY_CHECKPOINTS (#2147) */
 #include "cheats.h"            /* the user's cheats at each VBLANK (#2639) */
@@ -20,6 +21,10 @@
 #include "ge_renderer.h"
 #define DISPLAY_SYNC_GUEST_FB(desc) ge_renderer_get()->sync_guest_fb(desc)
 #define DISPLAY_NOTE_GUEST_FLIP() ge_renderer_get()->note_guest_flip()
+#elif defined(SR_SOFTWARE_ONLY)
+/* The software GE writes guest VRAM directly. */
+#define DISPLAY_SYNC_GUEST_FB(desc) ((void)(desc), GEGPU_SYNC_NO_TARGET)
+#define DISPLAY_NOTE_GUEST_FLIP() ((void)0)
 #else
 #define DISPLAY_SYNC_GUEST_FB(desc) gegpu_sync_guest_fb(desc)
 #define DISPLAY_NOTE_GUEST_FLIP() gegpu_note_guest_flip()
@@ -53,6 +58,7 @@ int sr_route_test_sample(uint8_t *out);
 
 /* sceDisplay: remember the framebuffer; vblank waits block until the next delivered vblank. */
 static void dump_fb_fmt(const char *path, uint32_t fbaddr, int fmt, uint32_t stride);
+static void dump_edram(const char *path);
 
 /* The PSP keeps the current scanout state separate from the next-frame
  * request.  The host presentation path is an additional, rate-limited layer;
@@ -162,10 +168,14 @@ static int snapshot_sync_ok(uint32_t fbaddr, uint32_t fmt, uint32_t stride, cons
             what, rc, fbaddr, fmt, stride);
     return 0;
 }
+/* Which frame addresses a PSP takes (pspautotests c7536502bdaacb085d696e89ecfc079a9d508050,
+ * tests/display/pointers.expected, 25 addresses): in the user and the kernel segments, cached or not,
+ * all four views of video memory and everything from 0x08000000 to 0x0fffffff, memory or not. The host
+ * shows only what display_host_span_valid takes; a present of anything else says so. */
 static int display_address_valid(uint32_t addr) {
-    uint32_t phys = (uint32_t)SR_PHYS(addr);
-    return (phys >= 0x04000000u && phys < 0x04200000u) ||
-           (phys >= SR_RAM_BASE && phys < SR_GUEST_RAM_END);
+    const uint32_t segment = addr >> 28, place = addr & 0x0fffffffu;
+    if (segment != 0u && segment != 4u && segment != 8u && segment != 0xau) return 0;
+    return (place >= 0x04000000u && place < 0x04800000u) || place >= SR_RAM_BASE;
 }
 
 /* Validate the complete host-read span before the presenter dereferences it.
@@ -188,7 +198,9 @@ static int display_host_span_valid(const DisplayFrameState *fb) {
         return 0;
     uint32_t phys = (uint32_t)SR_PHYS(fb->addr);
     if (!sr_size_add_ok(phys, bytes - 1u, &last)) return 0;
-    if (phys >= 0x04000000u && phys < 0x04200000u)
+    /* The readers take the bytes at the address itself. Those of video memory's other views lie
+     * in the first 2 MB (sr_vram_cpu_address). */
+    if (phys >= 0x04000000u && phys < 0x04800000u)
         if (last >= 0x04200000u) return 0;
     if (phys >= SR_RAM_BASE && phys < SR_GUEST_RAM_END)
         if (last >= SR_GUEST_RAM_END) return 0;
@@ -323,7 +335,7 @@ static int display_static_scanout_changed(void) {
     if (!s_display_configured || !fb->addr || !display_scanout_matches() || !gui_on())
         return 0;
     if (s_shown_scanout.gpu)
-        return ge_scanout_cpu_written();
+        return ge_scanout_written();
 #if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
     if (sched_scanout_batch_clean()) return 0;
 #endif
@@ -348,32 +360,81 @@ static int display_static_scanout_changed(void) {
     return 0;
 }
 
+/* The keyboard as the window last showed it. It is taken before the present: the present hands the
+ * window's keys to the keyboard after drawing it. */
+static OskOverlay s_osk_shown;
+
 /* Bytes of the visible picture, 272 rows of the stride. */
 static uint32_t display_scanout_bytes(const DisplayFrameState *fb) {
     return (uint32_t)fb->stride * (fb->fmt == 3 ? 4u : 2u) * SCANOUT_HEIGHT;
 }
 
-static void display_present_frame(void) {
+/* A present of the active buffer that the display did not take: it was busy, or the output slot
+ * was already used. The window then still shows an older picture, so sr_vblank_tick presents the
+ * buffer again until the display takes it or the guest sets another one (#5631).
+ *
+ * A guest that sets a picture with sync=0 in every VBLANK period replaces the refused one before
+ * the period is over. A retry at the VBLANK would show the older picture first and use up the
+ * output slot of the newer one, which would be refused in turn and shown a VBLANK late, and so
+ * on for as long as the guest keeps that pace. So the retry of such a flip lets one VBLANK pass:
+ * it runs only once a whole period brought no new picture.
+ *
+ * Paced runs and save-state runs retry. A direct load presents the restored buffer to a new
+ * window (hle_display_state_present), so the old window's refusal stays with that window. */
+static struct {
+    int pending;           /* the active buffer's present was refused */
+    int let_pass;          /* VBLANKs to let pass before the first retry */
+    int flipped;           /* a sync=0 flip since the last VBLANK */
+    int flipped_before;    /* a sync=0 flip in the VBLANK period before that one */
+} s_refused_present;
+
+static int display_retries_refused_present(void) {
+    extern int sched_vbl_paced(void);
+    return sched_vbl_paced() || sr_savestate_mode();
+}
+
+/* Whether this VBLANK, which applied no new flip, presents the refused buffer again. */
+static int display_refused_present_due(void) {
+    if (!s_refused_present.pending) return 0;
+    if (s_refused_present.let_pass) {
+        s_refused_present.let_pass--;
+        return 0;
+    }
+    /* Smooth motion holds this very picture and shows it itself (gui_ace_vblank). */
+    if (ace_smooth_holds_newest()) {
+        s_refused_present.pending = 0;
+        return 0;
+    }
+    return 1;
+}
+
+/* Returns 1 when the presenter accepted the active framebuffer (the frame a present trace
+ * reports as HOST_PRESENT_SUBMITTED), 0 when nothing was presented. */
+static int display_present_frame(void) {
+    s_refused_present.pending = 0;
     if (!display_scanout_matches()) {
         if (s_shown_scanout.gpu) ge_watch_cpu_scanout(0, 0, 0, 0);
         s_shown_scanout.frame.addr = 0;
         s_shown_scanout.gpu = 0;
     }
-    if (!gui_on() || !s_display_active.addr) return;
+    if (!gui_on() || !s_display_active.addr) return 0;
     if (!display_host_span_valid(&s_display_active)) {
         fprintf(stderr, "DISPLAY_PRESENT: refusing invalid span addr=0x%08x stride=%d fmt=%d\n",
                 s_display_active.addr, s_display_active.stride, s_display_active.fmt);
-        return;
+        return 0;
     }
     /* The same buffer shown again is a new game frame when the CPU wrote it since the last present
      * (the GE's own drawing is noted at the draw): the shown-scanout baseline is read before it
      * is replaced below. */
     if (sr_perf_enabled && display_static_scanout_changed()) sr_perf_note_render(s_display_active.addr, 1u);
     s_present_used_gpu = 0;
+    const OskOverlay osk = *sr_osk_overlay_view();
     int presented = gui_present(s_display_active.addr, s_display_active.fmt,
                                 (uint32_t)s_display_active.stride);
+    s_refused_present.pending = !presented && display_retries_refused_present();
     if (presented) {
         display_remember_scanout();
+        s_osk_shown = osk;
         if (sr_perf_enabled) sr_perf_present_frame(s_display_active.addr, display_scanout_bytes(&s_display_active),
                                                    s_vcount);
         SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_PRESENT, SR_FLIGHT_KIND_PRESENT_FRAME,
@@ -385,6 +446,7 @@ static void display_present_frame(void) {
                     s_display_active.stride);
         ge_transition_trace_check("present", s_vcount);
     }
+    return presented != 0;
 }
 
 /* A probe verdict that ends a reported dark stretch is a boot event for the player. */
@@ -418,17 +480,50 @@ static void picture_probe_collect(int block) {
  * was set, and the read count the last measured frame was charged with. A read is charged to the
  * first new frame set after it: a read after a frame's SetFrameBuf cannot be in that frame, and
  * one whose frame was presented never ages into a later one. A flip of a latched frame or of the
- * frame already shown leaves the read for the next new frame. */
+ * frame already shown leaves the read for the next new frame.
+ *
+ * Only a present the presenter took is counted. A new frame it refused is kept with its own read
+ * (s_flip_unshown): the next present it takes shows that frame for the first time, unless a newer
+ * frame replaced it. */
 static int s_flip_set;
 static uint64_t s_flip_read_seq;
 static uint64_t s_flip_input_ns;
 static uint64_t s_flip_counted_seq;
+static int s_flip_unshown;
+static uint64_t s_flip_unshown_read_seq;
+static uint64_t s_flip_unshown_input_ns;
+
+/* A flip is being submitted: the frame it shows, if new, is the one to measure. */
+static void display_latency_flip(int new_frame) {
+    if (!s_flip_set) return;
+    s_flip_set = 0;
+    if (!new_frame) return;
+    s_flip_unshown = 1;
+    s_flip_unshown_read_seq = s_flip_read_seq;
+    s_flip_unshown_input_ns = s_flip_input_ns;
+}
+
+/* The presenter took the frame submitted at now_ns. A new frame set after a read no earlier frame
+ * was charged with is measured from that read's poll. Any other present, a repeat of the frame
+ * shown, pixels the CPU changed in it, or a new frame set with no read since the last measured
+ * one, is counted, not measured: the age of an older read is not that frame's latency. */
+static void display_latency_shown(uint64_t now_ns) {
+    if (s_flip_unshown && s_flip_unshown_read_seq != s_flip_counted_seq) {
+        s_flip_counted_seq = s_flip_unshown_read_seq;
+        if (now_ns > s_flip_unshown_input_ns) ace_note_input_latency(now_ns - s_flip_unshown_input_ns);
+    } else {
+        ace_note_frame_without_read();
+    }
+    s_flip_unshown = 0;
+}
 
 /* Present the active framebuffer, then close this frame's capture (fbcap.h): the presenter
  * that showed the frame has already serviced an armed capture, and an arm nobody serviced
  * (a skipped output slot, a presenter that declined the frame) resolves here as "nothing
- * attempted", so a later present can never publish this frame's path with newer pixels. */
-static void display_present_active(int guest_flip) {
+ * attempted", so a later present can never publish this frame's path with newer pixels.
+ * Returns whether the presenter accepted the frame (display_present_frame). */
+static int display_present_active(int guest_flip) {
+    ge_thread_gate(GE_THREAD_WAIT_PRESENT);
     /* Dark-picture watch (fbcap.h): every SR_PICTURE_PROBE_EVERY VBLANKs, a present no file
      * capture wanted carries a picture probe. A presenter that serves it from host memory
      * does so inside this present, so its result is taken right after; one that reads it
@@ -444,36 +539,28 @@ static void display_present_active(int guest_flip) {
         s_vcount - s_picture_probe_vcount >= SR_PICTURE_PROBE_EVERY &&
         display_host_span_valid(&s_display_active))
         probe = sr_capture_arm_probe();
-    /* Ace Mode's 30 Hz detector (ace.h) sees every flip here, before the presenter's own slot
-     * rule can drop a second flip in one VBLANK. Off, nothing is read. */
+    /* The game's own rate (ace.h) and Ace Mode's 30 Hz detector see every flip here, before the
+     * presenter's own slot rule can drop a second flip in one VBLANK. With Ace off, only the
+     * buffer's address and the VBLANK are read. */
     int new_frame = 0;
+    if (guest_flip && s_display_active.addr) ace_note_title_flip(s_display_active.addr, s_vcount);
     if (guest_flip && g_ace_on && s_display_active.addr) {
         uint32_t bytes = (uint32_t)(s_display_active.stride > 0 ? s_display_active.stride : 512) *
                          272u * (s_display_active.fmt == 3 ? 4u : 2u);
         new_frame = ace_flip(s_display_active.addr & 0x1FFFFFu, bytes, s_vcount,
                              sr_host_monotonic_ms() * 1000000ull);
     }
-    if (guest_flip && ace_pad_requested() && s_flip_set) {
-        /* A new frame set after a read no earlier frame was charged with is measured from that
-         * read's poll. Any other present, a repeat of the frame shown or a new frame set with no
-         * read since the last measured one, is counted, not measured: the age of an older read
-         * is not that frame's latency. */
-        const uint64_t now = sched_host_now_ns();
-        if (new_frame && s_flip_read_seq != s_flip_counted_seq) {
-            s_flip_counted_seq = s_flip_read_seq;
-            if (now > s_flip_input_ns) ace_note_input_latency(now - s_flip_input_ns);
-        } else {
-            ace_note_frame_without_read();
-        }
-        s_flip_set = 0;
-    }
+    const int measure = ace_pad_requested();
+    const uint64_t submitted_ns = measure ? sched_host_now_ns() : 0u;
+    if (measure && guest_flip) display_latency_flip(new_frame);
     if (guest_flip) {
         /* The recording and host mip-chain windows count the guest's flips
          * before the presenter's slot rule can drop any. */
         sr_videorec_guest_flip();
         DISPLAY_NOTE_GUEST_FLIP();
     }
-    display_present_frame();
+    const int presented = display_present_frame();
+    if (presented && measure) display_latency_shown(submitted_ns);
     sr_capture_cancel();
     uint32_t brightest;
     if (probe && sr_capture_probe_take(&brightest)) {
@@ -484,6 +571,7 @@ static void display_present_active(int guest_flip) {
         s_picture_probe_vcount = s_vcount;
         sr_picture_watch_probe_sent(&s_picture_watch, s_vcount);
     }
+    return presented;
 }
 
 /* ---- route observation (issue #64) ------------------------------------------------
@@ -618,7 +706,7 @@ static int s_fbsnap_win_n = 0;
 static int s_fbsnap_win_parsed;  /* SR_FBSNAP_WINDOWS is read once per process */
 static int s_fbsnap_every = -1;  /* cadence latched by the first FBSNAP-owned present */
 static uint32_t s_fbsnap_after;  /* SR_FBSNAP_AFTER, latched with the cadence */
-static uint32_t s_fbsnap_last;   /* vcount of the last FBSNAP arm */
+static uint32_t s_fbsnap_last;   /* vcount of the last accepted FBSNAP arm */
 static char s_fbcap_armed[128];  /* path armed for the CURRENT frame's present ("" = none) */
 static char s_fbcap_legacy[64];  /* legacy snap_*.ppm path for the same frame ("" = none) */
 uint32_t s_vramdump_vblanks[SR_VRAMDUMP_MAX_VBLANKS];
@@ -669,13 +757,19 @@ invalid:
             SR_VRAMDUMP_MAX_VBLANKS);
 }
 
-static void vramdump_try_present(uint32_t vcount, const DisplayFrameState *fb) {
+/* Called right after display_present_active() with its answer. PASS must only ever mean a
+ * presented frame, and only the presenter knows whether it took this one: it may decline
+ * after every check made here (an output slot already used in this scanout, a busy display),
+ * which can drop most flips on the deterministic clock without a recording (#3650). The capture is
+ * written only for a present the presenter accepted, from the framebuffer it was handed; no
+ * guest code has run since. Every present counts, a repeat of a changed static scanout too: it
+ * can take the vblank's slot, and the guest's own flip is then declined. A selected vblank with
+ * no accepted present stays selected, and vramdump_note_vblank() reports it NOT_CAPTURED once
+ * it has passed. */
+static void vramdump_after_present(uint32_t vcount, const DisplayFrameState *fb, int presented) {
     vramdump_init_once();
-    if (!s_vramdump_count || !fb) return;
-    /* PASS must only ever mean a presented frame: apply the conditions
-     * display_present_active() applies before it hands a frame to the presenter. A
-     * vblank where it would decline stays selected and is reported NOT_CAPTURED. */
-    if (!gui_on() || !fb->addr || !display_host_span_valid(fb)) return;
+    if (!s_vramdump_count || !fb || !presented) return;
+    if (!fb->addr || !display_host_span_valid(fb)) return;
     for (unsigned i = 0; i < s_vramdump_count; i++) {
         unsigned bit = 1u << i;
         if (s_vramdump_vblanks[i] != vcount || (s_vramdump_done & bit)) continue;
@@ -808,10 +902,9 @@ static const char *fbcap_arm_for_present(uint32_t vcount, const DisplayFrameStat
         sr_screenshot_clear();
         fprintf(stderr, "SCREENSHOT: not saved (SR_FBDUMP or SR_FBSNAP owns the capture slot)\n");
     }
-    /* Arm only a frame display_present_active() will hand to a presenter -- the same gate
-     * vramdump_try_present() applies. With no presenter (no --gui, or none initialised)
-     * there is nothing to capture, so neither the capture nor its legacy VRAM-side
-     * snapshot is taken. */
+    /* Arm only a frame display_present_active() will hand to a presenter. With no presenter
+     * (no --gui, or none initialised) there is nothing to capture, so neither the capture nor
+     * its legacy VRAM-side snapshot is taken. */
     if (!gui_on() || !framebuf_set || !display_host_span_valid(fb)) return NULL;
     if (owner == SR_FBCAP_FBDUMP) {
         const char *fd = getenv("SR_FBDUMP");
@@ -846,7 +939,6 @@ static const char *fbcap_arm_for_present(uint32_t vcount, const DisplayFrameStat
         }
         if (!in_window || vcount < s_fbsnap_after || vcount - s_fbsnap_last < (uint32_t)fs)
             return NULL;
-        s_fbsnap_last = vcount;
         if (s_fbsnap_win_n > 0)
             snprintf(s_fbcap_armed, sizeof s_fbcap_armed, "frame_v%u.ppm", vcount);
         else if (!sr_fbcap_path(SR_FBCAP_FBSNAP, vcount, s_fbcap_armed, sizeof s_fbcap_armed))
@@ -857,10 +949,15 @@ static const char *fbcap_arm_for_present(uint32_t vcount, const DisplayFrameStat
             snprintf(s_fbcap_legacy, sizeof s_fbcap_legacy, "snap_%u.ppm",
                      (vcount / (uint32_t)fs) % 8u);
         if (!sr_capture_arm(s_fbcap_armed)) {
+            /* Say so, and leave the cadence where it was: the next present asks again, so a busy
+             * capture slot delays this capture instead of silently losing it (#3902). */
+            fprintf(stderr, "FBSNAP f=%u swapchain capture -> SKIPPED (the capture slot is busy)\n",
+                    vcount);
             s_fbcap_armed[0] = '\0';
             s_fbcap_legacy[0] = '\0';
             return NULL;
         }
+        s_fbsnap_last = vcount;
         return s_fbcap_armed;
     }
 }
@@ -942,10 +1039,7 @@ static void display_after_present(uint32_t armed_vcount) {
             if (snap_ok)
                 dump_fb_fmt("fb_present.ppm", s_display_active.addr, s_display_active.fmt,
                             (uint32_t)s_display_active.stride);
-            /* Also snapshot the whole 2MB eDRAM so any rendered region can be found regardless of which
-             * buffer/stride/format the game settled on. */
-            FILE *raw = fopen("edram.bin", "wb");
-            if (raw) { for (uint32_t a = 0x04000000; a < 0x04200000; a += 4) { uint32_t w = MEM_R32(a); fwrite(&w, 4, 1, raw); } fclose(raw); }
+            dump_edram("edram.bin");
             sr_trace_close();
             fprintf(stderr, "presented frame %u: buf=0x%08x fmt=%u stride=%u ge_pixels=%lu tex_samples=%lu tex_nonzero=%lu\n",
                     armed_vcount, s_display_active.addr, s_display_active.fmt,
@@ -974,6 +1068,11 @@ static void display_after_present(uint32_t armed_vcount) {
         }
     }
 }
+
+static int s_fbdiag = -1;
+#ifdef SR_HLE_THREAD_SELFTEST
+void sr_hle_test_fbdiag(int on) { s_fbdiag = on; }
+#endif
 
 static uint32_t h_DisplaySetFrameBuf(CpuState *s) {
     static int first_present = 1;
@@ -1028,9 +1127,10 @@ static uint32_t h_DisplaySetFrameBuf(CpuState *s) {
         /* Issue #57: arm any due present capture BEFORE the present so the recorded
          * frame is exactly the one being presented. */
         fbcap_arm_for_present(s_vcount, &s_display_active, 1, s_framebuf != 0);
-        vramdump_try_present(s_vcount, &s_display_active);
         psmf_av_video_presented(s_display_active.addr, s_display_active.stride, s_display_active.fmt);
-        display_present_active(1);
+        s_refused_present.flipped = 1;
+        vramdump_after_present(s_vcount, &s_display_active, display_present_active(1));
+        s_refused_present.let_pass = s_refused_present.flipped_before;
         screenshot_after_present();
     } else {
         s_setfb.latched++;
@@ -1050,9 +1150,9 @@ static uint32_t h_DisplaySetFrameBuf(CpuState *s) {
      * the one the GE just drew into. A mismatch means the presented framebuffer holds
      * stale/empty VRAM (black screen) while the real scene sits in another buffer. */
     {
-        static int fbd = -1;
-        if (fbd < 0) { const char *e = getenv("SR_FBDIAG"); fbd = e ? 1 : 0; }
-        if (fbd) {
+        if (s_fbdiag < 0) s_fbdiag = getenv("SR_FBDIAG") != NULL;
+        if (s_fbdiag) {
+            ge_thread_gate(GE_THREAD_WAIT_STATE);
             uint32_t ge_fb = ge_framebuffer();
             if (ge_fb && ge_fb != s_framebuf)
                 fprintf(stderr, "FRAMEBUF MISMATCH: presented=0x%08x ge_draw_target=0x%08x\n", s_framebuf, ge_fb);
@@ -1074,17 +1174,59 @@ static uint32_t h_DisplaySetFrameBuf(CpuState *s) {
     if (sync == 0u) display_after_present(s_vcount);
     return 0;
 }
+/* A game's pointer with bit 31 set is a kernel address. A PSP answers 0x80000023 to one and writes no
+ * output (pspautotests c7536502bdaacb085d696e89ecfc079a9d508050, tests/display/pointers.expected). */
+static int display_kernel_pointer(uint32_t a, uint32_t b, uint32_t c) {
+    return ((a | b | c) & 0x80000000u) != 0u;
+}
+
+static uint32_t display_kernel_pointer_error(const char *name, int *noted) {
+    if (!*noted) {
+        *noted = 1;
+        fprintf(stderr, "HLE: %s: kernel output pointer (0x80000023)\n", name);
+    }
+    return 0x80000023u;
+}
+
+/* The same recording: without a pointer for the address the call answers 0x80000103 and writes neither
+ * the stride nor the format. Those two pointers may be null. */
 static uint32_t h_DisplayGetFrameBuf(CpuState *s) {
     if (A3 > 1u) return 0x80000107u;
     const DisplayFrameState *fb = A3 == 1u ? &s_display_latched : &s_display_active;
-    if (A0 && !sr_guest_span_writable(A0, 4u)) return 0x80000103u;
+    static int kernel_noted;
+    if (display_kernel_pointer(A0, A1, A2))
+        return display_kernel_pointer_error("sceDisplayGetFrameBuf", &kernel_noted);
+    if (!A0 || !sr_guest_span_writable(A0, 4u)) {
+        static int address_noted;
+        if (!address_noted) {
+            address_noted = 1;
+            fprintf(stderr, "HLE: sceDisplayGetFrameBuf: invalid address pointer (0x80000103)\n");
+        }
+        return 0x80000103u;
+    }
     if (A1 && !sr_guest_span_writable(A1, 4u)) return 0x80000103u;
     if (A2 && !sr_guest_span_writable(A2, 4u)) return 0x80000103u;
-    if (A0) MEM_W32(A0, fb->addr);
+    MEM_W32(A0, fb->addr);
     if (A1) MEM_W32(A1, (uint32_t)fb->stride);
     if (A2) MEM_W32(A2, (uint32_t)fb->fmt);
     return 0;
 }
+
+/* The whole 2 MB eDRAM, as it is (SR_FBDUMP): any rendered region can be found in it, regardless of
+ * which buffer, stride or format the game settled on. Read as halfwords, because a 32-bit load of
+ * 0x04084000 is answered with the GE status word (fb_decode_px). */
+static void dump_edram(const char *path) {
+    FILE *raw = fopen(path, "wb");
+    if (!raw) return;
+    for (uint32_t a = 0x04000000u; a < 0x04200000u; a += 2u) {
+        const uint16_t half = MEM_R16(a);
+        fwrite(&half, sizeof half, 1, raw);
+    }
+    fclose(raw);
+}
+#ifdef SR_HLE_THREAD_SELFTEST
+void sr_hle_test_dump_edram(const char *path) { dump_edram(path); }
+#endif
 
 /* Dump a PSP framebuffer to a binary PPM. fmt: 0=5650, 1=5551, 2=4444, 3=8888. */
 static void dump_fb_fmt(const char *path, uint32_t fbaddr, int fmt, uint32_t stride) {
@@ -1127,25 +1269,19 @@ static void dump_fb_fmt(const char *path, uint32_t fbaddr, int fmt, uint32_t str
  * 3..5 us (syscall overhead, no block) with the value 1, while
  * sceDisplayWaitVblankStart waits a full 16.669..16.693 ms period and returns 0.
  *
- * The interrupt/dispatch-disabled rejection is unchanged and still precedes
- * everything: both NIDs return CAN_NOT_WAIT there (matrix L26/L27 and L34/L35,
- * both CONFORMS). Nothing downstream runs on that path -- no thread blocks on
- * VBLANK_WAIT_OBJ and scheduler virtual time is untouched.
- *
- * Still NOT modelled, and deliberately so: the interrupt-context split, where
- * sceDisplayWaitVblank succeeds with 1 (L323) while sceDisplayWaitVblankStart
- * returns ILLEGAL_CONTEXT (L325). Those cells are `NOT RUN` against this runtime
- * in docs/PSP_INTR_WAITS_MATRIX.md and belong to the interrupt-context work.
+ * Where the caller cannot wait, only WaitVblank[CB] inside VBLANK can return 1.
+ * WaitVblankStart always needs the next edge (pspautotests display/waitcontext.expected).
  * The callback variants below use the same measured wait split, while the
  * scheduler keeps servicing callbacks until a delivered VBLANK satisfies it. */
 static uint32_t h_DisplayWaitVblankStart(CpuState *s) {
     (void)s;
     if (ge_log_on()) fprintf(stderr, "HLE: WaitVblankStart (vcount=%u)\n", s_vcount);
-    if (!sched_wait_permitted()) {
+    const uint32_t refused = hle_wait_refused();
+    if (refused) {
         /* Both flip-wait skips fall back here when waiting is forbidden. Reaching the call
          * ends the caller's pad measurement even though it never enters sched_vblank_block. */
         sr_enhancement_update_waits();
-        return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+        return refused;
     }
     sched_wait_vblank_start();
     return 0;
@@ -1155,7 +1291,8 @@ static uint32_t h_DisplayWaitVblankStart(CpuState *s) {
  * 11.3.10), from generated code at the site's jal to sceDisplayWaitVblankStart, after its delay
  * slot. Nonzero means the call is skipped and $v0 is 0. It skips only a call the stock handler
  * above would block in: where waits are not permitted that handler returns CAN_NOT_WAIT without
- * blocking, so it returns 0 and the stock call runs, unskipped and uncounted. Otherwise it skips
+ * blocking, so it returns 0 and the stock call runs, unskipped and uncounted; so it does in an
+ * interrupt handler, which has no thread to delay. Otherwise it skips
  * while the run's load=fast is in effect (nk_ace_load_fast(), which counts the skip) and its pacing
  * guard has not fired (src/rt/ace.h: once a skip has happened in ACE_LOAD_PACING_UPDATES logic
  * updates in a row, every declared wait runs its stock call for the rest of the run). site and pc
@@ -1172,7 +1309,7 @@ static uint32_t h_DisplayWaitVblankStart(CpuState *s) {
 static int display_wait_skipped(CpuState *s);
 
 int nk_ace_load_skip_wait(CpuState *s, const char *site, uint32_t pc) {
-    if (!sched_wait_permitted()) return 0;
+    if (!sched_wait_permitted() || sched_is_intr_context()) return 0;
     if (!nk_ace_load_fast(site, pc)) return 0;
     return display_wait_skipped(s);
 }
@@ -1195,17 +1332,18 @@ static int display_wait_skipped(CpuState *s) {
  * of work from a VBLANK then takes two periods (33.4 ms) including the wait. The block is the load
  * skip's (above), for the same reason: a title may release a lock just before this wait (Hot Shots
  * Tennis signals a semaphore there), and a thread waiting on it, of any priority, must run as it
- * would during the stock wait. */
+ * would during the stock wait. In an interrupt handler there is no thread to delay, so the stock
+ * call runs. */
 int sr_enhancement_wait_skip(CpuState *s, const char *site, uint32_t pc) {
     (void)site;
     (void)pc;
-    if (!sched_wait_permitted()) return 0;
+    if (!sched_wait_permitted() || sched_is_intr_context()) return 0;
     return display_wait_skipped(s);
 }
 
-/* The public multi-wait contract blocks through the requested number of
- * vertical periods, then returns at the following VBLANK start. The CB form
- * also services the caller's callbacks in each period. */
+/* The multi-period wait: the requested number of VBLANK periods, counted from the end of the
+ * thread's last VBLANK wait (sched_wait_vblank_periods). The CB form also services the caller's
+ * callbacks in each period. */
 static uint32_t display_wait_vblank_start_periods(uint32_t periods, int callbacks) {
     if ((int32_t)periods <= 0) {
         /* The waits-matrix transcription records INVALID_VALUE (0x800001fe)
@@ -1213,13 +1351,10 @@ static uint32_t display_wait_vblank_start_periods(uint32_t periods, int callback
          * tests/display/vblankmulti.expected adds -1 and 0x80000000: the count is a signed int. */
         return 0x800001feu;
     }
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
     if (sched_current_uid() == 0u) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
-    for (uint32_t period = 0; period < periods; period++) {
-        if (!callbacks) sched_wait_vblank_start();
-        else if (sched_wait_vblank_cb(1) < 0) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
-    }
-    return 0;
+    return sched_wait_vblank_periods(periods, callbacks) < 0 ? SCE_KERNEL_ERROR_CAN_NOT_WAIT : 0u;
 }
 
 static uint32_t h_DisplayWaitVblankStartMulti(CpuState *s) {
@@ -1230,24 +1365,35 @@ static uint32_t h_DisplayWaitVblankStartMultiCB(CpuState *s) {
     return display_wait_vblank_start_periods(A0, 1);
 }
 
+static uint32_t display_wait_vblank_restricted(const char *name, uint32_t refused) {
+    if (sched_display_is_vblank()) return 1u;
+    if (ge_signal_handler_running())
+        return hle_unmodelled_stop(name, "called outside the vblank interval while a GE signal "
+                                         "handler runs has no measured result");
+    return refused;
+}
+
 static uint32_t h_DisplayWaitVblank(CpuState *s) {
     (void)s;
     if (ge_log_on()) fprintf(stderr, "HLE: WaitVblank (vcount=%u)\n", s_vcount);
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return display_wait_vblank_restricted("sceDisplayWaitVblank", refused);
     /* 1 when the caller was already inside the interval and did not block. */
     return (uint32_t)sched_wait_vblank();
 }
 
 static uint32_t h_DisplayWaitVblankStartCB(CpuState *s) {
     (void)s;
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
     int result = sched_wait_vblank_cb(1);
     return result < 0 ? SCE_KERNEL_ERROR_CAN_NOT_WAIT : 0u;
 }
 
 static uint32_t h_DisplayWaitVblankCB(CpuState *s) {
     (void)s;
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return display_wait_vblank_restricted("sceDisplayWaitVblankCB", refused);
     int result = sched_wait_vblank_cb(0);
     return result < 0 ? SCE_KERNEL_ERROR_CAN_NOT_WAIT : (uint32_t)result;
 }
@@ -1271,6 +1417,9 @@ static uint32_t display_get_mode_bad_span(uint32_t addr) {
 
 static uint32_t h_DisplayGetMode(CpuState *s) {
     /* Every output is checked before any is written. */
+    static int kernel_noted;
+    if (display_kernel_pointer(A0, A1, A2))
+        return display_kernel_pointer_error("sceDisplayGetMode", &kernel_noted);
     if (A0 && !sr_guest_span_writable(A0, 4u)) return display_get_mode_bad_span(A0);
     if (A1 && !sr_guest_span_writable(A1, 4u)) return display_get_mode_bad_span(A1);
     if (A2 && !sr_guest_span_writable(A2, 4u)) return display_get_mode_bad_span(A2);
@@ -1301,6 +1450,11 @@ uint32_t sr_get_ge_status(void) {
     uint32_t vblank   = sched_display_is_vblank() ? 0x20u : 0x0u;
     return 0x18u | vblank;
 }
+static uint32_t h_DisplayIsVsync(CpuState *s) {
+    (void)s;
+    return sched_display_is_vsync();
+}
+
 static uint32_t h_DisplayIsVblank(CpuState *s) {
     (void)s;
     return (sr_get_ge_status() & 0x20) ? 1 : 0;
@@ -1328,9 +1482,62 @@ static uint32_t h_DisplayGetFramePerSec(CpuState *s) {
     s->f[0] = 60000.0f / 1001.0f;
     return 0;
 }
+/* Direct save states (state_direct.h). The watchdog's place is held too, so a restored run reports
+ * a stretch without a new frame where the saved one would. The picture probe, the captures and
+ * the shown-scanout baseline are the host's. */
+static uint32_t s_hcount_offset, s_resume_mode;
+
+void hle_display_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_hcount_offset);
+    SR_STATE_FIELD(io, s_resume_mode);
+    SR_STATE_FIELD(io, s_display_active);
+    SR_STATE_FIELD(io, s_display_latched);
+    SR_STATE_FIELD(io, s_display_latched_pending);
+    SR_STATE_FIELD(io, s_display_configured);
+    SR_STATE_FIELD(io, s_framebuf);
+    SR_STATE_FIELD(io, s_vcount);
+    SR_STATE_FIELD(io, s_vcount_fwd);
+    SR_STATE_FIELD(io, s_last_flip_vcount);
+    SR_STATE_FIELD(io, s_watchdog_bucket);
+    SR_STATE_FIELD(io, s_setfb);
+}
+
+/* sceKernelLoadExec starts the PSP's system anew. A program that set neither reads resume mode 0
+ * (pspautotests display/pointers) and a line count without the last program's offset. */
+void hle_display_loadexec_reset(void) {
+    s_hcount_offset = s_resume_mode = 0u;
+}
+
+void hle_display_state_present(void) {
+    if (s_display_configured && s_display_active.addr)
+        vramdump_after_present(s_vcount, &s_display_active, display_present_active(0));
+}
+
 void ge_set_frame(uint32_t frame);
 
+/* A system dialog is drawn with a picture, and a title may show no new one while it waits for the
+ * answer. So while the window does not show the dialog or keyboard as it stands (it opened, its cursor
+ * or text changed, or it closed), the current picture is presented again at this VBLANK, and at the
+ * next ones until the window took it (#5907). Without a change nothing more is presented. This is no
+ * picture of the title's: no flip, frame or capture is counted, and the baseline of the shown
+ * scanout stays (gui_present_again). */
+static void display_show_waiting_dialog(void) {
+    const OskOverlay *osk = sr_osk_overlay_view();
+    if (osk_overlay_same_picture(osk, &s_osk_shown) && !sr_dialog_ui_awaiting_draw()) return;
+    if (!gui_on() || !s_display_configured || !s_display_active.addr ||
+        !display_host_span_valid(&s_display_active)) return;
+    const OskOverlay drawn = *osk;
+    if (gui_present_again(s_display_active.addr, s_display_active.fmt, (uint32_t)s_display_active.stride))
+        s_osk_shown = drawn;
+}
+
 void sr_vblank_tick(void) {
+    /* The GE thread's one regular stop (#4276): everything below may read the picture a list draws
+     * or the GE's own state (the static-scanout comparison, a present, the per-VBLANK statistics,
+     * checkpoints and samples), and reads it as it would after the synchronous call. */
+    ge_thread_gate(GE_THREAD_WAIT_VBLANK);
+    s_refused_present.flipped_before = s_refused_present.flipped;
+    s_refused_present.flipped = 0;
     if (s_display_latched_pending) {
         s_display_active = s_display_latched;
         s_display_latched_pending = 0;
@@ -1343,24 +1550,26 @@ void sr_vblank_tick(void) {
          * double-buffering title (which flips at VBLANK, not synchronously) with no
          * present-truthful capture at all. */
         fbcap_arm_for_present(s_vcount, &s_display_active, 1, s_framebuf != 0);
-        vramdump_try_present(s_vcount, &s_display_active);
         psmf_av_video_presented(s_display_active.addr, s_display_active.stride, s_display_active.fmt);
-        display_present_active(1);
+        vramdump_after_present(s_vcount, &s_display_active, display_present_active(1));
+        s_refused_present.let_pass = 0;
         screenshot_after_present();
         display_after_present(s_vcount);
-    } else if (display_static_scanout_changed()) {
-        /* A guest may change the visible pixels without another SetFrameBuf.
-         * A refused host present leaves the old baseline for the next VBLANK. */
+    } else if (display_static_scanout_changed() || display_refused_present_due()) {
+        /* A guest may change the visible pixels without another SetFrameBuf, and a refused
+         * host present leaves the old baseline for the next VBLANK. A buffer whose own flip
+         * was refused has no baseline: s_refused_present keeps it due. */
         static int scanout_snapshots = -1;
         if (scanout_snapshots < 0)
             scanout_snapshots = getenv("SR_FBSNAP") != NULL || getenv("SR_FBSNAP_WINDOWS") != NULL;
         if (scanout_snapshots)
             fbcap_arm_for_present(s_vcount, &s_display_active, 0, s_framebuf != 0);
-        display_present_active(0);
+        vramdump_after_present(s_vcount, &s_display_active, display_present_active(0));
         if (scanout_snapshots)
             display_after_present(s_vcount);
     }
     if (g_ace_on) gui_ace_vblank(s_vcount);
+    display_show_waiting_dialog();
     /* SR_VIDEOREC_DIR (videorec.h): this VBLANK's video frame is the newest picture presented
      * above, and the audio up to it is final. Host-side only; off, nothing is read. */
     sr_videorec_vblank(s_vcount, sched_vtime_us());
@@ -1516,6 +1725,7 @@ void sr_vblank_tick(void) {
      * It ends the process; it never skips guest work, changes pacing, or touches rendering.
      * Exit status 0 -- reaching the requested vblank is success, unlike the watchdog abort. */
     hle_state_sample_vblank(s_vcount);
+    hle_debug_commands_vblank(s_vcount);
     hle_enhancement_speed_vblank(s_vcount);
 #if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
     if (ge_finish_masked_pending()) sched_scanout_invalidate();
@@ -1552,9 +1762,56 @@ static uint32_t h_DisplayGetCurrentHcount(CpuState *s) {
     (void)s;
     return sched_display_current_hcount();
 }
+/* pspautotests display/hcount. Only the accumulated count moves. */
 static uint32_t h_DisplayGetAccumulatedHcount(CpuState *s) {
     (void)s;
-    return sched_display_accumulated_hcount();
+    return (sched_display_accumulated_hcount() + s_hcount_offset) & 0x7fffffffu;
+}
+static uint32_t h_DisplayAdjustAccumulatedHcount(CpuState *s) {
+    if (A0 > 0x7fffffffu) return 0x800001feu;
+    s_hcount_offset = A0 - sched_display_accumulated_hcount();
+    return 0;
+}
+
+/* display/pointers records both outputs and the error, but not the brightness.
+ * PPSSPP-derived, not PSP-measured: hrydgard/ppsspp 5116eb3416142fde2efa8252701d5e893cb9bbe8,
+ * sceDisplay.cpp, brightnessLevel and sceDisplayGetBrightness. */
+static uint32_t h_DisplayGetBrightness(CpuState *s) {
+    static int noted;
+    static int kernel_noted;
+    if (display_kernel_pointer(A0, A1, 0u))
+        return display_kernel_pointer_error("sceDisplayGetBrightness", &kernel_noted);
+    if (!A0 || !A1 || !sr_guest_span_writable(A0, 4u) || !sr_guest_span_writable(A1, 4u))
+        return hle_unmodelled_stop("sceDisplayGetBrightness", "cannot write both values");
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceDisplayGetBrightness uses level 84\n");
+    }
+    MEM_W32(A0, 84);
+    MEM_W32(A1, 0);
+    return 0;
+}
+
+/* pspautotests display/pointers records the initial mode and kernel address error.
+ * PPSSPP-derived, not PSP-measured: hrydgard/ppsspp 5116eb3416142fde2efa8252701d5e893cb9bbe8,
+ * sceDisplay.cpp, sceDisplaySetResumeMode and sceDisplayGetResumeMode. */
+static uint32_t h_DisplaySetResumeMode(CpuState *s) {
+    static int noted;
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceDisplaySetResumeMode stores the mode for sceDisplayGetResumeMode\n");
+    }
+    s_resume_mode = A0;
+    return 0;
+}
+static uint32_t h_DisplayGetResumeMode(CpuState *s) {
+    static int kernel_noted;
+    if (display_kernel_pointer(A0, 0u, 0u))
+        return display_kernel_pointer_error("sceDisplayGetResumeMode", &kernel_noted);
+    if (!A0 || !sr_guest_span_writable(A0, 4u))
+        return hle_unmodelled_stop("sceDisplayGetResumeMode", "cannot write the mode");
+    MEM_W32(A0, s_resume_mode);
+    return 0;
 }
 
 /* sceDisplaySetMode(mode, width, height). PSPAutotests tests/display/setmode.expected (recorded on a
@@ -1653,6 +1910,11 @@ void hle_register_display_handlers(void) {
     sr_hle_register(0x0e20f177, "sceDisplaySetMode", h_DisplaySetMode);
     sr_hle_register(0x9c6eaad7, "sceDisplayGetVcount", h_DisplayGetVcount);
     sr_hle_register(0x773dd3a3, "sceDisplayGetCurrentHcount", h_DisplayGetCurrentHcount);
+    sr_hle_register(0xa83ef139u, "sceDisplayAdjustAccumulatedHcount", h_DisplayAdjustAccumulatedHcount);
+    sr_hle_register(0x21038913u, "sceDisplayIsVsync", h_DisplayIsVsync);
+    sr_hle_register(0x31c4baa8u, "sceDisplayGetBrightness", h_DisplayGetBrightness);
+    sr_hle_register(0xbf79f646u, "sceDisplayGetResumeMode", h_DisplayGetResumeMode);
+    sr_hle_register(0xa544c486u, "sceDisplaySetResumeMode", h_DisplaySetResumeMode);
     sr_hle_register(0x210eab3a, "sceDisplayGetAccumulatedHcount", h_DisplayGetAccumulatedHcount);
     sr_hle_register(0x4d4e10ec, "sceDisplayIsVblank", h_DisplayIsVblank);
     sr_hle_register(0xb4f378fa, "sceDisplayIsForeground", h_DisplayIsForeground);

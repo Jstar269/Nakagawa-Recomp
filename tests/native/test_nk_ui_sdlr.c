@@ -37,7 +37,11 @@ int main(void) {
 
 #else
 
+/* The recipe renames SDL_LoadFunction, so nk_ui_ttf.c resolves SDL3_ttf through
+   nk_test_load_function below. Here it is SDL's own. */
+#undef SDL_LoadFunction
 #include <SDL3/SDL.h>
+#include <SDL3_ttf/SDL_ttf.h>
 
 #include <limits.h>
 #include <math.h>
@@ -59,6 +63,7 @@ static int g_failures = 0;
 
 #define GUDEA_PATH "tests/fixtures/fonts/gudea/Gudea-Regular.ttf"
 #define MPLUS_PATH "tests/fixtures/fonts/mplus1p/MPLUS1p-Regular.ttf"
+#define GOWUN_PATH "tests/fixtures/fonts/gowundodum/GowunDodum-Regular.ttf"
 
 /* Hosts the same two faces nk_ui labels will use: font 0 is the Latin body face
    with the Japanese face as its per-glyph fallback, font 1 is the Japanese face. */
@@ -155,9 +160,100 @@ static int test_ttf_japanese_shaping(void) {
     return 1;
 }
 
+/* The SDL3_ttf calls whose failure the text backend must report (#5507): each is SDL3_ttf's own
+   until a test names it in g_ttf_fails. */
+typedef enum {
+    TTF_FAILS_NONE,
+    TTF_FAILS_OPEN_FONT,
+    TTF_FAILS_CREATE_TEXT,
+    TTF_FAILS_UPDATE_TEXT,
+    TTF_FAILS_GLYPH_IMAGE
+} TtfFailure;
+static TtfFailure g_ttf_fails;
+static TTF_Font *(SDLCALL *g_ttf_open_font)(SDL_IOStream *, bool, float);
+static TTF_Text *(SDLCALL *g_ttf_create_text)(TTF_TextEngine *, TTF_Font *, const char *, size_t);
+static bool (SDLCALL *g_ttf_update_text)(TTF_Text *);
+static SDL_Surface *(SDLCALL *g_ttf_glyph_image)(TTF_Font *, Uint32, TTF_ImageType *);
+
+static TTF_Font *SDLCALL ttf_open_font(SDL_IOStream *stream, bool closeio, float px) {
+    if (g_ttf_fails == TTF_FAILS_OPEN_FONT) {
+        if (closeio) (void)SDL_CloseIO(stream);
+        return NULL;
+    }
+    return g_ttf_open_font(stream, closeio, px);
+}
+
+static TTF_Text *SDLCALL ttf_create_text(TTF_TextEngine *engine, TTF_Font *font, const char *text,
+                                         size_t length) {
+    return g_ttf_fails == TTF_FAILS_CREATE_TEXT ? NULL : g_ttf_create_text(engine, font, text, length);
+}
+
+static bool SDLCALL ttf_update_text(TTF_Text *text) {
+    /* Laid out, then refused: operations that came with a failure are not a text's glyphs. */
+    return g_ttf_update_text(text) && g_ttf_fails != TTF_FAILS_UPDATE_TEXT;
+}
+
+static SDL_Surface *SDLCALL ttf_glyph_image(TTF_Font *font, Uint32 glyph, TTF_ImageType *type) {
+    return g_ttf_fails == TTF_FAILS_GLYPH_IMAGE ? NULL : g_ttf_glyph_image(font, glyph, type);
+}
+
+SDL_FunctionPointer SDLCALL nk_test_load_function(SDL_SharedObject *library, const char *name);
+SDL_FunctionPointer SDLCALL nk_test_load_function(SDL_SharedObject *library, const char *name) {
+    SDL_FunctionPointer real = SDL_LoadFunction(library, name);
+#define FAILABLE(symbol, kept, stand_in) \
+    if (real != NULL && strcmp(name, symbol) == 0) { \
+        memcpy(&kept, &real, sizeof(kept)); \
+        return (SDL_FunctionPointer)stand_in; \
+    }
+    FAILABLE("TTF_OpenFontIO", g_ttf_open_font, ttf_open_font)
+    FAILABLE("TTF_CreateText", g_ttf_create_text, ttf_create_text)
+    FAILABLE("TTF_UpdateText", g_ttf_update_text, ttf_update_text)
+    FAILABLE("TTF_GetGlyphImageForIndex", g_ttf_glyph_image, ttf_glyph_image)
+#undef FAILABLE
+    return real;
+}
+
+static int test_ttf_failures_are_reported(void) {
+    /* A text SDL3_ttf could not lay out shapes to a negative number and a glyph it could not draw
+       fails to raster, so the renderer tries both again; each works once SDL3_ttf does (#5507). */
+    static const TtfFailure shape_failures[] = {TTF_FAILS_OPEN_FONT, TTF_FAILS_CREATE_TEXT,
+                                                TTF_FAILS_UPDATE_TEXT};
+    NkUiTtf *ttf = nk_ui_ttf_create(NULL, 0);
+    NkUiTextBackend text = nk_ui_ttf_backend(ttf);
+    NkUiGlyph glyphs[16];
+    NkUiGlyphBitmap bitmap;
+    size_t i;
+    int failed[3] = {0, 0, 0};
+    int after[3] = {0, 0, 0};
+    bool drawn = true;
+    bool drawn_after = false;
+    bool ready = ttf != NULL && nk_ui_ttf_add_font(ttf, 0, GUDEA_PATH);
+    for (i = 0; ready && i < 3u; ++i) {
+        g_ttf_fails = shape_failures[i];
+        failed[i] = text.shape(text.user, 0, 24, "Play", 4, glyphs, 16);
+        g_ttf_fails = TTF_FAILS_NONE;
+        after[i] = text.shape(text.user, 0, 24, "Play", 4, glyphs, 16);
+    }
+    if (ready && after[2] == 4) {
+        g_ttf_fails = TTF_FAILS_GLYPH_IMAGE;
+        drawn = text.raster(text.user, 0, 24, glyphs[0].glyph, &bitmap);
+        g_ttf_fails = TTF_FAILS_NONE;
+        drawn_after = text.raster(text.user, 0, 24, glyphs[0].glyph, &bitmap) && bitmap.width > 0;
+    }
+    nk_ui_ttf_destroy(ttf);
+    CHECK(ready, "a second SDL3_ttf backend with one font");
+    CHECK(failed[0] < 0 && after[0] == 4, "a font that did not open is a failure, then a text");
+    CHECK(failed[1] < 0 && after[1] == 4, "a text that was not made is a failure, then a text");
+    CHECK(failed[2] < 0 && after[2] == 4, "a text that was not laid out is a failure, then a text");
+    CHECK(!drawn && drawn_after, "a glyph without an image is a failure, not blank, then a glyph");
+    return 1;
+}
+
 /* #4027: a fallback registered with nk_ui_ttf_add_font_deferred is read only when a text first
    needs one of its characters, and that text already measures, shapes and rasterises exactly as
-   with the fallback read at start-up: no frame draws it with a missing glyph. */
+   with the fallback read at start-up: no frame draws it with a missing glyph. A second deferred
+   fallback after it (the Korean face) is not read for a text the first one draws whole, and is
+   read for the first text with a character only it has. */
 static int test_ttf_deferred_fallback(void) {
     NkUiTtf *lazy = nk_ui_ttf_create(NULL, 0);
     NkUiTextBackend eager_text = nk_ui_ttf_backend(g_ttf);
@@ -179,7 +275,8 @@ static int test_ttf_deferred_fallback(void) {
         goto done;
     }
     if (!nk_ui_ttf_add_font(lazy, 0, GUDEA_PATH) ||
-        !nk_ui_ttf_add_font_deferred(lazy, 1, MPLUS_PATH) || !nk_ui_ttf_set_fallback(lazy, 0, 1)) {
+        !nk_ui_ttf_add_font_deferred(lazy, 1, MPLUS_PATH) || !nk_ui_ttf_set_fallback(lazy, 0, 1) ||
+        !nk_ui_ttf_add_font_deferred(lazy, 2, GOWUN_PATH) || !nk_ui_ttf_set_fallback(lazy, 0, 2)) {
         printf("FAIL registering the deferred fixture fonts: %s\n", nk_ui_ttf_last_error());
         goto done;
     }
@@ -254,6 +351,22 @@ static int test_ttf_deferred_fallback(void) {
                     }
                 }
             }
+        }
+    }
+    /* All of that left the Korean face unread; the first Hangul reads it and draws from it.
+       MUTANT: nk_ui_ttf_need_text reads every deferred fallback at once -- the Japanese text
+       above already read the Korean face. */
+    {
+        static const char hangul[] = "\xEC\xA0\x80\xEC\x9E\xA5"; /* U+C800 U+C7A5 */
+        SDL_PathInfo korean;
+        const size_t before = nk_ui_ttf_loaded_bytes(lazy);
+        count = lazy_text.shape(lazy_text.user, 0, 24, hangul, sizeof(hangul) - 1u, glyphs, 16);
+        if (before != latin_bytes + (size_t)japanese.size || !SDL_GetPathInfo(GOWUN_PATH, &korean) ||
+            nk_ui_ttf_loaded_bytes(lazy) != before + (size_t)korean.size || count != 2 ||
+            (glyphs[0].glyph >> 24) != 2u || (glyphs[1].glyph >> 24) != 2u) {
+            printf("FAIL the Korean face is read for the first Hangul alone (%zu bytes before, %zu "
+                   "after, %d glyphs)\n", before, nk_ui_ttf_loaded_bytes(lazy), count);
+            goto done;
         }
     }
     ok = 1;
@@ -852,8 +965,11 @@ static int test_rounded_border_and_waves(void) {
     CHECK(nk_ui_draw_add_custom(&buffer, NK_UI_CUSTOM_WAVES, &waves,
                                 (NkUiPixelRect){0, 0, 64, 64}, 2u), "waves command");
     target_clear(&target, 0x000000FFu);
-    CHECK(nk_ui_sdlr_render(backend, &buffer.list), "render the waves");
-    CHECK(nk_ui_sdlr_render(backend, &buffer.list), "render the same waves again");
+    uint64_t wave_ns = 0;
+    CHECK(nk_ui_sdlr_render_timed(backend, &buffer.list, &wave_ns), "render the waves");
+    uint64_t first_ns = wave_ns;
+    CHECK(nk_ui_sdlr_render_timed(backend, &buffer.list, &wave_ns), "render the same waves again");
+    CHECK(first_ns > 0 && wave_ns == first_ns, "only a fresh wave picture takes CPU time");
     for (y = 0; y < 64; ++y) {
         uint32_t pixel = target_pixel(&target, 32, y);
         if ((pixel >> 16 & 0xFFu) > (brightest >> 16 & 0xFFu)) brightest = pixel;
@@ -1322,6 +1438,8 @@ static int test_shapes_are_drawn_in_order(void) {
 #define LARGE_ALLOCATION ((size_t)1024u * 1024u)
 #define OVERSIZE_ALLOCATION ((size_t)256u * 1024u * 1024u)
 static bool g_fail_large_allocations;
+static size_t g_allocations;     /* SDL allocations asked for, ever */
+static size_t g_fail_allocation; /* the one of them that fails; 0: none */
 static size_t g_oversize_requests;
 static size_t g_oversize_largest;
 static SDL_malloc_func g_sdl_malloc;
@@ -1343,15 +1461,19 @@ static bool oversize(size_t count, size_t size) {
     return false;
 }
 
+static bool allocation_fails(void) {
+    return ++g_allocations == g_fail_allocation;
+}
+
 static void *SDLCALL test_malloc(size_t size) {
-    if (oversize(1u, size)) {
+    if (oversize(1u, size) || allocation_fails()) {
         return NULL;
     }
     return g_fail_large_allocations && size >= LARGE_ALLOCATION ? NULL : g_sdl_malloc(size);
 }
 
 static void *SDLCALL test_calloc(size_t count, size_t size) {
-    if (oversize(count, size)) {
+    if (oversize(count, size) || allocation_fails()) {
         return NULL;
     }
     return g_fail_large_allocations && size != 0u && count >= LARGE_ALLOCATION / size
@@ -1359,7 +1481,7 @@ static void *SDLCALL test_calloc(size_t count, size_t size) {
 }
 
 static void *SDLCALL test_realloc(void *memory, size_t size) {
-    if (oversize(1u, size)) {
+    if (oversize(1u, size) || allocation_fails()) {
         return NULL;
     }
     return g_fail_large_allocations && size >= LARGE_ALLOCATION ? NULL : g_sdl_realloc(memory, size);
@@ -1374,6 +1496,100 @@ static bool wrap_sdl_allocator(void) {
     return g_sdl_malloc != NULL && g_sdl_calloc != NULL && g_sdl_realloc != NULL &&
            g_sdl_free != NULL &&
            SDL_SetMemoryFunctions(test_malloc, test_calloc, test_realloc, test_free);
+}
+
+/* The face the last glyph of an A and a Japanese character comes from: 0 when no fallback had
+   the character, -1 when the text did not lay out. */
+static int title_face(NkUiTtf *ttf, int px) {
+    static const char title[] = "A\xE6\x97\xA5";
+    NkUiTextBackend text = nk_ui_ttf_backend(ttf);
+    NkUiGlyph glyphs[4];
+    int count = text.shape(text.user, 0, px, title, sizeof(title) - 1u, glyphs, 4);
+    return count > 0 ? (int)(glyphs[count - 1].glyph >> 24) : -1;
+}
+
+/* Opens new sizes, failing one SDL allocation of each, a later one each time, until the title's
+   last glyph comes from `face`. Measuring no text opens a size and lays nothing out, so only
+   the opening fails. Returns that size, or 0. */
+static int lose_a_fallback(NkUiTtf *ttf, int face) {
+    NkUiTextBackend text = nk_ui_ttf_backend(ttf);
+    int px;
+    for (px = 10; px < 200; ++px) {
+        g_fail_allocation = g_allocations + (size_t)(px - 9);
+        (void)text.measure(text.user, 0, px, "", 0);
+        g_fail_allocation = 0u;
+        if (title_face(ttf, px) == face) {
+            return px;
+        }
+    }
+    return 0;
+}
+
+/* SDL allocations 1000 layouts of the title take: a try to open a font takes at least one more. */
+static size_t title_allocations(NkUiTtf *ttf) {
+    size_t before;
+    int i;
+    (void)title_face(ttf, 24);
+    before = g_allocations;
+    for (i = 0; i < 1000; ++i) {
+        (void)title_face(ttf, 24);
+    }
+    return g_allocations - before;
+}
+
+/* A fallback that could not be opened or read once is there again some seconds later, in its
+   place in the chain; one that never opens is not tried with every text. */
+static int test_ttf_failed_fallback_is_tried_again(void) {
+    static const char moved[] = SR_SELFTEST_BUILD_ROOT "/retry-font.ttf";
+    enum { ALONE, FIRST, UNREAD, BROKEN, NONE, CHAINS };
+    NkUiTtf *ttf[CHAINS];
+    size_t unread_bytes = 0u;
+    size_t broken = 0u;
+    size_t none = 0u;
+    int alone_px = 0;
+    int first_px = 0;
+    int unread = -1;
+    int back[3] = {-1, -1, -1};
+    bool ready = SDL_CopyFile(MPLUS_PATH, moved);
+    int i;
+    for (i = 0; i < CHAINS; ++i) {
+        ttf[i] = nk_ui_ttf_create(NULL, 0);
+        ready = ready && ttf[i] != NULL && nk_ui_ttf_add_font(ttf[i], 0, GUDEA_PATH);
+    }
+    ready = ready && nk_ui_ttf_add_font(ttf[ALONE], 1, MPLUS_PATH) &&
+            nk_ui_ttf_add_font(ttf[FIRST], 1, MPLUS_PATH) &&
+            nk_ui_ttf_add_font(ttf[FIRST], 2, MPLUS_PATH) &&
+            nk_ui_ttf_add_font_deferred(ttf[UNREAD], 1, moved) &&
+            nk_ui_ttf_add_font(ttf[BROKEN], 1, "README.md") &&
+            nk_ui_ttf_set_fallback(ttf[ALONE], 0, 1) && nk_ui_ttf_set_fallback(ttf[FIRST], 0, 1) &&
+            nk_ui_ttf_set_fallback(ttf[FIRST], 0, 2) && nk_ui_ttf_set_fallback(ttf[UNREAD], 0, 1) &&
+            nk_ui_ttf_set_fallback(ttf[BROKEN], 0, 1) && SDL_RemovePath(moved);
+    if (ready) {
+        broken = title_allocations(ttf[BROKEN]);
+        none = title_allocations(ttf[NONE]);
+        alone_px = lose_a_fallback(ttf[ALONE], 0);
+        first_px = lose_a_fallback(ttf[FIRST], 2);
+        unread = title_face(ttf[UNREAD], 24);
+        ready = SDL_CopyFile(MPLUS_PATH, moved);
+        unread_bytes = nk_ui_ttf_loaded_bytes(ttf[UNREAD]);
+        SDL_Delay(2200);
+        back[0] = title_face(ttf[ALONE], alone_px);
+        back[1] = title_face(ttf[FIRST], first_px);
+        back[2] = title_face(ttf[UNREAD], 24);
+        ready = ready && nk_ui_ttf_loaded_bytes(ttf[UNREAD]) > unread_bytes;
+    }
+    for (i = 0; i < CHAINS; ++i) {
+        nk_ui_ttf_destroy(ttf[i]);
+    }
+    (void)SDL_RemovePath(moved);
+    CHECK(broken < none + 500u, "a font that never opens is not tried with every text");
+    CHECK(alone_px != 0 && first_px != 0, "one failed allocation loses the first fallback");
+    CHECK(unread == 0, "a deferred font that is gone leaves its characters missing");
+    CHECK(back[0] == 1, "the fallback that did not open is there again");
+    CHECK(back[1] == 1, "and comes before the ones after it");
+    CHECK(back[2] == 1, "the deferred font that could not be read is there again");
+    CHECK(ready, "register the fonts, and read the deferred one late");
+    return 1;
 }
 
 static int test_atlas_page_failure_is_reported(void) {
@@ -2060,7 +2276,7 @@ static bool g_shape_fails;
 
 static int failing_shape(void *user, int font, int px, const char *s, size_t n, NkUiGlyph *out,
                          int max) {
-    return g_shape_fails ? 0 : overstating_shape(user, font, px, s, n, out, max);
+    return g_shape_fails ? -1 : overstating_shape(user, font, px, s, n, out, max);
 }
 
 static int test_a_text_left_out_is_tried_again(void) {
@@ -2090,6 +2306,158 @@ static int test_a_text_left_out_is_tried_again(void) {
     CHECK(stats.glyphs_drawn == 4u && stats.changes_px == 0u, "a page that is whole is kept");
     nk_ui_draw_buffer_destroy(&buffer);
     nk_ui_sdlr_destroy(backend);
+    target_close(&target);
+    return 1;
+}
+
+static int test_a_text_without_glyphs_is_drawn_once(void) {
+    /* Ideographic spaces and tabs lay out to no glyphs. Nothing failed, so the page is whole: the
+       same page draws nothing, and a page with one other box draws that box (#5507). */
+    static const char *const blanks[] = {"\xE3\x80\x80\xE3\x80\x80\xE3\x80\x80", " ", "\t"};
+    NkUiTextBackend text = nk_ui_ttf_backend(g_ttf);
+    size_t t;
+    for (t = 0; t < sizeof(blanks) / sizeof(blanks[0]); ++t) {
+        Target target;
+        NkUiSdlr *backend;
+        NkUiSdlrStats stats;
+        NkUiDrawBuffer buffer;
+        NkUiGlyph glyphs[8];
+        int page;
+        CHECK(text.shape(text.user, 0, 16, blanks[t], strlen(blanks[t]), glyphs, 8) == 0,
+              "a blank text shapes to no glyphs, which is no failure");
+        memset(&buffer, 0, sizeof(buffer));
+        CHECK(target_open(&target, 400, 300), "open a render target");
+        backend = nk_ui_sdlr_create(target.renderer, &text);
+        CHECK(backend != NULL, "create the backend");
+        for (page = 0; page < 3; ++page) {
+            nk_ui_draw_buffer_reset(&buffer);
+            CHECK(nk_ui_draw_add_text(&buffer, (NkUiPixelRect){20, 20, 200, 44}, blanks[t],
+                                      strlen(blanks[t]), 0, 16, 0xFFFFFFFFu, 1u) &&
+                      nk_ui_draw_add_rect(&buffer, (NkUiRect){40.0f, 100.0f, 20.0f, 10.0f}, 1.0f,
+                                          0.0f, page == 2 ? 0xFF0000FFu : 0x00FF00FFu, 2u),
+                  "queue a blank text and a box");
+            CHECK(nk_ui_sdlr_render_changes(backend, &buffer.list), "draw the page");
+            nk_ui_sdlr_get_stats(backend, &stats);
+            if (page == 0) CHECK(stats.changes_px == 400u * 300u, "the first call draws everything");
+            if (page == 1) CHECK(stats.changes_px == 0u, "the same page draws nothing");
+            if (page == 2) CHECK(stats.changes_px == 22u * 12u, "another box draws only the box");
+        }
+        nk_ui_draw_buffer_destroy(&buffer);
+        nk_ui_sdlr_destroy(backend);
+        target_close(&target);
+    }
+    CHECK(text.shape(text.user, 0, 16, "A", 1, NULL, 8) == 0, "no room for glyphs is no failure");
+    return 1;
+}
+
+static bool g_raster_fails;
+static bool g_measure_fails;
+
+static bool failing_raster(void *user, int font, int px, uint32_t glyph, NkUiGlyphBitmap *out) {
+    return !g_raster_fails && square_raster(user, font, px, glyph, out);
+}
+
+static bool blank_raster(void *user, int font, int px, uint32_t glyph, NkUiGlyphBitmap *out) {
+    (void)user;
+    (void)font;
+    (void)px;
+    (void)glyph;
+    memset(out, 0, sizeof(*out));
+    return true;
+}
+
+static NkUiTextSize failing_measure(void *user, int font, int px, const char *s, size_t n) {
+    NkUiTextSize size = {0.0f, 8.0f, 8.0f};
+    (void)user;
+    (void)font;
+    (void)px;
+    (void)s;
+    if (!g_measure_fails) size.width = (float)n * 4.0f;
+    return size;
+}
+
+static int test_a_glyph_left_out_is_tried_again(void) {
+    /* A glyph that could not be drawn is no blank one: neither a kept target nor a full draw
+       remembers it. One that is blank is remembered, and leaves the page whole (#5507). */
+    NkUiTextBackend text;
+    Target target;
+    NkUiSdlr *backend;
+    NkUiSdlrStats stats;
+    NkUiDrawBuffer buffer;
+    int kept;
+    memset(&text, 0, sizeof(text));
+    text.shape = failing_shape;
+    text.raster = failing_raster;
+    memset(&buffer, 0, sizeof(buffer));
+    CHECK(target_open(&target, 64, 16), "open a render target");
+    CHECK(nk_ui_draw_add_text(&buffer, (NkUiPixelRect){0, 0, 64, 16}, "xxxx", 4, 0, 8, 0xFFFFFFFFu, 1u),
+          "queue a text");
+    for (kept = 0; kept < 2; ++kept) {
+        bool (*draw)(NkUiSdlr *, const NkUiDrawList *) =
+            kept ? nk_ui_sdlr_render_changes : nk_ui_sdlr_render;
+        backend = nk_ui_sdlr_create(target.renderer, &text);
+        CHECK(backend != NULL, "create the backend");
+        g_raster_fails = true;
+        CHECK(draw(backend, &buffer.list), "the frame is drawn without the glyphs");
+        g_raster_fails = false;
+        nk_ui_sdlr_get_stats(backend, &stats);
+        CHECK(stats.glyphs_drawn == 0u && stats.atlas_glyphs == 0u, "no glyph is taken for blank");
+        CHECK(draw(backend, &buffer.list), "draw the same page again");
+        nk_ui_sdlr_get_stats(backend, &stats);
+        CHECK(stats.glyphs_drawn == 4u, "the glyphs are there");
+        nk_ui_sdlr_destroy(backend);
+    }
+    text.raster = blank_raster;
+    backend = nk_ui_sdlr_create(target.renderer, &text);
+    CHECK(backend != NULL, "create the backend");
+    CHECK(nk_ui_sdlr_render_changes(backend, &buffer.list) &&
+              nk_ui_sdlr_render_changes(backend, &buffer.list), "draw a page of blank glyphs twice");
+    nk_ui_sdlr_get_stats(backend, &stats);
+    CHECK(stats.atlas_glyphs == 1u && stats.changes_px == 0u, "a blank glyph leaves the page whole");
+    nk_ui_draw_buffer_destroy(&buffer);
+    nk_ui_sdlr_destroy(backend);
+    target_close(&target);
+    return 1;
+}
+
+static int test_a_centered_text_waits_for_its_width(void) {
+    /* Without its width a centered text has no place: it is left out, never drawn half a text to
+       the right and kept there (#5507). One that is not centered needs no width. */
+    NkUiTextBackend text;
+    Target target;
+    NkUiSdlr *backend;
+    NkUiSdlrStats stats;
+    NkUiDrawBuffer buffer;
+    int centered;
+    memset(&text, 0, sizeof(text));
+    text.measure = failing_measure;
+    text.shape = failing_shape;
+    text.raster = square_raster;
+    memset(&buffer, 0, sizeof(buffer));
+    CHECK(target_open(&target, 64, 16), "open a render target");
+    for (centered = 0; centered < 2; ++centered) {
+        const NkUiPixelRect box = {0, 0, 64, 16};
+        nk_ui_draw_buffer_reset(&buffer);
+        CHECK(centered ? nk_ui_draw_add_text_centered(&buffer, box, "xxxx", 4, 0, 8, 0xFFFFFFFFu, 1u)
+                       : nk_ui_draw_add_text(&buffer, box, "xxxx", 4, 0, 8, 0xFFFFFFFFu, 1u),
+              "queue a text");
+        backend = nk_ui_sdlr_create(target.renderer, &text);
+        CHECK(backend != NULL, "create the backend");
+        g_measure_fails = true;
+        CHECK(nk_ui_sdlr_render_changes(backend, &buffer.list), "draw without a width");
+        g_measure_fails = false;
+        nk_ui_sdlr_get_stats(backend, &stats);
+        CHECK(stats.glyphs_drawn == (centered ? 0u : 4u), "only a centered text is left out");
+        CHECK(nk_ui_sdlr_render_changes(backend, &buffer.list), "draw the same page again");
+        nk_ui_sdlr_get_stats(backend, &stats);
+        CHECK(stats.glyphs_drawn == 4u, "the text is there");
+        CHECK(target_pixel(&target, centered ? 24 : 0, 10) == 0xFFFFFFFFu, "and in its place");
+        CHECK(nk_ui_sdlr_render_changes(backend, &buffer.list), "and once more");
+        nk_ui_sdlr_get_stats(backend, &stats);
+        CHECK(stats.changes_px == 0u, "a page that is whole is kept");
+        nk_ui_sdlr_destroy(backend);
+    }
+    nk_ui_draw_buffer_destroy(&buffer);
     target_close(&target);
     return 1;
 }
@@ -2319,7 +2687,9 @@ int main(void) {
     RUN(test_image_commands);
     RUN(test_ttf_measure_and_kerning);
     RUN(test_ttf_japanese_shaping);
+    RUN(test_ttf_failed_fallback_is_tried_again);
     RUN(test_ttf_deferred_fallback);
+    RUN(test_ttf_failures_are_reported);
     RUN(test_scissor_and_custom);
     RUN(test_rounded_corner_fringe);
     RUN(test_rounded_border_and_waves);
@@ -2345,6 +2715,9 @@ int main(void) {
     RUN(test_one_change_in_the_same_box_is_drawn);
     RUN(test_an_image_left_out_is_tried_again);
     RUN(test_a_text_left_out_is_tried_again);
+    RUN(test_a_text_without_glyphs_is_drawn_once);
+    RUN(test_a_glyph_left_out_is_tried_again);
+    RUN(test_a_centered_text_waits_for_its_width);
     RUN(test_changes_leave_the_pixels_of_a_whole_draw);
 #undef RUN
     nk_ui_ttf_destroy(g_ttf);

@@ -284,9 +284,16 @@ CAPABILITY_ISSUE_REF_PAT = re.compile(r"(?:issues|pull)/(\d+)\b|#(\d+)\b")
 
 # An inline link or image destination, in every CommonMark form: a bare run of
 # non-space characters or an <angle-bracket> destination (which may hold spaces),
-# optionally followed by a "title", 'title' or (title).
+# optionally followed by a "title", 'title' or (title). Match a linked image's
+# outer destination after ")]" in the same pass. That way the end of an alt
+# text like "A (beta)]" is already consumed when looking for the next link.
+# Allow up to 32 levels of balanced parentheses in bare destinations.
+_BARE_CHAR = r"[^\s()]"
+for _ in range(32):
+    _BARE_CHAR = rf"(?:[^\s()]|\({_BARE_CHAR}*\))"
 MARKDOWN_LINK_RE = re.compile(
-    r"!?\[[^\]]*\]\(\s*(<[^>\n]*>|[^)\s]+)(?:\s+(?:\"[^\"]*\"|'[^']*'|\([^)]*\)))?\s*\)"
+    rf"(?:!?\[[^\]]*\]|(?<=\)\]))\(\s*(<[^>\n]*>|{_BARE_CHAR}+|[^)\s]+)"
+    r"""(?:\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^)\\])*\)))?\s*\)"""
 )
 # A reference-style link definition, "[label]: destination" (a footnote "[^1]:" is not one).
 MARKDOWN_REF_DEF_RE = re.compile(r"^\s*\[(?!\^)[^\]]+\]:\s*(<[^>\n]*>|\S+)")
@@ -426,8 +433,7 @@ def lint_readme(readme_path: pathlib.Path) -> list[str]:
     return errors
 
 
-# The packaged README also uses linked badges and a plain HTML image.
-_BADGE_LINK_RE = re.compile(r"(?<=\)\])\(\s*(<[^>]+>|[^)\s]+)")
+# The packaged README also uses a plain HTML image.
 _HTML_LINK_RE = re.compile(r"""(?i)<[^>]*?\b(?:src|href)\s*=\s*["']([^"']+)["']""")
 
 
@@ -451,9 +457,26 @@ def relocate_doc_links(text: str, prefix: str, *, keep_local: pathlib.Path | Non
         elif not in_fence:
             line = MARKDOWN_LINK_RE.sub(link, line)
             line = MARKDOWN_REF_DEF_RE.sub(link, line)
-            line = _BADGE_LINK_RE.sub(link, line)
             lines[i] = _HTML_LINK_RE.sub(link, line)
     return "".join(lines)
+
+
+# How an HTML page names a picture besides src and href.
+_HTML_PICTURE_RE = re.compile(r"""(?i)\b(?:srcset|poster)\s*=\s*["']([^"']+)["']""")
+
+
+def linked_files(page: pathlib.Path) -> set[pathlib.Path]:
+    """Every local path a Markdown or HTML page links or shows. A path the text only names is not one."""
+    text = page.read_text(encoding="utf-8")
+    targets = [match.group(1) for match in _HTML_LINK_RE.finditer(text)]
+    targets += [part.split()[0] for match in _HTML_PICTURE_RE.finditer(text)
+                for part in match.group(1).split(",") if part.strip()]
+    for line in text.splitlines():
+        targets += [match.group(1) for pattern in (MARKDOWN_LINK_RE, MARKDOWN_REF_DEF_RE)
+                    for match in pattern.finditer(line)]
+    local = (target.strip("<>").partition("#")[0] for target in targets
+             if not target.strip("<>").lower().startswith(EXTERNAL_LINK_PREFIXES))
+    return {pathlib.Path(os.path.normpath(page.parent / unquote(target))) for target in local if target}
 
 
 def lint_doc_links_and_topology(
@@ -492,7 +515,7 @@ def lint_doc_links_and_topology(
                 )
         if in_fence:
             continue
-        destinations = [match.group(1) for pattern in (MARKDOWN_LINK_RE, _BADGE_LINK_RE, _HTML_LINK_RE)
+        destinations = [match.group(1) for pattern in (MARKDOWN_LINK_RE, _HTML_LINK_RE)
                         for match in pattern.finditer(line)]
         ref_def = MARKDOWN_REF_DEF_RE.match(line)
         if ref_def:

@@ -26,6 +26,32 @@ static uint32_t h_SetAlarm(CpuState *s) {
     if (A1 == 0u) return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
     return sched_alarm_set(A0, A1, A2);
 }
+/* pspautotests threads/alarm/set and refer. The 64-bit clock is a delay from now, as in
+ * sceKernelSetAlarm; the status then gives the time on the system clock at which the alarm
+ * is due. A short status buffer gets each word whose first byte fits. */
+static uint32_t h_SetSysClockAlarm(CpuState *s) {
+    if (!A1 || (A1 & 0x80000000u)) return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
+    if (!A0 || (A0 & 0x80000000u) || !sr_guest_span_readable(A0, 8u))
+        return hle_unmodelled_stop("sceKernelSetSysClockAlarm", "cannot read the clock");
+    uint64_t delay = MEM_R32(A0) | ((uint64_t)MEM_R32(A0 + 4) << 32);
+    return sched_alarm_set(delay, A1, A2);
+}
+
+static uint32_t h_ReferAlarmStatus(CpuState *s) {
+    uint32_t words[5];
+    uint32_t error = sched_alarm_info(A0, words);
+    if (error) return error;
+    if (!A1 || (A1 & 0x80000000u) || !sr_guest_span_readable(A1, 4u))
+        return hle_unmodelled_stop("sceKernelReferAlarmStatus", "cannot read the size");
+    const uint32_t size = MEM_R32(A1);
+    const uint32_t count = size >= 20 ? 5 : (size + 3) / 4;
+    if (!count) return 0;
+    if (!sr_guest_span_writable(A1, count * 4))
+        return hle_unmodelled_stop("sceKernelReferAlarmStatus", "cannot write the status");
+    for (uint32_t i = 0; i < count; ++i) MEM_W32(A1 + i * 4, words[i]);
+    return 0;
+}
+
 static uint32_t h_CancelAlarm(CpuState *s) {
     (void)s;
     return sched_alarm_cancel(A0);
@@ -46,7 +72,7 @@ static uint32_t h_GetSystemTimeWide(CpuState *s) {
     s->r[3] = (uint32_t)(t >> 32);
     return (uint32_t)t;
 }
-#define VTIMER_BAD_ID 0x800201beu     /* deleted UID: measured except GetVTimerBase */
+#define VTIMER_BAD_ID 0x800201beu     /* deleted UID: measured, but GetVTimerBase's only by PSPAutotests (getbase.expected) */
 #define VTIMER_NO_SLOT 0x80020190u    /* UNMEASURED: no free slot, past the measured 64 */
 
 /* Guest time now. The refresh before the read is the one the timed waits make, so a running
@@ -104,7 +130,11 @@ static uint32_t h_StopVTimer(CpuState *s) {
 }
 
 static uint32_t h_DeleteVTimer(CpuState *s) {
-    /* a0=uid. The UID is never reissued (sr_alloc_uid), so a deleted UID stays unknown. */
+    /* a0=uid. pspautotests tests/threads/vtimers/interrupt (issue #5681): refused inside an interrupt
+     * handler, uid 0 too, so the context comes before the uid. That a GE handler gets the same
+     * code is inferred from its interrupt context (hle_in_interrupt_handler). */
+    if (hle_in_interrupt_handler()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
+    /* The UID is never reissued (sr_alloc_uid), so a deleted UID stays unknown. */
     VTimer *t = vtimer_lookup(A0);
     if (!t) return VTIMER_BAD_ID;
     memset(t, 0, sizeof *t);
@@ -264,6 +294,16 @@ static uint32_t h_GetVTimerBase(CpuState *s) {
     return 0;
 }
 
+/* sceKernelGetVTimerBaseWide(uid): GetVTimerBase's value in $v0/$v1. PSPAutotests
+ * tests/threads/vtimers/getbase.expected (rev 49ed32cd, recorded on a PSP): the time at Start while
+ * running, 0 before a start and after a stop, and -1 for a NULL, invalid or deleted id. */
+static uint32_t h_GetVTimerBaseWide(CpuState *s) {
+    const VTimer *t = vtimer_lookup(A0);
+    const uint64_t base = t ? vtimer_base_us(t) : UINT64_MAX;
+    s->r[3] = (uint32_t)(base >> 32);
+    return (uint32_t)base;
+}
+
 static uint32_t h_ReferVTimerStatus(CpuState *s) {
     /* a0=uid, a1=info. The caller's size word selects the write: 0 writes nothing, otherwise
      * min(size, 0x48) bytes. That is the rule the sema, event-flag and mailbox status calls
@@ -382,9 +422,13 @@ static uint32_t h_USec2SysClockWide(CpuState *s) {
     s->r[3] = 0u;
     return A0;
 }
+/* sceKernelLibcTime(out) returns the time and writes it to a pointer that is not NULL, an uncached one too.
+ * For an address of the kernel's half it returns 0 and writes nothing (PSP-HLE-LIBC-PTR-001 libcptr-time;
+ * PSPAutotests tests/misc/libc.expected, e37443a6, recorded 0 for 0xDEADBEEF). An address in the lower half
+ * that is no memory is not measured; it gets the same answer. */
 static uint32_t h_LibcTime(CpuState *s) {
     (void)s;
-    if (A0 && !sr_guest_span_writable(A0, 4u)) return RTC_ILLEGAL_ADDR;
+    if (A0 && ((A0 & 0x80000000u) || !sr_guest_span_writable(A0, 4u))) return 0u;
     uint64_t tick = rtc_now_tick();
     uint64_t seconds = tick >= RTC_UNIX_EPOCH_TICK
         ? (tick - RTC_UNIX_EPOCH_TICK) / 1000000u : 0u;
@@ -392,30 +436,34 @@ static uint32_t h_LibcTime(CpuState *s) {
     if (A0) MEM_W32(A0, value);
     return value;
 }
-/* The PSP libc clock surface uses the same one-million-tick-per-second unit as
- * sceKernelGetSystemTime; it is an elapsed guest CPU-time value, not Unix time. */
-static uint32_t h_LibcClock(CpuState *s) { (void)s; return (uint32_t)now_usec(); }
-/* Fill a struct timeval {sec, usec} and struct timezone {minuteswest,dsttime}.
- * Both spans are preflighted before any write. The timezone record carries the
- * system profile's settings in the BSD shape (minutes west of UTC, standard
- * offset only, and the daylight flag); what the PSP itself writes there is
- * unmeasured. */
+/* The low word of the RTC's tick, not the system time (PSP-HLE-THREAD-TIME-001 and -002 tt-libc-clock and
+ * tt-libc-time: sceRtcGetCurrentTick read next is 14 and 12 ms on, while the system time differs from it by a
+ * figure that is another in each run). */
+static uint32_t h_LibcClock(CpuState *s) { (void)s; return (uint32_t)rtc_now_tick(); }
+/* Fill a struct timeval {sec, usec} and struct timezone {minuteswest,dsttime}. The seconds are those since
+ * midnight UTC, not since 1970, and the timezone record is 0, 0 on a console whose local clock is five
+ * hours behind UTC (PSP-HLE-THREAD-TIME-001 and -002 tt-libc-time, tt-libc-second).
+ * Both runs were on one day, so what a PSP does at the next midnight is not known. Here the seconds count on
+ * from the midnight before the program started: after a jump from 86399 to 0, a game that waits for a
+ * difference would wait for a day.
+ * An address of the kernel's half, in either pointer, is answered with 1 and neither record is written;
+ * uncached addresses work (PSP-HLE-LIBC-PTR-001 libcptr-day, libcptr-zone).
+ * Both spans are preflighted before any write; the refusal of a lower address is unmeasured. */
 static uint32_t h_LibcGettimeofday(CpuState *s) {
     (void)s;
+    if ((A0 | A1) & 0x80000000u) return 1u;
     if (A0 && !sr_guest_span_writable(A0, 8u)) return RTC_ILLEGAL_ADDR;
     if (A1 && !sr_guest_span_writable(A1, 8u)) return RTC_ILLEGAL_ADDR;
     uint64_t tick = rtc_now_tick();
-    uint64_t unix_usec = tick >= RTC_UNIX_EPOCH_TICK ? tick - RTC_UNIX_EPOCH_TICK : 0u;
+    const uint64_t midnight = rtc_start_midnight_tick();
+    const uint64_t usec = tick >= midnight ? tick - midnight : 0u;
     if (A0) {
-        MEM_W32(A0, (uint32_t)(unix_usec / 1000000u));
-        MEM_W32(A0 + 4u, (uint32_t)(unix_usec % 1000000u));
+        MEM_W32(A0, (uint32_t)(usec / 1000000u));
+        MEM_W32(A0 + 4u, (uint32_t)(usec % 1000000u));
     }
     if (A1) {
-        int32_t zone;
-        uint32_t daylight;
-        (void)psp_profile_local_offset_minutes(&zone, &daylight);
-        MEM_W32(A1, 0u - (uint32_t)zone);
-        MEM_W32(A1 + 4u, daylight);
+        MEM_W32(A1, 0u);
+        MEM_W32(A1 + 4u, 0u);
     }
     return 0;
 }
@@ -425,6 +473,8 @@ static uint32_t h_LibcGettimeofday(CpuState *s) {
 
 /* From hle_register_kernel_import_sweep_handlers(). */
 void hle_register_kernel_import_sweep_kernel_time_1(void) {
+    sr_hle_register(0xb2c25152u, "sceKernelSetSysClockAlarm", h_SetSysClockAlarm);
+    sr_hle_register(0xdaa3f564u, "sceKernelReferAlarmStatus", h_ReferAlarmStatus);
     sr_hle_register(0x6652b8ca, "sceKernelSetAlarm", h_SetAlarm);
     sr_hle_register(0xba6b92e2, "sceKernelSysClock2USec", h_SysClock2USec);
     sr_hle_register(0x110dec9au, "sceKernelUSec2SysClock", h_USec2SysClock);
@@ -463,6 +513,7 @@ void hle_register_unregistered_import_kernel_time_2(void) {
     sr_hle_register(0xd0aeee87u, "sceKernelStopVTimer", h_StopVTimer);
     sr_hle_register(0x328f9e52u, "sceKernelDeleteVTimer", h_DeleteVTimer);
     sr_hle_register(0xb3a59970u, "sceKernelGetVTimerBase", h_GetVTimerBase);
+    sr_hle_register(0xb7c18b77u, "sceKernelGetVTimerBaseWide", h_GetVTimerBaseWide);
     sr_hle_register(0x5f32beaau, "sceKernelReferVTimerStatus", h_ReferVTimerStatus);
     /* VTimer time: the Wide getter and both setters (pspautotests-recorded; see their header). */
     sr_hle_register(0xc0b3ffd2u, "sceKernelGetVTimerTimeWide", h_GetVTimerTimeWide);

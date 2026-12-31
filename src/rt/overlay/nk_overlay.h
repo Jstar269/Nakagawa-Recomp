@@ -12,6 +12,7 @@
    action the frame returns. docs/PLAYER_UI_DESIGN.md "In-game overlay (C9c)" is the
    visual spec. */
 
+#include "nk_cheats.h"
 #include "nk_input_profile.h"
 #include "nk_ui.h"
 #include "nk_ui_widgets.h"
@@ -29,6 +30,17 @@ typedef enum {
     NK_OVERLAY_OPEN_PAD_LOST   /* the controller in use went away */
 } NkOverlayOpenReason;
 
+/* A game may end one session and start the next between rooms (#6066). Zero lets
+   an offline game pause immediately. A live session cancels any pending deadline. */
+static inline bool nk_overlay_rooms_over(uint64_t *deadline_ns, bool over, uint64_t now_ns) {
+    if (!over) {
+        *deadline_ns = UINT64_MAX;
+        return false;
+    }
+    if (*deadline_ns == UINT64_MAX) *deadline_ns = now_ns + 2000000000ull;
+    return now_ns >= *deadline_ns;
+}
+
 typedef enum {
     NK_OVERLAY_SCREEN_MENU = 0,
     NK_OVERLAY_SCREEN_SETTINGS,
@@ -37,6 +49,8 @@ typedef enum {
     NK_OVERLAY_SCREEN_PAD_LOST,
     NK_OVERLAY_SCREEN_VRAM,      /* developer mode only (#314) */
     NK_OVERLAY_SCREEN_PROFILE,   /* developer mode only (#314) */
+    NK_OVERLAY_SCREEN_MARK,      /* mark a problem for the local problem report (#3404) */
+    NK_OVERLAY_SCREEN_CHEATS,
     NK_OVERLAY_SCREEN_COUNT
 } NkOverlayScreen;
 
@@ -45,12 +59,15 @@ typedef enum {
     NK_OVERLAY_ACT_RESUME,       /* close the overlay; the game goes on */
     NK_OVERLAY_ACT_QUIT,         /* confirmed: end the run, back to the library */
     NK_OVERLAY_ACT_SET_SCALING,  /* value: the new game scaling (NK_OVERLAY_SCALING_*) */
+    NK_OVERLAY_ACT_TOGGLE_CHEAT,
     NK_OVERLAY_ACT_SET_HUD,      /* value: 1 shows the performance HUD, 0 hides it */
     NK_OVERLAY_ACT_SET_READOUT,  /* value: 1 shows Ace Mode's speed readout, 0 hides it */
     NK_OVERLAY_ACT_SET_FULLSCREEN, /* value: 1 makes the game window fullscreen, 0 windowed */
     NK_OVERLAY_ACT_SET_PACING,   /* value: the new frame pacing (NK_OVERLAY_PACING_*) */
     NK_OVERLAY_ACT_VRAM_VIEW,    /* the VRAM viewer's window moved: decode it again */
-    NK_OVERLAY_ACT_SET_TEXDUMP   /* value: 1 starts the texture dump, 0 stops it */
+    NK_OVERLAY_ACT_SET_TEXDUMP,  /* value: 1 starts the texture dump, 0 stops it */
+    NK_OVERLAY_ACT_SET_RENDER_SCALE, /* value: the new render scale, 1 to NK_OVERLAY_RENDER_SCALE_MAX */
+    NK_OVERLAY_ACT_MARK_PROBLEM  /* value: what went wrong (NK_OVERLAY_MARK_*) */
 } NkOverlayActionKind;
 
 typedef struct {
@@ -66,12 +83,24 @@ enum {
     NK_OVERLAY_PACING_COUNT
 };
 
+/* The render scales the row offers, 1x to this (ge_gpu.h, GEGPU_RENDER_SCALE_MAX). */
+#define NK_OVERLAY_RENDER_SCALE_MAX 4
+
 /* Game scaling, in the order of the runtime's SDL3VK_SCALING_* values. */
 enum {
     NK_OVERLAY_SCALING_SHARP = 0,
     NK_OVERLAY_SCALING_INTEGER = 1,
     NK_OVERLAY_SCALING_SMOOTH = 2,
     NK_OVERLAY_SCALING_COUNT
+};
+
+/* What a problem mark is about, in the order of the mark page's buttons. */
+enum {
+    NK_OVERLAY_MARK_SOUND = 0,
+    NK_OVERLAY_MARK_PICTURE,
+    NK_OVERLAY_MARK_CONTROLS,
+    NK_OVERLAY_MARK_OTHER,
+    NK_OVERLAY_MARK_COUNT
 };
 
 /* One row of the controls page: the PSP control and what drives it. NULL or ""
@@ -183,7 +212,8 @@ void nk_overlay_vram_step(NkOverlayVramSurface *view, int dir);
 const char *nk_overlay_vram_format_name(uint32_t format);
 
 /* The Profile page: labelled rows and a bar per closed telemetry interval. */
-#define NK_OVERLAY_PROFILE_ROWS 10u
+#define NK_OVERLAY_PROFILE_HOT_BLOCKS 3u   /* rows of the most entered blocks (SR_PROFILE) */
+#define NK_OVERLAY_PROFILE_ROWS (11u + NK_OVERLAY_PROFILE_HOT_BLOCKS)
 #define NK_OVERLAY_PROFILE_BARS 60u
 typedef enum {
     NK_OVERLAY_PROFILE_CPU = 0,   /* the PERF line's cpu_ms share of the interval */
@@ -220,6 +250,8 @@ typedef struct {
     bool pad_connected;          /* a controller is connected now */
     const NkOverlayControlRow *controls;
     size_t control_count;
+    size_t cheat_count;
+    bool (*cheat_info)(size_t index, NkCheatInfo *out);
     bool developer;              /* developer mode: the VRAM and Profile pages are offered */
     const NkOverlayVram *vram;   /* NULL: the VRAM page says there is nothing to show */
     const NkOverlayProfile *profile;
@@ -236,6 +268,13 @@ typedef struct {
        the page never names a cap that is not in force. */
     int fullscreen;
     int pacing;                  /* 0: no row, else 1 + NK_OVERLAY_PACING_* in force */
+    /* The render scale (ge_gpu.h, gegpu_set_render_scale), in an Enhanced or Ace run on the Vulkan
+       renderer: 0 no row, else the scale in force. `render_scale_note`, when set, replaces the
+       row's description: what the player can do after a refused change. `render_scale_saved`: the
+       launcher keeps the choice for this game, and the description says so. */
+    int render_scale;
+    const char *render_scale_note;
+    bool render_scale_saved;
     /* The texture dump (ge_gpu.h), with the readout's convention: 0 no row (an authentic run, or
        not the Vulkan renderer), 1 off, 2 on. `texdump_note`, when set, replaces the row's
        description: why the last start was refused. While on, the description says how many
@@ -247,14 +286,25 @@ typedef struct {
     unsigned long long texdump_saved;
     unsigned long long texdump_changing;
     const char *texdump_stopped;
+    /* The game goes on behind the menu, because it is in a room (#5853): the pages lay the scrim
+       over the game's moving picture themselves, say that the game runs, and what needs a paused
+       game (the VRAM viewer) is off, with the reason. False: the game is paused. */
+    bool running;
+    /* "Mark a problem here" (#3404): the menu has the entry only where a problem report can list
+       the mark. After an NK_OVERLAY_ACT_MARK_PROBLEM, whether the host wrote that mark. */
+    bool can_mark;
+    bool mark_written;
 } NkOverlayModel;
 
 /* Which page is up and where focus returns. Zero-initialised is closed. */
 typedef struct {
     bool open;
     NkOverlayScreen screen;
+    size_t cheat_index;
     NkUiId restore_focus;         /* focused on the next frame, then cleared */
+    bool turned;                  /* another page is up: the next frame shows it from its top */
     NkOverlayVramView vram;       /* the VRAM viewer's window */
+    bool marked;                  /* the mark page asked for a mark and now says how it went */
 } NkOverlayState;
 
 /* Opens on the menu, or on the controller dialog for NK_OVERLAY_OPEN_PAD_LOST. */
@@ -277,6 +327,8 @@ const char *nk_overlay_scaling_label(int scaling);
 #define NK_OVERLAY_ID_QUIT NK_OVERLAY_ID(0x000104u)
 #define NK_OVERLAY_ID_VRAM NK_OVERLAY_ID(0x000105u)          /* developer mode only */
 #define NK_OVERLAY_ID_PROFILE NK_OVERLAY_ID(0x000106u)       /* developer mode only */
+#define NK_OVERLAY_ID_MARK NK_OVERLAY_ID(0x000107u)          /* where a mark can be reported */
+#define NK_OVERLAY_ID_CHEATS NK_OVERLAY_ID(0x000108u)        /* while the game's cheat file is loaded */
 #define NK_OVERLAY_ID_SCALING NK_OVERLAY_ID(0x000201u)      /* + 1 + NK_OVERLAY_SCALING_* per option */
 #define NK_OVERLAY_ID_SCALING_SPAN 0x8u
 #define NK_OVERLAY_ID_HUD NK_OVERLAY_ID(0x000210u)
@@ -286,6 +338,8 @@ const char *nk_overlay_scaling_label(int scaling);
 #define NK_OVERLAY_ID_PACING NK_OVERLAY_ID(0x000218u)   /* + 1 + NK_OVERLAY_PACING_* per option */
 #define NK_OVERLAY_ID_PACING_SPAN 0x8u
 #define NK_OVERLAY_ID_SETTINGS_BACK NK_OVERLAY_ID(0x000220u)
+#define NK_OVERLAY_ID_RENDER_SCALE NK_OVERLAY_ID(0x000230u)   /* + the scale, 1 up, per option */
+#define NK_OVERLAY_ID_RENDER_SCALE_SPAN 0x8u
 #define NK_OVERLAY_ID_CONTROLS_BACK NK_OVERLAY_ID(0x000301u)
 #define NK_OVERLAY_ID_QUIT_STAY NK_OVERLAY_ID(0x000401u)
 #define NK_OVERLAY_ID_QUIT_CONFIRM NK_OVERLAY_ID(0x000402u)
@@ -298,10 +352,18 @@ const char *nk_overlay_scaling_label(int scaling);
 #define NK_OVERLAY_ID_VRAM_CAPTURE NK_OVERLAY_ID(0x000605u)  /* only when captures exist */
 #define NK_OVERLAY_ID_VRAM_BACK NK_OVERLAY_ID(0x000610u)
 #define NK_OVERLAY_ID_PROFILE_BACK NK_OVERLAY_ID(0x000701u)
+#define NK_OVERLAY_ID_MARK_KIND NK_OVERLAY_ID(0x000801u)     /* + NK_OVERLAY_MARK_* */
+#define NK_OVERLAY_ID_MARK_KIND_SPAN 0x8u
+#define NK_OVERLAY_ID_MARK_RESUME NK_OVERLAY_ID(0x000810u)
+#define NK_OVERLAY_ID_MARK_BACK NK_OVERLAY_ID(0x000811u)
 
 /* ---- Between the overlay's own files (nk_overlay.c and the overlay_*.c pages) ---- */
 
 NkOverlayAction nk_overlay_action(NkOverlayActionKind kind, int value);
+/* The words of a paused game, or those of one that goes on behind the menu: the string `key`,
+   or `key`_RUNNING. */
+#define NK_OVERLAY_STR(model, key) \
+    ((model)->running ? NK_UI_STR(key##_RUNNING) : NK_UI_STR(key))
 /* Shows `screen` and focuses `focus` (0: the page's default) on its first frame. */
 void nk_overlay_go(NkOverlayState *state, NkOverlayScreen screen, NkUiId focus);
 NkUiSizing nk_overlay_grow(void);
@@ -315,12 +377,23 @@ NkUiLayout nk_overlay_layout(NkUiLayoutDirection direction, NkUiSizing width,
    bar (nk_overlay_card_room): a page taller than that scrolls inside its card
    instead of being centred past both edges and over the prompt bar. */
 float nk_overlay_page_begin(NkUi *ui, const NkOverlayModel *model, float card_width);
+/* The same page for a card whose buttons stay in view under what scrolls: for text or a table
+   above the buttons that alone take the focus. The page opens the foot once, before its
+   buttons, with nk_overlay_page_foot, and ends that container before nk_overlay_page_end. An up
+   or down move that finds no button scrolls the text. */
+float nk_overlay_page_begin_footed(NkUi *ui, const NkOverlayModel *model, float card_width);
+bool nk_overlay_page_foot(NkUi *ui, const NkOverlayModel *model);
+/* The inner width such a card of at most card_width px gets, before it is opened. */
+float nk_overlay_page_width(const NkOverlayModel *model, float card_width);
 /* The most height a page's card has, in logical px: the window less the prompt
    bar and the page's margins above and below the card. */
 float nk_overlay_card_room(const NkOverlayModel *model);
 /* Closes the card and the page, then draws the prompt bar. */
 void nk_overlay_page_end(NkUi *ui, const char *hint, const NkUiPromptItem *prompts,
                          size_t count);
+/* The same for a page that is read, with BACK as its only button: there is no control to move
+   between, so while the card has more than it shows, up and down scroll it and the bar says so. */
+void nk_overlay_page_end_read(NkUi *ui);
 /* The status line over a card's title: marker, a space, then the text, in caps; cut to 159
    bytes on a whole UTF-8 sequence. A muted eyebrow without a marker is nk_ui_eyebrow. */
 void nk_overlay_eyebrow(NkUi *ui, NkUiId id, const char *marker, const char *text,
@@ -338,6 +411,7 @@ typedef enum {
 bool nk_overlay_row_open(NkUi *ui, NkUiId id, const NkUiLayout *layout);
 NkOverlayRowInput nk_overlay_row_input(NkUi *ui, NkUiId id, bool focused, NkUiNavDir *dir);
 
+NkOverlayAction nk_overlay_page_cheats(NkUi *ui, NkOverlayState *state, const NkOverlayModel *model);
 NkOverlayAction nk_overlay_page_menu(NkUi *ui, NkOverlayState *state, const NkOverlayModel *model);
 NkOverlayAction nk_overlay_page_controls(NkUi *ui, NkOverlayState *state,
                                          const NkOverlayModel *model);
@@ -346,6 +420,7 @@ NkOverlayAction nk_overlay_page_settings(NkUi *ui, NkOverlayState *state,
 NkOverlayAction nk_overlay_page_quit(NkUi *ui, NkOverlayState *state, const NkOverlayModel *model);
 NkOverlayAction nk_overlay_page_pad_lost(NkUi *ui, NkOverlayState *state,
                                          const NkOverlayModel *model);
+NkOverlayAction nk_overlay_page_mark(NkUi *ui, NkOverlayState *state, const NkOverlayModel *model);
 NkOverlayAction nk_overlay_page_vram(NkUi *ui, NkOverlayState *state, const NkOverlayModel *model);
 NkOverlayAction nk_overlay_page_profile(NkUi *ui, NkOverlayState *state,
                                         const NkOverlayModel *model);

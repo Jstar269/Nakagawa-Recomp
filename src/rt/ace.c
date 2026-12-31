@@ -11,6 +11,7 @@
 
 #include "ace.h"
 #include "../core/nk_input_profile.h"   /* nk_input_profile_axis_byte: the host's stick byte map */
+#include "../ui/nk_ui_text.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,7 +35,8 @@ static int value_on_off(const char *v, int *out) {
 
 /* The line's keys. Each says whether a line must carry it, so the order of the table decides
    nothing for the parser: the rows that are not required (tier, stick, load, depth, ssaa, peak,
-   glyphs, cull, mips, texpack, pad, shadow, texscale and smart2d) are the keys a line may leave out.
+   glyphs, cull, mips, texpack, pad, shadow, texscale, smart2d,
+   files, captions and lines) are the keys a line may leave out.
    Each also names the
    longest value ace_format writes for it, so ace_longest_line builds the longest line from this table
    alone. */
@@ -46,7 +48,8 @@ typedef enum {
     ACE_KEY_MIPS, ACE_KEY_TEXPACK,
     ACE_KEY_PAD, ACE_KEY_SHADOW,
     ACE_KEY_TEXSCALE, ACE_KEY_SMART2D,
-    ACE_KEY_WIDESHAPE
+    ACE_KEY_FILES, ACE_KEY_CAPTIONS,
+    ACE_KEY_WIDESHAPE, ACE_KEY_LINES
 } AceKey;
 
 static const struct {
@@ -78,6 +81,9 @@ static const struct {
     {"shadow", ACE_KEY_SHADOW, 0, "soft"},
     {"texscale", ACE_KEY_TEXSCALE, 0, "6"},
     {"smart2d", ACE_KEY_SMART2D, 0, "on"},
+    {"files", ACE_KEY_FILES, 0, "patch"},
+    {"captions", ACE_KEY_CAPTIONS, 0, "on"},
+    {"lines", ACE_KEY_LINES, 0, "smooth"},
     {"wideshape", ACE_KEY_WIDESHAPE, 0, "21:9"},
 };
 
@@ -98,7 +104,7 @@ size_t ace_longest_line(char *out, size_t cap) {
 }
 
 size_t ace_every_part_line(char *out, size_t cap) {
-    static const char *const k_on[] = {"on", "fill", "x2", "sinc", "16", "4", "ace"};
+    static const char *const k_on[] = {"on", "fill", "x2", "sinc", "16", "4", "ace", "smooth"};
     char longest[2 * ACE_SPEC_MAX], trial[2 * ACE_SPEC_MAX];
     AceConfig c;
     const char *match;
@@ -242,6 +248,26 @@ static int ace_parse_line(const char *spec, AceConfig *out, char *why, size_t wh
                     why_set(why, why_cap, "smart2d is not part of this build"); return 0;
                 }
                 break;
+            case ACE_KEY_LINES:
+                if (strcmp(v, "off") == 0) { c.lines = 0; ok = 1; }
+                else if (strcmp(v, "smooth") == 0) { c.lines = 1; ok = 1; }
+                if (ok && c.lines && !ACE_HAS_LINES) {
+                    why_set(why, why_cap, "lines is not part of this build"); return 0;
+                }
+                break;
+            case ACE_KEY_FILES:
+                if (strcmp(v, "off") == 0) { c.files = 0; ok = 1; }
+                else if (strcmp(v, "patch") == 0) { c.files = 1; ok = 1; }
+                if (ok && c.files && !ACE_HAS_FILES) {
+                    why_set(why, why_cap, "files is not part of this build"); return 0;
+                }
+                break;
+            case ACE_KEY_CAPTIONS:
+                ok = value_on_off(v, &c.captions);
+                if (ok && c.captions && !ACE_HAS_CAPTIONS) {
+                    why_set(why, why_cap, "captions is not part of this build"); return 0;
+                }
+                break;
             case ACE_KEY_STICK:
                 ok = value_stick_counts(v, &c.stick);
                 if (ok && !ACE_HAS_STICK) {
@@ -345,6 +371,10 @@ static int ace_parse_line(const char *spec, AceConfig *out, char *why, size_t wh
     if (c.pad && c.tier != ACE_TIER_ACE) { why_set(why, why_cap, "pad needs tier=ace"); return 0; }
     /* An Ace item (contract 11.3.13): it needs the title's own package to declare its shadows. */
     if (c.shadow && c.tier != ACE_TIER_ACE) { why_set(why, why_cap, "shadow needs tier=ace"); return 0; }
+    /* An Ace item (contract 11.3.14). */
+    if (c.lines && c.tier != ACE_TIER_ACE) { why_set(why, why_cap, "lines needs tier=ace"); return 0; }
+    /* An Ace item (contract 11.3.15): the title's own package holds the patches. */
+    if (c.files && c.tier != ACE_TIER_ACE) { why_set(why, why_cap, "files needs tier=ace"); return 0; }
     c.on = 1;
     if (out) *out = c;
     why_set(why, why_cap, "");
@@ -446,12 +476,26 @@ int ace_format(const AceConfig *c, char *out, size_t cap) {
         const int m = snprintf(out + n, cap - (size_t)n, ";smart2d=on");
         n = m < 0 ? -1 : n + m;
     }
+    /* Likewise files (contract 11.3.15) and captions (10.28), after smart2d. */
+    if (n > 0 && (size_t)n < cap && c && c->on && c->files) {
+        const int m = snprintf(out + n, cap - (size_t)n, ";files=patch");
+        n = m < 0 ? -1 : n + m;
+    }
+    if (n > 0 && (size_t)n < cap && c && c->on && c->captions) {
+        const int m = snprintf(out + n, cap - (size_t)n, ";captions=on");
+        n = m < 0 ? -1 : n + m;
+    }
     /* Picture shape for Widescreen Fill (#4966, contract 10.8): written only when a fixed shape
        is chosen, so Adaptive keeps the line byte-identical. */
     if (n > 0 && (size_t)n < cap && c && c->on &&
         c->wide_shape >= ACE_WIDE_SHAPE_16_9 && c->wide_shape <= ACE_WIDE_SHAPE_32_9) {
         const int m = snprintf(out + n, cap - (size_t)n, ";wideshape=%s",
                                wide_shape_word(c->wide_shape));
+        n = m < 0 ? -1 : n + m;
+    }
+    /* The same for lines, before cull (contract 11.3.14). */
+    if (n > 0 && (size_t)n < cap && c && c->on && c->lines) {
+        const int m = snprintf(out + n, cap - (size_t)n, ";lines=smooth");
         n = m < 0 ? -1 : n + m;
     }
     /* The same for cull, which stays last: written only when on. */
@@ -482,7 +526,7 @@ static void (*s_exit_report[ACE_FEATURE_COUNT])(void);
 static uint64_t s_af_failures;
 static unsigned long s_cull_untracked;
 static AceSoftShadows s_soft;    /* the package's declaration; not part of SR_ACE, never reset by it */
-static unsigned long long s_stick_samples;   /* samples off rest the stick remap passed through */
+static unsigned long long s_stick_samples;   /* guest samples that took a remapped stick */
 static int s_stick_host;                     /* the host dead zone it used last, in centred counts */
 static unsigned long long s_load_skipped;
 static unsigned s_load_run;          /* consecutive logic updates with a skip, this one included */
@@ -498,7 +542,7 @@ static AceLatency s_latency;
 static const char *const k_feature_key[] = {
     "af", "text", "readout", "notice", "wide", "smooth", "sas", "tess", "stick", "load", "cull",
     "depth", "twin", "ssaa", "peak", "glyphs", "mips", "texpack",
-    "pad", "shadow", "texscale", "smart2d"
+    "pad", "shadow", "texscale", "smart2d", "lines", "files", "captions"
 };
 typedef char ace_feature_keys_complete[sizeof(k_feature_key) / sizeof(k_feature_key[0]) == ACE_FEATURE_COUNT
                                        ? 1 : -1];
@@ -524,18 +568,41 @@ static void win_reset(uint64_t now_ns) {
     s_win_display_unqualified = 0;
     s_win_motion_milli = 0; s_win_gpu_wait_ns = 0;
 }
+/* ace_note_title_flip, in every mode. */
+static struct {
+    AceDetector det;
+    uint64_t pictures;
+    uint32_t fb;
+    int have_fb;
+} s_title;
 static uint32_t s_last_flip_vcount, s_last_flip_fb;
 static int s_have_flip;
 static uint64_t s_rate_vblanks[ACE_RATE_COUNT];
-static uint64_t s_limited_windows;       /* PC LIMITED or GPU LIMITED */
-static uint64_t s_gpu_limited_windows;   /* of those, GPU LIMITED */
+static uint64_t s_limited_ns;       /* wall time of the windows judged DEVICE LIMITED or GPU LIMITED */
+static uint64_t s_gpu_limited_ns;   /* of that, GPU LIMITED */
 static int s_ff_running;   /* ace_note_fast_forward: set by the scheduler, not by a run reset */
+static int s_online_room;   /* ace_online_room: set by the network code, not by a run reset */
+uint64_t (*ace_match_pump)(uint64_t now_ns);
 static AcePace s_pace;
 static AcePaceStats s_pace_stats;
 static uint32_t s_pace_vcount;
 static AceSmoothAuxStats s_aux_stats;
 static AceMotionStats s_motion;
 static int s_have_aux_stats;
+static AceStep s_step;
+static AceStepStats s_step_stats;
+static uint32_t s_step_trouble;    /* late or without an in-between since the last new frame */
+static uint64_t s_step_shown;      /* real frames that reached the screen */
+static uint64_t s_step_lost;       /* and those that never did, as last counted */
+static int s_step_unseen;          /* the window showed nothing at the newest flip's present */
+static int s_step_notice;          /* 1: the player is to be told, 2: they were */
+static uint64_t s_first_flip_ns, s_step_aside_from;
+/* The first steps down, for the report: when, why, what was left and the pause before a try. */
+#define ACE_STEP_EVENTS 8u
+static struct { uint64_t at_ns, pause_ns; AceStepWhy why; uint32_t left; } s_step_event[ACE_STEP_EVENTS];
+static uint32_t s_step_events;
+
+#define ACE_VBLANK_NS 16683333ull   /* one VBLANK at 60000/1001 Hz */
 
 #define ACE_TARGETS 8
 typedef struct { uint32_t fb, bytes, draws, seen, touched; int used; } AceTarget;
@@ -544,6 +611,7 @@ static uint32_t s_target_clock;
 
 static void observation_reset(void) {
     ace_det_reset(&s_det);
+    memset(&s_title, 0, sizeof(s_title));
     s_display_host_paced = 0;
     memset(&s_view, 0, sizeof(s_view));
     s_have_view = 0;
@@ -554,21 +622,33 @@ static void observation_reset(void) {
     s_shown_seq = 0;
     s_last_flip_vcount = s_last_flip_fb = 0; s_have_flip = 0;
     memset(s_rate_vblanks, 0, sizeof(s_rate_vblanks));
-    s_limited_windows = 0;
-    s_gpu_limited_windows = 0;
+    s_limited_ns = 0;
+    s_gpu_limited_ns = 0;
+    ace_match_pump = NULL;
     ace_pace_reset(&s_pace);
     memset(&s_pace_stats, 0, sizeof(s_pace_stats));
     s_pace_vcount = 0;
     memset(&s_aux_stats, 0, sizeof(s_aux_stats));
     s_have_aux_stats = 0;
+    ace_step_reset(&s_step, 1u, 2u * ACE_VBLANK_NS);
+    memset(&s_step_stats, 0, sizeof(s_step_stats));
+    s_step_trouble = 0;
+    s_step_shown = s_step_lost = 0;
+    s_step_unseen = 0;
+    s_step_notice = 0;
+    s_first_flip_ns = s_step_aside_from = 0;
+    s_step_events = 0;
     memset(s_targets, 0, sizeof(s_targets));
     s_target_clock = 0;
 }
+
+static void captions_drop(void);
 
 static int ace_init_line(const char *spec, const char *report_path, int automatic_load) {
     char why[64];
     int explicit_load;
     g_ace_on = 0;
+    captions_drop();
     memset(&s_req, 0, sizeof(s_req));
     memset(&s_eff, 0, sizeof(s_eff));
     memset(s_unavailable, 0, sizeof(s_unavailable));
@@ -612,11 +692,14 @@ static int ace_init_line(const char *spec, const char *report_path, int automati
         }
     }
     g_ace_on = 1;
-    fprintf(stderr, "ACE_MODE: on (tier=%s, af=%d, text=%s, readout=%s, notice=%s, wide=%s, "
-            "smooth=%s, sas=%s, tess=%s, twin=%s)\n", tier_word(s_req.tier), s_req.af, on_off(s_req.text),
-            on_off(s_req.readout), on_off(s_req.notice), wide_word(s_req.wide),
-            smooth_word(s_req.smooth), sas_word(s_req.sas), tess_word(s_req.tess),
-            on_off(s_req.twin));
+    /* The canonical line's keys and values, the optional ones included, so the stamp alone names
+       every part the run asked for. */
+    fputs("ACE_MODE: on (tier=", stderr);
+    for (const char *p = s_spec + strlen("v1;tier="); *p; p++) {
+        if (*p == ';') fputs(", ", stderr);
+        else fputc(*p, stderr);
+    }
+    fputs(")\n", stderr);
     if (s_req.stick)
         fprintf(stderr, "ACE_MODE: stick remap %d (the host stick starts past the game's square dead "
                         "zone of %d counts; the game reads changed stick values)\n",
@@ -657,6 +740,14 @@ static int ace_init_line(const char *spec, const char *report_path, int automati
     if (s_req.smart2d)
         fprintf(stderr, "ACE_MODE: smart2d on (2D draws that map one texel to one pixel sample nearest "
                         "above 1x; the frames the game keeps in VRAM change where they do)\n");
+    if (s_req.lines)
+        fprintf(stderr, "ACE_MODE: lines smooth (above 1x a sloped line is one strip, one PSP pixel wide; "
+                        "the frames the game keeps in VRAM change where one is drawn)\n");
+    if (s_req.files)
+        fprintf(stderr, "ACE_MODE: files patch (the game reads the package's bytes in the disc files it "
+                        "names)\n");
+    if (s_req.captions)
+        fprintf(stderr, "ACE_MODE: captions on (your caption file is shown over the game's movies)\n");
     return 1;
 }
 
@@ -714,6 +805,8 @@ static const struct { const char *name, *value; } k_ace_lite_fixed[] = {
     {"SR_EXPERIMENTAL_60HZ", "0"},     /* no 60 FPS game logic package (9.4) */
     {"SR_PRESENT_UPSCALE", "off"},     /* no presentation upscaler (10.1) */
     {"SR_MOVIE_UPSCALE", "off"},
+    {"SR_HDR", "off"},                 /* the window is SDR (10.27) */
+    {"SR_LOW_LATENCY", "off"},         /* every presented frame is shown in turn (10.26) */
     {"SR_GPU_GE", "1"},                /* the GPU GE, which every launch asks for (gui.c) */
     {"SR_GPU_SCALE", ""},              /* native resolution: SR_GPU_SCALE is read first */
     {"SR_RESOLUTION_SCALE", "1"},
@@ -726,6 +819,7 @@ static const struct { const char *name, *value; } k_ace_lite_fixed[] = {
     {"SR_SMART_2D", ""},
     {"SR_ADHOC_ENABLED", "0"},         /* offline: no online play */
     {"SR_CHEATS", "0"},
+    {"SR_MODS", ""},                   /* no mod folder on this device yet (iso_mods.c) */
     {"SR_DEVELOPER_MODE", "0"},
 };
 
@@ -771,6 +865,15 @@ int ace_lite_profile_apply(void) {
     return replaced;
 }
 
+#if defined(_WIN32)
+/* Whether the launch line turns Enhanced or Ace on. Says nothing: ace_init_line names a refusal. */
+static int ace_line_is_on(const char *spec) {
+    AceConfig c;
+    char why[64];
+    return spec && ace_parse_line(spec, &c, why, sizeof(why), NULL) && c.on;
+}
+#endif
+
 int ace_init_from_env(void) {
     char why[256];
     /* A variable that used to switch a part on refuses the run rather than doing nothing without a word,
@@ -790,9 +893,11 @@ int ace_init_from_env(void) {
 #if defined(_WIN32)
     /* The report's path is UTF-8 and may name a folder outside the ANSI code page (the player's
        user-data root under the user's profile): the wide environment carries it whole, where the
-       narrow getenv gives code-page bytes with '?' for the rest. */
+       narrow getenv gives code-page bytes with '?' for the rest. A run that writes no report (an
+       Authentic one, or a refused line) does not read it, so it has nothing to say about it. */
     char *report = NULL;
-    DWORD wn = GetEnvironmentVariableW(L"SR_ACE_REPORT", NULL, 0);
+    const char *spec = getenv("SR_ACE");
+    DWORD wn = ace_line_is_on(spec) ? GetEnvironmentVariableW(L"SR_ACE_REPORT", NULL, 0) : 0;
     if (wn > 0) {
         wchar_t *w = (wchar_t *)malloc((size_t)wn * sizeof(wchar_t));
         DWORD got = w ? GetEnvironmentVariableW(L"SR_ACE_REPORT", w, wn) : 0;
@@ -807,7 +912,7 @@ int ace_init_from_env(void) {
         if (!report && got > 0)
             fprintf(stderr, "ACE_MODE: SR_ACE_REPORT is not valid UTF-16: no report is written\n");
     }
-    int on = ace_init_line(getenv("SR_ACE"), report, automatic_load);
+    int on = ace_init_line(spec, report, automatic_load);
     free(report);
     return on;
 #else
@@ -818,13 +923,15 @@ int ace_init_from_env(void) {
 const AceConfig *ace_requested(void) { return &s_req; }
 const AceConfig *ace_effective(void) { return &s_eff; }
 const char *ace_spec_text(void) { return s_spec; }
-const char *ace_tier_name(void) { return s_req.tier == ACE_TIER_ACE ? "Ace" : "Enhanced"; }
+const char *ace_tier_name(void) {
+    return s_req.tier == ACE_TIER_ACE ? NK_UI_STR(RUNTIME_TIER_ACE) : NK_UI_STR(RUNTIME_TIER_ENHANCED);
+}
 
 void ace_feature_unavailable(AceFeature feature, const char *reason) {
     if (!g_ace_on || (unsigned)feature >= ACE_FEATURE_COUNT) return;
     if (s_unavailable[feature][0]) return;     /* named once */
     snprintf(s_unavailable[feature], sizeof(s_unavailable[feature]), "%s",
-             reason && reason[0] ? reason : "not available on this PC");
+             reason && reason[0] ? reason : "not available on this device");
     switch (feature) {
     case ACE_FEATURE_AF: s_eff.af = 0; break;
     case ACE_FEATURE_TEXT: s_eff.text = 0; break;
@@ -848,9 +955,296 @@ void ace_feature_unavailable(AceFeature feature, const char *reason) {
     case ACE_FEATURE_PAD: s_eff.pad = 0; break;
     case ACE_FEATURE_TEXSCALE: s_eff.texscale = 0; break;
     case ACE_FEATURE_SMART2D: s_eff.smart2d = 0; break;
+    case ACE_FEATURE_LINES: s_eff.lines = 0; break;
+    case ACE_FEATURE_FILES: s_eff.files = 0; break;
+    case ACE_FEATURE_CAPTIONS: s_eff.captions = 0; break;
     default: break;
     }
     fprintf(stderr, "ACE_MODE: %s unavailable (%s)\n", k_feature_key[feature], s_unavailable[feature]);
+}
+
+/* ---- movie captions (contract section 10.28) -------------------------------------------------- */
+
+typedef struct { uint32_t first, last, words; } AceCue;          /* words: offset in s_cap_text */
+typedef struct { uint8_t digest[32]; uint32_t cue, count; } AceCueMovie;
+typedef struct { uint32_t owner, movie, next, run, cue; } AceCuePlay; /* movie and cue count from 1 */
+
+static AceCue *s_cap_cues;
+static AceCueMovie *s_cap_movies;
+static char *s_cap_text;
+static uint32_t s_cap_movie_count;
+static AceCuePlay s_cap_play[8];
+static uint32_t s_cap_run;   /* A restart invalidates even pictures already drawn to a target. */
+uint64_t g_ace_frame_caption;
+
+static void captions_drop(void) {
+    free(s_cap_cues);
+    free(s_cap_movies);
+    free(s_cap_text);
+    s_cap_cues = NULL;
+    s_cap_movies = NULL;
+    s_cap_text = NULL;
+    s_cap_movie_count = 0u;
+    memset(s_cap_play, 0, sizeof(s_cap_play));
+    g_ace_frame_caption = 0;
+}
+
+int ace_captions_on(void) { return s_cap_movie_count != 0u; }
+
+/* The bytes of one well-formed UTF-8 character at p (n left), or 0. */
+static size_t caption_utf8(const unsigned char *p, size_t n) {
+    static const uint32_t least[5] = {0, 0, 0x80, 0x800, 0x10000};
+    const size_t len = p[0] < 0x80u ? 1u : p[0] >= 0xc2u && p[0] < 0xe0u ? 2u
+                     : p[0] >= 0xe0u && p[0] < 0xf0u ? 3u : p[0] >= 0xf0u && p[0] < 0xf5u ? 4u : 0u;
+    uint32_t c = len > 1u ? p[0] & (0x7fu >> len) : p[0];
+    if (!len || len > n) return 0u;
+    for (size_t i = 1; i < len; i++) {
+        if ((p[i] & 0xc0u) != 0x80u) return 0u;
+        c = (c << 6) | (p[i] & 0x3fu);
+    }
+    return c < least[len] || c > 0x10ffffu || (c >= 0xd800u && c < 0xe000u) ? 0u : len;
+}
+
+/* A decimal picture number and the one space after it. */
+static int caption_number(const char **p, const char *end, uint32_t *out) {
+    uint32_t v = 0;
+    const char *s = *p;
+    for (; s < end && *s >= '0' && *s <= '9'; s++) {
+        if (v > 99999999u) return 0;
+        v = v * 10u + (uint32_t)(*s - '0');
+    }
+    if (s == *p || s >= end || *s != ' ') return 0;
+    *out = v;
+    *p = s + 1;
+    return 1;
+}
+
+/* A cue's words, unescaped into out; NULL when they are good, else what is wrong. */
+static const char *caption_words(const char *p, const char *end, char *out, uint32_t *used) {
+    uint32_t n = 0, lines = 1;
+    int filled = 0;
+    while (p < end) {
+        const size_t len = caption_utf8((const unsigned char *)p, (size_t)(end - p));
+        char c = *p;
+        if (!len) return "the words are not UTF-8";
+        if ((unsigned char)c < 0x20u || c == 0x7f) return "a control character in the words";
+        if (c == '\\') {
+            if (p + 1 >= end || (p[1] != 'n' && p[1] != '\\')) return "a \\ is followed by n or \\ only";
+            if (p[1] == 'n') {
+                if (!filled) return "an empty line in the words";
+                if (++lines > ACE_CAPTION_LINES_MAX) return "more than 3 lines of words";
+                c = '\n';
+                filled = 0;
+            }
+            p += 2;
+            if (n + 1u > ACE_CAPTION_WORDS_MAX) return "the words are too long";
+            out[n++] = c;
+            if (c != '\n') filled = 1;
+            continue;
+        }
+        if (n + len > ACE_CAPTION_WORDS_MAX) return "the words are too long";
+        memcpy(out + n, p, len);
+        n += (uint32_t)len;
+        p += len;
+        if (c != ' ') filled = 1;
+    }
+    if (!filled) return n ? "an empty line in the words" : "a cue without words";
+    out[n++] = '\0';
+    *used = n;
+    return NULL;
+}
+
+/* One line of the file; what is wrong with it, or NULL. */
+static const char *caption_line(const char *p, const char *end, uint32_t *cues, uint32_t *text) {
+    AceCueMovie *movie = s_cap_movie_count ? &s_cap_movies[s_cap_movie_count - 1u] : NULL;
+    if (p == end || *p == '#') return NULL;
+    if (end - p >= 6 && memcmp(p, "movie ", 6) == 0) {
+        AceCueMovie next = {{0}, *cues, 0u};
+        p += 6;
+        if (movie && !movie->count) return "the movie before it has no cues";
+        if (end - p != 64) return "a movie is named by 64 lowercase hex digits";
+        for (int i = 0; i < 64; i++) {
+            const char c = p[i];
+            const int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+            if (d < 0) return "a movie is named by 64 lowercase hex digits";
+            next.digest[i / 2] = (uint8_t)(next.digest[i / 2] << 4 | d);
+        }
+        for (uint32_t i = 0; i < s_cap_movie_count; i++)
+            if (memcmp(s_cap_movies[i].digest, next.digest, 32) == 0) return "the movie is named twice";
+        if (s_cap_movie_count == ACE_CAPTIONS_MOVIES_MAX) return "too many movies";
+        s_cap_movies[s_cap_movie_count++] = next;
+        return NULL;
+    }
+    if (!movie) return "a cue before the first movie line";
+    if (*cues == ACE_CAPTIONS_CUES_MAX) return "too many cues";
+    AceCue cue = {0u, 0u, *text};
+    if (!caption_number(&p, end, &cue.first) || !caption_number(&p, end, &cue.last))
+        return "a cue is <first picture> <last picture> <words>";
+    if (cue.last < cue.first) return "the last picture comes before the first";
+    if (movie->count && cue.first <= s_cap_cues[*cues - 1u].last)
+        return "a cue starts before the one above it ends";
+    uint32_t used = 0;
+    const char *bad = caption_words(p, end, s_cap_text + *text, &used);
+    if (bad) return bad;
+    *text += used;
+    s_cap_cues[(*cues)++] = cue;
+    movie->count++;
+    return NULL;
+}
+
+int ace_captions_load(const char *text, size_t length, char *why, size_t why_cap) {
+    static const char head[] = "nakagawa-captions 1";
+    uint32_t cues = 0, used = 0;
+    unsigned line = 0;
+    const char *bad = NULL;
+    captions_drop();
+    why_set(why, why_cap, "");
+    if (!text) return 0;
+    if (length > ACE_CAPTIONS_FILE_MAX) { why_set(why, why_cap, "the file is larger than 1 MiB"); return 0; }
+    /* A cue's words never take more room than its line, the terminator in place of the numbers. */
+    s_cap_text = (char *)malloc(length + ACE_CAPTION_WORDS_MAX + 1u);
+    s_cap_cues = (AceCue *)malloc(ACE_CAPTIONS_CUES_MAX * sizeof(*s_cap_cues));
+    s_cap_movies = (AceCueMovie *)malloc(ACE_CAPTIONS_MOVIES_MAX * sizeof(*s_cap_movies));
+    if (!s_cap_text || !s_cap_cues || !s_cap_movies) {
+        captions_drop();
+        why_set(why, why_cap, "out of memory");
+        return 0;
+    }
+    if (length >= 3 && memcmp(text, "\xef\xbb\xbf", 3) == 0) { text += 3; length -= 3; }
+    const char *const stop = text + length;
+    for (const char *p = text; !bad && (p < stop || !line);) {
+        const char *next = p < stop ? (const char *)memchr(p, '\n', (size_t)(stop - p)) : NULL;
+        const char *end = next ? next : stop;
+        const char *after = next ? next + 1 : stop;
+        if (end > p && end[-1] == '\r') end--;
+        if (++line == 1u) {
+            if ((size_t)(end - p) != sizeof(head) - 1u || memcmp(p, head, sizeof(head) - 1u) != 0)
+                bad = "the first line must be: nakagawa-captions 1";
+        } else {
+            bad = caption_line(p, end, &cues, &used);
+        }
+        p = after;
+    }
+    if (!bad && !s_cap_movie_count) bad = "the file names no movie";
+    if (!bad && !s_cap_movies[s_cap_movie_count - 1u].count) bad = "the last movie has no cues";
+    if (bad) {
+        if (why && why_cap) snprintf(why, why_cap, "line %u: %s", line, bad);
+        captions_drop();
+        return 0;
+    }
+    return 1;
+}
+
+/* The caption file, by its UTF-8 path as the report's is. */
+static FILE *captions_open(const char *path) {
+#ifdef _WIN32
+    wchar_t wide[1024];
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, 1024) > 0
+               ? _wfopen(wide, L"rb") : NULL;
+#else
+    return fopen(path, "rb");
+#endif
+}
+
+void ace_captions_init(const char *path) {
+    char why[128] = "", reason[ACE_UNAVAILABLE_REASON_CAP];
+    char *text = NULL;
+    size_t length = 0;
+    FILE *f;
+    if (!g_ace_on || !s_eff.captions) return;
+    if (!path || !path[0]) {
+        ace_feature_unavailable(ACE_FEATURE_CAPTIONS, "SR_MOVIE_CAPTIONS names no caption file");
+        return;
+    }
+    f = captions_open(path);
+    text = f ? (char *)malloc(ACE_CAPTIONS_FILE_MAX + 1u) : NULL;
+    if (text) length = fread(text, 1, ACE_CAPTIONS_FILE_MAX + 1u, f);
+    if (!text || ferror(f)) snprintf(why, sizeof(why), "it could not be read");
+    else (void)ace_captions_load(text, length, why, sizeof(why));
+    if (f) fclose(f);
+    free(text);
+    if (!ace_captions_on()) {
+        snprintf(reason, sizeof(reason), "the caption file was refused: %s", why);
+        ace_feature_unavailable(ACE_FEATURE_CAPTIONS, reason);
+        return;
+    }
+    fprintf(stderr, "MOVIE_CAPTIONS: loaded (%u movies)\n", (unsigned)s_cap_movie_count);
+}
+
+static AceCuePlay *captions_play(uint32_t owner) {
+    for (size_t i = 0; i < sizeof(s_cap_play) / sizeof(s_cap_play[0]); i++)
+        if (s_cap_play[i].movie && s_cap_play[i].owner == owner) return &s_cap_play[i];
+    return NULL;
+}
+
+uint64_t ace_captions_current(uint32_t owner) {
+    const AceCuePlay *play = ace_captions_on() ? captions_play(owner) : NULL;
+    return play && play->cue ? ((uint64_t)play->run << 32) | play->cue : 0;
+}
+
+void ace_captions_movie(uint32_t owner, const uint8_t header_sha256[32]) {
+    if (!ace_captions_on()) return;
+    ace_captions_forget(owner);
+    uint32_t found = 0;
+    for (uint32_t i = 0; i < s_cap_movie_count && !found; i++)
+        if (memcmp(s_cap_movies[i].digest, header_sha256, 32) == 0) found = i + 1u;
+    char hex[65];
+    for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", header_sha256[i]);
+    fprintf(stderr, "MOVIE_CAPTIONS: movie %s starts (%u cues)\n", hex,
+            found ? (unsigned)s_cap_movies[found - 1u].count : 0u);
+    if (!found) return;
+    for (size_t i = 0; i < sizeof(s_cap_play) / sizeof(s_cap_play[0]); i++)
+        if (!s_cap_play[i].movie) {
+            s_cap_play[i] = (AceCuePlay){owner, found, 0u, ++s_cap_run, 0u};
+            return;
+        }
+    fprintf(stderr, "MOVIE_CAPTIONS: too many movies are open at once; this one has no captions\n");
+}
+
+uint32_t ace_captions_picture(uint32_t owner, uint32_t *picture) {
+    AceCuePlay *play = ace_captions_on() ? captions_play(owner) : NULL;
+    if (picture) *picture = play ? play->next : 0u;
+    if (!play) return 0u;
+    const AceCueMovie *movie = &s_cap_movies[play->movie - 1u];
+    const uint32_t at = play->next, before = play->cue;
+    uint32_t lo = 0, hi = movie->count, cue = 0;
+    if (play->next != UINT32_MAX) play->next++;
+    while (lo < hi) {                       /* the first cue that ends at `at` or later */
+        const uint32_t mid = lo + (hi - lo) / 2u;
+        if (s_cap_cues[movie->cue + mid].last >= at) hi = mid;
+        else lo = mid + 1u;
+    }
+    if (lo < movie->count && s_cap_cues[movie->cue + lo].first <= at) cue = movie->cue + lo + 1u;
+    play->cue = cue;
+    return cue && cue != before ? cue : 0u;
+}
+
+void ace_captions_rewind(uint32_t owner) {
+    AceCuePlay *play = captions_play(owner);
+    if (!play) return;
+    play->next = 0u;
+    play->run = ++s_cap_run;
+    play->cue = 0;
+}
+
+void ace_captions_forget(uint32_t owner) {
+    AceCuePlay *play = captions_play(owner);
+    if (!play) return;
+    play->movie = 0u;
+}
+
+const char *ace_captions_words(uint64_t caption) {
+    const uint32_t cue = (uint32_t)caption;
+    if (!cue) return NULL;
+    for (size_t i = 0; i < sizeof(s_cap_play) / sizeof(s_cap_play[0]); i++) {
+        const AceCuePlay *play = &s_cap_play[i];
+        if (!play->movie || play->run != caption >> 32) continue;
+        const AceCueMovie *movie = &s_cap_movies[play->movie - 1u];
+        if (cue - 1u - movie->cue >= movie->count) return NULL;
+        ace_confirm(ACE_FEATURE_CAPTIONS);
+        return s_cap_text + s_cap_cues[cue - 1u].words;
+    }
+    return NULL;
 }
 
 int nk_ace_soft_shadows_declare(const uint8_t key[32], const uint8_t (*digests)[32], uint32_t count,
@@ -939,13 +1333,18 @@ void ace_stick_remap(uint8_t *lx, uint8_t *ly, int game_counts, int host_counts)
     *ly = stick_scale_axis(*ly, hy, target, m);
 }
 
-void ace_stick_sample(uint8_t *lx, uint8_t *ly, int host_counts) {
-    if (!g_ace_on || !s_eff.stick || !lx || !ly) return;
+int ace_stick_sample(uint8_t *lx, uint8_t *ly, int host_counts) {
+    if (!g_ace_on || !s_eff.stick || !lx || !ly) return 0;
     int d = host_counts;
     if (d < 0 || d >= 127) d = 0;
     s_stick_host = d;
-    if (*lx == 128u && *ly == 128u) return;
+    if (*lx == 128u && *ly == 128u) return 0;
     ace_stick_remap(lx, ly, s_eff.stick, d);
+    return 1;
+}
+
+void ace_note_stick_sample(void) {
+    if (!g_ace_on || !s_eff.stick) return;
     s_stick_samples++;
     s_confirmed[ACE_FEATURE_STICK] = 1;
 }
@@ -953,7 +1352,7 @@ void ace_stick_sample(uint8_t *lx, uint8_t *ly, int host_counts) {
 int nk_ace_load_fast(const char *site, uint32_t pc) {
     if (!g_ace_on || s_eff.load != ACE_LOAD_FAST) return 0;
     s_confirmed[ACE_FEATURE_LOAD] = 1;   /* a declared wait was reached with the part on */
-    if (s_load_paced) return 0;          /* the guard fired: the stock call runs */
+    if (s_load_paced || s_online_room) return 0; /* the guard fired, or in a room: the stock call runs */
     if (!s_load_update_skipped) {
         s_load_update_skipped = 1;
         if (++s_load_run > s_load_run_max) s_load_run_max = s_load_run;
@@ -1015,7 +1414,28 @@ void ace_set_ssaa_effective(int factor, const char *reason) {
         s_ssaa_limited = factor;
         snprintf(s_ssaa_why, sizeof(s_ssaa_why), "%s", reason ? reason : "");
         fprintf(stderr, "ACE_MODE: ssaa %d (asked for %d: %s)\n", factor, s_req.ssaa, s_ssaa_why);
+    } else if (s_ssaa_limited && !s_unavailable[ACE_FEATURE_SSAA][0]) {
+        /* A later render scale (gegpu_set_render_scale) has room for what the line asked. */
+        s_eff.ssaa = s_req.ssaa;
+        s_ssaa_limited = 0;
+        s_ssaa_why[0] = '\0';
+        fprintf(stderr, "ACE_MODE: ssaa %d (as asked, at this render scale)\n", s_req.ssaa);
     }
+}
+
+void ace_set_lines_scale(int render_scale) {
+    if (!g_ace_on || !s_req.lines) return;
+    if (render_scale < 2) {
+        ace_feature_unavailable(ACE_FEATURE_LINES, s_confirmed[ACE_FEATURE_LINES]
+            ? "the render scale was changed to 1x" : "the render scale is 1x");
+        return;
+    }
+    if (s_unavailable[ACE_FEATURE_LINES][0]) {
+        s_unavailable[ACE_FEATURE_LINES][0] = '\0';
+        s_eff.lines = s_req.lines;
+        fprintf(stderr, "ACE_MODE: lines smooth (as asked, at this render scale)\n");
+    }
+    s_confirmed[ACE_FEATURE_LINES] = 1;
 }
 
 static size_t words_add(char *out, size_t cap, size_t used, const char *word) {
@@ -1036,39 +1456,43 @@ size_t ace_feature_words(char *out, size_t cap) {
     out[0] = '\0';
     if (!g_ace_on) return 0;
     if (s_eff.af) {
-        snprintf(af, sizeof(af), "%dx filtering", s_eff.af);
+        snprintf(af, sizeof(af), NK_UI_STR(RUNTIME_PART_FILTERING), s_eff.af);
         used = words_add(out, cap, used, af);
     }
-    if (s_eff.text) used = words_add(out, cap, used, "crisp keyboard");
-    if (s_eff.wide) used = words_add(out, cap, used, "ultrawide");
-    if (s_eff.stick) used = words_add(out, cap, used, "stick remap");
-    if (s_eff.load == ACE_LOAD_FAST) used = words_add(out, cap, used, "short loads");
-    if (s_eff.load == ACE_LOAD_AUTO) used = words_add(out, cap, used, "automatic load fast-forward");
-    if (s_eff.mips) used = words_add(out, cap, used, "smooth far textures");
-    if (s_eff.pad) used = words_add(out, cap, used, "late pad sampling");
-    if (s_eff.cull) used = words_add(out, cap, used, "wider culling");
-    if (s_eff.texpack) used = words_add(out, cap, used, "texture pack");
+    if (s_eff.text) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_KEYBOARD));
+    if (s_eff.wide) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_ULTRAWIDE));
+    if (s_eff.stick) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_STICK));
+    if (s_eff.load == ACE_LOAD_FAST) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_LOADS_SHORT));
+    if (s_eff.load == ACE_LOAD_AUTO) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_LOADS_AUTO));
+    if (s_eff.mips) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_MIPS));
+    if (s_eff.pad) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_PAD));
+    if (s_eff.cull) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_CULLING));
+    if (s_eff.texpack) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_TEXTURE_PACK));
     if (s_eff.texscale) {
         char xs[32];
-        snprintf(xs, sizeof(xs), "%dx texture scaling", s_eff.texscale);
+        snprintf(xs, sizeof(xs), NK_UI_STR(RUNTIME_PART_TEXTURE_SCALING), s_eff.texscale);
         used = words_add(out, cap, used, xs);
     }
-    if (s_eff.smart2d) used = words_add(out, cap, used, "smart 2D filter");
-    if (s_eff.shadow) used = words_add(out, cap, used, "soft shadows");
-    if (s_eff.depth) used = words_add(out, cap, used, "32-bit depth");
-    if (s_eff.ssaa) used = words_add(out, cap, used, s_eff.ssaa == 4 ? "4x supersampling" : "2x supersampling");
-    if (s_eff.smooth) used = words_add(out, cap, used, "smooth motion");
-    if (s_eff.sas) used = words_add(out, cap, used, "clean pitched sound");
-    if (s_eff.peak) used = words_add(out, cap, used, "unclipped sound");
+    if (s_eff.smart2d) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_SMART_2D));
+    if (s_eff.lines) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_SMOOTH_LINES));
+    if (s_eff.files) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_GAME_FILES));
+    if (s_eff.captions) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_MOVIE_CAPTIONS));
+    if (s_eff.shadow) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_SHADOWS));
+    if (s_eff.depth) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_DEPTH));
+    if (s_eff.ssaa) used = words_add(out, cap, used, s_eff.ssaa == 4 ? NK_UI_STR(RUNTIME_PART_SUPERSAMPLING_4X)
+                                                                     : NK_UI_STR(RUNTIME_PART_SUPERSAMPLING_2X));
+    if (s_eff.smooth) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_SMOOTH));
+    if (s_eff.sas) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_PITCHED_SOUND));
+    if (s_eff.peak) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_UNCLIPPED_SOUND));
     if (s_eff.tess) {
         char tess[32];
-        snprintf(tess, sizeof(tess), "%dx patches", s_eff.tess);
+        snprintf(tess, sizeof(tess), NK_UI_STR(RUNTIME_PART_PATCHES), s_eff.tess);
         used = words_add(out, cap, used, tess);
     }
-    if (s_eff.twin) used = words_add(out, cap, used, "full 32-bit color");
-    if (s_eff.readout) used = words_add(out, cap, used, "speed readout");
+    if (s_eff.twin) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_COLOR));
+    if (s_eff.readout) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_READOUT));
     /* Last: a caption too short for every word drops this one, not a word that was there before it (#2110). */
-    if (s_eff.glyphs) used = words_add(out, cap, used, "sharp game text");
+    if (s_eff.glyphs) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_GLYPHS));
     return used;
 }
 
@@ -1211,6 +1635,7 @@ uint64_t ace_readout_behind_ns(const AceWindow *w) {
     return w->wall_ns > covered ? w->wall_ns - covered : 0u;
 }
 
+
 void ace_readout_judge(const AceWindow *w, AceReadoutView *out) {
     AceReadoutView v;
     memset(&v, 0, sizeof(v));
@@ -1219,7 +1644,7 @@ void ace_readout_judge(const AceWindow *w, AceReadoutView *out) {
     v.fps = (double)w->new_frames / secs;
     int fps_shown = (int)(v.fps + 0.5);
     if (!w->display_clock_valid || !w->wall_ns) {
-        snprintf(v.text, sizeof(v.text), "\xE2\x80\x94 %d FPS", fps_shown);
+        snprintf(v.text, sizeof(v.text), NK_UI_STR(RUNTIME_READOUT_NO_SPEED), fps_shown);
     } else {
         uint64_t behind = ace_readout_behind_ns(w);
         /* The flips at the two ends need not fall exactly on source edges. */
@@ -1228,12 +1653,13 @@ void ace_readout_judge(const AceWindow *w, AceReadoutView *out) {
         v.gpu_limited = v.pc_limited && w->gpu_wait_ns >= behind;
         if (v.pc_limited) {
             v.speed_pct = (int)(100.0 * (double)(w->wall_ns - behind) / (double)w->wall_ns);
-            const char *limit = v.gpu_limited ? "GPU LIMITED" : "PC LIMITED";
-            snprintf(v.text, sizeof(v.text), "\xE2\x96\xB2 %d%%  %d FPS  %s",
+            const char *limit = v.gpu_limited ? NK_UI_STR(RUNTIME_READOUT_GPU_LIMITED)
+                                              : NK_UI_STR(RUNTIME_READOUT_DEVICE_LIMITED);
+            snprintf(v.text, sizeof(v.text), NK_UI_STR(RUNTIME_READOUT_LIMITED),
                      v.speed_pct, fps_shown, limit);
         } else {
             v.speed_pct = 100;
-            snprintf(v.text, sizeof(v.text), "100%%  %d FPS", fps_shown);
+            snprintf(v.text, sizeof(v.text), NK_UI_STR(RUNTIME_READOUT_FULL), fps_shown);
         }
     }
     if (w->smooth) {
@@ -1248,9 +1674,10 @@ void ace_readout_judge(const AceWindow *w, AceReadoutView *out) {
         v.motion_fps = ((double)real + (double)motion_milli / 1000.0) / secs;
         size_t len = strlen(v.text);
         if (w->betweens)
-            snprintf(v.text + len, sizeof(v.text) - len, "  SMOOTH %d", (int)(v.motion_fps + 0.5));
+            snprintf(v.text + len, sizeof(v.text) - len, NK_UI_STR(RUNTIME_READOUT_SMOOTH),
+                     (int)(v.motion_fps + 0.5));
         else
-            snprintf(v.text + len, sizeof(v.text) - len, "  SMOOTH OFF");
+            snprintf(v.text + len, sizeof(v.text) - len, NK_UI_STR(RUNTIME_READOUT_SMOOTH_OFF));
     }
     *out = v;
 }
@@ -1302,6 +1729,12 @@ void ace_note_vram_write(uint32_t off, uint32_t bytes) {
 
 void ace_pause_readout(void) {
     if (!g_ace_on) return;
+    ace_step_break(&s_step);
+    if (s_eff.smooth == ACE_SMOOTH_MATCH) {
+        ace_match_pump = NULL;
+        ace_pace_held_missed(&s_pace, 0);
+        ace_pace_untake(&s_pace);
+    }
     s_have_view = 0;
     s_win_started = 0;
 }
@@ -1332,6 +1765,76 @@ void ace_note_fast_forward(int on) {
     ace_pause_readout();   /* the first flip at normal speed starts a new window */
 }
 
+/* Whether smooth motion has stepped aside, judged at each new frame before its flip counts. */
+static int step_flip(int new_frame, int hold, uint64_t now_ns) {
+    if (!s_eff.smooth) return 0;
+    if (!s_first_flip_ns) s_first_flip_ns = now_ns;
+    if (new_frame) {
+        /* Every frame flipped before this one was shown, is held for a present to come, or lost. */
+        const uint64_t known = s_step_shown + (s_pace.held ? 1u : 0u);
+        const uint64_t lost = s_pace.frame_seq > known ? s_pace.frame_seq - known : 0u;
+        uint32_t trouble = s_step_trouble;
+        if (lost > s_step_lost) trouble += (uint32_t)(lost - s_step_lost);
+        s_step_lost = lost;
+        s_step_trouble = 0;
+        if (!hold || !s_display_host_paced || s_step_unseen) {
+            ace_step_break(&s_step);
+        } else {
+            const uint32_t before = s_step.now;
+            const AceStepWhy why = ace_step_frame(&s_step, now_ns, trouble);
+            if (why != ACE_STEP_NONE) {
+                const char *word = why == ACE_STEP_DEAR ? "the in-between frames cost the graphics chip too much"
+                                                        : "real frames came late or not at all";
+                if (s_step_events < ACE_STEP_EVENTS) {
+                    s_step_event[s_step_events].at_ns = now_ns - s_first_flip_ns;
+                    s_step_event[s_step_events].pause_ns = s_step.pause_ns;
+                    s_step_event[s_step_events].why = why;
+                    s_step_event[s_step_events].left = s_step.now;
+                    s_step_events++;
+                }
+                fprintf(stderr, "ACE_SMOOTH: %s (%s); tries again in %llu s\n",
+                        s_step.now ? "makes fewer in-between frames" : "steps aside", word,
+                        (unsigned long long)(s_step.pause_ns / 1000000000ull));
+                if (!s_step.now) {
+                    s_step_aside_from = now_ns;
+                    if (!s_step_notice) s_step_notice = 1;
+                }
+            } else if (!before && s_step.now) {
+                s_step_stats.aside_ns += now_ns - s_step_aside_from;
+                fprintf(stderr, "ACE_SMOOTH: tries again\n");
+            }
+        }
+    }
+    if (s_step.now) return 0;
+    s_step_stats.aside_ns += now_ns - s_step_aside_from;
+    s_step_aside_from = now_ns;
+    return s_display_host_paced;
+}
+
+static int match_safe(void) {
+    return s_display_host_paced && !s_ff_running && !g_timing_package_on &&
+           (s_det.stable == ACE_RATE_K1 || ace_det_holds(&s_det)) &&
+           s_det.last_gap == (uint32_t)s_det.stable;
+}
+
+const char *ace_match_configure(AceMatch *m, uint64_t refresh_ns) {
+    if (g_timing_package_on) return NK_UI_STR(RUNTIME_SMOOTH_LOGIC);
+    if (s_ff_running) return "";
+    if (!refresh_ns) return NK_UI_STR(RUNTIME_SMOOTH_UNKNOWN);
+    if (!match_safe()) return s_det.stable == ACE_RATE_NONE ? "" : NK_UI_STR(RUNTIME_SMOOTH_STEADY);
+    const uint64_t pair = ACE_VBLANK_NS * s_det.stable;
+    const uint32_t full = ace_match_most(refresh_ns, pair);
+    if (!full) return NK_UI_STR(RUNTIME_SMOOTH_FASTER);
+    if (s_step.full != full || s_step.pair_ns != pair) {
+        ace_step_break(&s_step);
+        if (s_step.now == s_step.full || s_step.now > full) s_step.now = full;
+        s_step.full = full;
+        s_step.pair_ns = pair;
+    }
+    ace_match_rates(m, refresh_ns, pair, s_step.now);
+    return NULL;
+}
+
 int ace_flip(uint32_t fb, uint32_t bytes, uint32_t vcount, uint64_t now_ns) {
     if (!g_ace_on) return 0;
     AceTarget *t = target_touch(fb);
@@ -1360,11 +1863,16 @@ int ace_flip(uint32_t fb, uint32_t bytes, uint32_t vcount, uint64_t now_ns) {
         s_pace.held = 0;
         s_pace.owed = 0;
     }
-    /* A frame is held only when the detector gives it a VBLANK of its own (ace_det_holds): at a
-     * stable 30, and not when it runs ahead of that pace. A title that flips on every VBLANK
-     * replaces a held frame before its present. */
-    const int hold = !s_ff_running && ace_det_holds(&s_det);
-    ace_pace_flip(&s_pace, new_frame, hold ? s_det.stable : ACE_RATE_NONE, s_eff.smooth, now_ns);
+    /* x2 needs a spare VBLANK. Match display can also hold a 60 FPS frame. */
+    const int match = s_eff.smooth == ACE_SMOOTH_MATCH;
+    const int hold = match ? match_safe() : !s_ff_running && !g_timing_package_on && ace_det_holds(&s_det);
+    /* An early arrival uses its present for the older real picture. */
+    if (match && new_frame && s_pace.held) s_pace.owed = 1;
+    /* Stepped aside, each frame is shown as it comes. A frame still held or owed is shown first,
+     * through the pace as always: a real frame is never dropped for stepping aside. */
+    const int aside = step_flip(new_frame, hold, now_ns);
+    if (aside && !s_pace.held) ace_pace_aside(&s_pace, new_frame, now_ns);
+    else ace_pace_flip(&s_pace, new_frame, hold && !aside ? s_det.stable : ACE_RATE_NONE, s_eff.smooth, now_ns);
     if (s_ff_running) {
         /* Fast forward: no window is judged (ace_note_fast_forward). */
     } else if (!s_win_started) {
@@ -1384,8 +1892,8 @@ int ace_flip(uint32_t fb, uint32_t bytes, uint32_t vcount, uint64_t now_ns) {
         ace_readout_judge(&w, &s_view);
         s_have_view = 1;
         s_counters.windows++;
-        if (s_view.pc_limited) s_limited_windows++;
-        if (s_view.gpu_limited) s_gpu_limited_windows++;
+        if (s_view.pc_limited) s_limited_ns += w.wall_ns;
+        if (s_view.gpu_limited) s_gpu_limited_ns += w.wall_ns;
         win_reset(now_ns);
     }
     return new_frame;
@@ -1398,6 +1906,82 @@ int ace_readout_view(AceReadoutView *out) {
 }
 
 AceRate ace_rate_stable(void) { return g_ace_on ? s_det.stable : ACE_RATE_NONE; }
+
+void ace_note_title_flip(uint32_t fb, uint32_t vcount) {
+    const int new_picture = !s_title.have_fb || fb != s_title.fb;
+    s_title.have_fb = 1;
+    s_title.fb = fb;
+    s_title.pictures += (uint64_t)new_picture;
+    (void)ace_det_flip(&s_title.det, vcount, new_picture);
+}
+
+AceRate ace_title_rate(void) { return g_ace_on ? s_det.stable : s_title.det.stable; }
+
+uint64_t ace_title_pictures(void) { return g_ace_on ? s_counters.new_frames : s_title.pictures; }
+
+static int64_t rate_period_ns(AceRate rate, int smooth) {
+    return (int64_t)(1.0e9 / (double)ace_display_rate_hz(rate, smooth));
+}
+
+/* Counts one new picture of `work` ns towards the longer limit (ace.h). */
+static void work_limit_judge(AceWorkLimit *l, int64_t work, uint64_t now_ns) {
+    l->seen++;
+    l->fitting += work > 0 && work < rate_period_ns(ACE_RATE_K1, 0);
+    if (l->seen < ACE_WORK_LIMIT_PICTURES) return;
+    l->means_it = l->fitting > ACE_WORK_LIMIT_PICTURES / 2u;
+    if (l->means_it) l->means_it_ns = now_ns;
+    l->seen = l->fitting = 0;
+}
+
+int64_t ace_work_limit_present(AceWorkLimit *l, AceRate rate, int smooth, uint64_t pictures,
+                               uint64_t now_ns, int64_t cpu_ns) {
+    const int64_t shortest = rate_period_ns(ACE_RATE_K1, 0), want = rate_period_ns(rate, smooth);
+    const int64_t since = l->cpu_ns > 0 && cpu_ns > l->cpu_ns ? cpu_ns - l->cpu_ns : 0;
+    const int new_picture = pictures != l->pictures;
+    if (!l->ns) {
+        l->ns = shortest;
+        l->picture_ns = now_ns;
+    }
+    if (cpu_ns > 0) l->cpu_ns = cpu_ns;
+    l->pictures = pictures;
+    l->work_ns += since;
+    l->picture_work_ns += since;
+    int64_t work = l->work_ns;
+    int due = new_picture;
+    if (new_picture) {
+        l->picture_ns = now_ns;
+        l->work_ns = 0;
+    } else if (now_ns - l->picture_ns >= 2u * (uint64_t)l->ns) {
+        work = since;
+        l->work_ns = 0;
+        due = 1;
+    }
+    if (rate != ACE_RATE_STATIC) {
+        if (rate != l->judged || want <= shortest) {
+            l->judged = rate;
+            l->seen = l->fitting = 0;
+            l->means_it = 0;
+        } else if (new_picture) {
+            work_limit_judge(l, l->picture_work_ns, now_ns);
+        }
+        if (want < l->ns) {
+            l->ns = want;
+            l->held = 1;
+            l->held_ns = now_ns;
+        } else if (want > l->ns && l->means_it &&
+                   (!l->held || now_ns - l->held_ns >= ACE_WORK_LIMIT_HOLD_NS)) {
+            l->ns = want;
+            l->means_it_ns = now_ns;
+        }
+    }
+    if (new_picture) l->picture_work_ns = 0;
+    if (l->ns > shortest && now_ns - l->means_it_ns >= ACE_WORK_LIMIT_HOLD_NS) {
+        l->ns = shortest;
+        l->means_it = 0;
+    }
+    if (l->ns <= shortest) return since;   /* every present is due */
+    return due ? work : 0;
+}
 
 void ace_counters(AceCounters *out) {
     if (out) *out = s_counters;
@@ -1447,7 +2031,15 @@ void ace_pace_flip(AcePace *p, int new_frame, AceRate rate, int smooth, uint64_t
         p->owed = 0;
     }
     if (!smooth) p->show = ACE_SHOW_REAL;
-    else p->show = rate == ACE_RATE_K2 ? ACE_SHOW_BETWEEN : ACE_SHOW_KEEP;
+    else p->show = rate == ACE_RATE_K2 || (smooth == ACE_SMOOTH_MATCH && rate == ACE_RATE_K1)
+                 ? ACE_SHOW_BETWEEN : ACE_SHOW_KEEP;
+}
+
+void ace_pace_aside(AcePace *p, int new_frame, uint64_t now_ns) {
+    p->flip_ns = now_ns;
+    if (new_frame) p->frame_seq++;
+    p->reflip = 0;
+    p->show = ACE_SHOW_REAL;
 }
 
 AceShow ace_pace_take(AcePace *p) {
@@ -1555,8 +2147,12 @@ void ace_smooth_untake(void) {
     if (g_ace_on) ace_pace_untake(&s_pace);
 }
 
+int ace_smooth_holds_newest(void) {
+    return g_ace_on && s_pace.held && s_pace.taken_seq == s_pace.frame_seq;
+}
+
 int ace_smooth_vblank(uint32_t vcount) {
-    return g_ace_on && ace_pace_vblank(&s_pace, vcount);
+    return g_ace_on && s_eff.smooth != ACE_SMOOTH_MATCH && ace_pace_vblank(&s_pace, vcount);
 }
 
 void ace_smooth_held_missed(int retry) {
@@ -1596,6 +2192,7 @@ void ace_smooth_note_present(AcePresentKind kind, uint64_t now_ns) {
         s_win_shown++;
     } else if (kind == ACE_PRESENT_HELD || s_pace.frame_seq != s_shown_seq) {
         s_win_shown++;
+        s_step_shown++;
         s_shown_seq = s_pace.frame_seq;
     }
     uint64_t held_since = kind == ACE_PRESENT_HELD ? ace_pace_held_shown(&s_pace) : 0u;
@@ -1604,6 +2201,7 @@ void ace_smooth_note_present(AcePresentKind kind, uint64_t now_ns) {
         s_pace_stats.hold_count++;
         s_pace_stats.hold_sum_ns += ns;
         if (ns > s_pace_stats.hold_max_ns) s_pace_stats.hold_max_ns = ns;
+        if (ns > (s_eff.smooth == ACE_SMOOTH_MATCH ? s_step.pair_ns : ACE_STEP_LATE_NS)) s_step_trouble++;
     }
 }
 
@@ -1612,6 +2210,238 @@ void ace_pace_stats(AcePaceStats *out) {
     *out = s_pace_stats;
     out->superseded = s_pace.superseded;
     out->busy = s_pace.busy;
+}
+
+/* ---- smooth motion: stepping aside ----------------------------------------------------------- */
+
+void ace_step_reset(AceStep *s, uint32_t full, uint64_t pair_ns) {
+    if (!s) return;
+    memset(s, 0, sizeof(*s));
+    s->full = s->now = full;
+    s->pair_ns = pair_ns;
+}
+
+uint64_t ace_step_share_ns(const AceStep *s) {
+    return s->pair_ns / ((uint64_t)s->now + 1u) / 2u;
+}
+
+void ace_step_break(AceStep *s) {
+    s->open = 0;
+    s->slow = s->dear = 0;
+}
+
+static void step_slice_open(AceStep *s, uint64_t now_ns) {
+    s->open = 1;
+    s->slice_ns = now_ns;
+    s->frames = s->trouble = s->costs = 0;
+    s->cost_ns = 0;
+}
+
+static int step_too_many(uint32_t slices) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < ACE_STEP_SLICES; i++) n += (slices >> i) & 1u;
+    return n >= ACE_STEP_BAD_SLICES;
+}
+
+static AceStepWhy step_down(AceStep *s, AceStepWhy why, uint64_t now_ns) {
+    const uint64_t lasted = now_ns - s->since_ns;
+    if (lasted >= ACE_STEP_SETTLED_NS && lasted >= s->pause_ns) s->pause_ns = 0;
+    s->pause_ns = s->pause_ns ? s->pause_ns * 2u : ACE_STEP_PAUSE_NS;
+    if (s->pause_ns > ACE_STEP_PAUSE_MAX_NS) s->pause_ns = ACE_STEP_PAUSE_MAX_NS;
+    s->now /= 2u;
+    s->retry_ns = now_ns + s->pause_ns;
+    s->since_ns = now_ns;
+    s->steps[why]++;
+    ace_step_break(s);
+    return why;
+}
+
+AceStepWhy ace_step_frame(AceStep *s, uint64_t now_ns, uint32_t trouble) {
+    if (!s->started) {
+        s->started = 1;
+        s->since_ns = now_ns;
+    }
+    if (s->now < s->full && now_ns >= s->retry_ns) {
+        s->now = !s->now ? 1u : s->now * 2u < s->full ? s->now * 2u : s->full;
+        s->since_ns = now_ns;
+        s->retry_ns = now_ns + s->pause_ns;
+        ace_step_break(s);
+        return ACE_STEP_NONE;
+    }
+    if (!s->now) return ACE_STEP_NONE;
+    if (!s->open) {
+        step_slice_open(s, now_ns);
+        return ACE_STEP_NONE;
+    }
+    /* What is told now is about the frames before this one, so the slice closes after it. */
+    s->frames++;
+    s->trouble += trouble;
+    if (now_ns - s->slice_ns < ACE_STEP_SLICE_NS) return ACE_STEP_NONE;
+    if (s->frames < ACE_STEP_MIN_FRAMES) {
+        ace_step_break(s);           /* the game itself stood still: nothing to judge */
+        step_slice_open(s, now_ns);
+        return ACE_STEP_NONE;
+    }
+    s->slow = s->slow << 1 | (s->trouble && s->trouble * 8u >= s->frames);
+    s->dear = s->dear << 1 | (s->costs && s->cost_ns / s->costs > ace_step_share_ns(s));
+    step_slice_open(s, now_ns);
+    if (step_too_many(s->slow)) return step_down(s, ACE_STEP_SLOW, now_ns);
+    if (step_too_many(s->dear)) return step_down(s, ACE_STEP_DEAR, now_ns);
+    return ACE_STEP_NONE;
+}
+
+void ace_step_cost(AceStep *s, uint64_t ns) {
+    if (!s->open) return;
+    s->cost_ns += ns;
+    s->costs++;
+}
+
+/* ---- smooth motion at the display's own rate -------------------------------------------------- */
+
+void ace_match_reset(AceMatch *m) {
+    if (!m) return;
+    memset(m, 0, sizeof(*m));
+    m->step = 1.0;
+    m->every = 1u;
+}
+
+/* The refreshes in one pair, `n` exactly when within 1% of it: a 59.94 Hz title and a 60 Hz display
+ * are not two different rates, and the phase between them is caught up now and then. */
+static double match_refreshes(uint64_t refresh_ns, uint64_t pair_ns) {
+    if (!refresh_ns || !pair_ns) return 1.0;
+    const double r = (double)pair_ns / (double)refresh_ns;
+    const double n = (double)(uint64_t)(r + 0.5);
+    return n >= 1.0 && r > n * 0.99 && r < n * 1.01 ? n : r;
+}
+
+static uint32_t match_ceil(double v) {
+    const uint32_t n = (uint32_t)v;
+    return (double)n < v ? n + 1u : n;
+}
+
+uint32_t ace_match_most(uint64_t refresh_ns, uint64_t pair_ns) {
+    const double r = match_refreshes(refresh_ns, pair_ns);
+    return r <= 1.0 ? 0u : match_ceil(r) - 1u;
+}
+
+static void match_window(AceMatch *m) {
+    m->window = 0;
+    m->spare = 2.0;
+}
+
+void ace_match_rates(AceMatch *m, uint64_t refresh_ns, uint64_t pair_ns, uint32_t betweens) {
+    const double r = match_refreshes(refresh_ns, pair_ns);
+    /* With fewer in-betweens than the display has room for, each picture stays for `every`
+     * refreshes: a display that many times slower. */
+    const uint32_t every = betweens && r > 1.0 ? match_ceil(r / ((double)betweens + 1.0)) : 1u;
+    const double step = betweens && r > 1.0 ? (double)every / r : 1.0;
+    if (step == m->step && every == m->every) return;
+    m->step = step;
+    m->every = every;
+    m->tick = 0;
+    m->skip = 0;
+    match_window(m);
+    if (m->x < (double)m->shown) m->x = (double)m->shown;   /* it was shown a little early */
+}
+
+void ace_match_frame(AceMatch *m) {
+    /* The room this arrival left: how far the newest frame is ahead of x just before it. */
+    const double room = (double)m->newest - m->x;
+    m->newest++;
+    if (room < m->spare) m->spare = room;
+    if (++m->window < ACE_MATCH_WINDOW) return;
+    /* Half a step would do, but would leave no room at all, and the next arrival could be late. */
+    if (m->spare >= m->step * 0.75) m->skip = 1;
+    match_window(m);
+}
+
+static AceMatchShow match_real(AceMatch *m, uint64_t frame, double x) {
+    AceMatchShow s = { ACE_MATCH_REAL, frame, 1.0 };
+    m->lost += frame - m->shown - 1u;
+    m->shown = frame;
+    m->x = x;
+    return s;
+}
+
+AceMatchShow ace_match_present(AceMatch *m) {
+    AceMatchShow s = { ACE_MATCH_HOLD, 0u, 0.0 };
+    const double newest = (double)m->newest, half = m->step * 0.5;
+    if (m->step >= 1.0) return m->newest > m->shown ? match_real(m, m->newest, newest) : s;
+    if (m->tick) {                       /* this picture has more refreshes */
+        m->tick--;
+        return s;
+    }
+    const double due = (double)(m->shown + 1u);   /* the next real frame to show */
+    /* Halfway to `due`, give or take a rounding error, is an in-between still: `due` is shown a refresh
+     * later, half a step past it. Shown at once, it would leave the refresh after it halfway to a
+     * frame that has not arrived. */
+    const double tie = m->step * 1e-6, near_due = due - half + tie;
+    double x = m->x + m->step;
+    if (m->shown && x <= (double)m->shown + half + tie) {   /* the first frame stays until x is past it */
+        m->tick = m->every - 1u;
+        m->x = x;
+        return s;
+    }
+    if (m->newest == m->shown) {         /* the next frame is not here: asked again at the next refresh */
+        if (m->newest) m->late++;
+        return s;
+    }
+    if (x > due + half + tie) x = due;   /* a longer step after a change of rate */
+    if (newest - x >= 2.0) {             /* far behind: more frames came than can be kept */
+        m->tick = m->every - 1u;
+        return match_real(m, m->newest, newest);
+    }
+    if ((m->skip || newest - x > 1.0 + half) && x < near_due) {
+        x += m->step;
+        m->skip = 0;
+        m->skipped++;
+    }
+    m->tick = m->every - 1u;
+    /* The first frame has none before it to make an in-between of, so it is shown at once. */
+    if (x >= near_due || !m->shown) return match_real(m, m->shown + 1u, x);
+    m->x = x;
+    s.kind = ACE_MATCH_BETWEEN;
+    s.frame = m->shown + 1u;
+    s.at = x - (double)m->shown;
+    return s;
+}
+
+void ace_smooth_note_dropped(void) {
+    if (!g_ace_on) return;
+    s_step_stats.dropped++;
+    s_step_trouble++;
+}
+
+void ace_smooth_note_unseen(int unseen) {
+    if (g_ace_on) s_step_unseen = unseen;
+}
+
+void ace_smooth_note_cost(uint64_t gpu_ns) {
+    if (!g_ace_on) return;
+    s_step_stats.cost_count++;
+    s_step_stats.cost_sum_ns += gpu_ns;
+    if (gpu_ns > s_step_stats.cost_max_ns) s_step_stats.cost_max_ns = gpu_ns;
+    ace_step_cost(&s_step, gpu_ns);
+}
+
+void ace_smooth_note_present_time(uint64_t host_ns) {
+    if (!g_ace_on) return;
+    s_step_stats.present_count++;
+    s_step_stats.present_sum_ns += host_ns;
+    if (host_ns > s_step_stats.present_max_ns) s_step_stats.present_max_ns = host_ns;
+}
+
+int ace_smooth_aside_notice(void) {
+    if (!g_ace_on || s_step_notice != 1) return 0;
+    s_step_notice = 2;
+    return 1;
+}
+
+void ace_step_stats(AceStepStats *out) {
+    if (!out) return;
+    *out = s_step_stats;
+    memcpy(out->steps, s_step.steps, sizeof(out->steps));
+    out->aside = !s_step.now;
 }
 
 /* ---- smooth motion: what an in-between moved ------------------------------------------------- */
@@ -1808,6 +2638,10 @@ void ace_note_frame_without_read(void) {
     if (ace_pad_requested()) s_latency.without_read++;
 }
 
+static unsigned long long whole_seconds(uint64_t ns) {
+    return (unsigned long long)(ns / 1000000000ull + (ns % 1000000000ull >= 500000000ull));
+}
+
 size_t ace_report_json(char *out, size_t cap) {
     size_t used = 0;
     int n;
@@ -1846,6 +2680,9 @@ size_t ace_report_json(char *out, size_t cap) {
     /* 0 when the renderer could not give it; the request is in "spec". */
     if (s_req.texscale) ACE_PUT("  \"texscale\": %d,\n", s_eff.texscale);
     if (s_req.smart2d) ACE_PUT("  \"smart2d\": %s,\n", s_eff.smart2d ? "true" : "false");
+    if (s_req.lines) ACE_PUT("  \"lines\": \"%s\",\n", s_eff.lines ? "smooth" : "off");
+    if (s_req.files) ACE_PUT("  \"files\": %s,\n", s_eff.files ? "true" : "false");
+    if (s_req.captions) ACE_PUT("  \"captions\": %s,\n", s_eff.captions ? "true" : "false");
     if (s_req.peak) ACE_PUT("  \"peak\": {\"on\": %s, \"pushes_wide\": %llu, \"frames_wide\": %llu, "
                             "\"frames_limited\": %llu, \"min_gain\": %.4f},\n",
                             s_eff.peak ? "true" : "false", (unsigned long long)s_peak_pushes,
@@ -1917,17 +2754,37 @@ size_t ace_report_json(char *out, size_t cap) {
                 ps->hold_count ? (double)ps->hold_sum_ns / (double)ps->hold_count / 1e6 : 0.0,
                 (double)ps->hold_max_ns / 1e6);
     }
-    if (s_req.smooth && (s_motion.measured || s_motion.unread)) {
+    AceStepStats step;
+    ace_step_stats(&step);
+    if (s_req.smooth && (s_motion.measured || s_motion.unread || step.dropped || step.present_count ||
+                         s_step_events)) {
         const AceMotionStats *m = &s_motion;
         uint64_t sums = m->sum_old + m->sum_new;
         ACE_PUT("  \"smooth_motion\": {\"measured\": %llu, \"unread\": %llu, \"moving_px\": %llu, "
                 "\"old_px\": %llu, \"new_px\": %llu, \"novel_px\": %llu, \"phase\": %.3f, "
-                "\"weight\": %.3f},\n",
+                "\"weight\": %.3f",
                 (unsigned long long)m->measured, (unsigned long long)m->unread,
                 (unsigned long long)m->moving, (unsigned long long)m->eq_old,
                 (unsigned long long)m->eq_new, (unsigned long long)m->novel,
                 sums ? (double)m->sum_old / (double)sums : 0.0,
                 m->measured ? (double)m->weight_milli / 1000.0 / (double)m->measured : 0.0);
+        /* The graphics time of an in-between; a device without timestamps has none. */
+        if (step.cost_count)
+            ACE_PUT(",\n    \"gpu_ms\": {\"count\": %llu, \"mean\": %.2f, \"max\": %.2f}",
+                    (unsigned long long)step.cost_count,
+                    (double)step.cost_sum_ns / (double)step.cost_count / 1e6, (double)step.cost_max_ns / 1e6);
+        ACE_PUT(",\n    \"present_ms\": {\"count\": %llu, \"mean\": %.2f, \"max\": %.2f}, \"dropped\": %llu,\n",
+                (unsigned long long)step.present_count,
+                step.present_count ? (double)step.present_sum_ns / (double)step.present_count / 1e6 : 0.0,
+                (double)step.present_max_ns / 1e6, (unsigned long long)step.dropped);
+        ACE_PUT("    \"stepped_aside\": {\"slow\": %llu, \"cost\": %llu, \"seconds\": %.1f, \"first\": [",
+                (unsigned long long)step.steps[ACE_STEP_SLOW], (unsigned long long)step.steps[ACE_STEP_DEAR],
+                (double)step.aside_ns / 1e9);
+        for (uint32_t i = 0; i < s_step_events; i++)
+            ACE_PUT("%s{\"at_s\": %.1f, \"why\": \"%s\", \"left\": %u, \"pause_s\": %.0f}", i ? ", " : "",
+                    (double)s_step_event[i].at_ns / 1e9, s_step_event[i].why == ACE_STEP_DEAR ? "cost" : "slow",
+                    (unsigned)s_step_event[i].left, (double)s_step_event[i].pause_ns / 1e9);
+        ACE_PUT("]}},\n");
     }
     if (s_req.smooth && s_have_aux_stats) {
         const AceSmoothAuxStats *a = &s_aux_stats;
@@ -1955,9 +2812,10 @@ size_t ace_report_json(char *out, size_t cap) {
             ACE_PUT("%s%llu", i ? ", " : "", (unsigned long long)ps->interval[i]);
         ACE_PUT("]},\n");
     }
-    /* pc_limited_seconds counts every second the readout marked, GPU LIMITED ones included. */
-    ACE_PUT("  \"gpu_limited_seconds\": %llu,\n", (unsigned long long)s_gpu_limited_windows);
-    ACE_PUT("  \"pc_limited_seconds\": %llu\n}\n", (unsigned long long)s_limited_windows);
+    /* The wall time of the windows the readout marked, to the nearest second; pc_limited_seconds
+       includes the GPU LIMITED ones. */
+    ACE_PUT("  \"gpu_limited_seconds\": %llu,\n", whole_seconds(s_gpu_limited_ns));
+    ACE_PUT("  \"pc_limited_seconds\": %llu\n}\n", whole_seconds(s_limited_ns));
 #undef ACE_PUT
     return used;
 }
@@ -1982,12 +2840,14 @@ void ace_finish(void) {
                                ACE_HAS_DEPTH, 1, ACE_HAS_SSAA, ACE_HAS_PEAK, ACE_HAS_GLYPHS,
                                ACE_HAS_MIPS, ACE_HAS_TEXPACK,
                                ACE_HAS_PAD, ACE_HAS_SHADOW,
-                               ACE_HAS_TEXSCALE, ACE_HAS_SMART2D };
+                               ACE_HAS_TEXSCALE, ACE_HAS_SMART2D, ACE_HAS_LINES,
+                               ACE_HAS_FILES, ACE_HAS_CAPTIONS };
     const int on[] = { s_eff.af > 0, s_eff.text, s_eff.readout, s_eff.notice,
                        s_eff.wide, s_eff.smooth, s_eff.sas, s_eff.tess, s_eff.stick,
                        s_eff.load, s_eff.cull, s_eff.depth, s_eff.twin, s_eff.ssaa,
                        s_eff.peak, s_eff.glyphs, s_eff.mips, s_eff.texpack,
-                       s_eff.pad, s_eff.shadow, s_eff.texscale, s_eff.smart2d };
+                       s_eff.pad, s_eff.shadow, s_eff.texscale, s_eff.smart2d, s_eff.lines,
+                       s_eff.files, s_eff.captions };
     (void)sizeof(char[sizeof(has) / sizeof(has[0]) == ACE_FEATURE_COUNT ? 1 : -1]);   /* a compile-time check */
     (void)sizeof(char[sizeof(on) / sizeof(on[0]) == ACE_FEATURE_COUNT ? 1 : -1]);
     for (int f = 0; f < ACE_FEATURE_COUNT; f++) {
@@ -2004,6 +2864,9 @@ void ace_finish(void) {
                 : f == ACE_FEATURE_TEXPACK ? "did not run: only the Vulkan renderer draws texture packs"
                 : f == ACE_FEATURE_TEXSCALE ? "did not run: only the Vulkan renderer scales textures"
                 : f == ACE_FEATURE_SMART2D ? "did not run: only the Vulkan renderer has the smart 2D filter"
+                : f == ACE_FEATURE_LINES ? "did not run: only the Vulkan renderer smooths lines"
+                : f == ACE_FEATURE_FILES ? "did not run: this build's package patches no disc files"
+                : f == ACE_FEATURE_CAPTIONS ? "did not run: no movie the caption file names was played, or no window could draw it"
                 : f == ACE_FEATURE_PAD
                 ? "did not run: no update boundary ran (no 60 FPS game logic package, or it is off)"
                 : f == ACE_FEATURE_SHADOW
@@ -2038,15 +2901,21 @@ void ace_finish(void) {
                 (unsigned long long)s_pad_plan.late_unheld, (unsigned long long)s_pad_plan.refreshed);
     if (s_req.smooth && s_have_aux_stats) {
         const AceSmoothAuxStats *a = &s_aux_stats;
-        fprintf(stderr, "ACE_MODE: smooth inputs (pairs %llu: HUD mask %llu, depth %llu; HUD boxes kept "
-                        "%llu, dropped %llu: %llu large, %llu sampling a target, %llu off screen, %llu past "
-                        "the limit; frames without a mask %llu, without depth %llu)\n",
+        /* Every count of the report's smooth_aux block; "dropped" is the sum of the four after it. */
+        fprintf(stderr, "ACE_MODE: smooth inputs (pairs %llu: HUD mask %llu, depth %llu; depth copies refused "
+                        "%llu; HUD boxes kept %llu, merged %llu, dropped %llu: %llu large, %llu sampling a "
+                        "target, %llu off screen, %llu past the limit; frames with a mask %llu, past the mask "
+                        "limit %llu, with depth %llu, with unwritten depth %llu, with no depth buffer %llu; "
+                        "inputs not shown %llu)\n",
                 (unsigned long long)a->pairs, (unsigned long long)a->pairs_mask,
-                (unsigned long long)a->pairs_depth, (unsigned long long)a->boxes_kept,
+                (unsigned long long)a->pairs_depth, (unsigned long long)a->depth_refused,
+                (unsigned long long)a->boxes_kept, (unsigned long long)a->boxes_merged,
                 (unsigned long long)aux_dropped(a), (unsigned long long)a->boxes_large,
                 (unsigned long long)a->boxes_target, (unsigned long long)a->boxes_outside,
-                (unsigned long long)a->boxes_full, (unsigned long long)a->frames_overflow,
-                (unsigned long long)(a->frames_depth_unwritten + a->frames_depth_none + a->depth_refused));
+                (unsigned long long)a->boxes_full, (unsigned long long)a->frames_mask,
+                (unsigned long long)a->frames_overflow, (unsigned long long)a->frames_depth,
+                (unsigned long long)a->frames_depth_unwritten, (unsigned long long)a->frames_depth_none,
+                (unsigned long long)a->published_unshown);
     }
     if (!s_report_path[0]) return;
     if (!len) {
@@ -2103,4 +2972,13 @@ static int s_ff_toggle;
 
 void ace_ff_hold(int on) { s_ff_hold = on != 0; }
 void ace_ff_toggle(void) { s_ff_toggle = !s_ff_toggle; }
-int ace_ff_requested(void) { return s_ff_hold || s_ff_toggle; }
+int ace_ff_requested(void) { return !s_online_room && (s_ff_hold || s_ff_toggle); }
+
+void ace_online_room(int in_room) {
+    in_room = in_room != 0;
+    if (in_room == s_online_room) return;
+    s_online_room = in_room;
+    if (g_ace_on)
+        fprintf(stderr, "ACE_MODE: %s\n", in_room ? "in an online room: no fast forward and no skipped load waits"
+                                                  : "left the online room: fast forward and fast loads work again");
+}

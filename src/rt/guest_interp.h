@@ -47,7 +47,8 @@ typedef struct SrGuestInterpCallBoundary {
     uint32_t resume_pc;
     /* A linked call owes its caller the $sp it was called with, as a callable native body
      * does (#1935); so does a live frame's continuation, the $sp its abandoned call was made
-     * with (#3576). */
+     * with (#3576). It also tells the call's return from a jump: see
+     * sr_guest_interp_run_with_boundary (#3730). */
     uint32_t entry_sp;
     uint8_t owes_entry_sp;
     /* The innermost AOT return boundary is this call's own, begun by a generated call site
@@ -62,6 +63,9 @@ typedef struct SrGuestInterpCallBoundary {
      * way is not the host entry's (SR_BOUNDARY_HOST_ENTRY in recomp.h). */
     uint8_t redispatch;
 } SrGuestInterpCallBoundary;
+
+/* Installed by the dispatcher only while this thread has suspended calls. */
+extern void (*sr_interp_linked_call)(CpuState *s);
 
 /* The interpreter hands the live frame of the linked call `call` to the native body at
  * `target`, whose chain ends in that call's return (recomp.c). Returns 1 when that return
@@ -137,7 +141,9 @@ SrGuestInterpResult sr_guest_interp_run_tail_step(
     SrGuestInterpFault *fault);
 
 /* CALL form: execute the interpreted callee, including its return instruction and
- * delay slot, then stop before executing boundary->resume_pc. */
+ * delay slot, then stop before executing boundary->resume_pc. A `jr $ra` there is the return at
+ * any $sp; any other transfer there is the return only at exactly boundary->entry_sp, and
+ * otherwise runs on inside the callee (#3730). */
 SrGuestInterpResult sr_guest_interp_run_with_boundary(
     CpuState *s,
     uint32_t entry,

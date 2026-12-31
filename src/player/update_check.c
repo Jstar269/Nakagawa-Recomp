@@ -35,6 +35,9 @@
 #include <unistd.h>   /* access: the system's tar and the new player are programs */
 /* Install unpacks the Linux archive with the system's tar (#5102). */
 #define UPDATE_INSTALL_LINUX 1
+#elif defined(__ANDROID__)
+/* Install hands the verified APK to the system installer (#5102). */
+#define UPDATE_INSTALL_ANDROID 1
 #endif
 
 /* An install message in this host's words, chosen at run time (nk_platform.h): the Linux one
@@ -831,9 +834,27 @@ static void offline_error(NkUpdateError *error) {
               NK_UI_STR(UPDATE_OFFLINE_BODY));
 }
 
+/* GitHub answered with a status that is not 200, such as 403 or 429 after too many requests
+   from one address, or a server error. The status goes to detail for the developer log. */
+static void github_refused_error(int status, NkUpdateError *error) {
+    set_error(error, "UPDATE_GITHUB_REFUSED", NK_UI_STR(UPDATE_GITHUB_REFUSED_TITLE),
+              NK_UI_STR(UPDATE_GITHUB_REFUSED_BODY));
+    if (error) snprintf(error->detail, sizeof(error->detail), "HTTP %d", status);
+}
+
+/* 407 is a proxy on the way asking for a sign-in: GitHub was not reached (#5666). */
+static void proxy_sign_in_error(NkUpdateError *error) {
+    set_error(error, "UPDATE_PROXY_SIGN_IN", NK_UI_STR(UPDATE_PROXY_SIGN_IN_TITLE),
+              NK_UI_STR(UPDATE_PROXY_SIGN_IN_BODY));
+    if (error) snprintf(error->detail, sizeof(error->detail), "HTTP 407 (proxy sign-in)");
+}
+static bool answered_refusal(int status) {
+    return status != 0 && status != 200 && status != 407;
+}
+
 /* A request the transport did not open: the host has no HTTPS client to send it with
-   (PACKAGE_HTTP_REFUSED_NO_CLIENT), or GitHub was not reached. The transport's own words, a
-   TLS failure's among them, go to detail for the developer log. */
+   (PACKAGE_HTTP_REFUSED_NO_CLIENT), GitHub refused it, or GitHub was not reached. The
+   transport's own words, a TLS failure's among them, go to detail for the developer log. */
 static void unopened_error(const PackageHttpResponse *response, NkUpdateError *error) {
     if (response->refused && strcmp(response->refused, PACKAGE_HTTP_REFUSED_LOCAL_CURL) == 0) {
         set_error(error, "UPDATE_TRANSPORT_MISSING", NK_UI_STR(UPDATE_TRANSPORT_LOCAL_CURL_TITLE),
@@ -845,16 +866,27 @@ static void unopened_error(const PackageHttpResponse *response, NkUpdateError *e
                   NK_UI_STR(UPDATE_TRANSPORT_MISSING_BODY));
         return;
     }
+    if (answered_refusal(response->http_status)) {
+        github_refused_error(response->http_status, error);
+        return;
+    }
+    if (response->http_status == 407) {
+        proxy_sign_in_error(error);
+        return;
+    }
     offline_error(error);
     if (error && response->failure) {
         snprintf(error->detail, sizeof(error->detail), "%s", response->failure);
     }
 }
 
-static PackageHttpOpen resolve_transport(PackageHttpOpen transport, void **context) {
-    static const PackageHttpOptions options = { NK_UPDATE_USER_AGENT, NULL };
+PackageHttpOpen nk_update_transport(PackageHttpOpen transport, void **context,
+                                    PackageHttpOptions *native) {
+    const PackageHttpOptions *given = (const PackageHttpOptions *)*context;
     if (transport) return transport;
-    *context = (void *)&options;
+    native->user_agent = NK_UPDATE_USER_AGENT;
+    native->cancel = given ? given->cancel : NULL;
+    *context = native;
     return package_builder_native_transport();
 }
 
@@ -951,9 +983,18 @@ done:
     return ok;
 }
 
+bool nk_update_check_supported(void) {
+    return package_builder_native_transport() != NULL;
+}
+
+bool nk_update_check_available(PackageHttpOpen transport) {
+    return transport != NULL || nk_update_check_supported();
+}
+
 bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
                      void *transport_context, const char *current_version,
                      NkUpdateCheckResult *result, NkUpdateError *error) {
+    PackageHttpOptions native;
     char *json = NULL;
     size_t length = 0;
     int status = 0;
@@ -966,7 +1007,7 @@ bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
                   NK_UI_STR(UPDATE_VERSION_UNKNOWN_BODY));
         return false;
     }
-    transport = resolve_transport(transport, &transport_context);
+    transport = nk_update_transport(transport, &transport_context, &native);
     if (!transport) return unsupported(error);
     if (!fetch_text(transport, transport_context, NK_UPDATE_RELEASES_URL, NK_UPDATE_API_HOSTS,
                     NK_UPDATE_MAX_RELEASES_BYTES, &json, &length, &status, error)) {
@@ -984,10 +1025,24 @@ bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
     return ok;
 }
 
+/* The transport of the release file's download, which keeps the status of an answer that
+   failed: package_builder_download_verified reports that as a network error. */
+typedef struct {
+    PackageHttpOpen open;
+    void *context;
+    int failed_status;
+} StatusTransport;
+
+static bool status_transport_open(void *context, const char *url, const char *allowed_hosts,
+                                  PackageHttpResponse *response) {
+    StatusTransport *transport = (StatusTransport *)context;
+    if (transport->open(transport->context, url, allowed_hosts, response)) return true;
+    transport->failed_status = response->http_status;
+    return false;
+}
+
 /* The verified download's failure, in the update's words. */
-static void download_error(const char *code, const char *message, const char *folder,
-                           NkUpdateError *error) {
-    char text[512];
+static void download_error(const char *code, NkUpdateError *error) {
     if (strcmp(code, "OFFLINE_OR_NETWORK_ERROR") == 0) {
         offline_error(error);
     } else if (strcmp(code, "HASH_MISMATCH") == 0) {
@@ -1004,24 +1059,27 @@ static void download_error(const char *code, const char *message, const char *fo
                   NK_UI_STR(UPDATE_DOWNLOAD_REDIRECT_REJECTED_BODY));
     } else if (strcmp(code, "PLATFORM_UNSUPPORTED") == 0) {
         (void)unsupported(error);
-    } else if (strcmp(code, "DISK_FULL") == 0 || strcmp(code, "DESTINATION_WRITE_FAILED") == 0 ||
+    } else if (strcmp(code, "DISK_FULL") == 0) {
+        set_error(error, "UPDATE_SAVE_FAILED", NK_UI_STR(UPDATE_SAVE_FAILED_TITLE),
+                  NK_UI_STR(UPDATE_DISK_FULL_BODY));
+    } else if (strcmp(code, "DESTINATION_WRITE_FAILED") == 0 ||
                strcmp(code, "DISK_WRITE_FAILED") == 0 || strcmp(code, "PATH_TOO_LONG") == 0) {
-        snprintf(text, sizeof(text),
-                 NK_UI_STR(UPDATE_SAVE_FAILED_BODY), folder);
-        set_error(error, "UPDATE_SAVE_FAILED", NK_UI_STR(UPDATE_SAVE_FAILED_TITLE), text);
+        set_error(error, "UPDATE_SAVE_FAILED", NK_UI_STR(UPDATE_SAVE_FAILED_TITLE),
+                  NK_UI_STR(UPDATE_SAVE_FAILED_BODY));
     } else {
-        snprintf(text, sizeof(text), "%.480s", message && message[0] ? message
-                 : NK_UI_STR(UPDATE_DOWNLOAD_FAILED_BODY));
-        set_error(error, code, NK_UI_STR(UPDATE_DOWNLOAD_FAILED_TITLE), text);
+        set_error(error, "UPDATE_DOWNLOAD_FAILED", NK_UI_STR(UPDATE_DOWNLOAD_FAILED_TITLE),
+                  NK_UI_STR(UPDATE_DOWNLOAD_FAILED_BODY));
     }
 }
 
-bool nk_update_download(PackageHttpOpen transport, void *transport_context,
-                        const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
-                        const char *downloads_dir, PackageDownloadContinue progress,
-                        void *progress_context, char *out_zip_path, size_t out_zip_path_size,
-                        NkUpdateArchiveIdentity *out_identity, NkUpdateError *error) {
+static bool download_release(PackageHttpOpen transport, void *transport_context,
+                             const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
+                             const char *downloads_dir, PackageDownloadContinue progress,
+                             void *progress_context, char *out_zip_path, size_t out_zip_path_size,
+                             NkUpdateArchiveIdentity *out_identity, NkUpdateError *error) {
+    PackageHttpOptions native;
     PackagePrerequisite item;
+    StatusTransport download;
     char *checksum = NULL;
     size_t checksum_length = 0;
     char *signature = NULL;
@@ -1030,7 +1088,6 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
     size_t signature_pq_length = 0;
     char destination[NK_MAX_PATH];
     char code[48] = "";
-    char message[512] = "";
     bool trusted;
     int n;
     clear_error(error);
@@ -1048,7 +1105,7 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
         return nk_update_expected_sha256(release, keys, NULL, 0, NULL, 0, NULL, 0, item.sha256,
                                          error);
     }
-    transport = resolve_transport(transport, &transport_context);
+    transport = nk_update_transport(transport, &transport_context, &native);
     if (!transport) return unsupported(error);
     if (!fetch_text(transport, transport_context, release->checksum_url,
                     NK_UPDATE_DOWNLOAD_HOSTS, NK_UPDATE_MAX_CHECKSUM_BYTES, &checksum,
@@ -1079,12 +1136,12 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
                  nk_platform_path_separator(), release->zip_name);
     if (n < 0 || (size_t)n >= sizeof(destination) || (size_t)n >= out_zip_path_size ||
         !nk_platform_mkdir_p(downloads_dir)) {
-        download_error("DESTINATION_WRITE_FAILED", NULL, downloads_dir, error);
+        download_error("DESTINATION_WRITE_FAILED", error);
         return false;
     }
     /* An earlier download of the same version is replaced, never trusted. */
     if (nk_platform_file_exists(destination) && nk_remove_utf8(destination) != 0) {
-        download_error("DESTINATION_WRITE_FAILED", NULL, downloads_dir, error);
+        download_error("DESTINATION_WRITE_FAILED", error);
         return false;
     }
     snprintf(item.id, sizeof(item.id), "nakagawa-update");
@@ -1095,10 +1152,19 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
     snprintf(item.url, sizeof(item.url), "%s", release->zip_url);
     snprintf(item.filename, sizeof(item.filename), "%s", release->zip_name);
     item.size_bytes = release->zip_size;
-    if (!package_builder_download_verified(&item, destination, transport, transport_context,
+    download.open = transport;
+    download.context = transport_context;
+    download.failed_status = 0;
+    if (!package_builder_download_verified(&item, destination, status_transport_open, &download,
                                            progress, progress_context, code, sizeof(code),
-                                           message, sizeof(message))) {
-        download_error(code, message, downloads_dir, error);
+                                           NULL, 0)) {
+        if (answered_refusal(download.failed_status)) {
+            github_refused_error(download.failed_status, error);
+        } else if (download.failed_status == 407) {
+            proxy_sign_in_error(error);
+        } else {
+            download_error(code, error);
+        }
         return false;
     }
     /* Antivirus software may remove a file as soon as it is written: on Windows the card
@@ -1107,7 +1173,7 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
         set_error(error, "UPDATE_DOWNLOAD_REMOVED", NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_TITLE),
                   nk_platform_host_kind() == NK_HOST_WINDOWS
                       ? NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_BODY)
-                      : NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_ELSEWHERE_BODY));
+                      : NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_DEVICE_BODY));
         return false;
     }
     snprintf(out_zip_path, out_zip_path_size, "%s", destination);
@@ -1118,10 +1184,33 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
     return true;
 }
 
+bool nk_update_download(PackageHttpOpen transport, void *transport_context,
+                        const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
+                        const char *downloads_dir, PackageDownloadContinue progress,
+                        void *progress_context, char *out_zip_path, size_t out_zip_path_size,
+                        NkUpdateArchiveIdentity *out_identity, NkUpdateError *error) {
+    NkUpdateError failure;
+    if (download_release(transport, transport_context, release, keys, downloads_dir, progress,
+                         progress_context, out_zip_path, out_zip_path_size, out_identity,
+                         &failure)) {
+        clear_error(error);
+        return true;
+    }
+    /* A request that a cancel ended reads as a lost connection. Only progress knows that the
+       user stopped it (#5211). */
+    if (strcmp(failure.code, "UPDATE_OFFLINE") == 0 && progress &&
+        !progress(progress_context, 0u, release->zip_size)) {
+        download_error("INSTALL_CANCELLED", &failure);
+    }
+    if (error) *error = failure;
+    return false;
+}
+
 bool nk_update_error_distrusts_release(const char *code) {
     return code && (strcmp(code, "UPDATE_SIGNATURE_INVALID") == 0 ||
                     strcmp(code, "UPDATE_SIGNATURE_UNKNOWN_KEY") == 0 ||
-                    strcmp(code, "UPDATE_HASH_MISMATCH") == 0);
+                    strcmp(code, "UPDATE_HASH_MISMATCH") == 0 ||
+                    strcmp(code, "UPDATE_CHECKSUM_CONFLICT") == 0);
 }
 
 bool nk_update_error_leaves_checked_download(const char *code) {
@@ -1248,8 +1337,9 @@ static bool has_dots_component(const char *name) {
 /* Every file the release's SHA256SUMS.txt lists is present under root. The
    archive itself was verified, so a missing file means unpacking lost it (an
    antivirus removal, a full disk). Writes the first missing file to missing;
-   *too_long says instead that a listed file's path does not fit under root. The
-   list names files with "/" on every host. */
+   *too_long says instead that a listed file's path does not fit under root, or is
+   longer than the player can open: Windows' tar.exe writes such a file, and the
+   player then does not find it. The list names files with "/" on every host. */
 static bool listed_files_present(const char *root, char *missing, size_t missing_size,
                                  bool *sums_found, bool *too_long) {
     char sums_path[NK_MAX_PATH];
@@ -1306,6 +1396,7 @@ static bool listed_files_present(const char *root, char *missing, size_t missing
         if (!nk_platform_file_exists(path)) {
             fclose(sums);
             snprintf(missing, missing_size, "%.200s", name);
+            *too_long = nk_platform_path_exceeds_limit(path, false);
             return false;
         }
         count++;
@@ -1372,11 +1463,73 @@ static bool remove_staging(const char *staging) {
     return false;
 }
 
+static int move_host_remove(void *context, const char *path, int *os_error) {
+    int removed = nk_remove_utf8(path);
+    /* Read before any other call can change it. */
+    *os_error = removed == 0 ? 0 : nk_platform_last_os_error();
+    (void)context;
+    return removed;
+}
+
+static int move_host_rename(void *context, const char *from, const char *to, int *os_error) {
+    int moved = nk_rename_utf8(from, to);
+    *os_error = moved == 0 ? 0 : nk_platform_last_os_error();
+    (void)context;
+    return moved;
+}
+
+static bool move_host_held(void *context, int os_error) {
+    (void)context;
+    return nk_platform_os_error_is_held(os_error);
+}
+
+static void move_host_pause(void *context, unsigned milliseconds) {
+    (void)context;
+    nk_platform_pause(milliseconds);
+}
+
+NkUpdateMoveResult nk_update_move_staging(const char *staging, const char *target_dir,
+                                          const NkUpdateMoveHost *host) {
+    static const NkUpdateMoveHost this_computer = {move_host_remove, move_host_rename,
+                                                   move_host_held, move_host_pause, NULL};
+    static const unsigned waits_ms[NK_UPDATE_MOVE_TRIES - 1] = {100u,  250u,  500u, 1000u,
+                                                                1000u, 1000u, 1000u};
+    char mark[NK_MAX_PATH];
+    NkUpdateMoveResult result = NK_UPDATE_MOVE_FAILED;
+    if (!staging || !target_dir || !staging_mark_path(staging, mark, sizeof(mark))) return result;
+    if (!host) host = &this_computer;
+    for (unsigned tried = 0u;;) {
+        int os_error = 0;
+        bool held;
+        /* The mark was there during the whole unpack, so a program can hold it as well. */
+        if (host->remove(host->context, mark, &os_error) != 0 && !nk_platform_path_missing(mark)) {
+            result = NK_UPDATE_MOVE_MARK_LEFT;
+        } else {
+            os_error = 0;
+            if (host->rename(host->context, staging, target_dir, &os_error) == 0) {
+                return NK_UPDATE_MOVE_DONE;
+            }
+            result = NK_UPDATE_MOVE_FAILED;
+            /* Marked again, so a copy the clean-up cannot remove, or one left by a player closed
+               during the wait, is still Nakagawa's own to remove on the next try. */
+            (void)write_staging_mark(mark);
+        }
+        held = host->held(host->context, os_error) && nk_platform_dir_exists(staging) &&
+               nk_platform_path_missing(target_dir);
+        if (++tried == NK_UPDATE_MOVE_TRIES || !held) break;
+        host->pause(host->context, waits_ms[tried - 1u]);
+    }
+    (void)remove_staging(staging);
+    return result;
+}
+
 bool nk_update_claim_staging(const char *staging, NkUpdateError *error) {
     char mark[NK_MAX_PATH];
     char text[512];
     clear_error(error);
-    if (!staging || !staging[0] || !staging_mark_path(staging, mark, sizeof(mark))) {
+    if (!staging || !staging[0] || !staging_mark_path(staging, mark, sizeof(mark)) ||
+        nk_platform_path_exceeds_limit(staging, true) ||
+        nk_platform_path_exceeds_limit(mark, false)) {
         set_error(error, "UPDATE_INSTALL_PATH", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
                   UPDATE_INSTALL_TEXT(UPDATE_INSTALL_PATH_TOO_LONG_BODY,
                                       UPDATE_INSTALL_PATH_TOO_LONG_BODY_LINUX));
@@ -1592,6 +1745,9 @@ bool nk_update_install_supported(void) {
 #elif defined(UPDATE_INSTALL_LINUX)
     /* The one Linux release file is the x86-64 archive. */
     return UPDATE_BUILD_X64;
+#elif defined(UPDATE_INSTALL_ANDROID)
+    /* The system installer takes the APK (nk_platform_android_install_update). */
+    return true;
 #else
     return false;
 #endif
@@ -1599,7 +1755,7 @@ bool nk_update_install_supported(void) {
 
 bool nk_update_download_supported(void) {
     const NkHostKind host = nk_platform_host_kind();
-    return host == NK_HOST_WINDOWS || host == NK_HOST_LINUX;
+    return host == NK_HOST_WINDOWS || host == NK_HOST_LINUX || host == NK_HOST_ANDROID;
 }
 
 bool nk_update_unpack_argv(const char *tar_path, const char *archive, const char *staging,
@@ -1632,7 +1788,6 @@ bool nk_update_unpack_argv(const char *tar_path, const char *archive, const char
     return written >= 0 && written < (int)archive_arg_size;
 }
 
-#if defined(UPDATE_INSTALL_WINDOWS) || defined(UPDATE_INSTALL_LINUX)
 /* Why the downloaded file was not unpacked. */
 typedef enum {
     ARCHIVE_UNREADABLE,   /* it could not be read, or there is nothing to compare it with */
@@ -1640,6 +1795,7 @@ typedef enum {
     ARCHIVE_CHANGED       /* not the file the download was verified as */
 } ArchiveProblem;
 
+#if defined(UPDATE_INSTALL_WINDOWS) || defined(UPDATE_INSTALL_LINUX)
 static void refuse_archive(const char *path, ArchiveProblem problem, NkUpdateError *error) {
     if (problem == ARCHIVE_CHANGED) {
         set_error(error, "UPDATE_HASH_MISMATCH", NK_UI_STR(UPDATE_HASH_MISMATCH_TITLE),
@@ -1657,9 +1813,10 @@ static void refuse_archive(const char *path, ArchiveProblem problem, NkUpdateErr
 }
 #endif
 
-#if defined(UPDATE_INSTALL_WINDOWS)
-/* The downloaded ZIP, opened so that no other program can change or replace it while it is
-   open, when it is still the file the download was verified as; else NULL and why. */
+#if defined(UPDATE_INSTALL_WINDOWS) || defined(UPDATE_INSTALL_ANDROID)
+/* The downloaded file when it is still the one the download was verified as; else NULL and why.
+   On Windows no other program can change or replace it while it is open. Android's is in the
+   app's own folder, and its installer compares the copy it installs again (AppUpdate.java). */
 static FILE *open_verified_archive(const char *path, const NkUpdateArchiveIdentity *identity,
                                    ArchiveProblem *problem) {
     NkSha256 hash;
@@ -1771,6 +1928,119 @@ done:
     return verified ? snapshot : NULL;
 }
 #endif
+
+typedef struct {
+    NkSemver running;
+    char name[sizeof(((NkUpdateRelease *)0)->zip_name)];   /* one APK to remove, or empty */
+} InstalledApkSearch;
+
+static bool find_installed_apk(const char *name, void *context) {
+    InstalledApkSearch *search = (InstalledApkSearch *)context;
+    char version[sizeof(((NkUpdateRelease *)0)->version)];
+    char expected[sizeof(search->name)];
+    NkSemver parsed;
+    const size_t length = strlen(name);
+    const char *suffix = strrchr(name, '.');
+    const size_t apk_length = suffix && strcmp(suffix, ".part") == 0 ? (size_t)(suffix - name) : length;
+    /* What the version "0" leaves of the name are the asset name's two ends: the version is what
+       stands between them. */
+    if (!nk_update_asset_name(NK_UPDATE_PLATFORM_ANDROID_ARM64, "0", expected, sizeof(expected))) {
+        return true;
+    }
+    const size_t before = strcspn(expected, "0");
+    const size_t ends = strlen(expected) - 1u;
+    if (apk_length <= ends || apk_length - ends >= sizeof(version) || length >= sizeof(search->name)) {
+        return true;
+    }
+    memcpy(version, name + before, apk_length - ends);
+    version[apk_length - ends] = '\0';
+    /* The release reader strips the tag's leading v before naming the asset. */
+    if (version[0] == 'v' || !nk_semver_parse(version, &parsed) ||
+        !nk_update_asset_name(NK_UPDATE_PLATFORM_ANDROID_ARM64, version, expected, sizeof(expected)) ||
+        strlen(expected) != apk_length || memcmp(name, expected, apk_length) != 0 ||
+        nk_semver_compare(&parsed, &search->running) > 0) {
+        return true;
+    }
+    memcpy(search->name, name, length + 1u);
+    return false;
+}
+
+size_t nk_update_remove_installed_apks(const char *downloads_dir, const char *running_version) {
+    InstalledApkSearch search;
+    char path[NK_MAX_PATH];
+    size_t removed = 0u;
+    if (!downloads_dir || !nk_semver_parse(running_version, &search.running)) return 0u;
+    /* One look per file: a folder is not changed while it is being listed. */
+    for (;;) {
+        search.name[0] = '\0';
+        (void)nk_platform_list_files(downloads_dir, find_installed_apk, &search);
+        if (!search.name[0] ||
+            snprintf(path, sizeof(path), "%s%c%s", downloads_dir, nk_platform_path_separator(),
+                     search.name) >= (int)sizeof(path) ||
+            nk_remove_utf8(path) != 0) {
+            return removed;
+        }
+        removed++;
+    }
+}
+
+bool nk_update_android_install_outcome(int outcome, NkUpdateError *error) {
+    clear_error(error);
+    if (error) {
+        /* Each of these messages tells the player to choose Install again, so the checked
+           download stays and Install stays on the page. */
+        error->retry_install = outcome == NK_ANDROID_UPDATE_NEEDS_PERMISSION ||
+                               outcome == NK_ANDROID_UPDATE_CANCELLED ||
+                               outcome == NK_ANDROID_UPDATE_NO_WINDOW;
+    }
+    switch (outcome) {
+        case NK_ANDROID_UPDATE_INSTALLED:
+            return true;
+        case NK_ANDROID_UPDATE_CHANGED:
+            set_error(error, "UPDATE_HASH_MISMATCH", NK_UI_STR(UPDATE_HASH_MISMATCH_TITLE),
+                      NK_UI_STR(UPDATE_DOWNLOAD_CHANGED_DEVICE_BODY));
+            return false;
+        case NK_ANDROID_UPDATE_MISSING:
+            set_error(error, "UPDATE_DOWNLOAD_REMOVED", NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_TITLE),
+                      NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_DEVICE_BODY));
+            return false;
+        case NK_ANDROID_UPDATE_NEEDS_PERMISSION:
+            set_error(error, "UPDATE_INSTALL_PERMISSION", NK_UI_STR(UPDATE_INSTALL_PERMISSION_TITLE),
+                      NK_UI_STR(UPDATE_INSTALL_PERMISSION_BODY));
+            return false;
+        case NK_ANDROID_UPDATE_CANCELLED:
+            set_error(error, "UPDATE_INSTALL_CANCELLED", NK_UI_STR(UPDATE_INSTALL_CANCELLED_TITLE),
+                      NK_UI_STR(UPDATE_INSTALL_CANCELLED_BODY));
+            return false;
+        case NK_ANDROID_UPDATE_NOT_THIS_APP:
+            set_error(error, "UPDATE_INSTALL_NOT_THIS_APP", NK_UI_STR(UPDATE_INSTALL_NOT_THIS_APP_TITLE),
+                      NK_UI_STR(UPDATE_INSTALL_NOT_THIS_APP_BODY));
+            return false;
+        case NK_ANDROID_UPDATE_NO_WINDOW:
+            set_error(error, "UPDATE_INSTALL_REFUSED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
+                      NK_UI_STR(UPDATE_INSTALL_NO_WINDOW_BODY));
+            return false;
+        case NK_ANDROID_UPDATE_FAILED:
+        default:
+            set_error(error, "UPDATE_INSTALL_REFUSED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
+                      NK_UI_STR(UPDATE_INSTALL_REFUSED_BODY));
+            return false;
+    }
+}
+
+bool nk_update_download_unchanged(const char *zip_path, const NkUpdateArchiveIdentity *identity) {
+#if defined(UPDATE_INSTALL_WINDOWS) || defined(UPDATE_INSTALL_LINUX) || defined(UPDATE_INSTALL_ANDROID)
+    ArchiveProblem problem;
+    FILE *verified = open_verified_archive(zip_path, identity, &problem);
+    if (!verified) return false;
+    fclose(verified);
+    return true;
+#else
+    (void)zip_path;
+    (void)identity;
+    return false;
+#endif
+}
 
 bool nk_update_install(const char *zip_path, const char *target_dir, const char *log_path,
                        const NkUpdateArchiveIdentity *identity, NkUpdateError *error) {
@@ -1964,25 +2234,30 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
 #else
     /* The mark goes before the folder takes the new version's name: the installed
        folder holds exactly the release's files. */
-    if (nk_remove_utf8(staging_mark) != 0) {
-        (void)remove_staging(staging);
-        snprintf(text, sizeof(text),
-                 NK_UI_STR(UPDATE_INSTALL_FINISH_FAILED_BODY), staging);
-        set_error(error, "UPDATE_INSTALL_MOVE_FAILED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), text);
-        return false;
-    }
-    if (nk_rename_utf8(staging, target_dir) != 0) {
-        /* Marked again before the clean-up, so a copy the clean-up cannot remove (a file
-           held open) is still Nakagawa's own to remove on the next try. */
-        (void)write_staging_mark(staging_mark);
-        (void)remove_staging(staging);
-        snprintf(text, sizeof(text),
-                 NK_UI_STR(UPDATE_INSTALL_MOVE_FAILED_BODY), target_dir);
-        set_error(error, "UPDATE_INSTALL_MOVE_FAILED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), text);
-        return false;
+    {
+        NkUpdateMoveResult moved = nk_update_move_staging(staging, target_dir, NULL);
+        if (moved != NK_UPDATE_MOVE_DONE) {
+            if (moved == NK_UPDATE_MOVE_MARK_LEFT) {
+                snprintf(text, sizeof(text), NK_UI_STR(UPDATE_INSTALL_FINISH_FAILED_BODY), staging);
+            } else {
+                snprintf(text, sizeof(text), NK_UI_STR(UPDATE_INSTALL_MOVE_FAILED_BODY), target_dir);
+            }
+            set_error(error, "UPDATE_INSTALL_MOVE_FAILED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), text);
+            return false;
+        }
     }
     return true;
 #endif
+#elif defined(UPDATE_INSTALL_ANDROID)
+    (void)target_dir;
+    (void)log_path;
+    if (!zip_path || !zip_path[0] || !nk_platform_file_exists(zip_path)) {
+        return nk_update_android_install_outcome(NK_ANDROID_UPDATE_MISSING, error);
+    }
+    /* The digest Download authenticated: the system installer gets the APK only if the staged
+       copy still matches it. */
+    return nk_update_android_install_outcome(
+        nk_platform_android_install_update(zip_path, identity ? identity->sha256 : NULL), error);
 #else
     (void)zip_path;
     (void)target_dir;

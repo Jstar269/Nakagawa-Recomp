@@ -136,12 +136,14 @@ RT_SRCS    := src/rt/recomp.c \
               src/rt/videorec.c \
               src/rt/replay_checkpoint.c \
               src/rt/nkstate.c \
+              src/rt/state_direct.c \
               src/rt/cheats.c \
               src/core/nk_cheats.c \
               src/rt/ge_capture.c \
+              src/rt/ge_thread.c \
               src/rt/vfpu_interp.c \
               $(HLE_SRCS) src/rt/audio_resample.c src/rt/flash0_font.c \
-              src/rt/mp3_bridge.c \
+              src/rt/mp3_bridge.c src/rt/nk_jpeg.c \
               src/core/nk_xb.c \
               src/core/nk_adhoc_relay.c \
               src/core/nk_adhoc_net.c \
@@ -172,6 +174,7 @@ RT_SRCS    := src/rt/recomp.c \
               src/rt/gpu_sdl3vk/tex_scale.c \
               src/rt/gpu_sdl3vk/glyph_recon.c \
               src/rt/texrepl.c \
+              src/rt/texrepl_dds.c \
               src/core/nk_zip.c \
               src/core/nk_psp_inflate.c \
               third_party/xbrz/xbrz.c \
@@ -179,6 +182,7 @@ RT_SRCS    := src/rt/recomp.c \
               src/rt/gpu_sdl3vk/ace_smooth.c \
               src/rt/gpu_sdl3vk/ace_hud.c \
               src/rt/gpu_sdl3vk/fsr1_pass.c \
+              src/rt/gpu_sdl3vk/hdr_pass.c \
               src/rt/gpu_sdl3vk/anime4k_pass.c \
               src/core/nk_shared_helpers.c \
               src/core/nk_input_profile.c \
@@ -219,6 +223,42 @@ ifeq ($(LITE_PROFILE),1)
 override CFLAGS += -DSR_LITE_PROFILE
 endif
 
+# A port's own code (#3400; docs/PORTING.md, "A port's own code"): NK_PORT_SOURCES lists C files of
+# the port, from anywhere, and NK_PORT_API the version of src/rt/nk_port.h they were written for. They
+# are compiled with the runtime's flags and linked into the title's executable. Empty by default, and
+# then the build is what it is without these lines. NK_PORT_CHECK=1 is for the port's author: the
+# build stops a listener that writes to guest memory. Checked here, before anything is compiled.
+# A pattern such as ../my-port/*.c stands for the files it finds.
+NK_PORT_API_VERSION := 1
+NK_PORT_SOURCES ?=
+NK_PORT_API ?=
+NK_PORT_CHECK ?= 0
+NK_PORT_NAMED := $(subst \,/,$(strip $(NK_PORT_SOURCES)))
+NK_PORT_FILES := $(foreach file,$(NK_PORT_NAMED),$(sort $(wildcard $(file))))
+NK_PORT_OBJS :=
+ifneq ($(NK_PORT_NAMED)$(strip $(NK_PORT_API)),)
+ifeq ($(NK_PORT_NAMED),)
+$(error NK_PORT_SOURCES_MISSING: NK_PORT_API is set, but NK_PORT_SOURCES names no file)
+endif
+ifneq ($(strip $(NK_PORT_API)),$(NK_PORT_API_VERSION))
+$(error NK_PORT_API_MISMATCH: the port asks for NK_PORT_API '$(strip $(NK_PORT_API))' and this Nakagawa offers $(NK_PORT_API_VERSION); see src/rt/nk_port.h)
+endif
+$(foreach file,$(NK_PORT_NAMED) $(NK_PORT_FILES),$(if $(filter %.c,$(file)),,$(error NK_PORT_SOURCE_NOT_C: '$(file)' in NK_PORT_SOURCES is no .c file)))
+$(foreach file,$(NK_PORT_NAMED),$(if $(wildcard $(file)),,$(error NK_PORT_SOURCE_NOT_FOUND: '$(file)' in NK_PORT_SOURCES does not exist. A path with a space can't be listed; use a relative path)))
+NK_PORT_STEMS := $(basename $(notdir $(NK_PORT_FILES)))
+# My.c and my.c would be one object on Windows and macOS, so they count as one name everywhere.
+nk_port_lower = $(strip $(eval nk_port_text := $(1))$(foreach pair,A.a B.b C.c D.d E.e F.f G.g H.h I.i J.j K.k L.l M.m N.n O.o P.p Q.q R.r S.s T.t U.u V.v W.w X.x Y.y Z.z,$(eval nk_port_text := $(subst $(basename $(pair)),$(patsubst .%,%,$(suffix $(pair))),$(nk_port_text))))$(nk_port_text))
+ifneq ($(words $(sort $(call nk_port_lower,$(NK_PORT_STEMS)))),$(words $(NK_PORT_STEMS)))
+$(error NK_PORT_SOURCES_SAME_NAME: two files in NK_PORT_SOURCES have the same name, or names that differ only in capital letters; each needs its own: $(NK_PORT_FILES))
+endif
+override CFLAGS += -DNK_PORT_API=$(NK_PORT_API_VERSION)
+ifeq ($(NK_PORT_CHECK),1)
+override CFLAGS += -DNK_PORT_CHECK
+endif
+RT_SRCS += src/rt/nk_port.c
+NK_PORT_OBJS := $(addprefix $(BUILD_DIR)/port_,$(addsuffix .o,$(NK_PORT_STEMS)))
+endif
+
 RT_OBJS   := $(addprefix $(BUILD_DIR)/,$(notdir $(RT_SRCS:.c=.o)))
 RT_OBJS    += $(H264_SUB_OBJS)
 ifeq ($(VERIFY),1)
@@ -235,12 +275,13 @@ HLE_INCLUDES := -Isrc/rt/atrac3p -Isrc/rt/atrac3p/libavcodec -Isrc/rt/atrac3p/li
 
 # The Vulkan GE renderer, with Ace Smooth's HUD mask (ace_hud.c), texture scaling (tex_scale.c)
 # and the xBRZ scaler it runs (third_party/xbrz, GPL-3.0, see its PROVENANCE.md), and texture
-# replacement (texrepl.c, #1880, which reads ZIP packs through nk_zip.c and its inflater), and sharp
+# replacement (texrepl.c, #1880, which reads ZIP packs through nk_zip.c and its inflater and DDS
+# images through texrepl_dds.c, #2580), and sharp
 # game text (glyph_recon.c, #2110). Every build that compiles ge_gpu.c takes all of them.
 # tex_scale.c names soft-shadow textures by an HMAC over the runtime's SHA-256 (vfpu_tables.c),
 # which the runtime's own RT_SRCS already carry.
 GEGPU_SRCS := src/rt/gpu_sdl3vk/ge_gpu.c $(GE_RENDERER_ADAPTER) src/rt/gpu_sdl3vk/ace_hud.c src/rt/gpu_sdl3vk/tex_scale.c \
-              src/rt/gpu_sdl3vk/glyph_recon.c third_party/xbrz/xbrz.c src/rt/texrepl.c \
+              src/rt/gpu_sdl3vk/glyph_recon.c third_party/xbrz/xbrz.c src/rt/texrepl.c src/rt/texrepl_dds.c \
               src/core/nk_zip.c src/core/nk_psp_inflate.c src/rt/vfpu_tables.c
 
 # Everything needed to LINK src/rt/gpu_sdl3vk/sdl3vk.c, in one place. sdl3vk.c
@@ -258,11 +299,11 @@ GEGPU_SRCS := src/rt/gpu_sdl3vk/ge_gpu.c $(GE_RENDERER_ADAPTER) src/rt/gpu_sdl3v
 # Ace Mode's run switch (src/rt/ace.c) decides whether the device asks for anisotropic filtering.
 # Its event pump runs through sr_coro_call_on_thread_stack (src/rt/sr_coro.c), which Android
 # needs for JNI; a selftest without coroutines calls straight through it.
-SDL3VK_SRCS := src/rt/gpu_sdl3vk/sdl3vk.c src/rt/gpu_sdl3vk/fsr1_pass.c src/rt/fbcap_policy.c src/rt/fbcap.c src/rt/videorec.c src/rt/sr_coro.c src/rt/ace.c \
+SDL3VK_SRCS := src/rt/gpu_sdl3vk/sdl3vk.c src/rt/gpu_sdl3vk/hdr_pass.c src/rt/gpu_sdl3vk/fsr1_pass.c src/rt/fbcap_policy.c src/rt/fbcap.c src/rt/videorec.c src/rt/sr_coro.c src/rt/ace.c \
                src/core/nk_shared_helpers.c src/core/nk_input_profile.c src/core/nk_json.c $(PLAYER_PLATFORM_SRC)
 
 $(BUILD_DIR)/atrac3p_%.o: src/rt/atrac3p/%.c src/rt/recomp.h $(RUNTIME_PROFILE_STAMP)
-	$(CC) $(CFLAGS) $(HLE_INCLUDES) $(DEPFLAGS) -c $< -o $@
+	$(CC) $(HLE_INCLUDES) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 # Imported FFmpeg n4.4 H.264 subset TUs. -w: upstream code, kept byte-identical, is not held to the
 # project warning set. HAVE_AV_CONFIG_H and the feature-test macros are what FFmpeg's own build
@@ -280,7 +321,7 @@ $(BUILD_DIR)/h264sub_nk_h264_api.o: src/rt/h264_ffmpeg_sub/nk_h264_api.c src/rt/
 	$(CC) -I$(H264_SUB_DIR) $(CFLAGS) $(H264_SUB_BUILD_FLAGS) $(DEPFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/atrac3p_bridge.o: src/rt/atrac3p_bridge.c src/rt/atrac3p_bridge.h src/rt/recomp.h $(RUNTIME_PROFILE_STAMP)
-	$(CC) $(CFLAGS) $(HLE_INCLUDES) $(DEPFLAGS) -c $< -o $@
+	$(CC) $(HLE_INCLUDES) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 # Host-neutral translation units that can be compiled on Linux without SDL3, Vulkan, game
 # inputs, or generated code. This is deliberately an object-only portability gate, not a
@@ -309,12 +350,13 @@ PORTABLE_CORE_SRCS := src/rt/recomp.c \
                       $(PGF_BACKEND_SRC) \
                       src/rt/savedata.c \
                       src/rt/ge.c \
+                      src/rt/ge_thread.c \
                       src/rt/h264_null.c \
                       src/rt/sr_coro.c \
                       src/rt/sched.c
 PORTABLE_CORE_OBJS := $(patsubst src/rt/%.c,$(PORTABLE_CORE_DIR)/%.o,$(PORTABLE_CORE_SRCS))
 PORTABLE_CORE_CFLAGS ?= -D_GNU_SOURCE -std=c11 -O0 -fno-strict-aliasing -Isrc/rt -Isrc/core -Wall -Wextra -Werror=format
-override PORTABLE_CORE_CFLAGS += -DSR_FLIGHT_RECORDER_LINKED
+override PORTABLE_CORE_CFLAGS += -DSR_FLIGHT_RECORDER_LINKED $(FP_CONTRACT_FLAG)
 ifneq ($(strip $(REPRODUCIBLE_COMPILE_FLAG)),)
 ifeq ($(filter $(REPRODUCIBLE_COMPILE_FLAG),$(PORTABLE_CORE_CFLAGS)),)
 override PORTABLE_CORE_CFLAGS += $(REPRODUCIBLE_COMPILE_FLAG)

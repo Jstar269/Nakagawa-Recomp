@@ -34,10 +34,12 @@ HST PROFILE (isolated, not in generic planner):
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import ctypes
 import dataclasses
 import hashlib
 import json
+import locale
 import os
 import platform
 from pathlib import Path
@@ -47,7 +49,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 # The Windows embeddable Python runtime uses a fixed ``._pth`` search path and
 # may omit the directory containing this script. Keep sibling tool imports
@@ -175,6 +177,35 @@ def available_physical_memory() -> int | None:
                     return int(line.split()[1]) * 1024
     except (OSError, ValueError, IndexError):
         pass
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["vm_stat"], capture_output=True, text=True, check=False, timeout=5
+            )
+            if proc.returncode == 0 and proc.stdout:
+                page_size = os.sysconf("SC_PAGE_SIZE")
+                m_page = re.search(r"page size of (\d+) bytes", proc.stdout)
+                if m_page:
+                    page_size = int(m_page.group(1))
+                reclaimable_keys = (
+                    "Pages free:",
+                    "Pages inactive:",
+                    "Pages speculative:",
+                    "Pages purgeable:",
+                )
+                pages = 0
+                found_any = False
+                for line in proc.stdout.splitlines():
+                    for key in reclaimable_keys:
+                        if line.startswith(key):
+                            val = line[len(key):].strip().rstrip(".")
+                            if val.isdigit():
+                                pages += int(val)
+                                found_any = True
+                if found_any and page_size > 0:
+                    return pages * page_size
+        except (AttributeError, OSError, ValueError, subprocess.SubprocessError):
+            pass
     try:
         return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     except (AttributeError, OSError, ValueError):
@@ -394,6 +425,41 @@ def _host_package_build_jobs(chunk_target_bytes: str | None = None,
     return plan.jobs, plan.reason
 
 
+def _compile_steps(
+    build_dir: Path, executable: Path, font_dir: Path, began_ns: int, ended_ns: int
+) -> tuple[dict[str, float], str]:
+    """How long the parts of ``make compile`` took, read from the times of the files it wrote.
+
+    Make writes the link's object list when every object and font is there and then links, so that
+    list ends the compiling and the executable ends the link; the copy step follows, until Make
+    ends (``ended_ns``). A list from an earlier build means that nothing was linked. The second
+    value says how many fonts were made beside the compiling, and when the last one was ready.
+    """
+    def written(path: Path) -> int:
+        try:
+            return path.stat().st_mtime_ns
+        except OSError:
+            return 0
+
+    linking = written(build_dir / "link-objects.rsp")
+    if linking < began_ns:
+        steps = {"compile": ended_ns - began_ns}
+    else:
+        linked = max(linking, written(executable))
+        steps = {"compile": linking - began_ns, "link": linked - linking, "copy": ended_ns - linked}
+    fonts = [made for made in map(written, font_dir.glob("*.pgf")) if made >= began_ns]
+    note = (f"{len(fonts)} fonts made beside the compiling, the last after "
+            f"{(max(fonts) - began_ns) / 1e9:.1f} s" if fonts else "no fonts made")
+    return {name: max(0, spent) / 1e9 for name, spent in steps.items()}, note
+
+
+def _build_times_line(steps: Mapping[str, float], fonts: str, plan: PackageBuildPlan) -> str:
+    """The build log's one line on where the time went and what bound the compile jobs (#4265)."""
+    spent = ", ".join(f"{name} {seconds:.1f} s" for name, seconds in steps.items())
+    return (f"PACKAGE_BUILD_TIMES: {spent}, total {sum(steps.values()):.1f} s; {fonts}; "
+            f"{plan.jobs} compile jobs (limit: {plan.limit})")
+
+
 def _make_build_targets(*, native_only: bool, aot_stage: bool = False) -> tuple[str, ...]:
     """Return the Make targets a package build runs, in order.
 
@@ -603,6 +669,7 @@ class CompiledObjectReuse:
         self.key_workers = max(1, key_workers if key_workers is not None else self.jobs)
         self.keys: dict[Path, str] = {}
         self.reused: list[Path] = []
+        self.damaged = 0
         self._identities: dict[str, str | None] = {}
 
     @classmethod
@@ -695,8 +762,11 @@ class CompiledObjectReuse:
                 continue
             path = _object_path(command.output, self.cwd)
             self.keys[path] = key
-            if self.cache_for(command).fetch(key, path):
+            cache = self.cache_for(command)
+            damaged_before = cache.damaged
+            if cache.fetch(key, path):
                 self.reused.append(path)
+            self.damaged += cache.damaged - damaged_before
         return list(self.reused)
 
     def library_report(self) -> list[str]:
@@ -751,6 +821,17 @@ def _object_cache_from_environment(env: dict[str, str], name: str) -> Any:
     return package_cache.ObjectCache(root) if root else None
 
 
+def _text_engine_not_used(listing: str, env: Mapping[str, str]) -> Path | None:
+    """The toolchain whose SDL3_ttf a Windows build leaves out, although it is there (#5682)."""
+    if sys.platform != "win32" or "-DNK_UI_WITH_SDL3" not in listing or "-DNK_UI_WITH_SDL_TTF" in listing:
+        return None
+    compiler = shutil.which("gcc", path=env.get("PATH"))
+    if compiler is None:
+        return None
+    toolchain = Path(os.path.realpath(compiler)).parent.parent
+    return toolchain if (toolchain / "include" / "SDL3_ttf" / "SDL_ttf.h").is_file() else None
+
+
 def _run_compile_phase(
     make_executable: str,
     *,
@@ -763,8 +844,12 @@ def _run_compile_phase(
     cwd: Path = ROOT,
     plan: PackageBuildPlan | None = None,
     make_overrides: tuple[str, ...] = (),
+    make_ended: Callable[[], None] | None = None,
 ) -> int:
-    """Run ``make compile``, reusing cached objects and counting the ones it compiles."""
+    """Run ``make compile``, reusing cached objects and counting the ones it compiles.
+
+    ``make_ended`` is called when Make has ended, before the new objects are stored in the cache.
+    """
     from nk_core import package_cache
 
     command = _make_build_command(make_executable, "compile", jobs=jobs, make_overrides=make_overrides)
@@ -783,10 +868,18 @@ def _run_compile_phase(
         cwd=cwd,
         env=env,
         capture_output=True,
-        text=True,
+        # On Windows, Make writes in the PC's code page. Every folder has a plain name there, so a
+        # byte that does not decode is in a text nothing below reads. Elsewhere Make writes a
+        # folder's own bytes, whatever the locale is, and Python names files the same way (#5959).
+        encoding=locale.getencoding() if os.name == "nt" else sys.getfilesystemencoding(),
+        errors="replace" if os.name == "nt" else sys.getfilesystemencodeerrors(),
         check=False,
     )
     listing = planned.stdout if planned.returncode == 0 else ""
+    text_engine = _text_engine_not_used(listing, env)
+    if text_engine is not None:
+        print(f"BUILD_OPTION_MISSING: SDL3_ttf is installed in {text_engine}, but Make did not find it "
+              "there. This game is built without the text of its pause menu and messages.", flush=True)
     objects = planned_compile_objects(listing, cwd)
     reuse = None
     if object_cache is not None and listing:
@@ -802,6 +895,9 @@ def _run_compile_phase(
         )
         reused = set(reuse.fetch())
         print(f"OBJECT_CACHE: reused {len(reused)} of {len(objects)} objects", flush=True)
+        if reuse.damaged:
+            print(f"OBJECT_CACHE: replacing {reuse.damaged} damaged "
+                  f"object{'' if reuse.damaged == 1 else 's'}", flush=True)
         for line in reuse.library_report():
             print(line, flush=True)
         objects = [path for path in objects if path not in reused]
@@ -821,6 +917,8 @@ def _run_compile_phase(
         )
     else:
         returncode = subprocess.run(command, cwd=cwd, env=env, check=False).returncode
+    if make_ended is not None:
+        make_ended()
     if returncode == 0 and reuse is not None:
         stored = reuse.store()
         pruned = 0
@@ -934,13 +1032,7 @@ def _span_environment(manifest: dict[str, Any]) -> dict[str, str]:
     executable = manifest["executable"]
     base = executable["base"]
     spans = executable["extra_executable_spans"]
-    if len(spans) > 1:
-        raise TitleCodegenPlanError(
-            "the current analyzer accepts at most one explicit extra executable span"
-        )
-    rendered = ""
-    if spans:
-        rendered = f"{_hex(spans[0]['start'])},{_hex(spans[0]['end'])}"
+    rendered = ":".join(f"{_hex(span['start'])},{_hex(span['end'])}" for span in spans)
     return {
         "GAME_BASE": _hex(base),
         "GAME_ENTRY": _hex(executable["entry"]),
@@ -1186,11 +1278,13 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-_MAKE_UNSAFE_PATH_CHARS = "$%#&|<>^"
+_MAKE_UNSAFE_PATH_CHARS = "$%#&|<>^',\";`()=[]{}*?\\"
 
 
 def _make_unsafe(rendered: str) -> bool:
-    return any(char.isspace() or char in _MAKE_UNSAFE_PATH_CHARS for char in rendered)
+    if any(char.isspace() or char in _MAKE_UNSAFE_PATH_CHARS for char in rendered):
+        return True
+    return _needs_plain_name(rendered)
 
 
 def _require_make_safe(path: Path, label: str) -> Path:
@@ -1224,20 +1318,27 @@ def _absolute_path(path: Path, label: str, *, make_safe: bool = True) -> Path:
     return resolved
 
 
-def _make_safe_directory(path: Path, label: str) -> Path:
+def _make_safe_directory(path: Path, label: str, *, link_dir: Path | None = None) -> Path:
     """Return a Make-safe name for an input directory that is read in place.
 
     A directory is not copied the way a file input is staged, so a spaced one
-    is named by its Windows 8.3 short-path form. With no safe form it is
-    refused rather than word-split by a recipe.
+    is named by its Windows 8.3 short-path form, or without one by a link in
+    ``link_dir``, a folder of this build. With no safe form it is refused
+    rather than word-split by a recipe.
     """
     resolved = _absolute_path(path, label, make_safe=False)
     if not _make_unsafe(resolved.as_posix()):
         return resolved
     short = _windows_short_path(resolved)
+    if _needs_plain_name(resolved.as_posix()):
+        short = _plain_name(resolved)
     if short is not None and not _make_unsafe(short.as_posix()):
         # Not resolved again: that would expand the alias back to the spaced name.
         return short
+    if link_dir is not None:
+        link = _directory_link(resolved, link_dir / "data-root")
+        if link is not None:
+            return link
     # 8.3 short names exist only on Windows, so name what applies on this host.
     no_safe_form = (
         "it has no 8.3 short name without them"
@@ -1251,40 +1352,169 @@ def _make_safe_directory(path: Path, label: str) -> Path:
     )
 
 
-def _windows_short_path(path: Path) -> Path | None:
-    # sys.platform, not os.name: type checkers narrow on it, so ctypes.windll needs no cast.
-    if sys.platform != "win32":
-        return None
+def _directory_link(target: Path, link: Path) -> Path | None:
+    """``link`` leading to ``target``: a junction on Windows, which needs no special right."""
     try:
-        import ctypes
-        from ctypes import wintypes
+        if sys.platform == "win32":
+            import _winapi
 
-        GetShortPathNameW = ctypes.windll.kernel32.GetShortPathNameW
-        GetShortPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
-        GetShortPathNameW.restype = wintypes.DWORD
-
-        resolved_str = str(path.resolve())
-        buf_size = 1024
-        buf = ctypes.create_unicode_buffer(buf_size)
-        needed = GetShortPathNameW(resolved_str, buf, buf_size)
-        if needed > buf_size:
-            buf = ctypes.create_unicode_buffer(needed)
-            needed = GetShortPathNameW(resolved_str, buf, needed)
-        if needed == 0:
-            return None
-        return Path(buf.value)
-    except Exception:
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            link.symlink_to(target, target_is_directory=True)
+        # A network folder, say, is accepted as a target and can't be opened.
+        return link if os.path.samefile(link, target) else None
+    except OSError:
         return None
 
 
-def _resolve_make_safe_build_root(intended_output_dir: Path) -> Path:
-    """Pick a Make-safe build root for an output directory that contains spaces.
+def _needs_plain_name(rendered: str) -> bool:
+    from nk_core import plain_names  # lazy, as on the rest of the package route
+
+    needed: bool = plain_names.needs_plain_name(rendered)
+    return needed
+
+
+def _plain_name(path: Path) -> Path:
+    from nk_core import plain_names  # lazy, as on the rest of the package route
+
+    try:
+        named: Path = plain_names.NAMES.name(path)
+        return named
+    except plain_names.PlainNameError as exc:
+        raise PackageRouteError("PACKAGE_UNSUPPORTED_PATH", str(exc)) from exc
+
+
+def _plain_program(command: str) -> str:
+    from nk_core import plain_names  # lazy, as on the rest of the package route
+
+    try:
+        named: str = plain_names.program(command)
+        return named
+    except plain_names.PlainNameError as exc:
+        raise PackageRouteError("PACKAGE_UNSUPPORTED_PATH", str(exc)) from exc
+
+
+def _windows_short_path(path: Path) -> Path | None:
+    from nk_core import plain_names  # lazy, as on the rest of the package route
+
+    short: Path | None = plain_names.windows_short_path(path)
+    return short
+
+
+def _readable_name(path: Path) -> Path | None:
+    """``path`` as Make can read it: its own name, else its 8.3 name or a junction on Windows."""
+    if not _make_unsafe(path.as_posix()):
+        return path
+    # Do NOT resolve() the result: on Windows that expands 8.3 aliases back to the long,
+    # space-containing name. GetShortPathNameW already returns an absolute path.
+    named = _plain_name(path) if _needs_plain_name(path.as_posix()) else _windows_short_path(path)
+    if named is None or any(ord(c) < 0x20 for c in named.as_posix()) or _make_unsafe(named.as_posix()):
+        return None
+    return named
+
+
+def _too_long_for_make(rendered: str) -> bool:
+    return os.name == "nt" and len(rendered) + 85 >= 260
+
+
+#: What a build writes per byte of the game's programs (the C, its objects, the program and its
+#: link map), and what it writes for the runtime. A low estimate: it is there to stop a build
+#: that can't fit, not one that might.
+_WORK_BYTES_PER_INPUT_BYTE = 32
+_WORK_RUNTIME_BYTES = 64 * 1024**2
+
+
+def _work_bytes(game_elf: Path, module_dir: Path | None, modules: list[dict[str, Any]]) -> int:
+    paths = [game_elf]
+    if module_dir is not None:
+        paths += [module_dir / module["name"] for module in modules]
+    # A missing input is refused by name later.
+    return _WORK_RUNTIME_BYTES + _WORK_BYTES_PER_INPUT_BYTE * sum(
+        path.stat().st_size for path in paths if path.is_file())
+
+
+def _drive(path: Path) -> Path:
+    """The root of the drive that holds ``path``: its letter on Windows, or the folder a drive is mounted at."""
+    path = Path(os.path.abspath(path))
+    while path != path.parent and not os.path.ismount(path):
+        path = path.parent
+    return path
+
+
+def _size_text(size: int) -> str:
+    mib = size / 1024**2
+    return f"{mib / 1024:.1f} GB" if mib >= 1024 else f"{mib:.0f} MB"
+
+
+def _disk_full(path: Path, needed_bytes: int, free_bytes: int) -> PackageRouteError:
+    drive = _drive(path)
+    return PackageRouteError(
+        "PACKAGE_DISK_FULL",
+        f"Building this game needs about {_size_text(needed_bytes)} of free space on "
+        f"{drive.drive or drive}, and {_size_text(free_bytes)} is free.",
+    )
+
+
+def _require_room_for_package(build_workspace: Path, destination: Path) -> None:
+    """Refuse a finished build that does not fit beside its destination, before it is copied."""
+    needed = sum(path.stat().st_size for path in build_workspace.rglob("*") if path.is_file())
+    free = shutil.disk_usage(destination.parent).free
+    if free < needed:
+        raise _disk_full(destination.parent, needed, free)
+
+
+def _new_work_folder(output_dir: Path, data_root: Path | None, needed_bytes: int) -> Path | None:
+    """A new folder to build in, with a path Make can read and room for the build (#5707).
+
+    Beside the player's data folder, so on its drive; else in the temporary folder; else, as the
+    last choice, at the root of the drive with the data folder. None when no place can be used.
+    The caller removes the folder (``plain_names.WORK_FOLDERS``).
+    """
+    from nk_core import plain_names  # lazy, as on the rest of the package route
+
+    beside = (data_root or output_dir).parent
+    drive = _drive(beside)
+    places = [Path(tempfile.gettempdir()), drive]
+    if beside != drive:
+        places.insert(0, beside)
+    # The finished package is copied to the output's drive, wherever it is built.
+    free = shutil.disk_usage(output_dir.parent).free
+    if free < needed_bytes:
+        raise _disk_full(output_dir.parent, needed_bytes, free)
+    full: list[tuple[Path, int, int]] = []
+    for place in places:
+        try:
+            named = _readable_name(place)
+            # 48: the folder's own name and that of the workspace in it.
+            if named is None or _too_long_for_make(named.as_posix() + "x" * 48) or \
+                    place.resolve().is_relative_to(ROOT.resolve()):
+                continue
+            needed = needed_bytes * (2 if _drive(place) == _drive(output_dir) else 1)
+            free = shutil.disk_usage(named).free
+            if free < needed:
+                full.append((place, needed, free))
+                continue
+            folder: Path = plain_names.WORK_FOLDERS.new(named, data_root)
+            return folder
+        except (OSError, PackageRouteError):
+            continue  # Not there, or not writable.
+    if full:
+        # The player's card names the data folder's drive, so prefer that one.
+        raise _disk_full(*next((row for row in full if _drive(row[0]) == drive), full[0]))
+    return None
+
+
+def _resolve_make_safe_build_root(
+    intended_output_dir: Path, *, data_root: Path | None = None, needed_bytes: int = 0
+) -> Path:
+    """Pick a build root for an output directory whose path Make can't read.
 
     Priority:
     (a) the environment variable NK_BUILD_ROOT, if set and Make-safe;
-    (b) on Windows, the 8.3 short-path form of the intended build directory's existing parent,
-        if it yields a Make-safe path;
-    (c) otherwise fail with PACKAGE_UNSUPPORTED_PATH and an actionable message.
+    (b) on Windows, the 8.3 short-path form or a junction of the intended build directory's
+        existing parent, if it yields a Make-safe path;
+    (c) a new folder with a plain path (_new_work_folder), which the caller removes;
+    (d) otherwise fail with PACKAGE_UNSUPPORTED_PATH and an actionable message.
     """
     env_root = os.environ.get("NK_BUILD_ROOT")
     if env_root:
@@ -1299,22 +1529,38 @@ def _resolve_make_safe_build_root(intended_output_dir: Path) -> Path:
     parent = intended_output_dir.parent
     if not parent.exists():
         parent.mkdir(parents=True, exist_ok=True)
-    short_parent = _windows_short_path(parent)
-    if short_parent is not None:
-        # Do NOT resolve(): on Windows that expands 8.3 aliases back to the long,
-        # space-containing name. GetShortPathNameW already returns an absolute path.
-        short_rendered = short_parent.as_posix()
-        if not any(ord(c) < 0x20 for c in short_rendered) and not _make_unsafe(short_rendered):
-            return short_parent
+    refused: PackageRouteError | None = None
+    try:
+        # A plain parent is here because the output's path is too long, or only its last name is unsafe.
+        named = _readable_name(parent) if _make_unsafe(parent.as_posix()) else _windows_short_path(parent)
+    except PackageRouteError as exc:
+        named, refused = None, exc
+    if named is not None and not _make_unsafe(named.as_posix()):
+        return named
 
-    rendered = intended_output_dir.as_posix()
-    reason = "contains spaces" if any(char.isspace() for char in rendered) else "exceeds path length limits"
+    folder = _new_work_folder(intended_output_dir, data_root, needed_bytes)
+    if folder is not None:
+        return folder
+    if refused is not None:
+        raise refused
+    where = data_root or intended_output_dir
+    spaced = any(char.isspace() for char in intended_output_dir.as_posix())
     raise PackageRouteError(
         "PACKAGE_UNSUPPORTED_PATH",
-        f"output-dir {rendered!r} {reason}, 8.3 short names are unavailable "
-        "on this volume, and NK_BUILD_ROOT is unset or invalid; "
-        "set NK_BUILD_ROOT to a folder without spaces",
+        f"The build tools can't work in {where.as_posix()!r}, because its path "
+        f"{'has a space' if spaced else 'is too long'}, and no other folder could be used. "
+        f"Move {'your Nakagawa data' if data_root else 'the output'} to a folder "
+        f"{'without spaces in its path' if spaced else 'with a shorter path'}.",
     )
+
+
+def _replace_package_folder(source: Path, target: Path) -> None:
+    from nk_core import package_cache  # lazy, as on the rest of the package route
+
+    try:
+        package_cache.replace_folder(source, target)
+    except package_cache.FolderInUseError as exc:
+        raise PackageRouteError("PACKAGE_FOLDER_LOCKED", str(exc)) from exc
 
 
 def _promote_package(build_workspace: Path, destination: Path) -> None:
@@ -1330,12 +1576,12 @@ def _promote_package(build_workspace: Path, destination: Path) -> None:
                     "PACKAGE_OUTPUT_CONFLICT", "existing package destination is a symlink"
                 )
             backup_dir = dest_parent / f".{destination.name}.backup-{time.time_ns()}"
-            os.replace(destination, backup_dir)
+            _replace_package_folder(destination, backup_dir)
         try:
-            os.replace(staging_dir, destination)
-        except Exception:
+            _replace_package_folder(staging_dir, destination)
+        except BaseException:
             if backup_dir is not None and backup_dir.exists() and not destination.exists():
-                os.replace(backup_dir, destination)
+                _replace_package_folder(backup_dir, destination)
             raise
         else:
             if backup_dir is not None and backup_dir.exists():
@@ -1343,6 +1589,25 @@ def _promote_package(build_workspace: Path, destination: Path) -> None:
     finally:
         if staging_dir.exists():
             shutil.rmtree(staging_dir, ignore_errors=True)
+
+
+def _make_safe_shared_root(env: dict[str, str], cleanup: ExitStack, data_root: Path | None = None) -> None:
+    """Give an absolute ``BUILD_ROOT`` in ``env`` a name Make can take, found as for the output folder.
+
+    ``cleanup`` removes the work folder that may be made for it. nk_cli names a folder in the
+    player's data folder (package_cache.shared_build_root). A planner run without one, or with a
+    relative one, keeps the Makefile's own reading.
+    """
+    from nk_core import plain_names  # lazy, as on the rest of the package route
+
+    shared = Path(env.get("BUILD_ROOT", ""))
+    if not shared.is_absolute():
+        return
+    if _make_unsafe(shared.as_posix()):
+        parent = _resolve_make_safe_build_root(shared, data_root=data_root)
+        cleanup.callback(plain_names.WORK_FOLDERS.remove, parent)
+        shared = parent / shared.name
+    env["BUILD_ROOT"] = shared.as_posix()
 
 
 def _require_file(path: Path, label: str) -> None:
@@ -1444,6 +1709,7 @@ def _version_identity(executable: str, label: str) -> tuple[str, str]:
             check=False,
             capture_output=True,
             text=True,
+            errors="replace",
         )
     except OSError as exc:
         raise PackageRouteError("PACKAGE_TOOLCHAIN_MISSING", f"{label}: {exc}") from exc
@@ -1455,6 +1721,30 @@ def _version_identity(executable: str, label: str) -> tuple[str, str]:
             f"could not identify {label} (exit {completed.returncode})",
         )
     return Path(executable.replace("\\", "/")).name, first_line
+
+
+def find_make(make_command: str | None = None, path: str | None = None) -> str:
+    """The Make program a build runs: `make_command`, or this system's own GNU Make on `path`.
+
+    macOS ships GNU Make 3.81 as `make` and Homebrew installs a current one as `gmake`, so a
+    Mac takes `gmake` first and refuses a Make the Makefile would stop on.
+    """
+    default = "mingw32-make" if os.name == "nt" else "make"
+    names = [make_command or default]
+    if make_command is None and sys.platform == "darwin":
+        names.insert(0, "gmake")
+    executable = next((found for name in names if (found := shutil.which(name, path=path))), None)
+    hint = "; install Homebrew GNU Make with: brew install make (provides gmake)" if len(names) > 1 else ""
+    if executable is None:
+        raise PackageRouteError(
+            "PACKAGE_TOOLCHAIN_MISSING", f"{names[-1]} is not available on PATH{hint}")
+    if len(names) > 1:
+        version = re.match(r"GNU Make (\d+)\.\d+", _version_identity(executable, "Make")[1])
+        if version and int(version.group(1)) < 4:
+            raise PackageRouteError(
+                "PACKAGE_TOOLCHAIN_MISSING",
+                f"GNU Make 4.0 or newer is required (found {version.group()} at {executable}){hint}")
+    return executable
 
 
 def _selected_guest_modules(
@@ -1538,12 +1828,24 @@ def _fold_unsupported_imports(
     return listed, len(folded)
 
 
+#: The calls that open an ad hoc socket or a peer search. A game that imports one can play with
+#: others over ad hoc; one that only asks sceNetAdhocctl for the connection's state cannot.
+AD_HOC_PLAY_IMPORTS = frozenset({
+    "sceNetAdhocMatchingCreate",
+    "sceNetAdhocPdpCreate",
+    "sceNetAdhocPtpListen",
+    "sceNetAdhocPtpOpen",
+})
+
+
 def _make_input_images(
     manifest: dict[str, Any],
     executable_path: Path,
     module_dir: Path | None,
     psp_header: Path | None,
     selected_optional: set[str],
+    *,
+    cheat_variant: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, Any]], list[dict[str, str]]]:
     """Validate source ELF inputs and collect deterministic analysis/import counts."""
     try:
@@ -1581,6 +1883,7 @@ def _make_input_images(
         analyzed_sources: list[dict[str, Any]] = []
         analysis_summary = {"analyzed_functions": 0, "executable_regions": 0}
         unsupported_imports: list[dict[str, Any]] = []
+        ad_hoc_nids: set[str] = set()
         diagnostics: list[dict[str, str]] = []
         extra_spans = [
             (span["start"], span["end"])
@@ -1592,7 +1895,8 @@ def _make_input_images(
         for source in sources:
             base = source["base"]
             try:
-                elf = analyze.Elf(str(source["path"]), base=base)
+                elf = analyze.Elf(str(source["path"]), base=base,
+                                  cheat_variant=cheat_variant and source["name"] == "executable")
             except analyze.InvalidCodeOverlayInitTarget as exc:
                 # Only runtime-placed code overlays have a codegen refusal descriptor.
                 if source["module_name"] is None or base is not None:
@@ -1650,6 +1954,8 @@ def _make_input_images(
                 functions, registry, with_addresses=True, findings=findings
             )
             for row in classified["imports"]:
+                if row["name"] in AD_HOC_PLAY_IMPORTS:
+                    ad_hoc_nids.add(row["nid"])
                 if row["classification"] != "dedicated":
                     unsupported_imports.append({
                         "boundary": f"PSP import {row['lib']}:{row['nid']}",
@@ -1659,13 +1965,16 @@ def _make_input_images(
                         "name": row["name"],
                         "classification": row["classification"],
                         "status": "in the works",
-                        "tracking_issue": 308,
+                        "tracking_issue": None,
                     })
             analyzed_sources.append(source)
         unsupported_imports = _imports_no_source_exports(unsupported_imports, analyzed_sources)
         unsupported_imports.sort(
             key=lambda row: (row["module"], row["library"], row["nid"])
         )
+        # The player offers Play online for a game whose count is not zero. An ad hoc library
+        # among the game's own modules changes nothing: the runtime still serves these calls.
+        analysis_summary["ad_hoc_play_import_count"] = len(ad_hoc_nids)
         return analyzed_sources, analysis_summary, unsupported_imports, diagnostics
     except PackageRouteError:
         raise
@@ -1763,7 +2072,7 @@ def _read_codegen_fallbacks(
             "entry_address": f"0x{entry:08x}",
             "reason": reason,
             "status": "in the works",
-            "tracking_issue": 118,
+            "tracking_issue": None,
         }
         regions.append(region)
 
@@ -1791,7 +2100,7 @@ def _read_codegen_fallbacks(
             "word": f"0x{int.from_bytes(word, 'little'):08x}" if word and len(word) == 4 else None,
             "reason": reason,
             "status": "in the works",
-            "tracking_issue": 118,
+            "tracking_issue": None,
         })
     regions.sort(key=lambda row: (row["module"], row["entry_address"]))
     instructions.sort(key=lambda row: (row["module"], row["address"]))
@@ -1851,14 +2160,15 @@ def _required_local_assets(
                 "name": "SDL3.dll",
                 "required": True,
                 "bundled": (output_dir / "SDL3.dll").is_file(),
-                "resolution": "package directory or host PATH",
+                "resolution": "package directory",
             },
             {
+                # Only a title built with text support needs it (src/core/nk_sdl_startup_win32.c, #6168).
                 "kind": "host-runtime-library",
                 "name": "SDL3_ttf.dll",
                 "required": False,
                 "bundled": (output_dir / "SDL3_ttf.dll").is_file(),
-                "resolution": "package directory or host PATH",
+                "resolution": "package directory",
             },
             {
                 "kind": "host-runtime-library",
@@ -2183,6 +2493,7 @@ def _cache_key_for_build(
     code_hook_package_path: Path | None = None,
     staged_symbol_map: Path | None = None,
     target: str = "host",
+    stock_digest: str | None = None,
 ) -> tuple[PackageCacheKey, dict[str, Any], dict[str, str]]:
     # Imported lazily: planning (--manager-plan) must not depend on the package cache.
     if TYPE_CHECKING:
@@ -2200,9 +2511,11 @@ def _cache_key_for_build(
     )
     tool_digests = {
         "planner": package_cache.sha256_file(ROOT / "tools" / "title_codegen_plan.py"),
-        "analyzer": package_cache.analyzer_sources_sha256(ROOT / "tools"),
+        "analyzer": package_cache.analyzer_sources_sha256(ROOT),
         "codegen": package_cache.sha256_file(ROOT / "tools" / "codegen.py"),
     }
+    if stock_digest:
+        options["cheat_stock_sha256"] = stock_digest
     options["planner_sha256"] = tool_digests["planner"]
     key = package_cache.build_cache_key(
         input_hashes=input_hashes,
@@ -2219,6 +2532,7 @@ def _cache_key_for_build(
                 **os.environ,
                 **package_cache.package_optimization(),
             },
+            sdl3_ttf=package_cache.sdl3_ttf_available(target=target),
         ),
         link_flags=os.environ.get("LDFLAGS", ""),
         # An Android title library links the APK's libSDL3.so; the key names it (#3967).
@@ -2272,22 +2586,33 @@ def _linux_host() -> bool:
     return sys.platform.startswith("linux")
 
 
-def _refuse_missing_build_libraries(target: str, make_command: str | None = None) -> None:
+def _refuse_missing_build_libraries(target: str, make_command: str | None = None,
+                                    python_command: str = "python") -> None:
     """Stop a Linux package build for this PC that lacks SDL3 or Vulkan development files.
 
     A game is compiled against both sets of headers and linked with both libraries, so
     without them Make would generate code for minutes and then stop in the compiler. This
-    asks first, in the environment Make is about to run in and of the Make about to run
-    (`make_command`, as build_package takes it), and names what is missing (#4053). A
+    asks first, in the environment Make is about to run in, with the Python it will use
+    (`python_command`: a Linux system may have no `python` command) and of the Make about to
+    run (`make_command`, as build_package takes it), and names what is missing (#4053). A
     Windows build and an Android export find their own SDL3 and Vulkan and are not asked.
+
+    What could not be checked is said on a line of its own, and the build goes on: it runs
+    the same Make, compiler and link line, and names what stops it (#5955).
     """
     if target != "host" or not _linux_host():
         return
     import nk_doctor_checks
 
-    refusal = nk_doctor_checks.linux_build_library_gaps(os.environ, make_command=make_command)
-    if refusal:
-        raise PackageRouteError("BUILD_LIBRARIES_MISSING", refusal.partition(": ")[2])
+    environment = {**os.environ, "PYTHON": _plain_program(python_command)}
+    with ExitStack() as cleanup:
+        _make_safe_shared_root(environment, cleanup)
+        check = nk_doctor_checks.linux_build_library_gaps(environment, make_command=make_command)
+    if check.unanswered:
+        # On the stream the caller always reads, before Make's own output.
+        print(f"BUILD_LIBRARIES_UNCHECKED: {check.unanswered}", flush=True)
+    if check.refusal:
+        raise PackageRouteError("BUILD_LIBRARIES_MISSING", check.refusal.partition(": ")[2])
 
 
 def default_package_target() -> str:
@@ -2313,12 +2638,82 @@ def package_image_name(executable_name: str) -> str:
     return f"{Path(executable_name).stem}_image.bin"
 
 
+def _patch_code(path: Path, patch: Path, executable: dict, stage: Path) -> tuple[Path, str]:
+    """One private CWCheat entry. Check every guard against the untouched image."""
+    import analyze
+
+    def refusal(reason: str) -> PackageRouteError:
+        return PackageRouteError("PACKAGE_CHEAT_REFUSED", reason)
+
+    base = executable["base"]
+    elf = analyze.Elf(path, base, cheat_variant=True)
+    if elf.reloc is not None and base not in (0, 0x08804000):
+        raise refusal("relocated code needs the PSP load address or a base of zero")
+    digest = hashlib.sha256(elf.data).hexdigest()
+    with patch.open("rb") as source:
+        text = source.read(64 * 1024 * 1024 + 1)
+    if len(text) > 64 * 1024 * 1024:
+        raise refusal("patch exceeds 64 MiB")
+    if text.count(b"\n") > 262144 or b"\0" in text:
+        raise refusal("too many lines or invalid patch text")
+    lines = text.decode("utf-8-sig").splitlines()
+    if not lines or lines[0] != f"# sha256 {digest}":
+        raise refusal("stock executable digest mismatch")
+    spans = [(s["start"], s["end"]) for s in executable["extra_executable_spans"]]
+    ranges = analyze.exec_ranges(elf, spans)
+    data = bytearray(elf.data)
+    writes: dict[int, int] = {}
+    name = ""
+    for number, line in enumerate(lines[1:], 2):
+        line = line.strip()
+        if not line or line.startswith(("#", "//")):
+            continue
+        if not name and line.startswith("_C1 "):
+            name = line[4:].strip()
+            continue
+        where = f"{name or 'patch'}, line {number}"
+        match = re.fullmatch(r"_L\s+0x([2Cc])([0-9A-Fa-f]{7})\s+0x([0-9A-Fa-f]{8})", line)
+        if not name or not match:
+            raise refusal(f"{where}: unsupported patch line")
+        kind, offset, value = match.groups()
+        addr = 0x08800000 + int(offset, 16)
+        if addr >= 0x0C000000:
+            raise refusal(f"{where}: outside user memory")
+        if not base and elf.reloc is not None:
+            addr -= 0x08804000
+        if addr % 4 or not any(lo <= addr and addr + 4 <= hi for lo, hi in ranges):
+            raise refusal(f"{where}: not an aligned code word")
+        offsets = [s["off"] + addr - s["vaddr"] for s in elf.segments if s["type"] == 1
+                   and s["vaddr"] <= addr and addr + 4 <= s["vaddr"] + s["filesz"]]
+        if len(offsets) != 1:
+            raise refusal(f"{where}: code word has no unique file location")
+        word = int(value, 16)
+        if kind != "2":
+            if elf.read_mapped_span(addr, 4) != word.to_bytes(4, "little"):
+                raise refusal(f"{where}: stock word mismatch")
+        else:
+            if addr in writes or (elf.reloc and addr in elf.reloc.relocated):
+                raise refusal(f"{where}: repeated or relocated write")
+            writes[addr] = word
+            data[offsets[0]:offsets[0] + 4] = word.to_bytes(4, "little")
+    if not writes or data == elf.data:
+        raise refusal("no code change")
+    changed = analyze.Elf(data, base)
+    for addr, word in writes.items():
+        if changed.read_mapped_span(addr, 4) != word.to_bytes(4, "little"):
+            raise refusal("patched word changed during loading")
+    target = stage / "patched.elf"
+    target.write_bytes(data)
+    return target, digest
+
+
 def build_package(
     manifest: dict[str, Any],
     *,
     manifest_path: Path,
     game_elf: Path,
     output_dir: Path,
+    cheat_patch: Path | None = None,
     game_name: str | None = None,
     module_dir: Path | None = None,
     psp_header: Path | None = None,
@@ -2337,6 +2732,7 @@ def build_package(
     target: str = "host",
     code_hook_package_path: Path | None = None,
     check_build_libraries: bool = False,
+    data_root: Path | None = None,
 ) -> dict[str, Any]:
     """Run the canonical two-phase Make build and emit package/report JSON.
 
@@ -2352,8 +2748,19 @@ def build_package(
     the native-only reuse checks for this build's cache key, and otherwise generates
     the code again. The decision is printed as one ``AOT_STAGE_REUSE:`` line before
     Make runs.
+
+    ``data_root`` is the player's data folder. A build whose output path Make can't read works
+    in a folder beside it, and the folder is noted there (plain_names.WorkFolders).
     """
     from nk_core import package_cache
+
+    step_began = time.perf_counter()
+    steps: dict[str, float] = {}
+
+    def step_ended(name: str) -> None:
+        nonlocal step_began
+        now = time.perf_counter()
+        steps[name], step_began = now - step_began, now
 
     if target not in PACKAGE_TARGETS:
         raise PackageRouteError(
@@ -2367,8 +2774,14 @@ def build_package(
     if ambient is not None:
         raise PackageRouteError(
             "PACKAGE_AMBIENT_ENHANCEMENT",
-            f"the environment names an enhancement package ({ambient}); unset it and pass "
-            "--enhancement-package instead",
+            f"{package_cache.ambient_package_refusal(ambient)} and pass --enhancement-package instead",
+        )
+    port = package_cache.ambient_port_sources(os.environ)
+    if port is not None:
+        raise PackageRouteError(
+            "PACKAGE_PORT_SOURCES_UNSUPPORTED",
+            f"{port} is set: a package can't hold a port's own code yet. Build the port with Make, or "
+            "unset it",
         )
     if code_hook_package_path is not None and enhancement_package_path is None:
         raise PackageRouteError(
@@ -2399,42 +2812,67 @@ def build_package(
             "PACKAGE_REUSE_INVALID",
             "a generated-code stage and a reusable package are alternative AOT sources",
         )
+    from nk_core import plain_names  # lazy, as on the rest of the package route
+
+    try:
+        plain_names.use_for_tools()
+    except plain_names.PlainNameError as exc:
+        raise PackageRouteError("PACKAGE_UNSUPPORTED_PATH", str(exc)) from exc
     if check_build_libraries:
         # After the checks of the request itself, before anything is written, staged,
         # analysed or handed to Make.
-        _refuse_missing_build_libraries(target, make_command)
+        _refuse_missing_build_libraries(target, make_command, python_command)
     selected_name = _package_game_name(normalized, game_name)
     # The output directory is written by the Make recipes, so it must itself be
     # Make-safe. Inputs are staged into it when their own paths are not.
     output_dir = _absolute_path(output_dir, "output-dir", make_safe=False)
     _ensure_private_identity_output(normalized, output_dir)
     _ensure_untracked_output(output_dir)
-    if aot_stage and (output_dir.is_symlink() or (output_dir.exists() and (
+    if cheat_patch and (enhancement_package_path or title_input_identity_file or reuse_aot_from
+                        or reuse_aot_stage or target != "host"):
+        raise PackageRouteError("PACKAGE_CHEAT_REFUSED", "use a fresh standalone host build")
+    if (aot_stage or cheat_patch) and (output_dir.is_symlink() or (output_dir.exists() and (
         not output_dir.is_dir() or any(output_dir.iterdir())
     ))):
         # Generation never removes a chunk it did not write, so a stage recorded over
         # an earlier one would record that run's leftovers as its own output.
         raise PackageRouteError(
             "PACKAGE_OUTPUT_CONFLICT",
-            "a generated-code stage needs an empty dedicated output directory",
+            "a generated-code stage or cheat variant needs an empty dedicated output directory",
         )
     output_rendered = output_dir.as_posix()
-    if any(char in _MAKE_UNSAFE_PATH_CHARS for char in output_rendered):
+    # A parent Make cannot read gets a separate build workspace below.
+    if any(char in _MAKE_UNSAFE_PATH_CHARS for char in output_dir.name):
         raise PackageRouteError(
             "PACKAGE_UNSUPPORTED_PATH",
             f"output-dir {output_rendered!r} contains characters the Make recipes cannot "
             "quote; choose a location without them",
         )
-    has_spaces = any(char.isspace() for char in output_rendered)
-    is_too_long = os.name == "nt" and len(output_rendered) + 85 >= 260
-    if has_spaces or is_too_long:
-        build_root = _resolve_make_safe_build_root(output_dir)
-        build_root.mkdir(parents=True, exist_ok=True)
-        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", output_dir.name) or "pkg"
-        build_workspace = Path(tempfile.mkdtemp(prefix=f".build-{safe_name}-", dir=build_root))
-        _ensure_untracked_output(build_workspace)
+    has_spaces = _make_unsafe(output_rendered)
+    build_root = output_dir
+    if has_spaces or _too_long_for_make(output_rendered):
+        build_root = _resolve_make_safe_build_root(
+            output_dir,
+            data_root=(_absolute_path(data_root, "data root", make_safe=False)
+                       if data_root is not None else None),
+            needed_bytes=_work_bytes(
+                game_elf, module_dir, _selected_guest_modules(normalized, selected_optional)),
+        )
+        try:
+            build_root.mkdir(parents=True, exist_ok=True)
+            safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", output_dir.name) or "pkg"
+            build_workspace = Path(tempfile.mkdtemp(prefix=f".build-{safe_name}-", dir=build_root))
+            _ensure_untracked_output(build_workspace)
+        except BaseException:
+            plain_names.WORK_FOLDERS.remove(build_root)
+            raise
     else:
         build_workspace = output_dir
+    # Their own names, taken while they are new: a removal goes neither through a junction above
+    # them (plain_names) nor to where a link leads that took their place since.
+    own_workspace = os.path.realpath(build_workspace)
+    own_ace_stage = ""
+    shared_cleanup = ExitStack()
 
     ace_stage_dir: Path | None = None
     staged_symbol_map: Path | None = None
@@ -2453,6 +2891,16 @@ def build_package(
         game_elf = _stage_for_make(game_elf, stage_dir, "executable ELF")
         if psp_header is not None:
             psp_header = _stage_for_make(psp_header, stage_dir, "PSP header")
+        stock_digest = None
+        if cheat_patch:
+            build_workspace.parent.mkdir(parents=True, exist_ok=True)
+            ace_stage_dir = Path(tempfile.mkdtemp(prefix=".cheat-", dir=build_workspace.parent))
+            own_ace_stage = os.path.realpath(ace_stage_dir)
+            try:
+                game_elf, stock_digest = _patch_code(
+                    game_elf, cheat_patch, normalized["executable"], ace_stage_dir)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise PackageRouteError("PACKAGE_CHEAT_REFUSED", str(exc)) from exc
         if enhancement_package_path is not None:
             try:
                 explicit_symbol_map = package_cache.explicit_symbol_map_path(os.environ)
@@ -2462,6 +2910,7 @@ def build_package(
             # become inputs to this build, and promotion must not copy these inputs.
             build_workspace.parent.mkdir(parents=True, exist_ok=True)
             ace_stage_dir = Path(tempfile.mkdtemp(prefix=".ace-", dir=build_workspace.parent))
+            own_ace_stage = os.path.realpath(ace_stage_dir)
             if explicit_symbol_map is not None:
                 staged_symbol_map = _stage_for_make(
                     explicit_symbol_map, ace_stage_dir, "explicit symbol map", snapshot=True,
@@ -2492,7 +2941,7 @@ def build_package(
         if enhancement_data_root is not None and enhancement_package_path is not None:
             # Interpolated into the codegen recipe, where a space would split it.
             enhancement_data_root = _make_safe_directory(
-                enhancement_data_root, "enhancement data root"
+                enhancement_data_root, "enhancement data root", link_dir=ace_stage_dir
             )
         if normalized["executable"]["bss_metadata_source"] == "psp-header" and psp_header is None:
             raise PackageRouteError(
@@ -2544,6 +2993,7 @@ def build_package(
                     module_dir,
                     psp_header,
                     selected_optional,
+                    cheat_variant=stock_digest is not None,
                 )
             except PackageRouteError:
                 raise
@@ -2621,13 +3071,14 @@ def build_package(
                 "output-dir contains build-report.json without its matching package.json",
             )
 
-        make_name = make_command or ("mingw32-make" if os.name == "nt" else "make")
-        make_executable = shutil.which(make_name)
-        if make_executable is None:
-            raise PackageRouteError(
-                "PACKAGE_TOOLCHAIN_MISSING", f"{make_name} is not available on PATH"
-            )
-        cc_name = os.environ.get("CC", "gcc" if target == "host" else "")
+        make_root = _plain_name(ROOT)
+        make_executable = _plain_program(find_make(make_command))
+        default_cc = (
+            ("gcc" if shutil.which("gcc") else "clang")
+            if target == "host" and sys.platform == "darwin"
+            else ("gcc" if target == "host" else "")
+        )
+        cc_name = os.environ.get("CC", default_cc)
         if not cc_name:
             raise PackageRouteError(
                 "PACKAGE_TOOLCHAIN_MISSING",
@@ -2647,6 +3098,12 @@ def build_package(
                 raise PackageRouteError("PACKAGE_TOOLCHAIN_MISSING", str(exc)) from exc
         make_display_name, make_identity = _version_identity(make_executable, "Make")
         cc_display_name, cc_identity = _version_identity(cc_executable, "C compiler")
+        if target == "host" and _linux_host():
+            import nk_doctor_checks
+
+            for code, banner in (("TOOL_MAKE", make_identity), ("TOOL_GCC", cc_identity)):
+                if gap := nk_doctor_checks.linux_tool_version_gap(code, banner):
+                    raise PackageRouteError("PACKAGE_TOOLCHAIN_MISSING", gap)
         try:
             cache_key, cache_options, tool_digests = _cache_key_for_build(
                 input_hashes=input_hashes,
@@ -2658,6 +3115,7 @@ def build_package(
                 enhancement_package_path=enhancement_package_path,
                 code_hook_package_path=code_hook_package_path,
                 staged_symbol_map=staged_symbol_map,
+                stock_digest=stock_digest,
                 target=target,
             )
         except package_cache.CodeCaptureCacheError as exc:
@@ -2702,7 +3160,10 @@ def build_package(
         import enhancement_package
         import nk_powershell
         build_environment = nk_powershell.powershell_env(os.environ)
+        _make_safe_shared_root(build_environment, shared_cleanup, data_root)
         codegen_user_args = user_codegen_args
+        if stock_digest:
+            codegen_user_args = f"{codegen_user_args} --cheat-variant".strip()
         # The AOT cache key already binds this independently verified title input identity.
         if title_input_identity_file is not None:
             disc = title_input_identity["disc"]
@@ -2716,7 +3177,7 @@ def build_package(
         # The chunking the cache key above names is what codegen writes.
         build_environment.update(package_cache.package_chunking(build_environment))
         build_environment.update({
-            "PYTHON": python_command,
+            "PYTHON": _plain_program(python_command),
             "GAME_NAME": selected_name,
             "GAME_ELF": game_elf.as_posix(),
             "GAME_BASE": plan["environment"]["GAME_BASE"],
@@ -2760,6 +3221,8 @@ def build_package(
             build_environment, package_cache.SHARED_LIBRARY_CACHE_DIR_ENV
         )
         make_overrides: tuple[str, ...] = ()
+        if stock_digest:
+            make_overrides = (f"CODEGEN_USER_ARGS={codegen_user_args}", f"GAME_ELF={game_elf.as_posix()}")
         if staged_symbol_map is not None:
             snapshot = staged_symbol_map.as_posix()
             # Use the final argument string after the package has added its own options.
@@ -2768,7 +3231,16 @@ def build_package(
             build_environment["CODEGEN_USER_ARGS"] = codegen_args
             build_environment["SYMBOL_MAP"] = snapshot
             make_overrides = (f"SYMBOL_MAP={snapshot}", f"CODEGEN_USER_ARGS={codegen_args}")
+        if build_workspace != output_dir and _needs_plain_name(Path(own_workspace).as_posix()):
+            # GCC writes a source's real path into its dependency file where that is the shorter
+            # one, as with a user folder called Łukasz, and Make then finds no rule for a name it
+            # can't read (#5618). This workspace is new, so no later Make run reads such a file.
+            make_overrides += ("DEPFLAGS=",)
+        fonts_made = "no fonts made"
+        make_ends_ns: list[int] = []
+        step_ended("analysis")
         for make_target in _make_build_targets(native_only=pregenerated, aot_stage=aot_stage):
+            make_began_ns = time.time_ns()
             jobs = build_jobs
             job_plan = jobs_plan
             if make_target == "compile":
@@ -2800,10 +3272,12 @@ def build_package(
                         build_dir=build_workspace.as_posix(),
                         plan=job_plan,
                         make_overrides=make_overrides,
+                        cwd=make_root,
+                        make_ended=lambda: make_ends_ns.append(time.time_ns()),
                     )
                 else:
                     returncode = subprocess.run(
-                        command, cwd=ROOT, env=build_environment, check=False
+                        command, cwd=make_root, env=build_environment, check=False
                     ).returncode
             except OSError as exc:
                 raise PackageRouteError("PACKAGE_BUILD_FAILED", str(exc)) from exc
@@ -2811,6 +3285,17 @@ def build_package(
                 raise PackageRouteError(
                     "PACKAGE_BUILD_FAILED", f"{make_display_name} exited with status {returncode}"
                 )
+            step_ended("translation" if make_target == "pipeline" else make_target)
+            if make_target == "compile":
+                phase_ended_ns = time.time_ns()
+                make_ended_ns = make_ends_ns[0] if make_ends_ns else phase_ended_ns
+                parts, fonts_made = _compile_steps(
+                    build_workspace, build_workspace / package_executable_name(selected_name, target),
+                    make_root / build_environment.get("BUILD_ROOT", "build") / "project-font",
+                    make_began_ns, make_ended_ns)
+                steps.update(parts)
+                if object_cache is not None:
+                    steps["storing objects"] = max(0, phase_ended_ns - make_ended_ns) / 1e9
 
         current_input_hashes = _hash_package_inputs(
             manifest_path, game_elf, selected_modules, module_input_paths, psp_header
@@ -2913,8 +3398,7 @@ def build_package(
         cache = package_cache.cache_metadata(cache_key, cache_options)
         backends_mode = "public"
         backend_limits = [
-            "fonts: import your own PSP fonts; the public PGF reader is available for supported inputs (#474)",
-            "PGD-protected data: unavailable; broader ISO-to-Play support is in the works (#308)",
+            "fonts: import your own PSP fonts; the public PGF reader is available for supported inputs",
         ]
         from package_notices import runtime_source_commit
         # The runtime source commit as the install record (or the checkout) records
@@ -2982,7 +3466,8 @@ def build_package(
         # identity is package metadata and remains in the user's data root.
         # The linked title (an executable, or Android's lib<title>.so) is the build's own
         # output, not a third-party library.
-        generate_package_notices(build_workspace, repo_root=ROOT, project_outputs=(executable_name,))
+        generate_package_notices(build_workspace, repo_root=ROOT, project_outputs=(executable_name,),
+                                 local_build=True)
         report_path = build_workspace / "build-report.json"
         package_path = build_workspace / "package.json"
         report_path.write_text(_build_report_text(report), encoding="utf-8", newline="\n")
@@ -3001,13 +3486,18 @@ def build_package(
         if not valid_package:
             raise PackageRouteError("PACKAGE_BUILD_INCOMPLETE", package_reason)
         if build_workspace != output_dir:
+            _require_room_for_package(build_workspace, output_dir)
             _promote_package(build_workspace, output_dir)
+        step_ended("checking")
+        print(_build_times_line(steps, fonts_made, job_plan), flush=True)
         return package
     finally:
-        if ace_stage_dir is not None:
-            shutil.rmtree(ace_stage_dir, ignore_errors=True)
-        if build_workspace != output_dir and build_workspace.exists():
-            shutil.rmtree(build_workspace, ignore_errors=True)
+        shared_cleanup.close()
+        if own_ace_stage:
+            shutil.rmtree(own_ace_stage, ignore_errors=True)
+        if build_workspace != output_dir:
+            shutil.rmtree(own_workspace, ignore_errors=True)
+            plain_names.WORK_FOLDERS.remove(build_root)
 
 
 def codegen_abi_version() -> int:
@@ -3022,13 +3512,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--game-name")
     parser.add_argument("--game-elf", type=Path)
+    parser.add_argument("--cheat-patch", type=Path, help="private CWCheat code patch for --package")
     parser.add_argument("--build-dir", type=Path)
     parser.add_argument("--package", action="store_true", help="build and describe a runnable AOT package")
     parser.add_argument("--output-dir", type=Path, help="dedicated untracked package/build directory")
     parser.add_argument("--module-dir", type=Path)
     parser.add_argument("--psp-header", type=Path)
     parser.add_argument("--title-input-identity-file", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--make-command", help="Make executable (default: mingw32-make on Windows, make elsewhere)")
+    parser.add_argument("--make-command", help="Make executable (default: mingw32-make on Windows, "
+                        "gmake then make on macOS, make elsewhere)")
     parser.add_argument(
         "--target", choices=PACKAGE_TARGETS, default=None,
         help="system the package runs on: host, or android for the shared library "
@@ -3037,6 +3529,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--public-safe", action="store_true", help="accepted for compatibility: packages always build with the public runtime backends")
     parser.add_argument("--reuse-aot-from", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--native-only", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--data-root", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--aot-stage", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--reuse-aot-stage", type=Path, help=argparse.SUPPRESS)
     parser.add_argument(
@@ -3081,6 +3574,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--funcs-per-chunk", type=int, default=2000)
     parser.add_argument("--python-command", default="python")
     args = parser.parse_args(argv)
+    if args.cheat_patch and not args.package:
+        parser.error("--cheat-patch requires --package")
     try:
         manifest = title_manifest.load_manifest(args.manifest)
     except (OSError, ValueError) as exc:
@@ -3102,6 +3597,7 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error(f"--package requires {', '.join(missing)}")
             build_package(
                 manifest,
+                cheat_patch=args.cheat_patch,
                 manifest_path=args.manifest,
                 game_elf=args.game_elf,
                 output_dir=args.output_dir,
@@ -3123,6 +3619,7 @@ def main(argv: list[str] | None = None) -> int:
                 code_hook_package_path=args.code_hook_package,
                 target=args.target or default_package_target(),
                 check_build_libraries=args.check_build_libraries,
+                data_root=args.data_root,
             )
             return 0
         if (args.output_dir is not None or args.make_command is not None or args.public_safe

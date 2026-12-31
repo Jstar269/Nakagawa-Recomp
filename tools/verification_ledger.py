@@ -73,7 +73,7 @@ CLASS_SOURCES = {
     "game-route": "No public, title-free record of the NIDs or forms a qualified title route exercised exists.",
     "synthetic": (
         "HLE: an executable host test enters the NID (`src/rt/intr_conformance.h` cells or "
-        "`tests/native/hle_thread_selftest.c` dispatch), or the handler's notes cite a `tools/test_*.py` "
+        "`tests/native/hle_thread_selftest.c` dispatch beyond an unconditional stop), or the handler's notes cite a `tools/test_*.py` "
         "module, a Makefile target, a synthetic fixture or a `tests/native` selftest function that "
         "enters that NID in a call an assertion checks, in a file a Makefile selftest target builds "
         "(see Limits). VFPU: the census lists a differential test (synthetic corpus, fuzz or interpreter "
@@ -85,7 +85,6 @@ CLASS_SOURCES = {
 #: Handlers whose own comment names PPSSPP, but not as the source of what the handler does.
 #: Each entry must match the comment rule; otherwise it is stale and the run fails.
 PPSSPP_MENTIONS_NOT_A_SOURCE = {
-    "h_TotalFreeMemSize": "the comment quotes a figure PPSSPP reports, for comparison; the accounting is the runtime's own",
     "h_ExitGame": "PPSSPP is cited for the NID's argument signature only, not for what the handler does",
 }
 
@@ -194,6 +193,11 @@ VFPU_MEASURED_SELFTESTS = {
         "oracle_id": "PSP-VFPU-WIDEDOT-001",
         "reason": "replays cells of the PSP-3000 vfpu-wide-dot-matrix run (vdot, vhdp, vcrsp, vqmul, vtfm4, "
                   "vhtfm4, vmmul, vmmov, vrot and the constant fills) through the AOT body and the interpreter",
+    },
+    "vfpu-interp-selftest:check_vfpu_prefix_rest_measured": {
+        "oracle_id": "PSP-VFPU-PREFIX-004",
+        "reason": "replays the PSP-3000 vfpu-prefix-rest run through the AOT body and the interpreter: 52 forms with "
+                  "and without prefixes, 15 of them over an operand, and vsbz.s and vlgb.s of 32 values",
     },
     "vfpu-interp-selftest:check_vocp_vcrs_measured": {
         "oracle_id": "PSP-VFPU-WIDEROPS-001",
@@ -942,7 +946,7 @@ def classify_hle(
                 raise LedgerError(f"{e['canonical_name']} ({e['nid']}) is HOST_TESTED with no conformance "
                                   "cell or selftest dispatch recorded")
             cls, basis = "synthetic", " and ".join(parts)
-        elif tests:
+        elif tests and not reg.get("stop_only"):
             cls, basis = "synthetic", "registry evidence `" + tests[0].split(" ", 1)[0] + "`"
         else:
             cls, basis = "unverified", "no recorded evidence"
@@ -1234,13 +1238,11 @@ def render_markdown(ledger: dict) -> str:
         "called: `HLE: unverified: <name> (NID 0x<nid>) has no recorded evidence (docs/HLE_COVERAGE.md)`.",
         "Controlled refusals already log their own line once.",
         "",
-        "The SAS reverb controls (`__sceSasRevType`, `__sceSasRevParam`, `__sceSasRevEVOL` and",
-        "`__sceSasRevVON`) store settings. Stereo output still plays only the dry mix and ignores",
-        "the dry and wet switches; four-channel output gives the game its effect sends without",
-        "reverb. The first request in either mode with an active effect type, wet output on and a",
-        "positive wet volume on either side logs `SAS_REVERB_UNMODELED` once per process. The",
-        "synthetic warning test exercises `RevType`, `RevEVOL` and `RevVON` in both output modes.",
-        "The mixer does not model reverb",
+        "The SAS reverb (`__sceSasRevType`, `__sceSasRevParam`, `__sceSasRevEVOL` and `__sceSasRevVON`) is played",
+        "in stereo output, for all nine types. `test_sas_reverb_cells` compares 82 measured cells sample for sample.",
+        "In four-channel output the game gets its effect sends as they are. A PSP gives them so at effect volume 0; what it",
+        "does above that is not measured. The first request there with an active effect type, wet output on and a positive wet volume",
+        "on either side logs `SAS_REVERB_UNMODELED` once per process",
         "([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).",
         "",
         "VFPU forms are reported by word pattern, because a census form is not a word range. For each",
@@ -1268,6 +1270,26 @@ def render_markdown(ledger: dict) -> str:
     for r in ledger["hle"]:
         basis = r["basis"] + ("; unlinked hardware note" if r["unlinked_hardware_note"] else "")
         out.append(f"| `{r['nid']}` | `{r['name']}` | {r['subsystem'] or '-'} | `{r['class']}` | {_cell(basis)} |")
+    out += [
+        "",
+        "## Offline infrastructure (#4323)",
+        "",
+        "WLAN is on with no access point connected. No call opens a host connection.",
+        "These are public import names. The private Elite Squadron menu route still needs two tries.",
+        "The sources below apply only to the cases they cover. They do not change the evidence classes above.",
+        "",
+        "| Import | Sources | Limits |",
+        "| --- | --- | --- |",
+    ]
+    for row in sorted(ledger["hle"], key=lambda r: r["name"]):
+        name = row["name"]
+        if name.startswith(("sceNet", "sceHttp", "sceSsl", "sceWlan")) and not name.startswith("sceNetAdhoc"):
+            handler = row["handler"]
+            sources = " ".join(meta.HANDLER_EVIDENCE.get(handler, []))
+            limit = meta.HANDLER_LIMITATIONS.get(handler) or meta.HANDLER_METADATA[handler]["description"]
+            out.append(f"| `{name}` | {_cell(sources) or '-'} | {_cell(limit)} |")
+    out += ["", "| Import | Why it stops by name |", "| --- | --- |"]
+    out += [f"| `{name}` | {reason} |" for name, reason in sorted(meta.OFFLINE_STOPS.items())]
     out += [
         "",
         "## VFPU forms",

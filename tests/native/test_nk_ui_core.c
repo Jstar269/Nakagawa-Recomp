@@ -245,12 +245,12 @@ static int text_size_runs(const NkUiDrawList *list, uint32_t id) {
 
 /* A text backend that measures as a font engine does: each character advances the pen by a
    fraction of a pixel (a space and a narrow letter about a quarter of the size, any other
-   character about half), and a run's width is the whole pixels of the sum. */
+   character about half), and a run's width is the whole pixels of the sum, or the next whole
+   pixel with `user` set. */
 static NkUiTextSize whole_pixel_measure(void *user, int font, int px, const char *text,
                                         size_t length) {
     NkUiTextSize measured = {0.0f, 0.0f, 0.0f};
     float pen = 0.0f;
-    (void)user;
     (void)font;
     if (text == NULL || px <= 0) return measured;
     for (size_t i = 0u; i < length; ++i) {
@@ -259,7 +259,7 @@ static NkUiTextSize whole_pixel_measure(void *user, int font, int px, const char
         pen += (c == ' ' ? 0.25f : c != 0u && strchr("iljtf.,;'", (int)c) != NULL ? 0.24f : 0.52f) *
                (float)px;
     }
-    measured.width = floorf(pen);
+    measured.width = user != NULL ? ceilf(pen) : floorf(pen);
     measured.height = (float)px;
     measured.baseline = (float)px * 0.8f;
     return measured;
@@ -334,7 +334,7 @@ static int test_wrapped_lines_fit_their_box(void) {
         "Stick       0,      0",
         "PSP    128, 128  in dead zone",
         "Ultra is used in Enhanced and Ace, with crisp text, FSR 1 and full 32-bit color on. "
-        "Authentic uses your settings. This version smooths only 30 FPS games. The choice here "
+        "Authentic always draws at 1x. This version smooths only 30 FPS games. The choice here "
         "applies when this game's 60 FPS game logic is off. Shows more 3D space; the HUD keeps "
         "its shape. Some objects pop in. It is still the same game, if a little wider than it was.",
     };
@@ -451,7 +451,12 @@ static const NkUiDrawList *broken_lines_frame(NkUi *ui, const char *text, float 
         shown = nk_ui_text_break(ui, text, &body, width);
         (void)snprintf(broken, cap, "%s", shown);
         if (nk_ui_begin_container(ui, 6u, &layout, NULL)) {
-            nk_ui_text(ui, 7u, shown, &body);
+            /* A box that fits its text is as wide as the layout counts the text's widest word. */
+            layout.width = (NkUiSizing){NK_UI_SIZE_FIT, 0.0f, 0.0f, 0.0f};
+            if (nk_ui_begin_container(ui, 8u, &layout, NULL)) {
+                nk_ui_text(ui, 7u, shown, &body);
+                nk_ui_end_container(ui);
+            }
             nk_ui_end_container(ui);
         }
         nk_ui_end_container(ui);
@@ -460,19 +465,128 @@ static const NkUiDrawList *broken_lines_frame(NkUi *ui, const char *text, float 
     return list;
 }
 
+/* #5917: nk_ui_text_clamp cuts a word wider than its box between letters, so every line it gives
+   fits: never inside a UTF-8 letter, nor between a letter and its accent. Failing before: a
+   long word was given back uncut wherever a line was still free. A path cut by
+   nk_ui_text_clamp_path keeps its end. In columns from 40 to 420 px, one to three lines. */
+static int test_text_clamp_cuts_a_long_word(void) {
+    static const char *const texts[] = {
+        "Donaudampfschifffahrtsgesellschaftskapitaensmuetze",
+        "\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88\xE3\x82\xB2\xE3\x83\xBC\xE3\x83\xA0"
+        "\xE3\x81\xAE\xE9\x95\xB7\xE3\x81\x84\xE5\x90\x8D\xE5\x89\x8D\xE3\x81\xA7",
+        /* Accents and a Japanese voicing mark as characters of their own. */
+        "e\xCC\x81" "e\xCC\x81" "e\xCC\x81" "e\xCC\x81" "e\xCC\x81" "e\xCC\x81" "e\xCC\x81"
+        "\xE3\x81\x8B\xE3\x82\x99" "\xE3\x81\x8B\xE3\x82\x99" "\xE3\x81\x8B\xE3\x82\x99",
+        "Two words Donaudampfschifffahrtsgesellschaft and more",
+        "First line\nSecond line with Donaudampfschifffahrtsgesellschaft",
+    };
+    static const char path[] = "D:\\Games\\Nakagawa data\\reports\\nakagawa-report-2026.zip";
+    NkUiConfig config;
+    NkUiTextBackend whole = nk_ui_text_fixed();
+    const NkUiTextStyle body = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
+    NkUi *ui;
+    whole.measure = whole_pixel_measure;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &whole;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create a context that measures in whole pixels");
+    CHECK(nk_ui_text_clamp_path(ui, path, &body, 100.0f, 1)[0] == '\0',
+          "no path without an open frame");
+    nk_ui_begin(ui, 0.0);
+    for (int width = 40; width <= 420; width += 5) {
+        for (int most = 1; most <= 3; ++most) {
+            char message[300];
+            for (size_t t = 0u; t <= sizeof(texts) / sizeof(texts[0]); ++t) {
+                const bool is_path = t == sizeof(texts) / sizeof(texts[0]);
+                const char *text = is_path ? path : texts[t];
+                const char *shown = is_path
+                    ? nk_ui_text_clamp_path(ui, text, &body, (float)width, most)
+                    : nk_ui_text_clamp(ui, text, &body, (float)width, most);
+                const char *line = shown;
+                int lines = 0;
+                (void)snprintf(message, sizeof(message), "%d px, %d lines: \"%.200s\"", width, most,
+                               shown);
+                /* A line the clamp starts is a line break or the layout's own wrap at a space:
+                   wrapped here as the layout wraps it. */
+                while (*line != '\0') {
+                    size_t end = strcspn(line, "\n");
+                    size_t fits = 0u;
+                    size_t at = 0u;
+                    while (at < end) {
+                        size_t word = at;
+                        while (word < end && line[word] != ' ') ++word;
+                        if (whole_pixel_measure(NULL, body.font, body.size_px, line, word).width >
+                            (float)width) {
+                            break;
+                        }
+                        fits = word;
+                        at = word < end ? word + 1u : word;
+                    }
+                    CHECK(fits > 0u, message); /* a word wider than the box */
+                    ++lines;
+                    line += fits;
+                    while (*line == ' ') ++line;
+                    if (*line == '\n') ++line;
+                    CHECK(((unsigned char)*line & 0xC0u) != 0x80u &&
+                              strncmp(line, "\xCC\x81", 2u) != 0 &&
+                              strncmp(line, "\xE3\x82\x99", 3u) != 0, message);
+                }
+                CHECK(lines <= most, message);
+                if (is_path) {
+                    /* The end, read across the line breaks. */
+                    const char *tail = shown + strlen(shown);
+                    size_t match = 4u;
+                    while (match > 0u && tail > shown) {
+                        --tail;
+                        if (*tail == '\n') continue;
+                        if (*tail != ".zip"[match - 1u]) break;
+                        --match;
+                    }
+                    CHECK(width < 100 || match == 0u, message);
+                } else {
+                    const char *cut = strstr(shown, "\xE2\x80\xA6");
+                    if (cut != NULL) {
+                        /* What is left out starts with a letter, not with its accent. */
+                        size_t kept = 0u;
+                        size_t from = 0u;
+                        for (const char *c = shown; c < cut; ++c) {
+                            if (*c != '\n' && *c != ' ') ++kept;
+                        }
+                        while (kept > 0u) {
+                            if (text[from] != ' ' && text[from] != '\n') --kept;
+                            ++from;
+                        }
+                        CHECK(cut[3] == '\0' && ((unsigned char)text[from] & 0xC0u) != 0x80u &&
+                                  strncmp(text + from, "\xCC\x81", 2u) != 0 &&
+                                  strncmp(text + from, "\xE3\x82\x99", 3u) != 0, message);
+                    }
+                }
+            }
+        }
+    }
+    CHECK(strcmp(nk_ui_text_clamp(ui, texts[3], &body, 2000.0f, 1), texts[3]) == 0,
+          "text that fits is given back as it is");
+    (void)nk_ui_end(ui);
+    nk_ui_destroy(ui);
+    return 1;
+}
+
 /* nk_ui_text_break (#2643, the follow-up to #2644): a word wider than its box is broken onto
    lines that each fit the box, so wrapped text never runs past it, and nothing is lost: the
    lines together are the text, spaces aside. A path breaks after a '/' or '-' where one keeps
    at least half the line, a word with a multi-byte letter never inside that letter, words
    that fit are left whole for the layout to wrap, and text with no word too wide is given
    back as it is. In columns from 4 px (narrower than any letter: one letter a line) to
-   420 px. Failing before: the layout put the long word on one line wider than the box. */
+   420 px. Failing before: the layout put the long word on one line wider than the box; and
+   after a space ("Folder: C:/...") it counted the word's first piece a pixel wider than the
+   break did, so a page that grows with its text grew past the window. */
 static int test_text_break_keeps_every_line_in_its_box(void) {
     static const char *const texts[] = {
         "ULUS10000_Remastered_HD_Texture_Pack_v2.1_final_with_widescreen_HUD",
         "Folder: C:/Games/PSP/texture-packs/ULUS10000/replacements/high-resolution and more",
-        "Texturfilterungsqualit\xC3\xA4tsstufenauswahlmen\xC3\xBC und "
-        "Texturfilterungsqualit\xC3\xA4tsstufenauswahlmen\xC3\xBC",
+        ("Texturfilterungsqualit\xC3\xA4tsstufenauswahlmen\xC3\xBC und "
+         "Texturfilterungsqualit\xC3\xA4tsstufenauswahlmen\xC3\xBC"),
         "Short words only, which the layout wraps by itself.",
     };
     static char broken[1024];
@@ -495,7 +609,13 @@ static int test_text_break_keeps_every_line_in_its_box(void) {
             size_t used = 0u;
             size_t wanted = 0u;
             char message[300];
-            CHECK(list != NULL, "lay out the broken text");
+            NkUiRect box;
+            CHECK(list != NULL && nk_ui_element_rect(ui, 8u, &box), "lay out the broken text");
+            (void)snprintf(message, sizeof(message),
+                           "in a %d px column the text takes %.0f px: \"%.200s\"", width,
+                           (double)box.w, broken);
+            /* One letter is the least a column shows. */
+            CHECK(box.w <= (float)width || width < 12, message);
             for (uint32_t i = 0u; i < list->ncmd; ++i) {
                 const NkUiDrawCmd *cmd = &list->cmd[i];
                 const NkUiTextRun *run = cmd->kind == NK_UI_DRAW_TEXT
@@ -563,6 +683,15 @@ static int test_text_break_keeps_every_line_in_its_box(void) {
         CHECK(nk_ui_text_break(ui, texts[0], &body, 100.0f)[0] == '\0',
               "nk_ui_text_break outside a frame gives \"\"");
     }
+    nk_ui_destroy(ui);
+    /* With widths rounded up, eleven letters add 68 px beside the "A" and are 69 px alone, on
+       the next line. Failing before: they were one piece. */
+    whole.user = &whole;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL && broken_lines_frame(ui, "A abcdefghijklmnopqrstuvwxyz", 68.0f, broken,
+                                           sizeof(broken)) != NULL, "measure with widths rounded up");
+    CHECK(strncmp(broken, "A abcdefghij", 12u) == 0 && strstr(broken, "abcdefghijk") == NULL,
+          "a broken word's first piece also fits a line of its own");
     nk_ui_destroy(ui);
     return 1;
 }
@@ -897,6 +1026,93 @@ static int test_overlay_rejects_waves(void) {
     return 1;
 }
 
+/* One launcher frame with the waves at `now_s`, after `input` was pushed (NULL: none). Gives the
+   phase of their first ribbon, or -1 when no waves were drawn, and whether a wave wake is set. */
+static double waves_rest_frame(NkUi *ui, double now_s, const NkUiEvent *input, bool *wakes,
+                               double *wake_at) {
+    const NkUiDrawList *list;
+    double phase = -1.0;
+    size_t i;
+    if (input != NULL) nk_ui_push_event(ui, input);
+    nk_ui_begin(ui, now_s);
+    (void)nk_ui_waves_element(ui, 9u, (NkUiRect){0.0f, 0.0f, 64.0f, 64.0f}, 0u);
+    list = nk_ui_end(ui);
+    for (i = 0u; list != NULL && i < list->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &list->cmd[i];
+        if (cmd->kind == NK_UI_DRAW_CUSTOM && cmd->custom_kind == NK_UI_CUSTOM_WAVES) {
+            phase = ((const NkUiWavesCommand *)cmd->custom)->phase[0][0];
+        }
+    }
+    *wakes = nk_ui_next_wake(ui, wake_at);
+    return phase;
+}
+
+static double waves_phase_at(double clock_s) {
+    NkUiWavePalette palette;
+    NkUiWavesCommand command;
+    memset(&command, 0, sizeof(command));
+    if (!nk_ui_waves_palette(0u, &palette)) return -2.0;
+    nk_ui_waves_command(floor(clock_s / NK_UI_MOTION_WAVE_FRAME) * NK_UI_MOTION_WAVE_FRAME,
+                        64.0f, 64.0f, &palette, &command);
+    return command.phase[0][0];
+}
+
+/* #4027 (the owner's decision of 2026-12-28): the waves behind the launcher stop after 30
+   seconds without input, schedule no wake while they rest, and move on from where they stopped
+   at the next press. A gamepad that is plugged in is no press. */
+static int test_waves_rest_without_input(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUiEvent press, device, scroll = {0};
+    NkUi *ui;
+    bool wakes = false;
+    double wake = 0.0, phase;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    memset(&press, 0, sizeof(press));
+    press.type = NK_UI_EV_NAV;
+    press.dir = NK_UI_DIR_DOWN;
+    press.down = true;
+    memset(&device, 0, sizeof(device));
+    device.type = NK_UI_EV_DEVICE;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create launcher context for the waves' rest");
+    phase = waves_rest_frame(ui, 100.0, NULL, &wakes, &wake);
+    CHECK(phase == waves_phase_at(100.0) && wakes, "#4027: the waves move from the first frame");
+    phase = waves_rest_frame(ui, 129.5, NULL, &wakes, &wake);
+    CHECK(phase == waves_phase_at(129.5) && wakes && wake <= 130.0 + 1e-9,
+          "#4027: 29.5 s without input, the waves still move and wake for their last step");
+    phase = waves_rest_frame(ui, 130.0, NULL, &wakes, &wake);
+    CHECK(phase == waves_phase_at(130.0) && !wakes,
+          "#4027: at 30 s without input the waves stop and set no wake");
+    phase = waves_rest_frame(ui, 500.0, &device, &wakes, &wake);
+    CHECK(phase == waves_phase_at(130.0) && !wakes,
+          "#4027: resting, they hold where they stopped, and a device plugged in is no press");
+    phase = waves_rest_frame(ui, 900.0, &press, &wakes, &wake);
+    CHECK(phase == waves_phase_at(130.0) && wakes,
+          "#4027: the next press moves them on from where they stopped, with no jump");
+    phase = waves_rest_frame(ui, 910.0, NULL, &wakes, &wake);
+    CHECK(phase == waves_phase_at(140.0) && wakes,
+          "#4027: after the press they move again on their own clock");
+    (void)waves_rest_frame(ui, 925.0, &press, &wakes, &wake);
+    phase = waves_rest_frame(ui, 950.0, NULL, &wakes, &wake);
+    CHECK(phase == waves_phase_at(180.0) && wakes,
+          "#4027: each press starts the 30 s anew");
+    phase = waves_rest_frame(ui, 990.0, NULL, &wakes, &wake);
+    CHECK(phase == waves_phase_at(185.0) && !wakes,
+          "#4027: 30 s after the last press they rest again");
+    scroll.type = NK_UI_EV_SCROLL;
+    scroll.y = 0.5f;
+    phase = waves_rest_frame(ui, 1000.0, &scroll, &wakes, &wake);
+    CHECK(phase == waves_phase_at(185.0) && wakes, "#4027: a right stick push wakes the waves");
+    scroll.y = 0.0f;
+    phase = waves_rest_frame(ui, 1030.0, &scroll, &wakes, &wake);
+    CHECK(phase == waves_phase_at(215.0) && !wakes, "#4027: letting go does not wake the waves");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
 static int test_container_return_contract(void) {
     NkUiTextBackend fixed = nk_ui_text_fixed();
     NkUiConfig config;
@@ -1041,6 +1257,86 @@ static float luminance(float r, float g, float b) {
            0.0722f * srgb_linear(b);
 }
 
+#ifdef NK_TEST_WRAP_EXP
+static unsigned wave_exp_calls;
+double __real_exp(double x);
+double __wrap_exp(double x) {
+    ++wave_exp_calls;
+    return __real_exp(x);
+}
+#endif
+
+/* The launcher's original CPU picture (src/ui/nk_ui_waves.c at 69bc4cc8b5b6).
+   Keep all four ribbons and the exact bell curve even far outside a ribbon. */
+static void wave_reference(const NkUiWavesCommand *cmd, double x, double y, uint8_t pixel[4]) {
+    static const double base[] = {0.64, 0.73, 0.80, 0.70};
+    static const double width[] = {0.17, 0.12, 0.085, 0.055};
+    static const double depth[] = {0.30, 0.55, 0.80, 1.00};
+    const double tau = 6.28318530717958647692;
+    float rgba[4] = {0};
+    for (unsigned i = 0; i < 4; ++i) {
+        double wave = 0.055 * sin(tau * 0.32 * x + cmd->phase[i][0]) +
+                      0.030 * sin(tau * 0.71 * x + cmd->phase[i][1]) +
+                      0.014 * sin(tau * 1.37 * x + cmd->phase[i][2]);
+        double center = base[i] + (0.6 + 0.4 * depth[i]) * wave;
+        double radius = width[i] * (1.0 + 0.25 * sin(tau * 0.23 * x + cmd->width_phase[i]));
+        double d = (y - center) / radius;
+        float t = (float)fmin(1.0, fabs(d));
+        double body = 1.0 - t * t * (3.0f - 2.0f * t);
+        double peak = (0.12 + 0.07 * depth[i]) * (1.0 + 2.0 * cmd->level);
+        float a = (float)(peak * (0.45 * body * body + 0.55 * exp(-30.0 * d * d)));
+        for (unsigned c = 0; c < 3; ++c)
+            rgba[c] = rgba[c] * (1.0f - a) + cmd->color_rgba[i][c] * a;
+        rgba[3] = rgba[3] * (1.0f - a) + a;
+    }
+    if (rgba[3] > cmd->cap) {
+        float scale = cmd->cap / rgba[3];
+        for (unsigned c = 0; c < 3; ++c) rgba[c] *= scale;
+        rgba[3] = cmd->cap;
+    }
+    for (unsigned c = 0; c < 4; ++c) pixel[c] = (uint8_t)floorf(rgba[c] * 255.0f + 0.5f);
+}
+
+static int test_wave_picture(void) {
+    static const unsigned sizes[][2] = {{480, 270}, {427, 240}, {1, 1}, {17, 513}, {83, 47}};
+    static const double times[] = {0, 1.0 / 30, 1.25, 37, 91.875, 86400.5};
+    for (unsigned tint = 0; tint <= NK_UI_WAVES_TINT_COUNT; ++tint) {
+        NkUiWavePalette palette;
+        CHECK(nk_ui_waves_palette(tint, &palette), "wave picture palette");
+        for (unsigned i = 0; i < sizeof(times) / sizeof(times[0]); ++i) {
+            const unsigned *size = sizes[(tint + i) % (sizeof(sizes) / sizeof(sizes[0]))];
+            unsigned w = size[0], h = size[1], stride = 4 * w + 3;
+            uint8_t *pixels = malloc((size_t)h * stride);
+            NkUiWavesCommand cmd;
+            CHECK(pixels, "allocate padded wave picture");
+            memset(pixels, 0xA5, (size_t)h * stride);
+            nk_ui_waves_command(times[i], w, h, &palette, &cmd);
+            cmd.level = (i % 3) * 0.5f;
+            cmd.cap += cmd.level * (palette.welcome_cap - palette.cap);
+#ifdef NK_TEST_WRAP_EXP
+            wave_exp_calls = 0;
+#endif
+            CHECK(nk_ui_waves_render_command(&cmd, w, h, pixels, stride), "render wave picture");
+#ifdef NK_TEST_WRAP_EXP
+            CHECK(wave_exp_calls <= 4096, "wave exp calls must fit one table per picture");
+#endif
+            for (unsigned y = 0; y < h; ++y) {
+                const uint8_t *row = pixels + y * stride;
+                for (unsigned x = 0; x < w; ++x) {
+                    uint8_t expected[4];
+                    wave_reference(&cmd, (double)x / h, (double)y / h, expected);
+                    for (unsigned c = 0; c < 4; ++c)
+                        CHECK(abs(row[4 * x + c] - expected[c]) <= 1, "wave channel differs by over one");
+                }
+                for (unsigned p = 4 * w; p < stride; ++p)
+                    CHECK(row[p] == 0xA5, "wave row padding stays intact");
+            }
+            free(pixels);
+        }
+    }
+    return 1;
+}
+
 static int test_wave_caps(void) {
     const uint32_t surface = 0x0B0F14FFu;
     float surface_r = 11.0f / 255.0f;
@@ -1056,8 +1352,20 @@ static int test_wave_caps(void) {
         CHECK(nk_ui_waves_palette(tint, &palette), "load base or monthly wave palette");
         CHECK(palette.cap > 0.0f && palette.cap <= NK_UI_WAVES_ALPHA_CAP_MAX + 1e-6f,
               "wave alpha cap remains at or under 0.24");
-        CHECK(fabsf(palette.cap - nk_ui_waves_compute_cap(&palette, surface)) < 1e-6f,
+        CHECK(fabsf(palette.cap - nk_ui_waves_compute_cap(&palette, surface, 0.0399f, 0.24f)) < 1e-6f,
               "wave cap is derived from its exact palette");
+        CHECK(palette.welcome_cap == nk_ui_waves_compute_cap(&palette, surface, 0.11f, 0.6f) &&
+              palette.welcome_cap > palette.cap && palette.welcome_cap <= 0.6f, "welcome cap");
+        const NkUiTheme *theme = nk_ui_theme_n1();
+        uint32_t colors[] = {theme->paper, theme->welcome_intro, theme->welcome_edge};
+        for (int i = 0; i < 3; i++) {
+            uint32_t c = colors[i];
+            float l = luminance((c >> 24) / 255.f, ((c >> 16) & 255) / 255.f, ((c >> 8) & 255) / 255.f);
+            /* Even white behind the buttons' scrim is brighter than the strongest wave. */
+            float a = (theme->scrim & 255) / 255.f;
+            float back = i < 2 ? 0.11f : luminance(1-a+a*surface_r, 1-a+a*surface_g, 1-a+a*surface_b);
+            CHECK((l + 0.05f) / (back + 0.05f) >= (i < 2 ? 4.5f : 3.f), "welcome contrast");
+        }
         CHECK(nk_ui_waves_contrast_ok(&palette, surface, NK_UI_WAVES_LUMINANCE_MAX),
               "wave palette stays below the contrast luminance limit");
         CHECK(nk_ui_waves_render_rgba(&palette, 37.0, 160u, 96u,
@@ -1280,6 +1588,247 @@ static int test_click_needs_press_and_release_on_one_control(void) {
         activated = draw_button_pair(ui, 10u, 0u);
     }
     CHECK(activated == 0u, "a release away from the pressed button activates nothing");
+
+    /* #5908: a hand that slides on the button while it is down still clicks, and so does one
+       that slides off it and back: nothing here can scroll, so this is no drag. */
+    {
+        static const float slides[] = {20.0f, 300.0f};
+        size_t slide;
+        for (slide = 0u; slide < sizeof(slides) / sizeof(slides[0]); ++slide) {
+            int clicks = 0;
+            push_pointer(ui, 10.0f, 10.0f, true);
+            (void)draw_button_pair(ui, 10u, 0u);
+            push_pointer(ui, slides[slide], 10.0f, true);
+            CHECK(draw_button_pair(ui, 10u, 0u) == 0u, "a slide alone activates nothing");
+            CHECK(nk_ui_pressed(ui, 10u) == (slides[slide] < 100.0f),
+                  "the button looks pressed while the pointer is on it");
+            push_pointer(ui, 20.0f, 10.0f, true);
+            (void)draw_button_pair(ui, 10u, 0u);
+            CHECK(nk_ui_pressed(ui, 10u), "and again once it is back");
+            push_pointer(ui, 20.0f, 10.0f, false);
+            for (frame = 0; frame < 3; ++frame) {
+                activated = draw_button_pair(ui, 10u, 0u);
+                CHECK(activated == 0u || activated == 10u, "only the pressed button acts");
+                clicks += activated == 10u;
+            }
+            CHECK(clicks == 1, "a press that slid and came up on its button clicks once");
+        }
+    }
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+static NkUiId g_question_id = 20u;
+
+/* One frame of a question at now_s, or of the page before it: a plain button at the same place.
+   Returns the button activated. */
+static NkUiId draw_question(NkUi *ui, bool question, double now_s) {
+    NkUiViewport viewport = {1280, 800, 1.0f, 100, 100, 0.0f, 0.0f};
+    NkUiId id = question ? g_question_id : 10u;
+    bool pressed;
+    nk_ui_set_viewport(ui, &viewport);
+    nk_ui_begin(ui, now_s);
+    pressed = nk_ui_button(ui, id, "Delete", question ? NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL
+                                                      : NK_UI_BUTTON_DANGER);
+    (void)nk_ui_end(ui);
+    return pressed ? id : 0u;
+}
+
+static void push_press(NkUi *ui, bool pointer, bool down) {
+    NkUiEvent event;
+    if (pointer) {
+        push_pointer(ui, 10.0f, 10.0f, down);
+        return;
+    }
+    if (!down) return;
+    memset(&event, 0, sizeof(event));
+    event.type = NK_UI_EV_ACTIVATE;
+    event.down = true;
+    nk_ui_push_event(ui, &event);
+}
+
+/* The page's button opens the question on the first click, at 1.0; the question is on the screen
+   from the end of the frame at 1.1, so its second counts from 1.2. Whether a press sent after the frame at `down_s` and let go after the one
+   at `up_s` deletes. */
+static bool final_press_counts(bool pointer, double down_s, double up_s) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUi *ui;
+    bool open = false;
+    bool deleted = false;
+    int frame;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    if (ui == NULL) return false;
+    for (frame = 7; frame < 40; ++frame) {
+        const double now_s = frame / 10.0;
+        NkUiId pressed;
+        if (frame == 9) {
+            nk_ui_focus(ui, 10u);
+            push_press(ui, true, true);
+        }
+        if (frame == 10) push_press(ui, true, false);
+        pressed = draw_question(ui, open, now_s);
+        if (pressed == 10u) {
+            open = true;
+            nk_ui_open_page(ui);
+            nk_ui_focus(ui, 20u);
+        }
+        if (pressed == 20u) deleted = true;
+        if (fabs(now_s - down_s) < 0.01) push_press(ui, pointer, true);
+        if (fabs(now_s - up_s) < 0.01) push_press(ui, pointer, false);
+    }
+    nk_ui_destroy(ui);
+    return open && deleted;
+}
+
+/* A button whose action can't be undone counts no press that began less than a second after it
+   came onto the screen: the second click of a double click on the button that opened the
+   question lands on it. */
+static int test_final_button_waits(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUi *ui;
+    int pointer;
+    for (pointer = 0; pointer <= 1; ++pointer) {
+        CHECK(!final_press_counts(pointer != 0, 1.1, 1.2), "the second click deletes nothing");
+        CHECK(!final_press_counts(pointer != 0, 1.5, 1.6), "nor a slow one");
+        CHECK(!final_press_counts(pointer != 0, 2.1, 2.5), "nor one just before the second is over");
+        CHECK(final_press_counts(pointer != 0, 2.3, 2.4), "a press after the second counts");
+        CHECK(final_press_counts(pointer != 0, 3.4, 3.5), "and so does any later one");
+    }
+    CHECK(!final_press_counts(true, 1.5, 3.0),
+          "a press that began too early does not count when it is let go late");
+
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create the question's context");
+    /* The question's first frame takes five seconds to draw, and the second click comes meanwhile. */
+    (void)draw_question(ui, true, 10.0);
+    nk_ui_focus(ui, 20u);
+    push_press(ui, true, true);
+    push_press(ui, true, false);
+    push_press(ui, false, true);
+    CHECK(draw_question(ui, true, 15.0) == 0u && draw_question(ui, true, 15.1) == 0u &&
+              draw_question(ui, true, 15.2) == 0u,
+          "a click made while a slow frame was drawn is not a late one");
+    push_press(ui, false, true);
+    CHECK(draw_question(ui, true, 15.9) == 0u, "the second counts from when the player can see it");
+    /* A screen reader's press is one like any other. */
+    CHECK(nk_ui_access_focus(ui, 20u, true), "a screen reader reaches the button");
+    CHECK(draw_question(ui, true, 15.95) == 0u, "its press waits too");
+    (void)draw_question(ui, true, 16.1);
+    CHECK(nk_ui_access_focus(ui, 20u, true) && draw_question(ui, true, 16.2) == 20u,
+          "and counts after the second");
+    /* Another question in its place, with the same button. */
+    nk_ui_open_page(ui);
+    push_press(ui, false, true);
+    CHECK(draw_question(ui, true, 16.3) == 0u, "another page's button starts afresh");
+    (void)draw_question(ui, true, 16.4);
+    push_press(ui, false, true);
+    CHECK(draw_question(ui, true, 16.5) == 0u, "for its own second");
+    (void)draw_question(ui, true, 17.5);
+    push_press(ui, false, true);
+    CHECK(draw_question(ui, true, 17.6) == 20u, "and works then");
+    /* A question that closed and opened again on one page. */
+    (void)draw_question(ui, false, 17.7);
+    (void)draw_question(ui, true, 17.8);
+    (void)draw_question(ui, true, 17.9);
+    nk_ui_focus(ui, 20u);
+    push_press(ui, false, true);
+    CHECK(draw_question(ui, true, 18.0) == 0u, "a question asked again waits again");
+    /* An early press is spent: it does not count later, and no other button gets it. */
+    for (pointer = 0; pointer < 20; ++pointer) {
+        CHECK(draw_question(ui, true, 18.1 + pointer / 10.0) == 0u, "an early press is spent");
+    }
+    /* A second question takes the first one's place on the same page, with a button of its own. */
+    nk_ui_focus(ui, 20u);
+    push_press(ui, true, true);
+    push_press(ui, true, false);
+    g_question_id = 30u;
+    CHECK(draw_question(ui, true, 20.1) == 0u && draw_question(ui, true, 20.2) == 0u,
+          "a click on the first question's button is not the next one's");
+    push_press(ui, true, true);
+    push_press(ui, true, false);
+    CHECK(draw_question(ui, true, 20.3) == 0u, "nor is the second click of a double click");
+    (void)draw_question(ui, true, 21.4);
+    push_press(ui, true, true);
+    push_press(ui, true, false);
+    CHECK(draw_question(ui, true, 21.5) == 30u, "after its own second it counts");
+    g_question_id = 20u;
+    /* A host that draws only when something changed says how late it is without a frame. */
+    nk_ui_open_page(ui);
+    (void)draw_question(ui, true, 21.6);
+    (void)draw_question(ui, true, 21.7);
+    nk_ui_focus(ui, 20u);
+    nk_ui_input_read(ui, 22.6);
+    push_press(ui, false, true);
+    CHECK(draw_question(ui, true, 25.0) == 0u, "no frame and no input for less than a second");
+    nk_ui_input_read(ui, 28.0);
+    push_press(ui, false, true);
+    CHECK(draw_question(ui, true, 28.1) == 20u, "after the second the first press counts");
+    /* The held look says that a press counts, so an early one does not have it. */
+    nk_ui_open_page(ui);
+    (void)draw_question(ui, true, 31.0);
+    (void)draw_question(ui, true, 31.1);
+    push_press(ui, true, true);
+    (void)draw_question(ui, true, 31.2);
+    CHECK(!nk_ui_pressed(ui, 20u), "an early press does not look like one that counts");
+    push_press(ui, true, false);
+    (void)draw_question(ui, true, 32.4);
+    push_press(ui, true, true);
+    (void)draw_question(ui, true, 32.5);
+    CHECK(nk_ui_pressed(ui, 20u), "a later one does");
+    /* nk_ui_finals_ready matches nk_ui_final_early against the clock the next event gets. */
+    CHECK(!nk_ui_finals_ready(NULL), "null context is not ready");
+    nk_ui_open_page(ui);
+    CHECK(nk_ui_finals_ready(ui), "a page with no final button is ready");
+    (void)draw_question(ui, true, 40.0);
+    CHECK(!nk_ui_finals_ready(ui), "first frame has not started the second");
+    (void)draw_question(ui, true, 40.5);
+    CHECK(!nk_ui_finals_ready(ui), "second frame starts the wait");
+    (void)draw_question(ui, true, 41.0);
+    CHECK(!nk_ui_finals_ready(ui), "before the second ends is not ready");
+    (void)draw_question(ui, true, 41.5);
+    CHECK(nk_ui_finals_ready(ui), "ready once the previous frame reaches the end of the second");
+    nk_ui_focus(ui, 20u);
+    push_press(ui, false, true);
+    CHECK(draw_question(ui, true, 42.0) == 20u, "a press pushed once ready counts");
+    /* nk_ui_input_read advances the press clock without another frame. */
+    nk_ui_open_page(ui);
+    (void)draw_question(ui, true, 50.0);
+    (void)draw_question(ui, true, 50.5);
+    CHECK(!nk_ui_finals_ready(ui), "still waiting before input_read advances");
+    nk_ui_input_read(ui, 51.5);
+    CHECK(nk_ui_finals_ready(ui), "ready once input_read reaches the end of the second");
+    /* A final button that disappeared on the last frame no longer blocks readiness. */
+    nk_ui_open_page(ui);
+    (void)draw_question(ui, true, 52.0);
+    CHECK(!nk_ui_finals_ready(ui), "newly drawn final button blocks readiness");
+    (void)draw_question(ui, false, 52.5);
+    CHECK(nk_ui_finals_ready(ui), "disappeared final button does not block readiness");
+    /* More than NK_UI_FINALS (8) on one page refuses presses and stays not ready. */
+    {
+        NkUiViewport viewport = {1280, 800, 1.0f, 100, 100, 0.0f, 0.0f};
+        size_t frame, k;
+        nk_ui_open_page(ui);
+        nk_ui_set_viewport(ui, &viewport);
+        for (frame = 0u; frame < 4u; ++frame) {   /* two seconds: the eight that have a place are ready by then */
+            nk_ui_begin(ui, 68.5 + 0.5 * (double)frame);
+            for (k = 0u; k < 9u; ++k) {
+                (void)nk_ui_button(ui, (NkUiId)(100u + k), "Final", NK_UI_BUTTON_FINAL);
+            }
+            (void)nk_ui_end(ui);
+        }
+        CHECK(!nk_ui_finals_ready(ui), "overflowed final list is not ready");
+        nk_ui_begin(ui, 71.5);
+        (void)nk_ui_end(ui);
+        CHECK(nk_ui_finals_ready(ui), "overflow clears once those buttons are gone");
+    }
     nk_ui_destroy(ui);
     return 1;
 }
@@ -1351,6 +1900,12 @@ static void push_leave(NkUi *ui) {
     nk_ui_push_event(ui, &event);
 }
 
+static void push_touch(NkUi *ui, NkUiInput *input, float x, float y, bool down) {
+    NkUiEvent events[4];
+    size_t count = nk_ui_input_touch(input, x, y, down, events, 4u);
+    for (size_t i = 0; i < count; ++i) nk_ui_push_event(ui, &events[i]);
+}
+
 /* Hover and pressed looks come from Clay's pointer state over the last layout.
    Hover is for the pointer only: a key hides it until the pointer moves, it
    clears when the pointer leaves the window, and it never moves focus. The
@@ -1405,6 +1960,42 @@ static int test_pointer_hover_and_press(void) {
     (void)draw_button_pair(ui, 10u, 0u);
     CHECK(!nk_ui_hovered(ui, 10u) && drew_fill(ui, 10u, theme->accent_dark),
           "leaving the window clears hover");
+    /* #6188, Retroid Pocket Duo: the next page has a button under the tap. */
+    NkUiInput input;
+    float x, y;
+    nk_ui_input_init(&input);
+    push_touch(ui, &input, 100, 10, true);
+    for (frame = 0; frame < 3; ++frame) {
+        CHECK(!draw_button_pair(ui, 10u, 0u) && nk_ui_pressed(ui, 11u), "held until lifted");
+    }
+    push_touch(ui, &input, 100, 10, false);
+    CHECK(draw_button_pair(ui, 10u, 0u) == 11u && nk_ui_focused(ui) == 11u, "tap fires and focuses");
+    for (frame = 0; frame < 3; ++frame) {
+        CHECK(!draw_button_pair(ui, 20u, 20u) && !nk_ui_hovered(ui, 21u) &&
+                  !nk_ui_pointer_at(ui, &x, &y), "no finger over the new page");
+    }
+    push_touch(ui, &input, 100, 10, true);
+    (void)draw_button_pair(ui, 20u, 0u);
+    nk_ui_cancel_press(ui);
+    (void)draw_button_pair(ui, 30u, 30u);
+    push_touch(ui, &input, 100, 10, false);
+    CHECK(!draw_button_pair(ui, 30u, 0u), "no click while the new page lays out");
+    CHECK(!draw_button_pair(ui, 30u, 0u) && !nk_ui_hovered(ui, 31u), "page changed during a tap");
+    push_touch(ui, &input, 10, 10, true);
+    push_touch(ui, &input, 10, 10, false);
+    push_touch(ui, &input, 100, 10, true);
+    CHECK(draw_button_pair(ui, 30u, 0u) == 30u && nk_ui_pressed(ui, 31u), "next touch owns the press");
+    NkUiEvent cancel = {0};
+    cancel.type = NK_UI_EV_POINTER;
+    cancel.x = 100;
+    cancel.y = 10;
+    cancel.finger = cancel.cancelled = true;
+    nk_ui_push_event(ui, &cancel);
+    CHECK(!draw_button_pair(ui, 30u, 0u) && !nk_ui_hovered(ui, 31u), "cancel cannot click");
+    push_touch(ui, &input, 10, 10, true);
+    (void)draw_button_pair(ui, 30u, 0u);
+    nk_ui_drop_input(ui);  /* The pause menu closes before the lift. */
+    CHECK(!nk_ui_pointer_held(ui) && !nk_ui_pointer_at(ui, &x, &y), "no finger on reopening");
     nk_ui_destroy(ui);
     return 1;
 }
@@ -1629,8 +2220,15 @@ static double g_scroll_now = 37.0;
 static const NkUiDrawList *g_scroll_list;
 /* Whether those frames float a modal card with one button (71) over the list. */
 static bool g_scroll_card;
+/* The row those frames give the focus, or 0: before the frame declares the rows, or after. */
+static NkUiId g_scroll_focus;
+static bool g_scroll_focus_first;
+/* How many rows the list has. */
+static NkUiId g_scroll_rows = 10u;
+/* The list's container; another id is another page's list. */
+static NkUiId g_scroll_id = 30u;
 
-/* Ten 44 px rows (ids 40 to 49) in a 100 px scroll container (id 30) at the
+/* Ten 44 px rows (g_scroll_rows, ids 40 to 49) in a 100 px scroll container (id 30) at the
    window's top left. Returns the row activated this frame, or 0. */
 static NkUiId draw_scroll_list(NkUi *ui, bool *wheel_left) {
     NkUiLayout root;
@@ -1648,13 +2246,15 @@ static NkUiId draw_scroll_list(NkUi *ui, bool *wheel_left) {
     list.direction = NK_UI_LAYOUT_COLUMN;
     list.scroll = true;
     nk_ui_begin(ui, g_scroll_now);
+    if (g_scroll_focus != 0u && g_scroll_focus_first) nk_ui_focus(ui, g_scroll_focus);
     if (wheel_left != NULL) *wheel_left = nk_ui_take_event(ui, NK_UI_EV_WHEEL, &dir);
     if (nk_ui_begin_container(ui, 1u, &root, NULL)) {
-        if (nk_ui_begin_container(ui, 30u, &list, NULL)) {
-            for (id = 40u; id < 50u; ++id) {
+        if (nk_ui_begin_container(ui, g_scroll_id, &list, NULL)) {
+            for (id = 40u; id < 40u + g_scroll_rows; ++id) {
                 if (nk_ui_button(ui, id, "Row", NK_UI_BUTTON_GROW |
                                  (g_scroll_card ? NK_UI_BUTTON_DISABLED : 0u))) activated = id;
             }
+            if (g_scroll_focus != 0u && !g_scroll_focus_first) nk_ui_focus(ui, g_scroll_focus);
             nk_ui_end_container(ui);
         }
         if (g_scroll_card && nk_ui_dialog_begin(ui, 70u, 200.0f)) {
@@ -1694,6 +2294,7 @@ static int test_scroll_container(void) {
     NkUi *ui;
     NkUiId activated = 0u;
     bool wheel_left = false;
+    float pressed_at;
     int frame;
     int top;
     memset(&config, 0, sizeof(config));
@@ -1750,13 +2351,14 @@ static int test_scroll_container(void) {
     CHECK(scroll_offset(ui) == 264.0f - NK_UI_FOCUS_RING_OUTSET,
           "row 46, in view but its ring cut at the top, scrolls just enough to show the ring");
 
-    /* A drag: held on row 47 and moved up 70 px, the list follows the pointer
-       and the release on the same row is no click. */
+    /* A drag: held on row 47 and moved up 70 px, the list follows the pointer from where
+       the press left it, and the release on the same row is no click. */
     push_pointer(ui, 50.0f, 80.0f, true);
     (void)draw_scroll_list(ui, NULL);
+    pressed_at = scroll_offset(ui);
     push_pointer(ui, 50.0f, 10.0f, true);
     activated = draw_scroll_list(ui, NULL);
-    CHECK(scroll_offset(ui) == 264.0f - NK_UI_FOCUS_RING_OUTSET + 70.0f,
+    CHECK(scroll_offset(ui) == pressed_at + 70.0f,
           "a drag scrolls the list with the pointer");
     push_pointer(ui, 50.0f, 10.0f, false);
     for (frame = 0; frame < 2 && activated == 0u; ++frame) activated = draw_scroll_list(ui, NULL);
@@ -1776,6 +2378,110 @@ static int test_scroll_container(void) {
     CHECK(drawn_text_top(ui, 45u) == top - 200 && scroll_offset(ui) == 200.0f,
           "a container starts where nk_ui_scroll_to asked");
     nk_ui_destroy(ui);
+
+    /* The same list on a page that takes another scrolling page's place (#5916): asked for
+       again on the second frame, it is still there. Clay's first layout of it can count its
+       content for the container that was in its place. */
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create third scroll context");
+    set_test_window(ui);
+    g_scroll_id = 31u;
+    (void)draw_scroll_list(ui, NULL);
+    (void)draw_scroll_list(ui, NULL);
+    g_scroll_id = 30u;
+    for (frame = 0; frame < 3; ++frame) {
+        nk_ui_scroll_to(ui, 30u, 200.0f);
+        (void)draw_scroll_list(ui, NULL);
+        CHECK(drawn_text_top(ui, 45u) == top - 200 && scroll_offset(ui) == 200.0f,
+              "a page that replaces a scrolling one starts where nk_ui_scroll_to asked");
+    }
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+/* A 200 x 300 scroll container (31) around a 100 px one (30) with ten rows, with `tail` px more in
+   the outer one than it has room for. Clay keeps its scroll containers in the order it first met
+   them, so a frame in which the outer box does not scroll yet (with_outer false) puts it last. */
+static unsigned g_nested_rows = 10u; /* 2 rows leave the inner box no room to scroll */
+static int g_nested_clicks;
+static void draw_nested_scroll(NkUi *ui, float tail, bool with_outer) {
+    NkUiLayout outer, inner;
+    NkUiId id;
+    memset(&outer, 0, sizeof(outer));
+    outer.width = (NkUiSizing){NK_UI_SIZE_FIXED, 200.0f, 0.0f, 0.0f};
+    outer.height = (NkUiSizing){NK_UI_SIZE_FIXED, 300.0f, 0.0f, 0.0f};
+    outer.direction = NK_UI_LAYOUT_COLUMN;
+    outer.scroll = with_outer;
+    inner = outer;
+    inner.height.value = 100.0f;
+    inner.scroll = true;
+    nk_ui_begin(ui, g_scroll_now);
+    if (nk_ui_begin_container(ui, 31u, &outer, NULL)) {
+        if (nk_ui_begin_container(ui, 30u, &inner, NULL)) {
+            for (id = 40u; id < 40u + g_nested_rows; ++id)
+                if (nk_ui_button(ui, id, "Row", NK_UI_BUTTON_GROW)) ++g_nested_clicks;
+            nk_ui_end_container(ui);
+        }
+        nk_ui_spacer(ui, 32u, (NkUiSizing){NK_UI_SIZE_FIXED, 10.0f, 0.0f, 0.0f},
+                     (NkUiSizing){NK_UI_SIZE_FIXED, 100.0f + tail, 0.0f, 0.0f});
+        nk_ui_end_container(ui);
+    }
+    (void)nk_ui_end(ui);
+}
+
+static float outer_offset(NkUi *ui) {
+    NkUiScrollState state;
+    return nk_ui_scroll_state(ui, 31u, &state) ? state.offset : -1.0f;
+}
+
+/* The innermost box under the pointer that can scroll takes the wheel and the drag, whether the box
+   around it has room (tail 400) or none (tail 0), and whichever of the two Clay met first. Over the
+   outer box alone, or over an inner one with no room, the outer one takes them. On Settings > Online and developer the page around the
+   list had no room and took both, so nothing moved.
+   MUTANT: Clay's own choice: the outer box takes them where it was met last.
+   MUTANT: the innermost box takes them whether it has room or not. */
+static int test_nested_scroll_containers(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    int round;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    for (round = 0; round < 4; ++round) {
+        const float tail = (round & 1) != 0 ? 400.0f : 0.0f;
+        const bool inner_first = (round & 2) != 0;
+        NkUi *ui = nk_ui_create(&config);
+        int frame;
+        CHECK(ui != NULL, "create nested scroll context");
+        set_test_window(ui);
+        for (frame = 0; frame < 3; ++frame) draw_nested_scroll(ui, tail, !inner_first);
+        for (frame = 0; frame < 3; ++frame) draw_nested_scroll(ui, tail, true);
+        push_wheel(ui, 50.0f, 50.0f, NK_UI_DIR_DOWN);
+        draw_nested_scroll(ui, tail, true);
+        CHECK(scroll_offset(ui) == 48.0f && outer_offset(ui) == 0.0f,
+              "the wheel over nested boxes scrolls the innermost one that can");
+        push_pointer(ui, 50.0f, 80.0f, true);
+        draw_nested_scroll(ui, tail, true);
+        push_pointer(ui, 50.0f, 50.0f, true);
+        draw_nested_scroll(ui, tail, true);
+        CHECK(scroll_offset(ui) == 78.0f && outer_offset(ui) == 0.0f, "and so does a drag");
+        push_pointer(ui, 50.0f, 50.0f, false);
+        draw_nested_scroll(ui, tail, true);
+        push_wheel(ui, 50.0f, 200.0f, NK_UI_DIR_DOWN);
+        draw_nested_scroll(ui, tail, true);
+        CHECK(outer_offset(ui) == (tail > 0.0f ? 48.0f : 0.0f),
+              "beside the inner box the outer one scrolls, if it can");
+        g_nested_rows = 2u;
+        for (frame = 0; frame < 2; ++frame) draw_nested_scroll(ui, tail, true);
+        nk_ui_scroll_to(ui, 31u, 0.0f);
+        draw_nested_scroll(ui, tail, true);
+        push_wheel(ui, 50.0f, 50.0f, NK_UI_DIR_DOWN);
+        draw_nested_scroll(ui, tail, true);
+        g_nested_rows = 10u;
+        CHECK(outer_offset(ui) == (tail > 0.0f ? 48.0f : 0.0f),
+              "over an inner box with no room the outer one scrolls, if it can");
+        nk_ui_destroy(ui);
+    }
     return 1;
 }
 
@@ -1852,6 +2558,9 @@ static int test_right_stick_scrolls(void) {
     return 1;
 }
 
+/* How many clicks the rows of the list in stick_page_frame took. */
+static int g_stick_page_clicks;
+
 /* A tab (20), a short scrolling box (32) and a scrolling page (31) that holds a scrolling list
    (30) and more buttons. */
 static void stick_page_frame(NkUi *ui) {
@@ -1874,7 +2583,9 @@ static void stick_page_frame(NkUi *ui) {
             if (!nk_ui_begin_container(ui, box[i].id, &layout, NULL)) break;
             if (box[i].id == 31u) continue; /* the list is inside the page */
             for (id = 0u; id < box[i].count; ++id) {
-                (void)nk_ui_button(ui, box[i].first + id, "Row", NK_UI_BUTTON_GROW);
+                if (nk_ui_button(ui, box[i].first + id, "Row", NK_UI_BUTTON_GROW) && i == 2) {
+                    ++g_stick_page_clicks;
+                }
             }
             nk_ui_end_container(ui);
         }
@@ -1997,6 +2708,534 @@ static int test_held_click_is_not_a_drag(void) {
     for (frame = 0; frame < 3 && activated == 0u; ++frame) activated = draw_scroll_list(ui, NULL);
     CHECK(activated == 0u, "a pointer that went past the slop while held was a drag, no click");
     nk_ui_destroy(ui);
+    return 1;
+}
+
+/* One frame of the scroll list 1/60 s after the last; counts what it activates. */
+static NkUiId glide_frame(NkUi *ui, int *clicks) {
+    NkUiId activated;
+    g_scroll_now += 1.0 / 60.0;
+    activated = draw_scroll_list(ui, NULL);
+    if (activated != 0u) ++*clicks;
+    return activated;
+}
+
+/* Presses at (x, y), slides to (to_x, to_y), lets go, and returns the clicks that made. */
+static int slide_clicks(NkUi *ui, float x, float y, float to_x, float to_y) {
+    int clicks = 0;
+    int frame;
+    push_pointer(ui, x, y, true);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, to_x, to_y, true);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, to_x, to_y, false);
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+    return clicks;
+}
+
+/* #5908: in a list that scrolls, a press is a drag only when the pointer scrolled something.
+   A slide across it, or a pull on a list already at that end, moves nothing and clicks; so
+   does a press under which the list moved by itself, and the drag goes on from there. */
+static int test_only_a_press_that_scrolled_is_a_drag(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUi *ui;
+    int clicks = 0;
+    int frame;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create slide context");
+    set_test_window(ui);
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+    CHECK(slide_clicks(ui, 50.0f, 20.0f, 62.0f, 20.0f) == 1 && scroll_offset(ui) == 0.0f,
+          "a slide across a row scrolls nothing and clicks once");
+    CHECK(slide_clicks(ui, 50.0f, 20.0f, 50.0f, 32.0f) == 1 && scroll_offset(ui) == 0.0f,
+          "a pull down on a list at its top scrolls nothing and clicks once");
+    CHECK(slide_clicks(ui, 50.0f, 32.0f, 50.0f, 20.0f) == 0 && scroll_offset(ui) > 11.5f,
+          "a pull up scrolls the list, which is no click");
+
+    /* The whole flick between two frames: the list had no frame to move in. */
+    nk_ui_scroll_to(ui, 30u, 88.0f);
+    for (frame = 0; frame < 200; ++frame) (void)glide_frame(ui, &clicks);
+    nk_ui_scroll_to(ui, 30u, 88.0f);
+    (void)glide_frame(ui, &clicks);
+    clicks = 0;
+    push_pointer(ui, 50.0f, 40.0f, true);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, 50.0f, 10.0f, true);
+    push_pointer(ui, 50.0f, 10.0f, false);
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+    CHECK(clicks == 0, "a flick between two frames is no click");
+
+    /* The list moves 10 px by itself under a held press (row 42, 88 to 132 px down). */
+    nk_ui_scroll_to(ui, 30u, 88.0f);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, 50.0f, 30.0f, true);
+    (void)glide_frame(ui, &clicks);
+    nk_ui_scroll_to(ui, 30u, 78.0f);
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+    CHECK(scroll_offset(ui) == 78.0f && !nk_ui_scrolled_by_player(ui, 30u),
+          "a held pointer at rest leaves the list where the page put it");
+    push_pointer(ui, 50.0f, 33.0f, true);
+    (void)glide_frame(ui, &clicks);
+    CHECK(scroll_offset(ui) == 75.0f && !nk_ui_scrolled_by_player(ui, 30u),
+          "the pointer's next 3 px move it from there, too little to be the player's scrolling");
+    push_pointer(ui, 50.0f, 33.0f, false);
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+    CHECK(clicks == 1, "a press the list moved under by itself still clicks, once");
+    push_pointer(ui, 50.0f, 60.0f, true);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, 50.0f, 48.0f, true);
+    (void)glide_frame(ui, &clicks);
+    CHECK(nk_ui_scrolled_by_player(ui, 30u), "a drag past the slop is the player's scrolling");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+/* A press at (x, y) held for `held` frames at the same point, let go, and what it activated. */
+static NkUiId still_click(NkUi *ui, float x, float y, int held, int *clicks) {
+    NkUiId acted = 0u;
+    NkUiId activated;
+    int frame;
+    push_pointer(ui, x, y, true);
+    for (frame = 0; frame < held; ++frame) {
+        if (glide_frame(ui, clicks) != 0u) return 0u;
+    }
+    push_pointer(ui, x, y, false);
+    for (frame = 0; frame < 3; ++frame) {
+        activated = glide_frame(ui, clicks);
+        if (activated != 0u) acted = activated;
+    }
+    return acted;
+}
+
+/* #5908: a press on a row the list's edge cuts leaves the list still until it is let go, or the
+   row would leave the pointer and the click with it. The release brings the row into view, on
+   the row or beside it; a drag does not, as the list is then where the player put it. */
+static int test_press_at_the_edge_moves_nothing(void) {
+    static const float heights[] = {1.0f, 5.0f, 9.0f, 50.0f, 91.0f, 95.0f, 99.0f};
+    static const int held[] = {1, 2, 3, 4, 12};
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUi *ui;
+    int clicks = 0;
+    int offset;
+    int frame;
+    size_t h;
+    size_t k;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create edge press context");
+    set_test_window(ui);
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+
+    /* Row 42 shows its top 12 px at the foot of the list. */
+    push_pointer(ui, 50.0f, 94.0f, true);
+    for (frame = 0; frame < 6; ++frame) {
+        (void)glide_frame(ui, &clicks);
+        CHECK(scroll_offset(ui) == 0.0f, "the press moves nothing while it is held");
+        CHECK(nk_ui_focused(ui) == 42u && nk_ui_pressed(ui, 42u), "and shows on the row it is on");
+    }
+    push_pointer(ui, 50.0f, 94.0f, false);
+    CHECK(glide_frame(ui, &clicks) == 42u, "a click held at the edge acts on its row");
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+    CHECK(clicks == 1 && scroll_offset(ui) == 32.0f + NK_UI_FOCUS_RING_OUTSET,
+          "once, and then the row is whole in view");
+
+    for (offset = 0; offset <= 340; offset += 4) {
+        for (h = 0u; h < sizeof(heights) / sizeof(heights[0]); ++h) {
+            for (k = 0u; k < sizeof(held) / sizeof(held[0]); ++k) {
+                const NkUiId row = 40u + (NkUiId)(((float)offset + heights[h]) / 44.0f);
+                nk_ui_scroll_to(ui, 30u, (float)offset);
+                (void)glide_frame(ui, &clicks);
+                clicks = 0;
+                CHECK(still_click(ui, 50.0f, heights[h], held[k], &clicks) == row && clicks == 1,
+                      "a still click acts once, on the row under it, wherever the list is");
+            }
+        }
+    }
+
+    /* Let go beside the list: no click, and the row that took the focus is shown. */
+    nk_ui_scroll_to(ui, 30u, 0.0f);
+    (void)glide_frame(ui, &clicks);
+    clicks = 0;
+    push_pointer(ui, 50.0f, 94.0f, true);
+    for (frame = 0; frame < 4; ++frame) (void)glide_frame(ui, &clicks);
+    push_pointer(ui, 400.0f, 94.0f, false);
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+    CHECK(clicks == 0 && nk_ui_focused(ui) == 42u &&
+              scroll_offset(ui) == 32.0f + NK_UI_FOCUS_RING_OUTSET,
+          "a press let go beside its row shows the row and does no more");
+
+    /* A drag from the cut row: the list goes with the pointer and nowhere else. */
+    nk_ui_scroll_to(ui, 30u, 0.0f);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, 50.0f, 94.0f, true);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, 50.0f, 79.0f, true);
+    for (frame = 0; frame < 20; ++frame) {
+        (void)glide_frame(ui, &clicks);
+        CHECK(scroll_offset(ui) == 15.0f, "a drag puts the list where the pointer takes it");
+    }
+    push_pointer(ui, 50.0f, 79.0f, false);
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+    CHECK(clicks == 0 && scroll_offset(ui) == 15.0f, "and it stays there when let go");
+
+    /* A key that moves the focus during the press shows the control it reaches. */
+    nk_ui_scroll_to(ui, 30u, 0.0f);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, 50.0f, 94.0f, true);
+    (void)glide_frame(ui, &clicks);
+    push_nav(ui, NK_UI_DIR_DOWN);
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+    CHECK(nk_ui_focused(ui) == 43u && scroll_offset(ui) == 76.0f + NK_UI_FOCUS_RING_OUTSET,
+          "a key during the press scrolls to the row it reaches");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+/* #5908: focus a page gives while a press is held (a value that hands it to its row) scrolls
+   nothing either, whether the control is declared yet in that frame or not. The release, or a
+   press the host cancels, brings it into view. */
+static int test_focus_given_under_a_press_waits(void) {
+    static const char *const ends[] = {"on its row", "beside it", "cancelled"};
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    char what[128];
+    int first;
+    int end;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    for (first = 0; first < 2; ++first) {
+        for (end = 0; end < 3; ++end) {
+            NkUi *ui = nk_ui_create(&config);
+            int clicks = 0;
+            int frame;
+            CHECK(ui != NULL, "create given focus context");
+            set_test_window(ui);
+            for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+            g_scroll_focus_first = first != 0;
+            g_scroll_focus = 42u;
+            push_pointer(ui, 50.0f, 94.0f, true);
+            for (frame = 0; frame < 6; ++frame) {
+                (void)glide_frame(ui, &clicks);
+                (void)snprintf(what, sizeof(what), "focus given %s the rows, held frame %d: the "
+                               "list stays (%.1f) and the press with it",
+                               first ? "before" : "after", frame, (double)scroll_offset(ui));
+                CHECK(scroll_offset(ui) == 0.0f && nk_ui_focused(ui) == 42u &&
+                          nk_ui_pressed(ui, 42u), what);
+            }
+            g_scroll_focus = 0u;
+            if (end == 2) {
+                nk_ui_cancel_press(ui);
+            } else {
+                push_pointer(ui, end == 0 ? 50.0f : 400.0f, 94.0f, false);
+            }
+            for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+            (void)snprintf(what, sizeof(what), "a press that ends %s clicks %s and shows the row",
+                           ends[end], end == 0 ? "once" : "nothing");
+            CHECK(clicks == (end == 0) && nk_ui_focused(ui) == 42u &&
+                      scroll_offset(ui) == 32.0f + NK_UI_FOCUS_RING_OUTSET, what);
+            nk_ui_destroy(ui);
+        }
+        /* A press that holds no control has no click to lose, and its release shows nothing: focus
+           given under it shows at once. So it is beside every control (0), and in a drag (1). */
+        for (end = 0; end < 2; ++end) {
+            NkUi *ui = nk_ui_create(&config);
+            int clicks = 0;
+            int frame;
+            CHECK(ui != NULL, "create given focus context");
+            set_test_window(ui);
+            for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+            push_pointer(ui, end == 0 ? 400.0f : 50.0f, 94.0f, true);
+            (void)glide_frame(ui, &clicks);
+            if (end == 1) {
+                push_pointer(ui, 50.0f, 84.0f, true);
+                (void)glide_frame(ui, &clicks);
+            }
+            CHECK(scroll_offset(ui) == (end == 0 ? 0.0f : 10.0f) && !nk_ui_pressed(ui, 42u),
+                  "the press holds no control");
+            g_scroll_focus_first = first != 0;
+            g_scroll_focus = 43u;
+            (void)glide_frame(ui, &clicks);
+            g_scroll_focus = 0u;
+            for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+            (void)snprintf(what, sizeof(what), "focus given %s the rows, under a press %s, shows "
+                           "at once (%.1f)", first ? "before" : "after",
+                           end == 0 ? "beside them" : "that became a drag",
+                           (double)scroll_offset(ui));
+            CHECK(nk_ui_focused(ui) == 43u && nk_ui_pointer_held(ui) &&
+                      scroll_offset(ui) == 76.0f + NK_UI_FOCUS_RING_OUTSET, what);
+            nk_ui_destroy(ui);
+        }
+    }
+    return 1;
+}
+
+/* A drag counts from where the pointer went down, whatever fell between two frames. */
+static int test_drag_starts_at_its_press(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUi *ui;
+    int clicks = 0;
+    int frame;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create drag start context");
+    set_test_window(ui);
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+
+    /* Pressed and moved before the first frame that saw the press. */
+    push_pointer(ui, 50.0f, 32.0f, true);
+    push_pointer(ui, 50.0f, 20.0f, true);
+    (void)glide_frame(ui, &clicks);
+    CHECK(scroll_offset(ui) == 12.0f && nk_ui_scrolled_by_player(ui, 30u),
+          "the list follows a pointer that moved in the frame of its press");
+    push_pointer(ui, 50.0f, 20.0f, false);
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+    CHECK(clicks == 0, "which is no click");
+
+    /* Pulled 30 px past the top, let go and pressed again between two frames: the new drag owes
+       nothing to the old one's pull. */
+    for (frame = 0; frame < 200; ++frame) (void)glide_frame(ui, &clicks);
+    nk_ui_scroll_to(ui, 30u, 0.0f);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, 50.0f, 20.0f, true);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, 50.0f, 50.0f, true);
+    (void)glide_frame(ui, &clicks);
+    CHECK(scroll_offset(ui) == 0.0f, "the list is at its top");
+    push_pointer(ui, 50.0f, 50.0f, false);
+    push_pointer(ui, 50.0f, 50.0f, true);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, 50.0f, 30.0f, true);
+    (void)glide_frame(ui, &clicks);
+    CHECK(scroll_offset(ui) == 20.0f, "a second press drags from where it went down");
+    push_pointer(ui, 50.0f, 30.0f, false);
+
+    /* Held at the end of the list while it becomes a row shorter, then let go and pressed again
+       between two frames: the new drag owes nothing to the end that is gone. */
+    for (frame = 0; frame < 200; ++frame) (void)glide_frame(ui, &clicks);
+    nk_ui_scroll_to(ui, 30u, 340.0f);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, 50.0f, 50.0f, true);
+    (void)glide_frame(ui, &clicks);
+    g_scroll_rows = 9u;
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+    CHECK(scroll_offset(ui) == 296.0f, "the shorter list is at its new end");
+    push_pointer(ui, 50.0f, 50.0f, false);
+    push_pointer(ui, 50.0f, 50.0f, true);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, 50.0f, 70.0f, true);
+    (void)glide_frame(ui, &clicks);
+    g_scroll_rows = 10u;
+    CHECK(scroll_offset(ui) == 276.0f, "and the second press moves it at once");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+/* A page and the list in it that open after a screen that had the list alone, so Clay met the
+   inner one first. A drag moves the innermost one with room all the same. What the page scrolls
+   to under a held press stays, and a slide is a drag exactly when it scrolled something. */
+static int test_nested_drag_follows_what_moves(void) {
+    static const float slides[] = {12.0f, -12.0f};
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUi *ui;
+    NkUiRect row;
+    size_t i;
+    int frame;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create nested drag context");
+    set_test_window(ui);
+    g_scroll_now = 300.0;
+    for (frame = 0; frame < 3; ++frame) (void)draw_scroll_list(ui, NULL);
+    for (frame = 0; frame < 3; ++frame) stick_page_frame(ui);
+    CHECK(nk_ui_element_rect(ui, 41u, &row), "the list has a second row");
+    push_pointer(ui, row.x + 20.0f, row.y + 20.0f, true);
+    for (frame = 0; frame < 3; ++frame) stick_page_frame(ui);
+    nk_ui_scroll_to(ui, 31u, 10.0f);
+    for (frame = 0; frame < 3; ++frame) stick_page_frame(ui);
+    CHECK(offset_of(ui, 31u, NULL) == 10.0f, "a held pointer leaves the page where it was put");
+    push_pointer(ui, row.x + 20.0f, row.y + 20.0f, false);
+    stick_page_frame(ui);
+
+    for (i = 0u; i < sizeof(slides) / sizeof(slides[0]); ++i) {
+        float list_at;
+        float page_at;
+        bool moved;
+        nk_ui_scroll_to(ui, 31u, 0.0f);
+        nk_ui_scroll_to(ui, 30u, 40.0f);
+        for (frame = 0; frame < 3; ++frame) stick_page_frame(ui);
+        list_at = offset_of(ui, 30u, NULL);
+        page_at = offset_of(ui, 31u, NULL);
+        g_stick_page_clicks = 0;
+        CHECK(nk_ui_element_rect(ui, 41u, &row), "the row is laid out");
+        push_pointer(ui, row.x + 20.0f, row.y + 20.0f, true);
+        stick_page_frame(ui);
+        push_pointer(ui, row.x + 20.0f, row.y + 20.0f + slides[i], true);
+        stick_page_frame(ui);
+        moved = offset_of(ui, 30u, NULL) != list_at || offset_of(ui, 31u, NULL) != page_at;
+        push_pointer(ui, row.x + 20.0f, row.y + 20.0f + slides[i], false);
+        for (frame = 0; frame < 3; ++frame) stick_page_frame(ui);
+        CHECK(g_stick_page_clicks == (moved ? 0 : 1),
+              "a slide is a drag when it scrolled something and a click when it did not");
+    }
+    g_scroll_now = 37.0;
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+/* A slide over nested boxes is measured on the box it scrolls: the inner one with ten rows, the
+   page around it when the inner one has two rows and no room, whichever Clay met first. So it is
+   no click, whether it fell between two frames or over some; one with nothing to scroll is.
+   MUTANT: measure the drag on the box Clay met last. */
+static int test_nested_slide_is_no_click(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    int round;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    for (round = 0; round < 16; ++round) {
+        const bool page_has_room = (round & 1) != 0;
+        const bool inner_first = (round & 2) != 0;
+        const bool inner_has_room = (round & 4) != 0;
+        const bool between_frames = (round & 8) != 0;
+        const bool scrolls = page_has_room || inner_has_room;
+        const float tail = page_has_room ? 400.0f : 0.0f;
+        NkUi *ui = nk_ui_create(&config);
+        char what[160];
+        int frame;
+        CHECK(ui != NULL, "create nested slide context");
+        set_test_window(ui);
+        g_nested_rows = inner_has_room ? 10u : 2u;
+        for (frame = 0; frame < 3; ++frame) draw_nested_scroll(ui, tail, !inner_first);
+        for (frame = 0; frame < 3; ++frame) draw_nested_scroll(ui, tail, true);
+        g_nested_clicks = 0;
+        push_pointer(ui, 50.0f, 40.0f, true);
+        if (!between_frames) draw_nested_scroll(ui, tail, true);
+        push_pointer(ui, 50.0f, 10.0f, true);
+        if (!between_frames) draw_nested_scroll(ui, tail, true);
+        (void)snprintf(what, sizeof(what), "a slide scrolls the box with room (page %d, inner %d, "
+                       "inner met first %d)", page_has_room, inner_has_room, inner_first);
+        CHECK(between_frames || (scroll_offset(ui) == (inner_has_room ? 30.0f : 0.0f) &&
+                                 outer_offset(ui) == (page_has_room && !inner_has_room ? 30.0f : 0.0f)),
+              what);
+        push_pointer(ui, 50.0f, 10.0f, false);
+        for (frame = 0; frame < 3; ++frame) draw_nested_scroll(ui, tail, true);
+        (void)snprintf(what, sizeof(what), "a slide is a click only with nothing to scroll (page %d, "
+                       "inner %d, inner met first %d, between two frames %d): %d", page_has_room,
+                       inner_has_room, inner_first, between_frames, g_nested_clicks);
+        g_nested_rows = 10u;
+        CHECK((g_nested_clicks == 0) == scrolls, what);
+        nk_ui_destroy(ui);
+    }
+    return 1;
+}
+
+/* Flicks the scroll list up by `step` px a frame and lets go. */
+static void fling_scroll_list(NkUi *ui, float step, int *clicks) {
+    int frame;
+    push_pointer(ui, 50.0f, 95.0f, true);
+    (void)glide_frame(ui, clicks);
+    for (frame = 1; frame <= 3; ++frame) {
+        push_pointer(ui, 50.0f, 95.0f - step * (float)frame, true);
+        (void)glide_frame(ui, clicks);
+    }
+    push_pointer(ui, 50.0f, 95.0f - step * 3.0f, false);
+    (void)glide_frame(ui, clicks);
+}
+
+/* #5908: a tap on a list that still glides only stops it, lifted at once or later. A press
+   beside the list acts and leaves it gliding, and so does one on a list that has come to rest
+   at its end. */
+static int test_press_during_a_glide_only_stops_it(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    int held;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    for (held = 0; held < 2; ++held) {
+        NkUi *ui = nk_ui_create(&config);
+        NkUiId focused;
+        float at;
+        int clicks = 0;
+        int frame;
+        CHECK(ui != NULL, "create glide context");
+        set_test_window(ui);
+        for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+        /* #6188: a finger leaves, but its flick still moves the list. */
+        NkUiInput input;
+        float x, y;
+        nk_ui_input_init(&input);
+        for (frame = 0; frame <= 3; ++frame) {
+            push_touch(ui, &input, 50, 95 - 20 * frame, true);
+            (void)glide_frame(ui, &clicks);
+        }
+        push_touch(ui, &input, 50, 35, false);
+        (void)glide_frame(ui, &clicks);
+        CHECK(!nk_ui_pointer_at(ui, &x, &y) && nk_ui_scroll_in_motion(ui) && !clicks,
+              "no hover or click after a flick");
+        nk_ui_scroll_to(ui, 30u, 0.0f);
+        (void)glide_frame(ui, &clicks);
+        fling_scroll_list(ui, 20.0f, &clicks);
+        CHECK(clicks == 0 && nk_ui_scroll_in_motion(ui), "a flick leaves the list gliding");
+        focused = nk_ui_focused(ui);
+        at = scroll_offset(ui);
+        push_pointer(ui, 50.0f, 50.0f, true);
+        if (held) (void)glide_frame(ui, &clicks);
+        CHECK(!nk_ui_pressed(ui, nk_ui_focused(ui)), "the press shows on no control");
+        push_pointer(ui, 50.0f, 50.0f, false);
+        for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+        CHECK(clicks == 0 && nk_ui_focused(ui) == focused, "a tap on a gliding list presses nothing");
+        CHECK(scroll_offset(ui) == at && !nk_ui_scroll_in_motion(ui), "and stops it where it was");
+        CHECK(slide_clicks(ui, 50.0f, 50.0f, 50.0f, 50.0f) == 1, "the next tap clicks");
+
+        /* A list flung into its end is at rest there. */
+        nk_ui_scroll_to(ui, 30u, 250.0f);
+        (void)glide_frame(ui, &clicks);
+        fling_scroll_list(ui, 28.0f, &clicks);
+        for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+        CHECK(scroll_offset(ui) == 340.0f && !nk_ui_scroll_in_motion(ui), "the list is at its end");
+        CHECK(slide_clicks(ui, 50.0f, 50.0f, 50.0f, 50.0f) == 1, "a tap there clicks at once");
+
+        /* The card's button floats beside the list, which glides on under its press. */
+        {
+            NkUiRect card;
+            nk_ui_scroll_to(ui, 30u, 0.0f);
+            (void)glide_frame(ui, &clicks);
+            fling_scroll_list(ui, 20.0f, &clicks);
+            g_scroll_card = true;
+            for (frame = 0; frame < 2; ++frame) (void)glide_frame(ui, &clicks);
+            CHECK(nk_ui_element_rect(ui, 71u, &card) && card.x > 200.0f &&
+                  nk_ui_scroll_in_motion(ui), "the card's button is beside the gliding list");
+            clicks = 0;
+            push_pointer(ui, card.x + 4.0f, card.y + 4.0f, true);
+            (void)glide_frame(ui, &clicks);
+            push_pointer(ui, card.x + 4.0f, card.y + 4.0f, false);
+            CHECK(glide_frame(ui, &clicks) == 71u, "a press beside a gliding list acts");
+            CHECK(nk_ui_scroll_in_motion(ui), "and the list glides on");
+            g_scroll_card = false;
+        }
+        /* Launcher cards share a scroll container id (#4817). */
+        nk_ui_open_page(ui);
+        (void)glide_frame(ui, &clicks);
+        CHECK(scroll_offset(ui) == 0.0f && !nk_ui_scroll_in_motion(ui),
+              "the next page opens at the top without the old page's glide");
+        nk_ui_destroy(ui);
+    }
     return 1;
 }
 
@@ -2466,6 +3705,203 @@ static int test_tab_rule_slides(void) {
     return 1;
 }
 
+/* One frame of a page with a line of text, a "-" button named by its row, a switch, a pointer
+   part inside a control, a disabled button and a tab bar. Returns the control activated. */
+static NkUiId draw_access_page(NkUi *ui) {
+    static const NkUiSection sections[] = {{"Library", true, 21u, 0u}, {"About", false, 22u, 0u}};
+    NkUiLayout page = {0};
+    NkUiId activated = 0u;
+    page.width = page.height = (NkUiSizing){NK_UI_SIZE_GROW, 0.0f, 0.0f, 0.0f};
+    page.direction = NK_UI_LAYOUT_COLUMN;
+    nk_ui_begin(ui, 37.0);
+    if (nk_ui_begin_container(ui, 1u, &page, NULL)) {
+        NkUiLayout row = {0};
+        (void)nk_ui_section_tabs(ui, 20u, sections, 2u, 60.0f);
+        nk_ui_label(ui, 2u, "Two\nlines", 0, 16);
+        if (nk_ui_button(ui, 3u, "-", 0u)) activated = 3u;
+        nk_ui_access_set(ui, 3u, "Volume");
+        nk_ui_access_add(ui, 3u, NULL);
+        nk_ui_access_add(ui, 3u, "80%");
+        if (nk_ui_toggle(ui, 4u, NULL, true, 0u)) activated = 4u;
+        nk_ui_access_set(ui, 4u, "VSync");
+        row.width = row.height = (NkUiSizing){NK_UI_SIZE_FIT, 0.0f, 0.0f, 0.0f};
+        nk_ui_register_button(ui, 5u, 0u);
+        if (nk_ui_begin_container(ui, 5u, &row, NULL)) {
+            nk_ui_label(ui, 6u, "Drawn", 0, 16);
+            nk_ui_register_button(ui, 7u, NK_UI_BUTTON_POINTER_ONLY);
+            if (nk_ui_begin_container(ui, 7u, &row, NULL)) {
+                nk_ui_label(ui, 8u, "<", 0, 16);
+                nk_ui_end_container(ui);
+            }
+            nk_ui_label(ui, 9u, "words", 0, 16);
+            nk_ui_end_container(ui);
+        }
+        (void)nk_ui_button(ui, 10u, "Remove", NK_UI_BUTTON_DISABLED);
+        nk_ui_end_container(ui);
+    }
+    (void)nk_ui_end(ui);
+    return activated;
+}
+
+/* What a screen reader is told of a frame (#2748): each control with its role, words, state
+   and place, the text around them, and nothing of a control's own pointer parts. */
+static int test_access_list(void) {
+    static const struct {
+        NkUiId id;
+        NkUiAccessRole role;
+        bool enabled;
+        bool on;
+        const char *words;
+    } wanted[] = {
+        {21u, NK_UI_ACCESS_TAB, true, true, "Library"},
+        {22u, NK_UI_ACCESS_TAB, true, false, "About"},
+        {2u, NK_UI_ACCESS_TEXT, true, false, "Two lines"},
+        {3u, NK_UI_ACCESS_BUTTON, true, false, "Volume, 80%"},
+        {4u, NK_UI_ACCESS_SWITCH, true, true, "VSync"},
+        {5u, NK_UI_ACCESS_BUTTON, true, false, "Drawn, words"},
+        {10u, NK_UI_ACCESS_BUTTON, false, false, "Remove"},
+    };
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUiAccessItem item;
+    NkUi *ui;
+    char words[64];
+    size_t i;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create access list context");
+    set_test_window(ui);
+    CHECK(nk_ui_access_count(ui) == 0u && !nk_ui_access_item(ui, 0u, &item),
+          "nothing is listed before the first frame");
+    (void)draw_access_page(ui);
+    CHECK(nk_ui_access_count(ui) == sizeof(wanted) / sizeof(wanted[0]), "every item is listed once");
+    for (i = 0u; i < sizeof(wanted) / sizeof(wanted[0]); ++i) {
+        CHECK(nk_ui_access_item(ui, i, &item) && item.id == wanted[i].id &&
+              item.role == wanted[i].role && item.enabled == wanted[i].enabled &&
+              item.on == wanted[i].on, "an item has its control's role and state");
+        CHECK(nk_ui_access_words(ui, i, words, sizeof(words)) == strlen(wanted[i].words) &&
+              strcmp(words, wanted[i].words) == 0, "an item has its control's words");
+        CHECK(item.rect.w > 0.0f && item.rect.h > 0.0f, "an item has a place");
+    }
+    CHECK(!nk_ui_access_item(ui, i, &item), "the list ends");
+    CHECK(nk_ui_access_words(ui, 3u, words, 9u) == 11u && strcmp(words, "Volume, ") == 0,
+          "words cut to fit say how long they are");
+
+    CHECK(!nk_ui_access_focus(ui, 10u, true) && !nk_ui_access_focus(ui, 99u, true),
+          "a disabled or missing control is not pressed");
+    CHECK(nk_ui_access_focus(ui, 4u, false) && nk_ui_focused(ui) == 4u &&
+          draw_access_page(ui) == 0u, "focus alone presses nothing");
+    CHECK(nk_ui_access_focus(ui, 3u, true) && draw_access_page(ui) == 3u &&
+          nk_ui_focused(ui) == 3u, "a press activates the control once");
+    CHECK(draw_access_page(ui) == 0u, "and only once");
+    nk_ui_destroy(ui);
+
+    config.host = NK_UI_HOST_OVERLAY;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create overlay access context");
+    set_test_window(ui);
+    (void)draw_access_page(ui);
+    CHECK(nk_ui_access_count(ui) == 0u, "the in-game overlay keeps no list");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+/* A press belongs to the control it was made on, whatever moves the focus before the next frame
+   takes it: another request from a screen reader, or a key that was already queued. */
+static int test_access_press_keeps_its_control(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUiEvent enter;
+    NkUiEvent down;
+    NkUi *ui;
+    int frame;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    memset(&enter, 0, sizeof(enter));
+    enter.type = NK_UI_EV_ACTIVATE;
+    enter.down = true;
+    memset(&down, 0, sizeof(down));
+    down.type = NK_UI_EV_NAV;
+    down.dir = NK_UI_DIR_DOWN;
+    down.down = true;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create access press context");
+    set_test_window(ui);
+
+    (void)draw_access_page(ui);
+    nk_ui_push_event(ui, &down);
+    CHECK(nk_ui_access_focus(ui, 3u, true) && draw_access_page(ui) == 0u &&
+          draw_access_page(ui) == 3u,
+          "a move that waits for the first layout does not take the press along");
+    for (frame = 0; frame < 2; ++frame) (void)draw_access_page(ui);
+
+    CHECK(nk_ui_access_focus(ui, 3u, true) && nk_ui_access_focus(ui, 4u, false) &&
+          draw_access_page(ui) == 3u && nk_ui_focused(ui) == 4u,
+          "a press stays with its control when the focus is set elsewhere");
+    CHECK(nk_ui_access_focus(ui, 3u, false) && draw_access_page(ui) == 0u, "back on the first");
+    nk_ui_push_event(ui, &enter);
+    CHECK(nk_ui_access_focus(ui, 4u, false) && draw_access_page(ui) == 3u,
+          "and so does a key's press that was queued before");
+    CHECK(nk_ui_access_focus(ui, 3u, false) && draw_access_page(ui) == 0u, "back again");
+    nk_ui_push_event(ui, &down);
+    nk_ui_push_event(ui, &enter);
+    CHECK(nk_ui_access_focus(ui, 3u, false) && draw_access_page(ui) == 4u &&
+          nk_ui_focused(ui) == 3u, "a key's press after a queued move is where the move went");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+/* A control's place is the part its scroll container shows, and none when it is scrolled out. */
+static int test_access_place_is_cut_by_the_scroller(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUiAccessItem item[3];
+    NkUi *ui;
+    size_t i;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create access cut place context");
+    set_test_window(ui);
+    for (i = 0u; i < 2u; ++i) (void)draw_clipped_column(ui);
+    for (i = 0u; i < 3u; ++i) {
+        CHECK(nk_ui_access_item(ui, i, &item[i]) && item[i].id == 20u + i, "a row is listed");
+    }
+    CHECK(item[0].rect.h > 0.0f && item[1].rect.h > 0.0f && item[1].rect.h < item[0].rect.h &&
+          fabsf(item[1].rect.y + item[1].rect.h - 50.0f) < 0.01f, "a row is cut at the list's edge");
+    CHECK(item[2].rect.w == 0.0f && item[2].rect.h == 0.0f, "a row scrolled out has no place");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+/* Words are cut before a whole UTF-8 character, never inside one. */
+static int test_access_words_cut_on_a_character(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUi *ui;
+    char words[8];
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create access cut context");
+    set_test_window(ui);
+    nk_ui_begin(ui, 37.0);
+    (void)nk_ui_button(ui, 3u, "a\xE3\x81\x82\xE3\x81\x84", 0u);
+    (void)nk_ui_end(ui);
+    CHECK(nk_ui_access_words(ui, 0u, words, 8u) == 7u && strlen(words) == 7u, "both fit");
+    CHECK(nk_ui_access_words(ui, 0u, words, 7u) == 7u && strcmp(words, "a\xE3\x81\x82") == 0,
+          "a split character goes whole");
+    CHECK(nk_ui_access_words(ui, 0u, words, 5u) == 7u && strcmp(words, "a\xE3\x81\x82") == 0,
+          "a whole one stays");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
 /* How long a host may wait before the next frame: until the waves' next 30 Hz
    step while they play (the launcher waited 50 ms, so they stepped at 20 Hz),
    one display frame while something moves, the idle wait otherwise and under
@@ -2487,7 +3923,17 @@ static int test_wait_follows_motion(void) {
     CHECK(nk_ui_wait_s(ui, 40.0, 0.05) == 0.05, "nothing moving: the idle wait");
     nk_ui_begin(ui, 40.01);
     CHECK(nk_ui_waves_element(ui, 9u, (NkUiRect){0.0f, 0.0f, 64.0f, 64.0f}, 0u), "queue the waves");
-    CHECK(nk_ui_end(ui) != NULL, "draw a frame with the waves");
+    const NkUiDrawList *list = nk_ui_end(ui);
+    CHECK(list && list->ncmd == 1, "draw a frame with the waves");
+    NkUiWavePalette palette;
+    NkUiWavesCommand plain;
+    uint8_t a[64 * 64 * 4], b[sizeof(a)];
+    CHECK(nk_ui_waves_palette(0, &palette), "library palette");
+    nk_ui_waves_command(40, 64, 64, &palette, &plain);
+    CHECK(!memcmp(&plain, list->cmd[0].custom, sizeof(plain)), "unchanged level zero command");
+    CHECK(nk_ui_waves_render_rgba(&palette, 40, 64, 64, a, 256) &&
+          nk_ui_waves_render_command(list->cmd[0].custom, 64, 64, b, 256) &&
+          !memcmp(a, b, sizeof(a)), "unchanged level zero pixels");
     CHECK(fabs(nk_ui_wait_s(ui, 40.01, 0.05) - (1201.0 / 30.0 - 40.01)) < 1e-9,
           "the waves: until their next 30 Hz step");
     CHECK(nk_ui_wait_s(ui, 40.01, 0.01) == 0.01, "never past the idle wait");
@@ -2498,13 +3944,36 @@ static int test_wait_follows_motion(void) {
     CHECK(nk_ui_wait_s(ui, 40.01, 0.05) == 0.05, "Reduce motion holds the waves: the idle wait");
     prefs.reduce_motion = false;
     nk_ui_set_prefs(ui, &prefs);
+    for (frame = 2; frame < 120; ++frame) {
+        nk_ui_begin(ui, 40.0 + (frame + 0.5) / 120.0);
+        CHECK(nk_ui_waves_element(ui, 9u, (NkUiRect){0, 0, 64, 64}, 0), "waves at 120 Hz");
+        list = nk_ui_end(ui);
+        nk_ui_waves_command((1200 + frame / 4) * NK_UI_MOTION_WAVE_FRAME, 64, 64, &palette, &plain);
+        CHECK(list && list->ncmd == 1 && !memcmp(&plain, list->cmd[0].custom, sizeof(plain)),
+              "120 Hz redraws reuse each 30 Hz wave command");
+    }
     nk_ui_focus(ui, 81u);
     for (frame = 0; frame < 3; ++frame) (void)draw_ring_pair(ui, 41.0 + frame * 0.01);
     nk_ui_focus(ui, 82u);
     (void)draw_ring_pair(ui, 41.05);
     (void)draw_ring_pair(ui, 41.06);
     CHECK(nk_ui_in_motion(ui) && nk_ui_wait_s(ui, 41.06, 0.05) == NK_UI_MOTION_FRAME,
-          "a ring still moving: one display frame");
+          "a ring still moving: one display frame, 60 Hz while the display's rate is not known");
+    {
+        /* The last frame began at 41.06: the wait is what drawing left of the display's frame. */
+        static const double rate[] = {60.0, 120.0};
+        size_t i;
+        for (i = 0; i < 2u; ++i) {
+            const double period = 1.0 / rate[i];
+            nk_ui_set_frame_period(ui, period);
+            CHECK(fabs(nk_ui_wait_s(ui, 41.06, 0.05) - period) < 1e-9, "a whole frame at its start");
+            CHECK(fabs(nk_ui_wait_s(ui, 41.065, 0.05) - (period - 0.005)) < 1e-9,
+                  "drawing took 5 ms: only the rest of the frame");
+            CHECK(nk_ui_wait_s(ui, 41.08, 0.05) == 0.0, "drawing took longer than a frame: no wait");
+        }
+        nk_ui_set_frame_period(ui, 0.0);
+        CHECK(nk_ui_wait_s(ui, 41.06, 0.05) == NK_UI_MOTION_FRAME, "an unknown rate is 60 Hz");
+    }
     nk_ui_destroy(ui);
     return 1;
 }
@@ -4057,27 +5526,38 @@ int main(int argc, char **argv) {
     if (!test_no_platform_headers() || !test_theme_tokens() || !test_scale_model() ||
         !test_text_size_scales_type_only() ||
         !test_wrapped_lines_fit_their_box() || !test_text_break_keeps_every_line_in_its_box() ||
+        !test_text_clamp_cuts_a_long_word() ||
         !test_word_measure_reads_a_bounded_context() ||
         !test_explicit_ui_scale_values() || !test_typed_prefs_and_events() ||
         !test_theme_access() || !test_overlay_rejects_waves() ||
+        !test_waves_rest_without_input() ||
         !test_container_return_contract() || !test_backend_declarations() ||
         !test_rounding_edges() || !test_progress_sweep() || !test_focused_button_activation() ||
         !test_input_waits_for_a_new_screen_layout() ||
         !test_click_needs_press_and_release_on_one_control() ||
-        !test_control_owns_horizontal() || !test_wave_caps() ||
+        !test_final_button_waits() || !test_control_owns_horizontal() || !test_wave_caps() ||
+        !test_wave_picture() ||
         !test_image_decode() || !test_image_decode_bounds() ||
         !test_image_resample_wide_average() || !test_image_command() ||
         !test_draw_list_digest() || !test_app_icon() ||
         !test_display_text_rules() || !test_list_lines() || !test_layout_error_kinds() ||
         !test_layout_errors_reported() || !test_pointer_hover_and_press() ||
-        !test_pointer_respects_clip() || !test_scroll_container() || !test_right_stick_scrolls() ||
+        !test_pointer_respects_clip() || !test_scroll_container() || !test_nested_scroll_containers() ||
+        !test_right_stick_scrolls() ||
         !test_right_stick_picks_its_container() ||
         !test_held_click_is_not_a_drag() ||
+        !test_only_a_press_that_scrolled_is_a_drag() ||
+        !test_press_at_the_edge_moves_nothing() || !test_focus_given_under_a_press_waits() ||
+        !test_drag_starts_at_its_press() ||
+        !test_nested_drag_follows_what_moves() || !test_nested_slide_is_no_click() ||
+        !test_press_during_a_glide_only_stops_it() ||
         !test_draw_clips_nest() || !test_draw_text_runs_reused() ||
         !test_modal_card_floats() || !test_dialog_draws_over_page_scroll_bar() ||
         !test_focus_ring_floats() ||
         !test_focus_ring_moves() || !test_focus_ring_waits_for_keys_after_touch() ||
         !test_prompt_bar_is_tappable_in_touch_mode() || !test_hover_fill_eases() || !test_switch_slides() || !test_tab_rule_slides() ||
+        !test_access_list() || !test_access_press_keeps_its_control() ||
+        !test_access_place_is_cut_by_the_scroller() || !test_access_words_cut_on_a_character() ||
         !test_wait_follows_motion() || !test_art_fades_in() ||
         !test_backdrop_rests_and_fades() ||
         !test_layout_debug() || !test_pointer_state_once_a_frame() ||

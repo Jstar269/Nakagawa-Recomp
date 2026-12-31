@@ -6,6 +6,8 @@ package io.github.jstar269.nakagawa;
 import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
@@ -17,6 +19,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 /**
@@ -34,9 +37,9 @@ final class TitleLibrary {
     /** The launcher's session file, up to first_frame. Only the launcher draws the notice.
      * Ignore partial and oversized lines just as player_read_boot_events does. */
     static final class Startup {
+        // Not SEMANTIC_BOUNDARY: the runtime writes it for an error it returns to the game too.
         private static final Pattern STOP = Pattern.compile(
-                "[ \\t]*SEMANTIC_BOUNDARY: [A-Za-z0-9_-]{1,95}([:;].*)?"
-                + "|BOOT_EVENT phase=stop reason=semantic-boundary boundary=[a-z0-9-]{1,95}"
+                "BOOT_EVENT phase=stop reason=semantic-boundary boundary=[a-z0-9-]{1,95}"
                 + "( issue=[1-9][0-9]{0,3})?");
         // gui.c emits one of these two records, optionally timestamped by the shared writer.
         private static final Pattern FRAME = Pattern.compile(
@@ -79,8 +82,12 @@ final class TitleLibrary {
     private TitleLibrary() {
     }
 
-    /** The library named by {@code library}, or null when it may not be loaded. */
-    static Choice resolve(String library, String nativeLibraryDir, String filesDir) {
+    /**
+     * The library named by {@code library}, or null when it may not be loaded. {@code failure}
+     * takes the exception when it could not be looked at.
+     */
+    static Choice resolve(String library, String nativeLibraryDir, String filesDir,
+                          Consumer<Exception> failure) {
         if (library == null || library.isEmpty() || library.indexOf('\0') >= 0) return null;
         try {
             File libDir = real(new File(nativeLibraryDir));
@@ -97,6 +104,7 @@ final class TitleLibrary {
             if (libDir.equals(file.getParentFile())) return bundled(file, libDir);
             return inFolder(file.getPath(), ANY_NAME, filesDir, true) ? new Choice(file.getPath(), "") : null;
         } catch (IOException | SecurityException | InvalidPathException e) {
+            failure.accept(e);
             return null;
         }
     }
@@ -105,23 +113,28 @@ final class TitleLibrary {
      * The variables the launcher sets for a title: every name launch_start_child and
      * nk_launch_format_input_profile_env in src/core/nk_launch.c put in a launch's environment
      * (tools/test_android_build.py keeps the two lists the same), with the status files
-     * nk_platform_spawn_process_at_priority in src/core/nk_platform_posix.c adds.
+     * nk_platform_spawn_process_at_priority in src/core/nk_platform_posix.c adds. The names that
+     * record a session are left out: only a PC's launcher offers that.
      */
     private static final Set<String> LAUNCH_VARIABLES = Collections.unmodifiableSet(new HashSet<>(
             Arrays.asList(
                     "NK_INPUT_PROFILE", "PSP_ISO", "PSP_VFPU_TABLES", "SDL_VIDEODRIVER",
                     "SDL_VIDEO_DRIVER", "SR_ACE", "SR_ACE_LOAD_AUTO", "SR_ACE_REPORT",
-                    "SR_ADHOC_ENABLED", "SR_ADHOC_OFF_FILE", "SR_ADHOC_PORT_OFFSET",
-                    "SR_ADHOC_SERVER", "SR_BOOT_EVENT_FILE", "SR_BOOT_PATH", "SR_CHEATS",
-                    "SR_CHEATS_CHOICES", "SR_CHEATS_FILE", "SR_CODE_CAPTURE", "SR_DATAROOT",
-                    "SR_DEBUG", "SR_DEVELOPER_MODE", "SR_DISC_ID", "SR_EXPERIMENTAL_60HZ",
-                    "SR_FONTDIR", "SR_FPS_CAP", "SR_FSDIR", "SR_FULLSCREEN", "SR_GAME_TITLE",
+                    "SR_ADHOC_BUILD", "SR_ADHOC_CROSS_PLAY", "SR_ADHOC_ENABLED", "SR_ADHOC_NAME_MARK",
+                    "SR_ADHOC_OFF_FILE", "SR_ADHOC_ROOM_TAG",
+                    "SR_ADHOC_PORT_OFFSET", "SR_ADHOC_SERVER", "SR_BOOT_EVENT_FILE", "SR_BOOT_PATH", "SR_CHEATS",
+                    "SR_CHEATS_CHOICES", "SR_CHEATS_FILE", "SR_CODE_CAPTURE", "SR_CONFIRM_BUTTON", "SR_DATAROOT",
+                    "SR_DEBUG", "SR_DEVELOPER_MODE", "SR_DISC_DIGEST", "SR_DISC_ID", "SR_EXPERIMENTAL_60HZ",
+                    "SR_FAST_FORWARD_SPEED", "SR_FONTDIR", "SR_FPS_CAP", "SR_FSDIR", "SR_FULLSCREEN",
+                    "SR_GAME_LANGUAGE", "SR_GAME_TITLE",
                     "SR_GLYPHS", "SR_GPU_GE", "SR_GUEST_MEMORY_CHANNEL",
-                    "SR_HEADLESS_ACCEPT_PRESENTED_FRAMES", "SR_HIGH_CONTRAST_FOCUS",
+                    "SR_HDR", "SR_HEADLESS_ACCEPT_PRESENTED_FRAMES", "SR_HIGH_CONTRAST_FOCUS",
                     "SR_HOST_TIME_ZONE", "SR_LAUNCHER_DISPLAY_BOUNDS", "SR_LOCAL_PLAY_HOST",
-                    "SR_LOOSE_CONTENT_ROOTS", "SR_MASTER_VOLUME", "SR_MEMSTICK", "SR_MODULE_DIR",
-                    "SR_MOVIE_UPSCALE", "SR_NICKNAME", "SR_PRESENT_SCALING", "SR_PRESENT_UPSCALE",
-                    "SR_REDUCE_MOTION", "SR_RESOLUTION_SCALE", "SR_SAVES_CLAIMS", "SR_SMART_2D",
+                    "SR_LOOSE_CONTENT_ROOTS", "SR_LOW_LATENCY", "SR_MASTER_VOLUME", "SR_MEMSTICK",
+                    "SR_MODULE_DIR", "SR_MOVIE_CAPTIONS", "SR_MOVIE_UPSCALE", "SR_NICKNAME",
+                    "SR_OFFLINE_FILE", "SR_PAUSE_IN_BACKGROUND",
+                    "SR_PRESENT_SCALING", "SR_PRESENT_UPSCALE", "SR_REDUCE_MOTION",
+                    "SR_RENDER_SCALE_NOT_KEPT", "SR_RESOLUTION_SCALE", "SR_SAVES_CLAIMS", "SR_SMART_2D",
                     "SR_TEX_DUMP", "SR_TEX_REPLACE", "SR_TEX_SCALE", "SR_UI_ROOT",
                     "SR_USER_DATA_ROOT", "SR_VIDEO", "SR_VSYNC", "SR_WINDOW_REQUIRED")));
 
@@ -241,12 +254,20 @@ final class TitleLibrary {
     }
 
     /**
+     * Why a title did not start: written after its exit status 127, for the launcher's details
+     * (player_early_exit_details in src/player/player_state.c). Its library did not load; the
+     * library has no entry; its process ID could not be recorded; the launcher stopped it before
+     * it had a process; the launcher did not give it the shared Memory Stick's lock.
+     */
+    enum StartFailure { LIBRARY, ENTRY, PROCESS, STOPPED, STICK }
+
+    /**
      * Records {@code status} in {@code path} as nk_android_title.c does: written to a temporary
      * name, then renamed, so the launcher never reads a partial number. The temporary file is
      * always a new one: a link or file left at its name is removed, never written through.
-     * Returns whether it is recorded.
+     * Returns whether it is recorded; {@code failure} takes the exception that stopped it.
      */
-    static boolean writeStatus(String path, int status) {
+    static boolean writeStatus(String path, int status, StartFailure reason, Consumer<Exception> failure) {
         try {
             Path temp = Paths.get(path + ".tmp");
             if (Files.isSymbolicLink(temp) || Files.isRegularFile(temp, LinkOption.NOFOLLOW_LINKS)) {
@@ -254,13 +275,54 @@ final class TitleLibrary {
             }
             try (OutputStream out = Files.newOutputStream(temp, StandardOpenOption.CREATE_NEW,
                     StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
-                out.write((status + "\n").getBytes(StandardCharsets.US_ASCII));
+                String suffix = reason == null ? "" : " " + reason.name();
+                out.write((status + suffix + "\n").getBytes(StandardCharsets.US_ASCII));
             }
             // Nothing is renamed into place after a failed write: the launcher never reads it.
             return temp.toFile().renameTo(new File(path));
         } catch (IOException | SecurityException | InvalidPathException e) {
+            failure.accept(e);
             return false;
         }
+    }
+
+    // Only the title opens this file in its process. Closing any descriptor for it would
+    // drop the lock. The C shim replaces the pid file, so it cannot hold the lock (#6317).
+    private static FileLock sLaunchLock;
+
+    /**
+     * Records this process's {@code pid} in {@code pidFile} (NK_ANDROID_PID_FILE) and returns
+     * null if the title may start. It may not when the launcher was asked to stop it before this
+     * process existed: the ".stop" file android_refuse_start (src/core/nk_platform_posix.c) left
+     * beside it says so and is removed here. The pid comes first and the look second, the
+     * launcher's order reversed, so a stop is never missed by both (#5952). A pid that cannot be
+     * recorded refuses the start too: the launcher could not end that title. {@code failure} takes
+     * the exception that kept it from being recorded.
+     */
+    static StartFailure recordStart(String pidFile, int pid, Consumer<Exception> failure) {
+        String base = pidFile.substring(0, pidFile.length() - "pid".length());
+        Path lock = Paths.get(base + "lock");
+        try {
+            if (sLaunchLock != null) throw new IOException("This process already holds a launch lock");
+            FileChannel channel = FileChannel.open(lock, StandardOpenOption.CREATE,
+                    StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
+            try {
+                sLaunchLock = channel.tryLock();
+                if (sLaunchLock == null) throw new IOException("Another process holds the launch lock");
+            } finally {
+                if (sLaunchLock == null) channel.close();
+            }
+        } catch (IOException | SecurityException e) {
+            failure.accept(e);
+            return StartFailure.PROCESS;
+        }
+        if (!writeStatus(pidFile, pid, null, failure)) return StartFailure.PROCESS;
+        File stop = new File(base + "stop");
+        if (!stop.exists()) return null;
+        stop.delete();
+        new File(pidFile).delete();
+        lock.toFile().delete();
+        return StartFailure.STOPPED;
     }
 
     /** A library directly in the native library folder, named lib[name].so. */

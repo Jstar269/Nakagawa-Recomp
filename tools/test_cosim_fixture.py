@@ -11,9 +11,11 @@ observed to fail in practice or would make a cell pass vacuously.
 from importlib.abc import Loader
 from importlib.machinery import ModuleSpec
 import importlib.util
+import re
 import shutil
 import struct
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 from typing import cast
@@ -212,6 +214,24 @@ class FpuOracleStructureTests(unittest.TestCase):
                       {cosim.decode_form(w) for w in cosim.cell_layout()["fpu_interp"][1]})
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "glibc hides the call this checks")
+@unittest.skipUnless(shutil.which("gcc"), "TOOLCHAIN_MISSING: gcc is required for the prelude regression")
+class MutantPreludeTests(unittest.TestCase):
+    def test_a_unit_that_asks_for_gnu_declarations_still_gets_them_after_the_prelude(self):
+        # The fp-convert mutants pre-include a header that reads system headers first. Clang
+        # refused sr_coro.c's undeclared call then, so all seven were build failures, not kills (#317).
+        makefile = (ROOT / "mk" / "cosim_snapshot.mk").read_text(encoding="utf-8")
+        flags = re.search(r'^COSIM_FP_CONVERT_PRELUDE_FLAG = \$\(if [^,]*,(.*)"\$\(COSIM_FP_CONVERT_PRELUDE\)",\)$',
+                          makefile, re.MULTILINE)
+        assert flags is not None
+        self.assertIn("-include", flags[1])
+        build = subprocess.run(
+            ["gcc", "-Werror=implicit-function-declaration", *flags[1].split(), "src/rt/fp_convert.h",
+             "-Isrc/rt", "-Isrc/core", "-fsyntax-only", "src/rt/sr_coro.c"],
+            cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(build.returncode, 0, build.stderr)
+
+
 @unittest.skipUnless(shutil.which("gcc"), "TOOLCHAIN_MISSING: gcc is required for the C.cond truth-table regression")
 class FpuCcondTruthTableTests(unittest.TestCase):
     def test_predicates_match_the_mips_table_for_all_relation_classes(self):
@@ -377,8 +397,8 @@ class FixtureLayoutTests(unittest.TestCase):
         Anything else without a defined exit has no synchronization point in
         either lane.
         """
-        register_tail = {"jrtail", "jrlowtail", "xtail", "xsibtail"}
-        jump_tail = {"xtailmid", "jthunk", "xsibmid", "rs_tail"}
+        register_tail = {"jrtail", "jrlowtail", "xtail", "xsibtail", "rs_jump", "rs_leap", "rs_dive", "rs_skip", "rs_deep"}
+        jump_tail = {"xtailmid", "jthunk", "xsibmid", "rs_tail", "rs_frame", "rs_hop"}
         for name, (_offset, words) in self.layout.items():
             if name in cosim.NON_PROGRAM_CELLS or name in cosim.AOT_ORACLE_ONLY_CELLS:
                 continue
@@ -435,6 +455,40 @@ class FixtureLayoutTests(unittest.TestCase):
         and the two lanes would stop at different things.
         """
         self.assertIn("ret", cosim.UNDISCOVERED_CELLS)
+
+    def test_a_body_entered_by_a_direct_jump_sets_no_loop_counter_in_its_first_word(self):
+        """The `wrong-jump-target` mutant lands every `j` and `jal` one word late.
+
+        A loop whose counter only that word sets would start from the seeded register and
+        run about 2.8 billion times: the campaign would time out instead of locating the
+        divergence, and a timeout is not a kill.
+        """
+        head = 4 * len(cosim.entry_words(self.layout))
+        direct = {(word & 0x03FFFFFF) << 2
+                  for index, (word,) in enumerate(struct.iter_unpack("<I", self.text))
+                  if 4 * index >= head and (word >> 26) in (0x02, 0x03)}
+        looped = []
+        for name, (offset, words) in self.layout.items():
+            counters = set()
+            for index, word in enumerate(words):
+                # beq, bne, blez and bgtz with their likely forms.
+                if (word >> 26) in (4, 5, 6, 7, 20, 21, 22, 23) and branch_target_index(index, word) <= index:
+                    counters |= {(word >> 21) & 31, (word >> 16) & 31}
+            if offset not in direct or not counters:
+                continue
+            looped.append(name)
+            first = words[0]
+            # An R-type word writes rd, an immediate one and a load rt; one that reads the register
+            # it writes (a counter's own step) sets nothing.
+            sources = {(first >> 21) & 31}
+            sets = (first >> 16) & 31 if 8 <= first >> 26 <= 15 or 32 <= first >> 26 <= 38 else 0
+            if first >> 26 == 0:
+                sources.add((first >> 16) & 31)
+                sets = (first >> 11) & 31
+            self.assertFalse(sets and sets in counters and sets not in sources,
+                             f"cell {name} sets its loop counter in its first word")
+        self.assertIn("rs_unframe", looped)
+        self.assertIn("rs_inner", looped)
 
     def test_r0_cell_does_not_end_with_an_instruction_that_writes_r0(self):
         """Regression for a defect the mutation campaign found.

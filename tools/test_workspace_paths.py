@@ -103,9 +103,15 @@ class PackageRouteMakeSafetyTests(unittest.TestCase):
     def test_unicode_without_space_is_accepted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             unicode_path = Path(tmp) / "ビルド出力" / "package"
-            resolved = title_codegen_plan._absolute_path(unicode_path, "output-dir")
+            resolved = title_codegen_plan._absolute_path(unicode_path, "output-dir", make_safe=False)
             self.assertIsInstance(resolved, Path)
             self.assertEqual(resolved.name, "package")
+            # On Windows it never reaches Make by that name (#5618): the build calls it by another.
+            with mock.patch.dict(os.environ):
+                os.environ.pop("NK_BUILD_ROOT", None)
+                root = title_codegen_plan._resolve_make_safe_build_root(unicode_path) \
+                    if sys.platform == "win32" else title_codegen_plan._absolute_path(unicode_path, "x")
+            self.assertFalse(title_codegen_plan._make_unsafe(root.as_posix()))
 
     def test_fullwidth_space_is_refused_as_unmakeable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -153,13 +159,13 @@ class PackageRouteMakeSafetyTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"NK_BUILD_ROOT": spaced_env}):
                 with mock.patch(
                     "title_codegen_plan._windows_short_path", return_value=None
-                ):
+                ), mock.patch("title_codegen_plan._new_work_folder", return_value=None):
                     with self.assertRaises(title_codegen_plan.PackageRouteError) as ctx:
                         title_codegen_plan._resolve_make_safe_build_root(
                             base / "dest with space" / "out"
                         )
             self.assertEqual(ctx.exception.code, "PACKAGE_UNSUPPORTED_PATH")
-            self.assertIn("set NK_BUILD_ROOT to a folder without spaces", str(ctx.exception))
+            self.assertIn("to a folder without spaces in its path", str(ctx.exception))
 
 
 class DoctorWorkspacePathTests(unittest.TestCase):
@@ -530,6 +536,10 @@ class TrackedMachinePathTests(unittest.TestCase):
         "c:\\vulkansdk": "default Vulkan SDK root (docs/SETUP.md)",
         "c:/windows": "Windows system directory, the WINDIR fallback (docs/SETUP.md)",
         "c:\\windows": "Windows system directory, the WINDIR fallback (docs/SETUP.md)",
+        "c:/programdata": "folder of the short-lived build names, the ProgramData fallback (docs/SETUP.md)",
+        "c:\\programdata": "folder of the short-lived build names, the ProgramData fallback (docs/SETUP.md)",
+        "c:/devkitpro": "where the devkitPro installer puts its folder (docs/PLATFORM_PORTABILITY.md)",
+        "c:\\devkitpro": "where the devkitPro installer puts its folder (docs/PLATFORM_PORTABILITY.md)",
         "c:/path/": "placeholder root in usage examples",
         "c:\\path\\": "placeholder root in usage examples",
     }
@@ -541,6 +551,8 @@ class TrackedMachinePathTests(unittest.TestCase):
         "c:/x": "hostile drive-rooted input in the VFS containment selftest (tests/native/vfs_selftest.c)",
         "c:\\foo": "hostile device-path input in the VFS containment selftest (tests/native/vfs_selftest.c)",
         "c:\\extracted": "SR_DATAROOT comment example, an absolute data root (src/rt/hle.c)",
+        "c:\\nakagawa": "example of a short data folder in the guide (docs/SETUP.md)",
+        "c:\\nakagawa.": "the same example, at the end of the launcher's sentences about a path that is too long",
     }
 
     @staticmethod

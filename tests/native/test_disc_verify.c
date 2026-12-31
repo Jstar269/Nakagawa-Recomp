@@ -42,6 +42,13 @@ static int g_checks = 0;
         }                                                                              \
     } while (0)
 
+static const char *bundled_root(void) {
+    char cwd[NATIVE_TEST_PATH_MAX];
+    CHECK(nk_platform_absolute_path(".", cwd, sizeof(cwd)));
+    const char *last = strrchr(cwd, nk_platform_path_separator());
+    return last && !strcmp(last + 1, "source") && nk_platform_dir_exists("../bin/assets") ? "../bin" : ".";
+}
+
 static void path_in(char *out, size_t size, const char *name) {
     int n = snprintf(out, size, "%s%c%s", native_test_get_root(), nk_platform_path_separator(),
                      name);
@@ -388,7 +395,10 @@ static void build_piece(const char *line, Buf *output, Buf **target, Register *r
         }
         buf_free(&unit);
     } else if (strncmp(line, "file ", 5) == 0) {
-        FILE *f = nk_fopen_utf8(line + 5, "rb");
+        char path[NATIVE_TEST_PATH_MAX];
+        CHECK(!strcmp(line + 5, "assets/redump/redump-psp.zip"));
+        CHECK(nk_disc_bundled_dat_path(bundled_root(), path, sizeof(path)));
+        FILE *f = nk_fopen_utf8(path, "rb");
         CHECK(f != NULL);
         uint8_t chunk[65536];
         size_t got;
@@ -532,7 +542,7 @@ static size_t find_bytes(const uint8_t *hay, size_t size, const char *needle, si
 static void mutation_bases(MutationBases *bases) {
     memset(bases, 0, sizeof(*bases));
     char path[NATIVE_TEST_PATH_MAX];
-    CHECK(nk_disc_bundled_dat_path(".", path, sizeof(path)));
+    CHECK(nk_disc_bundled_dat_path(bundled_root(), path, sizeof(path)));
     FILE *f = nk_fopen_utf8(path, "rb");
     CHECK(f != NULL);
     uint8_t chunk[65536];
@@ -814,6 +824,9 @@ static void test_hash_file(void) {
     CHECK(strcmp(digest.sha1, hex) == 0);
     CHECK(strcmp(digest.crc32, crc) == 0);
     CHECK(digest.size_bytes == size);
+#if defined(_WIN32) || defined(__linux__)
+    CHECK(strlen(digest.stamp) == 64);
+#endif
     CHECK(progress.last_done == size && progress.total == size && progress.calls == 4);
     CHECK(status.code[0] == '\0');
 
@@ -874,7 +887,7 @@ static void build_images(void) {
 
 /* A datafile in Redump's layout naming the retail image (with serials) and
    another disc, plus a rom with a malformed hash and a repeated SHA-1. */
-static char *build_dat(bool with_serials) {
+static char *build_named_dat(bool with_serials, const char *name) {
     char *dat = (char *)malloc(8192);
     CHECK(dat != NULL);
     snprintf(dat, 8192,
@@ -882,7 +895,7 @@ static char *build_dat(bool with_serials) {
              "<!DOCTYPE datafile PUBLIC \"-//Logiqx//DTD ROM Management Datafile//EN\" "
              "\"http://www.logiqx.com/Dats/datafile.dtd\">\n"
              "<datafile>\n"
-             "\t<header>\n\t\t<name>Synthetic &amp; Test</name>\n"
+             "\t<header>\n\t\t<name>%s</name>\n"
              "\t\t<version>2026-10-31</version>\n\t</header>\n"
              "\t<game name=\"Retail Disc (USA)\">\n"
              "\t\t<category>Games</category>\n%s"
@@ -899,16 +912,20 @@ static char *build_dat(bool with_serials) {
              "sha1=\"00112233445566778899aabbccddeeff00112233\"/>\n"
              "\t</game>\n"
              "</datafile>\n",
-             with_serials ? "\t\t<serial>TEST-70001, TEST-70001GA</serial>\n" : "",
+             name, with_serials ? "\t\t<serial>TEST-70001, TEST-70001GA</serial>\n" : "",
              IMAGE_BYTES, g_retail_digest.crc32, g_retail_digest.sha1, IMAGE_BYTES,
              g_retail_digest.crc32, g_retail_digest.sha1);
     return dat;
 }
 
+static char *build_dat(bool with_serials) {
+    return build_named_dat(with_serials, "Sony - PlayStation Portable");
+}
+
 static void test_dat_reader_and_tiers(void) {
     NkDiscExpandStatus status;
     NkDiscDat dat;
-    char *text = build_dat(true);
+    char *text = build_named_dat(true, "Synthetic &amp; Test");
     CHECK(nk_disc_dat_parse(text, strlen(text), &dat, &status));
     CHECK(strcmp(dat.name, "Synthetic & Test") == 0);
     CHECK(strcmp(dat.version, "2026-10-31") == 0);
@@ -1020,6 +1037,12 @@ static void test_dat_reader_and_tiers(void) {
     printf("PASS datafile reader: verified retail, modified, unknown, not checked\n");
 }
 
+static bool count_file(const char *name, void *ctx) {
+    (void)name;
+    ++*(int *)ctx;
+    return true;
+}
+
 static void test_dat_import(void) {
     NkDiscExpandStatus status;
     NkDiscDat dat;
@@ -1049,7 +1072,38 @@ static void test_dat_import(void) {
     copy = read_text(imported);
     CHECK(strcmp(copy, text) == 0);
     free(copy);
+
+    /* The console name comes from assets/redump/redump-psp.zip. Keep a complete
+       rom in both the cut and the other console's file. */
+    write_bytes(bad, text, strlen(text) - 3u);
+    CHECK(!nk_disc_dat_import(bad, data_root, NULL, &status));
+    CHECK(strcmp(status.code, NK_DISC_DAT_NOT_DATAFILE) == 0);
+    char *large = calloc(NK_DISC_DAT_MAX_BYTES + 1u, 1u);
+    CHECK(large != NULL);
+    write_bytes(bad, large, NK_DISC_DAT_MAX_BYTES + 1u);
+    free(large);
+    CHECK(!nk_disc_dat_import(bad, data_root, NULL, &status));
+    CHECK(strcmp(status.code, NK_DISC_DAT_TOO_LARGE) == 0);
+    char *other = build_named_dat(true, "Sony - PlayStation 2");
+    write_bytes(bad, other, strlen(other));
+    free(other);
+    CHECK(!nk_disc_dat_import(bad, data_root, NULL, &status));
+    CHECK(strcmp(status.code, NK_DISC_DAT_NOT_DATAFILE) == 0);
+    CHECK(strcmp(status.message,
+                 "This list isn't for the PSP. Choose the Redump list for PSP.") == 0);
+    copy = read_text(imported);
+    CHECK(strcmp(copy, text) == 0);
+    free(copy);
     free(text);
+
+    /* An interrupted write beside the active file is never used or overwritten. */
+    char partial[NATIVE_TEST_PATH_MAX + 8];
+    snprintf(partial, sizeof(partial), "%s.tmp", imported);
+    write_bytes(partial, "<datafile>", 10);
+    NkDiscListSource which;
+    CHECK(nk_disc_dat_load_active(data_root, NULL, &dat, &which, &status));
+    CHECK(which == NK_DISC_LIST_IMPORTED && dat.serial_count == 1);
+    nk_disc_dat_free(&dat);
 
     /* A later import replaces the list whole. */
     text = build_dat(false);
@@ -1057,11 +1111,63 @@ static void test_dat_import(void) {
     CHECK(nk_disc_dat_import(source, data_root, NULL, &status));
     CHECK(nk_disc_dat_load(imported, &dat, &status) && dat.serial_count == 0);
     nk_disc_dat_free(&dat);
+    copy = read_text(partial);
+    CHECK(strcmp(copy, "<datafile>") == 0);
+    free(copy);
     free(text);
+
+    /* A folder in the list's place: the import fails, and the file it had written is gone. */
+    path_in(data_root, sizeof(data_root), "blocked");
+    CHECK(nk_disc_dat_path(data_root, imported, sizeof(imported)) && nk_platform_mkdir_p(imported));
+    CHECK(!nk_disc_dat_import(source, data_root, NULL, &status));
+    CHECK(strcmp(status.code, NK_DISC_DAT_WRITE_FAILED) == 0);
+    char *name = strrchr(imported, nk_platform_path_separator());
+    CHECK(name != NULL);
+    *name = '\0';
+    int left = 0;
+    CHECK(nk_platform_list_files(imported, count_file, &left) && left == 0);
     printf("PASS datafile import into the data folder\n");
 }
 
 /* ---- the one call an add worker makes --------------------------------- */
+
+/* A store copy, a changed UMD image and the disc itself, all with the disc ID the list
+   names (#5549). The store copy is made as one is: a size of its own, and a stretch of
+   zeros where the UMD has a program. Nothing in it says for certain that it is no changed
+   UMD image, so both get one answer, which calls neither modified. */
+static void test_store_copy_is_not_called_modified(void) {
+    static uint8_t store[IMAGE_BYTES + 2048u];
+    char root[NATIVE_TEST_PATH_MAX], path[NATIVE_TEST_PATH_MAX], source[NATIVE_TEST_PATH_MAX];
+    char changed_reason[sizeof(((NkDiscVerification *)0)->reason)];
+    NkDiscVerification check;
+    NkDiscExpandStatus status;
+    path_in(root, sizeof(root), "store-data");
+    path_in(source, sizeof(source), "store.dat");
+    path_in(path, sizeof(path), "store.iso");
+    char *text = build_dat(true);
+    write_bytes(source, text, strlen(text));
+    free(text);
+    CHECK(nk_disc_dat_import(source, root, NULL, &status));
+
+    write_bytes(path, g_retail, IMAGE_BYTES);
+    CHECK(nk_disc_verify_image(path, root, NULL, "TEST70001", false, NULL, &check));
+    CHECK(check.tier == NK_DISC_TIER_VERIFIED_RETAIL);
+
+    write_bytes(path, g_modified, IMAGE_BYTES);
+    CHECK(nk_disc_verify_image(path, root, NULL, "TEST70001", false, NULL, &check));
+    CHECK(check.tier == NK_DISC_TIER_MODIFIED);
+    snprintf(changed_reason, sizeof(changed_reason), "%s", check.reason);
+
+    memcpy(store, g_retail, IMAGE_BYTES);
+    memset(store + 2048u, 0, 2048u);
+    write_bytes(path, store, sizeof(store));
+    CHECK(nk_disc_verify_image(path, root, NULL, "TEST70001", false, NULL, &check));
+    CHECK(check.tier == NK_DISC_TIER_MODIFIED && strcmp(check.reason, changed_reason) == 0);
+    CHECK(strstr(check.reason, "odified") == NULL);
+    CHECK(strstr(check.reason, "The list covers UMDs, not PlayStation Store copies. If this was "
+                               "dumped from a UMD, ") != NULL);
+    printf("PASS a store copy and a changed image get one neutral answer\n");
+}
 
 static void test_verify_image_for_an_add_worker(void) {
     char root[NATIVE_TEST_PATH_MAX], retail[NATIVE_TEST_PATH_MAX], modified[NATIVE_TEST_PATH_MAX];
@@ -1097,7 +1203,7 @@ static void test_verify_image_for_an_add_worker(void) {
     CHECK(nk_disc_verify_image(modified, root, NULL, "TEST70001", false, NULL, &check));
     CHECK(check.tier == NK_DISC_TIER_UNKNOWN && strncmp(check.reason, "Unknown", 7) == 0);
     CHECK(nk_disc_verify_image(modified, root, NULL, "TEST70001", true, NULL, &check));
-    CHECK(check.tier == NK_DISC_TIER_MODIFIED && strncmp(check.reason, "Modified", 8) == 0);
+    CHECK(check.tier == NK_DISC_TIER_MODIFIED && strncmp(check.reason, "Unlisted copy", 13) == 0);
     CHECK(nk_disc_verify_image(other, root, NULL, "TEST70009", false, NULL, &check));
     CHECK(check.tier == NK_DISC_TIER_UNKNOWN);
 
@@ -1105,6 +1211,7 @@ static void test_verify_image_for_an_add_worker(void) {
     memset(&entry, 0, sizeof(entry));
     CHECK(nk_disc_verify_image(retail, root, NULL, "TEST70001", false, NULL, &check));
     nk_disc_verification_to_entry(&check, &entry);
+    CHECK(strcmp(entry.disc_stamp, check.digest.stamp) == 0);
     CHECK(strcmp(entry.content_sha1, g_retail_digest.sha1) == 0 &&
           strcmp(entry.content_crc32, g_retail_digest.crc32) == 0 &&
           entry.disc_verification == NK_DISC_TIER_VERIFIED_RETAIL);
@@ -1291,7 +1398,7 @@ static void test_bundled_list(void) {
     CHECK(!nk_disc_bundled_dat_path("base", joined, 8u));
     CHECK(!nk_disc_bundled_dat_path("", joined, sizeof(joined)));
 
-    CHECK(nk_disc_bundled_dat_path(".", bundled, sizeof(bundled)));
+    CHECK(nk_disc_bundled_dat_path(bundled_root(), bundled, sizeof(bundled)));
     CHECK(nk_platform_file_exists(bundled));
     CHECK(nk_disc_dat_load(bundled, &dat, &status));
     CHECK(strcmp(dat.name, "Sony - PlayStation Portable") == 0);
@@ -1299,7 +1406,7 @@ static void test_bundled_list(void) {
     CHECK(dat.games == BUNDLED_DISCS && dat.rom_count == BUNDLED_DISCS && dat.rejected_roms == 0);
     CHECK(dat.serial_count == BUNDLED_SERIALS);
     /* A known entry: its SHA-1, CRC-32 and size verify; anything else does not. */
-    NkDiscDigest known = {"3ba8af1354c8ae1e5119dbff19730793c21ad56e", "b71764f4", 1207468032u};
+    NkDiscDigest known = {"3ba8af1354c8ae1e5119dbff19730793c21ad56e", "b71764f4", 1207468032u, ""};
     CHECK(nk_disc_classify(&dat, "ULJM06340", &known, false) == NK_DISC_TIER_VERIFIED_RETAIL);
     NkDiscDigest changed = known;
     snprintf(changed.crc32, sizeof(changed.crc32), "%s", "b71764f5");
@@ -1372,13 +1479,12 @@ static void test_bundled_list(void) {
     /* A damaged bundled list: not checked, with its code; none at all: says so. */
     char other_root[NATIVE_TEST_PATH_MAX], damaged[NATIVE_TEST_PATH_MAX];
     path_in(other_root, sizeof(other_root), "bundled-none");
-    /* A listed disc ID whose hashes match no dump of it: Modified, worded for
-       what is known, a damaged dump or a changed copy, and what to do
-       (#1731 review S2). */
+    /* A listed disc ID whose hashes match no dump of it: worded for what is
+       known, and what to do with a UMD dump (#1731 review S2, #5549). */
     CHECK(nk_disc_verify_image(retail, other_root, bundled, "ULJM06340", false, NULL, &check));
     CHECK(check.tier == NK_DISC_TIER_MODIFIED && check.list == NK_DISC_LIST_BUNDLED);
     CHECK(strstr(check.reason, "its hashes differ from every dump of it in the Redump list bundled") != NULL);
-    CHECK(strstr(check.reason, "A damaged dump does that as well as a changed copy") != NULL &&
+    CHECK(strstr(check.reason, "If this was dumped from a UMD, the dump may be damaged or changed") != NULL &&
           strstr(check.reason, "dump the disc again") != NULL);
     path_in(damaged, sizeof(damaged), "damaged-bundled.zip");
     write_bytes(damaged, "PK\x03\x04 not a zip", 15);
@@ -1586,7 +1692,7 @@ static void test_reader_cost_is_linear(void) {
     CHECK(!ok && strcmp(status.code, NK_DISC_DAT_NOT_DATAFILE) == 0);
     /* The bundled list costs the same bound: its .dat, kept by an import. */
     char bundled[NATIVE_TEST_PATH_MAX], root[NATIVE_TEST_PATH_MAX], kept[NATIVE_TEST_PATH_MAX];
-    CHECK(nk_disc_bundled_dat_path(".", bundled, sizeof(bundled)));
+    CHECK(nk_disc_bundled_dat_path(bundled_root(), bundled, sizeof(bundled)));
     path_in(root, sizeof(root), "cost-data");
     CHECK(nk_disc_dat_import(bundled, root, NULL, &status));
     CHECK(nk_disc_dat_path(root, kept, sizeof(kept)));
@@ -1809,7 +1915,8 @@ static void test_library_keys_by_disc_id_and_hash(void) {
               nk_library_find_by_key(&fresh, "TEST70001", g_retail_digest.sha1) == NULL);
     }
 
-    /* Saved and read back: both records, their hashes and tiers. */
+    /* Saved and read back: both records, their hashes, stamps and tiers. */
+    memset(g_lib.entries[0].disc_stamp, 'a', 64);
     char path[NATIVE_TEST_PATH_MAX];
     path_in(path, sizeof(path), "keyed_library.json");
     CHECK(nk_library_save(&g_lib, path) == NK_OK);
@@ -2127,7 +2234,7 @@ static void test_redump_game_name_lookup(void) {
     nk_disc_dat_free(&dat);
 
     char bundled[NATIVE_TEST_PATH_MAX];
-    CHECK(nk_disc_bundled_dat_path(".", bundled, sizeof(bundled)));
+    CHECK(nk_disc_bundled_dat_path(bundled_root(), bundled, sizeof(bundled)));
     CHECK(nk_disc_dat_load(bundled, &dat, &status));
     for (size_t i = 0; i < dat.rom_count; i++) {
         CHECK(dat.roms[i].name_offset > 0u && dat.roms[i].name_offset < dat.names_size);
@@ -2148,6 +2255,7 @@ int main(void) {
     test_hash_file();
     test_dat_reader_and_tiers();
     test_dat_import();
+    test_store_copy_is_not_called_modified();
     test_verify_image_for_an_add_worker();
     test_dat_zip_and_entity_refusals();
     test_bundled_list();

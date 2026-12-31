@@ -68,13 +68,16 @@ void nk_ui_sdlr_reset(NkUiSdlr *renderer);
    copied one-to-one. Other boxes use SDL's original draw and filtering.
    A box entirely outside the viewport is skipped. */
 bool nk_ui_sdlr_render(NkUiSdlr *renderer, const NkUiDrawList *list);
+/* As above, adding CPU wave rendering time to waves_ns when supplied. */
+bool nk_ui_sdlr_render_timed(NkUiSdlr *renderer, const NkUiDrawList *list, uint64_t *waves_ns);
 
 /* Draws the list on a transparent target that this backend alone draws into and that keeps
    its pixels between calls, as the pause menu's canvas does (#5041). The first call clears
    the target and draws everything. A later one clears and draws only where the list differs
    from the one before, and leaves the pixels a whole draw would. After a failed call, a new
-   scale, another target size, an image or a text left out or nk_ui_sdlr_reset the next call draws everything. The result
-   and the renderer's state are as for nk_ui_sdlr_render. */
+   scale, another target size, an image, a text or a glyph left out because it failed, or
+   nk_ui_sdlr_reset, the next call draws everything. A text without glyphs is not left out. The
+   result and the renderer's state are as for nk_ui_sdlr_render. */
 bool nk_ui_sdlr_render_changes(NkUiSdlr *renderer, const NkUiDrawList *list);
 
 typedef struct {
@@ -115,6 +118,9 @@ bool nk_ui_sdlr_image_upload_size(uint32_t image_w, uint32_t image_h, const int 
    missing library is a create failure, not a link failure. */
 bool nk_ui_ttf_available(void);
 
+/* Required exports, terminated by NULL. NULL for builds without text support. */
+const char *const *nk_ui_ttf_symbols(void);
+
 /* Loads SDL3_ttf and starts a text engine. `library_paths` lists candidate
    shared-library paths tried in order, then the platform default. NULL and 0 try
    only the default. On Windows the default is a full path, never a bare name: the
@@ -147,10 +153,16 @@ bool nk_ui_ttf_add_font(NkUiTtf *ttf, int font, const char *path);
    needed (#4027): used as a font itself, or as a fallback when a text holds a character no
    face already read in its chain has. The text that needs it waits for the read, so it is
    measured, shaped and drawn with it from its first frame. The file must exist, be non-empty
-   and within the size limit now; a read that fails later is reported once (log and
-   nk_ui_ttf_last_error) and that font's characters draw as missing. For a large fallback few
-   texts need, such as the Japanese face. */
+   and within the size limit now. Until the font is read, a further call for the same id adds
+   another copy of it (at most four): the copies are tried in the order they were added, each one
+   that cannot be read is reported once (log and nk_ui_ttf_last_error), and when none can, that
+   font's characters draw as missing. For a large fallback few texts need, such as the Japanese
+   face. */
 bool nk_ui_ttf_add_font_deferred(NkUiTtf *ttf, int font, const char *path);
+
+/* A deferred font that could not be read, and a fallback that could not be opened at one size,
+   are tried again while a text needs them: after two seconds, then after twice the last wait
+   each time, up to about four minutes. */
 
 /* The font file bytes read into memory so far: every nk_ui_ttf_add_font file, and each
    deferred one once read. 0 for NULL or a build without SDL3_ttf. */

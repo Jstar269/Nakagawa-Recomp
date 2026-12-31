@@ -788,6 +788,14 @@ static void test_panel(const char *root) {
         "_S TEST-00007\n"
         "_C0 Another game's\n"
         "_L 0x00001005 0x00000005\n";
+    static const char twice_file[] =
+        "_S TEST-00006\n"
+        "_C1 Listed twice\n"
+        "_L 0x00001000 0x00000001\n"
+        "_C0 Another\n"
+        "_L 0x00001006 0x00000006\n"
+        "_C0 Listed twice\n"
+        "_L 0x00001000 0x00000001\n";
     const char sep = nk_platform_path_separator();
     NkCheatPanel panel;
     NkCheatInfo info;
@@ -819,6 +827,13 @@ static void test_panel(const char *root) {
     assert(!nk_cheat_panel_set(&panel, 0u, true, error, sizeof(error)) && strstr(error, "not in the list"));
     nk_cheat_panel_close(&panel);
 
+    /* A copy placed on disk skips the import step. It still needs an explicit choice (#2639). */
+    put_text(database, own_file);
+    assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
+    assert(panel.database && panel.count == 3u && panel.on[1] == 0u);
+    assert(panel_state(&panel, 1u) == NK_CHEAT_OFF && !panel.chosen);
+    nk_cheat_panel_close(&panel);
+
     /* A database alone: this disc's section, every cheat off, and one turned on by a choice.
        The database is not rewritten. */
     put_text(database, database_file);
@@ -848,15 +863,11 @@ static void test_panel(const char *root) {
     assert(nk_cheat_panel_set(&panel, 0u, false, error, sizeof(error)) && panel.on[0] == 0u && panel.chosen);
     nk_cheat_panel_close(&panel);
 
-    /* The game's own file wins over the database. Its _C lines decide until a choice is made,
-       and the choices saved for the database's cheat name no cheat here. */
+    /* The game's own file wins over the database. Its _C lines decide until a choice is made in
+       it: the choices saved for the database's list are not this list's (#5897). */
     put_text(own, own_file);
     assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
     assert(panel.has_file && !panel.database && strcmp(panel.file, own) == 0 && panel.count == 3u);
-    assert(panel.chosen && panel.on[0] == 0u && panel.on[1] == 0u && panel.on[2] == 0u);
-    assert(remove(panel.choices) == 0);
-    nk_cheat_panel_close(&panel);
-    assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
     assert(!panel.chosen && panel.on[0] == 0u && panel.on[1] == 1u && panel.on[2] == 0u);
     nk_cheat_panel_counts(&panel, &on, &refused);
     assert(on == 1u && refused == 0u);
@@ -897,7 +908,160 @@ static void test_panel(const char *root) {
     assert(panel.problem[0] == '\0' && panel.chosen && panel.on[0] == 0u && panel.on[1] == 0u);
     assert(remove(panel.choices) == 0);
     nk_cheat_panel_close(&panel);
-    assert(remove(own) == 0 && remove(database) == 0);
+
+    /* A cheat the file lists twice is one choice: either row turns both on and off. A choice that
+       cannot be saved (a folder stands where its file goes) leaves each row as it was. */
+    put_text(own, twice_file);
+    assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
+    assert(panel.count == 3u && panel.on[0] == 1u && panel.on[1] == 0u && panel.on[2] == 0u);
+    assert(nk_platform_mkdir_p(panel.choices));
+    assert(!nk_cheat_panel_set(&panel, 2u, true, error, sizeof(error)) && strstr(error, "could not be saved"));
+    assert(panel.on[0] == 1u && panel.on[1] == 0u && panel.on[2] == 0u);
+    assert(nk_platform_remove_tree(panel.choices, NULL));
+    assert(nk_cheat_panel_set(&panel, 0u, false, error, sizeof(error)));
+    assert(panel.on[0] == 0u && panel.on[1] == 0u && panel.on[2] == 0u);
+    assert(nk_cheat_panel_set(&panel, 2u, true, error, sizeof(error)));
+    assert(panel.on[0] == 1u && panel.on[1] == 0u && panel.on[2] == 1u);
+    assert(nk_cheat_panel_set(&panel, 2u, false, error, sizeof(error)));
+    assert(panel.on[0] == 0u && panel.on[1] == 0u && panel.on[2] == 0u);
+    assert(remove(panel.choices) == 0);
+    nk_cheat_panel_close(&panel);
+    assert(remove(own) == 0);
+    /* The database's list is back, with its own choices: its one cheat was turned off. */
+    assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
+    assert(panel.database && panel.chosen && panel.count == 1u && panel.on[0] == 0u);
+    assert(remove(panel.choices) == 0);
+    nk_cheat_panel_close(&panel);
+    assert(remove(database) == 0);
+}
+
+/* Opens the game's list and checks which file it is and which cheats are on, one letter for
+ * each cheat of the file: '1' on, '0' off. */
+static void expect_panel(NkCheatPanel *panel, const char *root, bool database, const char *on) {
+    assert(nk_cheat_panel_open(panel, root, "TEST00006"));
+    assert(panel->database == database && panel->problem[0] == '\0' && panel->count == strlen(on));
+    for (size_t i = 0u; i < panel->count; i++) {
+        assert(panel->on[i] == (on[i] == '1' ? 1u : 0u));
+        assert(panel_state(panel, i) == (on[i] == '1' ? NK_CHEAT_ON : NK_CHEAT_OFF));
+    }
+}
+
+/* The database's list and the game's own file keep their choices apart (#5897): a change in one
+ * leaves the other's alone, in both directions, also for a cheat that stands in both, and the one
+ * choices file older versions wrote for both lists is read as before and lost by neither. */
+static void test_panel_keeps_the_lists_apart(const char *root) {
+    static const char database_file[] =
+        "_S TEST-00006\n"
+        "_C0 Only in the database\n"
+        "_L 0x00001000 0x00000001\n"
+        "_C0 Same name\n"
+        "_L 0x00001001 0x00000002\n"
+        "_C0 Same name and code\n"
+        "_L 0x00001002 0x00000003\n";
+    static const char own_file[] =
+        "_S TEST-00006\n"
+        "_C0 Only in my file\n"
+        "_L 0x00001003 0x00000004\n"
+        "_C0 Same name\n"
+        "_L 0x00001004 0x00000005\n"
+        "_C0 Same name and code\n"
+        "_L 0x00001002 0x00000003\n";
+    const char sep = nk_platform_path_separator();
+    NkCheatPanel panel;
+    char own[NK_MAX_PATH + 32], older[NK_MAX_PATH + 32], blocked[NK_MAX_PATH];
+    char database[NK_MAX_PATH];
+    char error[384];
+    char *before, *after;
+    size_t before_size, after_size;
+    assert(snprintf(own, sizeof(own), "%s%ccheats%cTEST00006.ini", root, sep, sep) < (int)sizeof(own));
+    assert(snprintf(older, sizeof(older), "%s%ccheats%cTEST00006.choices", root, sep, sep) < (int)sizeof(older));
+    assert(nk_cheat_db_path(root, database, sizeof(database)));
+
+    /* Two cheats of the database on; then an own file, whose list has none of them on. */
+    put_text(database, database_file);
+    expect_panel(&panel, root, true, "000");
+    assert(nk_cheat_panel_set(&panel, 1u, true, error, sizeof(error)));
+    assert(nk_cheat_panel_set(&panel, 2u, true, error, sizeof(error)));
+    nk_cheat_panel_close(&panel);
+    put_text(own, own_file);
+    expect_panel(&panel, root, false, "000");
+    assert(nk_cheat_panel_set(&panel, 0u, true, error, sizeof(error)));
+    nk_cheat_panel_close(&panel);
+    expect_panel(&panel, root, false, "100");
+    nk_cheat_panel_close(&panel);
+
+    /* The own file is gone: the database's two are still on. A change here, and the own file's
+       choice is there again when the file is. */
+    assert(remove(own) == 0);
+    expect_panel(&panel, root, true, "011");
+    assert(nk_cheat_panel_set(&panel, 2u, false, error, sizeof(error)));
+    nk_cheat_panel_close(&panel);
+    put_text(own, own_file);
+    expect_panel(&panel, root, false, "100");
+    /* The cheat with the same name and code is on in this list alone. */
+    assert(nk_cheat_panel_set(&panel, 2u, true, error, sizeof(error)));
+
+    /* A choice that cannot be saved (a folder stands where the file goes) leaves the switch and
+       both lists' choices as they were. */
+    snprintf(blocked, sizeof(blocked), "%s", panel.choices);
+    before = read_all(blocked, &before_size);
+    assert(before && remove(blocked) == 0 && nk_platform_mkdir_p(blocked));
+    assert(!nk_cheat_panel_set(&panel, 1u, true, error, sizeof(error)) && strstr(error, "could not be saved"));
+    assert(panel.on[0] == 1u && panel.on[1] == 0u && panel.on[2] == 1u);
+    nk_cheat_panel_close(&panel);
+    assert(nk_platform_remove_empty_dir(blocked));
+    put_text(blocked, before);
+    free(before);
+    expect_panel(&panel, root, false, "101");
+    nk_cheat_panel_close(&panel);
+    assert(remove(own) == 0);
+    expect_panel(&panel, root, true, "010");
+
+    /* The database lost a cheat that was on: the file holds only the list's own cheats after the
+       next change, so it cannot grow from one database to the next. */
+    nk_cheat_panel_close(&panel);
+    put_text(database, "_S TEST-00006\n_C0 A new one\n_L 0x00001006 0x00000006\n");
+    expect_panel(&panel, root, true, "0");
+    assert(nk_cheat_panel_set(&panel, 0u, true, error, sizeof(error)));
+    after = read_all(panel.choices, &after_size);
+    assert(after && strstr(after, " A new one\n") && !strstr(after, "Same name"));
+    free(after);
+
+    /* The file older versions shared between the lists: the text both versions write, under the
+       older name. Each list reads it while it has no file of its own, a change in one list
+       leaves it for the other, and nothing writes it again. */
+    assert(remove(panel.choices) == 0 && remove(blocked) == 0);
+    nk_cheat_panel_close(&panel);
+    put_text(database, database_file);
+    expect_panel(&panel, root, true, "000");
+    assert(nk_cheat_panel_set(&panel, 0u, true, error, sizeof(error)));
+    assert(nk_cheat_panel_set(&panel, 1u, true, error, sizeof(error)));
+    assert(rename(panel.choices, older) == 0);
+    nk_cheat_panel_close(&panel);
+    before = read_all(older, &before_size);
+    assert(before);
+    expect_panel(&panel, root, true, "110");
+    nk_cheat_panel_close(&panel);
+    put_text(own, own_file);
+    expect_panel(&panel, root, false, "000");
+    assert(panel.chosen);
+    assert(nk_cheat_panel_set(&panel, 0u, true, error, sizeof(error)));
+    nk_cheat_panel_close(&panel);
+    expect_panel(&panel, root, false, "100");
+    assert(remove(panel.choices) == 0);
+    nk_cheat_panel_close(&panel);
+    assert(remove(own) == 0);
+    expect_panel(&panel, root, true, "110");
+    assert(nk_cheat_panel_set(&panel, 0u, false, error, sizeof(error)));
+    after = read_all(older, &after_size);
+    assert(after && after_size == before_size && memcmp(after, before, before_size) == 0);
+    free(after);
+    free(before);
+    nk_cheat_panel_close(&panel);
+    expect_panel(&panel, root, true, "010");
+    assert(remove(panel.choices) == 0 && remove(older) == 0);
+    nk_cheat_panel_close(&panel);
+    assert(remove(database) == 0);
 }
 
 /* The socket calls the loopback route test needs, the same on Windows and Linux. */
@@ -936,8 +1100,7 @@ static void lb_nonblocking(LbSock sock) {
    src/player/main.c, over package_builder_native_transport_get_following): a GET with the host and
    the page's client name, a redirect within the host followed, one to another host handed back
    unfollowed for cheat_db.c to refuse (#5244). The server is pumped from the client's own reads, so no thread,
-   sleep or fixed port is needed. The Content-Type header is sent as a real server sends it, and
-   nothing passes it on: the player's transport does not read it either, so the bytes decide. */
+   sleep or fixed port is needed. */
 
 typedef struct {
     int status;                      /* 200, 302, 404 ... */
@@ -956,7 +1119,6 @@ typedef struct {
     size_t served;                   /* connections the server accepted */
     char requests[4][512];           /* the request text the server read, per connection */
     char location[512];              /* the Location header of the answer being read */
-    char final_url[512];             /* lb_open_once: the URL the answer is reported from */
     LbSock client;
     LbSock conn;
     unsigned char *out;
@@ -1206,6 +1368,8 @@ static bool lb_get_once(void *context, const char *url, const char *user_agent,
     length = strstr((char *)block, "\r\nContent-Length: ");
     hop->has_content_length = length != NULL && length < end;
     if (hop->has_content_length) hop->content_length = (uint64_t)strtoull(length + 18, NULL, 10);
+    const char *type = strstr((char *)block, "\r\nContent-Type: ");
+    if (type && type < end) sscanf(type + 16, "%95[^\r\n]", hop->media_type);
     srv->lead_size = used - (size_t)(end - (char *)block);
     srv->lead_pos = 0u;
     LB_REQUIRE(srv->lead_size <= sizeof(srv->lead));
@@ -1217,10 +1381,9 @@ static bool lb_get_once(void *context, const char *url, const char *user_agent,
 }
 
 /* The stand-in for the page's transport, refused before sending for any host but
-   NK_CHEAT_DB_HOST, as player_cheat_db_native_get does: the native sender's redirect rule
-   (package_http_open_following) over lb_get_once, with the client name the page's job gives its
-   transport. Unlike the native sender, that function fails on any status but 200 or a redirect;
-   lb_open_once below stands in for those. */
+   NK_CHEAT_DB_HOST, as player_cheat_db_native_get does: the native sender's rule
+   (package_http_open_following_any) over lb_get_once, with the client name the page's job gives
+   its transport. */
 static bool lb_open(void *context, const char *url, const char *allowed_host,
                     PackageHttpResponse *response) {
     const PackageHttpOptions options = {NK_CHEAT_DB_USER_AGENT, NULL};
@@ -1228,30 +1391,8 @@ static bool lb_open(void *context, const char *url, const char *allowed_host,
         memset(response, 0, sizeof(*response));
         return false;
     }
-    return package_http_open_following(lb_get_once, context, &options, url, allowed_host, response);
-}
-
-/* The same for an answer that is not a redirect, handed back whatever its status. */
-static bool lb_open_once(void *context, const char *url, const char *allowed_host,
-                         PackageHttpResponse *response) {
-    LbServer *srv = (LbServer *)context;
-    PackageHttpHop hop;
-    memset(response, 0, sizeof(*response));
-    if (!allowed_host || strcmp(allowed_host, NK_CHEAT_DB_HOST) != 0 ||
-        !package_builder_url_allowed(url, allowed_host) ||
-        !lb_get_once(context, url, NK_CHEAT_DB_USER_AGENT, &hop)) {
-        return false;
-    }
-    assert(hop.location == NULL);
-    snprintf(srv->final_url, sizeof(srv->final_url), "%s", url);
-    response->final_url = srv->final_url;
-    response->http_status = hop.status;
-    response->has_content_length = hop.has_content_length;
-    response->content_length = hop.content_length;
-    response->context = hop.context;
-    response->read = hop.read;
-    response->close = hop.close;
-    return true;
+    return package_http_open_following_any(lb_get_once, context, &options, url, allowed_host,
+                                           response);
 }
 
 /* The route the Cheat database page's two buttons take, end to end on loopback (#4757): the list
@@ -1573,6 +1714,8 @@ static void test_route_over_loopback(const char *root) {
                                   sizeof(kPage) - 1u, -1}};
         const LbReply not_pinned[1] = {{200, NULL, "text/plain; charset=utf-8",
                                         (const unsigned char *)other, db.size, -1}};
+        const LbReply wrong_type[] = {{200, NULL, "text/html",
+                                       (const unsigned char *)db.served, db.size, -1}};
         NkCheatDbSource shorter = sources.sources[0];
         struct {
             const char *name;
@@ -1588,6 +1731,8 @@ static void test_route_over_loopback(const char *root) {
              0u, kNotReached},
             {"no such file", gone, 1u, true, &sources.sources[0], NK_CHEAT_DB_HTTP_STATUS, 1u,
              kNotReached},
+            {"wrong type", wrong_type, 1u, true, &sources.sources[0], NK_CHEAT_DB_NOT_A_DATABASE,
+             1u, "That file isn't a cheat database. Nothing was changed."},
             {"redirect to another host", elsewhere, 2u, true, &sources.sources[0],
              NK_CHEAT_DB_REDIRECT_REFUSED, 1u, kNotReached},
             {"cut short", cut, 1u, true, &sources.sources[0], NK_CHEAT_DB_TRUNCATED, 1u,
@@ -1607,7 +1752,7 @@ static void test_route_over_loopback(const char *root) {
             NkCheatDbStatus status;
             lb_start(&srv, cases[i].replies, cases[i].count);
             if (!cases[i].listening) lb_stop_listening(&srv);
-            status = nk_cheat_db_download(cases[i].replies == gone ? lb_open_once : lb_open, &srv,
+            status = nk_cheat_db_download(lb_open, &srv,
                                           cases[i].source, dest, true, NULL, NULL, &counts, error,
                                           sizeof(error));
             nk_cheat_db_result_text(status, &counts, said, sizeof(said));
@@ -1663,6 +1808,26 @@ static void test_route_over_loopback(const char *root) {
     printf("[CHEAT_DB_TEST] route over loopback: PASS\n");
 }
 
+#if defined(__linux__) && !defined(__ANDROID__)
+/* #5557: the Linux sender turned the page's kind of request (a redirect followed, any other answer
+   handed back) away before anything was sent, so the download never worked there. A request that
+   was cancelled first names the cancel only when the sender takes it, and sends nothing. */
+static void test_native_sender_takes_the_page_request(void) {
+    PackageHttpCancel *cancel = package_http_cancel_create();
+    PackageHttpOptions options = {NK_CHEAT_DB_USER_AGENT, cancel};
+    PackageHttpResponse response;
+    assert(cancel != NULL);
+    package_http_cancel(cancel);
+    assert(!package_builder_native_transport_get_following(&options, NK_CHEAT_DB_SOURCES_URL,
+                                                           NK_CHEAT_DB_HOST, &response));
+    assert(response.refused &&
+           strcmp(response.refused, "refused: the request was canceled") == 0);
+    assert(!response.context && !response.read && !response.close && response.http_status == 0);
+    package_http_cancel_destroy(cancel);
+    printf("native sender takes the page's request: ok\n");
+}
+#endif
+
 int main(void) {
     char root[NK_MAX_PATH];
     native_test_create_root("test_cheat_db");
@@ -1684,7 +1849,11 @@ int main(void) {
     test_enabled_cheats_start_off(root);
     test_state_character_is_never_a_reason(root);
     test_panel(root);
+    test_panel_keeps_the_lists_apart(root);
     test_route_over_loopback(root);
+#if defined(__linux__) && !defined(__ANDROID__)
+    test_native_sender_takes_the_page_request();
+#endif
     printf("test_cheat_db: all passed\n");
     return 0;
 }

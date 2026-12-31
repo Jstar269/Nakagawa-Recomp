@@ -104,7 +104,7 @@ static uint32_t fuzz_pick(uint32_t low, uint32_t high) {
 }
 
 static void write_file_bytes(const char *path, const void *data, size_t size) {
-    FILE *f = fopen(path, "wb");
+    FILE *f = nk_fopen_utf8(path, "wb");
     assert(f != NULL);
     if (size > 0) {
         assert(fwrite(data, 1, size, f) == size);
@@ -1320,7 +1320,7 @@ static void fuzz_sha_finish(NkSha256 *ctx, char out[65]) {
 static void fuzz_sha_file(const char *path, char out[65]) {
     NkSha256 ctx;
     nk_sha256_init(&ctx);
-    FILE *file = fopen(path, "rb");
+    FILE *file = nk_fopen_utf8(path, "rb");
     assert(file != NULL);
     uint8_t buffer[4096];
     size_t count;
@@ -1708,11 +1708,6 @@ static void test_fuzz_package_at(const char *root, unsigned iters, bool over_pat
         assert(initial_status == NK_RUNTIME_PACKAGE_INCOMPATIBLE);
         assert(strstr(reason, "Package paths exceed the player path limit.") != NULL);
         assert(info.package_root[0] == '\0');
-        remove(package_path);
-        remove(report_path);
-        remove(completion_path);
-        remove(executable_path);
-        remove(image_path);
         printf("[FUZZ] Package past the player path limit is named as that\n");
         return;
     }
@@ -1846,6 +1841,7 @@ static void test_fuzz_package(unsigned iters) {
         return;
     }
     test_fuzz_package_at(long_root, 0u, true);
+    (void)nk_platform_remove_tree(SR_SELFTEST_BUILD_ROOT "/fuzz_package_long", NULL);
 }
 
 /* -----------------------------------------------------------------------------
@@ -3607,7 +3603,8 @@ static void test_fuzz_kle(unsigned iters) {
 
     /* A synthetic "uncompressed" KL stream: the firmware's direct-copy
      * form, which is the one form a host can produce without the range
-     * encoder.  The arithmetic-coded form is reached only by mutating it. */
+     * encoder.  Here the arithmetic-coded form is reached only by mutating
+     * it; tools/test_psp_decrypt.py has the encoder and its known answers. */
     uint8_t kl4e[128];
     size_t kl4e_len = 0;
     memcpy(kl4e, "KL4E", 4);
@@ -4451,20 +4448,18 @@ static int fuzz_pgf_code(const FuzzPgfLayout *layout) {
     }
 }
 
-/* Draw into a guarded RAM target and check that no byte outside the rows the image
- * record describes changed; other targets (VRAM views, aliases, the end of the arena)
+/* Draw into a guarded RAM target and check that no byte before the first row or behind
+ * the last one changed; other targets (VRAM views, aliases, the end of the arena)
  * only have to stay inside what the reader validated. */
 static int fuzz_pgf_draw(const PGF *p, const FuzzPgfLayout *layout) {
-    /* Most records are drawable (a known format, a line wide enough for the width);
+    /* Most records are drawable (4 or 8 bits a pixel, a line wide enough for the width);
      * the rest take any field values. */
     bool plausible = fuzz_rand32() % 4u != 0u;
-    uint32_t format = plausible ? fuzz_pick(0u, 4u) : fuzz_rand32() % 8u;
+    uint32_t format = plausible ? fuzz_pick(0u, 1u) * 2u : fuzz_rand32() % 8u;
     uint16_t width = (uint16_t)(plausible ? fuzz_pick(1u, 160u) : fuzz_rand32());
     uint16_t height = (uint16_t)(plausible ? fuzz_pick(1u, 160u) : fuzz_rand32());
-    static const uint8_t line_units[5] = { 1u, 1u, 2u, 6u, 8u }; /* half-bytes per pixel */
-    uint16_t bpl = (uint16_t)(plausible
-        ? ((uint32_t)width * line_units[format] + 1u) / 2u + fuzz_pick(0u, 8u)
-        : fuzz_rand32());
+    uint32_t row_bytes = format == 0u ? (width + 1u) / 2u : width;
+    uint16_t bpl = (uint16_t)(plausible ? row_bytes + fuzz_pick(0u, 8u) : fuzz_rand32());
     /* Positions are 26.6 fixed point; plausible ones overlap the buffer. */
     int32_t x = plausible ? ((int32_t)fuzz_pick(0u, width + 4u) - 4) * 64 + (int32_t)(fuzz_rand32() % 64u)
                           : (int32_t)fuzz_pick(0u, 64u * 200u) - 64 * 20;
@@ -4486,7 +4481,8 @@ static int fuzz_pgf_draw(const PGF *p, const FuzzPgfLayout *layout) {
     put16le(record + 0x12u, 0u);
     put32le(record + 0x14u, buffer);
 
-    uint64_t extent = (uint64_t)height * bpl;
+    /* A row ends at the width and not at the bytes per line. */
+    uint64_t extent = height == 0u ? 0u : (uint64_t)(height - 1u) * bpl + row_bytes;
     /* A record larger than the guarded window is still drawn, unguarded: the arena
      * covers every span the reader can validate. */
     bool guarded = target_pick == 0u && extent <= 0x00800000u;

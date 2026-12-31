@@ -87,7 +87,9 @@ class TestContainedDeleteSelftest(unittest.TestCase):
             # includes the Linux guest path and file-operation matrix; +48: every write mode
             # through a leaf symlink, a folder symlink and a hard link to an outside file;
             # +14: sceIoChstat models the FAT read-only attribute (POSIX only)
-            expected_checks = 416
+            # +63: names that differ only in letter case, and folder renames (#5623)
+            # +50: twelve sets of names, so that the host's own order cannot agree by chance
+            expected_checks = 536
         else:
             self.fail("selftest did not identify a supported containment backend:\n" + out)
         self.assertIn(f": {expected_checks} checks, 0 skipped hostile case(s)", out)
@@ -207,6 +209,11 @@ int main(void) {
     FILE *f = fopen(from, "wb");
     if (!f || fclose(f) != 0 || nk_rename_utf8(from, to) != 0 || nk_remove_utf8(to) != 0)
         return 5;
+    /* The debug commands' log asks for its folder. Failing before: the program did not link. */
+    if (!nk_platform_mkdir_p("sdmc:/3ds/nakagawa-lite/one/two") ||
+        !nk_platform_mkdir_p("sdmc:/3ds/nakagawa-lite/one/two") ||
+        nk_platform_mkdir_p("sdmc:/3ds/nakagawa-lite/../three") || nk_platform_mkdir_p("logs"))
+        return 6;
     return 0;
 }
 ''', encoding="utf-8")
@@ -218,6 +225,8 @@ int main(void) {
             subprocess.run([str(exe)], cwd=root, check=True)
             self.assertEqual((root / "sdmc:/outside").read_bytes(), b"keep")
             self.assertEqual((root / "romfs:/sample").read_bytes(), b"rom")
+            self.assertTrue((root / "sdmc:/3ds/nakagawa-lite/one/two").is_dir())
+            self.assertFalse((root / "logs").exists())
 
     def test_strict_iso_build_still_reaches_a_real_backend(self):
         """A feature-profile mistake must not silently demote containment.
@@ -296,12 +305,21 @@ class TestSeamPortability(unittest.TestCase):
         self.assertIn("defined(O_DIRECTORY)", text,
                       "backend selection must be a capability probe, not a platform guess")
 
+    def test_windows_chstat_preserves_missing_path_errors(self):
+        # #5622. Check the verified open even on hosts without Windows.
+        seam = SEAM_H.read_text(encoding="utf-8")
+        chstat = seam.split("sr_cd_chstat(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("sr_vfs_open_verified_wide(", chstat)
+        self.assertIn("ERROR_FILE_NOT_FOUND", chstat)
+        self.assertIn("ERROR_PATH_NOT_FOUND", chstat)
+        self.assertIn("SR_CD_NOT_FOUND", chstat)
+
     def test_linux_guest_file_io_uses_the_containment_seam(self):
         hle = hle_sources.text()
         self.assertIn("ms0_fopen_guest_utf8(path, mode, existence, &open_status)", hle)
-        self.assertIn("sr_cd_rename_file(&root, old_rel, new_rel)", hle)
+        self.assertIn("sr_cd_rename_leaf(&root, old_rel, slash ? slash + 1 : new_rel)", hle)
         self.assertIn("sr_cd_mkdir_leaf(&root, rel)", hle)
-        self.assertIn("sr_cd_delete_file(&root, rel)", hle)
+        self.assertIn("sr_cd_delete_file_ex(&root, rel, 1)", hle)
         self.assertIn("return sr_cd_psp_error(status);", hle)
 
 
@@ -404,7 +422,7 @@ int main(int argc, char **argv) {
         cmd = [
             CC, "-std=c11", "-O0", "-Wall", "-Wextra", "-Werror",
             f"-I{RT}", "-o", cls.exe, str(cls.c_src), str(ROOT / "src" / "rt" / "iso_public.c"),
-            str(ROOT / "src" / "rt" / "iso_dir_walk.c"),
+            str(ROOT / "src" / "rt" / "iso_dir_walk.c"), str(ROOT / "src" / "rt" / "iso_mods.c"),
             str(ROOT / "src" / "core" / "nk_shared_helpers.c"), str(ROOT / "src" / "rt" / "perf.c")
         ]
         result = subprocess.run(cmd, capture_output=True, text=True)

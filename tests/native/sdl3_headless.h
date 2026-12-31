@@ -8,7 +8,7 @@
 // refuses the switch when build discovery found a real SDL3, so every SDL3 build is unchanged.
 //
 // What is here, and nothing else: mutexes (recursive, as SDL3's are), conditions, semaphores,
-// threads, thread IDs and priorities, atomic ints, the tick clock and delays, the error string,
+// threads, thread IDs, TLS and priorities, atomic ints, the tick clock and delays, the error string,
 // and the current video driver (none: this host never initializes video). The declarations are
 // written from SDL3's public API documentation, so code compiled against this header calls the
 // same functions with the same types as against SDL3. sdl3_headless.c implements them on
@@ -90,6 +90,10 @@ void SDL_SignalSemaphore(SDL_Semaphore *sem);
 Uint32 SDL_GetSemaphoreValue(SDL_Semaphore *sem);
 
 /* Threads. */
+typedef SDL_AtomicInt SDL_TLSID;
+typedef void (SDLCALL *SDL_TLSDestructorCallback)(void *value);
+bool SDL_IsMainThread(void);
+bool SDL_SetTLS(SDL_TLSID *id, const void *value, SDL_TLSDestructorCallback destructor);
 typedef struct SDL_Thread SDL_Thread;
 typedef Uint64 SDL_ThreadID;
 typedef int (SDLCALL *SDL_ThreadFunction)(void *data);

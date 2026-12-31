@@ -312,7 +312,7 @@ def generate_header(digest: str, titles: List[Dict[str, Any]]) -> str:
         " * (src/core/nk_title_manifest.c): a manifest the parser accepts always",
         " * fits the catalog's registry and snapshot copies. The module and loose-root",
         " * limits come from tools/title_manifest.py, so the two validators cannot drift. */",
-        "#define NK_TITLE_MAX_OVERLAYS 8",
+        f"#define NK_TITLE_MAX_OVERLAYS {title_manifest.MAX_TITLE_OVERLAYS}",
         "#define NK_TITLE_MAX_COMPATIBLE_DISC_IDS 16",
         # title_manifest.MAX_TITLE_MODULES, which nk_title_manifest.c MAX_MODULES mirrors.
         f"#define NK_TITLE_MAX_MODULES {title_manifest.MAX_TITLE_MODULES}",

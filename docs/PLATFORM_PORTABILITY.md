@@ -8,9 +8,9 @@ builds exist for development (below), but a successful object compile is not the
 | Area | Current state | Porting consequence |
 | --- | --- | --- |
 | Recompiler and guest memory | Mostly ISO C; guest arena is a 192 MiB host allocation | Compile on 64-bit targets, then validate address arithmetic, alignment, and memory budgets per device. |
-| Thread coroutines | Win32 fibers on Windows; `ucontext` plus `mmap` on glibc/musl POSIX; on Android (bionic has no `swapcontext`) and macOS (where it is deprecated) a stack-switch routine for x86-64 System V and AArch64, also selectable elsewhere with `SR_CORO_BACKEND_ASM` (`make coro-selftest-asm`); it is spelled for ELF and Mach-O, and `tools/test_native_host_backends.py` cross-assembles it for both | macOS still needs a stack-bounds query in place of `pthread_getattr_np`, and `_DARWIN_C_SOURCE` for the `mmap` flags, before the backend builds there (#329). Consoles need a supported platform backend behind `sr_coro`. |
-| Window, input, and presentation | The SDL3/Vulkan presenter is host-neutral and is the only presenter on a host without Win32/GDI; GDI, Win32 input and the message pump are `_WIN32`-only behind the same `gui_*` API | Keep the SDL path portable and the GDI path in the Windows backend. |
-| Audio | SDL3 audio stream | Portable in principle; validate device lifecycle, latency, and suspend/resume on each platform. |
+| Thread coroutines | Win32 fibers on Windows; `ucontext` plus `mmap` on glibc/musl POSIX; on Android (bionic has no `swapcontext`) and macOS (where it is deprecated) a stack-switch routine for x86-64 System V and AArch64, also selectable elsewhere with `SR_CORO_BACKEND_ASM` (`make coro-selftest-asm`); it is spelled for ELF and Mach-O, and `tools/test_native_host_backends.py` cross-assembles it for both | On macOS the main thread's stack bounds come from `pthread_get_stackaddr_np` and `pthread_get_stacksize_np`. Consoles need a supported platform backend behind `sr_coro`. |
+| Window, input, and presentation | Desktop builds use the SDL3/Vulkan presenter by default; GDI, Win32 input and the message pump are `_WIN32`-only behind the same `gui_*` API | Keep the SDL path portable and the GDI path in the Windows backend. |
+| Audio | SDL3 audio stream or the port's `sr_audio_*` backend | Portable in principle; validate device lifecycle, latency, and suspend/resume on each platform. |
 | Video decode | The common project-authored PSMF producer owns stream demux and AU boundaries; Windows uses Media Foundation; elsewhere the pinned, vendored FFmpeg n4.4 H.264 decoder subset (`src/rt/h264_ffmpeg_sub/`, LGPL-2.1-or-later, generic C, statically linked, no system FFmpeg) is the default `sr_h264` backend, and `H264_FFMPEG=0` keeps the fail-closed null backend | Android already builds the same subset for its ABI inside each title runtime (`nk_add_title_runtime` in `CMakeLists.txt`); validate decode speed on target devices (the C-only DSP paths are slower than SIMD). |
 | HLE host services | `hle.c`'s host-path layer has Win32 and POSIX branches; the remaining platform calls are moving onto `nk_platform` | Move the remaining filesystem, clock/timezone, sleep and process-exit services onto the platform layer. `tools/test_platform_seam.py` pins branch counts only in `src/player`, `src/core` and `src/ui`, so the `src/rt/hle.c` layer is a manual-review item. |
 | On-screen keyboard | The project-authored in-window keyboard: `osk_overlay.c` is pure C (state machine and session; no host window, SDL or Win32) and `osk_overlay_paint.c` draws it over the SDL3/Vulkan window, on Windows too whenever that presenter can draw it. `osk_win.c` (modal Win32 dialog, `wchar_t` interface) is the Windows-only fallback where it cannot (`osk_text_entry.h`) | Change the seam to explicit UTF-16 code units and provide mobile/platform UI backends; the overlay already covers every host with the SDL3/Vulkan presenter. |
@@ -32,12 +32,19 @@ caller:
   names are not on the seam: they live in `src/ui/nk_ui_ttf.c` and `src/rt/overlay/overlay_host.c`.
 - `src/player/player_host.h` and `player_host.c` own the launcher pieces that need SDL: the file
   pickers and their filters, showing a folder in the file manager, the window icon, and every
-  message box, which `SR_WINDOW_HIDDEN` sends to standard error instead of the desktop
-  (`tools/test_platform_seam.py` refuses a message box opened anywhere else).
+  launcher message box after SDL loads. Before that, `src/core/nk_sdl_startup_win32.c`
+  reports a DLL that Windows cannot load. Both paths respect `SR_WINDOW_HIDDEN`:
+  a hidden launcher writes to standard error.
+- `src/rt/gui.c` can ask a game's dialog in a system box when the window cannot draw it.
+  It refuses unattended runs before calling SDL on the thread stack. `tools/test_platform_seam.py`
+  checks both places.
+- `src/player/ui/player_ui_access.c` gives the launcher to the host's screen reader
+  ([#2748](https://github.com/Jstar269/nakagawa-recomp/issues/2748)): Windows' UI Automation. On every other host
+  `player_ui_access_create` returns NULL and the launcher runs without it.
 - Feature capabilities are asked, not inferred from the host: `package_builder_toolchain_download_available()`
   and `nk_update_install_supported()`.
 - User-facing text that names a host's own tools or folders takes an `NkHostKind`
-  (`player_data_dir_unavailable_text`, `player_folder_open_failure_hint`,
+  (`player_data_dir_unavailable_text`, `player_folder_open_failure_hint`, `player_build_tool_missing_text`,
   `player_launcher_unavailable_message_for_host`), so every host's words compile and are tested on
   every host.
 
@@ -62,18 +69,39 @@ Beside the host kind, `nk_platform_device_form()` says what kind of device the p
 phone or tablet, TV, or unknown. A Steam Deck is a Linux PC to the host kind, and a phone and a TV box are both
 Android. The answer is decided once, from what the system reports locally: on Linux the DMI board vendor and
 product name in `/sys/devices/virtual/dmi/id/` (Valve's `Jupiter` and `Galileo` are the Steam Deck), and Steam's
-own `SteamDeck=1` on any desktop system; on Android `NK_ANDROID_DEVICE_FORM` from the launcher (`tv`), else a phone
-or tablet. Nothing is sent anywhere. The rule is `nk_device_form_from`, inline in `nk_platform.h`, so it compiles and
-is tested on every host (`shared-helpers-selftest`). Unknown keeps today's behaviour.
+own `SteamDeck=1` on any desktop system. Nothing is sent anywhere.
 
-Today it names a handheld or TV beside the system in a compatibility report (`player_platform_name`). The plan,
-one small change at a time:
+On Android the app sets `NK_ANDROID_DEVICE_FORM` before the first screen. TV mode or a TV home screen (leanback)
+wins (`tv`). `handheld` has two signs, and either is enough:
 
-1. the Android launcher sets `NK_ANDROID_DEVICE_FORM=tv` from `UiModeManager` (leanback devices);
-2. Windows handhelds from their SMBIOS strings, read by the Windows backend;
-3. defaults by form: UI scale, whether touch controls show, and whether controller or keyboard hints lead;
-4. wording: "this PC" on a desktop and "this device" elsewhere, from the form instead of one string pair per system;
-5. the updater's choice of release file, where a form needs its own.
+- The player is held in the device's one landscape: the rule for the screen's direction (`handheldLandscape`, #5470).
+- A touch screen comes with a built-in gamepad. The same input device must be real, internal and report gamepad
+  buttons, a stick or D-pad, and at least one of A, B, X or Y.
+
+Everything else keeps the phone or tablet default (`touch`).
+
+Android's [InputDevice.isExternal()](https://developer.android.com/reference/android/view/InputDevice#isExternal())
+works even for a pad connected before launch. AOSP's
+[EventHub](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/main/services/inputflinger/reader/EventHub.cpp)
+reads [device.internal](https://source.android.com/docs/core/interaction/input/input-device-configuration-files)
+from the device configuration. Without that setting, USB and Bluetooth count as external and other buses as
+internal. A built-in USB pad needs `device.internal = 1` from the maker to count as internal.
+Android [reported the Retroid Pocket Duo's own pad as external](https://github.com/Jstar269/Nakagawa-Recomp/pull/5479):
+there the first sign decides. A small tablet with a landscape home screen and a pad attached at the start passes it
+too, and then has both a fixed direction and larger text.
+
+The rule is `nk_device_form_from`, inline in `nk_platform.h`, so it compiles and is tested on every host
+(`shared-helpers-selftest`). Unknown keeps today's behaviour.
+
+Today it names a handheld or TV beside the system in a compatibility report (`player_platform_name`), picks the
+launcher's layout, and lets a handheld's own buttons lead the launcher's prompts until a key is pressed. The words are
+the same everywhere: the launcher and the game call the machine "this device" (#4319). A first start on a handheld or
+a TV uses Large text (125), and a TV starts with the on-screen touch pad off; Settings and the Controls page change
+both. An existing settings file keeps its text size, or Standard if it has no size.
+What the host can do, such as build a game, never goes by the form. The plan, one small change at a time:
+
+1. Windows handhelds from their SMBIOS strings, read by the Windows backend;
+2. the updater's choice of release file, where a form needs its own.
 
 ## Port steps and status
 
@@ -128,6 +156,53 @@ changing guest semantics. Vulkan cannot be assumed. Any port must follow the tar
 SDK, distribution, and homebrew or licensed-development rules; do not place proprietary SDK
 material in this repository.
 
+#### A software runtime without SDL (#3406)
+
+`python tools/hle_sources.py --software` prints one source per line from the CMake title lists.
+Add the generated title and configuration, platform, presenter and audio. Use the include paths,
+section collection and defines in `ConsoleHostTests` in `tools/test_native_host_backends.py`.
+That Linux test loads a synthetic image and calls a registered body. It uses no console SDK.
+
+- Build with `SR_SOFTWARE_ONLY` and `SR_OFFLINE_ONLY`. The software GE owns VRAM. For movies,
+  add `h264_ffmpeg.c`, the CMake H.264 subset and its flags, and define `SR_H264_FFMPEG`.
+  Without a decoder the null backend reports the missing service.
+- With `SR_RUNTIME_LIBRARY`, call `sr_runtime_run` once after setting the environment. Pass the
+  normal driver arguments including the program name. Keep the process available to the
+  driver through shutdown. It can call exit and registers exit handlers.
+- Set `SR_HOST_CLOCK` to a thread-safe function returning monotonic nanoseconds as `uint64_t`.
+  Set `NK_SCHED_HOST_HEADER` to a quoted header implementing the thread operations that
+  `src/rt/sched.c` names at its includes.
+  Thread creation returns a handle or NULL. Join waits for completion. Wait releases the
+  mutex and takes it again before returning. Timed waits take milliseconds, delays take
+  nanoseconds. Without a thread provider the scheduler runs reads inline and checks deadlines
+  at scheduler boundaries. Set `SR_HOST_DELAY_NS` for a custom delay on that path.
+- `SR_CORO_HOST_STACK` uses the x86-64 or AArch64 switch and the three hooks in `sr_coro.h`.
+  Return actual thread bounds and a mapping with an inaccessible low guard. Set
+  `SR_GUEST_CORO_STACK_SIZE` in bytes for all units. Supply the deepest native call chain
+  measured for this build in `stack_required`. The driver requires that figure plus 128 KiB
+  to unwind. A measurement cannot bound future calls. Dispatch still checks live space.
+- `NK_HAS_SPAWN=0` removes the recorder and reports a recording request once. The newlib
+  template in `nk_platform_n3ds.c` selects this by default with `NK_NEWLIB_DATA` set to
+  an absolute application folder. Mount its parent first. Define `NK_NEWLIB_MEMALIGN`
+  only for a libc with memalign but no posix_memalign.
+- Use `SR_CD_FAT` only on a single link-free volume with one writer and no nested mounts.
+  Set `SR_MEMSTICK` to an absolute folder. The Memory Stick, loose data and saves share
+  the FAT checks in `vfs_contained.h`. Supply `sr_cd_fat_commit` to flush directory changes
+  and return zero on success. The port must provide atomic replacing rename or refuse
+  replacement without deleting the old file. Test power loss on the target. On Linux
+  use `SR_CD_TEST_FAT` too, only in a private fixture without concurrent mutations.
+- For a null device example compile `harness_stubs.c` with `SR_NULL_HOST`. Replace that
+  unit with the port's implementations. Follow `recomp.h` for input, presentation,
+  pause and shutdown. Pump events, latch taps until sampled and centre analog axes at
+  128. Count only frames actually presented for acceptance. Refuse a required window
+  or unsupported pause explicitly.
+- The audio backend consumes interleaved signed stereo at 44100 Hz. Copy samples before
+  returning. Report queue depth and device pull size in frames. Without a device report
+  -1 queued and zero pull so guest pacing stays virtual. Report the refill window with
+  `sr_audio_set_latency_frames`. Zero restores one display period. The scheduler's observed
+  late wakes can increase the reserve. Pause must preserve queued audio and cleanup must
+  tolerate repeated calls.
+
 The opt-in Lite guest-memory layout (`SR_LITE_COMPACT_MEMORY`) packs 32 MiB of RAM, 2 MiB of
 physical VRAM and 16 KiB of scratchpad into one host allocation. The CPU can address VRAM
 through all four PSP views. To exercise this layout on a Linux PC, use a separate build root
@@ -145,10 +220,11 @@ build/lite-memory-pc/ci/hle_thread_selftest.exe --compact-partition-bounds
 The display case uses the HLE harness's in-memory presenter. For the Vulkan VRAM viewer
 identity check, the following runs on Mesa's software Vulkan driver with an Xvfb display.
 Set the driver path to the location of the installed Lavapipe manifest on your system.
+`-noreset` keeps Xvfb from resetting when one program leaves, which can turn the next one away.
 
 ```bash
 VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json SDL_VIDEODRIVER=x11 SR_WINDOW_HIDDEN=1 \
-    xvfb-run -a make -j4 "${compact[@]}" vram-view-identity-selftest
+    xvfb-run -a -s "-screen 0 1280x800x24 -noreset" make -j4 "${compact[@]}" vram-view-identity-selftest
 ```
 
 A driver built with this option accepts a standalone ELF or a relocated flat image.
@@ -185,7 +261,17 @@ SMDH icon (`default_icon.png`).
 make -j4 -f mk/lite_3ds.mk lite-3ds
 ```
 
-The PC scaler, button mapping and frame-log tests run with `python3 -m unittest tools.test_lite_3ds`.
+The cube and disc builds use `-O2` for `src/rt/ge.c` and keep `-Os` for the rest of the runtime.
+The software GE skips work that cannot change a triangle's texture level or filter.
+It converts an edge value to a float from 32 bits when it fits and from 64 bits otherwise.
+
+In the [original New 3DS test](https://github.com/Jstar269/Nakagawa-Recomp/pull/5643),
+the cube went from 3.05 to 3.92 frames per second.
+The software GE took about 239 ms per frame, down from 311 ms.
+The program grew by 53 KB.
+Those figures cover the cube on that build only.
+
+Run `python3 -m unittest tools.test_lite_3ds` on a PC to check the build flags, scaler, buttons and frame log.
 The target checks the application memory budget before creating `gu-cube.3dsx`. Copy that
 file and `gu-cube.smdh` from `build/lite-3ds/cube/` to `sdmc:/3ds/gu-cube/` and
 start the application in Homebrew Launcher on a New 3DS. START+SELECT requests exit.
@@ -200,6 +286,9 @@ drives the PSP analog stick. Audio uses the existing null output.
 The build keeps no saves claims record of the shared Memory Stick (#2744): an
 `SR_SAVES_CLAIMS` value set anyway is refused once with `SAVES_CLAIMS_UNSUPPORTED`,
 and nothing is recorded.
+
+While the program runs, the bottom screen names the build, lists which button is which and
+says how to quit. It is drawn once at the start, so it adds nothing to a frame.
 
 The device writes `sdmc:/3ds/nakagawa-lite/log.txt`. It identifies the linked ELF, reports
 available memory and writes frame windows and first-seen HID inputs on exit. Each window
@@ -221,9 +310,61 @@ its host tests check. No disc title has booted from this route on a New 3DS or i
 emulator yet. The Old 3DS stop was seen only in an emulator, with the cube build; that is
 not a console measurement.
 
-The same target builds one disc the PC has already compiled. It reuses that disc's
-generated C and its flat image, and runs the title from the SD card. Pass the disc's
-validated title manifest (it must have a `disc` block) and its existing build directory:
+**From a game in Nakagawa.** One command builds a disc that Nakagawa already has and writes
+the files for the SD card:
+
+```sh
+python tools/nk_cli.py build-package <DISC_ID> --target n3ds --n3ds-sdl3 <folder>
+```
+
+It needs the tools of a PC build ([setup](SETUP.md)) and two things more, and downloads neither:
+
+- devkitPro with its **3DS Development** package. It is looked for in the folder `DEVKITPRO`
+  names, then where the installer puts it (`C:\devkitPro` on Windows, `/opt/devkitpro`
+  elsewhere). On Windows the installer sets `DEVKITPRO` to `/opt/devkitpro`, which is no
+  Windows folder; that value is skipped. devkitPro need not be on the search path, which stays
+  as it is: only the build's own processes get devkitPro's shell. Elsewhere the system's own
+  `awk`, `sha256sum` and the other shell tools are used.
+- SDL3 built for the 3DS as a static library: a folder with `include/SDL3/` and
+  `lib/libSDL3.a`, named by `--n3ds-sdl3` or `NK_N3DS_SDL3`. devkitPro has no such package.
+
+Make cannot carry a space in the name of either folder; such a folder is refused by name
+(`PACKAGE_UNSUPPORTED_PATH`).
+
+The game's generated C is shared with the PC build, whose own package stays as it is
+(`tools/nk_core/n3ds_export.py`). The build folder is kept in
+`<user data>/cache/n3ds/<DISC_ID>/`, so a stopped build goes on where it was and a second one
+compiles only what changed. A new Nakagawa, SDL3 or devkitPro compiles everything again: their
+content is compared, not their file dates. The result is
+`<user data>/exports/n3ds/<DISC_ID>/sd/`: copy the `3ds` folder in it to the top of the SD
+card. The folder holds the disc image, the fonts and everything in the table below except the
+saves and the log, which the console writes. It is replaced as a whole, and only when the
+build has passed every check. Files you put in it yourself, such as saves copied back from the
+console, are taken along to the new one; `nakagawa-export.json` beside `sd` lists what the
+build wrote. If the computer went off while the folder was being replaced, the next build puts the
+last one back. The last one stays beside the folder as `.<DISC_ID>.previous-<number>` in three
+cases: you made the folder anew before the next build, a build was stopped after its new folder
+was in place and before it could mark the old one as replaced, or the drive reported an error
+when the new folder was written through or the old one was marked. No build deletes it. The
+build log names it and its size: "An earlier export was kept in `<folder>` (`<size>`). Check it for
+saves or other files you want before deleting it." Delete it by hand once you have what you want
+from it. An error that comes only once the old folder is marked as replaced leaves it for the next
+build, which deletes it. Before an old folder is deleted, the files you put in it yourself are written through
+to the drive in the new one, so a power cut seconds after a build does not lose them. On Windows,
+and on a drive that can't confirm a folder's names, that covers the files, and the folders' lists
+of names follow in the drive's own time. A link
+or folder junction in a leftover is deleted as a link; what it points to is not touched.
+Refusals have names ([failure codes](FAILURE_CODES.md)): a missing tool, a game that asks for the 64 MB of a
+later PSP, and a game whose program is too big are all refused before a file is written for
+the card. An enhanced or Ace build is refused too (`N3DS_EXPORT_STOCK_ONLY`).
+
+To compare two builds, compare the loaded sections of the ELF files, not a hash of the
+`.3dsx`: the packing order of its files differs between Windows and Linux.
+
+**From a build directory.** The same makefile target builds one disc the PC has already
+compiled. It reuses that disc's generated C and its flat image, and runs the title from the
+SD card. Pass the disc's validated title manifest (it must have a `disc` block) and its
+existing build directory:
 
 ```sh
 make -j4 -f mk/lite_3ds.mk LITE_TITLE=1 GAME_NAME=<game> BUILD_DIR=build/<game> \
@@ -237,8 +378,11 @@ stops by name before compiling when an input is wrong: `LITE_TITLE_MANIFEST_REQU
 `LITE_TITLE_GENERATED_INPUT_MISSING`, `LITE_TITLE_IMAGE_MISSING`,
 `LITE_TITLE_DISC_REQUIRED`, `LITE_TITLE_REVISIONS_UNSUPPORTED` (the build accepts one disc
 ID, so a manifest that lists compatible revisions is refused),
-`LITE_TITLE_IMAGE_BASE_UNSUPPORTED` or `LITE_TITLE_IMAGE_LAYOUT_INVALID`. `lite-3ds-image` then checks the memory budget with the
-title's own image, a 4 MiB linear heap and the VFPU tables (`LITE_MEMORY_BUDGET_EXCEEDED`).
+`LITE_TITLE_IMAGE_BASE_UNSUPPORTED` or `LITE_TITLE_IMAGE_LAYOUT_INVALID`. `lite-3ds-image` then checks two sizes.
+The linked program (code, data and bss) must fit between `0x00100000`, where the 3DS maps it,
+and `0x04000000`, where the heap starts: 66,060,288 bytes (`LITE_CODE_WINDOW_EXCEEDED`). The
+memory budget must hold with the title's own image, a 4 MiB linear heap and the VFPU tables
+(`LITE_MEMORY_BUDGET_EXCEEDED`).
 RomFS carries only the build record and the project's VFPU tables. The game's data stays
 on the SD card, in one folder per disc:
 
@@ -294,7 +438,9 @@ build is Experimental and slow; speed is not a gate.
 `NK_GE_RENDERER_SEAM` for CMake; [#3532](https://github.com/Jstar269/nakagawa-recomp/pull/3532)),
 and the OpenGL presenter of stage 1 exists as a unit with its own tests but no caller
 (`src/rt/gpu_gl/gl_present.c`, [#3600](https://github.com/Jstar269/nakagawa-recomp/pull/3600)).
-R1, R2 and the later OpenGL stages are design.** This section describes the Vulkan
+The Vulkan renderer's GE shader also draws the software GE's pixels on OpenGL in a test
+([OpenGL stages](#opengl-and-fixed-function-stages)). R1, R2 and the later OpenGL stages are
+design.** This section describes the Vulkan
 implementation as it stood when the plan was written, and the sequence for adding a second
 renderer. Its code citations name functions, not line numbers, so they stay findable as the
 files change. The Vulkan route is the compatibility reference for
@@ -462,13 +608,19 @@ affect admission for each draw.
 ### OpenGL and fixed-function stages
 
 Use one project-authored desktop GL 3.3 core and ES 3.0 implementation, with version-specific
-shader preambles and runtime-loaded GL declarations. The first local route is Windows core
-GL, then Linux with Mesa software GL and a separately requested ES context. Require explicit
+shader preambles and runtime-loaded GL declarations. Windows and Linux desktops are the
+first targets together: a stage is finished when its cells pass on both, on Windows in a core GL
+context and on Linux in a core GL and a separately requested ES context. Require explicit
 renderer selection until parity is measured. No bundled ANGLE or PPSSPP imports are needed
 for these stages. Android and applicable boards need their own EGL/device results. Switch
-and web need separate host work. Vita is outside this GLES route. The New 3DS fixed-function
-renderer follows separately, after the neutral seam. Its software SDL presentation and
-emulated software cube exercise a different rendering path.
+and web need separate host work. PS Vita stays a candidate for this route, not yet a target. The GE
+shader needs 32-bit integers, `texelFetch`, `textureGrad`, screen derivatives, flat varyings and a
+uniform block, and the renderer an RGBA8 target with 16-bit depth. The public pages of the two Vita
+graphics libraries that the design draft on [#3493](https://github.com/Jstar269/nakagawa-recomp/issues/3493)
+read describe less than OpenGL ES 3.0; no device has been tried. Until one of them is shown to offer
+those features, or a plan covers the missing ones, the Vita port starts on the software GE. The
+New 3DS fixed-function renderer follows separately, after the neutral seam. Its software SDL
+presentation and emulated software cube exercise a different rendering path.
 
 | Order | Scope and gating dependency |
 | --- | --- |
@@ -476,7 +628,15 @@ emulated software cube exercise a different rendering path.
 | 2. Initial GPU primitives | Admit only qualified 8888 clear, untextured/textured triangles and sprites, nearest/linear filtering, alpha test and selected blends. Support ordered coherent handoff before admitting GPU drawing. Add hardware depth only with the qualified D16 round trip and alternating GPU/CPU depth fixtures. |
 | 3. Packed colour and destination access | Add 5650/5551/4444 lattice conversion, GE dither, shader blends, stencil-in-alpha and logic through snapshots. Prove overlap ordering and every claimed operation against the software and PSP cells. |
 | 4. Transfer and scale | Add admitted RTT, block transfers, aliased targets and scales above 1x. Verify top-left readback and retain a bounded capability/refusal reason for each unproved state. Add optional ordered fetch only after destination/depth/discard cases qualify. |
-| 5. Enhancements and platforms | Certify each Ace part separately. Texture scaling, packs and host mip chains have reusable CPU parts and cache integration work. AF needs measured API capability. Twin/SSAA, depth32, wings, GPU T&L, upscalers, UI and motion smoothing have independent render, format, memory or synchronization gates. Reuse front-end software features where they already apply. Report unavailable requested parts without changing the authentic guest contract. |
+| 5. Enhancements and platforms | [Qualify each part](#enhanced-and-ace-on-opengl) on each host. Keep Authentic unchanged. |
+
+Stage 2 is the first target for a real game's menu on Windows and Linux. Check a private
+menu run against the software GE, counting GPU draws and named fallbacks. For indexed
+textures, reuse the GE's CPU palette (CLUT) decode and pay for a new upload when the palette
+changes. Stage 3 keeps stencil in the stored alpha field and computes doubled blend factors
+in the shader. Both can need a destination copy. In stage 4 blit only compatible, disjoint
+block transfers. Otherwise sync the source rows and use the checked CPU copy. A guest read
+can stall for readback. Above 1x select the top-left sample before the transfer.
 
 The initial GL destination-read route copies an immutable rectangle into a separate texture.
 This costs a copy and may split a batch. Sampling an image level while rendering to that level
@@ -502,6 +662,118 @@ first proof. A later asynchronous transfer must preserve the same generations. S
 [OpenGL ES 3.0.6, sections 2.12, 4.1.9 and 4.3][es-spec] and
 [GLSL ES 3.00, section 4.5][glsl-spec].
 
+**Measured: the GE shader needs no OpenGL version of its own.** `gl_shader_source` in
+`tools/shader_embed.py` rewrites the declarations of the Vulkan renderer's `psp.vert` and `psp.frag`
+into GLSL 3.30 core and GLSL ES 3.00, and gives both a `bitfieldExtract`, an `umulExtended` and an `ldexp`,
+which they lack; no line of the GE's arithmetic changes. `GeShaderOnGlTests` in `tools/test_gl_present.py` runs 57 display-list cells
+on each API, through the software GE and through `GeGpuHooks` into OpenGL, and compares every colour and
+depth pixel. On Mesa llvmpipe:
+
+- 49 cells match exactly: coverage on the 1/16 grid, culling, all 968 factor and
+  equation states, ordered overlap, the sixteen logic operations, the stencil tests and operations,
+  dither, alpha test, nearest textures and clear mode, in all four pixel formats. In 8888 only: a
+  cell of exact edge ties, the color test, the depth test, fog, the replace and add texture functions,
+  linearly filtered textures, the automatic level of detail that a transformed triangle picks per span of
+  4 pixels, and the slope mode's blend of two mip levels.
+- The other 8 cells are 8888 too. Interpolated colours and depths differ by up to one code, a modulate, decal
+  or blend texture function by up to two, and a perspective-correct nearest texture takes the neighbouring
+  texel at 1 of 41,178 pixels.
+- All 65,536 depth values pass OpenGL's -1 to 1 clip space into a D16 image and back, and OpenGL ES 3.0
+  reads them through a pass that packs them into RGBA8. `EXT_clip_control` is not needed for them.
+
+A triangle that leaves the target may be clipped by the driver, and the moved edge can then miss or
+take a pixel centre that lies on or beside it. The coverage cells leave that case out; the automatic
+level-of-detail cell has such triangles on purpose and may differ at 8 pixels (on llvmpipe none does).
+The cells also leave out fixed-function blending, constant mip levels, a level of detail in through mode,
+render targets as textures, partial write masks, lines, points and render scales above 1.
+
+On OpenGL a `flat` varying comes from a triangle's last vertex, on Vulkan from its first. The shader reads
+the position of vertex A from one, so an OpenGL renderer submits a triangle as B, C, A. The triangle's three
+texture planes are `flat` too: on Vulkan each vertex holds one, here that last vertex holds all three.
+
+One graphics card has run them, before the two level-of-detail cells were added and the shader took that
+level per span and filtered textures itself: on Windows, an NVIDIA RTX 3080 with driver 621.47 passed the
+other 55 cells within the bounds of that time and all 65,536 depths on each API, with the perspective texture
+off at 11 pixels.
+No AMD, Intel or mobile driver has. No hosted job runs OpenGL on Windows, so that half is a run on a
+Windows PC: `python -m unittest tools.test_gl_present.GeShaderOnGlTests`, with a C compiler and a
+`pkg-config` that finds SDL3. It opens a hidden window through SDL's normal video driver there. The
+presenter's own test still asks for SDL's offscreen driver and skips on Windows; a skip is not a pass.
+
+### Enhanced and Ace on OpenGL
+
+There is no playable GL renderer. GL runs the frame uploader and the shader tests above.
+This plan covers desktop GL 3.3 and ES 3.0 separately. **Shared** means the work already
+happens outside the graphics API. **Port** needs new GL code or integration. **Vulkan**
+means unavailable on both GL profiles in this plan. Neither profile guarantees compute
+shaders, Vulkan presentation timing or HDR output.
+The cost column describes work each part adds.
+
+The list follows `k_feature_key` in `src/rt/ace.c`, the [enhancement contract](ENHANCEMENT_CONTRACT.md)
+(sections 2.2 and 9–11), `gui.c` and `gpu_sdl3vk/sdl3vk.c`. Keep the same mode, package and
+online restrictions. For each row force the missing capability too. Name an unavailable
+part with `ace_feature_unavailable` or the presenter's own report. Check the effective settings
+and keep unrelated parts running. A bad launch line or a required package that fails validation
+still follows its existing refusal rules. Compare each part off with the same run without it.
+Check guest reads as well as the shown frame. A display-only change must leave guest bytes alone.
+The tests below are acceptance criteria for GL. Named Vulkan cells need to run against GL too.
+
+| Part | GL plan | Host needs | Cost | Without it | Acceptance test |
+| --- | --- | --- | --- | --- | --- |
+| Render scale | Port | Larger colour and depth targets | Scale squared in pixels | 1x | Check top-left colour and depth on readback at 2x and 4x |
+| Live scale change | Port | Drain, sync and recreate targets | Stall and allocation | Keep last working scale | Change with pending writes and lose the device during restart |
+| Finer filtering above 1x | Port | Fractional texel weights | Shader arithmetic | PSP sixteenths at 1x | Repeat `exact-modes` including the colour test |
+| Smooth vertex colour above 1x | Port | Keep fractions through texture combine | Shader precision | Cut to whole steps at 1x | Repeat `colour-modes` with colour doubling |
+| Scaled render targets as textures | Port | Compatible target texture or snapshot | Resident images and copies | Sync and decode at 1x | Check detail, offsets and depth alias in `rtt-scale` and related cells |
+| Texture filtering (`af`) | Port | Anisotropic filtering extension and measured limit | Extra samples | Clamp to supported level or use game filter | Minify a tilted surface and leave through-mode pixels alone |
+| Crisp system text (`text`) | Port | Window font pass | Glyph draws | Original keyboard | Check keyboard at two sizes and unchanged capture |
+| Speed readout (`readout`) | Port | Flip, VBLANK and fence counters plus overlay | Timing and text | No readout | Separate low FPS from slow guest time and measured GPU waits |
+| Game badge (`notice`) | Port | Timed window overlay | Text at launch | No badge | Check tier, expiry and absence from capture |
+| Widescreen Fill (`wide`) | Port | Compose software or GPU side images | Extra draws and buffers | Centre picture only | Check side geometry, centred HUD and identical VRAM |
+| Widescreen shape (`wideshape`) | Port | Size wings for window or fixed ratio | Wider images | Adaptive with Fill | Resize and check 16:9, 21:9 and 32:9 crops |
+| Smooth motion (`smooth`) | Vulkan | Compute, history, depth and HUD mask | Motion search and extra presents | Real frames only | Check x2 on motion and cuts, with no extra guest flips |
+| Clean pitched sound (`sas`) | Shared | SAS sinc resampler | CPU filter taps | Stock resampling | Compare pitched voice samples in guest RAM |
+| Finer patches (`tess`) | Shared | GE subdivision and vertex space | More triangles | Guest divisions | Compare patch edges, triangle count and GE clocks |
+| Stick dead zone (`stick`) | Shared | Live analogue samples | Remap per sample | Raw stick | Check rest, first movement, limits and unchanged latch time |
+| Automatic loads (`load` auto) | Shared | Disc and silence detector, paced clock | Faster guest work | Normal pacing | Start on an eligible load and stop on sound |
+| Short waits (`load` fast) | Shared | Verified title wait sites | Site checks | Stock waits | Compare declared and unrelated VBLANK waits |
+| Wider culling (`cull`) | Shared | Verified matrix hook and Fill | Track matrix uses | Stock culling | Check side objects and matrix reuse with Fill on and off |
+| 32-bit depth (`depth`) | Vulkan | Renderable, transferable float depth and tested bias | Twice the D16 storage | D16 | Check ties, write masks and guest D16 conversion in `host-depth` |
+| Full 32-bit colour (`twin`) | Port | Separate colour and depth, mirrored writes | Second draw and surfaces | Show guest target | Check packed colour through feedback and exact guest readback |
+| Supersampling (`ssaa`) | Port | Larger display twin and box resolve | 4 or 16 samples per pixel | Lower factor or off | Compare edge averages and unchanged guest pixels at both factors |
+| Unclipped sound (`peak`) | Shared | Wide mix and true-peak limiter | Buffer and filter | Saturated mix | Overdrive voices and check host peaks and unchanged guest bytes |
+| Sharp game text (`glyphs`) | Port | CPU tile rebuild and cache upload | Analysis and tile storage | Original atlas | Rewrite a glyph and reject hard-edged art and 1x |
+| Smooth far textures (`mips`) | Port | Upload CPU chain and sample trilinearly | Chain build and storage | Game levels | Check distant single-level texture and untouched game chain |
+| Texture pack (`texpack`) | Port | Match, decode and cache replacement | I/O and image memory | Original texture | Check hit, changed palette, wrong title and budget miss |
+| Late pad sampling (`pad`) | Shared | Timed 60 FPS package update boundary | Wait within period | Normal update time | Check input on both sides of deadline and update count |
+| Soft shadows (`shadow`) | Port | Match declared texture and upload softened copy | CPU filter and cache | Stock alpha | Check declared edge and an undeclared lookalike |
+| Texture scaling (`texscale`) | Port | xBRZ worker and upload budget | CPU and larger images | Original until ready | Compare scaled pixels and invalidate on rewrite |
+| Smart 2D (`smart2d`) | Port | Detect aligned 1:1 draws and select nearest | Per-draw checks | Game filter | Check a flipped sprite and reject a subpixel drift |
+| Smooth lines (`lines`) | Port | Joined triangle strips above 1x | Geometry and coverage | PSP pixel steps | Check sloped joins for double blending and unchanged 1x |
+| File patches (`files`) | Shared | Verified disc ranges | Check and merge reads | Original files | Read across both patch edges and check untouched bytes |
+| Movie captions (`captions`) | Port | Picture identity, cue tracking and overlay | Matching and text | No cue | Pause, resume and reject ambiguous copies, check clean recording |
+| 60 FPS game logic | Shared | Verified timing package and clock | More updates | Stock when off, refuse missing selected package | Replay inputs and compare update counts and elapsed guest time |
+| Fast forward | Shared | Scheduler and hotkey input | More work per second | Paced clock | Hold and release at each speed and check online lockout |
+| Sharper enlarging (FSR 1) | Vulkan | Compute and intermediate image | Upscale and sharpen passes | Normal scaling | Compare window edges and unchanged source capture |
+| Sharper movies (FSR 1) | Vulkan | Movie detection and FSR 1 | Extra passes at output size | Normal presentation | Check CPU and GE movie frames and reject a partial match |
+| Sharper movies (Anime4K) | Vulkan | Compute and temporary images | 2x passes then FSR 1 if needed | Normal presentation | Compare 2x stages and output at a separate recording size |
+| Low latency | Vulkan | Present IDs and nonblocking display completion queries | Poll queue per frame | Normal present order | Drain a persistent FIFO delay and leave transient stalls alone |
+| HDR output | Vulkan | HDR10 surface and PQ conversion | Final full-frame pass | SDR | Measure black and selected white including UI, check SDR recording |
+| Window scaling | Port | Upload filter exists, sharp scaling needs an intermediate | Blit or two passes | Direct fit | Compare integer, sharp and bilinear corners on both APIs |
+| VSync | Port | Selectable swap interval | Possible queue delay | Report actual interval | Toggle and measure swaps without blocking guest progress |
+| Fullscreen | Port | SDL window mode switch | Resize buffers | Windowed | Toggle twice and check aspect and input |
+| Frame pacing | Shared | Monotonic clock and nonblocking present | Per-frame scheduling | Native cap | Change cap and check first slot and guest ticks |
+| GPU transform and lighting | Vulkan | Preserve float subnormals and operation order | Vertex shader and buffers | CPU transform | Compare clipping and near-zero inputs against `ge.c` |
+| Pause menu and dialogs | Port | Window UI pass and input | Overlay draws | Require working UI before play | Navigate, dismiss and resume without leaking presses |
+| Render notice | Port | Dismissible overlay in every mode | Text draw | Name fallback in log | Force software, dismiss and check capture stays clean |
+| Performance HUD | Port | Timing counters and overlay | Sampling and draws | Omit missing metrics | Check unavailable queue timing and overlay bounds |
+| Frame capture | Port | Source readback with correct pitch | Copy and possible stall | Report failure | Compare exact CPU and GPU bytes before overlays |
+| Video recording | Port | Ordered readback at recording size | Transfers and encoding | Report failure | Check frame order, scaling and exclusion of captions |
+
+Window controls and diagnostics also serve Authentic. The render notice is independent
+of the game badge. `tier` labels the run. Presets and Performance mode
+select settings before rendering. No build offers `smooth=match`.
+
 ### Collision and admission boundaries
 
 Keep R0, R1 and the R2 extraction slices independently reviewable from fresh `origin/main`.
@@ -520,7 +792,7 @@ source project-authored and derived evidence in local ignored storage.
 | --- | --- |
 | Vulkan seam parity | On an unchanged base and the candidate use the same host, SDL build, device/ICD, settings and synthetic inputs. Run `gpu-coherence-selftest`, `gpu-capture-selftest`, `gpu-texscale-selftest`, `ge-first-bad-draw-selftest` and display smoke. Record per-leg outcomes and compare deterministic P6 RGB bytes or hashes with dimensions and row order. Include unchanged replay colour/depth, present source, and snapshot/VRAM view cases where touched. Compare each host to itself. |
 | Scope of capture goldens | Vulkan capture selftest compares CPU/GPU source images byte for byte, including pitch/format, at 480×272 and 960×544. It captures the original source, so the new presenter needs a final host-framebuffer test too. Display-smoke's logged generated image SHA identifies the guest image. The separate offscreen frame check compares exact synthetic RGB pixels and the VRAM sidecar. These three observations have different boundaries. |
-| Portable raster | Reset synthetic guest state between a hook-free `ge.c` run and each backend run. Require list termination, successful sync and proof the intended hardware or named fallback path ran. Compare exact bytes or the declared native-field tolerance. The current Vulkan `psp-raster` cell compares its actual 1x output with an embedded mirror of 189 measured PSP digests. It requires 166 exact GPU rows, permits up to two native units per field on 20 enumerated GPU rows against separately digest-verified `ge.c`, and requires exact expected fallback on three rows. Reuse the fixture/digests, and qualify a new backend's own classes. |
+| Portable raster | Reset guest state between software and backend runs. Check list completion, sync and the draw path. At 1x, `coherence_run_psp_raster` in `src/rt/gpu_sdl3vk/ge_gpu_selftest.inc` checks `ge.c` against all 189 PSP-GE-RASTER-001 digests. Vulkan must draw all 189 with no software GE fallback. It requires 169 exact matches. The 20 names in `k_gr_vk_divergent` may differ from `ge.c` by at most two units per native colour field. On Mesa 25.0.7 lavapipe, `--case psp-raster` matched 170 exactly (including one of the 20) and 19 within that bound. Reuse the fixtures and qualify each new backend's own limits. |
 | Guest coherence and depth | Exercise hardware → software → hardware on the same surfaces. Check colour and D16 bytes, changed ZBP/stride, partial CPU store, aliased read, delayed readback and failed handoff. Keep Vulkan's resource faults and slot/barrier assertions. Prove a missing destination snapshot, stale commit, skipped depth handover and swapped packed depth bytes fail their intended cells. |
 | Final present and new GL routes | Check actual GL profile, renderer and pixel results in the test process. Mutants should independently fail row orientation, winding, host dithering/guest quantization, clip-depth mapping, top-left scale sampling, logic operation and precision admission. A desktop context run proves the desktop route. ES requires its own draw, read and present. Physical qualification of the fixed-function target requires its own run and measurements. |
 
@@ -693,9 +965,9 @@ building for Android uses. No make link line names the raw option; `tools/test_b
 also clear `OS`, or the target stays Windows. For example,
 `mingw32-make -n OS= HOST_KIND=Darwin profiler-selftest` shows `-Wl,-dead_strip`.
 
-`src/rt/sr_coro.c` does not build on macOS yet: it reads the main thread's stack with
-`pthread_getattr_np`, which macOS lacks, and needs `_DARWIN_C_SOURCE` for `MAP_ANONYMOUS` and
-`MAP_NORESERVE`.
+On macOS a source file that defines `_POSIX_C_SOURCE` or `_XOPEN_SOURCE` also needs
+`_DARWIN_C_SOURCE`, which gives back `MAP_ANONYMOUS`, `pthread_get_stackaddr_np` and the other
+Darwin declarations those two hide. CMake defines it for every file of an Apple build.
 
 ## Definition of support
 

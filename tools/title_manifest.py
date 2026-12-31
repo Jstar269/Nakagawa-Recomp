@@ -39,6 +39,9 @@ PATH_COMPONENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 # carry the spaces, brackets and non-ASCII characters of ordinary dump names. Characters
 # Windows forbids in file names, and control characters, stay rejected.
 DISC_PATH_COMPONENT_RE = re.compile(r'^[^<>:"/\\|?*\x00-\x1f\x7f]+$')
+# The slash follows the device's own colon: is_guest_device_path in
+# src/core/nk_title_manifest.c and the schema's guest_path pattern.
+GUEST_DEVICE_PATH_RE = re.compile(r"(disc0|umd0|ms0|flash0|host0):/")
 DEVICE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]{0,15}:$")
 # Windows device names, the same set as manifest_reserved_device in
 # src/core/nk_title_manifest.c and zip_reserved_device in src/core/nk_zip.c: COM and
@@ -150,6 +153,9 @@ DECLARABLE_BINDING_FAMILIES = (
     *RUNTIME_BINDING_OBJECTS,
 )
 
+#: How many of the user's own title manifests load at once: NK_TITLE_MAX_OVERLAYS in the
+#: native catalog, which tools/title_catalog_codegen.py writes from this value.
+MAX_TITLE_OVERLAYS = 8
 MAX_LOOSE_CONTENT_ROOTS = 16
 MAX_LOOSE_CONTENT_PRECEDENCE = 65535
 MAX_LOOSE_CONTENT_EXCLUDES = 2
@@ -414,7 +420,8 @@ def validate_disc(value: Any, path: str) -> dict[str, Any]:
         result["builds"] = validate_disc_builds(value["builds"], f"{path}.builds")
     revisions = value.get("compatible_revisions")
     if policy == "exact-disc-id":
-        if revisions is not None:
+        # Naming the field is what is refused, a null value included, as the native loader does.
+        if "compatible_revisions" in value:
             fail(f"{path}.compatible_revisions", "is forbidden for exact-disc-id policy")
         return result
     if revisions is None:
@@ -849,7 +856,7 @@ def validate_modules(value: Any, path: str) -> list[dict[str, Any]]:
                      f"0x{GUEST_MODULE_RAM_HI:08x})")
         if "guest_path" in item:
             guest_path = text(item["guest_path"], f"{item_path}.guest_path", 256)
-            if not guest_path.split(":", 1)[0] in {"disc0", "umd0", "ms0", "flash0", "host0"}                     or ":/" not in guest_path:
+            if not GUEST_DEVICE_PATH_RE.match(guest_path):
                 fail(f"{item_path}.guest_path", "must be an absolute PSP device path (e.g. disc0:/...)")
             entry["guest_path"] = guest_path
         if "load_address_evidence" in item:

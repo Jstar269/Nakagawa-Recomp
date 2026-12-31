@@ -564,6 +564,22 @@ static void archive_original_child(const char *path, size_t depth,
     }
 }
 
+int sr_archive_vfs_has_dir(const SrArchiveVfs *vfs, const char *dir_key) {
+    char prefix[NK_XB_MAX_NAME_BYTES + 2u];
+    if (!vfs || !archive_index_finalize((SrArchiveVfs *)vfs) ||
+        !archive_normalize_directory(dir_key, prefix, sizeof(prefix) - 1u)) return 0;
+    size_t length = strlen(prefix);
+    if (length) {
+        prefix[length++] = '/';
+        prefix[length] = '\0';
+    }
+    for (size_t i = archive_index_lower_bound(vfs, prefix); i < vfs->index_count; i++) {
+        if (strncmp(vfs->index[i].key, prefix, length) != 0) return 0;
+        if (vfs->index[i].key[length]) return 1;
+    }
+    return 0;
+}
+
 int sr_archive_vfs_list_dir(const SrArchiveVfs *vfs, const char *dir_key,
                             int wanted_variant, SrVfsDirList *list) {
     if (!vfs || !list) return -1;

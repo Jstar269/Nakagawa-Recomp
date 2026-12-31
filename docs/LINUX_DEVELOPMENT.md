@@ -104,7 +104,7 @@ pkg-config --modversion sdl3-ttf   # should print 3.2.2
 
 Run both recipes in a folder outside the repository, so the downloaded source is not added to it.
 
-Install PSPDEV v20261101 at `/usr/local/pspdev` (the official
+Install PSPDEV v20261203 at `/usr/local/pspdev` (the official
 `pspdev-ubuntu-latest-x86_64.tar.gz` release asset); CI downloads its archive from
 `assets/upstream/pspdev.evidence.json` and verifies the digest recorded in
 `assets/upstream/pspdev.lock.json`.
@@ -182,6 +182,10 @@ make CC=gcc GAME_NAME=ci BUILD_DIR=build/slt-check \
   psmf-media-selftest atrac3p-selftest atrac3p-bridge-selftest cosim-selftest
 ```
 
+A change to native code is built on Linux before its first push
+([AGENTS.md section 9](../AGENTS.md#9-validation-and-gate-routing)). Two of the commands above do that:
+`portable-core-objects` builds without SDL3, and `native-core-tests` with it when SDL3 is installed.
+
 When Make finds no SDL3 on Linux, the same `native-core-tests` command runs the **Linux no-SDL3
 subset**. It prints `SKIP psmf-media-focused-selftest` because that test links the runtime's SDL3
 audio backend. The core, player and other selftests still run. `tex-scale-selftest`,
@@ -221,7 +225,9 @@ rebuild with SDL3_ttf installed.
   3.14 as `python3.14`, `python3` or `python`; each is version-checked. `PYTHON` picks the
   interpreter instead, by a name looked up on `PATH` (`PYTHON=python3.15`) or by its path. Nothing is downloaded on Linux: the pinned prerequisite download is Windows-only. When a
   tool is missing, the card names it and the Ubuntu package that provides it
-  (`BUILD_TOOLCHAIN_MISSING`). These checks do not qualify an end-to-end retail build, launch or play session.
+  (`BUILD_TOOLCHAIN_MISSING`). Where the system's own files are read-only (`/usr` on SteamOS or Fedora Silverblue)
+  the usual package install does not work, so the card names the
+  [container route](SETUP.md#build-games-on-a-read-only-system) instead (Experimental). These checks do not qualify an end-to-end retail build, launch or play session.
 - **Open folder** buttons (saves, build inputs, updates) go through `xdg-open`. Without it, as in a
   minimal WSL distribution, the player shows a `FOLDER_OPEN_FAILED` card with the folder's path.
 - **Add to Steam** finds the current user's Steam library under `$HOME/.local/share/Steam` or
@@ -232,14 +238,16 @@ rebuild with SDL3_ttf installed.
   (`libcurl.so.4`, or Debian's `libcurl-gnutls.so.4`), which the player loads when the first
   request is made. The player uses standard system library directories and refuses requests if
   a libcurl file with either name is beside its executable. Nothing links it and no build step
-  needs it. Without it the player starts as
-  usual, and the Updates page shows a "libcurl is missing" card (`UPDATE_TRANSPORT_MISSING`) with
+  needs it. Without libcurl 7.66 or newer the player starts as
+  usual, and the Updates page shows a "libcurl is missing or too old" card (`UPDATE_TRANSPORT_MISSING`) with
   the release page link. **Download** checks the release's `linux-x64.tar.gz` against its signed
   SHA-256 and keeps it in the data folder's `downloads` folder. Experimental until it has
   run on a real Linux desktop ([`SETUP.md`](SETUP.md#network-use) has the request and its limits).
-- **Download cover art**, the Online play server list, **Download cheat database** and **Show news**
+- **Download cover art**, Steam artwork, the Online play server list, **Download cheat database** and **Show news**
   use the same libcurl transport, each only after its own switch or button. Without a libcurl it can use, the
-  server picker says so and offers the list that came with Nakagawa. RetroAchievements stays on Windows.
+  server picker says so and offers the list that came with Nakagawa, and the **Download cover art** row shows only
+  while it is stored On, to turn it off (opening its page loads libcurl to find out, which connects to nothing).
+  RetroAchievements stays on Windows.
 - The launcher does not bring the game window to the front: X11 and Wayland leave focus to the
   window manager.
 - **Install** of a downloaded update works on Linux x86-64 too (Experimental until it has run on a real
@@ -248,10 +256,22 @@ rebuild with SDL3_ttf installed.
   start `bin/nakagawa_player` from there. The running copy is not touched. Without tar the page says so
   (`UPDATE_UNPACK_UNAVAILABLE`); install it from your system's packages, or unpack the archive yourself.
 
+### Test an update on a Linux desktop (Experimental)
+
+1. Start an older x86-64 release with both update keys from a writable folder. Note the version, library,
+   saves and a setting. Leave **Check at start** off.
+2. In **Settings > Updates**, choose **Check for updates**. Expect GitHub's latest full release and no
+   archive yet. Choose **Download**, then **Cancel**. Check that no partial file remains in `data/downloads`.
+3. Choose **Check again**, then **Download**. Expect a signed checksum match and the Experimental label.
+   No new program folder should exist yet.
+4. Choose **Install**. Look for a new folder beside the old one. Close the old player and start
+   `bin/nakagawa_player` in the new folder. Verify the new version, library, saves and setting.
+   For a portable copy, follow the [copy steps](SETUP.md#portable-mode-portabletxt) before starting it.
+
 ### Online play and ad hoc multiplayer on Linux
 
 **Online play** (ad hoc multiplayer through a relay server) and **Local play** (devices on one home
-network, Experimental) are both in the Linux build, and both are off by default. They work as on Windows:
+network) are both in the Linux build, both Experimental and both off by default. They work as on Windows:
 each has its own switch on **Settings > Online and developer**, and nothing connects or listens until
 you choose **TURN ON** on the card that names the server or address. Turning one on turns the other off.
 The game traffic is unencrypted; the server list is downloaded over HTTPS.
@@ -299,6 +319,24 @@ not to open the bundled player. For startup failures, check the
 Do not treat the source build steps above as download instructions.
 Steam Deck is unverified. Before switching an existing profile, read
 [where your data lives](SETUP.md#switching-to-the-new-data-folder) and back up its saves.
+
+### Building for glibc 2.35 (#5866)
+
+The release package is built on Ubuntu 24.04 and needs glibc 2.39. A build that also starts on Ubuntu 22.04
+(glibc 2.35) and Debian 12 (2.36) has to be made on Ubuntu 22.04, x86-64, from an empty build folder:
+
+1. Its GCC 11, G++ 11 and GNU Make 4.3 are new enough. Install the [desktop packages](#prerequisites) before
+   configuring SDL. Its Python isn't: install CPython 3.14 or 3.15 beside it, for example with
+   [uv](https://docs.astral.sh/uv/) (`uv python install 3.14`), and make a virtual environment of it.
+2. Build both pinned SDL libraries there, with the vendored FreeType and HarfBuzz, then the player and the
+   showcase games.
+3. Check the staged folder: `python tools/linux_portable.py --check-bin dist/bin`.
+
+The check prints the newest version of each family that every ELF file needs, and fails above `GLIBC_2.35`,
+`GLIBCXX_3.4.30`, `CXXABI_1.3.13` or `GCC_12.0.0`, the versions that both systems have. It reads the version
+references of `objdump -p`, so it also sees what only the loader needs; `objdump -T FILE` names the single symbols
+marked `*UND*`. glibc, its loader, libstdc++ and libgcc stay the system's own. A build made on Debian 12 can still
+need more than Ubuntu 22.04 has.
 
 ### Run paths and moving an install (#306)
 

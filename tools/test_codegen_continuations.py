@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 from contextlib import contextmanager
+import itertools
 from pathlib import Path
 import re
+import random
 import sys
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -292,14 +295,13 @@ class ContinuationFlowTests(unittest.TestCase):
         self.assertIn("if (_c) { goto L_00001008; } }", text)
         self.assertNotIn("dispatch_call", text)
 
-    def test_branch_likely_linked_forms_stay_refused(self):
-        # bltzall/bgezall have no cond_expr case; #968 adds no opcode support.
+    def test_linked_likely_guards_slot_and_call_but_not_link(self):
         for selector in (0x12, 0x13):
-            with self.subTest(selector=hex(selector)):
-                with self.assertRaises(codegen.Unsupported):
-                    self._linked_site(regimm(selector, 4, 0x1000, 0x2000), {0x1000})
-                with self.assertRaises(codegen.Unsupported):
-                    self._in_body_site(regimm(selector, 4, 0x1000, 0x1010), {0x1000, 0x1010})
+            for lines in (self._linked_site(regimm(selector, 4, 0x1000, 0x2000), {0x1000}),
+                          self._in_body_site(regimm(selector, 4, 0x1000, 0x1010), {0x1000, 0x1010})):
+                text = "\n".join(lines)
+                self.assertLess(text.index("s->r[31] = "), text.index("if (_c)"))
+                self.assertIn("if (_c) { sr_begin(s, 0x00001004u", text)
 
     # #968 in the body: the target lies inside the caller's own span. function_flow used
     # to make it a label and the taken path a `goto`, so the callee's `jr $ra` was the
@@ -988,14 +990,26 @@ def b(pc, target):
 
 
 def reachable(words, entry):
-    """Every word the guest runs from ``entry``, as a delay slot or not: the reference model.
+    """Every word the guest runs from ``entry``, as a delay slot or not (guest_run)."""
+    return guest_run(words, entry)[0]
+
+
+def guest_run(words, entry):
+    """The words the guest runs from ``entry``, as a delay slot or not, and each word from which
+    it runs on into none of ``words``, with the address it comes to: the reference model.
 
     A branch or jump runs its delay slot, then goes to its target (and, if it can fall
     through, to the word after the slot). Any other word goes to the next word. `j`, `jr`
     and `b` (beq $zero, $zero) never fall through. A target is entered as an ordinary
     word, delay slot or not.
     """
-    entered, slots, work = set(), set(), [entry]
+    entered, slots, runs_off, work = set(), set(), {}, [entry]
+
+    def fall_through(pc, next_pc):
+        work.append(next_pc)
+        if next_pc not in words:
+            runs_off[pc] = next_pc
+
     while work:
         pc = work.pop()
         if pc in entered or pc not in words:
@@ -1012,12 +1026,12 @@ def reachable(words, entry):
             slots.add(pc + 4)
             work.append(codegen.branch_target(pc, w))
             if not (op == 4 and (w >> 16) & 0x3FF == 0):
-                work.append(pc + 8)
+                fall_through(pc, pc + 8)
         elif w == SYSCALL:
             pass                                                  # an HLE boundary ends the body
         else:
-            work.append(pc + 4)
-    return {pc for pc in entered | slots if pc in words}
+            fall_through(pc, pc + 4)
+    return {pc for pc in entered | slots if pc in words}, runs_off
 
 
 class StraightLineEndTests(unittest.TestCase):
@@ -1196,7 +1210,8 @@ class StraightLineEndTests(unittest.TestCase):
 
     def test_random_bodies_own_exactly_what_their_entry_runs(self):
         # Property test against the reference model above: with no other entries and no
-        # split, a body is exactly the set of words its entry can run.
+        # split, a body is exactly the set of words its entry can run, and it leaves exactly
+        # where a line runs off them.
         import random
         rng = random.Random(1730)
         for case in range(400):
@@ -1225,8 +1240,12 @@ class StraightLineEndTests(unittest.TestCase):
                 words[pc + 4] = SYSCALL if rng.random() < 0.15 else addiu(3, 3, i + 1)
                 i += 2
             with self.subTest(case=case):
-                insns, _labels, _continuations = self.flow(words, start=base)
-                self.assertEqual(insns, reachable(words, base))
+                insns, _labels, continuations = self.flow(words, start=base)
+                owned, runs_off = guest_run(words, base)
+                self.assertEqual(insns, owned)
+                # A labelled slot takes its branch's exit; after a syscall it is never taken.
+                self.assertEqual({pc: next_pc for pc, next_pc in continuations.items()
+                                  if words[pc] != SYSCALL}, runs_off)
                 self.emit(words, start=base)                       # the slot check holds
 
 
@@ -1246,6 +1265,186 @@ def first_word_after(text, label):
         if begin:
             return int(begin.group(1), 16)
     return None
+
+
+class SectionedElf(FakeElf):
+    """An executable segment of ``words``, the first ``named`` of them in .text; the rest are in
+    no section, or in the data section ``rest``."""
+
+    def __init__(self, words, named, rest=None):
+        super().__init__({0x1000 + 4 * i: word for i, word in enumerate(words)})
+        self.end = 0x1000 + 4 * named
+        self.segments = [{"type": 1, "flags": 5, "vaddr": 0x1000, "filesz": 4 * len(words)}]
+        self.sections = [{"nm": ".text", "typ": 1, "flags": 6, "addr": 0x1000, "size": 4 * named}]
+        if rest is not None:
+            self.sections.append({"nm": rest, "typ": 1, "flags": 2, "addr": self.end,
+                                  "size": 4 * (len(words) - named)})
+
+
+class RunOffTheNamedCodeTests(unittest.TestCase):
+    """A straight line that runs off the end of .text, F's at 0x1000, into the words after it."""
+
+    LOAD, LEAF = 0x24020001, (0x24420001, 0x03E00008, 0)  # addiu v0, 1; addiu v0, v0, 1; jr ra
+
+    def _flow(self, named, after, *, owned=False, rest=None, split=False):
+        """F's flow. ``owned`` makes the word after .text an entry in the build's spans."""
+        elf = SectionedElf([*named, *after], len(named), rest)
+        ranges = [(0x1000, elf.end + (4 * len(after) if owned else 0))]
+        known = {0x1000, elf.end} if owned else {0x1000}
+        with region_split_threshold(0 if split else None) as options:
+            flow = codegen.function_flow(elf, 0x1000, ranges, known, options=options)
+            text = "\n".join(codegen.emit_function(elf, 0x1000, ranges, known, options=options))
+        return *flow, text
+
+    def test_every_straight_line_leaves_for_a_word_that_no_entry_owns(self):
+        # Code in a guest module, whose build owns its named code alone, or no code at all: data,
+        # the end of the segment, or the padding before them. The exit is the dispatched TAIL of a
+        # `j` there; before, the body returned to its caller instead.
+        behind = {"code": (self.LEAF, None), "data": (self.LEAF, ".rodata"), "the end": ((), None),
+                  "padding": ((0, 0x0000000D), None)}
+        for name, named, owners in (
+                ("word", (self.LOAD,), {0x1000}),
+                ("call", (jal(0x1000), 0), {0x1000}),
+                ("branch", (self.LOAD, bne(4, 0, 0x1004, 0x1000), 0), {0x1004}),
+                ("call with a labelled slot", (bne(4, 0, 0x1000, 0x100C), 0, jal(0x1000), self.LOAD),
+                 {0x1008, 0x100C}),
+                ("branch with a labelled slot",
+                 (bne(4, 0, 0x1000, 0x100C), 0, bne(5, 0, 0x1008, 0x1000), self.LOAD), {0x1008, 0x100C}),
+                ("return with a labelled slot", (bne(4, 0, 0x1000, 0x100C), 0, JR_RA, self.LOAD),
+                 {0x100C})):
+            for (what, (after, rest)), split in itertools.product(behind.items(), (False, True)):
+                with self.subTest(name, behind=what, split=split):
+                    insns, _labels, continuations, text = self._flow(named, after, rest=rest,
+                                                                     split=split)
+                    end = 0x1000 + 4 * len(named)
+                    self.assertEqual(continuations, dict.fromkeys(owners, end))
+                    self.assertEqual(insns, set(range(0x1000, end, 4)))
+                    self.assertIn(f"{{ uint32_t _t = 0x{end:08x}u; sr_tail_record(s, _t, NULL, ", text)
+
+    def test_what_follows_the_section_is_no_part_of_the_body(self):
+        # Those words may be no code, where the line never gets there: behind a call that does
+        # not return, or a branch that is always taken. F keeps its own translation all the same.
+        for name, named, owners in (
+                ("word", (self.LOAD,), {0x1000}),
+                ("branch", (self.LOAD, bne(4, 0, 0x1004, 0x1000), 0), {0x1004}),
+                ("labelled slot", (bne(4, 0, 0x1000, 0x100C), 0, bne(5, 0, 0x1008, 0x1000), self.LOAD),
+                 {0x1008, 0x100C})):
+            with self.subTest(name):
+                insns, _labels, continuations, text = self._flow(named, (0x00000005,), owned=True)
+                end = 0x1000 + 4 * len(named)
+                self.assertEqual(continuations, dict.fromkeys(owners, end))
+                self.assertNotIn(end, insns)
+                self.assertIn(f"sr_tail_record(s, 0x{end:08x}u, f_{end:08x}, ", text)
+
+    def test_a_body_that_also_branches_there_goes_on_natively(self):
+        named = (bne(5, 0, 0x1000, 0x1010), 0, bne(4, 0, 0x1008, 0x1000), 0)
+        insns, labels, continuations, _text = self._flow(named, self.LEAF, owned=True)
+        self.assertEqual(continuations, {})
+        self.assertIn(0x1010, labels)
+        self.assertEqual(insns, set(range(0x1000, 0x101C, 4)))
+
+    def test_a_branch_inside_the_named_code_keeps_both_ways_native(self):
+        # The word after the slot, 0x1008, is an entry too, but no section ends before it.
+        elf = SectionedElf([bne(4, 0, 0x1000, 0x1014), 0, *self.LEAF, *self.LEAF], 8)
+        insns, _labels, continuations = codegen.function_flow(
+            elf, 0x1000, [(0x1000, 0x1020)], {0x1000, 0x1008})
+        self.assertEqual((insns, continuations), (set(range(0x1000, 0x1020, 4)), {}))
+
+    def test_a_transfer_in_a_slot_there_is_refused_by_name(self):
+        # 0x100C is the slot of the branch before it and an entry of its own. The walk gave it two
+        # words to go on at, which stopped the whole build.
+        named = [0, 0, bne(9, 10, 0x1008, 0x100C), beql(9, 10, 0x100C, 0x1008)]
+        elf = SectionedElf([*named, 0, *self.LEAF], len(named))
+        for name, ranges, known in (
+                ("nothing owned there", [(0x1000, elf.end)], {0x100C}),
+                ("two entries there", [(0x1000, elf.end + 16)], {0x100C, elf.end, elf.end + 4})):
+            for threshold in (None, 0):
+                with (self.subTest(name, threshold=threshold),
+                      region_split_threshold(threshold) as options,
+                      self.assertRaisesRegex(codegen.Unsupported, "control in delay slot at 0x0000100c")):
+                    codegen.emit_function(elf, 0x100C, ranges, known, options=options)
+
+    def test_random_walks_that_entries_share_keep_every_exit(self):
+        # The separate walk is the reference for each entry's flow and C, wherever .text ends (#3462).
+        def emission(*args, **kwargs):
+            try:
+                return codegen.emit_function(*args, **kwargs)
+            except codegen.Unsupported as refusal:
+                return str(refusal)
+
+        rng, shared_exits = random.Random(5961), 0
+        for case in range(400):
+            size, words = rng.randint(14, 24), []
+            for here in range(0x1000, 0x1000 + 4 * size, 4):
+                target = 0x1000 + 4 * rng.randrange(size)
+                words.append(rng.choice((
+                    0, 0, 0x0000000D, 0x24420001, 0x27BDFFF0, 0x27BD0010, 0x8C9D0000, JR_RA,
+                    j(target), jal(target), bne(9, 10, here, target), beql(9, 10, here, target))))
+            elf = SectionedElf(words, rng.randint(8, size - 1))
+            behind = {elf.end} if case % 2 else set()      # else a guest module's view of its words
+            ranges = [(0x1000, 0x1000 + 4 * size if behind else elf.end)]
+            known = behind | {rng.randrange(*ranges[0], 4) for _ in range(5)}
+            options = codegen.CodegenOptions(region_split_threshold=rng.choice((None, 0, 8)))
+            flows, bodies = codegen._Regions(), codegen._Regions()
+            for start in sorted(known):
+                with self.subTest(case=case, start=hex(start)):
+                    args = elf, start, ranges, known
+                    insns, labels, exits = codegen.function_flow(*args, options=options, regions=flows)
+                    self.assertEqual((set(insns), labels, exits), codegen.function_flow(*args, options=options))
+                    self.assertEqual(emission(*args, options=options, regions=bodies),
+                                     emission(*args, options=options))
+                    shared_exits += (isinstance(insns, codegen._RegionWords)
+                                     and max(exits.values(), default=0) >= elf.end)
+        self.assertGreater(shared_exits, 50)
+
+    def test_entries_that_share_a_walk_keep_every_exit(self):
+        # Words that several entries reach are walked once, without an entry (#3462). That walk
+        # knows neither a branch that ended .text before it, nor that a transfer led to padding.
+        for name, named, start, exits in (
+                ("a branch that ends .text", (*self.LEAF, JR_RA, 0, self.LOAD, bne(4, 0, 0x1018, 0x1000), 0),
+                 0x1014, {0x1018: 0x1020}),
+                ("a jump to the padding", (self.LOAD, b(0x1004, 0x1014), 0, JR_RA, 0, 0, 0),
+                 0x1000, {0x1018: 0x101C})):
+            for after, owned in ((self.LEAF, True), (self.LEAF, False), ((), False)):
+                with self.subTest(name, after=after, owned=owned):
+                    elf = SectionedElf([*named, *after], len(named))
+                    ranges = [(0x1000, elf.end + (4 * len(after) if owned else 0))]
+                    args = elf, start, ranges, {start, elf.end} if owned else {start}
+                    insns, labels, continuations = codegen.function_flow(*args, regions=codegen._Regions())
+                    self.assertEqual(continuations, exits)
+                    self.assertEqual((set(insns), labels, continuations), codegen.function_flow(*args))
+
+    def test_a_line_does_not_run_on_into_a_later_block_behind_the_data(self):
+        elf = SectionedElf([bne(4, 0, 0x1000, 0x1014), 0, self.LOAD, *(self.LOAD,) * 2, *self.LEAF], 3)
+        ranges = [(0x1000, 0x100C), (0x1014, 0x1020)]                       # data at 0x100C, 0x1010
+        lines = "\n".join(codegen.emit_function(elf, 0x1000, ranges, {0x1000})).splitlines()
+        self.assertEqual(lines[lines.index("  L_00001014: ;") - 1], "    goto _sr_cont_0000100c;")
+
+    def test_padding_that_ends_the_code_leaves_only_where_something_runs_it(self):
+        # The word after a program's last return starts such a body, and nothing runs it.
+        for name, after, rest in (("code", self.LEAF, None), ("data", self.LEAF, ".rodata"),
+                                  ("the end", (), None)):
+            for run_off, exits in (((), {}), ({0x1008}, {0x1004: 0x1008})):
+                with self.subTest(name, run_off=run_off), mock.patch.object(
+                        codegen, "ADDRESS_SPACE", codegen.AddressSpace(run_off=run_off)):
+                    _insns, _labels, continuations, text = self._flow((0, 0x0000000D), after, rest=rest)
+                    self.assertEqual(continuations, exits)
+                    self.assertEqual("sr_tail_record" in text, bool(exits))
+
+    def test_a_transfer_in_a_labelled_slot_leaves_the_refusal_to_the_emitter(self):
+        # Two branches land on the slot at 0x101C, one walked before the branch it belongs to and
+        # one after. As a branch of its own it goes on at 0x1024, as a slot at 0x1020; the walk
+        # used to raise AssertionError over the two.
+        words = (bne(4, 0, 0x1000, 0x101C), 0, bne(4, 0, 0x1008, 0x1018), 0, b(0x1010, 0x101C), 0,
+                 bne(5, 0, 0x1018, 0x1000), bne(4, 0, 0x101C, 0x1000))
+        for name, after in (("code", self.LEAF), ("the end", ())):
+            with self.subTest(name):
+                elf = SectionedElf([*words, *after], len(words))
+                _insns, _labels, continuations = codegen.function_flow(
+                    elf, 0x1000, [(0x1000, elf.end)], {0x1000})
+                self.assertEqual(continuations, {0x1018: 0x1020, 0x101C: 0x1024})
+                with self.assertRaisesRegex(codegen.Unsupported, "control in delay slot at 0x0000101c"):
+                    codegen.emit_function(elf, 0x1000, [(0x1000, elf.end)], {0x1000})
 
 
 class EntryOnDelaySlotTests(unittest.TestCase):
@@ -1427,6 +1626,21 @@ class StateResumeTests(unittest.TestCase):
         self.assertIn("f_00001040(s); R_00001020: SR_TAIL_DRAIN(s); "
                       "if (sr_aot_return_boundary_end(s)) return; } }", text)
 
+    def test_dispatched_call_names_its_caller_and_goes_on_under_the_dispatch(self):
+        words = {0x1000: jalr(31, 8), 0x1004: NOP, 0x1008: jal(0x2000), 0x100C: NOP, 0x1010: JR_RA, 0x1014: NOP}
+        text = self.emit(words, known={0x1000})
+        # A computed target sits in its transfer's block, whose local nothing after the label reads; a
+        # known target with no body here has a point just the same.
+        self.assertIn("if (dispatch_call_checked_at(s, _t, 0x00001008u, 0x00001000u, _sp_entry)) return; "
+                      "R_00001008: ; }", text)
+        self.assertIn("if (dispatch_call_checked_at(s, 0x00002000u, 0x00001010u, 0x00001000u, _sp_entry)) return; "
+                      "R_00001010: ;\n", text)
+        for resume in ("0x00001008u", "0x00001010u"):
+            self.assertIn(f"case SR_RESUME_KEY(SR_RESUME_POINT_CALL, {resume}): "
+                          f"SR_RESUME_AT(_nk_e, SR_RESUME_POINT_CALL, SR_RESUME_ANY_CALLEE); "
+                          f"if (dispatch_call_resumed(s, {resume})) return; goto R_{resume[2:-1]};", text)
+        self.assertNotIn("dispatch_call_checked(s,", text)
+
     def test_every_point_is_in_the_switch_once_and_anything_else_is_refused(self):
         text = self.emit()
         block = text[text.index("  _nk_resume: {"):]
@@ -1437,6 +1651,35 @@ class StateResumeTests(unittest.TestCase):
         # The body's own exits cannot fall into the resume block.
         self.assertIn("    return;\n  _nk_resume: {", text)
         self.assertEqual(text.count("R_0000100c:"), 1)
+
+    def test_a_condition_kept_for_the_next_branch_costs_no_point(self):
+        # A branch right after a compare reads the condition from before it, out of a local (#5706).
+        # That local is at its first value at every point, and the switch puts it there.
+        # The proof on a running body is the cosimulation's `fpu_interp` cell.
+        bc1f = 0x45000000 | (0x1004 - 0x100C >> 2 & 0xFFFF)
+        bvf = 0x49000000 | (0x1004 - 0x1010 >> 2 & 0xFFFF)
+        for name, loop, kept in (
+            ("c.eq.s", (0x46010032, bc1f), ["_old_00001008 = -1;"]),
+            ("vcmp.s, mtvc", (0x6C000000, 0x48E00083, bvf), ["_cmp_00001004 = 0;", "_old_0000100c = -1;"]),
+        ):
+            with self.subTest(loop=name):
+                code = (addiu(16, 0, 3), *loop, NOP, jal(0x1040), NOP, JR_RA, NOP)
+                words = {0x1000 + 4 * i: w for i, w in enumerate(code)} | {0x1040: JR_RA, 0x1044: NOP}
+                text = self.emit(words)
+                self.assertIn("void f_00001000(CpuState *s) {\n    SR_STATE_RESUME_TEST();\n", text)
+                for point in ("ENTRY, 0x00001000u", "YIELD, 0x00001004u"):
+                    self.assertIn(f"case SR_RESUME_KEY(SR_RESUME_POINT_{point}):", text)
+                self.assertIn("case SR_RESUME_KEY(SR_RESUME_POINT_CALL, ", text)
+                block = text[text.index("  _nk_resume: {"):]
+                switch = block[:block.index("    switch (")]
+                self.assertEqual(sorted(line.strip() for line in switch.split("\n") if "= -1;" in line or "= 0;" in line), kept)
+                # The read empties the local before the loop's edge can park the thread.
+                self.assertLess(text.index(kept[-1], text.index("  L_00001004: ;")), text.index("SR_YIELD_PARK("))
+                # Any other local still costs the body its points.
+                plain = self.emit(words, state_resume=False)
+                other = plain.replace(f"    int {kept[0]}\n", "    int _other = -1;\n").split("\n")
+                self.assertNotEqual("\n".join(other), plain)
+                self.assertIs(codegen.state_resume_pass(other, 0x1000), other)
 
     def test_pass_only_rewrites_its_three_shapes(self):
         plain = self.emit(state_resume=False).split("\n")

@@ -6,13 +6,18 @@
 from __future__ import annotations
 
 from collections import deque
+import contextlib
 import hashlib
 import dataclasses
 from dataclasses import dataclass
 import functools
-from pathlib import Path
+import io
+import os
+from pathlib import Path, PosixPath
 import re
+import stat
 import struct
+import sys
 import threading
 from typing import Any, Dict, Iterable, Iterator, NamedTuple, Optional, Sequence, overload
 
@@ -57,6 +62,8 @@ EXPERIMENTAL_PROFILE_SCHEMA_VERSION = 1
 _EXPERIMENTAL_PROFILE_WRITE_LOCK = threading.Lock()
 PSP_DEFAULT_MAIN_LOAD_ADDRESS = 0x08804000
 PSP_CONVENTIONAL_USER_MEMORY_TOP = 0x0A000000
+#: sceKernelLoadExec, the call that replaces the running program with another one.
+LOAD_EXEC_NID = 0xBD2F1094
 SFO_FMT_UTF8_SPECIAL = 0x0004
 SFO_FMT_UTF8 = 0x0204
 SFO_FMT_UINT32 = 0x0404
@@ -86,8 +93,7 @@ PBP_UNSUPPORTED_SENTENCE = (
     "The player converts PSN UMD games."
 )
 PBP_HEADER_TRUNCATED_SENTENCE = (
-    "This file starts like a PlayStation Store package (PBP) but ends "
-    "before the 40-byte package header is complete."
+    "This PlayStation Store package (PBP) is not complete. Use a complete copy of the file."
 )
 PBP_OFFSETS_INVALID_SENTENCE = (
     "This PlayStation Store package (PBP) has a section table that is not "
@@ -394,6 +400,89 @@ def _elf32_load_span(path: Path | str) -> tuple[int, int, int]:
         ) from exc
 
 
+def _is_program_over_main(path: Path | str, main_start: int, main_end: int) -> bool:
+    """Whether a disc file is a fixed-address executable on the main image: a program of its
+    own, which can only run in the main program's place."""
+    try:
+        module_type, low, high = _elf32_load_span(path)
+    except IsoInspectionError:
+        return False
+    return module_type == 2 and low < main_end and main_start < high
+
+
+def _imports_load_exec(path: Path | str) -> bool:
+    """Whether a declared module imports sceKernelLoadExec. An import table the analyzer
+    can't read stops the build by its own name later, so it is no answer here."""
+    from analyze import Elf
+    from imports import parse_imports
+
+    try:
+        elf = Elf(str(path))
+        return elf.sec(".rodata.sceModuleInfo") is not None and any(
+            nid == LOAD_EXEC_NID for _library, nid in parse_imports(elf).values())
+    except (IndexError, OSError, ValueError, struct.error):
+        return False
+
+
+def _names_its_module_info(path: Path | str) -> bool:
+    """Whether the first loadable segment gives the module info's place, as a disc's programs do
+    and as the runtime's loader finds it (src/rt/prx_loader.c). A toolchain's plain executable
+    has its load address there instead."""
+    data = Path(path).read_bytes()
+    _gmap, record_vaddr, _paddr, _sections = psp_import_table._parse_elf_maps(data)
+    phoff, count = struct.unpack_from("<I", data, 28)[0], struct.unpack_from("<H", data, 44)[0]
+    for index in range(count):
+        p_type, offset, vaddr, paddr, _filesz, memsz = struct.unpack_from("<6I", data, phoff + 32 * index)
+        if p_type == 1:
+            place = (paddr & 0x1FFFFFFF) - offset
+            return (0 <= place <= memsz - psp_import_table.MODULE_INFO_SIZE
+                    and record_vaddr in (None, vaddr + place))
+    return False
+
+
+def _program_refusal(name: str, path: Path | str) -> str | None:
+    """Why the build could not translate a program over the main image, or None.
+
+    A declared module must translate, or the whole build stops. So the program goes through the
+    translator itself here, and one it refuses is left out by name. So is one whose start routine
+    has no translation: the runtime would refuse it only after the first program's memory is gone.
+    Only a title that starts programs, and has one linked so, pays for that second translation. It
+    has no time limit, as the build's own has none, so the log says first what it is working on.
+    """
+    import codegen
+
+    print(f"MODULE_TRIAL {name}: trying to translate a program linked over the main executable",
+          file=sys.stderr, flush=True)
+    said = io.StringIO()
+    try:
+        if not _names_its_module_info(path):
+            return "its first segment does not name the module info"
+        data = Path(path).read_bytes()
+        exports = psp_import_table.parse_export_table(data)
+        start = exports.start_routine() if exports is not None else None
+        if start is None:
+            start = struct.unpack_from("<I", data, 24)[0]
+        with contextlib.redirect_stderr(said):
+            translated = codegen.translate_runtime_module(0, str(path))
+    except MemoryError:
+        return "translating it took more memory than this device has"
+    except (IndexError, OSError, RuntimeError, ValueError, struct.error) as exc:
+        return str(exc) or type(exc).__name__
+    if isinstance(translated, int):
+        lines = [line for line in said.getvalue().splitlines() if line.strip()]
+        return lines[-1] if lines else f"the translator refused {name}"
+    if translated.unsupported_reason:
+        return str(translated.unsupported_reason)
+    if not translated.functions:
+        return "no code was found in it"
+    stubbed = dict(translated.stubbed)
+    if start in stubbed:
+        return f"its start routine at 0x{start:08x} cannot be translated: {stubbed[start]}"
+    if not any(address == start and words for address, words in translated.functions):
+        return f"no code was found at its start routine 0x{start:08x}"
+    return None
+
+
 def plan_guest_module_bindings(
     main_elf: Path | str,
     module_inputs: Sequence[tuple[str, Path | str, str]],
@@ -410,8 +499,8 @@ def plan_guest_module_layout(
     Returns (declared modules, deferred items). A deferred item is named and carries its
     reason; it is not declared and not placed at boot: a byte-identical copy of the main
     executable is recorded as a duplicate, and a fixed-address ET_EXEC image that lies on
-    the main image is a separate executable, not pre-placed beside main (whether the
-    title loads it later is not established).
+    the main image is a separate executable, which only a title that calls sceKernelLoadExec
+    can start.
 
     The PSP kernel's loader takes a module's memory from the user partition when the
     game loads it, so the build reserves nothing: modules need not fit together, and a
@@ -437,10 +526,16 @@ def plan_guest_module_layout(
     * every other module is declared. A relocatable module (ELF type 0xFFA0 or 3)
       goes wherever the allocator puts it. A fixed-address module (ELF type 2) can
       load only at its link address, so that range must lie inside user memory
-      without overlapping the main image (GUEST_MODULE_LOAD_BINDING_REQUIRED
-      otherwise). Two fixed-address modules may share addresses: only modules loaded
-      at the same time compete for memory, and the allocator decides that when the
-      game loads them.
+      (GUEST_MODULE_LOAD_BINDING_REQUIRED otherwise). Two fixed-address modules may
+      share addresses: only modules loaded at the same time compete for memory, and
+      the allocator decides that when the game loads them;
+    * a fixed-address executable on the main image is a program of its own (#5769). It
+      can only take the main program's place, so it is declared when the main executable
+      or a declared module imports sceKernelLoadExec, the call that starts it. It is
+      left out by name when none does, when it does not fit in user memory, and when
+      the translator refuses it or finds no code where it starts: the title still
+      builds, and stops at the call. Its
+      exports provide nothing to the main executable, which is gone when it runs.
     * a code overlay (an MWo3 or ELF type 0xFFA8 file the game reads into memory
       itself) is declared the same way and translated at its own load address; the
       runtime binds it when the game invalidates the instruction cache over it, not at sceKernelLoadModule.
@@ -469,6 +564,8 @@ def plan_guest_module_layout(
     kernel_modules: list[tuple[str, GuestModuleInterface]] = []
     placed_exports: set[int] = set()
     folded_names: set[str] = set()
+    programs: list[tuple[str, Path | str, str]] = []
+    starts_programs = False
     try:
         main_bytes = Path(main_elf).read_bytes()
     except OSError as exc:
@@ -518,22 +615,29 @@ def plan_guest_module_layout(
                 "guest_path": guest_path,
             })
             continue
-        interface = read_guest_module_interface(name, mod_bytes)
+        over_main = _is_program_over_main(module_path, main_start, main_end)
+        try:
+            interface = read_guest_module_interface(name, mod_bytes)
+        except IsoInspectionError as exc:
+            if not over_main:
+                raise
+            deferred.append({
+                "name": name,
+                "reason": f"separate executable on the main image base, not translated: {exc}",
+            })
+            continue
         if interface.callable_nids and runtime_serves_module(interface, runtime_registered_nids()):
             continue
         if interface.requires_kernel:
             kernel_modules.append((name, interface))
             continue
-        module_type, module_low, module_high = _elf32_load_span(module_path)
-        if module_type == 2 and module_low < main_end and main_start < module_high:
-            # An executable on the main image's base is a separate program, not a
-            # module the title places beside main at boot: deferred, not declared.
-            deferred.append({
-                "name": name,
-                "reason": "separate executable on the main image base, not pre-placed",
-            })
+        if over_main:
+            # Whether the title starts programs is known once every module was read.
+            programs.append((name, module_path, guest_path))
             continue
+        module_type, module_low, module_high = _elf32_load_span(module_path)
         placed_exports.update(interface.callable_nids)
+        starts_programs = starts_programs or _imports_load_exec(module_path)
         if module_type == 2:
             if (
                 module_low < title_manifest.GUEST_MODULE_RAM_LO
@@ -549,6 +653,31 @@ def plan_guest_module_layout(
                 f"guest module is not a supported ELF/PRX: {name}",
                 boundary_code="GUEST_MODULE_FORMAT_UNSUPPORTED",
             )
+        modules.append({
+            "name": name,
+            "required": True,
+            "role": "guest-prx",
+            "placement": "runtime",
+            "guest_path": guest_path,
+        })
+
+    if programs:
+        starts_programs = (starts_programs
+                           or LOAD_EXEC_NID in _main_executable_imported_nids(main_elf))
+    for name, module_path, guest_path in programs:
+        _type, module_low, module_high = _elf32_load_span(module_path)
+        if not starts_programs:
+            reason: str | None = "separate executable on the main image base, not pre-placed"
+        elif (module_low < title_manifest.GUEST_MODULE_RAM_LO
+              or module_high > PSP_CONVENTIONAL_USER_MEMORY_TOP):
+            reason = "separate executable on the main image base, outside user memory"
+        else:
+            refusal = _program_refusal(name, module_path)
+            reason = refusal and (
+                f"separate executable on the main image base, not translated: {refusal}")
+        if reason:
+            deferred.append({"name": name, "reason": reason})
+            continue
         modules.append({
             "name": name,
             "required": True,
@@ -1122,11 +1251,68 @@ def _reject_pbp_package(stream, size_bytes: int, header: bytes) -> None:
     )
 
 
+class _DiscStream(io.RawIOBase):
+    """Each reader has its own position, even with nested reads of one provider descriptor."""
+
+    def __init__(self, fd: int) -> None:
+        self.fd = fd
+        self.offset = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        if whence not in (0, 1, 2):
+            raise ValueError("Invalid seek mode")
+        base = os.fstat(self.fd).st_size if whence == 2 else self.offset if whence == 1 else 0
+        if base + offset < 0:
+            raise OSError("Invalid disc offset")
+        self.offset = base + offset
+        return self.offset
+
+    def readinto(self, buffer: Any) -> int:
+        data = os.pread(self.fd, len(buffer), self.offset)
+        buffer[:len(data)] = data
+        self.offset += len(data)
+        return len(data)
+
+
+class _AndroidDisc(PosixPath):
+    fd: int
+
+    def is_file(self, *, follow_symlinks: bool = True) -> bool:
+        return stat.S_ISREG(self.stat().st_mode)
+
+    def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+        return os.fstat(self.fd)
+
+    def open(self, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if mode != "rb":
+            raise OSError("The disc is read-only")
+        return io.BufferedReader(_DiscStream(self.fd))
+
+
+def disc_path(image: Path | str) -> Path:
+    """Only the exact library entry passed by the Android launcher has a descriptor."""
+    path = Path(image)
+    number, _, key = os.environ.get("NK_ANDROID_DISC", "").partition(":")
+    if (os.name == "posix" and key.startswith("/nk-disc/") and str(path) == key
+            and number.isdecimal() and int(number) >= 3):
+        disc = _AndroidDisc(path)
+        disc.fd = int(number)
+        os.set_inheritable(disc.fd, False)
+        return disc
+    return path
+
+
 def _plain_iso_path(
     iso_path: Path | str, user_data_root: Path | str | None = None
 ) -> Path:
     """Resolve a compressed image to the same bounded plain-ISO import used by inspection."""
-    path = Path(iso_path)
+    path = disc_path(iso_path)
     if disc_expand_tool.compressed_format(path) is None:
         return path
     from .prereq_fetcher import PrerequisiteFetchError, default_data_root
@@ -1154,7 +1340,7 @@ def inspect_iso(
     user_data_root: Path | str | None = None,
 ) -> IsoMetadata:
     """Inspect a PSP ISO image and match it against supported title profiles."""
-    path = Path(iso_path)
+    path = disc_path(iso_path)
     if not path.is_file():
         raise IsoInspectionError(f"ISO file does not exist: {path}")
 
@@ -1186,7 +1372,7 @@ def inspect_iso(
 
     reg = registry or get_default_registry()
 
-    with open(path, "rb") as f:
+    with path.open("rb") as f:
         f.seek(PVD_SECTOR * SECTOR_SIZE)
         pvd_data = f.read(SECTOR_SIZE)
         if len(pvd_data) < SECTOR_SIZE or pvd_data[0:7] != ISO_MAGIC:
@@ -1293,7 +1479,7 @@ def write_experimental_profile(
     contains no title bindings. Executable hashes and the selected ISO path are
     stored only below the caller's per-user data directory.
     """
-    path = Path(iso_path)
+    path = disc_path(iso_path)
     user_root = Path(user_data_dir).expanduser()
     try:
         user_root = user_root.resolve(strict=False)
@@ -1509,6 +1695,83 @@ def _iso_name_without_version(name: str | bytes) -> str | bytes:
     return name
 
 
+# The longest file name NTFS, APFS and the Linux file systems hold.
+_STAGE_HOST_NAME_LENGTH = 255
+
+
+def _sjis_pair_at(name: bytes, index: int) -> bool:
+    """Whether a two-byte Shift-JIS character starts there (sr_vfs_sjis_pair)."""
+    if index + 1 >= len(name):
+        return False
+    lead, trail = name[index], name[index + 1]
+    return (0x81 <= lead <= 0x9F or 0xE0 <= lead <= 0xFC) and (
+        0x40 <= trail <= 0x7E or 0x80 <= trail <= 0xFC)
+
+
+def _unescape_stage_name(name: bytes) -> bytes | None:
+    """``name`` with every escape turned back once, or None for a '%' the rule never writes."""
+    out = bytearray()
+    index = 0
+    after_lead = False
+    while index < len(name):
+        if name[index] != 0x25:
+            out.append(name[index])
+            index += 1
+            after_lead = False
+            continue
+        digits = name[index + 1:index + 3]
+        if len(digits) != 2 or any(digit not in b"0123456789ABCDEFabcdef" for digit in digits):
+            return None
+        value = int(digits, 16)
+        trail = after_lead and 0x40 <= value <= 0xFC and value != 0x7F
+        if value != 0x25 and value < 0x80 and not trail:
+            return None
+        after_lead = not trail and (0x81 <= value <= 0x9F or 0xE0 <= value <= 0xFC)
+        out.append(value)
+        index += 3
+    return bytes(out)
+
+
+def stage_host_name(name: bytes) -> str | None:
+    """The host file name setup stores a disc file under, or None when no host can hold it.
+
+    A plain ASCII name is stored as it is. A name with a byte outside ASCII, or one that reads
+    as a stored form itself, has those bytes, a Shift-JIS character's second byte and each '%'
+    written as '%' and two upper-case hex digits. Mirrors sr_vfs_host_name_from_disc in
+    src/rt/asset_index.h, where the rule is described.
+    """
+    escape = False
+    layer: bytes | None = name
+    while layer is not None and not escape:
+        escape = any(byte >= 0x80 for byte in layer)
+        if b"%" not in layer:
+            break
+        layer = _unescape_stage_name(layer)
+    out = []
+    trail = False
+    for index, byte in enumerate(name):
+        if escape and (trail or byte >= 0x80 or byte == 0x25):
+            trail = not trail and _sjis_pair_at(name, index)
+            out.append(f"%{byte:02X}")
+        else:
+            out.append(chr(byte))
+    stored = "".join(out)
+    return stored if len(stored) <= _STAGE_HOST_NAME_LENGTH else None
+
+
+def disc_name_from_stage(stored: str) -> bytes:
+    """The disc's own name of a staged file: the inverse of :func:`stage_host_name`.
+
+    A name the rule did not write is the file's own name. Mirrors sr_vfs_disc_name_from_host.
+    """
+    raw = stored.encode("utf-8", "surrogateescape")
+    if b"%" in raw:
+        name = _unescape_stage_name(raw)
+        if name is not None and stage_host_name(name) == stored:
+            return name
+    return raw
+
+
 def _extent_from_record(record: bytes, file_size: int) -> tuple[int, int, bool]:
     if len(record) < 34 or record[0] < 34 or record[0] > len(record):
         raise IsoInspectionError("malformed ISO directory record")
@@ -1640,7 +1903,7 @@ def list_iso_directory(
         for component in path
     ):
         raise IsoInspectionError("ISO directory path is invalid")
-    image = Path(iso_path)
+    image = disc_path(iso_path)
     try:
         file_size = image.stat().st_size
         with image.open("rb") as stream:
@@ -2563,7 +2826,7 @@ def _guest_modules_check(report: dict) -> dict:
         return {
             "code": "GUEST_MODULES", "status": "UNSUPPORTED",
             "message": f"Guest module discovery stopped: {discovery_error}",
-            "issues": [308],
+            "issues": [],
         }
     ready = report["ready"]
     total = report["total"]
@@ -2587,7 +2850,7 @@ def _guest_modules_check(report: dict) -> dict:
                 f"checks the disc; you can also place a decrypted {label} from your own "
                 f"copy in {module_dir}."
             ),
-            "issues": [308],
+            "issues": [],
         }
     return {
         "code": "GUEST_MODULES", "status": "UNSUPPORTED",
@@ -2595,7 +2858,7 @@ def _guest_modules_check(report: dict) -> dict:
             f"Guest modules: {ready} of {total} ready; {label} is not ready "
             f"({first['detail']}){more}. Supply decrypted modules at {module_dir}."
         ),
-        "issues": [308],
+        "issues": [],
     }
 
 
@@ -2973,7 +3236,7 @@ def inspect_compatibility_preflight(
         }
 
     if cfw_loader_detected and selected is None:
-        executable_check = {
+        executable_check: dict[str, Any] = {
             "code": "EXECUTABLE", "status": "UNSUPPORTED",
             "message": (
                 "Custom-firmware-patched dump detected; EBOOT.OLD is the game executable "
@@ -2981,7 +3244,7 @@ def inspect_compatibility_preflight(
                 "titles/<DISC_ID>/decrypted/EBOOT.elf in user data. CFW dump intake is "
                 "in the works."
             ),
-            "issues": [308],
+            "issues": [],
         }
     elif selected == "BOOT.BIN":
         executable_check = {
@@ -3004,7 +3267,7 @@ def inspect_compatibility_preflight(
         }
     elif eboot_kind in user_decryptable_kinds and decrypted_elf is not None:
         executable_check = {
-            "code": "EXECUTABLE", "status": "UNSUPPORTED",
+            "code": "EXECUTABLE", "status": "UNSUPPORTED", "invalid": True,
             "message": (
                 f"Encrypted executable: {decrypted_elf} is invalid or not a usable MIPS ELF32; "
                 f"replace it with a valid decrypted EBOOT.elf and required PRXs at {module_dir}."
@@ -3015,36 +3278,36 @@ def inspect_compatibility_preflight(
         executable_check = {
             "code": "EXECUTABLE", "status": "UNSUPPORTED",
             "message": encrypted_executable_message(module_dir),
-            "issues": [308],
+            "issues": [],
         }
     elif eboot_kind == "PSP_ENCRYPTED_CONTAINER":
         executable_check = {
             "code": "EXECUTABLE", "status": "UNSUPPORTED",
             "message": "Encrypted executable format is not supported yet; broader ISO-to-Play support is in the works.",
-            "issues": [308],
+            "issues": [],
         }
     elif eboot_kind == "EMPTY_OR_ZERO_FILLED":
         executable_check = {
-            "code": "EXECUTABLE", "status": "UNSUPPORTED",
+            "code": "EXECUTABLE", "status": "UNSUPPORTED", "invalid": True,
             "message": "EBOOT.BIN is empty or zero-filled and cannot be analyzed.", "issues": [],
         }
     elif eboot_kind == "SCE_WRAPPER":
         executable_check = {
             "code": "EXECUTABLE", "status": "UNSUPPORTED",
             "message": "~SCE wrapper could not be analyzed; broader ISO-to-Play support is in the works.",
-            "issues": [308],
+            "issues": [],
         }
     elif eboot_kind == "PBP":
         executable_check = {
             "code": "EXECUTABLE", "status": "UNSUPPORTED",
             "message": "PBP executable unpacking is not supported yet; broader ISO-to-Play support is in the works.",
-            "issues": [308],
+            "issues": [],
         }
     else:
         executable_check = {
             "code": "EXECUTABLE", "status": "UNSUPPORTED",
             "message": "Unknown or malformed executable; this game isn't supported yet.",
-            "issues": [308],
+            "issues": [],
         }
 
     package_dir = root / "packages" / metadata.disc_id
@@ -3056,7 +3319,7 @@ def inspect_compatibility_preflight(
         "code": "EXPERIMENTAL",
         "status": "IN_PROGRESS",
         "message": "Experimental: this game has not been verified. Compatibility is unknown. Verifying other games and starting any disc image aren't supported yet.",
-        "issues": [308],
+        "issues": [],
     } if is_experimental else None
 
     if is_experimental:
@@ -3064,7 +3327,7 @@ def inspect_compatibility_preflight(
             runtime_check = {
                 "code": "RUNTIME_PACKAGE", "status": "MISSING",
                 "message": "Experimental title runtime package is missing; build it from the library.",
-                "issues": [308],
+                "issues": [],
             }
         else:
             problem = _experimental_package_problem(
@@ -3077,13 +3340,13 @@ def inspect_compatibility_preflight(
                     f"Experimental title runtime package cannot be used. {problem} Rebuild it from the library."
                     if problem else "Experimental runtime package is present and matches the selected disc."
                 ),
-                "issues": [308] if problem else [],
+                "issues": [],
             }
     elif metadata.matched_profile is None:
         runtime_check = {
             "code": "RUNTIME_PACKAGE", "status": "UNSUPPORTED",
             "message": "This game isn't in Nakagawa's list of supported games yet.",
-            "issues": [308],
+            "issues": [],
         }
     elif package_cache.validate_package_cache(package_dir)[0]:
         runtime_check = {
@@ -3094,7 +3357,7 @@ def inspect_compatibility_preflight(
         runtime_check = {
             "code": "RUNTIME_PACKAGE", "status": "MISSING",
             "message": "Runtime package missing; build it from the library.",
-            "issues": [308],
+            "issues": [],
         }
 
     data_root_check: dict[str, object] | None = None
@@ -3130,7 +3393,7 @@ def inspect_compatibility_preflight(
                         "Add the game's data files before playing; broader ISO-to-play support "
                         "is coming later."
                     ),
-                    "issues": [308],
+                    "issues": [],
                 }
 
     from .fonts import inspect_font_cache, latin_index_states, own_font_count, slot_states
@@ -3139,7 +3402,7 @@ def inspect_compatibility_preflight(
     if font_status == "INVALID":
         fonts_check = {
             "code": "SYSTEM_FONTS", "status": "INVALID",
-            "message": font_message, "issues": [313],
+            "message": font_message, "issues": [],
         }
     else:
         # Per slot, as the player's preflight: an imported font, else the project font, else missing.
@@ -3158,12 +3421,12 @@ def inspect_compatibility_preflight(
             # Every font served; SYNTHETIC when one is a stand-in, not the user's own (#1300).
             fonts_check = {
                 "code": "SYSTEM_FONTS", "status": "OK" if exact else "SYNTHETIC",
-                "message": slot_message, "issues": [] if exact else [313],
+                "message": slot_message, "issues": [],
             }
         else:
             fonts_check = {
                 "code": "SYSTEM_FONTS", "status": "MISSING",
-                "message": slot_message, "issues": [313],
+                "message": slot_message, "issues": [],
             }
     audio_check = {
         "code": "AUDIO_OUTPUT", "status": "OK",
@@ -3188,7 +3451,7 @@ def inspect_compatibility_preflight(
                      "titles/<DISC_ID>/decrypted/EBOOT.elf in user data. CFW dump intake "
                      "is in the works."
             ),
-            "issues": [308],
+            "issues": [],
         })
     checks.append(executable_check)
     if modules_check is not None:

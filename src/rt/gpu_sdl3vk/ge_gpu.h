@@ -28,6 +28,9 @@ static inline int sr_parse_render_scale(const char *gpu_scale,
     return (int)parsed;
 }
 
+/* The largest render scale; the smallest is 1, the PSP's own 480x272. */
+#define GEGPU_RENDER_SCALE_MAX 4
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -195,21 +198,39 @@ typedef struct GeGpuCpuProfileStats {
     unsigned long long append_merges;
 } GeGpuCpuProfileStats;
 
+/* The PSP windows for which the Vulkan tests allow a difference in a native colour field.
+ * Shared with the Authentic start log (#6092). All other windows in these tests must match. */
+#define GR_VK_DIVERGENT_MAX_DELTA 2u
+static const char *const k_gr_vk_divergent[] = {
+    "b-sa-isa", "b-dc-sc", "b-idc-isc", "b-da-ida", "b-sub-sa-fix", "b-rsub-sa-isa",
+    "tf-mod-rgb", "tf-mod-rgb-x2", "tf-mod-rgba", "tf-mod-rgba-x2", "tf-dec-rgba",
+    "tf-dec-rgba-x2", "tf-bld-rgb", "tf-bld-rgb-x2", "tf-bld-rgba", "tf-bld-rgba-x2",
+    "tf-mod-rgba-1", "tfa-mod-rgba", "tfa-bld-rgba", "tfa-add-rgba",
+};
+static const char *const k_gf_vk_near[] = {
+    "sp-one",      /* the highlight times the texture: 1 off */
+};
+static const char *const k_dxt_vk_near[] = {
+    "al-dxt1", "al-dxt3", "al-dxt5-a", "al-dxt5-b",
+};
+
 /* Why a primitive left the Vulkan batch model for ge.c's software rasterizer. psp.frag runs the
  * color test; COLOR_TEST names only the color-test draws whose colour psp.frag cannot reproduce exactly
  * (ge_gpu.c color_test_colour_inexact), and the exact ones ge.c draws after them in the same
- * colour buffer (color_test_soft); GEGPU_CTEST_* below splits it by cause. */
+ * colour buffer (color_test_soft); GEGPU_CTEST_* below splits it by cause. WRITE_MASK covers partial
+ * masks with varying highlights. MIPS stays in the counters for compatibility (#6074). */
 enum {
     GEGPU_FALLBACK_STENCIL, GEGPU_FALLBACK_COLOR_TEST, GEGPU_FALLBACK_LOGIC_OP,
     GEGPU_FALLBACK_WRITE_MASK, GEGPU_FALLBACK_RAM_FB, GEGPU_FALLBACK_WIDE_STRIDE,
-    GEGPU_FALLBACK_MIPS, GEGPU_FALLBACK_LINE, GEGPU_FALLBACK_POINT, GEGPU_FALLBACK_REASONS
+    GEGPU_FALLBACK_MIPS, GEGPU_FALLBACK_LINE, GEGPU_FALLBACK_POINT,
+    GEGPU_FALLBACK_TEXTURE, GEGPU_FALLBACK_REASONS
 };
 
 /* Each reason's token in the render_fallback boot event and the player (#2151); NULL out of range. */
 static inline const char *gegpu_fallback_token(int reason) {
     static const char *const tokens[GEGPU_FALLBACK_REASONS] = {
         "stencil", "color_test", "logic_op", "write_mask", "ram_fb", "wide_stride", "mips",
-        "line", "point",
+        "line", "point", "texture",
     };
     return reason >= 0 && reason < GEGPU_FALLBACK_REASONS ? tokens[reason] : NULL;
 }
@@ -226,14 +247,16 @@ _Static_assert(GEGPU_FALLBACK_REASONS == (int)NK_RENDER_EFFECT_COUNT &&
                GEGPU_FALLBACK_WIDE_STRIDE == (int)NK_RENDER_EFFECT_WIDE_STRIDE &&
                GEGPU_FALLBACK_MIPS == (int)NK_RENDER_EFFECT_MIPS &&
                GEGPU_FALLBACK_LINE == (int)NK_RENDER_EFFECT_LINE &&
-               GEGPU_FALLBACK_POINT == (int)NK_RENDER_EFFECT_POINT,
+               GEGPU_FALLBACK_POINT == (int)NK_RENDER_EFFECT_POINT &&
+               GEGPU_FALLBACK_TEXTURE == (int)NK_RENDER_EFFECT_TEXTURE,
                "the render_fallback event names the GE's fallback reasons in their order");
 
 /* Why a color-test primitive went to ge.c: GEGPU_FALLBACK_COLOR_TEST split by cause (#3283). The
  * first that applies names it, in this order: GOURAUD, Gouraud shading of vertex colours that
- * differ (T&L: always); FOG, transform-mode fog; MIPS, mip levels; FILTER, one TEXFILTER field
- * linear and the other nearest; LINE_FUNC, a textured line whose texture function is not REPLACE
- * or DECAL without texture alpha; RUN, a primitive psp.frag could draw exactly, after ge.c drew
+ * differ (T&L: always); FOG, a transform-mode triangle whose vertices' fog factors differ (T&L:
+ * always); MIPS, mip levels; FILTER, one TEXFILTER field linear and the other nearest on a
+ * transform-mode triangle whose vertices' 1/w differ (T&L: always); LINE_FUNC, a textured line's texture function (no state gives it since
+ * #3284; it keeps its place in the counts); RUN, a primitive psp.frag could draw exactly, after ge.c drew
  * the last one into the same colour buffer (ge_gpu.c color_test_soft). */
 enum {
     GEGPU_CTEST_GOURAUD, GEGPU_CTEST_FOG, GEGPU_CTEST_MIPS, GEGPU_CTEST_FILTER,
@@ -332,6 +355,9 @@ void gegpu_selftest_ssaa_limits(unsigned long long budget_bytes, unsigned max_di
 /* The coherence selftest's init-fail run (--init-fail): with `on`, gegpu_init fails at its last
  * step that can fail, after every part has been set up. Call before gegpu_init. */
 void gegpu_selftest_init_fail(int on);
+/* `--startup-check fail` (#2578): checks what gegpu_init, which returned `started`, left behind after a
+ * start-up check that pretended a wrong picture. Returns 1 when the run is the software renderer's. */
+int gegpu_selftest_startup_fail(int started);
 /* Preset-refusal regression: 1 missing depth blit, 2 twin startup failure, 3 allocation
  * during a synthetic draw, 4 supported, 5 Authentic, 6 twin off, 7 missing depth blit and
  * then the renderer fails to start, 8 the renderer fails to start and the software GE cannot
@@ -343,6 +369,10 @@ int gegpu_selftest_twin_refusal_check(int mode, const char *event_path);
 /* After gegpu_shutdown, or the init-fail run's gegpu_init: how many of the objects the init's steps
  * made, and of the cached and retired textures, are still held (0: all were released). */
 int gegpu_selftest_init_left(void);
+/* While a draw is being recorded: how many draws the render pass of its interlock run (#2109)
+ * already holds, -1 when the pass is not one. The coherence selftest asks from the validation
+ * layer's callback, which runs inside the call that records the draw (#6076). */
+int gegpu_selftest_interlock_pass_draws(void);
 /* Ace Mode's texture filtering (src/rt/ace.h): the anisotropy level the renderer uses (0 in an
  * authentic run), the anisotropic samplers it has made, and its texture descriptor pool's
  * size. Invariant A2: an authentic run makes none and keeps one set per cache entry, the
@@ -363,6 +393,18 @@ int  gegpu_wide_read(uint32_t fb, uint32_t *rgba);
 /* Wing primitives recorded, and wing primitives dropped (a state this backend draws in
  * software, or no canvas). */
 void gegpu_wide_counts(unsigned long *drawn, unsigned long *dropped);
+/* The render scale, changed while the game runs (#3391; the pause menu's Settings > Render scale).
+ * gegpu_render_scale_row is the menu's row: 0 none (an authentic run, or the renderer is not
+ * running), else the scale in force, 1 to GEGPU_RENDER_SCALE_MAX. gegpu_set_render_scale makes
+ * every object of that size again and keeps the picture; call it on the guest's thread while no guest
+ * code runs: in a pause, or from the scheduler's window pump, where the menu over a running game
+ * (#5853) carries out its choices. Returns 1 (also when `scale` is already in force), or 0 with `err` filled (a
+ * phrase, also logged): the old scale is then in force and nothing of it changed. Guest memory never
+ * changes. The menu has a sentence of its own for the two named phrases (gui.c). */
+#define GEGPU_RESCALE_NOT_RUNNING "the Vulkan renderer is not running"
+#define GEGPU_RESCALE_AUTHENTIC "only Enhanced and Ace runs can change it"
+int gegpu_render_scale_row(void);
+int gegpu_set_render_scale(int scale, char *err, size_t err_cap);
 /* The texture dump (#1880; ge_gpu.c, "Texture dump"): the pause menu's Settings > Dump textures.
  * gegpu_texdump_start writes every texture drawn from then on, each level once, as a PNG named the
  * way a pack names it into `dir` (made when missing; a textures.ini is written when it has none),

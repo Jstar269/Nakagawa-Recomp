@@ -245,7 +245,7 @@ class TestEmissionShape(unittest.TestCase):
          0x0000BEEF, "vrcp.s", ['SR_NAN_TRAP_V(0x0000beefu,"vrcp.s",3u,_d,1,_s,1)']),
         ("vscl.s", lambda options=None: codegen.effect(0x0000BEEF,
                                           vfpu_lane(0x19, 2, 1, 2, 3, 2), options=options)[0],
-         0x0000BEEF, "vscl.s", ['SR_NAN_TRAP_V2(0x0000beefu,"vscl.s",3u,_d,2,_s,2,(&_sc),1)']),
+         0x0000BEEF, "vscl.s", ['SR_NAN_TRAP_V2(0x0000beefu,"vscl.s",3u,_d,2,_s,2,_t,2)']),
     ]
 
     def test_option_off_emits_no_check_at_all(self):
@@ -827,6 +827,8 @@ void sr_vwrite(CpuState *s, const uint8_t *idx, float *d, int n, uint32_t dprefi
     (void)dprefix;
     for (int i = 0; i < n; i++) s->v[idx[i]] = d[i];
 }
+/* A form that refuses a pending prefix stops through this; the fixtures set none. */
+void sr_unimplemented(uint32_t addr, const char *what) { (void)addr; (void)what; abort(); }
 float sr_vfpu_rcp(float x) { return x == 0.0f ? 1.0f / x : 1.0f / x; }
 float sr_vfpu_rsqrt(float x) { return 1.0f / x; }
 float sr_vfpu_sqrt(float x) { return (float)__builtin_sqrt((double)x); }
@@ -851,6 +853,9 @@ uint32_t sr_vfpu_dot_bits(const uint32_t *a, const uint32_t *b, int n) {
     return bits;
 }
 """
+# A generated body leaves a pending prefix to the interpreter, which its fixtures do not link; they set none.
+PREFIX_STUB = "int sr_vfpu_interp(CpuState *s, uint32_t op) { (void)s; (void)op; abort(); }\n"
+VFPU_BODY_STUBS = VFPU_STUBS + PREFIX_STUB
 
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
@@ -869,7 +874,7 @@ class TestVfpuLaneTrap(TrapHarness):
         self.d_index = codegen.vreg_indices(3, 1)[0]
         self.exe = self.compile(
             "vdiv_s",
-            f"{VFPU_STUBS}\nstatic void body(CpuState *s) {{ {self.statement} }}",
+            f"{VFPU_BODY_STUBS}\nstatic void body(CpuState *s) {{ {self.statement} }}",
             f"""
 int main(void) {{
     CpuState st; CpuState *s = &st;
@@ -922,7 +927,7 @@ class TestFlightRecorderNanOrigin(TrapHarness):
         self.exe = self.compile(
             "vdiv_s_flight",
             '#include "flight_recorder.h"\n'
-            f"{VFPU_STUBS}\nstatic void body(CpuState *s) {{ {self.statement} }}",
+            f"{VFPU_BODY_STUBS}\nstatic void body(CpuState *s) {{ {self.statement} }}",
             f"""
 int main(void) {{
     CpuState st; CpuState *s = &st;
@@ -1010,7 +1015,7 @@ int main(void) {{
         exe = self.compile(
             "vdiv_p_flight",
             '#include "flight_recorder.h"\n'
-            f"{VFPU_STUBS}\nstatic void body(CpuState *s) {{ {statement} }}",
+            f"{VFPU_BODY_STUBS}\nstatic void body(CpuState *s) {{ {statement} }}",
             f"""
 int main(void) {{
     CpuState st; CpuState *s = &st;
@@ -1172,11 +1177,12 @@ class TestVtfmTrap(TrapHarness):
         loads = f"{lane_stores(self.matrix, 'M')} {lane_stores(self.vector, 'V')}"
         self.generated = self.compile(
             "vtfm3",
-            f"{VFPU_STUBS}\nstatic void body(CpuState *s) {{ {self.statement} }}",
+            f"{VFPU_BODY_STUBS}\nstatic void body(CpuState *s) {{ {self.statement} }}",
             f"""
 int main(void) {{
     CpuState st; CpuState *s = &st;
     memset(s, 0, sizeof *s);
+    s->vfpuCtrl[0] = s->vfpuCtrl[1] = 0xe4u;  /* no prefix pending: vtfm refuses one */
     {loads}
     body(s);
     {lane_reads(self.dest)}
@@ -1190,6 +1196,7 @@ int main(void) {{
     CpuState st; CpuState *s = &st;
     memset(s, 0, sizeof *s);
     s->pc = 0x{self.PC:08x}u;
+    s->vfpuCtrl[0] = s->vfpuCtrl[1] = 0xe4u;
     {loads}
     int rc = sr_vfpu_interp(s, 0x{self.word:08x}u);
     printf("RC=%d\\n", rc);
@@ -1266,11 +1273,12 @@ class TestVmmulTrap(TrapHarness):
         self.s_lanes, self.t_lanes, self.dest = vmmul_layout(0, 4, 8, 4)
         self.exe = self.compile(
             "vmmul4",
-            f"{VFPU_STUBS}\nstatic void body(CpuState *s) {{ {self.statement} }}",
+            f"{VFPU_BODY_STUBS}\nstatic void body(CpuState *s) {{ {self.statement} }}",
             f"""
 int main(void) {{
     CpuState st; CpuState *s = &st;
     memset(s, 0, sizeof *s);
+    s->vfpuCtrl[0] = s->vfpuCtrl[1] = 0xe4u;
     {lane_stores(self.s_lanes, 'S')}{lane_stores(self.t_lanes, 'T')}
     body(s);
     {lane_reads(self.dest)}
@@ -1282,6 +1290,23 @@ int main(void) {{
         env = {f"S{i}": s_bits for i in range(len(self.s_lanes))}
         env.update({f"T{i}": t_bits for i in range(len(self.t_lanes))})
         return env
+
+    def test_short_products_report_every_result_in_order(self):
+        for side in (2, 3):
+            with self.subTest(side=side):
+                word = matrix_word(0, 4, 0, 8, side)
+                left, right, dest = vmmul_layout(0, 4, 8, side)
+                loads = lane_stores(left, "S") + lane_stores(right, "T")
+                # T is the identity except for a final 2. Only the final product overflows.
+                env = {f"S{i}": struct.pack(">f", i + 1).hex() for i in range(len(left))}
+                env.update({f"T{i}": ONE_BITS if i % (side + 1) == 0 else "0" for i in range(len(right))})
+                env[f"S{len(left) - 1}"] = FLT_MAX_BITS
+                env[f"T{len(right) - 1}"] = TWO_BITS
+                expected = [str((i + 1) * (2 if i // side == side - 1 else 1)) for i in range(len(dest) - 1)]
+                for exe in _compile_both_tiers(self, f"mul{side}", self.PC, word, loads, dest):
+                    result, reports = self.run_exe(exe, env)
+                    self.assertEqual(len(reports), 1, result.stderr)
+                    self.assertEqual(report_fields(reports[0])["out"], [*expected, "inf"])
 
     def test_both_matrices_are_reported_lane_for_lane(self):
         result, reports = self.run_exe(self.exe, self._env(ONE_BITS, FLT_MAX_BITS))
@@ -1304,6 +1329,106 @@ int main(void) {{
                          "one product column of four results carries the NaN")
 
 
+def _compile_both_tiers(case: TrapHarness, name: str, pc: int, word: int, loads: str, dest) -> tuple[Path, Path]:
+    """One word as its generated statement and through sr_vfpu_interp, from the same state."""
+    with nan_trap_codegen_state() as options:
+        statement = codegen.effect(pc, word, options=options)[0]
+
+    def main(run: str) -> str:
+        return f"""
+int main(void) {{
+    CpuState st; CpuState *s = &st;
+    memset(s, 0, sizeof *s);
+    s->pc = 0x{pc:08x}u;
+    s->vfpuCtrl[0] = s->vfpuCtrl[1] = 0xe4u;
+    {loads}
+    {run}
+    {lane_reads(dest)}
+    return 0;
+}}
+"""
+
+    generated = case.compile(
+        name, f"{VFPU_BODY_STUBS}\nstatic void body(CpuState *s) {{ {statement} }}", main("body(s);"))
+    interpreted = case.compile(
+        f"{name}_interp", INTERP_STUBS,
+        main(f"if (sr_vfpu_interp(s, 0x{word:08x}u) != SR_VFPU_COMPUTE) return 9;"),
+        extra_sources=("vfpu_interp.c",))
+    return generated, interpreted
+
+
+@unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
+class TestInPlaceVcrspTrap(TrapHarness):
+    """vcrsp.t C000, C000, C100 rewrites S lane by lane; the report keeps S as first read."""
+
+    PC = 0x00002444
+    WORD = 0xF2848000
+
+    def setUp(self):
+        self.s_lanes = codegen.vreg_indices(0, 3)
+        self.t_lanes = codegen.vreg_indices(4, 3)
+        self.tiers = _compile_both_tiers(
+            self, "vcrsp_in_place", self.PC, self.WORD,
+            f"{lane_stores(self.s_lanes, 'M')} {lane_stores(self.t_lanes, 'V')}", self.s_lanes)
+
+    def test_both_tiers_report_the_origin_with_the_operands_as_first_read(self):
+        env = {**overflowing_env(self.s_lanes, self.t_lanes), "V1": TWO_BITS, "V2": TWO_BITS}
+        for tier, exe in zip(("generated", "interpreter"), self.tiers, strict=True):
+            with self.subTest(tier=tier):
+                result, reports = self.run_exe(exe, env)
+                self.assertEqual(len(reports), 1, result.stderr)
+                fields = report_fields(reports[0])
+                self.assertEqual(fields["op"], "vcrsp.t")
+                self.assertEqual(fields["in"], [as_reported(FLT_MAX_BITS), "1", "1", "2", "2", "2"])
+                self.assertEqual(fields["out"][2], "inf", reports[0])
+
+    def test_a_nan_in_s_is_propagation_in_both_tiers(self):
+        env = {**all_ones_env(self.s_lanes, self.t_lanes), "M0": NAN_BITS}
+        for tier, exe in zip(("generated", "interpreter"), self.tiers, strict=True):
+            with self.subTest(tier=tier):
+                result, reports = self.run_exe(exe, env)
+                self.assertEqual(reports, [], result.stderr)
+                self.assertIn("nonfinite=1", result.stdout)
+
+
+@unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
+class TestLaneOutsideTheWidthTrap(TrapHarness):
+    """A lane whose swizzle leaves the width is written +0, so the report shows +0 and names no
+    origin for it. The fixtures' sr_vread ignores the swizzle: such a lane reads its own register."""
+
+    PC = 0x00002555
+    OUTSIDE = "0x55u"  # every lane reads y
+
+    def _run_both(self, name, word, loads, dest, want_words, want_reports):
+        exes = _compile_both_tiers(self, name, self.PC, word, loads, dest)
+        for tier, exe in zip(("generated", "interpreter"), exes, strict=True):
+            with self.subTest(form=name, tier=tier):
+                result, reports = self.run_exe(exe, {})
+                self.assertEqual(re.findall(r"OUT\d+=(\S+)", result.stdout), want_words, result.stdout)
+                self.assertEqual([(f["in"], f["out"]) for f in map(report_fields, reports)], want_reports)
+
+    def test_a_last_lane_form_that_writes_plus_zero_is_not_an_origin(self):
+        dest = codegen.vreg_indices(0, 1)
+        self._run_both("vrcp_s_outside", 0xD0100400, f"s->vfpuCtrl[0] = {self.OUTSIDE};",
+                       dest, ["0x00000000"], [])
+        self._run_both("vdiv_s_outside", vfpu_lane(0x18, 7, 5, 4, 0, 1),
+                       f"s->vfpuCtrl[1] = {self.OUTSIDE}; s->v[{codegen.vreg_indices(4, 1)[0]}] = 1.0f;",
+                       dest, ["0x00000000"], [])
+
+    def test_the_report_shows_the_plus_zero_lane_as_written(self):
+        # Lane y overflows and is the origin; lane x names a lane past .p and is written +0.
+        s_lanes, t_lanes, dest = (codegen.vreg_indices(reg, 2) for reg in (4, 5, 0))
+        loads = (f"s->v[{s_lanes[1]}] = s->v[{t_lanes[1]}] = sr_bits(\"{FLT_MAX_BITS}\");"
+                 f" s->v[{t_lanes[0]}] = 1.0f; s->vfpuCtrl[0] = 0xe6u;")
+        big = as_reported(FLT_MAX_BITS)
+        self._run_both("vadd_p_outside", vfpu_lane(0x18, 0, 5, 4, 0, 2), loads, dest,
+                       ["0x00000000", "0x7f800000"], [(["0", big, "1", big], ["0", "inf"])])
+        self._run_both("vscl_p_outside", vfpu_lane(0x19, 2, 5, 4, 0, 2),
+                       f"s->v[{s_lanes[0]}] = 1.0f; s->v[{s_lanes[1]}] = sr_bits(\"{FLT_MAX_BITS}\");"
+                       f" s->v[{t_lanes[0]}] = 2.0f; s->vfpuCtrl[0] = 0xe6u;",
+                       dest, ["0x00000000", "0x7f800000"], [(["1", big, "2", "2"], ["0", "inf"])])
+
+
 class Vfpu3CompareDecodeTests(unittest.TestCase):
     """Major opcode 0x1B sub-ops 5, 6, 7 are vscmp, vsge, vslt (lane compares written as -1/0/1 or
     1/0 floats), not vcmovt/vcmovf: the conditional moves are the VFPU4 vcmov. The flagship's
@@ -1316,7 +1441,7 @@ class Vfpu3CompareDecodeTests(unittest.TestCase):
 
     def test_sub6_is_vsge_not_a_conditional_move(self):
         body = self._effect(0x6f1e6040)
-        self.assertIn("(_a[_i]>=_b[_i])?1.0f:0.0f", body)
+        self.assertIn("(sr_vfpu_daz(_a[_i])>=sr_vfpu_daz(_b[_i]))?1.0f:0.0f", body)
         self.assertNotIn("vcmov", body)
         self.assertNotIn("vfpuCtrl[3]", body, "a set-compare reads no condition code")
         # the T operand (S720, encoded 0x1e) is read with the T prefix, as any two-operand VFPU3 op
@@ -1324,7 +1449,7 @@ class Vfpu3CompareDecodeTests(unittest.TestCase):
 
     def test_sub7_is_vslt(self):
         body = self._effect(0x6f1e6040 | (1 << 23))
-        self.assertIn("(_a[_i]<_b[_i])?1.0f:0.0f", body)
+        self.assertIn("(sr_vfpu_daz(_a[_i])<sr_vfpu_daz(_b[_i]))?1.0f:0.0f", body)
 
     def test_sub5_is_vscmp(self):
         body = self._effect((0x6f1e6040 & ~(7 << 23)) | (5 << 23))

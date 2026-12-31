@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import ast
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import json
@@ -927,6 +928,44 @@ class CiPathAdversarialTests(unittest.TestCase):
         self.assertEqual(result["run_python"], "true")
         self.assertEqual(result["run_native"], "true")
 
+    @staticmethod
+    def _tools_modules_named(source: str) -> set[str]:
+        """The tools/ modules a Python source imports, or names in a string that is only that name
+        (importlib.import_module("x"), a path's last part "x.py")."""
+        names: set[str] = set()
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Import):
+                names.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                names.update((node.module or "", *(alias.name for alias in node.names)))
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                names.add(node.value.rpartition("/")[2].removesuffix(".py"))
+        helpers = {f"tools/{name.rpartition('.')[2]}.py" for name in names if re.fullmatch(r"[\w.]+", name)}
+        return {helper for helper in helpers if (ROOT / helper).is_file()}
+
+    def test_tools_modules_named_sees_every_way_to_load_one(self) -> None:
+        expected = {"tools/test_ge_nonfinite_vertex.py"}
+        for source in ("import test_ge_nonfinite_vertex", "from tools import test_ge_nonfinite_vertex",
+                       "from tools.test_ge_nonfinite_vertex import PRELUDE",
+                       'importlib.import_module("test_ge_nonfinite_vertex")',
+                       'importlib.import_module("tools.test_ge_nonfinite_vertex")',
+                       'spec_from_file_location("x", ROOT / "tools" / "test_ge_nonfinite_vertex.py")',
+                       'open("tools/test_ge_nonfinite_vertex.py")'):
+            with self.subTest(source=source):
+                self.assertEqual(self._tools_modules_named(source), expected)
+        self.assertEqual(self._tools_modules_named('"""See test_ge_nonfinite_vertex for more."""'), set())
+
+    def test_gl_tests_import_only_modules_that_start_the_job_they_run_in(self) -> None:
+        """The native gpu job runs tools/test_gl_*.py and allows no skip, but an edit to another test
+        module does not start it: a helper loaded from one could break on a pull request whose
+        own checks stay green."""
+        modules = sorted((ROOT / "tools").glob("test_gl_*.py"))
+        self.assertTrue(modules)
+        for module in modules:
+            for helper in sorted(self._tools_modules_named(module.read_text(encoding="utf-8"))):
+                with self.subTest(module=module.name, helper=helper):
+                    self.assertEqual(classify([helper])["run_native"], "true")
+
     def test_tests_only_change_skips_native_and_windows(self) -> None:
         """A change made only of tests no native or Windows gate runs skips both jobs."""
 
@@ -1066,19 +1105,56 @@ class CiPathAdversarialTests(unittest.TestCase):
                 result = classify([path])
                 self.assertEqual(result["run_native"], "true")
                 self.assertEqual(result["run_windows"], "true")
-        # A tool outside the code generator's imports keeps the Python-only route.
-        result = classify(["tools/lint_docs.py"])
+        # A tool outside those imports keeps the Python-only route.
+        result = classify(["tools/tree_lint.py"])
         self.assertEqual(result["run_native"], "false")
 
+    def test_the_package_command_and_what_it_imports_route_the_jobs_that_build_a_package(self) -> None:
+        """Failing-before (#5579): tools/nk_cli.py and most modules it uses ran the Python gate
+        alone, so no job that builds a game's package saw the change before the nightly run."""
+
+        for path in (
+            "tools/nk_cli.py",
+            "tools/json_schema_subset.py",       # imported by nk_cli.py itself
+            "tools/stage_runtime_dlls.py",       # imported inside one of its functions
+            "tools/nk_core/package_cache.py",    # a module of a package it imports
+            "tools/nk_core/git_isolation.py",    # the package counts whole
+            "tools/publication_policy.py",       # imported by nk_core/title_registry.py
+        ):
+            with self.subTest(path=path):
+                result = classify([path], event_name="pull_request", tier="full")
+                for gate in ("allow_substantive", "run_native", "run_windows", "run_installer"):
+                    self.assertEqual(result[gate], "true", gate)
+
+    def test_a_package_brings_in_what_each_of_its_modules_imports(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            tools = Path(scratch) / "tools"
+            (tools / "pack").mkdir(parents=True)
+            (tools / "nk_cli.py").write_text("from pack import part\n", encoding="utf-8")
+            (tools / "pack" / "__init__.py").write_text("", encoding="utf-8")
+            (tools / "helper.py").write_text("def run(): pass\n", encoding="utf-8")
+            (tools / "alone.py").write_text("", encoding="utf-8")
+            self.addCleanup(ci_paths_module._native_tool_import_closure.cache_clear)
+            for statement in ("import helper", "import tools.helper as h", "from tools.helper import run",
+                              "from tools import helper as h", "from .. import helper", "from ..helper import run"):
+                with self.subTest(statement=statement), patch.object(ci_paths_module, "ROOT", Path(scratch)):
+                    (tools / "pack" / "part.py").write_text(f"def load():\n    {statement}\n", encoding="utf-8")
+                    ci_paths_module._native_tool_import_closure.cache_clear()
+                    closure = ci_paths_module._native_tool_import_closure()
+                    self.assertEqual(closure, frozenset({"tools/nk_cli.py", "tools/pack/", "tools/helper.py"}))
+                    result = classify(["tools/helper.py"], event_name="pull_request", tier="full")
+                    for gate in ("run_native", "run_windows", "run_installer"):
+                        self.assertEqual(result[gate], "true", gate)
+
     def test_an_unreadable_code_generator_makes_every_tool_native(self) -> None:
-        ci_paths_module._codegen_import_closure.cache_clear()
+        ci_paths_module._native_tool_import_closure.cache_clear()
         try:
             with patch.object(ci_paths_module, "ROOT", Path(tempfile.gettempdir()) / "ci-paths-no-tree"), \
                     patch.object(ci_paths_module, "_tools_module_path", return_value="tools/codegen.py"):
-                self.assertIsNone(ci_paths_module._codegen_import_closure())
-                self.assertTrue(ci_paths_module._is_native_tool("tools/lint_docs.py"))
+                self.assertIsNone(ci_paths_module._native_tool_import_closure())
+                self.assertTrue(ci_paths_module._is_native_tool("tools/tree_lint.py"))
         finally:
-            ci_paths_module._codegen_import_closure.cache_clear()
+            ci_paths_module._native_tool_import_closure.cache_clear()
 
     def test_all_test_tools_follow_logical_subject_predicates(self) -> None:
         tools_root = Path(__file__).resolve().parent
@@ -1098,8 +1174,10 @@ class CiPathAdversarialTests(unittest.TestCase):
             )
             # A native subject routes the native and Windows jobs unless the test module
             # itself is one no gate runs; a classifier test always routes them. A module that
-            # holds a Windows-only test also routes the Windows job on its own.
-            expected_native = subject_native and not ci_paths_module._is_unexecuted_test(relative)
+            # holds a Windows-only test also routes the Windows job on its own, and one android_build
+            # runs routes the native flag, which starts that job.
+            expected_native = ((subject_native and not ci_paths_module._is_unexecuted_test(relative))
+                               or ci_paths_module._is_android_job_test(relative))
             expected_windows = expected_native or ci_paths_module._is_windows_only_test(relative)
             result = classify([relative])
             self.assertEqual(result["run_native"] == "true", expected_native, relative)
@@ -1116,6 +1194,56 @@ class CiPathAdversarialTests(unittest.TestCase):
         args = run.call_args.args[0]
         self.assertIn("--name-status", args)
         self.assertIn("--find-renames", args)
+
+    def test_a_pull_request_is_routed_by_its_own_changes_when_main_moved_since_the_event(self) -> None:
+        """Failing-before (#4888): the merge commit was diffed against the event's base, so the
+        files main had changed since then routed their gates too."""
+
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+
+        def git(*args: str) -> str:
+            return subprocess.run(
+                ["git", "-c", "user.name=ci-paths-test", "-c", "user.email=ci-paths-test@invalid",
+                 "-c", "commit.gpgsign=false", *args],
+                cwd=repo, env=env, check=True, capture_output=True, text=True, encoding="utf-8",
+            ).stdout.strip()
+
+        def commit(message: str, files: dict[str, str]) -> str:
+            for name, text in files.items():
+                (repo / name).parent.mkdir(parents=True, exist_ok=True)
+                (repo / name).write_text(text, encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-q", "-m", message)
+            return git("rev-parse", "HEAD")
+
+        with tempfile.TemporaryDirectory() as scratch:
+            repo = Path(scratch)
+            git("init", "-q", "-b", "main")
+            both = "".join(f"line {number}\n" for number in range(20))
+            base = commit("base", {"docs/a.md": "a\n", "src/rt/both.c": both})
+            git("checkout", "-q", "-b", "topic")
+            head = commit("topic", {"docs/a.md": "b\n", "src/rt/both.c": both + "topic\n"})
+            git("checkout", "-q", "main")
+            commit("main moved", {"src/player/other.c": "int x;\n", "src/rt/both.c": "main\n" + both})
+            git("merge", "-q", "--no-ff", "-m", "merge", "topic")
+            merge = git("rev-parse", "HEAD")
+
+            def changed(sha: str, head_sha: str | None) -> list[str]:
+                pull: dict[str, object] = {"base": {"sha": base}}
+                if head_sha is not None:
+                    pull["head"] = {"sha": head_sha}
+                with patch.object(ci_paths_module, "ROOT", repo), patch.dict(os.environ, {"GITHUB_SHA": sha}):
+                    return sorted(ci_paths_module._changed_files_from_git("pull_request", {"pull_request": pull}))
+
+            # A file that main and the pull request both changed is still the pull request's.
+            own = ["docs/a.md", "src/rt/both.c"]
+            self.assertEqual(changed(merge, head), own)
+            # Any commit that is not the merge of this head keeps the event's base, which widens.
+            wide = ["docs/a.md", "src/player/other.c", "src/rt/both.c"]
+            self.assertEqual(changed(merge, None), wide)
+            self.assertEqual(changed(merge, base), wide)
+            self.assertEqual(changed(head, head), own)
+            self.assertEqual(changed("0" * 40, head), ["<history-unavailable>"])
 
     def test_backslash_and_dotslash_paths_normalise(self) -> None:
         """A Windows-style or ./-prefixed path must not fall through to unknown."""
@@ -1552,7 +1680,7 @@ class TierLabelReadTests(unittest.TestCase):
                          f"https://api.github.com/repos/{THIS_REPOSITORY_NAME}/issues/7/labels?per_page=100")
         self.assertEqual(request.get_header("Authorization"), "Bearer job-token")
         self.assertEqual(request.get_method(), "GET")
-        self.assertEqual(urlopen.call_args.kwargs["timeout"], ci_paths_module.LABEL_READ_TIMEOUT)
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], ci_paths_module.GITHUB_READ_TIMEOUT)
 
     def test_a_label_removed_after_the_event_makes_the_rerun_light(self) -> None:
         urlopen = self._github([{"name": "bug"}])
@@ -2076,13 +2204,14 @@ class PublicationCoverageInvariantTests(unittest.TestCase):
     def test_the_admission_pending_hooks_show_their_warning(self) -> None:
         """pre-commit prints a passing hook's output only with ``verbose: true``.
 
-        The two hooks that take ``--admission-pending-base`` pass on a new unadmitted path and report it in
+        The three hooks that take ``--admission-pending-base`` pass on a new unadmitted path and report it in
         an ``ADMISSION_PENDING`` warning, which is their output; without ``verbose`` a commit or a push shows
         only ``Passed``. The unit tests call ``main()`` directly and cannot see this.
         """
         config = (Path(__file__).resolve().parents[1] / ".pre-commit-config.yaml").read_text(encoding="utf-8")
         for hook_id, tool in (("publication-policy-sync", "tools/policy_sync.py"),
-                              ("publication-audit", "tools/publish_audit.py")):
+                              ("publication-audit", "tools/publish_audit.py"),
+                              ("provenance-record-gap-check", "tools/provenance_record_gap.py")):
             with self.subTest(hook=hook_id):
                 match = re.search(
                     rf"(?ms)^[ \t]*- id: {re.escape(hook_id)}[ \t]*\n(.*?)(?=^[ \t]*- (?:id|repo): |\Z)", config)
@@ -2358,6 +2487,15 @@ RENAMED_REPO = "Jstar269/Nakagawa-Recomp"
 HOSTED = json.dumps("ubuntu-24.04")
 SELF_HOSTED = json.dumps(["self-hosted", "linux", "x64", "nk-wsl"], separators=(",", ":"))
 NOW = 1_800_000_000
+#: What the runner and the workflow give the classifier to read its attempt's creation time.
+ATTEMPT_ENV = {"GITHUB_RUN_ID": "77", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_API_URL": "https://api.github.com",
+               ci_paths_module.RUN_TOKEN_VARIABLE: "run-token"}
+
+
+def _attempt_answer(created: int) -> mock.Mock:
+    """GitHub's answer about a run attempt created at ``created``."""
+    started = datetime.fromtimestamp(created, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return mock.Mock(return_value=_Response(json.dumps({"run_started_at": started}).encode("utf-8")))
 
 
 def _pull_request(head_ref: str = "batch/desk-20261030T185810Z", *, head_repo: str = REPO,
@@ -2379,7 +2517,7 @@ def _pull_request(head_ref: str = "batch/desk-20261030T185810Z", *, head_repo: s
 def _wake(kind: str, head_branch: str, *, head_repo: str = REPO, actor: str = OWNER) -> dict[str, object]:
     """A "CodeQL wake" workflow_run payload, as Trusted CodeQL receives it."""
     return {"workflow_run": {
-        "event": kind, "head_branch": head_branch,
+        "id": 4242, "run_attempt": 1, "event": kind, "head_branch": head_branch,
         "head_repository": {"full_name": head_repo}, "actor": {"login": actor},
     }}
 
@@ -2392,7 +2530,7 @@ class CodeqlRunnerRoutingTests(unittest.TestCase):
     def route(self, event_name: str, event: dict[str, object] | None = None, *, ref: str = "refs/heads/main",
               repository: str = REPO, switch: str = "on", heartbeat: str = str(NOW - 30)) -> str:
         return ci_paths_module.codeql_runner(
-            event_name, event or {}, repository=repository, ref=ref, switch=switch, heartbeat=heartbeat, now=NOW)
+            event_name, event or {}, repository=repository, ref=ref, switch=switch, heartbeat=heartbeat, started=lambda: NOW)
 
     def test_trusted_targets_use_the_pool(self) -> None:
         self.assertEqual(self.route("push"), SELF_HOSTED)
@@ -2473,13 +2611,13 @@ class LandingOnlyPoolRoutingTests(unittest.TestCase):
     def route(self, event_name: str, event: dict[str, object] | None = None, *, ref: str = "refs/pull/1/merge",
               switch: str = "landing", heartbeat: str = str(NOW - 30)) -> str:
         runner: str = ci_paths_module.linux_runner(
-            event_name, event or {}, repository=REPO, ref=ref, switch=switch, heartbeat=heartbeat, now=NOW)
+            event_name, event or {}, repository=REPO, ref=ref, switch=switch, heartbeat=heartbeat, started=lambda: NOW)
         return runner
 
     def codeql(self, event_name: str, event: dict[str, object] | None = None, *, ref: str = "refs/heads/main",
                switch: str = "landing") -> str:
         runner: str = ci_paths_module.codeql_runner(
-            event_name, event or {}, repository=REPO, ref=ref, switch=switch, heartbeat=str(NOW - 30), now=NOW)
+            event_name, event or {}, repository=REPO, ref=ref, switch=switch, heartbeat=str(NOW - 30), started=lambda: NOW)
         return runner
 
     def test_landing_runs_use_the_pool(self) -> None:
@@ -2540,13 +2678,13 @@ class BatchOnlyPoolRoutingTests(unittest.TestCase):
     def route(self, event_name: str, event: dict[str, object] | None = None, *, ref: str = "refs/pull/1/merge",
               switch: str = "batch", heartbeat: str = str(NOW - 30)) -> str:
         runner: str = ci_paths_module.linux_runner(
-            event_name, event or {}, repository=REPO, ref=ref, switch=switch, heartbeat=heartbeat, now=NOW)
+            event_name, event or {}, repository=REPO, ref=ref, switch=switch, heartbeat=heartbeat, started=lambda: NOW)
         return runner
 
     def codeql(self, event_name: str, event: dict[str, object] | None = None, *, ref: str = "refs/heads/main",
                switch: str = "batch") -> str:
         runner: str = ci_paths_module.codeql_runner(
-            event_name, event or {}, repository=REPO, ref=ref, switch=switch, heartbeat=str(NOW - 30), now=NOW)
+            event_name, event or {}, repository=REPO, ref=ref, switch=switch, heartbeat=str(NOW - 30), started=lambda: NOW)
         return runner
 
     def test_batch_is_a_switch_value(self) -> None:
@@ -2623,7 +2761,7 @@ class SelfHostedRunnerRoutingTests(unittest.TestCase):
     def route(self, event_name: str, event: dict[str, object] | None = None, *, ref: str = "refs/pull/1/merge",
               repository: str = REPO, switch: str = "on", heartbeat: str = str(NOW - 30)) -> str:
         return ci_paths_module.linux_runner(
-            event_name, event or {}, repository=repository, ref=ref, switch=switch, heartbeat=heartbeat, now=NOW)
+            event_name, event or {}, repository=repository, ref=ref, switch=switch, heartbeat=heartbeat, started=lambda: NOW)
 
     def test_trusted_runs_use_the_pool_while_it_is_up(self) -> None:
         self.assertEqual(self.route("push", ref="refs/heads/main"), SELF_HOSTED)
@@ -2757,7 +2895,7 @@ class SelfHostedRunnerRoutingTests(unittest.TestCase):
             with self.subTest(event=event_name, ref=ref):
                 self.assertEqual(
                     ci_paths_module.linux_runner(event_name, event, repository=REPO, ref=ref, switch="on",
-                                                 heartbeat=str(NOW), now=NOW, hosted="ubuntu-26.04"),
+                                                 heartbeat=str(NOW), started=lambda: NOW, hosted="ubuntu-26.04"),
                     expected,
                 )
 
@@ -2768,14 +2906,18 @@ class SelfHostedRunnerRoutingTests(unittest.TestCase):
                 event_path.write_text(json.dumps(event), encoding="utf-8")
                 output_path = Path(scratch) / "github_output"
                 base = {"GITHUB_REPOSITORY": REPO, "NK_SELF_HOSTED_LINUX": "on",
-                        "NK_SELF_HOSTED_HEARTBEAT": str(NOW - 5)}
-                with patch.dict(os.environ, {**base, **env}), patch.object(ci_paths_module.time, "time",
-                                                                           return_value=NOW), \
-                        patch("sys.stdout"):
+                        "NK_SELF_HOSTED_HEARTBEAT": str(NOW - 5), **ATTEMPT_ENV}
+                urlopen = _attempt_answer(NOW)
+                with patch.dict(os.environ, {**base, **env}), \
+                        patch.object(ci_paths_module.urllib.request, "urlopen", urlopen), patch("sys.stdout"):
                     ci_paths_module.main(["--files", "src/rt/hle.c", "--event-name", event_name,
                                           "--event-path", str(event_path), "--github-output", str(output_path)])
                 values = dict(line.split("=", 1) for line in output_path.read_text(encoding="utf-8").splitlines())
-            # Both outputs come from the same decision; only the hosted fallback differs.
+            # Both outputs come from the same decision; only the hosted fallback differs. The
+            # attempt's time is read once, and only for a run the pool could take.
+            self.assertLessEqual(urlopen.call_count, 1)
+            if values["linux_runner"] == HOSTED:
+                urlopen.assert_not_called()
             pooled = values["linux_runner"] == SELF_HOSTED
             self.assertEqual(values["linux_runner_2604"], SELF_HOSTED if pooled else json.dumps("ubuntu-26.04"))
             return values["linux_runner"]
@@ -2799,8 +2941,9 @@ class SelfHostedRunnerRoutingTests(unittest.TestCase):
             event_path.write_text(json.dumps(_wake("pull_request", "batch/desk-1")), encoding="utf-8")
             output_path = Path(scratch) / "github_output"
             env = {"GITHUB_REPOSITORY": REPO, "GITHUB_REF": "refs/heads/main", "NK_SELF_HOSTED_LINUX": "on",
-                   "NK_SELF_HOSTED_HEARTBEAT": str(NOW - 5)}
-            with patch.dict(os.environ, env), patch.object(ci_paths_module.time, "time", return_value=NOW), \
+                   "NK_SELF_HOSTED_HEARTBEAT": str(NOW - 5), **ATTEMPT_ENV}
+            with patch.dict(os.environ, env), \
+                    patch.object(ci_paths_module.urllib.request, "urlopen", _attempt_answer(NOW)), \
                     patch.object(ci_paths_module.subprocess, "run") as run, patch("sys.stdout"):
                 ci_paths_module.main(["--codeql-runner", "--event-name", "workflow_run",
                                       "--event-path", str(event_path), "--github-output", str(output_path)])
@@ -2812,6 +2955,78 @@ class SelfHostedRunnerRoutingTests(unittest.TestCase):
                                   "NK_SELF_HOSTED_HEARTBEAT": ""}),
             HOSTED,
         )
+
+
+class AttemptTimeTests(unittest.TestCase):
+    """The heartbeat's age is counted when GitHub created the run attempt, not when classify starts.
+
+    An attempt keeps the variables it was created with, so after a long wait for a runner a
+    healthy pool's heartbeat looks old by the clock.
+    """
+
+    WAIT = 1800
+
+    def outputs(self, urlopen: mock.Mock, *, beat: int = NOW - 60, codeql: bool = False,
+                env: dict[str, str] | None = None) -> str:
+        """The runner ``main`` writes for a batch, ``WAIT`` seconds after its attempt was created."""
+        event = _wake("pull_request", "batch/desk-1") if codeql else _pull_request()
+        with tempfile.TemporaryDirectory() as scratch:
+            event_path = Path(scratch) / "event.json"
+            event_path.write_text(json.dumps(event), encoding="utf-8")
+            output_path = Path(scratch) / "github_output"
+            base = {"GITHUB_REPOSITORY": REPO, "GITHUB_REF": "refs/heads/main" if codeql else "refs/pull/9/merge",
+                    "NK_SELF_HOSTED_LINUX": "on", "NK_SELF_HOSTED_HEARTBEAT": str(beat), **ATTEMPT_ENV}
+            arguments = ["--codeql-runner"] if codeql else ["--files", "src/rt/hle.c"]
+            with patch.dict(os.environ, {**base, **(env or {})}), patch("time.time", return_value=NOW + self.WAIT), \
+                    patch.object(ci_paths_module.urllib.request, "urlopen", urlopen), patch("sys.stdout"):
+                ci_paths_module.main([*arguments, "--event-name", "workflow_run" if codeql else "pull_request",
+                                      "--event-path", str(event_path), "--github-output", str(output_path)])
+            values = dict(line.split("=", 1) for line in output_path.read_text(encoding="utf-8").splitlines())
+        return values["runner" if codeql else "linux_runner"]
+
+    def test_a_run_that_waited_half_an_hour_keeps_the_pool(self) -> None:
+        for codeql in (False, True):
+            with self.subTest(codeql=codeql):
+                urlopen = _attempt_answer(NOW)
+                self.assertEqual(self.outputs(urlopen, codeql=codeql), SELF_HOSTED)
+                request = urlopen.call_args.args[0]
+                self.assertEqual(request.full_url, f"https://api.github.com/repos/{REPO}/actions/runs/77/attempts/2")
+                self.assertEqual(request.get_header("Authorization"), "Bearer run-token")
+                self.assertEqual(request.get_method(), "GET")
+                urlopen.assert_called_once()
+
+    def test_codeql_asks_for_its_own_run_and_not_the_one_that_woke_it(self) -> None:
+        """Its own creation fixed the variables it reads; the waking run is older."""
+        urlopen = _attempt_answer(NOW)
+        self.assertNotIn(f'"id": {ATTEMPT_ENV["GITHUB_RUN_ID"]}', json.dumps(_wake("pull_request", "batch/desk-1")))
+        self.outputs(urlopen, codeql=True)
+        self.assertEqual([call.args[0].full_url.partition("/actions/")[2] for call in urlopen.call_args_list],
+                         [f"runs/{ATTEMPT_ENV['GITHUB_RUN_ID']}/attempts/{ATTEMPT_ENV['GITHUB_RUN_ATTEMPT']}"])
+
+    def test_a_heartbeat_stale_when_the_attempt_was_created_stays_hosted(self) -> None:
+        stale = NOW - ci_paths_module.SELF_HOSTED_HEARTBEAT_MAX_AGE - 1
+        self.assertEqual(self.outputs(_attempt_answer(NOW), beat=stale), HOSTED)
+        self.assertEqual(self.outputs(_attempt_answer(NOW), beat=stale, codeql=True), json.dumps("ubuntu-26.04"))
+
+    def test_an_unreadable_attempt_time_stays_hosted(self) -> None:
+        for answer in (OSError("network"), TimeoutError()):
+            with self.subTest(answer=type(answer).__name__):
+                self.assertEqual(self.outputs(mock.Mock(side_effect=answer), beat=NOW + self.WAIT), HOSTED)
+        for body in (b"not json", b"[]", b"{}", b'{"run_started_at": null}', b'{"run_started_at": 1800000000}',
+                     b'{"run_started_at": "soonZ"}', b'{"run_started_at": "2027-01-15T08:00:00"}'):
+            with self.subTest(body=body):
+                answered = mock.Mock(return_value=_Response(body))
+                self.assertEqual(self.outputs(answered), HOSTED)
+                with patch.object(ci_paths_module.urllib.request, "urlopen", answered):
+                    self.assertIsNone(ci_paths_module.attempt_started(
+                        "77", "2", repository=REPO, token="t", api_root="https://api.github.com"))
+        for name, value in ((ci_paths_module.RUN_TOKEN_VARIABLE, ""), ("GITHUB_RUN_ID", ""), ("GITHUB_RUN_ID", "7/x"),
+                            ("GITHUB_RUN_ATTEMPT", ""), ("GITHUB_RUN_ATTEMPT", "0"),
+                            ("GITHUB_API_URL", "http://api.github.com")):
+            with self.subTest(name=name, value=value):
+                urlopen = _attempt_answer(NOW)
+                self.assertEqual(self.outputs(urlopen, env={name: value}), HOSTED)
+                urlopen.assert_not_called()
 
 
 class CodeqlScopeTests(unittest.TestCase):
@@ -3043,6 +3258,50 @@ class WindowsOnlyTestRoutingTests(unittest.TestCase):
     def test_a_failing_planner_import_reads_as_unreadable(self) -> None:
         with patch.dict(sys.modules, {"ci_test_shards": None}):
             self.assertIsNone(ci_paths_module._windows_only_test_modules())
+
+
+class AndroidJobTestRoutingTests(unittest.TestCase):
+    """A change to a test only android_build runs starts android_build (#5498).
+
+    Failing-before: tools/test_android_build.py routed Python alone, the self-hosted pool skipped its
+    JDK tests, and a batch with a broken one was green."""
+
+    def test_each_module_and_its_tool_alone_start_the_job(self) -> None:
+        for path in ("tools/test_android_build.py", "tools/test_android_toolchain.py", "tools/test_android_sysroot.py",
+                     "tools/test_android_stubgen.py", "tools/android_toolchain.py", "tools/android_sysroot.py",
+                     "tools/android_stubgen.py"):
+            with self.subTest(path=path):
+                result = classify([path])
+                self.assertEqual(result["run_native"], "true")
+                self.assertEqual(result["run_python"], "true")
+                self.assertEqual(result["allow_substantive"], "true")
+
+    def test_the_route_reads_the_skip_list(self) -> None:
+        # Made-up names: a real module's bare name here would count as run by a gate (_gate_executed_tests).
+        with patch.object(ci_paths_module, "_tests_listed_by_job",
+                          return_value={"android_build": frozenset({"test_made_up"}),
+                                        "native_tools": frozenset({"test_invented"})}):
+            for path, expected in (("tools/test_made_up.py", True), ("tools/made_up.py", True),
+                                   ("tools/test_invented.py", False), ("tools/test_android_build.py", False),
+                                   ("tools/sub/test_made_up.py", False), ("docs/test_made_up.md", False)):
+                with self.subTest(path=path):
+                    self.assertEqual(ci_paths_module._is_android_job_test(path), expected)
+
+    def test_a_native_module_a_step_reads_from_the_list_keeps_its_route(self) -> None:
+        # ci.yml runs it through `--runs-in` and names it nowhere.
+        self.assertEqual(classify(["tools/test_shader_embed.py"])["run_native"], "true")
+
+    def test_an_unreadable_list_routes_every_test_module(self) -> None:
+        ci_paths_module._tests_listed_by_job.cache_clear()
+        self.addCleanup(ci_paths_module._tests_listed_by_job.cache_clear)
+        ci_paths_module._native_gate_sources.cache_clear()
+        self.addCleanup(ci_paths_module._native_gate_sources.cache_clear)
+        with patch.dict(sys.modules, {"ci_test_shards": None}):
+            self.assertIsNone(ci_paths_module._tests_listed_by_job())
+            self.assertIsNone(ci_paths_module._native_gate_sources())
+            self.assertEqual(classify(["tools/test_lint_docs.py"])["run_native"], "true")
+            # Only test modules: another tool keeps its own route.
+            self.assertFalse(ci_paths_module._is_android_job_test("tools/lint_docs.py"))
 
 
 class QuickTierRoutingTests(unittest.TestCase):
