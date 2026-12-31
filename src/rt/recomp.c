@@ -377,6 +377,7 @@ void sr_mem_reset(void) {
     g_loaded_end = 0u;
     g_loaded_base = UINT32_MAX;
     sr_exec_span_reset();
+    sr_code_capture_slots_register(NULL, 0);
 }
 
 void sr_load_segment(uint32_t vaddr, const void *data, uint32_t len) {
@@ -2421,21 +2422,24 @@ _Static_assert(SR_PHYS(SR_HOST_RETURN_PC) >= 0x0C000000u,
  * no translation covers that code. When such a call stops as not-executable, write the bytes
  * around the target to the folder (the title's private folder) for tools/code_capture.py, whose
  * translation a later build binds only while memory holds the same code. The stop itself is
- * unchanged: this adds one line naming the capture. The window reaches up to
- * SR_CODE_CAPTURE_REACH bytes on each side of the target over main RAM that no executable span
- * and no bound module owns. The file format is documented in tools/code_capture.py. */
+ * unchanged. Capture the declared slot or up to SR_CODE_CAPTURE_REACH bytes on each side.
+ * The file format is documented in tools/code_capture.py. */
 #define SR_CODE_CAPTURE_REACH 0x10000u
 #define SR_CODE_CAPTURE_HEADER 32u
 static char s_code_capture_last[64];   /* the last capture's file name (the self-test reads it) */
+static const SrModuleSpan *s_capture_slots;
+static uint32_t s_capture_slot_count;
 
-/* A word a capture may hold: main RAM that no executable span owns, outside every bound image
- * except a translated capture's. A capture's image owns only the words its translation reached,
- * so a call the game makes into the rest of it (an entry no earlier target led to) is captured
- * again; that capture lies inside the earlier one's window, and tools/code_capture.py merges
- * the two when their bytes agree, so the next build seeds both targets (#1933). */
-static int code_capture_word_free(uint32_t address) {
+void sr_code_capture_slots_register(const SrModuleSpan *slots, uint32_t count) {
+    s_capture_slots = slots;
+    s_capture_slot_count = count;
+}
+
+/* Never cross static code or a loaded program file. A whole slot can include
+ * an earlier capture's code, but the missed target itself must be unowned. */
+static int code_capture_word_free(uint32_t address, int whole_slot) {
     return address >= SR_RAM_BASE && SR_PHYS(address) == address && sr_inrange_n(address, 4u) &&
-           !sr_exec_span_owns_fetch(address) &&
+           !(whole_slot ? sr_exec_span_owns_static_fetch(address) : sr_exec_span_owns_fetch(address)) &&
            (sr_module_code_fetch_authority(address) < 0 || sr_module_code_capture_covers(address));
 }
 
@@ -2446,7 +2450,7 @@ static void code_capture_put32(unsigned char *out, uint32_t value) {
 static void code_capture_note(uint32_t target, uint32_t pc, uint32_t ra) {
     const char *folder = getenv("SR_CODE_CAPTURE");
     if (!folder || !folder[0]) return;
-    if ((target & 3u) != 0u || !code_capture_word_free(target)) {
+    if ((target & 3u) != 0u || !code_capture_word_free(target, 0)) {
         if (sr_module_code_fetch_authority(target) >= 0 && !sr_module_code_capture_covers(target)) {
             fprintf(stderr, "  CODE_CAPTURE: a capture at 0x%08" PRIx32
                     " cannot bind because it overlaps a loaded program file.\n", target);
@@ -2455,9 +2459,20 @@ static void code_capture_note(uint32_t target, uint32_t pc, uint32_t ra) {
         fprintf(stderr, "  CODE_CAPTURE: none; 0x%08" PRIx32 " is not unowned main RAM\n", target);
         return;
     }
+    uint32_t start = target - SR_CODE_CAPTURE_REACH, end = target + SR_CODE_CAPTURE_REACH;
+    int whole_slot = 0;
+    for (uint32_t i = 0; i < s_capture_slot_count; i++) {
+        const SrModuleSpan *slot = &s_capture_slots[i];
+        if (slot->start <= target && target < slot->end) {
+            start = slot->start;
+            end = slot->end;
+            whole_slot = 1;
+            break;
+        }
+    }
     uint32_t lo = target, hi = target + 4u;
-    while (target - lo < SR_CODE_CAPTURE_REACH && code_capture_word_free(lo - 4u)) lo -= 4u;
-    while (hi - target < SR_CODE_CAPTURE_REACH && hi != 0u && code_capture_word_free(hi)) hi += 4u;
+    while (lo > start && code_capture_word_free(lo - 4u, whole_slot)) lo -= 4u;
+    while (hi < end && code_capture_word_free(hi, whole_slot)) hi += 4u;
     uint32_t size = hi - lo;
     unsigned char *file = (unsigned char *)malloc(SR_CODE_CAPTURE_HEADER + (size_t)size);
     if (!file || !sr_guest_copy_in(file + SR_CODE_CAPTURE_HEADER, lo, size)) {

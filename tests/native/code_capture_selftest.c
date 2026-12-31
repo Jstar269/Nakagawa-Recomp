@@ -243,6 +243,15 @@ static int run_capture(const char *folder) {
     CHECK(dead.result == SR_GUEST_INTERP_NOT_EXECUTABLE && s_code_capture_last[0] != '\0' &&
               strcmp(s_code_capture_last, first) != 0,
           "a call to the untranslatable word stops and is captured (result %d)", dead.result);
+
+    /* #6296. The slot extends beyond the normal window but stops before the main code. */
+    static const SrModuleSpan slots[] = {{CAPTURE_TARGET - 0x20000u, CAPTURE_TARGET + 0x300u}};
+    sr_code_capture_slots_register(slots, 1);
+    Call piece = call_routine();
+    CHECK(piece.result == SR_GUEST_INTERP_NOT_EXECUTABLE &&
+              read_capture(folder, s_code_capture_last, header, sizeof header, &size) &&
+              get32(header + 8) == slots[0].start && size == 32 + 0x20300,
+          "the capture covers the whole slot and nothing beside it");
     return g_failures;
 }
 

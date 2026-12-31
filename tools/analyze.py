@@ -3054,15 +3054,98 @@ def _keep_prologue_seeds(d):
     d.jtails = {a for a in d.jtails if is_prologue(a)}
 
 
-def _seed_overlay_methods(d, shadow, code_candidates):
+def _seed_capture_entries(d, calls, word_at, method_size, code_candidates):
+    """A slot is shared. Prove each extra entry against this piece alone (#6296)."""
+    import entry_frame_balance
+
+    def body(addr):
+        if addr in d.functions or addr & 3 or _in_traced_delay_slot(d, addr):
+            return None
+        # trace_function folds consecutive returns, but a return inside
+        # a known body is its epilogue, not another entry.
+        if addr in d.covered and _traced_word(d, addr - 8) != 0x03E00008:
+            return None
+        size = method_size(addr)
+        if size:
+            return range(addr, addr + size, 4)
+        if word_at(addr) is None or not entry_frame_balance.frame_size(d.elf, addr):
+            return None
+        profile = entry_frame_balance.profile_entry(d.elf, addr, d.ranges)
+        if not profile.balanced or profile.tail_deltas:
+            return None
+        # The frame walk can end a path at the edge of the capture. Require
+        # every successor and every delay slot to be here too.
+        words = set(profile.depths)
+        for pc in profile.depths:
+            word = word_at(pc)
+            if word is None or reserved_encoding(word):
+                return None
+            if _cfg_control_transfer(word):
+                slot = word_at(pc + 4)
+                if slot is None or reserved_encoding(slot) or _cfg_control_transfer(slot):
+                    return None
+                words.add(pc + 4)
+                if word == 0x03E00008:
+                    continue
+                target = jump_target(pc, word) if word >> 26 == 2 else branch_target(pc, word)
+                if target is not None and target not in profile.depths:
+                    return None
+                if _is_hard_terminator(word):
+                    continue
+                pc += 4
+            if pc + 4 not in profile.depths:
+                return None
+        if words.isdisjoint(d.covered) and words.isdisjoint(code_candidates):
+            return words
+        return None
+
+    pending = sorted(calls, reverse=True)
+
+    def admit(addr):
+        words = body(addr)
+        if words:
+            d.functions.add(addr)
+            d.covered.update(words)
+            for pc in words:
+                word = word_at(pc)
+                if word >> 26 == 3 and not is_jal_pc_read(pc, word):
+                    pending.append(jump_target(pc, word))
+            return True
+        return False
+
+    while pending:
+        admit(pending.pop())
+
+    # A table needs a known entry. Follow its neighbours in either direction,
+    # stopping at data, a missing body or the end of a {pointer, zero} run.
+    anchors = set(d.functions)
+    for site, target in _iter_code_words(d.elf, d.ranges):
+        if target not in anchors or site in d.covered or word_at(site) is None:
+            continue
+        for stride in (4, 8):
+            if stride == 8 and word_at(site + 4) != 0:
+                continue
+            for step in (-stride, stride):
+                pos = site + step
+                while pos not in d.covered and (stride == 4 or word_at(pos + 4) == 0):
+                    addr = word_at(pos)
+                    if addr is None or not admit(addr):
+                        break
+                    pos += step
+    while pending:
+        admit(pending.pop())
+
+
+def _seed_overlay_methods(d, shadow, code_candidates, capture_calls=None):
     """Find short return methods in a fixed overlay's own tables (#6318).
 
     Look between and after the traced functions for consecutive pointers or {pointer, zero} pairs.
-    Two distinct known frame entries must identify the run. Only use the final
-    discovery, so withdrawn entries cannot vouch for a table or reappear through it.
+    Two distinct known frame entries must identify the run in a program file.
+    A capture has its own evidence from the run and the main program (#6296).
+    Only use the final discovery, so withdrawn entries cannot vouch for a table.
     """
     frames = d.noisy & d.functions  # _keep_prologue_seeds
-    if len(frames) < 2:
+    if capture_calls is None and len(frames) < 2:
         return
     lo, hi = d.ranges[0]
     blocked = shadow | d.non_code
@@ -3090,6 +3173,10 @@ def _seed_overlay_methods(d, shadow, code_candidates):
                 and addr + 8 not in code_candidates and addr + 8 not in d.functions):
             return 12
         return 0
+
+    if capture_calls is not None:
+        _seed_capture_entries(d, capture_calls, word_at, method_size, code_candidates)
+        return
 
     pointers = {}
     sizes = {}
@@ -3159,7 +3246,7 @@ def _seed_only_entries(d, entries):
     An image of bytes a run captured from guest memory (tools/code_capture.py, #1933) is a
     window around code the game installed at run time: nothing in it says where that code
     ends, and the rest of the window is whatever the game kept there. No word is a seed by its
-    shape, then, and the code is what control flow from the addresses the run called reaches."""
+    shape. Only a known slot can supply further evidence (_seed_capture_entries)."""
     d.hc.clear()
     d.hc.update(a for a in entries if (a & 3) == 0 and d.in_text(a))
     d.noisy.clear()
@@ -3486,8 +3573,11 @@ def _analyze(elf, extra_spans, cfg_gate, trace_memo, report, entry_hints,
         kept = frozenset(d.functions) - frozenset(non_code)
         proven_spans = tuple(d.proven_spans)
 
-    if mixed_code_data and entries is None and d.relocated is None and len(d.ranges) == 1:
-        _seed_overlay_methods(d, shadow, code_candidates)
+    if mixed_code_data and d.relocated is None and len(d.ranges) == 1:
+        if entries is None:
+            _seed_overlay_methods(d, shadow, code_candidates)
+        elif entry_hints is not None:
+            _seed_overlay_methods(d, shadow, code_candidates, entry_hints)
     merged_ranges = _owned_spans(d)
     if report is not None:
         report.update(covered=d.covered, calls=d.calls, hc=d.hc,

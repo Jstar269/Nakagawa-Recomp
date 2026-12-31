@@ -5706,25 +5706,22 @@ def _check_play(root: Path, disc: str, folder: Path, seeds: set[int], added: set
     cache = _require_package_directory(root, root / "cache" / "packages" / disc, "Package cache")
     manifest = package_cache.read_bounded_json(cache / "manifest.json")
     profile = manifest.get("codegen_profile", "none")
-    useful = False
-    outcomes = {}
-    ranges = []
-    if seeds:
-        exe = manifest["executable"]
-        elf = analyze.Elf(cache / "selected.elf", base=exe["base"])
-        spans = [(s["start"], s["end"]) for s in exe.get("extra_executable_spans", [])]
-        report: dict = {}
-        _, ranges = analyze.analyze(
-            elf, extra_spans=spans, seeds=seeds,
-            report=report, seed_check=codegen.emitter_seed_check(elf, profile))
-        outcomes = report["miss_seeds"]
-        useful = any(outcomes[a] == analyze.SEED_APPLIED for a in added)
+    exe = manifest["executable"]
+    elf = analyze.Elf(cache / "selected.elf", base=exe["base"])
+    spans = [(s["start"], s["end"]) for s in exe.get("extra_executable_spans", [])]
+    report: dict = {}
+    _, ranges = analyze.analyze(
+        elf, extra_spans=spans, seeds=seeds or None,
+        report=report, seed_check=codegen.emitter_seed_check(elf, profile))
+    outcomes = report.get("miss_seeds", {})
+    useful = any(outcomes[a] == analyze.SEED_APPLIED for a in added)
     targets = {c.source: c.target for c in captures}
     recorded = {}
-    for i, image in enumerate(code_capture.group_captures(captures)):
-        module = codegen.translate_code_capture(i, image, profile=profile)
-        if isinstance(module, int):
-            raise PackageBuildError("Could not check the recorded code.")
+    images = code_capture.planned_images(captures, elf, report["covered"])
+    pairs = codegen.translate_captures(images, profile=profile)
+    if isinstance(pairs, int):
+        raise PackageBuildError("Could not check the recorded code.")
+    for image, module in pairs:
         status = codegen.capture_outcomes(image, module)
         for name in image.sources:
             recorded[name] = status[targets[name]]

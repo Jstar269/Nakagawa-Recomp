@@ -1813,6 +1813,9 @@ typedef struct SrModuleSpan {
     uint32_t end;
 } SrModuleSpan;
 
+/* Capture limits only. These spans grant no execution authority. */
+void sr_code_capture_slots_register(const SrModuleSpan *slots, uint32_t count);
+
 /* A variable a module imports from another module's library, and the words its loader
  * patches with the variable's address (tools/imports.py variable_imports). kind is the PSP
  * reference type: 2 the whole word, 5 a HI16 immediate, 6 a LO16 immediate. The sites are in

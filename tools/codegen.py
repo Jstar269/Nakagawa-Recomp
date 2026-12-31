@@ -7374,7 +7374,7 @@ def translate_runtime_module(index, module_path, profile=None, cfg_gate=False, s
     runtime names that boundary if, and only if, the game loads the module.
     Analyzer boundaries keep their existing fail-closed exit status (an int).
     ``data`` and ``name`` stand for the file's bytes and name when it has none (a code
-    capture); ``entries``, when not None, are the analysis's only seeds (analyze).
+    capture); ``entries``, when not None, are the addresses runs called (analyze).
     """
     options = _options_for_call(options)
     global ADDRESS_SPACE
@@ -7557,7 +7557,7 @@ def translate_code_capture(index, image, profile=None, cfg_gate=False, options=N
 
     ``image`` is a ``code_capture.CaptureImage``: a window of guest memory and the addresses
     runs called in it. It translates as an ELF type 0xFFA8 overlay at the window's address,
-    seeded only from those addresses, so its identity (overlay_check_spans) is the words its
+    seeded from those addresses and proven entries in its slot. Its identity is the words its
     code holds and nothing else in the window.
 
     Its executable authority is exactly that identity: a bound translation lets the
@@ -7571,7 +7571,8 @@ def translate_code_capture(index, image, profile=None, cfg_gate=False, options=N
     options = _options_for_call(options)
     module = translate_runtime_module(index, None, profile=profile, cfg_gate=cfg_gate,
                                       data=code_capture.image_overlay_elf(image),
-                                      name=image.name, entries=image.targets, options=options)
+                                      name=image.name, entries=image.targets,
+                                      entry_hints=image.calls, options=options)
     if isinstance(module, int):
         return module
     identity = [tuple(span) for span in module.overlay_check_spans]
@@ -7757,6 +7758,38 @@ COVERAGE_TOTAL_FIELDS = (
     "interpreter_words", "other_owned_words", "functions", "functions_translated",
     "functions_interpreter", "jump_table_candidates", "unresolved_indirect_edges",
 )
+
+
+def translate_captures(images, first_index=0, **kwargs):
+    """A title build and Learn from play use the same translations and grouping."""
+    pairs = []
+    for image in images:
+        module = translate_code_capture(first_index + len(pairs), image, **kwargs)
+        if isinstance(module, int):
+            return module
+        if not image.slot or not module.spans:
+            pairs.append((image, module))
+            continue
+        for i, (previous, old) in enumerate(pairs):
+            if previous.slot != image.slot or not old.spans:
+                continue
+            spans = merge_spans(old.spans + module.spans, drop_empty=True)
+            joined = code_capture.join_code(previous, image, spans)
+            if joined is None:
+                continue
+            # A table can change. Keep the entries each snapshot proved, and
+            # check that the join translates exactly their code.
+            functions = set(old.functions + module.functions)
+            joined.calls.update(a for a, length in functions if length)
+            combined = translate_code_capture(old.index, joined, **kwargs)
+            if isinstance(combined, int):
+                return combined
+            if combined.spans == spans and set(combined.functions) == functions:
+                pairs[i] = joined, combined
+                break
+        else:
+            pairs.append((image, module))
+    return pairs
 
 
 def capture_outcomes(image, module):
@@ -9113,7 +9146,14 @@ def _registration_lines(elf, ranges, known, base_name, num_files, emitted, resum
         main_out.extend(f"    {{ 0x{nid:08x}u, 0x{address:08x}u }},"
                         for nid, address in main_func_exports)
         main_out.append("};")
+    slots = code_capture.capture_slots(elf)
+    if slots:
+        main_out.append("static const SrModuleSpan sr_capture_slots[] = {")
+        main_out.extend(f"    {{ 0x{lo:08x}u, 0x{hi:08x}u }}," for lo, hi in slots)
+        main_out.append("};")
     main_out.append("\nvoid sr_register_all(void) {")
+    if slots:
+        main_out.append(f"    sr_code_capture_slots_register(sr_capture_slots, {len(slots)}u);")
     if module_record is not None:
         main_out.append("    sr_main_module_register(&sr_main_module_record);")
     if main_var_exports:
@@ -9781,7 +9821,8 @@ def _translate(argv):
     # Code the game installs at run time, from the captures runs wrote (#1933). Each image is
     # bound only while guest memory holds the words its translation was made from.
     try:
-        capture_images = code_capture.group_captures(code_capture.read_captures(cli.code_capture))
+        capture_images = code_capture.planned_images(
+            code_capture.read_captures(cli.code_capture), elf, seed_args["report"]["covered"])
     except code_capture.CaptureError as exc:
         sys.stderr.write(f"codegen: {exc}\n")
         return 2
@@ -9796,11 +9837,15 @@ def _translate(argv):
         if not translated.shared:
             func_texts.extend(translated.texts)
     captures = []
-    for offset, image in enumerate(capture_images):
-        translated = translate_code_capture(len(runtime_modules) + offset, image,
-                                            profile=profile, cfg_gate=cfg_gate, options=options)
-        if isinstance(translated, int):
-            return translated
+    pairs = translate_captures(capture_images, len(runtime_modules), profile=profile,
+                               cfg_gate=cfg_gate, options=options)
+    if isinstance(pairs, int):
+        return pairs
+    for image, translated in pairs:
+        if image.slot:
+            count = sum(length > 0 for _, length in translated.functions)
+            sys.stderr.write(f"codegen: translated {count} functions at 0x{image.load:08x} "
+                             f"({len(image.sources)} captures, {len(image.targets)} called addresses).\n")
         captures.extend(capture_outcomes(image, translated).values())
         captures.extend(["known"] * (len(image.sources) - len(image.targets)))
         module_translations.append(translated)

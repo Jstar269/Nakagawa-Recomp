@@ -287,6 +287,11 @@ These tools run on the development host before the native compiler.
   something runs off (`_run_off_ends`), since that decides how a body of such padding ends
   ([below](#current-execution-contract)). The build of a guest module owns no code outside its named
   sections but its import stubs, so any other transfer out of them stops by name.
+- **Short methods in fixed program files (#6318).** Where code and data share one section,
+  a table can name a short return even without a stack frame. Two distinct known frame
+  entries must identify the table. The return, its delay slot and its position among the
+  functions must fit (`_seed_overlay_methods`). A capture has separate evidence from a run
+  and the [main program's slots](DEBUGGING.md) (#6296).
 - **Non-code in an image without relocation evidence:** when the analyzer has no relocation
   evidence for an image (`relocated_words` is `None`), it cannot tell a word that holds a code
   address from any other. That is an overlay or an `ET_EXEC` executable loaded at a fixed address,

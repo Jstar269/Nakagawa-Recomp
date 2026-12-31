@@ -10,7 +10,7 @@ run stops by name (the PR #118 floor). With ``SR_CODE_CAPTURE=<folder>`` set, th
 writes the bytes around the target to that folder before it stops (src/rt/recomp.c,
 ``code_capture_note``). This tool reads those files and makes each one an ELF type 0xFFA8
 fixed-address overlay, which ``tools/codegen.py --code-capture=PATH`` translates like the overlays
-of #1938: the analysis is seeded only from the addresses the runs called, the translation's
+of #1938. A title build can also prove entries in a shared slot (#6296). The translation's
 identity is the words it translated, and the runtime binds it at instruction-cache maintenance
 only while guest memory holds exactly those words. Different bytes are never bound; a call into
 them misses again and writes a capture of its own.
@@ -44,16 +44,17 @@ import argparse
 import struct
 import sys
 from dataclasses import dataclass, field
+from itertools import pairwise
 from pathlib import Path
 
-from analyze import FIXED_OVERLAY_ELF_TYPE
+from analyze import FIXED_OVERLAY_ELF_TYPE, _cfg_control_transfer, is_jal_pc_read, jump_target, merge_spans
 
 MAGIC = b"NKCODE01"
 HEADER = struct.Struct("<8s6I")
 SUFFIX = ".nkcap"
 _ELF_HEADER_BYTES = 52
 _PROGRAM_HEADER_BYTES = 32
-#: Maximum capture file size: 32-byte NKCODE01 header plus 64 MiB PSP main RAM (matching SR_PRX_MAX_IMAGE_BYTES in src/rt/prx_loader.c; runtime captures are at most 32 + 2 * SR_CODE_CAPTURE_REACH).
+#: Maximum capture file size: 32-byte NKCODE01 header plus 64 MiB PSP main RAM.
 MAX_CAPTURE_BYTES = HEADER.size + 64 * 1024 * 1024
 
 
@@ -77,11 +78,14 @@ class Capture:
 
 @dataclass
 class CaptureImage:
-    """Captures whose windows overlap and agree byte for byte, as one image."""
+    """Captures that agree on the code they share, as one image."""
     load: int
     data: bytearray
     targets: set = field(default_factory=set)
     sources: list = field(default_factory=list)
+    slot: tuple | None = None
+    calls: set | None = None
+    snapshots: list = field(default_factory=list)
 
     @property
     def end(self):
@@ -216,6 +220,67 @@ def group_captures(captures):
         image.targets.add(capture.target)
         image.sources.append(capture.source)
     return images
+
+
+def capture_slots(elf):
+    """The byte-free PT_NULL headers in #6296 share starts. Keep the largest extent."""
+    ends = {}
+    for segment in elf.segments:
+        lo = segment["vaddr"]
+        hi = lo + segment["memsz"]
+        if (segment["type"] == 0 and not segment["filesz"] and not (lo | hi) & 3
+                and 0x08000000 <= lo < hi <= 0x0C000000):
+            ends[lo] = max(hi, ends.get(lo, 0))
+    return sorted(ends.items())
+
+
+def planned_images(captures, elf, covered):
+    """Only a traced transfer can identify a gap between loads as a place for code."""
+    images = group_captures(captures)
+    if not images:
+        return images
+    slots = capture_slots(elf)
+    loads = merge_spans(((s["vaddr"], s["vaddr"] + s["memsz"]) for s in elf.segments
+                         if s["type"] == 1), drop_empty=True)
+    gaps = [(left[1], right[0]) for left, right in pairwise(loads)]
+    if not slots and not gaps:
+        return images
+    calls = set()
+    for pc in covered:
+        raw = elf.read_at_vaddr(pc, 4)
+        if raw and len(raw) == 4:
+            word = int.from_bytes(raw, "little")
+            if word >> 26 in (2, 3) and not is_jal_pc_read(pc, word):
+                prev = elf.read_at_vaddr(pc - 4, 4) if pc - 4 in covered else None
+                if prev and _cfg_control_transfer(int.from_bytes(prev, "little")):
+                    continue
+                calls.add(jump_target(pc, word))
+    for image in images:
+        for lo, hi in slots + gaps:
+            if lo <= image.load and image.end <= hi:
+                targets = {a for a in calls if image.load <= a < image.end}
+                if targets or (lo, hi) in slots:
+                    image.slot = (lo, hi)
+                    image.calls = targets
+                break
+    return images
+
+
+def join_code(left, right, spans):
+    """Keep one copy of the data only if both snapshots agree on every shared code word."""
+    if left.slot is None or left.slot != right.slot or left.end <= right.load:
+        return None
+    # A later capture may prove code where the first two saw only data.
+    snapshots = left.snapshots or [left]
+    for previous in snapshots:
+        for start, end in spans:
+            lo, hi = max(start, right.load), min(end, previous.end, right.end)
+            if lo < hi and (previous.data[lo - previous.load:hi - previous.load]
+                            != right.data[lo - right.load:hi - right.load]):
+                return None
+    return CaptureImage(left.load, left.data + right.data[left.end - right.load:],
+                        left.targets | right.targets, left.sources + right.sources,
+                        left.slot, left.calls | right.calls, snapshots + [right])
 
 
 def image_overlay_elf(image):
