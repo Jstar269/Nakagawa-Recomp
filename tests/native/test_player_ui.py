@@ -4544,17 +4544,21 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_next_ui_find_opens_only_on_the_library_itself(self) -> None:
         """#5024: "/" and Ctrl+F open the find box only on the library itself. Settings and the
         build tools download are drawn over the library route, and the box never opens behind
-        them; O on a game's page opens no disc picker. Failing before: "/" on Settings opened
-        the box behind the page, and what was typed next went into it."""
+        them: Settings has a search of its own, which its Esc closes. O on a game's page opens no
+        disc picker. Failing before: "/" on Settings opened the box behind the page, and what was
+        typed next went into it."""
         for key in ("KEY_SLASH", "KEY_CTRL_F"):
             with self.subTest(view="settings", key=key):
                 run = self.run_player(
                     "library", ("WAIT_MS=1000", "KEY_S", "WAIT_MS=200", key, "WAIT_MS=100",
-                                "TEXT=zz", "WAIT_MS=100"),
+                                "TEXT=zz", "WAIT_MS=100", "ASSERT_VIEW=settings", "KEY_ESCAPE",
+                                "WAIT_MS=100", "ASSERT_VIEW=settings", "KEY_ESCAPE", "WAIT_MS=200"),
                     library_titles=4, timeout=120.0)
                 self.assert_next_ui_active(run["stdout"])
-                self.assertEqual([view for view, _ in self.screens(run)][-1], "settings")
-                self.assertEqual(self.find_states(run), [])
+                self.assertEqual([view for view, _ in self.screens(run)], ["library", "settings", "library"])
+                library = str(run["stdout"]).split("view=settings")[-1].partition("view=library")[2]
+                self.assertTrue(library, "the library is there again")
+                self.assertNotIn("find_box", library)
             with self.subTest(view="prereq_progress", key=key):
                 run = self.run_player(
                     "library", ("WAIT_VIEW=prereq_progress,5000", "WAIT_LAID_OUT=5000",
@@ -8537,7 +8541,7 @@ class NativePlayerUiTests(unittest.TestCase):
             with self.subTest(f"online play switch, release on {name}"):
                 run = self.press_then_change_page(
                     "online-play-settings", int(focus["online_play_toggle"]), ("KEY_RETURN",),
-                    int(release), **self.TALL)
+                    int(release), **self.TALL_NARROW)
                 self.assertEqual([view for view, _ in self.screens(run)],
                                  ["online_play_settings", "online_play_card"])
                 self.assert_nothing_on(run)
@@ -8549,7 +8553,7 @@ class NativePlayerUiTests(unittest.TestCase):
                               ("Developer mode", focus["developer"])):
             with self.subTest(f"back to the options page, release on {name}"):
                 run = self.press_then_change_page(
-                    "online-play-settings", int(back), ("KEY_RETURN",), int(release), **self.TALL)
+                    "online-play-settings", int(back), ("KEY_RETURN",), int(release), **self.TALL_NARROW)
                 self.assertEqual([view for view, _ in self.screens(run)],
                                  ["online_play_settings", "online_settings"])
                 self.assert_nothing_on(run)
@@ -8557,14 +8561,14 @@ class NativePlayerUiTests(unittest.TestCase):
         # switch that opens the card.
         run = self.press_then_change_page("online-settings", int(focus["online_play"]),
                                           ("KEY_RETURN",), int(focus["online_play_toggle"]),
-                                          **self.TALL)
+                                          **self.TALL_NARROW)
         self.assertEqual([view for view, _ in self.screens(run)],
                          ["online_settings", "online_play_settings"])
         self.assert_nothing_on(run)
         if os.name == "nt":
             run = self.press_then_change_page("online-settings", int(self.SETTINGS_ACHIEVEMENTS),
                                               ("KEY_RETURN",), int(self.ACHIEVEMENTS_AGREE),
-                                              **self.TALL)
+                                              **self.TALL_NARROW)
             self.assertEqual([view for view, _ in self.screens(run)],
                              ["online_settings", "achievements_card"])
             self.assert_nothing_on(run)
@@ -8575,6 +8579,8 @@ class NativePlayerUiTests(unittest.TestCase):
     # A window tall enough that the whole of Online and developer options is on screen, on Windows too, where
     # the page has the Discord and Achievements rows more.
     TALL = {"width": 1920, "height": 1400}
+    # The same without the picture's column, where every row stands further up.
+    TALL_NARROW = {"width": 1280, "height": 1400}
 
     def test_next_ui_each_switch_these_tests_aim_at_works(self) -> None:
         """#4758: the tests that release a held click on a consent control would pass just as
@@ -12582,18 +12588,18 @@ class NativePlayerUiTests(unittest.TestCase):
                     for key in (first, second, third):
                         self.assertNotIn(key, text)
                 shown = [line for line in str(run["stdout"]).splitlines() if line.startswith(prefix)][-1]
-                self.assertIn("API key:", shown)
+                self.assertIn("API key", shown)
                 return shown
 
             # Off, nothing saved yet: the key is the page's, and nothing says otherwise.
             shown = page(*typed(first))
-            self.assertIn("API key: ***", shown)
+            self.assertIn("API key ***", shown)
             self.assertIn("Turn on", shown)
             self.assertNotIn(kept, shown)
             self.assertNotIn(refused, shown)
             self.assertFalse(store.exists())
             # A restart: it is gone, as the page never said otherwise.
-            self.assertIn("API key: Enter", page())
+            self.assertIn("shows as stars here. Enter", page())
             # Turn on (it has the focus after the key) saves it, and the page says so.
             shown = page(*typed(first), self.FINAL_WAIT, *press("KEY_RETURN"))
             self.assertIn("Turn off", shown)
@@ -12608,7 +12614,7 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertIn(kept, shown)
             self.assertEqual(store.read_text(encoding="utf-8"), second)
             shown = page()
-            self.assertIn("API key: " + "*" * len(second), shown)
+            self.assertIn("API key " + "*" * len(second), shown)
             self.assertIn(kept, shown)
             # A store that keeps its old key and takes no new one: never "kept", on or off, and
             # not when the page is opened again either.
@@ -12622,7 +12628,7 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertEqual(store.read_text(encoding="utf-8"), second)
             # Remove key empties the store.
             shown = page(*press("KEY_RIGHT"), self.FINAL_WAIT, *press("KEY_RETURN"))
-            self.assertIn("API key: Enter", shown)
+            self.assertIn("shows as stars here. Enter", shown)
             self.assertFalse(store.exists())
 
     @staticmethod
