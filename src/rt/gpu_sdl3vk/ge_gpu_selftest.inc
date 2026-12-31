@@ -30663,7 +30663,7 @@ static int coherence_run_vram_words(void) {
     sr_w32(at, 7u);
     if (!s_zbuf || !ge_zbuf_ptr() || s_zbuf[0] != 7u) fault = "software depth";
     ge_zbuf_invalidate_guest_span(at, 4u);
-    if (!ge_capture_begin("vram-words", 1u, 0x08800000u, s_ge, s_zbuf)) fault = "capture begin";
+    if (!ge_capture_begin("vram-words", 1u, 0x08040000u, s_ge, s_zbuf)) fault = "capture begin";
     else {
         sr_w32(at, 8u);
         if (!ge_capture_drop_after_cpu_vram_store()) fault = "capture store";

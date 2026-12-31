@@ -305,8 +305,8 @@ Experimental entries require the manifest from their saved profile.
 Authentic comes close to a PSP, but a few things still differ. The log lists them at the start of each run, in lines
 that begin with `AUTHENTIC:`.
 
-**Colours.** With Vulkan, a blended colour can be 1 or 2 steps off per channel in Enhanced, and in Authentic on
-a graphics chip without ordered pixel reads.
+**Colours.** Vulkan colours can differ by 1 or 2 steps per channel. That is where a picture is blended with the one
+below it: in Enhanced, and in Authentic on a graphics chip without ordered pixel reads.
 
 **Speed.** The processor and the graphics chip don't keep a PSP's exact timing. `SR_GE_TIMING=1` turns that on for the
 graphics chip. Reading from the Memory Stick takes no extra time, and the times for reading a disc are estimates.

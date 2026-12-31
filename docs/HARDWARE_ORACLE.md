@@ -3246,7 +3246,8 @@ One console is one data point; see §11. Nothing here closes issue #70
   `ge-cpu-profile-validate-selftest` matches the two PSP digests `persp0` and `persp1` and all 64 `pc` squares
   (odd w from 3 to 129). It matches the published model for `pw-16`, `pw-64`, `pw-1000`, `pw-floor`, `pw-near`,
   `pu-neg`, `pu-8`, `pu-100`, `pu-narrow`, `pa-1` and `pa-3`. Only the probe operator compared the model
-  with those private pixels. The Vulkan shaders still use the older reciprocals.
+  with those private pixels. At 1x, Vulkan takes the same table for textures in perspective. The vertex shader of the
+  GPU's own transform (`SR_GPU_TNL=1`) still uses an older reciprocal.
 
 - **PSP-3000 run of `thread-costs` (2026-12-26), captured, not measured**: one PSP-3000, game context, one launch on
   boot 400 of `ba5ee0973e03` (case 286, `tests/fixtures/psp_oracle/probe_hle_issues.c`, #6092): 80 records and the

@@ -1263,13 +1263,16 @@ GE_CELL_BOUNDS: dict[str, tuple[int, int, int | None]] = {
     # a driver may clip a triangle that leaves the target, and the moved edge takes or misses a pixel:
     # as many as ge_gpu_selftest.inc's mip-span cells allow on Vulkan
     "transform-lod-auto-8888": (255, 0, 8),
+    # one step of 1/16 between two levels 60 apart, for one span of 4 pixels: where 1/w is a few ulps from a step
+    # of the level (llvmpipe: 27.999987 of 28 at (400,161))
+    "transform-lod-slope-8888": (4, 0, 4),
 }
 GE_CELLS = frozenset(
     [f"{name}-{fmt}" for fmt in ("5650", "5551", "4444", "8888")
      for name in ("coverage", "cull", "blend", "overlap", "logic", "stencil", "dither", "alpha-test",
                   "texture-nearest", "clear")]
     + ["edge-ties-8888", "colour-test-8888", "depth-test-8888", "texfunc3-8888", "texfunc4-8888",
-       "texture-linear-8888", "transform-fog-8888", "transform-lod-slope-8888"]
+       "texture-linear-8888", "transform-fog-8888"]
     + list(GE_CELL_BOUNDS))
 
 
