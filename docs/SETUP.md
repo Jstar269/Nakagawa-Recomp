@@ -623,6 +623,9 @@ more, none of its files are restored, and the message names the folder; add the 
 it once, and restore then. When Nakagawa can't tell the files apart, because its copy is gone or another
 version is in the folder, the backup holds the whole folder. A big file that came with the program is only in
 Nakagawa's copy, so a backup from before you removed or updated the program can't bring it back.
+The backup result names the files left out by these limits. It shows up to six names and a count of the
+rest. For a backup before play, look in the library. Keep a copy of the original folder before you update
+or remove the program.
 A backup holds up to 512 MB and 4,096 files. **Back up saves** also takes the game's installed data
 when it fits beside the saves; a folder that doesn't is left out and named. **Remove from library**
 never deletes a folder on the shared stick that is left out like this, also when you chose **Delete
@@ -2500,6 +2503,8 @@ itself. A build that the setup wizard or the build queue starts unpacks them beh
 - The folder gets its name only when every file in it matches the list and is on the disk. A
   **Cancel**, a full disk, a crash or a power cut leaves nothing a build would use, and the next try
   starts over. With too little free space the player says so before it writes anything.
+  If the drive is full, **Report a problem** opens with **Copy details** instead of a ZIP. The next
+  build still unpacks and checks the tools.
 - The ZIP's own folder is only read, so it can be read-only. A file there that differs from the list
   is refused with `PREREQUISITE_BUNDLE_INVALID`.
 - A second window waits for the first one's unpacking and uses its result.
@@ -3213,6 +3218,7 @@ other Python, even one on `PATH`; a player built from source also tries `PYTHON`
 command to run yourself instead of failing quietly. Creating
 the report runs the toolchain check, which can take a minute. The Android app has no Python: there the page shows the
 newest log lines, and **Copy details** puts them on the clipboard with the version and the last problem.
+The PC uses the same page if the drive fills while it unpacks the build tools.
 
 ### Windows host pitfalls
 

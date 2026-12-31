@@ -165,6 +165,7 @@ struct NkUi {
     bool layout_pending;        /* a control registered this frame before its first layout */
     bool graph_unplaced;        /* the last frame's focus graph has such controls */
     bool input_held;            /* this frame's input was held */
+    bool focus_moved;           /* this frame's input moved the focus, also when it came back */
     size_t focus_entry_count;
     NkUiId focused;
     NkUiId focus_request;
@@ -461,8 +462,33 @@ static void nk_ui_bind_activations(NkUi *ui, size_t before, NkUiId next) {
     }
 }
 
+void nk_ui_move_presses(NkUi *ui, const NkUiId *from, const NkUiId *to, size_t count) {
+    size_t i = 0u;
+    while (ui != NULL && i < ui->event_count) {
+        NkUiEvent *event = &ui->events[i];
+        const NkUiId id = event->target != 0u ? event->target : ui->focused;
+        size_t at = 0u;
+        while (at < count && (from[at] == 0u || from[at] != id)) ++at;
+        if (event->type != NK_UI_EV_ACTIVATE || at == count) {
+            ++i;
+        } else if (to[at] != 0u) {
+            event->target = to[at];
+            ++i;
+        } else {
+            nk_ui_consume_event(ui, i);
+        }
+    }
+}
+
+static void nk_ui_move_focus(NkUi *ui, size_t before, NkUiId next) {
+    nk_ui_bind_activations(ui, before, next);
+    if (next != ui->focused) ui->focus_moved = true;
+    ui->focused = next;
+}
+
 static void nk_ui_update_focus_from_events(NkUi *ui) {
     size_t i = 0;
+    ui->focus_moved = false;
     while (ui != NULL && i < ui->event_count) {
         NkUiEvent *event = &ui->events[i];
         NkUiId focused = 0;
@@ -479,8 +505,7 @@ static void nk_ui_update_focus_from_events(NkUi *ui) {
         } else if (event->type == NK_UI_EV_NAV) {
             focused = nk_ui_focus_move(ui->focus_graph, event->dir);
             if (focused != 0u) {
-                nk_ui_bind_activations(ui, i, focused);
-                ui->focused = focused;
+                nk_ui_move_focus(ui, i, focused);
                 ui->move_ended = NK_UI_DIR_NONE;
             } else if (event->dir == NK_UI_DIR_UP || event->dir == NK_UI_DIR_DOWN) {
                 ui->move_ended = event->dir;
@@ -490,8 +515,7 @@ static void nk_ui_update_focus_from_events(NkUi *ui) {
             focused = nk_ui_focus_cycle(ui->focus_graph,
                                         event->dir == NK_UI_DIR_LEFT);
             if (focused != 0u) {
-                nk_ui_bind_activations(ui, i, focused);
-                ui->focused = focused;
+                nk_ui_move_focus(ui, i, focused);
             }
             nk_ui_consume_event(ui, i);
         } else if (event->type == NK_UI_EV_POINTER) {
@@ -529,8 +553,7 @@ static void nk_ui_update_focus_from_events(NkUi *ui) {
                 ui->pointer_press_id = focused;
                 ui->pointer_press_after_s = event->after_s;
                 if (focused != 0u && nk_ui_focus_hold(ui->focus_graph, focused)) {
-                    nk_ui_bind_activations(ui, i, focused);
-                    ui->focused = focused;
+                    nk_ui_move_focus(ui, i, focused);
                 }
                 nk_ui_consume_event(ui, i);
                 continue;
@@ -540,9 +563,8 @@ static void nk_ui_update_focus_from_events(NkUi *ui) {
             }
             if (release && !event->cancelled && focused != 0u && focused == ui->pointer_press_id &&
                 nk_ui_focus_press(ui->focus_graph, focused)) {
-                nk_ui_bind_activations(ui, i, focused);
+                nk_ui_move_focus(ui, i, focused);
                 ui->pointer_press_id = 0u;
-                ui->focused = focused;
                 event->type = NK_UI_EV_ACTIVATE;
                 event->down = true;
                 event->repeat = false;
@@ -810,18 +832,37 @@ void nk_ui_open_page(NkUi *ui) {
 }
 
 void nk_ui_drop_input(NkUi *ui) {
+    size_t i;
     if (ui == NULL) return;
+    /* The mouse button is where the dropped events left it, the ones held for a layout first, and a
+       click that began before them is over: the pointer's next move is neither its release nor a press. */
+    for (i = 0u; i < ui->held_count; ++i) {
+        if (ui->held_events[i].type == NK_UI_EV_POINTER && !ui->held_events[i].finger)
+            ui->pointer_down = ui->held_events[i].down;
+    }
+    for (i = 0u; i < ui->event_count; ++i) {
+        if (ui->events[i].type == NK_UI_EV_POINTER && !ui->events[i].finger) ui->pointer_down = ui->events[i].down;
+    }
+    nk_ui_cancel_press(ui);
     /* A closed overlay misses the lift. */
     if (ui->finger_down) {
         ui->finger_down = ui->pointer_down = false;
         ui->pointer_hover = ui->pointer_inside = false;
-        ui->pointer_press_id = ui->hover_id = 0u;
+        ui->hover_id = 0u;
     }
     ui->event_count = 0u;
     ui->held_count = 0u;
+    ui->tap_count = 0u;   /* a tapped prompt's, kept for the next frame */
+    ui->tapped_back = false;
     ui->input_held = false;
     ui->pointer_lifted = false;
     ui->stick_push = 0.0f;
+}
+
+void nk_ui_stop_input(NkUi *ui) {
+    if (ui == NULL) return;
+    nk_ui_drop_input(ui);
+    ui->pointer_down = false;
 }
 
 void nk_ui_input_read(NkUi *ui, double now_s) {
@@ -3263,6 +3304,25 @@ NkUiId nk_ui_focused(const NkUi *ui) {
     return ui != NULL ? ui->focused : 0u;
 }
 
+bool nk_ui_focus_moved(const NkUi *ui) {
+    return ui != NULL && ui->focus_moved;
+}
+
+bool nk_ui_press_waits(const NkUi *ui) {
+    bool held;
+    size_t i;
+    if (ui == NULL) return false;
+    held = ui->pointer_down;
+    for (i = 0u; i < ui->event_count; ++i) {
+        const NkUiEvent *event = &ui->events[i];
+        if (event->type == NK_UI_EV_ACTIVATE && event->down && !event->repeat) return true;
+        if (event->type != NK_UI_EV_POINTER) continue;
+        if (held && !event->down && !event->cancelled) return true;
+        held = event->down;
+    }
+    return false;
+}
+
 bool nk_ui_scroll_settled(const NkUi *ui) {
     return ui != NULL && !ui->scroll_moving && !nk_ui_focus_scroll_pending(ui->focus_graph);
 }
@@ -3281,6 +3341,11 @@ bool nk_ui_floating_over(const NkUi *ui, NkUiRect rect) {
         }
     }
     return false;
+}
+
+void nk_ui_focus_on_page(NkUi *ui, NkUiId id) {
+    if (ui != NULL) nk_ui_bind_activations(ui, ui->event_count, id);
+    nk_ui_focus(ui, id);
 }
 
 void nk_ui_focus(NkUi *ui, NkUiId id) {
@@ -3603,8 +3668,7 @@ bool nk_ui_access_focus(NkUi *ui, NkUiId id, bool press) {
     if (!nk_ui_focus_set(ui->focus_graph, id)) {
         return false;
     }
-    nk_ui_bind_activations(ui, ui->event_count, id);
-    nk_ui_focus(ui, id);
+    nk_ui_focus_on_page(ui, id);
     if (press) {
         memset(&event, 0, sizeof(event));
         event.type = NK_UI_EV_ACTIVATE;

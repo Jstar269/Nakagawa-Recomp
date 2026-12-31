@@ -442,7 +442,7 @@ void nk_overlay_host_close(NkOverlayHost *host) {
        empty frame would put it back): the next pause starts on its page's default. */
     nk_ui_begin(host->ui, (double)SDL_GetTicksNS() / 1e9);
     (void)nk_ui_end(host->ui);
-    nk_ui_drop_input(host->ui);
+    nk_ui_stop_input(host->ui);
 }
 
 bool nk_overlay_host_is_open(const NkOverlayHost *host) {
