@@ -23334,15 +23334,15 @@ static void test_saves_steps_are_readable(void) {
         NK_UI_EN_ERROR_SAVES_NOT_MOVED_MESSAGE, NK_UI_EN_ADAPTER_SAVES_ADD_ERROR,
         NK_UI_EN_ADAPTER_SAVES_BACKUP_ERROR,
         NK_UI_EN_ADAPTER_SAVES_FOLDER_ERROR, NK_UI_EN_ERROR_PACKAGE_PATH_LONG,
-        "The backup was written, but could not be confirmed on the disk. "
-        NK_UI_EN_ADAPTER_SAVES_FOLDER_STEP
+        ("The backup was written, but could not be confirmed on the disk. "
+         NK_UI_EN_ADAPTER_SAVES_FOLDER_STEP)
     };
     static const char *const lines[] = {
         NK_UI_EN_REMOVE_SAVES_BRING_IN_FAILED " " NK_UI_EN_ADAPTER_SAVES_FOLDER_STEP,
         NK_UI_EN_REMOVE_SAVES_BRING_IN_INSPECT_FAILED " " NK_UI_EN_ADAPTER_SAVES_REOPEN_STEP_DEVICE,
         NK_UI_EN_REMOVE_SAVES_BRING_IN_FAILED " " NK_UI_EN_REMOVE_SAVES_BRING_IN_STEP_CONFLICT,
-        "Could not bring in the older save. Go back, choose Report a problem and give this code: "
-        "BRING_IN_DESTINATION_CONFLICT"
+        ("Could not bring in the older save. Go back, choose Report a problem and give this code: "
+         "BRING_IN_DESTINATION_CONFLICT")
     };
     static const struct { int w, h, text; } views[] = {
         {960, 540, 100}, {960, 540, 150}, {1280, 720, 150}};

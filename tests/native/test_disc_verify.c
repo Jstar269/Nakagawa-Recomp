@@ -702,7 +702,10 @@ static void test_conformance_corpus(void) {
             newline = strchr(line, '\n');
             next = newline ? newline + 1 : NULL;
             if (newline) *newline = '\0';
-            for (char *prefix = strtok(line, " "); prefix; prefix = strtok(NULL, " ")) {
+            for (char *prefix = line + strspn(line, " "), *after; *prefix; prefix = after) {
+                after = prefix + strcspn(prefix, " ");
+                if (*after) *after++ = '\0';
+                after += strspn(after, " ");
                 CHECK(mutations < count && strlen(prefix) == 8u);
                 mutation(seed, mutations, &bases, &mutated);
                 outcome_line(mutated.data, mutated.size, line_out, sizeof(line_out));

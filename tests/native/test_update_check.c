@@ -4362,6 +4362,11 @@ static void test_install_folder(void) {
                (nk_platform_host_kind() == NK_HOST_WINDOWS ||
                 nk_update_host_target().platform == NK_UPDATE_PLATFORM_LINUX_X64));
         assert(nk_update_check_supported());   /* the player may offer the check (#5840) */
+#elif defined(__ANDROID__)
+        /* The system installer takes the APK; a download that is gone is named. */
+        assert(!nk_update_install("missing.zip", install, log_path, NULL, &error));
+        assert(strcmp(error.code, "UPDATE_DOWNLOAD_REMOVED") == 0);
+        assert(nk_update_install_supported());
 #else
         assert(!nk_update_install("missing.zip", install, log_path, NULL, &error));
         assert(strcmp(error.code, "UPDATE_PLATFORM_UNSUPPORTED") == 0);

@@ -245,6 +245,10 @@ target_include_directories(test_shared_helpers PRIVATE
 target_compile_definitions(test_shared_helpers PRIVATE
     SR_SELFTEST_BUILD_ROOT="${NK_TEST_BUILD_ROOT}"
 )
+if(ANDROID)
+    # There the helpers read a picked disc through the platform file (nk_android_disc_stat).
+    target_link_libraries(test_shared_helpers PRIVATE nakagawa_core)
+endif()
 # Its bounded-reader out-of-memory case wraps malloc: see test_disc_expand's block below.
 add_test(NAME shared_helpers_test COMMAND test_shared_helpers)
 
@@ -344,6 +348,9 @@ target_link_libraries(test_nk_zip PRIVATE nakagawa_core)
 if(NOT MSVC AND NOT APPLE)
     target_compile_definitions(test_nk_zip PRIVATE NK_TEST_WRAP_FREAD)
     target_link_options(test_nk_zip PRIVATE "-Wl,--wrap=fread")
+    if(ANDROID)
+        target_link_options(test_nk_zip PRIVATE "-Wl,--wrap=__fread_chk")
+    endif()
 endif()
 add_test(NAME nk_zip_test COMMAND test_nk_zip)
 
@@ -423,6 +430,11 @@ else()
     target_sources(test_player_state PRIVATE src/core/nk_platform_posix.c)
 endif()
 add_test(NAME player_state_test COMMAND test_player_state)
+if(ANDROID)
+    # The cases that need a desktop's processes are compiled out there; their helpers stay unused.
+    target_compile_options(test_player_state PRIVATE -Wno-unused-function)
+    target_compile_options(test_launch_resolution PRIVATE -Wno-unused-function)
+endif()
 # The sample player state uses a source-relative fixture path, so this CTest
 # must run from the source tree just like the Makefile test target.
 # Scratch files go to the binary tree, so an out-of-source build is
@@ -762,8 +774,9 @@ else()
     target_link_libraries(test_package_builder PRIVATE ${CMAKE_DL_LIBS})
 endif()
 # The refused-stop case wraps kill (#4613), as the Makefile's PACKAGE_BUILDER_WRAP_KILL does;
-# MSVC's and Apple's linkers have no --wrap, so there the test prints a SKIP for that case.
-if(NOT MSVC AND NOT APPLE)
+# MSVC's and Apple's linkers have no --wrap and Android builds no packages here, so there the
+# test prints a SKIP for that case.
+if(NOT MSVC AND NOT APPLE AND NOT ANDROID)
     target_compile_definitions(test_package_builder PRIVATE NK_TEST_WRAP_KILL)
     target_link_options(test_package_builder PRIVATE "-Wl,--wrap=kill")
 endif()
@@ -1037,13 +1050,16 @@ add_test(NAME portable_mode_test COMMAND test_portable_mode)
 # Exit 77: every other case passed, but Windows could not make the too-long folder.
 set_tests_properties(portable_mode_test PROPERTIES SKIP_RETURN_CODE 77)
 
-add_executable(test_data_migrate
-    tests/native/test_data_migrate.c
-    tests/native/native_test_isolation.c
-)
-target_include_directories(test_data_migrate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
-target_link_libraries(test_data_migrate PRIVATE nakagawa_core)
-add_test(NAME data_migrate_test COMMAND test_data_migrate)
+# Android has one data layout, the app's own folder, so there is nothing to migrate there.
+if(NOT ANDROID)
+    add_executable(test_data_migrate
+        tests/native/test_data_migrate.c
+        tests/native/native_test_isolation.c
+    )
+    target_include_directories(test_data_migrate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
+    target_link_libraries(test_data_migrate PRIVATE nakagawa_core)
+    add_test(NAME data_migrate_test COMMAND test_data_migrate)
+endif()
 
 if(WIN32)
     add_executable(argv_echo_helper tests/native/argv_echo_helper.c)
