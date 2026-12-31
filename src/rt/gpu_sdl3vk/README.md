@@ -1058,11 +1058,12 @@ totals by reason and cause.
 - `SR_GPU_DYNAMIC_STATE=0|1|depth` — one pipeline for each PSP state, or one that all of them share (#4076); read
   before the device is made. With `1`, a device with `VK_EXT_extended_dynamic_state`,
   `VK_EXT_extended_dynamic_state3` and their features for the blend enable, the blend equation and the write
-  mask gets blend, culling and depth while the batches are recorded. A game then needs three pipelines at
+  mask gets blend, culling and depth while the batches are recorded. By default a game then needs three pipelines at
   most, one for ordinary draws and two for the interlock's (depth tested by the pipeline or by the shader),
-  and the renderer makes them at its start, so the first draw of a new state has nothing to compile. A device
-  with the first extension alone (Intel's Windows driver, phones) gets culling and depth so, and needs a pipeline for
-  each way to blend and each write mask; `depth` takes that way on any device. Unset, it is on for NVIDIA's own
+  and the renderer makes them at its start, so the first draw of a new state has nothing to compile. With `depth=32` there are
+  up to four, made at the start too; those that `SR_GPU_TNL` and `SR_GPU_KILL_VARIANTS` add are made at
+  their first draw. A device with the first extension alone (Intel's Windows driver, phones) gets culling and depth so, and
+  needs a pipeline for each way to blend and each write mask; `depth` takes that way on any device. Unset, it is on for NVIDIA's own
   driver, Intel's Windows driver (culling and depth) and Mesa's software driver, where the self-test draws the
   same pictures both ways (`gpu-coherence-selftest`, `pipe-shared`; the legs over a pipeline cache or a list of
   pipelines run with one for each state, except for `pipeline-clear-prewarm-cold`, `-warm` and `special-cache`).

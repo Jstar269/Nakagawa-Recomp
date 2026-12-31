@@ -3183,6 +3183,10 @@ static void dyn_state_record(VkCommandBuffer cmd, DynState *s, const PipeKey *k,
 /* The words a special pipeline holds as constants, in the order of psp.frag's constant_id 4 to 11 (special_key). */
 enum { SPW_CFG_X, SPW_CFG_Y, SPW_BL_X, SPW_BL_Y, SPW_BL_Z, SPW_BL_W, SPW_NEED, SPW_CFG_Z, SPECIAL_WORDS };
 
+#ifdef SR_GPU_COHERENCE_SELFTEST
+static unsigned s_selftest_pipe_flagged;   /* how often the driver was told not to compile (pipe_from_caches) */
+#endif
+
 /* `rmw`: the RMW variant (#2109): psp_frag_rmw, no colour attachment, the depth-only pass and the
  * storage-image set 2. 1 tests depth in the pipeline, early; 2 (a shader-depth run) leaves the pipeline's
  * depth test off and has the shader test it (k_ztest, its specialization constant). `special`: the SPECIAL_WORDS
@@ -3282,6 +3286,9 @@ static VkResult pipe_make(const PipeKey *k, int rmw, const int32_t *special, VkP
     pci.pColorBlendState = &cb; pci.pDynamicState = &dn;
     pci.layout = rmw ? s_playout_rmw : s_playout; pci.renderPass = rmw ? s_rp_rmw : s_rp;
     if (ask) pci.flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT;
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    if (pci.flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT) s_selftest_pipe_flagged++;
+#endif
 
     return vkCreateGraphicsPipelines(s_dev, cache, 1, &pci, NULL, out);
 }
@@ -3940,7 +3947,10 @@ static int SDLCALL special_worker(void *unused) {
         const uint64_t ns = special_make(most);
         pipe_worker_leaves();
         s_special_ns += ns;
-        if (ns && most->key.general) general_made(ns);
+        /* One that failed says nothing of the time. Nor does one beside SR_GPU_PREWARM's worker, which may have put the same one into the
+         * cache since the driver was asked. */
+        if (ns && most->key.general && !s_prewarm_n && atomic_load_explicit(&most->state, memory_order_relaxed) != SPECIAL_FAILED)
+            general_made(ns);
     }
 }
 
@@ -4549,7 +4559,7 @@ static SnapRect pending_box(void) {
  * close to a PSP as it can be, at every scale. Enhanced is the same game looking better: exact at 1x, where the pixels are
  * a PSP's, and above it as fine as the card filters. */
 static int psp_exact(int scale) { return !g_ace_on || scale <= 1; }
-/* psp.frag's own texel reads (exact_level, ct_place) wrap at a power of two, as every side of a texture is. An image a
+/* psp.frag's own texel reads (whole_index, ct_place) wrap at a power of two, as every side of a texture is. An image a
  * texture pack draws over part of a texture (s_tex_bound_cover) can have any side: such a draw keeps the sampler. */
 static int pc_tex_wraps(const PushPC *pc) {
     const int w = (int)pc->texsize[0], h = (int)pc->texsize[1];

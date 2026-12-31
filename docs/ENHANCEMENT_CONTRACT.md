@@ -1372,7 +1372,7 @@ spells out for an Authentic launch equal to the table's, with every retired swit
 ### 10.2. Authentic Is Untouched
 
 With `SR_ACE=off` (the default: players opt in) every Ace branch sits behind one switch that stays false: the Vulkan
-device is created with no Ace feature (its two other feature settings are named below), every
+device is created with no Ace feature (its three other feature settings are named below), every
 sampler and the texture descriptor pool are as before, the presenter registers no UI pass unless the render notice
 is due (section 10.24), and the observation counters do not run. Nothing is printed, except one `TEX_SCALE: off` line when the environment asks for texture
 scaling or the smart 2D filter, which names the request and does not obey it (section 10.10), one `TWIN: off` or
@@ -1390,7 +1390,7 @@ refusal the game is told about only by a PSP error (a refused save, a protected 
 is also said in a short toast for 3 s (`gui_toast`, #4850, #4948, #4939), drawn the same way, and such a run prints
 its `TOAST:` lines. An authentic run with nothing to say makes no UI, registers no pass and prints none of them.
 
-Two device feature settings outside Ace apply to every run, Authentic included. The first is a correctness fix and not an
+Three device feature settings outside Ace apply to every run, Authentic included. The first is a correctness fix and not an
 enhancement: the destination-read path of shader blends and the stencil test (#2109,
 [`src/rt/gpu_sdl3vk/README.md`](../src/rt/gpu_sdl3vk/README.md)). On a device with
 `VK_EXT_fragment_shader_interlock`, `fragmentShaderPixelInterlock`, `fragmentStoresAndAtomics` and RGBA8 storage
@@ -1398,9 +1398,10 @@ images, the device enables that extension and those two features, unless `SR_GPU
 snapshot path, so primitives of one batch blend in drawing order, as on the PSP and in `ge.c`. The second changes no
 pixel: a device with `VK_EXT_extended_dynamic_state` and `VK_EXT_extended_dynamic_state3` gets blend, culling and
 depth state while the draws are recorded (#4076), so a state the game uses for the first time waits for no new
-pipeline. A device with the first of them alone gets culling and depth so. That is on for the drivers it was tested with; `SR_GPU_DYNAMIC_STATE=0` or `1` sets it for any. On the
-snapshot path the device is created with no other feature outside Ace. Every run says which way it takes
-(`gegpu: pipelines:`).
+pipeline. A device with the first of them alone gets culling and depth so. That is on for the drivers it was tested
+with; `SR_GPU_DYNAMIC_STATE=0` or `1` sets it for any. Every run says which way it takes (`gegpu: pipelines:`). The third changes no pixel either: a device with `VK_EXT_pipeline_creation_cache_control` gets that
+extension and its feature, so the renderer can ask a cache for a pipeline without having it compiled. On the snapshot path the
+device is created with no feature outside Ace but the last two.
 
 ### 10.3. What Ace Changes, and What It Never Changes
 

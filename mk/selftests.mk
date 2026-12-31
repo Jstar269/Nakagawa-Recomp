@@ -1588,8 +1588,8 @@ $(HIDDEN_WINDOW_TARGETS) fsr3-pass-selftest hle-dialog-render-selftest: export G
 # pipe-shared compares the two ways, once more with them asked for. It and kill-variants run above 1x as well, where the measure is
 # the device's own picture with a pipeline for each state, or with the switch off, because ge.c draws at 1x.
 # Without `--special` every leg draws with the general pipelines. With `--special 2` each state gets a pipeline of psp.frag made for it
-# (README.md, Special pipelines): one whole suite runs so, and the cases whose pictures hang on what such a pipeline leaves out, above 1x, with
-# depth=32, with the host twin and with the discard-free pipelines.
+# (src/rt/gpu_sdl3vk/README.md, Special pipelines): one whole suite runs so, and the cases whose pictures hang on what such a
+# pipeline leaves out, above 1x, with depth=32, with the host twin and with the discard-free pipelines.
 # special-mixed holds the keys of batches that mix kinds of primitives and plants a fault for most of what a key holds, on both
 # destination-read paths. special-worker and special-exit hold the worker that makes these pipelines beside a game, and device-lost
 # runs with it at work. special-first draws a new state on a device that keeps the blending in its pipelines (`--dynamic-state 0`, and

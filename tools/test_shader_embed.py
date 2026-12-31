@@ -907,9 +907,9 @@ class DstReadVariantTests(unittest.TestCase):
 
     # The default module, psp.frag built without SR_DST_INTERLOCK: a change meant for the variant
     # alone (an #ifdef) must not change it. A deliberate change to the default fragment stage
-    # updates this hash; the last one is the coordinate picked by mix() (#6291), before it the sampler's own footprint
-    # from the interpolated coordinate (#6049), before it the constants of a pipeline made for one draw state and the
-    # texture filter in whole numbers from a view of the texels as words (#6099), before them the nearest filter's edge
+    # updates this hash; the last ones are the sampler's own footprint from the interpolated coordinate (#6049), the
+    # constants of a pipeline made for one draw state (#4076) and the texture filter in whole numbers from a view of the
+    # texels as words (#6313), before them the coordinate picked by mix() (#6291), before it the nearest filter's edge
     # at large coordinates (PSP-GE-EXACT-006 edge-3), before it bilinear filtering in the PSP's two steps, each cut to
     # a whole number,
     # and a smooth vertex colour cut to whole steps (#6099, both finer in Enhanced above 1x, pc.bl.x bit 30), before them the partial write mask merged from the destination

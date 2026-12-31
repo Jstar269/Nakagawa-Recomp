@@ -15984,7 +15984,7 @@ static int pipe_state_differs(uint32_t a[PSS_ROWS][FB_W], uint32_t b[PSS_ROWS][F
 
 /* pipe-shared (#4076), on a device that sets culling and depth alone while recording (s_dyn_state 1): a pipeline for each way to
  * blend and each write mask, whatever the culling and the depth test, and the same pictures. On one that sets the blending too, every PSP state
- * draws with a pipeline gegpu_init made: one for ordinary draws, two for the interlock's. No state has a
+ * draws with a pipeline gegpu_init made: by default one for ordinary draws, two for the interlock's. No state has a
  * pipeline of its own to wait for: not 256 keys of culling, write mask and depth test, not the about 970
  * draws of every blend state, and not draws that each change one state. The blend states give the same
  * frames with a pipeline each, and the single changes give ge.c's (pipe_state_scene); above 1x, where a sample lies
@@ -24055,13 +24055,15 @@ static int coherence_run_general_dear(int warm) {
             return 0;
         }
         /* The start before this one left the general pipelines of a state in the cache. Where the driver finds them, nobody waits. */
-        const unsigned asked = s_selftest_pipe_asked, had = s_selftest_pipe_had;
+        const unsigned asked = s_selftest_pipe_asked, had = s_selftest_pipe_had, flagged = s_selftest_pipe_flagged;
         uint64_t hash = 0;
         const int drew = blend_frames(SPT_FIRST, SPT_FIRST + 1u, 1u, &hash);
         const unsigned asks = s_selftest_pipe_asked - asked, gave = s_selftest_pipe_had - had;
-        if (!drew || (s_cache_control && !asks) || (asks && (gave == asks) != !s_special_waits)) {
-            fprintf(stderr, "gpu coherence selftest [%s]: FAIL a state of the last start: drew %d, the driver was asked for %u general pipelines "
-                    "and gave %u without compiling, and the game waited %lu times\n", name, drew, asks, gave, s_special_waits);
+        const unsigned told = s_selftest_pipe_flagged - flagged;
+        if (!drew || (s_cache_control && !asks) || told != asks || (asks && (gave == asks) != !s_special_waits)) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL a state of the last start: drew %d, the driver was asked for %u general pipelines, "
+                    "%u times with the word not to compile, and gave %u, and the game waited %lu times\n", name, drew, asks, told, gave,
+                    s_special_waits);
             return 0;
         }
         printf("gpu coherence selftest: PASS %-22s the start knew what one before it had found, and made no pipeline to find out; the driver "
@@ -24136,15 +24138,26 @@ static int coherence_run_general_dear(int warm) {
     general_made(EDGE);
     general_made(EDGE - 1u);
     stays = general_dear() && stays;
+    /* Nor do two that the worker could not make, as on a device that is lost: they end at once. */
+    int failed = 0;
+    for (uint8_t mask = 1; mask <= 2; mask++) {
+        const PipeKey none = { .srcf = 0xEE, .cmask = mask };   /* no draw's */
+        const SpecialKey k = special_general_key(&none, 0);
+        s_selftest_special_fail = 1;
+        const SpecialPipe *e = special_entry(&k);
+        special_wake();
+        failed += special_wait(0) && e && special_state(e) == SPECIAL_FAILED;
+    }
+    stays = general_dear() && stays;
     general_made(EDGE - 1u);
     const int back = general_dear();
     general_load();
     const int back_in_file = s_general_dear;
     s_cache_control = control;
     ran = pcs_create(slow) && pcs_create(slow + 5000000u) && ran;
-    if (!stays || back || back_in_file) {
-        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the worker's pipelines: dear %d while no two quick ones came in a row (want 1), %d "
-                "after them and %d in the file (want 0, 0)\n", name, stays, back, back_in_file);
+    if (failed != 2 || !stays || back || back_in_file) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the worker's pipelines: %d could not be made (want 2), dear %d while no two quick "
+                "ones came in a row (want 1), %d after them and %d in the file (want 0, 0)\n", name, failed, stays, back, back_in_file);
         return 0;
     }
     if (wrong || !ran || other || damaged || found != slow || s_general_ns != slow) {
