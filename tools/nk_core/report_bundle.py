@@ -104,12 +104,13 @@ _NEXT_PATH = r"(?:(?<![A-Za-z0-9])|" + _AFTER_ESCAPE + r")[A-Za-z]:[\\/]|" + _DE
 
 def _profile_name(separators: str, escaped_char: str) -> str:
     """A profile folder's name. Spaces belong to it; line breaks and tabs end it. So does a bracket, unless
-    it opens in the name and the folder goes on to its next slash: "Taylor (Morgan)\\Desktop"."""
+    it opens in the name and the folder goes on to its next slash: "Taylor (Morgan)\\Desktop". One right
+    before that slash opens another path: "Taylor (\\\\NAS\\Backups)"."""
     def char(brackets: str) -> str:
         return (r"(?:(?!" + _NEXT_PATH + r")(?:[^" + separators + brackets + r"\"'<>|:*?,;\r\n\t]|" +
                 escaped_char + _APOSTROPHE + r"))")
     plain = char(r"(){}\[\]")
-    return (r"(?P<name>(?![" + separators + r"])" + plain + r"*+(?:[({\[]" + char("") + r"*+)?+(?=[" +
+    return (r"(?P<name>(?![" + separators + r"])" + plain + r"++(?:[({\[]" + char("") + r"*+(?<![({\[]))?+(?=[" +
             separators + r"])|" + plain + r"+)")
 
 
@@ -345,7 +346,10 @@ def _redact_outside_paths(text: str) -> str:
             search_from = shape.end()
             continue
         end = _outside_path_end(text, start.start(), start.end())
-        if end < start.end():
+        # A drive, or a server in JSON, with no slash after it is no path in a plain line either. After a
+        # server that isn't JSON-escaped, the backslash was the slash.
+        if (end < start.end() and text[end - 1] not in "\\/" and
+                (text[start.start()] != "\\" or text.startswith("\\" * 4, start.start()))):
             search_from = start.end()
             continue
         parts.extend((text[copied:start.start()], "<path>"))

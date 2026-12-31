@@ -10851,20 +10851,22 @@ static bool player_report_is_next_path(const char *start, const char *at) {
 
 /* Where the profile name at `name` ends, in a match that began at p (report_bundle._profile_name). A
    bracket ends it, unless it opens in the name and the folder goes on to its next slash: "Taylor
-   (Morgan)\Desktop". A POSIX name can hold a backslash, a Windows one only a JSON escape's. */
+   (Morgan)\Desktop". One right before that slash opens another path. A POSIX name can hold a
+   backslash, a Windows one only a JSON escape's. */
 static const char *player_report_profile_name_end(const char *p, const char *name, bool posix) {
     for (int brackets = 1;; --brackets) {
         const char *cur = name;
         bool opened = false;
         while (!player_report_is_next_path(p, cur)) {
             size_t escaped = posix ? 0u : player_report_match_escaped_char(cur);
-            if (brackets && *cur != '\0' && strchr("({[", *cur)) opened = true;
+            if (brackets && cur > name && *cur != '\0' && strchr("({[", *cur)) opened = true;
             if (escaped == 0 && !player_report_is_profile_name_char(*cur, posix) &&
                 !(opened && *cur != '\0' && strchr("(){}[]", *cur)) &&
                 !player_report_is_apostrophe(cur)) break;
             cur += escaped > 0 ? escaped : 1u;
         }
-        if (!brackets || (cur > name && (*cur == '/' || (!posix && *cur == '\\')))) return cur;
+        if (!brackets || (cur > name && !strchr("({[", cur[-1]) &&
+                          (*cur == '/' || (!posix && *cur == '\\')))) return cur;
     }
 }
 
@@ -11268,7 +11270,10 @@ static void player_report_redact_outside_paths(const char *in, char *out, size_t
                 continue;
             }
             const char *end = player_report_outside_end(in, p, p + start_len);
-            if (end < p + start_len) {
+            /* A drive, or a server in JSON, with no slash after it is no path in a plain line either. After
+               a server that isn't JSON-escaped, the backslash was the slash. */
+            if (end < p + start_len && !player_report_is_sep(end[-1]) &&
+                (*p != '\\' || strncmp(p, "\\\\\\\\", 4) == 0)) {
                 if (!player_report_buf_append(out, out_size, &used, p, start_len)) break;
                 p += start_len;
                 continue;
