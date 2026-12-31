@@ -447,6 +447,7 @@ struct PlayerUiNk {
        whatever it shows, and whether the last one was presented. */
     PlayerLauncherShown shown;
     bool present_requested;
+    uint64_t drawn_page;    /* player_ui_nk_page_key of the page the last frame drew; 0 when none was shown */
     bool last_presented;
     bool about_drawn;                 /* About was visible in this frame */
     uint32_t presented_count;        /* frames presented since the window opened */
@@ -1138,6 +1139,10 @@ bool player_ui_nk_press_waits(const PlayerUiNk *player) {
 
 void player_ui_nk_drop_input(PlayerUiNk *player) {
     if (player != NULL && player->ready) nk_ui_drop_input(player->ui);
+}
+
+uint64_t player_ui_nk_drawn_page(const PlayerUiNk *player) {
+    return player != NULL && player->ready ? player->drawn_page : 0u;
 }
 
 uint64_t player_ui_nk_page_key(const PlayerUiNk *player, const PlayerApp *app) {
@@ -8044,6 +8049,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         window == NULL) {
         return false;
     }
+    player->drawn_page = 0u;
     player->last_presented = false;
     player->about_drawn = false;
     player->build_built = -1;
@@ -8403,6 +8409,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         nk_ui_focus_return(player->ui, player->nickname_return_focus);
         player->nickname_return_focus = 0u;
     }
+    /* What this frame draws. A control that answers while it is drawn can open another page:
+       that one is the next frame's. */
+    const uint64_t page_key = player_ui_nk_page_key(player, app);
     if (route == PLAYER_UI_ROUTE_QUEUE) {
         action = player_ui_render_queue(player, app, scale);
         if (action.kind == PLAYER_UI_ACTION_BACK) {
@@ -10082,6 +10091,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                                      now_ms)) {
         /* The window already shows this very frame. */
         player_ui_nk_note_offer_seen(player, app);
+        player->drawn_page = page_key;
         return true;
     }
     (void)SDL_SetRenderDrawColor(renderer, (Uint8)(page >> 24), (Uint8)(page >> 16),
@@ -10119,6 +10129,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     player->last_presented = true;
     player->presented_count++;
     player_ui_nk_note_offer_seen(player, app);
+    player->drawn_page = page_key;
     return true;
 }
 

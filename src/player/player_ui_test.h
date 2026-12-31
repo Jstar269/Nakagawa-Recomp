@@ -201,6 +201,7 @@ typedef struct PlayerUiTest {
     bool modal_expose_before_render;
     bool window_minimized;   /* WINDOW_MINIMIZED or WINDOW_AWAY until WINDOW_RESTORED */
     bool window_undrawn;     /* WINDOW_AWAY until WINDOW_RESTORED */
+    bool frames_refused;     /* PRESENT_FAILS above 0 until PRESENT_FAILS=0 */
     char *drop_data;         /* a scripted file drop's data, until its event is handled */
     SDL_Texture *render_target;
     uint64_t first_frame_started_ns;

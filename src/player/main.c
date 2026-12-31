@@ -2439,16 +2439,19 @@ static bool player_press_is_dropped(const PlayerApp *app, const PlayerUiNk *next
     return false;
 }
 
-/* Before a frame: the page it draws. A press that acts in this frame is shown by the next one. */
-static uint64_t player_frame_page(const PlayerApp *app, const PlayerUiNk *next_ui, bool *acts) {
-    *acts = player_ui_nk_press_waits(next_ui);
-    if (*acts) s_seen.undrawn = true;
-    return player_ui_nk_page_key(next_ui, app);
+/* Before a frame: whether a press acts in it. What that does is shown by the next one. */
+static bool player_frame_acts(const PlayerUiNk *next_ui) {
+    const bool acts = player_ui_nk_press_waits(next_ui);
+    if (acts) s_seen.undrawn = true;
+    return acts;
 }
 
-/* After it: a page the frame itself opened is also shown by the next one. */
-static void player_note_seen(const PlayerApp *app, const PlayerUiNk *next_ui, uint64_t page, bool acts) {
+/* After it: a page the frame itself opened is also shown by the next one, and a frame that could
+   not be drawn shows nothing. */
+static void player_note_seen(const PlayerApp *app, const PlayerUiNk *next_ui, bool acts) {
     const uint64_t now = SDL_GetTicksNS();
+    const uint64_t page = player_ui_nk_drawn_page(next_ui);
+    if (page == 0u) return;
     if (page != s_seen.page) {
         s_seen.page = page;
         s_seen.page_ns = now;
@@ -12911,6 +12914,7 @@ static void player_loop_start(PlayerRun *run) {
        stopped. */
     player_ui_nk_update_music(run->next_ui, app);
     player_render_active_ui(run, run->next_ui, app, run->renderer, run->window);
+    player_note_seen(app, run->next_ui, false);
     if (run->interactive_window && run->have_usable_bounds && !run->window_frame_measured) {
         run->window_frame_measured = player_refit_to_actual_frame(
             run->window, run->requested_window, run->usable_bounds,
@@ -13055,11 +13059,10 @@ static void player_redraw_from_expose(PlayerRun *run) {
     memcpy(run->expose_enhanced_disc, app->enhanced_page_disc, sizeof(run->expose_enhanced_disc));
     player_ui_nk_request_present(run->next_ui);
     if (player_ui_nk_view_active(run->next_ui, app)) {
-        bool acts;
-        const uint64_t page = player_frame_page(app, run->next_ui, &acts);
+        const bool acts = player_frame_acts(run->next_ui);
         player_ui_nk_set_window_seen(run->next_ui, player_run_window_seen(run));
-        if (player_ui_nk_render(run->next_ui, app, run->renderer, run->window, &action))
-            player_note_seen(app, run->next_ui, page, acts);
+        (void)player_ui_nk_render(run->next_ui, app, run->renderer, run->window, &action);
+        player_note_seen(app, run->next_ui, acts);
     }
     /* Rendering can fail after the UI commits its action. */
     if (action.kind != PLAYER_UI_ACTION_NONE) {
@@ -13931,10 +13934,9 @@ static void player_frame_render(PlayerRun *run) {
         player_apply_expose_action(run);
     }
     if (player_run_pace(run, 0u).draw && !player_ui_test_window_undrawn(&run->ui_test)) {
-        bool acts;
-        const uint64_t page = player_frame_page(app, run->next_ui, &acts);
+        const bool acts = player_frame_acts(run->next_ui);
         player_render_active_ui(run, run->next_ui, app, run->renderer, run->window);
-        player_note_seen(app, run->next_ui, page, acts);
+        player_note_seen(app, run->next_ui, acts);
     } else {
         /* Nothing shows what a press would do now, so none is kept for the frame after the window
            is back. */

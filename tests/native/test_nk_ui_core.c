@@ -3908,6 +3908,26 @@ static int test_access_press_keeps_its_control(void) {
         nk_ui_move_presses(ui, from, gone, 2u);
         CHECK(draw_access_page(ui) == 0u, "a press for a row that is gone is dropped");
     }
+    {
+        /* The host keeps the order. The UI itself keeps nothing back behind a press. */
+        NkUiEvent press = enter, lift, back = enter, page = enter;
+        press.type = NK_UI_EV_POINTER;
+        press.x = press.y = 5.0f;
+        lift = press;
+        lift.down = false;
+        back.type = NK_UI_EV_BACK;
+        page.type = NK_UI_EV_PAGE;
+        page.dir = NK_UI_DIR_RIGHT;
+        nk_ui_push_event(ui, &press);
+        nk_ui_push_event(ui, &lift);
+        nk_ui_push_event(ui, &enter);
+        nk_ui_push_event(ui, &back);
+        nk_ui_push_event(ui, &page);
+        nk_ui_begin(ui, 36.0);
+        CHECK(nk_ui_take_event(ui, NK_UI_EV_BACK, NULL) && nk_ui_take_event(ui, NK_UI_EV_PAGE, NULL),
+              "Back and a page turn come in the same frame as the press before them");
+        (void)nk_ui_end(ui);
+    }
     nk_ui_destroy(ui);
     return 1;
 }

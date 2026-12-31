@@ -3165,7 +3165,7 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
     size_t step_start = t->event_cursor;
     int next_event = player_ui_test_next_event(
         t->events, &t->event_cursor, &scripted_event);
-    if (next_event > 0 && !seen && !t->window_undrawn &&
+    if (next_event > 0 && !seen && !t->window_undrawn && !t->frames_refused &&
         ((scripted_event.type == SDL_EVENT_KEY_DOWN && scripted_event.key.key == SDLK_RETURN) ||
          (scripted_event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN &&
           (scripted_event.gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH ||
@@ -3532,6 +3532,7 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_PRESENT_FAILS) {
             player_ui_nk_test_fail_presents(scripted_event.user.windowID);
+            t->frames_refused = scripted_event.user.windowID != 0u;
             printf("[PLAYER_UI_TEST] present_fails count=%u\n", scripted_event.user.windowID);
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_OUTDATED_SCAN) {

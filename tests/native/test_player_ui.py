@@ -4439,6 +4439,23 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertIn(frames[-1]["view"], ("library", "ready_library"))
                 self.assertEqual(frames[-1]["next_route"], "2", run["stdout"])
 
+    def test_a_press_while_no_frame_can_be_shown_answers_nothing_unseen(self) -> None:
+        """#6276: the display refuses every frame. The first Enter answers the page still on the screen and
+        opens the game's page; no later one acts on that page until the player has seen it. Failing before:
+        the second Enter started the game."""
+        for confirm in ("KEY_RETURN", "PAD_SOUTH"):
+            with self.subTest(confirm):
+                run = self.run_player(
+                    "ready", ("WAIT_PACKAGE_STATUS=OK,10000", "WAIT_LAID_OUT=5000", "WAIT_MS=200",
+                                "PRESENT_FAILS=100000", confirm, "WAIT_MS=200", confirm, "WAIT_MS=200", confirm,
+                                "WAIT_MS=200", "PRESENT_FAILS=0", "WAIT_MS=500"),
+                    post_build_ready=True, wait_background=True)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertIn("frames are shown again", str(run["stderr"]))
+                self.assertEqual({frame["launch_pending"] for frame in frames}, {"0"}, run["stdout"])
+                self.assertEqual(frames[-1]["next_route"], "2", run["stdout"])
+
     def test_a_device_that_never_rests_keeps_no_press_from_its_frame(self) -> None:
         """#6276: a joystick whose axis has moved each time SDL looks. Enter still opens the game. Failing
         before: the launcher took its events for ever, and the frame never came."""
@@ -22042,13 +22059,12 @@ class NativePlayerUiTests(unittest.TestCase):
                                  "Enter on the switch turned 60 FPS game logic on")
 
     def test_next_ui_play_mode_step_in_a_frame_with_a_later_move(self) -> None:
-        """#4268. A click on Play mode and a move away taken in the same frame: the mode
-        steps, focus stays where the move took it, and the next Enter opens Enhanced
-        options instead of stepping the mode again."""
-        # Enter steps Ace to Library default, which brings the Fonts card the frame after. A
-        # press on Play mode in that frame registers the card's buttons before their first
-        # layout, so nk_ui_begin holds the release one frame and takes it with the Down
-        # that follows: release and move share a frame. At 150 % text Play mode overlaps
+        """#4268. A click on Play mode and a move away right behind it: the mode steps, focus
+        stays where the move took it, and the next Enter opens Enhanced options instead of
+        stepping the mode again."""
+        # Enter steps Ace to Library default, which brings the Fonts card the frame after. The
+        # click comes once that is on the screen, and its step in a frame of its own before
+        # the Down is taken (#6276). At 150 % text Play mode overlaps
         # (700, 616) in both layouts, and Enhanced options sits below it; Right finds
         # nothing beside Play mode while its label reads Library default. No package of its
         # own, so Play mode stays in the ENHANCEMENTS card (with one it sits beside PLAY).
@@ -22064,8 +22080,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual([mode for _, mode in self.play_badges(run, "TEST00006")],
                          ["Ace", "Library default", "Authentic"],
                          "Enter and the click each stepped the mode; the last Enter did not")
-        # The badge shows a step in the frame after it. The click's step must show after the
-        # Down's frame, so the release was held and taken with the Down.
+        # The badge shows a step in the frame after it.
         step = 0
         down = events.index("MOUSE_UP") + 2  # script_step counts steps from 1
         for line in str(run["stdout"]).splitlines():
@@ -22074,7 +22089,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 step = int(frame.group(1))
             elif "disc=TEST00006 badge=none chosen=Authentic" in line:
                 break
-        self.assertEqual(step, down, "the click's release and the Down share one frame")
+        self.assertEqual(step, down - 1, "the click steps the mode before the Down is taken")
         trail = self.focus_trail(run)
         self.assertIn(self.TITLE_PLAY_OPTIONS, trail, trail)
         moved = trail.index(self.TITLE_PLAY_OPTIONS)
