@@ -907,10 +907,11 @@ class DstReadVariantTests(unittest.TestCase):
 
     # The default module, psp.frag built without SR_DST_INTERLOCK: a change meant for the variant
     # alone (an #ifdef) must not change it. A deliberate change to the default fragment stage
-    # updates this hash. The latest is the integer texture function (#2808), before it the
-    # coordinate picked by mix() (#6291), before it the nearest filter's edge at
-    # large coordinates (PSP-GE-EXACT-006 edge-3), before it bilinear filtering in the PSP's two steps, each cut to a
-    # whole number,
+    # updates this hash; the last ones are the integer texture function (#2808), the sampler's own footprint from the interpolated coordinate (#6049), the
+    # constants of a pipeline made for one draw state (#4076) and the texture filter in whole numbers from a view of the
+    # texels as words (#6313), before them the coordinate picked by mix() (#6291), before it the nearest filter's edge
+    # at large coordinates (PSP-GE-EXACT-006 edge-3), before it bilinear filtering in the PSP's two steps, each cut to
+    # a whole number,
     # and a smooth vertex colour cut to whole steps (#6099, both finer in Enhanced above 1x, pc.bl.x bit 30), before them the partial write mask merged from the destination
     # (#3294, pc.bl.x bit 29, the mask in pc.bl.y bits 8-31), with the texture function in
     # integers under it, before it a triangle's mip level taken once per 4-pixel span
@@ -920,7 +921,7 @@ class DstReadVariantTests(unittest.TestCase):
     # bits 24-28), and first the palette lookup of an 8888 render target read as CLUT32
     # (#3216, u_pal in set 3); the module is the same with and without the variant's #ifdef
     # blocks in the source.
-    DEFAULT_FRAG_SPIRV_SHA256 = "2462611ac10a31859c9640fc4c0f4c0aeac2ed22daf2c39cf256c52c65af8f33"
+    DEFAULT_FRAG_SPIRV_SHA256 = "24307c81a23547747661f5d657e1124738c292aab5d505939e64262be82681ce"
 
     def manifest_entry(self, embedded: str) -> dict:
         manifest = shader_embed.load_manifest(shader_embed.MANIFEST)

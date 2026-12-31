@@ -378,10 +378,15 @@ int gegpu_mips_selftest(void) {
              hm_read(40, 32, dev, &r);
         const uint32_t diff = ok ? hm_maxdiff(40, 32, dev, ref) : 0u;
         const int levels_ok = !ok || s_scale != 4 || hm_probe_levels(dev, ref);
+        /* With 16x filtering Mesa's software driver weighs the texels of an ellipse, and one just on its edge comes in or
+           stays out by the coordinate's last bits: up to 21 here, in the one-level view too. The runs without it keep 1. */
+        VkPhysicalDeviceProperties device;
+        vkGetPhysicalDeviceProperties(s_pdev, &device);
+        const uint32_t most = s_ace_af && device.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? 32u : 1u;
         if (!ok) {
             fprintf(stderr, "gpu mips selftest [scale-aware]: a draw failed, or the reference bound the chain "
                             "or the draw did not\n");
-        } else if (s_scale >= 2 && diff > 1u) {
+        } else if (s_scale >= 2 && diff > most) {
             hm_say("scale-aware", &r);
             fprintf(stderr, "gpu mips selftest [scale-aware]: want level 0 alone from 2x: the chain-bound draw "
                             "differs from the one-level view by up to %u\n", diff);

@@ -666,7 +666,9 @@ first proof. A later asynchronous transfer must preserve the same generations. S
 **Measured: the GE shader needs no OpenGL version of its own.** `gl_shader_source` in
 `tools/shader_embed.py` rewrites the declarations of the Vulkan renderer's `psp.vert` and `psp.frag`
 into GLSL 3.30 core and GLSL ES 3.00, and gives both a `bitfieldExtract`, an `umulExtended` and an `ldexp`,
-which they lack; no line of the GE's arithmetic changes. `GeShaderOnGlTests` in `tools/test_gl_present.py` runs 57 display-list cells
+which they lack. The constants of a pipeline made for one draw state become plain ones, and the two functions that read
+texels as words read the four channels instead; no other line of the GE's arithmetic changes.
+`GeShaderOnGlTests` in `tools/test_gl_present.py` runs 57 display-list cells
 on each API, through the software GE and through `GeGpuHooks` into OpenGL, and compares every colour and
 depth pixel. On Mesa llvmpipe:
 

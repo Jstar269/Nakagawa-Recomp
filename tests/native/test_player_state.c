@@ -51278,6 +51278,8 @@ static const struct { const char *name, *why; } k_authentic_switches[] = {
     /* The same picture by another way, which the renderer's own tests compare. */
     {"SR_*_DISABLE", "a shortcut turned off"}, {"SR_GPU_TNL", "the same bits, on the graphics card"},
     {"SR_GPU_DST_READ", "the same blends"}, {"SR_GPU_READBACK_FULL", "the same bytes"},
+    {"SR_GPU_DYNAMIC_STATE", "the same pixels, with a pipeline for each state"},
+    {"SR_GPU_SPECIAL_PIPELINES", "the same pixels, by a shader made for one state"},
     {"SR_GPU_SUBMIT_BATCH", "how work is handed over"}, {"SR_GPU_SYNC_SUBMIT", "how work is handed over"},
     {"SR_GPU_XFER_RING_KB", "how work is handed over"}, {"SR_GPU_PIPELINE_CACHE", "a cache"},
     {"SR_GPU_PREWARM", "when pipelines are made"}, {"SR_GPU_NO_PREWARM", "when pipelines are made"},
@@ -51305,6 +51307,7 @@ static const struct { const char *name, *why; } k_authentic_switches[] = {
     {"SR_STOP_AT_FLOOR", "a check: the run ends by name, and one that left it out silently would prove nothing"},
     {"SR_EXE_DIR", "where Nakagawa's files are"},
     {"SR_SYSTEM_REGISTRY", "where the PSP's settings are kept"},
+    {"SR_MMCSS", "when Windows wakes the game's thread; the PSP's clock doesn't follow it"},
     /* They act only in Enhanced or Ace. */
     {"SR_ACE_*", "Enhanced only"}, {"SR_GPU_TWIN_*", "Enhanced only"}, {"SR_TEX_*_MB", "Enhanced only"},
     /* They change the game, and nothing calls such a run Authentic (player_run_changes). */
