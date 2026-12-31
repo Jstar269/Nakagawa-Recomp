@@ -105,5 +105,12 @@ PlayerUiAction player_ui_screen_about(NkUi *ui, const PlayerUiAboutModel *model)
         nk_ui_end_container(ui); /* the foot */
     }
     scr_flow_end(ui, "", prompts, sizeof(prompts) / sizeof(prompts[0]));
+    /* About stands between the library and Settings for the section buttons. */
+    NkUiNavDir dir;
+    if (nk_ui_take_event(ui, NK_UI_EV_TAB, &dir))
+        result = action(dir == NK_UI_DIR_RIGHT ? PLAYER_UI_ACTION_OPEN_SETTINGS : PLAYER_UI_ACTION_OPEN_LIBRARY,
+                        0u, PLAYER_UI_PRIMARY_NONE);
+    if (nk_ui_take_event(ui, NK_UI_EV_MENU, NULL))
+        result = action(PLAYER_UI_ACTION_OPEN_SETTINGS, 0u, PLAYER_UI_PRIMARY_NONE);
     return result;
 }

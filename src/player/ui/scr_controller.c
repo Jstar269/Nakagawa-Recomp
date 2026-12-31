@@ -1323,6 +1323,12 @@ static PlayerUiAction controller_layout(NkUi *ui, const PlayerUiControllerModel 
     return result;
 }
 
+/* Start closes Controls as it closes Settings, and a setup or a test that runs with it. */
+static void controller_menu_key(NkUi *ui, PlayerUiAction *result) {
+    if (nk_ui_take_event(ui, NK_UI_EV_MENU, NULL))
+        *result = action(PLAYER_UI_ACTION_OPEN_SETTINGS, 0u, PLAYER_UI_PRIMARY_NONE);
+}
+
 PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerModel *model) {
     static const NkUiPromptItem prompts[] = {
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(CONTROLLER_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(CONTROLLER_CHANGE)},
@@ -1377,6 +1383,7 @@ PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerMod
         else controller_calibration(ui, model, inner, &result);
         scr_flow_end(ui, "", aiming ? prompts_aim : second ? prompts_second : prompts_calibrating,
                      calibrating ? 2u : 3u);
+        controller_menu_key(ui, &result);
         return result;
     }
     if (model->editor) {
@@ -1407,5 +1414,6 @@ PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerMod
         shown = prompts_pad;
     }
     scr_flow_end(ui, "", shown, shown_count);
+    controller_menu_key(ui, &result);
     return result;
 }

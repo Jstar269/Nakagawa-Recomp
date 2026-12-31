@@ -686,15 +686,19 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.timestamp = timeout;
         return 1;
     }
-    /* KEY_DOWN_TO/PAD_DOWN_TO/KEY_UP_TO=<control id>,<most presses>: one press a
+    /* KEY_DOWN_TO/PAD_DOWN_TO/KEY_UP_TO/KEY_TAB_TO=<control id>,<most presses>: one press a
        laid-out frame until that control has the focus. A new row does not change
-       the test; without the control in reach the run fails by name. */
-    if (strncmp(token, "KEY_DOWN_TO=", 12) == 0 ||
-        strncmp(token, "PAD_DOWN_TO=", 12) == 0 ||
-        strncmp(token, "KEY_UP_TO=", 10) == 0) {
-        bool pad = token[0] == 'P';
-        bool up = token[4] == 'U';
-        size_t prefix = up ? 10u : 12u;
+       the test; without the control in reach the run fails by name. Tab passes every control;
+       Down passes by one that stands beside another. */
+    static const struct { const char *prefix, *press, *name; } walks[] = {
+        {"KEY_DOWN_TO=", "KEY_DOWN", "key_down_to"},
+        {"PAD_DOWN_TO=", "PAD_DPAD_DOWN", "pad_down_to"},
+        {"KEY_UP_TO=", "KEY_UP", "key_up_to"},
+        {"KEY_TAB_TO=", "KEY_TAB", "key_tab_to"},
+    };
+    for (size_t i = 0; i < sizeof(walks) / sizeof(walks[0]); ++i) {
+        size_t prefix = strlen(walks[i].prefix);
+        if (strncmp(token, walks[i].prefix, prefix) != 0) continue;
         char *comma = strchr(token + prefix, ',');
         uint64_t id = 0, most = 0;
         if (!comma) return -1;
@@ -702,11 +706,11 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         if (!player_ui_test_parse_positive_u64(token + prefix, &id) || id > UINT32_MAX ||
             !player_ui_test_parse_positive_u64(comma + 1, &most) || most > 64u) return -1;
         event->type = SDL_EVENT_USER;
-        event->user.code = up ? PLAYER_UI_TEST_ACTION_KEY_UP_TO
-                           : pad ? PLAYER_UI_TEST_ACTION_PAD_DOWN_TO
-                                 : PLAYER_UI_TEST_ACTION_KEY_DOWN_TO;
+        event->user.code = PLAYER_UI_TEST_ACTION_WALK_TO;
         event->user.windowID = (Uint32)id;
         event->user.timestamp = most;
+        event->user.data1 = (void *)walks[i].press;
+        event->user.data2 = (void *)walks[i].name;
         return 1;
     }
     /* WAIT_DISC_CHECK=<timeout ms>: until no disc check runs or waits, and a frame drawn after
@@ -3149,37 +3153,29 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
     if (next_event > 0) {
         t->script_step++;
         if (scripted_event.type == SDL_EVENT_USER &&
-            (scripted_event.user.code == PLAYER_UI_TEST_ACTION_KEY_DOWN_TO ||
-             scripted_event.user.code == PLAYER_UI_TEST_ACTION_PAD_DOWN_TO ||
-             scripted_event.user.code == PLAYER_UI_TEST_ACTION_KEY_UP_TO)) {
-            bool pad = scripted_event.user.code == PLAYER_UI_TEST_ACTION_PAD_DOWN_TO;
-            bool up = scripted_event.user.code == PLAYER_UI_TEST_ACTION_KEY_UP_TO;
+            scripted_event.user.code == PLAYER_UI_TEST_ACTION_WALK_TO) {
             uint32_t wanted = scripted_event.user.windowID;
             uint32_t focus = g_ui_test_next_ui != NULL
                 ? player_ui_nk_test_focus(g_ui_test_next_ui) : 0u;
-            if (focus != wanted && t->down_presses < scripted_event.user.timestamp) {
+            if (focus != wanted && t->walk_presses < scripted_event.user.timestamp) {
                 /* Press once, wait for a frame laid out after it and read this step again. */
                 size_t cursor = 0;
-                t->down_presses++;
+                t->walk_presses++;
                 t->event_cursor = step_start;
                 t->wait_layout_frame = t->frame;
                 t->wait_deadline = ui_test_now + 5000u;
                 t->waiting_for_layout = true;
-                (void)player_ui_test_next_event(pad ? "PAD_DPAD_DOWN" :
-                                                up ? "KEY_UP" : "KEY_DOWN",
-                                                &cursor, &scripted_event);
+                (void)player_ui_test_next_event(scripted_event.user.data1, &cursor, &scripted_event);
             } else {
                 if (focus != wanted) {
                     fprintf(stderr, "[PLAYER_UI_TEST] %s result=FAIL wanted=%u "
                                     "focus=%u presses=%u\n",
-                            pad ? "pad_down_to" : up ? "key_up_to" : "key_down_to",
-                            wanted, focus,
-                            t->down_presses);
+                            (const char *)scripted_event.user.data2, wanted, focus, t->walk_presses);
                     t->failed = true;
                     t->quit_queued = true;
                     *running = false;
                 }
-                t->down_presses = 0u;
+                t->walk_presses = 0u;
             }
         }
         if (scripted_event.type == SDL_EVENT_USER &&

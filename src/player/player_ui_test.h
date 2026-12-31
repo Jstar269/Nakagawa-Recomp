@@ -97,15 +97,13 @@ enum {
     PLAYER_UI_TEST_ACTION_SYNC_DURING_BUILD_CHECK,
     PLAYER_UI_TEST_ACTION_BUILD_RUNNING_CARD,
     PLAYER_UI_TEST_ACTION_GAME_STOPPING,
-    PLAYER_UI_TEST_ACTION_KEY_DOWN_TO,
+    PLAYER_UI_TEST_ACTION_WALK_TO,
     PLAYER_UI_TEST_ACTION_ANDROID_BUILD_FAILS,
     PLAYER_UI_TEST_ACTION_VPAD,
     PLAYER_UI_TEST_ACTION_CONTENT_RELEASE,
     PLAYER_UI_TEST_ACTION_FINISH_ORIGINAL_BUILD,
     PLAYER_UI_TEST_ACTION_OTHER_LAUNCHER_OFFLINE,
     PLAYER_UI_TEST_ACTION_WAIT_ONLINE_CHECK,
-    PLAYER_UI_TEST_ACTION_PAD_DOWN_TO,
-    PLAYER_UI_TEST_ACTION_KEY_UP_TO,
     PLAYER_UI_TEST_ACTION_WAIT_READY,
 };
 
@@ -193,7 +191,7 @@ typedef struct PlayerUiTest {
     bool waiting_for_music;      /* WAIT_MUSIC: until the launcher music is in a state */
     int wait_music_state;        /* the PlayerUiMusicState that ends the wait */
     int wait_layout_frame;       /* the frame count when WAIT_LAID_OUT began */
-    unsigned down_presses;       /* KEY_DOWN_TO: Down presses so far */
+    unsigned walk_presses;       /* KEY_DOWN_TO and its like: presses so far */
     uint64_t wait_deadline;
     uint64_t wait_view_mask;
     bool fake_game_running;

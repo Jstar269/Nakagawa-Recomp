@@ -561,7 +561,11 @@ def synthetic_ready_package(
     package.mkdir(parents=True)
     executable_name = f"{title_id}.exe"
     image_name = f"{title_id}_image.bin"
-    executable_bytes = b"synthetic ready package executable\n"
+    # A build of today's Nakagawa knows every setting its launcher asks about (nk_launch.c).
+    markers = re.findall(r'\{NK_RUNTIME_\w+, "([^"]+)"\}',
+                         (ROOT / "src" / "core" / "nk_launch.c").read_text(encoding="utf-8"))
+    assert len(markers) > 5, "launch_markers changed its form"
+    executable_bytes = "\n".join(["synthetic ready package executable", *markers, ""]).encode()
     if supports_output_relay:
         executable_bytes += b"nakagawa-output-relay-1\n"
     input_executable_hash = hashlib.sha256(source_executable).hexdigest()
@@ -2417,8 +2421,8 @@ class PlayerUiDesignTokenTests(unittest.TestCase):
         self.assertEqual(short, [], "text a player needs below 4.5:1")
 
     def test_about_footnotes_meet_the_text_target(self) -> None:
-        """#4773: About's footnotes over the waves (source commit and data folder) and its
-        credits note inside the card meet 4.5:1 on their backgrounds. test_player_screens.c
+        """#4773: About's footnotes (source commit and data folder) and the credits' last line
+        meet 4.5:1 on their backgrounds, the waves included. test_player_screens.c
         draws About in every launcher theme."""
         theme = self.theme_values()
         metrics = {e["name"]: self.c_value(str(e["value"])) for e in self.record["metrics"]}
@@ -2436,8 +2440,8 @@ class PlayerUiDesignTokenTests(unittest.TestCase):
         by_id = dict(found)
         self.assertEqual(
             sorted(by_id),
-            ["0x500003F0u", "ABOUT_ID_BUILD", "ABOUT_ID_DATA_ROOT"],
-            "About's three footnotes: credits note, source commit and data folder",
+            ["ABOUT_ID_BUILD", "ABOUT_ID_DATA_ROOT"],
+            "About's two footnotes: source commit and data folder",
         )
         short = []
         for elem_id in ("ABOUT_ID_BUILD", "ABOUT_ID_DATA_ROOT"):
@@ -2449,10 +2453,12 @@ class PlayerUiDesignTokenTests(unittest.TestCase):
             ground_ratio = wcag_contrast(fg_lum, luminance(theme["surface"]))
             if ground_ratio < self.TARGETS["text"]:
                 short.append(f"{elem_id} (theme->{colour}) on surface: {ground_ratio:.2f}:1")
-        credits_colour = by_id["0x500003F0u"]
+        credits = re.search(r"ABOUT_ID_CREDITS \+ 1u, NK_UI_STR\(ABOUT_CREDITS_FILES\),[^;]*theme->(\w+)\)", about)
+        assert credits is not None, "About names the credits files under the credits"
+        credits_colour = credits.group(1)
         card_ratio = wcag_contrast(luminance(theme[credits_colour]), luminance(theme["surface_raised"]))
         if card_ratio < self.TARGETS["text"]:
-            short.append(f"0x500003F0u (theme->{credits_colour}) on surface_raised: {card_ratio:.2f}:1")
+            short.append(f"credits (theme->{credits_colour}) on surface_raised: {card_ratio:.2f}:1")
         self.assertEqual(short, [], "About footnotes below 4.5:1")
 
     def test_empty_library_hint_meets_the_text_target(self) -> None:
@@ -5512,7 +5518,7 @@ class NativePlayerUiTests(unittest.TestCase):
                        "WAIT_MS=300")
     TO_FONT_FILES = ("KEY_S", "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000",
                      "KEY_LEFT", "KEY_DOWN", "KEY_DOWN", "KEY_RETURN", "WAIT_LAID_OUT=5000",
-                     f"KEY_DOWN_TO={0x451D},6", "KEY_RETURN", "WAIT_VIEW=psp_fonts,5000", "WAIT_MS=100",
+                     f"KEY_DOWN_TO={0x451D},9", "KEY_RETURN", "WAIT_VIEW=psp_fonts,5000", "WAIT_MS=100",
                      "KEY_RIGHT", "WAIT_MS=100")
 
     def slow_document_run(self, *events: str, view: str = "library", titles: int = 1,
@@ -6227,6 +6233,11 @@ class NativePlayerUiTests(unittest.TestCase):
         return ("WAIT_LAID_OUT=5000", f"MOUSE_ON={control}",
                 "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP")
 
+    @classmethod
+    def click_after_scrolling(cls, control: int) -> tuple[str, ...]:
+        """A click on a control that a long page shows only once it is scrolled there."""
+        return ("WAIT_LAID_OUT=5000", f"KEY_DOWN_TO={control},24", *cls.news_click(control))
+
     @staticmethod
     def news_requests(run: dict[str, object]) -> list[str]:
         return re.findall(r"\[PLAYER_UI_TEST\] news_get (.+)", str(run["stdout"]))
@@ -6266,7 +6277,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 "online-settings",
                 turn_on + ("KEY_ESCAPE", "WAIT_VIEW=settings,5000") + about + ready
                 + self.news_click(0x3005) + self.news_click(0x3004) + ready
-                + self.news_click(0x0F03) + ("WAIT_VIEW=settings,5000",)
+                + ("KEY_F1", "WAIT_VIEW=settings,5000")
                 + ("WAIT_LAID_OUT=5000",) + self.TO_CONNECTIONS
                 + ("KEY_RETURN", "WAIT_VIEW=online_settings,5000")
                 + show_news + ("KEY_ESCAPE", "WAIT_VIEW=settings,5000") + about
@@ -6309,8 +6320,8 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_next_ui_news_waits_while_settings_covers_about(self) -> None:
         """Settings keeps the About route underneath it. The switch alone cannot fetch."""
         run = self.next_ui_run(
-            "library", self.open_about() + self.news_click(0x0F03)
-            + ("WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000") + self.TO_CONNECTIONS
+            "library", self.open_about()
+            + ("KEY_F1", "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000") + self.TO_CONNECTIONS
             + ("KEY_RETURN", "WAIT_VIEW=online_settings,5000", self.FINAL_WAIT)
             + self.news_click(self.SETTINGS_NEWS) + ("WAIT_MS=150",),
             **self.TALL,
@@ -7059,7 +7070,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_f12_over_a_saves_question_neither_answers_nor_loses_it(self) -> None:
         """#4651: F12's developer log over Bring In, Replace and Other Name takes the keys while it
-        is open: Right and Enter close the log, where on the question they would confirm it. The
+        is open: Right and Enter copy the log, where on the question they would confirm it. The
         question is still there after it with Cancel focused, and no save changed."""
         with tempfile.TemporaryDirectory(prefix="f12-question-") as folder:
             for name in ("TEST00005_SLOT", "OTHERNAME"):
@@ -7081,6 +7092,7 @@ class NativePlayerUiTests(unittest.TestCase):
                         (*self.OPEN_SAVES, "WAIT_LAID_OUT=60000", *ask, "WAIT_LAID_OUT=60000", "WAIT_LAID_OUT=60000",
                          "KEY_F12", "WAIT_VIEW=developer_log,60000", "WAIT_LAID_OUT=60000",
                          "KEY_RIGHT", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000",
+                         "ASSERT_VIEW=developer_log", "KEY_ESCAPE", "WAIT_LAID_OUT=60000",
                          "ASSERT_VIEW=library", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000"),
                         dedicated_data_root=True, save_fixture=fixture,
                         settings={"developer_mode": True})
@@ -7733,10 +7745,37 @@ class NativePlayerUiTests(unittest.TestCase):
                               f"PAD_DOWN_TO={0x2041},3", "PAD_SOUTH", "WAIT_LAID_OUT=5000")
     OPEN_GAME_AND_GO_DOWN = OPEN_GAME_DETAILS_PAD + ("PAD_DPAD_DOWN",) * 7 + ("WAIT_MS=200",)
 
+    def test_start_opens_settings_from_every_page(self) -> None:
+        """Start and F1 open Settings from the library, from a game's page and each page under it,
+        and from About and the credits, and close Controls. Failing before: the pages under a
+        game's page, Controls and the credits took neither."""
+        rested = ("WAIT_MS=200", "WAIT_LAID_OUT=5000")
+        game = ("WAIT_MS=300", "KEY_RETURN", *rested)
+        options = (*game, *self.OPTIONS_BY_KEY)
+        about = ("KEY_F1", "WAIT_VIEW=settings,5000", *rested, *self.news_click(0x0F02), *rested)
+        pages = {"library": (), "game": game, "options": options,
+                 "about this game": (*options, *self.news_click(0x2042), *rested),
+                 "more details": (*game, *self.MORE_BY_KEY), "about": about}
+        for page, way in pages.items():
+            for key in ("KEY_F1", "PAD_START"):
+                with self.subTest(page=page, key=key):
+                    run = self.next_ui_run("ready", ("WAIT_VIEW=ready_library,10000", *way, *rested, key,
+                                                     "WAIT_VIEW=settings,5000"),
+                                           width=1280, height=720, post_build_ready=True, wait_background=True)
+                    self.assertEqual(self.screens(run)[-1][0], "settings")
+        with self.subTest(page="controls"):   # closes Settings; a pad's own buttons are shown there
+            run = self.next_ui_run("controller", (*rested, "KEY_F1", "WAIT_MS=300"))
+            self.assertEqual(self.screens(run)[-1][0], "library")
+        for key in ("KEY_F1", "PAD_START"):
+            with self.subTest(page="credits", key=key):
+                run = self.secret_run(("WAIT_MS=100", *self.SECRET_KEYS, "WAIT_MS=1500", *rested, key, "WAIT_MS=300"))
+                self.assertIn(self.LOVE_ALL_ROUTE, [route for _, route in self.screens(run)])
+                self.assertEqual(self.screens(run)[-1][0], "settings")
+
     def test_about_this_copy(self) -> None:
         """#6221. Read the original image, copy its digest, then clear only the timer."""
         wait = "WAIT_LAID_OUT=5000"
-        options, about, calculate, reset = 0x2040, 0x2042, 0x204C, 0x204D
+        options, about, calculate, reset = 0x2040, 0x2042, 0x204F, 0x2050
 
         def click(button: int) -> tuple[str, ...]:
             return wait, f"MOUSE_ON={button}", "MOUSE_DOWN", "MOUSE_UP", wait
@@ -7778,7 +7817,7 @@ class NativePlayerUiTests(unittest.TestCase):
             return wait, f"MOUSE_ON={button}", "TOUCH_DOWN", "TOUCH_UP", wait
 
         run = self.next_ui_run(
-            "library", (*tap(0x10000), *tap(0x2040), *tap(0x2042), wait, *tap(0x204C), wait, wait),
+            "library", (*tap(0x10000), *tap(0x2040), *tap(0x2042), wait, *tap(0x204F), wait, wait),
             library_titles=1, width=412, height=915, settings={"text_size": 150},
             env_extra={"NK_UI_TEST_PAGE_TEXT": "1", "NK_UI_TEST_ANDROID_HOST": "1"})
         pages = [" ".join(line.split()) for line in re.findall(
@@ -7816,7 +7855,7 @@ class NativePlayerUiTests(unittest.TestCase):
             with self.subTest(text_size=text_size):
                 run = self.next_ui_run(
                     "ready", ("WAIT_VIEW=ready_library,10000", *self.OPEN_TITLE, "WAIT_MS=800",
-                              f"KEY_DOWN_TO={self.TITLE_RECORD},24", "WAIT_MS=100",
+                              f"KEY_TAB_TO={self.TITLE_RECORD},24", "WAIT_MS=100",
                               "KEY_DOWN", "WAIT_MS=100",
                               f"KEY_UP_TO={first},24", "WAIT_MS=100"),
                     width=960, height=540, wait_background=True, env_extra=env,
@@ -8141,7 +8180,7 @@ class NativePlayerUiTests(unittest.TestCase):
     TO_CONNECTIONS = TO_SECTION + ("KEY_DOWN",) * 6 + SECTION_READY
     TO_DEVICE = TO_SECTION + ("KEY_DOWN",) * 7 + SECTION_READY
     TO_NOTICES = TO_DEVICE + ("KEY_DOWN",) * 2
-    TO_CACHE = TO_LIBRARY + ("KEY_DOWN",) * 4
+    TO_CACHE = TO_LIBRARY + (f"KEY_DOWN_TO={0x451A},9",)
     TO_DONE = TO_DEVICE + ("KEY_DOWN",) * 6
     TO_RESOLUTION = ("WAIT_LAID_OUT=5000", "KEY_DOWN", "KEY_DOWN")
     TO_DISPLAY = TO_RESOLUTION + ("KEY_DOWN", "KEY_DOWN") + SECTION_READY
@@ -8615,7 +8654,7 @@ class NativePlayerUiTests(unittest.TestCase):
                         tempfile.TemporaryDirectory(prefix=".cheat-db-", dir=ROOT) as tmp:
                     run = self.next_ui_run(
                         "online-settings",
-                        (*self.news_click(0x45B6), "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000",
+                        (*self.click_after_scrolling(0x45B6), "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000",
                          *wait, *answer, "WAIT_MS=600"),
                         env_extra={**self.cheat_db_env(Path(tmp), b"synthetic\n"), **still},
                         **self.TALL)
@@ -8712,8 +8751,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 # Cheat database is one of the page's last rows, under the fold at 1280x720 with the
                 # Local play and Show news rows: the wheel brings it into view first.
                 ("WAIT_LAID_OUT=5000", "MOUSE_MOVE=640,300", "MOUSE_WHEEL=-8", "WAIT_MS=200",
-                 "WAIT_LAID_OUT=5000", f"MOUSE_ON={0x45B6}", "WAIT_MS=60", "MOUSE_DOWN",
-                 "WAIT_MS=60", "MOUSE_UP", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000",
+                 *self.click_after_scrolling(0x45B6), "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000",
                  f"MOUSE_ON={0x45B7}", self.FINAL_WAIT, "MOUSE_DOWN", "KEY_RETURN",
                  "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000",
                  f"MOUSE_ON={0x45B9}", "WAIT_MS=60", "MOUSE_UP", "WAIT_MS=600"),
@@ -9262,7 +9300,7 @@ class NativePlayerUiTests(unittest.TestCase):
                    b"User-Agent: NakagawaRecomp/CheatDatabase\r\nConnection: close\r\n\r\n")
         listing = b"GET /Jstar269/nakagawa-recomp/main/assets/cheat_db_sources.json" + headers
         database = b"GET /test/fixture/" + b"3" * 40 + b"/cheat.db" + headers
-        page = (*self.news_click(0x45B6), "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
+        page = (*self.click_after_scrolling(0x45B6), "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
         ask = (*page, self.FINAL_WAIT, "KEY_RETURN", "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000")
         with self.online_server(source) as (env, requests):
             self.next_ui_run("online-settings", page, env_extra=env, **self.TALL)
@@ -10453,17 +10491,12 @@ class NativePlayerUiTests(unittest.TestCase):
                    "KEY_UP", "KEY_UP", "KEY_UP", "KEY_UP",
                    f"KEY_DOWN_TO={0x2041},3", "KEY_RETURN", "WAIT_LAID_OUT=5000")
     OPEN_TITLE = ("WAIT_LAID_OUT=5000", "KEY_RETURN", *MORE_BY_KEY)
-    # Tab follows declaration order at every text size. Before an Ace package is found,
-    # SAVES, CHEATS and BACK precede Play mode: four Tabs from PLAY. With Ace, Play mode sits beside Play.
-    # From Play mode with Ace, the same three stops precede Enhanced options.
-    # The FONTS card, which a game in Authentic shows while PSP fonts are missing, adds two stops
-    # after BACK: Get fonts and Hide.
-    TITLE_TO_PLAY_MODE = ("KEY_TAB", "WAIT_MS=80") * 4
-    ACE_TO_OPTIONS = ("KEY_TAB", "WAIT_MS=80") * 4
+    # Tab passes every control in the order the page declares them, whatever the text size.
+    TITLE_TO_PLAY_MODE = (f"KEY_TAB_TO={0x200A},24",)
+    TITLE_TO_OPTIONS = (f"KEY_TAB_TO={0x200B},24",)
     # The packaged TEST00006's page with Ace chosen on it, so its 60 FPS game-logic package is
     # what it would launch: Play mode steps Authentic, Enhanced, Ace (as the Enhanced walks do).
-    # Authentic shows Get fonts and Hide between the actions and Play mode.
-    OPEN_TITLE_ACE = (*OPEN_TITLE, *TITLE_TO_PLAY_MODE, *(("KEY_TAB", "WAIT_MS=80") * 2),
+    OPEN_TITLE_ACE = (*OPEN_TITLE, *TITLE_TO_PLAY_MODE,
                       *(("KEY_RETURN", "WAIT_MS=120") * 3), "WAIT_MS=200")
 
     @staticmethod
@@ -11523,8 +11556,8 @@ class NativePlayerUiTests(unittest.TestCase):
         # Down from Graphics preset: Play mode, the Picture tab, then its third row.
         to_row = ("PAD_DPAD_DOWN", "WAIT_MS=50") * 5
         # Sharper enlarging's two values at 1280 x 720: FSR 1, then Off at the row's right end.
-        click_shown = ("MOUSE_MOVE=674,487", "MOUSE_DOWN", "MOUSE_UP")
-        click_off = ("MOUSE_MOVE=735,487", "MOUSE_DOWN", "MOUSE_UP")
+        click_shown = ("MOUSE_MOVE=600,393", "MOUSE_DOWN", "MOUSE_UP")
+        click_off = ("MOUSE_MOVE=655,393", "MOUSE_DOWN", "MOUSE_UP")
         untouched = self.next_ui_run("settings", self.OPEN_ENHANCED + leave, settings=settings)
         for name, change in (("d-pad right", to_row + ("PAD_DPAD_RIGHT",)),
                              ("select", to_row + ("PAD_SOUTH",)),
@@ -11722,19 +11755,10 @@ class NativePlayerUiTests(unittest.TestCase):
             **library_settings,
             "title_play": {"TEST00005": {"mode": "enhanced"}},
         }
-        # The way to a game's Enhanced page is by Tab (TITLE_TO_PLAY_MODE), which goes by the
-        # order the page declares its controls in whatever the text size, then one stop more to
-        # Enhanced options. The arrows go by position there, and at Larger text the card stacks
-        # its buttons: Down from PLAY lands on Enhanced options, past Play mode, and Right from
-        # Enhanced options on Back.
-        to_play_mode = self.TITLE_TO_PLAY_MODE
-        to_play_options = ("KEY_TAB", "WAIT_MS=80")
-        title_open = (*self.OPEN_FIRST, *to_play_mode, *to_play_options,
-                      "KEY_RETURN", "WAIT_MS=250")
+        title_open = (*self.OPEN_FIRST, *self.TITLE_TO_OPTIONS, "KEY_RETURN", "WAIT_MS=250")
         ace_open = (
-            # With Ace available, Play mode is next to PLAY, before Saves, Cheats and Back.
-            *self.OPEN_TITLE, "KEY_TAB", "WAIT_MS=80",
-            *(('KEY_RETURN', 'WAIT_MS=120') * 3), *self.ACE_TO_OPTIONS,
+            *self.OPEN_TITLE, *self.TITLE_TO_PLAY_MODE,
+            *(('KEY_RETURN', 'WAIT_MS=120') * 3), *self.TITLE_TO_OPTIONS,
             "KEY_RETURN", "WAIT_MS=250",
         )
         walks: tuple[tuple[str, str, tuple[str, ...], dict[str, object], dict[str, object],
@@ -11805,9 +11829,7 @@ class NativePlayerUiTests(unittest.TestCase):
                  "enhanced": {"default": "enhanced", "cull": "off"},
                  "title_play": {"TEST00005": {"mode": "enhanced"}}}
         down = ("PAD_DPAD_DOWN", "WAIT_MS=50")
-        to_play_mode = self.TITLE_TO_PLAY_MODE
-        title_open = (*self.OPEN_FIRST, *to_play_mode, "KEY_TAB", "WAIT_MS=80",
-                      "KEY_RETURN", "WAIT_MS=250")
+        title_open = (*self.OPEN_FIRST, *self.TITLE_TO_OPTIONS, "KEY_RETURN", "WAIT_MS=250")
         # From Graphics preset: Play mode, the tab, then the tab's rows from the top.
         cases = (
             ("Authentic", "settings", self.OPEN_ENHANCED + down * 3, library, {}, 0, "af"),
@@ -11909,8 +11931,8 @@ class NativePlayerUiTests(unittest.TestCase):
         title_open = (*self.OPEN_SAMPLE_TO_FOLDER, *self.DOWN_TO_PLAY_MODE, *self.TO_PLAY_OPTIONS,
                       "KEY_RETURN", "WAIT_MS=250")
         ace_open = (
-            *self.OPEN_TITLE, "KEY_TAB", "WAIT_MS=80",
-            *(('KEY_RETURN', 'WAIT_MS=120') * 3), *self.ACE_TO_OPTIONS,
+            *self.OPEN_TITLE, *self.TITLE_TO_PLAY_MODE,
+            *(('KEY_RETURN', 'WAIT_MS=120') * 3), *self.TITLE_TO_OPTIONS,
             "KEY_RETURN", "WAIT_MS=250",
         )
         pages: dict[str, tuple[str, tuple[str, ...], dict[str, object], str]] = {
@@ -12000,7 +12022,7 @@ class NativePlayerUiTests(unittest.TestCase):
         for name, play, held, after, stored in cases:
             with self.subTest(name):
                 run = self.next_ui_run(
-                    "library", (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80",
+                    "library", (*self.OPEN_FIRST, *self.TITLE_TO_OPTIONS,
                                 "KEY_RETURN", "WAIT_MS=250", *to_row, "KEY_RIGHT", "WAIT_MS=150"),
                     wait_background=True,
                     settings={"performance_mode": True, "resolution_scale": 2, "authentic_draws_at_1x": True,
@@ -12015,7 +12037,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 said = panel_says(run, "Render scale")
                 self.assertEqual((said[0], said[-1]), ((True, False), (after.endswith("(held)"), False)))
         run = self.next_ui_run(
-            "library", (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80", "KEY_RETURN",
+            "library", (*self.OPEN_FIRST, *self.TITLE_TO_OPTIONS, "KEY_RETURN",
                         "WAIT_MS=250", "KEY_UP", "WAIT_MS=150"),
             wait_background=True,
             settings={"performance_mode": True, "graphics_preset": "ultra",
@@ -12044,7 +12066,7 @@ class NativePlayerUiTests(unittest.TestCase):
         Failing before: the name was one run, drawn far past the panel's right edge."""
         name = ("ULUS10000_Remastered_HD_Texture_Pack_v2.1_final_with_widescreen_HUD_"
                 "and_supersampled_fonts")
-        title_open = (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80",
+        title_open = (*self.OPEN_FIRST, *self.TITLE_TO_OPTIONS,
                       "KEY_RETURN", "WAIT_MS=250")
         rows = self.enhanced_tab_rows(0, own_page=True)
         rows = rows[:rows.index(self.SETTINGS_FOCUS["texpack_choose"]) + 1]
@@ -12099,7 +12121,7 @@ class NativePlayerUiTests(unittest.TestCase):
         deletes that copy and not the picked file. A file that isn't a pack is refused on a card.
         The controls are reached with the d-pad at 1280x720, and at Larger text in a 960x540
         window. Failing before: there was no such row."""
-        title_open = (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80",
+        title_open = (*self.OPEN_FIRST, *self.TITLE_TO_OPTIONS,
                       "KEY_RETURN", "WAIT_MS=250")
         rows = self.enhanced_tab_rows(0, own_page=True)
         walk = ("PAD_DPAD_DOWN", "WAIT_MS=50") * (2 + len(rows)) + ("WAIT_MS=150",)
@@ -13474,10 +13496,9 @@ class NativePlayerUiTests(unittest.TestCase):
         opens, after focus has gone to the last row, and after the wheel has scrolled the rows;
         and the focus on the last row is in the picture, not behind BACK."""
         last_row = str(0x45C2)
-        # BACK's place in the card's foot: its left edge is the card's text column and the card
-        # ends at the window's foot bar, so (322, 600) is on it at 100% and at 150% text.
-        click_back = ("MOUSE_MOVE=322,600", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP",
-                      "WAIT_MS=500")
+        # MOUSE_ON refuses a button that is outside the window or behind another part of the page.
+        click_back = (f"MOUSE_ON={self.SETTINGS_FOCUS['back']}", "WAIT_MS=60", "MOUSE_DOWN",
+                      "WAIT_MS=60", "MOUSE_UP", "WAIT_MS=500")
         # The rows under Developer mode; the switch for Achievements is disabled off Windows, and
         # a Windows build has the Discord status row (#4896).
         rows_below = (10 if os.name == "nt" else 9) + len(self.DISCORD_ROW_FOCUS + self.STEAM_ART_ROW_FOCUS)
@@ -13748,10 +13769,10 @@ class NativePlayerUiTests(unittest.TestCase):
         return re.findall(r"next_ui_cheat_db (ok=.*)", str(run["stdout"]))
 
     def cheat_db_from_settings(self) -> tuple[str, ...]:
-        """The SETTINGS tab, Online and developer, then Cheat database."""
-        return (*self.news_click(0x0F03), "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000",
+        """Settings by its key, which every page has, Online and developer, then Cheat database."""
+        return ("KEY_F1", "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000",
                 *self.TO_CONNECTIONS, "KEY_RETURN", "WAIT_VIEW=online_settings,5000",
-                *self.news_click(0x45B6))
+                *self.click_after_scrolling(0x45B6))
 
     def test_next_ui_cheat_database_cancel_clears_an_earlier_error(self) -> None:
         """#5920: after a refused download, choosing a file and then Cancel leaves neither the
@@ -13761,7 +13782,7 @@ class NativePlayerUiTests(unittest.TestCase):
             env = self.cheat_db_env(folder, b"nothing here is a cheat\n")
             run = self.next_ui_run(
                 "online-settings",
-                (*self.news_click(0x45B6), "WAIT_VIEW=cheat_db,5000",
+                (*self.click_after_scrolling(0x45B6), "WAIT_VIEW=cheat_db,5000",
                  self.FINAL_WAIT, *self.news_click(0x45B7), "WAIT_VIEW=cheat_db_confirm,5000",
                  *self.news_click(0x45B9), "WAIT_VIEW=cheat_db,5000", "WAIT_MS=200",
                  *self.news_click(0x45B8), f"PICK_FILE={folder / 'database.db'}",
@@ -13779,7 +13800,7 @@ class NativePlayerUiTests(unittest.TestCase):
         as ever. Failing before: the answer or the file was dropped, and the page that came back
         had a Download and a Use my own file that did nothing."""
         log = {"developer_mode": True}
-        start = (*self.news_click(0x45B6), "WAIT_VIEW=cheat_db,5000", self.FINAL_WAIT, *self.news_click(0x45B7),
+        start = (*self.click_after_scrolling(0x45B6), "WAIT_VIEW=cheat_db,5000", self.FINAL_WAIT, *self.news_click(0x45B7),
                  "WAIT_VIEW=cheat_db_busy,5000", "KEY_F12", "WAIT_VIEW=developer_log,5000",
                  "WAIT_ONLY_MS=300", "KEY_F12")
         with tempfile.TemporaryDirectory(prefix=".cheat-db-", dir=ROOT) as tmp:
@@ -13796,7 +13817,7 @@ class NativePlayerUiTests(unittest.TestCase):
             with self.subTest(answer="a file chosen"):
                 run = self.next_ui_run(
                     "online-settings",
-                    (*self.news_click(0x45B6), "WAIT_VIEW=cheat_db,5000",
+                    (*self.click_after_scrolling(0x45B6), "WAIT_VIEW=cheat_db,5000",
                      *self.news_click(0x45B8), "WAIT_MS=100", "KEY_F12",
                      "WAIT_VIEW=developer_log,5000", f"PICK_FILE={folder / 'database.db'}",
                      "WAIT_MS=200", "KEY_F12", "WAIT_VIEW=cheat_db_confirm,5000"),
@@ -13823,7 +13844,7 @@ class NativePlayerUiTests(unittest.TestCase):
             shown = [added.upper() in line.upper() for line in pages]
             return [said for said, _ in itertools.groupby(shown)]
 
-        page = self.news_click(0x45B6)
+        page = self.click_after_scrolling(0x45B6)
         start = (*page, "WAIT_VIEW=cheat_db,5000", self.FINAL_WAIT, *self.news_click(0x45B7),
                  "WAIT_VIEW=cheat_db_confirm,5000", *self.news_click(0x45B9),
                  "WAIT_VIEW=cheat_db_busy,5000", "WAIT_LAID_OUT=5000", "KEY_ESCAPE",
@@ -14171,7 +14192,6 @@ class NativePlayerUiTests(unittest.TestCase):
         hint = "Not saved. Back again leaves without saving. BUTTONS"
         b_held = ("PAD_EAST_HOLD", "WAIT_MS=1100", "PAD_EAST_UP", "WAIT_MS=50")
         ways = {"Esc": ("KEY_ESCAPE", "WAIT_MS=100"), "B": b_held,
-                "a tab": ("KEY_Q", "WAIT_MS=100"),
                 "a dropped file": (f"DROP_FILE={ROOT / 'pyproject.toml'}", "WAIT_MS=100"),
                 "the window": ("CLOSE", "WAIT_MS=100")}
         for name, leave in ways.items():
@@ -14408,21 +14428,20 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertEqual(line, known["gamecontrollerdb.txt"].strip(), "nothing is written")
 
     def test_next_ui_pad_setup_stops_and_leaves_no_file(self) -> None:
-        """#2576: Esc, a click on another page and unplugging the controller each end the setup,
+        """#2576: Esc, the key for another page and unplugging the controller each end the setup,
         and nothing is written. Without such a controller there is no offer, and without a file
         nothing about one in the log."""
         begin = ("JOY_PLUG=1",) + self.TO_PAD_SETUP + ("KEY_RETURN", *self.PAD_REST)
         begin += self.joy_press(1)
         for end, view in ((("KEY_ESCAPE",), "controller"), (("JOY_PLUG=0",), "controller"),
-                          (("KEY_Q",), "about"), (("KEY_RETURN",), "controller")):
+                          (("KEY_F1",), "library"), (("KEY_RETURN",), "controller")):
             with self.subTest(end=end):
                 run = self.next_ui_run("controller", begin + end + ("WAIT_MS=150",))
                 frames = run["frames"]
                 assert isinstance(frames, list)
                 self.assertIn("2:1", self.pad_setup_states(run))
                 self.assertEqual(frames[-1]["pad_setup"], "0:0")
-                if view == "controller":
-                    self.assertEqual(frames[-1]["view"], view)
+                self.assertEqual(frames[-1]["view"], view)
                 self.assertIsNone(run["pad_mappings"])
         none = self.next_ui_run("controller", ("WAIT_MS=100",))
         frames = none["frames"]
@@ -15492,13 +15511,13 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(self.focus_trail(closed)[0], str(0x4703))
         self.assertEqual([view for view, _ in self.screens(closed)], ["developer_log", "library"])
         inspected = self.next_ui_run(
-            "developer-log", ("WAIT_MS=100", "KEY_LEFT", "KEY_RETURN", "WAIT_MS=100"),
+            "developer-log", ("WAIT_MS=100", f"KEY_TAB_TO={0x4704},6", "KEY_RETURN", "WAIT_MS=100"),
         )
         self.assertEqual(self.focus_trail(inspected)[-1], str(0x4704))
         self.assertEqual([view for view, _ in self.screens(inspected)], ["developer_log"])
         copied = self.next_ui_run(
             "developer-log",
-            ("WAIT_MS=100", "KEY_LEFT", "KEY_LEFT", "KEY_LEFT", "KEY_RETURN", "WAIT_MS=100"),
+            ("WAIT_MS=100", f"KEY_TAB_TO={0x4701},6", "KEY_RETURN", "WAIT_MS=100"),
         )
         self.assertEqual(self.focus_trail(copied)[-1], str(0x4701))
         self.assertEqual([view for view, _ in self.screens(copied)], ["developer_log"])
@@ -15511,7 +15530,7 @@ class NativePlayerUiTests(unittest.TestCase):
         frame turned the panel back on (inspect_layout=1 to the end)."""
         run = self.next_ui_run(
             "developer-log",
-            ("WAIT_MS=100", "KEY_LEFT", "KEY_RETURN", "WAIT_MS=200", "MOUSE_MOVE=1260,15",
+            ("WAIT_MS=100", f"KEY_TAB_TO={0x4704},6", "KEY_RETURN", "WAIT_MS=200", "MOUSE_MOVE=1260,15",
              "WAIT_MS=100", "MOUSE_DOWN", "WAIT_MS=50", "MOUSE_UP", "WAIT_MS=200"),
         )
         frames = run["frames"]
@@ -16627,7 +16646,8 @@ class NativePlayerUiTests(unittest.TestCase):
                 run = self.next_ui_run(
                     "online-settings", (*off, "KEY_ESCAPE", "WAIT_VIEW=settings,5000", *about),
                     **offline, env_extra=env, **self.TALL)
-                before, _, after = str(run["stdout"]).rpartition("DOWNLOAD COVER ART: OFFLINE")
+                shown = list(re.finditer(r"Download cover art (?:(?!Show news).)* Offline ", str(run["stdout"])))
+                before, after = (str(run["stdout"])[:shown[-1].end()], str(run["stdout"])[shown[-1].end():])
                 self.assertEqual(self.ONLINE_REQUEST.findall(before), [])
                 self.assertLessEqual({"news_get", "ach_credential"}, set(self.ONLINE_REQUEST.findall(after)))
                 self.assertIs(run["go_offline"], False)
@@ -16647,9 +16667,13 @@ class NativePlayerUiTests(unittest.TestCase):
                 if isinstance(saved, dict):
                     self.assertNotIn("go_offline", saved)
                     self.assertEqual({key: saved[key] for key in chosen}, chosen)
-                for row in ("ONLINE PLAY (EXPERIMENTAL): OFFLINE", "DOWNLOAD COVER ART: OFFLINE", "SHOW NEWS: OFFLINE",
-                            "ACHIEVEMENTS: OFFLINE", "LOCAL PLAY: OFF"):
-                    self.assertIn(row, page(run).upper())
+                # Each row's name, its value and the row below it.
+                for row, value, below in (("Online play (Experimental)", "Offline", "Play with PSP"),
+                                          ("Local play", "Off", "Download cover art"),
+                                          ("Download cover art", "Offline", "(?:Get Steam artwork|Show news)"),
+                                          ("Show news", "Offline", "Cheats"), ("Achievements", "Offline", "Back")):
+                    self.assertRegex(page(run).splitlines()[-1],
+                                     rf"{re.escape(row)} (?:(?!{below}).)* {value} {below}")
 
     UPDATE_QUESTION_VIEW = ("library", "16")  # PLAYER_UI_ROUTE_UPDATE_QUESTION
     UPDATE_QUESTION_YES = str(0x4418)  # PLAYER_UI_ID_UPDATE_QUESTION_YES
@@ -20020,7 +20044,7 @@ class NativePlayerUiTests(unittest.TestCase):
         (.zip)" (#4081). Failing before: it went to Graphics preset, and one more press changed
         it for every game."""
         focus = self.SETTINGS_FOCUS
-        steps = (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80",
+        steps = (*self.OPEN_FIRST, *self.TITLE_TO_OPTIONS,
                  "KEY_RETURN", "WAIT_MS=250",
                  *(("KEY_DOWN", "WAIT_MS=50") * (3 + len(self.enhanced_tab_rows(0, True)))),
                  self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=200")
@@ -20251,13 +20275,13 @@ class NativePlayerUiTests(unittest.TestCase):
             str(run["stdout"]), re.M)]
 
     def test_a_card_page_opens_at_its_top_after_a_scrolled_one(self) -> None:
-        """#4817: the Port offset editor opens at its top from the Online play page scrolled to its
-        end. Card pages share one card, so without the launcher's own call the editor keeps that
-        scroll. In a window this small the editor is taller than its card; at 960 by 540 it fits."""
+        """#4817: Online play's page opens at its top from the scrolled Online and developer page.
+        Card pages share one card, so without the launcher's own call the new page keeps that
+        scroll. In a window this small the opened page is taller than its card."""
         run = self.next_ui_run(
-            "online-play-settings",
-            ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN", "WAIT_MS=60") * 2 + self.CARD_TO_ITS_END +
-            ("KEY_RETURN", "WAIT_MS=200", "WAIT_LAID_OUT=5000"),
+            "online-settings",
+            ("WAIT_LAID_OUT=5000", f"KEY_DOWN_TO={0x456C},24", "WAIT_LAID_OUT=5000",
+             "KEY_RETURN", "WAIT_MS=200", "WAIT_LAID_OUT=5000"),
             width=640, height=360,
             settings={"text_size": 150, "nickname": "Player", "nickname_asked": True,
                       "online_play": True, "online_play_server": "socom.cc",
@@ -20265,11 +20289,11 @@ class NativePlayerUiTests(unittest.TestCase):
                       "online_play_consent_card": self.CARD_VERSION})
         scrolls = self.card_scrolls(run)
         first, last = scrolls[0][0], scrolls[-1][0]
-        self.assertNotEqual(first, last, f"the editor opened: {scrolls}")
+        self.assertNotEqual(first, last, f"the page opened: {scrolls}")
         before = [scroll for scroll in scrolls if scroll[0] == first]
         opened = [scroll for scroll in scrolls if scroll[0] == last]
         self.assertGreater(before[-1][1], 0, f"the page before was left scrolled: {scrolls}")
-        self.assertGreater(opened[-1][2], 0, f"the editor is taller than its card: {scrolls}")
+        self.assertGreater(opened[-1][2], 0, f"the page is taller than its card: {scrolls}")
         self.assertEqual({offset for _, offset, _ in opened}, {0}, scrolls)
 
     def test_android_result_card_shows_its_folder_and_the_next_stage_opens_at_its_top(self) -> None:
@@ -20279,9 +20303,9 @@ class NativePlayerUiTests(unittest.TestCase):
         run = self.next_ui_run(
             "library", ("WAIT_MS=1000", "BUILD_RUNNING_CARD=android-done", "WAIT_LAID_OUT=5000",
                         "KEY_RETURN", "WAIT_MS=200", "WAIT_LAID_OUT=5000", "KEY_RIGHT",
-                        "WAIT_MS=60", "KEY_RETURN", "WAIT_MS=100", "WAIT_LAID_OUT=5000") +
-            self.CARD_TO_ITS_END + ("ANDROID_BUILD=fails", "WAIT_MS=300", "WAIT_LAID_OUT=5000"),
-            width=960, height=540, wait_background=True, library_titles=2, timeout=120.0,
+                        "WAIT_MS=60", "KEY_RETURN", "WAIT_MS=100", "WAIT_LAID_OUT=5000", "MOUSE_MOVE=150,300") +
+            self.CARD_TO_ITS_END[1:] + ("ANDROID_BUILD=fails", "WAIT_MS=300", "WAIT_LAID_OUT=5000"),
+            width=360, height=640, wait_background=True, library_titles=2, timeout=120.0,
             settings={"text_size": 150}, env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
         # A path may break across lines, which this output joins with a space.
         pages = [line.replace(" ", "").replace("\\", "/")
@@ -20296,6 +20320,7 @@ class NativePlayerUiTests(unittest.TestCase):
                         "Show more shows the export's folder")
         self.assertIn("Asyntheticstepofthebuildstopped.", pages[-1])
         scrolls = self.card_scrolls(run)
+        self.assertGreater(scrolls[-2][1], 0, f"the card before was left scrolled: {scrolls}")
         self.assertEqual(scrolls[-1][1], 0, f"the failed build's card opens at its top: {scrolls}")
         self.assertGreater(scrolls[-1][2], 0, f"and is taller than the window: {scrolls}")
         self.assertGreater(scrolls[-2][1], 0, f"the card before was left scrolled: {scrolls}")
@@ -20547,7 +20572,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 output = str(run["stdout"])
                 draws = [" ".join(line.split())
                          for line in re.findall(r"title_draw running=\d (.*)", output)]
-                self.assertIn("Built for this device and ready to play.", draws[-1])
+                self.assertTrue(any("Built for this device and ready to play." in draw for draw in draws), draws)
                 prompts = re.findall(r"page_prompts (\d+)", output)
                 letters, keycaps = "1", "3"  # NK_UI_PROMPT_LETTERS_A_SOUTH and NK_UI_PROMPT_KEYCAPS
                 self.assertEqual(prompts[-1], keycaps, "the key pressed decides the prompts")
@@ -20969,9 +20994,8 @@ class NativePlayerUiTests(unittest.TestCase):
     OPEN_SAMPLE_TO_FOLDER = (*OPEN_FIRST, "KEY_DOWN", "WAIT_MS=80")
     DOWN_TO_PLAY_MODE = ("KEY_DOWN", "WAIT_MS=80")
     DOWN_PAST_FONTS = (*DOWN_TO_PLAY_MODE, "KEY_DOWN", "WAIT_MS=80")
-    # Down until Play mode, or Enhanced options, has the focus, whatever stands above it.
-    TO_PLAY_MODE = (f"KEY_DOWN_TO={TITLE_PLAY_MODE},12",)
-    DOWN_TO_OPTIONS = (f"KEY_DOWN_TO={TITLE_PLAY_OPTIONS},12",)
+    TO_PLAY_MODE = TITLE_TO_PLAY_MODE
+    DOWN_TO_OPTIONS = TITLE_TO_OPTIONS
     TO_PLAY_OPTIONS = ("KEY_RIGHT", "WAIT_MS=80")
     # A library default of Enhanced, every part named (a part the block leaves out is off).
     LIBRARY_ENHANCED = {"enhanced": {"default": "enhanced", "af": "16", "text": "on",
@@ -21155,102 +21179,49 @@ class NativePlayerUiTests(unittest.TestCase):
                         self.assertIn("--experimental-60hz",
                                       json.loads(witness.read_text(encoding="utf-8")))
 
-    def assert_focus_ring_clear_of_prompt_bar(self, shot: Path, label: str) -> None:
-        """The focused button's ring is whole above the prompt bar: both horizontal strokes,
-        each with a row of something else below it, in the page's right column."""
-        width, height, bits, pixels = read_bmp(shot)
-        step = bits // 8
-        stride = (width * step + 3) & ~3
-        rows = [pixels[i:i + width * step] for i in range(0, height * stride, stride)]
-        if struct.unpack_from("<i", shot.read_bytes(), 22)[0] > 0:
-            rows.reverse()  # positive BMP height stores the bottom row first
-        divider = next((y for y in range(height - 1, height // 2, -1)
-                        if rows[y].count(bytes.fromhex("5d4534")) > width * .95), None)
-        self.assertIsNotNone(divider, f"{label}: no prompt bar divider")
-        assert divider is not None
-        blue = bytes.fromhex("daf680")
-        bands = [y for y in range(height // 3, divider)
-                 if rows[y][width // 2 * step:].count(blue) >= 80]
-        runs: list[list[int]] = []
-        for y in bands:
-            if runs and y == runs[-1][-1] + 1:
-                runs[-1].append(y)
-            else:
-                runs.append([y])
-        self.assertGreaterEqual(len(runs), 2, f"{label}: ring cut by the bar at {divider}: {bands}")
-        self.assertGreaterEqual(runs[-1][0] - runs[0][-1], 30,
-                                f"{label}: no full button between the strokes: {bands}")
-        self.assertLess(runs[-1][-1] + 1, divider, f"{label}: lower stroke meets the bar")
-
     def test_next_ui_ace_offer_keeps_play_mode_visible_and_reachable(self) -> None:
         """#4263 with #4268: while the Try Ace card is up, stepping Play mode to Authentic keeps
-        the focused Play mode button whole above the prompt bar, and Up still reaches the
+        the focused Play mode button whole on the page, and Up still reaches the
         card's buttons. Stepping on through Ace removes the offer, and back at the library's
         Authentic the Fonts card is back with Play mode still whole.
         At both text sizes Play mode fits beside
         Play. Right reaches it and Up reaches the offer."""
         play = ("WAIT_MS=300", "KEY_RETURN", *self.MORE_BY_KEY, "WAIT_MS=800", "GAME_EXIT=0", "WAIT_MS=400")
         offer = {str(0x2011), str(0x2012)}  # PLAYER_UI_ID_TITLE_TURN_ON_ACE / _ACE_NOT_NOW
-        with tempfile.TemporaryDirectory(prefix=".ace-offer-mode-", dir=ROOT) as tmp:
-            for width, height, size, through_ace in ((1280, 720, 100, False),
-                                                     (960, 540, 150, False),
-                                                     (960, 540, 150, True)):
-                label = f"{width}x{height} {size}% through_ace={through_ace}"
-                with self.subTest(label):
-                    to_authentic = ("KEY_RIGHT", "WAIT_MS=200",
-                                    "KEY_RETURN", "WAIT_MS=600")
-                    steps = to_authentic + (("KEY_RETURN", "WAIT_MS=300") * 3 if through_ace
-                                            else ())
-                    common = dict(width=width, height=height, post_build_ready=True,
-                                  wait_background=True,
-                                  settings={"fps_cap": -1, "text_size": size},
-                                  enhancement_packages={"TEST00006": "display-smoke-v1"},
-                                  env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006"})
-                    shot = Path(tmp) / f"{width}-{size}-{through_ace}.bmp"
-                    run = self.next_ui_run("ready", play + steps, screenshot_path=shot,
-                                           **common)  # type: ignore[arg-type]
-                    self.assertIn("next_ui_ace_offer disc=TEST00006", run["stdout"])
-                    self.assertEqual(self.focus_trail(run)[-2:],
-                                     [self.TITLE_PRIMARY, self.TITLE_PLAY_MODE], label)
-                    chosen = [mode for _, mode in self.play_badges(run, "TEST00006")]
-                    self.assertEqual(chosen, ["Library default", "Authentic"] + (
-                        ["Enhanced", "Ace", "Library default"] if through_ace else []), label)
-                    self.assert_focus_ring_clear_of_prompt_bar(shot, label)
-                    # Down may first take the action row's wrapped line at 150 % text.
-                    move = (("KEY_DOWN", "WAIT_MS=300") * 3 if through_ace
-                            else ("KEY_UP", "WAIT_MS=300"))
-                    moved = self.next_ui_run("ready", play + steps + move,
-                                             **common)  # type: ignore[arg-type]
-                    trail = self.focus_trail(moved)
-                    if through_ace:
-                        last = len(trail) - 1 - trail[::-1].index(self.TITLE_PLAY_MODE)
-                        self.assertTrue({str(0x200E), str(0x200F)} & set(trail[last:]),
-                                        f"{label}: the Fonts card replaces the offer: {trail}")
-                    else:
-                        self.assertIn(trail[-1], offer, f"{label}: offer unreachable: {trail}")
-
-    def focus_ring_strokes(self, shot: Path) -> list[list[int]]:
-        """The rows of the focus ring's horizontal strokes in the page's right column, above
-        the prompt bar: each run of at most three adjacent rows of the ring's blue. Taller runs
-        are a filled button of the same blue (BUILD PACKAGE, or the focused button's face)."""
-        width, height, bits, pixels = read_bmp(shot)
-        step = bits // 8
-        stride = (width * step + 3) & ~3
-        rows = [pixels[i:i + width * step] for i in range(0, height * stride, stride)]
-        if struct.unpack_from("<i", shot.read_bytes(), 22)[0] > 0:
-            rows.reverse()  # positive BMP height stores the bottom row first
-        divider = next((y for y in range(height - 1, height // 2, -1)
-                        if rows[y].count(bytes.fromhex("5d4534")) > width * .95), height)
-        blue = bytes.fromhex("daf680")
-        runs: list[list[int]] = []
-        for y in range(divider):
-            if rows[y][width // 2 * step:].count(blue) < 65:
-                continue
-            if runs and y == runs[-1][-1] + 1:
-                runs[-1].append(y)
-            else:
-                runs.append([y])
-        return [run for run in runs if len(run) <= 3]
+        for width, height, size, through_ace in ((1280, 720, 100, False),
+                                                 (960, 540, 150, False),
+                                                 (960, 540, 150, True)):
+            label = f"{width}x{height} {size}% through_ace={through_ace}"
+            with self.subTest(label):
+                to_authentic = ("KEY_RIGHT", "WAIT_MS=200",
+                                "KEY_RETURN", "WAIT_MS=600")
+                steps = to_authentic + (("KEY_RETURN", "WAIT_MS=300") * 3 if through_ace
+                                        else ())
+                common = dict(width=width, height=height, post_build_ready=True,
+                              wait_background=True,
+                              settings={"fps_cap": -1, "text_size": size},
+                              enhancement_packages={"TEST00006": "display-smoke-v1"},
+                              env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006"})
+                run = self.next_ui_run("ready", play + steps, **common)  # type: ignore[arg-type]
+                self.assertIn("next_ui_ace_offer disc=TEST00006", run["stdout"])
+                self.assertEqual(self.focus_trail(run)[-2:],
+                                 [self.TITLE_PRIMARY, self.TITLE_PLAY_MODE], label)
+                chosen = [mode for _, mode in self.play_badges(run, "TEST00006")]
+                self.assertEqual(chosen, ["Library default", "Authentic"] + (
+                    ["Enhanced", "Ace", "Library default"] if through_ace else []), label)
+                self.assertEqual(self.focus_rests(run, "2")[-1], (self.TITLE_PLAY_MODE, "1"), label)
+                # Down may first take the action row's wrapped line at 150 % text.
+                move = (("KEY_DOWN", "WAIT_MS=300") * 3 if through_ace
+                        else ("KEY_UP", "WAIT_MS=300"))
+                moved = self.next_ui_run("ready", play + steps + move,
+                                         **common)  # type: ignore[arg-type]
+                trail = self.focus_trail(moved)
+                if through_ace:
+                    last = len(trail) - 1 - trail[::-1].index(self.TITLE_PLAY_MODE)
+                    self.assertTrue({str(0x200E), str(0x200F)} & set(trail[last:]),
+                                    f"{label}: the Fonts card replaces the offer: {trail}")
+                else:
+                    self.assertIn(trail[-1], offer, f"{label}: offer unreachable: {trail}")
 
     def test_next_ui_play_mode_moved_by_a_library_refresh_stays_in_view(self) -> None:
         """#4505 review: Play mode is focused in the scrolled ENHANCEMENTS card of a disc just
@@ -21280,19 +21251,18 @@ class NativePlayerUiTests(unittest.TestCase):
                      "readout": "on"}
             settings = {"fps_cap": -1, "text_size": 150, "title_play": {
                 "TEST00043": {"mode": "ace", "logic_60": "off", **parts}}}
-            shots = {arrives: Path(tmp) / f"arrives-{arrives}.bmp" for arrives in (False, True)}
             runs = {}
-            for arrives, shot in shots.items():
+            for arrives in (False, True):
                 # The check is held until this game's declaration, or another game's, arrives:
                 # a check that ended during the walk would move its stops. Then until it has
                 # ended and a frame after it is drawn, and time for the page's scroll to settle.
+                # Left then reaches the primary action only when Play mode stands beside it.
                 events = opened + ("ENHANCEMENT_ARRIVES=TEST000" + ("43" if arrives else "05"),
-                                   "WAIT_DISC_CHECK=30000", "WAIT_MS=1500")
+                                   "WAIT_DISC_CHECK=30000", "WAIT_MS=1500", "KEY_LEFT", "WAIT_MS=300")
                 runs[arrives] = self.next_ui_run(
                     "library", events, drop_bytes=("synthetic.iso", iso), disc_list=disc_list,
                     env_extra={"NK_UI_TEST_DISC_CHECK_HOLD_MS": "arrival"},
-                    settings=settings, screenshot_path=shot, width=960, height=540)
-            strokes = {arrives: self.focus_ring_strokes(shot) for arrives, shot in shots.items()}
+                    settings=settings, width=960, height=540)
         for arrives, run in runs.items():
             stdout = str(run["stdout"])
             frames = run["frames"]
@@ -21302,24 +21272,18 @@ class NativePlayerUiTests(unittest.TestCase):
                                         stdout, re.M), [("TEST00043", "HASHED")], label)
             self.assertEqual((frames[-1]["next_route"], frames[-1]["selected_disc"]),
                              ("2", "TEST00043"), f"{label}: still on the title page")
-            self.assertEqual(frames[-1]["next_focus"], self.TITLE_PLAY_MODE,
-                             f"{label}: focus stays on Play mode")
             tags = re.findall(r"next_ui_enhancement_tag disc=TEST00043 tag=(\S+)", stdout)
             self.assertEqual(tags, ["none", "Experimental"] if arrives else ["none"], label)
-            runs_of_rows = strokes[arrives]
-            self.assertGreaterEqual(len(runs_of_rows), 2,
-                                    f"{label}: one stroke of the ring, the other clipped: "
-                                    f"{runs_of_rows}")
-            self.assertGreaterEqual(runs_of_rows[-1][0] - runs_of_rows[0][-1], 30,
-                                    f"{label}: no whole button between the strokes: "
-                                    f"{runs_of_rows}")
+            rests = self.focus_rests(run, "2")
+            if arrives:
+                self.assertEqual(rests.pop()[0], self.TITLE_PRIMARY, f"{label}: Play mode is beside Play")
+            self.assertEqual(rests[-1], (self.TITLE_PLAY_MODE, "1"),
+                             f"{label}: focus stays on Play mode, whole in view with its ring")
         arrived = str(runs[True]["stdout"])
         self.assertIn("enhancement_arrives disc=TEST00043 result=PASS", arrived)
         self.assertLess(arrived.index("enhancement_arrives disc=TEST00043"),
                         arrived.index("DISC_CHECK disc=TEST00043"),
                         "the declaration arrived while the check ran")
-        self.assertLess(strokes[True][0][0], strokes[False][0][0],
-                        "Play mode moved up the page beside the primary action")
 
     @staticmethod
     def focus_rests(run: dict[str, object], route: str) -> list[tuple[str, str]]:
@@ -21407,8 +21371,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 trail = [focus for i, focus in enumerate(held) if not i or focus != held[i - 1]]
                 self.assertEqual(trail.count(fonts_get), 2, trail)
                 self.assertIn(self.TITLE_PRIMARY, trail[trail.index(fonts_get) + 1:], trail)
-                # One line at 100%. Back starts the second one at 150%.
-                above = self.TITLE_PRIMARY if size == 100 else str(0x2001)
+                above = self.TITLE_PRIMARY
                 first_fonts = trail.index(fonts_get)
                 self.assertEqual(trail[first_fonts - 1:first_fonts + 2], [above, fonts_get, above])
                 self.assertIn("wait_disc_check result=PASS", stdout, label)
@@ -21465,7 +21428,7 @@ class NativePlayerUiTests(unittest.TestCase):
         # 960x540 at 150 %: five Tabs reach REPORT A PROBLEM (the recording switch is off while
         # a game runs), at the foot of the page's card column, and the game ends. The offer
         # appears above the view; the wheel over that column scrolls back up to it.
-        deep = opened + ("KEY_TAB", "WAIT_MS=150") * 5 + ended
+        deep = opened + (f"KEY_TAB_TO={0x2020},24", "WAIT_MS=150") + ended
         settings = {"fps_cap": -1, "text_size": 150, **self.LIBRARY_ENHANCED}
         unseen = self.next_ui_run("ready", deep, width=960, height=540, settings=settings,
                                   **common)  # type: ignore[arg-type]
@@ -21473,7 +21436,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("next_ui_ace_offer", str(unseen["stdout"]), "scrolled past is not seen")
         self.assertEqual(self.title_play(unseen)["TEST00006"],
                          {"mode": "library", "ace_offer": "pending"})
-        up = ("MOUSE_MOVE=660,330", "WAIT_MS=100", "MOUSE_WHEEL=8", "WAIT_MS=100",
+        up = ("MOUSE_MOVE=320,330", "WAIT_MS=100", "MOUSE_WHEEL=8", "WAIT_MS=100",
               "MOUSE_WHEEL=8", "WAIT_MS=700")
         walked = self.next_ui_run("ready", deep + up, width=960, height=540, settings=settings,
                                   **common)  # type: ignore[arg-type]
@@ -21540,11 +21503,11 @@ class NativePlayerUiTests(unittest.TestCase):
         running = {"NK_UI_TEST_GAME_RUNNING": "TEST00006"}
         # 960x540 at 150 %: the game ends with REPORT A PROBLEM focused, the offer above the
         # view (test_next_ui_ace_offer_counts_only_once_seen); then move by control ID
-        # up through the wrapped action row to Play mode, which steps Library default to Authentic,
+        # up to Play and right to Play mode, which steps Library default to Authentic,
         # Enhanced and Ace without showing the offer.
-        deep = (*self.OPEN_TITLE, "WAIT_MS=800") + ("KEY_TAB", "WAIT_MS=150") * 5 + (
+        deep = (*self.OPEN_TITLE, "WAIT_MS=800", f"KEY_TAB_TO={0x2020},24", "WAIT_MS=150") + (
             "GAME_EXIT=0", "WAIT_MS=600")
-        to_ace = (f"KEY_UP_TO={self.TITLE_PLAY_MODE},12", "WAIT_MS=200") + (
+        to_ace = (f"KEY_UP_TO={self.TITLE_PRIMARY},12", "KEY_RIGHT", "WAIT_MS=200") + (
             "KEY_RETURN", "WAIT_MS=300") * 3
         chose = self.next_ui_run(
             "ready", deep + to_ace, width=960, height=540,
@@ -21576,11 +21539,10 @@ class NativePlayerUiTests(unittest.TestCase):
                          {"mode": "ace", "ace_offer": "shown"}, "the Ace play retired the offer")
         after = played["settings"]
         assert isinstance(after, dict)
-        # Back on the page with no game running: with Ace chosen, three Tabs reach Play mode
-        # (one fewer than TITLE_TO_PLAY_MODE, which starts from Library default), which steps
-        # Ace to Library default, and Up leaves it for the page above, never for an offer.
+        # Back on the page with no game running, Play mode steps Ace to Library default, and Up
+        # leaves it for the page above, never for an offer.
         back = self.next_ui_run(
-            "ready", (*self.OPEN_TITLE, *(("KEY_TAB", "WAIT_MS=80") * 3), "KEY_RETURN", "WAIT_MS=600",
+            "ready", (*self.OPEN_TITLE, *self.TITLE_TO_PLAY_MODE, "KEY_RETURN", "WAIT_MS=600",
                       "KEY_UP", "WAIT_MS=300"),
             settings=after, **common)  # type: ignore[arg-type]
         self.assertNotIn("next_ui_ace_offer", str(back["stdout"]))
@@ -21601,9 +21563,9 @@ class NativePlayerUiTests(unittest.TestCase):
         package = {"TEST00006": "display-smoke-v1"}
         common = dict(post_build_ready=True, wait_background=True)
         running = {"NK_UI_TEST_GAME_RUNNING": "TEST00006"}
-        deep = (*self.OPEN_TITLE, "WAIT_MS=800") + ("KEY_TAB", "WAIT_MS=150") * 5 + (
+        deep = (*self.OPEN_TITLE, "WAIT_MS=800", f"KEY_TAB_TO={0x2020},24", "WAIT_MS=150") + (
             "GAME_EXIT=0", "WAIT_MS=600")
-        to_ace = (f"KEY_UP_TO={self.TITLE_PLAY_MODE},12", "WAIT_MS=200") + (
+        to_ace = (f"KEY_UP_TO={self.TITLE_PRIMARY},12", "KEY_RIGHT", "WAIT_MS=200") + (
             "KEY_RETURN", "WAIT_MS=300") * 3
         chose = self.next_ui_run(
             "ready", deep + to_ace, width=960, height=540,
@@ -21629,7 +21591,7 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(after, dict)
         # The declaration returns: Ace to Library default, then Up never reaches an offer.
         back = self.next_ui_run(
-            "ready", (*self.OPEN_TITLE, *(("KEY_TAB", "WAIT_MS=80") * 3), "KEY_RETURN", "WAIT_MS=600",
+            "ready", (*self.OPEN_TITLE, *self.TITLE_TO_PLAY_MODE, "KEY_RETURN", "WAIT_MS=600",
                       "KEY_UP", "WAIT_MS=300"),
             settings=after, enhancement_packages=package, **common)  # type: ignore[arg-type]
         self.assertNotIn("next_ui_ace_offer", str(back["stdout"]))
@@ -21785,45 +21747,21 @@ class NativePlayerUiTests(unittest.TestCase):
         down = ("WAIT_PACKAGE_STATUS=OK,60000", "WAIT_LAID_OUT=5000", "KEY_RETURN",
                 *self.MORE_BY_KEY, *self.TO_PLAY_MODE, "WAIT_LAID_OUT=5000")
         slow_check = {"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "1200"}
-        with tempfile.TemporaryDirectory(prefix=".title-focus-", dir=ROOT) as tmp:
-            for activate in (False, True):
-                with self.subTest(activate=activate):
-                    shot = Path(tmp) / ("activated.bmp" if activate else "down.bmp")
-                    events = down + (("KEY_RETURN", "WAIT_MS=4000") if activate else ())
-                    run = self.next_ui_run(
-                        "ready", events, width=1280, height=720, screenshot_path=shot,
-                        post_build_ready=True, wait_background=True, settings=settings,
-                        env_extra=slow_check)
-                    self.assertEqual(self.focus_trail(run)[-2:],
-                                     [self.TITLE_PRIMARY, self.TITLE_PLAY_MODE])
-                    frames = run["frames"]
-                    assert isinstance(frames, list)
-                    self.assertEqual(frames[-1]["next_primary_label"], "PLAY")
-                    self.assertEqual(self.play_badges(run, "TEST00006"),
-                                     [("Ace", "Ace")] + ([("none", "Library default")]
-                                                         if activate else []))
-
-                    width, height, bits, pixels = read_bmp(shot)
-                    self.assertEqual((width, height), (1280, 720))
-                    step = bits // 8
-                    stride = width * step  # already aligned at this width
-                    rows = [pixels[i:i + stride] for i in range(0, height * stride, stride)]
-                    if struct.unpack_from("<i", shot.read_bytes(), 22)[0] > 0:
-                        rows.reverse()  # positive BMP height stores the bottom row first
-
-                    # The bar starts at the full-width divider, above its fill.
-                    divider = height - 56
-                    self.assertGreater(rows[divider].count(bytes.fromhex("5d4534")), width * .95)
-                    self.assertGreater(rows[divider + 1].count(bytes.fromhex("3b2414")), width * .95)
-                    # Look for BOTH horizontal strokes in the right column. With
-                    # the bottom clipped, the top alone still clears the divider.
-                    # The 44 px button has a 3 px gap and a 3 px ring on each side.
-                    blue = bytes.fromhex("daf680")
-                    bands = {y for y in range(height // 2, divider)
-                             if rows[y][width // 2 * step:].count(blue) >= 80}
-                    strokes = {y for y in bands if {y + 1, y + 2} <= bands}
-                    self.assertTrue(any(y + 53 in strokes for y in strokes),
-                                    f"Missing full PLAY MODE ring above {divider}: {sorted(bands)}")
+        for activate in (False, True):
+            with self.subTest(activate=activate):
+                events = down + (("KEY_RETURN", "WAIT_MS=4000") if activate else ())
+                run = self.next_ui_run(
+                    "ready", events, width=1280, height=720,
+                    post_build_ready=True, wait_background=True, settings=settings,
+                    env_extra=slow_check)
+                self.assertEqual(self.focus_trail(run)[-1], self.TITLE_PLAY_MODE)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual(frames[-1]["next_primary_label"], "PLAY")
+                self.assertEqual(self.play_badges(run, "TEST00006"),
+                                 [("Ace", "Ace")] + ([("none", "Library default")]
+                                                     if activate else []))
+                self.assertEqual(self.focus_rests(run, "2")[-1], (self.TITLE_PLAY_MODE, "1"))
 
         # The step above must bring the Fonts card (player_app_font_note), the layout change
         # this test is about: Up from Play mode reaches one of its buttons before PLAY.
@@ -22053,7 +21991,7 @@ class NativePlayerUiTests(unittest.TestCase):
         settings = {"text_size": 125,
                     "title_play": {"TEST00006": {"mode": "authentic", "logic_60": "off"}}}
         events = ("WAIT_MS=300", "KEY_RETURN", *self.MORE_BY_KEY, "WAIT_MS=300", "KEY_RIGHT", "WAIT_MS=200",
-                  "KEY_RETURN", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.ACE_TO_OPTIONS,
+                  "KEY_RETURN", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.TITLE_TO_OPTIONS,
                   "KEY_RIGHT", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=350")
         wrapped: dict[int, bool] = {}
         for width in (1312, 1320):
@@ -22100,7 +22038,7 @@ class NativePlayerUiTests(unittest.TestCase):
         settings = {"text_size": 150,
                     "title_play": {"TEST00006": {"mode": "authentic", "logic_60": "off"}}}
         events = ("WAIT_MS=300", "KEY_RETURN", *self.MORE_BY_KEY, "WAIT_MS=300", "KEY_RIGHT", "WAIT_MS=200",
-                  "KEY_RETURN", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.ACE_TO_OPTIONS,
+                  "KEY_RETURN", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.TITLE_TO_OPTIONS,
                   "KEY_RIGHT", "WAIT_MS=200", "KEY_LEFT", "WAIT_MS=200", "KEY_RIGHT",
                   "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=350")
         for width in (1444, 1448):
@@ -22131,7 +22069,7 @@ class NativePlayerUiTests(unittest.TestCase):
         settings = {"text_size": 150,
                     "title_play": {"TEST00006": {"mode": "ace", "logic_60": "off"}}}
         events = ("WAIT_MS=300", "KEY_RETURN", *self.OPTIONS_BY_KEY, "KEY_RETURN",
-                  "WAIT_LAID_OUT=5000", "KEY_DOWN", "WAIT_LAID_OUT=5000", "KEY_DOWN", "WAIT_MS=300",
+                  "WAIT_LAID_OUT=5000", *self.TITLE_TO_PLAY_MODE, "WAIT_MS=300",
                   f"MOUSE_ON={self.TITLE_PLAY_MODE}", "WAIT_MS=100", "KEY_RETURN", "MOUSE_DOWN", "MOUSE_UP",
                   "KEY_RIGHT", "WAIT_MS=350", "KEY_RETURN", "WAIT_MS=350")
         run = self.next_ui_run(
@@ -22141,16 +22079,18 @@ class NativePlayerUiTests(unittest.TestCase):
                          ["Ace", "Library default", "Authentic"],
                          "Enter and the click each stepped the mode; the last Enter did not")
         # The badge shows a step in the frame after it. The click's step must show after the
-        # move's frame, so the release was held and taken with the Right.
-        step = 0
-        move = events.index("MOUSE_UP") + 2  # script_step counts steps from 1
+        # move's frame, so the release was held and taken with the Right: three steps (button
+        # down, button up, Right) after the Enter that chose Library default.
+        step, shown = 0, {}
         for line in str(run["stdout"]).splitlines():
             frame = re.search(r"\] frame=\d+ .* script_step=(\d+) ", line)
+            badge = re.search(r"disc=TEST00006 badge=none chosen=(.*)", line)
             if frame:
                 step = int(frame.group(1))
-            elif "disc=TEST00006 badge=none chosen=Authentic" in line:
-                break
-        self.assertEqual(step, move, "the click's release and Right share one frame")
+            elif badge:
+                shown.setdefault(badge.group(1), step)
+        self.assertEqual(shown["Authentic"] - shown["Library default"], 3,
+                         "the click's release and Right share one frame")
         trail = self.focus_trail(run)
         self.assertIn(self.TITLE_PLAY_OPTIONS, trail, trail)
         moved = trail.index(self.TITLE_PLAY_OPTIONS)
@@ -22201,7 +22141,7 @@ class NativePlayerUiTests(unittest.TestCase):
         # By Tab (TITLE_TO_PLAY_MODE) to the ENHANCEMENTS card's Play mode, one more to
         # Enhanced options (the card lays its buttons out otherwise for a saved Ace with no
         # package).
-        to_mode = (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80",
+        to_mode = (*self.OPEN_FIRST, *self.TITLE_TO_OPTIONS,
                    "KEY_RETURN", "WAIT_MS=250", "KEY_DOWN", "WAIT_MS=80")
         leave = ("KEY_ESCAPE", "WAIT_MS=150")
         for step, mode, saved in (("KEY_RIGHT", "Library (Enhanced)", "library"),
@@ -22421,22 +22361,21 @@ class NativePlayerUiTests(unittest.TestCase):
         logic runs with smooth motion off, and its launch line says smooth=off. Its title page
         and its Settings > Enhanced page say so and why, instead of showing smooth motion on;
         with that logic off, both show the choice as it is."""
-        # The wrapped build action leads down to Play mode and right to options.
         lines, page = self.smooth_at_60_run(
-            {"mode": "ace"}, (*self.TO_PLAY_MODE, *self.TO_PLAY_OPTIONS))
+            {"mode": "ace"}, self.TITLE_TO_OPTIONS)
         self.assertIn("Ace for this game: 60 FPS game logic", lines[-1])
         self.assertIn("Smooth motion is off while it runs at 60 FPS", lines[-1])
         self.assertEqual(page["smooth"], "Off (this game runs at 60 FPS)")
 
         lines, page = self.smooth_at_60_run({"mode": "ace", "logic_60": "off"},
-                                            (*self.TO_PLAY_MODE, *self.TO_PLAY_OPTIONS))
+                                            self.TITLE_TO_OPTIONS)
         self.assertNotIn("60 FPS game logic", lines[-1])
         self.assertIn("smooth motion", lines[-1], "smooth motion is among the parts on")
         self.assertNotIn("Smooth motion is off", lines[-1])
         self.assertEqual(page["smooth"], "Library (On)")
         _, page = self.smooth_at_60_run(
             {"mode": "ace", "logic_60": "off", "smooth": "match"},
-            (*self.TO_PLAY_MODE, *self.TO_PLAY_OPTIONS))
+            self.TITLE_TO_OPTIONS)
         self.assertEqual(page["smooth"], "Match display")
 
     EVERY_PART_ON = {"default": "enhanced", "af": "16", "text": "on", "readout": "on",

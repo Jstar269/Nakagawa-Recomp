@@ -155,6 +155,8 @@ PlayerUiAction player_ui_screen_love_all(NkUi *ui, const PlayerUiLoveAllModel *m
         nk_ui_prompt_bar(ui, LOVE_ID_PROMPTS, "", prompts, sizeof(prompts) / sizeof(prompts[0]));
     }
     nk_ui_end_container(ui);
+    if (nk_ui_take_event(ui, NK_UI_EV_MENU, NULL))
+        result = action(PLAYER_UI_ACTION_OPEN_SETTINGS, 0u, PLAYER_UI_PRIMARY_NONE);
     return result;
 }
 

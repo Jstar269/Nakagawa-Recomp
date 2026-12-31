@@ -1392,6 +1392,8 @@ static bool sheet_begin(NkUi *ui, const PlayerUiTitleModel *m, const NkUiPageSiz
         nk_ui_end_container(ui);
     }
     scr_rule(ui, GAME_ID(36), false, theme->line);
+    if (nk_ui_take_event(ui, NK_UI_EV_MENU, NULL))
+        *result = action(PLAYER_UI_ACTION_OPEN_SETTINGS, 0u, PLAYER_UI_PRIMARY_NONE);
     return true;
 }
 
