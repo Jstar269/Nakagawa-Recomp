@@ -2398,7 +2398,9 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Limitation: accepts DECODE and SKIP per stream. In SKIP the AVC and ATRAC getters report the clock without taking a unit. A recently unregistered stream accepts either mode without a change. The PSP queue and timing effects are unmeasured (#302).
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_pcm_and_au_mode
 - **`h_MpegCreate`** (`sceMpeg`): `sceMpegCreate` (0xd8c5f121)
-  - Limitation: a create with enough memory and a sound ring answers 0; the codes for too little memory, a ninth context and a bad ring are not measured, and only the first fields of the PSP's context are written
+  - Limitation: Without Init, Create answers 0x80618009 and leaves the handle alone. The order against bad arguments and the errors for a bad ring, short buffer or ninth context are unmeasured. Only the first context fields are written.
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MPEG-LIFECYCLE-001, case 260)
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_lifecycle
   - Evidence: PSPAutotests tests/video/mpeg/basic.expected (e37443a6, recorded on a PSP): 0, and the handle's memory starts with LIBMPEG
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ringbuffer_available_needs_a_live_context
   - Evidence: tests/native/hle_thread_selftest.c:test_mpeg_create_refused_in_interrupt
@@ -2407,7 +2409,9 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: PSPAutotests tests/video/mpeg/ringbuffer/avail.expected (e37443a6, recorded on a PSP): a ring whose context was deleted answers 0x80618009
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ringbuffer_available_needs_a_live_context
 - **`h_MpegFinish`** (`sceMpeg`): `sceMpegFinish` (0x874624d6)
-  - Limitation: The host frees live contexts, clears initialization and returns zero. The thread test uses a library stub. No PSP result is recorded here, including repeated calls or a live context. Interrupt and suspended dispatch calls are unmeasured.
+  - Limitation: Finish answers 0x80618009 before Init, after Finish or with a live handle. A live player counts as a handle by inference. Interrupt and suspended dispatch calls are unmeasured.
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MPEG-LIFECYCLE-001, case 260)
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_lifecycle
   - Evidence: src/rt/mpeg.c:mpeg_finish
   - Evidence: PSPAutotests tests/video/mpeg/shared.c calls Finish without printing its result (59f23c04)
   - Evidence: tests/native/hle_thread_selftest.c:test_mpeg_create_refused_in_interrupt
@@ -2428,7 +2432,9 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_picture_times
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_avc_decode_picture_held_back
 - **`h_MpegInit`** (`sceMpeg`): `sceMpegInit` (0x682a619b)
-  - Limitation: a first call answers 0; a second call, or one with no AV module loaded, is not measured
+  - Limitation: Init answers 0 once and 0x80618005 until Finish succeeds. Init without the AV module is unmeasured.
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MPEG-LIFECYCLE-001, case 260)
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_lifecycle
   - Evidence: PSPAutotests tests/video/pmf/pmf.expected (e37443a6, recorded on a PSP): 0
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ringbuffer_available_needs_a_live_context
 - **`h_MpegInitAu`** (`sceMpeg`): `sceMpegInitAu` (0x167afd9e)
