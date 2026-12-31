@@ -27717,6 +27717,32 @@ static void test_android_exported_file_page(void) {
                   "Play takes focus after the check unless the user moved");
             ready.primary_focus = NULL;
         }
+        /* The launcher's own check of a build is over in a frame or two. A press during it is for the
+           page's first button, not for Saves, where the focus waits meanwhile. */
+        for (int built = 0; built < 2; ++built) {
+            PlayerUiTitle opened = playable;
+            PlayerUiTitleModel page = ready;
+            PlayerUiTitleFocus focus = {.pending = true};
+            page.primary_focus = &focus;
+            page.title = &opened;
+            opened.package_state = PLAYER_UI_PACKAGE_CHECKING;
+            opened.primary_action = PLAYER_UI_PRIMARY_NONE;
+            opened.primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_CHECKING_PACKAGE);
+            opened.primary_action_enabled = false;
+            nk_ui_focus(ui, 0u);
+            for (int i = 0; i < 3; ++i)
+                (void)android_fonts_frame(ui, &page, NULL, 0u, dump, sizeof(dump));
+            CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_SAVES, "Saves has focus while the build is checked");
+            NkUiEvent press = {.type = NK_UI_EV_ACTIVATE, .down = true};
+            nk_ui_push_event(ui, &press);
+            opened.package_state = built ? PLAYER_UI_PACKAGE_READY : PLAYER_UI_PACKAGE_MISSING;
+            opened.primary_action = built ? PLAYER_UI_PRIMARY_PLAY : PLAYER_UI_PRIMARY_BUILD;
+            opened.primary_action_enabled = true;
+            act = android_fonts_frame(ui, &page, NULL, 0u, dump, sizeof(dump));
+            CHECK(act.kind == PLAYER_UI_ACTION_PRIMARY &&
+                  act.primary == (built ? PLAYER_UI_PRIMARY_PLAY : PLAYER_UI_PRIMARY_BUILD),
+                  "a press during the check goes to the page's first button");
+        }
         /* #6276: a press on Saves still belongs to it on the frame the check ends. */
         for (int finish = 0; finish < 4; ++finish) {
             PlayerUiTitle checked = playable;

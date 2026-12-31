@@ -1684,6 +1684,7 @@ typedef struct {
 
 typedef struct {
     bool pending;
+    bool checking; /* the launcher checks the game's build: a press waits for Play or Build */
     NkUiId fallback;
 } PlayerUiTitleFocus;
 

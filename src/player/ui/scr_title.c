@@ -809,8 +809,10 @@ static void title_primary_focus(NkUi *ui, const PlayerUiTitleModel *model, bool 
     const NkUiId id = nk_ui_focused(ui);
     if (enabled && (title->primary_action == PLAYER_UI_PRIMARY_PLAY ||
                     title->primary_action == PLAYER_UI_PRIMARY_BUILD)) {
-        if (focus->pending && (!focus->fallback || id == focus->fallback))
-            title_focus(ui, PLAYER_UI_ID_TITLE_PRIMARY);
+        if (focus->pending && (!focus->fallback || id == focus->fallback)) {
+            if (focus->checking) nk_ui_focus(ui, PLAYER_UI_ID_TITLE_PRIMARY);
+            else title_focus(ui, PLAYER_UI_ID_TITLE_PRIMARY);
+        }
         focus->pending = false;
     } else if (id == PLAYER_UI_ID_TITLE_PRIMARY || id == PLAYER_UI_ID_TITLE_PLAY_ONLINE) {
         *focus = (PlayerUiTitleFocus){.pending = true};
@@ -820,6 +822,8 @@ static void title_primary_focus(NkUi *ui, const PlayerUiTitleModel *model, bool 
     } else if (id != focus->fallback) {
         focus->pending = false;
     }
+    /* That check takes a frame or two on a page just opened. Its first button is what Confirm means there. */
+    focus->checking = !enabled && !hidden && title->package_state == PLAYER_UI_PACKAGE_CHECKING;
 }
 
 PlayerUiAction player_ui_screen_title(NkUi *ui,
