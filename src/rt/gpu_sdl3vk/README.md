@@ -139,7 +139,10 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   then show that as a larger difference.
 - At 1x triangles transformed on the CPU use the same integer texture planes as `ge.c`, within the range that
   `ge_uvq_measured` in `ge_shared.h` allows. A textured draw keeps ge.c's T&L there, because the planes need a
-  triangle's three corners. Higher scales still interpolate in floating point.
+  triangle's three corners. The steps round down to 1/1024. At each pixel `planes16` uses the 128 pieces
+  of `ge_corner_rw` and cuts the product towards zero to a sixteenth of a texel before filtering
+  (PSP-GE-EXACT-009, PSP-GE-EXACT-007). When every corner has 1/w = 1 the lookup is skipped.
+  The table is for 1x only. Higher scales keep floating-point interpolation.
   At 1x the nearest 2D pictures in #6244 use the PSP's texel edges even a quarter of a pixel off the grid. Half a
   pixel off isn't measured and keeps the plain pixel-centre rule.
   A nonzero region start still sends the draw to `ge.c`.
@@ -702,7 +705,7 @@ its own scale) the sampler blends at the coordinate itself, not cut to a sixteen
 smooth gradient and not 16 steps; `exact-modes` counts them. The color test keeps the PSP's texel in either mode.
 
 This runs for every textured pixel, so it is written for speed. A place in the texture is a whole number of sixteenths from the
-start (`texel_place`), for a triangle at 1x straight from its planes with one reciprocal in place of the divisions (`planes16`).
+start (`texel_place`), for a triangle at 1x straight from its planes with the PSP's reciprocal (`planes16`).
 Every texture image has a second view that gives a texel's four bytes as one number (`u_words`; `image_has_words`,
 `make_texture_descriptor`): one gather reads all four texels, clamped or wrapped by that view's own sampler, and one multiplication mixes two
 channels. A sheet of levels has no such view.

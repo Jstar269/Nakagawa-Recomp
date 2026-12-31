@@ -154,8 +154,7 @@ const int NEED_FOOT = 32;     /* a level of detail from the pixel's own footprin
 const int NEED_CUT_OFF = 64;  /* such a triangle that reaches past the target */
 const int NEED_SPRITE = 128;  /* where a texel's place comes from: a sprite, */
 const int NEED_CUT = 256;     /* a triangle cut to sixteenths, */
-const int NEED_PLANES = 512;  /* its whole-number planes, */
-const int NEED_FAR = 1024;    /* or those planes for coordinates of 4000 texels and more */
+const int NEED_PLANES = 512;  /* or its whole-number planes */
 bool need(int bit) { return (k_need & bit) != 0; }
 
 /* Keep the top `bits` of an 8-bit channel and expand by bit replication — exactly
@@ -348,11 +347,41 @@ ivec4 sheet_level(vec2 uv, int level, bool linear) {
     return linear ? ct_bilinear(p, sz, cm, off, 1, lim, 0) : ct_texel(ivec2(floor(p)), sz, cm, off, 1, lim, 0);
 }
 
-/* ge_uvq_at cuts the product to whole 1/4096 texels before converting to float.
- * The plane scale is a power of two, passed as a right shift. */
-float plane_coord(uint hi, uint lo, uint shift) {
-    if (shift >= 32u) return float(hi >> min(shift - 32u, 31u));
-    return ldexp(float(hi), 32 - int(shift)) + float(lo >> shift);
+/* ge_shared.h ge_corner_rw (PSP-GE-EXACT-009). The leading 16 bits select a
+ * piece and a position on it. A power of two gives 65536, which needs 17 bits. */
+uint reciprocal(uint bits) {
+#define PIECE(base, slope) uint((base << 8) | slope)
+    const uint piece[128] = uint[128](
+        PIECE(131072, 254), PIECE(130055, 250), PIECE(129054, 246), PIECE(128071, 243), PIECE(127099, 239),
+        PIECE(126143, 235), PIECE(125203, 232), PIECE(124274, 228), PIECE(123361, 225), PIECE(122461, 222),
+        PIECE(121574, 219), PIECE(120700, 216), PIECE(119836, 212), PIECE(118986, 209), PIECE(118150, 207),
+        PIECE(117323, 204), PIECE(116508, 201), PIECE(115704, 198), PIECE(114913, 196), PIECE(114130, 193),
+        PIECE(113358, 190), PIECE(112599, 188), PIECE(111847, 185), PIECE(111107, 183), PIECE(110375, 180),
+        PIECE(109654, 178), PIECE(108943, 176), PIECE(108239, 173), PIECE(107545, 171), PIECE(106861, 169),
+        PIECE(106184, 167), PIECE(105517, 165), PIECE(104858, 163), PIECE(104206, 161), PIECE(103563, 159),
+        PIECE(102927, 157), PIECE(102300, 155), PIECE(101680, 153), PIECE(101067, 151), PIECE(100463, 150),
+        PIECE( 99865, 148), PIECE( 99273, 146), PIECE( 98689, 144), PIECE( 98113, 143), PIECE( 97542, 141),
+        PIECE( 96977, 139), PIECE( 96421, 138), PIECE( 95869, 136), PIECE( 95326, 135), PIECE( 94786, 133),
+        PIECE( 94255, 132), PIECE( 93727, 130), PIECE( 93207, 129), PIECE( 92691, 127), PIECE( 92182, 126),
+        PIECE( 91680, 125), PIECE( 91180, 123), PIECE( 90688, 122), PIECE( 90201, 121), PIECE( 89717, 119),
+        PIECE( 89240, 118), PIECE( 88769, 117), PIECE( 88302, 116), PIECE( 87838, 114), PIECE( 87381, 113),
+        PIECE( 86928, 112), PIECE( 86481, 111), PIECE( 86037, 110), PIECE( 85599, 109), PIECE( 85164, 108),
+        PIECE( 84732, 106), PIECE( 84307, 105), PIECE( 83885, 104), PIECE( 83468, 103), PIECE( 83055, 102),
+        PIECE( 82646, 101), PIECE( 82241, 100), PIECE( 81839,  99), PIECE( 81442,  98), PIECE( 81049,  97),
+        PIECE( 80659,  96), PIECE( 80275,  96), PIECE( 79892,  95), PIECE( 79513,  94), PIECE( 79138,  93),
+        PIECE( 78766,  92), PIECE( 78398,  91), PIECE( 78033,  90), PIECE( 77673,  90), PIECE( 77315,  89),
+        PIECE( 76960,  88), PIECE( 76608,  87), PIECE( 76260,  86), PIECE( 75914,  85), PIECE( 75574,  85),
+        PIECE( 75234,  84), PIECE( 74898,  83), PIECE( 74564,  82), PIECE( 74236,  82), PIECE( 73908,  81),
+        PIECE( 73584,  80), PIECE( 73264,  80), PIECE( 72944,  79), PIECE( 72628,  78), PIECE( 72316,  78),
+        PIECE( 72005,  77), PIECE( 71697,  76), PIECE( 71393,  76), PIECE( 71090,  75), PIECE( 70789,  74),
+        PIECE( 70493,  74), PIECE( 70197,  73), PIECE( 69906,  73), PIECE( 69615,  72), PIECE( 69327,  71),
+        PIECE( 69042,  71), PIECE( 68759,  70), PIECE( 68479,  70), PIECE( 68200,  69), PIECE( 67925,  69),
+        PIECE( 67650,  68), PIECE( 67378,  67), PIECE( 67109,  67), PIECE( 66841,  66), PIECE( 66577,  66),
+        PIECE( 66313,  65), PIECE( 66052,  65), PIECE( 65793,  64)
+    );
+#undef PIECE
+    uint bs = piece[(bits >> 16) & 127u];
+    return (64u * (bs >> 8) + 63u - (bs & 255u) * ((bits >> 8) & 255u)) >> 7;
 }
 
 /* u/w, v/w and 1/w of the triangle at this pixel, in the 15 bits a PSP holds (ge_shared.h ge_plane_at). */
@@ -364,39 +393,16 @@ ivec3 plane_values() {
     return ivec3(at + p.x * dx + p.y * dy) >> 15;
 }
 
-/* The texel coordinate those three give, in sixteenths cut towards 0: ge_uvq_at's, for a triangle whose coordinates stay
- * below 4000 texels and whose 1/w stays at 15 or more of its 15 bits (ge_gpu.c tri_uvq says 2 for one).
- * With q = 1/w: 2^36 / q, rounded down, is a 2^16 + b. Both quotients come from one reciprocal. A division may be 2.5 units in the
- * last place off, which moves either by at most one, and the remainder settles it. |u| < 2^15 and a <= 2^20 / 15 keep every
- * product and the sum below 2^32, so no 64-bit product is needed: the low 16 bits only carry. The shift is at least 0
- * for coordinates below 2^16 texels (ge_uvq_measured). */
+/* The texel coordinate those three give, in sixteenths cut towards 0: ge_uvq_at's. The reciprocal of q is r / 2^16 / 2^e with r at
+ * most 2^16, and |u| < 2^15, so the product fits 32 bits. ge_uvq_at scales it by 2^28, 16 of them in r, and v_plane holds the
+ * shift that undoes the planes' own scale. A 2D picture has q = 16384 throughout and skips the table. */
 ivec2 planes16() {
     ivec3 uvq = plane_values();
-    int q = max(uvq.z, 1);
-    float inv = 1.0 / float(q);
-    int a = int(1048576.0 * inv), left = 1048576 - a * q, off = int(left >= q) - int(left < 0);
-    a += off;
-    left -= off * q;
-    int b = int(float(left) * 65536.0 * inv), rest = (left << 16) - b * q;
-    b += int(rest >= q) - int(rest < 0);
-    uvec2 mag = uvec2(abs(uvq.xy));
-    uvec2 down = min(uvec2(v_plane[0].w, v_plane[1].w) - uvec2(8u), uvec2(31u));
-    ivec2 at = ivec2((mag * uint(a) + ((mag * uint(b)) >> 16u)) >> down);
+    uint q = uint(max(uvq.z, 1)), bits = floatBitsToUint(float(q));
+    uvec2 product = uvec2(abs(uvq.xy)) * (q == 16384u ? 65536u : reciprocal(bits));
+    ivec2 down = ivec2(v_plane[0].w, v_plane[1].w) + int(bits >> 23) - 127 - 12;
+    ivec2 at = ivec2((product << uvec2(max(-down, ivec2(0)))) >> uvec2(clamp(down, ivec2(0), ivec2(31))));
     return ivec2(uvq.x < 0 ? -at.x : at.x, uvq.y < 0 ? -at.y : at.y);
-}
-
-/* The same for coordinates of 4000 texels and more: ge.c holds them in a float of 1/4096 texels, which rounds from 4096 on. */
-vec2 triangle_uv() {
-    ivec3 uvq = plane_values();
-    /* Divide 2^36 by q in two parts so this works without shaderInt64. */
-    uint q = uint(max(uvq.z, 1));
-    uint top = (1u << 20) / q;
-    uint tail = (((1u << 20) - top * q) << 16) / q;
-    uvec2 mag = uvec2(abs(uvq.xy)), hi, lo;
-    umulExtended(mag, uvec2((top << 16) | tail), hi, lo);
-    hi += mag * (top >> 16);
-    vec2 texel = vec2(plane_coord(hi.x, lo.x, v_plane[0].w), plane_coord(hi.y, lo.y, v_plane[1].w));
-    return vec2(sign(uvq.xy)) * texel / 4096.0;
 }
 
 /* ---- a texture from the cache at the guest's own size, read and filtered in whole numbers ----
@@ -411,14 +417,12 @@ ivec2 to16(vec2 u, float least, bool sprite) {
     return ivec2(mix(sprite ? floor(s) : trunc(s), r, lessThanEqual(abs(u - r / 16.0), snap_band(u, least))));
 }
 
-/* Is the primitive a sprite, for the place of its texels? v_plane[2].w: 0 a sprite, 1 a triangle, 2 one with whole-number planes, 3 one
- * with far coordinates. */
-bool from_sprite() { return need(NEED_SPRITE) && (!need(NEED_CUT | NEED_PLANES | NEED_FAR) || v_plane[2].w == 0u); }
+/* Is the primitive a sprite, for the place of its texels? v_plane[2].w: 0 a sprite, 1 a triangle, 2 one with whole-number planes. */
+bool from_sprite() { return need(NEED_SPRITE) && (!need(NEED_CUT | NEED_PLANES) || v_plane[2].w == 0u); }
 
 ivec2 texel_place(vec2 uv, int rscale) {
-    bool one = !need(NEED_SPRITE | NEED_CUT | NEED_FAR);
+    bool one = !need(NEED_SPRITE | NEED_CUT);
     if (rscale == 1 && need(NEED_PLANES) && (one || v_plane[2].w == 2u)) return planes16();
-    if (rscale == 1 && need(NEED_FAR) && v_plane[2].w == 3u) return ivec2(triangle_uv() * 16.0);
     bool sprite = from_sprite();
     /* A sprite's nearest texel at the only level takes the wider band the sampler's path has. */
     float least = sprite && ((CFG_X >> 8) & (64 | 16384)) == 64 ? 1.0 / 16384.0 : k_exact_band;

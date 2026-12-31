@@ -3813,7 +3813,7 @@ static uint64_t s_special_wait_ns = 0;     /* and how long */
 static atomic_int s_selftest_special_hold; /* 1: the worker stands before its next pipeline and answers with 2. 3: it stands while it makes a
                                               general one, and answers with 4. For half a minute at most, so that a lost wake-up shows as a failure */
 static int s_selftest_special_fail;        /* the next one cannot be made */
-static int s_selftest_special_fault;       /* a planted fault (special-mixed, gpu-special-mutants, special-cache): 1 to 11 leaves that NEED_ bit out of every key,
+static int s_selftest_special_fault;       /* a planted fault (special-mixed, gpu-special-mutants, special-cache): 1 to 10 leaves that NEED_ bit out of every key,
                                               12 to 19 a word (SPW_CFG_X first), 20 takes the state from the authentic image's
                                               constants in the twin's pass too, 21 asks the batch's first triangle alone, 22 gives the
                                               driver no cache */
@@ -3821,10 +3821,10 @@ static atomic_uint s_selftest_special_through;   /* pipelines made with the titl
 static unsigned s_selftest_special_shared;       /* first draws whose wait ended with the general pipeline */
 #endif
 
-/* psp.frag's NEED_ bits, the same values. The four that say where a texel's place comes from are NEED_SPRITE << the kind tri_uvq
+/* psp.frag's NEED_ bits, the same values. The three that say where a texel's place comes from are NEED_SPRITE << the kind tri_uvq
  * writes into a triangle's third vertex. */
 enum { NEED_BIND = 1, NEED_ZRANGE = 2, NEED_LIGHT = 4, NEED_CLAMP = 8, NEED_SPAN = 16, NEED_FOOT = 32, NEED_CUT_OFF = 64,
-       NEED_SPRITE = 128, NEED_CUT = 256, NEED_PLANES = 512, NEED_FAR = 1024 };
+       NEED_SPRITE = 128, NEED_CUT = 256, NEED_PLANES = 512 };
 
 /* What the primitives of `b` use, from their vertices (`verts`: the array the pass reads). `spans`: a triangle's level of detail may
  * stand in the box (tri_lod_box). psp_tnl.vert leaves the box free and makes no planes. */
@@ -3861,7 +3861,7 @@ static void special_key(SpecialKey *k, const Batch *b, const PushPC *pc, const P
     if ((flags & F_PERSP) && ((z & 0xFFFFu) > 0u || pc->cfg[3] < 65535 || b->key.zbias)) need |= NEED_ZRANGE;
     if (spans) need |= used & (NEED_SPAN | NEED_FOOT | (scale <= 1u ? NEED_CUT_OFF : 0u));
     /* Above 1x every triangle's place comes from its interpolated coordinate, and a finer picture gives all of them to the sampler. */
-    const uint32_t planes = used & (NEED_CUT | NEED_PLANES | NEED_FAR);
+    const uint32_t planes = used & (NEED_CUT | NEED_PLANES);
     if (tex && !finer) need |= (used & NEED_SPRITE) | (scale <= 1u ? planes : planes ? NEED_CUT : 0u);
 
     memset(k, 0, sizeof *k);
@@ -3881,7 +3881,7 @@ static void special_key(SpecialKey *k, const Batch *b, const PushPC *pc, const P
     }
 #ifdef SR_GPU_COHERENCE_SELFTEST
     const int fault = s_selftest_special_fault;
-    if (fault >= 1 && fault <= 11) k->word[SPW_NEED] &= ~(1 << (fault - 1));
+    if (fault >= 1 && fault <= 10) k->word[SPW_NEED] &= ~(1 << (fault - 1));
     if (fault >= 12 && fault < 12 + SPECIAL_WORDS) k->word[fault - 12] = 0;
 #endif
 }
@@ -13711,11 +13711,7 @@ static void tri_uvq(GpuVert *out, const GeVtx *a, const GeVtx *b, const GeVtx *c
     }
     out[0].plane[3] = (uint32_t)-ilogb(p.su);
     out[1].plane[3] = (uint32_t)-ilogb(p.sv);
-    /* psp.frag planes16 holds a place in whole sixteenths. From 4096 texels on ge.c's float rounds it, which triangle_uv repeats. A
-     * coordinate in between lies between two of its corners' but for the planes' own steps, so 4000 leaves room for them. */
-    const float far_u = fmaxf(fabsf(a->u / a->rw), fmaxf(fabsf(b->u / b->rw), fabsf(c->u / c->rw)));
-    const float far_v = fmaxf(fabsf(a->v / a->rw), fmaxf(fabsf(b->v / b->rw), fabsf(c->v / c->rw)));
-    out[2].plane[3] = far_u < 4000.0f && far_v < 4000.0f ? 2u : 3u;
+    out[2].plane[3] = 2u;
 }
 
 /* #6175. Only the sprite can move: another triangle can share any vertex.

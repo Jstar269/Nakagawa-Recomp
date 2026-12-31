@@ -7973,9 +7973,9 @@ static uint32_t msp_list(const MspCell *c) {
 /* mip-sheet (#6074): textures whose levels no halving chain holds are drawn on the GPU, with no `mips`
  * fallback, as ge.c draws them. A texel names its level (blue), its column (red) and its row (green), so a
  * pixel from another level, column or row differs. Each cell draws four bands in perspective that take
- * level after level, or in through mode a sprite of one level. One pixel in two hundred may
- * differ in red and green, where the two renderers' coordinates round apart at a texel's edge. Above 1x the
- * device pixel read back samples beside the guest pixel's centre, so there only the level is compared. */
+ * level after level, or in through mode a sprite of one level. At 1x the bands must agree at every pixel
+ * with ge.c's reciprocal and cut to sixteenths (PSP-GE-EXACT-009 and PSP-GE-EXACT-007). Sprites allow
+ * one pixel in two hundred at texel edges. Above 1x the sample is off centre, so compare only the level. */
 #define MSH_TEX  0x08600000u               /* level L at MSH_TEX + L * 0x40000 */
 #define MSH_CLUT 0x08300000u
 #define MSH_BUFW 1024u                     /* every level's buffer width, in texels */
@@ -8125,13 +8125,18 @@ static int coherence_run_mip_sheet(void) {
                 if (got == want) continue;
                 /* From the same level; where two levels blend, by the same step of 1/16. */
                 const int db = abs((int)(got >> 16 & 255u) - (int)(want >> 16 & 255u));
-                if (db <= (blended ? 4 : 0)) { near++; continue; }
+                if (db <= (blended ? 4 : 0)) {
+                    if (!near && !wrong) { fx = x; fy = y; }
+                    near++;
+                    continue;
+                }
                 if (!wrong++) { fx = x; fy = y; }
             }
         unsigned levels = 0;
         for (unsigned b = 0; b < 256u; b++) if (blues[b] >= 20u) levels++;
         const unsigned least = c->mode == 1u || c->through ? 1u : c->mode == 2u ? 2u : 3u;
-        if (!read || fell || wrong || (s_scale == 1 && near * 200u > drawn) || drawn < 1000u || levels < least) {
+        const unsigned allowed = c->through ? drawn / 200u : 0u;
+        if (!read || fell || wrong || (s_scale == 1 && near > allowed) || drawn < 1000u || levels < least) {
             fprintf(stderr, "gpu coherence selftest [mip-sheet]: FAIL %s: readback=%d fallback=%llu drawn=%u levels=%u (at "
                     "least %u) by-one-texel=%u wrong=%u, first (%u,%u) gpu=%08x software=%08x\n", name, read, fell, drawn, levels,
                     least, near, wrong, fx, fy, gpu[fy * FB_W + fx], fb[fy * FB_W + fx]);
@@ -23778,7 +23783,7 @@ static int coherence_run_prewarm_exit(void) {
  * The pictures of the whole suite are ge.c's with them too (`--special 2`). special-mixed and gpu-special-mutants plant a fault for
  * each thing a key holds. These cases are about the pipelines themselves, and each runs alone:
  *   special-mixed    (`--special 2`) batches whose primitives differ in what psp.frag does with them: sprites, triangles with
- *                    planes, with far coordinates and without planes, and a level of detail from a span or a footprint. The key names
+ *                    planes and without, and a level of detail from a span or a footprint. The key names
  *                    all of a batch's kinds, and the picture is ge.c's.
  *   special-worker   (`--special 1`) while the worker stands, every draw takes the general pipeline. Then the worker makes one
  *                    pipeline at a time, the most drawn state first, and after that every draw takes its own. One that cannot be
@@ -23825,11 +23830,11 @@ static const struct SpmCell {
 } k_spm_cells[] = {
     { "planes",          0, 0, NEED_PLANES, { SPM_PLANES }, { 0 } },
     { "planes-negative", 0, 0, NEED_PLANES, { { 0, 20, 10, 220, 130, -103.0f, -57.0f, 130.0f, 110.0f, 0 } }, { 0 } },
-    { "far",             0, 0, NEED_FAR, { SPM_FAR }, { 0 } },
-    { "planes-far",      0, 0, NEED_PLANES | NEED_FAR, { SPM_PLANES, SPM_FAR }, { 0 } },
+    { "far",             0, 0, NEED_PLANES, { SPM_FAR }, { 0 } },
+    { "planes-far",      0, 0, NEED_PLANES, { SPM_PLANES, SPM_FAR }, { 0 } },
     { "planes-cut",      0, 0, NEED_PLANES | NEED_CUT, { SPM_PLANES, SPM_CUT }, { 0 } },
     { "planes-sprite",   0, 0, NEED_PLANES | NEED_SPRITE, { SPM_PLANES, SPM_SPRITE }, { 0 } },
-    { "all",             0, 0, NEED_PLANES | NEED_FAR | NEED_CUT | NEED_SPRITE, { SPM_PLANES, SPM_FAR, SPM_CUT, SPM_SPRITE }, { 0 } },
+    { "all",             0, 0, NEED_PLANES | NEED_CUT | NEED_SPRITE, { SPM_PLANES, SPM_FAR, SPM_CUT, SPM_SPRITE }, { 0 } },
     { "through",         1, 0, NEED_CUT | NEED_SPRITE,
                          { { 0, 20, 10, 220, 130, -20.21875f, -7.71875f, 79.78125f, 52.28125f, 0 }, SPM_SPRITE }, { 0 } },
     { "level",           0, 1, NEED_PLANES | NEED_SPAN, { SPM_PLANES }, { 0 } },
@@ -23848,8 +23853,8 @@ static const struct SpmCell {
  * mark of a triangle past the target, is looked for in the key. 19 is the interlock's. gpu-special-mutants runs the other ones. */
 static const struct { int fault; const char *cell; } k_spm_faults[] = {
     { 2, "depth-range" }, { 5, "level" }, { 6, "level-sprite" }, { 7, "level-cut-off" }, { 8, "planes-sprite" }, { 9, "planes-cut" },
-    { 10, "planes" }, { 11, "far" }, { 12, "planes" }, { 13, "alpha-test" }, { 14, "blend" }, { 16, "stencil" }, { 17, "stencil" },
-    { 19, "blend-mask" }, { 21, "planes-far" },
+    { 10, "planes" }, { 12, "planes" }, { 13, "alpha-test" }, { 14, "blend" }, { 16, "stencil" }, { 17, "stencil" },
+    { 19, "blend-mask" }, { 21, "planes-cut" },
 };
 
 static uint32_t spm_list(const struct SpmCell *c, int linear) {
