@@ -22272,17 +22272,15 @@ class NativePlayerUiTests(unittest.TestCase):
         """#4268. A click on Play mode and a move away right behind it: the mode steps, focus
         stays where the move took it, and the next Enter opens Enhanced options instead of
         stepping the mode again."""
-        # Enter steps Ace to Library default, which brings the Fonts card the frame after. The
-        # click comes once that is on the screen, and its step in a frame of its own before
-        # the Down is taken (#6276). At 150 % text Play mode overlaps
-        # (700, 616) in both layouts, and Enhanced options sits below it; Right finds
-        # nothing beside Play mode while its label reads Library default. No package of its
-        # own, so Play mode stays in the ENHANCEMENTS card (with one it sits beside PLAY).
+        # Enter steps Ace to Library default, which brings the Fonts card the frame after and
+        # moves the row, so the pointer goes to the row once that is on the screen. The click
+        # steps the mode in a frame of its own before the Right is taken (#6276). No package of
+        # its own, so Play mode stays in the ENHANCEMENTS card (with one it sits beside PLAY).
         settings = {"text_size": 150,
                     "title_play": {"TEST00006": {"mode": "ace", "logic_60": "off"}}}
         events = ("WAIT_MS=300", "KEY_RETURN", *self.OPTIONS_BY_KEY, "KEY_RETURN",
                   "WAIT_LAID_OUT=5000", *self.TITLE_TO_PLAY_MODE, "WAIT_MS=300",
-                  f"MOUSE_ON={self.TITLE_PLAY_MODE}", "WAIT_MS=100", "KEY_RETURN", "MOUSE_DOWN", "MOUSE_UP",
+                  "KEY_RETURN", "WAIT_MS=100", f"MOUSE_ON={self.TITLE_PLAY_MODE}", "MOUSE_DOWN", "MOUSE_UP",
                   "KEY_RIGHT", "WAIT_MS=350", "KEY_RETURN", "WAIT_MS=350")
         run = self.next_ui_run(
             "ready", events, width=1280, height=720, post_build_ready=True,
@@ -22290,17 +22288,18 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual([mode for _, mode in self.play_badges(run, "TEST00006")],
                          ["Ace", "Library default", "Authentic"],
                          "Enter and the click each stepped the mode; the last Enter did not")
-        # The badge shows a step in the frame after it.
+        # The badge shows a step in the frame after it. script_step counts steps from 1, and each
+        # Tab on the way to Play mode is one.
         step = 0
-        down = events.index("MOUSE_UP") + 2  # script_step counts steps from 1
+        steps = [int(n) for n in re.findall(r"\] frame=\d+ .* script_step=(\d+) ", str(run["stdout"]))]
+        right = events.index("MOUSE_UP") + 2 + steps[-1] - len(events)
         for line in str(run["stdout"]).splitlines():
             frame = re.search(r"\] frame=\d+ .* script_step=(\d+) ", line)
-            badge = re.search(r"disc=TEST00006 badge=none chosen=(.*)", line)
             if frame:
                 step = int(frame.group(1))
             elif "disc=TEST00006 badge=none chosen=Authentic" in line:
                 break
-        self.assertEqual(step, down - 1, "the click steps the mode before the Down is taken")
+        self.assertEqual(step, right - 1, "the click steps the mode before the Right is taken")
         trail = self.focus_trail(run)
         self.assertIn(self.TITLE_PLAY_OPTIONS, trail, trail)
         moved = trail.index(self.TITLE_PLAY_OPTIONS)
