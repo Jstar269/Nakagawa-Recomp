@@ -23684,6 +23684,9 @@ static int coherence_run_corner_grid(void) {
                 bad += (int)on != want;
             }
             tnl_cells += taken > 0;
+            /* Above 1x a readback takes the first device pixel of a PSP pixel, and its centre lies further from the
+             * PSP's than these edges do (#6360). A sprite covers whole PSP pixels at every scale. */
+            if (drawn && route && !sprite && s_scale != 1) continue;
             if (drawn && !bad && lit == k_corner_cells[c].lit) continue;
             fprintf(stderr, "gpu coherence selftest [corner-grid]: cell %u (arg %u) on %s: %u pixels lit, %u on a "
                     "PSP; %u differ%s\n", c, arg, routes[route], lit, (unsigned)k_corner_cells[c].lit, bad,
@@ -23752,10 +23755,13 @@ static int coherence_run_corner_grid(void) {
         fprintf(stderr, "gpu coherence selftest [corner-grid]: no cell was drawn with the GPU's own T&L\n");
         ok = 0;
     }
+    if (s_scale != 1)
+        printf("gpu coherence selftest: SKIP %-22s scale=%d (NOT_RUN): the GPU's triangles compare with a PSP at 1x alone\n",
+               "corner-grid triangles", s_scale);
     if (ok)
-        printf("gpu coherence selftest: PASS %-22s PSP-GE-FAMILY-003: 48 cells on both renderers light the "
+        printf("gpu coherence selftest: PASS %-22s PSP-GE-FAMILY-003: %s on both renderers light the "
                "PSP's pixels (%u with the GPU's own T&L); 18 meshes with no gap and no overlap\n",
-               "corner-grid", tnl_cells);
+               "corner-grid", s_scale == 1 ? "48 cells" : "the sprites", tnl_cells);
     return ok;
 }
 
