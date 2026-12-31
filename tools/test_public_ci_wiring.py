@@ -2579,6 +2579,20 @@ class NativeToolsPartitionTests(unittest.TestCase):
         blobs = {path: (ROOT / path).read_bytes() for path in (workflow, harness)}
         self.assertIsNone(provenance_ledger.rule_refusal_for_test_file(harness, blobs))
 
+    def test_a_test_runs_last_line_is_its_verdict_also_when_a_test_prints(self) -> None:
+        """#6369: many steps ask whether the last line of a run's log is OK. Failing before: what a test
+        printed came after it, because Python kept it until the end, and the step failed."""
+        env = dict(re.findall(r'^  (PYTHON\w+): "(.*)"$', _workflow_text("ci.yml").split("\njobs:")[0], re.M))
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "test_said.py").write_text(
+                "import unittest\nclass Said(unittest.TestCase):\n    def test_it(self): print('said')\n",
+                encoding="utf-8")
+            ran = subprocess.run([sys.executable, "-m", "unittest", "-v", "test_said"], cwd=tmp, text=True,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60,
+                                 env={**{k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}, **env})
+        self.assertIn("said", ran.stdout)
+        self.assertEqual(ran.stdout.splitlines()[-1], "OK", ran.stdout)
+
     def test_gl_present_step_requires_unskipped_llvmpipe_results_for_both_apis(self) -> None:
         step = _required(self.steps.get(_GL_PRESENT_STEP), "missing OpenGL step")
         script = textwrap.dedent("\n".join(_run_bodies(step)))

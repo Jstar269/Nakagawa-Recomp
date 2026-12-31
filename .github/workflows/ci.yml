@@ -70,6 +70,9 @@ permissions:
   contents: read
 
 env:
+  # Python writes at once. Into a pipe it would keep what the tests print until it exits, so the
+  # steps that ask whether a log's last line is OK would find that text there instead.
+  PYTHONUNBUFFERED: "1"
   # Every step that installs Ubuntu packages runs the one helper below:
   #   bash -c "$NK_APT_INSTALL" nk-apt-install [APT-GET-OPTION...] PACKAGE...
   # On 2026-11-11 the hosted runners could reach none of Canonical's hosts (the Azure
