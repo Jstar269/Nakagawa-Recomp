@@ -3854,6 +3854,35 @@ static int test_access_press_keeps_its_control(void) {
     nk_ui_push_event(ui, &enter);
     nk_ui_focus(ui, 4u);
     CHECK(draw_access_page(ui) == 4u, "a page that opens takes a waiting press to its first control");
+    {
+        /* A press, then input that a screen acts on, in one frame: the press comes first. */
+        static const NkUiEventType after[] = {NK_UI_EV_PAGE, NK_UI_EV_EDGE, NK_UI_EV_WHEEL, NK_UI_EV_TAB,
+                                              NK_UI_EV_BACK, NK_UI_EV_MENU, NK_UI_EV_OPTIONS, NK_UI_EV_DETAILS};
+        size_t kind;
+        for (kind = 0u; kind < sizeof(after) / sizeof(after[0]); ++kind) {
+            NkUiEvent next = {0};
+            next.type = after[kind];
+            next.dir = NK_UI_DIR_RIGHT;
+            next.down = true;
+            nk_ui_push_event(ui, &enter);
+            nk_ui_push_event(ui, &next);
+            nk_ui_push_event(ui, &enter);
+            CHECK(draw_access_page(ui) == 4u && nk_ui_wait_s(ui, 37.0, 1.0) == 0.0,
+                  "the press acts, and the next frame comes at once");
+            nk_ui_begin(ui, 37.0);
+            CHECK(nk_ui_take_event(ui, after[kind], NULL) && nk_ui_take_activation(ui, 4u) &&
+                  !nk_ui_take_event(ui, after[kind], NULL), "what came after it is there then, once");
+            (void)nk_ui_end(ui);
+            nk_ui_focus(ui, 4u);
+            (void)draw_access_page(ui);
+            nk_ui_push_event(ui, &next);
+            nk_ui_begin(ui, 37.0);
+            CHECK(nk_ui_take_event(ui, after[kind], NULL), "alone it does not wait");
+            (void)nk_ui_end(ui);
+            nk_ui_focus(ui, 4u);
+            (void)draw_access_page(ui);
+        }
+    }
     CHECK(nk_ui_access_focus(ui, 3u, false) && draw_access_page(ui) == 0u, "back again");
     nk_ui_push_event(ui, &down);
     nk_ui_push_event(ui, &enter);

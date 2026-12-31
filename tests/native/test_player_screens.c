@@ -27717,14 +27717,65 @@ static void test_android_exported_file_page(void) {
                   "Play takes focus after the check unless the user moved");
             ready.primary_focus = NULL;
         }
-        /* The launcher's own check of a build is over in a frame or two. A press during it is for the
-           page's first button, not for Saves, where the focus waits meanwhile. */
+        /* While the launcher checks the game's build, the first button says so and has the focus. A press
+           on it counts when Play or Build is there. A move takes it back, and so does an Android check,
+           which can end with another offer. */
         for (int built = 0; built < 2; ++built) {
+            for (int after = 0; after < 5; ++after) {
+                PlayerUiTitle opened = playable;
+                PlayerUiTitleModel page = ready;
+                PlayerUiTitleFocus focus = {.pending = true};
+                NkUiEvent press = {.type = NK_UI_EV_ACTIVATE, .down = true};
+                NkUiEvent right = {.type = NK_UI_EV_NAV, .dir = NK_UI_DIR_RIGHT, .down = true};
+                const PlayerUiPrimaryAction offered = built ? PLAYER_UI_PRIMARY_PLAY : PLAYER_UI_PRIMARY_BUILD;
+                page.primary_focus = &focus;
+                page.title = &opened;
+                opened.package_state = PLAYER_UI_PACKAGE_CHECKING;
+                opened.primary_action = PLAYER_UI_PRIMARY_NONE;
+                opened.primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_CHECKING_PACKAGE);
+                opened.primary_action_enabled = false;
+                nk_ui_focus(ui, 0u);
+                if (after != 1) nk_ui_push_event(ui, &press);
+                for (int i = 0; i < 3; ++i) {
+                    act = android_fonts_frame(ui, &page, NULL, 0u, dump, sizeof(dump));
+                    CHECK(act.kind == PLAYER_UI_ACTION_NONE && nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY,
+                          "the first button has the focus during the check, and does nothing yet");
+                }
+                if (after == 1) nk_ui_push_event(ui, &press);          /* on the frame the check ends */
+                if (after == 2) nk_ui_push_event(ui, &right);
+                if (after == 3) {
+                    page.android_inbox_checking = true;
+                    (void)android_fonts_frame(ui, &page, NULL, 0u, dump, sizeof(dump));
+                    page.android_inbox_checking = false;
+                }
+                if (after == 4) {                                      /* the next button pressed as the check ends */
+                    nk_ui_push_event(ui, &right);
+                    nk_ui_push_event(ui, &press);
+                }
+                opened.package_state = built ? PLAYER_UI_PACKAGE_READY : PLAYER_UI_PACKAGE_MISSING;
+                opened.primary_action = offered;
+                opened.primary_action_enabled = true;
+                act = android_fonts_frame(ui, &page, NULL, 0u, dump, sizeof(dump));
+                if (after < 2) {
+                    CHECK(act.kind == PLAYER_UI_ACTION_PRIMARY && act.primary == offered,
+                          "a press during the check starts or builds the game when it ends");
+                } else {
+                    CHECK(act.kind == (after == 4 ? PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE : PLAYER_UI_ACTION_NONE),
+                          "a press that was taken back starts nothing");
+                }
+                act = android_fonts_frame(ui, &page, NULL, 0u, dump, sizeof(dump));
+                CHECK(act.kind == PLAYER_UI_ACTION_NONE, "and it counts once");
+            }
+        }
+        /* Both checks at once: the focus waits on Saves, and a press there is its own, whatever is offered. */
+        for (int finish = 0; finish < 3; ++finish) {
             PlayerUiTitle opened = playable;
             PlayerUiTitleModel page = ready;
             PlayerUiTitleFocus focus = {.pending = true};
+            NkUiEvent press = {.type = NK_UI_EV_ACTIVATE, .down = true};
             page.primary_focus = &focus;
             page.title = &opened;
+            page.android_inbox_checking = true;
             opened.package_state = PLAYER_UI_PACKAGE_CHECKING;
             opened.primary_action = PLAYER_UI_PRIMARY_NONE;
             opened.primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_CHECKING_PACKAGE);
@@ -27732,16 +27783,18 @@ static void test_android_exported_file_page(void) {
             nk_ui_focus(ui, 0u);
             for (int i = 0; i < 3; ++i)
                 (void)android_fonts_frame(ui, &page, NULL, 0u, dump, sizeof(dump));
-            CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_SAVES, "Saves has focus while the build is checked");
-            NkUiEvent press = {.type = NK_UI_EV_ACTIVATE, .down = true};
+            CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_SAVES, "Saves has focus during both checks");
             nk_ui_push_event(ui, &press);
-            opened.package_state = built ? PLAYER_UI_PACKAGE_READY : PLAYER_UI_PACKAGE_MISSING;
-            opened.primary_action = built ? PLAYER_UI_PRIMARY_PLAY : PLAYER_UI_PRIMARY_BUILD;
-            opened.primary_action_enabled = true;
+            page.android_inbox_checking = false;
+            opened = playable;
+            if (finish == 1) player_ui_title_added_file(&page, &opened, NK_INBOX_UNAVAILABLE);
+            if (finish == 2) {
+                page.android_inbox_state = NK_UI_STR(TITLE_INBOX_DIFFERENT);
+                page.android_inbox_replace = NK_UI_STR(TITLE_INBOX_REPLACE);
+                page.android_inbox_plays = NK_UI_STR(TITLE_INBOX_PLAYS);
+            }
             act = android_fonts_frame(ui, &page, NULL, 0u, dump, sizeof(dump));
-            CHECK(act.kind == PLAYER_UI_ACTION_PRIMARY &&
-                  act.primary == (built ? PLAYER_UI_PRIMARY_PLAY : PLAYER_UI_PRIMARY_BUILD),
-                  "a press during the check goes to the page's first button");
+            CHECK(act.kind == PLAYER_UI_ACTION_OPEN_SAVES, "the press on Saves opens Saves");
         }
         /* #6276: a press on Saves still belongs to it on the frame the check ends. */
         for (int finish = 0; finish < 4; ++finish) {

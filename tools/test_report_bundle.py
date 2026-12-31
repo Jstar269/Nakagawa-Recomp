@@ -1527,9 +1527,11 @@ class CliTests(unittest.TestCase):
                 with (self.subTest(code=code), mock.patch.object(sys, "argv", args),
                       mock.patch.object(nk_cli, "_use_utf8_standard_streams"),
                       mock.patch.object(zipfile.ZipFile, "writestr", side_effect=OSError(code, "write")),
-                      mock.patch.object(sys, "stderr")):
+                      mock.patch.object(nk_cli.os, "dup2") as dup2, mock.patch.object(sys, "stderr")):
                     self.assertEqual(nk_cli.main(), expected)
                     self.assertEqual(list((fx.data / "reports").iterdir()), [])
+                for fd in {call.args[0] for call in dup2.call_args_list}:
+                    os.close(fd)
 
     def test_answer_out_of_space(self) -> None:
         # #6191: the answer's own file is on the full drive, for the list and after a whole ZIP.
@@ -1551,26 +1553,28 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(dup2.call_args.args[1], 1)
                 self.assertEqual(list((fx.data / "reports").glob("*")), [])
 
-    def test_report_that_cannot_be_removed_from_a_full_drive(self) -> None:
-        # #6191: something else holds the ZIP. The answer stays "no space", and the report says it was kept.
+    def test_no_report_without_its_answer(self) -> None:
+        # #6191: the player says that there is no report, so none may stand there, even while something
+        # else holds the file. A ZIP that can't get its name is no success either.
         import nk_cli
 
         class Full(io.StringIO):
             def flush(self) -> None:
                 raise OSError(errno.ENOSPC, "write")
 
-        with tempfile.TemporaryDirectory() as tmp:
-            fx = Fixture(Path(tmp))
-            args = ["nk_cli.py", "report", "--no-doctor", "--json", "--user-data-root", str(fx.data)]
-            with (mock.patch.object(sys, "argv", args), mock.patch.object(nk_cli, "_use_utf8_standard_streams"),
-                  mock.patch.object(nk_cli.os, "dup2") as dup2, mock.patch.object(sys, "stdout", Full()),
-                  mock.patch.object(sys, "stderr", io.StringIO()) as said,
-                  mock.patch.object(Path, "unlink", side_effect=PermissionError(errno.EACCES, "in use"))):
-                self.assertEqual(nk_cli.main(), 28)
-            os.close(dup2.call_args.args[0])
-            self.assertEqual([call.args[1] for call in dup2.call_args_list], [2, 1])
-            self.assertIn("could not be removed", said.getvalue())
-            self.assertEqual(len(list((fx.data / "reports").glob("*.zip"))), 1)
+        locked = PermissionError(errno.EACCES, "in use")
+        for name, out, held, expected in (("answer", Full(), "unlink", 28), ("name", io.StringIO(), "replace", 1)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                fx = Fixture(Path(tmp))
+                args = ["nk_cli.py", "report", "--no-doctor", "--json", "--user-data-root", str(fx.data)]
+                with (mock.patch.object(sys, "argv", args), mock.patch.object(nk_cli, "_use_utf8_standard_streams"),
+                      mock.patch.object(nk_cli.os, "dup2") as dup2, mock.patch.object(sys, "stdout", out),
+                      mock.patch.object(sys, "stderr", io.StringIO()),
+                      mock.patch.object(Path if held == "unlink" else os, held, side_effect=locked)):
+                    self.assertEqual(nk_cli.main(), expected)
+                for fd in {call.args[0] for call in dup2.call_args_list}:
+                    os.close(fd)
+                self.assertEqual(list((fx.data / "reports").glob("*.zip")), [])
 
     @unittest.skipUnless(os.path.exists("/dev/full"), "needs a full device")
     def test_answer_on_a_full_device(self) -> None:

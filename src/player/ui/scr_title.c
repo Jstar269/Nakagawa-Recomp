@@ -801,19 +801,25 @@ static void title_focus(NkUi *ui, NkUiId id) {
     else nk_ui_focus(ui, id);
 }
 
-static void title_primary_focus(NkUi *ui, const PlayerUiTitleModel *model, bool hidden) {
+/* `checking`: the launcher checks the game's build, and the first button says so. It has the focus
+   already, and a press on it counts once Play or Build is there: true on that frame. Moving the
+   focus or leaving the page takes the press back. */
+static bool title_primary_focus(NkUi *ui, const PlayerUiTitleModel *model, bool hidden, bool checking) {
     PlayerUiTitleFocus *focus = model->primary_focus;
-    if (!focus) return;
+    if (!focus) return false;
     const PlayerUiTitle *title = model->title;
     const bool enabled = title->primary_action_enabled && !hidden;
     const NkUiId id = nk_ui_focused(ui);
-    if (enabled && (title->primary_action == PLAYER_UI_PRIMARY_PLAY ||
-                    title->primary_action == PLAYER_UI_PRIMARY_BUILD)) {
+    bool pressed = false;
+    if (checking || (enabled && (title->primary_action == PLAYER_UI_PRIMARY_PLAY ||
+                                 title->primary_action == PLAYER_UI_PRIMARY_BUILD))) {
         if (focus->pending && (!focus->fallback || id == focus->fallback)) {
-            if (focus->checking) nk_ui_focus(ui, PLAYER_UI_ID_TITLE_PRIMARY);
-            else title_focus(ui, PLAYER_UI_ID_TITLE_PRIMARY);
+            title_focus(ui, PLAYER_UI_ID_TITLE_PRIMARY);
         }
         focus->pending = false;
+        if (checking && nk_ui_take_activation(ui, PLAYER_UI_ID_TITLE_PRIMARY)) focus->pressed = true;
+        focus->pressed = focus->pressed && nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY;
+        pressed = focus->pressed && !checking;
     } else if (id == PLAYER_UI_ID_TITLE_PRIMARY || id == PLAYER_UI_ID_TITLE_PLAY_ONLINE) {
         *focus = (PlayerUiTitleFocus){.pending = true};
     } else if (focus->pending && !focus->fallback && !enabled) {
@@ -822,8 +828,8 @@ static void title_primary_focus(NkUi *ui, const PlayerUiTitleModel *model, bool 
     } else if (id != focus->fallback) {
         focus->pending = false;
     }
-    /* That check takes a frame or two on a page just opened. Its first button is what Confirm means there. */
-    focus->checking = !enabled && !hidden && title->package_state == PLAYER_UI_PACKAGE_CHECKING;
+    if (!checking) focus->pressed = false;
+    return pressed;
 }
 
 PlayerUiAction player_ui_screen_title(NkUi *ui,
@@ -850,7 +856,9 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
     const bool offer_old = installed && title->primary_action_enabled && model->android_inbox_plays;
     /* Import and play also uses PLAY, even before a package is installed. */
     const bool hide_primary = replace || (waiting && title->primary_action == PLAYER_UI_PRIMARY_PLAY);
-    title_primary_focus(ui, model, hide_primary);
+    const bool checking = title->package_state == PLAYER_UI_PACKAGE_CHECKING && !waiting && !pick_disc &&
+                          !title->primary_action_enabled;
+    const bool pressed = title_primary_focus(ui, model, hide_primary, checking);
     compat_known = title_compatibility_known(title);
     width = model->logical_width > 80.0f ? model->logical_width : 1280.0f;
     height = model->logical_height > 80.0f ? model->logical_height : 800.0f;
@@ -1196,7 +1204,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     const char *primary = safe_text(title->primary_action_label, NK_UI_STR(TITLE_UNAVAILABLE));
                     uint32_t primary_flags = NK_UI_BUTTON_LARGE |
                         (title->primary_action_enabled ? NK_UI_BUTTON_PRIMARY
-                                                       : NK_UI_BUTTON_DISABLED);
+                         : checking ? NK_UI_BUTTON_BUSY : NK_UI_BUTTON_DISABLED);
                     uint32_t save_flags = NK_UI_BUTTON_LARGE |
                         (title->save_folder_enabled ? 0u : NK_UI_BUTTON_DISABLED);
                     /* An empty label means there is no action on this host. */
@@ -1215,7 +1223,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                         if (nk_ui_button_between(ui, PLAYER_UI_ID_TITLE_PRIMARY, primary,
                                                  primary_flags,
                                                  model->offer_ace ? PLAYER_UI_ID_TITLE_TURN_ON_ACE : 0u,
-                                                 mode_under ? PLAYER_UI_ID_TITLE_ACE : 0u)) {
+                                                 mode_under ? PLAYER_UI_ID_TITLE_ACE : 0u) || pressed) {
                             result = action(pick_disc ? PLAYER_UI_ACTION_ADD_DISC : PLAYER_UI_ACTION_PRIMARY,
                                             model->title_index, title->primary_action);
                         }

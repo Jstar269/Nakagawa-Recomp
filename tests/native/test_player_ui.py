@@ -4368,14 +4368,14 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(selected[-1], "0", "Home comes back to the first game")
         self.assertLess(selected.index("39"), len(selected) - 1)
 
-    def test_enter_just_before_home_or_end_opens_the_game_it_was_pressed_on(self) -> None:
-        """#6276: Enter on the middle game, then Home or End before the next frame. The middle game
-        opens. Failing before: the first or the last one did."""
-        for key in ("KEY_HOME", "KEY_END"):
-            with self.subTest(key):
+    def test_enter_just_before_another_page_or_game_opens_the_game_it_was_pressed_on(self) -> None:
+        """#6276: Enter on the second game, then Home, End or Page Down before the next frame. The second
+        game opens. Failing before: another one did, or none where the page turned."""
+        for key, titles in (("KEY_HOME", 3), ("KEY_END", 3), ("KEY_END", 40), ("KEY_PAGEDOWN", 40)):
+            with self.subTest(key, titles=titles):
                 run = self.next_ui_run(
                     "library", ("WAIT_LAID_OUT=5000", "KEY_RIGHT", "WAIT_MS=200", "WITH_NEXT", "KEY_RETURN",
-                                key, "WAIT_MS=300", "WAIT_LAID_OUT=5000"), library_titles=3)
+                                key, "WAIT_MS=300", "WAIT_LAID_OUT=5000"), library_titles=titles)
                 frames = run["frames"]
                 assert isinstance(frames, list)
                 opened = [frame["selected_disc"] for frame in frames if frame["next_route"] == "2"]
@@ -18862,6 +18862,23 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[-1]["next_primary_label"], "PLAY", run["stdout"])
         self.assertEqual(frames[-1]["next_focus"], self.TITLE_PRIMARY,
                          "PLAY has focus once the package check turns it on")
+
+    def test_enter_during_the_package_check_waits_for_play(self) -> None:
+        """#6276: Enter while the page says that the game's build is checked starts the game once the
+        check ends, and not when the focus went to Saves first. Failing before: it opened Saves."""
+        for name, keys, launches in (("stays", (), True), ("moves", ("KEY_RIGHT", "WAIT_MS=100"), False)):
+            with self.subTest(name):
+                run = self.run_player(
+                    "ready", ("WAIT_ONLY_MS=300", "KEY_RETURN", "WAIT_ONLY_MS=200", "KEY_RETURN",
+                              "WAIT_ONLY_MS=100", *keys, "WAIT_MS=4000"),
+                    post_build_ready=True, wait_background=True,
+                    env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "1500"},
+                )
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual("1" in {frame["launch_pending"] for frame in frames}, launches, run["stdout"])
+                if not launches:
+                    self.assertEqual(frames[-1]["next_route"], "2", "the game's page is still open")
 
     def test_title_disables_play_while_another_package_rebuilds(self) -> None:
         """#4328: exercise the title adapter with Authentic ready while Ace builds."""

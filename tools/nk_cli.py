@@ -6092,36 +6092,33 @@ def cmd_report(args: argparse.Namespace) -> int:
         )
         plan = report_bundle.build_plan(inputs, report_bundle.Identity.from_environment(), ROOT,
                                         doctor=doctor)
-        path = None if args.preview else report_bundle.write_bundle(plan, args.output_dir or user_root / "reports")
-    except (report_bundle.ReportError, PackageBuildError) as exc:
-        # The player's output file may be on the same full drive (#6191).
-        if (args.json and isinstance(exc, report_bundle.ReportError)
-                and isinstance(exc.__cause__, OSError) and _is_disk_full_error(exc.__cause__)):
-            return 28  # player_report_failure_phase
-        sys.stderr.write(f"Report error: {exc}\n")
-        return 1
-    files = plan.preview()
-    if args.json:
-        try:
+        files = plan.preview()
+
+        def answer(path: Path | None) -> None:
             print(json.dumps({"path": str(path) if path else None, "archive": plan.archive_name,
                               "files": files, "skipped": [list(item) for item in plan.skipped]}, indent=2),
                   flush=True)
-        except OSError as exc:
-            if not _is_disk_full_error(exc):
-                raise
-            # The player reads no answer, so it says that there is no report: leave none behind.
-            try:
-                if path:
-                    path.unlink(missing_ok=True)
-            except OSError as kept:
-                with contextlib.suppress(OSError):
-                    sys.stderr.write(f"Report error: the drive is full, and the report could not be removed: {kept}\n")
-                    sys.stderr.flush()
+
+        path = None
+        if not args.preview:
+            path = report_bundle.write_bundle(plan, args.output_dir or user_root / "reports",
+                                              answer=answer if args.json else None)
+        elif args.json:
+            answer(None)
+    except (report_bundle.ReportError, PackageBuildError, OSError) as exc:
+        # The player's output file may be on the same full drive (#6191).
+        cause = exc.__cause__ if isinstance(exc, report_bundle.ReportError) else exc
+        if args.json and isinstance(cause, OSError) and _is_disk_full_error(cause):
             # What the streams still hold must not fail again when Python ends.
             empty = os.open(os.devnull, os.O_WRONLY)
             os.dup2(empty, 2)
             os.dup2(empty, 1)
             return 28  # player_report_failure_phase
+        if isinstance(exc, OSError):
+            raise
+        sys.stderr.write(f"Report error: {exc}\n")
+        return 1
+    if args.json:
         return 0
     for item in files:
         print(f"{item['name']}  ({item['bytes']} bytes)")

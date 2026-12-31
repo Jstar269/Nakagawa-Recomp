@@ -1176,10 +1176,11 @@ def build_plan(inputs: ReportInputs, identity: Identity, project_root: Path,
     return plan
 
 
-def write_bundle(plan: BundlePlan, output_dir: Path,
-                 now: _dt.datetime | None = None) -> Path:
+def write_bundle(plan: BundlePlan, output_dir: Path, now: _dt.datetime | None = None,
+                 answer: Callable[[Path], None] | None = None) -> Path:
     """Write the plan's files as one ZIP in ``output_dir`` (made if missing). The archive is
-    written beside its final name and renamed, so a failed write leaves no half-made report."""
+    written beside its final name and renamed, so a failed write leaves no half-made report.
+    ``answer`` tells the caller the final path just before that: when it can't, there is no report."""
     now = now or _dt.datetime.now(_dt.timezone.utc)
     stamp = (max(now.year, 1980), now.month, now.day, now.hour, now.minute, now.second - now.second % 2)
     try:
@@ -1195,6 +1196,8 @@ def write_bundle(plan: BundlePlan, output_dir: Path,
                 info.compress_type = zipfile.ZIP_DEFLATED
                 info.external_attr = 0o644 << 16
                 archive.writestr(info, entry.data)
+        if answer:
+            answer(final)
         os.replace(partial, final)
     except OSError as exc:
         try:

@@ -449,17 +449,16 @@ static void nk_ui_send_pointer(NkUi *ui) {
 /* Focus is about to move to `next` at queue position `before`: an activation
    queued ahead of that move belongs to the control focused when it was
    pressed, not to the one the move reaches. */
-static void nk_ui_bind_waiting(NkUi *ui, size_t before) {
+static void nk_ui_bind_activations(NkUi *ui, size_t before, NkUiId next) {
     size_t i;
-    for (i = 0u; ui->focused != 0u && i < before; ++i) {
+    if (next == 0u || next == ui->focused || ui->focused == 0u) {
+        return;
+    }
+    for (i = 0u; i < before; ++i) {
         if (ui->events[i].type == NK_UI_EV_ACTIVATE && ui->events[i].target == 0u) {
             ui->events[i].target = ui->focused;
         }
     }
-}
-
-static void nk_ui_bind_activations(NkUi *ui, size_t before, NkUiId next) {
-    if (next != 0u && next != ui->focused) nk_ui_bind_waiting(ui, before);
 }
 
 void nk_ui_move_presses(NkUi *ui, const NkUiId *from, const NkUiId *to, size_t count) {
@@ -989,6 +988,7 @@ static void nk_ui_stick_scroll(NkUi *ui) {
 void nk_ui_begin(NkUi *ui, double now_s) {
     size_t first_spatial;
     size_t i;
+    bool pressed;
     if (ui == NULL) {
         return;
     }
@@ -998,7 +998,7 @@ void nk_ui_begin(NkUi *ui, double now_s) {
        or a pointer hit through it goes nowhere. From the first such event on,
        input waits one frame for the laid-out graph, in order; what comes before
        it (an activation of the focused control) runs now. Input is never held
-       twice in a row. */
+       twice in a row for that. */
     first_spatial = ui->event_count;
     if (ui->graph_unplaced && !ui->input_held) {
         for (i = 0u; i < ui->event_count; ++i) {
@@ -1010,9 +1010,21 @@ void nk_ui_begin(NkUi *ui, double now_s) {
         }
     }
     ui->input_held = first_spatial < ui->event_count;
+    /* A press acts before what the screen does for the input after it (Page Down, End, the wheel,
+       another tab, Back): what that shows no longer has the control the press was made on. */
+    for (i = 0u, pressed = false; i < first_spatial; ++i) {
+        switch (ui->events[i].type) {
+        case NK_UI_EV_ACTIVATE: pressed = true; break;
+        case NK_UI_EV_PAGE: case NK_UI_EV_EDGE: case NK_UI_EV_WHEEL: case NK_UI_EV_TAB:
+        case NK_UI_EV_BACK: case NK_UI_EV_MENU: case NK_UI_EV_OPTIONS: case NK_UI_EV_DETAILS:
+            if (pressed) first_spatial = i;
+            break;
+        default: break;
+        }
+    }
     ui->taps_queued = false;
     ui->tapped_back = false;
-    if (ui->input_held) {
+    if (first_spatial < ui->event_count) {
         ui->held_count = ui->event_count - first_spatial;
         memcpy(ui->held_events, &ui->events[first_spatial],
                ui->held_count * sizeof(ui->events[0]));
@@ -1397,9 +1409,6 @@ bool nk_ui_take_event(NkUi *ui, NkUiEventType type, NkUiNavDir *dir) {
             if (dir != NULL) {
                 *dir = event->dir;
             }
-            /* The screen may move the focus for it (Home and End do): a press made before
-               stays with the control it was made on. */
-            nk_ui_bind_waiting(ui, i);
             nk_ui_consume_event(ui, i);
             return true;
         }
@@ -3180,9 +3189,9 @@ const NkUiDrawList *nk_ui_end(NkUi *ui) {
     ui->graph_unplaced = ui->layout_pending;
     memcpy(ui->events, ui->taps, ui->tap_count * sizeof(ui->events[0]));
     ui->event_count = ui->tap_count;
-    ui->taps_queued = ui->tap_count > 0u;
     ui->tap_count = 0u;
     nk_ui_restore_held_events(ui);
+    ui->taps_queued = ui->event_count > 0u;
     if (ui->frame_ok && ui->blending) {
         NkUiRect to;
         nk_ui_draw_buffer_reset(&ui->blend);

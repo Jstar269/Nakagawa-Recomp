@@ -8103,6 +8103,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     now_s = player_ui_nk_now_s(player);
     player_ui_art_pump(player->art);
     player->snd0_index = SIZE_MAX;   /* set again below while a game's page shows */
+    const bool play_pressed = player->title_focus.pressed;
+    player->title_focus.pressed = false;   /* the same */
     player_ui_nk_follow_sounds(player, app);
     player_ui_follow_theme(player, app);
     player_ui_secret_begin(player, app, now_s);
@@ -9101,6 +9103,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.now_s =player_app_reduce_motion(app) ? 0.0 : now_s;
             model.logical_width = scale.logical_w;
             model.logical_height = scale.logical_h;
+            player->title_focus.pressed = play_pressed && !player->title_focus.pending;
             model.primary_focus = &player->title_focus;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
             player->test_no_start_note = model.recorded_no_start;
