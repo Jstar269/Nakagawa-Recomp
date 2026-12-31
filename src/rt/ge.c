@@ -6829,8 +6829,8 @@ static int s_sprite_subpixel_noted;   /* fill_sprite's once-per-run note */
 
 /* The texel under pixel p's centre, in whole numbers up to the end: a tie is a whole quotient, and one
  * less over the bar is the texel below it. */
-static float sprite_sample(GeSpriteStep step, float edge, float start, float dir, int p) {
-    if (!step.span) return start + (float)p * dir;
+static float sprite_sample(GeSpriteStep step, float edge, double start, double dir, int p) {
+    if (!step.span) return (float)(start + p * dir);
     const int64_t over = (2 * (int64_t)p + 1) * step.delta - (step.bias < 0.0f);
     return (float)((int64_t)edge + ge_line_floordiv(over, 2 * step.span));
 }
@@ -6928,13 +6928,15 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
      * its centre (PSP-GE-SAMPLE-001, the rule sample_level_f documents): u runs from the
      * u of the vertex on the left edge to the u of the vertex on the right edge, whichever
      * endpoint each is, and likewise v (ge_sprite_span, above). */
-    float u_dir = (xb > xa) ? (u_right - u_left) / (float)(xb - xa) : 0.0f;
-    float v_dir = (yb > ya) ? (v_bottom - v_top) / (float)(yb - ya) : 0.0f;
+    /* Round once at the sample. Rounding the start and step to float separately puts 20 - 19.5 * 20/30
+     * just below 7 and drops a sixteenth of the filter weight (#6099). The PSP weights here are unmeasured. */
+    const double u_dir = xb > xa ? ((double)u_right - u_left) / (xb - xa) : 0.0;
+    const double v_dir = yb > ya ? ((double)v_bottom - v_top) / (yb - ya) : 0.0;
     const GeSpriteStep us = ge_sprite_step(&ge, p0, p1, persp, xb-xa, yb-ya, u_left, u_right, v_top, v_bottom, 1);
     const GeSpriteStep vs = ge_sprite_step(&ge, p0, p1, persp, xb-xa, yb-ya, u_left, u_right, v_top, v_bottom, 0);
-    float u_start = u_left + 0.5f * u_dir;
-    float v_start = v_top + 0.5f * v_dir;
-    float rho2 = tex_footprint_rho2(u_dir, 0.0f, 0.0f, v_dir);
+    const double u_start = u_left + 0.5 * u_dir;
+    const double v_start = v_top + 0.5 * v_dir;
+    float rho2 = tex_footprint_rho2((float)u_dir, 0.0f, 0.0f, (float)v_dir);
     int spr_auto16 = ge_lod_log16(sqrtf(rho2));
     /* The slope mode's 1/w: 1 in through mode; a transform-mode sprite takes its second
      * vertex's, as it does for colour, depth and fog (unmeasured on a PSP). */

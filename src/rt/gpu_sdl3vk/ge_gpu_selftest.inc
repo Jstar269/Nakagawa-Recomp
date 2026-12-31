@@ -20463,6 +20463,54 @@ static int coherence_run_exact_modes(void) {
     return ok;
 }
 
+/* #6099's four through sprites, plus a reversed vertical step. Red and green give u and v in sixteenths
+ * from the first texel centre. Blue mixes both axes and stays nonzero so two empty draws cannot pass.
+ * PSP-GE-EXACT-006 measured the mix, not these coordinates. Compare the renderers only. */
+static int blx_scaled(uint32_t *out) {
+    static const struct { const char *name; int x, side, mip; RawSpriteVtx v[2]; } cases[] = {
+        { "scaled",       10, 30, 0, { {  0,  0,  10, 12, 0 }, { 20, 20,  40, 42, 0 } } },
+        { "swapped",      10, 30, 0, { {  0, 20,  40, 12, 0 }, { 20,  0,  10, 42, 0 } } },
+        { "reversed mip", 235, 30, 1, { { 20,  0, 235, 12, 0 }, {  0, 20, 265, 42, 0 } } },
+        { "fractional",   55, 14, 0, { { 12,  0, 55, 12.25f, 0 }, { 0, 12, 69, 26.25f, 0 } } },
+        { "reversed v",   10, 30, 0, { {  0, 20,  10, 12, 0 }, { 20,  0,  40, 42, 0 } } },
+    };
+    uint32_t *fb = (uint32_t *)SR_HOST(0x04000000u);
+    for (uint32_t i = 0; i < 320u; i++)
+        ((uint32_t *)SR_HOST(BLX_TEX))[i] = 0xFF010000u | (blx_hash(i) & 0xFE0000u) | ((i & 240u) << 8) | ((i & 15u) << 4);
+    sr_gpu_vram_dirty(BLX_TEX, 320u * 4u);
+    int ok = 1;
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+        StpList l;
+        stp_begin(&l, 0x04000000u, 3u, 0);
+        stp_emit(&l, 0x24, 0); stp_emit(&l, 0x21, 0); stp_emit(&l, 0x27, 0); stp_emit(&l, 0x28, 0);
+        blx_texture(&l, BLX_TEX, 16u, 4u, 4u, 3u, cases[c].mip ? 0x107u : 0x101u);
+        if (cases[c].mip) {
+            stp_emit(&l, 0xC2, 1u << 16); stp_emit(&l, 0xA1, (BLX_TEX + 1024u) & 0xFFFFFFu);
+            stp_emit(&l, 0xA9, 0x080008u); stp_emit(&l, 0xB9, 0x303u);
+        }
+        memcpy(SR_HOST(0x08060000u), cases[c].v, sizeof cases[c].v);
+        stp_emit(&l, 0x01, 0x060000u); stp_emit(&l, 0x04, (6u << 16) | 2u);
+        stp_emit(&l, 0xC2, 0); stp_emit(&l, 0xC6, 0); stp_emit(&l, 0x1E, 0);
+        stp_end(&l);
+        for (int gpu = 0; gpu <= 1; gpu++) {
+            coherence_reset_targets();
+            memset(fb, 0, 512u * 42u * 4u);
+            sr_gpu_vram_dirty(0x04000000u, 512u * 42u * 4u);
+            if (!exact_run(gpu, 42u)) return 0;
+            if (!gpu) memcpy(out, fb, 512u * 42u * 4u);
+        }
+        int wrong = 0;
+        for (int y = 12; y < 12 + cases[c].side; y++) for (int x = cases[c].x; x < cases[c].x + cases[c].side; x++) {
+            const int i = y * 512 + x;
+            if (out[i] == fb[i] && (out[i] & 0xFF0000u)) continue;
+            if (!wrong++) fprintf(stderr, "gpu coherence selftest [bilinear-exact]: FAIL %s at (%d,%d), ge.c %08x, GPU %08x\n",
+                                  cases[c].name, x, y, out[i], fb[i]);
+            ok = 0;
+        }
+    }
+    return ok;
+}
+
 static int coherence_run_bilinear_exact(void) {
     const char *name = "bilinear-exact";
     if (s_scale != 1) {      /* the pixels read back lie half a device pixel off a PSP's centres */
@@ -20508,12 +20556,13 @@ static int coherence_run_bilinear_exact(void) {
                 "ge.c's\n", name, filter[c / 2u], wrap[c % 2u], wrong);
         ok = 0;
     }
+    if (ok) ok = blx_scaled(px[0]);
     coherence_reset_targets();
     if (vram) { memcpy(SR_HOST(0x04000000u), vram, GEGPU_VRAM_BYTES); sr_gpu_vram_dirty(0x04000000u, GEGPU_VRAM_BYTES); }
     *s_ge = saved;
     free(vram); free(px[0]); free(px[1]);
     if (ok) printf("gpu coherence selftest: PASS %-22s eight PSP pictures, on ge.c and the GPU, two of them from a drawn picture; "
-                   "four levels and a texel to a pixel as ge.c\n", name);
+                   "four levels, a texel to a pixel and scaled sprites as ge.c\n", name);
     return ok;
 }
 

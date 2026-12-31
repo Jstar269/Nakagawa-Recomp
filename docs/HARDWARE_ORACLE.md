@@ -1961,8 +1961,13 @@ One console is one data point; see §11. Nothing here closes issue #70
     fixed-function blending lacks) equal to `ge.c`; `blend-parity-ff` holds the 386 fixed-function ones only within 2 per channel; `psp-raster` compares
     PSP-GE-RASTER-001's cells with the PSP directly, 20 of them within 2. The texture functions of an ordinary draw run in floating point there and
     are not held exact by any case; under the color test they are whole numbers and exact (`color-test`).
-  - No test in this tree draws these cells through `ge.c`. That it gives the digests was checked by running the probe's own lists on it at the
-    commit of the run. The probe's expected values keep the single cut for `quad-*`, so a run after #6099 reports the same 8 differences.
+  - `ge-cpu-profile-validate-selftest` draws all eight `quad-*` pictures through `ge.c`. At 1x, `bilinear-exact` checks both renderers
+    against the eight PSP digests and Vulkan again with the two 8888 textures drawn on the GPU. The probe still expects a single cut.
+    The four scaled sprites in [#6099](https://github.com/Jstar269/Nakagawa-Recomp/issues/6099) and a vertical reversal compare
+    the renderers only. Their PSP weights are unmeasured. In software, rounding the start and step separately could put a sample
+    just below a weight boundary, for example at x = 254 in the reversed mip sprite.
+  - [#6313](https://github.com/Jstar269/Nakagawa-Recomp/issues/6313) reports 0.23 ms before #6179 and 0.44 ms after it per frame
+    of the 3D demo at 1x Authentic on an Adreno 722. This measures the whole draw, including the other changes in #6179.
   - One console, one launch each. Clear mode, alpha, colour, depth and stencil tests, logic operations, write masks and antialiasing were off.
     Not covered: blending with both factors free at once, texture alphas other than the ones named in `tf-*`, CLUT, DXT and swizzled
     textures, bilinear between mip levels, a secondary colour, lit colours, fog in a 16-bit target, fog across a primitive, and depth.
