@@ -6075,6 +6075,10 @@ def cmd_report(args: argparse.Namespace) -> int:
                                         doctor=doctor)
         path = None if args.preview else report_bundle.write_bundle(plan, args.output_dir or user_root / "reports")
     except (report_bundle.ReportError, PackageBuildError) as exc:
+        # The player's output file may be on the same full drive (#6191).
+        if (args.json and not args.preview and isinstance(exc, report_bundle.ReportError)
+                and isinstance(exc.__cause__, OSError) and _is_disk_full_error(exc.__cause__)):
+            return 28  # player_report_failure_phase
         sys.stderr.write(f"Report error: {exc}\n")
         return 1
     files = plan.preview()

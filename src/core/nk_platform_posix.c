@@ -103,7 +103,10 @@ uint64_t nk_platform_skip_file_hole(FILE *file, uint64_t offset, uint64_t end) {
     off_t saved = lseek(fd, 0, SEEK_CUR);
     if (saved < 0 || offset >= end) return offset;
     off_t next = lseek(fd, (off_t)offset, SEEK_DATA);
-    if (next < 0 && errno != ENXIO) return offset;
+    if (next < 0) {
+        struct stat st;
+        if (errno != ENXIO || fstat(fd, &st) != 0 || st.st_size < (off_t)end) return offset;
+    }
     if (next >= 0 && lseek(fd, saved, SEEK_SET) < 0) return offset;
     uint64_t data = next < 0 || (uint64_t)next > end ? end : (uint64_t)next;
     if (data > offset && nk_fseek64(file, (int64_t)data, SEEK_SET) == 0) return data;

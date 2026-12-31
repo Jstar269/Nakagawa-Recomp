@@ -5829,8 +5829,18 @@ class LinkerSpellingTests(unittest.TestCase):
             )
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         vendored, sdk = "-Isrc/rt/atrac3p/libavutil ", f'-I"{root}/sdk/include"'
-        commands = [line for line in completed.stdout.replace("\\\n", " ").splitlines()
-                    if vendored in line and sdk in line]
+        lines = completed.stdout.replace("\\\n", " ").splitlines()
+        for output in ("default_recomp.i", "psmf_media_selftest.exe",
+                       "psmf_media_selftest_csc_mutant.exe", "hle_focus_media_stubs.o",
+                       "psmf_media_focused_selftest.exe"):
+            with self.subTest(output=output):
+                recipes = [line for line in lines if f"-o {root}/{output}" in line]
+                self.assertEqual(len(recipes), 1)
+                recipe = recipes[0]
+                self.assertIn(vendored, recipe)
+                self.assertIn(sdk, recipe)
+                self.assertLess(recipe.index(vendored), recipe.index(sdk))
+        commands = [line for line in lines if vendored in line and sdk in line]
         self.assertGreater(len(commands), 60)
         self.assertEqual([line[-120:] for line in commands if line.index(vendored) > line.index(sdk)], [])
 

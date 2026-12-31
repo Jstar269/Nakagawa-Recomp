@@ -4651,6 +4651,7 @@ static void test_library_card_status_text(void) {
         "The SD card is unavailable. Put it back and try again."
     };
     for (size_t i = 0; i < sizeof(advice) / sizeof(advice[0]); ++i) {
+        assert(!strcmp(nk_android_disc_advice(-2 - (int)i), advice[i]));
         player_library_status_text(false, false, false, true, 40901, advice[i], out, sizeof(out));
         assert(!strcmp(out, advice[i]));
     }
@@ -33298,18 +33299,25 @@ static void test_sparse_run_log(void) {
     snprintf(session->boot_event_file_path, sizeof(session->boot_event_file_path),
              "%s", app->boot_event_file_path);
     assert(write_sparse_event_file(app->boot_event_file_path, gap,
-                                  "\nSR_MARK: after gap\n"));
+                                  "\nSR_MARK: after gap\nSR_MARK: damaged"));
     FILE *file = nk_fopen_utf8(app->boot_event_file_path, "r+b");
-    assert(file && nk_fseek64(file, 2 * gap, SEEK_SET) == 0);
-    assert(fputs("\nBOOT_EVENT phase=stop reason=semantic-boundary boundary=after-gap issue=6210\n",
-                 file) >= 0);
-    assert(fclose(file) == 0);
-    app->is_game_running = true;
-    app->game_stop = PLAYER_GAME_STOP_START_TIMEOUT;
-    /* A filesystem may report the whole file as data. Probe both gaps on a separate descriptor. */
+    assert(file && nk_fseek64(file, 0, SEEK_END) == 0);
+    assert(fputc(0, file) == 0 && fputc('\n', file) == '\n');
+    /* Probe the first gap before making a log larger than 4 GiB. */
     int probe = open(app->boot_event_file_path, O_RDONLY);
     assert(probe >= 0);
     off_t first = lseek(probe, 0, SEEK_DATA);
+    const uint64_t at = first > 0 ? (UINT64_C(1) << 32) + gap : 2 * gap;
+    assert(nk_fseek64(file, (int64_t)at, SEEK_SET) == 0);
+    static const char tail[] =
+        "\nBOOT_EVENT phase=window_ready backend=vulkan\r\n"
+        "BOOT_EVENT phase=window_ready backend=bad\0ignored\n"
+        "BOOT_EVENT phase=stop reason=semantic-boundary boundary=bad\0ignored\n";
+    static const char stop[] = "BOOT_EVENT phase=stop reason=semantic-boundary boundary=after-gap issue=6210";
+    assert(fwrite(tail, 1, sizeof(tail) - 1, file) == sizeof(tail) - 1);
+    assert(fputs(stop, file) >= 0 && fclose(file) == 0);
+    app->is_game_running = true;
+    app->game_stop = PLAYER_GAME_STOP_START_TIMEOUT;
     off_t second = lseek(probe, gap + 1024u * 1024u, SEEK_DATA);
     assert(close(probe) == 0);
     bool holes = first > 0 && second > (off_t)(gap + 1024u * 1024u);
@@ -33320,9 +33328,16 @@ static void test_sparse_run_log(void) {
     fflush(stdout);
     if (holes) assert(read < NK_LAUNCH_RUN_LOG_MAX_BYTES + 1024u * 1024u);
     else puts("SKIP sparse log byte limit: SEEK_DATA did not report both holes");
-    assert(app->boot_event_read_offset > 2 * gap);
+    /* The event reader waits for a newline. Only the stop reader takes the final fragment. */
+    assert(app->boot_event_read_offset == at + sizeof(tail) - 1);
+    assert(!strcmp(app->child_renderer, "vulkan") && !app->startup_stop[0]);
+    assert(!strcmp(app->last_error.error_code, "RUNTIME_SEMANTIC_BOUNDARY"));
     assert(strstr(app->last_error.boundary_text, "after-gap"));
     assert(run_log_contains(kept, "SR_MARK: after gap"));
+    assert(!run_log_contains(kept, "SR_MARK: damaged"));
+    char cut[80];
+    snprintf(cut, sizeof(cut), "first %llu bytes", (unsigned long long)(at + 1));
+    assert(run_log_contains(kept, cut) && run_log_contains(kept, "backend=vulkan"));
     free(app);
 }
 #endif
@@ -34840,6 +34855,12 @@ static void packed_queue(PlayerApp *app) {
 }
 
 #ifdef NK_PLAYER_STATE_TEST_SEAMS
+static bool packed_flush_full(FILE *file) {
+    (void)file;
+    errno = ENOSPC;
+    return false;
+}
+
 static bool packed_no_room(const char *path, uint64_t *available) {
     (void)path;
     *available = 0;
@@ -34940,6 +34961,16 @@ static void test_packed_tools_build(const char *self_executable) {
     assert(nk_platform_path_missing(packed->folder));
     player_app_unpack_finished(app, failed, code, message);
     assert(app->active_view == VIEW_PROBLEM_REPORT && !player_app_unpack_take_report(app));
+    assert(app->report.phase == PLAYER_REPORT_DISK_FULL);
+    player_app_set_view(app, VIEW_SETTINGS);
+    assert(player_app_unpack_for_report(app));
+    package_builder_unpack_flush = packed_flush_full;
+    failed = package_builder_unpack_tools(app->install_root, packed->user_root, NULL, NULL,
+                                          code, sizeof(code), message, sizeof(message));
+    package_builder_unpack_flush = nk_platform_sync_file;
+    assert(failed == PACKAGE_UNPACK_FAILED && !strcmp(code, "DISK_FULL"));
+    player_app_unpack_finished(app, failed, code, message);
+    assert(app->active_view == VIEW_PROBLEM_REPORT && app->report.phase == PLAYER_REPORT_DISK_FULL);
     char details[PLAYER_ERROR_DETAILS_MAX + 8192];
     assert(player_app_format_log_report(app, "test-version", details, sizeof(details)));
     assert(strstr(details, "test-version") && strstr(details, "SOURCE_NOT_FOUND") &&
@@ -38609,6 +38640,10 @@ static void homebrew_came_with_saves(PlayerApp *app, const char *root, const cha
     assert(player_app_back_up_saves(app, game, "20261229-100900", PLAYER_SAVE_BACKUP_MANUAL, second,
                                     sizeof(second), error, sizeof(error)) == PLAYER_SAVES_DONE);
     assert(strstr(error, "WORLD.BIN") && stick_test_zip_text(second, save, "changed too"));
+    /* #6192: 32 DATA files, WORLD and, on the shared stick, five PART files. */
+    assert(strstr(error, "DATA00.BIN") && !strstr(error, "SAVE.DAT"));
+    assert(strstr(error, shared ? "PART0.BIN, WORLD.BIN, DATA00.BIN, DATA01.BIN, DATA02.BIN, DATA03.BIN and 32 more"
+                                : "WORLD.BIN, DATA00.BIN, DATA01.BIN, DATA02.BIN, DATA03.BIN, DATA04.BIN and 27 more"));
     assert(stick_test_zip_count(second, "PSP/GAME/COOL/DATA") == 0u);
     assert(stick_test_zip_count(first, "PSP/GAME/COOL/DATA") == HOMEBREW_SMALL_FILES);
     /* Too many for a backup: the program's folder stays out of it, and a restore of the other save leaves
@@ -38618,6 +38653,8 @@ static void homebrew_came_with_saves(PlayerApp *app, const char *root, const cha
     assert(player_app_back_up_saves(app, game, "20261229-100910", PLAYER_SAVE_BACKUP_MANUAL, second,
                                     sizeof(second), error, sizeof(error)) == PLAYER_SAVES_DONE);
     assert(strstr(error, "PSP/GAME/COOL") != NULL && stick_test_zip_count(second, "PSP/GAME") == 0u);
+    assert(strstr(error, "WORLD.BIN") && strstr(error, "DATA00.BIN") &&
+           strstr(error, shared ? "and 32 more" : "and 27 more"));
     assert(stick_test_zip_text(second, savedata, "a save of its own"));
     stick_test_file(root, savedata, "changed");
     kept[0] = '\0';
@@ -52179,6 +52216,11 @@ static void test_problem_report_page_belongs_to_its_game(void) {
     player_app_begin_problem_report(app, &start, false);
     assert(strcmp(app->report.game.title_name, "Synthetic Game B") == 0 &&
            app->report.file_count == 0);
+
+    /* #6191: only a confirmed space failure writing the ZIP offers Copy details. */
+    assert(player_report_failure_phase(true, 28) == PLAYER_REPORT_DISK_FULL);
+    assert(player_report_failure_phase(false, 28) == PLAYER_REPORT_FAILED);
+    assert(player_report_failure_phase(true, 1) == PLAYER_REPORT_FAILED);
 
     /* The ZIP is written for the game the page names. */
     assert(!player_app_finish_problem_report(app, &result, false, &start));

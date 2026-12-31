@@ -937,8 +937,13 @@ typedef enum {
     PLAYER_REPORT_DONE,         /* the ZIP is at path */
     PLAYER_REPORT_FAILED,
     PLAYER_REPORT_NO_PYTHON,    /* no interpreter: the page gives the command to run */
-    PLAYER_REPORT_DISK_FULL    /* Copy details without unpacking the tools */
+    PLAYER_REPORT_DISK_FULL    /* Copy details without a ZIP */
 } PlayerReportPhase;
+
+/* nk_cli.py report --json signals a full drive by exit status even if it can't write a log. */
+static inline PlayerReportPhase player_report_failure_phase(bool create, int exit_code) {
+    return create && exit_code == 28 ? PLAYER_REPORT_DISK_FULL : PLAYER_REPORT_FAILED;
+}
 
 #define PLAYER_REPORT_MAX_FILES 24
 #define PLAYER_REPORT_FILE_NAME 72

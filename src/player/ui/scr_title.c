@@ -830,12 +830,15 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
     theme = nk_ui_theme(ui);
     title = model->title;
     const bool pick_disc = model->host == NK_HOST_ANDROID &&
+                           title->primary_action == PLAYER_UI_PRIMARY_NONE &&
                            nk_android_disc_needs_picker(title->library_status_detail);
     const bool waiting = model->android_inbox_checking || model->android_file_working;
     const bool replace = !pick_disc && !waiting && model->android_inbox_replace;
     const bool installed = title->package_state == PLAYER_UI_PACKAGE_READY &&
                            title->primary_action == PLAYER_UI_PRIMARY_PLAY;
-    const bool hide_primary = replace || (waiting && installed);
+    const bool offer_old = installed && title->primary_action_enabled && model->android_inbox_plays;
+    /* Import and play also uses PLAY, even before a package is installed. */
+    const bool hide_primary = replace || (waiting && title->primary_action == PLAYER_UI_PRIMARY_PLAY);
     title_primary_focus(ui, model, hide_primary);
     compat_known = title_compatibility_known(title);
     width = model->logical_width > 80.0f ? model->logical_width : 1280.0f;
@@ -964,9 +967,9 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
             if (replace) {
                 nk_ui_text_role(ui, TITLE_ID_INBOX_NOTICE, model->android_inbox_state,
                                 NK_UI_TYPE_BODY_S, theme->paper);
-                const bool offer_old = installed && title->primary_action_enabled;
                 if (nk_ui_button_between(ui, PLAYER_UI_ID_TITLE_INBOX_REPLACE,
-                                         NK_UI_STR(TITLE_INBOX_REPLACE_BUTTON), NK_UI_BUTTON_PRIMARY,
+                                         NK_UI_STR(TITLE_INBOX_REPLACE_BUTTON),
+                                         NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_FINAL,
                                          0u, offer_old ? PLAYER_UI_ID_TITLE_PLAY_INSTALLED : 0u))
                     result = action(PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE, model->title_index,
                                     PLAYER_UI_PRIMARY_NONE);
@@ -1318,7 +1321,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
             }
             /* Play online (#5842) under PLAY's row, whose first button is the default: Down reaches
                it, and focus on it shows its line too. */
-            if (model->play_online && !waiting) {
+            if (model->play_online && !waiting && !replace) {
                 NkUiLayout online = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
                                                 NK_UI_SPACE_2);
                 if (nk_ui_begin_container(ui, TITLE_ID_PLAY_ONLINE, &online, NULL)) {
@@ -1371,8 +1374,9 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
             if (!pick_disc && !waiting && model->android_inbox_state != NULL) {
                 const struct { NkUiId id; const char *text; uint32_t rgba; } lines[] = {
                     {TITLE_ID_INBOX_NOTICE, replace ? NULL : model->android_inbox_state, theme->paper},
-                    {TITLE_ID_INBOX_PLAYS, replace && model->android_inbox_plays
-                        ? NK_UI_STR(TITLE_PLAY_INSTALLED_NOTE) : model->android_inbox_plays, theme->muted},
+                    {TITLE_ID_INBOX_PLAYS, replace
+                        ? (offer_old ? NK_UI_STR(TITLE_PLAY_INSTALLED_NOTE) : NULL)
+                        : model->android_inbox_plays, theme->muted},
                     {TITLE_ID_INBOX_REASON, model->android_inbox_reason, theme->muted},
                     {TITLE_ID_INBOX_REPLACE, model->android_inbox_replace, theme->paper},
                 };

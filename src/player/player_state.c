@@ -21265,7 +21265,6 @@ static void player_stick_unsplit(PlayerStick *stick) {
     for (size_t i = 0u; stick->written && i < stick->written_count; ++i) free(stick->written[i]);
     free(stick->written);
     stick->written = NULL;
-    stick->originals[0] = '\0';
     stick->written_count = stick->own_count = 0u;
     stick->note[0] = '\0';
 }
@@ -23713,12 +23712,16 @@ static char **player_program_paths(const NkPbpHomebrewWritten *written, const ch
 }
 
 /* #6192: an old backup can use these files only while the same import is here. */
-static void player_program_omitted(const NkPbpHomebrewWritten *files, char *out, size_t size) {
-    if (!files->omitted_count) return;
+static void player_program_omitted(const NkPbpHomebrewWritten *files, size_t kept,
+                                   char *out, size_t size) {
+    const size_t dropped = files->own_count - kept;
+    if (!files->omitted_count && !dropped) return;
     char list[300] = "";
     PlayerSavesNamed names = {0};
-    for (size_t i = 0; i < files->omitted_count; ++i) {
-        const char *name = files->own[files->own_count + i];
+    /* Name the large originals first, then the small ones displaced by the player's files. */
+    for (size_t i = 0; i < files->omitted_count + dropped; ++i) {
+        const char *name = i < files->omitted_count ? files->own[files->own_count + i]
+                                                    : files->own[kept + i - files->omitted_count];
         const char *leaf = strrchr(name, '/');
         if (leaf && strlen(list) + strlen(name) + sizeof(", ") + PLAYER_SAVES_NOTE_MORE_MAX > sizeof(list))
             name = leaf + 1;
@@ -23731,7 +23734,8 @@ static void player_program_omitted(const NkPbpHomebrewWritten *files, char *out,
 /* A homebrew program keeps its saves in its own folder in PSP/GAME. What it wrote or changed there goes
    into a backup, and so do its small own files, as a save that came with the folder looks like them; the
    rest its import has (#5625). Where that can't be told, the folder stays one unit. */
-static void player_stick_split_program(PlayerApp *app, PlayerStick *stick, const GameRecord *game) {
+static void player_stick_split_program(PlayerApp *app, PlayerStick *stick, const GameRecord *game,
+                                       NkPbpHomebrewWritten *files) {
     char folder[NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 1u];
     char unit[sizeof(folder) + 16u];
     NkPbpHomebrewWritten written;
@@ -23749,12 +23753,13 @@ static void player_stick_split_program(PlayerApp *app, PlayerStick *stick, const
         stick->program = at;
         stick->written_count = written.count + written.own_count;
         stick->own_count = written.own_count;
-        player_program_omitted(&written, stick->originals, sizeof(stick->originals));
+        *files = written;
         if (stick->written_count > 0u)
             snprintf(stick->note, sizeof(stick->note), PLAYER_BACKUP_PROGRAM "%s %s\n",
                      written.version, unit);
+    } else {
+        nk_pbp_homebrew_written_free(&written);
     }
-    nk_pbp_homebrew_written_free(&written);
 }
 
 /* The small files of a homebrew program in its import, which is laid out like a stick. They are what a
@@ -23788,7 +23793,7 @@ static bool player_import_files(PlayerApp *app, const GameRecord *game, PlayerIm
     snprintf(unit, sizeof(unit), "PSP/GAME/%s", folder);
     /* A file there that differs from the import's own list is damaged, and no save. */
     for (; files.count > 0u; --files.count) free(files.paths[files.count - 1u]);
-    player_program_omitted(&files, out->originals, sizeof(out->originals));
+    player_program_omitted(&files, files.own_count, out->originals, sizeof(out->originals));
     if (files.own_count > 0u && (out->paths = player_program_paths(&files, unit)) != NULL) {
         out->count = files.own_count;
         snprintf(out->note, sizeof(out->note), PLAYER_BACKUP_PROGRAM "%s %s\n", files.version, unit);
@@ -23928,8 +23933,10 @@ static bool player_stick_backup_paths(PlayerApp *app, PlayerStick *stick, const 
                                       size_t error_size) {
     const bool installs =
         kind != PLAYER_SAVE_BACKUP_BEFORE_LAUNCH || player_homebrew_key_valid(game->disc_id);
+    NkPbpHomebrewWritten files = {0};
+    stick->originals[0] = '\0';
     if (kind == PLAYER_SAVE_BACKUP_BEFORE_LAUNCH || kind == PLAYER_SAVE_BACKUP_MANUAL)
-        player_stick_split_program(app, stick, game);
+        player_stick_split_program(app, stick, game, &files);
     else
         player_stick_unsplit(stick);
     const char **paths = player_stick_paths_room(app, stick, game->iso_path);
@@ -23937,10 +23944,13 @@ static bool player_stick_backup_paths(PlayerApp *app, PlayerStick *stick, const 
     *out_paths = NULL;
     *out_count = 0u;
     if (!paths) {
+        nk_pbp_homebrew_written_free(&files);
         player_saves_error(error, error_size, "There was not enough memory to back up the saves.");
         return false;
     }
     (void)player_stick_mark_left_out(app, stick, installs, paths, &saves_fit);
+    player_program_omitted(&files, stick->own_count, stick->originals, sizeof(stick->originals));
+    nk_pbp_homebrew_written_free(&files);
     if (!saves_fit) {
         if (why) *why = PLAYER_NO_BACKUP_TOO_BIG;
         player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_TOO_BIG,
@@ -24099,13 +24109,13 @@ static PlayerSavesResult player_saves_back_up_stick(PlayerApp *app, int game_ind
     if (result == PLAYER_SAVES_DONE || result == PLAYER_SAVES_NOTHING) {
         char note[400];
         player_stick_left_out_note(&stick, false, note, sizeof(note));
-        if (note[0]) {
-            player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_LEFT_OUT, note,
-                                   error, error_size);
-            /* Nothing but folders too big for it: no backup was made. */
-            if (result == PLAYER_SAVES_NOTHING) result = PLAYER_SAVES_FAILED;
-        } else if (stick.originals[0]) {
-            player_saves_error(error, error_size, "%s", stick.originals);
+        if (note[0] || stick.originals[0]) {
+            char folders[PLAYER_SAVE_BACKUP_ERROR_MAX] = "";
+            if (note[0])
+                player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_LEFT_OUT, note,
+                                       folders, sizeof(folders));
+            player_saves_error(error, error_size, "%s%s%s", folders,
+                               folders[0] && stick.originals[0] ? " " : "", stick.originals);
             if (result == PLAYER_SAVES_NOTHING) result = PLAYER_SAVES_FAILED;
         }
     }

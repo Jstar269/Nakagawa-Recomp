@@ -8,6 +8,7 @@ from __future__ import annotations
 import ast
 import ctypes
 import datetime as dt
+import errno
 import json
 import os
 import re
@@ -1504,6 +1505,21 @@ class CliTests(unittest.TestCase):
              "--user-data-root", str(fx.data), "--logs-dir", str(fx.logs), "--config-dir", str(fx.config),
              "--title", "TEST00001", "--title-name", "Test Game", *extra],
             capture_output=True, text=True, env=env, cwd=str(ROOT), timeout=120, check=False)
+
+    def test_report_write_out_of_space(self) -> None:
+        # #6191: even the worker's output file can be on the full drive.
+        import nk_cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(Path(tmp))
+            args = ["nk_cli.py", "report", "--no-doctor", "--json", "--user-data-root", str(fx.data)]
+            for code, expected in ((errno.ENOSPC, 28), (errno.EIO, 1)):
+                with (self.subTest(code=code), mock.patch.object(sys, "argv", args),
+                      mock.patch.object(nk_cli, "_use_utf8_standard_streams"),
+                      mock.patch.object(zipfile.ZipFile, "writestr", side_effect=OSError(code, "write")),
+                      mock.patch.object(sys, "stderr")):
+                    self.assertEqual(nk_cli.main(), expected)
+                    self.assertEqual(list((fx.data / "reports").iterdir()), [])
 
     def test_preview_writes_nothing_and_report_writes_one_zip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

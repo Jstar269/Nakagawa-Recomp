@@ -15217,6 +15217,7 @@ static void test_title_android_inbox_notice(void) {
         if (!ui) continue;
         NkUiPrefs prefs = {.touch = true, .reduce_motion = true};
         nk_ui_set_prefs(ui, &prefs);
+        nk_ui_input_read(ui, NK_UI_FINAL_WAIT_S + 1.0);
         NkUiViewport viewport = flow_viewport(w, h);
         NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
         g_flow_width = scale.logical_w;
@@ -15252,6 +15253,7 @@ static void test_title_android_inbox_notice(void) {
         NkUiEvent accept = {.type = NK_UI_EV_ACTIVATE, .down = true};
         g_flow_width = scale.logical_w;
         g_flow_height = scale.logical_h;
+        nk_ui_input_read(ui, NK_UI_FINAL_WAIT_S + 1.0);
         nk_ui_push_event(ui, &accept);
         nk_ui_begin(ui, 0.0);
         PlayerUiAction result = draw_flow_case(ui, FLOW_PAGE_TITLE_INBOX);
@@ -27640,7 +27642,15 @@ static void test_android_exported_file_page(void) {
           "while a file is added the page shows its percent and no second button");
     CHECK(act.kind != PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE,
           "the button cannot be pressed while a file is added");
+    game.package_state = PLAYER_UI_PACKAGE_MISSING;
+    player_ui_package_action(&game, false, NK_RUNTIME_PACKAGE_MISSING, true, false);
+    act = android_fonts_frame(ui, &model, NULL, PLAYER_UI_ID_TITLE_PRIMARY, dump, sizeof(dump));
+    CHECK(act.kind != PLAYER_UI_ACTION_PRIMARY && !strstr(dump, "IMPORT AND PLAY"),
+          "Import and play waits while Add copies the file");
     model.android_file_working = NULL;
+    act = android_fonts_frame(ui, &model, NULL, PLAYER_UI_ID_TITLE_PRIMARY, dump, sizeof(dump));
+    CHECK(act.kind == PLAYER_UI_ACTION_PRIMARY, "Import and play returns after copying");
+    player_ui_package_action(&game, false, NK_RUNTIME_PACKAGE_MISSING, false, false);
 
     /* A game with a build keeps the button, for a newer one (#5524): PLAY stays the first
        choice, and a file being added shows its line there too. Failing before: only a page
@@ -27680,6 +27690,53 @@ static void test_android_exported_file_page(void) {
             CHECK(nk_ui_focused(ui) == (moved ? PLAYER_UI_ID_TITLE_BACK : PLAYER_UI_ID_TITLE_PRIMARY),
                   "Play takes focus after the check unless the user moved");
             ready.primary_focus = NULL;
+        }
+        /* #6276: a press on Saves still belongs to it on the frame the check ends. */
+        for (int finish = 0; finish < 4; ++finish) {
+            PlayerUiTitle checked = playable;
+            PlayerUiTitleModel page = ready;
+            PlayerUiTitleFocus focus = {.pending = true};
+            page.primary_focus = &focus;
+            page.title = &checked;
+            page.android_inbox_checking = true;
+            nk_ui_focus(ui, 0u);
+            for (int i = 0; i < 3; ++i)
+                (void)android_fonts_frame(ui, &page, NULL, 0u, dump, sizeof(dump));
+            CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_SAVES, "Saves has focus before Confirm");
+            NkUiEvent press = {.type = NK_UI_EV_ACTIVATE, .down = true};
+            nk_ui_push_event(ui, &press);
+            page.android_inbox_checking = false;
+            if (finish == 1) player_ui_title_added_file(&page, &checked, NK_INBOX_UNAVAILABLE);
+            if (finish == 2) page.android_inbox_state = NK_UI_STR(TITLE_INBOX_BLOCKED);
+            if (finish == 3) {
+                page.android_inbox_state = NK_UI_STR(TITLE_INBOX_DIFFERENT);
+                page.android_inbox_replace = NK_UI_STR(TITLE_INBOX_REPLACE);
+                page.android_inbox_plays = NK_UI_STR(TITLE_INBOX_PLAYS);
+            }
+            act = android_fonts_frame(ui, &page, NULL, 0u, dump, sizeof(dump));
+            CHECK(act.kind == PLAYER_UI_ACTION_OPEN_SAVES, "the waiting press opens Saves");
+            if (finish != 3) continue;
+            CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_INBOX_REPLACE, "Replace takes focus");
+            nk_ui_input_read(ui, 0.02);
+            nk_ui_push_event(ui, &press);
+            act = android_fonts_frame(ui, &page, NULL, 0u, dump, sizeof(dump));
+            CHECK(act.kind == PLAYER_UI_ACTION_NONE, "a double press cannot replace the build");
+            nk_ui_input_read(ui, NK_UI_FINAL_WAIT_S);
+            nk_ui_push_event(ui, &press);
+            act = android_fonts_frame(ui, &page, NULL, 0u, dump, sizeof(dump));
+            CHECK(act.kind == PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE, "a later press replaces it");
+            page.play_online = true;
+            act = android_fonts_frame(ui, &page, NULL, PLAYER_UI_ID_TITLE_PLAY_ONLINE, dump, sizeof(dump));
+            CHECK(act.kind != PLAYER_UI_ACTION_PLAY_ONLINE && !strstr(dump, "PLAY ONLINE"),
+                  "online play stays off the build choice");
+            for (int damaged = 0; damaged < 2; ++damaged) {
+                checked.package_state = damaged ? PLAYER_UI_PACKAGE_MISSING : PLAYER_UI_PACKAGE_READY;
+                page.android_inbox_plays = damaged ? NK_UI_STR(TITLE_INBOX_PLAYS) : NULL;
+                act = android_fonts_frame(ui, &page, NULL, PLAYER_UI_ID_TITLE_PLAY_INSTALLED,
+                                          dump, sizeof(dump));
+                CHECK(act.kind != PLAYER_UI_ACTION_PRIMARY && !strstr(dump, "PLAY INSTALLED"),
+                      "both checks must allow the installed build");
+            }
         }
         ready.play_online = true;
         act = android_fonts_frame(ui, &ready, NULL, PLAYER_UI_ID_TITLE_PLAY_ONLINE, dump, sizeof(dump));
@@ -27721,6 +27778,11 @@ static void test_android_exported_file_page(void) {
               !strstr(dump, "Build for Android") && !strstr(dump, "CHOOSE EXPORTED FILE"),
               "a moved image keeps the recovery advice instead of inbox or build instructions");
         CHECK(act.kind == PLAYER_UI_ACTION_ADD_DISC, "the primary button reopens the disc picker");
+        missing.primary_action = PLAYER_UI_PRIMARY_STOP_GAME;
+        missing.primary_action_label = NK_UI_STR(TITLE_STOP_GAME);
+        act = android_fonts_frame(ui, &moved, NULL, PLAYER_UI_ID_TITLE_PRIMARY, dump, sizeof(dump));
+        CHECK(act.kind == PLAYER_UI_ACTION_PRIMARY && act.primary == PLAYER_UI_PRIMARY_STOP_GAME,
+              "Stop game takes precedence over disc recovery");
     }
 
     /* A PC's page, and an Android page that takes no file, never offer it. */
