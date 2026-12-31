@@ -521,6 +521,7 @@ class WalkedVariableTests(unittest.TestCase):
             "sr_run_end_note sr_sched_on sr_sched_pause_host sr_sched_resume_thread sr_sched_state_detach "
             "sr_sched_state_due"),
         "for tests alone": (
+            "s_2d_disabled s_2d_paths "
             "s_audio_wait_late_us s_ge_test_left_hook sr_hle_test_ge_between_reads "
             "s_test_rename_checks s_test_rename_grow_check s_test_rename_leaf_alloc_fails s_test_rename_wait_fails "
             "s_audio_wait_hook s_audio_wait_total_us s_ctrl_test_lx s_ctrl_test_ly s_ctrl_test_stick "
@@ -534,6 +535,7 @@ class WalkedVariableTests(unittest.TestCase):
             "s_tr_world_drop sr_ge_texture_sample_hook sr_test_scanout_comparisons"),
         "counts, reports, captures and switches of the developer's tools, and tables or buffers filled before "
         "each use": (
+            "s_draw_tex "
             "s_atex s_tnl_window g_cc sr_service_call s_zbuf_refused_base s_zbuf_refused_stride "
             "s_atrac_aa3_named s_prim_last s_prim_uv s_texcache s_texcache_clock s_texcache_n s_texcache_on "
             "s_texcache_prim_held s_texcache_prim_ram s_texcache_prim_sure s_texcache_prim_vram s_texcache_vram "
