@@ -27937,7 +27937,8 @@ static void test_rebuild_prompt_reminder_and_banner(void) {
     }
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "\"Synthetic Outdated Fixture\"") != NULL &&
-              strstr(dump, "Rebuild it for the latest fixes.") != NULL,
+              strstr(dump, "This game was built by an older Nakagawa.") != NULL &&
+              strstr(dump, "fixes.") != NULL,
           "the reminder names the game and says why");
     (void)snprintf(expect, sizeof(expect), "\"Rebuild now\"");
     CHECK(strstr(dump, expect) != NULL && strstr(dump, "\"Play anyway\"") != NULL,

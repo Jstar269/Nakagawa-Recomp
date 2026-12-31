@@ -81,11 +81,9 @@ static PlayerUiAction remove_no_backup(NkUi *ui, const PlayerUiRemoveModel *mode
     const NkUiTheme *theme = nk_ui_theme(ui);
     const char *remove = NK_UI_STR(REMOVE_NO_BACKUP_DELETE);
     PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
-    NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
-    NkUiFlowRow flow;
     float inner = scr_question_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                                  model->logical_height > 80.0f ? model->logical_height : 800.0f,
-                                 640.0f);
+                                 560.0f);
     if (inner <= 0.0f) return result;
     scr_flow_eyebrow(ui, FLOW_MARK_TRIANGLE, NK_UI_STR(REMOVE_HEADING), theme->warning);
     scr_flow_title(ui, NK_UI_STR(REMOVE_NO_BACKUP_TITLE));
@@ -94,20 +92,17 @@ static PlayerUiAction remove_no_backup(NkUi *ui, const PlayerUiRemoveModel *mode
     }
     nk_ui_text_role(ui, FLOW_ID_MESSAGE, NK_UI_STR(REMOVE_NO_BACKUP_ASK), NK_UI_TYPE_BODY,
                     theme->paper);
-    if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
-        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(REMOVE_BACK), 0u));
-        if (nk_ui_button(ui, PLAYER_UI_ID_REMOVE_NO_BACKUP_BACK, NK_UI_STR(REMOVE_BACK), 0u)) {
-            result = action(PLAYER_UI_ACTION_REMOVE_NO_BACKUP_BACK, model->title_index,
-                            PLAYER_UI_PRIMARY_NONE);
-        }
-        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, remove, NK_UI_BUTTON_DANGER));
-        /* It can't be undone, so it takes no press in the question's first second (#4318). */
-        if (nk_ui_button(ui, PLAYER_UI_ID_REMOVE_NO_BACKUP_DELETE, remove,
-                         NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL)) {
-            result = action(PLAYER_UI_ACTION_REMOVE_CONFIRM, model->title_index,
-                            remove_also(model, PLAYER_UI_REMOVE_WITHOUT_BACKUP));
-        }
-        nk_ui_flow_end(ui, &flow);
+    /* It can't be undone, so it takes no press in the question's first second (#4318). */
+    const ScrAnswer answers[] = {
+        {PLAYER_UI_ID_REMOVE_NO_BACKUP_BACK, NK_UI_STR(REMOVE_BACK), 0u},
+        {PLAYER_UI_ID_REMOVE_NO_BACKUP_DELETE, remove, NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL}
+    };
+    const int answer = scr_answers(ui, answers, 2u, inner);
+    if (answer == 1) {
+        result = action(PLAYER_UI_ACTION_REMOVE_NO_BACKUP_BACK, model->title_index, PLAYER_UI_PRIMARY_NONE);
+    } else if (answer == 2) {
+        result = action(PLAYER_UI_ACTION_REMOVE_CONFIRM, model->title_index,
+                        remove_also(model, PLAYER_UI_REMOVE_WITHOUT_BACKUP));
     }
     if (result.kind == PLAYER_UI_ACTION_NONE && nk_ui_take_event(ui, NK_UI_EV_BACK, NULL)) {
         result = action(PLAYER_UI_ACTION_REMOVE_NO_BACKUP_BACK, model->title_index,
@@ -220,7 +215,7 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
     if (model->has_saves) {
         (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_INCLUDE_SAVES_FORMAT),
                        model->delete_saves ? FLOW_MARK_CHECK : "");
-        if (scr_choice_button(ui, PLAYER_UI_ID_REMOVE_SAVES, text, inner, 0u)) {
+        if (scr_choice_button(ui, PLAYER_UI_ID_REMOVE_SAVES, text, inner, NK_UI_BUTTON_GROW)) {
             result = action(PLAYER_UI_ACTION_REMOVE_TOGGLE_SAVES, model->title_index,
                             PLAYER_UI_PRIMARY_NONE);
         }
@@ -238,7 +233,7 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
         (void)snprintf(text, sizeof(text),
                        NK_UI_STR(REMOVE_INCLUDE_DISC_COPY_FORMAT),
                        model->delete_disc_copy ? FLOW_MARK_CHECK : "");
-        if (scr_choice_button(ui, PLAYER_UI_ID_REMOVE_DISC_COPY, text, inner, 0u)) {
+        if (scr_choice_button(ui, PLAYER_UI_ID_REMOVE_DISC_COPY, text, inner, NK_UI_BUTTON_GROW)) {
             result = action(PLAYER_UI_ACTION_REMOVE_TOGGLE_DISC_COPY, model->title_index,
                             PLAYER_UI_PRIMARY_NONE);
         }
@@ -255,20 +250,15 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
                         theme->warning);
     }
     if (scr_flow_foot(ui)) {
-        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
-                                     NK_UI_SPACE_3);
-        if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-            if (nk_ui_button(ui, PLAYER_UI_ID_REMOVE_CANCEL, NK_UI_STR(REMOVE_CANCEL), 0u)) {
-                result = action(PLAYER_UI_ACTION_BACK, model->title_index,
-                                PLAYER_UI_PRIMARY_NONE);
-            }
-            if (nk_ui_button(ui, PLAYER_UI_ID_REMOVE_CONFIRM, NK_UI_STR(REMOVE_CONFIRM),
-                             NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL |
-                                 (model->wait != NULL ? NK_UI_BUTTON_DISABLED : 0u))) {
-                result = action(PLAYER_UI_ACTION_REMOVE_CONFIRM, model->title_index,
-                                remove_also(model, 0u));
-            }
-            nk_ui_end_container(ui);
+        const ScrAnswer answers[] = {
+            {PLAYER_UI_ID_REMOVE_CANCEL, NK_UI_STR(REMOVE_CANCEL), 0u},
+            {PLAYER_UI_ID_REMOVE_CONFIRM, NK_UI_STR(REMOVE_CONFIRM),
+             NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL | (model->wait != NULL ? NK_UI_BUTTON_DISABLED : 0u)}
+        };
+        const int answer = scr_answers(ui, answers, 2u, inner);
+        if (answer == 1) result = action(PLAYER_UI_ACTION_BACK, model->title_index, PLAYER_UI_PRIMARY_NONE);
+        if (answer == 2) {
+            result = action(PLAYER_UI_ACTION_REMOVE_CONFIRM, model->title_index, remove_also(model, 0u));
         }
         nk_ui_end_container(ui); /* the foot */
     }

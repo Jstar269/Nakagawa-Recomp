@@ -79,23 +79,17 @@ PlayerUiAction player_ui_screen_prereq(NkUi *ui, const PlayerUiPrereqModel *mode
                             theme->warning);
         }
         if (scr_flow_foot(ui)) {
-            NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
-                                         NK_UI_SPACE_3);
             /* How much is downloaded stays by the button that agrees to it. */
             nk_ui_text_role(ui, FLOW_ID_TOTAL, text, NK_UI_TYPE_BODY_S,
                             theme->warning);
-            if (nk_ui_text_scale(ui) * 330 > inner) row.direction = NK_UI_LAYOUT_COLUMN;
-            if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-                if (nk_ui_button(ui, PLAYER_UI_ID_PREREQ_ACCEPT, NK_UI_STR(PREREQ_DOWNLOAD),
-                                 NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_FINAL |
-                                     (model->go_offline ? NK_UI_BUTTON_DISABLED : 0u))) {
-                    result = action(PLAYER_UI_ACTION_PREREQ_ACCEPT, 0u, PLAYER_UI_PRIMARY_NONE);
-                }
-                if (nk_ui_button(ui, PLAYER_UI_ID_PREREQ_CANCEL, NK_UI_STR(PREREQ_CANCEL), 0u)) {
-                    result = action(PLAYER_UI_ACTION_PREREQ_CANCEL, 0u, PLAYER_UI_PRIMARY_NONE);
-                }
-                nk_ui_end_container(ui);
-            }
+            const ScrAnswer answers[] = {
+                {PLAYER_UI_ID_PREREQ_ACCEPT, NK_UI_STR(PREREQ_DOWNLOAD),
+                 NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_FINAL | (model->go_offline ? NK_UI_BUTTON_DISABLED : 0u)},
+                {PLAYER_UI_ID_PREREQ_CANCEL, NK_UI_STR(PREREQ_CANCEL), 0u}
+            };
+            const int answer = scr_answers(ui, answers, 2u, inner);
+            if (answer == 1) result = action(PLAYER_UI_ACTION_PREREQ_ACCEPT, 0u, PLAYER_UI_PRIMARY_NONE);
+            if (answer == 2) result = action(PLAYER_UI_ACTION_PREREQ_CANCEL, 0u, PLAYER_UI_PRIMARY_NONE);
             nk_ui_end_container(ui); /* the foot */
         }
         scr_question_end(ui, prompts_consent, 3u);

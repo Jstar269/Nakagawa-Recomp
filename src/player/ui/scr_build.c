@@ -144,25 +144,17 @@ PlayerUiAction scr_cancel_job(NkUi *ui, float width, float height, bool download
     };
     const NkUiTheme *theme = nk_ui_theme(ui);
     PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
-    float inner = scr_question_begin(ui, width, height, 720.0f);
+    float inner = scr_question_begin(ui, width, height, 560.0f);
     if (inner <= 0.0f) return result;
     scr_flow_eyebrow(ui, FLOW_MARK_TRIANGLE, cancel, theme->warning);
     scr_flow_title(ui, download ? NK_UI_STR(DOWNLOAD_CANCEL_QUESTION) : NK_UI_STR(BUILD_CANCEL_QUESTION));
     nk_ui_text_role(ui, FLOW_ID_LEAD,
                     download ? NK_UI_STR(DOWNLOAD_CANCEL_NOTE) : NK_UI_STR(BUILD_CANCEL_NOTE),
                     NK_UI_TYPE_BODY_S, theme->muted);
-    NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
-    NkUiFlowRow flow;
-    row.padding_top = NK_UI_SPACE_1;
-    if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
-        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, keep, 0u));
-        if (nk_ui_button(ui, PLAYER_UI_ID_JOB_KEEP, keep, 0u))
-            result.kind = PLAYER_UI_ACTION_KEEP_JOB;
-        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, cancel, NK_UI_BUTTON_DANGER));
-        if (nk_ui_button(ui, PLAYER_UI_ID_JOB_CANCEL, cancel, NK_UI_BUTTON_DANGER))
-            result.kind = PLAYER_UI_ACTION_CONFIRM_CANCEL_JOB;
-        nk_ui_flow_end(ui, &flow);
-    }
+    const ScrAnswer answers[] = {{PLAYER_UI_ID_JOB_KEEP, keep, 0u}, {PLAYER_UI_ID_JOB_CANCEL, cancel, NK_UI_BUTTON_DANGER}};
+    const int answer = scr_answers(ui, answers, 2u, inner);
+    if (answer == 1) result.kind = PLAYER_UI_ACTION_KEEP_JOB;
+    if (answer == 2) result.kind = PLAYER_UI_ACTION_CONFIRM_CANCEL_JOB;
     scr_flow_end(ui, "", prompts, 3u);
     return result;
 }

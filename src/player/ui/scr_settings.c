@@ -4375,23 +4375,17 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         }
         nk_ui_end_container(ui); /* consent_text */
         {
-            NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
-                                         NK_UI_SPACE_3);
-            row.padding_top = NK_UI_SPACE_1;
-            if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-                if (nk_ui_button(ui, PLAYER_UI_ID_ONLINE_PLAY_TURN_ON, NK_UI_STR(SETTINGS_TURN_ON),
-                                 NK_UI_BUTTON_PRIMARY)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON);
-                }
-                if (nk_ui_button(ui, PLAYER_UI_ID_ONLINE_PLAY_NOT_NOW, NK_UI_STR(SETTINGS_NOT_NOW), 0u)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_ONLINE_PLAY_NOT_NOW);
-                }
-                if (nk_ui_button(ui, PLAYER_UI_ID_ONLINE_PLAY_CHANGE_SERVER, NK_UI_STR(SETTINGS_CHANGE_SERVER),
-                                 0u)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_ONLINE_PLAY_CHANGE_SERVER);
-                }
-                nk_ui_end_container(ui);
-            }
+            static const PlayerUiSettingsOp ops[] = {
+                PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON, PLAYER_UI_SETTINGS_ONLINE_PLAY_NOT_NOW,
+                PLAYER_UI_SETTINGS_ONLINE_PLAY_CHANGE_SERVER
+            };
+            static const ScrAnswer answers[] = {
+                {PLAYER_UI_ID_ONLINE_PLAY_TURN_ON, NK_UI_STR(SETTINGS_TURN_ON), NK_UI_BUTTON_PRIMARY},
+                {PLAYER_UI_ID_ONLINE_PLAY_NOT_NOW, NK_UI_STR(SETTINGS_NOT_NOW), 0u},
+                {PLAYER_UI_ID_ONLINE_PLAY_CHANGE_SERVER, NK_UI_STR(SETTINGS_CHANGE_SERVER), 0u}
+            };
+            const int answer = scr_answers(ui, answers, 3u, inner);
+            if (answer != 0) *result = settings_op(ops[answer - 1]);
         }
         break;
     }
@@ -4457,19 +4451,13 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         }
         nk_ui_end_container(ui); /* consent_text */
         {
-            NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
-                                         NK_UI_SPACE_3);
-            row.padding_top = NK_UI_SPACE_1;
-            if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-                if (nk_ui_button(ui, PLAYER_UI_ID_ACHIEVEMENTS_AGREE, NK_UI_STR(SETTINGS_AGREE_AND_TURN_ON),
-                                 NK_UI_BUTTON_PRIMARY)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_ACHIEVEMENTS_AGREE);
-                }
-                if (nk_ui_button(ui, PLAYER_UI_ID_ACHIEVEMENTS_NOT_NOW, NK_UI_STR(SETTINGS_NOT_NOW), 0u)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_ACHIEVEMENTS_NOT_NOW);
-                }
-                nk_ui_end_container(ui);
-            }
+            static const ScrAnswer answers[] = {
+                {PLAYER_UI_ID_ACHIEVEMENTS_AGREE, NK_UI_STR(SETTINGS_AGREE_AND_TURN_ON), NK_UI_BUTTON_PRIMARY},
+                {PLAYER_UI_ID_ACHIEVEMENTS_NOT_NOW, NK_UI_STR(SETTINGS_NOT_NOW), 0u}
+            };
+            const int answer = scr_answers(ui, answers, 2u, inner);
+            if (answer == 1) *result = settings_op(PLAYER_UI_SETTINGS_ACHIEVEMENTS_AGREE);
+            if (answer == 2) *result = settings_op(PLAYER_UI_SETTINGS_ACHIEVEMENTS_NOT_NOW);
         }
         break;
     }
@@ -4555,20 +4543,14 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         nk_ui_text_role(ui, FLOW_ID_LEAD, nk_ui_frame_text(ui, lead), NK_UI_TYPE_BODY,
                         theme->muted);
         if (scr_flow_foot(ui)) {
-            NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
-                                         NK_UI_SPACE_3);
-            row.padding_top = NK_UI_SPACE_1;
-            if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-                if (nk_ui_button(ui, PLAYER_UI_ID_ACHIEVEMENTS_STAY, NK_UI_STR(SETTINGS_STAY_SIGNED_IN),
-                                 NK_UI_BUTTON_PRIMARY)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_ACHIEVEMENTS_STAY);
-                }
-                if (nk_ui_button(ui, PLAYER_UI_ID_ACHIEVEMENTS_SIGN_OUT, NK_UI_STR(SETTINGS_SIGN_OUT),
-                                 NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_OUT_CONFIRM);
-                }
-                nk_ui_end_container(ui);
-            }
+            static const ScrAnswer answers[] = {
+                {PLAYER_UI_ID_ACHIEVEMENTS_STAY, NK_UI_STR(SETTINGS_STAY_SIGNED_IN), NK_UI_BUTTON_PRIMARY},
+                {PLAYER_UI_ID_ACHIEVEMENTS_SIGN_OUT, NK_UI_STR(SETTINGS_SIGN_OUT),
+                 NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL}
+            };
+            const int answer = scr_answers(ui, answers, 2u, inner);
+            if (answer == 1) *result = settings_op(PLAYER_UI_SETTINGS_ACHIEVEMENTS_STAY);
+            if (answer == 2) *result = settings_op(PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_OUT_CONFIRM);
             nk_ui_end_container(ui); /* the foot */
         }
         break;
@@ -5326,26 +5308,20 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         break;
     }
     case PLAYER_UI_SETTINGS_PAGE_REMOVE_FONTS: {
-        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
-        row.padding_top = NK_UI_SPACE_1;
         scr_flow_eyebrow(ui, FLOW_MARK_TRIANGLE, NK_UI_STR(SETTINGS_REMOVE_IMPORTED_FONTS),
                          theme->warning);
         scr_flow_title(ui, NK_UI_STR(SETTINGS_REMOVE_FONTS_TITLE));
         nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_REMOVE_FONTS_LEAD),
                         NK_UI_TYPE_BODY, theme->muted);
         if (!scr_flow_foot(ui)) break;
-        if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-            if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_CANCEL),
-                             NK_UI_BUTTON_PRIMARY)) {
-                *result = settings_op(PLAYER_UI_SETTINGS_KEEP_FONTS);
-            }
-            if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE,
-                             NK_UI_STR(SETTINGS_REMOVE_FONTS),
-                             NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL)) {
-                *result = settings_op(PLAYER_UI_SETTINGS_CONFIRM_REMOVE_FONTS);
-            }
-            nk_ui_end_container(ui);
-        }
+        static const ScrAnswer answers[] = {
+            {PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_CANCEL), NK_UI_BUTTON_PRIMARY},
+            {PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE, NK_UI_STR(SETTINGS_REMOVE_FONTS),
+             NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL}
+        };
+        const int answer = scr_answers(ui, answers, 2u, inner);
+        if (answer == 1) *result = settings_op(PLAYER_UI_SETTINGS_KEEP_FONTS);
+        if (answer == 2) *result = settings_op(PLAYER_UI_SETTINGS_CONFIRM_REMOVE_FONTS);
         nk_ui_end_container(ui); /* the foot */
         break;
     }
@@ -5379,37 +5355,22 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                             NK_UI_TYPE_BODY_S, theme->warning);
         }
         if (scr_flow_foot(ui)) {
-            static const struct {
-                NkUiId id;
-                const char *label;
-                uint32_t flags;
-                PlayerUiSettingsOp op;
-            } actions[] = {
-                {PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_KEEP_EVERYTHING),
-                 NK_UI_BUTTON_PRIMARY, PLAYER_UI_SETTINGS_BACK},
-                {PLAYER_UI_ID_SETTINGS_CONFIRM_RESET, NK_UI_STR(SETTINGS_FACTORY_RESET_BACKUP),
-                 NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL, PLAYER_UI_SETTINGS_FACTORY_RESET},
-                {PLAYER_UI_ID_SETTINGS_FACTORY_DELETE, NK_UI_STR(SETTINGS_FACTORY_DELETE_OPEN),
-                 NK_UI_BUTTON_DANGER, PLAYER_UI_SETTINGS_OPEN_FACTORY_DELETE}
+            /* While a reset waits for the launcher's own work, or a cancelled build stops,
+               neither reset can be asked for. */
+            const uint32_t waits = model->build_stopping != NULL || model->reset_waiting
+                                       ? NK_UI_BUTTON_DISABLED : 0u;
+            static const PlayerUiSettingsOp ops[] = {
+                PLAYER_UI_SETTINGS_BACK, PLAYER_UI_SETTINGS_FACTORY_RESET, PLAYER_UI_SETTINGS_OPEN_FACTORY_DELETE
             };
-            size_t shown = model->reset_folder_count > 0u ? sizeof(actions) / sizeof(actions[0]) : 1u;
-            NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
-                                         NK_UI_SPACE_3);
-            NkUiFlowRow flow;
-            row.padding_top = NK_UI_SPACE_1;
-            if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
-                /* While a reset waits for the launcher's own work, or a cancelled build stops,
-                   neither reset can be asked for. */
-                const uint32_t waits = model->build_stopping != NULL || model->reset_waiting
-                                           ? NK_UI_BUTTON_DISABLED : 0u;
-                for (size_t i = 0u; i < shown; ++i) {
-                    const uint32_t flags = actions[i].flags | (i > 0u ? waits : 0u);
-                    nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, actions[i].label, flags));
-                    if (nk_ui_button(ui, actions[i].id, actions[i].label, flags))
-                        *result = settings_op(actions[i].op);
-                }
-                nk_ui_flow_end(ui, &flow);
-            }
+            const ScrAnswer answers[] = {
+                {PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_KEEP_EVERYTHING), NK_UI_BUTTON_PRIMARY},
+                {PLAYER_UI_ID_SETTINGS_CONFIRM_RESET, NK_UI_STR(SETTINGS_FACTORY_RESET_BACKUP),
+                 NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL | waits},
+                {PLAYER_UI_ID_SETTINGS_FACTORY_DELETE, NK_UI_STR(SETTINGS_FACTORY_DELETE_OPEN),
+                 NK_UI_BUTTON_DANGER | waits}
+            };
+            const int answer = scr_answers(ui, answers, model->reset_folder_count > 0u ? 3u : 1u, inner);
+            if (answer != 0) *result = settings_op(ops[answer - 1]);
             nk_ui_end_container(ui); /* the foot */
         }
         break;
@@ -5451,22 +5412,15 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                 : NK_UI_STR(SETTINGS_FACTORY_RESET_WAITING),
                             NK_UI_TYPE_BODY_S, theme->warning);
         }
-        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
-        row.padding_top = NK_UI_SPACE_1;
         if (!scr_flow_foot(ui)) break;
-        if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-            if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK),
-                             NK_UI_BUTTON_PRIMARY)) {
-                *result = settings_op(PLAYER_UI_SETTINGS_BACK);
-            }
-            if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_CONFIRM_DELETE,
-                             NK_UI_STR(SETTINGS_FACTORY_DELETE),
-                             NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL |
-                                 (waits ? NK_UI_BUTTON_DISABLED : 0u))) {
-                *result = settings_op(PLAYER_UI_SETTINGS_FACTORY_DELETE);
-            }
-            nk_ui_end_container(ui);
-        }
+        const ScrAnswer answers[] = {
+            {PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK), NK_UI_BUTTON_PRIMARY},
+            {PLAYER_UI_ID_SETTINGS_CONFIRM_DELETE, NK_UI_STR(SETTINGS_FACTORY_DELETE),
+             NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL | (waits ? NK_UI_BUTTON_DISABLED : 0u)}
+        };
+        const int answer = scr_answers(ui, answers, 2u, inner);
+        if (answer == 1) *result = settings_op(PLAYER_UI_SETTINGS_BACK);
+        if (answer == 2) *result = settings_op(PLAYER_UI_SETTINGS_FACTORY_DELETE);
         nk_ui_end_container(ui); /* the foot */
         break;
     }
@@ -5480,20 +5434,14 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                             : NK_UI_STR(SETTINGS_REMOVE_TOOLS_LEAD),
                         NK_UI_TYPE_BODY, theme->muted);
         if (scr_flow_foot(ui)) {
-            NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
-                                         NK_UI_SPACE_3);
-            row.padding_top = NK_UI_SPACE_1;
-            if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_KEEP_THEM),
-                                 NK_UI_BUTTON_PRIMARY)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_KEEP_TOOLS);
-                }
-                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE, NK_UI_STR(SETTINGS_REMOVE_TOOLS),
-                                 NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_REMOVE_TOOLS);
-                }
-                nk_ui_end_container(ui);
-            }
+            static const ScrAnswer answers[] = {
+                {PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_KEEP_THEM), NK_UI_BUTTON_PRIMARY},
+                {PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE, NK_UI_STR(SETTINGS_REMOVE_TOOLS),
+                 NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL}
+            };
+            const int answer = scr_answers(ui, answers, 2u, inner);
+            if (answer == 1) *result = settings_op(PLAYER_UI_SETTINGS_KEEP_TOOLS);
+            if (answer == 2) *result = settings_op(PLAYER_UI_SETTINGS_REMOVE_TOOLS);
             nk_ui_end_container(ui); /* the foot */
         }
         break;

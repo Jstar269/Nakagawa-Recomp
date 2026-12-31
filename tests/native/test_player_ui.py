@@ -1329,10 +1329,13 @@ class FinalButtonSourceTests(unittest.TestCase):
     @staticmethod
     def danger_buttons(source: str) -> list[tuple[str, bool]]:
         """Each use of NK_UI_BUTTON_DANGER: the button's id, or the variable that holds the
-        flags, and whether NK_UI_BUTTON_FINAL is in the same flags. A width is no button."""
+        flags, and whether NK_UI_BUTTON_FINAL is in the same flags. A width is no button, and
+        neither is a question about flags (`flags & NK_UI_BUTTON_DANGER`)."""
         code = re.sub(r"/\*.*?\*/", lambda note: " " * len(note[0]), source, flags=re.S)
         found = []
         for use in re.finditer(r"\bNK_UI_BUTTON_DANGER\b", code):
+            if re.search(r"(?<!&)&\s*\(?\s*(?:NK_UI_BUTTON_\w+\s*\|\s*)*$", code[:use.start()]):
+                continue
             depth, start = 0, use.start()
             while depth >= 0 and code[start - 1] != ";":
                 start -= 1
@@ -1373,6 +1376,7 @@ class FinalButtonSourceTests(unittest.TestCase):
         self.assertEqual(read("uint32_t flags = built ? A : NK_UI_BUTTON_DANGER; f(NK_UI_BUTTON_FINAL);"),
                          [("flags", False)])
         self.assertEqual(read("w = nk_ui_button_width(ui, l, NK_UI_BUTTON_DANGER); /* NK_UI_BUTTON_DANGER */"), [])
+        self.assertEqual(read("ink = flags & (NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_DANGER) ? a : b;"), [])
 
 
 class PlayerUiIdSourceTests(unittest.TestCase):
@@ -4418,13 +4422,14 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_a_press_in_settings_just_before_back_starts_no_game(self) -> None:
         """#6276: Settings over a playable game's page, then Confirm and Back before the next frame. Confirm
-        is Settings' own, and Back shows the game's page. Failing before: the game started."""
+        opens Settings' own Enhanced page, and Back leaves it. One more Back shows the game's page. Failing
+        before: the game started."""
         for confirm, back in (("KEY_RETURN", "KEY_ESCAPE"), ("PAD_SOUTH", "PAD_EAST")):
             with self.subTest(confirm):
                 run = self.run_player(
                     "ready", ("WAIT_PACKAGE_STATUS=OK,10000", "KEY_RETURN", "WAIT_MS=200", "WAIT_LAID_OUT=5000",
                               "KEY_F1", "WAIT_MS=200", "WAIT_LAID_OUT=5000",
-                              "WITH_NEXT", confirm, back, "WAIT_MS=500"),
+                              "WITH_NEXT", confirm, back, "WAIT_MS=300", back, "WAIT_MS=500"),
                     post_build_ready=True, wait_background=True)
                 frames = run["frames"]
                 assert isinstance(frames, list)
@@ -4487,9 +4492,9 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(frames[-1]["next_route"], "2", run["stdout"])
 
     def test_a_move_no_frame_can_show_starts_nothing(self) -> None:
-        """#6276: the screen shows the game's page with the focus on Saves, and the display refuses every
-        frame after that. Left moves the focus to Play, which nobody sees, so a confirm does nothing until
-        a frame is shown. Failing before: the game started."""
+        """#6276: the screen shows the game's page with the focus on Options, and the display refuses
+        every frame after that. Left moves the focus to Play, which nobody sees, so a confirm does nothing
+        until a frame is shown. Failing before: the game started."""
         for left, confirm in (("KEY_LEFT", "KEY_RETURN"), ("PAD_DPAD_LEFT", "PAD_SOUTH")):
             with self.subTest(confirm):
                 run = self.run_player(
@@ -4501,7 +4506,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 assert isinstance(frames, list)
                 self.assertIn("frames are shown again", str(run["stderr"]))
                 focus = [f for f, _ in itertools.groupby(frame["next_focus"] for frame in frames)]
-                self.assertEqual(focus[-2:], [str(0x2003), str(0x2002)])
+                self.assertEqual(focus[-2:], [str(0x2040), str(0x2002)])
                 self.assertEqual({frame["launch_pending"] for frame in frames}, {"0"}, run["stdout"])
                 self.assertEqual(frames[-1]["next_route"], "2", run["stdout"])
 

@@ -261,6 +261,10 @@ void scr_flow_game_title(NkUi *ui, const char *page, const char *game);
 NkUiStyle scr_flow_box_style(const NkUiTheme *theme, uint32_t fill);
 /* A box to tick, as one button across the card: remove's and factory reset's. */
 bool scr_choice_button(NkUi *ui, NkUiId id, const char *label, float width, unsigned flags);
+/* The answers of a question, in one row that fills the card `inner` wide: all equally wide, or one under the
+   other where the longest label doesn't fit its share. Returns the pressed one, counted from 1, or 0. */
+typedef struct ScrAnswer { NkUiId id; const char *label; unsigned flags; } ScrAnswer;
+int scr_answers(NkUi *ui, const ScrAnswer *answers, size_t count, float inner);
 void scr_flow_bytes(char *out, size_t cap, unsigned long long bytes);
 void scr_input_note(NkUi *ui, const char *note, float width);
 bool scr_import_line(NkUi *ui, const char *line, float width);

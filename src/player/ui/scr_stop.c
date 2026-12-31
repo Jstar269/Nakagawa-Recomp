@@ -27,7 +27,7 @@ PlayerUiAction player_ui_screen_stop(NkUi *ui, const PlayerUiStopModel *model) {
     if (ui == NULL || model == NULL) return result;
     theme = nk_ui_theme(ui);
     inner = scr_question_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
-                       model->logical_height > 80.0f ? model->logical_height : 800.0f, 640.0f);
+                       model->logical_height > 80.0f ? model->logical_height : 800.0f, 560.0f);
     if (inner <= 0.0f) return result;
     scr_flow_eyebrow(ui, FLOW_MARK_TRIANGLE, NK_UI_STR(STOP_ACTION), theme->warning);
     (void)snprintf(text, sizeof(text), NK_UI_STR(STOP_QUESTION_FORMAT),
@@ -36,23 +36,13 @@ PlayerUiAction player_ui_screen_stop(NkUi *ui, const PlayerUiStopModel *model) {
     nk_ui_text_role(ui, FLOW_ID_LEAD,
                     NK_UI_STR(STOP_CONSEQUENCE),
                     NK_UI_TYPE_BODY_S, theme->muted);
-    {
-        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
-                                     NK_UI_SPACE_3);
-        row.padding_top = NK_UI_SPACE_1;
-        if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-            if (nk_ui_button(ui, PLAYER_UI_ID_STOP_KEEP, NK_UI_STR(STOP_KEEP_PLAYING), 0u)) {
-                result = action(PLAYER_UI_ACTION_BACK, model->title_index,
-                                PLAYER_UI_PRIMARY_NONE);
-            }
-            if (nk_ui_button(ui, PLAYER_UI_ID_STOP_CONFIRM, NK_UI_STR(STOP_ACTION),
-                             NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL)) {
-                result = action(PLAYER_UI_ACTION_PRIMARY, model->title_index,
-                                PLAYER_UI_PRIMARY_STOP_GAME);
-            }
-            nk_ui_end_container(ui);
-        }
-    }
+    static const ScrAnswer answers[] = {
+        {PLAYER_UI_ID_STOP_KEEP, NK_UI_STR(STOP_KEEP_PLAYING), 0u},
+        {PLAYER_UI_ID_STOP_CONFIRM, NK_UI_STR(STOP_ACTION), NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL}
+    };
+    const int answer = scr_answers(ui, answers, 2u, inner);
+    if (answer == 1) result = action(PLAYER_UI_ACTION_BACK, model->title_index, PLAYER_UI_PRIMARY_NONE);
+    if (answer == 2) result = action(PLAYER_UI_ACTION_PRIMARY, model->title_index, PLAYER_UI_PRIMARY_STOP_GAME);
     scr_question_end(ui, prompts, 3u);
     return result;
 }
@@ -69,40 +59,25 @@ PlayerUiAction player_ui_screen_leave(NkUi *ui, const PlayerUiLeaveModel *model)
     if (ui == NULL || model == NULL) return result;
     theme = nk_ui_theme(ui);
     inner = scr_question_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
-                       model->logical_height > 80.0f ? model->logical_height : 800.0f, 640.0f);
+                       model->logical_height > 80.0f ? model->logical_height : 800.0f, 560.0f);
     if (inner <= 0.0f) return result;
     scr_flow_title(ui, NK_UI_STR(LEAVE_QUESTION));
     if (model->running_game != NULL) {
         nk_ui_text_role(ui, FLOW_ID_LEAD, model->running_game, NK_UI_TYPE_BODY_S, theme->warning);
     }
-    {
-        /* A larger text size can wrap the row onto a second one. */
-        const struct { NkUiId id; const char *label; uint32_t flags; PlayerUiActionKind kind; }
-        buttons[] = {
-            {PLAYER_UI_ID_LEAVE_CANCEL, NK_UI_STR(LEAVE_CANCEL), 0u, PLAYER_UI_ACTION_BACK},
-            {PLAYER_UI_ID_LEAVE_FULL_SCREEN, NK_UI_STR(LEAVE_FULL_SCREEN), 0u,
-             PLAYER_UI_ACTION_LEAVE_FULL_SCREEN},
-            {PLAYER_UI_ID_LEAVE_QUIT, NK_UI_STR(LEAVE_QUIT), NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL,
-             PLAYER_UI_ACTION_QUIT}
-        };
-        NkUiFlowRow flow;
-        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
-                                     NK_UI_SPACE_3);
-        row.padding_top = NK_UI_SPACE_1;
-        if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
-            for (size_t i = 0u; i < sizeof(buttons) / sizeof(buttons[0]); ++i) {
-                if (buttons[i].kind == PLAYER_UI_ACTION_LEAVE_FULL_SCREEN && !model->full_screen) {
-                    continue;
-                }
-                nk_ui_flow_item(ui, &flow,
-                                nk_ui_button_width(ui, buttons[i].label, buttons[i].flags));
-                if (nk_ui_button(ui, buttons[i].id, buttons[i].label, buttons[i].flags)) {
-                    result = action(buttons[i].kind, 0u, PLAYER_UI_PRIMARY_NONE);
-                }
-            }
-            nk_ui_flow_end(ui, &flow);
-        }
+    ScrAnswer answers[3];
+    PlayerUiActionKind kinds[3];
+    size_t count = 0u;
+    answers[count] = (ScrAnswer){PLAYER_UI_ID_LEAVE_CANCEL, NK_UI_STR(LEAVE_CANCEL), 0u};
+    kinds[count++] = PLAYER_UI_ACTION_BACK;
+    if (model->full_screen) {
+        answers[count] = (ScrAnswer){PLAYER_UI_ID_LEAVE_FULL_SCREEN, NK_UI_STR(LEAVE_FULL_SCREEN), 0u};
+        kinds[count++] = PLAYER_UI_ACTION_LEAVE_FULL_SCREEN;
     }
+    answers[count] = (ScrAnswer){PLAYER_UI_ID_LEAVE_QUIT, NK_UI_STR(LEAVE_QUIT), NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL};
+    kinds[count++] = PLAYER_UI_ACTION_QUIT;
+    const int answer = scr_answers(ui, answers, count, inner);
+    if (answer != 0) result = action(kinds[answer - 1], 0u, PLAYER_UI_PRIMARY_NONE);
     scr_question_end(ui, prompts, 3u);
     return result;
 }
@@ -117,31 +92,19 @@ PlayerUiAction player_ui_screen_add_build(NkUi *ui, const PlayerUiAddBuildModel 
     float inner;
     if (ui == NULL || model == NULL) return result;
     inner = scr_question_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
-                       model->logical_height > 80.0f ? model->logical_height : 800.0f, 640.0f);
+                       model->logical_height > 80.0f ? model->logical_height : 800.0f, 560.0f);
     if (inner <= 0.0f) return result;
     scr_flow_title(ui, NK_UI_STR(ADD_BUILD_QUESTION));
     nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(ADD_BUILD_BODY), NK_UI_TYPE_BODY_S,
                     nk_ui_theme(ui)->paper);
-    {
-        NkUiFlowRow flow;
-        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
-                                     NK_UI_SPACE_3);
-        row.padding_top = NK_UI_SPACE_1;
-        if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
-            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(ADD_BUILD_CANCEL), 0u));
-            if (nk_ui_button(ui, PLAYER_UI_ID_ADD_BUILD_CANCEL, NK_UI_STR(ADD_BUILD_CANCEL), 0u)) {
-                result = action(PLAYER_UI_ACTION_ADD_BUILD, 0u, PLAYER_UI_PRIMARY_NONE);
-                result.choice_index = 0;
-            }
-            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(ADD_BUILD_ADD),
-                                                          NK_UI_BUTTON_NOT_DEFAULT));
-            if (nk_ui_button(ui, PLAYER_UI_ID_ADD_BUILD_ADD, NK_UI_STR(ADD_BUILD_ADD),
-                             NK_UI_BUTTON_NOT_DEFAULT)) {
-                result = action(PLAYER_UI_ACTION_ADD_BUILD, 0u, PLAYER_UI_PRIMARY_NONE);
-                result.choice_index = 1;
-            }
-            nk_ui_flow_end(ui, &flow);
-        }
+    static const ScrAnswer answers[] = {
+        {PLAYER_UI_ID_ADD_BUILD_CANCEL, NK_UI_STR(ADD_BUILD_CANCEL), 0u},
+        {PLAYER_UI_ID_ADD_BUILD_ADD, NK_UI_STR(ADD_BUILD_ADD), NK_UI_BUTTON_NOT_DEFAULT}
+    };
+    const int answer = scr_answers(ui, answers, 2u, inner);
+    if (answer != 0) {
+        result = action(PLAYER_UI_ACTION_ADD_BUILD, 0u, PLAYER_UI_PRIMARY_NONE);
+        result.choice_index = answer - 1;
     }
     scr_question_end(ui, prompts, 3u);
     return result;
@@ -158,33 +121,19 @@ PlayerUiAction player_ui_screen_update_question(NkUi *ui,
     float inner;
     if (ui == NULL || model == NULL) return result;
     inner = scr_question_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
-                       model->logical_height > 80.0f ? model->logical_height : 800.0f, 640.0f);
+                       model->logical_height > 80.0f ? model->logical_height : 800.0f, 560.0f);
     if (inner <= 0.0f) return result;
     scr_flow_title(ui, NK_UI_STR(UPDATE_QUESTION_TITLE));
     nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(UPDATE_QUESTION_BODY), NK_UI_TYPE_BODY_S,
                     nk_ui_theme(ui)->paper);
-    {
-        NkUiFlowRow flow;
-        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
-                                     NK_UI_SPACE_3);
-        row.padding_top = NK_UI_SPACE_1;
-        if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
-            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(UPDATE_QUESTION_YES),
-                                                          NK_UI_BUTTON_PRIMARY));
-            if (nk_ui_button(ui, PLAYER_UI_ID_UPDATE_QUESTION_YES, NK_UI_STR(UPDATE_QUESTION_YES),
-                             NK_UI_BUTTON_PRIMARY)) {
-                result = action(PLAYER_UI_ACTION_UPDATE_QUESTION, 0u, PLAYER_UI_PRIMARY_NONE);
-                result.choice_index = 1;
-            }
-            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(UPDATE_QUESTION_NO),
-                                                          NK_UI_BUTTON_NOT_DEFAULT));
-            if (nk_ui_button(ui, PLAYER_UI_ID_UPDATE_QUESTION_NO, NK_UI_STR(UPDATE_QUESTION_NO),
-                             NK_UI_BUTTON_NOT_DEFAULT)) {
-                result = action(PLAYER_UI_ACTION_UPDATE_QUESTION, 0u, PLAYER_UI_PRIMARY_NONE);
-                result.choice_index = 0;
-            }
-            nk_ui_flow_end(ui, &flow);
-        }
+    static const ScrAnswer answers[] = {
+        {PLAYER_UI_ID_UPDATE_QUESTION_YES, NK_UI_STR(UPDATE_QUESTION_YES), NK_UI_BUTTON_PRIMARY},
+        {PLAYER_UI_ID_UPDATE_QUESTION_NO, NK_UI_STR(UPDATE_QUESTION_NO), NK_UI_BUTTON_NOT_DEFAULT}
+    };
+    const int answer = scr_answers(ui, answers, 2u, inner);
+    if (answer != 0) {
+        result = action(PLAYER_UI_ACTION_UPDATE_QUESTION, 0u, PLAYER_UI_PRIMARY_NONE);
+        result.choice_index = answer == 1;
     }
     scr_question_end(ui, prompts, 3u);
     return result;
@@ -196,7 +145,7 @@ PlayerUiAction player_ui_screen_online_update(NkUi *ui, const PlayerUiOnlineUpda
         {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(STOP_PROMPT_SELECT)},
         {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(ONLINE_UPDATE_CANCEL)}
     };
-    static const struct { NkUiId id; const char *label; uint32_t flags; } buttons[] = {
+    static const ScrAnswer answers[] = {
         {PLAYER_UI_ID_ONLINE_UPDATE_UPDATE, NK_UI_STR(ONLINE_UPDATE_UPDATE),
          NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_FINAL},
         {PLAYER_UI_ID_ONLINE_UPDATE_PLAY, NK_UI_STR(ONLINE_UPDATE_PLAY), NK_UI_BUTTON_NOT_DEFAULT}
@@ -206,28 +155,17 @@ PlayerUiAction player_ui_screen_online_update(NkUi *ui, const PlayerUiOnlineUpda
     float inner;
     if (ui == NULL || model == NULL) return result;
     inner = scr_question_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
-                       model->logical_height > 80.0f ? model->logical_height : 800.0f, 640.0f);
+                       model->logical_height > 80.0f ? model->logical_height : 800.0f, 560.0f);
     if (inner <= 0.0f) return result;
     (void)snprintf(title, sizeof(title), NK_UI_STR(ONLINE_UPDATE_TITLE_FORMAT),
                    safe_text(model->version, ""));
     scr_flow_title(ui, nk_ui_frame_text(ui, title));
     nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(ONLINE_UPDATE_BODY), NK_UI_TYPE_BODY_S,
                     nk_ui_theme(ui)->paper);
-    {
-        NkUiFlowRow flow;
-        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
-                                     NK_UI_SPACE_3);
-        row.padding_top = NK_UI_SPACE_1;
-        if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
-            for (size_t i = 0u; i < sizeof(buttons) / sizeof(buttons[0]); ++i) {
-                nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, buttons[i].label, buttons[i].flags));
-                if (nk_ui_button(ui, buttons[i].id, buttons[i].label, buttons[i].flags)) {
-                    result = action(PLAYER_UI_ACTION_ONLINE_UPDATE, 0u, PLAYER_UI_PRIMARY_NONE);
-                    result.choice_index = (int)i + 1;
-                }
-            }
-            nk_ui_flow_end(ui, &flow);
-        }
+    const int answer = scr_answers(ui, answers, 2u, inner);
+    if (answer != 0) {
+        result = action(PLAYER_UI_ACTION_ONLINE_UPDATE, 0u, PLAYER_UI_PRIMARY_NONE);
+        result.choice_index = answer;
     }
     scr_question_end(ui, prompts, 3u);
     return result;

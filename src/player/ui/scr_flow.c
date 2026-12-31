@@ -573,6 +573,27 @@ bool scr_choice_button(NkUi *ui, NkUiId id, const char *label, float width, unsi
     return nk_ui_take_activation(ui, id);
 }
 
+int scr_answers(NkUi *ui, const ScrAnswer *answers, size_t count, float inner) {
+    float widest = 0.0f;
+    int pressed = 0;
+    for (size_t i = 0u; i < count; ++i) {
+        const float width = nk_ui_button_width(ui, answers[i].label, answers[i].flags);
+        if (width > widest) widest = width;
+    }
+    const bool beside = (float)count * widest + (float)(count - 1u) * NK_UI_SPACE_3 <= inner;
+    NkUiLayout row = layout_make(beside ? NK_UI_LAYOUT_ROW : NK_UI_LAYOUT_COLUMN, sizing_fixed(inner), sizing_fit(),
+                                 NK_UI_SPACE_3);
+    row.padding_top = NK_UI_SPACE_2;
+    if (!nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) return 0;
+    for (size_t i = 0u; i < count; ++i) {
+        if (scr_choice_button(ui, answers[i].id, answers[i].label, inner, answers[i].flags | NK_UI_BUTTON_GROW)) {
+            pressed = (int)i + 1;
+        }
+    }
+    nk_ui_end_container(ui);
+    return pressed;
+}
+
 void scr_flow_bytes(char *out, size_t cap, unsigned long long bytes) {
     static const char *const units[] = {
         NK_UI_STR(FLOW_UNIT_KB), NK_UI_STR(FLOW_UNIT_MB), NK_UI_STR(FLOW_UNIT_GB)
