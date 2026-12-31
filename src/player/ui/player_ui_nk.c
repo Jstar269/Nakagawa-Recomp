@@ -5201,6 +5201,8 @@ static void player_ui_saves_done_line(const PlayerSavesWork *work, const char *n
                        : on_stick            ? NK_UI_STR(ADAPTER_SAVES_RESTORE_KEPT_COPIES)
                        : list                ? NK_UI_STR(ADAPTER_SAVES_RESTORE_OLD_FOLDER)
                                              : "", more);
+    } else if (!strncmp(work->added, "EXDATA/", 7)) {
+        (void)snprintf(out, size, NK_UI_STR(ADAPTER_EXDATA_ADDED), work->added, more);
     } else {
         (void)snprintf(out, size, NK_UI_STR(ADAPTER_SAVES_ADD_RESULT),
                        work->replace ? NK_UI_STR(ADAPTER_SAVES_REPLACED)

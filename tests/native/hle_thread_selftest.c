@@ -1359,7 +1359,19 @@ int iso_sector_extent_path(const char *guest_path, char *out, size_t out_size) {
 static const char *s_disc_module_path;
 static uint8_t s_disc_module_head[0x80];
 
+static const char *s_hd_id, *s_hd_umd;
+
 int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
+    if (s_hd_id && !strcmp(guest_path, "disc0:/PSP_GAME/PARAM.SFO")) {
+        *out_lba = 31u;
+        *out_size = 56u;
+        return 0;
+    }
+    if (s_hd_umd && !strcmp(guest_path, "disc0:/UMD_DATA.BIN")) {
+        *out_lba = 32u;
+        *out_size = (uint32_t)strlen(s_hd_umd);
+        return 0;
+    }
     if (s_disc_module_path && guest_path && strcmp(guest_path, s_disc_module_path) == 0) {
         if (out_lba) *out_lba = DISC_MODULE_LBA;
         if (out_size) *out_size = 2048u;
@@ -1471,6 +1483,18 @@ int iso_sector_count(uint32_t *out_sectors) {
 }
 
 int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
+    if (s_hd_id && lba == 31u && !offset && bytes == 56u) {
+        uint8_t sfo[56] = {0, 'P', 'S', 'F', 1, 1, 0, 0, 36, 0, 0, 0, 44, 0, 0, 0, 1,
+                           0, 0, 0, 0, 0, 4, 2, 10, 0, 0, 0, 12};
+        memcpy(sfo + 36, "DISC_ID", 8);
+        memcpy(sfo + 44, s_hd_id, 10);
+        memcpy(dst, sfo, bytes);
+        return (int)bytes;
+    }
+    if (s_hd_umd && lba == 32u && !offset && bytes <= strlen(s_hd_umd)) {
+        memcpy(dst, s_hd_umd, bytes);
+        return (int)bytes;
+    }
     if (s_disc_module_path && lba == DISC_MODULE_LBA) {
         if (!dst || offset != 0u || bytes > sizeof(s_disc_module_head)) return -1;
         memcpy(dst, s_disc_module_head, bytes);
@@ -13223,6 +13247,118 @@ static void test_ms0_letter_case_and_folder_rename(void) {
     nk_platform_remove_tree(ms_root, NULL);
     hle_test_env_restore("SR_MEMSTICK", saved_ms);
     sr_hle_init();
+}
+
+/* PS3 editions, not PSP measurements. PPSSPP g_HDRemasters and MountFileSystems
+ * (0dfe44b313d0b2c54d5ec82a7502b4b6492f6910). Absent device: PSP-HLE-IO-NAMES-001. */
+static void test_hd_disc(void) {
+    static const struct { const char *id, *umd; int doubled; } discs[] = {
+        {"NPJB40001", NULL, 0}, {"NPJB40002", NULL, 1}, {"NPJB40003", NULL, 0},
+        {"ULJM05170", "ULJM-05170|55C069C631B22685|0001|G", 1},
+        {"ULJM05277", "ULJM-05277|0E8D71AFAA4F62D8|0001|G", 1},
+        {"ULJM05353", "ULJM-05353|0061DA67EBD6B9C6|0001|G", 1},
+    };
+    enum { ASYNC = 0x89aa9906u, WAIT = 0xe23eec33u, DREAD = 0xe3eb004cu, ABSENT = 0x80020321u };
+#define HD_ROOT HLE_BUILD_ROOT "/hle_exdata"
+    static const char file[] = "exdata0:/MAP.BIN";
+    char *saved = hle_test_env_save("SR_MEMSTICK");
+    nk_platform_remove_tree(HD_ROOT, NULL);
+    hle_test_setenv("SR_MEMSTICK", HD_ROOT);
+    nk_platform_mkdir_p(HD_ROOT "/EXDATA");
+    for (unsigned i = 0; i < sizeof(discs) / sizeof(discs[0]); i++) {
+        char folder[512], path[512];
+        s_hd_id = discs[i].id;
+        s_hd_umd = discs[i].umd;
+        sr_hle_test_register_iofilemgr();
+        expect(ge_hd_double_uv == discs[i].doubled, "#6283 only four editions double UV");
+        expect(names_call(NAMES_OPEN, file, 1, 0) == ABSENT, "#6286 absent open");
+        expect(names_stat(file) == ABSENT, "#6286 absent stat");
+        expect(names_call(NAMES_DOPEN, "exdata0:/", 0, 0) == ABSENT, "#6286 absent directory");
+        expect(names_call(ASYNC, file, 1, 0) == ABSENT, "#6286 absent async");
+        snprintf(folder, sizeof(folder), HD_ROOT "/EXDATA/%s", s_hd_id);
+        nk_platform_mkdir_p(folder);
+        snprintf(path, sizeof(path), "ms0:/EXDATA/%s/MAP.BIN", s_hd_id);
+        expect(names_write(path, s_hd_id), "#6286 plant a distinct file per disc");
+        sr_hle_test_register_iofilemgr();
+        expect(names_read_is(file, s_hd_id), "#6286 read the selected disc's data");
+        expect(names_stat(file) == 0 && MEM_R32(NAMES_STAT + 8) == 9, "#6286 stat");
+        uint32_t fd = names_call(NAMES_DOPEN, "EXDATA0:/", 0, 0);
+        expect(fd < 64 && names_fd_call(DREAD, fd, NAMES_STAT, 0) == 1 &&
+               !strcmp((char *)SR_HOST_LINEAR(NAMES_STAT + 0x58), "MAP.BIN"), "#6286 list the data");
+        if (fd < 64) names_fd_call(NAMES_DCLOSE, fd, 0, 0);
+        fd = names_call(ASYNC, file, 1, 0);
+        sr_hle_test_io_async_import_boundary();
+        sr_hle_test_io_async_import_boundary();
+        expect(fd < 64 && names_fd_call(WAIT, fd, NAMES_DATA, 0) == 0 && MEM_R32(NAMES_DATA) == fd &&
+               names_fd_call(NAMES_READ, fd, NAMES_DATA, 9) == 9 &&
+               !memcmp(SR_HOST_LINEAR(NAMES_DATA), s_hd_id, 9), "#6286 collect async and read");
+        if (fd < 64) names_fd_call(NAMES_CLOSE, fd, 0, 0);
+        fd = names_call(NAMES_OPEN, file, 1, 0);
+        memset(SR_HOST_LINEAR(NAMES_DATA), 0, 9);
+        expect(fd < 64 && names_fd_call(0xa0b5a7c2u, fd, NAMES_DATA, 9) == 0, "#6286 queue async read");
+        sr_hle_test_io_async_import_boundary();
+        sr_hle_test_io_async_import_boundary();
+        expect(fd < 64 && names_fd_call(WAIT, fd, NAMES_STAT, 0) == 0 && MEM_R32(NAMES_STAT) == 9 &&
+               !memcmp(SR_HOST_LINEAR(NAMES_DATA), s_hd_id, 9), "#6286 collect async read");
+        if (fd < 64) names_fd_call(NAMES_CLOSE, fd, 0, 0);
+        expect(!names_write(file, "bad") && names_read_is(file, s_hd_id), "#6286 read only");
+        expect(names_stat("exdata0:/../NPJB40001/MAP.BIN") != 0, "#6286 parent refused");
+        expect(names_stat("exdata0:\\..\\NPJB40001\\MAP.BIN") != 0, "#6286 backslash refused");
+        expect(names_stat("exdata0:/PSP_GAME/PARAM.SFO") == 0x80010002u, "#6286 no disc stat");
+        expect(names_call(NAMES_OPEN, "exdata0:/PSP_GAME/PARAM.SFO", 1, 0) == 0x80010002u,
+               "#6286 no disc open");
+        expect(names_call(NAMES_OPEN, file, 2, 0) == 0x8001000du, "#6286 write flag");
+        expect(names_call(NAMES_OPEN, file, 0x101, 0) == 0x8001000du, "#6286 append flag");
+        expect(names_call(NAMES_OPEN, file, 0x201, 0) == 0x8001000du, "#6286 create flag");
+        expect(names_call(NAMES_OPEN, file, 0x401, 0) == 0x8001000du, "#6286 truncate flag");
+        expect(names_stat("exdata1:/MAP.BIN") == ABSENT, "#6286 only unit zero");
+        expect(names_call(NAMES_OPEN, "exdata0:/ms0:/MAP.BIN", 1, 0) == 0x80010016u,
+               "#6286 embedded device");
+        if (i == 0) {
+            const char *hard = HD_ROOT "/EXDATA/NPJB40001/HARD";
+            expect(names_write("ms0:/outside", "private"), "#6286 outside fixture");
+#ifdef _WIN32
+            expect(CreateHardLinkA(hard, HD_ROOT "/outside", NULL), "#6286 link fixture");
+#else
+            expect(link(HD_ROOT "/outside", hard) == 0, "#6286 link fixture");
+            expect(!symlink("../..", HD_ROOT "/EXDATA/NPJB40001/UP"), "#6286 symlink fixture");
+            expect(names_call(NAMES_OPEN, "exdata0:/UP/outside", 1, 0) >= 0x80000000u,
+                   "#6286 no open through a directory link");
+            expect(names_call(NAMES_DOPEN, "exdata0:/UP", 0, 0) >= 0x80000000u,
+                   "#6286 no listing through a directory link");
+            expect(names_stat("exdata0:/UP/outside") != 0, "#6286 no stat through a directory link");
+#endif
+            expect(!names_read_is("exdata0:/HARD", "private"), "#6286 no read through a hard link");
+            expect(names_stat("exdata0:/HARD") != 0, "#6286 no hard link stat");
+        }
+        if (s_hd_umd) {
+            s_hd_umd = NULL;
+            sr_hle_test_register_iofilemgr();
+            expect(!ge_hd_double_uv && names_stat(file) == ABSENT, "no Sora marker");
+            s_hd_umd = discs[i == 5 ? 3 : i + 1].umd;
+            sr_hle_test_register_iofilemgr();
+            expect(!ge_hd_double_uv && names_stat(file) == ABSENT, "another Sora marker");
+            char ordinary[64];
+            snprintf(ordinary, sizeof ordinary, "%s", discs[i].umd);
+            ordinary[11] ^= 1;
+            s_hd_umd = ordinary;
+            sr_hle_test_register_iofilemgr();
+            expect(!ge_hd_double_uv && names_stat(file) == ABSENT, "ordinary Sora disc");
+            s_hd_umd = "ULJM-";
+            sr_hle_test_register_iofilemgr();
+            expect(!ge_hd_double_uv && names_stat(file) == ABSENT, "short Sora marker");
+        }
+    }
+    s_hd_id = "NPJB40004";
+    s_hd_umd = discs[3].umd;
+    nk_platform_mkdir_p(HD_ROOT "/EXDATA/NPJB40004");
+    sr_hle_test_register_iofilemgr();
+    expect(!ge_hd_double_uv && names_stat(file) == ABSENT, "other disc with an HD marker");
+    s_hd_id = s_hd_umd = NULL;
+    sr_hle_test_register_iofilemgr();
+    hle_test_env_restore("SR_MEMSTICK", saved);
+    nk_platform_remove_tree(HD_ROOT, NULL);
+#undef HD_ROOT
 }
 
 /* #5641: what a PSP answers for a delete (PSPAutotests io/file/file.expected, "Mkdir", "Remove"
@@ -116103,6 +116239,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ms0_letter_case_and_folder_rename();
     test_ms0_file_rename_stays_in_its_folder();
     test_ms0_remove_and_rmdir_results();
+    test_hd_disc();
     test_ms0_unified_namespace();
 #ifdef _WIN32
     test_ms0_rename_open_handle();

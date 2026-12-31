@@ -1024,6 +1024,58 @@ static void test_ge_texture_declared_size(void) {
     printf("TEXTURE_DECLARED_SIZE cases=%u\n", (unsigned)(sizeof cases / sizeof cases[0]));
 }
 
+/* #6283, PS3 only. PPSSPP VertexDecoder::Step_TcU16DoubleToFloat and
+ * Step_TcU16ThroughDoubleToFloat, 0dfe44b313d0b2c54d5ec82a7502b4b6492f6910.
+ * Draw a strip with constant UV. Every texel names its own row and column. */
+static void test_hd_uv(void) {
+    static const float id43[] = {1,0,0, 0,1,0, 0,0,1, 0,0,0};
+    static const float id44[] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    for (unsigned i = 0; i < 1024u * 1024u; i++) MEM_W32(TSZ_TEX + i * 4u, 0xff000000u | i);
+    for (int hd = 0; hd <= 1; hd++) {
+        ge_hd_double_uv = hd;
+        for (unsigned through = 0; through <= 1; through++)
+        for (unsigned fmt = 1; fmt <= 3; fmt++)
+        for (unsigned clamp = 0; clamp <= 1; clamp++) {
+            for (unsigned i = 0; i < 4; i++) {
+                uint32_t a = TSZ_VERTS + i * (fmt == 3 ? 20u : 16u);
+                if (fmt == 1) {
+                    MEM_W8(a, 48); MEM_W8(a + 1, 56);
+                } else if (fmt == 2) {
+                    MEM_W16(a, through ? 384 : 12288); MEM_W16(a + 2, through ? 448 : 14336);
+                } else {
+                    float uv[] = {through ? 384 : 0.375f, through ? 448 : 0.4375f};
+                    memcpy(SR_HOST(a), uv, sizeof uv);
+                }
+                float xyz[] = {through ? (i & 1 ? 4 : 0) : (i & 1 ? 1 : -1),
+                               through ? (i & 2 ? 4 : 0) : (i & 2 ? 1 : -1), 0};
+                memcpy(SR_HOST(a + (fmt == 3 ? 8 : 4)), xyz, sizeof xyz);
+            }
+            s_pc = TSZ_LIST;
+            W(0x10, 0x080000); W(0x13, 0);
+            W(0x9C, TSZ_FB & 0xFFFFFFu); W(0x9D, ((TSZ_FB >> 8) & 0xFF0000u) | 256u);
+            W(0xD2, 3); W(0xD3, 0); W(0xD4, 0); W(0xD5, (3u << 10) | 3u);
+            W(0x42, f24(2)); W(0x43, f24(2)); W(0x45, f24(2)); W(0x46, f24(2));
+            matrix(0x3A, 0x3B, id43, 12); matrix(0x3C, 0x3D, id43, 12); matrix(0x3E, 0x3F, id44, 16);
+            W(0x48, f24(1)); W(0x49, f24(1)); W(0x4A, 0); W(0x4B, 0);
+            W(0xA0, TSZ_TEX & 0xFFFFFFu); W(0xA8, ((TSZ_TEX >> 8) & 0xFF0000u) | 1024u);
+            W(0xB8, 0x0a0a); W(0xC0, 0); W(0xC2, 0); W(0xC3, 3); W(0xC6, 0);
+            W(0xC7, clamp * 0x101u); W(0xC9, 0x103); W(0xCB, 0); W(0x1E, 1);
+            W(0x12, fmt | (3u << 7) | (through << 23));
+            prim(4, 4, TSZ_VERTS); W(0x0C, 0);
+            MEM_W32(TSZ_FB, 0xffffffffu);
+            expect(ge_run_list(TSZ_LIST, 0) == 0, "HD UV", "list reaches END");
+            unsigned want = 384 + 448 * 1024;
+            if (fmt == 1 && through) want = 0;
+            if (fmt == 2 && hd) want *= 2;
+            char why[128];
+            snprintf(why, sizeof why, "hd=%d through=%u fmt=%u clamp=%u want=%x got=%x",
+                     hd, through, fmt, clamp, want, MEM_R32(TSZ_FB) & 0xffffffu);
+            expect((MEM_R32(TSZ_FB) & 0xffffffu) == want, "HD UV", why);
+        }
+    }
+    ge_hd_double_uv = 0;
+}
+
 static void test_ge_texture_mip_levels(int route, const char *shape) {
     enum { RED = 0, GREEN = 1, BLUE = 2 };
     static const struct {
@@ -9700,6 +9752,7 @@ int main(int argc, char **argv) {
     test_ge_zbuf_span_bounds_cache();
     test_ge_projected_texture();
     test_ge_texture_declared_size();
+    test_hd_uv();
     test_ge_texture_mip_levels(MIP_ROUTE_PRIM, "sprite");
     test_ge_texture_mip_levels(MIP_ROUTE_STRIP, "triangles");
     test_ge_triangle_filters();

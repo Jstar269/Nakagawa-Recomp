@@ -21135,6 +21135,7 @@ typedef struct {
     PlayerSavesStep step;             /* what helps with it, or NONE */
     PlayerApp *app;                   /* whose saves_watch is asked */
     bool stopped;                     /* it said to stop: problem says nothing */
+    bool exdata;
 } PlayerSavesCopy;
 
 static bool player_saves_copy_goes_on(PlayerSavesCopy *copy, uint64_t bytes) {
@@ -21163,8 +21164,9 @@ static bool player_saves_copy_file(const char *from, const char *to, PlayerSaves
         size_t got = fread(buffer, 1, sizeof(buffer), in);
         if (got == 0) break;
         copy->bytes += got;
-        if (copy->bytes > NK_ZIP_MAX_TOTAL_BYTES) {
+        if (copy->bytes > (copy->exdata ? 4ull << 30 : NK_ZIP_MAX_TOTAL_BYTES)) {
             snprintf(copy->problem, sizeof(copy->problem),
+                     copy->exdata ? NK_UI_STR(ADAPTER_EXDATA_SIZE) :
                      "The save is larger than 512 MiB, more than a save can be.");
             ok = false;
             break;
@@ -21242,8 +21244,9 @@ static bool player_saves_copy_tree(const char *from, const char *to, unsigned de
             ok = false;
         } else if (!player_saves_copy_goes_on(copy, 0u)) {
             ok = false;
-        } else if (++copy->entries > NK_ZIP_MAX_ENTRIES) {
+        } else if (++copy->entries > (copy->exdata ? 65536u : NK_ZIP_MAX_ENTRIES)) {
             snprintf(copy->problem, sizeof(copy->problem),
+                     copy->exdata ? NK_UI_STR(ADAPTER_EXDATA_COUNT) :
                      "The save holds more than 4096 files and folders.");
             ok = false;
         } else if (list.items[i].folder) {
@@ -26345,6 +26348,7 @@ done:
 
 /* Add a save on a READY stick (player_state.h). picked is the folder, name its last part. */
 static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, const char *picked,
+                                                bool exdata,
                                                 const char *name, bool replace, bool other_name,
                                                 const char *stamp, char *error,
                                                 size_t error_size) {
@@ -26379,12 +26383,16 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
                            name);
         goto done;
     }
-    snprintf(relative, sizeof(relative), "PSP/SAVEDATA/%s", name);
+    snprintf(relative, sizeof(relative), exdata ? "EXDATA/%s" : "PSP/SAVEDATA/%s", name);
     if (!player_stick_resolve(stick.paths.stick, relative, stick_relative, sizeof(stick_relative),
                               &exists, &is_dir, NULL)) {
         player_saves_error(error, error_size, "The shared Memory Stick's PSP/SAVEDATA folder could "
                            "not be read. No save was added. %s",
                            player_saves_step_here(PLAYER_SAVES_STEP_READ));
+        goto done;
+    }
+    if (exdata && exists) {
+        player_saves_error(error, error_size, NK_UI_STR(ADAPTER_EXDATA_EXISTS), name);
         goto done;
     }
     if (exists) {
@@ -26402,7 +26410,7 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
             goto done;
         }
     }
-    if (!other_name && !player_saves_name_is_games(name, &stick.units)) {
+    if (!exdata && !other_name && !player_saves_name_is_games(name, &stick.units)) {
         result = PLAYER_SAVES_ASK_NAME;
         goto done;
     }
@@ -26449,6 +26457,7 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
     }
     memset(&copy, 0, sizeof(copy));
     copy.app = app;
+    copy.exdata = exdata;
     if (!player_saves_copy_tree(picked, temp, 1u, &copy) || !player_saves_commit(app)) {
         player_saves_refused(app, temp, exists ? target : NULL, safety);
         player_saves_remove_fresh(savedata, fresh);
@@ -26517,6 +26526,7 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
                            "confirmed on the disk.%s%s", name,
                            exists ? " The save it replaced is in " : "", exists ? aside : "");
     } else if (exists) player_swap_finish(marker);
+    if (exdata) { result = PLAYER_SAVES_DONE; goto done; }
     player_refused_save_settled(app, game->disc_id, name, stick.paths.stick);
     player_dev_log_add(app, "saves", "added save %s to the shared stick from %s (%lu entries, "
                        "%llu bytes)%s%s", name, picked, (unsigned long)copy.entries,
@@ -26586,7 +26596,11 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
         return PLAYER_SAVES_FAILED;
     }
     snprintf(param, sizeof(param), "%s%cPARAM.SFO", picked, sep);
-    if (!nk_platform_file_exists(param)) {
+    /* A save keeps all its checks, even when its name is just the disc ID. */
+    bool exdata = !strcmp(name, game->disc_id) && nk_iso_hd_candidate(name, NULL) &&
+                  nk_platform_path_missing(param);
+    if (exdata && added && added_size) snprintf(added, added_size, "EXDATA/%s", name);
+    if (!exdata && !nk_platform_file_exists(param)) {
         player_saves_error(error, error_size,
                            "\"%s\" has no PARAM.SFO, so it is not a PSP save. Pick a save's own "
                            "folder inside SAVEDATA.", name);
@@ -26594,7 +26608,7 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
     }
     /* Checked before the question to replace a save and before anything is copied (#2577): in
        place, this save would stop the game from loading or saving under its name. */
-    {
+    if (!exdata) {
         uint8_t mode;
         PlayerSaveSfo sfo = player_saves_read_sfo(param, &mode);
         if (sfo != PLAYER_SAVE_SFO_PLAIN) {
@@ -26617,7 +26631,7 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
         const char *code = NULL;
         PlayerSavesPlace place = player_app_saves_place(&code);
         if (place == PLAYER_SAVES_SHARED_STICK) {
-            return player_saves_add_stick(app, game_index, picked, name, replace, other_name,
+            return player_saves_add_stick(app, game_index, picked, exdata, name, replace, other_name,
                                           stamp, error, error_size);
         }
         if (place != PLAYER_SAVES_OLD_FOLDER) {
@@ -26637,11 +26651,15 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
     }
     char relative[96], resolved[NK_MAX_PATH];
     bool is_dir;
-    snprintf(relative, sizeof(relative), "PSP/SAVEDATA/%s", name);
+    snprintf(relative, sizeof(relative), exdata ? "EXDATA/%s" : "PSP/SAVEDATA/%s", name);
     if (!player_stick_resolve(folder, relative, resolved, sizeof(resolved), &exists, &is_dir, NULL) ||
         (exists && !is_dir) || !player_stick_join(folder, resolved, target, sizeof(target)) ||
         !player_path_parent_folder(target, savedata, sizeof(savedata))) {
         player_saves_error(error, error_size, "The save folder could not be found. No save was added.");
+        return PLAYER_SAVES_FAILED;
+    }
+    if (exdata && exists) {
+        player_saves_error(error, error_size, NK_UI_STR(ADAPTER_EXDATA_EXISTS), name);
         return PLAYER_SAVES_FAILED;
     }
     name = strrchr(resolved, '/') + 1;
@@ -26685,6 +26703,7 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
     }
     memset(&copy, 0, sizeof(copy));
     copy.app = app;
+    copy.exdata = exdata;
     if (!player_saves_copy_tree(picked, temp, 1u, &copy) || !player_saves_commit(app)) {
         player_saves_refused(app, temp, exists ? target : NULL, safety);
         player_saves_remove_fresh(savedata, fresh);
@@ -26743,6 +26762,7 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
                            "The old copy of \"%s\" could not be deleted: it is in %s.", name, old);
     }
     if (exists && synced) player_swap_finish(marker);
+    if (exdata) return PLAYER_SAVES_DONE;
     player_refused_save_settled(app, game->disc_id, name, folder);
     player_dev_log_add(app, "saves", "added save %s from %s (%lu entries, %llu bytes)%s", name,
                        picked, (unsigned long)copy.entries, (unsigned long long)copy.bytes,

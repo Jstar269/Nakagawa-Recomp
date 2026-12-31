@@ -227,6 +227,7 @@ enum {
 
 /* GeState now lives in ge_shared.h (shared with the optional GPU backend). */
 static GeState ge;
+int ge_hd_double_uv;
 /* CLUT loads seen, for ge_clut_load_extent. Process-lifetime counters, like PPSSPP's clutTotalBytes_ and
  * clutMaxBytes_ (never reset), kept outside GeState so the capture format and its size check stay as
  * they are: a capture replay or snapshot restore does not reset them, and a run that has seen no
@@ -2161,13 +2162,12 @@ static void read_tc_one(uint32_t addr, const VFmt *v, float *u, float *tv) {
         uint32_t ui = vtx_r32(a), vi = vtx_r32(a+4);
         memcpy(u, &ui, 4); memcpy(tv, &vi, 4);
     } else if (v->tc_fmt == 2) {
-        if (v->through) {
-            *u  = (float)(uint16_t)vtx_r16(a);
-            *tv = (float)(uint16_t)vtx_r16(a+2);
-        } else {
-            *u  = (float)(uint16_t)vtx_r16(a)  * (1.0f / 32768.0f);
-            *tv = (float)(uint16_t)vtx_r16(a+2) * (1.0f / 32768.0f);
-        }
+        /* PPSSPP-derived, not PSP-measured. VertexDecoder::Step_TcU16DoubleToFloat and
+         * Step_TcU16ThroughDoubleToFloat at the revision in io_identify_hd_disc. */
+        float scale = v->through ? 1.0f : 1.0f / 32768.0f;
+        if (ge_hd_double_uv) scale *= 2.0f;
+        *u  = (float)(uint16_t)vtx_r16(a) * scale;
+        *tv = (float)(uint16_t)vtx_r16(a+2) * scale;
     } else {
         *u  = (float)vtx_r8(a)  * (1.0f / 128.0f);
         *tv = (float)vtx_r8(a+1) * (1.0f / 128.0f);
@@ -2957,7 +2957,7 @@ static int tex_coord(int v, int size, int clamp_mode) {
         const int last = ge_tex_fetch_size(size) - 1;
         return v < 0 ? 0 : v > last ? last : v;
     }
-    return v & (size - 1) & (GE_TEX_FETCH_MAX - 1);
+    return v & (ge_tex_fetch_size(size) - 1);
 }
 
 /* ---- DXT block decode (PSP layout: 2-bit index lines FIRST, then the two 565 colors;
@@ -10381,7 +10381,17 @@ static int ge_cmd_texture(uint32_t cmd, uint32_t data) {
         case GE_TEXTUREMAPENABLE: ge.tex_enable=data&1; break;
         case GE_TEXADDR0:     ge.tex_addr=(ge.tex_addr&0xFF000000)|(data&0x00FFFFFF); break;
         case GE_TEXBUFWIDTH0: ge.tex_bufw=data&0xFFFF; ge.tex_addr=(ge.tex_addr&0x00FFFFFF)|((data&0xFF0000)<<8); break;
-        case GE_TEXSIZE0:  ge.tex_w=1<<(data&0xF); ge.tex_h=1<<((data>>8)&0xF); break;
+        case GE_TEXSIZE0: {
+            static int noted;
+            ge.tex_w = 1 << (data & 0xF);
+            ge.tex_h = 1 << ((data >> 8) & 0xF);
+            if (ge_hd_double_uv && !noted && (ge.tex_w > GE_HD_TEX_MAX || ge.tex_h > GE_HD_TEX_MAX)) {
+                fprintf(stderr, "GE: HD_TEXTURE_SIZE_UNVERIFIED: %dx%d, reading up to %d per side\n",
+                        ge.tex_w, ge.tex_h, GE_HD_TEX_MAX);
+                noted = 1;
+            }
+            break;
+        }
         /* Mip levels 1-7, decoded exactly like level 0 (sceGuTexImage(level, ...)). */
         case GE_TEXADDR0+1: case GE_TEXADDR0+2: case GE_TEXADDR0+3: case GE_TEXADDR0+4:
         case GE_TEXADDR0+5: case GE_TEXADDR0+6: case GE_TEXADDR0+7: {

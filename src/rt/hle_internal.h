@@ -1560,6 +1560,10 @@ void hle_io_assign_reset(void);   /* sceIoAssign alias table (hle_io.c) */
 uint32_t hle_io_assign_path_check(const char *path);
 /* 1 when the path names a PSP device this runtime knows (without unit number) or no device. */
 int io_path_device_known(const char *path);
+static inline int io_is_exdata(const char *path) {
+    return path && sr_vfs_strnicmp(path, "exdata0:", 8) == 0;
+}
+uint32_t hle_exdata_open(const char *path, uint32_t flags, int slot);
 int hle_fd_is_file(uint32_t fd);
 int hle_fd_is_raw_device(uint32_t fd);
 uint32_t hle_io_raw_device_boundary(IoRawDeviceBoundary operation, const char *api, const char *path, uint32_t fd);

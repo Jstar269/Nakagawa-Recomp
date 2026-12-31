@@ -870,6 +870,10 @@ A save of the same name
 already there asks "A save named *name* is already here. Replace it?" with CANCEL (first focus) and REPLACE
 (`DANGER`). Back answers a question with Cancel; with no question up, Back closes the card.
 
+For [PS3 HD editions](YOUR_OWN_GAMES.md#ps3-hd-editions), Add a save also accepts a folder named for the
+selected disc ID without a root `PARAM.SFO`. It copies to `EXDATA/<disc ID>` and refuses to replace anything.
+The game checks the disc before it can read the folder.
+
 Restore and Add a save back the saves up first. A restore whose backup finds that the saves have gone since it looked at
 them stops, and nothing is restored (#4946). A restore checks the whole backup before it touches anything, writes it into
 a new folder beside the save folder, and only then renames the save folder to `<folder>-backup-<date>` and puts the

@@ -716,12 +716,13 @@ _SAVE_TREE_PROBE = r"""
         final java.util.concurrent.CountDownLatch closed = new java.util.concurrent.CountDownLatch(1);
         Provider(String mode, SaveTree owner) { this.mode = mode; this.owner = owner; }
         public SaveTree.Entry root() {
-            return new SaveTree.Entry("opaque:root/42", mode.equals("root") ? "wrong name" : "TEST00005_SAVE",
+            return new SaveTree.Entry("opaque:root/42", mode.equals("root") ? "wrong name" :
+                                      mode.equals("hd") ? "ULJM05170" : "TEST00005_SAVE",
                                       true, -1, 0);
         }
         public void children(String id, SaveTree.Visitor visitor) throws IOException {
             if (id.equals("opaque:root/42")) {
-                if (!mode.equals("missing")) visitor.visit(new SaveTree.Entry("a", "PARAM.SFO", false, 2, 1600000000000L));
+                if (!mode.matches("missing|hd")) visitor.visit(new SaveTree.Entry("a", "PARAM.SFO", false, 2, 1600000000000L));
                 visitor.visit(new SaveTree.Entry("b", "empty.bin", false, 0, 0));
                 visitor.visit(new SaveTree.Entry("c", "nested", true, -1, 0));
                 if (mode.equals("listing")) throw new IOException("incomplete listing");
@@ -814,6 +815,10 @@ _SAVE_TREE_PROBE = r"""
             } catch (IOException expected) {}
         }
         inbox = new File(args[0], "owned");
+        SaveTree hd = new SaveTree(2, 1, 1);
+        hd.prepare(new Provider("hd", hd), inbox);
+        assert new File(hd.poll(), "nested/file.bin").length() == 3;
+        SaveTree.remove(hd.cancel());
         for (String mode : new String[]{"root", "missing", "listing", "duplicate", "invalid", "cycle",
                                        "short", "long", "denied", "close", "depth", "count", "bytes",
                                        "descriptor", "conflict", "changed", "storage", "cancel", "late", "ok"}) {

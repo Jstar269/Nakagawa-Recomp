@@ -1354,7 +1354,7 @@ static int s_cpu_profile;
 static int s_cpu_profile_hook_depth;
 
 /* A halving chain fits in 1 + 1/4 + 1/16 + ... times the largest level. */
-static uint32_t s_texscratch[512 * 512 * 4 / 3];
+static uint32_t s_texscratch[GE_HD_TEX_MAX * GE_HD_TEX_MAX * 4 / 3];
 static uint32_t s_pxscratch[FB_W * FB_H];
 /* One guest row at device width (each pixel repeated s_scale times), in cached memory. The
  * s_scale device rows of an upload are each copied from here. The upload ring is TRANSFER_SRC
@@ -6813,7 +6813,7 @@ static int begin_target(void) {
 /* ---- texture cache (RAM textures, decoded by ge.c's reference sampler) ------------------- */
 
 /* Source bytes of one texture level (level 0, or a mip level: same format and swizzle) of the
- * declared size tw x th, of which the GE reads at most 512 x 512 texels (ge_tex_fetch_size). */
+ * declared size tw x th, limited by ge_tex_fetch_size. */
 static uint32_t tex_span_size(uint32_t bufw, int tw, int th) {
     uint32_t bpp_num;
     switch (s_ge->tex_fmt) {
@@ -7549,7 +7549,7 @@ static uint32_t log2_pow2(uint32_t v) {
     return l;
 }
 
-/* The texels level `level` of the current texture holds: its declared size, up to 512 a side. */
+/* The texels level `level` of the current texture holds: its declared size up to the fetch limit. */
 static void tex_level_size(uint32_t level, int *w, int *h) {
     *w = ge_tex_fetch_size(level ? 1 << s_ge->tex_mip_wlog2[level - 1u] : s_ge->tex_w);
     *h = ge_tex_fetch_size(level ? 1 << s_ge->tex_mip_hlog2[level - 1u] : s_ge->tex_h);
@@ -8033,8 +8033,7 @@ static int tex_mip_chain_supported(void) {
     const GeState *g = s_ge;
     if (!g->tex_enable || g->clear || !g->tex_addr || !ge_tex_mip_active(g)) return 1;
     if (g->tex_w <= 0 || g->tex_h <= 0) return 1;
-    /* The image holds level 0's first 512 texels a side (ge_tex_fetch_size): no halving chain. */
-    if (g->tex_w > GE_TEX_FETCH_MAX || g->tex_h > GE_TEX_FETCH_MAX) return 0;
+    if (g->tex_w > ge_tex_fetch_size(g->tex_w) || g->tex_h > ge_tex_fetch_size(g->tex_h)) return 0;
     uint32_t wl = log2_pow2((uint32_t)g->tex_w), hl = log2_pow2((uint32_t)g->tex_h);
     if (g->tex_max_level > (wl > hl ? wl : hl)) return 0;
     for (uint32_t level = 1; level <= g->tex_max_level; level++) {
@@ -8390,9 +8389,9 @@ typedef struct {
     TexDumpChurn churn[TEX_DUMP_CHURN_SLOTS];
 } TexDump;
 static TexDump s_dump;
-/* The decoded level being written: 512x512 texels at most (the GE's largest texture), allocated
+/* The decoded level being written: up to the largest HD texture, allocated
  * when a dump first starts and freed at shutdown, so a run that never dumps holds none of it. */
-#define TEX_DUMP_SCRATCH_TEXELS (512u * 512u)
+#define TEX_DUMP_SCRATCH_TEXELS (GE_HD_TEX_MAX * GE_HD_TEX_MAX)
 static uint32_t *s_dumpscratch;
 
 static void tex_dump_line(const char *what) {
@@ -9817,8 +9816,7 @@ static VkDescriptorSet tex_get(void) {
     s_tex_cur = NULL;
     s_hm_scratch = NULL;
     tex_xs_collect();
-    /* A side declared above 512 holds its first 512 texels, sampled with the declared size's
-     * coordinates (ge_tex_fetch_size, #5675). */
+    /* The coordinates still follow the declared size (#5675). */
     int w = ge_tex_fetch_size(s_ge->tex_w), h = ge_tex_fetch_size(s_ge->tex_h);
     if (w <= 0 || h <= 0) return s_white_set;
     unsigned filter = tex_filter_variant(s_ge->tex_filter);
@@ -10617,7 +10615,7 @@ static SpanImage *span_texture(const Target *src, uint32_t *col) {
     const uint32_t toff = vram_off(s_ge->tex_addr) - src->fba, base = src->fba + toff / row * row;
     const int h = ge_tex_fetch_size(s_ge->tex_h);
     *col = toff % row / bpp;
-    if (s_ge->tex_bufw != src->stride || g_ge_capture_active ||
+    if (h > GE_TEX_FETCH_MAX || s_ge->tex_bufw != src->stride || g_ge_capture_active ||
         *col + (uint32_t)ge_tex_fetch_size(s_ge->tex_w) > (src->stride < FB_W ? src->stride : (uint32_t)FB_W)) return NULL;
     int r0 = s_scale > 1 ? 0 : s_span_r0, r1 = s_scale > 1 ? h : s_span_r1;   /* above 1x samples lie between centres */
     const uint64_t o0 = base + (uint64_t)r0 * row, o1 = base + (uint64_t)r1 * row;
@@ -11987,7 +11985,12 @@ static int gpu_state_unsupported_reason(void) {
     /* A drawing region that does not start at 0 moves each pixel on its own, some past the end of their
      * row (ge.c region_move, #5717). No game is known to use one. */
     if (s_ge->region_start) return GEGPU_FALLBACK_WIDE_STRIDE;
-    /* Mip levels one Vulkan mip chain cannot hold (#1373). */
+    /* The sheet and colour-test shaders still wrap at 512. Use ge.c for those HD draws. */
+    if (ge_hd_double_uv && s_ge->tex_enable && !s_ge->clear) {
+        if (color_test_active(s_ge) && (s_ge->tex_w > 512 || s_ge->tex_h > 512))
+            return GEGPU_FALLBACK_COLOR_TEST;
+        if (!tex_mip_chain_supported()) return GEGPU_FALLBACK_MIPS;
+    }
     return -1;
 }
 
@@ -12250,7 +12253,6 @@ typedef struct TexelBox { double u0, u1, v0, v1; } TexelBox;
 /* The first and last texel [*first, *last] that coordinates `lo` to `hi` read on an axis of `size`
  * texels, as ge.c picks, clamps and repeats them; the whole axis when they cannot be told. */
 static void texel_axis(double lo, double hi, int size, int clamp, int linear, uint32_t *first, uint32_t *last) {
-    if (size > 512) size = 512;
     *first = 0;
     *last = (uint32_t)size - 1u;
     if (!(lo <= hi) || !isfinite(lo) || !isfinite(hi)) return;
@@ -12283,7 +12285,6 @@ static int tex_level_meets_pixels(uint32_t addr, uint32_t bufw, int w, int h, co
     const uint32_t bits = g->tex_fmt < 11u ? bits_of[g->tex_fmt] : 16u, stride = bufw ? bufw : (uint32_t)w;
     const int linear = (g->tex_filter & 0x101u) != 0u;
     uint32_t u0, u1, v0, v1;
-    /* Of a side declared above 512 the GE reads 512 texels (ge_tex_fetch_size). */
     texel_axis(s ? s->u0 : 1.0, s ? s->u1 : 0.0, ge_tex_fetch_size(w), (int)(g->tex_wrap & 1u), linear, &u0, &u1);
     texel_axis(s ? s->v0 : 1.0, s ? s->v1 : 0.0, ge_tex_fetch_size(h), (int)((g->tex_wrap >> 8) & 1u), linear, &v0, &v1);
     uint32_t rows = 1u, pitch = ge_tex_row_bytes(stride, bits), c0 = u0 * bits / 8u, c1 = (u1 * bits + bits + 7u) / 8u;

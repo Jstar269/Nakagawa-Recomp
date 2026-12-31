@@ -107,6 +107,8 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    It does not save for you. If the game is saving, let it finish before stopping.
    Before leaving the PC behind, check that the game opens, the controls respond, and you can load a save.
 7. **Bring a save from a folder.** Stop the game, open its **Saves** page, and choose **Add a save**.
+   For [PS3 HD editions](YOUR_OWN_GAMES.md#ps3-hd-editions), this picker also takes the game's
+   own folder inside `EXDATA`. That copy stays in the app's private Memory Stick.
    In Android's folder picker, choose one save folder containing `PARAM.SFO`, not the whole
    `SAVEDATA` folder. Cancelling the picker leaves the save alone. If Nakagawa asks whether to replace a
    same-name save, choose **Cancel** unless you want the replacement; it backs up the current saves before

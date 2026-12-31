@@ -254,6 +254,12 @@ public class LauncherActivity extends SDLActivity {
                 if (!root.directory || root.name == null || !root.name.matches("[A-Za-z0-9_-]{1,64}")) {
                     throw new Refused("folder-name", "Select one save folder");
                 }
+                // EXDATA folders use the disc ID. The player checks the selected game before copying.
+                boolean hd = root.name.matches("NPJB4000[123]|ULJM05170|ULJM05277|ULJM05353");
+                if (hd) {
+                    remainingBytes = 4L << 30;
+                    remainingEntries = 65536;
+                }
                 seen.add(root.id);
                 try {
                     Files.createDirectories(inbox.toPath());
@@ -263,7 +269,7 @@ public class LauncherActivity extends SDLActivity {
                 }
                 File save = new File(work, root.name);
                 copyDirectory(source, root, save, 1);
-                if (!new File(save, "PARAM.SFO").isFile()) {
+                if (!hd && !new File(save, "PARAM.SFO").isFile()) {
                     throw new Refused("param-sfo", "Missing PARAM.SFO");
                 }
                 synchronized (this) {

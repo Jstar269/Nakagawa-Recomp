@@ -26091,6 +26091,54 @@ static void test_saves_refuse_a_stick_in_part(void) {
     check_saves_refuse_a_stick_in_part("SVB05943", true, true);
 }
 
+/* #6286. PPSSPP's EXDATA layout, with a synthetic folder from the Android picker. */
+static void test_add_exdata(void) {
+    StickFixture s;
+    char pick[NK_MAX_PATH * 2], target[NK_MAX_PATH * 2], error[512];
+    const NkHostKind host = nk_platform_host_kind();
+    stick_fixture_make(&s, "ULJM05170");
+    nk_platform_test_set_host_kind(NK_HOST_ANDROID);
+    stick_test_path(pick, sizeof(pick), native_test_get_root(), "pick/ULJM05277");
+    stick_test_file(pick, "maps/a", "other");
+    assert(player_app_add_save(s.app, 0, pick, false, false, "20261105-110000", NULL, 0, error,
+                               sizeof(error)) == PLAYER_SAVES_FAILED);
+    stick_test_path(pick, sizeof(pick), native_test_get_root(), "pick/ULJM05170");
+    stick_test_file(pick, "maps/a", "map");
+    assert(player_app_add_save(s.app, 0, pick, false, false, "20261105-110000", NULL, 0, error,
+                               sizeof(error)) == PLAYER_SAVES_DONE);
+    stick_test_path(target, sizeof(target), s.paths.stick, "EXDATA/ULJM05170/maps/a");
+    assert(saves_test_has_text(target, "map"));
+    stick_test_file(pick, "maps/a", "changed");
+    assert(player_app_add_save(s.app, 0, pick, true, false, "20261105-110000", NULL, 0, error,
+                               sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(saves_test_has_text(target, "map"));
+    nk_platform_test_set_host_kind(host);
+    stick_fixture_free(&s);
+
+    /* The per-title stick uses the same layout. Never bypass a save's SFO checks. */
+    RemovalFixture f;
+    char added[72];
+    removal_fixture_make(&f, "NPJB40002");
+    PlayerApp *app = removal_test_app(&f, "NPJB40002");
+    stick_test_path(pick, sizeof(pick), native_test_get_root(), "pick/NPJB40002");
+    stick_test_file(pick, "maps/a", "map");
+    stick_test_file(pick, "PARAM.SFO", "broken");
+    stick_test_path(target, sizeof(target), pick, "PARAM.SFO");
+    assert(player_app_add_save(app, 0, pick, false, false, "20261105-110000", added, sizeof(added),
+                               error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(nk_remove_utf8(target) == 0);
+    assert(player_app_add_save(app, 0, pick, false, false, "20261105-110000", added, sizeof(added),
+                               error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(!strcmp(added, "EXDATA/NPJB40002"));
+    stick_test_path(target, sizeof(target), f.saves, "EXDATA/NPJB40002/maps/a");
+    assert(saves_test_has_text(target, "map"));
+    assert(player_app_add_save(app, 0, pick, true, true, "20261105-110000", added, sizeof(added),
+                               error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    (void)nk_platform_remove_tree(f.saves, NULL);
+    remove(app->library.library_path);
+    free(app);
+}
+
 /* #2744: on a READY shared stick each Saves action works on the title's units there. Back up
    holds exactly its units, named as on the stick; Restore writes its own and unclaimed units,
    puts the ones it replaces in Kept copies and names what it leaves (another game's, a shared
@@ -63025,6 +63073,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_saves_removal_stops_when_the_backup_finds_nothing();
     test_saves_removal_asks_when_no_backup_can_be_made();
 #endif
+    test_add_exdata();
     test_saves_on_a_ready_shared_stick();
     test_saves_refuse_a_stick_in_part();
     test_homebrew_versions_share_their_stick_folder();

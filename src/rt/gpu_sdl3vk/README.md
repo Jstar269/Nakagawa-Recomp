@@ -244,7 +244,10 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   q = 0 crosses goes to `ge.c` for the `texture` reason, as does a slope level of detail, which reads 1/w.
 - A side declared larger than 512 (up to 32768) decodes its first 512 texels, and the coordinates follow
   the declared size (`ge_tex_fetch_size`, #5675): a clamped axis repeats texel 511, as a PSP does in the
-  public pspautotests recording.
+  public pspautotests recording. The [four PS3 HD editions](../../../docs/YOUR_OWN_GAMES.md#ps3-hd-editions)
+  that double 16-bit texture coordinates fetch up to 1024 texels per axis (#6283). Both renderers use
+  the same vertex decoder. HD draws with a colour test on a larger texture or a mip chain that needs
+  a sheet use `ge.c`, because those shader paths still wrap at 512.
 - A PSP texture gives every mip level a size of its own, and may have more levels than halving gives. Vulkan's
   chain can't hold such a texture, or one with mip levels and a side above 512, so its levels lie side by
   side in one image (`tex_sheet_upload`, #6074). A first row holds each level's declared size and first column.
