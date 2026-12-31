@@ -8042,7 +8042,9 @@ static uint32_t msh_list(const MshCell *c) {
             static const float span[4] = { 1.37f, 4.25f, 13.17f, 40.83f };
             const uint32_t band = i / 6u, at = corner[i % 6u];
             const float x = at & 1u ? 480.0f : 0.0f, y = 68.0f * (float)(band + (at >> 1));
-            const float z = at & 1u ? 3.6f : -1.2f, w = 0.5f * z + 2.0f;
+            /* With 3.6 on the right 1/w was exactly 9/16 at column 161, on a step of the level, where the two renderers' last bit
+             * decides. With 3.7 no span's reference pixel is on one. */
+            const float z = at & 1u ? 3.7f : -1.2f, w = 0.5f * z + 2.0f;
             v[i] = (RawSpriteVtx){ at & 1u ? span[band] : -0.31f, at & 2u ? 0.17f * span[band] : -0.13f,
                                    (x - 240.0f) / 240.0f * w, (136.0f - y) / 136.0f * w, z };
         }
