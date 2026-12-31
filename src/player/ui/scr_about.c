@@ -20,7 +20,9 @@
 #define ABOUT_ID_BUILD ABOUT_ID(0x00002Du)
 #define ABOUT_ID_DATA_ROOT ABOUT_ID(0x00002Fu)
 #define ABOUT_ID_LICENCE ABOUT_ID(0x000030u)      /* the licence's heading and lines */
-#define ABOUT_ID_CREDITS ABOUT_ID(0x000034u)      /* the credits' heading */
+#define ABOUT_ID_LICENCE_SPAN 0x4u
+#define ABOUT_ID_CREDITS ABOUT_ID(0x000034u)      /* the credits' heading and last line */
+#define ABOUT_ID_CREDITS_SPAN 0x4u
 #define ABOUT_ID_CREDIT_LINES ABOUT_ID(0x000038u) /* one line each */
 
 static void about_lines(NkUi *ui, NkUiId base, const char *const *lines, size_t count,
