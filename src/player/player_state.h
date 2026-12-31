@@ -719,6 +719,7 @@ typedef struct {
     char theme_unlocks[PLAYER_THEME_UNLOCK_MAX][PLAYER_THEME_ID_MAX];
     int theme_unlock_count;
     PlayerLibrarySort library_sort;
+    int icon_size; /* 0 large, 1 medium, 2 small */
     bool launcher_window_maximized;
     bool launcher_window_position_valid;
     int launcher_window_x;

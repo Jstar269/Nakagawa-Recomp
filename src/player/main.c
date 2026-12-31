@@ -5054,6 +5054,10 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_CYCLE_INTERFACE_SIZE: player_app_cycle_interface_size(app); break;
         case PLAYER_UI_SETTINGS_LANGUAGE: player_app_cycle_language(app); break;
         case PLAYER_UI_SETTINGS_CYCLE_TEXT_SIZE: player_app_cycle_text_size(app); break;
+        case PLAYER_UI_SETTINGS_CYCLE_ICON_SIZE:
+            app->settings.icon_size = (app->settings.icon_size + 1) % 3;
+            (void)player_app_persist_settings(app);
+            break;
         case PLAYER_UI_SETTINGS_OPEN_ACE: player_app_set_view(app, VIEW_ACE_SETTINGS); break;
         case PLAYER_UI_SETTINGS_CYCLE_PLAY_MODE: player_app_enhanced_page_cycle_mode(app); break;
         case PLAYER_UI_SETTINGS_CYCLE_ENHANCED_PART:

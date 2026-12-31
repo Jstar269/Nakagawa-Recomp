@@ -33,7 +33,7 @@ extern "C" {
 #define PLAYER_UI_ART_COVER_MAX_SIDE 2048u
 #define PLAYER_UI_ART_COVER_MAX_BYTES (8u * 1024u * 1024u)
 /* Discs whose art is kept; the least recently shown goes first. */
-#define PLAYER_UI_ART_SLOTS 64u
+#define PLAYER_UI_ART_SLOTS 224u /* 150 small icons and the rows just outside the screen */
 
 enum {
     PLAYER_UI_ART_ICON = 1u << 0,

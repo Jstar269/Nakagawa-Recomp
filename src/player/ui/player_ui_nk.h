@@ -603,6 +603,7 @@ typedef struct {
     /* Games wait in the build queue: the line offers Queue, which opens it. */
     bool rebuild_notice_offers_queue;
     bool performance, list, menu, filters;
+    int icon_size; /* 0 large, 1 medium, 2 small */
     PlayerUiFilter filter;
     size_t first, visible; /* bounded art and layout window, in grid order */
     /* Disc verification: "Checking disc image: 40%" with Cancel while an added
@@ -939,6 +940,7 @@ typedef enum {
     PLAYER_UI_SETTINGS_CYCLE_HIGH_CONTRAST,  /* Automatic, On, Off */
     PLAYER_UI_SETTINGS_LANGUAGE,
     PLAYER_UI_SETTINGS_CYCLE_TEXT_SIZE,      /* Standard through Largest (100, 125, 150, 200%) */
+    PLAYER_UI_SETTINGS_CYCLE_ICON_SIZE,
     PLAYER_UI_SETTINGS_CYCLE_LAUNCHER_THEME, /* the next theme offered (launcher_themes.h) */
     PLAYER_UI_SETTINGS_OPEN_ACE,             /* Settings > Enhanced, the library's page */
     PLAYER_UI_SETTINGS_CYCLE_PRESET,         /* the graphics preset (#2150): the next one, or
@@ -1173,6 +1175,7 @@ typedef struct {
        is in effect, and what Automatic follows now */
     const char *interface_size;         /* "Automatic" or "125%" */
     const char *text_size;              /* "Standard", "Large" or "Larger" */
+    int icon_size;
     const char *high_contrast_choice;   /* "Automatic", "On" or "Off" */
     const char *reduce_motion_choice;
     bool high_contrast;                 /* in effect */
@@ -1749,6 +1752,8 @@ typedef struct {
     const PlayerUiTitle *title;
     PlayerUiGamePage page;
     const char *disc_version;
+    int disc_number; /* zero unless both discs are in the library */
+    size_t other_disc;
     const char *copy_label;
     bool performance, music;
     bool skip_android_note, remember_android;
@@ -1969,6 +1974,7 @@ enum {
     PLAYER_UI_ID_TITLE_PLAY_ONLINE = 0x2031u,       /* Play online (#5842) */
     PLAYER_UI_ID_TITLE_INBOX_REPLACE = 0x2030u,     /* the inbox notice's Replace and play (#4498) */
     PLAYER_UI_ID_GAME_OPTIONS = 0x2040u,
+    PLAYER_UI_ID_GAME_DISC = 0x204cu,
     PLAYER_UI_ID_GAME_DETAILS = 0x2041u,
     PLAYER_UI_ID_GAME_COPY = 0x2042u,
     PLAYER_UI_ID_GAME_PICTURES = 0x2043u,
@@ -2006,6 +2012,7 @@ enum {
     PLAYER_UI_ID_ABOUT_NEWS_REFRESH = 0x3004u,
     PLAYER_UI_ID_ABOUT_NEWS_LINK_BASE = 0x3005u,    /* + the visible item's index (0 to 2) */
     PLAYER_UI_ID_SETTINGS_LAUNCHER_THEME = 0x4512u, /* Accessibility: the launcher theme */
+    PLAYER_UI_ID_SETTINGS_ICON_SIZE = 0x45F6u,
     PLAYER_UI_ID_DISC_PRIMARY = 0x4801u,
     PLAYER_UI_ID_DISC_SECOND = 0x4802u,
     PLAYER_UI_ID_DISC_OPEN_FOLDER = 0x4803u,
@@ -2335,6 +2342,9 @@ size_t player_ui_library_demo_count(const PlayerUiTitle *titles, size_t count);
    title at a position, and the position of a title. A position or index with
    no match gives model->title_count. */
 size_t player_ui_library_grid_count(const PlayerUiLibraryModel *model);
+int player_ui_other_disc(const NkGameEntry *games, size_t count, size_t index);
+size_t player_ui_library_group(const NkGameEntry *games, size_t count, const bool *matches,
+                               size_t *grid, size_t *total);
 size_t player_ui_library_grid_title(const PlayerUiLibraryModel *model, size_t position);
 size_t player_ui_library_grid_position(const PlayerUiLibraryModel *model, size_t index);
 /* The right edge of the library page, its body and the empty library's card by the last

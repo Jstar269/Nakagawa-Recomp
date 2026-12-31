@@ -2358,6 +2358,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     }
     model.text_size = player_text_size_label(app->settings.text_size_pct);
     model.high_contrast_choice = player_system_choice_label(app->settings.high_contrast_choice);
+    model.icon_size = app->settings.icon_size;
     model.reduce_motion_choice = player_system_choice_label(app->settings.reduce_motion_choice);
     model.high_contrast = player_app_high_contrast_focus(app);
     model.reduce_motion = player_app_reduce_motion(app);
@@ -7634,11 +7635,9 @@ static bool player_ui_contains(const char *text, const char *query) {
 }
 
 static void player_ui_library_order(PlayerUiNk *player, const PlayerApp *app, size_t count) {
-    size_t n = 0u;
-    size_t total = 0u;
+    bool matches[PLAYER_UI_TITLE_CAP] = {false};
     for (size_t i = 0u; i < count; ++i) {
         if (player->titles[i].is_demo) continue;
-        ++total;
         if (!player_ui_library_matches(&player->titles[i], player->library_filter)) continue;
         /* The find box keeps the games whose name or disc ID holds what is typed. */
         if (player->find_open &&
@@ -7647,10 +7646,11 @@ static void player_ui_library_order(PlayerUiNk *player, const PlayerApp *app, si
             !(player->image_labels[i] && player_ui_contains(player->image_labels[i], player->find_query))) {
             continue;
         }
-        player->library_grid[n++] = i;
+        matches[i] = true;
     }
+    size_t n = player_ui_library_group(app->games, count, matches, player->library_grid,
+                                       &player->library_game_total);
     player->library_grid_count = n;
-    player->library_game_total = total;
     g_sort_app = app;
     qsort(player->library_grid, n, sizeof(player->library_grid[0]),
           app->settings.library_sort == PLAYER_LIBRARY_SORT_NAME ? player_ui_compare_name
@@ -8818,6 +8818,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         view.logical_height = scale.logical_h;
         view.performance = app->settings.performance_mode;
         view.list = player->library_list;
+        view.icon_size = app->settings.icon_size;
         view.menu = player->library_menu;
         view.filters = player->library_filters;
         view.filter = player->library_filter;
@@ -8927,6 +8928,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         model.page_size = page_size;
         model.selected_index = app->selected_game_index >= 0
             ? (size_t)app->selected_game_index : 0u;
+        /* Returning by touch has no focused tile to restore the selection. */
+        if (model.selected_index < count && app->games[model.selected_index].disc_number &&
+            player_ui_library_grid_position(&view, model.selected_index) == count) {
+            int other = player_ui_other_disc(app->games, count, model.selected_index);
+            if (other >= 0) model.selected_index = (size_t)other;
+        }
         model.logical_width = scale.logical_w;
         model.logical_height = scale.logical_h;
         if (slots > page_size) {
@@ -9106,6 +9113,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.page = player->game_page;
             model.picture_index = player->game_picture;
             model.disc_version = game->disc_version;
+            int other = player_ui_other_disc(app->games, app->game_count, index);
+            if (other >= 0) {
+                model.disc_number = (int)game->disc_number;
+                model.other_disc = (size_t)other;
+            }
             model.copy_label = player_app_image_label(app, index);
             model.performance = app->settings.performance_mode;
             model.music = player_app_launcher_game_music_on(app);
@@ -9398,7 +9410,17 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->test_no_start_note = model.recorded_no_start;
 #endif
             action = player_ui_screen_title(player->ui, &model);
-            if (action.kind == PLAYER_UI_ACTION_GAME_PAGE) {
+            if (action.kind == PLAYER_UI_ACTION_OPEN_TITLE && other >= 0) {
+                if (app->request_launch) player_app_discard_launch_request(app);
+                player->ace_build.disc_id[0] = '\0';
+                player->title_game = player_game_identity(&app->games[other]);
+                app->play_cache[other].next_ms = 0;
+                player->title_primary_refocus = true;
+                player->title_primary_fallback = 0;
+                player->game_focus = PLAYER_UI_ID_TITLE_PRIMARY;
+                player->game_picture = 0;
+                action.kind = PLAYER_UI_ACTION_NONE;
+            } else if (action.kind == PLAYER_UI_ACTION_GAME_PAGE) {
                 player->game_page = (PlayerUiGamePage)action.choice_index;
                 player->game_return[player->game_page] = nk_ui_focused(player->ui);
                 player->game_parent[player->game_page] = model.page;

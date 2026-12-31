@@ -2681,6 +2681,9 @@ class BoundedLibraryJsonTests(unittest.TestCase):
             "extracted_layout_count": 0, "last_played": "",
             # The optional members: a compressed source and the disc check's hashes.
             "source_image_path": f"{folder}/disc-{i:05d}.cso",
+            "two_disc_number": 1 + i % 2, "disc_key_version": 1,
+            "learn_from_play": True, "document_name": "test.iso", "needs_disc_setup": True,
+            "disc_stamp": "2026-12-30",
             "content_sha1": f"{i:040x}", "content_crc32": f"{i:08x}",
             "disc_verification": "VERIFIED_RETAIL",
         } for i in range(MAX_LIBRARY_GAMES)]

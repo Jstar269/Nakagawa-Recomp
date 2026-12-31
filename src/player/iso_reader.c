@@ -41,6 +41,7 @@ bool iso_inspect_file(const char *iso_path, IsoInspectResult *out_result) {
     snprintf(out_result->title_name, sizeof(out_result->title_name), "%s", meta.title_name);
     snprintf(out_result->disc_version, sizeof(out_result->disc_version), "%s", meta.disc_version);
     out_result->file_size = (uint64_t)meta.file_size_bytes;
+    out_result->disc_number = meta.disc_number;
     out_result->is_supported = meta.is_supported;
     out_result->param_sfo_parsed = meta.param_sfo_parsed;
     out_result->executables = meta.executables;
@@ -268,6 +269,7 @@ bool iso_populate_game(GameRecord *game, const char *iso_path, const char *sourc
     }
     nk_shared_text_copy(game->title_name, sizeof(game->title_name), result->title_name,
                         NK_SHARED_TEXT_COPY_TRUNCATE);
+    game->disc_number = result->disc_number;
     nk_shared_text_copy(game->disc_version, sizeof(game->disc_version), result->disc_version,
                         NK_SHARED_TEXT_COPY_TRUNCATE);
     snprintf(game->iso_path, sizeof(game->iso_path), "%s", iso_path);
@@ -321,6 +323,7 @@ static bool preview_title(NkIsoReader *reader, void *ctx) {
     if (!ok) return false;
     memcpy(game->disc_id, meta.disc_id, sizeof(game->disc_id));
     memcpy(game->disc_version, meta.disc_version, sizeof(game->disc_version));
+    game->disc_number = meta.disc_number;
     memcpy(game->title_name, meta.title_name, sizeof(game->title_name));
     game->iso_size_bytes = nk_iso_reader_file_size(reader);
     return true;

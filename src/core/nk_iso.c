@@ -1275,6 +1275,8 @@ bool nk_iso_parse_sfo_buffer(const uint8_t *sfo, size_t sfo_size, NkIsoMetadata 
     uint32_t key_table_off = read_le32(sfo + 8);
     uint32_t data_table_off = read_le32(sfo + 12);
     uint32_t entry_count = read_le32(sfo + 16);
+    uint32_t number = 0, total = 0;
+    bool have_number = false, have_total = false;
     if (entry_count > 256 || key_table_off > data_table_off ||
         data_table_off > sfo_size || 20u + (size_t)entry_count * 16u > key_table_off) {
         return false;
@@ -1334,6 +1336,14 @@ bool nk_iso_parse_sfo_buffer(const uint8_t *sfo, size_t sfo_size, NkIsoMetadata 
             return false;
         }
         if (data_fmt == SFO_FMT_UINT32 && data_len < 4) return false;
+        /* Optional display data. A duplicate or mistyped field cannot identify a pair. */
+        if (!strcmp(key, "DISC_NUMBER") || !strcmp(key, "DISC_TOTAL")) {
+            bool is_number = !strcmp(key, "DISC_NUMBER");
+            bool *seen = is_number ? &have_number : &have_total;
+            uint32_t *field = is_number ? &number : &total;
+            *field = !*seen && data_fmt == SFO_FMT_UINT32 && data_len == 4 ? read_le32(raw_value) : 0;
+            *seen = true;
+        }
         bool is_title = strcmp(key, "TITLE") == 0;
         if (!exact_text && !is_title) continue;
 
@@ -1408,6 +1418,7 @@ bool nk_iso_parse_sfo_buffer(const uint8_t *sfo, size_t sfo_size, NkIsoMetadata 
             memcpy(meta->disc_version, value, strlen(value) + 1);
         }
     }
+    meta->disc_number = total == 2 && number <= 2 ? number : 0;
     return true;
 }
 

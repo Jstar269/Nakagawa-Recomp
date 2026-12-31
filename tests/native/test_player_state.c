@@ -1770,10 +1770,8 @@ static size_t build_player_test_param_sfo(uint8_t *out, size_t out_size,
     return data_table_start + data_bytes;
 }
 
-static void write_player_package_preflight_iso(const char *path,
-                                               const char *disc_id,
-                                               const char *title,
-                                               bool encrypted_eboot) {
+static void write_numbered_iso(const char *path, const char *disc_id, const char *title,
+                               bool encrypted_eboot, unsigned number, unsigned total) {
     enum { SECTOR = 2048, SECTORS = 23, ROOT_LBA = 17, GAME_LBA = 18,
            SYSDIR_LBA = 19, USRDIR_LBA = 20, SFO_LBA = 21, EBOOT_LBA = 22 };
     static const uint8_t dot[] = { 0 };
@@ -1789,6 +1787,28 @@ static void write_player_package_preflight_iso(const char *path,
     size_t eboot_size;
     size_t sfo_size = build_player_test_param_sfo(
         sfo, sizeof(sfo), disc_id, title);
+    if (total || number) {
+        /* PSF integer entries (PSP Developer Wiki, PARAM.SFO). Insert two
+           entries before the keys and their names before the values. */
+        unsigned keys = sfo[8], data = sfo[12];
+        assert(sfo_size + 64 <= sizeof(sfo));
+        memmove(sfo + data + 56, sfo + data, sfo_size - data);
+        memmove(sfo + keys + 32, sfo + keys, data - keys);
+        memcpy(sfo + data + 32, "DISC_NUMBER\0DISC_TOTAL\0", 24);
+        test_put_le32(sfo + 8, keys + 32);
+        test_put_le32(sfo + 12, data + 56);
+        test_put_le32(sfo + 16, 5);
+        for (unsigned i = 0; i < 2; ++i) {
+            uint8_t *entry = sfo + keys + i * 16;
+            test_put_le16(entry, data - keys + i * 12);
+            test_put_le16(entry + 2, 0x0404);
+            test_put_le32(entry + 4, 4);
+            test_put_le32(entry + 8, 4);
+            test_put_le32(entry + 12, (uint32_t)sfo_size - data + i * 4);
+            test_put_le32(sfo + sfo_size + 56 + i * 4, i ? total : number);
+        }
+        sfo_size += 64;
+    }
     uint8_t *pvd = image + 16u * SECTOR;
     pvd[0] = 1;
     memcpy(pvd + 1, "CD001", 5);
@@ -1839,6 +1859,11 @@ static void write_player_package_preflight_iso(const char *path,
     assert(file != NULL);
     assert(fwrite(image, 1, sizeof(image), file) == sizeof(image));
     assert(fclose(file) == 0);
+}
+
+static void write_player_package_preflight_iso(const char *path, const char *disc_id,
+                                               const char *title, bool encrypted_eboot) {
+    write_numbered_iso(path, disc_id, title, encrypted_eboot, 0, 0);
 }
 
 /* A PSP PRX guest module (issue #729): e_type 0xFFA0 with the unset e_entry
@@ -4823,6 +4848,31 @@ static void test_sample_entries_never_reach_library_json(void) {
     remove(path);
     free(app);
     printf("[PLAYER_STATE_TEST] sample entries stay out of library.json PASS\n");
+}
+
+static void test_library_discs(void) {
+    char cache[512], path[1024], image[1024];
+    assert(nk_platform_get_path(NK_PATH_CACHE, cache, sizeof(cache)));
+    snprintf(path, sizeof(path), "%s%cdiscs.json", cache, nk_platform_path_separator());
+    static NkLibrary library;
+    nk_library_init(&library);
+    const unsigned cases[][3] = {{1,2,1}, {2,2,2}, {0,2,0}, {3,2,0}, {1,1,0}, {1,3,0}, {0,0,0}};
+    for (unsigned i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) {
+        snprintf(image, sizeof(image), "%s%cdisc%u.iso", cache, nk_platform_path_separator(), i);
+        write_numbered_iso(image, i ? "TEST00002" : "TEST00001", "Test", false, cases[i][0], cases[i][1]);
+        IsoInspectResult result;
+        assert(iso_inspect_file(image, &result));
+        GameRecord game = {0};
+        assert(iso_populate_game(&game, image, NULL, &result, NULL, true, NULL, 0));
+        assert(game.disc_number == cases[i][2]);
+        if (i < 2) library.entries[library.count++] = game;
+        remove(image);
+    }
+    assert(nk_library_save(&library, path) == NK_OK);
+    nk_library_init(&library);
+    assert(nk_library_load(&library, path) == NK_OK && library.count == 2);
+    assert(library.entries[0].disc_number == 1 && library.entries[1].disc_number == 2);
+    remove(path);
 }
 
 /* Another writer, such as a bring-up building into the same data folder, can add
@@ -51363,7 +51413,8 @@ static const struct { const char *key, *value; } k_every_setting[] = {
     {"local_play", "true"}, {"local_play_address", "\"192.168.77.5/24\""},
     {"local_play_consent", "\"192.168.77.5/24\""}, {"font_note_hidden", "[\"TEST00001\"]"},
     {"reduce_motion", "true"}, {"reduce_motion_choice", "\"on\""}, {"high_contrast_focus", "\"on\""},
-    {"interface_size", "150"}, {"text_size", "125"}, {"ui_sounds", "true"}, {"launcher_music", "true"},
+    {"interface_size", "150"}, {"text_size", "125"}, {"icon_size", "1"},
+    {"ui_sounds", "true"}, {"launcher_music", "true"},
     {"launcher_music_volume", "30"}, {"save_backup_keep", "2"}, {"launcher_game_music", "false"},
     {"skip_android_build_note", "true"},
     {"launcher_theme", "\"walk-theme\""}, {"theme_unlocks", "[\"walk-theme\"]"},
@@ -63513,6 +63564,7 @@ static int run_player_state_test(int argc, char **argv) {
     /* Saves a library file under the cache root, so it runs only once that
      * root is the temporary one. */
     test_sample_entries_never_reach_library_json();
+    test_library_discs();
     test_library_writes_keep_titles_another_writer_added();
     test_add_game_reports_an_unwritable_library();
     test_library_change_the_file_refused_is_undone();
@@ -67838,6 +67890,7 @@ static int run_player_state_test(int argc, char **argv) {
         assert(s_app2->settings.library_sort == PLAYER_LIBRARY_SORT_PLAYED);
         /* The sort is saved by name; a name this build does not know keeps the default. */
         s_app2->settings.library_sort = PLAYER_LIBRARY_SORT_NAME;
+        s_app2->settings.icon_size = 2;
         assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
         {
             PlayerApp *sorted = (PlayerApp *)calloc(1, sizeof(PlayerApp));
@@ -67847,10 +67900,19 @@ static int run_player_state_test(int argc, char **argv) {
             free(saved);
             assert(player_app_load_settings(sorted, test_settings_path) == NK_OK);
             assert(sorted->settings.library_sort == PLAYER_LIBRARY_SORT_NAME);
+            assert(sorted->settings.icon_size == 2);
             write_text_file(test_settings_path,
                             "{\"schema_version\": 2, \"library_sort\": \"rating\"}");
             assert(player_app_load_settings(sorted, test_settings_path) == NK_OK);
             assert(sorted->settings.library_sort == PLAYER_LIBRARY_SORT_PLAYED);
+            assert(sorted->settings.icon_size == 0);
+            for (int size = -1; size <= 3; size += 4) {
+                char bad[80];
+                snprintf(bad, sizeof(bad), "{\"schema_version\": 2, \"icon_size\": %d}", size);
+                write_text_file(test_settings_path, bad);
+                assert(player_app_load_settings(sorted, test_settings_path) == NK_OK);
+                assert(sorted->settings.icon_size == 0);
+            }
             /* The build speed is saved by name; a name this build does not know, or none,
                keeps Balanced. */
             write_text_file(test_settings_path,

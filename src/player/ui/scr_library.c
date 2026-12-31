@@ -180,10 +180,11 @@ static float library_demos_height(size_t demo_count, size_t columns, float text_
 typedef struct {
     size_t columns, rows;
     float cell, art, height, gap, row_gap, available;
-    bool centered, solo;
+    bool centered, icons_only;
 } Shelf;
 
-static Shelf library_shelf(float w, float h, float z, bool finding, bool list, size_t games) {
+static Shelf library_shelf(float w, float h, float z, bool finding, bool list, size_t games,
+                           int icon_size) {
     NkUiPageSize p = nk_ui_page(w, h, z);
     Shelf s = {0};
     float room = w - 2 * p.inset;
@@ -214,8 +215,26 @@ static Shelf library_shelf(float w, float h, float z, bool finding, bool list, s
     if (!list && !finding && z > 1.5f && h <= 600)
         s.art = fminf(s.art, fmaxf(36, available - NK_UI_PROMPT_BAR_HEIGHT - 9 -
                                   3*library_line(NK_UI_TYPE_TILE_TITLE, z)));
-    s.height = caption + (list ? 0 : s.art);
     s.available = available;
+    if (!list && icon_size) {
+        /* At 1080p fit fifteen icons across. Scale up beyond HD to keep the
+           visible rows in the art cache. On short screens Large already
+           shrinks to fit the names, so take Medium halfway from there. */
+        float scale = fmaxf(1, fmaxf(w / 1920, h / 1080));
+        s.icons_only = icon_size == 2;
+        s.gap = s.row_gap = NK_UI_SPACE_3 * scale;
+        float pitch = (w < 1140 && !p.portrait ? 106 : 116) * scale;
+        size_t across = (size_t)fmaxf(1, floorf((room + s.gap) / pitch));
+        float small = fminf(58 * scale, fmaxf(54 * scale, floorf(.8f * s.art)));
+        s.columns = s.icons_only ? across : (s.columns + across) / 2;
+        s.cell = floorf((room + s.gap) / s.columns - s.gap);
+        float height = s.icons_only ? small : floorf((s.art + small) / 2);
+        s.art = fmaxf(p.target, fminf(height, floorf(s.cell / NK_UI_TILE_ASPECT)));
+        s.height = s.art + (s.icons_only ? 0 : caption);
+        s.rows = (size_t)fmaxf(1, floorf((available + s.row_gap) / (s.height + s.row_gap)));
+        return s;
+    }
+    s.height = caption + (list ? 0 : s.art);
     return s;
 }
 
@@ -223,7 +242,7 @@ size_t player_ui_library_grid_size(float w, float h, bool finding, size_t demos,
                                    float z, bool compact, size_t *columns, float *height) {
     (void)demos; /* demos follow the shelf and scroll with it */
     (void)compact;
-    Shelf s = library_shelf(w > 80 ? w : 1280, h > 80 ? h : 800, z, finding, false, 0);
+    Shelf s = library_shelf(w > 80 ? w : 1280, h > 80 ? h : 800, z, finding, false, 0, 0);
     if (columns) *columns = s.columns;
     if (height) *height = s.height;
     return s.columns * s.rows;
@@ -232,14 +251,19 @@ size_t player_ui_library_grid_size(float w, float h, bool finding, size_t demos,
 static Shelf library_layout(NkUi *ui, const PlayerUiLibraryModel *model, size_t games) {
     NkUiPageSize p = nk_ui_page(model->logical_width, model->logical_height, nk_ui_text_scale(ui));
     Shelf s = library_shelf(model->logical_width, model->logical_height, nk_ui_text_scale(ui),
-                            model->find_open, model->list, model->game_total ? model->game_total : games);
+                            model->find_open, model->list, model->game_total ? model->game_total : games,
+                            model->icon_size);
     if (model->performance && games > s.columns * s.rows) {
         if (p.portrait || model->find_open ||
             (model->logical_width - 2*p.inset) / nk_ui_text_scale(ui) < 580)
             s = library_shelf(model->logical_width, model->logical_height - p.target, nk_ui_text_scale(ui),
-                              model->find_open, model->list, games);
+                              model->find_open, model->list, games, model->icon_size);
     }
-    s.solo = games == 1 && !model->find_open && !model->list;
+    if (games == 1 && !model->find_open && !model->list) s.icons_only = true;
+    if (model->icon_size && !model->list) {
+        s.centered = games <= s.columns;
+        return s;
+    }
     if (games && games <= 8 && model->game_total <= 8 && !model->find_open && !model->list) {
         /* One row up to four games, then two balanced rows. A narrower
            window keeps as many columns as the regular shelf can hold. */
@@ -312,7 +336,7 @@ static ShelfEntry *library_rows(NkUi *ui, const PlayerUiLibraryModel *m, Shelf s
         const char *name = safe_text(m->titles[index].title, NK_UI_STR(LIBRARY_UNTITLED_GAME));
         bool label = m->image_labels && m->image_labels[index] && *m->image_labels[index];
         ShelfEntry *e = &rows->entry[i];
-        if (e->label != label || strcmp(e->name, name)) {
+        if (!s.icons_only && (e->label != label || strcmp(e->name, name))) {
             NkUiTileSpec tile = {.title = name, .width = s.cell, .art_height = s.art,
                                  .list = m->list, .art_key = label ? "" : NULL};
             e->caption = nk_ui_tile_caption_height(ui, &tile);
@@ -322,7 +346,7 @@ static ShelfEntry *library_rows(NkUi *ui, const PlayerUiLibraryModel *m, Shelf s
         tallest = fmaxf(tallest, e->caption);
         if ((i + 1) % s.columns == 0 || i + 1 == games) {
             size_t row = i / s.columns;
-            float height = s.solo ? s.art : m->list ? fmaxf(s.height, tallest + 16) :
+            float height = s.icons_only ? s.art : m->list ? fmaxf(s.height, tallest + 16) :
                            s.art + 9 + tallest;
             rows->entry[row + 1].top = rows->entry[row].top + height + s.row_gap;
             tallest = 0;
@@ -427,6 +451,38 @@ void player_ui_library_status(PlayerUiTitle *title, const NkUiTheme *theme, bool
         title->status_marker = "▲";
         title->status_rgba = nk_ui_theme_n1()->warning;
     }
+}
+
+/* SFO gives the position, but no set ID. Require a unique pair with the
+   same title, disc ID prefix and version. Leave ambiguous copies separate. */
+int player_ui_other_disc(const NkGameEntry *games, size_t count, size_t index) {
+    const NkGameEntry *game = &games[index];
+    if (!game->disc_number || !game->title_name[0] || game->is_showcase_package) return -1;
+    int other = -1;
+    for (size_t i = 0; i < count; ++i) {
+        const NkGameEntry *candidate = &games[i];
+        if (i == index || !candidate->disc_number || candidate->is_showcase_package ||
+            strcmp(game->title_name, candidate->title_name) ||
+            strncmp(game->disc_id, candidate->disc_id, 4) ||
+            strcmp(game->disc_version, candidate->disc_version)) continue;
+        if (other >= 0 || candidate->disc_number == game->disc_number) return -1;
+        other = (int)i;
+    }
+    return other;
+}
+
+size_t player_ui_library_group(const NkGameEntry *games, size_t count, const bool *matches,
+                               size_t *grid, size_t *total) {
+    size_t n = 0;
+    *total = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (games[i].is_showcase_package) continue;
+        int first = games[i].disc_number == 2 ? player_ui_other_disc(games, count, i) : -1;
+        if (first < 0) ++*total;
+        /* Find by the second ID and filters that match only disc two still work. */
+        if (matches[i] && (first < 0 || !matches[first])) grid[n++] = i;
+    }
+    return n;
 }
 
 size_t player_ui_library_grid_count(const PlayerUiLibraryModel *model) {
@@ -1540,7 +1596,7 @@ PlayerUiAction player_ui_screen_library(NkUi *ui, const PlayerUiLibraryModel *mo
                         tile.height = pitch - s.row_gap;
                         tile.art_height = s.art;
                         tile.list = model->list;
-                        tile.solo = solo;
+                        tile.solo = s.icons_only;
                         if (model->image_labels && model->image_labels[index] && *model->image_labels[index]) {
                             tile.art_key = safe_text(title->disc_id, "");
                             tile.disc_id = model->image_labels[index];

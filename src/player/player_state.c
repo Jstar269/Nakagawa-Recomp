@@ -2352,6 +2352,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     memset(settings->theme_unlocks, 0, sizeof(settings->theme_unlocks));
     settings->theme_unlock_count = 0;
     settings->library_sort = PLAYER_LIBRARY_SORT_PLAYED;
+    settings->icon_size = 0;
     settings->launcher_window_maximized = false;
     settings->launcher_window_position_valid = false;
     settings->launcher_window_x = 0;
@@ -3403,6 +3404,9 @@ static NkResult player_read_settings(PlayerApp *app, const char *file_path) {
             text_size_valid(size_val)) {
             app->settings.text_size_pct = (int)size_val;
         }
+        if (nk_json_get_int64(nk_json_obj_get(root, "icon_size"), &size_val) &&
+            size_val >= 0 && size_val <= 2)
+            app->settings.icon_size = (int)size_val;
     }
 
     NkJsonNode *share_node = nk_json_obj_get(root, "share_system_libraries");
@@ -3978,6 +3982,7 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
                 ? app->settings.interface_size_pct : 0);
     fprintf(f, "  \"text_size\": %d,\n",
             text_size_valid(app->settings.text_size_pct) ? app->settings.text_size_pct : 100);
+    fprintf(f, "  \"icon_size\": %d,\n", app->settings.icon_size);
     fprintf(f, "  \"ui_sounds\": %s,\n", app->settings.ui_sounds ? "true" : "false");
     fprintf(f, "  \"launcher_music\": %s,\n", app->settings.launcher_music ? "true" : "false");
     fprintf(f, "  \"launcher_music_volume\": %d,\n", app->settings.launcher_music_volume);

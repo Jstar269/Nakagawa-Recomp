@@ -13,6 +13,7 @@ typedef struct {
     char disc_id[MAX_DISC_ID_LEN];
     char title_name[MAX_TITLE_LEN];
     char disc_version[16];
+    uint32_t disc_number;
     char error_message[256];
     char boundary_code[48];
     uint64_t file_size;

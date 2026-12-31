@@ -788,7 +788,10 @@ static void game_facts(const PlayerUiTitleModel *m, char *facts, size_t cap) {
     const char *region = game_region(id);
     char version[64];
     const char *copy = id;
-    if (m->disc_version && *m->disc_version) {
+    if (m->disc_number) {
+        snprintf(version, sizeof(version), NK_UI_STR(GAME_DISC), m->disc_number == 1 ? "1" : "2");
+        copy = version;
+    } else if (m->disc_version && *m->disc_version) {
         snprintf(version, sizeof(version), NK_UI_STR(GAME_DISC), m->disc_version);
         copy = version;
     }
@@ -963,6 +966,12 @@ static PlayerUiAction game_intro(NkUi *ui, const PlayerUiTitleModel *m,
                         option, pick ? NK_UI_BUTTON_NOT_DEFAULT : 0, false) || nk_ui_take_event(ui, NK_UI_EV_OPTIONS, NULL))
             result = game_page(m, PLAYER_UI_GAME_OPTIONS);
         nk_ui_end_container(ui);
+    }
+    if (m->disc_number) {
+        char label[64];
+        snprintf(label, sizeof(label), NK_UI_STR(GAME_DISC), m->disc_number == 1 ? "2" : "1");
+        if (scr_command(ui, PLAYER_UI_ID_GAME_DISC, p, SCR_NEXT, label, 0, NK_UI_BUTTON_NOT_DEFAULT, true))
+            result = action(PLAYER_UI_ACTION_OPEN_TITLE, m->other_disc, PLAYER_UI_PRIMARY_NONE);
     }
     /* An installed copy still needs a way to receive a newer export. */
     if (!pick && m->android_file_offered && !m->android_file_working &&

@@ -427,7 +427,7 @@ static void test_theme_colors(void) {
     }
 }
 
-/* #4543: a game's copy label and the initials of its missing icon, as nk_ui_tile draws them,
+/* #4543: a game's copy label and the title in place of its icon, as nk_ui_tile draws them,
    read at 4.5:1 on what they are drawn on, in every shipped theme, in each state of the card
    (at rest, focused, hovered, pressed) and on each art tint. What lies under a text is the last
    rectangle drawn before it that covers it. */
@@ -505,7 +505,7 @@ static void check_card_texts(const NkUiDrawList *draw, const char *theme, const 
                              uint32_t want_fill, uint32_t tint) {
     const NkUiId texts[2] = {nk_ui_child_id(CARD_TEST_ID, 10u),
                              nk_ui_child_id(CARD_TEST_ID, 3u)};
-    const char *names[2] = {"the copy label", "the game's initials"};
+    const char *names[2] = {"the copy label", "the game's title"};
     for (size_t k = 0u; k < 2u; ++k) {
         CardTextLook look;
         char what[160];
@@ -520,7 +520,7 @@ static void check_card_texts(const NkUiDrawList *draw, const char *theme, const 
                     (unsigned)look.fill, (unsigned)want_fill);
             ++g_failures;
         }
-        /* The copy label sees the shelf through an unfilled card. The initials see the tint. */
+        /* The copy label sees the shelf through an unfilled card. The title sees the tint. */
         if (look.under != (k == 0u ? (want_fill ? want_fill : NK_UI_SHELF_LIMIT) : tint) || (look.text & 0xFFu) != 0xFFu) {
             fprintf(stderr, "FAIL %s, %s card: %s is %08X over %08X\n", theme, state, names[k],
                     (unsigned)look.text, (unsigned)look.under);

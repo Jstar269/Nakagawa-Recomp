@@ -73,6 +73,7 @@ typedef struct {
     char disc_id[NK_MAX_DISC_ID_LEN];
     char title_name[NK_MAX_TITLE_LEN];
     char disc_version[16];
+    uint32_t disc_number; /* 1 or 2 for a two-disc set, otherwise zero */
     char iso_path[NK_MAX_PATH];
     /* A compressed disc image (.cso, .zso, .chd) the user added. iso_path is
        then the plain .iso it was expanded into (nk_disc_expand.h), which every

@@ -387,6 +387,11 @@ static void settings_choices(SettingsList *list, const PlayerUiSettingsModel *m,
         settings_row(list, PLAYER_UI_ID_SETTINGS_LAUNCHER_THEME, PLAYER_UI_SETTINGS_CYCLE_LAUNCHER_THEME,
                      NK_UI_STR(SETTINGS_THEME), NK_UI_STR(SETTINGS_ACCESSIBILITY_THEME_EXPLANATION),
                      safe_text(m->launcher_theme, NK_UI_STR(SETTINGS_STANDARD)), SCR_VALUE);
+        settings_row(list, PLAYER_UI_ID_SETTINGS_ICON_SIZE, PLAYER_UI_SETTINGS_CYCLE_ICON_SIZE,
+                     NK_UI_STR(SETTINGS_ICON_SIZE), NULL,
+                     m->icon_size == 2 ? NK_UI_STR(SETTINGS_ICON_SMALL) :
+                     m->icon_size == 1 ? NK_UI_STR(SETTINGS_PRESET_MEDIUM) : NK_UI_STR(SETTINGS_ICON_LARGE),
+                     SCR_VALUE);
         if (pc || m->launcher_fullscreen_choice)
             settings_row(list, PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN,
                          PLAYER_UI_SETTINGS_TOGGLE_LAUNCHER_FULLSCREEN,

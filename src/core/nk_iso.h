@@ -163,6 +163,7 @@ typedef struct {
     char disc_id[NK_MAX_DISC_ID_LEN];
     char title_name[NK_MAX_TITLE_LEN];
     char disc_version[16];
+    uint32_t disc_number; /* Only for a two-disc set. */
     char volume_id[33];
     int64_t file_size_bytes;
     bool is_supported;

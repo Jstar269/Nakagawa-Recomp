@@ -581,6 +581,15 @@ system clock format and changes only on the minute.
 
 ### Library (C5, built)
 
+Settings > Library > Icon size offers Large (the default), Medium and Small. The first two show names
+under the icons. Small fits about 150 games at 1920 × 1080. The bottom bar names the selection.
+Square icons stay square. A missing icon shows up to three lines of the title on the tile.
+
+For a two-disc game the library shows disc one. The game page names the current disc and offers the
+other one. The two records keep their own paths, saves and settings. Pairing needs both disc numbers
+from PARAM.SFO, the same title, version and disc ID prefix, and just one copy of each disc.
+Older records without disc numbers stay separate until the discs are added again.
+
 Top bar with LIBRARY, ABOUT and SETTINGS tabs (SETTINGS opens the Settings view, whose page shows that tab active;
 Start or F1, the menu prompt, opens it too); `LIBRARY` in `DISPLAY` with the count of the user's games in `CAPTION` beside it ("7 titles"); a pager
 (small PREVIOUS and NEXT buttons around "PAGE 1 OF 2") on the right of that row when the grid spans pages; the card
@@ -1877,7 +1886,7 @@ The OFF knob on its track measures 3.31:1. The ON knob measures 13.69:1.
 ### Known shortfalls
 
 The default palette has no exceptions in the measured pairs. The disabled label and the weaker
-selection edge meet the same targets as enabled controls. Copy labels, missing-icon initials and
+selection edge meet the same targets as enabled controls. Copy labels, titles in place of icons and
 overlay footnotes must each reach 4.5:1 on all their backgrounds.
 
 ## Building and checking a screen

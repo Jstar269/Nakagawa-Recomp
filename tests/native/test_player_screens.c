@@ -838,6 +838,7 @@ static PlayerUiSection settings_test_section(NkUiId id) {
     case PLAYER_UI_ID_SETTINGS_FONTS:
     case PLAYER_UI_ID_SETTINGS_BUILD_CACHE:
     case PLAYER_UI_ID_SETTINGS_LAUNCHER_THEME:
+    case PLAYER_UI_ID_SETTINGS_ICON_SIZE:
     case PLAYER_UI_ID_SETTINGS_BUILD_WHEN_ADDED:
     case PLAYER_UI_ID_SETTINGS_BUILD_SPEED: return PLAYER_UI_LIBRARY;
     case PLAYER_UI_ID_SETTINGS_UI_SOUNDS:
@@ -8913,6 +8914,8 @@ static void test_settings_pages(void) {
     CHECK(flow_case_fits(FLOW_SETTINGS, 960, 540, dump, sizeof(dump)) && strstr(dump, "\"Done\""),
           "Done is available in This device at 960 x 540");
     g_settings_section = PLAYER_UI_LIBRARY;
+    CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_ICON_SIZE, FLOW_SETTINGS),
+                         PLAYER_UI_SETTINGS_CYCLE_ICON_SIZE), "Library offers the icon size");
     CHECK(flow_case_fits(FLOW_SETTINGS, 960, 540, dump, sizeof(dump)) &&
           strstr(dump, NK_UI_EN_SETTINGS_BUILD_TOOLS_AND_CACHE), "Library has build tools and cache");
     g_settings_section = -1;
@@ -18429,6 +18432,14 @@ static void test_game_home(void) {
     PlayerUiAction a = activate_title_button(PLAYER_UI_ID_TITLE_PRIMARY, &m);
     CHECK(a.kind == PLAYER_UI_ACTION_PRIMARY && a.title_index == 7 &&
           a.primary == PLAYER_UI_PRIMARY_PLAY, "Play hands off the resolved game");
+    for (int disc = 1; disc <= 2; ++disc) {
+        m.disc_number = disc;
+        m.other_disc = 3;
+        a = activate_title_button(PLAYER_UI_ID_GAME_DISC, &m);
+        CHECK(a.kind == PLAYER_UI_ACTION_OPEN_TITLE && a.title_index == 3,
+              "change discs without launching either one");
+    }
+    m.disc_number = 0;
     m.android_file_offered = true;
     a = activate_title_button(PLAYER_UI_ID_TITLE_ANDROID_FILE, &m);
     CHECK(a.kind == PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE && a.title_index == 7,
@@ -21956,7 +21967,7 @@ static bool capture_launcher(const char *directory, const NkUiTextBackend *text,
         "East End Stories", "The Tower: Winter Storm", "Crosswinds: The Expedition",
         "The Tower: Dawn", "Road Race: Coast to Coast", "North End Stories", "Climb"
     };
-    NkUiImage icon = {0}, grey = {0}, scene = {0};
+    NkUiImage icon = {0}, grey = {0}, scene = {0}, square = {0};
     bool ok = false;
     NkUiConfig config = {.host = NK_UI_HOST_LAUNCHER, .text = text};
     CaptureRig rig = {.directory = directory};
@@ -22025,6 +22036,13 @@ static bool capture_launcher(const char *directory, const NkUiTextBackend *text,
     PlayerUiLibraryModel library = {.titles = games, .title_count = (size_t)shot->count,
         .logical_width = shot->w, .logical_height = shot->h, .performance = shot->performance,
         .list = shot->list, .sort_label = "Recently played"};
+    if (strstr(shot->name, "-icons")) {
+        library.icon_size = strstr(shot->name, "-medium") ? 1 : 2;
+        games[0].icon = NULL;
+        if (!capture_gradient(&square, 80, 80, nk_ui_image_new_serial())) goto done;
+        nk_ui_round_icon(&square);
+        games[1].icon = &square;
+    }
     if (!strncmp(shot->name, "folder-", 7)) {
         bool review = strstr(shot->name, "-review-") != NULL;
         PlayerUiCollectionModel model = {
@@ -22085,6 +22103,7 @@ static bool capture_launcher(const char *directory, const NkUiTextBackend *text,
         PlayerUiTitleModel page = {.title = &game, .page = PLAYER_UI_GAME_HOME, .music = true,
             .disc_version = setup ? NULL : "1.01", .performance = shot->performance,
             .logical_width = shot->w, .logical_height = shot->h, .cheats_shown = true};
+        if (strstr(shot->name, "-discs")) page.disc_number = 1;
         if (strstr(shot->name, "-devices")) page.page = PLAYER_UI_GAME_DEVICES;
         if (strstr(shot->name, "-note")) page.page = PLAYER_UI_GAME_ANDROID_NOTE;
         page.remember_android = page.skip_android_note = strstr(shot->name, "-skip") != NULL;
@@ -22120,6 +22139,7 @@ static bool capture_launcher(const char *directory, const NkUiTextBackend *text,
             (void)player_ui_screen_title(rig.ui, &page);
             ok = capture_question(&rig, shot, end_frame(rig.ui), FLOW_PAGE_STOP, PLAYER_UI_ID_STOP_KEEP);
         } else {
+            if (strstr(shot->name, "-discs-hand")) nk_ui_focus(rig.ui, PLAYER_UI_ID_GAME_DISC);
             ok = capture_one(&rig, shot->name, NULL, &page);
         }
         goto done;
@@ -22180,6 +22200,7 @@ done:
     if (rig.renderer) SDL_DestroyRenderer(rig.renderer);
     if (rig.surface) SDL_DestroySurface(rig.surface);
     nk_ui_image_free(&icon);
+    nk_ui_image_free(&square);
     nk_ui_image_free(&grey);
     nk_ui_image_free(&scene);
     free(games);
@@ -22257,6 +22278,14 @@ static int capture_screens(const char *directory) {
         {"prefs-display", 1280, 720, 100, PLAYER_UI_DISPLAY, false, false},
         {"prefs-controls", 1600, 900, 100, PLAYER_UI_CONTROLS, false, false},
         {"prefs-library", 1600, 900, 100, PLAYER_UI_LIBRARY, false, false},
+        {"prefs-library-phone", 412, 915, 150, PLAYER_UI_LIBRARY, false, false},
+        {"game-discs", 1280, 800, 100, 1, false, false},
+        {"game-discs-hand", 960, 544, 150, 1, false, false},
+        {"game-discs-phone", 412, 915, 150, 1, false, false},
+        {"shelf-icons", 1920, 1080, 100, 300, false, false},
+        {"shelf-icons-medium", 1280, 800, 100, 24, false, false},
+        {"shelf-icons-hand", 960, 544, 150, 50, false, false},
+        {"shelf-icons-phone", 412, 915, 150, 50, false, false},
         {"prefs-sound", 1600, 900, 100, PLAYER_UI_SOUND, false, false},
         {"prefs-access", 1600, 900, 100, PLAYER_UI_ACCESS, false, false},
         {"prefs-saves", 1600, 900, 100, PLAYER_UI_SAVES, false, false},
@@ -26847,6 +26876,110 @@ static bool whole_caption(const NkUiDrawList *draw, NkUiId id, const char *name)
         name += run->length;
     }
     return !*name;
+}
+
+static void test_library_pairs(void) {
+    NkGameEntry games[3] = {
+        {.disc_number = 2, .disc_id = "ULUS00002", .title_name = "Test"},
+        {.disc_number = 1, .disc_id = "ULUS00001", .title_name = "Test"}
+    };
+    bool matches[] = {true, true, true};
+    size_t grid[3], total;
+    CHECK(player_ui_library_group(games, 2, matches, grid, &total) == 1 && grid[0] == 1 &&
+          total == 1 && player_ui_other_disc(games, 2, 1) == 0, "one tile opens disc one");
+    matches[1] = false;
+    CHECK(player_ui_library_group(games, 2, matches, grid, &total) == 1 && grid[0] == 0 &&
+          total == 1, "Find can open disc two by its own ID");
+    matches[1] = true;
+    NkGameEntry first = games[1];
+    for (int fault = 0; fault < 5; ++fault) {
+        games[1] = first;
+        if (fault == 0) games[1].disc_number = 0;
+        if (fault == 1) games[1].disc_number = 2;
+        if (fault == 2) games[1].title_name[0] = 'B';
+        if (fault == 3) games[1].disc_id[2] = 'E';
+        if (fault == 4) strcpy(games[1].disc_version, "2.00");
+        CHECK(player_ui_library_group(games, 2, matches, grid, &total) == 2 && total == 2,
+              "keep unrelated discs and old entries separate");
+    }
+    games[1] = games[2] = first;
+    CHECK(player_ui_library_group(games, 3, matches, grid, &total) == 3 && total == 3,
+          "a second copy makes the pair ambiguous");
+    games[2] = games[0];
+    CHECK(player_ui_library_group(games, 3, matches, grid, &total) == 3 && total == 3,
+          "two copies of disc two also stay separate");
+    games[1].is_showcase_package = true;
+    CHECK(player_ui_library_group(games, 2, matches, grid, &total) == 1 && total == 1 &&
+          player_ui_other_disc(games, 2, 0) < 0, "a demo cannot complete a pair");
+    games[1] = first;
+    games[0].title_name[0] = games[1].title_name[0] = 0;
+    CHECK(player_ui_other_disc(games, 2, 0) < 0, "missing titles cannot identify a pair");
+}
+
+static void test_library_icons(void) {
+    static uint8_t pixels[144 * 80 * 4];
+    NkUiImage wide = {144, 80, pixels, 1}, square = {80, 80, pixels, 2};
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {.host = NK_UI_HOST_LAUNCHER, .text = &text};
+    PlayerUiTitle games[240] = {0};
+    for (size_t i = 0; i < 240; ++i) {
+        games[i].title = "Summer Rally";
+        games[i].icon = &wide;
+        games[i].primary_action = PLAYER_UI_PRIMARY_BUILD;
+    }
+    games[0].icon = &square;
+    games[2].icon = NULL;
+    games[2].title = "Summer Rally: The Last Set and the Long Road Home";
+    games[2].primary_action = PLAYER_UI_PRIMARY_PLAY;
+    const int sizes[][2] = {{1920,1080}, {1280,800}, {960,544}, {412,915}};
+    for (size_t i = 0; i < 4; ++i) for (int pct = 100; pct <= 150; pct += 50) {
+        NkUi *ui = screen_ui_create(&config);
+        if (!ui) { CHECK(false, "create icon fixture"); return; }
+        NkUiViewport vp = {sizes[i][0], sizes[i][1], 1, 100, pct, 0, 0};
+        nk_ui_set_viewport(ui, &vp);
+        float previous = 1000;
+        for (int size = 0; size < 3; ++size) {
+            PlayerUiLibraryModel m = {.titles = games, .title_count = 240, .icon_size = size,
+                .logical_width = vp.pixel_w, .logical_height = vp.pixel_h};
+            if (i == 3) m.host = NK_HOST_ANDROID;
+            nk_ui_begin(ui, 0);
+            player_ui_library_window(ui, &m, true);
+            (void)player_ui_screen_library(ui, &m);
+            const NkUiDrawList *draw = end_frame(ui);
+            NkUiId id = PLAYER_UI_ID_LIBRARY_ITEM(0);
+            NkUiRect a = {0}, b = {0};
+            CHECK(draw && nk_ui_element_rect(ui, id, &a) &&
+                  nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_ITEM(1), &b) &&
+                  a.w == b.w && a.h == b.h && a.h >= (i == 3 ? 48 : 44),
+                  "square and wide icons have equal touch targets");
+            int squares = 0, words = 0;
+            for (uint32_t k = 0; draw && k < draw->ncmd; ++k) {
+                const NkUiDrawCmd *cmd = &draw->cmd[k];
+                if (cmd->custom == &square && cmd->bounds[2] - cmd->bounds[0] ==
+                                              cmd->bounds[3] - cmd->bounds[1]) ++squares;
+                if (cmd->element_id == nk_ui_child_id(PLAYER_UI_ID_LIBRARY_ITEM(2), 3) &&
+                    cmd->kind == NK_UI_DRAW_TEXT) {
+                    const NkUiTextRun *run = cmd->custom;
+                    if (!words) CHECK(run->length >= 3 && !strncmp(run->text, "Sum", 3),
+                                      "a missing icon shows the title, not initials");
+                    ++words;
+                }
+            }
+            CHECK(squares == 1 && words >= 1 && words <= 3, "one square and up to three title lines");
+            CHECK(whole_caption(draw, id, games[0].title) == (size != 2), "only small omits names");
+            NkUiRect image = {0};
+            CHECK(nk_ui_element_rect(ui, nk_ui_child_id(id, 1), &image) && image.h < previous,
+                  "the icons get smaller at each step");
+            previous = image.h;
+            if (!i && pct == 100) {
+                if (size == 2) {
+                    CHECK(m.page_size >= 140 && m.page_size <= 165, "about 150 games");
+                    CHECK(words == 3, "use three lines when there is room");
+                }
+            }
+        }
+        nk_ui_destroy(ui);
+    }
 }
 
 static void test_small_shelves(void) {
@@ -31811,6 +31944,8 @@ int main(int argc, char **argv) {
     title[0] = '\0';
     test_router();
     test_library_launch_bar();
+    test_library_icons();
+    test_library_pairs();
     test_game_home();
     test_player_page_edges();
     test_screen_actions();

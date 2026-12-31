@@ -638,24 +638,6 @@ float nk_ui_tile_body_height(float text_scale) {
     return 9 + NK_UI_TILE_TITLE_LINES * nk_ui_line_height_at(&title, text_scale);
 }
 
-/* Use the first two words for a missing icon. Never split a UTF-8 sequence. */
-static void tile_initials(NkUi *ui, NkUiId id, const char *name, float height) {
-    char initials[9] = {0};
-    size_t length = 0;
-    for (int word = 0; word < 2 && *name; ++word) {
-        name += strspn(name, " :\t");
-        if (!*name) break;
-        initials[length++] = *name++;
-        while (length < sizeof(initials)-1 && ((unsigned char)*name & 0xc0) == 0x80)
-            initials[length++] = *name++;
-        name += strcspn(name, " :\t");
-    }
-    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_DISPLAY, nk_ui_theme(ui)->paper);
-    text.size_px = (int)fminf(40, .58f * height / nk_ui_text_scale(ui));
-    text.line_height = text.size_px * 1.1f;
-    nk_ui_text(ui, id, initials, &text);
-}
-
 static float tile_caption_room(NkUi *ui, const NkUiTileSpec *tile, float image) {
     if (tile->list) return tile->width - image - 12;
     return nk_ui_text_scale(ui) >= 1.5f ? tile->width : image;
@@ -678,7 +660,7 @@ static float tile_caption(NkUi *ui, NkUiId id, const NkUiTileSpec *tile, float r
     float height = lines * nk_ui_line_height(ui, &text);
     if (id) nk_ui_text(ui, nk_ui_child_id(id, 6), wrapped, &text);
     if (tile->art_key) {
-        NkUiTextStyle file = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
+        NkUiTextStyle file = nk_ui_type(NK_UI_TYPE_CAPTION, theme->paper);
         height += nk_ui_line_height(ui, &file);
         if (id) nk_ui_text(ui, nk_ui_child_id(id, 10),
                            nk_ui_text_clamp(ui, tile->disc_id, &file, room, 1), &file);
@@ -703,7 +685,8 @@ bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *tile) {
     nk_ui_register_button(ui, id, 0);
     NkUiStyle style = nk_ui_fill(nk_ui_pressed(ui, id) ? theme->pressed :
                                  nk_ui_hovered(ui, id) ? theme->surface_high : 0, 0, NK_UI_ICON_RADIUS);
-    nk_ui_ease_fills(&style);
+    /* Clay has 200 transitions. An icon-only window can contain more tiles. */
+    if (!tile->solo) nk_ui_ease_fills(&style);
     if (!nk_ui_begin_container(ui, id, &card, &style)) return false;
     if (nk_ui_button_focused(ui, id)) nk_ui_focus_ring(ui, id, NK_UI_ICON_RADIUS);
     nk_ui_access_set(ui, id, tile->title);
@@ -714,6 +697,10 @@ bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *tile) {
     nk_ui_access_add(ui, id, tile->disc_id);
     NkUiLayout image = nk_ui_column(nk_ui_fixed(width), nk_ui_fixed(h), 0);
     image.align_x = image.align_y = NK_UI_ALIGN_CENTER;
+    if (!tile->icon && tile->art == NK_UI_ART_NONE) {
+        image.padding_bottom = tile->note_badge ? nk_ui_chip_height(ui, NK_UI_BADGE_HEIGHT,
+                               NK_UI_TYPE_MICRO) : tile->needs_setup && !tile->building ? 21 : 0;
+    }
     style = nk_ui_fill(tile->icon ? 0 : nk_ui_art_fill(tile->art, tile->art_key ?
                        tile->art_key : tile->disc_id), 0, NK_UI_ICON_RADIUS);
     if (nk_ui_begin_container(ui, nk_ui_child_id(id, 1), &image, &style)) {
@@ -723,9 +710,12 @@ bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *tile) {
         } else if (tile->art != NK_UI_ART_NONE) {
             nk_ui_art_content(ui, nk_ui_child_id(id, 3), tile->art, NULL, NULL, h, .9f, NULL);
         } else if (tile->title) {
-            float tag_height = tile->note_badge ? nk_ui_chip_height(ui, NK_UI_BADGE_HEIGHT,
-                                             NK_UI_TYPE_MICRO) : tile->needs_setup ? 21 : 0;
-            tile_initials(ui, nk_ui_child_id(id, 3), tile->title, fmaxf(12, h - tag_height * 2));
+            NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_TILE_TITLE, theme->paper);
+            text.center = true;
+            float room = h - image.padding_bottom;
+            int lines = (int)fmaxf(1, fminf(3, floorf(room / nk_ui_line_height(ui, &text))));
+            nk_ui_text(ui, nk_ui_child_id(id, 3),
+                       nk_ui_text_clamp(ui, tile->title, &text, width - NK_UI_SPACE_1, lines), &text);
         }
         if (tile->note_badge || (tile->needs_setup && !tile->building)) {
             NkUiLayout tags = nk_ui_row(nk_ui_fixed(width), nk_ui_fixed(h), 3);

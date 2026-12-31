@@ -356,6 +356,8 @@ NkResult nk_library_save(const NkLibrary *lib, const char *file_path) {
         write_json_string_field(f, "disc_id", g->disc_id);
         write_json_string_field(f, "title_name", g->title_name);
         write_json_string_field(f, "disc_version", g->disc_version);
+        if (g->disc_number)
+            fprintf(f, "      \"two_disc_number\": %u,\n", (unsigned)g->disc_number);
         write_json_string_field(f, "iso_path", g->iso_path);
         if (g->document_name[0]) write_json_string_field(f, "document_name", g->document_name);
         if (g->source_image_path[0]) {
@@ -842,6 +844,7 @@ static NkResult nk_library_load_from_file(NkLibrary *lib, const char *target,
                            strcmp(key, "executable_eboot_kind") == 0 ||
                            strcmp(key, "executable_boot_kind") == 0 ||
                            strcmp(key, "executable_selection") == 0 ||
+                           strcmp(key, "two_disc_number") == 0 ||
                            strcmp(key, "disc_key_version") == 0) {
                     char *endptr = NULL;
                     unsigned long value = strtoul(p, &endptr, 10);
@@ -854,7 +857,9 @@ static NkResult nk_library_load_from_file(NkLibrary *lib, const char *target,
                         entry_failed = true;
                         break;
                     }
-                    if (strcmp(key, "disc_key_version") == 0) {
+                    if (strcmp(key, "two_disc_number") == 0) {
+                        entry.disc_number = value <= 2 ? (uint32_t)value : 0;
+                    } else if (strcmp(key, "disc_key_version") == 0) {
                         entry.disc_key_version = (uint32_t)value;
                     } else if (strcmp(key, "executable_eboot_kind") == 0) {
                         entry.executable_eboot_kind = (uint32_t)value;
