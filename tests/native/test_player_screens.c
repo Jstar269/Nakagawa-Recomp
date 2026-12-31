@@ -550,6 +550,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                /* #4212: an Android game's page with Choose exported file, or its working line. */
                FLOW_PAGE_TITLE_ANDROID_FILE,
                FLOW_START, FLOW_WELCOME,
+               FLOW_PAGE_TITLE_REPLACE,
                /* The end of the pages, those that stand past FLOW_COUNT included. */
                FLOW_END } FlowCase;
 
@@ -1801,7 +1802,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
     if (which == FLOW_PAGE_TITLE_ENHANCED || which == FLOW_PAGE_TITLE_AUTHENTIC ||
         which == FLOW_PAGE_TITLE_RENDER || which == FLOW_PAGE_TITLE_RENDER_EFFECTS ||
         which == FLOW_PAGE_TITLE_FONT_NOTE || which == FLOW_PAGE_TITLE_INBOX ||
-        which == FLOW_PAGE_TITLE_RECORDING) {
+        which == FLOW_PAGE_TITLE_RECORDING || which == FLOW_PAGE_TITLE_REPLACE) {
         /* #2245: a game's page as the player fills it for the user's own disc on Enhanced (or
            Authentic): every Enhanced part on, the longest last-session line the runtime's
            report gives, the disc check, the compatibility notes with the developer view, and
@@ -1857,6 +1858,21 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         } else if (which == FLOW_PAGE_TITLE_RENDER_EFFECTS) {
             title.render_notice_heading = "Partly drawn in software";
             title.render_notice_text = k_render_effects_all;
+        } else if (which == FLOW_PAGE_TITLE_REPLACE) {
+            /* #6330: the installed game still plays while a different build waits. */
+            title.import_line = g_flow_import_line;
+            fixture = k_titles[6];
+            fixture.ace_shown = fixture.ace_enabled = true;
+            fixture.ace_label = NK_UI_STR(ADAPTER_TITLE_MODE_LIBRARY_ENHANCED);
+            fixture.options_shown = fixture.options_enabled = true;
+            title.host = NK_HOST_ANDROID;
+            title.build_unavailable = true;
+            title.mode_by_play = true;
+            title.android_file_offered = true;
+            title.android_inbox_state = NK_UI_STR(TITLE_INBOX_DIFFERENT);
+            title.android_inbox_plays = NK_UI_STR(TITLE_INBOX_PLAYS);
+            title.android_inbox_replace = NK_UI_STR(TITLE_INBOX_REPLACE);
+            title.font_note_text = PLAYER_FONT_NOTE_TEXT;
         } else if (which == FLOW_PAGE_TITLE_INBOX) {
             fixture = k_titles[6];
             fixture.primary_action = PLAYER_UI_PRIMARY_PLAY;
@@ -4526,7 +4542,7 @@ static void test_every_page_opens_at_its_top(void) {
 /* Draws `which` for `frames` frames in `ui`, laid out before at width x height. */
 static const NkUiDrawList *flow_case_frames(NkUi *ui, FlowCase which, int width, int height,
                                             int frames) {
-    const NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+    const NkUiViewport viewport = flow_viewport(width, height);
     const NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
     const NkUiDrawList *draw = NULL;
     g_flow_width = scale.logical_w;
@@ -27397,6 +27413,8 @@ static void test_android_pages_offer_only_what_works(void) {
           "a PC keeps its Problem report");
     CHECK(settings_main_move_on(true, 960, 540, 100, PLAYER_UI_ID_SETTINGS_VSYNC, NK_UI_DIR_RIGHT) ==
               PLAYER_UI_ID_SETTINGS_ACCESSIBILITY, "Right skips the missing fullscreen rows");
+    CHECK(settings_main_move_on(true, 1280, 800, 100, PLAYER_UI_ID_LANGUAGE, NK_UI_DIR_DOWN) ==
+              PLAYER_UI_ID_SETTINGS_NOTICES, "Down from Game language stays under the GAME card on Android");
     /* #6189: use the window before safe insets, as player_apply_launcher_fullscreen does. */
     static const struct { int form, w, h; float scale; bool choice; } windows[] = {
         {NK_DEVICE_PHONE_OR_TABLET, 1920, 1080, 369 / 160.f, false},
@@ -30130,6 +30148,336 @@ static void test_page_scroll_bar(void) {
     g_flow_text_size_pct = saved_pct;
 }
 
+/* #6330: focus works on the displayed page even deep in a large library. */
+static void test_library_pad_page(void) {
+    static PlayerUiTitle games[900];
+    size_t grid[900];
+    PlayerUiLibraryModel model = {0};
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {0};
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    NkUi *ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create a large library");
+    if (!ui) return;
+    set_test_viewport(ui, 1280, 800);
+    model.titles = games;
+    model.grid = grid;
+    model.title_count = model.grid_count = sizeof(games) / sizeof(games[0]);
+    for (size_t i = 0; i < model.title_count; ++i) {
+        games[i] = k_titles[6];
+        grid[i] = i;
+    }
+    model.logical_width = 1280;
+    model.logical_height = 800;
+    model.page_size = player_ui_library_page_size(1280, 800, &model.columns);
+    model.page_index = model.title_count / model.page_size - 1;
+    size_t first = model.page_index * model.page_size;
+    /* The graph uses the preceding layout's rectangles. */
+    nk_ui_focus(ui, PLAYER_UI_ID_LIBRARY_ITEM(first));
+    (void)library_frame_dump(ui, &model, NULL);
+    (void)library_frame_dump(ui, &model, NULL);
+    CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_LIBRARY_ITEM(first), "start on the first displayed game");
+    NkUiAccessItem item;
+    size_t cards = 0;
+    for (size_t i = 0; nk_ui_access_item(ui, i, &item); ++i) {
+        if (item.focusable && item.id >= PLAYER_UI_ID_LIBRARY_ITEM(0) &&
+            item.id < PLAYER_UI_ID_LIBRARY_ITEM(model.title_count)) ++cards;
+    }
+    CHECK(cards == model.page_size, "only the displayed page contributes cards to pad navigation");
+    push_nav(ui, NK_UI_DIR_DOWN);
+    (void)library_frame_dump(ui, &model, NULL);
+    CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_LIBRARY_ITEM(first + model.columns),
+          "Down stays in the same column near the end of a large library");
+    push_nav(ui, NK_UI_DIR_UP);
+    (void)library_frame_dump(ui, &model, NULL);
+    CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_LIBRARY_ITEM(first), "Up returns to the same game");
+    nk_ui_destroy(ui);
+}
+
+/* Compare each vertical move with the rows on screen before it scrolled.
+   Only require stops in the column common to both ends of the move. */
+static void check_pad_order(FlowCase page, const NkUiAccessItem *items, size_t count,
+                            size_t from, NkUiId to, bool up) {
+    size_t dest = 0;
+    while (dest < count && items[dest].id != to) ++dest;
+    if (dest == count || from >= count) return;
+    NkUiRect a = items[up ? dest : from].rect, b = items[up ? from : dest].rect;
+    if (a.h <= 0 || b.h <= 0) return;
+    if (b.y + b.h <= a.y) {
+        fprintf(stderr, "FAIL: page %d %s %04X -> %04X reversed direction\n",
+                page, up ? "Up" : "Down", items[from].id, to);
+        ++failures;
+    }
+    if (dest == from) {
+        /* A stall ends a column only if there is no further visible row. */
+        if (up) a.y = -a.h;
+        else b.y = INFINITY;
+    }
+    float left = fmaxf(a.x, b.x), right = fminf(a.x + a.w, b.x + b.w);
+    if (left >= right) return;
+    for (size_t i = 0; i < count; ++i) {
+        NkUiRect row = items[i].rect;
+        if (row.h > 0 && row.w > 0 && row.x < right && row.x + row.w > left &&
+            row.y >= a.y + a.h && row.y + row.h <= b.y) {
+            fprintf(stderr, "FAIL: page %d %s %04X -> %04X skipped visible row %04X\n",
+                    page, up ? "Up" : "Down", items[from].id, to, items[i].id);
+            ++failures;
+        }
+    }
+}
+
+/* #6330. Walk from each end, branching sideways to visit all the controls
+   in a row. Only resume from controls already reached with actual pad events.
+   The independent inventory includes focusable controls outside the clip. */
+static size_t walk_pad(FlowCase page, int width, int height, bool up, NkUiId *ends, size_t *end_count) {
+    NkUi *ui = NULL;
+    NkUiAccessItem item;
+    NkUiId ids[96];
+    size_t queue[96], count = 0, tail = 0;
+    bool seen[96] = {false};
+    float edge = 0;
+    const NkUiNavDir dirs[] = {up ? NK_UI_DIR_UP : NK_UI_DIR_DOWN, NK_UI_DIR_LEFT, NK_UI_DIR_RIGHT};
+    CHECK(flow_case_layout(page, width, height, &ui), "lay out the page for a pad walk");
+    if (!ui) return 0;
+    for (size_t i = 0; nk_ui_access_item(ui, i, &item); ++i) {
+        NkUiRect box;
+        if (!item.focusable || item.role == NK_UI_ACCESS_TEXT) continue;
+        if (count == sizeof(ids)/sizeof(ids[0]) || !nk_ui_element_rect(ui, item.id, &box)) {
+            CHECK(false, "every pad control has a place in the walk");
+            nk_ui_destroy(ui);
+            return 0;
+        }
+        float y = box.y + box.h/2;
+        if (!count || y < edge) {
+            queue[0] = count;
+            edge = y;
+        }
+        ids[count++] = item.id;
+    }
+    if (up) {
+        /* Reverse at every end actually reached. A pinned footer can be
+           above clipped rows in window coordinates. Parallel lists have
+           separate ends, even when Left returns to the active section. */
+        for (size_t i = 0; i < count; ++i) for (size_t j = 0; j < *end_count; ++j) {
+            if (ids[i] == ends[j]) {
+                queue[tail++] = i;
+                seen[i] = true;
+            }
+        }
+    } else if (count) {
+        seen[queue[0]] = true;
+        tail = 1;
+    }
+    for (size_t head = 0; head < tail; ++head) {
+        NkUiId from = ids[queue[head]];
+        for (size_t d = 0; d < 3; ++d) {
+            nk_ui_focus_return(ui, from);
+            CHECK(flow_case_frames(ui, page, width, height, 2) && nk_ui_focused(ui) == from,
+                  "resume from a visited pad control");
+            NkUiRect before, after;
+            NkUiAccessItem rows[96];
+            size_t n = 0, start = count;
+            do {
+                if (!nk_ui_element_rect(ui, from, &before)) break;
+                if (d == 0) {
+                    n = 0;
+                    start = count;
+                    for (size_t i = 0; nk_ui_access_item(ui, i, &item); ++i) {
+                        if (!item.focusable || item.role == NK_UI_ACCESS_TEXT) continue;
+                        if (n == count) {
+                            CHECK(false, "the walk's row inventory grew during a move");
+                            break;
+                        }
+                        if (item.id == from) start = n;
+                        rows[n++] = item;
+                    }
+                }
+                push_nav(ui, dirs[d]);
+                CHECK(flow_case_frames(ui, page, width, height, 1), "draw a pad move");
+                /* A long list consumes several vertical steps before leaving. */
+            } while (d == 0 && nk_ui_focused(ui) == from && nk_ui_element_rect(ui, from, &after) &&
+                     (up ? after.y > before.y : after.y < before.y));
+            if (d == 0) {
+                CHECK(start < n, "the focused control belongs to the drawn rows");
+                check_pad_order(page, rows, n, start, nk_ui_focused(ui), up);
+            }
+            if (!up && d == 0 && nk_ui_focused(ui) == from) ends[(*end_count)++] = from;
+            for (size_t i = 0; i < count; ++i) {
+                if (ids[i] == nk_ui_focused(ui) && !seen[i]) {
+                    queue[tail++] = i;
+                    seen[i] = true;
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (seen[i]) continue;
+        fprintf(stderr, "FAIL: pad %s page %d at %dx%d missed %08X (%zu/%zu)\n",
+                up ? "up" : "down", page, width, height, ids[i], tail, count);
+        ++failures;
+    }
+    nk_ui_destroy(ui);
+    return tail;
+}
+
+/* The reachability walk can get to a skipped row by a detour. Also walk
+   the waiting build in one go from Play, with no focus or scroll resets. */
+static void test_waiting_build_order(int width, int height) {
+    static const struct { NkUiNavDir dir; NkUiId target; } steps[] = {
+        {NK_UI_DIR_DOWN, PLAYER_UI_ID_TITLE_ANDROID_FILE},
+        {NK_UI_DIR_RIGHT, PLAYER_UI_ID_TITLE_SAVES},
+        {NK_UI_DIR_DOWN, PLAYER_UI_ID_TITLE_INBOX_REPLACE},
+        {NK_UI_DIR_DOWN, PLAYER_UI_ID_TITLE_FONT_NOTE_CHOOSE},
+        {NK_UI_DIR_RIGHT, PLAYER_UI_ID_TITLE_FONT_NOTE_HIDE},
+        {NK_UI_DIR_DOWN, PLAYER_UI_ID_TITLE_PLAY_OPTIONS},
+        {NK_UI_DIR_UP, PLAYER_UI_ID_TITLE_FONT_NOTE_CHOOSE},
+        {NK_UI_DIR_UP, PLAYER_UI_ID_TITLE_INBOX_REPLACE},
+        {NK_UI_DIR_UP, PLAYER_UI_ID_TITLE_SAVES},
+        {NK_UI_DIR_UP, PLAYER_UI_ID_TITLE_ACE},
+        {NK_UI_DIR_LEFT, PLAYER_UI_ID_TITLE_PRIMARY}
+    };
+    NkUi *ui = NULL;
+    CHECK(flow_case_layout(FLOW_PAGE_TITLE_REPLACE, width, height, &ui) &&
+              nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY, "the installed game starts on Play");
+    if (!ui) return;
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); ++i) {
+        NkUiRect body, control;
+        push_nav(ui, steps[i].dir);
+        if (!flow_case_frames(ui, FLOW_PAGE_TITLE_REPLACE, width, height, 3) ||
+            nk_ui_focused(ui) != steps[i].target ||
+            !nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x20u), &body) ||
+            !nk_ui_element_rect(ui, steps[i].target, &control) || !rect_inside(control, body)) {
+            fprintf(stderr, "FAIL: waiting build at %dx%d step %zu expected visible %04X, got %04X\n",
+                    width, height, i + 1, steps[i].target, nk_ui_focused(ui));
+            ++failures;
+            break;
+        }
+    }
+    nk_ui_destroy(ui);
+}
+
+/* Walk a whole column and back without restoring focus between moves.
+   Either half of a level control is a stop on that row. */
+static void check_pad_column(FlowCase page, int w, int h, const NkUiId (*rows)[2], size_t count) {
+    NkUi *ui = NULL;
+    CHECK(flow_case_layout(page, w, h, &ui), "lay out the column");
+    if (!ui) return;
+    bool sound = rows[0][0] == PLAYER_UI_ID_SETTINGS_VOLUME_DOWN;
+    nk_ui_focus_return(ui, sound ? PLAYER_UI_ID_SETTINGS_RESOLUTION : rows[0][0]);
+    if (sound) {
+        CHECK(flow_case_frames(ui, page, w, h, 3) && nk_ui_focused(ui) == PLAYER_UI_ID_SETTINGS_RESOLUTION,
+              "start at Resolution before crossing to Volume");
+        push_nav(ui, NK_UI_DIR_RIGHT);
+    }
+    CHECK(flow_case_frames(ui, page, w, h, 3) && nk_ui_focused(ui) == rows[0][0],
+          "start at the first row of the column");
+    for (size_t step = 1; step < 2 * count - 1; ++step) {
+        bool up = step >= count;
+        size_t i = up ? 2 * (count - 1) - step : step;
+        if (!rows[i][0]) continue; /* PC-only row on a handheld */
+        push_nav(ui, up ? NK_UI_DIR_UP : NK_UI_DIR_DOWN);
+        CHECK(flow_case_frames(ui, page, w, h, 3), "draw the next row");
+        NkUiId id = nk_ui_focused(ui);
+        if (!id || (id != rows[i][0] && id != rows[i][1])) {
+            fprintf(stderr, "FAIL: page %d %dx%d %d%% %s expected %04X/%04X got %04X\n",
+                    page, w, h, g_flow_text_size_pct, up ? "Up" : "Down", rows[i][0], rows[i][1], id);
+            ++failures;
+            break;
+        }
+    }
+    nk_ui_destroy(ui);
+}
+
+static void test_settings_columns(bool pc) {
+    const NkUiId game[][2] = {
+        {PLAYER_UI_ID_SETTINGS_RESOLUTION}, {PLAYER_UI_ID_SETTINGS_VSYNC},
+        {pc ? PLAYER_UI_ID_SETTINGS_FULLSCREEN : 0},
+        {PLAYER_UI_ID_SETTINGS_SCALING}, {PLAYER_UI_ID_SETTINGS_ACE_OPEN},
+        {PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN, PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP},
+        {PLAYER_UI_ID_SETTINGS_PERFORMANCE},
+        {pc ? PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND : 0}, {PLAYER_UI_ID_LANGUAGE}
+    };
+    const NkUiId sound[][2] = {
+        {PLAYER_UI_ID_SETTINGS_VOLUME_DOWN, PLAYER_UI_ID_SETTINGS_VOLUME_UP},
+        {pc ? PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN : 0},
+        {PLAYER_UI_ID_SETTINGS_ACCESSIBILITY}, {PLAYER_UI_ID_SETTINGS_UI_SOUNDS},
+        {PLAYER_UI_ID_SETTINGS_CONTROLLER}, {PLAYER_UI_ID_SETTINGS_UPDATES},
+        {PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC},
+        {PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_DOWN, PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_UP},
+        {PLAYER_UI_ID_SETTINGS_GAME_MUSIC}
+    };
+    g_flow_host = pc ? NK_HOST_WINDOWS : NK_HOST_ANDROID;
+    for (int pct = 100; pct <= 150; pct += 50) {
+        g_flow_text_size_pct = pct;
+        for (int small = 0; small <= 1; ++small) {
+            int w = small ? 800 : 1280, h = small ? 360 : 800;
+            g_flow_compact = small;
+            check_pad_column(FLOW_SETTINGS, w, h, game, sizeof(game)/sizeof(game[0]));
+            check_pad_column(FLOW_SETTINGS, w, h, sound, sizeof(sound)/sizeof(sound[0]));
+        }
+    }
+    g_flow_host = NK_HOST_WINDOWS;
+    g_flow_text_size_pct = 100;
+    g_flow_compact = false;
+}
+
+static void test_pad_columns(void) {
+    const NkUiId binding = PLAYER_UI_ID_CONTROLLER_BUTTON(PLAYER_UI_CONTROLLER_STICK_KEY + 3);
+    const NkUiId keys[][2] = {{binding}, {PLAYER_UI_ID_CONTROLLER_SCOPE}};
+    const NkUiId pad[][2] = {{PLAYER_UI_ID_CONTROLLER_CALIBRATE}, {PLAYER_UI_ID_CONTROLLER_SCOPE}};
+    const NkUiId single[][2] = {{binding}, {PLAYER_UI_ID_CONTROLLER_BACK}};
+    const NkUiId global[][2] = {{PLAYER_UI_ID_CONTROLLER_BUTTON(6)}, {PLAYER_UI_ID_CONTROLLER_RESET}};
+    test_settings_columns(false);
+    test_settings_columns(true);
+    g_flow_compact = true;
+    g_flow_text_size_pct = 150;
+    check_pad_column(FLOW_CONTROLLER_KEYS, 853, 480, keys, 2);
+    check_pad_column(FLOW_CONTROLLER_GAME, 853, 480, pad, 2);
+    /* Reset alone on the first row stands under the bindings, not under the stick card. */
+    check_pad_column(FLOW_CONTROLLER_KEYS_AIM_ON, 800, 360, global, 2);
+    check_pad_column(FLOW_CONTROLLER_KEYS_AIM_ON, 960, 544, global, 2);
+    g_flow_text_size_pct = 100;
+    check_pad_column(FLOW_CONTROLLER_KEYS, 960, 544, single, 2);
+    g_flow_compact = false;
+}
+
+static void test_every_pad_control(void) {
+    size_t visited = 0;
+    int pages = 0;
+    const NkUiNavDir down[] = {NK_UI_DIR_DOWN};
+    test_pad_columns();
+    CHECK(flow_focus_after_moves(FLOW_WIZ_LOOK, PLAYER_UI_ID_WIZARD_SECOND, down, 1) ==
+          PLAYER_UI_ID_WIZARD_ACE, "Enhanced to Ace");
+    CHECK(flow_focus_after_moves(FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_VSYNC, down, 1) ==
+          PLAYER_UI_ID_SETTINGS_FULLSCREEN, "VSync to fullscreen");
+    g_flow_import_line = "Copying the picked file (42%)...";
+    CHECK(title_page_move(FLOW_PAGE_TITLE_REPLACE, 1280, 800, 100, PLAYER_UI_ID_TITLE_INBOX_REPLACE,
+                          NK_UI_DIR_UP) == PLAYER_UI_ID_IMPORT_CANCEL, "Replace to Cancel copying");
+    g_flow_import_line = NULL;
+    CHECK(title_page_move(FLOW_PAGE_TITLE_ANDROID, 1280, 800, 100, PLAYER_UI_ID_TITLE_ANDROID,
+                          NK_UI_DIR_UP) == PLAYER_UI_ID_TITLE_PRIMARY,
+          "Up from the wide Build for Android button returns to the main action");
+    for (int which = FLOW_BUILD; which < FLOW_END; ++which) {
+        if (which == FLOW_COUNT || which == FLOW_FAILED_FRAME) continue;
+        NkUiId ends[96];
+        size_t end_count = 0;
+        visited += walk_pad((FlowCase)which, 1280, 800, false, ends, &end_count);
+        visited += walk_pad((FlowCase)which, 1280, 800, true, ends, &end_count);
+        if (which == FLOW_PAGE_TITLE_REPLACE) {
+            test_waiting_build_order(1280, 800);
+            g_flow_compact = true;
+            test_waiting_build_order(960, 544);
+            end_count = 0;
+            visited += walk_pad((FlowCase)which, 960, 544, false, ends, &end_count);
+            visited += walk_pad((FlowCase)which, 960, 544, true, ends, &end_count);
+            g_flow_compact = false;
+        }
+        ++pages;
+    }
+    printf("Pad walks: %d pages in both directions, %zu visits\n", pages, visited);
+}
+
 int main(int argc, char **argv) {
     static char library[DUMP_CAP];
     static char title[DUMP_CAP];
@@ -30424,6 +30772,8 @@ int main(int argc, char **argv) {
         }
         memset(g_enhanced_value, 0, sizeof(g_enhanced_value));
     }
+    test_library_pad_page();
+    test_every_pad_control();
     CHECK(build_library_golden(library, sizeof(library), &library_size),
           "build Library screen dumps");
     CHECK(build_title_golden(title, sizeof(title), &title_size),

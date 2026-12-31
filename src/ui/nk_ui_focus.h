@@ -32,6 +32,8 @@ enum {
                                           control (nk_ui_focus_end_frame) */
     NK_UI_FOCUS_CHANGES = 1u << 7,     /* a press changes a setting (a switch): not a stand-in for
                                           a lost control while the scope has another */
+    /* Pass the two column bits through unchanged from the widget. */
+    NK_UI_FOCUS_COLUMN_MASK = NK_UI_BUTTON_LEFT_COLUMN | NK_UI_BUTTON_RIGHT_COLUMN,
     NK_UI_FOCUS_READS = 1u << 8            /* a list to read, with no control of its own and often
                                               taller than its container: up and down scroll it
                                               through before they leave it at its ends. For keys
