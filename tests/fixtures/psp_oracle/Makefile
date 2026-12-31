@@ -1432,9 +1432,6 @@ endif
 PSP_EBOOT_TITLE = Nakagawa PSP Oracle
 PSP_EBOOT_ICON = NULL
 LIBS = -lpspdmac -lpsppower -lpspge -lpspaudio
-ifneq ($(filter 310 316 317 318 323 324 329 330,$(CASE_ID)),)
-LIBS += -lpsputility
-endif
 ifeq ($(CASE),sas-grain-step)
 LIBS += -lpspsascore
 else ifeq ($(CASE),hle-atrac-end)
@@ -1445,6 +1442,9 @@ USER_MODE_IMPORT_GATE_ARGS += --exact-library SystemCtrlForUser=0x159AF5CC
 else ifeq ($(CASE),hle-printf)
 LIBS += -lpspkubridge -lpspsystemctrl_user
 USER_MODE_IMPORT_GATE_ARGS += --exact-library KUBridge=0x9060F69D --exact-library SystemCtrlForUser=0x159AF5CC
+endif
+ifneq ($(filter 310 316 317 318 323 324 329 330,$(CASE_ID)),)
+LIBS += -lpsputility
 endif
 ifneq ($(filter ge-nan vram-mirror ge-timing cpu-timing,$(CASE)),)
 LIBS := -lpspgum -lpspgu $(LIBS)
