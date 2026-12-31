@@ -1261,7 +1261,7 @@ static PlayerUiAction game_options(NkUi *ui, const PlayerUiTitleModel *m, const 
         if (scr_row(ui, PLAYER_UI_ID_GAME_PREVIOUS, p,
                     m->remove_previous ? NK_UI_STR(GAME_REMOVE_PREVIOUS) : NK_UI_STR(GAME_PREVIOUS),
                     NULL, m->previous_size, room, SCR_VALUE,
-                    m->remove_previous ? NK_UI_BUTTON_DANGER | NK_UI_BUTTON_NOT_DEFAULT
+                    m->remove_previous ? NK_UI_BUTTON_DANGER | NK_UI_BUTTON_NOT_DEFAULT | NK_UI_BUTTON_FINAL
                                        : NK_UI_BUTTON_DISABLED, SCR_NONE))
             result = action(PLAYER_UI_ACTION_REBUILD, m->title_index,
                             (PlayerUiPrimaryAction)PLAYER_UI_REMOVE_PREVIOUS);
