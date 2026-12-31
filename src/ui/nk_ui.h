@@ -462,8 +462,11 @@ void nk_ui_push_event(NkUi *ui, const NkUiEvent *event);
 void nk_ui_input_read(NkUi *ui, double now_s);
 /* Drops every queued event, the input a screen's first frame held for its laid-out graph
    included (nk_ui_end puts that back in the queue), a click still held, a finger and a right
-   stick push: a host that stops passing events on never hears it let go. Called between frames. */
+   stick push. Called between frames. */
 void nk_ui_drop_input(NkUi *ui);
+/* nk_ui_drop_input for a host that stops passing events on, such as a pause menu that closes: it
+   never hears the mouse button let go, so the button counts as up from here on. */
+void nk_ui_stop_input(NkUi *ui);
 /* A pointer press activates nothing by itself: the release does, when it lands
    on the control the press landed on and the pointer scrolled nothing between.
    A press on a list a fling still moves only stops the list. A host calls this when its screen changes,

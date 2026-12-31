@@ -834,8 +834,12 @@ void nk_ui_open_page(NkUi *ui) {
 void nk_ui_drop_input(NkUi *ui) {
     size_t i;
     if (ui == NULL) return;
-    /* The mouse button is where the dropped events left it, and a click that began before them is
-       over: the pointer's next move is neither its release nor a press. */
+    /* The mouse button is where the dropped events left it, the ones held for a layout first, and a
+       click that began before them is over: the pointer's next move is neither its release nor a press. */
+    for (i = 0u; i < ui->held_count; ++i) {
+        if (ui->held_events[i].type == NK_UI_EV_POINTER && !ui->held_events[i].finger)
+            ui->pointer_down = ui->held_events[i].down;
+    }
     for (i = 0u; i < ui->event_count; ++i) {
         if (ui->events[i].type == NK_UI_EV_POINTER && !ui->events[i].finger) ui->pointer_down = ui->events[i].down;
     }
@@ -853,6 +857,12 @@ void nk_ui_drop_input(NkUi *ui) {
     ui->input_held = false;
     ui->pointer_lifted = false;
     ui->stick_push = 0.0f;
+}
+
+void nk_ui_stop_input(NkUi *ui) {
+    if (ui == NULL) return;
+    nk_ui_drop_input(ui);
+    ui->pointer_down = false;
 }
 
 void nk_ui_input_read(NkUi *ui, double now_s) {

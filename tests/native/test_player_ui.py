@@ -1762,6 +1762,17 @@ class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
         self.assertEqual(render.count("player_render_active_ui("), 1,
                          "the loop draws somewhere the pace does not gate")
 
+    def test_a_page_counts_as_seen_from_the_moment_it_is_shown(self) -> None:
+        """#6353: the frame's time is read right after the present, not after the work that follows it.
+        A press made meanwhile would count as made before the page was there."""
+        render = _c_function_body(_c_code("src/player/ui/player_ui_nk.c"), "player_ui_nk_render")
+        self.assert_has(render, r"if \(!player_ui_nk_present\(renderer\)\) \{[^{}]*(?:\{[^{}]*\}[^{}]*)*return false;\s*\}"
+                                r"\s*player->drawn_page = page_key;\s*player->drawn_ns = SDL_GetTicksNS\(\);",
+                        "the frame's time is no longer read right after the present")
+        seen = _c_function_body(_c_code("src/player/main.c"), "player_note_seen")
+        self.assertIn("player_ui_nk_drawn_page(next_ui, &shown_ns)", seen)
+        self.assertNotIn("SDL_GetTicks", seen, "a page's time is the frame's, not that of the work after it")
+
     def test_the_pause_menu_lets_the_display_sleep_while_it_is_open(self) -> None:
         gui = _c_code("src/rt/gui.c")
         enter = _c_function_body(gui, "gui_pause_enter")

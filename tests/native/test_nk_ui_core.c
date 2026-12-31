@@ -2017,6 +2017,29 @@ static int test_pointer_hover_and_press(void) {
         nk_ui_push_event(ui, &mouse);
         CHECK(!draw_button_pair(ui, 30u, 0u), "and letting go there no click");
     }
+    {
+        /* A release that a page's first frame holds for its layout is dropped too: the button is up. */
+        NkUiEvent mouse = {0};
+        mouse.type = NK_UI_EV_POINTER;
+        mouse.x = 100;
+        mouse.y = 10;
+        mouse.down = true;
+        nk_ui_push_event(ui, &mouse);
+        (void)draw_button_pair(ui, 30u, 0u);
+        nk_ui_open_page(ui);
+        (void)draw_button_pair(ui, 40u, 0u);
+        mouse.down = false;
+        nk_ui_push_event(ui, &mouse);
+        nk_ui_begin(ui, 0.0);
+        nk_ui_drop_input(ui);
+        CHECK(!nk_ui_pointer_held(ui), "a held release still lets go of the button");
+        (void)nk_ui_end(ui);
+        mouse.down = true;
+        nk_ui_push_event(ui, &mouse);
+        nk_ui_stop_input(ui);
+        CHECK(!nk_ui_pointer_held(ui), "a host that passes nothing on holds no button");
+        nk_ui_stop_input(NULL);
+    }
     nk_ui_destroy(ui);
     return 1;
 }
