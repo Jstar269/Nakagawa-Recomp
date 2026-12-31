@@ -490,9 +490,9 @@ off by default (`online_play: false` in `settings.json`, `SR_ADHOC_ENABLED=0` in
 that says on without it is read as off. A consent card older than version 2 reads as off; version
 2 or 3 keeps its existing yes, with the newer permissions withheld until **TURN ON** on card 4.
 `online_play_ask_again` keeps that question in the file until the card was shown once. With Online play and
-[Local play](#local-play) both off, games open no host sockets. The WLAN switch defaults to off in that case
-and to on with either mode enabled. A console profile can set `wlan_switch` to 0 or 1 without changing consent.
-With the switch off and no transport, Create, Connect (even with an empty name) and Scan return 0, then
+[Local play](#local-play) both off, games open no host sockets, and lone-console
+`sceNetAdhocctl` follows PSP measurements. The WLAN switch is on unless the console profile sets `wlan_switch`
+to 0. With the switch off and no transport, Create, Connect (even with an empty name) and Scan return 0, then
 report event 0 with error `0x80410B03`. The console stays disconnected.
 
 After COMMON and ADHOC load and `sceNetInit` succeeds, the first `sceNetAdhocInit` and its matching

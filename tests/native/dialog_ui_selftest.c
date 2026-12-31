@@ -1096,8 +1096,13 @@ static void test_progress_takes_no_answer(void) {
     sr_dialog_ui_progress("42%", 42u);
     const MsgDialogOverlay *view = sr_msgdialog_overlay_view();
     CHECK(sr_dialog_ui_progress_only() && view->len == 26 && view->text[0] == '4' && view->text[3] == '\n' &&
-              view->text[4] == '[' && view->text[13] == '#' && view->text[14] == '-' && view->text[25] == ']',
-          "the line and a bar of twenty steps, nine of them full");
+              view->text[4] == '[' && view->text[12] == '#' && view->text[13] == '-' && view->text[25] == ']',
+          "the line and a bar of twenty steps, the eight finished ones full");
+    sr_dialog_ui_progress("99%", 99u);
+    CHECK(sr_msgdialog_overlay_view()->text[23] == '#' && sr_msgdialog_overlay_view()->text[24] == '-',
+          "the last step stays open until the end");
+    sr_dialog_ui_progress("42%", 42u);
+    view = sr_msgdialog_overlay_view();
     CHECK(sr_dialog_ui_awaiting_draw(), "new progress is drawn");
     sr_dialog_ui_drawn(1);
     sr_dialog_ui_progress("42%", 42u);

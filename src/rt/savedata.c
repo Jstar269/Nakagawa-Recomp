@@ -3360,6 +3360,19 @@ void sr_savedata_install_cancel(void) {
     memset(in, 0, sizeof(*in));
 }
 
+/* Whether the folder holds only files of this set. An install is known to replace its own files
+ * (#3387); what a PSP does with others is not measured. */
+static int install_owns_folder(const char *dir, const SdRecord *r) {
+    char **names;
+    size_t count, known = 0;
+    if (!savedata_sorted_names(dir, &names, &count)) return 0;
+    free_names(names, count);
+    for (unsigned i = 0; i < r->n; i++) known += r->s[i].prev;
+    if (count == known) return 1;
+    fprintf(stderr, "savedata: the install to %s is refused: the folder holds files it does not bring\n", dir);
+    return 0;
+}
+
 uint32_t sr_savedata_install_begin(uint32_t param, const IsoDirEntry *files, unsigned count,
                                    char game[17]) {
     SdInstall *in = &s_install;
@@ -3391,6 +3404,12 @@ uint32_t sr_savedata_install_begin(uint32_t param, const IsoDirEntry *files, uns
     in->lock = savedata_lock(1);
     if (in->lock == SD_LOCK_BUSY) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
     int state = save_dir_state(dir);
+    if (state > 0) {
+        /* A first install that the program didn't survive leaves staged files and nothing else. */
+        if (!savedata_recover_dir(dir, 1)) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+        sd_remove_empty(in->game, in->save);
+        state = save_dir_state(dir);
+    }
     if (state < 0 || !mkdirs(dir)) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
     in->created = !state;
     if (!sd_dir_open(&in->dir, dir) || sd_recover(&in->dir, 1) == SD_RECOVER_FAILED)
@@ -3409,6 +3428,7 @@ uint32_t sr_savedata_install_begin(uint32_t param, const IsoDirEntry *files, uns
             replaced += (c.size + CLUSTER - 1) / CLUSTER * CLUSTER;
         }
     }
+    if (state && !install_owns_folder(dir, r)) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
     available += replaced;
     char text[24];
     savedata_space_text(available, 0, text, sizeof(text));

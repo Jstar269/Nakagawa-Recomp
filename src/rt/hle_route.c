@@ -243,6 +243,7 @@ _Noreturn void sr_run_end(int status, const char *label, const char *reason) {
     hle_exit_audio_stats();
     hle_exit_close_audio_dump();
     sr_texdump_exit_finish();   /* the texture dump's files land and its exit line prints */
+    sr_savedata_install_cancel();
     (void)sr_videorec_finish_status(reason, status);
     sr_dump_calls();
     fflush(stderr);

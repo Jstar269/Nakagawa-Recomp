@@ -3030,7 +3030,7 @@ Semantic handler census: **837** handlers across **35** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_power_battery_20261024
   - Evidence: hardware measurement 2026-10-24, PSP-3000 6.61 (1 on AC, 0 on battery); PSPAutotests tests/power/power.expected (1)
 - **`h_PowerIsSuspendRequired`** (`scePower`): `scePowerIsSuspendRequired` (0x78a1a796)
-  - Limitation: No suspend required in either normal power state. The low battery threshold is unknown.
+  - Limitation: Not measured on a PSP. No suspend required in either normal power state. The low battery threshold is unknown.
   - Evidence: PSPSDK psppower.h
   - Evidence: tests/native/hle_thread_selftest.c:test_idle_system_calls
 - **`h_PowerLock`** (`scePower`): `scePowerLock` (0xd6d016ef), `sceKernelPowerLock` (0xeadb1bd7)
@@ -3623,23 +3623,23 @@ Semantic handler census: **837** handlers across **35** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_wc_umd_wait_drive_stat
   - Evidence: tests/native/hle_thread_selftest.c:test_wc_umd_wait_any_state
 - **`h_UsbAccGetAuthStat`** (`sceUsb`): `sceUsbAccGetAuthStat` (0x79a1c743)
-  - Limitation: No accessory is attached. Returns 0x80243007.
+  - Limitation: Not measured on a PSP. No accessory is attached. Returns 0x80243007.
   - Evidence: PSPSDK pspusbacc.h
   - Evidence: tests/native/hle_thread_selftest.c:test_usb_without_accessory
 - **`h_UsbAccGetInfo`** (`sceUsb`): `sceUsbAccGetInfo` (0x0cd7d4aa)
-  - Limitation: No accessory is attached. Null and kernel pointers return 0x80243002. A short buffer stops.
+  - Limitation: Not measured on a PSP. No accessory is attached. Null and kernel pointers return 0x80243002. A short buffer stops.
   - Evidence: PSPSDK pspusbacc.h
   - Evidence: tests/native/hle_thread_selftest.c:test_usb_without_accessory
 - **`h_UsbGetDrvState`** (`sceUsb`): `sceUsbGetDrvState` (0x112cc951)
-  - Limitation: Only USBBusDriver. This says nothing about a cable or device.
+  - Limitation: Not measured on a PSP. Only USBBusDriver. This says nothing about a cable or device.
   - Evidence: PSPSDK pspusb.h
   - Evidence: tests/native/hle_thread_selftest.c:test_usb_without_accessory
 - **`h_UsbStart`** (`sceUsb`): `sceUsbStart` (0xae5de6af)
-  - Limitation: Only USBBusDriver with no arguments. A second start stops by name.
+  - Limitation: Not measured on a PSP. Only USBBusDriver with no arguments. A second start stops by name.
   - Evidence: PSPSDK pspusb.h and samples/usb/storage/main.c
   - Evidence: tests/native/hle_thread_selftest.c:test_usb_without_accessory
 - **`h_UsbStop`** (`sceUsb`): `sceUsbStop` (0xc2464fa0)
-  - Limitation: Only a running USBBusDriver with no arguments.
+  - Limitation: Not measured on a PSP. Only a running USBBusDriver with no arguments.
   - Evidence: PSPSDK pspusb.h and samples/usb/storage/main.c
   - Evidence: tests/native/hle_thread_selftest.c:test_usb_without_accessory
 - **`h_DlgGetStatus`** (`sceUtility`): `sceUtilitySavedataGetStatus` (0x8874dbe0)
@@ -3852,7 +3852,7 @@ Semantic handler census: **837** handlers across **35** API families, covering *
   - Limitation: the SRC blocking output for a Vaudio reservation: returns the reserved sample count, 0x80260008 with no Vaudio reservation, and 0x8026000b above volume 0xFFFFF, a project choice by analogy with the Output2 and SRC bound because this model plays Vaudio through the SRC output (the public reference checks no Vaudio volume); unmeasured on a PSP (#1986)
   - Evidence: tests/native/hle_thread_selftest.c:test_vaudio_plays_through_the_src_slot
 - **`h_VaudioSetAlcMode`** (`sceVaudio`): `sceVaudioSetAlcMode` (0xcbd4ac51)
-  - Limitation: Only ALC_OFF. Normalization stops by name.
+  - Limitation: Not measured on a PSP. Only ALC_OFF. Normalization stops by name.
   - Evidence: PSPSDK pspvaudio.h
   - Evidence: tests/native/hle_thread_selftest.c:test_offline_imports
 - **`h_VideocodecDecode`** (`sceVideocodec`): `sceVideocodecDecode` (0xdba273fa)

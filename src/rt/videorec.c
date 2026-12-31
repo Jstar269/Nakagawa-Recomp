@@ -163,6 +163,8 @@ static uint64_t s_refused_frames, s_resolve_failures;
 static int32_t *s_ring;
 static uint64_t s_flushed;
 static uint64_t s_ch_pos[SR_VIDEOREC_CHANNELS];
+/* What a channel put into the mix, in the ring's places, so a replacement can take it out again. */
+static int32_t *s_ch_ring[SR_VIDEOREC_CHANNELS];
 static int s_ch_seen[SR_VIDEOREC_CHANNELS];
 static uint64_t s_audio_samples, s_audio_overflow, s_audio_trimmed, s_audio_before_start;
 static uint64_t s_audio_clipped, s_max_lead;
@@ -1318,6 +1320,30 @@ void sr_videorec_vblank(uint32_t vcount, uint64_t guest_us) {
 
 /* ---- audio ----------------------------------------------------------------------------- */
 
+/* Where a guest instant falls on the audio timeline: the start of the current frame plus the
+ * guest time since its VBLANK, never past the next frame's start. */
+static uint64_t vr_audio_now(uint64_t guest_us) {
+    uint64_t base = sr_videorec_frame_sample(s_k);
+    uint64_t span = sr_videorec_frame_sample(s_k + 1) - base;
+    uint64_t into = guest_us > s_tick_us
+                        ? (guest_us - s_tick_us) * SR_VIDEOREC_AUDIO_RATE / 1000000u : 0u;
+    return base + (into < span ? into : span);
+}
+
+/* From now on the channel holds what comes next, not what it still had to play. */
+void sr_videorec_audio_replace(int ch, uint64_t guest_us) {
+    if (s_state != VR_ON || !s_started || ch < 0 || ch >= SR_VIDEOREC_CHANNELS || !s_ch_ring[ch]) return;
+    const uint64_t now = vr_audio_now(guest_us);
+    uint64_t end = s_ch_pos[ch];
+    if (end > s_flushed + VR_RING_FRAMES) end = s_flushed + VR_RING_FRAMES;
+    for (uint64_t at = now; at < end; at++) {
+        size_t r = (size_t)(at & (VR_RING_FRAMES - 1u)) * 2u;
+        s_ring[r] -= s_ch_ring[ch][r];
+        s_ring[r + 1u] -= s_ch_ring[ch][r + 1u];
+    }
+    if (s_ch_pos[ch] > now) s_ch_pos[ch] = now;
+}
+
 void sr_videorec_audio(int ch, const int16_t *lr, int nframes, int volL, int volR,
                        uint64_t guest_us) {
     if (s_state != VR_ON || !lr || nframes <= 0 || ch < 0 || ch >= SR_VIDEOREC_CHANNELS) return;
@@ -1326,13 +1352,14 @@ void sr_videorec_audio(int ch, const int16_t *lr, int nframes, int volL, int vol
         return;
     }
     if (vr_video_stopped()) return;
-    /* Where this guest instant falls on the audio timeline: the start of the current frame plus
-     * the guest time since its VBLANK, never past the next frame's start. */
-    uint64_t base = sr_videorec_frame_sample(s_k);
-    uint64_t span = sr_videorec_frame_sample(s_k + 1) - base;
-    uint64_t into = guest_us > s_tick_us
-                        ? (guest_us - s_tick_us) * SR_VIDEOREC_AUDIO_RATE / 1000000u : 0u;
-    uint64_t now = base + (into < span ? into : span);
+    if (!s_ch_ring[ch]) {
+        s_ch_ring[ch] = (int32_t *)calloc((size_t)VR_RING_FRAMES * 2u, sizeof *s_ch_ring[ch]);
+        if (!s_ch_ring[ch]) {
+            vr_fail("out of memory for a sound channel");
+            return;
+        }
+    }
+    const uint64_t now = vr_audio_now(guest_us);
     /* A channel plays its buffers back to back; one that ran dry restarts now. */
     uint64_t pos = s_ch_seen[ch] && s_ch_pos[ch] > now ? s_ch_pos[ch] : now;
     s_ch_seen[ch] = 1;
@@ -1343,8 +1370,10 @@ void sr_videorec_audio(int ch, const int16_t *lr, int nframes, int volL, int vol
             break;
         }
         size_t r = (size_t)(at & (VR_RING_FRAMES - 1u)) * 2u;
-        s_ring[r] += (int32_t)(((int64_t)lr[i * 2] * volL) >> 15);
-        s_ring[r + 1u] += (int32_t)(((int64_t)lr[i * 2 + 1] * volR) >> 15);
+        s_ch_ring[ch][r] = (int32_t)(((int64_t)lr[i * 2] * volL) >> 15);
+        s_ch_ring[ch][r + 1u] = (int32_t)(((int64_t)lr[i * 2 + 1] * volR) >> 15);
+        s_ring[r] += s_ch_ring[ch][r];
+        s_ring[r + 1u] += s_ch_ring[ch][r + 1u];
     }
     s_ch_pos[ch] = pos + (uint64_t)nframes;
     if (s_ch_pos[ch] - now > s_max_lead) s_max_lead = s_ch_pos[ch] - now;
@@ -1588,6 +1617,10 @@ void sr_videorec_test_reset(void) {
     memset(s_filter_frames, 0, sizeof s_filter_frames);
     s_out = 0;
     free(s_ring);
+    for (int i = 0; i < SR_VIDEOREC_CHANNELS; i++) {
+        free(s_ch_ring[i]);
+        s_ch_ring[i] = NULL;
+    }
     s_state = VR_UNREAD;
     s_dir[0] = s_codec[0] = s_ffmpeg[0] = s_fail_why[0] = s_run_end[0] = '\0';
     s_exit_status = VR_EXIT_UNKNOWN;

@@ -2077,7 +2077,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_PowerIsSuspendRequired": {
         "status": "partial",
         "evidence": ["PSPSDK psppower.h", "tests/native/hle_thread_selftest.c:test_idle_system_calls"],
-        "limitation": "No suspend required in either normal power state. The low battery threshold is unknown.",
+        "limitation": "Not measured on a PSP. No suspend required in either normal power state. The low battery threshold is unknown.",
     },
     "h_PowerGetBatteryLifeTime": {
         "status": "partial",
@@ -2264,27 +2264,27 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_UsbStart": {
         "status": "partial",
         "evidence": ["PSPSDK pspusb.h and samples/usb/storage/main.c", "tests/native/hle_thread_selftest.c:test_usb_without_accessory"],
-        "limitation": "Only USBBusDriver with no arguments. A second start stops by name.",
+        "limitation": "Not measured on a PSP. Only USBBusDriver with no arguments. A second start stops by name.",
     },
     "h_UsbStop": {
         "status": "partial",
         "evidence": ["PSPSDK pspusb.h and samples/usb/storage/main.c", "tests/native/hle_thread_selftest.c:test_usb_without_accessory"],
-        "limitation": "Only a running USBBusDriver with no arguments.",
+        "limitation": "Not measured on a PSP. Only a running USBBusDriver with no arguments.",
     },
     "h_UsbGetDrvState": {
         "status": "partial",
         "evidence": ["PSPSDK pspusb.h", "tests/native/hle_thread_selftest.c:test_usb_without_accessory"],
-        "limitation": "Only USBBusDriver. This says nothing about a cable or device.",
+        "limitation": "Not measured on a PSP. Only USBBusDriver. This says nothing about a cable or device.",
     },
     "h_UsbAccGetAuthStat": {
         "status": "partial",
         "evidence": ["PSPSDK pspusbacc.h", "tests/native/hle_thread_selftest.c:test_usb_without_accessory"],
-        "limitation": "No accessory is attached. Returns 0x80243007.",
+        "limitation": "Not measured on a PSP. No accessory is attached. Returns 0x80243007.",
     },
     "h_UsbAccGetInfo": {
         "status": "partial",
         "evidence": ["PSPSDK pspusbacc.h", "tests/native/hle_thread_selftest.c:test_usb_without_accessory"],
-        "limitation": "No accessory is attached. Null and kernel pointers return 0x80243002. A short buffer stops.",
+        "limitation": "Not measured on a PSP. No accessory is attached. Null and kernel pointers return 0x80243002. A short buffer stops.",
     },
     "h_NpInit": {
         "status": "partial",
@@ -3828,7 +3828,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_VaudioSetAlcMode": {
         "status": "partial",
         "evidence": ["PSPSDK pspvaudio.h", "tests/native/hle_thread_selftest.c:test_offline_imports"],
-        "limitation": "Only ALC_OFF. Normalization stops by name.",
+        "limitation": "Not measured on a PSP. Only ALC_OFF. Normalization stops by name.",
     },
     "h_VaudioChReserve": {
         "status": "partial",

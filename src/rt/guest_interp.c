@@ -525,8 +525,13 @@ void sr_module_code_register(const SrModuleCode *code) {
         s_module_code_capacity = next;
     }
     s_module_codes[s_module_code_count++] = code;
-    /* The loader has installed the program. Its data may already hold this code. */
-    if (code->capture_words && g_mem) bind_resident_overlay(code);
+    /* The loader has installed the program. Its data may already hold this code. Words outside
+     * what it installed are the arena's zeros, not the program's. */
+    if (!code->capture_words || !g_mem) return;
+    for (uint32_t i = 0; i < code->noverlay_check_spans; i++)
+        if (code->overlay_check_spans[i].start < sr_loaded_base() ||
+            code->overlay_check_spans[i].end > sr_loaded_end()) return;
+    bind_resident_overlay(code);
 }
 
 const SrModuleCode *sr_module_code_find(const char *name) {
@@ -1768,12 +1773,13 @@ static SrGuestInterpResult execute_noncontrol(
         default: break;
         }
         if (is_vfpu_mem) {
+            const uint32_t vfpu_address = read_gpr(s, rs) + sign_extend_16(opcode & 0xFFFCu);
             if (!sr_cpu_lle_enabled()) {
+                if (sr_interp_data_guard) sr_interp_data_guard(vfpu_address, __func__);
                 set_fault(fault, pc, opcode, pc, 1);
                 return SR_GUEST_INTERP_UNSUPPORTED;
             }
             (void)sr_vfpu_note_unverified(opcode, pc); /* log only; before any fault */
-            const uint32_t vfpu_address = read_gpr(s, rs) + sign_extend_16(opcode & 0xFFFCu);
             if (vfpu_width != 0u) {
                 const unsigned vfpu_fault =
                     sr_cpu_data_access_fault(s, vfpu_address, vfpu_width, vfpu_is_store);

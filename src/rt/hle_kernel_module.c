@@ -2012,6 +2012,7 @@ static uint32_t h_ExitGame(CpuState *s) {
     sr_flight_exit(0u);
     sr_cheats_run_end();        /* the counts behind the cheats' hold lines (cheats.h) */
     sr_texdump_exit_finish();   /* the texture dump's files land and its exit line prints */
+    sr_savedata_install_cancel();
     (void)sr_videorec_finish_status("the game exited (sceKernelExitGame)", code);
 
     /* Terminal on hardware in every context.  Do not park the calling thread to keep the

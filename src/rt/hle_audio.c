@@ -192,7 +192,7 @@ static uint32_t h_AudioChangeChannelVolume(CpuState *s) {
  * slightly slower than the device every iteration (sleep + decode time), so streams drifted
  * behind (voice lagging subtitles) and underran (crackle). */
 extern int sr_audio_queued(int ch);
-extern void sr_audio_discard_channel(int ch);
+extern int  sr_audio_discard_channel(int ch);
 extern int sr_audio_load_silent(void);
 extern int sr_audio_load_pending_sound(int ch);
 extern void sr_audio_replace_silent_queue(int ch, int frames, int hold);
@@ -1091,7 +1091,7 @@ static uint32_t h_AudioOneshotOutput(CpuState *s) {
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     }
     audio_start_block(ch, 1);
-    sr_audio_discard_channel(ch);
+    if (sr_audio_discard_channel(ch)) sr_videorec_audio_replace(ch, sched_vtime_us());
     s_vq_frames[ch] = 0u;
     if (audio_stat_on()) audio_note_buf((uint32_t)ch, buf);
     /* The whole buffer is queued here, so it needs no hold ahead of it (audio_host_hold_prime): the
@@ -1392,10 +1392,11 @@ static uint32_t h_VaudioChReserve(CpuState *s) {
     if (result == SCE_AUDIO_ERROR_OUTPUT2_BUSY && audio_output2_reserved()) s_vaudio_refused = 1;
     return result;
 }
-/* PSPSDK pspvaudio.h: ALC_OFF leaves the samples unchanged. */
+/* PSPSDK pspvaudio.h: ALC_OFF leaves the samples unchanged. PSPSDK-based, not PSP-measured. */
 static uint32_t h_VaudioSetAlcMode(CpuState *s) {
     if (A0) return hle_unmodelled_stop("sceVaudioSetAlcMode", "only ALC_OFF is supported");
-    fprintf(stderr, "sceVaudioSetAlcMode: automatic level control is off\n");
+    fprintf(stderr, "sceVaudioSetAlcMode: automatic level control is off "
+                    "(PSPSDK-based, not PSP-measured)\n");
     return 0;
 }
 static uint32_t h_VaudioChRelease(CpuState *s) {

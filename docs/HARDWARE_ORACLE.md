@@ -2868,10 +2868,6 @@ One console is one data point; see §11. Nothing here closes issue #70
   - In the handler of 0x01, for its own list: `sceGeListUpdateStallAddr` returns 0 and the list goes on to the new
     address, `sceGeListEnQueue` puts a list behind this one, `sceGeListEnQueueHead` returns `0x800001FE`,
     `sceGeListDeQueue` `0x80000021` and `sceGeContinue` `0x80000020`.
-  - The runtime repeats the 0x01 stall update in a chain like PSPSDK `gu/signals` (#3747). It also resumes
-    a 0x02 list already at its old stall. The probe tested the update only for 0x01 (`in-stall`). Updating
-    another list from a signal handler stops by name. The [uofw driver](https://github.com/uofw/uofw/blob/f7b0623168842f02cddbdbf9437ac0c2380c51c8/src/kd/ge/ge.c#L1995-L2029)
-    shows when each handler runs. It does not establish what a stall update inside it does.
   - The runtime tests cover a NULL handler. Only 0x03 pauses. In `in-cont-b03`, `sceGeContinue` returns 0
     in the pause handler and the list runs on when the handler returns.
   - For SDK 2.00 the tests check that the suspend handler sees list state 4 for END arguments 0 through 4.
@@ -6979,7 +6975,7 @@ so. Not measured: a Create with an empty name, and what `sceNetAdhocctlGetParame
 WLAN switch off, an earlier capture (boot 315, `e8f144a2e`) shows event 0 (error) with `0x80410B03` at once after each
 Create, Connect and Scan, and the state staying 0. The runtime answers so when the console profile's
 `wlan_switch` is 0 and neither Online play nor Local play is on (`adhocctl_start` in `src/rt/hle_network.c`).
-That is now the default when playing alone. The event after Disconnect with the switch off remains unmeasured.
+The event after Disconnect with the switch off remains unmeasured; the runtime sends event 2, as PPSSPP does.
 
 ### PSP-HLE-UTILITY-DIALOG-001 captures 2026-11-12
 

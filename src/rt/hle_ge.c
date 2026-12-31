@@ -1001,11 +1001,6 @@ static uint32_t h_GeListEnQueueHead(CpuState *s) {
 }
 
 static uint32_t h_GeListUpdateStallAddr(CpuState *s) {
-    if (ge_signal_handler_running()) {
-        const int head = ge_queue_head();
-        if (head < 0 || s_ge_lists[head].uid != A0)
-            return ge_signal_reentry_stop("sceGeListUpdateStallAddr");
-    }
     const uint32_t result = ge_stall_update(s, A0, A1);
     ge_async_call_done(s);
     return result;

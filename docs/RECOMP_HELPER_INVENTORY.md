@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **689** (declared in `recomp.h`: 581)
-- reach class: emitter-reached 120, production-runtime-only 530, selftest-only 0, address-only 7, none 32
-- provenance class of the home definition: declared-only 2, project_authored_attested 105, upstream_derived 582
+- helpers: **690** (declared in `recomp.h`: 582)
+- reach class: emitter-reached 120, production-runtime-only 531, selftest-only 0, address-only 7, none 32
+- provenance class of the home definition: declared-only 2, project_authored_attested 105, upstream_derived 583
 
 ## Helpers
 
@@ -600,6 +600,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_rsqrt_fixed` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_rsqrt_floor22` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_runtime_run` | none | yes | production-runtime-only | declared-only (no definition under `src/`) |
+| `sr_savedata_install_cancel` | `rt/savedata.c` | yes | production-runtime-only | `rt/savedata.c`: upstream_derived |
 | `sr_set_heap_watch` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_sin_fixed` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_sin_quantum` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |

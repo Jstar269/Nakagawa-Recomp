@@ -47,10 +47,14 @@ static int s_power_battery_low = 0;
 uint32_t h_PowerIsLowBattery(CpuState *s) { (void)s; return s_power_battery_low ? 1u : 0u; }
 
 /* PSPSDK psppower.h: 0 when no suspend is required. Neither normal
- * power state above requires one. The low battery threshold is unknown. */
+ * power state above requires one. The low battery threshold is unknown.
+ * PSPSDK-based, not PSP-measured. */
 static uint32_t h_PowerIsSuspendRequired(CpuState *s) {
     (void)s;
     if (s_power_battery_low) return sr_hle_unmodelled_stop("scePowerIsSuspendRequired", "low battery");
+    static int noted;
+    if (!noted) fprintf(stderr, "scePowerIsSuspendRequired: no (PSPSDK-based, not PSP-measured)\n");
+    noted = 1;
     return 0;
 }
 

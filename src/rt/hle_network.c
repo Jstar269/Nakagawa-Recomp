@@ -42,16 +42,11 @@ static uint32_t h_WlanGetEtherAddr(CpuState *s) {
     return 0;
 }
 
-/* PSP-HLE-ADHOCCTL-SWITCH-001: both queries follow the switch. A profile can
- * override the default without enabling a transport. */
-#ifdef SR_OFFLINE_ONLY
-#define adhoc_play_enabled() 0
-#else
-static int adhoc_play_enabled(void);
-#endif
+/* PSP-HLE-ADHOCCTL-SWITCH-001: both queries follow the switch. It is on unless the console
+ * profile sets "wlan_switch" to 0. */
 static uint32_t wlan_switch_on(void) {
     sreg_ensure_loaded();
-    return s_console.wlan_switch_set ? s_console.wlan_switch : (uint32_t)adhoc_play_enabled();
+    return s_console.wlan_switch_set ? s_console.wlan_switch : 1u;
 }
 static uint32_t h_WlanOn(CpuState *s) {
     (void)s;
@@ -1184,8 +1179,7 @@ static int adhoc_turned_off(void) {
     return 1;
 }
 
-/* Reading the switch must not commit the game to online answers. */
-static int adhoc_play_enabled(void) {
+static int adhoc_online_mode(void) {
     if (s_adhoc_test_transport) return 1;
     /* A game that Go offline finds before its first online call plays alone, as with online play
      * off. A later one keeps the online answers it began with and finds its connection gone. */
@@ -1193,12 +1187,8 @@ static int adhoc_play_enabled(void) {
     const char *en = getenv("SR_ADHOC_ENABLED");
     const char *srv = getenv("SR_ADHOC_SERVER");
     if (!en || strcmp(en, "1") != 0) return 0;
-    return nk_adhoc_relay_parse_server(srv, NULL, 0u, NULL, NULL);
-}
-
-static int adhoc_online_mode(void) {
-    if (!adhoc_play_enabled()) return 0;
-    if (!s_adhoc_test_transport) s_adhoc_was_online = 1;
+    if (!nk_adhoc_relay_parse_server(srv, NULL, 0u, NULL, NULL)) return 0;
+    s_adhoc_was_online = 1;
     return 1;
 }
 
@@ -2568,10 +2558,14 @@ static uint32_t h_NetAdhocctlDisconnect(CpuState *s) {
         return 0u;
     }
     if (!wlan_switch_on()) {
+        /* The event with the switch off is PPSSPP-derived, not PSP-measured (hrydgard/ppsspp
+         * caa91b54b53585811b0fd84405ea04aec72a952b, Core/HLE/sceNetAdhoc.cpp
+         * NetAdhocctl_Disconnect): event 2 follows without a group, whatever the switch says. */
         static int noted;
         if (!noted) {
             noted = 1;
-            fprintf(stderr, "HLE: sceNetAdhocctlDisconnect: the event with WLAN off is unmeasured (#4084)\n");
+            fprintf(stderr, "HLE: sceNetAdhocctlDisconnect with the WLAN switch off: PPSSPP-derived, "
+                            "not PSP-measured (#4084)\n");
         }
     }
     s_adhocctl.request = ADHOCCTL_REQ_DISCONNECT;

@@ -220,7 +220,7 @@ void sr_dialog_ui_progress(const char *line, unsigned percent) {
     while (*line && n < MSGDIALOG_TEXT_MAX - 24) text[n++] = (unsigned char)*line++;
     text[n++] = '\n';
     text[n++] = '[';
-    for (unsigned i = 0; i < 20; i++) text[n++] = i * 5 < percent ? '#' : '-';
+    for (unsigned i = 0; i < 20; i++) text[n++] = (i + 1) * 5 <= percent ? '#' : '-';
     text[n++] = ']';
     text[n] = 0;
     s_msg_progress = 1;

@@ -112,6 +112,7 @@ static inline void sr_videorec_audio(int ch, const int16_t *lr, int nframes, int
                                      uint64_t guest_us) {
     (void)ch; (void)lr; (void)nframes; (void)volL; (void)volR; (void)guest_us;
 }
+static inline void sr_videorec_audio_replace(int ch, uint64_t guest_us) { (void)ch; (void)guest_us; }
 #endif
 
 /* A presenter whose readback is still on the GPU registers how to finish it: the callback waits
@@ -142,6 +143,8 @@ void sr_videorec_vblank(uint32_t vcount, uint64_t guest_us);
  * unity), made at guest time guest_us. */
 void sr_videorec_audio(int ch, const int16_t *lr, int nframes, int volL, int volR,
                        uint64_t guest_us);
+/* The channel's next hand-off replaces what it still has to play (sceAudioOneshotOutput). */
+void sr_videorec_audio_replace(int ch, uint64_t guest_us);
 #endif
 
 /* Close the files and the encoder, mux, and write record.json. Safe to call more than once;

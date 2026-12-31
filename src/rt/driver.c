@@ -111,6 +111,7 @@ static int driver_stop_requested(void) {
  * Returning from main flushes stdio and runs every atexit handler (#1377). */
 static void driver_run_teardown(void) {
     ge_thread_gate(GE_THREAD_WAIT_END);
+    sr_savedata_install_cancel();   /* a game data install the run's end cut off */
     /* Before the window goes. gui_shutdown quits only SDL's subsystems. No SDL_Quit may ever run
      * before these calls: after one, SDL_WaitThread returns at once and the threads would live on. */
     sched_preempt_timer_stop();

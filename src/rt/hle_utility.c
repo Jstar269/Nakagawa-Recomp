@@ -391,7 +391,8 @@ static uint32_t h_NpInit(CpuState *s) {
 }
 
 /* PSPSDK pspusb.h and samples/usb/storage/main.c start the bus separately
- * from any device driver. No cable or accessory is attached. */
+ * from any device driver. No cable or accessory is attached. The USB answers here and below
+ * are PSPSDK-based, not PSP-measured. */
 static int usb_bus_name(uint32_t addr) {
     char name[sizeof("USBBusDriver")];
     return !(addr & 0x80000000u) && guest_cstr(addr, name, sizeof name) && !strcmp(name, "USBBusDriver");
@@ -405,7 +406,8 @@ static uint32_t usb_bus_change(CpuState *s, int start) {
         return hle_unmodelled_stop(api, "repeated bus request");
     if (start) s_utility_usb_loaded |= USB_BUS_STARTED;
     else s_utility_usb_loaded &= ~USB_BUS_STARTED;
-    fprintf(stderr, "%s: USB bus %s without a cable\n", api, start ? "started" : "stopped");
+    fprintf(stderr, "%s: USB bus %s without a cable (PSPSDK-based, not PSP-measured)\n", api,
+            start ? "started" : "stopped");
     return 0;
 }
 static uint32_t h_UsbStart(CpuState *s) { return usb_bus_change(s, 1); }
@@ -1023,7 +1025,6 @@ static int gamedata_install_decline(void) {
 #define INSTALL_FULL_UNMEASURED   0x80110383u
 uint32_t sr_savedata_install_begin(uint32_t param, const IsoDirEntry *files, unsigned count, char game[17]);
 uint32_t sr_savedata_install_write(const uint8_t *bytes, uint32_t n);
-void sr_savedata_install_cancel(void);
 
 static struct {
     enum { INSTALL_START, INSTALL_ASK, INSTALL_COPY, INSTALL_CLOSE, INSTALL_ABORT } phase;
@@ -1086,8 +1087,9 @@ static uint32_t gamedata_copy(uint32_t p, uint32_t size) {
     MEM_W32(p + 0x564, (uint32_t)(us >> 32));
     if (s_gdi.visible && percent < 100) {
         char line[96];
-        snprintf(line, sizeof(line), NK_UI_STR(RUNTIME_DIALOG_INSTALL_PROGRESS),
-                 (unsigned)percent, (unsigned)((us + 59999999u) / 60000000u));
+        if (us) snprintf(line, sizeof(line), NK_UI_STR(RUNTIME_DIALOG_INSTALL_PROGRESS),
+                         (unsigned)percent, (unsigned)((us + 59999999u) / 60000000u));
+        else snprintf(line, sizeof(line), "%u%%", (unsigned)percent);
         sr_dialog_ui_progress(line, percent);
     }
     return 0;

@@ -3954,6 +3954,7 @@ DIRECT_IMPORTS += (
         ("sceKernelLockLwMutexCB", 0x1FC64E09))),
     ("sceRtc", (("sceRtcGetTime_t", 0x27C4594C), ("sceRtcTickAddYears", 0x42842C77),
         ("sceRtcGetTickResolution", 0xC41C2853), ("sceRtcGetTick", 0x6FF40ACC), ("sceRtcSetTick", 0x7ED29E40),
+        ("sceRtcRegisterCallback", 0xFB3B18CD), ("sceRtcUnregisterCallback", 0x6A676D2D),
         ("sceRtcGetWin32FileTime", 0xCF561893), ("sceRtcGetTime64_t", 0xE1C93E47),
         ("sceRtcGetCurrentClock", 0x4CFA57B0), ("sceRtcGetCurrentClockLocalTime", 0xE7C27D1B),
         ("sceRtcGetCurrentTick", 0x3F7AD767), ("sceRtcConvertUtcToLocalTime", 0x34885E0D),
@@ -4012,7 +4013,8 @@ DIRECT_IMPORTS += (
         ("sceUtilityNetconfUpdate", 0x91E70E35), ("sceUtilityNetconfGetStatus", 0x6332AA39),
         ("sceUtilityNetconfShutdownStart", 0xF88155F6), ("sceUtilityGamedataInstallInitStart", 0x24AC31EB),
         ("sceUtilityGamedataInstallUpdate", 0x4AECD179), ("sceUtilityGamedataInstallGetStatus", 0xB57E95D9),
-        ("sceUtilityGamedataInstallShutdownStart", 0x32E32DCB), ("sceUtilityHtmlViewerGetStatus", 0xBDA7D894),
+        ("sceUtilityGamedataInstallShutdownStart", 0x32E32DCB), ("sceUtilityGamedataInstallAbort", 0x180F7B62),
+        ("sceUtilityHtmlViewerGetStatus", 0xBDA7D894),
         ("sceUtilityScreenshotGetStatus", 0xD81957B7), ("sceUtilityGameSharingInitStart", 0xC492F751),
         ("sceUtilityGameSharingUpdate", 0x7853182D), ("sceUtilityGameSharingGetStatus", 0x946963F3),
         ("sceUtilityGameSharingShutdownStart", 0xEFC6F80F), ("sceUtilitySavedataInitStart", 0x50C4CD57))),
@@ -5463,6 +5465,9 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
              "sceUtilityMsgDialogShutdownStart", "sceUtilityMsgDialogAbort", 0x2C4, {0x34: 1}),
             ("sceUtilityGamedataInstallInitStart", "sceUtilityGamedataInstallUpdate",
              "sceUtilityGamedataInstallGetStatus", "sceUtilityGamedataInstallShutdownStart", None, 0x590, {}),
+            ("sceUtilityGamedataInstallInitStart", "sceUtilityGamedataInstallUpdate",
+             "sceUtilityGamedataInstallGetStatus", "sceUtilityGamedataInstallShutdownStart",
+             "sceUtilityGamedataInstallAbort", 0x598, {}),
             ("sceUtilityGameSharingInitStart", "sceUtilityGameSharingUpdate", "sceUtilityGameSharingGetStatus",
              "sceUtilityGameSharingShutdownStart", None, 0x50, {}))):
         asm.li(A0, DIRECT_DIALOG)
@@ -5701,7 +5706,11 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
          # One callback, one lock and the clocks stay as they are.
          ("scePowerRegisterCallback", 5, "ticker_callback"), ("scePowerRegisterCallback", 6, "sleeper_callback"),
          ("sceKernelPowerLock", 0), ("sceKernelPowerLock", 0), ("sceKernelPowerTick", 0),
-         ("sceKernelDelayThread", 900), ("sceKernelPowerUnlock", 0), ("scePowerUnregisterCallback", 6)),
+         ("sceKernelDelayThread", 900), ("sceKernelPowerUnlock", 0), ("scePowerUnregisterCallback", 6),
+         # The clock's one callback slot is taken over the wait: a second callback is refused, then the first leaves.
+         ("sceRtcRegisterCallback", "ticker_callback"), ("sceKernelDelayThread", 900),
+         ("sceRtcRegisterCallback", "sleeper_callback"), ("sceRtcUnregisterCallback", "sleeper_callback"),
+         ("sceRtcUnregisterCallback", "ticker_callback")),
         (("own = sceKernelCreateVTimer", "'caller", 0), ("sceKernelSetVTimerHandler", "own", "&clock", "code:vtimer", 7),
          ("sceKernelStartVTimer", "own"), ("sceKernelDelayThread", 900), ("sceKernelGetVTimerTime", "own", info),
          ("sceKernelGetVTimerTimeWide", "own"), ("sceKernelGetVTimerBase", "own", info),

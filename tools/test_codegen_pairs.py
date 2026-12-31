@@ -416,10 +416,10 @@ class BranchPairTests(unittest.TestCase):
             bodies.append([*prefix, op << 26 | 4 << 21 | 2 << 16 | off, JR_RA, NOP])
         bodies.append([0xE0820010, JR_RA, NOP])  # sc without a link does not store
         fixture = Fixture(self.runtime, "low", bodies, base=0x1000, options=("--lle-cpu",))
-        default = Fixture(self.runtime, "low_default", [bodies[4]], base=0x1000)
+        default = Fixture(self.runtime, "low_default", bodies, base=0x1000)
         plain = Fixture(self.runtime, "plain", [bodies[4]])
         for lane in ("aot", "interp"):
-            for guest, cases in ((default, [bodies[4]]), (fixture, bodies[:-1])):
+            for guest, cases in ((default, bodies[:-1]), (fixture, bodies[:-1])):
                 for entry, body in zip(guest.entries[:len(cases)], cases, strict=True):
                     word = body[-3]
                     with self.subTest(lane=lane, image=guest.dir.name, word=hex(word)):
@@ -482,6 +482,13 @@ class BranchPairTests(unittest.TestCase):
             self.assertIn("target-not-executable", stale.stderr)
             self.assertIn("check=different", stale.stderr)
         image = bytearray(second.image.read_bytes())
+        # The capture's last word is a zero. Memory past a shorter program is zero too, and proves nothing.
+        second.image.write_bytes(image[:target - BASE + 8])
+        short = launch(second)
+        with self.subTest("cut off"):
+            self.assertNotEqual(short.returncode, 0, short.stdout)
+            self.assertNotIn("CODE_OVERLAY_BOUND:", short.stderr)
+            self.assertIn("target-not-executable", short.stderr)
         image[target - BASE] ^= 1
         second.image.write_bytes(image)
         changed = launch(second)

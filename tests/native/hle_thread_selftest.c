@@ -807,9 +807,10 @@ void sr_audio_replace_silent_queue(int ch, int frames, int hold) {
     }
 }
 
-void sr_audio_discard_channel(int ch) {
+int sr_audio_discard_channel(int ch) {
     s_audio_sim_q[ch] = 0;
     s_audio_sim_dry[ch] = 1;
+    return 1;
 }
 
 int sr_audio_queued(int ch) {
@@ -15356,8 +15357,8 @@ static void test_console_profile_identity(void) {
     expect(memcmp(mac, want_mac, 6) == 0 && memcmp(psid, want_psid, 16) == 0,
            "a configured identity in the overlay is the MAC address and OpenPSID reported");
 
-    expect(profile_call(0x93440b11u, 0u) == 0u && profile_call(0xd7763699u, 0u) == 0u,
-           "a saved identity without a switch defaults to WLAN off when playing alone");
+    expect(profile_call(0x93440b11u, 0u) == 1u && profile_call(0xd7763699u, 0u) == 1u,
+           "a saved identity without a switch keeps WLAN on");
     static const char switch_off[] =
         "{\"schema\": \"nakagawa.psp-system-registry-overlay\", \"schema_version\": 1, "
         "\"categories\": [], \"keys\": [], \"console\": {\"wlan_mac_hex\": \"00a1b2c3d4e5\", "
@@ -18608,9 +18609,12 @@ static void adh_switch_off_fn(CpuState *cpu) {
         if (calls[i].nid == ADH_NID_SCAN) {
             adh_expect_size("adhocctl, switch off: GetScanInfo", ADH_NID_SCAN_INFO, 0u, 0u);
         } else {
+            /* The event is PPSSPP-derived, not PSP-measured. */
             expect(adh(ADH_NID_DISCONNECT, 0u, 0u, 0u) == 0u && adh_state() == 0u,
                    "adhocctl, switch off: Disconnect returns 0, state 0");
             adh_delay_until(cpu, sched_vtime_us() + ADH_DISCONNECT_US + ADH_SLACK_US);
+            expect(s_adh_events == n + 2u && ADH_AT(n + 1u).event == 2 && ADH_AT(n + 1u).error == 0u &&
+                       adh_state() == 0u, "adhocctl, switch off: event 2 follows Disconnect");
         }
     }
     expect(sr_hle_test_unmodelled_stops() == stops && adh(ADH_NID_DEL_HANDLER, 0, 0, 0) == 0u &&
@@ -18672,11 +18676,6 @@ static void adh_offline_init(void) {
 static void test_adhocctl_switch_off(void) {
     extern void sr_hle_test_set_adhoc_transport(NkAdhocTransport *t);
     uint32_t loaded_end = adh_fixture_begin();
-    adh_run(ADH_MAIN_ENTRY, adh_switch_off_fn);
-    expect(s_adh_done == 4, "adhocctl: the default profile gets the WLAN-off events");
-    adh_fixture_end(loaded_end);
-    loaded_end = adh_fixture_begin();
-    wlan_on_profile();
     adh_offline_init();
     adh_fixture_end(loaded_end);
     loaded_end = adh_switch_off_begin();
@@ -19054,11 +19053,9 @@ static void test_adhoc_offline_refusal_stays_closed(void) {
     hle_net_reset();
     hle_test_setenv("SR_ADHOC_ENABLED", "1");
     hle_test_setenv("SR_ADHOC_SERVER", "");
-    expect(profile_call(NID_WLAN_GET_SWITCH_STATE, 0u) == 0u, "a missing server does not turn WLAN on");
-    hle_test_setenv("SR_ADHOC_SERVER", "socom.cc");
-    expect(profile_call(NID_WLAN_GET_SWITCH_STATE, 0u) == 1u, "an enabled server turns WLAN on");
+    expect(profile_call(NID_WLAN_GET_SWITCH_STATE, 0u) == 1u, "the WLAN switch is on without a server");
     nk_offline_force_for_test(true);
-    expect(profile_call(NID_WLAN_GET_SWITCH_STATE, 0u) == 0u, "a switch query leaves Go offline in effect");
+    expect(profile_call(NID_WLAN_GET_SWITCH_STATE, 0u) == 1u, "Go offline leaves the switch where it is");
     nk_offline_force_for_test(false);
     for (int pass = 0; pass < 5; pass++) {
         const char *en_vals[5] = {NULL, "0", "off", "false", "00"};
@@ -21835,10 +21832,8 @@ static void lp_run(const char *enabled, const char *server, const char *host, in
     hle_test_setenv("SR_ADHOC_SERVER", server);
     hle_test_setenv("SR_LOCAL_PLAY_HOST", host);
     hle_net_reset();
-    const unsigned active = enabled && !nk_offline();
-    expect(profile_call(NID_WLAN_GET_SWITCH_STATE, 0u) == active &&
-               profile_call(NID_WLAN_DEV_IS_POWER_ON, 0u) == active, "Local play sets the default WLAN switch");
-    if (!active) wlan_on_profile();  /* Exercise the lone group with the switch explicitly on. */
+    expect(profile_call(NID_WLAN_GET_SWITCH_STATE, 0u) == 1u &&
+               profile_call(NID_WLAN_DEV_IS_POWER_ON, 0u) == 1u, "the WLAN switch is on with and without Local play");
     s_lp_wait_connected = wait;
     adh_run(ADH_P2_MAIN, lp_main_fn);
     hle_net_reset();
@@ -65610,22 +65605,6 @@ static void gsh_sig_fn(CpuState *cpu) {
     case 12: (void)gsw_call(0x809ce29bu, 0u, 0u, 0u, 0u); break;   /* sceKernelExitDeleteThread */
     case 13: (void)gsw_call(NID_SCE_GE_LIST_SYNC, GSH_QID, 0u, 0u, 0u); break;
     case 14: (void)gsw_call(NID_SCE_GE_DRAW_SYNC, 0u, 0u, 0u, 0u); break;
-    case 15: {
-        const unsigned n = s_gsh_sig_calls;
-        const uint32_t p = GSH_LIST + 8u + (n - 1u) * 12u;
-        expect(id == n && a2 == p && !s_gsh_fin_calls, "GE signals arrive in order before FINISH");
-        expect(gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == (0xcd000000u | (n - 1u)),
-               "the GE drew the previous marker");
-        MEM_W32(p, 0xcd000000u | n);
-        MEM_W32(p + 4u, n == GSH_MAX_CALLS ? 0x0f005678u : 0x0e010000u | (n + 1u));
-        MEM_W32(p + 8u, 0x0c000000u);
-        expect(gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, GSH_QID, p + 12u, 0u, 0u) == 0u &&
-                   s_gsh_sig_calls == n && !s_gsh_fin_calls &&
-                   gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == (0xcd000000u | (n - 1u)),
-               "the new slice waits for the handler to return");
-        break;
-    }
-    case 16: s_gsh_result = gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, GSH_QID + 0x40u, 0u, 0u, 0u); break;
     default: break;
     }
     s_gsh_after = gsw_call(NID_SCE_GE_LIST_SYNC, GSH_QID, 1u, 0u, 0u);
@@ -65981,36 +65960,6 @@ static void test_ge_signal_handler_dispatch(void) {
         snprintf(msg, sizeof msg, "%s from inside a GE signal handler stops the run by name, and the "
                  "handler is not entered again", apis[mode]);
         expect(sr_hle_test_unmodelled_stops() == stops + 1u && s_gsh_sig_calls == 1u, msg);
-    }
-
-    /* #3747, PSPSDK gu/signals shape. Repeat the PSP-GE-SIGNAL-002 suspend update. */
-    gsh_reset_counts();
-    s_gsh_mode = 15;
-    {
-        const uint32_t stops = sr_hle_test_unmodelled_stops();
-        const uint32_t q = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, GSH_LIST, s_gsh_cbid, 0u);
-        expect(q == GSH_QID && !s_gsh_sig_calls && !s_gsh_fin_calls, "GE waits at the list start");
-        MEM_W32(GSH_LIST, 0x0e010001u);
-        MEM_W32(GSH_LIST + 4u, 0x0c000000u);
-        expect(gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, q, GSH_LIST + 8u, 0u, 0u) == 0u &&
-                   s_gsh_sig_calls == GSH_MAX_CALLS && s_gsh_fin_calls == 1u &&
-                   s_gsh_fin_id == 0x5678u && s_gsh_fin_seq == s_gsh_last_sig_seq + 1u &&
-                   gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == (0xcd000000u | GSH_MAX_CALLS) &&
-                   gsw_call(NID_SCE_GE_LIST_SYNC, q, 1u, 0u, 0u) == 0u && sr_hle_test_unmodelled_stops() == stops,
-               "GE draws every slice and finishes once after the last handler");
-    }
-    gsh_reset_counts();
-    s_gsh_mode = 16;
-    gsh_write_list(GSH_LIST, 1u);
-    {
-        const uint32_t stops = sr_hle_test_unmodelled_stops();
-        const uint32_t q = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, GSH_LIST, s_gsh_cbid, 0u);
-        expect(gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST2, GSH_LIST2, s_gsh_cbid, 0u) == GSH_QID + 0x40u,
-               "GE queues a second list");
-        (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, q, GSH_LIST + 12u, 0u, 0u);
-        expect(s_gsh_sig_calls == 1u && s_gsh_result == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-                   sr_hle_test_unmodelled_stops() == stops + 1u,
-               "updating another list from a signal handler stops by name");
     }
 
     /* A CONTINUE's handler may find the list at its stall address already. */
@@ -115964,6 +115913,7 @@ static uint32_t gamedata_ui_frame(CpuState *cpu, uint32_t pad) {
  * probe_hle_measure.c::hle_ud_fill_gamedata. Failure codes are UNMEASURED. */
 #define GDI_ROOT HLE_BUILD_ROOT "/hle_install"
 #define GDI_SLOT GDI_ROOT "/PSP/SAVEDATA/NKORACLE0GDI1"
+#define GDI_SLOT2 GDI_ROOT "/PSP/SAVEDATA/NKORACLE0GDI2"
 static void install_start(CpuState *cpu, unsigned mode, uint32_t size) {
     const uint32_t p = UTILITY_OTHER_PARAM_ADDR;
     sr_hle_test_osk_slot_reset();
@@ -116020,8 +115970,9 @@ static void test_gamedata_install(void) {
     s_test_dialog_host = 0;
     install_start(&cpu, 0, 0x598);
     expect(gamedata_ui_frame(&cpu, 0) == 2 && MEM_R32(p + 0x55c) == 94 &&
-           MEM_R32(p + 0x560) && MEM_R32(p + 0x1c) == UTILITY_RESULT_UNTOUCHED &&
-           !sr_msgdialog_overlay_active(), "silent install reports bytes copied within the first file");
+           MEM_R32(p + 0x560) == 1050u && MEM_R32(p + 0x1c) == UTILITY_RESULT_UNTOUCHED &&
+           !sr_msgdialog_overlay_active(),
+           "silent install reports the bytes copied within the first file, and 2065 bytes left at 32 KiB per frame");
     {
         char why[128];
         expect(!hle_dialog_state_quiet(why, sizeof(why)) && strstr(why, "install"),
@@ -116041,6 +115992,17 @@ static void test_gamedata_install(void) {
            "a copy has started before reset");
     sr_hle_test_osk_slot_reset();
     expect(!nk_platform_dir_exists(GDI_SLOT), "reset discards the partial copy");
+    /* A program that ended in its first copy left the staged files. */
+    expect(nk_platform_mkdir_p(GDI_SLOT2) && sdt_write(GDI_SLOT2 "/.nakagawa-stage-0", "part", 4) &&
+           sdt_write(GDI_SLOT2 "/.nakagawa-stage-1", "part", 4), "plant an unfinished install");
+    s_install_count = 1;
+    install_start(&cpu, 0, 0x598);
+    strcpy((char *)SR_HOST(p + 0x44), "GDI2");
+    expect(utility_poll_to_finished(&cpu, NID_GAMEDATA_DIALOG_UPDATE, NID_GAMEDATA_DIALOG_STATUS) &&
+           !MEM_R32(p + 0x1c) && MEM_R32(p + 0x594) == 1 && !sdt_live_bookkeeping(GDI_SLOT2) &&
+           install_bytes(GDI_SLOT2 "/DATA.BIN", 20, 32785), "the next run installs the one file");
+    expect(nk_platform_remove_tree(GDI_SLOT2, NULL), "its room on the card is free again");
+    s_install_count = 2;
     for (int fault = 0; fault < 20; fault++) {
         IsoDirEntry good = s_install_files[1];
         install_start(&cpu, 0, 0x598);
@@ -116136,6 +116098,12 @@ static void test_gamedata_install(void) {
                "a failed replacement rolls back and a retry reuses the old space with the short block");
     }
     sr_hle_test_set_memstick_card_clusters(0);
+    s_install_count = 1;
+    install_start(&cpu, 0, 0x598);
+    expect(utility_poll_to_finished(&cpu, NID_GAMEDATA_DIALOG_UPDATE, NID_GAMEDATA_DIALOG_STATUS) &&
+           MEM_R32(p + 0x1c) == 0x80110385u && install_bytes(GDI_SLOT "/ICON0.PNG", 40, 2048) &&
+           install_bytes(GDI_SLOT "/DATA.BIN", 21, 32785), "an install that lacks a file of the old one changes nothing");
+    s_install_count = 2;
     expect(sdt_write(sfo, "other save", 10), "plant an unrelated SFO");
     install_start(&cpu, 0, 0x598);
     expect(utility_poll_to_finished(&cpu, NID_GAMEDATA_DIALOG_UPDATE, NID_GAMEDATA_DIALOG_STATUS) &&

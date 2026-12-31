@@ -10359,6 +10359,7 @@ int sr_osk_overlay_active(void) { return s_stub_osk_active; }
 int sr_osk_overlay_active(void) { return 0; }
 #endif
 int sr_dialog_ui_active(void) { return s_stub_msg_active || s_stub_list_active; }
+int sr_dialog_ui_progress_only(void) { return 0; }
 void sr_dialog_ui_abandon(const char *why) {
     (void)why;
     s_stub_dialog_draw_fails++;
