@@ -396,6 +396,11 @@ class ExclusionTests(unittest.TestCase):
         self.assertFalse(rb.looks_like_text(b"a" * 90 + b"\x07" * 5))
 
 
+def files_in(folder: Path) -> list[Path]:
+    """What stands in `folder`, which need not exist."""
+    return list(folder.iterdir()) if folder.is_dir() else []
+
+
 class Fixture:
     """A synthetic user data tree: the allow-listed inputs plus every kind of file that must stay out."""
 
@@ -1554,7 +1559,7 @@ class CliTests(unittest.TestCase):
                     self.assertEqual(nk_cli.main(), 28)
                 os.close(dup2.call_args.args[0])
                 self.assertEqual(dup2.call_args.args[1], 1)
-                self.assertEqual(list((fx.data / "reports").glob("*")), [])
+                self.assertEqual(files_in(fx.data / "reports"), [])
 
     def test_no_report_without_its_answer(self) -> None:
         # #6191: the player says that there is no report, so none may stand there, even while something
@@ -1616,7 +1621,7 @@ class CliTests(unittest.TestCase):
                          "--user-data-root", str(fx.data), "--logs-dir", str(fx.logs), *extra],
                         stdout=full, stderr=full, cwd=str(ROOT), timeout=120, check=False)
                 self.assertEqual(done.returncode, 28)
-                self.assertEqual(list((fx.data / "reports").glob("*")), [])
+                self.assertEqual(files_in(fx.data / "reports"), [])
 
     def test_preview_writes_nothing_and_report_writes_one_zip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
