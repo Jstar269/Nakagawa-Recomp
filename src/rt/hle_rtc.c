@@ -442,7 +442,7 @@ static uint32_t h_RtcGetDosTime(CpuState *s) {
     const uint32_t hour = MEM_R16(A0 + 6u), minute = MEM_R16(A0 + 8u), second = MEM_R16(A0 + 10u);
     if (year < 1980u || year > 2107u) {
         /* The all-zero date's answer is measured (PSP-RTC-ZERO-001). */
-        if (!noted && (year | month | day | hour | minute | second) != 0u) {
+        if (!noted && (year | month | day | hour | minute | second | MEM_R32(A0 + 12u)) != 0u) {
             noted = 1;
             fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceRtcGetDosTime's output for a year "
                             "outside 1980-2107\n");
