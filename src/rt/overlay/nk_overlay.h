@@ -87,7 +87,14 @@ enum {
    that their number and the highest agree. */
 #define NK_OVERLAY_RENDER_SCALE_MAX 8
 #define NK_OVERLAY_RENDER_SCALES {1, 2, 3, 4, NK_OVERLAY_RENDER_SCALE_MAX}
-#define NK_OVERLAY_RENDER_SCALE_COUNT 5
+enum {
+    NK_OVERLAY_RENDER_SCALE_1X = 0,
+    NK_OVERLAY_RENDER_SCALE_2X,
+    NK_OVERLAY_RENDER_SCALE_3X,
+    NK_OVERLAY_RENDER_SCALE_4X,
+    NK_OVERLAY_RENDER_SCALE_8X,
+    NK_OVERLAY_RENDER_SCALE_COUNT
+};
 
 /* Game scaling, in the order of the runtime's SDL3VK_SCALING_* values. */
 enum {
