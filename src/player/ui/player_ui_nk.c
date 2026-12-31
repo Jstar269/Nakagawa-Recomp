@@ -259,6 +259,7 @@ struct PlayerUiNk {
     bool nickname_is_ra_user;   /* RetroAchievements' sign-in form: its username (#1316) */
     bool nickname_is_ra_password; /* its password, shown as stars */
     bool nickname_is_steam_key;   /* the SteamGridDB API key (#2810), shown as stars */
+    bool nickname_is_cheat_search;
     bool nickname_is_steam_text;  /* the text Find artwork searches for */
     char steam_art_key[NK_STEAM_ART_KEY_MAX + 1u]; /* from the editor's Done until main.c takes it */
     bool nickname_refused;
@@ -504,10 +505,12 @@ struct PlayerUiNk {
        applies; that count is read when the page shows another game or the panel was opened,
        never every frame. */
     NkCheatPanel cheats;
-    size_t cheats_first;
+    char cheats_query[64];
+    size_t cheats_matches;
+    size_t cheats_details;
+    uint32_t cheats_on, cheats_refused;
     NkUiId cheats_focus;                /* focus to give next frame, or 0 */
-    PlayerUiCheatsRow cheats_rows[PLAYER_UI_CHEATS_ROW_CAP];
-    char cheats_state[PLAYER_UI_CHEATS_ROW_CAP][NK_CHEATS_REASON_MAX + 64];
+    PlayerUiCheatsRow cheats_rows[NK_CHEATS_MAX_CHEATS];
     char cheats_lead[PLAYER_UI_CHEATS_LEAD_SIZE];
     char cheats_note[256];
     char cheats_status[NK_CHEATS_REASON_MAX + 96];
@@ -4955,57 +4958,48 @@ static void player_ui_cheats_status(PlayerUiNk *player, PlayerUiNoteKind kind, c
     (void)snprintf(player->cheats_status, sizeof(player->cheats_status), "%s", text);
 }
 
+static bool player_ui_contains(const char *text, const char *query);
+
+/* Only a new list or a new query needs a scan. The names live until the next panel load. */
+static void player_ui_cheats_filter(PlayerUiNk *player) {
+    player->cheats_matches = 0;
+    for (size_t i = 0; i < player->cheats.count; ++i) {
+        NkCheatInfo info;
+        if (nk_cheats_info(player->cheats.set, i, &info) &&
+            player_ui_contains(info.name, player->cheats_query)) {
+            player->cheats_rows[player->cheats_matches++] = (PlayerUiCheatsRow){
+                info.name, info.note, info.reason, info.refused_line, info.max_bytes,
+                (uint16_t)i, info.state != NK_CHEAT_OFF};
+        }
+    }
+    nk_cheat_panel_counts(&player->cheats, &player->cheats_on, &player->cheats_refused);
+}
+
 /* Reads the list for the title as a launch would read it. The title page's count is read
    again once the panel closes, since the panel may have changed it. */
 static void player_ui_open_cheats(PlayerUiNk *player, const PlayerApp *app, int index) {
     char root[NK_MAX_PATH];
     nk_cheat_panel_close(&player->cheats);
-    player->cheats_first = 0u;
+    player->cheats_query[0] = '\0';
+    player->cheats_details = 0;
     player->cheats_label_stale = true;
     player_ui_cheats_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
     if (!nk_platform_get_app_data_dir(root, sizeof(root)) ||
         !nk_cheat_panel_open(&player->cheats, root, app->games[index].disc_id)) {
         player_ui_cheats_status(player, PLAYER_UI_NOTE_WARNING, NK_UI_STR(ADAPTER_CHEATS_NO_FOLDER));
     }
+    player_ui_cheats_filter(player);
     player->cheats_focus = PLAYER_UI_ID_CHEATS_SWITCH;
 }
 
-static size_t player_ui_cheats_page_rows(const PlayerUiNk *player) {
-    size_t rows = player->cheats.count > player->cheats_first
-        ? player->cheats.count - player->cheats_first : 0u;
-    return rows > PLAYER_UI_CHEATS_ROW_CAP ? PLAYER_UI_CHEATS_ROW_CAP : rows;
-}
-
-/* The panel's model for this frame: the page's rows with each cheat's state in words, which
-   file the list is from, and what a launch will apply. */
 static void player_ui_cheats_fill(PlayerUiNk *player, const PlayerApp *app, PlayerUiCheatsModel *model) {
-    const size_t shown = player_ui_cheats_page_rows(player);
     const bool cheats_on = app->settings.cheats || app->cheats_session;
-    uint32_t on = 0u, refused = 0u;
-    for (size_t i = 0u; i < shown; ++i) {
-        PlayerUiCheatsRow *row = &player->cheats_rows[i];
-        NkCheatInfo info;
-        memset(row, 0, sizeof(*row));
-        player->cheats_state[i][0] = '\0';
-        if (!nk_cheats_info(player->cheats.set, player->cheats_first + i, &info)) continue;
-        row->name = info.name;
-        row->on = info.state != NK_CHEAT_OFF;
-        row->can_turn_on = info.refused_line == 0u;
-        if (info.refused_line != 0u) {
-            row->state = row->on ? NK_UI_STR(ADAPTER_CHEATS_ROW_ON_CANNOT_RUN)
-                                 : NK_UI_STR(ADAPTER_CHEATS_ROW_CANNOT_RUN);
-            (void)snprintf(player->cheats_state[i], sizeof(player->cheats_state[i]),
-                           NK_UI_STR(ADAPTER_CHEATS_ROW_REASON_FORMAT),
-                           (unsigned long)info.refused_line, info.reason);
-            row->reason = player->cheats_state[i];
-        } else {
-            row->state = row->on ? NK_UI_STR(ADAPTER_CHEATS_ROW_ON) : NK_UI_STR(ADAPTER_CHEATS_ROW_OFF);
-        }
-    }
+    const uint32_t on = player->cheats_on, refused = player->cheats_refused;
     model->switch_on = app->settings.cheats;
     model->rows = player->cheats_rows;
-    model->row_count = shown;
-    model->first_row = player->cheats_first;
+    model->row_count = player->cheats_matches;
+    model->query = player->cheats_query;
+    model->details = player->cheats_details;
     model->total = player->cheats.count;
     model->problem = player->cheats.problem;
     model->status = player->cheats_status;
@@ -5026,7 +5020,6 @@ static void player_ui_cheats_fill(PlayerUiNk *player, const PlayerApp *app, Play
                                     true, player_ui_nk_host());
     }
     model->lead = player->cheats_lead;
-    nk_cheat_panel_counts(&player->cheats, &on, &refused);
     model->note_kind = PLAYER_UI_NOTE_NEUTRAL;
     if (app->cheats_session && app->cheats_session_file[0]) {
         (void)snprintf(player->cheats_note, sizeof(player->cheats_note), "%s",
@@ -5053,33 +5046,38 @@ static void player_ui_cheats_fill(PlayerUiNk *player, const PlayerApp *app, Play
 static void player_ui_cheats_op(PlayerUiNk *player, PlayerApp *app, unsigned op) {
     if (op == PLAYER_UI_CHEATS_SWITCH) {
         player_app_toggle_cheats(app);
-    } else if (op == PLAYER_UI_CHEATS_PREVIOUS) {
-        player->cheats_first = player->cheats_first > PLAYER_UI_CHEATS_ROW_CAP
-            ? player->cheats_first - PLAYER_UI_CHEATS_ROW_CAP : 0u;
-        player->cheats_focus = player->cheats_first > 0u ? PLAYER_UI_ID_CHEATS_PREVIOUS
-                                                         : PLAYER_UI_ID_CHEATS_NEXT;
-    } else if (op == PLAYER_UI_CHEATS_NEXT) {
-        if (player->cheats_first + PLAYER_UI_CHEATS_ROW_CAP < player->cheats.count) {
-            player->cheats_first += PLAYER_UI_CHEATS_ROW_CAP;
+    } else if (op == PLAYER_UI_CHEATS_CLEAR) {
+        player->cheats_query[0] = '\0';
+        player_ui_cheats_filter(player);
+        player->cheats_focus = PLAYER_UI_ID_CHEATS_SEARCH;
+        nk_ui_scroll_to(player->ui, FLOW_ID_ROWS, 0);
+    } else if (op >= PLAYER_UI_CHEATS_INFO_BASE) {
+        size_t row = op - PLAYER_UI_CHEATS_INFO_BASE;
+        if (row < player->cheats_matches) {
+            player->cheats_details = row + 1;
+            player->cheats_focus = PLAYER_UI_ID_CHEATS_BACK;
         }
-        player->cheats_focus = player->cheats_first + PLAYER_UI_CHEATS_ROW_CAP < player->cheats.count
-            ? PLAYER_UI_ID_CHEATS_NEXT : PLAYER_UI_ID_CHEATS_PREVIOUS;
-    } else if (op >= PLAYER_UI_CHEATS_ROW_BASE) {
-        const size_t row = (size_t)(op - PLAYER_UI_CHEATS_ROW_BASE);
-        if (row < player_ui_cheats_page_rows(player)) {
-            const size_t cheat = player->cheats_first + row;
-            const bool turn_on = player->cheats.on[cheat] == 0u;
-            char error[NK_CHEATS_REASON_MAX + 96];
-            if (nk_cheat_panel_set(&player->cheats, cheat, turn_on, error, sizeof(error))) {
-                player_ui_cheats_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
-                player_dev_log_add(app, "cheats", "%s: cheat %lu turned %s", player->title_game.disc_id,
-                                   (unsigned long)(cheat + 1u), turn_on ? "on" : "off");
-            } else {
+    } else {
+        char error[NK_CHEATS_REASON_MAX + 96];
+        if (op == PLAYER_UI_CHEATS_ALL_OFF) {
+            if (!nk_cheat_panel_all_off(&player->cheats, error, sizeof(error))) {
                 player_ui_cheats_status(player, PLAYER_UI_NOTE_WARNING, error);
+                return;
             }
-            /* A list that got shorter under the panel (the file was edited) keeps a page. */
-            if (player->cheats_first >= player->cheats.count) player->cheats_first = 0u;
+            player_dev_log_add(app, "cheats", "%s: all cheats turned off", player->title_game.disc_id);
+        } else {
+            const size_t cheat = op - PLAYER_UI_CHEATS_ROW_BASE;
+            if (cheat >= player->cheats.count) return;
+            const bool turn_on = !player->cheats.on[cheat];
+            if (!nk_cheat_panel_set(&player->cheats, cheat, turn_on, error, sizeof(error))) {
+                player_ui_cheats_status(player, PLAYER_UI_NOTE_WARNING, error);
+                return;
+            }
+            player_dev_log_add(app, "cheats", "%s: cheat %lu turned %s", player->title_game.disc_id,
+                               (unsigned long)(cheat + 1u), turn_on ? "on" : "off");
         }
+        player_ui_cheats_filter(player);
+        player_ui_cheats_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
     }
 }
 
@@ -5919,6 +5917,7 @@ static void player_ui_nickname_open(PlayerUiNk *player, bool first_launch, bool 
     player->nickname_is_ra_user = false;
     player->nickname_is_ra_password = false;
     player->nickname_is_steam_key = false;
+    player->nickname_is_cheat_search = false;
     player->nickname_is_steam_text = false;
     player->nickname_refused = false;
     player->nickname_paste = UI_KEYBOARD_PASTE_WHOLE;
@@ -5995,6 +5994,7 @@ static void player_ui_nickname_close(PlayerUiNk *player) {
     player->nickname_is_ra_user = false;
     player->nickname_is_ra_password = false;
     player->nickname_is_steam_key = false;
+    player->nickname_is_cheat_search = false;
     player->nickname_is_steam_text = false;
     player->nickname_refused = false;
     player->nickname_paste = UI_KEYBOARD_PASTE_WHOLE;
@@ -6353,6 +6353,9 @@ static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, boo
             if (translated[i].down) player->library_menu = false;
         } else if (translated[i].type == NK_UI_EV_BACK && player_ui_nk_find_open(player)) {
             if (translated[i].down) player_ui_find_close(player);
+        } else if (translated[i].type == NK_UI_EV_BACK &&
+                   nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_CHEATS && player->cheats_details) {
+            if (translated[i].down) nk_ui_push_event(player->ui, &translated[i]);
         } else if (translated[i].type == NK_UI_EV_BACK &&
                    nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_SAVES &&
                    (player->saves_ask != PLAYER_UI_SAVES_ASK_NONE || player->saves_job != NULL)) {
@@ -8226,6 +8229,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         unsigned part = 0;
         if (app->active_view == VIEW_SETTINGS) part = player->settings_section;
         else if (!flow && route == PLAYER_UI_ROUTE_TITLE) part = player->game_page;
+        else if (!flow && route == PLAYER_UI_ROUTE_CHEATS) part = player->cheats_details != 0;
         else if (!flow && route == PLAYER_UI_ROUTE_LIBRARY)
             part = player->library_menu ? 1 : player->library_filters ? 2 : player->find_open ? 3 : 0;
         unsigned screen = flow * (PLAYER_UI_ROUTE_ONLINE_UPDATE + 1u) + route;
@@ -8482,9 +8486,10 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         model.ra_username_mode = player->nickname_is_ra_user;
         model.ra_password_mode = player->nickname_is_ra_password;
         model.steam_key_mode = player->nickname_is_steam_key;
+        model.cheat_search = player->nickname_is_cheat_search;
         model.steam_text_mode = player->nickname_is_steam_text;
         model.keyboard = &player->nickname_keyboard;
-        model.current = player->nickname_is_ra_user || player->nickname_is_ra_password ||
+        model.current = model.cheat_search || player->nickname_is_ra_user || player->nickname_is_ra_password ||
                                 player->nickname_is_steam_key || player->nickname_is_steam_text
                             ? NULL
                         : player->nickname_is_port ? player->settings_online_play_port
@@ -8519,6 +8524,14 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             /* PASTE keeps the focus on itself, so a controller can press it again. */
             player_ui_nickname_paste(player);
             player->nickname_focus = 0u;
+            action.kind = PLAYER_UI_ACTION_NONE;
+        } else if (action.kind == PLAYER_UI_ACTION_NICKNAME && model.cheat_search) {
+            if ((unsigned)action.primary == PLAYER_UI_NICKNAME_SAVE) {
+                player_ui_nickname_trimmed(player->nickname_text, player->cheats_query,
+                                           sizeof(player->cheats_query));
+                player_ui_cheats_filter(player);
+            }
+            player_ui_nickname_close(player);
             action.kind = PLAYER_UI_ACTION_NONE;
         } else if (action.kind == PLAYER_UI_ACTION_NICKNAME &&
                    (player->nickname_is_steam_key || player->nickname_is_steam_text)) {
@@ -9919,7 +9932,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         } else {
             PlayerUiCheatsModel model;
             if (player->cheats_focus != 0u) {
-                nk_ui_focus(player->ui, player->cheats_focus);
+                nk_ui_focus_return(player->ui, player->cheats_focus);
                 player->cheats_focus = 0u;
             }
             memset(&model, 0, sizeof(model));
@@ -9930,10 +9943,24 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.logical_height = scale.logical_h;
             action = player_ui_screen_cheats(player->ui, &model);
             if (action.kind == PLAYER_UI_ACTION_BACK) {
-                (void)nk_ui_router_pop(player->router);
+                if (model.details) {
+                    player->cheats_focus = PLAYER_UI_ID_CHEATS_INFO_BASE + (NkUiId)(model.details - 1);
+                    player->cheats_details = 0;
+                } else {
+                    (void)nk_ui_router_pop(player->router);
+                }
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_CHEATS) {
-                player_ui_cheats_op(player, app, (unsigned)action.primary);
+                if ((unsigned)action.primary == PLAYER_UI_CHEATS_SEARCH) {
+                    player_ui_nickname_open(player, false, false);
+                    player->nickname_is_cheat_search = true;
+                    player->nickname_return_focus = PLAYER_UI_ID_CHEATS_SEARCH;
+                    ui_keyboard_init(&player->nickname_keyboard, player->nickname_text,
+                                     sizeof(player->cheats_query) - 1u, player_ui_find_accepts, NULL);
+                    snprintf(player->nickname_text, sizeof(player->nickname_text), "%s", player->cheats_query);
+                } else {
+                    player_ui_cheats_op(player, app, (unsigned)action.primary);
+                }
                 action.kind = PLAYER_UI_ACTION_NONE;
             }
         }

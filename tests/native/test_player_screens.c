@@ -2135,19 +2135,17 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
     }
     if (which == FLOW_PAGE_CHEATS || which == FLOW_PAGE_CHEATS_OFF ||
         which == FLOW_PAGE_CHEATS_NONE) {
-        /* #2639: a full page of made-up cheats in every state a row has, with Previous and
-           Next, the note of what a launch applies and a refused change; the same list with
+        /* #2639: made-up cheats in every state a row has, the note of what a launch applies and a refused change; the same list with
            the Cheats setting off; and a game with no cheat file. */
-        static const PlayerUiCheatsRow rows[PLAYER_UI_CHEATS_ROW_CAP] = {
-            {"Synthetic counter stays full", "On", NULL, true, true},
-            {"Synthetic timer stops", "Off", NULL, false, true},
-            {"Synthetic patch", "Cannot run",
-             "Line 14 of the file is code type 0xA (PPSSPP's vibration and shader codes), which is "
-             "not supported.", false, false},
-            {"Synthetic table fill", "On, cannot run",
-             "Line 22 of the file would bring what the file's cheats do in one frame past the limit "
-             "(16384 writes, 1048576 bytes, 16384 codes); turn another cheat off to use this one.",
-             true, false}
+        static const PlayerUiCheatsRow rows[4u] = {
+            {"Synthetic counter stays full", "Keep the counter at ten.", "", 0, 2, 0, true},
+            {"Synthetic timer stops", "", "", 0, 1, 1, false},
+            {"Synthetic patch", "", "is code type 0xA (PPSSPP's vibration and shader codes), which is "
+             "not supported", 14, 0, 2, false},
+            {"Synthetic table fill", "",
+             "would bring what the file's cheats do in one frame past the limit "
+             "(16384 writes, 1048576 bytes, 16384 codes); turn another cheat off to use this one",
+             22, 0, 3, true}
         };
         PlayerUiCheatsModel cheats;
         memset(&cheats, 0, sizeof(cheats));
@@ -2163,9 +2161,8 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
             cheats.lead = "From your file cheats/TEST00001.ini. A change applies the next time the game "
                           "starts.";
             cheats.rows = rows;
-            cheats.row_count = PLAYER_UI_CHEATS_ROW_CAP;
-            cheats.first_row = 4u;
-            cheats.total = 12u;
+            cheats.row_count = 4u;
+            cheats.total = 4u;
             if (which == FLOW_PAGE_CHEATS) {
                 cheats.note = "Cheats on for this game: 1, and 1 more that cannot run. The game shows a "
                               "marker while they apply.";
@@ -19969,6 +19966,7 @@ static void test_settings_switch_slides(int w, int h, int pct) {
    list controls (#1731) brought the card to its full scroll height, the
    Cheats and Achievements rows, measured after #5548 made the Cheats sentence shorter, and
    Settings > Online, whose rows moved down one row when Go offline came first (#4959).
+   The Cheats panel now measures the scrolling list with Search and a details button on each row.
    The probes used this file's flow cases and this selftest's flags (-O2: at -O0 one
    Enhanced card at 960x540/150% rounds a pixel differently), in device pixels (x0, y0, x1,
    y1); only the tops and bottoms are compared, since a switch reads ON or OFF where the button had a longer
@@ -20009,11 +20007,11 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_UPDATES, -1, 1280, 720, 100, 0x60000021u, 260, 149, 1020, 579},
     {FLOW_SETTINGS_BUILD_CACHE, -1, 1280, 720, 100, 0x00451Bu, 204, 246, 435, 290},
     {FLOW_SETTINGS_BUILD_CACHE, -1, 1280, 720, 100, 0x60000021u, 160, 80, 1120, 648},
-    {FLOW_PAGE_CHEATS, -1, 1280, 720, 100, 0x004461u, 308, 288, 428, 332},
-    {FLOW_PAGE_CHEATS, -1, 1280, 720, 100, 0x004470u, 871, 458, 958, 492},
-    {FLOW_PAGE_CHEATS, -1, 1280, 720, 100, 0x004471u, 879, 496, 958, 530},
-    {FLOW_PAGE_CHEATS, -1, 1280, 720, 100, 0x004472u, 879, 534, 958, 568},
-    {FLOW_PAGE_CHEATS, -1, 1280, 720, 100, 0x004473u, 871, 618, 958, 652},
+    {FLOW_PAGE_CHEATS, -1, 1280, 720, 100, 0x004461u, 308, 346, 439, 390},
+    {FLOW_PAGE_CHEATS, -1, 1280, 720, 100, 0x012000u, 807, 472, 890, 516},
+    {FLOW_PAGE_CHEATS, -1, 1280, 720, 100, 0x012001u, 807, 524, 890, 568},
+    {FLOW_PAGE_CHEATS, -1, 1280, 720, 100, 0x012002u, 807, 576, 890, 620},
+    {FLOW_PAGE_CHEATS, -1, 1280, 720, 100, 0x012003u, 807, 628, 890, 672},
     {FLOW_PAGE_CHEATS, -1, 1280, 720, 100, 0x60000021u, 280, 80, 1000, 648},
     {FLOW_DEVLOG, -1, 1280, 720, 100, 0x004704u, 216, 586, 429, 630},
     {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004543u, 124, 373, 771, 417},
@@ -20060,11 +20058,11 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_UPDATES, -1, 960, 540, 100, 0x60000021u, 195, 112, 765, 434},
     {FLOW_SETTINGS_BUILD_CACHE, -1, 960, 540, 100, 0x00451Bu, 153, 185, 332, 218},
     {FLOW_SETTINGS_BUILD_CACHE, -1, 960, 540, 100, 0x60000021u, 120, 60, 840, 486},
-    {FLOW_PAGE_CHEATS, -1, 960, 540, 100, 0x004461u, 231, 216, 324, 249},
-    {FLOW_PAGE_CHEATS, -1, 960, 540, 100, 0x004470u, 661, 344, 718, 369},
-    {FLOW_PAGE_CHEATS, -1, 960, 540, 100, 0x004471u, 666, 372, 719, 398},
-    {FLOW_PAGE_CHEATS, -1, 960, 540, 100, 0x004472u, 666, 401, 719, 426},
-    {FLOW_PAGE_CHEATS, -1, 960, 540, 100, 0x004473u, 661, 464, 719, 489},
+    {FLOW_PAGE_CHEATS, -1, 960, 540, 100, 0x004461u, 231, 260, 328, 293},
+    {FLOW_PAGE_CHEATS, -1, 960, 540, 100, 0x012000u, 606, 354, 667, 387},
+    {FLOW_PAGE_CHEATS, -1, 960, 540, 100, 0x012001u, 606, 393, 667, 426},
+    {FLOW_PAGE_CHEATS, -1, 960, 540, 100, 0x012002u, 606, 432, 667, 465},
+    {FLOW_PAGE_CHEATS, -1, 960, 540, 100, 0x012003u, 606, 471, 667, 504},
     {FLOW_PAGE_CHEATS, -1, 960, 540, 100, 0x60000021u, 210, 60, 750, 486},
     {FLOW_DEVLOG, -1, 960, 540, 100, 0x004704u, 164, 440, 329, 473},
     {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004543u, 93, 279, 578, 312},
@@ -20111,11 +20109,11 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_UPDATES, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_BUILD_CACHE, -1, 960, 540, 150, 0x00451Bu, 153, 241, 403, 274},
     {FLOW_SETTINGS_BUILD_CACHE, -1, 960, 540, 150, 0x60000021u, 120, 60, 840, 486},
-    {FLOW_PAGE_CHEATS, -1, 960, 540, 150, 0x004461u, 231, 289, 355, 322},
-    {FLOW_PAGE_CHEATS, -1, 960, 540, 150, 0x004470u, 633, 457, 718, 482},
-    {FLOW_PAGE_CHEATS, -1, 960, 540, 150, 0x004471u, 641, 485, 718, 511},
-    {FLOW_PAGE_CHEATS, -1, 960, 540, 150, 0x004472u, 641, 514, 718, 539},
-    {FLOW_PAGE_CHEATS, -1, 960, 540, 150, 0x004473u, 633, 617, 718, 643},
+    {FLOW_PAGE_CHEATS, -1, 960, 540, 150, 0x004461u, 231, 332, 353, 365},
+    {FLOW_PAGE_CHEATS, -1, 960, 540, 150, 0x012000u, 589, 474, 658, 507},
+    {FLOW_PAGE_CHEATS, -1, 960, 540, 150, 0x012001u, 589, 525, 658, 558},
+    {FLOW_PAGE_CHEATS, -1, 960, 540, 150, 0x012002u, 589, 577, 658, 610},
+    {FLOW_PAGE_CHEATS, -1, 960, 540, 150, 0x012003u, 589, 629, 658, 662},
     {FLOW_PAGE_CHEATS, -1, 960, 540, 150, 0x60000021u, 210, 60, 750, 486},
     {FLOW_DEVLOG, -1, 960, 540, 150, 0x004704u, 188, 440, 419, 473},
     {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004543u, 93, 325, 629, 363},
@@ -20162,11 +20160,11 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_UPDATES, -1, 640, 480, 150, 0x60000021u, 130, 69, 510, 415},
     {FLOW_SETTINGS_BUILD_CACHE, -1, 640, 480, 150, 0x00451Bu, 102, 161, 272, 183},
     {FLOW_SETTINGS_BUILD_CACHE, -1, 640, 480, 150, 0x60000021u, 80, 40, 560, 444},
-    {FLOW_PAGE_CHEATS, -1, 640, 480, 150, 0x004461u, 154, 193, 238, 215},
-    {FLOW_PAGE_CHEATS, -1, 640, 480, 150, 0x004470u, 427, 305, 479, 322},
-    {FLOW_PAGE_CHEATS, -1, 640, 480, 150, 0x004471u, 432, 324, 479, 341},
-    {FLOW_PAGE_CHEATS, -1, 640, 480, 150, 0x004472u, 432, 343, 479, 360},
-    {FLOW_PAGE_CHEATS, -1, 640, 480, 150, 0x004473u, 427, 412, 479, 429},
+    {FLOW_PAGE_CHEATS, -1, 640, 480, 150, 0x004461u, 154, 222, 235, 244},
+    {FLOW_PAGE_CHEATS, -1, 640, 480, 150, 0x012000u, 393, 316, 439, 338},
+    {FLOW_PAGE_CHEATS, -1, 640, 480, 150, 0x012001u, 393, 350, 439, 372},
+    {FLOW_PAGE_CHEATS, -1, 640, 480, 150, 0x012002u, 393, 385, 439, 407},
+    {FLOW_PAGE_CHEATS, -1, 640, 480, 150, 0x012003u, 393, 419, 439, 441},
     {FLOW_PAGE_CHEATS, -1, 640, 480, 150, 0x60000021u, 140, 40, 500, 444},
     {FLOW_DEVLOG, -1, 640, 480, 150, 0x004704u, 127, 413, 283, 435},
     {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004543u, 62, 213, 425, 238},
@@ -26162,10 +26160,9 @@ static PlayerUiAction activate_cheats_button(NkUiId id, const PlayerUiCheatsMode
     return result;
 }
 
-/* #5338: the next page of cheats reuses the rows' ids. Each switch there is at its own cheat's
-   end in the first frame, and a cheat switched on that page still slides. */
-static void test_cheats_page_turn_slides_nothing(void) {
-    PlayerUiCheatsRow rows[2][PLAYER_UI_CHEATS_ROW_CAP];
+/* #5338: a new match starts at its own end. Only toggling it slides the knob. */
+static void test_cheats_filter_slides_nothing(void) {
+    PlayerUiCheatsRow rows[2][4u];
     NkUiConfig config = {0};
     NkUiTextBackend text = screen_test_text_backend();
     PlayerUiCheatsModel cheats = {0};
@@ -26173,41 +26170,41 @@ static void test_cheats_page_turn_slides_nothing(void) {
     config.host = NK_UI_HOST_LAUNCHER;
     config.text = &text;
     NkUi *ui = screen_ui_create(&config);
-    CHECK(ui != NULL, "create the Cheats pages");
+    CHECK(ui != NULL, "create the Cheats list");
     if (ui == NULL) return;
     set_test_viewport(ui, 1280, 800);
-    for (size_t i = 0u; i < PLAYER_UI_CHEATS_ROW_CAP; ++i) {
+    for (size_t i = 0u; i < 4u; ++i) {
         const bool on = i % 2u == 0u;
-        rows[0][i] = (PlayerUiCheatsRow){"Synthetic cheat", on ? "On" : "Off", NULL, on, true};
-        rows[1][i] = (PlayerUiCheatsRow){"Synthetic cheat", on ? "Off" : "On", NULL, !on, true};
+        rows[0][i] = (PlayerUiCheatsRow){"Synthetic cheat", "", "", 0, 1, (uint16_t)i, on};
+        rows[1][i] = (PlayerUiCheatsRow){"Synthetic cheat", "", "", 0, 1, (uint16_t)(4 + i), !on};
     }
     cheats.title = "Synthetic Untested Fixture";
     cheats.switch_on = true;
-    cheats.row_count = PLAYER_UI_CHEATS_ROW_CAP;
-    cheats.total = 2u * PLAYER_UI_CHEATS_ROW_CAP;
+    cheats.row_count = 4u;
+    cheats.total = 2u * 4u;
     cheats.logical_width = 1280.0f;
     cheats.logical_height = 800.0f;
-    for (size_t page = 0u; page < 3u; ++page) {   /* the first page, Next, Previous */
+    for (size_t page = 0u; page < 3u; ++page) {   /* change the filter and change it back */
         cheats.rows = rows[page % 2u];
-        cheats.first_row = page % 2u * PLAYER_UI_CHEATS_ROW_CAP;
+        cheats.query = page % 2u ? "second" : "first";
         nk_ui_begin(ui, 1.0 + (double)page);
         (void)player_ui_screen_cheats(ui, &cheats);
         draw = end_frame(ui);
-        for (size_t i = 0u; i < PLAYER_UI_CHEATS_ROW_CAP; ++i) {
-            check_switch(draw, (NkUiId)(PLAYER_UI_ID_CHEATS_ROW_BASE + (NkUiId)i), cheats.rows[i].on, false,
+        for (size_t i = 0u; i < 4u; ++i) {
+            check_switch(draw, (NkUiId)(PLAYER_UI_ID_CHEATS_ROW_BASE + cheats.rows[i].index), cheats.rows[i].on, false,
                          nk_ui_density(ui));
         }
         /* The first frame of the page can move the focus ring, so motion is asked a frame later. */
         nk_ui_begin(ui, 1.5 + (double)page);
         (void)player_ui_screen_cheats(ui, &cheats);
         (void)end_frame(ui);
-        CHECK(!nk_ui_in_motion(ui), "a turned page rests");
+        CHECK(!nk_ui_in_motion(ui), "the filtered list rests");
     }
     rows[0][0].on = false;
     nk_ui_begin(ui, 4.0);
     (void)player_ui_screen_cheats(ui, &cheats);
     (void)end_frame(ui);
-    CHECK(nk_ui_in_motion(ui), "a cheat switched on its page slides");
+    CHECK(nk_ui_in_motion(ui), "a switched cheat slides");
     nk_ui_destroy(ui);
 }
 
@@ -26221,12 +26218,11 @@ static unsigned cheats_op(PlayerUiAction action) {
 static void test_cheats_panel(void) {
     static char dump[CASE_DUMP_CAP];
     static const PlayerUiCheatsRow rows[] = {
-        {"Synthetic counter stays full", "On", NULL, true, true},
-        {"Synthetic timer stops", "Off", NULL, false, true},
-        {"Synthetic patch", "Cannot run",
-         "Line 14 of the file is code type 0xA (PPSSPP's vibration and shader codes), which is not "
-         "supported.", false, false},
-        {"Synthetic table fill", "On, cannot run", "Line 22 of the file has no code lines.", true, false}
+        {"Synthetic counter stays full", "Keep the counter at ten.", "", 0, 2, 0, true},
+        {"Synthetic timer stops", "", "", 0, 1, 1, false},
+        {"Synthetic patch", "", "is code type 0xA (PPSSPP's vibration and shader codes), which is "
+             "not supported", 14, 0, 2, false},
+        {"Synthetic table fill", "", "has no code lines", 22, 0, 3, true}
     };
     NkUiConfig config;
     NkUi *ui;
@@ -26261,16 +26257,15 @@ static void test_cheats_panel(void) {
           "the panel names the game, the file and the Cheats setting");
     CHECK(strstr(dump, "Synthetic counter stays full") != NULL && strstr(dump, "Synthetic timer stops") != NULL &&
               strstr(dump, "\"OFF\"") != NULL && strstr(dump, "\"ON\"") != NULL &&
-              strstr(dump, "Cheats 1-4 of 4") != NULL,
+              strstr(dump, "(i)") != NULL,
           "the panel lists each cheat with a switch for it");
     CHECK(strstr(dump, "Cannot run") != NULL && strstr(dump, "On, cannot run") != NULL &&
-              strstr(dump, "Line 14 of the file is code type 0xA") != NULL &&
-              strstr(dump, "Line 22 of the file has no code lines.") != NULL,
-          "a cheat that cannot run says so in words, with the file's line and the reason");
+              !strstr(dump, "Line 14") && !strstr(dump, "Keep the counter at ten."),
+          "the refusal is visible and the details wait for (i)");
     CHECK(strstr(dump, "Cheats on for this game: 1, and 1 more that cannot run.") != NULL,
           "the note says what a launch applies while a cheat is on");
     CHECK(strstr(dump, "\"Previous\"") == NULL && strstr(dump, "\"Next\"") == NULL,
-          "one page of cheats offers no Previous or Next");
+          "a short list offers no Previous or Next");
     action = activate_cheats_button(PLAYER_UI_ID_CHEATS_SWITCH, &cheats);
     CHECK(cheats_op(action) == PLAYER_UI_CHEATS_SWITCH && action.title_index == 2u,
           "the Cheats switch asks for the setting, for this game's panel");
@@ -26286,20 +26281,121 @@ static void test_cheats_panel(void) {
     action = activate_cheats_button(PLAYER_UI_ID_CHEATS_BACK, &cheats);
     CHECK(action.kind == PLAYER_UI_ACTION_BACK, "Back leaves the panel");
 
-    /* A middle page of a longer list: both page buttons, each asking for its page. */
-    cheats.first_row = 4u;
-    cheats.total = 12u;
-    nk_ui_begin(ui, 0.0);
-    (void)player_ui_screen_cheats(ui, &cheats);
-    (void)end_frame(ui);
-    (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "Cheats 5-8 of 12") != NULL && strstr(dump, "\"Previous\"") != NULL &&
-              strstr(dump, "\"Next\"") != NULL,
-          "a middle page says which cheats it shows and offers both pages");
-    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_PREVIOUS, &cheats);
-    CHECK(cheats_op(action) == PLAYER_UI_CHEATS_PREVIOUS, "Previous asks for the page before");
-    action = activate_cheats_button(PLAYER_UI_ID_CHEATS_NEXT, &cheats);
-    CHECK(cheats_op(action) == PLAYER_UI_CHEATS_NEXT, "Next asks for the page after");
+    {
+        static PlayerUiCheatsRow many[500];
+        for (size_t i = 0; i < 500; ++i) {
+            many[i] = rows[1];
+            many[i].index = (uint16_t)i;
+        }
+        many[4].name = "Fifth cheat";
+        cheats.rows = many;
+        cheats.row_count = cheats.total = 500;
+        nk_ui_begin(ui, 0.1);
+        (void)player_ui_screen_cheats(ui, &cheats);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(strstr(dump, "Fifth cheat") != NULL, "the fifth cheat needs no page turn");
+        CHECK(!strstr(dump, "Next"), "a long list has no Next button");
+        CHECK(strstr(dump, "Search") != NULL, "search above the cheats");
+        CHECK(strstr(dump, "Turn all off") != NULL, "one button clears every choice");
+        CHECK(strstr(dump, "(i)") != NULL, "a cheat has a details button");
+        NkUiRect rect;
+        NkUiScrollState scroll;
+        CHECK(!nk_ui_element_rect(ui, PLAYER_UI_ID_CHEATS_ROW_BASE + 250u, &rect),
+              "the middle of the list has no layout at the top");
+        CHECK(nk_ui_scroll_state(ui, FLOW_ID_ROWS, &scroll) && scroll.max_offset > 20000,
+              "one scroll covers 500 cheats");
+        nk_ui_focus(ui, PLAYER_UI_ID_CHEATS_BACK);
+        for (size_t i = 0; i < 500; ++i) {
+            push_nav(ui, NK_UI_DIR_DOWN);
+            for (int frame = 0; frame < 3; ++frame) {
+                nk_ui_begin(ui, 1 + i + frame * .1);
+                (void)player_ui_screen_cheats(ui, &cheats);
+                (void)end_frame(ui);
+            }
+            if (nk_ui_focused(ui) != PLAYER_UI_ID_CHEATS_ROW_BASE + i) {
+                fprintf(stderr, "Cheat %zu reached %x\n", i, (unsigned)nk_ui_focused(ui));
+                CHECK(false, "Down reaches every cheat in order");
+                break;
+            }
+        }
+        push_nav(ui, NK_UI_DIR_RIGHT);
+        nk_ui_begin(ui, 501);
+        (void)player_ui_screen_cheats(ui, &cheats);
+        (void)end_frame(ui);
+        CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_CHEATS_INFO_BASE + 499u,
+              "Right reaches the last cheat's details");
+        CHECK(!nk_ui_element_rect(ui, PLAYER_UI_ID_CHEATS_ROW_BASE, &rect),
+              "the first row is gone at the bottom");
+        for (int finger = 0; finger <= 1; ++finger) {
+            const NkUiId id = PLAYER_UI_ID_CHEATS_INFO_BASE + 499u;
+            CHECK(nk_ui_element_rect(ui, id, &rect), "last details target is laid out");
+            for (int down = 1; down >= 0; --down) {
+                push_layout_pointer(ui, rect.x + rect.w / 2, rect.y + rect.h / 2, down, finger, false);
+                nk_ui_begin(ui, 503 + finger - .1 * down);
+                action = player_ui_screen_cheats(ui, &cheats);
+                (void)end_frame(ui);
+                CHECK(cheats_op(action) == (down ? 0 : PLAYER_UI_CHEATS_INFO_BASE + 499),
+                      "mouse and finger open the last details only on release");
+            }
+        }
+        cheats.details = 500;
+        nk_ui_open_page(ui);
+        nk_ui_focus_return(ui, PLAYER_UI_ID_CHEATS_BACK);
+        nk_ui_begin(ui, 505);
+        (void)player_ui_screen_cheats(ui, &cheats);
+        (void)end_frame(ui);
+        cheats.details = 0;
+        nk_ui_open_page(ui);
+        nk_ui_focus_return(ui, PLAYER_UI_ID_CHEATS_INFO_BASE + 499u);
+        for (int frame = 0; frame < 4; ++frame) {
+            nk_ui_begin(ui, 506 + frame);
+            (void)player_ui_screen_cheats(ui, &cheats);
+            (void)end_frame(ui);
+        }
+        CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_CHEATS_INFO_BASE + 499u &&
+                  nk_ui_scroll_state(ui, FLOW_ID_ROWS, &scroll) && scroll.offset > 20000,
+              "Back restores the last details button in view");
+        cheats.rows = many + 499;
+        cheats.row_count = 1;
+        cheats.query = "timer";
+        CHECK(cheats_op(activate_cheats_button(PLAYER_UI_ID_CHEATS_ROW_BASE + 499u, &cheats)) ==
+                  PLAYER_UI_CHEATS_ROW_BASE + 499u, "a match asks for its file index");
+        CHECK(cheats_op(activate_cheats_button(PLAYER_UI_ID_CHEATS_CLEAR, &cheats)) ==
+                  PLAYER_UI_CHEATS_CLEAR, "Clear removes the filter");
+        cheats.row_count = 0;
+        nk_ui_begin(ui, 510);
+        (void)player_ui_screen_cheats(ui, &cheats);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(strstr(dump, "No cheats match.") && !strstr(dump, "Synthetic timer stops"),
+              "no matches is distinct from no file");
+        CHECK(cheats_op(activate_cheats_button(PLAYER_UI_ID_CHEATS_ALL_OFF, &cheats)) ==
+                  PLAYER_UI_CHEATS_ALL_OFF, "all off still reaches hidden entries");
+        cheats.query = NULL;
+        cheats.rows = rows;
+        cheats.row_count = cheats.total = 4u;
+    }
+
+    CHECK(cheats_op(activate_cheats_button(PLAYER_UI_ID_CHEATS_SEARCH, &cheats)) == PLAYER_UI_CHEATS_SEARCH,
+          "Search opens the editor");
+    CHECK(cheats_op(activate_cheats_button(PLAYER_UI_ID_CHEATS_ALL_OFF, &cheats)) == PLAYER_UI_CHEATS_ALL_OFF,
+          "Turn all off asks for the game");
+    const char *lines[] = {"Keep the counter at ten.", "Can write one byte per frame.",
+                           "Line 14 of the file is code type 0xA", "Line 22 of the file has no code lines."};
+    for (size_t i = 0; i < 4; ++i) {
+        action = activate_cheats_button(PLAYER_UI_ID_CHEATS_INFO_BASE + (NkUiId)i, &cheats);
+        CHECK(cheats_op(action) == PLAYER_UI_CHEATS_INFO_BASE + i, "each (i) asks for its own details");
+        cheats.details = i + 1;
+        nk_ui_begin(ui, 0.2);
+        (void)player_ui_screen_cheats(ui, &cheats);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(strstr(dump, lines[i]) != NULL, "details give the note, effect or reason");
+        CHECK(activate_cheats_button(PLAYER_UI_ID_CHEATS_BACK, &cheats).kind == PLAYER_UI_ACTION_BACK,
+              "Back leaves details");
+        cheats.details = 0;
+    }
 
     /* The setting off: the switch says so, and so does the note. No file: no list. */
     cheats.switch_on = false;
@@ -26313,7 +26409,6 @@ static void test_cheats_panel(void) {
           "with the setting off the panel says nothing here applies");
     cheats.rows = NULL;
     cheats.row_count = 0u;
-    cheats.first_row = 0u;
     cheats.total = 0u;
     cheats.lead = "No cheats for this game yet.";
     cheats.problem = "The saved choices for this game cannot be used.";
@@ -26335,17 +26430,41 @@ static void test_cheats_panel(void) {
             CHECK(flow_case_fits(cases[i], 960, 540, dump, sizeof(dump)),
                   "the Cheats panel, full, off and empty, fits the 960 x 540 minimum window");
         }
-        /* At the minimum window a page of four rows, each in a different state, with a refused
-           change above them, is taller than the card: PREVIOUS and NEXT sit beside the count,
-           above the list, and every row's switch is on screen before any scroll; the last
-           row's three-line reason is reached by scrolling the card. */
-        CHECK(flow_case_shows_whole(FLOW_PAGE_CHEATS, 960, 540, "Previous") &&
-                  flow_case_shows_whole(FLOW_PAGE_CHEATS, 960, 540, "Next") &&
-                  flow_case_shows_whole(FLOW_PAGE_CHEATS, 960, 540, "On, cannot run"),
-              "at 960 x 540 the page buttons and the last row's state and switch are on screen");
-        CHECK(flow_case_scrolled_shows_whole(FLOW_PAGE_CHEATS, 960, 540,
-                                             "turn another cheat off to use this one."),
-              "at 960 x 540 the longest reason is shown whole once the card is scrolled");
+        const int saved = g_flow_text_size_pct;
+        g_flow_compact = true;
+        for (int pct = 100; pct <= 150; pct += 50) {
+            g_flow_text_size_pct = pct;
+            CHECK(flow_case_fits(FLOW_PAGE_CHEATS, 390, 844, dump, sizeof(dump)), "upright cheats fit");
+            CHECK(flow_case_fits(FLOW_PAGE_CHEATS, 960, 544, dump, sizeof(dump)), "handheld cheats fit");
+        }
+        CHECK(title_page_move(FLOW_PAGE_CHEATS, 960, 544, 150, PLAYER_UI_ID_CHEATS_SWITCH, NK_UI_DIR_DOWN)
+                  == PLAYER_UI_ID_CHEATS_ROW_BASE, "Down reaches the list under a long warning");
+        (void)flow_case_layout(FLOW_PAGE_CHEATS, 390, 844, &ui);
+        if (ui) {
+            NkUiViewport viewport = flow_viewport(390, 844);
+            NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+            NkUiScrollState card;
+            g_flow_width = scale.logical_w;
+            g_flow_height = scale.logical_h;
+            for (int down = 1; down >= 0; --down) {
+                enhanced_push(ui, NK_UI_EV_PAGE, down ? NK_UI_DIR_RIGHT : NK_UI_DIR_LEFT, 0, 0);
+                for (int frame = 0; frame < 3; ++frame) {
+                    nk_ui_begin(ui, 0);
+                    (void)draw_flow_case(ui, FLOW_PAGE_CHEATS);
+                    (void)end_frame(ui);
+                }
+                CHECK(nk_ui_scroll_state(ui, FLOW_ID_CARD, &card) && (down ? card.offset > 0 : card.offset == 0),
+                      "Page Down reveals the list and Page Up brings Search back");
+            }
+            nk_ui_destroy(ui);
+            g_flow_width = 1280;
+            g_flow_height = 800;
+        }
+        g_flow_text_size_pct = saved;
+        g_flow_compact = false;
+        CHECK(flow_case_shows_whole(FLOW_PAGE_CHEATS, 960, 540, "Search") &&
+                  flow_case_shows_whole(FLOW_PAGE_CHEATS, 960, 540, "Turn all off"),
+              "at 960 x 540 the list controls are on screen");
     }
 }
 
@@ -32136,7 +32255,7 @@ int main(int argc, char **argv) {
     test_saves_long_status_wraps();
     test_saves_steps_are_readable();
     test_cheats_panel();
-    test_cheats_page_turn_slides_nothing();
+    test_cheats_filter_slides_nothing();
     test_cheats_lead_bounds_the_file_name();
     test_saves_back_answers_the_question();
     test_update_page_folder_and_error_text();

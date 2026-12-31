@@ -373,13 +373,15 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                          nk_ui_begin_container(ui, FLOW_ID_FIT, &intro, NULL);
     const bool row = compact && nk_ui_begin_container(ui, FLOW_ID_ROWS, &heading, NULL);
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND,
-                     model->ra_username_mode || model->ra_password_mode ? NK_UI_STR(FORM_RETROACHIEVEMENTS)
+                     model->cheat_search ? NK_UI_STR(TITLE_CHEATS)
+                     : model->ra_username_mode || model->ra_password_mode ? NK_UI_STR(FORM_RETROACHIEVEMENTS)
                      : model->steam_key_mode || model->steam_text_mode ? NK_UI_STR(STEAM_ART_TITLE)
                      : model->local_play_mode ? NK_UI_STR(FORM_LOCAL_PLAY)
                      : model->server_mode || model->port_mode ? NK_UI_STR(SETTINGS_ONLINE_PLAY) : NK_UI_STR(FORM_NICKNAME),
                      theme->info);
     nk_ui_text_role(ui, FLOW_ID_TITLE,
-                    model->ra_username_mode ? NK_UI_STR(FORM_USERNAME)
+                    model->cheat_search ? NK_UI_STR(STEAM_ART_SEARCH)
+                    : model->ra_username_mode ? NK_UI_STR(FORM_USERNAME)
                     : model->ra_password_mode ? NK_UI_STR(FORM_PASSWORD)
                     : model->steam_key_mode ? NK_UI_STR(SETTINGS_STEAM_ART_KEY)
                     : model->steam_text_mode ? NK_UI_STR(STEAM_ART_TEXT)
@@ -392,7 +394,8 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                     NK_UI_TYPE_TITLE, theme->paper);
     if (row) nk_ui_end_container(ui);
     nk_ui_text_role(ui, FLOW_ID_LEAD,
-                    model->ra_username_mode
+                    model->cheat_search ? NK_UI_STR(REMOVE_CHEATS_HELP)
+                    : model->ra_username_mode
                         ? NK_UI_STR(FORM_USERNAME_HELP)
                     : model->ra_password_mode
                         ? NK_UI_STR(FORM_PASSWORD_HELP)
@@ -445,7 +448,8 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
             } else {
                 (void)snprintf(shown, sizeof(shown), "%s",
                                safe_text(model->current,
-                                         model->ra_password_mode ? NK_UI_STR(FORM_TYPE_YOUR_PASSWORD)
+                                         model->cheat_search ? NK_UI_STR(WIZARD_NAME)
+                                         : model->ra_password_mode ? NK_UI_STR(FORM_TYPE_YOUR_PASSWORD)
                                          : model->ra_username_mode ? NK_UI_STR(FORM_TYPE_YOUR_USERNAME)
                                          : model->steam_key_mode ? NK_UI_STR(FORM_STEAM_KEY_TYPE)
                                          : model->steam_text_mode ? NK_UI_STR(FORM_STEAM_TEXT_TYPE)

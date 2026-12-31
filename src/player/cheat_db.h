@@ -199,6 +199,8 @@ void nk_cheat_panel_close(NkCheatPanel *panel);
  * place) and reads the list again. A cheat that cannot run is never turned on: false, with the
  * reason in error, and nothing is written. Turning one off is always allowed. */
 bool nk_cheat_panel_set(NkCheatPanel *panel, size_t index, bool on, char *error, size_t error_size);
+/* Save one empty selection for the whole game, including refused cheats. */
+bool nk_cheat_panel_all_off(NkCheatPanel *panel, char *error, size_t error_size);
 /* How many cheats a launch would apply, and how many are on but cannot run. */
 void nk_cheat_panel_counts(const NkCheatPanel *panel, uint32_t *on, uint32_t *refused);
 

@@ -1192,9 +1192,12 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_REMOVE_CHEATS_SWITCH_OFF "Cheats: Off"
 #define NK_UI_EN_REMOVE_CHEATS_TURN_ON "Turn on"
 #define NK_UI_EN_REMOVE_CHEATS_TURN_OFF "Turn off"
-#define NK_UI_EN_REMOVE_CHEATS_PREVIOUS "Previous"
-#define NK_UI_EN_REMOVE_CHEATS_NEXT "Next"
-#define NK_UI_EN_REMOVE_CHEATS_PAGE_FORMAT "Cheats %lu-%lu of %lu"
+#define NK_UI_EN_REMOVE_CHEATS_ALL_OFF "Turn all off"
+#define NK_UI_EN_REMOVE_CHEATS_INFO "(i)"
+#define NK_UI_EN_REMOVE_CHEATS_EMPTY "No cheats match."
+#define NK_UI_EN_REMOVE_CHEATS_HELP "Type part of a cheat’s name."
+#define NK_UI_EN_REMOVE_CHEATS_BYTE "Can write one byte per frame."
+#define NK_UI_EN_REMOVE_CHEATS_BYTES "Can write up to %lu bytes per frame."
 
 /* Settings, controller and form controls. */
 #define NK_UI_EN_SETTINGS_A_NEW_FOLDER "a new folder"

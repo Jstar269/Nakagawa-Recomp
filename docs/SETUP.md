@@ -2175,10 +2175,11 @@ size limit is refused as too large.
 #### The Cheats panel
 
 **Cheats** on a game's page lists the cheats a start would read for that game, from its own
-`<DISC_ID>.ini` or, without one, from its section of the database, four to a page. Each cheat
-shows On or Off and has **Turn on** or **Turn off**. A cheat that cannot run says so and gives
-the reason with the file's line (an unsupported code type, for example); its **Turn on** is off,
-so it is never applied in part. The panel's own **Cheats: On / Off** is the same setting as the
+`<DISC_ID>.ini` or, without one, from its section of the database. **Search** finds part of a name.
+**Clear** shows the whole list. **Turn all off** turns off every cheat in this list, including those hidden by a search.
+Each switch shows On or Off. Choose **(i)** for the full name and the file's note (a # or // comment
+immediately below the name). A cheat that cannot run says so and cannot be turned on. Its details
+give the reason and the line in the file. The panel's own **Cheats: On / Off** is the same setting as the
 one in Settings, and a line says what a start will apply: nothing while the setting is off, or
 how many cheats while it is on. A change applies the next time the game starts.
 

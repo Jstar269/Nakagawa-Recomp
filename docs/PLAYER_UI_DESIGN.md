@@ -1095,24 +1095,18 @@ last frame.
 CHEATS on the title page, between SAVES and BACK, opens a flow card, 720 px wide, over it (#2639). The button is
 there for a disc the user added, not for the showcase demos, and reads "CHEATS (2 ON)" while the Cheats setting is on
 and a start would apply cheats. The eyebrow is CHEATS (EXPERIMENTAL) with an `accent_dark` diamond, then the game's name in `TITLE`
-and one `BODY_S` `muted` line saying where the list is from ("From your file cheats/*DISC_ID*.ini.", or the cheat
-database) and that a change applies the next time the game starts. For a missing file, Android points to the cheat
-database in Settings. A computer also shows where to put the file. A `warning` line follows when the file or the
-saved choices cannot be used. The next `BODY_S` line says
-what a start applies: "Cheats are off. Nothing here applies until you turn Cheats on." in `muted`, or the count of
-cheats on in `ready`, in `warning` when one of them cannot run. One row of buttons: CHEATS: ON or CHEATS: OFF (the
-Settings switch, the first focus) and BACK. A `BODY_S` `warning` line under them says why the last change was
-refused. A `LABEL_S` `muted` line counts the list ("CHEATS 1-4 OF 12"), with PREVIOUS and NEXT, small buttons that change
-the page, at its right, so paging stays on screen however long the reasons below are. A box then lists four at a time: each row
-shows the cheat's name in `paper` and the same switch. A cheat that cannot run also shows CANNOT RUN or
-ON, CANNOT RUN in `DATA` and the reason in `BODY_S`, both in `warning`. It can be switched off, but cannot be
-switched on. At the 960 x 540 minimum window a page whose rows carry reasons can be taller than the card, which
-then scrolls. On the test page (four rows, two of them with reasons, under a refused change), at 100% text the
-buttons, PREVIOUS, NEXT and every row's switch are on screen before any scroll, and the last reason is reached by
-scrolling. At 150% text the buttons, PREVIOUS, NEXT and only the first row's switch are; the card scrolls to the
-other three switches (`test_cheats_panel` and the switch places in `tests/native/test_player_screens.c`). Each reason adds lines
-above the rows after it, so a page with more reasons needs the scroll sooner. Back closes the card. Prompt bar: MOVE,
-SELECT, BACK.
+and a Search field above the list. Search opens the shared keyboard. Done filters names and Clear shows the
+whole list. A line names the file or database and says when changes apply. For a missing file Android points to
+the database in Settings. A computer also shows where to put the file. Warnings stay visible for a bad file or
+a failed save. The count covers all choices, even those outside the search.
+
+The Settings switch has first focus. Turn all off clears this game's choices in the current source. Back
+leaves the panel. The list scrolls with a wheel, a drag, Page Up and Page Down or the pad's triggers. Moving
+focus brings the next row into view. Each row has the cheat's name, a switch and (i). A refused cheat says
+Cannot run or On, cannot run. It can be turned off. Its details give the line and reason. Details also show
+the full name, the file's note when present and the write limit for a supported cheat. Back returns to (i).
+On narrow screens the controls sit under the name. Only the rows in view and their neighbours need layout
+(`test_cheats_panel` in `tests/native/test_player_screens.c`).
 
 ### About (built)
 
@@ -1177,11 +1171,11 @@ Both the word and the knob position identify the state without colour. When a sw
 state, its knob slides to the other end over `NK_UI_MOTION_FAST` with the same ease-out as the other
 transitions, and the track and knob colours follow it (#5338). The state, the word, focus and input change at
 once: only the drawing eases. A switch that first appears, a list row that now shows another item
-(`nk_ui_toggle_subject`: the next page of cheats), a disabled one, and every switch under Reduce motion, is
+(`nk_ui_toggle_subject`), a disabled one, and every switch under Reduce motion, is
 drawn at its end at once. Interface size scales the track and knob. Text size scales only the label.
 The full control area is a single target. It is as tall as the button the switch took the place of
 (`nk_ui_button_configuration` with the same flags: a control-height button on Controls, the wizard, the online
-and update settings, the game page and the developer log; a small button on the Settings rows and the cheat
+and update settings, the game page, Cheats and the developer log, and a small button on Settings
 rows), so no row grows when a switch replaces a button. A switch in a column or a row that fills its cell takes
 the cell's width; one sized by its own contents is as wide as its word and track, which is not the button's
 width. On the game page's ENHANCEMENTS row, which wraps, the 60 FPS switch can therefore start the next line at
@@ -1817,7 +1811,7 @@ wording, do not exist yet.
   Settings > Accessibility. Under that rule, the small controls are the value, switch and - / + buttons on the rows
   of the main Settings page and the Controls page (with the Controls page's stick, controller and calibrate
   buttons), the storage rows' buttons in Settings, the build queue's row buttons, a save's RESTORE and the Saves
-  card's NEWER and OLDER, a cheat's switch and the Cheats card's PREVIOUS and NEXT, the account buttons of Add to
+  card's NEWER and OLDER, the account buttons of Add to
   Steam, Build for Android's OPEN FOLDER, the game page's HIDE on its picture notice, the buttons on the
   library's update, disc check and rebuild notices, and the error card's SEE EXISTING
   REPORTS (with REPORT THIS GAME too when the card offers a known issue). Two more are small to save room: the

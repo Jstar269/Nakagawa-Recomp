@@ -234,9 +234,11 @@ typedef enum {
 typedef enum {
     PLAYER_UI_CHEATS_NONE = 0,
     PLAYER_UI_CHEATS_SWITCH,         /* the Cheats setting, on or off */
-    PLAYER_UI_CHEATS_PREVIOUS,       /* the list's previous page */
-    PLAYER_UI_CHEATS_NEXT,           /* the list's next page */
-    PLAYER_UI_CHEATS_ROW_BASE = 0x100 /* + the cheat's row: turn it on or off */
+    PLAYER_UI_CHEATS_SEARCH,
+    PLAYER_UI_CHEATS_ALL_OFF,
+    PLAYER_UI_CHEATS_CLEAR,
+    PLAYER_UI_CHEATS_ROW_BASE = 0x100,  /* + file index */
+    PLAYER_UI_CHEATS_INFO_BASE = 0x1100 /* + position in the filtered list */
 } PlayerUiCheatsOp;
 
 /* What a build queue control asks for (PLAYER_UI_ACTION_QUEUE). main.c runs
@@ -315,6 +317,7 @@ typedef struct {
     bool ra_password_mode;  /* its password: shown as one '*' per character, no count */
     bool local_play_mode;   /* with server_mode: Local play's host address (#4085) */
     bool steam_key_mode;    /* the SteamGridDB API key (#2810): shown as stars, no count */
+    bool cheat_search;
     bool steam_text_mode;   /* the text Find artwork searches for */
     UiKeyboard *keyboard;   /* what is typed, its cap and filter, and the letter case */
     const char *current;    /* the nickname or server in use, shown while nothing is typed */
@@ -1998,9 +2001,11 @@ enum {
     PLAYER_UI_ID_TITLE_CHEATS = 0x2023u,            /* Cheats (#2639) */
     PLAYER_UI_ID_CHEATS_SWITCH = 0x4461u,           /* the panel's Cheats: On / Off */
     PLAYER_UI_ID_CHEATS_BACK = 0x4462u,
-    PLAYER_UI_ID_CHEATS_PREVIOUS = 0x4463u,
-    PLAYER_UI_ID_CHEATS_NEXT = 0x4464u,
-    PLAYER_UI_ID_CHEATS_ROW_BASE = 0x4470u,         /* + the cheat's row on this page */
+    PLAYER_UI_ID_CHEATS_SEARCH = 0x4463u,
+    PLAYER_UI_ID_CHEATS_ALL_OFF = 0x4464u,
+    PLAYER_UI_ID_CHEATS_CLEAR = 0x4465u,
+    PLAYER_UI_ID_CHEATS_ROW_BASE = 0x12000u,       /* + file index */
+    PLAYER_UI_ID_CHEATS_INFO_BASE = 0x11000u,
     PLAYER_UI_ID_TAB_LIBRARY = 0x0F01u,
     PLAYER_UI_ID_TAB_ABOUT = 0x0F02u,
     PLAYER_UI_ID_TAB_SETTINGS = 0x0F03u,
@@ -2241,7 +2246,8 @@ enum {
 #define PLAYER_UI_ID_STEAM_ACCOUNT_BASE_SPAN 0x10u     /* NK_STEAM_ACCOUNT_CAP */
 #define PLAYER_UI_ID_STEAM_ART_KIND_BASE_SPAN 0x08u    /* PLAYER_UI_STEAM_ART_KINDS */
 #define PLAYER_UI_ID_STEAM_ART_ROW_BASE_SPAN 0x10u     /* NK_STEAM_ART_PICTURES_MAX */
-#define PLAYER_UI_ID_CHEATS_ROW_BASE_SPAN 0x10u        /* a page of cheats */
+#define PLAYER_UI_ID_CHEATS_ROW_BASE_SPAN 0x1000u      /* NK_CHEATS_MAX_CHEATS */
+#define PLAYER_UI_ID_CHEATS_INFO_BASE_SPAN 0x1000u
 #define PLAYER_UI_ID_QUEUE_UP_BASE_SPAN 0x10u          /* a page of the build queue */
 #define PLAYER_UI_ID_QUEUE_DOWN_BASE_SPAN 0x10u
 #define PLAYER_UI_ID_QUEUE_REMOVE_BASE_SPAN 0x10u
@@ -2669,19 +2675,15 @@ PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *mo
    again on the NDK screen, Back while it builds (never Stop build), Build otherwise. */
 NkUiId player_ui_android_focus_for(PlayerUiAndroidStage stage);
 
-/* Cheats (#2639): the cheats of the file a launch reads for the game, a page at a time, each
-   with its state in a word and Turn on or Turn off, under the Cheats setting's own switch. A
-   cheat that cannot run says so in its state and gives the reason under its name, by the
-   file's line (in words, never by colour alone); its Turn on is off. `note` says what a
-   launch will apply; `problem` is a warning about the file or the saved choices; `status` is
-   why the last change was refused. */
-#define PLAYER_UI_CHEATS_ROW_CAP 4u
+/* Cheats (#2639). Search changes the order on screen, never a choice's file index. */
 typedef struct {
-    const char *name;           /* the cheat's name, as its file gives it */
-    const char *state;          /* "On", "Off", "Cannot run" or "On, cannot run" */
-    const char *reason;         /* why it cannot run, with the file's line; NULL when it can */
-    bool on;                    /* an enabled cheat can always be turned off */
-    bool can_turn_on;           /* false: it cannot run, so Turn on is off */
+    const char *name;
+    const char *note;
+    const char *reason;
+    uint32_t refused_line;
+    uint32_t max_bytes;
+    uint16_t index;
+    bool on;
 } PlayerUiCheatsRow;
 
 typedef struct {
@@ -2692,10 +2694,11 @@ typedef struct {
     const char *note;           /* what a launch applies */
     PlayerUiNoteKind note_kind;
     const char *problem;        /* the file or the saved choices cannot be used, or NULL */
-    const PlayerUiCheatsRow *rows;  /* this page of cheats, in file order */
-    size_t row_count;           /* up to PLAYER_UI_CHEATS_ROW_CAP */
-    size_t first_row;           /* the page's first cheat, from 0 */
-    size_t total;               /* cheats in the list */
+    const PlayerUiCheatsRow *rows;  /* matches in file order */
+    size_t row_count;
+    size_t total;
+    const char *query;
+    size_t details;             /* one-based match, or zero for the list */
     const char *status;         /* why the last change was refused, or NULL */
     PlayerUiNoteKind status_kind;
     float logical_width;

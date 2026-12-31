@@ -1576,7 +1576,7 @@ class PlayerUiIdSourceTests(unittest.TestCase):
         header = (ROOT / "src" / "player" / "ui" / "player_ui_nk.h").read_text(encoding="utf-8")
         table = {"CONTROLS": 0x64, "SETTINGS": 0x63}
         last = "    PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE = 0x4B00u "
-        span = "#define PLAYER_UI_ID_CHEATS_ROW_BASE_SPAN 0x10u"
+        span = "#define PLAYER_UI_ID_CHEATS_ROW_BASE_SPAN 0x1000u"
         self.assertEqual((header.count(last), header.count(span)), (1, 1))
 
         def problems(changed: str) -> list[str]:
@@ -1591,7 +1591,7 @@ class PlayerUiIdSourceTests(unittest.TestCase):
         for planted, hit in (
                 ("PLAYER_UI_ID_PLANTED = 0x45C1u,", "PLAYER_UI_ID_SETTINGS_DOC_CREDITS"),
                 ("PLAYER_UI_ID_PLANTED = 0x4B05u,", "PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE"),
-                ("PLAYER_UI_ID_PLANTED = 0x4475u,", "PLAYER_UI_ID_CHEATS_ROW_BASE"),
+                ("PLAYER_UI_ID_PLANTED = 0x12005u,", "PLAYER_UI_ID_CHEATS_ROW_BASE"),
                 ("PLAYER_UI_ID_PLANTED = 0x3007u,", "PLAYER_UI_ID_ABOUT_NEWS_LINK_BASE"),
                 ("PLAYER_UI_ID_PLANTED = 0x4690u,", "PLAYER_UI_ID_SETTINGS_ENHANCED_PART_MORE"),
                 ("PLAYER_UI_ID_PLANTED = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x32u),",
@@ -13787,6 +13787,29 @@ class NativePlayerUiTests(unittest.TestCase):
                          ["online_settings", "cheat_db", "online_settings", "cheat_db"])
         self.assertEqual(visits(ended), [False, True, False], "on the first visit only")
 
+    def test_next_ui_cheat_search_keeps_file_indices(self) -> None:
+        """Synthetic CWCheat entries (src/core/nk_cheats.h). Search covers the last row
+        and Turn all off must include the hidden first choice."""
+        seed = b"_S TEST-00005\n_G Synthetic\n" + b"".join(
+            f"_C0 Counter {i}\n_L 0x20001000 0x00000001\n".encode() for i in range(499)
+        ) + b"_C0 Timer\n// Stops the clock.\n_L 0x20001004 0x00000001\n"
+        click = self.news_click
+        run = self.next_ui_run(
+            "library",
+            (*self.OPEN_TITLE, *click(0x2023), *click(0x12000), *click(0x4463),
+             "WAIT_LAID_OUT=5000", "TEXT=iMe", "KEY_RETURN", *click(0x12000 + 499),
+             *click(0x11000), "WAIT_LAID_OUT=5000", "KEY_ESCAPE", *click(0x4464),
+             *click(0x4465), "WAIT_LAID_OUT=5000"),
+            settings={"cheats": True}, cheat_db_seed=seed,
+            env_extra={"NK_UI_TEST_PAGE_TEXT": "1"}, **self.TALL)
+        self.assertEqual(run["cheat_db_bytes"], seed)
+        shown = [line for line in str(run["stdout"]).splitlines()
+                 if line.startswith("[PLAYER_UI_TEST] page_text ")]
+        self.assertTrue(any("Cheats on for this game: 2" in line for line in shown))
+        self.assertTrue(any("Stops the clock." in line for line in shown))
+        self.assertIn("Counter 0", shown[-1])
+        self.assertIn("no cheat is turned on", shown[-1])
+
     def test_next_ui_game_page_counts_cheats_again_after_a_new_database(self) -> None:
         """#5920: one cheat of the seeded database is turned on; the downloaded one has other codes, so
         its cheat is off, and the game's page says so without its panel being opened. Failing before:
@@ -13796,7 +13819,7 @@ class NativePlayerUiTests(unittest.TestCase):
             env = self.cheat_db_env(Path(tmp), self.CHEAT_DB_CONTENTS)
             run = self.next_ui_run(
                 "library",
-                (*self.OPEN_TITLE, *self.news_click(0x2023), "WAIT_MS=300", *self.news_click(0x4470),
+                (*self.OPEN_TITLE, *self.news_click(0x2023), "WAIT_MS=300", *self.news_click(0x12000),
                  "KEY_ESCAPE", "WAIT_MS=300", *self.cheat_db_from_settings(), "WAIT_VIEW=cheat_db,5000",
                  self.FINAL_WAIT, *self.news_click(0x45B7), "WAIT_VIEW=cheat_db_confirm,5000",
                  *self.news_click(0x45B9), "WAIT_VIEW=cheat_db,5000",
