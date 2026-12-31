@@ -320,11 +320,49 @@ ivec4 sheet_level(vec2 uv, int level, bool linear) {
     return linear ? ct_bilinear(p, sz, cm, off, 1, lim, 0) : ct_texel(ivec2(floor(p)), sz, cm, off, 1, lim, 0);
 }
 
-/* ge_uvq_at cuts the product to whole 1/4096 texels before converting to float.
- * The plane scale is a power of two, passed as a right shift. */
-float plane_coord(uint hi, uint lo, uint shift) {
-    if (shift >= 32u) return float(hi >> min(shift - 32u, 31u));
-    return ldexp(float(hi), 32 - int(shift)) + float(lo >> shift);
+/* ge_shared.h ge_corner_rw (PSP-GE-EXACT-009). The leading 16 bits select a
+ * piece and a position on it. A power of two gives 65536, which needs 17 bits. */
+uint reciprocal(uint bits) {
+#define PIECE(base, slope) uint((base << 8) | slope)
+    const uint piece[128] = uint[128](
+        PIECE(131072, 254), PIECE(130055, 250), PIECE(129054, 246), PIECE(128071, 243), PIECE(127099, 239),
+        PIECE(126143, 235), PIECE(125203, 232), PIECE(124274, 228), PIECE(123361, 225), PIECE(122461, 222),
+        PIECE(121574, 219), PIECE(120700, 216), PIECE(119836, 212), PIECE(118986, 209), PIECE(118150, 207),
+        PIECE(117323, 204), PIECE(116508, 201), PIECE(115704, 198), PIECE(114913, 196), PIECE(114130, 193),
+        PIECE(113358, 190), PIECE(112599, 188), PIECE(111847, 185), PIECE(111107, 183), PIECE(110375, 180),
+        PIECE(109654, 178), PIECE(108943, 176), PIECE(108239, 173), PIECE(107545, 171), PIECE(106861, 169),
+        PIECE(106184, 167), PIECE(105517, 165), PIECE(104858, 163), PIECE(104206, 161), PIECE(103563, 159),
+        PIECE(102927, 157), PIECE(102300, 155), PIECE(101680, 153), PIECE(101067, 151), PIECE(100463, 150),
+        PIECE( 99865, 148), PIECE( 99273, 146), PIECE( 98689, 144), PIECE( 98113, 143), PIECE( 97542, 141),
+        PIECE( 96977, 139), PIECE( 96421, 138), PIECE( 95869, 136), PIECE( 95326, 135), PIECE( 94786, 133),
+        PIECE( 94255, 132), PIECE( 93727, 130), PIECE( 93207, 129), PIECE( 92691, 127), PIECE( 92182, 126),
+        PIECE( 91680, 125), PIECE( 91180, 123), PIECE( 90688, 122), PIECE( 90201, 121), PIECE( 89717, 119),
+        PIECE( 89240, 118), PIECE( 88769, 117), PIECE( 88302, 116), PIECE( 87838, 114), PIECE( 87381, 113),
+        PIECE( 86928, 112), PIECE( 86481, 111), PIECE( 86037, 110), PIECE( 85599, 109), PIECE( 85164, 108),
+        PIECE( 84732, 106), PIECE( 84307, 105), PIECE( 83885, 104), PIECE( 83468, 103), PIECE( 83055, 102),
+        PIECE( 82646, 101), PIECE( 82241, 100), PIECE( 81839,  99), PIECE( 81442,  98), PIECE( 81049,  97),
+        PIECE( 80659,  96), PIECE( 80275,  96), PIECE( 79892,  95), PIECE( 79513,  94), PIECE( 79138,  93),
+        PIECE( 78766,  92), PIECE( 78398,  91), PIECE( 78033,  90), PIECE( 77673,  90), PIECE( 77315,  89),
+        PIECE( 76960,  88), PIECE( 76608,  87), PIECE( 76260,  86), PIECE( 75914,  85), PIECE( 75574,  85),
+        PIECE( 75234,  84), PIECE( 74898,  83), PIECE( 74564,  82), PIECE( 74236,  82), PIECE( 73908,  81),
+        PIECE( 73584,  80), PIECE( 73264,  80), PIECE( 72944,  79), PIECE( 72628,  78), PIECE( 72316,  78),
+        PIECE( 72005,  77), PIECE( 71697,  76), PIECE( 71393,  76), PIECE( 71090,  75), PIECE( 70789,  74),
+        PIECE( 70493,  74), PIECE( 70197,  73), PIECE( 69906,  73), PIECE( 69615,  72), PIECE( 69327,  71),
+        PIECE( 69042,  71), PIECE( 68759,  70), PIECE( 68479,  70), PIECE( 68200,  69), PIECE( 67925,  69),
+        PIECE( 67650,  68), PIECE( 67378,  67), PIECE( 67109,  67), PIECE( 66841,  66), PIECE( 66577,  66),
+        PIECE( 66313,  65), PIECE( 66052,  65), PIECE( 65793,  64)
+    );
+#undef PIECE
+    uint bs = piece[(bits >> 16) & 127u];
+    return (64u * (bs >> 8) + 63u - (bs & 255u) * ((bits >> 8) & 255u)) >> 7;
+}
+
+/* Cut the magnitude to whole sixteenths before converting to float (ge_uvq_at).
+ * The product is at most 65536 * 65536. */
+float plane_coord(uint hi, uint lo, int shift) {
+    if (shift <= 0) return ldexp(float(hi) * 4294967296.0 + float(lo), -shift);
+    if (shift >= 32) return float(hi >> min(shift - 32, 31));
+    return float((hi << (32 - shift)) | (lo >> shift));
 }
 
 /* Keep the original varyings for derivatives and LOD. */
@@ -334,15 +372,17 @@ vec2 triangle_uv() {
     uvec3 dx = uvec3(v_plane[0].y, v_plane[1].y, v_plane[2].y);
     uvec3 dy = uvec3(v_plane[0].z, v_plane[1].z, v_plane[2].z);
     ivec3 uvq = ivec3(at + p.x * dx + p.y * dy) >> 15;
-    /* Divide 2^36 by q in two parts so this works without shaderInt64. */
+    /* For rw = 1 the q plane is 16384 throughout. Skip the table for 2D pictures. */
     uint q = uint(max(uvq.z, 1));
-    uint top = (1u << 20) / q;
-    uint tail = (((1u << 20) - top * q) << 16) / q;
-    uvec2 mag = uvec2(abs(uvq.xy)), hi, lo;
-    umulExtended(mag, uvec2((top << 16) | tail), hi, lo);
-    hi += mag * (top >> 16);
-    vec2 texel = vec2(plane_coord(hi.x, lo.x, v_plane[0].w), plane_coord(hi.y, lo.y, v_plane[1].w));
-    return vec2(sign(uvq.xy)) * texel / 4096.0;
+    uint bits = floatBitsToUint(float(q));
+    uint r = q == 16384u ? 65536u : reciprocal(bits);
+    /* ge_uvq_at scales the reciprocal by 2^28. Its mantissa r carries 16 of those bits. */
+    int shift = int(bits >> 23) - 127 - 12;
+    uvec2 hi, lo;
+    umulExtended(uvec2(abs(uvq.xy)), uvec2(r), hi, lo);
+    vec2 texel = vec2(plane_coord(hi.x, lo.x, shift + int(v_plane[0].w)),
+                      plane_coord(hi.y, lo.y, shift + int(v_plane[1].w)));
+    return vec2(sign(uvq.xy)) * texel / 16.0;
 }
 
 void main() {
@@ -401,8 +441,7 @@ void main() {
             if (uvbox.x <= uvbox.z) uv.x = clamp(uv.x, uvbox.x, uvbox.z);
             if (uvbox.y <= uvbox.w) uv.y = clamp(uv.y, uvbox.y, uvbox.w);
             if (v_plane[2].w != 0u && ((pc.bl.x >> 30) & 1) == 0) {
-                uv = rscale == 1 && v_plane[2].w == 2u ? triangle_uv() : exact_snap(uv);
-                uv = trunc(uv * 16.0) / 16.0;
+                uv = rscale == 1 && v_plane[2].w == 2u ? triangle_uv() : trunc(exact_snap(uv) * 16.0) / 16.0;
             }
             vec2 uv_raw = uv;
             vec2 uv_ct = ct_snap(uv);   /* the coordinate the color test's exact texel takes */

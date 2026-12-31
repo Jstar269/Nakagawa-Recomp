@@ -7943,9 +7943,9 @@ static uint32_t msp_list(const MspCell *c) {
 /* mip-sheet (#6074): textures whose levels no halving chain holds are drawn on the GPU, with no `mips`
  * fallback, as ge.c draws them. A texel names its level (blue), its column (red) and its row (green), so a
  * pixel from another level, column or row differs. Each cell draws four bands in perspective that take
- * level after level, or in through mode a sprite of one level. One pixel in two hundred may
- * differ in red and green, where the two renderers' coordinates round apart at a texel's edge. Above 1x the
- * device pixel read back samples beside the guest pixel's centre, so there only the level is compared. */
+ * level after level, or in through mode a sprite of one level. At 1x the bands must agree at every pixel
+ * with ge.c's reciprocal and cut to sixteenths (PSP-GE-EXACT-009 and PSP-GE-EXACT-007). Sprites allow
+ * one pixel in two hundred at texel edges. Above 1x the sample is off centre, so compare only the level. */
 #define MSH_TEX  0x08600000u               /* level L at MSH_TEX + L * 0x40000 */
 #define MSH_CLUT 0x08300000u
 #define MSH_BUFW 1024u                     /* every level's buffer width, in texels */
@@ -8095,13 +8095,18 @@ static int coherence_run_mip_sheet(void) {
                 if (got == want) continue;
                 /* From the same level; where two levels blend, by the same step of 1/16. */
                 const int db = abs((int)(got >> 16 & 255u) - (int)(want >> 16 & 255u));
-                if (db <= (blended ? 4 : 0)) { near++; continue; }
+                if (db <= (blended ? 4 : 0)) {
+                    if (!near && !wrong) { fx = x; fy = y; }
+                    near++;
+                    continue;
+                }
                 if (!wrong++) { fx = x; fy = y; }
             }
         unsigned levels = 0;
         for (unsigned b = 0; b < 256u; b++) if (blues[b] >= 20u) levels++;
         const unsigned least = c->mode == 1u || c->through ? 1u : c->mode == 2u ? 2u : 3u;
-        if (!read || fell || wrong || (s_scale == 1 && near * 200u > drawn) || drawn < 1000u || levels < least) {
+        const unsigned allowed = c->through ? drawn / 200u : 0u;
+        if (!read || fell || wrong || (s_scale == 1 && near > allowed) || drawn < 1000u || levels < least) {
             fprintf(stderr, "gpu coherence selftest [mip-sheet]: FAIL %s: readback=%d fallback=%llu drawn=%u levels=%u (at "
                     "least %u) by-one-texel=%u wrong=%u, first (%u,%u) gpu=%08x software=%08x\n", name, read, fell, drawn, levels,
                     least, near, wrong, fx, fy, gpu[fy * FB_W + fx], fb[fy * FB_W + fx]);

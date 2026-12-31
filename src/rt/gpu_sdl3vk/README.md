@@ -139,7 +139,13 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   then show that as a larger difference.
 - At 1x triangles transformed on the CPU use the same integer texture planes as `ge.c`, within the range that
   `ge_uvq_measured` in `ge_shared.h` allows. A textured draw keeps ge.c's T&L there, because the planes need a
-  triangle's three corners. Higher scales still interpolate in floating point.
+  triangle's three corners. The steps round down to 1/1024. At each pixel `triangle_uv` uses the 128 pieces
+  of `ge_corner_rw` and cuts the product towards zero to a sixteenth of a texel before filtering
+  (PSP-GE-EXACT-009, PSP-GE-EXACT-007). When every corner has 1/w = 1 the lookup is skipped.
+  The table is for 1x only. Higher scales keep floating-point interpolation. On lavapipe 25.0.7 the
+  filtered 480 × 272 picture in `mip-sheet` (odd sizes, linear) took 13.05 ms at 1x, up from 12.07 ms.
+  At 2x the same change took 44.53 ms, up from 39.15 ms (14%). These are median render times from
+  Vulkan timestamp queries (`SR_GPU_TIMESTAMPS=1`, 160 warmed draws per shader, LLVM optimizations on).
   At 1x the nearest 2D pictures in #6244 use the PSP's texel edges even at quarter positions.
   A nonzero region start still sends the draw to `ge.c`.
   A smooth colour can differ by one because the software renderer rounds its steps down to 1/1024.
