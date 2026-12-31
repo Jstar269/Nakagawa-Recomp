@@ -953,31 +953,6 @@ static void tr_lod(unsigned job) {
     tr_draw(0x19f, TR_VERT, job == 5 ? 0x40004 : 0x30024);
 }
 
-#ifdef SR_GPU_COHERENCE_SELFTEST
-/* The largest step between the Vulkan picture in the frame and the software one, or -1 when the
- * software picture is not the PSP's. Three jobs multiply or blend two colours, which every card
- * rounds its own way, so there the PSP's CRC is asked of the software renderer. */
-static int tr_software_steps(uint32_t psp) {
-    static uint8_t card[272][480 * 4];
-    for (unsigned y = 0; y < 272; y++) memcpy(card[y], SR_HOST(TR_FB + y*2048), sizeof card[y]);
-    memset(SR_HOST(TR_FB), 0, 512*272*4);
-    ge_set_gpu_hooks(NULL);
-    const int drawn = ge_run_list(TR_LIST, 0) == 0;
-    ge_set_gpu_hooks(&k_hooks);
-    uint32_t crc = ~0u;
-    int most = 0;
-    for (unsigned y = 0; y < 272; y++) {
-        const uint8_t *row = (const uint8_t *)SR_HOST(TR_FB + y*2048);
-        crc = pr_crc(crc, row, sizeof card[y]);
-        for (unsigned i = 0; i < sizeof card[y]; i++) {
-            const int step = abs((int)card[y][i] - row[i]);
-            if (step > most) most = step;
-        }
-    }
-    return drawn && ~crc == psp ? most : -1;
-}
-#endif
-
 static void tr_exact(void) {
     static const uint32_t psp[] = {
         0xd3aa2b0e,0x2fe0b8cc,0x1d8936e6,0x00689730,0x7dcddae7,0x5295accb,0x5fdcc11c,0x10448b49,
@@ -1034,18 +1009,6 @@ static void tr_exact(void) {
         unsigned rows = job == 6 || job == 7 ? 40 : 272, bpp = fmt ? 4 : 2;
         for (unsigned y = 0; y < rows; y++)
             crc = pr_crc(crc, (const uint8_t *)SR_HOST(TR_FB + y*512*bpp), 480*bpp);
-#ifdef SR_GPU_COHERENCE_SELFTEST
-        /* exp52, exp53 and exp114. */
-        if ((job == 0 || job == 4 || job == 13) && ~crc != psp[job]) {
-            const int steps = tr_software_steps(psp[job]);
-            printf("exact/texture row %u: at most %d steps per channel from the PSP\n", job, steps);
-            if (steps < 0 || steps > 2) {
-                fprintf(stderr, "exact/texture row %u: %d steps from the PSP, at most 2 allowed\n", job, steps);
-                tr_errors++;
-            }
-            continue;
-        }
-#endif
         /* exp93 gives one CRC for twelve triangles. It cannot separate
          * corner rounding from the choice of mip level across a span. */
         uint32_t known = job == 8 ? 0x4413d502 : 0;

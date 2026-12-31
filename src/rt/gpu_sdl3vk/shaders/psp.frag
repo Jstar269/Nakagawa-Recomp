@@ -600,7 +600,9 @@ void main() {
             float dscl = ((flags & 4) != 0) ? 2.0 : 1.0;
             vec3 rgb; float al;
             bool ctest = (flags & 1048576) != 0;
-            if (ctest || ((pc.bl.x >> 29) & 1) != 0) {
+            /* PSP-GE-EXACT-002: cut the integer texture function before lighting and blending.
+             * Enhanced above 1x keeps the sampler's fractional steps. */
+            if (!finer || ctest || ((pc.bl.x >> 29) & 1) != 0) {
                 /* Under the color test the colour it sees is ge.c's own (ge_gpu.c
                  * color_test_colour_inexact): the texel, read at the coordinate ct_snap keeps
                  * (nearest) or filtered there as ge.c sample_level_f filters it (TEXFILTER linear

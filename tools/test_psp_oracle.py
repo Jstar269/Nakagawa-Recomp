@@ -16534,45 +16534,32 @@ class GeRasterProbeTests(unittest.TestCase):
         for term in ("fallback_prims", "gegpu_sync_guest_fb(&desc)", "ge_set_gpu_hooks(gpu ? &k_hooks : NULL);",
                      "const int done = ge_run_list(list, 0) == 0;", "return done;"):
             self.assertIn(term, bodies["gr_vk_draw"])
-        for term in ("s_scale != 1", "gr_digest(ref) == s_gr_psp[k].psp", "gr_digest(px) == s_gr_psp[k].psp",
-                     "else if (want_div) pass = on_gpu && delta <= GR_VK_DIVERGENT_MAX_DELTA;",
-                     "else pass = on_gpu && matches;"):
-            self.assertIn(term, bodies["coherence_run_psp_raster"])
-        header = (root / "src" / "rt" / "gpu_sdl3vk" / "ge_gpu.h").read_text(encoding="utf-8")
-        self.assertIn("#define GR_VK_DIVERGENT_MAX_DELTA 2u\n", header)
-        # The pinned class names real cells, once each; no cell may be drawn by the software fallback.
-        self.assertNotIn("k_gr_vk_software", inc)
-        cells = set(re.findall(r'^\s*\{"([a-z0-9-]+)", GR_K_', self._block(inc), re.M))
+        raster = bodies["coherence_run_psp_raster"]
+        for term in ("gr_digest(ref) == s_gr_psp[k].psp", "gr_digest(px) == s_gr_psp[k].psp",
+                     "sync == GEGPU_SYNC_OK && fell == 0u", "if (ref_ok && on_gpu && matches) continue;",
+                     "if (s_scale != 1 &&", "gr_vk_blend_order()"):
+            self.assertIn(term, raster)
+        cells = re.findall(r'^\s*\{"([a-z0-9-]+)", GR_K_', self._block(inc), re.M)
         self.assertEqual(len(cells), 189)
-        start = header.index("static const char *const k_gr_vk_divergent[] = {")
-        divergent = re.findall(r'"([a-z0-9-]+)"', header[start:header.index("};", start)])
-        self.assertEqual(len(divergent), len(set(divergent)))
-        self.assertLessEqual(set(divergent), cells)
-        # docs/HARDWARE_ORACLE.md names exactly the pinned cells and their counts.
-        doc = (root / "docs" / "HARDWARE_ORACLE.md").read_text(encoding="utf-8")
-        para = doc[doc.index("  The Vulkan backend runs the same cells:"):]
-        para = " ".join(para[:para.index("\n\n")].split())
-        named = set(re.findall(r"`([a-z0-9-]+\*?)`", para))
-        lo = {cell for cell in cells if cell.startswith("lo-")}
-        # The logic-op cells are drawn on the GPU (psp.frag, #3285), named with the cells that equal the PSP.
-        self.assertIn("lo-*", named)
-        self.assertEqual(len(lo), 17)
-        self.assertFalse(lo & set(divergent))
-        # Each class's names sit in its own sentence, so a cell moved between them is caught. The
-        # partial write masks are drawn on the GPU too (psp.frag, #3294).
-        masks = {"msk-8888", "msk-565", "clr-ca-msk"}
-        equal_part, div_part = para.split(" are drawn on the GPU and differ")
-        div_part = div_part[:div_part.index(" The case pins both classes")]
-        self.assertIn("`lo-*`", equal_part)
-        self.assertEqual(set(re.findall(r"`([a-z0-9-]+)`", equal_part)) & cells, masks)
-        self.assertEqual(set(re.findall(r"`([a-z0-9-]+)`", div_part)) & cells, set(divergent))
-        self.assertEqual(named & cells, set(divergent) | masks)
-        self.assertIn("None is drawn by the software fallback", para)
-        self.assertIn(f"{len(divergent)} are drawn on the GPU and differ", para)
-        # A rounding cell may land on the PSP's value on one driver and not on another (lavapipe draws
-        # tf-mod-rgba-1 exact): the class is the bound alone, never a required difference.
-        self.assertNotIn("!matches && delta", bodies["coherence_run_psp_raster"])
-        self.assertIn(f"{len(cells) - len(divergent)} cells are drawn on the GPU and equal", para)
+        self.assertEqual(len(set(cells)), 189)
+        self.assertEqual(sum(c.startswith("lo-") for c in cells), 17)
+        # Only triangle edges and stretched wrap coordinates may change inside a guest pixel.
+        scaled = re.findall(r'^\s*\{"([a-z0-9-]+)", GR_K_(?!TRI|XTRI|WRAP)', self._block(inc), re.M)
+        self.assertEqual(len(scaled), 172)
+        self.assertIn("c->kind == GR_K_TRI || c->kind == GR_K_XTRI || c->kind == GR_K_WRAP", raster)
+        self.assertIn("checked != (s_scale == 1 ? GR_CELL_COUNT : 172u)", raster)
+        recipes = (root / "mk/selftests.mk").read_text(encoding="utf-8")
+        self.assertIn("for scale in 2 3 4; do for cell in psp-raster psp-dxt;", recipes)
+        header = (root / "src/rt/gpu_sdl3vk/ge_gpu.h").read_text(encoding="utf-8")
+        for retired in ("k_gr_vk_software", "k_gr_vk_divergent", "k_gf_vk_near", "k_dxt_vk_near",
+                        "GR_VK_DIVERGENT_MAX_DELTA"):
+            self.assertNotIn(retired, inc + header)
+        doc = (root / "docs/HARDWARE_ORACLE.md").read_text(encoding="utf-8")
+        para = doc.split("  The Vulkan backend runs the same cells:", 1)[1].split("\n\n", 1)[0]
+        self.assertIn(f"all {len(cells)} windows", para)
+        self.assertIn(f"checks {len(scaled)} windows", para)
+        for term in ("no software fallback", "`lo-*`", "`msk-8888`", "`msk-565`", "`clr-ca-msk`"):
+            self.assertIn(term, para)
 
     def test_section_calls_only_the_ge_and_cache_imports_and_is_bounded(self) -> None:
         self.assertEqual(set(re.findall(r"\b(sce\w+)\s*\(", self.section)), {

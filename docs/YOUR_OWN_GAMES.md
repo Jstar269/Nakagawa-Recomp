@@ -305,14 +305,7 @@ Experimental entries require the manifest from their saved profile.
 Authentic comes close to a PSP, but a few things still differ. The log lists them at the start of each run, in lines
 that begin with `AUTHENTIC:`.
 
-**Colours.** With Vulkan, a colour can be one or two steps off in these tests:
-
-- Blending colours — `b-sa-isa`, `b-dc-sc`, `b-idc-isc`, `b-da-ida`, `b-sub-sa-fix`, `b-rsub-sa-isa`.
-- Mixing a texture with a colour — `tf-mod-rgb`, `tf-mod-rgb-x2`, `tf-mod-rgba`, `tf-mod-rgba-x2`,
-  `tf-dec-rgba`, `tf-dec-rgba-x2`, `tf-bld-rgb`, `tf-bld-rgb-x2`, `tf-bld-rgba`, `tf-bld-rgba-x2`,
-  `tf-mod-rgba-1`, `tfa-mod-rgba`, `tfa-bld-rgba`, `tfa-add-rgba`.
-- Highlights on a texture — `sp-one`.
-- Blending compressed textures — `al-dxt1`, `al-dxt3`, `al-dxt5-a`, `al-dxt5-b`.
+**Colours.** Vulkan colours can differ by 1 or 2 steps per channel.
 
 **Speed.** The processor and the graphics chip don't keep a PSP's exact timing. `SR_GE_TIMING=1` turns that on for the
 graphics chip. Reading from the Memory Stick takes no extra time, and the times for reading a disc are estimates.

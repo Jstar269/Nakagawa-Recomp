@@ -836,9 +836,8 @@ endif
 
 # ge-raster-ref-selftest — project-authored GE triangle setup and rasterization
 # reference model (issue #696): 12.4 snapping, top-left coverage with a tiling
-# oracle, leftmost-anchored affine planes over the 256-segment setup reciprocal
-# framework, and the integer colour-factor product, under every SPEC_AMBIGUITY
-# reading.  Strict C99; not wired into the renderer.  No game inputs.
+# oracle, affine planes anchored on the long edge, the 256-segment setup reciprocal
+# framework and signed colour products. Strict C99. No game inputs.
 ge-raster-ref-selftest:
 	$(CC) -std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/rt \
 		-o $(BUILD_DIR)/ge_raster_ref_selftest.exe tests/native/ge_raster_ref_selftest.c src/rt/ge_raster_ref.c -lm
@@ -1718,6 +1717,9 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 		if [ "$$cell" = ngef-no-shadow ]; then export SR_GPU_TEX_SHADOW_DISABLE=1; fi; \
 		$(GPU_COHERENCE_LEG) --authentic --scale 1 --case "$$cell" || exit $$?; \
 	done
+	@for scale in 2 3 4; do for cell in psp-raster psp-dxt; do \
+		$(GPU_COHERENCE_LEG) --scale "$$scale" --case "$$cell" || exit $$?; \
+	done; done
 	$(GPU_COHERENCE_RUN) --scale 2 --case exact-modes
 	$(GPU_COHERENCE_RUN) --scale 4 --case exact-modes
 	$(GPU_COHERENCE_RUN) --scale 2 --case primitives
