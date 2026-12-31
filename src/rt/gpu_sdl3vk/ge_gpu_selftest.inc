@@ -6837,7 +6837,7 @@ static uint32_t lop_depth_list(uint32_t base, uint32_t fmt) {
     return 0x08040000u;
 }
 
-static int coherence_run_logic_op(void) {
+static int logic_op_cells(void) {
     const uint32_t base = 0x04000000u | 0x00140000u;
     uint8_t *gpu_out = (uint8_t *)malloc(FB_W * FB_H * 4u);
     if (!gpu_out) return 0;
@@ -6945,6 +6945,16 @@ static int coherence_run_logic_op(void) {
            "0 logic_op fallbacks, %s=%llu, min drawn=%u\n", "logic-op", LOP_CELLS, LOP_DEPTH_CELLS, copy_skipped,
            s_dst_interlock ? "ordered merges" : "splits", s_dst_interlock ? merges : splits, min_drawn);
     return 1;
+}
+
+/* On most cards the pipeline blends an ordinary 8888 sum (blend_exact), and a logic operation has to move that blend into the
+ * shader by itself. Where the shader blends every sum, the cells must come out the same. */
+static int coherence_run_logic_op(void) {
+    const int exact = s_exact_blend;
+    int ok = 1;
+    for (s_exact_blend = 0; s_exact_blend < 2 && ok; s_exact_blend++) ok = logic_op_cells();
+    s_exact_blend = exact;
+    return ok;
 }
 
 /* Constant stencil: on an 8888 target, a test that always passes with a depth-pass op that
