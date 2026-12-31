@@ -6041,11 +6041,7 @@ static void run_probe_build(PackageBuildSession *session, const char *self,
     }
 }
 
-/* Build for Android (#3956): a session that names the Nakagawa APK runs nk_cli.py with
- * --target android --android-apk <apk>, asks for no enhancement package even when the entry
- * has one, and logs to its own build_<disc>_android.log. A PC build's command line is the one
- * it was before, argument for argument. Failing before: the session had no APK to name, and
- * the command line carried --experimental-60hz and no target. */
+/* #6315, docs/ENHANCEMENT_CONTRACT.md section 9.9. Android takes the same parts as the PC. */
 static void test_android_export_reaches_the_child(void) {
     printf("[PACKAGE_BUILDER_TEST] Subtest: a build for Android names its target and APK\n");
     char self[NK_MAX_PATH];
@@ -6077,8 +6073,6 @@ static void test_android_export_reaches_the_child(void) {
 
     package_builder_init_session(&session, "TEST80008", "Android Export Probe");
     session.build_speed = PACKAGE_BUILD_SPEED_BALANCED;
-    snprintf(session.enhancement_package_id, sizeof(session.enhancement_package_id), "%s",
-             "test80008-60hz");
     snprintf(session.android_apk_path, sizeof(session.android_apk_path), "%s", apk);
     run_probe_build(&session, self, user_data_root, log_dir, args, sizeof(args));
     snprintf(expected, sizeof(expected),
@@ -6089,6 +6083,19 @@ static void test_android_export_reaches_the_child(void) {
              log_dir, sep, log_dir, sep, user_data_root, apk);
     assert(strcmp(args, expected) == 0);
     assert(strstr(args, "--experimental-60hz") == NULL && strstr(args, "--ace-cull") == NULL);
+    const char *variants[] = {"timing", "wide", "timing+wide"};
+    const char *flags[] = {"--experimental-60hz\n", "--ace-cull\n", "--experimental-60hz\n--ace-cull\n"};
+    size_t prefix = strlen(expected);
+    for (int i = 0; i < 3; ++i) {
+        package_builder_init_session(&session, "TEST80008", "Android Export Probe");
+        session.build_speed = PACKAGE_BUILD_SPEED_BALANCED;
+        snprintf(session.android_apk_path, sizeof(session.android_apk_path), "%s", apk);
+        snprintf(session.enhancement_package_id, sizeof(session.enhancement_package_id), "%s", variants[i]);
+        session.enhancement_hook_only = i == 1;
+        run_probe_build(&session, self, user_data_root, log_dir, args, sizeof(args));
+        snprintf(expected + prefix, sizeof(expected) - prefix, "%s", flags[i]);
+        assert(strcmp(args, expected) == 0);
+    }
 }
 
 static bool session_output_has(const PackageBuildSession *session, const char *needle) {
