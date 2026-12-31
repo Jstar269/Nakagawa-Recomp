@@ -67,15 +67,19 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
+import platform
 import re
 import secrets
 import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from collections import Counter
 from collections.abc import Iterator
@@ -94,9 +98,9 @@ except ModuleNotFoundError:
     from tools.picture_gate import inside_tracked_checkout
 
 try:
-    from soak_audit import ROUTE_OK
+    from soak_audit import AUDIOSTAT_HOST, ROUTE_OK
 except ModuleNotFoundError:
-    from tools.soak_audit import ROUTE_OK
+    from tools.soak_audit import AUDIOSTAT_HOST, ROUTE_OK
 
 SCHEMA = "nakagawa-perf-attribution-v1"
 DIFF_SCHEMA = "nakagawa-perf-attribution-diff-v1"
@@ -319,6 +323,9 @@ class _Scan:
         self.pause_events = 0
         self.cheats = False
         self.ace = "off"
+        self.underruns: int | None = None
+        self.fill: tuple[int, int] | None = None
+        self.site_notes: set[str] = set()
         self.run_state: dict[str, set[str]] = {name: set() for name in RUN_STATE_PATTERN.groupindex}
 
     def feed(self, line_no: int, text: str, overlong: bool) -> None:
@@ -342,6 +349,18 @@ class _Scan:
         self.cheats |= "CHEATS: " in text
         if text.startswith("ACE_MODE: on "):
             self.ace = "not recorded"  # Until the exit line gives the whole launch line.
+        if text.startswith("AUDIOSTAT_HOST:"):
+            audio = AUDIOSTAT_HOST.fullmatch(text)
+            if audio and audio[1] == "active" and int(audio[3]) > 0:
+                self.underruns = int(audio[4])
+        if text.startswith("gegpu: Fill presented "):
+            if fill := re.fullmatch(r"gegpu: Fill presented (\d+) pictures, (\d+) of them with black wings", text):
+                self.fill = int(fill[1]), int(fill[2])
+        if text.startswith(("ENHANCEMENT_DATA_SITE_NOT_REACHED:", "ENHANCEMENT_SITE_GATED:",
+                            "ENHANCEMENT_DATA_NOT_SERVED:", "ENHANCEMENT_LOAD_PACING:")):
+            self.site_notes.add(text.split(" at 0x")[0].split(" was never opened")[0])
+        if text.startswith("ENHANCEMENT_LOGIC_SLOWED:"):
+            self.site_notes.add("ENHANCEMENT_LOGIC_SLOWED")
         if (event := RUN_STATE_PATTERN.match(text)) and event.lastgroup:
             self.run_state[event.lastgroup].add(event[event.lastgroup])
             if event.lastgroup == "ace_line":
@@ -819,8 +838,9 @@ def _frame_rows(path: Path, summary: dict[str, Any], first: int) -> list[tuple[i
     return rows
 
 
-def _flip_times(scan: _Scan, path: Path, summary: dict[str, Any], edges: list[dict[str, Any]]) -> list[int]:
-    """Align frame rows with ordered presents and guard edges, returning each flip's elapsed microseconds."""
+def _flip_times(scan: _Scan, path: Path, summary: dict[str, Any], edges: list[dict[str, Any]], *,
+                game_window: bool = False) -> list[int]:
+    """Elapsed microseconds at each flip, or at every new game frame inside one route window."""
     trace = scan.trace
     if not trace:
         raise PerfAttributionError("no present trace for the flip baseline", "TRACE_INCOMPLETE")
@@ -863,7 +883,9 @@ def _flip_times(scan: _Scan, path: Path, summary: dict[str, Any], edges: list[di
             if earliest > latest:
                 raise PerfAttributionError(
                     "SR_PERF_FRAMES wall times contradict the preceding edge", "CLOCK_AMBIGUOUS")
-            if flip:
+            # Each slice ends at its edge. Only the slice ending at "end" is inside the window.
+            include = edge.get("edge") == "end" if game_window else flip
+            if include:
                 times.append(elapsed)
         if stop:  # Before the first present there is no frame clock to constrain.
             latest = min(latest, edge["wall_ns"])
@@ -1161,7 +1183,7 @@ def load_baseline_plan(path: Path, candidate: str) -> dict[str, Any]:
     return cast("dict[str, Any]", plan)
 
 
-def _load_arm(arm: Any, where: str, base: Path, candidate: str) -> None:
+def _load_arm(arm: Any, where: str, base: Path, candidate: str, *, hook: str = "") -> None:
     _plan_fields(arm, where, {"game": str, "disc": str, "mode": str, "route": str, "package": str, "pad": str,
                               "arguments": list, "window": list, "exit_at_vblank": int, "env": dict,
                               "timeout_seconds": int},
@@ -1169,10 +1191,10 @@ def _load_arm(arm: Any, where: str, base: Path, candidate: str) -> None:
     for key in ("game", "disc", "route"):
         arm[key] = _published_text(arm[key], f"{where}.{key}")
     timing, ace = arm.setdefault("timing_package", ""), arm.setdefault("ace", "off")
-    if ((arm["mode"], bool(timing)) not in (("Authentic", False), ("Ace", True))
+    if ((arm["mode"], bool(timing or hook)) not in (("Authentic", False), ("Ace", True))
             or (ace != "off" and arm["mode"] == "Authentic")):
         raise PerfAttributionError(f"{where}: mode is Authentic, or Ace with its timing_package", "PLAN_INVALID")
-    if not re.fullmatch(r"[\w.+-]*", timing, re.ASCII) or not re.fullmatch(r"[\w.;=+-]{1,512}", ace, re.ASCII):
+    if not re.fullmatch(r"[\w.+-]*", timing, re.ASCII) or not re.fullmatch(r"[\w.;=:+-]{1,512}", ace, re.ASCII):
         raise PerfAttributionError(f"{where}: timing_package is a package id and ace a launch line", "PLAN_INVALID")
     window = arm["window"]
     if len(window) != 2 or any(type(step) is not int for step in window) or not 1 <= window[0] < window[1] <= 4096:
@@ -1652,6 +1674,243 @@ def release_baseline(plan_path: Path, candidate: str, out: Path | None) -> int:
     return 0 if len(done) == len(results) else 1
 
 
+def _game_rates(times: list[int]) -> dict[str, float]:
+    intervals = sorted(b - a for a, b in pairwise(times))
+    if not intervals:
+        raise PerfAttributionError("no complete game frame interval", "NO_INTERVAL")
+    slow = intervals[-math.ceil(len(intervals) / 100):]
+    return {"intervals": len(intervals), "median_fps": 1e6 / statistics.median(intervals),
+            "low_1pct_fps": 1e6 * len(slow) / sum(slow), "longest_ms": intervals[-1] / 1000}
+
+
+def _ace_parts(path: Path, line: str, scan: _Scan, run: dict[str, Any], unchecked: list[str],
+               failures: list[str]) -> None:
+    """Use the settled report. Only the requested line knows the fixed shape."""
+    if line == "off":
+        return
+    requested = dict(field.split("=", 1) for field in line.split(";")[1:])
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        report = None
+    if (not isinstance(report, dict) or report.get("schema") != 1 or report.get("spec") != line
+            or not isinstance(report.get("effective"), dict) or not isinstance(report.get("unavailable"), dict)):
+        unchecked.append("Ace.report")
+        report = {"effective": {}, "unavailable": {}}
+    parts = run["parts"] = report["effective"].copy()
+    run["unavailable"] = report["unavailable"]
+    unchecked.extend(report["unavailable"])
+    unchecked.extend(scan.run_state["ace_unavailable"])
+    for key, value in requested.items():
+        if key in ("tier", "wideshape") or value in ("0", "off"):
+            continue
+        # Optional parts are top-level fields. Three keep their counters beside the setting.
+        field = "load_auto" if key == "load" and value == "auto" else key
+        actual = parts.get(key, report.get(field))
+        if isinstance(actual, dict):
+            actual = actual.get({"stick": "counts", "pad": "late", "peak": "on"}.get(key, ""))
+        if key == "stick" and key in report["unavailable"]:
+            actual = False  # The report keeps the requested count even when no stick moved.
+        parts[key] = actual
+        if actual is not True and str(actual) != value:
+            unchecked.append(key)
+    if requested.get("wide") == "fill":
+        if parts.get("wide") == "fill":
+            run["shape"] = requested.get("wideshape", "adaptive")
+        if scan.fill is None:
+            unchecked.append("wide")
+        else:
+            run["fill_pictures"], run["black_wings"] = scan.fill
+            if scan.fill[0] <= scan.fill[1]:
+                failures.append("wide")
+    if requested.get("cull") == "on":
+        run["cull_untracked"] = report.get("cull_untracked")
+        if run["cull_untracked"] != 0:
+            unchecked.append("cull")
+
+
+def _ace_samples(path: Path, labels: list[str], first: int, last: int) -> dict[str, list[float]]:
+    """Keep only complete series in this window. A pointer read can leave an empty cell."""
+    try:
+        from enhancement_package import load_sample_rows
+    except ModuleNotFoundError:
+        from tools.enhancement_package import load_sample_rows
+    series: dict[str, list[float]] = {key: [] for key in labels}
+    try:
+        previous = None
+        for row in load_sample_rows(path, ()):
+            if row == previous:
+                continue
+            vblank = int(row["vblank"])
+            if previous and vblank <= int(previous["vblank"]):
+                return {}
+            previous = row
+            if first <= vblank <= last:
+                for key in labels:
+                    try:
+                        value = float(row.get(key, ""))
+                    except ValueError:
+                        continue
+                    if math.isfinite(value):
+                        series[key].append(value)
+    except ValueError:
+        return {}
+    return {key: values for key, values in series.items() if len(values) == last - first + 1 and last > first}
+
+
+def _ace_run(arm: dict[str, Any], folder: Path, run_id: str, labels: list[str], result: dict[str, Any]
+             ) -> dict[str, list[float]]:
+    mode = arm["mode"]
+    run = result[mode]
+    unchecked, failures = result["unchecked"], result["failures"]
+    scan = scan_log(folder / "stderr.log", trace_frames=True)
+    unchecked.extend(scan.site_notes)
+    if mode == "Ace":
+        _ace_parts(folder.parent / "ace.json", arm["ace"], scan, run, unchecked, failures)
+    run["underruns"] = scan.underruns
+    if scan.underruns is None:
+        unchecked.append(f"{mode}.underruns")
+    elif scan.underruns:
+        failures.append(f"{mode}.underruns")
+    evidence = _load_evidence(folder, run_id)
+    run["gpu"] = evidence["gpu"]
+    run["window"] = sorted(scan.run_state["picture"])
+    run["timing_package"] = sorted(scan.run_state["timing_package"])
+    run["spec"] = scan.ace
+    if run["timing_package"] != ([arm["timing_package"]] if arm["timing_package"] else []) or scan.ace != arm["ace"]:
+        raise PerfAttributionError("launch stamps differ from the plan", "WRONG_MODE")
+    if scan.cheats:
+        raise PerfAttributionError("cheats were on", "CHEATS_ON")
+    summary = load_summary(folder / "perf.json")
+    bench = _benchmark_windows(scan, summary)
+    if (bench["run_id"] != run_id or bench["runtime_pid"] != evidence["launch"]["runtime_pid"]
+            or bench["runtime_sha256"] != _file_sha256(arm["executable"])):
+        raise PerfAttributionError("wrong runtime or process", "WRONG_BUILD")
+    window = bench["windows"][0]
+    if (bench["route_sha256"] != arm["inputs"][1] or len(bench["windows"]) != 1
+            or [window["begin_step"], window["end_step"]] != arm["window"]):
+        raise PerfAttributionError("different route or steps", "WRONG_ROUTE")
+    if window["paused"] or not window["paced"] or window["clock_changes"] or window["automatic_loads"]:
+        raise PerfAttributionError("route did not stay paced", "CLOCK_AMBIGUOUS")
+    edges = [fields for tag, fields in scan.benchmarks if tag == "PERF_LOAD"]
+    run["wall_ns"] = window["wall_ns"]
+    try:
+        if scan.malformed_presents or scan.non_monotonic:
+            raise PerfAttributionError("bad present trace", "TRACE_INCOMPLETE")
+        times = _flip_times(scan, folder / "frames.csv", summary, edges, game_window=True)
+        run.update(_game_rates(times))
+    except PerfAttributionError as exc:
+        unchecked.append(f"{mode}.fps")
+        failures.append(f"{mode}.{exc.code}")
+    return _ace_samples(folder.parent / "samples.csv", labels, edges[0]["vblank"], edges[1]["vblank"]) if labels else {}
+
+
+def _compare_ace(result: dict[str, Any], labels: list[str], tolerance: int,
+                 stock: dict[str, list[float]], ace: dict[str, list[float]]) -> None:
+    unchecked, failures = result["unchecked"], result["failures"]
+    logic = result["logic"] = {}
+    for key in labels:
+        if key == "clock":
+            continue
+        if key not in stock or key not in ace:
+            unchecked.append(key)
+        else:
+            logic[key] = stock[key] == ace[key]
+            if not logic[key]:
+                failures.append(key)
+    if not set(labels) - {"clock"}:
+        unchecked.append("logic")
+    for mode, data in (("Authentic", stock), ("Ace", ace)):
+        clock = data.get("clock")
+        if not clock or clock[-1] <= clock[0] or any(a > b for a, b in pairwise(clock)):
+            unchecked.append("speed")
+            return
+        result[mode]["clock_per_second"] = (clock[-1] - clock[0]) * 1e9 / result[mode]["wall_ns"]
+    ratio = result["Ace"]["clock_per_second"] / result["Authentic"]["clock_per_second"]
+    same = 1 - tolerance / 100 <= ratio <= 1 + tolerance / 100
+    result["speed"] = {"ratio": ratio, "tolerance_pct": tolerance, "same": same}
+    if not same:
+        failures.append("speed")
+
+
+def ace_test(path: Path, candidate: str, out: Path) -> int:
+    """Run one build twice from the same seed. Only the comparison leaves the temporary folder."""
+    plan = _plan_fields(json.loads(path.read_text(encoding="utf-8")), "plan", {"arm": dict},
+                        {"samples": dict, "speed_tolerance_pct": int, "hook_package": str})
+    arm = plan["arm"]
+    hook = plan.get("hook_package", "")
+    _load_arm(arm, "arm", path.resolve().parent, candidate, hook=hook)
+    if arm["mode"] != "Ace" or not (arm["ace"].startswith("v1;tier=ace;") or arm["ace"] == "off" and not hook):
+        raise PerfAttributionError("give one Ace arm with its canonical line or off", "PLAN_INVALID")
+    package = json.loads((arm["package"] / "package.json").read_text(encoding="utf-8"))
+    # nk_title_manifest.c records a lone hook as the main package, a second one beside timing.
+    try:
+        options = package["cache"]["codegen_options"]
+    except (KeyError, TypeError):
+        options = None
+    timing = arm["timing_package"]
+    if (not isinstance(options, dict) or options.get("enhancement_package_id") != (timing or hook)
+            or options.get("code_hook_package_id", "") != (hook if timing else "")):
+        raise PerfAttributionError("the build records another Ace package", "WRONG_BUILD")
+    if {"SR_ACE_REPORT", "SR_AUDIOSTAT", "SR_SAMPLE_SPEC", "SR_SAMPLE_OUT"} & arm["env"].keys():
+        raise PerfAttributionError("the Ace test sets its own sample, audio and report variables", "PLAN_INVALID")
+    samples, tolerance = plan.get("samples", {}), plan.get("speed_tolerance_pct", 0)
+    for key, spec in samples.items():
+        if (not re.fullmatch(r"[a-zA-Z0-9_.]{1,47}", key) or key == "vblank" or not isinstance(spec, str)
+                or not re.fullmatch(r"(?:[us](?:8|16|32)|f32)(?: (?:0[xX][\da-fA-F]+|\d+)){1,7}", spec)):
+            raise PerfAttributionError(f"invalid sample {key}", "PLAN_INVALID")
+    if not 0 <= tolerance < 100 or len(samples) > 32:
+        raise PerfAttributionError("use 0 to 99 percent and at most 32 samples", "PLAN_INVALID")
+    if inside_tracked_checkout(out) or out.exists():
+        raise PerfAttributionError("choose a new private result file", "PLAN_INVALID")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    result: dict[str, Any] = {
+        "schema": "nakagawa-ace-test-v1", "date": datetime.now(timezone.utc).isoformat(),
+        "commit": candidate, "device": f"{platform.system()} {platform.release()} {platform.machine()}",
+        "game": arm["game"], "disc": arm["disc"], "route": arm["route"], "route_sha256": arm["inputs"][1],
+        "package": timing or hook, "package_sha256": options.get("enhancement_package_sha256"),
+        "hook_package": hook, "hook_sha256": options.get("code_hook_package_sha256" if timing
+                                                       else "enhancement_package_sha256"),
+        "spec": arm["ace"], "unchecked": [], "failures": [],
+    }
+    captures = []
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        for mode in ("Authentic", "Ace"):
+            result[mode] = {}
+            current: dict[str, Any] = dict(arm, mode=mode, name=mode, env=arm["env"].copy())
+            if mode == "Authentic":
+                current.update(ace="off", timing_package="")
+            # Keep reports separate from any files brought in with the starting save.
+            folder = root / "pair" / mode
+            folder.mkdir(parents=True)
+            env = current["env"]
+            env.update(SR_AUDIOSTAT="1", SR_ACE_REPORT=str(folder / "ace.json"))
+            if samples:
+                spec_path = folder / "samples.txt"
+                spec_path.write_text("".join(f"{key} {spec}\n" for key, spec in samples.items()), encoding="ascii")
+                env.update(SR_SAMPLE_SPEC=str(spec_path), SR_SAMPLE_OUT=str(folder / "samples.csv"))
+            try:
+                entry = _launch(current, {"baseline": "pair"}, candidate, root, "capture", "fresh")
+                captures.append(_ace_run(current, folder / "capture", entry["run_id"], list(samples), result))
+            except (OSError, ValueError) as exc:
+                code = exc.code if isinstance(exc, PerfAttributionError) else "CAPTURE_FAILED"
+                result["failures"].append(f"{mode}.{code}")
+                result["unchecked"].append(f"{mode}.fps")
+                if "underruns" not in result[mode]:
+                    result["unchecked"].append(f"{mode}.underruns")
+                if mode == "Ace" and "parts" not in result[mode]:
+                    result["unchecked"].append("Ace.report")
+                captures.append({})
+    _compare_ace(result, list(samples), tolerance, *captures)
+    result["unchecked"] = sorted(set(result["unchecked"]))
+    result["status"] = "FAIL" if result["failures"] else "INCOMPLETE" if result["unchecked"] else "PASS"
+    with out.open("x", encoding="utf-8") as file:
+        json.dump(result, file, indent=2, allow_nan=False)
+        file.write("\n")
+    return {"PASS": 0, "FAIL": 1, "INCOMPLETE": 2}[result["status"]]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Present cadence and cost attribution for one SR_PERF run, or a diff of two runs")
@@ -1673,10 +1932,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--release-baseline", type=Path, metavar="PLAN.json",
                         help="run the planned release baseline and print its table rows")
     parser.add_argument("--candidate", metavar="COMMIT", help="full commit of the frozen release candidate")
+    parser.add_argument("--ace-test", type=Path, metavar="PLAN.json", help="compare Authentic and Ace on one route")
+    parser.add_argument("--result", type=Path, help="new private JSON file for --ace-test")
     parser.add_argument("--baseline-out", type=Path, metavar="FOLDER",
                         help="private folder for the captures; without it the plan is checked and nothing is launched")
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
     args = parser.parse_args(argv)
+    if args.ace_test is not None or args.result is not None:
+        if (not args.ace_test or not args.result or not re.fullmatch("[0-9a-f]{40}", args.candidate or "")
+                or any((args.release_baseline, args.baseline_out, args.diff, args.perf, args.stderr,
+                        args.benchmark_evidence, args.benchmark_runtime, args.benchmark_route,
+                        args.benchmark_launcher, args.flip_baseline))):
+            parser.error("--ace-test takes only --candidate COMMIT and --result FILE")
+        try:
+            return ace_test(args.ace_test, args.candidate, args.result)
+        except (OSError, ValueError, RecursionError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     if args.release_baseline is not None:
         if args.candidate is None or any(value is not None for value in (args.perf, args.stderr, args.diff,
                                                                          args.benchmark_evidence, args.flip_baseline)):

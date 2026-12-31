@@ -1477,6 +1477,41 @@ A run that reads a mod's files in place of the disc's (#6047) isn't either. It s
 and `tools/boot_gate.py` refuses that log (`mods-run`). A run whose mods were all left out stays eligible, and an
 acceptance run takes none. The flight recorder bundle doesn't name mods yet.
 
+#### Testing one game's Ace Mode (#6342)
+
+Record a route from the title screen through play to a result the game shows. Mark the start and end of play
+with route steps. Run the same installed build on the same device twice, first in Authentic with the
+switches off, then in Ace. Each run starts from its own copy of the same save.
+
+```text
+python tools/perf_attribution.py --ace-test plan.json --candidate <full commit> --result build/result.json
+```
+
+The private plan has one `arm`, the Ace entry from the
+[release baseline](DEBUGGING.md#the-release-baseline-in-one-command-2750). Use the complete canonical `ace`
+line, or `off` for timing alone. For a code hook, put its ID in `hook_package` beside `arm`. Omit
+`arm.timing_package` when the hook runs alone. Beside `arm`, declare the package's `samples` and `speed_tolerance_pct`
+(a whole percent, default zero). For example, a synthetic game could use
+`"samples": {"clock": "u32 0x08801000", "points": "u8 0x08801004"}`.
+These are [sample specs](DEBUGGING.md#sampling-guest-state-per-vblank). The public packages declare rewrites
+but no game clock or result fields. Keep the addresses and result file private.
+
+- Compare the increase of the game's own rising `clock` per wall second between the landmarks. Compare every
+  other value exactly at each VBlank from the start step through the end step. Pick values meant to agree at
+  that cadence. A gap or a stopped clock leaves the affected check open.
+- Count new game frames, including same-buffer redraws, excluding repeats and Smooth motion's extra pictures.
+  FPS is the reciprocal of the median interval and of the mean of the longest 1% (round the count up).
+  Keep the longest interval too.
+- The exit report gives the parts that ran, the Fill shape and whether Wider culling reached its hook.
+  The GPU counts Fill pictures and black wings. Those counts and host sound underruns cover the whole run.
+  Exit 1 names failures, including any underrun or all-black wings. Exit 2 names missing checks or refused
+  input. Exit 0 covers only these paired checks.
+
+The full test still needs each part switched alone with a measured effect (no change fails), side-by-side
+picture checks, saves loaded both ways, and at least 30 minutes watching for stops, rising memory use and
+falling speed. Repeat on every offered device and mark untested devices. Show a dated summary on the game page
+and the full table in compatibility, keeping older versions distinct. Require that evidence before promotion.
+
 ### 10.5. Per-Title Choice and Precedence
 
 The library's default is Authentic or Enhanced. Ace is never a library default: it depends on a package only some titles
