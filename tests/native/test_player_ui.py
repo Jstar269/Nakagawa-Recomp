@@ -16657,7 +16657,7 @@ class NativePlayerUiTests(unittest.TestCase):
             layout = "WAIT_LAID_OUT=15000"
             for touch in (True, False):
                 with self.subTest(touch=touch):
-                    def press(element: int) -> tuple[str, ...]:
+                    def press(element: int, touch: bool = touch) -> tuple[str, ...]:
                         if touch:
                             return (f"MOUSE_ON={element}", "TOUCH_DOWN", "TOUCH_UP")
                         return ("KEY_RETURN",)
