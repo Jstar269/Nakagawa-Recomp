@@ -353,8 +353,8 @@ These tools run on the development host before the native compiler.
   evidence justifies it and should be tracked as semantic debt rather than treated as a general
   translation rule.
 - **Chunking:** generated functions are split into `<game>_recomp_0.c` through
-  `<game>_recomp_N.c`. The count is computed from the discovered functions and
-  `FUNCS_PER_CHUNK`; it is not fixed to eight HST chunks.
+  `<game>_recomp_N.c`. `FUNCS_PER_CHUNK` caps the functions per chunk.
+  `CHUNK_TARGET_BYTES` optionally sets a byte target.
 - **LLVM IR backend (opt-in, #330):** with `--backend=llvm` (`CODEGEN_BACKEND=llvm`),
   `codegen_llvm.py` lowers each function it supports to LLVM IR in `<game>_recomp_<n>.ll`
   beside its C chunk, from the same ownership and transfer rules, and keeps the C body,
@@ -386,7 +386,7 @@ These tools run on the development host before the native compiler.
 
 | Script | Purpose |
 | --- | --- |
-| `codegen_gate.py` | Generate/compile translated code using `$CC` (falling back to `gcc`) and compare the pre-HLE execution trace with a supplied oracle |
+| `codegen_gate.py` | Generate/compile translated code using `$CC` (falling back to `gcc`) and compare the trace before the fixture's exit syscall with a supplied oracle |
 | `funcdiff_cmp.py` | Compare developer-supplied per-function traces |
 | `ppmdiff.py` | Compare framebuffer snapshots, commonly software-vs-Vulkan A/B output |
 | `gen_microtest.py` / `microtest_gate.py` | Build targeted instruction/function verification cases when the required external inputs are available |
@@ -632,7 +632,7 @@ a kernel call.
 | `GAME_BASE` | `0x08804000` | Generic rebased-ELF load base; HST requires `0` |
 | `GAME_ENTRY` | `0x08804000` | Generic entry; HST requires `0` and runtime initialization resolves the actual entry |
 | `VULKAN_SDK` | empty for direct Make; manager discovers explicit > environment > newest valid `C:/VulkanSDK/<version>` | SDK path used for Vulkan headers/import libraries; the manager validates capability before invoking Make |
-| `GAME_EXTRA_ELFS` | empty generically; HST-specific inside its Make block | Additional decrypted modules |
+| `GAME_EXTRA_ELFS` | empty unless supplied by the caller | Additional decrypted modules |
 
 ### Two-phase build
 
@@ -1671,16 +1671,17 @@ Clock ownership:
   `s_last_vblank_ns`, and `s_vbl_latch_ns` by the measured pause interval; this keeps guest
   time continuous and preserves the VBLANK phase. The RTC epoch is not re-anchored, so guest
   wall time lags host wall time by the accumulated pauses for the rest of the session. A pause
-  is not PSP suspend and raises no power callback. Losing focus or minimizing the window does
-  not pause the guest.
+  is not PSP suspend and raises no power callback. On desktop, losing focus does not pause
+  the guest by default. **Pause in background** can request a pause after 400 ms
+  ([settings](PLAYER_UI_DESIGN.md#settings-c6)).
 
   In a room of Online play or Local play (`sr_net_in_room`, `src/rt/hle_network.c`) the player's request and a
   lost controller do not pause ([#5853](https://github.com/Jstar269/nakagawa-recomp/issues/5853)). The scheduler
   asks the host (`SrPauseHost.game_goes_on`) and opens the menu over the running guest (`menu_open`); no clock
   anchor, slice, sound or guest state changes. `src/rt/gui.c` lays the pages out after each window pump
   (`menu_frame`), and a present only records the finished list over the game's picture in the in-game UI's pass.
-  A still picture is presented again when the menu changed. Between two rooms the menu stays. Once
-  no room can follow (`sr_net_rooms_over`: the session is over or its lobby is lost), `menu_frame` closes it and asks
+  A still picture is presented again when the menu changed. Between two rooms the menu stays. Two seconds after
+  the last session ends or the lobby is lost (`sr_net_rooms_over`), `menu_frame` closes it and asks
   for the pause, so the player, now alone, gets the usual pause menu. The app in the background and a scripted pause still stop the guest.
 
   The launcher and the SDL3/Vulkan presenter share the controller selection rule in

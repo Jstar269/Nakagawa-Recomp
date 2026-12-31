@@ -145,8 +145,8 @@ python tools/ghidra_headless.py export-functions
   `--force` to delete the project and analyze again, for example after you replace `EBOOT.elf`.
 - `export-functions` runs `ExportFunctionsCSV.java` and writes the function list.
 
-Each command writes Ghidra's output to `logs/ghidra_<name>.log` (`ghidra_export_functions.log` for
-`export-functions`); the first line is the exact command it ran.
+When the driver starts Ghidra, it writes the command and Ghidra's output to `logs/ghidra_<name>.log`
+(`ghidra_export_functions.log` for `export-functions`). `info` does not start Ghidra.
 
 The function list starts with a `# imageBase=0x...` line and one
 `# block name=... start=... end=... exec=... initialized=...` line per memory block, then an

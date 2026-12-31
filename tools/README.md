@@ -11,14 +11,12 @@ run on the development host and are never executed by `hst.exe` at runtime. For 
 
 2. **`imports.py <elf> <base> --toml=build/<g>/<g>_imports.toml`**
    Walk the import tables, resolve MIPS NIDs to HLE handler names.
-   `codegen.py` reads this TOML at translation time.
+   The TOML is a report. `codegen.py` calls `parse_imports()` on the ELF.
 
 3. **`codegen.py <elf> build/<g>/<g>_recomp.c --base=<base>`**
    MIPS → C. Consumes `analyze.py`'s function boundaries. The generator splits the
-   output into `<g>_recomp_0.c` through `<g>_recomp_N.c`; the number of translation
-   units is determined by the discovered function count and `FUNCS_PER_CHUNK`, not by
-   a fixed HST-specific chunk count. The split keeps individual files practical for
-   gcc `-O0` compilation.
+   output into `<g>_recomp_0.c` through `<g>_recomp_N.c`. `FUNCS_PER_CHUNK` caps the
+   functions per file. `CHUNK_TARGET_BYTES` optionally sets a byte target.
 
 4. **`mingw32-make GAME_NAME=<g> GAME_ELF=<elf> GAME_BASE=<b> GAME_ENTRY=<e> all`**
    Drives the two-phase pipeline and compile. Set `VULKAN_SDK` for direct Make invocations; the
@@ -30,8 +28,8 @@ run on the development host and are never executed by `hst.exe` at runtime. For 
 ## Gates
 
 - **`codegen_gate.py <elf> <oracle.trace> <workdir>`** — external-oracle gate.
-  Generates C, compiles with `$CC` (or `gcc`), runs to the first HLE boundary, and compares the
-  pre-HLE trace with a user-supplied oracle trace (captured from PPSSPP or the reference interpreter).
+  Generates C, compiles with `$CC` (or `gcc`) and compares the trace up to the exit
+  syscall in the fixture's `exit_stub` against the supplied oracle trace.
 - **`verify_gates.py`** — orchestrates the optional codegen and microtest gates used by
   `make verify`; it reports blocked when their external inputs are absent.
 - **`funcdiff_cmp.py <oracle-trace> <my-trace> <entry-step>`** — compares per-function
@@ -153,8 +151,8 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `llvm_ir.py` | Structured LLVM IR builder mirroring the LLVM C API data model (module, function, block, builder). |
 | `lowering_plan.py` | Backend-neutral lowering plan of one function: decoded operations and resolved transfers (#330). |
 | `prx_reloc_model.py` | Model every PSP module relocation as a function of the load base, for position-independent module translation. |
-| `host_stubs.py` | Semantic name overrides for known guest functions, imported by the generator. |
-| `codegen_hst_stubs.py` | The hand-written C bodies the generator emits for specific HST guest addresses (`--profile=hst`), as data keyed by address. |
+| `host_stubs.py` | The generator's empty table of HST constant-return stubs. |
+| `codegen_hst_stubs.py` | The empty HST custom-stub table and the record of the retired stubs. |
 | `compat_overrides.py` | Semantic-debt manifest of every game-address-specific override in the runtime. |
 | `entry_frame_balance.py` | Stack-symbolic entry classification: callable boundary versus resume PC. |
 | `miss_seeds.py` | Merge the dispatch-miss files a run writes (`SR_MISS_SEEDS`) into a per-title seed list that `analyze.py` and `codegen.py` take as `--miss-seeds` (#1848); `symbols` adds an executable's checked function symbols to such a list (#3912). |
@@ -179,7 +177,7 @@ set, so a new subpackage cannot ship undiscoverable either:
 
 | Module | Purpose |
 | --- | --- |
-| `codegen_gate.py` | External-oracle gate: generate, compile, run to the first HLE boundary, compare traces. |
+| `codegen_gate.py` | Generate, compile and compare a fixture's pre-exit trace with the supplied oracle trace. |
 | `microtest_gate.py` | Run the generated micro-tests for translator regressions. |
 | `funcdiff_cmp.py` | Fail-closed per-function trace comparison against a developer-supplied oracle trace. |
 | `verify_gates.py` | Run the optional differential verification gates without shell-specific syntax. |

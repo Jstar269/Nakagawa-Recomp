@@ -100,16 +100,14 @@ The project intends to:
   rendering and recovery are each reported, and a stage that was not proven reads `NOT_RUN`, `BLOCKED` or `SKIP`.
   Retail titles stay local-only: a run on a user's own game is recorded outside the public tree, and only a
   public-safe summary is published;
-- deliver one-click play from a PSP ISO the user owns, without the developer toolchain, within the lawful-input
-  and fail-closed rules;
 - move more of the runtime from high-level emulation to low-level emulation, measured against a physical PSP;
-- take the Linux and Android player builds, which are Experimental in v0.1.0, to full support ([#6166](https://github.com/Jstar269/nakagawa-recomp/issues/6166),
-  [#360](https://github.com/Jstar269/nakagawa-recomp/issues/360); see [LINUX_DEVELOPMENT.md](LINUX_DEVELOPMENT.md) and
-  [ANDROID_DEVELOPMENT.md](ANDROID_DEVELOPMENT.md)) and bring the player to macOS
+- check the Experimental [Linux archive](LINUX_DEVELOPMENT.md) on a desktop and Steam Deck
+  ([#6166](https://github.com/Jstar269/nakagawa-recomp/issues/6166)), extend [Android support](ANDROID_DEVELOPMENT.md)
+  ([#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)) and bring the player to macOS
   ([#329](https://github.com/Jstar269/nakagawa-recomp/issues/329)).
 
-It does not intend to bundle games, firmware, console-unique or user keys, or proprietary PSP fonts (the player ships
-open-licensed UI fonts in `assets/fonts/ui/`), to download game data, or to help users obtain
+It does not intend to bundle retail games, firmware, console-unique or user keys, or proprietary PSP fonts (the
+player ships open-licensed UI fonts in `assets/fonts/ui/`), to download game data, or to help users obtain
 games they do not own. Live priorities are the open [GitHub issues](https://github.com/Jstar269/nakagawa-recomp/issues).
 
 ## Dependency direction
@@ -210,9 +208,9 @@ and explicit maintainer authorization.
 ## What Nakagawa is, and what it isn't
 
 Nakagawa Recomp turns a PSP game you own into a native program on your computer.
-See [Platform support](PLATFORMS.md#support-tiers) for the available builds. It doesn't include any game.
+See [Platform support](PLATFORMS.md#support-tiers) for the available builds. It doesn't include any retail game.
 
-- **No game data in this repository.** There are no game files, no code generated from a game, no keys tied to a
+- **No game data in this repository.** There are no retail game files, no code generated from a retail game, no keys tied to a
   console, no PSP firmware and none of the PSP's system fonts. The built-in PSP keys come from the public
   decryption tables PPSSPP also ships ([credits](../CREDITS.md)). The Experimental
   [font importer](SETUP.md#your-own-firmware) runs only when you ask. Running firmware is still planned
@@ -285,8 +283,8 @@ Nakagawa is a work in progress with one playable retail game.
 Nakagawa Recomp is a static recompiler for the PlayStation Portable. It translates a game's MIPS code into C once,
 before you play, and compiles it into a native program. Like an emulator, its runtime re-creates the PSP's
 system software, graphics and sound, and a small interpreter runs valid code that wasn't translated, inside code the
-analyzer found. You supply the
-game from your own disc: Nakagawa includes no games, game data, firmware or system fonts.
+analyzer found. You supply the game from your own disc. Nakagawa includes two showcase demos, but no retail
+game data, firmware or Sony system fonts.
 
 | Approach | How the game runs | Which games | What you get |
 | :--- | :--- | :--- | :--- |
@@ -301,9 +299,9 @@ game from your own disc: Nakagawa includes no games, game data, firmware or syst
 Nakagawa translates the game's machine code into C ahead of time and compiles it together with a runtime that stands
 in for the PSP's system software, graphics and sound. The player is written in C with SDL3 and Vulkan.
 
-- A new library defaults to **Authentic**. **Enhanced** offers options
-  such as texture filtering, Smooth motion (for games that run at 30 FPS), Widescreen (for 3D
-  scenes) and sharper enlarging with AMD FSR 1, and each one can be turned off.
+- The library defaults to **Authentic**. You can change the mode for the library or one game.
+  **Enhanced** offers options such as texture filtering, Smooth motion (for games that run at 30 FPS), Widescreen
+  (for 3D scenes) and sharper enlarging with AMD FSR 1, and each one can be turned off.
 - When a game needs something Nakagawa doesn't support, it usually stops and names the missing piece, but not
   always: some games end without naming a cause, and some keep running on a black screen.
 - No games, firmware or Sony system fonts ship here, and no game data is ever downloaded. Games show the project's

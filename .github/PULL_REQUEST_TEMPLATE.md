@@ -27,7 +27,7 @@ Closes #
 ## Only if it applies
 
 <!-- Delete what does not apply. List each new file and where it came from.
-     **Trusted provenance attestation** and **Hygiene and security** stay red until a maintainer admits the new files. See "New test files" in CONTRIBUTING.md for the exception. -->
+     **Trusted provenance attestation** and **Hygiene and security** stay red until a maintainer admits the new files. See "New test files" and "New documentation pages" in CONTRIBUTING.md for exceptions. -->
 
 | New file | Written by, or derived from (project and revision) | License |
 | --- | --- | --- |

@@ -223,7 +223,8 @@ rebuild with SDL3_ttf installed.
 - **BUILD GAME** runs the system's own CPython, `gcc` and `make` from `PATH`. For CPython it
   looks for a 3.15 as `python3.15`, `python3` or `python`, and only when no 3.15 is runnable for a
   3.14 as `python3.14`, `python3` or `python`; each is version-checked. `PYTHON` picks the
-  interpreter instead, by a name looked up on `PATH` (`PYTHON=python3.15`) or by its path. Nothing is downloaded on Linux: the pinned prerequisite download is Windows-only. When a
+  interpreter instead, by a name looked up on `PATH` (`PYTHON=python3.15`) or by its path. Only Windows
+  downloads pinned build prerequisites. When a
   tool is missing, the card names it and the Ubuntu package that provides it
   (`BUILD_TOOLCHAIN_MISSING`). Where the system's own files are read-only (`/usr` on SteamOS or Fedora Silverblue)
   the usual package install does not work, so the card names the

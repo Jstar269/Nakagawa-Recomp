@@ -113,7 +113,7 @@ The jobs:
 | `c_coverage` ("C coverage (informational)") | not present | 1 job, added later, on the nightly schedule and a manual run only (not required, a hosted runner; [Coverage](#coverage)) |
 | `coverage_upload` ("Upload coverage to Codecov (informational)") | not present | 1 job, added later, about a minute after `python_tools` (and `c_coverage`) end: the only job with `id-token: write`, it runs no candidate byte (not required, a hosted runner; [Coverage](#coverage)) |
 | `native_tools` | 3 parts, 7.9-9.2 min | 5 parts since #3166 ([Native gates in parallel parts](#native-gates-in-parallel-parts)): `core`, `translation`, `gpu`, `player`, `routes`, medians 7.0-15.1 min over 12 successful full runs (measured 2026-11-27 to 2026-11-28: core 15.1, translation 9.1, gpu 12.9, player 12.3, routes 7.0), against 6.4-12.9 expected from the step medians |
-| `python_tools` | 6 shards, 4.2-18.2 min | 6 shards since #3166, `test_production_smoke` planned class by class. The current plan estimates 608.0 s per shard. With the weights of 2026-12-21 each was planned at 622 s (about 10.4 min). With the weights before those, shard 0 took 0.7-0.9 min and the slowest shard 11.5-19.8 min in three full runs. Before #3166, 4 shards of whole modules: `test_production_smoke` alone, planned at about 16 min, and three planned at about 14 min; medians 16.4-19.7 min a shard over 50 successful full runs (measured 2026-11-26 to 2026-11-28: the `test_production_smoke` shard 18.5, the others 16.4, 19.7 and 18.4) |
+| `python_tools` | 6 shards, 4.2-18.2 min | 6 shards since #3166, `test_production_smoke` planned class by class. See [Python test sharding](#python-test-sharding) for the current plan. With the weights of 2026-12-21 each was planned at 622 s (about 10.4 min). With the weights before those, shard 0 took 0.7-0.9 min and the slowest shard 11.5-19.8 min in three full runs. Before #3166, 4 shards of whole modules: `test_production_smoke` alone, planned at about 16 min, and three planned at about 14 min; medians 16.4-19.7 min a shard over 50 successful full runs (measured 2026-11-26 to 2026-11-28: the `test_production_smoke` shard 18.5, the others 16.4, 19.7 and 18.4) |
 | `windows_runtime` | 6 parts, 4.2-9.7 min (4.5-12.0 in run 42258417250) | 6 groups of parts since #3166, medians 8.9-13.3 min over 21 completed full runs (measured 2026-11-27 to 2026-11-28: smoke-ladder-fuzz 10.9, player 10.0, homebrew 10.2, routes 13.3, cosim 8.9, selftests 11.3), against 9.3-13.6 expected (smoke-ladder-fuzz 13.1, player 10.1, homebrew 10.5, cosim 9.3, selftests 12.4, each the sum of its steps' medians, about half a minute under a whole job; routes at its measured 13.6). Before #3166, 4 groups, 8.1-13.9 min in run 43055225113 (smoke 8.1, routes 13.9, selftests 9.3, ladder-fuzz 9.7), medians 7.3-25.0 min over the 20 full runs of 2026-11-25 to 2026-11-26 (smoke 25.0, selftests 20.1, routes 13.6, ladder-fuzz 7.3) |
 | `windows_vulkan` ("Windows Vulkan on lavapipe (informational)") | not present | 1 `windows-2025` job, added later, on the nightly schedule and a manual run only (not required; [Windows drawing on lavapipe](#windows-drawing-on-lavapipe)) |
 | `static_analysis` ("Static analysis (informational)") | not present | 1 job, added later, on a manual run only (not required, a hosted runner; [Static analysis on request](#static-analysis-on-request)) |
@@ -258,20 +258,21 @@ Markdown lint and the main smoke reach it through the always-required hygiene jo
 to, so `tools/ci_required.py` takes no result of their own; it only checks that their run flags
 (`RUN_MARKDOWN`, `RUN_MAIN_SMOKE`) are explicit booleans. The fixture build reached
 it through `public_export` while it was a step there; the separate `profile_zero_fixture` job
-before that reached it only through the gates that needed it. Each merged job's `timeout-minutes`
-covers its parts: hygiene 35 (15 + 10 + 10), public export 30 (15 + 15) while it held the
-fixture steps, 15 each for it and `guest_fixtures` now, each Windows group 25 per part plus the own
+before that reached it only through the gates that needed it. Each merged job's original `timeout-minutes`
+covered its parts: hygiene 35 (15 + 10 + 10), public export 30 (15 + 15) while it held the
+fixture steps, 15 each for it and `guest_fixtures` after the split, each Windows group 25 per part plus the
 limit of each step in it (smoke-ladder-fuzz 75, player 25, homebrew 85 with the homebrew import
 routes' 25 and the release prerequisites route's 35, routes 25, cosim 25, selftests 45 with the Windows-only Python tests' 20), and each Python shard 60, twice the former 30 because it
 does about twice the work.
 
-Since #4694 six limits hold more than that, each about twice the slowest successful run among the 60
+In #4694 seven limits rose to about twice the slowest successful run among the 60
 newest `CI` runs on 2026-12-16, because a slow hosted runner cancelled the Windows `routes` group at its
 limit in 7 of 17 runs (its native core suite took 13 to 22 minutes): Windows `routes` 50 (slowest
 successful run 22.9 minutes), `cosim` 35 (16.0) and `player` 30 (13.6), `native_tools` 60 (29.1), `linux_gcc16` 35
-(15.2), `linux_arm64` 35 (15.4) and `c_coverage` 105 (51.7, one run). `static_analysis` has 60, and no hosted run
-yet. Windows `player` has 60 since #6159: its 699 window tests take 22 minutes, and the job ran into its 30.
+(15.2), `linux_arm64` 35 (15.4) and `c_coverage` 105 (51.7, one run). `static_analysis` has 60.
+Windows `player` has 60 since #6159: its 699 window tests took 22 minutes, and the job ran into its 30.
 Windows `routes` has 85 since #6195: it passed in 42.8 and 44.2 minutes with #6159, close to its 50.
+The two Linux canaries now have 75 minutes each.
 `native_tools` has 120 since #6261: its `gpu` part passed in up to 58.7 minutes, close to its 60.
 A limit still ends a hung job;
 `tools/test_public_ci_wiring.py` pins the Windows groups' numbers. Since #5734 the Windows
@@ -1375,8 +1376,8 @@ every test exactly once; each test already uses its own temporary data roots. Th
 and smokes run from that tree. A second step builds every target in the CMake `Release`
 configuration, in its own tree: `-O3` under the top-level `-Wall -Wextra -Werror` reports warnings
 the default build type does not, and such a break went unseen until #3134. That step compiles and
-links only; it runs no test from the Release tree. These checks run no commercial
-game and establish neither PSP hardware acceptance nor a window on a real Linux desktop (#6166).
+links only; it runs no test from the Release tree. These checks do not establish retail compatibility, PSP hardware acceptance or
+interactive desktop presentation ([#6166](https://github.com/Jstar269/nakagawa-recomp/issues/6166)).
 
 ### Android emulator smoke
 
@@ -1964,8 +1965,8 @@ in the same three runs.
 The suite runs on six shards, and the Makefile-coupled subset on five. Since that measurement, two
 modules were removed (#5996).
 
-`--plan` estimates 608.0 seconds per shard for the full suite, and `--plan --select makefile --num-shards 5`
-estimates 724.5 seconds per shard. Five shards would plan the full suite to 729.7 seconds each.
+`--plan` estimates 608.3 seconds per shard for the full suite. `--plan --select makefile --num-shards 5`
+estimates 724.65 to 724.66 seconds per shard. Five shards would plan the full suite to 729.96 seconds each.
 `tools/test_ci_test_shards.py` holds both
 plans to two bounds: the slowest shard plans within 5 % of the fastest, and none plans over 15
 minutes. The first fails when one unit outweighs a whole shard, as that class did: refresh the

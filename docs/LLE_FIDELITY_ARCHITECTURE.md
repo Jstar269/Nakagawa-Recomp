@@ -14,7 +14,7 @@ Every component of the guest title—including executables, dynamic PRX librarie
 
 > **Note (CPU exception semantics):** EPC, Cause (BD and ExcCode) and BadVAddr are now hardware-measured for a user-mode `break`, a `break` in a branch delay slot, and a user-mode load from a kernel address (runs PSP-A1-01..PSP-A3-01; see [HARDWARE_ORACLE.md](HARDWARE_ORACLE.md)). Exception vector base, BEV/ERL behaviour, syscall and coprocessor-unusable exceptions, and handler entry/return remain unmeasured.
 >
-> **Note (data-access address errors):** the measured kernel-address AdEL is now raised by an actual load, not only by a direct call into the exception helper. Under the LLE gate, `sr_cpu_data_access_fault()` rejects a user-mode access at or above `0x80000000` and the interpreter enters the exception vector with BadVAddr set. This matters because the default accessors cannot express that outcome: `SR_PHYS()` masks every guest address with `0x1FFFFFFF`, so a kernel-segment address aliases onto the same host byte as its user-segment counterpart and the access silently succeeds. With the gate off that masking behaviour is unchanged. Alignment-driven AdEL/AdES is **synthetic**: it follows the MIPS32 architectural rule, and no probe has yet measured the PSP's EPC/BadVAddr for a misaligned access or for a store. Generated code does not yet consult this check — only the interpreter does.
+> **Note (data-access address errors):** With `--lle-cpu`, both the interpreter and generated C check guest accesses through `sr_cpu_data_access_fault()`. A user-mode access at or above `0x80000000` faults before address masking. With the gate off, `SR_PHYS()` still masks addresses with `0x1FFFFFFF`. [Hardware probes](HARDWARE_ORACLE.md) measured the kernel-address load (PSP-A3-01), misaligned word and halfword accesses including a delay slot (PSP-A3-02..05), and VFPU alignment cases (PSP-A3-08..11).
 
 ### 1.2 The Role of HLE
 
@@ -229,7 +229,7 @@ In early Nakagawa development, executing `module_start` for `libfont.prx` and `p
 - **ISO vs. Firmware Reality:** The PGF font files (`jpn0.pgf`, `ltn0.pgf`, etc.) are located in the PSP's internal `flash0:/font/` filesystem partition, **not** on the game UMD disc.
 - **Honest Prerequisite Discipline:** We do not sacrifice fidelity merely to claim "Program + ISO". If authentic rendering requires the genuine Sony PGF font, we state clearly:
   $$\text{Nakagawa} + \text{Game ISO} + \text{User-Supplied Console Font (flash0)}$$
-- A non-authentic TTF replacement mode may exist solely as an optional, clearly labeled developer fallback, but it is **not** the architectural baseline.
+- The build supplies [18 replacement PGFs](../font/README.md) for use without the console fonts. Their outlines differ from Sony's.
 
 ---
 

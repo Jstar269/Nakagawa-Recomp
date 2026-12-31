@@ -220,7 +220,7 @@ The summary fields mean:
 - `textures` counts cache hits/misses and central decode calls. `storage` separates public ISO and
   VFS byte/read/failure counters. `media` counts H.264 and ATRAC decode calls, elapsed time, and
   failures. If the host H.264 backend is unavailable, the runtime reports its named boundary
-  (`H.264 backend unavailable; in the works (#283)`) instead of manufacturing a decode result.
+  (`H.264 backend unavailable`) instead of manufacturing a decode result.
   `audio` separates SAS mix time from host output-enqueue time and frames; public builds play sound through
   SDL3 (#301), and with no output device the game runs silently.
 
@@ -1922,7 +1922,7 @@ All three files keep the pixel at `0x04084000`. Only a CPU word load reads GE st
 
 #### Headless VRAM capture and PNG export
 
-Set `SR_VRAMDUMP=<vblank>[,<vblank>...]` and `SR_VRAMDUMP_DIR=<existing-directory>` to capture at up to eight unique vblank numbers. A request is serviced only when that vblank presents a display frame; an unpresented selection is reported as `NOT_CAPTURED`. Each serviced selection writes `vram_<vblank>.bin` (the complete 2 MiB PSP VRAM image) and `vram_<vblank>.json` (display and GE draw framebuffers, depth buffer, bound texture-level registers, and loaded CLUT metadata/data). This is off by default and host-side. A GPU backend may materialize pending render-target state at the capture boundary before copying it. A texture level outside the captured VRAM image is marked `in_vram: false` and cannot be exported from that snapshot; report it as an unavailable VRAM surface under issue #314. In developer mode the pause menu's VRAM viewer also shows the captures the run wrote ([Developer mode](#developer-mode-profile-hud-vram-viewer-and-profile-page)).
+Set `SR_VRAMDUMP=<vblank>[,<vblank>...]` and `SR_VRAMDUMP_DIR=<existing-directory>` to capture at up to eight unique vblank numbers. A request is serviced only when that vblank presents a display frame; an unpresented selection is reported as `NOT_CAPTURED`. Each serviced selection writes `vram_<vblank>.bin` (the complete 2 MiB PSP VRAM image) and `vram_<vblank>.json` (display and GE draw framebuffers, depth buffer, bound texture-level registers, and loaded CLUT metadata/data). This is off by default and host-side. A GPU backend may materialize pending render-target state at the capture boundary before copying it. A texture level outside the captured VRAM image is marked `in_vram: false` and cannot be exported from that snapshot. In developer mode the pause menu's VRAM viewer also shows the captures the run wrote ([Developer mode](#developer-mode-profile-hud-vram-viewer-and-profile-page)).
 
 Decode one surface from a raw image with `nk_cli vram`:
 
@@ -1937,7 +1937,7 @@ nk_cli vram --from-sidecar capture/vram_120.json --out-dir capture/png
 
 Supported formats are `5650`, `5551`, `4444`, `8888`, `CLUT4`, `CLUT8`, `CLUT16`, `CLUT32`, `DXT1`, `DXT3`, `DXT5`, and `DEPTH16`. `--swizzled` applies PSP swizzle addressing to non-DXT textures. Sidecar mode exports each named VRAM surface, including the loaded palette and a grayscale depth preview. The CLI compiles the existing GE sampler into a temporary decoder with GCC, so Windows users need UCRT64 GCC on `PATH`.
 
-`mingw32-make --no-print-directory display-smoke-run` checks raw-to-PNG pixels against the display smoke fixture's host-sink PPM and checks that enabling the capture leaves that PPM byte-identical. This headless check uses the existing `SR_FIRST_FRAME_DUMP` host-sink PPM; `SR_FBSNAP` and `SR_FBDUMP` captures are published from the same `SR_VIDEO=offscreen` sink as well. The in-player VRAM viewer is developer mode's pause page ([Developer mode](#developer-mode-profile-hud-vram-viewer-and-profile-page)). Neither developer page has been measured or checked on a real game yet ([#6163](https://github.com/Jstar269/nakagawa-recomp/issues/6163)).
+`mingw32-make --no-print-directory display-smoke-run` checks raw-to-PNG pixels against the display smoke fixture's host-sink PPM and checks that enabling the capture leaves that PPM byte-identical. This headless check uses the existing `SR_FIRST_FRAME_DUMP` host-sink PPM; `SR_FBSNAP` and `SR_FBDUMP` captures are published from the same `SR_VIDEO=offscreen` sink as well. The in-player VRAM viewer is developer mode's pause page ([Developer mode](#developer-mode-profile-hud-vram-viewer-and-profile-page)). The real-game check is tracked by [#6163](https://github.com/Jstar269/nakagawa-recomp/issues/6163).
 
 #### GE scene dump
 
@@ -2226,8 +2226,8 @@ $env:SR_LOADSTATE = "<your private states folder>\<disc ID>.nkstate"
   does not wait. Cheats are refused in this mode, as for `SR_RECORD`.
 - `SR_SAVESTATE_DIR` refuses to start without `SR_DETERMINISTIC_CLOCK=1`, in a build with no
   `SR_BUILD_ID` (`no-runtime-identity`), or with `SR_RECORD` or `SR_REPLAY`. `SR_BUILD_ID` comes
-  from the Makefile build in a Git checkout (or `SR_SOURCE_COMMIT`); a CMake build and a Makefile
-  build outside Git have none, so only the Makefile build in a checkout can use save states.
+  from `SR_SOURCE_COMMIT`, which Make defaults to the Git revision. Outside a checkout,
+  supply the source commit explicitly. CMake does not set it.
 
 What stage 1 does not do, by design or not yet:
 
@@ -2438,7 +2438,7 @@ scan: they are excluded from `presenting` and never counted as a stall.
 | `SR_VIDEOREC_FFMPEG=PATH` | Absolute path of the FFmpeg a recording uses; default: the first absolute `PATH` entry that holds it |
 | `SR_DEVELOPER_MODE=0\|1` | Developer mode (the launcher exports its setting): `F3`'s profile HUD and the pause menu's VRAM viewer and Profile page |
 | `SR_REDUCE_MOTION=on\|off\|system` | The launcher's Reduce motion choice (it always exports one): `on` makes the pause overlay's transitions cuts, `off` lets them ease, and `system` (the launcher's Automatic), unset or anything else follows Windows' Animation effects as the overlay draws. On Android the launcher sends `on` or `off` for Automatic too, from Remove animations as the game starts |
-| `SR_PAUSE_IN_BACKGROUND=0\|1` | The launcher's Pause in background setting (it always exports one): `1` opens the pause menu once the player has been in another window for 400 ms. Never while the game has an Online or Local play session open (in a room or between two); it opens when that ends if the player is still away. Never in an automated, recorded or hidden-window run, or on Android; default: off |
+| `SR_PAUSE_IN_BACKGROUND=0\|1` | The launcher's Pause in background setting (it always exports one): `1` opens the pause menu once the player has been in another window for 400 ms. Never while the game has an Online or Local play session open (in a room or between two); it waits two seconds after the session ends or the lobby is lost and opens if the player is still away. Never in an automated, recorded or hidden-window run, or on Android; default: off |
 | `SR_NOVBPACE=0\|1` | Vblank pacing mode: unset, empty, or "0" = paced (default); "1" = turbo. Any other value fails closed at startup |
 | `SR_DETERMINISTIC_CLOCK=0\|1` | Guest time as a function of the guest's work, never the host clock (#2037). `1` = on; unset, empty or `0` = off. `1` with `SR_NOVBPACE=0`, or any other value, fails closed at startup |
 | `SR_DETERMINISTIC_SLICE_US=N` | Guest microseconds the deterministic clock charges per scheduler boundary: 1..100000, default 100 |
@@ -3287,7 +3287,7 @@ The Vulkan runtime (`src/rt/gpu_sdl3vk/`) includes an opt-in in-game performance
 
 - **Startup Switch**: Launch with `SR_HUD=1` to have the overlay enabled at startup.
 - **Runtime Toggle**: Press `F3` while the game window is focused to toggle the overlay on or off; in developer mode
-  it steps through the profile HUD as well (below). (`F1`, like `Esc` and the controller's Guide button, pauses the game; see [Clocks](ARCHITECTURE.md#clocks).)
+  it steps through the profile HUD as well (below). (`F1`, like `Esc` and the controller's Guide button, opens the menu without pausing in an Online or Local play room. See [Clocks](ARCHITECTURE.md#clocks).)
 - **Telemetry Displayed**:
   - **Game FPS**: New game frames per second. A new frame is a present whose guest framebuffer differs from the
     previous present's, the flip that `tools/perf_attribution.py` counts. This is the frame rate a player sees.

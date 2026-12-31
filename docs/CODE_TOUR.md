@@ -129,11 +129,12 @@ normally with `--gui` (`nk_platform_spawn_process()` in `src/core/nk_platform_wi
 
 The game's `main()` is in `src/rt/driver.c`. It loads the program into guest memory
 (`sr_mem_init()` and `sr_load_segment()` in `src/rt/recomp.c`), calls `sr_register_all()` so the
-runtime knows every translated function, and checks there is one at the entry point. Then
+runtime can look up the entry point. If it is missing, the driver tries the title's configured
+fallback entry and stops if neither resolves. Then
 `gui_init()` in `src/rt/gui.c` opens the window and picks the presenter (SDL3 with Vulkan by
 default), and `sched_run()` in `src/rt/sched.c` starts the game's first thread at the entry point.
 
-All guest state lives in one `CpuState` (`src/rt/recomp.h`): the 32 registers (MIPS `$ra` is
+Each guest thread has a `CpuState` (`src/rt/recomp.h`) with 32 general registers (MIPS `$ra` is
 `r[31]`), the FPU and VFPU registers, and the transfer state. Its layout is a versioned ABI
 (`SR_CPUSTATE_ABI_VERSION`); [`ARCHITECTURE.md`](ARCHITECTURE.md#cpustate-abi) describes it.
 
@@ -147,8 +148,7 @@ target is only known at run time, it goes through the dispatch functions in `src
 If the target is valid code that was not translated, the interpreter floor in
 `src/rt/guest_interp.c` runs it, but only inside a span the analyzer owns. Anything else (an
 address outside every span, an instruction form the interpreter does not support) stops the run
-with a named error instead of guessing. [AGENTS.md section 7](../AGENTS.md#7-current-execution-contract)
-is the exact contract.
+with a named error instead of guessing. See the [current execution contract](ARCHITECTURE.md#current-execution-contract).
 
 ## 9. Threads: `src/rt/sched.c`
 

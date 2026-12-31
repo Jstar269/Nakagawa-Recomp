@@ -63,9 +63,9 @@ first N bytes at a measured boundary; the probe reports success in the record's
 overrun on the reading side; a cell that cannot be recorded in user mode is a `SKIP`
 row with its reason.
 
-`CASE=ge-nan` (#69), `CASE=audio-query` (#311), `CASE=dma-cells` (#303) and
-`CASE=delay-zero` were measured on a PSP-3000; `docs/HARDWARE_ORACLE.md` indexes
-their records.
+The [measured index](../../../docs/HARDWARE_ORACLE.md#measured-to-date-index--exact-cells-only-do-not-generalize)
+records the results for `CASE=ge-nan`, `CASE=audio-query`, `CASE=dma-cells` and
+`CASE=delay-zero`.
 
 ## Checking a built probe before it is loaded
 
@@ -304,12 +304,11 @@ The Makefile keeps these variants at `PSP_LARGE_MEMORY=0`. Each allocates one
 page-aligned `0x11000`-byte block from the high end of partition 2. The block
 contains a `0x1000` pre-guard, the `0xC000` payload, a `0x1000` post-guard, a
 `0x2000` owned overflow band, and a `0x1000` tail-guard. While holding it, the
-probe uses `PSP_SMEM_Addr` to check one page at both `block_end` and
-`block_begin - 0x1000`; either successful neighbor allocation makes the run
-`SKIP` before DMAC. The full request is statically constrained to the owned
-post-guard and overflow band. Cache writeback/invalidation brackets each
-transfer. `setup_mask=0x0F` means block allocation, page geometry, end-neighbor
-refusal, and begin-neighbor refusal passed (bits 0 through 3 respectively).
+probe uses `PSP_SMEM_Addr` to check one page at `block_end`. A successful
+neighbor allocation makes the run `SKIP` before DMAC. The full request is
+statically constrained to the owned post-guard and overflow band. Cache
+writeback/invalidation brackets each transfer. `setup_mask=0x07` means block
+allocation, page geometry and end-neighbor refusal passed (bits 0 through 2).
 Any pre/tail guard mutation fails the record and its parser.
 
 Tier S emits eight size-zero records: S0-a null destination, S0-b null source,
@@ -961,14 +960,8 @@ log. `io_cases_host.c` (mode `fontlist`) runs the case against a fake font libra
 for the tests in `tools/test_psp_oracle.py`.
 
 The host campaign plan requires one staged PRX for each queued case. It launches
-one PRX per boot and issues a PSPLink soft reset between completed cases. The
-queue starts with `transport-write`, then runs the new cases in the table
-order, then every remaining README `NOT_RUN` probe: `smoke`,
-`thread-exit-delete`, `teardown-test`, `io-matrix`, `display-mask-duty`,
-`display-wait-late`, `display-wait-priority`, `display-vblank-window`,
-`fpu-vector`, `cache-alias`, `audio-query`, `ge-nan`, `dma-cells`, the five
-`dma-invalid-tail-*` launches, and the four `mutex-*` launches. `delay-zero` is
-not queued because it is already measured.
+`transport-write` first, then the cases in plan order, with a PSPLink soft
+reset before each case after the preflight.
 
 The private plan is a schema 1 JSON object with these fields: `campaign_id`,
 `session_id` (the hardware lock holder), `source_commit`, `console_model`,

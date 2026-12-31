@@ -209,6 +209,8 @@ Every launch runs in a temporary sandbox inside the title's build directory:
   `SR_INPUT_PROFILE` is removed from the child's environment, so neither a flight
   recorder nor a person's input-profile override reaches the run.
 
+An inherited `SR_MEMSTICK` still overrides the save folder. Unset it before running the route.
+
 The sandbox is deleted when the run ends.
 
 ## Launch surfaces

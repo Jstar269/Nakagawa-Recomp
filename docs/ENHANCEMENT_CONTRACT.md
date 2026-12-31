@@ -433,7 +433,7 @@ The enhancement subsystem was built in phases, each keeping fidelity intact:
      `presentation` payload stays forbidden in the schema.
    - Authentic mode, the default, keeps the guarantee this phase was meant to prove: with every part off, the
      player runs the authentic path (section 10).
-3. **Phase 3: Asset Replacement Engine (not built; section 10.12 is a development-only texture replacement):**
+3. **Phase 3: Asset Replacement Engine (no `asset_replacement` loader; the player supports texture packs separately in section 10.12):**
    - Texture dumping and replacement interface at the host GPU backend.
    - Streaming replacement audio handler.
 4. **Phase 4: High-Refresh Frame Pacing and Declarative 60 Hz Logic Rescaling (built; #328):**
@@ -849,8 +849,9 @@ declares.
   limits below. The release carries to package 15.0.0-pre1 (#2547), which adds four sites to 14.0.0-pre1 and
   changes no other; the coordinator recorded this on 2026-11-13. It carries to package 16.0.0-pre1 (#4274), which
   adds one site to 15.0.0-pre1 and changes no other, and to package 17.0.0-pre1 (#5600, #5612), which adds no site
-  and changes two. It is short of the goal #1732 sets, true 60 logic updates a
-  second in menus, the title screen and matches.
+  and changes two. The [closing report for #1732](https://github.com/Jstar269/Nakagawa-Recomp/issues/1732#issuecomment-8207162005)
+  records a median 59.94 logic updates a second in menus, on the title screen and in matches on a quiet PC.
+  The comparison passed on the recorded runs. This was one scripted route in Nakagawa.
 - **Measured, 14.0.0-pre1** (the side-by-side check of section 9.7, recorded in #2362). Package 14.0.0-pre1
   against the authentic game on a private full-match route (title screen, menus and one full match): 57.2 logic
   updates per game second in the menus (with the boot), 59.9 on the title screen and 57.1 in a match. In that run
@@ -876,11 +877,10 @@ declares.
   makes it `INCOMPLETE`, and 73 generator steps are unresolved, which makes it exit 1 (`FAIL`). It ran on an
   earlier build of the package that held all eight `gate_30hz_store` sites, not on 15.0.0-pre1; on that private
   route the function of the four sites not shipped never ran.
-- **Known limits.** Further sites belong in the next package update: the four `gate_30hz_store` sites of #2360
-  that 15.0.0-pre1 does not carry (S0332, a step toward a target, which runs twice as fast at 60 Hz until then; no
-  private route reaches the screen that uses it, so its game time is not measured), and five triage rows still
-  open (#2362). Also recorded in #2362: when two bounces come 33 ms apart or less, the bounce-effect sites free
-  their emitters up to two 60 Hz updates early.
+- **Known limits.** The four `gate_30hz_store` sites in 17.0.0-pre1 cover S0375 and S0386. The package
+  omits the four S0332 sites of #2360 (a step toward a target). Their game time is unmeasured.
+  The report in #2362 lists five triage rows and records that when two bounces come 33 ms apart or less,
+  the bounce-effect sites free their emitters up to two 60 Hz updates early.
 - **Not a limit: the step from the main menu into single player.** This entry used to list it as taking 3.94 s
   longer at 60 Hz than in the authentic game. Measured on 2026-11-14 with 15.0.0-pre1 (recorded in #1732), that
   is an artifact of the private test route, not of the package: the route as it was reproduces it (52 vertical
@@ -3913,7 +3913,7 @@ The render-target reads that decode at 1x (#2279; the README lists each with its
 - no scaled form exists, because the texture's texels are not the target's pixels: 8888 read as 16-bit or CLUT16,
   16-bit as 8888 or CLUT32, CLUT4, CLUT8, DXT, an address off the target's pixel boundaries, and depth read in a
   format whose texel is not one depth value. The 1x decode is the read, swizzled, mipmapped or at another width too;
-- a scaled form could exist but is not implemented, so these read at 1x and #2279 stays open for them, each in a
+- a scaled form could exist, but these reads still decode at 1x (`rtt-1x-reads`), each in a
   format whose texel is one of the buffer's values: a 16-bit target read as another 16-bit format, CLUT16 and CLUT32
   at the target's pixel size (but for an 8888 target read as CLUT32 through an 8888 palette with nearest
   filtering, which binds the target's image and looks the palette up in the shader: `rtt-palette`, #3230), a

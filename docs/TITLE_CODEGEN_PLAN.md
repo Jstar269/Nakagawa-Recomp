@@ -135,17 +135,17 @@ core acceptance. Existing HST manifests remain valid without this field while th
 manager continues to use its legacy, privately bound path; migration is additive,
 not a production switch.
 
-The two public synthetic manifests also carry `profile_zero`, which points to the
+`synthetic.json` and `synthetic-title2.json` carry `profile_zero`, which points to the
 shared source-owned PSPDEV/PSPSDK fixture and a portable Make build path. Every
 implemented acceptance case names `profile-zero-e2e`, which loads the fixture
 built from the fixture source and byte-checked against the committed
 `tests/fixtures/profile_zero/prebuilt/SHA256SUMS` (by the profile-zero steps of CI's `guest_fixtures` job, or
 locally whenever PSPDEV is installed), validates
 ProgramImage and AOT package outputs, launches the headless production runtime,
-and asserts the seven declared source-shape, dispatch, and helper cases. The
-manifests are runnable only while every case is implemented and has a proving
-gate; missing host runtime build dependencies (Vulkan SDK/SDL3) make the gate
-report SKIP with the printed reason, while a missing PSPDEV toolchain does not.
+and asserts the seven declared source-shape, dispatch, and helper cases. Without
+PSPDEV the route uses staged fixture bytes and reports `NOT_RUN` if they are absent.
+Missing host dependencies can skip the route locally. Hosted CI sets
+`NK_PROFILE_ZERO_REQUIRED=1`, so a skipped route fails the gate.
 
 Current fail-closed limits are deliberate:
 
@@ -171,22 +171,20 @@ covered by `tools/test_title_manager_adapter.py` and the digest by
 
 ## Runtime title configuration
 
-Until this slice the native runtime carried five guest addresses of its own: a
-module-start fallback entry in `driver.c`, and a worker entry, a launcher entry, and
-a VBLANK frame/vsync counter pair in `sched.c`. Those were title data compiled into
-generic code, so every build of the runtime behaved as though one particular title
-were loaded. They are now optional, validated *bindings*.
+The native runtime takes up to three guest addresses from the title profile. The
+former VBLANK counter bindings are retired.
 
 ### The manifest block
 
-`runtime_bindings` is one narrow optional block. Every field is individually optional
-and every field is a guest address:
+`runtime_bindings` is optional. When present, it needs `schema_version` 1 and at least
+one of these bindings:
 
 | Field | Consumed by |
 | --- | --- |
 | `fallback_entry` | `driver.c` when the image entry is not compiled |
-| `worker_thread_entry` | `sched.c` worker role capture and create-reuse |
+| `worker_thread_entry` | `sched.c` worker role capture (a repeat create gets a new thread, #363) |
 | `launcher_thread_entry` | `sched.c` launcher role capture (the priority demotion is retired, #363) |
+| `expected_data_file_count` | `hle_data.c` extracted-data file count, from 1 through 1,000,000 |
 
 `vblank_frame_counter_addr` and `vblank_vsync_counter_addr` are retired (#643): a delivered
 VBLANK writes no guest memory, and manifests declaring them are refused.
@@ -194,9 +192,10 @@ VBLANK writes no guest memory, and manifests declaring them are refused.
 Validation fails closed on an unknown field, a retired field, a non-integer or
 out-of-range address, a misaligned address, an explicit zero (the runtime's "not
 configured" value, so a configured zero would be ambiguous), and equal worker and
-launcher entries. Omitting the block entirely is valid and configures nothing.
+launcher entries. Omitting the block configures nothing and is valid only if the profile
+requires no bindings.
 
-The block may name addresses and roles. It cannot redefine a PSP semantic: what a
+The block cannot redefine a PSP semantic: what a
 worker entry or a launcher role *means* stays in the
 runtime, and a binding only decides whether — and where — that meaning applies.
 
@@ -210,7 +209,8 @@ were two, and #363 retired both:
 - `dispatch_aliases`, which made a computed call to one address enter the body registered
   at another. No title declared an alias once Hot Shots Tennis dropped its own, so the
   collection, its generated macros, its accessor and the lookup in `dispatch()` were
-  deleted. A transfer to an address with no registered body is an ordinary dispatch miss.
+  deleted. An analyzer-owned target without a registered body can still run in the
+  interpreter.
 
 A manifest that still names a retired runtime-binding field, `dispatch_aliases` included
 (`DISPATCH_ALIAS_RETIRED`), fails with that field's named migration error in both
@@ -225,16 +225,13 @@ makes that disagreement a compile error instead.
 
 ### The generic runtime interface
 
-`src/rt/title_config.h` declares one small typed interface:
+`src/rt/title_config.h` declares these accessors for the four bindings:
 
 ```c
-typedef struct SrTitleRuntimeConfig { unsigned valid; uint32_t ...; const char *source_id; }
-    SrTitleRuntimeConfig;
-
 uint32_t sr_title_config_fallback_entry(void);          /* 0 when unconfigured */
 int      sr_title_config_is_worker_entry(uint32_t entry);
 int      sr_title_config_is_launcher_entry(uint32_t entry);
-int      sr_title_config_vblank_counters(uint32_t *frame, uint32_t *vsync);
+uint32_t sr_title_config_expected_data_file_count(void); /* 0 when unconfigured */
 ```
 
 The predicates answer 0 for *every* entry when the corresponding binding is absent, so
@@ -303,12 +300,12 @@ itself needs generated code and is not asserted here.
 generator's determinism, and a source-shape check that no generic runtime source still
 names one of the retired addresses.
 
-`make dispatch-isolation-selftest` is the gate for `dispatch()`. It drives the **real**
-`dispatch()` entry point — `tests/native/dispatch_isolation_selftest.c` includes `recomp.c` —
-and reads its verdict from the resulting `CpuState`, which distinguishes the outcomes
-cleanly: the null-call policy hook is `v0 = 0, pc = ra`, and an ordinary miss is
-`v0 = 0, pc = pc + 8`. It asserts that the addresses generic dispatch used to hardcode,
-the retired alias and forced-completion sites included, are ordinary traffic.
+`make dispatch-isolation-selftest` builds `tests/native/dispatch_isolation_selftest.c`
+with the real dispatcher from `recomp.c`. The probes call `dispatch_try()`. For an
+unowned target, including a null call with no code at zero, the result is negative
+and `v0` and the PC stay unchanged. The retired alias and forced-completion sites
+get no special treatment. A separate test runs guest instructions at a valid target
+that has no translated body.
 
 It builds the generic configuration only. `dispatch()` reads no title configuration
 since #363 deleted the alias collection, so a build against a title fixture would behave exactly
@@ -318,8 +315,8 @@ as the generic build and prove nothing; the selftest refuses such a build by nam
 `generic`/`fixture-a`/`fixture-b` builds, with a test that its binding acts only where the
 build's own configuration names it.
 
-This is production-helper (tier-2) evidence: `dispatch()` is the real function, but the
-`CpuState` and the registered bodies are a test fixture rather than a title route.
+This is production-helper (tier-2) evidence. The test supplies the `CpuState` and
+registered bodies.
 
 The source-shape census in `tools/test_title_runtime_config.py` deliberately excludes the
 selftest, which must name those addresses to prove they are inert, and separately asserts
@@ -402,11 +399,9 @@ content.
 
 The generator's invariant is that **a guest address must never change what
 `--profile=none` emits**. Generic implementation may be core; the binding of a
-numeric address to a semantic is title-owned. Every HST-specific translation in
-`tools/codegen.py` — the address-specific custom stubs (`tools/codegen_hst_stubs.py`), `HST_SIMPLE_STUBS`,
-`GUEST_PATCHES`, the `HST_RESUME_OWNERS` entry roles, and the `_SV_SPECIAL`
-`--static-verify` exclusion — is therefore reachable only when
-`profile == "hst"`. The MEMSET and ARRSHIFT loop fast paths, the `GUEST_ABORT` exit and the
+numeric address to a semantic is title-owned. The custom stubs, `HST_SIMPLE_STUBS`,
+`GUEST_PATCHES` and `_SV_SPECIAL` are empty.
+The MEMSET and ARRSHIFT loop fast paths, the `GUEST_ABORT` exit and the
 four stand-alone `_SV_SPECIAL` entries were retired under #363: those guest loops and the
 title's `abort()` translate as written under every profile. The six callable entry roles
 (`HST_MANUAL_CALLABLES`) were retired under #363 as well: a leaf entered only through a
@@ -415,17 +410,12 @@ an address the profile used to name gets the role the image gives it. The three 
 entries in `HST_RESUME_OWNERS`, each with the function that owns it, are the entry roles the
 profile still names.
 
-`tools/test_codegen_profile_isolation.py` proves this differentially rather than
-by sampling output strings. Its synthetic ET_EXEC carries two byte-identical
-copies of every body: one at the HST guest address and one at a control address
-outside every HST table. Under `--profile=none` the two emitted functions must
-be identical after normalising each against its own start address, so any
-surviving address-coupled site — named in that file or not — makes the pair
-diverge. The same run under `--profile=hst` must make every pair *differ*, which
-is what keeps the equality above from passing vacuously.
-
-Entry-role and `--static-verify` couplings do not appear in function text and
-are asserted directly against `build_entry_catalog` and `sv_plan`.
+`tools/test_codegen_profile_isolation.py` builds its list of body comparisons
+from the stub and patch tables. For each site, it compares the generated function
+with a copy at a control address. They must match under `--profile=none` and
+differ under `--profile=hst`. With the tables empty there are no such pairs.
+Separate tests check the retired sites, the entry roles in `build_entry_catalog`
+and the verification points in `sv_plan`.
 
 A static census re-derives the gate inventory from `codegen.py`'s AST. Its scope
 is one declared grammar: inside an emitter function, an `if` comparing
@@ -436,8 +426,5 @@ declared either as a title-owned address table or as an image-derived set, with
 an undeclared name failing. Mutation tests hold both halves down, including a
 sub-`0x1000` literal, since the retired `GUEST_ABORT` site sat at `0x00000a1c`.
 
-The census is a source-shape check over that grammar, not a proof about arbitrary
-Python. A coupling written some other way is invisible to it — the
-`insns & _SV_SPECIAL` set intersection this slice had to fix is the worked
-example, and only the differential catches that shape. The differential is the
-load-bearing proof; the census exists so it cannot quietly go out of date.
+The census covers only that grammar. A set intersection such as
+`insns & _SV_SPECIAL` needs a separate check.

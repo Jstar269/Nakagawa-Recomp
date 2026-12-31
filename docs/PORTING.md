@@ -120,7 +120,7 @@ pass `--extra-span=LO,HI` to `codegen.py` for a direct Make build.
 
 ## Step 2: Supply a plain (unencrypted) ELF
 
-The direct recompiler/codegen input must be a **plain** PSP ELF: a file that begins with the ELF magic bytes `7F 45 4C 46`; a `~PSP` or `~SCE` container is rejected at that boundary. The player decrypts the user's own disc into plain files first ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)). In player and CLI disc workflows an encrypted executable or module without a plain copy fails closed as `ENCRYPTED_EXECUTABLE` or `ENCRYPTED_MODULE`. When a disc carries an unencrypted `BOOT.BIN`, the player and CLI select it automatically. For a direct Make/codegen route, supply a plain ELF such as an executable that you decrypted yourself.
+The direct recompiler/codegen input must be a **plain** PSP ELF: a file that begins with the ELF magic bytes `7F 45 4C 46`; a `~PSP` or `~SCE` container is rejected at that boundary. The player decrypts the user's own disc into plain files first ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)). In player and CLI disc workflows an encrypted executable or module without a plain copy fails closed as `ENCRYPTED_EXECUTABLE` or `ENCRYPTED_MODULE`. The player and CLI fall back to a plain MIPS ELF32 `BOOT.BIN` when `EBOOT.BIN` is encrypted, empty or zero-filled. For a direct Make/codegen route, supply a plain ELF such as an executable that you decrypted yourself.
 
 Keep the result in a Git-ignored private-input location such as `place_game_here/EBOOT.elf`, or pass its actual path to Make. Do not commit the decrypted game executable.
 
@@ -248,7 +248,9 @@ When the recompiler hits a syscall it doesn't know, it stops. You have two optio
 
 ### Codegen stubs
 
-Check `build/<game>/<game>_recomp_stubs.txt` for functions that generated empty stubs. These are guest PCs that didn't match any known MIPS pattern. Each needs either:
+Check `build/<game>/<game>_recomp_stubs.txt` for each function the generator could not translate
+and the reason. Its stub calls `sr_unimplemented`, which reports the address and reason and stops.
+Fix the cause with one of these:
 
 - A codegen fix in `tools/codegen.py`
 - A faithful HLE boundary where the original operation is genuinely a system/API call
@@ -260,7 +262,7 @@ Do not substitute a fabricated successful return merely to cross the frontier.
 If VFPU instructions produce wrong results:
 
 - Check `assets/vfpu/*.dat` tables against the pinned upstream provenance documented in the repository
-- Compare behavior against an independent PSP/PPSSPP/reference-interpreter oracle where available
+- Compare with a PSP measurement where available. Label PPSSPP and reference-interpreter results separately.
 
 ### Graphics issues
 
@@ -342,7 +344,7 @@ fabricated success value to cross a frontier. Rebuild the full pipeline after an
 - [ ] Build succeeds without errors
 - [ ] `<game>_recomp_stubs.txt` reviewed — all stubs accounted for
 - [ ] Unknown NIDs handled with faithful HLE behavior
-- [ ] First HLE call reached (`codegen_gate.py` can verify this when its required inputs are available)
+- [ ] First HLE call confirmed in the runtime log
 - [ ] Graphics: first frame renders and is validated against an appropriate comparison/oracle path
 
 ## Title coupling in the generic core
@@ -446,7 +448,7 @@ own GE finish callback advances its counters. The `HLE_TITLE_CONFIGURED_COMPAT` 
 keeps the retired addresses auditable, and `test_hle_title_isolation.py` proves no generic
 source or header carries them.
 
-### Top remaining title-#2 blockers
+### Retired second-title blockers
 
 1. HST dispatch hooks and diagnostic probes (C-1, #361, #362) — **RETIRED**:
    exact trace hooks, target-pattern swallowing, and HST-address diagnostics were
@@ -464,8 +466,7 @@ The `runtime_bindings` manifest section no longer carries the retired groups. It
 `fallback_entry`, `worker_thread_entry`, `launcher_thread_entry` and
 `expected_data_file_count`; a manifest that still names a retired field is refused with a
 migration message (`HLE_TITLE_ASSIST_RETIRED` for the three host assists above). The 16
-addresses of the four former groups are retired from generic core; the remaining blockers are
-tracked separately.
+addresses of the four former groups are retired from generic core.
 
 ### C-2 — `SR_DATA_EXPECTED_COUNT` in the build driver
 

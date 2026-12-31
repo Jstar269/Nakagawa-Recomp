@@ -1,6 +1,7 @@
 # Independence campaign — engineering plan
 
-Status: plan — nothing below is implemented unless marked.
+Status: inventory and historical plan. The maintainer closed the rewrite programme as
+not planned on 2026-10-15 ([#355](https://github.com/Jstar269/Nakagawa-Recomp/issues/355)).
 
 **Re-scope.** Inherited code that is already GPL-3.0-compatible
 (sal063 under GPLv3 with credits, PPSSPP lineage under GPL-2.0-or-later) is no longer rewritten
@@ -122,35 +123,19 @@ Corrections to the mission list:
    `project_authored_attested`, and the project-authored PGF reader `pgf_public.c`,
    #349). Since 2026-12-17 the name `src/rt/pgd.c` belongs to the public disc PGD reader,
    a `derived-translated` adaptation of PPSSPP that replaced the `pgd_unavailable.c` stub
-   in every build ([#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)). They remain
-   campaign items — a platform without ISO/VFS, audio, fonts, and
-   install-data handling is incomplete — but the work is clean-room
-   admission of *new* files against the already-public seam headers
-   (`iso.h`, `pgf_api.h`, `pgd_api.h`), not replacement of public files.
+   in every build ([#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)).
 2. "Audio mixer from PPSSPP" is imprecise. The excluded `audio.c` is
    recorded as a materially modified **sal063** derivative (profile
    rationale); its *deeper* PPSSPP layer is explicitly unresolved
    (`docs/provenance/MODIFIED_FILE_NOTICES.md`: `src/rt/audio.c` is the one
    unresolved deeper-provenance path in that campaign).
-3. `guest_interp` (`src/rt/guest_interp.c`/`.h`), `evf` (`src/rt/evf.h`),
-   `fp_convert` (`src/rt/fp_convert.h`) are **not derived code**. They are
-   `project_authored_attested` with `upstream_attribution: ppsspp` — i.e.
-   `behavior-informed` in model vocabulary (tiers R, R, S respectively).
-   Two caveats: `evf.h`'s own header still carries a `Derived from PPSSPP`
-   line while its ledger entry claims project-authored expression with null
-   upstream attribution. Maintainer decision (2026-10-01, #342): authorship
-   of `evf.h` is unknown, so the derived attribution STAYS as the
-   conservative claim; the remaining work is making the public
-   ledger/projection record that derived lineage and documenting the
-   remaining tool lineage exceptions (the live comparator suites
-   test_funcdiff_cmp.py and test_nidseq.py exercise tools still listed in
-   tools/README.md; issue #342 covers the EVF header/ledger mismatch, while
-   gen_nidnames.py remains alongside evf.h, overlapping the #304 licensing
-   decision);
-   and the `guest_interp` record (`daybreak4-guest-interpreter`) was
-   **unbacked** until the maintainer promoted the existing human-authored
-   record into the trusted authority; it is backed as of 2026-09-24 (#332,
-   `docs/provenance/GUEST_INTERP_ATTESTATION.md`).
+3. The ledger records `guest_interp` (`src/rt/guest_interp.c`/`.h`),
+   `evf` (`src/rt/evf.h`) and `fp_convert` (`src/rt/fp_convert.h`) as
+   `project_authored_attested` with null upstream attribution.
+   The header of `evf.h` retains its `Derived from PPSSPP` credit because
+   authorship is unknown (maintainer decision, 2026-10-01, #342).
+   The `guest_interp` record (`daybreak4-guest-interpreter`) has been
+   backed since 2026-09-24 (#332, [attestation](provenance/GUEST_INTERP_ATTESTATION.md)).
 
 Additions the mission list missed (all `upstream_derived` in the ledger):
 
@@ -180,7 +165,7 @@ Sizes are `wc -l` at base `6a4f359`, as above, and are not refreshed.
 | G1 | Scheduler `src/rt/sched.c` (+ API declared in `src/rt/recomp.h`) | sal063 | 3,331 | `hle.c` thread/wait handlers, `driver.c` boot/run, `recomp.c` dispatch, `guest_interp.c` AOT-gap floor, LLE cpu/domain layers (PR 6 consumes its fatal signal) | `sched-selftest` (`sched_selftest.c`, ~50 cases), `tools/test_sched_invariants.py`, `hle-thread-selftest`, `test_callback_correctness.py`, `test_intr_waits_matrix.py`, `production-smoke-gap` | Highest: scheduling is one of the permanent host boundaries (§5 of the fidelity doc); every LLE domain switch crosses it |
 | G2 | ISO/VFS reader (excluded `src/rt/iso.c`; public backend `src/rt/iso_public.c`, `src/rt/iso_dir_walk.c` and `src/rt/iso_internal.h` using `nk_iso`; seam `src/rt/iso.h` + `iso_unavailable.c` stub) | sal063 (excluded pending review); `iso_public.c` / `iso_internal.h` project-authored, `iso_dir_walk.c` PPSSPP-derived (`22ceb12c`) | UNKNOWN in public tree (private history only) | `hle.c` IoFileMgr handlers, `driver.c`, production-smoke link, `nk_iso`/`xb` native helpers | `test_iso_parity.py`, `test_vfs_c.py`, `test_vfs_contained.py`, `test_extract_xb_*`, `xb_probe.py` (all against the seam + native helpers, not the excluded backend) | Highest: "program + ISO" route and transparent-archive VFS (§3.5 of the fidelity doc) |
 | G3 | PRX/ELF loader slice `tools/prxload.py` (1,529) + `tools/imports.py` (377) + `tools/import_stub_census.py` (project-authored census over the G3 layout model; its inputs follow G3) | sal063 (`prxload.py` and `imports.py` are `Derived from sal063` per their headers; `prxload.py` also ports PPSSPP `ElfReader::LoadRelocations`); `import_stub_census.py` is project-authored (its header) | 1,906 | `analyze.py`, `codegen.py`, Makefile `pipeline`, `hle_manifest.py`, title codegen plan | `test_prxload_relocations.py`, `test_prxload_psp_header.py`, `test_imports.py`, `test_import_audit.py`, `test_production_smoke.py` | Highest: authentic loader/linker/relocation is the LLE pipeline entry (§3.2) |
-| G4 | PGF reader (excluded `src/rt/pgf.c`/`.h`; public reader `src/rt/pgf_public.c`; seam `src/rt/pgf_api.h`) + project-owned PGF converter (new) + replacement payloads (new, excluded until review) + font-slot layout `src/core/nk_font_slots.h` and host stub `src/core/nk_pgf_host.c` + the fonts-only updater reader `src/core/nk_psp_psar_fonts.c` (Experimental; PPSSPP-derived, `22ceb12c`, its file lists from `v2.0` `30ac244e`) with its project-authored interface `src/core/nk_psp_psar_fonts.h` (ledger class `project_authored_attested`; added 2026-10-09; the G4 rewrite target covers them) | PPSSPP `Core/Font/PGF.cpp` lineage for the excluded `pgf.c`; the public reader `pgf_public.c` is project-authored (its header); payloads PPSSPP-camouflaged Ume/Adobe outlines | UNKNOWN in public tree | `hle.c` sceFont path (the public-safe build compiles `src/rt/pgf_public.c` as its PGF backend), guest `libfont.prx` metric-compatibility work | `tests/native/test_pgf_public.c` (`native-core-tests`, synthetic fonts) and `tools/test_pgf_validate_parity.py` exercise `pgf_public.c`; nothing runs the excluded `pgf.c`. Converter/payload requirements are in the font-origins record (route 2) | High: flagship UI text; LLE runs guest `libfont.prx` but host HLE + fallback need an honest reader; converter must be clean-room (pgftool has no licence — must not be adopted) |
+| G4 | PGF reader (excluded `src/rt/pgf.c`/`.h`; public reader `src/rt/pgf_public.c`; seam `src/rt/pgf_api.h`) + `tools/ttf2pgf.py` + 18 build-generated replacement fonts + font-slot layout `src/core/nk_font_slots.h` and host stub `src/core/nk_pgf_host.c` + the fonts-only updater reader `src/core/nk_psp_psar_fonts.c` (Experimental; PPSSPP-derived, `22ceb12c`, its file lists from `v2.0` `30ac244e`) with its project-authored interface `src/core/nk_psp_psar_fonts.h` (ledger class `project_authored_attested`; added 2026-10-09; the G4 rewrite target covers them) | PPSSPP `Core/Font/PGF.cpp` lineage for the excluded `pgf.c`; the public reader `pgf_public.c` is project-authored (its header); see [font sources](../font/README.md) for the replacement outlines | UNKNOWN in public tree | `hle.c` sceFont path (the public-safe build compiles `src/rt/pgf_public.c` as its PGF backend), guest `libfont.prx` metric-compatibility work | `tests/native/test_pgf_public.c` (`native-core-tests`, synthetic fonts) and `tools/test_pgf_validate_parity.py` exercise `pgf_public.c`; nothing runs the excluded `pgf.c`. `tools/test_font_provisioning.py` covers font provisioning | High: flagship UI text; LLE runs guest `libfont.prx` but host HLE + fallback need an honest reader; the build uses the project converter (#313) |
 | G5 | VFPU interpreter `src/rt/vfpu_interp.c` (681) + PPSSPP-origin tables `assets/vfpu/*.dat` + project-authored loader `vfpu_tables.c` | PPSSPP (`MIPSVFPUUtils.cpp`, `vcst`) | 681 + 15 data files | codegen VFPU fallback emission, `vfpu_fuzz.c` differential harness, production interpreter fallback | `vfpu-interp-selftest`, `vfpu_tables_selftest`, `test_vfpu_*` (nan_payload, synth_corpus, oracle, provenance, table_manifest, trace_bits), hardware Group A/B cells (measured, indexed in `HARDWARE_ORACLE.md`) | High: VFPU executes as guest code under LLE, but every host evaluation (fallback, fuzz, oracle comparison) needs independently established semantics |
 | G6 | Reference interpreter `src/ref/*` (5 files) | sal063 | 1,650 | `microtest_gate.py`, `codegen_gate.py` (`oracle=interp` mode), funcdiff flows; **not** linked into any game executable | `src/ref/selftest.cpp`, gates (need PPSSPP traces → BLOCKED without; `oracle=interp` self-modes run) | Medium: differential oracle for the pipeline; partly superseded by source-owned cosimulation (AOT vs production interpreter) |
 | G7 | Analyzer + codegen `tools/analyze.py` (2,473) + `tools/analyze_cfg.py` (the canonical CFG report moved out of `analyze.py`, #1531) + `tools/codegen.py` (2,468) + `tools/codegen_hst_stubs.py` (the HST stub bodies split out of `codegen.py`, #1531) + gates/tooling slice (~1,395) | sal063 | ~6,336 | Makefile `pipeline`, all generated C, `codegen_gate.py`, cosim fixtures, title codegen plan | `test_analyze_*`, `test_codegen_*` (continuations, entry, fp_convert, madd/msub, vfpu_fallback, transfer timing…), `production-smoke`, `cosim-selftest` + `cosim-mutants`, `test_nid_name_proof.py` | Highest: the translation core is the "definitive static-recompilation platform" claim; codegen gates are LLE-touched (ABI v2 at base, flow metadata) |
@@ -191,7 +176,7 @@ Sizes are `wc -l` at base `6a4f359`, as above, and are not refreshed.
 | G12 | Media `src/rt/mpeg.c` (623, PPSSPP `sceMpeg.cpp` port) + `src/rt/h264_mf.c` (497, sal063 MF glue) + `src/rt/savedata.c` (1,093, PPSSPP SavedataParam lineage) | PPSSPP / sal063 | 2,213 | `hle.c` sceMpeg/sceUtility/sceVideocodec handlers; `h264_null.c` is the project-authored null path | `test_mpeg_h264_bounds.py`, `test_savedata_security.py`, `test_savedata_spans.py`, `atrac3p-selftest`s (decoder side) | High for mpeg (LLE runs guest PSMF, host decodes at the `sceMpeg`/`sceVideocodec` boundary per fidelity §3.4); low for savedata (host-filesystem mapping is inherently host code) |
 | G13 | Host shell `src/rt/driver.c` (558) + `funcdiff.c` (157) + `gui.c` (349) + `osk_win.c` (96); its project-authored in-window replacement `src/rt/osk_overlay.c`, `src/rt/osk_overlay.h`, `src/rt/osk_overlay_paint.c`, `src/rt/osk_overlay_paint.h`, and their selftests `tests/native/osk_overlay_selftest.c`, `tests/native/osk_overlay_paint_selftest.c` (added 2026-10-09; not inherited); VFPU fuzz harness `src/rt/vfpu_fuzz.c` (350) | sal063 | 1,510 | Final link of every title executable; verification flows (funcdiff, fuzz) | `test_native_driver_hardening.py`, `test_ref_run_elf_hardening.py`, production-smoke (real driver + registration table), fuzz harness runs | Low: host glue with no PSP semantics; ideal parallel clean-room filler |
 | G14 | PGD/amctrl (retired private backend: excluded `src/rt/pgd.h`, `tools/pgd_decrypt.py` + pgd tests; its `pgd.c` name now belongs to the public reader) | private backend excluded; public disc PGD reader `src/rt/pgd.c` since 2026-12-17 | reader: `derived-translated` from PPSSPP (`src/core/PROVENANCE.md`) | `pgd_api.h` seam (`pgd.c` linked) | Synthetic PGD files in `tests/native/hle_thread_selftest.c`; the old `test_pgd_*` tests stay excluded | None for the private backend; see §4 disposition (c) |
-| G15 | Behaviour-hardening (no rewrite): `evf.h` (64), `fp_convert.h` (360), `guest_interp.c`/`.h` (704) | project-authored expression, PPSSPP-consulted (tiers R/R/S) | 1,128 | `hle.c` event-flag + float paths; AOT-gap execution floor; cosim lane | `evf_selftest` + `test_evf_c.py`, `fp-convert-selftest` + `test_fp_scalar_mutations.py`, cosim suite + `test_cosim_fixture.py` | Medium: `fp_convert` is nearest to independent (PSPAutotests pin + MIPS32 rationale already in its header); `guest_interp` blocked on the maintainer attestation item (§1.3) |
+| G15 | Behaviour-hardening (no rewrite): `evf.h` (64), `fp_convert.h` (360), `guest_interp.c`/`.h` (704) | see §1.3 for the ledger and the `evf.h` credit | 1,128 | `hle.c` event-flag + float paths; AOT-gap execution floor; cosim lane | `evf_selftest` + `test_evf_c.py`, `fp-convert-selftest` + `test_fp_scalar_mutations.py`, cosim suite + `test_cosim_fixture.py` | Medium: `fp_convert` is nearest to independent (PSPAutotests pin + MIPS32 rationale already in its header); `guest_interp` attestation backed (#332) |
 | G16 | Plain AT3 decoder subset `src/rt/atrac3p/libavcodec/atrac3.c` + `src/rt/atrac3p/libavcodec/atrac3data.h` + `src/rt/atrac3p/libavcodec/bytestream.h` | FFmpeg n4.4, LGPL-2.1-or-later (exact pin and file deltas in `src/rt/atrac3p/PROVENANCE.md`) | 1,360 | `hle.c` sceAtrac codecType `0x1001` bridge | `atrac3p-bridge-selftest`, `hle-thread-selftest` (synthetic RIFF/header and decode bookkeeping) | Low. PSP probes measured first-frame trimming on fitting tracks with 8-byte `fact` chunks at delays up to 3072 (#3703). |
 | G17 | H.264 decoder subset `src/rt/h264_ffmpeg_sub/*` (209 byte-identical upstream files, authored configuration stand-ins and the `nk_h264_api` layer) | FFmpeg n4.4, LGPL-2.1-or-later (exact pin and blob manifest in `src/rt/h264_ffmpeg_sub/PROVENANCE.md`) | ~210 files | `src/rt/h264_ffmpeg.c` (`sr_h264` seam backend on Linux, later Android) | `psmf-media-selftest` (`H264_FFMPEG=1`, source-authored H.264 fixture) | Low: host decoder at the `sceMpeg`/`sceVideocodec` boundary; Media Foundation stays the Windows backend |
 | G18 | MP3 frame decoder `src/rt/minimp3/minimp3.h` + `src/rt/minimp3/LICENSE` (upstream; the header with two later upstream lines as LOCAL DELTA) | minimp3, CC0-1.0 (exact pin and blob manifest in `src/rt/minimp3/PROVENANCE.md`) | 1 header | `src/rt/mp3_bridge.c` (project-authored) for the `hle.c` sceMp3 handlers | `hle-thread-selftest`, `tools/test_mp3_tone_fixture.py` (synthetic tone fixture) | Low: host decoder at the `sceMp3` boundary |
@@ -244,12 +229,9 @@ replacement by an LLE path that makes the component unnecessary ·
   (`src/core/nk_psp_*`, #1494) is a separate derived-translated family
   (`src/core/PROVENANCE.md`); this campaign tracks loader provenance and
   rewrite scope only.
-- **G4 PGF → (a) + (a).** Both the publishable reader (against `pgf_api.h`,
-  from the PGF format and the font-origins metric targets) and the
-  project-owned converter (from pinned OFL/Ume inputs, deterministic
-  byte-identical rebuilds, honest names, shipped licence texts) are
-  clean-room items per the font-origins route decision. Payloads stay
-  excluded until every admission condition in that record holds.
+- **G4 PGF → (a) + (a).** The build uses `pgf_public.c` and converts open fonts to
+  18 replacement PGFs with `tools/ttf2pgf.py` (#313). See the
+  [font list and licences](../font/README.md).
 - **G5 VFPU → (a) + (b)-for-data.** The interpreter is rewritten from the
   Allegrex VFPU operation definitions with computed (not table-copied)
   transcendental kernels; the PPSSPP-origin `.dat` files are replaced by
@@ -317,18 +299,12 @@ replacement by an LLE path that makes the component unnecessary ·
   `derived-translated` ([#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)).
 - **G15 behaviour-hardening → evidence, not rewrite.** `evf.h`: the
   maintainer decision (2026-10-01, #342) keeps the `Derived from PPSSPP`
-  header attribution as the conservative claim; the remaining work is
-  making the public ledger/projection record derived-from-PPSSPP instead
-  of project-authored with null upstream, then documenting the remaining
-  live tool lineage suites (test_funcdiff_cmp.py and test_nidseq.py; #342
-  addresses the EVF header/ledger mismatch)
-  — maintainer-paced, blocked on the trusted
-  record update and the #304 licensing decision.
+  header attribution as the conservative claim. The ledger still lists
+  null upstream attribution (§1.3).
   `fp_convert.h`: closest to done — PSPAutotests pin + MIPS32 rationale
   already in-header; remaining work is confirming the exact pin's licence
   permits the use and recording hardware corroboration where Loop A/B
-  covers it. `guest_interp`: maintainer-only attestation promotion (§1.3);
-  engineering work is already project-authored.
+  covers it. The `guest_interp` record is backed (§1.3).
 - **G16 plain AT3 decoder → evidence, not rewrite.** The FFmpeg n4.4 LGPL
   subset is used under the 2026-10-20 import decision; keep the HLE and bridge
   adapters project-authored. Continue validating codec setup and decode
@@ -409,12 +385,11 @@ replacement by an LLE path that makes the component unnecessary ·
 
 No item is required to follow this protocol. Under the Re-scope note above and `AGENTS.md`
 section 4, inherited code is replaced only when evidence shows it is wrong or an LLE path makes it
-unnecessary, and a replacement may vendor or adapt compatible source. The protocol stays as a
-reference for work that wants a "clean-room" label, which still needs a trusted record that
-supports it (`AGENTS.md` section 4). It implements `INDEPENDENCE_MODEL.md` Phases
-A–E with the AI-specific controls the model demands (upstream source in
-the authoring context must be recorded; paraphrase is derivation whoever
-typed it).
+unnecessary, and a replacement may vendor or adapt compatible source. The protocol is
+a historical reference for Phases A–E of `INDEPENDENCE_MODEL.md`. Follow
+[AGENTS.md section 4](../AGENTS.md#4-provenance-and-publication) for attribution.
+Record upstream source in the authoring context. Paraphrase is derivation whoever
+typed it.
 
 ### 5.1 Session separation
 
@@ -506,7 +481,7 @@ AI-agent + maintainer-review loop, speculative by nature).
 | 1 | G1 scheduler (spec in this mission) | Strongest source-owned tests in the tree; every LLE domain crosses it; PR 6 needs its fatal-signal consumption defined — the spec fixes that interface before PR 6 lands | Spec done; impl 1–2 sessions; integration/hardening 1–2 |
 | 2 | G2 ISO/VFS reader | Unblocks the "program + ISO" route and every title ingest test; fully specifiable today (formats + own containers); seam already public | Spec 1 session; impl 1–2 sessions |
 | 3 | G3 loader slice (prxload + imports) | LLE's authentic-loader work (§3.2) needs an owned loader; format facts, no hardware wait; unlocks G7 staging | Spec 1; impl 1–2 |
-| 4 | G4 PGF reader + converter | Flagship UI text; reader is small (format + metric targets), converter is mechanical once inputs are pinned; both blocked only on spec writing, not on hardware | Reader spec+impl 1–2; converter spec 1, impl 2–3 (CJK coverage is the long tail) |
+| 4 | G4 PGF reader + converter | Both are in the public build (#349, #313) | Implemented |
 | 5 | G5 VFPU interp + computed tables | Needs Loop A hardware fuzz for full confidence, but computed-kernel work and the Group A/B cells already pin the frame; start spec now, gate admission on fuzz results | Spec 1; impl 2–3; admission waits on Loop A corpus (hardware-schedule dependent) |
 | 6 | G6 reference interpreter (scoped) | Independent-oracle value; no production blast radius; feeds G7/G8 verification | Spec 1; impl 2 |
 | 7 | G7 analyzer + codegen (staged after G3) | Largest, most entangled; LLE codegen gates keep moving it — stage loader-adjacent parts first, emission core after PRs 4–9 settle | Staged specs 2–3; impl 3–5 total |
@@ -515,7 +490,7 @@ AI-agent + maintainer-review loop, speculative by nature).
 | 10 | G10/G11 GE software + Vulkan | Needs the homebrew pixel-measurement corpus first; current oracle role must be replaced before the code, not with it | Corpus 2–4 (hardware-bound); rewrites 3–5 after |
 | — | G9 HLE core | Not sequenced as a rewrite: shrinks via LLE domain takeovers; residual (a) rewrite scoped once the domain map stabilises | Per-domain with LLE phases |
 | — | G14 PGD/amctrl | Private backend excluded until qualified review; the public reader is adapted from PPSSPP ([#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)) | — |
-| — | G15 hardening | Fast wins alongside: fp_convert licence-use confirmation, evf ledger/projection correction (2026-10-01 decision), guest_interp maintainer attestation | Days, maintainer-paced |
+| — | G15 hardening | `fp_convert` licence-use confirmation and `evf.h` attribution (§1.3) | Days, maintainer-paced |
 
 ## 7. Interaction with LLE Phase 1 PRs 4–9
 
@@ -628,28 +603,18 @@ that authority.
 1. LLE PRs 4–9 have no published plan in-tree; §7 assumes worst-case
    collision. Is there a publishable slice (per-PR file-ownership list)
    that would let the campaign sequence tighter?
-2. `guest_interp` attestation (§1.3) is maintainer-only. Is the existing
-   human-authored record promotable verbatim, or should the campaign
-   schedule a from-spec re-verification of the AOT-gap floor first?
-3. `fp_convert`'s PSPAutotests pin: confirm the licence permits the
+2. `fp_convert`'s PSPAutotests pin: confirm the licence permits the
    behavioural use and record the answer with the pin, or drop the pin
    citation to hardware-only evidence.
-4. `evf.h` header/ledger mismatch: resolved as a plan question by the
-   2026-10-01 maintainer decision (#342) — keep the derived header,
-   correct the ledger/projection to derived-from-PPSSPP (blocked on the
-   trusted-record update and the #304 licensing decision), and document the
-   remaining live tool lineage suites separately (test_funcdiff_cmp.py and
-   test_nidseq.py; #342 addresses the EVF header/ledger mismatch).
-5. PGF payload admission ultimately needs counsel answers on four questions: OFL aggregation
-   versus running under GPL, whether RFN renaming is sufficient, the exposure from reproducing
-   metrics, and redistributing camouflage-named outlines. Is counsel engaged, and does the G4
-   converter start before those answers?
-6. PGD/amctrl (G14): is qualified review of the retired private backend active, dormant, or out of scope
+3. PGD/amctrl (G14): is qualified review of the retired private backend active, dormant, or out of scope
    for this campaign? The plan assumes dormant-but-open. The public reader does not wait on it.
-7. Threshold calibration for the similarity check (§5.1.3): accept the
+4. Threshold calibration for the similarity check (§5.1.3): accept the
    calibrate-on-G1 proposal, or set fixed thresholds now?
-8. Are the session-count estimates in §6 the right unit, or should the
+5. Are the session-count estimates in §6 the right unit, or should the
    campaign estimate in ledger records closed per quarter instead?
+6. The replacement fonts ship since #313. No answer from counsel is recorded on four questions about them:
+   OFL aggregation versus running under GPL, whether RFN renaming is sufficient, the exposure from
+   reproducing metrics, and redistributing camouflage-named outlines.
 
 ## 11. Lineage unknowns (could not be determined from public sources)
 
@@ -721,5 +686,3 @@ Not established (left for the maintainer):
   here (§11), so this repository cannot show it.
 - Where sal063 itself took the Media Foundation call sequence from. The header and the provenance
   table name only sal063, and the table records the deeper lineage as unknown.
-- Confirmation of this disposition for the independence umbrella #355, which the #283 independence
-  addendum names as the home for a bounded retained disposition.

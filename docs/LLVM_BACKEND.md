@@ -15,7 +15,8 @@ mingw32-make --no-print-directory cosim-mutants-llvm     # the backend's mutatio
 mingw32-make --no-print-directory production-smoke CODEGEN_BACKEND=llvm
 ```
 
-Any build takes `CODEGEN_BACKEND=llvm`. It needs Clang and the LLVM tools (`llvm-link`;
+Select LLVM with `CODEGEN_BACKEND=llvm`. Codegen refuses `--backend=llvm` together
+with `--state-resume`. The backend needs Clang and the LLVM tools (`llvm-link`;
 `opt` for the tests) from MSYS2 UCRT64: `pacman -S mingw-w64-ucrt-x86_64-clang
 mingw-w64-ucrt-x86_64-llvm-tools` ([`SETUP.md`](SETUP.md#optional-llvm-backend)).
 
@@ -92,9 +93,9 @@ after a terminator, a block with no terminator, a branch into another function.
 Each lowered function is `void f_<addr>(ptr %s)`, the same symbol and `CpuState` ABI as
 the C body. What the C path leaves to a C compiler is explicit here:
 
-- **Guest register state** lives in `CpuState`. Every guest read is an `i32` load and
-  every write a store at the field's byte offset, in program order; a write to `r0` emits
-  nothing. `CPUSTATE_OFFSETS` lists the offsets, and an LLVM build's `<g>_recomp.c`
+- **Guest register state** lives in `CpuState`. Reads and writes use `i32` loads and stores at
+  the field's byte offset, in program order. A read of `r0` gives the constant zero and
+  a write to it emits nothing. `CPUSTATE_OFFSETS` lists the offsets, and an LLVM build's `<g>_recomp.c`
   carries a `_Static_assert` for each one and for `SR_CPUSTATE_ABI_VERSION`, so a layout
   change fails the build instead of corrupting state.
 - **Spills.** Because no guest value is cached in an SSA register across an escape, there
@@ -163,8 +164,10 @@ assertions.
 
 Kept in C, with the reason recorded: scalar FPU and VFPU instructions and their branches,
 COP0 and `eret`, `--lle-cpu` (its synchronous exception lowering), enhancement-package
-rewrite sites, runtime-placed modules (their addresses are relocatable expressions), and
-any HST profile address in a codegen table (`hst_emission_sites`: `GUEST_PATCHES` and `_SV_SPECIAL`,
+rewrite and `ace_parts` sites, runtime-placed modules (their addresses are relocatable
+expressions), variable-import reference sites, non-resumable bodies that leave the stack
+pointer to the guest, builds with the null-page guard, and any HST profile address in a
+codegen table (`hst_emission_sites`: `GUEST_PATCHES` and `_SV_SPECIAL`,
 both empty since #363). A test re-derives every HST-profile address site from
 `emit_function` and requires that none remains.
 

@@ -291,14 +291,13 @@ second file would inherit the first one's approval.
 
 ### Resource ceilings, enforced on the way in
 
-Measured on this repository: 658 paths, longest path 68 bytes, longest
-component 38 bytes, depth 9, largest blob 2 MiB, 14.8 MB of content. The
-ceilings sit at least an order of magnitude above that — 50,000 paths, 512-byte
-paths, 255-byte components, depth 32, 8 MiB of path text, 64 MiB per blob,
-512 MiB per tree, 32 MiB per JSON document, 100,000 approvals — and they are
-enforced **as the bytes stream in**: `ls-tree` output is parsed incrementally
-and `cat-file` blob sizes are checked from the header before the blob is read,
-so an attacker-shaped tree is refused rather than materialized first.
+The fourth-pass snapshot recorded in `tools/provenance_attest_verify.py` had
+658 paths, longest path 68 bytes, longest component 38 bytes, depth 9, largest
+blob 2 MiB, 14.8 MB of content. The verifier enforces its ceilings **as the
+bytes stream in**: 50,000 paths, 512-byte paths, 255-byte components, depth
+32, 8 MiB of path text, 64 MiB per blob, 512 MiB per tree, 32 MiB per JSON
+document and 100,000 approvals. It parses `ls-tree` output incrementally
+and checks each `cat-file` blob size from the header before reading the blob.
 
 ### Merge-tree identity
 
@@ -394,9 +393,8 @@ external authority — the verifier reports:
   verdict: PASS (0 fatal finding(s))
 ```
 
-So **0 of 894 public paths are frozen** today: the historical debt rule blocks
-nothing. The per-area table below is the *older* measurement against the prior
-snapshot, retained as history; it is not the current answer. Under the Tier B
+No public path was frozen in that run. The per-area table below is the
+older measurement against the prior snapshot. Under the Tier B
 predicate a pull request that modified a path still in debt would have failed
 with `CONTENT_UNATTESTED`. Whatever the debt count is, executable paths still
 require exact authority under the changed-path rule above:
@@ -420,10 +418,8 @@ Two maintainer edits to the trusted authority were the remedies:
 * replace the `tools/*` catch-all with exact per-file paths;
 * add a record covering the dashboard.
 
-Re-measured on **2026-10-10**, no path carries that debt any more, so neither
-remedy is outstanding and enabling the required check no longer blocks the
-dashboard or `tools/`. Whether to require it remains the maintainer's decision,
-which is why the required-check step is ordered last.
+The 2026-10-10 measurement found neither debt. The [maintainer configuration](#maintainer-configuration)
+explains how the Trusted CI verdict enforces the gate.
 
 ## Output discipline
 
@@ -513,16 +509,15 @@ stops it.
 
 ## Maintainer configuration
 
-Three steps are outside the repository and can only be done by a maintainer.
-They are ordered, and the order matters.
+The maintainer controls the trusted records, the repository secret and the
+required status checks.
 
-**1. Trusted authority.** The private detailed ledger must actually contain a
-record for every path this repository attests. Two are outstanding: the
-`src/rt/guest_interp.*` record (see
-[`docs/provenance/GUEST_INTERP_ATTESTATION.md`](provenance/GUEST_INTERP_ATTESTATION.md))
-and an entry for `tools/provenance_attest_verify.py` on the record the public
-ledger names `provenance-tooling`. Until both land, the gate reports
-`TRUSTED_RECORD_UNRESOLVED` / `CLAIM_UNBACKED` and fails, by design.
+**1. Trusted authority.** Every record ID named in the public ledger must
+resolve to trusted authority covering that path. Otherwise the gate reports
+`TRUSTED_RECORD_UNRESOLVED`. A changed claim that authority does not derive
+fails with `CLAIM_UNBACKED`. The
+[guest interpreter attestation](provenance/GUEST_INTERP_ATTESTATION.md)
+was resolved under #332.
 
 **2. Repository secret.** `PROVENANCE_AUTHORITY_TOKEN`, a fine-grained personal
 access token scoped to the private authority repository only, with

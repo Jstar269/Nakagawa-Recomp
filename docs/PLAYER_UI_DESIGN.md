@@ -34,7 +34,7 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
   gives 7.07:1 contrast. The disc ID uses the same muted colour. A seen boot keeps the violet experimental diamond.
 - **Honest copy.** Words describe what the build does today. Compatibility words come from data
   (`docs/COMPATIBILITY.md`), never from layout code.
-- **Bring your own game.** No game data, art, music or fonts ship with the player; placeholders say where the
+- **Bring your own game.** No retail game data ships with the player. Placeholders say where the
   user's own disc art will appear.
 - **Say it once, where the user decides.** The build tools question says what it downloads, from where
   and how big it is.
@@ -1149,8 +1149,8 @@ file (NEEDED in `warning` or REPLACE in `error`, the file name to put in the fol
 file in `muted`), a count line, a REPLACE sentence when a copy there is not a working program file, and the folder
 in `DATA`. Below a 680 px tall window the box is compact: two rows, two lines of the sentence, one of the folder. The
 buttons are CHECK AGAIN (primary, the first focus), OPEN FOLDER (it makes the folder first) and BACK. Check again
-reads the same disc image again, with no file picker and no new import, and the card becomes NOT TESTED YET with ADD
-TO LIBRARY once every file is in place. It never asks for a key and never says how to decrypt. The wizard's Verify
+reads the same disc image again, with no file picker and no new import, and offers ADD TO LIBRARY when the checks pass.
+The badge can be GAME FOUND or NOT TESTED YET. It never asks for a key and never says how to decrypt. The wizard's Verify
 step shows the same box, with CHECK AGAIN, OPEN FOLDER, CHOOSE A DIFFERENT ONE and CANCEL, and the title page shows
 it under the action row while BUILD GAME waits for the files, with CHECK AGAIN and OPEN FOLDER.
 
@@ -1187,8 +1187,8 @@ Choices with more states, including Automatic, keep their buttons.
 
 The SETTINGS tab (#1302) has two cards. GAME contains Resolution, VSync, Game fullscreen, Scaling, Play mode,
 Auto save backups (Off or 1–20 backups per game), Performance mode and Pause in background (#5865,
-`pause_in_background` in `settings.json`, off by default, not shown on Android). The last opens the pause menu when the
-player goes to another window, including one on a second screen. In Online or Local play, it waits until two
+`pause_in_background` in `settings.json`, off by default, not shown on Android). It opens the pause menu after 400 ms
+in another window, except during automation or recording. In Online or Local play, it waits until two
 seconds after the session ends or the lobby is lost. A new session cancels that pause (#6066).
 LAUNCHER AND SOUND contains Game volume, Launcher fullscreen,
 Accessibility, Menu sounds, Controls, Check for updates, Launcher music, Music volume and Game page music, then
@@ -1522,17 +1522,17 @@ pushes the PSP stick in a game, that the game keeps the pointer until it is paus
 a game next starts, then five rows in a box, each with its control on the left as a Settings row has it: MOUSE AIM (the shared switch), SPEED and
 SMOOTHING with - and + (the speed in steps of 10% up to 200% and of 50% from there to 1000%, the smoothing in steps of
 5% up to 95%; a value a hand-edited profile holds between two steps moves to the next step), INVERT LEFT AND RIGHT and
-INVERT UP AND DOWN. Each change is written to the input profile as it is made. DONE, Esc or East returns to the keys,
+INVERT UP AND DOWN. Each change is written to the input profile as it is made. DONE, Esc or Back returns to the keys,
 on MOUSE AIM. The settings are the keyboard and mouse's: RESET TO DEFAULTS with KEYBOARD shown turns aiming off at
 100%, and with CONTROLLER shown leaves it as set. Every row shows whole in every launcher window at every text size
 (`test_controller_mouse_aim`).
 
-A controller's buttons can be tried on this page without leaving it: LB, RB, Start and a short B only show under Live
-input. B held for a second goes back to Settings, and the prompt bar says `Hold to go back` beside the pad's own B
-glyph. The hold ends when the window loses the focus. Esc and the mouse act at once. While a control waits for its
-button, B is that button and the prompt bar says `Change`; where a key is waited for, any press on the controller ends
-the wait and the bar says `Cancel`. The control that waits keeps the focus: a direction held or a stick let go
-meanwhile moves nothing. In the calibration B cancels, and in the mouse aiming settings it goes back to the keys.
+A controller's buttons can be tried on this page without leaving it. LB, RB, Start and a short press of Back only
+show under Live input. Hold Back for a second to return to Settings. The prompt bar says `Hold to go back` beside
+the mapped button's glyph. The hold ends when the window loses focus. Esc and the mouse act at once. While a control
+waits for its button, Back binds that button and the prompt bar says `Change`. When waiting for a key, any controller
+press ends the wait and the bar says `Cancel`. The control keeps focus even if a direction is held or a stick released.
+Back cancels calibration and returns from mouse aiming settings to the keys.
 
 A host input is named by the label the pad shown prints on it, the pause menu's word for that button (#4987):
 `Cross`, `L1` and `L2` on a PlayStation-type pad, `A`, `LB` and `LT` on an Xbox-type one, `B`, `L` and `ZL` on a
@@ -1569,7 +1569,7 @@ the bottom keep theirs.
 Calibration replaces the cards with a 720 px dialog card per step: rest (a progress bar, CANCEL only), range
 (FINISH) and result (ACCEPT), each with its live numbers. The numbers, here and under LIVE INPUT, are those of the
 stick chosen as the PSP's. While rest and range read the sticks these move no focus; the D-pad and the keyboard do.
-Esc or East cancels a step and returns to CALIBRATE STICK.
+Esc or Back cancels a step and returns to CALIBRATE STICK.
 Every page, the mouse aiming settings and the second stick's buttons included, fits 960 x 540.
 
 With CONTROLLER shown, SECOND STICK (#1791) sits in the same place, `SECOND STICK: OFF` until a direction has a button.
@@ -1579,7 +1579,7 @@ direction presses at (to 70%, which a stick pushed to a corner still reaches bot
 stick is the one that does not move the PSP stick, and the lead names it. In the mouse aiming settings the button beside
 DONE says what the mouse does, `MOUSE MOVES THE STICK` or `MOUSE PRESSES BUTTONS`; with buttons, CHOOSE BUTTONS opens
 this page over those settings, and so does the switch while no button is chosen. The game takes the pointer only once a
-direction has a button; until then the lead says that the mouse does nothing. DONE, Esc and East return to where the
+direction has a button; until then the lead says that the mouse does nothing. DONE, Esc and Back return to where the
 page was opened from.
 
 ### Developer log (built)
@@ -1725,7 +1725,8 @@ and the control in focus whole at every step.
   never into the game. Back uses east by default and south when Menu select is Right. Back/View is separate.
 - Without SDL3_ttf or the bundled fonts, the runtime shows the frozen frame under the scrim (C9b's overlay) and
   displays a fallback notice if it fits. It logs why the menu is unavailable. Esc, F1, Guide and the pad's Back
-  action resume.
+  action resume. If the runtime cannot show even the fallback for five pictures in a row,
+  play resumes.
 
 ## States
 

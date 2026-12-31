@@ -1,7 +1,7 @@
 # Platform portability
 
-The player is supported on Windows only. Several subsystems have portable seams, and Linux and Android
-builds exist for development (below), but a successful object compile is not the same as a linked, running port.
+Windows is the supported player platform. The [Linux archive](LINUX_DEVELOPMENT.md) and
+[Android app](ANDROID_DEVELOPMENT.md) are Experimental.
 
 ## Current dependency map
 
@@ -829,7 +829,7 @@ correctness, physical performance, or hosted acceptance.
 project-authored PSMF producer for program-stream parsing and AU boundaries, behind the `sr_h264`
 seam. Windows decodes with Media Foundation; elsewhere the vendored FFmpeg H.264 subset in the
 table below is the default backend. A build without a usable backend
-(`H264_FFMPEG=0` off Windows) returns `H.264 backend unavailable; in the works (#283)` and does not produce a placeholder frame.
+(`H264_FFMPEG=0` off Windows) returns `H.264 backend unavailable` and does not produce a placeholder frame.
 
 ### Backend conformance contract
 

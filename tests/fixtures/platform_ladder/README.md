@@ -9,7 +9,7 @@ word. See that module's docstring for the per-workload contract.
 ## Running
 
 ```powershell
-mingw32-make platform-ladder            # all workloads + negative control
+mingw32-make platform-ladder            # all workloads + both negative controls
 mingw32-make platform-ladder-zero       # one workload at a time
 mingw32-make platform-ladder-fs-negative
 mingw32-make platform-ladder-overlay    # guest-placed overlay modules
@@ -17,9 +17,9 @@ mingw32-make platform-ladder-twins      # one module loaded several times
 mingw32-make platform-ladder-clean
 ```
 
-Every workload builds with `PUBLIC_SAFE=1`, no `TITLE_EXTRA_SPANS`, and (at
-runtime) an explicitly empty `SR_DATAROOT`, so nothing can inherit any retail
-title's data tree or compatibility behavior. Every workload but `ladder-overlay` and
+Every workload builds with `PUBLIC_SAFE=1` and no `TITLE_EXTRA_SPANS`. Each run
+points `SR_DATAROOT` at a fresh empty directory. File tests get a fresh
+`SR_MEMSTICK` and a separate `SR_FSDIR` for legacy imports. Every workload but `ladder-overlay` and
 `ladder-twins` also builds with an empty `TITLE_MANIFEST` and no `GAME_EXTRA_ELFS`;
 those two pass their own generated `title.json` and their modules as
 `GAME_EXTRA_ELFS=...@runtime`, all emitted by the recipe.
@@ -33,8 +33,8 @@ those two pass their own generated `title.json` and their modules as
 | `ladder-gap` | 0x08A00000 | +0x10 | none | omitted AOT function executed by the interpreter floor |
 | `ladder-sched` | 0x08900000 | +0x10 | ThreadManForUser ×6 | thread create/start/exit + event flag handoff |
 | `ladder-fpu` | 0x08980000 | +0x08 | none | #120 scalar-FPU contract: RM/FCC0/FS/cvt.w.s |
-| `ladder-fs` | 0x089C0000 | +0x18 | IoFileMgrForUser ×3 | SR_FSDIR open/read/close + failure sentinel |
-| `ladder-title2` | 0x08A40000 | +0x20 | ThreadManForUser ×9 + IoFileMgrForUser ×3 | real callback/thread/event path + synchronous SR_FSDIR I/O + AOT gap + nine-word result oracle |
+| `ladder-fs` | 0x089C0000 | +0x18 | IoFileMgrForUser ×3 | legacy import into `SR_MEMSTICK`, open/read/close + failure sentinel |
+| `ladder-title2` | 0x08A40000 | +0x20 | ThreadManForUser ×9 + IoFileMgrForUser ×3 | real callback/thread/event path + synchronous Memory Stick I/O after legacy import + AOT gap + nine-word result oracle |
 | `ladder-overlay` | 0x08804000 | +0x10 | ModuleMgrForUser ×4 + SysMemUserForUser ×2 + LadderOverlay ×3 | guest-placed modules: three 9 MiB overlays that never fit together load, start, stop and unload in sequence wherever the partition allocator puts them + NO_MEMORY + range reuse + reload at a shifted base + 16-word result oracle |
 | `ladder-twins` | 0x08B00000 | +0x10 | ModuleMgrForUser ×5 + ThreadManForUser ×3 + LadderTwin ×1 | one guest-placed module with several live instances: loaded twice, a thread of each instance taking turns, one instance unloaded under the other, a third loaded from the guest's own memory + 16-word result oracle |
 

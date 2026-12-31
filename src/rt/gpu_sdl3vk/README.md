@@ -143,12 +143,10 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   alone (`vertex-colour`, `colour-modes`).
 - Ordered dithering is reproduced: `psp.frag` adds the GE's 4x4 matrix (the `dith` push
   constant, enabled by flag bit 512) at the guest pixel position, after the shader blend and
-  before the 16-bit store quantization, as `ge.c` does. Fixed-function
-  blends differ from the software blender's truncating integer products by at most 2 LSB
-  (analytic bound: truncation of two products plus round-to-nearest). Shader blends are
-  bit-exact to `ge.c` for non-overlapping primitives. Measured by the
-  `gpu-coherence-selftest` blend-parity matrix (726 factor/equation states on synthetic
-  draws). Overlapping primitives inside one batch (#2109) depend on the destination-read
+  before the 16-bit store quantization, as `ge.c` does. The `gpu-coherence-selftest`
+  blend-parity matrix checks 968 factor/equation states on synthetic draws. It allows
+  fixed-function blends to differ from `ge.c` by at most 2 LSB and requires exact shader
+  blends for non-overlapping primitives. Overlapping primitives inside one batch (#2109) depend on the destination-read
   path below.
 - Destination reads (shader blends and the stencil test, #2109). On the snapshot path every
   primitive of a batch reads one copy of the target taken before the batch, so a primitive
@@ -197,10 +195,11 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   source colour, and min/max with those src factors) go through the shader or drop the
   premultiply, because fixed-function blending would otherwise read the premultiplied
   colour that `ge.c` never uses.
-- A PSP multiplies a colour by a blend factor as `((2v + 1)(2f + 1)) >> 10`, the R6 product of
-  `ge_raster_ref.c`. `ge.c` does the same and matches all 189 `PSP-GE-RASTER-001` cells
-  (`docs/HARDWARE_ORACLE.md`). Fixed-function blending on the GPU may differ from it by at most
-  2 per channel; [#2808](https://github.com/Jstar269/nakagawa-recomp/issues/2808) is to make it exact.
+- For colour and factor values from 0 to 255, `ge.c` and `psp.frag` use the R6 product
+  in `ge_raster_ref.c`, `((2*x + 1) * (2*s + 1)) >> 10`. The measured blend factors are in
+  [PSP-GE-EXACT-001](../../../docs/HARDWARE_ORACLE.md#measured-to-date-index--exact-cells-only-do-not-generalize).
+  Fixed-function blending on the GPU may differ from it by at most 2 per channel
+  ([#2808](https://github.com/Jstar269/nakagawa-recomp/issues/2808)).
 - A/B harness: run twice with `SR_FBSNAP=1` (once `SR_GPU_GE=0`), then
   `python tools/ppmdiff.py dirA dirB`. Title/menu sequence matches pixel-exactly
   except dithering. Measured GE cost on the intro: ~1700ms/60-frames software →
@@ -865,7 +864,7 @@ through the 0x04200000 or 0x04600000 view.
 depth value, of a buffer the GPU holds at render scale: the read is in a format whose texel is one
 of the buffer's values (the target's own format, another format of the same size, CLUT16 of a
 16-bit target or CLUT32 of an 8888 target; for depth, a 16-bit format or CLUT16), so a scaled read
-is possible. These read at 1x only because no such path is implemented; #2279 stays open for them.
+is possible. The `rtt-1x-reads` test covers the cases that decode at 1x.
 One has its path: CLUT32 of an 8888 target through an 8888 palette with nearest filtering binds the
 target's image (the palette read above, #3230).
 What each path would need:

@@ -300,8 +300,7 @@ proposals. Each claim covers only the exact fixture named:
   diagnostic on the main-menu transition shows the guest rotation solve
   leaving the arc-sine domain (`|x|` in `[1.026, 2.0]`) and propagating to the
   uploaded bone matrices. The measured result does not establish the root
-  cause of the one-frame skinned-model corruption; that issue remains in the
-  works under #69.
+  cause of the one-frame skinned-model corruption ([#69](https://github.com/Jstar269/Nakagawa-Recomp/issues/69), closed).
 - **Display/vblank masking** (detail: `ARCHITECTURE.md` display-mask section
   and the shipped `PSP-DISPLAY-001` oracle results): masked-window behavior is
   HARDWARE_MEASURED (+0 when no period crossed, +1 when one or two crossed,
@@ -3174,7 +3173,7 @@ One console is one data point; see §11. Nothing here closes issue #70
   the two a PSP takes first when both come due with interrupts enabled is a matter of time order there, and stays as it
   was here. The other rows match in order, with one difference: a rescheduling alarm that fell behind
   (`mask-alarm-again`) makes all its late calls here before `sceKernelCpuResumeIntr` returns, with no time for the
-  interrupted thread between them. That predates this change and stays open in #325. Three things are this runtime's
+  interrupted thread between them. Three things are this runtime's
   choice and not measured: several timers before one VBLANK, a GE completion that waited in the window running after its
   VBLANK and so after those timers, and a timer's handler reading the VCOUNT that the resume has already credited.
 
@@ -8249,13 +8248,12 @@ copies now track only their descriptors. The boot-193 run of the fixed source
 (`e7eb9987`) completed with `status=PASS` and was acceptance-eligible, and all 21
 copies stayed on host0.
 
-The campaign queue is ordered in `tools/psp_oracle/run_psplink.py`. It starts
-with the host0 `transport-write` preflight, then the new cases above, followed
-by the remaining README `NOT_RUN` cases: smoke, thread exit/delete, teardown,
-I/O matrix, display mask duty, display waits, FPU, cache alias, audio, GE
-non-finite, DMA cells, five invalid-tail cases, and four mutex cases. The
-already measured `delay-zero` case is excluded. The runner launches one PRX per
-boot, performs a PSPLink soft reset between completed cases, validates the
+`CAMPAIGN_QUEUE_CASES` in `tools/psp_oracle/run_psplink.py` sets the run order.
+It starts with the host0 `transport-write` preflight and excludes `delay-zero`.
+Queue membership does not indicate measurement status. See the
+[measured cells](#measured-to-date-index--exact-cells-only-do-not-generalize).
+The runner launches one PRX per boot, performs a PSPLink soft reset
+between completed cases, validates the
 whole private plan in offline dry-run mode, and checkpoints each case. A timed
 out or incomplete launch stops the queue. The checkpoint records the boot
 number qualified for the interrupted case. Resume requires a fresh,
@@ -8640,17 +8638,19 @@ loop; route those to the batch path.
 
 ## 9. Repository changes required
 
-1. `tools/TRACE_FORMAT.md` — strict v2 tier and identity envelope implemented; PSP-side trace
-   production remains unbuilt.
+1. `tools/TRACE_FORMAT.md` — strict v2 tier and identity envelope implemented.
+   `insn-trace` produces traces for source-owned microprograms (#312). The
+   resident trace producer remains a proposal.
 2. `tools/hwtest_gate.py` — **new**, result-vector comparison.
 3. `tests/fixtures/psp_runner/` — PSPSDK sources for the resident runner, excluded from the native
-   build. Tracked; the `hw-verify` target and `tools/hwtest_gate.py` below are still unbuilt.
+   build. The tracked `runner.c` implements the resident handshake. The `hw-verify` target and
+   `tools/hwtest_gate.py` are still unbuilt.
 4. ~~`tools/hw_doctor.py` — **new**, the machine-checkable precondition check.~~ Superseded by the
    shipped `tools/psp_readiness.py`; add the live `host0:` round-trip check there.
 5. `Makefile` — a `hw-verify` target reporting BLOCKED when no device is attached.
 6. `tools/verify_gates.py` — strict v2 `PSP_HARDWARE` + `LOCAL_COSIM` consumer implemented;
    missing inputs report `NOT_RUN`.
-7. `publish_audit.py` / `.gitignore` — permit homebrew traces, reject retail-derived captures.
+7. `publish_audit.py` / `.gitignore` — keep raw traces private, including homebrew traces.
 
 ## 10. Scope discipline
 
