@@ -5677,7 +5677,7 @@ static void test_patch_points_and_colours(void) {
     }
 }
 
-/* #6088, unchanged outside PSP-GE-EXACT-008. At pixels 1 and 10 of 12,
+/* PSP-3000 6.61, ge-texel-edges (#6244). At pixels 1 and 10 of 12,
  * 8 texels land on 1 and 7. Keep one axis on those ties when moving the other.
  * Set the unused linear filter so the sampled texel still has a number.
  * A drawing region that starts at column 4 moves a plain picture there and changes none of its
@@ -5699,6 +5699,35 @@ static void test_picture_unchanged(void) {
                          ge_picture_triangle(&g, &c, &a, &b);
     s_aal_transform = 0;
     expect(!accepted, "picture unchanged", "accepted rw = 0.5");
+    /* Bottom edge, positive winding. Move only the top corner. */
+    for (int x = -1; x <= 1; x++) {
+        const GeTriGrid grid = ge_tri_grid(x, 0, 12, 12, 0, 12, 144);
+        expect(grid.first == (x <= 0 ? 0 : 2), "triangle edges", "wrong long edge origin");
+    }
+    g.tex_enable = 1;
+    c.rw = 1;
+    float *coords[] = { &a.x, &a.y, &a.u, &a.v };
+    for (unsigned i = 0; i < 4; i++) {
+        *coords[i] = 0.125f;
+        expect(!ge_picture_triangle(&g, &a, &b, &c), "triangle edges", "accepted an eighth");
+        *coords[i] = 0;
+    }
+    /* Test the active filter and the level-zero boundary on each path. */
+    const GeVtx end = { .x = 12, .y = 12, .u = 8, .v = 8, .rw = 1 };
+    static const struct { unsigned filter, mode; float bias; int want; } filters[] = {
+        { 1, 0, 0, 1 }, { 0x100, 0, 0, 0 }, { 4, 0, 0, 1 }, { 4, 1, 0, 1 },
+        { 4, 1, 0.4375f, 1 }, { 4, 1, 0.5f, 0 }, { 6, 1, 0.0625f, 0 }, { 4, 2, 0, 0 },
+        { 4, 0, 0.5f, 1 }, { 4, 0, 1.25f, 0 }, { 5, 1, 0.0625f, 0 }, { 0x104, 1, 0.0625f, 1 },
+    };
+    for (unsigned i = 0; i < sizeof filters / sizeof filters[0]; i++) {
+        g.tex_filter = filters[i].filter;
+        g.tex_max_level = 1;
+        g.tex_level_mode = filters[i].mode;
+        g.tex_lod_bias = filters[i].bias;
+        const GeSpriteStep step = ge_sprite_step(&g, &a, &end, 0, 12, 12, 0, 8, 0, 8, 1);
+        expect((step.span != 0) == filters[i].want, "sprite edges", "wrong filter or level");
+        expect(ge_picture_triangle(&g, &a, &b, &end) == filters[i].want, "triangle edges", "wrong filter or level");
+    }
     for (int k = PLAIN; k <= FLAT_V; k++) {
         const int t = k == MAG ? 16 : 8;
         const unsigned filter = k == MAG ? 0x100 : k == MINIFY ? 1 : k == MIP ? 4 : 0;
@@ -5732,8 +5761,12 @@ static void test_picture_unchanged(void) {
         for (int mirror = 0; mirror < 2; mirror++) for (int j = 0; j < 2; j++) {
             const int x = 9 + 24 * mirror + 9 * j, y = 9 + 9 * j;
             const unsigned n = 32 + (mirror ^ j ? 7 : 1) * (t / 8);
-            const unsigned u = k == FLAT_U ? 32 : n - ((k == X || k == SKEW_X) && !mirror);
-            const unsigned v = k == FLAT_V ? 32 : k == TURN ? 72 - n : n - ((k == Y || k == SKEW_Y) && !mirror);
+            /* The lower triangle steps up from the bottom left, or left from the top right for skew-y. */
+            const unsigned across = n - !mirror, down = n - (mirror ^ !j);
+            const unsigned u = k == FLAT_U ? 32 : k == TURN ? down : k == U || k == SKEW_U ? n :
+                               k == SKEW_Y ? down : across;
+            const unsigned v = k == FLAT_V ? 32 : k == TURN ? 72 - n - mirror : k == V || k == SKEW_V ? n :
+                               k == Y || k == SKEW_Y ? across : down;
             const uint32_t got = MEM_R32(AAL_FB + (64 * y + x) * 4) & 0xFFFFFFu;
             if (got != (u | (v << 8))) {
                 fprintf(stderr, "picture unchanged %s (%d,%d): %06x want (%u,%u)\n", names[k], x, y, got, u, v);

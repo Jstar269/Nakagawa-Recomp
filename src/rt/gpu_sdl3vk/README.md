@@ -137,6 +137,8 @@ Enabled with `SR_GPU_GE=1`. Implementation:
 - At 1x triangles transformed on the CPU use the same integer texture planes as `ge.c`, within the range that
   `ge_uvq_measured` in `ge_shared.h` allows. A textured draw keeps ge.c's T&L there, because the planes need a
   triangle's three corners. Higher scales still interpolate in floating point.
+  At 1x the nearest 2D pictures in #6244 use the PSP's texel edges even at quarter positions.
+  A nonzero region start still sends the draw to `ge.c`.
   A smooth colour can differ by one because the software renderer rounds its steps down to 1/1024.
 - A smooth vertex colour is cut to whole steps, as `ge.c` and a PSP cut it, where `psp_exact(scale)` says so: in Authentic always, in
   Enhanced at 1x. In Enhanced above 1x it is not cut, because a texture function that doubles the colour would show every other step
@@ -274,6 +276,8 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   `SR_GPU_TNL=1` says so once. Everything else, and a draw the fragment state sends to
   software, keeps ge.c's T&L. The `tnl-parity` cells of `gpu-coherence-selftest` compare the
   two routes byte for byte (on a device without the feature, every cell on ge.c's route).
+  The untextured transform triangles in `corner-grid` use model z as w, so even at 1x ge.c
+  offers them to the vertex shader. Adding a constant to w would keep them on the CPU.
   `ge_tnl_reason_counts` counts each draw ge.c keeps under the first reason that rules the route
   out (clear, flat, diagnostic, texgen, matrix, viewport, texcoord, fog, light, alloc,
   vertex, clip, backend). With `SR_GESTAT=1` as well, each stat window from the first
@@ -327,7 +331,8 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   `gpu-texscale-selftest` (`tex_scale_gpu_selftest.inc`, on a device).
 - `tex_mips.h` — host-built mip chains for one-level textures (Ace "Smooth far textures"),
   header only and included by `ge_gpu.c`. In the player. Selftests: `tex-mips-selftest` (CPU)
-  and `gpu-mips-selftest` (`tex_mips_gpu_selftest.inc`, on a device).
+  and `gpu-mips-selftest` (`tex_mips_gpu_selftest.inc`, on a device). At 4x the test compares
+  a zero LOD limit and a single-level view, then colours the smaller levels red to detect their use.
 - `glyph_recon.h` / `glyph_recon.c`, `glyph_gpu.inc` — sharp game text (#2110): the setting, the
   refusals and the rebuild in C, and the Vulkan half that `ge_gpu.c` includes. In the player.
   Selftests: `glyph-recon-selftest` (CPU) and `gpu-glyph-selftest` (`glyph_gpu_selftest.inc`).
@@ -713,8 +718,8 @@ into one target and read it back as a texture keep the scale in these cases:
   keep the PSP's lattice in guest texels (`psp.frag`):
   - Linear filtering steps in sixteenths of a guest texel and blends the device texels around
     each position. A bloom-like pass into a quarter-size buffer, sampled back with linear
-    filtering, keeps its render-scale detail (`rtt-scale` in `gpu-coherence-selftest`, at 1x, 2x
-    and 4x). At 3x a device texel is not a whole number of sixteenths (16/3), so the sample
+    filtering, keeps its render-scale detail (`rtt-scale` in `gpu-coherence-selftest`, at 1x
+    through 4x). At 3x a device texel is not a whole number of sixteenths (16/3), so the sample
     positions fall unevenly across device texels and the detail is finer than 1x but uneven.
   - Nearest filtering takes the centre of each guest texel, as the PSP does, so a nearest read of
     a target shows one device texel per guest texel at any render scale.
@@ -798,7 +803,8 @@ newer pixels there are written back, which brings them into the image, for the t
 the `texture` reason, when the texture overlaps the draw's own colour target or a depth buffer it
 writes, or runs past the end of VRAM. `rtt-below-rows` in `gpu-coherence-selftest` compares all of
 these with `ge.c`. `rtt-rows-random` checks every sequence of draws, CPU writes and reads against `ge.c`,
-with and without depth over the pictures. These tests compare renderers without a PSP.
+with and without depth over the pictures. Before reusing a depth surface the renderer writes back
+older depth owed by another surface over the same bytes (#6252). These tests compare renderers without a PSP.
 
 The PSP maps its 2 MiB of VRAM four times. Measured with CPU loads and stores
 (`docs/HARDWARE_ORACLE.md`, `PSP-VRAM-MIRROR-001`): the 0x04000000 and 0x04400000 views read each
@@ -1033,8 +1039,10 @@ totals by reason and cause.
   fail. The module is the embedded `psp_frag.inc` with each `OpKill` replaced by `OpUnreachable` at
   start, so it needs no shader file of its own. The interlock variant (`psp_frag_rmw.inc`) has none:
   the batches it draws keep their discards. The picture is the same bytes either way
-  (`gpu-coherence-selftest`, `kill-variants` and the whole suite with the switch on). One start line
-  and one exit line give the counts.
+  (`gpu-coherence-selftest`, `kill-variants` and the whole suite with the switch on). At 2x the test
+  compares the two settings at the same scale. Only 1x also compares against `ge.c`. The
+  `tex-projection` and `tex-declared-size` checks skip higher scales because their pixels assume
+  a sample at the centre. One start line and one exit line give the counts.
 - `SR_GPU_STARTUP_CHECK=1` — the start-up check (#2578), off by default; unset it or set `0` to skip
   it. Before the first frame the GPU draws six 16x4 pictures into an image of the check's own (a
   texture, the dither onto a 5650 target, the alpha test, the depth test, a fixed-function blend, and a

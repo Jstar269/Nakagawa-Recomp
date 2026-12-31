@@ -430,7 +430,8 @@ typedef struct GePlane { uint64_t at, dx, dy; } GePlane;   /* two's complement: 
 typedef struct GeTriGrid { long long x[3], y[3], area2; double inv; int first; } GeTriGrid;   /* area2 > 0 */
 
 /* Case 289. Start at the left end if the middle corner is on the right. Only one measured triangle
- * has it on the left. For a horizontal edge take its left corner. */
+ * has it on the left. #6244 measured a level bottom edge. A level top edge
+ * with the bottom corner farther left remains unmeasured. */
 static inline GeTriGrid ge_tri_grid(long long ax, long long ay, long long bx, long long by, long long cx, long long cy, long long area2) {
     GeTriGrid g = { { ax, bx, cx }, { ay, by, cy }, area2, 1.0 / (double)area2, 0 };
     int top = 0, bottom = 0;
@@ -440,8 +441,10 @@ static inline GeTriGrid ge_tri_grid(long long ax, long long ay, long long bx, lo
     }
     const int mid = 3 - top - bottom;
     if (g.y[mid] == g.y[top]) g.first = g.x[mid] < g.x[top] ? mid : top;
-    else if (g.y[mid] == g.y[bottom]) g.first = g.x[mid] < g.x[bottom] ? mid : bottom;
-    else {
+    else if (g.y[mid] == g.y[bottom]) {
+        if (g.x[mid] < g.x[bottom]) bottom = mid;
+        g.first = g.x[top] <= g.x[bottom] ? top : bottom;
+    } else {
         /* Positive winding puts the middle corner on the right if it follows the top. */
         const int right = (top + 1) % 3 == mid;
         g.first = (right ? g.x[top] <= g.x[bottom] : g.x[top] >= g.x[bottom]) ? top : bottom;
@@ -624,44 +627,77 @@ static inline void ge_sprite_span(float a, float rwa, float b, float rwb, int pe
 /* #6088, PSP-GE-EXACT-008. The five fractional mappings favour the starting texel
  * at ties, 8 on 4 takes the higher one. A 20-bit reciprocal fits those samples but
  * can also move non-ties. Keep exact whole steps on the existing centre rule.
- * `bias` is what the Vulkan renderer adds to the coordinate instead, a quarter of a pixel's step away from a tie. psp.frag
- * takes a coordinate within 1/16384 of a texel border, more above 512, for the border itself. So the bias is lost in a sprite
- * 4096 pixels wide: it takes the higher texel at such a border there. */
-typedef struct { int64_t delta, span; float bias; } GeSpriteStep;
+ * Vulkan adds less than the smallest nonzero distance to a tie. On very wide
+ * sprites psp.frag can round that bias away (#6088). */
+typedef struct { int64_t delta, span, first; float bias; } GeSpriteStep;
+
+/* PSP-3000, ge-texel-edges (#6244). Only the filter in use matters.
+ * Keep the ordinary sampler for smaller levels and blends between levels. */
+static inline int ge_picture_nearest(const GeState *g, int minify, float rho) {
+    if (ge_tex_mip_active(g)) {
+        int detail = (int)(g->tex_lod_bias * 16.0f);
+        if (g->tex_level_mode == 0) detail += ge_lod_log16(rho);
+        uint32_t level;
+        int frac;
+        ge_tex_level_pick(detail, g->tex_filter, g->tex_max_level, &level, &frac);
+        if (g->tex_level_mode == 2 || level || frac) return 0;
+        minify = detail > 0;
+    }
+    return !(g->tex_filter & (minify ? 1u : 0x100u));
+}
+
+static inline int ge_quarter(float x) { return 4 * x == floorf(4 * x); }
 
 static inline GeSpriteStep ge_sprite_step(const GeState *g, const GeVtx *a, const GeVtx *b, int persp,
                                          int width, int height, float left, float right, float top, float bottom,
                                          int columns) {
-    const float from = columns ? left : top, to = columns ? right : bottom;
     const float x0 = columns ? a->x : a->y, x1 = columns ? b->x : b->y;
+    /* Transform mode already divided by q at the corners. Through mode needs
+     * the original coordinates before ge_sprite_span moves a fractional edge. */
+    const GeVtx *lo = x0 < x1 ? a : b, *hi = x0 < x1 ? b : a;
+    const float c0 = persp ? (columns ? left : top) : (columns ? lo->u : lo->v);
+    const float c1 = persp ? (columns ? right : bottom) : (columns ? hi->u : hi->v);
     const int span = columns ? width : height;
-    const int minify = fabsf(right - left) > width || fabsf(bottom - top) > height;
-    if (!g->tex_enable || g->clear || ge_tex_mip_active(g) || (g->tex_filter & (minify ? 1u : 0x100u)) ||
-        (persp && !ge_sprite_on_grid(a, b)) || x0 != floorf(x0) || x1 != floorf(x1) ||
-        span <= 0 || from == to || from != floorf(from) || to != floorf(to) ||
-        fabsf(from) > 16777216.0f || fabsf(to) > 16777216.0f)
+    if (!g->tex_enable || g->clear || width <= 0 || height <= 0 || c0 == c1 ||
+        (persp && (!ge_sprite_on_grid(a, b) || x0 != floorf(x0))) ||
+        fabsf(x1 - x0) != span || !ge_quarter(x0) || !ge_quarter(x1) ||
+        !ge_quarter(c0) || !ge_quarter(c1) || fabsf(c0) > 16777216.0f || fabsf(c1) > 16777216.0f)
         return (GeSpriteStep){0};
-    const int64_t delta = (int64_t)to - (int64_t)from;
-    if (delta == span || delta == -span) return (GeSpriteStep){0};
-    const float bias = (delta > 0 && delta % span ? -0.25f : 0.25f) / span;   /* below 0: a tie takes the lower texel */
-    return (GeSpriteStep){delta, span, bias};
+    const float rho = fmaxf(fabsf(right - left) / width, fabsf(bottom - top) / height);
+    if (!ge_picture_nearest(g, rho > 1, rho)) return (GeSpriteStep){0};
+    const float start = fminf(x0, x1);
+    const int64_t from = (int64_t)(4 * c0);
+    const int64_t delta = (int64_t)(4 * c1) - from;
+    const int64_t width4 = 4ll * span;
+    if (delta == width4 || delta == -width4) return (GeSpriteStep){0};
+    const int offset = (int)(4 * (ceilf(start - 0.5f) - start)) + 2;
+    const int lower = delta > 0 && delta % width4;
+    const float unit = x0 == floorf(x0) && !(from % 4) && !(delta % 4) ? 0.25f : 0.03125f;
+    const float bias = (lower ? -unit : unit) / span;
+    return (GeSpriteStep){4 * delta, 4 * width4, from * width4 + offset * delta - lower, bias};
 }
 
-/* PSP-GE-EXACT-008 (#6088). A through-mode triangle that forms half a 2D picture
- * can use the same planes as transform mode. ge_tri_grid starts at the left end
- * of its horizontal edge and ge_uvq cuts each step towards zero. */
+/* PSP-GE-EXACT-008 (#6088). A through-mode triangle of a 2D picture, a turned or a skewed one too (#6244),
+ * can use the same planes as transform mode. ge_tri_grid starts at the left end of its horizontal edge and
+ * ge_uvq cuts each step towards zero. */
 static inline int ge_picture_triangle(const GeState *g, const GeVtx *a, const GeVtx *b, const GeVtx *c) {
-    if ((g->tex_filter & 0x101u) || ge_tex_mip_active(g)) return 0;
     const GeVtx *v[] = { a, b, c };
-    int horizontal = 0, vertical = 0;
+    int aligned = 0;
     for (int i = 0; i < 3; i++) {
         const GeVtx *p = v[i], *q = v[(i + 1) % 3];
-        if (p->rw != 1.0f || p->x != floorf(p->x) || p->y != floorf(p->y) ||
-            p->u != floorf(p->u) || p->v != floorf(p->v)) return 0;
-        if (p->y == q->y && p->v == q->v && p->u != q->u) horizontal = 1;
-        if (p->x == q->x && p->u == q->u && p->v != q->v) vertical = 1;
+        if (p->rw != 1.0f || !ge_quarter(p->x) || !ge_quarter(p->y) ||
+            !ge_quarter(p->u) || !ge_quarter(p->v)) return 0;
+        if (p->x == q->x || p->y == q->y) aligned = 1;
     }
-    return horizontal && vertical;
+    if (!aligned || !(g->tex_filter & 0x105u)) return aligned;
+    const float x = b->x - a->x, y = b->y - a->y, xx = c->x - a->x, yy = c->y - a->y;
+    const float area = x * yy - y * xx;
+    if (!area) return 0;
+    const float u = b->u - a->u, v0 = b->v - a->v, uu = c->u - a->u, vv = c->v - a->v;
+    const float ux = (u * yy - uu * y) / area, uy = (uu * x - u * xx) / area;
+    const float vx = (v0 * yy - vv * y) / area, vy = (vv * x - v0 * xx) / area;
+    return ge_picture_nearest(g, fmaxf(ux * ux + vx * vx, uy * uy + vy * vy) > 1,
+                              fmaxf(fmaxf(fabsf(ux), fabsf(uy)), fmaxf(fabsf(vx), fabsf(vy))));
 }
 
 /* ---- Which pixels a line segment draws (#3340) ----

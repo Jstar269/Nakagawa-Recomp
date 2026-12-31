@@ -7034,10 +7034,9 @@ static int s_sprite_subpixel_noted;   /* fill_sprite's once-per-run note */
 
 /* The texel under pixel p's centre, in whole numbers up to the end: a tie is a whole quotient, and one
  * less over the bar is the texel below it. */
-static float sprite_sample(GeSpriteStep step, float edge, double start, double dir, int p) {
+static float sprite_sample(GeSpriteStep step, double start, double dir, int p) {
     if (!step.span) return (float)(start + p * dir);
-    const int64_t over = (2 * (int64_t)p + 1) * step.delta - (step.bias < 0.0f);
-    return (float)((int64_t)edge + ge_line_floordiv(over, 2 * step.span));
+    return (float)ge_line_floordiv(step.first + p * step.delta, step.span);
 }
 
 static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
@@ -7055,7 +7054,7 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
         s_sprite_subpixel_noted = 1;
         fprintf(stderr, "GE: through-mode sprite with sub-pixel corners: pixel centres inside its "
                 "28.4 corners are covered and sampled there (which pixels: PSP-measured, #5832; "
-                "which texels: not measured, matches PPSSPP's software renderer, #1300)\n");
+                "texels measured for quarter offsets in #6244)\n");
     }
     if (s_gpu && s_gpu->sprite && !wing) {
         uint64_t profile_started = ge_cpu_profile_begin();
@@ -7157,8 +7156,8 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
     who_init();
     if (s_who_x >= 0 && s_who_x >= xa && s_who_x < xb && s_who_y >= ya && s_who_y < yb && s_pixwho_n < 400) {
         s_pixwho_n++;
-        const float who_u = sprite_sample(us, u_left, u_start, u_dir, s_who_x - xa);
-        const float who_v = sprite_sample(vs, v_top, v_start, v_dir, s_who_y - ya);
+        const float who_u = sprite_sample(us, u_start, u_dir, s_who_x - xa);
+        const float who_v = sprite_sample(vs, v_start, v_dir, s_who_y - ya);
         fprintf(stderr,
                 "PIXWHO f=%" PRIu32 " SPRITE persp=%d rect=(%d,%d)-(%d,%d) uv=(%.2f,%.2f) "
                 "tex=0x%08" PRIx32 " fmt=%" PRIu32 " size=%dx%d bufw=%" PRIu32 " filter=0x%08" PRIx32 " wrap=0x%08" PRIx32 " "
@@ -7189,10 +7188,10 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
     draw_texture_begin((cxb - cxa) * (cyb - cya), strip);
     strip = strip && s_draw_tex.bytes;
     for (int y = cya; y < cyb; y++) {
-        float fv = sprite_sample(vs, v_top, v_start, v_dir, y - ya);
+        float fv = sprite_sample(vs, v_start, v_dir, y - ya);
         s_sprite_shaded_px += (uint64_t)(cxb - cxa);
         for (int x = cxa; x < cxb; x++) {
-            float u = sprite_sample(us, u_left, u_start, u_dir, x - xa);
+            float u = sprite_sample(us, u_start, u_dir, x - xa);
             int r, g, b, a;
             if (strip) sample_tex_f(u, fv, 0, 0, 0, &r, &g, &b, &a);
             else if (!shade(turned ? fv : u, turned ? u : fv, rho2, spr_auto16, sq, fog, p1->r, p1->g, p1->b, p1->a, p1->highlight, &r, &g, &b, &a)) continue;
