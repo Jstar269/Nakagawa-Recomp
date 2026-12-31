@@ -101,7 +101,7 @@
  *    one-pixel quad with ge.c's values (hook_point). Lines textured from
  *    the framebuffer they draw and mip-textured lines and points fall back to ge.c.
  *  - Render scale (default 1): SR_RESOLUTION_SCALE carries the player's Settings >
- *    Internal Render Resolution choice (1..4); SR_GPU_SCALE overrides it as an
+ *    Internal Render Resolution choice (1, 2, 3, 4 or 8); SR_GPU_SCALE overrides it as an
  *    explicit diagnostic (sr_parse_render_scale in ge_gpu.h). Targets/depth/snapshot images are
  *    allocated at scale x the 512x272 canvas and the viewport/scissor scale with them;
  *    vertices map through the same NDC transform, so higher scales are pure
@@ -16247,7 +16247,7 @@ int gegpu_set_render_scale(int scale, char *err, size_t err_cap) {
     ge_thread_gate(GE_THREAD_WAIT_STATE);
     if (!s_ready) return rescale_refused(err, err_cap, GEGPU_RESCALE_NOT_RUNNING);
     if (!g_ace_on) return rescale_refused(err, err_cap, GEGPU_RESCALE_AUTHENTIC);
-    if (scale < 1 || scale > MAX_SCALE) return rescale_refused(err, err_cap, "the scales are 1x to 4x");
+    if (scale < 1 || scale > MAX_SCALE) return rescale_refused(err, err_cap, "the scales are 1x to 8x");
     if (scale == s_scale) { s_scale_picked = scale; return 1; }
 #ifdef SR_GPU_COHERENCE_SELFTEST
     s_selftest_rescale_steps = 0;

@@ -2493,7 +2493,8 @@ static int seam_sprite(int shape, int order, GeVtx *rim, int *n) {
         rim[0] = s[0]; rim[1] = seam_vertex(32, a.y, 1);
         rim[2] = seam_vertex(32, b.y, 1); rim[3] = s[3];
         /* A second sprite owns pixel 24 (#5937), even with a strip from
-         * 24 7/16 to 24 8/16 between them. No sample hits it at 1x to 4x. */
+         * 24 7/16 to 24 8/16 between them. No sample hits it at 1x to 4x; at 8x one column does, and
+         * draws there a second time. */
         if (shape >= SEAM_PAIR && order && !hook_sprite(&right, &rim[2], 0)) return 0;
         if (shape != SEAM_PAIR) {
             GeVtx c = shape == SEAM_THIN ? right : rim[1], d = c;
@@ -2555,6 +2556,7 @@ static int seam_picture(uint32_t *dev, uint32_t base, size_t bytes, int shape, i
             sprite = px >= from && px < to && py >= from && py < to;
             hit += sprite && (px < lo || px >= hi || py < lo || py >= hi);
         }
+        if (shape == SEAM_THIN) hit += px >= 24.4375 && px < 24.5 && py >= 17 && py < 24;
         const uint32_t got = dev[(size_t)y * SCL_W + x];
         holes += hit && !(got & 255u);
         overlaps += (got & 255u) > 1u;
@@ -9701,8 +9703,8 @@ static int pri_scene_borders(PriList *p, PriMark *m) {
 /* Above 1x the guest reads back a pixel's first device pixel. Where a slanted edge runs through the pixel's middle, that
  * one lies on the edge's other side: it has the colour of one of the four pixels around it in ge.c's picture, or keeps
  * the background as that one does. PRI_EDGES is the most of them the lists have at 2x, 3x and 4x (72, 80 and 88 on
- * lavapipe). */
-#define PRI_EDGES 88u
+ * lavapipe), and above that (96 at 6x and at 8x). */
+#define PRI_EDGES (s_scale > 4 ? 96u : 88u)
 static int pri_edge_pixel(const uint8_t *sw, const uint8_t *gpu, uint32_t i) {
     const uint32_t *a = (const uint32_t *)sw, got = ((const uint32_t *)gpu)[i] & 0xFFFFFFu;
 #define PRI_BACK(at) (wrap_hash(0x3C1u + (at) * 40503u) & 0xFFFFFFu)
@@ -19712,14 +19714,20 @@ static int coherence_run_rtt_scale_at(int offset) {
         /* Q rises 10 rows over its 128 columns: over columns 4S..508S of M (Q columns 1..127 of 128)
          * that is 10 * 126 / 128 Q guest rows, each S Q device rows, each one step. */
         steps_want = (10u * 126u * s) / 128u;
-        if (e.bad || e.minjump != 4u || e.maxjump != 4u || e.steps + 1u < steps_want || e.steps > steps_want + 1u) {
+        /* A PSP's own filter (psp_exact: this run is Authentic) places a coordinate on sixteenths of a guest
+         * texel. Up to 4x that is a step for each of the four device columns of a Q pixel; at 8x two columns
+         * share a step, so each ramp comes as two halves. An Enhanced run has no such lattice. */
+        const uint32_t halves = psp_exact((int)s) && s > 4u ? 2u : 1u, rise = 4u / halves;
+        steps_want *= halves;
+        if (e.bad || e.minjump != rise || e.maxjump != rise || e.steps + halves < steps_want ||
+            e.steps > steps_want + halves) {
             fprintf(stderr, "gpu coherence selftest [%s]: FAIL scale=%u: M's edge (first row per device "
                     "column with red at least 125, a weight of one half) %s: %u ramps rising %u..%u device rows "
                     "(rows %u to %u), want about "
-                    "%u ramps of exactly 4 rows (one Q device pixel, stretched 4x); a 1x decode of Q climbs "
-                    "%u rows per Q texel\n",
+                    "%u ramps of exactly %u rows (one Q device pixel, stretched 4x, in %u step(s)); a 1x decode of Q "
+                    "climbs %u rows per Q texel\n",
                     name, s, e.bad ? "is broken (a hole, out of range or moving up) from column" : "has the wrong lattice",
-                    e.steps, e.minjump, e.maxjump, e.y_first, e.y_last, steps_want, 4u * s);
+                    e.steps, e.minjump, e.maxjump, e.y_first, e.y_last, steps_want, rise, halves, 4u * s);
             if (e.bad) fprintf(stderr, "gpu coherence selftest [%s]: first bad device column %u\n", name, e.bad_x);
             ok = 0;
         }
@@ -19768,9 +19776,9 @@ static int coherence_run_rtt_scale_at(int offset) {
     if (ok) {
         printf("gpu coherence selftest: %s the CPU read of Q is its top-left device samples, in Q's format; %u "
                "pixel(s) differ from the software renderer, all within one row of the edge\n", name, q_differ);
-        printf("gpu coherence selftest: PASS %-22s scale=%u edge ramps %u of %u device rows (want about %u of 4; a 1x "
+        printf("gpu coherence selftest: PASS %-22s scale=%u edge ramps %u of %u device rows (want about %u of %u; a 1x "
                "decode climbs %u rows per Q texel), software edge ramps %u of %u rows\n", name, s, e.steps,
-               e.maxjump, steps_want, 4u * s, esw.steps, esw.maxjump);
+               e.maxjump, steps_want, e.minjump, 4u * s, esw.steps, esw.maxjump);
         printf("gpu coherence selftest: %s guest VRAM of M is its top-left device samples and equals the software "
                "renderer's within 2 per channel (%u pixels differ more, all within 8 rows of the edge)\n",
                name, differ);
@@ -26667,7 +26675,8 @@ static int coherence_run_host_depth(void) {
 #define LS_Z 0x000B0000u
 #define LS_LIST 0x00101000u
 #define LS_VTX 0x00102000u
-static const int k_ls_scale[LS_FRAMES] = { 1, 2, 4, 3, 1, 4, 2, 1 };
+static const int k_ls_scale[LS_FRAMES] = { 1, 2, 4, 3, 1, 8, 2, 1 };
+static const int k_ls_fixed[] = { 1, 2, 3, 4, 8 };         /* the scales with a fixed run */
 
 typedef struct { uint64_t a[LS_FRAMES], b[LS_FRAMES], shown[LS_FRAMES], t, z; } LsRef;
 
@@ -26853,6 +26862,13 @@ static int ls_ref_path(char *out, size_t cap, int scale) {
     return 0;
 }
 
+/* Frame f's scale: 8x is 4x where supersampling does not fit at 8x on this device, as the change to it is
+ * refused there (ls_ssaa_limit has that rule's own check). */
+static int ls_scale(int f) {
+    char why[320];
+    return k_ls_scale[f] == 8 && s_ssaa > 1 && ssaa_fit(2, 8, why, sizeof why) <= 1 ? 4 : k_ls_scale[f];
+}
+
 static int coherence_run_live_scale_ref(void) {
     const char *name = "live-scale-ref";
     char path[600], err[160];
@@ -27034,27 +27050,27 @@ static int coherence_run_live_scale(void) {
     if (s_ssaa_test_budget) return ls_ssaa_limit();
     static LsRef ref[GEGPU_RENDER_SCALE_MAX + 1];
     char path[600], err[160];
-    for (int s = 1; s <= GEGPU_RENDER_SCALE_MAX; s++) {
+    for (size_t n = 0; n < sizeof k_ls_fixed / sizeof k_ls_fixed[0]; n++) {
+        const int s = k_ls_fixed[n];
         FILE *i = ls_ref_path(path, sizeof path, s) ? fopen(path, "rb") : NULL;
         const int got = i && fread(&ref[s], sizeof ref[s], 1, i) == 1;
         if (i) fclose(i);
         if (!got) { fprintf(stderr, "gpu coherence selftest [%s]: no fixed run at %dx\n", name, s); return 0; }
     }
     uint8_t *vram = (uint8_t *)malloc(GEGPU_VRAM_BYTES);
-    int ok = vram && ls_begin(), changes = 0, refusals = 0;
+    int ok = vram && ls_begin(), changes = 0, refusals = 0, top = 0;
     const int depth_float = s_depth32, twin = s_twin, want_ssaa = s_ssaa;
     for (int f = 0; ok && f < LS_FRAMES; f++) {
         if (f == 3) ls_cpu_write();          /* held by T across the change to 3x */
         memcpy(vram, SR_HOST(0x04000000u), GEGPU_VRAM_BYTES);
-        changes += k_ls_scale[f] != s_scale;
-        if (!gegpu_set_render_scale(k_ls_scale[f], err, sizeof err) || s_scale != k_ls_scale[f] ||
-            gegpu_render_scale_row() != k_ls_scale[f]) {
-            fprintf(stderr, "gpu coherence selftest [%s]: frame %d: the change to %dx was refused (%s)\n", name, f,
-                    k_ls_scale[f], err);
+        const int to = ls_scale(f);
+        top = to > top ? to : top;
+        changes += to != s_scale;
+        if (!gegpu_set_render_scale(to, err, sizeof err) || s_scale != to || gegpu_render_scale_row() != to) {
+            fprintf(stderr, "gpu coherence selftest [%s]: frame %d: the change to %dx was refused (%s)\n", name, f, to, err);
             ok = 0;
         } else if (memcmp(vram, SR_HOST(0x04000000u), GEGPU_VRAM_BYTES) != 0) {
-            fprintf(stderr, "gpu coherence selftest [%s]: frame %d: the change to %dx wrote guest VRAM\n", name, f,
-                    k_ls_scale[f]);
+            fprintf(stderr, "gpu coherence selftest [%s]: frame %d: the change to %dx wrote guest VRAM\n", name, f, to);
             ok = 0;
         } else {
             ok = ls_check(&ref[s_scale], f, f == 0, "after a change");
@@ -27064,7 +27080,8 @@ static int coherence_run_live_scale(void) {
     ok = ok && gegpu_set_render_scale(2, err, sizeof err);
     if (ok && (gegpu_set_render_scale(0, err, sizeof err) || !err[0] || s_scale != 2 ||
                gegpu_set_render_scale(GEGPU_RENDER_SCALE_MAX + 1, err, sizeof err) || !err[0] || s_scale != 2)) {
-        fprintf(stderr, "gpu coherence selftest [%s]: a scale outside 1x to 4x was taken\n", name);
+        fprintf(stderr, "gpu coherence selftest [%s]: a scale outside 1x to %dx was taken\n", name,
+                GEGPU_RENDER_SCALE_MAX);
         ok = 0;
     }
     for (int step = 1; ok; step++) {
@@ -27110,8 +27127,8 @@ static int coherence_run_live_scale(void) {
     coherence_reset_depths();
     if (ok)
         printf("gpu coherence selftest: PASS %-22s %d changes over %d frames, guest memory and every shown pixel equal "
-               "the fixed runs' at 1x to 4x, Fill's wings kept; %d failed changes refused, the old scale kept\n", name, changes,
-               LS_FRAMES, refusals);
+               "the fixed runs' at 1x to 4x and %dx, Fill's wings kept; %d failed changes refused, the old scale kept\n",
+               name, changes, LS_FRAMES, top, refusals);
     return ok;
 }
 
@@ -31542,11 +31559,11 @@ static int coherence_run_tile_texture_read_box(void) {
     /* the sibling's rectangle, the sprite's corners and texels, and the pixel read. The color test's
      * taps weigh the sibling's red by the sixteenths left of the first device sample's texel centre. */
     const int sc = s_scale;
-    const uint32_t tap[5] = { 0u, 0u, 2u, 4u, 4u };
+    const uint32_t tap[5] = { 0u, 0u, 2u, 4u, 4u };         /* from 5x on: 5 */
     const struct { const char *how; int x, y, w, h; float x0, y0, x1, y1, u0, v0, u1, v1; int persp;
                    uint32_t filter, wrap; int ctest, px, py; uint32_t want; int tex_w, proj; } sprite[] = {
         { "color test", 1, 1, 31, 100, 40, 40, 56, 56, 160.125f, 10, 176.125f, 26, 1, 0x101, 0x101, 1, 40, 48,
-          255u * tap[sc < 4 ? sc : 4] >> 4 },
+          255u * (sc > 4 ? 5u : tap[sc]) >> 4 },
         { "left edge just past a pixel centre", 1, 105, 31, 1, 40.5625f, 42.8125f, 41.375f, 43.625f, 150, 99, 151, 107,
           0, 0, 0, 0, 40, 43, 0xffu },
         { "device pixel centres", 16, 16, 1, 32, 80, 40, 96, 56, 144, 16, 176, 48, 1, 0, 0, 0, 80, 48,

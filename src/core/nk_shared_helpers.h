@@ -464,14 +464,27 @@ int nk_local_play_room_event_parse(const char *line);
 #define NK_LOCAL_PLAY_SAME_ID_TEXT \
     "Quit, then Settings > Online and developer > Online play > New console ID"
 
+/* The render scales the player can pick, in order: 1x to 4x, and on a computer 8x for a 4K screen (3840 x 2176,
+ * #6385). The renderer itself runs at every whole scale up to NK_RENDER_SCALE_MAX (ge_gpu.h,
+ * GEGPU_RENDER_SCALE_MAX). */
+#define NK_RENDER_SCALE_MAX 8
+#ifdef __ANDROID__
+#define NK_RENDER_SCALE_CHOICES {1, 2, 3, 4}
+#define NK_RENDER_SCALE_CHOICE_COUNT 4
+#else
+#define NK_RENDER_SCALE_CHOICES {1, 2, 3, 4, NK_RENDER_SCALE_MAX}
+#define NK_RENDER_SCALE_CHOICE_COUNT 5
+#endif
+/* The place of `scale` among them, or -1 for a scale the player cannot pick. */
+int nk_render_scale_choice(int scale);
+
 /* The render scale picked in the game's pause menu (#3391): the runtime writes this line once the
  * renderer runs at it, and the player keeps the last one for the game (its title_play entry).
- *   BOOT_EVENT phase=render_scale scale=<1..4>
+ *   BOOT_EVENT phase=render_scale scale=<1, 2, 3, 4 or 8>
  * A line may carry the " t_ns=<digits>" suffix nk_shared_boot_event_vwrite adds. */
-#define NK_RENDER_SCALE_MAX 4
 #define NK_RENDER_SCALE_EVENT_LINE_MAX 64u
-/* The line for `scale`, without a newline, in out; its length, or 0 (out empty) for a scale outside
- * 1 to NK_RENDER_SCALE_MAX or an out that is too small. */
+/* The line for `scale`, without a newline, in out; its length, or 0 (out empty) for a scale the player
+ * cannot pick or an out that is too small. */
 size_t nk_render_scale_event_format(int scale, char *out, size_t out_size);
 /* The scale of such a line, or 0 for any other line. */
 int nk_render_scale_event_parse(const char *line);

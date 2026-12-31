@@ -29,7 +29,7 @@ static inline int sr_parse_render_scale(const char *gpu_scale,
 }
 
 /* The largest render scale; the smallest is 1, the PSP's own 480x272. */
-#define GEGPU_RENDER_SCALE_MAX 4
+#define GEGPU_RENDER_SCALE_MAX 8
 
 #ifdef __cplusplus
 extern "C" {

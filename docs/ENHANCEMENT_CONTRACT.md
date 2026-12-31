@@ -1255,7 +1255,7 @@ What each mode may change (#6091):
 
 | What | Authentic | Enhanced | Ace |
 | --- | --- | --- | --- |
-| The resolution the game is drawn at | Always 1x, 480x272 | 1x to 4x | 1x to 4x |
+| The resolution the game is drawn at | Always 1x, 480x272 | 1x to 4x, and 8x (3840x2176) on a computer | As Enhanced |
 | How the finished picture reaches the window: Scaling, VSync, Game fullscreen, Frame pacing | The player's choice | The player's choice, or the preset's | As Enhanced |
 | Parts the game can't notice: Smooth motion, Widescreen, Full 32-bit colour, Supersampling, Sharper enlarging, Crisp system text, Unclipped sound, Speed readout, Game badge, Movie captions | No | Each can be on | As Enhanced |
 | Parts the game itself can notice (the list below) | No | Each can be on | As Enhanced, and this game's own |
@@ -3569,7 +3569,7 @@ or off: it is a host-window fact, and it changes no guest byte, no capture and n
 ### 10.25. Changing the Render Scale While a Game Runs
 
 The render scale is fixed when the Vulkan renderer starts (`SR_GPU_SCALE`, `SR_RESOLUTION_SCALE`). An Enhanced or Ace
-run can change it from the pause menu, **Settings > Render scale** (1x to 4x, #3391), without a relaunch. A run in
+run can change it from the pause menu, **Settings > Render scale** (1x to 4x and, on a computer, 8x; #3391, #6385), without a relaunch. A run in
 which nobody touches the row is byte for byte the run it was: nothing is made, copied or printed for it. An Authentic
 run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in `src/rt/gpu_sdl3vk/ge_gpu.c`).
 
@@ -3620,8 +3620,8 @@ run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in
   game closes, and the row does not say it is saved.
 - **Stamps.** `gegpu: render scale <a>x -> <b>x (<w>x<h> internal) in <t> ms`, and `ACE_MODE: ssaa <f> (...)` when
   supersampling's factor moves.
-- **Tests.** `gpu-coherence-selftest`'s `live-scale` changes the scale before each frame of one run, through 1x to 4x
-  and back, and compares it with fixed-scale runs of their own process: the guest memory of both drawn buffers and
+- **Tests.** `gpu-coherence-selftest`'s `live-scale` changes the scale before each frame of one run, through 1x to 4x,
+  8x and back, and compares it with fixed-scale runs of their own process: the guest memory of both drawn buffers and
   every device pixel shown are equal in each frame. The scene keeps a texture target and a depth buffer it draws only
   once and a CPU write not yet applied. Each change must leave guest VRAM as it was, a read after a change must give
   the pixels drawn before it, a blend after a change must not read a snapshot taken before it, Fill's picture must

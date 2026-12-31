@@ -2389,10 +2389,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
 }
 
 static bool resolution_scale_valid(int scale) {
-    /* The GPU rasterizer supports at most 4x (ge_gpu MAX_SCALE); 8x was never
-       honoured by any consumer, so a persisted 8 falls back to the default
-       instead of pretending. */
-    return scale == 1 || scale == 2 || scale == 3 || scale == 4;
+    return nk_render_scale_choice(scale) >= 0;
 }
 
 static bool fps_cap_valid(int cap) {
@@ -2575,7 +2572,7 @@ static void play_settings_read_titles(PlayerSettings *settings, const NkJsonNode
             /* A value that is no render scale follows the library. */
             int64_t scale = 0;
             if (nk_json_get_int64(nk_json_obj_get(member->val, "render_scale"), &scale) &&
-                scale >= 1 && scale <= NK_RENDER_SCALE_MAX) {
+                scale >= 1 && scale <= NK_RENDER_SCALE_MAX && nk_render_scale_choice((int)scale) >= 0) {
                 entry.render_scale = (int)scale;
             }
         }
@@ -4069,25 +4066,15 @@ void player_app_set_resolution_scale(PlayerApp *app, int scale) {
 
 void player_app_cycle_resolution_scale(PlayerApp *app, int direction) {
     if (!app) return;
-    /* UI offers 1/2/4: the GPU rasterizer caps at 4x (ge_gpu MAX_SCALE), so
-     * scale 8 is not selectable. Scale 3 stays accepted for forward compatibility
-     * (resolution_label knows it) but is skipped by the stepper. */
-    static const int kOrder[] = { 1, 2, 4 };
-    int current = app->settings.resolution_scale;
-    int at = 0;
-    for (int i = 0; i < 3; i++) {
-        if (kOrder[i] == current) {
-            at = i;
-            break;
-        }
-        if (kOrder[i] < current) at = i;
-    }
-    if (direction < 0) {
-        at = (at + 2) % 3;
-    } else {
-        at = (at + 1) % 3;
-    }
-    app->settings.resolution_scale = kOrder[at];
+    /* The row steps through the scales the player can pick, but for 3x: a settings file or a game's
+     * own choice may hold it (resolution_label knows it), and the row's steps leave it out. */
+    static const int choices[NK_RENDER_SCALE_CHOICE_COUNT] = NK_RENDER_SCALE_CHOICES;
+    const int count = NK_RENDER_SCALE_CHOICE_COUNT, current = nk_render_scale_choice(app->settings.resolution_scale);
+    int at = current < 0 ? 0 : current;
+    do {
+        at = (at + (direction < 0 ? count - 1 : 1)) % count;
+    } while (choices[at] == 3);
+    app->settings.resolution_scale = choices[at];
     graphics_preset_row_edited(app);
     maybe_persist_settings(app);
 }
@@ -5774,7 +5761,7 @@ int player_settings_enhanced_render_scale(const PlayerSettings *settings) {
 
 int player_settings_title_render_scale(const PlayerSettings *settings, const char *disc_id, bool *own) {
     const PlayerTitlePlay *title = player_settings_title_play(settings, disc_id);
-    const bool has = title && title->render_scale >= 1 && title->render_scale <= NK_RENDER_SCALE_MAX;
+    const bool has = title && nk_render_scale_choice(title->render_scale) >= 0;
     if (own) *own = has;
     return has ? title->render_scale : player_settings_library_render_scale(settings);
 }
@@ -6789,9 +6776,12 @@ void player_app_enhanced_page_step_render_scale(PlayerApp *app, int step) {
     const int title = player_app_enhanced_page_title(app);
     PlayerTitlePlay entry;
     if (title < 0 || !step || !title_play_entry(app, title, &entry)) return;
-    /* Library default, then 1x to 4x, then the library's again; the other way round for Left. */
-    const int count = NK_RENDER_SCALE_MAX + 1;
-    (void)title_render_scale_store(app, &entry, (entry.render_scale + (step > 0 ? 1 : count - 1)) % count);
+    /* Library default, then each scale the player can pick, then the library's again; the other way
+       round for Left. */
+    static const int choices[NK_RENDER_SCALE_CHOICE_COUNT] = NK_RENDER_SCALE_CHOICES;
+    const int count = NK_RENDER_SCALE_CHOICE_COUNT + 1;
+    const int next = (nk_render_scale_choice(entry.render_scale) + 1 + (step > 0 ? 1 : count - 1)) % count;
+    (void)title_render_scale_store(app, &entry, next ? choices[next - 1] : 0);
 }
 
 /* A scale the player picked in the running game's pause menu: the game keeps it. The library's own

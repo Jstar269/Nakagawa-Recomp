@@ -41,14 +41,14 @@ extern "C" {
 #endif
 
 /* A rectangle is rebuilt only when each side lies in this range of texels: smaller is not text, and
- * larger is a picture. The rebuilt tile is at most 64 * 6 = 384 texels on a side. */
+ * larger is a picture. The rebuilt tile is at most 64 * 8 = 512 texels on a side. */
 #define NK_GLYPH_MIN_SIDE 4
 #define NK_GLYPH_MAX_SIDE 64
 /* The factors a rebuild takes: the render scale, which the draw's device pixels line up with. The Vulkan
- * renderer runs at 1 to 4 (MAX_SCALE in ge_gpu.c, asserted there), so a run uses 2 to 4; the rebuild itself is
- * tested up to 6. */
+ * renderer runs at 1 to 8 (MAX_SCALE in ge_gpu.c, asserted there), so a run uses 2 to 8, and the rebuild is
+ * tested up to 8. */
 #define NK_GLYPH_MIN_FACTOR 2
-#define NK_GLYPH_MAX_FACTOR 6
+#define NK_GLYPH_MAX_FACTOR 8
 /* How much of a block is rebuilt as an edge, decided by the largest difference between two neighbouring texels in
  * the 3 x 3 around it (coverage, 0 to 1). Below NK_GLYPH_EDGE_LOW the block is the smooth bicubic field shifted to
  * keep the texel's coverage; above NK_GLYPH_EDGE_HIGH it is a one-pixel ramp fitted to that coverage; between them

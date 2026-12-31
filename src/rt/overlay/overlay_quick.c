@@ -238,10 +238,14 @@ NkOverlayAction nk_overlay_page_settings(NkUi *ui, NkOverlayState *state,
     static const char *const pacings[NK_OVERLAY_PACING_COUNT] = {
         NK_UI_STR(OVERLAY_SETTINGS_PACING_PSP), NK_UI_STR(OVERLAY_SETTINGS_PACING_UNCAPPED)
     };
-    static const char *const render_scales[NK_OVERLAY_RENDER_SCALE_MAX] = {
+    static const char *const render_scales[NK_OVERLAY_RENDER_SCALE_COUNT] = {
         NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_1X), NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_2X),
-        NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_3X), NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_4X)
+        NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_3X), NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_4X),
+#ifndef __ANDROID__
+        NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_8X)
+#endif
     };
+    static const int render_scale_values[NK_OVERLAY_RENDER_SCALE_COUNT] = NK_OVERLAY_RENDER_SCALES;
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkOverlayAction result = nk_overlay_action(NK_OVERLAY_ACT_NONE, 0);
     int scaling = model->scaling >= 0 && model->scaling < NK_OVERLAY_SCALING_COUNT
@@ -274,11 +278,13 @@ NkOverlayAction nk_overlay_page_settings(NkUi *ui, NkOverlayState *state,
                           NK_UI_STR(OVERLAY_SETTINGS_SCALING_DESCRIPTION), form, scalings,
                           NK_OVERLAY_SCALING_COUNT, scaling, NK_OVERLAY_ACT_SET_SCALING, &result);
             /* The render scale (ge_gpu.h), in an Enhanced or Ace run on the Vulkan renderer: a
-               refused change says what the player can do. The option's index is the scale less one. */
+               refused change says what the player can do. A scale the row doesn't offer (a developer's
+               SR_GPU_SCALE) shows the next lower one. */
             if (model->render_scale > 0) {
                 NkOverlayAction pick = nk_overlay_action(NK_OVERLAY_ACT_NONE, 0);
-                int scale = model->render_scale <= NK_OVERLAY_RENDER_SCALE_MAX
-                    ? model->render_scale : NK_OVERLAY_RENDER_SCALE_MAX;
+                int chosen = 0;
+                while (chosen + 1 < NK_OVERLAY_RENDER_SCALE_COUNT &&
+                       render_scale_values[chosen + 1] <= model->render_scale) chosen++;
                 const char *description =
                     model->render_scale_note != NULL && model->render_scale_note[0] != '\0'
                         ? model->render_scale_note
@@ -287,9 +293,9 @@ NkOverlayAction nk_overlay_page_settings(NkUi *ui, NkOverlayState *state,
                         : NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_DESCRIPTION);
                 segmented_row(ui, NK_OVERLAY_ID_RENDER_SCALE, 6u, NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE),
                               description, form, render_scales,
-                              NK_OVERLAY_RENDER_SCALE_MAX, scale - 1, NK_OVERLAY_ACT_SET_RENDER_SCALE, &pick);
+                              NK_OVERLAY_RENDER_SCALE_COUNT, chosen, NK_OVERLAY_ACT_SET_RENDER_SCALE, &pick);
                 if (pick.kind != NK_OVERLAY_ACT_NONE)
-                    result = nk_overlay_action(pick.kind, pick.value + 1);
+                    result = nk_overlay_action(pick.kind, render_scale_values[pick.value]);
             }
             if (model->pacing > 0) {
                 int pacing = model->pacing - 1 < NK_OVERLAY_PACING_COUNT

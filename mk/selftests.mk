@@ -1512,9 +1512,9 @@ $(HIDDEN_WINDOW_TARGETS) fsr3-pass-selftest hle-dialog-render-selftest: export G
 # host-depth with the key off and then on (`--depth 32`) at scales 1 and 4, the key-off run
 # writing the depth readback's hash that the key-on run must match (`--depth-ref`), then the
 # whole suite with the key on, and host-depth once more with the native twin. live-scale (#3391)
-# changes the render scale while one run draws, against live-scale-ref's fixed runs at 1x to 4x: an
+# changes the render scale while one run draws, against live-scale-ref's fixed runs at 1x to 4x and 8x: an
 # Authentic run's references for a plain Enhanced run on each destination-read path, supersampling's
-# (4x at 1x and 2x, lowered to 2x at 3x and 4x; from starts at 1x and at 2x, which has no vertices of the
+# (4x at 1x and 2x, lowered to 2x from 3x up; from starts at 1x and at 2x, which has no vertices of the
 # twin's own until it changes to 1x) and the full-colour twin's with depth=32; two of them
 # under the validation layer, which finds what a change leaks, and one with a supersampling budget
 # that 4x does not fit, where the change must be refused. live-scale-owed changes it between the steps of
@@ -1737,6 +1737,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 4 --case exact-modes
 	$(GPU_COHERENCE_RUN) --scale 2 --case primitives
 	$(GPU_COHERENCE_RUN) --scale 4 --case primitives
+	$(GPU_COHERENCE_RUN) --scale 8 --case primitives
 	$(GPU_COHERENCE_RUN) --scale 2 --case colour-modes
 	$(GPU_COHERENCE_RUN) --scale 4 --case colour-modes
 	$(GPU_COHERENCE_RUN) --scale 2 --case scaled-upload
@@ -1788,15 +1789,21 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 2 --case sprite-scaled
 	$(GPU_COHERENCE_RUN) --scale 3 --case sprite-scaled
 	$(GPU_COHERENCE_RUN) --scale 4 --case sprite-scaled
+	$(GPU_COHERENCE_RUN) --scale 8 --case sprite-scaled
 	$(GPU_COHERENCE_RUN) --scale 2 --case uv-edge-clamp
 	$(GPU_COHERENCE_RUN) --scale 3 --case uv-edge-clamp
 	$(GPU_COHERENCE_RUN) --scale 4 --case uv-edge-clamp
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-scale
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-scale
+	$(GPU_COHERENCE_RUN) --scale 8 --case rtt-scale
+	$(GPU_COHERENCE_RUN) --scale 8 --depth 32 --case rtt-scale
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-scale-offset
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-scale-offset
+	$(GPU_COHERENCE_RUN) --scale 8 --case rtt-scale-offset
+	$(GPU_COHERENCE_RUN) --scale 8 --depth 32 --case rtt-scale-offset
 	$(GPU_COHERENCE_RUN) --scale 2 --case tile-texture-read-box
 	$(GPU_COHERENCE_RUN) --scale 4 --case tile-texture-read-box
+	$(GPU_COHERENCE_RUN) --scale 8 --case tile-texture-read-box
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-edge
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-edge
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-palette
@@ -1852,6 +1859,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 2 --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --scale 3 --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --scale 4 --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale-ref
+	$(GPU_COHERENCE_RUN) --scale 8 --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --validation --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale
 	$(GPU_COHERENCE_RUN) --scale 3 --dst-read snapshot --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale
 	$(GPU_COHERENCE_RUN) --validation --case live-scale-owed
@@ -1860,6 +1868,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 2 --ssaa 4 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --scale 3 --ssaa 2 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --scale 4 --ssaa 2 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale-ref
+	$(GPU_COHERENCE_RUN) --scale 8 --ssaa 2 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --validation --ssaa 4 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale
 	$(GPU_COHERENCE_RUN) --scale 2 --ssaa 4 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale
 	$(GPU_COHERENCE_RUN) --ssaa 4 --ssaa-budget-mb 48 --case live-scale
@@ -1867,6 +1876,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 2 --depth 32 --twin 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref_d32 --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --scale 3 --depth 32 --twin 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref_d32 --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --scale 4 --depth 32 --twin 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref_d32 --case live-scale-ref
+	$(GPU_COHERENCE_RUN) --scale 8 --depth 32 --twin 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref_d32 --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --depth 32 --twin 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref_d32 --case live-scale
 	$(GPU_COHERENCE_RUN) --scale 1 --soft-shadow off --soft-ref $(BUILD_DIR)/soft_shadow_ref_s1.txt --case soft-shadow
 	$(GPU_COHERENCE_RUN) --scale 1 --soft-shadow on --soft-ref $(BUILD_DIR)/soft_shadow_ref_s1.txt --case soft-shadow

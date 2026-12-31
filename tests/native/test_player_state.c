@@ -45787,24 +45787,29 @@ static void player_keep_scale_line(PlayerApp *app, int scale) {
 /* A title's own render scale (#3391): none in a fresh file, so its Enhanced and Ace sessions draw at
  * the library's (the graphics preset's, or the Resolution row's); its own wins over both, survives a
  * save and a load, and lowers plain 4x supersampling by the scale it names; a value that is no render
- * scale reads as none. The page's row steps Library, 1x to 4x and round. The scale picked in the
+ * scale reads as none. The page's row steps Library, 1x to 4x, 8x and round. The scale picked in the
  * running game's pause menu, which the runtime names in one event line, is kept for that game alone;
  * the library's own scale is following the library again, and any other line changes nothing. */
 static void test_play_mode_render_scale(void) {
     char line[NK_RENDER_SCALE_EVENT_LINE_MAX], path[800];
     PlayerPlayResolved r;
     bool own = true;
-    for (int s = 1; s <= NK_RENDER_SCALE_MAX; s++) {
-        assert(nk_render_scale_event_format(s, line, sizeof(line)) == strlen(line) && line[0]);
-        assert(nk_render_scale_event_parse(line) == s);
+    static const int k_scales[NK_RENDER_SCALE_CHOICE_COUNT] = NK_RENDER_SCALE_CHOICES;
+    for (int i = 0; i < NK_RENDER_SCALE_CHOICE_COUNT; i++) {
+        assert(nk_render_scale_choice(k_scales[i]) == i);
+        assert(nk_render_scale_event_format(k_scales[i], line, sizeof(line)) == strlen(line) && line[0]);
+        assert(nk_render_scale_event_parse(line) == k_scales[i]);
     }
-    assert(strcmp(line, "BOOT_EVENT phase=render_scale scale=4") == 0);
+    assert(strcmp(line, "BOOT_EVENT phase=render_scale scale=8") == 0);
+    assert(nk_render_scale_choice(0) < 0 && nk_render_scale_choice(5) < 0 && nk_render_scale_choice(7) < 0 &&
+           nk_render_scale_choice(9) < 0);
     assert(nk_render_scale_event_format(0, line, sizeof(line)) == 0 && !line[0]);
     assert(nk_render_scale_event_format(5, line, sizeof(line)) == 0 && !line[0]);
     assert(nk_render_scale_event_format(2, line, 10) == 0 && !line[0]);
     assert(nk_render_scale_event_parse("BOOT_EVENT phase=render_scale scale=3 t_ns=12") == 3);
     static const char *const k_other[] = {
         "BOOT_EVENT phase=render_scale scale=0", "BOOT_EVENT phase=render_scale scale=5",
+        "BOOT_EVENT phase=render_scale scale=7", "BOOT_EVENT phase=render_scale scale=9",
         "BOOT_EVENT phase=render_scale scale=22", "BOOT_EVENT phase=render_scale scale=3x",
         "BOOT_EVENT phase=render_scale scale=3 t_ns=", "BOOT_EVENT phase=render_scale scale=",
         "[runtime] BOOT_EVENT phase=render_scale scale=3", "BOOT_EVENT phase=init public_safe=1", "",
@@ -45832,7 +45837,7 @@ static void test_play_mode_render_scale(void) {
     player_app_enhanced_page_step_render_scale(app, 1);          /* no page: nothing */
     assert(app->settings.title_play_count == 0);
     player_app_open_title_enhanced(app, 0);
-    static const int k_on[] = {1, 2, 3, 4, 0, 1};
+    static const int k_on[] = {1, 2, 3, 4, 8, 0, 1};
     for (size_t i = 0; i < sizeof(k_on) / sizeof(k_on[0]); i++) {
         player_app_enhanced_page_step_render_scale(app, 1);
         const PlayerTitlePlay *t = player_settings_title_play(&app->settings, "TEST98101");
@@ -45840,7 +45845,8 @@ static void test_play_mode_render_scale(void) {
     }
     player_app_enhanced_page_step_render_scale(app, -1);         /* 1x -> Library */
     assert(app->settings.title_play_count == 0);                 /* nothing of its own is left */
-    player_app_enhanced_page_step_render_scale(app, -1);         /* Library -> 4x */
+    player_app_enhanced_page_step_render_scale(app, -1);         /* Library -> 8x */
+    player_app_enhanced_page_step_render_scale(app, -1);         /* 4x */
     player_app_enhanced_page_step_render_scale(app, -1);         /* 3x */
     assert(player_settings_title_render_scale(&app->settings, "TEST98101", &own) == 3 && own);
 
@@ -45924,7 +45930,7 @@ static void test_play_mode_render_scale(void) {
                    own == (k_held[i].own != 0));
             snprintf(app->launch_session.disc_id, sizeof(app->launch_session.disc_id), "%s", k_held[i].disc);
             app->launch_session.config.render_scale_not_kept = true;
-            for (int scale = NK_RENDER_SCALE_MAX; scale >= 1; scale--) player_keep_scale_line(app, scale);
+            for (int s = 0; s < NK_RENDER_SCALE_CHOICE_COUNT; s++) player_keep_scale_line(app, k_scales[s]);
             player_app_toggle_performance_mode(app);
             player_keep_scale_line(app, 2);
             assert(memcmp(&before, &app->settings, sizeof(before)) == 0);
@@ -63798,6 +63804,22 @@ static int run_player_state_test(int argc, char **argv) {
     assert(settings->settings.resolution_scale == 2);
     player_app_cycle_resolution_scale(settings, 1);
     assert(settings->settings.resolution_scale == 4);
+    /* 8x, for a 4K screen, is the row's last step (#6385); the steps leave out 3x, which the row still takes. */
+    player_app_cycle_resolution_scale(settings, 1);
+    assert(settings->settings.resolution_scale == 8);
+    player_app_cycle_resolution_scale(settings, 1);
+    assert(settings->settings.resolution_scale == 1);
+    player_app_cycle_resolution_scale(settings, -1);
+    assert(settings->settings.resolution_scale == 8);
+    player_app_set_resolution_scale(settings, 5);
+    assert(settings->settings.resolution_scale == 8);
+    player_app_set_resolution_scale(settings, 3);
+    player_app_cycle_resolution_scale(settings, 1);
+    assert(settings->settings.resolution_scale == 4);
+    player_app_set_resolution_scale(settings, 3);
+    player_app_cycle_resolution_scale(settings, -1);
+    assert(settings->settings.resolution_scale == 2);
+    player_app_set_resolution_scale(settings, 4);
     player_app_cycle_resolution_scale(settings, -1);
     assert(settings->settings.resolution_scale == 2);
     /* 8x is no longer offered: the GPU rasterizer caps at 4x, so the setter

@@ -66,7 +66,7 @@ typedef enum {
     NK_OVERLAY_ACT_SET_PACING,   /* value: the new frame pacing (NK_OVERLAY_PACING_*) */
     NK_OVERLAY_ACT_VRAM_VIEW,    /* the VRAM viewer's window moved: decode it again */
     NK_OVERLAY_ACT_SET_TEXDUMP,  /* value: 1 starts the texture dump, 0 stops it */
-    NK_OVERLAY_ACT_SET_RENDER_SCALE, /* value: the new render scale, 1 to NK_OVERLAY_RENDER_SCALE_MAX */
+    NK_OVERLAY_ACT_SET_RENDER_SCALE, /* value: the new render scale, one of NK_OVERLAY_RENDER_SCALES */
     NK_OVERLAY_ACT_MARK_PROBLEM  /* value: what went wrong (NK_OVERLAY_MARK_*) */
 } NkOverlayActionKind;
 
@@ -83,8 +83,16 @@ enum {
     NK_OVERLAY_PACING_COUNT
 };
 
-/* The render scales the row offers, 1x to this (ge_gpu.h, GEGPU_RENDER_SCALE_MAX). */
-#define NK_OVERLAY_RENDER_SCALE_MAX 4
+/* The render scales the row offers: the launcher's (nk_shared_helpers.h, NK_RENDER_SCALE_CHOICES). gui.c checks
+   that their number and the highest agree. */
+#define NK_OVERLAY_RENDER_SCALE_MAX 8
+#ifdef __ANDROID__
+#define NK_OVERLAY_RENDER_SCALES {1, 2, 3, 4}
+#define NK_OVERLAY_RENDER_SCALE_COUNT 4
+#else
+#define NK_OVERLAY_RENDER_SCALES {1, 2, 3, 4, NK_OVERLAY_RENDER_SCALE_MAX}
+#define NK_OVERLAY_RENDER_SCALE_COUNT 5
+#endif
 
 /* Game scaling, in the order of the runtime's SDL3VK_SCALING_* values. */
 enum {
@@ -338,7 +346,7 @@ const char *nk_overlay_scaling_label(int scaling);
 #define NK_OVERLAY_ID_PACING NK_OVERLAY_ID(0x000218u)   /* + 1 + NK_OVERLAY_PACING_* per option */
 #define NK_OVERLAY_ID_PACING_SPAN 0x8u
 #define NK_OVERLAY_ID_SETTINGS_BACK NK_OVERLAY_ID(0x000220u)
-#define NK_OVERLAY_ID_RENDER_SCALE NK_OVERLAY_ID(0x000230u)   /* + the scale, 1 up, per option */
+#define NK_OVERLAY_ID_RENDER_SCALE NK_OVERLAY_ID(0x000230u)   /* + 1 + the place in NK_OVERLAY_RENDER_SCALES per option */
 #define NK_OVERLAY_ID_RENDER_SCALE_SPAN 0x8u
 #define NK_OVERLAY_ID_CONTROLS_BACK NK_OVERLAY_ID(0x000301u)
 #define NK_OVERLAY_ID_QUIT_STAY NK_OVERLAY_ID(0x000401u)

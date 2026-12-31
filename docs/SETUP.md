@@ -100,7 +100,7 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   texture pack rows are the last rows of Picture. Android has no folder picker for a pack, so of the two only Remove is
   there, once a pack is set.
 - **Render scale while you play.** In an Enhanced or Ace game on the Vulkan renderer, pause and open **Settings**:
-  **Render scale** changes the internal resolution, 1x to 4x, with no restart. You see it when you resume: the paused
+  **Render scale** changes the internal resolution, 1x to 4x or 8x, with no restart. You see it when you resume: the paused
   picture stays as it was. In a room, where the game goes on behind the menu, you see it at once. The game keeps the
   scale you picked: it starts with it next time, and its Enhanced options page shows it as **Render scale**, where
   **Library** goes back to the Resolution row's or the graphics preset's. With **Performance mode** on, a game starts at
@@ -1666,7 +1666,7 @@ with no options it opens the launcher window and your usual library.
 - **Everything in one folder:** RecompLauncher passes its own data folder (`recompdata` in the game's folder) as
   `--user-data-root`, so the library, builds, settings (`config\settings.json`), saves (`saves\`), logs (`logs\`)
   and cheats (`cheats\UCUS98701.ini`) stay there, separate from the library of a Nakagawa you start yourself.
-- **Settings in RecompLauncher:** the window, internal resolution (1x to 4x, in Enhanced and Ace), picture scaling,
+- **Settings in RecompLauncher:** the window, internal resolution (1x to 4x or 8x, in Enhanced and Ace), picture scaling,
   V-Sync, the play mode (Authentic, Enhanced or Ace), Widescreen, texture filtering and supersampling are the
   player's own settings, written into that `settings.json`; the player reads them when the game starts.
   RecompLauncher also turns off the player's update check at start, since it brings each release itself. It keeps the
