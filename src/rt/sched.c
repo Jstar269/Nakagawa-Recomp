@@ -3180,10 +3180,12 @@ static void sched_pump_host_window(void) {
  * that nested entry its own return-boundary floor so it cannot consume the
  * interrupted thread's direct-call frames. */
 static int sched_dispatch_interrupt_guest(CpuState *cpu, uint32_t entry,
+                                          uint32_t interrupted_sp,
                                           const char *owner,
                                           uint32_t *fatal_target) {
     SrAotReturnBoundaryScope scope;
     sr_aot_return_boundary_scope_begin(&scope);
+    scope.interrupted_sp = interrupted_sp;
     dispatch_from_host(cpu, entry);
     const uint32_t flow_kind = cpu->flow_kind;
     const uint32_t flow_target = cpu->flow_target;
@@ -3351,7 +3353,7 @@ static void deliver_vblank(void) {
                     MEM_R32(h), MEM_R32(h + 4), MEM_R32(h + 8));
             fflush(stderr);
         }
-        interrupt_fatal = sched_dispatch_interrupt_guest(s_cpu, h, "VBLANK sub-interrupt",
+        interrupt_fatal = sched_dispatch_interrupt_guest(s_cpu, h, save.r[29], "VBLANK sub-interrupt",
                                                          &interrupt_fatal_target);
         if (sched_cbsnap_on()) {
             fprintf(stderr, "CBSNAP: legacy-post entry=0x%08x v0=0x%08x a0=0x%08x sp=0x%08x ra=0x%08x\n",
@@ -3591,7 +3593,7 @@ static void scheduler_alarm_deliver(int slot) {
     int save_cur = s_cur; s_cur = -1;     /* interrupt context: SR_YIELD must not switch */
     uint32_t interrupt_fatal_target = 0u;
     int interrupt_fatal = sched_dispatch_interrupt_guest(
-        s_cpu, handler, "scheduler alarm handler", &interrupt_fatal_target);
+        s_cpu, handler, save.r[29], "scheduler alarm handler", &interrupt_fatal_target);
     const uint32_t period = s_cpu->r[2];
     s_cur = save_cur;
     memcpy(s_cpu, &save, sizeof(CpuState));
@@ -7357,8 +7359,7 @@ static int sched_pc_in_module(uint32_t pc, uint32_t start, uint32_t end) {
  * for a pc it had left, and its next load of the player failed for good (#286). Such a thread
  * goes on at $ra, the check that stays. The callers further out are in its live calls: a thread
  * that went from this image into another, and there called on, names the image only there (#3974).
- * A call that the interpreter makes inline has no record, so a caller further out than $ra that made
- * one does not hold the image.
+ * This includes the return PCs of calls the interpreter runs inline.
  */
 int sched_module_range_busy(uint32_t start, uint32_t end, uint32_t ignored_uid) {
     if (start >= end) return 0;
@@ -8591,6 +8592,7 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
             sr_perf_sched_switch(previous_uid, t->uid);
             sr_perf_guest_begin();
         }
+        t->aot_return_boundary_stack.guest_top = t->stack_base + t->stack_size;
         sr_aot_return_boundary_stack_swap(&t->aot_return_boundary_stack);
         sr_exec_slice_begin(t->exec_tier);
         sr_coro_switch(t->coro);           /* run until it yields/blocks/exits */

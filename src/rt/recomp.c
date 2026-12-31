@@ -2673,6 +2673,8 @@ static size_t sr_aot_return_boundary_floor;
 /* Scopes open on the running fiber (sr_aot_return_boundary_scope_begin). The floor alone does
  * not show one opened before the fiber's first call record. */
 static size_t sr_aot_return_boundary_scopes_live;
+static SrAotReturnBoundaryScope *active_scope;
+static uint32_t guest_stack_top;
 
 /* Only linked calls supply these pairs. The guest saves the registers itself (#4937). */
 typedef struct SrSuspendedStack {
@@ -2702,6 +2704,9 @@ void sr_aot_return_boundaries_reset(void) {
     sr_aot_return_boundary_top = NULL;
     sr_aot_return_boundary_floor = 0u;
     sr_aot_return_boundary_scopes_live = 0u;
+    active_scope = NULL;
+    guest_stack_top = 0u;
+    sr_inline_calls.count = 0u;
     sr_tail_drains_live = 0u;
     sr_tail_drain_body = 0u;
 }
@@ -2722,7 +2727,13 @@ void sr_aot_return_boundary_stack_swap(SrAotReturnBoundaryStack *other) {
         sr_aot_return_boundary_scopes_live,
         other->module_bases,
         suspended,
+        sr_inline_calls,
+        active_scope,
+        guest_stack_top,
     };
+    sr_inline_calls = other->inline_calls;
+    active_scope = other->scope;
+    guest_stack_top = other->guest_top;
     suspended = other->suspended;
     sr_interp_linked_call = suspended ? retire_reused_stack : NULL;
     if (sr_module_shared_count != 0u) sr_module_bases_swap(&active.module_bases);
@@ -2745,6 +2756,7 @@ void sr_aot_return_boundary_stack_destroy(SrAotReturnBoundaryStack *stack) {
         return;
     }
     while (stack->suspended) drop_stack(&stack->suspended);
+    free(stack->inline_calls.pcs);
     free(stack->boundaries);
     memset(stack, 0, sizeof(*stack));
 }
@@ -2753,6 +2765,9 @@ int sr_aot_return_boundary_returns_into(const SrAotReturnBoundaryStack *stack, u
                                         uint32_t end) {
     const SrAotReturnBoundary *records = stack ? stack->boundaries : sr_aot_return_boundaries;
     const size_t depth = stack ? stack->depth : sr_aot_return_boundary_depth;
+    const SrInlineCalls *calls = stack ? &stack->inline_calls : &sr_inline_calls;
+    for (size_t i = 0; i < calls->count; i++)
+        if (calls->pcs[i] >= start && calls->pcs[i] < end) return 1;
     for (const SrSuspendedStack *p = stack ? stack->suspended : suspended; p; p = p->next)
         for (size_t i = 0; i < p->count; i++)
             if (p->calls[i].pc >= start && p->calls[i].pc < end) return 1;
@@ -2770,6 +2785,9 @@ void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope) {
 #endif
     scope->depth = sr_aot_return_boundary_depth;
     scope->previous_floor = sr_aot_return_boundary_floor;
+    scope->previous = active_scope;
+    scope->interrupted_sp = 0u;
+    active_scope = scope;
     sr_aot_return_boundary_floor = sr_aot_return_boundary_depth;
     sr_aot_return_boundary_scopes_live++;
 }
@@ -2778,6 +2796,7 @@ int sr_aot_return_boundary_scope_end(CpuState *s,
                                      const SrAotReturnBoundaryScope *scope,
                                      const char *owner) {
     if (!scope) return 0;
+    active_scope = scope->previous;
     if (sr_aot_return_boundary_scopes_live != 0u) sr_aot_return_boundary_scopes_live--;
     const int corrupt = sr_aot_return_boundary_depth != scope->depth ||
                         sr_aot_return_boundary_floor != scope->depth;
@@ -2865,6 +2884,8 @@ int sr_aot_return_boundary_begin(CpuState *s, uint32_t resume_pc,
     boundary->state = s;
     boundary->resume_pc = resume_pc;
     boundary->has_resume_pc = has_resume_pc != 0u;
+    boundary->pc_read_link = 0u;
+    boundary->left_sp = 0u;
     boundary->observed_target = 0u;
     boundary->call_sp = s->r[29];
     if (suspended && has_resume_pc) retire_reused_stack(s);
@@ -2980,7 +3001,11 @@ int sr_aot_return_boundary_in_interrupted_code(const CpuState *s, uint32_t entry
      * parent's code. Otherwise the yield loses its linked calls. */
     const size_t depth = sr_aot_return_boundary_depth;
     if (depth > floor && switched_stack(live_frame(s, depth, sp), depth - 1u, sp)) return 1;
-    /* The interrupted code's outermost call bounds its stack: a handler may switch to another. */
+    /* An interpreted thread may have no native caller at all. Only the part
+     * of its stack live at interruption is off limits to the handler. */
+    if (active_scope && active_scope->interrupted_sp && guest_stack_top >= active_scope->interrupted_sp)
+        return sp >= active_scope->interrupted_sp && sp <= guest_stack_top;
+    /* Standalone dispatch without a scheduler can still see native frames. */
     if (floor == 0u || sr_aot_return_boundaries[0].state != s ||
         sr_aot_return_boundaries[0].call_sp < sp) {
         return 0;
@@ -3124,6 +3149,8 @@ static int suspend_stack(CpuState *s, size_t first, size_t depth) {
  * A callback or the speculative COSIM lane cannot park or take a thread's stack. */
 static int sr_aot_return_boundary_resume_live_frame(CpuState *s, uint32_t target) {
     const uint32_t sp = s->r[29];
+    if (active_scope && active_scope->interrupted_sp &&
+        sp >= active_scope->interrupted_sp && sp <= guest_stack_top) return 0;
     const size_t depth = sr_aot_return_boundary_depth;
     const size_t index = live_frame(s, depth + 1u, sp);
     if (!index || index > depth) return 0;
@@ -3206,6 +3233,7 @@ static void sr_aot_return_boundary_run_live_frame(CpuState *s, SrAotReturnBounda
     /* The record waits for a return again. It no longer describes the body its call entered,
      * so a direct save state refuses the thread (sr_resume_describe). */
     boundary->observed_target = 0u;
+    boundary->left_sp = 0u;
     boundary->unwinding = 0u;
     boundary->flags = 0u;
     /* Generated code does not maintain s->pc; the interpreter's is its own. */
@@ -3287,13 +3315,23 @@ int sr_aot_return_boundary_end(CpuState *s) {
         s->r[29] = boundary->call_sp;
         return 0;
     }
-    if (!boundary->has_resume_pc || s->flow_kind != SR_FLOW_NONE ||
-        boundary->observed_target == 0u) {
+    if (s->flow_kind != SR_FLOW_NONE || boundary->observed_target == 0u) {
         return 0;
     }
 
     const uint32_t actual_target = (uint32_t)boundary->observed_target;
-    if (actual_target == boundary->resume_pc) return 0;
+    if (!boundary->has_resume_pc) {
+        if (!boundary->pc_read_link || actual_target != boundary->pc_read_link) return 0;
+        fprintf(stderr, "SEMANTIC_BOUNDARY: AOT_RETURN_TARGET_MISMATCH: "
+                        "returned to PC read link 0x%08" PRIx32 "\n", actual_target);
+        aot_return_stop(s, "aot-return-target-mismatch", actual_target);
+        sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, actual_target - 8u, actual_target, 0u);
+        return 1;
+    }
+    if (actual_target == boundary->resume_pc) {
+        if (boundary->flags & SR_BOUNDARY_SP_BACK) s->r[29] = boundary->call_sp;
+        return 0;
+    }
     if (!boundary->dispatch_owned) {
         if (suspended) forget_reused_stacks(s);
         SrSuspendedStack **link = saved_call(s, s->r[29]);
@@ -4066,6 +4104,9 @@ static SrResumeStatus resume_describe(const SrAotReturnBoundaryStack *stack, con
                              "%zu frames, room for %" PRIu32, depth, capacity);
     for (size_t k = 0; k < depth; k++) {
         const SrAotReturnBoundary *record = &records[k];
+        if (record->left_sp)
+            return resume_refuse(SR_RESUME_TAIL_CHAIN_LIVE, detail, detail_cap,
+                                 "frame %zu has a stack switch in progress", k);
         if (record->state != s)
             return resume_refuse(SR_RESUME_FOREIGN_STATE, detail, detail_cap, "frame %zu", k);
         /* A call of such code whose body the record does not name. */

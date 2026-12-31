@@ -110426,7 +110426,7 @@ static void test_aot_return_boundary_callback_and_interrupt_scopes(void) {
            "AOT boundary scopes: interrupted interrupt caller boundary begins");
     parent = sr_aot_return_boundary_top;
     int interrupt_failed = sched_dispatch_interrupt_guest(
-        &cpu, ENTRY, "AOT boundary scope test interrupt", &fatal_target);
+        &cpu, ENTRY, cpu.r[29], "AOT boundary scope test interrupt", &fatal_target);
     expect(interrupt_failed && fatal_target == cpu.flow_target &&
                sr_aot_return_boundary_top == parent && cpu.flow_kind == SR_FLOW_FATAL,
            "AOT boundary scopes: interrupt handler cannot pop the interrupted caller frame");
@@ -110671,6 +110671,11 @@ static void test_aot_return_boundary_tail_return(void) {
     sr_aot_return_boundaries_reset();
 }
 
+/* #6254, SCHED_SPEC sched_module_range_busy. Only the interpreter's outer link names the image. */
+static void check_inline_caller(CpuState *s) {
+    s->r[2] = sched_module_range_busy(0x088b0008u, 0x088b000cu, 0u);
+}
+
 /* A thread that called from one module's image into another, and there called on, goes back into the
  * first through an older return alone: neither its pc nor its $ra names it. An unload of the first
  * would leave that return nowhere to go, so the image is busy, whether the thread runs or is
@@ -110682,6 +110687,21 @@ static void test_module_range_busy_through_an_older_return(void) {
     TCB *t = fixture_thread(0x6f2u, TH_RUNNING, 20);
     t->started = 1;
     s_cur = (int)(t - s_tcb);
+    SrGuestInterpFault fault;
+    expect(sr_exec_span_register(IMAGE, IMAGE + 12u) && sr_exec_span_register(OTHER, OTHER + 32u),
+           "inline caller: both images have code");
+    MEM_W32(IMAGE, 0x0c000000u | (OTHER >> 2));       /* jal G */
+    MEM_W32(IMAGE + 4u, 0u);
+    MEM_W32(OTHER, 0x0c000000u | ((OTHER + 16u) >> 2));  /* jal H */
+    MEM_W32(OTHER + 4u, 0u);
+    MEM_W32(OTHER + 16u, 0x08000000u | ((OTHER + 32u) >> 2));  /* j check */
+    MEM_W32(OTHER + 20u, 0u);
+    sr_test_register_guest_fn(OTHER + 32u, check_inline_caller);
+    expect(sr_guest_interp_run(s_cpu, IMAGE, &fault) == SR_GUEST_INTERP_AOT_HANDOFF &&
+               s_cpu->r[2] == 1u && !sched_module_range_busy(IMAGE, IMAGE + SPAN, 0u),
+           "inline caller: the image is busy only while the call runs");
+    sr_test_guest_fn_reset();
+    sr_exec_span_reset();
     expect(sr_aot_return_boundary_begin(s_cpu, IMAGE + 8u, IMAGE, 1u) == 0 &&
                sr_aot_return_boundary_begin(s_cpu, OTHER + 8u, OTHER, 1u) == 0,
            "older return: a call out of the image and one further begin");
@@ -111126,6 +111146,23 @@ static void test_resume_describe_from_the_scheduler(void) {
     sr_hle_init();
     sr_test_guest_fn_reset();
     sr_aot_return_boundaries_reset();
+    /* #6201. Neither half of a split stack switch fits in a direct save. */
+    CpuState cpu = {0};
+    cpu.r[29] = 0x09f00000u;
+    expect(!sr_aot_return_boundary_begin(&cpu, SR_HOST_RETURN_PC, 0u, 1u), "switch: begin");
+    for (int back = 0; back <= 1; back++) {
+        SrAotReturnBoundaryStack parked = {0};
+        SrResumeFrame frame;
+        uint32_t before = cpu.r[29];
+        cpu.r[29] = back ? 0x09f00000u : 0x09ef0000u;
+        sr_note_stack_set(&cpu, before);
+        sr_note_stack_handoff(&cpu);
+        sr_aot_return_boundary_stack_swap(&parked);
+        expect(sr_resume_describe(&parked, &cpu, &frame, 1u, NULL, NULL, 0u) == SR_RESUME_TAIL_CHAIN_LIVE,
+               back ? "switch: back before the call returns" : "switch: still away");
+        sr_aot_return_boundary_stack_swap(&parked);
+    }
+    expect(!sr_aot_return_boundary_end(&cpu), "switch: end");
     s_resume_park_uid = 0u;
     s_resume_park_sp = 0u;
     s_resume_park_handler_calls = 0u;
@@ -117071,8 +117108,8 @@ void sr_recomp_test_unused_trace_close(void);
 #undef sr_lookup
 
 /* A live-frame continuation (sr_aot_return_boundary_end) reaches recomp.c's dispatcher,
- * which links the interpreter floor in. This variant runs no interpreted code: its VFPU
- * entry and the interpreter's linked call (dispatch_call_interp) only have to exist, and
+ * which links the interpreter floor in. The inline caller uses neither VFPU nor a linked
+ * call into native code. Their entries only have to exist, and
  * the linked call stops the run by name if it is ever reached. */
 int sr_vfpu_interp(CpuState *s, uint32_t op) {
     (void)s;

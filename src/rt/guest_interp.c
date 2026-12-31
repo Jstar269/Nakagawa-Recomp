@@ -96,6 +96,7 @@ int sr_resume_build;
 /* The innermost call record of the running fiber (recomp.c keeps it): the drain writes to it. */
 SrAotReturnBoundary *sr_aot_return_boundary_top;
 void (*sr_interp_linked_call)(CpuState *s);
+SrInlineCalls sr_inline_calls;
 
 void sr_tail_fatal(const char *what, uint32_t target) {
     fprintf(stderr, "TAIL_TRANSFER_FAULT: %s target=0x%08" PRIx32 "\n", what, target);
@@ -211,6 +212,7 @@ static inline __attribute__((always_inline)) void sr_tail_drain_run(CpuState *s,
             return;
         }
         const SrTailTransfer next = sr_tail_transfer;
+        sr_note_stack_handoff(s);
         memset(&sr_tail_transfer, 0, sizeof sr_tail_transfer);
         if (next.state != s) sr_tail_fatal("tail-transfer-foreign-state", next.target);
         if (next.has_restore & SR_TAIL_RELEASES) sr_tail_chain_release(&chain, next.release_sp);
@@ -2124,7 +2126,7 @@ static int sets_sp(const CpuState *s, uint32_t opcode, SrRegisterSpWrite write, 
  * releases nothing, but the run is away until it comes back. */
 static void note_sp_load(const CpuState *s, uint32_t opcode, int loads, uint32_t before,
                          const uint32_t *frame_sp, int *loaded_sp, uint32_t *release_sp,
-                         uint32_t *left_sp) {
+                         uint32_t *left_sp, int tracked) {
     /* Most instructions name another register where every write of $sp above names it. */
     if ((((opcode >> 26) == 0u ? opcode >> 11 : opcode >> 16) & 31u) != 29u) return;
     const uint32_t after = s->r[29];
@@ -2133,6 +2135,7 @@ static void note_sp_load(const CpuState *s, uint32_t opcode, int loads, uint32_t
     uint32_t from = 0u;
     const int sets = frame_sp != NULL && sets_sp(s, opcode, write, &from);
     if (sets) {
+        if (tracked) sr_note_stack_set(s, before);
         uint32_t verdict = SR_TAIL_OWES;
         if (*loaded_sp) verdict = SR_TAIL_RELEASES;
         const int away = sr_sp_set_away(*frame_sp, before, from, after, replaces, left_sp, &verdict, release_sp);
@@ -2192,13 +2195,29 @@ static int guest_interp_displog(void) {
     return s_displog;
 }
 
-static SrGuestInterpResult sr_guest_interp_run_internal(
+/* Keep inline return addresses for module unload, separate from native
+ * continuations. Nested runs share storage but cannot retire a caller's links. */
+static void inline_call(uint32_t pc) {
+    SrInlineCalls *calls = &sr_inline_calls;
+    if (calls->count == calls->capacity) {
+        size_t capacity = calls->capacity ? calls->capacity * 2u : 16u;
+        uint32_t *pcs = capacity > calls->capacity && capacity <= SIZE_MAX / sizeof(*pcs)
+            ? realloc(calls->pcs, capacity * sizeof(*pcs)) : NULL;
+        if (!pcs) sr_tail_fatal("inline-return-tracking-unavailable", pc);
+        calls->pcs = pcs;
+        calls->capacity = capacity;
+    }
+    calls->pcs[calls->count++] = pc;
+}
+
+static SrGuestInterpResult interp_loop(
     CpuState *s,
     uint32_t entry,
     const SrGuestInterpCallBoundary *boundary,
     int tail_step,
     SrGuestInterpFault *fault) {
     uint32_t pc = entry;
+    const size_t inline_base = sr_inline_calls.count;
     unsigned long long instruction_count = 0u;
     uint32_t previous = 0u, old_fcc = 0u, old_cc = 0u;
     unsigned mtvc_age = 0u;
@@ -2214,6 +2233,7 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
     const uint32_t tail_entry_sp = s->r[29];
     const uint32_t *frame_sp = boundary != NULL ? &boundary->entry_sp
                                : tail_step ? &tail_entry_sp : NULL;
+    const int tracked = boundary ? boundary->site_boundary : tail_step;
     /* Whether `pc` was reached by a computed transfer (jr/jalr), not a static one or by
      * running on: a TAIL step's record keeps the target's body only for the latter. */
     int reached_by_computed = 0;
@@ -2352,6 +2372,7 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
                              s->r[29] != boundary->entry_sp;
             const uint32_t entry_sp = owes ? boundary->entry_sp : 0u;
             sr_tail_transfer.released = 0u;
+            if (tracked) sr_note_stack_handoff(s);
             const int returned_elsewhere = dispatch_call_continue(s, pc, boundary);
             const int released = sr_tail_transfer.released != 0u &&
                                   sr_tail_transfer.release_sp >= entry_sp;
@@ -2490,7 +2511,7 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
             SrGuestInterpResult delay_result = execute_noncontrol(
                 s, s->vfpuCtrl[3], pc + 4u, delay_opcode, &delay_store_address, &delay_store_size, fault);
             note_sp_load(s, delay_opcode, delay_loads_sp, delay_sp, frame_sp,
-                         &loaded_sp, &release_sp, &left_sp);
+                         &loaded_sp, &release_sp, &left_sp, tracked);
             note_loaded_words(&loaded_words, s, delay_opcode, delay_source_loaded);
             s->in_delay_slot = 0u;
             s->next_pc = saved_next_pc;
@@ -2514,8 +2535,10 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
              * the callee returned and silently drop the rest of the interpreted
              * caller. An unlinked transfer keeps the TAIL handoff. So does a JAL or
              * linking REGIMM branch to its own link address. It just reads the PC, here as
-             * in generated code; a body there that returns to the link isn't run again (#6332). */
+             * in generated code. A native return to that link must still be checked (#6332). */
             const int link_pc_read = !transfer.computed && transfer.target == pc + 8u;
+            if (tail_step && link_pc_read && transfer.taken && transfer.link_register == 31)
+                sr_note_pc_read(s, pc + 8u);
             const int linked_call = transfer.taken && transfer.link_register >= 0 && !link_pc_read;
             if (linked_call && sr_lookup(transfer.target) &&
                 !sr_stale_block_is_stale(transfer.target)) {
@@ -2555,7 +2578,15 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
                 s->pc = pc;
                 continue;
             }
-            /* Inline calls have no return record. The slot has set the callee's $sp. */
+            if (linked_call) {
+                inline_call(pc + 8u);
+            } else if (transfer.taken && transfer.computed) {
+                for (size_t i = sr_inline_calls.count; i > inline_base; i--)
+                    if (sr_inline_calls.pcs[i - 1u] == transfer.target) {
+                        sr_inline_calls.count = i - 1u;
+                        break;
+                    }
+            }
             if (linked_call && sr_interp_linked_call) sr_interp_linked_call(s);
             /* `jr $ra` past this run's call (#2016). Running on from the target would run the
              * continuation of a native caller that is still on the host stack and will run it
@@ -2612,7 +2643,7 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
         SrGuestInterpResult result = execute_noncontrol(
             s, visible_cc, pc, opcode, &store_address, &store_size, fault);
         note_sp_load(s, opcode, step_loads_sp, sp_before, frame_sp,
-                     &loaded_sp, &release_sp, &left_sp);
+                     &loaded_sp, &release_sp, &left_sp, tracked);
         note_loaded_words(&loaded_words, s, opcode, step_source_loaded);
         if (result != SR_GUEST_INTERP_AOT_HANDOFF) {
             if (result == SR_GUEST_INTERP_EXCEPTION ||
@@ -2630,6 +2661,15 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
         reached_by_return = 0;
         s->pc = pc;
     }
+}
+
+static SrGuestInterpResult sr_guest_interp_run_internal(
+    CpuState *s, uint32_t entry, const SrGuestInterpCallBoundary *boundary,
+    int tail_step, SrGuestInterpFault *fault) {
+    const size_t base = sr_inline_calls.count;
+    SrGuestInterpResult result = interp_loop(s, entry, boundary, tail_step, fault);
+    sr_inline_calls.count = base;
+    return result;
 }
 
 SrGuestInterpResult sr_guest_interp_run(

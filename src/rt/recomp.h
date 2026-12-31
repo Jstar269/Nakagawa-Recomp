@@ -2229,6 +2229,8 @@ typedef struct SrAotReturnBoundary {
     CpuState *state;
     uint32_t resume_pc;
     uint32_t has_resume_pc;
+    uint32_t pc_read_link;     /* a PC read in a body with no checked resume PC (#6332) */
+    uint32_t left_sp;          /* frame handed on while running on another stack */
     uint64_t observed_target;  /* bit 32 marks a captured target, including target 0 */
     uint32_t call_sp;          /* guest $sp at the call, after its delay slot: the callee's entry $sp */
     uint32_t dispatch_owned;   /* begun by dispatch_call_aot, whose caller ignores the end result */
@@ -2276,6 +2278,15 @@ typedef struct SrAotReturnBoundary {
  * Only a refusal's text reads this. */
 #define SR_BOUNDARY_INTERPRETED 0x40u
 #define SR_BOUNDARY_RESUMING 0x80u  /* Load under a resumed guest stack */
+#define SR_BOUNDARY_SP_AWAY 0x100u  /* a tail transfer carried left_sp */
+#define SR_BOUNDARY_SP_BACK 0x200u  /* another piece returned to that frame */
+
+/* Inline calls keep the image live without becoming native resume points. */
+typedef struct {
+    uint32_t *pcs;
+    size_t count, capacity;
+} SrInlineCalls;
+extern SrInlineCalls sr_inline_calls;
 
 /* The active AOT return stack follows the running guest fiber. Each TCB owns
  * one descriptor; sched_run swaps it with the active descriptor around every
@@ -2292,6 +2303,9 @@ typedef struct {
     size_t scopes_live;        /* callback or interrupt scopes open on this fiber */
     SrModuleBases module_bases; /* which image of a module loaded twice its bodies run in (#3974) */
     struct SrSuspendedStack *suspended;
+    SrInlineCalls inline_calls;
+    struct SrAotReturnBoundaryScope *scope;
+    uint32_t guest_top;
 } SrAotReturnBoundaryStack;
 
 /* A same-fiber callback or interrupt may run while caller frames are suspended.
@@ -2300,9 +2314,11 @@ typedef struct {
  * dispatcher or the interpreter), so sr_resume_describe counts the open scopes and refuses the
  * thread while there is one (#2172). The nested entries that open none (sr_call_body, the
  * COSIM guest lane) begin a call record it refuses by its shape. */
-typedef struct {
+typedef struct SrAotReturnBoundaryScope {
     size_t depth;
     size_t previous_floor;
+    struct SrAotReturnBoundaryScope *previous;
+    uint32_t interrupted_sp;
 } SrAotReturnBoundaryScope;
 
 #ifdef SR_VERIFY
@@ -2360,9 +2376,7 @@ int sr_aot_return_boundary_encloses_resume(CpuState *s, uint32_t target, uint32_
 /* 1 when a stack switch returns to its parent, or a callback or interrupt
  * handler runs and `sp` is in a frame of the code it interrupted.
  * `entry_sp` is the $sp the handler was entered at if it has no linked call yet. That code goes on
- * by itself after the handler, so a return there, a throw's or a longjmp's, is none (#4301).
- * 0 also for a frame that the interpreter runs outside that code's outermost call record: the
- * interpreter keeps none for a function the host enters or for a call it makes inline. */
+ * by itself after the handler, so a return there, a throw's or a longjmp's, is none (#4301). */
 int sr_aot_return_boundary_in_interrupted_code(const CpuState *s, uint32_t entry_sp, uint32_t sp);
 
 /* Record an interpreted `jr $ra` target on the innermost live linked call of `s`, as
@@ -2551,6 +2565,37 @@ static inline void sr_resume_park(CpuState *s, uint32_t body, uint32_t pc, uint3
 static inline void sr_resume_unpark(CpuState *s) {
     SrAotReturnBoundary *boundary = sr_aot_return_boundary_top;
     if (boundary != NULL && boundary->state == s) boundary->flags &= ~SR_BOUNDARY_PARKED;
+}
+
+/* A jump to its own link reads the PC. Remember it only to reject a return
+ * to that link when no caller can check the return. It never resumes code. */
+static inline void sr_note_pc_read(CpuState *s, uint32_t link) {
+    SrAotReturnBoundary *call = sr_aot_return_boundary_top;
+    if (call && call->state == s && !call->has_resume_pc) call->pc_read_link = link;
+}
+
+/* A stack switch split by a tail transfer (#6201). Remember the outgoing
+ * frame until the transfer. A switch back in the same body needs no help. */
+static inline void sr_note_stack_set(const CpuState *s, uint32_t before) {
+    SrAotReturnBoundary *call = sr_aot_return_boundary_top;
+    if (!call || call->state != s || !call->has_resume_pc) return;
+    const uint32_t after = s->r[29];
+    if (call->left_sp && after >= call->left_sp && after <= call->call_sp) {
+        if (call->flags & SR_BOUNDARY_SP_AWAY) call->flags |= SR_BOUNDARY_SP_BACK;
+        else if (!(call->flags & SR_BOUNDARY_SP_BACK)) call->left_sp = 0u;
+        call->flags &= ~SR_BOUNDARY_SP_AWAY;
+    } else if (call->flags & SR_BOUNDARY_SP_BACK) {
+        call->flags &= ~SR_BOUNDARY_SP_BACK;
+    } else if (!call->left_sp && before <= call->call_sp &&
+               (after < before || after > call->call_sp)) {
+        call->left_sp = before;
+    }
+}
+
+static inline void sr_note_stack_handoff(CpuState *s) {
+    SrAotReturnBoundary *call = sr_aot_return_boundary_top;
+    if (call && call->state == s && call->left_sp && !(call->flags & SR_BOUNDARY_SP_BACK))
+        call->flags |= SR_BOUNDARY_SP_AWAY;
 }
 
 /* Generated `jr $ra` captures before its delay slot. Keep the hot transfer path
@@ -4023,6 +4068,7 @@ static inline uint32_t sr_callback_dispatch_one(CpuState *cpu, uint32_t entry, i
     CpuState save = *cpu;
     SrAotReturnBoundaryScope boundary_scope;
     sr_aot_return_boundary_scope_begin(&boundary_scope);
+    boundary_scope.interrupted_sp = save.r[29];
     sr_callback_pack_args(cpu, notify_count, notify_arg, common_arg);
     /* PSP callbacks are nested calls on the interrupted thread. In particular, $gp
      * is inherited from that live context; the kernel does not install a

@@ -3761,6 +3761,7 @@ int hle_dispatch_guest_scoped(CpuState *s, uint32_t fn,
                                      const char *owner, uint32_t *fatal_target) {
     SrAotReturnBoundaryScope scope;
     sr_aot_return_boundary_scope_begin(&scope);
+    scope.interrupted_sp = s->r[29];
     dispatch_from_host(s, fn);
     const uint32_t flow_kind = s->flow_kind;
     const uint32_t flow_target = s->flow_target;

@@ -1054,10 +1054,49 @@ def _held_code_shapes() -> dict[str, Shape]:
     return shapes
 
 
+def _split_switches() -> dict[str, Shape]:
+    """Issue #6201. Compare with the unsplit guest and the o32 callee-saved $sp rule."""
+    shapes = {}
+    for offset in (_BELOW, _ABOVE):
+        for memory in (False, True):
+            for cuts in range(8):
+                code = [*_FRAME, boundary._addu(_S0, _SP, 0), boundary._sw(_SP, 0x14, _S1),
+                        *_leave(offset)[:-1], boundary._lw(_A1, 0x10, _S1)]
+                entries = []
+                back = boundary._lw(_SP, 0x14, _S1) if memory else boundary._addu(_SP, _S0, 0)
+                for bit, part in enumerate(([boundary._addu(_SP, _A1, 0), _jal("G"), _NOP],
+                                            [back], _epilogue(0x20, 0x3A))):
+                    if cuts & (1 << bit):
+                        label = f"L{bit}"
+                        entries.append(label)
+                        code.extend([_j(label), _NOP, label])
+                    code.extend(part)
+                name = f"split {cuts:03b}, offset {offset}, memory {memory}"
+                shapes[name] = Shape(code, tuple(entries) or ("F",), ((0x5A, 0),))
+    for name, jump in (("jr", _to("P")), ("jalr zero", [_to("P")[0], (_T9 << 21) | 9, _NOP]),
+                       ("branch", [_branch(4, 0, 0, "P"), _NOP]), ("fallthrough", [])):
+        shapes[name] = Shape([*_FRAME, boundary._addu(_S0, _SP, 0), *_leave(_ABOVE),
+                              _jal("G"), _NOP, *jump, "P", boundary._addu(_SP, _S0, 0),
+                              *_epilogue(0x20, 0x3A)], ("P",), ((0x5A, 0),))
+    for offset in (_BELOW, _ABOVE):
+        shapes[f"back to entry {offset}"] = Shape(
+            [*_FRAME, *_leave(offset), _j("P"), _NOP, "P", boundary._addiu(_SP, _S1, 32),
+             boundary._lw(_RA, 28, _S1), boundary._jr(_RA), boundary._ori(_V0, 0, 7)],
+            ("P",), ((7, 0),))
+        for back in (False, True):
+            # P leaves for good, either straight from the other stack or after coming back.
+            restore = [boundary._addu(_SP, _S1, 0)] if back else []
+            shapes[f"leave again {offset} {back}"] = Shape(
+                [*_FRAME, *_leave(-offset), _j("P"), _NOP, "P", *restore,
+                 *_leave(offset if back else 2 * offset), boundary._lw(_RA, 0x1C, _S1),
+                 boundary._jr(_RA), boundary._ori(_V0, 0, 7)], ("P",), ((7, offset - 0x20),))
+    return shapes
+
+
 def _stack_shapes() -> dict[str, Shape]:
     shapes = {f"back from {'below' if offset < 0 else 'above'}, {name}": shape
               for offset in (_BELOW, _ABOVE) for name, shape in _there_and_back_shapes(offset).items()}
-    return {**shapes, **_piece_shapes(), **_frame_shapes(), **_held_code_shapes()}
+    return {**shapes, **_piece_shapes(), **_frame_shapes(), **_held_code_shapes(), **_split_switches()}
 
 
 def _image_of(shapes: dict[str, Shape]
@@ -1162,19 +1201,31 @@ class StackShapeTests(unittest.TestCase):
                     self.assertEqual((found["r2"], found["r3"]), (v0, _PROBE_SP + moved))
         tiers = (("nothing", (), ()), ("each F", self.functions, ()), ("the first piece", self.firsts, ()),
                  ("every piece", self.others, ()), ("all but the first piece", self.but_the_first, ()),
+                 ("nothing, resume", (), ("--state-resume",)),
                  ("nothing, census", (), ("--stack-census",)))
         with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
             runs = list(pool.map(lambda tier: self._runs(*tier[1:]), tiers))
         for (tier, omitted, extra), run in zip(tiers, runs, strict=True):
             for (name, a0), found in run.items():
                 shape = self.shapes[name]
-                if extra and not shape.census:
+                if "--stack-census" in extra and not shape.census:
                     continue
                 with self.subTest(name, a0=a0, interpreted=tier):
                     interpreted = found.pop("interp")
                     if not omitted and not shape.resumed:
                         self.assertEqual(interpreted, 0)
                     self.assertEqual(found, expected[name, a0])
+
+    def test_split_switches_across_branch_entries(self) -> None:
+        # Splitting also cuts the outer probe into pieces. Compare like callers.
+        extra = ("--region-split-threshold=1", "--state-resume")
+        every = (*self.functions, *self.others)
+        expected = self._runs(every, extra)
+        for key, found in self._runs(extra=extra).items():
+            with self.subTest(shape=key):
+                self.assertEqual(found.pop("interp") > 0, self.shapes[key[0]].resumed)
+                self.assertGreater(expected[key].pop("interp"), 0)
+                self.assertEqual(found, expected[key])
 
     def test_each_part_of_the_rule_decides_a_shape(self) -> None:
         """Each mutant breaks one part, and a shape then ends at another $sp than its own, the
@@ -1185,6 +1236,19 @@ class StackShapeTests(unittest.TestCase):
         kept = "if ((from < after ? from : after) <= entry && (from < after ? after : from) >= *left) {"
         copied = "return named == SR_TAIL_RELEASES_ALL || sp >= entry;"
         mutants = (
+            ("a transfer forgets the frame", "generated", "guest_interp.c",
+             "\n        sr_note_stack_handoff(s);", "", "split 010, offset -512, memory False", _BELOW - 0x20),
+            ("a move from above cannot leave", "generated", "recomp.h",
+             "(after < before || after > call->call_sp)", "(after < before)",
+             "split 010, offset 512, memory False", _ABOVE - 0x20),
+            ("a move from below cannot leave", "generated", "recomp.h",
+             "(after < before || after > call->call_sp)", "(after > call->call_sp)",
+             "split 010, offset -512, memory False", _BELOW - 0x20),
+            ("the bottom of the old frame is outside it", "generated", "recomp.h",
+             "after >= call->left_sp", "after > call->left_sp",
+             "split 010, offset -512, memory False", _BELOW - 0x20),
+            ("the top of the old frame is outside it", "generated", "recomp.h",
+             "after <= call->call_sp", "after < call->call_sp", "back to entry 512", _ABOVE - 0x20),
             # The frame walk and the emitter agree which edges leave a body.
             ("a j to code the body holds is no exit", "generated", "codegen.py",
              "if op == 2 and edges is not None and edges.jumps_out(addr, jump_target(addr, w)):",

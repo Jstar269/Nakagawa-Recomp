@@ -2446,6 +2446,15 @@ def _sp_checked_line(addr, w, line, indent="    "):
     return f"{line}\n{indent}{mark}" if mark else line
 
 
+def _sp_line(addr, w, line, checks, indent="    "):
+    if addr in checks:
+        line = _sp_checked_line(addr, w, line, indent)
+    if _sets_sp(w):
+        return (f"{indent}{{ uint32_t _before = s->r[29];\n{line}\n"
+                f"{indent}  sr_note_stack_set(s, _before); }}")
+    return line
+
+
 def _sets_sp(w):
     """True when ``w`` sets $sp from memory or from other registers, rather than moving it by an
     amount: `lw sp`, a move into it, or a sum or difference of two other registers. Such a write
@@ -5663,7 +5672,7 @@ def _delay_slot_word_lines(ds, dsw, branch_pc, lle_cpu=None,
     line = normal_line(ds, dsw, delay_branch_pc=branch_pc if lle_cpu else None,
                        options=options)
     # A $sp load the frame walk does not own carries its run-time verdict (#1935).
-    return [_sp_checked_line(ds, dsw, line, indent) if ds in _BODY_SP_CHECKS else line]
+    return [_sp_line(ds, dsw, line, _BODY_SP_CHECKS, indent)]
 
 # ---------------------------------------------------------------------------
 # Offline static verification trace simulation (--static-verify).
@@ -6068,7 +6077,7 @@ def _emit_non_control_word(ctx, out, addr, w, sv_points):
         old = f"_old_{addr:08x}"
         line = line.replace("s->vfpuCtrl[3]", f"({old} < 0 ? s->vfpuCtrl[3] : (uint32_t){old})")
         line += f" {old} = -1;"
-    out.append(_sp_checked_line(addr, w, line) if addr in ctx.sp_checks else line)
+    out.append(_sp_line(addr, w, line, ctx.sp_checks))
     if _is_cop0_move(w):
         # MFC0/MTC0 can raise (privilege/reserved encoding): propagate
         # the resulting flow before any native continuation (spec 3.4).
@@ -6107,7 +6116,7 @@ def _emit_unrelocated_jal(ctx, out, addr, ds, dsw):
                                 resumable=resumable, indent="      ", options=ctx.options))
     call = emit_checked_dispatch_call('_t', resume)
     # Placement can make a link-space external target equal the runtime link.
-    out.append(f"      if (_t != {resume}) {{ {call} }} }}")
+    out.append(f"      if (_t != {resume}) {{ {call} }} else sr_note_pc_read(s, _t); }}")
     _emit_slot_exit(ctx, out, addr)
 
 
@@ -6122,6 +6131,7 @@ def _emit_jal(ctx, out, addr, w, ds, dsw):
     out.extend(delay_slot_lines(ds, dsw, addr, resumable=resumable,
                                 options=ctx.options))
     if is_jal_pc_read(addr, w):
+        out.append(f"    sr_note_pc_read(s, {G(target)});")
         _emit_slot_exit(ctx, out, addr)
         return
     if target in known or target in resume_owners:
@@ -6425,6 +6435,8 @@ def _emit_conditional_branch(ctx, out, addr, w, ds, dsw):
 
     out.append(f"    {{ uint32_t _c = {cond};{inject_stmt}")
     out.append(f"      sr_begin(s, {G(addr)}, 0x{w:08x}u); {link}sr_end(s, 0u, 0);")
+    if link and target == addr + 8:
+        out.append(f"      if (_c) sr_note_pc_read(s, {G(target)});")
     _delay = delay_slot_lines(ds, dsw, addr, resumable=resumable,
                               options=ctx.options)
     _delay_inline = " ".join(line.strip() for line in _delay)
@@ -6752,7 +6764,7 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
             if promo is not None:
                 promoted = None
                 if (not is_control(w) and not _is_cop0_move(w) and addr not in sv_points
-                        and addr not in continuations and addr not in ctx.sp_checks
+                        and addr not in continuations and addr not in ctx.sp_checks and not _sets_sp(w)
                         and _enhancement_rewrite(addr) is None):
                     promoted = promo.try_line(addr, w, options=options)
                 if promoted is not None:

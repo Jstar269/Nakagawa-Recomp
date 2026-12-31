@@ -889,6 +889,9 @@ the next word executable and keeps any independently established entry there. An
 owned continuation uses the existing TAIL handoff. For a runtime-placed module's unrelocated
 JAL, generated code compares the actual target latched before the delay slot with the runtime
 link. Placement can make a link-space external call target equal that link.
+If a native body actually returns to that PC read's link, the checked call stops at
+`AOT_RETURN_TARGET_MISMATCH` (#6332). A runtime call without a resume PC remembers the
+link for that check alone. It never uses the link or live `$ra` to resume a body.
 The dispatcher's host-stack preflight stops a dispatched transfer at a named
 `host-fiber-stack-exhausted` boundary before the fiber is exhausted. A direct `jal` to a known
 body does not pass through the dispatcher, so every generated body that makes such a call opens
@@ -959,10 +962,11 @@ frame further out (#4301). When the continuation ends, the call's end check look
 again; a second landing in the same frame is another turn of that loop, so a guest that throws
 and catches in a loop uses no more host stack. No return, native or interpreted, lands in the code that
 a running callback or interrupt handler interrupted: that code goes on by itself after the handler, so a
-throw or a longjmp out of the handler stops the run by name. This check finds the interrupted code by its
-call records. The interpreter keeps none for a function the host enters or for a call it makes inline, so
-a longjmp into such a frame, further out than the outermost record, is not stopped there: the rest of
-that frame runs inside the handler. The exception to the loop is an
+throw or a longjmp out of the handler stops the run by name. The handler scope keeps the interrupted
+`$sp`. The live range reaches from there to the top of the thread's stack, even when the interpreter
+has no native caller. A handler may use another stack outside it. Inline interpreted calls keep
+their return addresses on the fiber for module unload checks only (#6254).
+The exception to the loop is an
 `_Unwind_Resume` that runs in the
 interpreter: the catching frame's rest then runs inside the call it left, about 2.5 KB of host stack
 for each throw, and a loop of many thousands ends as `host-fiber-stack-exhausted`. A move of a loaded word into `$sp` (`lw a1, ...; move sp, a1`) is a load
@@ -1030,6 +1034,11 @@ registers (`sr_sp_may_be_away`). Generated code asks only at a write from which 
 hand on by a TAIL transfer: a return leaves `$sp` as the guest set it, whether the body came back or
 not.
 
+When a jump cuts a switch into pieces (#6201), the linked call keeps the frame the guest left.
+If another piece sets `$sp` back inside that frame and returns to the call's resume PC, the
+call gives back its entry `$sp`. A later switch can leave again. A direct save during
+the switch is refused as `tail-chain-live`. The frame list has no slot for the saved range.
+
 A longjmp to an outer frame ends the frame instead, and the outer function's next frames take its
 addresses, so there such a write can read as a return to a frame that is gone. That changes no
 result. The outer function returns past this body's call, and that return gives its caller the
@@ -1041,8 +1050,6 @@ end at the same wrong `$sp` for:
 
 - a copy of `$sp` that points below where the body left (`addiu s3, sp, -0x300`) and is moved into
   `$sp` later: it may as well be a stack of its own in the free space there, so it is no way back;
-- a body that hands on while it is away, to one that comes back: that one has an entry `$sp` of its
-  own and cannot give the first one's back;
 - a translated piece that frees a frame which the body that switched for good left on the new stack:
   it ends at the `$sp` it was entered at, as any callable body does (the `spleak` cell).
 
