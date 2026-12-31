@@ -832,12 +832,19 @@ void nk_ui_open_page(NkUi *ui) {
 }
 
 void nk_ui_drop_input(NkUi *ui) {
+    size_t i;
     if (ui == NULL) return;
+    /* The mouse button is where the dropped events left it, and a click that began before them is
+       over: the pointer's next move is neither its release nor a press. */
+    for (i = 0u; i < ui->event_count; ++i) {
+        if (ui->events[i].type == NK_UI_EV_POINTER && !ui->events[i].finger) ui->pointer_down = ui->events[i].down;
+    }
+    nk_ui_cancel_press(ui);
     /* A closed overlay misses the lift. */
     if (ui->finger_down) {
         ui->finger_down = ui->pointer_down = false;
         ui->pointer_hover = ui->pointer_inside = false;
-        ui->pointer_press_id = ui->hover_id = 0u;
+        ui->hover_id = 0u;
     }
     ui->event_count = 0u;
     ui->held_count = 0u;

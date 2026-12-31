@@ -1996,6 +1996,27 @@ static int test_pointer_hover_and_press(void) {
     (void)draw_button_pair(ui, 30u, 0u);
     nk_ui_drop_input(ui);  /* The pause menu closes before the lift. */
     CHECK(!nk_ui_pointer_held(ui) && !nk_ui_pointer_at(ui, &x, &y), "no finger on reopening");
+    for (int let_go = 0; let_go < 2; ++let_go) {
+        /* #6276: a click whose window is minimised under it, let go of there or only later. */
+        NkUiEvent mouse = {0};
+        mouse.type = NK_UI_EV_POINTER;
+        mouse.x = 100;
+        mouse.y = 10;
+        mouse.down = true;
+        nk_ui_push_event(ui, &mouse);
+        CHECK(!draw_button_pair(ui, 30u, 0u) && nk_ui_pressed(ui, 31u), "the button takes the press");
+        mouse.x = 700;
+        mouse.down = !let_go;
+        nk_ui_push_event(ui, &mouse);
+        nk_ui_drop_input(ui);
+        CHECK(nk_ui_pointer_held(ui) == !let_go, "the mouse button is where the dropped events left it");
+        mouse.x = 100;
+        nk_ui_push_event(ui, &mouse);
+        CHECK(!draw_button_pair(ui, 30u, 0u) && !nk_ui_pressed(ui, 31u), "passing over a button is no press");
+        mouse.down = false;
+        nk_ui_push_event(ui, &mouse);
+        CHECK(!draw_button_pair(ui, 30u, 0u), "and letting go there no click");
+    }
     nk_ui_destroy(ui);
     return 1;
 }
@@ -3910,7 +3931,8 @@ static int test_access_press_keeps_its_control(void) {
     }
     {
         /* The host keeps the order. The UI itself keeps nothing back behind a press. */
-        NkUiEvent press = enter, lift, back = enter, page = enter;
+        NkUiEvent press = enter, lift, release = enter, back = enter, page = enter;
+        int let_go;
         press.type = NK_UI_EV_POINTER;
         press.x = press.y = 5.0f;
         lift = press;
@@ -3918,15 +3940,19 @@ static int test_access_press_keeps_its_control(void) {
         back.type = NK_UI_EV_BACK;
         page.type = NK_UI_EV_PAGE;
         page.dir = NK_UI_DIR_RIGHT;
-        nk_ui_push_event(ui, &press);
-        nk_ui_push_event(ui, &lift);
-        nk_ui_push_event(ui, &enter);
-        nk_ui_push_event(ui, &back);
-        nk_ui_push_event(ui, &page);
-        nk_ui_begin(ui, 36.0);
-        CHECK(nk_ui_take_event(ui, NK_UI_EV_BACK, NULL) && nk_ui_take_event(ui, NK_UI_EV_PAGE, NULL),
-              "Back and a page turn come in the same frame as the press before them");
-        (void)nk_ui_end(ui);
+        release.down = false;
+        for (let_go = 0; let_go < 2; ++let_go) {
+            nk_ui_push_event(ui, &press);
+            nk_ui_push_event(ui, &lift);
+            nk_ui_push_event(ui, &enter);
+            if (let_go) nk_ui_push_event(ui, &release);
+            nk_ui_push_event(ui, &back);
+            nk_ui_push_event(ui, &page);
+            nk_ui_begin(ui, 36.0 + let_go);
+            CHECK(nk_ui_take_event(ui, NK_UI_EV_BACK, NULL) && nk_ui_take_event(ui, NK_UI_EV_PAGE, NULL),
+                  "Back and a page turn come in the same frame as the press before them");
+            (void)nk_ui_end(ui);
+        }
     }
     nk_ui_destroy(ui);
     return 1;

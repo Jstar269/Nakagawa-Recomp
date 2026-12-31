@@ -2352,7 +2352,7 @@ static struct {
     uint64_t page;        /* player_ui_nk_page_key of the page the last frame drew */
     uint64_t page_ns;     /* that page's first frame */
     uint64_t confirm_ns;  /* the frame after the last confirm or Back */
-    bool undrawn;         /* a confirm or Back no frame has shown yet */
+    bool undrawn;         /* a confirm, a Back or a refused frame's move no frame has shown yet */
 } s_seen;
 
 /* Whether the event is a press, by a key, a button, a stick, the pointer or typed text. A
@@ -2446,21 +2446,25 @@ static bool player_frame_acts(const PlayerUiNk *next_ui) {
     return acts;
 }
 
-/* After it: a page the frame itself opened is also shown by the next one, and a frame that could
-   not be drawn shows nothing. */
+/* After it: a page the frame itself opened is also shown by the next one. A frame that could not
+   be shown may have moved the focus, so nothing is confirmed until one is. */
 static void player_note_seen(const PlayerApp *app, const PlayerUiNk *next_ui, bool acts) {
-    const uint64_t now = SDL_GetTicksNS();
-    const uint64_t page = player_ui_nk_drawn_page(next_ui);
-    if (page == 0u) return;
+    uint64_t shown_ns = 0u;
+    const uint64_t page = player_ui_nk_drawn_page(next_ui, &shown_ns);
+    if (page == 0u) {
+        s_seen.undrawn = true;
+        return;
+    }
     if (page != s_seen.page) {
         s_seen.page = page;
-        s_seen.page_ns = now;
+        s_seen.page_ns = shown_ns;
     }
     if (s_seen.undrawn && !acts && page == player_ui_nk_page_key(next_ui, app)) {
         s_seen.undrawn = false;
-        s_seen.confirm_ns = now;
+        s_seen.confirm_ns = shown_ns;
     }
 }
+
 /* B on the Controls page's buttons: a short press is only shown there, a held one goes back. */
 static NkPadHold s_pad_back_hold;
 

@@ -461,8 +461,8 @@ void nk_ui_push_event(NkUi *ui, const NkUiEvent *event);
    looked for input, or NK_UI_BUTTON_FINAL would date a press by a frame long past. */
 void nk_ui_input_read(NkUi *ui, double now_s);
 /* Drops every queued event, the input a screen's first frame held for its laid-out graph
-   included (nk_ui_end puts that back in the queue), a finger and a right stick push: a host
-   that stops passing events on never hears it let go. Called between frames. */
+   included (nk_ui_end puts that back in the queue), a click still held, a finger and a right
+   stick push: a host that stops passing events on never hears it let go. Called between frames. */
 void nk_ui_drop_input(NkUi *ui);
 /* A pointer press activates nothing by itself: the release does, when it lands
    on the control the press landed on and the pointer scrolled nothing between.

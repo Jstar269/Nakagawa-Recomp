@@ -2795,8 +2795,8 @@ void player_ui_nk_drop_input(PlayerUiNk *player);
 /* What the player is on: a view, a wizard step, a page, a question or a text box. Another one has
    another key, which is never 0. */
 uint64_t player_ui_nk_page_key(const PlayerUiNk *player, const PlayerApp *app);
-/* The key of the page the last frame drew, or 0 when that frame could not be shown. */
-uint64_t player_ui_nk_drawn_page(const PlayerUiNk *player);
+/* The key of the page the last frame drew, and when it was on the screen; 0 when it could not be shown. */
+uint64_t player_ui_nk_drawn_page(const PlayerUiNk *player, uint64_t *shown_ns);
 /* How long the host's loop may wait for input, at most idle_ms, before it
    draws the next frame (nk_ui_wait_s): the rest of the display frame while something on
    screen still moves (a drag's momentum, a ring, rule or fill easing), until

@@ -1756,8 +1756,8 @@ class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
         self.assertEqual(events.count("SDL_WaitEventTimeout("), 1,
                          "the loop waits somewhere the pace does not set")
         render = _c_function_body(main, "player_frame_render")
-        self.assert_has(render, r"if \(player_run_pace\(run, 0u\)\.draw\)\s*"
-                                r"player_render_active_ui\(",
+        self.assert_has(render, r"if \(player_run_pace\(run, 0u\)\.draw && !player_ui_test_window_undrawn\(&run->ui_test\)\) \{"
+                                r"[^{}]*player_render_active_ui\(",
                         "the loop no longer skips the draw when the pace says not to draw")
         self.assertEqual(render.count("player_render_active_ui("), 1,
                          "the loop draws somewhere the pace does not gate")
@@ -3876,7 +3876,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[0]["view"], "library")
         self.assertEqual(frames[1]["view"], "wizard")
         self.assertEqual(frames[1]["wizard_step"], "select_game")
-        self.assertEqual(frames[2]["picker"], "1")
+        self.assertEqual((frames[1]["picker"], frames[-1]["picker"]), ("0", "1"))
         self.assertNotEqual(frames[0]["pixels"], frames[1]["pixels"])
 
     def test_wizard_verify_buttons_report_a_title_not_saved(self) -> None:
@@ -4455,6 +4455,40 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertIn("frames are shown again", str(run["stderr"]))
                 self.assertEqual({frame["launch_pending"] for frame in frames}, {"0"}, run["stdout"])
                 self.assertEqual(frames[-1]["next_route"], "2", run["stdout"])
+
+    def test_a_move_no_frame_can_show_starts_nothing(self) -> None:
+        """#6276: the screen shows the game's page with the focus on Saves, and the display refuses every
+        frame after that. Left moves the focus to Play, which nobody sees, so a confirm does nothing until
+        a frame is shown. Failing before: the game started."""
+        for left, confirm in (("KEY_LEFT", "KEY_RETURN"), ("PAD_DPAD_LEFT", "PAD_SOUTH")):
+            with self.subTest(confirm):
+                run = self.run_player(
+                    "ready", ("WAIT_PACKAGE_STATUS=OK,10000", "KEY_RETURN", "WAIT_MS=200", "WAIT_LAID_OUT=5000",
+                              "KEY_RIGHT", "WAIT_MS=200", "PRESENT_FAILS=100000", left, "WAIT_MS=200", confirm,
+                              "WAIT_MS=200", "PRESENT_FAILS=0", "WAIT_MS=500"),
+                    post_build_ready=True, wait_background=True)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertIn("frames are shown again", str(run["stderr"]))
+                focus = [f for f, _ in itertools.groupby(frame["next_focus"] for frame in frames)]
+                self.assertEqual(focus[-2:], [str(0x2003), str(0x2002)])
+                self.assertEqual({frame["launch_pending"] for frame in frames}, {"0"}, run["stdout"])
+                self.assertEqual(frames[-1]["next_route"], "2", run["stdout"])
+
+    def test_a_click_that_lost_its_window_starts_nothing(self) -> None:
+        """#6276: the mouse button goes down on Play, the window is minimised and the button let go of beside
+        Play. Back in view, the pointer only passes over Play. Failing before: that started the game."""
+        run = self.run_player(
+            "ready", ("WAIT_PACKAGE_STATUS=OK,10000", "KEY_RETURN", "WAIT_MS=200", "WAIT_LAID_OUT=5000",
+                      f"MOUSE_ON={0x2002}", "MOUSE_DOWN", "WAIT_MS=100", "WINDOW_AWAY",
+                      "WAIT_ONLY_MS=60", "MOUSE_MOVE=640,300", "MOUSE_UP", "WAIT_ONLY_MS=60", "WINDOW_RESTORED",
+                      "WAIT_MS=200", f"MOUSE_ON={0x2002}", "WAIT_MS=300"),
+            post_build_ready=True, wait_background=True)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn("window minimized=1", run["stdout"])
+        self.assertEqual({frame["launch_pending"] for frame in frames}, {"0"}, run["stdout"])
+        self.assertEqual(frames[-1]["next_route"], "2", run["stdout"])
 
     def test_a_device_that_never_rests_keeps_no_press_from_its_frame(self) -> None:
         """#6276: a joystick whose axis has moved each time SDL looks. Enter still opens the game. Failing
@@ -18482,7 +18516,7 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         self.assertEqual(frames[1]["view"], "wizard")
         self.assertEqual(frames[1]["wizard_step"], "select_game")
-        self.assertEqual(frames[2]["picker"], "1",
+        self.assertEqual((frames[1]["picker"], frames[-1]["picker"]), ("0", "1"),
                          "Choose a disc image is the focused action on Select game")
 
         # Return or South again does not stop the copy it started (#5594): Escape does, and

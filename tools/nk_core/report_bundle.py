@@ -570,7 +570,7 @@ def resolve_layout(user_data_root: Path, logs_dir: Path | None = None,
 
 
 _ID_OK = re.compile(r"^[A-Za-z0-9_\-]{1,32}$")
-_UNFINISHED = re.compile(r"\d{8}T\d{6}Z-[a-z0-9-]+\.zip\.partial")   # build_plan's archive_name
+_PARTIAL = ".nakagawa-partial"   # after the archive's name while it is written; no other program's file has it
 #: The build commit the player's About page shows: a short or full hex object id.
 _COMMIT_OK = re.compile(r"^[0-9a-f]{4,64}$")
 
@@ -1182,9 +1182,9 @@ def build_plan(inputs: ReportInputs, identity: Identity, project_root: Path,
 def _remove_unfinished(output_dir: Path) -> None:
     """Take away what earlier reports that failed had to leave (write_bundle). One written in the
     last minutes can be another report's that is still being made."""
-    for path in output_dir.glob("*.zip.partial"):
+    for path in output_dir.glob(f"*.zip{_PARTIAL}"):
         with contextlib.suppress(OSError):
-            if _UNFINISHED.fullmatch(path.name) and time.time() - path.stat().st_mtime > 300:
+            if time.time() - path.stat().st_mtime > 300:
                 path.unlink()
 
 
@@ -1201,7 +1201,7 @@ def write_bundle(plan: BundlePlan, output_dir: Path, now: _dt.datetime | None = 
         raise ReportError(f"The reports folder could not be made: {exc.strerror or exc}.") from exc
     _remove_unfinished(output_dir)
     final = output_dir / plan.archive_name
-    partial = output_dir / (plan.archive_name + ".partial")
+    partial = output_dir / (plan.archive_name + _PARTIAL)
     try:
         with zipfile.ZipFile(partial, "w", zipfile.ZIP_DEFLATED) as archive:
             for entry in plan.entries:

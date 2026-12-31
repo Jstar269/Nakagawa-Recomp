@@ -1582,16 +1582,18 @@ class CliTests(unittest.TestCase):
                     os.close(fd)
                 # Nothing stands there but an unfinished file that something else holds, and that is said.
                 left = [path.name for path in (fx.data / "reports").iterdir()]
-                self.assertEqual([path.endswith(".zip.partial") for path in left], [True] * ("unlink" in held))
+                self.assertEqual([path.endswith(".zip.nakagawa-partial") for path in left], [True] * ("unlink" in held))
                 lines = said.getvalue().splitlines()
                 self.assertRegex(lines[0], r"^Report error: The report could not be written: [^\n]+\.$")
                 self.assertEqual(lines[1:], [f"An unfinished file was left in the reports folder: {path}"
                                              for path in left])
 
     def test_the_next_report_takes_an_unfinished_one_away(self) -> None:
-        # #6191: only a report's own, and not one that can still be in the making.
-        names = {"20261231T120000Z-launcher.zip.partial": 3600, "20261231T120001Z-launcher.zip.partial": 0,
-                 "mine.zip.partial": 3600, "20261231T120000Z-launcher.zip": 3600}
+        # #6191: only a report's own, and not one that can still be in the making. The player may have
+        # chosen a folder that holds other programs' files.
+        names = {"20261231T120000Z-launcher.zip.nakagawa-partial": 3600,
+                 "20261231T120001Z-launcher.zip.nakagawa-partial": 0,
+                 "20261001T090000Z-my-work.zip.partial": 3600, "20261231T120000Z-launcher.zip": 3600}
         with tempfile.TemporaryDirectory() as tmp:
             fx = Fixture(Path(tmp))
             reports = fx.data / "reports"
@@ -1599,7 +1601,7 @@ class CliTests(unittest.TestCase):
             for name, age in names.items():
                 (reports / name).write_bytes(b"x")
                 os.utime(reports / name, (time.time() - age,) * 2)
-            written = rb.write_bundle(fx.plan(), reports)
+            written = rb.write_bundle(build(fx.inputs()), reports)
             self.assertEqual({path.name for path in reports.iterdir()},
                              {written.name, *list(names)[1:]})
 
