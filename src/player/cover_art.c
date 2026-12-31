@@ -235,7 +235,9 @@ bool nk_cover_art_validate_png(const uint8_t *bytes, size_t size, uint32_t max_s
         const uint32_t length = read_be32(bytes + at);
         if (length > size - at - 12u) return false;
         if (nk_crc32_update(0u, type, (size_t)length + 4u) != read_be32(type + 4u + length)) {
-            return false;
+            /* A small first letter marks a note beside the picture, such as its color profile.
+               Some covers carry one with a wrong CRC (#6219). Transparency is drawn. */
+            if ((type[0] & 0x20u) == 0u || memcmp(type, "tRNS", 4u) == 0) return false;
         }
         if (memcmp(type, "IDAT", 4u) == 0 && length > 0u) pixels = true;
         if (memcmp(type, "IEND", 4u) == 0) return pixels;
