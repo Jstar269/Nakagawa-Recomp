@@ -3577,8 +3577,11 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
                                           const char *host, char *out, size_t out_size);
 /* Settings > Problem report's Copy details on Android, which has no Python to write the ZIP
    with: the report above, of the last problem if there was one, then the newest developer log
-   lines that fit, at most this many. The log's lines are redacted as they are logged. */
+   lines that fit after the same redaction, at most this many, oldest first. */
 #define PLAYER_LOG_REPORT_LINES 40u
+#define PLAYER_LOG_REPORT_LINE_MAX (PLAYER_DEV_LOG_LINE_MAX * 5u + 64u)
+/* One redacted log line for the preview and Copy details. */
+bool player_report_log_line(const PlayerApp *app, size_t index, char *out, size_t out_size);
 size_t player_app_format_log_report(const PlayerApp *app, const char *version,
                                     char *out, size_t out_size);
 
