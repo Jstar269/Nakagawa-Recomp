@@ -10878,6 +10878,27 @@ static bool player_report_is_next_path(const char *start, const char *at) {
            (!isalnum((unsigned char)at[-1]) || player_redact_after_escape(start, at));
 }
 
+/* Where the profile name at `name` ends, in a match that began at p (report_bundle._profile_name). A
+   bracket ends it, unless it opens in the name and the folder goes on to its next slash: "Taylor
+   (Morgan)\Desktop". One right before that slash opens another path. A POSIX name can hold a
+   backslash, a Windows one only a JSON escape's. */
+static const char *player_report_profile_name_end(const char *p, const char *name, bool posix) {
+    for (int brackets = 1;; --brackets) {
+        const char *cur = name;
+        bool opened = false;
+        while (!player_report_is_next_path(p, cur)) {
+            size_t escaped = posix ? 0u : player_report_match_escaped_char(cur);
+            if (brackets && cur > name && *cur != '\0' && strchr("({[", *cur)) opened = true;
+            if (escaped == 0 && !player_report_is_profile_name_char(*cur, posix) &&
+                !(opened && *cur != '\0' && strchr("(){}[]", *cur)) &&
+                !player_report_is_apostrophe(cur)) break;
+            cur += escaped > 0 ? escaped : 1u;
+        }
+        if (!brackets || (cur > name && !strchr("({[", cur[-1]) &&
+                          (*cur == '/' || (!posix && *cur == '\\')))) return cur;
+    }
+}
+
 /* Matches report_bundle._USERS_DIR at p (case-insensitive). */
 static size_t player_report_match_users_dir(const char *p, bool *is_generic_out) {
     const char *cur = p;
@@ -10918,12 +10939,7 @@ static size_t player_report_match_users_dir(const char *p, bool *is_generic_out)
     if (!player_report_is_sep(*cur)) return 0;
     while (player_report_is_sep(*cur)) ++cur;
     const char *name_start = cur;
-    while (!player_report_is_next_path(p, cur)) {
-        size_t escaped = player_report_match_escaped_char(cur);
-        if (escaped == 0 && !player_report_is_profile_name_char(*cur, false) &&
-            !player_report_is_apostrophe(cur)) break;
-        cur += escaped > 0 ? escaped : 1u;
-    }
+    cur = player_report_profile_name_end(p, name_start, false);
     size_t name_len = (size_t)(cur - name_start);
     if (name_len == 0) return 0;
     if (is_generic_out) {
@@ -10952,9 +10968,7 @@ static size_t player_report_match_posix_home(const char *start, const char *p,
         return 0;
     }
     const char *name_start = cur;
-    while (!player_report_is_next_path(p, cur) &&
-           (player_report_is_profile_name_char(*cur, true) || player_report_is_apostrophe(cur)))
-        ++cur;
+    cur = player_report_profile_name_end(p, name_start, true);
     size_t name_len = (size_t)(cur - name_start);
     if (name_len == 0) return 0;
     if (is_generic_out) {
@@ -10988,17 +11002,44 @@ static size_t player_report_match_unc_host(const char *p) {
     return share != NULL ? (size_t)(share - p) : 0;
 }
 
+/* Whether p goes on with the word before it. After a JSON-escaped line break or character it does
+   not (report_bundle._PATH_BOUNDARY). */
+static bool player_report_in_word(const char *start, const char *p) {
+    if (p == start || (p - start >= 6 && player_report_match_escaped_char(p - 6) > 0)) return false;
+    char prev = p[-1];
+    bool escaped_break = p - start >= 2 && p[-2] == '\\' && (prev == 'n' || prev == 'r' || prev == 't');
+    return !escaped_break && (isalnum((unsigned char)prev) || (prev != '\0' && strchr("_.\\-", prev)));
+}
+
+/* Whether a path on Android's shared storage starts at p (report_bundle._SHARED_STORAGE). This
+   app's own folder there, by the two application IDs of android/app/build.gradle.kts, is none. */
+static bool player_report_is_shared_storage(const char *start, const char *p) {
+    static const char app[] = "Android/data/io.github.jstar269.nakagawa";
+    if (player_report_in_word(start, p)) return false;
+    if (!strncmp(p, "/storage/emulated/", 18)) {
+        p += 18;
+        if (!isdigit((unsigned char)*p)) return false;
+        while (isdigit((unsigned char)*p)) ++p;
+    } else if (!strncmp(p, "/storage/", 9)) {
+        size_t card = strcspn(p + 9, "/:\"\r\n\t");
+        if (card == 0) return false;
+        p += 9 + card;
+    } else if (!strncmp(p, "/sdcard", 7)) {
+        p += 7;
+    } else {
+        return false;
+    }
+    if (*p++ != '/') return false;
+    if (strncmp(p, app, sizeof(app) - 1u) != 0) return true;
+    p += sizeof(app) - 1u;
+    if (!strncmp(p, ".nightly", 8)) p += 8;
+    return *p != '\0' && !strchr("/\"\r\n", *p);
+}
+
 /* Matches report_bundle._OUTSIDE_PATH_START's own paths at p. */
 static size_t player_report_match_outside_start(const char *start, const char *p) {
     if (!strncmp(p, NK_DISC_DOCUMENT, sizeof(NK_DISC_DOCUMENT) - 1)) return sizeof(NK_DISC_DOCUMENT) - 1;
-    if (p > start) {
-        char prev = p[-1];
-        bool escaped_break = (p - start >= 2) && p[-2] == '\\' &&
-                             (prev == 'n' || prev == 'r' || prev == 't');
-        bool word_before = isalnum((unsigned char)prev) || prev == '_' ||
-                           prev == '.' || prev == '\\' || prev == '-';
-        if (word_before && !escaped_break) return 0;
-    }
+    if (player_report_in_word(start, p)) return 0;
     const char *cur = p;
     size_t device = player_report_match_device_prefix(cur);
     if (device > 0 && isalpha((unsigned char)cur[device]) && cur[device + 1u] == ':') {
@@ -11063,15 +11104,22 @@ static size_t player_report_match_file_suffix(const char *p) {
 
 /* Where the outside path at p ends, its drive or server ending at `body`; the rule and its
    reasons are report_bundle._outside_path_end's. */
-static const char *player_report_outside_end(const char *p, const char *body) {
+static const char *player_report_outside_end(const char *start, const char *p, const char *body) {
     const char *end = body;
-    while (*end != '\0' && (strchr("\r\n\t\"'<>|*,;", *end) == NULL ||
-                            player_report_is_apostrophe(end))) {
+    while (*end) {
+        /* The log may already have replaced a folder's name with an identity marker. */
+        if (!strncmp(end, "<user>", 6) || !strncmp(end, "<host>", 6)) {
+            end += 6;
+            continue;
+        }
+        if (strchr("\r\n\t\"'<>|*,;", *end) && !player_report_is_apostrophe(end)) break;
         /* A question mark between backslashes is the next "\\?\", and a colon after a lone letter
-           and before a slash the next drive. */
+           (which can follow a JSON escape) and before a slash the next drive. */
         if (*end == '?' && (end[-1] != '\\' || end[1] != '\\')) break;
-        if (*end == ':' && !(isalpha((unsigned char)end[-1]) && !isalnum((unsigned char)end[-2]) &&
-                             player_report_is_sep(end[1]))) break;
+        if (*end == ':' && !(isalpha((unsigned char)end[-1]) && player_report_is_sep(end[1]) &&
+                             (!isalnum((unsigned char)end[-2]) ||
+                              (end - p >= 3 && end[-3] == '\\' && strchr("nrt", end[-2]) != NULL) ||
+                              (end - p >= 7 && player_report_match_escaped_char(end - 7) > 0)))) break;
         ++end;
     }
     const char *line_end = end + strcspn(end, "\r\n\"");
@@ -11090,9 +11138,17 @@ static const char *player_report_outside_end(const char *p, const char *body) {
             ++doubled;
             continue;
         }
-        if ((*q == '"' && doubled > 0) ||
-            ((*q == 'n' || *q == 'r' || *q == 't') && doubled > 1u)) end = line_end = q - 1;
+        if (player_report_match_escaped_char(q - 1) > 0) continue; /* "\\u00fc" in a folder's name */
+        if ((*q == 'n' || *q == 'r' || *q == 't') && doubled > 1u) end = line_end = q - 1;
         break;
+    }
+    if (*end == '"') {
+        size_t run = 0;
+        while (end - run > p && end[-1 - (ptrdiff_t)run] == '\\') ++run;
+        /* After a drive alone the backslash is the drive's, unless the quote before it is escaped too. Then
+           this is a drive without a folder, which is no path, and the end is before `body`. */
+        if (run % 2u == 1u && (doubled > 0 || run > 1u || end[-2] != ':' ||
+                               (p - start >= 2 && p[-1] == '"' && p[-2] == '\\'))) line_end = --end;
     }
     const char *file_end = NULL;
     for (const char *q = body; q < end; ++q) {
@@ -11127,11 +11183,14 @@ static void player_report_redact_home(const char *in, const char *home, char *ou
 
 /* "~" for the user folder that ends at `end`, and the space or "=" its match ends in: no folder name
    does, so it parts the folder from the next path. Without it, a share there would touch the "~" and
-   look like a JSON-escaped folder below it (users_dir in report_bundle.redact_text). */
+   look like a JSON-escaped folder below it. A backslash at the end belongs to an escaped quote
+   (users_dir in report_bundle.redact_text). */
 static bool player_report_append_home(char *out, size_t out_size, size_t *used, const char *end) {
-    const char shown[2] = {'~', end[-1]};
-    return player_report_buf_append(out, out_size, used, shown,
-                                    end[-1] == ' ' || end[-1] == '=' ? 2u : 1u);
+    size_t kept = end[-1] == ' ' || end[-1] == '=' ? 1u : 0u;
+    if (kept == 0)
+        while (end[-1 - (ptrdiff_t)kept] == '\\') ++kept;
+    return player_report_buf_append(out, out_size, used, "~", 1u) &&
+           player_report_buf_append(out, out_size, used, end - kept, kept);
 }
 
 static void player_report_redact_users_dir(const char *in, char *out, size_t out_size) {
@@ -11178,6 +11237,47 @@ static void player_report_redact_posix_home(const char *in, char *out, size_t ou
     out[used] = '\0';
 }
 
+/* report_bundle._shared_storage: a line or quoted text is hidden from such a path on, since a
+   folder's name can hold nearly any character. It starts at a drive or share before it, which can
+   have a folder of that name. A reason after a file ("x.iso: no space") stays. */
+static void player_report_redact_shared_storage(const char *in, char *out, size_t out_size) {
+    size_t used = 0;
+    if (out_size == 0) return;
+    for (const char *p = in; *p != '\0';) {
+        const char *end = p + strcspn(p, "\"\r\n");
+        const char *path = p;
+        while (path < end && !player_report_is_shared_storage(in, path)) ++path;
+        if (path < end) {
+            const char *start = p;
+            while (start < path && player_report_match_outside_start(in, start) == 0) {
+                size_t below_len = player_report_match_below_home(start);
+                start += below_len > 0 ? below_len : 1u;
+            }
+            if (start < path) path = start;
+            const char *rest = NULL;
+            for (const char *q = path; q < end; ++q) {
+                size_t suffix = player_report_match_file_suffix(q);
+                if (suffix > 0) rest = q + suffix;
+            }
+            if (rest && (rest[0] != ':' || rest[1] != ' ')) rest = NULL;
+            for (const char *q = rest; q && q < end; ++q)
+                if (player_report_is_sep(*q)) {
+                    rest = NULL;
+                    break;
+                }
+            if (!rest)
+                for (rest = end; rest[-1] == '\\'; --rest) {}   /* they belong to an escaped quote */
+            if (!player_report_buf_append(out, out_size, &used, p, (size_t)(path - p)) ||
+                !player_report_buf_append(out, out_size, &used, "<path>", 6u)) break;
+            p = rest;
+        }
+        if (*end != '\0') ++end;
+        if (!player_report_buf_append(out, out_size, &used, p, (size_t)(end - p))) break;
+        p = end;
+    }
+    out[used] = '\0';
+}
+
 static void player_report_redact_outside_paths(const char *in, char *out, size_t out_size) {
     size_t used = 0;
     const char *p = in;
@@ -11198,7 +11298,15 @@ static void player_report_redact_outside_paths(const char *in, char *out, size_t
                 p += shape_len;
                 continue;
             }
-            const char *end = player_report_outside_end(p, p + start_len);
+            const char *end = player_report_outside_end(in, p, p + start_len);
+            /* A drive, or a server in JSON, with no slash after it is no path in a plain line either. After
+               a server that isn't JSON-escaped, the backslash was the slash. */
+            if (end < p + start_len && !player_report_is_sep(end[-1]) &&
+                (*p != '\\' || strncmp(p, "\\\\\\\\", 4) == 0)) {
+                if (!player_report_buf_append(out, out_size, &used, p, start_len)) break;
+                p += start_len;
+                continue;
+            }
             if (!player_report_buf_append(out, out_size, &used, "<path>", 6u)) break;
             p = end;
             continue;
@@ -11240,9 +11348,10 @@ static void player_report_redact_onedrive(const char *in, char *out, size_t out_
 /* Copy details and the report link share one redaction, following the report ZIP's
    order (tools/nk_core/report_bundle.py, redact_text): the known profile folder as
    "~", other accounts' Windows/POSIX profile shapes as "~" (generic profile names
-   such as Public kept), any remaining drive, \\?\, file:///, WSL /mnt/<letter>/ or
-   UNC path as "<path>", the company in a One Drive folder's name too, then the account name as a
-   whole word as "<user>", then the machine name as a whole word as "<host>". */
+   such as Public kept), any remaining drive, \\?\, file:///, WSL /mnt/<letter>/,
+   Android shared storage or UNC path as "<path>", the company in a One Drive folder's
+   name too, then the account name as a whole word as "<user>", then the machine name
+   as a whole word as "<host>". */
 static bool player_report_redact(const char *in, const char *profile, const char *user,
                                  const char *host, char *out, size_t out_size) {
     if (!out || out_size == 0) return false;
@@ -11266,15 +11375,19 @@ static bool player_report_redact(const char *in, const char *profile, const char
     const int longer = homes.length[1] > homes.length[0];
     player_report_redact_home(buf_b, homes.length[longer] ? homes.text[longer] : NULL, buf_a, cap);
     player_report_redact_home(buf_a, homes.length[!longer] ? homes.text[!longer] : NULL, buf_b, cap);
-    player_report_redact_users_dir(buf_b, buf_a, cap);
-    player_report_redact_posix_home(buf_a, buf_b, cap);
+    /* Before Users can turn a folder on shared storage into "~". */
+    player_report_redact_shared_storage(buf_b, buf_a, cap);
+    player_report_redact_users_dir(buf_a, buf_b, cap);
+    player_report_redact_posix_home(buf_b, buf_a, cap);
+    /* Again, as "~" ends the word that a profile folder's name was. */
+    player_report_redact_shared_storage(buf_a, buf_b, cap);
     player_report_redact_outside_paths(buf_b, buf_a, cap);
     player_report_redact_onedrive(buf_a, buf_b, cap);
     (void)player_dev_log_redact(buf_b, NULL, user, buf_a, cap);
-    (void)player_redact_whole_word(buf_a, host, "<host>", out, out_size);
+    bool fits = player_redact_whole_word(buf_a, host, "<host>", out, out_size);
     free(buf_a);
     free(buf_b);
-    return true;
+    return fits;
 }
 
 /* The report being written: each quoted value is redacted on its own, so the report's own
@@ -11475,24 +11588,39 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
     return strlen(out);
 }
 
+bool player_report_log_line(const PlayerApp *app, size_t index, char *out, size_t out_size) {
+    PlayerUserIdentity identity;
+    const char *profile, *user, *host;
+    player_dev_log_identity(&identity, &profile, &user, &host);
+    return index < player_dev_log_count(app) &&
+           player_report_redact(player_dev_log_line(app, index), profile, user, host, out, out_size);
+}
+
 size_t player_app_format_log_report(const PlayerApp *app, const char *version,
                                     char *out, size_t out_size) {
+    static const char heading[] = "Latest log lines:\n";
     size_t used = player_app_format_error_report(app, version, out, out_size);
     const size_t count = player_dev_log_count(app);
-    size_t first = count, room;
-    if (used == 0u || count == 0u) return used;
-    player_report_append(out, out_size, &used, "", "Latest log lines:");
-    room = out_size - used - 1u;
-    while (first > 0u && count - first < PLAYER_LOG_REPORT_LINES) {
-        const size_t length = strlen(player_dev_log_line(app, first - 1u)) + 3u;
-        if (length > room) break;
-        room -= length;
-        --first;
+    if (!used || !count || out_size - used < sizeof(heading)) return used;
+
+    /* Build backwards in the spare room so each line is redacted just once. */
+    const size_t start = used + sizeof(heading) - 1u;
+    size_t first = out_size - 1u;
+    for (size_t i = 0; i < count && i < PLAYER_LOG_REPORT_LINES; ++i) {
+        char shown[PLAYER_LOG_REPORT_LINE_MAX];
+        if (!player_report_log_line(app, count - 1u - i, shown, sizeof(shown))) break;
+        size_t length = strlen(shown);
+        if (length + 3u > first - start) break;
+        first -= length + 3u;
+        memcpy(out + first, "  ", 2u);
+        memcpy(out + first + 2u, shown, length);
+        out[first + 2u + length] = '\n';
     }
-    for (; first < count; ++first) {
-        player_report_append(out, out_size, &used, "  ", player_dev_log_line(app, first));
-    }
-    return used;
+    if (first == out_size - 1u) return used;
+    memcpy(out + used, heading, sizeof(heading) - 1u);
+    out[out_size - 1u] = '\0';
+    memmove(out + start, out + first, out_size - first);
+    return start + (out_size - first - 1u);
 }
 
 /* ---- Report this game -------------------------------------------------------

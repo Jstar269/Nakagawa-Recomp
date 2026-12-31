@@ -3377,6 +3377,16 @@ static void test_log_report_has_the_newest_lines(void) {
     static char report[PLAYER_ERROR_DETAILS_MAX + 4096 +
                        PLAYER_LOG_REPORT_LINES * (PLAYER_DEV_LOG_LINE_MAX + 3u)];
     char small[400], line[64];
+    const bool windows = nk_platform_host_kind() == NK_HOST_WINDOWS;
+    const char *vars[] = {windows ? "USERNAME" : "USER", windows ? "COMPUTERNAME" : "HOSTNAME",
+                          windows ? "USERPROFILE" : "HOME"};
+    const char *values[] = {"Alex", "FixtureBox", "/srv/fixture-profile"};
+    bool had[3];
+    char *saved[3];
+    for (size_t i = 0; i < 3; ++i) {
+        saved[i] = capture_environment_value(vars[i], &had[i]);
+        native_test_set_env(vars[i], values[i]);
+    }
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
     assert(app);
     nk_library_init(&app->library);
@@ -3397,6 +3407,40 @@ static void test_log_report_has_the_newest_lines(void) {
     assert(length == strlen(small) && length < sizeof(small) && small[length - 1u] == '\n');
     snprintf(line, sizeof(line), "%s\n", newest);
     assert(strstr(small, line) && !strstr(small, oldest));
+
+    player_dev_log_add(app, "test", "/storage/emulated/0/Android/data/io.github.jstar269.nakagawa/files/x.log");
+    player_dev_log_add(app, "test", "drive D:\\Alex\\Morgan\\x.zip");
+    player_dev_log_add(app, "test", "shared /sdcard/Alex/Morgan/Save.zip");
+    player_dev_log_add(app, "test", "card /storage/ABCD-1234/Morgan/Backups/x.zip");
+    length = player_app_format_log_report(app, "v9.9", report, sizeof(report));
+    assert(length == strlen(report) && !strstr(report, "Morgan"));
+    assert(strstr(report, "  [test] /storage/emulated/0/Android/data/io.github.jstar269.nakagawa/files/x.log\n"
+                          "  [test] drive <path>\n  [test] shared <path>\n  [test] card <path>\n"));
+
+    size_t shared = player_dev_log_count(app) - 2u;
+    assert(strstr(player_dev_log_line(app, shared), "<user>/Morgan"));
+    assert(player_report_log_line(app, shared, line, sizeof(line)));
+    assert(!strcmp(line, "[test] shared <path>"));
+    assert(!player_report_log_line(app, shared, line, 4u));
+
+    /* Just enough for the newest line after redaction, then one byte short. */
+    const char tail[] = "Latest log lines:\n  [test] card <path>\n";
+    size_t base = player_app_format_error_report(app, "v9.9", report, sizeof(report));
+    size_t capacity = base + sizeof(tail);
+    assert(base && capacity <= sizeof(small));
+    length = player_app_format_log_report(app, "v9.9", small, capacity);
+    assert(length == capacity - 1u && !memcmp(small, report, base));
+    assert(strcmp(small + base, tail) == 0);
+    length = player_app_format_log_report(app, "v9.9", small, capacity - 1u);
+    assert(length == base && small[base] == '\0' && !memcmp(small, report, base));
+    length = player_app_format_log_report(app, "v9.9", small, base + sizeof("Latest log lines:\n"));
+    assert(length == base && !strcmp(small, report));
+    length = player_app_format_log_report(app, "v9.9", small, 8u);
+    assert(length == 7u && !strncmp(small, report, length) && small[length] == '\0');
+    for (size_t i = 0; i < 3; ++i) {
+        restore_environment_value(vars[i], saved[i], had[i]);
+        free(saved[i]);
+    }
     free(app);
     printf("[PLAYER_STATE_TEST] the log report holds the newest lines PASS\n");
 }
@@ -3752,6 +3796,85 @@ static const struct {
     const char *text;
     const char *expected;
 } k_report_path_vectors[] = {
+    /* Android shared storage, except the app's own folder at the root. */
+    {"", "Alex", "", "/sdcard/Alex/Morgan/Save.zip", "<path>"},
+    {"", "Alex", "", "D:\\Alex\\Morgan\\x.zip", "<path>"},
+    {"", "", "", "/sdcard/<user>/Morgan/Save.zip", "<path>"},
+    {"", "", "", "D:\\<user>\\Morgan\\x.zip", "<path>"},
+    {"", "", "", "/sdcard/<host>/Morgan/x.zip", "<path>"},
+    {"", "", "", "D:\\<host>\\Morgan\\x.zip", "<path>"},
+    {"", "", "", "/sdcard/@U/Taylor/Morgan/x.zip", "<path>"},
+    {"", "", "", "/sdcard/Family, Morgan/x.iso", "<path>"},
+    {"", "", "", "/sdcard/Family, Friends' saves/Morgan/x.iso", "<path>"},
+    {"", "", "", "opened '/sdcard/Family, Morgan/x.iso' failed at 1/2", "opened '<path>"},
+    {"", "", "", "/sdcard/Friends' saves/Morgan/x.zip", "<path>"},
+    {"", "", "", "/storage/My Card/Morgan/x.zip", "<path>"},
+    {"", "", "", "/storage/\u5c71/Morgan/x.zip", "<path>"},
+    {"", "", "", "open '/sdcard/Family, Morgan/x.iso' then '/storage/My Card/x.zip' now",
+     "open '<path>"},
+    {"", "", "", "\"/sdcard/Friends' saves/Morgan/x.zip\" failed", "\"<path>\" failed"},
+    {"", "", "", "/sdcard/one.iso, /storage/My Card/two.zip failed", "<path>"},
+    {"", "", "", "/sdcard/one.iso and /sdcard/two.zip", "<path>"},
+    {"", "", "", "/sdcard/Android/data/Morgan/x", "<path>"},
+    {"", "", "", "/sdcard/Android/data/io.github.jstar269.nakagawa.more/x", "<path>"},
+    {"", "", "", "/sdcard/Android/data/io.github.jstar269.nakagawa.nightly2/x", "<path>"},
+    {"", "", "", "/sdcard/Android/data/io.github.jstar269.nakagawa.nightly/files/x",
+     "/sdcard/Android/data/io.github.jstar269.nakagawa.nightly/files/x"},
+    {"", "", "", "/sdcard/x.\u0130so failed", "<path>"},
+    {"", "", "", "D:\\x.iso then x.\u0130so failed", "<path> then x.\u0130so failed"},
+    {"", "", "", "disc=/nk-disc/Morgan/x.iso", "disc=<path>"},
+    {"", "", "", "\u30d5\u30a1\u30a4\u30eb\uff1a/sdcard/Morgan/x.iso", "\u30d5\u30a1\u30a4\u30eb\uff1a<path>"},
+    {"", "", "", "open \u201c/storage/card/Morgan/game.iso\u201d", "open \u201c<path>"},
+    {"", "", "", "url='https://host/';file='/sdcard/Morgan/x.iso'", "url='https://host/';file='<path>"},
+    {"", "", "", "['https://host/','/sdcard/Morgan/x.iso']", "['https://host/','<path>"},
+    {"", "", "", "open \"/sdcard/Download/Family, Morgan.iso\" failed", "open \"<path>\" failed"},
+    {"", "", "", "open \"/sdcard/Game.iso (Morgan).zso\" failed", "open \"<path>\" failed"},
+    {"", "", "", "/storage/card/Save.zip (Morgan)", "<path>"},
+    {"", "", "", "/sdcard/x.iso: no space left (28)", "<path>: no space left (28)"},
+    {"", "", "", "/sdcard/x.iso, retry 1/2", "<path>"},
+    {"", "", "", "/sdcard/Family/x.iso Morgan.zip", "<path>"},
+    {"", "", "", "/sdcard/Family.isolated Morgan", "<path>"},
+    {"", "", "", "/sdcard/x.iso to D:\\Morgan\\y.zip", "<path>"},
+    {"", "", "", "D:\\Morgan\\y.zip to /sdcard/Morgan", "<path>"},
+    {"", "", "", "D:/Backups/Game.iso (Morgan)/sdcard/save.zip", "<path>"},
+    {"", "", "", "\\\\\u00c9mile/sdcard/PSP/disc.iso", "<path>"},
+    {"", "", "", "err\\n/sdcard/Morgan/x.iso failed", "err\\n<path>"},
+    {"", "", "", "{\"log\":\"open\\u00a0/storage/card/Morgan/Save.zip\"}", "{\"log\":\"open\\u00a0<path>\"}"},
+    {"", "", "", "{\"log\":\"open\\uff1aD:\\\\Morgan\\\\Save.zip\"}", "{\"log\":\"open\\uff1a<path>\"}"},
+    {"", "", "", "{\"log\":\"D:/a.jsonl\\u201cE:/Morgan/Save.zip\"}", "{\"log\":\"<path>\"}"},
+    {"", "", "", "D:/a.jsonl now\\tE:/Morgan/Save.zip", "<path>"},
+    {"", "", "", "{\"log\":\"open \\\"D:/a.jsonl\\u201cE:/Morgan/Save.zip\\\" failed\"}",
+     "{\"log\":\"open \\\"<path>\\\" failed\"}"},
+    {"", "", "", "{\"log\":\"open \\\"D:/Morgan/Save.zip\\\" failed\"}",
+     "{\"log\":\"open \\\"<path>\\\" failed\"}"},
+    {"", "", "", "{\"log\":\"in \\\"/@H/Taylor\\\"\"}", "{\"log\":\"in \\\"~\\\"\"}"},
+    {"", "", "", "{\"log\":\"drive \\\"D:\\\" is full\"}", "{\"log\":\"drive \\\"D:\\\" is full\"}"},
+    {"", "", "", "{\"log\":\"\\\"\\\\\\\\NAS\\\\@U\\\\Taylor\\\\Desktop\\\" failed\"}", "{\"log\":\"\\\"<path>\\\" failed\"}"},
+    {"", "", "", "{\"log\":\"open\\u00a0D:\\\\Games\\\\PSP\\nC:\\\\@U\\\\Taylor (Morgan)\\\\Desktop\"}",
+     "{\"log\":\"open\\u00a0<path>\\n~\\\\Desktop\"}"},
+    {"", "", "", "D:\\Games to C:\\@U\\Taylor (Morgan)\\Desktop", "<path>"},
+    {"", "", "", "C:\\@U\\Taylor (Morgan)\\Desktop (1)", "~\\Desktop (1)"},
+    {"", "", "", "(C:\\@U\\Taylor) in /@H/Taylor [Morgan]/x", "(~) in ~/x"},
+    {"", "", "", "D:\\@U\\(Archive)\\Morgan Smith\\PSP\\SAVEDATA\\SVB01883DATA00", "<path>"},
+    {"", "", "", "C:\\@U\\Taylor (\\\\Morgan-PC\\Backups\\Save.zip)", "~ (<path>"},
+    {"", "", "", "/@H/Taylor (/@H/Morgan/x)", "~ (~/x)"},
+    {"", "", "", "open \"\\\\Morgan-PC\\\" failed", "open \"<path>\\\" failed"},
+    {"", "", "", "/@H/Taylor/storage/shared/Morgan/save.zip", "~<path>"},
+    {"", "", "", "C:/@U/Taylor/sdcard/PSP/Morgan.iso", "~<path>"},
+    {"", "", "", "mount '/storage/card' failed; see https://example.invalid/docs",
+     "mount '/storage/card' failed; see https://example.invalid/docs"},
+    {"", "", "", "{\"log\":\"open \\\"/sdcard/Morgan/x\\\" failed\"}", "{\"log\":\"open \\\"<path>\\\" failed\"}"},
+    {"", "", "", "from /storage/ABCD-1234/Morgan/Save 1.zip failed", "from <path>"},
+    {"", "", "", "/storage/emulated/12/Morgan/x", "<path>"},
+    {"", "", "", "{\"log\":\"open /sdcard/Morgan/x\"}", "{\"log\":\"open <path>\"}"},
+    {"", "", "", "/storage/emulated/0/Android/data/io.github.jstar269.nakagawa/files/x",
+     "/storage/emulated/0/Android/data/io.github.jstar269.nakagawa/files/x"},
+    {"", "", "", "/storage/card/Android/data/io.github.jstar269.nakagawa/x, /sdcard/Morgan/y",
+     "/storage/card/Android/data/io.github.jstar269.nakagawa/x, <path>"},
+    {"", "", "", "/sdcard/Morgan/Android/data/io.github.jstar269.nakagawa/files/x", "<path>"},
+    {"", "", "", "/sdcard/Android/data/Morgan Saves/x", "<path>"},
+    {"", "", "", "Game/storage/card/x at 0x08801234, see https://example.invalid/sdcard/x",
+     "Game/storage/card/x at 0x08801234, see https://example.invalid/sdcard/x"},
     /* The folders below the user folder stay, in each spelling of it. */
     {"C:\\@U\\Synth", "Synth", "",
      "at C:\\@U\\Synth\\AppData\\Local\\x",
@@ -4199,6 +4322,15 @@ static void test_report_this_game(void) {
             assert(strstr(url, "Morgan") == NULL && strstr(url, "morgan") == NULL);
             assert(strstr(url, "Vale") == NULL && strstr(url, "vale") == NULL);
             assert(strstr(url, "%3Cpath%3E") != NULL);
+
+            outside_link.title_name = "Game/storage/card/x";
+            outside_link.problem = "0x08801234 at /storage/emulated/10/Morgan/x.iso failed";
+            assert(player_report_discussion_url(&outside_link, RP_HOME, user, NULL,
+                                                url, sizeof(url)));
+            assert(report_query_value(url, "title", value, sizeof(value)));
+            assert(strstr(value, "Game/storage/card/x") && strstr(value, "0x08801234 at <path>") &&
+                   !strstr(value, "failed"));
+            assert(!strstr(url, "Morgan"));
 
             /* #4489: machine name redaction matches report_bundle.redact_text: replaced as a
                whole word with <host> after the account name pass, leaving words that merely
