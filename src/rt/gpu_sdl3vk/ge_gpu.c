@@ -6728,13 +6728,9 @@ static Target *target_acquire(void) {
     return t;
 }
 
-/* A colour draw, display or copy needs the depth words in its rows first.
- * Include queued depth even when the batch draws its colour elsewhere. */
-static int depth_before_colour(const VramBox *b) {
-    if (b->x0 >= b->x1 || b->y0 >= b->y1 || key_is_ram(b->fba)) return 1;
-    const uint32_t first = key_addr((uint32_t)b->fba) + (uint32_t)(b->y0 * b->row + b->x0 * b->bpp);
-    const uint32_t bytes = (uint32_t)((b->y1 - b->y0 - 1) * b->row + (b->x1 - b->x0) * b->bpp);
-    if (s_nbatch && s_cur && depth_span_overlaps(s_cur->dep, first, bytes)) {
+/* Write older depth before colour or another depth surface takes these bytes. */
+static int depth_before_span(uint32_t first, uint32_t bytes, const DepthEnt *own) {
+    if (s_nbatch && s_cur && s_cur->dep != own && depth_span_overlaps(s_cur->dep, first, bytes)) {
         for (uint32_t i = 0; i < s_nbatch; i++)
             if (batch_moves_depth(&s_batch[i])) {
                 if (!submit_pending()) return 0;
@@ -6743,9 +6739,16 @@ static int depth_before_colour(const VramBox *b) {
     }
     for (int i = 0; i < MAX_DEP; i++) {
         DepthEnt *d = &s_deps[i];
-        if (depth_owes_span(d, first, bytes) && !depth_readback_rows(d, 0, FB_H, DEPTH_RB_REST, 0u)) return 0;
+        if (d != own && depth_owes_span(d, first, bytes) && !depth_readback_rows(d, 0, FB_H, DEPTH_RB_REST, 0u)) return 0;
     }
     return 1;
+}
+
+static int depth_before_colour(const VramBox *b) {
+    if (b->x0 >= b->x1 || b->y0 >= b->y1 || key_is_ram(b->fba)) return 1;
+    const uint32_t first = key_addr((uint32_t)b->fba) + (uint32_t)(b->y0 * b->row + b->x0 * b->bpp);
+    const uint32_t bytes = (uint32_t)((b->y1 - b->y0 - 1) * b->row + (b->x1 - b->x0) * b->bpp);
+    return depth_before_span(first, bytes, NULL);
 }
 
 /* A new depth image reads guest VRAM in depth_acquire. A reused one also
@@ -6755,6 +6758,7 @@ static int colour_before_depth(uint32_t zba, uint32_t stride) {
         DepthEnt *d = &s_deps[i];
         if (!d->used || d->zba != zba || d->zstride != stride) continue;
         const uint32_t lo = d->first - 0x04000000u, hi = d->end - 0x04000000u;
+        if (!depth_before_span(d->first, hi - lo, d)) return 0;
         if (s_nbatch && s_cur && s_cur->fba < hi && lo < s_cur->fba + tgt_span_bytes(s_cur) &&
             !submit_pending()) return 0;
         for (int j = 0; j < MAX_TGT; j++)
@@ -6792,12 +6796,14 @@ static int begin_target(void) {
     }
     const VramBox colour = vram_box(fba, stride, s_ge->fbfmt, 0, 0, FB_W, FB_H);
     if (!depth_before_colour(&colour)) return 0;
-    if ((s_ge->clear ? (s_ge->clear_mode & 0x400u) != 0 : s_ge->ztest_enable) &&
-        !colour_before_depth(zba, zstride)) return 0;
-    /* A depth buffer about to be loaded from guest VRAM needs what another one owes its bytes. */
-    for (int i = 0; i < MAX_DEP; i++)
-        if (s_deps[i].used && s_deps[i].cpu_dirty && s_deps[i].zba == zba && s_deps[i].zstride == zstride &&
-            !depth_finish_partial(s_deps[i].first, s_deps[i].end - s_deps[i].first, &s_deps[i])) return 0;
+    if (s_ge->clear ? (s_ge->clear_mode & 0x400u) != 0 : s_ge->ztest_enable) {
+        if (!colour_before_depth(zba, zstride)) return 0;
+    } else {
+        /* Even an unused attachment can need a reload. */
+        for (int i = 0; i < MAX_DEP; i++)
+            if (s_deps[i].used && s_deps[i].cpu_dirty && s_deps[i].zba == zba && s_deps[i].zstride == zstride &&
+                !depth_finish_partial(s_deps[i].first, s_deps[i].end - s_deps[i].first, &s_deps[i])) return 0;
+    }
     if (s_cur && s_cur->used && s_cur->fba == fba &&
         s_cur->fmt == (s_ge->fbfmt & 3) && s_cur->stride == stride && s_cur->gpu_valid &&
         s_cur->dep && s_cur->dep->zba == zba && s_cur->dep->zstride == zstride) {

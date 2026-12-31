@@ -9547,13 +9547,20 @@ static int pri_clear(uint32_t base, uint8_t *out) {
     return 1;
 }
 
-/* #6088, unchanged outside PSP-GE-EXACT-008. At pixels 1 and 10 of 12,
+/* PSP-3000 6.61, ge-texel-edges (#6244). At pixels 1 and 10 of 12,
  * 8 texels land on 1 and 7. Keep one axis on those ties when moving the other.
  * Set the unused linear filter so the sampled texel still has a number. */
-static int pri_picture_unchanged(uint32_t base) {
-    enum { MAG, MINIFY, MIP, X, Y, U, V, TURN, SKEW_X, SKEW_Y, SKEW_U, SKEW_V, FLAT_U, FLAT_V };
+static int pri_picture_edges(uint32_t base) {
+    enum { MAG, MINIFY, MIP, X, Y, U, V, TURN, SKEW_X, SKEW_Y, SKEW_U, SKEW_V, FLAT_U, FLAT_V, REGION, AUTO };
     static const char *const names[] = {
-        "mag", "min", "mip", "x", "y", "u", "v", "turn", "skew-x", "skew-y", "skew-u", "skew-v", "flat-u", "flat-v"
+        "mag", "min", "mip", "x", "y", "u", "v", "turn", "skew-x", "skew-y", "skew-u", "skew-v", "flat-u", "flat-v", "region", "auto"
+    };
+    /* The eleven pixels in #6244, including the three mirrored ones. */
+    static const struct { unsigned x, y, uv; } edge[] = {
+        [MAG] = {14,9,0x0910}, [MINIFY] = {10,9,0x0809}, [MIP] = {10,9,0x0809},
+        [REGION] = {6,9,0x0809}, [X] = {8,9,0x0808}, [Y] = {42,11,0x0d09},
+        [U] = {10,9,0x0809}, [V] = {42,10,0x0e09}, [TURN] = {10,9,0x0e08},
+        [SKEW_U] = {10,9,0x0809}, [SKEW_V] = {42,10,0x0f09},
     };
     /* Through lists always supply rw = 1. Exercise the guard at its own boundary. */
     GeState g = {0};
@@ -9564,37 +9571,43 @@ static int pri_picture_unchanged(uint32_t base) {
     const int accepted = ge_picture_triangle(&g, &a, &b, &c) || ge_picture_triangle(&g, &b, &c, &a) ||
                          ge_picture_triangle(&g, &c, &a, &b);
     if (accepted) {
-        fprintf(stderr, "picture unchanged: accepted rw = 0.5\n");
+        fprintf(stderr, "picture edges: accepted rw = 0.5\n");
         return 0;
     }
     uint32_t *tex = (uint32_t *)SR_HOST(CTP_TEX);
     for (unsigned i = 0; i < 4096; i++) tex[i] = (i & 63u) | (i >> 6) << 8;
     const GeGpuFbDescriptor desc = { .addr = base, .format = 3, .stride = 64, .width = 64, .height = 32 };
     int ok = 1;
-    for (int k = MAG; k <= FLAT_V; k++) {
+    for (int form = 0; form < 3; form++) for (int k = MAG; k <= AUTO; k++) {
+        const int sprite = form == 1, other = form == 2;
+        if (sprite && k >= TURN) continue;
+        if (other && k != SKEW_X && k != SKEW_U) continue;
+        const int mip = k == MIP || k == AUTO;
         const int t = k == MAG ? 16 : 8;
-        const unsigned filter = k == MAG ? 0x100 : k == MINIFY ? 1 : k == MIP ? 4 : 0;
+        const unsigned filter = k == MAG ? 0x100 : k == MINIFY ? 1 : mip ? 4 : 0;
         PriList p;
         pri_begin(&p, base, 0);
         StpList *l = &p.l;
+        stp_emit(l, 0x15, k == REGION ? 4 : 0);
         stp_emit(l, 0x9D, 0x040040); stp_emit(l, 0xD5, (31 << 10) | 63);
         stp_emit(l, 0xA0, CTP_TEX & 0xFFFFFFu); stp_emit(l, 0xA8, 0x080040); stp_emit(l, 0xB8, 0x606);
         stp_emit(l, 0xA1, CTP_TEX & 0xFFFFFFu); stp_emit(l, 0xA9, 0x080040); stp_emit(l, 0xB9, 0x505);
-        stp_emit(l, 0xC0, 0); stp_emit(l, 0xC2, k == MIP ? 1 << 16 : 0); stp_emit(l, 0xC3, 3);
-        stp_emit(l, 0xC6, filter); stp_emit(l, 0xC7, 0x101); stp_emit(l, 0xC8, 1);
+        stp_emit(l, 0xC0, 0); stp_emit(l, 0xC2, mip ? 1 << 16 : 0); stp_emit(l, 0xC3, 3);
+        stp_emit(l, 0xC6, filter); stp_emit(l, 0xC7, 0x101); stp_emit(l, 0xC8, k != AUTO);
         stp_emit(l, 0xC9, 3); stp_emit(l, 0xCB, 0); stp_emit(l, 0x1E, 1);
         for (int mirror = 0; mirror < 2; mirror++) {
             const uint32_t at = p.vaddr;
             for (int i = 0; i < 4; i++) {
-                const int r = i & 1, d = i >> 1;
+                if (sprite && (i == 1 || i == 2)) continue;
+                const int r = (i & 1) ^ other, d = i >> 1;
                 const float x = 8 + 24 * mirror + 12 * r + (k == X ? 0.25f : k == SKEW_X ? d : 0);
                 const float y = 8 + 12 * d + (k == Y ? 0.25f : k == SKEW_Y ? r : 0);
                 const int col = mirror ^ (k == TURN ? d : r), row = mirror ^ (k == TURN ? 1 - r : d);
-                const float u = 32 + (k == FLAT_U ? 0 : t * col) + (k == U ? 0.25f : k == SKEW_U ? d : 0);
-                const float v = 32 + (k == FLAT_V ? 0 : t * row) + (k == V ? 0.25f : k == SKEW_V ? r : 0);
+                const float u = 8 + (k == FLAT_U ? 0 : t * col) + (k == U ? 0.25f : k == SKEW_U ? d : 0);
+                const float v = 8 + (k == FLAT_V ? 0 : t * row) + (k == V ? 0.25f : k == SKEW_V ? r : 0);
                 pri_vtx(&p, 0, u, v, x, y);
             }
-            pri_prim(&p, 4, 4, at);
+            pri_prim(&p, sprite ? 6 : 4, sprite ? 2 : 4, at);
         }
         stp_end(l);
         uint32_t ref[64 * 32];
@@ -9605,30 +9618,50 @@ static int pri_picture_unchanged(uint32_t base) {
             sr_gpu_vram_dirty(base, sizeof ref);
             ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
             if (ge_run_list(0x08040000u, 0) != 0) {
-                fprintf(stderr, "picture unchanged %s: list failed\n", names[k]);
+                fprintf(stderr, "picture edges %s: list failed\n", names[k]);
                 ok = 0;
             }
             if (!gpu) memcpy(ref, SR_HOST(base), sizeof ref);
         }
-        if (gegpu_sync_guest_fb(&desc) != GEGPU_SYNC_OK || s_replay_stats.fallback_prims != fell) {
-            fprintf(stderr, "picture unchanged %s: GPU draw failed\n", names[k]);
+        /* A nonzero region moves pixels in ge.c (#5717), including on the GPU route. */
+        const int sync = gegpu_sync_guest_fb(&desc);
+        if (sync != (k == REGION ? GEGPU_SYNC_NO_TARGET : GEGPU_SYNC_OK) ||
+            s_replay_stats.fallback_prims - fell != (k == REGION ? 4u : 0u)) {
+            fprintf(stderr, "picture edges %s: GPU draw failed\n", names[k]);
             return 0;
         }
         for (int i = 0; i < 64 * 32; i++) {
             const uint32_t got = MEM_R32(base + 4 * i);
             if (got == ref[i]) continue;
-            fprintf(stderr, "picture unchanged %s (%d,%d): GPU %08x ge.c %08x\n", names[k], i % 64, i / 64, got, ref[i]);
+            fprintf(stderr, "picture edges %s (%d,%d): GPU %08x ge.c %08x\n", names[k], i % 64, i / 64, got, ref[i]);
             ok = 0;
             break;
         }
+        if (other) {
+            /* Bottom edge with the top corner directly over its left end or to its left. */
+            if ((MEM_R32(base + (64 * 15 + 10) * 4) >> 8 & 255) != 12) {
+                fprintf(stderr, "picture edges %s: wrong start on the other diagonal\n", names[k]);
+                ok = 0;
+            }
+            continue;
+        }
+        if (k < (int)(sizeof edge / sizeof edge[0]) && edge[k].uv &&
+            (MEM_R32(base + (64 * edge[k].y + edge[k].x) * 4) & 0xffffffu) != edge[k].uv) {
+            fprintf(stderr, "picture edges %s form %d: wrong PSP texel\n", names[k], form);
+            ok = 0;
+        }
         for (int mirror = 0; mirror < 2; mirror++) for (int j = 0; j < 2; j++) {
-            const int x = 9 + 24 * mirror + 9 * j, y = 9 + 9 * j;
-            const unsigned n = 32 + (mirror ^ j ? 7 : 1) * (t / 8);
-            const unsigned u = k == FLAT_U ? 32 : n - ((k == X || k == SKEW_X) && !mirror);
-            const unsigned v = k == FLAT_V ? 32 : k == TURN ? 72 - n : n - ((k == Y || k == SKEW_Y) && !mirror);
+            const int x = 9 + 24 * mirror + 9 * j - (k == REGION ? 4 : 0), y = 9 + 9 * j;
+            const unsigned n = 8 + (mirror ^ j ? 7 : 1) * (t / 8);
+            /* The lower triangle steps up from the bottom left, or left from the top right for skew-y. */
+            const unsigned across = n - !mirror, down = sprite ? across : n - (mirror ^ !j);
+            const unsigned u = k == FLAT_U ? 8 : k == TURN ? down : k == U || k == SKEW_U ? n :
+                               k == SKEW_Y ? down : across;
+            const unsigned v = k == FLAT_V ? 8 : k == TURN ? 24 - n - mirror : k == V || k == SKEW_V ? n :
+                               k == Y || k == SKEW_Y ? across : down;
             const uint32_t got = MEM_R32(base + (64 * y + x) * 4) & 0xFFFFFFu;
             if (got != (u | (v << 8))) {
-                fprintf(stderr, "picture unchanged %s (%d,%d): %06x want (%u,%u)\n", names[k], x, y, got, u, v);
+                fprintf(stderr, "picture edges %s (%d,%d): %06x want (%u,%u)\n", names[k], x, y, got, u, v);
                 ok = 0;
             }
         }
@@ -9764,7 +9797,7 @@ static int coherence_run_primitives(void) {
     int ok = out[0] && out[1];
     const GeState saved = *s_ge;
     if (ok) ok = pri_clear(base, out[1]);
-    if (ok && s_scale == 1) ok = pri_picture_unchanged(base);
+    if (ok && s_scale == 1) ok = pri_picture_edges(base);
     unsigned lists = 0, marks = 0, edges = 0;
     for (unsigned c = 0; ok && c < 2u * (unsigned)(sizeof scenes / sizeof scenes[0]); c++) {
         const char *name = scenes[c / 2u].name, *mode = c & 1u ? "transform" : "through";
@@ -10418,6 +10451,11 @@ static int txc_cell(const char *name, const TxcCell *c, uint8_t *gpu, uint8_t *s
 }
 
 static int txc_run(const char *name, const TxcCell *cells, unsigned n, const char *what) {
+    if (s_scale > 1) {
+        printf("gpu coherence selftest: SKIP %-22s scale=%d (NOT_RUN): readback samples the top left, "
+               "ge.c samples the centre\n", name, s_scale);
+        return 1;
+    }
     const uint32_t bytes = FB_W * FB_H * 4u;
     uint8_t *gpu = (uint8_t *)malloc(bytes), *sw = (uint8_t *)malloc(bytes);
     GeState saved = *s_ge;
@@ -19326,7 +19364,7 @@ static int coherence_run_twin_key(void) {
  * The edge stays on a plateau across a Q device pixel's run of columns and climbs one Q device
  * pixel, 4 device rows, in a ramp of the 4 columns where the filter blends two Q device columns:
  * so every ramp rises exactly 4 rows at 1x, 2x and 4x. (At 3x a device texel is 16/3 sixteenths,
- * the ramps are uneven, and the recipe does not run this case there.) Decoded at 1x, a Q texel is
+ * so a ramp can have a flat column inside it.) Decoded at 1x, a Q texel is
  * 4S device pixels and the same climb is 4S rows (16 at 4x), here split in uneven ramps (1, 13
  * and 2 rows at 4x).
  * The case asserts that every ramp rises exactly 4 rows and that there are about 10 * S of them
@@ -19351,10 +19389,10 @@ typedef struct { uint32_t steps, minjump, maxjump, bad, bad_x, y_first, y_last; 
  * edge climbs in ramps: runs of neighbouring columns where it rises, between plateaus where it
  * does not. Count the ramps (steps) and measure the smallest and largest total rise of one. */
 static void rtt_scan_edge(const uint32_t *img, uint32_t w, uint32_t h, uint32_t x0, uint32_t x1,
-                          uint32_t ylo, uint32_t yhi, RttEdge *e) {
+                          uint32_t ylo, uint32_t yhi, int thirds, RttEdge *e) {
     memset(e, 0, sizeof(*e));
     e->minjump = 0xFFFFFFFFu;
-    uint32_t prev = 0, run = 0;
+    uint32_t prev = 0, run = 0, start = 0;
     for (uint32_t x = x0; x < x1; x++) {
         uint32_t y = 0;
         while (y < h && !RTT_LIT(img[(size_t)y * w + x])) y++;
@@ -19363,13 +19401,17 @@ static void rtt_scan_edge(const uint32_t *img, uint32_t w, uint32_t h, uint32_t 
         if (bad && !e->bad++) e->bad_x = x;
         if (x == x0) e->y_first = y;
         if (x > x0 && y < prev && !e->bad++) e->bad_x = x;
-        if (x > x0 && y > prev) {
-            run += y - prev;
-        } else if (run) {
+        /* At 3x the snap to sixteenths can split one rise across the four columns
+         * blending the same two Q columns. Still check every column and the whole rise. */
+        if (run && (thirds ? x - start >= 4u : y == prev)) {
             e->steps++;
             if (run < e->minjump) e->minjump = run;
             if (run > e->maxjump) e->maxjump = run;
             run = 0;
+        }
+        if (x > x0 && y > prev) {
+            if (!run) start = x;
+            run += y - prev;
         }
         prev = y;
         e->y_last = y;
@@ -19533,8 +19575,8 @@ static int coherence_run_rtt_scale_at(int offset) {
     if (ok) {
         /* Columns 4 to 507 of 512, away from the sprite's first and last pixel; the edge sits in
          * guest rows 120..160 (Q rows 30..40 at 4x), 4 either side allowed. */
-        rtt_scan_edge(dev, w, h, 4u * s, 508u * s, 116u * s, 164u * s, &e);
-        rtt_scan_edge(sw_m, mstride, FB_H, 4u, 480u, 116u, 164u, &esw);
+        rtt_scan_edge(dev, w, h, 4u * s, 508u * s, 116u * s, 164u * s, s == 3u, &e);
+        rtt_scan_edge(sw_m, mstride, FB_H, 4u, 480u, 116u, 164u, 0, &esw);
         /* Q rises 10 rows over its 128 columns: over columns 4S..508S of M (Q columns 1..127 of 128)
          * that is 10 * 126 / 128 Q guest rows, each S Q device rows, each one step. */
         steps_want = (10u * 126u * s) / 128u;
@@ -21303,7 +21345,7 @@ static void rrr_picture(uint32_t pic, uint32_t *base, uint32_t *stride, uint32_t
     *base = place[pic]; *stride = pic == 3u ? 256u : 512u; *fmt = pic == 4u ? 2u : 1u;
 }
 
-static int rrr_run(const RrrOp *op, int gpu, uint32_t *out) {
+static int rrr_run(const RrrOp *op, uint32_t count, int gpu, uint32_t *out) {
     uint32_t vaddr = 0x08060000u, slot = 0;
     StpList l;
     int open = 0, ok = 1;
@@ -21312,15 +21354,15 @@ static int rrr_run(const RrrOp *op, int gpu, uint32_t *out) {
     memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
     sr_gpu_vram_dirty(0x04000000u, GEGPU_VRAM_BYTES);
     ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
-    for (uint32_t i = 0; ok && i <= RRR_OPS; i++) {
-        const int ge = i < RRR_OPS && op[i].what <= RRR_DEPTH;
+    for (uint32_t i = 0; ok && i <= count; i++) {
+        const int ge = i < count && op[i].what <= RRR_DEPTH;
         if (!ge && open) {
             stp_end(&l);
             open = 0;
             ok = ge_run_list(0x08040000u, 0) == 0;
             vaddr = 0x08060000u;
         }
-        if (i == RRR_OPS) break;
+        if (i == count) break;
         const RrrOp *o = &op[i];
         if (!ge) {                              /* the CPU's rows of A and B */
             const uint32_t at = 0x04000000u | ((o->pic & 1u ? RBR_B : RBR_A) + o->y0 * 1024u), bytes = (uint32_t)(o->y1 - o->y0) * 1024u;
@@ -21355,7 +21397,7 @@ static int rrr_run(const RrrOp *op, int gpu, uint32_t *out) {
             continue;
         }
         if (o->what == RRR_DEPTH) {
-            rbr_colour_state(&l, RBR_M, 3u, o->pic ? RBR_B : RBR_A + 0x10000u);
+            rbr_colour_state(&l, RBR_M, 3u, o->pic == 1 ? RBR_B : o->pic == 2 ? RBR_A : RBR_A + 0x10000u);
             stp_emit(&l, 0xD3, 1u | 0x400u);
             stp_sprite(&l, &vaddr, 0xFF000000u, o->x0, o->y0, o->x1, o->y1, (float)(o->value & 0xFFFFu));
             stp_emit(&l, 0xD3, 0);
@@ -21387,13 +21429,33 @@ static int coherence_run_rtt_rows_random(void) {
     int ok = gpu && sw && vram;
     if (vram) memcpy(vram, SR_HOST(0x04000000u), GEGPU_VRAM_BYTES);
     const unsigned long bind0 = s_cnt_span_bind, direct0 = s_cnt_rtt_direct, span0 = s_cnt_rtt_span;
+    /* #6252, sequence 523. Depth at A + 64 rows reaches B. The last clear of B wins. */
+    RrrOp overlap[] = {
+        { RRR_DEPTH, 1, 58, 108, 73, 206, 0xcc76 },
+        { RRR_DEPTH, 0, 86, 239, 156, 242, 0x1ea2 },
+        { RRR_DEPTH, 1, 145, 12, 208, 124, 0x5e2f },
+        { RRR_READ, 0, 162, 252, 0, 0, 1 },
+    };
+    const uint32_t count = sizeof overlap / sizeof overlap[0];
+    const unsigned long commits = s_cnt_depth_commit;
+    overlap[1].pic = 2;   /* At A the two buffers are disjoint. No depth readback. */
+    if (ok && (!rrr_run(overlap, count - 1, 1, gpu) || s_cnt_depth_commit != commits)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL disjoint depth clears\n", name);
+        ok = 0;
+    }
+    overlap[1].pic = 0;
+    if (ok && (!rrr_run(overlap, count, 1, gpu) || !rrr_run(overlap, count, 0, sw) ||
+               memcmp(gpu, sw, 480u * FB_H * 4u))) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL overlapping depth clears (523)\n", name);
+        ok = 0;
+    }
     unsigned bad[2] = { 0u, 0u }, reads = 0;
     for (uint32_t n = 0; ok && n < 2u * RRR_SEQS; n++) {
         const uint32_t seq = n / 2u;
         const int depth = (int)(n & 1u);
         RrrOp op[RRR_OPS];
         rrr_make(seq, depth, op);
-        ok = rrr_run(op, 1, gpu) && rrr_run(op, 0, sw);
+        ok = rrr_run(op, RRR_OPS, 1, gpu) && rrr_run(op, RRR_OPS, 0, sw);
         unsigned wrong = 0, first = 0;
         for (uint32_t i = 0; ok && i < 480u * FB_H; i++)
             if (((gpu[i] ^ sw[i]) & 0xFFFFFFu) && !wrong++) first = i;
@@ -22812,7 +22874,7 @@ static int coherence_run_pipeline_clear_prewarm(int warm, int retry) {
  *    alpha_test_may_fail is 1 exactly when ge_alpha_test_compare rejects some alpha.
  *  - The module: no instruction of it ends a fragment.
  *  - The border of every test, drawn: each cell is one PSP state on one side of it. It draws with the
- *    switch off and on, and both frames must be the same bytes and equal ge.c's; the pipelines it used
+ *    switch off and on at the same scale. At 1x both must also equal ge.c's frame; the pipelines it used
  *    must be of the kind the cell names, and a cell whose test drops pixels must really drop some, or
  *    it would prove nothing. at-ge-0 (GEQUAL, reference 0) must also equal the untested draw.
  * The case turns the switch on and off itself, so it runs whatever SR_GPU_KILL_VARIANTS says. */
@@ -22917,13 +22979,18 @@ static int coherence_run_kill_variants(void) {
         unsigned long long fell = 0, fell_on = 0;
         int sync = 0, sync_on = 0;
         const int had = s_kill_variants;
-        int done = gr_vk_draw(c, 0, tex, blocks, ref, &fell, &sync);
+        int done = s_scale > 1 || gr_vk_draw(c, 0, tex, blocks, ref, &fell, &sync);
         s_kill_variants = 0;
         done = done && gr_vk_draw(c, 1, tex, blocks, off, &fell, &sync);
         s_kill_variants = had;
         const unsigned long long free0 = s_cnt_nokill_draws, kill0 = s_cnt_kill_draws;
         done = done && gr_vk_draw(c, 1, tex, blocks, on, &fell_on, &sync_on);
         const unsigned long long free_n = s_cnt_nokill_draws - free0, kill_n = s_cnt_kill_draws - kill0;
+        if (!done) {
+            fprintf(stderr, "gpu coherence selftest [%s/%s]: FAIL draw failed\n", name, c->name);
+            ok = 0;
+            break;
+        }
         if (i == 0) memcpy(untested, on, sizeof untested);
         /* A batch the interlock draws has its own module and is counted as neither. */
         const int rmw = s_dst_interlock && (c->w[0] == 0x24000001u || c->w[0] == 0x28000001u);
@@ -22931,14 +22998,14 @@ static int coherence_run_kill_variants(void) {
         unsigned differ = 0, off_differ = 0, held = 0;
         for (uint32_t p = 0; p < GR_N; p++) {
             differ += on[p] != off[p];
-            off_differ += on[p] != ref[p];
-            held += ref[p] == (c->psm == 3u ? gr_dst(c, p) : (uint32_t)(uint16_t)gr_dst(c, p));
+            off_differ += s_scale == 1 && on[p] != ref[p];
+            held += off[p] == (c->psm == 3u ? gr_dst(c, p) : (uint32_t)(uint16_t)gr_dst(c, p));
         }
         const int same = strcmp(c->name, "at-ge-0") != 0 || !memcmp(untested, on, sizeof untested);
-        if (!done || sync != GEGPU_SYNC_OK || sync_on != GEGPU_SYNC_OK || fell || fell_on || differ ||
+        if (sync != GEGPU_SYNC_OK || sync_on != GEGPU_SYNC_OK || fell || fell_on || differ ||
             off_differ || !kind_ok || !same || (kind == KV_DROPS && !held)) {
             fprintf(stderr, "gpu coherence selftest [%s/%s]: FAIL drawn=%d sync=%d,%d fallback=%llu,%llu; %u of %u "
-                    "pixels differ from the switch off, %u from ge.c; %u kept the background; batches without a "
+                    "pixels differ from the switch off, %u from ge.c (1x only); %u kept the background; batches without a "
                     "discard %llu, with one %llu (want %s)%s\n", name, c->name, done, sync, sync_on, fell, fell_on,
                     differ, GR_N, off_differ, held, free_n, kill_n,
                     rmw ? "neither: the interlock" : kind == KV_KEEPS ? "without" : "with",
@@ -22964,8 +23031,9 @@ static int coherence_run_kill_variants(void) {
     ge_set_gpu_hooks(&k_hooks);
     if (ok)
         printf("gpu coherence selftest: PASS %-22s %u states, %u without a discard through %d pipelines, frames "
-               "equal to the switch off and to ge.c; %d discards left out of the module\n", name,
-               (unsigned)(sizeof(k_cells) / sizeof(k_cells[0])), free_cells, census, dropped);
+               "equal to the switch off at %dx%s; %d discards left out of the module\n", name,
+               (unsigned)(sizeof(k_cells) / sizeof(k_cells[0])), free_cells, census, s_scale,
+               s_scale == 1 ? " and to ge.c" : "", dropped);
     return ok;
 }
 
@@ -23633,7 +23701,7 @@ static void mesh_vertex(uint32_t seed, int form, uint32_t t, uint32_t k, float p
     const float w = form == 2 && (mesh_hash(seed, 500u + g) & 1u) != 0u ? 2.0f : 1.0f;
     pos[0] = form ? (x - 240.0f) / 240.0f * w : x;
     pos[1] = form ? (136.0f - y) / 136.0f * w : y;
-    pos[2] = form ? w - 1.0f : 0.0f;
+    pos[2] = form ? w : 0.0f;
 }
 
 /* The list's state, over a cleared 512-wide 8888 target. Smooth shading, so that psp_tnl.vert may take it. */
@@ -23652,10 +23720,10 @@ static void corner_begin(TnlpList *L) {
     TNLP_W(L, 0x12, (7u << 2) | (3u << 7) | (1u << 23));
 }
 
-/* Transform mode: w is 1 plus the model z. */
+/* Use model z as w. Adding a constant would require ge.c's PSP precision (#6323). */
 static void corner_viewport(TnlpList *L, float sx, float sy, float cx, float cy, float half_w, float half_h) {
     static const float ident43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
-    static const float proj[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1 };
+    static const float proj[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0 };
     tnlp_matrix(L, 0x3A, ident43, 12);
     tnlp_matrix(L, 0x3C, ident43, 12);
     tnlp_matrix(L, 0x3E, proj, 16);
@@ -23693,7 +23761,18 @@ static int corner_draw(TnlpList *L, uint32_t prim, uint32_t n, int route, unsign
     ge_tnl_counts(taken, NULL, 0);
     ge_tnl_set_enabled(-1);
     GeGpuFbDescriptor desc = { .addr = fb, .format = 3, .stride = TNLP_STRIDE, .width = 480, .height = FB_H };
-    return ran && (!route || gegpu_sync_guest_fb(&desc) == GEGPU_SYNC_OK);
+    if (!ran || (route && gegpu_sync_guest_fb(&desc) != GEGPU_SYNC_OK)) return 0;
+    /* Even without the optional shader, ge.c must offer every transform triangle to the backend. */
+    if (route == 2 && prim == 3 && !(s_ge->vtype & (1u << 23)) && !*taken) {
+        unsigned long long why[GE_TNL_WHY_COUNT];
+        ge_tnl_reason_counts(why, 0);
+        if (s_vs_tnl || !why[GE_TNL_WHY_BACKEND]) {
+            fprintf(stderr, "gpu coherence selftest [corner-grid]: T&L missed a transform draw (%llu matrix refusals)\n",
+                    why[GE_TNL_WHY_MATRIX_RANGE]);
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static int coherence_run_corner_grid(void) {
@@ -23723,20 +23802,25 @@ static int coherence_run_corner_grid(void) {
                 }
                 static const uint8_t corner[8] = { 0, 1, 2, 2, 1, 3, 0, 3 };
                 for (uint32_t k = sprite ? 6u : 0u; k < (sprite ? 8u : 6u); k++)
-                    corner_put(&n, CORNER_COLOR, q[(corner[k] & 1u) * 2u], q[(corner[k] >> 1) * 2u + 1u], 0.0f);
+                    corner_put(&n, CORNER_COLOR, q[(corner[k] & 1u) * 2u], q[(corner[k] >> 1) * 2u + 1u], through ? 0.0f : 1.0f);
             }
             const int drawn = corner_draw(&L, sprite ? 6u : 3u, n, route, &taken);
+            /* Above 1x the first sample is at most 1/4 pixel in. It precedes all
+             * 16 triangle edges. Sprites still cover whole guest pixels. */
+            const int scaled = route && !sprite && s_scale > 1;
+            const int end = (arg & 128u) != 0u;
+            const unsigned count = scaled ? (down ? 64u * (end ? 3u : 5u) : 32u * 7u) : k_corner_cells[c].lit;
             for (uint32_t i = 0; i < TNLP_STRIDE * FB_H; i++) {
                 const uint32_t x = i % TNLP_STRIDE, y = i / TNLP_STRIDE, on = (fb[i] & 0x00FFFFFFu) != 0u;
-                const int want = x < 64u && y < 32u && corner_lit(arg, k_corner_cells[c].lit, x, y);
+                const int want = x < 64u && y < 32u && corner_lit(arg, count, x, y);
                 lit += on;
                 bad += (int)on != want;
             }
             tnl_cells += taken > 0;
-            if (drawn && !bad && lit == k_corner_cells[c].lit) continue;
-            fprintf(stderr, "gpu coherence selftest [corner-grid]: cell %u (arg %u) on %s: %u pixels lit, %u on a "
-                    "PSP; %u differ%s\n", c, arg, routes[route], lit, (unsigned)k_corner_cells[c].lit, bad,
-                    drawn ? "" : " (the draw did not reach the target)");
+            if (drawn && !bad && lit == count) continue;
+            fprintf(stderr, "gpu coherence selftest [corner-grid]: cell %u (arg %u) on %s: %u pixels lit, want "
+                    "%u; %u differ%s\n", c, arg, routes[route], lit, count, bad,
+                    drawn ? "" : " (draw or T&L route failed)");
             ok = 0;
         }
     }
@@ -23768,7 +23852,7 @@ static int coherence_run_corner_grid(void) {
                 fprintf(stderr, "gpu coherence selftest [corner-grid]: mesh form %d seed %u on %s: %u pixels "
                         "missing, %u drawn twice, %u outside, %llu PRIMs on the GPU's own T&L%s\n", form, seed,
                         routes[route], gaps, twice, outside, taken,
-                        drawn ? "" : " (the draw did not reach the target)");
+                        drawn ? "" : " (draw or T&L route failed)");
                 ok = 0;
             }
     /* The texel of a sprite's extra column (unmeasured: this pins the choice, the same on both renderers). From
@@ -23791,7 +23875,7 @@ static int coherence_run_corner_grid(void) {
             const uint32_t want = x >= 12u && x < 21u ? x - 11u : 0u, got = fb[4u * TNLP_STRIDE + x] & 0xFFu;
             if (drawn && got == want) continue;
             fprintf(stderr, "gpu coherence selftest [corner-grid]: extra column on %s: column %u holds %u, want %u%s\n",
-                    routes[route], x, got, want, drawn ? "" : " (the draw did not reach the target)");
+                    routes[route], x, got, want, drawn ? "" : " (draw or T&L route failed)");
             ok = 0;
         }
     }
@@ -23802,8 +23886,8 @@ static int coherence_run_corner_grid(void) {
         ok = 0;
     }
     if (ok)
-        printf("gpu coherence selftest: PASS %-22s PSP-GE-FAMILY-003: 48 cells on both renderers light the "
-               "PSP's pixels (%u with the GPU's own T&L); 18 meshes with no gap and no overlap\n",
+        printf("gpu coherence selftest: PASS %-22s PSP-GE-FAMILY-003: 48 cells at the PSP and "
+               "device sample positions (%u with the GPU's own T&L); 18 meshes with no gap and no overlap\n",
                "corner-grid", tnl_cells);
     return ok;
 }
