@@ -448,7 +448,8 @@ def _fixed_address_elf(load, image, memsz, sections):
 
 
 class Elf:
-    def __init__(self, path, base=None):
+    def __init__(self, path, base=None, *, cheat_variant=False):
+        self.cheat_variant = cheat_variant
         memory_input = isinstance(path, (bytes, bytearray, memoryview))
         input_label = "<ELF memory buffer>" if memory_input else path
         if memory_input:
@@ -808,11 +809,16 @@ def exec_ranges(elf, extra_spans=None):
     # Extra code spans that live outside the section table are *caller-supplied title
     # configuration*, never a built-in default. They are guest addresses. A base-zero
     # image and a fixed-address executable (one GAME_BASE does not move) are analyzed at
-    # those addresses, so the span applies as written. A relocated image was moved by
-    # GAME_BASE, and a span written for it could name either address space, so that
-    # combination still fails closed instead of analyzing the wrong bytes.
+    # those addresses. Only a cheat build explicitly names caves in the loaded image.
     if extra_spans:
-        if elf.reloc is not None and elf.base:
+        if elf.cheat_variant:
+            for lo, hi in extra_spans:
+                if lo % 4 or hi % 4 or not any(
+                    s["type"] == 1 and s["vaddr"] <= lo and hi <= s["vaddr"] + s["filesz"]
+                    for s in elf.segments
+                ):
+                    raise RuntimeError(f"cheat span {lo:#x}..{hi:#x} needs aligned, file-backed words")
+        elif elf.reloc is not None and elf.base:
             raise RuntimeError(
                 "explicit extra executable spans cannot be applied to an image relocated "
                 "to GAME_BASE=0x%x" % elf.base
@@ -1873,11 +1879,7 @@ def is_cond_branch(w):
     if op in (6, 7, 22, 23):
         return (w >> 16) & 0x1F == 0
     if op == 1:
-        # REGIMM trap-immediates (tgei..tnei) are not branches. BLTZALL/BGEZALL
-        # (rt 0x12/0x13) are left out too: no codegen semantics test pins their link
-        # and nullify behaviour, so they reach effect() and are refused there, as on
-        # origin/main.
-        return (w >> 16) & 0x1F in (0, 1, 2, 3, 0x10, 0x11)
+        return (w >> 16) & 0x1F in _REGIMM_RTS
     if op in (0x11, 0x12) and (w >> 21) & 0x1F == 8:
         return True
     return False
@@ -2428,8 +2430,10 @@ def _seed_module_exports(d):
             idx += size * 4
 
 
-def _seed_import_stubs(d):
-    elf, ranges, file_exec_ranges, hc = d.elf, d.ranges, d.file_exec_ranges, d.hc
+def _seed_import_stubs(d, hc=None):
+    elf, ranges, file_exec_ranges = d.elf, d.ranges, d.file_exec_ranges
+    if hc is None:
+        hc = d.hc
     # Reconstruct stubs from .sceStub.text or imports
     stubs_sec = elf.sec(".sceStub.text")
     if has_import_table(elf):
@@ -3022,10 +3026,13 @@ def _owned_spans(d):
 
 def _run_off_ends(d, owned):
     """The ends of the image's code, named or owned, that traced code runs off, by a line, or by a
-    call, a jump or the image's own start in the padding before one."""
+    call, a jump, a code pointer or the image's own start in the padding before one."""
     ends = set(d.run_off)
+    # A computed jump can reach a pointer's entry without adding it to calls (#6200).
+    # A materialized address counts only where it already has a body.
+    targets = d.calls | {d.elf.entry} | (d.functions & (d.pointers | d.materialized.keys()))
     for spans in (span_index(d.ranges), span_index(owned)):
-        ends.update(spans.end_of(a) for a in d.calls | {d.elf.entry} if ends_in_padding(d.elf, a, spans))
+        ends.update(spans.end_of(a) for a in targets if ends_in_padding(d.elf, a, spans))
     return ends
 
 
@@ -3045,6 +3052,105 @@ def _keep_prologue_seeds(d):
                 and int.from_bytes(word, "little") & 0x8000)
     d.noisy = {a for a in d.noisy if is_prologue(a)}
     d.jtails = {a for a in d.jtails if is_prologue(a)}
+
+
+def _seed_overlay_methods(d, shadow, code_candidates):
+    """Find short return methods in a fixed overlay's own tables (#6318).
+
+    Look between and after the traced functions for consecutive pointers or {pointer, zero} pairs.
+    Two distinct known frame entries must identify the run. Only use the final
+    discovery, so withdrawn entries cannot vouch for a table or reappear through it.
+    """
+    frames = d.noisy & d.functions  # _keep_prologue_seeds
+    if len(frames) < 2:
+        return
+    lo, hi = d.ranges[0]
+    blocked = shadow | d.non_code
+
+    def word_at(addr):
+        if lo <= addr <= hi - 4 and addr not in blocked:
+            raw = d.elf.read_at_vaddr(addr, 4)
+            if raw and len(raw) == 4:
+                return int.from_bytes(raw, "little")
+        return None
+
+    def result(w):
+        # Set v0 with a move (addu, or), a constant (addiu, ori) or a field load (lw).
+        return w is not None and (w in (0x00001021, 0x00001025, 0x00801021, 0x00801025)
+                                  or w >> 16 in (0x2402, 0x3402, 0x8C82))
+
+    def method_size(addr):
+        # Any word addressed elsewhere may be data, even if subtracting an offset would call the method.
+        if addr in code_candidates or addr + 4 in code_candidates or addr + 4 in d.functions:
+            return 0
+        first, second = word_at(addr), word_at(addr + 4)
+        if first == 0x03E00008 and (second == 0 or result(second)):
+            return 8
+        if (result(first) and second == 0x03E00008 and word_at(addr + 8) == 0
+                and addr + 8 not in code_candidates and addr + 8 not in d.functions):
+            return 12
+        return 0
+
+    pointers = {}
+    sizes = {}
+    for site, target in _iter_code_words(d.elf, [(lo, hi)]):
+        if site in d.covered or site in blocked or target & 3 or not lo <= target < site:
+            continue
+        if target in d.functions:
+            pointers[site] = target
+        elif (size := method_size(target)) and target + size <= site:
+            pointers[site] = target
+            sizes[target] = size
+
+    def foreign(site, stride):
+        # An inherited method in another program file, or an empty {0, 0} pair. A lone zero
+        # is no entry: it is the second half of a pair, or data.
+        target = word_at(site)
+        if target is None or site in d.covered or (stride == 8 and word_at(site + 4) != 0):
+            return False
+        if target == 0:
+            return stride == 8
+        return target & 3 == 0 and 0x08800000 <= target < 0x0C000000 and not lo <= target < hi
+
+    # Visit each run once per layout. Newly named methods never count as frames.
+    # Up to two empty or foreign entries in a row do not end a run.
+    named, adjacent = set(), set()
+    for stride in (4, 8):
+        records = pointers if stride == 4 else {
+            site: target for site, target in pointers.items() if word_at(site + 4) == 0}
+        seen = set()
+        for site in sorted(records):
+            if site in seen:
+                continue
+            run = set()
+            while site in records or (foreign(site, stride) and any(
+                    site + stride * k in records for k in (1, 2))):
+                if site in records:
+                    run.add(records[site])
+                    seen.add(site)
+                site += stride
+            if len(run & frames) >= 2:
+                methods = run - d.functions
+                named.update(methods)
+                adjacent.update(a for a in methods if a + sizes[a] in methods
+                                and a + sizes[a] not in d.covered)
+
+    # A method ends where a known frame begins, or it follows a traced return and its slot, possibly
+    # after an alignment nop. Work in code order so consecutive methods can follow one another.
+    # Inside a gap between frames, two consecutive bodies named by the same
+    # table can start a sequence even if the preceding code was never traced.
+    # trace_function folds adjacent returns, so even a covered one needs an entry.
+    first_frame, last_frame = min(frames), max(frames)
+    for addr in sorted(named):
+        prev = addr - 8
+        if word_at(addr - 4) == 0 and addr - 4 not in d.covered:
+            prev -= 4
+        after_return = (prev in d.covered and prev + 4 in d.covered
+                        and word_at(prev) == 0x03E00008 and not _in_traced_delay_slot(d, prev))
+        if after_return or addr + sizes[addr] in frames or (addr in adjacent and first_frame < addr < last_frame
+                            and addr not in d.covered):
+            d.functions.add(addr)
+            d.covered.update(range(addr, addr + sizes[addr], 4))
 
 
 def _seed_only_entries(d, entries):
@@ -3359,10 +3465,11 @@ def _analyze(elf, extra_spans, cfg_gate, trace_memo, report, entry_hints,
     # no relocation evidence (_non_code_entries). And it receives run_off, by which code
     # generation tells the padding that something runs from the rest (_run_off_ends).
     non_code, void, shadow, kept, evidence_cache = {}, frozenset(), frozenset(), frozenset(), {}
+    proven_spans = ()
     while True:
         d, structural, code_candidates, materialized_code_work = _discover(
             elf, extra_spans, cfg_gate, trace_memo, entry_hints, mixed_code_data, seeds,
-            unusable, floor, unproven, entries, non_code, shadow, kept)
+            unusable, floor, unproven, entries, non_code, shadow, kept, proven_spans)
         if d.relocated is not None:
             break
         # Termination: every pass that continues adds at least one address to `non_code`,
@@ -3373,9 +3480,14 @@ def _analyze(elf, extra_spans, cfg_gate, trace_memo, report, entry_hints,
             break
         non_code.update(found)
         # Every entry that is not withdrawn stays one in the next pass, so a pass only adds
-        # boundaries: no body that stays runs on into words it did not own before.
+        # boundaries: no body that stays runs on into words it did not own before. It stays with
+        # its code: the spans a called pointer array proved go along, because discover() proves
+        # them only for entries it does not know yet (#6294).
         kept = frozenset(d.functions) - frozenset(non_code)
+        proven_spans = tuple(d.proven_spans)
 
+    if mixed_code_data and entries is None and d.relocated is None and len(d.ranges) == 1:
+        _seed_overlay_methods(d, shadow, code_candidates)
     merged_ranges = _owned_spans(d)
     if report is not None:
         report.update(covered=d.covered, calls=d.calls, hc=d.hc,
@@ -3387,25 +3499,30 @@ def _analyze(elf, extra_spans, cfg_gate, trace_memo, report, entry_hints,
 
 
 def _discover(elf, extra_spans, cfg_gate, trace_memo, entry_hints, mixed_code_data, seeds,
-              unusable, floor, unproven, entries, non_code, shadow, kept=frozenset()):
+              unusable, floor, unproven, entries, non_code, shadow, kept=frozenset(),
+              proven_spans=()):
     """One discovery of the image with the given withdrawals: (state, structural seeds,
     code_candidates, materialized_code_work). The structural seeds are the ones the image's
     format names (entry point, exports and the init array, import stubs) and the ones a run
     reached (entries, miss seeds): no withdrawal touches them. A data-section pointer or an
     executable's pointer into the image is not one: without relocation evidence a data word that
     equals a text address may be a coincidence. `kept` are the previous pass's entries that were
-    not withdrawn: they stay entries, but not structural ones."""
+    not withdrawn: they stay entries, but not structural ones. `proven_spans` are the spans that
+    pass proved to hold the code of some of them (_Discovery.proven_spans)."""
     d = _Discovery(elf, extra_spans, cfg_gate, trace_memo)
     d.non_code = frozenset(non_code)
     d.shadow = frozenset(shadow)
     _seed_entry_point(d)
     _seed_prologues_and_terminators(d)
     _seed_module_exports(d)
-    _seed_import_stubs(d)
     structural = set(d.hc)
+    _seed_import_stubs(d, structural)
     _seed_function_pointer_tables(d, entry_hints)
     _seed_computed_goto_pads(d)
     _seed_address_materializations(d)
+    # Neither the eight-byte stub sweep nor a gap kept across a withdrawal is a pointer.
+    d.pointers = d.hc
+    d.hc = structural | d.pointers
     if mixed_code_data:
         _keep_prologue_seeds(d)
     if entries is not None:
@@ -3417,6 +3534,7 @@ def _discover(elf, extra_spans, cfg_gate, trace_memo, entry_hints, mixed_code_da
         # A seed a run reached is structural whether this added it or a sweep already had.
         structural |= (d.hc - hc) | (set(seeds) & d.hc)
     d.hc |= kept - d.non_code
+    d.proven_spans.extend(proven_spans)
     if d.non_code:
         d.hc -= d.non_code
         d.noisy -= d.non_code

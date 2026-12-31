@@ -1,6 +1,6 @@
 # Public title manifests
 
-Files in this directory are source-owned configuration. They may identify a supported title or fixture and describe load policy, module names, public runtime requirements, and synthetic verification profiles.
+Files in this directory are source-owned configuration. They may identify a supported title or fixture and describe load policy, module names, addresses in the title's executable (load addresses, extra executable spans, runtime bindings), public runtime requirements, and synthetic verification profiles.
 
 They must not contain:
 
@@ -57,8 +57,7 @@ names the key to add.
   and points its source/build binding at `tests/fixtures/profile_zero`. All seven
   acceptance cases are implemented with the proving gate named as
   `profile-zero-e2e`; the manifest is runnable after the route passed for both
-  source-owned fixtures. Broader title intake is tracked by
-  [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308).
+  source-owned fixtures.
 - `pspdev-phase5.json` is a second wholly source-owned fixture whose sources live
   in `tests/fixtures/pspdev_phase5` (a standard PSPDEV/PSPSDK `BUILD_PRX=1` module). It
   is deliberately configured *differently* from `synthetic.json` — the canonical

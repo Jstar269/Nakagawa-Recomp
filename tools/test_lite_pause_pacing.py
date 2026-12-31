@@ -36,6 +36,7 @@ selftest, not here.
 """
 
 from pathlib import Path
+from platform import machine
 import re
 import shutil
 import subprocess
@@ -47,7 +48,7 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent
 GUI_C = ROOT / "src" / "rt" / "gui.c"
 QUICK_C = ROOT / "src" / "rt" / "overlay" / "overlay_quick.c"
-SOURCES = ("src/rt/gui.c", "src/rt/ace.c", "src/core/nk_shared_helpers.c")
+SOURCES = ("src/rt/gui.c", "src/rt/sr_coro.c", "src/rt/ace.c", "src/core/nk_shared_helpers.c")
 CC = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
 
 # The selftest's clock. The selftest includes <SDL3/SDL_video.h> but uses nothing from it.
@@ -105,6 +106,17 @@ def _function_body(source: str, name: str) -> str:
     if match is None:
         raise AssertionError(f"{name} is not defined in gui.c")
     return match.group(1)
+
+
+class DialogStackTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux") and machine() in ("x86_64", "aarch64"),
+                         "needs a Linux host with the Android stack switch")
+    def test_guest_dialog_uses_the_android_stack_switch(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-dialog-stack-") as tmp:
+            exe = Path(tmp) / "dialog"
+            build_present_selftest(Path(tmp), exe, "-DSR_CORO_BACKEND_ASM")
+            run = subprocess.run([str(exe)], cwd=tmp, capture_output=True, text=True, timeout=120)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")

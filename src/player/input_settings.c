@@ -32,13 +32,34 @@ static const char *kControlDisplayNames[INPUT_CONTROL_TOTAL_COUNT] = {
     "Stick right"
 };
 
-const char *input_settings_controller_name(const char *name, uint16_t vendor, uint16_t product) {
-    /* Some SDL gamepad mappings name only the family, including the
-       Bluetooth Elite mapping in SDL 3.4.22's SDL_gamepad_db.h. */
-    if (name && name[0] && strcmp(name, "Xbox One Controller") != 0 &&
-        strcmp(name, "Xbox Elite Wireless Controller") != 0) {
-        return name;
+/* The two family names measured on Windows (#4312) and SDL 3.4.22's Bluetooth mapping. */
+static bool controller_name_is_generic(const char *name) {
+    return !name || !name[0] || strcmp(name, "Xbox One Controller") == 0 ||
+           strcmp(name, "Xbox One Game Controller") == 0 ||
+           strcmp(name, "Xbox Elite Wireless Controller") == 0;
+}
+
+bool input_settings_needs_pad_model(const char *name, uint16_t vendor, uint16_t product) {
+    return vendor == 0x045e && product == 0x02ff && controller_name_is_generic(name);
+}
+
+uint16_t input_settings_listed_product(uint16_t vendor, uint16_t product,
+                                       const uint16_t *vendors, const uint16_t *products,
+                                       size_t listed, size_t pads) {
+    if (!input_settings_needs_pad_model(NULL, vendor, product) || pads != 1 || !vendors || !products)
+        return product;
+    uint16_t found = 0;
+    for (size_t i = 0; i < listed; ++i) {
+        if (!vendors[i] || !products[i]) return product;
+        if (vendors[i] != vendor) continue;
+        if (found) return product;
+        found = products[i];
     }
+    return found ? found : product;
+}
+
+const char *input_settings_controller_name(const char *name, uint16_t vendor, uint16_t product) {
+    if (!controller_name_is_generic(name)) return name;
 
     /* SDL 3.4.22 controller_list.h identifies these Microsoft products as
        Elite Series 2 (USB, Bluetooth and BLE). The IDs do not distinguish Core. */
@@ -488,6 +509,8 @@ void input_settings_reset_device_to_defaults(InputSettingsState *state) {
     NkKeyBinding stick[NK_PSP_STICK_DIR_COUNT];
     NkAimConfig aim = state->profile.aim;
     bool touch_pad_off = state->profile.touch_pad_off;
+    NkTouchLayout touch[2];
+    memcpy(touch, state->profile.touch, sizeof(touch));
     memcpy(keys, state->profile.psp_keys, sizeof(keys));
     memcpy(stick, state->profile.stick_keys, sizeof(stick));
     input_settings_reset_to_defaults(state);
@@ -495,6 +518,7 @@ void input_settings_reset_device_to_defaults(InputSettingsState *state) {
     memcpy(state->profile.stick_keys, stick, sizeof(stick));
     state->profile.aim = aim;
     state->profile.touch_pad_off = touch_pad_off;
+    memcpy(state->profile.touch, touch, sizeof(touch));
     (void)store_current_scope(state);
 }
 
@@ -518,6 +542,7 @@ void input_settings_set_device(InputSettingsState *state, InputSettingsDevice de
     if (device != INPUT_DEVICE_KEYBOARD) device = INPUT_DEVICE_CONTROLLER;
     input_settings_cancel_capture(state);
     state->aim_open = false;
+    state->touch_open = false;
     state->second_stick_open = false;
     state->device = device;
 }
@@ -1028,6 +1053,7 @@ NkResult input_settings_flush(InputSettingsState *state) {
     if (input_settings_is_calibrating(state)) input_settings_cancel_calibration(state);
     /* The page opens on the mapping the next time, not on the mouse aiming settings. */
     state->aim_open = false;
+    state->touch_open = false;
     state->second_stick_open = false;
     if (!state->dirty && !state->unsaved) return NK_OK;
     return input_settings_save(state, NULL);

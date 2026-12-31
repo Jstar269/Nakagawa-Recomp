@@ -603,8 +603,9 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
     if (model->reading) {
         /* Whether there are backups is not known yet. */
     } else if (model->total == 0u) {
-        nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_caps(ui, NK_UI_STR(REMOVE_SAVES_NO_BACKUPS)),
-                        NK_UI_TYPE_LABEL_S, theme->muted);
+        if (!model->backups_unread)
+            nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_caps(ui, NK_UI_STR(REMOVE_SAVES_NO_BACKUPS)),
+                            NK_UI_TYPE_LABEL_S, theme->muted);
     } else {
         if (shown > 0u) {
             (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_BACKUPS_PAGE_FORMAT),
@@ -621,6 +622,10 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
         }
         nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_caps(ui, text), NK_UI_TYPE_LABEL_S,
                         theme->muted);
+    }
+    if (!model->reading && model->backups_unread) {
+        nk_ui_text_role(ui, FLOW_ID_DETAILS + 5u, NK_UI_STR(REMOVE_SAVES_BACKUPS_UNREAD), NK_UI_TYPE_BODY_S,
+                        theme->warning);
     }
     if (shown > 0u) {
         NkUiLayout rows = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 4.0f);
@@ -1368,7 +1373,8 @@ static size_t cheats_utf8_floor(const char *text, size_t limit) {
     return limit;
 }
 
-bool player_ui_cheats_lead(char *out, size_t out_size, const char *path, bool has_file) {
+bool player_ui_cheats_lead(char *out, size_t out_size, const char *path, bool has_file,
+                           NkHostKind host) {
     static const char ellipsis[] = NK_UI_STR(FORM_ELLIPSIS);
     const size_t mark = sizeof(ellipsis) - 1u;
     char name[PLAYER_UI_CHEATS_NAME_SHOWN];
@@ -1397,8 +1403,13 @@ bool player_ui_cheats_lead(char *out, size_t out_size, const char *path, bool ha
         memcpy(name + head + mark, base + from, length - from + 1u);
         whole = false;
     }
-    written = has_file ? snprintf(out, out_size, NK_UI_STR(ADAPTER_CHEATS_LEAD_OWN_FORMAT), name)
-                       : snprintf(out, out_size, NK_UI_STR(ADAPTER_CHEATS_NO_FILE_FORMAT), name);
+    if (!has_file && host == NK_HOST_ANDROID) {
+        written = snprintf(out, out_size, "%s", NK_UI_STR(ADAPTER_CHEATS_NO_FILE_ANDROID));
+        whole = true;  /* No file name in this sentence. */
+    } else {
+        written = has_file ? snprintf(out, out_size, NK_UI_STR(ADAPTER_CHEATS_LEAD_OWN_FORMAT), name)
+                           : snprintf(out, out_size, NK_UI_STR(ADAPTER_CHEATS_NO_FILE_FORMAT), name);
+    }
     if (written < 0) {
         out[0] = '\0';
         return false;

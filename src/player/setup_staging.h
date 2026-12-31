@@ -93,6 +93,11 @@ bool player_stage_title_takes_data_from_disc(const PlayerStageTitleRequest *requ
  * for a tree an older version staged. */
 bool player_stage_image_changed(const char *prepared_root, const char *iso_path);
 
+/* Whether prepared_root holds the files of the disc with this ID, version and image size, by its
+ * record. False without one, as builds before the record left it. */
+bool player_stage_tree_is_of(const char *prepared_root, const char *disc_id,
+                             const char *disc_version, uint64_t iso_size);
+
 typedef enum {
     /* The disc's files were extracted now and moved into place. */
     PLAYER_STAGE_TITLE_STAGED = 0,

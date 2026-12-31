@@ -21,6 +21,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import analyze
+import codegen
 import entry_frame_balance
 
 ELF = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -396,13 +397,16 @@ class TestCodeThatRunsOffTheNamedSections(unittest.TestCase):
         self.assertLessEqual(read.call_count, 501)
 
     def test_the_ends_of_the_code_that_something_runs_off_are_reported(self):
-        # By them code generation tells padding that runs from padding that does not: a pointer in
-        # the data makes it an entry either way.
+        # A pointer can run the padding even when no direct transfer names it (#6200).
         load, ret, branch = 0x24020001, 0x03E00008, 0x14800004            # bne $a0, $zero, 0x1014
         for name, named, padding, entries, ends in (
-                ("nothing", (ret, 0, 0, 0), (), (0x1008,), set()),
-                ("nothing, two entries", (ret, 0, 0, 0), (), (0x1008, 0x100C), set()),
-                ("nothing, behind the section", (ret, 0), (0, 0), (0x1008,), set()),
+                ("nothing", (ret, 0, 0, 0), (), (), set()),
+                ("nothing after withdrawal", (ret, 0, 5, ret, 0, 0, 0), (), (), set()),
+                # lui t8, 0; ori t8, t8, 0x1010; jr t8; nop
+                ("address in code", (0x3C180000, 0x37181010, 0x03000008, 0, 0, 0), (), (), {0x1018}),
+                ("pointer", (ret, 0, 0, 0), (), (0x1008,), {0x1010}),
+                ("two pointers", (ret, 0, 0, 0), (), (0x1008, 0x100C), {0x1010}),
+                ("pointer behind the section", (ret, 0), (0, 0), (0x1008,), {0x1010}),
                 ("line", (load, load, 0, 0), (), (0x1008,), {0x1010}),
                 ("line into its second word", (load, load, 0, 0), (), (0x100C,), {0x1010}),
                 ("line, behind the section", (load, load), (0, 0), (0x1008,), {0x1008, 0x1010}),
@@ -424,6 +428,52 @@ class TestCodeThatRunsOffTheNamedSections(unittest.TestCase):
         report = {}
         self._analyzed((_jal(0x1010), 0, ret, 0, 0, 0), self.LEAF, report=report)
         self.assertEqual(report["run_off"], {0x1018})
+
+    def test_only_an_address_with_a_body_can_make_padding_run_off(self):
+        # docs/ARCHITECTURE.md, #6200. The return leaves a body of two nops at 0x1010.
+        # Loading the second word's address must not give the first word a TAIL.
+        for address, ends in ((0x1014, set()), (0x1010, {0x1018})):
+            with self.subTest(address=address):
+                words = (0x3C180000, 0x37180000 | address, 0x03E00008, 0, 0, 0)  # la t8, address; jr ra; nop
+                elf = FakeElf({0x1000 + 4 * i: word for i, word in enumerate(words)})
+                report = {}
+                starts, ranges = analyze.analyze(elf, report=report)
+                self.assertEqual(starts, {0x1000, 0x1010})
+                space = codegen.AddressSpace(run_off=report["run_off"])
+                with mock.patch.object(codegen, "ADDRESS_SPACE", space):
+                    body = "\n".join(codegen.emit_function(elf, 0x1010, ranges, starts))
+                self.assertEqual(report["run_off"], ends, body)
+                self.assertEqual("sr_tail_record(" in body, bool(ends), body)
+
+    def test_pointer_outside_the_captured_entries_adds_no_end(self):
+        words = (0x03E00008, 0, 0, 0, 0x100C)
+        elf = FakeElf({0x1000 + 4 * i: word for i, word in enumerate(words)})
+        elf.sections[0]["size"] = 16
+        elf.sections.append({"nm": ".rodata", "typ": 1, "flags": 2, "addr": 0x1010, "off": 16, "size": 4})
+        report = {}
+        starts, _ = analyze.analyze(elf, entries=(0x1000, 0x1008), report=report)
+        self.assertEqual(starts, {0x1000, 0x1008})
+        self.assertEqual(report["run_off"], set())
+
+    def test_pointers_mark_each_section_separately(self):
+        ret = 0x03E00008
+        for pointers, ends in (((0, 0), set()), ((0x1008, 0), {0x1010}), ((0, 0x1024), {0x1028}),
+                               ((0x1008, 0x1024), {0x1010, 0x1028})):
+            with self.subTest(pointers):
+                words = (ret, 0, 0, 0, *pointers, ret, 0, 0, 0)
+                elf = FakeElf({0x1000 + 4 * i: w for i, w in enumerate(words)})
+                elf.sections[0]["size"] = 16
+                elf.sections.append({"nm": ".rodata", "typ": 1, "flags": 2, "addr": 0x1010,
+                                     "off": 16, "size": 8})
+                elf.sections.append({"nm": ".sceStub.text", "typ": 1, "flags": 6, "addr": 0x1018,
+                                     "off": 24, "size": 16})
+                discovery = analyze._Discovery(elf, None, False, True)
+                analyze._seed_import_stubs(discovery)
+                self.assertEqual(discovery.hc, {0x1018, 0x1020})
+                report = {}
+                analyze.analyze(elf, report=report)
+                self.assertLessEqual(discovery.hc, report["hc"])
+                self.assertEqual(report["run_off"], ends)
 
     def test_a_discovery_that_is_undone_forgets_the_ends_it_ran_off(self):
         d = analyze._Discovery(FakeElf({0x1000: 0x24020001, 0x1004: 0}), None, False, True)

@@ -28,6 +28,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 import ge_stat_windows  # noqa: E402
+import linux_portable  # noqa: E402
 import prxload  # noqa: E402
 import scratch_dir  # noqa: E402
 import vulkan_sdk  # noqa: E402
@@ -53,7 +54,7 @@ SAVE_BYTES = b"PROFILE_ZERO_SAVE_V1\n"
 VBLANK_SCRIPT = "12 4000 4\n240 0008 4\n"
 # What the profile-zero package produces on the deterministic guest clock
 # (SR_DETERMINISTIC_CLOCK=1), pinned once and checked on every host that runs the route: Windows
-# (windows_runtime, routes part) and Linux (native_tools, routes part) in hosted CI, and macOS
+# (windows_runtime, routes part) and Linux (native_tools, routes part, and linux_arm64) in hosted CI, and macOS
 # (#329) and Android (#360) as they arrive. Guest time there is a function of the guest's work
 # alone, so these are pure functions of the guest bytes and the runtime source. Values:
 # sha256 of RESULT.TXT and ROUNDTRIP.BIN, and the vblank and sha256 of the first frame
@@ -624,6 +625,10 @@ def _run_package(manifest_path: Path, guest: Path, package_dir: Path,
     image = package_dir / f"{game_name}_image.bin"
     if not executable.is_file() or not image.is_file():
         raise AssertionError(f"package executable or guest image is missing for {manifest['id']}")
+    if expected := build_environment.get("NK_PROFILE_ZERO_EXPECT_MACHINE"):
+        machine = linux_portable.elf_facts(executable)[0]
+        if machine != expected:
+            raise AssertionError(f"{manifest['id']} executable: expected {expected}, got {machine}")
 
     memstick = package_dir / "memstick"
     memstick.mkdir()
@@ -882,6 +887,29 @@ class ProfileZeroManifestTests(unittest.TestCase):
                 block = workflow[start:end if end >= 0 else len(workflow)]
                 self.assertIn(f'{PROFILE_ZERO_REQUIRED}: "1"', block)
                 self.assertIn(command, block)
+
+    def test_arm64_route_refuses_an_x86_64_package_before_launch(self) -> None:
+        # #3444: check the executable named by package.json, even on a host that can run both.
+        from test_linux_portable import _elf
+
+        path = MANIFEST_PATHS[0]
+        manifest = _manifest(path)
+        package = {"format": "nakagawa-aot-package", "title": {"id": manifest["id"]},
+                   "cache": {"codegen_options": {"profile": "none"}}, "runtime": {"run_entry": "0"},
+                   "executable": {"path": "game"}, "generated_objects": []}
+        report = {"artifacts": {"executable": "game", "compiled_objects": ["game.o"]}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_text(json.dumps(package), encoding="utf-8")
+            (root / "build-report.json").write_text(json.dumps(report), encoding="utf-8")
+            (root / "game").write_bytes(_elf(machine=62))
+            (root / f"{manifest['game_name']}_image.bin").touch()
+            with mock.patch.object(subprocess, "run", side_effect=[
+                subprocess.CompletedProcess([], 0), AssertionError("attempted to launch the wrong executable"),
+            ]) as run:
+                with self.assertRaisesRegex(AssertionError, "expected aarch64, got x86_64"):
+                    _run_package(path, root / "guest.prx", root, {"NK_PROFILE_ZERO_EXPECT_MACHINE": "aarch64"}, "make")
+                run.assert_called_once()
 
     def test_cross_host_digests_cover_every_manifest(self) -> None:
         ids = {_manifest(path)["id"] for path in MANIFEST_PATHS}

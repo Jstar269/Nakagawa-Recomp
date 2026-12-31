@@ -189,6 +189,11 @@ STRICT_C_UNITS: dict[str, StrictUnit] = {
         # As for hle_thread_selftest.c: it includes sched.c and tests its SDL3 path.
         defines=("SR_SCHED_LIVENESS_TEST", "SR_SDL3VK"),
     ),
+    # mpeg.c, which it includes, has the parts that it tests only under this define.
+    "tests/native/psmf_media_selftest.c": StrictUnit(
+        recipes=("psmf-media-selftest",),
+        defines=("SR_MPEG_MEDIA_SELFTEST",),
+    ),
     "tests/native/gpu_coherence_selftest.c": StrictUnit(
         recipes=("$(GPU_COHERENCE_BIN)",),
         defines=("SR_GPU_COHERENCE_SELFTEST",),
@@ -214,6 +219,11 @@ STRICT_C_UNITS: dict[str, StrictUnit] = {
     "tests/native/test_package_builder.c": StrictUnit(
         recipes=("package-builder-test-bin",),
         defines=("NK_PLAYER_UI_REGRESSION_TEST", "NK_PLATFORM_STOP_TEST_SEAM"),
+    ),
+    # The listing count that nk_zip.h declares under this define (#4266).
+    "tests/native/test_nk_zip.c": StrictUnit(
+        recipes=("native-core-tests",),
+        defines=("NK_SAVES_TEST_SEAMS",),
     ),
     # The RA bridge uses pinned player-only rcheevos headers. Those include roots come from
     # the player recipe, not the generic native-core include set.
@@ -371,8 +381,8 @@ VENDORED_BUILDS: dict[str, VendoredBuild] = {
         recipes=("$(BUILD_DIR)/atrac3p_%.o",),
         flags=("-Wall", "-Wextra", "-DSR_SDL3VK", "-D_CRT_SECURE_NO_WARNINGS",
                "-DSR_FLIGHT_RECORDER_LINKED", "-DPERF_AOT_INSTRUCTIONS=0", "-DSR_PUBLIC_SAFE",
-               "-Isrc/rt", "-Isrc/core", "-Isrc/rt/atrac3p",
-               "-Isrc/rt/atrac3p/libavcodec", "-Isrc/rt/atrac3p/libavutil"),
+               "-Isrc/rt/atrac3p", "-Isrc/rt/atrac3p/libavcodec",
+               "-Isrc/rt/atrac3p/libavutil", "-Isrc/rt", "-Isrc/core"),
     ),
     "src/rt/h264_ffmpeg_sub/": VendoredBuild(
         recipes=("$(BUILD_DIR)/h264sub_%.o",),
@@ -470,6 +480,14 @@ DOC_TESTS = {
     "docs/images/*": ("tools.test_readme_images",),
     "docs/PLATFORMS.md": ("tools.test_readme_images",),
     "docs/RELEASE_NOTES_v*.md": ("tools.test_readme_images",),
+}
+
+#: The Android app's files and the test modules that read or compile them (#5498).  They stand outside
+#: the source trees below, so without this a change to only the app's Java selected no test.  Hosted CI
+#: runs the Python job for each of these paths, and its quick run takes this selection too.
+ANDROID_TESTS = {
+    "android/": ("tools.test_android_build",),
+    "android/app/src/main/java/": ("tools.test_android_toolchain",),
 }
 
 #: Source trees whose files may be read, compiled, or mutated directly by a
@@ -589,7 +607,7 @@ TREE_READER_TESTS: dict[str, tuple[str, ...]] = {
                    "tools.test_nkstate"),
     "src/rt/*.h": ("tools.test_perf_attribution", "tools.test_native_driver_hardening.TestRuntimeSetjmp"),
     "src/rt/hle*.c": ("tools.test_hle_sources",),
-    "tests/native/": ("tools.test_debug",),
+    "tests/native/": ("tools.test_debug", "tools.test_failure_codes"),
     "tests/native/*_selftest.c": ("tools.test_env_registry",),
 }
 
@@ -601,6 +619,7 @@ TREE_READER_TESTS: dict[str, tuple[str, ...]] = {
 #: that a gate runs (``ci_paths._is_unexecuted_test``), and this table runs none.
 TREE_READER_DECLARED_SCANS: dict[str, dict[str, tuple[tuple[str, str, bool], ...]]] = {
     # A source tree, through a loop over pairs, a pattern of another module, or a parameter.
+    "bundle_build_inputs": {"self.prefix / folder": ()},  # the build tools' own headers
     "build_system_parity": {"ROOT / folder": (("src", "*", True), ("src", "*.[ch]", True))},
     "ci_paths": {"ROOT": (("tests/native", "*.py", True),)},  # ci_paths._NATIVE_DOCS_READER_GLOBS
     "platform_seam": {"root / scope": (("src", "*", True),)},  # tree_sources(): the scopes a caller passes
@@ -624,6 +643,7 @@ TREE_READER_DECLARED_SCANS: dict[str, dict[str, tuple[tuple[str, str, bool], ...
     "nk_cli_progress": {"Path(folder)": ()},
     "player_package_determinism": {"root": ()},
     "player_package_route": dict.fromkeys((
+        "stage", "stage / 'source'", "unpacked", "source_root",  # a staged release, and the tree's own fonts
         "package", "package_dir", "self.prebuilt", "self.program", "self.user_root"), ()),
     "prep_fail_closed": dict.fromkeys(("path", "root"), ()),
     "production_smoke": {"directory": ()},
@@ -637,6 +657,7 @@ TREE_READER_DECLARED_SCANS: dict[str, dict[str, tuple[tuple[str, str, bool], ...
     "sched_invariants": {"build_root": ()},
     "showcase": dict.fromkeys(("build", "package_dir"), ()),
     "stage_install": dict.fromkeys((
+        "self.stage", "folder", "repository",  # a staged release, and the repository's own pages
         "dest", "self.repo / 'assets' / 'fonts' / 'ui'", "stage", "top"), ()),
     "title_qualification": {"tq.TITLE_DIR": ()},
     "validate_assets": {"tree": ()},
@@ -1187,7 +1208,8 @@ NARROWABLE_MODULES: dict[str, NarrowableModule] = {
             "TestBringupReportOpcodeNames": (
                 ("imported:analyze", "imported:nk_cli", "parse"), "uses synthetic opcode and report data"),
             "DisplaySmokeFirstFrameSidecarTests": (("parse",), "reads synthetic image sidecars"),
-            "DisplaySmokeRecordingTests": (("parse",), "uses temporary frames and a fake encoder"),
+            "DisplaySmokeRecordingTests": (
+                ("imported:test_flight_diff", "parse"), "uses temporary frames, timing fixtures and a fake encoder"),
             "DisplaySmokeVramdumpCaptureTests": (("parse",), "checks a mock capture and the runtime header"),
         },
     ),
@@ -3048,7 +3070,8 @@ def python_test_modules(paths: list[str]) -> list[str]:
     that name it, as hosted CI runs the Python job for it.  A changed document selects the
     test modules that name its file name, as hosted CI runs the Python suite for it (#3361);
     ``DOC_TESTS`` adds the module that checks ``docs/images/`` (#3351), and for the pages the
-    README's badges are drawn from.  A changed ``src/`` or ``tests/native/`` file selects the
+    README's badges are drawn from; ``ANDROID_TESTS`` adds the modules that read the Android app
+    (#5498).  A changed ``src/`` or ``tests/native/`` file selects the
     modules that name it and the cheap tree readers that ``TREE_READER_TESTS`` declares for its
     path; the other tree readers are left to hosted CI (``TREE_READER_HOSTED_ONLY``, #3609)."""
     modules = set(_python_test_modules_without_sources(paths))
@@ -3080,6 +3103,9 @@ def _python_test_modules_without_sources(paths: list[str], *, documents: bool = 
         for doc, doc_modules in DOC_TESTS.items():
             if fnmatch.fnmatchcase(path, doc):
                 modules.update(doc_modules)
+        for folder, android_modules in ANDROID_TESTS.items():
+            if path.startswith(folder):
+                modules.update(android_modules)
         if not path.startswith("tools/") or not name.endswith(".py"):
             continue
         if name.startswith("test_"):

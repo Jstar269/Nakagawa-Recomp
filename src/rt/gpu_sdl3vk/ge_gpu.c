@@ -313,7 +313,6 @@ typedef struct {
 typedef struct {
     PipeKey key;
     int32_t sx, sy, sw, sh;                /* scissor rect */
-    uint32_t region_start;
     float   bconst[4];                     /* blend constants (FIX factors) */
     PushPC  pc;
     VkDescriptorSet dset;
@@ -2443,7 +2442,6 @@ static GeGpuFbDescriptor target_descriptor(uint32_t fba, uint32_t stride, uint32
 static int target_rows_cover_scissor(uint32_t fba, uint32_t stride, uint32_t fmt) {
     const uint32_t rows = target_rows(fba, stride, fmt);
     if (rows >= FB_H) return 1;
-    if (ge_region_start(s_ge)) return rows >= 32;   /* the wrapped columns can reach past the scissor */
     const int last = s_ge->scis_y2 < (int)FB_H - 1 ? s_ge->scis_y2 : (int)FB_H - 1;
     return last < (int)rows;
 }
@@ -4426,31 +4424,6 @@ static void verts_span(float lo, float hi, int lim0, int lim1, int *g0, int *g1)
     *g1 = x1;
 }
 
-/* A translated viewport keeps the original pixel centres and texture coordinates.
- * Odd starts need one strip per column. Even starts split only at the wrap. Use the
- * same strips for the draw, destination hazards and guest write-back (#5717). */
-static SnapRect region_strip(uint32_t start, SnapRect src, int *dy) {
-    const int x = ge_region_column(start, src.x0, dy);
-    int w = src.x1 - src.x0;
-    if (start & 1u) w = 1;
-    if (w > 64 - x) w = 64 - x;
-    SnapRect r = { x, src.y0 + *dy, x + w, src.y1 + *dy };
-    if (r.y1 > 32) r.y1 = 32;
-    return r;
-}
-
-static SnapRect region_rect(uint32_t start, SnapRect src) {
-    if (!start) return src;
-    SnapRect out = k_snap_rect_empty;
-    while (!snap_rect_empty(&src)) {
-        int dy;
-        SnapRect strip = region_strip(start, src, &dy);
-        snap_rect_union(&out, &strip);
-        src.x0 += strip.x1 - strip.x0;
-    }
-    return out;
-}
-
 /* A batch's projected extent clipped to its scissor and the framebuffer. Write-backs use
  * the pixels the extent can cover. Hazards between batches keep the extra overlap margin. */
 static SnapRect raster_rect(const Batch *b, float x0, float y0, float x1, float y1, int exact) {
@@ -4465,7 +4438,7 @@ static SnapRect raster_rect(const Batch *b, float x0, float y0, float x1, float 
         if (sy1 < sy0) sy1 = sy0;
         verts_span(x0, x1, sx0, sx1, &r.x0, &r.x1);
         verts_span(y0, y1, sy0, sy1, &r.y0, &r.y1);
-        return region_rect(b->region_start, r);
+        return r;
     }
     /* Clamp in float before converting: a guard-band vertex may lie far outside int range. */
     float fx0 = floorf(x0) - 1.0f, fy0 = floorf(y0) - 1.0f;
@@ -4474,7 +4447,7 @@ static SnapRect raster_rect(const Batch *b, float x0, float y0, float x1, float 
     r.y0 = fy0 <= (float)sy0 ? sy0 : (fy0 >= (float)sy1 ? sy1 : (int)fy0);
     r.x1 = fx1 >= (float)sx1 ? sx1 : (fx1 <= (float)sx0 ? sx0 : (int)fx1);
     r.y1 = fy1 >= (float)sy1 ? sy1 : (fy1 <= (float)sy0 ? sy0 : (int)fy1);
-    return region_rect(b->region_start, r);
+    return r;
 }
 
 static SnapRect verts_rect_box(const Batch *b, uint32_t first, uint32_t count, int exact) {
@@ -5010,6 +4983,12 @@ static GegpuSelftestRecordCommands s_selftest_record_commands;
  * batch_source_readable recorded, and the draws recorded while the image they sample was tracked in
  * another layout than the one their set names (the coherence selftest wants none, in every case). */
 static unsigned long long s_selftest_src_transitions, s_selftest_src_unreadable_draws;
+/* The draws recorded so far in the render pass of an interlock run (RangeRec.rmw) that is being
+ * recorded, -1 outside one and on any other thread. Inside such a pass every draw loads and stores
+ * the pass's target in the interlock, so from its second draw on, the layer's WRITE_AFTER_WRITE on
+ * that image is between two draws the interlock orders (#6076, tests/native/gpu_coherence_selftest.c). */
+static _Thread_local int s_selftest_rmw_pass_draws = -1;
+int gegpu_selftest_interlock_pass_draws(void) { return s_selftest_rmw_pass_draws; }
 #endif
 
 static BatchCommandEmit batch_command_state_update(BatchCommandState *state, VkDescriptorSet descriptor,
@@ -5106,6 +5085,7 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
     vkCmdBeginRenderPass(s_cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
 #ifdef SR_GPU_COHERENCE_SELFTEST
     s_selftest_record_commands.render_pass_begins++;
+    s_selftest_rmw_pass_draws = rmw ? 0 : -1;
 #endif
 
     /* the vertex NDC transform is resolution-independent: scaling the viewport IS the
@@ -5209,28 +5189,10 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
         }
         const uint32_t first = b->first - (b->key.tnl ? tv0 : v0);
         const uint32_t instance = b->key.tnl ? param_base - p0 : 0;
-        if (!b->region_start) {
-            vkCmdDraw(s_cmd, b->count, 1, first, instance);
-        } else {
-            SnapRect src = { b->sx, b->sy, b->sx + b->sw, b->sy + b->sh };
-            while (!snap_rect_empty(&src)) {
-                int dy;
-                SnapRect dst = region_strip(b->region_start, src, &dy);
-                VkViewport vp = { (float)((dst.x0 - src.x0) * scale), (float)(dy * scale),
-                                  (float)cw, (float)ch, 0.0f, 1.0f };
-                src.x0 += dst.x1 - dst.x0;
-                if (snap_rect_empty(&dst)) continue;
-                VkRect2D clip = { { dst.x0 * scale, dst.y0 * scale },
-                                  { (uint32_t)((dst.x1 - dst.x0) * scale), (uint32_t)((dst.y1 - dst.y0) * scale) } };
-                vkCmdSetViewport(s_cmd, 0, 1, &vp);
-                vkCmdSetScissor(s_cmd, 0, 1, &clip);
-                vkCmdDraw(s_cmd, b->count, 1, first, instance);
-            }
-            depth_lean(lean, scale, (float)cw, (float)ch);
-            batch_state.have_scissor = 0;
-        }
+        vkCmdDraw(s_cmd, b->count, 1, first, instance);
 #ifdef SR_GPU_COHERENCE_SELFTEST
         if (batch_reads_dst(b)) s_selftest_record_commands.dst_read_draws++;
+        if (rmw) s_selftest_rmw_pass_draws++;
         {
             VkImageLayout *src_layout = NULL;
             if (batch_source_image(t, b, twin, &src_layout) && *src_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
@@ -5239,6 +5201,9 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
 #endif
     }
     vkCmdEndRenderPass(s_cmd);
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    s_selftest_rmw_pass_draws = -1;
+#endif
     if (twin && !rmw) t->tlayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 }
 
@@ -7185,12 +7150,29 @@ static int depth_readback_rows(DepthEnt *d, int y0, int y1, int cause, uint32_t 
             memcpy(SR_HOST_LINEAR(addr), &value, sizeof value);
         }
     }
+    const DepthRows previous = d->guest_has;
     depth_note_guest_has(d, y0, y1);
     d->read_back = 1;
     s_cnt_depth_commit++;
     depth_guest_rewritten(d, depth_first, depth_end - depth_first);
     tex_invalidate_span(tex_canonical(depth_first), tex_canonical(depth_first) + (depth_end - depth_first));
     depth_readback_note(cause, access, (uint32_t)readback_rows_bytes(DEPTH_BPP, (uint32_t)(y1 - y0)));
+    /* Give each picture the blocks just written. A gap between two runs of
+     * rows can hold a newer copy that has yet to reach guest VRAM. */
+    for (int y = y0; y < y1;) {
+        if (depth_rows_has(&previous, y)) { y++; continue; }
+        const int start = y++;
+        while (y < y1 && !depth_rows_has(&previous, y)) y++;
+        uint64_t lo, hi;
+        depth_guest_span(d, &(SnapRect){ 0, start, (int)width, y }, &lo, &hi);
+        if (lo < vram_off(depth_first)) lo = vram_off(depth_first);
+        if (hi > depth_end - 0x04000000u) hi = depth_end - 0x04000000u;
+        const BoxSpan span = { (uint32_t)lo, (uint32_t)hi, (uint32_t)(hi - lo), (uint32_t)(hi - lo) };
+        for (int i = 0; i < MAX_TGT; i++) {
+            Target *t = &s_tgts[i];
+            if (t->used && t->gpu_valid && !target_take_guest_bytes(t, &span, 0)) return 0;
+        }
+    }
     return 1;
 }
 
@@ -7485,6 +7467,46 @@ static Target *target_acquire(void) {
     return t;
 }
 
+/* A colour draw, display or copy needs the depth words in its rows first.
+ * Include queued depth even when the batch draws its colour elsewhere. */
+static int depth_before_colour(const VramBox *b) {
+    if (b->x0 >= b->x1 || b->y0 >= b->y1 || key_is_ram(b->fba)) return 1;
+    const uint32_t first = key_addr((uint32_t)b->fba) + (uint32_t)(b->y0 * b->row + b->x0 * b->bpp);
+    const uint32_t bytes = (uint32_t)((b->y1 - b->y0 - 1) * b->row + (b->x1 - b->x0) * b->bpp);
+    if (s_nbatch && s_cur && depth_span_overlaps(s_cur->dep, first, bytes)) {
+        for (uint32_t i = 0; i < s_nbatch; i++)
+            if (batch_moves_depth(&s_batch[i])) {
+                if (!submit_pending()) return 0;
+                break;
+            }
+    }
+    for (int i = 0; i < MAX_DEP; i++) {
+        DepthEnt *d = &s_deps[i];
+        if (depth_owes_span(d, first, bytes) && !depth_readback_rows(d, 0, FB_H, DEPTH_RB_REST, 0u)) return 0;
+    }
+    return 1;
+}
+
+/* A new depth image reads guest VRAM in depth_acquire. A reused one also
+ * needs any intervening colour, including gaps between two depth draws. */
+static int colour_before_depth(uint32_t zba, uint32_t stride) {
+    for (int i = 0; i < MAX_DEP; i++) {
+        DepthEnt *d = &s_deps[i];
+        if (!d->used || d->zba != zba || d->zstride != stride) continue;
+        const uint32_t lo = d->first - 0x04000000u, hi = d->end - 0x04000000u;
+        if (s_nbatch && s_cur && s_cur->fba < hi && lo < s_cur->fba + tgt_span_bytes(s_cur) &&
+            !submit_pending()) return 0;
+        for (int j = 0; j < MAX_TGT; j++)
+            if (vram_read_meets_drawn(&s_tgts[j], lo, hi) && !target_readback(&s_tgts[j])) return 0;
+        if (d->guest_moved) {
+            if (!depth_readback_for(d, DEPTH_RB_REST)) return 0;
+            depth_stale_but_owed(d);
+        }
+        break;
+    }
+    return 1;
+}
+
 /* Ensure s_cur points at the GE's current target, submitting pending work on a switch. */
 static int begin_target(void) {
     if (s_cpu_profile) s_cpu_profile_stats.target_calls++;
@@ -7507,10 +7529,10 @@ static int begin_target(void) {
         s_begin_past_vram_end = 1;
         return 0;
     }
-    /* What an access left owed under the target goes to guest VRAM before the batches still queued,
-     * whose depth would make it look like depth no access has seen (depth_note_drawn), are submitted. */
-    if (!depth_finish_partial(key_addr(fba), target_rows(fba, stride, s_ge->fbfmt & 3u) * stride *
-                              ((s_ge->fbfmt & 3u) == 3u ? 4u : 2u), NULL)) return 0;
+    const VramBox colour = vram_box(fba, stride, s_ge->fbfmt, 0, 0, FB_W, FB_H);
+    if (!depth_before_colour(&colour)) return 0;
+    if ((s_ge->clear ? (s_ge->clear_mode & 0x400u) != 0 : s_ge->ztest_enable) &&
+        !colour_before_depth(zba, zstride)) return 0;
     /* A depth buffer about to be loaded from guest VRAM needs what another one owes its bytes. */
     for (int i = 0; i < MAX_DEP; i++)
         if (s_deps[i].used && s_deps[i].cpu_dirty && s_deps[i].zba == zba && s_deps[i].zstride == zstride &&
@@ -11154,7 +11176,7 @@ static VramBox depth_vram_box(const DepthEnt *d, const SnapRect *b) {
 }
 
 /* May the image of `src` be bound as it is for the bound texture, as far as depth goes? Returns 0 when depth newer
- * than the image lies on the texture's rows in it, which no image takes, or when queued draws that the answer
+ * than the image lies on the texture's rows in it, or when queued draws that the answer
  * depends on did not submit: the texture is then decoded from guest VRAM. Queued draws count when the current depth
  * buffer shares the texture's bytes: their depth, and their colour, which makes the image newer. Another picture's
  * newer pixels there are not asked for here: rtt_sync_shared_rows brings them into the image, for the texels that
@@ -11288,8 +11310,8 @@ static void span_target_rows(const Target *t, uint32_t base, uint32_t stride, ui
 }
 
 /* Which target's image holds each of the rows [r0, r1), into `own`. Returns 0 when one is held by none, when
- * another target's pixels there wait to be written to guest VRAM, or when depth was ever drawn there. No image
- * takes depth (#5936), and which of the two is newer in a row is not known: `cseq` is of the whole image. */
+ * another target's pixels there wait to be written to guest VRAM, or when depth was ever drawn there.
+ * The texture then takes the guest words at 1x. */
 static int span_owners(uint32_t base, uint32_t stride, uint32_t fmt, int h, int r0, int r1, int8_t *own) {
     const uint32_t row = stride * (fmt == 3u ? 4u : 2u);
     memset(own + r0, -1, (size_t)(r1 - r0));
@@ -11732,8 +11754,6 @@ static int build_state(int persp, int sprite, const TexPrim *prim, Batch *b) {
     int sx1 = g->scis_x1 > 0 ? g->scis_x1 : 0, sy1 = g->scis_y1 > 0 ? g->scis_y1 : 0;
     int sx2 = (int)g->scis_x2 < last_col ? (int)g->scis_x2 : last_col;
     int sy2 = g->scis_y2 < FB_H - 1 ? g->scis_y2 : FB_H - 1;
-    b->region_start = ge_region_start(g);
-    ge_region_clip(b->region_start, &sx1, &sy1);
     if (sx1 > sx2 || sy1 > sy2) { b->sw = 0; return 1; }   /* nothing drawable */
     b->sx = sx1; b->sy = sy1; b->sw = sx2 - sx1 + 1; b->sh = sy2 - sy1 + 1;
 
@@ -12217,7 +12237,6 @@ typedef struct {
     int blend_enable; uint32_t blend_mode, fixa, fixb;
     uint32_t mask_rgb; int mask_alpha;
     int scis[4];
-    uint32_t region_start;
     int ztest_enable, zwrite_disable; uint32_t ztest, minz, maxz;
     int cull_enable; uint32_t cull;
     int tex_enable; uint32_t tex_addr, tex_bufw, tex_fmt, tex_wrap, tex_func, tex_env, tex_filter;
@@ -12252,7 +12271,6 @@ static void snap_fill(StateSnap *o, int persp, int sprite) {
     o->blend_enable = g->blend_enable; o->blend_mode = g->blend_mode;
     o->fixa = g->blend_fixa; o->fixb = g->blend_fixb;
     o->mask_rgb = g->mask_rgb; o->mask_alpha = g->mask_alpha;
-    o->region_start = ge_region_start(g);
     o->scis[0] = g->scis_x1; o->scis[1] = g->scis_y1; o->scis[2] = g->scis_x2; o->scis[3] = g->scis_y2;
     o->ztest_enable = g->ztest_enable; o->zwrite_disable = g->zwrite_disable;
     o->ztest = g->ztest; o->minz = g->minz; o->maxz = g->maxz;
@@ -12430,7 +12448,6 @@ static int stencil_depth_blind(const Batch *b) {
 
 static int batch_extends(const Batch *last, const Batch *b, uint32_t first) {
     return last->first + last->count == first && !memcmp(&last->key, &b->key, sizeof(b->key)) &&
-           last->region_start == b->region_start &&
            last->sx == b->sx && last->sy == b->sy && last->sw == b->sw && last->sh == b->sh &&
            !memcmp(last->bconst, b->bconst, sizeof(b->bconst)) &&
            !memcmp(&last->pc, &b->pc, sizeof(b->pc)) && last->dset == b->dset && last->pset == b->pset &&
@@ -12681,15 +12698,14 @@ static int tex_level_meets_own_fb(uint32_t addr, uint32_t bufw, int w, int h, ui
  * framebuffer (an off-screen part of the buffer used as a texture)? Then no batch of the draw, and
  * no primitive before it in the same state, changes a texel. Answered only where the texture's
  * texels are the framebuffer's pixels: the same format and stride, a whole pixel offset from the base, no
- * swizzle, no mip level, no reordering view of VRAM and no region start, which moves the pixels out of the
- * scissor. The texture unit clamps or wraps each texel index inside the texture's size (ge.c tex_coord), so
- * it reads nothing outside the rectangle. */
+ * swizzle, no mip level and no reordering view of VRAM. The texture unit clamps or wraps each texel index
+ * inside the texture's size (ge.c tex_coord), so it reads nothing outside the rectangle. */
 static int tex_outside_scissor(void) {
     const GeState *g = s_ge;
     const uint32_t stride = g->fbw ? g->fbw : 512u, bpp = (g->fbfmt & 3u) == 3u ? 4u : 2u;
     if (g->tex_fmt != (g->fbfmt & 3u) || g->tex_bufw != stride || g->tex_swizzle || ge_tex_mip_active(g) ||
         (is_vram(g->tex_addr) && (g->tex_addr & 0x00200000u)) || (is_vram(g->fbp) && (g->fbp & 0x00200000u)) ||
-        g->tex_w <= 0 || g->tex_h <= 0 || ge_region_start(g))
+        g->tex_w <= 0 || g->tex_h <= 0)
         return 0;
     const uint32_t fb0 = tgt_key(g->fbp), t0 = tgt_key(g->tex_addr);
     if (t0 < fb0 || (t0 - fb0) % bpp != 0u) return 0;
@@ -12706,17 +12722,15 @@ static int tex_reads_own_fb_tested(void) {
     return tex_level_meets_own_fb(g->tex_addr, g->tex_bufw, g->tex_w, g->tex_h, 0u, FB_H) && !tex_outside_scissor();
 }
 
-/* A draw into a framebuffer in main RAM that textures, at any level, from rows of it that the draw can
- * write: the scissor's, or under a region start all 32 its pixels may move to (a texture may stand right
- * after a small framebuffer's last row). ge.c samples
- * each pixel the draw has already stored; the GPU samples a copy from before the batch, the limit a
- * framebuffer in VRAM has. One in main RAM stays on ge.c for such a draw (#3286). */
+/* A draw into a framebuffer in main RAM that textures, at any level, from the scissor's rows of it (a
+ * texture may stand right after a small framebuffer's last row). ge.c samples each pixel the draw has already
+ * stored; the GPU samples a copy from before the batch, the limit a framebuffer in VRAM has. One in main RAM
+ * stays on ge.c for such a draw (#3286). */
 static int ram_fb_feedback(void) {
     const GeState *g = s_ge;
     if (is_vram(g->fbp) || g->clear || !g->tex_enable || !g->tex_addr) return 0;
-    const int moved = ge_region_start(g) != 0u;
-    const uint32_t row0 = moved ? 0u : (uint32_t)g->scis_y1;
-    const uint32_t row1 = moved ? 32u : (uint32_t)g->scis_y2 < FB_H ? (uint32_t)g->scis_y2 + 1u : FB_H;
+    const uint32_t row0 = (uint32_t)g->scis_y1;
+    const uint32_t row1 = (uint32_t)g->scis_y2 < FB_H ? (uint32_t)g->scis_y2 + 1u : FB_H;
     if (tex_level_meets_own_fb(g->tex_addr, g->tex_bufw, g->tex_w, g->tex_h, row0, row1)) return 1;
     for (uint32_t i = 0; ge_tex_mip_active(g) && i < g->tex_max_level; i++)
         if (tex_level_meets_own_fb(g->tex_mip_addr[i], g->tex_mip_bufw[i], 1 << g->tex_mip_wlog2[i],
@@ -12745,6 +12759,9 @@ static int gpu_state_unsupported_reason(void) {
         return GEGPU_FALLBACK_RAM_FB;
     if (s_ge->fbw > GEGPU_FB_MAX_STRIDE || (s_ge->zbw ? s_ge->zbw : s_ge->fbw) > FB_W)
         return GEGPU_FALLBACK_WIDE_STRIDE;
+    /* A drawing region that does not start at 0 moves each pixel on its own, some past the end of their
+     * row (ge.c region_move, #5717). No game is known to use one. */
+    if (s_ge->region_start) return GEGPU_FALLBACK_WIDE_STRIDE;
     /* Mip levels one Vulkan mip chain cannot hold (#1373). */
     return -1;
 }
@@ -12921,7 +12938,8 @@ static int software_fallback_begin_counted(int forced, int cause, int counted) {
     if (reason != GEGPU_FALLBACK_COLOR_TEST) cause = -1;
     s_replay_stats.fallback_prims++;
     if (counted) {
-        s_fallback_sw_prims[reason]++;
+        if (!s_fallback_sw_prims[reason]++ && !g_ace_on && !g_timing_package_on)
+            fprintf(stderr, "AUTHENTIC: software fallback: %s\n", gegpu_fallback_token(reason));
         if (cause >= 0 && cause < GEGPU_CTEST_CAUSES) s_ctest_sw_prims[cause]++;
     }
     return software_fallback_handover(reason, cause);
@@ -13121,9 +13139,6 @@ static int tex_own_forced(int persp, int sprite, float x0, float y0, float x1, f
                ((int)g->scis_x2 < last_col ? (int)g->scis_x2 : last_col) + 1, &px.x0, &px.x1);
     verts_span(y0, y1, g->scis_y1 > 0 ? (int)g->scis_y1 : 0,
                ((int)g->scis_y2 < FB_H - 1 ? (int)g->scis_y2 : FB_H - 1) + 1, &px.y0, &px.y1);
-    const uint32_t start = ge_region_start(g);
-    ge_region_clip(start, &px.x0, &px.y0);
-    px = region_rect(start, px);
     if (snap_rect_empty(&px)) return -1;
     s_tri_state.valid = 0;                 /* each of these primitives asks state_get */
     if (s_own_fba != fba || !state_is_current(persp, sprite)) {
@@ -13143,13 +13158,6 @@ static int tex_own_forced(int persp, int sprite, float x0, float y0, float x1, f
     }
     snap_rect_union(&s_own_drawn, &px);
     return -1;
-}
-
-/* psp.frag takes a transform-mode triangle's level of detail, and its cover at 1x, from the triangle's
- * edges in drawing coordinates (lod_span_q). Under a region start the pixels are drawn elsewhere: ge.c
- * draws such a triangle. */
-static int tri_lod_moved(int persp) {
-    return persp && ge_region_start(s_ge) && s_ge->tex_enable && !s_ge->clear && ge_tex_mip_active(s_ge);
 }
 
 /* tex_own_forced for a triangle. u / rw and v / rw are monotone along every line where rw > 0, so over the
@@ -13592,10 +13600,10 @@ static int highlight_mask_partial(void) {
 
 /* Flat attributes come from the first vertex. Inside the triangle the signed 15-bit values
  * plus 15 fractional bits fit in a word, so the shader can do the plane arithmetic modulo 2^32. */
-static void tri_uvq(GpuVert *out, const GeVtx *a, const GeVtx *b, const GeVtx *c, int persp) {
+static void tri_uvq(GpuVert *out, const GeVtx *a, const GeVtx *b, const GeVtx *c, int use_planes) {
     out[2].plane[3] = 1u;   /* cut to sixteenths, even in through mode */
     if (s_scale != 1 && !(s_tvcpu && s_tscale == 1)) return;   /* only a picture at 1x reads the planes (texel_place) */
-    if (!persp || !ge_uvq_measured(a, b, c, (float)s_ge->tex_w, (float)s_ge->tex_h)) return;
+    if (!use_planes || !ge_uvq_measured(a, b, c, (float)s_ge->tex_w, (float)s_ge->tex_h)) return;
     const long long ax = (long long)(out[0].x * 16), ay = (long long)(out[0].y * 16);
     const long long bx = (long long)(out[1].x * 16), by = (long long)(out[1].y * 16);
     const long long cx = (long long)(out[2].x * 16), cy = (long long)(out[2].y * 16);
@@ -13617,6 +13625,75 @@ static void tri_uvq(GpuVert *out, const GeVtx *a, const GeVtx *b, const GeVtx *c
     const float far_u = fmaxf(fabsf(a->u / a->rw), fmaxf(fabsf(b->u / b->rw), fabsf(c->u / c->rw)));
     const float far_v = fmaxf(fabsf(a->v / a->rw), fmaxf(fabsf(b->v / b->rw), fabsf(c->v / c->rw)));
     out[2].plane[3] = far_u < 4000.0f && far_v < 4000.0f ? 2u : 3u;
+}
+
+/* #6175. Only the sprite can move: another triangle can share any vertex.
+ * Reach out to a matching edge on the far side of a gap. Never cut into the
+ * sprite's 1x pixels (#5937), and require the edge to span the whole side,
+ * from corner to corner. The 1x pixels can reach up to half a pixel past a
+ * corner, and the added strip then does so with them. */
+typedef struct {
+    uint32_t first;
+    float x[2], y[2];
+} SpriteCorners;
+
+static void sprite_join_axis(GpuVert *v, int x, float edge, float tip, float lo, float hi,
+                             const float side[2], const float span[2]) {
+    const int high = tip > edge;
+    if (edge != side[high] || tip == edge || lo > span[0] || hi < span[1]) return;
+    const float from = x ? v[0].x : v[0].y, to = x ? v[4].x : v[4].y;
+    const float old = high ? to : from;
+    if (high ? edge <= old : edge >= old) return;
+    /* If a sprite starting at the tip could still own this pixel, leave
+     * the strip alone. Its left edge gets an extra 1/16 (ge_sprite_columns). */
+    if (high ? tip <= old + (x ? 0.5625f : 0.5f) : tip > old - 0.5f) return;
+    /* Keep the texture slope, including on turned sprites. Vertex 1 is
+     * across from 0, vertex 2 below it. The edge clamp still uses 1x. */
+    const GpuVert *end = &v[x ? 1 : 2];
+    const float t = (edge - old) / (to - from);
+    const float du = (end->u - v->u) * t, dv = (end->v - v->v) * t;
+    for (int i = 0; i < 6; i++) {
+        float *p = x ? &v[i].x : &v[i].y;
+        if (*p != old) continue;
+        *p = edge;
+        v[i].u += du;
+        v[i].v += dv;
+    }
+}
+
+static void sprite_join(const SpriteCorners *s, const GpuVert *tri) {
+    GpuVert *v = &s_vcpu[s->first];
+    for (int i = 0; i < 3; i++) {
+        const GpuVert *a = &tri[i], *b = &tri[(i + 1) % 3], *c = &tri[(i + 2) % 3];
+        if (a->x == b->x)
+            sprite_join_axis(v, 1, a->x, c->x, fminf(a->y, b->y), fmaxf(a->y, b->y), s->x, s->y);
+        if (a->y == b->y)
+            sprite_join_axis(v, 0, a->y, c->y, fminf(a->x, b->x), fmaxf(a->x, b->x), s->y, s->x);
+    }
+}
+
+/* A through-mode hook sees one primitive. Match a fractional sprite to
+ * the consecutive triangles on either side in the same pending batch.
+ * Each triangle is visited at most twice. A new batch starts a new run. */
+static void sprite_neighbours(uint32_t first, const float *x, const float *y) {
+    static uint32_t start, next, generation;
+    static SpriteCorners sprite;
+    if (!s_nbatch) return;
+    const Batch *b = &s_batch[s_nbatch - 1];
+    if (b->first + b->count != s_nverts || b->key.cull || b->mp) return;
+    if (first != next || first == b->first || generation != s_flushgen) {
+        generation = s_flushgen;
+        start = first;
+        sprite.first = UINT32_MAX;
+    }
+    next = s_nverts;
+    if (x) {
+        sprite = (SpriteCorners){ first, { x[0], x[1] }, { y[0], y[1] } };
+        for (uint32_t i = start; i < first; i += 3) sprite_join(&sprite, &s_vcpu[i]);
+        start = next;
+    } else if (sprite.first != UINT32_MAX) {
+        sprite_join(&sprite, &s_vcpu[first]);
+    }
 }
 
 static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
@@ -13648,8 +13725,7 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     int own = -1;
     if (!soft_ctest && proj_reason < 0 && !s_wing_dst) {
         const int varying = A->highlight != C->highlight || B->highlight != C->highlight;
-        own = varying && highlight_mask_partial() ? GEGPU_FALLBACK_WRITE_MASK
-            : tri_lod_moved(persp) ? GEGPU_FALLBACK_TEXTURE : tri_own_forced(A, B, C, persp);
+        own = varying && highlight_mask_partial() ? GEGPU_FALLBACK_WRITE_MASK : tri_own_forced(A, B, C, persp);
     }
     if (__builtin_expect(s_wing_dst != NULL, 0)) {
         if (!wing_state(persp, 0, soft_ctest ? GEGPU_FALLBACK_COLOR_TEST : proj_reason, &prim, &b)) return cpu_profile_hook_leave(1);
@@ -13716,14 +13792,17 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
         memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
     }
     if (!projected && (((uint32_t)b.pc.cfg[0] >> 8) & F_TEX)) {
-        /* The planes count from the pixel's place in the target, which a region start moves. */
-        tri_uvq(&s_vcpu[first], A, B, C, persp && !b.region_start);
+        const int scaled = ((uint32_t)b.pc.cfg[0] >> (8 + F_TSCALE_SHIFT)) & 7u;
+        const int planes = persp || (s_scale == 1 && !scaled && ge_picture_triangle(s_ge, A, B, C));
+        tri_uvq(&s_vcpu[first], A, B, C, planes);
         if (s_tvcpu)
             for (uint32_t i = first; i < first + 3u; i++)
                 memcpy(s_tvcpu[i].plane, s_vcpu[i].plane, sizeof s_vcpu[i].plane);
     }
     cpu_profile_vertex_done(vertex_started, 3);
     append(&b, first, 3);
+    if (s_scale > 1 && !s_wing_dst && !persp && A->rw == 1 && B->rw == 1 && C->rw == 1)
+        sprite_neighbours(first, NULL, NULL);
     if (!s_wing_dst) {   /* a wing canvas draw is not the target's: no count, no HUD box */
         movie_note_write(s_cur, movie, 1, fminf(A->x, fminf(B->x, C->x)), fminf(A->y, fminf(B->y, C->y)),
                          fmaxf(A->x, fmaxf(B->x, C->x)), fmaxf(A->y, fmaxf(B->y, C->y)));
@@ -13912,10 +13991,11 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
      * pixels' edges, in either mode (ge_sprite_span, shared with ge.c, #1300, #5832, #5938). Above 1x its quad is that
      * rectangle, also when a corner lies between two pixels (#5937): a quad on the corners themselves
      * would leave its first pixel's top-left device sample, which the guest reads back, to what is
-     * below it. One rule for every sprite, whatever its texture, keeps two that abut there closed.
+     * below it. Only an edge matched by sprite_neighbours can reach out past this rectangle.
      * At 1x a sprite with a corner off the pixel grid (frac) keeps its quad on the snapped corners,
      * with their own coordinates: the pixel-centre, top-left coverage gives the same pixels. A transform-mode
-     * one with w 1 runs its texture from edge to edge of the pixels, so its quad is always the rectangle. */
+     * one with w 1 always uses the rectangle. On a shrinking axis ge_sprite_span adjusts
+     * the texture coordinates at its edges to keep the corner offset. */
     int ixa, ixb, iya, iyb;
     float ul, ur, vt, vbm;
     ge_sprite_span(p0->x, p0->rw, p1->x, p1->rw, persp, 1, u0, u1, &ixa, &ixb, &ul, &ur);
@@ -13989,7 +14069,9 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         sprite_nearest_axis(&va, &vb, yb - ya);
     }
 
-    float z = p1->z, fog = p1->fog;
+    /* pspautotests gpu/depth/precision: a sprite compares the whole part
+     * of its depth. D16 would round a half up. Keep the optional full depth. */
+    float z = s_depth32 ? p1->z : truncf(p1->z), fog = p1->fog;
     /* One factor for the whole sprite: under the color test, the middle of its 1/256 step, which
      * psp.frag truncates back whatever the interpolation adds (as a line's pixels carry it). */
     if (persp && s_ge->fog_enable && color_test_active(s_ge))
@@ -14045,6 +14127,8 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     }
     cpu_profile_vertex_done(vertex_started, 6);
     append(&b, first, 6);
+    if (s_scale > 1 && frac && !s_wing_dst && !persp && !glyph_bound && ge_sprite_on_grid(p0, p1))
+        sprite_neighbours(first, qx, qy);
     if (!s_wing_dst) {
         movie_note_write(s_cur, movie, 1, sx0, sy0, sx1, sy1);
         s_cnt_spr++;
@@ -15163,7 +15247,7 @@ static int hook_xfer(uint32_t startdata) {
     }
     /* The copy reads the newest pixels of its source box, and grows dst's drawn box as a draw does. The
      * write-backs reach the two images as held CPU writes, which they take before the copy. */
-    if (!vram_box_settle(&from, src)) return 0;
+    if (!depth_before_colour(&from) || !depth_before_colour(&to) || !vram_box_settle(&from, src)) return 0;
     if (!depth_finish_under_target(dst)) return 0;
     if (!target_claim_box(dst, (int)dx, (int)dy, (int)(dx + w), (int)(dy + h))) return 0;
     if (!target_sync_cpu_writes(src) || !src->gpu_valid) return 0;
@@ -15542,7 +15626,8 @@ int gegpu_present(uint32_t fbaddr, int fmt, uint32_t stride) {
     /* The display shows guest bytes, so the pixels that a target at another address holds of them are
      * written back, which also brings them to this address's target. */
     const VramBox screen = vram_box(fba, stride ? stride : 512u, (uint32_t)fmt, 0, 0, DRAW_W, FB_H);
-    if ((queued_draws_meet(&screen) && !submit_pending()) || !vram_box_settle(&screen, target_find_by_fba(fba)))
+    if ((queued_draws_meet(&screen) && !submit_pending()) ||
+        !depth_before_colour(&screen) || !vram_box_settle(&screen, target_find_by_fba(fba)))
         return GEGPU_PRESENT_TARGET_FAILED;
     /* A display buffer too near the end of VRAM for 272 rows shows rows the target does not hold
      * (target_rows): the CPU presents it from guest VRAM, as before targets there were made, once

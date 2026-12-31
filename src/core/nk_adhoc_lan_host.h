@@ -11,9 +11,8 @@
  * another (27313). The host joins its own server through that same client, at the address it
  * serves on, and the other players type that address.
  *
- * Opt-in and Experimental (docs/ONLINE_FEATURES.md, "Local play"). Nothing in this file runs
- * unless the caller starts a host: no socket exists before nk_lan_host_start and none after
- * nk_lan_host_stop.
+ * Opt-in and Experimental (docs/ONLINE_FEATURES.md, "Local play"). The TCP listeners live from
+ * nk_lan_host_start to nk_lan_host_stop. The card controls UDP separately.
  *
  * Every byte a peer sends is treated as hostile:
  *   - the listeners bind only the IPv4 address the caller names, which must be a loopback,
@@ -177,6 +176,27 @@ typedef struct NkLanHostAddress {
  * nothing listens. */
 size_t nk_lan_host_local_addresses(NkLanHostAddress *out, size_t cap);
 
+/* The Local play card owns this search or invitation. Close on leaving.
+ * A finished search keeps its results until the card clears them. */
+typedef struct NkLanDiscovery {
+    NkLanHostAddress net;
+    uintptr_t fd;
+    uint32_t broadcast;
+    uint64_t start, next;
+    unsigned reads, count;
+    unsigned unsent; /* answers in a row that couldn't be sent */
+    bool open, hosting;
+    struct { char address[16], label[68]; } rooms[8];
+#ifdef NK_LAN_HOST_TEST_HOOKS
+    int recv_error_for_test;
+    unsigned fail_sends_for_test;   /* this many of the next sends fail */
+#endif
+} NkLanDiscovery;
+
+bool nk_lan_discovery_start(NkLanDiscovery *d, NkLanHostAddress net, bool hosting, uint64_t now);
+bool nk_lan_discovery_tick(NkLanDiscovery *d, uint64_t now, const char *game, const char *name);
+void nk_lan_discovery_close(NkLanDiscovery *d);
+
 /* True when no interface of this device that is up has `address` (host order), so nothing can be
  * hosted there now. False when one has it, and when the interface list cannot be read. */
 bool nk_lan_host_address_missing(uint32_t address);
@@ -212,6 +232,17 @@ void nk_lan_host_work_for_test(const NkLanHost *host, NkLanHostWorkForTest *out)
 bool nk_lan_host_stream_input_done_for_test(size_t buffered, size_t needed);
 /* Tests only: the next pump finds that `ms` more passed since the last one, as after a pause. */
 void nk_lan_host_pause_for_test(NkLanHost *host, uint32_t ms);
+
+/* Tests only: what the last nk_lan_host_stop waited for. */
+typedef struct NkLanHostStopForTest {
+    bool end_checked;    /* the ending loop ran endings_step at least once */
+    bool relay_at_limit; /* the relaying loop reached its limit with work still pending */
+    unsigned end_left;   /* ending connections still open when the wait ended */
+    unsigned end_sleeps; /* sleeps while waiting for ending connections to close */
+    uint64_t spent_ms;   /* real time spent in the stop's waits */
+    uint64_t end_limit_ms;
+} NkLanHostStopForTest;
+void nk_lan_host_last_stop_for_test(NkLanHostStopForTest *out);
 #endif
 
 #ifdef __cplusplus

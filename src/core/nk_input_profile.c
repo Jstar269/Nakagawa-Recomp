@@ -14,10 +14,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(_WIN32) || defined(_WIN64)
-#include <windows.h>
-#endif
-
 /* -----------------------------------------------------------------------------
  * String Helpers
  * -------------------------------------------------------------------------- */
@@ -725,6 +721,8 @@ static bool check_source_conflict(
     return true;
 }
 
+static const char *const touch_keys[] = {"touch_sideways", "touch_upright"};
+
 NkResult nk_input_profile_validate(
     const NkInputProfile *profile,
     char *diag_buf,
@@ -747,6 +745,17 @@ NkResult nk_input_profile_validate(
                      profile->schema_version, NK_INPUT_PROFILE_SCHEMA_VERSION);
         }
         return NK_ERROR_GENERIC;
+    }
+
+    for (int side = 0; side < 2; ++side) {
+        for (int i = 0; i < NK_TOUCH_ZONE_PAUSE; ++i) {
+            const NkTouchButton b = profile->touch[side].button[i];
+            if (b.size && (b.size < NK_TOUCH_MIN_SIZE || b.size > NK_TOUCH_MAX_SIZE ||
+                           b.x < 0 || b.x > 1000 || b.y < 0 || b.y > 1000)) {
+                diag_set(diag_buf, diag_buf_sz, "invalid %s button %d", touch_keys[side], i);
+                return NK_ERROR_GENERIC;
+            }
+        }
     }
 
     if (profile->guid[0] == '\0') {
@@ -1588,6 +1597,25 @@ static void copy_utf8_bounded(char *dst, size_t dst_sz, const char *src) {
     dst[n] = '\0';
 }
 
+/* Only edited buttons are stored, each as [zone, x, y, size]. */
+static bool parse_touch_layout(const JsonNode *list, NkTouchLayout *layout) {
+    if (list->type != JSON_ARRAY || list->u.arr.count > NK_TOUCH_ZONE_PAUSE) return false;
+    for (size_t i = 0; i < list->u.arr.count; ++i) {
+        const JsonNode *row = list->u.arr.items[i];
+        int v[4];
+        if (row->type != JSON_ARRAY || row->u.arr.count != 4) return false;
+        for (int j = 0; j < 4; ++j) {
+            const JsonNode *n = row->u.arr.items[j];
+            if (n->type != JSON_NUMBER || !n->u.num.is_integer ||
+                n->u.num.num_val < 0 || n->u.num.num_val > 1000) return false;
+            v[j] = (int)n->u.num.num_val;
+        }
+        if (v[0] >= NK_TOUCH_ZONE_PAUSE || layout->button[v[0]].size || !v[3]) return false;
+        layout->button[v[0]] = (NkTouchButton){v[1], v[2], v[3]};
+    }
+    return true;
+}
+
 static bool parse_mapping_node(
     const JsonNode *node,
     int doc_version,
@@ -1846,6 +1874,14 @@ static bool parse_mapping_node(
             return false;
         }
         out->touch_pad_off = !touch_pad->u.bool_val;
+    }
+    for (int side = 0; side < 2; ++side) {
+        const JsonNode *list = obj_get(node, touch_keys[side]);
+        if (list && !parse_touch_layout(list, &out->touch[side])) {
+            diag_set(diag_buf, diag_buf_sz, "invalid %s layout", touch_keys[side]);
+            nk_input_profile_init_default(out);
+            return false;
+        }
     }
 
     /* Final validation pass (checks range, deadzone sum, and conflicting bindings) */
@@ -2322,6 +2358,17 @@ static void write_mapping_body(FILE *f, const NkInputProfile *profile, int inden
     fprintf(f, "%s],\n", pad);
 
     if (profile->touch_pad_off) fprintf(f, "%s\"touch_pad\": false,\n", pad);
+    for (int side = 0; side < 2; ++side) {
+        bool started = false;
+        for (int i = 0; i < NK_TOUCH_ZONE_PAUSE; ++i) {
+            const NkTouchButton b = profile->touch[side].button[i];
+            if (!b.size) continue;
+            if (!started) fprintf(f, "%s\"%s\": [", pad, touch_keys[side]);
+            fprintf(f, "%s[%d, %d, %d, %d]", started ? ", " : "", i, b.x, b.y, b.size);
+            started = true;
+        }
+        if (started) fprintf(f, "],\n");
+    }
 
     /* The second stick (schema 8), only in a document that uses it. */
     if (nk_input_profile_uses_second_stick(profile)) {
@@ -2395,6 +2442,7 @@ static NkResult profile_document_write(
     /* A profile a newer player saved is never replaced, and an older one is kept
        as <file>.v<n>.bak before this one replaces it (nk_user_data_schema.h). A file of a
        schema this build reads is not a newer player's, also when this document needs less. */
+    if (strlen(file_path) >= NK_MAX_PATH) return NK_ERROR_PATH_TOO_LONG;
     const int schema = nk_input_profile_file_needs_schema(doc);
     long found_version = nk_user_data_file_version(file_path, NK_INPUT_PROFILE_MAX_FILE_BYTES);
     const long replaces = found_version > schema &&
@@ -2460,27 +2508,11 @@ static NkResult profile_document_write(
         return NK_ERROR_IO;
     }
 
-#if defined(_WIN32) || defined(_WIN64)
-    WCHAR wtmp[32768], wtarget[32768];
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, tmp_path, -1, wtmp, 32768) <= 0 ||
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, file_path, -1, wtarget, 32768) <= 0) {
+    if (nk_rename_utf8(tmp_path, file_path) != 0) {
         nk_remove_utf8(tmp_path);
-        diag_set(diag_buf, diag_buf_sz, "failed UTF-8 conversion for path '%s'", file_path);
-        return NK_ERROR_IO;
-    }
-
-    if (!MoveFileExW(wtmp, wtarget, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(wtmp);
-        diag_set(diag_buf, diag_buf_sz, "atomic replace failed for '%s'", file_path);
-        return NK_ERROR_IO;
-    }
-#else
-    if (rename(tmp_path, file_path) != 0) {
-        remove(tmp_path);
         diag_set(diag_buf, diag_buf_sz, "atomic rename failed from '%s' to '%s'", tmp_path, file_path);
         return NK_ERROR_IO;
     }
-#endif
 
     return NK_OK;
 }
@@ -2987,10 +3019,11 @@ bool nk_aim_apply(const NkAimConfig *cfg, NkAimState *state, int32_t dx, int32_t
 
 /* The layout is nk_touch_zones (nk_input_profile.h), in window heights: a pad whose area is the
  * whole window, one high and `shape.aspect` wide. */
-static void touch_zones_for(NkTouchShape shape, NkTouchZone z[NK_TOUCH_ZONE_COUNT]) {
+static void touch_zones_for(NkTouchShape shape, const NkTouchLayout *layout,
+                            NkTouchZone z[NK_TOUCH_ZONE_COUNT]) {
     const NkTouchArea unit = {0.0f, 0.0f, shape.aspect, 1.0f,
                               shape.height_mm > 0.0f ? 1.0f / shape.height_mm : 0.0f};
-    nk_touch_zones(&unit, z);
+    nk_touch_layout_zones(&unit, layout, z);
 }
 
 static NkTouchShape touch_shape(NkTouchShape shape) {
@@ -3129,7 +3162,7 @@ bool nk_touch_controls_finger_down(NkTouchControls *tc, int64_t finger_id, float
     }
     NkTouchZone z[NK_TOUCH_ZONE_COUNT];
     shape = touch_shape(shape);
-    touch_zones_for(shape, z);
+    touch_zones_for(shape, tc->layout, z);
     x *= shape.aspect;
     /* Leave the slot free so a slide from Pause cannot press a game button. */
     if (touch_in_zone(&z[NK_TOUCH_ZONE_PAUSE], x, y, 0.0f)) return true;
@@ -3153,7 +3186,7 @@ void nk_touch_controls_finger_motion(NkTouchControls *tc, int64_t finger_id, flo
     if (slot < 0) return;
     NkTouchZone z[NK_TOUCH_ZONE_COUNT];
     shape = touch_shape(shape);
-    touch_zones_for(shape, z);
+    touch_zones_for(shape, tc->layout, z);
     touch_place(&tc->fingers[slot], z, x * shape.aspect, y, shape.aspect);
 }
 

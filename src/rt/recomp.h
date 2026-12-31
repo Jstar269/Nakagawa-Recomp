@@ -1357,8 +1357,8 @@ static inline uint32_t sr_vfpu_pfx_outside(uint32_t prefix, int n) {
  * vadd, vsub, vmul, vscl, vmov, vabs, vneg, vsat0, vsat1, vmin, vmax, vscmp, vsge, vslt and vcmov, the last column
  * of vmscl and vmmov, and the last lane of the forms below. Recorded: vadd.s/.p/.t (prefix_ctrl.expected and
  * prefix_sat.expected) and, at .t, vmov to vslt and vcmovt with conditions 1 and 6 (PSP-VFPU-PREFIX-003; vneg.t is
- * its one negated lane). By extension: vsub, vmul, the other widths and conditions, vcmovf, and vscl and vmscl under
- * a scalar that would make the product -0 or a NaN. docs/HARDWARE_ORACLE.md lists where PPSSPP differs. */
+ * its one negated lane). PSP-VFPU-PREFIX-004 adds narrow arithmetic, moves and conditional moves.
+ * Unrecorded widths and conditions follow the same rule by extension. */
 static inline void sr_vfpu_zero_outside(float *d, int n, uint32_t sp, uint32_t tp) {
     const uint32_t lanes = sr_vfpu_pfx_outside(sp, n) | sr_vfpu_pfx_outside(tp, n);
     for (int i = 0; i < n && lanes != 0u; i++)
@@ -1414,11 +1414,9 @@ static inline void sr_vfpu_const_read(float *r, const CpuState *s, int n, uint32
 
 /* The T operand of vscl and of vmscl's last column: one register in every lane, under the prefix's abs, constant and
  * negate bits. The swizzle is the scalar's own row, not the prefix's, so a constant lane is entry `row` of the table:
- * 0 (3 with abs) in row 0, then 1 (1/3), 2 (1/4) and 1/2 (1/6). Every record has its scalar in row 0
- * (prefix_consume.expected vscl.q, prefixes.expected checkVScl, PSP-VFPU-PREFIX-002 and -003). Rows 1 to 3 are
- * PPSSPP-derived, not PSP-measured: hrydgard/ppsspp bbdc8a8f9847ba777056e8f11f9406cc1c8e18c0,
- * Core/MIPS/MIPSIntVFPU.cpp Int_VScl and Int_Vmscl. sr_vfpu_scalar_row_note logs the first use once per run. */
-void sr_vfpu_scalar_row_note(void);
+ * 0 (3 with abs) in row 0, then 1 (1/3), 2 (1/4) and 1/2 (1/6). PSP-VFPU-PREFIX-002 and -003 record row 0, -004 rows
+ * 1 to 3. Rows 1 to 3 are derived from hrydgard/ppsspp bbdc8a8f9847ba777056e8f11f9406cc1c8e18c0,
+ * Core/MIPS/MIPSIntVFPU.cpp Int_VScl and Int_Vmscl. */
 static inline void sr_vfpu_scalar_read(float *r, const CpuState *s, uint8_t idx, int n, uint32_t prefix) {
     const uint8_t lanes[4] = {idx, idx, idx, idx};
     const uint32_t row = idx & 3u, constants = (prefix >> 12) & ((1u << n) - 1u);
@@ -1426,7 +1424,6 @@ static inline void sr_vfpu_scalar_read(float *r, const CpuState *s, uint8_t idx,
     if (row != 0u && constants != 0u) {
         for (int i = 0; i < n; i++)
             if ((constants >> i) & 1u) prefix |= row << (2 * i);
-        sr_vfpu_scalar_row_note();
     }
     sr_vread(r, s, lanes, n, prefix ? prefix : SR_VFPU_PFX_ID);
 }
@@ -1508,6 +1505,20 @@ static inline float sr_vfpu_from_bits(uint32_t u) {
     float x;
     memcpy(&x, &u, 4);
     return x;
+}
+/* PSP-VFPU-PREFIX-004. vsbz.s and vlgb.s use the raw bits even for denormals and NaNs. */
+static inline void sr_vfpu_exponent(CpuState *s, uint8_t dst, uint8_t src, int vlgb) {
+    float x;
+    sr_vread(&x, s, &src, 1, s->vfpuCtrl[0]);
+    const uint32_t u = sr_vfpu_bits(x), m = u & 0x7fffffu;
+    const int e = (u >> 23) & 255;
+    if (vlgb) {
+        if (!e) x = sr_vfpu_from_bits(0xff800000u);
+        else if (e == 255) x = sr_vfpu_from_bits((u & 0xff800000u) | ((m & 127u) << 16));
+        else x = (float)(e - 127);
+    } else if (e && (e != 255 || !m)) x = sr_vfpu_from_bits(0x3f800000u | m);
+    sr_vfpu_zero_outside(&x, 1, s->vfpuCtrl[0], SR_VFPU_PFX_ID);
+    sr_vwrite(s, &dst, &x, 1, s->vfpuCtrl[2]);
 }
 static inline float sr_vfpu_daz(float x) {
     const uint32_t u = sr_vfpu_bits(x);
@@ -2264,6 +2275,7 @@ typedef struct SrAotReturnBoundary {
  * import, or at a loop's edge) has the interpreter's own frame on the host stack, which nothing describes.
  * Only a refusal's text reads this. */
 #define SR_BOUNDARY_INTERPRETED 0x40u
+#define SR_BOUNDARY_RESUMING 0x80u  /* Load under a resumed guest stack */
 
 /* The active AOT return stack follows the running guest fiber. Each TCB owns
  * one descriptor; sched_run swaps it with the active descriptor around every
@@ -2279,6 +2291,7 @@ typedef struct {
     uint32_t drain_body;       /* the innermost such body, in a build with resume points */
     size_t scopes_live;        /* callback or interrupt scopes open on this fiber */
     SrModuleBases module_bases; /* which image of a module loaded twice its bodies run in (#3974) */
+    struct SrSuspendedStack *suspended;
 } SrAotReturnBoundaryStack;
 
 /* A same-fiber callback or interrupt may run while caller frames are suspended.
@@ -2340,10 +2353,12 @@ int sr_aot_return_boundary_capture_resume(CpuState *s, uint32_t target);
 
 /* 1 when `target` is the resume PC of a live linked call of `s` above the floor whose callee
  * entry $sp is at or below `sp`: an interpreted `jr $ra` there returns past the call the
- * interpreter runs for, to that call's caller (#2016). */
+ * interpreter runs for, to that call's caller (#2016). A restored suspended
+ * $sp also hands back for the caller to check its PC (#4937). */
 int sr_aot_return_boundary_encloses_resume(CpuState *s, uint32_t target, uint32_t sp);
 
-/* 1 when a callback or interrupt handler runs and `sp` is in a frame of the code it interrupted.
+/* 1 when a stack switch returns to its parent, or a callback or interrupt
+ * handler runs and `sp` is in a frame of the code it interrupted.
  * `entry_sp` is the $sp the handler was entered at if it has no linked call yet. That code goes on
  * by itself after the handler, so a return there, a throw's or a longjmp's, is none (#4301).
  * 0 also for a frame that the interpreter runs outside that code's outermost call record: the
@@ -2426,6 +2441,7 @@ typedef enum SrResumeStatus {
     SR_RESUME_NO_RESUME_POINT,     /* "no-resume-point": the body has no such point */
     SR_RESUME_POINT_KIND,          /* "resume-point-kind": a call point innermost, or a park below a frame */
     SR_RESUME_BUSY,                /* "resume-busy": the fiber already holds call records or a transfer */
+    SR_RESUME_SUSPENDED_STACK,     /* "suspended-stack": a guest coroutine is waiting to resume */
 } SrResumeStatus;
 
 const char *sr_resume_status_name(SrResumeStatus status);
@@ -2815,6 +2831,7 @@ extern uint32_t g_ge_stall_addr;
  * empty, or a SIGNAL behaviour that is not modelled. A fault stops the list
  * at that command; ge_take_signal_fault names it once. */
 extern uint32_t g_ge_signal_stack_limit;
+uint32_t ge_signal_stack_depth(void);
 extern uint32_t g_ge_signal_handler;
 typedef struct {
     uint32_t pending;   /* PAUSE or SYNC word waiting for FINISH */
@@ -3781,6 +3798,7 @@ void     sched_vtime_refresh(void);
 uint32_t sched_display_current_hcount(void);
 uint32_t sched_display_accumulated_hcount(void);
 int      sched_display_is_vblank(void);
+int      sched_display_is_vsync(void);
 /* Advance guest-visible VCOUNT by the number of elapsed display periods the
  * scheduler source just latched.  This is display-period accounting, deliberately
  * separate from deliver_vblank()/sr_vblank_tick(), which runs once per serviced
@@ -3821,7 +3839,8 @@ uint32_t sched_terminate_thread(uint32_t uid);      /* sceKernelTerminateThread 
 uint32_t sched_suspend_thread(uint32_t uid);        /* sceKernelSuspendThread */
 uint32_t sched_resume_thread(uint32_t uid);         /* sceKernelResumeThread */
 uint32_t sched_rotate_thread_ready_queue(int priority); /* sceKernelRotateThreadReadyQueue; 0 = caller's priority */
-uint32_t sched_alarm_set(uint32_t clock_us, uint32_t handler, uint32_t common); /* sceKernelSetAlarm: UID, or an error >= 0x80000000 */
+uint32_t sched_alarm_info(uint32_t uid, uint32_t words[5]);
+uint32_t sched_alarm_set(uint64_t clock_us, uint32_t handler, uint32_t common); /* sceKernelSetAlarm: UID, or an error >= 0x80000000 */
 uint32_t sched_alarm_cancel(uint32_t uid);          /* sceKernelCancelAlarm; 0 or UNKNOWN_ALMID */
 uint32_t sched_delete_thread(uint32_t uid);          /* sceKernelDeleteThread object removal */
 int      sched_thread_cancel_wakeup(uint32_t uid);  /* sceKernelCancelWakeupThread; uid 0=current */

@@ -36,6 +36,7 @@ layout(push_constant) uniform Compose {
     ivec2 size;
     uint cut_blocks;   /* this many bad blocks make the pair a cut */
     uint aux;          /* 1: HUD masks, 2: depth */
+    float position;
 } pc;
 
 const float SAME = 0.008;      /* about 2/255: the same pixel */
@@ -51,6 +52,11 @@ bool on_hud(vec2 uv, bool newer) {
     uint i = uint(g.y * HUD_SIZE.x + g.x);
     uint word = newer ? new_hud.bits[i >> 5] : old_hud.bits[i >> 5];
     return ((word >> (i & 31u)) & 1u) != 0u;
+}
+
+/* The field holds half the displacement. Sample the two ends around their midpoint. */
+vec2 midpoint(vec2 uv, vec2 d) {
+    return uv + (1.0 - 2.0 * pc.position) * d;
 }
 
 /* The caller has checked that the centre tap's two ends are off the HUD; with the masks, a side
@@ -120,23 +126,26 @@ void main() {
     for (int i = 0; i < 5; i++) {
         vec4 f = texelFetch(field, clamp(cell + around[i], ivec2(0), cells - 1), 0);
         vec2 d = f.xy;
+        vec2 mid = midpoint(uv, d);
         if (hud) {
-            bool ha = on_hud(uv - d, false), hb = on_hud(uv + d, true);
+            bool ha = on_hud(mid - d, false), hb = on_hud(mid + d, true);
             if (ha || hb) {
                 if (!(ha && hb) && f.z < one_cost) { one_sided = d; one_cost = f.z; side = ha ? 2 : 1; }
                 continue;
             }
         }
-        float e = misfit(uv, d, px);
+        float e = misfit(mid, d, px);
         if (e < best_e) { best_e = e; best = d; }
     }
     if (side != 0 && LUMA_TO_FIT * one_cost < best_e) {
+        uv = midpoint(uv, one_sided);
         vec3 c = side == 1 ? textureLod(old_frame, uv - one_sided, 0.0).rgb
                            : textureLod(new_frame, uv + one_sided, 0.0).rgb;
         imageStore(out_frame, p, vec4(c, 1.0));
         return;
     }
+    uv = midpoint(uv, best);
     vec3 a = textureLod(old_frame, uv - best, 0.0).rgb;
     vec3 b = textureLod(new_frame, uv + best, 0.0).rgb;
-    imageStore(out_frame, p, vec4(best_e < FITS ? (a + b) * 0.5 : a, 1.0));
+    imageStore(out_frame, p, vec4(best_e < FITS ? mix(a, b, pc.position) : a, 1.0));
 }

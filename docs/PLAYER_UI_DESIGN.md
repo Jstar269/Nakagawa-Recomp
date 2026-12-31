@@ -185,13 +185,17 @@ Labels, chips and eyebrows are drawn in caps (`nk_ui_caps`); the words stay sent
   (`test_focus_ring_waits_for_keys_after_touch` in `tests/native/test_nk_ui_core.c`).
 - A focusable control calls `nk_ui_register_button` and, when focused, `nk_ui_focus_ring(ui, id, radius)`. A focused
   secondary button also fills with `surface_high`; a focused card's edge becomes `line_strong`.
-- Arrow keys move to the nearest control in that direction. A control may name the control an Up and a Down move
-  from it land on instead (`nk_ui_register_button_between`, `nk_ui_button_between`; a tab of `nk_ui_section_tabs`
-  names its Down neighbour in `NkUiSection.down`), for a place where the nearest one by position is not the next
-  one to a person: a list of full-width rows under a strip of small tabs. Position measures to a control's middle,
-  so under a narrow tab a small button further down can be nearer than the full-width row just below the tab, and
-  a Down move would pass the whole list. A named neighbour wins over position and is taken even when its scroll
-  container has it out of view; the move then scrolls it in.
+- Up and Down on the D-pad or arrow keys take the next row first, then use alignment and distance to choose a
+  control on it. They visit the rows clipped at either end of a scrolling list before leaving it. For a button
+  taller than the viewport they start at the near edge and scroll through to the other edge.
+  Left and Right cross between parallel lists. Cards that scroll together, as in Settings and Controls, mark
+  their buttons with `NK_UI_BUTTON_LEFT_COLUMN` or `NK_UI_BUTTON_RIGHT_COLUMN`. Vertical moves stay in that
+  card until they reach a shared row, including the first row of actions when the buttons wrap.
+  A row scrolled partly behind a tab strip counts as beside a tab only where the two are visible together.
+- A named neighbour (`nk_ui_register_button_between`, `nk_ui_button_between`) takes precedence when it can take
+  focus, even out of view. The move scrolls it in. For example, Down from each Enhanced tab enters the first
+  row of the list (`NkUiSection.down`). On a game's page, Up from the next card visits the last line of actions
+  when they wrap, including Build for Android on its own line, or Play online below them when enabled.
 - A control that a scroll container clips away whole is otherwise reached only from inside that container, whose
   rows scroll it into view, never from a control outside it. A scroll container knows the one it sits in
   (`NkUiFocusScroller.parent`), and a control in the inner one counts as inside the outer one: the last row of a
@@ -255,12 +259,18 @@ When the focused control itself goes (a card replaced or removed under it) or tu
 stand-in (see Focus), and that control is scrolled into view as a move would scroll it.
 
 A page opens at its top, its first line in view, whichever control its first focus is on (#4817): when the page
-changes, the player calls `nk_ui_open_page`, which puts every container at its top and leaves the first focus where
+changes, the player calls `nk_ui_open_page`, which stops any glide, puts each container at its top and leaves focus where
 it is, below the edge or not, until the user moves or presses. Coming back to a page is the exception: the control the
 user left it by is scrolled into view (`nk_ui_focus_return`). What goes on below the edge shows a scroll bar, a card
 page's card included. A card page whose buttons would lie under the edge keeps them in a foot that does not scroll
 (`scr_flow_begin_footed`, `scr_flow_foot`), and Down takes each row of the card, cut off or not, before the foot. The
-running build's card is the one page that opens elsewhere: it follows its newest line of output.
+running build follows its newest line of output, even when that moves the title out of view. Scroll away
+to read earlier lines. Scrolling back to the newest line or the end resumes following.
+
+Online play and Local play keep the heading and the decision buttons in view. The text between them scrolls
+in its own box, including the room search and its results on Local play. Page Up and Page Down or the pad's
+triggers scroll the box. On the keyboard forms at 150% text, the small label sits beside the title so the
+first line of help fits above the field, the reason for a refusal and the keys.
 
 A button whose action can't be undone carries `NK_UI_BUTTON_FINAL` (#4318): it counts only a press that began once it
 had been on the screen for a second (`NK_UI_FINAL_WAIT_S`), from the pointer, a finger, the keyboard and a controller
@@ -301,7 +311,8 @@ and was the last input, the control shows hover: a secondary, danger or tab cont
 primary button with `accent_hover`, a card fills with `surface_high` and its edge becomes `line_strong`, and the
 add card fills with `surface_raised`. Held down on the control it went down on, it shows press: `accent_pressed`,
 `pressed_danger`, or `pressed` for every other control (the add card: `surface_high`). A key or a pad button hides hover until the pointer moves
-again, and the pointer leaving the window clears it. Hover never moves focus, and only the ring shows focus
+again, and the pointer leaving the window clears it. A finger leaves after the tap or drag. A cancelled
+touch never clicks. A pen can still hover. Hover never moves focus, and only the ring shows focus
 (`test_pointer_hover_and_press` and `test_pointer_respects_clip` in `tests/native/test_nk_ui_core.c`).
 
 ### Layout grid
@@ -454,8 +465,10 @@ cut motion too; the motion itself is tested at a moving clock in `tests/native/t
 
 Four project-authored ribbons drift behind every launcher screen (`nk_ui_waves_element`, drawn first and outside
 the layout), never in game. Their combined alpha is capped so every text colour keeps WCAG AA over the brightest
-point. The SDL_Renderer and Vulkan backends both draw them through the CPU reference at a third of the window
-size, scaled up with a linear filter, and keep the frame until the command changes.
+point. SDL_Renderer and Vulkan reuse the same texture until the wave command changes. Both draw it on the CPU
+at a third of the window width (up to 480 pixels) and scale it up with a linear filter. In each column the CPU
+blends only the rows each ribbon covers. All four ribbons use one table of opacity values per picture.
+`test_wave_picture` compares each RGBA channel with the original formula and allows one step of difference.
 
 ## Components
 
@@ -751,8 +764,8 @@ another card opens. PLAY of an installed build never asks, and no setting turns 
 Asked once (#5840; when it opens: [`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#update-check)). The setup asks it in its
 UPDATES step: YES enables checks at startup and checks now, NO leaves them off, BACK returns to the previous step.
 A setup started later in the run that showed the welcome page, or while Go offline is on, leaves it out.
-A player whom the setup has not asked gets it over the library, but never in the run that showed the welcome page. There
-it has the Stop game card's shape: the title "Tell me when a newer version is out?", one `BODY_S` line in `paper`
+Otherwise it waits for the first game, ignoring bundled demos. It opens with the library, without first showing
+the library alone. It has the Stop game card's shape: the title "Tell me when a newer version is out?", one `BODY_S` line in `paper`
 ("Nakagawa checks GitHub when it starts. You can turn this off in Settings."), then YES (primary, the first focus) and
 NO. Back and closing the window are NO. Another view over the library takes the question down unanswered, and it comes
 back with the library. A press made before the card was drawn does not answer it. Prompt bar: MOVE, SELECT, NO.
@@ -787,10 +800,11 @@ the title "The saves couldn't be backed up.", why in `muted`, "Delete them anywa
 (first focus) and DELETE WITHOUT A BACKUP (`DANGER`). Back returns to the card with its boxes as they were. The
 question comes every time, and no setting answers it. A save that can't be read, or a Memory Stick in use, is no such
 case: nothing is removed and the error card says why. Before anything is deleted, every save is tried (#4947): it moves
-aside and straight back, by a rename that a full drive has room for too. When one can't move, because a program has a
-file in it open or the drive has no room even for the rename, nothing is removed and the error card names it. The saves
-themselves go last, together or not at all. One opened since the try sends them all back: they and the game stay, and
-the card says that what Nakagawa made for the game is already deleted. When Nakagawa or the PC stops while a save is on
+aside and straight back. When one can't move, because a program has a file in it open or the drive has no room even for
+the rename, nothing is removed and the error card names it. On a drive too full for the small record that a move needs,
+the try moves nothing: what Nakagawa made for the game goes first, which can free the room (#5807). The saves themselves
+go last, together or not at all. One that can't move then, or was opened since the try, sends them all back: they and
+the game stay, and the card says that what Nakagawa made for the game is already deleted. When Nakagawa or the PC stops while a save is on
 its way, the next start puts it back. When it stops while they are deleted, the next start deletes the rest, only
 those the removal named and only with the backup it made still there and whole, and the library says once that they are
 deleted and that the backup is on the Saves page, or that there is none (#6038). With anything unclear, another image
@@ -860,7 +874,9 @@ Restore and Add a save back the saves up first. A restore whose backup finds tha
 them stops, and nothing is restored (#4946). A restore checks the whole backup before it touches anything, writes it into
 a new folder beside the save folder, and only then renames the save folder to `<folder>-backup-<date>` and puts the
 new one in its place; any failure before that swap leaves the saves as they were, and a failed swap puts the old
-folder back. Add a save makes its copy beside the save folder too.
+folder back. A backup that left out installed data or a homebrew program's own files (#5625) is put back save by save
+instead: the rest of the folder stays, and what each save replaces goes to `<folder>-aside-<date>`. Add a save makes its
+copy beside the save folder too.
 
 Back up, Restore and Add a save run on a worker (#6086). Meanwhile the card shows "Copying your saves" in `BODY`
 `paper`, the backup's date or the save's name in `muted`, how far it is as a number and a bar (the bar only sweeps until
@@ -938,7 +954,9 @@ title uses, belong to no game or are not on the stick. Each one is the title's f
 on, by its whole name, unless its name makes it another library game's: that one stays the
 other game's, and the result names it. The ones it replaces go whole to
 `Kept copies/<DISC_ID>-restore-<date>`, and the result names the saves it left because
-another game uses them or they are shared. A homebrew program in the library whose import
+another game uses them or they are shared. What a homebrew program wrote in its `PSP/GAME`
+folder goes back file by file, and not at all when the program there is not the one the backup
+was made with, which the result says by the folder's name. A homebrew program in the library whose import
 can't be read still counts as a user of its `PSP/GAME` folder, so Remove and RESTORE leave that
 folder; when nothing says which folder is its own, Remove leaves every one. ADD A SAVE puts
 the save in the stick's `PSP/SAVEDATA`; a name that does not start with the game's ID asks "*name* does not
@@ -1070,8 +1088,9 @@ CHEATS on the title page, between SAVES and BACK, opens a flow card, 720 px wide
 there for a disc the user added, not for the showcase demos, and reads "CHEATS (2 ON)" while the Cheats setting is on
 and a start would apply cheats. The eyebrow is CHEATS (EXPERIMENTAL) with an `accent_dark` diamond, then the game's name in `TITLE`
 and one `BODY_S` `muted` line saying where the list is from ("From your file cheats/*DISC_ID*.ini.", or the cheat
-database) and that a change applies the next time the game starts; a game with no cheat file gets where to put one
-instead. A `warning` line follows when the file or the saved choices cannot be used. The next `BODY_S` line says
+database) and that a change applies the next time the game starts. For a missing file, Android points to the cheat
+database in Settings. A computer also shows where to put the file. A `warning` line follows when the file or the
+saved choices cannot be used. The next `BODY_S` line says
 what a start applies: "Cheats are off. Nothing here applies until you turn Cheats on." in `muted`, or the count of
 cheats on in `ready`, in `warning` when one of them cannot run. One row of buttons: CHEATS: ON or CHEATS: OFF (the
 Settings switch, the first focus) and BACK. A `BODY_S` `warning` line under them says why the last change was
@@ -1114,16 +1133,16 @@ in the dialog card the wizard and error screens use, 820 px wide. A status pill 
 `muted`, CAN'T PLAY YET or NOT ON THE LIST YET `error`) with the disc ID and YOUR DISC (or BETA / UNOFFICIAL) tags; the game's name in
 `TITLE` ("PSP game" when the disc has none); one `BODY` lead saying what Nakagawa can do with it; then the checks in an
 inset box, one row each: the status word in its colour (132 px), what was checked (124 px), and the sentence in
-`muted`, two lines of it from a 680 px tall window and one below that. Verify allows two lines from 720 px.
+`muted`. Here and on Check the disc, each row grows to fit its whole sentence.
 On both screens, NOT BUILT YET, CHECKED LATER and missing or stand-in fonts use `muted`. Fonts shows the game
 page's short note. Settings > PSP fonts keeps the full list. A check the player can act on, such as an unreadable
 font import, uses `warning`. Only a check that keeps the disc out of the library uses `error`.
 A disc this version cannot use is not offered to the library: its reason replaces the
-lead's second line and the card offers CHOOSE ANOTHER DISC and BACK. While the disc is read, the card shows its path,
-an indeterminate bar and CANCEL. The whole card fits the 960 x 540 minimum window.
+lead's second line and the card offers CHOOSE ANOTHER DISC and BACK. While the disc is read, the card shows its file name on Android,
+an indeterminate bar and CANCEL. The card scrolls in a short window.
 
 A disc whose program files are encrypted, and that only needs decrypted copies the user makes from their own disc,
-is not a dead end ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). Its pill reads NEEDS YOUR FILES
+is not a dead end. Its pill reads NEEDS YOUR FILES
 (`warning` triangle), the lead says the game needs files from the user's own disc, and a FILES TO ADD box takes the
 place of the check rows: one sentence that Nakagawa couldn't decrypt some files and can use decrypted copies, one row per
 file (NEEDED in `warning` or REPLACE in `error`, the file name to put in the folder in `DATA`, and "copy of" the disc
@@ -1173,11 +1192,15 @@ player goes to another window, including one on a second screen. In Online or Lo
 seconds after the session ends or the lobby is lost. A new session cancels that pause (#6066).
 LAUNCHER AND SOUND contains Game volume, Launcher fullscreen,
 Accessibility, Menu sounds, Controls, Check for updates, Launcher music, Music volume and Game page music, then
-the controller and saves folder captions. CHECK FOR UPDATES opens the Updates card and asks GitHub
+the controller and saves folder captions. A build without update checks says so and offers no retry or
+check at start. Otherwise CHECK FOR UPDATES opens the Updates card and asks GitHub
 (see [network use](SETUP.md#network-use)). Left and Right go to the row beside in the other card, which each
 row names (`nk_ui_focus_beside`): a name that wraps at a larger text size sets the two cards' rows unevenly, and
 the page may have scrolled that row out of view, yet the move never lands on the row above or on the top bar.
 A switch leaves most of its cell empty, so its name takes that room before it wraps.
+
+On Android, Settings omits Game fullscreen and the private saves path. Only a Roomy landscape window
+offers Launcher fullscreen. Accessibility shows the display scale even when Compact fits the page at another scale.
 
 A line between the page and the prompt bar says in one sentence what the row the player is at does (#4546), in
 `BODY_S` `muted` on `surface_raised`, as wide as the cards. The page's heading sentence already says that game settings
@@ -1194,7 +1217,8 @@ one that is not its control's in the catalog, and for a row the line pushes out 
 Below the cards are DONE (saves and returns to the Library), ONLINE AND DEVELOPER,
 THIRD-PARTY NOTICES and BUILD TOOLS AND CACHE (#1306: the share libraries switch, CLEAR SHARED LIBRARY CACHE and
 REMOVE BUILD TOOLS; #4009: the build games when added switch, on by default); the online options, the notices, build
-tools and cache and the removal check are dialog cards.
+tools and cache and the removal check are dialog cards. The bar says BACK TO SETTINGS only for a direct
+return. BACK on a licence document returns to Third-party notices, whether opened from Settings or About.
 REMOVE IMPORTED FONTS (#5592) on PSP fonts opens a question that says which fonts it removes and how to
 import them again. CANCEL has focus beside REMOVE FONTS. Back cancels. Both answers return to PSP fonts.
 The button is disabled while there is no import to remove.
@@ -1462,6 +1486,10 @@ the stick's four keys (UP, DOWN, LEFT, RIGHT; I, K, J and L by default) as rows 
 pushes that axis to its edge in game, then the keys Nakagawa keeps. Under the card, beside BACK, MOUSE AIM: OFF or
 MOUSE AIM: ON says whether the mouse moves that stick too; the card has no room for it at the largest text size.
 
+On Android, LAYOUT beside TOUCH PAD opens a preview of the current mapping (#6169). NEXT BUTTON
+has focus. Drag a button or use the direction and size buttons. The two views keep separate
+positions and sizes. Reset clears the view shown. Done and Back return to LAYOUT.
+
 With CONTROLLER shown, the same row has MENU SELECT: BOTTOM or MENU SELECT: RIGHT (#2576). It
 chooses which of the pad's two buttons selects in the launcher and in the in-game menu; the other one goes back, here
 when held too. It is a setting of the launcher (`confirm_button` in `settings.json`, `south` or `east`, handed to a game
@@ -1568,13 +1596,16 @@ developer mode ends. The screens keep their width, so the panel covers their rig
 
 ### First run (C7)
 
+On Android the launcher draws the start mark after reading settings, before loading the library,
+recovering files, finding demos and reading controller pictures.
 The first frame starts a one-second clock while the library checks its packages. The mark stays
 until those checks finish. A press skips it and goes no further. Direct launches, returns from a game,
 named views, captures, scripts and runs without a window skip it. Reduce motion cuts to the next
 page as soon as the library is ready.
 
 Only a profile without games, settings or a nickname sees Welcome. ADD A GAME opens the disc
-page of the setup. TRY A DEMO focuses the first demo, and LOOK AROUND opens the library. Each saves
+page of the setup. TRY A DEMO opens the first playable demo's game page in the library row's order.
+Back returns to the library. Without a playable demo the button is absent. LOOK AROUND opens the library. Each saves
 `welcome_done` in settings version 2. Nickname stays in Settings. The mark moves from 26% of the
 page height to 21% on Welcome or to the top bar's actual box in 0.65 seconds. Pages fade over
 0.45 seconds. Setup slides out 30% and in 40% over 0.6 seconds, reversing on Back.
@@ -1589,14 +1620,16 @@ GAME chooses and checks the disc. BUILD GAME and SKIP save the game and copy fil
 The game's tools question comes before LOOK. BACK never queues the same request again.
 A tools download that fails, or a build that can't start, shows its card over the setup, and the card's Back goes on
 with the setup.
+After a copy, Back to the picker shows the finished copy and the file name Android supplied.
 BACK on GAME leaves the setup and ends the copy of a picked file, and GAME says "Import canceled." when the setup
 opens again.
 LOOK sets the library default, the game's Ace switch where available and text size.
 CONTROLS appears with a controller and offers setup for an unknown one. NAME groups the nickname
 and game language. A nickname or update question answered before this setup is left out, chip included. BACK passes
-by an update question answered in this setup. Android can ask for build notifications instead during a build. PLAY shows
+by an update question answered in this setup. On the PLAY step Android can ask to show build notifications. PLAY shows
 progress, the ready game or how to build later.
-Leaving for the library keeps the build running. Developer mode and PSP fonts live in Settings.
+PLAY fades to the library over 0.45 seconds. The mark glides between the two top bars. Reduce motion
+keeps the cut. The build keeps running. Developer mode and PSP fonts live in Settings.
 
 ### Error dialogs (C8)
 

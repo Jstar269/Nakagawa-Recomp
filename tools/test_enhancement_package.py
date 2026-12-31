@@ -16,7 +16,9 @@ Tests fail-closed boundaries:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import contextlib
+import functools
 import copy
 import decimal
 import difflib
@@ -76,6 +78,7 @@ from enhancement_package import (
     verify_and_resolve_data_sites,
     verify_and_resolve_sites,
 )
+from json_schema_subset import DeclarationValidator, SchemaViolation
 from nk_core import package_cache
 
 SCHEMA_PATH = ROOT / "assets" / "enhancement_package.schema.json"
@@ -1921,6 +1924,23 @@ class _SynthTimingElfFixture(unittest.TestCase):
 
 class TestEnhancementAotCodegenAndCache(_SynthTimingElfFixture):
     """Verify authentic byte-identity, all 6 transform classes, fail-closed digest rejection, and AOT cache epoch."""
+
+    def test_media_hold_contract_precedes_admission(self) -> None:
+        """#3396 accepts the design only. The validator still refuses the field on a valid timing package."""
+        package, _ = self._make_package_and_symbols(b"synthetic")
+        validate_package(package)
+        for value in (False, True):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    EnhancementPackageError, r"Unknown properties forbidden: \['hold_during_media'\]"):
+                validate_package({**package, "hold_during_media": value})
+
+        contract = (ROOT / "docs" / "ENHANCEMENT_CONTRACT.md").read_text(encoding="utf-8")
+        entry = "#### 11.3.16. Media Hold (`hold_during_media`, Not Yet Admitted)"
+        self.assertEqual([line for line in contract.splitlines() if line.startswith("#### 11.3.16.")], [entry])
+        for heading in ("## 6.", "### 9.5.", "### 9.12."):
+            with self.subTest(heading=heading):
+                section = contract.partition("\n" + heading)[2].partition("\n#")[0]
+                self.assertIn("section 11.3.16", section)
 
     def test_timing_identity_preserves_positional_codegen_options(self) -> None:
         from codegen import CodegenOptions
@@ -4672,7 +4692,6 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
     def test_published_package_refuses_another_disc_revision_or_image_by_name(self) -> None:
         cases = {
             "other_disc": dict(sfo_disc_id="ULES99999", disc_version="1.01"),
-            "other_revision": dict(sfo_disc_id=self.DISC, disc_version="1.00"),
             "modified_executable": dict(sfo_disc_id=self.DISC, disc_version="1.01", executable_sha256="cd" * 32),
         }
         for code, kwargs in cases.items():
@@ -4680,9 +4699,20 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
                 with self.assertRaisesRegex(self.nk_cli.PackageBuildError, rf"refused \({code}\)") as ctx:
                     self._select_published(**kwargs)
                 self.assertIn("Nothing was built", str(ctx.exception))
+        self._assert_other_revision(lambda: self._select_published(self.DISC, "1.00"), "synth.timing.60hz", "1.01", "1.00")
         # The disc is named before the title: another region's disc is other_disc, not a title mismatch.
         with self.assertRaisesRegex(self.nk_cli.PackageBuildError, r"refused \(other_disc\)"):
             self._select_published("ULES99999", "1.01", target_title_id="other-title")
+
+    def _assert_other_revision(self, select: Callable[[], Any], package_id: str, needed: str, version: str | None) -> None:
+        """The player reads one plain sentence. The refusal's name and the package's id are in the log."""
+        yours = f"Your disc is version {version}." if version else "Your disc doesn't name its version."
+        log = StringIO()
+        with contextlib.redirect_stderr(log), self.assertRaises(self.nk_cli.PackageBuildError) as refused:
+            select()
+        self.assertEqual(str(refused.exception), f"This Ace package is for version {needed} of the game. {yours}")
+        self.assertEqual(log.getvalue(), f"Ace package refused (other_revision): {package_id} needs disc version "
+                                         f"{needed}, got {version or 'unknown'}.\n")
 
     def _select_shipped(self) -> Any:
         return self.nk_cli._select_enhancement_package(
@@ -4751,22 +4781,21 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
         selected, target = select("2.00")
         self.assertEqual(selected, shipped.resolve())
         self.assertEqual(target, self.root / "packages" / "UCUS98744-enhanced-lbp.timing.native_60hz")
-        for code, kwargs in {
-            "other_revision": dict(disc_version="1.00"),
-            "modified_executable": dict(disc_version="2.00", executable_sha256="cd" * 32),
-        }.items():
-            with self.subTest(code):
-                with self.assertRaisesRegex(self.nk_cli.PackageBuildError, rf"refused \({code}\)") as ctx:
-                    select(**kwargs)
-                self.assertIn("Nothing was built", str(ctx.exception))
+        self._assert_other_revision(lambda: select("1.00"), package["id"], "2.00", "1.00")
+        with self.assertRaisesRegex(self.nk_cli.PackageBuildError, r"refused \(modified_executable\)") as ctx:
+            select("2.00", executable_sha256="cd" * 32)
+        self.assertIn("Nothing was built", str(ctx.exception))
         with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "requires an enhancement package"):
             select("2.00", disc_id="UCES99999")
 
     def test_published_package_needs_the_disc_identity(self) -> None:
-        for sfo_disc_id, disc_version in ((None, "1.01"), (self.DISC, None), ("", "")):
+        for sfo_disc_id, disc_version in ((None, "1.01"), ("", "")):
             with self.subTest(sfo_disc_id=sfo_disc_id, disc_version=disc_version):
                 with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "DISC_ID and DISC_VERSION"):
                     self._select_published(sfo_disc_id, disc_version)
+        for none in (None, ""):
+            self._assert_other_revision(functools.partial(self._select_published, self.DISC, none),
+                                        "synth.timing.60hz", "1.01", none)
 
     # The code-hook package beside the timing package (contract section 9.9).
 
@@ -4785,9 +4814,10 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
         path.write_text(json.dumps(hook), encoding="utf-8")
         return path
 
-    def _select_hook(self, package: Path | None = None, ace_cull: bool = False) -> Any:
+    def _select_hook(self, package: Path | None = None, ace_cull: bool = False,
+                     disc_version: str | None = "1.00") -> Any:
         return self.nk_cli._select_code_hook_package(
-            self.root, self.DISC, title_id=self.TITLE, executable_sha256=self.EXE_SHA,
+            self.root, self.DISC, title_id=self.TITLE, executable_sha256=self.EXE_SHA, disc_version=disc_version,
             code_hook_package=package, ace_cull=ace_cull, shipped_enhancements=self.root / "shipped")
 
     def _stacked(self, timing: Path | None, hook: Path | None) -> Any:
@@ -4812,6 +4842,16 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
         self.assertEqual(self._stacked(timing, hook), (
             timing.resolve(), hook.resolve(),
             self.root / "packages" / f"{self.DISC}-enhanced-synth.timing.60hz+synth.widen.clip"))
+
+    def test_ace_hook_needs_the_disc_revision(self) -> None:
+        hook = self._hook_pkg("hook.json")
+        for version in (None, "1.01"):
+            self._assert_other_revision(functools.partial(self._select_hook, hook, disc_version=version),
+                                        "synth.widen.clip", "1.00", version)
+        with contextlib.redirect_stderr(StringIO()), \
+                self.assertRaisesRegex(self.nk_cli.PackageBuildError, "This Ace package is for version"):
+            self._select(hook)
+        self.assertEqual(self._select_hook(hook), hook.resolve())
 
     def test_a_code_hook_package_alone_is_the_one_package(self) -> None:
         hook = self._hook_pkg("hook.json")
@@ -5069,6 +5109,173 @@ class TestEnhancementRateComparison(unittest.TestCase):
         self.assertEqual(rc, 1, text)
         self.assertGreater(data["report"]["unresolved"], 0)
 
+    @staticmethod
+    def _rolls(hz: int, rolls_at: Callable[[float], int]) -> dict[str, Any]:
+        """240 s of a generator that rolls rolls_at(second) times in an update, and "wait", whether that is not 1."""
+        a, c = 214013, 2531011
+        seeds, second = [7], [0]
+        for n in range(240 * hz + hz):
+            x, rolls = seeds[-1], rolls_at(n / hz)
+            for _ in range(rolls):
+                x = (a * x + c) & 0xFFFFFFFF
+            seeds.append(x)
+            second.append(int(rolls != 1))
+        return {"seed": lambda n, v: str(seeds[n]), "wait": lambda n, v: str(second[n])}
+
+    ROLLS = "lcg:seed:214013:2531011=2"
+
+    def test_a_package_is_not_excused_by_its_own_bursts(self) -> None:
+        """#1732: a fault that comes in one burst makes the enhanced run uneven, and that is no excuse."""
+        stock = self._rolls(30, lambda t: 1)
+        burst = self._rolls(60, lambda t: 41 if 100 <= t < 105 else 1)
+        rc, text, data = self._run(stock, burst, "--event", self.ROLLS, seconds=240)
+        ev = data["report"]["phases"][0]["events"][0]
+        self.assertEqual((rc, ev["verdict"], ev["spread"]), (1, "FAIL", 1.0), text)
+        self.assertGreater(ev["ratio"], 3.5)
+        rc, text, _ = self._run(stock, burst, "--event", self.ROLLS, "--phase", "wait", seconds=240)
+        self.assertEqual(rc, 1, text)
+
+    def test_a_package_that_rolls_twice_or_half_as_often_never_passes(self) -> None:
+        """#1732: the rolls come in eight waits, or only in the first half. For the waits the wider interval
+        holds the expected ratio even when the package doubles or halves every roll."""
+        def waits(rolls: int) -> Callable[[float], int]:
+            return lambda t: rolls * (t % 30 < 2)
+
+        def first_half(rolls: int) -> Callable[[float], int]:
+            return lambda t: rolls * (t < 120)
+
+        unclear = (2, "NOT_JUDGED")
+        for rolls_at, twice in ((waits, unclear), (first_half, (1, "FAIL"))):
+            with self.subTest(rolls_at.__name__):
+                stock = self._rolls(30, rolls_at(1))
+                right = rolls_at(1)
+                for wrong, expected in ((rolls_at(2), twice), (lambda t, at=right: at(t) * (round(t * 60) % 2), unclear)):
+                    rc, text, data = self._run(stock, self._rolls(60, wrong), "--event", self.ROLLS, seconds=240)
+                    self.assertEqual((rc, data["report"]["phases"][0]["events"][0]["verdict"]), expected, text)
+                rc, text, _ = self._run(stock, self._rolls(60, right), "--event", self.ROLLS, seconds=240)
+                self.assertEqual(rc, 0, text)
+
+    def test_a_pass_from_few_events_says_what_it_cannot_rule_out(self) -> None:
+        """#1732: ten events against twenty pass, so the line must not be a bare PASS."""
+        words = "too few events to rule out half or twice the rate"
+        for updates, enhanced, clear in ((180, 180, False), (30, 60, True)):
+            with self.subTest(events=1800 // updates):
+                rc, text, data = self._run({"hits": lambda n, v, every=updates: str(n // every)},
+                                           {"hits": lambda n, v, every=enhanced: str(n // every)}, "--event", "count:hits")
+                ev = data["report"]["phases"][0]["events"][0]
+                self.assertEqual((rc, ev["verdict"], ev["clear"], words in text), (0, "PASS", clear, not clear), text)
+
+    def test_right_number_of_events_at_the_wrong_times_is_named(self) -> None:
+        """#1732: all of the enhanced run's events come in its second half. That changes no verdict, but it is printed."""
+        rc, text, data = self._run({"hits": lambda n, v: str(n // 3)}, {"hits": lambda n, v: str(max(0, n - 1800) // 3)},
+                                   "--event", "count:hits")
+        ev = data["report"]["phases"][0]["events"][0]
+        self.assertEqual((rc, ev["verdict"]), (0, "PASS"), text)
+        self.assertGreater(ev["enhanced_spread"], 100)
+        self.assertRegex(text, r"the enhanced run's own spread is 1\d\d\.\d where 1\.0 is expected")
+
+    def test_a_right_package_with_random_events_gets_no_note(self) -> None:
+        """#1732: both runs' events come at one rate, at random times. A spread is an estimate from 24 blocks, so
+        the enhanced run's is often a little above the stock run's. That says nothing about the package."""
+        def hits(hz: int, seed: int) -> dict[str, Any]:
+            rnd, counts = random.Random(seed), [0]
+            for _ in range(245 * hz):
+                counts.append(counts[-1] + (rnd.random() < 1 / hz))
+            return {"hits": lambda n, v: str(counts[n])}
+
+        above = 0
+        for seed in range(8):
+            _, text, data = self._run(hits(30, seed), hits(60, 100 + seed), "--event", "count:hits", seconds=240)
+            ev = data["report"]["phases"][0]["events"][0]
+            above += ev["enhanced_spread"] > ev["allowed_spread"] + 0.1
+            self.assertNotIn("own spread", text)
+        self.assertGreater(above, 0, "none of these runs tests the limit")
+
+    def test_a_short_stock_run_says_less_about_the_spread(self) -> None:
+        """#1732: the allowed spread is an estimate too. One from three blocks can be several times too low."""
+        enhanced = {block: (122 if block % 2 else 78, 600) for block in range(24)}
+        self.assertAlmostEqual(enhancement_package.rate_spread(enhanced), 5.05, places=2)
+        for blocks, above in ((24, True), (3, False)):
+            with self.subTest(stock_blocks=blocks):
+                stock = {block: (50, 300) for block in range(blocks)}
+                self.assertIs(enhancement_package.spread_exceeds(stock, enhanced, 1.0), above)
+
+    def test_the_spread_weighs_both_runs_over_blocks_of_game_time(self) -> None:
+        # The stock run's own 3, and 1 + 2 * (3 - 1) = 5 for the enhanced run: (3 * 400 + 5 * 100) / 500.
+        self.assertAlmostEqual(enhancement_package.compare_event_rate(100, 240, 400, 240, 2.0, 3.0)["spread"], 3.4)
+        rolls = [self._rolls(hz, lambda t: 1) for hz in (30, 60)]
+        _, _, data = self._run(rolls[0], rolls[1], "--event", self.ROLLS, seconds=240)
+        for side in ("stock", "enhanced"):
+            self.assertEqual(len(data[side]["phases"]["all"]["blocks"][self.ROLLS]), 24, side)
+
+    def test_rolls_that_come_in_stretches_are_not_independent_events(self) -> None:
+        # One roll per update, and a second one in every update of a wait. The package keeps both; only the waits of
+        # this run are longer, because the scripted player pressed later. As independent events, the counts would put
+        # the expected ratio of 2 outside the 99 % interval.
+        def rolls(hz: int, waits: tuple[tuple[int, float], ...], per_update: int = 1) -> dict[str, Any]:
+            return self._rolls(hz, lambda t: per_update + any(s <= t < s + length for s, length in waits))
+
+        starts = (10, 35, 60, 85, 110, 135, 160, 185)
+        stock = rolls(30, tuple(zip(starts, (2.0, 0.5, 3.0, 1.0, 0.6, 2.4, 0.7, 0.3), strict=True)))
+        waits = tuple(zip(starts, (3.0, 0.6, 5.5, 2.0, 1.8, 2.9, 1.2, 4.0), strict=True))
+        event = ("--event", self.ROLLS)
+        rc, text, data = self._run(stock, rolls(60, waits), *event, seconds=240)
+        ev = data["report"]["phases"][0]["events"][0]
+        self.assertEqual((rc, ev["verdict"]), (0, "PASS"), text)
+        self.assertGreater(ev["spread"], 2.0)
+        self.assertIn(f"PASS, spread {ev['spread']:.1f} (99 % {ev['plain_low']:.2f}..{ev['plain_high']:.2f} without it)", text)
+        own = enhancement_package.rate_spread(data["stock"]["phases"]["all"]["blocks"][self.ROLLS])
+        self.assertAlmostEqual(ev["allowed_spread"], 1 + 2 * (own - 1))
+        plain = enhancement_package.compare_event_rate(ev["stock"], 240.0, ev["enhanced"], 240.0, 2.0)
+        self.assertEqual(plain["verdict"], "FAIL")
+        # A generator that really rolls once too often in every update is still found.
+        rc, text, data = self._run(stock, rolls(60, waits, per_update=2), *event, seconds=240)
+        self.assertEqual((rc, data["report"]["phases"][0]["events"][0]["verdict"]), (1, "FAIL"), text)
+
+    def test_events_at_regular_times_keep_the_plain_interval(self) -> None:
+        _, text, data = self._run({"serves": lambda n, v: str(n // 45)}, {"serves": lambda n, v: str(n // 90)},
+                                  "--event", "count:serves")
+        ev = data["report"]["phases"][0]["events"][0]
+        self.assertEqual(ev["spread"], 1.0, text)
+        seconds = [data[side]["phases"]["all"]["event_game_seconds"]["count:serves"] for side in ("stock", "enhanced")]
+        plain = enhancement_package.compare_event_rate(ev["stock"], seconds[0], ev["enhanced"], seconds[1], 1.0)
+        self.assertEqual((ev["low"], ev["high"]), (plain["low"], plain["high"]))
+
+    def test_a_burst_counts_as_one_event_toward_the_minimum(self) -> None:
+        # 40 hits, all in one second of a minute: no more than a single burst was seen.
+        burst = {"hits": lambda n, v: str(min(max(n - 900, 0), 40))}
+        rc, text, data = self._run(burst, burst, "--event", "count:hits")
+        self.assertEqual((rc, data["report"]["phases"][0]["events"][0]["verdict"]), (2, "NOT_JUDGED"), text)
+        # So the minimum comes before the plain interval, which holds the expected ratio here.
+        verdicts = [enhancement_package.compare_event_rate(400, 240, 400, 240, 1.0, spread)["verdict"] for spread in (1.0, 50.0)]
+        self.assertEqual(verdicts, ["PASS", "NOT_JUDGED"])
+
+    def test_new_seeds_are_judged_as_an_event_when_named(self) -> None:
+        a, c = 214013, 2531011
+
+        def rolls(hz: int, reseed_s: float) -> dict[str, Any]:
+            seeds = [7]
+            for n in range(1, 120 * hz + hz):
+                new = int(n / hz / reseed_s) != int((n - 1) / hz / reseed_s)
+                seeds.append((n * 0x9E3779B1) & 0xFFFFFFFF if new else (a * seeds[-1] + c) & 0xFFFFFFFF)
+            return {"seed": lambda n, v: str(seeds[n])}
+
+        lcg, reseed = f"lcg:seed:{a}:{c}=2", f"reseed:seed:{a}:{c}"
+        limit = ("--lcg-limit", "64")
+        rc, text, data = self._run(rolls(30, 5), rolls(60, 5), "--event", lcg, *limit, seconds=120)
+        self.assertEqual((rc, data["report"]["phases"][0]["events"][0]["unresolved"]), (1, 48), text)
+        rc, text, data = self._run(rolls(30, 5), rolls(60, 5), "--event", lcg, "--event", reseed, *limit, seconds=120)
+        self.assertEqual((rc, data["report"]["unresolved"]), (0, 0), text)
+        ev = data["report"]["phases"][0]["events"][1]
+        self.assertEqual((ev["stock"], ev["enhanced"], ev["verdict"]), (24, 24, "PASS"))
+        # Another generator's reseeds don't cover it, and a package that sets seeds more often fails.
+        rc, text, data = self._run(rolls(30, 5), rolls(60, 5), "--event", lcg, "--event", f"reseed:seed:{a}:{c + 2}",
+                                   *limit, seconds=120)
+        self.assertEqual(rc, 1, text)
+        self.assertGreater(data["report"]["unresolved"], 0)
+        rc, text, data = self._run(rolls(30, 5), rolls(60, 1), "--event", lcg, "--event", reseed, *limit, seconds=120)
+        self.assertEqual((rc, data["report"]["phases"][0]["events"][1]["verdict"]), (1, "FAIL"), text)
+
     def test_slowed_logic_and_rare_events_are_incomplete_not_pass(self) -> None:
         rc, text, data = self._run({"serves": lambda n, v: str(n // 45)}, {"serves": lambda n, v: str(n // 90)},
                                    "--event", "count:serves", enhanced_hz=45)
@@ -5227,7 +5434,7 @@ class TestEnhancementRateComparison(unittest.TestCase):
         self.assertIn("no column serves", err.getvalue())
 
     def test_bad_event_specs_and_missing_columns_refuse(self) -> None:
-        for spec in ("count", "sum:x", "lcg:x:1", "count:x=0", "change:x:y", "lcg:x:1:1:65"):
+        for spec in ("count", "sum:x", "lcg:x:1", "reseed:x", "count:x=0", "change:x:y", "lcg:x:1:1:65"):
             with self.subTest(spec=spec), self.assertRaises(EnhancementPackageError):
                 enhancement_package.parse_rate_event(spec)
         _sample_csv(self.tmp / "s.csv", hz=30, seconds=1, columns={})
@@ -6611,6 +6818,24 @@ class TestClipXWiden(unittest.TestCase):
         rc, out, files = TestEnhancementAotCodegenAndCache._run_codegen(elf_path, out_dir / "out.c", extra)
         return rc, out, b"\n".join(files.values()).decode("utf-8")
 
+    def test_stock_rate_ace(self) -> None:
+        """#3522, contract 9.9. Export a synthetic hook and build it without timing."""
+        from analyze import Elf
+
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder)
+            self._build(tmp, None, "stock")
+            read_words, read_data = enhancement_package.elf_readers(Elf(self.elf_bytes, base=0))
+            published = enhancement_package.publish_package(
+                self._package(self.elf_bytes), {k: int(v, 16) for k, v in self.symbols.items()},
+                executable=self.elf_bytes, disc_id="ULUS99998", disc_version="1.00",
+                read_words_fn=read_words, read_data_fn=read_data)
+            self.assertEqual(enhancement_package.published_package_findings(published), [])
+            rc, log, text = self._build(tmp, published, "ace")
+            self.assertEqual(rc, 0, log)
+            self.assertIn("sr_enhancement_widen_clip_x", text)
+            self.assertNotIn("sr_timing_package_activate", text)
+
     def test_widen_runs_after_the_call_and_authentic_output_is_untouched(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp = Path(tmp_dir)
@@ -6674,6 +6899,7 @@ class TestClipXWiden(unittest.TestCase):
                 lambda pkg: pkg.update(hooks=[{"symbol": "synth_scene_cache", "type": "pre_call"}]),
             r"capabilities: .*'disc_file_patch'": lambda pkg: pkg.update(capabilities=["widen_visibility"]),
             r"category: Fields \['data_sites'\]": lambda pkg: pkg.update(data_sites=[]),
+            r"category: Fields \['data_files'\]": lambda pkg: pkg.update(ace_parts={"soft_shadows": {}}),
             r"\[0\]\.format: format must be 'byte_ranges'": entry(format="csv"),
             r"Unknown properties forbidden in file patch: \['cells'\]": entry(cells=[]),
             r"under PSP_GAME/USRDIR/": entry(path="PSP_GAME/SYSDIR/EBOOT.BIN"),
@@ -10118,11 +10344,11 @@ class _AcePartsFixture(unittest.TestCase):
             disc_id="ULUS99998", disc_version="1.00", read_words_fn=read_words, read_data_fn=read_data)
         return published
 
-    def _codegen_with_hook(self, tmp: Path, offset: int, site_id: str,
-                           pkg: dict[str, Any] | None = None) -> tuple[int, str, dict[str, str]]:
-        """Codegen with the load package (or `pkg`) and a code-hook package whose clip_x_widen site is
-        the jal at synth_loader+offset (contract section 9.9)."""
-        hook = {
+    def _codegen_with_hook(self, tmp: Path, offset: int, site_id: str, pkg: dict[str, Any] | None = None,
+                           hook: dict[str, Any] | None = None) -> tuple[int, str, dict[str, str]]:
+        """Codegen with the load package (or `pkg`) and a code-hook package (or `hook`) whose
+        clip_x_widen site is the jal at synth_loader+offset (contract section 9.9)."""
+        hook = hook or {
             "schema_version": 1, "id": "synth.widen.clip", "display_name": "Synthetic clip widen",
             "version": "1.0.0", "category": "guest_memory_code_hook", "target_title_id": "synthetic-allegrex-v1",
             "game_version": "1.00", "executable_sha256": hashlib.sha256(self.elf).hexdigest(),
@@ -10318,7 +10544,7 @@ class TestAcePartsLoad(_AcePartsFixture):
         def _(p):
             p["ace_parts"]["load"]["sites"] = []
 
-        @case("a code-hook package", "not valid for category 'guest_memory_code_hook'")
+        @case("a code hook without the load guard", "A package with ace_parts.load must declare update_boundary")
         def _(p):
             p["category"] = "guest_memory_code_hook"
             del p["rng_policy"]
@@ -11135,6 +11361,136 @@ class TestAcePartsSoftShadows(_AcePartsFixture):
         pkg.setdefault("ace_parts", {})["soft_shadows"] = {
             "textures": textures if textures is not None else [self._texture(0), self._texture(1, edge=4)]}
         return pkg
+
+    def _stock_rate(self, *, load: bool = True, clip: bool = False) -> dict[str, Any]:
+        pkg = self.shadow_package(load=load)
+        del pkg["rng_policy"]
+        if not load:
+            del pkg["update_boundary"]
+        pkg.update(category="guest_memory_code_hook", sites=[], capabilities=list(pkg["ace_parts"]))
+        if clip:
+            pkg["capabilities"].append("widen_visibility")
+            pkg["sites"].append(dict(self._site(24, "SYNTH_CLIP"), transform="clip_x_widen",
+                                     clip_register="v0", clip_offsets=[640]))
+        return pkg
+
+    def test_stock_rate_parts(self) -> None:
+        """#3522, contract 9.8. Publish and generate each part without a timing transform."""
+        import publish_audit
+
+        waits = self._stock_rate()
+        del waits["ace_parts"]["soft_shadows"]
+        waits["capabilities"] = ["load"]
+        for pkg in (waits, self._stock_rate(load=False), self._stock_rate(), self._stock_rate(clip=True)):
+            parts = pkg["ace_parts"]
+            with self.subTest(parts=list(parts), clip=bool(pkg["sites"])), tempfile.TemporaryDirectory() as folder:
+                published = self._publish(pkg)
+                content = {"assets/enhancements/ulus99998-ace.json": (json.dumps(published).encode(), None)}
+                self.assertEqual(publish_audit.check_enhancement_packages(content), [])
+                self.assertEqual(bool(published["site_map"]), "load" in parts or bool(pkg["sites"]))
+                rc, log, files = self._codegen(Path(folder), "ace", published)
+                self.assertEqual(rc, 0, log)
+                text = "\n".join(files.values())
+                self.assertNotIn("sr_timing_package_activate", text)
+                self.assertEqual('nk_ace_load_skip_wait(s, "SYNTH_LOAD_WAIT"' in text, "load" in parts)
+                self.assertEqual("nk_ace_load_update()" in text, "load" in parts)
+                self.assertEqual("nk_ace_soft_shadows_declare(nk_ace_shadow_key" in text, "soft_shadows" in parts)
+                self.assertEqual("sr_enhancement_widen_clip_x" in text, bool(pkg["sites"]))
+
+    def test_stock_rate_disc(self) -> None:
+        import nk_cli
+
+        pkg = self._publish(self._stock_rate(load=False))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "ulus99998-ace.json"
+            path.write_text(json.dumps(pkg), encoding="utf-8")
+
+            def select(version: str) -> None:
+                selected, _ = nk_cli._select_enhancement_package(
+                    path.parent, pkg["disc_id"], title_id=pkg["target_title_id"],
+                    executable_sha256=pkg["executable_sha256"], enhancement_package=path,
+                    experimental_60hz=False, environment={}, sfo_disc_id=pkg["disc_id"], disc_version=version)
+                self.assertEqual(selected, path.resolve())
+
+            select("1.00")
+            with contextlib.redirect_stderr(StringIO()), \
+                    self.assertRaisesRegex(nk_cli.PackageBuildError, "for version 1.00 of the game"):
+                select("1.01")
+            # A private package has no disc_version. Its game_version is as exact without culling sites.
+            path.write_text(json.dumps(self._stock_rate(load=False)), encoding="utf-8")
+            select("1.00")
+            with contextlib.redirect_stderr(StringIO()), \
+                    self.assertRaisesRegex(nk_cli.PackageBuildError, "for version 1.00 of the game"):
+                select("1.01")
+
+    def test_stock_rate_refusals(self) -> None:
+        pkg = self._stock_rate(clip=True)
+        changes: dict[str, Any]
+        for changes in ({"ace_parts": {}}, {"ace_parts": {"camera": {}}}, {"unknown": 1},
+                        {"target_title_id": "*"}, {"game_version": "latest"}, {"executable_sha256": "a" * 63},
+                        {"data_sites": []}, {"rng_policy": self.package()["rng_policy"]},
+                        {"sites": self.package()["sites"]}, {"update_boundary": self._site(8)}):
+            with self.subTest(fields=list(changes)), self.assertRaises(EnhancementPackageError):
+                validate_package({**pkg, **changes})
+        for key in ("sites", "game_version", "executable_sha256", "update_boundary"):
+            with self.subTest(missing=key), self.assertRaises(EnhancementPackageError):
+                validate_package({k: v for k, v in pkg.items() if k != key})
+        with self.assertRaisesRegex(EnhancementPackageError, "update_boundary"):
+            validate_package(dict(self._stock_rate(load=False), update_boundary=pkg["update_boundary"]))
+        with self.assertRaisesRegex(EnhancementPackageError, "already covers"):
+            validate_package(dict(pkg, sites=[dict(pkg["sites"][0], insn_offset=8)]))
+        published = self._publish(pkg)
+        for changes in ({"disc_version": "1.01"}, {"site_map": {}}):
+            with self.subTest(fields=list(changes)), self.assertRaises(EnhancementPackageError):
+                validate_package({**published, **changes})
+        with self.assertRaisesRegex(EnhancementPackageError, "disc_version and game_version must be the same in an Ace"):
+            validate_package({**published, "disc_version": "1.01"})
+        with self.assertRaisesRegex(EnhancementPackageError, r"such as 1\.01 \(DISC_VERSION in the disc's PARAM\.SFO\)\."):
+            validate_package({**pkg, "game_version": "latest"})
+        shadows = self._publish(self._stock_rate(load=False))
+        with self.assertRaisesRegex(EnhancementPackageError, "no site uses"):
+            validate_package(dict(shadows, site_map=self.symbols()))
+        with self.assertRaisesRegex(EnhancementPackageError, "site_map"):
+            validate_package(dict(self._publish(self.shadow_package()), site_map={}))
+        with self.assertRaisesRegex(EnhancementPackageError, "executable_sha256"):
+            self._publish(dict(self._stock_rate(load=False), executable_sha256="b" * 64))
+        with tempfile.TemporaryDirectory() as folder:
+            rc, log, files = self._codegen_with_hook(Path(folder), 24, "SECOND", self._stock_rate())
+            self.assertEqual(rc, 1, log)
+            self.assertIn("at most one", log)
+            self.assertFalse(files)
+        for second in (self._stock_rate(clip=True), self._stock_rate(load=False, clip=True)):
+            with self.subTest(second=list(second["ace_parts"])), tempfile.TemporaryDirectory() as folder:
+                rc, log, files = self._codegen_with_hook(Path(folder), 24, "SECOND", hook=second)
+                self.assertEqual(rc, 1, log)
+                self.assertIn(f"Package {second['id']} has Ace parts ({', '.join(sorted(second['ace_parts']))}). They work "
+                              "only when it is the main package. Pass it with --enhancement-package, not with "
+                              "--code-hook-package.", log)
+                self.assertFalse(files)
+
+    def test_stock_rate_schema(self) -> None:
+        """Checked with the project's own schema checker, so it runs on every host."""
+        checker = DeclarationValidator(json.loads(SCHEMA_PATH.read_text(encoding="utf-8")))
+        pkg = self._stock_rate()
+        shadows = self._stock_rate(load=False)
+        for valid in (pkg, shadows, self._stock_rate(clip=True), self._publish(shadows)):
+            checker.validate(valid)
+        refused: dict[str, dict[str, Any]] = {
+            "game_version": dict(pkg, game_version="any"),
+            "rng_policy": dict(pkg, rng_policy=self.package()["rng_policy"]),
+            "ace_parts": dict(pkg, ace_parts={"other": {}}),
+            "shadows with update_boundary": dict(shadows, update_boundary=pkg["update_boundary"]),
+            "shadows with other parts": dict(shadows, ace_parts=pkg["ace_parts"]),
+            "shadows with sites": dict(shadows, sites=self.package()["sites"]),
+            "target_title_id": dict(pkg, target_title_id="*"),
+            "data_sites": dict(pkg, data_sites=[{}]),
+            "data_files": dict(pkg, data_files=[{}]),
+            "published soft shadows with site_map": dict(self._publish(self.shadow_package()), site_map={}),
+            "published with site_map": dict(self._publish(pkg), site_map={}),
+        }
+        for name, package in refused.items():
+            with self.subTest(name), self.assertRaises(SchemaViolation):
+                checker.validate(package)
 
     # ---- the validator ------------------------------------------------------------------------
 

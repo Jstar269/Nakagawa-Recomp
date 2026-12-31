@@ -54,7 +54,7 @@ title.json, which declares their modules runtime-placed.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 import hashlib
 import json
@@ -772,6 +772,7 @@ def build_l4(plan: Plan) -> Asm:
     put_f(5, f32_bits(1.5))
     put_f(6, f32_bits(2.0))
     fp(0x10, 6, 5, 0, 0x3C)
+    a.nop()  # a branch right after a compare reads the old condition
     a.bc1t("lt_taken")
     a.nop()
     a.i(0x09, 0, 9, 0)
@@ -781,11 +782,15 @@ def build_l4(plan: Plan) -> Asm:
     a.i(0x0D, 0, 9, 0x0001)
     a.label("fold")
     fp(0x10, 5, 6, 0, 0x3C)
+    a.nop()
     a.bc1f("nt_taken")
     a.nop()
     a.i(0x09, 0, 10, 0)
+    a.beq(0, 0, "fold2")
+    a.nop()
     a.label("nt_taken")
     a.i(0x0D, 0, 10, 0x0020)
+    a.label("fold2")
     a.rr(9, 10, 9, 0, 0x25)
     store_word(3, 9)
 
@@ -3356,7 +3361,8 @@ def hermetic_host_roots(workload: str) -> Iterator[tuple[dict[str, str], Path | 
         yield environment, fs_root
 
 
-def run(build_dir: Path, workload: str, negative: bool = False) -> int:
+def run(build_dir: Path, workload: str, negative: bool = False, *,
+        run_child: Callable[..., subprocess.CompletedProcess[str]] | None = None) -> int:
     plan = effective_plan(workload)
     stem = game_name_of(workload)
     # The runtime is spawned with cwd=ROOT, so every path handed to the child is
@@ -3423,7 +3429,7 @@ def run(build_dir: Path, workload: str, negative: bool = False) -> int:
             )
         else:
             command.append(f"--expect-u32=0x{plan.result_addr():08x}:0x{expected:08x}")
-        completed = subprocess.run(
+        completed = (run_child or subprocess.run)(
             command, cwd=ROOT, env=environment, capture_output=True, text=True, timeout=120
         )
     log_suffix = "" if not negative else ".negative"

@@ -56,6 +56,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import ttf2pgf  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
 from nk_core.fonts import validate_pgf_data  # noqa: E402
+from stage_runtime_dlls import player_asset_root  # noqa: E402
 from pgf_writer import Glyph  # noqa: E402
 from ttf2pgf import DEFAULT_FONT_NAME, TtfConvertError, convert, load_pin, manifest_bytes  # noqa: E402
 
@@ -76,9 +77,10 @@ KOREAN_FONT_DIR = ROOT / "tests" / "fixtures" / "fonts" / "gowundodum"
 KOREAN_FONT = KOREAN_FONT_DIR / "GowunDodum-Regular.ttf"
 KOREAN_PIN = KOREAN_FONT_DIR / "PIN.json"
 LIBERATION_DIR = ROOT / "tests" / "fixtures" / "fonts" / "liberation"
-GEIST_DIR = ROOT / "assets" / "fonts" / "ui" / "geist"
-UI_FONT_LIST = ROOT / "assets" / "fonts" / "ui" / "manifest.json"
-NOTO_JP_FONT = ROOT / "assets" / "fonts" / "ui" / "noto-sans-jp" / "NotoSansJP-Regular.ttf"
+UI_ROOT = player_asset_root(ROOT)
+GEIST_DIR = UI_ROOT / "assets/fonts/ui/geist"
+UI_FONT_LIST = UI_ROOT / "assets/fonts/ui/manifest.json"
+NOTO_JP_FONT = UI_ROOT / "assets/fonts/ui/noto-sans-jp/NotoSansJP-Regular.ttf"
 NOTO_JP_PIN = ROOT / "tests" / "fixtures" / "fonts" / "notosansjp" / "PIN.json"
 #: The console's Latin index order within a size group (#2005): family, then style. The regular and
 #: bold sans-serif faces are Geist Regular and SemiBold (#1300), the player's interface font, with
@@ -1738,7 +1740,7 @@ class ReaderRoundTripTests(unittest.TestCase):
         lines = self._read_back(conversion.image, probe)
         self.assertEqual(lines[0], "open ok")
         font = bytes.fromhex(lines[1].removeprefix("font "))
-        self.assertEqual(struct.unpack_from("<I", font, 0x54)[0], 0x7E - 0x41 + 1)
+        self.assertEqual(struct.unpack_from("<I", font, 0x54)[0], len(glyphs), "the letters, not the codes")
         records = lines[2:]
         for index, code in enumerate(probe):
             char_line = records[index * 2].split(" ")
@@ -1813,7 +1815,7 @@ class ReaderRoundTripTests(unittest.TestCase):
         font = bytes.fromhex(lines[1].removeprefix("font "))
         name = b"Nakagawa Open Korean"
         self.assertEqual(font[0x7C : 0x7C + len(name)], name)
-        self.assertEqual(struct.unpack_from("<I", font, 0x54)[0], last - first + 1)
+        self.assertEqual(struct.unpack_from("<I", font, 0x54)[0], len(codes), "the letters, not the codes")
         records = lines[2:]
         for index, code in enumerate(probes):
             char_line = records[index * 2].split(" ")
@@ -2229,13 +2231,14 @@ class LatinSourceCreditTests(unittest.TestCase):
                     revision = pin.source["commit"]
                     for path in ("CREDITS.md", "NOTICE.md", "docs/provenance/FONT_ORIGINS.md"):
                         self.assertIn(revision, texts[path], f"{path} gives the pinned revision")
-                relative = (_latin_dir(stem) / f"{stem}.ttf").relative_to(ROOT).as_posix()
+                root = UI_ROOT if _latin_dir(stem) == GEIST_DIR else ROOT
+                relative = (_latin_dir(stem) / f"{stem}.ttf").relative_to(root).as_posix()
                 component = components.get(relative)
                 self.assertIsNotNone(component, f"assets/release_manifest.json lists {relative}")
                 assert component is not None
                 self.assertEqual(component["disposition"], "approved_binary")
                 self.assertEqual(component["license"], pin.spdx)
-                self.assertEqual(component["notice_path"], (_latin_dir(stem) / "OFL.txt").relative_to(ROOT).as_posix())
+                self.assertEqual(component["notice_path"], (_latin_dir(stem) / "OFL.txt").relative_to(root).as_posix())
                 self.assertEqual(component["hashes"]["sha256"], hashlib.sha256(data).hexdigest())
 
 

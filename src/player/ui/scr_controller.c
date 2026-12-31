@@ -49,6 +49,13 @@
 #define PAD_ID_AIM_ROWS_SPAN 0x20u
 #define PAD_ID_SECOND_POINTS PAD_ID(0x000320u) /* the second stick's two points, side by side */
 #define PAD_ID_SECOND_POINTS_SPAN 0x4u
+#define PAD_ID_PREVIEW PAD_ID(0x000400u)
+#define PAD_ID_ZONE PAD_ID(0x000410u)
+#define PAD_ID_ZONE_SPAN 0x10u
+#define PAD_ID_STEP PAD_ID(0x000420u)
+#define PAD_ID_STEP_SPAN 0x6u
+#define PAD_ID_ORIENTATION PAD_ID(0x000430u)
+#define PAD_ID_RESIZE PAD_ID(0x000431u)
 #define PAD_ID_TEXT PAD_ID(0x001000u)
 #define PAD_ID_TEXT_SPAN 0x1000u
 
@@ -204,13 +211,15 @@ static void controller_row(NkUi *ui, const PlayerUiControllerModel *model, size_
         }
     }
     controller_glyph(ui, model, control);
+    uint32_t column = control >= PLAYER_UI_CONTROLLER_STICK_KEY
+        ? NK_UI_BUTTON_RIGHT_COLUMN : NK_UI_BUTTON_LEFT_COLUMN;
     if (nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_BUTTON(control),
                      controller_button_label(ui, capturing ? (model->keyboard ? NK_UI_STR(CONTROLLER_PRESS_A_KEY)
                                                                               : NK_UI_STR(CONTROLLER_PRESS_A_BUTTON))
                                                            : safe_text(model->bindings[control],
                                                                        NK_UI_STR(CONTROLLER_NONE)),
                                              button_width),
-                     NK_UI_BUTTON_SMALL | NK_UI_BUTTON_GROW |
+                     NK_UI_BUTTON_SMALL | NK_UI_BUTTON_GROW | column |
                          (capturing ? NK_UI_BUTTON_PRIMARY : 0u))) {
         *result = controller_op(PLAYER_UI_CONTROLLER_REBIND, control);
     }
@@ -249,9 +258,9 @@ static void controller_stepper(NkUi *ui, uint32_t k, const char *value, float wi
             nk_ui_end_container(ui);
         }
     }
-    if (nk_ui_button(ui, down, NK_UI_STR(CONTROLLER_DECREASE),
-        NK_UI_BUTTON_SMALL)) *result = controller_op(down_op, 0u);
-    if (nk_ui_button(ui, up, NK_UI_STR(CONTROLLER_INCREASE), NK_UI_BUTTON_SMALL)) *result = controller_op(up_op, 0u);
+    uint32_t flags = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_RIGHT_COLUMN;
+    if (nk_ui_button(ui, down, NK_UI_STR(CONTROLLER_DECREASE), flags)) *result = controller_op(down_op, 0u);
+    if (nk_ui_button(ui, up, NK_UI_STR(CONTROLLER_INCREASE), flags)) *result = controller_op(up_op, 0u);
     access_row(ui, down, value, NULL, NK_UI_STR(SHARED_ACCESS_DECREASE));
     access_row(ui, up, value, NULL, NK_UI_STR(SHARED_ACCESS_INCREASE));
     nk_ui_focus_changes(ui, down);
@@ -294,7 +303,7 @@ static void controller_stick_choice(NkUi *ui, const PlayerUiControllerModel *mod
                              controller_button_label(ui, model->stick_right ? NK_UI_STR(CONTROLLER_RIGHT_STICK)
                                                                             : NK_UI_STR(CONTROLLER_LEFT_STICK),
                                                      button),
-                             NK_UI_BUTTON_SMALL | NK_UI_BUTTON_GROW)) {
+                             NK_UI_BUTTON_SMALL | NK_UI_BUTTON_GROW | NK_UI_BUTTON_RIGHT_COLUMN)) {
                 *result = controller_op(PLAYER_UI_CONTROLLER_STICK, 0u);
             }
             access_row(ui, PLAYER_UI_ID_CONTROLLER_STICK, NK_UI_STR(CONTROLLER_PSP_STICK),
@@ -543,7 +552,15 @@ static void controller_actions(NkUi *ui, const PlayerUiControllerModel *model, b
                 nk_ui_spacer(ui, PAD_ID_SPACER, sizing_grow(), sizing_fixed(1.0f));
                 ended = true;
             }
-            if (nk_ui_button(ui, list[i].id, list[i].label, NK_UI_BUTTON_ROW)) {
+            NkUiId above = model->keyboard
+                ? PLAYER_UI_ID_CONTROLLER_BUTTON(PLAYER_UI_CONTROLLER_STICK_KEY + PLAYER_UI_CONTROLLER_STICK_KEYS - 1)
+                : PLAYER_UI_ID_CONTROLLER_CALIBRATE;
+            /* When the actions wrap, the last button before the break sits
+               under the stick card, unless it is the only one there. The
+               second row goes Up by position. */
+            bool under_stick = two ? i > 0u && i + 1u < count && !list[i].end && list[i + 1u].end : list[i].end;
+            if (nk_ui_button_between(ui, list[i].id, list[i].label, NK_UI_BUTTON_ROW,
+                                     under_stick ? above : 0, 0)) {
                 *result = controller_op(list[i].op, 0u);
             }
         }
@@ -658,6 +675,7 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model,
     const char *touch_pad_label = model->touch_pad_on ? NK_UI_STR(CONTROLLER_TOUCH_PAD_ON)
                                                       : NK_UI_STR(CONTROLLER_TOUCH_PAD_OFF);
     float status_width;
+    const unsigned device_flags = NK_UI_BUTTON_ROW | (model->offer_touch_pad ? NK_UI_BUTTON_SMALL : 0u);
     /* The status beside the device choices: one line, or two beside the Android touch pad
        button, which takes room from it. Two lines there have about the room one line had
        without the button, so a conflict still names both controls and a key capture still
@@ -667,10 +685,11 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model,
     NkUiLayout layout;
     status_width = column - controller_device_width(ui) - NK_UI_SPACE_3;
     if (model->offer_touch_pad) {
-        status_width -= nk_ui_button_width(ui, touch_pad_label, NK_UI_BUTTON_ROW) + NK_UI_SPACE_3;
+        status_width -= nk_ui_button_width(ui, touch_pad_label, device_flags) + NK_UI_SPACE_3;
+        status_width -= nk_ui_button_width(ui, NK_UI_STR(CONTROLLER_LAYOUT), device_flags) + NK_UI_SPACE_3;
     }
     if (model->setup_offer != NULL) {
-        status_width -= nk_ui_button_width(ui, model->setup_offer, NK_UI_BUTTON_ROW) + NK_UI_SPACE_3;
+        status_width -= nk_ui_button_width(ui, model->setup_offer, device_flags) + NK_UI_SPACE_3;
     }
     layout = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(column), sizing_fit(),
                          tall ? NK_UI_SPACE_4 : NK_UI_SPACE_2);
@@ -693,16 +712,19 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model,
                 /* Keep the touch pad with the device choices so it does not crowd out the
                    mapping actions at large text sizes (#4239). */
                 if (model->offer_touch_pad &&
-                    nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_TOUCH_PAD, touch_pad_label,
-                                 NK_UI_BUTTON_ROW)) {
+                    nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_TOUCH_PAD, touch_pad_label, device_flags)) {
                     *result = controller_op(PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD, 0u);
                 }
                 nk_ui_focus_changes(ui, PLAYER_UI_ID_CONTROLLER_TOUCH_PAD);
+                if (model->offer_touch_pad &&
+                    nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_LAYOUT, NK_UI_STR(CONTROLLER_LAYOUT),
+                                 device_flags)) {
+                    *result = controller_op(PLAYER_UI_CONTROLLER_LAYOUT_OPEN, 0u);
+                }
                 /* A controller SDL has no layout for does nothing until it is set up (#2576), so
                    the offer sits beside the line that says one is connected. */
                 if (model->setup_offer != NULL &&
-                    nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_SETUP, model->setup_offer,
-                                 NK_UI_BUTTON_ROW)) {
+                    nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_SETUP, model->setup_offer, device_flags)) {
                     *result = controller_op(PLAYER_UI_CONTROLLER_SETUP_START, 0u);
                 }
                 nk_ui_text(ui, PAD_ID_TEXT + 1u,
@@ -781,7 +803,7 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model,
                                PLAYER_UI_CONTROLLER_TRIGGER_DOWN,
                                PLAYER_UI_CONTROLLER_TRIGGER_UP, result);
             if (nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_CALIBRATE, NK_UI_STR(CONTROLLER_CALIBRATE_STICK),
-                             NK_UI_BUTTON_SMALL | NK_UI_BUTTON_GROW)) {
+                             NK_UI_BUTTON_SMALL | NK_UI_BUTTON_GROW | NK_UI_BUTTON_RIGHT_COLUMN)) {
                 *result = controller_op(PLAYER_UI_CONTROLLER_CALIBRATE, 0u);
             }
             nk_ui_eyebrow(ui, PAD_ID_TEXT + 0x21u, NK_UI_STR(CONTROLLER_LIVE_INPUT));
@@ -1169,6 +1191,170 @@ static void controller_calibration(NkUi *ui, const PlayerUiControllerModel *mode
     nk_ui_end_container(ui);
 }
 
+static const char *const touch_names[] = {
+    NK_UI_STR(OVERLAY_PSP_L), NK_UI_STR(OVERLAY_PSP_R), NK_UI_STR(OVERLAY_PSP_SELECT),
+    NK_UI_STR(OVERLAY_PSP_START), NK_UI_STR(OVERLAY_PSP_TRIANGLE), NK_UI_STR(OVERLAY_PSP_CROSS),
+    NK_UI_STR(OVERLAY_PSP_SQUARE), NK_UI_STR(OVERLAY_PSP_CIRCLE), NK_UI_STR(OVERLAY_PSP_DPAD),
+    NK_UI_STR(OVERLAY_PSP_ANALOG_STICK), NK_UI_STR(BUILD_QUEUE_PAUSE)
+};
+
+static void touch_preview_zone(NkUi *ui, int i, const NkTouchZone *z, bool selected) {
+    const NkUiId id = PAD_ID_ZONE + (unsigned)i;
+    NkUiLayout layer = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), 0);
+    layer.padding_left = z->x;
+    layer.padding_top = z->y;
+    if (!nk_ui_begin_overlay(ui, id, &layer, NULL, selected ? 14 : 13)) return;
+    NkUiLayout box;
+    NkUiStyle style;
+    const unsigned flags = selected ? NK_UI_BUTTON_PRIMARY : 0;
+    nk_ui_button_configuration(ui, flags, &box, &style);
+    box.padding_left = box.padding_right = 0;
+    box.width = sizing_fixed(z->w);
+    box.height = sizing_fixed(z->h);
+    if (!selected) style.fill_rgba = nk_ui_theme(ui)->surface_high;
+    if (z->round) style.corner_radius = NK_UI_RADIUS_PILL;
+    if (nk_ui_begin_container(ui, nk_ui_child_id(id, 1u), &box, &style)) {
+        if (i >= NK_TOUCH_ZONE_TRIANGLE && i <= NK_TOUCH_ZONE_DPAD) {
+            static const NkUiPromptAction glyph[] = {
+                NK_UI_PROMPT_ACT_DETAILS, NK_UI_PROMPT_ACT_CONFIRM, NK_UI_PROMPT_ACT_OPTIONS,
+                NK_UI_PROMPT_ACT_BACK, NK_UI_PROMPT_ACT_MOVE
+            };
+            nk_ui_prompt_glyph_in(ui, nk_ui_child_id(id, 2u), NK_UI_PROMPT_SHAPES,
+                                  glyph[i - NK_TOUCH_ZONE_TRIANGLE], NULL, z->h * 0.75f);
+        } else {
+            NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_CAPTION, nk_ui_button_text_rgba(ui, flags));
+            const char *name = touch_names[i];
+            if (nk_ui_line_height(ui, &text) <= z->h)
+                nk_ui_text(ui, nk_ui_child_id(id, 2u),
+                           nk_ui_text_clamp(ui, name, &text, z->w - NK_UI_SPACE_2, 1), &text);
+        }
+        nk_ui_end_container(ui);
+    }
+    nk_ui_end_container(ui);
+}
+
+static NkTouchButton touch_position(const NkTouchArea *area, const NkTouchZone *z, int size) {
+    return (NkTouchButton){(int)(1000 * z->cx / area->w + 0.5f),
+                           (int)(1000 * z->cy / area->h + 0.5f), size ? size : 100};
+}
+
+/* A drag previews the whole change, then writes once on release. The six step buttons
+   move and resize the same selection with the keyboard or controller. */
+static PlayerUiAction controller_layout(NkUi *ui, const PlayerUiControllerModel *model,
+                                         float width, float height) {
+    PlayerUiTouchEditor *e = model->editor;
+    PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
+    NkTouchLayout *saved = &model->touch[e->upright];
+    NkTouchLayout preview = *saved;
+    const float wide = fmaxf(width, height), short_side = fminf(width, height);
+    const float w = e->upright ? short_side : wide;
+    const float h = e->upright ? fminf(w * 0.75f, wide - w / NK_TOUCH_DEFAULT_ASPECT) : short_side;
+    const float fit = fminf((width - NK_UI_SPACE_7) / w,
+                            (height - NK_UI_PROMPT_BAR_HEIGHT - 4 * NK_UI_SPACE_8) / h);
+    NkTouchArea area = {0, 0, w * fit, h * fit, model->per_mm * fit};
+    NkTouchZone zones[NK_TOUCH_ZONE_COUNT];
+    nk_touch_layout_zones(&area, saved, zones);
+    float x, y;
+    /* A drag is saved on the frame of its lift, when a finger points nowhere any more. A press
+       that follows in the same frame starts its drag in the next. */
+    const bool lifted = nk_ui_pointer_lift(ui, &x, &y);
+    const bool held = nk_ui_pointer_held(ui) && !lifted;
+    NkUiRect rect;
+    if (nk_ui_element_rect(ui, PAD_ID_PREVIEW, &rect) && (lifted || nk_ui_pointer_at(ui, &x, &y))) {
+        x -= rect.x;
+        y -= rect.y;
+        if (held && !e->held) {
+            for (int i = 0; i < NK_TOUCH_ZONE_PAUSE; ++i) {
+                const NkTouchZone *z = &zones[i];
+                if (x < z->x || x > z->x + z->w || y < z->y || y > z->y + z->h) continue;
+                if (z->round && hypotf(x - z->cx, y - z->cy) > z->r) continue;
+                e->selected = i;
+                e->dragging = true;
+                e->start_x = x;
+                e->start_y = y;
+                e->start = touch_position(&area, z, saved->button[i].size);
+                break;
+            }
+        }
+    } else {
+        e->dragging = false;
+    }
+    e->held = held;
+    NkTouchButton b = touch_position(&area, &zones[e->selected], saved->button[e->selected].size);
+    bool changed = false;
+    if (e->dragging) {
+        b = e->start;
+        if (e->resize) {
+            b.size += (int)(200 * (e->start_y - y) / area.h);
+        } else {
+            b.x += (int)(1000 * (x - e->start_x) / area.w);
+            b.y += (int)(1000 * (y - e->start_y) / area.h);
+        }
+        changed = b.x != e->start.x || b.y != e->start.y || b.size != e->start.size;
+        e->dragging = held;
+    }
+    NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_3);
+    row.align_x = row.align_y = NK_UI_ALIGN_CENTER;
+    row.padding_top = row.padding_bottom = NK_UI_SPACE_2;
+    const unsigned flags = NK_UI_BUTTON_ROW | NK_UI_BUTTON_SMALL;
+    if (nk_ui_begin_container(ui, PAD_ID_ACTIONS, &row, NULL)) {
+        if (nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_NEXT, NK_UI_STR(CONTROLLER_LAYOUT_NEXT), flags))
+            e->selected = (e->selected + 1) % NK_TOUCH_ZONE_PAUSE;
+        static const char *const steps[] = {
+            NK_UI_STR(CONTROLLER_LEFT), NK_UI_STR(CONTROLLER_RIGHT), NK_UI_STR(CONTROLLER_UP),
+            NK_UI_STR(CONTROLLER_DOWN), NK_UI_STR(CONTROLLER_DECREASE), NK_UI_STR(CONTROLLER_INCREASE)
+        };
+        for (unsigned i = 0; i < 6; ++i) {
+            if (!nk_ui_button(ui, PAD_ID_STEP + i, steps[i], flags)) continue;
+            int sign = i % 2 ? 1 : -1;
+            if (i < 2) b.x += sign * 10;
+            else if (i < 4) b.y += sign * 10;
+            else b.size += sign * 5;
+            changed = true;
+        }
+        nk_ui_end_container(ui);
+    }
+    if (changed) {
+        if (b.size < NK_TOUCH_MIN_SIZE) b.size = NK_TOUCH_MIN_SIZE;
+        if (b.size > NK_TOUCH_MAX_SIZE) b.size = NK_TOUCH_MAX_SIZE;
+        preview.button[e->selected] = b;
+        nk_touch_layout_zones(&area, &preview, zones);
+        if (!e->dragging) {
+            saved->button[e->selected] = touch_position(&area, &zones[e->selected], b.size);
+            result = controller_op(PLAYER_UI_CONTROLLER_LAYOUT_CHANGED, 0u);
+        }
+    }
+    char value[128];
+    int size = preview.button[e->selected].size;
+    snprintf(value, sizeof(value), NK_UI_STR(CONTROLLER_LAYOUT_VALUE), touch_names[e->selected],
+             size ? size : 100);
+    nk_ui_text_role(ui, PAD_ID_TEXT, value, NK_UI_TYPE_BODY, nk_ui_theme(ui)->paper);
+    NkUiLayout pad = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(area.w), sizing_fixed(area.h), 0);
+    NkUiStyle background = {0};
+    background.fill_rgba = nk_ui_theme(ui)->surface_raised;
+    if (nk_ui_begin_container(ui, PAD_ID_PREVIEW, &pad, &background)) {
+        for (int i = 0; i < NK_TOUCH_ZONE_COUNT; ++i)
+            touch_preview_zone(ui, i, &zones[i], i == e->selected);
+        nk_ui_end_container(ui);
+    }
+    if (nk_ui_begin_container(ui, PAD_ID_DEVICE, &row, NULL)) {
+        if (nk_ui_button(ui, PAD_ID_ORIENTATION, e->upright ? NK_UI_STR(CONTROLLER_LAYOUT_UPRIGHT)
+                                                           : NK_UI_STR(CONTROLLER_LAYOUT_SIDEWAYS), flags))
+            e->upright = !e->upright;
+        if (nk_ui_button(ui, PAD_ID_RESIZE, e->resize ? NK_UI_STR(CONTROLLER_LAYOUT_SIZE)
+                                                     : NK_UI_STR(CONTROLLER_LAYOUT_MOVE), flags))
+            e->resize = !e->resize;
+        if (nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_RESET, NK_UI_STR(CONTROLLER_LAYOUT_RESET), flags)) {
+            memset(saved, 0, sizeof(*saved));
+            result = controller_op(PLAYER_UI_CONTROLLER_LAYOUT_CHANGED, 0u);
+        }
+        if (nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_BACK, NK_UI_STR(CONTROLLER_DONE), flags))
+            result = controller_op(PLAYER_UI_CONTROLLER_LAYOUT_DONE, 0u);
+        nk_ui_end_container(ui);
+    }
+    return result;
+}
+
 PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerModel *model) {
     static const NkUiPromptItem prompts[] = {
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(CONTROLLER_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(CONTROLLER_CHANGE)},
@@ -1219,6 +1405,16 @@ PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerMod
     calibrating = model->page != PLAYER_UI_CONTROLLER_PAGE_MAPPING && !aiming && !second;
     (void)nk_ui_waves_element(ui, PAD_ID_WAVES, (NkUiRect){0.0f, 0.0f, width, height}, 0u);
     layout = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(), 0.0f);
+    if (model->editor) {
+        layout.align_x = NK_UI_ALIGN_CENTER;
+        if (!nk_ui_begin_container(ui, PAD_ID_ROOT, &layout, NULL)) return result;
+        result = controller_layout(ui, model, width, height);
+        nk_ui_spacer(ui, PAD_ID_SPACER, sizing_fixed(1), sizing_grow());
+        nk_ui_prompt_bar(ui, PAD_ID_PROMPTS, model->status_error ? model->status : model->scope,
+                         prompts_second, 3u);
+        nk_ui_end_container(ui);
+        return result;
+    }
     if (!nk_ui_begin_container(ui, PAD_ID_ROOT, &layout, NULL)) return result;
     {
         PlayerUiActionKind tab = player_ui_top_bar(ui, PAD_ID_TOP, PLAYER_UI_ROUTE_SETTINGS);

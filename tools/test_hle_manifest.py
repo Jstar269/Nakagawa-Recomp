@@ -567,7 +567,8 @@ class PowerRegistrationOwnershipTests(unittest.TestCase):
         0x34F9C463, 0xFDB5BFE9, 0x478FE6F5, 0x737486F2, 0xEBD177D6, 0xD3075926,  # clock and low battery
         0xEADB1BD7, 0x3AEE7261, 0x090CCB3F, 0xEFD3C963,                          # sceKernelPower Lock/Unlock/Tick, scePowerTick
         0x04B7766E,                                                              # scePowerRegisterCallback
-        0xDFA8BAF8,                                                              # scePowerUnregisterCallback
+        0xDFA8BAF8, 0xDB9D28DD,                                                  # both spellings of UnregisterCallback
+        0xD6D016EF, 0xCA3D34C1,                                                  # scePowerLock and scePowerUnlock
         0x2085D15D, 0x1E490401, 0x0AFD0D8B, 0x87440F5E,                          # battery and power online
         0xFEE03A2F, 0xBD681969, 0xEA382A27, 0xB1A52C83, 0x9BADB3EB,              # measured clock alias, Int and Float getters (PSP-3000 6.61 oracle 2026-10-15, PSP-HLE-POWER-001)
         0xB4432BC8, 0x8EFB3FA2, 0x843FBF43,                                      # charging status, battery life time, CPU clock setter (PSP-3000 6.61, 2026-10-24)
@@ -1439,7 +1440,7 @@ class LiveManifestTests(unittest.TestCase):
             (0x99944089, "__sceSasSetVoice", "h_SasSetVoice", "partial"),
             (0xAD84D37F, "__sceSasSetPitch", "h_SasSetPitch", "partial"),
             (0xA3589D81, "__sceSasCore", "h_SasCore", "partial"),
-            (0xE1CD9561, "__sceSasSetVoicePCM", "h_SasSetVoicePCM", "unreviewed"),
+            (0xE1CD9561, "__sceSasSetVoicePCM", "h_SasSetVoicePCM", "partial"),
         ):
             with self.subTest(handler=handler):
                 self.assertEqual(handler in meta.HANDLER_METADATA, status == "partial")
@@ -2240,19 +2241,42 @@ class LiveManifestTests(unittest.TestCase):
                 self.assertEqual(self.regs[nid]["status"], "unreviewed")
                 self.assertNotIn(handler, meta.HANDLER_METADATA)
 
+    def test_reviewed_audio_and_wait_contracts(self) -> None:
+        for handler, record in {
+            "h_AtracGetLoopStatus": "stream.expected",
+            "h_AtracGetNextDecodePosition": "stream.expected",
+            "h_AtracResetPlayPosition": "resetpos.expected",
+            "h_AtracSetSecondBuffer": "second/setbuffer.expected",
+            "h_AudioOutputPanned": "blocking/errors.expected",
+            "h_SasGetAllEnvelopeHeights": "getheight.expected",
+            "h_SasSetVoicePCM": "pcm.expected",
+            "h_CreateThread": "stackfree.expected",
+            "h_StartThread": "test_thread_stack_free_size_contract",
+            "h_DisplayWaitVblankStart": "waitcontext.expected",
+            "h_DisplayWaitVblankStartCB": "waitcontext.expected",
+            "h_DisplayWaitVblankStartMulti": "waitcontext.expected",
+        }.items():
+            with self.subTest(handler=handler):
+                self.assertEqual(meta.HANDLER_STATUS.get(handler), "partial")
+                self.assertIn(record, " ".join(meta.HANDLER_EVIDENCE[handler]))
+                self.assertTrue(meta.HANDLER_LIMITATIONS[handler])
+
     def test_every_unreviewed_handler_names_what_its_review_needs(self) -> None:
         """#2807: a dedicated handler has a reviewed status, or a named reason it has none."""
-        handlers = {registration["handler"] for registration in self.regs.values()}
+        rows = json.loads(hle_manifest.PSP_ORACLE_MANIFEST.read_text(encoding="utf-8"))["tests"]
+        called = {api for row in rows if row["hardware_evidence"] == "MEASURED" for api in row["apis"]}
         unreviewed = {
             registration["handler"]
             for registration in self.regs.values()
             if registration["classification"] == "dedicated" and registration["status"] == "unreviewed"
         }
-        self.assertEqual(unreviewed - set(meta.UNREVIEWED_REASONS), set())
-        self.assertEqual(set(meta.UNREVIEWED_REASONS) - handlers, set())
+        self.assertEqual(set(meta.UNREVIEWED_REASONS), unreviewed)
         for handler, reason in meta.UNREVIEWED_REASONS.items():
             with self.subTest(handler=handler):
                 self.assertGreater(len(reason.split()), 5)
+                if re.search(r"\bno record", reason):
+                    calls = {r["name"] for r in self.regs.values() if r["handler"] == handler}
+                    self.assertFalse(calls & called, "a run measured on a PSP calls it")
 
     def test_public_abi_evidence_is_never_passed_off_as_a_psp_result(self) -> None:
         """#2807: a partial status with no PSP recording behind it says so in its limitation."""
@@ -2423,6 +2447,7 @@ class LiveManifestTests(unittest.TestCase):
         "h_KernelUtilsMt19937Init": "sceKernelUtilsMt19937Init refused a context that cannot be written, "
                                     "0x%08x (0x%08x, not PSP-measured)",
         "h_RtcGetDosTime": "PPSSPP-derived, not PSP-measured: sceRtcGetDosTime's output for a year outside 1980-2107",
+        "h_RtcGetTime_t": "PPSSPP-derived, not PSP-measured: sceRtcGetTime_t with the all-zero date",
         "h_RtcParseDateTime": "PPSSPP-derived, not PSP-measured: sceRtcParseDateTime with a fraction, an RFC 2822 "
                               "time zone or a first word that is no weekday",
         "h_HtmlViewerInit": "PPSSPP-derived, not PSP-measured: what sceUtilityHtmlViewer answers from a valid "
@@ -2758,6 +2783,9 @@ static uint32_t h_SynthReal(CpuState *s) {
             "only the two profiler NULL results may remain fake-success",
         )
 
+        by_nid = {r["nid"]: r for r in manifest["registrations"]}
+        self.assertEqual(by_nid["0x2255551e"]["handler"], "h_HttpGetNetworkPspError")
+        self.assertEqual(by_nid["0xcc393e48"]["handler"], "h_NetGetMallocStat")
         unsupported = {
             r["nid"]: (r["name"], r.get("refusal_error"))
             for r in manifest["registrations"]
@@ -2769,21 +2797,17 @@ static uint32_t h_SynthReal(CpuState *s) {
             {
                 "0x0c116e1b": ("sceAtracLowLevelDecode", "0x80630004"),
                 "0x1575d64b": ("sceAtracLowLevelInitDecoder", "0x80630004"),
-                "0x2255551e": ("sceHttpGetNetworkPspError", "0x80010086"),
-                # The net stack's pool bookkeeping and adhoc discovery stop (offline).
-                "0xcc393e48": ("sceNetGetMallocStat", "0x80010086"),
                 "0x941b3877": ("sceNetAdhocDiscoverInitStart", "0x80010086"),
                 "0x52de1b97": ("sceNetAdhocDiscoverUpdate", "0x80010086"),
                 "0x944ddbc6": ("sceNetAdhocDiscoverGetStatus", "0x80010086"),
                 "0xa423a21b": ("sceNetAdhocDiscoverRequestSuspend", "0x80010086"),
                 "0xf7d13214": ("sceNetAdhocDiscoverStop", "0x80010086"),
                 "0xa2246614": ("sceNetAdhocDiscoverTerm", "0x80010086"),
-                "0x011f03c1": ("sceRtcGetAccumulativeTime", "0x80020002"),
+                # Both spellings now return the full tick. See the dedicated checks below.
                 # sceNetApctlDelHandler left this list once the offline Apctl handlers were
                 # modelled from PSPAutotests net/inet/offline (#4317).
                 "0x438a385a": ("sceGeSaveContext", "0x80020002"),
                 "0x0bf608fb": ("sceGeRestoreContext", "0x80020002"),
-                "0x72189c48": ("sceImposeSetUMDPopup", "0x80010086"),
                 "0x8c943191": ("sceImposeGetBatteryIconStatus", "0x80010086"),
                 "0xd1f59fdb": ("sceAtracStartEntry", "0x80630004"),
                 # sceMp3 entry points whose contracts are not established are refused by name.
@@ -2814,6 +2838,11 @@ static uint32_t h_SynthReal(CpuState *s) {
             [("0xa85880d0", "dedicated", "partial")],
         )
         self.assertEqual(len(fake), 2, "expected 2 fake_success registrations in the live census")
+        rows = {row["nid"]: row for row in manifest["registrations"]}
+        for nid in ("0x011f03c1", "0x029ca3b3"):
+            self.assertEqual(rows[nid]["handler"], "h_RtcGetAccumulativeTime")
+            self.assertEqual(rows[nid]["status"], "partial")
+        self.assertEqual(rows["0x72189c48"]["handler"], "h_ImposeSetUMDPopup")
 
 
 class ControlledRefusalDiagnosticTests(unittest.TestCase):
@@ -2852,8 +2881,10 @@ class MpegDirtyNotificationContractTests(unittest.TestCase):
         mpeg_src = (ROOT / "src" / "rt" / "mpeg.c").read_text(encoding="utf-8")
         self.assertIn("target.guest_buffer = buffer;", mpeg_src,
                       "mpeg_avc_decode must pass the guest buffer address to the H.264 backend")
-        self.assertIn("gotFrame = sr_h264_frame_ex(ctx->h264, eos, &target, &info);", mpeg_src,
+        self.assertIn("gotFrame = mpeg_direct_picture(ctx, eos, &target, &info);", mpeg_src,
                       "mpeg_avc_decode must decode through the backend-neutral frame target")
+        self.assertIn("return sr_h264_frame_ex(ctx->h264, eos, target, info);", mpeg_src,
+                      "mpeg_direct_picture must hand that same target to the decoder")
         self.assertIn("if (gotFrame <= 0 && !ctx->h264Frames) {", mpeg_src,
                       "mpeg_avc_decode must scope full-buffer dirty notification strictly to clear_video_buffer")
 
@@ -3560,25 +3591,28 @@ class EvidenceTierTests(unittest.TestCase):
         self.assertEqual(
             sorted(t["id"] for t in document["tests"] if t.get("hardware_evidence") == "MEASURED"),
             [
-                "PSP-ALARM-001", "PSP-AT3-004", "PSP-AT3-006", "PSP-AUDIO-001", "PSP-CACHE-001",
-                "PSP-CPU-COSTS-001",
+                "PSP-ALARM-001", "PSP-AT3-004",
+                "PSP-AT3-005", "PSP-AT3-006", "PSP-AUDIO-001", "PSP-CACHE-001", "PSP-CPU-COSTS-001",
+                "PSP-CPU-COSTS-003",
                 "PSP-CPU-EDGES-001",
                 "PSP-CPU-TIMING-001",
                 "PSP-DISPLAY-001",
                 "PSP-DISPLAY-002", "PSP-DISPLAY-003", "PSP-DISPLAY-004", "PSP-DMAC-001",
                 "PSP-DMAC-002", "PSP-DMAC-003",
                 "PSP-EXCEPTION-001", "PSP-FPU-001", "PSP-FPU-CC-001", "PSP-GE-001",
-                "PSP-GE-CONTROL-001", "PSP-GE-EXACT-001", "PSP-GE-EXACT-002", "PSP-GE-EXACT-006",
+                "PSP-GE-CONTROL-001",
+                "PSP-GE-DEPTHMAP-001", "PSP-GE-EXACT-001", "PSP-GE-EXACT-002", "PSP-GE-EXACT-006", "PSP-GE-EXACT-007",
                 "PSP-GE-EXACT-008", "PSP-GE-FAMILY-001", "PSP-GE-FAMILY-002", "PSP-GE-FAMILY-003",
                 "PSP-GE-LIGHT-001", "PSP-GE-MIP-001", "PSP-GE-MIP-002",
-                "PSP-GE-OVERLAP-001", "PSP-GE-RASTER-001", "PSP-GE-RASTER-002",
-                "PSP-GE-RASTER-003", "PSP-GE-RASTER-004", "PSP-GE-RTT-001",
+                "PSP-GE-OVERLAP-001", "PSP-GE-PIXEL-001", "PSP-GE-RASTER-001", "PSP-GE-RASTER-002",
+                "PSP-GE-RASTER-003", "PSP-GE-RASTER-004", "PSP-GE-REGION-001", "PSP-GE-RTT-001",
                 "PSP-GE-SAMPLE-001", "PSP-GE-SIGNAL-002",
-                "PSP-GE-SYNC-001", "PSP-GE-TEXCACHE-001", "PSP-GE-TEXCACHE-002", "PSP-GE-THROUGHZ-001", "PSP-GE-TIMING-001", "PSP-GE-WEIGHT-001",
+                "PSP-GE-SYNC-001", "PSP-GE-TEXCACHE-001", "PSP-GE-TEXCACHE-002", "PSP-GE-THROUGHZ-001",
+                "PSP-GE-TIME-001", "PSP-GE-TIME-002", "PSP-GE-TIME-004", "PSP-GE-TIMING-001", "PSP-GE-WEIGHT-001",
                 "PSP-GE-XFER-MIRROR-001",
                 "PSP-HLE-ADHOCCTL-SWITCH-001", "PSP-HLE-ASYNC-POOLS-001", "PSP-HLE-AUDIO-CHAN-001",
                 "PSP-HLE-AUDIO-REST-001", "PSP-HLE-AUDIO-REST-002", "PSP-HLE-AUDIO-SRC-001",
-                "PSP-HLE-CTRL-LATCH-001",
+                "PSP-HLE-CTRL-LATCH-001", "PSP-HLE-FONT-CALLS-001",
                 "PSP-HLE-GE-EDRAM-001", "PSP-HLE-HPRM-001", "PSP-HLE-HPRM-002", "PSP-HLE-INTR-001",
                 "PSP-HLE-INTR-002",
                 "PSP-HLE-IO-NAMES-001", "PSP-HLE-IO-OPEN-001",
@@ -3586,27 +3620,33 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-HLE-KERNEL-STATUS-001", "PSP-HLE-KERNEL-STATUS-002", "PSP-HLE-LIBC-PTR-001",
                 "PSP-HLE-MODULE-CALLS-001", "PSP-HLE-MODULE-CALLS-002", "PSP-HLE-MODULE-CALLS-003",
                 "PSP-HLE-MODULE-NOSTART-001", "PSP-HLE-MODULE-SELF-001",
+                "PSP-HLE-MPEG-LIFECYCLE-001", "PSP-HLE-NET-ARGS-001",
                 "PSP-HLE-NICKNAME-001",
                 "PSP-HLE-POWER-001", "PSP-HLE-POWER-002", "PSP-HLE-RTC-CALLBACK-001", "PSP-HLE-SAVEDATA-GETSIZE-001",
                 "PSP-HLE-SELFSTOP-001", "PSP-HLE-STDIO-001", "PSP-HLE-SYSPARAM-001",
                 "PSP-HLE-THREAD-TIME-001", "PSP-HLE-THREAD-TIME-002",
                 "PSP-HLE-TIMER-ORDER-001", "PSP-HLE-UNLOAD-ARMED-001", "PSP-HLE-USER-MISC-001",
+                "PSP-HLE-UTILITY-ARGS-001", "PSP-HLE-UTILITY-BUSY-001",
                 "PSP-HLE-UTILITY-DIALOG-003", "PSP-HLE-UTILITY-DIALOG-004",
                 "PSP-HLE-UTILITY-NONE-001", "PSP-HLE-VTIMER-001", "PSP-HLE-VTIMER-002",
-                "PSP-HLE-VTIMER-003", "PSP-INTR-CAUSE-001", "PSP-IO-001", "PSP-IO-EOF-001", "PSP-IO-EOF-002", "PSP-KERNEL-001",
+                "PSP-HLE-VTIMER-003", "PSP-INTR-CAUSE-001", "PSP-IO-001", "PSP-IO-EOF-001", "PSP-IO-EOF-002",
+                "PSP-IO-TIMES-001", "PSP-KERNEL-001",
                 "PSP-KERNEL-002", "PSP-KERNEL-MISC-001", "PSP-KERNEL-PARTITION-001",
                 "PSP-KERNEL-PARTITION-002", "PSP-KERNEL-PARTITION-003", "PSP-KERNEL-SEM-001",
                 "PSP-KERNEL-STATUS-001",
                 "PSP-LLSC-001",
-                "PSP-MODULE-START-001", "PSP-MPEG-YCBCR-001", "PSP-MUTEX-001", "PSP-REGISTRY-001", "PSP-SAFE-SCALAR-001", "PSP-SAS-002", "PSP-SAS-003",
+                "PSP-MODULE-START-001",
+                "PSP-MPEG-CSC16-001",
+                "PSP-MPEG-REST-001", "PSP-MPEG-YCBCR-001", "PSP-MUTEX-001", "PSP-REGISTRY-001", "PSP-SAFE-SCALAR-001", "PSP-SAS-002", "PSP-SAS-003",
                 "PSP-SAS-004", "PSP-SAS-005", "PSP-SAS-006", "PSP-SAS-007", "PSP-SAS-008", "PSP-SAS-009", "PSP-SAS-010",
-                "PSP-SAS-012",
+                "PSP-SAS-011",
+                "PSP-SAS-012", "PSP-SAS-013",
                 "PSP-SMOKE-001", "PSP-SYSTEM-001",
                 "PSP-THREAD-003", "PSP-THREAD-EXIT-001", "PSP-TRACE-001", "PSP-TRANSPORT-001",
                 "PSP-UMDIO-001", "PSP-VFPU-BASICARITH-001", "PSP-VFPU-CCCMOV-001", "PSP-VFPU-CMP-001",
                 "PSP-VFPU-CONSTANTS-001", "PSP-VFPU-CONVERT-001", "PSP-VFPU-FORMS-001",
                 "PSP-VFPU-FORMS2-001", "PSP-VFPU-FUNNEL-001", "PSP-VFPU-MFVMTV-001", "PSP-VFPU-PREFIX-001",
-                "PSP-VFPU-PREFIX-002", "PSP-VFPU-PREFIX-003",
+                "PSP-VFPU-PREFIX-002", "PSP-VFPU-PREFIX-003", "PSP-VFPU-PREFIX-004",
                 "PSP-VFPU-QUADWB-001", "PSP-VFPU-RESERVED-001", "PSP-VFPU-ROUNDSEP-001", "PSP-VFPU-SORT-001",
                 "PSP-VFPU-TRANSCENDENTAL-001", "PSP-VFPU-UNMODELED-001", "PSP-VFPU-VUS2I-001", "PSP-VFPU-WIDEDOT-001",
                 "PSP-VFPU-WIDEROPS-001", "PSP-VRAM-MIRROR-001", "PSP-WAIT-001", "PSP-WAIT-KINDS-001",
@@ -3678,6 +3718,13 @@ class LiveEvidenceChainTests(unittest.TestCase):
         self.assertEqual(
             sum(self.chain["summary"]["by_tier"].values()), len(self.chain["entries"])
         )
+
+    def test_only_a_handler_that_always_stops_counts_as_a_stop(self) -> None:
+        # sceKernelCreateVTimer stops for one unmeasured argument and works for every other.
+        stops = {e["canonical_name"]: e["registration"]["stop_only"] for e in self.chain["entries"]}
+        self.assertTrue(stops["sceKernelCreateNotifyCallback"])
+        self.assertFalse(stops["sceKernelCreateVTimer"])
+        self.assertTrue(self.by_nid["0x20fff560"]["exercised"]["hle_selftest_dispatch"])
 
     def test_a_label_whose_nid_is_not_reproducible_carries_a_shape(self) -> None:
         for entry in self.chain["entries"]:
@@ -4299,14 +4346,17 @@ class CensusTests(unittest.TestCase):
         self.assertIn("cites no evidence", str(ctx.exception))
 
     def test_ratchet_entry_that_gained_evidence_is_rejected(self) -> None:
-        self.assertIn("h_DmacMemcpy", meta.PARTIAL_WITHOUT_EVIDENCE)
-        with mock.patch.dict(meta.HANDLER_EVIDENCE, {"h_DmacMemcpy": ["tools/hle_manifest.py"]}):
+        self.assertTrue(meta.HANDLER_EVIDENCE["h_DmacMemcpy"])
+        with mock.patch.object(meta, "PARTIAL_WITHOUT_EVIDENCE", meta.PARTIAL_WITHOUT_EVIDENCE | {"h_DmacMemcpy"}):
             with self.assertRaises(ManifestError) as ctx:
                 hle_manifest.validate_meta(self.raw_regs)
         self.assertIn("now cites evidence", str(ctx.exception))
 
     def test_ratchet_entry_that_left_partial_is_rejected(self) -> None:
-        with mock.patch.dict(meta.HANDLER_STATUS, {"h_DmacMemcpy": "unreviewed"}):
+        with mock.patch.object(meta, "PARTIAL_WITHOUT_EVIDENCE", meta.PARTIAL_WITHOUT_EVIDENCE | {"h_DmacMemcpy"}), \
+                mock.patch.dict(meta.HANDLER_EVIDENCE), \
+                mock.patch.dict(meta.HANDLER_STATUS, {"h_DmacMemcpy": "unreviewed"}):
+            del meta.HANDLER_EVIDENCE["h_DmacMemcpy"]
             with self.assertRaises(ManifestError) as ctx:
                 hle_manifest.validate_meta(self.raw_regs)
         self.assertIn("no longer a partial or compatibility handler", str(ctx.exception))

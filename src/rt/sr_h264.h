@@ -18,7 +18,7 @@
 #define SR_MPEG_HOST_DECODER 1
 #endif
 
-#define SR_H264_UNAVAILABLE_BOUNDARY "H.264 backend unavailable; in the works (#283)"
+#define SR_H264_UNAVAILABLE_BOUNDARY "H.264 backend unavailable"
 
 typedef enum {
     SR_H264_PIXEL_NONE = 0,
@@ -175,6 +175,8 @@ int sr_h264_au_take_whole(int id, uint64_t *psConsumed, int64_t *pts);
 /* 0 when the unit taken last came after sr_h264_reopen reset the decoder and refers to a picture from
  * before it: the decoder is not given such a unit and gives no picture for it. Else 1. */
 int sr_h264_taken_unit_has_picture(int id);
+/* Byte count before any parameter sets were resent, and decode time (-1 if absent). */
+uint32_t sr_h264_taken_unit_size(int id, int64_t *dts);
 /* The presentation time of the access unit sr_h264_au_take would hand out next: 1 with *pts
  * (-1 when the unit carries none), 0 when no complete unit is queued. */
 int sr_h264_au_peek_pts(int id, int64_t *pts);

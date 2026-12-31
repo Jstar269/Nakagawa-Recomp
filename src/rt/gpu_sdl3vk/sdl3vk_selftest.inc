@@ -4640,7 +4640,7 @@ static int touch_controls_run(void) {
             if (fold) s_cutout = (Sdl3VkInsets){ 0 };
             s_touch_test_window.w = (float)w;
             s_touch_test_window.h = (float)h;
-            s_touch_test_window.area = (NkTouchArea){ 20, 80, w - 40, h - 140 };
+            s_touch_test_window.area = (NkTouchArea){ 20, 80, w - 40, h - 140, 0 };
             p = sdl3vk_window_plan(480, 272, w, h);
             TOUCH_CHECK(p.x == 0 && p.y == (fold ? 0 : 80) && p.w == w && p.h == (fold ? 1020 : 612),
                         "wrong portrait picture at %dx%d", w, h);
@@ -4662,6 +4662,16 @@ static int touch_controls_run(void) {
             TOUCH_CHECK(mbtn_test_sample(&lx, &ly) == 0, "Cross stayed down after a resize");
             touch_test_finger(SDL_EVENT_FINGER_UP, screen, 20, 0, 0);
             (void)mbtn_test_sample(&lx, &ly);
+            /* #6169: the window is upright even though the pad below the picture is wide. */
+            s_input_profile.touch[1].button[NK_TOUCH_ZONE_CROSS] = (NkTouchButton){500, 500, 150};
+            TOUCH_CHECK(sdl3vk_touch_pad_view(w, h, &view) && view.layout == &s_input_profile.touch[1],
+                        "portrait view has the wrong layout");
+            nk_touch_layout_zones(&view.area, view.layout, z);
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 20, (c->cx + 0.9f * c->r) / w, c->cy / h);
+            TOUCH_CHECK(mbtn_test_sample(&lx, &ly) == cross, "moved Cross missed in portrait");
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 20, 0, 0);
+            (void)mbtn_test_sample(&lx, &ly);
+            s_input_profile.touch[1] = (NkTouchLayout){0};
         }
         s_cutout = (Sdl3VkInsets){ 80, 0, 0, 0 };
         p = sdl3vk_window_plan(480, 272, 1920, 1080);
@@ -4701,7 +4711,7 @@ static int touch_controls_run(void) {
                     (double)half.area.x, (double)half.area.y, (double)half.area.w,
                     (double)half.area.h);
         nk_touch_zones(&view.area, z);
-        int edges[TOUCH_EDGE_INTS];
+        int edges[NK_TOUCH_EDGE_INTS];
         TOUCH_CHECK(touch_edges(edges) == 20 && edges[0] == 0 && edges[2] == 416 &&
                     edges[6] == 2400 && edges[12] == 0 && edges[13] == 335 &&
                     edges[15] == 580 && edges[17] == 650 && edges[19] == 936,
@@ -8719,6 +8729,143 @@ static int selftest_readback_overlay_comp(uint32_t w, uint32_t h, uint32_t *out)
     return got;
 }
 
+static uint64_t s_resize_test_ns;
+static uint64_t resize_test_clock(void) { return s_resize_test_ns; }
+
+/* A picture shown (0) or the pause menu's size question (1): both take a size change. */
+static int resize_test_step(const uint32_t *px, int query) {
+    int w = 0, h = 0, rgba = 0;
+    return query ? sdl3vk_overlay_extent(&w, &h, &rgba) : sdl3vk_present_rgba(px);
+}
+
+/* A surface that takes the window's new size only after SDL reported it, as on Android after a
+ * move to a screen of another shape (#6222). s_surface_size_late gives this host Android's rule,
+ * and s_swap_old_size_looks holds the surface at the old size. The clock is the test's own.
+ *
+ * MUTANT: end the looks with the rebuild for the event (s_resize_looking = 0) -- the swapchain
+ *   keeps the old size, and "late surface" fails.
+ * MUTANT: drop the time from sdl3vk_resize_look -- the looks go on after two seconds, and "never
+ *   agrees" fails.
+ * MUTANT: rebuild at every look -- "late surface" and "never agrees" count too many swapchains. */
+static int resize_late_surface_selftest(const uint32_t *px) {
+    enum { LATE = 3, MANY = 1000 };
+    const uint64_t second = 1000000000ull;
+    const VkExtent2D full = s_swap_ext;
+    const int late_here = s_surface_size_late;
+    int ok = 1;
+    s_resize_clock_ns = resize_test_clock;
+    s_resize_test_ns = 5u * second;
+    s_surface_size_late = 1;
+    s_swap_old_size = (VkExtent2D){ full.width / 2u, full.height };
+    for (int query = 0; query < 2; query++) {
+        const char *by = query ? "overlay query" : "present";
+        /* Late surface: one rebuild for the event, at the old size. None while the surface keeps
+         * that size. One when it has the new size, and then the looks are over. */
+        uint64_t gen = sdl3vk_swapchain_generation();
+        s_swap_old_size_looks = LATE;
+        s_swapchain_resize_pending = 1;
+        for (int i = 0; i <= LATE; i++) {
+            const int shown = resize_test_step(px, query);
+            const uint64_t made = sdl3vk_swapchain_generation() - gen;
+            if (shown != 1 || made != 1u || s_swap_ext.width != full.width / 2u) {
+                fprintf(stderr, "late surface, %s %d after the event: result=%d (want 1), %llu "
+                                "swapchain(s) made (want 1), width %u (want the old %u)\n", by, i,
+                        shown, (unsigned long long)made, s_swap_ext.width, full.width / 2u);
+                ok = 0;
+            }
+            s_resize_test_ns += second / 60u;
+        }
+        for (int i = 0; i < 4; i++) {
+            const int shown = resize_test_step(px, query);
+            const uint64_t made = sdl3vk_swapchain_generation() - gen;
+            if (shown != 1 || made != 2u || s_swap_ext.width != full.width ||
+                s_swap_ext.height != full.height) {
+                fprintf(stderr, "late surface, %s %d after it took its new size: result=%d (want "
+                                "1), %llu swapchain(s) made (want 2), %ux%u (want %ux%u)\n", by, i,
+                        shown, (unsigned long long)made, s_swap_ext.width, s_swap_ext.height,
+                        full.width, full.height);
+                ok = 0;
+            }
+        }
+        if (s_resize_looking) {
+            fprintf(stderr, "late surface, %s: the looks go on at the window's size\n", by);
+            ok = 0;
+        }
+
+        /* A surface that never agrees: looked at until two seconds have passed and once after,
+         * then no more, not even when it has the new size at last. */
+        gen = sdl3vk_swapchain_generation();
+        s_swap_old_size_looks = MANY;
+        s_swapchain_resize_pending = 1;
+        int shown = resize_test_step(px, query);
+        for (int i = 0; i < 5; i++) {
+            s_resize_test_ns += second * 2u / 5u - (i == 4);   /* the last is just inside the time */
+            shown &= resize_test_step(px, query);
+        }
+        const int inside = MANY - s_swap_old_size_looks;
+        s_resize_test_ns += 1u;
+        for (int i = 0; i < 3; i++) shown &= resize_test_step(px, query);
+        const int all_looks = MANY - s_swap_old_size_looks;
+        s_swap_old_size_looks = 0;
+        s_resize_test_ns += 60u * second;
+        shown &= resize_test_step(px, query);
+        const uint64_t made = sdl3vk_swapchain_generation() - gen;
+        if (shown != 1 || inside != 5 || all_looks != 6 || made != 1u || s_resize_looking) {
+            fprintf(stderr, "a surface that never agrees, %s: result=%d (want 1), %d look(s) in two "
+                            "seconds (want 5), %d in all (want 6), %llu swapchain(s) made (want 1), "
+                            "still looking=%d (want 0)\n", by, shown, inside, all_looks,
+                    (unsigned long long)made, s_resize_looking);
+            ok = 0;
+        }
+
+        /* The next picture comes long after the event: it still gets its look. */
+        gen = sdl3vk_swapchain_generation();
+        s_swap_old_size_looks = 1;
+        s_swapchain_resize_pending = 1;
+        shown = resize_test_step(px, query);
+        s_swap_old_size_looks = 0;
+        s_resize_test_ns += 60u * second;
+        shown &= resize_test_step(px, query);
+        if (shown != 1 || sdl3vk_swapchain_generation() - gen != 2u ||
+            s_swap_ext.width != full.width || s_resize_looking) {
+            fprintf(stderr, "the %s long after the event: result=%d (want 1), %llu swapchain(s) made "
+                            "(want 2), width %u (want %u), still looking=%d (want 0)\n", by, shown,
+                    (unsigned long long)(sdl3vk_swapchain_generation() - gen), s_swap_ext.width,
+                    full.width, s_resize_looking);
+            ok = 0;
+        }
+
+        /* An event at the size the swapchain has (a turn of the display): one rebuild. */
+        gen = sdl3vk_swapchain_generation();
+        s_swapchain_resize_pending = 1;
+        for (int i = 0; i < 4; i++) shown &= resize_test_step(px, query);
+        if (shown != 1 || sdl3vk_swapchain_generation() - gen != 1u || s_resize_looking) {
+            fprintf(stderr, "an event at the same size, %s: result=%d (want 1), %llu swapchain(s) "
+                            "made (want 1), still looking=%d (want 0)\n", by, shown,
+                    (unsigned long long)(sdl3vk_swapchain_generation() - gen), s_resize_looking);
+            ok = 0;
+        }
+    }
+    /* A host whose surface is not late looks once, at the event, and never again. */
+    s_surface_size_late = 0;
+    s_swap_old_size_looks = MANY;
+    s_swapchain_resize_pending = 1;
+    for (int i = 0; i < 4; i++) (void)resize_test_step(px, 0);
+    if (MANY - s_swap_old_size_looks != 1 || s_resize_looking) {
+        fprintf(stderr, "a host whose surface is not late: %d look(s) (want 1), still looking=%d "
+                        "(want 0)\n", MANY - s_swap_old_size_looks, s_resize_looking);
+        ok = 0;
+    }
+    s_swap_old_size_looks = 0;
+    s_resize_looking = 0;
+    s_surface_size_late = late_here;
+    s_resize_clock_ns = resize_clock_ns_default;
+    if ((s_swap_ext.width != full.width || s_swap_ext.height != full.height) &&
+        !create_swapchain()) ok = 0;
+    sdl3vk_overlay_release();
+    return ok;
+}
+
 /* A resized window whose surface has no size of its own (#5667), as on Wayland: the driver lets
  * the swapchain choose its size and never reports a resize. The offscreen video driver's surface
  * is such a one, so the cell needs no compositor; the hint overrides a driver the environment
@@ -8800,7 +8947,201 @@ static int sdl3vk_window_resize_selftest(void) {
     return ok;
 }
 
-static int sdl3vk_capture_selftest_body(void) {
+#ifdef SR_WINDOW_SELFTEST
+/* The window, after every draw (#6163). The ordinary file capture reads the game alone. */
+static CapBuffer s_window_pixels;
+static int s_window_copied;
+
+static void window_record(VkCommandBuffer cmd, VkImage image) {
+    if (!s_window_pixels.buf || !s_window_readable || s_hdr_on ||
+        (uint64_t)s_swap_ext.width * s_swap_ext.height * 4 > s_window_pixels.alloc) return;
+    barrier(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    s_window_copied = cap_record(cmd, &s_window_pixels, image, s_swap_ext.width, s_swap_ext.height);
+    barrier(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+}
+
+static int window_pixels(int shown) {
+    const int done = wait_all_present_frames();
+    const int copied = s_window_copied;
+    s_window_copied = 0;
+    return shown == 1 && done && copied && cap_invalidate_readback(&s_window_pixels);
+}
+
+#ifdef NK_UI_WITH_SDL_TTF
+#include "overlay_host.h"
+#include "nk_ui_image.h"
+
+/* Take the same keys as test_overlay_host.c. The first frame lays out a new page,
+ * the second draws its focus. */
+static int window_key(NkOverlayHost *host, SDL_Renderer *ren, NkOverlayModel *model, SDL_Keycode key) {
+    if (key) {
+        SDL_Event e;
+        SDL_zero(e);   /* an initializer sets one member of a union: GCC 15 leaves the rest as it was */
+        e.type = SDL_EVENT_KEY_DOWN;
+        e.key.key = key;
+        e.key.down = true;
+        nk_overlay_host_event(host, &e, 0);
+        e.type = SDL_EVENT_KEY_UP;
+        e.key.down = false;
+        nk_overlay_host_event(host, &e, 0);
+    }
+    NkOverlayAction action;
+    for (int i = 0; i < 2; i++)
+        if (!nk_overlay_host_draw(host, ren, 1, 1, NULL, model, &action) ||
+            !SDL_RenderPresent(ren)) return 0;
+    return 1;
+}
+
+static int window_pages(const char *root, const uint8_t *game, int w, int h, int rgba) {
+    uint8_t pixels[] = { 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255 };
+    NkUiImage image = { 2, 2, pixels, nk_ui_image_new_serial() };
+    NkOverlayVram vram = { .image = &image, .present = { true },
+                            .sources = {{ NK_OVERLAY_VRAM_BASE, 512, 480, 272, 3 }} };
+    NkOverlayProfile profile = { .row_count = NK_OVERLAY_PROFILE_ROWS,
+                                 .bar_count = NK_OVERLAY_PROFILE_BARS };
+    for (size_t i = 0; i < profile.row_count; i++)
+        profile.rows[i] = (NkOverlayProfileRow){ "Hot block", "0x08804120  50.0% of block entries" };
+    for (size_t i = 0; i < profile.bar_count; i++)
+        profile.bars[i][NK_OVERLAY_PROFILE_CPU] = (float)(i + 1) / (float)profile.bar_count;
+    NkOverlayModel model = { .developer = true, .profile = &profile, .vram = &vram };
+    char why[256] = {0};
+    NkOverlayHost *host = nk_overlay_host_create(root, why, sizeof why);
+    SDL_Surface *menu = SDL_CreateSurface(w, h, rgba ? SDL_PIXELFORMAT_RGBA32 : SDL_PIXELFORMAT_BGRA32);
+    SDL_Renderer *ren = menu ? SDL_CreateSoftwareRenderer(menu) : NULL;
+    int ok = 0;
+    if (!host || !ren) {
+        fprintf(stderr, "window: cannot open the menu (%s)\n", host ? SDL_GetError() : why);
+        goto out;
+    }
+    if (!cap_test_setenv("SR_REDUCE_MOTION", "on")) goto out;
+    for (int page = 0; page < 2; page++) {
+        nk_overlay_host_open(host, NK_OVERLAY_OPEN_USER, 0);
+        if (!window_key(host, ren, &model, 0)) goto out;
+        for (int i = 0; i < 3 + page; i++)
+            if (!window_key(host, ren, &model, SDLK_DOWN)) goto out;
+        if (!window_key(host, ren, &model, SDLK_RETURN) ||
+            nk_overlay_host_screen(host) != (page ? NK_OVERLAY_SCREEN_PROFILE : NK_OVERLAY_SCREEN_VRAM) ||
+            !window_pixels(overlay_test_layers(game, w * 4, menu->pixels, menu->pitch, w, h))) goto out;
+
+        /* #5041: premultiplied menu over the frozen frame, in swapchain byte order.
+         * Allow one level for blend rounding. Check the background and all four edges too. */
+        const uint8_t *got = s_window_pixels.map;
+        /* At 1x the centred cards are 920 and 760 pixels wide (overlay_dev.c),
+         * with at least 16 pixels free on each side. Ignore the antialiased
+         * fringe when locating the edges. Compare every pixel below. */
+        int card = page ? 760 : 920;
+        if (card > w - 32) card = w - 32;
+        const uint8_t *middle = (const uint8_t *)menu->pixels + (h / 2) * menu->pitch;
+        int left = w, right = 0;
+        for (int x = 0; x < w; x++) {
+            if (middle[4 * x + 3] < 128) continue;
+            if (x < left) left = x;
+            right = x + 1;
+        }
+        if (right - left != card || abs(left - (w - right)) > 1) {
+            fprintf(stderr, "window: %s card spans %d..%d, want %d pixels centred\n",
+                    page ? "Profile" : "VRAM", left, right, card);
+            goto out;
+        }
+        for (int y = 0; y < h; y++) {
+            const uint8_t *p = (const uint8_t *)menu->pixels + (size_t)y * menu->pitch;
+            for (int x = 0; x < w; x++, p += 4) {
+                size_t at = ((size_t)y * w + x) * 4;
+                for (int c = 0; c < 4; c++) {
+                    int want = p[c] + (game[at + c] * (255 - p[3]) + 127) / 255;
+                    if (want > 255) want = 255;
+                    if (abs(got[at + c] - want) > 1) {
+                        fprintf(stderr, "window: %s at %d,%d channel %d got %u, want %d\n",
+                                page ? "Profile" : "VRAM", x, y, c, got[at + c], want);
+                        goto out;
+                    }
+                }
+            }
+        }
+        nk_overlay_host_close(host);
+    }
+    ok = 1;
+out:
+    if (!ok) fprintf(stderr, "window: developer pages failed\n");
+    nk_overlay_host_destroy(host);
+    SDL_DestroyRenderer(ren);
+    SDL_DestroySurface(menu);
+    return ok;
+}
+#endif
+
+static int window_selftest(const char *root, const uint32_t *px) {
+    const int saved = s_hud_enabled, developer = s_developer;
+    int w, h, rgba, ok = 0;
+    uint8_t *game = NULL;
+    if (sdl3vk_overlay_extent(&w, &h, &rgba) != 1 || w < PROFILE_HUD_W + 16 ||
+        h < PROFILE_HUD_H + 16 || !cap_ensure(&s_window_pixels, w, h)) goto out;
+    const size_t bytes = (size_t)w * h * 4;
+    game = malloc(bytes);
+    s_developer = 1;
+    hud_set_mode(SDL3VK_HUD_OFF);
+    if (!game || !window_pixels(sdl3vk_present_rgba(px))) goto out;
+    memcpy(game, s_window_pixels.map, bytes);
+    const int modes[] = { SDL3VK_HUD_PERF, SDL3VK_HUD_PROFILE, SDL3VK_HUD_OFF };
+    for (int i = 0; i < 3; i++) {
+        const int width = i == 0 ? HUD_W : PROFILE_HUD_W;
+        const int height = i == 0 ? HUD_H : PROFILE_HUD_H;
+        hud_set_mode(modes[i]);
+        if (!window_pixels(sdl3vk_present_rgba(px)) || (i < 2 &&
+            (!s_hud_surf || s_hud_surf->w != width || s_hud_surf->h != height))) goto out;
+        const uint8_t *got = s_window_pixels.map;
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++, got += 4) {
+                const uint8_t *want = game + ((size_t)y * w + x) * 4;
+                if (i < 2 && x >= 16 && x < 16 + width && y >= 16 && y < 16 + height)
+                    want = (const uint8_t *)s_hud_surf->pixels + (y - 16) * s_hud_surf->pitch + (x - 16) * 4;
+                if (memcmp(got, want, 4)) {
+                    fprintf(stderr, "window: HUD mode %d differs at %d,%d\n", modes[i], x, y);
+                    goto out;
+                }
+            }
+        }
+    }
+#ifdef NK_UI_WITH_SDL_TTF
+    if (!window_pages(root, game, w, h, rgba)) goto out;
+    puts("gpu capture selftest: VRAM and Profile window pixels OK");
+#else
+    (void)root;
+    fprintf(stderr, "window: SKIP developer pages (no SDL3_ttf headers)\n");
+#endif
+    /* A smaller canvas takes the linear blit. Each corner colour must reach the
+     * outer quarter of both axes, up to the start of the filter's blend. */
+    const uint32_t tiles[] = { 0xff0000ff, 0xff00ff00, 0xffff0000, 0xffffffff };
+    if (!window_pixels(overlay_test_layers(tiles, 8, tiles, 8, 2, 2))) goto out;
+    const uint32_t *scaled = s_window_pixels.map;
+    for (int y = 0; y < h; y++) {
+        if (y >= h / 4 && y < h - h / 4) continue;
+        for (int x = 0; x < w; x++) {
+            if (x >= w / 4 && x < w - w / 4) continue;
+            if (scaled[(size_t)y * w + x] != tiles[2 * (y >= h / 2) + (x >= w / 2)]) {
+                fprintf(stderr, "window: scaled corner differs at %d,%d\n", x, y);
+                goto out;
+            }
+        }
+    }
+    ok = 1;
+out:
+    sdl3vk_overlay_release();
+    free(game);
+    cap_free_buffer(&s_window_pixels);
+    s_developer = developer;
+    hud_set_mode(saved);
+    fprintf(stderr, "gpu capture selftest: composed window %s\n", ok ? "OK" : "failed");
+    return ok;
+}
+#endif
+
+static int sdl3vk_capture_selftest_body(const char *root) {
+    (void)root;
     int ok = 1;
     int surface_failed = 0;
     int display_failed = 0;   /* set only by the SR_VIDEOREC_SELFTEST build */
@@ -9608,6 +9949,12 @@ static int sdl3vk_capture_selftest_body(void) {
         sdl3vk_set_text_area_rows(0, 0);
         sdl3vk_set_text_claim(SDL3VK_TEXT_NONE);
     }
+
+#ifdef SR_WINDOW_SELFTEST
+    if (!s_window_readable)
+        fprintf(stderr, "window: SKIP (surface lacks TRANSFER_SRC)\n");
+    else if (!window_selftest(root, px)) ok = 0;
+#endif
 
     /* ---- the F3 HUD composes over the picture (#314, LIVE_FRAME_OVERLAY) ---------------
      * The performance HUD, and in developer mode the profile HUD, are copied into a rectangle
@@ -11077,6 +11424,7 @@ static int sdl3vk_capture_selftest_body(void) {
             s_swapchain_resize_pending = 0;
             s_swap_rotated_by_compositor = 0;
         }
+        if (!resize_late_surface_selftest(px)) ok = 0;
 
         /* Test 2: VK_ERROR_OUT_OF_DATE_KHR (enqueued present / stale swapchain) */
         sc0 = sdl3vk_swapchain_generation();
@@ -11270,7 +11618,7 @@ int sdl3vk_capture_selftest(void) {
         fprintf(stderr, "gpu capture selftest: cannot enter scratch directory '%s'\n", scratch);
         return 1;
     }
-    int rc = sdl3vk_capture_selftest_body();
+    int rc = sdl3vk_capture_selftest_body(original);
     if (SDL3VK_TEST_CHDIR(original) != 0) {
         fprintf(stderr, "gpu capture selftest: cannot restore working directory '%s'\n", original);
         return 1;

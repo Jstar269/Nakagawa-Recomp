@@ -3841,6 +3841,24 @@ class MachinePortabilityTests(unittest.TestCase):
         self.assertIn("pacman -S mingw-w64-ucrt-x86_64-sdl3", combined_output)
         self.assertNotIn("fatal error: SDL3", combined_output, "Must fail at discovery phase before compiler execution")
 
+    @unittest.skipUnless(os.name == "nt", "only the Windows links use the delay library")
+    def test_the_sdl_delay_library_reads_the_library_that_was_found(self) -> None:
+        """#6168: an SDL3 folder can keep its import library in lib/x64 and call it SDL3.lib."""
+        if not self.make:
+            self.skipTest("GNU Make is required")
+        root = _scratch_build_root(self, "sdl3-delay")
+        library = root / "SDL3 dev" / "lib" / "x64" / "SDL3.lib"
+        header = root / "SDL3 dev" / "include" / "SDL3" / "SDL.h"
+        for path in (library, header):
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"")
+        proc = subprocess.run(
+            [self.make, "-n", "--no-print-directory", f"{root.as_posix()}/nk_sdl_delay.a",
+             f"BUILD_ROOT={root.as_posix()}", f"SDL3_DIR={(root / 'SDL3 dev').as_posix()}"],
+            cwd=ROOT, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(f'--sdl-delay-lib "{library.as_posix()}"', proc.stdout)
+
     def test_copy_build_assets_supports_explicit_sdl3_dll_path(self) -> None:
         """copy_build_assets.ps1 must declare Sdl3DllPath parameter and Makefile must pass SDL3_DLL."""
         script_text = (ROOT / "tools" / "copy_build_assets.ps1").read_text(encoding="utf-8")
@@ -4396,6 +4414,13 @@ class Sdl3MakeFragmentTests(unittest.TestCase):
             "C:/Program Files/SDL3/lib/libSDL3.dll.a"))
         self.assertEqual(values["SDL3_INC_FLAGS"], '-I"C:/Program Files/SDL3/include"')
         self.assertEqual(values["SDL3_LDFLAGS"], '-L"C:/Program Files/SDL3/lib"')
+        self.assertEqual(values["SDL3_IMPORT_LIB"], "C:/Program Files/SDL3/lib/libSDL3.dll.a")
+
+    def test_the_import_library_is_the_one_that_was_found(self) -> None:
+        """#6168: SDL's own development package for Visual C++ keeps it as lib/x64/SDL3.lib."""
+        values = self._fragment(self._provider("explicit", "D:/SDL3/include", "D:/SDL3/lib/x64/SDL3.lib"))
+        self.assertEqual(values["SDL3_IMPORT_LIB"], "D:/SDL3/lib/x64/SDL3.lib")
+        self.assertEqual(values["SDL3_LDFLAGS"], '-L"D:/SDL3/lib/x64"')
 
     def test_msys2_provider_with_a_foreign_compiler_fails_closed_without_flags(self) -> None:
         import nk_doctor_checks as ndc
@@ -5749,9 +5774,10 @@ class LinkerSpellingTests(unittest.TestCase):
             # OS variable, so the Makefile derives a build for the host itself on a POSIX host as
             # it does there; a Mac building for Android links with the NDK's lld, which takes the
             # GNU spelling.
-            cases = (("Darwin", "OS=", "-Wl,-dead_strip"),
-                     ("Linux", "OS=", "-Wl,--gc-sections"),
-                     ("Darwin", "NK_TARGET=android", "-Wl,--gc-sections"))
+            # ld64 spells the link map -map, and a Mac's run path starts at @loader_path (#3390).
+            cases = (("Darwin", "OS=", "-Wl,-dead_strip", "-Wl,-map,probe.map", "@loader_path"),
+                     ("Linux", "OS=", "-Wl,--gc-sections", "-Wl,-Map,probe.map", "$ORIGIN"),
+                     ("Darwin", "NK_TARGET=android", "-Wl,--gc-sections", "-Wl,-Map,probe.map", None))
 
             def probe(index: int, host: str, target: str) -> subprocess.CompletedProcess:
                 root = _job_root(Path(temp), index)
@@ -5759,19 +5785,25 @@ class LinkerSpellingTests(unittest.TestCase):
                     [make, "--no-print-directory", "GAME_NAME=probe",
                      f"BUILD_ROOT={root.as_posix()}",
                      f"BUILD_DIR={root.as_posix()}", f"HOST_KIND={host}", target,
-                     "--eval", "nkprobe: ; @echo LD_GC_SECTIONS=$(LD_GC_SECTIONS)",
+                     "LINK_MAP=probe.map",
+                     "--eval", "nkprobe: ; @echo LD_GC_SECTIONS=$(LD_GC_SECTIONS); "
+                               "echo LINK_MAP_ARG=$(LINK_MAP_ARG); "
+                               "echo RUNPATH=$(PLAYER_RUNPATH_FLAGS)",
                      "nkprobe"],
                     cwd=ROOT, capture_output=True, text=True, check=False,
                 )
 
             runs = _concurrently(
                 lambda case: probe(case[0], case[1][0], case[1][1]), list(enumerate(cases)))
-            for (host, target, expected), run in zip(cases, runs, strict=True):
+            for (host, target, expected, link_map, origin), run in zip(cases, runs, strict=True):
                 with self.subTest(host=host, target=target):
                     completed = run.result()
                     self.assertEqual(completed.returncode, 0,
                                      completed.stdout + completed.stderr)
-                    self.assertIn(f"LD_GC_SECTIONS={expected}", completed.stdout.splitlines())
+                    lines = completed.stdout.splitlines()
+                    self.assertIn(f"LD_GC_SECTIONS={expected}", lines)
+                    self.assertIn(f"LINK_MAP_ARG={link_map}", lines)
+                    self.assertIn(f"RUNPATH=-Wl,-rpath,{origin}" if origin else "RUNPATH=", lines)
 
     def test_the_build_host_is_detected_when_not_given(self) -> None:
         make = shutil.which("mingw32-make") or shutil.which("make")

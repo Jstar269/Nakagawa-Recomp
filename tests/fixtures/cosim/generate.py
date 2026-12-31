@@ -1741,6 +1741,7 @@ def _cell_fpu_compare() -> list[int]:
             _fp(0x04, T1, 1, 0, 0),         # initialize f1 to finite 1.0
             _fp(0x04, T0, 0 if nan_left else 1, 0, 0),
             _ccond_cc(1, 0, condition, 3),  # compare through measured FCC0 alias
+            NOP,                            # fpu_branch_hazard.expected: let bc1 see the result
             _bc1_cc(0, 7, 2),               # bc1f cc=7, measured FCC0 alias
             _i(0x2B, A0, ZERO, 4 * index),  # always-executed delay-slot store
             _i(0x2B, A0, T2, 4 * index),    # write one only when predicate is true

@@ -79,14 +79,22 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
 
 6. **Play and pause.** Hold your phone upright to put the picture above the controls.
    The game follows your screen rotation setting.
-   On the touch pad, L and R are above, the D-pad and stick on the left, the face buttons on the right, and
+   By default, L and R are above, the D-pad and stick on the left, the face buttons on the right, and
    Select and Start below. The stick starts where your thumb lands, on it or beside it, and comes along if the
    thumb slides past its edge.
    The touch pad hides when you connect a game controller, press one of its buttons or move its stick. Touch
    the screen to bring it back: the first touch only shows it, the next one presses. If the controller you are
    playing with disconnects, the game pauses; if you are playing by touch, it goes on.
-   In **Settings → Controls**, set **On-screen touch pad** to **Off** to hide it and stop its buttons from
+   In **Settings → Controls**, set **Touch pad** to **Off** to hide it and stop its buttons from
    responding to touch, for all games or just the game whose mapping you're editing.
+   Choose **Layout** to change that same mapping.
+   Tap **Sideways** or **Upright** to switch layouts.
+   Drag a button to move it.
+   Tap **Drag to move** to switch to **Drag to resize**, then drag up to grow or down to shrink.
+   With a keyboard or controller, use **Choose next button**, then choose a direction, **+** or **-**.
+   Changes save when you let go or take a step.
+   **Reset layout** restores just the view shown.
+   Pause stays fixed.
    When a game asks a question or shows its saves, tap the answer or the save. Drag a long list to see the rest.
    Music from another app stops while you play and comes back when you pause.
    To pause, tap the two bars between L and R, or beside L on a tablet. Android’s **Back** button or gesture
@@ -133,6 +141,40 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
      folder that contains `PARAM.SFO`. A real PSP doesn't read these files, so don't copy them over the saves on
      your PSP's Memory Stick ([Saves and a real PSP](SETUP.md#install-update-and-uninstall-windows)).
 
+## Try the free showcase demo
+
+F-Droid reviewers can try the app with our free [3D demo](SHOWCASE.md). You need no commercial game and no firmware.
+
+You need a Linux computer with [PSPDEV](SETUP.md#linux-headless-showcase), the desktop version of Nakagawa and the
+[Android build tools](#build-the-package-on-the-pc-experimental). Run this in the source folder. The demo gets the
+test ID `TEST80006`, because the app keeps `TEST00007` for the demo that comes with it.
+
+```bash
+python tests/fixtures/showcase/showcase.py build-prx --out-dir build/review
+PYTHONPATH=tests/fixtures/showcase python - <<'PY'
+from pathlib import Path
+import showcase
+
+out = Path("build/review")
+scene = showcase.DEMOS[0]
+showcase.write_iso(out / "TEST80006.iso", "TEST80006", scene["display_name"],
+                   showcase.make_icon_png(scene["palette"]), (out / "showcase_scene_app.prx").read_bytes(),
+                   (out / showcase.PSPSDK_LICENSE_NAME).read_bytes())
+PY
+```
+
+1. Add `build/review/TEST80006.iso` to the library on the computer. It shows **Not tested yet**, which is normal for
+   a test ID. Then run `python tools/nk_cli.py build-package TEST80006 --target android --android-apk app.apk`, with
+   the path of the APK you installed in place of `app.apk`.
+2. Copy the ISO and `exports/android/TEST80006/TEST80006.nkandroid` from Nakagawa's data folder to Downloads on the
+   device. In the app, select **Choose a disc image**, pick the ISO and choose **Add to library**.
+3. On the game's page, select **Choose exported file**, pick the `.nkandroid` file, confirm with **Add** and choose
+   **Import and play**.
+4. You should see a lit, checkered cube that turns on a dark background. The stick turns it, **Cross** plays a tone
+   and **Start** ends the demo.
+
+We haven't tried these steps on a real device yet.
+
 ## What runs where
 
 - **The launcher** is the player (`src/player/`), built as `libmain.so` and started by
@@ -154,7 +196,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
   title asks the launcher for the locked descriptor over Binder before it loads any game code, and holds the stick
   until its process ends, even if Android ends the launcher's first (#3919). A title that gets no lock logs
   `STICK_HANDOFF_FAILED` and ends itself, and so does one that Android starts again without the launcher.
-- **A title's window** is always fullscreen on Android, whatever Settings > Fullscreen says
+- **A title's window** always requests fullscreen on Android. Settings omits Game fullscreen
   (`sdl3vk_wants_fullscreen` in `src/rt/gpu_sdl3vk/sdl3vk.c`). SDL turns it into sticky
   immersive mode: the status bar and the navigation bar or gesture line are hidden (a swipe from
   an edge shows them for a moment, over the game), and the window covers the whole display, the
@@ -172,7 +214,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
   limit the touch pad only, not the picture.
 - **The launcher** uses the same immersive mode in Compact landscape. Swipe from an edge to show
   the bars. The launcher keeps the camera cutout clear and shows its own clock and battery.
-  Portrait keeps the system bars. Roomy landscape follows the launcher's Fullscreen setting.
+  Portrait keeps the system bars. Only Roomy landscape offers Launcher fullscreen.
 - **A title's runtime library** is the package's generated C compiled with the runtime for the
   device's ABI (`nk_add_title_runtime` in `CMakeLists.txt`). Packages are built on a PC by the
   ordinary route; the default APK contains no C compiler, Make or CPython, while
@@ -188,6 +230,29 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
   the shared Memory Stick's lock. It writes which one beside the 127 (`TitleLibrary.StartFailure`).
   However long either takes, the card is "Game couldn't start", and its details name the code and
   the reason (`player_early_exit_details`).
+
+### The first picture
+
+The window shows the N on the launcher's usual dark ground in either Android colour mode.
+Android 12 and later keep the system splash until SDL presents the first picture. A toolchain panel,
+a question or an error takes its place immediately. The library loads after the first picture.
+`ANDROID_START_MS` in logcat gives elapsed milliseconds from process start to Java ready, native
+main, window creation, first presentation and library loaded. The line appears once both the picture
+and the library are ready.
+
+Check both starts with a screen recording, one frame at a time.
+
+- Turn a handheld the other way, lay it flat and start from Home, with and without a task in Recents.
+  The N used to turn as SDL took over. It should now face the same way as Home from the first frame.
+  The launcher inherits the window behind it until Java sets the handheld direction. On a phone it
+  releases that direction. Try upright and sideways, then turn the phone and check that it still rotates.
+- In a light system theme, start a demo in each landscape direction and on a phone. Between the launcher
+  and the game the system colour used to show. Look for black throughout, with no flash of the status
+  or navigation bar. Check both a cold start and a second launch.
+
+The library keeps the name of a picked disc with its internal path. The launcher shows the name
+on the disc and game pages and when asking about removal. Older entries without a name say
+"Your disc" where a file is needed. Picking the disc again supplies its name.
 
 ## Online play (Experimental)
 
@@ -254,7 +319,7 @@ device tests; a release build keeps that activity private. Only a caller that ho
 may start it that way: adb's shell holds it, an ordinary app does not. It still takes only what the launcher
 sends ([Run in the emulator](#run-in-the-emulator)).
 
-The APK's version is the player's: Gradle reads `NK_PLAYER_VERSION` from `src/player/ui/player_ui_nk.h`, the
+By default the APK's version is the player's: Gradle reads `NK_PLAYER_VERSION` from `src/player/ui/player_ui_nk.h`, the
 number the About page shows, as `versionName`, which Settings > Apps shows. Android compares `versionCode` and
 refuses an update with a lower one, so the code follows the version's order: `(MAJOR*100 + MINOR)*100 + PATCH`,
 times 1000, plus 0 for `X.Y.Z-dev`, N for `X.Y.Z-rc.N` and 999 for the release, so `0.0.4` is 4999, `0.1.0-dev`
@@ -348,6 +413,19 @@ python -m unittest -v tools.test_android_build.AndroidShowcaseBuildTests
 ```
 
 Without the three variables it reports `NOT_RUN` as a skip.
+
+### The nightly APK
+
+Add `-Pnk.nightly.versionName=nightly-20261230-a9fd43e` to the build below to make **Nakagawa Nightly**.
+Use the exact build name in the [nightly notes](PREVIEW_RELEASE.md#nightly-dev-builds). The tag stays `nightly`.
+The UTC date gives the version code (here `20261230`). The next day always sorts higher. A second build
+on the same day has the same code. Only the [nightly signer](RELEASE_SIGNING.md#the-key-for-nightly-android-apps)
+signs the published app.
+
+In the commands below, the nightly package is `io.github.jstar269.nakagawa.nightly`.
+Its inbox is `Android/data/io.github.jstar269.nakagawa.nightly/files/package-import`.
+For the smoke tests of a debug build with this ID, set `NK_ANDROID_NIGHTLY=1`.
+Class names stay the same, as in `io.github.jstar269.nakagawa.nightly/io.github.jstar269.nakagawa.LauncherActivity`.
 
 ### The release APK
 
@@ -916,8 +994,10 @@ tags `nakagawa-title` and `nakagawa`, at the info level. The launcher also write
 earlier file aside as `player-output.1.txt` (up to `player-output.4.txt`), and a file that reaches
 1 MiB is set aside the same way. That file has every line even on a device whose firmware keeps
 no info lines in its system log. A title started from the launcher writes to the run log the
-launcher names in the same `logs` folder. A long run's log takes about 21 MiB of storage at most:
-its middle reads as zeros (#3750).
+launcher names in the same `logs` folder. In a long run, most of the middle reads as zeros (#3750).
+The first 1 MiB, last 16 MiB and up to 1,024 event blocks take about 21 MiB with 4 KiB blocks
+or 33 MiB with 16 KiB blocks. Up to 256 problem marks can add at most two blocks each (#6197).
+The Android pause menu does not offer marks yet.
 
 `adb install --abi arm64-v8a` installs the arm64 libraries instead, which an x86_64 Google APIs
 image runs through its ARM translation layer: a functional check of the arm64 build, not a
@@ -926,14 +1006,28 @@ installs with plain `adb install` and runs the same way.
 
 A nightly job in hosted CI is written to play a source-owned game this way; it has no green run yet
 ([Android emulator smoke](CI.md#android-emulator-smoke)).
-The same check runs locally on an emulator that doesn't have the app yet. The first command, with the NDK
-installed, writes the game and its export; the second installs the app and plays it:
+Use a fresh English Google APIs emulator for each command below that installs the app. Build both APKs
+together so their debug signatures match. From the repository root with the NDK installed:
 
 ```bash
-NK_ANDROID_EXPORT_APK=<Nakagawa APK> NK_ANDROID_SMOKE_DIR=<new folder> \
+gradle -p android assembleDebug assembleDebugAndroidTest -Pnk.abis=arm64-v8a --dependency-verification strict
+apk=android/app/build/outputs/apk
+game=$(mktemp -d)
+NK_ANDROID_EXPORT_APK="$PWD/$apk/debug/app-debug.apk" NK_ANDROID_SMOKE_DIR="$game" \
+NK_ANDROID_EXPORT_REQUIRED=1 ANDROID_SDL3_INCLUDE="$PWD/build/android-deps/SDL/include" \
 python -m unittest -v tools.test_android_build.AndroidPackageExportRouteTests
-python tools/android_test_runner.py app-smoke --apk <Nakagawa APK> --payload <new folder> --artifacts <folder>
+python tools/android_test_runner.py app-smoke --apk "$apk/debug/app-debug.apk" --payload "$game" --artifacts build/inbox
+# On another fresh emulator
+python tools/android_test_runner.py picker-smoke --apk "$apk/debug/app-debug.apk" --payload "$game" \
+  --test-apk "$apk/androidTest/debug/app-debug-androidTest.apk" --artifacts build/picker
 ```
+
+`picker-smoke` gives the single-file export only to the test APK. Android's own picker opens over
+the game's page. The test checks Cancel, a file that cannot be read, a withdrawn read grant and Add.
+The launcher must play the result after a restart. This test has no green emulator or device run yet.
+The [release APK check](#the-release-apk) also checks for the test provider, instrumentation, file and
+debug focus log. Only [the test manifest](../android/app/src/androidTest/AndroidManifest.xml)
+registers the provider.
 
 Runs of the `nk.demos` APK this way (Android 17 x86_64 image, ARM translation, SwiftShader, no
 host GPU) are an emulator check of the demo route, not a device result. The last one measured:
@@ -1157,6 +1251,11 @@ needs route B.
 ### What to try
 
 - **Launcher start.** It opens, draws the library screen and responds to touch or a gamepad.
+- **First text size** ([device form](PLATFORM_PORTABILITY.md#device-form-5109)). With no settings file a handheld
+  starts at **Large** (125%), and a phone at **Standard** (100%) even with a pad connected before launch. If a handheld
+  starts at **Standard**, two facts say why: the log's `HANDHELD_LANDSCAPE` line reads `-1`, and in
+  `adb shell dumpsys input`, under Input Reader State, its own pad reads `IsExternal: true`.
+  Change the size in Settings, reconnect the pad and restart. The chosen size stays.
 - **A showcase demo** (route B). The library lists both demos, and **Play** starts one; it
   animates, with sound, and returning leaves no "Game couldn't start" message. If the library is empty, the log says why
   (`Showcase <disc> (<id>) skipped: ...`).
@@ -1177,7 +1276,9 @@ needs route B.
   `adb shell wm density reset`, and `adb shell settings put system font_scale 1.3`, then `1.0`. The
   demo keeps running at its place through each change (#5573). No device has run this yet.
 - **External display**, on a device that can show an app on one: move the running demo to it and
-  back. The demo keeps running at its place. No device has run this yet.
+  back. The demo keeps running at its place, and its picture keeps its shape, with bars where the
+  screen has another one. On a Retroid Pocket Duo the demo went on, but its picture stayed stretched
+  on the second screen (#6222). No device has run this step with the change for that yet.
 - The same rotate, fold, background, and font and display size steps on the launcher. It stays on its
   page. Android's font size does not change its text: Nakagawa has a text size of its own in
   Settings. The display size changes text and buttons only where the screen has room for more than
@@ -1235,6 +1336,80 @@ These are raw logs, not the launcher’s redacted report. They can include app p
 local and share only relevant lines after removing
 names, private paths, credentials and game-derived details. Do not attach app data, saves or full logs.
 
+### Calls from a game into Java (#360)
+
+Android checks a native call against the stack it registered for the thread. A guest coroutine
+has a separate stack. `sr_coro_call_on_thread_stack` runs a call on the same thread, on its
+registered stack, then returns to the guest. A nested call stays there. The launcher has no guest.
+
+| Call in a title | Where it runs |
+| --- | --- |
+| Window title and fullscreen | `gui_init` sets both before the guest. Android refuses later fullscreen changes before SDL. No later `SDL_SetWindowTitle` call. |
+| `SDL_PollEvent`, `SDL_WaitEventTimeout`, gamepad open and close, relative mouse mode, restart and shutdown | The presenter switches stacks. The poll also reads the cutout through JNI and checks the screen keyboard. No direct rumble, sensor or clipboard calls. |
+| `SDL_StartTextInput`, `SDL_StopTextInput` and `SDL_SetTextInputArea` | The presenter switches for start and stop. It sets the area inside that call. |
+| Surface, play state and keep-awake | The presenter switches for the Java surface lookup, `ANativeWindow_fromSurface`, the activity call and `SDL_EnableScreenSaver` or `SDL_DisableScreenSaver`. Frame rate and performance hints use native APIs. |
+| System dialog | After refusing unattended runs, `gui_dialog_box_show` switches for `SDL_GetWindows` and `SDL_ShowMessageBox`. One held event pump covers the box. |
+| Sound | The driver calls `SDL_InitSubSystem` and `SDL_OpenAudioDevice` before the guest. A lazy open without the scheduler has no guest stack. The title shim switches for exit handlers, including `SDL_CloseAudioDevice` and `SDL_QuitSubSystem`. SDL 3.4.22 pauses and resumes a logical device with a native flag. Stream, queue, name and format calls use native state. |
+| Folders, discs and fonts | The title imports paths and opens a picked disc before the guest. `SDL_GetBasePath` returns `./`. No preference folder lookup. Font lookups and reads, deferred ones included, switch because `SDL_GetPathInfo` and `SDL_LoadFile` can ask Java for storage or APK assets. |
+| Drawing, window size, key and pad state, clocks and locks | Software rendering, cached SDL state and native operations. Worker threads run on their own stacks. |
+| Reduce motion | The launcher sends on or off. Both overlays switch for a system lookup if a direct launch asks for Automatic. High contrast returns false on Android. |
+
+The SDL checks above use the sources pinned in `android/app/deps.cmake`, in particular
+`src/audio/SDL_audio.c`, `src/io/SDL_iostream.c` and `src/filesystem/android/SDL_sysfilesystem.c`.
+The host tests check call sites and stack addresses. They cannot show that a phone accepts the calls.
+
+### Remaining ARM64 phone checks (#360)
+
+Use [route B](#route-b-install-from-the-pc-with-adb) on a physical arm64 device. Start with
+`adb shell getprop ro.product.cpu.abi` (`arm64-v8a`) and `adb shell getprop ro.build.version.sdk`.
+Record the model, API, commit and APK. Use the [log capture](#what-to-report) for each run.
+Keep crash logs local. Check `adb logcat -b crash -d` for the title process too. A
+`StackOverflowError`, `JNI DETECTED ERROR IN APPLICATION` or
+`THREAD_STACK_CALL_FLAG_STALE` fails the run. Angle brackets below mark values to record.
+
+1. **Stack and numbers.** After [native test setup](#native-tests-on-a-device), run
+   `ctest --test-dir build/android-arm64-ctest -V -R '^(sr_coro|fp_convert)_test$'`.
+   Look for `coro selftest: ring OK` ending in `thread-stack calls)` and
+   `fp_convert_selftest: all <n> fixed-vector checks passed`. Record NaN payloads and default-NaN
+   mode separately against the same vectors on x86-64. The conversion checks alone cannot settle NaN propagation.
+2. **Picture, controls and saves.** Play both showcase demos. Record `sdl3vk: using <GPU>`
+   and `audio: initialized SDL3 audio output (driver: <driver>, <rate>Hz stereo 16-bit)`.
+   Check the moving scene and the ball, bricks and paddle in Breakout. Move the paddle with
+   touch and then a controller. Press Cross for a tone. Beat the green score, press Start to
+   save and exit, then reopen Breakout. The centre score must match. These are visual checks.
+3. **Keyboard and sound.** Follow Name entry above. Show Japanese or Korean text for the first
+   time. Switch from speakers to headphones and back during sound. Listen on each output.
+   If SDL reports new names, expect `audio: the system's default output changed: now playing on "<name>" (was "<old>")`.
+   Leave play idle past the display timeout. The screen should stay on. Pause and check that
+   it can sleep. Quit and start again.
+4. **System box.** Use a test title with a Yes/No question, a notice and a visible timer.
+   Build its [title library](#a-title-library-from-the-package-route) in a fresh build folder
+   with `ANDROID_SDL3_TTF_INCLUDE` pointing to an empty folder. Keep the launcher unchanged.
+   Play with sound, without automation. Require this line once:
+
+   ```text
+   DIALOG_UI: the in-game UI is unavailable (this runtime was built without the SDL3_ttf headers); dialogs are asked in a system message box
+   ```
+
+   Leave the question up for ten seconds. Sound must stop. Choose No, repeat with Yes and
+   try closing without a button where available. Closing means No. Close a notice for OK.
+   Check one answer per box, no jump on the timer, sound back and one line per hold:
+
+   ```text
+   SR_PAUSE: the window system held the event pump for <ms> ms; the guest was paused for it (vcount=<n> vtime_us=<us> holds=<n> audio=stopped)
+   ```
+
+   The first duration includes the ten seconds. A normal drawn dialog does not test this path.
+5. **Decode and memory.** With an arm64 build of the [media selftest](PLATFORM_PORTABILITY.md#ffmpeg-h264-selftest)
+   and its SDL library in a folder `nk-media` under `/data/local/tmp`, run
+   `adb shell 'cd /data/local/tmp && cd nk-media && LD_LIBRARY_PATH=. ./psmf_media_selftest.exe'`,
+   then repeat with `--hold-groups`. Require `psmf_media_selftest: <n> checks, 0 failures, 0 skipped`
+   for both runs. This binary is separate from CTest. During each demo and movie playback,
+   sample `adb shell dumpsys meminfo io.github.jstar269.nakagawa:title`. Record peak observed
+   `TOTAL PSS`, `Native Heap` and `Graphics` in KiB. Mark missing GPU figures unavailable.
+   Repeat on the lowest proposed API and RAM sizes, keeping the exact refusal on a device
+   that cannot run. One device cannot set the floor.
+
 ### What the game asks Android for (#4815, #4578)
 
 On Android the presenter makes two requests, neither of which needs a permission, and logs what the
@@ -1260,7 +1435,8 @@ system answered once per change (the `nakagawa-title` lines of the capture above
   as such a picture, so with Ace off it keeps 16.68 ms. Not known, because nothing here was measured
   on a device: what the longer period does to the clocks. A 30 FPS game that always needs more than
   16.68 ms keeps the shorter period, and a 60 FPS game that waits for the GPU can get the longer
-  one. The log says once whether the session was granted, and names each new period.
+  one. Some 30 FPS games may use more battery than they need.
+  The log says once whether the session was granted, and names each new period.
   The scheduler's own raise to high priority also says, once per thread, the nice value it got
   (`sched: the host granted high priority`).
 
@@ -1281,6 +1457,47 @@ adb shell run-as io.github.jstar269.nakagawa rm files/Nakagawa/perf-counters
 
 A launch that gives `SR_PERF` a number, `--esa env "SR_PERF=0"` included, keeps its own value. Both
 requests are measured, not yet proven to help: nothing here says a match is smoother.
+
+### Compare launcher frame rates (#6182)
+
+On input, scrolling or a transition, the launcher asks for the highest rate at the display's
+current size before presenting the frame. It uses Android's default compatibility and asks
+again on a new surface. After three seconds with only waves or no motion, it asks for 0 Hz
+to let Android choose. A `Launcher rate` result of 0 means Android accepted the request.
+It does not tell us which rate the display used.
+
+Use one debug or release install. Keep the same display settings and library throughout.
+Start with requests off so there is no earlier request on the surface.
+
+```bash
+adb shell am force-stop io.github.jstar269.nakagawa
+adb shell setprop debug.nakagawa.launcher_frames log,noask
+adb logcat -v time -s nakagawa:I
+```
+
+1. Open the launcher. Record Android's FrameTimeline in Perfetto for each run.
+   Steer for 20 seconds, leave it alone for 10, then steer for 20.
+2. Press Home, return and steer for another 20 seconds. Check rotation or split screen too.
+3. Stop logcat with Ctrl+C. Run the commands below and repeat steps 1 and 2.
+
+```bash
+adb shell am force-stop io.github.jstar269.nakagawa
+adb shell setprop debug.nakagawa.launcher_frames log
+adb logcat -v time -s nakagawa:I
+```
+
+The launcher reads the property on its first frame and every two seconds while drawing.
+`log,noask` sends no requests, even to clear an earlier one. `log` keeps requests on.
+Each `Launcher frames` line covers about five seconds. Divide `presented` by elapsed
+seconds (`ms` divided by 1000). Compare the longest and median times in `SDL_RenderPresent`,
+total event wait and total CPU time making wave pixels, all in milliseconds. If
+`missing_samples` is nonzero, the timings are incomplete. `asked_hz=-1` means no request
+on this surface. Check the actual mode with `adb shell dumpsys display` during each phase.
+Keep the logs private. Stop logcat and restore normal requests with the frame log off.
+
+```bash
+adb shell 'setprop debug.nakagawa.launcher_frames ""'
+```
 
 ## Native tests on a device
 
@@ -1349,14 +1566,22 @@ section covers building it and putting it in the APK.
      --ninja <sdk>/cmake/4.4.5/bin/ninja.exe --work <scratch>/tc-work --out <scratch>/tc-out --jobs 3
    ```
 
-   The first build takes about three hours at `--jobs 3`; each stage keeps a `.done` stamp, so an
+   On Linux x64, omit the Windows `--sh`, `--cmake` and `--ninja` options to use the programs on
+   `PATH`. To use LLVM's host compiler, put `LLVM-23.1.8-Linux-X64.tar.xz` and its `.tar.xz.jsonl`
+   attestation together in `<dl>` and add `--host-prebuilt <dl>/LLVM-23.1.8-Linux-X64.tar.xz`.
+   This needs a recent GitHub CLI with `gh attestation verify` and access to Sigstore's trust roots.
+   Keep the LLVM source tarball for TableGen, the runtimes and the device compiler. Windows x64 has
+   no matching 23.1.8 release archive. Leave the option out to build from source.
+
+   A source build takes about three hours at `--jobs 3`. Each stage keeps a `.done` stamp, so an
    interrupted build resumes. A later build with the same `--work` runs only the stages that a change
    reaches: a new pin for the sysroot rebuilds the sysroot and what is built against it, not the PC's
    LLVM tools. An updated compiler, CMake, Ninja, Git or shell counts as a change of the stages that
    use it. The table at the top of `tools/android_toolchain.py` lists each stage's inputs. If an input
    changes during a build, a stage that still has to read it stops the build: start it again, finished
    stages are kept. A change to an input that was already read is built by the next run. A `--work`
-   folder from before that table is built once more. Two builds give the same bytes.
+   folder from before that table is built once more. Switching host compilers rebuilds the host
+   and every stage that uses it. After a partial download, replace the file and run the same command.
 
 2. Bundle it with `-Pnk.toolchain=<scratch>/tc-out -Pnk.abis=arm64-v8a` on the Gradle command
    line ([Build](#build)). The app gets `libnk_clang.so`, `libnk_lld.so`, `libnk_ld.so`,
@@ -1509,7 +1734,7 @@ checks the list below, where each one is asked for, and what a refusal leaves wo
 | `ACCESS_NETWORK_STATE` | **Settings > Updates**: whether the connection may charge for data (`AppUpdate.connectionMayCharge`), so **Download** asks first there | Never: granted at install | Not applicable; when Android can't say, **Download** asks |
 | `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, `WAKE_LOCK` | `BuildService`, while a package build runs on the device | Never: granted at install | Not applicable |
 | `POST_NOTIFICATIONS` | `BuildService`'s notification: the game's title and the build's percent | Android 13 and later, when a build on the device starts (not on its later progress) | The build runs as before; Android lists the service in its task manager instead of showing the notification |
-| `ACCESS_LOCAL_NETWORK` | Local play's sockets, in the launcher and in `:title`, and Online play's when its server is on the home network | Android 17 and later, at Local play's **TURN ON**, or Online play's for such a server | Local play or Online play stays on, and its row in Settings > Online and developer says it can't connect until Nearby devices is allowed; so do the Online play page and the page of a running game that hosts a room |
+| `ACCESS_LOCAL_NETWORK` | Local play's sockets, in the launcher and in `:title`, and Online play's when its server is on the home network | Android 17 and later, at **Find rooms**, **Show room** or Local play's **TURN ON**, or Online play's for such a server | The card says Nearby devices is needed. Local play or Online play stays on, and its row in Settings > Online and developer says it can't connect until Nearby devices is allowed; so do the Online play page and the page of a running game that hosts a room |
 
 The sentence and Android's prompt come together: **Continue** shows the prompt, **Not now** shows nothing. One
 sentence shows at a time, and **Not now** (or closing the sentence) holds until the app is started again
@@ -1538,8 +1763,9 @@ build on Android (`title_page_can_build_here`), so nothing starts the service un
 [#4900](https://github.com/Jstar269/nakagawa-recomp/issues/4900) offers one.
 
 **Local play.** Local play opens plain TCP sockets by IPv4 address on the home network: the host binds the
-address its card names (`src/core/nk_adhoc_lan_host.c`) and the others connect to it by that address. It uses no
-Wi-Fi API, scan, broadcast or multicast. So it needs no `NEARBY_WIFI_DEVICES`, which Android requires only for
+address its card names (`src/core/nk_adhoc_lan_host.c`) and the others connect to it by that address.
+[Finding rooms](ONLINE_FEATURES.md#local-play) uses IPv4 UDP broadcast and unicast replies, without a
+Wi-Fi API, scan or multicast. So it needs no `NEARBY_WIFI_DEVICES`, which Android requires only for
 Wi-Fi APIs such as a local hotspot, Wi-Fi Direct, Wi-Fi Aware and scans, no `CHANGE_WIFI_MULTICAST_STATE`, and no
 location. On Android 11 to 16, `INTERNET` covers it. Android 17 adds
 [local network protection](https://developer.android.com/privacy-and-security/local-network-permission): for an
@@ -1560,6 +1786,23 @@ The launcher's own requests, the update check, news, cover art and the cheat dat
 HTTPS client (`HttpsGet`), each only once the player chooses it or turned it on
 ([#5102](https://github.com/Jstar269/nakagawa-recomp/issues/5102)). Vibration and Wi-Fi multicast, which #5103 also
 names, are not declared: nothing uses them yet, and vibration belongs with a rumble feature, which no platform has.
+
+### Updates on a phone (Experimental)
+
+To test [#5102](https://github.com/Jstar269/Nakagawa-Recomp/issues/5102), use an ARM64 phone with an older
+release that has this updater and both update keys. Note the version, library, saves and a setting first.
+
+1. Leave **Check at start** off. In **Settings > Updates**, choose **Check for updates**. Expect the latest
+   full release on GitHub, with no APK download or install prompt.
+2. On a metered connection, choose **Download**, then **Cancel**. No file should arrive. Choose **Download**
+   again and confirm. Look for the signed checksum match and the Experimental label.
+3. Choose **Install**. The APK must have the same app ID and signing certificate as this copy. A release
+   cannot update a debug copy signed with another key. Never uninstall to get past a refusal.
+4. With **Install unknown apps** off for Nakagawa, leave it off and go back. The old version should still
+   run. To try again, choose **Install**, allow this source, return and choose **Install** again.
+   If Android closed the app, reopen it and repeat Check and Download.
+5. Cancel Android's prompt. Expect **Install** again without a new download. Choose it and confirm on
+   Android's prompt. Reopen Nakagawa and check the new version, library, saves and setting.
 
 ## What the device and the stores read
 
@@ -1604,12 +1847,18 @@ names, are not declared: nothing uses them yet, and vibration belongs with a rum
 
 ## Limits
 
+The input row describes the default layout. The input profile also accepts `touch_sideways` and
+`touch_upright` in each mapping (#6169). Each entry holds the button number, its centre in thousandths
+of the safe pad area and its size as a percentage (60 to 150). Older builds ignore these lists and
+drop them if they save. The editor, drawing and touch input use `nk_touch_layout_zones` to fit each
+change around Pause. In portrait the pad area is below the picture.
+
 | Area | Status |
 | --- | --- |
 | Launcher library | An APK built with `nk.demos` lists the showcase demos and Play starts them from the files folder: checked on the PC against the same packages, and in the emulator under ARM translation, where both start, run and return to their detail page with exit code 0 ([Run in the emulator](#run-in-the-emulator)); no device has run it. Such an APK is for local use only until it is audited for build paths ([Build](#build)); its demo packages carry none, and the trimmed packages have not run in the emulator. Other bundled titles (`nk.titles`) are not listed; they start from `adb` (above). |
 | Disc import | The app reads a seekable ISO in place with lasting read access. Otherwise a background copy checks the provider's length when available and checks the local write against the bytes received. See [Picked discs and fonts](#picked-discs-and-fonts) for cancellation, recovery and removal. The Android picker round trip has not been run on a device. |
 | Packages from a PC | Experimental: `nk_cli.py build-package --target android` builds the stock arm64 package on a PC into an export folder laid out as the app's inbox ([above](#build-the-package-on-the-pc-experimental)); four retail games built this way have been imported on one phone and reached their first screens; none was played beyond those screens in that test. A stock arm64 Android package and its identity can be transferred into the app's external package inbox. **IMPORT AND PLAY** is offered for a matching library disc with no installed package. Disc setup remains a separate step. |
-| Android TV | Not a launcher target: the app has no TV home-screen entry, because a Leanback launcher entry needs a 320x180 dp banner the app does not have yet ([#3897](https://github.com/Jstar269/nakagawa-recomp/issues/3897)). |
+| Android TV | The app has an entry with its own banner for the TV's home screen; the same entry stays the phone's. The app doesn't ask for a touch screen, but it needs a 64-bit system with Vulkan 1.1, which many TVs don't have. Nobody has run it on a TV or on a TV emulator yet: the entry, moving through every screen with a remote and a controller, and the edges of the picture are still to be checked ([#3897](https://github.com/Jstar269/nakagawa-recomp/issues/3897)). |
 | Building on the device | The package route and its process rules are in place. The compiler, Make and Python it needs are not in the default APK; `-Pnk.toolchain` bundles them for arm64-v8a, and nothing runs them yet. |
 | Lifecycle | The presenter replaces a lost Vulkan surface: when Android destroys the window surface it makes a new surface and swapchain for the same window, and while the title is in the background it holds frames back instead of turning the renderer terminal. Checked by host selftests on Windows and Linux, and in the emulator with an earlier revision of the change ([#3144](https://github.com/Jstar269/nakagawa-recomp/pull/3144); its final revision, with the pause-menu fix, did not run there) (`nk.demos` APK under ARM translation, software GPU; no device): after Home and a return to the title's own task (Recents, or `am start` of `TitleActivity`), and after screen off and on, the picture comes back with one replacement line each time, where the build before this change went terminal (`swapchain acquire failed`) and stayed black. Reopening the app from its launcher icon after Home starts a second launcher instance and leaves the title stopped in the background. Rotation resizes the same surface and does not use this path. While the app is in the background the scheduler holds the game: no guest time, VBLANK or alarm passes for the time away, its sound is held once, and a pause menu left open stays open on return. The same holds during text entry or a dialog, and when the background and return events come in one event poll or in two, with SDL holding its event pump until the return. SDL sends these events to event watches only and queues none, so the window's watch takes them ([#5929](https://github.com/Jstar269/nakagawa-recomp/issues/5929)). Closing the title while it is in the background ends the hold, and the game gets its usual time to finish. Losing focus alone does not pause the game. Checked by host selftests only; the scheduler's background hold has not run on a device. |
 | Input | SDL gamepads reach the runtime's ordinary input path. The game window draws an on-screen touch pad (#4211) unless a controller is in use: L and R in the top corners (on a tablet lower, at the sides) with Pause between them, the D-pad and the stick on the left, the face buttons on the right, Select and Start at the bottom, kept out of a display cutout and the system's gesture strips (SDL's safe area). Notes, the speed readout and the warnings then stand beside the zones instead of in their corners; when no place is free, a note lies over the picture's top middle. The drawn zones are the zones fingers press, from one table (`nk_touch_zones` in `src/core/nk_input_profile.h`). Its size is the screen's height, held between 56 and 72 mm on the glass (#5859): the display's scale, SDL's `densityDpi / 160`, times 160 pixels per inch gives the millimetres, and a scale no screen has leaves the screen's share. On a higher screen the pad sits low at the side edges, and from 600 dp on Pause is beside L. The stick is centred where a finger lands in or near its zone and follows a finger past its rim, and is drawn there until the finger lifts; a finger lets go of a button 0.03 pad heights outside its edge, short of the next zone (#5858). With a game controller open, what was used last decides (#5860): connecting it, a button, a trigger or its stick past the dead zone hides the pad, and a finger on the pad lets go; a touch shows the pad again and presses nothing itself. A stick that drifts, or that something holds where it was at that touch, does not hide it. Losing the controller pauses the game only while it was the one in use, and the pad is back once the last controller disconnects. A keyboard with arrow keys or a TV remote, which SDL opens on Android as a gamepad, does not count: the runtime counts a gamepad as a game controller only when it has a stick (two axes) or a hat, SDL's own test for a device that is a controller, so with one the pad stays; it also hides while the pause overlay or the game's on-screen keyboard has the input; `SR_TOUCH_PAD=0` turns it off, touch and drawing both. The host touch and in-game UI selftests cover the pad. Device testing is pending. |

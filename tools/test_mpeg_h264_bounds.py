@@ -203,9 +203,9 @@ class TestMpegYcbcrContracts(unittest.TestCase):
     def test_ycbcr_operations_preflight_ranges_and_modes(self) -> None:
         block = self.BLOCK
         for contract in (
-            "sr_guest_rect_geometry(dest, 0u, 0u, frameWidth",
             "sr_guest_span_writable_any_view(span.first, span.total_bytes)",
-            "sr_guest_copy_out(rowAddr, out, span.row_bytes)",
+            "sr_guest_rect_geometry(dest, 0u, 0u, frameWidth, reach, (uint32_t)h, bpp, &span)",
+            "sr_guest_copy_out(rowAddr + at * 4u, out + at * bpp, n * bpp)",
             "rangeAddr & 3u",
             "frameWidth == 0",
             "ctx->pixelMode < 0 || ctx->pixelMode > 3",
@@ -248,6 +248,14 @@ class TestMpegYcbcrContracts(unittest.TestCase):
                       meta.HANDLER_METADATA["h_MpegAvcDecodeYCbCr"]["limitation"])
         self.assertIn("MEASURED PSP matrix",
                       meta.HANDLER_METADATA["h_MpegAvcCsc"]["limitation"])
+
+    def test_mpeg_au_mode_note_matches_the_runtime(self) -> None:
+        import hle_registry_meta as meta
+
+        note = meta.HANDLER_METADATA["h_MpegChangeGetAuMode"]["limitation"]
+        self.assertIn("accepts DECODE and SKIP", note)
+        self.assertIn("unmeasured", note)
+        self.assertNotIn("fails closed", note)
 
 
 # Enough of the Windows headers for h264_mf.c, with a stand-in decoder that behaves as counted on Windows 11: with an SPS

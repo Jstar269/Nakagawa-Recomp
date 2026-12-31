@@ -25,7 +25,7 @@
 #include <time.h>
 
 #if defined(_WIN32) || defined(_WIN64)
-#include <windows.h>
+#include "nk_win32_path.h"
 #else
 #include <pthread.h>
 #endif
@@ -273,40 +273,44 @@ static bool manifest_parse_disc_builds(const JsonNode *builds, char *error_buf, 
             return false;
         }
         JsonNode *digest = obj_get(item, "executable_sha256");
-        if (digest->type != JSON_STRING || !is_build_sha256(digest->u.str_val)) {
+        const char *digest_s = nk_json_get_whole_string(digest);
+        if (!digest_s || !is_build_sha256(digest_s)) {
             if (error_buf) snprintf(error_buf, error_buf_len,
                 "%s.executable_sha256: must be 64 lowercase hexadecimal digits", item_path);
             return false;
         }
         for (size_t prev = 0; prev < b; prev++) {
             JsonNode *other = obj_get(builds->u.arr.items[prev], "executable_sha256");
-            if (strcmp(other->u.str_val, digest->u.str_val) == 0) {
+            if (strcmp(other->u.str_val, digest_s) == 0) {
                 if (error_buf) snprintf(error_buf, error_buf_len,
                     "%s.executable_sha256: duplicate build digest", item_path);
                 return false;
             }
         }
         JsonNode *status = obj_get(item, "status");
-        if (status->type != JSON_STRING ||
-            (strcmp(status->u.str_val, "supported") != 0 &&
-             strcmp(status->u.str_val, "experimental") != 0 &&
-             strcmp(status->u.str_val, "known-bad") != 0)) {
+        const char *status_s = nk_json_get_whole_string(status);
+        if (!status_s ||
+            (strcmp(status_s, "supported") != 0 &&
+             strcmp(status_s, "experimental") != 0 &&
+             strcmp(status_s, "known-bad") != 0)) {
             if (error_buf) snprintf(error_buf, error_buf_len, "%s.status: unsupported build status", item_path);
             return false;
         }
         JsonNode *label = obj_get(item, "label");
-        if (label->type != JSON_STRING || !is_build_text(label->u.str_val, 64)) {
+        const char *label_s = nk_json_get_whole_string(label);
+        if (!label_s || !is_build_text(label_s, 64)) {
             if (error_buf) snprintf(error_buf, error_buf_len,
                 "%s.label: must be 1..64 printable ASCII characters", item_path);
             return false;
         }
         JsonNode *reason = obj_get(item, "reason");
-        if (reason && (reason->type != JSON_STRING || !is_build_text(reason->u.str_val, 200))) {
+        const char *reason_s = reason ? nk_json_get_whole_string(reason) : NULL;
+        if (reason && (!reason_s || !is_build_text(reason_s, 200))) {
             if (error_buf) snprintf(error_buf, error_buf_len,
                 "%s.reason: must be 1..200 printable ASCII characters", item_path);
             return false;
         }
-        if (!reason && strcmp(status->u.str_val, "known-bad") == 0) {
+        if (!reason && strcmp(status_s, "known-bad") == 0) {
             if (error_buf) snprintf(error_buf, error_buf_len,
                 "%s.reason: is required for a known-bad build", item_path);
             return false;
@@ -476,9 +480,10 @@ static const char * const k_load_address_evidence[] = {
 /* `node` is one of the first `count` classes; if not, the error names `object`'s field and them. */
 static bool check_load_address_evidence(const JsonNode *node, const char *object, size_t count,
                                         char *error_buf, size_t error_buf_len) {
-    if (node && node->type == JSON_STRING) {
+    const char *whole = nk_json_get_whole_string(node);
+    if (whole) {
         for (size_t i = 0; i < count; i++) {
-            if (strcmp(node->u.str_val, k_load_address_evidence[i]) == 0) return true;
+            if (strcmp(whole, k_load_address_evidence[i]) == 0) return true;
         }
     }
     char allowed[128] = "";
@@ -510,7 +515,9 @@ static bool parse_uint32(const JsonNode *node, uint32_t *out_val) {
    character. Returns the reason it is refused, or NULL. */
 static const char *manifest_text_problem(const JsonNode *node, size_t min_chars, size_t max_chars) {
     if (!node || node->type != JSON_STRING || !node->u.str_val) return "must be a string";
-    const unsigned char *s = (const unsigned char *)node->u.str_val;
+    const char *whole = nk_json_get_whole_string(node);
+    if (!whole) return "must not contain control characters";
+    const unsigned char *s = (const unsigned char *)whole;
     size_t len = strlen((const char *)s);
     size_t chars = 0;
     for (size_t i = 0; i < len; i++) {
@@ -627,8 +634,9 @@ static bool manifest_parse_identity(ManifestParse *mp) {
     mp->id_node = obj_get(root, "id");
     /* A title id is one character shorter than the other identifiers: the player's
      * title_id buffers hold NK_TITLE_ID_MAX_CHARS and a terminator. */
-    if (mp->id_node->type != JSON_STRING || !is_valid_identifier(mp->id_node->u.str_val) ||
-        strlen(mp->id_node->u.str_val) > NK_TITLE_ID_MAX_CHARS) {
+    const char *id_s = nk_json_get_whole_string(mp->id_node);
+    if (!id_s || !is_valid_identifier(id_s) ||
+        strlen(id_s) > NK_TITLE_ID_MAX_CHARS) {
         if (error_buf) snprintf(error_buf, error_buf_len, "$.id: must match ^[a-z0-9][a-z0-9._-]{0,62}$");
         return false;
     }
@@ -646,22 +654,26 @@ static bool manifest_parse_identity(ManifestParse *mp) {
      * The manager accepts -GameName, this field, or a portable id derivation —
      * never an id-prefix mint. Same identifier contract as $.id. */
     mp->gn_node = obj_get(root, "game_name");
-    if (mp->gn_node && (mp->gn_node->type != JSON_STRING || !is_valid_identifier(mp->gn_node->u.str_val))) {
-        if (error_buf) snprintf(error_buf, error_buf_len, "$.game_name: must match ^[a-z0-9][a-z0-9._-]{0,63}$");
-        return false;
+    if (mp->gn_node) {
+        const char *gn_s = nk_json_get_whole_string(mp->gn_node);
+        if (!gn_s || !is_valid_identifier(gn_s)) {
+            if (error_buf) snprintf(error_buf, error_buf_len, "$.game_name: must match ^[a-z0-9][a-z0-9._-]{0,63}$");
+            return false;
+        }
     }
 
     /* 5. kind */
     JsonNode *kind_node = obj_get(root, "kind");
-    if (kind_node->type != JSON_STRING) {
+    const char *kind_s = nk_json_get_whole_string(kind_node);
+    if (!kind_s) {
         if (error_buf) snprintf(error_buf, error_buf_len, "$.kind: must be a string");
         return false;
     }
-    if (strcmp(kind_node->u.str_val, "retail") == 0) mp->kind = NK_TITLE_KIND_RETAIL;
-    else if (strcmp(kind_node->u.str_val, "synthetic") == 0) mp->kind = NK_TITLE_KIND_SYNTHETIC;
-    else if (strcmp(kind_node->u.str_val, "homebrew") == 0) mp->kind = NK_TITLE_KIND_HOMEBREW;
+    if (strcmp(kind_s, "retail") == 0) mp->kind = NK_TITLE_KIND_RETAIL;
+    else if (strcmp(kind_s, "synthetic") == 0) mp->kind = NK_TITLE_KIND_SYNTHETIC;
+    else if (strcmp(kind_s, "homebrew") == 0) mp->kind = NK_TITLE_KIND_HOMEBREW;
     else {
-        if (error_buf) snprintf(error_buf, error_buf_len, "$.kind: unsupported title kind '%s'", kind_node->u.str_val);
+        if (error_buf) snprintf(error_buf, error_buf_len, "$.kind: unsupported title kind '%s'", kind_s);
         return false;
     }
     return true;
@@ -690,17 +702,18 @@ static bool manifest_parse_disc(ManifestParse *mp) {
         }
 
         JsonNode *disc_id_node = obj_get(mp->disc_node, "id");
-        if (!disc_id_node || disc_id_node->type != JSON_STRING || !is_valid_disc_id(disc_id_node->u.str_val)) {
+        const char *disc_id_s = nk_json_get_whole_string(disc_id_node);
+        if (!disc_id_s || !is_valid_disc_id(disc_id_s)) {
             if (error_buf) snprintf(error_buf, error_buf_len, "$.disc.id: must match a nine-character PSP disc ID such as TEST00001");
             return false;
         }
 
         JsonNode *reg_node = obj_get(mp->disc_node, "region");
-        if (!reg_node || reg_node->type != JSON_STRING) {
+        const char *reg = nk_json_get_whole_string(reg_node);
+        if (!reg) {
             if (error_buf) snprintf(error_buf, error_buf_len, "$.disc.region: must be a string");
             return false;
         }
-        const char *reg = reg_node->u.str_val;
         if (strcmp(reg, "JP") != 0 && strcmp(reg, "NA") != 0 && strcmp(reg, "EU") != 0 &&
             strcmp(reg, "KR") != 0 && strcmp(reg, "ASIA") != 0 && strcmp(reg, "OTHER") != 0) {
             if (error_buf) snprintf(error_buf, error_buf_len, "$.disc.region: unsupported region");
@@ -708,11 +721,11 @@ static bool manifest_parse_disc(ManifestParse *mp) {
         }
 
         JsonNode *pol_node = obj_get(mp->disc_node, "revision_policy");
-        if (!pol_node || pol_node->type != JSON_STRING) {
+        const char *pol = nk_json_get_whole_string(pol_node);
+        if (!pol) {
             if (error_buf) snprintf(error_buf, error_buf_len, "$.disc.revision_policy: must be a string");
             return false;
         }
-        const char *pol = pol_node->u.str_val;
         if (strcmp(pol, "exact-disc-id") != 0 && strcmp(pol, "explicit-compatible-revisions") != 0) {
             if (error_buf) snprintf(error_buf, error_buf_len, "$.disc.revision_policy: unsupported revision policy");
             return false;
@@ -746,16 +759,17 @@ static bool manifest_parse_disc(ManifestParse *mp) {
             }
             for (size_t c = 0; c < cr_node->u.arr.count; c++) {
                 JsonNode *citem = cr_node->u.arr.items[c];
-                if (!citem || citem->type != JSON_STRING || !is_valid_disc_id(citem->u.str_val)) {
+                const char *citem_s = nk_json_get_whole_string(citem);
+                if (!citem_s || !is_valid_disc_id(citem_s)) {
                     if (error_buf) snprintf(error_buf, error_buf_len, "$.disc.compatible_revisions[%zu]: must be a distinct PSP disc ID", c);
                     return false;
                 }
-                if (strcmp(citem->u.str_val, disc_id_node->u.str_val) == 0) {
+                if (strcmp(citem_s, disc_id_s) == 0) {
                     if (error_buf) snprintf(error_buf, error_buf_len, "$.disc.compatible_revisions[%zu]: must be a distinct PSP disc ID from primary", c);
                     return false;
                 }
                 for (size_t prev = 0; prev < c; prev++) {
-                    if (strcmp(cr_node->u.arr.items[prev]->u.str_val, citem->u.str_val) == 0) {
+                    if (strcmp(cr_node->u.arr.items[prev]->u.str_val, citem_s) == 0) {
                         if (error_buf) snprintf(error_buf, error_buf_len, "$.disc.compatible_revisions[%zu]: duplicate disc ID", c);
                         return false;
                     }
@@ -821,11 +835,11 @@ static bool manifest_parse_executable(ManifestParse *mp) {
         return false;
     }
     JsonNode *bss_node = obj_get(exe_node, "bss_metadata_source");
-    if (!bss_node || bss_node->type != JSON_STRING) {
+    mp->bss_src = nk_json_get_whole_string(bss_node);
+    if (!mp->bss_src) {
         if (error_buf) snprintf(error_buf, error_buf_len, "$.executable.bss_metadata_source: must be a string");
         return false;
     }
-    mp->bss_src = bss_node->u.str_val;
     if (strcmp(mp->bss_src, "elf") != 0 && strcmp(mp->bss_src, "psp-header") != 0 && strcmp(mp->bss_src, "none") != 0) {
         if (error_buf) snprintf(error_buf, error_buf_len, "$.executable.bss_metadata_source: unsupported metadata source");
         return false;
@@ -889,7 +903,8 @@ static bool manifest_parse_modules(ManifestParse *mp) {
             return false;
         }
         JsonNode *mname = obj_get(m, "name");
-        if (!mname || mname->type != JSON_STRING || !is_valid_filename(mname->u.str_val)) {
+        const char *mname_s = nk_json_get_whole_string(mname);
+        if (!mname_s || !is_valid_filename(mname_s)) {
             if (error_buf) snprintf(error_buf, error_buf_len, "$.modules[%zu].name: must be a portable module filename without path separators", i);
             return false;
         }
@@ -898,7 +913,7 @@ static bool manifest_parse_modules(ManifestParse *mp) {
             JsonNode *pm = mp->mods_node->u.arr.items[prev];
             JsonNode *pname = obj_get(pm, "name");
             if (pname && pname->type == JSON_STRING) {
-                if (nk_ascii_casecmp(pname->u.str_val, mname->u.str_val) == 0)
+                if (nk_ascii_casecmp(pname->u.str_val, mname_s) == 0)
                 {
                     if (error_buf) snprintf(error_buf, error_buf_len, "$.modules[%zu].name: duplicate module name under case-insensitive comparison", i);
                     return false;
@@ -913,11 +928,11 @@ static bool manifest_parse_modules(ManifestParse *mp) {
         }
 
         JsonNode *role_node = obj_get(m, "role");
-        if (!role_node || role_node->type != JSON_STRING) {
+        const char *role_str = nk_json_get_whole_string(role_node);
+        if (!role_str) {
             if (error_buf) snprintf(error_buf, error_buf_len, "$.modules[%zu].role: must be a string", i);
             return false;
         }
-        const char *role_str = role_node->u.str_val;
         if (strcmp(role_str, "guest-prx") != 0 && strcmp(role_str, "hle-capability") != 0 && strcmp(role_str, "optional-guest-prx") != 0) {
             if (error_buf) snprintf(error_buf, error_buf_len, "$.modules[%zu].role: unsupported module role", i);
             return false;
@@ -937,13 +952,14 @@ static bool manifest_parse_modules(ManifestParse *mp) {
         bool runtime_placed = false;
         JsonNode *placement_node = obj_get(m, "placement");
         if (placement_node) {
-            if (placement_node->type != JSON_STRING ||
-                (strcmp(placement_node->u.str_val, "fixed") != 0 &&
-                 strcmp(placement_node->u.str_val, "runtime") != 0)) {
+            const char *placement_s = nk_json_get_whole_string(placement_node);
+            if (!placement_s ||
+                (strcmp(placement_s, "fixed") != 0 &&
+                 strcmp(placement_s, "runtime") != 0)) {
                 if (error_buf) snprintf(error_buf, error_buf_len, "$.modules[%zu].placement: unsupported module placement", i);
                 return false;
             }
-            runtime_placed = strcmp(placement_node->u.str_val, "runtime") == 0;
+            runtime_placed = strcmp(placement_s, "runtime") == 0;
         }
         uint32_t mod_addr = 0;
         if (runtime_placed) {
@@ -982,7 +998,8 @@ static bool manifest_parse_modules(ManifestParse *mp) {
         }
         JsonNode *gpath_node = obj_get(m, "guest_path");
         if (gpath_node) {
-            if (gpath_node->type != JSON_STRING || !is_guest_device_path(gpath_node->u.str_val)) {
+            const char *gpath_s = nk_json_get_whole_string(gpath_node);
+            if (!gpath_s || !is_guest_device_path(gpath_s)) {
                 if (error_buf) snprintf(error_buf, error_buf_len, "$.modules[%zu].guest_path: must be an absolute PSP device path (e.g. disc0:/...)", i);
                 return false;
             }
@@ -1014,13 +1031,14 @@ static bool manifest_parse_filesystem(ManifestParse *mp) {
     }
     mp->dr_node = obj_get(fs_node, "data_root");
     mp->ms_node = obj_get(fs_node, "memory_stick_root");
-    if (!mp->dr_node || mp->dr_node->type != JSON_STRING ||
-        (mp->dr_node->u.str_val[0] && !is_valid_portable_path(mp->dr_node->u.str_val))) {
+    const char *dr_s = nk_json_get_whole_string(mp->dr_node);
+    if (!dr_s || (dr_s[0] && !is_valid_portable_path(dr_s))) {
         if (error_buf) snprintf(error_buf, error_buf_len,
             "$.filesystem.data_root: must be empty or a portable relative POSIX-style path");
         return false;
     }
-    if (!mp->ms_node || mp->ms_node->type != JSON_STRING || !is_valid_portable_path(mp->ms_node->u.str_val)) {
+    const char *ms_s = nk_json_get_whole_string(mp->ms_node);
+    if (!ms_s || !is_valid_portable_path(ms_s)) {
         if (error_buf) snprintf(error_buf, error_buf_len, "$.filesystem.memory_stick_root: must be a portable relative POSIX-style path");
         return false;
     }
@@ -1029,17 +1047,23 @@ static bool manifest_parse_filesystem(ManifestParse *mp) {
         static const char * const optional_fs_paths[] = {"executable", "module_dir", "psp_header"};
         for (int oi = 0; oi < 3; oi++) {
             JsonNode *opt_node = obj_get(fs_node, optional_fs_paths[oi]);
-            if (opt_node && (opt_node->type != JSON_STRING || !is_valid_portable_path(opt_node->u.str_val))) {
-                if (error_buf) snprintf(error_buf, error_buf_len,
-                    "$.filesystem.%s: must be a portable relative POSIX-style path", optional_fs_paths[oi]);
-                return false;
+            if (opt_node) {
+                const char *opt_s = nk_json_get_whole_string(opt_node);
+                if (!opt_s || !is_valid_portable_path(opt_s)) {
+                    if (error_buf) snprintf(error_buf, error_buf_len,
+                        "$.filesystem.%s: must be a portable relative POSIX-style path", optional_fs_paths[oi]);
+                    return false;
+                }
             }
         }
         JsonNode *disc_image_node = obj_get(fs_node, "disc_image");
-        if (disc_image_node && (disc_image_node->type != JSON_STRING || !is_valid_disc_image_path(disc_image_node->u.str_val))) {
-            if (error_buf) snprintf(error_buf, error_buf_len,
-                "$.filesystem.disc_image: must be a relative POSIX-style path without Windows-forbidden characters");
-            return false;
+        if (disc_image_node) {
+            const char *disc_image_s = nk_json_get_whole_string(disc_image_node);
+            if (!disc_image_s || !is_valid_disc_image_path(disc_image_s)) {
+                if (error_buf) snprintf(error_buf, error_buf_len,
+                    "$.filesystem.disc_image: must be a relative POSIX-style path without Windows-forbidden characters");
+                return false;
+            }
         }
     }
     JsonNode *pfx_node = obj_get(fs_node, "device_prefixes");
@@ -1053,11 +1077,11 @@ static bool manifest_parse_filesystem(ManifestParse *mp) {
     }
     for (size_t p = 0; p < pfx_node->u.arr.count; p++) {
         JsonNode *item = pfx_node->u.arr.items[p];
-        if (!item || item->type != JSON_STRING) {
+        const char *ps = nk_json_get_whole_string(item);
+        if (!ps) {
             if (error_buf) snprintf(error_buf, error_buf_len, "$.filesystem.device_prefixes[%zu]: must be a string", p);
             return false;
         }
-        const char *ps = item->u.str_val;
         size_t plen = strlen(ps);
         if (plen < 2 || plen > 17 || ps[plen - 1] != ':' || !isalpha((unsigned char)ps[0])) {
             if (error_buf) snprintf(error_buf, error_buf_len, "$.filesystem.device_prefixes[%zu]: must look like host0: or ms0:", p);
@@ -1110,16 +1134,16 @@ static bool manifest_parse_loose_roots(ManifestParse *mp) {
             JsonNode *priority = obj_get(item, "precedence");
             JsonNode *skip_primary_node = obj_get(item, "skip_primary_root");
             JsonNode *exclude_node = obj_get(item, "exclude");
-            if (!root_path || root_path->type != JSON_STRING ||
-                strlen(root_path->u.str_val) > 240 ||
-                !is_valid_loose_root_path(root_path->u.str_val)) {
+            const char *root_s = nk_json_get_whole_string(root_path);
+            if (!root_s || strlen(root_s) > 240 || !is_valid_loose_root_path(root_s)) {
                 if (error_buf) snprintf(error_buf, error_buf_len,
                     "%.72s.root: must be '.' or a portable relative POSIX-style path without traversal",
                     item_path);
                 return false;
             }
-            if (!mount || mount->type != JSON_STRING || strlen(mount->u.str_val) > 240 ||
-                (mount->u.str_val[0] && !is_valid_portable_path(mount->u.str_val))) {
+            const char *mount_s = nk_json_get_whole_string(mount);
+            if (!mount_s || strlen(mount_s) > 240 ||
+                (mount_s[0] && !is_valid_portable_path(mount_s))) {
                 if (error_buf) snprintf(error_buf, error_buf_len,
                     "%.72s.mount: must be empty or a portable relative POSIX-style path",
                     item_path);
@@ -1131,7 +1155,7 @@ static bool manifest_parse_loose_roots(ManifestParse *mp) {
                     "%.72s.precedence: must be an integer in range 0..65535", item_path);
                 return false;
             }
-            bool skip_primary = strcmp(root_path->u.str_val, ".") == 0;
+            bool skip_primary = strcmp(root_s, ".") == 0;
             if (skip_primary_node) {
                 if (skip_primary_node->type != JSON_BOOL) {
                     if (error_buf) snprintf(error_buf, error_buf_len,
@@ -1140,7 +1164,7 @@ static bool manifest_parse_loose_roots(ManifestParse *mp) {
                 }
                 skip_primary = skip_primary_node->u.bool_val;
             }
-            if (skip_primary != (strcmp(root_path->u.str_val, ".") == 0)) {
+            if (skip_primary != (strcmp(root_s, ".") == 0)) {
                 if (error_buf) snprintf(error_buf, error_buf_len,
                     "%.72s.skip_primary_root: must be true exactly when root is '.'",
                     item_path);
@@ -1160,12 +1184,12 @@ static bool manifest_parse_loose_roots(ManifestParse *mp) {
             }
             for (size_t exclude_index = 0; exclude_index < exclude_count; exclude_index++) {
                 JsonNode *exclude_path = exclude_node->u.arr.items[exclude_index];
+                const char *exclude_s = nk_json_get_whole_string(exclude_path);
                 char exclude_item_path[128];
                 snprintf(exclude_item_path, sizeof(exclude_item_path),
                          "%.64s.exclude[%zu]", item_path, exclude_index);
-                if (!exclude_path || exclude_path->type != JSON_STRING ||
-                    strlen(exclude_path->u.str_val) > 240 ||
-                    !is_valid_portable_path(exclude_path->u.str_val)) {
+                if (!exclude_s || strlen(exclude_s) > 240 ||
+                    !is_valid_portable_path(exclude_s)) {
                     if (error_buf) snprintf(error_buf, error_buf_len,
                         "%.120s: must be a portable relative POSIX-style path without traversal",
                         exclude_item_path);
@@ -1174,7 +1198,7 @@ static bool manifest_parse_loose_roots(ManifestParse *mp) {
                 for (size_t previous_exclude = 0; previous_exclude < exclude_index;
                      previous_exclude++) {
                     if (nk_ascii_casecmp(mp->loose_root_excludes[i][previous_exclude],
-                                          exclude_path->u.str_val) == 0) {
+                                          exclude_s) == 0) {
                         if (error_buf) snprintf(error_buf, error_buf_len,
                             "%.120s: duplicate excluded path", exclude_item_path);
                         return false;
@@ -1182,7 +1206,7 @@ static bool manifest_parse_loose_roots(ManifestParse *mp) {
                 }
                 snprintf(mp->loose_root_excludes[i][exclude_index],
                          sizeof(mp->loose_root_excludes[i][exclude_index]), "%s",
-                         exclude_path->u.str_val);
+                         exclude_s);
             }
             for (size_t previous = 0; previous < i; previous++) {
                 if (mp->loose_root_precedence[previous] == precedence) {
@@ -1190,19 +1214,19 @@ static bool manifest_parse_loose_roots(ManifestParse *mp) {
                         "%.72s.precedence: duplicate loose-content precedence", item_path);
                     return false;
                 }
-                if (nk_ascii_casecmp(mp->loose_root_paths[previous], root_path->u.str_val) == 0) {
+                if (nk_ascii_casecmp(mp->loose_root_paths[previous], root_s) == 0) {
                     if (error_buf) snprintf(error_buf, error_buf_len,
                         "%.72s.root: duplicate loose-content root", item_path);
                     return false;
                 }
-                if (loose_root_paths_overlap(mp->loose_root_paths[previous], root_path->u.str_val)) {
+                if (loose_root_paths_overlap(mp->loose_root_paths[previous], root_s)) {
                     if (error_buf) snprintf(error_buf, error_buf_len,
                         "%.72s.root: overlapping loose-content roots", item_path);
                     return false;
                 }
             }
-            snprintf(mp->loose_root_paths[i], sizeof(mp->loose_root_paths[i]), "%s", root_path->u.str_val);
-            snprintf(mp->loose_root_mounts[i], sizeof(mp->loose_root_mounts[i]), "%s", mount->u.str_val);
+            snprintf(mp->loose_root_paths[i], sizeof(mp->loose_root_paths[i]), "%s", root_s);
+            snprintf(mp->loose_root_mounts[i], sizeof(mp->loose_root_mounts[i]), "%s", mount_s);
             mp->loose_root_exclude_counts[i] = exclude_count;
             mp->loose_root_skip_primary[i] = skip_primary;
             mp->loose_root_precedence[i] = precedence;
@@ -1247,12 +1271,14 @@ static bool manifest_parse_profiles(ManifestParse *mp) {
     JsonNode *root = mp->root;
     /* 10. hle_profile & verification_profile */
     mp->hle_node = obj_get(root, "hle_profile");
-    if (!mp->hle_node || mp->hle_node->type != JSON_STRING || !is_valid_identifier(mp->hle_node->u.str_val)) {
+    const char *hle_s = nk_json_get_whole_string(mp->hle_node);
+    if (!hle_s || !is_valid_identifier(hle_s)) {
         if (error_buf) snprintf(error_buf, error_buf_len, "$.hle_profile: must match ^[a-z0-9][a-z0-9._-]{0,63}$");
         return false;
     }
     JsonNode *vp_node = obj_get(root, "verification_profile");
-    if (!vp_node || vp_node->type != JSON_STRING || !is_valid_identifier(vp_node->u.str_val)) {
+    const char *vp_s = nk_json_get_whole_string(vp_node);
+    if (!vp_s || !is_valid_identifier(vp_s)) {
         if (error_buf) snprintf(error_buf, error_buf_len, "$.verification_profile: must match ^[a-z0-9][a-z0-9._-]{0,63}$");
         return false;
     }
@@ -1260,11 +1286,12 @@ static bool manifest_parse_profiles(ManifestParse *mp) {
     /* 11. codegen_profile (optional) */
     mp->cg_node = obj_get(root, "codegen_profile");
     if (mp->cg_node) {
-        if (mp->cg_node->type != JSON_STRING) {
+        const char *cg_s = nk_json_get_whole_string(mp->cg_node);
+        if (!cg_s) {
             if (error_buf) snprintf(error_buf, error_buf_len, "$.codegen_profile: must be a string");
             return false;
         }
-        if (strcmp(mp->cg_node->u.str_val, "none") != 0 && strcmp(mp->cg_node->u.str_val, "hst") != 0) {
+        if (strcmp(cg_s, "none") != 0 && strcmp(cg_s, "hst") != 0) {
             if (error_buf) snprintf(error_buf, error_buf_len, "$.codegen_profile: unsupported codegen profile");
             return false;
         }
@@ -1289,20 +1316,21 @@ static bool manifest_parse_features(ManifestParse *mp) {
     }
     for (size_t i = 0; i < feats_node->u.arr.count; i++) {
         JsonNode *fitem = feats_node->u.arr.items[i];
-        if (!fitem || fitem->type != JSON_STRING || !is_valid_identifier(fitem->u.str_val)) {
+        const char *fitem_s = nk_json_get_whole_string(fitem);
+        if (!fitem_s || !is_valid_identifier(fitem_s)) {
             if (error_buf) snprintf(error_buf, error_buf_len, "$.feature_requirements[%zu]: must match ^[a-z0-9][a-z0-9._-]{0,63}$", i);
             return false;
         }
         for (size_t j = 0; j < i; j++) {
-            if (strcmp(feats_node->u.arr.items[j]->u.str_val, fitem->u.str_val) == 0) {
-                if (error_buf) snprintf(error_buf, error_buf_len, "$.feature_requirements: duplicate feature requirement '%s'", fitem->u.str_val);
+            if (strcmp(feats_node->u.arr.items[j]->u.str_val, fitem_s) == 0) {
+                if (error_buf) snprintf(error_buf, error_buf_len, "$.feature_requirements: duplicate feature requirement '%s'", fitem_s);
                 return false;
             }
         }
-        if (strcmp(fitem->u.str_val, "font") == 0 || strcmp(fitem->u.str_val, "font-firmware") == 0) {
+        if (strcmp(fitem_s, "font") == 0 || strcmp(fitem_s, "font-firmware") == 0) {
             mp->has_font_feature = true;
         }
-        if (strcmp(fitem->u.str_val, "psmf") == 0) {
+        if (strcmp(fitem_s, "psmf") == 0) {
             mp->has_psmf_feature = true;
         }
     }
@@ -1317,7 +1345,8 @@ static bool manifest_parse_optional_fields(ManifestParse *mp) {
     /* 13. compatibility_manifest (optional) */
     JsonNode *compat_mf_node = obj_get(root, "compatibility_manifest");
     if (compat_mf_node) {
-        if (compat_mf_node->type != JSON_STRING || !is_valid_portable_path(compat_mf_node->u.str_val)) {
+        const char *compat_mf_s = nk_json_get_whole_string(compat_mf_node);
+        if (!compat_mf_s || !is_valid_portable_path(compat_mf_s)) {
             if (error_buf) snprintf(error_buf, error_buf_len, "$.compatibility_manifest: must be a portable relative POSIX-style path");
             return false;
         }
@@ -1351,7 +1380,8 @@ static bool manifest_parse_optional_fields(ManifestParse *mp) {
             return false;
         }
         JsonNode *shape = obj_get(zone, "shape");
-        if (shape->type != JSON_STRING || strcmp(shape->u.str_val, "square") != 0) {
+        const char *shape_s = nk_json_get_whole_string(shape);
+        if (!shape_s || strcmp(shape_s, "square") != 0) {
             if (error_buf) snprintf(error_buf, error_buf_len,
                                     "$.input.analog_dead_zone.shape: unsupported dead-zone shape");
             return false;
@@ -2321,8 +2351,12 @@ void nk_title_manifest_set_thread_cancel_check(NkTitleManifestCancelFn cancelled
     s_thread_cancel_user = user;
 }
 
+bool nk_title_manifest_thread_cancelled(void) {
+    return s_thread_cancel_check != NULL && s_thread_cancel_check(s_thread_cancel_user);
+}
+
 static bool manifest_cancelled(void) {
-    if (s_thread_cancel_check != NULL && s_thread_cancel_check(s_thread_cancel_user)) return true;
+    if (nk_title_manifest_thread_cancelled()) return true;
     return s_manifest_cancel_check != NULL && s_manifest_cancel_check(s_manifest_cancel_user);
 }
 
@@ -2445,10 +2479,8 @@ static bool nk_manifest_hash_iso_executable(const char *iso_path,
 static bool nk_manifest_replace_file(const char *temporary, const char *target) {
 #if defined(_WIN32) || defined(_WIN64)
     WCHAR w_temporary[32768], w_target[32768];
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, temporary, -1,
-                            w_temporary, (int)(sizeof(w_temporary) / sizeof(w_temporary[0]))) <= 0 ||
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, target, -1,
-                            w_target, (int)(sizeof(w_target) / sizeof(w_target[0]))) <= 0) return false;
+    if (!nk_win32_path(temporary, w_temporary, 32768) ||
+        !nk_win32_path(target, w_target, 32768)) return false;
     return MoveFileExW(w_temporary, w_target,
                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 #else
@@ -2459,8 +2491,7 @@ static bool nk_manifest_replace_file(const char *temporary, const char *target) 
 static void nk_manifest_remove_file(const char *path) {
 #if defined(_WIN32) || defined(_WIN64)
     WCHAR w_path[32768];
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
-                            w_path, (int)(sizeof(w_path) / sizeof(w_path[0]))) > 0) {
+    if (nk_win32_path(path, w_path, 32768)) {
         DeleteFileW(w_path);
     }
 #else
@@ -3028,8 +3059,7 @@ static bool package_resolved_path(const char *path, char *out, size_t out_size) 
     if (!input) return false;
     WCHAR *resolved = input + WIDE_PATH_CHARS;
     bool ok = false;
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
-                            input, WIDE_PATH_CHARS) > 0) {
+    if (nk_win32_path(path, input, WIDE_PATH_CHARS)) {
         HANDLE handle = CreateFileW(input, FILE_READ_ATTRIBUTES,
                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                     NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
@@ -3078,8 +3108,7 @@ static bool package_path_is_symlink(const char *path) {
     if (!path || !*path) return true;
 #if defined(_WIN32) || defined(_WIN64)
     WCHAR wide[32768];
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
-                           wide, 32768) <= 0) return true;
+    if (!nk_win32_path(path, wide, 32768)) return true;
     DWORD attributes = GetFileAttributesW(wide);
     return attributes == INVALID_FILE_ATTRIBUTES ||
            (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
@@ -3285,8 +3314,7 @@ static bool package_file_identity(const char *path, PackageFileIdentity *identit
     memset(identity, 0, sizeof(*identity));
 #if defined(_WIN32) || defined(_WIN64)
     WCHAR wide[32768];
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
-                           wide, 32768) <= 0) return false;
+    if (!nk_win32_path(path, wide, 32768)) return false;
     WIN32_FILE_ATTRIBUTE_DATA data;
     if (!GetFileAttributesExW(wide, GetFileExInfoStandard, &data) ||
         (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return false;
@@ -6112,8 +6140,8 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     } else {
         if (!package_catalog_identity_matches(normalized, title_id,
                                               &catalog_epoch)) {
-            package_rebuild_reason(reason, reason_size,
-                "Package title identity does not match the catalogued disc.");
+            if (reason && reason_size)
+                snprintf(reason, reason_size, "%s", NK_UI_STR(ERROR_PACKAGE_IDENTITY));
             return NK_RUNTIME_PACKAGE_STALE;
         }
     }

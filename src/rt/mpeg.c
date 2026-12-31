@@ -203,6 +203,7 @@ typedef struct {
     uint32_t streamWidth, streamHeight;
     int ycbcrWant;   /* pictures requested through sceMpegAvcDecodeYCbCr */
     int ycbcrLag;    /* pictures the PSP decoder holds back on this path (MPEG_YCBCR_DECODE_LAG) */
+    int directLag;   /* one picture for sceMpegAvcDecodeStop */
     int ycbcrStale;  /* host pictures of units taken before a stop or flush, dropped as they come */
     /* The picture of the last unit before an end, taken out of the decoder before a reopen reset
      * it (ycbcr_carry_held), and its size; NULL when none. */
@@ -620,7 +621,7 @@ static uint32_t call_guest3(CpuState *s, uint32_t fn, uint32_t a0, uint32_t a1, 
     }
     if (!sr_nested_frame_acquire(sched_current_uid(), &frame_sp, &frame)) {
         fprintf(stderr, "MPEG_CALL_GUEST: fn=0x%08" PRIx32 " refused -- no nested guest-call frame "
-                        "available (cur_uid=0x%" PRIx32 "); the run stops here (#308)\n",
+                        "available (cur_uid=0x%" PRIx32 "); the run stops here\n",
                 fn, sched_current_uid());
         s->flow_kind = SR_FLOW_FATAL;
         s->flow_target = fn;
@@ -942,6 +943,9 @@ static void mpeg_pictures_report_all(const char *reason) {
 static void mpeg_units_write_off(Mpeg *ctx) {
     if (ctx->h264Units > ctx->h264Frames) ctx->unitsNoPicture += ctx->h264Units - ctx->h264Frames;
     ctx->h264Units = ctx->h264Frames;
+    ctx->directLag = 0;
+    ctx->ycbcrStale = 0;
+    ctx->unitPtsCount = 0;
 }
 #endif
 
@@ -1106,7 +1110,7 @@ static const char *mpeg_feed_reopen_loses(const Mpeg *ctx) {
 #if defined(SR_MPEG_HOST_DECODER) || defined(SR_MPEG_MEDIA_SELFTEST)
     if (ctx->streamEnded && ctx->h264Init && ctx->h264 >= 0) {
         if (sr_h264_au_peek_pts(ctx->h264, NULL)) return "an access unit is still queued";
-        if (ctx->h264Frames + ctx->ycbcrLag < ctx->h264Units)
+        if (ctx->h264Frames + ctx->ycbcrStale + ctx->ycbcrLag < ctx->h264Units)
             return "the decoder still owes pictures of the last units";
     }
 #endif
@@ -1167,6 +1171,7 @@ static void mpeg_feed_reopen(Mpeg *ctx) {
         if (sets < 0) ctx->h264DemuxFailed = 1;
         ctx->auPacketsDone = 0;   /* the demux's offsets start at these packets */
         ctx->h264Again = 0;
+        ctx->directLag = 0;
     }
 #endif
     if (sets < 0) {
@@ -1459,6 +1464,40 @@ static int64_t mpeg_unit_time_take(Mpeg *ctx, const SrH264FrameInfo *info) {
 }
 #endif
 
+/* Leave one picture for Stop. A direct feed that can reopen still has to give
+ * out every picture before the host decoder resets (#3588). */
+static int mpeg_more_pictures(const Mpeg *ctx) {
+    int lag = ctx->ycbcrLag;
+    if (ctx->directLag && ctx->totalPackets && ctx->fedPackets >= ctx->totalPackets) lag = 1;
+    return ctx->streamEnded && ctx->h264Frames + ctx->ycbcrStale + lag < ctx->h264Units;
+}
+
+#ifdef SR_MPEG_HOST_DECODER
+static void ycbcr_scratch_target(SrH264FrameTarget *target);
+
+/* The next picture for a direct call. The pictures of units taken before a sceMpegAvcDecodeStopYCbCr come out of
+ * the host decoder first, and the guest no longer gets them (ycbcr_drop_held). */
+static int mpeg_direct_picture(Mpeg *ctx, int eos, const SrH264FrameTarget *target, SrH264FrameInfo *info) {
+    while (ctx->ycbcrStale > 0) {
+        SrH264FrameTarget scratch;
+        SrH264FrameInfo old;
+        ycbcr_scratch_target(&scratch);
+        const int r = sr_h264_frame_ex(ctx->h264, eos, &scratch, &old);
+        if (r <= 0) return r;
+        (void)mpeg_unit_time_take(ctx, &old);
+        ctx->h264Frames++;
+        ctx->ycbcrStale--;
+        ctx->picStale++;
+    }
+    return sr_h264_frame_ex(ctx->h264, eos, target, info);
+}
+#endif
+
+/* The attribute word of a unit is optional; a pointer the game does give must reach four bytes it owns. */
+static int mpeg_attribute_pointer_ok(uint32_t attrAddr) {
+    return !attrAddr || (!(attrAddr & 3u) && sr_guest_span_writable(attrAddr, 4u));
+}
+
 uint32_t mpeg_get_avc_au(uint32_t mpegAddr, uint32_t sid, uint32_t auAddr, uint32_t attrAddr) {
     g_mpeg_getavc++;
     Mpeg *ctx = mpeg_find(mpegAddr);
@@ -1469,6 +1508,8 @@ uint32_t mpeg_get_avc_au(uint32_t mpegAddr, uint32_t sid, uint32_t auAddr, uint3
      * ChangeGetAuMode checks it: one this context holds, or one it unregistered. */
     if (!auAddr || (auAddr & 3u) || !sr_guest_span_writable(auAddr, 24u))
         return mpeg_contract_error("sceMpegGetAvcAu", "invalid AU pointer", (uint32_t)-1);
+    if (!mpeg_attribute_pointer_ok(attrAddr))
+        return mpeg_contract_error("sceMpegGetAvcAu", "invalid attribute pointer", (uint32_t)-1);
     if (mpeg_stream_index(ctx, sid) < 0 && !mpeg_stream_retired(ctx, sid))
         return mpeg_contract_error("sceMpegGetAvcAu", "unknown stream", SCE_MPEG_ERROR_INVALID_VALUE);
     if (ctx->h264DemuxFailed) return h264_demux_error(ctx, auAddr);
@@ -1477,8 +1518,7 @@ uint32_t mpeg_get_avc_au(uint32_t mpegAddr, uint32_t sid, uint32_t auAddr, uint3
      * runs for the full file then ends, instead of stopping at the (segment-only) header timestamp. */
     /* A host decoder can give a picture up access units late, so the stream's end finds it
      * holding some. Their access units have left the ring: each is handed out again to be
-     * decoded out. The one picture the PSP's own YCbCr decoder holds back is not among them:
-     * sceMpegAvcDecodeStopYCbCr hands it over, as on the PSP. */
+     * decoded out, apart from the picture left for Stop. */
 #if defined(SR_MPEG_HOST_DECODER) || defined(SR_MPEG_MEDIA_SELFTEST)
     /* A feed that ran short after its last whole unit went out has an empty ring: it is over once it
      * has waited. */
@@ -1489,7 +1529,7 @@ uint32_t mpeg_get_avc_au(uint32_t mpegAddr, uint32_t sid, uint32_t auAddr, uint3
         ctx->feedKeepsHeld = 0;
     }
 #endif
-    int held = ctx->streamEnded && ctx->h264Frames + ctx->ycbcrLag < ctx->h264Units;
+    int held = mpeg_more_pictures(ctx);
     /* With no stream size known, or a feed closed short of it, the feed's end is the one
      * mpeg_feed_stopped found (#286, #3386). */
     if (!held && ((ctx->totalPackets && ctx->fedPackets >= ctx->totalPackets) || ctx->streamEnded) &&
@@ -1533,12 +1573,23 @@ uint32_t mpeg_get_avc_au(uint32_t mpegAddr, uint32_t sid, uint32_t auAddr, uint3
                 r = sr_h264_au_take(ctx->h264, 1, &psConsumed, &auPts);
             }
         }
-        int fresh = 0;   /* a unit just counted in h264Units, not a held one handed out again */
+        int64_t auDts = -1;
+        uint32_t auSize = 0;
         if (r > 0) {
-            fresh = sr_h264_taken_unit_has_picture(ctx->h264);
+            auSize = sr_h264_taken_unit_size(ctx->h264, &auDts);
+            int fresh = sr_h264_taken_unit_has_picture(ctx->h264);
             if (fresh) ctx->h264Units++;
             else ctx->h264Pictureless++;
-        } else if (r == 0 && ctx->streamEnded && ctx->h264Frames + ctx->ycbcrLag < ctx->h264Units) {
+            /* Only a real unit advances the clock. Interpolate missing times for playback
+             * alone (PSP-MPEG-YCBCR-001, boot 416). */
+            mpeg_audio_follow_video(ctx, auPts);
+            if (auPts >= 0 && ctx->lastAuPts < 0 && !ctx->videoStartPts) ctx->videoStartPts = auPts;
+            if (auPts >= 0) ctx->lastAuPts = auPts;
+            else if (ctx->lastAuPts >= 0) ctx->lastAuPts += videoTimestampStep;
+            else ctx->lastAuPts = ctx->firstTimestamp;
+            if (!ctx->firstTimestamp && auPts >= 0) ctx->firstTimestamp = auPts;
+            if (fresh) mpeg_unit_time_push(ctx, ctx->lastAuPts);
+        } else if (r == 0 && mpeg_more_pictures(ctx)) {
             /* `held` as it is now: the feed can have ended just above, with nothing but sound since the
              * last unit. */
             ctx->feedKeepsHeld = 0;
@@ -1564,21 +1615,10 @@ uint32_t mpeg_get_avc_au(uint32_t mpegAddr, uint32_t sid, uint32_t auAddr, uint3
             uint64_t done = psConsumed / MPEG_PACKET_SIZE;
             release = done > ctx->auPacketsDone ? (uint32_t)(done - ctx->auPacketsDone) : 0u;
             ctx->auPacketsDone += release;
-            /* The stream's own presentation time: PSMF puts a PTS on only some pictures, so the
-             * others follow the previous one by one frame. A context whose header was never
-             * analysed takes its first timestamp from the first picture, which keeps the audio
-             * clock (firstTimestamp + decoded audio) on the same time base. */
-            mpeg_audio_follow_video(ctx, auPts);
-            if (auPts >= 0 && ctx->lastAuPts < 0 && !ctx->videoStartPts) ctx->videoStartPts = auPts;
-            if (auPts >= 0) ctx->lastAuPts = auPts;
-            else if (ctx->lastAuPts >= 0) ctx->lastAuPts += videoTimestampStep;
-            else ctx->lastAuPts = ctx->firstTimestamp;
-            if (!ctx->firstTimestamp && auPts >= 0) ctx->firstTimestamp = auPts;
-            int64_t realPts = ctx->lastAuPts;
-            if (fresh) mpeg_unit_time_push(ctx, realPts);
-            au_write_pts(auAddr, 0, realPts);
-            au_write_pts(auAddr, 8, realPts - videoTimestampStep);
+            au_write_pts(auAddr, 0, auPts);
+            au_write_pts(auAddr, 8, auDts);
             MEM_W32(auAddr + 16, (uint32_t)num);
+            MEM_W32(auAddr + 20, auSize);
             uint32_t av = rb_get(ring, RB_packetsAvail);
             rb_set(ring, RB_packetsAvail, av > release ? av - release : 0u);
             if (attrAddr) MEM_W32(attrAddr, 1);
@@ -1611,6 +1651,8 @@ uint32_t mpeg_get_atrac_au(uint32_t mpegAddr, uint32_t sid, uint32_t auAddr, uin
     if (!ring) return (uint32_t)-1;
     if (!auAddr || (auAddr & 3u) || !sr_guest_span_writable(auAddr, 24u))
         return mpeg_contract_error("sceMpegGetAtracAu", "invalid AU pointer", (uint32_t)-1);
+    if (!mpeg_attribute_pointer_ok(attrAddr))
+        return mpeg_contract_error("sceMpegGetAtracAu", "invalid attribute pointer", (uint32_t)-1);
     int num = au_stream_num(ctx, sid);
     /* PSP/PPSSPP's libmpeg clock uses the PSMF presentation origin for ATRAC AUs.  In
      * particular, PPSSPP's sceMpeg implementation documents audioFirstTimestamp as 90000,
@@ -1728,7 +1770,7 @@ uint32_t mpeg_avc_decode(uint32_t mpegAddr, uint32_t auAddr, uint32_t frameWidth
         MEM_W32(initAddr, 0u);
         return h264_backend_error("sceMpegAvcDecode");
     }
-    ctx->videoPts += videoTimestampStep;
+    if (!ctx->h264Again) ctx->videoPts += videoTimestampStep;
     int gotFrame = 0;
     int64_t picPts = -1;
 #ifdef SR_MPEG_HOST_DECODER
@@ -1742,11 +1784,28 @@ uint32_t mpeg_avc_decode(uint32_t mpegAddr, uint32_t auAddr, uint32_t frameWidth
         target.frame_width = (int)width;
         target.pixel_mode = ctx->pixelMode;
         memset(&info, 0, sizeof(info));
+        /* The first direct call has no picture, even when the host already has one ready, and Stop gives the one
+         * that is left. MEASURED after StopYCbCr (PSP-MPEG-YCBCR-001, boot 416) and for a fresh context (a public
+         * recording, pspautotests c7536502 tests/video/mpeg/decodeend.expected: 190 units, 189 pictures, the
+         * first at unit 1). After a reopen, a DecodeStop or a flush with nothing owed the same rule is this
+         * model's choice, not a measurement. */
+        const int owed = ctx->h264Units - ctx->h264Frames - ctx->ycbcrStale;
+        if (!ctx->directLag && !ctx->h264Again && !ctx->h264Pictureless && owed > 0 &&
+            (!eos || (owed == 1 && !sr_h264_drain_requested(ctx->h264)))) {
+            ctx->directLag = 1;
+            ctx->avcFrameStatus = 0;
+            MEM_W32(initAddr, 0u);
+            return 0;
+        }
         if (ctx->h264Again) ctx->h264Again--;
         if (ctx->h264Pictureless) {
             ctx->h264Pictureless--;
         } else {
-            gotFrame = sr_h264_frame_ex(ctx->h264, eos, &target, &info);
+            /* A short feed may reopen. Take a ready picture before a drain
+             * would cost the next group its reference pictures (#3588). */
+            if (eos && ctx->feedWaits && !sr_h264_drain_requested(ctx->h264))
+                gotFrame = mpeg_direct_picture(ctx, 0, &target, &info);
+            if (!gotFrame) gotFrame = mpeg_direct_picture(ctx, eos, &target, &info);
             if (eos && gotFrame <= 0) mpeg_units_write_off(ctx);
         }
         if (gotFrame > 0) {
@@ -1785,11 +1844,8 @@ uint32_t mpeg_avc_decode(uint32_t mpegAddr, uint32_t auAddr, uint32_t frameWidth
             fprintf(stderr, "MpegAvcDecode #%d buf=0x%" PRIx32 " fw=%" PRIu32 " pts=%lld picture_pts=%lld dec=%d frames=%d\n",
                     n, buffer, width, (long long)ctx->videoPts, (long long)picPts, gotFrame, ctx->h264Frames);
     }
-    /* The decoder took the access unit and asks for more input before it gives a picture: not an
-     * error, 0 with init 0 (#5854).  MEASURED for sceMpegAvcDecodeYCbCr only (PSP-MPEG-001,
-     * PSP-3000 firmware 6.61, 2026-10-31: the first call after the decoder starts returned 0 with
-     * init 0).  No record in this repository covers this call: it follows its sister by analogy and
-     * is PPSSPP-derived, not PSP-measured (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b,
+    /* Longer waits for the host decoder are PPSSPP-derived, not PSP-measured (#5854,
+     * hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b,
      * Core/HLE/sceMpeg.cpp, sceMpegAvcDecode).  The error stays for a decoder that failed (below
      * 0), one drained at the end of the stream, and a call with no access unit owed a picture. */
     if (gotFrame == 0 && !ctx->streamEnded && ctx->h264Frames < ctx->h264Units) {
@@ -1845,7 +1901,7 @@ uint32_t mpeg_avc_decode_detail(uint32_t mpegAddr, uint32_t detailAddr) {
 #define YCBCR_HEADER_BYTES 128u
 #define YCBCR_ALIGNMENT 16u
 #define YCBCR_MODE2_PLANE 2u    /* what a mode-2 header holds where mode 1 has its plane pointers */
-#define YCBCR_SLOT_COUNT 16
+#define YCBCR_SLOT_COUNT 64    /* the buffers are the game's memory, so the PSP has no such limit; one game sets up over 16 (#4937) */
 #define YCBCR_MODE1_MAX_W 480u
 #define YCBCR_MODE1_MAX_H 272u
 #define YCBCR_SCRATCH_W 512u   /* wide enough to see a picture past the mode-1 limit */
@@ -1909,6 +1965,11 @@ static void ycbcr_reset_mpeg(uint32_t mpegAddr) {
 /* The time of each access unit sceMpegAvcDecodeYCbCr takes, kept until its picture comes out
  * (one call later, MPEG_YCBCR_DECODE_LAG, or later still behind a host decoder's own delay). */
 static void ycbcr_au_push(Mpeg *ctx, int64_t pts) {
+    /* The guest can fetch several units before decoding. A missing stamp
+     * uses the playback time queued for this unit. */
+    const int later = ctx->h264Units - ctx->ycbcrWant;
+    if (pts < 0 && later >= 0 && later < ctx->unitPtsCount)
+        pts = ctx->unitPts[ctx->unitPtsCount - 1 - later];
     const uint32_t cap = (uint32_t)(sizeof(ctx->ycbcrAuPts) / sizeof(ctx->ycbcrAuPts[0]));
     if (ctx->ycbcrAuCount == cap) {          /* a unit whose picture never came: its time goes */
         ctx->ycbcrAuHead = (ctx->ycbcrAuHead + 1u) % cap;
@@ -1937,6 +1998,7 @@ static void ycbcr_decoder_is_empty(Mpeg *ctx) {
 #endif
 
 static void ycbcr_drop_held(Mpeg *ctx) {
+    ctx->ycbcrLag = 0;
     const int owed = ctx->ycbcrWant - ctx->h264Frames;
     ctx->ycbcrStale = owed > 0 ? owed : 0;
     ctx->ycbcrAuCount = 0u;
@@ -1975,15 +2037,16 @@ static void ycbcr_scratch_target(SrH264FrameTarget *target) {
  * lost, and every later one keeps its own unit's time. Returns 1 when no picture was owed or it
  * is kept, 0 when the decoder gave none, and -1 when there was no memory to keep it (the picture
  * is then dropped and not counted, so the unit the caller writes off leaves frames and units
- * level). */
+ * level). Pictures of units taken before a stop or a flush are dropped here, also when that was the
+ * last call: none may be left to count against a picture of the opened feed. */
 #if defined(SR_MPEG_HOST_DECODER) || defined(SR_MPEG_MEDIA_SELFTEST)
 static int ycbcr_carry_held(Mpeg *ctx) {
-    if (!ctx->ycbcrLag || ctx->h264Frames >= ctx->h264Units) return 1;
+    if (ctx->h264Frames >= ctx->h264Units || (!ctx->ycbcrLag && !ctx->ycbcrStale)) return 1;
 #ifdef SR_MPEG_HOST_DECODER
     SrH264FrameTarget target;
     SrH264FrameInfo info;
     ycbcr_scratch_target(&target);
-    while (sr_h264_frame_ex(ctx->h264, 1, &target, &info) > 0) {
+    while ((ctx->ycbcrLag || ctx->ycbcrStale > 0) && sr_h264_frame_ex(ctx->h264, 1, &target, &info) > 0) {
         ctx->h264Frames++;
         if (ctx->ycbcrStale > 0) {   /* a unit taken before a stop or flush */
             ctx->ycbcrStale--;
@@ -2002,6 +2065,12 @@ static int ycbcr_carry_held(Mpeg *ctx) {
         ctx->ycbcrCarryInfo = info;
         return 1;
     }
+    /* The drained decoder has nothing for a dropped unit: that unit gives no picture. */
+    ctx->h264Units -= ctx->ycbcrStale;
+    ctx->unitsNoPicture += ctx->ycbcrStale;
+    ctx->ycbcrWant -= ctx->ycbcrStale;
+    ctx->ycbcrStale = 0;
+    if (!ctx->ycbcrLag) return 1;
 #endif
     return 0;
 }
@@ -2143,9 +2212,6 @@ static uint64_t ycbcr_planes_hash(uint32_t width, uint32_t height) {
     return h ? h : 1u;
 }
 
-/* The widest 16-bit CSC range captured on the PSP (PSP-MPEG-001: {0, 0, 64, 64}, stride 512). */
-#define YCBCR_CSC16_MEASURED_W 64u
-
 static int ycbcr_mode1_geometry(uint32_t width, uint32_t height) {
     return width && height && !(width & 15u) && !(height & 15u) &&
            width <= YCBCR_MODE1_MAX_W && height <= YCBCR_MODE1_MAX_H;
@@ -2159,8 +2225,8 @@ static int ycbcr_pointer_valid(uint32_t addr, uint32_t size, uint32_t alignment)
  * 480x272 and gives 128 + 1.5 w h; mode 2 gives 128 whatever the size; mode 3 gives 1.5 w h with
  * no header (15x16 gives 360, 0x0 gives 0).  Every other mode, and mode 1 outside its limits, is
  * refused with SCE_MPEG_ERROR_INVALID_VALUE and a size of 0.  The PSMF stream's own geometry is
- * not checked.  Mode 3 wider than 480 does not follow 1.5 w h (496 and 512 both give the 512-wide
- * size) and is not modeled. */
+ * not checked. On boot 416 only 496x272 needed padding. Rounding every row to 32
+ * would also pad 720x480, which the PSP did not do. */
 uint32_t mpeg_avc_query_ycbcr_size(uint32_t mpegAddr, uint32_t mode, uint32_t width,
                                    uint32_t height, uint32_t resultAddr) {
     Mpeg *ctx = mpeg_find(mpegAddr);
@@ -2173,9 +2239,12 @@ uint32_t mpeg_avc_query_ycbcr_size(uint32_t mpegAddr, uint32_t mode, uint32_t wi
     } else if (mode == 2u) {
         size = YCBCR_HEADER_BYTES;
     } else if (mode == 3u) {
-        if (width > YCBCR_MODE1_MAX_W || height > MPEG_MAX_DIMENSION) {
+        if (height == YCBCR_MODE1_MAX_H && (width == 496u || width == 512u)) {
+            width = 512u;
+        } else if ((width > YCBCR_MODE1_MAX_W && !(width == 720u && height == 480u)) ||
+                   height > MPEG_MAX_DIMENSION) {
             MEM_W32(resultAddr, 0);
-            return mpeg_contract_error("sceMpegAvcQueryYCbCrSize", "mode 3 sizes wider than 480 are not modeled",
+            return mpeg_contract_error("sceMpegAvcQueryYCbCrSize", "this mode 3 size was not measured",
                                        SCE_MPEG_ERROR_INVALID_VALUE);
         }
         size = (uint64_t)width * height * 3u / 2u;
@@ -2375,7 +2444,7 @@ uint32_t mpeg_avc_decode_ycbcr(uint32_t mpegAddr, uint32_t auAddr, uint32_t bufP
         MEM_W32(initAddr, 0u);
         return h264_backend_error("sceMpegAvcDecodeYCbCr");
     }
-    ctx->videoPts += videoTimestampStep;
+    if (!ctx->h264Again) ctx->videoPts += videoTimestampStep;
     ctx->ycbcrLag = MPEG_YCBCR_DECODE_LAG;
     if (ctx->h264Pictureless) {
         ctx->h264Pictureless--;
@@ -2593,6 +2662,14 @@ uint32_t mpeg_avc_copy_ycbcr(uint32_t mpegAddr, uint32_t dst, uint32_t src) {
     return 0;
 }
 
+/* How many pixels a 16-bit sceMpegAvcCsc writes in one piece from pixel `at` of a range's row on (its rule is
+ * below): up to the end of the picture's 32-pixel column, or, when the range has the picture's whole height and
+ * the piece starts with a column, up to the end of the row. */
+static uint32_t csc16_piece(uint32_t x, uint32_t w, int whole, uint32_t at) {
+    const uint32_t left = w - at, column = 32u - (x + at) % 32u;
+    return left < column || (whole && column == 32u) ? left : column;
+}
+
 /* sceMpegAvcCsc(mpeg, ycbcr, range*, frameWidth, dest): range is {x, y, w, h} in pixels.
  * MEASURED (PSP-MPEG-001, picture 480x224): an odd x or w is refused with
  * SCE_MPEG_ERROR_INVALID_VALUE; a negative origin, a range past the picture (w 496, h 240), a
@@ -2607,13 +2684,17 @@ uint32_t mpeg_avc_copy_ycbcr(uint32_t mpegAddr, uint32_t dst, uint32_t src) {
  * of 16 and every refused-as-invalid y is not, so a y that is not a multiple of 16 is refused here
  * (inferred: y 2..15 and 17..31 were not probed, and neither were even h values that are not
  * multiples of 16); an odd h is refused the same way.
- * MEASURED, 16-bit pixel modes (range {0, 0, 64, 64} of the 480x224 picture, stride 512): the
- * colour bits equal the 8888 conversion (5650, 5551 and 4444 packing as modeled below), the alpha bit
- * or nibble is 0, not set, and the destination is written in 32-pixel blocks: source columns 32 k ..
- * 32 k + 31 land at destination pixels 64 k .. 64 k + 31, and the 32 pixels between blocks keep
- * their old bytes.  The block layout is taken from the range's first column (x 0 was the only x
- * measured).  Only a 64-pixel-wide range at stride 512 was captured: a wider 16-bit range, or one
- * whose block spacing passes the frame width, is refused as not measured. */
+ * MEASURED, 16-bit pixel modes (PSP-MPEG-CSC16-001, boot 503, 480x272 picture): the colour bits are
+ * those of the 8888 conversion, cut off and not rounded (5650, 5551 and 4444 packing as modeled
+ * below), and the alpha bit or nibble is 0.  A range of the picture's whole height gives plain rows,
+ * whatever its width.  A lower one is written in pieces that end with the source's 32-pixel columns
+ * and lie where they would if a pixel had four bytes: whole columns start 64 pixels apart, and {16, 0,
+ * 64, 64} gives 16 pixels at 0, 32 at 32 and 16 at 96 (PSP-MPEG-REST-001, boot 486).  The pixels between
+ * the pieces keep their old bytes.  A piece that starts past the stride lies in a later row, and where
+ * two meet the one further right in the source stays.  A range of the whole height that starts at x 16,
+ * inside a column, has that one gap: 16 pixels, 16 left alone, then the rest of the row.
+ * NOT MEASURED: a picture of another height converted whole, which gives plain rows too (a game that
+ * does it shows a picture). */
 uint32_t mpeg_avc_csc(uint32_t mpegAddr, uint32_t buf, uint32_t rangeAddr, uint32_t frameWidth,
                       uint32_t dest) {
     Mpeg *ctx = mpeg_find(mpegAddr);
@@ -2656,14 +2737,19 @@ uint32_t mpeg_avc_csc(uint32_t mpegAddr, uint32_t buf, uint32_t rangeAddr, uint3
                                    MPEG_ERROR_CSC_REFUSED);
     }
     uint32_t bpp = ctx->pixelMode == 3 ? 4u : 2u;
-    /* 16-bit modes write 32-pixel blocks 64 pixels apart: the last block ends at this pixel. */
-    const uint32_t reach = ctx->pixelMode == 3 ? (uint32_t)w : ((uint32_t)(w - 1) / 32u) * 64u + ((uint32_t)(w - 1) % 32u) + 1u;
-    /* UNMEASURED: only a 64-pixel-wide range at x 0 and stride 512 was captured in the 16-bit modes.
-     * A wider range would spread its blocks over more than that, perhaps past the stride into later
-     * rows, so it is refused instead of extrapolated (#302). */
-    if (ctx->pixelMode != 3 && ((uint64_t)w > YCBCR_CSC16_MEASURED_W || reach > frameWidth))
-        return mpeg_contract_error("sceMpegAvcCsc", "a 16-bit range wider than the measured 64 pixels, or whose 64-pixel block spacing passes the stride, is not measured",
-                                   MPEG_ERROR_CSC_REFUSED);
+    /* The pieces of a row: 8888 is one piece, and each 16-bit one lies `at` * 4 bytes into the row. */
+    const int whole = h == (int64_t)l.height;
+    uint32_t pieces = 0u, reach = 0u;   /* their number, and the pixel the last one ends at */
+    for (uint32_t at = 0u, n; at < (uint32_t)w; at += n, pieces++) {
+        n = bpp == 4u ? (uint32_t)w : csc16_piece((uint32_t)x, (uint32_t)w, whole, at);
+        reach = at * 4u / bpp + n;
+    }
+    if (bpp == 2u && whole && l.height != YCBCR_MODE1_MAX_H) {
+        static int noted = 0;
+        if (!noted++)
+            fprintf(stderr, "MPEG_CSC: a whole %" PRIu32 "x%" PRIu32 " picture in 16 bits gets plain rows, as one 272 rows high was "
+                            "measured (unmeasured model, #302)\n", l.width, l.height);
+    }
     SrGuestRectSpan span;
     /* The destination may be a swizzled VRAM mirror view (#1049), so each row is built in a
      * host scratch row and written with sr_guest_copy_out(), which translates it piece by
@@ -2674,7 +2760,8 @@ uint32_t mpeg_avc_csc(uint32_t mpegAddr, uint32_t buf, uint32_t rangeAddr, uint3
     uint8_t *out = (uint8_t *)calloc(1u, span.row_bytes);
     if (!out)
         return mpeg_contract_error("sceMpegAvcCsc", "no scratch row for the destination", SCE_MPEG_ERROR_INVALID_VALUE);
-    for (uint32_t row = 0; row < (uint32_t)h; row++) {
+    /* From the last row to the first: a piece further right in the source stays on top where two meet. */
+    for (uint32_t row = (uint32_t)h; row-- > 0u;) {
         uint32_t rowAddr = span.first + row * span.row_pitch;
 #ifdef SR_MPEG_CSC_NO_WRITE_MUTANT
         (void)out;
@@ -2710,24 +2797,19 @@ uint32_t mpeg_avc_csc(uint32_t mpegAddr, uint32_t buf, uint32_t rangeAddr, uint3
                     break;
             }
         }
-        if (ctx->pixelMode == 3) {
-            sr_guest_copy_out(rowAddr, out, span.row_bytes);
-        } else {
-            /* 32-pixel blocks 64 pixels apart; the gap between them is left as the guest had it. */
-            for (uint32_t blk = 0; blk * 32u < (uint32_t)w; blk++) {
-                const uint32_t n = (uint32_t)w - blk * 32u < 32u ? (uint32_t)w - blk * 32u : 32u;
-                sr_guest_copy_out(rowAddr + blk * 128u, out + blk * 64u, n * 2u);
-            }
+        for (uint32_t at = 0u, n; at < (uint32_t)w; at += n) {
+            n = bpp == 4u ? (uint32_t)w : csc16_piece((uint32_t)x, (uint32_t)w, whole, at);
+            sr_guest_copy_out(rowAddr + at * 4u, out + at * bpp, n * bpp);
         }
 #endif
     }
     free(out);
-    /* Movie provenance (#2111, ge_shared.h): an 8888 conversion writes w x h pixels of the picture at
-     * dest. Its rows are the ones the header's plane pointers name, whatever y is, so conversions whose
+    /* Movie provenance (#2111, ge_shared.h): a conversion in one piece writes w x h pixels of the picture
+     * at dest. Its rows are the ones the header's plane pointers name, whatever y is, so conversions whose
      * luma pointers each start 8 bytes a row below the last (ycbcr_luma_at) are strips of one picture;
-     * the 16-bit modes write 32-pixel blocks 64 pixels apart, which is no picture a texture or a
-     * framebuffer shows whole, so they are not noted. */
-    if (ctx->pixelMode == 3) {
+     * 16-bit pieces with gaps between them are no picture a texture or a framebuffer shows whole, so
+     * they are not noted. */
+    if (pieces == 1u) {
         uint64_t caption = csc_slot ? csc_slot->caption : 0;
         if (caption && csc_slot->caption_hash != ycbcr_planes_hash(l.width, l.height)) caption = 0;
         int luma;
@@ -2736,8 +2818,8 @@ uint32_t mpeg_avc_csc(uint32_t mpegAddr, uint32_t buf, uint32_t rangeAddr, uint3
         const SrMovieRows rows = { at, at + (uint32_t)h * 8u, l.height };
         /* A mode-2 picture is not in guest memory: no plane pointer says which of its rows these are, and
          * a conversion always starts at its first row. So it is a picture that no strip extends. */
-        sr_movie_note_strip(ctx->guestAddr, span.first, frameWidth, 3u, (uint32_t)w, (uint32_t)h,
-                            mode2 ? NULL : &rows, caption);
+        sr_movie_note_strip(ctx->guestAddr, span.first, frameWidth, (uint32_t)ctx->pixelMode, (uint32_t)w,
+                            (uint32_t)h, mode2 ? NULL : &rows, caption);
     }
     if (mpeg_log_on()) {
         static int n = 0;
@@ -2880,14 +2962,15 @@ uint32_t mpeg_atrac_decode(uint32_t mpegAddr, uint32_t auAddr, uint32_t bufferAd
 /* sceMpegAvcDecodeStop(mpeg, frameWidth, buffer*, status*): hands over a picture the decoder still
  * owes for an access unit the game took, with status 1; with none owed the status is 0 and no
  * buffer is written (#5854).
- * The measured part: after sceMpegAvcDecodeStopYCbCr had taken the held picture, this call returned
- * 0 with status 0 (PSP-MPEG-001).  The handover is JPCSP-derived, not PSP-measured (jpcsp/jpcsp
+ * Measured with no picture (PSP-MPEG-001) and with one (PSP-MPEG-YCBCR-001, boot 416,
+ * yc-direct-stop). The original handover is JPCSP-derived (jpcsp/jpcsp
  * 00ac4d6daedd89c0492093ae83fb0d3d819af414, src/jpcsp/HLE/modules/sceMpeg.java,
  * sceMpegAvcDecodeStop): the status is the number of pictures and the argument holds the address of
  * the buffer's address, as in sceMpegAvcDecode.  sceMpegAvcDecodeStopYCbCr was measured to do both.
  * One picture is handed over in a call: a second destination is not modeled.
  * As in sceMpegAvcDecodeStopYCbCr the decoder is drained only once the whole stream was fed.  A
- * context on the YCbCr path (ycbcrLag) keeps its held picture for its own calls.
+ * context on the YCbCr path (ycbcrLag) keeps its held picture for its own calls, and one that
+ * sceMpegAvcDecodeStopYCbCr dropped is owed to nobody.
  * An unusable buffer or status address, then a handle no context has, is refused with -1 and
  * nothing is written (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b,
  * Core/HLE/sceMpeg.cpp, sceMpegAvcDecodeStop; PPSSPP-derived, not PSP-measured).  With a picture
@@ -2901,7 +2984,7 @@ uint32_t mpeg_avc_decode_stop(uint32_t mpegAddr, uint32_t frameWidth, uint32_t b
     if (!ctx) return (uint32_t)-1;
     MEM_W32(statusAddr, 0);
 #ifdef SR_MPEG_HOST_DECODER
-    if (!ctx->h264Init || ctx->h264 < 0 || ctx->ycbcrLag || ctx->h264Frames >= ctx->h264Units) return 0;
+    if (!ctx->h264Init || ctx->h264 < 0 || ctx->ycbcrLag || ctx->h264Frames + ctx->ycbcrStale >= ctx->h264Units) return 0;
     uint32_t width, height;
     if (!video_geometry(ctx, frameWidth, &width, &height))
         return mpeg_contract_error("sceMpegAvcDecodeStop", "missing or unsupported stream geometry", SCE_MPEG_ERROR_INVALID_VALUE);
@@ -2916,10 +2999,12 @@ uint32_t mpeg_avc_decode_stop(uint32_t mpegAddr, uint32_t frameWidth, uint32_t b
     target.guest_buffer = buffer;
     target.frame_width = (int)width;
     target.pixel_mode = ctx->pixelMode;
-    if (sr_h264_frame_ex(ctx->h264, ctx->streamEnded, &target, &info) <= 0) {
+    if (mpeg_direct_picture(ctx, ctx->streamEnded, &target, &info) <= 0) {
         if (ctx->streamEnded) mpeg_units_write_off(ctx);   /* drained: no picture will come */
         return 0;
     }
+    ctx->lastPicturePts = mpeg_unit_time_take(ctx, &info);
+    ctx->directLag = 0;
     ctx->h264Frames++;
     ctx->picDelivered++;
     sr_movie_caption_picture(ctx->guestAddr);
@@ -2928,15 +3013,9 @@ uint32_t mpeg_avc_decode_stop(uint32_t mpegAddr, uint32_t frameWidth, uint32_t b
         sr_movie_note_picture(ctx->guestAddr, buffer, width,
                               (uint32_t)(info.delivered_format - SR_H264_PIXEL_5650),
                               (uint32_t)info.width, (uint32_t)info.height);
-    sr_psmf_av_note_video_delivery(buffer, bytes, -1, 0);   /* the call names no access unit */
+    sr_psmf_av_note_video_delivery(buffer, bytes, ctx->lastPicturePts, ctx->lastPicturePts >= 0);
     sr_video_frame_note(buffer, bytes);
     MEM_W32(statusAddr, 1u);
-    static int noted;
-    if (!noted) {
-        noted = 1;
-        fprintf(stderr, "HLE: JPCSP-derived, not PSP-measured: sceMpegAvcDecodeStop hands over the picture "
-                        "the decoder still held\n");
-    }
 #else
     (void)frameWidth;
 #endif
@@ -2978,6 +3057,7 @@ uint32_t mpeg_flush_all_stream(uint32_t mpegAddr) {
     ctx->videoDryAt = ctx->audioDryAt = 0;
     ctx->auPacketsDone = 0;
     ctx->lastAuPts = -1;
+    ctx->directLag = ctx->unitPtsCount = 0;
     /* The clocks start over with the position, or a movie played again has its audio timed after its
      * video by all that was played before (#279).  PPSSPP-derived, not PSP-measured
      * (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b, Core/HW/MediaEngine.cpp): the first
@@ -3023,7 +3103,9 @@ uint32_t mpeg_flush_stream(uint32_t mpegAddr, uint32_t sid) {
 }
 
 /* sceMpegAvcDecodeFlush(mpeg): the video decoder drops the pictures it holds (ycbcr_drop_held, an
- * unmeasured model) and the video timestamp goes back to the stream's start.  The ring is left
+ * unmeasured model) and the video timestamp goes back to the stream's start.  A picture that
+ * sceMpegAvcDecode still owes stays owed: to wait again would put every later picture one call
+ * further behind (not measured).  The ring is left
  * alone.  A guest PSMF player calls this from its start and restart path, not once a frame.
  * Public behaviour reference: PSPSDK pspmpeg.h and PPSSPP Core/HLE/sceMpeg.cpp. */
 uint32_t mpeg_avc_decode_flush(uint32_t mpegAddr) {
@@ -3033,5 +3115,6 @@ uint32_t mpeg_avc_decode_flush(uint32_t mpegAddr) {
     ace_captions_rewind(ctx->guestAddr);
     ctx->videoEnd = 0;
     ycbcr_drop_held(ctx);
+    if (ctx->h264Frames + ctx->ycbcrStale >= ctx->h264Units) ctx->directLag = 0;
     return 0;
 }

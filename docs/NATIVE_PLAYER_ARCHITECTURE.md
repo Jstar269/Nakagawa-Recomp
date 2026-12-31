@@ -151,9 +151,9 @@ The flow below is the complete productization target, not a description of the c
 executable. Today the player opens a native SDL file picker, inspects a selected ISO, runs
 bounded ISO/XB staging for supported inputs, builds a runtime package from the library with
 live stage progress, and launches a validated package ([#487](https://github.com/Jstar269/nakagawa-recomp/pull/487)). The player decrypts the encrypted
-executable and modules of a UMD disc image you own, locally, when it checks the disc ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)); one-click play from an arbitrary ISO without the developer toolchain
-is not built
-([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)).
+executable and modules of a UMD disc image you own, locally, when it checks the disc ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)). The
+Windows release ZIP brings its own build tools. Play without compiling a game on the user's PC is not built,
+and many games still stop at a named limit ([whole library](COMPATIBILITY.md#whole-library)).
 
 1. **Immediate Window Appearance**: The SDL3 window presents the UI before any disc read, indexing or extraction. Its latency is not measured.
 2. **Game Library View**: Displays supported games. If the library has no game, a card says *"Add your first game"* and offers START SETUP WIZARD and CHOOSE A DISC IMAGE; once it has games, the grid ends with an *"Add a disc image you own"* tile.
@@ -198,7 +198,7 @@ is not built
      retail it names each file to supply (`EBOOT.elf`, or the module's own name) with the disc file it is a copy of
      and the per-title folder `titles/<DISC_ID>/decrypted`. The game-found card, the wizard's Verify step and the
      title page show that list with OPEN FOLDER and CHECK AGAIN, which checks the same disc again without a new
-     import ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)); the title page's check also runs again
+     import; the title page's check also runs again
      by itself when a listed file appears or changes. The disc check decrypts local copies with
      the built-in tables (#1494) and reads no user-supplied or console key; the staging step itself
      does not decrypt.
@@ -239,8 +239,12 @@ A game that already has a package is built again only from an image that holds t
 records. They are hashed in full on a worker of `src/player/main.c`, as the first part of the build session
 (`PackageBuildSession.checking_disc`), so Cancel, the queue's Pause and the refusal of a second build are the build's
 own ([#6154](https://github.com/Jstar269/nakagawa-recomp/issues/6154)). When several images share the disc ID, the same
-worker finds the one a **Rebuild all** entry was built from. Its answer names the session, the package variant and the
-image; one that nothing waits for any more starts no build (`player_app_build_disc_check_finish`).
+worker finds the one a **Rebuild all** entry was built from. It checks the chosen image's program and modules against
+the player's decrypted copies. Its answer names the session, package variant and image. A late answer starts no build
+(`player_app_build_disc_check_finish`).
+
+Cancel ends the request at once. If a network drive stops answering, the read still holds the one worker.
+Later rebuilds show **Checking the disc** until the drive answers.
 
 ### Transactional Integrity
 
@@ -293,9 +297,17 @@ The native player provides a dedicated Controller Settings screen (`VIEW_CONTROL
 
 ### 6.2 Xbox controllers on Windows
 
-The player and the game use SDL's default route for Xbox pads on Windows, XInput. It has no Share button and no
-paddles, and it reports the driver's stand-in ID (`045e:02ff`) for an Xbox Elite Series 2, so Settings cannot name the
-pad ([#4312](https://github.com/Jstar269/nakagawa-recomp/issues/4312)) and its paddles cannot be bound
+The player and the game use SDL's default route for Xbox pads on Windows, XInput. It can report the same ID
+(`045e:02ff`) for several models. When SDL gives only a family name or no name with that ID, the launcher checks
+Windows.Gaming.Input ([#4312](https://github.com/Jstar269/nakagawa-recomp/issues/4312)). It uses the listed ID only
+when SDL sees one pad and the complete Windows list has one Microsoft controller. An Elite Series 2 ID gives
+**Xbox Elite Series 2** in Settings and the log. The ID cannot tell a Core from the full pad.
+
+Windows can take time to list the pad. The launcher keeps the factory open and checks again once a second for up to
+five seconds while the ID is unknown. It checks again when a pad joins or leaves. If the match is unclear, SDL's
+name stays. The lookup changes only the label.
+
+XInput has no Share button or paddles, so they cannot be bound
 ([#4985](https://github.com/Jstar269/nakagawa-recomp/issues/4985)). No other route is a setting, because none gives the
 paddles and keeps the Guide button. The IDs were read from one Elite Series 2 on a USB cable. The other columns come
 from the source of SDL 3.4.22 and from the MSYS2 `SDL3.dll` that `assets/prereq_manifest.json` pins:

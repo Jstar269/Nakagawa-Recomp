@@ -25,7 +25,7 @@
 #endif
 
 #if defined(_WIN32) || defined(_WIN64)
-#include <windows.h>
+#include "nk_win32_path.h"
 #include <fcntl.h>
 #include <io.h>
 #endif
@@ -68,8 +68,7 @@ static FILE *xb_fopen_shared_read(const char *path) {
 #if defined(_WIN32) || defined(_WIN64)
     WCHAR wpath[32768];
     if (!path ||
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wpath,
-                            (int)(sizeof(wpath) / sizeof(wpath[0]))) <= 0) {
+        !nk_win32_path(path, wpath, 32768)) {
         return NULL;
     }
     HANDLE handle = CreateFileW(wpath, GENERIC_READ,

@@ -84,11 +84,9 @@ VERIFICATION_COLUMNS = (disc_verify.VERIFIED_RETAIL, disc_verify.MODIFIED, disc_
                         disc_verify.NOT_CHECKED)
 BUILD_FAILURES = frozenset({"BUILD_FAILED", "TIMED_OUT", "NO_REPORT"})
 NOT_RUN_YET = frozenset({"PENDING", "RUNNING"})
-# The issue that owns each named cause. A cause not listed belongs to the end-to-end
-# ISO-to-play work (#308); compile memory and time belong to the bounded-compile work, and
-# instructions the generated code does not cover to the VFPU coverage work.
-CAUSE_ISSUES = {"COMPILE_FAILED": 1730, "TITLE_TIME_BUDGET": 1730, "UNSUPPORTED_INSTRUCTION": 326}
-DEFAULT_CAUSE_ISSUE = 308
+# The open issue that has a named cause: the list of missing system functions, and the work on
+# instructions the generated code does not cover. The other causes have no issue of their own.
+CAUSE_ISSUES = {"UNSUPPORTED_IMPORT": 6266, "UNSUPPORTED_INSTRUCTION": 326}
 # A cause name outside the failure-code taxonomy is never printed: it is counted as this.
 OTHER_CAUSE = "OTHER"
 NO_CAUSE = "NONE"
@@ -209,7 +207,7 @@ def summarize(manifest: dict[str, Any], codes: frozenset[str] | None = None) -> 
                   for tier in MEASURED_TIERS},
         "causes": [
             {"tier": tier, "cause": cause, "discs": count,
-             "issue": CAUSE_ISSUES.get(cause, DEFAULT_CAUSE_ISSUE)}
+             "issue": CAUSE_ISSUES.get(cause)}
             for (tier, cause), count in sorted(causes.items(),
                                                key=lambda item: (TIERS.index(item[0][0]),
                                                                  -item[1], item[0][1]))
@@ -239,7 +237,7 @@ def _number(value: int) -> str:
 def _settings_sentence(settings: list[dict[str, Any]]) -> str:
     if not settings:
         return "No disc was counted."
-    parts = []
+    parts: list[str] = []
     for row in settings:
         budget = (f"a {row['title_timeout_seconds']} s time budget per disc"
                   if type(row["title_timeout_seconds"]) is int else "an unrecorded time budget")
@@ -253,6 +251,11 @@ def _settings_sentence(settings: list[dict[str, Any]]) -> str:
         # The count is every disc run with these settings, whatever its outcome: "built" would
         # count the ones in Does not build as built too (#4090).
         noun = "disc" if row["discs"] == 1 else "discs"
+        if not row["source_commit"] and not decrypt and "unrecorded" in budget and "unrecorded" in launch:
+            which = "of them" if not parts else "other disc" if row["discs"] == 1 else "other discs"
+            parts.append(f"for {_number(row['discs'])} {which}, the Nakagawa version, the time limit and the "
+                         "launch time weren't recorded")
+            continue
         parts.append(f"{_number(row['discs'])} {noun} run at {commit}, with {budget} and {launch}"
                      f"{decrypt}")
     sentence = "; ".join(parts) + "."
@@ -324,7 +327,7 @@ def render_markdown(summary: dict[str, Any], date: str) -> str:
         name = {NO_CAUSE: "none named", OTHER_CAUSE: "other"}.get(cause, f"`{cause}`")
         if cause in CAUSE_NOTES:
             name += f" ({CAUSE_NOTES[cause]})"
-        issue = f"[#{row['issue']}]({ISSUE_URL.format(row['issue'])})"
+        issue = f"[#{row['issue']}]({ISSUE_URL.format(row['issue'])})" if row["issue"] else "none"
         lines.append(f"| {TIER_LABELS[row['tier']]} | {name} | {_number(row['discs'])} | {issue} |")
     lines += ["", DOC_END]
     return "\n".join(lines) + "\n"
@@ -375,7 +378,7 @@ def template_words() -> frozenset[str]:
                                                                     "failure_class": cause},
              "run_settings": settings, "verification": {"tier": tier}}
             for outcome, frames in (("BUILT", 1), ("BUILT", 0), ("BUILD_FAILED", 0))
-            for cause in ("LAUNCH_TIMEOUT", "NOT_A_CODE", None)
+            for cause in ("LAUNCH_TIMEOUT", *CAUSE_ISSUES, "NOT_A_CODE", None)
             for settings in ({}, {"title_timeout_seconds": 1, "launch_timeout_seconds": 1,
                                   "source_commit": "0" * 40})
             for tier in VERIFICATION_COLUMNS

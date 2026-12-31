@@ -93,16 +93,15 @@ See [`LLE_FIDELITY_ARCHITECTURE.md`](LLE_FIDELITY_ARCHITECTURE.md) for the fidel
 The project intends to:
 
 - keep publishing Windows releases with build provenance attestations, as v0.0.1 (2026-10-28) and v0.0.2 did;
-- broaden title support through generic fixes rather than per-title patches
-  ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). PAC-MAN Championship Edition reaches
+- broaden title support through generic fixes rather than per-title patches. PAC-MAN Championship Edition reaches
   its menu, plays a stage, and saves, closes and resumes in the native player with no title-specific branch
   or HLE override ([#1126](https://github.com/Jstar269/nakagawa-recomp/issues/1126), met 2026-10-28);
 - extend the [title qualification route](TITLE_TESTING.md) past boot, so menus, gameplay, saving, loading, movies,
   rendering and recovery are each reported, and a stage that was not proven reads `NOT_RUN`, `BLOCKED` or `SKIP`.
   Retail titles stay local-only: a run on a user's own game is recorded outside the public tree, and only a
   public-safe summary is published;
-- deliver one-click play from a PSP ISO the user owns, without the developer toolchain
-  ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)), within the lawful-input and fail-closed rules;
+- deliver one-click play from a PSP ISO the user owns, without the developer toolchain, within the lawful-input
+  and fail-closed rules;
 - move more of the runtime from high-level emulation to low-level emulation, measured against a physical PSP;
 - take the Linux and Android player builds, which are Experimental in v0.1.0, to full support ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306),
   [#360](https://github.com/Jstar269/nakagawa-recomp/issues/360); see [LINUX_DEVELOPMENT.md](LINUX_DEVELOPMENT.md) and

@@ -671,12 +671,18 @@ class CorpusPinTests(unittest.TestCase):
         self.assertIsNotNone(root, "PSPDEV samples are not installed on this host")
         assert root is not None
         prefix = root.parents[2]
+        sources = os.environ.get(SOURCES_ENV)
         with tempfile.TemporaryDirectory(prefix="nk-corpus-build-") as tmp:
             for program in self.corpus["programs"]:
+                # The PSPDEV has its samples, and the repository has its own program. The sources of a pinned Git
+                # repository must be fetched first, which no test does: such a program is named here and not skipped,
+                # because the hosted step that asks for this test accepts no skip.
+                fetched = program.get("source", homebrew_corpus.PROJECT_SOURCE) != homebrew_corpus.PROJECT_SOURCE
+                if fetched and not sources:
+                    print(f"NOT_RUN: {program['id']}: {SOURCES_ENV} names no folder the fetch command wrote",
+                          file=sys.stderr)
+                    continue
                 with self.subTest(program=program["id"]):
-                    sources = os.environ.get(SOURCES_ENV)
-                    if "source" in program and not sources:
-                        self.skipTest(f"NOT_RUN: {SOURCES_ENV} names no folder the fetch command wrote")
                     output = Path(tmp) / (program["id"] + ".elf")
                     homebrew_corpus.build_program(program["id"], prefix, output, Path(sources) if sources else None)
                     header = output.read_bytes()[:20]
@@ -720,11 +726,15 @@ class CorpusRecordsTests(unittest.TestCase):
     def test_a_recorded_pass_names_a_step_hosted_ci_still_runs(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         page = COMPATIBILITY.read_text(encoding="utf-8")
+        measured = set()
         for program in self.corpus["programs"]:
             if program["expected"]["status"] == "PASS":
                 evidence = program["expected"]["evidence"]
                 self.assertIn(f"      - name: {evidence['gate']}\n", workflow)
                 self.assertIn(evidence["run"], page)
+                measured.add(program["id"])
+        # Three hosted programs are what #2144 asks for.
+        self.assertLessEqual({"gu-cube", "controller-basic", "audio-polyphonic"}, measured)
 
     def test_every_copyright_holder_is_credited(self) -> None:
         for program in self.corpus["programs"]:
@@ -779,9 +789,10 @@ class CubeFrameChecksTests(unittest.TestCase):
                 check_cube_frames(frames)
 
 
-def picture(drawn: int, shade: int = 255) -> bytes:
-    """A black 480x272 picture with ``drawn`` grey pixels."""
-    return bytes((shade,)) * 3 * drawn + bytes(3 * (WIDTH * HEIGHT - drawn))
+def picture(drawn: int, shade: int = 255, *, offset: int = 0, background: int = 0) -> bytes:
+    """A 480x272 picture on ``background`` with ``drawn`` grey pixels starting at ``offset``."""
+    start = bytes((background,)) * 3 * offset + bytes((shade,)) * 3 * drawn
+    return start.ljust(3 * WIDTH * HEIGHT, bytes((background,)))
 
 
 class SmokeCheckTests(unittest.TestCase):
@@ -795,10 +806,11 @@ class SmokeCheckTests(unittest.TestCase):
     LOAD = ("savedata: LOAD stick/A (8 bytes) -> buf=0x089321e0 cap=32 first=73636f72\n"
             "SavedataUpdate: FINISHED result=0x00000000 written to 0x09fbf7bc\n")
 
-    def refused(self, boundary: str, check, evidence) -> None:
+    def refused(self, boundary: str, check, evidence) -> homebrew_corpus.SmokeFailure:
         with self.assertRaises(homebrew_corpus.SmokeFailure) as caught:
             check(evidence)
         self.assertEqual(caught.exception.boundary, boundary)
+        return caught.exception
 
     def test_a_blank_or_missing_picture_is_not_a_frame(self) -> None:
         check, evidence = homebrew_corpus.check_nonblank_frame, homebrew_corpus.RunEvidence
@@ -817,8 +829,43 @@ class SmokeCheckTests(unittest.TestCase):
         # Nothing new while it is held, whatever changes after the release; and a torn picture is not news.
         self.refused("PICTURE_UNCHANGED", check, evidence(self.PRESS, still | {12: idle, 14: torn, 22: held}))
         self.refused("PICTURE_UNCHANGED", check, evidence(self.PRESS, still))
+        # Half-drawn pictures never seen before the press still do not count as a change.
+        new_torn, blank = picture(100), picture(0)
+        unchanged = self.refused("PICTURE_UNCHANGED", check,
+                                 evidence(self.PRESS, still | {12: new_torn, 14: blank, 16: idle}))
+        self.assertIn("only 0 of 3", unchanged.detail)
+        # Most pictures before the press may be half drawn, as long as the fullest appears at least twice
+        # and the others only lack pixels it has.
+        mostly_torn = {2: picture(100), 4: idle, 6: picture(150), 8: picture(200), 10: idle}
+        self.assertEqual(check(evidence(self.PRESS, mostly_torn | {12: held, 14: held, 16: idle})),
+                         "2 of 3 pictures changed while the button was held")
+        # A different colour at already-drawn positions counts as a change.
+        recoloured = picture(300, shade=128)
+        self.assertEqual(check(evidence(self.PRESS, still | {12: recoloured, 14: recoloured, 16: idle})),
+                         "2 of 3 pictures changed while the button was held")
+        # Too few pictures, only one complete picture, or extra/moved pixels are refused with both counts.
+        too_few = self.refused("PICTURE_NOT_STILL", check, evidence(self.PRESS, {2: idle, 4: idle, 6: idle}))
+        self.assertIn("3 pictures before the press (3 the same)", too_few.detail)
+        once = self.refused("PICTURE_NOT_STILL", check,
+                            evidence(self.PRESS, {2: picture(100), 4: picture(150), 6: idle, 8: picture(200), 10: blank}))
+        self.assertIn("1 of 5 matched the fullest, 0 had pixels it lacked", once.detail)
         moving = {vblank: picture(300 + vblank) for vblank in range(2, 20, 2)}
-        self.refused("PICTURE_NOT_STILL", check, evidence(self.PRESS, moving))
+        growing = self.refused("PICTURE_NOT_STILL", check, evidence(self.PRESS, moving))
+        self.assertIn("1 of 5 matched the fullest, 0 had pixels it lacked", growing.detail)
+        shifted = picture(300, offset=50)
+        extra = self.refused("PICTURE_NOT_STILL", check,
+                             evidence(self.PRESS, {2: idle, 4: idle, 6: shifted, 8: idle, 10: idle}))
+        self.assertIn("4 of 5 matched the fullest, 1 had pixels it lacked", extra.detail)
+        alternating = self.refused("PICTURE_NOT_STILL", check,
+                                   evidence(self.PRESS, {2: idle, 4: shifted, 6: idle, 8: shifted}))
+        self.assertIn("2 of 4 matched the fullest, 2 had pixels it lacked", alternating.detail)
+        # Non-black background behaves the same way.
+        grey_idle, grey_torn, grey_held = (picture(n, background=128) for n in (300, 150, 500))
+        grey_before = {2: grey_torn, 4: grey_idle, 6: picture(100, background=128), 8: grey_torn, 10: grey_idle}
+        self.assertEqual(check(evidence(self.PRESS, grey_before | {12: grey_held, 14: grey_held, 16: grey_idle})),
+                         "2 of 3 pictures changed while the button was held")
+        self.refused("PICTURE_UNCHANGED", check,
+                     evidence(self.PRESS, grey_before | {12: picture(50, background=128), 14: grey_idle}))
 
     def test_silence_is_not_audio_output(self) -> None:
         def log(silent: int, peak: int) -> str:

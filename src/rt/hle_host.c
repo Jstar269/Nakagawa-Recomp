@@ -475,7 +475,7 @@ int sr_ensure_directory_utf8(const char *path) {
 FILE *ms0_fopen_existence_utf8(const char *host_path, const wchar_t *mode,
                                       Ms0OpenExistence existence) {
     if (!host_path || !mode || !mode[0]) return NULL;
-    wchar_t canonical[MAX_PATH * 2];
+    wchar_t canonical[SR_VFS_WIDE_CAP];
     if (!sr_vfs_canonical_root(sr_ms0_root(), canonical,
                                sizeof(canonical) / sizeof(wchar_t)))
         return NULL;

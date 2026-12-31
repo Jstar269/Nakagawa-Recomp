@@ -26,6 +26,20 @@
 
 static DWORD flush_error;
 
+/* #5109: Steam's flag at the first question decides for the whole process. */
+static void test_device_form(void) {
+    assert(_putenv_s("SteamDeck", "1") == 0);
+    assert(nk_platform_device_form() == NK_DEVICE_HANDHELD);
+    assert(_putenv_s("SteamDeck", "0") == 0);
+    assert(nk_platform_device_form() == NK_DEVICE_HANDHELD);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
+    nk_platform_test_set_device_form(NK_DEVICE_TV);
+    assert(nk_platform_device_form() == NK_DEVICE_TV);
+    nk_platform_test_set_device_form(-1);
+    assert(nk_platform_device_form() == NK_DEVICE_HANDHELD);
+#endif
+}
+
 static int __stdcall flush_fails(void *handle) {
     (void)handle;
     SetLastError(flush_error);
@@ -341,6 +355,8 @@ int main(int argc, char *argv[]) {
     printf("[PROCESS_TEST] Starting Windows CreateProcessW argv quoting & env tests...\n");
 
 #if defined(_WIN32) || defined(_WIN64)
+    test_device_form();
+    if (argc == 2 && strcmp(argv[1], "--device-form") == 0) return 0;
     test_directory_sync();
     test_directory_flush_errors();
     if (argc == 2 && strcmp(argv[1], "--directory-sync") == 0) return 0;

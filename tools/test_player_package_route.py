@@ -65,6 +65,7 @@ import scratch_dir  # noqa: E402
 from test_build_truth import _class_scratch_build_root  # noqa: E402
 from test_relocated_clone import copy_tracked_tree  # noqa: E402
 from test_nk_core import launcher_c_source, launcher_english_catalog  # noqa: E402
+from test_package_notices import synthetic_pe  # noqa: E402
 from nk_core import package_cache  # noqa: E402
 from nk_core import prereq_fetcher  # noqa: E402
 from nk_core import report_bundle  # noqa: E402
@@ -375,9 +376,6 @@ def release_layout_problems(release: Path, manifest: Path, path_value: str) -> l
         prereq_fetcher.verify_bundle(manifest, prereqs)
     except prereq_fetcher.PrerequisiteFetchError as error:
         problems.append(str(error))
-    problems.extend(f"RELEASE_BUNDLE_PROGRAM_MISSING: prereqs/{program}"
-                    for program in prereq_fetcher.BUNDLE_REQUIRED_FILES
-                    if not (prereqs / program).is_file())
     bundle = prereqs.resolve()
     for entry in filter(None, path_value.split(os.pathsep)):
         folder = Path(entry)
@@ -1064,7 +1062,8 @@ class TestReleaseLayoutRules(unittest.TestCase):
     Each case breaks one rule of a layout that passes and checks that the problem names it.
     """
 
-    PROGRAMS = ("ucrt64/bin/gcc.exe", "ucrt64/bin/mingw32-make.exe")
+    PROGRAMS = tuple(path.removeprefix("msys64/").replace("*", "1.0")
+                     for path in prereq_fetcher.BUNDLE_REQUIRED_FILES if path.startswith("msys64/"))
 
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory(prefix="nk-release-layout-")
@@ -1080,8 +1079,9 @@ class TestReleaseLayoutRules(unittest.TestCase):
         cache = base / "cache"
         toolchain = io.BytesIO()
         with tarfile.open(fileobj=toolchain, mode="w:gz") as archive:
-            for member in programs:
-                data = f"synthetic {member}\n".encode()
+            for member in (".PKGINFO", *programs):
+                data = (b"pkgname = toolchain\npkgver = 1.0\n" if member == ".PKGINFO"
+                        else synthetic_pe() if member.endswith((".exe", ".dll")) else f"synthetic {member}\n".encode())
                 info = tarfile.TarInfo(member)
                 info.size = len(data)
                 archive.addfile(info, io.BytesIO(data))
@@ -1150,16 +1150,16 @@ class TestReleaseLayoutRules(unittest.TestCase):
         self.assertIn("BUNDLE_INVALID: msys64/ucrt64/bin/mingw32-make.exe is missing.", self.problems())
 
     def test_a_bundle_staged_from_another_manifest_is_refused(self) -> None:
-        other = self.write_manifest("other", ("ucrt64/bin/gcc.exe", "ucrt64/bin/mingw32-make.exe",
-                                              "ucrt64/bin/ld.exe"))
+        other = self.write_manifest("other", (*self.PROGRAMS, "ucrt64/share/licenses/other/COPYING"))
         self.assertEqual(self.problems(manifest=other),
                          ["BUNDLE_INVALID: the bundle was staged from a different manifest."])
 
     def test_a_bundle_without_a_program_build_package_runs_is_refused(self) -> None:
-        manifest = self.write_manifest("no-make", ("ucrt64/bin/gcc.exe",))
+        manifest = self.write_manifest("no-make", tuple(program for program in self.PROGRAMS
+                                                        if not program.endswith("/mingw32-make.exe")))
         release = self.lay_out("release-no-make", manifest)
         self.assertEqual(self.problems(release, manifest),
-                         ["RELEASE_BUNDLE_PROGRAM_MISSING: prereqs/msys64/ucrt64/bin/mingw32-make.exe"])
+                         ["BUNDLE_INCOMPLETE: the bundle does not hold msys64/ucrt64/bin/mingw32-make.exe."])
 
     def test_a_toolchain_outside_the_bundle_on_path_is_refused(self) -> None:
         outside = self.root / "msys64" / "ucrt64" / "bin"
@@ -1309,18 +1309,17 @@ class TestReleaseDocumentation(unittest.TestCase):
 
         self.assertIn("PAC-MAN Championship Edition", glance)
         self.assertIn("#556", glance)
-        self.assertIn("#308", glance)
         for text in (readme, glance):
             self.assertNotIn("#285", text)
-        # #308 is stated as the current limit, not as coming work (no teasers in the README or in
-        # the table it links to): the row for any other game says where those games stand today
-        # and cites #308 itself.
+            self.assertNotIn("/issues/308)", text)  # closed; #6242 took its links out
+        # No teasers in the README or in the table it links to: the row for any other game says
+        # where those games stand today and links the counts of the whole library.
         other_games = [line for line in glance.splitlines() if line.startswith("| Any other PSP game |")]
         self.assertEqual(len(other_games), 1,
                          "docs/COMPATIBILITY.md, At a glance, needs exactly one 'Any other PSP game' row")
         self.assertIn("usually names what stops it", other_games[0])
         self.assertIn("Most are untested or have had only a first launch with no input", other_games[0])
-        self.assertIn("/issues/308)", other_games[0])
+        self.assertIn("(#whole-library)", other_games[0])
         for text in (readme, glance, quick_start):
             self.assertNotIn("in the works", text.lower())
         self.assertIn("START SETUP WIZARD", quick_start)
@@ -2439,6 +2438,157 @@ class TestPlayerPackageRoute(unittest.TestCase):
         discovered = completed.stdout.partition("path=")[2].strip()
         self.assertEqual(Path(discovered).resolve(), cli.resolve())
 
+    def require_harness(self) -> None:
+        """Only the harness, for a test that needs no player, SDL3 or title build."""
+        make_name = "mingw32-make" if os.name == "nt" else "make"
+        missing = [name for name in (make_name, "gcc") if not shutil.which(name)]
+        if missing:
+            self.skipTest("NOT_RUN: building the harness requires " + ", ".join(missing) + " on PATH")
+        if not self.harness.is_file():
+            built = subprocess.run(
+                [make_name, "--no-print-directory", f"-j{route_make_jobs()}", "CC=gcc", "package-builder-test-bin",
+                 f"BUILD_ROOT={self.binary_dir.as_posix()}"], cwd=ROOT, capture_output=True, text=True)
+            self.assertTrue(self.harness.is_file(), (built.stdout + built.stderr)[-4000:])
+
+    def whole_stage(self) -> Path:
+        """A release layout of the committed tree, with the assets that bin/ alone holds (#5987)."""
+        import stage_install
+        import stage_runtime_dlls
+
+        stage: Path = self.root / "stage"
+        stage_install.export_source(ROOT, stage / "source")
+        stage_runtime_dlls.stage_runtime_dlls(stage / "bin", roots=[], search_dirs=[], env={}, notices=False,
+                                              include_ui_fonts=True, repo_root=stage / "source")
+        self.assertGreater(stage_install.keep_assets_once(stage), 0)
+        return stage
+
+    def pack_release(self, stage: Path, release: Path) -> Path:
+        """Unpack into ``release`` what the Windows ZIP of ``stage`` holds (#4266), as Explorer would. Returns
+        the folder the player then unpacks the tools into, in this test's data folder."""
+        import stage_install
+
+        files = [(path.relative_to(stage).as_posix(), path) for path in sorted(stage.rglob("*")) if path.is_file()]
+        # Fast: how small the archives get is not this test's to check.
+        with patch.object(stage_install, "ZIP_COMPRESS_LEVEL", 1):
+            contents = stage_install._packed_contents(stage, files, (2026, 1, 1, 0, 0, 0))
+        for name, content in contents.items():
+            path = release / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(content, bytes):
+                path.write_bytes(content)
+            else:
+                shutil.copyfile(content, path)
+        listed = (release / "prereqs" / "unpack-list.txt").read_bytes()
+        unpacked: Path = self.user_root / "tools" / hashlib.sha256(listed).hexdigest()[:12]
+        return unpacked
+
+    def test_the_players_unpacking_gives_back_the_whole_source_and_tools(self):
+        """The packer's ZIP and the player's own unpacking agree on the real source tree (#4266).
+
+        The packer deflates both archives and lists every file; the player checks each against the list. What comes
+        out is the stage's source/ and prereqs/, byte for byte, with the assets bin/ holds alone at their place, and
+        the build identity the list names is the one the player computes from the unpacked tree.
+        """
+        self.require_harness()
+        stage = self.whole_stage()
+        whole = {path.relative_to(stage).as_posix(): path.read_bytes()
+                 for path in (stage / "source").rglob("*") if path.is_file()}
+        committed = subprocess.run(["git", "ls-tree", "-r", "-z", "--name-only", "HEAD", "assets"], cwd=ROOT,
+                                   capture_output=True, text=True, check=True).stdout.split("\0")
+        whole.update({f"source/{name}": (stage / "bin" / name).read_bytes() for name in committed
+                      if name and f"source/{name}" not in whole})
+        tools = {"prereqs/bundle-inventory.txt": b"synthetic\n", "prereqs/installed.json": b"{}\n",
+                 "prereqs/python/python.exe": bytes(range(256)) * 700, "prereqs/python/empty.txt": b"",
+                 "prereqs/notices/a/COPYING": b"synthetic licence\n"}
+        for name, data in tools.items():
+            (stage / name).parent.mkdir(parents=True, exist_ok=True)
+            (stage / name).write_bytes(data)
+        release = self.root / "a release"
+        unpacked = self.pack_release(stage, release)
+        self.assertFalse((release / "source" / "tools" / "nk_cli.py").exists())
+        for _again in range(2):
+            run = subprocess.run([str(self.harness), "--unpack-tools", str(release / "bin"), str(self.user_root)],
+                                 cwd=self.root, capture_output=True, text=True, timeout=300)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("PACKAGE_UNPACK_ROUTE status=PASS", run.stdout)
+            root = Path(re.search(r"^PACKAGE_UNPACK_ROUTE state=2 root=(.+)$", run.stdout, re.M)[1])
+            self.assertEqual(root.resolve(), (unpacked / "source").resolve())
+        self.assertNotIn("bytes=", run.stdout, "the second run unpacked again")
+        found = {path.relative_to(unpacked).as_posix(): path.read_bytes()
+                 for path in unpacked.rglob("*") if path.is_file()}
+        self.assertEqual(sorted(found), sorted({**whole, **tools}))
+        self.assertEqual([name for name, data in found.items() if data != {**whole, **tools}[name]], [])
+
+    def test_a_packed_copy_unpacks_behind_its_card_and_goes_on_by_itself(self):
+        """The launcher's own loop on a packed copy (#4266): BUILD GAME opens the progress card, Cancel ends it
+        and leaves nothing, the next try builds by itself, and the report page waits for the tools and then opens.
+
+        A Linux player on a Windows-shaped copy: its prereqs/ holds no program, so the build takes this system's.
+        No game starts, so the launcher draws without a display, as in tests/native/test_player_ui.py.
+        """
+        import package_notices
+        import stage_runtime_dlls
+
+        if not sys.platform.startswith("linux"):
+            self.skipTest("NOT_RUN: this packed copy is for a Linux player")
+        missing = [name for name in ("make", "gcc", "git", "pkg-config") if not shutil.which(name)]
+        if missing or subprocess.run(["pkg-config", "--exists", "sdl3", "sdl3-ttf"], check=False).returncode:
+            self.skipTest("NOT_RUN: the launcher needs " + (", ".join(missing) or "SDL3 and SDL3_ttf") + " to build")
+        player = self.binary_dir / "nakagawa_player_ui_test"
+        environment = {name: value for name, value in os.environ.items()
+                       if not name.startswith(("NK_", "NAKAGAWA_", "SR_"))
+                       and name not in ("MAKEFLAGS", "GNUMAKEFLAGS", "MFLAGS", "MAKEFILES")}
+        environment.update(PYTHON=os.environ.get("PYTHON") or sys.executable, NK_BUILD_ROOT=str(self.root / "b"),
+                           SR_WINDOW_HIDDEN="1", SDL_VIDEODRIVER="dummy", SDL_RENDER_DRIVER="software",
+                           SDL_AUDIO_DRIVER="dummy")
+        for kind in ("CACHE", "CONFIG", "DATA", "STATE"):
+            environment[f"XDG_{kind}_HOME"] = str(self.root / f"xdg-{kind.lower()}")
+        built = subprocess.run(["make", "--no-print-directory", f"-j{route_make_jobs()}", "CC=gcc",
+                                f"BUILD_ROOT={self.binary_dir}", str(player)],
+                               cwd=ROOT, env=environment, text=True, capture_output=True, timeout=600)
+        self.assertEqual(built.returncode, 0, (built.stdout + built.stderr)[-6000:])
+        release = self.root / "a release"
+        unpacked = self.pack_release(self.whole_stage(), release)
+        shutil.copy2(player, release / "bin" / player.name)
+        # As in a release: the player's own files, listed. What this one loads comes from the system.
+        loads = frozenset(name.lower() for name in package_notices.get_binary_imports(player))
+        stage_runtime_dlls.write_runtime_manifest(release / "bin", host_libraries=loads)
+        elf = fixed_address_exec_elf(align_executable(display_smoke_generator.build_prx(FRAMES, double_buffer=True)),
+                                     LOW_FIXED_ADDRESS_BASE)
+        iso = self.root / "display-smoke.iso"
+        create_test_iso_with_executables(iso, elf, disc_id=DISC_ID, title="Synthetic Display Smoke")
+
+        def play(*options: str, actions: tuple[str, ...]) -> str:
+            run = subprocess.run(
+                [str(release / "bin" / player.name), "--empty", f"--user-data-root={self.user_root}",
+                 f"--runtime-root={self.user_root}", *options, f"--ui-test-events={';'.join(actions)}",
+                 f"--ui-test-screenshot={self.root / 'screen.bmp'}"],
+                cwd=self.root, env=environment, text=True, capture_output=True, timeout=240)
+            self.assertEqual(run.returncode, 0, (run.stdout + run.stderr)[-4000:])
+            return run.stdout
+
+        # The report page: the card, Cancel back to Settings with nothing left, then the page by itself.
+        card = "WAIT_VIEW=prereq_progress,10000"
+        play("--view=problem-report", actions=(card, "KEY_ESCAPE", "WAIT_VIEW=settings,10000"))
+        self.assertEqual(list((self.user_root / "tools").iterdir()), [])
+        shown = play("--view=problem-report", actions=(card, "WAIT_VIEW=problem_report,60000", "WAIT_REPORT=2|5|6,60000"))
+        self.assertIn("problem_report=2 ", shown)
+        self.assertEqual([path.name for path in (self.user_root / "tools").iterdir()], [unpacked.name])
+
+        # BUILD GAME: the same card; closing the window in the middle leaves nothing either. The added game's page
+        # opens by itself. Its button works once the disc and the package were checked, and one press is enough:
+        # the next one would be the card's Cancel.
+        shutil.rmtree(unpacked)
+        add = ("WAIT_VIEW=experimental,20000", "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_VIEW=library,20000",
+               "WAIT_DISC_CHECK=30000", "WAIT_MS=200", "KEY_RETURN", card)
+        play(f"--iso={iso}", actions=add)
+        self.assertEqual(list((self.user_root / "tools").iterdir()), [])
+        play(f"--iso={iso}", actions=(*add, "KEY_ESCAPE", "WAIT_VIEW=library,10000", "WAIT_LAID_OUT=5000", "KEY_RETURN",
+                                      card, "WAIT_VIEW=building_package,60000", "WAIT_LAID_OUT=5000", "WAIT_MS=1500"))
+        self.assertTrue((unpacked / "source" / "tools" / "nk_cli.py").is_file())
+        log = (self.user_root / "logs" / f"build_{DISC_ID}.log").read_text(encoding="utf-8", errors="replace")
+        self.assertIn(f"Checking {DISC_ID}", log)
+
     def _isolated_profile_env(self) -> dict[str, str]:
         """Per-test profile environment whose Windows PowerShell cache stays inside self.root."""
         userprofile = self.root / "userprofile"
@@ -2763,17 +2913,20 @@ class TestPlayerPackageRoute(unittest.TestCase):
         """A build --prepare starts and that fails stops with code 4, naming the stage it
         stopped at and its log, with no package and no PASS line (#3183 review, #3299)."""
         self.skip_if_toolchain_unavailable()
-        failure_message = "Synthetic build failure for --prepare exit-4 test."
+        disc = self.showcase_disc("showcase-build.iso")
+        for stage in ("preflight", "extract", "compile", "package"):
+            with self.subTest(stage=stage):
+                self.check_prepare_failure(disc, stage)
+
+    def check_prepare_failure(self, disc: Path, stage: str) -> None:
+        failure_message = f"The test build failed during {stage}."
         failing_root = write_failing_prepare_cli(
-            self.root / "failing-prepare-install",
-            stage="compile",
+            self.root / f"failing-prepare-{stage}",
+            stage=stage,
             exit_code=7,
             message=failure_message,
         )
-        completed = self.run_prepare_build(
-            self.showcase_disc("showcase-build.iso"),
-            install_root=failing_root,
-        )
+        completed = self.run_prepare_build(disc, install_root=failing_root)
         output = completed.stdout + completed.stderr
         self.assertEqual(completed.returncode, 4, output)
         self.assertIn("STAGING_RESULT status=PASS", completed.stdout)
@@ -2782,10 +2935,9 @@ class TestPlayerPackageRoute(unittest.TestCase):
                            r"stage=(\S+) exit=(-?\d+)$", completed.stdout, re.M)
         self.assertIsNotNone(failed, output)
         assert failed is not None
-        self.assertEqual(failed.group(1), "compile", output)
+        self.assertEqual(failed.group(1), stage, output)
         self.assertEqual(failed.group(2), "7", output)
-        self.assertIn("[PLAYER] The build stopped", completed.stderr)
-        self.assertIn(failure_message, completed.stderr)
+        self.assertIn(f"[PLAYER] The build stopped: {failure_message}", completed.stderr)
         self.assertIn("Its log: ", completed.stderr)
         self.assertNotIn("PREPARE_RESULT status=PASS", completed.stdout)
         self.assert_prepare_progress(completed.stdout)
@@ -2794,27 +2946,36 @@ class TestPlayerPackageRoute(unittest.TestCase):
     def test_release_zip_builds_a_title_with_only_its_own_prereqs(self):
         """A release ZIP's layout builds a title with the tools its prereqs/ carries (#3458).
 
-        bin/, source/ and the prereqs/ folder the release stages sit side by side as the ZIP
-        extracts, and the player's BUILD PACKAGE route builds with only the bundle's UCRT64
-        bin and Python and the Windows system folders on PATH, as on a fresh user's machine.
+        bin/, source/ and the prereqs/ folder the release stages sit side by side, packed as the ZIP
+        packs them (#4266). The player's BUILD PACKAGE route unpacks them into the data folder and
+        builds with only the bundle's UCRT64 bin and Python and the Windows system folders on
+        PATH, as on a fresh user's machine.
         The other hosted Windows routes build with setup-msys2's full MSYS2 and its pacman
         database, which is how #3450's notices step reached a release candidate green. The
         package's runtime DLLs must be the bundle's bytes and libiconv's notice must carry the
         bundle record's version, so a build that reached any other toolchain fails.
         """
         import stage_install
+        import stage_runtime_dlls
 
         staged = self.require_release_prereqs()
+        stage = self.root / "stage"
+        (stage / "bin").mkdir(parents=True)
+        shutil.copy2(self.player, stage / "bin" / self.player.name)
+        stage_install.export_source(ROOT, stage / "source")
+        # The ZIP holds the fonts once, beside the player (#5987).
+        stage_runtime_dlls.stage_ui_font_assets(stage / "bin")
+        self.assertGreater(stage_install.keep_assets_once(stage), 0)
+        shutil.copytree(staged, stage / "prereqs")
+        stage_path = os.pathsep.join([str(stage / "prereqs" / "msys64" / "ucrt64" / "bin"), *windows_system_path()])
+        self.assertEqual(release_layout_problems(
+            stage, stage / "source" / "assets" / "prereq_manifest.json", stage_path), [])
         release = self.root / "release"
-        (release / "bin").mkdir(parents=True)
-        shutil.copy2(self.player, release / "bin" / self.player.name)
-        stage_install.export_source(ROOT, release / "source")
-        prereqs = release / "prereqs"
-        shutil.copytree(staged, prereqs)
+        unpacked = self.pack_release(stage, release)
+        shutil.rmtree(stage)
+        prereqs = unpacked / "prereqs"
         toolchain_bin = prereqs / "msys64" / "ucrt64" / "bin"
         path_value = os.pathsep.join([str(toolchain_bin), str(prereqs / "python"), *windows_system_path()])
-        manifest = release / "source" / "assets" / "prereq_manifest.json"
-        self.assertEqual(release_layout_problems(release, manifest, path_value), [])
 
         # An installed Vulkan SDK the way the LunarG installer leaves one, named by VULKAN_SDK
         # and VK_SDK_PATH (#4199). Its header stops any compile that includes it, so a build
@@ -2842,9 +3003,9 @@ class TestPlayerPackageRoute(unittest.TestCase):
         route = dict(re.findall(r"^PACKAGE_BUILD_ROUTE (bundle|python|cli)=(.+)$", built.stdout, re.M))
         self.assertEqual(Path(route.get("bundle", "")).resolve(), prereqs.resolve(), built.stdout)
         self.assertEqual(Path(route["python"]).resolve(), (prereqs / "python" / "python.exe").resolve())
-        self.assertEqual(Path(route["cli"]).resolve(), (release / "source" / "tools" / "nk_cli.py").resolve())
-        # Every quoted search path on the build's compile and link lines is the release's or
-        # the test's own, and the Vulkan ones are the bundle's.
+        self.assertEqual(Path(route["cli"]).resolve(), (unpacked / "source" / "tools" / "nk_cli.py").resolve())
+        # Every quoted search path on the build's compile and link lines is the test's own, and
+        # the Vulkan ones are the bundle's.
         build_log = (self.user_root / "logs" / f"build_{DISC_ID}.log").read_text(
             encoding="utf-8", errors="replace")
         search_paths = re.findall(r'-[IL]"([^"]+)"', build_log)
@@ -2852,8 +3013,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertIn(bundle_prefix, {Path(path).resolve().parent for path in search_paths})
         for path in search_paths:
             resolved = Path(path).resolve()
-            self.assertTrue(resolved.is_relative_to(release.resolve())
-                            or resolved.is_relative_to(self.root.resolve()), path)
+            self.assertTrue(resolved.is_relative_to(self.root.resolve()), path)
             self.assertFalse(resolved.is_relative_to(installed_sdk.resolve()), path)
         validated = self.run_validator()
         self.assertEqual(validated.returncode, 0, validated.stdout + validated.stderr)
@@ -3508,7 +3668,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
                 ]
                 failure = next(event for event in events if event["status"] == "FAIL")
                 self.assertEqual(failure["message"], message)
-                self.assertIn(f"{boundary} (#308, in the works)", failure["detail"])
+                self.assertIn(f"{boundary}:", failure["detail"])
                 self.assertEqual(stderr.getvalue(), f"Package build refused: {message}\n")
                 self.assertNotRegex(stderr.getvalue(), r"#\d+")
                 self.assertFalse((user_root / "packages" / DISC_ID).exists())
@@ -3556,10 +3716,10 @@ class TestPlayerPackageRoute(unittest.TestCase):
         failure = next(event for event in events if event["status"] == "FAIL")
         self.assertEqual(failure["message"], expected_message)
         self.assertIn(
-            "GENERIC_EXPERIMENTAL_PROFILE_UNAVAILABLE (#308, in the works)",
+            "GENERIC_EXPERIMENTAL_PROFILE_UNAVAILABLE:",
             failure["detail"],
         )
-        self.assertIn("GENERIC_EXPERIMENTAL_PROFILE_UNAVAILABLE (#308, in the works)",
+        self.assertIn("GENERIC_EXPERIMENTAL_PROFILE_UNAVAILABLE:",
                       log_path.read_text(encoding="utf-8"))
         self.assertEqual(
             stderr.getvalue(), f"Package build refused: {expected_message}\n"
@@ -3701,7 +3861,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertEqual(failure["message"], expected_message)
         self.assertEqual(
             failure["detail"],
-            "EXPERIMENTAL_CODEGEN_PROFILE_MISSING (#730, in the works): "
+            "EXPERIMENTAL_CODEGEN_PROFILE_MISSING: "
             "codegen_profile is absent from a non-default experimental profile",
         )
         self.assertIn(failure["detail"], log_path.read_text(encoding="utf-8"))
@@ -4033,6 +4193,84 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertGreater(len(frames), 1)
         self.assertIn(FRAMES - 1, frames)
         self.assertEqual(tracked_status(), before)
+
+    def test_rebuild_with_play_discoveries(self):
+        """Project dispatch contract (docs/ARCHITECTURE.md) and code_capture_selftest.c."""
+        self.skip_if_toolchain_unavailable()
+        # Branch over an interior leaf, call it indirectly, then install jr ra in RAM.
+        # Replace the GE import with sceKernelIcacheInvalidateAll (hle_cache_dma.c).
+        guest = bytearray(self.executable_bytes)
+        layout = display_smoke_generator
+        struct.pack_into("<16s", guest, layout.DATA_FILE_OFFSET + layout.GE_LIBRARY_NAME_OFFSET, b"UtilsForUser")
+        struct.pack_into("<I", guest, layout.DATA_FILE_OFFSET + layout.GE_NID_TABLE_OFFSET, 0x920F104A)
+        struct.pack_into("<15I", guest, layout.TEXT_FILE_OFFSET + 8,
+                         0x10000004, 0xAFB00018, 0x0000000D, 0x03E00008, 0,
+                         0x3C080881, 0x39080014, 0x0100F809, 0x3C0903E0, 0x35290008,
+                         0x3C1009C1, layout._j(3, DISPLAY_SMOKE_BASE + layout.GE_LIST_ENQUEUE_STUB),
+                         0xAE090000, 0x0200F809, 0x00008021)
+        create_test_iso_with_modules(self.iso_path, bytes(guest), sysdir_modules={},
+                                     usrdir_modules={"fixture.prx": self.module_bytes}, disc_id=DISC_ID)
+        self.stage_library(self.user_root, self.manifest, self.iso_path, bytes(guest))
+        folder = nk_cli.bringup_capture_dir(self.user_root, DISC_ID).parent
+        package = self.user_root / "packages" / DISC_ID
+        report = package / "build-report.json"
+
+        def build():
+            built = self.run_build_action(self.user_root)
+            self.assertEqual(built.returncode, 0, self.build_failure_message(built))
+            return json.loads(report.read_bytes())
+
+        # Its subject is the rebuild and the launches, not what compiles.
+        self.seed_object_cache(self.user_root)
+        first = build()
+        self.assertNotIn("miss_seeds", first["cache"]["codegen_options"])
+        library = self.user_root / "library.json"
+        data = json.loads(library.read_bytes())
+        data["games"][0]["learn_from_play"] = True
+        library.write_text(json.dumps(data), encoding="utf-8")
+        env = {"NK_INSTALL_ROOT": str(ROOT)}
+        stop = self.run_launch(self.root / "first.csv", user_data_root=self.user_root, extra_environment=env)
+        self.assertNotEqual(stop.returncode, 0, stop.stdout)
+        self.assertIn("SEMANTIC_BOUNDARY: target-not-executable", self.kept_run_log(self.user_root))
+        self.assertTrue(list((folder / "captures").glob("*.nkcap")), stop.stdout + stop.stderr)
+        # Steam and command-line exits publish the run without starting Python.
+        self.assertFalse((folder / "review.json").exists())
+        run, = folder.glob("miss-*.txt")
+        # Simulate the launcher dying just before the rename.
+        part = folder / "miss-orphan.part"
+        part.write_bytes(run.read_bytes())
+        subprocess.run([str(self.validator), "--review-play", str(self.user_root), str(ROOT)],
+                       check=True, timeout=LAUNCH_TIMEOUT_MS / 1000)
+        self.assertFalse(part.exists() or run.exists())
+        self.assertTrue((folder / "rebuild").is_file())
+        # A broken list costs only that run. The check's log names it, and the offer stays.
+        bad = folder / "miss-bad.txt"
+        bad.write_text("broken\n")
+        subprocess.run([str(self.validator), "--review-play", str(self.user_root), str(ROOT)],
+                       check=True, timeout=LAUNCH_TIMEOUT_MS / 1000)
+        self.assertFalse(bad.exists())
+        self.assertIn("Left out miss-bad.txt: ", (folder / "review.log").read_text(encoding="utf-8"))
+        # A build that fails keeps the package and the offer.
+        seeds = folder / "seeds.txt"
+        merged = seeds.read_bytes()
+        seeds.write_text("broken\n")
+        self.assertNotEqual(self.run_build_action(self.user_root).returncode, 0)
+        self.assertEqual(json.loads(report.read_bytes()), first)
+        self.assertTrue((folder / "rebuild").is_file())
+        seeds.write_bytes(merged)
+        second = build()
+        self.assertNotEqual(first["cache"]["key"], second["cache"]["key"])
+        self.assertFalse((folder / "rebuild").exists())
+        coverage = second["coverage"]["static"]
+        self.assertEqual(coverage["miss_seeds"], {"applied": 1, "known": 0, "ignored": 1})
+        self.assertEqual(coverage["code_captures"]["applied"], 1)
+        self.assertEqual(build(), second)
+        play = self.run_launch(self.root / "second.csv", user_data_root=self.user_root, extra_environment=env)
+        log = self.kept_run_log(self.user_root)
+        self.assertEqual(play.returncode, 0, log[-3000:])
+        self.assertIn("CODE_OVERLAY_BOUND", log)
+        self.assertNotIn("DISPATCH_MISS_NEW", log)
+        self.assertFalse((folder / "rebuild").exists())
 
     def test_build_validates_and_launches_through_the_player(self):
         if sys.platform.startswith("linux"):
@@ -4655,6 +4893,35 @@ class TestRuntimeDllStaging(unittest.TestCase):
                     else:
                         self.assertEqual(stage, [])
 
+    def test_one_call_makes_the_player_before_its_ui_test(self) -> None:
+        """#6229: on Windows both are staged into the build folder, so one call that makes both
+        makes one after the other. A call for the UI test alone does not make the player."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if not make:
+            self.skipTest("GNU Make is unavailable")
+        assert make is not None
+        environment = os.environ.copy()
+        for key in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES"):
+            environment.pop(key, None)
+        with tempfile.TemporaryDirectory() as tmp:
+            build_root = Path(tmp).as_posix()
+            ui_test = f"{build_root}/nakagawa_player_ui_test.exe"
+            for goals, player_first in (([ui_test, "player"], True), ([ui_test, "display-smoke-player"], True),
+                                        ([ui_test, "showcase-smoke"], True), ([ui_test], False)):
+                with self.subTest(goals=[Path(goal).name for goal in goals]):
+                    completed = subprocess.run(
+                        [make, "--no-print-directory", "-n", "-p", "help", f"MAKECMDGOALS={' '.join(goals)}",
+                         "NK_INFO_ONLY=1", f"BUILD_ROOT={build_root}", "OS=Windows_NT"],
+                        cwd=ROOT, env=environment, capture_output=True, text=True,
+                        encoding="utf-8", errors="replace", timeout=300, check=False)
+                    self.assertEqual(completed.returncode, 0, completed.stderr[-2000:])
+                    rule = re.search(rf"(?m)^{re.escape(ui_test)}: (?!export|[A-Z_]+ :?=)(.*)$", completed.stdout)
+                    self.assertIsNotNone(rule, "the database has no rule for the UI test")
+                    assert rule is not None
+                    needed, _, order_only = rule.group(1).partition(" | ")
+                    self.assertEqual("player" in order_only.split(), player_first)
+                    self.assertNotIn("player", needed.split(), "a finished UI test would be linked again")
+
     def test_staging_copies_ttf_closure_and_licence_files(self) -> None:
         import stage_runtime_dlls
 
@@ -4712,23 +4979,21 @@ class TestRuntimeDllStaging(unittest.TestCase):
                 repo_root=ROOT,
                 include_ui_fonts=True,
             )
-            source_root = ROOT / "assets" / "fonts" / "ui"
+            assets = stage_runtime_dlls.player_asset_root(ROOT)
+            source_root = assets / "assets" / "fonts" / "ui"
             expected = {
                 (Path("assets") / "fonts" / "ui" / path.relative_to(source_root)).as_posix()
                 for path in source_root.rglob("*") if path.is_file()
             }
-            # The launcher music's track ships beside the player with the fonts (#2207),
-            # without its folder's manifest.
-            expected.add("assets/music/launcher/ChillLofi.ogg")
+            expected.update(("assets/music/launcher/ChillLofi.ogg", "assets/music/launcher/PROVENANCE.md"))
             # The player's other bundled data goes with its fonts: the Redump PSP list (#1731).
-            redump_root = ROOT / "assets" / "redump"
+            redump_root = assets / "assets" / "redump"
             expected |= {(Path("assets") / "redump" / path.name).as_posix()
                          for path in redump_root.iterdir() if path.is_file()}
             self.assertIn("assets/redump/redump-psp.zip", expected)
             self.assertEqual(set(staged), expected)
-            self.assertFalse((player_dir / "assets/music/launcher/PROVENANCE.md").exists())
             for relative in expected:
-                source = ROOT / Path(relative)
+                source = assets / Path(relative)
                 destination = player_dir / Path(relative)
                 self.assertTrue(destination.is_file(), relative)
                 self.assertEqual(destination.read_bytes(), source.read_bytes(), relative)
@@ -4760,7 +5025,7 @@ class TestRuntimeDllStaging(unittest.TestCase):
             staged = player_dir / "assets" / "redump" / "redump-psp.zip"
             self.assertTrue(staged.is_file())
             self.assertEqual(
-                staged.read_bytes(), (ROOT / "assets" / "redump" / "redump-psp.zip").read_bytes()
+                staged.read_bytes(), (stage_runtime_dlls.player_asset_root(ROOT) / "assets/redump/redump-psp.zip").read_bytes()
             )
 
     def test_missing_sdl3_ttf_fails_the_stage_closed(self) -> None:
@@ -4864,7 +5129,7 @@ class TestRuntimeDllStaging(unittest.TestCase):
             self.assertTrue((package / "vulkan-1.dll").is_file())
             self.assertIn("SDL3_ttf.dll could not be resolved", stderr.getvalue())
             self.assertNotIn("bitmap fallback", stderr.getvalue())
-            self.assertIn("runs without its in-game UI", stderr.getvalue())
+            self.assertIn("SDL3_ttf.dll couldn't be added to this package", stderr.getvalue())
             self.assertIn("sdl3-ttf", stderr.getvalue())
 
     def test_stage_runtime_dlls_file_vs_directory_collision_raises_stage_error(self) -> None:

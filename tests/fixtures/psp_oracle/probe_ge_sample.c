@@ -145,8 +145,10 @@ PSP_HEAP_SIZE_KB(64);
 #define GE_CASE_EXACT_TARGET 273
 #define GE_CASE_EXACT_RASTER 274
 #define GE_CASE_EXACT_REST 1272
+#define GE_CASE_EXACT_STEPS 289
 #define GE_CASE_EXACT_PRIMS 290
 #define GE_CASE_DEPTH_VIEWS 294
+#define GE_CASE_REGION 304
 #define GE_CASE_TIME_VERTEX 275
 #define GE_CASE_TIME_THROUGH 276
 #define GE_CASE_TIME_TEXTURE 277
@@ -156,6 +158,11 @@ PSP_HEAP_SIZE_KB(64);
 #define GE_CASE_TEX_CACHE_2 281
 /* The two cases that run in the menu too: rows of the menu's second frame buffer, drawn until two draws agree. */
 #define GQ_MENU (PSP_ORACLE_CASE == GE_CASE_EXACT_PRIMS || PSP_ORACLE_CASE == GE_CASE_DEPTH_VIEWS)
+/* The cases that share the exact cases' lists and draw pictures of their own. */
+#define GQ_OWN (GQ_MENU || PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS)
+/* All of them: the exact cases and these. */
+#define GQ_CASE ((PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \
+                 PSP_ORACLE_CASE == GE_CASE_EXACT_REST || GQ_OWN)
 
 #if PSP_ORACLE_CASE == GE_CASE_SAMPLE
 #define HLE_CAMPAIGN_ID "ge-sample"
@@ -236,6 +243,10 @@ static volatile int s_tc_pending;
 #define HLE_CAMPAIGN_ID "ge-exact-rest"
 #define HLE_TEST_ID "PSP-GE-EXACT-006"
 #define HLE_LOG "host0:/ge_exact_rest_log.txt"
+#elif PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS
+#define HLE_CAMPAIGN_ID "ge-exact-steps"
+#define HLE_TEST_ID "PSP-GE-EXACT-007"
+#define HLE_LOG "host0:/ge_exact_steps_log.txt"
 #elif PSP_ORACLE_CASE == GE_CASE_EXACT_PRIMS
 #define HLE_CAMPAIGN_ID "ge-exact-prims"
 #define HLE_TEST_ID "PSP-GE-EXACT-008"
@@ -244,6 +255,10 @@ static volatile int s_tc_pending;
 #define HLE_CAMPAIGN_ID "ge-depth-views"
 #define HLE_TEST_ID "PSP-GE-DEPTHMAP-001"
 #define HLE_LOG "host0:/ge_depth_views_log.txt"
+#elif PSP_ORACLE_CASE == GE_CASE_REGION
+#define HLE_CAMPAIGN_ID "ge-region"
+#define HLE_TEST_ID "PSP-GE-REGION-001"
+#define HLE_LOG "host0:/ge_region_log.txt"
 #elif PSP_ORACLE_CASE == GE_CASE_EXACT_BLEND
 #define HLE_CAMPAIGN_ID "ge-exact-blend"
 #define HLE_TEST_ID "PSP-GE-EXACT-001"
@@ -296,6 +311,9 @@ static volatile int s_tc_pending;
 #else
 #error probe_ge_sample.c has no case for this PSP_ORACLE_CASE
 #endif
+#if GQ_CASE
+static volatile int s_gq_pending;
+#endif
 #define HLE_DONE_ID HLE_CAMPAIGN_ID "-done"
 
 #include "probe_hle_harness.h"   /* writer, round trip and module lifecycle */
@@ -314,6 +332,9 @@ int module_stop(SceSize args, void *argp)
 #endif
 #if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE || PSP_ORACLE_CASE == GE_CASE_TEX_CACHE_2
     if (s_tc_pending) return 1;   /* the same for its lists */
+#endif
+#if GQ_CASE
+    if (s_gq_pending) return 1;   /* and for the lists of the exact cases */
 #endif
     const SceUID main_thread = s_hle_main_thread;
     if (main_thread < 0) {
@@ -336,6 +357,9 @@ int module_stop(SceSize args, void *argp)
 #if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE || PSP_ORACLE_CASE == GE_CASE_TEX_CACHE_2
     if (s_tc_pending) return 1;
 #endif
+#if GQ_CASE
+    if (s_gq_pending) return 1;
+#endif
     if (sceKernelDeleteThread(main_thread) < 0) {
         return 1;
     }
@@ -347,7 +371,8 @@ int module_stop(SceSize args, void *argp)
 #if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \
     PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \
     (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \
-    PSP_ORACLE_CASE == GE_CASE_EXACT_REST || \
+    PSP_ORACLE_CASE == GE_CASE_EXACT_REST || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || \
+    PSP_ORACLE_CASE == GE_CASE_REGION || \
     (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \
     PSP_ORACLE_CASE == GE_CASE_TIME_ALL
 
@@ -8436,8 +8461,7 @@ static int hle_run(void)
 #endif /* GE_CASE_TEX_CACHE, GE_CASE_TEX_CACHE_2 */
 
 /* ------------------------------------------------------------------------- */
-#if (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \
-    PSP_ORACLE_CASE == GE_CASE_EXACT_REST || GQ_MENU
+#if GQ_CASE
 
 /* ==== Exact pixel arithmetic (PSP-GE-EXACT-001 to -005, #2808, #6092) ====
  * PSP-GE-RASTER-001 samples each rounding rule with 64 pixels. These cases take every input of a rule: a
@@ -8465,10 +8489,18 @@ static int hle_run(void)
  *                           fog values close to a step (`fogs-*`), smooth shading along spans, a triangle and a line
  *                           (`gour-*`), with a w that changes (`gourw`) and a texture in perspective (`persp`).
  *   ge-exact-rest (1272)    -target, -filter and -raster in one launch, with the same records.
+ *   ge-exact-steps (289)    PSP-GE-EXACT-007, #6099, all raw: what `gour-*` and `persp*` leave open about the steps of a colour and
+ *                           of u/w, v/w and 1/w over a triangle. A texture in perspective where w differs by 16 to 1000 times
+ *                           (`pw-*`), with coordinates below 0, over many repeats and in a narrow range (`pu-*`), with one w
+ *                           everywhere and in through mode (`pa-*`); smooth triangles whose leftmost corner is not the upper
+ *                           one (`gt-*`); lines in the other directions (`gl-*`); and corners at pixel centres with 64 values of
+ *                           w (`pc`), which light their pixel or not as 1/w is rounded.
  *   ge-exact-prims (290)    PSP-GE-EXACT-008, raw: strips that go on after a state change, mirrored 2D pictures, sloped
  *                           lines and clear mode (see its section). It also runs in the menu.
  *   ge-depth-views (294)    PSP-GE-DEPTHMAP-001: where depth lies in VRAM beside each picture format, and what the GE
  *                           reaches through the VRAM views (see its section). It also runs in the menu.
+ *   ge-region (304)         PSP-GE-REGION-001: where a drawing region that does not start at 0 puts its pixels (see its
+ *                           section). It writes all of VRAM.
  *
  * Records of a compared cell, `<cell>`: 20 words: qid, the list's last state, sceGeDrawSync(1) after the wait, elapsed us,
  * how the wait ended (GQ_WAIT_*), list words, differing pixels in R, G, B and alpha, digest low and high, then up to
@@ -8487,7 +8519,7 @@ static int hle_run(void)
 #define GQ_FB 0x00100000u
 #define GQ_N 256u
 #define GQ_TEXW 512u
-#if GQ_MENU
+#if GQ_OWN && PSP_ORACLE_CASE != GE_CASE_EXACT_STEPS
 #define GQ_STRIDE 256u
 #define GQ_TEX_WORDS 4096u
 #else
@@ -8495,7 +8527,7 @@ static int hle_run(void)
 #define GQ_TEX_WORDS (GQ_TEXW * GQ_N)
 #endif
 #define GQ_LIST_WORDS 4096u
-#if PSP_ORACLE_CASE == GE_CASE_DEPTH_VIEWS
+#if PSP_ORACLE_CASE == GE_CASE_DEPTH_VIEWS || PSP_ORACLE_CASE == GE_CASE_REGION
 #define GQ_VTX_WORDS 24576u         /* 8192 points of three floats */
 #else
 #define GQ_VTX_WORDS 8192u
@@ -8514,7 +8546,7 @@ static struct {
 } s_gq __attribute__((aligned(64)));
 static PspGeContext s_gq_ctx __attribute__((aligned(64)));
 static uint32_t s_gq_n, s_gq_v;     /* words in the list and in the vertices */
-#if !GQ_MENU
+#if !GQ_OWN
 static uint32_t s_gq_raw_left = GQ_RAW_BUDGET;
 #endif
 static uint32_t s_gq_row[80];
@@ -8549,7 +8581,7 @@ struct gq_cell {
     uint32_t fixa, fixb, env, fog;
 };
 
-#if !GQ_MENU
+#if !GQ_OWN
 static const uint32_t gq_matrix[4][4] = {   /* DITH0 to DITH3; a nibble is a signed entry, x 0 lowest */
     {0u, 0u, 0u, 0u}, {0x3210u, 0x7654u, 0xba98u, 0xfedcu}, {0x1d0cu, 0xf3e2u, 0x0c1du, 0xe2f3u},
     {0x7878u, 0x8787u, 0x7788u, 0x8877u},
@@ -8570,7 +8602,7 @@ static int gq_late(void)
     return 1;
 }
 
-#if !GQ_MENU
+#if !GQ_OWN
 static uint32_t gq_hash(uint32_t i)
 {
     uint32_t x = i * 0x9e3779b9u + 0x165667b1u;
@@ -8613,14 +8645,14 @@ static uint32_t gq_alpha_bits(uint32_t fmt)
 }
 #endif
 
-#if PSP_ORACLE_CASE != GE_CASE_DEPTH_VIEWS
+#if PSP_ORACLE_CASE != GE_CASE_DEPTH_VIEWS && PSP_ORACLE_CASE != GE_CASE_REGION
 static uint32_t gq_rgba(uint32_t r, uint32_t g, uint32_t b, uint32_t a)
 {
     return (r & 255u) | (g & 255u) << 8 | (b & 255u) << 16 | (a & 255u) << 24;
 }
 #endif
 
-#if !GQ_MENU
+#if !GQ_OWN
 /* The texel at (x, y) of a cell's texture, in its format. */
 static uint32_t gq_texel(const struct gq_cell *c, uint32_t x, uint32_t y)
 {
@@ -8802,7 +8834,7 @@ static void gq_begin(uint32_t psm, uint32_t texfmt, uint32_t texw, uint32_t log2
     gq_w(0x12u, 0x0080019fu);           /* through, float uv, 8888 colour, float position */
 }
 
-#if PSP_ORACLE_CASE != GE_CASE_DEPTH_VIEWS
+#if PSP_ORACLE_CASE != GE_CASE_DEPTH_VIEWS && PSP_ORACLE_CASE != GE_CASE_REGION
 /* Transform mode that maps x, y in -1..1 to the 256x256 picture. `wz`: clip w is view z, else 1. */
 static void gq_transform(int wz)
 {
@@ -8835,6 +8867,7 @@ static int gq_submit(const char *name)
     args.size = sizeof(args);
     args.context = &s_gq_ctx;
     sceKernelDcacheWritebackAll();
+    s_gq_pending = 1;       /* module_stop refuses while the GE may read a list of this program */
     const uint32_t t0 = sceKernelGetSystemTimeLow();
     const int qid = sceGeListEnQueue(s_gq.list, NULL, -1, &args);
     uint32_t wait = qid < 0 ? GQ_WAIT_REJECTED : GQ_WAIT_DEADLINE;
@@ -8860,13 +8893,14 @@ static int gq_submit(const char *name)
         for (uint32_t i = 0; i < GQ_POLLS && (draw = sceGeDrawSync(1)) != PSP_GE_LIST_DONE; i++) sceKernelDelayThread(100);
         idle = draw == PSP_GE_LIST_DONE;
     }
+    s_gq_pending = qid >= 0 && draw != PSP_GE_LIST_DONE;
     const uint32_t out[6] = {(uint32_t)qid, (uint32_t)state, (uint32_t)draw, elapsed, wait, s_gq_n};
     memset(s_gq_out, 0, sizeof(s_gq_out));
     memcpy(s_gq_out, out, sizeof(out));
     return idle && wait != GQ_WAIT_DEADLINE;
 }
 
-#if !GQ_MENU
+#if !GQ_OWN || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS
 static uint32_t gq_read(uint32_t psm, uint32_t x, uint32_t y)
 {
     const uint32_t i = y * GQ_STRIDE + x;
@@ -8887,7 +8921,7 @@ static const char *gq_status(void)
     return s_gq_out[4] <= GQ_WAIT_FREED ? "PASS" : s_gq_out[4] == GQ_WAIT_DEADLINE ? "TIMEOUT" : "FAIL";
 }
 
-#if !GQ_MENU
+#if !GQ_OWN
 /* One compared cell. Returns 0 when nothing more may be queued. */
 static int gq_cell(const struct gq_cell *c)
 {
@@ -9005,10 +9039,9 @@ static int gq_cell(const struct gq_cell *c)
     }
     return go_on;
 }
-
 #endif
 
-#if GQ_PART(GE_CASE_EXACT_FILTER) || GQ_PART(GE_CASE_EXACT_RASTER)
+#if GQ_PART(GE_CASE_EXACT_FILTER) || GQ_PART(GE_CASE_EXACT_RASTER) || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS
 /* A raw cell's records after its list: `rows` rows of `cols` pixels from (0, y0), 64 pixels a record. */
 static int gq_raw(const char *name, uint32_t psm, uint32_t cols, uint32_t y0, uint32_t rows)
 {
@@ -9038,7 +9071,7 @@ static void gq_clear(uint32_t rows)
 }
 #endif
 
-#if !GQ_MENU
+#if !GQ_OWN
 /* A cell in the 8888 target with REPLACE/RGBA and nothing else on. */
 static struct gq_cell gq_plain(uint32_t pat)
 {
@@ -9323,6 +9356,106 @@ static int gq_run_raster(void)
         gq_prim(4u, 0);
         snprintf(name, sizeof(name), "persp%u", (unsigned int)i);
         ok = gq_raw(name, 3u, 64u, 0u, 64u);
+    }
+    return ok;
+}
+#endif
+
+#if PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS
+/* One 64x64 picture of the 256x256 texture whose R and G name the texel, nearest and repeating, as a strip: corners in the
+ * order upper left, upper right, lower left, lower right. w[0] 0: through mode, u and v in texels. */
+struct gx_cell { const char *name; float w[4], u0, u1, v0, v1; };
+
+static int gx_run(void)
+{
+    static const struct gx_cell cell[13] = {
+        {"pw-16", {1.0f, 16.0f, 11.0f, 5.0f}, 0.0f, 1.0f, 0.0f, 1.0f},
+        {"pw-64", {1.0f, 64.0f, 37.0f, 11.0f}, 0.0f, 1.0f, 0.0f, 1.0f},
+        {"pw-1000", {1.0f, 1000.0f, 701.0f, 83.0f}, 0.0f, 1.0f, 0.0f, 1.0f},
+        {"pw-floor", {30.0f, 30.0f, 1.0f, 1.0f}, 0.0f, 1.0f, 0.0f, 1.0f},
+        {"pw-near", {0.015625f, 0.0390625f, 0.046875f, 0.01953125f}, 0.0f, 1.0f, 0.0f, 1.0f},
+        {"pu-neg", {1.0f, 2.5f, 3.0f, 1.25f}, -1.0f, 1.0f, -0.75f, 0.5f},
+        {"pu-8", {1.0f, 2.5f, 3.0f, 1.25f}, 0.0f, 8.0f, 0.0f, 3.0f},
+        {"pu-100", {1.0f, 2.5f, 3.0f, 1.25f}, 100.0f, 101.0f, 0.0f, 100.0f},
+        {"pu-narrow", {1.0f, 2.5f, 3.0f, 1.25f}, 5.25f, 5.75f, 0.5f, 0.75f},
+        {"pa-1", {1.0f, 1.0f, 1.0f, 1.0f}, 0.0f, 0.7f, 0.1f, 0.9f},
+        {"pa-3", {3.0f, 3.0f, 3.0f, 3.0f}, 0.0f, 0.7f, 0.1f, 0.9f},
+        {"pa-thru", {0.0f, 0.0f, 0.0f, 0.0f}, 0.0f, 179.0f, 25.5f, 230.25f},
+        {"pa-thru-neg", {0.0f, 0.0f, 0.0f, 0.0f}, -100.0f, 79.0f, 700.0f, 1000.0f},
+    };
+    int ok = 1;
+    for (uint32_t y = 0; y < GQ_N; y++) {
+        for (uint32_t x = 0; x < GQ_N; x++) s_gq.tex[y * GQ_N + x] = gq_rgba(x, y, 0u, 255u);
+    }
+    for (uint32_t i = 0; i < 13u && ok; i++) {
+        const struct gx_cell *c = &cell[i];
+        const int thru = c->w[0] == 0.0f;
+        gq_clear(64u);
+        gq_begin(3u, 3u, 256u, 8u, 0u, 11u, 0u);
+        gq_w(0xc7u, 0);
+        if (!thru) gq_transform(1);
+        for (uint32_t k = 0; k < 4u; k++) {
+            const float px = k & 1u ? 64.0f : 0.0f, py = k & 2u ? 64.0f : 0.0f, w = c->w[k];
+            gq_vert(k & 1u ? c->u1 : c->u0, k & 2u ? c->v1 : c->v0, 0xffffffffu,
+                    thru ? px : (px / 128.0f - 1.0f) * w, thru ? py : (py / 128.0f - 1.0f) * w, w);
+        }
+        gq_prim(4u, 0);
+        ok = gq_raw(c->name, 3u, 64u, 0u, 64u);
+    }
+    /* Smooth triangles: the leftmost corner is the middle one, the lowest one, and one of two at the left. */
+    for (uint32_t i = 0; i < 3u && ok; i++) {
+        static const float x[3][3] = {{40.25f, 3.5f, 60.75f}, {45.5f, 60.25f, 2.75f}, {3.0f, 3.0f, 60.5f}};
+        static const float y[3][3] = {{2.5f, 30.125f, 62.0f}, {1.75f, 20.5f, 61.875f}, {58.25f, 4.5f, 25.0f}};
+        static const uint32_t col[3] = {0x100000ffu, 0xff00ff00u, 0x80ff0000u};
+        char name[8];
+        gq_clear(64u);
+        gq_begin(3u, 3u, 256u, 8u, 0u, 11u, 0u);
+        gq_w(0x1eu, 0); gq_w(0x50u, 1);
+        for (uint32_t k = 0; k < 3u; k++) gq_vert(0.0f, 0.0f, col[k], x[i][k], y[i][k], 0.0f);
+        gq_prim(3u, 0);
+        snprintf(name, sizeof(name), "gt-%u", (unsigned int)i);
+        ok = gq_raw(name, 3u, 64u, 0u, 64u);
+    }
+    if (ok) {       /* lines that run left: 200, 37 and 200 pixels, the last from between two pixels */
+        static const float line[3][2] = {{200.0f, 0.0f}, {37.0f, 0.0f}, {200.5f, 0.5f}};
+        gq_clear(8u);
+        gq_begin(3u, 3u, 256u, 8u, 0u, 11u, 0u);
+        gq_w(0x1eu, 0); gq_w(0x50u, 1);
+        for (uint32_t i = 0; i < 3u; i++) {
+            const float y = (float)(2u * i) + 0.5f;
+            gq_vert(0.0f, 0.0f, 0xff14ff00u, line[i][0], y, 0.0f); gq_vert(0.0f, 0.0f, 0xff2800ffu, line[i][1], y, 0.0f);
+        }
+        gq_prim(1u, 0);
+        ok = gq_raw("gl-left", 3u, 256u, 0u, 6u);
+    }
+    if (ok) {       /* lines down, up, and sloped in four directions */
+        static const float line[6][4] = {{0.5f, 0.0f, 0.5f, 61.0f}, {2.5f, 61.0f, 2.5f, 0.0f}, {5.5f, 0.5f, 40.5f, 20.5f},
+                                         {40.5f, 24.5f, 5.5f, 4.5f}, {44.5f, 2.5f, 60.5f, 60.5f}, {56.5f, 62.5f, 40.5f, 4.5f}};
+        gq_clear(64u);
+        gq_begin(3u, 3u, 256u, 8u, 0u, 11u, 0u);
+        gq_w(0x1eu, 0); gq_w(0x50u, 1);
+        for (uint32_t i = 0; i < 6u; i++) {
+            gq_vert(0.0f, 0.0f, 0xff14ff00u, line[i][0], line[i][1], 0.0f);
+            gq_vert(0.0f, 0.0f, 0xff2800ffu, line[i][2], line[i][3], 0.0f);
+        }
+        gq_prim(1u, 0);
+        ok = gq_raw("gl-down", 3u, 64u, 0u, 64u);
+    }
+    if (ok) {       /* 64 squares, each upper left corner at a pixel's centre, w 3, 5 ... 129; the edge right and below is clear of one */
+        gq_clear(64u);
+        gq_begin(3u, 3u, 256u, 8u, 0u, 11u, 0u);
+        gq_w(0x1eu, 0);
+        gq_transform(1);
+        for (uint32_t i = 0; i < 64u; i++) {
+            const float w = (float)(2u * i + 3u), x = (float)(i % 8u * 8u) + 2.5f, y = (float)(i / 8u * 8u) + 2.5f;
+            const uint32_t first = s_gq_v;
+            for (uint32_t k = 0; k < 4u; k++) {
+                const float px = x + (k & 1u ? 3.25f : 0.0f), py = y + (k & 2u ? 3.25f : 0.0f);
+                gq_vert(0.0f, 0.0f, 0xffffffffu, (px / 128.0f - 1.0f) * w, (py / 128.0f - 1.0f) * w, w);
+            }
+            gq_prim(4u, first);
+        }
+        ok = gq_raw("pc", 3u, 64u, 0u, 64u);
     }
     return ok;
 }
@@ -9929,6 +10062,298 @@ static int dv_run(void)
 }
 #endif /* GE_CASE_DEPTH_VIEWS */
 
+#if PSP_ORACLE_CASE == GE_CASE_REGION
+/* ---- Where a drawing region that does not start at 0 puts its pixels (PSP-GE-REGION-001, #5717) ----
+ * PSP-GE-FAMILY-002 has the rule of REGION1 for an 8888 picture 64 pixels wide, without depth: up by the start's y,
+ * left by its x rounded up to a multiple of 4, columns mirrored in fours when x is odd, and the group of four that x
+ * cuts at the right edge, 15 rows further down. These cells ask for other widths and pixel formats, for more rows and
+ * larger starts, for the depth buffer, and for what a blend and the depth test read.
+ *
+ * A cell draws 64x48 pixels from (start x & ~31, start y & ~15) on. Pixel i, row by row from 0, has the number i + 1:
+ * as its colour, four bits at the top of R, of G and of B, and where depth is written as its depth. Before the list
+ * VRAM holds 0 or a pattern; after it all of VRAM from 0xc0000 on is searched for the colours and all of it below for
+ * the depths. A pixel's way is its place in its buffer, counted in pixels, less the place y * width + x that it has
+ * with a start of 0.
+ *
+ *   <format>-<width>-<x>-<y>    one textured sprite, its picture <width> pixels wide, REGION1 (x, y)
+ *   tri-, dot-                  two textured triangles; 3072 points
+ *   add-                        added one to one to a pattern (rg_hash of the place) in the low four bits of R, G and B
+ *   z<w>-, c<w>-                3072 sprites of one pixel, w depths a row, written under ALWAYS; in clear mode
+ *   t<w>-                       the sprite at depth 0x4000 under GEQUAL over 0 and 0x8000 (bit 0 of rg_hash)
+ *
+ * `<cell>`: the first six words of a raw cell; the halfwords below 0xc0000 that changed, where no depth is written; for
+ * add- the pixels that read the pattern where they were written, and those that read it at y * width + x; then the
+ * look: pixels found, those found twice, the first such number and its second place, places that hold no number, the
+ * ways, the pixels of ways past the 15th, and those 15 ways. `<cell>-m0` to -m5: the way of each pixel, eight rows a
+ * record, a nibble each, the leftmost in the low bits: 0 not found, 1 to 15 the way. Where depth is written also
+ * `<cell>-z`, the look of the depths, and `<cell>-z0` to -z5. */
+
+#define RG_FB 0x00100000u
+#define RG_ZB 0x00080000u
+#define RG_SPLIT 0x000c0000u        /* colours from here on, depths below */
+#define RG_VRAM 0x00200000u
+#define RG_COLS 64u
+#define RG_ROWS 48u
+#define RG_N (RG_COLS * RG_ROWS)
+#define RG_WAYS 15u
+#define RG_NOWHERE INT32_MIN
+
+enum { RG_SPRITE, RG_TRI, RG_DOT, RG_ADD, RG_Z, RG_CLEAR, RG_TEST };
+struct rg_cell {
+    char name[20];
+    uint8_t kind, psm;
+    uint16_t width, depth_width, x, y;
+};
+struct rg_look {
+    uint32_t found, twice, twice_number, twice_place, other, ways, more;
+    int32_t way[RG_WAYS];
+};
+#define RG_LOOK_WORDS (sizeof(struct rg_look) / 4u)
+
+#define RG_CELLS 58
+static const struct rg_cell rg_cells[RG_CELLS] = {
+    {"8888-512-0-0", RG_SPRITE, 3, 512, 0, 0, 0}, {"565-512-0-0", RG_SPRITE, 0, 512, 0, 0, 0},
+    {"8888-128-0-4", RG_SPRITE, 3, 128, 0, 0, 4}, {"8888-128-8-0", RG_SPRITE, 3, 128, 0, 8, 0},
+    {"8888-128-17-3", RG_SPRITE, 3, 128, 0, 17, 3}, {"8888-128-18-0", RG_SPRITE, 3, 128, 0, 18, 0},
+    {"8888-128-19-9", RG_SPRITE, 3, 128, 0, 19, 9}, {"8888-256-0-4", RG_SPRITE, 3, 256, 0, 0, 4},
+    {"8888-256-8-0", RG_SPRITE, 3, 256, 0, 8, 0}, {"8888-256-17-3", RG_SPRITE, 3, 256, 0, 17, 3},
+    {"8888-256-18-0", RG_SPRITE, 3, 256, 0, 18, 0}, {"8888-256-19-9", RG_SPRITE, 3, 256, 0, 19, 9},
+    {"8888-512-0-4", RG_SPRITE, 3, 512, 0, 0, 4}, {"8888-512-8-0", RG_SPRITE, 3, 512, 0, 8, 0},
+    {"8888-512-17-3", RG_SPRITE, 3, 512, 0, 17, 3}, {"8888-512-18-0", RG_SPRITE, 3, 512, 0, 18, 0},
+    {"8888-512-19-9", RG_SPRITE, 3, 512, 0, 19, 9}, {"8888-64-18-3", RG_SPRITE, 3, 64, 0, 18, 3},
+    {"8888-64-19-9", RG_SPRITE, 3, 64, 0, 19, 9}, {"8888-128-66-16", RG_SPRITE, 3, 128, 0, 66, 16},
+    {"8888-512-70-20", RG_SPRITE, 3, 512, 0, 70, 20}, {"8888-512-131-33", RG_SPRITE, 3, 512, 0, 131, 33},
+    {"8888-512-1-17", RG_SPRITE, 3, 512, 0, 1, 17}, {"8888-192-19-9", RG_SPRITE, 3, 192, 0, 19, 9},
+    {"8888-480-18-3", RG_SPRITE, 3, 480, 0, 18, 3}, {"565-64-8-4", RG_SPRITE, 0, 64, 0, 8, 4},
+    {"565-64-18-0", RG_SPRITE, 0, 64, 0, 18, 0}, {"565-64-19-9", RG_SPRITE, 0, 64, 0, 19, 9},
+    {"565-128-8-4", RG_SPRITE, 0, 128, 0, 8, 4}, {"565-128-18-0", RG_SPRITE, 0, 128, 0, 18, 0},
+    {"565-128-19-9", RG_SPRITE, 0, 128, 0, 19, 9}, {"565-256-8-4", RG_SPRITE, 0, 256, 0, 8, 4},
+    {"565-256-18-0", RG_SPRITE, 0, 256, 0, 18, 0}, {"565-256-19-9", RG_SPRITE, 0, 256, 0, 19, 9},
+    {"565-512-8-4", RG_SPRITE, 0, 512, 0, 8, 4}, {"565-512-18-0", RG_SPRITE, 0, 512, 0, 18, 0},
+    {"565-512-19-9", RG_SPRITE, 0, 512, 0, 19, 9}, {"565-480-17-5", RG_SPRITE, 0, 480, 0, 17, 5},
+    {"5551-64-18-3", RG_SPRITE, 1, 64, 0, 18, 3}, {"5551-512-19-9", RG_SPRITE, 1, 512, 0, 19, 9},
+    {"4444-64-18-3", RG_SPRITE, 2, 64, 0, 18, 3}, {"4444-512-19-9", RG_SPRITE, 2, 512, 0, 19, 9},
+    {"tri-8888-64-18-3", RG_TRI, 3, 64, 0, 18, 3}, {"tri-8888-512-19-9", RG_TRI, 3, 512, 0, 19, 9},
+    {"dot-8888-512-19-9", RG_DOT, 3, 512, 0, 19, 9}, {"add-8888-64-18-3", RG_ADD, 3, 64, 0, 18, 3},
+    {"add-8888-512-19-9", RG_ADD, 3, 512, 0, 19, 9}, {"z512-8888-512-0-0", RG_Z, 3, 512, 512, 0, 0},
+    {"z512-565-512-0-0", RG_Z, 0, 512, 512, 0, 0}, {"z512-8888-512-19-9", RG_Z, 3, 512, 512, 19, 9},
+    {"z512-565-512-19-9", RG_Z, 0, 512, 512, 19, 9}, {"z512-8888-256-18-3", RG_Z, 3, 256, 512, 18, 3},
+    {"z256-565-256-8-4", RG_Z, 0, 256, 256, 8, 4}, {"z64-8888-64-18-3", RG_Z, 3, 64, 64, 18, 3},
+    {"c64-8888-64-18-3", RG_CLEAR, 3, 64, 64, 18, 3}, {"c512-8888-512-19-9", RG_CLEAR, 3, 512, 512, 19, 9},
+    {"t64-8888-64-18-3", RG_TEST, 3, 64, 64, 18, 3}, {"t512-8888-512-19-9", RG_TEST, 3, 512, 512, 19, 9},
+};
+
+static int32_t s_rg_at[RG_N];
+static uint32_t s_rg_map[RG_N / 8u];
+
+static uint32_t rg_hash(uint32_t place)
+{
+    return place * 2654435761u >> 20;
+}
+
+static uint32_t rg_pattern(uint32_t place)
+{
+    const uint32_t h = rg_hash(place);
+    return (h & 15u) | (h >> 4 & 15u) << 8 | h >> 8 << 16;
+}
+
+static uint32_t rg_colour(uint32_t n)
+{
+    return 0xff000000u | (n & 15u) << 4 | (n >> 4 & 15u) << 12 | (n >> 8 & 15u) << 20;
+}
+
+static uint32_t rg_number(uint32_t psm, uint32_t p)
+{
+    if (psm == 0u) return (p >> 1 & 15u) | (p >> 7 & 15u) << 4 | (p >> 12 & 15u) << 8;
+    if (psm == 1u) return (p >> 1 & 15u) | (p >> 6 & 15u) << 4 | (p >> 11 & 15u) << 8;
+    if (psm == 2u) return p & 0xfffu;
+    return (p >> 4 & 15u) | (p >> 12 & 15u) << 4 | (p >> 20 & 15u) << 8;
+}
+
+/* Depth in its own order: that of the 0x04600000 view beside an 8888 picture, of 0x04200000 beside the others
+ * (PSP-GE-DEPTHMAP-001). */
+static volatile uint16_t *rg_depth(const struct rg_cell *c)
+{
+    return (volatile uint16_t *)(uintptr_t)GQ_VRAM(c->psm == 3u ? 0x00600000u : 0x00200000u);
+}
+
+static uint32_t rg_place(const struct rg_cell *c, uint32_t width, uint32_t i)
+{
+    return ((c->y & ~15u) + i / RG_COLS) * width + (c->x & ~31u) + i % RG_COLS;
+}
+
+static void rg_before(const struct rg_cell *c)
+{
+    volatile uint32_t *const vram = (volatile uint32_t *)(uintptr_t)GQ_VRAM(0u);
+    volatile uint16_t *const depth = rg_depth(c);
+    for (uint32_t i = 0; i < RG_VRAM / 4u; i++) {
+        vram[i] = c->kind == RG_ADD && i >= RG_SPLIT / 4u ? rg_pattern(i - RG_FB / 4u) : 0u;
+    }
+    for (uint32_t i = 0; c->kind == RG_TEST && i < RG_SPLIT / 2u; i++) {
+        depth[i] = (uint16_t)((rg_hash(i - RG_ZB / 2u) & 1u) << 15);
+    }
+    __asm__ volatile("sync" ::: "memory");
+}
+
+/* A vertex of the 3072 points and one-pixel sprites: 8888 colour, 16-bit x, y and z. */
+static void rg_dot(uint32_t n, uint32_t x, uint32_t y)
+{
+    if (s_gq_v + 3u > GQ_VTX_WORDS) return;
+    s_gq.vtx[s_gq_v++] = rg_colour(n);
+    s_gq.vtx[s_gq_v++] = x | y << 16;
+    s_gq.vtx[s_gq_v++] = n;
+}
+
+static void rg_list(const struct rg_cell *c)
+{
+    const uint32_t x0 = c->x & ~31u, y0 = c->y & ~15u, end = (c->width - 1u) | (y0 + RG_ROWS - 1u) << 10;
+    const int dots = c->kind == RG_DOT || c->kind == RG_Z || c->kind == RG_CLEAR;
+    const float z = c->kind == RG_TEST ? 16384.0f : 0.0f;
+    gq_begin(c->psm, 3u, RG_COLS, 6u, 0u, 3u | 8u, 0u);     /* nearest, REPLACE with the texel's alpha */
+    gq_w(0x9cu, RG_FB); gq_w(0x9du, c->width);
+    gq_w(0x9eu, RG_ZB); gq_w(0x9fu, c->depth_width != 0u ? c->depth_width : RG_COLS);
+    gq_w(0x15u, (uint32_t)c->x | (uint32_t)c->y << 10); gq_w(0x16u, end); gq_w(0xd5u, end);
+    if (c->kind == RG_ADD) {
+        gq_w(0x21u, 1u); gq_w(0xdfu, 0xaau); gq_w(0xe0u, 0xffffffu); gq_w(0xe1u, 0xffffffu);
+    }
+    if (c->kind == RG_Z || c->kind == RG_TEST) {
+        gq_w(0x23u, 1u); gq_w(0xdeu, c->kind == RG_Z ? 1u : 7u); gq_w(0xe7u, c->kind == RG_Z ? 0u : 1u);
+    }
+    if (c->kind == RG_CLEAR) gq_w(0xd3u, 0x501u);
+    if (dots) {
+        gq_w(0x1eu, 0u);
+        gq_w(0x12u, 0x0080011cu);
+        for (uint32_t i = 0; i < RG_N; i++) {
+            const uint32_t x = x0 + i % RG_COLS, y = y0 + i / RG_COLS;
+            rg_dot(i + 1u, x, y);
+            if (c->kind != RG_DOT) rg_dot(i + 1u, x + 1u, y + 1u);
+        }
+        const uint32_t at = GQ_PHYS(s_gq.vtx);
+        gq_w(0x10u, at >> 8 & 0x000f0000u); gq_w(0x01u, at);
+        gq_w(0x04u, c->kind == RG_DOT ? RG_N : 6u << 16 | 2u * RG_N);
+    } else {
+        const float w = (float)RG_COLS, h = (float)RG_ROWS, x = (float)x0, y = (float)y0;
+        gq_vert(0.0f, 0.0f, 0xffffffffu, x, y, z);
+        if (c->kind == RG_TRI) {
+            gq_vert(w, 0.0f, 0xffffffffu, x + w, y, z);
+            gq_vert(0.0f, h, 0xffffffffu, x, y + h, z);
+        }
+        gq_vert(w, h, 0xffffffffu, x + w, y + h, z);
+        gq_prim(c->kind == RG_TRI ? 4u : 6u, 0u);
+    }
+    gq_w(0xd3u, 0u);
+}
+
+static void rg_forget(struct rg_look *l)
+{
+    memset(l, 0, sizeof(*l));
+    for (uint32_t i = 0; i < RG_N; i++) s_rg_at[i] = RG_NOWHERE;
+}
+
+static void rg_note(struct rg_look *l, uint32_t n, uint32_t place)
+{
+    if (n == 0u || n > RG_N) {
+        l->other++;
+    } else if (s_rg_at[n - 1u] == RG_NOWHERE) {
+        s_rg_at[n - 1u] = (int32_t)place;
+        l->found++;
+    } else if (l->twice++ == 0u) {
+        l->twice_number = n;
+        l->twice_place = place;
+    }
+}
+
+/* The ways of the pixels found, in reading order, and the records of their map. */
+static void rg_ways(const struct rg_cell *c, uint32_t width, struct rg_look *l)
+{
+    memset(s_rg_map, 0, sizeof(s_rg_map));
+    for (uint32_t i = 0; i < RG_N; i++) {
+        if (s_rg_at[i] == RG_NOWHERE) continue;
+        const int32_t way = s_rg_at[i] - (int32_t)rg_place(c, width, i);
+        uint32_t k = 0;
+        while (k < l->ways && l->way[k] != way) k++;
+        if (k == RG_WAYS) {
+            l->more++;
+            k--;
+        } else if (k == l->ways) {
+            l->way[l->ways++] = way;
+        }
+        s_rg_map[i / 8u] |= (k + 1u) << (4u * (i % 8u));
+    }
+}
+
+static void rg_maps(const struct rg_cell *c, char part)
+{
+    static char row[32];
+    for (uint32_t i = 0; i < RG_ROWS / 8u; i++) {
+        snprintf(row, sizeof(row), "%s-%c%u", c->name, part, (unsigned int)i);
+        hle_record(row, "PASS", i, &s_rg_map[64u * i], 64);
+    }
+}
+
+/* One cell. Returns 0 when nothing more may be queued. */
+static int rg_draw(const struct rg_cell *c)
+{
+    static char row[32];
+    static struct rg_look look;
+    const volatile uint32_t *const vram = (const volatile uint32_t *)(uintptr_t)GQ_VRAM(0u);
+    const volatile uint16_t *const depth = rg_depth(c);
+    uint32_t beside = 0, here = 0, there = 0;
+    if (gq_late()) return 0;
+    rg_before(c);
+    rg_list(c);
+    const int go_on = gq_submit(c->name);
+    rg_forget(&look);
+    for (uint32_t i = RG_SPLIT / 4u; i < RG_VRAM / 4u; i++) {
+        const uint32_t p = vram[i], place = i - RG_FB / 4u;
+        if (p == 0u) continue;
+        if (c->psm != 3u) {
+            if ((p & 0xffffu) != 0u) rg_note(&look, rg_number(c->psm, p & 0xffffu), 2u * place);
+            if (p >> 16 != 0u) rg_note(&look, rg_number(c->psm, p >> 16), 2u * place + 1u);
+            continue;
+        }
+        const uint32_t n = rg_number(3u, p);
+        if (c->kind == RG_ADD) {
+            if (n == 0u) continue;
+            here += (p & 0x000f0f0fu) == rg_pattern(place);
+            there += n <= RG_N && (p & 0x000f0f0fu) == rg_pattern(rg_place(c, c->width, n - 1u));
+        }
+        rg_note(&look, n, place);
+    }
+    const int depths = c->kind == RG_Z || c->kind == RG_CLEAR;
+    for (uint32_t i = 0; !depths && i < RG_SPLIT / 2u; i++) {
+        beside += depth[i] != (c->kind == RG_TEST ? (rg_hash(i - RG_ZB / 2u) & 1u) << 15 : 0u);
+    }
+    rg_ways(c, c->width, &look);
+    uint32_t *const out = s_gq_row;
+    memcpy(out, s_gq_out, 6u * sizeof(out[0]));
+    out[6] = beside; out[7] = here; out[8] = there;
+    memcpy(&out[9], &look, sizeof(look));
+    hle_record(c->name, gq_status(), (uint32_t)c->x | (uint32_t)c->y << 16, out, 9u + RG_LOOK_WORDS);
+    rg_maps(c, 'm');
+    if (!depths) return go_on;
+    rg_forget(&look);
+    for (uint32_t i = 0; i < RG_SPLIT / 2u; i++) {
+        if (depth[i] != 0u) rg_note(&look, depth[i], i - RG_ZB / 2u);
+    }
+    rg_ways(c, c->depth_width, &look);
+    memcpy(out, &look, sizeof(look));
+    snprintf(row, sizeof(row), "%s-z", c->name);
+    hle_record(row, "PASS", c->depth_width, out, RG_LOOK_WORDS);
+    rg_maps(c, 'z');
+    return go_on;
+}
+
+static int rg_run(void)
+{
+    for (uint32_t i = 0; i < RG_N; i++) s_gq.tex[i] = rg_colour(i + 1u);
+    for (uint32_t i = 0; i < RG_CELLS; i++) {
+        if (!rg_draw(&rg_cells[i])) return 0;
+    }
+    return 1;
+}
+#endif /* GE_CASE_REGION */
+
 #if GQ_MENU
 static int gp_run(void)
 {
@@ -9958,6 +10383,10 @@ static int gq_run(void)
 {
 #if GQ_MENU
     return gp_run();
+#elif PSP_ORACLE_CASE == GE_CASE_REGION
+    return rg_run();
+#elif PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS
+    return gx_run();
 #elif PSP_ORACLE_CASE == GE_CASE_EXACT_BLEND
     return gq_run_blend();
 #elif PSP_ORACLE_CASE == GE_CASE_EXACT_TEXFUNC

@@ -1173,7 +1173,9 @@ jobs:
             git worktree add --quiet --detach "$tree" HEAD
             log="$RUNNER_TEMP/quick-python-lane-$lane.log"
             echo "lane $lane: ${units[*]}"
-            (cd "$tree" && PYTHONPATH=tools python -m unittest -v "${units[@]}") > "$log" 2>&1 &
+            # Runs unittest -v, and fails on a skip the checked-in list does not allow, as on the
+            # Python tooling job.
+            (cd "$tree" && PYTHONPATH=tools python -m ci_test_shards --run quick_python "${units[@]}") > "$log" 2>&1 &
             pids+=("$!")
             logs+=("$log")
           done
@@ -1190,7 +1192,7 @@ jobs:
           skip_summary="$(PYTHONPATH=tools python -c 'from pathlib import Path; import sys; from ci_test_shards import skip_prefix_summary; print(skip_prefix_summary(Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")))' "$RUNNER_TEMP/quick-python.log")"
           printf '%s\n' "$skip_summary" | tee -a "$GITHUB_STEP_SUMMARY"
           if [ "$status" -ne 0 ]; then
-            echo "::error::A selected Python test failed; its lane's log is above." >&2
+            echo "::error::A selected Python test failed or skipped off the list; its lane's log is above." >&2
             exit "$status"
           fi
           # As on the Python tooling job: gcc is on this runner, so a test that skipped for want
@@ -1606,6 +1608,11 @@ jobs:
         # plus the pyproject.toml omit list keep test modules out of the report.
         # A shard's number still has to be a non-zero exit: coverage never turns a
         # failing test into a passing step.
+        #
+        # ci_test_shards --run is `python -m unittest -v` plus one check (#5731): a test that
+        # skips fails the step by name unless allowed_skips in tools/ci_test_weights.json lists
+        # it with that reason, or it is Windows-only or left to the nightly tier (docs/CI.md,
+        # "Tests that may skip").
         run: |
           set -euo pipefail
           listing="$(python tools/ci_test_shards.py --shard "$SHARD" --num-shards "$NUM_SHARDS" --select "$PYTHON_SCOPE")"
@@ -1618,7 +1625,7 @@ jobs:
           test_log="$RUNNER_TEMP/python-tools-shard-$SHARD.log"
           set +e
           PYTHONPATH=tools python -m coverage run --parallel-mode --source=tools \
-            -m unittest -v "${mods[@]}" 2>&1 | tee "$test_log"
+            -m ci_test_shards --run python_tools "${mods[@]}" 2>&1 | tee "$test_log"
           test_status=$?
           set -e
           skip_summary="$(PYTHONPATH=tools python -c 'from pathlib import Path; import sys; from ci_test_shards import skip_prefix_summary; print(skip_prefix_summary(Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")))' "$test_log")"
@@ -1700,7 +1707,7 @@ jobs:
       fail-fast: false
       matrix:
         part: [core, translation, gpu, player, routes]
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2171,6 +2178,20 @@ jobs:
         if: matrix.part == 'translation'
         run: make CC=gcc -j4 cosim-selftest
 
+      # The strict compile contrib-check runs on changed C sources, here on every unchanged one
+      # (#5731): the Python shards have no SDL3 or Vulkan headers and skip those sources. It follows
+      # the cosimulation, which writes the generated header one of the sources includes. The list
+      # names the tests, and only unittest's bare OK passes.
+      - name: Compile every C source as contrib-check does
+        if: matrix.part == 'translation'
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/strict-c-compile.log"
+          tests="$(python tools/ci_test_shards.py --runs-in 'native_tools: Compile every C source as contrib-check does')"
+          mapfile -t names <<<"$tests"
+          PYTHONPATH=tools python -m unittest -v "${names[@]}" 2>&1 | tee "$log"
+          tail -n 1 "$log" | grep -qx 'OK'
+
       # Snapshot execution (#1842): the translated function against the reference
       # interpreter in src/ref from one captured state, plus a generated-C mutant that
       # must turn MATCH into the expected MISMATCH.
@@ -2188,6 +2209,26 @@ jobs:
       - name: Run Linux cosimulation mutation corpus
         if: matrix.part == 'translation'
         run: python3 tests/fixtures/cosim/mutate.py --build-dir build/cosim --jobs 4
+
+      # Nightly only (#5732): a player's game is translated code at -O1 on a runtime at -O2
+      # (tools/nk_core/package_cache.py, PACKAGE_RECOMP_OPT and PACKAGE_RUNTIME_OPT), and the steps
+      # above compile both at -O0. An optimizer changes only optimised code, so these three repeat the
+      # cosimulation, sweep every scalar instruction form over its register and immediate mixes
+      # (#1844), and run the scheduler and HLE thread selftests, at a package's levels. Each has a
+      # build folder of its own.
+      - name: Run Linux AOT/interpreter cosimulation at the package level (nightly)
+        if: matrix.part == 'translation' && github.event_name == 'schedule'
+        run: make CC=gcc -j4 cosim-selftest-opt
+
+      - name: Run the Linux instruction form sweep at the package level (nightly)
+        if: matrix.part == 'translation' && github.event_name == 'schedule'
+        run: make CC=gcc -j4 RECOMP_OPT=-O1 form-sweep-selftest
+
+      - name: Run the Linux scheduler and HLE thread selftests at the package level (nightly)
+        if: matrix.part == 'translation' && github.event_name == 'schedule'
+        run: |
+          make CC=gcc -j4 RUNTIME_OPT=-O2 BUILD_DIR=build/package-runtime sched-selftest
+          make CC=gcc -j4 RUNTIME_OPT=-O2 BUILD_DIR=build/package-runtime hle-thread-selftest
 
       - name: Run Linux GPU snapshot sync selftest
         if: matrix.part == 'gpu'
@@ -2483,7 +2524,8 @@ jobs:
           done
 
       # #4975: the UI-test player adds a disc, builds its package, opens it and presses Play, and
-      # the test checks the frames the guest presented. A skip is not a pass: a bare OK is needed.
+      # the test checks the frames the guest presented. #4266: on a packed copy, as the Windows ZIP
+      # is, it unpacks the build tools first. A skip is not a pass: a bare OK is needed.
       - name: Run the Linux player package route
         if: matrix.part == 'routes'
         timeout-minutes: 20
@@ -2497,6 +2539,7 @@ jobs:
           PYTHONPATH=tools xvfb-run -a -s "-screen 0 1280x800x24 -noreset" \
             python -m unittest -v \
             test_player_package_route.TestPlayerPackageRoute.test_build_validates_and_launches_through_the_player \
+            test_player_package_route.TestPlayerPackageRoute.test_a_packed_copy_unpacks_behind_its_card_and_goes_on_by_itself \
             2>&1 | tee "$log"
           tail -n 1 "$log" | grep -qx 'OK'
 
@@ -2521,6 +2564,20 @@ jobs:
             ${{ runner.temp }}/showcase-demo/packages/*/snap_f*.ppm
           if-no-files-found: warn
           retention-days: 14
+
+      # A demo built in one folder must validate and find SDL3 from another (#5731). The test ran in no
+      # job: it skips without SDL3 and without built demos, and the step above leaves both here.
+      - name: Run the built showcase demos from another folder
+        if: matrix.part == 'player'
+        run: |
+          set -euo pipefail
+          export NK_SHOWCASE_BUILD_ROOT="$RUNNER_TEMP/showcase-build"
+          export NK_SHOWCASE_DEMO_ROOT="$RUNNER_TEMP/showcase-demo"
+          log="$RUNNER_TEMP/showcase-relocation.log"
+          tests="$(python tools/ci_test_shards.py --runs-in 'native_tools: Run the built showcase demos from another folder')"
+          mapfile -t names <<<"$tests"
+          PYTHONPATH=tools python -m unittest -v "${names[@]}" 2>&1 | tee "$log"
+          tail -n 1 "$log" | grep -qx 'OK'
 
       # The profile-zero route (#306): manifest -> ProgramImage -> AOT package -> production
       # runtime on Linux, the same route the Windows routes part runs. PSPDEV is installed in
@@ -2585,6 +2642,54 @@ jobs:
             "$install_dir/bin/nakagawa_player" "--iso=$iso" --stage-only)
           printf '%s\n' "$stage_output"
           grep -Fq "STAGING_RESULT status=PASS" <<<"$stage_output"
+
+      # The sound output of every game (src/rt/audio_sdl3.c) on SDL's dummy device: volume, pause and
+      # resume, dropped and missing sound, no device, the recording (#5730). It ran in no job. The tests
+      # record into the temporary folder under a fixed name, so the step names one of its own. The last
+      # line must be there, so a build that ran no test fails.
+      - name: Build and run the SDL3 audio output selftest
+        if: matrix.part == 'routes'
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/audio-selftest.log"
+          TMPDIR="$RUNNER_TEMP" make CC=gcc audio-selftest 2>&1 | tee "$log"
+          grep -qx 'ALL AUDIO HOST TESTS PASSED' "$log"
+
+      # Python tests that skip on the shards for want of SDL3, PSPDEV or a cross compiler, which every
+      # part of this job installs (#5731). allowed_skips in tools/ci_test_weights.json names them, and
+      # only unittest's bare OK passes, so one that skips here too fails the step.
+      - name: Run the Python tests that need SDL3 or a cross compiler
+        if: matrix.part == 'routes'
+        env:
+          NK_HOMEBREW_CORPUS_REQUIRED: "1"
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/sdl3-python-tests.log"
+          tests="$(python tools/ci_test_shards.py --runs-in 'native_tools: Run the Python tests that need SDL3 or a cross compiler')"
+          mapfile -t names <<<"$tests"
+          PYTHONPATH=tools python -m unittest -v "${names[@]}" 2>&1 | tee "$log"
+          tail -n 1 "$log" | grep -qx 'OK'
+
+      # The slow ones (#5731), nightly: the platform ladder's nightly cases, which skipped in the nightly
+      # shards for want of SDL3, a package built from a stage's generated C, the Linux archive built and
+      # unpacked, a disc staged by the built player, a game built twice in a data folder with a space, and
+      # one built beside a read-only program folder. The tests start make without -j, and a ladder
+      # workload's first build converts the project fonts, the Korean one since #6149: serial, it passed
+      # the test's own 600 seconds on a twelve-thread PC, so MAKEFLAGS gives every such build four jobs.
+      - name: Run the slow Python tests that need SDL3 (nightly)
+        if: matrix.part == 'routes' && github.event_name == 'schedule'
+        env:
+          NK_TEST_TIER: full
+          NK_LINUX_PORTABLE_BUILD: "1"
+          MAKEFLAGS: -j4
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" CC=gcc player
+          log="$RUNNER_TEMP/slow-sdl3-python-tests.log"
+          tests="$(python tools/ci_test_shards.py --runs-in 'native_tools: Run the slow Python tests that need SDL3 (nightly)')"
+          mapfile -t names <<<"$tests"
+          PYTHONPATH=tools python -m unittest -v "${names[@]}" 2>&1 | tee "$log"
+          tail -n 1 "$log" | grep -qx 'OK'
 
       - name: Run selftest (C++ interpreter unit tests under UBSan)
         if: matrix.part == 'translation'
@@ -2841,7 +2946,7 @@ jobs:
           needs.classify.outputs.allow_substantive == 'true' &&
           needs.classify.outputs.run_native == 'true' &&
           (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
-    timeout-minutes: 35
+    timeout-minutes: 75
     # The display smoke's flight step needs the commit as its build identity
     # (mk/runtime_sources.mk). The job runs as root in the container and the checkout belongs to
     # the runner's user, so until the safe.directory step below git refuses the repository
@@ -2887,8 +2992,8 @@ jobs:
     # #3444 stage 2: the AArch64 host paths (the FPCR rounding and flush path of
     # src/rt/fp_convert.h, the asm coroutine switch of src/rt/sr_coro.c) had run only in an
     # Android emulator under ARM translation and on one Android device, never in hosted CI. This
-    # job runs the native core suite, the FPU conversion selftest and the headless display smoke
-    # on a hosted arm64 runner, in linux_gcc16's image and packages: the digest below is a
+    # job runs the native tests, the display smoke and the profile-zero packages on a hosted
+    # arm64 runner with linux_gcc16's image and native packages. The digest below is a
     # multi-architecture index, so this runner takes its linux/arm64 image, and Fedora 45's GA
     # repository carries every pinned version for aarch64. It is not required: ci_required does
     # not need it, so a failure shows red on this job and on the run without blocking a merge
@@ -2902,13 +3007,14 @@ jobs:
       options: --init
     permissions:
       contents: read
-    needs: [classify]
+    needs: [classify, guest_fixtures]
     if: >-
       ${{ always() && needs.classify.result == 'success' &&
+          needs.guest_fixtures.result == 'success' &&
           needs.classify.outputs.allow_substantive == 'true' &&
           needs.classify.outputs.run_native == 'true' &&
           (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
-    timeout-minutes: 35
+    timeout-minutes: 75
     # As linux_gcc16: the display smoke's build identity, which git cannot give as root here.
     env:
       SR_SOURCE_COMMIT: ${{ github.sha }}
@@ -2954,6 +3060,24 @@ jobs:
 
       - name: Run the headless display smoke on arm64
         run: make -j2 CC=gcc display-smoke-run
+
+      - name: Fetch the profile-zero fixture built from source
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: profile-zero-fixture
+          path: tests/fixtures/profile_zero/prebuilt
+
+      - name: Install the locked Python tools for profile-zero
+        run: |
+          python -m venv "$RUNNER_TEMP/profile-zero-venv"
+          "$RUNNER_TEMP/profile-zero-venv/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r tools/requirements-lock.txt
+          echo "$RUNNER_TEMP/profile-zero-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Build and run the profile-zero production route on arm64
+        env:
+          NK_PROFILE_ZERO_REQUIRED: "1"
+          NK_PROFILE_ZERO_EXPECT_MACHINE: aarch64
+        run: make --no-print-directory CC=gcc profile-zero-e2e
 
   c_coverage:
     name: C coverage (informational)
@@ -3440,6 +3564,7 @@ jobs:
         run: |
           set -euo pipefail
           make CC=gcc gui-present-selftest
+          make CC=gcc audio-selftest
           make CC=gcc player-ui-regressions
           SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software make CC=gcc player-ui-tests
 
@@ -3811,6 +3936,20 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # The Android tests that skip on the Python shards: the self-hosted pool has no JDK, so a landing
+      # batch compiled none of the app's Java (#5498), and no shard has the NDK's compiler. A listed test that
+      # skips here fails the step. The modules' tests of the APK and the showcase build have steps of
+      # their own below.
+      - name: Run the Android tests that need a JDK or the NDK compiler
+        run: |
+          set -euo pipefail
+          ndk_version=30.0.16248370
+          export NK_ANDROID_LLVM_BIN="$ANDROID_HOME/ndk/$ndk_version/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$NK_ANDROID_LLVM_BIN/clang"
+          command -v javac
+          PYTHONPATH=tools python3 -m ci_test_shards --run android_build \
+            --step 'android_build: Run the Android tests that need a JDK or the NDK compiler'
+
       # #3444 stage 1: before this, no hosted job compiled a real generated-C title for
       # aarch64-linux-android (tools/test_android_build.py ran only `make -n` over stub files),
       # so an x86-only or glibc-only reference in the runtime or the generated C stayed unseen
@@ -3933,6 +4072,12 @@ jobs:
             echo "the Build for Android export route must run without a skip" >&2
             exit 1
           fi
+          if [ -n "${NK_ANDROID_SMOKE_DIR:-}" ]; then
+            JAVA_HOME="$JAVA_HOME_27_X64" GRADLE_USER_HOME="$RUNNER_TEMP/gradle-home" \
+              gradle --no-daemon -p android assembleDebugAndroidTest -Pnk.abis=arm64-v8a \
+              --dependency-verification strict "-Pnk.depsDir=$RUNNER_TEMP/android-deps"
+            cp android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk "$NK_ANDROID_SMOKE_DIR/picker.apk"
+          fi
 
       # The synthetic test title of the step above, its export and its disc image: no game data.
       - name: Keep the exported test game for the emulator smoke
@@ -3964,7 +4109,7 @@ jobs:
           needs.classify.outputs.run_native == 'true' &&
           needs.android_build.result == 'success' &&
           (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
-    timeout-minutes: 45
+    timeout-minutes: 105
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -4032,8 +4177,8 @@ jobs:
             disk.dataPartition.size=4G >> "$config"
           df -h "$HOME" "$ANDROID_HOME"
 
-      # Its own limit, a minute above what the program's waits add up to: past the job's, the next step
-      # would not run and its logs would be lost.
+      # Each smoke has its own limit, a minute above what the program's waits add up to: past the job's,
+      # the last step would not run and the logs would be lost. The emulator runs on for the second.
       - name: Import and play the test game in the app
         timeout-minutes: 35
         run: |
@@ -4052,6 +4197,16 @@ jobs:
             tail -n 40 "$RUNNER_TEMP/smoke-evidence/emulator.txt" >&2
           fi
           exit "$status"
+
+      - name: Add the build through Android's file picker
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/platform-tools/adb" uninstall io.github.jstar269.nakagawa
+          NK_ADB="$ANDROID_HOME/platform-tools/adb" python3 tools/android_test_runner.py picker-smoke \
+            --apk "$RUNNER_TEMP/apk/app-debug.apk" --payload "$RUNNER_TEMP/android-smoke" \
+            --test-apk "$RUNNER_TEMP/android-smoke/picker.apk" \
+            --artifacts "$RUNNER_TEMP/smoke-evidence/picker"
 
       # The emulator's log, the system log and the screens: a throwaway emulator with the synthetic
       # test game, so nothing private is in them.
@@ -4143,13 +4298,14 @@ jobs:
     # twice its group's slowest successful run, routes 50, cosim 35, player 30. The launcher's
     # 699 window tests then took 22 minutes and player ran into its 30 (#6159), so it has 60;
     # routes has 85, since its passes took up to 44.2 minutes then (#6195).
+    # smoke-ladder-fuzz holds 45 more than its 75 for the package tests of a nightly or manual run (#5734), so 120.
     strategy:
       fail-fast: false
       matrix:
         include:
           - group: smoke-ladder-fuzz
             parts: [smoke, ladder, fuzz]
-            timeout: 75
+            timeout: 120
           - group: player
             parts: [player]
             timeout: 60
@@ -4470,6 +4626,35 @@ jobs:
           command -v pwsh
           mingw32-make --no-print-directory CC=gcc VULKAN_SDK=/ucrt64 production-smoke-staged
 
+      # The tests that build a package on Windows (#5734): inputs and outputs below folders with spaces, a
+      # program that is not on the title list, a sealed disc from import to its frames, two builds with the
+      # same bytes, ten builds in a row, a rebuild that compiles nothing, and the stops when a build tool is
+      # missing. They skip on Linux for want of mingw32-make, which is no platform condition, so the
+      # Windows-only step does not pick them and they ran in no job. A few other tests a Linux host skips the
+      # same way run with them: Windows PowerShell's download checks, junctions, a Win32 fiber. They build
+      # the player twice and some twenty packages, so they run when the release prerequisites route does,
+      # nightly and on a manual run (tools/ci_paths.py, RELEASE_PREREQS_EVENTS). allowed_skips in
+      # tools/ci_test_weights.json names them, and only unittest's bare OK passes.
+      - name: Run the Windows tests that build a package
+        if: contains(matrix.parts, 'smoke') && needs.classify.outputs.run_release_prereqs == 'true'
+        shell: msys2 {0}
+        env:
+          MSYS2_PATH_TYPE: inherit
+          VULKAN_SDK: /ucrt64
+          MAKEFLAGS: -j4
+        run: |
+          set -euo pipefail
+          command -v git >/dev/null || export PATH="$PATH:/c/Program Files/Git/cmd"
+          command -v git
+          command -v pwsh
+          command -v powershell
+          py="$(cygpath -u "$PYTHON")"
+          log="$(cygpath -u "$RUNNER_TEMP")/windows-package-tests.log"
+          tests="$("$py" tools/ci_test_shards.py --runs-in 'windows_runtime: Run the Windows tests that build a package' | tr -d '\r')"
+          mapfile -t names <<<"$tests"
+          PYTHONPATH=tools "$py" -m unittest -v "${names[@]}" 2>&1 | tee "$log"
+          tail -n 1 "$log" | tr -d '\r' | grep -qx 'OK'
+
       # The complete source-owned ladder matrix (#294), superset of the former
       # ladder-fs-only step: zero/reloc/gap/sched/fpu/fs/fs-negative/title2/
       # title2-negative.
@@ -4699,6 +4884,17 @@ jobs:
           mingw32-make GAME_NAME=ci BUILD_DIR=build/windows-runtime
           CC=gcc VULKAN_SDK=/ucrt64 strbuf-selftest
 
+      # The sound output on SDL's dummy device, as native_tools' routes part runs it on Linux (#5730).
+      - name: Build and run the SDL3 audio output selftest on Windows
+        if: contains(matrix.parts, 'selftests')
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          log="$(cygpath -u "$RUNNER_TEMP")/audio-selftest.log"
+          mingw32-make GAME_NAME=ci BUILD_DIR=build/windows-runtime \
+            CC=gcc VULKAN_SDK=/ucrt64 audio-selftest 2>&1 | tee "$log"
+          tr -d '\r' < "$log" | grep -qx 'ALL AUDIO HOST TESTS PASSED'
+
       # hle-thread-selftest compiles src/rt/hle.c directly, so it is the only
       # gate that catches a target drifting out of step with hle.c's own
       # dependencies. It was absent here, and silently stopped building when
@@ -4713,13 +4909,14 @@ jobs:
 
       # The flash0: font device contract (hle_thread_selftest --flash0-font over synthetic
       # PGFs) is driven by tools/test_flash0_font.py, which skips wherever mingw32-make is
-      # absent; before this step no hosted job ran it at all.
+      # absent; before this step no hosted job ran it at all. A skip off the checked-in list fails it,
+      # as on the Python tooling job (#5731).
       - name: Build and run flash0 font device selftest
         if: contains(matrix.parts, 'selftests')
         shell: msys2 {0}
         run: |
           py="$(cygpath -u "$PYTHON")"
-          PYTHONPATH=tools "$py" -m unittest -v test_flash0_font
+          PYTHONPATH=tools "$py" -m ci_test_shards --run windows_runtime test_flash0_font
 
       # tests/native/vfs_selftest.c holds the Win32 half of the Memory Stick containment checks
       # (a junction and a hard link inside the root, creates and truncates through them); the

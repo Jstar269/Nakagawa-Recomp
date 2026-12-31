@@ -6,7 +6,7 @@
    SDL3_ttf is loaded at run time (SDL_LoadObject), so this file needs the
    SDL3_ttf headers to compile but no import library: on a host without the
    shared library nk_ui_ttf_create fails and the caller decides. The player's
-   launcher cannot start without it: the player says so and exits with code 4.
+   launcher cannot start without it.
    Shaping goes through a custom TTF_TextEngine whose CreateText callback copies
    the draw operations SDL3_ttf computed with HarfBuzz (clusters, kerning and
    per-glyph font fallback); rasterising uses TTF_GetGlyphImageForIndex.
@@ -85,6 +85,9 @@ NkUiTextBackend nk_ui_ttf_backend(NkUiTtf *ttf) {
 #include <SDL3/SDL.h>
 #include <SDL3_ttf/SDL_ttf.h>
 #include <SDL3_ttf/SDL_textengine.h>
+#ifdef SR_SDL3VK
+#include "sr_coro.h"
+#endif
 
 #define NK_UI_TTF_MAX_FONTS 9
 #define NK_UI_TTF_MAX_FALLBACKS 3
@@ -260,11 +263,52 @@ static void nk_ui_ttf_drop_deferred(NkUiTtfFile *file) {
 
 static TTF_Font *nk_ui_ttf_open_face(NkUiTtf *ttf, const NkUiTtfFile *file, int px);
 
+/* SDL may ask Java for the storage folder or the APK assets, even on a failed open or lookup.
+   A title can first need a font while drawing on a guest coroutine (#360). */
+#ifdef SR_SDL3VK
+typedef struct {
+    const char *path;
+    SDL_PathInfo *info;
+    bool found;
+} NkUiFontLookup;
+
+static void nk_ui_ttf_look_on_thread(void *arg) {
+    NkUiFontLookup *look = arg;
+    look->found = SDL_GetPathInfo(look->path, look->info);
+}
+
+static bool nk_ui_ttf_path_info(const char *path, SDL_PathInfo *info) {
+    NkUiFontLookup look = { path, info, false };
+    sr_coro_call_on_thread_stack(nk_ui_ttf_look_on_thread, &look);
+    return look.found;
+}
+
+typedef struct {
+    const char *path;
+    size_t *size;
+    void *data;
+} NkUiFontRead;
+
+static void nk_ui_ttf_read_on_thread(void *arg) {
+    NkUiFontRead *read = arg;
+    read->data = SDL_LoadFile(read->path, read->size);
+}
+
+static void *nk_ui_ttf_load_file(const char *path, size_t *size) {
+    NkUiFontRead read = { path, size, NULL };
+    sr_coro_call_on_thread_stack(nk_ui_ttf_read_on_thread, &read);
+    return read.data;
+}
+#else
+#define nk_ui_ttf_path_info SDL_GetPathInfo
+#define nk_ui_ttf_load_file SDL_LoadFile
+#endif
+
 /* Reads one copy of a deferred font into `file`. False, with nothing kept, when it cannot be
    read or SDL3_ttf cannot open what was read. */
 static bool nk_ui_ttf_read_copy(NkUiTtf *ttf, NkUiTtfFile *file, const char *path) {
     TTF_Font *face = NULL;
-    file->data = (unsigned char *)SDL_LoadFile(path, &file->size);
+    file->data = (unsigned char *)nk_ui_ttf_load_file(path, &file->size);
     if (file->data != NULL && file->size > 0 && file->size <= NK_UI_TTF_MAX_FONT_FILE) {
         face = nk_ui_ttf_open_face(ttf, file, 16);
     }
@@ -972,7 +1016,7 @@ bool nk_ui_ttf_add_font(NkUiTtf *ttf, int font, const char *path) {
         ttf->files[font].used) {
         return false;
     }
-    data = SDL_LoadFile(path, &size);
+    data = nk_ui_ttf_load_file(path, &size);
     if (data == NULL || size == 0 || size > NK_UI_TTF_MAX_FONT_FILE) {
         char reason[200];
         snprintf(reason, sizeof(reason), "cannot read font %s", path);
@@ -1004,7 +1048,7 @@ bool nk_ui_ttf_add_font_deferred(NkUiTtf *ttf, int font, const char *path) {
     }
     /* Checked now as nk_ui_ttf_add_font would read it, so a missing, empty or oversized file
        still fails at start-up rather than on first use. */
-    if (!SDL_GetPathInfo(path, &info) || info.type != SDL_PATHTYPE_FILE || info.size == 0 ||
+    if (!nk_ui_ttf_path_info(path, &info) || info.type != SDL_PATHTYPE_FILE || info.size == 0 ||
         info.size > NK_UI_TTF_MAX_FONT_FILE) {
         char reason[200];
         snprintf(reason, sizeof(reason), "cannot read font %s", path);
@@ -1102,3 +1146,14 @@ NkUiTextBackend nk_ui_ttf_backend(NkUiTtf *ttf) {
 }
 
 #endif /* NK_UI_WITH_SDL_TTF */
+
+const char *const *nk_ui_ttf_symbols(void) {
+#ifdef NK_UI_WITH_SDL_TTF
+#define NK_UI_TTF_NAME(ret, name, args) #name,
+    static const char *const names[] = { NK_UI_TTF_FUNCTIONS(NK_UI_TTF_NAME) NULL };
+#undef NK_UI_TTF_NAME
+    return names;
+#else
+    return NULL;
+#endif
+}

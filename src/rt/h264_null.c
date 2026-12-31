@@ -14,7 +14,8 @@
 
 typedef struct {
     uint64_t ps_offset;
-    int64_t pts;
+    int64_t pts, dts;
+    uint32_t size;
     int has_pts;
     int pictureless;   /* the decoder can give no picture for it, so it was not given the unit */
 } SrH264AuMetadata;
@@ -41,7 +42,7 @@ typedef struct {
      * parameter sets after a reopen. */
     SrH264ParamSet sps[SR_H264_SPS_IDS], pps[SR_H264_PPS_IDS];
     int drain_requested, resend_param_sets;
-    int taken_pictureless;   /* the unit sr_h264_au_take gave last (sr_h264_taken_unit_has_picture) */
+    SrH264AuMetadata taken;   /* the unit sr_h264_au_take gave last */
 } SrH264Instance;
 
 static SrH264Instance s_instances[SR_H264_MAX_INSTANCES];
@@ -577,6 +578,8 @@ static int pump_program_stream(SrH264Instance *instance) {
             const uint32_t at = instance->au_metadata_head + instance->au_metadata_count;
             instance->au_metadata[at].ps_offset = au.ps_offset;
             instance->au_metadata[at].pts = au.pts;
+            instance->au_metadata[at].dts = au.has_dts ? au.dts : -1;
+            instance->au_metadata[at].size = au.size;
             instance->au_metadata[at].has_pts = au.has_pts != 0;
             /* A decoder that started over has none of the pictures a unit refers to, so it gives no
              * picture for one: such units are handed out without being decoded. */
@@ -806,13 +809,19 @@ int sr_h264_au_take(int id, int eos, uint64_t *psConsumed, int64_t *pts) {
             sr_psmf_producer_unit_offset(instance->ps_demux, SR_PSMF_AU_VIDEO);
     }
     if (pts) *pts = current.has_pts ? current.pts : -1;
-    instance->taken_pictureless = current.pictureless;
+    instance->taken = current;
     return 1;
 }
 
 int sr_h264_taken_unit_has_picture(int id) {
     const SrH264Instance *instance = instance_for(id);
-    return instance && !instance->taken_pictureless;
+    return instance && !instance->taken.pictureless;
+}
+
+uint32_t sr_h264_taken_unit_size(int id, int64_t *dts) {
+    const SrH264Instance *instance = instance_for(id);
+    if (dts) *dts = instance ? instance->taken.dts : -1;
+    return instance ? instance->taken.size : 0u;
 }
 
 SrPsmfOpenUnit sr_h264_open_unit(int id) {

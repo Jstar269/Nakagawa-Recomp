@@ -32,6 +32,8 @@
 //               release APK (releaseSigning, below). Without them assembleRelease writes it unsigned.
 
 import java.io.File
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
 
 plugins {
     id("com.android.application")
@@ -191,6 +193,16 @@ fun playerVersionFrom(header: String, source: String): String {
 }
 
 val playerVersion: String = playerVersionFrom(playerVersionHeader.readText(), playerVersionHeader.path)
+
+// Use the plan's UTC date, even if the build finishes after midnight (#6302).
+val nightly = providers.gradleProperty("nk.nightly.versionName").orNull
+
+fun nightlyVersionCode(name: String): Int {
+    val date = Regex("""nightly-(20[0-9]{6})-[0-9a-f]{7}""").matchEntire(name)?.groupValues?.get(1)
+        ?: throw IllegalArgumentException("Expected nightly-YYYYMMDD and a seven-digit commit ID")
+    LocalDate.parse(date, DateTimeFormatter.BASIC_ISO_DATE)
+    return date.toInt()
+}
 
 /** The versionCode of a player version (above), or a refusal naming the version. */
 fun androidVersionCode(version: String): Int {
@@ -363,6 +375,7 @@ val releaseSigning: ReleaseSigning? = releaseSigningFrom(
         "nk.titles".takeIf { !(findProperty("nk.titles") as String?).isNullOrBlank() },
     ),
 ) { it.isFile }
+require(nightly == null || releaseSigning == null) { "A nightly build cannot use release signing" }
 
 val bundledAssets: File = layout.buildDirectory.dir("generated/nk-assets").get().asFile
 val toolchain: File? = (findProperty("nk.toolchain") as String?)?.let { File(it) }?.also { dir ->
@@ -384,6 +397,14 @@ val fetchNativeDeps = tasks.register<Exec>("fetchNativeDeps") {
 val vfpuTables = File(repoRoot, "assets/vfpu")
 require(File(vfpuTables, "PROVENANCE.json").isFile) {
     "$vfpuTables holds no PROVENANCE.json; the app bundles the runtime's VFPU tables from there"
+}
+
+// The launcher's fonts, music and disc list, which a release package's source/ leaves to its bin/ (#5987).
+val playerBin = File(repoRoot.parentFile, "bin")
+val playerRoot = if (repoRoot.name == "source" && File(playerBin, "assets").isDirectory) playerBin else repoRoot
+for (path in listOf("assets/music/launcher/ChillLofi.ogg", "assets/music/launcher/PROVENANCE.md",
+                    "assets/redump/redump-psp.zip", "assets/fonts/ui/manifest.json")) {
+    require(File(playerRoot, path).isFile) { "Missing $path in $playerRoot" }
 }
 
 // The project's replacement PSP fonts (#4012), which a game draws its text with when the user has
@@ -446,7 +467,7 @@ val stageBundledAssets = tasks.register<Sync>("stageBundledAssets") {
     dependsOn(generateProjectFonts)
     dependsOn(generateProjectNotices)
     into(bundledAssets)
-    from(File(repoRoot, "assets/fonts/ui")) { into("app/assets/fonts/ui") }
+    from(File(playerRoot, "assets/fonts/ui")) { into("app/assets/fonts/ui") }
     from(projectFontDir) {
         include(projectFonts.flatMap { listOf("$it.pgf", "$it.json", "$it-OFL.txt") })
         into("app/font")
@@ -473,8 +494,9 @@ val stageBundledAssets = tasks.register<Sync>("stageBundledAssets") {
     from(File(repoRoot, "NOTICE.md")) { into("app/assets/licenses") }
     from(File(repoRoot, "CREDITS.md")) { into("app/assets/licenses") }
     from(File(projectNotices, "THIRD_PARTY_NOTICES")) { into("app/assets/licenses/THIRD_PARTY_NOTICES") }
-    from(File(repoRoot, "assets/music/launcher/ChillLofi.ogg")) { into("app/assets/music/launcher") }
-    from(File(repoRoot, "assets/redump")) { into("app/assets/redump") }
+    from(File(playerRoot, "assets/music/launcher/ChillLofi.ogg")) { into("app/assets/music/launcher") }
+    from(File(playerRoot, "assets/music/launcher/PROVENANCE.md")) { into("app/assets/music/launcher") }
+    from(File(playerRoot, "assets/redump")) { into("app/assets/redump") }
     // TitleActivity runs from the app files directory. The runtime loads these
     // tables there, including when the PC-built library lives in a package.
     from(vfpuTables) { into("app/assets/vfpu") }
@@ -513,15 +535,18 @@ android {
     buildToolsVersion = "37.0.0"
 
     defaultConfig {
-        applicationId = "io.github.jstar269.nakagawa"
+        applicationId = if (nightly == null) "io.github.jstar269.nakagawa" else "io.github.jstar269.nakagawa.nightly"
+        manifestPlaceholders["appLabel"] = if (nightly == null) "@string/app_name" else "Nakagawa Nightly"
+        manifestPlaceholders["launcherLabel"] = if (nightly == null) "@string/launcher_label" else "Nakagawa Nightly"
+        testInstrumentationRunner = "io.github.jstar269.nakagawa.PickerTest"
         // API 30 (Android 11) is the supported minimum (#5129). API 29 already gave ELF TLS for
         // the runtime's _Thread_local state and Vulkan 1.1 on 64-bit devices. A title library still links for API 29
         // (tools/nk_cli.py ANDROID_TITLE_API), which every such device provides. 32-bit ABIs
         // are out of scope (#360).
         minSdk = 30
         targetSdk = 37
-        versionCode = androidVersionCode(playerVersion)
-        versionName = playerVersion
+        versionCode = nightly?.let { nightlyVersionCode(it) } ?: androidVersionCode(playerVersion)
+        versionName = nightly ?: playerVersion
         ndk {
             abiFilters += abis
         }

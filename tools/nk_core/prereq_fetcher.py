@@ -7,19 +7,22 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
+from fnmatch import fnmatchcase
+from functools import lru_cache
 import hashlib
 import io
 import json
 import lzma
 import os
 from pathlib import Path, PurePosixPath
+import posixpath
 import re
 import shutil
 import sys
 import tarfile
 import tempfile
 import time
-from typing import Any, Callable, Generator, IO
+from typing import Any, Callable, Collection, Generator, IO, Iterable
 from urllib.parse import urljoin, urlsplit
 import zipfile
 
@@ -32,7 +35,10 @@ ProgressCallback = Callable[[str, int, int], None]
 CancelCheck = Callable[[], bool]
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 CHUNK_SIZE = 64 * 1024
-MERGE_BACKUP_PREFIX = ".prereq-merge-backup-"
+# Where a tool's old files wait while its new ones move in. Short: package_builder_path_problem
+# (src/player/package_builder.c) counts the longest name of a download by .staging, not by this.
+MERGE_BACKUP_PREFIX = ".old-"
+LEFT_BACKUPS = (MERGE_BACKUP_PREFIX + "*", ".prereq-merge-backup-*")  # the second: before #6050
 CANCEL_POLL_SECONDS = 0.1  # how long a download that waits on the network takes to see a cancel
 
 
@@ -40,7 +46,7 @@ CANCEL_POLL_SECONDS = 0.1  # how long a download that waits on the network takes
 # what "exists" means, and the table of cases that tools/test_prereq_fetcher.py shares with the
 # player's test; src/core/nk_platform_posix.c is the player's side of it.
 _PATH_LIMIT = 512  # NK_MAX_PATH: the player cannot name a folder whose path is this long
-_LAYOUT_DECISIONS: dict[tuple[str, ...], bool] = {}
+_LAYOUT_DECISIONS: dict[tuple[str, ...], tuple[bool, str]] = {}
 
 
 def _named(path: str) -> str:
@@ -87,7 +93,7 @@ def _exists(folders: tuple[str, str, str]) -> bool:
     return any(folder and os.path.lexists(folder) for folder in folders)
 
 
-def _old_layout_in_use(platform: str) -> bool:
+def _old_layout_in_use(platform: str, notice: bool) -> bool:
     """The player's rule: the old layout when it exists, else the new one. Decided once per process
     for the same HOME and XDG variables, as in the player; nothing is recorded on disk."""
     key = (platform,) + tuple(
@@ -95,8 +101,19 @@ def _old_layout_in_use(platform: str) -> bool:
         for value in (os.environ.get(name) for name in ("HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"))
     )
     if key not in _LAYOUT_DECISIONS:
-        _LAYOUT_DECISIONS[key] = _exists(_layout_folders(True, platform))
-    return _LAYOUT_DECISIONS[key]
+        old = _layout_folders(True, platform)
+        new = _layout_folders(False, platform)
+        use_old = _exists(old)
+        message = ""
+        if use_old and old[1] and new[1] and _exists(new):
+            message = (f"Nakagawa uses your old data folder, {old[1]}. There's also a new one, {Path(new[1]).parent}. "
+                       'To switch, see "Switching to the new data folder" in docs/SETUP.md.')
+        _LAYOUT_DECISIONS[key] = use_old, message
+    use_old, message = _LAYOUT_DECISIONS[key]
+    if notice and message:
+        print(message, file=sys.stderr)
+        _LAYOUT_DECISIONS[key] = use_old, ""
+    return use_old
 
 
 def _data_root_before_324() -> Path:
@@ -112,7 +129,7 @@ def _data_root_before_324() -> Path:
     return Path(data)
 
 
-def default_data_root() -> Path:
+def default_data_root(*, notice: bool = False) -> Path:
     """Return the player's per-user data root; never place downloads by an ISO."""
     if os.name == "nt":
         base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
@@ -122,7 +139,7 @@ def default_data_root() -> Path:
                 "does not identify an application-data directory."
             )
         return Path(base) / "Nakagawa" / "data"
-    if _old_layout_in_use(sys.platform):
+    if _old_layout_in_use(sys.platform, notice):
         return _data_root_before_324()
     data = _layout_folders(False, sys.platform)[1]
     if not data:
@@ -967,7 +984,7 @@ def _install_artifacts(
 
     # What an install that was killed had unpacked. Every file is unpacked again below, from the
     # archives that were already checked, so nothing here is needed.
-    for leftover in (staging_root, *install_root.glob(MERGE_BACKUP_PREFIX + "*")):
+    for leftover in (staging_root, *(path for name in LEFT_BACKUPS for path in install_root.glob(name))):
         shutil.rmtree(leftover, ignore_errors=True)
     if record_each:
         # Earlier fetchers used filename.part. Current downloads own hidden random names,
@@ -996,12 +1013,10 @@ def _install_artifacts(
             and _is_running_executable(python_root / "python.exe")
         )
         staging_root.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=f"{item['id']}-", dir=staging_root) as temporary:
-            item_stage = Path(temporary)
-            staged_payload = item_stage / "payload"
-            staged_notices = item_stage / "notices"
-            staged_payload.mkdir()
-            staged_notices.mkdir()
+        # Short names: Windows may allow only 259 characters, and one of GCC's headers has 110 below here.
+        with tempfile.TemporaryDirectory(prefix="", dir=staging_root) as payload, \
+                tempfile.TemporaryDirectory(prefix="", dir=staging_root) as notices:
+            staged_payload, staged_notices = Path(payload), Path(notices)
             if format_name == "zip":
                 notice_paths = _extract_zip(item, archive, staged_payload,
                                             staged_notices, cancelled)
@@ -1068,17 +1083,66 @@ def _install_artifacts(
 BUNDLE_RECORD = "installed.json"
 BUNDLE_INVENTORY = "bundle-inventory.txt"
 BUNDLE_TREES = ("msys64", "notices", "python")
-# What BUILD PACKAGE runs from the bundle; a bundle without them is useless.
+#: The import libraries every game build links (#5997), as files in lib/. The first row is the title's own link
+#: line (mk/), the second what makes in-game text (the SDL3_ttf probe in mk/build_common.mk) and the programs
+#: nk_cli.py compiles for itself, the third what GCC adds to each link, the last what a link that loads SDL3
+#: late needs (#6168). A test holds the list against those link lines: one library too few stops every game build.
+BUNDLE_LIBRARIES = (
+    "libSDL3.dll.a", "libvulkan-1.dll.a", "libmfplat.a", "libgdi32.a", "libole32.a", "libshell32.a", "libuuid.a",
+    "libwinmm.a", "libws2_32.a",
+    "libSDL3_ttf.dll.a", "libwinhttp.a", "libbcrypt.a", "libm.a",
+    "libmingw32.a", "libmingwex.a", "libmsvcrt.a", "libkernel32.a", "libpthread.dll.a", "libadvapi32.a", "libuser32.a",
+    "libdelayimp.a",
+)
+#: What BUILD GAME needs from the bundle, "*" for GCC's version; a bundle without one of them is refused.
+#: It runs the programs in bin/. GCC runs its own cc1 and collect2, and as and ld from its target
+#: folder, and refuses to link without the linker plugin, which nothing here uses otherwise.
 BUNDLE_REQUIRED_FILES = (
     "python/python.exe",
     "msys64/ucrt64/bin/gcc.exe",
     "msys64/ucrt64/bin/mingw32-make.exe",
+    "msys64/ucrt64/bin/objdump.exe",
+    "msys64/ucrt64/bin/windres.exe",
+    # These make the library that loads SDL3 late (#6168). dlltool runs as, which it finds beside itself.
+    "msys64/ucrt64/bin/as.exe",
+    "msys64/ucrt64/bin/dlltool.exe",
+    "msys64/ucrt64/bin/nm.exe",
+    "msys64/ucrt64/bin/objcopy.exe",
+    "msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/*/cc1.exe",
+    "msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/*/collect2.exe",
+    "msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/*/liblto_plugin.dll",
+    "msys64/ucrt64/x86_64-w64-mingw32/bin/as.exe",
+    "msys64/ucrt64/x86_64-w64-mingw32/bin/ld.exe",
+    *(f"msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/*/{name}"
+      for name in ("crtbegin.o", "crtend.o", "libgcc.a", "libgcc_eh.a")),
+    *(f"msys64/ucrt64/lib/{name}" for name in ("crt2.o", "default-manifest.o", *BUNDLE_LIBRARIES)),
+    # A game gets these DLLs, and a build without SDL3_ttf's header or DLL makes a game without in-game text.
+    "msys64/ucrt64/bin/SDL3.dll",
+    "msys64/ucrt64/bin/SDL3_ttf.dll",
+    "msys64/ucrt64/bin/vulkan-1.dll",
+    "msys64/ucrt64/include/vulkan/vulkan.h",
+    "msys64/ucrt64/include/vulkan/vulkan_core.h",
+    "msys64/ucrt64/include/vulkan/vk_platform.h",
+    "msys64/ucrt64/include/SDL3/SDL.h",
+    "msys64/ucrt64/include/SDL3/SDL_version.h",
+    "msys64/ucrt64/include/SDL3/SDL_vulkan.h",
+    "msys64/ucrt64/include/SDL3_ttf/SDL_textengine.h",
+    "msys64/ucrt64/include/SDL3_ttf/SDL_ttf.h",
 )
-# Release policy (#1285): the GFDL-licensed documentation in these folders
-# of every msys64 prefix is not needed to build and is not shipped in prereqs/. Every
-# package's licence and copying files stay in notices/, and the full upstream
-# documentation is in the corresponding-source archive.
-BUNDLE_STRIPPED_DOCUMENTATION = ("share/doc", "share/info", "share/man")
+#: What else a bundle carries from the pinned packages: these files, the headers a build can include
+#: (_build_headers) and the DLLs its programs and the game load (_build_dlls). The rest stays out (#5987,
+#: #5997): the second names of the compiler, each a full copy because a ZIP has no links; the C++
+#: compiler, the link-time optimiser and the rest of the binutils in bin/, which no game build runs, because
+#: the player, the runtime and the games are C; import libraries, headers and DLLs no build uses;
+#: translations; the libraries' own programs and data; and the GFDL manuals in share/doc, share/info and
+#: share/man (release policy, #1285). Every package's licence and copying files are in notices/, those it
+#: keeps only in share/doc included, and the source archive has the whole packages' source.
+BUNDLE_ALLOWED = (
+    # An Android build from a PC takes these two folders whole (nk_cli.py).
+    r"msys64/ucrt64/include/SDL3(_ttf)?/.+",
+    # tools/package_notices.py takes a folder for a toolchain only with its licences.
+    r"msys64/ucrt64/share/licenses/.+",
+)
 # Names the source file of every bundled artifact (see _source_notice).
 BUNDLE_SOURCE_NOTICE = "notices/SOURCES.txt"
 
@@ -1114,34 +1178,104 @@ def _materialize_links(root: Path) -> None:
                 shutil.copyfile(target, link)
 
 
-def _is_stripped_documentation(relative: str) -> bool:
-    parts = relative.split("/")
-    return (len(parts) > 4 and parts[0] == "msys64"
-            and "/".join(parts[2:4]) in BUNDLE_STRIPPED_DOCUMENTATION)
+_INCLUDE = re.compile(rb'^[ \t]*#[ \t]*include(?:_next)?[ \t]*[<"]([^>"\r\n]+)[>"]', re.MULTILINE)
+_COMPUTED_INCLUDE = re.compile(rb'^[ \t]*#[ \t]*include(?:_next)?[ \t]+([A-Za-z_]\w*)', re.MULTILINE)
+_HEADER = re.compile(r"msys64/ucrt64/(?:include|lib/gcc/x86_64-w64-mingw32/[^/]+/include)/(.+)")
 
 
-def _strip_documentation(root: Path) -> dict:
-    """Remove share/doc, share/info and share/man from every msys64 prefix of a staged bundle."""
-    msys = root / "msys64"
-    prefixes = sorted(path for path in msys.iterdir() if path.is_dir()) if msys.is_dir() else []
-    removed: list[str] = []
-    file_count = 0
-    removed_bytes = 0
-    for prefix in prefixes:
-        for relative in BUNDLE_STRIPPED_DOCUMENTATION:
-            folder = prefix / relative
-            if not folder.exists():
-                continue
-            name = folder.relative_to(root).as_posix()
-            if folder.is_symlink() or not folder.is_dir():
-                raise PrerequisiteFetchError(f"BUNDLE_PATH_REJECTED: {name} is not a folder.")
-            for directory, _dirnames, filenames in os.walk(folder):
-                for filename in filenames:
-                    file_count += 1
-                    removed_bytes += (Path(directory) / filename).stat().st_size
-            shutil.rmtree(folder)
-            removed.append(name)
-    return {"paths": removed, "file_count": file_count, "bytes": removed_bytes}
+def _included_names(text: bytes) -> list[str]:
+    """What a C file includes, lower-case because Windows ignores letter case."""
+    return [name.decode("utf-8", "replace").strip().replace("\\", "/").lower() for name in _INCLUDE.findall(text)]
+
+
+@lru_cache(maxsize=1)
+def _source_includes() -> frozenset[str]:
+    """Every name this repository's C sources include."""
+    return frozenset(name for folder in ("src", "third_party") for path in (REPOSITORY_ROOT / folder).rglob("*")
+                     if path.suffix in {".c", ".h", ".inc"} for name in _included_names(path.read_bytes()))
+
+
+def _build_headers(root: Path, files: Iterable[str]) -> set[str]:
+    """The headers among ``files`` that a build can read: those the C sources include and those they include
+    in turn, with every #if branch taken. A header that includes what a macro names is refused, because the
+    file it reads cannot be told from its text."""
+    headers: dict[str, list[str]] = {}
+    for relative in files:
+        if match := _HEADER.fullmatch(relative):
+            headers.setdefault(match[1].lower(), []).append(relative)
+    found: set[str] = set()
+    pending = [("", name) for name in _source_includes()]
+    while pending:
+        folder, name = pending.pop()
+        for logical in {name, posixpath.normpath(posixpath.join(folder, name))}:  # a header names its neighbours too
+            for relative in headers.get(logical, ()):
+                if relative in found:
+                    continue
+                found.add(relative)
+                text = (root / relative).read_bytes()
+                if computed := _COMPUTED_INCLUDE.search(text):
+                    raise PrerequisiteFetchError(
+                        f"BUNDLE_HEADER_UNKNOWN: {relative} includes the file {computed[1].decode('ascii')} names.")
+                pending += [(posixpath.dirname(logical), inner) for inner in _included_names(text)]
+    return found
+
+
+def _build_dlls(root: Path, files: Iterable[str]) -> set[str]:
+    """The DLLs in bin/ that the required programs and DLLs load, directly or through another."""
+    # From here only: tools/package_notices.py imports this module.
+    if (tools := str(REPOSITORY_ROOT / "tools")) not in sys.path:
+        sys.path.insert(0, tools)
+    from package_notices import PackageRouteError, is_system_dll, parse_pe_imports
+
+    names = list(files)
+    dlls = {PurePosixPath(name).name.lower(): name for name in names
+            if re.fullmatch(r"msys64/ucrt64/bin/[^/]+\.dll", name, re.IGNORECASE)}
+    pending = [name for name in names if name.startswith("msys64/") and name.lower().endswith((".exe", ".dll"))
+               and any(fnmatchcase(name, required) for required in BUNDLE_REQUIRED_FILES)]
+    found: set[str] = set()
+    while pending:
+        try:
+            imported = parse_pe_imports(root / pending.pop())
+        except PackageRouteError as exc:
+            raise PrerequisiteFetchError(f"BUNDLE_PROGRAM_UNREADABLE: {exc}") from exc
+        for name in imported:
+            relative = dlls.get(name.lower())
+            if not relative and not is_system_dll(name):
+                raise PrerequisiteFetchError(f"BUNDLE_INCOMPLETE: the bundle does not hold {name}.")
+            if relative and relative not in found:
+                found.add(relative)
+                pending.append(relative)
+    return found
+
+
+def _bundle_carries(root: Path, files: Collection[str]) -> set[str]:
+    """Which of a tree's ``files`` a bundle carries: all outside msys64/, and there what a game build uses."""
+    return {name for name in files
+            if not name.startswith("msys64/")
+            or any(fnmatchcase(name, required) for required in BUNDLE_REQUIRED_FILES)
+            or any(re.fullmatch(pattern, name) for pattern in BUNDLE_ALLOWED)
+            } | _build_headers(root, files) | _build_dlls(root, files)
+
+
+def _leave_out_unused(root: Path) -> dict:
+    """Remove from a staged bundle the package files no game build uses; how many went, and their bytes."""
+    files = _bundle_files(root)
+    unused = sorted(set(files) - _bundle_carries(root, files))
+    size = 0
+    for relative in unused:
+        path = root / relative
+        size += path.stat().st_size
+        path.unlink()
+    for directory, _dirnames, _filenames in os.walk(root / "msys64", topdown=False):
+        if not any(Path(directory).iterdir()):
+            Path(directory).rmdir()
+    return {"file_count": len(unused), "bytes": size}
+
+
+def missing_bundle_files(relatives: Iterable[str], required_files: Iterable[str] = BUNDLE_REQUIRED_FILES) -> list[str]:
+    """The required files, or patterns, that none of a bundle's ``relatives`` is."""
+    names = list(relatives)
+    return [required for required in required_files if not any(fnmatchcase(name, required) for name in names)]
 
 
 def _is_link_or_junction(path: Path) -> bool:
@@ -1197,8 +1331,8 @@ def stage_bundle(
 
     Every artifact is downloaded into download_cache (or reused from it) and checked
     against its pinned size and SHA-256 before it is unpacked with the per-user
-    installer's own extraction rules. The GFDL-licensed documentation folders are
-    stripped, notices/SOURCES.txt names each artifact's pinned source file, and the
+    installer's own extraction rules. The files no game build uses are left out (_bundle_carries),
+    with their DLL records, notices/SOURCES.txt names each artifact's pinned source file, and the
     result is verified again before returning. A manifest without a pinned source for
     every artifact is refused: the bundle never ships without its corresponding source.
     """
@@ -1222,16 +1356,19 @@ def stage_bundle(
     )
     shutil.rmtree(destination / ".staging", ignore_errors=True)
     _materialize_links(destination)
-    stripped = _strip_documentation(destination)
+    left_out = _leave_out_unused(destination)
+    for entry in records.values():
+        if "package" in entry:
+            entry["package"]["dlls"] = {path: digest for path, digest in entry["package"]["dlls"].items()
+                                        if (destination / "msys64" / path).is_file()}
     by_id = {source["id"]: source for source in sources}
     copied = _stage_source_notices(manifest, by_id, destination, download_cache,
                                    progress=progress, retries=retries, allow_http=allow_http)
     for item_id, paths in copied.items():
         records[item_id]["notices"] = sorted(records[item_id]["notices"] + paths)
     _check_bundled_libraries(manifest, by_id, destination)
-    for required in required_files:
-        if not (destination / required).is_file():
-            raise PrerequisiteFetchError(f"BUNDLE_INCOMPLETE: the pinned artifacts do not provide {required}.")
+    for required in missing_bundle_files(_bundle_files(destination), required_files):
+        raise PrerequisiteFetchError(f"BUNDLE_INCOMPLETE: the pinned artifacts do not provide {required}.")
     with (destination / BUNDLE_SOURCE_NOTICE).open("w", encoding="utf-8", newline="\n") as stream:
         stream.write(_source_notice(manifest_bytes, manifest, sources))
     entries = _bundle_inventory(destination)
@@ -1244,25 +1381,26 @@ def stage_bundle(
         "inventory": BUNDLE_INVENTORY,
         "file_count": len(entries),
         "unpacked_bytes": sum(size for _, size, _ in entries),
-        "stripped_documentation": stripped,
+        "left_out": left_out,
     }
     _write_install_record(destination / BUNDLE_RECORD, {
         "schema_version": 1,
         "bundle": bundle,
         "installed": records,
     })
-    return verify_bundle(manifest_path, destination)
+    return verify_bundle(manifest_path, destination, required_files=required_files)
 
 
-def verify_bundle(manifest_path: Path, bundle_root: Path) -> dict:
+def verify_bundle(manifest_path: Path, bundle_root: Path, *,
+                  required_files: tuple[str, ...] = BUNDLE_REQUIRED_FILES) -> dict:
     """Check a staged or extracted bundle completely, file contents included.
 
     The record must name the manifest's exact bytes and hold exactly its ready
     artifacts with their pinned version, size and SHA-256; every inventory line must
     match its file's size and SHA-256; no file outside the inventory may exist
-    under python/, msys64/ or notices/; no stripped documentation folder may hold a
-    file; and notices/SOURCES.txt must name the manifest's pinned sources. Returns the
-    record's bundle section.
+    under python/, msys64/ or notices/; msys64/ must hold every file a game build needs and
+    only files it uses; the package records must name exactly the DLLs under msys64/; and
+    notices/SOURCES.txt must name the manifest's pinned sources. Returns the record's bundle section.
     """
     manifest_bytes = Path(manifest_path).read_bytes()
     manifest = json.loads(manifest_bytes)
@@ -1304,8 +1442,6 @@ def verify_bundle(manifest_path: Path, bundle_root: Path) -> dict:
                 or not size_text.isdigit() or relative in listed):
             raise PrerequisiteFetchError(f"BUNDLE_INVALID: inventory line {number} is malformed.")
         listed[_check_bundle_path(relative)] = (digest, int(size_text))
-        if _is_stripped_documentation(relative):
-            raise PrerequisiteFetchError(f"BUNDLE_INVALID: {relative} is documentation the bundle does not ship.")
     if len(listed) != bundle.get("file_count") or sum(size for _, size in listed.values()) != bundle.get("unpacked_bytes"):
         raise PrerequisiteFetchError("BUNDLE_INVALID: the file inventory does not match its record.")
     for relative, (digest, size) in listed.items():
@@ -1323,9 +1459,19 @@ def verify_bundle(manifest_path: Path, bundle_root: Path) -> dict:
     unlisted = sorted(set(bundle_files) - set(listed))
     if unlisted:
         raise PrerequisiteFetchError(f"BUNDLE_INVALID: {unlisted[0]} is not in the file inventory.")
+    for required in missing_bundle_files(listed, required_files):
+        raise PrerequisiteFetchError(f"BUNDLE_INCOMPLETE: the bundle does not hold {required}.")
+    unused = sorted(set(listed) - _bundle_carries(bundle_root, listed))
+    if unused:
+        raise PrerequisiteFetchError(f"BUNDLE_INVALID: {unused[0]} is not a file the bundle ships.")
     # The package records tools/package_notices.py reads in place of a pacman database
     # (#3450) must name the pinned package and the exact bytes the bundle ships.
+    recorded: set[str] = set()
     for item_id, item in ready.items():
+        notices = installed[item_id].get("notices")
+        expected = {path for path in listed if path.startswith(f"notices/{item_id}/")}
+        if not isinstance(notices, list) or not all(isinstance(n, str) for n in notices) or set(notices) != expected:
+            raise PrerequisiteFetchError(f"BUNDLE_INVALID: {item_id} notices differ from the file inventory.")
         package = installed[item_id].get("package")
         if package is None:
             continue
@@ -1340,6 +1486,12 @@ def verify_bundle(manifest_path: Path, bundle_root: Path) -> dict:
                 raise PrerequisiteFetchError(
                     f"BUNDLE_INVALID: msys64/{relative} is not the DLL {item_id} installed."
                 )
+            recorded.add(f"msys64/{relative}")
+    unrecorded = sorted(relative for relative in listed
+                        if relative.startswith("msys64/") and relative.lower().endswith(".dll")
+                        and relative not in recorded)
+    if unrecorded:
+        raise PrerequisiteFetchError(f"BUNDLE_INVALID: no package record names {unrecorded[0]}.")
     if (BUNDLE_SOURCE_NOTICE not in listed or (bundle_root / BUNDLE_SOURCE_NOTICE).read_bytes()
             != _source_notice(manifest_bytes, manifest, sources).encode("utf-8")):
         raise PrerequisiteFetchError(f"BUNDLE_INVALID: {BUNDLE_SOURCE_NOTICE} does not name the pinned sources.")
@@ -1491,9 +1643,9 @@ def _source_notice(manifest_bytes: bytes, manifest: dict, sources: list[dict]) -
         "nakagawa-recomp-<version>-prerequisite-sources.zip: the MSYS2 source package",
         "(*.src.tar.zst) of each MSYS2 package, the python.org source release of CPython, and",
         "the source releases of the libraries built into the CPython runtime. Each file below",
-        "is pinned by size and SHA-256 in that manifest. The documentation folders share/doc,",
-        "share/info and share/man are not shipped in prereqs/; the licence and copying files",
-        "of every package are in prereqs/notices.",
+        "is pinned by size and SHA-256 in that manifest. prereqs/ holds the files of these",
+        "packages that a game build uses; the licence and copying files of every package are in",
+        "prereqs/notices.",
         "",
         f"Manifest SHA-256: {hashlib.sha256(manifest_bytes).hexdigest()}",
     ]

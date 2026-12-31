@@ -251,6 +251,7 @@ static void test_menu(void) {
     (void)frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
     (void)settle(ui, &state, &model);
     CHECK(frame_has_text(ui, &state, &model, "Coins"), "pause lists the first cheat");
+    CHECK(frame_has_text(ui, &state, &model, "CHEATS (EXPERIMENTAL) 1 OF 2"), "pause labels experimental cheats");
     action = frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
     CHECK(action.kind == NK_OVERLAY_ACT_TOGGLE_CHEAT && action.value == 0, "live change");
     (void)frame_with(ui, &state, &model, NK_UI_EV_NAV, NK_UI_DIR_DOWN);

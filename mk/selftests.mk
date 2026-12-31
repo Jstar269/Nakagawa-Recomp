@@ -152,7 +152,7 @@ native-core-tests: profiler-selftest
 gui-present-selftest:
 	$(CC) $(CFLAGS) -Isrc/ui -DSR_GUI_PRESENT_SELFTEST -DSR_VIDEOREC_SELFTEST -ffunction-sections -fdata-sections \
 		$(LDFLAGS) $(LD_GC_SECTIONS) -o $(BUILD_DIR)/gui_present_selftest.exe \
-		src/rt/gui.c src/rt/ace.c src/rt/videorec.c src/core/nk_shared_helpers.c $(LIBS)
+		src/rt/gui.c src/rt/sr_coro.c src/rt/ace.c src/rt/videorec.c src/core/nk_shared_helpers.c $(LIBS)
 	$(BUILD_DIR)/gui_present_selftest.exe
 
 # vfpu-tables-selftest — fail-closed VFPU table loader regression suite (issue #187):
@@ -289,12 +289,12 @@ ace-selftest:
 
 # motion-match-selftest - the draw matcher of render-state motion (src/rt/motion_match.c, #2081):
 # anchors, reorder, spawn and despawn, rebuilds at a new address, ties, teleports and each
-# frame cut, on synthetic PRIM lists. Built from motion_match.c and its test alone (pure C).
+# frame cut, plus matrix interpolation (#1272) on synthetic scene records.
 native-core-tests: motion-match-selftest
 motion-match-selftest:
-	$(CC) -std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/rt \
+	$(CC) -std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/rt -DGE_INTERP_SELFTEST \
 		-o $(BUILD_DIR)/motion_match_selftest$(EXE_EXT) tests/native/motion_match_selftest.c \
-		src/rt/motion_match.c -lm
+		src/rt/motion_match.c src/rt/ge_interp.c -lm
 	$(BUILD_DIR)/motion_match_selftest$(EXE_EXT)
 
 # motion-tap-selftest - the frame store, the bridge to the matcher and the in-between builder of
@@ -485,8 +485,8 @@ dialog-ui-selftest:
 # unset and must never be committed. No game inputs required.
 
 atrac3p-selftest:
-	$(CC) $(CFLAGS) -Isrc/rt/atrac3p -Isrc/rt/atrac3p/libavcodec \
-		-Isrc/rt/atrac3p/libavutil $(LDFLAGS) \
+	$(CC) -Isrc/rt/atrac3p -Isrc/rt/atrac3p/libavcodec \
+		-Isrc/rt/atrac3p/libavutil $(CFLAGS) $(LDFLAGS) \
 		-o $(BUILD_DIR)/atrac3p_selftest.exe \
 		tests/native/atrac3p_selftest.c $(ATRAC3P_SRCS) src/rt/vfpu_tables.c -lm
 	$(BUILD_DIR)/atrac3p_selftest.exe
@@ -499,8 +499,8 @@ atrac3p-selftest:
 # no fixtures required. With NK_PCM_WAV_DIR=<dir> it also writes the decoded canary
 # PCM there as WAV files (tests/native/pcm_wav_dump.c), to listen to while debugging.
 atrac3p-bridge-selftest:
-	$(CC) $(CFLAGS) -Isrc/rt/atrac3p -Isrc/rt/atrac3p/libavcodec \
-		-Isrc/rt/atrac3p/libavutil -Itests/native $(LDFLAGS) \
+	$(CC) -Isrc/rt/atrac3p -Isrc/rt/atrac3p/libavcodec \
+		-Isrc/rt/atrac3p/libavutil -Itests/native $(CFLAGS) $(LDFLAGS) \
 		-o $(BUILD_DIR)/atrac3p_bridge_selftest.exe \
 		tests/native/atrac3p_bridge_selftest.c src/rt/atrac3p_bridge.c src/rt/perf.c tests/native/pcm_wav_dump.c \
 		$(ATRAC3P_SRCS) src/rt/vfpu_tables.c -lm
@@ -515,8 +515,8 @@ atrac3p-bridge-selftest:
 ATRAC3P_TITLE ?= place_game_here/EXTRACTED/PSP_GAME/USRDIR/data/sound/bgm/bgm_title.sgb
 
 atrac3p-title-accept:
-	$(CC) $(CFLAGS) -Isrc/rt/atrac3p -Isrc/rt/atrac3p/libavcodec \
-		-Isrc/rt/atrac3p/libavutil $(LDFLAGS) \
+	$(CC) -Isrc/rt/atrac3p -Isrc/rt/atrac3p/libavcodec \
+		-Isrc/rt/atrac3p/libavutil $(CFLAGS) $(LDFLAGS) \
 		-o $(BUILD_DIR)/atrac3p_title_accept.exe \
 		src/rt/atrac3p_title_accept.c src/rt/atrac3p_bridge.c src/rt/perf.c \
 		$(ATRAC3P_SRCS) src/rt/vfpu_tables.c -lm
@@ -998,7 +998,7 @@ native-core-tests: psmf-media-focused-selftest
 endif
 
 audio-selftest:
-	$(CC) $(CFLAGS) -Isrc/rt -DSR_AUDIO_SELFTEST \
+	$(CC) $(CFLAGS) $(LDFLAGS) -Isrc/rt -DSR_AUDIO_SELFTEST \
 		src/rt/audio_sdl3.c src/rt/perf.c -lSDL3 -lm \
 		-o $(BUILD_DIR)/audio_selftest$(EXE_EXT)
 	$(BUILD_DIR)/audio_selftest$(EXE_EXT)
@@ -1007,7 +1007,7 @@ audio-selftest:
 # sr_audio_resampler_* streaming converter. Uses $(CFLAGS) so RUNTIME_OPT (default -O0)
 # selects the optimisation level for both sides of a comparison.
 audio-resampler-bench:
-	$(CC) $(CFLAGS) -Isrc/rt -o $(BUILD_DIR)/audio_resampler_bench$(EXE_EXT) \
+	$(CC) $(CFLAGS) $(LDFLAGS) -Isrc/rt -o $(BUILD_DIR)/audio_resampler_bench$(EXE_EXT) \
 		tests/fixtures/audio_resampler_bench/audio_resampler_bench.c src/rt/audio_resample.c src/rt/perf.c -lm
 	$(BUILD_DIR)/audio_resampler_bench$(EXE_EXT)
 
@@ -1109,8 +1109,8 @@ endef
 
 # The thread selftest and its variants (the dialog renderer's, the AOT boundary's) each keep their
 # own objects, so switching between them relinks without recompiling.
-HLE_THREAD_SELFTEST_CFLAGS = $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -DSR_HLE_THREAD_SELFTEST -DSR_CORO_LIFECYCLE_TEST -DSR_SCHED_LIVENESS_TEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(HLE_AOT_BOUNDARY_DEFINE) $(HLE_THREAD_SELFTEST_FLAGS) \
-	$(HLE_INCLUDES) $(HLE_SELFTEST_CODE_FLAGS)
+HLE_THREAD_SELFTEST_CFLAGS = $(HLE_INCLUDES) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -DSR_HLE_THREAD_SELFTEST -DSR_CORO_LIFECYCLE_TEST -DSR_SCHED_LIVENESS_TEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(HLE_AOT_BOUNDARY_DEFINE) $(HLE_THREAD_SELFTEST_FLAGS) \
+	$(HLE_SELFTEST_CODE_FLAGS)
 HLE_THREAD_SELFTEST_OBJ_DIR := $(BUILD_DIR)/selftest-obj/$(basename $(notdir $(HLE_THREAD_SELFTEST_BIN)))$(if $(HLE_AOT_BOUNDARY_DEFINE),-aot-boundary)
 HLE_THREAD_SELFTEST_INPUTS := $(HLE_THREAD_SELFTEST_SOURCE) $(HLE_THREAD_SELFTEST_EXTRA) $(HLE_SELFTEST_LINK_INPUTS)
 HLE_THREAD_SELFTEST_OBJS := $(call nk_selftest_objs,$(HLE_THREAD_SELFTEST_OBJ_DIR),$(HLE_THREAD_SELFTEST_INPUTS))
@@ -1195,7 +1195,7 @@ hle-title-selftest: hle-thread-selftest-build $(filter hle-thread-selftest,$(MAK
 # -Wno-unused-function: unused static helpers, mostly src/rt/hle.c; 225 warnings without it across the three hle-title-selftest configs (#735 item 9).
 # Each configuration compiles its objects beside the others' (see hle-thread-selftest-build); its
 # compile record runs the configuration tool first and holds the header it writes.
-HLE_TITLE_SELFTEST_CFLAGS = $(CFLAGS) -I$(HLE_TITLE_SELFTEST_DIR) $(HLE_SELFTEST_DEFINES) $(HLE_INCLUDES) $(HLE_SELFTEST_CODE_FLAGS)
+HLE_TITLE_SELFTEST_CFLAGS = $(HLE_INCLUDES) $(CFLAGS) -I$(HLE_TITLE_SELFTEST_DIR) $(HLE_SELFTEST_DEFINES) $(HLE_SELFTEST_CODE_FLAGS)
 HLE_TITLE_SELFTEST_OBJ_DIR := $(BUILD_DIR)/selftest-obj/hle-title-$(HLE_TITLE_CONFIG)
 HLE_TITLE_SELFTEST_INPUTS := tests/native/hle_thread_selftest.c $(HLE_SELFTEST_LINK_INPUTS)
 HLE_TITLE_SELFTEST_OBJS := $(call nk_selftest_objs,$(HLE_TITLE_SELFTEST_OBJ_DIR),$(HLE_TITLE_SELFTEST_INPUTS))
@@ -1256,7 +1256,7 @@ $(PSP_ORACLE_SMOKE_HEADER) $(PSP_ORACLE_SMOKE_CHUNK) $(PSP_ORACLE_SMOKE_ADAPTER)
 #   -Wno-infinite-recursion: a generated guest loop in smoke_recomp_0.c ends in a dead tail call after an unconditional branch.
 #   -Wno-sign-compare -Wno-unused-parameter -Wno-parentheses -Wno-pointer-sign: FFmpeg n4.4 ATRAC3/ATRAC3+ subset sources in src/rt/atrac3p; import deltas are documented there.
 $(PSP_ORACLE_SMOKE_EXE): $(PSP_ORACLE_SMOKE_STAMP) $(H264_SUB_OBJS) $(PSP_ORACLE_SMOKE_HEADER) $(PSP_ORACLE_SMOKE_CHUNK) $(PSP_ORACLE_SMOKE_ADAPTER) tests/native/hle_thread_selftest.c $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_lan_host.c src/rt/audio_resample.c src/rt/audio_resample.h src/rt/osk_overlay.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_json.c src/core/nk_memstick_layout.c src/rt/prx_loader.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c $(PGD_BACKEND_SRC) $(PGD_CRYPTO_SRCS) $(RT_GE_O) $(GENERIC_TITLE_CONFIG_HEADER)
-	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(HLE_SELFTEST_DEFINES) $(HLE_INCLUDES) -DSR_PSP_ORACLE_SMOKE \
+	$(CC) $(HLE_INCLUDES) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(HLE_SELFTEST_DEFINES) -DSR_PSP_ORACLE_SMOKE \
 		-ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables \
 		-Wno-unused-function -Wno-format-truncation -Wno-missing-field-initializers \
 		-Wno-infinite-recursion -Wno-sign-compare -Wno-unused-parameter -Wno-parentheses -Wno-pointer-sign \
@@ -1477,6 +1477,12 @@ HIDDEN_WINDOW_TARGETS := \
 	vram-view-identity-selftest
 $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 
+# Mesa's software Vulkan driver compiles every pipeline with LLVM, which is nearly all of a run's time there. Without LLVM's
+# optimization passes (GALLIVM_PERF=nopt) gpu-coherence-selftest's write-mask leg took a fifth of the time and drew the same
+# pixels. No other driver reads the variable, and one set in the shell stays. Hosted CI runs the two targets named here on
+# that driver as well.
+$(HIDDEN_WINDOW_TARGETS) fsr3-pass-selftest hle-dialog-render-selftest: export GALLIVM_PERF ?= nopt
+
 # gpu-coherence-selftest — Vulkan-backed production-path regression for CPU writes that
 # overlap persistent GPU targets. The harness owns synthetic guest memory only; target
 # acquire, dirty notification, reacquire, and readback all execute ge_gpu.c's real path.
@@ -1630,6 +1636,10 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # layer 1.3.275 (Ubuntu 24.04's, which hosted CI installs) checks them by default. A machine
 # without the layer prints a SKIP line for each. The whole target runs under the layer, and fails
 # the same way, when SR_VULKAN_VALIDATION=1 is set for it (docs/DEBUGGING.md).
+# The dst-read cells also run under the layer on the interlock path, plain and with the native twin
+# (#6076). There the Vulkan SDK's layer reports WRITE_AFTER_WRITE between two draws of one render
+# pass on the target's storage image, which the fragment shader interlock orders and the layer does
+# not model. The selftest knows that one message and counts it apart; any other fails the leg.
 GPU_COHERENCE_BIN := $(BUILD_DIR)/gpu_coherence_selftest.exe
 # One leg of gpu-coherence-selftest: the binary's output as it printed it, and every SKIP line it printed (a device
 # that refuses the interlock, supersampling or the twin returns exit 0 with that line) added to GPU_COHERENCE_SKIPS
@@ -1701,14 +1711,14 @@ GPU_COHERENCE_MUTANT_FNS = nk_mutant_object() { printf '%s/%s.o' "$$1" "$$(print
 		done; \
 		$(CC) $(CFLAGS) $(GPU_COHERENCE_LDFLAGS) -o "$$1" $$nk_linked $(LIBS); }
 
-# Mesa's software Vulkan driver compiles every pipeline with LLVM, which is nearly all of a leg's time there. Without LLVM's
-# optimization passes (GALLIVM_PERF=nopt) the write-mask leg took a fifth of the time and drew the same pixels. No other
-# driver reads the variable, and one set in the shell stays.
-gpu-coherence-selftest vram-view-identity-selftest: export GALLIVM_PERF ?= nopt
 gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(NK_REQUIRE_POSIX_SHELL)
 	@: > "$(GPU_COHERENCE_SKIPS)"
 	$(GPU_COHERENCE_RUN)
+	$(GPU_COHERENCE_RUN) --case fallback-counts
+	$(GPU_COHERENCE_RUN) --case fallback-counts --twin-key off
+	$(GPU_COHERENCE_RUN) --case fallback-counts --smooth-lines off
+	$(GPU_COHERENCE_RUN) --case fallback-counts-timing
 	@export SR_GPU_STATS=1; $(GPU_COHERENCE_LEG) --case shutdown-diagnostics
 	@export SR_GPU_STATS=0 SR_GPU_LOG=1; $(GPU_COHERENCE_LEG) --case shutdown-diagnostics
 	$(GPU_COHERENCE_RUN) --case image-failure-restart
@@ -1938,6 +1948,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case dst-read
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --scale 4 --case dst-read
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case dst-read
+	$(GPU_COHERENCE_RUN) --validation --dst-read interlock --case dst-read
 	$(GPU_COHERENCE_RUN) --dst-read interlock --scale 4 --case dst-read
 	$(GPU_COHERENCE_RUN) --depth 32 --dst-read interlock --case dst-read
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case stencil-once
@@ -1975,6 +1986,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --validation --twin native --dst-read snapshot --case dst-read
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --scale 4 --case dst-read
 	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --case dst-read
+	$(GPU_COHERENCE_RUN) --validation --twin native --dst-read interlock --case dst-read
 	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --scale 4 --case dst-read
 	$(GPU_COHERENCE_RUN) --twin 1 --dst-read snapshot --case dst-read
 	$(GPU_COHERENCE_RUN) --twin 1 --dst-read snapshot --scale 4 --case dst-read
@@ -2837,9 +2849,10 @@ GPU_CAPTURE_BIN := $(BUILD_DIR)/gpu_capture_selftest.exe
 
 $(GPU_CAPTURE_BIN): shader-verify
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
-		-DSR_VIDEOREC_SELFTEST \
+		-DSR_VIDEOREC_SELFTEST -DSR_WINDOW_SELFTEST $(RT_NK_UI_FLAGS) \
 		$(LDFLAGS) $(LD_GC_SECTIONS) -o $(GPU_CAPTURE_BIN) \
 		tests/native/gpu_capture_selftest.c src/rt/perf.c \
+		$(if $(filter yes,$(SDL3_TTF_AVAILABLE)),$(filter-out src/ui/backend/nk_ui_vk.c,$(RT_NK_UI_SRCS))) \
 		$(SDL3VK_SRCS) $(LIBS)
 
 # The present-fault legs gpu-capture-selftest runs after its default run: unclassified and
@@ -3163,7 +3176,7 @@ selftest:
 # the backend this build selects: Media Foundation on Windows, the FFmpeg subset where
 # H264_FFMPEG=1. With neither, h264_null.c fails closed and the decode cases report SKIP.
 videocodec-selftest: $(GENERIC_TITLE_CONFIG_HEADER) $(H264_SUB_OBJS)
-	$(CC) $(CFLAGS) $(HLE_INCLUDES) -I$(GENERIC_TITLE_CONFIG_DIR) $(LDFLAGS) -o $(BUILD_DIR)/videocodec_selftest.exe \
+	$(CC) $(HLE_INCLUDES) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(LDFLAGS) -o $(BUILD_DIR)/videocodec_selftest.exe \
 		tests/native/videocodec_selftest.c src/rt/sr_coro.c src/rt/flight_recorder.c src/rt/guest_interp.c src/rt/domain_mode.c src/rt/stale_code.c src/rt/vfpu_tables.c src/rt/title_config.c src/rt/perf.c \
 		src/rt/psmf_producer.c src/rt/h264_null.c src/rt/h264_mf.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
 		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) $(PSMF_MEDIA_LIBS) -lm

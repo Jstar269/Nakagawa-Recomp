@@ -14,6 +14,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import hle_sources  # noqa: E402
+import makefile_text  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CC = shutil.which("gcc")
@@ -23,6 +24,17 @@ def _code(path: str) -> str:
     """The file's C code without comments and string literals."""
     text = (ROOT / path).read_text(encoding="utf-8")
     return re.sub(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"', " ", text, flags=re.S)
+
+
+def _linked_sources() -> list[str]:
+    """The project's C files that mk/lite_3ds.mk links, with each list it names read where the Makefile has it."""
+    text = makefile_text.read_makefile() + (ROOT / "mk/lite_3ds.mk").read_text(encoding="utf-8")
+    lists = dict(re.findall(r"^(\w+)\s*:?=\s*(.*)$", text.replace("\\\n", " "), flags=re.M))
+    core = " ".join(f"src/core/{name}.c" for name in lists["LITE_CORE"].split())
+    files = lists["LITE_SRCS"].replace("$(LITE_CORE)", core)
+    while name := re.search(r"\$\((\w+)\)", files):
+        files = files.replace(name[0], lists[name[1]])
+    return sorted(set(re.findall(r"\bsrc/[\w/]+\.c\b", files)))
 
 
 class LiteLinkTests(unittest.TestCase):
@@ -41,12 +53,10 @@ class LiteLinkTests(unittest.TestCase):
         self.assertEqual(sorted(used - defined), [], "undefined in the New 3DS link")
 
     def test_the_runtime_asks_for_no_clock_the_device_lacks(self) -> None:
-        """devkitARM's time.h declares timespec_get, and its C library has none. verify.c is only in
-        a `make VERIFY=1` build."""
-        users = sorted(path.name for path in (ROOT / "src/rt").glob("*.c")
-                       if "timespec_get" in _code(f"src/rt/{path.name}"))
-        self.assertEqual(users, ["verify.c"])
-        self.assertNotIn("verify.c", (ROOT / "mk/lite_3ds.mk").read_text(encoding="utf-8"))
+        """devkitARM's time.h declares timespec_get, and its C library has none."""
+        linked = _linked_sources()
+        self.assertIn("src/rt/nkstate.c", linked)
+        self.assertEqual([path for path in linked if "timespec_get" in _code(path)], [])
 
 
 class LiteDialogContractTests(unittest.TestCase):
@@ -68,6 +78,25 @@ class LiteDialogContractTests(unittest.TestCase):
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: C compiler unavailable")
 class LiteHostTests(unittest.TestCase):
+    def test_software_ge_is_compiled_for_speed(self) -> None:
+        """Check the last -O for each object without a 3DS toolchain."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if not make:
+            self.skipTest("TOOLCHAIN_MISSING: make unavailable")
+        with tempfile.TemporaryDirectory(prefix="nk-lite-flags-") as tmp:
+            root = Path(tmp).as_posix()
+            objects = [f"{root}/lite-3ds/cube/arm/src/rt/{name}.o" for name in ("ge", "sched")]
+            command = [make, "-n", "-f", "mk/lite_3ds.mk", f"BUILD_ROOT={root}",
+                       f"PYTHON={Path(sys.executable).as_posix()}", *objects]
+            builds = [subprocess.run(command + flags, cwd=ROOT, capture_output=True,
+                                     text=True, timeout=180, check=True).stdout
+                      for flags in ([], ["LITE_GE_CFLAGS=-Os"])]
+        for name, level in (("ge", "-O2"), ("sched", "-Os")):
+            line = next(line for line in builds[0].splitlines() if f'-c "src/rt/{name}.c"' in line)
+            self.assertEqual([word for word in line.split() if word.startswith("-O")][-1], level, name)
+        stamps = [re.findall(r"\.lite-compile-[0-9a-f]+", build)[0] for build in builds]
+        self.assertNotEqual(stamps[0], stamps[1])
+
     def test_virtual_pad_latch_ignores_host_pump_order(self) -> None:
         assert CC is not None
         presenter = (ROOT / "src/platform/n3ds/lite_present.c").read_text(encoding="utf-8")

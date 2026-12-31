@@ -120,8 +120,8 @@ ui-font-selftest:
 	$(CC) -std=c11 -Wall -Wextra -Werror -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(SDL3_TTF_CFLAGS) tests/native/test_ui_font_assets.c \
 		-o $(BUILD_ROOT)/test_ui_font_assets$(EXE_EXT) $(SDL3_TTF_LIBS)
 	$(BUILD_ROOT_RUN)/test_ui_font_assets$(EXE_EXT) \
-		assets/fonts/ui/noto-sans-jp/NotoSansJP-Regular.ttf \
-		assets/fonts/ui/chakra-petch/ChakraPetch-SemiBold.ttf
+		$(UI_FONTS)/noto-sans-jp/NotoSansJP-Regular.ttf \
+		$(UI_FONTS)/chakra-petch/ChakraPetch-SemiBold.ttf
 else
 ui-font-selftest:
 	@echo "SKIP: UI font native selftest requires the SDL3_ttf development package (sdl3-ttf on Linux or the MSYS2 SDL3_ttf import library on Windows)."
@@ -142,7 +142,7 @@ player-ui-tests: osk-overlay-paint-selftest ui-font-selftest nk-ui-player-screen
 	$(CC) -std=c99 -O2 -Wall -Wextra -Werror -DPLAYER_UI_MUSIC_TEST_SEAMS -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(PLAYER_INCLUDES) $(LDFLAGS) \
 		tests/native/test_player_ui_music.c src/player/ui/player_ui_music.c src/player/ui/player_ui_vorbis.c -lSDL3 -lm \
 		-o $(BUILD_ROOT)/test_player_ui_music$(EXE_EXT)
-	$(BUILD_ROOT_RUN)/test_player_ui_music$(EXE_EXT) assets/music/launcher/ChillLofi.ogg
+	$(BUILD_ROOT_RUN)/test_player_ui_music$(EXE_EXT) $(PLAYER_ASSETS)/music/launcher/ChillLofi.ogg
 	$(CC) -std=c99 -O2 -Wall -Wextra -Werror -DPLAYER_UI_SND0_TEST_SEAMS -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(PLAYER_INCLUDES) $(LDFLAGS) \
 		tests/native/test_player_ui_snd0.c src/player/ui/player_ui_snd0.c src/player/ui/player_ui_music.c \
 		src/player/ui/player_ui_vorbis.c $(PLAYER_ATRAC_OBJS) -lSDL3 -lm \
@@ -329,12 +329,16 @@ achievements-selftest: native-core-objects-core
 	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(call ACHIEVEMENTS_SELFTEST_CMD)
 
+ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Linux)
+NK_UI_WRAP_EXP := -DNK_TEST_WRAP_EXP -Wl,--wrap=exp
+endif
+
 .PHONY: nk-ui-core-selftest
 nk-ui-core-selftest:
 	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
-		$(NK_UI_NATIVE_CORE_SRCS) tests/native/test_nk_ui_core.c -lm \
+		$(NK_UI_NATIVE_CORE_SRCS) tests/native/test_nk_ui_core.c $(NK_UI_WRAP_EXP) -lm \
 		-o $(BUILD_ROOT)/test_nk_ui_core$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_nk_ui_core$(EXE_EXT)
 
@@ -709,7 +713,7 @@ native-core-tests: cpu-lle-selftest domain-mode-selftest nkstate-selftest native
 	elif [ $$rc -ne 0 ]; then echo "FAIL test_disc_expand (exit $$rc)"; exit $$rc; fi
 	$(CC) $(NC_CFLAGS_CORE) -Werror -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_CORE) 		tests/native/native_test_isolation.c tests/native/test_disc_verify.c $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_disc_verify$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_disc_verify$(EXE_EXT)
-	$(CC) $(NC_CFLAGS_CORE) -Wpedantic -Werror -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_CORE) \
+	$(CC) $(NC_CFLAGS_CORE) -Wpedantic -Werror -DNK_SAVES_TEST_SEAMS -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(filter-out $(NC_OBJ_DIR)/core/nk_zip.o,$(NC_OBJS_CORE)) src/core/nk_zip.c \
 		tests/native/native_test_isolation.c tests/native/test_nk_zip.c $(PLAYER_PLATFORM_LIBS) $(NK_ZIP_WRAP_FREAD) -o $(BUILD_ROOT)/test_nk_zip$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_nk_zip$(EXE_EXT)
 	$(CC) $(NC_CFLAGS_CORE) -Wpedantic -Werror -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_CORE) \

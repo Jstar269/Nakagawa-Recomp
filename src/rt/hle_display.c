@@ -168,10 +168,14 @@ static int snapshot_sync_ok(uint32_t fbaddr, uint32_t fmt, uint32_t stride, cons
             what, rc, fbaddr, fmt, stride);
     return 0;
 }
+/* Which frame addresses a PSP takes (pspautotests c7536502bdaacb085d696e89ecfc079a9d508050,
+ * tests/display/pointers.expected, 25 addresses): in the user and the kernel segments, cached or not,
+ * all four views of video memory and everything from 0x08000000 to 0x0fffffff, memory or not. The host
+ * shows only what display_host_span_valid takes; a present of anything else says so. */
 static int display_address_valid(uint32_t addr) {
-    uint32_t phys = (uint32_t)SR_PHYS(addr);
-    return (phys >= 0x04000000u && phys < 0x04200000u) ||
-           (phys >= SR_RAM_BASE && phys < SR_GUEST_RAM_END);
+    const uint32_t segment = addr >> 28, place = addr & 0x0fffffffu;
+    if (segment != 0u && segment != 4u && segment != 8u && segment != 0xau) return 0;
+    return (place >= 0x04000000u && place < 0x04800000u) || place >= SR_RAM_BASE;
 }
 
 /* Validate the complete host-read span before the presenter dereferences it.
@@ -194,7 +198,9 @@ static int display_host_span_valid(const DisplayFrameState *fb) {
         return 0;
     uint32_t phys = (uint32_t)SR_PHYS(fb->addr);
     if (!sr_size_add_ok(phys, bytes - 1u, &last)) return 0;
-    if (phys >= 0x04000000u && phys < 0x04200000u)
+    /* The readers take the bytes at the address itself. Those of video memory's other views lie
+     * in the first 2 MB (sr_vram_cpu_address). */
+    if (phys >= 0x04000000u && phys < 0x04800000u)
         if (last >= 0x04200000u) return 0;
     if (phys >= SR_RAM_BASE && phys < SR_GUEST_RAM_END)
         if (last >= SR_GUEST_RAM_END) return 0;
@@ -1168,13 +1174,39 @@ static uint32_t h_DisplaySetFrameBuf(CpuState *s) {
     if (sync == 0u) display_after_present(s_vcount);
     return 0;
 }
+/* A game's pointer with bit 31 set is a kernel address. A PSP answers 0x80000023 to one and writes no
+ * output (pspautotests c7536502bdaacb085d696e89ecfc079a9d508050, tests/display/pointers.expected). */
+static int display_kernel_pointer(uint32_t a, uint32_t b, uint32_t c) {
+    return ((a | b | c) & 0x80000000u) != 0u;
+}
+
+static uint32_t display_kernel_pointer_error(const char *name, int *noted) {
+    if (!*noted) {
+        *noted = 1;
+        fprintf(stderr, "HLE: %s: kernel output pointer (0x80000023)\n", name);
+    }
+    return 0x80000023u;
+}
+
+/* The same recording: without a pointer for the address the call answers 0x80000103 and writes neither
+ * the stride nor the format. Those two pointers may be null. */
 static uint32_t h_DisplayGetFrameBuf(CpuState *s) {
     if (A3 > 1u) return 0x80000107u;
     const DisplayFrameState *fb = A3 == 1u ? &s_display_latched : &s_display_active;
-    if (A0 && !sr_guest_span_writable(A0, 4u)) return 0x80000103u;
+    static int kernel_noted;
+    if (display_kernel_pointer(A0, A1, A2))
+        return display_kernel_pointer_error("sceDisplayGetFrameBuf", &kernel_noted);
+    if (!A0 || !sr_guest_span_writable(A0, 4u)) {
+        static int address_noted;
+        if (!address_noted) {
+            address_noted = 1;
+            fprintf(stderr, "HLE: sceDisplayGetFrameBuf: invalid address pointer (0x80000103)\n");
+        }
+        return 0x80000103u;
+    }
     if (A1 && !sr_guest_span_writable(A1, 4u)) return 0x80000103u;
     if (A2 && !sr_guest_span_writable(A2, 4u)) return 0x80000103u;
-    if (A0) MEM_W32(A0, fb->addr);
+    MEM_W32(A0, fb->addr);
     if (A1) MEM_W32(A1, (uint32_t)fb->stride);
     if (A2) MEM_W32(A2, (uint32_t)fb->fmt);
     return 0;
@@ -1385,6 +1417,9 @@ static uint32_t display_get_mode_bad_span(uint32_t addr) {
 
 static uint32_t h_DisplayGetMode(CpuState *s) {
     /* Every output is checked before any is written. */
+    static int kernel_noted;
+    if (display_kernel_pointer(A0, A1, A2))
+        return display_kernel_pointer_error("sceDisplayGetMode", &kernel_noted);
     if (A0 && !sr_guest_span_writable(A0, 4u)) return display_get_mode_bad_span(A0);
     if (A1 && !sr_guest_span_writable(A1, 4u)) return display_get_mode_bad_span(A1);
     if (A2 && !sr_guest_span_writable(A2, 4u)) return display_get_mode_bad_span(A2);
@@ -1415,6 +1450,11 @@ uint32_t sr_get_ge_status(void) {
     uint32_t vblank   = sched_display_is_vblank() ? 0x20u : 0x0u;
     return 0x18u | vblank;
 }
+static uint32_t h_DisplayIsVsync(CpuState *s) {
+    (void)s;
+    return sched_display_is_vsync();
+}
+
 static uint32_t h_DisplayIsVblank(CpuState *s) {
     (void)s;
     return (sr_get_ge_status() & 0x20) ? 1 : 0;
@@ -1445,7 +1485,11 @@ static uint32_t h_DisplayGetFramePerSec(CpuState *s) {
 /* Direct save states (state_direct.h). The watchdog's place is held too, so a restored run reports
  * a stretch without a new frame where the saved one would. The picture probe, the captures and
  * the shown-scanout baseline are the host's. */
+static uint32_t s_hcount_offset, s_resume_mode;
+
 void hle_display_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_hcount_offset);
+    SR_STATE_FIELD(io, s_resume_mode);
     SR_STATE_FIELD(io, s_display_active);
     SR_STATE_FIELD(io, s_display_latched);
     SR_STATE_FIELD(io, s_display_latched_pending);
@@ -1456,6 +1500,12 @@ void hle_display_state_walk(SrStateIo *io) {
     SR_STATE_FIELD(io, s_last_flip_vcount);
     SR_STATE_FIELD(io, s_watchdog_bucket);
     SR_STATE_FIELD(io, s_setfb);
+}
+
+/* sceKernelLoadExec starts the PSP's system anew. A program that set neither reads resume mode 0
+ * (pspautotests display/pointers) and a line count without the last program's offset. */
+void hle_display_loadexec_reset(void) {
+    s_hcount_offset = s_resume_mode = 0u;
 }
 
 void hle_display_state_present(void) {
@@ -1712,9 +1762,56 @@ static uint32_t h_DisplayGetCurrentHcount(CpuState *s) {
     (void)s;
     return sched_display_current_hcount();
 }
+/* pspautotests display/hcount. Only the accumulated count moves. */
 static uint32_t h_DisplayGetAccumulatedHcount(CpuState *s) {
     (void)s;
-    return sched_display_accumulated_hcount();
+    return (sched_display_accumulated_hcount() + s_hcount_offset) & 0x7fffffffu;
+}
+static uint32_t h_DisplayAdjustAccumulatedHcount(CpuState *s) {
+    if (A0 > 0x7fffffffu) return 0x800001feu;
+    s_hcount_offset = A0 - sched_display_accumulated_hcount();
+    return 0;
+}
+
+/* display/pointers records both outputs and the error, but not the brightness.
+ * PPSSPP-derived, not PSP-measured: hrydgard/ppsspp 5116eb3416142fde2efa8252701d5e893cb9bbe8,
+ * sceDisplay.cpp, brightnessLevel and sceDisplayGetBrightness. */
+static uint32_t h_DisplayGetBrightness(CpuState *s) {
+    static int noted;
+    static int kernel_noted;
+    if (display_kernel_pointer(A0, A1, 0u))
+        return display_kernel_pointer_error("sceDisplayGetBrightness", &kernel_noted);
+    if (!A0 || !A1 || !sr_guest_span_writable(A0, 4u) || !sr_guest_span_writable(A1, 4u))
+        return hle_unmodelled_stop("sceDisplayGetBrightness", "cannot write both values");
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceDisplayGetBrightness uses level 84\n");
+    }
+    MEM_W32(A0, 84);
+    MEM_W32(A1, 0);
+    return 0;
+}
+
+/* pspautotests display/pointers records the initial mode and kernel address error.
+ * PPSSPP-derived, not PSP-measured: hrydgard/ppsspp 5116eb3416142fde2efa8252701d5e893cb9bbe8,
+ * sceDisplay.cpp, sceDisplaySetResumeMode and sceDisplayGetResumeMode. */
+static uint32_t h_DisplaySetResumeMode(CpuState *s) {
+    static int noted;
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceDisplaySetResumeMode stores the mode for sceDisplayGetResumeMode\n");
+    }
+    s_resume_mode = A0;
+    return 0;
+}
+static uint32_t h_DisplayGetResumeMode(CpuState *s) {
+    static int kernel_noted;
+    if (display_kernel_pointer(A0, 0u, 0u))
+        return display_kernel_pointer_error("sceDisplayGetResumeMode", &kernel_noted);
+    if (!A0 || !sr_guest_span_writable(A0, 4u))
+        return hle_unmodelled_stop("sceDisplayGetResumeMode", "cannot write the mode");
+    MEM_W32(A0, s_resume_mode);
+    return 0;
 }
 
 /* sceDisplaySetMode(mode, width, height). PSPAutotests tests/display/setmode.expected (recorded on a
@@ -1813,6 +1910,11 @@ void hle_register_display_handlers(void) {
     sr_hle_register(0x0e20f177, "sceDisplaySetMode", h_DisplaySetMode);
     sr_hle_register(0x9c6eaad7, "sceDisplayGetVcount", h_DisplayGetVcount);
     sr_hle_register(0x773dd3a3, "sceDisplayGetCurrentHcount", h_DisplayGetCurrentHcount);
+    sr_hle_register(0xa83ef139u, "sceDisplayAdjustAccumulatedHcount", h_DisplayAdjustAccumulatedHcount);
+    sr_hle_register(0x21038913u, "sceDisplayIsVsync", h_DisplayIsVsync);
+    sr_hle_register(0x31c4baa8u, "sceDisplayGetBrightness", h_DisplayGetBrightness);
+    sr_hle_register(0xbf79f646u, "sceDisplayGetResumeMode", h_DisplayGetResumeMode);
+    sr_hle_register(0xa544c486u, "sceDisplaySetResumeMode", h_DisplaySetResumeMode);
     sr_hle_register(0x210eab3a, "sceDisplayGetAccumulatedHcount", h_DisplayGetAccumulatedHcount);
     sr_hle_register(0x4d4e10ec, "sceDisplayIsVblank", h_DisplayIsVblank);
     sr_hle_register(0xb4f378fa, "sceDisplayIsForeground", h_DisplayIsForeground);

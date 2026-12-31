@@ -382,8 +382,8 @@ NkOverlayAction nk_overlay_page_cheats(NkUi *ui, NkOverlayState *state, const Nk
     width = nk_overlay_page_begin(ui, model, 640.0f);
     if (width <= 0) return result;
     body.wrap = true;
-    snprintf(text, sizeof(text), NK_UI_STR(REMOVE_CHEATS_PAGE_FORMAT),
-             (unsigned long)i + 1, (unsigned long)i + 1, (unsigned long)model->cheat_count);
+    snprintf(text, sizeof(text), NK_UI_STR(OVERLAY_CHEATS_PAGE_FORMAT),
+             (unsigned long)i + 1, (unsigned long)model->cheat_count);
     nk_ui_eyebrow(ui, MENU_ID(0x001201u), text);
     nk_ui_text(ui, MENU_ID(0x001202u), nk_ui_text_break(ui, row.name, &body, width), &body);
     if (row.refused_line || row.held) {

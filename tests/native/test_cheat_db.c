@@ -827,6 +827,13 @@ static void test_panel(const char *root) {
     assert(!nk_cheat_panel_set(&panel, 0u, true, error, sizeof(error)) && strstr(error, "not in the list"));
     nk_cheat_panel_close(&panel);
 
+    /* A copy placed on disk skips the import step. It still needs an explicit choice (#2639). */
+    put_text(database, own_file);
+    assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
+    assert(panel.database && panel.count == 3u && panel.on[1] == 0u);
+    assert(panel_state(&panel, 1u) == NK_CHEAT_OFF && !panel.chosen);
+    nk_cheat_panel_close(&panel);
+
     /* A database alone: this disc's section, every cheat off, and one turned on by a choice.
        The database is not rewritten. */
     put_text(database, database_file);

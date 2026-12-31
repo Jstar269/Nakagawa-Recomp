@@ -147,8 +147,11 @@ static uint32_t h_KernelUtilsMt19937UInt(CpuState *s) {
  * console. The length of the text, or -1 when the format is not readable, NUL-terminated guest
  * text; what a PSP answers for that is not measured. */
 static int guest_printf_to_log(CpuState *s) {
-    char fmt_check[1024];
-    if (!guest_cstr(A0, fmt_check, sizeof(fmt_check))) return -1;
+    /* A text of any length is readable: a long one prints cut, and the run goes on. */
+    uint32_t end = A0;
+    do {
+        if (!end || !sr_guest_span_readable(end, 1u)) return -1;
+    } while (MEM_R8(end++));
     char line[1024];
     int written = sr_guest_format_host(s, A0, 5u, line, (int)sizeof(line));
     nk_guest_log("GAMELOG: %s\n", line);
@@ -157,12 +160,18 @@ static int guest_printf_to_log(CpuState *s) {
 /* sceKernelPrintf returns 0 and not a length: PSP-measured (PSP-HLE-USER-MISC-001 misc-printf) for
  * "nk\n", for "%d %s\n" and for an empty text, from a user program with no debug console. */
 static uint32_t h_KernelPrintf(CpuState *s) {
-    return guest_printf_to_log(s) < 0 ? SCE_KERNEL_ERROR_ILLEGAL_ADDR : 0u;
+    return guest_printf_to_log(s) < 0 ? hle_note_error("sceKernelPrintf format", A0, SCE_KERNEL_ERROR_ILLEGAL_ADDR) : 0u;
 }
 /* The kernel's own printf returns the length here; no PSP was asked for this one. */
 static uint32_t h_KernelStdioPrintf(CpuState *s) {
     const int written = guest_printf_to_log(s);
-    return written < 0 ? SCE_KERNEL_ERROR_ILLEGAL_ADDR : (uint32_t)written;
+    if (written < 0) return hle_note_error("printf format", A0, SCE_KERNEL_ERROR_ILLEGAL_ADDR);
+    static int noted;
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: printf (0xcab439df) returns the text length here. Its PSP result is unknown.\n");
+    }
+    return (uint32_t)written;
 }
 
 /* Positive-capacity termination and the full rendered count follow uOFW

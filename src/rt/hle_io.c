@@ -1236,7 +1236,7 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
         /* Canonical containment root is the unified Memory Stick root (issue
          * #334), not the legacy flat SR_FSDIR. SR_FSDIR remains only as the
          * legacy hierarchical-dir migration source checked below. */
-        wchar_t canonical_ms[MAX_PATH * 2];
+        wchar_t canonical_ms[SR_VFS_WIDE_CAP];
         const char *ms_root = sr_ms0_root();
         int ms_ok = sr_vfs_canonical_root(ms_root, canonical_ms,
                                           sizeof(canonical_ms) / sizeof(wchar_t));
@@ -1402,6 +1402,7 @@ static uint32_t ms0_dot_entries(const char *path, SrVfsDirList *list) {
 static uint32_t h_io_dopen_path(const char *path) {
     if (!path) return 0x80010016u;
     if (io_iolog_on()) nk_guest_log("HLE_IoDopen: path='%s'\n", path);
+    if (!io_path_device_known(path)) return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
     if (io_path_equals_ci(path, "disc0:")) return 0x80010016u;
     IoRawDevicePath raw_device = io_raw_device_path(path);
     if (raw_device != IO_RAW_DEVICE_NONE) {
@@ -2157,6 +2158,7 @@ static uint32_t h_IoDevctl(CpuState *s) {
                       strcmp(device, "mscmhc0:") == 0 ||
                       strcmp(device, "memstick:") == 0;
     if (!is_memstick) {
+        if (!io_path_device_known(device)) return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
         hle_note_devctl_refusal(device, A1, IO_DEVCTL_ERROR_UNSUPPORTED);
         return IO_DEVCTL_ERROR_UNSUPPORTED;
     }
@@ -2282,8 +2284,6 @@ static uint32_t io_async_submit(uint32_t fd, IoAsyncOp op, uint32_t a1,
     s_closed_async_state[fd] = IO_ASYNC_IDLE;
     return 0u;
 }
-
-static int io_path_device_known(const char *path);
 
 static uint32_t h_IoOpenAsync(CpuState *s) {
     char path[512];
@@ -2866,11 +2866,12 @@ static uint32_t ms0_rename_by_handle(const wchar_t *w_old, const wchar_t *w_new,
  * number; a path without a device counts too. Two records answer for a name that is no device
  * (PSPAutotests io/file/file.expected "Bad device", PSP-HLE-IO-NAMES-001 io-openasync-device);
  * none covers a write to the other devices named here, so they keep the answers they had. */
-static int io_path_device_known(const char *path) {
+int io_path_device_known(const char *path) {
     static const char *const names[] = {
         "ms", "fatms", "msfat", "msstor", "disc", "umd", "isofs", "flash", "flashfat", "lflash",
         "host", "usbhost", "irda", "tty",
     };
+    if (!path) return 0;
     const size_t device = strcspn(path, ":/\\");
     if (device == 0u || path[device] != ':') return 1;
     const size_t stem = strcspn(path, "0123456789:");
@@ -3042,7 +3043,7 @@ static uint32_t h_IoRename(CpuState *s) {
         free(new_hp);
         return 0x80010016u;
     }
-    wchar_t canonical[MAX_PATH * 2];
+    wchar_t canonical[SR_VFS_WIDE_CAP];
     if (!sr_vfs_canonical_root(sr_ms0_root(), canonical,
                                sizeof(canonical) / sizeof(wchar_t))) {
         free(old_hp);
@@ -3112,7 +3113,7 @@ static uint32_t h_IoMkdir(CpuState *s) {
     if (!io_path_device_known(path)) return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
     char *hp = host_path_alloc(path);
     if (!hp) return 0x80010016u;
-    wchar_t canonical[MAX_PATH * 2];
+    wchar_t canonical[SR_VFS_WIDE_CAP];
     if (!sr_vfs_canonical_root(sr_ms0_root(), canonical,
                                sizeof(canonical) / sizeof(wchar_t))) {
         free(hp);
@@ -3212,7 +3213,7 @@ static uint32_t h_IoRemove(CpuState *s) {
     if (!io_path_device_known(path)) return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
     char *hp = host_path_alloc(path);
     if (!hp) return 0x80010016u;
-    wchar_t canonical[MAX_PATH * 2];
+    wchar_t canonical[SR_VFS_WIDE_CAP];
     if (!sr_vfs_canonical_root(sr_ms0_root(), canonical,
                                sizeof(canonical) / sizeof(wchar_t))) {
         free(hp);
@@ -3467,7 +3468,7 @@ static int ms0_stat_contained(const char *path, SrVfsDirEntry *entry, uint32_t *
     const char *tail = NULL;
     if (sr_ms0_classify(path, &tail) != SR_MS0_OWNED || !tail) return 0;
     while (*tail == '/' || *tail == '\\') tail++;
-    wchar_t canonical[MAX_PATH * 2];
+    wchar_t canonical[SR_VFS_WIDE_CAP];
     char *hp = host_path_alloc(path);
     wchar_t *wh = NULL;
     int found = 0;
@@ -3604,6 +3605,7 @@ static uint32_t h_IoGetstat(CpuState *s) {
     if (path_rc == 0x80010002u) return path_rc;  /* Above the device root (#5619). */
     if (path_rc != 0u)
         return io_path_error(path_rc, 0x80010016u);
+    if (!io_path_device_known(path)) return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
     if (io_raw_device_path(path) != IO_RAW_DEVICE_NONE)
         return hle_io_raw_device_boundary(IO_RAW_BOUNDARY_GETSTAT,
                                           "sceIoGetstat", path, UINT32_MAX);
@@ -4080,11 +4082,59 @@ void hle_io_state_walk(SrStateIo *io) {
         sr_state_fail(io, "%u Memory Stick callbacks", s_memstick_callback_count);
 }
 
+/* PPSSPP-derived, not PSP-measured. hrydgard/ppsspp 5116eb3416142fde2efa8252701d5e893cb9bbe8,
+ * sceIo.cpp, sceIoGetDevType, sceIoCancel and sceIoGetFdList. Use this runtime's
+ * live slots. In particular, a closed standard stream is not an open file. */
+static int io_open_fd(uint32_t fd) {
+    return fd < sizeof s_fds / sizeof s_fds[0] && s_fds[fd].used &&
+           s_fds[fd].kind != FD_KIND_FAILED_OPEN && s_fds[fd].kind != FD_KIND_DIRECTORY;
+}
+
+static uint32_t h_IoGetDevType(CpuState *s) {
+    static int noted;
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceIoGetDevType uses file and block types\n");
+    }
+    if (!io_open_fd(A0)) return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
+    return s_fds[A0].raw_umd ? 4u : 0x10u;
+}
+
+static uint32_t h_IoCancel(CpuState *s) {
+    static int noted;
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceIoCancel cannot cancel file operations\n");
+    }
+    return io_open_fd(A0) ? 0x80020325u : SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
+}
+
+static uint32_t h_IoGetFdList(CpuState *s) {
+    static int noted;
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceIoGetFdList lists open files in order\n");
+    }
+    uint32_t open[sizeof s_fds / sizeof s_fds[0]], count = 0;
+    for (uint32_t fd = 0; fd < sizeof s_fds / sizeof s_fds[0]; ++fd)
+        if (io_open_fd(fd)) open[count++] = fd;
+    uint32_t n = A1 < count ? A1 : count;
+    if ((int32_t)A1 < 0 || ((A0 | A2) & 0x80000000u) ||
+        (n && (!A0 || !sr_guest_span_writable(A0, 4 * n))) || (A2 && !sr_guest_span_writable(A2, 4u)))
+        return hle_unmodelled_stop("sceIoGetFdList", "cannot write the list or count");
+    for (uint32_t i = 0; i < n; ++i) MEM_W32(A0 + 4 * i, open[i]);
+    if (A2) MEM_W32(A2, count);
+    return n;
+}
+
 static int s_iofilemgr_handlers_registered;
 
 void hle_register_iofilemgr_handlers(void) {
     if (s_iofilemgr_handlers_registered) return;
     s_iofilemgr_handlers_registered = 1;
+    sr_hle_register(0x08bd7374u, "sceIoGetDevType", h_IoGetDevType);
+    sr_hle_register(0xe8bc6571u, "sceIoCancel", h_IoCancel);
+    sr_hle_register(0x5c2be2ccu, "sceIoGetFdList", h_IoGetFdList);
     sr_hle_register(0x109f50bc, "sceIoOpen", h_IoOpen);
     sr_hle_register(0x779103a0, "sceIoRename", h_IoRename);
     sr_hle_register(0x68963324, "sceIoLseek32", h_IoLseek32);

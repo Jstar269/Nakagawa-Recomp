@@ -1431,6 +1431,8 @@ _WINDOWS_SERIAL_GATES = {
         "key: prereq-archives-v1-${{ hashFiles('assets/prereq_manifest.json') }}",
     "Build a title with only the release ZIP's prerequisites":
         "test_player_package_route.TestPlayerPackageRoute.test_release_zip_builds_a_title_with_only_its_own_prereqs",
+    "Run the Windows tests that build a package":
+        "--runs-in 'windows_runtime: Run the Windows tests that build a package' | tr -d '\\r')\"",
     "Build and run display presentation smoke": "VULKAN_SDK=/ucrt64 display-smoke-run",
     "Build and run AOT/interpreter cosimulation gate": "VULKAN_SDK=/ucrt64 cosim-selftest",
     "Prove the cosimulation comparator is load-bearing": "VULKAN_SDK=/ucrt64 cosim-mutants",
@@ -1440,8 +1442,10 @@ _WINDOWS_SERIAL_GATES = {
     "Build and run dispatch isolation selftest matrix": "CC=gcc VULKAN_SDK=/ucrt64 dispatch-isolation-selftest",
     "Build and run portable FPU/VFPU conversion selftest": "CC=gcc VULKAN_SDK=/ucrt64 fp-convert-selftest",
     "Build and run strbuf checked-append formatting selftest": "CC=gcc VULKAN_SDK=/ucrt64 strbuf-selftest",
+    "Build and run the SDL3 audio output selftest on Windows": "CC=gcc VULKAN_SDK=/ucrt64 audio-selftest 2>&1",
     "Build and run HLE thread selftest": "CC=gcc VULKAN_SDK=/ucrt64 hle-thread-selftest",
-    "Build and run flash0 font device selftest": 'PYTHONPATH=tools "$py" -m unittest -v test_flash0_font',
+    "Build and run flash0 font device selftest":
+        'PYTHONPATH=tools "$py" -m ci_test_shards --run windows_runtime test_flash0_font',
     "Build and run the Win32 Memory Stick containment selftest": 'PYTHONPATH=tools "$py" -m unittest -v test_vfs_c',
     "Run the Windows-only Python tests": 'PYTHONPATH=tools "$py" -m unittest -v $tests 2>&1 | tee "$log"',
     "Build and run the Media Foundation H.264 media selftest": "CC=gcc VULKAN_SDK=/ucrt64 psmf-media-selftest",
@@ -1496,7 +1500,7 @@ _WINDOWS_GROUPS = {
 #: prerequisites route's 35 (#3458) and the Windows-only Python tests' 20. The `player`,
 #: `routes` and `cosim` groups hold more (#4694, `_WINDOWS_GROUP_EXTRA_LIMIT`).
 _WINDOWS_GROUP_TIMEOUTS = {
-    "smoke-ladder-fuzz": 75,
+    "smoke-ladder-fuzz": 120,
     "player": 60,
     "homebrew": 85,
     "routes": 85,
@@ -1504,8 +1508,10 @@ _WINDOWS_GROUP_TIMEOUTS = {
     "selftests": 45,
 }
 #: Minutes a group's limit holds beyond its parts' 25 and their steps' own limits (#4694): about
-#: twice the group's slowest successful hosted run, so a slow runner does not cancel it.
-_WINDOWS_GROUP_EXTRA_LIMIT = {"player": 35, "routes": 60, "cosim": 10}
+#: twice the group's slowest successful hosted run, so a slow runner does not cancel it. smoke-ladder-fuzz
+#: holds 45 for the tests that build a package (#5734), nightly and on a manual run.
+_WINDOWS_GROUP_EXTRA_LIMIT = {"player": 35, "routes": 60, "cosim": 10, "smoke-ladder-fuzz": 45}
+_WINDOWS_PACKAGE_STEP = "Run the Windows tests that build a package"
 
 #: Every step each Windows part runs, in the workflow's order (#3166). A step outside
 #: _WINDOWS_EVERY_PART and _WINDOWS_MAIN_SAVE runs in exactly the one part listed here.
@@ -1514,6 +1520,7 @@ _WINDOWS_PART_STEPS = {
         "Build and run full production pipeline smoke",
         "Build and run AOT-gap dispatch-seam smoke",
         "Stage and run production smoke outside its build directory",
+        "Run the Windows tests that build a package",
         "Build and run display presentation smoke",
     ),
     "player": (
@@ -1546,6 +1553,7 @@ _WINDOWS_PART_STEPS = {
         "Build and run dispatch isolation selftest matrix",
         "Build and run portable FPU/VFPU conversion selftest",
         "Build and run strbuf checked-append formatting selftest",
+        "Build and run the SDL3 audio output selftest on Windows",
         "Build and run HLE thread selftest",
         "Build and run flash0 font device selftest",
         "Build and run the Win32 Memory Stick containment selftest",
@@ -1662,9 +1670,9 @@ class JobTimeLimitTests(unittest.TestCase):
     #: of the job, except `quick_checks`, which keeps its 20, and `static_analysis`, which has no hosted run yet.
     JOB_LIMITS: ClassVar[dict[str, int]] = {
         "quick_checks": 20,
-        "native_tools": 60,
-        "linux_gcc16": 35,
-        "linux_arm64": 35,
+        "native_tools": 120,
+        "linux_gcc16": 75,
+        "linux_arm64": 75,
         "c_coverage": 105,
         "windows_vulkan": 75,
         "static_analysis": 60,
@@ -1805,6 +1813,28 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
                                   f"{step_name!r} no longer exists to run {module}")
                 self.assertRegex("\n".join(other), rf"(?m)-m unittest -v (tools\.)?{module}$")
 
+    def test_the_tests_that_build_a_package_on_windows_have_a_step(self) -> None:
+        """#5734: 20 tests that build a game skipped on Linux for want of mingw32-make and ran in no job.
+        The step runs on the events of the release prerequisites route: nightly and on a manual run."""
+        self.assertEqual(ci_paths.RELEASE_PREREQS_EVENTS, {"schedule", "workflow_dispatch"})
+        import ci_test_shards
+        step = "\n".join(_required(self.steps.get(_WINDOWS_PACKAGE_STEP), "the package tests have no Windows step"))
+        self.assertEqual(self.part_of(_WINDOWS_PACKAGE_STEP), "smoke")
+        self.assertIn("if: contains(matrix.parts, 'smoke') && needs.classify.outputs.run_release_prereqs == 'true'", step)
+        # What the homebrew import routes step gives the same route.
+        for line in ("shell: msys2 {0}", "MSYS2_PATH_TYPE: inherit", "VULKAN_SDK: /ucrt64", "MAKEFLAGS: -j4",
+                     "command -v git", "command -v pwsh", "command -v powershell"):
+            self.assertIn(line, step)
+        listed = ci_test_shards.tests_run_in(f"windows_runtime: {_WINDOWS_PACKAGE_STEP}",
+                                             ci_test_shards.load_weight_data())
+        self.assertIn("test_player_package_determinism.TestPlayerPackageDeterminism", listed)
+        # Both package classes are listed here, not a few of their tests. A test missing from the list is
+        # caught by the python_tools step, where it skips and nothing allows that (SKIP_NOT_ALLOWED).
+        for module, cls in (("test_production_smoke", "TestProductionSmokePackage"),
+                            ("test_player_package_route", "TestPlayerPackageRoute")):
+            count = sum(name.startswith(f"{module}.{cls}.") for name in listed)
+            self.assertGreaterEqual(count, 6, f"{module}.{cls}")
+
     def test_the_fuzzer_builds_and_runs_every_case_once(self) -> None:
         # Failing-before (audit 2026-11-17 F-fe9cc4cb): the two shards ran one after the other
         # on this one runner, each regenerating, relinking and rerunning, and a third run
@@ -1856,7 +1886,7 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
         self.assertRegex(step, r"(?m)^\s+run: \|$")
         self.assertIn(
             'py="$(cygpath -u "$PYTHON")"\n'
-            '          PYTHONPATH=tools "$py" -m unittest -v test_flash0_font',
+            '          PYTHONPATH=tools "$py" -m ci_test_shards --run windows_runtime test_flash0_font',
             step,
         )
 
@@ -2049,11 +2079,36 @@ _GPU_ACE_MIPS_STEP = "Run GPU Ace and mip chain selftests and their mutants on l
 _GPU_TWIN_MUTANTS_STEP = "Run the GPU coherence host twin mutants on lavapipe (nightly)"
 _DIALOG_RENDER_STEP = "Run the utility dialog renderer selftest on lavapipe"
 _GL_PRESENT_STEP = "Run the OpenGL presenter test on Mesa llvmpipe"
+#: The steps that run Python tests the shards skip (#5731). Each reads its tests from the checked-in list
+#: (tools/ci_test_weights.json, allowed_skips) by its own name.
+_STRICT_COMPILE_STEP = "Compile every C source as contrib-check does"
+_SDL3_PYTHON_STEP = "Run the Python tests that need SDL3 or a cross compiler"
+#: The sound output selftest on Linux and on Windows (#5730).
+_AUDIO_STEP = "Build and run the SDL3 audio output selftest"
+_WINDOWS_AUDIO_STEP = "Build and run the SDL3 audio output selftest on Windows"
+_SHOWCASE_MOVED_STEP = "Run the built showcase demos from another folder"
+_SLOW_SDL3_PYTHON_STEP = "Run the slow Python tests that need SDL3 (nightly)"
+#: The gates that compile translated code and the runtime as a package does (#5732), and their commands.
+_PACKAGE_LEVEL_STEPS = {
+    "Run Linux AOT/interpreter cosimulation at the package level (nightly)": "run: make CC=gcc -j4 cosim-selftest-opt",
+    "Run the Linux instruction form sweep at the package level (nightly)":
+        "run: make CC=gcc -j4 RECOMP_OPT=-O1 form-sweep-selftest",
+    "Run the Linux scheduler and HLE thread selftests at the package level (nightly)":
+        "make CC=gcc -j4 RUNTIME_OPT=-O2 BUILD_DIR=build/package-runtime sched-selftest\n"
+        "make CC=gcc -j4 RUNTIME_OPT=-O2 BUILD_DIR=build/package-runtime hle-thread-selftest",
+}
 _CORPUS_SMOKE_STEP = "Run the homebrew corpus smoke on the controller and sound samples"
 #: The parts that build with sanitizers, and the step that first proves those sanitizers (#2575).
 _SANITIZER_PROOFS = {part: f"Prove that the sanitizers end a broken program ({part})" for part in ("core", "translation")}
 #: native_tools steps that run only on the nightly schedule.
-_NIGHTLY_STEPS = frozenset({_NIGHTLY_REPEAT_STEP, _GPU_TWIN_MUTANTS_STEP})
+_NIGHTLY_STEPS = frozenset({_NIGHTLY_REPEAT_STEP, _GPU_TWIN_MUTANTS_STEP, _SLOW_SDL3_PYTHON_STEP,
+                            *_PACKAGE_LEVEL_STEPS})
+
+
+def _listed_tests_command(job: str, step: str) -> str:
+    """The line that reads a step's tests from the checked-in list."""
+    return f'tests="$(python tools/ci_test_shards.py --runs-in \'{job}: {step}\')"'
+
 
 _NATIVE_SERIAL_GATES = {
     **dict.fromkeys(_SANITIZER_PROOFS.values(),
@@ -2090,6 +2145,7 @@ _NATIVE_SERIAL_GATES = {
     "Run Linux verify selftest": "run: make CC=gcc verify-selftest",
     "Run Linux cosimulation mutation corpus":
         "run: python3 tests/fixtures/cosim/mutate.py --build-dir build/cosim --jobs 4",
+    **_PACKAGE_LEVEL_STEPS,
     "Run Linux GPU snapshot sync selftest":
         'xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11 make CC=gcc -j4 gpu-snapsync-selftest',
     "Run host present pacing selftest (links SDL3)": "run: make CC=gcc gui-present-selftest",
@@ -2126,6 +2182,9 @@ _NATIVE_SERIAL_GATES = {
     "Smoke the CMake Linux player headlessly": '"$player_build/nakagawa_player" "--iso=$iso" --stage-only)',
     "Stage the installed Linux player and smoke the installed binary":
         'python tools/stage_install.py --dest "$install_dir"',
+    _AUDIO_STEP: 'TMPDIR="$RUNNER_TEMP" make CC=gcc audio-selftest 2>&1 | tee "$log"',
+    **{name: _listed_tests_command("native_tools", name) for name in (
+        _STRICT_COMPILE_STEP, _SDL3_PYTHON_STEP, _SHOWCASE_MOVED_STEP, _SLOW_SDL3_PYTHON_STEP)},
     "Run selftest (C++ interpreter unit tests under UBSan)": "./build/selftest",
     "Run portable FPU/VFPU conversion selftest under UBSan": "./build/fp_convert_selftest_san",
     "Run VFPU table loader selftest (source-owned, no game inputs)": "./build/vfpu_tables_selftest",
@@ -2193,6 +2252,8 @@ _NATIVE_OWN_CONDITION = {
 # Gates that read what an earlier gate built, so they must share its part and follow it.
 _NATIVE_DEPENDENT_GATES = (
     ("Run Linux AOT/interpreter cosimulation", "Run Linux cosimulation mutation corpus"),
+    ("Run Linux AOT/interpreter cosimulation", _STRICT_COMPILE_STEP),
+    ("Build and run the Linux showcase headlessly", _SHOWCASE_MOVED_STEP),
     ("Configure, build, and test CMake Linux player", "Smoke the CMake Linux player headlessly"),
     ("Build and run the Linux showcase headlessly", "Smoke the CMake Linux player headlessly"),
     ("Configure, build, and test CMake Linux player",
@@ -2363,11 +2424,12 @@ class NativeToolsPartitionTests(unittest.TestCase):
                     self.assertEqual(log in result.stdout, expected != 0, "a failure, and only one, must show the logs")
 
     def test_the_linux_package_route_runs_in_the_routes_leg_and_a_skip_fails_it(self) -> None:
-        """#4975: the route test skips without a display or a tool, so the step needs a bare OK."""
+        """#4975, #4266: both route tests skip without a display or a tool, so the step needs a bare OK."""
         name = "Run the Linux player package route"
         self.assertEqual(self.part_of(name), "routes")
         step = "\n".join(line.strip() for line in _required(self.steps[name], f"missing {name!r}"))
-        for required in ("SDL_VIDEODRIVER: x11", "set -euo pipefail", "timeout-minutes: 20",
+        for required in ("test_a_packed_copy_unpacks_behind_its_card_and_goes_on_by_itself \\",
+                         "SDL_VIDEODRIVER: x11", "set -euo pipefail", "timeout-minutes: 20",
                          'export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"', "xvfb-run -a",
                          '2>&1 | tee "$log"', "tail -n 1 \"$log\" | grep -qx 'OK'"):
             self.assertIn(required, step)
@@ -2455,6 +2517,39 @@ class NativeToolsPartitionTests(unittest.TestCase):
         self.assertIn("set -euo pipefail", step)
         self.assertNotIn("continue-on-error", step)
         self.assertIn("tail -n 1 \"$log\" | grep -qx 'OK'", step)
+
+    def test_the_audio_steps_fail_unless_every_audio_test_ran(self) -> None:
+        """#5730: the sound output selftest ran in no job. Each step runs with make replaced: a failure, and a
+        run that ends before the selftest's last line, stop it. The line is the one the selftest prints."""
+        source = (ROOT / "src" / "rt" / "audio_sdl3.c").read_text(encoding="utf-8")
+        self.assertIn('printf("ALL AUDIO HOST TESTS PASSED\\n");', source)
+        windows = _ci_job_blocks()["windows_runtime"]
+        steps = {_AUDIO_STEP: _required(self.steps.get(_AUDIO_STEP), "missing Linux audio step"),
+                 _WINDOWS_AUDIO_STEP: _required(_ci_step(windows, _WINDOWS_AUDIO_STEP), "missing Windows audio step")}
+        self.assertEqual(self.part_of(_AUDIO_STEP), "routes")
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        stub = ('nk_make() { printf "%b" "$NK_OUTPUT"; return "$NK_STATUS"; }\n'
+                'make() { nk_make; }\nmingw32-make() { nk_make; }\ncygpath() { printf "%s\\n" "${@: -1}"; }\n')
+        for name, step in steps.items():
+            script = textwrap.dedent("\n".join(_run_bodies(step)))
+            for label, output, status, passes in (
+                ("all passed", "test_a: PASS\\nALL AUDIO HOST TESTS PASSED\\n", 0, True),
+                ("Windows line ends", "test_a: PASS\\r\\nALL AUDIO HOST TESTS PASSED\\r\\n", 0,
+                 name == _WINDOWS_AUDIO_STEP),
+                ("stopped early", "test_a: PASS\\n", 0, False),
+                ("a test failed", "ALL AUDIO HOST TESTS PASSED\\n", 2, False),
+            ):
+                if os.name == "nt" and label == "Windows line ends" and name == _AUDIO_STEP:
+                    # Git for Windows' grep drops the carriage return itself, so only a POSIX host
+                    # can show that the Linux step takes no Windows line end.
+                    continue
+                with self.subTest(step=name, case=label), tempfile.TemporaryDirectory() as tmp:
+                    env = {**os.environ, "RUNNER_TEMP": _bash_path(tmp), "NK_OUTPUT": output, "NK_STATUS": str(status)}
+                    done = subprocess.run([bash, "-e", "-c", stub + script], env=env, capture_output=True, text=True,
+                                          timeout=30, check=False)
+                    self.assertEqual(done.returncode == 0, passes, done.stdout + done.stderr)
 
     def test_gl_present_uses_the_pinned_sdl3_and_mesa_software_rendering(self) -> None:
         step = _uncommented("\n".join(_required(self.steps.get(_GL_PRESENT_STEP), "missing OpenGL step")))
@@ -2550,6 +2645,9 @@ class NativeToolsPartitionTests(unittest.TestCase):
             _CORPUS_SMOKE_STEP,
             "Run the Linux player package route",
             "Build and run the profile-zero production route on Linux",
+            _AUDIO_STEP,
+            _SDL3_PYTHON_STEP,
+            _SLOW_SDL3_PYTHON_STEP,
         ]
         player = [
             "Run host present pacing selftest (links SDL3)",
@@ -2743,6 +2841,42 @@ class AndroidBuildWiringTests(unittest.TestCase):
         "Run the Build for Android export route": "AndroidPackageExportRouteTests",
     }
 
+    def test_job_runs_the_tests_that_need_a_jdk_and_a_skip_there_fails(self) -> None:
+        """#5498: the self-hosted pool has no JDK, so a landing batch skipped every test that compiles the
+        app's Java, and two pull requests that did not fit together landed green (#5495)."""
+        name = "Run the Android tests that need a JDK or the NDK compiler"
+        key = f"android_build: {name}"
+        block = _ci_job_blocks()["android_build"]
+        self.assertLess(_ci_step_index(block, "Set up Python"), _ci_step_index(block, name))
+        self.assertLess(_ci_step_index(block, "Install the pinned Android SDK packages"), _ci_step_index(block, name))
+        step = _named_step("\n".join(block), name)
+        self.assertNotIn("if", _step_fields(step))
+        self.assertNotIn("continue-on-error", _step_fields(step))
+        script = _step_script(step)
+        self.assertIn("set -euo pipefail", script)
+        self.assertIn(f'ndk_version={self._pinned()["ndk"]}', script)
+        self.assertRegex(script, r"(?m)^PYTHONPATH=tools python3 -m ci_test_shards --run android_build \\\n"
+                                 rf"  --step '{re.escape(key)}'$")
+        data = ci_test_shards.load_weight_data()
+        listed = ci_test_shards.tests_run_in(key, data)
+        # Whole modules, so a new test that needs a JDK runs here without an edit.
+        for module in ("test_android_build", "test_android_toolchain"):
+            self.assertIn(module, listed)
+        messages = [("test_android_build.AndroidTitleLibraryTests", "a JDK (javac) is required"),
+                    ("test_android_toolchain.ToolchainArchiveTests.test_a_link_is_refused", "needs a JDK")]
+        for entry in data.allowed_skips:
+            if entry.runs_in == key:
+                messages += [(test, entry.reason) for test in entry.tests]
+        others = [entry for entry in data.allowed_skips if entry.runs_in != key]
+        self.assertEqual(ci_test_shards.unexpected_skips(
+            messages, others, job="android_build", runner="github-hosted"), list(dict.fromkeys(messages)))
+        # The pool may skip them, and a hosted shard, which has a JDK, may not.
+        jdk = messages[:2]
+        for runner, unexpected in (("self-hosted", []), ("github-hosted", jdk)):
+            with self.subTest(runner=runner):
+                self.assertEqual(ci_test_shards.unexpected_skips(
+                    jdk, data.allowed_skips, job="python_tools", runner=runner), unexpected)
+
     def test_job_runs_the_licence_check_and_the_export_route_on_the_apk_it_built(self) -> None:
         """#4644, #4977: both tests reported NOT_RUN in every hosted run, because no job named an APK.
         The job now runs each on the APK it built, after the showcase check, required: a missing input
@@ -2810,7 +2944,6 @@ class AndroidBuildWiringTests(unittest.TestCase):
         self.assertEqual(_job_if(smoke), f"{_job_if(build)} && needs.android_build.result == 'success' && {nightly}")
         self.assertIn("    needs: [classify, android_build]", smoke)
         self.assertIn("    runs-on: ubuntu-26.04", smoke)
-        self.assertIn("    timeout-minutes: 45", smoke)
         self.assertNotIn("continue-on-error", text)
         for reader in ("\n".join(blocks["ci_required"]), "\n".join(blocks["ci_quick"]),
                        (ROOT / "tools" / "ci_required.py").read_text(encoding="utf-8")):
@@ -2838,14 +2971,54 @@ class AndroidBuildWiringTests(unittest.TestCase):
         self.assertIn('KERNEL=="kvm", GROUP="kvm", MODE="0666"', kvm)
         self.assertIn("| sudo tee /etc/udev/rules.d/", kvm)
         self.assertLess(kvm.index("udevadm control --reload-rules"), kvm.index("udevadm trigger --name-match=kvm"))
-        play = _step_script(_named_step(text, "Import and play the test game in the app"))
         self.assertLess(text.index(kvm), text.index("Import and play the test game in the app"))
-        self.assertIn("tools/android_test_runner.py app-smoke", play)
-        self.assertIn('exit "$status"', play)
-        # Its limit ends before the job's, so the log and the screens are kept then too.
-        self.assertIn("        timeout-minutes: 35\n", _named_step(text, "Import and play the test game in the app"))
-        # The log and the screens are kept from a failed run too.
+        self.assertIn("assembleDebugAndroidTest", route)
+        # The steps' limits end before the job's, so the log and the screens are kept then too
+        # (tools/test_android_build.py holds each to its smoke's waits); so they are from a failed run.
+        limit = re.compile(r"(?m)^ +timeout-minutes: (\d+)$")
+        own = [int(_matched(limit.search(_named_step(text, name))).group(1)) for name in self._SMOKES]
+        self.assertGreaterEqual(int(_matched(limit.search(text)).group(1)), sum(own) + 10)
         self.assertIn("if: ${{ !cancelled() }}", _named_step(text, "Keep the smoke's logs and screens"))
+
+    _SMOKES = {"Import and play the test game in the app": "app-smoke",
+               "Add the build through Android's file picker": "picker-smoke"}
+
+    def test_each_smoke_ends_its_step_with_its_own_exit_code(self) -> None:
+        """The two steps run with stand-ins for the emulator, adb and Python. The second runs only after a
+        green first one, on an emulator without the app.
+
+        Mutants killed: the first step's status dropped (|| true), and a failed uninstall passed over."""
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        text = "\n".join(_ci_job_blocks()["android_emulator"])
+        first, second = (_named_step(text, name) for name in self._SMOKES)
+        self.assertLess(text.index(first), text.index(second))
+        self.assertNotIn("if", _step_fields(second))
+        for step, smoke in zip((first, second), self._SMOKES.values(), strict=True):
+            for uninstall, status in ((0, 0), (0, 2), *([(1, 0)] if step is second else [])):
+                with self.subTest(smoke=smoke, uninstall=uninstall, status=status), \
+                        tempfile.TemporaryDirectory(prefix="smoke step ") as tmp:
+                    root = Path(tmp)
+                    for tool, body in (("emulator/emulator", "echo the emulator speaks"),
+                                       ("platform-tools/adb", f'echo "adb $*" >> "$RUNNER_TEMP/calls"\nexit {uninstall}')):
+                        (root / tool).parent.mkdir()
+                        (root / tool).write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8", newline="\n")
+                        (root / tool).chmod(0o755)
+                    stub = f'python3() {{ echo "$*" >> "$RUNNER_TEMP/calls"; return {status}; }}\n'
+                    done = subprocess.run(
+                        [bash, "--noprofile", "--norc", "-e", "-c", stub + _step_script(step)], capture_output=True,
+                        text=True, env={**os.environ, "RUNNER_TEMP": _bash_path(tmp), "ANDROID_HOME": _bash_path(tmp)},
+                        timeout=60)
+                    self.assertEqual(done.returncode, uninstall or status, done.stdout + done.stderr)
+                    calls = (root / "calls").read_text(encoding="utf-8").splitlines()
+                    if step is second:
+                        self.assertEqual(calls.pop(0), "adb uninstall io.github.jstar269.nakagawa")
+                    evidence = "smoke-evidence" + ("/picker" if step is second else "")
+                    test = f' --test-apk {_bash_path(tmp)}/android-smoke/picker.apk' if step is second else ""
+                    self.assertEqual(calls, [] if uninstall else [
+                        f"tools/android_test_runner.py {smoke} --apk {_bash_path(tmp)}/apk/app-debug.apk "
+                        f"--payload {_bash_path(tmp)}/android-smoke{test} --artifacts {_bash_path(tmp)}/{evidence}"])
 
     def test_the_emulator_image_runs_the_apps_android_and_its_pins_are_documented(self) -> None:
         """The image is the Android version the app is compiled for, a Google APIs one, since only
@@ -3200,6 +3373,12 @@ class AndroidGradleDependencyStoreTests(unittest.TestCase):
                       self.build)
         self.assertIn("id: android-build", self.build)
         job = "\n".join(self.block)
+        # The picker's test app (#4972) is built by a second call, which checks the sums too.
+        calls = re.findall(r"gradle --no-daemon -p android (\w+)((?:[^\n]*\\\n)*[^\n]*)", job)
+        self.assertEqual([task for task, _ in calls], ["assembleDebug", "assembleDebugAndroidTest"])
+        for task, options in calls:
+            with self.subTest(task=task):
+                self.assertIn(" --dependency-verification strict ", options)
         # CI only checks the committed sums: it never writes them, and never relaxes the check.
         for banned in ("--write-verification-metadata", "lenient", "dependency-verification off",
                        "dependency-verification=off", "org.gradle.dependency.verification"):
@@ -3946,6 +4125,7 @@ class PublicExportJobTests(unittest.TestCase):
     FIXTURE_JOB = "guest_fixtures"
     #: The jobs that download a fixture artifact, and the artifact steps they run.
     FIXTURE_CONSUMERS = {
+        "linux_arm64": ("Fetch the profile-zero fixture built from source",),
         "python_tools": ("Fetch the profile-zero fixture built from source",),
         "windows_runtime": ("Fetch the profile-zero fixture built from source",
                             "Fetch the homebrew fixtures built from source"),
@@ -4432,7 +4612,7 @@ class PublicExportJobTests(unittest.TestCase):
         # Apart again, each job has its former limit: 15 here, 15 in public_export.
         self.assertIn("    timeout-minutes: 15", block)
         self.assertIn("    timeout-minutes: 15", self.blocks["public_export"])
-        for job in ("python_tools", "windows_runtime"):
+        for job in self.FIXTURE_CONSUMERS:
             with self.subTest(job=job):
                 consumer = "\n".join(self.blocks[job])
                 self.assertIn("needs.guest_fixtures.result == 'success'", consumer)
@@ -4615,6 +4795,7 @@ class CoverageWiringTests(unittest.TestCase):
         "Run Linux verify selftest": ("verify-selftest",),
         "Run Linux GPU snapshot sync selftest": ("gpu-snapsync-selftest",),
         "Run host present pacing selftest (links SDL3)": ("gui-present-selftest",),
+        _AUDIO_STEP: ("audio-selftest",),
         "Run native player UI regressions headlessly": ("player-ui-regressions",),
         "Run Linux native player UI tests headlessly": ("player-ui-tests",),
         "Verify lavapipe and run GPU capture selftest": ("gpu-capture-selftest",),
@@ -4650,6 +4831,7 @@ class CoverageWiringTests(unittest.TestCase):
                              "(SR_GUI_DIALOG_RENDER_SELFTEST); the HLE step measures it without",
         _GL_PRESENT_STEP: "a Python presenter harness that compiles in a temporary directory",
         "Run Linux cosimulation mutation corpus": "mutants",
+        **dict.fromkeys(_PACKAGE_LEVEL_STEPS, "optimised builds; the same gates are measured at -O0"),
         "Reproduce the FSR 3 shaders with the pinned DXC": "shader bytes, no C",
         "Reproduce the GLSL shaders with the pinned glslc": "shader bytes, no C",
         "Run the parser mutation fuzzers under ASan and UBSan":
@@ -4679,6 +4861,10 @@ class CoverageWiringTests(unittest.TestCase):
         "Run synthetic framebuffer-memory parity checks (A/B framebuffer diffs)": "a codegen gate",
         "Run the analysis IR module gate on the showcase PRXs": "a Python test",
         "Run the PSPSDK-built symbol and routine tests": "a Python test",
+        _STRICT_COMPILE_STEP: "a syntax-only build",
+        _SDL3_PYTHON_STEP: "Python tests",
+        _SHOWCASE_MOVED_STEP: "a Python test of built packages",
+        _SLOW_SDL3_PYTHON_STEP: "Python tests over builds of their own",
     }
 
     def setUp(self) -> None:
@@ -4697,14 +4883,16 @@ class CoverageWiringTests(unittest.TestCase):
         self.assertIsNotNone(step, "python_tools no longer measures its shards")
         text = _folded_run(step or [])
         # The measured run is the same planner output, the same sys.path and the
-        # same unittest invocation; only the measurement wrapper is added.
+        # same unittest invocation (ci_test_shards --run, which checks the skips after it); only the
+        # measurement wrapper is added.
         self.assertIn("python tools/ci_test_shards.py --shard", text)
         self.assertIn("shard $SHARD received no test modules", text)
         self.assertIn(
-            'PYTHONPATH=tools python -m coverage run --parallel-mode --source=tools -m unittest -v "${mods[@]}"',
+            'PYTHONPATH=tools python -m coverage run --parallel-mode --source=tools '
+            '-m ci_test_shards --run python_tools "${mods[@]}"',
             text,
         )
-        self.assertEqual(text.count("-m unittest -v"), 1, "a shard must run unittest exactly once")
+        self.assertEqual(text.count("-m ci_test_shards --run "), 1, "a shard must run unittest exactly once")
         self.assertIn("python -m coverage combine", text)
         self.assertIn("python -m coverage xml -o coverage-python.xml", text)
         keep = "\n".join(_ci_step(self.blocks["python_tools"], self.ARTIFACTS["python_tools"][0]) or [])
@@ -7070,7 +7258,8 @@ def _assert_nightly_native_job(case: unittest.TestCase, block: list[str]) -> Non
     for event in ("schedule", "workflow_dispatch", "pull_request", "merge_group", "push"):
         for outputs in (routed, routed | {"run_native": "false"}, routed | {"allow_substantive": "false"}):
             context = {"github": {"event_name": event, "event": {}},
-                       "needs": {"classify": {"result": "success", "outputs": outputs}}}
+                       "needs": {"classify": {"result": "success", "outputs": outputs},
+                                 "guest_fixtures": {"result": "success"}}}
             with case.subTest(event=event, **outputs):
                 case.assertEqual(_actions_eval(condition, context),
                                  event in ("schedule", "workflow_dispatch") and outputs == routed)
@@ -7246,8 +7435,32 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
 
     def test_runs_only_on_the_nightly_schedule_and_a_manual_run(self) -> None:
         """It blocks nothing, so on a pull request it only held a runner (owner decision, 2026-12-28)."""
-        self.assertIn("    needs: [classify]", self.text)
+        self.assertIn("    needs: [classify, guest_fixtures]", self.block)
+        self.assertIn("needs.guest_fixtures.result == 'success'", _job_if(self.block))
         _assert_nightly_native_job(self, self.block)
+
+    def test_builds_and_runs_both_profile_zero_packages_on_arm64(self) -> None:
+        fetch = "Fetch the profile-zero fixture built from source"
+        install = "Install the locked Python tools for profile-zero"
+        route = "Build and run the profile-zero production route on arm64"
+        fixture = self._step_text(fetch)
+        self.assertIn("uses: actions/download-artifact@", fixture)
+        self.assertIn("name: profile-zero-fixture", fixture)
+        self.assertIn("path: tests/fixtures/profile_zero/prebuilt", fixture)
+        tools = self._step_text(install)
+        self.assertIn('python -m venv "$RUNNER_TEMP/profile-zero-venv"', tools)
+        self.assertIn('"$RUNNER_TEMP/profile-zero-venv/bin/python" -m pip install '
+                      '--disable-pip-version-check --only-binary=:all: --require-hashes -r tools/requirements-lock.txt',
+                      tools)
+        self.assertIn('echo "$RUNNER_TEMP/profile-zero-venv/bin" >> "$GITHUB_PATH"', tools)
+        step = self._step_text(route)
+        self.assertIn('NK_PROFILE_ZERO_REQUIRED: "1"', step)
+        self.assertIn("NK_PROFILE_ZERO_EXPECT_MACHINE: aarch64", step)
+        self.assertEqual(_inline_runs(step), ["run: make --no-print-directory CC=gcc profile-zero-e2e"])
+        for name in (fetch, install, route):
+            self.assertNotIn("        if:", self._step_text(name))
+            if name != route:
+                self.assertLess(_ci_step_index(self.block, name), _ci_step_index(self.block, route))
 
     def test_has_the_gcc16_build_identity_and_safe_directory(self) -> None:
         self.assertIn("    env:\n      SR_SOURCE_COMMIT: ${{ github.sha }}\n    steps:", self.text)
@@ -7283,6 +7496,7 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
                                     "### Linux arm64 canary")
         for fact in ("`linux_arm64`", "`ubuntu-26.04-arm`", "multi-architecture index", "`aarch64`",
                      "`coro-selftest-asm`", "`fp-convert-selftest`", "`profile-zero-e2e`", "Not required",
+                     "`profile-zero-fixture`", "`NK_PROFILE_ZERO_EXPECT_MACHINE`",
                      "no `continue-on-error`", "#3444", "does not prove the run is native"):
             with self.subTest(fact=fact):
                 self.assertIn(fact, section)
@@ -7670,7 +7884,8 @@ class MergeQueueTriggerWiringTests(unittest.TestCase):
         # (#1846) and the host twin mutants.
         native_tools = "\n".join(blocks["native_tools"])
         self.assertEqual(native_tools.count("github.event_name"), len(_NIGHTLY_STEPS))
-        nightly_parts = {_NIGHTLY_REPEAT_STEP: "translation", _GPU_TWIN_MUTANTS_STEP: "gpu"}
+        nightly_parts = {_NIGHTLY_REPEAT_STEP: "translation", _GPU_TWIN_MUTANTS_STEP: "gpu",
+                         _SLOW_SDL3_PYTHON_STEP: "routes", **dict.fromkeys(_PACKAGE_LEVEL_STEPS, "translation")}
         self.assertEqual(set(nightly_parts), _NIGHTLY_STEPS)
         for name, part in nightly_parts.items():
             with self.subTest(nightly=name):
@@ -7710,6 +7925,17 @@ class MergeQueueTriggerWiringTests(unittest.TestCase):
         self.assertIn("hle_thread_selftest.exe", exes)
         recipe = makefile[start:makefile.index("\n\n", start)]
         self.assertIn("FAILED on iteration $$i of $(SELFTEST_REPEAT)", recipe)
+
+    def test_the_package_level_steps_compile_at_the_levels_a_package_uses(self) -> None:
+        """#5732: every comparison of translated code with the interpreter ran at -O0, a level no player's
+        game is built at. The steps' levels must follow the package's own."""
+        from nk_core import package_cache
+        steps = "\n".join(_PACKAGE_LEVEL_STEPS.values())
+        self.assertEqual(re.findall(r"RECOMP_OPT=(\S+)", steps), [package_cache.PACKAGE_RECOMP_OPT])
+        self.assertEqual(re.findall(r"RUNTIME_OPT=(\S+)", steps), [package_cache.PACKAGE_RUNTIME_OPT] * 2)
+        makefile = read_makefile(ROOT)
+        self.assertIn(f"\nCOSIM_OPT_LEVEL ?= {package_cache.PACKAGE_RECOMP_OPT}\n", makefile)
+        self.assertIn("COSIM_DIR=$(BUILD_ROOT)/cosim-opt RECOMP_OPT=$(COSIM_OPT_LEVEL)", makefile)
 
     def test_scheduled_and_manual_events_force_full_matrix_and_full_python_tier(self) -> None:
         for event_name in ("schedule", "workflow_dispatch"):
@@ -8459,7 +8685,7 @@ class QuickTierJobTests(CiRunHarness):
         for text in ('git diff --name-only --no-renames HEAD^1 HEAD > "$changed"',
                      'plan="$(python tools/ci_test_shards.py --quick "$changed")"',
                      'git worktree add --quiet --detach "$tree" HEAD',
-                     'PYTHONPATH=tools python -m unittest -v "${units[@]}"',
+                     'PYTHONPATH=tools python -m ci_test_shards --run quick_python "${units[@]}"',
                      'exit "$status"', '*" TOOLCHAIN_MISSING=0") ;;', "set -euo pipefail"):
             with self.subTest(text=text):
                 self.assertIn(text, step)
@@ -8470,6 +8696,142 @@ class QuickTierJobTests(CiRunHarness):
         self.assertIn("fetch-depth: 2", checkout)
         self.assertIn("fetch-tags: true", checkout)
         self.assertIn("      NK_TEST_TIER: pr", "\n".join(block))
+
+
+class AllowedSkipWiringTests(unittest.TestCase):
+    """Every listed skip names a step that runs the test, or says why it stays out (#5731)."""
+
+    entries: ClassVar[tuple[ci_test_shards.AllowedSkip, ...]]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.entries = ci_test_shards.load_weight_data().allowed_skips
+
+    @staticmethod
+    def step_of(runs_in: str) -> str:
+        """The step a ``runs_in`` names, comments left out."""
+        where, _, name = runs_in.partition(": ")
+        workflow, _, job = where.rpartition("/")
+        if not workflow:
+            block = _ci_job_blocks()[job]
+        else:
+            text = (ROOT / ".github" / "workflows" / workflow).read_text(encoding="utf-8")
+            block = re.split(r"(?m)^  (?=\S)", text.split(f"\n  {job}:\n", 1)[1], maxsplit=1)[0].splitlines()
+        return _uncommented("\n".join(_required(_ci_step(block, name), f"no step {runs_in!r}")))
+
+    @staticmethod
+    def runs(step: str, runs_in: str, test: str) -> bool:
+        """Whether a step that calls unittest names ``test`` or a unit that holds it, finds it by a discovery
+        pattern, or reads it from the list."""
+        if re.search(rf"--(?:runs-in|step) '{re.escape(runs_in)}'", step):
+            return True
+        parts = test.split(".")
+        units = [".".join(parts[:count]) for count in range(1, len(parts) + 1)]
+        # A step may name single methods of a listed class or module, so those count too.
+        named = re.findall(r"(?<![\w.])(?:tools\.)?(test_\w+(?:\.\w+){0,2})", step)
+        patterns = re.findall(r"discover -s tools -p '([^']+)'", step)
+        return (any(name in units or name.startswith(test + ".") for name in named)
+                or any(fnmatch.fnmatch(parts[0] + ".py", pattern) for pattern in patterns))
+
+    def test_every_runs_in_names_a_step_that_runs_the_tests(self) -> None:
+        checked = 0
+        for entry in self.entries:
+            if not entry.runs_in:
+                self.assertTrue(entry.why, entry)
+                continue
+            step = self.step_of(entry.runs_in)
+            self.assertNotIn("continue-on-error", step, entry.runs_in)
+            for test in entry.tests:
+                with self.subTest(step=entry.runs_in, test=test):
+                    # A step that makes the test's own check without unittest (a make target, a tool) is
+                    # taken by its name.
+                    if "unittest" in step or "ci_test_shards" in step:
+                        self.assertTrue(self.runs(step, entry.runs_in, test))
+                        checked += 1
+        self.assertGreater(checked, 20)
+
+    def test_a_test_only_the_pool_skips_routes_the_job_that_runs_it(self) -> None:
+        """#5498: on a landing batch the pool skips these tests, so a change to their module alone must start
+        the job runs_in names; without that a broken test landed green."""
+        checked = set()
+        for entry in self.entries:
+            if entry.runner != "self-hosted" or not entry.runs_in:
+                continue
+            job = entry.runs_in.partition(": ")[0]
+            condition = "\n".join(_ci_job_blocks()[job]).split("    steps:", 1)[0]
+            flags = re.findall(r"needs\.classify\.outputs\.(run_\w+) == 'true'", _uncommented(condition))
+            self.assertTrue(flags, job)
+            for module in sorted({test.split(".", 1)[0] for test in entry.tests}):
+                with self.subTest(job=job, module=module):
+                    routed = ci_paths.classify([f"tools/{module}.py"])
+                    self.assertEqual({flag: routed[flag] for flag in flags}, dict.fromkeys(flags, "true"))
+                    checked.add(module)
+        self.assertLessEqual({"test_android_build", "test_android_toolchain"}, checked)
+
+    def test_a_step_that_dropped_the_test_is_caught(self) -> None:
+        step = "run: python -m unittest -v test_other.Case.test_a test_kept.Case"
+        for test, expected in (("test_kept.Case.test_b", True), ("test_kept.Case", True), ("test_kept", True),
+                               ("test_other.Case.test_b", False), ("test_gone", False), ("test_kep", False)):
+            with self.subTest(test=test):
+                self.assertEqual(self.runs(step, "job: step", test), expected)
+        self.assertTrue(self.runs("python3 -m unittest discover -s tools -p 'test_ab_*.py' -v", "", "test_ab_c.D"))
+        self.assertFalse(self.runs("python3 -m unittest discover -s tools -p 'test_ab_*.py' -v", "", "test_ac.D"))
+
+    def listed_steps(self) -> dict[str, str]:
+        """Every ci.yml step that reads its tests from the list: ``job: step`` to its text."""
+        found = {}
+        for job, block in _ci_job_blocks().items():
+            for line in block:
+                if line.startswith("      - name: "):
+                    name = line.removeprefix("      - name: ")
+                    step = "\n".join(_ci_step(block, name) or [])
+                    if "--runs-in " in step:
+                        found[f"{job}: {name}"] = step
+        return found
+
+    def test_each_step_reads_its_own_tests_and_passes_only_on_a_bare_ok(self) -> None:
+        """Each step's script runs with its planner and unittest replaced: an empty or failing list, a skip
+        and a failure each stop it, and the planner is asked for that step."""
+        bash, reason = _step_bash()
+        steps = self.listed_steps()
+        self.assertEqual(set(steps), {entry.runs_in for entry in self.entries
+                                      if entry.runs_in and "--runs-in " in self.step_of(entry.runs_in)})
+        self.assertIn(f"native_tools: {_SDL3_PYTHON_STEP}", steps)
+        for key, step in steps.items():
+            with self.subTest(step=key):
+                self.assertEqual(re.findall(r"--runs-in '([^']+)'", step), [key])
+                self.assertNotIn("continue-on-error", step)
+        if bash is None:
+            self.skipTest(reason)
+        # Stands in for the interpreter however the step names it, and for the tools around it.
+        stub = (
+            'nk_python() {\n'
+            '  case "$*" in\n'
+            '    *--runs-in*) [ -z "$NK_LISTED" ] || printf "%s\\n" $NK_LISTED; return "$NK_PLANNER";;\n'
+            '    *unittest*) echo "RAN $*"; printf "%s\\n" "$NK_LAST"; return "$NK_STATUS";;\n'
+            '  esac\n'
+            '}\n'
+            'python() { nk_python "$@"; }\npython3() { nk_python "$@"; }\n'
+            'make() { :; }\ngit() { mkdir -p "${@: -2:1}"; }\ncommand() { :; }\ncygpath() { printf "%s\\n" "${@: -1}"; }\n'
+            'export PYTHON=nk_python\n'
+        )
+        for key, step in steps.items():
+            script = _step_script(textwrap.dedent(step) + "\n")
+            for label, listed, planner, last, status, passes in (
+                ("bare OK", "test_a.B test_c", 0, "OK", 0, True),
+                ("a skip", "test_a.B test_c", 0, "OK (skipped=1)", 0, False),
+                ("a failure", "test_a.B test_c", 0, "FAILED (failures=1)", 1, False),
+                ("no test listed", "", 2, "OK", 0, False),
+            ):
+                with self.subTest(step=key, case=label), tempfile.TemporaryDirectory(prefix="listed step ") as tmp:
+                    env = {**os.environ, "RUNNER_TEMP": _bash_path(tmp), "GITHUB_WORKSPACE": _bash_path(tmp),
+                           "ANDROID_HOME": _bash_path(tmp), "NK_LISTED": listed, "NK_PLANNER": str(planner),
+                           "NK_LAST": last, "NK_STATUS": str(status)}
+                    done = subprocess.run([bash, "--noprofile", "--norc", "-e", "-c", stub + script], env=env,
+                                          cwd=tmp, capture_output=True, text=True, timeout=60, check=False)
+                    self.assertEqual(done.returncode == 0, passes, done.stdout + done.stderr)
+                    self.assertEqual("RAN -m unittest -v test_a.B test_c" in done.stdout, bool(listed),
+                                     done.stdout + done.stderr)
 
 
 class InfrastructureRetryTests(unittest.TestCase):

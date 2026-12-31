@@ -505,12 +505,8 @@ int main(void) {{
         The frame walk (_sp_exit_walk) runs only for a body that loads $sp, or writes it from
         registers (#3576). It steps every
         word is_control() does not call a transfer, and every delay slot, through _frame_step,
-        which asks _gpr_writes what the word writes. _gpr_writes called every REGIMM word a
-        transfer (None), and bltzall/bgezall are transfers is_control() leaves out, so a trap
-        (tlti) or a bgezall, as a word or in a delay slot, made _frame_step iterate None:
-        codegen died with a TypeError instead of refusing the body. These words have no
-        translation, so the body is refused by name, the fail-closed path every other
-        unsupported form takes.
+        which asks _gpr_writes what the word writes. A trap or a transfer in a slot
+        must still stop by name. A linking likely branch in its own right now runs.
         """
         owner = 0x00001000
         load_sp = (0x23 << 26) | (29 << 21) | (29 << 16) | 0x10        # lw sp,0x10(sp)
@@ -520,10 +516,10 @@ int main(void) {{
                                r"opcode 0x01 at 0x00001004"),
             "bgezall zero": ({owner + 4: 0x04130002, owner + 8: load_sp,
                               owner + 12: 0x03E00008, owner + 16: 0x00000000},
-                             r"opcode 0x01 at 0x00001004"),
+                             None),
             "bgezall zero in a jr slot": ({owner + 4: load_sp, owner + 8: 0x03E00008,
                                            owner + 12: 0x04130002},
-                                          r"opcode 0x01 at 0x0000100c"),
+                                          r"control in delay slot at 0x0000100c"),
         }
         for name, (body, refusal) in cases.items():
             words = {owner: 0x27BDFFE0, **body}                         # addiu sp,sp,-0x20
@@ -533,8 +529,11 @@ int main(void) {{
                 elf = analyze.Elf(os.fspath(path))
                 starts, ranges = analyze.analyze(elf)
                 self.assertIn(owner, starts)
-                with self.assertRaisesRegex(codegen.Unsupported, refusal):
-                    codegen.emit_function(elf, owner, ranges, starts)
+                if refusal is None:
+                    self.assertIn("if (_c)", "\n".join(codegen.emit_function(elf, owner, ranges, starts)))
+                else:
+                    with self.assertRaisesRegex(codegen.Unsupported, refusal):
+                        codegen.emit_function(elf, owner, ranges, starts)
 
     def test_an_unsupported_body_leaves_no_sp_load_checks_behind(self):
         """An Unsupported raised mid-body clears the body's run-time $sp checks (#1935).
@@ -1094,6 +1093,24 @@ class FrameWalkEdgeTests(unittest.TestCase):
                 self.assertIn("_sp_kept = SR_TAIL_RELEASES;", body, "the load is checked")
                 self.assertEqual("sr_sp_set_away(" in body, checked)
                 self.assertEqual("_sp_left" in body, checked)
+
+    def test_a_likely_call_that_is_not_taken_skips_its_slot(self) -> None:
+        """bltzall and bgezall (#5706) run their slot only on the way that calls. $sp saved there is
+        not in the frame on the other way, so the load after the call may bring the guest's own."""
+        leaf = self.F + 0x1C
+        for name, form, guest_owned in (("bltzall", 0x12, True), ("bgezall", 0x13, True),
+                                        ("bltzal", 0x10, False), ("bgezal", 0x11, False)):
+            with self.subTest(name):
+                call = 1 << 26 | 4 << 21 | form << 16 | (leaf - self.F - 0xC) >> 2
+                words = (0x27BDFFF0, 0x03A0F021, call, 0xAFDD0000,    # addiu sp,sp,-16; move fp,sp; sw sp,0(fp)
+                         0x8FDD0000, self._JR_RA, 0, self._JR_RA, 0)                    # lw sp,0(fp)
+                elf = _MapElf({self.F + 4 * i: word for i, word in enumerate(words)})
+                ranges = [(self.F, self.F + 4 * len(words))]
+                insns, labels, _ = codegen.function_flow(elf, self.F, ranges, {self.F, leaf})
+                guest, exits, loads = codegen._sp_exit_walk(elf, self.F, insns, labels, ranges=ranges)
+                self.assertEqual(exits, {self.F + 0x14})
+                self.assertEqual(guest, exits if guest_owned else set())
+                self.assertEqual(loads, {self.F + 0x10} if guest_owned else set())
 
 
 class FrameStoreOverlapTests(unittest.TestCase):

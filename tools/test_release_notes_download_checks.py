@@ -167,6 +167,33 @@ def add_hidden_file(folder: Path) -> str:
     return path.name
 
 
+def switch_backup_right(on: bool) -> bool:
+    """Windows: turn this process's backup right on or off, and return whether that changed it.
+
+    What it starts inherits that. With the right on, a program can list any folder. MSYS2 turns it on for all it starts
+    as an administrator, such as this test on a hosted runner; a shell that a player opens has it off.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined]
+    # TOKEN_PRIVILEGES with one entry: how many, the right's LUID (two numbers), SE_PRIVILEGE_ENABLED or nothing.
+    wanted, before = (wintypes.DWORD * 4)(1, 0, 0, 2 if on else 0), (wintypes.DWORD * 4)()
+    token, size = wintypes.HANDLE(), wintypes.DWORD()
+    this_process, adjust_and_query = wintypes.HANDLE(-1), 0x28
+    done = advapi32.OpenProcessToken(this_process, adjust_and_query, ctypes.byref(token))
+    if done:
+        done = (advapi32.LookupPrivilegeValueW(None, "SeBackupPrivilege", ctypes.byref(wanted, 4)) and
+                advapi32.AdjustTokenPrivileges(token, False, wanted, ctypes.sizeof(before), before, ctypes.byref(size)))
+    error = ctypes.get_last_error()  # type: ignore[attr-defined]
+    if token:
+        ctypes.WinDLL("kernel32").CloseHandle(token)  # type: ignore[attr-defined]
+    if not done:
+        raise OSError(f"cannot switch the backup right: Windows error {error}")
+    # `before` holds an entry only when the right changed. An account that has no such right changes nothing.
+    return bool(before[0])
+
+
 def deny_listing(folder: Path) -> tuple[bool, str]:
     """Make ``folder`` unlistable for this user, undone at cleanup; False and why when that is not possible."""
     if os.name == "nt":
@@ -213,6 +240,9 @@ class DownloadChecksTest(unittest.TestCase):
         self.temp = Path(temp.name)
         # Each shell gets its own copy of the environment: nothing a test does reaches this process's own.
         self.environment = dict(os.environ)
+        # Without the backup right, as a player's shell, a folder that is closed to this account stays closed.
+        if os.name == "nt" and switch_backup_right(False):
+            self.addCleanup(switch_backup_right, True)
 
     def use_shell(self, shell: tuple[str, str]) -> None:
         """Run the blocks in ``shell``, or skip this test, visibly, when it is not installed."""

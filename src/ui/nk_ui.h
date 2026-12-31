@@ -396,6 +396,8 @@ typedef struct {
        clock: when the last frame began, or nk_ui_input_read said that nothing waited. A click
        began when the button went down, not when it came up. */
     double after_s;
+    bool finger;     /* the pointer leaves after release */
+    bool cancelled;  /* this release cannot click */
 } NkUiEvent;
 
 enum {
@@ -430,7 +432,11 @@ enum {
        that takes another's place on the same page. */
     NK_UI_BUTTON_FINAL = 1u << 12,
     /* A choice of the welcome page: larger, with a fill of its own over the moving waves. */
-    NK_UI_BUTTON_WELCOME = 1u << 13
+    NK_UI_BUTTON_WELCOME = 1u << 13,
+    /* Parallel cards in one scrolling page. Up and Down stay in their
+       column or reach a shared (unmarked) row above or below the cards. */
+    NK_UI_BUTTON_LEFT_COLUMN = 1u << 14,
+    NK_UI_BUTTON_RIGHT_COLUMN = 1u << 15
 };
 #define NK_UI_FINAL_WAIT_S 1.0
 
@@ -455,7 +461,7 @@ void nk_ui_push_event(NkUi *ui, const NkUiEvent *event);
    looked for input, or NK_UI_BUTTON_FINAL would date a press by a frame long past. */
 void nk_ui_input_read(NkUi *ui, double now_s);
 /* Drops every queued event, the input a screen's first frame held for its laid-out graph
-   included (nk_ui_end puts that back in the queue), and a push of the right stick: a host
+   included (nk_ui_end puts that back in the queue), a finger and a right stick push: a host
    that stops passing events on never hears it let go. Called between frames. */
 void nk_ui_drop_input(NkUi *ui);
 /* A pointer press activates nothing by itself: the release does, when it lands
@@ -701,6 +707,11 @@ bool nk_ui_appeared(const NkUi *ui, NkUiId id);
 /* Where the pointer is, in logical px, while it points: over the window and moved, or held
    there, since the last key or pad press. False otherwise. */
 bool nk_ui_pointer_at(const NkUi *ui, float *x, float *y);
+/* Where a press ended in this frame, in logical px: the end of a drag. A lifted finger points
+   nowhere (nk_ui_pointer_at is false), but its drag ends where it was lifted. With several
+   lifts in one frame it is the first, as a drag began in an earlier frame. False when no press
+   ended and when the system cancelled the touch. */
+bool nk_ui_pointer_lift(const NkUi *ui, float *x, float *y);
 bool nk_ui_scroll_in_motion(const NkUi *ui);
 /* The player moved scroll container id in this frame's nk_ui_begin: the wheel, the right
    stick, a drag (a held pointer that has moved content more than 8 px since its press) or the
@@ -718,6 +729,11 @@ bool nk_ui_in_motion(const NkUi *ui);
    frame this is false, and nk_ui_begin holds such input one frame for the
    laid-out focus graph. */
 bool nk_ui_laid_out(const NkUi *ui);
+/* Every NK_UI_BUTTON_FINAL button drawn on the last frame would accept a press
+   begun now (nk_ui_push_event dates one by the later of nk_ui_begin and
+   nk_ui_input_read). False when one is still inside NK_UI_FINAL_WAIT_S, or when
+   the page drew more than NK_UI_FINALS of them. */
+bool nk_ui_finals_ready(const NkUi *ui);
 /* Clay's layout inspector (Clay_SetDebugModeEnabled), for developer mode: a
    panel down the window's right side that lists the layout and outlines the
    element under the pointer. Clay narrows the layout by the panel's width, so

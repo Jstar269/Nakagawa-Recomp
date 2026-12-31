@@ -223,6 +223,12 @@ int nk_rename_utf8(const char *from, const char *to) {
     return rename(from, to);
 }
 
+/* A check found something at the new name: the answer 1, with the error the system gives for it. */
+static int move_name_taken(void) {
+    errno = EEXIST;
+    return 1;
+}
+
 /* rename() lets a folder take the place of an empty folder only, never of a file or of a folder
  * with something in it, so for a folder it keeps the promise of nk_rename_noreplace_utf8 even
  * when an entry appears between the check and the move. */
@@ -231,7 +237,7 @@ static int rename_folder_noreplace(const char *from, const char *to) {
     if (nk_platform_inspect_entry(from, &size) != NK_ENTRY_DIRECTORY) return -1;
     NkEntryKind there = nk_platform_inspect_entry(to, &size);
     if (there == NK_ENTRY_UNKNOWN) return -1;
-    if (there != NK_ENTRY_MISSING) return 1;
+    if (there != NK_ENTRY_MISSING) return move_name_taken();
     if (rename(from, to) == 0) return 0;
     if (errno == EEXIST || errno == ENOTEMPTY) return 1;
     /* A file is there now, or a part of the path is a file and nothing can be there. */
@@ -285,7 +291,7 @@ int nk_rename_noreplace_locked_utf8(const char *from, const char *to) {
     if (!no_links || nk_platform_inspect_entry(from, &size) != NK_ENTRY_FILE)
         return rename_folder_noreplace(from, to);
     NkEntryKind there = nk_platform_inspect_entry(to, &size);
-    if (there != NK_ENTRY_MISSING) return there == NK_ENTRY_UNKNOWN ? -1 : 1;
+    if (there != NK_ENTRY_MISSING) return there == NK_ENTRY_UNKNOWN ? -1 : move_name_taken();
     return rename(from, to) == 0 ? 0 : -1;
 }
 
@@ -1065,27 +1071,6 @@ bool nk_platform_remove_empty_dir(const char *path) {
     return path && *path && rmdir(path) == 0;
 }
 
-bool nk_platform_list_files(const char *dir, NkDirFileFn fn, void *ctx) {
-    if (!dir || !*dir || !fn) return false;
-    DIR *handle = opendir(dir);
-    if (!handle) return false;
-    struct dirent *item;
-    while ((item = readdir(handle)) != NULL) {
-        /* Only "." and ".." are left out by name (lstat below would skip them as
-           directories anyway): a name that starts with a dot is listed, as the Win32
-           backend lists it. */
-        if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0) continue;
-        char path[4096];
-        int written = snprintf(path, sizeof(path), "%s/%s", dir, item->d_name);
-        if (written < 0 || (size_t)written >= sizeof(path)) continue;
-        struct stat st;
-        if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        if (!fn(item->d_name, ctx)) break;
-    }
-    closedir(handle);
-    return true;
-}
-
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
 static char s_test_broken_listing[256];
 
@@ -1117,6 +1102,30 @@ static struct dirent *listing_next(DIR *handle, const char *dir, size_t *listed)
     } while (item && (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0));
     if (item) ++*listed;
     return item;
+}
+
+bool nk_platform_list_files(const char *dir, NkDirFileFn fn, void *ctx) {
+    if (!dir || !*dir || !fn) return false;
+    DIR *handle = opendir(dir);
+    if (!handle) return false;
+    size_t listed = 0u;
+    bool complete = true;
+    struct dirent *item;
+    /* A name that starts with a dot is listed, as the Win32 backend lists it. */
+    while ((item = listing_next(handle, dir, &listed)) != NULL) {
+        char path[4096];
+        int written = snprintf(path, sizeof(path), "%s/%s", dir, item->d_name);
+        struct stat st;
+        if (written < 0 || (size_t)written >= sizeof(path) || lstat(path, &st) != 0) {
+            complete = false;
+            continue;
+        }
+        if (!S_ISREG(st.st_mode)) continue;
+        if (!fn(item->d_name, ctx)) break;
+    }
+    const bool whole = item || errno == 0;
+    closedir(handle);
+    return complete && whole;
 }
 
 /* Count or report skipped entries only for strict walks. */
@@ -2583,6 +2592,12 @@ static bool posix_child_spawn(
     return true;
 }
 
+bool nk_platform_external_path_too_long(const char *path, bool build) {
+    /* Also exercise the Windows preflight with ASCII fixtures on Linux. */
+    return nk_platform_host_kind() == NK_HOST_WINDOWS && path &&
+           strlen(path) > (build ? 247u : 259u);
+}
+
 bool nk_platform_path_exceeds_limit(const char *path, bool is_directory) {
     (void)is_directory;
     if (!path || !*path) return false;
@@ -3901,6 +3916,18 @@ JNIEXPORT jint JNICALL Java_io_github_jstar269_nakagawa_LauncherActivity_takeSti
     return (jint)android_stick_take((unsigned)launch);
 }
 
+/* A zombie still answers kill(pid, 0). Leave its status for the player's waitpid. */
+JNIEXPORT jboolean JNICALL Java_io_github_jstar269_nakagawa_LauncherActivity_childExitedWithoutReaping(
+    JNIEnv *env, jclass cls, jint pid);
+JNIEXPORT jboolean JNICALL Java_io_github_jstar269_nakagawa_LauncherActivity_childExitedWithoutReaping(
+    JNIEnv *env, jclass cls, jint pid) {
+    (void)env;
+    (void)cls;
+    siginfo_t info = {0};
+    return pid > 0 && waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0 &&
+           info.si_pid == pid;
+}
+
 /* Starts the title, which gets the stick's lock when lock_fd is its descriptor (-1: none). */
 static bool android_spawn_title(const char *executable_path, const char *const *argv,
                                 const char *const *envp, const char *working_directory,
@@ -3993,44 +4020,29 @@ static bool android_read_int(const char *path, int *out, NkProcessHandle *title)
     return ok;
 }
 
-/* What TitleActivity's android:process adds to the app's own process name. */
-#define ANDROID_TITLE_PROCESS ":title"
-
-/* The name Android gave a process (/proc/<who>/cmdline); "" for one that has ended and waits to
-   be reaped. False, with errno, when it cannot be read. */
-static bool android_process_name(const char *who, char *out, size_t out_size) {
-    char path[64];
-    (void)snprintf(path, sizeof(path), "/proc/%s/cmdline", who);
-    FILE *f = fopen(path, "r");
-    if (!f) return false;
-    size_t length = fread(out, 1, out_size - 1u, f);
-    int read_error = ferror(f) ? errno : 0;
-    fclose(f);
-    out[length] = '\0';
-    errno = read_error;
-    return read_error == 0;
-}
-
 typedef enum {
     ANDROID_TITLE_ENDED,     /* no such process, or its number is another process's now */
     ANDROID_TITLE_RUNNING,
-    ANDROID_TITLE_UNKNOWN    /* a process of this app, whose name cannot be read */
+    ANDROID_TITLE_UNKNOWN    /* could not check the lock */
 } AndroidTitleState;
 
-/* Android reuses a process number, so one that answers is the title only by its name (#5574).
-   The title has this app's user ID: a process that may not be signalled (EPERM) is another
-   app's. */
-static AndroidTitleState android_title_state(int pid) {
-    char own[256], name[256], who[16];
-    if (kill((pid_t)pid, 0) != 0) return ANDROID_TITLE_ENDED;
-    (void)snprintf(who, sizeof(who), "%d", pid);
-    if (!android_process_name(who, name, sizeof(name))) {
-        return errno == ENOENT || errno == ESRCH ? ANDROID_TITLE_ENDED : ANDROID_TITLE_UNKNOWN;
+/* Android can hide a live title's /proc entry (#6317). TitleLibrary.recordStart locks
+   this launch's file before publishing the pid. A reused pid owns no such lock (#5574). */
+static AndroidTitleState android_title_state(const NkProcessHandle *process) {
+    int pid = process->process_id;
+    if (kill((pid_t)pid, 0) != 0) {
+        return errno == ESRCH || errno == EPERM ? ANDROID_TITLE_ENDED : ANDROID_TITLE_UNKNOWN;
     }
-    if (!android_process_name("self", own, sizeof(own)) || !own[0]) return ANDROID_TITLE_UNKNOWN;
-    size_t length = strlen(own);
-    return strncmp(name, own, length) == 0 && strcmp(name + length, ANDROID_TITLE_PROCESS) == 0
-        ? ANDROID_TITLE_RUNNING : ANDROID_TITLE_ENDED;
+    char path[NK_MAX_PATH];
+    if (!android_launch_file((unsigned)(uintptr_t)process->native_handle, "lock", path,
+                             sizeof(path))) return ANDROID_TITLE_UNKNOWN;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+    if (fd < 0) return ANDROID_TITLE_UNKNOWN;
+    struct flock lock = { .l_type = F_RDLCK, .l_whence = SEEK_SET };
+    int result = fcntl(fd, F_GETLK, &lock);
+    close(fd);
+    if (result < 0) return ANDROID_TITLE_UNKNOWN;
+    return lock.l_type == F_WRLCK && lock.l_pid == pid ? ANDROID_TITLE_RUNNING : ANDROID_TITLE_ENDED;
 }
 
 static bool android_learn_pid(NkProcessHandle *process) {
@@ -4080,7 +4092,7 @@ bool nk_platform_is_process_running(NkProcessHandle *process) {
         /* It recorded its end, which it does last. After a stop, a process that is still
            there all the same gets the kill too: nobody would look at it again. */
         if (process->stop_requested && android_learn_pid(process) &&
-            android_title_state(process->process_id) == ANDROID_TITLE_RUNNING) {
+            android_title_state(process) == ANDROID_TITLE_RUNNING) {
             (void)kill((pid_t)process->process_id, SIGKILL);
         }
         return android_title_ended(process, value);
@@ -4091,20 +4103,15 @@ bool nk_platform_is_process_running(NkProcessHandle *process) {
         if (!process->stop_requested || !android_refuse_start(process)) return true;
         if (!android_learn_pid(process)) return android_title_ended(process, -1);
     }
-    /* Android reuses a process number, so one that answers is the title only by its name
-       (#5574). After a stop each look sends the kill, so a pid learned late is not missed; it
-       goes to no process but the title. Android may start the activity of a killed process
-       again, in a new process and with the same launch: the ".stop" file is left first, so
-       that process ends itself before it loads the game, as one that was stopped before it
-       existed does. */
-    AndroidTitleState state = android_title_state(process->process_id);
-    if (state != ANDROID_TITLE_ENDED) {
-        if (state == ANDROID_TITLE_RUNNING && process->stop_requested) {
-            (void)android_refuse_start(process);
-            (void)kill((pid_t)process->process_id, SIGKILL);
-        }
-        return true;
+    /* Leave the stop file before the kill in case Android restarts this activity.
+       Check the owner again after creating the file. The title may have ended meanwhile. */
+    AndroidTitleState state = android_title_state(process);
+    if (state == ANDROID_TITLE_RUNNING && process->stop_requested) {
+        (void)android_refuse_start(process);
+        state = android_title_state(process);
+        if (state == ANDROID_TITLE_RUNNING) (void)kill((pid_t)process->process_id, SIGKILL);
     }
+    if (state != ANDROID_TITLE_ENDED) return true;
     /* Gone. It may have recorded its status between the first check and now. */
     const bool recorded = android_launch_file(serial, "exit", path, sizeof(path)) &&
                           android_read_int(path, &value, process);
@@ -4146,7 +4153,7 @@ void nk_platform_terminate_process(NkProcessHandle *process) {
     process->stop_requested = true;   /* nk_platform_is_process_running sends the kill */
     (void)nk_platform_wait_process(process, 1000);
     if (process->is_active && process->process_id > 0 &&
-        android_title_state(process->process_id) == ANDROID_TITLE_UNKNOWN) {
+        android_title_state(process) == ANDROID_TITLE_UNKNOWN) {
         __android_log_print(ANDROID_LOG_ERROR, "nakagawa",
                             "TITLE_STOP_REFUSED pid=%d: could not check that this process is "
                             "the game, so it was not stopped", process->process_id);
@@ -4161,6 +4168,7 @@ void nk_platform_close_process(NkProcessHandle *process) {
     if (!process) return;
     unsigned serial = (unsigned)(uintptr_t)process->native_handle;
     char path[NK_MAX_PATH];
+    if (serial && !process->is_active && android_launch_file(serial, "lock", path, sizeof(path))) (void)unlink(path);
     if (serial && android_launch_file(serial, "pid", path, sizeof(path))) (void)unlink(path);
     if (serial && android_launch_file(serial, "exit", path, sizeof(path))) (void)unlink(path);
     process->native_handle = NULL;
@@ -4202,12 +4210,12 @@ static bool s_android_log_thread_running;
    by offset while the game appends to it, but not on the disk: beyond its first
    NK_ANDROID_RUN_LOG_HEAD_BYTES and its last NK_ANDROID_RUN_LOG_TAIL_BYTES (what
    nk_launch_keep_run_log keeps: NK_LAUNCH_RUN_LOG_MAX_BYTES) its blocks are given back and read
-   as zeros. Blocks with a line the launcher takes (BOOT_EVENT, SEMANTIC_BOUNDARY, a player's
-   SR_MARK) stay, up to NK_ANDROID_RUN_LOG_EVENT_BLOCKS of them, since the launcher may read only
-   once the game ends. */
+   as zeros. The launcher may read only once the game ends. Keep problem marks apart from
+   events, with room for four times the 64 marks the launcher saves, even if a game prints them. */
 #define NK_ANDROID_RUN_LOG_HEAD_BYTES ((int64_t)1 << 20)
 #define NK_ANDROID_RUN_LOG_TAIL_BYTES ((int64_t)16 << 20)
 #define NK_ANDROID_RUN_LOG_EVENT_BLOCKS 1024u
+#define NK_ANDROID_RUN_LOG_MARKS 256u
 #define NK_ANDROID_RUN_LOG_STEP_BYTES ((int64_t)64 << 10)
 #define NK_ANDROID_RUN_LOG_BLOCK ((int64_t)4096)
 /* fallocate's flags (linux/falloc.h), named here so no kernel header is needed. */
@@ -4217,30 +4225,54 @@ static bool s_android_log_thread_running;
 static int64_t s_android_run_log_settled;
 static unsigned s_android_run_log_event_blocks;
 static bool s_android_run_log_events_dropped;
+static unsigned s_android_run_log_marks;
+static bool s_android_run_log_marks_dropped;
+
+enum AndroidRunLogBlock { LOG_DROP, LOG_EVENT, LOG_MARK };
 
 /* Mark the blocks of data[at, at + STEP) that hold part of an event line or the newline before
    it (the launcher's reader needs that newline: a line it joins after zeros is no line). The
    launcher takes no line longer than 1023 bytes, so one block on either side is enough. */
-static void android_run_log_mark_events(const char *data, size_t size, bool *keep) {
-    static const char *const marks[] = { "BOOT_EVENT", "SEMANTIC_BOUNDARY: ", "SR_MARK: " };
+static void android_run_log_mark_events(const char *data, size_t size, enum AndroidRunLogBlock *keep) {
+    static const char mark[] = "SR_MARK: ";
+    /* Process marks last so a shared block never costs an event block. */
+    static const char *const marks[] = { "BOOT_EVENT", "SEMANTIC_BOUNDARY: ", mark };
     const size_t block = (size_t)NK_ANDROID_RUN_LOG_BLOCK;
     const size_t blocks = (size_t)(NK_ANDROID_RUN_LOG_STEP_BYTES / NK_ANDROID_RUN_LOG_BLOCK);
     for (size_t m = 0; m < sizeof(marks) / sizeof(marks[0]); ++m) {
         const size_t length = strlen(marks[m]);
+        const bool problem = marks[m] == mark;
         const char *from = data;
         while ((from = memchr(from, marks[m][0], size - (size_t)(from - data))) != NULL) {
-            size_t first = (size_t)(from - data);
-            size_t last = first;
+            const size_t at = (size_t)(from - data);
+            size_t first = at;
+            size_t last = at;
             if (size - first < length || memcmp(from, marks[m], length) != 0) {
                 ++from;
                 continue;
             }
             while (first > 0 && data[first] != '\n') --first;
             while (last + 1u < size && data[last] != '\n') ++last;
-            for (size_t b = first / block; b <= last / block; ++b) {
-                if (b >= 1u && b <= blocks) keep[b - 1u] = true;
-            }
             from += length;
+            if (problem) {
+                /* Match launch_run_log_read_marks: start of line, at most 160 bytes with LF. */
+                if (last < block || first >= size - block || data[first] != '\n' ||
+                    first + 1u != at || last - first > 160u) continue;
+                if (s_android_run_log_marks == NK_ANDROID_RUN_LOG_MARKS) {
+                    if (!s_android_run_log_marks_dropped) {
+                        s_android_run_log_marks_dropped = true;
+                        __android_log_print(ANDROID_LOG_WARN, s_android_log_tag,
+                                            "NK_RUN_LOG_MARKS_DROPPED: the run log already keeps "
+                                            "%u problem marks", NK_ANDROID_RUN_LOG_MARKS);
+                    }
+                    continue;
+                }
+                /* A line across two steps is seen twice. Count it where it ends. */
+                if (last < size - block) ++s_android_run_log_marks;
+            }
+            for (size_t b = first / block; b <= last / block; ++b) {
+                if (b >= 1u && b <= blocks) keep[b - 1u] = problem ? LOG_MARK : LOG_EVENT;
+            }
         }
     }
 }
@@ -4258,7 +4290,7 @@ static bool android_run_log_trim(int fd) {
     while (s_android_run_log_settled + NK_ANDROID_RUN_LOG_STEP_BYTES <=
            (int64_t)info.st_size - NK_ANDROID_RUN_LOG_TAIL_BYTES) {
         const int64_t start = s_android_run_log_settled;
-        bool keep[BLOCKS + 1] = { false };
+        enum AndroidRunLogBlock keep[BLOCKS + 1] = { LOG_DROP };
         size_t got = 0;
         while (got < sizeof(data)) {
             ssize_t n = pread(fd, data + got, sizeof(data) - got,
@@ -4270,12 +4302,12 @@ static bool android_run_log_trim(int fd) {
         }
         android_run_log_mark_events(data, sizeof(data), keep);
         for (int b = 0; b < BLOCKS; ++b) {
-            if (!keep[b]) continue;
+            if (keep[b] != LOG_EVENT) continue;
             if (s_android_run_log_event_blocks < NK_ANDROID_RUN_LOG_EVENT_BLOCKS) {
                 ++s_android_run_log_event_blocks;
                 continue;
             }
-            keep[b] = false;
+            keep[b] = LOG_DROP;
             if (!s_android_run_log_events_dropped) {
                 s_android_run_log_events_dropped = true;
                 __android_log_print(ANDROID_LOG_WARN, s_android_log_tag,
@@ -4284,7 +4316,7 @@ static bool android_run_log_trim(int fd) {
                                     NK_ANDROID_RUN_LOG_EVENT_BLOCKS);
             }
         }
-        keep[BLOCKS] = true;   /* ends the last run */
+        keep[BLOCKS] = LOG_EVENT;   /* ends the last run */
         for (int b = 0; b < BLOCKS; ++b) {
             int end = b;
             while (!keep[end]) ++end;
@@ -4439,6 +4471,8 @@ bool nk_platform_host_startup(const char *log_tag) {
         s_android_run_log_settled = 0;
         s_android_run_log_event_blocks = 0;
         s_android_run_log_events_dropped = false;
+        s_android_run_log_marks = 0;
+        s_android_run_log_marks_dropped = false;
         pthread_mutex_unlock(&s_android_log_lock);
     }
     /* O_CLOEXEC: a child the runtime starts keeps no copy of the pipe's own write end, which would
@@ -4995,6 +5029,10 @@ int nk_platform_last_os_error(void) {
     return errno;
 }
 
+void nk_platform_set_last_os_error(int os_error) {
+    errno = os_error;
+}
+
 void nk_platform_clear_stream_error(void) {
     errno = 0;
 }
@@ -5033,6 +5071,10 @@ void nk_platform_pause(unsigned int milliseconds) {
                             (long)(milliseconds % 1000u) * 1000000L};
     while (nanosleep(&left, &left) != 0 && errno == EINTR) {
     }
+}
+
+bool nk_platform_os_error_is_denied(int os_error) {
+    return os_error == EACCES || os_error == EPERM || os_error == EROFS;
 }
 
 bool nk_platform_find_system_ui_font(char *out_path, size_t out_len) {

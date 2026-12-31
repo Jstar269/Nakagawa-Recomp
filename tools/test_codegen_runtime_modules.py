@@ -323,8 +323,8 @@ class RuntimeModuleTranslation(unittest.TestCase):
                     return self.stub
                 return self.elf.sec(name)
 
-        def elf_factory(path, base=None):
-            elf = real_elf(path, base=base)
+        def elf_factory(path, base=None, **options):
+            elf = real_elf(path, base=base, **options)
             return ExtraLibStubView(elf) if Path(path).resolve() == extra_path else elf
 
         def parse_imports(elf):
@@ -784,6 +784,25 @@ class RuntimeModuleBoundaries(unittest.TestCase):
                         rf"_t = \(?(\w+ \+ )?0x{end:08x}u\)?; sr_tail_record\(s, _t, NULL, ",
                         body.group(0)) is not None, body.group(0))
 
+    def test_relocated_pointer_to_padding_leaves_at_the_modules_section_end(self):
+        # Leave a gap before the import stub. The ladder's jalr loads this R_MIPS_32 pointer.
+        overlay = bytearray(ladder.build_overlay_prx(ladder.OVERLAYS[0]))
+        end = ladder.OVERLAY_STUB_OFF - 0x10
+        shoff, = struct.unpack_from("<I", overlay, 32)
+        struct.pack_into("<I", overlay, shoff + 40 + 20, end)  # .text size
+        data = ladder.OVERLAY_TEXT_FILE_OFFSET + ladder.OVERLAY_TEXT_SIZE
+        struct.pack_into("<I", overlay, data + ladder.OVERLAY_FNPTR_OFF, end - 8)
+        path = self.root / "padding.prx"
+        path.write_bytes(overlay)
+        out = self.root / "g_recomp.c"
+        status, _out, err = run_codegen([
+            str(self.main), str(out), "--base=0x08940000", f"--extra-elf={path}@runtime"])
+        self.assertEqual(status, 0, err)
+        digest = codegen.fnv1a64(overlay)
+        text = (self.root / f"nk_lib_{digest:016x}.c").read_text(encoding="ascii")
+        body = text.split(f"void l{digest:016x}_{end - 8:08x}(CpuState *s) {{", 1)[1].split("\n}", 1)[0]
+        self.assertIn(f"_t = (sr_l{digest:016x}_base + 0x{end:08x}u); sr_tail_record(s, _t, NULL, ", body)
+
     def test_code_overlay_translates_at_its_load_address_and_carries_its_identity(self):
         data, entry, ctor, memsz = basic_code_overlay()
         path = self.root / "Title.ovl"
@@ -988,6 +1007,178 @@ class RuntimeModuleBoundaries(unittest.TestCase):
             module = codegen.translate_runtime_module(0, str(path))
         return module, err.getvalue()
 
+    def test_fixed_overlay_method_tables(self):
+        # Synthetic version of the method tables in #6318. See docs/ARCHITECTURE.md
+        # (PR #126) for the return and its delay slot. The first leaf follows padding,
+        # the next two follow returns, and the last is folded into a traced function.
+        first, second = OVERLAY_LINK, OVERLAY_LINK + 40
+        frame = [0x27BDFFF0, 0x03E00008, 0x27BD0010]
+        words = [*frame, 0, 0x03E00008, 0, 0x03E00008, 0x34020001,
+                 0x03E00008, 0x8C820000, *frame, 0x03E00008, 0]
+        leaves = [first + off for off in (16, 24, 32, 52)]
+        table = first + len(words) * 4
+        for stride in (4, 8):
+            with self.subTest(stride=stride):
+                pointers = [first, second, leaves[0], second, *leaves[1:]]
+                records = b"".join(struct.pack("<I", p).ljust(stride, b"\0") for p in pointers)
+                segment = struct.pack("<15I", *words) + records
+                module, err = self.fixed_overlay_module(segment)
+                self.assertIsNone(module.unsupported_reason, err)
+                self.assertEqual(dict(module.functions), {first: 3, second: 3, **dict.fromkeys(leaves, 2)})
+                self.assertFalse(module.stubbed)
+                self.assertEqual(module.spans, [(first, first + 12), (first + 16, table)])
+                self.assertEqual(module.overlay_check_spans, tuple(module.spans))
+                # A capture can contain the same table. Only the called entries seed it.
+                starts, _ = analyze(Elf(basic_fixed_overlay(segment)[0]), mixed_code_data=True,
+                                    entries={first, second})
+                self.assertEqual(starts, {first, second})
+
+    def test_fixed_overlay_method_cannot_cover_a_store_target(self):
+        base, ret = OVERLAY_LINK, 0x03E00008
+        for method in ([ret, 0], [0x34020001, ret, 0]):
+            offset = 28 + 4 * (len(method) - 1)  # the slot, not the independently callable jr
+            with self.subTest(method=method, offset=offset):
+                frame = base + 28 + 4 * len(method)
+                words = [0x27BDFFF0, 0x3C0508C0, 0x24A50000 | offset, 0xACA40000, ret, 0x27BD0010,
+                         0x41544144, *method, 0x27BDFFF0, ret, 0x27BD0010,
+                         base, 0, base + 28, 0, frame, 0]
+                module, _ = self.fixed_overlay_module(struct.pack(f"<{len(words)}I", *words))
+                self.assertEqual(module.functions, [(base, 6), (frame, 3)])
+                self.assertEqual(module.spans, [(base, base + 24), (frame, frame + 12)])
+                self.assertEqual(module.code_candidates, (base + offset,))
+
+    def test_fixed_overlay_subtracted_method_address_stays_untranslated(self):
+        # #6318 and docs/ARCHITECTURE.md (PR #126). Build base + 52, subtract 4, then jalr.
+        base, ret = OVERLAY_LINK, 0x03E00008
+        words = [0x27BDFFF0, 0xAFBF000C, 0x3C1908C0, 0x27390034, 0x24080004, 0x0328C823,
+                 0x0320F809, 0, 0x8FBF000C, ret, 0x27BD0010, 0x41544144,
+                 ret, 0, 0x27BDFFF0, ret, 0x27BD0010, base, 0, base + 48, 0, base + 56, 0]
+        module, _ = self.fixed_overlay_module(struct.pack(f"<{len(words)}I", *words))
+        self.assertEqual(module.code_candidates, (base + 52,))
+        self.assertEqual(module.functions, [(base, 11), (base + 56, 3)])
+        self.assertFalse(in_ranges(base + 48, module.spans))
+
+    def test_fixed_overlay_called_non_method_connects_table_entries(self):
+        # #6318. The called body adds one to a0, outside the short return shapes.
+        base, ret = OVERLAY_LINK, 0x03E00008
+        words = [0x27BDFFF0, 0xAFBF000C, 0x0E300008, 0, 0x8FBF000C, ret, 0x27BD0010,
+                 0x41544144, 0x24820001, ret, 0, 0x41544144, ret, 0, 0x27BDFFF0, ret, 0x27BD0010,
+                 base, 0, base + 32, 0, base + 48, 0, base + 56, 0]
+        module, _ = self.fixed_overlay_module(struct.pack(f"<{len(words)}I", *words))
+        self.assertEqual([p - base for p, _ in module.functions], [0, 32, 48, 56])
+
+    def test_fixed_overlay_called_method_connects_table_entries(self):
+        base, ret = OVERLAY_LINK, 0x03E00008
+        for method in ([ret, 0], [0x34020001, ret, 0]):
+            leaf = base + 36 + 4 * len(method)
+            frame = leaf + 4 * len(method)
+            for anchor in (base, frame):
+                with self.subTest(method=method, anchor=anchor):
+                    words = [0x27BDFFF0, 0xAFBF000C, 0x0E300008, 0, 0x8FBF000C, ret, 0x27BD0010,
+                             0x41544144, *method, 0x41544144, *method, 0x27BDFFF0, ret, 0x27BD0010,
+                             base, 0, base + 32, 0, leaf, 0, anchor, 0]
+                    module, _ = self.fixed_overlay_module(struct.pack(f"<{len(words)}I", *words))
+                    self.assertIn(base + 32, dict(module.functions))
+                    self.assertEqual(leaf in dict(module.functions), anchor == frame)
+
+    def test_fixed_overlay_adjacent_methods_in_a_gap(self):
+        # Like #6318, three table entries name consecutive short methods. The
+        # preceding function was not traced. The table order differs from code order.
+        first, a, b, c, second = (OVERLAY_LINK + off for off in (0, 20, 28, 36, 48))
+        frame = [0x27BDFFF0, 0x03E00008, 0x27BD0010]
+        gap = [0x24020001, 0x24030002, 0x03E00008, 0, 0x03E00008, 0x00001025,
+               0x8C820000, 0x03E00008, 0]
+        for case, body, records, expected in (
+            ("adjacent", [*frame, *gap, *frame], [second, a, first, c, b], [first, a, b, c, second]),
+            # The last body ends where the next frame begins, which is evidence of its own.
+            ("not adjacent", [*frame, *gap, *frame], [second, a, first, c], [first, c, second]),
+            ("after code", [*frame, *frame, *gap], [first, first + 12, a + 12, b + 12], [first, first + 12]),
+        ):
+            with self.subTest(case=case):
+                words = body + [word for p in records for word in (p, 0)]
+                module, _ = self.fixed_overlay_module(b"".join(struct.pack("<I", w) for w in words))
+                self.assertEqual([p for p, _ in module.functions], expected)
+                self.assertFalse(module.stubbed)
+
+    def test_fixed_overlay_method_table_with_empty_and_foreign_entries(self):
+        # The second stop of #6318: a method between data and a frame. Its table also has
+        # an empty pair and methods the class inherits from the main program.
+        first, leaf, second = (OVERLAY_LINK + off for off in (0, 16, 24))
+        words = [0x27BDFFF0, 0x03E00008, 0x27BD0010, 0x41544144, 0x03E00008, 0,
+                 0x27BDFFF0, 0x03E00008, 0x27BD0010]
+        foreign = 0x08A68F18
+        for case, records, stride, found in (
+            ("foreign", [first, foreign, leaf, second], 4, True),
+            ("foreign pairs", [first, foreign, leaf, second], 8, True),
+            ("empty pair", [first, leaf, 0, second], 8, True),
+            ("two gaps", [first, leaf, 0, foreign, second], 8, True),
+            ("three gaps", [first, leaf, 0, foreign, 0, second], 8, False),
+            ("lone zero", [first, leaf, 0, second], 4, False),
+            ("kernel address", [first, leaf, 0x88000000, second], 4, False),
+            ("unaligned foreign", [first, leaf, foreign + 2, second], 4, False),
+            ("own data", [first, leaf, first + 12, second], 4, False),
+        ):
+            with self.subTest(case=case):
+                data = b"".join(struct.pack("<I", w) for w in words)
+                data += b"".join(struct.pack("<I", w).ljust(stride, b"\0") for w in records)
+                module, _ = self.fixed_overlay_module(data)
+                self.assertEqual([p for p, _ in module.functions], [first, *([leaf] if found else []), second])
+
+    def test_fixed_overlay_method_table_needs_evidence(self):
+        first, second, leaf = OVERLAY_LINK, OVERLAY_LINK + 12, OVERLAY_LINK + 28
+        frame = [0x27BDFFF0, 0x03E00008, 0x27BD0010]
+        good = [first, second, leaf]
+        for case, records, gap, ret, slot in (
+            ("isolated", [leaf], 0, 0x03E00008, 0),
+            ("one neighbour", [first, leaf], 0, 0x03E00008, 0),
+            ("repeated neighbour", [first, first, leaf], 0, 0x03E00008, 0),
+            ("unaligned", [first, second, leaf + 1], 0, 0x03E00008, 0),
+            ("coordinates", [first, second, 0x3F800000, leaf], 0, 0x03E00008, 0),
+            ("packed colour", [first, 0, second, 0, leaf, 0xFF00FFFF], 0, 0x03E00008, 0),
+            ("string", good, 0x41544144, 0x03E00008, 0),
+            ("no return", good, 0, 0x24020001, 0),
+            ("reserved slot", good, 0, 0x03E00008, 0x68000000),
+            ("jump in slot", good, 0, 0x03E00008, 0x03E00008),
+            ("frame release", good, 0, 0x03E00008, 0x27BD0010),
+        ):
+            with self.subTest(case=case):
+                words = [*frame, *frame, gap, ret, slot, *records]
+                module, _ = self.fixed_overlay_module(b"".join(struct.pack("<I", w) for w in words))
+                self.assertEqual(module.functions, [(first, 3), (second, 3)])
+                self.assertEqual(module.spans, [(first, first + 24)])
+                self.assertEqual(module.overlay_check_spans, tuple(module.spans))
+
+        # A table between two functions counts too: that is where the program files of #6318 keep theirs.
+        words = [*frame, *frame, 0, 0x03E00008, 0, *good, 0, *frame]
+        module, _ = self.fixed_overlay_module(b"".join(struct.pack("<I", w) for w in words))
+        self.assertEqual(module.functions, [(first, 3), (second, 3), (leaf, 2), (first + 52, 3)])
+        self.assertFalse(in_ranges(leaf + 8, module.spans))  # the table itself stays data
+
+    def test_fixed_overlay_materialized_table_is_data(self):
+        # The caller loads the table address. The table names a getter.
+        first, second, leaf, table = (OVERLAY_LINK + off for off in (0, 20, 32, 44))
+        words = [0x27BDFFF0, 0x3C0508C0, 0x24A5002C, 0x03E00008, 0x27BD0010,
+                 0x27BDFFF0, 0x03E00008, 0x27BD0010,
+                 0x8C820000, 0x03E00008, 0, first, second, leaf]
+        module, _ = self.fixed_overlay_module(b"".join(struct.pack("<I", w) for w in words))
+        self.assertEqual(module.functions, [(first, 5), (second, 3), (leaf, 3)])
+        self.assertEqual(module.code_candidates, (table,))
+        self.assertEqual(module.overlay_check_spans, ((first, table),))
+
+    def test_fixed_overlay_withdrawn_table_evidence(self):
+        # A withdrawn prologue cannot vouch for a table. Nor can a table in
+        # the shadow of a withdrawn body, even when both neighbours survive.
+        first, second, leaf, bad = (OVERLAY_LINK + off for off in (0, 12, 28, 36))
+        frame = [0x27BDFFF0, 0x03E00008, 0x27BD0010]
+        for evidence in ([0x27BDFFF0, 0x68000000, 0x03E00008, 0, first, bad, leaf],
+                         [0x27BDFFF0, 0x68000000, first, second, leaf]):
+            with self.subTest(evidence=evidence):
+                words = [*frame, *frame, 0, 0x03E00008, 0, *evidence]
+                module, _ = self.fixed_overlay_module(b"".join(struct.pack("<I", w) for w in words))
+                self.assertEqual([p for p, *_ in module.non_code], [bad])
+                self.assertEqual(module.functions, [(first, 3), (second, 3)])
+                self.assertEqual(module.spans, [(first, first + 24)])
+
     def test_fixed_overlay_callback_its_code_calls_is_code(self):
         # `la a0, cb` in traced code names a callback that opens no frame and does not
         # start with `jr ra`; the same register is the target of the `jalr`, so it is a
@@ -1185,6 +1376,15 @@ class RuntimeModuleBoundaries(unittest.TestCase):
                 self.assertEqual(module.code_candidates, (t1,))
                 self.assertIn(f"0x{t1:08x}: materialized address with no evidence it is code",
                               err)
+
+        # Even a matching table cannot restore the withdrawn getter.
+        t2 = OVERLAY_LINK + 0x40
+        words = [*caller(t2), 0x8C820000, 0x03E00008, 0, *branch_to_t1_addiu(t2),
+                 0x27BDFFF0, 0x03E00008, 0x27BD0010, OVERLAY_LINK, t2 + 8, t1]
+        module, _ = self.fixed_overlay_module(b"".join(struct.pack("<I", w) for w in words))
+        self.assertEqual([a for a, _ in module.functions], [OVERLAY_LINK, t2, t2 + 8])
+        self.assertEqual(module.code_candidates, (t1,))
+        self.assertFalse(in_ranges(t1, module.spans))
 
     def test_fixed_overlay_withdrawn_target_stays_refused_for_good(self):
         # Fail-closed by design: a target withdrawn once is never re-admitted, even when the

@@ -1496,6 +1496,111 @@ _CORO_SCHED, _CORO_LOOP, _CORO_SWAP, _CORO_BODY = 0x1010, 0x103C, 0x1060, 0x1098
 _CORO_OTHER_SP, _CORO_CONTEXT = _PROBE_SP - 0x800, _PROBE_SP - 0x400
 
 
+_SAVE, _LOAD, _SWAP = 0x1400, 0x1500, 0x1600
+_RESUME, _BODY, _YIELD, _DEEP = 0x1100, 0x1200, 0x1300, 0x1340
+
+
+def _stack_coroutines(kind: str, *, above: bool = False, pc_read: int = 0) -> tuple[int, ...]:
+    """Synthetic guest based on the project's #4937 Save/Load/Swap trace, not a PSP measurement.
+
+    Each context holds parent and own register sets, then stack top, count and finishes.
+    s0 points to it. A and B share every instruction. k0 collects register differences.
+    """
+    s1, s2, s3 = 17, 18, 19
+    a, b = 0x09EF0000, 0x09EF0200
+    stacks = (_PROBE_SP + 0x8000 if above else _PROBE_SP - 0x8000,
+              _PROBE_SP - (0x4000 if kind == "nested" else 0xC000))
+    enter = [_addiu(_SP, _SP, -16), _sw(_RA, 0, _SP)]
+    leave = [_lw(_RA, 0, _SP), _jr(_RA), _addiu(_SP, _SP, 16)]
+    words = [*enter, _addu(s1, _A0, 0), _lui(_S0, a >> 16)]
+
+    def here() -> int:
+        return 0x1010 + 4 * len(words)
+
+    def at(pc: int) -> None:
+        assert here() <= pc
+        words.extend([_NOP] * ((pc - here()) // 4))
+
+    for offset, top in zip((0, b - a), stacks, strict=True):
+        words.extend([_lui(_T8, top >> 16), _ori(_T8, _T8, top), _sw(_T8, offset + 256, _S0)])
+    if kind == "alternating":
+        words.extend([_ori(_T8, 0, 7), _sw(_T8, b - a + 260, _S0)])  # distinct counters and lo
+    loop = here()
+    words.extend([_jal(_RESUME), _addu(_A0, _S0, 0)])
+    if kind == "reuse":
+        words.append(_sw(0, 128, _S0))  # start a fresh body on the suspended stack
+    if kind == "stray":
+        words.extend([_ori(_T8, 0, 0x1800), _sw(_T8, 132, _S0)])
+    if kind == "alternating":
+        words.extend([_jal(_RESUME), _addiu(_A0, _S0, b - a)])
+    words.append(_addiu(s1, s1, -1))
+    words.extend([_i(5, s1, 0, (loop - here() - 4) // 4), _NOP,
+                  _lw(_V0, 260, _S0), _lw(8, b - a + 260, _S0), _lw(9, 264, _S0), *leave])
+
+    at(_RESUME)
+    words.extend([*enter, _sw(_S0, 4, _SP), _jal(_SAVE), _addu(_S0, _A0, 0),
+                  _i(5, _V0, 0, 13), _NOP,                     # second return
+                  _lw(_T8, 128, _S0), _i(4, _T8, 0, 3), _NOP,
+                  _jal(_LOAD), _addiu(_A0, _S0, 128),          # resume
+                  _lw(_T8, 256, _S0), _ori(_T9, 0, _BODY),
+                  _addu(_SP, _T8, 0), _jalr(_T9), _NOP,        # first entry
+                  _jal(_LOAD), _addu(_A0, _S0, 0),             # body finished
+                  _lw(_S0, 4, _SP), *leave, _jal(_BODY), _NOP, _jal(0x1380), _NOP])
+
+    at(_BODY)
+    words.extend([*enter, _lw(s2, 260, _S0), _addu(s3, _S0, 0),
+                  0x44800000 | (_S0 << 16) | (20 << 11),       # mtc1 s0, f20
+                  (_S0 << 21) | 0x11, (s2 << 21) | 0x13])     # mthi, mtlo
+    again = here()
+    if kind == "reuse":
+        words.extend([_i(4, s2, 0, 4), _NOP, *leave])  # the replacement ends at once
+    if kind.startswith("nested"):
+        words.extend([_i(12, _S0, _T8, b - a), _i(5, _T8, 0, 5), _NOP,
+                      _jal(_RESUME), _addiu(_A0, _S0, b - a),
+                      _jal(_RESUME), _addiu(_A0, _S0, b - a)])
+    words.extend([_addiu(s2, s2, 1), _sw(s2, 260, _S0), (s2 << 21) | 0x13,
+                  _jal(_DEEP if kind == "deep" else _YIELD), _NOP,
+                  0x44000000 | (10 << 16) | (20 << 11),       # mfc1 t2, f20
+                  (11 << 11) | 0x10, (12 << 11) | 0x12,       # mfhi, mflo
+                  _lw(13, 256, _S0), _addiu(13, 13, -16), _addiu(14, 0, 1)])
+    for actual, expected in ((s3, _S0), (10, _S0), (11, _S0), (12, s2), (13, _SP), (14, _V0)):
+        words.extend([_subu(_T8, actual, expected), (_K0 << 21) | (_T8 << 16) | (_K0 << 11) | 0x25])
+    if kind == "finish":
+        words.extend([_sw(0, 128, _S0), _lw(_T8, 264, _S0), _addiu(_T8, _T8, 1),
+                      _sw(_T8, 264, _S0), *leave])
+    else:
+        words.extend([_j(again), _NOP])
+    at(_YIELD)
+    words.extend([*enter, _addiu(_A0, _S0, 128), _jal(_SWAP), _addu(_A1, _S0, 0), *leave])
+    for pc, callee in ((_DEEP, _DEEP + 32), (_DEEP + 32, _YIELD)):
+        at(pc)
+        words.extend([*enter, _jal(callee), _NOP, *leave])
+    at(0x1380)  # callback attempts to resume the interrupted thread's coroutine
+    words.extend([*enter, _jal(_LOAD), _addiu(_A0, _S0, 128), *leave])
+
+    regs = [_SP, _RA, 28, _FP, *range(16, 24)]
+    save = [_sw(r, 4 * i, _A0) for i, r in enumerate(regs)]
+    load = [_lw(r, 4 * i, _A0) for i, r in enumerate(regs)]
+    for f in range(20, 32):
+        save.append(_i(0x39, _A0, f, 48 + 4 * (f - 20)))
+        load.append(_i(0x31, _A0, f, 48 + 4 * (f - 20)))
+    for off, op in ((96, 0x10), (100, 0x12)):
+        save.extend([(_T8 << 11) | op, _sw(_T8, off, _A0)])
+        load.extend([_lw(_T8, off, _A0), (_T8 << 21) | (op + 1)])
+    at(_SAVE)
+    words.extend([*save, _jr(_RA), _addiu(_V0, 0, 0)])
+    at(_LOAD)
+    if pc_read:
+        words.append(pc_read)  # lw sp,0(a0) runs in the slot
+    words.extend([*load, _jr(_RA), _addiu(_V0, 0, 1)])
+    at(_SWAP)
+    words.extend([*save, _addu(_A0, _A1, 0), *load, _jr(_RA), _addiu(_V0, 0, 2)])
+    if pc_read:
+        at(0x1800)
+        words.extend([_ori(_K0, 0, 0x55), _j(_YIELD + 20), _NOP])
+    return _probe_program(words)
+
+
 def _a_scheduler_resuming_a_coroutine() -> tuple[int, ...]:
     """SCHED resumes the coroutine CO n times (a0) through SWAP, a swapcontext-style switch.
 
@@ -1739,6 +1844,8 @@ static void probe_report_interp(void) {
 static size_t g_probe_min = (size_t)-1;
 static unsigned long g_probe_samples;
 static int g_probe_past_window;
+static uint32_t g_stack_callback;
+static int g_stack_lane;
 void sr_yield(CpuState *s) {
     size_t remaining;
     (void)s;
@@ -1746,6 +1853,26 @@ void sr_yield(CpuState *s) {
     /* Production sr_yield refuses a live tail transfer (#855); so does the probe. */
     sr_tail_assert_empty("tail-transfer-live-at-yield");
 #endif
+    if (g_stack_callback && s->r[29] == PROBE_SP - 16u && MEM_R32(0x09ef0104u) == 1u) {
+        const uint32_t entry = g_stack_callback;
+        g_stack_callback = 0;
+        SrAotReturnBoundaryStack parked = {0};
+        sr_aot_return_boundary_stack_swap(&parked);
+        const SrResumeStatus status = sr_resume_describe(&parked, s, NULL, 0, NULL, NULL, 0);
+        printf("PARKED %s\n", sr_resume_status_name(status));
+        sr_aot_return_boundary_stack_swap(&parked);
+        CpuState interrupted = *s;
+        SrAotReturnBoundaryScope scope;
+        if (g_stack_lane) sr_guest_lane_hold.held = 1;
+        else sr_aot_return_boundary_scope_begin(&scope);
+        s->r[31] = SR_HOST_RETURN_PC;
+        s->r[4] = PROBE_SP - 512u;
+        dispatch_from_host(s, entry);
+        if (g_stack_lane) sr_guest_lane_hold.held = 0;
+        else if (sr_aot_return_boundary_scope_end(s, &scope, "stack callback")) exit(26);
+        printf("CALLBACK returned\n");
+        *s = interrupted;
+    }
     if (sr_coro_stack_remaining(&remaining)) {
         if (remaining < g_probe_min) g_probe_min = remaining;
         g_probe_samples++;
@@ -1874,6 +2001,9 @@ int main(int argc, char **argv) {
     /* "no-bounds": the scheduler is on but no stack-bounds query is installed. */
     const int no_bounds = argc > 2 && strcmp(argv[2], "no-bounds") == 0;
     g_probe_in_callback = argc > 3 && strcmp(argv[2], "callback") == 0;
+    g_stack_lane = argc > 3 && strcmp(argv[2], "stack-lane") == 0;
+    if (g_stack_lane || (argc > 3 && strcmp(argv[2], "stack-callback") == 0))
+        g_stack_callback = (uint32_t)strtoul(argv[3], NULL, 0);
     g_probe_host_entry = argc > 3 && (g_probe_in_callback || strcmp(argv[2], "host-entry") == 0)
         ? (uint32_t)strtoul(argv[3], NULL, 0) : 0u;
 #ifdef PROBE_RUNTIME_MODULE
@@ -1897,7 +2027,7 @@ int main(int argc, char **argv) {
     }
 #endif
 #ifdef SR_TAIL_DRAIN
-    if (argc > 2 && !neighbour && !pair && !no_bounds && !g_probe_host_entry) {   /* a broken protocol (#855) must stop with its named fault */
+    if (argc > 2 && !neighbour && !pair && !no_bounds && !g_probe_host_entry && !g_stack_callback) {
         CpuState other;
         memset(&other, 0, sizeof other);
         if (strcmp(argv[2], "recorded-twice") == 0) {
@@ -1962,6 +2092,7 @@ int main(int argc, char **argv) {
     sr_sched_on = 0;
     sr_dispatch_host_stack_remaining = NULL;
     if (!g_probe_ran) return 22;
+    printf("PROBE_REGS saved=%d\n", sr_aot_return_boundary_returns_into(NULL, 0x1314u, 0x1318u));
     printf("DEPTH_PROBE n=%lu native_bytes=%zu samples=%lu v0=%u v1=0x%08x a0=%u sp=0x%08x "
            "unwinds=%lu fatal=%d\n",
            n, g_probe_top > g_probe_min ? g_probe_top - g_probe_min : (size_t)0,
@@ -2698,12 +2829,12 @@ class DispatchCallBoundaryMutationTests(unittest.TestCase):
             # feed the slot a nop instead of the word that was fetched for it.
             interp_old=(
                 "SrGuestInterpResult delay_result = execute_noncontrol(\n"
-                "                s, pc + 4u, delay_opcode, &delay_store_address, "
+                "                s, s->vfpuCtrl[3], pc + 4u, delay_opcode, &delay_store_address, "
                 "&delay_store_size, fault);"
             ),
             interp_new=(
                 "SrGuestInterpResult delay_result = execute_noncontrol(\n"
-                "                s, pc + 4u, 0x24000000u, &delay_store_address, "
+                "                s, s->vfpuCtrl[3], pc + 4u, 0x24000000u, &delay_store_address, "
                 "&delay_store_size, fault);"
             ),
             diagnostic="return delay slot did not execute exactly once",
@@ -2718,7 +2849,7 @@ class DispatchCallBoundaryMutationTests(unittest.TestCase):
                 "            if (sr_perf_enabled) sr_perf_interp_instruction();\n"
             ),
             interp_new=(
-                "            (void)execute_noncontrol(s, pc + 4u, delay_opcode,\n"
+                "            (void)execute_noncontrol(s, s->vfpuCtrl[3], pc + 4u, delay_opcode,\n"
                 "                                     &delay_store_address, "
                 "&delay_store_size, fault);\n"
                 "            instruction_count += 2u;\n"
@@ -3747,6 +3878,108 @@ class GeneratedCallDepthTests(unittest.TestCase):
                           "if (drain == SR_DRAIN_CHAIN)")},
             raised, codegen_args=("--omit-aot=0x00001010",))
 
+    def test_stack_coroutines(self):
+        for kind, above in (("single", False), ("single", True), ("nested", False),
+                            ("nested-low", False), ("alternating", False), ("deep", False),
+                            ("finish", False)):
+            words = _stack_coroutines(kind, above=above)
+            sites = (0x1010, _RESUME, _BODY, _YIELD, _SAVE, _LOAD, _SWAP)
+            if kind == "deep":
+                sites += (_DEEP, _DEEP + 32)
+            for omitted in (None, *sites):
+                with self.subTest(kind=kind, above=above, omitted=omitted):
+                    args = () if omitted is None else (f"--omit-aot=0x{omitted:08x}",)
+                    rounds = (16, 2048)
+                    _, results = self._probe(words, rounds, codegen_args=args)
+                    for n, (rc, output, fields) in zip(rounds, results, strict=True):
+                        self.assertEqual(rc, 0, output)
+                        self.assertEqual(fields["fatal"], 0, output)
+                        self.assertEqual(fields["v1"], _PROBE_SP, output)
+                        self.assertEqual(fields["r26"], 0, output)
+                        self.assertEqual(fields["v0"], n // 2 if kind == "finish" else n, output)
+                        self.assertEqual(fields["r9"], n // 2 if kind == "finish" else 0, output)
+                        self.assertEqual(fields["saved"], int(kind != "finish"), output)
+                        count = 2 * n if kind.startswith("nested") else n + 7 if kind == "alternating" else 0
+                        self.assertEqual(fields["r8"], count, output)
+                    self.assertEqual(results[0][2]["native_bytes"], results[1][2]["native_bytes"])
+
+    def test_stack_coroutine_lifetime(self):
+        words = _stack_coroutines("single")
+        for mode, entry in (("stack-callback", _SAVE), ("stack-callback", 0x1380), ("stack-lane", 0x1380)):
+            _, [(rc, output, fields)] = self._probe(words, (16,), mode=(mode, hex(entry)))
+            self.assertIn("PARKED suspended-stack", output)
+            if entry == _SAVE:
+                self.assertIn("CALLBACK returned", output)
+                self.assertEqual((rc, fields["fatal"], fields["v0"]), (0, 0, 16), output)
+            else:
+                self.assertIn("AOT_RETURN_TARGET_MISMATCH: linked call at 0x00001388", output)
+                self.assertNotIn("CALLBACK returned", output)
+        # pspautotests cpu_alu/branch_link_ra and cpu_branch2 cover link timing.
+        # Reading the PC with jal, bal or bgezall must leave the restored stack parked.
+        for pc_read in (0, _jal(_LOAD + 8), 0x04110001, 0x04130001):
+            words = _stack_coroutines("stray", above=True, pc_read=pc_read)
+            for args in ((), ("--omit-aot=0x00001500",)):
+                with self.subTest(pc_read=hex(pc_read), args=args):
+                    _, [(_, output, fields)] = self._probe(words, (16,), codegen_args=args)
+                    self.assertEqual((fields["fatal"], fields["saved"], fields["r26"]), (1, 1, 0), output)
+                    self.assertIn("AOT_RETURN_TARGET_MISMATCH: linked call at 0x00001128", output)
+                    self.assertIn("target was 0x00001800", output)
+        _, [(rc, output, fields)] = self._probe(_stack_coroutines("reuse"), (16,))
+        self.assertEqual((rc, fields["fatal"], fields["v0"], fields["saved"]), (0, 0, 1, 0), output)
+
+    def test_stack_coroutine_mutants(self):
+        mismatch = "AOT_RETURN_TARGET_MISMATCH"
+        for name, kind, old, new, stop in (
+            ("higher-stack-wins", "nested", "call->call_sp < sr_aot_return_boundaries[best - 1u].call_sp",
+             "0", mismatch),
+            ("discard-the-yield", "single", "if (!suspend_stack(s, first, depth))", "if (0)", mismatch),
+            ("forget-the-outer-calls", "deep", "i + 1u < saved->count", "i < 0u", mismatch),
+            ("storage-full", "single", "size_t room = SR_RESUME_MAX_FRAMES;", "size_t room = 1;",
+             "AOT_SUSPENDED_STACK_UNAVAILABLE"),
+        ):
+            with self.subTest(name=name):
+                self._assert_mutant_fails(
+                    name, _stack_coroutines(kind), (16,), {"recomp.c": (old, new)},
+                    lambda r, stop=stop: stop in r[0][1])
+        self._assert_mutant_fails(
+            "same-pc-other-stack", _stack_coroutines("alternating"), (16,),
+            {"recomp.c": ("p->calls[p->count - 1u].sp == sp", "(p->next || p->calls[p->count - 1u].sp == sp)")},
+            lambda r: r[0][2].get("r26", 0) != 0)
+        self._assert_mutant_fails(
+            "reuse-keeps-the-old-stack", _stack_coroutines("reuse"), (16,),
+            {"recomp.c": ("if (suspended) forget_reused_stacks(s);", "")},
+            lambda r: r[0][2].get("saved") == 1)
+        self._assert_mutant_fails(
+            "wrong-pc-on-saved-stack", _stack_coroutines("stray", above=True), (16,),
+            {"recomp.c": ("p->calls[p->count - 1u].pc == actual_target", "1")},
+            lambda r: r[0][2].get("v0") == 16)
+        self._assert_mutant_fails(
+            "interpreter-loses-swap", _stack_coroutines("single"), (16,),
+            {"recomp.c": ("depth > floor && switched_stack(", "0 && switched_stack(")},
+            lambda r: mismatch in r[0][1], codegen_args=("--omit-aot=0x00001600",))
+        self._assert_mutant_fails(
+            "callback-crosses-floor", _stack_coroutines("single"), (16,),
+            {"recomp.c": ("!sr_aot_return_boundary_scopes_live && !sr_guest_lane_hold.held", "1")},
+            lambda r: "linked call at 0x00001388" not in r[0][1] and mismatch in r[0][1],
+            mode=("stack-callback", "0x1380"))
+
+    def test_stack_coroutine_shared_live_pc(self):
+        # Three calls at the same site. The guest restores the outermost pair.
+        words = _probe_program([
+            _addiu(_SP, _SP, -16), _sw(_RA, 0, _SP),
+            _i(4, _A0, 0, 7), _addiu(_A0, _A0, -1),
+            _jal(0x1010), _NOP,                                # 0x1020
+            _addiu(_V0, _V0, 1), _lw(_RA, 0, _SP), _jr(_RA), _addiu(_SP, _SP, 16),
+            _jal(0x1048), _NOP, _NOP, _NOP,                    # 0x1038
+            _addiu(_T8, _SP, 48), _sw(_T8, 4, _SP), _lw(_SP, 4, _SP),
+            _ori(_RA, 0, 0x1028), _jr(_RA), _NOP,
+        ])
+        _, [(rc, output, fields)] = self._probe(words, (3,))
+        self.assertEqual((rc, fields["v0"], fields["v1"]), (0, 1, _PROBE_SP), output)
+        self._assert_mutant_fails(
+            "innermost-pc", words, (3,), {"recomp.c": ("if (call->call_sp == s->r[29]) {", "if (1) {")},
+            lambda r: r[0][2].get("v0") == 3)
+
     def test_a_scheduler_resuming_a_coroutine_returns_from_each_switch(self):
         # Each `jr a1` of SWAP back onto SCHED's resume PC is SCHED's `jal SWAP` returning.
         # Before, dispatch ran it as a TAIL step nested in CO's frames, and the interpreter's
@@ -3947,7 +4180,7 @@ class GeneratedCallDepthTests(unittest.TestCase):
         # J2: the runtime does not continue the live frame: the return stops by name.
         self._assert_mutant_fails(
             "J2-no-live-frame-continuation", _longjmp_into_live_frame(), (0,),
-            {"recomp.c": ("    if (returned->call_sp > sp) return 0;", "    return 0;")},
+            {"recomp.c": ("    if (!index || index > depth) return 0;", "    return 0;")},
             lambda r: "AOT_RETURN_TARGET_MISMATCH" in r[0][1] and r[0][2].get("v0") != 0x107,
         )
 
@@ -4502,6 +4735,38 @@ class GeneratedCallDepthTests(unittest.TestCase):
                     self.assertEqual(fields.get("v0"), v0, output)
                     self.assertEqual(fields.get("v1"), _PROBE_SP, output)
 
+    def test_longjmp_reuses_an_abandoned_call_frame(self):
+        # #1935 and docs/ARCHITECTURE.md (PR #127). F allocates 16 before
+        # calling G, then saves a fresh context at G's old longjmp call site.
+        for indirect in (False, True):
+            words = list(_longjmp_through_a_computed_call())
+            words[8] = _i(5, _V0, 0, (0x1090 - 0x1024) // 4)
+            words[10:14] = [_addiu(_SP, _SP, -16), _ori(_T9, 0, 0x104C),
+                            _jalr(_T9) if indirect else _jal(0x104C), _addiu(_A0, _SP, 32)]
+            words.extend([
+                _addiu(_SP, _SP, -48), _NOP,
+                _jal(0x1068), _addiu(_A0, _SP, 0x10),
+                _i(5, _V0, 0, 3), _NOP,
+                _jal(0x1078), _addiu(_A1, 0, 9),
+                _j(0x103C), _addiu(_SP, _SP, 48),
+            ])
+            cases = [((), words), ((0x1068,), words), ((0x1078,), words), ((0x1068, 0x1078), words)]
+            if indirect:
+                # Also reuse the frame in the delay slot of jalr and bal (#5706).
+                for call in (_jalr(_T9), _i(1, 0, 17, (0x1068 - 0x109C) // 4)):
+                    variant = words.copy()
+                    variant[-10:-6] = [_ori(_T9, 0, 0x1068), _addiu(_A0, _SP, -32),
+                                       call, _addiu(_SP, _SP, -48)]
+                    cases.append(((0x1068, 0x1078), variant))
+            for omitted, program in cases:
+                args = tuple(f"--omit-aot=0x{pc:08x}" for pc in omitted)
+                with self.subTest(indirect=indirect, args=args, call=hex(program[-8])):
+                    _, [(rc, output, fields)] = self._probe(tuple(program), (0,), codegen_args=args)
+                    self.assertEqual(rc, 0, output)
+                    self.assertEqual(fields.get("fatal"), 0, output)
+                    self.assertEqual(fields.get("v0"), 0x109, output)
+                    self.assertEqual(fields.get("v1"), _PROBE_SP, output)
+
     def test_a_longjmp_from_a_native_callee_of_a_computed_call_reaches_the_setjmp_frame(self):
         # F calls native G through `jalr $t9`, a generated dispatch site, and G's longjmp
         # returns into F's setjmp call. Natively the unwind passes the site and F's setjmp
@@ -4785,7 +5050,7 @@ class GeneratedCallDepthTests(unittest.TestCase):
     _NEIGHBOUR_LAYOUT = re.compile(
         r"NEIGHBOUR_LAYOUT probe_low=0x([0-9a-f]+) neighbour_top=0x([0-9a-f]+)")
     _NAMED_STOP_EVENT = ("BOOT_EVENT phase=stop reason=semantic-boundary "
-                         "boundary=host-fiber-stack-exhausted issue=855")
+                         "boundary=host-fiber-stack-exhausted")
     _NO_ENTRY_CHECK = ('return f"    SR_HOST_STACK_CHECK({entry_expr});"', 'return ""')
 
     @staticmethod
@@ -4837,7 +5102,7 @@ class GeneratedCallDepthTests(unittest.TestCase):
         self.assertIn("SEMANTIC_BOUNDARY: host-fiber-stack-bounds-unavailable;", stderr, detail)
         self.assertEqual(events.splitlines(), [
             "BOOT_EVENT phase=stop reason=semantic-boundary "
-            "boundary=host-fiber-stack-bounds-unavailable issue=855"], detail)
+            "boundary=host-fiber-stack-bounds-unavailable"], detail)
 
     def test_only_bodies_that_make_a_direct_call_check_their_stack(self):
         # Every native recursion passes through a direct CALL or the dispatcher, which
@@ -5257,6 +5522,33 @@ class GeneratedCallDepthTests(unittest.TestCase):
         self.assertIn("GUEST_INTERP_AOT_HANDOFF pc=0x00001024", output)
         self.assertNotIn("GUEST_INTERP_AOT_CALL target=0x00001024", output)
         self.assertEqual(fields.get("unwinds"), 0, output)
+
+    def test_a_real_call_to_its_own_link_stops_by_name(self):
+        # The first jr returns to the link, so the body would run twice (v0 = 11). Generated
+        # code and the interpreter both read the PC there: a named stop in both. Entered
+        # without a return record, the second run is lost instead (#6332).
+        for name, link in (("bal", _regimm(_BAL, 0, 0x101C, 0x1024)),
+                           ("bgezall", _regimm(0x13, 0, 0x101C, 0x1024)),
+                           ("jal", _jal(0x1024))):
+            words = (
+                _i(0x05, _A0, 0, 15), _NOP,  # The other path calls 0x1024 directly.
+                _jal(0x1018), _NOP,
+                _jr(_RA), _NOP,
+                _addu(_T0, _RA, 0),          # 0x1018
+                link, _ori(_V0, 0, 0),
+                _i(0x05, _V0, 0, 3), _NOP,   # 0x1024 bne v0, zero, 0x1034
+                _jr(_RA), _addiu(_V0, _V0, 1),
+                _addu(_RA, _T0, 0),          # 0x1034
+                _jr(_RA), _addiu(_V0, _V0, 10),
+                _jal(0x1024), _NOP,          # 0x1040
+                _jr(_RA), _NOP,
+            )
+            for omit in ((), ("--omit-aot=0x1018",)):
+                with self.subTest(name=name, interpreted=bool(omit)):
+                    _, [(_, output, fields)] = self._probe(words, (0,), codegen_args=omit)
+                    self.assertEqual(fields["interp"] > 0, bool(omit), output)
+                    self.assertEqual(fields["fatal"], 1, output)
+                    self.assertIn("AOT_RETURN_TARGET_MISMATCH", output)
 
     def test_linked_branch_mutants_fail_for_their_semantic(self):
         # L1: codegen keeps the target a label (the bug): the leaf's return ends the

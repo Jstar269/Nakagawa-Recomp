@@ -10,9 +10,10 @@ them.
 Each demo's source lives in `tests/fixtures/showcase/<demo>/`; the shared PSPDEV makefile and the host-side ISO and art
 builder live in `tests/fixtures/showcase/`. The builder writes its working files under `build/showcase/` (each demo's
 `ICON0.PNG`, PSPDEV PRX ELF, build stage, smoke logs and PNG screenshots) and the finished, copyable set under
-`build/demos/`: `images/<DISC_ID>.iso`, trimmed native packages under `packages/<DISC_ID>/`,
-`THIRD_PARTY_NOTICES/PSPSDK-LICENSE.txt` and `data/<title_id>/` (running `showcase-smoke` also writes `frame_v*.ppm`
-captures inside `build/demos/packages/<DISC_ID>/`).
+`build/demos/`: `images/<DISC_ID>.iso`, trimmed native packages under `packages/<DISC_ID>/`, `font/` with the one
+set of fonts both demos use, `THIRD_PARTY_NOTICES/PSPSDK-LICENSE.txt` and `data/<title_id>/`. When the player's own
+`font/`, beside `demos/`, has the same files, as in the Windows release, the launcher uses those and `demos/` has
+none. Running `showcase-smoke` also writes `frame_v*.ppm` captures inside `build/demos/packages/<DISC_ID>/`.
 No binary icon or game image is committed. Each icon is a 144×80 PNG drawn the same way every time from a small pixel
 pattern in the source, using only the Python standard library.
 
@@ -51,6 +52,13 @@ graphics, sound and controls work on your PC before you add a game of your own. 
 it **Showcase demo**. Games you add yourself keep using your own library
 and its package folder. The launcher still gives the runtime a writable Memory Stick folder in your user data, so the
 bundled demo folder stays read-only while saving works.
+
+If you add a copy of a demo that comes with Nakagawa, that demo's page opens. If you drop several files,
+Nakagawa counts such copies as already in your library. It compares the whole file, so a different image
+with the same disc ID gets its own card.
+
+If you added a demo in v0.1.0, its history shows on the demo's card, and your library file stays as it is.
+If your Nakagawa came without the demos, you can add and build your copy like any other game.
 
 ## Smoke evidence and limits
 
@@ -107,5 +115,5 @@ reports the modelled scheduler state, but its run clock is the host scheduler's 
 thread-preemption and release counters are not measured PSP behaviour yet. The profile-zero production
 ladder and its second-title checks are described under #309.
 
-PSPDEV/PSPSDK is BSD-licensed. Any demo image or package you share that contains linked PSPSDK library code must carry
+PSPSDK is BSD-licensed (BSD-3-Clause). Any demo image or package you share that contains linked PSPSDK library code must carry
 the applicable copyright and licence notice; generated build output does not replace that notice.

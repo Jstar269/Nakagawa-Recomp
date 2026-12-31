@@ -598,6 +598,53 @@ class TestRuntimeManifestBinding(unittest.TestCase):
         self.assertIn("RUNTIME_FILE_UNLISTED: stray.dll", stderr)
 
 
+    def test_the_sbom_lists_exactly_the_media_the_package_holds(self):
+        # The packages leave out the website's own clip and pictures (#5987).
+        manifest = json.loads(RELEASE_MANIFEST.read_text(encoding="utf-8"))
+        media = {component["source_path"]: f"SPDXRef-comp-{component['id']}" for component in manifest["components"]
+                 if component.get("source_path", "").startswith("docs/media/")}
+        source = self.bin.parent / "source"
+        (source / "docs/media").mkdir(parents=True)
+        clip, *kept = sorted(media)
+        for path in kept:
+            (source / path).write_bytes(b"synthetic picture")
+
+        def listed():
+            document = self.load("spdx")
+            related = {relation["relatedSpdxElement"] for relation in document["relationships"]}
+            named = {package["SPDXID"] for package in document["packages"]}
+            self.assertEqual(named & set(media.values()), related & set(media.values()))
+            return {path for path, spdx_id in media.items() if spdx_id in named}
+
+        self.assertEqual(self.generate("--package-dir", str(self.bin))[0], 0)
+        self.assertEqual(listed(), set(kept))
+        self.assertEqual(self.verify(), (0, ""))
+        optional = "SPDXRef-comp-pgf-font-jpn0"
+        self.assertNotIn(optional, {p["SPDXID"] for p in self.load("spdx")["packages"]})
+        (self.bin / "font").mkdir()
+        (self.bin / "font/jpn0.pgf").touch()
+        self.assertIn("SBOM_COMPONENT_UNLISTED", self.verify()[1])
+        self.assertEqual(self.generate("--package-dir", str(self.bin))[0], 0)
+        named = {p["SPDXID"] for p in self.load("spdx")["packages"]}
+        self.assertIn(optional, named)
+        for component in manifest["components"]:
+            if component.get("relationship") != "OPTIONAL_DEPENDENCY_OF" and component.get("source_path") != clip:
+                self.assertIn(f"SPDXRef-comp-{component['id']}", named)
+        (self.bin / "font/jpn0.pgf").unlink()
+        self.assertIn("SBOM_COMPONENT_NOT_SHIPPED", self.verify()[1])
+        # An SBOM written for another layout is refused, in both directions.
+        (source / clip).write_bytes(b"synthetic clip")
+        code, stderr = self.verify()
+        self.assertEqual(code, 1)
+        self.assertIn(f"SBOM_MEDIA_UNLISTED: the package holds {clip}", stderr)
+        self.assertEqual(self.generate("--package-dir", str(self.bin))[0], 0)
+        self.assertEqual(listed(), set(media))
+        (source / clip).unlink()
+        code, stderr = self.verify()
+        self.assertEqual(code, 1)
+        self.assertIn(f"SBOM_MEDIA_NOT_SHIPPED: SPDX 2.3 SBOM lists {clip}", stderr)
+
+
 class TestDeclaredLockEnforcement(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

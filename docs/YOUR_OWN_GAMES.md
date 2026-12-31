@@ -62,15 +62,16 @@ player first decrypts the game's program from your own disc, on your PC. Buildin
 toolchain: CPython, GCC and GNU Make. The full Windows release ZIP carries its pinned tools.
 On Windows, a build that supports the optional tool download can ask for consent when tools are missing.
 Linux uses the system tools instead ([`SETUP.md`](SETUP.md)). Many games still stop at a
-named limit, when the package is built or when the game first starts ([whole library](COMPATIBILITY.md#whole-library),
-[#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)).
+named limit, when the package is built or when the game first starts
+([whole library](COMPATIBILITY.md#whole-library)).
 
 ## What the player does automatically
 
 1. Add the ISO: drag it into the player window, or click **START SETUP WIZARD**
    (on an empty library) or the **Add a disc image you own** card at the end of
    your games. Re-adding the same image can reuse the files already unpacked from it.
-   A different image with the same disc ID, revision and size is not necessarily the same copy.
+   If you move a disc image and add it again, the player and `bringup` keep one card once
+   the checksums match. Two images with the same disc ID but different checksums keep separate cards.
 2. The player reads the disc's own `PARAM.SFO` to find the game's title and disc ID.
    When it starts, the player also loads every title manifest in `<user data>/manifests`
    (up to 8, in alphabetical order), so a game described by a manifest you added
@@ -299,6 +300,26 @@ It matches the `.json` extension case-insensitively. For non-experimental librar
 eight-overlay cap. Use lowercase `.json` so both tools can find the file on case-sensitive systems.
 Experimental entries require the manifest from their saved profile.
 
+## Authentic limits
+
+Authentic comes close to a PSP, but a few things still differ. The log lists them at the start of each run, in lines
+that begin with `AUTHENTIC:`.
+
+**Colours.** With Vulkan, a colour can be one or two steps off in these tests:
+
+- Blending colours — `b-sa-isa`, `b-dc-sc`, `b-idc-isc`, `b-da-ida`, `b-sub-sa-fix`, `b-rsub-sa-isa`.
+- Mixing a texture with a colour — `tf-mod-rgb`, `tf-mod-rgb-x2`, `tf-mod-rgba`, `tf-mod-rgba-x2`,
+  `tf-dec-rgba`, `tf-dec-rgba-x2`, `tf-bld-rgb`, `tf-bld-rgb-x2`, `tf-bld-rgba`, `tf-bld-rgba-x2`,
+  `tf-mod-rgba-1`, `tfa-mod-rgba`, `tfa-bld-rgba`, `tfa-add-rgba`.
+- Highlights on a texture — `sp-one`.
+- Blending compressed textures — `al-dxt1`, `al-dxt3`, `al-dxt5-a`, `al-dxt5-b`.
+
+**Speed.** The processor and the graphics chip don't keep a PSP's exact timing. `SR_GE_TIMING=1` turns that on for the
+graphics chip. Reading from the Memory Stick takes no extra time, and the times for reading a disc are estimates.
+
+When Vulkan can't draw something and the software renderer takes over, the log gives each reason once. Enhanced and
+Ace don't write these lines.
+
 ## Graphics presets
 
 **Settings > Enhanced > Graphics preset** picks a set of display settings and up to three Enhanced options in one choice. A
@@ -346,9 +367,9 @@ choose. Turn HDR on in your system's display settings first; without it the opti
 follows your input sooner. It needs **VSync** and a graphics driver that tells when a frame was shown; after a game has run without one,
 the option's panel says that it has no effect.
 
-To speed up silent disc reads, open **Advanced > Loading speed** and choose **Automatic**. Choose it on the library
-page for all games or on a game's page for that game. Enhanced and Ace can both use it. Loading speed defaults
-to **Off**. Older game packages keep their other enhancements and need a rebuild to use Automatic.
+In Enhanced and Ace, **Advanced > Loading speed** starts at **Automatic**, which speeds up disc loading while
+the game is silent. Choose **Off** for the library or for one game to keep normal speed. A game you built with
+an older Nakagawa needs a rebuild for this. Its other enhancements work without one.
 The older **Short loads** setting appears here as **Short waits (Ace)** and keeps its saved value.
 
 **Advanced > Fast forward speed** sets how fast a game runs while you hold `Tab` or turn fast forward on with `F9` in
@@ -394,8 +415,9 @@ the most speed:
 The page lists everything it turns off and what that saves. The launcher changes at once, and a game changes the next
 time it starts. Your own settings are kept: you can still change them, a setting it holds says so, and they come back
 when you turn Performance mode off. It doesn't change how a game plays or skip any of its frames. Ace features, such as
-60 FPS game logic, stay as you set them; they can slow a game down, so turn them off too if a game is still slow. How
-much faster a game gets has not been measured yet.
+60 FPS game logic, stay as you set them; they can slow a game down, so turn them off too if a game is still slow. On
+one Android handheld, a tennis match at 2x with the extras on took 11 ms of graphics time per picture. With Performance
+mode it took 4.5 ms.
 
 ## Texture packs
 
@@ -466,9 +488,9 @@ The details, including what a pack made for an emulator cannot match here, are i
 
 The player can apply a CWCheat file you supply for a game, such as one you already use with
 PPSSPP. Cheats are **Experimental** and off until you turn them on. A game with them on isn't called Authentic, its
-window marks a run that applies one, and a code that would patch the game's instructions is
-refused by name, because a recompiled game does not read its code from memory again. Where the file goes, the code forms that run and
-what is refused are in [`SETUP.md`](SETUP.md#cheats-cwcheat-files).
+window marks a run that applies one, and the pause menu lets you change data cheats.
+Cheats that change the game's code need a [separate build](TITLE_CODEGEN_PLAN.md#private-code-patches).
+See [Setup](SETUP.md#cheats-cwcheat-files) for file names, code types and limits.
 
 ## Keep it to your own games
 
@@ -533,15 +555,14 @@ channels itself and asked for the PSP's reverb on them, which Nakagawa
 doesn't add there yet. You may hear that game without its echo. The game
 keeps running, and the warning appears once per run
 ([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)). Games
-with stereo output have their reverb. If the log says `SAS_REVERB_NOT_ON`, a
-game chose a reverb but never fully switched it on; please report the game.
+with stereo output have their reverb.
 
 - **Game not in the built-in list:** a valid PSP disc with no profile yet is
   imported, and its card reads **UNTESTED** (see [Status of retail games](#status-of-retail-games)).
   The card says compatibility is unknown, the checklist shows what is missing,
   and **PLAY** stays unavailable until a matching runtime package exists.
   Most games stop early, usually at a named limit
-  ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). A disc image
+  ([whole library](COMPATIBILITY.md#whole-library)). A disc image
   with no `PSP_GAME` folder isn't a PSP game disc and is refused as `DISC_NOT_PSP`.
 - **Compressed disc image:** a `.cso`, `.zso` or `.chd` file is expanded once,
   when you add it, into a plain `.iso` in Nakagawa's data folder, so it needs
@@ -607,9 +628,9 @@ every part of the PSP, with the issues that track them.
 
 | Area | Today | Tracking |
 | --- | --- | --- |
-| Encrypted programs and PRX modules | The player decrypts UMD disc images (`.iso`) with built-in tables, and turns PSN releases of UMD games (`EBOOT.PBP`) into their disc image first. A homebrew `EBOOT.PBP` whose program is encrypted (signed homebrew) is decrypted the same way. A file it can't decrypt is named, and a decrypted copy from your own disc can stand in. PGD-protected data files on your disc are read in memory while the game runs, with no setting. Other PSN packages aren't decrypted. | [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
+| Encrypted programs and PRX modules | The player decrypts UMD disc images (`.iso`) with built-in tables, and turns PSN releases of UMD games (`EBOOT.PBP`) into their disc image first. A homebrew `EBOOT.PBP` whose program is encrypted (signed homebrew) is decrypted the same way. A file it can't decrypt is named, and a decrypted copy from your own disc can stand in. PGD-protected data files on your disc are read in memory while the game runs, with no setting. Other PSN packages aren't decrypted. | [Encrypted executables](SETUP.md#encrypted-executables) |
 | Commercial-game packages in public builds | Packages build with the public runtime, and public builds draw imported PGF fonts through the project-authored reader for supported inputs (PR [#474](https://github.com/Jstar269/nakagawa-recomp/pull/474)). The reader draws supported composite glyphs and uses ranges for glyph lookup when the first compressed character-map subtable has ranges ([#521](https://github.com/Jstar269/nakagawa-recomp/issues/521)). A populated shadow map requires 16-bit entries. An empty shadow map allows a declared entry width of 0 or 16 bits. | [PGF_SPEC.md §4](cleanroom/PGF_SPEC.md#4-non-requirements-and-named-boundaries) |
-| Games other than the maintainer-tested ones | Other games import as **UNTESTED**, and read **EXPERIMENTAL** only once someone has seen them start. | [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
+| Games other than the maintainer-tested ones | Other games import as **UNTESTED**, and read **EXPERIMENTAL** only once someone has seen them start. | [Whole library](COMPATIBILITY.md#whole-library) |
 
 See [`SETUP.md`](SETUP.md) for developer setup and the command-line tools.
 

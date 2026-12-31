@@ -297,7 +297,7 @@ typedef enum sr_cd_file_mode {
 
 typedef struct sr_cd_root {
 #if defined(SR_CD_BACKEND_WINDOWS)
-    wchar_t canonical[MAX_PATH * 2];
+    wchar_t canonical[SR_VFS_WIDE_CAP];
     char prefix[SR_CD_HOST_PATH_MAX];
 #elif defined(SR_CD_BACKEND_POSIX_AT)
     int fd;
@@ -840,27 +840,20 @@ static inline sr_cd_status sr_cd_delete_dir_shallow(const sr_cd_root *root, cons
     /* The listing goes through the wide API: `dir` is UTF-8 (the Memory Stick root is UTF-8 on
      * every host), which the narrow CRT calls would read in the ANSI code page. An entry name
      * that is not valid UTF-16 cannot be named in UTF-8 and is not removed. */
-    int wide_need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dir, -1, NULL, 0);
-    wchar_t *wdir = wide_need > 0 ? (wchar_t *)malloc((size_t)wide_need * sizeof(wchar_t)) : NULL;
-    _WDIR *d = NULL;
-    if (wdir) {
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dir, -1, wdir, wide_need);
-        for (wchar_t *p = wdir; *p; p++) if (*p == L'/') *p = L'\\';
-        d = _wopendir(wdir);
-        free(wdir);
-    }
-    if (!d) {
+    SrVfsListing listing;
+    if (!sr_vfs_listing_open(&listing, dir)) {
         CloseHandle(hd);
-        return SR_CD_NOT_FOUND;
+        return SR_CD_IO_ERROR;
     }
-    struct _wdirent *de;
+    const wchar_t *entry;
+    int error = 0;
     sr_cd_status entries = SR_CD_OK;
-    while ((de = _wreaddir(d)) != NULL) {
+    while ((entry = sr_vfs_listing_next(&listing, &error)) != NULL) {
         char name[MAX_PATH * 3 + 1];
-        if (!wcscmp(de->d_name, L".") || !wcscmp(de->d_name, L"..")) continue;
+        if (!wcscmp(entry, L".") || !wcscmp(entry, L"..")) continue;
         /* The join applies the entry-name rule: sr_cd_entry_name_is_acceptable is
          * sr_cd_name_is_acceptable, which sr_cd__win_join checks. */
-        if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, de->d_name, -1, name,
+        if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, entry, -1, name,
                                 (int)sizeof(name), NULL, NULL) <= 0 ||
             !sr_cd__win_join(path, sizeof(path), dir, name)) {
             entries = SR_CD_INVALID_PATH;
@@ -871,7 +864,8 @@ static inline sr_cd_status sr_cd_delete_dir_shallow(const sr_cd_root *root, cons
             entries = was_dir ? SR_CD_IS_DIRECTORY : SR_CD_NOT_CONTAINED;
         }
     }
-    _wclosedir(d);
+    sr_vfs_listing_close(&listing);
+    if (error) entries = SR_CD_IO_ERROR;
 
     sr_cd__hook_fire(SR_CD_HOOK_AFTER_DRAIN);
     /* No re-confirmation step exists on this backend because no re-resolution

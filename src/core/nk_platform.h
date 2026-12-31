@@ -138,7 +138,7 @@ bool nk_platform_dir_usable(const char *path);
  * unreadable parent) is not missing, so a caller about to delete a name must not take it for
  * gone. An entry of any kind, a directory included, is not missing. Win32 gives the same two
  * errors for a path over MAX_PATH that is there, so such a path is asked for in the extended
- * form (#6040): not missing, though the plain file calls can't open it. */
+ * form (#6040). */
 bool nk_platform_path_missing(const char *path);
 /* Inspect the final component without following links or junctions. Callers
  * checking a relative path must inspect its parents first. MISSING is the
@@ -154,7 +154,8 @@ NkEntryKind nk_platform_inspect_target(const char *path, uint64_t *size);
 
 /* Call fn(name, ctx) for each regular file directly inside dir (names in UTF-8,
  * unsorted; subdirectories are skipped). Stops early when fn returns false.
- * Returns false when dir cannot be opened. */
+ * Returns false when dir cannot be opened, or when the listing stops on a read
+ * error part way: then fn has seen only some of the files. */
 typedef bool (*NkDirFileFn)(const char *name, void *ctx);
 bool nk_platform_list_files(const char *dir, NkDirFileFn fn, void *ctx);
 /* Call fn(name, is_dir, ctx) for each regular file and each directory directly
@@ -959,12 +960,19 @@ void nk_platform_file_change_identity(const char *path, uint64_t *changed, uint6
 bool nk_platform_file_clock_past(uint64_t changed);
 
 /* Whether `path` is longer than the file APIs this process uses accept, so a
- * create or open of it fails for its length alone. On Win32 that is MAX_PATH
- * (260 with the terminator; 248 for a new directory) unless the process has
- * long paths enabled; on POSIX, PATH_MAX. A caller may ask after a create or
+ * create or open of it fails for its length alone. Windows uses extended
+ * names even with long paths off. A caller may ask after a create or
  * open failed, to tell a too-long path apart from a damaged input, or before it
  * creates anything, as Bring In does for every path it would write (#3854). */
 bool nk_platform_path_exceeds_limit(const char *path, bool is_directory);
+
+/* External tools lack our path conversion. Make creates folders and the game
+ * loads libraries under its own manifest. */
+bool nk_platform_external_path_too_long(const char *path, bool build);
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+void nk_platform_test_classic_limits(bool on);
+#endif
 
 /* Process handle abstraction */
 typedef struct {
@@ -1179,14 +1187,16 @@ void nk_platform_android_https_close(NkAndroidHttps *answer);
 /* What AppUpdate.install answered (AppUpdate.java): the system installed the update, the player
  * was sent to the "install unknown apps" setting, the file is not this app or another certificate
  * signed it, the player declined Android's prompt, Android refused it, or there was no launcher
- * window to ask from. The values are AppUpdate's constants. */
+ * window to ask from, or the download changed or disappeared. The values are AppUpdate's constants. */
 enum {
     NK_ANDROID_UPDATE_INSTALLED = 0,
     NK_ANDROID_UPDATE_NEEDS_PERMISSION = 1,
     NK_ANDROID_UPDATE_NOT_THIS_APP = 2,
     NK_ANDROID_UPDATE_CANCELLED = 3,
     NK_ANDROID_UPDATE_FAILED = 4,
-    NK_ANDROID_UPDATE_NO_WINDOW = 5
+    NK_ANDROID_UPDATE_NO_WINDOW = 5,
+    NK_ANDROID_UPDATE_CHANGED = 6,
+    NK_ANDROID_UPDATE_MISSING = 7
 };
 /* Android only, as above: hands the APK at apk_path to the system installer and waits for its
  * answer, one of the values above. On the update's own thread, never the UI's. */
@@ -1218,7 +1228,7 @@ bool nk_platform_bring_process_window_to_front(const NkProcessHandle *process);
    for the same launch from playing; one whose process does not exist yet is told not to start
    that way, and counts as ended only once it is. No signal and no terminate goes to a process
    by a number alone: see "Whose number it is" (POSIX), "What a stop reaches" (Win32) and the
-   title's name check (Android) in the backends.
+   title's launch lock (Android) in the backends.
    A process that has not ended by then is not left at that: every NK_PLATFORM_FORCE_AGAIN_MS
    the next nk_platform_is_process_running that still sees it forces its end again (POSIX:
    SIGKILL; Win32: the job and the process are terminated), after the look, so only the
@@ -1392,7 +1402,7 @@ typedef struct {
     const char *board_vendor;  /* Linux: /sys/devices/virtual/dmi/id/board_vendor */
     const char *product_name;  /* Linux: /sys/devices/virtual/dmi/id/product_name */
     const char *steam_deck;    /* SteamDeck, which Steam sets to 1 on a Steam Deck */
-    const char *android_form;  /* NK_ANDROID_DEVICE_FORM from the launcher: "tv" or "touch" */
+    const char *android_form;  /* NK_ANDROID_DEVICE_FORM from the launcher: "tv", "handheld" or "touch" */
 } NkDeviceFacts;
 
 /* True when fact, its trailing whitespace ignored, is exactly word. */
@@ -1408,7 +1418,7 @@ static inline bool nk_device_fact_is(const char *fact, const char *word) {
 
 /* The device form (an NkDeviceForm) for facts: a Steam Deck (Valve's board, product Jupiter or
    Galileo, or SteamDeck=1) is a handheld; another Windows, Linux or macOS machine a desktop; an
-   Android device a TV when the launcher says so, else a phone or tablet; anything else unknown.
+   Android device a TV or handheld when the launcher says so, else a phone or tablet; anything else unknown.
    Trailing whitespace in a fact is ignored, as /sys files end with a newline. Inline, so a
    harness that builds one platform file alone links nothing more. */
 static inline int nk_device_form_from(const NkDeviceFacts *facts) {
@@ -1425,7 +1435,9 @@ static inline int nk_device_form_from(const NkDeviceFacts *facts) {
             }
             return NK_DEVICE_DESKTOP;
         case NK_HOST_ANDROID:
-            return nk_device_fact_is(facts->android_form, "tv") ? NK_DEVICE_TV : NK_DEVICE_PHONE_OR_TABLET;
+            if (nk_device_fact_is(facts->android_form, "tv")) return NK_DEVICE_TV;
+            if (nk_device_fact_is(facts->android_form, "handheld")) return NK_DEVICE_HANDHELD;
+            return NK_DEVICE_PHONE_OR_TABLET;
         default:
             return NK_DEVICE_UNKNOWN;
     }
@@ -1542,6 +1554,8 @@ size_t nk_platform_run_slots(size_t count, size_t threads, void (*run)(void *ctx
 /* The OS error code of the last failed nk_platform or nk_*_utf8 file call on this thread:
    GetLastError() on Win32, errno on POSIX. Read it straight after the failing call. */
 int nk_platform_last_os_error(void);
+/* Makes `os_error` the last one again, for a caller that reads it after a clean-up of its own. */
+void nk_platform_set_last_os_error(int os_error);
 /* The same for a C stream call (fopen, fwrite, fflush, fclose), which Win32 reports apart from
    GetLastError(); 0 when the call named none. Clear it just before the call: a call that works
    leaves an older error in place. */
@@ -1561,6 +1575,9 @@ bool nk_platform_os_error_is_held(int os_error);
 bool nk_platform_os_error_is_open_elsewhere(int os_error);
 /* Stops the calling thread for about this long: for a wait between tries, never on the UI thread. */
 void nk_platform_pause(unsigned int milliseconds);
+/* Whether it says that this account may not use the file or folder, or that it is on something
+   that cannot be written. On Windows a folder opened as a file gives the same code. */
+bool nk_platform_os_error_is_denied(int os_error);
 
 /* The first system UI font file found (Win32: the open-source fonts in the per-user fonts
    folder, then %WINDIR%\Fonts; macOS and Linux: a short table of system font paths).

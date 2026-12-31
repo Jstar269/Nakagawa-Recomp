@@ -709,7 +709,7 @@
           "type": "object",
           "minProperties": 1,
           "additionalProperties": false,
-          "description": "Per-title Ace parts (docs/ENHANCEMENT_CONTRACT.md section 9.8), timing packages only. Each part is gated at run time by its own SR_ACE key, never by SR_EXPERIMENTAL_60HZ. Its sites share one id and instruction namespace with sites and update_boundary: an ace_parts site may not reuse an id or cover a word either already covers, may not declare requires, and no requires may name it.",
+          "description": "Per-title Ace parts in a timing or guest_memory_code_hook package (docs/ENHANCEMENT_CONTRACT.md section 9.8). Each part is gated at run time by its own SR_ACE key, never by SR_EXPERIMENTAL_60HZ. Its sites share one id and instruction namespace with sites and update_boundary: an ace_parts site may not reuse an id or cover a word either already covers, may not declare requires, and no requires may name it.",
           "properties": {
             "load": {
               "type": "object",
@@ -844,7 +844,6 @@
         },
         "site_map": {
           "type": "object",
-          "minProperties": 1,
           "propertyNames": {
             "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,127}$"
           },
@@ -924,6 +923,18 @@
       },
       "allOf": [
         {
+          "if": { "required": ["site_map"], "properties": { "site_map": { "additionalProperties": false } } },
+          "then": {
+            "required": ["ace_parts", "sites"],
+            "properties": {
+              "category": { "const": "guest_memory_code_hook" },
+              "sites": { "maxItems": 0 },
+              "hooks": { "maxItems": 0 },
+              "ace_parts": { "required": ["soft_shadows"], "properties": { "load": false } }
+            }
+          }
+        },
+        {
           "if": { "required": ["status"] },
           "then": {
             "required": ["experimental_reason", "executable_sha256"],
@@ -982,13 +993,30 @@
             "if": { "required": ["data_files"] },
             "then": {
               "properties": {
+                "ace_parts": false,
                 "sites": { "maxItems": 0 },
                 "hooks": { "maxItems": 0 },
                 "capabilities": { "contains": { "const": "disc_file_patch" } },
                 "data_files": { "items": { "properties": { "format": { "const": "byte_ranges" } } } }
               }
             },
-            "else": { "properties": { "sites": { "minItems": 1 } } }
+            "else": {
+              "if": { "required": ["ace_parts"] },
+              "then": {
+                "required": ["game_version", "executable_sha256", "sites"],
+                "properties": {
+                  "target_title_id": { "not": { "const": "*" } },
+                  "game_version": { "$ref": "#/$defs/version_1/properties/disc_version" },
+                  "rng_policy": false,
+                  "data_sites": false,
+                  "sites": { "items": { "properties": { "transform": { "const": "clip_x_widen" } } } }
+                },
+                "if": { "properties": { "ace_parts": { "required": ["load"] } } },
+                "then": { "required": ["update_boundary"] },
+                "else": { "properties": { "update_boundary": false } }
+              },
+              "else": { "properties": { "sites": { "minItems": 1 } } }
+            }
           },
           "else": {
             "properties": {

@@ -235,7 +235,9 @@ bool nk_cover_art_validate_png(const uint8_t *bytes, size_t size, uint32_t max_s
         const uint32_t length = read_be32(bytes + at);
         if (length > size - at - 12u) return false;
         if (nk_crc32_update(0u, type, (size_t)length + 4u) != read_be32(type + 4u + length)) {
-            return false;
+            /* A small first letter marks a note beside the picture, such as its color profile.
+               Some covers carry one with a wrong CRC (#6219). Transparency is drawn. */
+            if ((type[0] & 0x20u) == 0u || memcmp(type, "tRNS", 4u) == 0) return false;
         }
         if (memcmp(type, "IDAT", 4u) == 0 && length > 0u) pixels = true;
         if (memcmp(type, "IEND", 4u) == 0) return pixels;
@@ -464,6 +466,82 @@ cleanup:
     return status;
 }
 
+bool nk_cover_art_needs_download(const char *root, const char *sha1, bool refresh, bool *cached) {
+    char path[NK_MAX_PATH];
+    *cached = nk_cover_art_cache_path(root, sha1, path, sizeof(path)) && nk_platform_file_exists(path);
+    return refresh || !*cached;
+}
+
+#define COVER_LIMIT 4u
+
+static size_t title_length(const char *name) {
+    const char *suffix = strstr(name, " (");
+    return suffix ? (size_t)(suffix - name) : strlen(name);
+}
+
+static bool same_game(const NkDiscDat *dat, const NkDiscDatGame *a, const NkDiscDatGame *b) {
+    const char *left = dat->names + a->name_offset;
+    const char *right = dat->names + b->name_offset;
+    size_t n = title_length(left);
+    if (!n || n != title_length(right) || strncmp(left, right, n) ||
+        strcmp(a->category, b->category)) return false;
+    /* Some lists put the kind of disc in the name alone. */
+    static const char *const kinds[] = {
+        "(Demo)", "(Trade Demo)", "(Taikenban)", "(Senkou Taikenban)", "(Video)",
+        "(UMD Video)", "(Beta)", "(Proto)", "(Bonus Disc)", "(Data Install Senyou Disc)"};
+    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+        if (!!strstr(left + n, kinds[i]) != !!strstr(right + n, kinds[i])) return false;
+    }
+    return true;
+}
+
+static bool same_region(const char *a, const char *b) {
+    const char *region = strstr(a, " (");
+    const char *end = region ? strchr(region, ')') : NULL;
+    return end && !strncmp(region, b + title_length(b), (size_t)(end - region + 1));
+}
+
+static void add_name(const char **names, size_t *count, const char *name) {
+    if (*count == COVER_LIMIT) return;
+    for (size_t i = 0; i < *count; i++) {
+        if (!strcmp(names[i], name)) return;
+    }
+    names[(*count)++] = name;
+}
+
+static bool has_serial(const NkDiscDat *dat, const NkDiscDatGame *row, const char *id) {
+    for (size_t i = 0; i < row->serial_count; i++) {
+        if (!nk_ascii_casecmp(dat->row_serials[row->first_serial + i], id)) return true;
+    }
+    return false;
+}
+
+static size_t cover_names(const NkDiscDat *dat, const char *exact, const char *id, const char **names) {
+    if (!dat || !dat->names || (!exact && !nk_disc_dat_has_serial(dat, id))) return 0;
+    const NkDiscDatGame *game = NULL;
+    size_t count = 0;
+    /* Check every row for ambiguity, even after filling all four slots. */
+    for (size_t i = 0; i < dat->row_count; i++) {
+        const NkDiscDatGame *row = &dat->rows[i];
+        const char *name = dat->names + row->name_offset;
+        if (exact ? name != exact : !has_serial(dat, row, id)) continue;
+        if (!*name || (game && !same_game(dat, game, row))) return 0;
+        if (!game) game = row;
+        add_name(names, &count, name);
+        if (exact) break;
+    }
+    if (!game) return 0;
+    for (int local = 1; local >= 0; local--) {
+        for (size_t i = 0; i < dat->row_count && count < COVER_LIMIT; i++) {
+            const NkDiscDatGame *row = &dat->rows[i];
+            const char *name = dat->names + row->name_offset;
+            if (same_game(dat, game, row) && same_region(names[0], name) == local)
+                add_name(names, &count, name);
+        }
+    }
+    return count;
+}
+
 NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *transport_context,
                                              const NkDiscDat *dat,
                                              const char *data_root,
@@ -476,7 +554,7 @@ NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *tr
                                              NkCoverArtSource *out_source) {
     char dest_path[NK_MAX_PATH];
     char url[NK_COVER_ART_URL_MAX];
-    const char *redump_name = NULL;
+    const char *names[COVER_LIMIT];
     NkCoverArtStatus primary_status = NK_COVER_ART_NO_MATCH;
 
     if (out_source) *out_source = NK_COVER_ART_SOURCE_NONE;
@@ -485,10 +563,12 @@ NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *tr
         return NK_COVER_ART_NO_MATCH;
     }
 
-    if (dat) {
-        redump_name = nk_disc_dat_find_game_name(dat, sha1_hex, crc32_hex, 0u);
-    }
-    if (redump_name && nk_cover_art_boxart_url(redump_name, url, sizeof(url))) {
+    const char *exact = nk_disc_dat_find_game_name(dat, sha1_hex, crc32_hex, 0u);
+    /* A disc with one of its two hashes in the list is no unlisted copy: ask for nothing. */
+    const bool half = !exact && nk_disc_dat_has_hash(dat, sha1_hex, crc32_hex);
+    size_t count = half ? 0u : cover_names(dat, exact, disc_id, names);
+    for (size_t i = 0; i < count; i++) {
+        if (!nk_cover_art_boxart_url(names[i], url, sizeof(url))) continue;
         primary_status = nk_cover_art_fetch_url(transport, transport_context, url,
                                                 NK_COVER_ART_HOST, dest_path,
                                                 should_cancel, cancel_ctx, cache_lock);
@@ -496,13 +576,10 @@ NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *tr
             if (out_source) *out_source = NK_COVER_ART_SOURCE_LIBRETRO;
             return primary_status;
         }
-        if (primary_status == NK_COVER_ART_CANCELLED ||
-            primary_status == NK_COVER_ART_OWN_PICTURE ||
-            primary_status == NK_COVER_ART_UNSUPPORTED) {
-            return primary_status;
-        }
+        if (primary_status != NK_COVER_ART_NOT_FOUND) return primary_status;
     }
 
+    if (count == COVER_LIMIT) return primary_status;
     if (should_cancel && should_cancel(cancel_ctx)) return NK_COVER_ART_CANCELLED;
 
     /* RetroAchievements (#1316) fallback seam: only queried when primary lookup

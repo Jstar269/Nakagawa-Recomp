@@ -263,6 +263,74 @@ bool nk_launch_saved_cheat_choices(const char *user_data_root, const char *disc_
     return false;
 }
 
+/* At most eight runs can wait for Python, including runs left by a crash. */
+typedef struct {
+    const char *recover;
+    int count;
+} PlayRuns;
+
+static bool launch_publish_run(const char *part) {
+    char path[NK_MAX_PATH];
+    size_t n = strlen(part);
+    if (n < 5 || n >= sizeof(path) || strcmp(part + n - 5, ".part")) return false;
+    memcpy(path, part, n - 5);
+    memcpy(path + n - 5, ".txt", sizeof(".txt"));
+    return nk_rename_noreplace_utf8(part, path) == 0;
+}
+
+static bool launch_count_run(const char *name, void *ctx) {
+    PlayRuns *runs = ctx;
+    const char *ext = strrchr(name, '.');
+    if (strncmp(name, "miss-", 5) || !ext) return true;
+    if (strcmp(ext, ".part") == 0) {
+        char path[NK_MAX_PATH];
+        if (runs->recover && (!launch_join_path(runs->recover, name, path, sizeof(path)) ||
+                              !launch_publish_run(path)))
+            fprintf(stderr, "Could not recover a code path list.\n");
+    } else if (strcmp(ext, ".txt") != 0) return true;
+    runs->count++;
+    return runs->recover || runs->count < 8;
+}
+
+static bool launch_play_lock(const char *folder, NkFileLock *lock) {
+    char path[NK_MAX_PATH];
+    return launch_join_path(folder, "miss.lock", path, sizeof(path)) &&
+           nk_platform_file_lock_acquire(lock, path, 0);
+}
+
+/* A surviving game inherits either the shared stick lock or the run lock.
+   Keep the latter through review so another launcher cannot start recording. */
+bool nk_launch_play_pending(const char *folder, NkFileLock *lock) {
+    char saves[NK_MAX_PATH];
+    NkMemstickPaths paths;
+    if (!nk_platform_dir_exists(folder) || !launch_play_lock(folder, lock)) return false;
+    PlayRuns runs = {folder, 0};
+    if (nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)) &&
+        nk_memstick_layout_paths(saves, &paths) &&
+        (nk_platform_path_missing(paths.lock) || nk_platform_file_lock_probe_existing(paths.lock, NULL)) &&
+        nk_platform_list_files(folder, launch_count_run, &runs) && runs.count) return true;
+    nk_platform_file_lock_release(lock);
+    return false;
+}
+
+/* Never follow a link below the private root when collecting play evidence. */
+bool nk_launch_play_folder(const char *root, const char *disc_id, char out[NK_MAX_PATH]) {
+    char disc[NK_MAX_DISC_ID_LEN + 8];
+    if (!root || !*root || !nk_title_manifest_package_dir_name(disc_id, NULL, disc, sizeof(disc)))
+        return false;
+    const char *parts[] = {"cache", "bringup", disc};
+    int n = snprintf(out, NK_MAX_PATH, "%s", root);
+    for (size_t i = 0; i < 3; i++) {
+        if (n < 0 || n >= NK_MAX_PATH) return false;
+        int w = snprintf(out + n, NK_MAX_PATH - n, "%c%s", nk_platform_path_separator(), parts[i]);
+        if (w < 0 || w >= NK_MAX_PATH - n) return false;
+        n += w;
+        NkEntryKind kind = nk_platform_inspect_entry(out, &(uint64_t){0});
+        if (kind != NK_ENTRY_DIRECTORY && kind != NK_ENTRY_MISSING) return false;
+    }
+    return true;
+}
+
 /* The title's code-capture folder (#1933), <user_data_root>/cache/bringup/<DISC>/captures, the
    folder `nk_cli.py bringup` reads (bringup_capture_dir). False, with `out_path` empty, when the
    session has no per-user data directory or no PSP disc ID, or the path does not fit. */
@@ -357,6 +425,13 @@ static bool launch_parent_directory(const char *path, char *out_path, size_t out
         out_path[split - 1u] = '\0';
     }
     return true;
+}
+
+/* The folder this program is in. A release keeps the fonts there that its demos share (#5987). */
+static bool launch_program_folder(char *out_path, size_t out_size) {
+    char program[NK_MAX_PATH];
+    return nk_platform_get_executable_path(program, sizeof(program)) &&
+           launch_parent_directory(program, out_path, out_size);
 }
 
 /* Resolve validated roots relative to the parent of SR_DATAROOT and encode the
@@ -1723,6 +1798,7 @@ NkResult nk_launch_prepare_session_with_declarations(
     if (!nk_platform_get_app_data_dir(session->user_data_root, sizeof(session->user_data_root)))
         session->user_data_root[0] = '\0';
     snprintf(session->title_id, sizeof(session->title_id), "%s", game->title_id);
+    session->learn_from_play = game->learn_from_play;
     snprintf(session->disc_id, sizeof(session->disc_id), "%s", game->disc_id);
     snprintf(session->game_title, sizeof(session->game_title), "%s", game->title_name);
     if (!memchr(game->enhancement_package_id, '\0', sizeof(game->enhancement_package_id))) {
@@ -1962,7 +2038,8 @@ NkResult nk_launch_prepare_session_with_declarations(
 
     /* 5. Resolve the project font directory: <asset_root>/font, else the app's bundled
        <files>/font (Android, #4012: the APK's project fonts are unpacked there, and a package
-       launch's asset root, the per-user data folder, holds none). The user-imported cache is not
+       launch's asset root, the per-user data folder, holds none), else for a bundled demo the
+       fonts beside the player: its asset root is the demos folder. The user-imported cache is not
        named here: SR_USER_DATA_ROOT carries that root to the runtime, which reads the import through
        it. Naming the cache as SR_FONTDIR would make the runtime refuse the project source, so a
        partial import would drop the slots it does not cover. */
@@ -1971,7 +2048,8 @@ NkResult nk_launch_prepare_session_with_declarations(
         char font_root[NK_MAX_PATH];
         char cand_font[NK_MAX_PATH * 2];
         int fw = -1;
-        if (!nk_platform_get_bundled_files_dir(bundled_root, sizeof(bundled_root))) {
+        if (!nk_platform_get_bundled_files_dir(bundled_root, sizeof(bundled_root)) &&
+            !(session->showcase_package && launch_program_folder(bundled_root, sizeof(bundled_root)))) {
             bundled_root[0] = '\0';
         }
         if (nk_launch_project_font_root(asset_root, bundled_root, font_root, sizeof(font_root))) {
@@ -2091,6 +2169,14 @@ NkResult nk_launch_prepare_session_with_declarations(
             snprintf(session->memstick_root, sizeof(session->memstick_root), "%s", paths.stick);
         } else {
             session->shared_stick_saves[0] = '\0';
+            /* Windows gives no real path of a folder that this account may not open, so a saves
+               folder of somebody else stops the start here and not at the stick's lock (#5988). */
+            if (nk_memstick_layout_resolve_paths(&paths) && nk_memstick_saves_denied(&paths)) {
+                snprintf(session->last_error, sizeof(session->last_error),
+                         "SAVES_FOLDER_NOT_WRITABLE");
+                nk_title_catalog_snapshot_release(&title_snapshot);
+                return NK_ERROR_IO;
+            }
         }
     } else if (session->memstick_root[0] == 0) {
         char saves_root[NK_MAX_PATH];
@@ -2663,6 +2749,13 @@ static bool launch_stick_writable(const NkMemstickPaths *paths) {
            (!nk_platform_dir_exists(savedata) || dir_takes_a_file(savedata));
 }
 
+/* The record can't be read, or the lock file not opened: the saves folder is where to look when
+   that is because it belongs to somebody else (#5988). */
+static void launch_stick_refuse_io(NkLaunchSession *session, const NkMemstickPaths *paths) {
+    snprintf(session->last_error, sizeof(session->last_error), "%s",
+             nk_memstick_saves_denied(paths) ? "SAVES_FOLDER_NOT_WRITABLE" : "SAVES_LAYOUT_IO");
+}
+
 /* Take the stick lock with no wait, then make the shared stick READY: open or resume the first
    move, plan it when it has not begun, copy it in bounded steps and promote it. */
 static bool launch_stick_acquire(NkLaunchSession *session, const NkMemstickPaths *paths) {
@@ -2679,7 +2772,8 @@ static bool launch_stick_acquire(NkLaunchSession *session, const NkMemstickPaths
                              existing.state == NK_MEMSTICK_STATE_MOVING);
     nk_memstick_layout_free(&existing);
     if (read != NK_MEMSTICK_LAYOUT_ABSENT && read != NK_MEMSTICK_LAYOUT_OK) {
-        launch_stick_keep_codes(session->last_error);
+        if (read == NK_MEMSTICK_LAYOUT_IO) launch_stick_refuse_io(session, paths);
+        else launch_stick_keep_codes(session->last_error);
         return false;
     }
     session->last_error[0] = '\0';
@@ -2687,7 +2781,7 @@ static bool launch_stick_acquire(NkLaunchSession *session, const NkMemstickPaths
         /* Only another holder is "in use": a lock file that cannot be opened is the saves
            folder's own failure. */
         if (session->shared_stick_lock.failure != NK_FILE_LOCK_HELD) {
-            snprintf(session->last_error, sizeof(session->last_error), "SAVES_LAYOUT_IO");
+            launch_stick_refuse_io(session, paths);
             return false;
         }
         char title[NK_MAX_TITLE_LEN];
@@ -2745,6 +2839,7 @@ static void launch_stick_give_back(NkLaunchSession *session) {
         nk_memstick_layout_paths(session->shared_stick_saves, &paths) &&
         !nk_platform_path_missing(paths.owner))
         (void)nk_remove_utf8(paths.owner);
+    nk_platform_file_lock_drop(&session->play_lock);
     nk_platform_file_lock_drop(&session->shared_stick_lock);
 }
 
@@ -3453,6 +3548,13 @@ static bool launch_relays_output(NkLaunchSession *session) {
 }
 
 static NkResult launch_start_child(NkLaunchSession *session) {
+    if (nk_platform_external_path_too_long(session->executable_path, false) ||
+        nk_platform_external_path_too_long(session->working_directory, false)) {
+        snprintf(session->last_error, sizeof(session->last_error),
+                 "The path to this game's program is too long. "
+                 "Use a shorter data folder, such as C:\\Nakagawa.");
+        return NK_ERROR_PATH_TOO_LONG;
+    }
     if (!memchr(session->iso_path, '\0', sizeof(session->iso_path))) {
         snprintf(session->last_error, sizeof(session->last_error),
                  "iso_path is not NUL-terminated within its native field.");
@@ -3638,7 +3740,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     }
     snprintf(env_tables, sizeof(env_tables), "PSP_VFPU_TABLES=assets%cvfpu", sep);
 
-    const char *envp[97];
+    const char *envp[98];
     int env_count = 0;
     /* An empty value masks an inherited ISO for staged sessions with no ISO. */
     snprintf(env_iso, sizeof(env_iso), "PSP_ISO=%s", session->iso_path);
@@ -4192,6 +4294,24 @@ static NkResult launch_start_child(NkLaunchSession *session) {
             }
         }
     }
+    /* A build can run during play. Only the launcher publishes the file after exit. */
+    char env_misses[NK_MAX_PATH + 32] = "SR_MISS_SEEDS";
+    session->miss_path[0] = '\0';
+    if (session->learn_from_play) {
+        unsigned long long id;
+        char folder[NK_MAX_PATH], leaf[48];
+        PlayRuns runs = {0};
+        if (nk_launch_play_folder(session->user_data_root, session->disc_id, folder) &&
+            nk_platform_mkdir_p_private(folder) && launch_play_lock(folder, &session->play_lock) &&
+            nk_platform_list_files(folder, launch_count_run, &runs) && runs.count < 8 &&
+            nk_platform_random_bytes(&id, sizeof(id))) {
+            snprintf(leaf, sizeof(leaf), "miss-%016llx.part", id);
+            if (launch_join_path(folder, leaf, session->miss_path, sizeof(session->miss_path)))
+                snprintf(env_misses, sizeof(env_misses), "SR_MISS_SEEDS=%s", session->miss_path);
+        }
+        if (!session->miss_path[0]) fprintf(stderr, "Could not start recording code paths.\n");
+    }
+    envp[env_count++] = env_misses;
     /* Every entry above is one of a fixed set, so this holds by construction; it is checked
        here so a new entry that would overrun the array fails loudly instead. */
     if (env_count >= (int)(sizeof(envp) / sizeof(envp[0]))) {
@@ -4260,16 +4380,17 @@ static NkResult launch_start_child(NkLaunchSession *session) {
             return NK_ERROR_PROCESS_SPAWN;
         }
     }
+    const NkFileLock *lock = session->shared_stick_lock.held ? &session->shared_stick_lock :
+                             session->play_lock.held ? &session->play_lock : NULL;
     bool ok;
     if (relay) {
         ok = nk_platform_spawn_relayed_process(
             session->executable_path, argv, envp, cwd,
-            session->shared_stick_lock.held ? &session->shared_stick_lock : NULL, &relay->pipe,
-            &session->process);
+            lock, &relay->pipe, &session->process);
     } else {
-        ok = session->shared_stick_lock.held
+        ok = lock
             ? nk_platform_spawn_locked_process(session->executable_path, argv, envp, cwd, output,
-                                               &session->shared_stick_lock, &session->process)
+                                               lock, &session->process)
             : nk_platform_spawn_process(session->executable_path, argv, envp, cwd, output,
                                         &session->process);
     }
@@ -4348,6 +4469,8 @@ bool nk_launch_format_input_profile_env(
 
 /* The child is gone: only now may another game or a restore have the stick. */
 static void launch_child_ended(NkLaunchSession *session, int exit_code) {
+    if (session->miss_path[0] && !launch_publish_run(session->miss_path))
+        fprintf(stderr, "Could not save the code path list.\n");
     session->exit_code = exit_code;
     session->is_running = false;
     session->stop_pending = false;

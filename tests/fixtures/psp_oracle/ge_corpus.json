@@ -48,13 +48,23 @@
       ],
       "framebuffer": {"format": "8888", "width": 16, "height": 16, "stride_pixels": 16, "initial_pixel": 0},
       "selected_pixels": [
-        {"x": 0, "y": 0, "pixel_value": null},
-        {"x": 4, "y": 4, "pixel_value": null},
-        {"x": 12, "y": 12, "pixel_value": null}
+        {"x": 0, "y": 0, "pixel_value": 0},
+        {"x": 4, "y": 4, "pixel_value": 255},
+        {"x": 12, "y": 12, "pixel_value": 0}
       ],
-      "framebuffer_sha256": null,
-      "source_tier": null,
-      "evidence_envelope": null
+      "framebuffer_sha256": "e798dcdf500464a5d33008db8083f7fe71c2ed3425c7a18e672ee00e89f4bb38",
+      "source_tier": "PSP_HARDWARE",
+      "evidence_envelope": {
+        "EVIDENCE_CLASS": "PSP_HARDWARE",
+        "ACCEPTANCE_ELIGIBLE": true,
+        "CASE_ID": "solid-triangle-8888-v1",
+        "CONSOLE_MODEL": "PSP-3000",
+        "FW": "6.6.1",
+        "BOOT_NUMBER": 265,
+        "SOURCE_COMMIT": "b553caffde2e8d7b3ebca42bf1677771cc37ccc4",
+        "BINARY_SHA256": "adaeed78841aaafec770ea1e6f54e0b089c777bc4b1fe4d36e8cde21ec4a8249",
+        "RESULT_RECORD": "https://github.com/Jstar269/Nakagawa-Recomp/issues/343#issuecomment-7289343145"
+      }
     }
   ],
   "probe_runs": [

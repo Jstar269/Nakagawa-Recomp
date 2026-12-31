@@ -95,13 +95,13 @@ SITE_TRANSFORMS = frozenset({
 
 # Transforms of a guest_memory_code_hook package (contract section 10.8, "Next layer"): they act
 # on guest memory after a call returns, never on a frame-rate constant, so a timing package may
-# not use them and a code-hook package may use nothing else.
+# not use them and a code hook may use nothing else in its top-level sites.
 CODE_HOOK_TRANSFORMS = frozenset({
     "clip_x_widen",
 })
 
-# Ace parts (contract section 9.8): per-title items of the Ace tier that a timing package carries
-# beside its 60 Hz sites. Each part is gated at run time by its own SR_ACE key, never by
+# Ace parts (contract section 9.8) go in a timing or code-hook package.
+# Each part is gated at run time by its own SR_ACE key, never by
 # SR_EXPERIMENTAL_60HZ. Their transforms are a set of their own, disjoint from SITE_TRANSFORMS,
 # so a 60 Hz transform in ace_parts, or an ace_parts transform in sites, refuses by construction.
 ACE_PART_NAMES = frozenset({"load", "soft_shadows"})
@@ -889,6 +889,7 @@ def validate_package(data: Any) -> dict[str, Any]:
 
     # Validate timing / frame-rate rescale fields (fail-closed consistency)
     code_hook = category == "guest_memory_code_hook"
+    ace_hook = code_hook and "ace_parts" in data
     if present_timing_keys:
         if category != "timing_frame_presentation" and not code_hook:
             fail(
@@ -897,9 +898,12 @@ def validate_package(data: Any) -> dict[str, Any]:
                 f"'timing_frame_presentation' or 'guest_memory_code_hook', got {quoted(category)}",
             )
         if code_hook:
-            # A code-hook package pins the executable and lists its sites; it has no frame-rate
-            # state, so no RNG policy, update boundary or data rewrite.
-            extra = sorted(present_timing_keys - {"game_version", "executable_sha256", "sites", "data_files"})
+            # Only load waits need a boundary at the game's own rate (section 9.8).
+            allowed = {"game_version", "executable_sha256", "sites", "ace_parts" if ace_hook else "data_files"}
+            parts = data.get("ace_parts")
+            if isinstance(parts, dict) and "load" in parts:
+                allowed.add("update_boundary")
+            extra = sorted(present_timing_keys - allowed)
             if extra:
                 fail("category", f"Fields {extra} are not valid for category 'guest_memory_code_hook'")
         required_keys = (("game_version", "executable_sha256", "sites") if code_hook
@@ -919,6 +923,9 @@ def validate_package(data: Any) -> dict[str, Any]:
             fail("game_version", "game_version must not have leading or trailing whitespace")
         if not GAME_VERSION_RE.match(game_ver):
             fail("game_version", f"game_version {quoted(game_ver)} does not match required pattern")
+        if ace_hook and not DISC_VERSION_RE.fullmatch(game_ver):
+            fail("game_version", "An Ace package must give the exact version of the disc, such as 1.01 "
+                                 "(DISC_VERSION in the disc's PARAM.SFO).")
 
         # Validate executable_sha256
         exe_sha = data["executable_sha256"]
@@ -966,7 +973,7 @@ def validate_package(data: Any) -> dict[str, Any]:
             if FILE_PATCH_CAPABILITY not in seen_caps:
                 fail("capabilities", "a package of file patches must name the capability "
                                      f"{FILE_PATCH_CAPABILITY!r}")
-        elif not sites and (code_hook or "data_sites" not in data):
+        elif not sites and not ace_hook and "data_sites" not in data:
             fail("sites", "sites array must contain at least 1 site")
         if not code_hook:
             if not sites and rng_mode != "unmodified":
@@ -1123,7 +1130,7 @@ def _validate_ace_parts(data: Mapping[str, Any], site_ids: set[str]) -> None:
     if unknown_parts:
         fail("ace_parts", f"Unknown ace part {keys_shown(unknown_parts)}; must be one of {sorted(ACE_PART_NAMES)}")
     if "load" in parts:
-        if not data["sites"]:
+        if data["category"] == "timing_frame_presentation" and not data["sites"]:
             fail("ace_parts.load", "data-only timing packages cannot declare load instruction sites")
         if "update_boundary" not in data:
             # The boundary marks the logic update's function, which no skipped wait may pace.
@@ -2679,6 +2686,9 @@ def _validate_published_package(data: dict[str, Any]) -> dict[str, Any]:
         fail("digest_scheme", f"digest_scheme must be {PUBLISHED_DIGEST_SCHEME!r}, got {shown(data['digest_scheme'])}")
 
     declaration = validate_package({k: v for k, v in data.items() if k not in PUBLISHED_KEYS})
+    ace_hook = declaration["category"] == "guest_memory_code_hook" and "ace_parts" in declaration
+    if ace_hook and declaration["game_version"] != data["disc_version"]:
+        fail("disc_version", "disc_version and game_version must be the same in an Ace package.")
     if is_file_patch_package(declaration):
         fail("data_files", "a package of file patches has no published form yet (section 9.6.1)")
     if "executable_sha256" not in declaration:
@@ -2697,7 +2707,8 @@ def _validate_published_package(data: dict[str, Any]) -> dict[str, Any]:
         fail("tier", f"a {declaration['tier']} package is an authoring start and is never published")
 
     site_map = data["site_map"]
-    if not isinstance(site_map, dict) or not site_map:
+    # A shadows-only hook names no symbol. The exact name check below still applies.
+    if not isinstance(site_map, dict) or (not site_map and not ace_hook):
         fail("site_map", "site_map must be a non-empty object of symbolic name -> address")
     alignments = _published_alignments(declaration)
     # Two names may share an address (the decomp's name and a site's own): that publishes no other address.
@@ -6199,9 +6210,10 @@ def _executable_view(path: Path) -> tuple[dict[int, int], dict[int, int], list[i
 
 
 VBLANK_HZ = 60000.0 / 1001.0
-RATE_EVENT_KINDS = ("count", "change", "lcg")
+RATE_EVENT_KINDS = ("count", "change", "lcg", "reseed")
 RATE_MIN_EVENTS = 20
 RATE_Z = 2.576  # two-sided 99 %
+RATE_BLOCK_SECONDS = 10.0  # game time per block, to measure how unevenly an event comes (section 9.7, item 3)
 RATE_SLOWED_BELOW = 57.0  # the runtime's ENHANCEMENT_LOGIC_SLOWED threshold (section 9.5, item 4)
 RATE_MIN_COVERAGE = 0.9   # the shorter run must cover this share of the longer run's game time
 
@@ -6211,8 +6223,9 @@ def parse_rate_event(spec: str) -> dict[str, Any]:
 
     ``count`` sums the increases of a counter column, ``change`` counts the samples whose value
     differs from the previous one, and ``lcg`` counts the steps a linear congruential generator
-    ``x' = (A*x + C) mod 2**BITS`` (BITS 32 unless given) took between two samples. ``RATIO`` is
-    the expected enhanced/stock rate per game second (1 unless given).
+    ``x' = (A*x + C) mod 2**BITS`` (BITS 32 unless given) took between two samples. ``reseed``
+    takes the same generator and counts the samples no steps of it join: the game set a new seed.
+    ``RATIO`` is the expected enhanced/stock rate per game second (1 unless given).
     """
     body, _, ratio_text = spec.partition("=")
     parts = body.split(":")
@@ -6222,7 +6235,7 @@ def parse_rate_event(spec: str) -> dict[str, Any]:
     event: dict[str, Any] = {"kind": parts[0], "column": parts[1], "spec": spec}
     try:
         event["ratio"] = float(ratio_text) if ratio_text else 1.0
-        if parts[0] == "lcg":
+        if parts[0] in ("lcg", "reseed"):
             if len(parts) not in (4, 5):
                 raise ValueError
             event["a"], event["c"] = int(parts[2], 0), int(parts[3], 0)
@@ -6233,7 +6246,7 @@ def parse_rate_event(spec: str) -> dict[str, Any]:
             raise ValueError
     except ValueError:
         raise EnhancementPackageError(
-            f"--event {spec!r}: lcg takes lcg:COLUMN:A:C[:BITS]; count and change take KIND:COLUMN; "
+            f"--event {spec!r}: lcg and reseed take KIND:COLUMN:A:C[:BITS]; count and change take KIND:COLUMN; "
             "RATIO is a number") from None
     if not math.isfinite(event["ratio"]) or event["ratio"] <= 0:
         raise EnhancementPackageError(f"--event {spec!r}: the expected ratio must be a positive number")
@@ -6297,7 +6310,8 @@ def measure_rates(rows: Sequence[Mapping[str, str]], *, updates: str, nominal_hz
     def bucket(name: str) -> dict[str, Any]:
         if name not in phases:
             phases[name] = {"vblanks": 0, "updates": 0, "events": dict.fromkeys(specs, 0),
-                            "event_updates": dict.fromkeys(specs, 0), "unresolved": dict.fromkeys(specs, 0)}
+                            "event_updates": dict.fromkeys(specs, 0), "unresolved": dict.fromkeys(specs, 0),
+                            "blocks": {spec: {} for spec in specs}}
         return phases[name]
 
     def number(index: int, column: str) -> int:
@@ -6326,6 +6340,7 @@ def measure_rates(rows: Sequence[Mapping[str, str]], *, updates: str, nominal_hz
 
     empty = dict.fromkeys(specs, 0)
     per_second: dict[int, int] = {}
+    done = 0  # updates of the run so far
     for i, j in zip(kept, kept[1:], strict=False):
         prev, cur = rows[i], rows[j]
         b = bucket(prev[phase] if phase else "all")
@@ -6334,24 +6349,33 @@ def measure_rates(rows: Sequence[Mapping[str, str]], *, updates: str, nominal_hz
         b["updates"] += du
         second = int(number(j, "vblank") / VBLANK_HZ)
         per_second[second] = per_second.get(second, 0) + du
+        block = int(done / (RATE_BLOCK_SECONDS * nominal_hz))
+        done += du
         for e in events:
             spec, column = e["spec"], e["column"]
             if not prev[column] or not cur[column]:
                 empty[spec] += 1
                 continue
-            b["event_updates"][spec] += du
+            n = 0
             if e["kind"] == "change":
-                b["events"][spec] += prev[column] != cur[column]
-                continue
-            x, y = number(i, column), number(j, column)
-            if e["kind"] == "count":
-                b["events"][spec] += max(0, y - x)
+                n = int(prev[column] != cur[column])
             else:
-                steps = _lcg_steps(e["a"], e["c"], e["bits"], x, y, lcg_limit)
-                if steps is None:
-                    b["unresolved"][spec] += 1
+                x, y = number(i, column), number(j, column)
+                if e["kind"] == "count":
+                    n = max(0, y - x)
                 else:
-                    b["events"][spec] += steps
+                    steps = _lcg_steps(e["a"], e["c"], e["bits"], x, y, lcg_limit)
+                    if e["kind"] == "reseed":
+                        n = int(steps is None)
+                    elif steps is None:
+                        b["unresolved"][spec] += 1
+                    else:
+                        n = steps
+            b["events"][spec] += n
+            b["event_updates"][spec] += du
+            count = b["blocks"][spec].setdefault(block, [0, 0])
+            count[0] += n
+            count[1] += du
     for b in phases.values():
         _derive_rates(b, nominal_hz)
     return {"nominal_hz": nominal_hz, "phases": phases, "duplicate_rows": duplicates, "empty_steps": empty,
@@ -6365,31 +6389,82 @@ def _derive_rates(b: dict[str, Any], nominal_hz: float) -> None:
     b["updates_per_second"] = b["updates"] / b["seconds"] if b["seconds"] else 0.0
 
 
-def compare_event_rate(n_stock: int, t_stock: float, n_enh: int, t_enh: float, ratio: float) -> dict[str, Any]:
+def rate_spread(blocks: Mapping[int, Sequence[int]]) -> float:
+    """How much more a count varies from block to block of game time than independent events would.
+
+    ``blocks`` holds [events, updates] pairs. The result is the chi-square of the counts against one
+    even rate, per degree of freedom, and at least 1: events that come at regular times vary less,
+    which narrows nothing.
+    """
+    used = [(n, updates) for n, updates in blocks.values() if updates]
+    events = sum(n for n, _ in used)
+    if len(used) < 2 or not events:
+        return 1.0
+    rate = events / sum(updates for _, updates in used)
+    return max(1.0, sum((n - rate * u) ** 2 / (rate * u) for n, u in used) / (len(used) - 1))
+
+
+def spread_exceeds(stock: Mapping[int, Sequence[int]], enhanced: Mapping[int, Sequence[int]], allowed: float) -> bool:
+    """Whether the enhanced run's spread is above ``allowed`` by more than chance gives with this many blocks (99 %)."""
+    variance = 0.0
+    for blocks, spread in ((stock, rate_spread(stock)), (enhanced, allowed)):
+        used = [n for n, updates in blocks.values() if updates]
+        if len(used) < 2 or not sum(used):
+            return False
+        variance += 2 / (len(used) - 1) + spread / sum(used)
+    return rate_spread(enhanced) > allowed * math.exp(RATE_Z * math.sqrt(variance))
+
+
+def compare_event_rate(n_stock: int, t_stock: float, n_enh: int, t_enh: float, ratio: float,
+                       spread_stock: float = 1.0) -> dict[str, Any]:
     """Compare two event counts over game time against an expected rate ratio.
 
     Given both counts, the enhanced share of the events is binomial with p = R*t2 / (t1 + R*t2) for
     the true ratio R; the 99 % Wilson interval of that share gives an interval for R. The verdict is
     PASS when the expected ratio lies inside it, FAIL when it does not, and NOT_JUDGED with fewer
     than RATE_MIN_EVENTS events or no game time on one side: a rare event is not a pass.
+
+    Events that come in bursts say less than as many independent ones. ``spread_stock`` (rate_spread
+    of the stock run) gives the variance of its count in units of the count. The same bursts with
+    ``ratio`` times the events exceed 1 by ``ratio`` times as much, and the enhanced run is allowed
+    that and no more: where it is less even, the package may be the cause (#1732). The interval and
+    the minimum take the two counts as that many times fewer events. When only this wider interval
+    holds the expected ratio, it must stay clear of half and twice that ratio. One that reaches them
+    could not have found a rate that wrong, so the event is NOT_JUDGED. With enough events, a ratio in the
+    plain interval is a PASS either way, and ``clear`` says whether the run could have found it.
     """
-    total = n_stock + n_enh
-    result: dict[str, Any] = {"stock": n_stock, "enhanced": n_enh, "expected_ratio": ratio}
-    if total < RATE_MIN_EVENTS or t_stock <= 0 or t_enh <= 0:
-        result.update(verdict="NOT_JUDGED", ratio=None, low=None, high=None)
+    total: float = n_stock + n_enh
+    spread_enh = 1 + ratio * (spread_stock - 1)
+    spread = ((spread_stock * n_enh + spread_enh * n_stock) / total if n_stock and n_enh
+              else max(spread_stock, spread_enh))
+    result: dict[str, Any] = {"stock": n_stock, "enhanced": n_enh, "expected_ratio": ratio, "spread": spread}
+    if total / spread < RATE_MIN_EVENTS or t_stock <= 0 or t_enh <= 0:
+        result.update(verdict="NOT_JUDGED", ratio=None, low=None, high=None, plain_low=None, plain_high=None, clear=False)
         return result
     p = n_enh / total
     z2 = RATE_Z * RATE_Z
-    centre = (p + z2 / (2 * total)) / (1 + z2 / total)
-    half = RATE_Z * math.sqrt(p * (1 - p) / total + z2 / (4 * total * total)) / (1 + z2 / total)
     scale = t_stock / t_enh
 
     def to_ratio(share: float) -> float:
         return math.inf if share >= 1.0 else share / (1.0 - share) * scale
 
-    low, high = to_ratio(max(0.0, centre - half)), to_ratio(min(1.0, centre + half))
+    def interval(events: float) -> tuple[float, float]:
+        centre = (p + z2 / (2 * events)) / (1 + z2 / events)
+        half = RATE_Z * math.sqrt(p * (1 - p) / events + z2 / (4 * events * events)) / (1 + z2 / events)
+        return to_ratio(max(0.0, centre - half)), to_ratio(min(1.0, centre + half))
+
+    low, high = interval(total / spread)
+    plain_low, plain_high = interval(total)
+    clear = ratio / 2 < low <= high < ratio * 2
+    if not low <= ratio <= high:
+        verdict = "FAIL"
+    elif plain_low <= ratio <= plain_high or clear:
+        verdict = "PASS"
+    else:
+        verdict = "NOT_JUDGED"
     measured = (n_enh / t_enh) / (n_stock / t_stock) if n_stock else math.inf
-    result.update(ratio=measured, low=low, high=high, verdict="PASS" if low <= ratio <= high else "FAIL")
+    result.update(ratio=measured, low=low, high=high, plain_low=plain_low, plain_high=plain_high, clear=clear,
+                  verdict=verdict)
     return result
 
 
@@ -6404,16 +6479,24 @@ def compare_rates(stock: Mapping[str, Any], enhanced: Mapping[str, Any],
     def total(run: Mapping[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {"vblanks": 0, "updates": 0, "events": {e["spec"]: 0 for e in events},
                                "event_updates": {e["spec"]: 0 for e in events},
-                               "unresolved": {e["spec"]: 0 for e in events}}
+                               "unresolved": {e["spec"]: 0 for e in events},
+                               "blocks": {e["spec"]: {} for e in events}}
         for b in run["phases"].values():
             for k in ("vblanks", "updates"):
                 out[k] += b[k]
             for key in ("events", "event_updates", "unresolved"):
                 for spec in out[key]:
                     out[key][spec] += b[key][spec]
+            for spec, blocks in out["blocks"].items():
+                for block, (n, updates) in b["blocks"][spec].items():
+                    merged = blocks.setdefault(block, [0, 0])
+                    merged[0] += n
+                    merged[1] += updates
         _derive_rates(out, run["nominal_hz"])
         return out
 
+    # The steps a generator can't join are judged as reseeds when the caller names them as such.
+    reseeded = {(e["column"], e["a"], e["c"], e["bits"]) for e in events if e["kind"] == "reseed"}
     names = sorted(set(stock["phases"]) | set(enhanced["phases"]), key=lambda n: (len(n), n))
     whole_stock, whole_enh = total(stock), total(enhanced)
     rows = [("all", whole_stock, whole_enh)]
@@ -6437,17 +6520,23 @@ def compare_rates(stock: Mapping[str, Any], enhanced: Mapping[str, Any],
             entry["logic"] = "SLOWED" if e["updates_per_second"] < RATE_SLOWED_BELOW else "OK"
         for ev in events:
             spec = ev["spec"]
+            spread_stock = rate_spread(s["blocks"][spec]) if s else 1.0
             cmp = compare_event_rate(s["events"][spec] if s else 0, s["event_game_seconds"][spec] if s else 0.0,
                                      e["events"][spec] if e else 0, e["event_game_seconds"][spec] if e else 0.0,
-                                     ev["ratio"])
+                                     ev["ratio"], spread_stock)
             cmp["event"] = spec
+            # Reported, never judged: the right number of events at the wrong times.
+            cmp["enhanced_spread"] = rate_spread(e["blocks"][spec]) if e else 1.0
+            cmp["allowed_spread"] = 1 + ev["ratio"] * (spread_stock - 1)
+            cmp["uneven"] = spread_exceeds(s["blocks"][spec] if s else {}, e["blocks"][spec] if e else {}, cmp["allowed_spread"])
             cmp["unresolved"] = (s["unresolved"][spec] if s else 0) + (e["unresolved"][spec] if e else 0)
             entry["events"].append(cmp)
             if cmp["verdict"] == "FAIL":
                 report["failures"] += 1
                 report["failed_phases"].append(f"{name} {spec}")
             if name == "all":
-                report["unresolved"] += cmp["unresolved"]
+                if ev["kind"] != "lcg" or (ev["column"], ev["a"], ev["c"], ev["bits"]) not in reseeded:
+                    report["unresolved"] += cmp["unresolved"]
             elif cmp["verdict"] == "NOT_JUDGED" and ((s and s["updates"]) or (e and e["updates"])):
                 report["unjudged_phases"].append(f"{name} {spec}")
         report["phases"].append(entry)
@@ -6458,6 +6547,22 @@ def _fmt(value: float | None, digits: int = 2) -> str:
     if value is None:
         return "-"
     return "inf" if math.isinf(value) else f"{value:.{digits}f}"
+
+
+def _rate_notes(c: Mapping[str, Any]) -> str:
+    """What stands behind an event's verdict: how uneven the events come, and what the run can't rule out."""
+    notes = ""
+    if c["spread"] > 1:
+        notes += f", spread {c['spread']:.1f}"
+        if c["plain_low"] is not None:
+            notes += f" (99 % {_fmt(c['plain_low'])}..{_fmt(c['plain_high'])} without it)"
+    if c["uneven"]:
+        notes += f", the enhanced run's own spread is {c['enhanced_spread']:.1f} where {c['allowed_spread']:.1f} is expected"
+    if c["verdict"] == "PASS" and not c["clear"]:
+        notes += ", too few events to rule out half or twice the rate"
+    if c["unresolved"]:
+        notes += f", {c['unresolved']} lcg step(s) unresolved"
+    return notes
 
 
 def _rates_main(args: argparse.Namespace) -> int:
@@ -6480,7 +6585,7 @@ def _rates_main(args: argparse.Namespace) -> int:
         for c in p["events"]:
             print(f"  {c['event']}: {c['stock']} stock, {c['enhanced']} enhanced; enhanced/stock per game second "
                   f"{_fmt(c['ratio'])} (99 % {_fmt(c['low'])}..{_fmt(c['high'])}, expected {c['expected_ratio']:g})"
-                  f" {c['verdict']}" + (f", {c['unresolved']} lcg step(s) unresolved" if c["unresolved"] else ""))
+                  f" {c['verdict']}{_rate_notes(c)}")
     for label, run in (("stock", stock), ("enhanced", enhanced)):
         print(f"{label} updates per second: " + " ".join(str(v) for v in run["per_second"]))
         empty = ", ".join(f"{spec} {n}" for spec, n in run["empty_steps"].items() if n)

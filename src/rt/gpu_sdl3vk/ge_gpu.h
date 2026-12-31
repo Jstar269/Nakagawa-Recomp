@@ -198,6 +198,22 @@ typedef struct GeGpuCpuProfileStats {
     unsigned long long append_merges;
 } GeGpuCpuProfileStats;
 
+/* The PSP windows for which the Vulkan tests allow a difference in a native colour field.
+ * Shared with the Authentic start log (#6092). All other windows in these tests must match. */
+#define GR_VK_DIVERGENT_MAX_DELTA 2u
+static const char *const k_gr_vk_divergent[] = {
+    "b-sa-isa", "b-dc-sc", "b-idc-isc", "b-da-ida", "b-sub-sa-fix", "b-rsub-sa-isa",
+    "tf-mod-rgb", "tf-mod-rgb-x2", "tf-mod-rgba", "tf-mod-rgba-x2", "tf-dec-rgba",
+    "tf-dec-rgba-x2", "tf-bld-rgb", "tf-bld-rgb-x2", "tf-bld-rgba", "tf-bld-rgba-x2",
+    "tf-mod-rgba-1", "tfa-mod-rgba", "tfa-bld-rgba", "tfa-add-rgba",
+};
+static const char *const k_gf_vk_near[] = {
+    "sp-one",      /* the highlight times the texture: 1 off */
+};
+static const char *const k_dxt_vk_near[] = {
+    "al-dxt1", "al-dxt3", "al-dxt5-a", "al-dxt5-b",
+};
+
 /* Why a primitive left the Vulkan batch model for ge.c's software rasterizer. psp.frag runs the
  * color test; COLOR_TEST names only the color-test draws whose colour psp.frag cannot reproduce exactly
  * (ge_gpu.c color_test_colour_inexact), and the exact ones ge.c draws after them in the same
@@ -355,6 +371,10 @@ int gegpu_selftest_twin_refusal_check(int mode, const char *event_path);
 /* After gegpu_shutdown, or the init-fail run's gegpu_init: how many of the objects the init's steps
  * made, and of the cached and retired textures, are still held (0: all were released). */
 int gegpu_selftest_init_left(void);
+/* While a draw is being recorded: how many draws the render pass of its interlock run (#2109)
+ * already holds, -1 when the pass is not one. The coherence selftest asks from the validation
+ * layer's callback, which runs inside the call that records the draw (#6076). */
+int gegpu_selftest_interlock_pass_draws(void);
 /* Ace Mode's texture filtering (src/rt/ace.h): the anisotropy level the renderer uses (0 in an
  * authentic run), the anisotropic samplers it has made, and its texture descriptor pool's
  * size. Invariant A2: an authentic run makes none and keeps one set per cache entry, the

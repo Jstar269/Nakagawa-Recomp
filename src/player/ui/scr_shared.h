@@ -178,7 +178,9 @@ typedef struct {
 /* RetroAchievements (#1316) on Settings > Online and developer: the switch, the reason it is
    missing where sign-in cannot be stored, and the account row's name, spelled out in full. */
 #define SCR_ACHIEVEMENTS_SENTENCE NK_UI_STR(SHARED_ACHIEVEMENTS_DESCRIPTION)
-#define SCR_ACHIEVEMENTS_UNAVAILABLE_SENTENCE NK_UI_STR(SHARED_ACHIEVEMENTS_CREDENTIALS_UNAVAILABLE)
+#define SCR_ACHIEVEMENTS_UNAVAILABLE_SENTENCE(host) \
+    ((host) == NK_HOST_WINDOWS ? NK_UI_STR(SHARED_ACHIEVEMENTS_CREDENTIALS_UNAVAILABLE) \
+                               : NK_UI_STR(SHARED_ACHIEVEMENTS_SIGN_IN_UNAVAILABLE))
 #define SCR_ACHIEVEMENTS_ACCOUNT_NAME NK_UI_STR(SHARED_ACHIEVEMENTS_ACCOUNT_NAME)
 /* The two hosts its consent card names: the bridge's own (src/core/nk_achievements.h), so the
    card can never name a host the client does not use, or miss one it does. */

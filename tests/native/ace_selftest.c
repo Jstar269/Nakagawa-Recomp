@@ -88,6 +88,8 @@ static void cell_parse(void) {
     CHECK(ace_parse("v1;twin=on;tess=off;sas=off;smooth=off;wide=off;notice=off;readout=on;text=off;af=0",
                     &c, why, sizeof(why)) == 1 && c.on && c.af == 0 && c.readout == 1 && c.twin == 1,
           "keys in any order");
+    CHECK(ace_parse("v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=match;sas=off;tess=off;twin=off",
+                    &c, why, sizeof(why)) && c.smooth == ACE_SMOOTH_MATCH, "display rate (%s)", why);
     CHECK(ace_parse("off", &c, why, sizeof(why)) == 1 && c.on == 0, "off is valid and off");
     /* #2055: tier names the run (Enhanced or Ace); a line without it is an Enhanced run. */
     CHECK(ace_parse("v1;af=16;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off", &c, why,
@@ -739,7 +741,7 @@ static void cell_parse(void) {
         { "v1;af=;text=on;readout=off;notice=on;wide=off;smooth=off", "field is not key=value" },
         { "v1;af=16;text=on;readout=off;notice=on;wide=Fill;smooth=off;sas=off;tess=off;twin=off", "bad value" },
         { "v1;af=16;text=on;readout=off;notice=on;wide=stretch;smooth=off;sas=off;tess=off;twin=off", "bad value" },
-        { "v1;af=16;text=on;readout=off;notice=on;wide=off;smooth=match", "this smooth mode is not part of this build" },
+        { "v1;af=16;text=on;readout=off;notice=on;wide=off;smooth=match;smooth=x2", "duplicate key" },
         { "v1;tier=boost;af=16;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off", "bad value" },
         { "v1;tier=ace;af=16;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off;tier=ace",
           "duplicate key" },
@@ -1039,9 +1041,6 @@ static void cell_switch(void) {
         CHECK(n > 0u && n == strlen(longest), "the longest line is computed from every key (%s)", longest);
         CHECK(n < (size_t)ACE_SPEC_MAX, "the longest line (%u characters) fits ACE_SPEC_MAX (%d)",
               (unsigned)n, ACE_SPEC_MAX);
-        /* smooth=match is a word the parser knows that this build refuses (ACE_HAS_SMOOTH_MATCH
-           is 0), so the line is parsed with smooth=off in its place: every other key keeps its
-           longest value, and each must be one the parser takes. */
         const char *match = strstr(longest, ";smooth=match");
         CHECK(match != NULL, "the longest line carries smooth=match (%s)", longest);
         if (match && n < (size_t)ACE_SPEC_MAX) {
@@ -3667,12 +3666,15 @@ static void cell_pace(void) {
         ace_pace_flip(&u, 1, ACE_RATE_K2, 1, 200u);
         CHECK(ace_pace_take(&u) == ACE_SHOW_BETWEEN && u.unpaired == 1u, "untake: in-betweens did not resume");
     }
-    /* Every other class shows its frames as they come and keeps a copy. */
+    /* Only Match display also accepts a steady 60 FPS source (contract 10.5). */
     static const AceRate others[] = { ACE_RATE_NONE, ACE_RATE_K1, ACE_RATE_K3, ACE_RATE_K4,
                                       ACE_RATE_STATIC, ACE_RATE_VARIABLE };
     for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
-        ace_pace_flip(&p, 1, others[i], 1, 400u);
-        CHECK(ace_pace_take(&p) == ACE_SHOW_KEEP, "class %d is not interpolated", (int)others[i]);
+        ace_pace_flip(&p, 1, others[i], ACE_SMOOTH_X2, 400u);
+        CHECK(ace_pace_take(&p) == ACE_SHOW_KEEP, "x2 keeps class %d", (int)others[i]);
+        ace_pace_flip(&p, 1, others[i], ACE_SMOOTH_MATCH, 400u);
+        CHECK(ace_pace_take(&p) == (others[i] == ACE_RATE_K1 ? ACE_SHOW_BETWEEN : ACE_SHOW_KEEP),
+              "match class %d", (int)others[i]);
     }
     /* A second flip of an unchanged frame is no new frame: there is nothing to make. */
     ace_pace_flip(&p, 0, ACE_RATE_K2, 1, 500u);

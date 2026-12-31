@@ -1,6 +1,6 @@
 {
   "compiler": {
-    "name": "glslc.EXE",
+    "name": "glslc.exe",
     "options": [
       "--target-env=vulkan1.1"
     ],
@@ -32,11 +32,14 @@
         "SR_DST_INTERLOCK"
       ],
       "embedded": "psp_frag_rmw.inc",
-      "embedded_sha256": "fcedd22d59bab550ce597eb9262f6f4e3bad132f7a50503e9aaa2b9e16e2b388",
+      "embedded_sha256": "c1827f04cdd4759f25c71d9893388bc105513ffad8e4a15ac93ec0ca5b4c213d",
+      "options": [
+        "-O"
+      ],
       "source": "shaders/psp.frag",
       "source_sha256": "01bdaf0c1f92fc796abae9fd1e4c6e367bd09bb34fb33c8217415548f2c19412",
-      "spirv_bytes": 115896,
-      "spirv_sha256": "901049d74009e54297ad60355195806a135c22b947cc3bda9d2158c0010bf14f",
+      "spirv_bytes": 100964,
+      "spirv_sha256": "16f7effaa364acc1c597bdc849626a5ceae2a6d2f5e89dcb3fa41fc4a782fd54",
       "stage": "frag"
     },
     {
@@ -59,11 +62,11 @@
     },
     {
       "embedded": "ace_compose_comp.inc",
-      "embedded_sha256": "dedd20fc7fe95a3541757aa0809590f0bc6c87764c8c52907f2e09c7a802e2d0",
+      "embedded_sha256": "79bc85528800abfd17d2abcc0ed078180567d32a6ca23a8c5229a5160953e944",
       "source": "shaders/ace_compose.comp",
-      "source_sha256": "f17b7a976f50a0c190b59513fde1f945eadd28d2895fad7e2b09faea1178dc9b",
-      "spirv_bytes": 14660,
-      "spirv_sha256": "caf0c02b61f2a6f4510bc7f5265f9f87ba74d76b076eb7700d2b12f12db7b28a",
+      "source_sha256": "9bc7be50e0619c10069039f8c1a31bfc04bfdcde0e5453caea945c803d49dac0",
+      "spirv_bytes": 15572,
+      "spirv_sha256": "dbee8277819e38540613042c09f0f9de7b69d7f576ee15f551b9bdccf22bae9c",
       "stage": "comp"
     },
     {

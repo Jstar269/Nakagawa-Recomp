@@ -106,6 +106,7 @@ enum {
     PLAYER_UI_TEST_ACTION_WAIT_ONLINE_CHECK,
     PLAYER_UI_TEST_ACTION_PAD_DOWN_TO,
     PLAYER_UI_TEST_ACTION_KEY_UP_TO,
+    PLAYER_UI_TEST_ACTION_WAIT_READY,
 };
 
 #define UI_TEST_MAX_PACKAGE_STATUS_THREAD_CREATE_FAILURES 8
@@ -159,7 +160,11 @@ typedef struct PlayerUiTest {
     int frame;
     bool waiting_for_time;       /* WAIT_MS */
     bool waiting_for_time_only;  /* WAIT_ONLY_MS */
+    bool wait_deadline_seen;     /* WAIT_MS has latched wait_build_check_round */
     int wait_late_frame;         /* the last frame in which a WAIT_MS had late work, or -1 */
+    uint64_t wait_build_check_round; /* latest package-check round seen at WAIT_MS deadline */
+    uint64_t build_check_round;      /* running package-check round, or 0 */
+    uint64_t package_status_round;   /* latest package-check round started */
     bool build_check_runs, player_count_runs;   /* player_ui_test_note_work */
     /* WAIT_OUTDATED_SCAN: until the outdated-games scan has been applied, with the time and
        frame it began, for its report */
@@ -176,6 +181,7 @@ typedef struct PlayerUiTest {
     bool waiting_for_news;
     NkNewsState wait_news_target;
     bool waiting_for_layout;     /* WAIT_LAID_OUT: until a frame after it is laid out */
+    bool waiting_for_ready;      /* WAIT_READY: until every final button drawn accepts a press */
     /* WAIT_DISC_CHECK: until no disc check runs or waits and a frame after the last one
        ended is laid out; wait_layout_frame is the frame count when one last ran */
     bool waiting_for_disc_check;
@@ -251,7 +257,8 @@ bool player_ui_test_fail_remove_thread_create(void);
 void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *window, bool *running,
                                 bool background_pending);
 /* Every frame, before the script's step: the work that a WAIT_MS also waits for. */
-void player_ui_test_note_work(PlayerUiTest *t, bool build_check_runs, bool player_count_runs);
+void player_ui_test_note_work(PlayerUiTest *t, uint64_t build_check_round,
+                              uint64_t package_status_round, bool player_count_runs);
 void player_ui_test_event_handled(PlayerUiTest *t, const SDL_Event *event);
 void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window, PlayerApp *app);
 void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app, SDL_Renderer *renderer,
@@ -286,8 +293,8 @@ void player_ui_test_report_post_build_validation(int status, const char *reason,
 void player_ui_test_report_post_build_transition(PlayerApp *app, const char *disc_id,
                                                  int current_index);
 void player_ui_test_hold_disc_check(void);
-/* NK_UI_TEST_BUILD_DISC_HOLD=1: the disc check before a build stays in its first read, as on a
-   drive that does not answer, until RELEASE_BUILD_DISC. Cancel does not end it. */
+/* NK_UI_TEST_BUILD_DISC_HOLD=<ms>: the disc check before a build stays in its first read, as on a
+   drive that does not answer, until RELEASE_BUILD_DISC and that much longer. Cancel does not end it. */
 void player_ui_test_hold_build_disc_check(void);
 /* Before each removal's thread starts: a release belongs to one removal. */
 void player_ui_test_begin_removal(void);
@@ -425,9 +432,10 @@ static inline void player_ui_test_report_update_phase(const PlayerUiTest *t,
 static inline const char *player_ui_test_report_data_root(void) { return NULL; }
 static inline bool player_ui_test_fail_report_thread_create(void) { return false; }
 static inline bool player_ui_test_fail_remove_thread_create(void) { return false; }
-static inline void player_ui_test_note_work(PlayerUiTest *t, bool build_check_runs,
+static inline void player_ui_test_note_work(PlayerUiTest *t, uint64_t build_check_round,
+                                            uint64_t package_status_round,
                                             bool player_count_runs) {
-    (void)t; (void)build_check_runs; (void)player_count_runs;
+    (void)t; (void)build_check_round; (void)package_status_round; (void)player_count_runs;
 }
 static inline void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app,
                                               SDL_Window *window, bool *running,

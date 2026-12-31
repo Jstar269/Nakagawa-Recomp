@@ -46,6 +46,8 @@ static const GUID L_MF_MT_DEFAULT_STRIDE= {0x644b4e48,0x1e02,0x4516,{0xb0,0xeb,0
 /* UINT32 on an output sample, 1 when the decoder found the picture damaged (Windows 8 and later). */
 static const GUID L_MFSampleExtension_FrameCorruption = {0xb4dd4a8c,0x0beb,0x44c4,{0x8b,0x75,0xb0,0x2b,0x91,0x3b,0x04,0xf0}};
 static const GUID L_MF_LOW_LATENCY      = {0x9c27891a,0xed7a,0x40e1,{0x88,0xe8,0xb2,0x27,0x27,0xa0,0x24,0xee}};
+/* CODECAPI_AVDecNumWorkerThreads (Windows 8 and later). */
+static const GUID L_MF_DEC_WORKERS      = {0x9561c3e8,0xea9e,0x4435,{0x9b,0x1e,0xa9,0x3e,0x69,0x18,0x94,0xd8}};
 
 #ifndef MF_E_TRANSFORM_NEED_MORE_INPUT
 #define MF_E_TRANSFORM_NEED_MORE_INPUT ((HRESULT)0xC00D6D72L)
@@ -332,6 +334,10 @@ static int dec_open(Dec *d) {
     IMFAttributes *at = NULL;
     if (SUCCEEDED(IMFTransform_GetAttributes(d->xf, &at)) && at) {
         IMFAttributes_SetUINT32(at, &L_MF_LOW_LATENCY, 1);
+        /* One worker, which decodes a PSP picture in a few ms. With the decoder's own number of them a unit's picture
+         * can be ready only after it was asked for, up to 17 ms late on a busy PC, and the movie goes on without it
+         * (#6215). A decoder that doesn't know the attribute keeps its own number. */
+        IMFAttributes_SetUINT32(at, &L_MF_DEC_WORKERS, 1);
         IMFAttributes_Release(at);
     }
     IMFMediaType *mt = NULL;

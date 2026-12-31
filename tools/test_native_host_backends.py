@@ -1144,7 +1144,8 @@ class NativeHostExitSourceTests(unittest.TestCase):
                  "static SrPauseFrame gui_pause_quit(void) {",
                  "int gui_stop_requested(void) {",
                  "static void gui_graphics_restart(void) {",
-                 "static void gui_renderer_lost_check(void) {")
+                 "static void gui_renderer_lost_check(void) {",
+                 "static uint64_t gui_match_pump(uint64_t now) {")
         # A quit site that moves to another function takes this check with it.
         definition = ""
         for line in gui.splitlines():
@@ -1166,7 +1167,8 @@ class NativeHostExitSourceTests(unittest.TestCase):
         # frame (poll, present) and leave (poll), its Quit to library (#1159), the pause's own
         # quit helper, and the named stop of a renderer that turned terminal (#3741), after
         # either of its two stop lines (a lost device, or a display it cannot use, #4545); and a
-        # start the player closed while it waited for the window's surface (#5500).
+        # start the player closed while it waited for the window's surface (#5500). A held picture
+        # shown again between two of the game's own (#5196).
         sites = {"if (!sdl3vk_poll()) gui_quit_request();": 2,
                  "GUI_RENDERER_LOST_BOUNDARY);\n    }\n    gui_quit_request();\n}": 1,
                  "if (msg.message == WM_QUIT) { gui_quit_request(); continue; }": 1,
@@ -1174,6 +1176,7 @@ class NativeHostExitSourceTests(unittest.TestCase):
                  "if (cpu_result == 0) gui_quit_request();": 1,
                  "if (back == 0) gui_quit_request();": 1,
                  "if (result == 0) gui_quit_request();": 1,
+                 "if (!result) gui_quit_request();": 1,
                  "if (!sdl3vk_poll()) return gui_pause_quit();": 1,
                  "if (presented == 0) return gui_pause_quit();": 1,
                  "gui_quit_request();\n        if (!gui_stop_requested()) s_pause_resume = 1;": 1,

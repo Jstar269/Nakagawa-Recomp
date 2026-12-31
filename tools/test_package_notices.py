@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -659,6 +660,15 @@ class TestPackageNotices(unittest.TestCase):
             with self.subTest(workflow=workflow.name):
                 self.assertNotIn(package_notices.LOCAL_BUILD_ENV, workflow.read_text(encoding="utf-8"))
 
+    def test_binary_import_scan_reads_a_program_linked_by_gnu_ld(self) -> None:
+        """Its import directory is as long as the import section, not a multiple of 20 bytes, and the scan
+        refused such a file when no objdump was there: 118 of the 139 programs and DLLs of the build tools."""
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(
+                package_notices.shutil, "which", return_value=None):
+            program = Path(temp) / "gcc.exe"
+            program.write_bytes(synthetic_pe("libgcc_s_seh-1.dll", "KERNEL32.dll"))
+            self.assertEqual(package_notices.get_binary_imports(program), ["KERNEL32.dll", "libgcc_s_seh-1.dll"])
+
     def test_binary_import_scan_refuses_unparsable_pe_but_accepts_no_import_pe(self) -> None:
         invalid = {
             "non-PE bytes": b"synthetic non-PE executable",
@@ -822,6 +832,22 @@ class TestPackageNotices(unittest.TestCase):
         self.assertIn("unknown (built without git metadata)", clean)
         self.assertNotIn("Tag:", clean)
         self.assertNotIn("local changes", clean)
+
+    def test_source_reference_names_a_version_tag_and_never_the_moving_nightly(self) -> None:
+        # `nightly` moves every night (#5104): a package that named it would soon point at other source.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+
+            def git(*arguments: str) -> None:
+                subprocess.run(["git", "-C", temporary, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                "-c", "commit.gpgsign=false", *arguments], check=True, capture_output=True)
+
+            git("init", "-q")
+            git("commit", "-q", "--allow-empty", "-m", "test")
+            for tag, named in (("nightly", None), ("v9.8.7", "v9.8.7")):
+                with self.subTest(tag=tag):
+                    git("update-ref", f"refs/tags/{tag}", "HEAD")
+                    self.assertEqual(package_notices.source_reference(root)["tag"], named)
 
     def test_package_licence_statements_name_the_gpl3_only_parts(self) -> None:
         """The project-output row and the package texts do not call the whole package
@@ -1109,6 +1135,28 @@ class TestPackageNotices(unittest.TestCase):
 
 
 
+def synthetic_pe(*imports: str) -> bytes:
+    """A minimal PE32+ image that imports the named DLLs, a stand-in for a program or a DLL of the build tools.
+    Its import directory is as long as the whole import section, the way GNU ld records it."""
+    rva, raw = 0x1000, 0x200
+    descriptors, names = b"", b""
+    for name in imports:
+        descriptors += struct.pack("<IIIII", 1, 0, 0, rva + 20 * (len(imports) + 1) + len(names), 1)
+        names += name.encode("ascii") + b"\0"
+    section = descriptors + bytes(20) + names + b"lookup tables"
+    image = bytearray(raw)
+    image[:2] = b"MZ"
+    struct.pack_into("<I", image, 0x3C, 64)
+    image[64:68] = b"PE\0\0"
+    struct.pack_into("<HHIIIHH", image, 68, 0x8664, 1, 0, 0, 0, 240, 0x22)
+    struct.pack_into("<H", image, 88, 0x20B)
+    struct.pack_into("<I", image, 88 + 108, 16)
+    if imports:
+        struct.pack_into("<II", image, 88 + 112 + 8, rva, len(section))
+    struct.pack_into("<8sIIII", image, 88 + 240, b".idata", len(section), rva, len(section), raw)
+    return bytes(image) + section
+
+
 def _no_import_pe() -> bytes:
     """A minimal PE image with an empty import table: a synthetic stand-in for a DLL."""
     image = bytearray(88 + 224)
@@ -1148,7 +1196,7 @@ class BundledPrerequisiteNoticesTests(unittest.TestCase):
             ".BUILDINFO": b"format = 2\n",
             ".MTREE": b"synthetic mtree\n",
             f"ucrt64/bin/{self.DLL}": self.dll_bytes,
-            "ucrt64/bin/gcc.exe": b"synthetic gcc stand-in\n",
+            "ucrt64/bin/gcc.exe": synthetic_pe(self.DLL),
         }
         # The package's licence files, with the recorded text the drift check expects.
         record = package_notices.load_component_inventory()["native"]["dlls"][self.DLL]
@@ -1288,14 +1336,14 @@ class BundledPrerequisiteNoticesTests(unittest.TestCase):
         for field, value in (("version", "1.18-1"), ("name", "mingw-w64-ucrt-x86_64-zlib")):
             with self.subTest(field=field):
                 bundle = self.stage_bundle()
-                verify_bundle(self.manifest, bundle)
+                verify_bundle(self.manifest, bundle, required_files=())
 
                 def change(installed, field=field, value=value):
                     installed[self.PACKAGE]["package"][field] = value
 
                 self.edit_record(bundle, change)
                 with self.assertRaises(PrerequisiteFetchError) as ctx:
-                    verify_bundle(self.manifest, bundle)
+                    verify_bundle(self.manifest, bundle, required_files=())
                 self.assertIn(f"the package record of {self.PACKAGE} does not name the pinned package",
                               str(ctx.exception))
 
@@ -1339,7 +1387,7 @@ class BundledPrerequisiteNoticesTests(unittest.TestCase):
         record_path.write_text(json.dumps(record), encoding="utf-8")
 
         with self.assertRaises(PrerequisiteFetchError) as ctx:
-            verify_bundle(self.manifest, bundle)
+            verify_bundle(self.manifest, bundle, required_files=())
         self.assertIn(f"msys64/ucrt64/bin/{self.DLL} is not the DLL {self.PACKAGE} installed",
                       str(ctx.exception))
 
@@ -1608,6 +1656,171 @@ class LinuxPackageNoticeTests(unittest.TestCase):
         with self.assertRaisesRegex(PackageRouteError, r"PROJECT_OUTPUT_IS_THIRD_PARTY: libSDL3\.so\.0 named"):
             package_notices.generate_package_notices(
                 self.pkg_dir, repo_root=ROOT, toolchain_root=self.no_toolchain, project_outputs=("libSDL3.so.0",))
+
+
+#: One staging step in a process of its own, as each launcher's build runs it, with made-up DLLs
+#: and with stops at chosen places so that two steps meet in the worst order every time.
+_STAGING_STEP = '''
+import sys
+import time
+from pathlib import Path
+
+tools, package, dlls, marks, role = sys.argv[1:]
+sys.path.insert(0, tools)
+import package_notices
+import stage_runtime_dlls
+
+GRAPH = {"SDL3_ttf.dll": ["SDL3.dll", "libfreetype-6.dll"], "libfreetype-6.dll": ["zlib1.dll"]}
+
+
+def mark(name):
+    (Path(marks) / name).touch()
+
+
+def wait_for(names, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if any((Path(marks) / name).exists() for name in names):
+            return
+        time.sleep(0.01)
+
+
+move = Path.rename
+
+
+def stop_between(self, target):
+    """The first step stops after the old notices are away and before its own are there."""
+    if Path(target).name == "THIRD_PARTY_NOTICES" and Path(target).parent.name == "package":
+        mark("between")
+        if role == "killed":
+            time.sleep(600)
+        wait_for(["second-waits", "second-ended"], 120)
+        # A lock that locks nothing lets the second step end now.
+        wait_for(["second-ended"], 1)
+    return move(self, target)
+
+
+if role in ("first", "killed"):
+    Path.rename = stop_between
+if role == "second":
+    wait_for(["between"], 120)
+    lock = getattr(package_notices, "_sole_writer", None)
+    if lock is not None:
+        def told(folder):
+            mark("second-waits")
+            return lock(folder)
+        package_notices._sole_writer = told
+try:
+    stage_runtime_dlls.stage_runtime_dlls(
+        Path(package), search_dirs=[Path(dlls)], env={}, imports_of=lambda path: GRAPH.get(path.name, []),
+        is_system=lambda name: False, toolchain_root=Path(dlls) / "missing-toolchain",
+        include_ui_fonts=True, refresh=True)
+finally:
+    mark(f"{role}-ended")
+'''
+
+
+class TwoStagingStepsTests(unittest.TestCase):
+    """#6229: the normal launcher and the one for the tests are staged into one folder, by one make
+    call or by two builds in two windows, and each step replaces the same notices."""
+
+    DLLS = ("SDL3.dll", "SDL3_ttf.dll", "libfreetype-6.dll", "zlib1.dll")
+
+    def setUp(self) -> None:
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        self.tmp = Path(tmpdir.name).resolve()
+        self.dlls = self.tmp / "dlls"
+        self.dlls.mkdir()
+        for name in self.DLLS:
+            (self.dlls / name).write_bytes(b"MZ\0\0synthetic-" + name.encode() * 50_000)
+
+    def _folder(self, name: str) -> Path:
+        package = self.tmp / name / "package"
+        package.mkdir(parents=True)
+        for launcher in ("nakagawa_player.exe", "nakagawa_player_ui_test.exe"):
+            (package / launcher).write_bytes(b"MZ\0\0synthetic launcher")
+        return package
+
+    def _start(self, package: str | Path, marks: Path, role: str) -> subprocess.Popen[str]:
+        marks.mkdir(exist_ok=True)
+        step = subprocess.Popen(
+            [sys.executable, "-B", "-c", _STAGING_STEP, str(ROOT / "tools"), str(package), str(self.dlls),
+             str(marks), role],
+            cwd=self.tmp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+            errors="replace")
+
+        def stop() -> None:
+            if step.poll() is None:
+                step.kill()
+            if step.stdout is not None and not step.stdout.closed:
+                step.communicate()
+
+        self.addCleanup(stop)
+        return step
+
+    def _ends_well(self, step: subprocess.Popen[str], what: str) -> None:
+        output, _ = step.communicate(timeout=300)
+        self.assertEqual(step.returncode, 0, f"{what} failed:\n{output}")
+
+    def _wait_for(self, mark: Path, step: subprocess.Popen[str]) -> None:
+        end = time.monotonic() + 120
+        while not mark.exists():
+            if step.poll() is not None:
+                self.fail(f"the step ended and never came to {mark.name!r}:\n{step.communicate()[0]}")
+            if time.monotonic() > end:
+                self.fail(f"the step did not come to {mark.name!r} in two minutes")
+            time.sleep(0.01)
+
+    def _tree(self, package: Path) -> dict[str, str]:
+        return {path.relative_to(package).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in self.tmp.rglob("*") if path.is_relative_to(package) and path.is_file()}
+
+    def _alone(self) -> dict[str, str]:
+        """Every file that one step on its own leaves."""
+        package = self._folder("alone")
+        self._ends_well(self._start(package, self.tmp / "marks-alone", "alone"), "one step alone")
+        tree = self._tree(package)
+        for name in (*self.DLLS, "THIRD_PARTY_NOTICES/index.json", "THIRD_PARTY_NOTICES.txt", "SOURCE.txt",
+                     "RELINK.md", *package_notices.PROJECT_NOTICE_FILES):
+            self.assertIn(name, tree)
+        return tree
+
+    def test_two_steps_on_one_folder_both_end_well(self) -> None:
+        alone = self._alone()
+        package = self._folder("shared")
+        # The first round starts without notices, the others replace the ones of the round before.
+        for number in range(3):
+            with self.subTest(round=number):
+                marks = self.tmp / f"marks-{number}"
+                first = self._start(package, marks, "first")
+                # Make names the folder relative to its own; another window can name it in full.
+                second = self._start(Path("shared") / "package", marks, "second")
+                self._ends_well(first, "the first step")
+                self._ends_well(second, "the second step")
+                self.assertEqual(self._tree(package), alone)
+
+    def test_a_killed_step_blocks_no_other(self) -> None:
+        alone = self._alone()
+        package = self._folder("shared")
+        marks = self.tmp / "marks"
+        killed = self._start(package, marks, "killed")
+        self._wait_for(marks / "between", killed)
+
+        elsewhere = self._folder("elsewhere")
+        self._ends_well(self._start(elsewhere, self.tmp / "marks-elsewhere", "alone"),
+                        "a step on another folder")
+        self.assertEqual(self._tree(elsewhere), alone)
+
+        second = self._start(package, marks, "second")
+        self._wait_for(marks / "second-waits", second)
+        killed.kill()
+        killed.wait(timeout=60)
+        self._ends_well(second, "the step that waited for the killed one")
+        # The killed step can't take its own unfinished copy away.
+        left = {name: digest for name, digest in self._tree(package).items()
+                if not name.startswith(".package-notices-")}
+        self.assertEqual(left, alone)
 
 
 if __name__ == "__main__":

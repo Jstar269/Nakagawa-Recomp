@@ -12,6 +12,9 @@ adds the root ``LICENSE``, ``NOTICE.md`` and ``CREDITS.md``, a ``README.txt`` an
 under one folder named after it. Nothing is installed anywhere: the user unpacks the
 archive into any folder and runs ``./nakagawa-recomp``.
 
+The archive includes SDL3's headers for game builds. ``--check-bin dist/bin`` only checks a
+staged x64 folder: every ELF in it has to run on Ubuntu 22.04 and Debian 12 (#5866).
+
 The launcher checks the system before it starts the player and names what is missing:
 the CPU architecture, the glibc loader and version the bundled files need (read here
 with ``objdump -p``), each library ``ldd`` cannot find, and, as warnings, the Vulkan
@@ -47,6 +50,7 @@ from typing import Callable
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
+import nk_doctor_checks  # noqa: E402
 import stage_install  # noqa: E402
 import stage_runtime_dlls  # noqa: E402
 
@@ -63,7 +67,9 @@ ELF_MACHINES = {62: ("x86_64", "x64"), 183: ("aarch64", "arm64")}
 ARCHIVE_PREFIX = "nakagawa-recomp-portable"
 DEFAULT_OUT_DIR = ROOT / "build" / "linux-portable"
 
-_GLIBC_VERSION = re.compile(r"\bGLIBC_(\d+(?:\.\d+)+)\b")
+# Version definitions shared by Ubuntu 22.04 and Debian 12 on x86-64.
+X64_LIMITS = {"GLIBC": "2.35", "GLIBCXX": "3.4.30", "CXXABI": "1.3.13", "GCC": "12.0.0"}
+_HOST_VERSION = re.compile(r"\b(GLIBC|GLIBCXX|CXXABI|GCC)_([\w.]+)")
 
 
 class PortableError(RuntimeError):
@@ -74,7 +80,7 @@ Runner = Callable[[list[str]], "subprocess.CompletedProcess[str]"]
 
 
 def _run(command: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(command, capture_output=True, text=True, check=False)
+    return subprocess.run(command, capture_output=True, text=True, check=False, env={**os.environ, "LC_ALL": "C"})
 
 
 def _version_key(version: str) -> tuple[int, ...]:
@@ -110,9 +116,10 @@ def elf_facts(path: Path) -> tuple[str, str, str]:
     return uname, arch, interpreter
 
 
-def glibc_needed(files: list[Path], run: Runner = _run) -> str:
-    """The newest ``GLIBC_x.y`` any of ``files`` requires, from ``objdump -p``'s version references."""
+def glibc_needed(files: list[Path], run: Runner = _run, *, bin_dir: Path | None = None) -> str:
+    """Read version references, including loader needs with no import in objdump -T."""
     newest = ""
+    errors: list[str] = []
     for path in files:
         try:
             result = run(["objdump", "-p", str(path)])
@@ -122,16 +129,63 @@ def glibc_needed(files: list[Path], run: Runner = _run) -> str:
         if result.returncode != 0:
             raise PortableError(f"LINUX_PORTABLE_OBJDUMP_FAILED: objdump -p {path.name} exited "
                                 f"{result.returncode}: {result.stderr.strip()}")
-        references = result.stdout.split("Version References:", 1)
-        if len(references) < 2:
-            continue
-        for version in _GLIBC_VERSION.findall(references[1]):
-            if not newest or _version_key(version) > _version_key(newest):
-                newest = version
+        name = path.relative_to(bin_dir).as_posix() if bin_dir else path.name
+        needs: dict[str, str] = {}
+        for family, version in _HOST_VERSION.findall(result.stdout.partition("Version References:")[2]):
+            if not re.fullmatch(r"\d+(?:\.\d+)+", version):
+                errors.append(f"{name}: unsupported {family}_{version}")
+            elif family not in needs or _version_key(version) > _version_key(needs[family]):
+                needs[family] = version
+        if bin_dir is not None:
+            print(f"{name}: " + " ".join(f"{key}_{needs[key]}" for key in X64_LIMITS if key in needs))
+            for key, version in needs.items():
+                if _version_key(version) > _version_key(X64_LIMITS[key]):
+                    errors.append(f"{name} needs {key}_{version} (limit {key}_{X64_LIMITS[key]})")
+        if "GLIBC" in needs and (not newest or _version_key(needs["GLIBC"]) > _version_key(newest)):
+            newest = needs["GLIBC"]
+    if errors:
+        raise PortableError("LINUX_GLIBC_BASELINE_EXCEEDED: " + ", ".join(errors))
     if not newest:
         raise PortableError("LINUX_PORTABLE_GLIBC_UNKNOWN: no bundled file names a GLIBC_ version; "
                             "the player must be linked against glibc")
     return newest
+
+
+def check_bundle(bin_dir: Path, run: Runner = _run) -> str:
+    """Check the x64 player, libraries and nested showcase programs against ``X64_LIMITS``."""
+    files = []
+    try:
+        entries, _ = stage_install._stage_tree(bin_dir)
+        for name, path in entries:
+            with path.open("rb") as stream:
+                if stream.read(4) == b"\x7fELF":
+                    files.append(path)
+                elif ".so." in path.name or path.suffix == ".so":
+                    raise PortableError(f"LINUX_PORTABLE_LIBRARY_NOT_ELF: {name}")
+    except (stage_install.InstallError, OSError) as exc:
+        raise PortableError(f"LINUX_PORTABLE_STAGE_INVALID: {exc}") from exc
+    if bin_dir / PLAYER_NAME not in files:
+        raise PortableError(f"LINUX_PORTABLE_PLAYER_NOT_ELF: expected {bin_dir / PLAYER_NAME}")
+    return glibc_needed(files, run, bin_dir=bin_dir)
+
+
+def _stage_headers(bin_dir: Path) -> None:
+    """Give BUILD GAME the same SDL3 headers as the release bundle."""
+    try:
+        provider = nk_doctor_checks.discover_sdl3_provider()
+        headers = provider.include_dir / "SDL3"
+        if not (headers / "SDL.h").is_file() or not (headers / "SDL_vulkan.h").is_file():
+            raise PortableError(f"LINUX_PORTABLE_HEADERS: missing SDL.h or SDL_vulkan.h in {headers}")
+        if provider.import_lib.read_bytes() != (bin_dir / "libSDL3.so.0").read_bytes():
+            raise PortableError("LINUX_PORTABLE_HEADERS: the SDL3 headers and staged library need the same build")
+        dest = bin_dir / "include" / "SDL3"
+        dest.mkdir(parents=True)
+        for header in headers.glob("*.h"):
+            if header.is_symlink() or not header.is_file():
+                raise PortableError(f"LINUX_PORTABLE_HEADERS: expected a regular file at {header}")
+            shutil.copyfile(header, dest / header.name)
+    except (nk_doctor_checks.Sdl3ProviderError, OSError) as exc:
+        raise PortableError(f"LINUX_PORTABLE_HEADERS: {exc}") from exc
 
 
 def archive_name(commit: str, arch: str) -> str:
@@ -346,8 +400,9 @@ per-user folders (~/.local/share/Nakagawa); create an empty bin/portable.txt to 
 them in bin/data instead. Delete this folder to remove the program.
 
 Games use Vulkan: install your distribution's Vulkan loader and driver (Ubuntu and
-Debian: libvulkan1 and mesa-vulkan-drivers). Building a game for this device still uses
-the system's build tools; a route without a compiler is tracked by #4057.
+Debian: libvulkan1 and mesa-vulkan-drivers). To build a game, install GCC 4.9 or
+newer, GNU Make 4.0 or newer, Vulkan headers and CPython 3.14 or 3.15.
+See source/docs/SETUP.md for the steps.
 
 LICENSE, NOTICE.md and CREDITS.md are the project's; bin/THIRD_PARTY_NOTICES holds
 the bundled libraries' notices and source/ holds the source of this commit.
@@ -429,6 +484,7 @@ def build_portable(player: Path, out_dir: Path, *, repo: Path = ROOT,
         elves = [path for path in sorted(bin_dir.iterdir())
                  if path.is_file() and (path.name == player.name or ".so" in path.name)]
         glibc = glibc_needed(elves, run)
+        _stage_headers(bin_dir)
         launcher = dest / LAUNCHER_NAME
         launcher.write_text(launcher_script(machine=machine, interpreter=interpreter, glibc=glibc),
                             encoding="utf-8", newline="\n")
@@ -470,6 +526,7 @@ def build_portable(player: Path, out_dir: Path, *, repo: Path = ROOT,
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
+    parser.add_argument("--check-bin", type=Path, help="only check a staged Linux x64 bin folder")
     parser.add_argument("--player", type=Path, default=stage_install.default_player_path(False),
                         help="the built player (default: build/nakagawa_player)")
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR,
@@ -478,6 +535,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="the entries' time (default: $SOURCE_DATE_EPOCH, else the commit's time)")
     args = parser.parse_args(argv)
     try:
+        if args.check_bin is not None:
+            check_bundle(args.check_bin)
+            return 0
         summary = build_portable(args.player, args.out_dir, source_date_epoch=args.source_date_epoch)
     except PortableError as exc:
         print(f"linux_portable: FAIL {exc}", file=sys.stderr)

@@ -8,6 +8,7 @@
    saved as it is made. */
 
 #include "player_ui_nk.h"
+#include "nk_adhoc_lan_host.h"
 #include "player_state.h"
 #include "nk_ui_text.h"
 #include "nk_ui_widgets.h"
@@ -110,6 +111,7 @@ static bool settings_online_switch(NkUi *ui, const PlayerUiSettingsModel *model,
 /* The main page's rows: what they share, and what the line above the prompt bar says about
    one of them (#4546). Every row gives its own sentence, so no row can go without one. */
 typedef struct {
+    uint32_t column;
     float row_width;
     float name_width;
     float help_width;       /* the line's own width */
@@ -190,6 +192,29 @@ static const char *settings_held(NkUi *ui, const char *choice) {
     return nk_ui_frame_text(ui, text);
 }
 
+/* GAME ends sooner than LAUNCHER AND SOUND on Android. Down from its last
+   row goes to the action below it, even when the other card still has rows.
+   At larger text sizes the actions can wrap onto another line. */
+static NkUiId settings_below_language(NkUi *ui) {
+    const NkUiId actions[] = {PLAYER_UI_ID_SETTINGS_ONLINE, PLAYER_UI_ID_SETTINGS_NOTICES};
+    NkUiId below = PLAYER_UI_ID_SETTINGS_DONE;
+    NkUiRect language, first;
+    if (!nk_ui_element_rect(ui, PLAYER_UI_ID_LANGUAGE, &language) ||
+        !nk_ui_element_rect(ui, below, &first)) return 0u;
+    const float x = language.x + language.w * 0.5f;
+    float distance = fabsf(first.x + first.w * 0.5f - x);
+    for (size_t i = 0; i < sizeof(actions) / sizeof(actions[0]); ++i) {
+        NkUiRect action;
+        if (!nk_ui_element_rect(ui, actions[i], &action) || fabsf(action.y - first.y) >= 1.0f) break;
+        const float dx = fabsf(action.x + action.w * 0.5f - x);
+        if (dx < distance) {
+            below = actions[i];
+            distance = dx;
+        }
+    }
+    return below;
+}
+
 /* NULL selects a switch. Launcher music can also name an audio problem
    in its state label, and a switch Performance mode holds says so in its. Other values open a page or cycle through choices.
    A switch takes the small button's box, so the page keeps its rows. */
@@ -226,12 +251,13 @@ static bool settings_row(NkUi *ui, uint32_t k, NkUiId button, const char *name,
     }
     /* Left and Right stay in the row, so Right from a GAME row reaches the
        LAUNCHER AND SOUND row beside it (Controls among them), not the top bar. */
-    uint32_t flags = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_GROW | NK_UI_BUTTON_ROW;
+    uint32_t flags = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_GROW | NK_UI_BUTTON_ROW | rows->column;
     pressed = value == NULL || button == PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC ||
                       button == PLAYER_UI_ID_SETTINGS_UI_SOUNDS ||
                       button == PLAYER_UI_ID_SETTINGS_GAME_MUSIC
         ? nk_ui_toggle(ui, button, value, on, flags)
-        : nk_ui_button(ui, button, value, flags);
+        : nk_ui_button_between(ui, button, value, flags, 0u,
+                               button == PLAYER_UI_ID_LANGUAGE ? settings_below_language(ui) : 0u);
     settings_row_help(ui, rows, base, sentence, nk_ui_button_focused(ui, button), pressed);
     access_row(ui, button, name, value, NULL);
     if (button == PLAYER_UI_ID_SETTINGS_RESOLUTION || button == PLAYER_UI_ID_SETTINGS_SCALING) {
@@ -260,7 +286,7 @@ static void settings_level_row(NkUi *ui, uint32_t k, const char *name, const cha
             nk_ui_text_role(ui, base + 2u, name, NK_UI_TYPE_BODY, theme->paper);
             nk_ui_end_container(ui);
         }
-        lowered = nk_ui_button(ui, down, NK_UI_STR(SETTINGS_DECREASE), NK_UI_BUTTON_SMALL);
+        lowered = nk_ui_button(ui, down, NK_UI_STR(SETTINGS_DECREASE), NK_UI_BUTTON_SMALL | rows->column);
         if (lowered) *result = settings_op(down_op);
         access_row(ui, down, name, value, NK_UI_STR(SHARED_ACCESS_DECREASE));
         cell.width = sizing_fixed(52.0f);
@@ -269,7 +295,7 @@ static void settings_level_row(NkUi *ui, uint32_t k, const char *name, const cha
             nk_ui_text_role(ui, text_id, value, NK_UI_TYPE_DATA, theme->paper);
             nk_ui_end_container(ui);
         }
-        raised = nk_ui_button(ui, up, NK_UI_STR(SETTINGS_INCREASE), NK_UI_BUTTON_SMALL);
+        raised = nk_ui_button(ui, up, NK_UI_STR(SETTINGS_INCREASE), NK_UI_BUTTON_SMALL | rows->column);
         if (raised) *result = settings_op(up_op);
         access_row(ui, up, name, value, NK_UI_STR(SHARED_ACCESS_INCREASE));
         nk_ui_focus_changes(ui, down);
@@ -337,6 +363,8 @@ static bool settings_main_heading(const PlayerUiSettingsModel *model, float heig
 static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float width,
                           float height, SettingsRows *rows, PlayerUiAction *result) {
     const NkUiTheme *theme = nk_ui_theme(ui);
+    const bool pc = player_ui_host_is_pc(model->host);
+    const bool launcher = pc || model->launcher_fullscreen_choice;
     float column = width - 2.0f * (width < 900.0f ? NK_UI_GUTTER_NARROW : NK_UI_GUTTER);
     float card;
     float name_width;
@@ -408,6 +436,7 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
     layout = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_4);
     if (nk_ui_begin_container(ui, SET_ID_CARDS, &layout, NULL)) {
         if (nk_ui_card_begin(ui, SET_ID_GAME, sizing_fixed(card), sizing_grow(), NK_UI_SPACE_2)) {
+            rows->column = NK_UI_BUTTON_LEFT_COLUMN;
             nk_ui_eyebrow(ui, SET_ID_TEXT + 0x10u, NK_UI_STR(SETTINGS_GAME));
             if (settings_row(ui, 0u, PLAYER_UI_ID_SETTINGS_RESOLUTION, NK_UI_STR(SETTINGS_RESOLUTION),
                              NK_UI_STR(SETTINGS_HELP_RESOLUTION), resolution, false, rows)) {
@@ -418,7 +447,8 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                              NULL, model->vsync, rows)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_VSYNC);
             }
-            if (settings_row(ui, 3u, PLAYER_UI_ID_SETTINGS_FULLSCREEN, NK_UI_STR(SETTINGS_GAME_FULLSCREEN),
+            if (pc &&
+                settings_row(ui, 3u, PLAYER_UI_ID_SETTINGS_FULLSCREEN, NK_UI_STR(SETTINGS_GAME_FULLSCREEN),
                              NK_UI_STR(SETTINGS_HELP_GAME_FULLSCREEN),
                              NULL, model->fullscreen, rows)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_FULLSCREEN);
@@ -457,7 +487,7 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_PERFORMANCE);
             }
             /* Not on Android, which pauses a game by itself when the app is left. */
-            if (player_ui_host_is_pc(model->host) &&
+            if (pc &&
                 settings_row(ui, 19u, PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND,
                              NK_UI_STR(SETTINGS_PAUSE_IN_BACKGROUND),
                              NK_UI_STR(SETTINGS_HELP_PAUSE_IN_BACKGROUND), NULL,
@@ -473,6 +503,7 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
         }
         if (nk_ui_card_begin(ui, SET_ID_LAUNCHER, sizing_fixed(card), sizing_grow(),
                              NK_UI_SPACE_2)) {
+            rows->column = NK_UI_BUTTON_RIGHT_COLUMN;
             nk_ui_eyebrow(ui, SET_ID_TEXT + 0x20u, NK_UI_STR(SETTINGS_LAUNCHER_AND_SOUND));
             char volume[16];
             snprintf(volume, sizeof(volume), NK_UI_STR(SETTINGS_LEVEL_PERCENT_FORMAT), model->volume);
@@ -481,8 +512,10 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                                PLAYER_UI_ID_SETTINGS_VOLUME_DOWN, PLAYER_UI_ID_SETTINGS_VOLUME_UP,
                                SET_ID_TEXT + 0x11u, PLAYER_UI_SETTINGS_VOLUME_DOWN,
                                PLAYER_UI_SETTINGS_VOLUME_UP, rows, result);
-            if (settings_row(ui, 6u, PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN,
-                             NK_UI_STR(SETTINGS_LAUNCHER_FULLSCREEN_F11),
+            if (launcher &&
+                settings_row(ui, 6u, PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN,
+                             pc ? NK_UI_STR(SETTINGS_LAUNCHER_FULLSCREEN_F11)
+                                : NK_UI_STR(SETTINGS_LAUNCHER_FULLSCREEN),
                              NK_UI_STR(SETTINGS_HELP_LAUNCHER_FULLSCREEN), NULL,
                              model->launcher_fullscreen, rows)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_LAUNCHER_FULLSCREEN);
@@ -503,8 +536,10 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_CONTROLLER);
             }
             if (settings_row(ui, 10u, PLAYER_UI_ID_SETTINGS_UPDATES, NK_UI_STR(SETTINGS_UPDATES),
-                             NK_UI_STR(SETTINGS_HELP_UPDATES),
-                             NK_UI_STR(SETTINGS_CHECK_FOR_UPDATES), false, rows)) {
+                             model->update_check_available ? NK_UI_STR(SETTINGS_HELP_UPDATES)
+                                                           : NK_UI_STR(UPDATE_CHECK_UNSUPPORTED_BODY),
+                             model->update_check_available ? NK_UI_STR(SETTINGS_CHECK_FOR_UPDATES)
+                                                           : NK_UI_STR(SETTINGS_UNAVAILABLE), false, rows)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_CHECK_UPDATES);
             }
             /* Launcher music (#2207), at the card's end so the rows above keep their
@@ -538,7 +573,7 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                                safe_text(model->controller_line, NK_UI_STR(SETTINGS_KEYBOARD_AND_MOUSE)));
                 nk_ui_text(ui, SET_ID_TEXT + 0x21u,
                            nk_ui_text_clamp(ui, line, &text, card - 40.0f, 1), &text);
-                if (model->saves_folder != NULL && model->saves_folder[0] != '\0') {
+                if (pc && model->saves_folder != NULL && model->saves_folder[0] != '\0') {
                     char saves[600];
                     text = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
                     /* A no-break space keeps the folder on the line, so a long
@@ -558,24 +593,24 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
            larger text size sets the two cards' rows unevenly, so position alone could pick
            the row above or below; and a named row is taken even while the page has it
            scrolled away, so a move never leaves the cards for the top bar. */
-        const bool pc = player_ui_host_is_pc(model->host); /* only there Pause in background */
         const NkUiId beside[][2] = {
             {PLAYER_UI_ID_SETTINGS_RESOLUTION, PLAYER_UI_ID_SETTINGS_VOLUME_DOWN},
-            {PLAYER_UI_ID_SETTINGS_VSYNC, PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN},
-            {PLAYER_UI_ID_SETTINGS_FULLSCREEN, PLAYER_UI_ID_SETTINGS_ACCESSIBILITY},
+            {PLAYER_UI_ID_SETTINGS_VSYNC, launcher ? PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN : 0u},
+            {pc ? PLAYER_UI_ID_SETTINGS_FULLSCREEN : 0u, PLAYER_UI_ID_SETTINGS_ACCESSIBILITY},
             {PLAYER_UI_ID_SETTINGS_SCALING, PLAYER_UI_ID_SETTINGS_UI_SOUNDS},
             {PLAYER_UI_ID_SETTINGS_ACE_OPEN, PLAYER_UI_ID_SETTINGS_CONTROLLER},
             {PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP, PLAYER_UI_ID_SETTINGS_UPDATES},
             {PLAYER_UI_ID_SETTINGS_PERFORMANCE, PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC},
-            {pc ? PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND : PLAYER_UI_ID_LANGUAGE,
-             PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_DOWN},
+            {pc ? PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND : 0u, PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_DOWN},
             {PLAYER_UI_ID_LANGUAGE, PLAYER_UI_ID_SETTINGS_GAME_MUSIC},
         };
         size_t rows = sizeof(beside) / sizeof(beside[0]);
-        if (!pc) rows--;
-        for (size_t i = 0u; i < rows; ++i) {
-            nk_ui_focus_beside(ui, beside[i][0], 0u, beside[i][1]);
-            nk_ui_focus_beside(ui, beside[i][1], beside[i][0], 0u);
+        for (size_t i = 0u, j = 0u; i < rows && j < rows; ++i, ++j) {
+            while (i < rows && !beside[i][0]) ++i;
+            while (j < rows && !beside[j][1]) ++j;
+            if (i == rows || j == rows) break;
+            nk_ui_focus_beside(ui, beside[i][0], 0u, beside[j][1]);
+            nk_ui_focus_beside(ui, beside[j][1], beside[i][0], 0u);
         }
     }
     layout = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
@@ -1009,6 +1044,11 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
     }
     const uint32_t installs = NK_UI_BUTTON_PRIMARY |
                               (model->update_install_wait ? NK_UI_BUTTON_DISABLED : 0u);
+    if (!model->update_check_available && (step == PLAYER_UI_UPDATE_IDLE ||
+        (step == PLAYER_UI_UPDATE_FAILED && model->update_failed_step == PLAYER_UI_UPDATE_CHECKING))) {
+        snprintf(lead, sizeof(lead), "%s", NK_UI_STR(UPDATE_CHECK_UNSUPPORTED_BODY));
+        lead_rgba = theme->warning;
+    }
     nk_ui_text_role(ui, FLOW_ID_LEAD, lead, NK_UI_TYPE_BODY_S, lead_rgba);
     if (scr_wizard_box_begin(ui, 0u)) {
         NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, theme->muted);
@@ -1033,6 +1073,11 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                              text_width);
         switch (step) {
             case PLAYER_UI_UPDATE_AVAILABLE:
+                if (device && !asks && model->update_error_message && model->update_error_message[0]) {
+                    settings_update_text(ui, SET_ID_TEXT + 0xD2u, model->update_error_message,
+                                         nk_ui_type(NK_UI_TYPE_BODY_S, theme->warning), text_width);
+                    break;
+                }
                 if (model->update_notes && model->update_notes[0]) {
                     nk_ui_text(ui, SET_ID_TEXT + 0xD1u,
                                nk_ui_text_clamp(ui, model->update_notes, &text, inner - 32.0f, 4),
@@ -1191,7 +1236,7 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
             default:
                 break;
         }
-        if (!busy && !asks &&
+        if (model->update_check_available && !busy && !asks &&
             scr_wizard_switch(ui, PLAYER_UI_ID_UPDATE_AT_START, SET_ID_TEXT + 0xE0u,
                           NK_UI_STR(SETTINGS_CHECK_AT_START),
                           NK_UI_STR(SETTINGS_UPDATE_CHECK_AT_START_EXPLANATION),
@@ -1261,7 +1306,8 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                                      installs)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_INSTALL_UPDATE);
                     }
-                    if (nk_ui_button(ui, PLAYER_UI_ID_UPDATE_CHECK,
+                    if (model->update_check_available &&
+                        nk_ui_button(ui, PLAYER_UI_ID_UPDATE_CHECK,
                                      step == PLAYER_UI_UPDATE_IDLE ? NK_UI_STR(SETTINGS_CHECK_FOR_UPDATES)
                                                                    : NK_UI_STR(SETTINGS_CHECK_AGAIN),
                                      (install_again ? 0u : NK_UI_BUTTON_PRIMARY) | connects)) {
@@ -3451,15 +3497,29 @@ static bool settings_card_scroll(NkUi *ui, NkUiId scroller) {
     return known && state.max_offset > 0.5f;
 }
 
+/* Online and Local play keep the heading and the decision buttons outside this box. */
+static bool settings_play_text_begin(NkUi *ui, float height) {
+    const NkUiId id = PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT;
+    const bool scrolls = settings_card_scroll(ui, id);
+    NkUiLayout box = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), NK_UI_DIALOG_GAP);
+    box.height.max = scr_flow_text_max(ui, id, height, NK_UI_TYPE_BODY_S);
+    box.scroll = true;
+    if (!nk_ui_begin_container(ui, id, &box, NULL)) return false;
+    if (scrolls) {
+        nk_ui_text_role(ui, SET_ID_TEXT + 0x78Du, NK_UI_STR(SETTINGS_CONSENT_SCROLL_HINT),
+                        NK_UI_TYPE_CAPTION, nk_ui_theme(ui)->muted);
+    }
+    return true;
+}
+
 /* Local play's consent card (#4085, Experimental), on Online play's card page and built as its
    card is: it names the exact role and address each time, says what the others receive and
    what the network can see, and is the only way Local play turns on. JOIN ANOTHER DEVICE opens
    the address editor; HOST HERE names this device's next home-network address. */
 static void settings_local_play_card(NkUi *ui, const PlayerUiSettingsModel *model, float inner,
-                                     PlayerUiAction *result) {
+                                     float height, PlayerUiAction *result) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     const NkUiTextStyle line_style = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
-    const bool scrolls = settings_card_scroll(ui, FLOW_ID_CARD);
     char data_line[sizeof(NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_FORMAT)) +
                    sizeof(NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_NO_CROSS_PLAY_FORMAT)) +
                    NK_NICKNAME_MAX_BYTES];
@@ -3475,23 +3535,48 @@ static void settings_local_play_card(NkUi *ui, const PlayerUiSettingsModel *mode
     nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_LOCAL_PLAY), NK_UI_TYPE_TITLE, theme->paper);
     nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_LOCAL_CONSENT_LEAD), NK_UI_TYPE_BODY_S,
                     theme->paper);
+    if (!settings_play_text_begin(ui, height)) return;
     if (scr_wizard_box_begin(ui, 0u)) {
         nk_ui_text_role(ui, SET_ID_TEXT + 0x780u,
                         nk_ui_text_break(ui, safe_text(model->local_play_card_line, ""), &line_style,
                                          inner - 32.0f),
                         NK_UI_TYPE_BODY_S, model->local_play_card_ready ? theme->paper : theme->warning);
-        {
+        if (!model->hosting_room) {
             NkUiLayout pick = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
             if (nk_ui_begin_container(ui, SET_ID_TEXT + 0x790u, &pick, NULL)) {
                 if (nk_ui_button(ui, PLAYER_UI_ID_LOCAL_PLAY_HOST_HERE, NK_UI_STR(SETTINGS_HOST_HERE),
                                  0u)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE);
                 }
-                if (nk_ui_button(ui, PLAYER_UI_ID_LOCAL_PLAY_JOIN,
-                                 NK_UI_STR(SETTINGS_JOIN_ANOTHER_DEVICE), 0u)) {
+                if (nk_ui_button_between(ui, PLAYER_UI_ID_LOCAL_PLAY_JOIN,
+                                         NK_UI_STR(SETTINGS_JOIN_ANOTHER_DEVICE), 0u,
+                                         0u, PLAYER_UI_ID_DISCOVER)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_LOCAL_PLAY_JOIN);
                 }
                 nk_ui_end_container(ui);
+            }
+        }
+        const NkLanDiscovery *d = model->discovery;
+        nk_ui_text_role(ui, SET_ID_TEXT + 0x791u,
+                        model->hosting_room ? NK_UI_STR(SETTINGS_ROOM_SHOW_DETAIL)
+                                            : NK_UI_STR(SETTINGS_ROOM_FIND_DETAIL),
+                        NK_UI_TYPE_BODY_S, theme->paper);
+        if (!model->hosting_room)
+            nk_ui_text_role(ui, SET_ID_TEXT + 0x78Fu, NK_UI_STR(SETTINGS_ROOM_FIND_HOSTS),
+                            NK_UI_TYPE_BODY_S, theme->paper);
+        if (nk_ui_button(ui, PLAYER_UI_ID_DISCOVER, model->hosting_room ? NK_UI_STR(SETTINGS_ROOM_SHOW)
+                                                                      : NK_UI_STR(SETTINGS_ROOM_FIND),
+                         d && d->open ? NK_UI_BUTTON_DISABLED : 0u))
+            *result = settings_op(PLAYER_UI_SETTINGS_DISCOVER);
+        if (model->discovery_status)
+            nk_ui_text_role(ui, SET_ID_TEXT + 0x792u, model->discovery_status, NK_UI_TYPE_BODY_S, theme->info);
+        for (unsigned i = 0; d && i < d->count; i++) {
+            nk_ui_text_role(ui, SET_ID_TEXT + 0x793u + i,
+                            nk_ui_text_break(ui, d->rooms[i].label, &line_style, inner - 32.0f),
+                            NK_UI_TYPE_BODY_S, theme->paper);
+            if (nk_ui_button(ui, PLAYER_UI_ID_ROOM_FIRST + i, d->rooms[i].address, 0u)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_PICK_ROOM);
+                result->choice_index = (int)i;
             }
         }
         nk_ui_text_role(ui, SET_ID_TEXT + 0x782u, data_line, NK_UI_TYPE_BODY_S, theme->paper);
@@ -3499,26 +3584,26 @@ static void settings_local_play_card(NkUi *ui, const PlayerUiSettingsModel *mode
                         NK_UI_TYPE_BODY_S, theme->paper);
         nk_ui_text_role(ui, SET_ID_TEXT + 0x788u, NK_UI_STR(SETTINGS_LOCAL_CONSENT_PAUSE),
                         NK_UI_TYPE_BODY_S, theme->paper);
-        nk_ui_text_role(ui, SET_ID_TEXT + 0x78Cu,
+        if (!model->hosting_room)
+            nk_ui_text_role(ui, SET_ID_TEXT + 0x78Cu,
                         model->local_play_card_already_on ? NK_UI_STR(SETTINGS_LOCAL_CONSENT_ALREADY_ON)
                                                           : NK_UI_STR(SETTINGS_LOCAL_CONSENT_OPT_IN),
                         NK_UI_TYPE_BODY_S, theme->paper);
         nk_ui_end_container(ui);
     }
-    if (scrolls) {
-        nk_ui_text_role(ui, SET_ID_TEXT + 0x78Du, NK_UI_STR(SETTINGS_CONSENT_SCROLL_HINT),
-                        NK_UI_TYPE_CAPTION, theme->muted);
-    }
+    nk_ui_end_container(ui); /* consent text */
     if (scr_flow_foot(ui)) {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
         row.padding_top = NK_UI_SPACE_1;
         if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-            if (nk_ui_button(ui, PLAYER_UI_ID_ONLINE_PLAY_TURN_ON, NK_UI_STR(SETTINGS_TURN_ON),
+            if (!model->hosting_room &&
+                nk_ui_button(ui, PLAYER_UI_ID_ONLINE_PLAY_TURN_ON, NK_UI_STR(SETTINGS_TURN_ON),
                              NK_UI_BUTTON_PRIMARY |
                                  (model->local_play_card_ready ? 0u : NK_UI_BUTTON_DISABLED))) {
                 *result = settings_op(PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON);
             }
-            if (nk_ui_button(ui, PLAYER_UI_ID_ONLINE_PLAY_NOT_NOW, NK_UI_STR(SETTINGS_NOT_NOW), 0u)) {
+            if (nk_ui_button(ui, PLAYER_UI_ID_ONLINE_PLAY_NOT_NOW,
+                             model->hosting_room ? NK_UI_STR(SETTINGS_BACK) : NK_UI_STR(SETTINGS_NOT_NOW), 0u)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_ONLINE_PLAY_NOT_NOW);
             }
             nk_ui_end_container(ui);
@@ -3532,7 +3617,7 @@ static void settings_local_play_card(NkUi *ui, const PlayerUiSettingsModel *mode
    past rows the box has clipped away, and a move down must reach each row in turn. `after` is
    the control under the last row (Developer log while it shows, else BACK). */
 typedef struct {
-    NkUiId order[16];   /* at most 14 rows are on the page together */
+    NkUiId order[16];   /* at most 15 rows are on the page together */
     size_t count;
     NkUiId after;
 } SettingsOnlineNav;
@@ -3587,8 +3672,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(SETTINGS_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(SETTINGS_SELECT)},
         {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(SETTINGS_BACK_TO_SETTINGS)}
     };
-    /* The notices opened from About, and the factory reset's second question, go back one step,
-       not to Settings. */
+    /* Nested pages go back one step (player_go_back). */
     static const NkUiPromptItem step_prompts[] = {
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(SETTINGS_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(SETTINGS_SELECT)},
         {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(SETTINGS_BACK)}
@@ -3610,7 +3694,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         : model->page == PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_CARD
             ? PLAYER_UI_ID_ACHIEVEMENTS_CONSENT_TEXT
         : model->page == PLAYER_UI_SETTINGS_PAGE_STEAM_ART ? PLAYER_UI_ID_STEAM_ART_CONSENT_TEXT
-        : model->page == PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_CARD && !model->local_play_card
+        : model->page == PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_CARD
             ? PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT : 0u;
     /* Enhanced, the picker and a licence text size a list of their own to the window; every
        other page keeps its buttons in the card's foot. */
@@ -3772,7 +3856,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                     : NK_UI_STR(SETTINGS_UNAVAILABLE),
                 model->achievements_available
                     ? SCR_ACHIEVEMENTS_SENTENCE
-                    : SCR_ACHIEVEMENTS_UNAVAILABLE_SENTENCE};
+                    : SCR_ACHIEVEMENTS_UNAVAILABLE_SENTENCE(model->host)};
             if (model->achievements_enabled) {
                 rows[row_count++] = (WizardRow){SCR_ACHIEVEMENTS_ACCOUNT_NAME, account_value,
                                                 account_sentence};
@@ -3802,6 +3886,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
                 nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_CROSS_PLAY;
                 nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE;
+                if (model->hosting_room) nav.order[nav.count++] = PLAYER_UI_ID_ROOM_DETAILS;
                 if (cover_art_row) nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_COVER_ART;
                 if (steam_art_row) nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_STEAM_ART;
                 if (news_row) nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_NEWS;
@@ -3883,6 +3968,13 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                   model->local_play, false, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY);
             }
+            if (model->hosting_room) {
+                column.down = settings_online_down(&nav, PLAYER_UI_ID_ROOM_DETAILS);
+                if (scr_wizard_value(ui, PLAYER_UI_ID_ROOM_DETAILS, SET_ID_TEXT + 0x79Cu,
+                                     NK_UI_STR(SETTINGS_LOCAL_PLAY), NK_UI_STR(SETTINGS_ROOM_DETAILS),
+                                     "", false, inner - 32.0f, &column))
+                    *result = settings_op(PLAYER_UI_SETTINGS_ROOM_DETAILS);
+            }
             column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_COVER_ART);
             if (cover_art_row &&
                 settings_online_switch(ui, model, PLAYER_UI_ID_SETTINGS_COVER_ART, SET_ID_TEXT + 0xB8u,
@@ -3938,7 +4030,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 (void)scr_wizard_value_state(
                     ui, PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS, SET_ID_TEXT + 0xF0u,
                     NK_UI_STR(SETTINGS_ACHIEVEMENTS), NK_UI_STR(SETTINGS_UNAVAILABLE),
-                    SCR_ACHIEVEMENTS_UNAVAILABLE_SENTENCE,
+                    SCR_ACHIEVEMENTS_UNAVAILABLE_SENTENCE(model->host),
                     false, true, false, inner - 32.0f, &column);
             }
             column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT);
@@ -4392,7 +4484,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
     }
     case PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_CARD: {
         if (model->local_play_card) {
-            settings_local_play_card(ui, model, inner, result);
+            settings_local_play_card(ui, model, inner, height, result);
             break;
         }
         /* The consent card (owner's wording of 2026-11-19 and 2026-11-20): it names the exact
@@ -4401,16 +4493,9 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                          sizeof(NK_UI_STR(SETTINGS_ONLINE_CONSENT_EXACT_HOST_AND_PORTS_FORMAT)) + 10u];
         char nickname_line[160];
         const char *server = safe_text(model->online_play_card_server, NK_ADHOC_DEFAULT_SERVER);
-        const NkUiId consent_text = PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT;
-        const bool scrolls = settings_card_scroll(ui, consent_text);
         bool compact;
         const NkUiTextStyle eyebrow_style = nk_ui_type(NK_UI_TYPE_EYEBROW, 0u);
         const NkUiTextStyle line_style = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
-        NkUiLayout text_box = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
-                                          NK_UI_DIALOG_GAP);
-        text_box.height.max = scr_flow_text_max(ui, consent_text, height,
-                                                NK_UI_TYPE_BODY_S);
-        text_box.scroll = true;
         {
             /* Exactly what the runtime contacts: the host and both ports, as the model read
                them with the runtime's own parser (player_ui_nk.c), the defaults written out. */
@@ -4456,14 +4541,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         if (!compact) {
             settings_online_play_card_sees(ui, server_line, &line_style, inner, theme->paper);
         }
-        if (!nk_ui_begin_container(ui, consent_text, &text_box, NULL)) break;
-        /* In the box, as on RetroAchievements' card, so it adds nothing to the card's height
-           once the box is as small as it may be. */
-        if (scrolls) {
-            nk_ui_text_role(ui, SET_ID_TEXT + 0x78Du,
-                            NK_UI_STR(SETTINGS_CONSENT_SCROLL_HINT),
-                            NK_UI_TYPE_CAPTION, theme->muted);
-        }
+        if (!settings_play_text_begin(ui, height)) break;
         if (scr_wizard_box_begin(ui, 0u)) {
             /* Never both (player_app_online_play_turn_on): said first, and only to a player who
                has Local play on (#5842). */
@@ -5268,7 +5346,13 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         }
         break;
     }
-    case PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE:
+    case PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE: {
+        const bool pc = player_ui_host_is_pc(model->host);
+        const NkUiId last_cache = model->go_offline ? PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS
+                                                    : PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART;
+        const NkUiId after_cache = pc ? PLAYER_UI_ID_DISC_LIST_IMPORT : PLAYER_UI_ID_SETTINGS_BACK;
+        const NkUiId last = !pc ? last_cache : model->disc_list_imported
+            ? PLAYER_UI_ID_DISC_LIST_RESET : PLAYER_UI_ID_DISC_LIST_IMPORT;
         /* #1306: the shared library switch, its clear button and tool removal. */
         scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_SECTION), theme->accent_dark);
         nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_BUILD_TOOLS_AND_CACHE), NK_UI_TYPE_TITLE,
@@ -5318,10 +5402,11 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 *result = settings_op(PLAYER_UI_SETTINGS_CLEAR_SHARED_LIBRARIES);
             }
             if (settings_storage_row(ui, SET_ID_TEXT + 0xCDu, PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS,
-                                     NK_UI_STR(SETTINGS_TOOLS_SIZE_FORMAT),
+                                     model->tools_packed ? NK_UI_STR(SETTINGS_TOOLS_SIZE_UNPACKED_FORMAT)
+                                                         : NK_UI_STR(SETTINGS_TOOLS_SIZE_FORMAT),
                                      model->tools_size, NK_UI_STR(SETTINGS_REMOVE_BUILD_TOOLS), 0u,
                                      PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES,
-                                     model->go_offline ? PLAYER_UI_ID_SETTINGS_BACK
+                                     model->go_offline ? after_cache
                                                        : PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART,
                                      NULL, 0.0f)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_REMOVE_TOOLS);
@@ -5331,7 +5416,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                      model->cover_art_cache_size, NK_UI_STR(SETTINGS_REFRESH_COVER_ART),
                                      model->go_offline ? NK_UI_BUTTON_DISABLED : 0u,
                                      PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS,
-                                     PLAYER_UI_ID_SETTINGS_BACK, NULL, 0.0f)) {
+                                     after_cache, NULL, 0.0f)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_REFRESH_COVER_ART);
             }
             if (model->notice != NULL && model->notice[0] != '\0') {
@@ -5343,6 +5428,41 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 nk_ui_text(ui, SET_ID_TEXT + 0xCCu,
                            nk_ui_text_break(ui, model->notice, &text, inner - 32.0f), &text);
             }
+            if (pc) {
+                const float width = inner - 32.0f;
+                if (model->disc_list_count) {
+                    char summary[256];
+                    snprintf(summary, sizeof(summary), NK_UI_STR(SETTINGS_DISC_SUMMARY),
+                             model->disc_list_imported ? NK_UI_STR(SETTINGS_DISC_IMPORTED)
+                                                       : NK_UI_STR(SETTINGS_DISC_BUNDLED),
+                             safe_text(model->disc_list_date, NK_UI_STR(SETTINGS_UNKNOWN)),
+                             model->disc_list_count);
+                    settings_update_text(ui, SET_ID_TEXT + 0x230u, summary,
+                                         nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper), width);
+                }
+                if (model->disc_list_count) {
+                    settings_update_text(ui, SET_ID_TEXT + 0x231u, model->disc_list_imported
+                                             ? NK_UI_STR(SETTINGS_DISC_YOURS)
+                                             : NK_UI_STR(SETTINGS_DISC_BUILT_IN),
+                                         nk_ui_type(NK_UI_TYPE_BODY_S, theme->muted), width);
+                }
+                if (model->disc_list_note && model->disc_list_note[0]) {
+                    settings_update_text(ui, SET_ID_TEXT + 0x232u, model->disc_list_note,
+                                         nk_ui_type(NK_UI_TYPE_BODY_S, theme->warning), width);
+                }
+                if (nk_ui_button_between(ui, PLAYER_UI_ID_DISC_LIST_IMPORT,
+                                         NK_UI_STR(SETTINGS_DISC_IMPORT), NK_UI_BUTTON_SMALL, last_cache,
+                                         model->disc_list_imported ? PLAYER_UI_ID_DISC_LIST_RESET
+                                                                   : PLAYER_UI_ID_SETTINGS_BACK)) {
+                    *result = settings_op(PLAYER_UI_SETTINGS_IMPORT_DISC_LIST);
+                }
+                if (model->disc_list_imported &&
+                    nk_ui_button_between(ui, PLAYER_UI_ID_DISC_LIST_RESET,
+                                         NK_UI_STR(SETTINGS_DISC_RESET), NK_UI_BUTTON_SMALL,
+                                         PLAYER_UI_ID_DISC_LIST_IMPORT, PLAYER_UI_ID_SETTINGS_BACK)) {
+                    *result = settings_op(PLAYER_UI_SETTINGS_RESET_DISC_LIST);
+                }
+            }
             nk_ui_end_container(ui);
         }
         if (scr_flow_foot(ui)) {
@@ -5351,10 +5471,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             row.padding_top = NK_UI_SPACE_1;
             if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
                 if (nk_ui_button_between(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK),
-                                         NK_UI_BUTTON_PRIMARY,
-                                         model->go_offline ? PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS
-                                                           : PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART,
-                                         0u)) {
+                                         NK_UI_BUTTON_PRIMARY, last, 0u)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_BACK);
                 }
                 nk_ui_end_container(ui);
@@ -5362,6 +5479,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             nk_ui_end_container(ui); /* the foot */
         }
         break;
+    }
     case PLAYER_UI_SETTINGS_PAGE_UPDATES:
         settings_updates(ui, model, inner, result);
         break;
@@ -5633,10 +5751,13 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
     case PLAYER_UI_SETTINGS_PAGE_REMOVE_TOOLS:
     default:
         scr_flow_eyebrow(ui, FLOW_MARK_TRIANGLE, NK_UI_STR(SETTINGS_REMOVE_BUILD_TOOLS), theme->warning);
-        nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_REMOVE_TOOLS_TITLE),
+        nk_ui_text_role(ui, FLOW_ID_TITLE,
+                        model->tools_packed ? NK_UI_STR(SETTINGS_REMOVE_TOOLS_UNPACKED_TITLE)
+                                            : NK_UI_STR(SETTINGS_REMOVE_TOOLS_TITLE),
                         NK_UI_TYPE_TITLE, theme->paper);
         nk_ui_text_role(ui, FLOW_ID_LEAD,
-                        NK_UI_STR(SETTINGS_REMOVE_TOOLS_LEAD),
+                        model->tools_packed ? NK_UI_STR(SETTINGS_REMOVE_TOOLS_UNPACKED_LEAD)
+                                            : NK_UI_STR(SETTINGS_REMOVE_TOOLS_LEAD),
                         NK_UI_TYPE_BODY, theme->muted);
         if (scr_flow_foot(ui)) {
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
@@ -5662,10 +5783,23 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         scr_flow_end(ui, "", enhanced_prompts,
                      sizeof(enhanced_prompts) / sizeof(enhanced_prompts[0]));
     } else if (model->notices_from_about ||
+               (model->page == PLAYER_UI_SETTINGS_PAGE_FONTS && model->fonts_from_title) ||
+               model->page == PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC ||
+               model->page == PLAYER_UI_SETTINGS_PAGE_REMOVE_TOOLS ||
+               model->page == PLAYER_UI_SETTINGS_PAGE_ONLINE_CHECK ||
+               model->page == PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY ||
+               model->page == PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_CARD ||
+               model->page == PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_SERVERS ||
+               model->page == PLAYER_UI_SETTINGS_PAGE_STEAM_ART ||
+               model->page == PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_CARD ||
+               model->page == PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_IN ||
+               model->page == PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_OUT ||
+               model->page == PLAYER_UI_SETTINGS_PAGE_CHEAT_DB ||
+               model->page == PLAYER_UI_SETTINGS_PAGE_CHEAT_DB_CONFIRM ||
                model->page == PLAYER_UI_SETTINGS_PAGE_FACTORY_DELETE) {
         scr_flow_end(ui, "", step_prompts, sizeof(step_prompts) / sizeof(step_prompts[0]));
-    } else if (model->page == PLAYER_UI_SETTINGS_PAGE_REMOVE_FONTS) {
-        /* Back cancels removal and returns to PSP fonts. */
+    } else if (model->page == PLAYER_UI_SETTINGS_PAGE_REMOVE_FONTS || model->update_charge_question) {
+        /* Back cancels the question and stays on the page. */
         const NkUiPromptItem question[] = {
             prompts[0], prompts[1], {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(SETTINGS_CANCEL)}};
         scr_flow_end(ui, "", question, sizeof(question) / sizeof(question[0]));

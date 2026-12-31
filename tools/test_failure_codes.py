@@ -7,7 +7,8 @@
 each code, and the emitters are the bring-up (``nk_cli.py``, ``title_qualification.py``), the
 tool routes, game-file staging, built-in decryption, the disc checks, the player's problem
 report and the library tools. Each test reads the emitter's source, so a code added anywhere
-without its entry fails here.
+without its entry fails here. ``CitedRecordTests`` holds the PSP records that sources and pages
+cite to their rows in the same way.
 """
 
 from __future__ import annotations
@@ -301,10 +302,10 @@ class DocumentTests(unittest.TestCase):
 
     def test_the_document_lists_every_stop_boundary(self) -> None:
         section = DOC.split("## Stop boundaries", 1)[1].split("\n## ", 1)[0]
-        documented = dict(re.findall(r"^\| `([a-z0-9<>-]+)` \| (\d+) \|", section, re.M))
+        documented = dict(re.findall(r"^\| `([a-z0-9<>-]+)` \| (\d+|—) \|", section, re.M))
         boundaries = REGISTRY["stop_boundaries"]
-        expected = {name: str(entry["issue"]) for name, entry in boundaries["names"].items()}
-        expected.update({prefix + "<name>": str(entry["issue"])
+        expected = {name: str(entry["issue"] or "—") for name, entry in boundaries["names"].items()}
+        expected.update({prefix + "<name>": str(entry["issue"] or "—")
                          for prefix, entry in boundaries["prefixes"].items()})
         self.assertEqual(documented, expected)
 
@@ -435,6 +436,12 @@ class DecryptTests(unittest.TestCase):
         self.assertLessEqual(set(exits.values()), codes_in("decrypt"))
         self.assertIsNone(decrypt_tool.status_code(0))
         self.assertEqual(decrypt_tool.status_code(2), "INTERNAL_ERROR")
+
+    def test_the_key_file_message_uses_the_registered_code(self) -> None:
+        """#5059: load_keys prints its own line, so the check of print_diagnostic never saw it."""
+        emitted = set(re.findall(r'"([A-Z_]+) %s\\n"', _c_function("src/core/nk_decrypt_main.c", "load_keys")))
+        self.assertIn("KEY_FILE_INVALID", emitted)
+        self.assertLessEqual(emitted, codes_in("decrypt"))
 
 
 class DiscTests(unittest.TestCase):
@@ -893,7 +900,7 @@ def _additional_player_codes() -> set[str]:
     for function in (
         "player_scan_module_entry", "player_assign_module_host_names",
         "player_scan_disc_modules", "player_check_guest_modules",
-        "player_build_compatibility_preflight_for_game", "player_app_build_package_preflight",
+        "player_build_compatibility_preflight_for_game", "player_package_preflight_for_game",
     ):
         codes |= _c_details(_c_body(source, function, relative), function)
     loader = "package_builder_load_prerequisites"
@@ -1639,14 +1646,15 @@ class StopBoundaryTests(unittest.TestCase):
         self.assertGreater(len(recorded), 1)
         # The linked-call tracking's stops go through aot_return_stop, under the same issue.
         helper = _c_function("src/rt/recomp.c", "aot_return_stop")
-        self.assertIn("dispatch_record_semantic_stop_issue(boundary, 1034u);", helper)
-        recorded.update(dict.fromkeys(re.findall(r'"(aot-return-[a-z-]+)"', recomp), "1034"))
-        # The scheduler names a deadlock end the same way, with its issue (#3382).
+        self.assertIn("dispatch_record_semantic_stop_issue(boundary, 0u);", helper)
+        recorded.update(dict.fromkeys(re.findall(r'"(aot-return-[a-z-]+)"', recomp), "0"))
+        # The scheduler names a deadlock end the same way, without an issue.
         sched = (ROOT / "src" / "rt" / "sched.c").read_text(encoding="utf-8")
         deadlock = re.findall(r'#define SCHED_GUEST_DEADLOCK_BOUNDARY\s+"([a-z0-9-]+)"', sched)
-        # Its relayed form (#4253) and the event file's carry the same number.
+        # Both the relayed stop and the event file omit the issue.
+        self.assertNotIn("boundary=%s issue=", sched)
         deadlock_issue = sorted(set(re.findall(r'SCHED_GUEST_DEADLOCK_BOUNDARY, (\d+)u\);', sched)))
-        self.assertEqual((len(deadlock), len(deadlock_issue)), (1, 1))
+        self.assertEqual((len(deadlock), deadlock_issue), (1, ["0"]))
         recorded[deadlock[0]] = deadlock_issue[0]
         names |= set(recorded)
         hle = hle_sources.text()
@@ -1668,7 +1676,7 @@ class StopBoundaryTests(unittest.TestCase):
         boundaries = REGISTRY["stop_boundaries"]
         self.assertEqual(names, set(boundaries["names"]))
         for name, issue in recorded.items():
-            self.assertEqual(boundaries["names"][name]["issue"], int(issue), name)
+            self.assertEqual(boundaries["names"][name]["issue"], int(issue) or None, name)
         self.assertEqual(prefixes, set(boundaries["prefixes"]))
 
 
@@ -1717,6 +1725,32 @@ class LiveCodeTests(unittest.TestCase):
         quoted = _player_route_evidence(quoted, _additional_player_codes())
         self.assertEqual(sorted(set(REGISTRY["codes"]) - quoted), [],
                          "move a code no emitter uses to \"retired\"")
+
+
+class CitedRecordTests(unittest.TestCase):
+    """A PSP record that a source or a page cites has its row in ``tools/psp_oracle/manifest.json``."""
+
+    #: Cited records that have no row: older runs, a program that prints an id of its own and the host's stand-in for a
+    #: probe.
+    WITHOUT_ROW = frozenset({
+        "PSP-AT3-002", "PSP-AT3-003", "PSP-FONTFILES-001", "PSP-HLE-MODULE-RESULT-001",
+        "PSP-MPEG-001", "PSP-REGISTRY-002", "PSP-SAS-001", "PSP-THREAD-K0-001", "PSP-VFPU-001",
+    })
+
+    def test_every_cited_record_has_a_row(self) -> None:
+        document = json.loads((TOOLS / "psp_oracle" / "manifest.json").read_text(encoding="utf-8"))
+        rows = {test["id"] for test in document["tests"]}
+        cited: dict[str, str] = {}
+        for folder in ("src", "docs", "tests/native"):
+            for path in sorted((ROOT / folder).rglob("*")):
+                if path.suffix in {".c", ".h", ".md", ".py", ".inc", ".vert", ".frag", ".comp"}:
+                    for record in re.findall(r"\bPSP-[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*-\d{3}\b", path.read_text(encoding="utf-8")):
+                        cited.setdefault(record, path.relative_to(ROOT).as_posix())
+        self.assertIn("PSP-VFPU-PREFIX-004", cited)
+        self.assertEqual({record: where for record, where in cited.items()
+                          if record not in rows and record not in self.WITHOUT_ROW}, {})
+        self.assertEqual({record for record in self.WITHOUT_ROW if record in rows or record not in cited}, set(),
+                         "these have a row now, or nothing cites them: take them out of WITHOUT_ROW")
 
 
 class DestinationConflictStepsTests(unittest.TestCase):

@@ -587,6 +587,39 @@ static bool holds(const char *path, const void *bytes, size_t size) {
     return count == size && memcmp(got, bytes, size) == 0;
 }
 
+/* #6219: the site's cover of Gran Turismo has a color profile whose CRC is wrong. It draws, and
+   the launcher refused it. What makes up the picture still needs its CRC. */
+static void test_a_note_with_a_wrong_crc_keeps_the_picture(void) {
+    enum { HEAD = 8 + 25, NOTE = 12 + 4 };
+    static const unsigned char kNote[4] = {1u, 2u, 3u, 4u};
+    static const struct { const char *type; bool taken; } kCases[] = {
+        {"iCCP", true}, {"zTXt", true}, {"tRNS", false}, {"PLTE", false}};
+    uint8_t plain[SMALL_PNG_SIZE], noted[SMALL_PNG_SIZE + NOTE];
+    char data_root[NK_MAX_PATH], dest[NK_MAX_PATH];
+    small_png(plain, 2u, 2u, 1u);
+    memcpy(noted, plain, HEAD);
+    memcpy(noted + HEAD + NOTE, plain + HEAD, sizeof(plain) - HEAD);
+    for (size_t i = 0u; i < sizeof(kCases) / sizeof(kCases[0]); i++) {
+        assert(png_chunk(noted + HEAD, kCases[i].type, kNote, (uint32_t)sizeof(kNote)) == NOTE);
+        assert(nk_cover_art_validate_png(noted, sizeof(noted), NK_COVER_ART_MAX_SIDE));
+        noted[HEAD + NOTE - 1] ^= 0x10u;
+        assert(nk_cover_art_validate_png(noted, sizeof(noted), NK_COVER_ART_MAX_SIDE) ==
+               kCases[i].taken);
+    }
+    /* The picture arrives as the site sent it. */
+    assert(png_chunk(noted + HEAD, "iCCP", kNote, (uint32_t)sizeof(kNote)) == NOTE);
+    noted[HEAD + NOTE - 1] ^= 0x10u;
+    assert(nk_platform_resolve_path(NK_PATH_DATA, data_root, sizeof(data_root)));
+    assert(nk_cover_art_cache_path(data_root, "7777777777777777777777777777777777777777", dest,
+                                   sizeof(dest)));
+    FakeNet net;
+    memset(&net, 0, sizeof(net));
+    add_answer(&net, TEST_BOXART_URL, noted, sizeof(noted));
+    assert(nk_cover_art_fetch_url(fake_open, &net, TEST_BOXART_URL, NK_COVER_ART_HOST, dest,
+                                  NULL, NULL, NULL) == NK_COVER_ART_OK);
+    assert(holds(dest, noted, sizeof(noted)));
+}
+
 /* The old picture stays until a whole new one has arrived, and one a person put there stays
    for good. Failing before: the refresh deleted every picture first, a picture with a good
    header took the place of the old one whatever followed it, and so did any picture of the
@@ -722,6 +755,7 @@ typedef struct {
     const LbReply *replies;          /* answered in order, one per connection */
     size_t reply_count;
     size_t served;                   /* connections the server accepted */
+    size_t attempts;
     char requests[6][512];           /* the request text the server read, per connection */
     char location[512];              /* the last answer's Location header */
     const char *bearer;              /* the key the next request carries, or NULL */
@@ -797,6 +831,7 @@ static void lb_finish(LbServer *srv) {
 /* Sends what the answer still has to the client without waiting; the end of the answer closes
    the server's side, which is the client's end of file. */
 static void lb_pump(LbServer *srv) {
+    if (!srv->out) return;
     while (srv->conn != LB_INVALID && srv->out_sent < srv->out_size) {
         int sent = (int)send(srv->conn, (const char *)srv->out + srv->out_sent,
                              (int)(srv->out_size - srv->out_sent), LB_SEND_FLAGS);
@@ -869,6 +904,7 @@ static void lb_serve_one(LbServer *srv) {
     }
     srv->served++;
     if (!reply) reply = &not_found;
+    if (!reply->status) return; /* Accept the request but send nothing until the client times out. */
     head_size = snprintf(head, sizeof(head), "HTTP/1.1 %d X\r\n", reply->status);
     if (reply->content_type) {
         head_size += snprintf(head + head_size, sizeof(head) - (size_t)head_size,
@@ -995,6 +1031,7 @@ static bool lb_get_once(void *context, const char *url, const char *user_agent,
    status but 200 or a redirect, is a failed request. */
 static bool lb_open(void *context, const char *url, const char *allowed_hosts,
                     PackageHttpResponse *response) {
+    ((LbServer *)context)->attempts++;
     const PackageHttpOptions options = {NK_COVER_ART_USER_AGENT, NULL};
     return package_http_open_following(lb_get_once, context, &options, url, allowed_hosts,
                                        response);
@@ -1122,15 +1159,35 @@ static void assert_cover_draws(const unsigned char *bytes, size_t size) {
     nk_ui_image_free(&image);
 }
 
+static bool cancel_after_request(void *context) {
+    return ((LbServer *)context)->attempts != 0;
+}
+
 static void test_route_over_loopback(void) {
+    /* Redump's PSP list uses the first parentheses for region. Put the other
+       regions first and keep the ROM hashes out of name order (#6220). */
+#define ROUTE_ROW(suffix, category, digit, ids) \
+    "<game name=\"Route Test &amp; Friends: The Sequel" suffix "\">" \
+    "<serial>" ids "</serial>" \
+    "<category>" category "</category><rom size=\"1\" crc=\"12345678\" " \
+    "sha1=\"" digit "000000000000000000000000000000000000000\"/></game>"
     static const char kDatXml[] =
         "<?xml version=\"1.0\"?>\n<datafile>\n"
         "  <header><name>Synthetic Redump</name><version>1</version></header>\n"
+        ROUTE_ROW(" 2 (USA)", "Games", "1", "TEST-00001")
+        ROUTE_ROW(" (USA) (Demo)", "Games", "2", "")
+        ROUTE_ROW(" (USA) (En)", "Video", "3", "")
+        ROUTE_ROW(" (Japan)", "Games", "7", "TEST-00001, TEST-00002")
+        ROUTE_ROW(" (Europe)", "Games", "6", "TEST-00003")
+        ROUTE_ROW(" (Asia)", "Games", "5", "")
+        ROUTE_ROW(" (USA) (v2)", "Games", "4", "ULUS-10001, ULUS-10000")
         "  <game name=\"Route Test &amp; Friends: The Sequel (USA)\">\n"
+        "    <category>Games</category>\n"
         "    <serial>ULUS-10000</serial>\n"
         "    <rom name=\"route.iso\" size=\"2048\" crc=\"0badf00d\" "
         "sha1=\"abcdefabcdefabcdefabcdefabcdefabcdefabcd\"/>\n"
         "  </game>\n</datafile>\n";
+#undef ROUTE_ROW
     static const char kSha1[] = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
     static const char kPath[] =
         "/Sony%20-%20PlayStation%20Portable/Named_Boxarts/Route%20Test%20_%20Friends_%20The%20Sequel%20%28USA%29.png";
@@ -1174,6 +1231,43 @@ static void test_route_over_loopback(void) {
         lb_finish(&srv);
     }
 
+    /* #6219: <serial> in Redump's PSP list can name several rows and vice versa. */
+    {
+        const char *copy = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        const LbReply replies[] = {{404, NULL, NULL, NULL, 0u, -1},
+                                   {200, NULL, "image/png", png, png_size, -1}};
+        char path[NK_MAX_PATH];
+        assert(nk_cover_art_cache_path(data_root, copy, path, sizeof(path)));
+#define COPY_ART(id, sha, crc) nk_cover_art_fetch_for_disc(lb_open, &srv, &dat, data_root, \
+                            id, sha, crc, NULL, NULL, NULL, NULL, &source)
+        lb_start(&srv, replies, 2);
+        assert(COPY_ART("TEST00001", copy, "deadbeef") == NK_COVER_ART_NO_MATCH);
+        assert(COPY_ART("", copy, "deadbeef") == NK_COVER_ART_NO_MATCH);
+        assert(COPY_ART("TEST00003", copy, "0badf00d") == NK_COVER_ART_NO_MATCH);
+        assert(COPY_ART("TEST00003", kSha1, "deadbeef") == NK_COVER_ART_NO_MATCH);
+        assert(!srv.attempts);
+        assert(COPY_ART("ulus10000", copy, "deadbeef") == NK_COVER_ART_OK);
+        assert(srv.served == 2 && strstr(srv.requests[0], "%28USA%29%20%28v2%29.png "));
+        assert(!strcmp(srv.requests[1], expected_request));
+        assert(read_whole_file(path, got, sizeof(got), &size));
+        assert(size == png_size && !memcmp(got, png, size) && !file_exists(cache_path));
+        remove_picture(path);
+        lb_finish(&srv);
+
+        lb_start(&srv, replies + 1, 1);
+        assert(COPY_ART("TEST00003", kSha1, "0badf00d") == NK_COVER_ART_OK);
+        assert(srv.served == 1 && !strcmp(srv.requests[0], expected_request));
+        remove_picture(cache_path);
+        lb_finish(&srv);
+
+        lb_start(&srv, NULL, 0);
+        assert(COPY_ART("TEST00002", copy, "deadbeef") == NK_COVER_ART_NOT_FOUND);
+        assert(srv.served == 4 && strstr(srv.requests[0], "%28Japan%29.png "));
+        assert(strstr(srv.requests[1], "%28Europe%29.png "));
+        lb_finish(&srv);
+#undef COPY_ART
+    }
+
     /* A good answer: the request names the host, the sanitized path and the player's client name
        and nothing else, the whole body arrives over several reads, and it is installed byte for
        byte as a picture the library page draws. A redirect within the host is followed, as the
@@ -1211,9 +1305,43 @@ static void test_route_over_loopback(void) {
         assert(nk_remove_utf8(cache_path) == 0);
     }
 
+    /* A refresh follows the same names and still protects a personal picture. */
+    {
+        LbReply replies[] = {{404, NULL, NULL, NULL, 0u, -1},
+                             {200, NULL, "image/png", png, png_size, -1}};
+        lb_start(&srv, replies, 2u);
+        assert(nk_cover_art_fetch_for_disc(lb_open, &srv, &dat, data_root, "ULUS10000",
+                                           kSha1, "0badf00d", NULL, cancel_after_request, &srv,
+                                           NULL, &source) == NK_COVER_ART_CANCELLED);
+        assert(srv.attempts == 1 && !file_exists(cache_path));
+        lb_finish(&srv);
+        const NkCoverArtStatus expected[] = {
+            NK_COVER_ART_OK, NK_COVER_ART_UNCHANGED, NK_COVER_ART_OWN_PICTURE};
+        for (size_t i = 0; i < 3; i++) {
+            if (i == 2) {
+                replies[0].status = 410;
+                assert(install_previous_cover(cache_path, (const unsigned char *)kStale, sizeof(kStale)));
+            }
+            lb_start(&srv, replies, 2u);
+            assert(nk_cover_art_fetch_for_disc(lb_open, &srv, &dat, data_root, "ULUS10000",
+                                               kSha1, "0badf00d", NULL, NULL, NULL, NULL,
+                                               &source) == expected[i]);
+            assert(srv.served == 2 && strcmp(srv.requests[0], expected_request) == 0);
+            assert(strstr(srv.requests[1], "%28USA%29%20%28v2%29.png "));
+            assert(read_whole_file(cache_path, got, sizeof(got), &size));
+            if (i == 2) assert(size == sizeof(kStale) && !memcmp(got, kStale, size));
+            else assert(size == png_size && !memcmp(got, png, size));
+            bool cached;
+            assert(!nk_cover_art_needs_download(data_root, kSha1, false, &cached) && cached);
+            assert(nk_cover_art_needs_download(data_root, kSha1, true, &cached) && cached);
+            lb_finish(&srv);
+        }
+    }
+
     /* Each failure leaves the cover installed before it as it was, and no half-written file. */
     {
         static const char kLocation[] = "https://images.evil.example/stolen.png";
+        const LbReply timeout[1] = {{0}};
         const LbReply truncated[1] = {{200, NULL, "image/png", png, 100u, (long)png_size}};
         const LbReply oversized[1] = {
             {200, NULL, "image/png", NULL, 0u, (long)NK_COVER_ART_MAX_BYTES + 1L}};
@@ -1233,10 +1361,11 @@ static void test_route_over_loopback(void) {
             size_t requests;
         } cases[] = {
             {"host unreachable", truncated, 1u, false, NK_COVER_ART_UNREACHABLE, 0u},
+            {"timeout", timeout, 1u, true, NK_COVER_ART_UNREACHABLE, 1u},
             {"answer cut short", truncated, 1u, true, NK_COVER_ART_UNREACHABLE, 1u},
             {"answer over the limit", oversized, 1u, true, NK_COVER_ART_TOO_LARGE, 1u},
             {"redirect to another host", elsewhere, 2u, true, NK_COVER_ART_REDIRECT_REFUSED, 1u},
-            {"no such cover", missing, 1u, true, NK_COVER_ART_NOT_FOUND, 1u},
+            {"no such cover", missing, 1u, true, NK_COVER_ART_NOT_FOUND, 4u},
             {"a page labelled as a picture", page_as_png, 1u, true, NK_COVER_ART_INVALID_PNG, 1u},
             {"a picture labelled as a page", png_as_page, 1u, true, NK_COVER_ART_INVALID_PNG, 1u},
         };
@@ -1255,14 +1384,19 @@ static void test_route_over_loopback(void) {
             }
             assert(status == cases[i].status);
             assert(srv.served == cases[i].requests);
+            assert(srv.attempts == (cases[i].listening ? cases[i].requests : 1u));
             assert(source == NK_COVER_ART_SOURCE_NONE);
             assert(read_whole_file(cache_path, got, sizeof(got), &size));
             assert(size == sizeof(kStale) - 1u && memcmp(got, kStale, size) == 0);
             assert(!file_exists(tmp_path));
             if (cases[i].listening) {
                 assert(strcmp(srv.requests[0], expected_request) == 0);
-                /* The one answer opened was closed, a 404's and the refused redirect's included. */
-                assert(srv.responses_closed == 1);
+                assert((size_t)srv.responses_closed == (cases[i].replies == timeout ? 0 : cases[i].requests));
+                if (status == NK_COVER_ART_NOT_FOUND) {
+                    assert(strstr(srv.requests[1], "%28USA%29%20%28v2%29.png "));
+                    assert(strstr(srv.requests[2], "%28Japan%29.png "));
+                    assert(strstr(srv.requests[3], "%28Europe%29.png "));
+                }
             }
             lb_finish(&srv);
         }
@@ -1929,6 +2063,7 @@ int main(void) {
     test_png_validation_and_fetch();
     test_redirect_refused();
     test_cache_lock_and_late_cancel();
+    test_a_note_with_a_wrong_crc_keeps_the_picture();
     test_a_fetch_never_loses_a_picture();
     test_route_over_loopback();
     test_steam_art_consent_and_key();

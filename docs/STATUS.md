@@ -18,10 +18,18 @@ toward v0.1.1, and its builds call themselves `0.1.1-dev`.
 
 ## Live work areas
 
+- **Save export to a PSP** ([#3511](https://github.com/Jstar269/nakagawa-recomp/issues/3511)) is open.
+  [#2577](https://github.com/Jstar269/nakagawa-recomp/issues/2577) covers import. Export needs a PSP-readable
+  save, a check that the target is free and a load test on a PSP. Test that a name clash leaves both saves intact.
+- **Savedata LIST on a PSP** is unmeasured for overlapping game names. With a synthetic `SLOT0` save for
+  each of `NKOTHER` and `NKOTHERG`, run mode 11 with `*` for each game and record the result, count and names.
+  The host test in `test_saves_claims_record` gets `SLOT0` and `GSLOT0` for the shorter name and only `SLOT0`
+  for the longer one. [The PSP capture](HARDWARE_ORACLE.md#psp-hle-savedata-nodata-001-capture-2026-11-10)
+  did not try this pair.
 - Public-source safeguards: exact-tree, provenance, history, security, and
   export gates remain required for proposed changes and release candidates.
-- Unified PSP clocks, waits, and interrupt delivery remain source-owned
-  runtime work ([#325](https://github.com/Jstar269/nakagawa-recomp/issues/325)).
+- In Authentic mode, short waits still end earlier than on a PSP
+  ([#6101](https://github.com/Jstar269/nakagawa-recomp/issues/6101)).
 - Direct XB archive/VFS tooling is documented in
   [`docs/ARCHIVE_VFS.md`](ARCHIVE_VFS.md); title inputs
   remain local-only.
@@ -35,11 +43,11 @@ toward v0.1.1, and its builds call themselves `0.1.1-dev`.
   ([`docs/TITLE_CODEGEN_PLAN.md`](TITLE_CODEGEN_PLAN.md)).
 - PGD-protected files on a disc image you added are read in memory, automatically, with no setting ([#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)):
   every runtime build links the disc PGD reader `src/rt/pgd.c`, which takes the per-file key from the
-  game at run time and writes no decrypted file; console-bound PGD stays refused. Of amctrl,
-  the public tree carries a decrypt-only subset,
-  `src/core/nk_psp_amctrl.c`, which the reader uses and which turns the PSN release of a UMD game
-  (NPUMDIMG) into its disc image and checks the PGD MACs ([`docs/SETUP.md`](SETUP.md#encrypted-executables));
-  the console-bound types and the encrypt direction are not ported. The derived PGF reader `src/rt/pgf.c` was retired on
+  game at run time and writes no decrypted file. Game files locked to one PSP also need
+  [that PSP's Fuse ID](SETUP.md#console-bound-content-your-psps-fuse-id).
+  The decrypt-only subset of amctrl in `src/core/nk_psp_amctrl.c` checks the PGD MACs and
+  turns the PSN release of a UMD game (NPUMDIMG) into its disc image
+  ([`docs/SETUP.md`](SETUP.md#encrypted-executables)). The derived PGF reader `src/rt/pgf.c` was retired on
   2026-10-25; the public PGF reader is the project-authored
   `src/rt/pgf_public.c` ([#474](https://github.com/Jstar269/nakagawa-recomp/pull/474)).
 

@@ -255,6 +255,10 @@ static VkFormat       s_swap_fmt;
 static VkColorSpaceKHR s_swap_color_space;   /* the colour space it was made with (#4545) */
 static uint32_t       s_pdev_api_version;    /* the device's apiVersion, read at init */
 static VkExtent2D     s_swap_ext;
+#ifdef SR_WINDOW_SELFTEST
+static int s_window_readable;
+static void window_record(VkCommandBuffer cmd, VkImage image);
+#endif
 static uint32_t       s_swap_n;
 static VkImage        s_swap_img[8];
 /* HDR10 output (#2298). With s_hdr_on the swapchain is HDR10 and the window is drawn into s_hdr's
@@ -816,8 +820,11 @@ static int      s_pad_present;
 /* ---- validation layer (issue #57) --------------------------------------------------- */
 
 static int         s_validation_on;      /* SR_VULKAN_VALIDATION requested AND enabled */
-static atomic_int  s_validation_errors;  /* ERROR-severity messages since init; the layer calls back on
-                                          * the thread that called Vulkan, ge_gpu.c's nk-prewarm too */
+static atomic_int  s_validation_errors;  /* ERROR-severity messages since init, the known ones apart; the layer
+                                          * calls back on the thread that called Vulkan, ge_gpu.c's
+                                          * nk-prewarm too */
+static atomic_int  s_validation_known;   /* ERROR-severity messages s_validation_known_fn named */
+static int       (*s_validation_known_fn)(const char *id_name, const char *message);
 static VkDebugUtilsMessengerEXT s_validation_msgr;
 static PFN_vkDestroyDebugUtilsMessengerEXT s_validation_destroy;
 
@@ -826,14 +833,23 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL s_validation_cb(
     VkDebugUtilsMessageTypeFlagsEXT type,
     const VkDebugUtilsMessengerCallbackDataEXT *data, void *user) {
     (void)type; (void)user;
-    if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) atomic_fetch_add(&s_validation_errors, 1);
-    fprintf(stderr, "[VulkanValidation] %s: %s\n",
-            (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) ? "ERROR" : "WARNING",
-            data && data->pMessage ? data->pMessage : "(no message)");
+    const int error = (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0;
+    const char *message = data && data->pMessage ? data->pMessage : "(no message)";
+    if (error && s_validation_known_fn && s_validation_known_fn(data ? data->pMessageIdName : NULL, message)) {
+        /* Only the first is printed: a run can hold thousands of them. */
+        if (atomic_fetch_add(&s_validation_known, 1) == 0) fprintf(stderr, "[VulkanValidation] KNOWN: %s\n", message);
+        return VK_FALSE;
+    }
+    if (error) atomic_fetch_add(&s_validation_errors, 1);
+    fprintf(stderr, "[VulkanValidation] %s: %s\n", error ? "ERROR" : "WARNING", message);
     return VK_FALSE;
 }
 
 int sdl3vk_validation_error_count(void) { return atomic_load(&s_validation_errors); }
+int sdl3vk_validation_known_count(void) { return atomic_load(&s_validation_known); }
+void sdl3vk_validation_set_known(int (*known)(const char *id_name, const char *message)) {
+    s_validation_known_fn = known;
+}
 
 #define VK_TRY(expr) do { VkResult vr_ = (expr); if (vr_ != VK_SUCCESS) { \
     fprintf(stderr, "sdl3vk: %s failed: %d\n", #expr, (int)vr_); return 0; } } while (0)
@@ -1153,12 +1169,26 @@ static int s_swap_rotated_by_compositor = 0;
  * window resized under a rotated swapchain does. One-shot; 0 in production. */
 static int s_swap_want_wider_fault = 0;
 
+/* The same for a surface that is late with its new size, as Android's is after a move to another
+ * screen (#6222): for this many looks it still has s_swap_old_size, and takes images of any size
+ * up to its own. A swapchain made meanwhile counts as one of the old size. Its images have the
+ * surface's true size, which every host's driver takes, so the old size must fit in it. 0 in
+ * production. */
+static int        s_swap_old_size_looks = 0;
+static VkExtent2D s_swap_old_size;
+
 /* The extent create_swapchain would pick now, clamped as it clamps, to compare with the clamped
  * extent the swapchain has: a surface whose largest image is smaller than its current extent must
- * not look changed on every frame. 0 when the surface does not answer. */
-static int swap_wanted_extent(unsigned *w, unsigned *h) {
+ * not look changed on every frame. *has_window_size (may be NULL) is whether that is the window's
+ * own size (sdl3vk_surface_has_window_size). 0 when the surface does not answer. */
+static int swap_wanted_extent(unsigned *w, unsigned *h, int *has_window_size) {
     VkSurfaceCapabilitiesKHR caps;
     if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_pdev, s_surf, &caps) != VK_SUCCESS) return 0;
+    if (s_swap_old_size_looks) {
+        s_swap_old_size_looks--;
+        caps.currentExtent = s_swap_old_size;
+        caps.minImageExtent = (VkExtent2D){ 1u, 1u };
+    }
     int win_w = 0, win_h = 0;
     if (s_win) (void)SDL_GetWindowSizeInPixels(s_win, &win_w, &win_h);
     (void)sdl3vk_swap_extent((int)caps.supportedTransforms, (int)caps.currentTransform,
@@ -1166,6 +1196,11 @@ static int swap_wanted_extent(unsigned *w, unsigned *h) {
                              (unsigned)win_w, (unsigned)win_h,
                              caps.minImageExtent.width, caps.minImageExtent.height,
                              caps.maxImageExtent.width, caps.maxImageExtent.height, w, h);
+    if (has_window_size)
+        *has_window_size = sdl3vk_surface_has_window_size(
+            (int)caps.supportedTransforms, (int)caps.currentTransform, caps.currentExtent.width,
+            caps.currentExtent.height, (unsigned)win_w, (unsigned)win_h, caps.minImageExtent.width,
+            caps.minImageExtent.height, caps.maxImageExtent.width, caps.maxImageExtent.height);
     if (s_swap_want_wider_fault) { s_swap_want_wider_fault = 0; *w += 1u; }
     return 1;
 }
@@ -1176,7 +1211,7 @@ static int swap_wanted_extent(unsigned *w, unsigned *h) {
  * is not made. Everywhere else a suboptimal result rebuilds. */
 static int swap_suboptimal_needs_rebuild(void) {
     unsigned w = 0, h = 0;
-    if (!s_swap_rotated_by_compositor || !swap_wanted_extent(&w, &h)) return 1;
+    if (!s_swap_rotated_by_compositor || !swap_wanted_extent(&w, &h, NULL)) return 1;
     return sdl3vk_suboptimal_needs_rebuild(1, w, h, s_swap_ext.width, s_swap_ext.height);
 }
 
@@ -1187,31 +1222,62 @@ static int swap_suboptimal_needs_rebuild(void) {
  * or overlay query rebuilds it. */
 static int s_swapchain_resize_pending = 0;
 
-/* Rebuilds the swapchain for a window size change SDL reported. 0 when the renderer can go on
- * (rebuilt, kept as it was because the window is minimized, or the surface was lost and the
- * present replaces it); -1 when the rebuild made the renderer terminal. */
+/* Whether the surface can still have its old size when SDL reports the window's new one, as on
+ * Android (#6222). The swapchain made for the event may then have the old size too, and nothing
+ * need say so later. So each present and overlay query after it looks at the surface again
+ * (s_resize_looking) until it has the window's size, or until about two seconds have passed since
+ * the event was taken (sdl3vk_resize_look). The selftest sets it on a PC. */
+#if defined(__ANDROID__)
+static int s_surface_size_late = 1;
+#else
+static int s_surface_size_late = 0;
+#endif
+static int      s_resize_looking = 0;
+static uint64_t s_resize_look_from_ns = 0;
+static uint64_t resize_clock_ns_default(void) { return SDL_GetTicksNS(); }
+static uint64_t (*s_resize_clock_ns)(void) = resize_clock_ns_default;   /* test seam */
+
+/* Rebuilds the swapchain for a window size change SDL reported, and again when the surface takes
+ * its new size later. 0 when the renderer can go on (rebuilt, nothing to rebuild, kept as it was
+ * because the window is minimized, or the surface was lost and the present replaces it); -1 when
+ * the rebuild made the renderer terminal. */
 static int create_swapchain(void);
 static void touch_apply_setting(void);
 static void focus_pause_apply_setting(void);
 static void touch_pad_follow_pad(void);
 static int apply_pending_resize(void) {
-    if (!sdl3vk_resize_rebuild_due(s_swapchain_resize_pending, s_swap != VK_NULL_HANDLE,
-                                   s_app_background, s_surface_lost)) return 0;
-#if !defined(__ANDROID__)
-    /* The driver may have reported the resize first (Windows, X11), and the swapchain then has
-     * the new size already. A minimized window has no size: the event waits until it has one.
-     * Android always rebuilds: its event can also be a turn of the display at the same size. */
+    if (!sdl3vk_resize_rebuild_due(s_swapchain_resize_pending || s_resize_looking,
+                                   s_swap != VK_NULL_HANDLE, s_app_background,
+                                   s_surface_lost)) return 0;
     unsigned w = 0, h = 0;
-    if (swap_wanted_extent(&w, &h)) {
-        if (!w || !h) return 0;
-        if (w == s_swap_ext.width && h == s_swap_ext.height) {
-            s_swapchain_resize_pending = 0;
-            return 0;
+    if (s_swapchain_resize_pending) {
+        /* The driver may have reported the resize first (Windows, X11), and the swapchain then
+         * has the new size already. A minimized window has no size: the event waits until it has
+         * one. Android always rebuilds: its event can also be a turn of the display at the same
+         * size. */
+        if (!s_surface_size_late && swap_wanted_extent(&w, &h, NULL)) {
+            if (!w || !h) return 0;
+            if (w == s_swap_ext.width && h == s_swap_ext.height) {
+                s_swapchain_resize_pending = 0;
+                return 0;
+            }
         }
+        s_swapchain_resize_pending = 0;
+        s_resize_looking = s_surface_size_late;
+        s_resize_look_from_ns = s_resize_clock_ns();
+        fprintf(stderr, "sdl3vk: the window changed size; the swapchain is rebuilt\n");
+    } else {
+        int has_window_size = 0;
+        const int answered = swap_wanted_extent(&w, &h, &has_window_size);
+        const int changed = answered && w && h &&
+                            (w != s_swap_ext.width || h != s_swap_ext.height);
+        const int look = sdl3vk_resize_look(changed, has_window_size,
+                                            s_resize_clock_ns() - s_resize_look_from_ns);
+        s_resize_looking = (look & SDL3VK_RESIZE_LOOK_AGAIN) != 0;
+        if (!(look & SDL3VK_RESIZE_REBUILD)) return 0;
+        fprintf(stderr, "sdl3vk: the surface took its new size after the window; the swapchain is "
+                        "rebuilt\n");
     }
-#endif
-    s_swapchain_resize_pending = 0;
-    fprintf(stderr, "sdl3vk: the window changed size; the swapchain is rebuilt\n");
     if (!create_swapchain() && s_renderer_terminal) return -1;
     return 0;
 }
@@ -1607,7 +1673,7 @@ static int create_swapchain(void) {
     s_hdr_on = hdr >= 0;
     s_swap_fmt = s_hdr_on ? HDR_PICTURE_FORMAT : pick.format;
     s_swap_color_space = pick.colorSpace;
-    s_swap_ext = ext;
+    s_swap_ext = s_swap_old_size_looks ? s_swap_old_size : ext;
 
     uint32_t n = caps.minImageCount + 1;
     if (caps.maxImageCount && n > caps.maxImageCount) n = caps.maxImageCount;
@@ -1621,6 +1687,10 @@ static int create_swapchain(void) {
     sci.imageExtent      = ext;
     sci.imageArrayLayers = 1;
     sci.imageUsage       = (VkImageUsageFlags)SDL3VK_SWAP_IMAGE_USAGE;   /* checked above */
+#ifdef SR_WINDOW_SELFTEST
+    s_window_readable = (usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+    if (s_window_readable) sci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+#endif
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     sci.preTransform     = (VkSurfaceTransformFlagBitsKHR)pre_xform;
     sci.compositeAlpha   = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -2135,6 +2205,31 @@ int sdl3vk_suboptimal_needs_rebuild(int rotated_by_compositor, unsigned want_w, 
 int sdl3vk_resize_rebuild_due(int pending, int have_swapchain, int in_background,
                               int surface_lost) {
     return pending && have_swapchain && !in_background && !surface_lost;
+}
+
+int sdl3vk_surface_has_window_size(int supported, int current, unsigned cur_w, unsigned cur_h,
+                                   unsigned win_w, unsigned win_h, unsigned min_w, unsigned min_h,
+                                   unsigned max_w, unsigned max_h) {
+    const int turned = 2 | 8 | 32 | 128;   /* as in sdl3vk_pick_swap_transform */
+    unsigned w = 0, h = 0, ww = 0, wh = 0;
+    const int pre = sdl3vk_swap_extent(supported, current, cur_w, cur_h, win_w, win_h, min_w, min_h,
+                                       max_w, max_h, &w, &h);
+    /* The window's size, clamped as an extent is: what a surface without a size of its own gets. */
+    (void)sdl3vk_swap_extent(supported, current, UINT32_MAX, UINT32_MAX, win_w, win_h, min_w, min_h,
+                             max_w, max_h, &ww, &wh);
+    if (w == ww && h == wh) return 1;
+    if (!(pre & turned)) return 0;
+    /* Made with the surface's own turn, the extent can be in the display's orientation. */
+    (void)sdl3vk_swap_extent(supported, current, UINT32_MAX, UINT32_MAX, win_h, win_w, min_w, min_h,
+                             max_w, max_h, &ww, &wh);
+    return w == ww && h == wh;
+}
+
+int sdl3vk_resize_look(int changed, int has_window_size, uint64_t since_event_ns) {
+    int todo = changed ? SDL3VK_RESIZE_REBUILD : 0;
+    if ((changed || !has_window_size) && since_event_ns < SDL3VK_RESIZE_LOOK_NS)
+        todo |= SDL3VK_RESIZE_LOOK_AGAIN;
+    return todo;
 }
 
 /* Guard the Vulkan values the surface-format pick compares against (passed as plain ints, see
@@ -4217,6 +4312,7 @@ static bool touch_area_point(const SDL_TouchFingerEvent *t, float *x, float *y, 
     NkTouchArea area;
     touch_window_area(&ww, &wh, &area);
     if (area.h <= 0.0f) return false;
+    s_touch.layout = &sdl3vk_get_input_profile()->touch[wh > ww];
     nk_touch_area_point(&area, ww, wh, SDL_clamp(t->x, 0.0f, 1.0f), SDL_clamp(t->y, 0.0f, 1.0f),
                         x, y, shape);
     return true;
@@ -4246,6 +4342,7 @@ int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out) {
     out->area.w = area.w * sx;
     out->area.h = area.h * sy;
     out->area.per_mm = area.per_mm * sy;
+    out->layout = &sdl3vk_get_input_profile()->touch[wh > ww];
     nk_touch_controls_sample(&s_touch, &out->pressed, &out->lx, &out->ly);
     float cx = 0.0f, cy = 0.0f;
     out->stick_down = nk_touch_controls_stick_centre(&s_touch, &cx, &cy);
@@ -5092,35 +5189,18 @@ static void poll_input_on_this_stack(void *arg) {
 static int s_play_paused;
 static int s_display_kept_awake = -1;   /* what SDL was last told: 1 awake, 0 may sleep, -1 not yet */
 
-/* Project only the outer controls' vertical spans to their edge. SDL's safe area
- * starts inside the gesture strip, so the buttons alone would miss it. */
-enum { TOUCH_EDGE_INTS = 5 * 4 };
-static int touch_edges(int edges[TOUCH_EDGE_INTS]) {
-    static const int ids[] = { NK_TOUCH_ZONE_L, NK_TOUCH_ZONE_R, NK_TOUCH_ZONE_CIRCLE,
-                               NK_TOUCH_ZONE_DPAD, NK_TOUCH_ZONE_STICK };
-    float w, h;
-    NkTouchArea area;
-    NkTouchZone zones[NK_TOUCH_ZONE_COUNT];
-    if (!touch_pad_active() || padscript_active()) return 0;
-    touch_window_area(&w, &h, &area);
-    nk_touch_zones(&area, zones);
-    int n = 0;
-    for (size_t i = 0; i < sizeof ids / sizeof ids[0]; i++) {
-        const NkTouchZone z = zones[ids[i]];
-        const int left = ids[i] != NK_TOUCH_ZONE_R && ids[i] != NK_TOUCH_ZONE_CIRCLE;
-        edges[n++] = left ? 0 : (int)floorf(z.x);
-        edges[n++] = (int)floorf(z.y);
-        edges[n++] = left ? (int)ceilf(z.x + z.w) : (int)w;
-        edges[n++] = (int)ceilf(z.y + z.h);
-    }
-    return n;
+static int touch_edges(int edges[NK_TOUCH_EDGE_INTS]) {
+    float w = 0, h = 0;
+    NkTouchArea area = {0};
+    if (touch_pad_active() && !padscript_active()) touch_window_area(&w, &h, &area);
+    return nk_touch_edges(&area, w, h, sdl3vk_get_input_profile()->touch, edges);
 }
 
 #ifdef SDL_PLATFORM_ANDROID
 static void android_play_state(void *arg) {
-    static int last_playing = -1, last_count, last_edges[TOUCH_EDGE_INTS];
+    static int last_playing = -1, last_count, last_edges[NK_TOUCH_EDGE_INTS];
     const int playing = *(int *)arg;
-    int edges[TOUCH_EDGE_INTS];
+    int edges[NK_TOUCH_EDGE_INTS];
     const int count = playing ? touch_edges(edges) : 0;
     if (playing == last_playing && count == last_count &&
         !memcmp(edges, last_edges, count * sizeof(int))) return;
@@ -5545,6 +5625,9 @@ static void present_canvas_finish(VkCommandBuffer cmd, uint32_t idx) {
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         hdr_encode(s_hdr, cmd, s_swap_img[idx], (float)s_hdr_nits, s_hdr_red_high);
     }
+#ifdef SR_WINDOW_SELFTEST
+    window_record(cmd, s_swap_img[idx]);
+#endif
     barrier(cmd, s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
             VK_ACCESS_TRANSFER_WRITE_BIT, 0,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
@@ -6420,6 +6503,8 @@ static int64_t android_thread_cpu_ns(void) {
  * counted (ace_display_rate_hz). */
 static float android_title_rate_hz(void) {
     const AceConfig *cfg = ace_effective();
+    /* ANativeWindow_setFrameRate: zero clears the fixed-rate request. */
+    if (cfg && cfg->smooth == ACE_SMOOTH_MATCH) return 0.0f;
     return ace_display_rate_hz(ace_rate_stable(), cfg && cfg->smooth != ACE_SMOOTH_OFF);
 }
 
@@ -6531,7 +6616,8 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
     int pass_ran = 0;                /* the show pass recorded into this present (Sdl3VkShowDone) */
     int ui_ran = 0;                  /* the UI pass ran during this present (sdl3vk_set_ui_done) */
     uint64_t pass_submission = 0;
-    poll_input(&quit);
+    /* Extra refreshes must not consume input before the next guest poll. */
+    if (src || upload || ace_effective()->smooth != ACE_SMOOTH_MATCH) poll_input(&quit);
     if (quit) { why = "window closed during present"; goto fail_quit; }
     /* A lost window surface is replaced first; while there is none (the app is in the
      * background, or the platform has no window surface) the frame is not shown and nothing
@@ -8608,8 +8694,10 @@ static void shutdown_on_this_stack(void *unused) {
     s_restart_try_ns = s_restart_done_ns = 0;
     s_swap_extent_zero_fault = 0;
     s_swap_want_wider_fault = 0;
+    s_swap_old_size_looks = 0;
     s_surface_lost = 0;
     s_swapchain_resize_pending = 0;
+    s_resize_looking = 0;
     s_app_background = 0;
     s_app_away_since_ns = 0;
     app_edges_reset();

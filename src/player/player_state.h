@@ -17,6 +17,7 @@
 #include "nk_psp_psar_fonts.h"
 #include "nk_nickname.h"
 #include "nk_adhoc_relay.h"
+#include "nk_adhoc_lan_host.h"
 #include "nk_shared_helpers.h"
 #include "input_settings.h"
 #include "package_builder.h"
@@ -376,6 +377,7 @@ typedef struct {
     bool validation_failed;
     bool explicit_retry_pending;
     bool runtime_available;
+    bool is_showcase_package;
     char disc_id[MAX_DISC_ID_LEN];
     char title_id[64];
     char selected_executable[MAX_PATH_LEN];
@@ -400,6 +402,7 @@ typedef struct {
  * title may legitimately switch between EBOOT.BIN and a fallback. */
 typedef struct {
     bool valid;
+    bool is_showcase_package;
     char disc_id[MAX_DISC_ID_LEN];
     char title_id[64];
     char selected_executable[MAX_PATH_LEN];
@@ -459,6 +462,7 @@ typedef struct {
        timing package's, and its target_title_id is the title's own. An Ace
        launch with Wider culling on builds and launches with it (section 9.9). */
     bool cull_available;
+    bool cull_offers_ace; /* A versioned hook with a switch the player knows. */
     char cull_package_id[NK_MAX_ENHANCEMENT_PACKAGE_ID];
     bool cull_shipped;
     char cull_problem[160];
@@ -500,7 +504,7 @@ typedef enum {
     PLAYER_PART_READOUT,       /* the speed readout: 0 or 1 */
     PLAYER_PART_NOTICE,        /* the in-game badge at start: 0 or 1 */
     PLAYER_PART_WIDE,          /* widescreen Fill (#1881): 0 off, 1 fill */
-    PLAYER_PART_SMOOTH,        /* smooth motion (#1272): 0 off, 1 x2 */
+    PLAYER_PART_SMOOTH,        /* smooth motion (#1272): 0 off, 1 x2, 2 match */
     PLAYER_PART_SAS,           /* band-limited SAS resampling (#2054, section 11.3.1): 0 off, 1 sinc */
     PLAYER_PART_TESS,          /* finer Bezier and spline patches (#2053, section 11.3.7): 0 off, or the
                                   factor 2, 3 or 4. Off in a fresh file; alters GE timing */
@@ -962,6 +966,7 @@ typedef enum {
     PLAYER_PREREQ_CONSENT,
     PLAYER_PREREQ_BOOTSTRAP,
     PLAYER_PREREQ_DOWNLOAD,
+    PLAYER_PREREQ_UNPACK,      /* the ZIP's own packed tools (#4266): no consent, no download */
     PLAYER_PREREQ_INSTALLED,
     PLAYER_PREREQ_FAILED,
     PLAYER_PREREQ_CANCELLED
@@ -994,6 +999,11 @@ typedef struct {
     bool from_queue;
     bool pinned;
     char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
+    /* The problem report page waits for the unpacking, with a build or alone (#4266). */
+    bool open_report;
+    /* The unpacking just ended well, for the build that resumes: a file that is gone again by
+       then is taken by another program, and unpacking once more would not end. */
+    bool unpacked;
     /* The verified release bundle (#1285) the About screen listed, or empty
        when it listed the per-user download; licence texts open from here. */
     char bundle_root[NK_MAX_PATH];
@@ -1081,6 +1091,7 @@ typedef enum {
     PLAYER_PICK_SAVE,          /* Saves > Add a save, on a desktop (#4824) */
     PLAYER_PICK_TEXPACK_ZIP,   /* a game's Enhanced page > Add a texture pack (.zip) (#4081) */
     PLAYER_PICK_INPUT_FILES,   /* Choose files, for a disc that needs decrypted files (#4871) */
+    PLAYER_PICK_DISC_LIST,
     PLAYER_PICK_KIND_COUNT
 } PlayerPickKind;
 
@@ -1149,8 +1160,10 @@ typedef enum {
                                          card names (leave_out_saves) out of the first move */
     PLAYER_ERROR_RETRY_PLAY,          /* "Play anyway" (#5919): launch subject_disc_id, whose save
                                          to bring in the card names */
-    PLAYER_ERROR_RETRY_OPEN_DATA_FOLDER /* "Open data folder" (#5056): show the data folder in
+    PLAYER_ERROR_RETRY_OPEN_DATA_FOLDER, /* "Open data folder" (#5056): show the data folder in
                                          use in a file manager; the card stays, and needs no game */
+    PLAYER_ERROR_RETRY_OPEN_SAVES     /* "Open save folder" (#5988): show the saves folder, in
+                                         which the card says what to look at; the card stays */
 } PlayerErrorRetry;
 
 /* The choices one start runs with ("Play without the pack", "Start without these saves", Add and
@@ -1654,12 +1667,10 @@ typedef struct {
     /* Rebuild all: several images share the disc ID, and the check says which one the package
        was built from. The session has no iso_path until then. */
     bool choose;
+    /* The build tools were unpacked right before this check, for the build that waits for it
+       (PlayerPrerequisiteState.unpacked). */
+    bool after_unpack;
 } PlayerBuildDiscCheck;
-
-typedef struct {
-    char iso_path[MAX_PATH_LEN];
-    char content_sha1[41];
-} PlayerBuildDiscImage;
 
 /* What the worker needs, so that it never reads the app. */
 typedef struct {
@@ -1668,9 +1679,9 @@ typedef struct {
     char disc_id[MAX_DISC_ID_LEN];
     char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
     bool choose;
-    PlayerBuildDiscImage image;     /* without choose: no memory to run out of */
+    GameRecord image;     /* without choose: no memory to run out of */
     int image_count;                /* with choose */
-    PlayerBuildDiscImage *images;   /* player_build_disc_request_free */
+    GameRecord *images;   /* player_build_disc_request_free */
 } PlayerBuildDiscRequest;
 
 typedef enum {
@@ -1690,6 +1701,7 @@ typedef struct {
        iso_path, or all of the disc ID's, added up, when none of several is the package's. */
     uint64_t files;
     PlayerBuildDiscResult result;
+    PlayerPackageBuildPreflight preflight;   /* for the chosen image only */
 } PlayerBuildDiscAnswer;
 
 /* Also forward-declared by ui/player_ui_nk.h; C99 allows one typedef of a name. */
@@ -1697,6 +1709,7 @@ typedef struct {
 #define NK_PLAYER_APP_TYPEDEF
 typedef struct PlayerApp PlayerApp;
 #endif
+typedef struct PlayerRuntimeCheck PlayerRuntimeCheck;
 
 /* What stopped the running game: the player's own Stop, or a notice or limit with a card. */
 typedef enum {
@@ -1728,7 +1741,7 @@ typedef enum {
     PLAYER_COVER_HELD   /* not on this device, and Performance mode downloads none (#5339) */
 } PlayerCoverArtState;
 
-/* One press of Refresh cover art, from the press until every verified disc has its answer. */
+/* One press of Refresh cover art, until every eligible disc has its answer. */
 typedef struct {
     bool active;
     NkCoverArtMisses done;  /* the discs answered so far; a library sync does not lose them */
@@ -1922,6 +1935,7 @@ struct PlayerApp {
     /* Directory holding the player executable; the package builder finds
        tools/nk_cli.py relative to it. Empty when unknown. */
     char install_root[MAX_PATH_LEN];
+    bool tools_packed;      /* this ZIP holds its build tools packed (#4266); set with install_root */
     /* The folder this process was started with --user-data-root, absolute, or empty
        for the default (or portable) folder. A Steam shortcut passes it on (#2152). */
     char user_data_root[MAX_PATH_LEN];
@@ -1980,6 +1994,9 @@ struct PlayerApp {
        VIEW_ONLINE_PLAY_CARD and its page with Online play's), and the address it names: ""
        while this device has no home-network address to host on and none was typed. */
     bool local_play_card;
+    NkLanDiscovery discovery;
+    bool discovery_requested;
+    const char *discovery_status;
     char local_play_card_address[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
     /* Local play's last notice (what changed and when it applies), shown as the Local play
        row's sentence on Online and developer; empty when none. */
@@ -2142,6 +2159,7 @@ struct PlayerApp {
     /* The library card requests a package-status worker retry through this
        flag; worker creation and queue ownership stay on the main event loop. */
     bool request_package_status_retry;
+    PlayerRuntimeCheck *runtime_check; /* Play waits for the packaged files to pass. */
     /* A control asked to start game `request_launch_index`. The launch runs
        on a worker the event loop in main.c owns (#1298), so renderers raise
        this instead of starting the game from draw code. */
@@ -2204,6 +2222,14 @@ struct PlayerApp {
        for none. One game at a time and never saved: a start that works, choosing another game or
        closing Nakagawa turns it off. */
     PlayerGameIdentity record_next;
+    NkProcessHandle play_review;
+    NkFileLock play_review_lock;
+    int play_cursor;
+    uint64_t play_now;
+    struct { uint64_t next_ms; bool offer; } play_cache[MAX_LIBRARY_GAMES];
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+    unsigned play_lookups;
+#endif
     /* The running or last recorded session of this launcher: its game, its file, and what the
        file was found to hold when the session ended. */
     PlayerGameIdentity recording_game;
@@ -2327,6 +2353,7 @@ struct PlayerApp {
     size_t drop_new;         /* of those, the files of the drop that arrives or came last */
     size_t drop_not_taken;   /* of those, the files past the queue's limit */
     size_t drop_skipped;     /* of those, the files that are not disc images */
+    size_t drop_demos;       /* copies of demos already in the library */
     char drop_skipped_name[96]; /* the first of them, by its file name */
     size_t drop_too_long;    /* of those, the files whose path does not fit a queue slot (#4737) */
     char drop_long_name[96]; /* the first of them, by its file name */
@@ -2374,13 +2401,16 @@ struct PlayerApp {
     char older_saves_notice[768];
     bool older_saves_notice_visible; /* the library has shown it; leaving it clears it */
     /* The save folders the running launch's boot events name as refused and not recovered
-     * since, by their own names, in a list that grows with the run (save_refused_cap rows);
-     * save_refused_total is how many the runtime holds refused after its last event, which also
-     * counts a folder the list had no memory left to keep. Freed by each launch, and once the
-     * run's end has named them. */
+     * since, by their own names, in a list that grows with the run (save_refused_cap rows), with
+     * save_refused_index holding 1-based row indices in a power-of-two table so lookup stays fast
+     * for long lists (#6249); save_refused_total is how many the runtime holds refused after its
+     * last event, which also counts a folder the list had no memory left to keep. Freed by each
+     * launch, and once the run's end has named them. */
     char (*save_refused)[NK_SAVEDATA_EVENT_NAME_MAX];
     size_t save_refused_count;
     size_t save_refused_cap;
+    size_t *save_refused_index;
+    size_t save_refused_index_cap;
     unsigned long save_refused_total;
     /* What the last run of each game left refused (#4850), oldest first, for its Saves page's Set
      * this save aside. Kept until the launcher closes and never written down: a refusal is what
@@ -2482,13 +2512,20 @@ struct PlayerApp {
     PlayerOutdatedState outdated;
     PlayerRebuildQueue rebuild_queue;
     PlayerBuildDiscCheck build_disc_check;
+    bool build_disc_worker;     /* its worker still runs, a cancelled one too (main.c) */
     /* Games just added, in the order their setup ended, until their package check says whether
        they need a build (Settings > Build games when added, #4009). */
-    PlayerGameIdentity added_games[MAX_LIBRARY_GAMES];
+    PlayerRebuildEntry added_games[MAX_LIBRARY_GAMES];  /* disc_id and image, as in the queue */
     int added_game_count;
+    bool added_games_read_only;  /* a newer file, or one we could not read or set aside */
 
     /* The added images waiting for their disc check, and the one running. */
     PlayerDiscCheckState disc_check;
+    NkDiscDat disc_list;
+    NkDiscListSource disc_list_source;
+    bool disc_list_loaded;
+    char disc_list_note[512];
+    bool request_disc_list_picker;
 
     /* The library image the running game was started from (its card's iso_path):
        a card raised when it stops names that image, not only its disc ID. */
@@ -2509,6 +2546,9 @@ struct PlayerApp {
 
 /* State management API */
 void player_app_init(PlayerApp *app);
+/* Android draws the start mark between these two parts of player_app_init. */
+void player_app_init_profile(PlayerApp *app);
+void player_app_init_data(PlayerApp *app);
 /* Sets library_notice and library_not_loaded from what nk_library_load returned into
  * app->library: a newer player's library.json is named and kept, and one that could not
  * be read is said, never read as empty. */
@@ -2520,6 +2560,25 @@ bool player_app_add_game(PlayerApp *app, const GameRecord *game);
  * prepared root and last-played time so re-adding never discards a completed
  * extraction. Returns true when anything was carried over. */
 bool player_merge_readded_game(const GameRecord *existing, GameRecord *incoming);
+
+/* The Redump list the disc labels follow. The paths are filled in on the launcher's thread; the
+   read itself touches no PlayerApp, so a worker can do it. */
+typedef struct {
+    char data_root[NK_MAX_PATH];
+    char bundled[NK_MAX_PATH];
+    NkDiscDat dat;
+    NkDiscListSource source;
+    NkDiscExpandStatus status;
+} PlayerDiscListRead;
+void player_app_disc_list_paths(const PlayerApp *app, PlayerDiscListRead *read);
+void player_disc_list_read(PlayerDiscListRead *read);
+/* Takes over what was read and corrects the labels. A list that the user imported or reset
+   meanwhile stays, and the one read is freed. */
+void player_app_disc_list_take(PlayerApp *app, PlayerDiscListRead *read);
+/* All of it at once, before the first frame. */
+void player_app_disc_list_load(PlayerApp *app);
+/* A NULL file switches back to the bundled list. */
+bool player_app_disc_list_change(PlayerApp *app, const char *file);
 
 /* Disc verification (PlayerDiscCheckState). Queue the image of a game in the
  * library for a check: a disc the user added (not a sample or a showcase demo)
@@ -2625,9 +2684,9 @@ const char *player_no_backup_text(PlayerNoBackup why);
 /* Why a title cannot be removed now, or NULL when it can: a showcase demo,
  * a game that starts or runs, a build, a disc copy or another removal in progress. */
 const char *player_app_removal_blocker(const PlayerApp *app, int game_index);
-/* What a cancelled build that is still ending makes the player wait for, or NULL when there is
- * none. Remove, Factory reset and Clear shared library cache show it while their button waits,
- * and the button works again once the build has ended (#5921). */
+/* What a cancelled build that is still ending, or the worker of its disc check, makes the player
+ * wait for, or NULL when there is none. Remove, Factory reset and Clear shared library cache show
+ * it while their button waits, and the button works again once both have ended (#5921, #6154). */
 const char *player_app_build_stopping_text(const PlayerApp *app);
 /* Whether Remove is offered for a title: nothing blocks it, or only a cancelled build that is
  * still ending, which the Remove card waits for. */
@@ -2772,8 +2831,11 @@ typedef enum {
 
 /* Where the Saves page works (#2744), by the layout record of the saves folder
  * (nk_memstick_layout.h):
- * - OLD_FOLDER: there is no record and no shared stick. Every action works on <saves>/<slot>, as
- *   before.
+ * - OLD_FOLDER: there is no record and no shared stick, as always on Android. Every action works on
+ *   <saves>/<slot>, all of which is the game's. Its backups leave out what they do on the stick
+ *   (below), and the archive's comment then says so: Restore puts such a backup back unit by unit,
+ *   and one of the whole folder in the place of the folder. Remove with saves deletes the folder, so
+ *   it needs a backup of all of it, or asks.
  * - MOVING: the first move to the shared stick is under way, or stopped before its end (the
  *   refusal tells which by the stick lock: a game's start finishes it). Back up and Open save folder work
  *   on the old folder; Restore, Add a save and Remove with saves refuse with SAVES_NOT_MOVED,
@@ -2783,24 +2845,35 @@ typedef enum {
  *   no game's), and every write holds the stick lock (<saves>/.nakagawa-stick.lock) taken with
  *   no wait: a held lock refuses at once with STICK_IN_USE.
  *   - Back up zips the game's units, named relative to the stick, in the same folder and with
- *     the same names as before. A PSP/GAME folder (a data install, a homebrew program) that the
- *     backup can't hold beside the saves (NK_ZIP_MAX_*) is left out and named (#5625). The
- *     backup before play leaves out all of a disc game's PSP/GAME folders.
+ *     the same names as before. An install that the backup can't hold beside the saves
+ *     (NK_ZIP_MAX_*) is left out and named (#5625): a PSP/GAME folder (a disc game's data, a
+ *     homebrew program), or a PSP/SAVEDATA folder whose files are those of the disc's
+ *     PSP_GAME/INSDIR. The backup before play leaves out all installs of a disc game. Of a homebrew
+ *     program's own folder both hold what it wrote and its small own files, a save that came with
+ *     the folder among them (nk_pbp_homebrew_written), and the archive's comment says so with the
+ *     version of the program; where that can't be told, and before a removal, a restore or an added
+ *     save, the folder is one unit. Before the first start, when nothing of the program is on the
+ *     stick, both take those small files from its import.
  *   - Restore writes back the archive's units (an old whole-folder backup is stick-relative
  *     too), one at a time through a staged copy outside the stick, and records them as the
  *     game's in its claims record when no other rule gives them to it. A unit it replaces moves
  *     whole to Kept copies/<disc ID>-restore-<stamp>/; another game's unit and a shared one are
- *     not written, and are named.
+ *     not written, and are named. A homebrew program's files go back file by file into its folder,
+ *     and one that the archive doesn't hold gets the import's bytes back if it was changed since. A
+ *     file that the program made after the backup stays. When the program there is another version,
+ *     its import is gone or a file has no place there, none of them does, and the folder is named.
  *   - Add a save copies into the stick's PSP/SAVEDATA, asks first (ASK_NAME) for a name that
  *     begins with none of the game's names, refuses another game's or a shared save of that
  *     name, and moves the save it replaces to Kept copies/<disc ID>-add-<stamp>/.
  *   - Open save folder opens the stick's PSP/SAVEDATA.
- *   - Remove from library with saves backs up the game's units, then deletes only its own. A
- *     PSP/GAME folder left out of that backup stays, and the removal names it.
+ *   - Remove from library with saves backs up the game's units, then deletes only its own. An
+ *     install left out of that backup stays, and the removal names it.
  *   The old per-game folders are only read in this state: nothing here changes or deletes one.
- * - REFUSED: the record is newer, damaged or unreadable, or a stick is there without it. Every
+ * - REFUSED: the record is newer, damaged or unreadable, or the stick or its record is gone. Every
  *   action refuses with the record's code (SAVES_LAYOUT_NEWER, SAVES_LAYOUT_DAMAGED,
- *   SAVES_LAYOUT_IO, SAVES_LAYOUT_RECORD_MISSING). */
+ *   SAVES_LAYOUT_IO, SAVES_LAYOUT_RECORD_MISSING, SAVES_LAYOUT_STICK_MISSING).
+ * In every place an action that needs the stick lock refuses with SAVES_FOLDER_NOT_WRITABLE, and
+ * names the saves folder, when this account may not open or make the lock file there (#5988). */
 typedef enum {
     PLAYER_SAVES_OLD_FOLDER = 0,
     PLAYER_SAVES_MOVING,
@@ -2812,6 +2885,7 @@ typedef enum {
 typedef struct {
     char path[NK_MAX_PATH];  /* relative to the stick, with '/': "PSP/SAVEDATA/ULUS99999DATA00" */
     uint64_t bytes;
+    bool unread;
     bool shared;             /* another library game claims it too */
 } PlayerSaveUnit;
 
@@ -2840,10 +2914,13 @@ typedef struct {
     size_t left_out_count;
     bool left_out_own;
     char left_out[NK_MAX_PATH];
-    char problem[256];       /* why the units could not be read, "CODE: sentence", or "" */
-    bool record_missing;     /* place is REFUSED: a stick is there, but its record is not */
+    char problem[NK_MAX_PATH + 256]; /* why the units could not be read, "CODE: sentence", or "" */
+    bool record_missing;     /* place is REFUSED: a stick is or was there, but its record is not */
+    bool stick_missing;      /* place is REFUSED: the record says the stick is ready, but it is not there */
     PlayerSaveUnitsProblemKind problem_kind;
     char recovery_path[NK_MAX_PATH * 2]; /* the whole path of a failed swap recovery, or "" */
+    char half_restored[NK_MAX_DISC_ID_LEN]; /* the game whose restore was cut off with some of its saves
+                                               back and some not, or "" */
 } PlayerSaveUnitSummary;
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
@@ -2852,6 +2929,11 @@ extern int g_player_state_test_settings_padding;
 /* Test seam: the most rows the list of refused saves may grow to; growing past it fails as it
    does when memory runs out (#4851). */
 extern size_t g_player_state_test_save_refused_rows_max;
+/* Test seam: the largest hash index table the refused-save list may allocate; growing past it
+   fails as it does when memory runs out (#6249). */
+extern size_t g_player_state_test_save_refused_index_cap_max;
+/* Test seam: folder-name comparisons made while updating the run's refused-save list (#6249). */
+extern size_t g_player_state_test_save_refused_compares;
 /* Test seam (player-state test build only): called in player_app_monitor_game_session
    after its live read of the session file and before it checks whether the child
    still runs, so a test can append what a child wrote between those two points. */
@@ -2911,6 +2993,8 @@ extern bool (*g_player_saves_test_refuse_record_file)(PlayerRecordStep step);
 void player_saves_test_record_room(size_t bytes);
 /* While set, the swap record stays when a swap ends, as a stop before its removal leaves it. */
 void player_saves_test_fail_swap_finish(bool fails);
+/* While set, a restore's plan can't be removed, as while another program has it open. */
+void player_saves_test_hold_plan(bool holds);
 /* What becomes of the system's words in the middle of a sentence. */
 void player_saves_test_drop_full_stop(char *text);
 /* As if Nakagawa stopped at the nth rename: it and every later one fail, and the record of the
@@ -3157,8 +3241,9 @@ bool player_app_save_date_text(int64_t when, char *out, size_t out_size);
 /* The current local time as a backup stamp, YYYYMMDD-HHMMSS. */
 void player_app_save_stamp_now(char *out, size_t out_size);
 /* Writes a backup of the title's save folder (on the shared stick, its units), named with
- * `stamp`, and reads it back whole before keeping it. NOTHING when the folder is missing or
- * empty, or the game has no units on the stick. out_path gets the new file's path. On DONE,
+ * `stamp`, and reads it back whole before keeping it. PlayerSavesPlace says what it leaves out.
+ * NOTHING when the folder is missing or empty, or the game has no units on the stick, or nothing that
+ * goes into a backup. out_path gets the new file's path. On DONE,
  * error names what was too big for the backup and left out, or is empty. */
 PlayerSavesResult player_app_back_up_saves(PlayerApp *app, int game_index, const char *stamp,
                                            PlayerSaveBackupKind kind, char *out_path,
@@ -3207,9 +3292,10 @@ size_t player_app_list_save_backups(const PlayerApp *app, int game_index, Player
  * before that swap deletes the new folder and leaves the saves as they were; a failed swap
  * puts the old folder back. A swap that cannot be confirmed on the disk afterwards still returns
  * DONE (the saves are restored, and the old ones kept), with `error` saying so.
- * On the shared stick the archive's units are written one by one instead (PlayerSavesPlace),
- * `kept` gets the Kept copies folder of the units it replaced (empty when none), and on DONE
- * `error` names the units it did not write because they are another game's or shared. A unit
+ * On the shared stick, and for a backup that isn't the whole save folder, the archive's units are
+ * written one by one instead (PlayerSavesPlace), `kept` gets the folder of the units it replaced, in
+ * Kept copies or "<folder>-aside-<stamp>" (empty when none), and on DONE `error` names the units it
+ * did not write because they are another game's or shared, or a homebrew program's that changed. A unit
  * whose write fails part way is put back; the units written before it stay restored, and `error`
  * says where each one replaced is. */
 PlayerSavesResult player_app_restore_saves(PlayerApp *app, int game_index,
@@ -3288,6 +3374,7 @@ typedef struct {
     size_t refused_count, refused_total;
     PlayerSaveBackup backups[PLAYER_SAVES_PAGE_BACKUPS];
     size_t backup_count, backup_total;
+    bool backups_unread;                  /* their folder was not listed whole: there may be more */
 } PlayerSavesPage;
 /* False while a game starts, and without the memory for the copy. */
 bool player_app_saves_page_begin(PlayerApp *app, int game_index, PlayerSavesPage *page);
@@ -3559,9 +3646,8 @@ const char *player_runtime_stop_feature(const char *boundary);
    `answer` is NK_ANDROID_VULKAN_1_1 from the launcher: "1", "0", or empty or NULL when the device
    gave no answer, which says nothing. */
 bool player_vulkan_missing(NkHostKind host, const char *answer);
-/* The details of a game that ended while it started: its exit code, and on Android what the
-   title's process meant by it (EXIT_REFUSED and EXIT_NOT_STARTED in TitleActivity.java); `reason`
-   is the word it recorded with the second (TitleLibrary.StartFailure), or NULL. */
+/* For a game that ended during startup, reason is the Windows DLL error,
+   the Android TitleLibrary.StartFailure word, or NULL. */
 void player_early_exit_details(NkHostKind host, int exit_code, const char *reason,
                                uint64_t elapsed_ms, char *out, size_t out_size);
 /* The title and message of the window-unavailable card (#5083). A PC's names a window and a
@@ -3597,6 +3683,7 @@ bool player_app_finish_problem_report(PlayerApp *app, const PlayerReportState *r
                                       bool created, PlayerReportGame *start);
 bool player_app_next_problem_report(PlayerApp *app, PlayerReportGame *start);
 bool player_app_discover_showcase(PlayerApp *app, const char *executable_directory);
+bool player_app_open_showcase_image(PlayerApp *app, const GameRecord *game);
 
 /* True when a disc directory entry name is safe to write under the private
  * per-title folder (the tooling's FILENAME_RE and WINDOWS_RESERVED rules). */
@@ -3607,6 +3694,9 @@ bool player_module_qualified_name(const char *rel_path, const char *disc_name,
                             char *out, size_t out_size);
 bool player_game_is_showcase(const GameRecord *game);
 void player_app_set_runtime_root(PlayerApp *app, const char *root);
+/* Pass NULL to wait for hashes. Otherwise poll from the library and join on exit. */
+bool player_check_runtime_manifest(const char *exe, PlayerRuntimeCheck **pending, char *error, size_t cap);
+bool player_app_runtime_refused(PlayerApp *app, bool wait, char *error, size_t cap);
 /* Records the folder the player's executable is in (install_root; NULL or "" when unknown).
  * The library is loaded, and each title's package files read, before that folder is known, and
  * the packages the source tree ships are found through it (player_app_shipped_enhancements_root).
@@ -3651,7 +3741,7 @@ bool player_app_data_root(const PlayerApp *app, char *out, size_t out_size);
  * disc, title, selected executable and package variant. */
 bool player_runtime_package_cache_entry_is_for(
     const PlayerRuntimePackageCacheEntry *entry, const GameRecord *game);
-/* Two records name the same package (disc, title, executable and variant). */
+/* Two records name the same package (root, disc, title, executable and variant). */
 bool player_game_same_package(const GameRecord *a, const GameRecord *b);
 NkRuntimePackageStatus player_app_cached_runtime_package_status(
     const PlayerApp *app, const GameRecord *game);
@@ -3900,6 +3990,10 @@ bool player_app_boot_event_is_window_ready(const char *line);
 /* True while the running game hosts an open Local play room: its launch asked to host and the
    runtime has reported the room open and not closed (#4747). */
 bool player_app_local_play_hosting(const PlayerApp *app);
+bool player_app_can_show_room(const PlayerApp *app);
+void player_app_discovery_request(PlayerApp *app);
+void player_app_discovery_tick(PlayerApp *app, uint64_t now, bool allowed);
+void player_app_discovery_stop(PlayerApp *app);
 bool player_app_child_window_ready(PlayerApp *app);
 /* Fit a requested client rectangle into a display. `usable` is the display's
  * usable bounds and `frame` the window decoration, so the client area is
@@ -3953,11 +4047,8 @@ bool player_app_set_launcher_theme(PlayerApp *app, const char *id);
 void player_app_cycle_library_sort(PlayerApp *app);
 /* "Recently played", "Name A to Z" or "Recently added". */
 const char *player_library_sort_label(PlayerLibrarySort sort);
-/* A title's 60 FPS game-logic enhancement package (docs/ENHANCEMENT_CONTRACT.md section 9) is
- * Ace's part for that title. A title launches its enhanced build only when it has a usable
- * package and its 60 FPS game logic is on: Ace chosen with that part on, or the session flag.
- * Otherwise it launches the authentic package. GameRecord.enhancement_package_id carries the
- * choice to package checks, builds and launches. */
+/* Either package offers Ace. Only the timing package offers 60 FPS game logic. */
+bool player_app_title_has_ace(const PlayerApp *app, int game_index);
 
 /* Reads <user_root>/enhancements/<disc ID, lowercase>-60hz.json for `game` with
  * nk_json; when that file does not exist, the same name in `shipped_root` (the
@@ -4090,12 +4181,11 @@ const char *player_display_part_sentence(const PlayerApp *app, int part);
 /* A title that launches its enhanced 60 FPS build (GameRecord.enhancement_package_id set) calls
  * this with logic_60 true. An Enhanced or Ace launch then runs as Ace with its 60 FPS game logic
  * (the session flag on a title on Enhanced included), and smooth motion is off for it whatever
- * the settings say (docs/ENHANCEMENT_CONTRACT.md section 10.5): this build's smooth motion
- * interpolates only a 30 Hz source (section 10.6), and the item that interpolates a 60 Hz one is
- * #5196. The other parts are untouched, and an Authentic resolution stays off. */
+ * the settings say (docs/ENHANCEMENT_CONTRACT.md section 10.5).
+ * The other parts are untouched, and an Authentic resolution stays off. */
 void player_play_apply_logic_60(PlayerPlayResolved *play, bool logic_60);
 /* The resolved Ace line for a session: "off", or "v1;tier=enhanced;af=16;text=on;readout=off;
- * notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off" (tier=ace for Ace; smooth=match is never written).
+ * notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off" (tier=ace for Ace).
  * ";mips=on" follows twin only with the Smooth far textures part on; a missing mips is off.
  * ";stick=<counts>" follows only for Ace with the Stick dead zone part on and a title whose
  * catalog entry declares a dead zone (stick_counts > 0); a missing stick is off.
@@ -4240,6 +4330,7 @@ void player_app_cycle_enhanced_part(PlayerApp *app, int part);
  * package), then Library default again. Authentic also takes the title's 60 FPS game logic
  * off for as long as it is chosen. */
 void player_app_cycle_title_play_mode(PlayerApp *app, int game_index);
+void player_app_set_title_play_mode(PlayerApp *app, int game_index, PlayerPlayMode mode);
 PlayerPlayMode player_app_title_play_mode(const PlayerApp *app, int game_index);
 /* Whether the title's Ace offer waits to be seen (a clean play recorded it, #4263). */
 bool player_app_ace_offer_pending(const PlayerApp *app, int game_index);
@@ -4325,11 +4416,14 @@ int player_app_error_subject_index(const PlayerApp *app, const ErrorState *error
 int player_app_find_package_card(const PlayerApp *app, const GameRecord *game);
 /* How many cards carry disc_id (two images can share one). */
 int player_app_count_games_with_disc_id(const PlayerApp *app, const char *disc_id);
+/* Display only. Keep using the path for file access. */
+const char *player_game_added_image(const GameRecord *game);
 /* What tells a card's image apart when another card has its disc ID (#4415): the shortest
    end of the file's path, in whole names, that no other image of that disc ID ends with,
    such as "retail/Game.iso" beside "fan/Game.iso", or "Game (fan).iso" beside
    "Game.iso". It points into the card's own path (the compressed file the person added,
-   else the ISO). NULL when no other card has the disc ID. */
+   else the ISO) or into the name of a file picked on Android. NULL for an image with a
+   unique disc ID: its card shows that ID. */
 const char *player_app_image_label(const PlayerApp *app, int index);
 /* player_app_image_label for each of the first count cards, among those cards, into
    labels[0..count), with one sort instead of a scan of the library per card. */
@@ -4358,6 +4452,19 @@ bool player_app_should_attempt_window_handoff(bool interactive_window,
                                               bool game_running,
                                               bool handoff_attempted,
                                               bool child_window_ready);
+
+typedef enum { PLAYER_FRAMES_OFF, PLAYER_FRAMES_LOG, PLAYER_FRAMES_NOASK } PlayerLauncherFrames;
+PlayerLauncherFrames player_launcher_frames(const char *value);
+
+typedef struct {
+    uintptr_t window;  /* identity only */
+    uint64_t active_until_ms;
+    float asked;
+} PlayerLauncherRate;
+
+/* Negative means no call. Zero releases the display rate after three quiet seconds. */
+float player_launcher_rate(PlayerLauncherRate *rate, uint64_t now_ms, bool active,
+                           uintptr_t window, float highest, bool can_ask);
 
 /* How the launcher's loop runs one pass (#3740): whether it draws, and the longest it waits
  * for an event before the next pass. A launcher no one can see (minimised, hidden or covered)
@@ -4527,7 +4634,7 @@ typedef struct {
     size_t save_backup_unsure; /* saves on the shared stick that may be this game's, not backed up */
     /* The newest backup before play holds the saves as they are. False also when none was made. */
     bool save_backup_worked;
-    char save_backup_left_out[400]; /* PSP/GAME folders too big for that backup, by name */
+    char save_backup_left_out[400]; /* installs too big for that backup, by name */
     /* The play mode the session runs in (Authentic, Enhanced or Ace). */
     bool timing_enabled;
     PlayerPlayMode play_mode;
@@ -4550,6 +4657,9 @@ typedef struct {
     NkLaunchSession session;
 } PlayerLaunchWork;
 
+bool player_app_play_offer(PlayerApp *app, int index);
+bool player_app_set_learning(PlayerApp *app, int index, bool on);
+bool player_app_stop_review(PlayerApp *app);
 /* Session recording (#4969): whether a start of games[index] is recorded, and turn that on or
  * off. Both are false or do nothing for a game with no disc ID, and the switch stays as it is
  * while a game starts or runs. */
@@ -4739,7 +4849,8 @@ NkResult player_app_apply_input_profile_to_session(PlayerApp *app, const GameRec
  * is reported through the structured RUNTIME_PREMATURE_EXIT error (a clean
  * exit 0 after the first frame is a short successful run, #306). On Android
  * exit 126 or 127 without a boot event is that error at any time: the title's
- * process ended before its runtime ran (#4872). Any other later non-zero exit
+ * process ended before its runtime ran (#4872). On Windows the same rule applies
+ * to exit 10 and 11 when an SDL library could not load. Any other later non-zero exit
  * becomes RUNTIME_ERROR_EXIT. A child still running PLAYER_GAME_START_TIMEOUT_MS
  * after launch without a boot event or a named stop never started: the
  * tick stops it, reports RUNTIME_START_TIMEOUT and returns true (#1290).
@@ -4769,6 +4880,11 @@ bool player_app_poll_game_session(PlayerApp *app, uint64_t now_ms);
  * the ended game's output, so its run file is complete and every boot event read (#3750).
  * The game must have exited or been stopped. Nothing to do when its output was not relayed. */
 void player_app_finish_game_output(PlayerApp *app);
+/* Which SDL file Windows could not load for the game that ended with exit_code, NK_SDL_LOAD_ERROR
+ * or NK_TTF_LOAD_ERROR (#6168); NULL when the game ran or ended for another reason. The game opens
+ * no box of its own when the launcher started it, so the launcher has to say it. Ask before the
+ * run's output moves to the logs folder. */
+const char *player_app_sdl_start_failure(const PlayerApp *app, int exit_code);
 
 /* Commit the inspected, successfully staged title to the persistent library
  * and open the library outside setup. Runtime readiness remains separate:
@@ -5527,6 +5643,20 @@ void player_app_build_check_reported(PlayerApp *app);
 /* Per-build consent and progress state. Consent is never persisted. */
 bool player_app_prereq_begin(PlayerApp *app, int game_index,
                              bool python_missing, bool toolchain_missing);
+/* A ZIP that holds its tools packed (#4266): a build that needs them starts the unpacking (phase
+   PLAYER_PREREQ_UNPACK) and resumes by itself; the launcher's loop does the work
+   (package_builder_unpack_tools) and hands its result to player_app_unpack_finished. A build of the
+   queue unpacks behind whatever is open, and a card for it waits until the library is in front.
+   player_app_unpack_for_report: true when the report page has to wait for the tools, whose progress
+   card is then open; false when it can open now. */
+bool player_app_unpack_for_report(PlayerApp *app);
+void player_app_unpack_finished(PlayerApp *app, PackageUnpackResult result, const char *code,
+                                const char *message);
+/* Once, after an unpacking the report page waited for: open that page now. */
+bool player_app_unpack_take_report(PlayerApp *app);
+/* The install root for the report's Python and nk_cli.py (package_builder_report_root). False when a
+   packed ZIP's are not there: the report then looks for no other Python. */
+bool player_app_report_root(const PlayerApp *app, char *out, size_t out_size);
 void player_app_prereq_accept(PlayerApp *app, bool bootstrap_python);
 void player_app_prereq_update_progress(PlayerApp *app, const char *item,
                                        uint64_t item_received,
@@ -5722,7 +5852,8 @@ void player_app_clear_shared_library_cache(PlayerApp *app);
    downloaded tools, covers for the cover art cache. Their labels read
    "Measuring…" until the result lands. */
 void player_app_request_storage_sizes(PlayerApp *app, bool build, bool covers);
-/* Refresh cover art: every verified disc's cover is downloaded again, and each old one stays
+bool player_app_cover_art_eligible(const PlayerApp *app, int index);
+/* Refresh cover art: every eligible disc's cover is downloaded again, and each old one stays
    until its new one has arrived. Where nothing can download, it says so and starts nothing. */
 void player_app_refresh_cover_art(PlayerApp *app);
 /* Whether the running refresh has still to ask for this disc's cover. */
@@ -5779,6 +5910,7 @@ void player_app_toggle_update_check_at_start(PlayerApp *app);
 /* Discord status (#2259). The switch stays off while nk_discord_available() is false. */
 void player_app_toggle_discord_presence(PlayerApp *app);
 /* RetroAchievements is a separate opt-in, not the reserved network_mode setting. */
+const char *player_achievements_unavailable(void);
 void player_app_set_achievements_enabled(PlayerApp *app, bool enabled);
 /* RetroAchievements' consent card (#1316) is the only way to turn it on: the Achievements switch
    opens it, and nothing is enabled, created or sent while it is open. False (and a status that

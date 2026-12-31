@@ -163,21 +163,125 @@ static int validation_layer_installed(void) {
     return have;
 }
 
+/* The one message of the validation layer that this selftest knows (#6076). On the interlock
+ * destination-read path every draw of a run's render pass (ge_gpu.c record_rmw_range) loads and
+ * stores the pass's target, the storage image at set 2, binding 0 (psp.frag u_dsti), inside a
+ * pixel_interlock_ordered critical section. Vulkan runs those sections in rasterization order for
+ * the fragments of one pixel within a subpass
+ * (https://docs.vulkan.org/spec/latest/chapters/fragops.html#fragops-shader-interlock), so two
+ * draws of one render pass cannot race on a pixel. The layer's shader-access heuristic does not
+ * model the interlock and reports WRITE_AFTER_WRITE for every draw after the pass's first
+ * (https://github.com/KhronosGroup/Vulkan-ValidationLayers/issues/4387). The interlock orders
+ * nothing between two render passes; there the barrier of ge_gpu.c rmw_break does. So the same
+ * text for the first draw of a pass, or outside one, is an error like any other message.
+ * `pass_draws` is gegpu_selftest_interlock_pass_draws() in the callback, which the layer calls
+ * inside vkCmdDraw. The text is the Vulkan SDK 1.4.363 layer's; layer 1.3.275 reports no write
+ * after a write through descriptors at all. */
+static int validation_known_at(int pass_draws, const char *id_name, const char *message) {
+    static const char *const parts[] = {   /* all of them, in this order */
+        "vkCmdDraw(): WRITE_AFTER_WRITE hazard detected. Shader stage VK_SHADER_STAGE_FRAGMENT_BIT writes to "
+        "VkImageView ",
+        ", which was previously written by another vkCmdDraw command.",
+        "The image is referenced by descriptor binding 0 (VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) from descriptor set 2 (",
+        ", image layout VK_IMAGE_LAYOUT_GENERAL.",
+    };
+    if (pass_draws < 1 || !id_name || !message || strcmp(id_name, "SYNC-HAZARD-WRITE-AFTER-WRITE") != 0) return 0;
+    for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) {
+        message = strstr(message, parts[i]);
+        if (!message) return 0;
+        message += strlen(parts[i]);
+    }
+    return 1;
+}
+
+static int validation_known(const char *id_name, const char *message) {
+    return validation_known_at(gegpu_selftest_interlock_pass_draws(), id_name, message);
+}
+
+/* validation_known_at names that message and no other. Each row is a message as the SDK layer
+ * words it, with the handles shortened; the rows that are not known differ from the first in one
+ * thing. Needs no Vulkan device, and a wrong row fails every run of this program. */
+static int validation_known_ok(void) {
+#define NK_WAW(stage, target, prior, kind, binding, type, set, tail) \
+    "vkCmdDraw(): WRITE_AFTER_WRITE hazard detected. Shader stage " stage " writes to " target \
+    ", which was previously written by " prior ". \nThe " kind " is referenced by descriptor binding " binding \
+    " (" type ") from descriptor set " set " (VkDescriptorSet 0x2), VkPipeline 0x3" tail \
+    "\nNo sufficient synchronization is present to ensure that a write (VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT) at " \
+    "VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT does not conflict with a prior write of the same type at the same stage."
+#define NK_WAW_IMAGE(stage, prior, binding, set, layout) \
+    NK_WAW(stage, "VkImageView 0x1", prior, "image", binding, "VK_DESCRIPTOR_TYPE_STORAGE_IMAGE", set, \
+           ", image layout " layout ".")
+    static const char waw[] = "SYNC-HAZARD-WRITE-AFTER-WRITE";
+    static const char known[] = NK_WAW_IMAGE("VK_SHADER_STAGE_FRAGMENT_BIT", "another vkCmdDraw command", "0", "2",
+                                             "VK_IMAGE_LAYOUT_GENERAL");
+    static const struct { int pass_draws; const char *id_name, *message; int known; const char *what; } rows[] = {
+        { 1, waw, known, 1, "the second draw of an interlock pass" },
+        { 400, waw, known, 1, "a later draw of an interlock pass" },
+        { 0, waw, known, 0, "the first draw of an interlock pass: the write before it is another pass's" },
+        { -1, waw, known, 0, "no interlock pass is being recorded" },
+        { 1, "SYNC-HAZARD-READ-AFTER-WRITE", known, 0, "another hazard's ID" },
+        { 1, "VUID-vkCmdDraw-None-09600", known, 0, "another check's ID" },
+        { 1, NULL, known, 0, "no ID" },
+        { 1, waw, NULL, 0, "no text" },
+        { 1, waw, "", 0, "an empty text" },
+        { 1, waw, NK_WAW_IMAGE("VK_SHADER_STAGE_FRAGMENT_BIT", "another vkCmdDraw command", "1", "2",
+                               "VK_IMAGE_LAYOUT_GENERAL"), 0, "another binding" },
+        { 1, waw, NK_WAW_IMAGE("VK_SHADER_STAGE_FRAGMENT_BIT", "another vkCmdDraw command", "0", "0",
+                               "VK_IMAGE_LAYOUT_GENERAL"), 0, "another set" },
+        { 1, waw, NK_WAW_IMAGE("VK_SHADER_STAGE_FRAGMENT_BIT", "another vkCmdDraw command", "0", "2",
+                               "VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL"), 0, "another image layout" },
+        { 1, waw, NK_WAW_IMAGE("VK_SHADER_STAGE_VERTEX_BIT", "another vkCmdDraw command", "0", "2",
+                               "VK_IMAGE_LAYOUT_GENERAL"), 0, "another shader stage" },
+        { 1, waw, NK_WAW_IMAGE("VK_SHADER_STAGE_FRAGMENT_BIT", "vkCmdCopyBufferToImage", "0", "2",
+                               "VK_IMAGE_LAYOUT_GENERAL"), 0, "a copy wrote it before" },
+        { 1, waw, NK_WAW_IMAGE("VK_SHADER_STAGE_FRAGMENT_BIT", "vkCmdDispatch", "0", "2",
+                               "VK_IMAGE_LAYOUT_GENERAL"), 0, "a dispatch wrote it before" },
+        { 1, waw, NK_WAW("VK_SHADER_STAGE_FRAGMENT_BIT", "VkBuffer 0x1", "another vkCmdDraw command", "buffer", "1",
+                         "VK_DESCRIPTOR_TYPE_STORAGE_BUFFER", "2", "."), 0, "the shader-depth buffer" },
+        { 1, waw, NK_WAW("VK_SHADER_STAGE_FRAGMENT_BIT", "VkBuffer 0x1", "another vkCmdDraw command", "buffer", "0",
+                         "VK_DESCRIPTOR_TYPE_STORAGE_BUFFER", "2", "."), 0, "a buffer at the same binding" },
+        { 1, waw, "vkCmdCopyImage(): WRITE_AFTER_WRITE hazard detected. vkCmdCopyImage writes to VkImage 0x1, which "
+                  "was previously written by another vkCmdCopyImage command.", 0, "a copy after a copy" },
+        { 1, waw, "vkQueueSubmit(): WRITE_AFTER_WRITE hazard detected. Shader stage VK_SHADER_STAGE_FRAGMENT_BIT in "
+                  "vkCmdDraw (from VkCommandBuffer 0x4 submitted on the current VkQueue 0x5) writes to VkImageView "
+                  "0x1, which was previously written by another vkCmdDraw command (from VkCommandBuffer 0x6 "
+                  "submitted on VkQueue 0x5). \nThe image is referenced by descriptor binding 0 "
+                  "(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) from descriptor set 2 (VkDescriptorSet 0x2), VkPipeline 0x3, "
+                  "image layout VK_IMAGE_LAYOUT_GENERAL.", 0, "two command buffers at submit" },
+    };
+#undef NK_WAW_IMAGE
+#undef NK_WAW
+    int ok = 1;
+    for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+        if (validation_known_at(rows[i].pass_draws, rows[i].id_name, rows[i].message) == rows[i].known) continue;
+        fprintf(stderr, "gpu coherence selftest: FAIL validation-known row %u (%s) %s\n", (unsigned)i, rows[i].what,
+                rows[i].known ? "is not known" : "is known");
+        ok = 0;
+    }
+    return ok;
+}
+
 /* A run under the validation layer (SR_VULKAN_VALIDATION, which `--validation` sets) fails when the
  * layer reported an error: a message that only prints leaves a run "green" with undefined behaviour
  * in it, and standing messages hide new ones (#3479). The count is the process's, so it is read
  * after the renderer and the instance are gone and includes what their teardown reported. With the
- * layer off the count is 0 and nothing is printed. */
+ * layer off the count is 0 and nothing is printed. The message validation_known names is counted
+ * apart and said in the PASS line; every other message is an error. */
 static int validation_clean(void) {
     const char *on = getenv("SR_VULKAN_VALIDATION");
     if (!on || !on[0] || atoi(on) == 0) return 1;
-    const int errors = sdl3vk_validation_error_count();
+    const int errors = sdl3vk_validation_error_count(), known = sdl3vk_validation_known_count();
     if (errors != 0) {
         fprintf(stderr, "gpu coherence selftest: FAIL the Vulkan validation layer reported %d error(s) "
                 "(the [VulkanValidation] lines above)\n", errors);
         return 0;
     }
-    puts("gpu coherence selftest: PASS validation: the Vulkan validation layer reported no error");
+    if (known != 0)
+        printf("gpu coherence selftest: PASS validation: the Vulkan validation layer reported no error (%d known: "
+               "WRITE_AFTER_WRITE between two draws of one interlock render pass, which the fragment shader "
+               "interlock orders, #6076)\n", known);
+    else
+        puts("gpu coherence selftest: PASS validation: the Vulkan validation layer reported no error");
     return 1;
 }
 
@@ -235,7 +339,9 @@ static int validation_clean(void) {
  * reported error fails the run (validation_clean); a machine without the layer prints a SKIP line
  * and runs nothing; it also turns on the layer's shader-access heuristic unless the shell set
  * VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC. SR_VULKAN_VALIDATION from the shell is
- * held to the same rule, with the layer settings the shell chose.
+ * held to the same rule, with the layer settings the shell chose. Either way the layer's limit on
+ * repeated messages is lifted unless the shell set VK_KHRONOS_VALIDATION_ENABLE_MESSAGE_LIMIT, and
+ * the one message validation_known names (#6076) is counted apart and is no error.
  * Recipes pass arguments, not a `VAR=value` prefix, which cmd.exe does not accept. */
 int main(int argc, char **argv) {
     int twin_arg = 0, twin_key = 0, twin_key_on = 0, authentic = 0, repl_only = 0, pcache_arg = 0, depth_arg = 0;
@@ -404,10 +510,19 @@ int main(int argc, char **argv) {
          * set it (false compares with the layer's default). A run under SR_VULKAN_VALIDATION from
          * the shell keeps what the shell chose: on the SDK layer the heuristic also reports the
          * interlock path's draws writing the target's storage image, which the fragment shader
-         * interlock orders (docs/DEBUGGING.md). */
+         * interlock orders and validation_known names (docs/DEBUGGING.md). */
         static const char heuristic[] = "VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC";
         const char *set = getenv(heuristic);
         if ((!set || !set[0]) && !set_env(heuristic, "true")) return 2;
+    }
+    {
+        /* The layer reports one message ID ten times and then no more. The known message would use
+         * those ten up, and a real WRITE_AFTER_WRITE after them would never arrive. So a run under
+         * the layer, by `--validation` or from the shell, lifts that limit unless the shell set it. */
+        static const char limit[] = "VK_KHRONOS_VALIDATION_ENABLE_MESSAGE_LIMIT";
+        const char *on = getenv("SR_VULKAN_VALIDATION"), *set = getenv(limit);
+        if (on && on[0] && atoi(on) != 0 && (!set || !set[0]) && !set_env(limit, "false")) return 2;
+        sdl3vk_validation_set_known(validation_known);
     }
     (void)repl_only;   /* read only in the texture scaling build */
     (void)scene_hash;  /* read only in the sharp game text build */
@@ -416,7 +531,7 @@ int main(int argc, char **argv) {
     (void)lines_mode;
     (void)twin_refusal;
     (void)twin_event_path;
-    if (!host_mem_type_selection_ok()) return 1;
+    if (!host_mem_type_selection_ok() || !validation_known_ok()) return 1;
     uint8_t *arena = (uint8_t *)calloc(0x0c000000u, 1);
     if (!arena) return 2;
     g_mem = arena + 0x08000000u;

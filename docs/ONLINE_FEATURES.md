@@ -112,14 +112,13 @@ already are.
 - **Check at start** is a switch on that page, off by default (`check_updates_at_start` in `settings.json`).
   When on, the player asks once at start. A newer version shows one quiet "Version x is out" button on the
   library; a failure is not shown, only logged in the developer log.
-- **The question** "Tell me when a newer version is out?" (#5840) is asked once. The setup asks it in its UPDATES
-  step. A player whom the setup has not asked gets it on the library, after the nickname prompt, but never in the run
-  that showed the welcome page. Under it stands "Nakagawa checks GitHub when it starts. You can turn this off in
+- **The question** "Tell me when a newer version is out?" (#5840) is asked once. Setup asks it in its UPDATES
+  step. Otherwise it waits for a game in the library. Bundled demos do not count. It opens with the library,
+  after any nickname prompt, and never in the run that showed the welcome page. Under it stands "Nakagawa checks GitHub when it starts. You can turn this off in
   Settings." Yes turns Check at start on and checks right away. No, Back and closing the window leave it off. Nothing
   connects before the answer.
   `update_question_asked` in `settings.json` records that it was answered, or that Check at start was used. It does
-  not open while Check at start is on, while a game or a build runs, or where the player cannot check for updates
-  (Android).
+  not open while Check at start is on, while a game or a build runs, or where the player cannot check for updates.
 - **When a game starts with Online play on** (#5839) the player makes the same request, unless any check ran in
   the last hour while Nakagawa was open. Everyone in an online room needs the same version, so a newer one is
   offered before the game starts: **Update** opens Settings > Updates, or the release page where this copy can't
@@ -142,9 +141,8 @@ already are.
   against its two minisign signatures, `.sha256.minisig` (Ed25519) and the post-quantum `.sha256.minisig2`
   (SLH-DSA-SHA2-128s), made offline by the owner with the two update-signing keys
   ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)); both must hold. The release file for this system (the
-  Windows ZIP, or the Linux archive) is
-  fetched only after that, and kept only if its SHA-256 matches the signed checksum file and GitHub's own
-  digest of the asset; Install unpacks it into a new folder and tells the user how to start it. Nothing is
+  Windows ZIP, Linux archive or Android APK) is fetched only after that, and kept only if its SHA-256 matches
+  the signed checksum and GitHub's digest when present. On desktop, Install unpacks it into a new folder. Nothing is
   replaced and nothing runs on its own. Install hashes the file again first; on Windows it holds the ZIP open
   so that nothing can change it until it is unpacked.
 - **INSTALL on Linux** (x86-64, Experimental until it has run on a real Linux desktop,
@@ -174,19 +172,21 @@ already are.
   (#5103). INSTALL hands it to the system installer through a
   `PackageInstaller` session (`AppUpdate.java`), after checking it is signed with this app's certificate;
   Android shows its own prompt and the player confirms there. The first time, Android asks the player to allow
-  Nakagawa to install apps; refusing leaves the app as it is. A file that fails a check is refused and removed.
+  Nakagawa to install apps. Refusing it, or canceling Android's prompt, leaves the app as it is and keeps the checked
+  APK for another **Install**. A file that changed since it was checked, or isn't this app, is refused; a changed one
+  is deleted, and the page offers **Download** again.
   Android 11 closes an app that gets this permission, so the card says what to do then. Android ends the whole app to
-  install, a running game with it: INSTALL waits while a game runs, and no game starts while Android installs. The
-  new version removes the APK it was installed from when it starts.
+  install, a running game with it: INSTALL waits while a game runs, and no game starts while Android installs.
+  At startup the app removes complete and partial APK downloads for its own version and older ones. Newer files stay.
+  Downloading the same update again starts from the beginning and overwrites its partial file.
 - **The keys.** The player embeds the two public keys from `assets/update_signing_key.pub` and
   `assets/update_signing_key_pq.pub` when those files are present at build time (`mk/pipeline.mk`). A build
-  without them can't verify, and so can't install, an update. Committing them is an owner step, tracked in
-  [#2743](https://github.com/Jstar269/nakagawa-recomp/issues/2743).
+  without both can check for updates but cannot download or install them. Both keys are in the tree since v0.1.0.
 - A build without the keys, a release without a signature, and a signature that does not verify all fail
   closed: no download and a plain card. The card links to the release page, except when the signature is
   wrong or made with an unknown key, the file does not match its SHA-256, or the signed checksum and GitHub's
   own disagree. After one of these four the player offers no release page for that release until a download of
-  it passes the check or the player is restarted; Download and Check again stay. The signed checksum names the ZIP, whose name
+  it passes the check or the player is restarted; Download and Check again stay. The signed checksum names the file, whose name
   carries the version, so an older signed checksum served for a newer release is refused. The ZIP itself carries no
   build-provenance attestation; the files in it do.
 
@@ -247,7 +247,7 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
   Windows, the only system with achievements so far, the **Add to Steam** page says so, and so does the log of each such start with **Achievements** on,
   except for a game that can't have any with **Play** either
   ([#5660](https://github.com/Jstar269/nakagawa-recomp/issues/5660)).
-- **Settings > Online and developer** has an **Achievements** switch, off by default. Turning it on shows a consent
+- **Settings > Online and developer** on Windows has an **Achievements** switch, off by default. Turning it on shows a consent
   screen that names `retroachievements.org` and `media.retroachievements.org` and lists what is sent:
   the user name and its token, the password once at sign-in, the game hash, the unlocks, the Rich Presence text
   and the user agent (**What is sent** below gives every field of each request). The player's requests go to `https://retroachievements.org/dorequest.php` over the existing
@@ -451,9 +451,8 @@ Built for v0.0.2: browser links, with no network call from the player.
 - **See existing reports** opens the same category searched for the disc ID.
 - **Known causes.** When the named boundary is in the player's table of known causes (`k_known_causes` in
   `src/player/player_state.c`), the card says "This is a known issue", links that issue, and shows Report as a
-  smaller button. Only open issues are listed. When an older package reports a recognized network stop
-  under issue #308, the reason and the known-issue link both use the issue number that stop maps to. The original
-  event in the log can still show the old number.
+  smaller button. The table links only open issues. The card and Copy details use the cause, ignoring any issue
+  number in the package log. Without a match, Report this game is the main button.
 - **Copy details** puts a longer report on the clipboard: the boundary, the last boot events, the renderer and
   the package check. The profile folder is shown as `~` and the user name as `<user>`; the folders below `~` stay
   readable, and any other drive, network or `/mnt/<letter>` path is `<path>`.
@@ -485,13 +484,13 @@ The plan below is the later in-player report.
 
 ## Online play
 
-Status: Experimental on every platform, opt-in ([#1139](https://github.com/Jstar269/nakagawa-recomp/issues/1139)),
+Status: Experimental on every platform, opt-in,
 off by default (`online_play: false` in `settings.json`, `SR_ADHOC_ENABLED=0` in runtime). It is on only while
 `online_play_consent` names the server in `online_play_server`, which only the card's **TURN ON** writes; a file
 that says on without it is read as off. A consent card older than version 2 reads as off; version
 2 or 3 keeps its existing yes, with the newer permissions withheld until **TURN ON** on card 4.
 `online_play_ask_again` keeps that question in the file until the card was shown once. With Online play and
-[Local play](#local-play) both off, zero host sockets open; lone-console `sceNetAdhocctl` follows PSP measurements and
+[Local play](#local-play) both off, games open no host sockets. Lone-console `sceNetAdhocctl` follows PSP measurements and
 strictly online ad hoc imports stay named refusals (`0x80010086`). With Online play off and Local play on, those
 imports run, but only to the home-network room Local play's card names.
 
@@ -503,7 +502,7 @@ game keeps the ID it started with), and the advanced **Port offset** (`online_pl
 default 10000).
 
 - **Android.** Choose a server from the list included with the app or enter its address.
-  Android builds cannot download the live list. Check the server on the card before you choose **TURN ON**.
+  Android also downloads the live list only while Online play is on. Check the server on the card before you choose **TURN ON**.
   The next time you start a game, it can connect to that server when it uses ad hoc play. The connection is
   unencrypted. With Online play off, neither the picker nor the game opens a socket for Online play.
   For a server on your home network, Android 17 and later ask you to allow Nearby
@@ -658,9 +657,10 @@ default 10000).
     The network dialog's ad hoc actions (`sceUtilityNetconf` connect, create and join, in `src/rt/hle_utility.c`)
     run that library on the online tier as PPSSPP's dialog does (`Core/Dialog/PSPNetconfDialog.cpp`, PPSSPP-derived,
     not PSP-measured) and finish with result 0 once the console is in the group; with Online play and Local play
-    both off, or for an access point action, the dialog is refused by name and finishes cancelled. Game Sharing is
-    refused by name whatever either switch says: its dialog finishes cancelled and `sceNetAdhocctlInit` with its
-    system id (type 2) stops the run, since it would send a program from the game disc to another console
+    both off, or for an access point action, the dialog is refused by name and finishes cancelled.
+    Neither switch turns on Game Sharing. Nakagawa never sends a program from your disc to another PSP.
+    The dialog ends with a communication error (`0x80110703`).
+    A call to `sceNetAdhocctlInit` with the Game Sharing ID (type 2) stops the game
     ([#3365](https://github.com/Jstar269/nakagawa-recomp/issues/3365)).
     The ad hoc game-mode and discovery calls (`sceNetAdhocGameMode*`, `sceNetAdhocDiscover*`) are registered
     refusals: they return `0x80010086` to the game and log one line naming the call. `sceNetApctl` runs with no
@@ -850,11 +850,19 @@ client already speaks, so the same client serves Local play and Online play.
   way to turn it on. The card names the exact role and address (`local_play_address`: `a.b.c.d/nn` to host on this
   device's address and subnet, `a.b.c.d` to join); Local play is on only while `local_play_consent` names that
   address. **Host here** offers this device's private
-  or link-local IPv4 addresses one at a time; **Join another device** opens the address editor. No broadcast
-  discovery. Turning Local play on turns Online play off, and the other way round:
+  or link-local IPv4 addresses one at a time; **Join another device** opens the address editor. Turning Local play on turns Online play off, and the other way round:
   both cards say so, Online play's while Local play is on. When this device no longer has
   the address it hosts at (another network, or a new address from the router), the switch's row and each game's page
   say so before a game starts; turning Local play off and on again offers the new one.
+- **Finding rooms.** On the Local play card, **Find rooms** sends `NKQ1` once a second for ten seconds
+  to the IPv4 broadcast address of the network shown by **Host here** (the first home network if joining).
+  While hosting, open **Room details** under Local play and choose **Show room** to answer. Leave the card
+  to stop. Neither button grants permission for a later visit. Android 17 asks for Nearby devices here too.
+  Anyone on that network can read or fake these messages. Check the address before choosing **TURN ON**.
+  Picking a result uses the same checks as typing. If the network blocks broadcast, type the address.
+  The launcher uses UDP from port 27315 to 27314 and replies in reverse, with no gateway and a TTL of one.
+  A reply is 76 bytes. It carries `NKR1`, the sender's address, port 27312, the launch nickname and game
+  title (up to 32 UTF-8 bytes each). The card reads at most 16 packets a second and lists up to eight hosts.
 - **The host** (`src/core/nk_adhoc_lan_host.c`; its lobby adapted from PPSSPP's `proAdhocServer.cpp` at
   `3bc60270`, `derived-translated`; its data relay written from the wire format the project's own client
   implements) runs inside the hosting game, from the game's ad hoc start (`sceNetAdhocctlInit`) to its end
@@ -945,6 +953,17 @@ request. A failure is one sentence that says what to do, with its code small und
 [**Go offline**](#go-offline) is on, the page says so, **CHECK NOW** is off and each feature that is on reads
 **Offline**. Discord status and Local play are not on the page: neither uses a server on the internet.
 
+### Two processes on loopback
+
+Run `hle_thread_selftest.exe --adhoc-two-process` for [#3681](https://github.com/Jstar269/nakagawa-recomp/issues/3681).
+Two processes use the test relay, then the Local play host, on `127.0.0.1`. Each sends eight numbered PDP
+packets and echoes the other player's packets. Each logs counts and the time from its first send to the echo
+of its end marker. There is no speed target.
+
+In the loss test the relay drops every fourth numbered packet from each sender, counting requests and echoes together.
+Both players must report gaps. In a separate run the Local play host leaves after four echoes. The other player
+must get `DISCONNECTED` (`0x8041070c`) from `sceNetAdhocPdpRecv`. These are host tests with synthetic data.
+
 ### Offline timing test
 
 Run `hle_thread_selftest.exe --adhoc-timing` for [#3681](https://github.com/Jstar269/nakagawa-recomp/issues/3681).
@@ -995,7 +1014,11 @@ results. They do not measure a game, hardware, a TCP relay or the LAN host's sep
   `tests/native/test_player_screens.c`. Ad hoc play is tested on the in-process medium
   (`adhoc-net-selftest`) and against a relay server on `127.0.0.1` (`relay-client-selftest` and the real-TCP cases
   of `hle-thread-selftest`), never the internet. Local play's host is tested on `127.0.0.1` with the real relay
-  client and hostile peers (`lan-host-selftest`), and in the runtime (`hle-thread-selftest`).
+  client and hostile peers (`lan-host-selftest`), including discovery on two loopback sockets.
+  In `hle_thread_selftest.exe --local-play-two-process`, one runtime creates the group and serves it on
+  loopback. The other scans and joins the result. They check matching, PDP in both directions, a PTP stream
+  and teardown through guest calls. This covers the proposed PSPSDK sequence without compiling a PSPSDK
+  program. Peer behaviour is PPSSPP-derived. The test measures neither a PSP nor a real game on two devices.
 - **The real services are checked by hand.** Before a release the maintainer runs
   `python tools/check_online_services.py`. It prints `PASS` or `FAIL` with the reason for each feature, asks the hosts
   the features use, and also checks what [the page](#check-online-features) can't: that the player's reader accepts

@@ -439,7 +439,7 @@ static int data_loose_root_parse(const wchar_t *primary_root) {
     }
     size_t serialized_len = wcslen(serialized);
     if (serialized_len > 32767u || !primary_root) {
-        fprintf(stderr, "host_data: loose-content binding (in the works; #308) exceeds its limit\n");
+        fprintf(stderr, "host_data: loose-content binding exceeds its limit\n");
         free(serialized);
         return 0;
     }
@@ -564,7 +564,7 @@ static int data_loose_root_parse(const wchar_t *primary_root) {
             free(host_utf8);
         }
         if (!ok) {
-            fprintf(stderr, "host_data: loose-content binding (in the works; #308) is malformed, overlapping, or unavailable\n");
+            fprintf(stderr, "host_data: loose-content binding is malformed, overlapping, or unavailable\n");
             break;
         }
         cursor = (saved_end == L'\n') ? line_end + 1 : serialized_end;
@@ -2371,7 +2371,7 @@ int data_loose_folder_find(const char *key, char **path_out, int *fd_out) {
  * lists it and in the same order; 0 when they have none, or a file of that name comes first;
  * -1 when the folder is refused. The disc and the Memory Stick are the caller's to ask before. */
 int data_guest_folder(const char *path) {
-    if (sr_ms0_device_path(path) ||
+    if (sr_ms0_device_path(path) || !io_path_device_known(path) ||
         atomic_load_explicit(&s_data_state, memory_order_acquire) != SR_DATA_STATE_READY) return 0;
     int variant = -2;
     char *key = data_normalize_guest_key(path, &variant);
@@ -2819,9 +2819,10 @@ char *data_normalize_guest_key(const char *guest_path, int *wanted_variant) {
  * diagnostic and never begins, resumes, or waits on a census here.
  *
  * The unpacked files stand for the disc's, and the key drops the device name, so a Memory Stick
- * name is refused first: a missing ms0: file never finds the disc's (#5928). */
+ * name or an unknown device is refused first: a missing ms0: or ef0: file never finds the disc's
+ * (#5928, #6285). */
 const SrAssetIndexEntry *host_data_lookup(const char *guest_path) {
-    if (sr_ms0_device_path(guest_path)) return NULL;
+    if (sr_ms0_device_path(guest_path) || !io_path_device_known(guest_path)) return NULL;
     int state = atomic_load_explicit(&s_data_state, memory_order_acquire);
     if (state != SR_DATA_STATE_READY) {
         static atomic_int s_data_lookup_warned;
@@ -3315,6 +3316,10 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
     if (!path) return 0x80010016u;
     if (data_io_log_on())
         nk_guest_log("HLE_IoOpen: opening '%s' flags=0x%x\n", path, flags);
+    if (!io_path_device_known(path)) {
+        nk_guest_log("sceIoOpen: no such device: %s\n", path);
+        return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
+    }
     IoRawDevicePath raw_device = io_raw_device_path(path);
     if (raw_device != IO_RAW_DEVICE_NONE && flags != 0x00000001u &&
         flags != 0x000f0001u)

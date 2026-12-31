@@ -1293,6 +1293,49 @@ int main(int argc, char **argv) {
             )
         self.assertEqual(ctx.exception.boundary_code, "GUEST_MODULE_FORMAT_UNSUPPORTED")
 
+    def test_a_module_that_cannot_be_copied_names_the_cause_without_a_path(self) -> None:
+        """#6165: a full drive is one cause of several. Bring-up prints the lines, the log keeps the path."""
+        path = str(self.temp_dir / "private")
+        for error, reason in ((OSError(28, "No space left on device", path), "No space left on device"),
+                              (nk_cli.IsoInspectionError("The disc ends too early."), "The disc ends too early.")):
+            with self.subTest(reason=reason), patch.object(nk_cli, "_stage_iso_modules", side_effect=error):
+                with self.assertRaises(nk_cli.ExperimentalModuleIntakeError) as ctx:
+                    nk_cli._declare_experimental_disc_modules(
+                        self.temp_dir / "disc.iso", self.temp_dir, "TEST00083",
+                        [{"name": "game.prx", "kind": "plain-elf"}], self.temp_dir / "selected.elf", {})
+                self.assertEqual(ctx.exception.boundary_code, "GUEST_MODULE_STAGE_FAILED")
+                self.assertEqual(ctx.exception.lines, (reason,))
+                self.assertIn(str(error), ctx.exception.log_lines[0])
+        # A build in the player says the same of every cause: a copy that failed and a damaged settings file of the game.
+        profile = self.temp_dir / "profile.json"
+        profile.write_text("[]", encoding="utf-8")
+        failed = nk_cli.ExperimentalModuleIntakeError("GUEST_MODULE_STAGE_FAILED", "The disc ends too early.")
+        for declared, reason in ((failed, "The disc ends too early."), ([([], [], None)], "not an object")):
+            with self.subTest(build=reason), patch.object(nk_cli, "_discover_iso_module_candidates", return_value=[]), \
+                    patch.object(nk_cli, "_declare_experimental_disc_modules", side_effect=declared), \
+                    self.assertRaises(nk_cli.ExperimentalProfileBuildError) as refused:
+                nk_cli._experimental_build_modules(
+                    self.temp_dir / "disc.iso", self.temp_dir, "TEST00083", "EBOOT.BIN",
+                    self.temp_dir / "selected.elf", profile, {})
+            self.assertEqual(refused.exception.user_message,
+                             "Nakagawa couldn't set up the game's program files. The build log says why.")
+            self.assertIn(reason, refused.exception.detail)
+        # The same for a decrypted copy out of the game's own folder.
+        folder, stage = self.temp_dir / "decrypted", self.temp_dir / "stage"
+        folder.mkdir()
+        stage.mkdir()
+        (folder / "game.prx").write_bytes(build_plain_mips_elf(0xFFA0, vaddr=0, entry=0xFFFFFFFF))
+        error = OSError(13, "Permission denied", path)
+        with patch.object(nk_cli, "decrypted_module_dir", return_value=folder), \
+                patch.object(nk_cli, "_stage_iso_modules", return_value=stage), \
+                patch.object(nk_cli, "_write_private_file", side_effect=error), \
+                self.assertRaises(nk_cli.ExperimentalModuleIntakeError) as ctx:
+            nk_cli._declare_experimental_disc_modules(
+                self.temp_dir / "disc.iso", self.temp_dir, "TEST00083",
+                [{"name": "game.prx", "kind": "encrypted-prx"}], self.temp_dir / "selected.elf", {})
+        self.assertEqual(ctx.exception.lines, ("Permission denied",))
+        self.assertFalse(stage.exists())
+
     def test_container_with_an_empty_data_segment_is_an_encrypted_module(self) -> None:
         # Small user libraries declare two segments in their ~PSP header, the second
         # (data) of size 0 when they have no data. That is a container the decryption
@@ -1565,7 +1608,7 @@ int main(int argc, char **argv) {
                 # The bring-up report keeps the refusal's name and the file it names.
                 self.assertEqual(
                     nk_cli._bringup_import_failure(refused.exception, {}),
-                    ("GUEST_MODULE_DISCOVERY_FAILED", [308], str(refused.exception)),
+                    ("GUEST_MODULE_DISCOVERY_FAILED", [], str(refused.exception)),
                 )
 
     def test_prx_images_totalling_twice_their_disc_file_are_still_declared(self) -> None:
@@ -2148,15 +2191,15 @@ int main(int argc, char **argv) {
             ["sdk.prx"],
         )
 
-    def test_nonexperimental_bringup_keeps_module_boundary_detail_and_issue(self) -> None:
+    def test_nonexperimental_bringup_keeps_module_boundary_detail_without_issue(self) -> None:
         failure, issues, detail = nk_cli._bringup_import_failure(
             nk_cli.PackageBuildError(
                 "DUPLICATE_DISC_MODULE_BASENAME: shared.prx occurs twice"
             ),
-            {"EXECUTABLE": {"issue_numbers": [308]}},
+            {"EXECUTABLE": {"issue_numbers": []}},
         )
         self.assertEqual(failure, "GUEST_MODULE_DISCOVERY_FAILED")
-        self.assertEqual(issues, [308])
+        self.assertEqual(issues, [])
         self.assertEqual(
             detail, "DUPLICATE_DISC_MODULE_BASENAME: shared.prx occurs twice"
         )
@@ -4158,7 +4201,8 @@ int main(int argc, char **argv) {
         """#5703: a very long data folder is one reason for the work folder; the files in it
         were written through a shorter name and are past the limit through the real one."""
         folder = self.temp_dir / ".build-package-abcd1234"
-        deep = "\\\\?\\" + str(folder.resolve()) + ("\\" + "d" * 100) * 3
+        # MSYS2's Python writes forward slashes, which Windows refuses behind this prefix.
+        deep = "\\\\?\\" + str(folder.resolve()).replace("/", "\\") + ("\\" + "d" * 100) * 3
         os.makedirs(deep)
         with open(deep + "\\chunk.o", "wb") as handle:
             handle.write(b"synthetic")
@@ -4453,7 +4497,6 @@ int main(int argc, char **argv) {
                     "backends": "public" if public else "private",
                     "limits": [
                         "Fonts: import your own PSP fonts; the public PGF reader is available for supported inputs.",
-                        "PGD-protected data: unavailable; broader ISO-to-Play support is in the works.",
                     ] if public else [],
                 }),
                 encoding="utf-8",
@@ -4482,7 +4525,6 @@ int main(int argc, char **argv) {
             self.assertEqual(completion.get("backends"), "public")
             self.assertEqual(completion.get("limits"), [
                 "Fonts: import your own PSP fonts; the public PGF reader is available for supported inputs.",
-                "PGD-protected data: unavailable; broader ISO-to-Play support is in the works.",
             ])
 
 
@@ -4568,10 +4610,10 @@ int main(int argc, char **argv) {
         )
         self.assertTrue(preflight["is_experimental"])
         by_code = {check["code"]: check for check in preflight["checks"]}
-        self.assertEqual(by_code["EXPERIMENTAL"]["issues"], [308])
+        self.assertEqual(by_code["EXPERIMENTAL"]["issues"], [])
         self.assertIn("Compatibility is unknown", by_code["EXPERIMENTAL"]["message"])
         self.assertEqual(by_code["RUNTIME_PACKAGE"]["status"], "MISSING")
-        self.assertEqual(by_code["RUNTIME_PACKAGE"]["issues"], [308])
+        self.assertEqual(by_code["RUNTIME_PACKAGE"]["issues"], [])
 
         python_root = self.temp_dir / "python-user-data"
         python_profile_path = write_experimental_profile(

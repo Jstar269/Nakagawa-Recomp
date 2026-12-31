@@ -36,9 +36,9 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Local play, and Online play with a server on the home network (#5103): Android 17 blocks
          TCP and UDP to the home network for an app that targets it until the user allows Nearby
-         devices. Asked for when either is turned on.
+         devices. Asked at Turn on, Find rooms or Show room.
          No NEARBY_WIFI_DEVICES and no location: Local play opens plain sockets by address and
-         uses no Wi-Fi API, scan, broadcast or multicast. -->
+         uses IPv4 broadcast but no Wi-Fi API, scan or multicast. -->
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
 
     <!-- Lets the app read how the system's home screen is held (NakagawaHost.systemHomes, #5470):
@@ -62,11 +62,13 @@
          configChanges: Android restarts an activity for a change it does not list here, and a
          restart ends the game in it without a save (#5573): the font size, bold text, and the
          display size or a display of another density, touch screen or color mode (fontScale,
-         fontWeightAdjustment, density, touchscreen, colorMode) are listed with SDL's own. -->
+         fontWeightAdjustment, density, touchscreen, colorMode) are listed with SDL's own.
+         banner: the 320 x 180 picture that stands for the app on Android TV's home screen (#3897). -->
     <application
         android:icon="@mipmap/ic_launcher"
+        android:banner="@drawable/tv_banner"
         android:dataExtractionRules="@xml/data_extraction_rules"
-        android:label="@string/app_name"
+        android:label="${appLabel}"
         android:description="@string/app_description"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:allowBackup="false"
@@ -82,10 +84,13 @@
         <meta-data android:name="android.game_mode_config"
             android:resource="@xml/game_mode_config" />
 
-        <!-- The launcher: the player UI, in the app's main process. -->
+        <!-- The launcher: the player UI, in the app's main process. Its one entry serves both home
+             screens: a phone's asks for LAUNCHER, Android TV's for LEANBACK_LAUNCHER (#3897). -->
         <activity
             android:name=".LauncherActivity"
-            android:label="@string/launcher_label"
+            android:theme="@style/LauncherStart"
+            android:screenOrientation="behind"
+            android:label="${launcherLabel}"
             android:exported="true"
             android:launchMode="singleTop"
             android:configChanges="layoutDirection|locale|density|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|touchscreen|colorMode"
@@ -93,6 +98,7 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
         </activity>
 
@@ -107,6 +113,7 @@
              runtime in the same process. Fixed handhelds keep their own rotation. -->
         <activity
             android:name=".TitleActivity"
+            android:theme="@style/TitleStart"
             android:process=":title"
             android:exported="false"
             android:launchMode="singleTask"
@@ -119,6 +126,7 @@
              launcher starts one of the three, the same one each time on a device. -->
         <activity
             android:name=".TitleActivity$Landscape"
+            android:theme="@style/TitleStart"
             android:process=":title"
             android:exported="false"
             android:launchMode="singleTask"
@@ -127,6 +135,7 @@
             android:preferMinimalPostProcessing="true" />
         <activity
             android:name=".TitleActivity$ReverseLandscape"
+            android:theme="@style/TitleStart"
             android:process=":title"
             android:exported="false"
             android:launchMode="singleTask"

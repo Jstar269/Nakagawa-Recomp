@@ -39,9 +39,8 @@ static void disc_text(NkUi *ui, uint32_t k, const char *text, NkUiTypeRole role,
     }
 }
 
-/* The check rows: the status word in its colour, what was checked, and the
-   sentence, two lines of it when the window has the room. */
-static void disc_rows(NkUi *ui, const PlayerUiDiscModel *model, float inner, int lines) {
+/* The explanation wraps. Short windows use tighter spacing. */
+static void disc_rows(NkUi *ui, const PlayerUiDiscModel *model, float inner, bool roomy) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiLayout box = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 4.0f);
     NkUiStyle style = scr_flow_box_style(theme, theme->surface);
@@ -52,9 +51,9 @@ static void disc_rows(NkUi *ui, const PlayerUiDiscModel *model, float inner, int
     float name_w = scr_check_column_width(ui, model->checks, rows, false, NK_UI_TYPE_BODY_S, NK_UI_STR(DISC_CHECK),
                                       124.0f);
     float message = inner - 32.0f - status_w - name_w - 2.0f * NK_UI_SPACE_3;
-    box.padding_top = box.padding_bottom = lines > 1 ? 12.0f : 8.0f;
+    box.padding_top = box.padding_bottom = roomy ? 12.0f : 8.0f;
     box.padding_left = box.padding_right = 16.0f;
-    if (lines < 2) box.gap = 2.0f;
+    if (!roomy) box.gap = 2.0f;
     if (model->check_count == 0u || !nk_ui_begin_container(ui, DISC_ID_BOX, &box, &style)) return;
     for (size_t i = 0u; i < rows; ++i) {
         const PlayerUiCheckRow *check = &model->checks[i];
@@ -79,7 +78,7 @@ static void disc_rows(NkUi *ui, const PlayerUiDiscModel *model, float inner, int
             }
             text.rgba = theme->muted;
             nk_ui_text(ui, base + 3u,
-                       nk_ui_text_clamp(ui, safe_text(check->message, ""), &text, message, lines),
+                       nk_ui_text_break(ui, safe_text(check->message, ""), &text, message),
                        &text);
             nk_ui_end_container(ui);
         }
@@ -164,6 +163,10 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
                    nk_ui_text_break(ui, safe_text(model->title_name, NK_UI_STR(DISC_GAME_FALLBACK)),
                                     &name, inner), &name);
     }
+    if (model->kind != PLAYER_UI_DISC_CHECKING && model->document_name && model->document_name[0]) {
+        NkUiTextStyle file = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
+        nk_ui_text(ui, DISC_ID_TEXT + 4u, nk_ui_text_break(ui, model->document_name, &file, inner), &file);
+    }
     if (guided) {
         /* Encrypted program files the user can supply (#308): the next step,
            not a dead end. */
@@ -210,10 +213,7 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
     } else if (!guided && (model->kind != PLAYER_UI_DISC_BLOCKED || height >= 680.0f)) {
         /* A guided card gives the room to the files it needs; the other checks
            come back once Check again lets the disc in. */
-        /* Two lines of each sentence from a 680 px tall window; one below it,
-           so the card still fits the 540 px minimum. A disc that can't be added
-           gives the room to its reason there. */
-        disc_rows(ui, model, inner, height >= 680.0f ? 2 : 1);
+        disc_rows(ui, model, inner, height >= 680.0f);
     }
     if (scr_import_line(ui, model->import_line, inner)) {
         result = action(PLAYER_UI_ACTION_CANCEL_IMPORT, 0u, PLAYER_UI_PRIMARY_NONE);

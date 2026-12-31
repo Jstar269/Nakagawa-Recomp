@@ -8,7 +8,7 @@ import copy
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import struct
@@ -502,6 +502,53 @@ class TitleCodegenPlanTests(unittest.TestCase):
             (build / "h_recomp_0.c").write_bytes(b"x" * 70)
             self.assertEqual(title_codegen_plan._largest_generated_unit(build, "g"), 50)
             self.assertEqual(title_codegen_plan._largest_generated_unit(build / "none", "g"), 0)
+
+    def test_a_mac_reads_its_free_memory_from_vm_stat(self) -> None:
+        """macOS has no /proc/meminfo and no SC_AVPHYS_PAGES (#3390)."""
+        report = ("Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+                  "Pages free:                               100.\n"
+                  "Pages active:                            9000.\n"
+                  "Pages inactive:                            20.\n"
+                  "Pages speculative:                          3.\n"
+                  "Pages wired down:                        5000.\n"
+                  "Pages purgeable:                            4.\n")
+        answers = ((subprocess.CompletedProcess(["vm_stat"], 0, report, ""), 127 * 16384),
+                   (subprocess.CompletedProcess(["vm_stat"], 1, "", "no"), None))
+        for answer, expected in answers:
+            with self.subTest(returncode=answer.returncode), \
+                    mock.patch.object(title_codegen_plan.sys, "platform", "darwin"), \
+                    mock.patch("builtins.open", side_effect=FileNotFoundError), \
+                    mock.patch.object(title_codegen_plan.os, "sysconf", create=True,
+                                      side_effect=lambda name: {"SC_PAGE_SIZE": 4096}.get(name) or int(name)), \
+                    mock.patch.object(title_codegen_plan.subprocess, "run", return_value=answer):
+                self.assertEqual(title_codegen_plan.available_physical_memory(), expected)
+
+    def test_a_mac_builds_with_homebrew_make(self) -> None:
+        """macOS ships GNU Make 3.81 as `make`; Homebrew's current one is `gmake` (#3390)."""
+        versions = {"/brew/gmake": "GNU Make 4.4.1", "/usr/make": "GNU Make 3.81"}
+
+        def find(tools: dict[str, str], command: str | None = None) -> str:
+            with mock.patch.object(title_codegen_plan.sys, "platform", "darwin"), \
+                    mock.patch.object(title_codegen_plan.shutil, "which",
+                                      side_effect=lambda name, path=None: tools.get(name)), \
+                    mock.patch.object(title_codegen_plan, "_version_identity",
+                                      side_effect=lambda tool, _label: (tool, versions[tool])):
+                result = title_codegen_plan.find_make(command)
+            assert isinstance(result, str)
+            return result
+
+        # The name find_make falls back to on the computer that runs this test.
+        own = "mingw32-make" if os.name == "nt" else "make"
+        self.assertEqual(find({"gmake": "/brew/gmake", own: "/usr/make"}), "/brew/gmake")
+        self.assertEqual(find({"make": "/usr/make"}, "make"), "/usr/make")
+        for tools, found in (({own: "/usr/make"}, "found GNU Make 3.81 at /usr/make"),
+                             ({}, "is not available on PATH")):
+            with self.subTest(tools=tools), \
+                    self.assertRaises(title_codegen_plan.PackageRouteError) as refused:
+                find(tools)
+            self.assertEqual(refused.exception.code, "PACKAGE_TOOLCHAIN_MISSING")
+            self.assertIn(found, str(refused.exception))
+            self.assertIn("brew install make", str(refused.exception))
 
     def test_host_package_build_jobs_reads_the_environment(self) -> None:
         with mock.patch.dict(os.environ, {"NK_PACKAGE_JOBS": "3"}):
@@ -1235,7 +1282,7 @@ class TitleCodegenPlanTests(unittest.TestCase):
                                       side_effect=generate),                     mock.patch.object(title_codegen_plan, "_cache_key_for_build",
                                       return_value=({"key": "synthetic"}, {}, {})),                     mock.patch.object(title_codegen_plan, "_version_identity",
                                       return_value=("tool", "tool 1")),                     mock.patch.object(title_codegen_plan.shutil, "which",
-                                      side_effect=lambda name: name),                     mock.patch.object(title_codegen_plan, "available_physical_memory",
+                                      side_effect=lambda name, **_kwargs: name),                     mock.patch.object(title_codegen_plan, "available_physical_memory",
                                       return_value=16 * gib),                     mock.patch.object(title_codegen_plan.os, "process_cpu_count",
                                       return_value=24),                     mock.patch.object(title_codegen_plan, "_run_compile_phase",
                                       side_effect=record_compile),                     contextlib.redirect_stdout(captured):
@@ -1308,7 +1355,7 @@ class TitleCodegenPlanTests(unittest.TestCase):
                     mock.patch.object(title_codegen_plan, "_version_identity",
                                       return_value=("tool", "tool 1")), \
                     mock.patch.object(title_codegen_plan.shutil, "which",
-                                      side_effect=lambda name: f"/fake/{name}"), \
+                                      side_effect=lambda name, **_kwargs: f"/fake/{name}"), \
                     mock.patch.object(title_codegen_plan, "_run_compile_phase",
                                       side_effect=fake_compile), \
                     mock.patch.object(package_cache, "cache_metadata",
@@ -1487,7 +1534,8 @@ class TitleCodegenPlanTests(unittest.TestCase):
             game_elf.write_bytes(elf_bytes)
             observed: list[tuple[Path, Path, bytes, bytes]] = []
 
-            def inspect_staged_inputs(_manifest, staged_elf, *_args):
+            def inspect_staged_inputs(_manifest, staged_elf, *_args, cheat_variant):
+                self.assertFalse(cheat_variant)
                 staged_manifest = Path(_manifest_path_seen[0])
                 staged_executable = Path(staged_elf)
                 observed.append((staged_manifest, staged_executable,
@@ -1750,7 +1798,7 @@ class TitleCodegenPlanTests(unittest.TestCase):
         plan = self.plan(manifest, module_dir=None)
         self.assertFalse(any(arg.startswith("--extra-elf=") for arg in plan["commands"]["codegen"]))
 
-    def test_missing_import_boundary_points_to_open_product_issue(self) -> None:
+    def test_untracked_import_boundary_has_no_issue(self) -> None:
         base = self.synthetic["executable"]["base"]
         elf_bytes, _stub = build_synthetic_import_prx(b"sceUntrackedSynthetic", base)
         with tempfile.TemporaryDirectory(prefix="title_codegen_missing_import_") as temp_dir:
@@ -1769,7 +1817,7 @@ class TitleCodegenPlanTests(unittest.TestCase):
             "name": None,
             "classification": "missing",
             "status": "in the works",
-            "tracking_issue": 308,
+            "tracking_issue": None,
         }])
 
     def test_ad_hoc_play_imports_are_counted_for_the_player(self) -> None:
@@ -2031,6 +2079,50 @@ class TitleCodegenPlanTests(unittest.TestCase):
                 title_codegen_plan.build_package(
                     self.synthetic, manifest_path=manifest_path, game_elf=elf, output_dir=root / "ace",
                     cheat_patch=patch, enhancement_package_path=manifest_path,
+                )
+
+    def test_cheat_caves_in_loaded_prx(self) -> None:
+        # Synthetic PRX. src/rt/cheats.c (CHEATS_PSP_IMAGE_BASE) and nk_cheats.h give the bases.
+        import hashlib
+        from import_fixtures import _elf
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            elf, patch = root / "stock.elf", root / "patch.ini"
+            base = 0x08804000
+            segment = struct.pack("<3I", 0x03E00008, 0, 0) * 3 + bytes(52)
+            stock = _elf(segment, 36, e_type=0xFFA0, base_vaddr=0, extra_sections=[(b".text", 0, 8)])
+            elf.write_bytes(stock)
+            patch.write_text(f"# sha256 {hashlib.sha256(stock).hexdigest()}\n_C1 Two caves\n"
+                             "_L 0x20004000 0x0A201003\n_L 0x2000400C 0x0A201006\n"
+                             "_L 0x2000401C 0x24020009\n")
+            spans = [{"start": base + i, "end": base + i + 8} for i in (12, 24)]
+            self.synthetic["executable"].update(base=base, entry=base, extra_executable_spans=spans)
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps(self.synthetic))
+            out = root / "variant"
+            title_codegen_plan.build_package(
+                self.synthetic, manifest_path=manifest, game_elf=elf, aot_stage=True,
+                output_dir=out, cheat_patch=patch, python_command=sys.executable,
+            )
+            generated = (out / "synthetic_recomp.c").read_text()
+            for span in spans:
+                self.assertIn(f"sr_exec_span_register({span['start']:#010x}u, {span['end']:#010x}u)", generated)
+            self.assertEqual(struct.unpack_from("<I", (out / "synthetic_image.bin").read_bytes(), 28)[0], 0x24020009)
+            self.assertEqual(elf.read_bytes(), stock)
+            staged, _ = title_codegen_plan._patch_code(elf, patch, self.synthetic["executable"], root)
+            _, summary, _, _ = title_codegen_plan._make_input_images(
+                self.synthetic, staged, None, None, set(), cheat_variant=True)
+            self.assertEqual(summary["executable_regions"], 3)
+            moved = dict(self.synthetic["executable"], base=0x08810000)
+            with self.assertRaisesRegex(title_codegen_plan.PackageRouteError, "PSP load address"):
+                title_codegen_plan._patch_code(elf, patch, moved, root)
+            spans[1]["end"] = base + len(segment) + 4
+            manifest.write_text(json.dumps(self.synthetic))
+            with self.assertRaisesRegex(title_codegen_plan.PackageRouteError, "file-backed"):
+                title_codegen_plan.build_package(
+                    self.synthetic, manifest_path=manifest, game_elf=elf,
+                    output_dir=root / "bad", cheat_patch=patch,
                 )
 
     def test_extra_spans(self) -> None:
@@ -2388,6 +2480,33 @@ class WorkFolderTests(unittest.TestCase):
         self.assertFalse(title_codegen_plan._make_unsafe(seen[0].as_posix()))
         self.assertFalse(seen[0].parent.exists())
         self.assertEqual(self.notes(data), [])
+
+    def test_linux_package_refuses_old_tools_before_codegen(self) -> None:
+        # docs/SETUP.md. Reaching the cache lookup means both tools passed preflight.
+        reached_cache = title_codegen_plan.PackageRouteError("CACHE_PROBE", "reached cache")
+        manifest = ROOT / "assets" / "titles" / "synthetic.json"
+        elf = self.root / "game.elf"
+        elf.write_bytes(b"fixture")
+        for linux, target, make, gcc, need in (
+                (True, "host", "3.82", "11.2.0", "GNU Make 4.0"),
+                (True, "host", "4.3", "4.8.5", "GCC 4.9"),
+                (True, "host", "3.99", "4.9.0", "GNU Make 4.0"),
+                (True, "host", "4.0", "4.9.0", None),
+                (False, "host", "3.82", "4.8.5", None),
+                (True, "android", "3.82", "4.8.5", None)):
+            with self.subTest(linux=linux, target=target, make=make, gcc=gcc), mock.patch.dict(os.environ, CC="gcc"), \
+                    mock.patch.object(title_codegen_plan, "_linux_host", return_value=linux), \
+                    mock.patch.object(package_cache, "android_sdl3_library_sha256", return_value="a" * 64), \
+                    mock.patch.object(title_codegen_plan, "_make_input_images", return_value=([], {}, [], [])), \
+                    mock.patch.object(title_codegen_plan.shutil, "which", return_value="tool"), \
+                    mock.patch.object(title_codegen_plan, "_version_identity",
+                                      side_effect=[("make", f"GNU Make {make}"), ("gcc", f"gcc (GNU) {gcc}")]), \
+                    mock.patch.object(title_codegen_plan, "_cache_key_for_build", side_effect=reached_cache):
+                with self.assertRaisesRegex(title_codegen_plan.PackageRouteError, need or "reached cache") as error:
+                    title_codegen_plan.build_package(
+                        title_manifest.load_manifest(manifest), manifest_path=manifest, game_elf=elf,
+                        output_dir=self.root / "package", game_name="synthetic", target=target)
+                self.assertEqual(error.exception.code, "PACKAGE_TOOLCHAIN_MISSING" if need else "CACHE_PROBE")
 
     def test_the_linux_library_check_gets_a_build_folder_make_can_read(self) -> None:
         import nk_doctor_checks
@@ -2786,6 +2905,10 @@ class PlainNamesTests(unittest.TestCase):
 class FolderNamesTests(unittest.TestCase):
     """#5618, on every system."""
 
+    def test_response_file_backslash_is_unsafe_only_as_a_literal(self) -> None:
+        self.assertFalse(title_codegen_plan._make_unsafe(PureWindowsPath(r"C:\Jane\2").as_posix()))
+        self.assertTrue(title_codegen_plan._make_unsafe(PurePosixPath(r"/Jane\2").as_posix()))
+
     def test_other_bytes_in_makes_listing_do_not_stop_a_build(self) -> None:
         """Make writes ``é`` as one byte. Read as UTF-8, that left no listing and a TypeError."""
         listing = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'Jos\\xe9 \\x81\\n')"]
@@ -2857,6 +2980,10 @@ class FolderNamesTests(unittest.TestCase):
                         "PYTHON": Path(sys.executable).as_posix()}
                 if text:
                     here["ANDROID_SDL3_TTF_INCLUDE"] = (home / "SDL_ttf" / "include").as_posix()
+                if not windows:
+                    # WSL adds Windows' folders to the PATH. Only Windows has other names for them.
+                    here["PATH"] = os.pathsep.join(folder for folder in os.environ["PATH"].split(os.pathsep)
+                                                   if folder.isascii() and plain_names._SPECIAL.isdisjoint(folder))
                 with contextlib.ExitStack() as stack:
                     stack.enter_context(mock.patch.dict(
                         os.environ, {**_isolated_make_environment(os.environ), **here}, clear=True))

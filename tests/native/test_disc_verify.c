@@ -42,6 +42,13 @@ static int g_checks = 0;
         }                                                                              \
     } while (0)
 
+static const char *bundled_root(void) {
+    char cwd[NATIVE_TEST_PATH_MAX];
+    CHECK(nk_platform_absolute_path(".", cwd, sizeof(cwd)));
+    const char *last = strrchr(cwd, nk_platform_path_separator());
+    return last && !strcmp(last + 1, "source") && nk_platform_dir_exists("../bin/assets") ? "../bin" : ".";
+}
+
 static void path_in(char *out, size_t size, const char *name) {
     int n = snprintf(out, size, "%s%c%s", native_test_get_root(), nk_platform_path_separator(),
                      name);
@@ -388,7 +395,10 @@ static void build_piece(const char *line, Buf *output, Buf **target, Register *r
         }
         buf_free(&unit);
     } else if (strncmp(line, "file ", 5) == 0) {
-        FILE *f = nk_fopen_utf8(line + 5, "rb");
+        char path[NATIVE_TEST_PATH_MAX];
+        CHECK(!strcmp(line + 5, "assets/redump/redump-psp.zip"));
+        CHECK(nk_disc_bundled_dat_path(bundled_root(), path, sizeof(path)));
+        FILE *f = nk_fopen_utf8(path, "rb");
         CHECK(f != NULL);
         uint8_t chunk[65536];
         size_t got;
@@ -532,7 +542,7 @@ static size_t find_bytes(const uint8_t *hay, size_t size, const char *needle, si
 static void mutation_bases(MutationBases *bases) {
     memset(bases, 0, sizeof(*bases));
     char path[NATIVE_TEST_PATH_MAX];
-    CHECK(nk_disc_bundled_dat_path(".", path, sizeof(path)));
+    CHECK(nk_disc_bundled_dat_path(bundled_root(), path, sizeof(path)));
     FILE *f = nk_fopen_utf8(path, "rb");
     CHECK(f != NULL);
     uint8_t chunk[65536];
@@ -877,7 +887,7 @@ static void build_images(void) {
 
 /* A datafile in Redump's layout naming the retail image (with serials) and
    another disc, plus a rom with a malformed hash and a repeated SHA-1. */
-static char *build_dat(bool with_serials) {
+static char *build_named_dat(bool with_serials, const char *name) {
     char *dat = (char *)malloc(8192);
     CHECK(dat != NULL);
     snprintf(dat, 8192,
@@ -885,7 +895,7 @@ static char *build_dat(bool with_serials) {
              "<!DOCTYPE datafile PUBLIC \"-//Logiqx//DTD ROM Management Datafile//EN\" "
              "\"http://www.logiqx.com/Dats/datafile.dtd\">\n"
              "<datafile>\n"
-             "\t<header>\n\t\t<name>Synthetic &amp; Test</name>\n"
+             "\t<header>\n\t\t<name>%s</name>\n"
              "\t\t<version>2026-10-31</version>\n\t</header>\n"
              "\t<game name=\"Retail Disc (USA)\">\n"
              "\t\t<category>Games</category>\n%s"
@@ -902,16 +912,20 @@ static char *build_dat(bool with_serials) {
              "sha1=\"00112233445566778899aabbccddeeff00112233\"/>\n"
              "\t</game>\n"
              "</datafile>\n",
-             with_serials ? "\t\t<serial>TEST-70001, TEST-70001GA</serial>\n" : "",
+             name, with_serials ? "\t\t<serial>TEST-70001, TEST-70001GA</serial>\n" : "",
              IMAGE_BYTES, g_retail_digest.crc32, g_retail_digest.sha1, IMAGE_BYTES,
              g_retail_digest.crc32, g_retail_digest.sha1);
     return dat;
 }
 
+static char *build_dat(bool with_serials) {
+    return build_named_dat(with_serials, "Sony - PlayStation Portable");
+}
+
 static void test_dat_reader_and_tiers(void) {
     NkDiscExpandStatus status;
     NkDiscDat dat;
-    char *text = build_dat(true);
+    char *text = build_named_dat(true, "Synthetic &amp; Test");
     CHECK(nk_disc_dat_parse(text, strlen(text), &dat, &status));
     CHECK(strcmp(dat.name, "Synthetic & Test") == 0);
     CHECK(strcmp(dat.version, "2026-10-31") == 0);
@@ -1023,6 +1037,12 @@ static void test_dat_reader_and_tiers(void) {
     printf("PASS datafile reader: verified retail, modified, unknown, not checked\n");
 }
 
+static bool count_file(const char *name, void *ctx) {
+    (void)name;
+    ++*(int *)ctx;
+    return true;
+}
+
 static void test_dat_import(void) {
     NkDiscExpandStatus status;
     NkDiscDat dat;
@@ -1052,7 +1072,38 @@ static void test_dat_import(void) {
     copy = read_text(imported);
     CHECK(strcmp(copy, text) == 0);
     free(copy);
+
+    /* The console name comes from assets/redump/redump-psp.zip. Keep a complete
+       rom in both the cut and the other console's file. */
+    write_bytes(bad, text, strlen(text) - 3u);
+    CHECK(!nk_disc_dat_import(bad, data_root, NULL, &status));
+    CHECK(strcmp(status.code, NK_DISC_DAT_NOT_DATAFILE) == 0);
+    char *large = calloc(NK_DISC_DAT_MAX_BYTES + 1u, 1u);
+    CHECK(large != NULL);
+    write_bytes(bad, large, NK_DISC_DAT_MAX_BYTES + 1u);
+    free(large);
+    CHECK(!nk_disc_dat_import(bad, data_root, NULL, &status));
+    CHECK(strcmp(status.code, NK_DISC_DAT_TOO_LARGE) == 0);
+    char *other = build_named_dat(true, "Sony - PlayStation 2");
+    write_bytes(bad, other, strlen(other));
+    free(other);
+    CHECK(!nk_disc_dat_import(bad, data_root, NULL, &status));
+    CHECK(strcmp(status.code, NK_DISC_DAT_NOT_DATAFILE) == 0);
+    CHECK(strcmp(status.message,
+                 "This list isn't for the PSP. Choose the Redump list for PSP.") == 0);
+    copy = read_text(imported);
+    CHECK(strcmp(copy, text) == 0);
+    free(copy);
     free(text);
+
+    /* An interrupted write beside the active file is never used or overwritten. */
+    char partial[NATIVE_TEST_PATH_MAX + 8];
+    snprintf(partial, sizeof(partial), "%s.tmp", imported);
+    write_bytes(partial, "<datafile>", 10);
+    NkDiscListSource which;
+    CHECK(nk_disc_dat_load_active(data_root, NULL, &dat, &which, &status));
+    CHECK(which == NK_DISC_LIST_IMPORTED && dat.serial_count == 1);
+    nk_disc_dat_free(&dat);
 
     /* A later import replaces the list whole. */
     text = build_dat(false);
@@ -1060,7 +1111,21 @@ static void test_dat_import(void) {
     CHECK(nk_disc_dat_import(source, data_root, NULL, &status));
     CHECK(nk_disc_dat_load(imported, &dat, &status) && dat.serial_count == 0);
     nk_disc_dat_free(&dat);
+    copy = read_text(partial);
+    CHECK(strcmp(copy, "<datafile>") == 0);
+    free(copy);
     free(text);
+
+    /* A folder in the list's place: the import fails, and the file it had written is gone. */
+    path_in(data_root, sizeof(data_root), "blocked");
+    CHECK(nk_disc_dat_path(data_root, imported, sizeof(imported)) && nk_platform_mkdir_p(imported));
+    CHECK(!nk_disc_dat_import(source, data_root, NULL, &status));
+    CHECK(strcmp(status.code, NK_DISC_DAT_WRITE_FAILED) == 0);
+    char *name = strrchr(imported, nk_platform_path_separator());
+    CHECK(name != NULL);
+    *name = '\0';
+    int left = 0;
+    CHECK(nk_platform_list_files(imported, count_file, &left) && left == 0);
     printf("PASS datafile import into the data folder\n");
 }
 
@@ -1333,7 +1398,7 @@ static void test_bundled_list(void) {
     CHECK(!nk_disc_bundled_dat_path("base", joined, 8u));
     CHECK(!nk_disc_bundled_dat_path("", joined, sizeof(joined)));
 
-    CHECK(nk_disc_bundled_dat_path(".", bundled, sizeof(bundled)));
+    CHECK(nk_disc_bundled_dat_path(bundled_root(), bundled, sizeof(bundled)));
     CHECK(nk_platform_file_exists(bundled));
     CHECK(nk_disc_dat_load(bundled, &dat, &status));
     CHECK(strcmp(dat.name, "Sony - PlayStation Portable") == 0);
@@ -1627,7 +1692,7 @@ static void test_reader_cost_is_linear(void) {
     CHECK(!ok && strcmp(status.code, NK_DISC_DAT_NOT_DATAFILE) == 0);
     /* The bundled list costs the same bound: its .dat, kept by an import. */
     char bundled[NATIVE_TEST_PATH_MAX], root[NATIVE_TEST_PATH_MAX], kept[NATIVE_TEST_PATH_MAX];
-    CHECK(nk_disc_bundled_dat_path(".", bundled, sizeof(bundled)));
+    CHECK(nk_disc_bundled_dat_path(bundled_root(), bundled, sizeof(bundled)));
     path_in(root, sizeof(root), "cost-data");
     CHECK(nk_disc_dat_import(bundled, root, NULL, &status));
     CHECK(nk_disc_dat_path(root, kept, sizeof(kept)));
@@ -2169,7 +2234,7 @@ static void test_redump_game_name_lookup(void) {
     nk_disc_dat_free(&dat);
 
     char bundled[NATIVE_TEST_PATH_MAX];
-    CHECK(nk_disc_bundled_dat_path(".", bundled, sizeof(bundled)));
+    CHECK(nk_disc_bundled_dat_path(bundled_root(), bundled, sizeof(bundled)));
     CHECK(nk_disc_dat_load(bundled, &dat, &status));
     for (size_t i = 0; i < dat.rom_count; i++) {
         CHECK(dat.roms[i].name_offset > 0u && dat.roms[i].name_offset < dat.names_size);

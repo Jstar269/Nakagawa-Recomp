@@ -580,6 +580,24 @@ static void cell_pan(void) {
         }
         printf("  pan: %d of %d px wrong\n", wrong, total);
         CHECK(wrong * 20 < total, "pan: %d of %d px wrong", wrong, total);
+        /* Synthetic 40 px pan, contract 10.5. Two more positions share the same search. */
+        for (int step = 1; step <= 3; step += 2) {
+            cmd_begin();
+            VkImage pic = ace_smooth_compose(s, g.cb, step * 0.25f);
+            cmd_end();
+            CHECK(pic != VK_NULL_HANDLE, "pan: missing quarter %d", step);
+            if (!pic) continue;
+            image_read(pic, w, h);
+            wrong = 0;
+            for (int y = 16; y < h - 16; y++)
+                for (int x = 48; x < w - 48; x++)
+                    if (abs((int)(floor_px(x + step * 10, y, 0) & 255u) -
+                            (int)(g.map[y * w + x] & 255u)) > 12) wrong++;
+            CHECK(wrong * 20 < total, "pan quarter %d: %d of %d px wrong", step, wrong, total);
+        }
+        AceSmoothAuxStats st = {0};
+        ace_smooth_aux_stats(s, &st);
+        CHECK(st.pairs == 1 && ace_smooth_between_serial(s) == 3, "pan: three pictures from one search");
     }
     DeviceWaitIdle(g.device);
     ace_smooth_destroy(s);

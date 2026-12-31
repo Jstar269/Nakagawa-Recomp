@@ -42,7 +42,7 @@ from analyze import (
     canonical_cfg_gate, canonical_cfg_json, canonical_cfg_report,
     check_code_overlay, code_overlay_elf, code_overlay_layout, data_section_words,
     ends_in_padding, is_code_overlay, is_fixed_overlay, static_coverage, branch_kind,
-    BRANCH_UNCOND, is_cond_branch, is_jal_pc_read, leaves_named_code, merge_spans,
+    BRANCH_UNCOND, REGIMM_LINK_RT, is_cond_branch, is_jal_pc_read, leaves_named_code, merge_spans,
     reserved_encoding, seeds_in_analysis, spans_without, _gpr_writes,
 )
 from codegen_hst_stubs import HST_CUSTOM_STUBS
@@ -1827,9 +1827,7 @@ def _walk_writes(w):
     """The GPRs ``w`` writes, as the frame walk counts them."""
     written = _gpr_writes(w)
     if written is None:
-        # A transfer the walk does not model: bltzall/bgezall, which is_control() leaves out, or
-        # any transfer stepped as a delay slot. effect() refuses each by name later; here no
-        # register value survives it.
+        # A transfer in a delay slot. effect() refuses it later.
         return frozenset(range(32))
     if written == "unknown":
         op = w >> 26
@@ -2247,7 +2245,7 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
         if link_reg in notes.sources:
             regs = {**regs, _UNLOADED + link_reg: 0}
             notes.links[addr] = link_reg
-        if (pc_read or linked_branch) and (31 in regs or _KNOWN + 31 in regs):
+        if (pc_read or linked_branch or (is_link(w) and is_likely(w))) and (31 in regs or _KNOWN + 31 in regs):
             # The link write precedes any read in the slot.
             regs = {reg: offset for reg, offset in regs.items() if reg not in (31, _KNOWN + 31)}
         slot = read32(elf, addr + 4)
@@ -2287,6 +2285,8 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
                         reg not in _CALL_SAVED_GPRS or not undecided(after[0], reg)):
                     kept[_UNLOADED + reg] = 0
             run_on(addr, 8, kept, after[1])
+            if is_link(w) and is_likely(w):
+                run_on(addr, 8, regs, slots)  # annulled slot, no call
         else:
             reach(branch_target(addr, w), *after, exit_at=addr)
             # The `b` idiom still reaches the word after its slot here, as before #3585.
@@ -2770,7 +2770,7 @@ def _nanv(pc, op, vd, out, nout, a, na, b=None, nb=0, options=None):
             f'{a},{na},{b},{nb});')
 
 
-def _nan_matrix(pc, op, vd, out_exprs, in_exprs, in_exprs2=(), options=None):
+def _nan_matrix(pc, op, vd, out_exprs, in_exprs, in_exprs2=(), options=None, compute=""):
     """SR_NAN_TRAP check for a form whose operands are scattered v[] elements.
 
     The matrix forms (vmmul, vtfm) read and write raw physical registers instead
@@ -2778,21 +2778,21 @@ def _nan_matrix(pc, op, vd, out_exprs, in_exprs, in_exprs2=(), options=None):
     first. `in_exprs2`, when given, is a SECOND operand group (vtfm's vector
     lanes) with its own array and its own macro argument, so the report lists
     every consumed lane instead of the matrix alone. Only emitted under
-    --nan-trap.
+    --nan-trap. For overlaps run compute after gathering the inputs.
     """
     options = _options_for_call(options)
     if not options.nan_trap:
-        return ""
+        return compute
     outs = " ".join(f"_ntout[{i}]={expr};" for i, expr in enumerate(out_exprs))
     ins = " ".join(f"_ntin[{i}]={expr};" for i, expr in enumerate(in_exprs))
     if not in_exprs2:
-        return (f"{{ float _ntin[{len(in_exprs)}], _ntout[{len(out_exprs)}]; {ins} {outs} "
+        return (f"{{ float _ntin[{len(in_exprs)}], _ntout[{len(out_exprs)}]; {ins} {compute}{outs} "
                 + _nanm(pc, op, vd, "_ntout", "_ntin", len(out_exprs), len(in_exprs),
                         options=options)
                 + "}")
     ins2 = " ".join(f"_ntin2[{i}]={expr};" for i, expr in enumerate(in_exprs2))
     return (f"{{ float _ntin[{len(in_exprs)}], _ntout[{len(out_exprs)}],"
-            f" _ntin2[{len(in_exprs2)}]; {ins} {ins2} {outs} "
+            f" _ntin2[{len(in_exprs2)}]; {ins} {ins2} {compute}{outs} "
             + _nanm(pc, op, vd, "_ntout", "_ntin", len(out_exprs), len(in_exprs),
                     "_ntin2", len(in_exprs2), options=options)
             + "}")
@@ -3276,8 +3276,13 @@ def _effect_cache(addr, w, options, delay_branch_pc):
     return " ".join(stmts) or "(void)0;", None, 0
 
 
+VFPU_BARRIERS = (0xFFFF0000, 0xFFFF0320, 0xFFFF040D)
+
+
 def _effect_vflush(addr, w, options, delay_branch_pc):
-    return f"if ((0x{w:08x}u & 0xFFFF0000u) != 0xFFFF0000u) {{ s->vfpuCtrl[0]=0xe4u; s->vfpuCtrl[1]=0xe4u; s->vfpuCtrl[2]=0u; }}", None, 0
+    if w not in VFPU_BARRIERS:
+        raise Unsupported(f"VFPU control at 0x{addr:08x}")
+    return "/* vnop, vsync or vflush */", None, 0
 
 
 def _effect_vfpu(addr, w, options, delay_branch_pc):
@@ -3319,7 +3324,7 @@ def effect(addr, w, lle_cpu=None, delay_branch_pc=None, *, options=None):
             # plain text below, so its output for a body that reached data does not change.
             name = "mtic" if w & 2 else "mfic"
             raise Unsupported(f"{name} (interrupt-enable word; measured by PSP-CPU-EDGES-001, "
-                              f"not modelled, #5476) at 0x{addr:08x}")
+                              f"not modelled) at 0x{addr:08x}")
         raise Unsupported(f"opcode 0x{op:02x} at 0x{addr:08x}")
     return handler(addr, w, options, delay_branch_pc)
 
@@ -3664,6 +3669,16 @@ def vfpu_effect(addr, w, lle_cpu=None, delay_branch_pc=None, *, options=None):
     handler = _VFPU_OPCODE_FORM_TABLE.get((op, selector))
     if handler is None:
         raise Unsupported(f"VFPU opcode 0x{op:02x} sub 0x{sub:x} at 0x{addr:08x}")
+    if op in (0x32, 0x36, 0x3a, 0x3e) and rs(w) == 0:
+        # A signed offset from $zero cannot reach PSP RAM. Check LLE faults first.
+        guard = ""
+        if options.lle_cpu:
+            width = 16 if op in (0x36, 0x3e) else 4
+            branch = G(delay_branch_pc) if delay_branch_pc is not None else "0u"
+            guard = (f"if (sr_cpu_guard_access(s, {simm(w & ~3)}, {width}u, {int(op >= 0x3a)}, "
+                     f"{G(addr)}, {branch}, {int(delay_branch_pc is not None)}u)) "
+                     "{ sr_end(s, 0u, 0); return; } ")
+        return guard + _vfpu_mem_interp_stmt(addr, w), None, 0
     return handler(addr, w, options, delay_branch_pc)
 
 def _vfpu_control_immediate(addr, w, options, delay_branch_pc):
@@ -3816,6 +3831,10 @@ def _vfpu4_vcst(addr, w, options, delay_branch_pc):
 
 def _vfpu4_integer_conversion(addr, w, options, delay_branch_pc):
     idx7 = (w >> 16) & 0x1F
+    if idx7 in (22, 23) and vec_size(w) == 1:  # vsbz.s, vlgb.s (PSP-VFPU-PREFIX-004)
+        dst = vreg_indices(w & 127, 1)[0]
+        src = vreg_indices((w >> 8) & 127, 1)[0]
+        return f"{{ sr_vfpu_exponent(s,{dst},{src},{idx7 - 22});{_EAT} }}", None, 0
     handler = _VFPU4_INTEGER_CONVERSION_FORMS.get(idx7)
     if handler is None:
         raise Unsupported(f"VFPU7 op 0x{idx7:02x} at 0x{addr:08x}")
@@ -3985,6 +4004,22 @@ def _vfpu4_vv2op_basic(addr, w, options, delay_branch_pc):
     return "{ " + body + " }", None, 0
 
 
+def _ordered_lanes(addr, name, vd, di, si, expr, sp, options, ti=None):
+    # PSP-VFPU-PREFIX-004 records this order for vrcp.q and vdiv.q. Their other widths and the other
+    # last-lane functions follow by extension.
+    n = len(di)
+    tp = "s->vfpuCtrl[1]" if ti else "0xe4u"
+    body = (f"float _s[4],_d[4]; " + ("float _t[4]; " if ti else "")
+            + f"for(int _i={n-1};_i>=0;_i--){{ int _last=_i=={n-1}; "
+            f"sr_vread(_s+_i,s,{_arr(si)}+_i,1,_last?{sp}:0xe4u); ")
+    if ti:
+        body += f"sr_vread(_t+_i,s,{_arr(ti)}+_i,1,_last?{tp}:0xe4u); "
+    body += (f"_d[_i]={expr}; if(_last) sr_vfpu_last_lane_zero(_d,{n},{sp},{tp}); "
+             f"sr_vwrite(s,{_arr(di)}+_i,_d+_i,1,_last?s->vfpuCtrl[2]:0u); }} "
+             + _nanv(addr, name, vd, "_d", n, "_s", n, "_t" if ti else None, n, options=options))
+    return "{ " + body + _EAT + " }", None, 0
+
+
 def _vfpu4_vv2op_transcendental(addr, w, options, delay_branch_pc):
     # Optype 28 is vrexp2, which a PSP-3000 measured as exp2(-x) (PSP-VFPU-TRANSCENDENTAL-001,
     # 2026-10-15), not a negated exp2. The other negated entries (25, 27, 29, 30, 31) are
@@ -4005,6 +4040,8 @@ def _vfpu4_vv2op_transcendental(addr, w, options, delay_branch_pc):
     # vnsin, vrexp2 and vnasin set the S negate bit themselves, so the user's changes nothing.
     # The prefix rule is INFERRED for vnsin and vnasin.
     sprefix = "s->vfpuCtrl[0]&~0x10000u" if optype in (24, 26, 28, 31) else "s->vfpuCtrl[0]"
+    if any(di[i] in si[:i] for i in range(1, n)):
+        return _ordered_lanes(addr, _TRANS_NAME[optype], vd, di, si, trans[optype], sprefix, options)
     body = (f"float _s[4],_d[4]; sr_vfpu_last_lane_read(_s,s,{_arr(si)},{n},{sprefix}); "
             f"for(int _i=0;_i<{n};_i++) _d[_i]={trans[optype]}; "
             f"sr_vfpu_last_lane_zero(_d,{n},s->vfpuCtrl[0],0xe4u); "
@@ -4238,6 +4275,16 @@ def _vfpu3_vcmp(addr, w, options, delay_branch_pc):
             f"for(int _i=0;_i<{n};_i++){{ float _x=sr_vfpu_ftz(_a[_i]),_y=sr_vfpu_ftz(_b[_i]); (void)_x; (void)_y; int _c=({_C}); "
             f"_cc|=(_c<<_i);_or|=_c;_and&=_c;_aff|=1<<_i; }} "
             f"s->vfpuCtrl[3]=(s->vfpuCtrl[3]&~_aff)|((_cc|(_or<<4)|(_and<<5))&_aff);{_EAT}")
+    if n < 4:
+        # PSP-VFPU-PREFIX-004. Keep the fixed-width loop for identity prefixes.
+        body = (f"if(s->vfpuCtrl[0]==0xe4u && s->vfpuCtrl[1]==0xe4u){{ {body} }}else{{ "
+                f"float _a[4],_b[4]; unsigned _lanes=15u&~(sr_vfpu_read4(_a,s,{_arr(si)},{n},s->vfpuCtrl[0])|"
+                f"sr_vfpu_read4(_b,s,{_arr(ti)},{n},s->vfpuCtrl[1])); unsigned _cc=0; "
+                f"for(int _i=0;_i<4;_i++) if(_lanes&(1u<<_i)){{ "
+                f"float _x=sr_vfpu_ftz(_a[_i]),_y=sr_vfpu_ftz(_b[_i]); (void)_x; (void)_y; "
+                f"if({_C}) _cc|=1u<<_i; }} "
+                f"if(_lanes) s->vfpuCtrl[3]=(s->vfpuCtrl[3]&~(_lanes|48u))|_cc|"
+                f"(_cc?16u:0u)|(_cc==_lanes?32u:0u);{_EAT} }}")
     return "{ " + body + " }", None, 0
 def _vfpu3_minmax(addr, w, options, delay_branch_pc):
     vd, vs, vt = w & 0x7F, (w >> 8) & 0x7F, (w >> 16) & 0x7F
@@ -4341,8 +4388,33 @@ def _vfpu_matrix_one(addr, w, options, delay_branch_pc):
     return _vfpu_prefix_route(addr, w, " ".join(writes) + _EAT, _VFPU_MATRIX_PREFIX), None, 0
 
 
+def _matrix_lanes(reg, side):
+    return {mreg_index(reg, side, j, i) for j in range(side) for i in range(side)}
+
+
+def _ordered_columns(addr, w, scalar, options):
+    # Snapshot a column at a time. The next column can see the new scalar or a transposed write.
+    vd, vs, n = w & 127, (w >> 8) & 127, vec_size(w)
+    lines = []
+    for j in reversed(range(n)):
+        src = [mreg_index(vs, n, j, i) for i in range(n)]
+        dst = [mreg_index(vd, n, j, i) for i in range(n)]
+        lines.append(f"{{ float _s[4]; sr_vread(_s,s,{_arr(src)},{n},0xe4u);")
+        if scalar is not None:
+            lines.append(f"float _sc = s->v[{scalar}]; float _d[4];")
+            for i in range(n):
+                lines.append(f"_d[{i}] = sr_vfpu_mul(_s[{i}], _sc);")
+            if _options_for_call(options).nan_trap:
+                lines.append(_nanv(addr, "vmscl", vd, "_d", n, "_s", n, "&_sc", 1, options=options))
+        result = "_s" if scalar is None else "_d"
+        lines.append(f"sr_vwrite(s,{_arr(dst)},{result},{n},0u); }}")
+    return _vfpu_prefix_route(addr, w, " ".join(lines) + _EAT), None, 0
+
+
 def _vfpu_matrix_move(addr, w, options, delay_branch_pc):
     vd, vs, side = w & 0x7F, (w >> 8) & 0x7F, vec_size(w)
+    if _matrix_lanes(vd, side) & _matrix_lanes(vs, side):
+        return _ordered_columns(addr, w, None, options)
     writes = []
     for row in range(side - 1):
         for col in range(side):
@@ -4359,9 +4431,11 @@ def _vfpu_matrix_scale(addr, w, options, delay_branch_pc):
 
 
 def _vmscl_effect(addr, w, scalar_vidx, options):
-    """vmscl (op 0x3c sub 4 and its VFPUMatrix1 alias), as sr_vfpu_interp's vfpu_vmscl, which
+    """vmscl (op 0x3c sub 4 and its VFPUMatrix1 alias), as sr_vfpu_interp's vfpu_columns, which
     runs it when a prefix is pending."""
     vd, vs, side = w & 0x7F, (w >> 8) & 0x7F, vec_size(w)
+    if _matrix_lanes(vd, side) & (_matrix_lanes(vs, side) | {scalar_vidx}):
+        return _ordered_columns(addr, w, scalar_vidx, options)
     writes = [f"float _sc = s->v[{scalar_vidx}];"]
     for row in range(side - 1):
         for col in range(side):
@@ -4430,7 +4504,7 @@ def _vfpu_rotation_effect(addr, w, options, delay_branch_pc):
         lines.append(f"_d[{sine_lane}]=_si;")
     # With the angle in a destination register, the PSP writes the sine and zero lanes first and
     # takes the cosine of what that register then holds (pspautotests 49ed32cd
-    # tests/cpu/vfpu/vrot.expected, recorded on a PSP, all 32 immediates at .p/.t/.q).
+    # tests/cpu/vfpu/vrot.expected, all 32 immediates at .p/.t/.q). INFERRED for .s.
     if ((vd >> 2) & 7) == ((vs >> 2) & 7):
         dnames=vreg_names(vd,n)
         if vs in dnames:
@@ -4458,6 +4532,9 @@ def _vfpu_binary_arithmetic(addr, w, options, delay_branch_pc):
     # A swizzle past the width makes the lane +0, ahead of the NaN trap: it reports what is written.
     zero = f"sr_vfpu_zero_outside(_d,{n},s->vfpuCtrl[0],s->vfpuCtrl[1]); " if n < 4 else ""
     if sub == 7:  # vdiv: the prefixes reach the last lane only
+        if any(di[i] in si[:i] or di[i] in ti[:i] for i in range(1, n)):
+            return _ordered_lanes(addr, "vdiv.s", vd, di, si, "sr_vfpu_div(_s[_i],_t[_i])",
+                                  "s->vfpuCtrl[0]", options, ti)
         read = "sr_vfpu_last_lane_read("
         zero = f"sr_vfpu_last_lane_zero(_d,{n},s->vfpuCtrl[0],s->vfpuCtrl[1]); "
         write = f"sr_vfpu_last_lane_write(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);"
@@ -4542,6 +4619,19 @@ def _vfpu_cross_effect(addr, w, options, delay_branch_pc):
             + _nanv(addr, "vcrs.t", vd, "_d", n, "_s", n, "_t", n, options=options)
             + f"sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);{_EAT}")
     return "{ " + body + " }", None, 0
+def _matrix_product(addr, w, name, vd, lines, dst, results, order, inputs, options, vector=()):
+    # `order` is empty when no operand lies under the destination. Otherwise every lane is written
+    # before the next one in it is computed.
+    writes = [f"s->v[{d}]={r};" for d, r in zip(dst, results, strict=True)]
+    if order:
+        compute = " ".join(f"{lines[i]} {writes[i]}" for i in order)
+        body = _nan_matrix(addr, name, vd, results, inputs, vector, options, compute)
+    else:
+        trap = _nan_matrix(addr, name, vd, results, inputs, vector, options)
+        body = " ".join(lines) + " " + trap + " " + " ".join(writes)
+    return _vfpu_prefix_route(addr, w, body + _EAT), None, 0
+
+
 def _vfpu_matrix_multiply_effect(addr, w, options, delay_branch_pc):
     vd, vs, vt = w & 0x7F, (w >> 8) & 0x7F, (w >> 16) & 0x7F
     n = vec_size(w)
@@ -4559,15 +4649,16 @@ def _vfpu_matrix_multiply_effect(addr, w, options, delay_branch_pc):
             va = ",".join(f"s->v[{mreg_index(vs, side, b, c)}]" for c in range(side))
             vb = ",".join(f"s->v[{mreg_index(vt, side, a, c)}]" for c in range(side))
             lines.append(f"float _m{a}_{b}=sr_vfpu_sop((const float[]){{{va}}},(const float[]){{{vb}}},{side});")
-    writes = " ".join(f"s->v[{mreg_index(vd, side, a, b)}]=_m{a}_{b};"
-                      for a in range(side) for b in range(side))
-    return _vfpu_prefix_route(addr, w, " ".join(lines) + " " + _nan_matrix(
-        addr, "vmmul", vd,
-        [f"_m{a}_{b}" for a in range(side) for b in range(side)],
+    dst = [mreg_index(vd, side, a, b) for a in range(side) for b in range(side)]
+    # The last lane of every column first, the last column before the others (the overlap cells of issue #40).
+    overlap = set(dst) & (_matrix_lanes(vs, side) | _matrix_lanes(vt, side))
+    order = [a * side + b for b in reversed(range(side)) for a in reversed(range(side))] if overlap else []
+    return _matrix_product(addr, w, "vmmul", vd, lines, dst,
+        [f"_m{a}_{b}" for a in range(side) for b in range(side)], order,
         [f"s->v[{mreg_index(vs, side, b, a)}]" for a in range(side) for b in range(side)]
-        + [f"s->v[{mreg_index(vt, side, a, b)}]" for a in range(side) for b in range(side)],
-        options=options,
-    ) + " " + writes + _EAT), None, 0
+        + [f"s->v[{mreg_index(vt, side, a, b)}]" for a in range(side) for b in range(side)], options)
+
+
 def _vfpu_matrix_transform_effect(addr, w, options, delay_branch_pc):
     vd, vs, vt = w & 0x7F, (w >> 8) & 0x7F, (w >> 16) & 0x7F
     n = vec_size(w)
@@ -4589,13 +4680,15 @@ def _vfpu_matrix_transform_effect(addr, w, options, delay_branch_pc):
             vb.append("1.0f")
         lines.append(f"float _v{i}=sr_vfpu_sop((const float[]){{{','.join(va)}}},"
                      f"(const float[]){{{','.join(vb)}}},{len(va)});")
-    writes = " ".join(f"s->v[{di[i]}]=_v{i};" for i in range(side))
-    return _vfpu_prefix_route(addr, w, " ".join(lines) + " " + _nan_matrix(
-        addr, "vtfm", vd,
-        [f"_v{i}" for i in range(side)],
-        [f"s->v[{mreg_index(vs, side, i, k)}]" for i in range(side) for k in range(side)],
-        [f"s->v[{ti[k]}]" for k in range(tn)], options=options,
-    ) + " " + writes + _EAT), None, 0
+    # Last lane first (issue #40: vtfm2.p, vtfm3.t and vtfm4.q). vhtfm follows by extension.
+    columns = set(range(tn)) | {ins}
+    overlap = set(di) & ({mreg_index(vs, side, i, k) for i in range(side) for k in columns} | set(ti[:tn]))
+    order = list(reversed(range(side))) if overlap else []
+    return _matrix_product(addr, w, "vtfm", vd, lines, di, [f"_v{i}" for i in range(side)], order,
+        [f"s->v[{mreg_index(vs, side, i, k)}]" for i in range(side) for k in range(side)], options,
+        [f"s->v[{ti[k]}]" for k in range(tn)])
+
+
 def _vfpu_scale_effect(addr, w, options, delay_branch_pc):
     vd, vs, vt = w & 0x7F, (w >> 8) & 0x7F, (w >> 16) & 0x7F
     n = vec_size(w)
@@ -4737,8 +4830,8 @@ def cond_expr(w):
     if op == 23 and rt(w) == 0: return f"((int32_t){R(rs(w))} > 0)"   # bgtzl
     if op == 1:
         sub = rt(w)
-        if sub in (0, 2, 0x10): return f"((int32_t){R(rs(w))} < 0)"   # bltz/bltzl/bltzal
-        if sub in (1, 3, 0x11): return f"((int32_t){R(rs(w))} >= 0)"  # bgez/bgezl/bgezal
+        if sub in (0, 2, 0x10, 0x12): return f"((int32_t){R(rs(w))} < 0)"   # bltz/bltzl/bltzal
+        if sub in (1, 3, 0x11, 0x13): return f"((int32_t){R(rs(w))} >= 0)"  # bgez/bgezl/bgezal
     if op == 0x11 and rs(w) == 8:
         tf = (w >> 16) & 1
         return f"(s->fpcond {'!=' if tf else '=='} 0)"        # bc1t/bc1f
@@ -4750,10 +4843,10 @@ def cond_expr(w):
 
 def is_likely(w):
     op = w >> 26
-    return op in (20, 21, 22, 23) or (op == 1 and rt(w) in (2, 3)) or (op == 0x11 and rs(w) == 8 and ((w >> 17) & 1)) or (op == 0x12 and rs(w) == 8 and ((w >> 17) & 1))
+    return op in (20, 21, 22, 23) or (op == 1 and rt(w) in (2, 3, 0x12, 0x13)) or (op == 0x11 and rs(w) == 8 and ((w >> 17) & 1)) or (op == 0x12 and rs(w) == 8 and ((w >> 17) & 1))
 
 def is_link(w):  # branch that also writes $ra
-    return (w >> 26) == 1 and rt(w) in (0x10, 0x11)
+    return (w >> 26) == 1 and rt(w) in REGIMM_LINK_RT
 
 def is_linked_call(elf, addr, w, ranges):
     """#968: is the linking branch ``w`` at ``addr`` a CALL of its target?
@@ -4920,6 +5013,7 @@ class _Region:
         self.refusal = None
         self.code = None
         self.calls_body = None
+        self.delayed = None
         self.skips = None
         self.slots_checked = False
         self.counted = []
@@ -5068,8 +5162,8 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
     # it or stops by name, never a return to the caller or the body's next block.
     #
     # The padding that ends a section can be an entry of its own: the word after the last return,
-    # or one that a pointer names. Its body leaves only where the analysis found something that
-    # runs it; elsewhere it falls off its end, so a program that runs off nowhere has no exit.
+    # or one that a pointer names. A pointer counts even without a direct transfer (#6200).
+    # Padding found only because it follows a return needs no exit.
     # The words that entries share (region) are never such a body: a transfer leads there.
     idle = (region is None and ends_in_padding(elf, start, ranges)
             and ranges.end_of(start) not in ADDRESS_SPACE.run_off)
@@ -5858,6 +5952,9 @@ class _BodyContext:
     guest_continuations: frozenset
     sp_kept: bool = False
     sp_checks: frozenset = frozenset()
+    delayed: dict = dataclass_field(default_factory=dict)
+    cc_reads: dict = dataclass_field(default_factory=dict)
+    after_vcmp: set = dataclass_field(default_factory=set)
     options: CodegenOptions | None = None
 
 
@@ -5918,10 +6015,59 @@ def _dup_slot_skips(elf, insns, labels):
 # run does not end on its own; SR_WATCHDOG_EXIT=<N> ends it after N vblanks with no new frame.
 
 
+def _condition_delays(elf, insns):
+    """Straight-line hazards in pspautotests fpu_branch_hazard and vbranch_hazard.
+    Save a value only on the path that ran the writer. A jump to the reader
+    sees the live register. The reader clears the saved value before any loop.
+    """
+    if isinstance(insns, _RegionWords):
+        if insns.region.delayed is None:
+            insns.region.delayed = _condition_delays(elf, insns.region.words)
+        return insns.region.delayed | _condition_delays(elf, insns.head)
+    delayed = {}
+    for pc in insns:
+        w = read32(elf, pc)
+        if w is None:
+            continue
+        fpu = w & 0xffe00030 == 0x46000030
+        vcmp = w & 0xff800000 == 0x6c000000
+        mtvc = w & 0xffe0ffff == 0x48e00083
+        if not (fpu or vcmp or mtvc):
+            continue
+        for gap in range(6 if mtvc else 1):
+            reader = pc + 4 * (gap + 1)
+            if reader not in insns:
+                break
+            word = read32(elf, reader)
+            if word is None:
+                break
+            if ((fpu and word >> 21 == 0x228) or (mtvc and word >> 21 == 0x248)
+                    or (vcmp and word & 0xffe0ffff == 0x48600083 and rt(word))):
+                delayed[pc] = (reader, "s->fpcond" if fpu else "s->vfpuCtrl[3]", gap)
+                break
+            if is_control(word) or word & 0xff800000 == 0x6c000000 or word & 0xffe0ffff == 0x48e00083:
+                break
+    return delayed
+
+
 def _emit_non_control_word(ctx, out, addr, w, sv_points):
     """One word that is not a control transfer, with its static checks and continuation edge."""
     continuations = ctx.continuations
     line = normal_line(addr, w, options=ctx.options)
+    if addr + 4 in ctx.after_vcmp:
+        out.append(f"    _cmp_{addr:08x} = 1;")
+    if addr in ctx.delayed:
+        reader, source, _ = ctx.delayed[addr]
+        if addr in ctx.after_vcmp:
+            # vcmp then mtvc: the branch sees the last write, unless a jump skipped vcmp.
+            flag = f"_cmp_{addr - 4:08x}"
+            out.append(f"    _old_{reader:08x} = {flag} ? -1 : (int){source}; {flag} = 0;")
+        else:
+            out.append(f"    _old_{reader:08x} = {source};")
+    if addr in ctx.cc_reads:  # mfvc immediately after vcmp
+        old = f"_old_{addr:08x}"
+        line = line.replace("s->vfpuCtrl[3]", f"({old} < 0 ? s->vfpuCtrl[3] : (uint32_t){old})")
+        line += f" {old} = -1;"
     out.append(_sp_checked_line(addr, w, line) if addr in ctx.sp_checks else line)
     if _is_cop0_move(w):
         # MFC0/MTC0 can raise (privilege/reserved encoding): propagate
@@ -6259,6 +6405,14 @@ def _emit_conditional_branch(ctx, out, addr, w, ds, dsw):
     link = f"s->r[31] = {G((addr + 8) & 0xFFFFFFFF)}; " if is_link(w) else ""
     cond = cond_expr(w)
     inject_stmt = ""
+    if addr in ctx.cc_reads:
+        source, gap = ctx.cc_reads[addr]
+        old = f"_old_{addr:08x}"
+        if gap >= 3:
+            out.append(f'    if ({old} >= 0) {{ sr_unimplemented({G(addr)}, "Unknown branch timing after mtvc"); return; }}')
+        else:
+            cond = cond.replace(source, f"({old} < 0 ? {source} : (uint32_t){old})")
+        inject_stmt = f" {old} = -1;"
     if hst_profile and addr in GUEST_PATCHES:
         p = GUEST_PATCHES[addr]
         if p["kind"] == "cond":
@@ -6280,9 +6434,8 @@ def _emit_conditional_branch(ctx, out, addr, w, ds, dsw):
         # (known target) or `jalr rd` (dispatch with the resume PC) does, so the
         # callee's `jr $ra` returns here and both paths continue at addr + 8.
         # function_flow never labels the target for this site; another branch may
-        # still label it, so this test comes before the label test. The link and
-        # the delay slot above run once on either path; cond_expr refuses the
-        # branch-likely linked forms, so no annulled slot reaches this point.
+        # still label it, so this test comes before the label test. Both paths
+        # write the link. Only a taken likely branch runs its slot.
         if target in known or target in resume_owners:
             call = emit_checked_body_call(
                 ADDRESS_SPACE.symbol(target, resume_owners), addr
@@ -6291,7 +6444,10 @@ def _emit_conditional_branch(ctx, out, addr, w, ds, dsw):
                 call += f" {_flow_return()}"
         else:
             call = emit_checked_dispatch_call(G(target), G((addr + 8) & 0xFFFFFFFF))
-        out.extend("   " + line for line in _delay)
+        if is_likely(w):
+            call = f"{_delay_inline} {call}"
+        else:
+            out.extend("   " + line for line in _delay)
         out.append(f"      if (_c) {{ {call} }} }}")
         _emit_slot_exit(ctx, out, addr)
         return
@@ -6566,6 +6722,14 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
                        dup_slot_skips, hst_profile, lle_cpu, resumable, stack_census, start, guest_exits,
                        guest_continuations, sp_kept,
                        notes.words(elf, insns) if sp_kept else frozenset(), options=options)
+    ctx.delayed.update(_condition_delays(elf, insns))
+    for pc, (reader, source, gap) in sorted(ctx.delayed.items()):
+        if ((read32(elf, pc) or 0) & 0xffe0ffff == 0x48e00083 and pc - 4 in insns
+                and (read32(elf, pc - 4) or 0) & 0xff800000 == 0x6c000000):
+            ctx.after_vcmp.add(pc)
+            out.insert(1, f"    int _cmp_{pc - 4:08x} = 0;")
+        ctx.cc_reads[reader] = (source, gap)
+        out.insert(1, f"    int _old_{reader:08x} = -1;")
     _BODY_SP_CHECKS.clear()
     _BODY_SP_CHECKS.update(ctx.sp_checks)
     _BODY_SP_NOTES = notes if sp_kept and (notes.again or notes.mixed) else None
@@ -6678,6 +6842,9 @@ _STATE_RESUME_DISPATCH = re.compile(
 #: every local those blocks declare, so nothing after the label may read one.
 _STATE_RESUME_CALL_TAIL = re.compile(r"^[\s}]*$")
 _STATE_RESUME_LABEL = re.compile(r"^\s*L_([0-9a-f]{8}): ;$")
+#: The local that keeps a condition for the branch right after a compare (_condition_delays). No jump
+#: or call lies between the write and the read, which clears it: at every point it has its first value.
+_STATE_RESUME_KEPT = re.compile(r"    int (_(?:old|cmp)_[0-9a-f]{8} = (?:-1|0);)")
 #: Comments and literals, whose braces and words are not code.
 _STATE_RESUME_NOT_CODE = re.compile(
     r"/\*.*?\*/|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'", re.S)
@@ -6849,8 +7016,9 @@ def state_resume_pass(out, start):
       rest of the dispatch (``dispatch_call_resumed``) before it goes on behind the call.
 
     A point's label is entered from the resume switch with only the entry ``$sp`` restored
-    (_StateResumeScan). A body that declares any other function-scope local, or that the scan
-    cannot read, is returned as it is. A loop edge whose target label is inside a block is
+    (_StateResumeScan) and the kept conditions (``_STATE_RESUME_KEPT``) at their first value. A
+    body that declares any other function-scope local, or that the scan cannot read, is
+    returned as it is. A loop edge whose target label is inside a block is
     left alone, and so is a call unless its line closes every block it sits in and none of
     them belongs to a loop or switch: an enhancement site that reads a local of its own after
     the call keeps its text.
@@ -6873,7 +7041,8 @@ def state_resume_pass(out, start):
         return out
     if not any(line.startswith("    uint32_t _sp_entry = s->r[29];") for line in out):
         return out
-    scan = _StateResumeScan(out)
+    kept = [_STATE_RESUME_KEPT.fullmatch(line) for line in out]
+    scan = _StateResumeScan(["" if match else line for match, line in zip(kept, out, strict=True)])
     if not scan.readable or scan.locals != {"_sp_entry"} or scan.depth[entry_at] != 1:
         return out
     # Loop targets whose label is at function scope, before and after its own line.
@@ -6949,6 +7118,7 @@ def state_resume_pass(out, start):
         f"    const SrResumeEntry _nk_e = sr_resume_take(s, {body});",
         *([f"    if (!_nk_e.probe) {{ {stack_check.strip()} }}"] if checks_stack else []),
         "    _sp_entry = _nk_e.sp;",
+        *(f"    {match.group(1)}" for match in kept if match),
         f"    switch (SR_RESUME_KEY(_nk_e.kind, {at})) {{",
         *cases,
         f"      default: sr_resume_no_point(s, {body}, &_nk_e); return;",
@@ -7589,7 +7759,21 @@ COVERAGE_TOTAL_FIELDS = (
 )
 
 
-def write_coverage_report(path, images, module_translations, miss_seed_outcome=None):
+def capture_outcomes(image, module):
+    """Count each target once per image. A stop stub is not a translation."""
+    bodies = {a for a, _ in module.functions} - {a for a, _ in module.stubbed}
+    return {target: "applied" if target in bodies and not module.unsupported_reason
+            else "no-translation" for target in image.targets}
+
+
+def discovery_counts(outcomes):
+    applied = outcomes.count("applied")
+    known = outcomes.count("known")
+    return {"applied": applied, "known": known, "ignored": len(outcomes) - applied - known}
+
+
+def write_coverage_report(path, images, module_translations, miss_seed_outcome=None,
+                          captures=None):
     """Write what this run translated, per image and in total (``<game>_recomp_coverage.json``).
 
     The numbers come from analyze.static_coverage over the same entries and executable
@@ -7608,7 +7792,10 @@ def write_coverage_report(path, images, module_translations, miss_seed_outcome=N
     owned = total["owned_words"]
     total["translated_share"] = round(total["translated_words"] / owned, 6) if owned else None
     report = {"schema_version": 1, "total": total, "images": rows}
+    if captures:
+        total["code_captures"] = discovery_counts(captures)
     if miss_seed_outcome is not None:
+        total["miss_seeds"] = discovery_counts(list(miss_seed_outcome.values()))
         # Present only for a build given --miss-seeds, so a default report is unchanged.
         report["miss_seeds"] = {f"0x{address:08x}": status
                                 for address, status in sorted(miss_seed_outcome.items())}
@@ -8023,7 +8210,7 @@ _USAGE = (
     "[--funcs-per-chunk=N] [--target-chunk-bytes=N] [--extra-span=LO,HI] "
     "[--extra-elf=ELF@BASE]... [--cfg-report=out.json] [--cfg-gate] "
     "[--stack-census] [--symbol-map=FILE] [--name-imports] [--backend=c|llvm] "
-    "[--miss-seeds=FILE] [--code-capture=PATH]...\n"
+    "[--miss-seeds=FILE] [--code-capture=PATH]... [--code-capture-list=FILE]\n"
     "       codegen.py --env-elf <out.c> [--base=HEX] [...]\n"
 )
 
@@ -8063,11 +8250,13 @@ def _command_line_parser():
     flag("--stack-census", "run the dynamic stack census (implies --cfg-gate)")
     value("--symbol-map", "guest symbol map naming functions and sites")
     flag("--name-imports", "name each import stub after the function its NID imports")
-    value("--backend", "c (default) or llvm (#330)")
+    value("--backend", "c (default) or llvm")
     value("--miss-seeds", "a dispatch-miss seed list (tools/miss_seeds.py): extra function entries")
+    parser.add_argument("--code-capture-list", action="append", default=[], metavar="FILE",
+                        help="a UTF-8 list of captures, one full file path per line")
     parser.add_argument("--code-capture", action="append", default=[], metavar="PATH",
                         help="a code capture a run wrote (SR_CODE_CAPTURE), or a folder of them "
-                             "(tools/code_capture.py, #1933)")
+                             "(tools/code_capture.py)")
     parser.add_argument("--omit-aot", action="append", default=[], metavar="ADDR[,ADDR...]",
                         help="leave these entries to the dispatcher instead of direct C calls")
     value("--enhancement-package", "enhancement package to apply")
@@ -8080,7 +8269,7 @@ def _command_line_parser():
     flag("--lle-cpu", "LLE CPU mode: SYSCALL/BREAK raise guest exceptions")
     flag("--lle-import-seam", "route import stubs through sr_import_call")
     flag("--stale-detect", "TD-27 stale-code detection")
-    flag("--promote-registers", "#284 register promotion")
+    flag("--promote-registers", "register promotion")
     flag("--state-resume", "#2172 resume points for direct save states")
     flag("--nan-trap", "SR_NAN_TRAP result checks")
     return parser
@@ -8232,14 +8421,14 @@ def _refuse_offset0_pointers(images):
         except (OSError, prx_reloc_model.RelocationModelError) as exc:
             raise _Refusal(
                 2, f"codegen: {image_path}: cannot tell a pointer to module offset 0 from a "
-                   f"null code pointer at base 0x{image_base or 0:08x} (#1375): {exc}\n") from None
+                   f"null code pointer at base 0x{image_base or 0:08x}: {exc}\n") from None
         if offset0_sites:
             listed = ", ".join(f"{kind} at 0x{site:08x}" for site, kind in offset0_sites[:8])
             more = f" and {len(offset0_sites) - 8} more" if len(offset0_sites) > 8 else ""
             raise _Refusal(
                 2, f"codegen: {image_path}: relocations take the address of module offset 0 "
                    f"({listed}{more}), which a module placed at base 0 cannot tell from a null "
-                   "code pointer (#1375); place it at a nonzero base\n")
+                   "code pointer; place it at a nonzero base\n")
 
 
 def _cfg_report_and_gate(elf, analyzed, ranges, extra_spans, cfg_report_path, cfg_gate,
@@ -8453,6 +8642,10 @@ def _load_code_hook_package(elf, known, symbols, code_hook_pkg_path, symbol_map_
         raise enhancement_package.EnhancementPackageError(
             f"code-hook package {pkg['id']!r}: the enhancement package {enhancement_pkg['id']!r} "
             "is a code-hook package too, and a build carries at most one (fail-closed refusal)")
+    if "ace_parts" in pkg:
+        raise enhancement_package.EnhancementPackageError(
+            f"Package {pkg['id']} has Ace parts ({', '.join(sorted(pkg['ace_parts']))}). They work only when it is "
+            "the main package. Pass it with --enhancement-package, not with --code-hook-package.")
     if pkg["target_title_id"] != enhancement_pkg["target_title_id"]:
         raise enhancement_package.EnhancementPackageError(
             f"code-hook package {pkg['id']!r}: target_title_id {pkg['target_title_id']!r} is not "
@@ -9147,6 +9340,11 @@ def _translate(argv):
         cli = _command_line_parser().parse_args([a for a in argv[1:] if a.startswith("--")])
     except SystemExit as exc:  # argparse has printed the usage and the unknown option
         raise _Refusal(exc.code, "") from None
+    try:
+        for path in cli.code_capture_list:
+            cli.code_capture.extend(code_capture.read_capture_list(path))
+    except code_capture.CaptureError as exc:
+        raise _Refusal(2, f"codegen: {exc}\n") from exc
 
     use_env_elf = cli.env_elf
     use_env_extra = cli.env_extra_elfs
@@ -9214,7 +9412,7 @@ def _translate(argv):
 
     extra_elfs, runtime_modules = _extra_images(use_env_extra, cli_extra_specs)
     _refuse_offset0_pointers([(elf_path, base)] + extra_elfs)
-    elf = Elf(elf_path, base=base)
+    elf = Elf(elf_path, base=base, cheat_variant=options.cheat_variant)
     options.null_page_guard = (
         min(seg["vaddr"] for seg in elf.segments if seg["type"] == 1) < PSP_UNMAPPED_END)
     try:
@@ -9265,6 +9463,12 @@ def _translate(argv):
     if main_non_code:
         _non_code_summary("executable", main_non_code, main_non_code_words, owned_exec_ranges)
     catalog = build_entry_catalog(analyzed, ranges, profile=profile, elf=elf)
+    # The catalog leaves out an entry outside the ranges. The analysis owns the code of every
+    # entry it returns, so that is a translator bug (#6294): name it.
+    spans = span_index(ranges)
+    for a in sorted(a for a in analyzed if not in_ranges(a, spans)):
+        sys.stderr.write(f"codegen: ENTRY_WITHOUT_BODY: executable@0x{a:08x}: "
+                         "it lies in no executable range; a call to it stops the game by name\n")
     omitted = omit_aot.apply(catalog, elf.entry)
     dispatch_boundaries = set(omit_aot.addrs) | set(main_non_code)
     if omitted:
@@ -9312,7 +9516,7 @@ def _translate(argv):
         if backend != "llvm":
             return text
         if options.null_page_guard:
-            llvm_fallbacks.append((a, "the LLVM backend has no null-page guard (#363)"))
+            llvm_fallbacks.append((a, "the LLVM backend has no null-page guard"))
             return text
         try:
             body = codegen_llvm.lower(sys.modules[__name__], image, a, image_ranges, image_known,
@@ -9591,11 +9795,14 @@ def _translate(argv):
         module_translations.append(translated)
         if not translated.shared:
             func_texts.extend(translated.texts)
+    captures = []
     for offset, image in enumerate(capture_images):
         translated = translate_code_capture(len(runtime_modules) + offset, image,
                                             profile=profile, cfg_gate=cfg_gate, options=options)
         if isinstance(translated, int):
             return translated
+        captures.extend(capture_outcomes(image, translated).values())
+        captures.extend(["known"] * (len(image.sources) - len(image.targets)))
         module_translations.append(translated)
         func_texts.extend(translated.texts)
 
@@ -9633,7 +9840,7 @@ def _translate(argv):
                 f.write(f"{module.name}@0x{a:08x} {r}\n")
 
     write_coverage_report(f"{base_name}_coverage.json", coverage_images, module_translations,
-                          miss_seed_outcome=miss_seed_outcome)
+                          miss_seed_outcome=miss_seed_outcome, captures=captures)
 
     funcs_h_path = f"{base_name}_funcs.h"
     exec_spans = _registrable_exec_spans(owned_exec_ranges)
