@@ -1447,13 +1447,13 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: PSPAutotests tests/misc/dcache.expected (e37443a6, recorded on a PSP): 0 for NULL, a valid range and a size of 0x7FFFFFFF; 0x80000104 for a size with the top bit set
   - Evidence: tests/native/hle_thread_selftest.c:test_dcache_maintenance_notifies_renderer
 - **`h_DelaySysClockThread`** (`sceKernel`): `sceKernelDelaySysClockThread` (0xbd123d9e)
-  - Limitation: waits the full 64-bit microsecond value; the context refusal is recorded, the NULL pointer's 0x800200D3 and the delay's length are source-tested, not measured
+  - Limitation: uses the 64-bit delay or the opt-in PSP-WAIT-KINDS-001 fit. The context refusal is recorded and the NULL pointer's 0x800200D3 is source-tested
   - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled
   - Evidence: public ABI (PSPSDK pspthreadman.h: sceKernelDelaySysClockThread, a SceKernelSysClock pointer)
   - Evidence: tests/native/hle_thread_selftest.c:test_can_not_wait_semantics
   - Evidence: tests/native/hle_thread_selftest.c:test_issue339_sysclock_delay_dispatch
 - **`h_DelaySysClockThreadCB`** (`sceKernel`): `sceKernelDelaySysClockThreadCB` (0x1181e963)
-  - Limitation: runs a pending callback, then waits the full duration; the context refusal is recorded, the callback order and the delay's length are source-tested, not measured
+  - Limitation: runs pending callbacks within the requested delay or the opt-in PSP-WAIT-KINDS-001 fit. The context refusal is recorded and callback order is source-tested
   - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled
   - Evidence: public ABI (PSPSDK pspthreadman.h: sceKernelDelaySysClockThreadCB, a SceKernelSysClock pointer)
   - Evidence: tests/native/hle_thread_selftest.c:test_can_not_wait_semantics
@@ -1464,7 +1464,7 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-KERNEL-002: delay-thread-zero)
   - Evidence: tests/native/hle_thread_selftest.c:test_delay_zero_probe_semantics
 - **`h_DelayThreadCB`** (`sceKernel`): `sceKernelDelayThreadCB` (0x68da9e36)
-  - Limitation: a zero delay returning 0 without yielding and dispatching the pending callback exactly once is measured; nonzero delays and the callback pump while blocked are not measured (#325)
+  - Limitation: a zero delay returning 0 without yielding and dispatching the pending callback exactly once is measured. Nonzero delays have an opt-in PSP-WAIT-KINDS-001 fit and callbacks while blocked remain unmeasured (#325)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-KERNEL-002: delay-threadcb-zero)
   - Evidence: tests/native/hle_thread_selftest.c:test_delay_zero_probe_semantics
   - Evidence: tests/native/hle_thread_selftest.c:test_delay_threadcb_zero_bounds_a_self_renotifying_callback
@@ -2217,7 +2217,7 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_wait_sema_count_validation
   - Evidence: tests/native/hle_thread_selftest.c:test_sema_timed_wait_writes_time_left
 - **`h_WaitThreadEnd`** (`sceKernel`): `sceKernelWaitThreadEnd` (0x278c0df5)
-  - Limitation: the cells join a worker that exits at once (return, ExitThread or ExitDeleteThread with four status values) with a NULL timeout; a join that blocks on a running thread, timeouts, multiple joiners and the remaining-time write are source-selftested only
+  - Limitation: the exit cells join a worker that exits at once with a NULL timeout. Timed joins have an opt-in PSP-WAIT-KINDS-001 fit. Multiple joiners and the remaining-time write are source-selftested only
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-THREAD-EXIT-001: ED-R77, ED-R00, ED-RNEG, ED-RERR, ED-X77, ED-X00, ED-XNEG, ED-XERR, ED-D77, ED-D00, ED-DNEG, ED-DERR)
   - Evidence: tests/native/hle_thread_selftest.c:test_wait_thread_end_invalid_targets
   - Evidence: tests/native/hle_thread_selftest.c:test_wait_thread_end_already_ended
