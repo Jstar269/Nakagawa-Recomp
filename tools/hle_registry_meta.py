@@ -4063,6 +4063,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "src/rt/hle_rtc.c:h_RtcGetTick",
             "public PSPSDK contract (psprtc.h: sceRtcGetTick, pspRtcCheckValidErrors component ranges)",
             "PSPAutotests tests/rtc/convert.expected (year 0/10000 -> 0x800001fe with output untouched; year 10/9998/9999 exact ticks)",
+            "docs/HARDWARE_ORACLE.md (PSP-RTC-ZERO-001: rtc-tick-zero)",
         ],
     },
     "h_RtcSetTick": {
@@ -4080,8 +4081,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_psp_measured_rtc_time64_20261024",
             "hardware measurement 2026-10-24, PSP-3000 6.61 (valid dates convert; year 1 and pre-1970 dates return 0x800001fe; month 13, day 32, Feb 30 and hour 24 return 0 and normalise; NULL output returns 0; NULL date faults inside the module)",
+            "docs/HARDWARE_ORACLE.md (PSP-RTC-ZERO-001: rtc-time64-zero)",
         ],
-        "limitation": "out-of-range fields normalise by calendar carry, whose exact seconds are this arithmetic rather than measured; year 0, month 0 and day 0 are refused with 0x800001fe and a refusal leaves the output unwritten, both unmeasured; a NULL or unreadable date and an unwritable non-NULL output take the HLE guest-fault stop",
+        "limitation": "out-of-range fields normalise by calendar carry, whose exact seconds are this arithmetic rather than measured; the all-zero date returns 0 and writes 0x9a2ec10a00 (PSP-RTC-ZERO-001); any other date with a year, month or day of 0 is refused with 0x800001fe and a refusal leaves the output unwritten, both unmeasured; a NULL or unreadable date and an unwritable non-NULL output take the HLE guest-fault stop",
     },
     "h_RtcGetTime_t": {
         "status": "partial",
@@ -4090,8 +4092,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/rtc/convert.expected (2ed7c9c5, recorded on a PSP): checkRtcGetTime_t, 2012-09-20 07:12:15.000500 -> 1348125135",
             "docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: rtc-time-1969, rtc-time-1601, rtc-time-2106-past, rtc-time-9999 and the seven one-field-out-of-range cells, rtc-time-month-0 to rtc-time-second-60)",
             "tests/native/hle_thread_selftest.c:test_psp_measured_safe_scalar_rtc_20261117",
+            "docs/HARDWARE_ORACLE.md (PSP-RTC-ZERO-001: rtc-time-zero, rtc-time-zero-year, rtc-time-year-one, rtc-time-zero-hms)",
         ],
-        "limitation": "converts in-range dates from 1970 whose seconds fit 32 bits, as one 32-bit word; PSP-SAFE-SCALAR-001 measured eleven dates: 1601-01-01 00:00:00 and 1969-12-31 23:59:59 return 0x800001fe and write 0; 2106-02-07 06:28:16 (the first second past 32 bits) and 9999-12-31 23:59:59 return 0x800001fe and write 0x7fffffff; the runtime applies each answer to the valid dates between its two measured ends, which is its rule and not a measurement (the seconds count is monotone in the date and both ends give one answer); seven dates with one field out of range (2024-00-10, 2024-13-01, 2024-01-00, 2024-01-32, 2024-02-30, 2024-01-01 24:00:00 and 2024-01-01 00:00:60, microsecond 0) return 0 and write the measured seconds, and are answered as those exact dates only; the all-zero date alone returns 0 and writes 0x7e0209ed (PPSSPP-derived, not PSP-measured); every other date with a field out of range, a valid date before 1601 and a NULL or unmapped pointer are not measured and stop the run by name; where between 2038-01-19 03:14:08 and 2106-02-07 06:28:15 the PSP begins to refuse is not measured, and those dates still convert",
+        "limitation": "converts in-range dates from 1970 whose seconds fit 32 bits, as one 32-bit word; PSP-SAFE-SCALAR-001 measured eleven dates: 1601-01-01 00:00:00 and 1969-12-31 23:59:59 return 0x800001fe and write 0; 2106-02-07 06:28:16 (the first second past 32 bits) and 9999-12-31 23:59:59 return 0x800001fe and write 0x7fffffff; the runtime applies each answer to the valid dates between its two measured ends, which is its rule and not a measurement (the seconds count is monotone in the date and both ends give one answer); seven dates with one field out of range (2024-00-10, 2024-13-01, 2024-01-00, 2024-01-32, 2024-02-30, 2024-01-01 24:00:00 and 2024-01-01 00:00:60, microsecond 0) return 0 and write the measured seconds, and are answered as those exact dates only; PSP-RTC-ZERO-001 measured four empty dates (0-0-0, 0-1-1 and 1-0-0 at midnight and 0-0-0 12:34:56), which return 0x800001fe and write 0x7fffffff and are answered as those exact dates only; every other date with a field out of range, a valid date before 1601 and a NULL or unmapped pointer are not measured and stop the run by name; where between 2038-01-19 03:14:08 and 2106-02-07 06:28:15 the PSP begins to refuse is not measured, and those dates still convert",
     },
     "h_RtcSetTime_t": {
         "status": "partial",
@@ -4122,8 +4125,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest",
             "PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): checkRtcGetDosTime",
+            "docs/HARDWARE_ORACLE.md (PSP-RTC-ZERO-001: rtc-dos-zero)",
         ],
-        "limitation": "one date recorded, and -1 for years 1979 and 2108; the word written with -1 is PPSSPP-derived, not PSP-measured, and logged once per run; a field wider than its bits and a NULL or unmapped pointer stop the run by name",
+        "limitation": "one date recorded, and -1 for years 1979 and 2108; the all-zero date returns -1 and writes 0 (PSP-RTC-ZERO-001); the word written with -1 for any other date is PPSSPP-derived, not PSP-measured, and logged once per run; a field wider than its bits and a NULL or unmapped pointer stop the run by name",
     },
     "h_RtcSetWin32FileTime": {
         "status": "partial",
@@ -4304,6 +4308,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/rtc/lookup.expected (f573fe8c, recorded on a PSP): checkRtcCheckValid and checkMaxYear",
             "docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: rtc-valid-day-0, rtc-valid-feb-29-2023, rtc-valid-feb-29-1900, rtc-valid-feb-30-2024, rtc-valid-feb-31-2024, rtc-valid-apr-31-2024, rtc-valid-day-0-hour-24)",
             "tests/native/hle_thread_selftest.c:test_psp_measured_safe_scalar_rtc_20261117",
+            "docs/HARDWARE_ORACLE.md (PSP-RTC-ZERO-001: rtc-valid-zero)",
         ],
         "limitation": "returns 0 or the first failing field as -1 year, -2 month, -3 day, -4 hour, -5 minute, -6 second, -7 microsecond (measured); a day of 0 or past the month's length is -3, measured by PSP-SAFE-SCALAR-001 in January, February and April and applied to the other months from the same month table; a NULL or unmapped pointer is not measured and stops the run by name",
     },
