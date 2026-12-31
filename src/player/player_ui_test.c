@@ -2972,6 +2972,9 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         }
     }
     if (t->waiting_for_layout) {
+        /* A game's page can still change when its background check answers (#6234). */
+        if (app->program_check.program != PLAYER_PROGRAM_NONE && !app->removal.running &&
+            !player_ui_test_build_disc_held()) t->wait_layout_frame = t->frame;
         if (t->frame > t->wait_layout_frame && g_ui_test_next_ui != NULL &&
             !(app->active_view == VIEW_ONLINE_PLAY_SERVERS && app->online_play_list_busy) &&
             !(app->active_view == VIEW_BUILD_CACHE && app->cover_art_refresh.active) &&

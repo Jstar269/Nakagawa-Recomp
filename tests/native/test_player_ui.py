@@ -7809,13 +7809,13 @@ class NativePlayerUiTests(unittest.TestCase):
 
     @staticmethod
     def disc_card(run: dict[str, object]) -> tuple[dict[str, str], list[dict[str, str]]]:
-        """The game-found card the next UI drew first: its kind and its check rows."""
+        """The first game-found card whose check had answered: its kind and its check rows."""
         stdout = run["stdout"]
         assert isinstance(stdout, str)
         card: dict[str, str] = {}
         rows: list[dict[str, str]] = []
         for line in stdout.splitlines():
-            if line.startswith("[PLAYER_UI_TEST] next_ui_disc ") and not card:
+            if line.startswith("[PLAYER_UI_TEST] next_ui_disc ") and card.get("kind", "0") == "0":
                 card = dict(part.split("=", 1) for part in line.split()[2:])
             elif line.startswith("[PLAYER_UI_TEST] next_ui_disc_row ") and card and \
                     len(rows) < int(card["rows"]):
@@ -7847,9 +7847,11 @@ class NativePlayerUiTests(unittest.TestCase):
         run = self.next_ui_run("library", self.OPEN_GAME_AND_GO_DOWN +
                                ("PAD_DPAD_UP", "WAIT_MS=100") * 6, library_titles=3)
         states = self.title_scroll_states(run)
-        first = states[0][2]
+        # Saves: the main button goes once the disc check says this game cannot be built (#6234).
+        first = str(0x2003)
         down = next((i for i, (offset, title, _) in enumerate(states) if offset and not title), None)
         self.assertIsNotNone(down, f"the page never scrolled its title away: {states}")
+        self.assertIn((0, True, first), states[:down], "Down starts from the first control")
         back = [state for state in states[down:] if state[2] == first]
         self.assertTrue(back, f"Up never came back to the first control: {states}")
         self.assertEqual(back[-1], (0, True, first))
