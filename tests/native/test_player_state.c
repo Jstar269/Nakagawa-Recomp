@@ -2236,6 +2236,7 @@ static uint32_t g_fixture_run_entry = 0;
 /* The generated-code epoch a fixture records: the current one but for the case that
    writes a package from before it. */
 static int g_fixture_generated_code_abi_epoch = NK_AOT_GENERATED_CODE_ABI_EPOCH;
+static const char *g_fixture_disc_version = "null";
 /* The native key's compiler_target, and native components after runtime_source_digest
    (each with its leading comma, in key order; empty for none), that the next fixture
    package records (#3967: an Android package names the libSDL3.so it links). */
@@ -2408,8 +2409,8 @@ static void write_runtime_package_fixture_variant(
                  "{\"disc_version\":null,\"id\":null,\"region\":null}");
     } else {
         snprintf(disc_identity_json, sizeof(disc_identity_json),
-                 "{\"disc_version\":null,\"id\":\"%s\",\"region\":\"%s\"}",
-                 disc_id, region);
+                 "{\"disc_version\":%s,\"id\":\"%s\",\"region\":\"%s\"}",
+                 g_fixture_disc_version, disc_id, region);
     }
     if (!source_media_json) source_media_json = "null";
     char identity_modules[160] = "[]", input_modules[192] = "[]";
@@ -10512,8 +10513,9 @@ static void android_staged_fixture(const char *inbox, const char *destination, c
     assert(written > 0 && (size_t)written < sizeof(manifest));
     g_fixture_launch_manifest = manifest;
     g_fixture_guest_entry = g_fixture_run_entry = 142622976u;
-    write_runtime_package_fixture_with_source_media(
-        inbox, disc, title, SR_CPUSTATE_ABI_VERSION, ANDROID_DEMO_LIBRARY, input_hash, seed, media);
+    write_runtime_package_fixture_variant(
+        inbox, disc, title, SR_CPUSTATE_ABI_VERSION, ANDROID_DEMO_LIBRARY, input_hash, seed, media,
+        0, false, NULL, entry->enhancement_package_id[0] ? entry->enhancement_package_id : NULL);
     g_fixture_launch_manifest = NULL;
     g_fixture_guest_entry = g_fixture_run_entry = 0;
     snprintf(from, sizeof(from), "%s/packages/%s/%s.exe", inbox, disc, title);
@@ -10522,6 +10524,7 @@ static void android_staged_fixture(const char *inbox, const char *destination, c
     snprintf(from, sizeof(from), "%s/packages/%s/%s_image.bin", inbox, disc, title);
     snprintf(to, sizeof(to), "%s/packages/%s/%s", inbox, disc, ANDROID_DEMO_IMAGE);
     assert(nk_rename_utf8(from, to) == 0);
+    if (entry->enhancement_package_id[0]) return; /* The test imports this one through the file. */
     bool imported = nk_launch_import_android_package(inbox, destination, entry, reason, sizeof(reason));
     if (!imported) fprintf(stderr, "staged fixture import: %s\n", reason);
     assert(imported);
@@ -11844,6 +11847,32 @@ static void android_exported_file_put(const char *pc, const char *disc, const ch
     assert(unpacked);
 }
 
+typedef struct {
+    char sdl[NK_MAX_PATH * 2], extra[128];
+    bool had_native;
+    char *saved_native;
+} AndroidNativeFixture;
+
+static void android_native_fixture_begin(AndroidNativeFixture *fixture, const char *root) {
+    char digest[65];
+    snprintf(fixture->sdl, sizeof(fixture->sdl), "%s/libSDL3.so", root);
+    write_text_file(fixture->sdl, "fixture SDL");
+    fixture_sha_file(fixture->sdl, digest);
+    snprintf(fixture->extra, sizeof(fixture->extra), ",\"sdl3_library_sha256\":\"%s\"", digest);
+    fixture->saved_native = capture_environment_value("NK_ANDROID_NATIVE_LIB_DIR", &fixture->had_native);
+    set_environment_value("NK_ANDROID_NATIVE_LIB_DIR", root);
+    g_fixture_compiler_target = "aarch64-linux-android29";
+    g_fixture_native_extra = fixture->extra;
+}
+
+static void android_native_fixture_end(AndroidNativeFixture *fixture) {
+    g_fixture_compiler_target = "fixture-target";
+    g_fixture_native_extra = "";
+    restore_environment_value("NK_ANDROID_NATIVE_LIB_DIR", fixture->saved_native, fixture->had_native);
+    free(fixture->saved_native);
+    assert(nk_remove_utf8(fixture->sdl) == 0);
+}
+
 static void test_android_exported_file_replaces_an_installed_build(void) {
     const char *disc = "ULUS99996", *title = "experimental-ulus99996";
     char root[NK_MAX_PATH], pc[NK_MAX_PATH], inbox[NK_MAX_PATH], destination[NK_MAX_PATH];
@@ -11887,6 +11916,12 @@ static void test_android_exported_file_replaces_an_installed_build(void) {
     snprintf(installed, sizeof(installed), "%s/packages/%s", destination, disc);
     snprintf(save, sizeof(save), "%s/save.bin", destination);
 
+    AndroidNativeFixture native;
+    android_native_fixture_begin(&native, root);
+    g_fixture_disc_version = "\"1.00\"";
+    strcpy(entry.disc_version, "1.00");
+    strcpy(game.disc_version, "1.00");
+
     /* The first build: made on the PC, exported, chosen, imported. The fixture imports its own
        copy, which goes, so what is installed came through the file. */
     android_staged_fixture(pc, destination, iso, seed, media, hash, &entry);
@@ -11926,6 +11961,8 @@ static void test_android_exported_file_replaces_an_installed_build(void) {
     assert(!player_app_android_file_can_replace(app, 0));
     app->games[0] = game;
     snprintf(app->games[0].enhancement_package_id, sizeof(app->games[0].enhancement_package_id), "x");
+    assert(player_app_android_file_can_replace(app, 0));
+    snprintf(app->games[0].enhancement_package_id, sizeof(app->games[0].enhancement_package_id), "../x");
     assert(!player_app_android_file_can_replace(app, 0));
     app->games[0] = game;
     app->games[0].iso_path[0] = '\0';
@@ -11994,6 +12031,153 @@ static void test_android_exported_file_replaces_an_installed_build(void) {
     assert(player_android_inbox_notice(&game, &game, &report, false, &notice) &&
            strcmp(notice.state, NK_UI_EN_TITLE_INBOX_UNUSABLE) == 0 && notice.plays && !notice.replace);
     puts("[PLAYER_STATE_TEST] A newer exported file replaces the installed build PASS");
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    /* #6315. The project's play modes share saves (docs/ENHANCEMENT_CONTRACT.md section 10).
+       Use the same source-owned disc and arm64 header as the standard import above. */
+    NkHostKind here = nk_platform_host_kind();
+    nk_platform_test_set_host_kind(NK_HOST_ANDROID);
+    app = calloc(1u, sizeof(*app));
+    assert(app);
+    app->game_count = 1;
+    app->games[0] = game;
+    player_app_set_runtime_root(app, destination);
+    bundle_test_tree_digest(installed, first);
+    /* Only the APK's enhancements folder is available. Neither game needs a PC source tree. */
+    bool had_folder;
+    char *saved_folder = capture_environment_value("NK_ANDROID_ENHANCEMENTS", &had_folder);
+    set_environment_value("NK_ANDROID_ENHANCEMENTS", "assets/enhancements");
+    for (int tennis = 0; tennis <= 1; ++tennis) {
+        GameRecord *item = &app->games[0], target;
+        snprintf(item->disc_id, sizeof(item->disc_id), "%s", tennis ? "UCUS98701" : "UCUS98744");
+        snprintf(item->title_id, sizeof(item->title_id), "%s",
+                 tennis ? "hst-ucus98701-v1" : "experimental-ucus98744");
+        player_app_refresh_title_enhancements(app);
+        assert(app->title_enhancements[0].shipped && !player_app_title_60hz_released(app, 0));
+        assert(player_app_android_export_variant(app, 0, &target) && !target.enhancement_package_id[0]);
+        player_app_set_title_play_mode(app, 0, PLAYER_PLAY_ACE);
+        assert(player_app_android_export_variant(app, 0, &target));
+        assert(!strcmp(target.enhancement_package_id,
+                       tennis ? "hst.timing.native_60hz" : "lbp.timing.native_60hz"));
+        assert(player_game_same_package(&target, item));
+    }
+    restore_environment_value("NK_ANDROID_ENHANCEMENTS", saved_folder, had_folder);
+    free(saved_folder);
+    app->games[0] = game;
+    write_ace_declaration_fixture(destination, disc, title, "timing", false, 4, false);
+    player_app_refresh_title_enhancements(app);
+    assert(player_app_title_has_ace(app, 0) && !app->games[0].enhancement_package_id[0]);
+    player_app_set_title_play_mode(app, 0, PLAYER_PLAY_ACE);
+    assert(player_app_title_60hz_on(app, 0));
+    assert(!strcmp(app->games[0].enhancement_package_id, "timing"));
+    NkLaunchEnhancementSources sources;
+    player_app_enhancement_sources(app, &sources);
+    char declaration[NK_MAX_PATH], scratch[NK_MAX_PATH];
+    assert(snprintf(scratch, sizeof(scratch), "%s/variant-profile", root) < (int)sizeof(scratch));
+    assert(nk_title_manifest_enhancement_declaration_path(
+        destination, NULL, disc, false, declaration, sizeof(declaration), NULL));
+    NkEnhancementDeclarationIdentity timing;
+    assert(nk_title_manifest_enhancement_declaration_identity(declaration, "timing", title, true, &timing));
+    snprintf(entry.enhancement_package_id, sizeof(entry.enhancement_package_id), "timing");
+    g_fixture_primary_declaration = &timing;
+    /* An arm64 ELF alone does not establish Android or its SDL library (#6315). */
+    g_fixture_compiler_target = "aarch64-linux-gnu";
+    g_fixture_native_extra = "";
+    android_staged_fixture(pc, scratch, iso, seed, media, hash, &entry);
+    android_exported_file_put(pc, disc, file, inbox);
+    assert(!nk_launch_import_android_package(inbox, destination, &entry, reason, sizeof(reason)));
+    assert(strstr(reason, "Android"));
+    g_fixture_compiler_target = "aarch64-linux-android29";
+    g_fixture_native_extra = native.extra;
+    g_fixture_disc_version = "null";
+    android_staged_fixture(pc, scratch, iso, seed, media, hash, &entry);
+    android_exported_file_put(pc, disc, file, inbox);
+    write_ace_declaration_fixture(scratch, disc, title, "timing", false, 4, false);
+    assert(!nk_launch_import_android_package(inbox, scratch, &entry, reason, sizeof(reason)));
+    assert(strstr(reason, "revision"));
+    g_fixture_disc_version = "\"1.00\"";
+    android_staged_fixture(pc, scratch, iso, seed, media, hash, &entry);
+    g_fixture_primary_declaration = NULL;
+    android_exported_file_put(pc, disc, file, inbox);
+    strcpy(entry.disc_version, "9.99");
+    assert(!nk_launch_import_android_package(inbox, destination, &entry, reason, sizeof(reason)));
+    assert(strstr(reason, "SFO revision changed"));
+    strcpy(entry.disc_version, "1.00");
+    set_environment_value("NK_ANDROID_NATIVE_LIB_DIR", "");
+    assert(!nk_launch_import_android_package(inbox, destination, &entry, reason, sizeof(reason)));
+    assert(strstr(reason, "Android"));
+    set_environment_value("NK_ANDROID_NATIVE_LIB_DIR", root);
+    assert(!nk_launch_replace_android_package(inbox, destination, &game, reason, sizeof(reason)));
+    g_player_state_test_android_inbox = inbox;
+    assert(player_app_add_build_ask_first(app, 0));
+    player_app_add_build_answer(app, false);
+    g_player_state_test_android_inbox = NULL;
+    write_text_file(native.sdl, "another app");
+    assert(!nk_launch_import_android_package(inbox, destination, &entry, reason, sizeof(reason)));
+    assert(strstr(reason, "libSDL3.so"));
+    write_text_file(native.sdl, "fixture SDL");
+    write_ace_declaration_fixture(destination, disc, title, "timing", false, 8, false);
+    assert(!nk_launch_import_android_package(inbox, destination, &entry, reason, sizeof(reason)));
+    assert(strstr(reason, "declaration"));
+    write_ace_declaration_fixture(destination, disc, title, "timing", false, 4, false);
+    assert(nk_launch_import_android_package(inbox, destination, &entry, reason, sizeof(reason)));
+    assert(nk_launch_validate_runtime_package_for_launch(destination, &app->games[0], &sources,
+        NULL, reason, sizeof(reason)) == NK_RUNTIME_PACKAGE_OK);
+    android_exported_file_put(pc, disc, file, inbox);
+    (void)assert_android_inbox_probe(inbox, destination, &app->games[0], save, NK_ANDROID_INBOX_SAME);
+    assert(!nk_launch_import_android_package(inbox, destination, &entry, reason, sizeof(reason)));
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    nk_title_manifest_test_fail_android_replace_steps(2u | 4u);
+    assert(!nk_launch_replace_android_package(inbox, destination, &entry, reason, sizeof(reason)));
+    nk_title_manifest_test_fail_android_replace_steps(0u);
+    nk_title_manifest_settle_android_imports(destination);
+#else
+    note_case_left_out("an interrupted Ace replacement", "NK_TITLE_MANIFEST_TEST_SEAMS");
+#endif
+    assert(nk_launch_validate_runtime_package_for_launch(destination, &entry, &sources,
+        NULL, reason, sizeof(reason)) == NK_RUNTIME_PACKAGE_OK);
+    assert(nk_launch_replace_android_package(inbox, destination, &entry, reason, sizeof(reason)));
+
+    write_ace_declaration_fixture(destination, disc, title, "wide", true, 12, false);
+    assert(nk_title_manifest_enhancement_declaration_path(
+        destination, NULL, disc, true, declaration, sizeof(declaration), NULL));
+    NkEnhancementDeclarationIdentity wide;
+    assert(nk_title_manifest_enhancement_declaration_identity(declaration, "wide", title, true, &wide));
+    app->settings.enhanced.part[PLAYER_PART_CULL] = 1;
+    for (int both = 0; both <= 1; ++both) {
+        player_app_set_title_60hz(app, 0, both != 0);
+        entry = app->games[0];
+        assert(!strcmp(entry.enhancement_package_id, both ? "timing+wide" : "wide"));
+        assert(entry.enhancement_hook_only == !both);
+        g_fixture_primary_declaration = both ? &timing : &wide;
+        g_fixture_hook_declaration = both ? &wide : NULL;
+        android_staged_fixture(pc, scratch, iso, seed, media, hash, &entry);
+        g_fixture_primary_declaration = g_fixture_hook_declaration = NULL;
+        android_exported_file_put(pc, disc, file, inbox);
+        assert(nk_launch_import_android_package(inbox, destination, &entry, reason, sizeof(reason)));
+        assert(nk_launch_validate_runtime_package_for_launch(destination, &entry, &sources,
+            NULL, reason, sizeof(reason)) == NK_RUNTIME_PACKAGE_OK);
+        NkRuntimeConfig config = {0};
+        player_play_config_session(&app->settings, disc, player_game_has_timing_package(&entry),
+                                   false, &config, NULL);
+        assert(config.timing_enabled == (both != 0) && strstr(config.ace_spec, ";cull=on"));
+    }
+    player_app_cycle_title_play_mode(app, 0);
+    assert(!app->games[0].enhancement_package_id[0] && !player_app_title_60hz_on(app, 0));
+    assert(nk_launch_validate_runtime_package_for_launch(destination, &app->games[0], &sources,
+        NULL, reason, sizeof(reason)) == NK_RUNTIME_PACKAGE_OK);
+    bundle_test_tree_digest(installed, now);
+    fixture_sha_file(save, save_after);
+    assert(!strcmp(first, now) && !strcmp(save_before, save_after));
+    assert(nk_platform_remove_tree(scratch, NULL));
+    free(app);
+    nk_platform_test_set_host_kind(here);
+    puts("[PLAYER_STATE_TEST] Android keeps Ace and the standard build PASS");
+#else
+    note_case_left_out("Android play mode and Ace import", "NK_PLAYER_STATE_TEST_SEAMS");
+#endif
+    android_native_fixture_end(&native);
+    g_fixture_disc_version = "null";
     assert(nk_platform_remove_tree(pc, NULL));
     assert(nk_platform_remove_tree(inbox, NULL));
     assert(nk_platform_remove_tree(destination, NULL));
@@ -20304,6 +20488,18 @@ static void test_android_export_outcome(void) {
     assert(app->active_view == VIEW_LIBRARY && app->last_error.error_code[0] == '\0');
     for (int frame = 0; frame < 3; frame++) assert(!player_app_apply_android_export_outcome(app));
 
+    /* #6315. The folder on the ready card belongs to this version only. */
+    package_builder_init_session(&app->build_session, "ULUS99998", "Android fixture");
+    snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
+             "%s", "nakagawa.apk");
+    snprintf(app->build_session.enhancement_package_id, sizeof(app->build_session.enhancement_package_id),
+             "%s", "timing+wide");
+    app->android_export.state = PLAYER_ANDROID_EXPORT_BUILDING;
+    app->build_session.is_complete = true;
+    assert(player_app_apply_android_export_outcome(app));
+    assert(!strcmp(app->android_export.variant, "timing+wide"));
+    assert(strstr(app->android_export.folder, "ULUS99998-enhanced-timing+wide"));
+
     /* #5427: Back to build on the "Build already running" card, for both kinds of build. A
        build for Android asks for its own dialog, over the library; the PC build shows its card.
        What runs is read when the button is chosen: an export that was written (kind 2), failed
@@ -21171,8 +21367,16 @@ static void test_package_build_lifecycle(const char *self_executable) {
             memset(&rebuild_app->games[1], 0, sizeof(rebuild_app->games[1]));
         }
         rebuild_app->active_view = VIEW_PREREQ_PROGRESS;
+        /* #6315: the download belongs to the Standard export even after a switch to Ace. */
+        assert(!rebuild_app->android_export.variant[0]);
+        player_app_refresh_title_enhancements(rebuild_app);
+        player_app_set_title_play_mode(rebuild_app, 0, PLAYER_PLAY_ACE);
+        assert(!strcmp(rebuild_app->games[0].enhancement_package_id, "fixture-60hz"));
         assert(player_app_prereq_resume_build(rebuild_app));
         assert(!rebuild_app->android_export.resume_after_tools);
+        assert(!rebuild_app->build_session.enhancement_package_id[0]);
+        assert(!rebuild_app->android_export.variant[0]);
+        player_app_set_title_play_mode(rebuild_app, 0, PLAYER_PLAY_AUTHENTIC);
         assert(rebuild_app->build_session.is_building);
         assert(player_app_build_session_is_android_export(rebuild_app));
         assert(strcmp(rebuild_app->build_session.android_apk_path, apk) == 0);
@@ -32784,10 +32988,18 @@ static void test_removal_takes_the_android_import_record(void) {
     removal_test_path(records, sizeof(records), f.build_root, "imported-packages", NULL, NULL);
     removal_test_tree(records, "RMVE04942.json", 70);
     removal_test_tree(records, "RMVE04943.json", 70);
+    /* A previous removal stopped after deleting the Ace package (#6315). */
+    char orphan[NK_MAX_PATH * 2], invalid[NK_MAX_PATH * 2], sibling[NK_MAX_PATH * 2];
+    removal_test_path(orphan, sizeof(orphan), records, "RMVE04942-enhanced-old.json", NULL, NULL);
+    removal_test_path(invalid, sizeof(invalid), records, "RMVE04942-enhanced-bad+bad.json", NULL, NULL);
+    removal_test_path(sibling, sizeof(sibling), records, "RMVE04943-enhanced-old.json", NULL, NULL);
+    write_text_file(orphan, "old");
+    write_text_file(invalid, "keep");
+    write_text_file(sibling, "keep");
     removal_test_path(record, sizeof(record), records, "RMVE04942.json", NULL, NULL);
     removal_test_path(other, sizeof(other), records, "RMVE04943.json", NULL, NULL);
     assert(player_app_plan_game_removal(app, 0, &plan));
-    assert(plan.kind_bytes[PLAYER_REMOVAL_PACKAGE] == 3000u + 70u);
+    assert(plan.kind_bytes[PLAYER_REMOVAL_PACKAGE] == 3000u + 70u + 3u);
     size_t listed = 0u;
     for (size_t i = 0; i < plan.path_count; ++i) {
         if (strcmp(plan.paths[i].path, record) != 0) continue;
@@ -32799,6 +33011,8 @@ static void test_removal_takes_the_android_import_record(void) {
     assert(player_app_remove_game_and_data(app, 0, 0u, error, sizeof(error)));
     assert(!nk_platform_dir_exists(f.package));
     assert(nk_platform_path_missing(record) && nk_platform_file_exists(other));
+    assert(nk_platform_path_missing(orphan));
+    assert(nk_platform_file_exists(invalid) && nk_platform_file_exists(sibling));
     assert(nk_platform_remove_tree(records, NULL));
     remove(app->library.library_path);
     free(app);
@@ -52283,6 +52497,15 @@ static void test_android_export_follows_its_host_and_image(void) {
     assert(!player_app_android_export_replaces_other_image(app, 1));
     assert(player_app_android_export_replaces_other_image(app, 2));
     assert(!player_app_android_export_replaces_other_image(app, 0));
+    /* A PC without a standard build can play the original code from a timing build.
+       Export only asks for timing when the player chose it. */
+    GameRecord target;
+    snprintf(app->games[1].enhancement_package_id, sizeof(app->games[1].enhancement_package_id), "timing");
+    assert(player_app_android_export_variant(app, 1, &target) && !target.enhancement_package_id[0]);
+    snprintf(app->android_export.variant, sizeof(app->android_export.variant), "timing");
+    assert(player_app_android_export_state_for(app, 1) == PLAYER_ANDROID_EXPORT_IDLE);
+    assert(!player_app_android_export_replaces_other_image(app, 1));
+    app->android_export.variant[0] = app->games[1].enhancement_package_id[0] = '\0';
     /* A failure is not an export to replace. */
     app->android_export.state = PLAYER_ANDROID_EXPORT_FAILED;
     assert(!player_app_android_export_replaces_other_image(app, 2));
@@ -58985,6 +59208,10 @@ static void test_memstick_stock_restart(const char *self) {
     char media[256];
     snprintf(media, sizeof(media), "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\","
              "\"sha256\":\"%s\"},\"modules\":[]}", FIXTURE_SHA256);
+#if defined(SAVES_TEST_PLAIN_DRIVE) && defined(NK_PLAYER_STATE_TEST_SEAMS)
+    AndroidNativeFixture native;
+    android_native_fixture_begin(&native, root);
+#endif
     write_runtime_package_fixture_with_source_media(
         root, game.disc_id, game.title_id, SR_CPUSTATE_ABI_VERSION,
         "synthetic-allegrex-v1.exe", FIXTURE_SHA256, self, media);
@@ -59004,6 +59231,7 @@ static void test_memstick_stock_restart(const char *self) {
 
 #if defined(SAVES_TEST_PLAIN_DRIVE) && defined(NK_PLAYER_STATE_TEST_SEAMS)
     test_android_first_move(root, &game);
+    android_native_fixture_end(&native);
 #endif
 #if defined(_WIN32) || defined(_WIN64)
     memstick_move_waits_for_an_open_record(&game, root, saves, &paths);

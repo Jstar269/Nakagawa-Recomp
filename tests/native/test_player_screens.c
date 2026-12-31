@@ -1815,6 +1815,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
            Exercise the same fold with a real section after the offer. */
         title.record_shown = true;
         title.record_enabled = true;
+        title.host = g_flow_host;
         title.font_note_text = PLAYER_FONT_NOTE_TEXT;
         return player_ui_screen_title(ui, &title);
     }
@@ -8030,8 +8031,14 @@ static void test_settings_pages(void) {
           "a stored On keeps its Discord status row, so it can be turned off");
     CHECK(flow_case_fits(FLOW_PAGE_ACE_OFFER, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"Turn on Ace\"") && strstr(dump, "\"Not now\"") &&
+              dump_says(dump, "Turning it on builds a separate package if needed.") &&
               !strstr(dump, "stand-in fonts"),
           "the Ace offer fits the small window in place of the font note");
+    g_flow_host = NK_HOST_ANDROID;
+    CHECK(flow_case_fits(FLOW_PAGE_ACE_OFFER, 960, 540, dump, sizeof(dump)) &&
+              dump_says(dump, "your computer") && !dump_says(dump, "Turning it on builds"),
+          "the Android Ace offer explains where to get the build");
+    g_flow_host = NK_HOST_WINDOWS;
     CHECK(activate_flow_button(PLAYER_UI_ID_TITLE_TURN_ON_ACE, FLOW_PAGE_ACE_OFFER).kind ==
               PLAYER_UI_ACTION_TURN_ON_ACE &&
           activate_flow_button(PLAYER_UI_ID_TITLE_ACE_NOT_NOW, FLOW_PAGE_ACE_OFFER).kind ==
@@ -22780,8 +22787,20 @@ static void test_title_enhancement_card(void) {
           "the card is tagged experimental unless its package is released");
     CHECK(strstr(dump, "Optional") == NULL && strstr(dump, "OPTIONAL") == NULL,
           "an experimental package's card is not tagged optional");
-    CHECK(strstr(dump, "Turn it off to play the original game.") == NULL,
-          "a usable package has no problem line");
+    CHECK(!dump_says(dump, "Turn it off to play the original game."),
+          "a usable desktop package has no problem line");
+    /* #6315: Tennis fell behind on the Retroid Pocket even at 59.9 pictures per second. */
+    model.host = NK_HOST_ANDROID;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_title(ui, &model);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(dump_says(dump, "Targets 60 FPS") && dump_says(dump, "SLOWED") &&
+              !dump_says(dump, "Runs the game logic at 60 FPS."),
+          "the Android card gives a target and warns about slowdowns");
+    CHECK(!dump_says(dump, "Turn it off to play the original game."),
+          "a usable Android package has no problem line");
+    model.host = NK_HOST_WINDOWS;
     /* A package that declares "experimental": false (ENHANCEMENT_CONTRACT.md section 9.10). */
     title.enhancement_released = true;
     nk_ui_begin(ui, 0.0);

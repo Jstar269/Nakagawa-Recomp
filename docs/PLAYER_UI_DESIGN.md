@@ -673,9 +673,9 @@ page), and Hide hides the card for that game for good (`settings.json` `"font_no
 and Enhanced and Ace pages have no such card.
 
 After a game with a usable Ace package shows a frame and exits normally for the first time, its page offers Ace
-in place of the font note. PLAY keeps the default focus. TURN ON ACE selects Ace, checks its package and requests
-a build only if needed. NOT NOW leaves the mode alone. The offer is remembered per disc across restarts. A game
-already played in Ace needs no offer: a clean play in Ace also retires an offer still waiting to be seen, while a
+in place of the font note. PLAY keeps the default focus. TURN ON ACE selects Ace. On a PC it requests a build
+if needed. On Android the offer points to the build from a computer. NOT NOW leaves the mode alone.
+The offer is remembered per disc across restarts. A clean play in Ace retires an offer still waiting to be seen, while a
 failed play keeps it. The offer counts as shown only once a frame on a window the player can see
 draws the whole card inside the page's visible area, with the page at rest and nothing floating over it
 (`player_ui_title_offer_seen`), and SDL presents that frame: until then it stays pending, so a page scrolled past
@@ -1031,19 +1031,17 @@ While a request is on its way, the card shows only what it is doing and CANCEL. 
 
 BUILD FOR ANDROID (EXPERIMENTAL) on the title page, last in the action row, opens a flow card, 640 px wide, over it
 (#3956). It is offered for a disc the user added, on a PC; the Android app has no such button. The build is
-[`nk_cli.py build-package --target android`](ANDROID_DEVELOPMENT.md#build-the-package-on-the-pc-experimental), the
-stock package only, written to `<user data>/exports/android/<DISC_ID>`. The eyebrow is BUILD FOR ANDROID
-(EXPERIMENTAL) with an `accent_dark` diamond, then the game's name in `TITLE` and one `BODY_S` `muted` line: "Builds
-this game for the Nakagawa app on Android, here on this device. You copy it to your phone yourself: Nakagawa sends nothing
-anywhere. If its build tools are missing, it asks before downloading them; it never downloads the Android NDK. It is
-the original game; Enhanced and Ace aren't in it." (The build tools download is BUILD GAME's, behind its consent
-card, per build.) A box follows: NAKAGAWA APK
+[`nk_cli.py build-package --target android`](ANDROID_DEVELOPMENT.md#build-the-package-on-the-pc-experimental), written to
+`<user data>/exports/android/<package name>`. The title names the build selected by Play mode,
+Standard by default, or Ace with 60 FPS, wider view or both. The eyebrow is BUILD FOR ANDROID
+(EXPERIMENTAL) with an `accent_dark` diamond, then the game's name in `TITLE` and one `BODY_S` `muted` line that explains how to copy the build and get the tools. The build tools download is BUILD GAME's,
+behind its consent card, per build. A box follows: NAKAGAWA APK
 in `LABEL_S` `muted` over the chosen APK's file name in `DATA`, or "None chosen." and what to choose. The APK chosen is
 kept for every game until the player closes. One row of buttons: CHOOSE APK (the system's file picker for `.apk`
 files; `PRIMARY` and the first focus until an APK is chosen), BUILD (`PRIMARY`, off with no APK, the first focus
-once an APK is chosen; once built, a plain BUILD AGAIN) and BACK. While another game builds, a `warning` line says so and BUILD
-is off; CHOOSE APK still works. The dialog shows its own image's export: the export folder is per disc ID (the app keeps one package per
-game), so when another image with the same disc ID has been built since the player started, this image's dialog
+once an APK is chosen; once built, a plain BUILD AGAIN) and BACK. While another build runs, a `warning` line says so and BUILD
+is off; CHOOSE APK still works. The dialog shows its own image's export: the export folder is per disc ID and
+build version, so when another image with the same disc ID has been built since the player started, this image's dialog
 shows nothing built and a `warning` line says that building it replaces the other's. The export is not remembered
 across a restart.
 
@@ -1051,19 +1049,19 @@ While it builds, BUILD is STOP BUILD (`DANGER`, never the default focus), CHOOSE
 build is doing ("Building for Android: *step* (*n* of *m* parts)") and that Back leaves the build running, which the
 card shows again when it is opened. **Back to build** on the "Build already running" card opens this dialog too, or
 the library when the game has left it. The build never shows the PC build's card, changes the game's status or package,
-or joins the build queue; a build tools download it needs comes first, and the build for Android starts when it ends.
+or joins the build queue; a build tools download it needs comes first, and the requested version builds when it ends.
 When it is written, a card leads the dialog, right under the game's name and in place of the line about what the
 build makes, so its steps are on screen at 150 % text in the minimum window: ANDROID BUILD READY in `LABEL_S`
 `ready`, OPEN FOLDER (`PRIMARY`, which then has the focus) and SHOW MORE, then three numbered `BODY_S` steps (copy
-the `.nkandroid` file to the device, open the game there, use Choose exported file and then Import and play). SHOW
-MORE adds the export's folder, whole, in `DATA`, and becomes SHOW LESS (#5359). The APK box follows, and the row of
-buttons stays in the card's foot. A refusal is one `warning` line over the buttons with what the build said, then
+the `.nkandroid` file to the device, match the game, play mode and Ace parts there, use Choose exported file
+and then Import and play). SHOW MORE adds the export's folder in `DATA` and becomes SHOW LESS (#5359).
+The APK box follows. The buttons stay in the card's foot. A refusal is one `warning` line with what the build said, then
 where its log is (`logs/build_<DISC_ID>_android.log`), with BUILD focused to try again.
 
 Without the Android NDK (`ANDROID_NDK_MISSING`, or `ANDROID_NDK_UNUSABLE` for one that doesn't run) the card is one
 screen: ANDROID NDK NEEDED in `TITLE`, a `BODY_S` line naming the version Nakagawa looks for where Android Studio
 installs it (the one the Gradle build pins) and that Nakagawa doesn't download it, a box with the Android Studio steps that install it, then
-CHECK AGAIN (`PRIMARY`, the first focus: it builds again) and BACK, which closes the card. While another game builds,
+CHECK AGAIN (`PRIMARY`, the first focus: it builds again) and BACK, which closes the card. While another build runs,
 CHECK AGAIN is off with the same `warning` line, and BACK has the focus. However the card was left, it opens on the
 dialog again. Prompt bar: MOVE, SELECT, BACK.
 

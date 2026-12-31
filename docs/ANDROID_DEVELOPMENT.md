@@ -49,11 +49,12 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    installed on the handheld, then choose **Build**, or **Build again** if the dialog shows a ready export for
    this image. If **Android NDK needed** appears, follow that card and choose **Check again**;
    Nakagawa does not download the NDK. If it asks for its Windows build tools, **Download** approves that
-   separate download and **Cancel** stops it. This makes the stock Android package, not the PC package or an
-   Enhanced or Ace build. On **Android build ready**, choose **Open folder**.
-4. **Copy the exported file.** From the export folder (`exports/android/<DISC_ID>/` in the PC's Nakagawa
-   data folder), copy `<DISC_ID>.nkandroid` to the handheld, for example by USB. On the game's page in the app,
-   choose **Choose exported file** and pick that file. The app adds the package to its inbox itself; the page
+   separate download and **Cancel** stops it. Check the version beside the game's name. **Standard** is
+   the default. For Ace, first choose it under **Play mode** on the game's page.
+   On **Android build ready**, choose **Open folder**.
+4. **Copy the exported file.** Copy the `.nkandroid` file there to the handheld, for example by USB.
+   Open the same game in the app. Match the play mode and any custom Ace parts.
+   Use **Choose exported file** and pick that file. The app adds the package to its inbox. The page
    then shows **IMPORT AND PLAY** as below.
    Over USB, copy only this file: the app cannot read folders copied that way.
 5. **Start the game.** Open the matching disc's page. Wait if it says **CHECKING BUILD**. Choose
@@ -71,7 +72,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
 
    **If a package is already installed:** if the game is running, save in the game, wait for the save to finish,
    then quit to the library. Open the game's page, choose **Choose exported file** and pick the newer
-   `<DISC_ID>.nkandroid`. Once the new build passes the checks, the page offers **Replace and play**, which checks it again, swaps
+   `.nkandroid` file for that mode. Once the new build passes the checks, the page offers **Replace and play**, which checks it again, swaps
    it in and starts the game. If that check fails, the installed build stays as it was. Saves are never
    touched. If the library has two entries for the same disc ID, they share the package and the page offers
    no replacement ([below](#import-a-pc-package-for-a-disc-in-the-library)).
@@ -671,8 +672,8 @@ id> --target android` (the default when nk_cli itself runs on Android). The pack
 
 ### Import a PC package for a disc in the library
 
-Build the stock arm64 package on your PC using your own disc, as the next section describes.
-The build writes an export folder, `exports/android/<disc-id>/` in the PC's Nakagawa data
+Build the arm64 package on your PC using your own disc. Match the play mode and Ace parts on both devices.
+The standard build writes an export folder, `exports/android/<disc-id>/` in the PC's Nakagawa data
 folder. Copy `<DISC_ID>.nkandroid` to the device, over USB for example, and choose it on the game's page
 ([the exported file](#the-exported-file)). For development, `adb push` can put the two folders inside the export into
 the app's external `files/package-import/` folder instead, with their names intact ([example](#build-the-package-on-the-pc-experimental)).
@@ -695,7 +696,7 @@ the host import and launch-preparation tests do not establish compatibility on a
 
 #### The exported file
 
-The same build also writes `<DISC_ID>.nkandroid` into the export folder, beside the two folders: one
+The build also writes `<package name>.nkandroid` into the export folder, beside the two folders: one
 uncompressed archive of exactly their files, the same bytes every time for the same package (no dates, nothing
 from the PC). On the game's page the app's **Choose exported file** reads it through Android's own file picker
 (`ACTION_OPEN_DOCUMENT`: no storage permission and no network) and asks **Add this game build?**. Only after **Add**
@@ -750,7 +751,7 @@ A disc already in the PC player's library builds for the app with:
 python tools/nk_cli.py build-package <disc-id> --target android --android-apk <Nakagawa APK>
 ```
 
-The package goes to `exports/android/<disc-id>/` in the PC's Nakagawa data folder, which holds
+The standard package goes to `exports/android/<disc-id>/` in the PC's Nakagawa data folder, which holds
 the two folders above and the exported file. The PC's own
 package for the disc (`packages/<disc-id>/`) and its record (`title-input-identities/<disc-id>/`)
 are left as they are, also when the export is of another image with the same disc ID, and a build for the PC later keeps
@@ -765,8 +766,8 @@ the NDK version and how to install it, with **Check again**; any other refusal s
 and the log ([Build for Android](PLAYER_UI_DESIGN.md#build-for-android-built)). If the build
 tools are missing, the dialog opens BUILD GAME's consent card first: nothing downloads
 until you choose **Download**, and the build for Android starts when the tools are installed.
-Two images with one disc ID (a retail disc and its translation) share the export folder, as the
-app keeps one package per disc ID: the one built last is there. Until the player closes, the
+Two images with one disc ID (a retail disc and its translation) share the export folder for
+the same version. The last build of that version takes its place. Until the player closes, the
 other image's dialog says that building it replaces that export; the player does not remember
 the export after a restart, so then Build replaces the folder without that note.
 
@@ -792,14 +793,79 @@ the export after a restart, so then Build replaces the folder without that note.
 
 A missing piece stops the build by name: `ANDROID_NDK_MISSING`, `ANDROID_NDK_UNUSABLE`,
 `ANDROID_APK_REQUIRED`, `ANDROID_APK_UNUSABLE`, `ANDROID_APK_UNREADABLE` or
-`ANDROID_SDL3_HEADERS_MISSING`. An export is the stock package only: the app imports no enhanced
-or Ace package, so the build refuses `--enhancement-package`, `--experimental-60hz`,
-`--code-hook-package` and `--ace-cull` with `ANDROID_EXPORT_STOCK_ONLY`. The package carries none
+`ANDROID_SDL3_HEADERS_MISSING`. The package carries none
 of the Windows runtime DLLs a PC package does. `CC`, `ANDROID_SDL3_INCLUDE` and
 `ANDROID_SDL3_LIBDIR` set in the environment (the developer route above) are used when the
 command names no NDK or APK.
 
-The unchanged export route is Experimental. A source-owned test title builds through it on Windows, and its
+##### What needs another build (#6315)
+
+| Part | Android support | Source |
+| --- | --- | --- |
+| Texture filtering, crisp system text, speed readout, game badge | Standard | `src/player/player_state.c:2072-2085` |
+| Widescreen, Smooth motion, clean pitched sound, finer patches | Standard. Smooth motion turns off Widescreen. | `src/player/player_state.c:2086-2104` |
+| Wider culling | Ace hook build with Widescreen. No hook ships yet. | `src/player/player_state.c:2105` |
+| Sharper enlarging | Standard | `src/player/player_state.c:2110` |
+| Stick dead zone | Runtime in Ace for games with a declared dead zone | `src/player/player_state.c:2115`, `assets/titles/hst-ucus98701.json:67` |
+| Loading speed | Automatic on standard. Short waits needs an Ace timing build with declared waits. None ships yet. | `src/player/player_state.c:2120`, `src/rt/ace.h:18` |
+| Full 32-bit color, supersampling, smooth far textures, texture pack | Standard. A pack needs local files. | `src/player/player_state.c:2122-2143` |
+| Late pad sampling | Ace with 60 FPS game logic | `src/player/player_state.c:2144` |
+| Soft shadows | Ace timing build with declared shadows. None ships yet. | `src/player/player_state.c:2151` |
+| Unclipped sound, texture scaling, Smart 2D filter, 32-bit depth, picture shape | Standard | `src/player/player_state.c:2157-2186` |
+| Low latency, HDR output, fast forward speed | Standard. The first two need display support. | `src/player/player_state.c:2187-2198` |
+| Smooth lines | Runtime in Ace above 1x | `src/player/player_state.c:2199` |
+| Sharp game text, sharper movies, movie captions | Standard. Captions need `captions.txt`. | `src/player/player_state.c:2206-2216` |
+| Presets and render scale | Standard, within the device's limits | `src/player/player_state.c:5810-5846` |
+| 60 FPS game logic | Ace timing build. Smooth motion turns off. | `assets/enhancements/ucus98701-60hz.json:3`, `assets/enhancements/ucus98744-60hz.json:3` |
+
+These are the paths in the code. They do not establish speed or picture quality on a device.
+The Android launcher passes the settings to the game through `TitleLibrary.java:118-137`.
+
+**Play mode and the export.** Authentic and the usual Enhanced settings use the standard
+build. Ace can ask for 60 FPS game logic, wider culling, or both. The PC gives each its own folder
+and file under `exports/android/`. The app takes one file per disc at a time. Import it before
+choosing another. The selected mode and the checked manifest decide where it goes. Renaming the
+file cannot change its version. Each installed version has its own check and replacement record.
+They share the disc identity and saves. The app checks the build against its own SDL library.
+
+The APK includes the timing declarations for Hot Shots Tennis: Get a Grip (UCUS98701, 1.01)
+and LittleBigPlanet (UCUS98744, 2.00). Neither Gran Turismo nor Star Wars Battlefront:
+Elite Squadron has a shipped Ace declaration. Use the standard build for those games.
+For a private build (`--enhancement-package`, `--code-hook-package` or `--ace-cull`), the
+matching declaration and any required symbol map must already be available to the app.
+Import installs no declarations. See [the enhancement contract](ENHANCEMENT_CONTRACT.md).
+
+**Ace on Android stays Experimental.** On 30 December 2026, a [Retroid Pocket test](https://github.com/Jstar269/Nakagawa-Recomp/issues/6315)
+(Adreno 722, commit `a8353f5c11`) ran *Hot Shots Tennis: Get a Grip* (UCUS98701, 1.01)
+for about ten minutes per mode on USB power with sound output off. Both builds imported
+side by side. Switching back to Authentic loaded the same save without another import.
+Both modes displayed a median of 59.9 pictures per second. With **60 FPS game logic** on,
+Ace managed only 41 to 51 game steps per 60 screen refreshes in four of five rally samples.
+Leave 60 FPS game logic off on this handheld.
+
+**Check Tennis on a device.** Add the same disc on both devices. On the PC run these commands
+with the APK installed on the device and the path to your NDK.
+
+```bash
+python tools/nk_cli.py build-package UCUS98701 --target android --android-apk "<APK>" --android-ndk "<NDK>"
+python tools/nk_cli.py build-package UCUS98701 --target android --android-apk "<APK>" --android-ndk "<NDK>" --experimental-60hz
+```
+
+1. Copy these two files from the PC data folder over USB.
+   - `exports/android/UCUS98701/UCUS98701.nkandroid`
+   - `exports/android/UCUS98701-enhanced-hst.timing.native_60hz/UCUS98701-enhanced-hst.timing.native_60hz.nkandroid`
+2. Open Tennis in the app. Pick **Play mode > Authentic**, then **Choose exported file**.
+   Pick the first file, **Add**, then **Import and play**. Save in the game and quit to the library.
+3. Pick **Play mode > Ace**. Leave **60 FPS game logic** on. Repeat with the second file.
+   Load the same save. Quit and pick **Authentic** to switch back. **Play** should load the
+   standard build without another import. Check the save again after restarting the app.
+4. On the Adreno 722 handheld, repeat the same rally for at least ten minutes per mode.
+   Keep the display rate, render scale and power settings fixed. Turn off Smooth motion.
+   Record frame rate and game speed each minute, dips and slowdowns, sound breaks or drift,
+   temperature at the start and end and any thermal throttling. Record the device, Android
+   and app versions. Repeat on the phone and keep the results separate.
+
+The standard export route is Experimental. A source-owned test title builds through it on Windows, and its
 library passes the same ELF, dependency and symbol check as the CI showcase libraries.
 
 On a physical device, four retail games have started from unchanged exports and reached their first screens. In
@@ -810,8 +876,7 @@ file in the export edited and nothing else in the app's data touched. Each start
 *LittleBigPlanet* (UCUS-98744) its language selection, *Hot Shots Tennis: Get a Grip* (UCUS-98701) its first logo,
 *Gran Turismo* (UCUS-98632) its legal notice and *Star Wars Battlefront: Elite Squadron* (ULUS-10390) its title
 screen. Each was seen once, in screenshots. No game button was pressed and nobody listened to the sound, so
-none of the four was played beyond those screens in this test: gameplay, sound, input and saves from an
-unchanged export are still unverified on a device. The one title screen measured, the last game's, drew 11.6
+that phone test did not check gameplay, sound, input or saves. The one title screen measured, the last game's, drew 11.6
 frames per second over eight seconds ([#4578](https://github.com/Jstar269/Nakagawa-Recomp/issues/4578)); the
 other three were not measured, and gameplay speed remains unmeasured in these four tests.
 Earlier Android gameplay was seen under other conditions, including injected keys or a launch workaround (see
@@ -847,7 +912,7 @@ adb push "<pc-data>/exports/android/<disc-id>/title-input-identities/<disc-id>" 
 `packages/` and `title-input-identities/` folders beside it.
 
 Open the matching disc's title card. Choose **IMPORT AND PLAY** if it appears. It is offered only once the
-package check finishes, for a stock library disc without an installed package and with a completion manifest
+package check finishes, for a library disc without the selected build and with a completion manifest
 in the inbox. If the matching package is already ready, the button is **Play** instead; import does not replace
 an installed package, and **Replace and play** does that ([below](#import-a-pc-package-for-a-disc-in-the-library)). A
 package folder without a `package.json` is not an installed package: **Remove from library** deletes that file first, so
@@ -1873,7 +1938,7 @@ change around Pause. In portrait the pad area is below the picture.
 | --- | --- |
 | Launcher library | An APK built with `nk.demos` lists the showcase demos and Play starts them from the files folder: checked on the PC against the same packages, and in the emulator under ARM translation, where both start, run and return to their detail page with exit code 0 ([Run in the emulator](#run-in-the-emulator)); no device has run it. Such an APK is for local use only until it is audited for build paths ([Build](#build)); its demo packages carry none, and the trimmed packages have not run in the emulator. Other bundled titles (`nk.titles`) are not listed; they start from `adb` (above). |
 | Disc import | The app reads a seekable ISO in place with lasting read access. Otherwise a background copy checks the provider's length when available and checks the local write against the bytes received. See [Picked discs and fonts](#picked-discs-and-fonts) for cancellation, recovery and removal. The Android picker round trip has not been run on a device. |
-| Packages from a PC | Experimental: `nk_cli.py build-package --target android` builds the stock arm64 package on a PC into an export folder laid out as the app's inbox ([above](#build-the-package-on-the-pc-experimental)); four retail games built this way have been imported on one phone and reached their first screens; none was played beyond those screens in that test. A stock arm64 Android package and its identity can be transferred into the app's external package inbox. **IMPORT AND PLAY** is offered for a matching library disc with no installed package. Disc setup remains a separate step. |
+| Packages from a PC | Experimental: `nk_cli.py build-package --target android` builds the selected arm64 package on a PC into an export folder laid out as the app's inbox ([above](#build-the-package-on-the-pc-experimental)); four retail games built this way have been imported on one phone and reached their first screens; none was played beyond those screens in that test. On a Retroid Pocket, Tennis switched between both builds and shared a save, but Ace slowed down in rallies. **IMPORT AND PLAY** is offered for a matching library disc without the selected build. Disc setup remains a separate step. |
 | Android TV | The app has an entry with its own banner for the TV's home screen; the same entry stays the phone's. The app doesn't ask for a touch screen, but it needs a 64-bit system with Vulkan 1.1, which many TVs don't have. Nobody has run it on a TV or on a TV emulator yet: the entry, moving through every screen with a remote and a controller, and the edges of the picture are still to be checked ([#3897](https://github.com/Jstar269/nakagawa-recomp/issues/3897)). |
 | Building on the device | The package route and its process rules are in place. The compiler, Make and Python it needs are not in the default APK; `-Pnk.toolchain` bundles them for arm64-v8a, and nothing runs them yet. |
 | Lifecycle | The presenter replaces a lost Vulkan surface: when Android destroys the window surface it makes a new surface and swapchain for the same window, and while the title is in the background it holds frames back instead of turning the renderer terminal. Checked by host selftests on Windows and Linux, and in the emulator with an earlier revision of the change ([#3144](https://github.com/Jstar269/nakagawa-recomp/pull/3144); its final revision, with the pause-menu fix, did not run there) (`nk.demos` APK under ARM translation, software GPU; no device): after Home and a return to the title's own task (Recents, or `am start` of `TitleActivity`), and after screen off and on, the picture comes back with one replacement line each time, where the build before this change went terminal (`swapchain acquire failed`) and stayed black. Reopening the app from its launcher icon after Home starts a second launcher instance and leaves the title stopped in the background. Rotation resizes the same surface and does not use this path. While the app is in the background the scheduler holds the game: no guest time, VBLANK or alarm passes for the time away, its sound is held once, and a pause menu left open stays open on return. The same holds during text entry or a dialog, and when the background and return events come in one event poll or in two, with SDL holding its event pump until the return. SDL sends these events to event watches only and queues none, so the window's watch takes them ([#5929](https://github.com/Jstar269/nakagawa-recomp/issues/5929)). Closing the title while it is in the background ends the hold, and the game gets its usual time to finish. Losing focus alone does not pause the game. Checked by host selftests only; the scheduler's background hold has not run on a device. |
