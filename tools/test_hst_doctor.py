@@ -1015,6 +1015,8 @@ class EnvironmentContractTests(unittest.TestCase):
                 mock.patch.object(_CHECKS_MODULE.platform, "machine", return_value="x86_64"), \
                 mock.patch.object(_CHECKS_MODULE.shutil, "which", side_effect=which), \
                 mock.patch.object(_CHECKS_MODULE, "_run_version", side_effect=run), \
+                mock.patch.object(_CHECKS_MODULE, "linux_sdl3_gap", return_value=None), \
+                mock.patch.object(_CHECKS_MODULE, "linux_vulkan_gaps", return_value=(True, True)), \
                 mock.patch.object(_CHECKS_MODULE, "check_toolchain",
                                   side_effect=AssertionError("the MSYS2 toolchain check ran on Linux")), \
                 mock.patch.object(_CHECKS_MODULE, "_probe_powershell",
@@ -1031,7 +1033,9 @@ class EnvironmentContractTests(unittest.TestCase):
         )
         by_code = {item.code: item for item in report.results}
         self.assertEqual(by_code["HOST_PLATFORM"].status, "INFO", by_code["HOST_PLATFORM"])
-        self.assertIn("Linux", by_code["HOST_PLATFORM"].summary)
+        self.assertIn("Linux x64 is Experimental", by_code["HOST_PLATFORM"].summary)
+        self.assertIn("Windows 11 x64 is supported", by_code["HOST_PLATFORM"].summary)
+        self.assertEqual(by_code["BUILD_LIBRARIES"].status, "PASS")
         for code in ("HOST_WINDOWS", "HOST_WINDOWS_11", "POWERSHELL_VERSION", "MSYS2_UCRT64"):
             self.assertNotIn(code, by_code)
         for code, name in (("TOOL_GCC", "gcc"), ("TOOL_MAKE", "make"), ("TOOL_PYTHON", "python")):
@@ -1121,14 +1125,135 @@ class EnvironmentContractTests(unittest.TestCase):
                 self.assertEqual([item.code for item in report.results if item.status == "FAIL"], failed)
                 self.assertEqual({by_code[code].status for code in ("DEP_SDL3", "DEP_VULKAN")}, {"WARN"})
 
-    def test_linux_run_scope_still_fails_on_the_host(self) -> None:
-        """Games run on Windows only: the run scope keeps FAIL HOST_WINDOWS on Linux."""
-        report = nk_doctor.Report(Path.cwd(), "run")
-        with mock.patch.object(_CHECKS_MODULE, "_is_windows_host", return_value=False), \
-                mock.patch.object(_CHECKS_MODULE, "_probe_powershell", return_value=(None, None, None, "absent")):
-            _CHECKS_MODULE.check_platform(report)
-        result = next(item for item in report.results if item.code == "HOST_WINDOWS")
-        self.assertEqual(result.status, "FAIL")
+    def test_unsupported_hosts_do_not_get_linux_checks(self) -> None:
+        for system, machine, code in (("FreeBSD", "x86_64", "HOST_PLATFORM"),
+                                      ("Linux", "aarch64", "HOST_X64")):
+            for scope in ("build", "run", "all"):
+                report = nk_doctor.Report(ROOT, scope)
+                with (
+                    self.subTest(system=system, scope=scope),
+                    mock.patch.object(_CHECKS_MODULE, "_is_windows_host", return_value=False),
+                    mock.patch.object(_CHECKS_MODULE.platform, "system", return_value=system),
+                    mock.patch.object(_CHECKS_MODULE.platform, "machine", return_value=machine),
+                    mock.patch.object(_CHECKS_MODULE, "check_linux_build_tools") as linux,
+                    mock.patch.object(_CHECKS_MODULE, "check_powershell") as powershell,
+                ):
+                    _CHECKS_MODULE.check_platform(report)
+                    _CHECKS_MODULE.check_build_toolchain(report, ROOT, None)
+                    self.assertIn((code, "FAIL"), [(r.code, r.status) for r in report.results])
+                    linux.assert_not_called()
+                    powershell.assert_not_called()
+
+    def test_linux_run_and_all_check_the_game_toolchain(self) -> None:
+        from test_linux_portable import _elf
+
+        def version(command: list[str]) -> tuple[int, str]:
+            return 0, self.LINUX_VERSIONS[Path(command[0]).name]
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, BUILD_DIR=tmp, PYTHON="python"),
+            mock.patch.object(_CHECKS_MODULE, "_is_windows_host", return_value=False),
+            mock.patch.object(_CHECKS_MODULE.platform, "system", return_value="Linux"),
+            mock.patch.object(_CHECKS_MODULE.platform, "machine", return_value="x86_64"),
+            mock.patch.object(_CHECKS_MODULE.shutil, "which", side_effect=self.LINUX_TOOLS.get),
+            mock.patch.object(_CHECKS_MODULE, "_run_version", side_effect=version),
+            mock.patch.object(_CHECKS_MODULE, "linux_sdl3_gap", return_value=None),
+            mock.patch.object(_CHECKS_MODULE, "linux_vulkan_gaps", return_value=(True, True)),
+            mock.patch.object(nk_doctor, "check_agent_identity"),
+            mock.patch.object(nk_doctor, "check_worktree_accumulation"),
+            mock.patch("builtins.print") as output,
+        ):
+            (Path(tmp) / "demo").write_bytes(_elf())
+            for scope in ("run", "all"):
+                with self.subTest(scope=scope):
+                    nk_doctor.main(["--root", tmp, "--game-name", "demo", "--scope", scope, "--json"])
+                    rows = json.loads(output.call_args.args[0])["results"]
+                    results = {r["code"]: r["status"] for r in rows}
+                    self.assertFalse({"HOST_WINDOWS", "POWERSHELL_VERSION", "RUNTIME_SDL3",
+                                      "RUNTIME_VULKAN", "RUNTIME_SDL3_TTF"} & results.keys())
+                    self.assertEqual(results["HOST_PLATFORM"], "INFO")
+                    for code in ("TOOL_GCC", "TOOL_MAKE", "TOOL_PYTHON", "BUILD_LIBRARIES", "BUILD_EXE"):
+                        self.assertEqual(results.get(code), "PASS", code)
+                    self.assertEqual(results["BUILD_IMAGE"], "FAIL")
+
+    def test_linux_product_header(self) -> None:
+        from test_linux_portable import _elf
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(_CHECKS_MODULE, "_is_windows_host", return_value=False),
+            mock.patch.object(_CHECKS_MODULE.platform, "system", return_value="Linux"),
+        ):
+            for offset, value in ((0, 0), (4, 1), (5, 2), (6, 0), (16, 1), (18, 183), (63, None)):
+                with self.subTest(offset=offset):
+                    data = bytearray(_elf())
+                    if value is None:
+                        del data[offset:]
+                    else:
+                        data[offset] = value
+                    (Path(tmp) / "demo").write_bytes(data)
+                    report = nk_doctor.Report(Path(tmp), "products")
+                    _CHECKS_MODULE.check_build_products(report, "demo", build_dir=Path(tmp))
+                    result = next(r for r in report.results if r.code == "BUILD_EXE")
+                    self.assertEqual(result.status, "FAIL")
+                    self.assertIn("ELF", result.summary)
+
+    def test_linux_archive_sdl3_requires_both_files_and_no_override(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, SDL3_DIR="", SDL3_PATH=""),
+            mock.patch.object(_CHECKS_MODULE, "_is_windows_host", return_value=False),
+            mock.patch.object(_CHECKS_MODULE.platform, "system", return_value="Linux"),
+            mock.patch.object(_CHECKS_MODULE.platform, "machine", return_value="x86_64"),
+            mock.patch.object(_CHECKS_MODULE, "check_linux_build_tools"),
+            mock.patch.object(_CHECKS_MODULE, "linux_vulkan_gaps", return_value=(True, True)),
+            mock.patch.object(_CHECKS_MODULE, "discover_sdl3_provider",
+                              side_effect=_CHECKS_MODULE.Sdl3ProviderError("missing")),
+        ):
+            root = Path(tmp) / "source"
+
+            def check(expected: str, explicit: Path | None = None) -> None:
+                report = nk_doctor.Report(root, "build")
+                _CHECKS_MODULE.check_build_toolchain(report, ROOT, None, root, explicit)
+                self.assertEqual([item.status for item in report.results], [expected])
+
+            header = root.parent / "bin/include/SDL3/SDL.h"
+            library = root.parent / "bin/libSDL3.so.0"
+            header.parent.mkdir(parents=True)
+            header.touch()
+            library.touch()
+            check("PASS")
+            for path in (header, library):
+                path.unlink()
+                check("FAIL")
+                path.touch()
+            check("FAIL", root)
+            for name in ("SDL3_DIR", "SDL3_PATH"):
+                with mock.patch.dict(os.environ, {name: "missing"}):
+                    check("FAIL")
+
+    def test_linux_library_failures(self) -> None:
+        for sdl, header, loader, missing in ((True, False, False, "SDL3"),
+                                              (False, True, False, "vulkan/vulkan.h"),
+                                              (False, False, True, "libvulkan.so"),
+                                              (False, False, False, "could not be checked")):
+            report = nk_doctor.Report(ROOT, "build")
+            with (
+                self.subTest(missing=missing),
+                mock.patch.object(_CHECKS_MODULE, "_is_windows_host", return_value=False),
+                mock.patch.object(_CHECKS_MODULE.platform, "system", return_value="Linux"),
+                mock.patch.object(_CHECKS_MODULE.platform, "machine", return_value="x86_64"),
+                mock.patch.object(_CHECKS_MODULE, "check_linux_build_tools"),
+                mock.patch.object(_CHECKS_MODULE, "linux_sdl3_gap", return_value="missing" if sdl else None),
+                mock.patch.object(_CHECKS_MODULE, "linux_vulkan_gaps", return_value=(not header, not loader),
+                                  side_effect=None if sdl or header or loader else
+                                  _CHECKS_MODULE.VulkanProbeUnanswered("no answer")),
+            ):
+                _CHECKS_MODULE.check_build_toolchain(report, ROOT, None)
+                self.assertEqual(len(report.results), 1)
+                self.assertEqual(report.results[0].status, "FAIL" if sdl or header or loader else "WARN")
+                self.assertIn(missing, report.results[0].summary)
 
     def test_shader_mtime_does_not_require_glslc_when_provenance_is_valid(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -30314,7 +30314,7 @@ static bool player_psn_retail_convert(const PlayerPsnPackage *package,
     if (!nk_platform_path_missing(package->iso_path) &&
         player_psn_iso_from_package(package->iso_path, identity)) {
         nk_psp_ctx_init(&ctx, NULL);
-        if (nk_npumdimg_check_iso_file(&ctx, package->iso_path, package->disc_id) == NK_PSP_OK) {
+        if (nk_npumdimg_check_iso_file(&ctx, package->iso_path, package->disc_id, NULL) == NK_PSP_OK) {
             return true;
         }
     }
@@ -30370,6 +30370,11 @@ static bool player_psn_retail_convert(const PlayerPsnPackage *package,
         return false;
     }
     fprintf(stderr, "[PLAYER] PSN package conversion stopped: %s: %s\n", status, ctx.message);
+    if (info.disc_id_mismatch) {
+        player_psn_result(code, code_size, "PBP_DISC_ID_MISMATCH", message, message_size,
+                          "%s", NK_UI_STR(ERROR_PBP_DISC_ID_MISMATCH));
+        return false;
+    }
     player_psn_label(&info, label, sizeof(label));
     /* Past the identification, the image's only form refused by name is a block a packaging
        tool marked (nk_npumdimg_open, #5125). PPSSPP fails such a block, except a last one,

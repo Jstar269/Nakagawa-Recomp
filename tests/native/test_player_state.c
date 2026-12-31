@@ -41357,6 +41357,48 @@ static void test_psn_package_imports_as_its_iso(void) {
 
     test_canceled_conversion_puts_the_disc_back(&package);
 
+    /* #6346, option 2. Only two different IDs get the mismatch card. */
+    enum { DIFFERENT_ID, EMPTY_ID, BAD_VOLUME };
+    snprintf(other_path, sizeof(other_path), "%s%cOTHER.PBP", base, sep);
+    keys = nk_keystore_create();
+    assert(keys != NULL);
+    assert(nk_keystore_load_builtin(keys, key_error, sizeof(key_error)) == NK_PSP_OK);
+    for (int fault = DIFFERENT_ID; fault <= BAD_VOLUME; ++fault) {
+        size_t size;
+        const char *id = fault == DIFFERENT_ID ? "TEST80901" : fault == EMPTY_ID ? "" : "TEST80902";
+        write_player_package_preflight_iso(source_iso, id, "Synthetic PSN Game", false);
+        uint8_t *image = psn_test_read_file(source_iso, &size);
+        if (fault == BAD_VOLUME) image[16u * 2048u + 1u] ^= 1u;
+        nk_psp_ctx_init(&ctx, keys);
+        pbp = psp_seal_npumdimg_pbp(&ctx, "TEST80902", image, size, 4u, &pbp_len);
+        free(image);
+        write_binary_file(other_path, pbp, pbp_len);
+        free(pbp);
+        assert(player_psn_package_inspect(other_path, &again, code, sizeof(code), message,
+                                          sizeof(message)));
+        assert(!player_psn_package_convert(&again, NULL, code, sizeof(code), message,
+                                           sizeof(message)));
+        if (fault != DIFFERENT_ID) {
+            assert(strcmp(code, "INTEGRITY_FAILURE") == 0);
+            assert(strstr(message, "looks damaged or changed") != NULL);
+        } else {
+            assert(strcmp(code, "PBP_DISC_ID_MISMATCH") == 0);
+            app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+            assert(app != NULL);
+            player_app_set_error(app, code, "Package not converted", message, "Choose another disc",
+                                 VIEW_LIBRARY);
+            assert(player_error_leads_with_message(&app->last_error));
+            assert(strcmp(player_error_badge(&app->last_error), "Package not supported") == 0);
+            assert(strstr(app->last_error.message, "different disc IDs") != NULL);
+            assert(strstr(app->last_error.message, "Add the game's disc image instead.") != NULL);
+            free(app);
+        }
+        assert(nk_platform_path_missing(again.iso_path));
+        snprintf(partial, sizeof(partial), "%s.converting", again.iso_path);
+        assert(nk_platform_path_missing(partial));
+    }
+    nk_keystore_free(keys);
+
     /* #5125: an image a packaging tool made (a block its table marks so) stays refused, by
        name and saying what it is, and nothing is kept. */
     {
@@ -41389,7 +41431,6 @@ static void test_psn_package_imports_as_its_iso(void) {
     }
 
     /* PSOne Classics, updaters and other packages keep a named refusal. */
-    snprintf(other_path, sizeof(other_path), "%s%cOTHER.PBP", base, sep);
     {
         static const char *const magics[3] = { "PSISOIMG0000", "PSTITLEIMG000000", "NOTANIMAGE" };
         static const char *const categories[3] = { "ME", "ME", "EG" };

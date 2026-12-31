@@ -255,6 +255,12 @@
         "report"
       ]
     },
+    "PBP_DISC_ID_MISMATCH": {
+      "stage": "inspect",
+      "in": [
+        "player"
+      ]
+    },
     "PBP_HEADER_TRUNCATED": {
       "stage": "inspect",
       "in": [
