@@ -1574,7 +1574,11 @@ int sr_aot_return_boundary_returns_into(const SrAotReturnBoundaryStack *stack, u
     (void)stack; (void)start; (void)end;
     return 0;
 }
-void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope) {
+static uint32_t s_scope_interrupted_sp, s_scope_handler_sp;
+void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope, uint32_t interrupted_sp,
+                                        uint32_t handler_sp) {
+    s_scope_interrupted_sp = interrupted_sp;
+    s_scope_handler_sp = handler_sp;
     if (scope) memset(scope, 0, sizeof(*scope));
 }
 int sr_aot_return_boundary_scope_end(CpuState *s,
@@ -3879,6 +3883,26 @@ static void test_player_library_unload_closes_its_players(void) {
     const uint32_t mpeg = rt_load(s_disc_module_path, 0u);
     expect(rt_lifecycle(sr_hle_test_unload_module, mpeg, 0u, 0u, 0u) == mpeg && s_mpi_resets == before_disc + 1u,
            "mpeg: unloading the disc library resets MPEG");
+    /* A second copy that never starts, then the first; the header's module name decides, not the file's. */
+    const unsigned before_two = s_mpi_resets;
+    const uint32_t running = rt_load(s_disc_module_path, 0u);
+    (void)rt_lifecycle(sr_hle_test_start_module, running, 0u, 0u, 0u);
+    const uint32_t spare = rt_load(s_disc_module_path, 0u);
+    expect(spare != running && rt_lifecycle(sr_hle_test_unload_module, spare, 0u, 0u, 0u) == spare &&
+               s_mpi_resets == before_two,
+           "mpeg: unloading a copy that never started keeps the running library's handles");
+    (void)rt_lifecycle(sr_hle_test_stop_module, running, 0u, 0u, 0u);
+    expect(rt_lifecycle(sr_hle_test_unload_module, running, 0u, 0u, 0u) == running && s_mpi_resets == before_two + 1u,
+           "mpeg: unloading the running copy resets MPEG");
+    player_library_head(0u, "other_library");
+    const uint32_t misnamed = rt_load(s_disc_module_path, 0u);
+    expect(rt_lifecycle(sr_hle_test_unload_module, misnamed, 0u, 0u, 0u) == misnamed && s_mpi_resets == before_two + 1u,
+           "mpeg: another module under that file name keeps MPEG");
+    s_disc_module_path = "disc0:/PSP_GAME/USRDIR/movie.prx";
+    player_library_head(0x40u, "sceMpeg_library");
+    const uint32_t renamed = rt_load(s_disc_module_path, 0u);
+    expect(rt_lifecycle(sr_hle_test_unload_module, renamed, 0u, 0u, 0u) == renamed && s_mpi_resets == before_two + 2u,
+           "mpeg: the library under another file name resets MPEG");
     const unsigned after_mpeg = s_mpi_resets;
     for (size_t i = 0; i < sizeof(CASES) / sizeof(CASES[0]); i++) {
         s_disc_module_path = CASES[i].path;
@@ -47795,7 +47819,7 @@ static void test_cancel_release_wake_results(void) {
  * thread on after a wake. Both give the CPU back to the thread that was running. */
 typedef struct {
     uint32_t nid;
-    uint32_t a[4];
+    uint32_t a[5];
     uint32_t ret;
     int      returned;
 } RvCall;
@@ -47805,7 +47829,7 @@ static void rv_call_body(void *arg) {
     RvCall *c = (RvCall *)arg;
     CpuState cpu;
     memset(&cpu, 0, sizeof cpu);
-    cpu.r[4] = c->a[0]; cpu.r[5] = c->a[1]; cpu.r[6] = c->a[2]; cpu.r[7] = c->a[3];
+    cpu.r[4] = c->a[0]; cpu.r[5] = c->a[1]; cpu.r[6] = c->a[2]; cpu.r[7] = c->a[3]; cpu.r[8] = c->a[4];
     c->ret = sr_syscall(&cpu, c->nid);
     c->returned = 1;
     s_rv_parks++;
@@ -55969,6 +55993,10 @@ static void test_nested_guest_call_abi(void) {
            "$v0 is restored as well: the callee's result is not left in the caller's registers");
     expect(sr_nested_frame_live() == 0u,
            "the nested frame is released when the call returns normally");
+#ifndef SR_HLE_AOT_BOUNDARY_TEST
+    expect(s_scope_interrupted_sp == before.r[29] && s_scope_handler_sp == s_cbabi_seen[0].r[29],
+           "the call's scope names the caller's stack and the callee's");
+#endif
     /* The frame pool is statically reserved guest memory and a static host slot
      * table: acquiring one must not call the guest allocator.  s_heap_arena_off
      * is this fixture's guest-malloc bump cursor, so it moves if anything on the
@@ -56030,6 +56058,10 @@ static void test_nested_guest_call_abi(void) {
     expect(memcmp(&caller, &before, sizeof(CpuState)) == 0,
            "ge_call_guest() restores the caller CpuState byte-for-byte too");
     expect(sr_nested_frame_live() == 0u, "ge_call_guest() releases its frame");
+#ifndef SR_HLE_AOT_BOUNDARY_TEST
+    expect(s_scope_interrupted_sp == before.r[29] && s_scope_handler_sp == s_cbabi_seen[0].r[29],
+           "ge_call_guest()'s scope names both stacks too");
+#endif
 
     /* ---- nested call on ONE thread: the same-thread isolation claim -------- *
      * This is the shape that used to destroy the outer body's guest locals: both
@@ -66955,6 +66987,19 @@ static void test_short_waits_cross_vblank(void) {
     s_det_slice_us = SCHED_DET_SLICE_US_DEFAULT;
 }
 
+/* The same call after a load put its thread back inside the block. */
+static void short_wait_restored_body(void *arg) {
+    RvCall *c = (RvCall *)arg;
+    CpuState cpu;
+    memset(&cpu, 0, sizeof cpu);
+    for (int i = 0; i < 5; i++) cpu.r[4 + i] = c->a[i];
+    c->ret = c->nid == NID_CNW_WAIT_SEMA ? hle_sema_wait_restored(&cpu, 0) :
+             c->nid == NID_CNW_WAIT_EVF ? hle_event_flag_wait_restored(&cpu, 0) : hle_mbx_wait_restored(&cpu, 0);
+    c->returned = 1;
+    s_rv_parks++;
+    selftest_park_on_scheduler();
+}
+
 static void test_short_wait_deadlines(void) {
     char msg[200];
     const uint32_t timeout = RV_TIMEOUT_PTR;
@@ -67077,6 +67122,60 @@ static void test_short_wait_deadlines(void) {
     }
     hle_test_setenv("SR_WAIT_TIMING", saved);
     free(saved);
+    /* What a save state keeps of a wait: the second deadline only where the model moved the first. */
+    const uint32_t flag = b1_call(NID_B1_CREATE_EVF, AUDIO_SIM_BUF, 0u, 0u, 0u);
+    const uint32_t mbx = b1_call(0x8125221du /* sceKernelCreateMbx */, AUDIO_SIM_BUF, 0u, 0u, 0u);
+    const struct { const char *name; RvCall call; int second; } parked[] = {
+        {"semaphore", {NID_CNW_WAIT_SEMA, {sema, 1u, timeout}, 0u, 0}, 2},
+        {"event flag", {NID_CNW_WAIT_EVF, {flag, 1u, 0u, 0u, timeout}, 0u, 0}, 2},
+        {"mailbox", {0x18260574u /* sceKernelReceiveMbx */, {mbx, RV_TIMEOUT_PTR + 16u, timeout}, 0u, 0}, 1}};
+    for (size_t i = 0; i < sizeof parked / sizeof parked[0]; i++)
+        for (int turn = 0; turn < 4; turn++) {
+            const int on = turn & 1, round = turn >> 1;   /* the second round gets what it waits for */
+            RvCall c = parked[i].call;
+            sr_hle_test_wait_timing(on);
+            MEM_W32(timeout, 100u);
+            s_vtime_us = 5000u;
+            w = rv_spawn(&c, 0x1fau, 40);
+            const uint64_t second = w->park_words[parked[i].second];
+            snprintf(msg, sizeof msg, "#6101 saved %s wait, switch %d: ends at %llu, second deadline %llu", parked[i].name, on,
+                     (unsigned long long)w->park_words[0], (unsigned long long)second);
+            expect(!c.returned && w->park_words[0] != 0u &&
+                       (on ? second != 0u && second != w->park_words[0] : second == 0u), msg);
+            /* Loaded back and woken without what it waits for, it waits on to the same end. */
+            const uint64_t end = w->wake;
+            s_vtime_us = 5010u;
+            (void)sched_wake(c.a[0]);
+            rv_end(w);
+            w->coro = sr_coro_create(short_wait_restored_body, &c, (size_t)1 << 20);
+            if (w->coro) rv_resume(w);
+            snprintf(msg, sizeof msg, "#6101 loaded %s wait, switch %d: ends at %llu, before %llu", parked[i].name, on,
+                     (unsigned long long)w->wake, (unsigned long long)end);
+            expect(!c.returned && w->state == TH_WAIT_OBJ && w->wake == end && (on ? end > 5100u : end == 5100u) &&
+                       w->park_words[parked[i].second] == second, msg);
+            if (round) {
+                s_vtime_us = 5030u;
+                expect((i == 0u ? wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 1u, 0u) :
+                        i == 1u ? b1_call(NID_B1_SET_EVF, flag, 1u, 0u, 0u) :
+                                  b1_call(hle_selftest_nid("sceKernelSendMbx"), mbx, RV_TIMEOUT_PTR + 32u, 0u, 0u)) == 0u,
+                       "#6101 what the loaded wait waits for comes");
+                rv_resume(w);
+                snprintf(msg, sizeof msg, "#6101 loaded %s wait, switch %d: 0x%08x, %u of 100 us left", parked[i].name, on,
+                         c.ret, MEM_R32(timeout));
+                expect(c.returned && c.ret == 0u && MEM_R32(timeout) == 70u, msg);
+                (void)b1_call(hle_selftest_nid("sceKernelClearEventFlag"), flag, 0u, 0u, 0u);
+                short_wait_end(w);
+                continue;
+            }
+            s_vtime_us = 9000u;
+            sched_promote_expired_waits();
+            rv_resume(w);
+            snprintf(msg, sizeof msg, "#6101 the %s wait times out: 0x%08x", parked[i].name, c.ret);
+            expect(c.returned && c.ret == 0x800201a8u, msg);
+            short_wait_end(w);
+        }
+    (void)b1_call(NID_B1_DELETE_EVF, flag, 0u, 0u, 0u);
+    (void)b1_call(0x86255adau /* sceKernelDeleteMbx */, mbx, 0u, 0u, 0u);
     sr_hle_test_wait_timing(0);
     wsv_delete(sema);
     s_cur = -1;
@@ -93126,6 +93225,10 @@ static void ext_main(CpuState *cpu) {
     expect(count_occurrences(rt_capture_end(), "PPSSPP-derived, not PSP-measured: the first stack pointer of "
                              "sceKernelExtendThreadStack") == 1u,
            "extend: the first use says in the log what no recording has");
+#ifndef SR_HLE_AOT_BOUNDARY_TEST
+    expect(s_scope_interrupted_sp == sp && s_scope_handler_sp == s_ext.sp,
+           "extend: the function's scope names the caller's stack and its own");
+#endif
     expect(result == 0x12345678u && cpu->r[3] == 0x9abcdef0u, "extend: the function's result is the call's");
     expect(s_ext.param == 0xc0debeefu && s_ext.uid == s_ext.main_uid && s_ext.caller == 0xca11e4u,
            "extend: the function gets its parameter, on the same thread");
@@ -110569,7 +110672,7 @@ static void test_aot_return_boundary_nonlocal_return(void) {
     memset(&cpu, 0, sizeof cpu);
     (void)sr_aot_return_boundary_begin(&cpu, OUTER_RESUME, OUTER_CALL, 1u);
     SrAotReturnBoundaryScope scope;
-    sr_aot_return_boundary_scope_begin(&scope);
+    sr_aot_return_boundary_scope_begin(&scope, 0u, 0u);
     (void)sr_aot_return_boundary_begin(&cpu, MIDDLE_RESUME, MIDDLE_CALL, 1u);
     SR_AOT_RETURN_CAPTURE(&cpu, OUTER_RESUME);
     int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);

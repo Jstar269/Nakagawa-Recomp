@@ -24,6 +24,7 @@ register at the end (#5961), or the name both stop by.
 
 from __future__ import annotations
 
+import itertools
 import os
 import shutil
 import unittest
@@ -1060,12 +1061,12 @@ def _split_switches() -> dict[str, Shape]:
     for offset in (_BELOW, _ABOVE):
         for memory in (False, True):
             for cuts in range(8):
-                code = [*_FRAME, boundary._addu(_S0, _SP, 0), boundary._sw(_SP, 0x14, _S1),
+                code: list[Item] = [*_FRAME, boundary._addu(_S0, _SP, 0), boundary._sw(_SP, 0x14, _S1),
                         *_leave(offset)[:-1], boundary._lw(_A1, 0x10, _S1)]
                 entries = []
                 back = boundary._lw(_SP, 0x14, _S1) if memory else boundary._addu(_SP, _S0, 0)
-                for bit, part in enumerate(([boundary._addu(_SP, _A1, 0), _jal("G"), _NOP],
-                                            [back], _epilogue(0x20, 0x3A))):
+                parts: list[list[Item]] = [[boundary._addu(_SP, _A1, 0), _jal("G"), _NOP], [back], _epilogue(0x20, 0x3A)]
+                for bit, part in enumerate(parts):
                     if cuts & (1 << bit):
                         label = f"L{bit}"
                         entries.append(label)
@@ -1090,6 +1091,36 @@ def _split_switches() -> dict[str, Shape]:
                 [*_FRAME, *_leave(-offset), _j("P"), _NOP, "P", *restore,
                  *_leave(offset if back else 2 * offset), boundary._lw(_RA, 0x1C, _S1),
                  boundary._jr(_RA), boundary._ori(_V0, 0, 7)], ("P",), ((7, offset - 0x20),))
+    return {**shapes, **_repeated_switches()}
+
+
+def _repeated_switches() -> dict[str, Shape]:
+    """F switches stacks twice, and a jump cuts one switch or both. Each has a frame of its own."""
+    shapes = {}
+    for first in (_BELOW, _ABOVE):
+        for second in (_BELOW, _ABOVE):
+            for memory, grown, cuts in itertools.product((False, True), (0, 0x20), (1, 2, 3)):
+                code: list[Item] = list(_FRAME)
+                entries = []
+                for number, offset in enumerate((first, second)):
+                    keep = boundary._sw(_SP, 0x14, _S1) if memory else boundary._addu(_S0, _SP, 0)
+                    back = boundary._lw(_SP, 0x14, _S1) if memory else boundary._addu(_SP, _S0, 0)
+                    code += [keep, *_leave(offset)[:-1], boundary._lw(_A1, 0x10, _S1),
+                             boundary._addu(_SP, _A1, 0), _jal("G"), _NOP]
+                    if cuts & (1 << number):
+                        entries.append(f"L{number}")
+                        code += [_j(entries[-1]), _NOP, entries[-1]]
+                    code.append(back)
+                    if number == 0 and grown:
+                        code.append(boundary._addiu(_SP, _SP, -grown))
+                name = f"twice, {first} then {second}, memory {memory}, grown {grown}, cuts {cuts:02b}"
+                shapes[name] = Shape([*code, *_epilogue(0x20 + grown, 0x3A)], tuple(entries), ((0x5A, 0),))
+            # The second time F leaves for good, to a stack where no piece of it began.
+            shapes[f"back from {first}, then away to {second}"] = Shape(
+                [*_FRAME, *_leave(first), _j("P"), _NOP, "P", boundary._addu(_SP, _S1, 0),
+                 boundary._addiu(_SP, _SP, -0x20), *_leave(3 * second), _j("Q"), _NOP,
+                 "Q", boundary._lw(_RA, 0x1C, _S1), boundary._jr(_RA), boundary._ori(_V0, 0, 7)],
+                ("P", "Q"), ((7, 3 * second - 0x40),))
     return shapes
 
 
@@ -1245,10 +1276,15 @@ class StackShapeTests(unittest.TestCase):
              "(after < before || after > call->call_sp)", "(after > call->call_sp)",
              "split 010, offset -512, memory False", _BELOW - 0x20),
             ("the bottom of the old frame is outside it", "generated", "recomp.h",
-             "after >= call->left_sp", "after > call->left_sp",
+             "after < call->left_sp || after > call->call_sp", "after <= call->left_sp || after > call->call_sp",
              "split 010, offset -512, memory False", _BELOW - 0x20),
             ("the top of the old frame is outside it", "generated", "recomp.h",
-             "after <= call->call_sp", "after < call->call_sp", "back to entry 512", _ABOVE - 0x20),
+             "after < call->left_sp || after > call->call_sp", "after < call->left_sp || after >= call->call_sp",
+             "back to entry 512", _ABOVE - 0x20),
+            ("a second switch keeps the first one's frame", "generated", "recomp.h",
+             "        call->left_sp = before;", "        if (!call->left_sp) call->left_sp = before;",
+             "twice, -512 then -512, memory False, grown 32, cuts 10",
+             _BELOW - 0x40),
             # The frame walk and the emitter agree which edges leave a body.
             ("a j to code the body holds is no exit", "generated", "codegen.py",
              "if op == 2 and edges is not None and edges.jumps_out(addr, jump_target(addr, w)):",

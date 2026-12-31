@@ -2229,8 +2229,7 @@ typedef struct SrAotReturnBoundary {
     CpuState *state;
     uint32_t resume_pc;
     uint32_t has_resume_pc;
-    uint32_t pc_read_link;     /* a PC read in a body with no checked resume PC (#6332) */
-    uint32_t left_sp;          /* frame handed on while running on another stack */
+    uint32_t left_sp;          /* with SR_BOUNDARY_SP_OUT: where $sp was when it left the call's frame */
     uint64_t observed_target;  /* bit 32 marks a captured target, including target 0 */
     uint32_t call_sp;          /* guest $sp at the call, after its delay slot: the callee's entry $sp */
     uint32_t dispatch_owned;   /* begun by dispatch_call_aot, whose caller ignores the end result */
@@ -2278,12 +2277,13 @@ typedef struct SrAotReturnBoundary {
  * Only a refusal's text reads this. */
 #define SR_BOUNDARY_INTERPRETED 0x40u
 #define SR_BOUNDARY_RESUMING 0x80u  /* Load under a resumed guest stack */
-#define SR_BOUNDARY_SP_AWAY 0x100u  /* a tail transfer carried left_sp */
-#define SR_BOUNDARY_SP_BACK 0x200u  /* another piece returned to that frame */
+#define SR_BOUNDARY_SP_OUT 0x100u     /* $sp is on another stack; the frame's bottom is left_sp */
+#define SR_BOUNDARY_SP_HANDED 0x200u  /* a tail transfer happened there */
+#define SR_BOUNDARY_SP_SPLIT 0x400u   /* another piece than the one that left came back, now or earlier */
 
 /* Inline calls keep the image live without becoming native resume points. */
 typedef struct {
-    uint32_t *pcs;
+    struct { uint32_t pc, sp; } *links;   /* where each returns to, and $sp there */
     size_t count, capacity;
 } SrInlineCalls;
 extern SrInlineCalls sr_inline_calls;
@@ -2318,7 +2318,8 @@ typedef struct SrAotReturnBoundaryScope {
     size_t depth;
     size_t previous_floor;
     struct SrAotReturnBoundaryScope *previous;
-    uint32_t interrupted_sp;
+    uint32_t interrupted_sp, interrupted_top;   /* the interrupted code's live stack */
+    uint32_t handler_sp;                        /* where the handler's own begins */
 } SrAotReturnBoundaryScope;
 
 #ifdef SR_VERIFY
@@ -2357,7 +2358,9 @@ void sr_aot_return_boundary_stack_destroy(SrAotReturnBoundaryStack *stack);
  * switched out; NULL names the running fiber. */
 int sr_aot_return_boundary_returns_into(const SrAotReturnBoundaryStack *stack, uint32_t start,
                                         uint32_t end);
-void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope);
+/* `interrupted_sp` is $sp before the handler's stack was installed, `handler_sp` the handler's first. */
+void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope, uint32_t interrupted_sp,
+                                        uint32_t handler_sp);
 int sr_aot_return_boundary_scope_end(CpuState *s,
                                      const SrAotReturnBoundaryScope *scope,
                                      const char *owner);
@@ -2567,35 +2570,27 @@ static inline void sr_resume_unpark(CpuState *s) {
     if (boundary != NULL && boundary->state == s) boundary->flags &= ~SR_BOUNDARY_PARKED;
 }
 
-/* A jump to its own link reads the PC. Remember it only to reject a return
- * to that link when no caller can check the return. It never resumes code. */
-static inline void sr_note_pc_read(CpuState *s, uint32_t link) {
-    SrAotReturnBoundary *call = sr_aot_return_boundary_top;
-    if (call && call->state == s && !call->has_resume_pc) call->pc_read_link = link;
-}
-
-/* A stack switch split by a tail transfer (#6201). Remember the outgoing
- * frame until the transfer. A switch back in the same body needs no help. */
+/* A stack switch split by a tail transfer (#6201). A move of $sp out of the call's frame starts one,
+ * and left_sp is the frame's bottom until a move comes back into it. Each switch has its own bottom:
+ * the frame may have grown since the last one. A switch that starts and ends in the same body needs
+ * no help. */
 static inline void sr_note_stack_set(const CpuState *s, uint32_t before) {
     SrAotReturnBoundary *call = sr_aot_return_boundary_top;
     if (!call || call->state != s || !call->has_resume_pc) return;
     const uint32_t after = s->r[29];
-    if (call->left_sp && after >= call->left_sp && after <= call->call_sp) {
-        if (call->flags & SR_BOUNDARY_SP_AWAY) call->flags |= SR_BOUNDARY_SP_BACK;
-        else if (!(call->flags & SR_BOUNDARY_SP_BACK)) call->left_sp = 0u;
-        call->flags &= ~SR_BOUNDARY_SP_AWAY;
-    } else if (call->flags & SR_BOUNDARY_SP_BACK) {
-        call->flags &= ~SR_BOUNDARY_SP_BACK;
-    } else if (!call->left_sp && before <= call->call_sp &&
-               (after < before || after > call->call_sp)) {
+    if (call->flags & SR_BOUNDARY_SP_OUT) {
+        if (after < call->left_sp || after > call->call_sp) return;
+        if (call->flags & SR_BOUNDARY_SP_HANDED) call->flags |= SR_BOUNDARY_SP_SPLIT;
+        call->flags &= ~(SR_BOUNDARY_SP_OUT | SR_BOUNDARY_SP_HANDED);
+    } else if (before <= call->call_sp && (after < before || after > call->call_sp)) {
         call->left_sp = before;
+        call->flags |= SR_BOUNDARY_SP_OUT;
     }
 }
 
 static inline void sr_note_stack_handoff(CpuState *s) {
     SrAotReturnBoundary *call = sr_aot_return_boundary_top;
-    if (call && call->state == s && call->left_sp && !(call->flags & SR_BOUNDARY_SP_BACK))
-        call->flags |= SR_BOUNDARY_SP_AWAY;
+    if (call && call->state == s && (call->flags & SR_BOUNDARY_SP_OUT)) call->flags |= SR_BOUNDARY_SP_HANDED;
 }
 
 /* Generated `jr $ra` captures before its delay slot. Keep the hot transfer path
@@ -4067,8 +4062,7 @@ static inline uint32_t sr_callback_dispatch_one(CpuState *cpu, uint32_t entry, i
     if (entry == 0u) sr_null_code_entry(cpu, "callback");
     CpuState save = *cpu;
     SrAotReturnBoundaryScope boundary_scope;
-    sr_aot_return_boundary_scope_begin(&boundary_scope);
-    boundary_scope.interrupted_sp = save.r[29];
+    sr_aot_return_boundary_scope_begin(&boundary_scope, save.r[29], save.r[29]);
     sr_callback_pack_args(cpu, notify_count, notify_arg, common_arg);
     /* PSP callbacks are nested calls on the interrupted thread. In particular, $gp
      * is inherited from that live context; the kernel does not install a

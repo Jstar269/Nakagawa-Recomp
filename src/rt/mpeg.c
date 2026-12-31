@@ -642,8 +642,7 @@ static uint32_t call_guest3(CpuState *s, uint32_t fn, uint32_t a0, uint32_t a1, 
     s->pc = fn;   /* the callback's first pc is its entry */
     atomic_store_explicit(&sr_timeslice, 20000, memory_order_relaxed);
     SrAotReturnBoundaryScope boundary_scope;
-    sr_aot_return_boundary_scope_begin(&boundary_scope);
-    boundary_scope.interrupted_sp = save.r[29];
+    sr_aot_return_boundary_scope_begin(&boundary_scope, save.r[29], frame_sp);
     dispatch_from_host(s, fn);
     uint32_t ret = s->r[2];
     int boundary_scope_failed = sr_aot_return_boundary_scope_end(

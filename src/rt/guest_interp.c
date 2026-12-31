@@ -2197,17 +2197,35 @@ static int guest_interp_displog(void) {
 
 /* Keep inline return addresses for module unload, separate from native
  * continuations. Nested runs share storage but cannot retire a caller's links. */
-static void inline_call(uint32_t pc) {
+static void inline_call(uint32_t pc, uint32_t sp) {
     SrInlineCalls *calls = &sr_inline_calls;
     if (calls->count == calls->capacity) {
         size_t capacity = calls->capacity ? calls->capacity * 2u : 16u;
-        uint32_t *pcs = capacity > calls->capacity && capacity <= SIZE_MAX / sizeof(*pcs)
-            ? realloc(calls->pcs, capacity * sizeof(*pcs)) : NULL;
-        if (!pcs) sr_tail_fatal("inline-return-tracking-unavailable", pc);
-        calls->pcs = pcs;
+        void *links = capacity > calls->capacity && capacity <= SIZE_MAX / sizeof(*calls->links)
+            ? realloc(calls->links, capacity * sizeof(*calls->links)) : NULL;
+        if (!links) sr_tail_fatal("inline-return-tracking-unavailable", pc);
+        calls->links = links;
         calls->capacity = capacity;
     }
-    calls->pcs[calls->count++] = pc;
+    calls->links[calls->count].pc = pc;
+    calls->links[calls->count++].sp = sp;
+}
+
+/* Execution is at `pc` by a jump or by running on. An inline call of this run that returns to `pc`
+ * on this $sp has ended, and so have those made under it. A computed jump also ends one whose
+ * callee came back on another stack. */
+static void end_inline_call(uint32_t pc, uint32_t sp, size_t base, int computed) {
+    SrInlineCalls *calls = &sr_inline_calls;
+    size_t ends = 0u;
+    for (size_t i = calls->count; i > base; i--) {
+        if (calls->links[i - 1u].pc != pc) continue;
+        if (calls->links[i - 1u].sp == sp) {
+            ends = i;
+            break;
+        }
+        if (computed && !ends) ends = i;
+    }
+    if (ends) calls->count = ends - 1u;
 }
 
 static SrGuestInterpResult interp_loop(
@@ -2302,6 +2320,8 @@ static SrGuestInterpResult interp_loop(
             set_fault(fault, pc, 0u, pc, 0);
             return SR_GUEST_INTERP_MISALIGNED_PC;
         }
+        if (sr_inline_calls.count > inline_base && sr_inline_calls.links[sr_inline_calls.count - 1u].pc == pc)
+            end_inline_call(pc, s->r[29], inline_base, 0);
 
         /* Safe-point poll (spec 3.5): before each instruction, never between
          * a branch and its delay slot (the slot below runs without polling).
@@ -2537,8 +2557,6 @@ static SrGuestInterpResult interp_loop(
              * linking REGIMM branch to its own link address. It just reads the PC, here as
              * in generated code. A native return to that link must still be checked (#6332). */
             const int link_pc_read = !transfer.computed && transfer.target == pc + 8u;
-            if (tail_step && link_pc_read && transfer.taken && transfer.link_register == 31)
-                sr_note_pc_read(s, pc + 8u);
             const int linked_call = transfer.taken && transfer.link_register >= 0 && !link_pc_read;
             if (linked_call && sr_lookup(transfer.target) &&
                 !sr_stale_block_is_stale(transfer.target)) {
@@ -2579,13 +2597,9 @@ static SrGuestInterpResult interp_loop(
                 continue;
             }
             if (linked_call) {
-                inline_call(pc + 8u);
-            } else if (transfer.taken && transfer.computed) {
-                for (size_t i = sr_inline_calls.count; i > inline_base; i--)
-                    if (sr_inline_calls.pcs[i - 1u] == transfer.target) {
-                        sr_inline_calls.count = i - 1u;
-                        break;
-                    }
+                inline_call(pc + 8u, s->r[29]);
+            } else if (transfer.taken) {
+                end_inline_call(transfer.target, s->r[29], inline_base, transfer.computed);
             }
             if (linked_call && sr_interp_linked_call) sr_interp_linked_call(s);
             /* `jr $ra` past this run's call (#2016). Running on from the target would run the

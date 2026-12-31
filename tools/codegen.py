@@ -6116,7 +6116,7 @@ def _emit_unrelocated_jal(ctx, out, addr, ds, dsw):
                                 resumable=resumable, indent="      ", options=ctx.options))
     call = emit_checked_dispatch_call('_t', resume)
     # Placement can make a link-space external target equal the runtime link.
-    out.append(f"      if (_t != {resume}) {{ {call} }} else sr_note_pc_read(s, _t); }}")
+    out.append(f"      if (_t != {resume}) {{ {call} }} }}")
     _emit_slot_exit(ctx, out, addr)
 
 
@@ -6131,7 +6131,6 @@ def _emit_jal(ctx, out, addr, w, ds, dsw):
     out.extend(delay_slot_lines(ds, dsw, addr, resumable=resumable,
                                 options=ctx.options))
     if is_jal_pc_read(addr, w):
-        out.append(f"    sr_note_pc_read(s, {G(target)});")
         _emit_slot_exit(ctx, out, addr)
         return
     if target in known or target in resume_owners:
@@ -6435,8 +6434,6 @@ def _emit_conditional_branch(ctx, out, addr, w, ds, dsw):
 
     out.append(f"    {{ uint32_t _c = {cond};{inject_stmt}")
     out.append(f"      sr_begin(s, {G(addr)}, 0x{w:08x}u); {link}sr_end(s, 0u, 0);")
-    if link and target == addr + 8:
-        out.append(f"      if (_c) sr_note_pc_read(s, {G(target)});")
     _delay = delay_slot_lines(ds, dsw, addr, resumable=resumable,
                               options=ctx.options)
     _delay_inline = " ".join(line.strip() for line in _delay)

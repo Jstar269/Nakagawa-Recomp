@@ -2426,25 +2426,47 @@ void module_entry_caller_gone(uint32_t thread_uid) {
     }
 }
 
-/* Whether `mod` is the title's copy of the scePsmfPlayer library: its image exports the library's Create, or,
- * for a module without an image here, the file on the disc has the library's module name (in the clear in a ~PSP
- * header, also behind a ~SCE one) or the SDK's file name. */
+/* A library that a title brings on its disc and whose handles live in the library's own data. */
+typedef struct {
+    uint32_t nid;       /* a function that only this library exports */
+    int (*named)(const char name[SR_PRX_MODNAME_LEN]);
+    const char *file;   /* the SDK's file name */
+} DiscLibrary;
 #define PSMF_PLAYER_CREATE_NID 0x235d8787u
+static const DiscLibrary k_psmf_player = {PSMF_PLAYER_CREATE_NID, is_psmfplayer_module_name, "libpsmfplayer.prx"};
+/* The name is the one PPSSPP knows the library by (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b,
+ * Core/HLE/sceKernelModule.cpp). */
+static int is_mpeg_module_name(const char name[SR_PRX_MODNAME_LEN]) {
+    return strncmp(name, "sceMpeg_library", SR_PRX_MODNAME_LEN) == 0;
+}
+static const DiscLibrary k_mpeg = {NID_SCE_MPEG_INIT, is_mpeg_module_name, "mpeg.prx"};
+
+/* Whether `mod` is a copy of `library`: its image exports the function, or, for a module without an image here,
+ * the file on the disc has the library's module name (in the clear in a ~PSP header, also behind a ~SCE one) or,
+ * without such a header, the SDK's file name. */
 #define PSP_HEADER_MODNAME_OFFSET 0x0au
-static int module_brings_psmf_player(const LoadedModule *mod) {
-    if (mod->image_base) {
-        const uint32_t create = sr_hle_resolve_late_import(PSMF_PLAYER_CREATE_NID);
-        return create >= mod->image_base && create < mod->image_end;
-    }
+static int module_brings(const LoadedModule *mod, const DiscLibrary *library) {
+    if (mod->image_base) return hle_image_exports(mod->image_base, mod->image_end, library->nid);
     uint8_t h[0x80];
     uint32_t lba = 0, size = 0, at = 0;
     if (iso_lookup(mod->path, &lba, &size) == 0 && size >= sizeof(h) &&
         iso_read(lba, 0, h, sizeof(h)) == (int)sizeof(h)) {
         if (memcmp(h, "~SCE", 4) == 0) at = h[4] | (uint32_t)h[5] << 8 | (uint32_t)h[6] << 16 | (uint32_t)h[7] << 24;
         if (at <= sizeof(h) - PSP_HEADER_MODNAME_OFFSET - SR_PRX_MODNAME_LEN && memcmp(h + at, "~PSP", 4) == 0)
-            return is_psmfplayer_module_name((const char *)h + at + PSP_HEADER_MODNAME_OFFSET);
+            return library->named((const char *)h + at + PSP_HEADER_MODNAME_OFFSET);
     }
-    return module_path_is(mod->path, "libpsmfplayer.prx");
+    return module_path_is(mod->path, library->file);
+}
+
+/* Whether the library's data goes with `mod`: no other copy that has been started stays. */
+static int library_goes_with(const LoadedModule *mod, const DiscLibrary *library) {
+    if (!module_brings(mod, library)) return 0;
+    for (int i = 0; i < s_nloaded_modules; i++) {
+        const LoadedModule *other = &s_loaded_modules[i];
+        if (other != mod && other->in_use && other->state > MODULE_STATE_LOADED &&
+            other->state < MODULE_STATE_UNLOADED && module_brings(other, library)) return 0;
+    }
+    return 1;
 }
 
 /* The player lives in the library's own data, which goes with the module.  Without this, a title that loads the
@@ -2452,7 +2474,7 @@ static int module_brings_psmf_player(const LoadedModule *mod) {
  * one at a time (#6094).  Unmeasured on a PSP. */
 static void close_psmf_players_with_module(const LoadedModule *mod) {
     const unsigned live = psmf_live_players();
-    if (live == 0u || !module_brings_psmf_player(mod)) return;
+    if (live == 0u || !library_goes_with(mod, &k_psmf_player)) return;
     fprintf(stderr, "PSMF_PLAYER: the module with the movie player was unloaded; %u player(s) it left are closed\n", live);
     for (size_t i = 0; i < sizeof(s_psmf_players) / sizeof(s_psmf_players[0]); i++)
         psmf_player_release(&s_psmf_players[i]);
@@ -2473,10 +2495,7 @@ int hle_module_release(LoadedModule *mod) {
     if (!mod->image_base || !another_record_references_image(mod)) {
         close_psmf_players_with_module(mod);   /* before the exports go */
         /* As for the player, a fresh copy starts empty (inferred). */
-        const uint32_t init = sr_hle_resolve_late_import(NID_SCE_MPEG_INIT);
-        if (mod->image_base ? init >= mod->image_base && init < mod->image_end
-                            : module_path_is(mod->path, "mpeg.prx"))
-            mpeg_reset();
+        if (library_goes_with(mod, &k_mpeg)) mpeg_reset();
         /* Stop leaves the image resident. Only the last unload retires its exports. */
         if (mod->image_base) {
             unload_prx_image(mod->image_base);

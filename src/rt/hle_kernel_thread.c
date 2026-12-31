@@ -531,7 +531,7 @@ static uint32_t h_ExtendThreadStack(CpuState *s) {
     s->r[29] = stack;
     s->r[31] = SR_HOST_RETURN_PC;
     s->pc = func;
-    if (hle_dispatch_guest_scoped(s, func, "sceKernelExtendThreadStack function", &fatal_target)) {
+    if (hle_dispatch_guest_scoped(s, func, caller_sp, "sceKernelExtendThreadStack function", &fatal_target)) {
         s->flow_kind = SR_FLOW_FATAL;
         s->flow_target = fatal_target;
     }

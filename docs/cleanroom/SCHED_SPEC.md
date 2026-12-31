@@ -207,8 +207,12 @@ expired timed wait promotes its thread into strict-priority contention
 rather than granting the CPU directly [C5]. Retail firmware's allocator
 mutations assume interrupt suspension also suppresses preemption on the
 single CPU [C1]. The timeslice sets how often the scheduler checks for events.
-It never rotates equals. A spinning thread can keep an equal waiting until
-it blocks, ends, changes priority or rotates the queue [C1], [C5].
+It never rotates equals: that is a PSP's rule, and this project follows it
+(project policy). So there is no promise that an equal gets its turn while a
+thread spins. It gets it when that thread waits, sleeps, ends, changes its
+priority or rotates the queue, and never through a time limit of the runtime's
+own; a game that spins for an equal hangs here as it does on a PSP. A stronger
+thread that becomes ready still runs at the next check [C1], [C5].
 
 ### 3.3 UIDs
 

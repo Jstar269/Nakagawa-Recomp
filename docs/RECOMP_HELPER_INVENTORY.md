@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **691** (declared in `recomp.h`: 583)
-- reach class: emitter-reached 121, production-runtime-only 531, selftest-only 0, address-only 7, none 32
-- provenance class of the home definition: declared-only 2, project_authored_attested 104, upstream_derived 585
+- helpers: **692** (declared in `recomp.h`: 582)
+- reach class: emitter-reached 120, production-runtime-only 533, selftest-only 0, address-only 7, none 32
+- provenance class of the home definition: declared-only 2, project_authored_attested 104, upstream_derived 586
 
 ## Helpers
 
@@ -141,6 +141,8 @@ does not make this file stale. `--details` prints them to stdout.
 | `gui_stop_requested` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
 | `gui_toast` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
 | `gui_window_refused` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `in_interrupted_stack` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
+| `links_by_reading_pc` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `live_frame` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `nk_ace_load_skip_wait` | `rt/hle_display.c` | yes | emitter-reached (direct) | `rt/hle_display.c`: upstream_derived |
 | `nk_ace_load_update` | `rt/ace.c` | yes | emitter-reached (direct) | `rt/ace.c`: project_authored_attested |
@@ -556,7 +558,6 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_newlib_malloc` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_newlib_memalign` | `rt/recomp.c` | yes | none | `rt/recomp.c`: upstream_derived |
 | `sr_newlib_realloc` | `rt/recomp.c` | yes | none | `rt/recomp.c`: upstream_derived |
-| `sr_note_pc_read` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
 | `sr_note_stack_handoff` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_note_stack_set` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
 | `sr_null_code_entry` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |

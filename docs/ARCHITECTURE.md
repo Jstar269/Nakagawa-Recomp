@@ -1034,10 +1034,12 @@ registers (`sr_sp_may_be_away`). Generated code asks only at a write from which 
 hand on by a TAIL transfer: a return leaves `$sp` as the guest set it, whether the body came back or
 not.
 
-When a jump cuts a switch into pieces (#6201), the linked call keeps the frame the guest left.
-If another piece sets `$sp` back inside that frame and returns to the call's resume PC, the
-call gives back its entry `$sp`. A later switch can leave again. A direct save during
-the switch is refused as `tail-chain-live`. The frame list has no slot for the saved range.
+When a jump cuts a switch into pieces (#6201), the linked call keeps the bottom of the frame that
+the guest left. If another piece sets `$sp` back inside that frame and returns to the call's resume
+PC, the call gives back its entry `$sp`. Each later switch has a bottom of its own, because the
+frame may have grown since; a call that ends on another stack gives nothing back. A direct save
+during a switch, or after a cut one in the same call, is refused as `tail-chain-live`. The frame
+list has no slot for the saved range.
 
 A longjmp to an outer frame ends the frame instead, and the outer function's next frames take its
 addresses, so there such a write can read as a return to a frame that is gone. That changes no
@@ -1051,7 +1053,10 @@ end at the same wrong `$sp` for:
 - a copy of `$sp` that points below where the body left (`addiu s3, sp, -0x300`) and is moved into
   `$sp` later: it may as well be a stack of its own in the free space there, so it is no way back;
 - a translated piece that frees a frame which the body that switched for good left on the new stack:
-  it ends at the `$sp` it was entered at, as any callable body does (the `spleak` cell).
+  it ends at the `$sp` it was entered at, as any callable body does (the `spleak` cell);
+- a translated piece that was entered on another stack, goes back to the first one and then leaves
+  for good to the same other stack, a little below where it was entered: that reads as a frame of
+  its own, and it ends at the `$sp` it was entered at.
 
 A switch for good that the body makes without a load looks like a frame adjustment, and there the
 tiers can also differ: one gives the entry `$sp` back where the other stays on the new stack. That

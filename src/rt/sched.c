@@ -3192,8 +3192,7 @@ static int sched_dispatch_interrupt_guest(CpuState *cpu, uint32_t entry,
                                           const char *owner,
                                           uint32_t *fatal_target) {
     SrAotReturnBoundaryScope scope;
-    sr_aot_return_boundary_scope_begin(&scope);
-    scope.interrupted_sp = interrupted_sp;
+    sr_aot_return_boundary_scope_begin(&scope, interrupted_sp, cpu->r[29]);
     dispatch_from_host(cpu, entry);
     const uint32_t flow_kind = cpu->flow_kind;
     const uint32_t flow_target = cpu->flow_target;
@@ -3374,7 +3373,7 @@ static void deliver_vblank(void) {
      * vblank interrupt dispatches no callbacks); its return-boundary scope stays so that a
      * future hook running guest code is bounded the same way as the handlers above. */
     SrAotReturnBoundaryScope callback_scope;
-    sr_aot_return_boundary_scope_begin(&callback_scope);
+    sr_aot_return_boundary_scope_begin(&callback_scope, save.r[29], s_cpu->r[29]);
     sr_vblank_dispatch_registered();
     int callback_scope_failed = sr_aot_return_boundary_scope_end(
         s_cpu, &callback_scope, "VBLANK callback pump");

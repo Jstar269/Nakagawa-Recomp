@@ -1435,6 +1435,7 @@ FILE *sr_fopen_utf8(const char *path, const wchar_t *mode);
 extern uint32_t s_main_module_uid;
 extern const SrMainModuleRecord *s_main_module_record;
 int another_record_references_image(const LoadedModule *mod);
+int hle_image_exports(uint32_t base, uint32_t end, uint32_t nid);
 int loadexec_declared_program(const char *guest_path, char *declared, size_t size,
                               const char **file_out);
 extern uint32_t s_exit_cb_uid;
@@ -1534,7 +1535,8 @@ extern uint32_t s_memstick_callbacks[MEMSTICK_CALLBACK_MAX];
 extern uint32_t s_memstick_callback_count;
 int memstick_callback_remove_first(uint32_t uid);
 int sr_thread_dispatch_callback_uid(uint32_t thread_uid, CpuState *cpu, uint32_t selected_uid);
-int hle_dispatch_guest_scoped(CpuState *s, uint32_t fn, const char *owner, uint32_t *fatal_target);
+int hle_dispatch_guest_scoped(CpuState *s, uint32_t fn, uint32_t interrupted_sp, const char *owner,
+                              uint32_t *fatal_target);
 extern uint32_t s_vcount_fwd;
 extern VTimer s_vtimers[VTIMER_MAX];
 VTimer *vtimer_lookup(uint32_t uid);

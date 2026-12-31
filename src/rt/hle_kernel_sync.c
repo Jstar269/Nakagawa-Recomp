@@ -1149,7 +1149,7 @@ static uint32_t mbx_wait(CpuState *s, uint64_t end_time, uint64_t deadline, int 
                 remaining = (uint32_t)(deadline - now);
             }
             if (is_cb) sched_set_current_cb_wait(1);
-            sched_park_next_block(SR_PARK_MBX, end_time, deadline);
+            sched_park_next_block(SR_PARK_MBX, end_time, deadline != end_time ? deadline : 0u);
             if (toptr) timed_out = sched_block_on_timeout(uid, remaining);
             else sched_block_on(uid);
         }
@@ -1623,13 +1623,13 @@ typedef struct {
 } SemaWait;
 static void sema_wait_park(const SemaWait *w) {
     sched_park_next_block(SR_PARK_SEMA, w->end, w->order << 1 | (uint64_t)(w->blocked != 0));
-    sched_park_next_third(w->asked);
+    sched_park_next_third(w->asked != w->end ? w->asked : 0u);   /* 0: the same as `end` */
 }
 /* The block of a restored wait has ended: what it kept, and whether its time was up. */
 static int sema_wait_unpark(SemaWait *w, uint32_t toptr) {
     uint64_t words[SR_PARK_WORDS];
     const int timed_out = sched_finish_parked_block(toptr != 0u, words);
-    *w = (SemaWait){.end = words[0], .asked = words[2], .order = words[1] >> 1, .blocked = (int)(words[1] & 1u)};
+    *w = (SemaWait){.end = words[0], .asked = words[2] ? words[2] : words[0], .order = words[1] >> 1, .blocked = (int)(words[1] & 1u)};
     return timed_out;
 }
 
@@ -3167,7 +3167,7 @@ static uint32_t evf_wait(CpuState *s, uint64_t end, int restored) {
             }
             evf_waiter_begin(uid, outp, bits, mode, toptr, asked);
             sched_park_next_block(SR_PARK_EVF, end, (uint64_t)timeout_zero);
-            sched_park_next_third(asked);
+            sched_park_next_third(asked != end ? asked : 0u);
             if (toptr) timed_out = sched_block_on_timeout(uid, usec);
             else sched_block_on(uid);
         }

@@ -268,7 +268,7 @@ class PortEventTests(unittest.TestCase):
         release = mpeg.split("static void mpeg_release(Mpeg *ctx, const char *reason) {", 1)[1].split("\n}", 1)[0]
         self.assertIn("NK_PORT_EVENT(NK_PORT_MOVIE_DELETED, ctx->guestAddr,", release)
         for name, call in (
-            ("finish", 'if (s_mpeg[i].used) mpeg_release(&s_mpeg[i], "finish");'),
+            ("finish", 'if (s_mpeg[i].used) return mpeg_not_ready('),  # deletes none: a live movie refuses it
             ("delete", 'mpeg_release(ctx, "delete");'),
             ("create", 'mpeg_release(ctx, "re-create");'),
         ):

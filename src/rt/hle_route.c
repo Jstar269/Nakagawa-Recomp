@@ -2730,7 +2730,7 @@ static void ge_call_guest(CpuState *s, uint32_t fn, uint32_t a0, uint32_t a1, ui
     atomic_store_explicit(&sr_timeslice, 20000, memory_order_relaxed);
     uint32_t callback_fatal_target = 0u;
     int callback_fatal = hle_dispatch_guest_scoped(
-        s, fn, "GE guest callback", &callback_fatal_target);
+        s, fn, save.r[29], "GE guest callback", &callback_fatal_target);
     if (ge_log_on())
         fprintf(stderr, "GE_CALL_GUEST: fn=0x%08x returned, v0=0x%08x\n", fn, s->r[2]);
     memcpy(s, &save, sizeof(CpuState));

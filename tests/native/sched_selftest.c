@@ -245,7 +245,9 @@ int sr_aot_return_boundary_returns_into(const SrAotReturnBoundaryStack *stack, u
     (void)stack; (void)start; (void)end;
     return 0;
 }
-void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope) {
+void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope, uint32_t interrupted_sp,
+                                        uint32_t handler_sp) {
+    (void)interrupted_sp; (void)handler_sp;
     if (scope) memset(scope, 0, sizeof(*scope));
 }
 int sr_aot_return_boundary_scope_end(CpuState *s,

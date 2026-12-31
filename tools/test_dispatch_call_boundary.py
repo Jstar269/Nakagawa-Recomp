@@ -1859,17 +1859,28 @@ void sr_yield(CpuState *s) {
         SrAotReturnBoundaryStack parked = {0};
         const int busy = sr_aot_return_boundary_returns_into(NULL, 0x1030u, 0x1034u);
         sr_aot_return_boundary_stack_swap(&parked);
-        printf("PROBE_REGS busy=%d parked=%d other=%d\n", busy,
+        printf("PROBE_REGS links=%zu busy=%d parked=%d other=%d\n", parked.inline_calls.count, busy,
                sr_aot_return_boundary_returns_into(&parked, 0x1030u, 0x1034u),
                sr_aot_return_boundary_returns_into(NULL, 0x1030u, 0x1034u));
         sr_aot_return_boundary_stack_swap(&parked);
-        SrAotReturnBoundaryScope scope;
-        sr_aot_return_boundary_scope_begin(&scope);
-        scope.interrupted_sp = interrupted.r[29];
-        if (g_handler == 2) s->r[29] = 0x08300000u;  /* sched.c, SR_VBLANK_STACK_TOP */
+        SrAotReturnBoundaryScope scope, inner;
+        const int kind = g_handler;
         g_handler = 0;
+        if (kind == 2) s->r[29] = 0x08300000u;       /* sched.c, SR_VBLANK_STACK_TOP */
+        if (kind > 2) s->r[29] = PROBE_SP + 0x10000u;   /* a stack above the thread's */
+        sr_aot_return_boundary_scope_begin(&scope, interrupted.r[29], s->r[29]);
+        if (kind > 2) {   /* 0x100 further down there a callback or an interrupt comes */
+            const uint32_t outer = s->r[29] - 0x100u;
+            s->r[29] = kind == 3 ? outer : 0x08300000u;
+            sr_aot_return_boundary_scope_begin(&inner, outer, s->r[29]);
+            if (kind == 5) {   /* the inner one has ended, the outer one goes on */
+                if (sr_aot_return_boundary_scope_end(s, &inner, "inner handler")) exit(27);
+                s->r[29] = outer;
+            }
+        }
         s->r[31] = SR_HOST_RETURN_PC;
         dispatch_from_host(s, 0x1080u);
+        if (kind > 2 && kind != 5 && sr_aot_return_boundary_scope_end(s, &inner, "probe inner handler")) exit(26);
         if (sr_aot_return_boundary_scope_end(s, &scope, "probe handler")) exit(26);
         printf("PROBE_REGS handler=%u\n", s->r[2]);
         *s = interrupted;
@@ -1885,7 +1896,7 @@ void sr_yield(CpuState *s) {
         CpuState interrupted = *s;
         SrAotReturnBoundaryScope scope;
         if (g_stack_lane) sr_guest_lane_hold.held = 1;
-        else sr_aot_return_boundary_scope_begin(&scope);
+        else sr_aot_return_boundary_scope_begin(&scope, 0u, 0u);
         s->r[31] = SR_HOST_RETURN_PC;
         s->r[4] = PROBE_SP - 512u;
         dispatch_from_host(s, entry);
@@ -1938,7 +1949,7 @@ static void probe_body(void *arg) {
                 if (sr_aot_return_boundary_begin(&g_probe_state, PROBE_BASE + 8u, PROBE_BASE, 1u))
                     exit(25);
                 g_probe_state.r[29] -= 0x40u;
-                sr_aot_return_boundary_scope_begin(&scope);
+                sr_aot_return_boundary_scope_begin(&scope, 0u, 0u);
             }
             dispatch_from_host(&g_probe_state, g_probe_host_entry);
             if (g_probe_in_callback &&
@@ -3470,7 +3481,8 @@ class GeneratedCallDepthTests(unittest.TestCase):
         self._assert_mutant_fails(
             "a-switch-into-the-old-frame-always-restores", _a_load_above_the_entry_then_a_live_frame_tail(
                 head="switch"), (0,),
-            {"recomp.h": ("call->flags &= ~SR_BOUNDARY_SP_BACK;", "(void)0;")},
+            {"recomp.c": ("(boundary->flags & (SR_BOUNDARY_SP_SPLIT | SR_BOUNDARY_SP_OUT)) == SR_BOUNDARY_SP_SPLIT",
+                          "boundary->flags & SR_BOUNDARY_SP_SPLIT")},
             lambda r: r[0][0] == 0 and r[0][2]["v1"] == _PROBE_SP)
 
         # U1: generated code's check drops its `>= _sp_entry` part: F's record comes first.
@@ -4388,7 +4400,7 @@ class GeneratedCallDepthTests(unittest.TestCase):
             with scratch_dir.TemporaryDirectory(prefix="handler_") as tmp:
                 exe, output = _build_depth_probe(words, Path(tmp), codegen_args=omit)
                 self.assertIsNotNone(exe, output)
-                for interrupt in (1, 2):
+                for interrupt in (1, 2, 3, 4, 5):   # 3 and 4: a handler that another one interrupts; 5: after it
                     for deep in (0, 1):
                         with self.subTest(own=own, interrupt=interrupt, deep=deep):
                             rc, output, fields = _run_depth_probe(exe, deep, "handler", str(interrupt))
@@ -4403,19 +4415,65 @@ class GeneratedCallDepthTests(unittest.TestCase):
                                 self.assertIn("0x00001030", output)
                                 self.assertNotIn("INTERP_REJECT", output)
             if own:
-                bound = "return sp >= active_scope->interrupted_sp && sp <= guest_stack_top;"
-                keep = "sp <= guest_stack_top" if own < 0 else "sp >= active_scope->interrupted_sp"
+                bound = "else if (sp >= scope->interrupted_sp && sp <= scope->interrupted_top) return 1;"
+                keep = "sp <= scope->interrupted_top" if own < 0 else "sp >= scope->interrupted_sp"
                 self._assert_mutant_fails(
                     f"handler-stack-{own}-counts-as-interrupted", words, (1,),
-                    {"recomp.c": (bound, f"return {keep};")},
+                    {"recomp.c": (bound, f"else if ({keep}) return 1;")},
                     lambda r: r[0][0] == 1 and "AOT_RETURN_TARGET_MISMATCH" in r[0][1],
                     codegen_args=omit, mode=("handler", "2"))
+            else:
+                self._assert_mutant_fails(
+                    "an-inner-handler-hides-the-outer-one", words, (1,),
+                    {"recomp.c": ("scope; scope = scope->previous)", "scope; scope = NULL)")},
+                    lambda r: r[0][0] == 1 and "target-not-executable" in r[0][1],   # it ran F to its end
+                    codegen_args=omit, mode=("handler", "3"))
+                self._assert_mutant_fails(
+                    "an-ended-handler-forgets-the-outer-one", words, (1,),
+                    {"recomp.c": ("active_scope = scope->previous;", "active_scope = NULL;")},
+                    lambda r: r[0][0] == 1 and "AOT_RETURN_TARGET_MISMATCH" not in r[0][1],
+                    codegen_args=omit, mode=("handler", "5"))
             if own > 0:
                 self._assert_mutant_fails(
                     "unload-forgets-inline-return", words, (1,),
                     {"recomp.c": ("i < calls->count; i++", "i < 0u; i++")},
                     lambda r: r[0][0] == 0 and r[0][2]["busy"] == r[0][2]["parked"] == 0,
                     codegen_args=omit, mode=("handler", "1"))
+
+    def test_an_inline_call_ends_at_its_link_however_it_returns(self):
+        # A linked call that the interpreter runs inline, 1 or 1,000 times in a loop. Its record
+        # keeps the module that holds the link loaded, so it has to go when the call ends.
+        returns = {"jr": (_jr(_RA), _NOP), "j": (_j(0x1030), _NOP), "branch": (_beq(0, 0, 0x10A0, 0x1030), _NOP),
+                   "into the delay slot": (_j(0x102C), _NOP),
+                   "on another stack": (_jr(_RA), _addiu(_SP, _SP, -16)), "to read the PC": (),
+                   "past another call": (_jal(0x10B0), _NOP, _NOP, _NOP, _j(0x1030), _NOP)}
+        mutants = {"into the delay slot": ("end_inline_call(pc, s->r[29], inline_base, 0);", "(void)0;"),
+                   "past another call": ("} else if (transfer.taken) {", "} else if (transfer.taken && transfer.computed) {"),
+                   "on another stack": ("if (computed && !ends) ends = i;", "(void)computed;")}
+        for name, back in returns.items():
+            words = (
+                _jal(0x1080), _NOP, _addu(_S0, _RA, 0), _addiu(_SP, _SP, -32), _addu(17, _A0, 0),
+                _addu(_FP, _SP, 0), _NOP, _NOP, _NOP, _NOP,
+                _jal(0x10A0 if back else 0x1030), _NOP, _addiu(17, 17, -1), _beq(17, 0, 0x1034, 0x1028) | (1 << 26),
+                _addu(_SP, _FP, 0), _jal(0x1060), _NOP, _addu(_RA, _S0, 0), _addiu(_SP, _SP, 32),
+                _jr(_RA), _ori(_V0, 0, 7), _NOP, _NOP, _NOP,
+                _jr(_RA), _NOP, _jal(0x1008), _NOP, _jal(0x10A0), _NOP, _NOP, _NOP,
+                _jr(_RA), _ori(_V0, 0, 9), _NOP, _NOP, _NOP, _NOP, _NOP, _NOP, *(back or (_jr(_RA), _NOP)))
+            omit = ("--omit-aot=0x1008", "--omit-aot=0x10a0", *(("--omit-aot=0x10b0",) if len(back) > 2 else ()))
+            with scratch_dir.TemporaryDirectory(prefix="inline_") as tmp:
+                exe, output = _build_depth_probe(
+                    words, Path(tmp), codegen_args=omit)
+                self.assertIsNotNone(exe, output)
+                for calls in (1, 1000):
+                    with self.subTest(returns=name, calls=calls):
+                        rc, output, fields = _run_depth_probe(exe, calls, "handler", "1")
+                        self.assertEqual((rc, fields.get("handler"), fields.get("v0")), (0, 9, 7), output)
+                        self.assertEqual((fields["links"], fields["busy"]), (0, 0), output)
+            if name in mutants:
+                self._assert_mutant_fails(f"inline-call-stays-{name.replace(' ', '-')}", words, (1000,),
+                                          {"guest_interp.c": mutants[name]},
+                                          lambda r: r[0][0] == 0 and r[0][2]["links"] >= 1000,
+                                          codegen_args=omit, mode=("handler", "1"))
 
     def test_a_rethrow_never_leaves_a_callback(self):
         # The kernel runs M as a callback over a thread whose frame is F's size. The pad's
@@ -5650,12 +5708,40 @@ class GeneratedCallDepthTests(unittest.TestCase):
                     self.assertEqual((rc, fields.get("fatal"), fields.get("v0")), (0, 0, 1), output)
         self._assert_mutant_fails(
             "unchecked-link-forgotten", jump, (0,),
-            {"recomp.h": ("call->pc_read_link = link;", "call->pc_read_link = 0u;")},
+            {"recomp.c": ("if (!links_by_reading_pc(actual_target)) return 0;", "return 0;")},
             lambda r: r[0][0] == 0 and r[0][2]["v0"] == 1)
         self._assert_mutant_fails(
             "ordinary-pc-read-stops", read, (0,),
-            {"recomp.c": (" || actual_target != boundary->pc_read_link", "")},
+            {"recomp.c": ("if (!links_by_reading_pc(actual_target)) return 0;", "")},
             lambda r: r[0][2]["fatal"] == 1 and "AOT_RETURN_TARGET_MISMATCH" in r[0][1])
+
+    def test_a_return_to_the_first_of_two_pc_reads_stops_by_name(self):
+        # Failing before: only the last read was remembered, so the return to the first one ended the
+        # body as if it had gone back to the caller (v0 = 7).
+        for name, link in (("bal", lambda at: _regimm(_BAL, 0, at, at + 8)), ("jal", lambda at: _jal(at + 8))):
+            words = (
+                _i(0x05, _A0, 0, 24), _NOP,             # The other path calls 0x1010, so it is an entry.
+                _j(0x1010), _NOP,
+                _addu(_T0, _RA, 0),                     # 0x1010
+                link(0x1014), _NOP,
+                _i(0x05, _V0, 0, 8), _NOP,              # 0x101C: the first link; bne v0, zero, 0x1040
+                _addu(_A0, _RA, 0),
+                link(0x1028), _addiu(_V0, 0, 7),
+                _addu(_RA, _A0, 0),                     # 0x1030: the second link
+                _jr(_RA), _NOP, _NOP,                   # back to the first
+                _addu(_RA, _T0, 0), _jr(_RA), _NOP,     # 0x1040
+                *([_NOP] * 6),
+                _jal(0x1010), _NOP, _jr(_RA), _NOP,     # 0x1064
+            )
+            for omit in ((), ("--omit-aot=0x1010",)):
+                with self.subTest(name=name, interpreted=bool(omit)):
+                    _, [(rc, output, fields)] = self._probe(words, (0,), codegen_args=omit)
+                    if omit:  # The interpreter goes on at the link and stops at the host's return address.
+                        self.assertNotEqual(rc, 0, output)
+                        self.assertIn("SEMANTIC_BOUNDARY: target-not-executable", output)
+                    else:
+                        self.assertEqual(fields["fatal"], 1, output)
+                        self.assertIn("returned to PC read link 0x0000101c", output)
 
     def test_linked_branch_mutants_fail_for_their_semantic(self):
         # L1: codegen keeps the target a label (the bug): the leaf's return ends the
