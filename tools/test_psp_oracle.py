@@ -26802,7 +26802,7 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-mpeg-rest", "PSP-MPEG-REST-001", "MEASURED"),
             ("hle-io-trunc", "PSP-HLE-IO-TRUNC-001", "MEASURED"),
             ("safe-scalar", "PSP-SAFE-SCALAR-001", "MEASURED"),
-            ("rtc-zero", "PSP-RTC-ZERO-001", "NOT_RUN"),
+            ("rtc-zero", "PSP-RTC-ZERO-001", "MEASURED"),
             ("partition-place", "PSP-KERNEL-PARTITION-001", "MEASURED"),
             ("partition-frag", "PSP-KERNEL-PARTITION-002", "MEASURED"),
             ("partition-high-frag", "PSP-KERNEL-PARTITION-003", "MEASURED"),
