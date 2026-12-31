@@ -1259,13 +1259,13 @@ static PlayerUiAction game_options(NkUi *ui, const PlayerUiTitleModel *m, const 
         result = game_page(m, PLAYER_UI_GAME_DETAILS);
     if (m->previous_size[0]) {
         if (m->go_back && scr_row(ui, PLAYER_UI_ID_GAME_GO_BACK, p, NK_UI_STR(GAME_GO_BACK),
-                                  NK_UI_STR(GAME_PREVIOUS), NULL, room, SCR_LINK, 0, SCR_NONE))
+                                  NK_UI_STR(GAME_PREVIOUS), NULL, room, SCR_LINK, 0, SCR_CLOCK))
             result = action(PLAYER_UI_ACTION_REBUILD, m->title_index, (PlayerUiPrimaryAction)PLAYER_UI_GO_BACK);
         if (scr_row(ui, PLAYER_UI_ID_GAME_PREVIOUS, p,
                     m->remove_previous ? NK_UI_STR(GAME_REMOVE_PREVIOUS) : NK_UI_STR(GAME_PREVIOUS),
                     NULL, m->previous_size, room, SCR_VALUE,
                     m->remove_previous ? NK_UI_BUTTON_DANGER | NK_UI_BUTTON_NOT_DEFAULT | NK_UI_BUTTON_FINAL
-                                       : NK_UI_BUTTON_DISABLED, SCR_NONE))
+                                       : NK_UI_BUTTON_DISABLED, m->remove_previous ? SCR_BIN : SCR_CLOCK))
             result = action(PLAYER_UI_ACTION_REBUILD, m->title_index,
                             (PlayerUiPrimaryAction)PLAYER_UI_REMOVE_PREVIOUS);
     } else if (m->host == NK_HOST_ANDROID && !game->is_demo) {
@@ -1292,31 +1292,31 @@ static PlayerUiAction game_options(NkUi *ui, const PlayerUiTitleModel *m, const 
     bool cheats = !(m->missing_features & (NK_RUNTIME_CHEATS | NK_RUNTIME_CHOICES));
     if (m->cheats_shown && scr_row(ui, PLAYER_UI_ID_TITLE_CHEATS, p,
             cheats ? safe_text(m->cheats_label, NK_UI_STR(TITLE_CHEATS)) : NK_UI_STR(TITLE_CHEATS),
-            cheats ? NULL : update, NULL, room, SCR_LINK, cheats ? 0 : NK_UI_BUTTON_DISABLED, SCR_SPACE))
+            cheats ? NULL : update, NULL, room, SCR_LINK, cheats ? 0 : NK_UI_BUTTON_DISABLED, SCR_KEY))
         result = action(PLAYER_UI_ACTION_OPEN_CHEATS, m->title_index, PLAYER_UI_PRIMARY_NONE);
     /* Library settings stay editable for the other games. */
     if (m->missing_features & NK_RUNTIME_LANGUAGE)
         scr_row(ui, GAME_ID(72), p, NK_UI_STR(GAME_LANGUAGE), update, NULL, room, SCR_VALUE,
-                NK_UI_BUTTON_DISABLED, SCR_NONE);
+                NK_UI_BUTTON_DISABLED, SCR_GLOBE);
     if (m->missing_features & NK_RUNTIME_SECOND_STICK)
         scr_row(ui, GAME_ID(73), p, NK_UI_STR(CONTROLLER_SECOND_STICK_TITLE), update, NULL, room,
-                SCR_VALUE, NK_UI_BUTTON_DISABLED, SCR_NONE);
+                SCR_VALUE, NK_UI_BUTTON_DISABLED, SCR_PAD);
     if (m->missing_features & NK_RUNTIME_CROSS_PLAY)
         scr_row(ui, GAME_ID(74), p, NK_UI_STR(SETTINGS_CROSS_PLAY), update, NULL, room, SCR_VALUE,
-                NK_UI_BUTTON_DISABLED, SCR_NONE);
+                NK_UI_BUTTON_DISABLED, SCR_GLOBE);
     if (m->record_shown && (m->missing_features & NK_RUNTIME_RECORD))
         scr_row(ui, PLAYER_UI_ID_TITLE_RECORD, p, NK_UI_STR(TITLE_RECORD_HEADING), update, NULL,
-                room, SCR_VALUE, NK_UI_BUTTON_DISABLED, SCR_NONE);
+                room, SCR_VALUE, NK_UI_BUTTON_DISABLED, SCR_RECORD);
     if ((m->achievements_status || m->achievements_notice) &&
         scr_row(ui, PLAYER_UI_ID_GAME_ACHIEVEMENTS, p, NK_UI_STR(SETTINGS_ACHIEVEMENTS),
                 NULL, NULL, room, SCR_LINK, 0, SCR_CUP))
         result = game_page(m, PLAYER_UI_GAME_ACHIEVEMENTS);
     if ((game->picture || game->icon || game->cover) &&
         scr_row(ui, PLAYER_UI_ID_GAME_PICTURES, p, NK_UI_STR(GAME_VIEW_GALLERY),
-                NULL, NULL, room, SCR_LINK, 0, SCR_SPACE))
+                NULL, NULL, room, SCR_LINK, 0, SCR_PICTURE))
         result = game_page(m, PLAYER_UI_GAME_PICTURES);
     if (game->can_add_to_steam && scr_row(ui, PLAYER_UI_ID_TITLE_STEAM, p,
-            NK_UI_STR(TITLE_ADD_TO_STEAM), NULL, NULL, room, SCR_LINK, 0, SCR_SPACE))
+            NK_UI_STR(TITLE_ADD_TO_STEAM), NULL, NULL, room, SCR_LINK, 0, SCR_ADD))
         result = action(PLAYER_UI_ACTION_ADD_TO_STEAM, m->title_index, PLAYER_UI_PRIMARY_NONE);
     if (game->can_build_for_android && scr_row(ui, PLAYER_UI_ID_TITLE_ANDROID, p,
             NK_UI_STR(TITLE_DEVICES), NULL, NULL, room, SCR_LINK, 0, SCR_DEVICE))
@@ -1324,7 +1324,7 @@ static PlayerUiAction game_options(NkUi *ui, const PlayerUiTitleModel *m, const 
     if (scr_row(ui, PLAYER_UI_ID_GAME_COPY, p, NK_UI_STR(GAME_ABOUT), NULL, game->disc_id, room, SCR_LINK, 0, SCR_INFO))
         result = game_page(m, PLAYER_UI_GAME_COPY);
     if (game->can_remove && scr_row(ui, PLAYER_UI_ID_TITLE_REMOVE, p, NK_UI_STR(TITLE_REMOVE),
-            NULL, NULL, room, SCR_LINK, NK_UI_BUTTON_DANGER, SCR_SPACE))
+            NULL, NULL, room, SCR_LINK, NK_UI_BUTTON_DANGER, SCR_BIN))
         result = action(PLAYER_UI_ACTION_REMOVE_TITLE, m->title_index, PLAYER_UI_PRIMARY_NONE);
     return result;
 }

@@ -87,7 +87,8 @@ static inline void access_row(NkUi *ui, NkUiId id, const char *name, const char 
 typedef enum {
     SCR_NONE, SCR_BACK, SCR_NEXT, SCR_PLAY, SCR_MORE, SCR_FIND, SCR_ADD,
     SCR_SETTINGS, SCR_MENU, SCR_LIST, SCR_GRID, SCR_SORT, SCR_FILTER, SCR_BOX, SCR_INFO,
-    SCR_SOUND, SCR_MUTE, SCR_DEVICE, SCR_SAVE, SCR_PAD, SCR_CUP, SCR_GAMES, SCR_ACCESS, SCR_GLOBE, SCR_SPACE
+    SCR_SOUND, SCR_MUTE, SCR_DEVICE, SCR_SAVE, SCR_PAD, SCR_CUP, SCR_GAMES, SCR_ACCESS, SCR_GLOBE,
+    SCR_KEY, SCR_PICTURE, SCR_BIN, SCR_CLOCK, SCR_RECORD
 } ScrSymbol;
 
 NkUiTextStyle scr_type(int font, int size, uint32_t color);

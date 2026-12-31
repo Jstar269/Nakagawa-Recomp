@@ -476,7 +476,13 @@ static const NkUiShape signs[][14] = {
     [SCR_ACCESS] = {RING(12,4,3), QUAD(2,7,12,9,12,11,2,9), QUAD(12,9,22,7,22,9,12,11),
                     STROKE(11,9,2,6), QUAD(11,14,13,15,7,23,5,22), QUAD(11,15,13,14,19,22,17,23)},
     [SCR_GLOBE] = {RING(12,12,11), STROKE(2,11,20,2), QUAD(8,12,11,2,13,2,10,12),
-                   QUAD(8,12,10,12,13,22,11,22), QUAD(14,12,11,2,13,2,16,12), QUAD(14,12,16,12,13,22,11,22)}
+                   QUAD(8,12,10,12,13,22,11,22), QUAD(14,12,11,2,13,2,16,12), QUAD(14,12,16,12,13,22,11,22)},
+    [SCR_KEY] = {RING(7,12,5.5f), STROKE(12,11,11,2), STROKE(15.5f,12,2,5), STROKE(21,12,2,6)},
+    [SCR_PICTURE] = {FRAME(1,3,22,18), DOT(7,9), QUAD(4,18.5f,9.5f,12,12.5f,18.5f,4,18.5f),
+                     QUAD(9,18.5f,15.5f,9,20,18.5f,9,18.5f)},
+    [SCR_BIN] = {STROKE(3,5,18,2), STROKE(9,2,6,1.8f), FRAME(5,6,14,16), STROKE(9,10,1.8f,8), STROKE(13.2f,10,1.8f,8)},
+    [SCR_CLOCK] = {RING(12,12,11), STROKE(11,5,2,8), STROKE(11,11.5f,7,2)},
+    [SCR_RECORD] = {RING(12,12,11), {NK_UI_SHAPE_CIRCLE, 0, 0, 0, {12,12,5}}}
 };
 #undef FRAME
 #undef CHEVRON
@@ -493,10 +499,6 @@ NkUiShapeArt scr_symbol_art(ScrSymbol symbol) {
 
 void scr_symbol(NkUi *ui, NkUiId id, ScrSymbol symbol, float size, uint32_t color) {
     if (symbol == SCR_NONE) return;
-    if (symbol == SCR_SPACE) {
-        nk_ui_spacer(ui, id, sizing_fixed(size), sizing_fixed(1));
-        return;
-    }
     NkUiShapeArt art = scr_symbol_art(symbol);
     nk_ui_symbol(ui, id, &art, size, color);
 }
@@ -626,7 +628,8 @@ static bool row_to(NkUi *ui, NkUiId id, const NkUiPageSize *p, const char *label
     if (nk_ui_pressed(ui, id)) style.fill_rgba = theme->pressed;
     if (!nk_ui_begin_container(ui, id, &row, &style)) return false;
     if (active) nk_ui_focus_ring(ui, id, 7);
-    if (icon) scr_symbol(ui, nk_ui_child_id(id, 8), icon, 20, theme->accent_dark);
+    if (icon) scr_symbol(ui, nk_ui_child_id(id, 8), icon, 20,
+                         flags & (NK_UI_BUTTON_DANGER | NK_UI_BUTTON_DISABLED) ? name.rgba : theme->accent_dark);
     NkUiLayout column = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(room), sizing_fit(), em * .25f);
     if (nk_ui_begin_container(ui, nk_ui_child_id(id, 1), &column, NULL)) {
         nk_ui_text(ui, nk_ui_child_id(id, 2), nk_ui_text_break(ui, label, &name, room), &name);
