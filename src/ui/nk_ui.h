@@ -461,9 +461,12 @@ void nk_ui_push_event(NkUi *ui, const NkUiEvent *event);
    looked for input, or NK_UI_BUTTON_FINAL would date a press by a frame long past. */
 void nk_ui_input_read(NkUi *ui, double now_s);
 /* Drops every queued event, the input a screen's first frame held for its laid-out graph
-   included (nk_ui_end puts that back in the queue), a finger and a right stick push: a host
-   that stops passing events on never hears it let go. Called between frames. */
+   included (nk_ui_end puts that back in the queue), a click still held, a finger and a right
+   stick push. Called between frames. */
 void nk_ui_drop_input(NkUi *ui);
+/* nk_ui_drop_input for a host that stops passing events on, such as a pause menu that closes: it
+   never hears the mouse button let go, so the button counts as up from here on. */
+void nk_ui_stop_input(NkUi *ui);
 /* A pointer press activates nothing by itself: the release does, when it lands
    on the control the press landed on and the pointer scrolled nothing between.
    A press on a list a fling still moves only stops the list. A host calls this when its screen changes,
@@ -745,6 +748,12 @@ void nk_ui_set_layout_debug(NkUi *ui, bool enabled);
    this after nk_ui_end, so it does not turn the panel on again. */
 bool nk_ui_layout_debug(const NkUi *ui);
 NkUiId nk_ui_focused(const NkUi *ui);
+/* Whether the input of this frame moved the focus, also when it came back to the same control. */
+bool nk_ui_focus_moved(const NkUi *ui);
+/* Whether a press (a key, a button, a click or a tap) waits for the next frame to act. A host that
+   answers input itself draws that frame before it takes more: what Back, a shortcut or a page turn
+   shows does not have the control the press was made on. */
+bool nk_ui_press_waits(const NkUi *ui);
 /* Whether the mouse button or a finger is down. A page that scrolls a list by itself, to show
    the row that took the focus or to settle it, waits until this is false: under a held press the
    row would leave the pointer and lose its click, and a drag would be pulled back. Focus that
@@ -769,6 +778,13 @@ void nk_ui_last_frame_unseen(NkUi *ui);
    remembers, so the frame ends on the scope's default control. The control is
    brought into view, except on a page that is opening (nk_ui_open_page). */
 void nk_ui_focus(NkUi *ui, NkUiId id);
+/* nk_ui_focus on the page that is already shown: a press that still waits stays with the control
+   that had the focus. A page that opens uses nk_ui_focus, so the press is the new page's. */
+void nk_ui_focus_on_page(NkUi *ui, NkUiId id);
+/* Gives the presses that wait for control from[i] to control to[i], or drops them when that is 0:
+   the rows of a list moved, and a press is meant for what its row showed when it was made. Called
+   before the focus moves. */
+void nk_ui_move_presses(NkUi *ui, const NkUiId *from, const NkUiId *to, size_t count);
 /* nk_ui_focus for a page the player comes back to: the control they left it by, or the one
    they made there, is brought into view even while the page opens. */
 void nk_ui_focus_return(NkUi *ui, NkUiId id);

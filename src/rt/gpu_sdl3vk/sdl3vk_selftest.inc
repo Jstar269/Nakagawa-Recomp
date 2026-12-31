@@ -9254,6 +9254,21 @@ static int sdl3vk_capture_selftest_body(const char *root) {
         if (pick_device_index(cpu_only, 0u) != -1) {
             fprintf(stderr, "device pick: no candidate must pick none\n"); ok = 0;
         }
+        /* States set while recording (#4076): unasked, by driver and not by vendor; asked for, on every driver. */
+        static const struct { uint32_t driver; int most; } k_dyn[] = {
+            { VK_DRIVER_ID_NVIDIA_PROPRIETARY, 2 }, { VK_DRIVER_ID_MESA_LLVMPIPE, 2 }, { VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS, 1 },
+            { VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA, 0 }, { VK_DRIVER_ID_MESA_NVK, 0 }, { VK_DRIVER_ID_AMD_PROPRIETARY, 0 },
+            { VK_DRIVER_ID_MESA_RADV, 0 }, { VK_DRIVER_ID_QUALCOMM_PROPRIETARY, 0 }, { 0u /* not named */, 0 },
+        };
+        for (size_t i = 0; i < sizeof k_dyn / sizeof k_dyn[0]; i++) {
+            const uint32_t d = k_dyn[i].driver;
+            if (dynamic_state_most(NULL, d) == k_dyn[i].most && dynamic_state_most("1", d) == 2 &&
+                dynamic_state_most("depth", d) == 1 && dynamic_state_most("0", d) == 0) continue;
+            fprintf(stderr, "dynamic state: driver %u gets %d (want %d), with 1, depth and 0 asked for %d, %d and %d\n", (unsigned)d,
+                    dynamic_state_most(NULL, d), k_dyn[i].most, dynamic_state_most("1", d), dynamic_state_most("depth", d),
+                    dynamic_state_most("0", d));
+            ok = 0;
+        }
     }
     if (!ok) return 1;
 

@@ -1756,11 +1756,22 @@ class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
         self.assertEqual(events.count("SDL_WaitEventTimeout("), 1,
                          "the loop waits somewhere the pace does not set")
         render = _c_function_body(main, "player_frame_render")
-        self.assert_has(render, r"if \(player_run_pace\(run, 0u\)\.draw\)\s*"
-                                r"player_render_active_ui\(",
+        self.assert_has(render, r"if \(player_run_pace\(run, 0u\)\.draw && !player_ui_test_window_undrawn\(&run->ui_test\)\) \{"
+                                r"[^{}]*player_render_active_ui\(",
                         "the loop no longer skips the draw when the pace says not to draw")
         self.assertEqual(render.count("player_render_active_ui("), 1,
                          "the loop draws somewhere the pace does not gate")
+
+    def test_a_page_counts_as_seen_from_the_moment_it_is_shown(self) -> None:
+        """#6353: the frame's time is read right after the present, not after the work that follows it.
+        A press made meanwhile would count as made before the page was there."""
+        render = _c_function_body(_c_code("src/player/ui/player_ui_nk.c"), "player_ui_nk_render")
+        self.assert_has(render, r"if \(!player_ui_nk_present\(renderer\)\) \{[^{}]*(?:\{[^{}]*\}[^{}]*)*return false;\s*\}"
+                                r"\s*player->drawn_page = page_key;\s*player->drawn_ns = SDL_GetTicksNS\(\);",
+                        "the frame's time is no longer read right after the present")
+        seen = _c_function_body(_c_code("src/player/main.c"), "player_note_seen")
+        self.assertIn("player_ui_nk_drawn_page(next_ui, &shown_ns)", seen)
+        self.assertNotIn("SDL_GetTicks", seen, "a page's time is the frame's, not that of the work after it")
 
     def test_the_pause_menu_lets_the_display_sleep_while_it_is_open(self) -> None:
         gui = _c_code("src/rt/gui.c")
@@ -3876,7 +3887,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[0]["view"], "library")
         self.assertEqual(frames[1]["view"], "wizard")
         self.assertEqual(frames[1]["wizard_step"], "select_game")
-        self.assertEqual(frames[2]["picker"], "1")
+        self.assertEqual((frames[1]["picker"], frames[-1]["picker"]), ("0", "1"))
         self.assertNotEqual(frames[0]["pixels"], frames[1]["pixels"])
 
     def test_wizard_verify_buttons_report_a_title_not_saved(self) -> None:
@@ -4367,6 +4378,137 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("39", selected, "End reaches the last game")
         self.assertEqual(selected[-1], "0", "Home comes back to the first game")
         self.assertLess(selected.index("39"), len(selected) - 1)
+
+    def test_enter_just_before_another_page_or_game_opens_the_game_it_was_pressed_on(self) -> None:
+        """#6276: Enter on the second game, then Home, End or Page Down before the next frame. The second
+        game opens. Failing before: another one did, or none where the page turned."""
+        enter = ("KEY_RIGHT", "WAIT_MS=200", "WITH_NEXT", "KEY_RETURN")
+        click = (f"MOUSE_ON={0x10001}", "MOUSE_DOWN", "WAIT_MS=60", "WITH_NEXT", "MOUSE_UP")
+        for press, key, titles in ((enter, "KEY_HOME", 3), (enter, "KEY_END", 3), (enter, "KEY_END", 40),
+                                   (enter, "KEY_PAGEDOWN", 40), (click, "KEY_END", 40),
+                                   (click, "KEY_PAGEDOWN", 40), (click, "MOUSE_WHEEL=-1", 40),
+                                   (click, "KEY_ESCAPE", 40)):
+            with self.subTest(press[-1], after=key, titles=titles):
+                run = self.next_ui_run(
+                    "library", ("WAIT_LAID_OUT=5000", *press, key, "WAIT_MS=300", "WAIT_LAID_OUT=5000"),
+                    library_titles=titles)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                opened = [frame["selected_disc"] for frame in frames if frame["next_route"] == "2"]
+                self.assertEqual(set(opened), {"SCAL00001"}, run["stdout"])
+
+    def test_a_press_in_settings_just_before_back_starts_no_game(self) -> None:
+        """#6276: Settings over a playable game's page, then Confirm and Back before the next frame. Confirm
+        is Settings' own, and Back shows the game's page. Failing before: the game started."""
+        for confirm, back in (("KEY_RETURN", "KEY_ESCAPE"), ("PAD_SOUTH", "PAD_EAST")):
+            with self.subTest(confirm):
+                run = self.run_player(
+                    "ready", ("WAIT_PACKAGE_STATUS=OK,10000", "KEY_RETURN", "WAIT_MS=200", "WAIT_LAID_OUT=5000",
+                              "KEY_F1", "WAIT_MS=200", "WAIT_LAID_OUT=5000",
+                              "WITH_NEXT", confirm, back, "WAIT_MS=500"),
+                    post_build_ready=True, wait_background=True)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertIn("settings", {frame["view"] for frame in frames}, run["stdout"])
+                self.assertEqual({frame["launch_pending"] for frame in frames}, {"0"}, run["stdout"])
+                self.assertEqual((frames[-1]["view"], frames[-1]["next_route"]), ("library", "2"), run["stdout"])
+
+    def test_a_second_confirm_in_the_same_moment_acts_on_no_page_it_opened(self) -> None:
+        """#6276: two confirms before the next frame, on a playable game in the library. The first opens the
+        game's page. The player hasn't seen it yet, so the second starts nothing. The same with Back, then
+        Confirm, in Settings over that page. Failing before: the game started."""
+        opened = ("WAIT_PACKAGE_STATUS=OK,10000", "WAIT_LAID_OUT=5000")
+        settings = (*opened, "KEY_RETURN", "WAIT_MS=200", "WAIT_LAID_OUT=5000", "KEY_F1", "WAIT_MS=200",
+                    "WAIT_LAID_OUT=5000")
+        click = (f"MOUSE_ON={0x10000}", "MOUSE_DOWN", "WAIT_MS=60")
+        for before, press, then in ((opened, "KEY_RETURN", "KEY_RETURN"), (opened, "PAD_SOUTH", "PAD_SOUTH"),
+                                    ((*opened, *click), "MOUSE_UP", "KEY_RETURN"),
+                                    (settings, "KEY_ESCAPE", "KEY_RETURN"), (settings, "PAD_EAST", "PAD_SOUTH")):
+            with self.subTest(press=press, then=then):
+                run = self.run_player("ready", (*before, "WITH_NEXT", press, then, "WAIT_MS=500"),
+                                      post_build_ready=True, wait_background=True)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual({frame["launch_pending"] for frame in frames}, {"0"}, run["stdout"])
+                self.assertIn(frames[-1]["view"], ("library", "ready_library"))
+                self.assertEqual(frames[-1]["next_route"], "2", run["stdout"])
+
+    def test_a_press_while_nothing_is_drawn_does_nothing_later(self) -> None:
+        """#6276: the window is minimised over Settings, so nothing is drawn. Confirm, then Back: back in
+        view, the launcher shows the game's page and starts nothing. Failing before: the game started."""
+        for confirm, back in (("KEY_RETURN", "KEY_ESCAPE"), ("PAD_SOUTH", "PAD_EAST")):
+            with self.subTest(confirm):
+                run = self.run_player(
+                    "ready", ("WAIT_PACKAGE_STATUS=OK,10000", "KEY_RETURN", "WAIT_MS=200", "WAIT_LAID_OUT=5000",
+                              "KEY_F1", "WAIT_MS=200", "WAIT_LAID_OUT=5000", "WINDOW_AWAY", "WAIT_ONLY_MS=60",
+                              confirm, "WAIT_ONLY_MS=60", back, "WAIT_ONLY_MS=60", "WINDOW_RESTORED", "WAIT_MS=500"),
+                    post_build_ready=True, wait_background=True)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertIn("window minimized=1", run["stdout"])
+                self.assertEqual({frame["launch_pending"] for frame in frames}, {"0"}, run["stdout"])
+                self.assertIn(frames[-1]["view"], ("library", "ready_library"))
+                self.assertEqual(frames[-1]["next_route"], "2", run["stdout"])
+
+    def test_a_press_while_no_frame_can_be_shown_answers_nothing_unseen(self) -> None:
+        """#6276: the display refuses every frame. The first Enter answers the page still on the screen and
+        opens the game's page; no later one acts on that page until the player has seen it. Failing before:
+        the second Enter started the game."""
+        for confirm in ("KEY_RETURN", "PAD_SOUTH"):
+            with self.subTest(confirm):
+                run = self.run_player(
+                    "ready", ("WAIT_PACKAGE_STATUS=OK,10000", "WAIT_LAID_OUT=5000", "WAIT_MS=200",
+                                "PRESENT_FAILS=100000", confirm, "WAIT_MS=200", confirm, "WAIT_MS=200", confirm,
+                                "WAIT_MS=200", "PRESENT_FAILS=0", "WAIT_MS=500"),
+                    post_build_ready=True, wait_background=True)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertIn("frames are shown again", str(run["stderr"]))
+                self.assertEqual({frame["launch_pending"] for frame in frames}, {"0"}, run["stdout"])
+                self.assertEqual(frames[-1]["next_route"], "2", run["stdout"])
+
+    def test_a_move_no_frame_can_show_starts_nothing(self) -> None:
+        """#6276: the screen shows the game's page with the focus on Saves, and the display refuses every
+        frame after that. Left moves the focus to Play, which nobody sees, so a confirm does nothing until
+        a frame is shown. Failing before: the game started."""
+        for left, confirm in (("KEY_LEFT", "KEY_RETURN"), ("PAD_DPAD_LEFT", "PAD_SOUTH")):
+            with self.subTest(confirm):
+                run = self.run_player(
+                    "ready", ("WAIT_PACKAGE_STATUS=OK,10000", "KEY_RETURN", "WAIT_MS=200", "WAIT_LAID_OUT=5000",
+                              "KEY_RIGHT", "WAIT_MS=200", "PRESENT_FAILS=100000", left, "WAIT_MS=200", confirm,
+                              "WAIT_MS=200", "PRESENT_FAILS=0", "WAIT_MS=500"),
+                    post_build_ready=True, wait_background=True)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertIn("frames are shown again", str(run["stderr"]))
+                focus = [f for f, _ in itertools.groupby(frame["next_focus"] for frame in frames)]
+                self.assertEqual(focus[-2:], [str(0x2003), str(0x2002)])
+                self.assertEqual({frame["launch_pending"] for frame in frames}, {"0"}, run["stdout"])
+                self.assertEqual(frames[-1]["next_route"], "2", run["stdout"])
+
+    def test_a_click_that_lost_its_window_starts_nothing(self) -> None:
+        """#6276: the mouse button goes down on Play, the window is minimised and the button let go of beside
+        Play. Back in view, the pointer only passes over Play. Failing before: that started the game."""
+        run = self.run_player(
+            "ready", ("WAIT_PACKAGE_STATUS=OK,10000", "KEY_RETURN", "WAIT_MS=200", "WAIT_LAID_OUT=5000",
+                      f"MOUSE_ON={0x2002}", "MOUSE_DOWN", "WAIT_MS=100", "WINDOW_AWAY",
+                      "WAIT_ONLY_MS=60", "MOUSE_MOVE=640,300", "MOUSE_UP", "WAIT_ONLY_MS=60", "WINDOW_RESTORED",
+                      "WAIT_MS=200", f"MOUSE_ON={0x2002}", "WAIT_MS=300"),
+            post_build_ready=True, wait_background=True)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn("window minimized=1", run["stdout"])
+        self.assertEqual({frame["launch_pending"] for frame in frames}, {"0"}, run["stdout"])
+        self.assertEqual(frames[-1]["next_route"], "2", run["stdout"])
+
+    def test_a_device_that_never_rests_keeps_no_press_from_its_frame(self) -> None:
+        """#6276: a joystick whose axis has moved each time SDL looks. Enter still opens the game. Failing
+        before: the launcher took its events for ever, and the frame never came."""
+        run = self.next_ui_run("library", ("WAIT_LAID_OUT=5000", "JOY_PLUG=2", "WAIT_MS=200", "KEY_RETURN",
+                                           "WAIT_MS=300"), library_titles=3, timeout=60.0)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["next_route"], "2", run["stdout"])
 
     def test_the_launcher_lets_the_display_sleep(self) -> None:
         """#3750: SDL keeps the display awake from video start; the launcher, a menu that can
@@ -15717,6 +15859,31 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["view"], "problem_report")
 
+    def test_problem_report_that_fails_after_its_list_says_why(self) -> None:
+        """#6191: the tool prints the report's files, then can't give the ZIP its name. The page shows the
+        reason, which stands after the list. Failing before: only the command to run by hand."""
+        with tempfile.TemporaryDirectory(prefix="nk-report-test-") as tmp:
+            tools = Path(tmp) / "install" / "tools"
+            tools.mkdir(parents=True)
+            (tools / "nk_cli.py").write_text(
+                "import json, sys\n"
+                "files = [{'name': f'settings/file-{i:02d}.json', 'bytes': 10} for i in range(40)]\n"
+                "print(json.dumps({'path': None if '--preview' in sys.argv else 'x.zip', 'files': files}, indent=2),"
+                " flush=True)\n"
+                "if '--preview' not in sys.argv:\n"
+                "    sys.exit('Report error: The report could not be written: in use.\\nAn unfinished file was left.')\n",
+                encoding="utf-8")
+            run = self.next_ui_run(
+                "problem-report", ("WAIT_REPORT=2|6,60000", "KEY_RETURN", "WAIT_REPORT=5|6,60000"),
+                env_extra={"NK_INSTALL_ROOT": str(tools.parent), "NK_UI_TEST_REPORT_DATA_ROOT": tmp})
+        stdout = run["stdout"]
+        assert isinstance(stdout, str)
+        steps, _ = self.problem_report_steps(stdout)
+        if steps[-1]["problem_report"] == "6":
+            self.skipTest("no Python interpreter on this host, so the page shows the command")
+        self.assertIn("[PLAYER_UI_TEST] problem_report_message=The report could not be written: in use. Run this",
+                      stdout)
+
     def test_android_settings_open_what_works_there(self) -> None:
         """#5924: with the host set to Android, Settings' Third-party notices opens the notices, as
         About does, and Problem report copies the log's newest lines without starting a report.
@@ -18360,7 +18527,7 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         self.assertEqual(frames[1]["view"], "wizard")
         self.assertEqual(frames[1]["wizard_step"], "select_game")
-        self.assertEqual(frames[2]["picker"], "1",
+        self.assertEqual((frames[1]["picker"], frames[-1]["picker"]), ("0", "1"),
                          "Choose a disc image is the focused action on Select game")
 
         # Return or South again does not stop the copy it started (#5594): Escape does, and
@@ -18850,6 +19017,25 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[-1]["next_focus"], self.TITLE_PRIMARY,
                          "PLAY has focus once the package check turns it on")
 
+    def test_enter_during_the_package_check_waits_for_play(self) -> None:
+        """#6276: Enter while the page says that the game's build is checked starts the game once the
+        check ends, and not when the focus left the button first, also when it came back at once. Failing
+        before: it opened Saves."""
+        for name, keys, launches in (("stays", (), True), ("moves", ("KEY_RIGHT", "WAIT_MS=100"), False),
+                                     ("comes back", ("WITH_NEXT", "KEY_RIGHT", "KEY_LEFT", "WAIT_MS=100"), False)):
+            with self.subTest(name):
+                run = self.run_player(
+                    "ready", ("WAIT_ONLY_MS=300", "KEY_RETURN", "WAIT_ONLY_MS=200", "KEY_RETURN",
+                              "WAIT_ONLY_MS=100", *keys, "WAIT_MS=4000"),
+                    post_build_ready=True, wait_background=True,
+                    env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "1500"},
+                )
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual("1" in {frame["launch_pending"] for frame in frames}, launches, run["stdout"])
+                if not launches:
+                    self.assertEqual(frames[-1]["next_route"], "2", "the game's page is still open")
+
     def test_title_disables_play_while_another_package_rebuilds(self) -> None:
         """#4328: exercise the title adapter with Authentic ready while Ace builds."""
         run = self.run_player(
@@ -19015,16 +19201,20 @@ class NativePlayerUiTests(unittest.TestCase):
     QUEUE_PAGE_NEXT = str(0x4A05)
 
     def paused_queue_run(self, titles: int, *presses: int | str,
-                         gone: tuple[int, ...] = ()) -> tuple[list[dict[str, str]], list[str]]:
+                         gone: tuple[int, ...] = (),
+                         together: tuple[str, str] | None = None) -> tuple[list[dict[str, str]], list[str]]:
         """Opens the queue page over a paused queue of `titles` games and plays the presses: a
         control's id is a click on it, a string a key or pad token. Returns the page's frames and
         the last frame of the run, and the text of each page drawn. A game in `gone` was queued
-        from an image that has since left the library, so the page doesn't show it."""
+        from an image that has since left the library, so the page doesn't show it. `together`:
+        two keys in the frame right after the last press."""
         events: list[str] = ["WAIT_LAID_OUT=5000"]
         for press in (0x4A01, *presses):
             events += ([f"MOUSE_ON={press}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP"]
                        if isinstance(press, int) else [press])
             events += ["WAIT_MS=200", "WAIT_LAID_OUT=5000"]
+        if together:
+            events[-2:] = ["WITH_NEXT", *together, "WAIT_MS=200", "WAIT_LAID_OUT=5000"]
         queue = {"format": "nakagawa-rebuild-queue", "schema_version": 4, "titles": [
             {"disc_id": f"SCAL{index:05d}", "kind": "build", "state": "pending",
              **({"image": "0000000000000001"} if index in gone else {})}
@@ -19064,6 +19254,19 @@ class NativePlayerUiTests(unittest.TestCase):
                 frames, texts = self.paused_queue_run(5, int(self.QUEUE_PAGE_NEXT), confirm)
                 self.assertEqual(self.queue_order(texts[-1]), [0, 1, 2, 3])
                 self.assertEqual(frames[-1]["next_focus"], self.QUEUE_PAGE_NEXT)
+
+    def test_queue_press_stays_with_the_game_whose_button_it_was(self) -> None:
+        """#6276: the next presses can come before the page has drawn the change. A second confirm does
+        nothing then, on Remove or on Later, also when an arrow follows it. Failing before: it took the
+        next game out too."""
+        for name, titles, button, keys, order in (
+                ("remove, then Left", 2, 0x4A30, ("KEY_RETURN", "KEY_LEFT"), [1]),
+                ("remove twice", 3, 0x4A30, ("KEY_RETURN", "KEY_RETURN"), [1, 2]),
+                ("remove twice, pad", 3, 0x4A30, ("PAD_SOUTH", "PAD_SOUTH"), [1, 2]),
+                ("later twice", 3, 0x4A20, ("KEY_RETURN", "KEY_LEFT"), [1, 0, 2])):
+            with self.subTest(name):
+                _, texts = self.paused_queue_run(titles, button, together=keys)
+                self.assertEqual(self.queue_order(texts[-1]), order)
 
     def test_queue_page_opens_on_back_and_ends_a_removal_there(self) -> None:
         """#5910: the queue page opens on Back, which changes nothing, and so does the last game
@@ -21901,13 +22104,12 @@ class NativePlayerUiTests(unittest.TestCase):
                                  "Enter on the switch turned 60 FPS game logic on")
 
     def test_next_ui_play_mode_step_in_a_frame_with_a_later_move(self) -> None:
-        """#4268. A click on Play mode and a move away taken in the same frame: the mode
-        steps, focus stays where the move took it, and the next Enter opens Enhanced
-        options instead of stepping the mode again."""
-        # Enter steps Ace to Library default, which brings the Fonts card the frame after. A
-        # press on Play mode in that frame registers the card's buttons before their first
-        # layout, so nk_ui_begin holds the release one frame and takes it with the Down
-        # that follows: release and move share a frame. At 150 % text Play mode overlaps
+        """#4268. A click on Play mode and a move away right behind it: the mode steps, focus
+        stays where the move took it, and the next Enter opens Enhanced options instead of
+        stepping the mode again."""
+        # Enter steps Ace to Library default, which brings the Fonts card the frame after. The
+        # click comes once that is on the screen, and its step in a frame of its own before
+        # the Down is taken (#6276). At 150 % text Play mode overlaps
         # (700, 616) in both layouts, and Enhanced options sits below it; Right finds
         # nothing beside Play mode while its label reads Library default. No package of its
         # own, so Play mode stays in the ENHANCEMENTS card (with one it sits beside PLAY).
@@ -21923,8 +22125,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual([mode for _, mode in self.play_badges(run, "TEST00006")],
                          ["Ace", "Library default", "Authentic"],
                          "Enter and the click each stepped the mode; the last Enter did not")
-        # The badge shows a step in the frame after it. The click's step must show after the
-        # Down's frame, so the release was held and taken with the Down.
+        # The badge shows a step in the frame after it.
         step = 0
         down = events.index("MOUSE_UP") + 2  # script_step counts steps from 1
         for line in str(run["stdout"]).splitlines():
@@ -21933,7 +22134,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 step = int(frame.group(1))
             elif "disc=TEST00006 badge=none chosen=Authentic" in line:
                 break
-        self.assertEqual(step, down, "the click's release and the Down share one frame")
+        self.assertEqual(step, down - 1, "the click steps the mode before the Down is taken")
         trail = self.focus_trail(run)
         self.assertIn(self.TITLE_PLAY_OPTIONS, trail, trail)
         moved = trail.index(self.TITLE_PLAY_OPTIONS)
