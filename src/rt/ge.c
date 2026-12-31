@@ -11183,7 +11183,7 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
         /* A draw observer may stop the run before a draw command: nothing of it has run. */
         if (s_draw_observer && ge_draw_observed(op, addr, list_addr)) return addr;
         if (trace_walk)
-            fprintf(stderr, "GE walk pc=0x%08" PRIx32 " op=0x%08" PRIx32 " depth=%d signal_depth=%u\n",
+            fprintf(stderr, "GE walk pc=0x%08" PRIx32 " op=0x%08" PRIx32 " depth=%d signal_depth=%" PRIu32 "\n",
                     addr, op, s_sp - s_hw_floor, s_sig_sp);
         addr+=4;
         uint32_t cmd=op>>24, data=op&0xFFFFFF;
