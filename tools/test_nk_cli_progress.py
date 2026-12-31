@@ -2192,6 +2192,10 @@ class NkCliVramTests(unittest.TestCase):
         struct.pack_into("<H", image, 112 ^ 0x2040, 0x7F00)
         struct.pack_into("<H", image, 112, 0xFF00)
         add("depth", 112, 1, 1, 1, "DEPTH16", [(127, 127, 127, 255)], kind="depth")
+        # PSP-GE-DEPTHMAP-001 puts 8888 pixel 16 at offset 0x2000.
+        struct.pack_into("<H", image, 0x2000, 0xAB00)
+        add("depth8888", 32, 1, 1, 1, "DEPTH16", [(171, 171, 171, 255)], kind="depth")
+        surfaces[-1]["depth_8888"] = True
         palette_hex = palette.hex()
         surfaces.append({
             "name": "clut_preview", "kind": "palette", "addr": "0x04000000",
@@ -2345,7 +2349,8 @@ class NkCliVramTests(unittest.TestCase):
         header = source.index('"\\"depth_buffer\\":{')
         self.assertIn('\\"width\\":480,', source[header:header + 120])
         call = source.index('"depth_buffer", "depth",')
-        self.assertIn("ge.zbp, 480u, 272u,", source[call:call + 120])
+        self.assertIn("depth_addr = ge_vram_view_fold(ge.zbp)", source)
+        self.assertIn("depth_addr, 480u, 272u,", source[call:call + 120])
 
     def test_vram_capture_is_gated_on_a_presented_frame(self) -> None:
         # #3650: the presenter can decline a frame after every check the display makes, so a

@@ -187,7 +187,7 @@ typedef struct FbdRegion {
     int kind;
     uint32_t base;       /* guest address */
     uint32_t stride;     /* pixels per row */
-    uint32_t fmt;        /* colour: GE pixel format 0-3; transfer: bytes per pixel */
+    uint32_t fmt;        /* colour: GE format; depth: 3 for 8888, else 0; transfer: bytes per pixel */
     uint32_t need_w, need_h;   /* the extent the prefix's draws can write (scissor, transfer) */
     uint32_t width, rows;      /* the extent compared (fbd_finalize) */
 } FbdRegion;
@@ -365,16 +365,16 @@ static int fbd_observer(void *ctx, unsigned long index, uint32_t op, uint32_t cm
         /* over the depth buffer's columns: ge.c writes a column past zbw into a later row's
          * word (zbuf_write_px, PSP-GE-RASTER-004), so a draw on the last rows compared here can
          * also write words below them, which this region does not compare */
-        fbd_add_region(run, FBD_KIND_DEPTH, fbd_depth_base(st), depth_stride, 0u,
+        fbd_add_region(run, FBD_KIND_DEPTH, fbd_depth_base(st), depth_stride, st->fbfmt == 3u ? 3u : 0u,
                        depth_stride < need_w ? depth_stride : need_w, need_h);
     if (st->blend_enable && !st->clear) run->blended = 1;
     return 0;
 }
 
-/* Depth sits in VRAM with the 0x2040 address swizzle ge.c's ge_zbuf_guest_address applies. */
+/* For depth, fmt identifies the picture layout. The words are always 16 bits. */
 static uint32_t fbd_addr(const FbdRegion *r, uint32_t x, uint32_t y) {
     uint32_t addr = r->base + (y * r->stride + x) * fbd_bpp(r);
-    return r->kind == FBD_KIND_DEPTH ? addr ^ 0x2040u : addr;
+    return r->kind == FBD_KIND_DEPTH ? ge_zbuf_guest_address(addr, r->fmt == 3u) : addr;
 }
 
 /* A pixel as a guest access to its address sees it. Colour pixels and transfer rows reach
@@ -899,6 +899,7 @@ static int fbd_self_check(void) {
     uint32_t diff;
 #define FBD_EXPECT(cond, what) \
     do { if (!(cond)) { fails++; fprintf(stderr, "FAIL %s\n", what); } } while (0)
+    FBD_EXPECT(fbd_addr(&depth, 16, 0) == 0x2060u, "16-bit picture depth (PSP-GE-DEPTHMAP-001)");
     FBD_EXPECT(fbd_classify(&c8888, 0xFF102030u, 0xFF121E31u, 1, &diff) == 1 && diff == 2,
                "8888: 2 LSB per channel after a blended draw is blend-2lsb");
     FBD_EXPECT(fbd_classify(&c8888, 0xFF102030u, 0xFF132030u, 1, &diff) == 0 && diff == 3,
@@ -966,6 +967,7 @@ static int fbd_self_check(void) {
                    run.regions[0].stride == draws[i].color_stride &&
                    run.regions[1].kind == FBD_KIND_DEPTH &&
                    run.regions[1].stride == draws[i].depth_stride &&
+                   fbd_addr(&run.regions[1], 16, 0) == 0x04002000u &&   /* PSP-GE-DEPTHMAP-001 */
                    run.regions[1].need_w == draws[i].depth_w, what);
         s_fbd_current = (unsigned long)-1;
     }

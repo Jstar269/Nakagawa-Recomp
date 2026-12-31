@@ -472,7 +472,8 @@ typedef struct { int x0, y0, x1, y1; } SnapRect;   /* guest pixels, half-open; x
 /* shared depth buffer, keyed by guest zbuf placement */
 typedef struct {
     int used;
-    uint32_t zba, zstride;                 /* key: zbp & 0x1FFFFF, stride */
+    uint32_t zba, zstride;
+    int depth_8888;                        /* key: zbp & 0x1FFFFF, stride, picture layout */
     uint32_t first, end;                   /* the guest bytes it covers, [first, end), set with the key:
                                             * every CPU access to VRAM is compared with them (#4664) */
     VkImage img; VkDeviceMemory mem; VkImageView view;
@@ -756,9 +757,8 @@ static int target_drawn_hit(const Target *t, uint64_t off0, uint64_t off1) {
     return !t->drawn.n;
 }
 
-/* The VRAM offsets [*lo, *hi) that hold the depth pixels `r` of `d`, empty for none. The CPU sees a depth
- * value 0x2040 away from its place (ge.c ge_zbuf_guest_address), inside the same 16 KiB, so rows count by
- * whole blocks of that size. */
+/* The VRAM offsets [*lo, *hi) that hold the depth pixels `r` of `d`, empty for none. Both depth layouts
+ * keep a word in the same 16 KiB block, so count rows by whole blocks. */
 static void depth_guest_span(const DepthEnt *d, const SnapRect *r, uint64_t *lo, uint64_t *hi) {
     const uint64_t row = (uint64_t)d->zstride * 2u, block = 0x3FFFu;
     *lo = *hi = 0;
@@ -6212,11 +6212,15 @@ static void depth_guest_rewritten(const DepthEnt *by, uint32_t first, uint32_t b
         if (&s_deps[i] != by) depth_note_moved(&s_deps[i], first, bytes);
 }
 
-/* ge.c wrote its depth of the surface (base, stride) to the guest bytes [first, first + bytes). The image
- * of that surface is the one ge.c's copy came from; every other depth image over them no longer matches. */
-static void hook_depth_written(uint32_t base, uint32_t stride, uint32_t first, uint32_t bytes) {
+static int depth_matches(const DepthEnt *d, uint32_t zba, uint32_t stride, int depth_8888) {
+    return d && d->used && d->zba == zba && d->zstride == stride && d->depth_8888 == depth_8888;
+}
+
+/* ge.c wrote its depth to VRAM. Every other depth image over those bytes may now be stale. */
+static void hook_depth_written(uint32_t base, uint32_t stride, int depth_8888, uint32_t first, uint32_t bytes) {
     for (int i = 0; s_ready && i < MAX_DEP; i++)
-        if (s_deps[i].zba != vram_off(base) || s_deps[i].zstride != stride) depth_note_moved(&s_deps[i], first, bytes);
+        if (!depth_matches(&s_deps[i], vram_off(base), stride, depth_8888))
+            depth_note_moved(&s_deps[i], first, bytes);
 }
 
 /* Bring the image's stale rows up to date from s_zbuf: every row for a surface just made, whose
@@ -6318,17 +6322,16 @@ static int depth_to_cpu(DepthEnt *d) {
 
 static int vram_read_meets_drawn(const Target *t, uint64_t off0, uint64_t off1);
 
-/* Whether depth newer than everything `t` drew was drawn over the pixels `t` drew. The CPU sees depth 0x2040
- * from its place, 32 pixels and 8 KiB aside in the same 16 KiB (ge_zbuf_guest_address): with a row of 1024 bytes
- * a box counts by 64 columns and 16 rows, with any other row by whole blocks (depth_guest_span). A box no
- * longer kept counts as drawn over. */
+/* Whether depth newer than everything `t` drew was drawn over the pixels `t` drew. For aligned
+ * 1024-byte rows the 16-bit layout moves pixels within 64 columns and 16 rows. The 8888
+ * rotation can reach any column, so count whole blocks. A lost box counts as drawn over. */
 static int depth_drawn_over(const DepthEnt *d, const Target *t) {
     const uint64_t row = (uint64_t)d->zstride * 2u;
     if (d->last_lost > t->cseq) return 1;
     for (int i = 0; i < DEPTH_BOXES; i++) {
         const SnapRect *b = &d->last[i].box;
         if (d->last[i].seq <= t->cseq) continue;
-        if (row != 1024u || (d->zba & 0x3FFFu)) {
+        if (d->depth_8888 || row != 1024u || (d->zba & 0x3FFFu)) {
             uint64_t lo, hi;
             depth_guest_span(d, b, &lo, &hi);
             if (vram_read_meets_drawn(t, lo, hi)) return 1;
@@ -6404,7 +6407,7 @@ static int depth_readback_rows(DepthEnt *d, int y0, int y1, int cause, uint32_t 
         const uint32_t x1 = (uint32_t)d->owed[y].x1 < width ? (uint32_t)d->owed[y].x1 : width;
         for (uint32_t x = (uint32_t)d->owed[y].x0; x < x1; x++) {
             uint32_t linear = ((uint32_t)y * d->zstride + x) * 2u;
-            uint32_t addr = 0x04000000u + ((d->zba + linear) ^ 0x2040u);
+            uint32_t addr = ge_zbuf_guest_address(0x04000000u + d->zba + linear, d->depth_8888);
             uint16_t value = depth_texel(s_xfer_map, (size_t)(y - y0) * readback_row_step() * SCL_W +
                                                      (size_t)x * (size_t)s_scale);
             if (!sr_inrange_n(addr, 2u)) return 0;
@@ -6444,7 +6447,7 @@ static int depth_readback_for(DepthEnt *d, int cause) {
     return depth_readback_rows(d, 0, FB_H, cause, 0u);
 }
 
-/* The rows of `d` that a VRAM access inside its span can touch. The GE's address XOR keeps every
+/* The rows of `d` that a VRAM access inside its span can touch. Each depth layout keeps every
  * 16 KiB-aligned block of VRAM in itself, so they are the rows in the blocks around the access. */
 static void depth_access_rows(const DepthEnt *d, uint32_t addr, uint32_t bytes, int *y0, int *y1) {
     const uint64_t base = 0x04000000u + (uint64_t)d->zba, row = (uint64_t)d->zstride * 2u;
@@ -6488,7 +6491,7 @@ static int depth_finish_under_software(DepthEnt *own) {
     uint32_t first, end;
     DepthEnt *order[MAX_DEP];
     int n = 0, others = 0;
-    if (!ge_zbuf_guest_span_bounds(0x04000000u + vram_off(s_ge->zbp), stride, &first, &end)) return 1;
+    if (!ge_zbuf_guest_span_bounds(0x04000000u + vram_off(s_ge->zbp), stride, s_ge->fbfmt == 3u, &first, &end)) return 1;
     if (own && !depth_all_stale(own) && !ge_zbuf_materialize_current()) return 0;
     for (int i = 0; i < MAX_DEP; i++) {
         DepthEnt *d = &s_deps[i];
@@ -6576,11 +6579,18 @@ static void depth_slots_release(void) {
 }
 
 static DepthEnt *depth_acquire(uint32_t zba, uint32_t zstride) {
-    for (int i = 0; i < MAX_DEP; i++)
-        if (s_deps[i].used && s_deps[i].zba == zba && s_deps[i].zstride == zstride) {
-            if (s_deps[i].cpu_dirty && !depth_from_cpu(&s_deps[i])) return NULL;
-            return &s_deps[i];
+    const int depth_8888 = s_ge->fbfmt == 3u;
+    for (int i = 0; i < MAX_DEP; i++) {
+        DepthEnt *d = &s_deps[i];
+        if (!d->used || d->zba != zba || d->zstride != zstride) continue;
+        if (d->depth_8888 != depth_8888) {
+            /* Write the old layout before loading these same bytes in the new order. */
+            if (!submit_pending() || !depth_readback_for(d, DEPTH_RB_REST) || !depth_slot_free(d)) return NULL;
+            break;
         }
+        if (d->cpu_dirty && !depth_from_cpu(d)) return NULL;
+        return d;
+    }
     DepthEnt *d = NULL;
     for (int i = 0; i < MAX_DEP; i++) if (!s_deps[i].used) { d = &s_deps[i]; break; }
     if (!d) {   /* evict slot 0 */
@@ -6600,6 +6610,7 @@ static DepthEnt *depth_acquire(uint32_t zba, uint32_t zstride) {
      * frees what was made, and no later lookup finds an unseeded image. The stride is set first,
      * as depth_from_cpu reads it. */
     d->zstride = zstride;
+    d->depth_8888 = depth_8888;
     ImageFail made;
     if (!make_image_quiet(SCL_W, SCL_H, 1u, s_depth_fmt,
                           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
@@ -6612,13 +6623,11 @@ static DepthEnt *depth_acquire(uint32_t zba, uint32_t zstride) {
     d->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (s_twin && !twin_depth_make(d)) { twin_depth_free(d); twin_off_for_run("a depth buffer's twin"); }
     uint32_t first, end;
-    if (!ge_zbuf_guest_span_bounds(0x04000000u + zba, zstride, &first, &end)) goto fail;
+    if (!ge_zbuf_guest_span_bounds(0x04000000u + zba, zstride, depth_8888, &first, &end)) goto fail;
     if (__builtin_expect(g_sr_vram_read_pending, 0)) {
         sr_ge_vram_read_prepare(first, end - first);
-        if (!ge_zbuf_prepare_current()) goto fail;
-        s_zbuf = ge_zbuf_ptr();
-        if (!s_zbuf) goto fail;
     }
+    if (!(s_zbuf = ge_zbuf_ptr())) goto fail;
     /* initialize from the (CPU) software z-buffer once — games clear depth before use,
      * this just avoids garbage on the very first frame */
     if (!depth_from_cpu(d)) goto fail;
@@ -6756,7 +6765,7 @@ static int depth_before_colour(const VramBox *b) {
 static int colour_before_depth(uint32_t zba, uint32_t stride) {
     for (int i = 0; i < MAX_DEP; i++) {
         DepthEnt *d = &s_deps[i];
-        if (!d->used || d->zba != zba || d->zstride != stride) continue;
+        if (!depth_matches(d, zba, stride, s_ge->fbfmt == 3u)) continue;
         const uint32_t lo = d->first - 0x04000000u, hi = d->end - 0x04000000u;
         if (!depth_before_span(d->first, hi - lo, d)) return 0;
         if (s_nbatch && s_cur && s_cur->fba < hi && lo < s_cur->fba + tgt_span_bytes(s_cur) &&
@@ -6801,12 +6810,12 @@ static int begin_target(void) {
     } else {
         /* Even an unused attachment can need a reload. */
         for (int i = 0; i < MAX_DEP; i++)
-            if (s_deps[i].used && s_deps[i].cpu_dirty && s_deps[i].zba == zba && s_deps[i].zstride == zstride &&
+            if (s_deps[i].cpu_dirty && depth_matches(&s_deps[i], zba, zstride, s_ge->fbfmt == 3u) &&
                 !depth_finish_partial(s_deps[i].first, s_deps[i].end - s_deps[i].first, &s_deps[i])) return 0;
     }
     if (s_cur && s_cur->used && s_cur->fba == fba &&
         s_cur->fmt == (s_ge->fbfmt & 3) && s_cur->stride == stride && s_cur->gpu_valid &&
-        s_cur->dep && s_cur->dep->zba == zba && s_cur->dep->zstride == zstride) {
+        depth_matches(s_cur->dep, zba, zstride, s_ge->fbfmt == 3u)) {
         if (!target_sync_cpu_writes(s_cur)) return 0;
         if (!ge_zbuf_prepare_current()) return 0;
         s_zbuf = ge_zbuf_ptr();
@@ -10406,7 +10415,7 @@ static int vram_read_meets_queued(uint64_t off0, uint64_t off1, uint32_t addr, u
 /* The box of guest VRAM that the box `b` of depth takes, as the CPU sees it (depth_drawn_over). */
 static VramBox depth_vram_box(const DepthEnt *d, const SnapRect *b) {
     const uint64_t row = (uint64_t)d->zstride * 2u;
-    if (row == 1024u && !(d->zba & 0x3FFFu))
+    if (!d->depth_8888 && row == 1024u && !(d->zba & 0x3FFFu))
         return (VramBox){ d->zba, row, 2u, b->x0 & ~63, b->y0 & ~15, (b->x1 + 63) & ~63, (b->y1 + 15) & ~15 };
     uint64_t lo, hi;
     depth_guest_span(d, b, &lo, &hi);
@@ -12156,9 +12165,9 @@ static int software_fallback_handover(int reason, int cause) {
         return software_fallback_refused("a target in main RAM could not be written back to guest memory");
     const uint32_t zba=vram_off(s_ge->zbp);
     const uint32_t zs=s_ge->zbw?s_ge->zbw:(s_ge->fbw?s_ge->fbw:512);
-    DepthEnt *d=t&&t->dep&&t->dep->zba==zba&&t->dep->zstride==zs?t->dep:NULL;
-    for(int i=0;!d&&i<MAX_DEP;i++)
-        if(s_deps[i].used&&s_deps[i].zba==zba&&s_deps[i].zstride==zs) d=&s_deps[i];
+    DepthEnt *d = NULL;
+    for (int i = 0; !d && i < MAX_DEP; i++)
+        if (depth_matches(&s_deps[i], zba, zs, s_ge->fbfmt == 3u)) d = &s_deps[i];
     if (s_cur==t) s_cur=NULL;
     s_tmpl_ok=0;
     /* depth_to_cpu fills ge.c's buffer for the current surface: one it held for another is

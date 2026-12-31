@@ -99,10 +99,8 @@ static int coherence_run_scalar_vram_read(uint32_t depth_base) {
     const uint32_t stride = 512u;
     const uint32_t color_offset = (10u * stride + 10u) * 4u;
     const uint32_t depth_offset = (10u * stride + 10u) * 2u;
-    /* The GE XORs bits 6 and 13 of the absolute address (PSP-measured absolute form). */
-    const uint32_t depth_swizzled = (depth_base + depth_offset) ^ 0x2040u;
-    const uint32_t depth_linear_alias = 0x04200000u +
-                                        (depth_base - 0x04000000u) + depth_offset;
+    const uint32_t depth_linear_alias = (depth_base | 0x00600000u) + depth_offset;
+    const uint32_t depth_swizzled = sr_vram_cpu_address(depth_linear_alias);
     coherence_reset_targets();
     g_sr_vram_read_pending = 0;
     for (int i = 0; i < MAX_DEP; i++) {
@@ -1481,7 +1479,7 @@ static uint32_t coherence_wide_depth_list(uint32_t base, uint32_t fbw, uint32_t 
 
 /* Guest depth pixel `linear` (y * zbw + x), at the address both renderers' depth surfaces use. */
 static uint16_t *coherence_wide_depth_px(uint32_t zbase, uint32_t linear) {
-    return (uint16_t *)SR_HOST_LINEAR((zbase + linear * 2u) ^ 0x2040u);
+    return (uint16_t *)SR_HOST((zbase + linear * 2u) | 0x00600000u);
 }
 
 static void coherence_wide_depth_fill(uint32_t zbase, uint32_t zbw, uint32_t span) {
@@ -14163,7 +14161,7 @@ static int coherence_run_depth_zbw_switch(void) {
         }
         /* Every CPU access to VRAM is compared with the span the entry holds (#4664). */
         uint32_t first = 0u, end = 0u;
-        if (!ge_zbuf_guest_span_bounds(zb, zbw[i], &first, &end) || d->first != first || d->end != end) {
+        if (!ge_zbuf_guest_span_bounds(zb, zbw[i], d->depth_8888, &first, &end) || d->first != first || d->end != end) {
             fprintf(stderr, "gpu coherence selftest [%s]: the zbw %u surface holds the span [0x%08x, 0x%08x), "
                             "its key gives [0x%08x, 0x%08x)\n", name, zbw[i], d->first, d->end, first, end);
             ok = 0;
@@ -14283,7 +14281,9 @@ typedef struct {
 } SdaStep;
 
 /* The guest address of depth pixel (x, y) of a buffer of stride 512 at `zbp`. */
-static uint32_t sda_px(uint32_t zbp, uint32_t x, uint32_t y) { return (zbp + (y * 512u + x) * 2u) ^ 0x2040u; }
+static uint32_t sda_px(uint32_t zbp, uint32_t x, uint32_t y) {
+    return sr_vram_cpu_address((zbp | 0x00600000u) + (y * 512u + x) * 2u);
+}
 
 static void sda_draw(const SdaStep *s) {
     typedef struct { float u, v; uint32_t c; float x, y, z; } Vtx;
@@ -14774,7 +14774,7 @@ static int coherence_run_depth_partial_order(void) {
         tested.z = 0x5000u;
         tested.write = 0;
         tested.color = 0xFF778899u;
-        put.at = (SDA_Z + (96u * 256u + 20u) * 2u) ^ 0x2040u;   /* row 95 is in another 16 KiB block */
+        put.at = sr_vram_cpu_address((SDA_Z | 0x00600000u) + (96u * 256u + 20u) * 2u);
         put.value = 0x7777u;
         first.at = put.at;
         const SdaStep s[4] = { wide, put, tested, load }, t[5] = { wide, first, put, tested, load };
@@ -21763,8 +21763,8 @@ static int coherence_run_rtt_palette(void) {
  * target's span. C (8888, stride 512, at 0x100000) is drawn magenta; T (at 0x060000) then fills its
  * depth buffer, which lies at 0x140000, inside C's span (C's row 128), with a clear, and two sprites
  * on T read 64 x 32 texels of it in C's own format and buffer width, through the depth buffer's
- * address and through the 0x04200000 VRAM mirror (the PSP's linear depth view,
- * PSP-VRAM-MIRROR-001). The GE texture path drops the mirror bits (vram_off), so the second read
+ * address and through the 0x04200000 VRAM mirror. The GE texture path drops the mirror bits
+ * for the alias check (vram_off), so the second read
  * proves that a mirror address is still found to alias the depth buffer, not that the view's bytes
  * are linear. Each read passes the direct-bind rules, and before depth aliasing was detected it
  * bound C's image: magenta. The depth buffer was written after C was drawn, so the read is a depth
@@ -21838,7 +21838,7 @@ static int coherence_run_rtt_depth_alias(void) {
     DL_EMIT(0x12, 3u | (3u << 7) | (1u << 23));
     DL_EMIT(0x01, sv_addr);
     DL_EMIT(0x04, (6u << 16) | 2u);
-    DL_EMIT(0xA0, 0x200000u | RDA_Z);                      /* the same depth through the linear view */
+    DL_EMIT(0xA0, 0x200000u | RDA_Z);                      /* the same depth through the 0x042 view */
     DL_EMIT(0x01, sv_addr + 2u * (uint32_t)sizeof(RawSpriteVtx));
     DL_EMIT(0x04, (6u << 16) | 2u);
     DL_EMIT(0x1E, 0);                                      /* C, green over the depth's first rows */
@@ -21893,7 +21893,7 @@ static int coherence_run_rtt_depth_alias(void) {
         if (ok) memcpy(sw_t, SR_HOST(ta), bytes);
         else fprintf(stderr, "gpu coherence selftest [%s]: the software run failed\n", name);
     }
-    static const char *const how[3] = { "through the depth buffer's address", "through the linear depth view",
+    static const char *const how[3] = { "through the depth buffer's address", "through the 0x042 view",
                                         "after C was drawn over it" };
     uint32_t wrong[3] = {0}, sw_magenta = 0, sw_not_green = 0;
     for (uint32_t k = 0; ok && k < 3u; k++) {
@@ -21926,7 +21926,7 @@ static int coherence_run_rtt_depth_alias(void) {
     coherence_reset_depths();
     if (ok)
         printf("gpu coherence selftest: PASS %-22s scale=%d a depth read inside a colour target's span decodes the "
-               "depth (first texel %08x) at 1x, through its address and the linear view, not the colour image; after "
+               "depth (first texel %08x) at 1x, through its address and the 0x042 view, not the colour image; after "
                "the colour target is drawn over it the read binds the colour target\n",
                name, s_scale, first);
     return ok;
@@ -25143,7 +25143,7 @@ static int dc_submit(uint32_t list, int depth) {
     const unsigned long long before = s_replay_stats.fallback_prims;
     const unsigned long long draws = s_replay_stats.draws;
     if (ge_run_list(list, 0) != 0) return 0;
-    GeGpuFbDescriptor fb = { .addr = DC_FB, .format = 3, .stride = 512, .width = 512, .height = 272 };
+    GeGpuFbDescriptor fb = { .addr = DC_FB, .format = s_ge->fbfmt, .stride = 512, .width = 512, .height = 272 };
     int sync = gegpu_sync_guest_fb(&fb);
     if (s_replay_stats.fallback_prims != before) {
         fprintf(stderr, "psp-depth-clip: software fallback\n");
@@ -25652,7 +25652,8 @@ static int hd_3d_lean_ends(const char *name, const char *mode) {
             ok = hd3_draw(&base, decal ? q : q + 1, decal ? 2 : 1, rev, 0) >= 0;
             DepthEnt *d = ok ? hd_depth() : NULL;
             if (d) d->guest_dirty = 1;
-            ok = d && depth_readback_to_guest(d) && ge_zbuf_guest_span_bounds(0x04000000u + HD_ZBA, 512u, &first, &end);
+            ok = d && depth_readback_to_guest(d) &&
+                 ge_zbuf_guest_span_bounds(0x04000000u + HD_ZBA, 512u, d->depth_8888, &first, &end);
             const uint16_t *z = ok ? (const uint16_t *)SR_HOST_LINEAR(first) : NULL;
             if (ok && !decal) {
                 without = (uint16_t *)malloc(end - first);
@@ -25845,7 +25846,7 @@ static int coherence_run_host_depth(void) {
         if (d) { d->guest_dirty = 1; coherence_owe_columns(d); }   /* the undrawn rows too */
         ok = d && depth_readback_to_guest(d);
         uint32_t first = 0, end = 0;
-        ok = ok && ge_zbuf_guest_span_bounds(0x04000000u + HD_ZBA, 512u, &first, &end);
+        ok = ok && ge_zbuf_guest_span_bounds(0x04000000u + HD_ZBA, 512u, d->depth_8888, &first, &end);
         const uint8_t *g = ok ? (const uint8_t *)SR_HOST_LINEAR(first) : NULL;
         for (uint32_t i = 0; ok && i < end - first; i++) { hash ^= g[i]; hash *= 0x100000001b3ull; }
         if (!ok) fprintf(stderr, "gpu coherence selftest [%s]: readback (%s) did not run\n", name, mode);
@@ -25855,7 +25856,7 @@ static int coherence_run_host_depth(void) {
     char raw_path[600];
     snprintf(raw_path, sizeof(raw_path), "%s.raw", ref_path ? ref_path : "");
     uint32_t span_first = 0, span_end = 0;
-    if (ok) (void)ge_zbuf_guest_span_bounds(0x04000000u + HD_ZBA, 512u, &span_first, &span_end);
+    if (ok) (void)ge_zbuf_guest_span_bounds(0x04000000u + HD_ZBA, 512u, s_ge->fbfmt == 3u, &span_first, &span_end);
     if (ok && ref_path && *ref_path) {
         if (!s_depth32) {
             FILE *f = fopen(ref_path, "w");
@@ -26113,7 +26114,7 @@ static int ls_end(uint64_t *t, uint64_t *z) {
     for (int i = 0; i < MAX_DEP; i++) if (s_deps[i].used && s_deps[i].zba == LS_Z) d = &s_deps[i];
     uint32_t first = 0, end = 0;
     if (!d || !d->guest_dirty || !depth_readback_to_guest(d) ||
-        !ge_zbuf_guest_span_bounds(0x04000000u | LS_Z, 512u, &first, &end)) return 0;
+        !ge_zbuf_guest_span_bounds(0x04000000u | LS_Z, 512u, d->depth_8888, &first, &end)) return 0;
     *z = twin_hash(SR_HOST_LINEAR(first), end - first, 0xcbf29ce484222325ull);
     return ls_sync_hash(LS_T, 0u, t);
 }
@@ -26402,7 +26403,7 @@ static int coherence_run_live_scale(void) {
  *   - T swizzled; T with a second mip level and a mipmap filter (level 1 is a plain 1x buffer
  *     elsewhere); T with half its buffer width (texture rows are not target rows);
  *   - U as 5551 (another 16-bit format, the same grid) and as 8888 (each texel spans two pixels);
- *   - Z as 4444 through its address (swizzled storage), the 0x04200000 linear view and the
+ *   - Z as 4444 through its address (swizzled storage), the 0x04200000 view and the
  *     0x04600000 view, with a depth-only clear of Z's top-left rectangle before the second and the
  *     third, so each read finds depth the GPU wrote after the last commit;
  *   - and a control: T as itself, which binds T's image directly.
@@ -26428,7 +26429,7 @@ static int coherence_run_rtt_1x_reads(void) {
     static const char *const read_name[R1X_READS] = {
         "4444 read of the 8888 target", "CLUT8 read", "CLUT4 read", "DXT1 read", "CLUT32 read", "swizzled read",
         "mipmapped read", "read at half the buffer width", "5551 read of the 5650 target",
-        "8888 read of the 5650 target", "depth read through its address", "depth read through the linear view",
+        "8888 read of the 5650 target", "depth read through its address", "depth read through the 0x04200000 view",
         "depth read through the 0x04600000 view", "direct read (control)" };
     /* per read: texture address, buffer width, format, TEXMODE */
     static const uint32_t rd[R1X_READS][4] = {
@@ -30306,7 +30307,7 @@ static void dne_frame(const DneCell *c, int gpu, uint32_t *colour, uint16_t *dep
     ge_run_list(list, 0);
     /* CPU reads: each collects what the renderer that drew still holds. */
     for (uint32_t i = 0; i < stride * FB_H; i++) colour[i] = MEM_R32(fb + i * 4u) & 0x00FFFFFFu;
-    for (uint32_t a = c->zb, i = 0; a < vram_end; a += 2u, i++) depth[i] = MEM_R16(a ^ 0x2040u);
+    for (uint32_t a = c->zb, i = 0; a < vram_end; a += 2u, i++) depth[i] = MEM_R16(a | 0x00600000u);
     ge_set_gpu_hooks(&k_hooks);
 }
 

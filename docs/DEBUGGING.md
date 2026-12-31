@@ -1966,6 +1966,10 @@ Supported formats are `5650`, `5551`, `4444`, `8888`, `CLUT4`, `CLUT8`, `CLUT16`
 
 `mingw32-make --no-print-directory display-smoke-run` checks raw-to-PNG pixels against the display smoke fixture's host-sink PPM and checks that enabling the capture leaves that PPM byte-identical. This headless check uses the existing `SR_FIRST_FRAME_DUMP` host-sink PPM; `SR_FBSNAP` and `SR_FBDUMP` captures are published from the same `SR_VIDEO=offscreen` sink as well. The in-player VRAM viewer is developer mode's pause page ([Developer mode](#developer-mode-profile-hud-vram-viewer-and-profile-page)); what it still lacks is tracked by [#314](https://github.com/Jstar269/nakagawa-recomp/issues/314).
 
+The viewer and sidecar export use the draw framebuffer's format for depth. A depth surface
+with `depth_8888: true` rotates address bits 5 through 9 left once before applying `address_xor`
+(`PSP-GE-DEPTHMAP-001`). Older captures and raw `DEPTH16` exports use the XOR alone.
+
 #### GE scene dump
 
 Set `SR_GESCENE=<frame>` and `SR_GESCENE_DIR=<existing-directory>` to write every PRIM of one GE

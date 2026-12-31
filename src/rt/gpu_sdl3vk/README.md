@@ -835,7 +835,7 @@ target's image takes the next value of one count (`cseq`), a batch that writes d
 depth buffer with its own (`zseq`), and queued batches are submitted first. Depth written after the
 target last changed makes it a depth read: it commits what a CPU read would (the targets' drawn
 pixels in the span, then the rows of depth drawn there) and decodes guest VRAM at 1x, through the depth
-buffer's own address or the 0x04200000 linear view alike (`rtt-depth-alias`). Otherwise the
+buffer's own address or a mirror view (`rtt-depth-alias`). Otherwise the
 target's colour is the newer content and the rules above apply, so a title that leaves its depth
 address on a colour buffer it draws (and writes no depth there) keeps the direct bind
 (`rtt-depth-alias` draws the colour target over the depth buffer's rows and reads it again). The
@@ -897,7 +897,11 @@ What each path would need:
   (`rtt-depth-alias`): the renderer never samples a depth image as a texture. A scaled read would
   sample it, take the 16-bit value guest VRAM would hold, and repack it into the texture's format,
   through the address order of the view it is read through (the depth address's stored order, the
-  0x04200000 linear view or the 0x04600000 view, `PSP-VRAM-MIRROR-001`).
+  0x04200000 view or the 0x04600000 view).
+
+The CPU and textures see depth in pixel order through 0x04200000 beside a 16-bit picture
+and through 0x04600000 beside an 8888 picture (`PSP-GE-DEPTHMAP-001`). Switching between
+these layouts writes back the old depth and loads the same bytes in the new order.
 
 A depth read outside every colour target goes through the GE's CPU-read path
 (`sr_ge_vram_read_prepare`), which commits the GPU's depth to guest VRAM first, and decodes there

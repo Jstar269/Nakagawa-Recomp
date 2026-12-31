@@ -60147,7 +60147,11 @@ static uint32_t rg_number(uint32_t psm, uint32_t p) {
     return (p >> 4 & 15u) | (p >> 12 & 15u) << 4 | (p >> 20 & 15u) << 8;
 }
 
-/* Depth word i of VRAM before a cell. ge.c keeps depth in the 0x04200000 view's order beside every format (#6147). */
+/* PSP-GE-DEPTHMAP-001: the CPU view that puts the cell's depth words in pixel order. */
+static uint32_t rg_depth_view(const struct rg_cell *c) {
+    return c->psm == 3u ? 0x04600000u : 0x04200000u;
+}
+
 static uint32_t rg_depth_before(const struct rg_cell *c, uint32_t i) {
     return c->kind == RG_TEST ? (rg_hash(i - RG_ZB / 2u) & 1u) << 15 : 0u;
 }
@@ -60157,7 +60161,7 @@ static void rg_draw(const struct rg_cell *c, uint32_t last) {
     const uint32_t x0 = c->x & ~31u, y0 = c->y & ~15u, end = (y0 + 47u) << 10 | last;
     const int dots = c->kind == RG_DOT || c->kind == RG_Z || c->kind == RG_CLEAR;
     uint32_t at = 0x08900000u, v = RG_VTX, count = 0;
-    for (uint32_t i = 0; i < RG_SPLIT / 2u; i++) MEM_W16(0x04200000u + 2u * i, (uint16_t)rg_depth_before(c, i));
+    for (uint32_t i = 0; i < RG_SPLIT / 2u; i++) MEM_W16(rg_depth_view(c) + 2u * i, (uint16_t)rg_depth_before(c, i));
     for (uint32_t i = RG_SPLIT / 4u; i < 0x00200000u / 4u; i++)
         MEM_W32(0x04000000u + 4u * i, c->kind == RG_ADD ? rg_pattern(i - RG_FB / 4u) : 0u);
 #define RG_W(cmd, data) (MEM_W32(at, (uint32_t)(cmd) << 24 | (uint32_t)(data)), at += 4u)
@@ -60208,7 +60212,7 @@ static uint64_t rg_places(const struct rg_cell *c, int depths) {
     const uint32_t first = depths ? 0u : RG_SPLIT / bytes, end = (depths ? RG_SPLIT : 0x00200000u) / bytes;
     memset(place, 0xff, sizeof(place));
     for (uint32_t i = first; i < end; i++) {
-        const uint32_t p = depths ? MEM_R16(0x04200000u + 2u * i)
+        const uint32_t p = depths ? MEM_R16(rg_depth_view(c) + 2u * i)
                          : bytes == 2u ? MEM_R16(0x04000000u + 2u * i) : MEM_R32(0x04000000u + 4u * i);
         const uint32_t n = depths ? p : rg_number(c->psm, p), at = i - (depths ? RG_ZB : RG_FB) / bytes;
         if (p == 0u || (c->kind == RG_ADD && n == 0u)) continue;
@@ -60233,7 +60237,7 @@ static void test_ge_region_start_cells_match_psp(void) {
         const uint64_t colour = rg_places(c, 0), depth = c->depth ? rg_places(c, 1) : 0u;
         uint32_t beside = 0;         /* a cell that writes no depth leaves every depth word as it was */
         for (uint32_t i = 0; c->depth == 0u && i < RG_SPLIT / 2u; i++)
-            beside += MEM_R16(0x04200000u + 2u * i) != rg_depth_before(c, i);
+            beside += MEM_R16(rg_depth_view(c) + 2u * i) != rg_depth_before(c, i);
         if (colour == c->colour && depth == c->depth && beside == 0u) {
             matches++;
             continue;
@@ -70287,7 +70291,7 @@ static void test_ge_depth_span_stays_inside_vram(void) {
     uint32_t first = 0u, end = 0u;
     state->zbp = 0x041d0000u;                     /* 192 rows of 1 KiB end at 0x04200000 */
     expect(ge_zbuf_ptr() != NULL && ge_zbuf_rows(0x041d0000u, 512u) == 192u &&
-               ge_zbuf_guest_span_bounds(0x041d0000u, 512u, &first, &end) &&
+               ge_zbuf_guest_span_bounds(0x041d0000u, 512u, state->fbfmt == 3u, &first, &end) &&
                first == 0x041d0000u && end == 0x04200000u,
            "a depth surface near the end of the 2 MiB of VRAM holds the rows inside it");
     state->zbp = 0x041ffe00u;                     /* half a row before the end */
