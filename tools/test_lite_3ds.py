@@ -66,7 +66,7 @@ class LiteLinkTests(unittest.TestCase):
             # Importing fonts and editing input profiles belong to the player.
             "src/core/nk_font.c": {"file_lock_acquire", "file_lock_release", "list_drive_roots",
                                    "list_files", "remove_empty_dir", "sync_dir", "sync_file"},
-            "src/core/nk_input_profile.c": {"open_regular_file", "sync_file"},
+            "src/core/nk_input_profile.c": {"open_regular_file", "resolve_path", "sync_file"},
             # Lite reads archives in memory. It never extracts or backs them up on the host.
             "src/core/nk_xb.c": {"compare_file_names", "path_exceeds_limit", "paths_fold_case"},
             "src/core/nk_zip.c": {"clear_stream_error", "file_write_time", "last_os_error", "last_stream_error",
