@@ -1795,6 +1795,17 @@ static void guest_lane_spin_body(CpuState *s) {
 }
 static int guest_lane_spin_stop(void) { return g_glc_ran_on; }
 
+/* A file of this process alone: two runs of the test may share a folder. */
+static const char *own_file(char *out, size_t size, const char *name) {
+#ifdef _WIN32
+    const unsigned long pid = (unsigned long)_getpid();
+#else
+    const unsigned long pid = (unsigned long)getpid();
+#endif
+    snprintf(out, size, "sched_selftest_%lu_%s", pid, name);
+    return out;
+}
+
 static void non_cb_sleep_test_body(CpuState *s);
 static int guest_lane_child(const char *mode) {
     if (strcmp(mode, "switch") == 0) {
@@ -1845,22 +1856,16 @@ static int guest_lane_child(const char *mode) {
         sched_terminate_thread(tid);
         return 0;
     }
+    if (strcmp(mode, "file") == 0) {
+        char name[64];
+        fprintf(stderr, "%s", own_file(name, sizeof name, mode));
+        return 0;
+    }
     fprintf(stderr, "guest lane child: unknown mode %s\n", mode);
     return 2;
 }
 
 /* Runs this executable as `--guest-lane-child <mode>`; returns its exit code and its stderr. */
-/* A file of this process alone: two runs of the test may share a folder. */
-static const char *own_file(char *out, size_t size, const char *name) {
-#ifdef _WIN32
-    const unsigned long pid = (unsigned long)_getpid();
-#else
-    const unsigned long pid = (unsigned long)getpid();
-#endif
-    snprintf(out, size, "sched_selftest_%lu_%s", pid, name);
-    return out;
-}
-
 static int run_guest_lane_child(const char *mode, char *log, size_t log_size) {
     char out_path[512], command[2048];
     const char *tmp = getenv("TEMP") ? getenv("TEMP") : getenv("TMPDIR");
@@ -1902,7 +1907,11 @@ static void test_guest_lane_stops_by_name(void) {
     sched_destroy_thread_coro(&unused_slot);
     sr_guest_lane_hold.held = 0;
     expect(1, "guest lane: destroying a never-used slot under a threadless lane is no stop");
-    int code = run_guest_lane_child("switch", log, sizeof log);
+    char name[64];
+    int code = run_guest_lane_child("file", log, sizeof log);
+    expect(code == 0 && strstr(log, "_file") && strcmp(log, own_file(name, sizeof name, "file")) != 0,
+           "two processes write files of different names");
+    code = run_guest_lane_child("switch", log, sizeof log);
     expect(code == 1 && strstr(log, "SR_COSIM_FATAL: a fiber switch inside the COSIM guest lane"),
            "guest lane: a fiber switch inside the held lane stops the run by name");
     code = run_guest_lane_child("spin", log, sizeof log);

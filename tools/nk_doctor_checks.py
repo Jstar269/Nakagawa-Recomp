@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -339,6 +340,14 @@ def linux_tool_version_gap(code: str, banner: str) -> str | None:
     return None
 
 
+def linux_tool_is_known(code: str, banner: str) -> bool:
+    """Whether the version line is one that GCC, Clang or GNU Make prints."""
+    if code == "TOOL_MAKE":
+        return re.match(r"GNU Make \d+\.\d+", banner) is not None
+    return re.match(r"(?:\S+-)?(?:gcc|cc)(?:-[\d.]+)? (?:\(.*\) )?\d+\.\d+|(?:\S+ )*clang version \d+\.\d+",
+                    banner) is not None
+
+
 def check_linux_build_tools(report: Report) -> None:
     """On a non-Windows host: gcc, make and the Makefile's `python` are on PATH and run."""
     python_name = os.environ.get("PYTHON") or "python"
@@ -376,6 +385,10 @@ def check_linux_build_tools(report: Report) -> None:
                 continue
         elif gap := linux_tool_version_gap(code, version):
             report.fail(code, gap, path=executable, detail=version, remediation=remediation)
+            continue
+        elif not linux_tool_is_known(code, version):
+            report.warn(code, f"`{name}` runs, but its version line names no known tool, so its version is not checked",
+                        path=executable, detail=version, remediation=remediation)
             continue
         report.pass_(code, f"`{name}` is on PATH and runs", path=executable, detail=version)
 
@@ -1477,6 +1490,21 @@ def discover_sdl3_provider(
     raise Sdl3ProviderError(f"SDL3 dependency is missing. Install with: {hint}.")
 
 
+LINUX_SDL3_MAX_BYTES = 64 * 1024 * 1024
+
+
+def linux_bundled_sdl3_gap(library: Path, header: Path) -> str | None:
+    """Why a release's own SDL3 library and header cannot be built against, or None when they can."""
+    if library.stat().st_size > LINUX_SDL3_MAX_BYTES:
+        return f"{library} is larger than the {LINUX_SDL3_MAX_BYTES} bytes a {library.name} can be."
+    start = _read_prefix(library, 64)
+    if start[:4] != b"\x7fELF":
+        return f"{library} is not an ELF file."
+    if len(start) != 64 or start[4:6] != b"\x02\x01" or start[16:20] != b"\x03\0\x3e\0":
+        return f"{library} is not an x86-64 shared library."
+    return None if header.is_file() and header.stat().st_size else f"{header} is missing or empty."
+
+
 def linux_sdl3_gap(explicit: Path | None = None, root: Path | None = None) -> str | None:
     """Why SDL3's development files cannot be used here, or None when they can."""
     try:
@@ -1484,9 +1512,9 @@ def linux_sdl3_gap(explicit: Path | None = None, root: Path | None = None) -> st
     except Sdl3ProviderError as exc:
         # The archive's source/ sits beside bin/ (nk_cli._linux_bundled_sdl3_environment).
         if root and not explicit and not (os.environ.get("SDL3_DIR") or os.environ.get("SDL3_PATH")):
-            folder = root.parent / "bin"
-            if (folder / "libSDL3.so.0").is_file() and (folder / "include/SDL3/SDL.h").is_file():
-                return None
+            library, header = root.parent / "bin/libSDL3.so.0", root.parent / "bin/include/SDL3/SDL.h"
+            if library.is_file() and header.is_file():
+                return linux_bundled_sdl3_gap(library, header)
         return str(exc)
     return None
 
@@ -2987,13 +3015,22 @@ def build_executable_name(game_name: str) -> str:
 
 def _validate_linux_x64(path: Path) -> tuple[bool, str]:
     try:
-        header = _read_prefix(path, 64)
+        header = _read_prefix(path, 64 + 64 * 56)
+        # A Windows PC has no such permission to look at.
+        runs = os.name == "nt" or os.access(path, os.X_OK)
     except OSError as exc:
         return False, f"cannot read ELF: {exc}"
-    if len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01":
+    if len(header) < 64 or header[:7] != b"\x7fELF\x02\x01\x01":
         return False, "missing or invalid little-endian ELF64 header"
     if header[16:18] not in (b"\x02\0", b"\x03\0") or header[18:20] != b"\x3e\0":
         return False, "expected an x86-64 executable or PIE"
+    # What tells a position-independent executable from a shared library: it names its loader.
+    table, size, count = struct.unpack_from("<Q", header, 32)[0], *struct.unpack_from("<HH", header, 54)
+    if header[16:18] == b"\x03\0" and not any(
+            header[at:at + 4] == b"\x03\0\0\0" for at in range(table, table + size * count, size or 1)):
+        return False, "a shared library, not an ELF executable"
+    if not runs:
+        return False, "an ELF executable without permission to run"
     return True, "x86-64 ELF"
 
 

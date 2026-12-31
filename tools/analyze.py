@@ -3058,6 +3058,10 @@ def _seed_capture_entries(d, calls, word_at, method_size, code_candidates):
     """A slot is shared. Prove each extra entry against this piece alone (#6296)."""
     import entry_frame_balance
 
+    def loses_return(word):
+        writes = _gpr_writes(word)
+        return writes is not None and writes != "unknown" and 31 in writes and word >> 16 != 0x8FBF
+
     def body(addr):
         if addr in d.functions or addr & 3 or _in_traced_delay_slot(d, addr):
             return None
@@ -3074,15 +3078,16 @@ def _seed_capture_entries(d, calls, word_at, method_size, code_candidates):
         if not profile.balanced or profile.tail_deltas:
             return None
         # The frame walk can end a path at the edge of the capture. Require
-        # every successor and every delay slot to be here too.
+        # every successor and every delay slot to be here too. Only a call or a
+        # load from the frame may write $ra, or the return would go elsewhere.
         words = set(profile.depths)
         for pc in profile.depths:
             word = word_at(pc)
-            if word is None or reserved_encoding(word):
+            if word is None or reserved_encoding(word) or loses_return(word):
                 return None
             if _cfg_control_transfer(word):
                 slot = word_at(pc + 4)
-                if slot is None or reserved_encoding(slot) or _cfg_control_transfer(slot):
+                if slot is None or reserved_encoding(slot) or _cfg_control_transfer(slot) or loses_return(slot):
                     return None
                 words.add(pc + 4)
                 if word == 0x03E00008:
@@ -3116,11 +3121,22 @@ def _seed_capture_entries(d, calls, word_at, method_size, code_candidates):
     while pending:
         admit(pending.pop())
 
-    # A table needs a known entry. Follow its neighbours in either direction,
+    # A table needs a known entry, and one whose code is all instructions: a
+    # captured target may be data. Follow its neighbours in either direction,
     # stopping at data, a missing body or the end of a {pointer, zero} run.
-    anchors = set(d.functions)
+    anchors = {}
+
+    def is_anchor(addr):
+        if addr not in anchors:
+            depths = entry_frame_balance.profile_entry(d.elf, addr, d.ranges).depths
+            anchors[addr] = bool(depths) and not any(
+                word is None or reserved_encoding(word)
+                for pc in depths for word in (word_at(pc), word_at(pc + 4) if _cfg_control_transfer(word_at(pc)) else 0))
+        return anchors[addr]
+
+    known = set(d.functions)
     for site, target in _iter_code_words(d.elf, d.ranges):
-        if target not in anchors or site in d.covered or word_at(site) is None:
+        if target not in known or site in d.covered or word_at(site) is None or not is_anchor(target):
             continue
         for stride in (4, 8):
             if stride == 8 and word_at(site + 4) != 0:

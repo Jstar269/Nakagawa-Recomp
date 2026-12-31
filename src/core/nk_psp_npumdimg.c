@@ -562,6 +562,16 @@ static int iso_find(NkPspCtx *ctx, const NkPsarSource *iso, u32 dir_lba, u32 dir
     return iso_bad(ctx, want_dir ? "the PSP_GAME folder is missing" : "PSP_GAME/PARAM.SFO is missing");
 }
 
+/* Four letters and five digits. */
+static int disc_id_valid(const char *id)
+{
+    int i;
+
+    for (i = 0; i < 9; i++)
+        if (i < 4 ? id[i] < 'A' || id[i] > 'Z' : id[i] < '0' || id[i] > '9') return 0;
+    return id[9] == '\0';
+}
+
 int nk_npumdimg_check_iso(NkPspCtx *ctx, const NkPsarSource *iso,
                           const char *expected_disc_id, int *disc_id_mismatch)
 {
@@ -602,6 +612,7 @@ int nk_npumdimg_check_iso(NkPspCtx *ctx, const NkPsarSource *iso,
     }
     free(sfo);
     if (disc_id[0] == '\0') return iso_bad(ctx, "its PARAM.SFO has an empty DISC_ID");
+    if (!disc_id_valid(disc_id)) return iso_bad(ctx, "its PARAM.SFO has an invalid DISC_ID");
     if (strcmp(disc_id, expected_disc_id) != 0) {
         if (disc_id_mismatch != NULL) *disc_id_mismatch = 1;
         return nk_psp_fail(ctx, NK_PSP_ERR_INTEGRITY, NULL,

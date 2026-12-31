@@ -498,6 +498,8 @@ _SANDBOX_DROP = (
     "NK_INPUT_PROFILE", "SR_INPUT_PROFILE",
     # The launcher follows this one before its own saves folder (src/core/nk_launch.c).
     "SR_MEMSTICK",
+    # A missed call would write the game's code into the person's own folder.
+    "SR_CODE_CAPTURE",
 )
 
 

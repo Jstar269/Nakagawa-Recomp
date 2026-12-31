@@ -6068,31 +6068,31 @@ def _direct_waits(payload: bytes) -> set[str]:
 # the check that sees a field a walk forgot, also one that the running guest would soon set again. Two
 # identical runs give the words that differ anyway, addresses and host clocks. What differs beyond them is
 # one of these, each the host's: it decides nothing the guest can observe. A static variable is named with
-# its file. A new name here needs its reason.
+# its file, and one inside a function with that function too. A new name here needs its reason.
 DIRECT_HOST_ONLY = {
     # lld makes the three hidden globals local to hle_kernel_module.c.
     "the buffer a module's file is laid out in before it goes to guest memory, which each load begins anew": (
         "hle_kernel_module.c:s_prx_stage s_prx_stage_base s_prx_stage_len s_prx_stage_cap "
         "hle_kernel_module.c:s_prx_stage_base hle_kernel_module.c:s_prx_stage_len hle_kernel_module.c:s_prx_stage_cap"),
     "how often code was bound, which only makes the lookup cache forget what it holds": "sr_code_generation",
-    "which calls from one module into another the log has named": "hle.c:s_linked_n hle.c:s_linked_seen",
+    "which calls from one module into another the log has named": "hle.c:link_started_export.s_linked_n hle.c:link_started_export.s_linked_seen",
     "the host's sound device and its queue, which starts empty (the whole file)": (
         "audio_sdl3.c"),
     "what the save, the load and the checkpoints keep of themselves (two whole files, and their hooks)": (
         "replay_checkpoint.c state_direct.c recomp.c:s_resume sr_sched_state_restore sr_sched_state_point "
         "sr_import_note"),
     "switches of the developer's tools, read or set up when first asked: the loaded process has not asked yet": (
-        "flight_recorder.c:s_tw_configured ge.c:no2dz ge.c:on ge.c:s_capture_configured ge.c:s_ge_arm_rect "
+        "flight_recorder.c:s_tw_configured ge.c:thru_ztest.no2dz ge.c:trace_mtx_write.on ge.c:texdump_maybe.on ge.c:dump_xform_debug.on ge.c:ge_note_unhandled_cmd.on ge.c:s_capture_configured ge.c:s_ge_arm_rect "
         "ge.c:s_gelog ge.c:s_gewatch ge.c:s_gewatch_after ge.c:s_gewatch_limit ge.c:s_primitive_profile "
-        "ge.c:s_cpu_profile ge.c:s_scene_fn ge.c:s_stat_on ge.c:s_tr_enabled ge.c:s_who_x ge.c:s_who_y ge.c:snap "
+        "ge.c:s_cpu_profile ge.c:s_scene_fn ge.c:s_stat_on ge.c:s_tr_enabled ge.c:s_who_x ge.c:s_who_y ge.c:ge_run_list_inner.snap "
         "hle_audio.c:s_sas_log hle_ge.c:s_ge_async_mode hle_route.c:s_debug_cmd "
-        "gui.c:s_present_cap gui.c:s_present_trace hle.c:enabled hle.c:on hle.c:s_ge_log_enabled "
-        "hle.c:s_alloc_guard hle_audio.c:on hle_kernel_interrupt.c:enabled hle_data.c:enabled hle_io.c:s_io_statlog_enabled "
-        "hle_io.c:s_io_iolog_enabled hle_display.c:enabled hle_display.c:exit_init hle_display.c:s_fbdiag "
-        "hle_display.c:fbdu hle_display.c:gw hle_display.c:initialized hle_display.c:profile_dump_period "
-        "hle_display.c:s_fbsnap_win_parsed hle_input.c:s_inlog_enabled hle_kernel_memory.c:on "
-        "hle_kernel_sync.c:s_msglog hle_mpeg.c:v hle_route.c:enabled hle_route.c:s_sample_count "
-        "recomp.c:s_displog savedata.c:v sched.c:enabled sched.c:s_vblank_q_us sched.c:s_yieldlog"),
+        "gui.c:s_present_cap gui.c:gui_present.s_present_trace hle.c:hle_log_on.enabled hle.c:hle_nidlog_on.enabled hle.c:hle_syslog_on.enabled hle.c:hle_wakelog_on.enabled hle.c:audio_stat_on.on hle.c:s_ge_log_enabled "
+        "hle.c:s_alloc_guard hle_audio.c:on hle_kernel_interrupt.c:hle_debug_thread_log_on.enabled hle_data.c:data_io_log_on.enabled hle_data.c:data_font_log_on.enabled hle_io.c:s_io_statlog_enabled "
+        "hle_io.c:s_io_iolog_enabled hle_display.c:hle_present_trace_on.enabled hle_display.c:sr_vblank_tick.exit_init hle_display.c:s_fbdiag "
+        "hle_display.c:display_after_present.fbdu hle_display.c:h_DisplaySetFrameBuf.gw hle_display.c:vramdump_init_once.initialized hle_display.c:sr_vblank_tick.profile_dump_period "
+        "hle_display.c:s_fbsnap_win_parsed hle_input.c:s_inlog_enabled hle_kernel_memory.c:pool_trace_on.on "
+        "hle_kernel_sync.c:msg_pipe_log_on.s_msglog hle_mpeg.c:psmf_log_on.v hle_mpeg.c:psmf_av_on.v hle_route.c:ge_enqueue_trace_enabled.enabled hle_route.c:s_sample_count "
+        "recomp.c:dispatch_try_with_boundary.s_displog savedata.c:sdlog.v sched.c:sched_vblog_on.enabled sched.c:sched_pcsample_on.enabled sched.c:sched_cbsnap_on.enabled sched.c:sched_delaylog_on.enabled sched.c:sched_wakelog_on.enabled sched.c:sched_blocklog_on.enabled sched.c:s_vblank_q_us sched.c:sr_yield.s_yieldlog"),
     "which refusals of an ATRAC call stderr has named": (
         "hle_audio_codec.c:s_atrac_refusals_named hle_audio_codec.c:s_atrac_refusals_named_count"),
     "traces and the names of what ran last, for reports": (
@@ -6104,19 +6104,19 @@ DIRECT_HOST_ONLY = {
         "ge.c:s_fb_direct_accesses ge.c:s_ge_ms_acc ge.c:s_ge_run_serial ge.c:s_ge_run_tail_words "
         "ge.c:s_primitive_profile_through "
         "ge.c:s_sprite_shaded_px "
-        "ge.c:s_stat ge_gpu.c:s_hm_flips hle_kernel_sync.c:blocks hle_audio_codec.c:s_atrac_prime_decodes "
+        "ge.c:s_stat ge_gpu.c:s_hm_flips hle_kernel_sync.c:lwmutex_acquire_timeout.blocks hle_audio_codec.c:s_atrac_prime_decodes "
         "hle_audio_codec.c:s_atrac_last_block_us hle_audio_codec.c:s_atrac_release_count "
-        "hle_audio_codec.c:s_atrac_reinit_count gui.c:s_offscreen_frames perf.c:s_exec sched.c:spun ace.c:s_title"),
+        "hle_audio_codec.c:s_atrac_reinit_count gui.c:s_offscreen_frames perf.c:s_exec sched.c:sr_yield.spun ace.c:s_title"),
     "the ATRAC3 decoder's constant tables, with the marks that they are there: the first song a process opens "
     "computes them, and a state without an open one leaves that to the next": (
-        "atrac.c:qmf_window atrac.c:init_static_once atrac3.c:mdct_window atrac3.c:atrac3_vlc_table "
-        "atrac3.c:spectral_coeff_tab atrac3.c:init_static_once fft_float.c:cos_tabs_init_once ff_cos_128 "
+        "atrac.c:qmf_window atrac.c:ff_atrac_generate_tables.init_static_once atrac3.c:mdct_window atrac3.c:atrac3_vlc_table "
+        "atrac3.c:spectral_coeff_tab atrac3.c:atrac3_decode_init.init_static_once fft_float.c:cos_tabs_init_once ff_cos_128 "
         "ff_atrac_sf_table"),
     "the SIGNAL state of the list that ran last: each run starts with its own list's": "g_ge_signal_state",
     "caches, and buffers filled before each use": (
         "recomp.c:s_lookup_cache recomp.c:g_dtab ge.c:s_ge_state_serial ge.c:s_vtx_addr hle_audio.c:s_output_lr "
         "hle.c:s_hle_recent "
-        "savedata.c:filelist hle_system.c:entries iso_public.c:s_folders iso_public.c:s_folder_clock "
+        "savedata.c:sfo_build.filelist hle_system.c:h_RegGetKeysNum.entries hle_system.c:h_RegGetKeys.entries iso_public.c:s_folders iso_public.c:s_folder_clock "
         "iso_public.c:s_folder"),
     "the host's Memory Stick folder, which no state holds: its free space, and whether new files are noted": (
         "hle_io.c:s_ms_running hle_data.c:s_claims_state"),
@@ -6128,7 +6128,7 @@ DIRECT_HOST_ONLY = {
     "the old window's retry after a refused present; the new window presents the active frame at load": (
         "hle_display.c:s_refused_present"),
     "the picture the host showed last": (
-        "gui.c:s_first_frame hle_display.c:first_present hle_display.c:s_shown_scanout videorec.c:s_state"),
+        "gui.c:convert_fb.s_first_frame hle_display.c:h_DisplaySetFrameBuf.first_present hle_display.c:s_shown_scanout videorec.c:s_state"),
     "host clocks and pacing; a thread gets a new slice and the host's stack bounds each time it runs": (
         "hle_display.c:s_flip_input_ns hle_display.c:s_flip_unshown_input_ns hle_input.c:s_ctrl_last_read_poll_ns "
         "s_ctrl_live_poll_ns hle_input.c:s_ctrl_ring_poll_ns sched.c:s_away_floor_ns sched.c:s_away_pending_ns "
@@ -6156,6 +6156,7 @@ def _direct_image_symbols(executable: Path) -> list[tuple[int, int, str]]:
     listing = subprocess.run(["nm", "-a", "-p", "-S", str(executable)], check=True, capture_output=True,
                              text=True).stdout
     host_only = {name for names in DIRECT_HOST_ONLY.values() for name in names.split()}
+    by_number = {re.sub(r":\w+\.", ":", name) for name in host_only}
     rows = [line.split() for line in listing.splitlines()]
     start = next(int(row[0], 16) for row in rows if row[-1] == "__data_start")
     found, file = [], ""
@@ -6165,8 +6166,8 @@ def _direct_image_symbols(executable: Path) -> list[tuple[int, int, str]]:
         elif len(row) == 4 and row[2] in "bBdD" and int(row[0], 16) >= start:
             name = re.sub(r"\.\d+$", "", row[3])
             if row[2] in "bd":
-                # Clang writes function.variable where GCC writes variable.number.
-                if file in host_only or f"{file}:{name.rsplit('.', 1)[-1]}" in host_only:
+                # A function's own variable is function.variable from Clang, variable.number from GCC.
+                if file in host_only or name != row[3] and f"{file}:{name}" in by_number:
                     continue
                 name = f"{file}:{name}"
             if name in host_only or name.endswith(("noted", "logged")):

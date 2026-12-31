@@ -381,11 +381,13 @@ class TestProductionSmoke(unittest.TestCase):
     def test_direct_state_matches_local_switches_in_their_own_file(self):
         rows = ["1000 D __data_start", "0000 a hle.c", "1000 4 d enabled.12",
                 "1004 4 d hle_log_on.enabled", "1008 4 b read.counter", "0000 a other.c",
-                "100c 4 d hle_log_on.enabled"]
+                "100c 4 d hle_log_on.enabled", "0000 a hle.c", "1010 4 d guest_counter.enabled",
+                "1014 4 d hle_log_on.enabled.3"]
         with mock.patch.object(display_generator.subprocess, "run") as nm:
             nm.return_value.stdout = "\n".join(rows)
             self.assertEqual(display_generator._direct_image_symbols(Path("guest")),
-                             [(8, 4, "hle.c:read.counter"), (12, 4, "other.c:hle_log_on.enabled")])
+                             [(8, 4, "hle.c:read.counter"), (12, 4, "other.c:hle_log_on.enabled"),
+                              (16, 4, "hle.c:guest_counter.enabled")])
 
     def test_the_comparison_of_two_processes_reports_a_forgotten_variable(self):
         """What the direct-state gate reads the two images for, on images made here: 128 thread records of 32

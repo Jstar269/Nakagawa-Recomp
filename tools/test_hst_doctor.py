@@ -1081,6 +1081,15 @@ class EnvironmentContractTests(unittest.TestCase):
                     self.assertIn("GNU Make 4.0" if tool == "make" else "GCC 4.9", summary)
                     self.assertIn(".".join(banner.split()[-1].split(".")[:2]), summary)
 
+    def test_linux_tool_that_names_itself_as_nothing_known_is_not_passed(self) -> None:
+        versions = {"gcc": (0, "gcc (GNU) 14.2.0"), "make": (0, "GNU Make 4.4.1"), "python": (0, "Python 3.14.0")}
+        for tool, banner, status in (("gcc", "my compiler 1", "WARN"), ("make", "bmake 2026", "WARN"),
+                                     ("gcc", "", "WARN"), ("gcc", "Ubuntu clang version 18.1.3 (1)", "PASS"),
+                                     ("gcc", "x86_64-linux-gnu-gcc-14 (Debian 14.2.0-19) 14.2.0", "PASS")):
+            with self.subTest(banner=banner):
+                report = self.linux_build_report(self.LINUX_TOOLS, {**versions, tool: (0, banner)})
+                self.assertEqual({r.code: r.status for r in report.results}["TOOL_" + tool.upper()], status)
+
     def test_linux_distribution_tools(self) -> None:
         # Ubuntu 22.04 and Debian 12 amd64 package versions. See docs/SETUP.md.
         for gcc, python in (("11.2.0", "3.10.4"), ("12.2.0", "3.11.2")):
@@ -1199,7 +1208,27 @@ class EnvironmentContractTests(unittest.TestCase):
                     self.assertEqual(result.status, "FAIL")
                     self.assertIn("ELF", result.summary)
 
+    def test_linux_product_must_be_a_program_that_may_run(self) -> None:
+        from test_linux_portable import _elf
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "demo"
+            def shared(image: bytes) -> bytes:
+                return image[:16] + b"\x03" + image[17:]
+
+            for case, data, mode, accepted in (
+                    ("fixed address", _elf(), 0o755, True),
+                    ("position-independent", shared(_elf()), 0o755, True),
+                    ("a library", shared(_elf(interpreter=None)), 0o755, False),
+                    ("no permission", _elf(), 0o600, os.name == "nt")):
+                with self.subTest(case=case):
+                    path.write_bytes(data)
+                    path.chmod(mode)
+                    self.assertEqual(_CHECKS_MODULE._validate_linux_x64(path)[0], accepted)
+
     def test_linux_archive_sdl3_requires_both_files_and_no_override(self) -> None:
+        from test_iso_parity import LINUX_LIBRARY
+
         with (
             tempfile.TemporaryDirectory() as tmp,
             mock.patch.dict(os.environ, SDL3_DIR="", SDL3_PATH=""),
@@ -1221,13 +1250,20 @@ class EnvironmentContractTests(unittest.TestCase):
             header = root.parent / "bin/include/SDL3/SDL.h"
             library = root.parent / "bin/libSDL3.so.0"
             header.parent.mkdir(parents=True)
-            header.touch()
-            library.touch()
+            header.write_bytes(b"/* SDL.h */")
+            library.write_bytes(LINUX_LIBRARY)
             check("PASS")
-            for path in (header, library):
+            for path, broken in ((header, (b"",)), (library, (b"", b"text", LINUX_LIBRARY[:40],
+                                                             LINUX_LIBRARY.replace(b"\x3e", b"\xb7"),
+                                                             LINUX_LIBRARY.replace(b"\x03\0", b"\x02\0")))):
+                good = path.read_bytes()
                 path.unlink()
                 check("FAIL")
-                path.touch()
+                for data in broken:
+                    path.write_bytes(data)
+                    check("FAIL")
+                path.write_bytes(good)
+            check("PASS")
             check("FAIL", root)
             for name in ("SDL3_DIR", "SDL3_PATH"):
                 with mock.patch.dict(os.environ, {name: "missing"}):

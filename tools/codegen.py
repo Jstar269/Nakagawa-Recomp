@@ -7789,7 +7789,9 @@ def translate_captures(images, first_index=0, **kwargs):
                 break
         else:
             pairs.append((image, module))
-    # After the images: where both could bind, the runtime takes the one registered first.
+    # Where several could bind, the runtime takes the one registered first: the one that holds most
+    # code, and what a shorter capture proves alone after every whole image.
+    pairs.sort(key=lambda pair: -sum(end - start for start, end in pair[1].spans))
     partial = []
     for image, module in pairs:
         for part in code_capture.partial_images(image, module.spans):

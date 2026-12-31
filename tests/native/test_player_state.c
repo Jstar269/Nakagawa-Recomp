@@ -272,12 +272,15 @@ static void finish_fixture(FILE *file, const char *path, bool written) {
 
 static void finish_sized_file(FILE *file, const char *path, int64_t last, int byte) {
     if (last >= (int64_t)NK_ZIP_MAX_TOTAL_BYTES) {
-        assert(make_sparse(file));
+        if (!make_sparse(file)) {
+            printf("NOTE: this folder has no sparse files, so %s takes its full size\n", path);
+        } else {
 #ifdef _WIN32
-        BY_HANDLE_FILE_INFORMATION info;
-        assert(GetFileInformationByHandle((HANDLE)_get_osfhandle(_fileno(file)), &info));
-        assert(info.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE);
+            BY_HANDLE_FILE_INFORMATION info;
+            assert(GetFileInformationByHandle((HANDLE)_get_osfhandle(_fileno(file)), &info));
+            assert(info.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE);
 #endif
+        }
     }
     nk_platform_clear_stream_error();
     finish_fixture(file, path, nk_fseek64(file, last, SEEK_SET) == 0 && fputc(byte, file) == byte);
@@ -41358,14 +41361,15 @@ static void test_psn_package_imports_as_its_iso(void) {
     test_canceled_conversion_puts_the_disc_back(&package);
 
     /* #6346, option 2. Only two different IDs get the mismatch card. */
-    enum { DIFFERENT_ID, EMPTY_ID, BAD_VOLUME };
+    enum { DIFFERENT_ID, EMPTY_ID, NO_DISC_ID, BAD_VOLUME };
     snprintf(other_path, sizeof(other_path), "%s%cOTHER.PBP", base, sep);
     keys = nk_keystore_create();
     assert(keys != NULL);
     assert(nk_keystore_load_builtin(keys, key_error, sizeof(key_error)) == NK_PSP_OK);
     for (int fault = DIFFERENT_ID; fault <= BAD_VOLUME; ++fault) {
         size_t size;
-        const char *id = fault == DIFFERENT_ID ? "TEST80901" : fault == EMPTY_ID ? "" : "TEST80902";
+        static const char *const ids[] = {"TEST80901", "", "bad", "TEST80902"};
+        const char *id = ids[fault];
         write_player_package_preflight_iso(source_iso, id, "Synthetic PSN Game", false);
         uint8_t *image = psn_test_read_file(source_iso, &size);
         if (fault == BAD_VOLUME) image[16u * 2048u + 1u] ^= 1u;

@@ -2286,7 +2286,6 @@ def _report_planner_library_refusal(planner_stderr: str, reporter: Any) -> None:
 # as a Windows package is given SDL3.dll.
 LINUX_SDL3_SONAME = "libSDL3.so.0"
 LINUX_BUNDLED_SDL3_ENV = "NK_LINUX_BUNDLED_SDL3"
-LINUX_SDL3_MAX_BYTES = 64 * 1024 * 1024
 
 
 def _linux_install_bin() -> Path:
@@ -2302,15 +2301,12 @@ def _linux_sdl3_sdk(install_bin: Path, user_root: Path) -> Path:
     copied to <user data>/cache/linux-sdl3. The folder is named by a digest of what it holds,
     so a new release gets its own.
     """
+    import nk_doctor_checks
+
     library = install_bin / LINUX_SDL3_SONAME
-    if library.stat().st_size > LINUX_SDL3_MAX_BYTES:
-        raise PackageBuildError(
-            f"LINUX_BUNDLED_SDL3_UNUSABLE: {library} is larger than the "
-            f"{LINUX_SDL3_MAX_BYTES} bytes a {LINUX_SDL3_SONAME} can be."
-        )
+    if gap := nk_doctor_checks.linux_bundled_sdl3_gap(library, install_bin / "include" / "SDL3" / "SDL.h"):
+        raise PackageBuildError(f"LINUX_BUNDLED_SDL3_UNUSABLE: {gap}")
     data = library.read_bytes()
-    if data[:4] != b"\x7fELF":
-        raise PackageBuildError(f"LINUX_BUNDLED_SDL3_UNUSABLE: {library} is not an ELF file.")
     headers = [(header.name, header.read_bytes())
                for header in sorted((install_bin / "include" / "SDL3").iterdir())
                if header.is_file() and not header.is_symlink() and header.suffix == ".h"]

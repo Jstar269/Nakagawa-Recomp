@@ -1149,9 +1149,9 @@ class NkCliProgressTests(unittest.TestCase):
         refuses is refused for its own reason whatever state that library is in: damaged
         (which used to answer first, as LINUX_BUNDLED_SDL3_UNUSABLE), or sound (and then
         nothing is copied for a game that will not be built)."""
-        from test_iso_parity import linux_install_with_sdl3
+        from test_iso_parity import LINUX_LIBRARY, linux_install_with_sdl3
 
-        for library in (b"truncated", b"\x7fELF" + b"library bytes"):
+        for library in (b"truncated", LINUX_LIBRARY + b"library bytes"):
             with self.subTest(library=library), \
                     tempfile.TemporaryDirectory(prefix="nk_cli_sdl3_test_") as tmpdir:
                 install_bin = linux_install_with_sdl3(Path(tmpdir), library=library)
@@ -1429,19 +1429,21 @@ class NkCliProgressTests(unittest.TestCase):
     def test_four_first_builds_at_once_each_get_the_whole_sdl3(self) -> None:
         """#5958: the shared SDL3 folder is whole for each build that uses it, on an empty
         cache and where a folder marked complete lacks files."""
+        from test_iso_parity import LINUX_LIBRARY
         from test_package_cache import in_four_processes
 
         with tempfile.TemporaryDirectory(prefix="nk_cli_sdl3_test_") as tmpdir:
             tmp = Path(tmpdir).resolve()
             headers = tmp / "install" / "include" / "SDL3"
             headers.mkdir(parents=True)
+            (headers / "SDL.h").write_text("/* SDL.h */\n", encoding="ascii")
             for index in range(60):
                 # Declarations, as in a real header: 500 equal comment lines cost Microsoft
                 # Defender about 10 s in each open of some of these files.
                 (headers / f"SDL_{index}.h").write_text("".join(
                     f"extern int SDL_Synthetic{index}_{line}(void);\n" for line in range(100)),
                     encoding="ascii")
-            (tmp / "install" / "libSDL3.so.0").write_bytes(b"\x7fELF" + bytes(1 << 20))
+            (tmp / "install" / "libSDL3.so.0").write_bytes(LINUX_LIBRARY + bytes(1 << 20))
             for name, copy in (("linux", _copy_linux_sdl3), ("android", _copy_android_sdl3)):
                 roots = [tmp / f"{name}-{index}" for index in range(20)]
                 for root in roots:

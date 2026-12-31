@@ -548,6 +548,58 @@ int main(void) {
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertNotIn("CODE_OVERLAY_BIND_FAILED", run.stderr)
 
+    def test_the_capture_that_proves_most_code_runs(self):
+        # Two captures disagree about EXTRA and prove nothing of it. The third has a table that does, so
+        # its translation covers all that the first one covers, and more.
+        from test_miss_seeds import RUNTIME_SOURCES
+
+        extra, table = DATA + 16, DATA + 64
+        subprocess.run([sys.executable, "tools/title_runtime_config.py",
+                        "--output", str(self.root / "sr_title_config.h")], cwd=ROOT, check=True)
+        self.piece_main(slots=(WINDOW,))
+        words = {extra: 0x03E00008, extra + 4: 0x24020001}
+        main, _, _ = self.build_pieces(capture(words), capture(words | {extra + 4: 0x24020002}),
+                                       capture(words | {table: TARGET, table + 4: extra}))
+        self.assertEqual(main.count("sr_module_code_register("), 2)
+        driver = f"#define EXTRA 0x{extra:08x}u" + r"""
+#define main capture_selftest_main
+#include "tests/native/code_capture_selftest.c"
+#undef main
+void sr_main_module_register(const SrMainModuleRecord *record) { (void)record; }
+void sr_register_all(void);
+int main(void) {
+    guest_setup();
+    sr_register_all();
+    for (unsigned i = 0; i < 4; i++) {
+        install_routine(LEAF_ADDIU, 42u);
+        MEM_W32(EXTRA, 0x03e00008u);
+        MEM_W32(EXTRA + 4u, i & 1u ? 0x24020001u : 0x24020002u);
+        sr_module_code_sync_overlays(0u, 0xffffffffu);
+        Call first = call_routine(), second = call_at(EXTRA);
+        if (first.result < 0 || first.v0 != 0x35u) return 10 + i;
+        if (i & 1u ? second.result < 0 || second.v0 != 1u
+                   : second.result != SR_GUEST_INTERP_NOT_EXECUTABLE) return 20 + i;
+    }
+    return 0;
+}
+"""
+        exe = self.root / "run.exe"
+        build = subprocess.run(
+            ["gcc", "-O0", "-DSR_PUBLIC_SAFE", "-DSR_FLIGHT_RECORDER_LINKED",
+             "-I.", "-Isrc/rt", "-Isrc/core", f"-I{self.root}", "-o", exe, "-x", "c", "-",
+             *self.root.glob("game_recomp*.c"), *(ROOT / "src/rt" / s for s in RUNTIME_SOURCES), "-lm"],
+            cwd=ROOT, input=driver, capture_output=True, text=True)
+        self.assertEqual(build.returncode, 0, build.stderr)
+        run = subprocess.run([exe], cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn("CODE_OVERLAY_BIND_FAILED", run.stderr)
+
+    def test_a_refused_target_is_not_counted_as_translated(self):
+        self.piece_main(DATA + 16)
+        words = {DATA + 16: 0x03E00008, TARGET: 0x68000000}
+        _, _, err = self.build_pieces(capture(words))
+        self.assertIn("translated 2 functions", err)  # the leaf that the target calls, and DATA + 16
+
     def test_extra_frame_needs_a_complete_body(self):
         addr = LOAD + WINDOW - 20
         self.piece_main(addr)
@@ -555,7 +607,11 @@ int main(void) {
         for case, change in (("valid", {}), ("no frame", {addr: 0x24020001}),
                              ("no release", {addr + 16: 0}), ("reserved", {addr + 4: 0x68000000}),
                              ("no return", {addr + 12: 0}), ("branch out", {addr + 4: 0x10800010}),
-                             ("jump in slot", {addr + 4: 0x10800001, addr + 8: 0x03E00008})):
+                             ("jump in slot", {addr + 4: 0x10800001, addr + 8: 0x03E00008}),
+                             ("reserved in slot", {addr + 4: 0x10800001, addr + 8: 0x68000000}),
+                             ("lost return", {addr + 4: 0x241F0000}),
+                             ("lost return in slot", {addr + 4: 0x10800001, addr + 8: 0x241F0000}),
+                             ("return from elsewhere", {addr + 4: 0x8C9F0000})):
             with self.subTest(case=case):
                 _, chunks, _ = self.build_pieces(capture(words | change))
                 self.assertEqual(f"void m0_{addr:08x}(" in chunks, not change)
@@ -610,6 +666,8 @@ int main(void) {
         for case, fault in (("valid", {}), ("unknown", {table: DATA}), ("isolated", {table: 0}),
                             ("unaligned", {table + 4: leaf + 1}), ("no return", {leaf: 0}),
                             ("reserved", {leaf + 4: 0x68000000}), ("jump", {leaf + 4: 0x03E00008}),
+                            ("refused neighbour", {TARGET: 0x68000000}),
+                            ("neighbour refused later", {TARGET + 4: 0x68000000}),
                             ("release", {leaf + 4: 0x27BD0010})):
             with self.subTest(case=case):
                 _, chunks, _ = self.build_pieces(capture(good | fault))

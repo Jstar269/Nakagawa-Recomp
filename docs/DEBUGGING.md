@@ -726,8 +726,10 @@ Captures that overlap and agree byte for byte become one image. Each image is tr
 0xFFA8 overlay at its own address, starting at the addresses the runs called. The title build and
 Learn from play also check captures within a slot, or within a gap between loaded segments when
 traced code in the main program calls or jumps into the capture. A gap never widens a recording.
-Direct targets and table entries beside a known function need a complete short return or a
-balanced stack frame with all paths accounted for. A lone pointer proves nothing. The build
+Direct targets and table entries beside a known function need a complete short return, or a stack frame
+that is released on every path the recording holds and a return address that only a call or a load from
+the frame writes. That is a check of the recorded words, not proof that the game calls the function. A
+lone pointer proves nothing, and neither does one beside a target the build refuses. The build
 reports how many functions it translated. Overlapping recordings there can join despite changed
 data if they agree on every shared code word and the result translates exactly the same bodies.
 
