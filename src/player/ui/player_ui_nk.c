@@ -606,6 +606,10 @@ struct PlayerUiNk {
        the game whose button keeps focus after a move or a removal. */
     size_t queue_first;
     PlayerUiQueueRow queue_rows[PLAYER_UI_QUEUE_ROW_CAP];
+    struct { /* what each row last showed */
+        char disc[MAX_DISC_ID_LEN];
+        char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
+    } queue_shown[PLAYER_UI_QUEUE_ROW_CAP];
     char queue_status[PLAYER_UI_QUEUE_ROW_CAP][32];
     char queue_names[PLAYER_UI_QUEUE_ROW_CAP][384];
     char queue_follow_disc[MAX_DISC_ID_LEN];
@@ -3114,6 +3118,35 @@ static void player_ui_follow_entry(PlayerUiNk *player, const PlayerRebuildEntry 
     snprintf(player->queue_follow_variant, sizeof(player->queue_follow_variant), "%s", entry->variant);
 }
 
+/* A press that waits for a row's button goes with the game that stood there, or is dropped with it. */
+static void player_ui_queue_presses(PlayerUiNk *player, const PlayerRebuildQueue *queue,
+                                    const int *list, size_t shown) {
+    static const NkUiId bases[] = {PLAYER_UI_ID_QUEUE_UP_BASE, PLAYER_UI_ID_QUEUE_DOWN_BASE,
+                                   PLAYER_UI_ID_QUEUE_REMOVE_BASE};
+    NkUiId from[3u * PLAYER_UI_QUEUE_ROW_CAP], to[3u * PLAYER_UI_QUEUE_ROW_CAP];
+    size_t count = 0u;
+    for (size_t old = 0u; old < PLAYER_UI_QUEUE_ROW_CAP; ++old) {
+        size_t now = 0u;
+        while (now < shown) {
+            const PlayerRebuildEntry *entry = &queue->entries[list[player->queue_first + now]];
+            if (strcmp(entry->disc_id, player->queue_shown[old].disc) == 0 &&
+                strcmp(entry->variant, player->queue_shown[old].variant) == 0) break;
+            ++now;
+        }
+        for (size_t b = 0u; b < 3u; ++b, ++count) {
+            from[count] = bases[b] + (NkUiId)old;
+            to[count] = now < shown ? bases[b] + (NkUiId)now : 0u;
+        }
+    }
+    nk_ui_move_presses(player->ui, from, to, count);
+    memset(player->queue_shown, 0, sizeof(player->queue_shown));
+    for (size_t r = 0u; r < shown; ++r) {
+        const PlayerRebuildEntry *entry = &queue->entries[list[player->queue_first + r]];
+        snprintf(player->queue_shown[r].disc, sizeof(player->queue_shown[r].disc), "%s", entry->disc_id);
+        snprintf(player->queue_shown[r].variant, sizeof(player->queue_shown[r].variant), "%s", entry->variant);
+    }
+}
+
 /* The build queue (PLAYER_UI_ROUTE_QUEUE): a page of rows, and after Up,
    Down or Remove the focus stays with the game it moved (or, after a
    removal, the next game's Remove, or Back when one game or none is left to
@@ -3196,6 +3229,7 @@ static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp
             queue->entries[list[at - 1u]].state == PLAYER_REBUILD_PENDING;
         row->can_move_down = !row->building && !checking_disc && at + 1u < total;
     }
+    player_ui_queue_presses(player, queue, list, shown);
     if (follow < total && follow >= player->queue_first &&
         follow < player->queue_first + shown) {
         const PlayerUiQueueRow *row = &player->queue_rows[follow - player->queue_first];

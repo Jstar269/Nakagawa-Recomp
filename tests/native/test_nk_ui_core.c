@@ -3859,6 +3859,18 @@ static int test_access_press_keeps_its_control(void) {
     nk_ui_push_event(ui, &enter);
     CHECK(nk_ui_access_focus(ui, 3u, false) && draw_access_page(ui) == 4u &&
           nk_ui_focused(ui) == 3u, "a key's press after a queued move is where the move went");
+    {
+        /* Rows that change places, and one that goes: each press is moved once, and a dropped one is gone. */
+        const NkUiId from[] = {3u, 4u};
+        const NkUiId swapped[] = {4u, 3u};
+        const NkUiId gone[] = {0u, 3u};
+        nk_ui_push_event(ui, &enter);
+        nk_ui_move_presses(ui, from, swapped, 2u);
+        CHECK(draw_access_page(ui) == 4u && nk_ui_focused(ui) == 3u, "a press goes with the row that moved");
+        nk_ui_push_event(ui, &enter);
+        nk_ui_move_presses(ui, from, gone, 2u);
+        CHECK(draw_access_page(ui) == 0u, "a press for a row that is gone is dropped");
+    }
     nk_ui_destroy(ui);
     return 1;
 }

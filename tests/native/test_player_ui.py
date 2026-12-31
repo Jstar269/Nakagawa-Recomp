@@ -4368,6 +4368,19 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(selected[-1], "0", "Home comes back to the first game")
         self.assertLess(selected.index("39"), len(selected) - 1)
 
+    def test_enter_just_before_home_or_end_opens_the_game_it_was_pressed_on(self) -> None:
+        """#6276: Enter on the middle game, then Home or End before the next frame. The middle game
+        opens. Failing before: the first or the last one did."""
+        for key in ("KEY_HOME", "KEY_END"):
+            with self.subTest(key):
+                run = self.next_ui_run(
+                    "library", ("WAIT_LAID_OUT=5000", "KEY_RIGHT", "WAIT_MS=200", "WITH_NEXT", "KEY_RETURN",
+                                key, "WAIT_MS=300", "WAIT_LAID_OUT=5000"), library_titles=3)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                opened = [frame["selected_disc"] for frame in frames if frame["next_route"] == "2"]
+                self.assertEqual(set(opened), {"SCAL00001"}, run["stdout"])
+
     def test_the_launcher_lets_the_display_sleep(self) -> None:
         """#3750: SDL keeps the display awake from video start; the launcher, a menu that can
         stay open for hours, gives the system its screen saver and display sleep back."""
@@ -19015,16 +19028,20 @@ class NativePlayerUiTests(unittest.TestCase):
     QUEUE_PAGE_NEXT = str(0x4A05)
 
     def paused_queue_run(self, titles: int, *presses: int | str,
-                         gone: tuple[int, ...] = ()) -> tuple[list[dict[str, str]], list[str]]:
+                         gone: tuple[int, ...] = (),
+                         together: tuple[str, str] | None = None) -> tuple[list[dict[str, str]], list[str]]:
         """Opens the queue page over a paused queue of `titles` games and plays the presses: a
         control's id is a click on it, a string a key or pad token. Returns the page's frames and
         the last frame of the run, and the text of each page drawn. A game in `gone` was queued
-        from an image that has since left the library, so the page doesn't show it."""
+        from an image that has since left the library, so the page doesn't show it. `together`:
+        two keys in the frame right after the last press."""
         events: list[str] = ["WAIT_LAID_OUT=5000"]
         for press in (0x4A01, *presses):
             events += ([f"MOUSE_ON={press}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP"]
                        if isinstance(press, int) else [press])
             events += ["WAIT_MS=200", "WAIT_LAID_OUT=5000"]
+        if together:
+            events[-2:] = ["WITH_NEXT", *together, "WAIT_MS=200", "WAIT_LAID_OUT=5000"]
         queue = {"format": "nakagawa-rebuild-queue", "schema_version": 4, "titles": [
             {"disc_id": f"SCAL{index:05d}", "kind": "build", "state": "pending",
              **({"image": "0000000000000001"} if index in gone else {})}
@@ -19064,6 +19081,18 @@ class NativePlayerUiTests(unittest.TestCase):
                 frames, texts = self.paused_queue_run(5, int(self.QUEUE_PAGE_NEXT), confirm)
                 self.assertEqual(self.queue_order(texts[-1]), [0, 1, 2, 3])
                 self.assertEqual(frames[-1]["next_focus"], self.QUEUE_PAGE_NEXT)
+
+    def test_queue_press_stays_with_the_game_whose_button_it_was(self) -> None:
+        """#6276: the next presses can come before the page has drawn the change. A second Enter on a
+        removed game's button does nothing, also when an arrow follows it; on Later it goes on with
+        the game that moved. Failing before: Enter and Left took the next game out too."""
+        for name, titles, button, keys, order in (
+                ("remove, then Left", 2, 0x4A30, ("KEY_RETURN", "KEY_LEFT"), [1]),
+                ("remove twice", 3, 0x4A30, ("KEY_RETURN", "KEY_RETURN"), [1, 2]),
+                ("later twice", 3, 0x4A20, ("KEY_RETURN", "KEY_LEFT"), [1, 2, 0])):
+            with self.subTest(name):
+                _, texts = self.paused_queue_run(titles, button, together=keys)
+                self.assertEqual(self.queue_order(texts[-1]), order)
 
     def test_queue_page_opens_on_back_and_ends_a_removal_there(self) -> None:
         """#5910: the queue page opens on Back, which changes nothing, and so does the last game

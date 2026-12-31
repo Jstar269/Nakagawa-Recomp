@@ -6110,10 +6110,17 @@ def cmd_report(args: argparse.Namespace) -> int:
             if not _is_disk_full_error(exc):
                 raise
             # The player reads no answer, so it says that there is no report: leave none behind.
-            if path:
-                path.unlink(missing_ok=True)
-            # What the stream still holds must not fail again when Python ends.
-            os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+            try:
+                if path:
+                    path.unlink(missing_ok=True)
+            except OSError as kept:
+                with contextlib.suppress(OSError):
+                    sys.stderr.write(f"Report error: the drive is full, and the report could not be removed: {kept}\n")
+                    sys.stderr.flush()
+            # What the streams still hold must not fail again when Python ends.
+            empty = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(empty, 2)
+            os.dup2(empty, 1)
             return 28  # player_report_failure_phase
         return 0
     for item in files:

@@ -1103,6 +1103,12 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.windowID = with_input ? 1u : 0u;
         return 1;
     }
+    if (strcmp(token, "WITH_NEXT") == 0) {
+        /* The key or pad press after it and the input after that one come in the same frame. */
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_WITH_NEXT;
+        return 1;
+    }
     if (strcmp(token, "PICK_HOLD") == 0) {
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_PICK_HOLD;
@@ -2816,6 +2822,21 @@ static const char *player_ui_test_cover_art_busy(const PlayerApp *app) {
     return NULL;
 }
 
+/* A key's or button's whole tap, now. */
+static bool player_ui_test_tap(const SDL_Event *press) {
+    SDL_Event event = *press;
+    if (event.type != SDL_EVENT_KEY_DOWN && event.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN) return false;
+    if (!SDL_PushEvent(&event)) return false;
+    if (event.type == SDL_EVENT_KEY_DOWN) {
+        event.type = SDL_EVENT_KEY_UP;
+        event.key.down = false;
+    } else {
+        event.type = SDL_EVENT_GAMEPAD_BUTTON_UP;
+        event.gbutton.down = false;
+    }
+    return SDL_PushEvent(&event);
+}
+
 void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *window, bool *running,
                                 bool background_pending) {
     if (!t->mode) return;
@@ -3203,6 +3224,19 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             if (player_ui_test_next_event(t->events, &t->event_cursor, &scripted_event) != 1 ||
                 scripted_event.type == SDL_EVENT_USER) {
                 fprintf(stderr, "[PLAYER_UI_TEST] PICK_WITH_INPUT needs an input event.\n");
+                t->failed = true;
+                *running = false;
+                return;
+            }
+        }
+        if (scripted_event.type == SDL_EVENT_USER &&
+            scripted_event.user.code == PLAYER_UI_TEST_ACTION_WITH_NEXT) {
+            const bool ok = player_ui_test_next_event(t->events, &t->event_cursor, &scripted_event) == 1 &&
+                player_ui_test_tap(&scripted_event) &&
+                player_ui_test_next_event(t->events, &t->event_cursor, &scripted_event) == 1 &&
+                scripted_event.type != SDL_EVENT_USER;
+            if (!ok) {
+                fprintf(stderr, "[PLAYER_UI_TEST] WITH_NEXT needs a press and an input event.\n");
                 t->failed = true;
                 *running = false;
                 return;

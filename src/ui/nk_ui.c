@@ -449,14 +449,33 @@ static void nk_ui_send_pointer(NkUi *ui) {
 /* Focus is about to move to `next` at queue position `before`: an activation
    queued ahead of that move belongs to the control focused when it was
    pressed, not to the one the move reaches. */
-static void nk_ui_bind_activations(NkUi *ui, size_t before, NkUiId next) {
+static void nk_ui_bind_waiting(NkUi *ui, size_t before) {
     size_t i;
-    if (next == 0u || next == ui->focused || ui->focused == 0u) {
-        return;
-    }
-    for (i = 0u; i < before; ++i) {
+    for (i = 0u; ui->focused != 0u && i < before; ++i) {
         if (ui->events[i].type == NK_UI_EV_ACTIVATE && ui->events[i].target == 0u) {
             ui->events[i].target = ui->focused;
+        }
+    }
+}
+
+static void nk_ui_bind_activations(NkUi *ui, size_t before, NkUiId next) {
+    if (next != 0u && next != ui->focused) nk_ui_bind_waiting(ui, before);
+}
+
+void nk_ui_move_presses(NkUi *ui, const NkUiId *from, const NkUiId *to, size_t count) {
+    size_t i = 0u;
+    while (ui != NULL && i < ui->event_count) {
+        NkUiEvent *event = &ui->events[i];
+        const NkUiId id = event->target != 0u ? event->target : ui->focused;
+        size_t at = 0u;
+        while (at < count && (from[at] == 0u || from[at] != id)) ++at;
+        if (event->type != NK_UI_EV_ACTIVATE || at == count) {
+            ++i;
+        } else if (to[at] != 0u) {
+            event->target = to[at];
+            ++i;
+        } else {
+            nk_ui_consume_event(ui, i);
         }
     }
 }
@@ -1378,6 +1397,9 @@ bool nk_ui_take_event(NkUi *ui, NkUiEventType type, NkUiNavDir *dir) {
             if (dir != NULL) {
                 *dir = event->dir;
             }
+            /* The screen may move the focus for it (Home and End do): a press made before
+               stays with the control it was made on. */
+            nk_ui_bind_waiting(ui, i);
             nk_ui_consume_event(ui, i);
             return true;
         }

@@ -1551,6 +1551,27 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(dup2.call_args.args[1], 1)
                 self.assertEqual(list((fx.data / "reports").glob("*")), [])
 
+    def test_report_that_cannot_be_removed_from_a_full_drive(self) -> None:
+        # #6191: something else holds the ZIP. The answer stays "no space", and the report says it was kept.
+        import nk_cli
+
+        class Full(io.StringIO):
+            def flush(self) -> None:
+                raise OSError(errno.ENOSPC, "write")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(Path(tmp))
+            args = ["nk_cli.py", "report", "--no-doctor", "--json", "--user-data-root", str(fx.data)]
+            with (mock.patch.object(sys, "argv", args), mock.patch.object(nk_cli, "_use_utf8_standard_streams"),
+                  mock.patch.object(nk_cli.os, "dup2") as dup2, mock.patch.object(sys, "stdout", Full()),
+                  mock.patch.object(sys, "stderr", io.StringIO()) as said,
+                  mock.patch.object(Path, "unlink", side_effect=PermissionError(errno.EACCES, "in use"))):
+                self.assertEqual(nk_cli.main(), 28)
+            os.close(dup2.call_args.args[0])
+            self.assertEqual([call.args[1] for call in dup2.call_args_list], [2, 1])
+            self.assertIn("could not be removed", said.getvalue())
+            self.assertEqual(len(list((fx.data / "reports").glob("*.zip"))), 1)
+
     @unittest.skipUnless(os.path.exists("/dev/full"), "needs a full device")
     def test_answer_on_a_full_device(self) -> None:
         for extra in (["--preview"], []):

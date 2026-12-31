@@ -38988,10 +38988,11 @@ static void homebrew_came_with_saves(PlayerApp *app, const char *root, const cha
     assert(player_app_back_up_saves(app, game, "20261229-100900", PLAYER_SAVE_BACKUP_MANUAL, second,
                                     sizeof(second), error, sizeof(error)) == PLAYER_SAVES_DONE);
     assert(strstr(error, "WORLD.BIN") && stick_test_zip_text(second, save, "changed too"));
-    /* #6192: 32 DATA files, WORLD and, on the shared stick, five PART files. */
+    /* #6192: 32 DATA files and WORLD, with LIMIT on a stick of its own and five PART files on the
+       shared one. */
     assert(strstr(error, "DATA00.BIN") && !strstr(error, "SAVE.DAT"));
     assert(strstr(error, shared ? "PART0.BIN, WORLD.BIN, DATA00.BIN, DATA01.BIN, DATA02.BIN, DATA03.BIN and 32 more"
-                                : "WORLD.BIN, DATA00.BIN, DATA01.BIN, DATA02.BIN, DATA03.BIN, DATA04.BIN and 27 more"));
+                                : "WORLD.BIN, DATA00.BIN, DATA01.BIN, DATA02.BIN, DATA03.BIN, DATA04.BIN and 28 more"));
     assert(stick_test_zip_count(second, "PSP/GAME/COOL/DATA") == 0u);
     assert(stick_test_zip_count(first, "PSP/GAME/COOL/DATA") == HOMEBREW_SMALL_FILES);
     /* Too many for a backup: the program's folder stays out of it, and a restore of the other save leaves
@@ -39002,7 +39003,7 @@ static void homebrew_came_with_saves(PlayerApp *app, const char *root, const cha
                                     sizeof(second), error, sizeof(error)) == PLAYER_SAVES_DONE);
     assert(strstr(error, "PSP/GAME/COOL") != NULL && stick_test_zip_count(second, "PSP/GAME") == 0u);
     assert(strstr(error, "WORLD.BIN") && strstr(error, "DATA00.BIN") &&
-           strstr(error, shared ? "and 32 more" : "and 27 more"));
+           strstr(error, shared ? "and 32 more" : "and 28 more"));
     assert(stick_test_zip_text(second, savedata, "a save of its own"));
     stick_test_file(root, savedata, "changed");
     kept[0] = '\0';
