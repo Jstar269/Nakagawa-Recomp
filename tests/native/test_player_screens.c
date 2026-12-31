@@ -18197,6 +18197,225 @@ static void test_library_launch_bar(void) {
     free(many);
 }
 
+/* Player UI design, Layout grid and Screens. Use the capture tool's logical
+   viewports and synthetic art so that the same edges can be checked without SDL. */
+static void test_player_page_edges(void) {
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {.host = NK_UI_HOST_LAUNCHER, .text = &text};
+    NkUi *ui = screen_ui_create(&config);
+    CHECK(ui, "create the page review");
+    if (!ui) return;
+    set_still_prefs(ui, NK_UI_PROMPT_KEYCAPS);
+    uint8_t pixels[4 * 8 * 4];
+    memset(pixels, 255, sizeof(pixels));
+    NkUiImage image = {8, 4, pixels, nk_ui_image_new_serial()};
+    PlayerUiTitle game = k_titles[0];
+    game.title = "Summer Rally: The Last Set";
+    game.disc_id = "ULUS00000";
+    game.picture = game.icon = &image;
+    game.is_demo = false;
+    game.ace_shown = game.ace_enabled = true;
+    game.save_folder_enabled = true;
+    game.can_build_for_android = true;
+    PlayerUiTitleModel page = {.title = &game, .page = PLAYER_UI_GAME_HOME, .disc_version = "1.01",
+                               .achievement_total = 40, .achievements_status = "Active"};
+    NkUiViewport v = {960, 544, 1, 100, 150, 0, 0};
+    NkUiRect a, b;
+    const NkUiDrawList *draw;
+    for (int i = 0; i < 3; ++i) {
+        v.text_size_pct = i ? 150 : 100;
+        if (i == 2) {
+            v.pixel_w = 640;
+            v.pixel_h = 480;
+            page.achievement_total = 0;
+        }
+        nk_ui_set_viewport(ui, &v);
+        page.logical_width = v.pixel_w;
+        page.logical_height = v.pixel_h;
+        nk_ui_begin(ui, 0);
+        (void)player_ui_screen_title(ui, &page);
+        draw = end_frame(ui);
+        CHECK(draw && nk_ui_element_rect(ui, PLAYER_UI_ID_TITLE_PRIMARY, &a) &&
+              nk_ui_element_rect(ui, PLAYER_UI_ID_GAME_OPTIONS, &b) && a.y == b.y &&
+              a.x + a.w < b.x, "Play and Options fit side by side on short screens");
+        CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_TITLE_ACE, &a) &&
+              nk_ui_element_rect(ui, PLAYER_UI_ID_TITLE_SAVES, &b) &&
+              a.y + a.h + NK_UI_FOCUS_RING_OUTSET <= b.y, "Play mode clears the shortcuts");
+        CHECK(draw && !draw_runs_holding(draw, "…"), "the shortcuts have whole names");
+        if (page.achievement_total) {
+            CHECK(nk_ui_element_rect(ui, nk_ui_child_id(PLAYER_UI_ID_GAME_ACHIEVEMENTS, 6), &a) &&
+                  a.y + a.h <= v.pixel_h - NK_UI_FOCUS_RING_OUTSET, "achievement progress has a margin");
+        }
+    }
+    game.primary_action_enabled = false;
+    game.setting_up = true;
+    game.primary_action_label = "Setting up";
+    page.stalled_game_notice_visible = false;
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_title(ui, &page);
+    draw = end_frame(ui);
+    NkUiTheme day = nk_ui_game_theme(&image);
+    CHECK(find_command(draw, PLAYER_UI_ID_TITLE_PRIMARY, NK_UI_DRAW_RECTANGLE, day.surface_raised),
+          "a disabled action keeps its shaded fill on a light game page");
+    game.setting_up = false;
+    page.stalled_game_notice_visible = true;
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_title(ui, &page);
+    draw = end_frame(ui);
+    CHECK(find_command(draw, nk_ui_child_id(PLAYER_UI_ID_TITLE_STALL_STOP_GAME, 2),
+                       NK_UI_DRAW_TEXT, day.error), "Stop uses the dark danger ink on light art");
+
+    CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_TITLE_STALL_KEEP_WAITING, &a) &&
+          nk_ui_element_rect(ui, PLAYER_UI_ID_TITLE_SAVES, &b) &&
+          a.y + a.h + NK_UI_FOCUS_RING_OUTSET <= b.y, "Keep waiting clears the shortcuts");
+    game.picture = NULL;
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_title(ui, &page);
+    draw = end_frame(ui);
+    const NkUiDrawCmd *title = draw_run_starting(draw, "Summer Rally");
+    CHECK(title && title->clip[1] == title->bounds[1], "the stalled title clears the bar without art");
+
+    v = (NkUiViewport){412, 915, 1, 100, 150, 0, 0};
+    nk_ui_set_viewport(ui, &v);
+    page.logical_width = v.pixel_w;
+    page.logical_height = v.pixel_h;
+    page.stalled_game_notice_visible = false;
+    game = k_titles[0];
+    game.icon = game.picture = &image;
+    game.disc_id = "TEST00001";
+    game.is_demo = false;
+    game.save_folder_enabled = true;
+    game.can_build_for_android = true;
+    page.page = PLAYER_UI_GAME_OPTIONS;
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_title(ui, &page);
+    draw = end_frame(ui);
+    const NkUiDrawCmd *details = draw_run_starting(draw, NK_UI_STR(GAME_MORE));
+    const NkUiDrawCmd *saves = draw_run_starting(draw, NK_UI_STR(TITLE_SAVES));
+    CHECK(details && saves && details->bounds[0] == saves->bounds[0], "Options labels share a left edge");
+    CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_TITLE_BACK, &a) && a.x >= NK_UI_GUTTER_NARROW,
+          "the sheet's Back button clears the edge");
+    page.page = PLAYER_UI_GAME_PICTURES;
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_title(ui, &page);
+    draw = end_frame(ui);
+    CHECK(draw && nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x534), &a) &&
+          a.h <= a.w / 2 + 1, "the gallery follows the picture's aspect on a phone");
+    CHECK(draw_run_starting(draw, NK_UI_STR(GAME_VIEW_GALLERY)), "the gallery heading matches Options");
+    page.page = PLAYER_UI_GAME_COPY;
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_title(ui, &page);
+    draw = end_frame(ui);
+    const NkUiDrawCmd *facts = draw_run_starting(draw, "Disc ");
+    const NkUiDrawCmd *disc = draw_run_starting(draw, game.disc_id);
+    CHECK(facts && disc && disc->bounds[1] >= facts->bounds[3] + NK_UI_SPACE_2,
+          "disc facts and the ID have separate lines with space");
+
+    PlayerUiTitle games[] = {game, game};
+    PlayerUiLibraryModel shelf = {.titles = games, .title_count = 2, .logical_width = 412,
+                                  .logical_height = 915};
+    nk_ui_bar_status(ui)->build = PLAYER_UI_ID_BUILD_RING;
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_library(ui, &shelf);
+    draw = end_frame(ui);
+    CHECK(draw && nk_ui_element_rect(ui, PLAYER_UI_ID_BUILD_RING, &a) &&
+          a.w >= NK_UI_CONTROL_HEIGHT, "the activity ring has a full tap target");
+    CHECK(draw_run_starting(draw, NK_UI_STR(LIBRARY_GAME_PAGE)), "the stacked dock names Game page");
+    CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_PLAY, &a) &&
+          nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_OPEN, &b) &&
+          a.h == b.h && a.y == b.y && b.x + b.w <= 392, "the two dock buttons line up");
+    shelf.menu = true;
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_library(ui, &shelf);
+    draw = end_frame(ui);
+    CHECK(draw && nk_ui_element_rect(ui, nk_ui_child_id(PLAYER_UI_ID_LIBRARY_FIND, 5), &a),
+          "Find has a destination arrow");
+    CHECK(nk_ui_element_rect(ui, nk_ui_child_id(PLAYER_UI_ID_LIBRARY_ADD, 5), &b),
+          "Add game has a destination arrow");
+    shelf.menu = false;
+    shelf.filters = true;
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_library(ui, &shelf);
+    draw = end_frame(ui);
+    CHECK(find_command(draw, PLAYER_UI_ID_LIBRARY_SHOW, NK_UI_DRAW_RECTANGLE,
+                       nk_ui_theme(ui)->surface_high), "the chosen filter stays marked when focus moves");
+
+    PlayerUiCollectionModel scan = {.width = 412, .height = 915, .line = "Looking for games.",
+        .looking = true, .count = 1, .next = true,
+        .rows = {{.title = "Summer Rally", .file = "Sample.iso", .ticked = true}}};
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_collection(ui, &scan);
+    draw = end_frame(ui);
+    CHECK(draw && !nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x3006), &a),
+          "a search result has no checkbox until it can be changed");
+    CHECK(find_command(draw, NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x30a7), NK_UI_DRAW_BORDER, 0),
+          "Next looks like a button above the results");
+
+    PlayerUiSettingsModel settings = {.section = PLAYER_UI_SOUND, .logical_width = 412,
+                                      .logical_height = 915, .volume = 80, .host = NK_HOST_ANDROID};
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_settings(ui, &settings);
+    draw = end_frame(ui);
+    CHECK(find_command(draw, PLAYER_UI_ID_SETTINGS_VOLUME_DOWN, NK_UI_DRAW_BORDER, 0),
+          "minus looks like a button");
+    CHECK(find_command(draw, PLAYER_UI_ID_SETTINGS_VOLUME_UP, NK_UI_DRAW_BORDER, 0),
+          "plus looks like a button");
+    const NkUiDrawCmd *volume = draw_run_starting(draw, "80%");
+    CHECK(volume && nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_VOLUME_DOWN, &a) &&
+          nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_VOLUME_UP, &b) &&
+          fabsf(volume->bounds[0] + volume->bounds[2] - a.x - a.w - b.x) <= 2,
+          "volume sits halfway between its buttons");
+    settings.section = PLAYER_UI_CONTROLS;
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_settings(ui, &settings);
+    draw = end_frame(ui);
+    CHECK(draw && !draw_run_starting(draw, NK_UI_STR(SETTINGS_KEYBOARD_AND_MOUSE)),
+          "Android has no invented keyboard and mouse connection");
+    settings.controller_line = "Test pad";
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_settings(ui, &settings);
+    CHECK(draw_run_starting(end_frame(ui), "Test pad"), "Android keeps the connected controller name");
+    settings.controller_line = NULL;
+    settings.host = NK_HOST_WINDOWS;
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_settings(ui, &settings);
+    CHECK(draw_run_starting(end_frame(ui), NK_UI_STR(SETTINGS_KEYBOARD_AND_MOUSE)),
+          "the PC still names its default input");
+    settings.section = PLAYER_UI_CONNECTIONS;
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_settings(ui, &settings);
+    draw = end_frame(ui);
+    CHECK(draw && !draw_run_starting(draw, NK_UI_STR(PREF_ONLINE)), "Connections omits the index hint");
+    CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_SECTIONS, &a) &&
+          a.w < settings.logical_width / 2, "the phone Back label stays on the left");
+    settings.go_offline = true;
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_settings(ui, &settings);
+    draw = end_frame(ui);
+    CHECK(draw && draw_run_starting(draw, "Go offline"), "Connections keeps the offline reason");
+
+    char query[32] = "Summer";
+    UiKeyboard keyboard;
+    ui_keyboard_init(&keyboard, query, sizeof(query)-1, player_ui_find_accepts, NULL);
+    shelf.filters = false;
+    shelf.find_open = true;
+    shelf.find_query = query;
+    shelf.find_keyboard = &keyboard;
+    for (int i = 0; i < 2; ++i) {
+        v.pixel_w = i ? 960 : 640;
+        v.pixel_h = i ? 544 : 480;
+        nk_ui_set_viewport(ui, &v);
+        shelf.logical_width = v.pixel_w;
+        shelf.logical_height = v.pixel_h;
+        nk_ui_begin(ui, 0);
+        (void)player_ui_screen_library(ui, &shelf);
+        CHECK(end_frame(ui) && nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_FIND_DONE, &a) &&
+              a.y + a.h <= v.pixel_h - NK_UI_PROMPT_BAR_HEIGHT,
+              "Done clears the keyboard prompts on a short screen");
+    }
+    nk_ui_destroy(ui);
+}
+
 static void test_game_home(void) {
     PlayerUiTitle game = k_titles[0];
     game.title = "Synthetic Rally";
@@ -19108,14 +19327,14 @@ static void test_settings_main_pause_in_background(int w, int h, int pct) {
    row captions, bar, scroll clips and focus, across the four original sizes. */
 static void test_settings_main_keeps_main_layout(void) {
     static const struct { int w, h, pct; uint32_t geometry[PLAYER_UI_SECTIONS]; } cases[] = {
-        {1280, 720, 100, {0xEF1B92B6u, 0x9F366848u, 0xB7F5669Cu, 0x4CB301ABu, 0xA385D7C4u,
-                          0xFF33D739u, 0xEB651AC8u, 0x3F7602E9u, 0x2010D780u}},
-        {960, 540, 100, {0x7170EBC4u, 0x9E569186u, 0x1096539Fu, 0x98964077u, 0x46DA25A3u,
-                          0xF05B5D61u, 0x96E538FEu, 0xD1E9231Bu, 0x454FEB88u}},
-        {960, 540, 150, {0xAF4A701Eu, 0xF105E706u, 0x687DBF0Fu, 0x70A62D4Au, 0xEA3C899Au,
-                          0x857ED9E8u, 0x80C3D638u, 0x4D89C4F5u, 0x0CE1227Au}},
-        {640, 480, 150, {0x52CFFA8Eu, 0x2E80062Au, 0x53677141u, 0xD10CF6EFu, 0xD54C3455u,
-                          0xC420258Au, 0x166F7438u, 0xA0EC154Du, 0x91ABED06u}}
+        {1280, 720, 100, {0xEF1B92B6u, 0x9F366848u, 0xB7F5669Cu, 0x7B1E2E39u, 0xA385D7C4u,
+                          0x411F71B0u, 0x69F07433u, 0x3F7602E9u, 0x5DE5BB18u}},
+        {960, 540, 100, {0x7170EBC4u, 0x9E569186u, 0x1096539Fu, 0x6F132165u, 0x46DA25A3u,
+                          0x65B3D481u, 0x720AA411u, 0xD1E9231Bu, 0x438C79E8u}},
+        {960, 540, 150, {0xAF4A701Eu, 0xF105E706u, 0x687DBF0Fu, 0xCC7A3EA8u, 0xEA3C899Au,
+                          0x84E6EEA7u, 0x958180F1u, 0x4D89C4F5u, 0xAE40F57Au}},
+        {640, 480, 150, {0x52CFFA8Eu, 0x2E80062Au, 0x53677141u, 0xF0448D5Eu, 0xD54C3455u,
+                          0xA751B08Du, 0x384A8A75u, 0xA0EC154Du, 0xCE57A3D8u}}
     };
     for (size_t c = 0; c < sizeof(cases)/sizeof(cases[0]); c++) {
         NkUiTextBackend text = screen_test_text_backend();
@@ -31593,6 +31812,7 @@ int main(int argc, char **argv) {
     test_router();
     test_library_launch_bar();
     test_game_home();
+    test_player_page_edges();
     test_screen_actions();
     test_refresh_advice_classifier();
     test_error_details_fit_the_minimum_window();

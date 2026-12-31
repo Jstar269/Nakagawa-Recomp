@@ -214,14 +214,14 @@ static bool draw_key(NkUi *ui, NkUiId id, uint32_t flags, const NkUiLayout *layo
 }
 
 /* A character key: a small button whose label keeps its case. */
-static bool character_key(NkUi *ui, NkUiId id, const char *label, bool usable) {
+static bool character_key(NkUi *ui, NkUiId id, const char *label, bool usable, bool compact) {
     const uint32_t flags = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_GROW | NK_UI_BUTTON_ROW;
     NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY, 0u);
     NkUiLayout layout;
     memset(&layout, 0, sizeof(layout));
     layout.width = (NkUiSizing){NK_UI_SIZE_GROW, 0.0f, 0.0f, 0.0f};
     layout.height = (NkUiSizing){NK_UI_SIZE_FIXED,
-                                 nk_ui_bar_status(ui)->compact ? NK_UI_CONTROL_HEIGHT_SMALL :
+                                 compact ? NK_UI_CONTROL_HEIGHT_SMALL :
                                      nk_ui_line_box(ui, NK_UI_CONTROL_HEIGHT_SMALL, &text), 0.0f,
                                  0.0f};
     layout.direction = NK_UI_LAYOUT_ROW;
@@ -298,6 +298,7 @@ UiKeyboardResult ui_keyboard_draw(NkUi *ui, UiKeyboard *keyboard, const UiKeyboa
         if (pad->done) return UI_KEYBOARD_DONE;
         return UI_KEYBOARD_NONE;
     }
+    bool compact = view->compact || nk_ui_bar_status(ui)->compact;
     for (unsigned r = 0u; r < UI_KEYBOARD_CHAR_ROWS; ++r) {
         NkUiLayout row = keyboard_row(NK_UI_SPACE_1);
         if (!nk_ui_begin_container(ui, view->part_base + 1u + r, &row, NULL)) continue;
@@ -307,7 +308,7 @@ UiKeyboardResult ui_keyboard_draw(NkUi *ui, UiKeyboard *keyboard, const UiKeyboa
             char label[5];
             (void)ui_keyboard_utf8(cp, label);
             if (character_key(ui, view->key_base + place, label,
-                              ui_keyboard_can_type(keyboard, cp)) &&
+                              ui_keyboard_can_type(keyboard, cp), compact) &&
                 type_codepoint(keyboard, cp)) {
                 result = UI_KEYBOARD_EDITED;
             }

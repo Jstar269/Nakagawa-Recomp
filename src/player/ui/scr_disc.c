@@ -342,14 +342,14 @@ static bool collection_row(NkUi *ui, NkUiId id, const NkUiPageSize *p, float wid
     nk_ui_register_button(ui, id, looking ? NK_UI_BUTTON_DISABLED : NK_UI_BUTTON_NOT_DEFAULT);
     bool focus = nk_ui_button_focused(ui, id);
     NkUiStyle style = {.corner_radius = 8, .fill_rgba =
-        focus || nk_ui_hovered(ui, id) ? theme->surface_high : 0};
+        !looking && (focus || nk_ui_hovered(ui, id)) ? theme->surface_high : 0};
     if (!nk_ui_begin_container(ui, id, &row, &style)) return false;
     if (focus) nk_ui_focus_ring(ui, id, 8);
     float icon = p->portrait ? 72 : 90;
     NkUiImageArt art = {NULL, item->icon, 1};
     nk_ui_image_art(ui, id + 1, sizing_fixed(icon), sizing_fixed(icon * 5 / 9), &art);
     float box = fmaxf(24, nk_ui_text_scale(ui) * 20);
-    float room = width - icon - box - 40;
+    float room = width - icon - 28 - (looking ? 0 : box + row.gap);
     NkUiLayout name = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(room), sizing_fit(), 0);
     if (nk_ui_begin_container(ui, id + 2, &name, NULL)) {
         NkUiTextStyle text = scr_type(NK_UI_FONT_BODY_SEMIBOLD, p->body, theme->paper);
@@ -362,7 +362,7 @@ static bool collection_row(NkUi *ui, NkUiId id, const NkUiPageSize *p, float wid
     NkUiStyle mark = {.corner_radius = 5, .border_width = 1,
                       .border_rgba = item->ticked ? theme->accent_dark : theme->muted,
                       .fill_rgba = item->ticked ? theme->accent_dark : theme->surface};
-    if (nk_ui_begin_container(ui, id + 4, &check, &mark)) {
+    if (!looking && nk_ui_begin_container(ui, id + 4, &check, &mark)) {
         if (item->ticked) {
             /* A fallback font can leave a narrow checkmark against the left edge. */
             static const NkUiShape strokes[] = {
@@ -376,7 +376,7 @@ static bool collection_row(NkUi *ui, NkUiId id, const NkUiPageSize *p, float wid
     }
     nk_ui_end_container(ui);
     nk_ui_access_set(ui, id, item->title);
-    nk_ui_access_add(ui, id, item->ticked ? NK_UI_STR(LIBRARY_SELECTED) : NK_UI_STR(COLLECTION_NOT_SELECTED));
+    if (!looking) nk_ui_access_add(ui, id, item->ticked ? NK_UI_STR(LIBRARY_SELECTED) : NK_UI_STR(COLLECTION_NOT_SELECTED));
     nk_ui_access_add(ui, id, item->file);
     return !looking && nk_ui_take_activation(ui, id);
 }
@@ -411,6 +411,8 @@ PlayerUiAction player_ui_screen_collection(NkUi *ui, const PlayerUiCollectionMod
         if (nk_ui_begin_container(ui, base + 117, &content, NULL)) {
             NkUiTextStyle heading = scr_type(NK_UI_FONT_DISPLAY_BOLD, p.name, theme->paper);
             heading.wrap = true;
+            if (p.portrait && nk_ui_text_width(ui, m->line, &heading) > width)
+                heading = scr_type(NK_UI_FONT_DISPLAY_BOLD, p.body, theme->paper);
             nk_ui_text(ui, base + 118, m->line, &heading);
             if (m->choose) {
                 if (scr_command(ui, PLAYER_UI_ID_DISC_PRIMARY, &p, SCR_ADD, NK_UI_STR(COLLECTION_FOLDER),
@@ -450,8 +452,9 @@ PlayerUiAction player_ui_screen_collection(NkUi *ui, const PlayerUiCollectionMod
                 for (size_t i = 0; i < sizeof(choices)/sizeof(choices[0]); i++) {
                     if (!choices[i].label) continue;
                     NkUiTextStyle label = scr_type(NK_UI_FONT_BODY_SEMIBOLD, p.body, theme->paper);
-                    nk_ui_flow_item(ui, &flow, ceilf(nk_ui_text_width(ui, choices[i].label, &label)) + 18);
-                    if (scr_command(ui, base + 164 + i, &p, SCR_NONE, choices[i].label, 0, 0, true))
+                    float button = fminf(width, ceilf(nk_ui_text_width(ui, choices[i].label, &label)) + 18);
+                    nk_ui_flow_item(ui, &flow, button);
+                    if (scr_command(ui, base + 164 + i, &p, SCR_NONE, choices[i].label, button, 0, false))
                         answer = collection_action(choices[i].op, SIZE_MAX);
                 }
                 nk_ui_flow_end(ui, &flow);

@@ -936,6 +936,8 @@ void nk_ui_bar_build(NkUi *ui, NkUiBarStatus *bar, const char *percent) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiId id = bar->build;
     NkUiLayout row = nk_ui_row(nk_ui_fit(), nk_ui_fixed(NK_UI_CONTROL_HEIGHT), 10);
+    row.width.min = NK_UI_CONTROL_HEIGHT;
+    row.align_x = NK_UI_ALIGN_CENTER;
     NkUiShapeArt art = {0, 0, 28, 28, bar->ring, sizeof(bar->ring) / sizeof(bar->ring[0])};
     nk_ui_register_button(ui, id, NK_UI_BUTTON_NOT_DEFAULT);
     if (!nk_ui_begin_container(ui, id, &row, NULL)) return;

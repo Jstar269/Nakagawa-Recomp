@@ -95,6 +95,7 @@ typedef struct {
     const char *done_label;   /* "Done" when NULL */
     const char *cancel_label; /* "Cancel" when NULL */
     const UiKeyboardPad *pad; /* taken earlier this frame; NULL: taken while it is drawn */
+    bool compact;             /* Use short keys when the page has little height. */
 } UiKeyboardView;
 
 typedef enum {

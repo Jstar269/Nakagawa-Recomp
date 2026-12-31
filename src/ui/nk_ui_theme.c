@@ -125,7 +125,7 @@ NkUiPageSize nk_ui_page(float w, float h, float z) {
     p.target = p.portrait ? 48 : h > 800 ? roundf(46 * p.base) : 44;
     p.gap = p.portrait || p.short_page ? 12 : roundf(16 * p.base);
     p.launch = p.portrait ? (p.large ? 176 : 90) : h <= 600 ? 84 : roundf(122 * p.base);
-    p.shortcuts = h < 490 || (p.large && h < 620) ? 74 : h <= 600 ? 100 : roundf(124 * p.base);
+    p.shortcuts = p.large && h < 620 ? 96 : p.short_page ? 74 : h <= 600 ? 100 : roundf(124 * p.base);
     if (z > 1.5f) {
         p.launch = p.portrait ? 226 : 132;
         p.shortcuts = 128;
@@ -198,6 +198,7 @@ NkUiTheme nk_ui_game_theme(const NkUiImage *scene) {
         t.accent_hover = day[k].hover;
         t.accent_pressed = day[k].pressed;
         t.warning = 0x814217FF;
+        t.error = 0x941F1AFF;
     }
     t.focus = t.accent_dark;
     return t;

@@ -252,7 +252,8 @@ static void settings_level(SettingsList *list, const char *name, const char *sen
     NkUi *ui = list->ui;
     const NkUiPageSize *p = list->p;
     const NkUiTheme *theme = nk_ui_theme(ui);
-    float step = p->target, center = 68 * nk_ui_text_scale(ui);
+    float step = fmaxf(p->target, roundf(p->body * nk_ui_text_scale(ui) * NK_UI_COMMAND_HEIGHT_EM));
+    float center = 68 * nk_ui_text_scale(ui);
     float room = list->width - 2*step - center - 20;
     bool stack = room < 12 * p->body * nk_ui_text_scale(ui);
     if (stack) room = list->width - 16;
@@ -277,17 +278,18 @@ static void settings_level(SettingsList *list, const char *name, const char *sen
         if (percent) snprintf(number, sizeof(number), NK_UI_STR(SETTINGS_LEVEL_PERCENT_FORMAT), level);
         else snprintf(number, sizeof(number), "%d", level);
         const char *value = !percent && !level ? settings_on_off(false) : number;
-        if (scr_command(ui, down, p, SCR_NONE, NK_UI_STR(SETTINGS_DECREASE), step, 0, true))
+        if (scr_command(ui, down, p, SCR_NONE, NK_UI_STR(SETTINGS_DECREASE), step, 0, false))
             list->result = settings_op(decrease);
         access_row(ui, down, name, value, NK_UI_STR(SHARED_ACCESS_DECREASE));
         NkUiLayout box = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(center), sizing_fit(), 0);
         box.align_x = NK_UI_ALIGN_CENTER;
         if (nk_ui_begin_container(ui, nk_ui_child_id(id, 5), &box, NULL)) {
             NkUiTextStyle style = scr_type(NK_UI_FONT_BODY_MEDIUM, p->body, theme->paper);
+            style.wrap = false;
             nk_ui_text(ui, nk_ui_child_id(id, 6), value, &style);
             nk_ui_end_container(ui);
         }
-        if (scr_command(ui, up, p, SCR_NONE, NK_UI_STR(SETTINGS_INCREASE), step, 0, true))
+        if (scr_command(ui, up, p, SCR_NONE, NK_UI_STR(SETTINGS_INCREASE), step, 0, false))
             list->result = settings_op(increase);
         access_row(ui, up, name, value, NK_UI_STR(SHARED_ACCESS_INCREASE));
         nk_ui_focus_changes(ui, down);
@@ -378,7 +380,8 @@ static void settings_choices(SettingsList *list, const PlayerUiSettingsModel *m,
     case PLAYER_UI_CONTROLS:
         settings_row(list, PLAYER_UI_ID_SETTINGS_CONTROLLER, PLAYER_UI_SETTINGS_OPEN_CONTROLLER,
                      NK_UI_STR(SETTINGS_CONTROLLER_AND_KEYBOARD), NK_UI_STR(SETTINGS_HELP_CONTROLS),
-                     safe_text(m->controller_line, NK_UI_STR(SETTINGS_KEYBOARD_AND_MOUSE)), SCR_LINK);
+                     pc ? safe_text(m->controller_line, NK_UI_STR(SETTINGS_KEYBOARD_AND_MOUSE)) :
+                          m->controller_line, SCR_LINK);
         break;
     case PLAYER_UI_LIBRARY:
         settings_row(list, PLAYER_UI_ID_SETTINGS_LAUNCHER_THEME, PLAYER_UI_SETTINGS_CYCLE_LAUNCHER_THEME,
@@ -433,7 +436,7 @@ static void settings_choices(SettingsList *list, const PlayerUiSettingsModel *m,
     case PLAYER_UI_CONNECTIONS:
         settings_row(list, PLAYER_UI_ID_SETTINGS_ONLINE, PLAYER_UI_SETTINGS_OPEN_ONLINE,
                      NK_UI_STR(SETTINGS_ONLINE_AND_DEVELOPER), m->go_offline ? NK_UI_STR(SHARED_OFFLINE_REASON) :
-                     NK_UI_STR(PREF_ONLINE), NULL, SCR_LINK);
+                     NULL, NULL, SCR_LINK);
         break;
     case PLAYER_UI_DEVICE:
         settings_row(list, PLAYER_UI_ID_SETTINGS_UPDATES, PLAYER_UI_SETTINGS_CHECK_UPDATES,
@@ -5663,7 +5666,7 @@ PlayerUiAction player_ui_screen_settings(NkUi *ui, const PlayerUiSettingsModel *
             SettingsList list = {ui, &p, room, tab, {0}};
             if (group == PLAYER_UI_DISPLAY || p.portrait) {
                 if (scr_command(ui, PLAYER_UI_ID_SETTINGS_SECTIONS, &p, SCR_BACK, sections[group].name,
-                                room, 0, true))
+                                0, 0, true))
                     result = settings_select(group == PLAYER_UI_DISPLAY ? PLAYER_UI_GAMES : PLAYER_UI_SECTIONS);
             } else {
                 scr_name(ui, SET_ID_TEXT, sections[group].name, room, p.body + 8, p.body, theme->paper, false);

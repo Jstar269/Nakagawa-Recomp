@@ -72,7 +72,7 @@ static inline void access_row(NkUi *ui, NkUiId id, const char *name, const char 
 typedef enum {
     SCR_NONE, SCR_BACK, SCR_NEXT, SCR_PLAY, SCR_MORE, SCR_FIND, SCR_ADD,
     SCR_SETTINGS, SCR_MENU, SCR_LIST, SCR_GRID, SCR_SORT, SCR_FILTER, SCR_BOX, SCR_INFO,
-    SCR_SOUND, SCR_MUTE, SCR_DEVICE, SCR_SAVE, SCR_PAD, SCR_CUP, SCR_GAMES, SCR_ACCESS, SCR_GLOBE
+    SCR_SOUND, SCR_MUTE, SCR_DEVICE, SCR_SAVE, SCR_PAD, SCR_CUP, SCR_GAMES, SCR_ACCESS, SCR_GLOBE, SCR_SPACE
 } ScrSymbol;
 
 NkUiTextStyle scr_type(int font, int size, uint32_t color);
@@ -87,7 +87,7 @@ PlayerUiActionKind scr_mast(NkUi *ui, NkUiId id, const NkUiPageSize *page, float
 void scr_rule(NkUi *ui, NkUiId id, bool vertical, uint32_t color);
 bool scr_command(NkUi *ui, NkUiId id, const NkUiPageSize *page, ScrSymbol symbol,
                  const char *name, float width, uint32_t flags, bool tool);
-typedef enum { SCR_VALUE, SCR_LINK, SCR_OFF, SCR_ON } ScrRowEnd;
+typedef enum { SCR_VALUE, SCR_SELECTED, SCR_LINK, SCR_OFF, SCR_ON } ScrRowEnd;
 bool scr_row(NkUi *ui, NkUiId id, const NkUiPageSize *page, const char *label,
              const char *hint, const char *value, float width, ScrRowEnd end_kind, uint32_t flags,
              ScrSymbol icon);

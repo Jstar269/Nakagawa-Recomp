@@ -2369,7 +2369,8 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.launcher_theme = player_ui_launcher_theme_name(app);
     snprintf(player->settings_controller, sizeof(player->settings_controller), "%s",
              player_ui_controller_label(&app->settings));
-    model.controller_line = player->settings_controller;
+    if (player_ui_host_is_pc(model.host) || app->settings.controller_connected)
+        model.controller_line = player->settings_controller;
     /* nk_platform_get_path creates the folder, and it cannot change while the
        player runs, so it is looked up once. */
     if (player->settings_saves[0] == '\0' &&

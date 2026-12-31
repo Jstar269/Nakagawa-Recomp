@@ -565,7 +565,7 @@ static const NkUiShape signs[][14] = {
                  STROKE(2,6,1.8f,12), STROKE(20.2f,6,1.8f,12), STROKE(11,11,2,11)},
     [SCR_INFO] = {RING(12,12,11), STROKE(11,10,2,8), STROKE(11,6,2,2)},
     [SCR_SOUND] = {QUAD(2,9,12,3,12,21,2,15), STROKE(15,8,2,8), STROKE(20,5,2,14)},
-    [SCR_MUTE] = {QUAD(2,9,12,3,12,21,2,15), STROKE(15,11,8,2)},
+    [SCR_MUTE] = {QUAD(2,9,12,3,12,21,2,15), QUAD(14,9,16,7,23,15,21,17), QUAD(14,15,21,7,23,9,16,17)},
     [SCR_DEVICE] = {FRAME(5,1,14,22), STROKE(10,18,4,2)},
     [SCR_SAVE] = {FRAME(3,2,18,20), STROKE(8,3,2,5), STROKE(14,3,2,5), FRAME(7,12,10,9)},
     [SCR_PAD] = {STROKE(6,5,12,2), QUAD(5,5,7,6,3,19,1,19), QUAD(17,6,19,5,23,19,21,19),
@@ -589,6 +589,10 @@ static const NkUiShape signs[][14] = {
 
 void scr_symbol(NkUi *ui, NkUiId id, ScrSymbol symbol, float size, uint32_t color) {
     if (symbol == SCR_NONE) return;
+    if (symbol == SCR_SPACE) {
+        nk_ui_spacer(ui, id, sizing_fixed(size), sizing_fixed(1));
+        return;
+    }
     NkUiShapeArt art = {0, 0, 24, 24, signs[symbol], 0};
     while (art.count < 14 && art.shapes[art.count].kind) ++art.count;
     nk_ui_symbol(ui, id, &art, size, color);
@@ -662,11 +666,11 @@ bool scr_command(NkUi *ui, NkUiId id, const NkUiPageSize *p, ScrSymbol symbol,
         style.border_rgba = NK_UI_ACTION_EDGE;
         if (theme->ink == 0xffffffff) {
             style.border_rgba = theme->line_strong;
-            if (!hot) style.fill_rgba = theme->surface;
+            if (!hot && !disabled) style.fill_rgba = theme->surface;
         }
     }
     if (nk_ui_pressed(ui, id)) style.fill_rgba = primary ? theme->accent_pressed : theme->pressed;
-    uint32_t ink = disabled ? theme->muted : primary ? theme->ink : theme->paper;
+    uint32_t ink = disabled ? theme->muted : nk_ui_button_text_rgba(ui, flags);
     if (!nk_ui_begin_container(ui, id, &row, &style)) return false;
     if (nk_ui_button_focused(ui, id)) nk_ui_focus_ring(ui, id, style.corner_radius);
     if (symbol != SCR_NEXT) scr_symbol(ui, nk_ui_child_id(id, 1), symbol, sign, ink);
@@ -709,7 +713,7 @@ bool scr_row(NkUi *ui, NkUiId id, const NkUiPageSize *p, const char *label,
     bool active = nk_ui_button_focused(ui, id) && !nk_ui_touch_input(ui);
     NkUiStyle style = {.corner_radius = 7, .transition = NK_UI_TRANSITION_COLOR,
                        .transition_s = NK_UI_MOTION_FAST};
-    if (active || nk_ui_hovered(ui, id)) style.fill_rgba = theme->surface_high;
+    if (active || end_kind == SCR_SELECTED || nk_ui_hovered(ui, id)) style.fill_rgba = theme->surface_high;
     if (nk_ui_pressed(ui, id)) style.fill_rgba = theme->pressed;
     if (!nk_ui_begin_container(ui, id, &row, &style)) return false;
     if (active) nk_ui_focus_ring(ui, id, 7);
@@ -755,8 +759,10 @@ PlayerUiActionKind scr_mast(NkUi *ui, NkUiId id, const NkUiPageSize *p, float wi
     bool title = route == PLAYER_UI_ROUTE_TITLE;
     float room = width / nk_ui_text_scale(ui);
     bool compact = p->portrait || room < 770;
-    bool word = home ? width >= 355 && room > 265 : !title && room >= 800;
     NkUiBarStatus *bar = nk_ui_bar_status(ui);
+    float brand_room = width - (bar->build ? NK_UI_CONTROL_HEIGHT : 0);
+    bool word = home ? brand_room >= 355 && brand_room > 265 * nk_ui_text_scale(ui) :
+                       !title && room >= 800;
     NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fixed(p->bar-1),
                                  compact ? 4 : 10);
     row.align_y = NK_UI_ALIGN_CENTER;

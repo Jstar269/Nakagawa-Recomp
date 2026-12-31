@@ -571,6 +571,7 @@ static PlayerUiAction library_find_box(NkUi *ui, const PlayerUiLibraryModel *mod
         view.done_id = PLAYER_UI_ID_LIBRARY_FIND_DONE;
         view.cancel_id = PLAYER_UI_ID_LIBRARY_FIND_CANCEL;
         view.pad = pad;
+        view.compact = model->logical_height <= 600;
         switch (ui_keyboard_draw(ui, model->find_keyboard, &view)) {
         case UI_KEYBOARD_EDITED:
             result = action(PLAYER_UI_ACTION_FIND_KEY, PLAYER_UI_FIND_EDITED,
@@ -1015,6 +1016,11 @@ static PlayerUiAction library_launch(NkUi *ui, const PlayerUiLibraryModel *model
     float gap = p->portrait ? 6 : 12;
     float primary = p->portrait && setup ? 104*z : p->play_width;
     float secondary = p->more_width;
+    if (p->portrait && stack) {
+        NkUiTextStyle label = scr_type(NK_UI_FONT_BODY_SEMIBOLD, p->body, theme->paper);
+        if (room - primary - gap >= nk_ui_text_width(ui, NK_UI_STR(LIBRARY_GAME_PAGE), &label) + 48)
+            secondary = room - primary - gap;
+    }
     if (!p->portrait && (z > 1.5f || primary + secondary + gap + 180 > room)) secondary = p->target;
     float buttons = primary + secondary + gap;
     char last[128];
@@ -1070,6 +1076,7 @@ static PlayerUiAction library_launch(NkUi *ui, const PlayerUiLibraryModel *model
         nk_ui_end_container(ui);
     }
     NkUiLayout actions = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), gap);
+    actions.align_y = NK_UI_ALIGN_CENTER;
     if (nk_ui_begin_container(ui, nk_ui_child_id(LIBRARY_ID_DOCK, 5), &actions, NULL)) {
         bool launch = scr_command(ui, PLAYER_UI_ID_LIBRARY_PLAY, p,
                                   play ? SCR_PLAY : setup ? SCR_BOX : SCR_NONE, verb, primary,
@@ -1151,8 +1158,10 @@ static PlayerUiAction library_filters(NkUi *ui, const PlayerUiLibraryModel *m,
     if (scr_command(ui, PLAYER_UI_ID_LIBRARY_FILTER, p, SCR_BACK, NK_UI_STR(LIBRARY_FILTER),
                     0, 0, true)) result.kind = PLAYER_UI_ACTION_LIBRARY_FILTER;
     for (int i = 0; i < PLAYER_UI_SHOW_COUNT; ++i) {
+        bool selected = i == (int)m->filter;
         if (scr_row(ui, PLAYER_UI_ID_LIBRARY_SHOW + i, p, filter_names[i], NULL,
-                    i == (int)m->filter ? NK_UI_STR(LIBRARY_SELECTED) : NULL, room, SCR_VALUE, 0, SCR_NONE)) {
+                    selected ? NK_UI_STR(LIBRARY_SELECTED) : NULL, room,
+                    selected ? SCR_SELECTED : SCR_VALUE, 0, SCR_NONE)) {
             result.kind = PLAYER_UI_ACTION_LIBRARY_SHOW;
             result.choice_index = i;
         }
@@ -1288,10 +1297,10 @@ static PlayerUiActionKind library_menu(NkUi *ui, const PlayerUiLibraryModel *m,
     }
     scr_rule(ui, LIBRARY_ID_HEAD, false, nk_ui_theme(ui)->line);
     if (games && !m->find_open && scr_row(ui, PLAYER_UI_ID_LIBRARY_FIND, p, NK_UI_STR(LIBRARY_FIND),
-                                          NULL, NULL, room, SCR_VALUE, 0, SCR_FIND))
+                                          NULL, NULL, room, SCR_LINK, 0, SCR_FIND))
         result = PLAYER_UI_ACTION_FIND_OPEN;
     if (scr_row(ui, PLAYER_UI_ID_LIBRARY_ADD, p, NK_UI_STR(LIBRARY_ADD_GAME),
-                NULL, NULL, room, SCR_VALUE, 0, SCR_ADD))
+                NULL, NULL, room, SCR_LINK, 0, SCR_ADD))
         result = PLAYER_UI_ACTION_ADD_DISC;
     if (games && scr_row(ui, PLAYER_UI_ID_LIBRARY_VIEW, p,
                          m->list ? NK_UI_STR(LIBRARY_VIEW_GRID) : NK_UI_STR(LIBRARY_VIEW_LIST),
