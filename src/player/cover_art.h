@@ -133,8 +133,9 @@ bool nk_cover_art_validate_png_header(const uint8_t *bytes, size_t size,
                                       uint32_t max_side,
                                       uint32_t *out_width, uint32_t *out_height);
 
-/* The same, and that every chunk up to IEND is there with its own CRC and holds image data: a
-   page of text, a picture cut short or one damaged on the way is refused. */
+/* The same, and that every chunk up to IEND is there, holds image data, and has its own CRC where
+   it is part of the picture: a page of text, a picture cut short or one damaged on the way is
+   refused. A wrong CRC in a note beside the picture, such as its color profile, is not. */
 bool nk_cover_art_validate_png(const uint8_t *bytes, size_t size, uint32_t max_side);
 
 /* Fetch a PNG from an HTTPS URL allowed by `allowed_hosts` and atomically write
