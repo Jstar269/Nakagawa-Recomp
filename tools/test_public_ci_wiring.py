@@ -4510,8 +4510,10 @@ class PublicExportJobTests(unittest.TestCase):
         self.assertIn("fetch-depth: 0", job)
         self.assertIn('python-version: "3.15.3"', job)
 
-    @unittest.skipUnless(shutil.which("bash"), "the export step uses bash")
     def test_export_accepts_only_the_candidate_refusal_with_a_complete_log(self) -> None:
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
         script = _step_script(_named_step("\n".join(self.blocks["public_export"]), self.EXPORT_STEP))
         passed = "[ALL GATES PASSED] Public-export gates verified.\n"
         refused = passed + "[FAIL] Candidate-Tree Audit: PROVENANCE_UNVERIFIED"
@@ -4525,7 +4527,7 @@ class PublicExportJobTests(unittest.TestCase):
             ("PROVENANCE_UNVERIFIED\n" + passed + "other error", 1, 0, False),
         ):
             with self.subTest(report=report, export=export, tee=tee), tempfile.TemporaryDirectory() as temp:
-                result = subprocess.run(["bash", "-c", stub + script], text=True, capture_output=True,
+                result = subprocess.run([bash, "-c", stub + script], text=True, capture_output=True,
                                         env=dict(os.environ, RUNNER_TEMP=temp, report=report,
                                                  rc_export=str(export), rc_tee=str(tee)))
                 self.assertEqual(result.returncode == 0, ok, result.stderr)
@@ -8911,8 +8913,10 @@ class InfrastructureRetryTests(unittest.TestCase):
                     step = _ci_step(block, match.group(1)) or []
                     self.assertNotIn("for attempt", "\n".join(step))
 
-    @unittest.skipUnless(shutil.which("bash"), "the canaries use bash")
     def test_canaries_retry_only_pulls_and_keep_the_digest(self) -> None:
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
         name = "Start Fedora 45"
         gcc, arm = ("\n".join(self.blocks[job]) for job in ("linux_gcc16", "linux_arm64"))
         step = _named_step(gcc, name)
@@ -8931,7 +8935,7 @@ class InfrastructureRetryTests(unittest.TestCase):
         """
         for success, start_rc in ((1, 0), (2, 0), (3, 0), (4, 0), (0, 0), (1, 7)):
             with self.subTest(success=success, start_rc=start_rc):
-                done = subprocess.run(["bash", "-ec", stub + script], capture_output=True, text=True,
+                done = subprocess.run([bash, "-ec", stub + script], capture_output=True, text=True,
                                       env=dict(os.environ, success=str(success), start_rc=str(start_rc),
                                                GITHUB_WORKSPACE="/repo", RUNNER_TEMP="/tmp"))
                 expected = (mirrors * 2)[:success or 4]
