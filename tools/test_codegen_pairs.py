@@ -178,14 +178,16 @@ class Fixture:
     """A guest image, its translation and the executable that runs both lanes."""
 
     def __init__(self, runtime: Runtime, name: str, bodies: list[list[int]], *,
-                 mutant: str | None = None, data: bytes = b"", linked: Path | None = None):
+                 mutant: str | None = None, data: bytes = b"", linked: Path | None = None,
+                 base: int = BASE, options: tuple[str, ...] = ()):
+        self.base = base
         assert GCC is not None
         # The first function calls every other one, so the analyzer owns each as an entry.
         head = 2 * len(bodies) + 2
         words: list[int] = [NOP] * head
         self.entries: list[int] = []
         for index, body in enumerate(bodies):
-            self.entries.append(BASE + 4 * len(words))
+            self.entries.append(base + 4 * len(words))
             words[2 * index] = 0x0C000000 | (self.entries[-1] >> 2) & 0x03FFFFFF
             words += body
         words[head - 2] = JR_RA
@@ -194,26 +196,26 @@ class Fixture:
         self.image = self.dir / "image.bin"
         image = struct.pack(f"<{len(words)}I", *words)
         if linked is not None:
-            # A linked program in place of the words: its segments, laid out from BASE.
+            # A linked program in place of the words: its segments, laid out from base.
             program = analyze.Elf(str(linked))
             image = b""
             for segment in program.segments:
-                if segment["type"] == 1 and segment["vaddr"] >= BASE:
+                if segment["type"] == 1 and segment["vaddr"] >= base:
                     file_bytes = program.data[segment["off"]:segment["off"] + segment["filesz"]]
-                    image = image.ljust(segment["vaddr"] - BASE, b"\0") + file_bytes
+                    image = image.ljust(segment["vaddr"] - base, b"\0") + file_bytes
         # Data goes at SCRATCH, which the loaded image then reaches up to.
-        self.image.write_bytes(image.ljust(SCRATCH - BASE, b"\0") + data if data else image)
+        self.image.write_bytes(image.ljust(SCRATCH - base, b"\0") + data if data else image)
         elf = self.dir / "guest.elf"
         if linked is not None:
             shutil.copyfile(linked, elf)
         else:
-            _write_minimal_elf(elf, tuple(words), base=BASE)
+            _write_minimal_elf(elf, tuple(words), base=base)
         tool = ROOT / "tools" / "codegen.py"
         if mutant is not None:
             tool = self.dir / "mutant_codegen.py"
             tool.write_text(f"import sys\nsys.path.insert(0, {str(ROOT / 'tools')!r})\nimport codegen\n"
                             f"{mutant}\nsys.exit(codegen.main(sys.argv))\n", encoding="ascii")
-        _run([sys.executable, str(tool), str(elf), str(self.dir / "pair.c"), "--funcs-per-chunk=400"])
+        _run([sys.executable, str(tool), str(elf), str(self.dir / "pair.c"), "--funcs-per-chunk=400", *options])
         chunks = sorted(self.dir.glob("pair*.c"))
         objects = runtime.compile(chunks, self.dir, ["-O0", "-Dsr_register=pair_register", "-I", str(self.dir)])
         self.exe = self.dir / "pair.exe"
@@ -223,7 +225,7 @@ class Fixture:
         """(end state, instruction records) of each run. A run's first record is its entry."""
         plan, trace = self.dir / f"{lane}.plan", self.dir / f"{lane}.trace"
         plan.write_text("".join(" ".join(f"{v:x}" for v in run) + "\n" for run in runs), encoding="ascii")
-        states = _run([str(self.exe), lane, str(self.image), f"{BASE:x}", str(plan), str(trace), ram]).splitlines()
+        states = _run([str(self.exe), lane, str(self.image), f"{self.base:x}", str(plan), str(trace), ram]).splitlines()
         if len(states) != len(runs):
             raise AssertionError(f"{lane}: {len(states)} of {len(runs)} runs reported")
         records: list[list[str]] = []
@@ -398,6 +400,101 @@ class BranchPairTests(unittest.TestCase):
         tmp = scratch_dir.TemporaryDirectory(prefix="codegen_pairs_")
         cls.addClassCleanup(tmp.cleanup)
         cls.runtime = Runtime(Path(tmp.name))
+
+    def test_null_data_pointer(self):
+        # Project guard #363 (recomp.h), after PSP-A3-01..15 alignment checks.
+        # $a0 + 16 points into the low image. Keep the original address on partial accesses.
+        ops = [0x20, 0x24, 0x21, 0x25, 0x23, 0x28, 0x29, 0x2B, 0x31, 0x39, 0x30, 0x38,
+               0x22, 0x26, 0x2A, 0x2E, 0x32, 0x3A, 0x36, 0x3E, 0x35, 0x35, 0x3D, 0x3D]
+        bodies = []
+        for i, op in enumerate(ops):
+            off = 17 if op in (0x22, 0x26, 0x2A, 0x2E) else 16
+            if op in (0x35, 0x3D):
+                off = 20 | (2 if i % 2 else 0)
+            # Link sc with a valid ll at the scratchpad.
+            prefix = [0xC0A20000] if op == 0x38 else []
+            bodies.append([*prefix, op << 26 | 4 << 21 | 2 << 16 | off, JR_RA, NOP])
+        bodies.append([0xE0820010, JR_RA, NOP])  # sc without a link does not store
+        fixture = Fixture(self.runtime, "low", bodies, base=0x1000, options=("--lle-cpu",))
+        default = Fixture(self.runtime, "low_default", [bodies[4]], base=0x1000)
+        plain = Fixture(self.runtime, "plain", [bodies[4]])
+        for lane in ("aot", "interp"):
+            for guest, cases in ((default, [bodies[4]]), (fixture, bodies[:-1])):
+                for entry, body in zip(guest.entries[:len(cases)], cases, strict=True):
+                    word = body[-3]
+                    with self.subTest(lane=lane, image=guest.dir.name, word=hex(word)):
+                        base = 0x1000 if guest is default else 0x40001000
+                        addr = base + (word & (0xFFFC if word >> 26 >= 0x32 else 0xFFFF))
+                        plan = guest.dir / "low.plan"
+                        plan.write_text(f"{entry:x} 0 0 {base:x} 10000 0\n", encoding="ascii")
+                        run = subprocess.run([str(guest.exe), lane, str(guest.image), "1000",
+                                              str(plan), str(guest.dir / "low.trace"), "scratch"],
+                                             capture_output=True, text=True)
+                        self.assertEqual(run.returncode, 1, run.stderr)
+                        self.assertIn("SEMANTIC_BOUNDARY: null-data-pointer", run.stderr)
+                        self.assertIn(f"accessed guest 0x{addr:08x}", run.stderr)
+            # The first mapped address is valid, as is instruction fetch below it.
+            for guest, index, pointer in ((fixture, 4, 0xFFF0), (fixture, -1, 0x1000), (plain, 0, 0x1000)):
+                state, _ = guest.lane(lane, [(guest.entries[index], 0, 0, pointer, 0, 0)])[0]
+                self.assertEqual(_state(state)["rc"], 0)
+
+    def test_capture_in_program_data(self):
+        # Project capture contract #1933. Call through $a0 into .rodata without a cache call.
+        elf = self.runtime.work / "data.elf"
+        caller = (0x27BDFFF0, 0xAFBF0000, 0xACC50000, 0x0080F809, NOP, 0x8FBF0000, JR_RA, 0x27BD0010)
+        target = BASE + 4 * (len(caller) + 1)
+        _write_minimal_elf(elf, caller + (NOP, 0x24020035, JR_RA, NOP), base=BASE,
+                           exported_entries=(BASE,), text_words=len(caller), data=(len(caller) + 1, 3))
+        first = Fixture(self.runtime, "first", [], linked=elf)
+        plan = first.dir / "call.plan"
+
+        def launch(fixture, *, overwrite=False, restore=False):
+            # sw $a1,0($a2) before jalr $a0. Warm the lookup cache before changing the code.
+            call = f"{BASE:x} 0 0 {target:x} "
+            runs = call + (f"24020035 {target:x}\n" if restore else f"24020036 {SCRATCH:x}\n")
+            if overwrite:
+                runs += call + f"24020036 {target:x}\n"
+            plan.write_text(runs, encoding="ascii")
+            return subprocess.run([str(fixture.exe), "aot", str(fixture.image), f"{BASE:x}",
+                                   str(plan), str(first.dir / "call.trace"), "scratch"],
+                                  env=dict(os.environ, SR_CODE_CAPTURE=str(first.dir)),
+                                  capture_output=True, text=True)
+
+        miss = launch(first)
+        self.assertNotEqual(miss.returncode, 0, miss.stdout)
+        self.assertIn("target-not-executable", miss.stderr)
+        self.assertIn("CODE_CAPTURE: wrote", miss.stderr)
+        with self.subTest("no translation"):
+            self.assertIn("check=unchecked", miss.stderr)
+        cap, = first.dir.glob("*.nkcap")
+        second = Fixture(self.runtime, "second", [], linked=elf, options=(f"--code-capture={cap}",))
+        good = launch(second)
+        with self.subTest("resident"):
+            self.assertEqual(good.returncode, 0, good.stderr)
+            self.assertIn("CODE_OVERLAY_BOUND:", good.stderr)
+            self.assertEqual(_state(good.stdout)["r2"], 0x35)
+            self.assertNotIn("CODE_CAPTURE:", good.stderr)
+        with self.subTest("overwritten after registration"):
+            stale = launch(second, overwrite=True)
+            self.assertNotEqual(stale.returncode, 0, stale.stdout)
+            self.assertEqual(_state(stale.stdout)["r2"], 0x35)
+            self.assertIn("CODE_OVERLAY_BOUND:", stale.stderr)
+            self.assertIn("target-not-executable", stale.stderr)
+            self.assertIn("check=different", stale.stderr)
+        image = bytearray(second.image.read_bytes())
+        image[target - BASE] ^= 1
+        second.image.write_bytes(image)
+        changed = launch(second)
+        self.assertNotEqual(changed.returncode, 0, changed.stdout)
+        self.assertNotIn("CODE_OVERLAY_BOUND:", changed.stderr)
+        self.assertIn("target-not-executable", changed.stderr)
+        with self.subTest("changed at load"):
+            self.assertIn("check=different", changed.stderr)
+        # The store puts the words back after startup. No cache call announced them.
+        late = launch(second, restore=True)
+        self.assertNotEqual(late.returncode, 0, late.stdout)
+        self.assertIn("target-not-executable", late.stderr)
+        self.assertIn("check=matched", late.stderr)
 
     def _divergences(self, name: str, kinds: list[Kind], mutant: str | None = None) -> tuple[list[tuple[Kind, str]], int]:
         """Each run whose lanes or path disagree, as (kind, what), and the number of runs."""

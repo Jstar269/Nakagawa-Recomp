@@ -6869,7 +6869,7 @@ class TestBringupCaptureRounds(unittest.TestCase):
 
     setUp = TestSanitizedBringup.setUp
 
-    def _run(self, launches, *, capture_rounds=None, case_root=None, before_build=None):
+    def _run(self, launches, *, capture_rounds=None, case_root=None, before_build=None, check=None):
         """Run cmd_bringup with one entry of ``launches`` per launch: None runs to a presented
         frame; ("wrote" | "already holds" | "names", NAME) stops at capture NAME, writing it to
         the run's SR_CODE_CAPTURE folder unless it says "names" (a capture it did not write).
@@ -6952,7 +6952,8 @@ class TestBringupCaptureRounds(unittest.TestCase):
             return FakeProcess(1, (
                 f"DISPATCH_STOP reason=target-not-executable target=0x{target}\n"
                 f"  CODE_CAPTURE: {'wrote' if verb == 'names' else verb} {name} "
-                f"[0x{target},0x{target}) target=0x{target}; translate it with "
+                + (f"check={check} " if check else "")
+                + f"[0x{target},0x{target}) target=0x{target}; translate it with "
                 "tools/code_capture.py (#1933)\n"
             ))
 
@@ -7056,7 +7057,18 @@ class TestBringupCaptureRounds(unittest.TestCase):
         self.assertEqual([row["outcome"] for row in report["code_capture"]["rounds"]],
                          ["NEW_CAPTURE", "CAPTURE_ALREADY_TRANSLATED"])
         self.assertIn(f"BRINGUP_CAPTURE_NOT_BOUND: round 2 stopped at {self.CAPTURE_A}, which "
-                      "its build translated; the translation did not bind", self.printed)
+                      "its build translated; no translation took the call", self.printed)
+        self.assertIn("no word check was reported", self.printed)
+
+    def test_a_capture_check_names_what_the_runtime_found(self):
+        for check, reason in (("different", "the code words differed"),
+                              ("matched", "the code words matched"),
+                              ("unchecked", "no translation covered the target")):
+            with self.subTest(check=check):
+                status, _ = self._run([("wrote", self.CAPTURE_A),
+                                       ("already holds", self.CAPTURE_A)], check=check)
+                self.assertEqual(status, 1)
+                self.assertIn(reason, self.printed)
 
     def test_a_capture_the_folder_does_not_hold_is_a_named_stop(self):
         status, report = self._run([("names", self.CAPTURE_A)])

@@ -710,7 +710,7 @@ read. The list and the counts come from the user's own disc, so they stay privat
 own data files and call it. No translation covers that code, so the call stops as
 `target-not-executable`, and no interpreter runs it (the PR #118 floor). Setting
 `SR_CODE_CAPTURE=<folder>` makes such a stop also write one capture to the folder, and print one more
-line, `CODE_CAPTURE: wrote code_capture_<target>_<digest>.nkcap [lo,hi) target=...`. The capture
+line, `CODE_CAPTURE: wrote code_capture_<target>_<digest>.nkcap check=... [lo,hi) target=...`. The capture
 holds the target and the main RAM around it, up to 64 KiB on each side, that no executable span and
 no bound module owns. A bound translation of earlier captures owns only the words it translated. A
 call into the rest of its image, an entry no earlier target led to, is captured again. That capture
@@ -725,11 +725,11 @@ python tools/code_capture.py info <folder>           # the images the captures m
 Captures that overlap and agree byte for byte become one image. Each image is translated as an ELF type
 0xFFA8 overlay at its own address. Its analysis is seeded only from the addresses the runs called, so a
 word that only looks like code is never translated. The translation's identity is the words it
-translated, as for the overlays of #1938. At instruction-cache maintenance the runtime binds it only
-while memory holds exactly those words (`CODE_OVERLAY_BOUND`). The data around the code does not
-matter. When one of those words differs, the translation is unbound, and a call there stops again and
-writes a capture of the new bytes. Captures of the same address with different bytes stay separate
-images, and they swap as memory changes. A captured target the build cannot translate is named
+translated, as for the overlays of #1938. At startup and on instruction-cache maintenance, the runtime
+binds the translation if memory holds exactly those words (`CODE_OVERLAY_BOUND`). A lookup checks
+them again. If a word differs, a call there stops and captures the new bytes. Cache maintenance
+unbinds the old translation. Data beside the code does not matter. Captures of the same address
+with different bytes stay separate images, and they swap on cache maintenance. A captured target the build cannot translate is named
 (`captured target 0x... has no translation`), and a call to it still stops by name.
 
 A capture holds bytes of your own game: keep the folder with the title's other private files. The
@@ -740,9 +740,10 @@ The player's launcher sets `SR_CODE_CAPTURE` for every title it starts, to the t
 `<user data>/cache/bringup/<DISC_ID>/captures` (created on launch, removed with the title's build
 cache). A value you set yourself is kept, and an empty one turns the capture off where the platform
 keeps empty variables. The player's BUILD GAME and REBUILD GAME (`nk_cli.py build-package`)
-try to translate each capture in that folder (#4010). The next run can take the call once
-instruction-cache maintenance binds a translation with matching words. This translation in the player's build is Experimental: it is shown on synthetic captures
-only, not yet measured on a retail title (#1933). Each capture must parse and carry the name the
+try to translate each capture in that folder (#4010). The next run can take the call before any
+cache operation if the program already contains the code. This translation in the player's build
+is Experimental. Tests use synthetic captures. A retail run remains unverified (#1933).
+Each capture must parse and carry the name the
 runtime gives its bytes. The build's preflight refuses a damaged or misnamed file as
 `PACKAGE_CODE_CAPTURE_INVALID` before anything is built, and the player shows the refusal on its
 **Build not started** card: the message names the file and its folder and says to remove it, then
@@ -763,9 +764,9 @@ non-zero:
 
 - `BRINGUP_CAPTURE_BOUND: <n> rounds reached; last capture <file>`: the last round still stopped at
   a new capture. Raise `--capture-rounds`.
-- `BRINGUP_CAPTURE_NOT_BOUND`: the run stopped at a capture its own build translated. The
-  translation did not bind, because memory did not hold the captured words when the game called
-  them, so another round would build the same thing.
+- `BRINGUP_CAPTURE_NOT_BOUND`: the run stopped at a capture its own build translated. The capture
+  line says whether the code words matched at the stop (`check=matched` or `check=different`).
+  `check=unchecked` means no translation covered that target. Older logs give no check result.
 - `BRINGUP_CAPTURE_MISSING`: the run named a capture the folder does not hold.
 
 **Data withdrawn from a fixed-address image.** An image without relocation evidence (an overlay

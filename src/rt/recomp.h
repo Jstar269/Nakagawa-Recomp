@@ -1185,9 +1185,11 @@ static inline void sr_native_memset(uint32_t dest, uint8_t val, uint32_t size, u
  * offset faults there. A zero-based image occupies that range in this arena, where the same
  * access would read the image's first bytes and run on. Generated code for such an image
  * defines SR_NULL_PAGE_GUARD (tools/codegen.py), and its data accesses stop by name instead
- * (#363). Runtime code keeps the plain accessors: it reads the image for its own reasons and
- * reports the bad guest pointers it is handed. */
+ * (#363). The interpreter checks guest data accesses too. Runtime reads of the image,
+ * including instruction fetch, keep the plain accessors. */
 #define SR_PSP_UNMAPPED_END 0x00010000u
+typedef uint32_t (*SrInterpDataGuard)(uint32_t address, const char *function);
+extern SrInterpDataGuard sr_interp_data_guard;  /* set by the low image's sr_register_all */
 __attribute__((noreturn, cold)) void sr_null_data_pointer(uint32_t address, const char *function);
 static inline uint32_t sr_null_page_checked(uint32_t address, const char *function) {
     if (__builtin_expect(SR_PHYS(address) < SR_PSP_UNMAPPED_END, 0))
@@ -1861,6 +1863,7 @@ typedef struct SrModuleCode {
      * and only that, identifies it (tools/codegen.py translate_runtime_module). */
     const SrModuleSpan *overlay_check_spans;
     uint32_t noverlay_check_spans;
+    const uint32_t *capture_words;    /* translated words in check order, for captures only */
 } SrModuleCode;
 
 typedef enum SrModuleBindResult {
@@ -2119,6 +2122,7 @@ int  sr_module_code_resumable(uint32_t body);
 /* 1 when a bound image covers pc and that image is the translation of code captures (#1933):
  * tools/code_capture.py names each such image code_capture_<load>_<fnv1a64>. */
 int  sr_module_code_capture_covers(uint32_t pc);
+const char *sr_module_code_capture_check(uint32_t pc);
 void sr_module_code_reset(void);   /* drop every registration and binding (fixtures) */
 /* Instruction-cache maintenance over guest [lo, hi): unbind each code overlay there whose
  * identifying bytes are no longer in memory, then bind each one whose bytes are. Returns

@@ -1800,6 +1800,8 @@ RecompFn sr_lookup(uint32_t addr) {
         if (fn && !sr_exec_span_owns_static_fetch(addr)) fn = NULL;
     }
     uint_least32_t held = atomic_load_explicit(&entry->seq, memory_order_relaxed);
+    /* A capture must check memory again on the next lookup. */
+    if (fn && in_bound_module && sr_module_code_capture_covers(addr)) return fn;
     if (fn && (held & 1u) == 0u &&
         atomic_compare_exchange_strong_explicit(&entry->seq, &held, held + 1u,
                                                 memory_order_relaxed, memory_order_relaxed)) {
@@ -2492,9 +2494,10 @@ static void code_capture_note(uint32_t target, uint32_t pc, uint32_t ra) {
     }
     free(file);
     if (exists || written)
-        fprintf(stderr, "  CODE_CAPTURE: %s %s [0x%08" PRIx32 ",0x%08" PRIx32 ") target=0x%08" PRIx32
+        fprintf(stderr, "  CODE_CAPTURE: %s %s check=%s [0x%08" PRIx32 ",0x%08" PRIx32 ") target=0x%08" PRIx32
                 "; translate it with tools/code_capture.py\n",
-                exists ? "already holds" : "wrote", s_code_capture_last, lo, hi, target);
+                exists ? "already holds" : "wrote", s_code_capture_last,
+                sr_module_code_capture_check(target), lo, hi, target);
     else
         fprintf(stderr, "  CODE_CAPTURE: failed; cannot write %s to the SR_CODE_CAPTURE folder\n",
                 s_code_capture_last);

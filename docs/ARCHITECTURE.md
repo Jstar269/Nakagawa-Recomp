@@ -820,6 +820,9 @@ the areas it names. Re-check live source before changing these; PR numbers are n
   `vhtfm`, for the other widths under a prefix, for `vmmul`, `vmscl` and `vmmov` into a transposed matrix, and for the
   other functions whose prefix reaches the last lane alone. `vcrs.t` reads both operands before it writes (issue #40).
 - **Issue #5640:** a taken backward transfer in the interpreter is a yield point, after its delay slot, as a loop edge of generated code is; it adds no instruction form and names no resume point.
+- **Issue #6246:** When a program loads below `0x10000`, interpreted and translated data accesses
+  below that physical address stop as `null-data-pointer` and report the original guest address.
+  Instruction fetch still uses the registered spans. LLE address exceptions take precedence.
 - **PR #126:** a `jr`/`jalr` target is latched at transfer, before link writes and the delay slot.
 - **PR #127:** `dispatch_call` carries `target` and `resume_pc`; CALL and TAIL differ; live `$ra` is not a resume descriptor.
 - **PR #128:** cosimulation compares AOT/interpreter state, CALL/TAIL cells included; its negative corpus fails closed; a build-only mutant is not a valid semantic kill.
