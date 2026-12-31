@@ -341,20 +341,18 @@ static inline int ge_vtx_finite(const GeVtx *v) {
  * and bottom edges, triangles and sprites, through mode and transform mode with w 1, viewport centres 1000,
  * 2048 and 3000 and a negative scale.
  *   - Through mode: a corner is rounded down to a sixteenth (ge_corner_snap).
- *   - Transform mode: line_end_grid, once for x and once for y, with 1/w from ge_corner_rw.
+ *   - Transform mode: ge_corner_axis, once for x and once for y.
  *   - A pixel is lit when its centre is not before the left or top edge and lies before the right or bottom
  *     one, except that the left edge of a sprite still lights a pixel whose centre it is one sixteenth past
  *     (ge_sprite_columns).
  * Not measured:
- *   - a corner with a w other than 1, but for the eight of PSP-GE-EXACT-006 (persp0, persp1), one of which lands
- *     beside its pixel, and the 64 of PSP-GE-EXACT-007 (pc). ge_corner_rw fits the eight and misses 25 of the 64.
- *     Before these runs it took floor(16 x + 0.375) from PPSSPP;
+ *   - the texel in a sprite's extra column and the coverage of sprites with w other than 1;
  *   - the corners of a curved patch, drawn here as triangles with this rule;
  *   - 2D drawn as transform-mode triangles through an orthographic projection. A PSP's matrix product and the
  *     texel it samples there are not in the record. Here about half of the whole-pixel corners fall a hair
  *     short, are cut to a sixteenth beside their pixel and take the texture with them: the same pixels are
  *     lit, but a 1:1 texture with linear filtering gets softer there (ge.c's sprites keep it exact).
- * Both renderers, psp_tnl.vert and motion_tap.c follow this. */
+ * The Vulkan vertex shader still uses the older reciprocal. */
 
 /* Does a sprite turn its texture by 90 degrees? It does when its first vertex is the top right or
  * the bottom left corner on the screen: u then runs down the sprite, from the first vertex's row to
@@ -383,17 +381,59 @@ static inline float line_end_grid(float from_centre, float centre) {
     return floorf((truncf(from_centre / bit) * bit + centre) * 16.0f) / 16.0f;
 }
 
-/* Screen placement, PSP-GE-EXACT-006. Only the w = 3 corner moves a sixteenth towards
- * the centre. Rounding 1/w to 17 bits reproduces those eight corners, as do 21 bits.
- * It misplaces 25 of the 64 corners of PSP-GE-EXACT-007 (`pc`) by a sixteenth, and no other
- * number of bits fits them. The PSP's reciprocal table has not been measured. */
+/* PSP-GE-EXACT-009 (#5832). The leading 16 bits of w select a piece and a position
+ * on it. The result can be 65536. Outside 2^-8 to 2^9 the same rule is unmeasured. */
 static inline float ge_corner_rw(float w) {
-    return ge_bits_float((ge_float_bits(1.0f / w) + 0x40u) & ~0x7Fu);
+    static const struct { unsigned base, slope; } piece[128] = {
+        {131072, 254}, {130055, 250}, {129054, 246}, {128071, 243}, {127099, 239}, {126143, 235},
+        {125203, 232}, {124274, 228}, {123361, 225}, {122461, 222}, {121574, 219}, {120700, 216},
+        {119836, 212}, {118986, 209}, {118150, 207}, {117323, 204}, {116508, 201}, {115704, 198},
+        {114913, 196}, {114130, 193}, {113358, 190}, {112599, 188}, {111847, 185}, {111107, 183},
+        {110375, 180}, {109654, 178}, {108943, 176}, {108239, 173}, {107545, 171}, {106861, 169},
+        {106184, 167}, {105517, 165}, {104858, 163}, {104206, 161}, {103563, 159}, {102927, 157},
+        {102300, 155}, {101680, 153}, {101067, 151}, {100463, 150}, { 99865, 148}, { 99273, 146},
+        { 98689, 144}, { 98113, 143}, { 97542, 141}, { 96977, 139}, { 96421, 138}, { 95869, 136},
+        { 95326, 135}, { 94786, 133}, { 94255, 132}, { 93727, 130}, { 93207, 129}, { 92691, 127},
+        { 92182, 126}, { 91680, 125}, { 91180, 123}, { 90688, 122}, { 90201, 121}, { 89717, 119},
+        { 89240, 118}, { 88769, 117}, { 88302, 116}, { 87838, 114}, { 87381, 113}, { 86928, 112},
+        { 86481, 111}, { 86037, 110}, { 85599, 109}, { 85164, 108}, { 84732, 106}, { 84307, 105},
+        { 83885, 104}, { 83468, 103}, { 83055, 102}, { 82646, 101}, { 82241, 100}, { 81839,  99},
+        { 81442,  98}, { 81049,  97}, { 80659,  96}, { 80275,  96}, { 79892,  95}, { 79513,  94},
+        { 79138,  93}, { 78766,  92}, { 78398,  91}, { 78033,  90}, { 77673,  90}, { 77315,  89},
+        { 76960,  88}, { 76608,  87}, { 76260,  86}, { 75914,  85}, { 75574,  85}, { 75234,  84},
+        { 74898,  83}, { 74564,  82}, { 74236,  82}, { 73908,  81}, { 73584,  80}, { 73264,  80},
+        { 72944,  79}, { 72628,  78}, { 72316,  78}, { 72005,  77}, { 71697,  76}, { 71393,  76},
+        { 71090,  75}, { 70789,  74}, { 70493,  74}, { 70197,  73}, { 69906,  73}, { 69615,  72},
+        { 69327,  71}, { 69042,  71}, { 68759,  70}, { 68479,  70}, { 68200,  69}, { 67925,  69},
+        { 67650,  68}, { 67378,  67}, { 67109,  67}, { 66841,  66}, { 66577,  66}, { 66313,  65},
+        { 66052,  65}, { 65793,  64},
+    };
+    if (!isnormal(w)) return 1.0f / w;
+    const unsigned bits = ge_float_bits(fabsf(w));
+    const unsigned k = (bits >> 16) & 127, j = (bits >> 8) & 255;
+    const unsigned r = (64 * piece[k].base + 63 - piece[k].slope * j) >> 7;
+    return copysignf(ldexpf((float)r, 127 - (int)(bits >> 23) - 16), w);
+}
+
+/* Cut the exact product before a float can round it up across the last kept bit. */
+static inline double ge_cut16(double x) {
+    uint64_t bits;
+    memcpy(&bits, &x, sizeof bits);
+    bits &= ~((1ull << 37) - 1);   /* keep 15 of the 52 fraction bits */
+    memcpy(&x, &bits, sizeof x);
+    return x;
+}
+
+static inline float ge_viewport_product(float x, float rw, float scale) {
+    return (float)ge_cut16(ge_cut16((double)x * rw) * scale);
+}
+
+static inline float ge_corner_axis(float x, float rw, float scale, float centre) {
+    return line_end_grid(ge_viewport_product(x, rw, scale), centre);
 }
 
 /* pspautotests gpu/depth/transformprecision. Keep 16 significant bits at each step.
- * The viewport add aligns both operands before cancellation (ge_float24.c). The
- * truncated reciprocal matches w = 1 and 3. Other divisors are not measured here. */
+ * The viewport add aligns both operands before cancellation (ge_float24.c). */
 static inline float ge_f24(float x) {
     return ge_bits_float(ge_float_bits(x) & ~255u);
 }
@@ -404,9 +444,7 @@ static inline float ge_f24_add(float a, float b) {
 }
 
 static inline float ge_mapped_depth(float z, float w, float scale, float centre) {
-    const float ndc = ge_f24(ge_f24(z) * ge_f24(1.0f / ge_f24(w)));
-    const float scaled = ge_f24(ndc * scale);
-    return ge_f24_add(scaled, centre);
+    return ge_f24_add(ge_viewport_product(ge_f24(z), ge_corner_rw(w), scale), centre);
 }
 
 /* The depth with all that the PSP cuts off, for a renderer that compares it (g_ge_whole_depth). */
@@ -421,7 +459,7 @@ static inline float ge_whole_depth(float z, float w, float scale, float centre) 
  *   - A colour's steps are rounded down to 1/1024. All 1,567 pixels of the measured triangle, wound both ways, and the six
  *     ramps agree. A value below 0 is 0.
  *   - u/w, v/w and 1/w are held in 15 bits, counted from the top bit of the largest of the three corners, and cut off; their
- *     steps have 11 bits more, cut towards 0. The value at a pixel is cut to the 15 bits again, and 1/w is inverted before
+ *     steps have 10 bits more, rounded down. The value at a pixel is cut to the 15 bits again, and 1/w is inverted before
  *     it multiplies. Case 289 reaches equal w, ratios up to 1000 and coordinates 100 textures outside [0,1].
  * Beyond that and for projected textures we keep the floating-point interpolation.
  * Case 289 is the probe ge-exact-steps, PSP-GE-EXACT-007. It measured which end of the long edge a plane starts at, this
@@ -452,32 +490,33 @@ static inline GeTriGrid ge_tri_grid(long long ax, long long ay, long long bx, lo
     return g;
 }
 
-/* n / area2 in whole numbers, rounded down or towards 0. The product can miss the quotient by one at a whole number, and
- * the remainder settles it: this is exact, and faster than a division for each step. */
-static inline long long ge_plane_step(const GeTriGrid *g, long long n, int down) {
+/* PSP-GE-EXACT-009: cut 1/area to 16 bits for UVQ. 17 and 18 also fit.
+ * Keep exact division for colour: 16 bits breaks pspautotests exact/planes[14]. */
+static inline long long ge_plane_step(const GeTriGrid *g, long long n, int colour) {
+    if (!colour) return (long long)floor((double)n * ge_cut16(g->inv));
+    /* Correct a possible rounding error at a whole number. */
     long long d = (long long)((double)n * g->inv);
     const long long left = n - d * g->area2;
-    d += (left >= g->area2) - (left < 0);
-    return d + (!down && n < 0 && d * g->area2 != n);
+    return d + (left >= g->area2) - (left < 0);
 }
 
-/* The plane through v[0..2] at the grid's corners. A step has `bits` bits below the value's last, the plane's numbers four
- * more (sixteenths). `down`: a step is rounded down, else towards 0. */
-static inline GePlane ge_plane(const GeTriGrid *g, const int v[3], int bits, int down) {
-    const long long b = v[1] - v[0], c = v[2] - v[0], one = 16ll << bits;
+/* The plane through v[0..2] at the grid's corners. Each step is rounded down to 1/1024.
+ * The plane has four more bits for sixteenths of a pixel. */
+#define GE_STEP_BITS 10
+static inline GePlane ge_plane(const GeTriGrid *g, const int v[3], int colour) {
+    const long long b = v[1] - v[0], c = v[2] - v[0], one = 16ll << GE_STEP_BITS;
     GePlane p = { (uint64_t)((long long)v[g->first] * one), 0u, 0u };
     if (!(b | c)) return p;
-    p.dx = (uint64_t)ge_plane_step(g, (b * (g->y[2] - g->y[0]) - c * (g->y[1] - g->y[0])) * one, down);
-    p.dy = (uint64_t)ge_plane_step(g, (c * (g->x[1] - g->x[0]) - b * (g->x[2] - g->x[0])) * one, down);
+    p.dx = (uint64_t)ge_plane_step(g, (b * (g->y[2] - g->y[0]) - c * (g->y[1] - g->y[0])) * one, colour);
+    p.dy = (uint64_t)ge_plane_step(g, (c * (g->x[1] - g->x[0]) - b * (g->x[2] - g->x[0])) * one, colour);
     p.at -= p.dx * (uint64_t)g->x[g->first] + p.dy * (uint64_t)g->y[g->first];
     return p;
 }
 static inline long long ge_plane_at(const GePlane *p, long long x16, long long y16, int bits) {
     return (long long)(p->at + p->dx * (uint64_t)x16 + p->dy * (uint64_t)y16) >> (bits + 4);
 }
-#define GE_COLOUR_STEP_BITS 10
 static inline int ge_colour_at(const GePlane *p, long long x16, long long y16) {
-    const long long c = ge_plane_at(p, x16, y16, GE_COLOUR_STEP_BITS);
+    const long long c = ge_plane_at(p, x16, y16, GE_STEP_BITS);
     return c < 0 ? 0 : c > 255 ? 255 : (int)c;
 }
 
@@ -487,21 +526,23 @@ static inline int ge_colour_at(const GePlane *p, long long x16, long long y16) {
 static inline int ge_line_colour(int from, int to, long long along, long long length) {
     if (length <= 0 || along <= 0) return from;
     if (along >= length) return to;
-    const long long n = (to - from) * (16ll << GE_COLOUR_STEP_BITS);
+    const long long n = (to - from) * (16ll << GE_STEP_BITS);
     long long step = n / length;
     step -= step * length > n;
-    const long long c = (from * (16ll << GE_COLOUR_STEP_BITS) + step * along) >> (GE_COLOUR_STEP_BITS + 4);
+    const long long c = (from * (16ll << GE_STEP_BITS) + step * along) >> (GE_STEP_BITS + 4);
     return c < 0 ? 0 : (int)c;
 }
 
 /* u/w, v/w and 1/w of a triangle, and the texel coordinates u and v they give at a pixel's centre. */
-#define GE_UVQ_STEP_BITS 11
+#define GE_UVQ_STEP_BITS (GE_STEP_BITS + 1)
 typedef struct GeUvq { GePlane u, v, q; double su, sv; } GeUvq;
 static inline GePlane ge_uvq_plane(const GeTriGrid *g, float a, float b, float c, int *e) {
     *e = ge_exponent(fmaxf(fabsf(a), fmaxf(fabsf(b), fabsf(c))));
     const float scale = ge_pow2(15 - *e);
     const int v[3] = { (int)(a * scale), (int)(b * scale), (int)(c * scale) };
-    return ge_plane(g, v, GE_UVQ_STEP_BITS, 0);
+    /* Keep the shader's 15 fractional bits. The low bit is now zero. */
+    const GePlane p = ge_plane(g, v, 0);
+    return (GePlane){ p.at * 2, p.dx * 2, p.dy * 2 };
 }
 static inline int ge_uvq_measured(const GeVtx *a, const GeVtx *b, const GeVtx *c, float tex_w, float tex_h) {
     const GeVtx *v[3] = { a, b, c };
@@ -528,14 +569,12 @@ static inline GeUvq ge_uvq(const GeTriGrid *g, const GeVtx *a, const GeVtx *b, c
     r.sv = ldexp(1.0, ev - eq - 24);
     return r;
 }
-/* Case 289 indicates a 16-bit texture reciprocal. Rounding to nearest trades five
- * known misses in persp1 for five others. Keep the previous division until measured. */
+/* PSP-GE-EXACT-009. Undo the shader's 24 scale bits and cut to sixteenths before converting to float. */
 static inline void ge_uvq_at(const GeUvq *p, long long x16, long long y16, float *u, float *v) {
     const long long q = ge_plane_at(&p->q, x16, y16, GE_UVQ_STEP_BITS);
-    /* The quotient of whole numbers this small never rounds up to a whole number in a double. */
-    const double inv = (double)(long long)((double)(1ll << 36) / (double)(q < 1 ? 1 : q));
-    *u = (float)(long long)((double)ge_plane_at(&p->u, x16, y16, GE_UVQ_STEP_BITS) * inv * p->su) * (1.0f / 4096.0f);
-    *v = (float)(long long)((double)ge_plane_at(&p->v, x16, y16, GE_UVQ_STEP_BITS) * inv * p->sv) * (1.0f / 4096.0f);
+    const double inv = ge_corner_rw((float)(q < 1 ? 1 : q)) * 0x1p28;
+    *u = (float)trunc((double)ge_plane_at(&p->u, x16, y16, GE_UVQ_STEP_BITS) * inv * p->su) / 16;
+    *v = (float)trunc((double)ge_plane_at(&p->v, x16, y16, GE_UVQ_STEP_BITS) * inv * p->sv) / 16;
 }
 
 /* A corner's screen position, in whole sixteenths and in pixels. `rw` is the vertex's 1/w: through mode has
@@ -682,7 +721,7 @@ static inline GeSpriteStep ge_sprite_step(const GeState *g, const GeVtx *a, cons
 
 /* PSP-GE-EXACT-008 (#6088). A through-mode triangle of a 2D picture, a turned or a skewed one too (#6244),
  * can use the same planes as transform mode. ge_tri_grid starts at the left end of its horizontal edge and
- * ge_uvq cuts each step towards zero. */
+ * ge_uvq rounds each step down. */
 static inline int ge_picture_triangle(const GeState *g, const GeVtx *a, const GeVtx *b, const GeVtx *c) {
     const GeVtx *v[] = { a, b, c };
     int aligned = 0;

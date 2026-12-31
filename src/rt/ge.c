@@ -5245,10 +5245,10 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
     if (gouraud) {
         const int cr[3] = { VA->r, VB->r, VC->r }, cg[3] = { VA->g, VB->g, VC->g };
         const int cb[3] = { VA->b, VB->b, VC->b }, ca[3] = { VA->a, VB->a, VC->a };
-        colour[0] = ge_plane(&grid, cr, GE_COLOUR_STEP_BITS, 1);
-        colour[1] = ge_plane(&grid, cg, GE_COLOUR_STEP_BITS, 1);
-        colour[2] = ge_plane(&grid, cb, GE_COLOUR_STEP_BITS, 1);
-        colour[3] = ge_plane(&grid, ca, GE_COLOUR_STEP_BITS, 1);
+        colour[0] = ge_plane(&grid, cr, 1);
+        colour[1] = ge_plane(&grid, cg, 1);
+        colour[2] = ge_plane(&grid, cb, 1);
+        colour[3] = ge_plane(&grid, ca, 1);
     }
     const int uvq_on = textured && (persp || ge_picture_triangle(&ge, VA, VB, VC)) &&
                        ge_uvq_measured(VA, VB, VC, (float)ge.tex_w, (float)ge.tex_h);
@@ -5372,9 +5372,9 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
                     }
                     rho2 = tex_footprint_rho2(iu_dx, iv_dx, iu_dy, iv_dy);
                 }
-                if (uvq_on) ge_uvq_at(&uvq, x * 16ll + 8, y * 16ll + 8, &u, &fv);
                 /* Cut towards zero before the sampler rounds down (case 289, ge_shared.h GePlane). */
-                if (!proj) {
+                if (uvq_on) ge_uvq_at(&uvq, x * 16ll + 8, y * 16ll + 8, &u, &fv);
+                else if (!proj) {
                     u = truncf(u * 16.0f) * (1.0f / 16.0f);
                     fv = truncf(fv * 16.0f) * (1.0f / 16.0f);
                 }
@@ -6450,9 +6450,9 @@ static inline __attribute__((always_inline)) void project_cvtx(const CVtx *c, Vt
 static void project_corner_cvtx(const CVtx *c, Vtx *o) {
     project_cvtx(c, o);
     const float rw = ge_corner_rw(c->cw);
-    o->x = line_end_grid(c->cx * rw * decode_float24(ge.viewport_raw[0]), decode_float24(ge.viewport_raw[3])) -
+    o->x = ge_corner_axis(c->cx, rw, decode_float24(ge.viewport_raw[0]), decode_float24(ge.viewport_raw[3])) -
            (float)(ge.offsetx & 0xFFFF) / 16.0f;
-    o->y = line_end_grid(c->cy * rw * decode_float24(ge.viewport_raw[1]), decode_float24(ge.viewport_raw[4])) -
+    o->y = ge_corner_axis(c->cy, rw, decode_float24(ge.viewport_raw[1]), decode_float24(ge.viewport_raw[4])) -
            (float)(ge.offsety & 0xFFFF) / 16.0f;
 }
 
