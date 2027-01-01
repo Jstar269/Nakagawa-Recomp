@@ -45096,8 +45096,10 @@ static void test_ssaa_guard(void) {
     NkRuntimeConfig *config = (NkRuntimeConfig *)calloc(1, sizeof(NkRuntimeConfig));
     assert(app && back && config && info);
 
-    /* The rule, at every render scale. */
-    for (int scale = 1; scale <= 4; scale++) {
+    /* Enhancement contract 10.21, at every render scale the player offers. */
+    static const int k_scales[NK_RENDER_SCALE_CHOICE_COUNT] = NK_RENDER_SCALE_CHOICES;
+    for (int i = 0; i < NK_RENDER_SCALE_CHOICE_COUNT; i++) {
+        const int scale = k_scales[i];
         assert(player_ssaa_factor(0, scale) == 0);
         assert(player_ssaa_factor(2, scale) == 2);
         assert(player_ssaa_factor(4, scale) == (scale >= 3 ? 2 : 4));
@@ -45787,24 +45789,29 @@ static void player_keep_scale_line(PlayerApp *app, int scale) {
 /* A title's own render scale (#3391): none in a fresh file, so its Enhanced and Ace sessions draw at
  * the library's (the graphics preset's, or the Resolution row's); its own wins over both, survives a
  * save and a load, and lowers plain 4x supersampling by the scale it names; a value that is no render
- * scale reads as none. The page's row steps Library, 1x to 4x and round. The scale picked in the
+ * scale reads as none. The page's row steps Library, 1x to 4x, 8x and round. The scale picked in the
  * running game's pause menu, which the runtime names in one event line, is kept for that game alone;
  * the library's own scale is following the library again, and any other line changes nothing. */
 static void test_play_mode_render_scale(void) {
     char line[NK_RENDER_SCALE_EVENT_LINE_MAX], path[800];
     PlayerPlayResolved r;
     bool own = true;
-    for (int s = 1; s <= NK_RENDER_SCALE_MAX; s++) {
-        assert(nk_render_scale_event_format(s, line, sizeof(line)) == strlen(line) && line[0]);
-        assert(nk_render_scale_event_parse(line) == s);
+    static const int k_scales[NK_RENDER_SCALE_CHOICE_COUNT] = NK_RENDER_SCALE_CHOICES;
+    for (int i = 0; i < NK_RENDER_SCALE_CHOICE_COUNT; i++) {
+        assert(nk_render_scale_choice(k_scales[i]) == i);
+        assert(nk_render_scale_event_format(k_scales[i], line, sizeof(line)) == strlen(line) && line[0]);
+        assert(nk_render_scale_event_parse(line) == k_scales[i]);
     }
-    assert(strcmp(line, "BOOT_EVENT phase=render_scale scale=4") == 0);
+    assert(strcmp(line, "BOOT_EVENT phase=render_scale scale=8") == 0);
+    assert(nk_render_scale_choice(0) < 0 && nk_render_scale_choice(5) < 0 && nk_render_scale_choice(7) < 0 &&
+           nk_render_scale_choice(9) < 0);
     assert(nk_render_scale_event_format(0, line, sizeof(line)) == 0 && !line[0]);
     assert(nk_render_scale_event_format(5, line, sizeof(line)) == 0 && !line[0]);
     assert(nk_render_scale_event_format(2, line, 10) == 0 && !line[0]);
     assert(nk_render_scale_event_parse("BOOT_EVENT phase=render_scale scale=3 t_ns=12") == 3);
     static const char *const k_other[] = {
         "BOOT_EVENT phase=render_scale scale=0", "BOOT_EVENT phase=render_scale scale=5",
+        "BOOT_EVENT phase=render_scale scale=7", "BOOT_EVENT phase=render_scale scale=9",
         "BOOT_EVENT phase=render_scale scale=22", "BOOT_EVENT phase=render_scale scale=3x",
         "BOOT_EVENT phase=render_scale scale=3 t_ns=", "BOOT_EVENT phase=render_scale scale=",
         "[runtime] BOOT_EVENT phase=render_scale scale=3", "BOOT_EVENT phase=init public_safe=1", "",
@@ -45832,7 +45839,7 @@ static void test_play_mode_render_scale(void) {
     player_app_enhanced_page_step_render_scale(app, 1);          /* no page: nothing */
     assert(app->settings.title_play_count == 0);
     player_app_open_title_enhanced(app, 0);
-    static const int k_on[] = {1, 2, 3, 4, 0, 1};
+    static const int k_on[] = {1, 2, 3, 4, 8, 0, 1};
     for (size_t i = 0; i < sizeof(k_on) / sizeof(k_on[0]); i++) {
         player_app_enhanced_page_step_render_scale(app, 1);
         const PlayerTitlePlay *t = player_settings_title_play(&app->settings, "TEST98101");
@@ -45840,7 +45847,8 @@ static void test_play_mode_render_scale(void) {
     }
     player_app_enhanced_page_step_render_scale(app, -1);         /* 1x -> Library */
     assert(app->settings.title_play_count == 0);                 /* nothing of its own is left */
-    player_app_enhanced_page_step_render_scale(app, -1);         /* Library -> 4x */
+    player_app_enhanced_page_step_render_scale(app, -1);         /* Library -> 8x */
+    player_app_enhanced_page_step_render_scale(app, -1);         /* 4x */
     player_app_enhanced_page_step_render_scale(app, -1);         /* 3x */
     assert(player_settings_title_render_scale(&app->settings, "TEST98101", &own) == 3 && own);
 
@@ -45890,6 +45898,8 @@ static void test_play_mode_render_scale(void) {
         {"BOOT_EVENT phase=init public_safe=1", 0}, {"BOOT_EVENT phase=render_scale scale=4", 4},
         {"BOOT_EVENT phase=render_scale scale=9", 4}, {"BOOT_EVENT phase=render_scale scale=1 t_ns=7", 1},
         {"BOOT_EVENT phase=render_scale scale=2", 0}, {"BOOT_EVENT phase=render_scale scale=3", 3},
+        {"BOOT_EVENT phase=render_scale scale=8 t_ns=8", 8}, {"BOOT_EVENT phase=render_scale scale=6 t_ns=9", 8},
+        {"BOOT_EVENT phase=render_scale scale=2 t_ns=10", 0},
     };
     for (size_t i = 0; i < sizeof(k_picks) / sizeof(k_picks[0]); i++) {
         FILE *f = nk_fopen_utf8(app->boot_event_file_path, i ? "ab" : "wb");
@@ -45924,7 +45934,7 @@ static void test_play_mode_render_scale(void) {
                    own == (k_held[i].own != 0));
             snprintf(app->launch_session.disc_id, sizeof(app->launch_session.disc_id), "%s", k_held[i].disc);
             app->launch_session.config.render_scale_not_kept = true;
-            for (int scale = NK_RENDER_SCALE_MAX; scale >= 1; scale--) player_keep_scale_line(app, scale);
+            for (int s = 0; s < NK_RENDER_SCALE_CHOICE_COUNT; s++) player_keep_scale_line(app, k_scales[s]);
             player_app_toggle_performance_mode(app);
             player_keep_scale_line(app, 2);
             assert(memcmp(&before, &app->settings, sizeof(before)) == 0);
@@ -45985,6 +45995,44 @@ static void test_scaled_authentic_moves_to_enhanced(void) {
     char path[NK_MAX_PATH];
     assert(app && back);
     snprintf(path, sizeof(path), "%s%cauthentic-1x-settings.json", native_test_get_root(), nk_platform_path_separator());
+
+    /* Before #6385, only 2x to 4x could have changed Authentic's picture (#6091). */
+    for (int schema = 1; schema <= 2; schema++) {
+        for (int perf = 0; perf <= 1; perf++) {
+            static const int scales[] = {2, 3, 4, 8};
+            for (size_t i = 0; i < sizeof(scales) / sizeof(scales[0]); i++) {
+                const int scale = scales[i];
+                char json[256];
+                snprintf(json, sizeof(json), "{\"schema_version\":%d,\"resolution_scale\":%d,"
+                         "\"performance_mode\":%s,\"title_play\":{\"TEST98101\":{\"mode\":\"authentic\","
+                         "\"render_scale\":%d}}}", schema, scale, perf ? "true" : "false", scale);
+                write_text_file(path, json);
+                assert(player_app_load_settings(app, path) == NK_OK);
+                assert(app->settings.performance_mode == perf && app->settings.resolution_scale == scale);
+                for (int title = 0; title <= 1; title++) {
+                    const char *id = title ? "TEST98101" : "TEST98102";
+                    player_play_resolve(&app->settings, id, &r);
+                    assert(r.mode == (scale == 8 ? PLAYER_PLAY_AUTHENTIC : PLAYER_PLAY_ENHANCED));
+                    bool own = false;
+                    assert(player_settings_title_render_scale(&app->settings, id, &own) == scale);
+                    if (scale == 8 && title) assert(own && r.chosen == PLAYER_PLAY_AUTHENTIC);
+                    assert((r.on ? r.render_scale : 1) == (perf || scale == 8 ? 1 : scale));
+                }
+            }
+        }
+    }
+
+    /* Both loaders must reject a wide integer whose low 32 bits are 8. */
+    for (int i = 0; i < 2; i++) {
+        const char *value = i ? "-4294967288" : "4294967304";
+        char json[192];
+        snprintf(json, sizeof(json), "{\"schema_version\":2,\"resolution_scale\":%s,"
+                 "\"title_play\":{\"TEST98101\":{\"render_scale\":%s}}}", value, value);
+        write_text_file(path, json);
+        assert(player_app_load_settings(app, path) == NK_OK);
+        assert(!player_settings_title_play(&app->settings, "TEST98101"));
+        assert(app->settings.resolution_scale == 1);
+    }
 
     /* The library plays in Authentic at 3x: every game that follows it moves, a new one too. */
     authentic_1x_load(app, path, 3, "custom", "authentic", "");
@@ -63798,12 +63846,29 @@ static int run_player_state_test(int argc, char **argv) {
     assert(settings->settings.resolution_scale == 2);
     player_app_cycle_resolution_scale(settings, 1);
     assert(settings->settings.resolution_scale == 4);
+    /* 8x, for a 4K screen, is the row's last step (#6385); the steps leave out 3x, which the row still takes. */
+    player_app_cycle_resolution_scale(settings, 1);
+    assert(settings->settings.resolution_scale == 8);
+    player_app_cycle_resolution_scale(settings, 1);
+    assert(settings->settings.resolution_scale == 1);
+    player_app_cycle_resolution_scale(settings, -1);
+    assert(settings->settings.resolution_scale == 8);
+    player_app_set_resolution_scale(settings, 5);
+    assert(settings->settings.resolution_scale == 8);
+    player_app_set_resolution_scale(settings, 3);
+    player_app_cycle_resolution_scale(settings, 1);
+    assert(settings->settings.resolution_scale == 4);
+    player_app_set_resolution_scale(settings, 3);
     player_app_cycle_resolution_scale(settings, -1);
     assert(settings->settings.resolution_scale == 2);
-    /* 8x is no longer offered: the GPU rasterizer caps at 4x, so the setter
-       refuses it instead of letting the UI claim an unsupported preset. */
-    player_app_set_resolution_scale(settings, 8);
+    player_app_set_resolution_scale(settings, 4);
+    player_app_cycle_resolution_scale(settings, -1);
     assert(settings->settings.resolution_scale == 2);
+    player_app_set_resolution_scale(settings, 8);
+    assert(settings->settings.resolution_scale == 8);
+    player_app_set_resolution_scale(settings, 16);
+    assert(settings->settings.resolution_scale == 8);
+    player_app_set_resolution_scale(settings, 2);
 
     /* Game-frame scaling (#1129): three modes, cycled in both directions; an unknown value is refused. */
     settings->settings.present_scaling = NK_PRESENT_SCALING_SHARP;
@@ -68570,13 +68635,17 @@ static int run_player_state_test(int argc, char **argv) {
         assert(s_app2->settings.resolution_scale == 1);
         assert(strstr(s_app2->settings_notice, "Unsupported settings schema version") != NULL);
 
-        /* A legacy persisted 8x preset is refused at load: the GPU rasterizer
-           caps at 4x, so it falls back to the default instead of pretending. */
-        write_text_file(test_settings_path,
-                        "{\"schema_version\": 1, \"resolution_scale\": 8}");
-        assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
-        assert(s_app2->settings.resolution_scale == 1);
-        assert(s_app2->settings_notice[0] == '\0');
+        /* 8x is the largest scale (#6385). One that the row does not offer, between two of them or past the last,
+           falls back to the default instead of pretending. */
+        static const struct { int stored, used; } k_stored[] = {{8, 8}, {4, 4}, {5, 1}, {7, 1}, {9, 1}, {16, 1}, {-8, 1}};
+        for (size_t i = 0; i < sizeof(k_stored) / sizeof(k_stored[0]); i++) {
+            char stored[80];
+            snprintf(stored, sizeof(stored), "{\"schema_version\": 1, \"resolution_scale\": %d}", k_stored[i].stored);
+            write_text_file(test_settings_path, stored);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(s_app2->settings.resolution_scale == k_stored[i].used);
+            assert(s_app2->settings_notice[0] == '\0');
+        }
 
         /* Scaling is read by name; a file without it, a number or an unknown name keeps sharp. */
         assert(s_app2->settings.present_scaling == NK_PRESENT_SCALING_SHARP);

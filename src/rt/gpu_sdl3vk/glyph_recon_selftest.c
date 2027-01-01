@@ -40,6 +40,8 @@ static void check(int ok, const char *cell, const char *fmt, ...) {
 #define PH 48
 #define CELL_W 12
 #define CELL_H 14
+/* The texels of a tile rebuilt from a w x h rectangle at the highest factor. */
+#define TILE_PX(w, h) ((w) * NK_GLYPH_MAX_FACTOR * (h) * NK_GLYPH_MAX_FACTOR)
 
 /* Exact-area style coverage of a shape in a CELL_W x CELL_H cell, 8 x 8 samples per texel. */
 static float shape_in(int kind, float x, float y) {
@@ -232,7 +234,7 @@ static void bilinear(const uint32_t *page, int x0, int y0, int w, int h, int f, 
 
 static void cell_rebuild(void) {
     static uint32_t page[PW * PH];
-    static uint32_t tile[CELL_W * 6 * CELL_H * 6], tile2[CELL_W * 6 * CELL_H * 6], base[CELL_W * 6 * CELL_H * 6];
+    static uint32_t tile[TILE_PX(CELL_W, CELL_H)], tile2[TILE_PX(CELL_W, CELL_H)], base[TILE_PX(CELL_W, CELL_H)];
     for (size_t fi = 0; fi < sizeof k_fmts / sizeof k_fmts[0]; fi++) {
         const Fmt *fmt = &k_fmts[fi];
         make_page(page, fmt, 0);
@@ -358,7 +360,7 @@ static void profile_page(uint32_t *page, int stride, const int *prof, int n, int
 
 /* Rebuild a profile at every factor. It rises from blank and falls back to blank: one rise and one fall at most. */
 static void profile_cell(const char *what, const int *prof, int n, int pad) {
-    static uint32_t page[32 * 8], tile[32 * 6 * 8 * 6];
+    static uint32_t page[32 * 8], tile[TILE_PX(32, 8)];
     profile_page(page, 32, prof, n, pad);
     const int w = n + 2 * pad;
     for (int f = NK_GLYPH_MIN_FACTOR; f <= NK_GLYPH_MAX_FACTOR; f++) {
@@ -374,7 +376,7 @@ static void cell_gradient(void) {
     /* A gradient of one colour is not an edge: the rebuild keeps it smooth (or refuses it), and never turns it into
      * a sawtooth that restarts at every block. A stroke that is one texel wide and half covered is an edge. */
     static uint32_t shadow[32 * 32], fade[64 * 8], cross[16 * 16];
-    static uint32_t tile[64 * 6 * 8 * 6], big[32 * 6 * 32 * 6];
+    static uint32_t tile[TILE_PX(64, 8)], big[TILE_PX(32, 32)];
     for (int y = 0; y < 32; y++)
         for (int x = 0; x < 32; x++) {
             const float dx = (float)x - 15.5f, dy = (float)y - 15.5f, r = sqrtf(dx * dx + dy * dy);
@@ -418,7 +420,7 @@ static void cell_gradient(void) {
      * and keeps its coverage (the result is a peaked hump, softer than a stroke that falls in one texel; the cell pins that it is rebuilt) */
     {
         static const int stroke[] = {128, 128};
-        static uint32_t page[32 * 8], hump[32 * 6 * 8 * 6];
+        static uint32_t page[32 * 8], hump[TILE_PX(32, 8)];
         profile_page(page, 32, stroke, 2, 6);
         for (int f = NK_GLYPH_MIN_FACTOR; f <= NK_GLYPH_MAX_FACTOR; f++) {
             NkGlyphVerdict v = nk_glyph_rebuild(page, 32, 8, 0, 0, 14, 8, f, hump);
@@ -532,7 +534,7 @@ static float soft_cov(int kind, float p, float q, float x, float y) {
 static void cell_soft2d(void) {
     /* A shadow or a glow is a ramp more than a texel wide in two dimensions, with corners and curves along it: the
      * rectangle is rebuilt smooth, and no row or column of the tile runs back by more than the Catmull-Rom undershoot. */
-    static uint32_t page[32 * 32], tile[32 * 6 * 32 * 6];
+    static uint32_t page[32 * 32], tile[TILE_PX(32, 32)];
     static const float falls[] = {1.5f, 2.0f, 3.0f};
     static const float offs[] = {0.0f, 0.37f};
     for (int kind = 0; kind < 2; kind++)
@@ -582,7 +584,7 @@ static void cell_text_sharp(void) {
      * texels have a ratio above 1.2: 14 of the 256 here), and one offset is a hard edge and is refused (2); a threshold of
      * 1.0 instead of 1.2 makes 102 smooth and fails the count. */
     static uint32_t page[PW * PH];
-    static uint32_t tile[CELL_W * 6 * CELL_H * 6], base[CELL_W * 6 * CELL_H * 6];
+    static uint32_t tile[TILE_PX(CELL_W, CELL_H)], base[TILE_PX(CELL_W, CELL_H)];
     static const float widths[] = {1.2f, 1.6f, 2.0f, 2.4f};
     static const int inks[] = {255, 237};
     int sharp = 0, total = 0;
