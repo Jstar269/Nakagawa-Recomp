@@ -3320,6 +3320,8 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         start = main.split("static void player_online_play_list_start(", 1)[1]
         self.assertLess(start.index("if (!player_app_online_play_consented(&app->settings)) {"),
                         start.index("SDL_CreateThread(player_adhoc_list_thread_main"))
+        self.assertIn("app->settings.online_play_consent_card < PLAYER_ONLINE_PLAY_CARD",
+                      start[:start.index("SDL_CreateThread(player_adhoc_list_thread_main")])
         self.assertEqual(len(re.findall(r"SDL_CreateThread\(player_adhoc_list_thread_main", main)), 1)
         # The cheat database: no switch to leave on. A request starts only from its two buttons.
         calls = [found.start() for found in re.finditer(r"\bplayer_cheat_db_start\(app,", main)]
@@ -3998,6 +4000,73 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                               "src/player/player_state.c": ["nk_platform_credential_write"],
                               "tests/native/store_selftest.c": ["CredDeleteW"],
                               "tests/native/store_selftest.inc": ["nk_platform_credential_read"]})
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("gcc"), "needs Linux and gcc")
+    def test_launcher_unlock_queue(self) -> None:
+        """#6397: run the launcher's queue functions with the real bridge, without SDL."""
+        main = (REPO_ROOT / "src/player/main.c").read_text(encoding="utf-8")
+        start = main.index("static bool player_ach_queue_path(")
+        queue = main[start:main.index("static void player_achievements_rest_status(", start)]
+        fields = main[main.index("bool achievements_queue_load_checked;"):
+                      main.index("/* nk_ach_events_dropped when")]
+        source = r"""
+#include "nk_achievements.h"
+#include "nk_types.h"
+#include "nk_platform.h"
+#include "nk_ui_text.h"
+#include <assert.h>
+#include <stdio.h>
+typedef struct {
+    NkAch *achievements;
+    struct { bool factory_reset_done; } app;
+""" + fields + "} PlayerRun;\n" + queue + r"""
+int main(int argc, char **argv) {
+    PlayerRun run = {0};
+    assert(nk_platform_set_app_data_dir_override(argv[1]));
+    run.achievements = nk_ach_create(NULL, NULL, NULL);
+    assert(run.achievements);
+    run.achievements_queue_load_checked = true;
+    player_achievements_load_queue(&run);
+    if (argc == 3) {
+        assert(remove("achievements") == 0);
+        assert(rename("saved", "achievements") == 0);
+    }
+    if (player_achievements_queue_saves_allowed(&run))
+        assert(player_achievements_save_queue(&run));
+    nk_ach_destroy(run.achievements);
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bridge = REPO_ROOT / "third_party/rcheevos/src"
+            exe = root / "queue"
+            subprocess.run([
+                "gcc", "-ffunction-sections", "-Wl,--gc-sections", "-Isrc/core", "-Isrc/ui",
+                "-Ithird_party/rcheevos/include", "-Ithird_party/rcheevos/src", "-x", "c", "-",
+                "src/core/nk_achievements.c", "src/core/nk_platform_posix.c", "src/core/nk_psp_keystore.c",
+                "src/core/nk_shared_helpers.c",
+                *bridge.glob("*.c"), *bridge.glob("rapi/*.c"), *bridge.glob("rcheevos/*.c"),
+                bridge / "rhash/md5.c", "-lm", "-o", exe,
+            ], input=source, cwd=REPO_ROOT, text=True, check=True)
+            folder = root / "achievements"
+            path = folder / "unlock-queue.bin"
+            with self.subTest("folder returns before shutdown"):
+                folder.write_bytes(b"not a directory")
+                saved = root / "saved"
+                saved.mkdir()
+                record = b"NKRAQ001" + bytes.fromhex("02000000 01000000") + b"a" * 64 + b"\1" * 12
+                (saved / path.name).write_bytes(record)
+                subprocess.run([exe, root, "restore"], cwd=root, check=True)
+                self.assertEqual(path.read_bytes(), record)
+            with self.subTest("another damaged file"):
+                path.write_bytes(b"second")
+                first = folder / "unlock-queue.bin.unreadable"
+                first.write_bytes(b"first")
+                result = subprocess.run([exe, root], cwd=root, capture_output=True, text=True, check=True)
+                self.assertTrue(path.is_file(), "saving resumes after the damaged file is safe")
+                self.assertEqual(first.read_bytes(), b"first")
+                self.assertEqual((folder / (first.name + ".2")).read_bytes(), b"second")
+                self.assertIn(first.name + ".2", result.stderr)
 
     def test_achievement_account_and_channel_rules_in_the_player(self) -> None:
         # src/player/main.c has no native harness; these read its source for the rules the

@@ -23885,9 +23885,16 @@ static void run_instance_probe(InstanceProbe *probe) {
     assert(WaitForSingleObject((HANDLE)thread, INFINITE) == WAIT_OBJECT_0);
     CloseHandle((HANDLE)thread);
 #else
-    pthread_t thread;
-    assert(pthread_create(&thread, NULL, instance_probe_thread, probe) == 0);
-    assert(pthread_join(thread, NULL) == 0);
+    /* Linux locks belong to open file descriptions. Exit closes the child's copy. */
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        instance_probe_thread(probe);
+        _exit(probe->result);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status));
+    probe->result = (NkInstanceResult)WEXITSTATUS(status);
 #endif
 }
 
@@ -24184,10 +24191,9 @@ static void test_single_instance_per_data_folder(void) {
              nk_platform_path_separator());
     snprintf(other, sizeof(other), "%s%cinstance2006-other", native_test_get_root(),
              nk_platform_path_separator());
+    assert(nk_platform_mkdir_p_private(name) && nk_platform_mkdir_p_private(other));
     assert(nk_platform_single_instance_acquire(&first, name) == NK_INSTANCE_ACQUIRED);
-    assert(first.held || nk_platform_host_kind() != NK_HOST_WINDOWS);
-    if (nk_platform_host_kind() != NK_HOST_WINDOWS) {
-        /* No guard on POSIX yet: every start is let in, and the header says so. */
+    if (nk_platform_host_kind() != NK_HOST_WINDOWS && nk_platform_host_kind() != NK_HOST_LINUX) {
         memset(&probe, 0, sizeof(probe));
         probe.name = name;
         probe.release = true;
@@ -24197,12 +24203,15 @@ static void test_single_instance_per_data_folder(void) {
         printf("PASS: single instance: no guard on this host, every start is let in\n");
         return;
     }
+    assert(first.held);
     /* The same folder written another way is the same launcher. */
     snprintf(same, sizeof(same), "%s/", name);
+#ifdef _WIN32
     for (char *c = same; *c; ++c) {
         if (*c >= 'a' && *c <= 'z') *c = (char)(*c - 'a' + 'A');
         else if (*c == '\\') *c = '/';
     }
+#endif
     memset(&probe, 0, sizeof(probe));
     probe.name = same;
     probe.release = true;
@@ -49351,6 +49360,19 @@ static void test_status_host_card_stays_pending(void) {
     assert(player_app_online_play_turn_on(app));
     assert(app->settings.online_play_consent_card == PLAYER_ONLINE_PLAY_CARD &&
            player_app_online_counts_allowed(app));
+
+    /* #6397: card 4 could omit the list host. Seeing the new card grants nothing. */
+    write_text_file(path, "{\"schema_version\":2,\"online_play\":true,"
+                          "\"online_play_server\":\"socom.cc\",\"online_play_consent\":\"socom.cc\","
+                          "\"online_play_consent_card\":4,\"online_play_asked_card\":4}");
+    player_app_init(app);
+    assert(player_app_load_settings(app, path) == NK_OK && app->online_play_ask_again);
+    app->online_play_list_downloadable = true;
+    assert(player_app_online_play_ask_again(app));
+    player_app_online_play_not_now(app);
+    assert(app->settings.online_play && !player_app_online_counts_allowed(app));
+    assert(player_app_open_online_play_card(app, "socom.cc"));
+    assert(player_app_online_play_turn_on(app) && player_app_online_counts_allowed(app));
     free(app);
 }
 
@@ -62939,6 +62961,8 @@ static int run_player_state_test(int argc, char **argv) {
            enough for a host that runs them for its links only (Windows' junctions). */
         native_test_create_root("launcher-review");
         native_test_isolate_user_data_roots();
+        test_single_instance_per_data_folder();
+        test_second_start_says_what_it_did_not_do();
         test_own_mapping_waits_for_a_read_library();
         test_settings_the_system_would_not_show_are_kept();
         test_controls_the_system_would_not_show_are_kept();
@@ -69208,7 +69232,7 @@ static int run_player_state_test(int argc, char **argv) {
             static const char boot_suffix[] = ".boot-events.log";
             static const char k_chosen[] =
                 "{\"schema_version\": 2, \"online_play\": true, \"online_play_server\": \"socom.cc\", "
-                "\"online_play_consent\": \"socom.cc\", \"online_play_consent_card\": 4, "
+                "\"online_play_consent\": \"socom.cc\", \"online_play_consent_card\": 5, "
                 "\"online_news\": true, \"news_area_version\": 1, \"check_updates_at_start\": false, "
                 "\"nickname_asked\": true, \"discord_presence\": true, "
                 "\"achievements_enabled\": true, \"download_cover_art\": true}";

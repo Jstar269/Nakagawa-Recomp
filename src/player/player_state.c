@@ -303,6 +303,11 @@ void player_app_init(PlayerApp *app) {
 }
 
 void player_app_init_profile(PlayerApp *app) {
+    player_app_init_defaults(app);
+    player_app_load_settings(app, NULL);
+}
+
+void player_app_init_defaults(PlayerApp *app) {
     memset(app, 0, sizeof(*app));
     app->active_view = VIEW_LIBRARY;
     app->selected_game_index = -1;
@@ -313,7 +318,6 @@ void player_app_init_profile(PlayerApp *app) {
     /* Defaults first; player_app_load_settings then applies settings.json over
        them when the file reads. */
     player_app_settings_init_default(&app->settings);
-    player_app_load_settings(app, NULL);
 }
 
 void player_app_init_data(PlayerApp *app) {

@@ -649,6 +649,25 @@ static void test_a_fetch_never_loses_a_picture(void) {
     ANSWER(first, sizeof(first));
     assert(FETCH() == NK_COVER_ART_OK && holds(dest, first, sizeof(first)));
 
+    /* #6397: sha256sum puts the file name after the digest. Neither file is ours. */
+    char checksum[96];
+    FILE *f = nk_fopen_utf8(record, "rb");
+    assert(f && fread(checksum, 1u, 64u, f) == 64u);
+    fclose(f);
+    strcpy(checksum + 64, "  my-cover.png\n");
+    write_picture(record, checksum, strlen(checksum));
+    ANSWER(second, sizeof(second));
+    assert(FETCH() == NK_COVER_ART_OWN_PICTURE && holds(dest, first, sizeof(first)));
+    assert(holds(record, checksum, strlen(checksum)));
+    ANSWER(first, sizeof(first));
+    assert(FETCH() == NK_COVER_ART_OWN_PICTURE && holds(record, checksum, strlen(checksum)));
+    assert(nk_remove_utf8(dest) == 0);
+    ANSWER(second, sizeof(second));
+    assert(FETCH() == NK_COVER_ART_OWN_PICTURE && !file_exists(dest));
+    assert(holds(record, checksum, strlen(checksum)));
+    write_picture(dest, first, sizeof(first));
+    write_picture(record, checksum, 64u);
+
     /* Each failure keeps the old picture, and it can still be replaced afterwards. */
     ANSWER(second, sizeof(second));
     net.answers[0].reachable = false;

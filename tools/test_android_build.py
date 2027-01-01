@@ -3195,7 +3195,7 @@ int main(int argc, char **argv) {
             begin = posix.index(start)
             return posix[begin:posix.index(end, begin)]
 
-        code = (cut("static long long posix_elapsed_ms(", "/* There is no single-instance guard on POSIX yet")
+        code = (cut("static long long posix_elapsed_ms(", "NkInstanceResult nk_platform_single_instance_acquire(")
                 + cut("static JNIEnv *android_thread_env(", "\n}\n") + "\n}\n"
                 + cut("void nk_platform_file_lock_drop(", "\n}\n") + "\n}\n"
                 + cut("/* A duplicate of the launcher's locked", "static bool android_launch_file(")

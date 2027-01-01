@@ -2558,6 +2558,8 @@ struct PlayerApp {
 
 /* State management API */
 void player_app_init(PlayerApp *app);
+/* Set up command-line options before opening the profile. */
+void player_app_init_defaults(PlayerApp *app);
 /* Android draws the start mark between these two parts of player_app_init. */
 void player_app_init_profile(PlayerApp *app);
 void player_app_init_data(PlayerApp *app);
@@ -6010,10 +6012,9 @@ void player_app_set_developer_mode(PlayerApp *app, bool on);
 void player_app_set_online_play(PlayerApp *app, bool on);
 /* The version of what the Online play card says is sent. It goes up when the card names something
    new. 2 (v0.1.0): Nakagawa's mark on the name and the player count (#5842). 3: the game's build ID
-   (the room tag, #4952). 4: the separate player-count status host. An answer to a card from
-   before OLDEST no longer counts; one to a later card
-   still does for what that card named, and nothing else is sent. */
-#define PLAYER_ONLINE_PLAY_CARD 4
+   (the room tag, #4952). 4: the separate player-count status host. 5: the list host even
+   without HTTPS. Cards before OLDEST no longer count. Later cards permit only what they named. */
+#define PLAYER_ONLINE_PLAY_CARD 5
 #define PLAYER_ONLINE_PLAY_CARD_BUILD_ID 3
 #define PLAYER_ONLINE_PLAY_CARD_OLDEST 2
 /* The same for the Local play card. 2: the game's build ID; v0.1.0 and before wrote no version. */

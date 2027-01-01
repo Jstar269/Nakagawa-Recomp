@@ -16429,17 +16429,16 @@ static void test_online_play_text_is_never_cut(void) {
         g_flow_text_size_pct = saved;
     }
     {
-        /* #4954: a build that cannot download the list says so on the card, whole, in place
-           of the sentence that names the list's host (the case above). */
+        /* #6397: the answer outlives this build's lack of HTTPS. */
         static const char *const shipped[] = {"This version can't", "the list that came",
-                                              "how many people"};
+                                              NK_ADHOC_LIST_HOST, "how many people"};
         g_online_play_list_downloadable = false;
         g_flow_text_size_pct = 150;
         CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540,
                                    PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, shipped,
                                    sizeof(shipped) / sizeof(shipped[0])) &&
                   strstr(NK_UI_STR(SETTINGS_ONLINE_CONSENT_SERVER_LIST_SHIPPED),
-                         NK_ADHOC_LIST_HOST) == NULL,
+                         NK_ADHOC_LIST_HOST) != NULL,
               "without a download the Online play card says the shipped list is used, whole at "
               "960 x 540, 150% text");
         g_flow_text_size_pct = saved;
@@ -30788,6 +30787,7 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && strcmp(argv[1], "--online-review") == 0) {
         test_online_count_host_sentence();
+        test_online_play_text_is_never_cut();
         return failures ? 1 : 0;
     }
     if (argc == 2 && strcmp(argv[1], "--saves-wrap") == 0) {

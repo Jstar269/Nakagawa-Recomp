@@ -1612,8 +1612,9 @@ for supported contracts and how changes are announced.
   `nakagawa_player.exe` (see Portable mode above; Quiver can add one from its Manage menu) moves it to
   `<program folder>\data`, and `--user-data-root=<folder>` wins over both. A launcher that backs up saves reads
   them from `%LOCALAPPDATA%\Nakagawa\saves` by default, or from `saves` inside the portable or explicit data root.
-- **One launcher per data folder.** If Nakagawa Recomp is already open on the same data folder, a second start
-  brings that window forward, starts nothing, says so on standard error and exits with code 0. It also says so in
+- **One launcher per data folder on Windows and Linux.** A second start on the same data folder starts
+  nothing, says so on standard error and exits with code 0. Windows tries to bring the open window forward.
+  Linux shows a box asking you to switch to the open window. Windows also says so in
   a box when it was asked to start a game (`--launch-title`, `--launch-now`, `--launch-index`) or to add a disc
   image (`--iso`, or a file dragged onto `nakagawa_player.exe` or opened with it), when it was given arguments it
   did not use, or when it could not bring the open window forward. It then exits only once the box is closed. With
@@ -2608,7 +2609,7 @@ developer) stops all of them at once and keeps your choices ([details](ONLINE_FE
 | Steam artwork | `www.steamgriddb.com` for the search and the lists, `cdn2.steamgriddb.com` for a picture (HTTPS) | Only while **Get Steam artwork from SteamGridDB** is on with your own API key, and then one request for each press on the **Find artwork** page of **Add to Steam**: **Search**, a game, a picture | **Settings > Online and developer > Get Steam artwork from SteamGridDB**, off by default |
 | Show news | `raw.githubusercontent.com` (HTTPS) | The first time you open About after turning **Show news** on or starting with it on, and when you select **Refresh** in the News card | **Settings > Online and developer > Show news**, off by default |
 | Online play (ad hoc relay, Experimental) | The shipped servers `socom.cc`, `relay.arenaanywhere.site`, `relay-usa.arenaanywhere.site`, `relay-sa.arenaanywhere.site` and `relay-asia.arenaanywhere.site`, a relay server you pick from PPSSPP's list (any host it names), or a server you enter yourself (`27312` lobby, `27313` data, plain TCP) | Only after you select **TURN ON** on the Online play card, which names that exact server, and only while a game that starts PSP ad hoc networking runs | The Online play card; **Settings > Online and developer > Online play (Experimental)** (`online_play` in `settings.json`, off by default) turns it off and ends the connection |
-| Online play server list | `metadata.ppsspp.org` (HTTPS) | Only while Online play is on, when you open the server picker or select **Refresh list** in it | Online play being on; no download starts at start, in the background, or while Online play is off, and one already under way when you turn it off finishes but its list is thrown away |
+| Online play server list | `metadata.ppsspp.org` (HTTPS) | Only while Online play is on, when you open the server picker or select **Refresh list** in it | **TURN ON** on the current Online play card. Turning it off discards any list still downloading. |
 | Online player count | The selected server's public status address, HTTPS only, where the player ships one: `www.socom.cc`, `po.mgn.pub`, `adhoc.eahub.eu`, `relay-sa.arenaanywhere.site`, `relay.arenaanywhere.site`, `relay-asia.arenaanywhere.site`, `adhoc.gamesnexus.ovh`, `adhoc.cvn-play.top`, `cat.wjg.jp`, `status-brazil-01.sprawl-relay.link`, `pspbrasil.duckdns.org` or `132.226.189.224` | Only after **TURN ON** on the [newest Online play card](ONLINE_FEATURES.md#update-check), while Online play is on and the library or a game's page is open, at most once every 5 minutes, and 10 minutes after a failed answer | The Online play card, which says so; turning Online play off stops it |
 | Find or show rooms (Experimental) | Your home network only. **Find rooms** asks all devices on it for rooms (UDP 27314). **Show room** answers with your device's address, the port, the game and your nickname (UDP 27315). Other devices see the address of the device that asks. | Only after you press one of these buttons. A search lasts ten seconds, and only a device that is hosting can answer. | Leave the page or choose **Go offline**. Nakagawa saves neither choice. |
 | Local play (home network, Experimental) | No internet host. Hosting: this device listens on the one home-network address you chose (`27312` lobby, `27313` data, plain TCP) and accepts only devices on that address's subnet. Joining: the hosting device's address you typed or picked, same ports | Only after you select **TURN ON** on the Local play card, which names that exact address and role, and only while a game that starts PSP ad hoc networking runs; a hosting game listens from its ad hoc start to its end | The Local play card; the **Local play** switch on **Settings > Online and developer** (`local_play` in `settings.json`, off by default) turns it off and ends the running game's room |
@@ -2711,8 +2712,9 @@ The server picker shows the shipped servers and your own server's row. While Onl
 also shows PPSSPP's public list of ad hoc servers, downloaded over HTTPS from `metadata.ppsspp.org`
 when you first open the picker or select **Refresh list** (`src/player/adhoc_servers.c`, user agent
 `NakagawaRecomp/OnlinePlay`), and never while Online play is off. A version with no secure web
-connection never starts the download: its Online play card says the server list is the one that
-came with Nakagawa instead of naming that host (#4954). The download is capped at 64 KiB and 64 servers, read as untrusted input, and kept for that session
+connection uses the shipped list. Its card still names the download host. If you answered an older
+card, Nakagawa asks again. Until you choose **TURN ON** on the new card, only the shipped list is used.
+The download is capped at 64 KiB and 64 servers, read as untrusted input, and kept for that session
 only; an answer from another host is refused, and the list's icon, web, status and Discord links
 are never fetched. The download runs on its own thread and cannot be cancelled: if you turn Online
 play off while it runs, it finishes and its list is thrown away. Only relay servers this player can
