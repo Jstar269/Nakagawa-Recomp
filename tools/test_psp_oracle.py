@@ -12235,11 +12235,13 @@ class IntrCellsRuntimeContractTests(unittest.TestCase):
 
     def test_alarm_reschedules_from_the_scheduled_time(self) -> None:
         body = self._body(self.sched, "static void scheduler_alarm_deliver(int slot)")
-        self.assertIn("const uint64_t scheduled = a->deadline;", body)
-        self.assertLess(body.index("const uint64_t scheduled = a->deadline;"),
-                        body.index("a->deadline = SCHED_WAIT_FOREVER;"))
-        self.assertIn("a->deadline = a->schedule = period > UINT64_MAX - scheduled ? UINT64_MAX : scheduled + period;",
-                      body)
+        # PSP-HLE-INTR-002, mask-alarm-again. Only the delivery deadline can slip.
+        rearm = "a->schedule = sat_add_u64(a->schedule, period);"
+        delivery = "a->deadline = a->schedule <= s_vtime_us ? scheduler_deadline_after(SCHED_ALARM_LATE_GAP_US) : a->schedule;"
+        self.assertIn("#define SCHED_ALARM_LATE_GAP_US 215u ", self.sched)
+        self.assertEqual(body.count("a->schedule ="), 1)
+        self.assertLess(body.index("a->deadline = SCHED_WAIT_FOREVER;"), body.index(rearm))
+        self.assertLess(body.index(rearm), body.index(delivery))
         self.assertNotIn("s_vtime_us + period", body)
         self.assertNotIn("delivered_at", body)
 
@@ -12253,6 +12255,7 @@ class IntrCellsRuntimeContractTests(unittest.TestCase):
         self.assertIn("static const uint64_t measured_calls[6] = {10046u, 30049u, 50053u, 70046u, "
                       "90047u, 110048u};", self.sched_selftest)
         self.assertIn("    test_alarm_rearm_counts_from_the_scheduled_time();\n", self.sched_selftest)
+        self.assertIn("    test_late_alarm_across_save();\n", self.sched_selftest)
         self.assertNotIn("relative_to_delivery", self.sched_selftest)
         self.assertIn("s_vth_sched[0] == 10000u && s_vth_sched[1] == 10100u && s_vth_sched[2] == 10200u",
                       self.hle_selftest)

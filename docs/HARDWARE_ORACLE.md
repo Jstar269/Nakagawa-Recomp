@@ -3172,11 +3172,13 @@ One console is one data point; see §11. Nothing here closes issue #70
   (`test_alarms_of_a_masked_window_run_before_its_vblank` and
   `test_each_due_timer_of_a_masked_window_runs_once_before_its_vblank` in `tests/native/sched_selftest.c`). Which of
   the two a PSP takes first when both come due with interrupts enabled is a matter of time order there, and stays as it
-  was here. The other rows match in order, with one difference: a rescheduling alarm that fell behind
-  (`mask-alarm-again`) makes all its late calls here before `sceKernelCpuResumeIntr` returns, with no time for the
-  interrupted thread between them. That predates this change and stays open in #325. Three things are this runtime's
-  choice and not measured: several timers before one VBLANK, a GE completion that waited in the window running after its
-  VBLANK and so after those timers, and a timer's handler reading the VCOUNT that the resume has already credited.
+  was here. The other rows match in order. A rescheduling alarm that fell behind (`mask-alarm-again`) gets one call at
+  the resume here too, and each later call that is already late comes 215 us after the one before it, so the interrupted
+  thread runs in between (#6367). Five things are this runtime's choice and not measured: a late call of such an alarm
+  against another alarm's or against a later VBLANK (a pending VBLANK goes first, then the alarms by the time each call
+  is due, then in set order); a next call that is not late but less than 215 us away, which keeps its scheduled time;
+  several timers before one VBLANK; a GE completion that waited in the window running after its VBLANK and so after those
+  timers; and a timer's handler reading the VCOUNT that the resume has already credited.
 
 - **PSP-3000 run of `ge-time-all` (2026-12-26 UTC), captured, not complete**: one PSP-3000, game context, one launch
   on boot 448, case 1275 in `tests/fixtures/psp_oracle/probe_ge_sample.c` at `969cd62103ff`. It runs the five
