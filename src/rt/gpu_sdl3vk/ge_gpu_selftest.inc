@@ -19644,12 +19644,14 @@ static int coherence_run_twin_key(void) {
  * not require it, and 127.5 is a tie) gives the same edge.
  * The edge stays on a plateau across a Q device pixel's run of columns and climbs one Q device
  * pixel, 4 device rows, in a ramp of the 4 columns where the filter blends two Q device columns:
- * so every ramp rises exactly 4 rows at 1x, 2x and 4x. (At 3x a device texel is 16/3 sixteenths,
- * so a ramp can have a flat column inside it.) Decoded at 1x, a Q texel is
+ * so every ramp rises exactly 4 rows at 1x, 2x and 4x. At 3x a device texel is 16/3 sixteenths, so
+ * the snapped weights are uneven and some climbs split in two ramps: there no ramp rises more than
+ * 4 rows, and all of them together rise as far as at the other scales. Decoded at 1x, a Q texel is
  * 4S device pixels and the same climb is 4S rows (16 at 4x), here split in uneven ramps (1, 13
  * and 2 rows at 4x).
  * The case asserts that every ramp rises exactly 4 rows and that there are about 10 * S of them
- * (10 Q-guest rows, S device rows each, over the columns scanned); at scale 1 the two routes
+ * (10 Q-guest rows, S device rows each, over the columns scanned), at 3x that none rises more and
+ * that the rows they rise together are as many; at scale 1 the two routes
  * agree, and the same 4 rows are the 1x lattice. The picture is also checked against the
  * software renderer running the same list: guest VRAM of M holds the top-left device sample of
  * each guest pixel (as sprite-scaled) and equals the software picture within 2 per channel,
@@ -19670,10 +19672,10 @@ typedef struct { uint32_t steps, minjump, maxjump, bad, bad_x, y_first, y_last; 
  * edge climbs in ramps: runs of neighbouring columns where it rises, between plateaus where it
  * does not. Count the ramps (steps) and measure the smallest and largest total rise of one. */
 static void rtt_scan_edge(const uint32_t *img, uint32_t w, uint32_t h, uint32_t x0, uint32_t x1,
-                          uint32_t ylo, uint32_t yhi, int thirds, RttEdge *e) {
+                          uint32_t ylo, uint32_t yhi, RttEdge *e) {
     memset(e, 0, sizeof(*e));
     e->minjump = 0xFFFFFFFFu;
-    uint32_t prev = 0, run = 0, start = 0;
+    uint32_t prev = 0, run = 0;
     for (uint32_t x = x0; x < x1; x++) {
         uint32_t y = 0;
         while (y < h && !RTT_LIT(img[(size_t)y * w + x])) y++;
@@ -19682,17 +19684,13 @@ static void rtt_scan_edge(const uint32_t *img, uint32_t w, uint32_t h, uint32_t 
         if (bad && !e->bad++) e->bad_x = x;
         if (x == x0) e->y_first = y;
         if (x > x0 && y < prev && !e->bad++) e->bad_x = x;
-        /* At 3x the snap to sixteenths can split one rise across the four columns
-         * blending the same two Q columns. Still check every column and the whole rise. */
-        if (run && (thirds ? x - start >= 4u : y == prev)) {
+        if (x > x0 && y > prev) {
+            run += y - prev;
+        } else if (run) {
             e->steps++;
             if (run < e->minjump) e->minjump = run;
             if (run > e->maxjump) e->maxjump = run;
             run = 0;
-        }
-        if (x > x0 && y > prev) {
-            if (!run) start = x;
-            run += y - prev;
         }
         prev = y;
         e->y_last = y;
@@ -19856,12 +19854,15 @@ static int coherence_run_rtt_scale_at(int offset) {
     if (ok) {
         /* Columns 4 to 507 of 512, away from the sprite's first and last pixel; the edge sits in
          * guest rows 120..160 (Q rows 30..40 at 4x), 4 either side allowed. */
-        rtt_scan_edge(dev, w, h, 4u * s, 508u * s, 116u * s, 164u * s, s == 3u, &e);
-        rtt_scan_edge(sw_m, mstride, FB_H, 4u, 480u, 116u, 164u, 0, &esw);
+        rtt_scan_edge(dev, w, h, 4u * s, 508u * s, 116u * s, 164u * s, &e);
+        rtt_scan_edge(sw_m, mstride, FB_H, 4u, 480u, 116u, 164u, &esw);
         /* Q rises 10 rows over its 128 columns: over columns 4S..508S of M (Q columns 1..127 of 128)
          * that is 10 * 126 / 128 Q guest rows, each S Q device rows, each one step. */
         steps_want = (10u * 126u * s) / 128u;
-        if (e.bad || e.minjump != 4u || e.maxjump != 4u || e.steps + 1u < steps_want || e.steps > steps_want + 1u) {
+        const uint32_t rise = e.y_last - e.y_first;             /* the edge never moves up, or e.bad */
+        const int even = e.minjump == 4u && e.maxjump == 4u && e.steps + 1u >= steps_want && e.steps <= steps_want + 1u;
+        const int split = s == 3u && e.maxjump == 4u && rise + 4u >= 4u * steps_want && rise <= 4u * steps_want + 4u;
+        if (e.bad || !(even || split)) {
             fprintf(stderr, "gpu coherence selftest [%s]: FAIL scale=%u: M's edge (first row per device "
                     "column with red at least 125, a weight of one half) %s: %u ramps rising %u..%u device rows "
                     "(rows %u to %u), want about "
@@ -30201,7 +30202,16 @@ static int coherence_run_submit_fail(void) {
  * without a loss does. Then twice in a row, and a GE that cannot start again. Run it under the
  * validation layer (`--validation`), which reports an object of the old device that is used or left. */
 #define LOST_BASE (0x04000000u | 0x00140000u)
-#define LOST_PICTURE "gpu_device_lost_selftest.ppm"
+
+/* The path of a file that this process alone writes: copies of a self-test side by side in one folder
+ * must not share it (#6359). It is beneath SR_SELFTEST_BUILD_ROOT, which a run started elsewhere makes. */
+static int own_file_path(char *out, size_t cap, const char *name, const char *ending) {
+    const int n = snprintf(out, cap, "%s/%s.%lu%s", SR_SELFTEST_BUILD_ROOT, name, nk_platform_process_id(), ending);
+    if (n > 0 && (size_t)n < cap && nk_platform_mkdir_p(SR_SELFTEST_BUILD_ROOT)) return 1;
+    fprintf(stderr, "gpu coherence selftest: FAIL no folder %s for the file %s%s\n", SR_SELFTEST_BUILD_ROOT, name,
+            ending);
+    return 0;
+}
 
 /* One frame of a game: the twin scene (sampled and copied render targets, blending, dither), then a
  * screen drawn over a CPU-written background, shown, drawn over and read by the CPU. *hash covers
@@ -30211,6 +30221,9 @@ static int lost_frame(uint64_t *hash) {
     const uint32_t vaddr = 0x00101000u, sprites = PARITY_GRID * PARITY_GRID;
     TwinRun run = {0};
     uint64_t h = 0xcbf29ce484222325ull;
+    char picture[400];
+    *hash = 0;
+    if (!own_file_path(picture, sizeof picture, "gpu_device_lost_selftest", ".ppm")) return 0;
     int ok = twin_run_scene(&run);
     for (int i = 0; ok && i < 3; i++) {
         h = twin_hash(&run.ref.vram[i], sizeof run.ref.vram[i], h);
@@ -30220,13 +30233,17 @@ static int lost_frame(uint64_t *hash) {
     parity_vertices(vaddr, sprites);
     parity_fill_background(LOST_BASE);
     ge_run_list(parity_list(LOST_BASE, vaddr, 2u | (3u << 4), PARITY_FIXA, PARITY_FIXB, sprites, 0), 0);
-    (void)sr_capture_arm(LOST_PICTURE);
-    if (gegpu_present(LOST_BASE, 3, 512u) != GEGPU_PRESENT_SHOWN || sr_capture_result() != 1) ok = 0;
-    FILE *f = fopen(LOST_PICTURE, "rb");
+    (void)sr_capture_arm(picture);
+    const int shown = gegpu_present(LOST_BASE, 3, 512u) == GEGPU_PRESENT_SHOWN, saved = sr_capture_result() == 1;
+    if (!shown || !saved) ok = 0;
+    if (shown && !saved && !sdl3vk_device_lost())
+        fprintf(stderr, "gpu coherence selftest: the picture given to the window was not saved in %s, so a frame that "
+                        "counts as different after this need not look different\n", picture);
+    FILE *f = fopen(picture, "rb");
     int c, bytes = 0;
     while (f && (c = fgetc(f)) != EOF) { h ^= (uint64_t)c; h *= 0x100000001b3ull; bytes++; }
     if (f) fclose(f);
-    (void)remove(LOST_PICTURE);
+    (void)remove(picture);
     if (!bytes) ok = 0;
     GeGpuFbDescriptor desc = { .addr = LOST_BASE, .format = 3, .stride = 512u, .width = 480, .height = FB_H };
     if (gegpu_sync_guest_fb(&desc) == GEGPU_SYNC_FAILED) ok = 0;
@@ -30916,19 +30933,20 @@ static int coherence_run_target_fail_handover(void) {
 #define TIF_CLOSE close
 #define TIF_FILENO fileno
 #endif
-typedef struct { FILE *f; int saved; } TifCapture;
+typedef struct { FILE *f; int saved; char path[400]; } TifCapture;
 
 static int tif_capture_begin(TifCapture *c) {
-    char path[400];
-    snprintf(path, sizeof path, "%s/gpu_coherence_target_image_fail.log", SR_SELFTEST_BUILD_ROOT);
-    fflush(stderr);
     c->saved = -1;
-    c->f = fopen(path, "w+b");
+    c->f = NULL;
+    if (!own_file_path(c->path, sizeof c->path, "gpu_coherence_target_image_fail", ".log")) return 0;
+    fflush(stderr);
+    c->f = fopen(c->path, "w+b");
     if (!c->f) return 0;
     c->saved = TIF_DUP(TIF_FILENO(stderr));
     if (c->saved < 0 || TIF_DUP2(TIF_FILENO(c->f), TIF_FILENO(stderr)) < 0) {
         if (c->saved >= 0) TIF_CLOSE(c->saved);
         fclose(c->f);
+        (void)remove(c->path);
         c->f = NULL;
         return 0;
     }
@@ -30945,6 +30963,7 @@ static const char *tif_capture_end(TifCapture *c, char *out, size_t cap) {
     const size_t n = fread(out, 1u, cap - 1u, c->f);
     out[n] = '\0';
     fclose(c->f);
+    (void)remove(c->path);
     c->f = NULL;
     fputs(out, stderr);
     return out;

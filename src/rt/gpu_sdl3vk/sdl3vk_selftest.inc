@@ -2427,6 +2427,7 @@ static int sdl3vk_second_stick_selftest(void) {
 
     profile_test_use_defaults();
     remove(tmp_profile);
+    remove("selftest_second_stick_profile.json.v6.bak");   /* the reader's copy of the older version */
     sdl3vk_reset_input_profile();
     aim_reset();
     s_aim_clock_ns = aim_clock_ns_default;
@@ -5543,6 +5544,8 @@ static int sdl3vk_lifecycle_selftest(void) {
     const int started = sdl3vk_init("Nakagawa GPU lifecycle selftest");
     int startup_ok = 1;
     if (pads_ready) (void)remove(pads);
+    (void)cap_test_rmdir("startup_pads/config");
+    (void)cap_test_rmdir("startup_pads");
     (void)nk_platform_set_app_data_dir_override(NULL);
     if (started) {
         char *mapping = SDL_GetGamepadMappingForGUID(SDL_StringToGUID(pad_guid));
@@ -11635,14 +11638,17 @@ static int sdl3vk_capture_selftest_body(const char *root) {
     return 0;
 }
 
-/* Runs the body from a scratch working directory beneath SR_SELFTEST_BUILD_ROOT. Its relative
- * paths (the FBSNAP default build/snapshots, the selftest_*.ppm frames, the input-profile
- * fixtures) resolve against the working directory, so they land in scratch, never in the
- * checkout's build/ or its root. The original working directory is restored on every path. */
+/* Runs the body from a scratch working directory of this process beneath SR_SELFTEST_BUILD_ROOT, so
+ * copies side by side share no file (#6359). Its relative paths (the FBSNAP default build/snapshots,
+ * the selftest_*.ppm frames, the input-profile fixtures) resolve against the working directory, so
+ * they land in scratch, never in the checkout's build/ or its root. The original working directory is
+ * restored on every path. */
 int sdl3vk_capture_selftest(void) {
-    static const char scratch_rel[] = SR_SELFTEST_BUILD_ROOT "/gpu_capture_selftest";
+    char scratch_rel[400];
     char original[1024];
     char scratch[1024];
+    snprintf(scratch_rel, sizeof scratch_rel, "%s/gpu_capture_selftest.%lu", SR_SELFTEST_BUILD_ROOT,
+             nk_platform_process_id());
     if (!nk_platform_absolute_path(".", original, sizeof original) ||
         !nk_platform_mkdir_p(scratch_rel) ||
         !nk_platform_absolute_path(scratch_rel, scratch, sizeof scratch)) {
@@ -11659,5 +11665,6 @@ int sdl3vk_capture_selftest(void) {
         fprintf(stderr, "gpu capture selftest: cannot restore working directory '%s'\n", original);
         return 1;
     }
+    (void)cap_test_rmdir(scratch);   /* stays while a file of a failed run is in it */
     return rc;
 }

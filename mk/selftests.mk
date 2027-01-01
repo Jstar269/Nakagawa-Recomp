@@ -1494,10 +1494,10 @@ $(HIDDEN_WINDOW_TARGETS) fsr3-pass-selftest hle-dialog-render-selftest: export G
 # and so does mip-span
 # (#5779: a triangle's mip level is ge.c's, one per 4-pixel span; its random meshes at 1x only) and mip-sheet (#6074:
 # mip levels no halving chain holds; above 1x only which level a pixel shows); the sprite-scaled and
-# uv-edge-clamp cases (#2110) run alone at scales 2, 3 and 4; rtt-scale and rtt-scale-offset (#2052:
+# uv-edge-clamp cases (#2110) and rtt-scale and rtt-scale-offset (#2052:
 # a quarter-size render target, its own or a sub-rectangle of a larger one, sampled back, linear,
-# at the render scale and not at 1x, then read by the CPU) and rtt-edge (a texture inside a target
-# clamps and repeats at its own size) run alone at scales 2 and 4, the first two also at 3, rtt-palette (#3216: an 8888
+# at the render scale and not at 1x, then read by the CPU) run alone at scales 2, 3 and 4; rtt-edge (a texture inside a target
+# clamps and repeats at its own size) run alone at scales 2 and 4, rtt-palette (#3216: an 8888
 # target read as CLUT32, bound directly with the palette looked up in the shader, plain and blended
 # against the destination) at 2 and 4, with the native twin and on the snapshot path, rtt-depth-alias (a depth read
 # inside a colour target's span) at 4, rtt-1x-reads (#2279: the render-target reads that
