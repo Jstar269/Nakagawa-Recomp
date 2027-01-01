@@ -2032,6 +2032,7 @@ class RegisterSpWriteExitTests(unittest.TestCase):
     def _in_c(self, words: list[int]) -> list[list[int]]:
         """What src/rt/recomp.h says of each word: sr_copy_source, whether that is a move of another register
         into $sp, and sr_replaces_sp."""
+        assert CC is not None
         with scratch_dir.TemporaryDirectory(prefix="copies_") as tmp:
             source, exe = Path(tmp) / "copies.c", Path(tmp) / "copies.exe"
             source.write_text(
