@@ -2096,6 +2096,18 @@ int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_c
     return 1;
 }
 
+/* The same for `bytes` of files that the host volume holds already: a finished install moves onto the
+ * card (#3387), so only the card's own free space counts. */
+int io_memstick_card_takes(uint64_t bytes) {
+    const uint64_t need = (bytes + IO_VIRTUAL_MS_CLUSTER_BYTES - 1u) / IO_VIRTUAL_MS_CLUSTER_BYTES;
+    uint64_t avail = 0;
+    if (!io_memstick_card_free(&avail)) return -1;
+    if (need > avail) return 0;
+    io_memstick_running_start(avail - need);
+    io_memstick_changed();
+    return 1;
+}
+
 /* sceIoWrite growing a Memory Stick file from old_end to new_end bytes: 0 when the card holds
  * it, else the error the guest gets, after a named line. Nothing has been written yet. */
 static uint32_t io_memstick_write_admitted(const char *guest, uint64_t old_end, uint64_t new_end) {

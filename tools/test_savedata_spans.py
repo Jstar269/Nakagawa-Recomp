@@ -273,6 +273,7 @@ int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_c
     return 1;
 }
 void io_memstick_changed(void) {}
+int io_memstick_card_takes(uint64_t bytes) { (void)bytes; return 1; }
 /* src/rt/hle.c supplies the guest clock and the console time zone for save times. */
 uint64_t sr_savedata_stamp_tick(void) { return 62135596800000000ull + 1000000000ull * 1000000ull; }
 int32_t sr_savedata_console_offset_minutes(void) { return 0; }
@@ -283,6 +284,7 @@ void sr_savestate_user_write(const char *what) { (void)what; }
 bool nk_platform_real_path(const char *path, char *out, size_t cap) { (void)path; (void)out; (void)cap; return false; }
 bool nk_platform_random_bytes(void *out, size_t n) { (void)out; (void)n; return false; }
 char nk_platform_path_separator(void) { return '/'; }
+void nk_platform_sleep_ms(unsigned ms) { (void)ms; }
 int nk_platform_mkdir_exclusive_private(const char *path) { (void)path; return -1; }
 void nk_platform_file_change_identity(const char *path, uint64_t *changed, uint64_t *volume, uint64_t *id)
     { (void)path; (void)changed; (void)volume; (void)id; }

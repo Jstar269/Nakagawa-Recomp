@@ -225,6 +225,7 @@ int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_c
     (void)old_end; (void)new_end; (void)need_clusters; (void)avail_clusters;
     focus_fail("io_memstick_card_admits", "hle_io.c"); return 0;
 }
+int io_memstick_card_takes(uint64_t bytes) { (void)bytes; focus_fail("io_memstick_card_takes", "hle_io.c"); return 0; }
 void io_memstick_changed(void) { focus_fail("io_memstick_changed", "hle_io.c"); }
 void flash0_user_data_root(char *dst, size_t capacity) {
     if (capacity) dst[0] = '\0';

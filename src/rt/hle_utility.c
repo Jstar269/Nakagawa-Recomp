@@ -1065,7 +1065,7 @@ static uint32_t gamedata_copy(uint32_t p, uint32_t size) {
     uint32_t n;
     uint32_t error = sr_savedata_install_step(&n, &s_gdi.done);
     if (error) return error;
-    s_gdi.copied += n;
+    s_gdi.copied = s_gdi.done ? s_gdi.total : s_gdi.copied + n;    /* an existing folder counts nothing */
     uint64_t left = s_gdi.total - s_gdi.copied;
     uint64_t us = left * 1000000u / (60u * 32768u);
     uint32_t percent = (uint32_t)(100u * s_gdi.copied / s_gdi.total);

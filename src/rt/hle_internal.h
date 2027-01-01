@@ -1635,6 +1635,7 @@ void io_memstick_changed(void);
  * -1 the folder could not be read (named on stderr). Either out pointer may be NULL. */
 int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_clusters,
                             uint64_t *free_clusters);
+int io_memstick_card_takes(uint64_t bytes);
 uint32_t io_async_complete_fd(uint32_t fd);
 void io_async_dispatch_tick(void);
 void hle_register_iofilemgr_handlers(void);

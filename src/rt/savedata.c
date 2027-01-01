@@ -220,6 +220,8 @@ int sr_hle_memstick_free_bytes(uint64_t *free_bytes);
  * 1 it fits, 0 it does not, -1 the Memory Stick folder could not be read. */
 int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_clusters,
                             uint64_t *free_clusters);
+/* src/rt/hle_io.c: the same for an install whose files are on the host's drive already. */
+int io_memstick_card_takes(uint64_t bytes);
 /* src/rt/hle_io.c: what the stick's files occupy is changing, so the next question about the free
  * space counts again. */
 void io_memstick_changed(void);
@@ -3381,6 +3383,16 @@ static int install_close(SdInstall *in) {
     (defined(SR_CD_BACKEND_POSIX_AT) && (defined(RENAME_NOREPLACE) || defined(RENAME_EXCL)))
 #define STAGE_NAME_BYTES 49u    /* 16 digits of the file ID, '-', 32 random digits */
 
+#ifndef _WIN32
+/* Whether the staging folder's name still leads to the open folder. Windows keeps it there. */
+static int stage_in_place(SdInstall *in) {
+    struct stat open, named;
+    return !fstat(in->dir.root.fd, &open) &&
+           !fstatat(in->home.root.fd, strrchr(in->dir.dir, '/') + 1, &named, AT_SYMLINK_NOFOLLOW) &&
+           open.st_dev == named.st_dev && open.st_ino == named.st_ino;
+}
+#endif
+
 /* Open and hold the folder `name` of the private folder. 0 when another running Nakagawa holds it. */
 static int stage_open(SdInstall *in, const char *name) {
     SavedataDir *d = &in->dir;
@@ -3401,24 +3413,16 @@ static int stage_open(SdInstall *in, const char *name) {
     struct stat info = {0};
     d->root.fd = sr_cd__at_open_dir(in->home.root.fd, name);
     if (d->root.fd < 0) return 0;
-    /* Some file systems have no flock. Without it another Nakagawa can only spoil the copy, not the result. */
-    const int ok = !fstat(d->root.fd, &info) && (!flock(d->root.fd, LOCK_EX | LOCK_NB) || errno != EWOULDBLOCK);
+    /* Some file systems have no flock. Without it another Nakagawa can only spoil the copy, not the result.
+     * One that held the folder a moment ago can have removed it. */
+    const int ok = !fstat(d->root.fd, &info) && (!flock(d->root.fd, LOCK_EX | LOCK_NB) || errno != EWOULDBLOCK) &&
+                   stage_in_place(in);
     in->id = (uint64_t)info.st_ino;
 #endif
     d->open = 1;
     if (!ok) sd_dir_close(&in->dir);
     return ok;
 }
-
-#ifndef _WIN32
-/* Whether the staging folder's name still leads to the open folder. Windows keeps it there. */
-static int stage_in_place(SdInstall *in) {
-    struct stat open, named;
-    return !fstat(in->dir.root.fd, &open) &&
-           !fstatat(in->home.root.fd, strrchr(in->dir.dir, '/') + 1, &named, AT_SYMLINK_NOFOLLOW) &&
-           open.st_dev == named.st_dev && open.st_ino == named.st_ino;
-}
-#endif
 
 /* Move the open folder to `leaf` in `parent`, replacing nothing. */
 static int stage_move(SdInstall *in, const SavedataDir *parent, const char *leaf) {
@@ -3493,6 +3497,12 @@ static int stage_home(SavedataDir *home) {
     return home->open;
 }
 
+#ifdef SR_HLE_THREAD_SELFTEST
+/* Test-only seam: what another player does to a new staging folder before it is held here. */
+static void (*s_test_stage_made)(void);
+void sr_savedata_test_stage_made(void (*act)(void)) { s_test_stage_made = act; }
+#endif
+
 /* Make a staging folder under a name nobody can guess, then put its file ID in front. That rename also
  * shows, before any file is copied, whether this host can move a folder without replacing another. The
  * name keeps its length, because FAT can give a folder with a longer name another ID. */
@@ -3502,13 +3512,14 @@ static int stage_make(SdInstall *in) {
     uint64_t random[2];
     char name[STAGE_NAME_BYTES + 1], full[STAGE_NAME_BYTES + 1];
     if (!stage_home(&in->home)) return 0;
-    /* Interrupted installs go first. A folder whose name holds its own file ID was made here. */
+    /* Interrupted installs go first. A folder whose name holds its own file ID was made here. Zeros in the ID's
+     * place are left when an install ends before that rename. Such a folder goes only if it is empty. */
     if (sd_host_dir_open(&list, in->home.dir)) {
         while ((entry = sd_host_dir_next(&list)) != NULL) {
             if (strlen(entry) != STAGE_NAME_BYTES || !stage_open(in, entry)) continue;
             snprintf(full, sizeof(full), "%016" PRIx64 "%s", in->id, entry + 16);
-            in->made = in->count + 1;
-            if (!strcmp(entry, full)) stage_discard(in);
+            in->made = strcmp(entry, full) ? 0 : in->count + 1;
+            if (in->made || strspn(entry, "0") == 16) stage_discard(in);
             else sd_dir_close(&in->dir);
         }
         in->made = 0;
@@ -3518,12 +3529,23 @@ static int stage_make(SdInstall *in) {
     snprintf(name, sizeof(name), "%016x-%016" PRIx64 "%016" PRIx64, 0, random[0], random[1]);
 #ifdef _WIN32
     char path[PATH_MAX];
-    if (!path_join(path, sizeof(path), in->home.dir, name) || nk_platform_mkdir_exclusive_private(path)) return 0;
-#else
-    if (mkdirat(in->home.root.fd, name, 0777)) return 0;    /* the mode of every other save folder */
+    if (!path_join(path, sizeof(path), in->home.dir, name)) return 0;
 #endif
-    if (!stage_open(in, name)) return 0;
-    in->staging = 1;
+    /* Another player that starts an install now can hold the new folder, or remove it as a leftover, before
+     * it is held here. So it is made and opened again for up to a fifth of a second. */
+    for (int tries = 0; !in->staging && tries < 20; tries++) {
+        if (tries) nk_platform_sleep_ms(10);
+#ifdef _WIN32
+        (void)nk_platform_mkdir_exclusive_private(path);
+#else
+        (void)mkdirat(in->home.root.fd, name, 0777);    /* the mode of every other save folder */
+#endif
+#ifdef SR_HLE_THREAD_SELFTEST
+        if (s_test_stage_made) s_test_stage_made();
+#endif
+        in->staging = stage_open(in, name);
+    }
+    if (!in->staging) return 0;
     snprintf(full, sizeof(full), "%016" PRIx64 "%s", in->id, name + 16);
     return stage_move(in, &in->home, full) && path_join(in->dir.dir, sizeof(in->dir.dir), in->home.dir, full);
 }
@@ -3651,12 +3673,11 @@ static uint32_t install_publish(SdInstall *in) {
     in->made++;
     if (!sd_metadata_checkpoint(&in->dir) || sd_fault()) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
     /* The game can have filled the card since the start. */
-    if (io_memstick_card_admits(0, in->needed, NULL, NULL) <= 0) return ERR_SAVE_NOSPACE_UNMEASURED;
+    const int fits = io_memstick_card_takes(in->needed);
+    if (fits <= 0) return fits ? ERR_SAVE_ACCESS_ERROR_UNMEASURED : ERR_SAVE_NOSPACE_UNMEASURED;
     if (!install_whole(in) || !savedata_root(saves, sizeof(saves)) || !sd_dir_open(&parent, saves))
         return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
-    io_memstick_changed();
-    /* The check also finds a folder whose name differs only in letter case. */
-    in->staging = save_dir_state(in->destination) || !stage_move(in, &parent, in->leaf);
+    in->staging = !stage_move(in, &parent, in->leaf);
     if (!in->staging && !sd_metadata_checkpoint(&parent))
         fprintf(stderr, "savedata: cannot confirm that the install's new name is on disk\n");
     sd_dir_close(&parent);
@@ -3667,27 +3688,31 @@ static uint32_t install_publish(SdInstall *in) {
     return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
 }
 
-/* One cluster per Update. An existing folder is compared whole at the end. */
+/* Copy one cluster per Update. An existing folder is compared whole in the first one. */
 uint32_t sr_savedata_install_step(uint32_t *copied, int *done) {
     SdInstall *in = &s_install;
+    uint32_t result;
     if (in->index >= in->count) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
-    const IsoDirEntry *file = &in->files[in->index];
-    const uint32_t left = file->size - in->offset, n = left < CLUSTER ? left : CLUSTER;
+    *copied = 0;
     if (in->staging) {
+        const IsoDirEntry *file = &in->files[in->index];
+        const uint32_t left = file->size - in->offset, n = left < CLUSTER ? left : CLUSTER;
         if (sd_fault() || (n && in->read_disc(file->lba, in->offset, s_install_disc, n) != (int)n))
             return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
         if (!in->file && (in->file = install_open(&in->dir, file->name, 1)) != NULL) in->made++;
         if (!in->file || fwrite(s_install_disc, 1, n, in->file) != n)
             return errno == ENOSPC ? ERR_SAVE_NOSPACE_UNMEASURED : ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+        *copied = n;
+        in->offset += n;
+        if (n < left) return 0;
+        if (!install_close(in))
+            return errno == ENOSPC ? ERR_SAVE_NOSPACE_UNMEASURED : ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+        in->offset = 0;
+        if (++in->index < in->count) return 0;
+        result = install_publish(in);
+    } else {
+        result = install_whole(in) ? 0 : SAVEDATA_DIALOG_RESULT_CANCEL;
     }
-    *copied = n;
-    in->offset += n;
-    if (n < left) return 0;
-    if (!install_close(in))
-        return errno == ENOSPC ? ERR_SAVE_NOSPACE_UNMEASURED : ERR_SAVE_ACCESS_ERROR_UNMEASURED;
-    in->offset = 0;
-    if (++in->index < in->count) return 0;
-    uint32_t result = in->staging ? install_publish(in) : install_whole(in) ? 0 : SAVEDATA_DIALOG_RESULT_CANCEL;
     if (!result) sr_savedata_install_cancel();
     *done = !result;
     return result;

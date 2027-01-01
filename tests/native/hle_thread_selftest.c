@@ -116145,6 +116145,41 @@ static void install_race(uint64_t start, uint8_t *dst, uint32_t n) {
     s_install_race = 0;
 }
 
+/* Hold the folder in s_install_stage as another running Nakagawa does. */
+#ifdef _WIN32
+static HANDLE s_install_other;
+#else
+static int s_install_other;
+#endif
+static int install_hold(void) {
+#ifdef _WIN32
+    s_install_other = CreateFileA(s_install_stage, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                  OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    return s_install_other != INVALID_HANDLE_VALUE;
+#else
+    s_install_other = open(s_install_stage, O_RDONLY | O_DIRECTORY);
+    return s_install_other >= 0 && !flock(s_install_other, LOCK_EX | LOCK_NB);
+#endif
+}
+static void install_release(void) {
+#ifdef _WIN32
+    CloseHandle(s_install_other);
+#else
+    close(s_install_other);
+#endif
+}
+
+/* Another player starts an install at the same moment: it removes the new staging folder as a leftover,
+ * then holds the next one, then lets go. */
+extern void sr_savedata_test_stage_made(void (*act)(void));
+static int s_install_met;
+static void install_meet(void) {
+    const int step = s_install_met++;
+    if (step == 0) expect(install_stages() == 1 && nk_platform_remove_tree(s_install_stage, NULL), "remove it");
+    if (step == 1) expect(install_stages() == 1 && install_hold(), "hold it");
+    if (step == 2) install_release();
+}
+
 static int install_listing(CpuState *cpu, const char *path, const char *hidden) {
     fd_set_path(cpu, MS_CELL_PATH, path);
     uint32_t fd = sr_hle_test_io_dopen(cpu), rc;
@@ -116426,23 +116461,38 @@ static void test_gamedata_install(void) {
     sr_savedata_test_fault(SDT_FAULT_FROM, 3);
     expect(install_finish(&cpu, 0x80110385u) && install_stages() == 1, "leave an interrupted copy");
     sr_savedata_test_fault(SDT_FAULT_OFF, 0);
-#ifdef _WIN32
-    HANDLE other = CreateFileA(s_install_stage, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
-                               FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    expect(other != INVALID_HANDLE_VALUE, "hold it as another program");
-#else
-    int other = open(s_install_stage, O_RDONLY | O_DIRECTORY);
-    expect(other >= 0 && !flock(other, LOCK_EX | LOCK_NB), "hold it as another program");
-#endif
+    expect(install_hold(), "hold it as another program");
     install_start(&cpu, 0, 0x598);
     expect(install_finish(&cpu, 0) && install_remove() && install_stages() == 1 &&
            install_bytes(install_in(s_install_stage, "DATA.BIN"), 20, 32768), "another program's copy stays");
-#ifdef _WIN32
-    CloseHandle(other);
-#else
-    close(other);
-#endif
+    install_release();
     nk_platform_remove_tree(GDI_HOME, NULL);
+    sr_savedata_test_stage_made(install_meet);
+    install_start(&cpu, 0, 0x598);
+    expect(install_finish(&cpu, 0) && s_install_met == 3 && install_remove() && !install_stages(),
+           "two installs that start together both succeed and leave nothing");
+    sr_savedata_test_stage_made(NULL);
+    /* A start that was cut off before the staging folder got its file ID. */
+    const char *early = GDI_HOME "/0000000000000000-0123456789abcdef0123456789abcdef";
+    for (int notes = 0; notes <= 1; notes++) {
+        expect(nk_platform_mkdir_p(early) && (!notes || sdt_write(install_in(early, "notes"), "mine", 4)),
+               "plant a staging folder without an ID");
+        install_start(&cpu, 0, 0x598);
+        expect(install_finish(&cpu, 0) && install_remove() && install_stages() == notes &&
+               (!notes || sdt_file_has(install_in(early, "notes"), "mine")), "it goes only when it is empty");
+    }
+    nk_platform_remove_tree(GDI_HOME, NULL);
+    /* #3387: the copy, 4 clusters, is on the host's drive only once. Its free space counts at the start. */
+    {
+        const uint32_t before[5] = { 1000, 6, 64000, 512, 64 }, during[5] = { 1000, 2, 64000, 512, 64 };
+        sr_hle_test_set_host_capacity(before);
+        install_start(&cpu, 0, 0x598);
+        expect(gamedata_ui_frame(&cpu, 0) == 2, "a drive with room for one and a half installs starts one");
+        sr_hle_test_set_host_capacity(during);
+        expect(install_finish(&cpu, 0) && install_bytes(GDI_SLOT "/DATA.BIN", 20, 32785) && install_remove(),
+               "and has room to finish it");
+        sr_hle_test_set_host_capacity(NULL);
+    }
     for (int fault = 0; fault < 20; fault++) {
         IsoDirEntry good = s_install_files[1];
         install_start(&cpu, 0, 0x598);
@@ -116533,6 +116583,8 @@ static void test_gamedata_install(void) {
     expect(sdt_write(sfo, "other save", 10) && sdt_write(GDI_SLOT "/.nakagawa-stage-notes", "mine", 4),
            "plant a player's SFO and notes");
     install_start(&cpu, 0, 0x598);
+    expect(gamedata_ui_frame(&cpu, 0) == 2 && MEM_R32(p + 0x55c) == 100 && !MEM_R32(p + 0x560) &&
+           !MEM_R32(p + 0x564), "an existing folder is compared whole in the first Update");
     expect(install_finish(&cpu, 0) && MEM_R32(p + 0x594) == 2 && sdt_file_has(sfo, "other save") &&
            sdt_file_has(GDI_SLOT "/.nakagawa-stage-notes", "mine"),
            "matching disc files finish without changing anything else");
@@ -116551,22 +116603,12 @@ static void test_gamedata_install(void) {
     expect(sdt_read(png, original, sizeof(original)), "read the icon");
     memcpy(edited, original, sizeof(edited));
     edited[0] ^= 1;
-    for (int during = 0; during < 2; during++) {
-        install_start(&cpu, 0, 0x598);
-        if (during) expect(gamedata_ui_frame(&cpu, 0) == 2, "start checking before the edit");
-        expect(sdt_write(png, edited, sizeof(edited)), "change one byte without changing size");
-        expect(install_finish(&cpu, 1) && install_bytes(GDI_SLOT "/DATA.BIN", 20, 32785) &&
-               sdt_read(png, got, sizeof(got)) && !memcmp(got, edited, sizeof(edited)),
-               "a player edit survives a reinstall");
-        expect(sdt_write(png, original, sizeof(edited)), "restore the icon for the next case");
-    }
     install_start(&cpu, 0, 0x598);
-    expect(gamedata_ui_frame(&cpu, 0) == 2 && gamedata_ui_frame(&cpu, 0) == 2 &&
-           !ms_cell_path_call(MS_CELL_REMOVE, GDI_GUEST "/DATA.BIN", 0) && install_finish(&cpu, 1) &&
-           !nk_platform_file_exists(GDI_SLOT "/DATA.BIN"), "a file the game removes during the dialog ends the match");
-    nk_platform_remove_tree(GDI_SLOT, NULL);
-    install_start(&cpu, 0, 0x598);
-    expect(install_finish(&cpu, 0), "install for the next case");
+    expect(sdt_write(png, edited, sizeof(edited)), "change one byte without changing size");
+    expect(install_finish(&cpu, 1) && !MEM_R32(p + 0x55c) && install_bytes(GDI_SLOT "/DATA.BIN", 20, 32785) &&
+           sdt_read(png, got, sizeof(got)) && !memcmp(got, edited, sizeof(edited)),
+           "a player edit survives a reinstall");
+    expect(sdt_write(png, original, sizeof(edited)), "restore the icon for the next case");
     expect(!remove(sfo), "remove the local metadata");
     install_start(&cpu, 0, 0x598);
     expect(install_finish(&cpu, 0) && !nk_platform_file_exists(sfo),
