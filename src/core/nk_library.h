@@ -33,6 +33,8 @@ typedef struct {
     /* Set by nk_library_load when it returns NK_ERROR_NEWER_SCHEMA: the version
        the file on disk carries. 0 otherwise. */
     long newer_schema_version;
+    /* A failed read or a path that did not fit blocks writes until a fresh load. */
+    NkResult read_error;
 } NkLibrary;
 
 /* Initialize an empty library struct */
@@ -115,6 +117,8 @@ typedef struct {
     char was[NK_MAX_PATH];           /* the record's iso_path; with disc_id it names the record */
     char iso_path[NK_MAX_PATH];
     char prepared_root[NK_MAX_PATH];
+    char source_was[NK_MAX_PATH];
+    char source_image_path[NK_MAX_PATH];
 } NkLibraryMove;
 
 /* Give the records their new paths, and nothing else, in the file under the library lock, all in one

@@ -2090,6 +2090,7 @@ struct PlayerApp {
     /* An imported copy may have lost its last user while it could not be deleted (another disc is
        being copied, a game runs): player_app_clean_imports tries again. */
     bool imports_cleanup_due;
+    bool imports_cleanup_blocked;  /* The library may still name imports at their old paths. */
     /* The running copy of a picked file, on every page the picker opens from (#4917):
        "Copying the picked file (42%)...", empty while none runs. The line's Cancel sets
        content_import_cancel_requested, which main.c's job takes. */

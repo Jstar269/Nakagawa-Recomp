@@ -5084,6 +5084,22 @@ static void test_settings_the_system_would_not_show_are_kept(void) {
     assert(app != NULL);
     remove(path);
 
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+    /* #6398: even a later save must leave the unread file alone. */
+    extern bool g_player_test_settings_no_memory;
+    const char settings[] = "{\"schema_version\":1,\"resolution_scale\":3}";
+    write_text_file(path, settings);
+    g_player_test_settings_no_memory = true;
+    assert(player_app_load_settings(app, path) == NK_ERROR_OUT_OF_MEMORY);
+    g_player_test_settings_no_memory = false;
+    player_app_set_resolution_scale(app, 2);
+    char *kept = read_text_file(path);
+    assert(!strcmp(kept, settings));
+    free(kept);
+    assert(app->settings_unreadable && strstr(app->settings_notice, "not saved"));
+    assert(player_app_save_settings(app, NULL) == NK_ERROR_IO);
+    remove(path);
+#endif
     /* A folder has the settings' name. */
     assert(nk_platform_mkdir_p(path));
     assert(player_app_load_settings(app, path) == NK_ERROR_IO);
@@ -30800,6 +30816,48 @@ static void saves_test_removal_free(SavesTestRemoval *r) {
     }
 }
 
+/* #6398: sync writes after backup while the built files go. */
+typedef struct {
+    char live[NK_MAX_PATH * 2];
+    const char *file;
+    bool wrote;
+} SavesTestChange;
+
+static bool saves_test_change(void *ctx, PlayerRemovalPhase phase, uint32_t files, int percent) {
+    SavesTestChange *change = ctx;
+    (void)percent;
+    if (phase == PLAYER_REMOVAL_DELETING && files && !change->wrote) {
+        stick_test_file(change->live, change->file, "newer");
+        change->wrote = true;
+    }
+    return true;
+}
+
+static void test_removal_keeps_changed_saves(void) {
+    for (int i = 0; i < 4; ++i) {
+        SavesTestRemoval r;
+        PlayerRemovalWork work;
+        SavesTestChange change = {{0}, i & 2 ? "NEW.BIN" : "DATA.BIN", false};
+        char error[PLAYER_ERROR_DETAILS_MAX];
+        saves_test_removal_make(&r, (i & 1) != 0);
+        if (r.shared)
+            stick_test_path(change.live, sizeof(change.live), r.s.paths.stick, s_saves_test_units[0]);
+        else
+            snprintf(change.live, sizeof(change.live), "%s", r.s.f.saves);
+        assert(player_app_removal_begin(r.s.app, 0, PLAYER_REMOVE_ALSO_SAVES, &work, error, sizeof(error)));
+        work.step = saves_test_change;
+        work.step_context = &change;
+        player_removal_work_run(&work);
+        bool removed = player_app_removal_finish(r.s.app, &work, error, sizeof(error));
+        assert(change.wrote);
+        assert(stick_test_has_text(change.live, change.file, "newer"));
+        assert(!removed && strstr(error, "backup") && r.s.app->game_count == 2);
+        assert(stick_test_has_text(change.live, "MORE.BIN", "too"));
+        assert(nk_platform_path_missing(r.marker));
+        saves_test_removal_free(&r);
+    }
+}
+
 /* The number of the two saves that are whole in their places; a part of one is never there. */
 static unsigned saves_test_removal_whole(const SavesTestRemoval *r) {
     unsigned whole = 0u;
@@ -54766,6 +54824,51 @@ static void test_imports_add(TestImports *t, const char *disc, const char *iso, 
     assert(player_app_add_game(t->app, &game) && !t->app->pending_content_import);
 }
 
+/* #6398: a moved import still has its own receipt. Cleanup must wait for the new paths. */
+static void test_imports_moved(void) {
+    TestImports t;
+    char one[NK_MAX_PATH], two[NK_MAX_PATH], root[NK_MAX_PATH], tmp[NK_MAX_PATH + 8];
+    removal_test_path(root, sizeof(root), native_test_get_root(), "imports-moved", NULL, NULL);
+    assert(nk_platform_mkdir_p(root) && nk_platform_set_app_data_dir_override(root));
+    test_imports_open(&t, "RMV06398");
+    test_imports_pick(&t, "one.iso", "one", 3, one);
+    test_imports_add(&t, "MOV00001", one, NULL);
+    test_imports_pick(&t, "two.cso", "two", 3, two);
+    test_imports_add(&t, "MOV00002", t.f.iso, two);
+    NkLibrary *lib = &t.app->library;
+    for (int i = 0; i < lib->count; ++i) {
+        NkGameEntry *g = &lib->entries[i];
+        if (!strcmp(g->disc_id, "MOV00001"))
+            removal_test_path(g->iso_path, sizeof(g->iso_path), root, "old", one + strlen(root) + 1, NULL);
+        if (!strcmp(g->disc_id, "MOV00002"))
+            removal_test_path(g->source_image_path, sizeof(g->source_image_path), root, "old",
+                              two + strlen(root) + 1, NULL);
+    }
+    removal_test_drop_library(t.app);
+    lib->library_path[0] = '\0';
+    assert(nk_library_save(lib, NULL) == NK_OK);
+    removal_test_path(tmp, sizeof(tmp), root, "library.json.tmp", NULL, NULL);
+    assert(nk_platform_mkdir_p(tmp));
+    player_app_init(t.app);
+    assert(saves_test_has_text(one, "one") && saves_test_has_text(two, "two"));
+    assert(t.app->library_notice[0]);
+    assert(nk_platform_remove_empty_dir(tmp));
+    /* Same size and file ID, different contents. Its receipt no longer matches. */
+    write_text_file(two, "bad");
+    player_app_init(t.app);
+    assert(saves_test_has_text(two, "bad") && t.app->library_notice[0]);
+    assert(nk_library_load_primary(lib, NULL) == NK_OK);
+    assert(strcmp(nk_library_find_by_disc_id(lib, "MOV00002")->source_image_path, two));
+    write_text_file(two, "two");
+    player_app_init(t.app);
+    assert(nk_library_load_primary(lib, NULL) == NK_OK);
+    assert(!strcmp(nk_library_find_by_disc_id(lib, "MOV00001")->iso_path, one));
+    assert(!strcmp(nk_library_find_by_disc_id(lib, "MOV00002")->source_image_path, two));
+    assert(saves_test_has_text(one, "one") && saves_test_has_text(two, "two"));
+    test_imports_close(&t);
+    assert(nk_platform_set_app_data_dir_override(NULL));
+}
+
 static bool test_imports_count_entry(const char *name, bool is_dir, void *ctx) {
     (void)is_dir;
     if (strcmp(name, ".import.lock") != 0 && strcmp(name, ".incoming") != 0) ++*(int *)ctx;
@@ -55537,6 +55640,7 @@ static bool test_content_uri_import_verified(const char *only) {
 #ifdef NK_PLAYER_STATE_TEST_SEAMS
         { "sync", test_content_uri_sync },
         { "pending", test_content_uri_pending },
+        { "moved", test_imports_moved },
         { "own-folder", test_content_uri_own_folder },
         { "homebrew-alone", test_content_uri_homebrew_alone },
         { "remove-during-copy", test_content_uri_remove_during_copy },
@@ -62982,6 +63086,12 @@ static int run_player_state_test(int argc, char **argv) {
         return s_package_rebuild_skipped ? 77 : focused_run_status();
     }
 #if defined(NK_SAVES_TEST_SEAMS)
+    if (argc == 2 && strcmp(argv[1], "--changed-saves") == 0) {
+        native_test_create_root("changed-saves");
+        native_test_isolate_user_data_roots();
+        test_removal_keeps_changed_saves();
+        return focused_run_status();
+    }
     if (argc == 2 && strcmp(argv[1], "--save-swaps") == 0) {
         native_test_create_root("save-swaps");
         native_test_isolate_user_data_roots();
@@ -63409,6 +63519,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_saves_removal_record_names_every_backup();
     test_saves_removal_rest_rules();
     test_saves_removal_move_that_only_says_it_failed();
+    test_removal_keeps_changed_saves();
     test_saves_removal_deletes_only_empty_folders();
     test_saves_removal_goes_back_under_a_record();
     test_saves_removal_record_waits_for_an_open_file();

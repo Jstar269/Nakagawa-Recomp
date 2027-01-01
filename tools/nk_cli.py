@@ -8493,6 +8493,16 @@ def _bringup_prepare_import(st):
     if st.progress is not None:
         st.progress.start("prepare_import")
     started = time.perf_counter()
+    # Staging can write a card too. Identify the image before either writer runs.
+    try:
+        digest = disc_verify.hash_image(iso_path)
+    except disc_verify.DiscVerifyError as exc:
+        print(f"The disc image was not hashed [{exc.boundary_code}]: {exc}")
+        fail_stage(report, "prepare_import", "EXPERIMENTAL_IMPORT_FAILED", [],
+                   int((time.perf_counter() - started) * 1000))
+        _write_bringup_report(report, report_path)
+        print(_bringup_human_summary(report))
+        return 1
     # A disc whose data ships in archives gets its files from the player's
     # staging transaction (the one the setup wizard and `prepare` run), into
     # this bring-up's own user-data root; the launch below reads them there.
@@ -8624,13 +8634,6 @@ def _bringup_prepare_import(st):
                 decrypted_module_dir(user_root, metadata.disc_id),
             )
         library_executable = "EBOOT.BIN" if selected == "EBOOT.elf" else str(selected).upper()
-        # The whole image is hashed on add (the expansion, for a compressed image), so the
-        # library keeps a fan translation beside its retail disc and labels it.
-        try:
-            digest = disc_verify.hash_image(iso_path)
-        except disc_verify.DiscVerifyError as exc:
-            print(f"The disc image was not hashed [{exc.boundary_code}]: {exc}")
-            digest = None
         _write_bringup_library(
             user_root, iso_path, metadata, title_id, library_executable,
             is_experimental, str(preflight["selected_executable_source"]), digest,

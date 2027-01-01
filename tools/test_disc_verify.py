@@ -424,6 +424,41 @@ class BringupLibraryTests(unittest.TestCase):
         self.assertEqual(set(self.by_file()), {"new.iso", "translation.iso", "other.iso", "gone.iso"})
         self.assertEqual(self.by_file()["translation.iso"]["content_sha1"], digest(MODIFIED).sha1)
 
+    def test_failed_checksum_leaves_the_library_alone(self) -> None:
+        # #6398: the same path used to lose its history. An unread image has no key.
+        self.write("retail.iso", RETAIL)
+        path = self.root / "library.json"
+        payload = json.loads(path.read_bytes())
+        payload["games"][0].update(last_played="yesterday", learn_from_play=True)
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        before = path.read_bytes()
+        cli = self.nk_cli
+        state = mock.Mock(
+            user_root=self.root, work_dir=self.root, checks={}, progress=None, args=None,
+            selected="EBOOT.BIN", preflight={"selected_executable_source": "EBOOT.BIN"},
+            metadata=mock.Mock(disc_id="TEST70001", matched_profile=mock.Mock(
+                archive_format=next(iter(cli.SUPPORTED_ARCHIVE_FORMATS)))),
+        )
+        failure = disc_verify.DiscVerifyError("Read failed", boundary_code="DISC_IMAGE_READ_FAILED")
+        for image in ("retail.iso", "other.iso"):
+            with (
+                self.subTest(image=image),
+                mock.patch.object(cli, "_find_public_manifest", return_value=(None, {"id": "test"})),
+                mock.patch.object(cli, "_extract_iso_executable"),
+                mock.patch.object(cli, "_copy_optional_modules", return_value=None),
+                mock.patch.object(cli, "_write_bringup_report"),
+                mock.patch.object(cli, "_bringup_human_summary"),
+                mock.patch.object(disc_verify, "hash_image", side_effect=failure) as checksum,
+                mock.patch("builtins.print"),
+            ):
+                path.write_bytes(before)
+                state.iso_path = self.root / image
+                state.report = {"counts": {}}
+                result = cli._bringup_prepare_import(state)
+                checksum.assert_called_once_with(state.iso_path)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(result, 1)
+
     def test_a_bring_up_of_the_same_image_keeps_the_players_fields(self) -> None:
         """The player's prepare state belongs to the image; a bring-up write of the same
         image keeps it, and one of other bytes in the same file starts the record again."""
