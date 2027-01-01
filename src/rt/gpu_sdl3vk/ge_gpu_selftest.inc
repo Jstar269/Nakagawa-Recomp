@@ -1291,7 +1291,11 @@ static uint32_t coherence_wide_raster_list(uint32_t base, uint32_t stride, int s
         { COH_WIDE_TRI, 400.0f, 272.0f, 0.0f },   { COH_WIDE_TRI, 512.0f, 272.0f, 0.0f },
     };
     memcpy(v, verts, sizeof verts);
-    if (measured) {
+    if (measured == 2) {   /* counter-clockwise as given, clockwise once its corners are rounded */
+        v[0] = (CohWideVtx){ COH_WIDE_TRI, 257.0f, 12.5f, 0.0f };
+        v[1] = (CohWideVtx){ COH_WIDE_TRI, 256.0f, 12.55f, 0.0f };
+        v[2] = (CohWideVtx){ COH_WIDE_TRI, 250.0f, 12.5625f, 0.0f };
+    } else if (measured) {
         v[0].c = v[1].c = 0xff00ff00u;
         v[0].y = stride == 500 ? 0 : 100;
         v[1].y = stride == 500 ? 16 : 110;
@@ -1322,7 +1326,12 @@ static uint32_t coherence_wide_raster_list(uint32_t base, uint32_t stride, int s
     DL_EMIT(0xD5, ((FB_H - 1) << 10) | (uint32_t)scis_x2);
     DL_EMIT(0x12, (7u << 2) | (3u << 7) | (1u << 23));   /* 8888 colour, float position, through */
     DL_EMIT(0x01, vaddr & 0x00FFFFFFu);
-    if (measured) {
+    if (measured == 2) {
+        DL_EMIT(0xD3, 0);
+        DL_EMIT(0x1D, 1);                                /* culling on */
+        DL_EMIT(0x9B, 1);
+        DL_EMIT(0x04, (3u << 16) | 3u);
+    } else if (measured) {
         DL_EMIT(0xD3, 0);
         DL_EMIT(0x04, (6u << 16) | 2u);
     } else {
@@ -1343,7 +1352,9 @@ static int coherence_wide_raster_verify(const char *path, const char *name, cons
     const uint32_t width = (uint32_t)scis_x2 + 1u;
     for (uint32_t i = 0; i < stride * (FB_H + 1u); i++) {
         uint32_t want = k_coh_wide_bg;
-        if (measured) {
+        if (measured == 2) {
+            want = i == 12u * stride + 256u ? 0x5ac06030u : 0x5a5a5a5au;
+        } else if (measured) {
             const int drawn = stride == 500 ? i < 8012u : i - 100u * stride < 2784u;
             want = drawn ? 0x5a00ff00u : 0x5a5a5a5au;
         } else {
@@ -1659,10 +1670,12 @@ static int coherence_stride_hooks(void) {
         ok = 0;
     }
     /* As tall as the picture, and no covered centre past the stride: an edge on the first centre, a tip just
-     * past it, and a triangle right of the scissor. None may walk the rows. */
-    static const float clear[3][6] = {
-        { 200, 0, 256.5f, 0, 256.5f, FB_H }, { 200, 0, 256.5625f, 0, 200, FB_H }, { 600, 0, 700, 0, 600, FB_H } };
-    for (int i = 0; i < 3; i++) {
+     * past it, a triangle right of the scissor, a sliver between two columns, and one that draws inside the
+     * stride and goes on between the centres past it. None may walk the rows. */
+    static const float clear[5][6] = {
+        { 200, 0, 256.5f, 0, 256.5f, FB_H }, { 200, 0, 256.5625f, 0, 200, FB_H }, { 600, 0, 700, 0, 600, FB_H },
+        { 256.5625f, 0, 257.4375f, 0, 257, FB_H }, { 0, 0, 1, 0, 512, 256 } };
+    for (int i = 0; i < 5; i++) {
         GeVtx v[3] = { a, a, a };
         for (int k = 0; k < 3; k++) {
             v[k].x = clear[i][2 * k];
@@ -1701,6 +1714,7 @@ static int coherence_run_wide_raster(void) {
     ok = coherence_run_wide_raster_one("wide-raster-narrow", 256u, 479, 0) && ok;
     ok = coherence_run_wide_raster_one("raster-500-x511", 500u, 511, 1) && ok;
     ok = coherence_run_wide_raster_one("raster-256-x479", 256u, 479, 1) && ok;
+    ok = coherence_run_wide_raster_one("wide-raster-turned", 256u, 479, 2) && ok;
     ok = coherence_run_wide_raster_depth("wide-raster-depth", 512u, 256u) && ok;
     ok = coherence_run_wide_raster_depth("wide-raster-depth-narrow", 256u, 512u) && ok;
     return hooks_ok && ok;
@@ -24650,17 +24664,18 @@ static int gr_vk_blend_fixed_stencil(const uint32_t *tex, uint32_t clut) {
     int sync = 0, ref_sync = 0;
     int ok = gr_vk_draw(&c, 0, tex, clut, ref, &ref_fell, &ref_sync) && gr_digest(ref) == s_gr_psp[0].psp;
     ok = gr_vk_draw(&c, 1, tex, clut, px, &fell, &sync) && ok && !fell && sync == GEGPU_SYNC_OK;
+    const int fixed_function = s_tmpl.key.blend_on != 0;
     for (uint32_t i = 0; i < GR_N; i++) {
         alpha |= (px[i] ^ ref[i]) >> 24;
         const uint32_t d = gr_vk_channel_delta(c.psm, px[i], ref[i]);
         if (d > delta) delta = d;
     }
-    if (ok && !alpha && delta <= PARITY_FF_BOUND) {
+    if (ok && fixed_function && !alpha && delta <= PARITY_FF_BOUND) {
         printf("psp-raster: forced exact, %s with a fixed stencil differs by %u with fixed-function blending\n", c.name, delta);
         return 1;
     }
-    fprintf(stderr, "psp-raster: %s with a fixed stencil: fell %llu, sync %d, alpha %02x, largest difference %u (want at most %u)\n",
-            c.name, fell, sync, (unsigned)alpha, (unsigned)delta, (unsigned)PARITY_FF_BOUND);
+    fprintf(stderr, "psp-raster: %s with a fixed stencil: fell %llu, sync %d, fixed-function blending %d, alpha %02x, largest "
+            "difference %u (want at most %u)\n", c.name, fell, sync, fixed_function, (unsigned)alpha, (unsigned)delta, (unsigned)PARITY_FF_BOUND);
     return 0;
 }
 
@@ -25047,7 +25062,7 @@ static int coherence_run_corner_grid(void) {
         ok = 0;
     }
     if (ok && !s_vs_tnl)
-        printf("corner-grid: NOT RUN with the GPU's own T&L, which this card doesn't have\n");
+        printf("gpu coherence selftest: SKIP corner-grid with the GPU's own T&L, which this card doesn't have\n");
     if (ok)
         printf("gpu coherence selftest: PASS %-22s PSP-GE-FAMILY-003: 48 cells at the PSP and "
                "device sample positions (%u with the GPU's own T&L); 18 meshes with no gap and no overlap\n",

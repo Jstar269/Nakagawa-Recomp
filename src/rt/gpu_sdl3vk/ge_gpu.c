@@ -13133,6 +13133,35 @@ static int spill_pixel(int x, int y, int first) {
            y >= 0 && y < FB_H && y >= s_ge->scis_y1 && y <= s_ge->scis_y2;
 }
 
+/* Whether a triangle runs between the pixel centres of all these rows, in one look: a sliver can be as tall as the
+ * picture. Its columns are written as p + slope * row, with the whole slope nearest its tallest edge. Each edge
+ * then bounds p, and no whole p left means no centre. The other way round nothing is known. The corners are in
+ * sixteenths, and the edges are those of tri_spills's rows. */
+static int tri_between_centres(const int64_t x[3], const int64_t y[3], int positive, int first, int right,
+                               int64_t start, int64_t end) {
+    int64_t tall = 0, slope = 0;
+    for (int i = 0; i < 3; i++) {
+        const int j = (i + 1) % 3;
+        const int64_t dx = y[j] < y[i] ? x[i] - x[j] : x[j] - x[i], dy = y[j] < y[i] ? y[i] - y[j] : y[j] - y[i];
+        if (dy <= tall) continue;
+        tall = dy;
+        slope = ge_line_floordiv(2 * dx + dy, 2 * dy);
+    }
+    int64_t lo = first - (slope > 0 ? slope * end : slope * start);
+    int64_t hi = right - (slope > 0 ? slope * start : slope * end);
+    for (int i = 0; i < 3; i++) {
+        const int j = (i + (positive ? 1 : 2)) % 3;
+        const int64_t dx = x[j] - x[i], dy = y[j] - y[i], step = 16 * (dx - dy * slope);
+        /* The edge's inside test at row r and column p + slope * r: e + step * r - 16 * dy * p >= 0. */
+        const int64_t e = dx * (8 - y[i]) - dy * (8 - x[i]) - (dy > 0 || (dy == 0 && dx < 0)) +
+                          (step > 0 ? step * end : step * start);
+        if (dy > 0 && e < 16 * dy * hi) hi = ge_line_floordiv(e, 16 * dy);
+        if (dy < 0 && e < 16 * dy * lo) lo = -ge_line_floordiv(e, -16 * dy);
+        if (lo > hi || (!dy && e < 0)) return 1;
+    }
+    return 0;
+}
+
 /* A corner outside the stride is not enough. Intersect each scissored row
  * with raster_tri's three top-left edges, in sixteenths of a pixel. */
 static int tri_spills(const GeVtx *a, const GeVtx *b, const GeVtx *c, int first) {
@@ -13157,9 +13186,11 @@ static int tri_spills(const GeVtx *a, const GeVtx *b, const GeVtx *c, int first)
     int start = s_ge->scis_y1 > 0 ? s_ge->scis_y1 : 0;
     int end = s_ge->scis_y2 < FB_H ? s_ge->scis_y2 : FB_H - 1;
     if (top > end * 16 + 8 || bottom <= start * 16 + 8) return 0;
+    /* raster_tri culls by the corners as the game gave them: rounding can turn a sliver around. */
+    const float given = (b->x - a->x) * (c->y - a->y) - (c->x - a->x) * (b->y - a->y);
+    if (given == 0.0f || (given < 0.0f && s_ge->cull_enable && !s_ge->clear && !getenv("SR_NOCULL"))) return 0;
     const int64_t area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
     if (!area) return 0;
-    if (area < 0 && s_ge->cull_enable && !s_ge->clear && !getenv("SR_NOCULL")) return 0;
     /* Only the rows in which the triangle reaches those columns at all: its corners between the two centres,
      * and where its edges cross them (rounded outwards). */
     int64_t low = INT64_MAX, high = INT64_MIN;
@@ -13182,6 +13213,7 @@ static int tri_spills(const GeVtx *a, const GeVtx *b, const GeVtx *c, int first)
     if (top > end * 16 + 8 || bottom <= start * 16 + 8) return 0;
     if (top > start * 16 + 8) start = (int)((top + 7) / 16);
     if (bottom <= end * 16 + 8) end = (int)((bottom - 9) / 16);
+    if (end - start > 3 && tri_between_centres(x, y, area > 0, first, right, start, end)) return 0;
     for (int row = start; row <= end; row++) {
 #ifdef SR_GPU_COHERENCE_SELFTEST
         s_spill_rows++;
