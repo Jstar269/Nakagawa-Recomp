@@ -3498,7 +3498,7 @@ static void test_title_staging_reuses_past_a_stuck_leftover(void) {
      * A superuser can list it and finds a file that the new tree lacks. */
     assert(fchmod(held_fd, 0700) == 0);
     assert(close(held_fd) == 0);
-    char aside[NATIVE_TEST_PATH_MAX];
+    char aside[sizeof(fixture.paths.final_root) + 32];
     snprintf(aside, sizeof(aside), "%s.kept-1/held/held.bin", fixture.paths.final_root);
     assert(!leftover_kept && nk_platform_get_file_size(aside) == 4);
 #endif
