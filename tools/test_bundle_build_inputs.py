@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
@@ -69,6 +70,33 @@ class TestTitleBuild(unittest.TestCase):
     def setUpClass(cls) -> None:
         with tempfile.TemporaryDirectory(prefix="nk-bundle-inputs-") as temporary:
             cls.commands = title_build_commands(Path(temporary), "no-such-toolchain")
+
+    def test_stale_sdk_stops_the_runtime_before_compilation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-bundle-inputs-") as temporary:
+            build = Path(temporary)
+            stale = (build / "old SDK").as_posix()
+            for obj in ("sdl3vk.o", "gui.o", "nk_ui_vk.o"):
+                with self.subTest(obj=obj):
+                    with self.assertRaises(AssertionError) as caught:
+                        make_title(build, stale, f"{build.as_posix()}/ci/{obj}")
+                    self.assertIn(stale, str(caught.exception))
+                    self.assertIn("does not exist", str(caught.exception))
+                    self.assertIn("VULKAN_SDK", str(caught.exception))
+                    self.assertIn("Clear", str(caught.exception))
+
+    def test_only_missing_ucrt64_headers_skip_the_header_check(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-bundle-inputs-") as temporary:
+            prefix = Path(temporary) / "msys64/ucrt64"
+            case = TestWindowsCompiler()
+            case.prefix = prefix
+            with self.assertRaisesRegex(unittest.SkipTest, "mingw-w64-ucrt-x86_64-vulkan-headers"):
+                case.test_every_header_a_title_build_reads_is_carried()
+            header = prefix / "include/vulkan/vulkan.h"
+            header.parent.mkdir(parents=True)
+            header.touch()
+            with mock.patch(__name__ + ".make_title", side_effect=RuntimeError("started compilation")):
+                with self.assertRaisesRegex(RuntimeError, "started compilation"):
+                    case.test_every_header_a_title_build_reads_is_carried()
 
     def test_every_program_the_build_runs_is_bundled(self) -> None:
         bundled = {Path(path).stem for path in BUNDLE_REQUIRED_FILES
@@ -171,6 +199,8 @@ class TestWindowsCompiler(unittest.TestCase):
         self.assertLessEqual({*GCC_OBJECTS, "libgcc.a", "libgcc_eh.a"}, required)
 
     def test_every_header_a_title_build_reads_is_carried(self) -> None:
+        if not (self.prefix / "include/vulkan/vulkan.h").is_file():
+            raise unittest.SkipTest("needs the package mingw-w64-ucrt-x86_64-vulkan-headers")
         root = self.prefix.parents[1]
         headers = [path.relative_to(root).as_posix() for folder in ("include", "lib/gcc/x86_64-w64-mingw32")
                    for path in (self.prefix / folder).rglob("*") if path.is_file()]

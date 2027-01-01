@@ -1945,6 +1945,30 @@ def _discard_transfer_link(tracked, word):
         tracked.pop((word >> 11) & 31, None)
 
 
+_IN_RA = -1  # beside frame offsets, which are never negative: $ra holds the caller's address
+
+
+def _moved_stack_places(word, reg, depth, places):
+    """Where ``reg`` may point after ``word``, in bytes below the entry ``$sp``: a copy of a register that
+    points into the stack, or one constant step away from it. Empty when that isn't known."""
+    op, funct = word >> 26, word & 0x3F
+    rs, rt = (word >> 21) & 0x1F, (word >> 16) & 0x1F
+
+    def known(source):
+        if source == 29:
+            return frozenset() if depth is None else frozenset({depth})
+        return places.get(source, frozenset())
+
+    if op in (0x08, 0x09):  # addi, addiu
+        step = (word & 0xFFFF) - ((word & 0x8000) << 1)
+        return frozenset(at - step for at in known(rs))
+    if op == 0 and funct in (0x20, 0x21, 0x25) and 0 in (rs, rt):  # add, addu, or: a copy
+        return known(rs or rt)
+    if op == 0 and funct in (0x0A, 0x0B):  # movz, movn: a copy or nothing
+        return known(rs) | known(reg)
+    return frozenset()
+
+
 def _gpr_writes(word):
     """GPRs ``word`` writes: a frozenset, ``None`` for a control transfer, or
     ``"unknown"`` for an encoding this decoder does not classify."""
@@ -3054,15 +3078,188 @@ def _keep_prologue_seeds(d):
     d.jtails = {a for a in d.jtails if is_prologue(a)}
 
 
-def _seed_overlay_methods(d, shadow, code_candidates):
+def _seed_capture_entries(d, calls, word_at, method_size, code_candidates, translates):
+    """A slot is shared. Prove each extra entry against this piece alone (#6296)."""
+    import entry_frame_balance
+
+    if translates is None:
+        from codegen import capture_instruction as translates
+
+    def valid_words(addr, profile, body_words=None):
+        if profile.unknown_sp or (profile.frame is not None and profile.frame % 8):
+            return False
+        # A save in the straight-line prologue precedes every path out of it.
+        # A conditional save or an ambiguous stack depth proves nothing.
+        saved = {}
+        pc = addr + 4
+        while pc in profile.depths:
+            word = word_at(pc)
+            if word is None or _cfg_control_transfer(word):
+                break
+            if word >> 16 == 0xAFBF:
+                offset = word & 0xFFFF
+                if (profile.frame is None or profile.depth_at(pc) != profile.frame
+                        or offset % 4 or offset + 4 > profile.frame):
+                    return False
+                saved.setdefault(offset, pc)
+            pc += 4
+
+        # ``live``: the frame slots that hold the caller's address on every path, and _IN_RA while $ra does.
+        # ``places``: where each other register may point, in bytes below the entry $sp.
+        def valid(pc, live, places, branch=None):
+            word = word_at(pc)
+            if word is None or not translates(pc, word, branch):
+                return False
+            depth = profile.depth_at(pc if branch is None else branch)
+            if word >> 16 == 0x8FBF:
+                live.add(_IN_RA)
+                return depth == profile.frame and (word & 0xFFFF) in live
+            writes = _gpr_writes(word)
+            if writes == "unknown" or (writes is not None and 31 in writes):
+                return False
+            base = (word >> 21) & 31
+            below = {depth} if base == 29 else places.get(base, ())
+            for offset in live - {_IN_RA}:
+                if any(entry_frame_balance.store_overlaps_slot(word, at, offset - profile.frame, base) for at in below):
+                    live.remove(offset)
+            if saved.get(word & 0xFFFF) == pc and _IN_RA in live:
+                live.add(word & 0xFFFF)
+            for reg in writes or ():
+                moved = _moved_stack_places(word, reg, depth, places)
+                places.pop(reg, None)
+                if moved and reg != 29:
+                    places[reg] = moved
+            return True
+
+        # A reload needs the save on every path, including back edges and delay slots, and a return needs
+        # the caller's address in $ra.
+        incoming: dict[int, set[int]] = {}
+        pointing: dict[int, dict[int, frozenset[int]]] = {}
+        work: list[tuple[int, set[int], dict[int, frozenset[int]], bool]] = [(addr, {_IN_RA}, {}, False)]
+        while work:
+            pc, live, places, back = work.pop()
+            if pc not in profile.depths:
+                # An extra body must include every successor, even at the capture edge.
+                if body_words is not None:
+                    return False
+                continue
+            if pc in incoming:
+                live = live & incoming[pc]
+                before = pointing[pc]
+                # A pointer that a loop moves counts as elsewhere, like any other whose place is unknown.
+                places = {reg: before[reg] if back and reg in before
+                          else before.get(reg, frozenset()) | places.get(reg, frozenset())
+                          for reg in before.keys() | places.keys()}
+                if live == incoming[pc] and places == before:
+                    continue
+            incoming[pc], pointing[pc] = live.copy(), places.copy()
+            word = word_at(pc)
+            if word == 0x03E00008 and _IN_RA not in live:
+                return False
+            if not valid(pc, live, places):
+                return False
+            if _cfg_control_transfer(word):
+                if body_words is not None:
+                    body_words.add(pc + 4)
+                # The link is written before the delay slot runs, and whether or not the branch is taken.
+                link = {31: ()}
+                _discard_transfer_link(link, word)
+                if not link:
+                    live.discard(_IN_RA)
+                if word >> 26 == 0 and word & 63 == 9:
+                    places.pop((word >> 11) & 31, None)
+                likely = entry_frame_balance.branch_likely(word)
+                fallthrough = (live.copy(), places.copy()) if likely else (live, places)
+                if not valid(pc + 4, live, places, pc):
+                    return False
+                if not link and _IN_RA in live:
+                    return False  # the slot reloaded $ra, and the called routine would return past this one
+                target = jump_target(pc, word) if word >> 26 == 2 else branch_target(pc, word)
+                if target is not None:
+                    work.append((target, live.copy(), places.copy(), target <= pc))
+                if _is_hard_terminator(word):
+                    continue
+                live, places = fallthrough
+                pc += 4
+            work.append((pc + 4, live, places, False))
+        return len(incoming) == len(profile.depths)
+
+    def body(addr):
+        if addr in d.functions or addr & 3 or _in_traced_delay_slot(d, addr):
+            return None
+        # trace_function folds consecutive returns, but a return inside
+        # a known body is its epilogue, not another entry.
+        if addr in d.covered and _traced_word(d, addr - 8) != 0x03E00008:
+            return None
+        size = method_size(addr)
+        if size:
+            return range(addr, addr + size, 4)
+        if word_at(addr) is None or not entry_frame_balance.frame_size(d.elf, addr):
+            return None
+        profile = entry_frame_balance.profile_entry(d.elf, addr, d.ranges)
+        words = set(profile.depths)
+        if not profile.balanced or profile.tail_deltas or not valid_words(addr, profile, words):
+            return None
+        if words.isdisjoint(d.covered) and words.isdisjoint(code_candidates):
+            return words
+        return None
+
+    pending = sorted(calls, reverse=True)
+
+    def admit(addr):
+        words = body(addr)
+        if words:
+            d.functions.add(addr)
+            d.covered.update(words)
+            for pc in words:
+                word = word_at(pc)
+                if word >> 26 == 3 and not is_jal_pc_read(pc, word):
+                    pending.append(jump_target(pc, word))
+            return True
+        return False
+
+    while pending:
+        admit(pending.pop())
+
+    # A table needs a known entry, and one whose code is all instructions: a
+    # captured target may be data. Follow its neighbours in either direction,
+    # stopping at data, a missing body or the end of a {pointer, zero} run.
+    anchors = {}
+
+    def is_anchor(addr):
+        if addr not in anchors:
+            profile = entry_frame_balance.profile_entry(d.elf, addr, d.ranges)
+            anchors[addr] = bool(profile.depths) and not profile.truncated and valid_words(addr, profile)
+        return anchors[addr]
+
+    known = set(d.functions)
+    for site, target in _iter_code_words(d.elf, d.ranges):
+        if target not in known or site in d.covered or word_at(site) is None or not is_anchor(target):
+            continue
+        for stride in (4, 8):
+            if stride == 8 and word_at(site + 4) != 0:
+                continue
+            for step in (-stride, stride):
+                pos = site + step
+                while pos not in d.covered and (stride == 4 or word_at(pos + 4) == 0):
+                    addr = word_at(pos)
+                    if addr is None or not admit(addr):
+                        break
+                    pos += step
+    while pending:
+        admit(pending.pop())
+
+
+def _seed_overlay_methods(d, shadow, code_candidates, capture_calls=None, capture_check=None):
     """Find short return methods in a fixed overlay's own tables (#6318).
 
     Look between and after the traced functions for consecutive pointers or {pointer, zero} pairs.
-    Two distinct known frame entries must identify the run. Only use the final
-    discovery, so withdrawn entries cannot vouch for a table or reappear through it.
+    Two distinct known frame entries must identify the run in a program file.
+    A capture has its own evidence from the run and the main program (#6296).
+    Only use the final discovery, so withdrawn entries cannot vouch for a table.
     """
     frames = d.noisy & d.functions  # _keep_prologue_seeds
-    if len(frames) < 2:
+    if capture_calls is None and len(frames) < 2:
         return
     lo, hi = d.ranges[0]
     blocked = shadow | d.non_code
@@ -3090,6 +3287,10 @@ def _seed_overlay_methods(d, shadow, code_candidates):
                 and addr + 8 not in code_candidates and addr + 8 not in d.functions):
             return 12
         return 0
+
+    if capture_calls is not None:
+        _seed_capture_entries(d, capture_calls, word_at, method_size, code_candidates, capture_check)
+        return
 
     pointers = {}
     sizes = {}
@@ -3159,7 +3360,7 @@ def _seed_only_entries(d, entries):
     An image of bytes a run captured from guest memory (tools/code_capture.py, #1933) is a
     window around code the game installed at run time: nothing in it says where that code
     ends, and the rest of the window is whatever the game kept there. No word is a seed by its
-    shape, then, and the code is what control flow from the addresses the run called reaches."""
+    shape. Only a known slot can supply further evidence (_seed_capture_entries)."""
     d.hc.clear()
     d.hc.update(a for a in entries if (a & 3) == 0 and d.in_text(a))
     d.noisy.clear()
@@ -3422,7 +3623,7 @@ def _seed_materialized_code(d, entry_hints=(), work=None):
 
 def analyze(elf, extra_spans=None, cfg_gate=False, trace_memo=True, report=None,
             entry_hints=None, mixed_code_data=False, seeds=None, seed_check=None,
-            entries=None):
+            entries=None, capture_check=None):
     # `seeds` are guest addresses a run reached as dispatch misses (tools/miss_seeds.py, #1848):
     # extra function entries for this build. `report["miss_seeds"]` maps each to its status (see
     # `_resolve_seeds`, which takes `seed_check`). None changes nothing.
@@ -3430,21 +3631,21 @@ def analyze(elf, extra_spans=None, cfg_gate=False, trace_memo=True, report=None,
     # run called in code it captured from guest memory (tools/code_capture.py, #1933).
     if seeds is None:
         return _analyze(elf, extra_spans, cfg_gate, trace_memo, report, entry_hints,
-                        mixed_code_data, entries=entries)
+                        mixed_code_data, entries=entries, capture_check=capture_check)
 
     unseeded = _analyze(elf, extra_spans, cfg_gate, trace_memo, None, entry_hints,
-                        mixed_code_data, entries=entries)
+                        mixed_code_data, entries=entries, capture_check=capture_check)
 
     def run(with_seeds, run_report=None, unusable=None, unproven=None):
         return _analyze(elf, extra_spans, cfg_gate, trace_memo, run_report, entry_hints,
                         mixed_code_data, with_seeds, {} if unusable is None else unusable,
-                        unseeded[1], {} if unproven is None else unproven, entries=entries)
+                        unseeded[1], {} if unproven is None else unproven, entries=entries, capture_check=capture_check)
     return _resolve_seeds(unseeded, run, seeds, seed_check, report)
 
 
 def _analyze(elf, extra_spans, cfg_gate, trace_memo, report, entry_hints,
              mixed_code_data=False, seeds=(), unusable=None, floor=(), unproven=None,
-             entries=None):
+             entries=None, capture_check=None):
     # trace_memo=False runs the uncached per-start walks; the output is the same either way
     # (tests pin the two against each other).
     # `entry_hints` are code pointers another image holds into this one (data_section_words).
@@ -3486,8 +3687,11 @@ def _analyze(elf, extra_spans, cfg_gate, trace_memo, report, entry_hints,
         kept = frozenset(d.functions) - frozenset(non_code)
         proven_spans = tuple(d.proven_spans)
 
-    if mixed_code_data and entries is None and d.relocated is None and len(d.ranges) == 1:
-        _seed_overlay_methods(d, shadow, code_candidates)
+    if mixed_code_data and d.relocated is None and len(d.ranges) == 1:
+        if entries is None:
+            _seed_overlay_methods(d, shadow, code_candidates)
+        elif entry_hints is not None:
+            _seed_overlay_methods(d, shadow, code_candidates, entry_hints, capture_check)
     merged_ranges = _owned_spans(d)
     if report is not None:
         report.update(covered=d.covered, calls=d.calls, hc=d.hc,

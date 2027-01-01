@@ -209,9 +209,9 @@ Every launch runs in a temporary sandbox inside the title's build directory:
   `config/input_profile.json` under that `--user-data-root` folder, where the player reads
   it, so a person's own input profile is never used;
 - video and audio use the dummy drivers and the offscreen presenter, so no window opens;
-- every variable whose name starts with `SR_FLIGHT`, `SR_DATAROOT`, `NK_INPUT_PROFILE` or
-  `SR_INPUT_PROFILE` is removed from the child's environment, so neither a flight
-  recorder nor a person's input-profile override reaches the run.
+- every variable whose name starts with `SR_FLIGHT`, `SR_DATAROOT`, `NK_INPUT_PROFILE`,
+  `SR_INPUT_PROFILE`, `SR_MEMSTICK` or `SR_CODE_CAPTURE` is removed from the child's environment, so
+  no flight recorder, input profile, saves folder or code-capture folder of the person's reaches the run.
 
 The sandbox is deleted when the run ends.
 
