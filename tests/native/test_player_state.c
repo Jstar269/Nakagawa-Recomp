@@ -2357,11 +2357,16 @@ static void write_runtime_package_fixture_variant(
                                  "\"enhancement_declaration_sha256_v1\":\"%s\",",
                                  g_fixture_primary_declaration->fingerprint);
             }
-            used += snprintf(codegen_options_json + used, sizeof(codegen_options_json) - (size_t)used,
-                             "\"enhancement_package_epoch\":\"aot-enhancement-package-v1\","
-                             "\"enhancement_package_id\":\"%s\","
-                             "\"enhancement_package_sha256\":\"%064d\"",
-                             timing_id, 0);
+            if (timing_id[0]) {
+                used += snprintf(codegen_options_json + used,
+                                 sizeof(codegen_options_json) - (size_t)used,
+                                 "\"enhancement_package_epoch\":\"aot-enhancement-package-v1\","
+                                 "\"enhancement_package_id\":\"%s\","
+                                 "\"enhancement_package_sha256\":\"%064d\"",
+                                 timing_id, 0);
+            } else {
+                used--;     /* "+<hook id>": no comma after the code-hook package alone */
+            }
             if (g_fixture_primary_declaration && g_fixture_primary_declaration->symbol_map_sha256[0]) {
                 used += snprintf(codegen_options_json + used,
                                  sizeof(codegen_options_json) - (size_t)used,
@@ -43303,15 +43308,29 @@ static void copy_set_free(CopySet *set) {
 }
 
 /* One press of Build for the second dump, whose `nth` move fails: alone, with every move after it,
-   or only by its answer. */
+   with the `also`th one, or only by its answer. */
 enum { COPY_MOVE_FAILS, COPY_MOVES_FAIL_FROM, COPY_MOVE_REPLY_LOST };
-static bool copy_set_build(CopySet *set, int how, unsigned nth) {
+static unsigned s_copy_moves, s_copy_also;
+static void copy_set_count_move(const char *from) {
+    (void)from;
+    if (++s_copy_moves == s_copy_also) player_saves_test_fail_rename(1u);
+}
+
+static bool copy_set_build_also(CopySet *set, int how, unsigned nth, unsigned also) {
     if (how == COPY_MOVES_FAIL_FROM) player_saves_test_fail_renames_from(nth);
     else if (how == COPY_MOVE_REPLY_LOST) player_saves_test_lose_rename_replies(nth, false);
     else player_saves_test_fail_rename(nth);
+    s_copy_moves = 0u;
+    s_copy_also = also;
+    g_player_saves_test_before_move = copy_set_count_move;
     const bool passed = player_app_build_package_preflight(set->dumps.app, 0, true);
+    g_player_saves_test_before_move = NULL;
     player_saves_test_fail_rename(0u);
     return passed;
+}
+
+static bool copy_set_build(CopySet *set, int how, unsigned nth) {
+    return copy_set_build_also(set, how, nth, 0u);
 }
 
 /* A move of the set fails: every one in turn, with the first dump's copies there, with none there,
@@ -43361,12 +43380,18 @@ static void test_a_set_of_copies_takes_its_place_whole(void) {
             assert(copy_set_build(&set, COPY_MOVE_REPLY_LOST, nth));
             copy_set_expect_second(&set);
         }
-        /* The way back fails too. No copy stands beside another's note, what the page counts as
-           ready is what is there, and the next press puts the second dump's set in place. Only a
-           copy that dump has no need of can stay aside, under a name nothing reads. */
-        for (unsigned nth = 1u; nth <= cases[c].moves; nth++) {
+        /* The way back fails too: all of it (`also` 0), or one of its moves. No copy stands beside
+           another's note, what the page counts as ready is what is there, and the next press puts
+           the second dump's set in place. Only a copy that dump has no need of can stay aside,
+           under a name nothing reads. */
+        for (unsigned nth = 1u; nth <= cases[c].moves; nth++)
+        for (unsigned also = 0u;; also = also ? also + 1u : nth + 1u) {
             copy_set_earlier(&set);
-            assert(!copy_set_build(&set, COPY_MOVES_FAIL_FROM, nth));
+            assert(!copy_set_build_also(&set, also ? COPY_MOVE_FAILS : COPY_MOVES_FAIL_FROM, nth, also));
+            if (also > s_copy_moves) {      /* there was no such move: that was the last */
+                copy_set_expect_earlier(&set);
+                break;
+            }
             const PlayerInputReport *input = player_app_package_build_input(app, 0);
             size_t ready = 0u;
             for (int file = 0; file < 2; file++) {
@@ -51747,6 +51772,15 @@ static void test_enhanced_package_variants(void) {
             root, disc_id, "synthetic-allegrex-v1", SR_CPUSTATE_ABI_VERSION,
             "synthetic-allegrex-v1.exe", FIXTURE_SHA256, NULL, NULL, 0, false,
             NULL, "fixture-60hz+fixture-cull");
+        assert(nk_launch_validate_runtime_package(root, &stock, &info, reason,
+                                                  sizeof(reason)) == NK_RUNTIME_PACKAGE_STALE);
+        assert(strstr(reason, "authentic package folder is an enhanced build") != NULL);
+        /* A code-hook package recorded with no other is not the original game either.
+           MUTANT: the shared reading asks nothing of the other id: it passes as the original. */
+        write_runtime_package_fixture_variant(
+            root, disc_id, "synthetic-allegrex-v1", SR_CPUSTATE_ABI_VERSION,
+            "synthetic-allegrex-v1.exe", FIXTURE_SHA256, NULL, NULL, 0, false,
+            NULL, "+fixture-cull");
         assert(nk_launch_validate_runtime_package(root, &stock, &info, reason,
                                                   sizeof(reason)) == NK_RUNTIME_PACKAGE_STALE);
         assert(strstr(reason, "authentic package folder is an enhanced build") != NULL);
