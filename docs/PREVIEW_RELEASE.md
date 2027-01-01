@@ -451,8 +451,8 @@ Two kinds of short match can get past this rule. A whole copied file is far long
 
 - A piece of a public table that is flat or rises by one constant step is not set aside. The limit beside it
   stays 64 bytes, so 32 bytes of a game next to 32 bytes of such a piece are not reported.
-- At some positions in a package the scan does not look at a short match that is mostly filler or public data.
-  Up to 32 bytes of a game beside it can then be missed.
+- At some positions in a package the scan does not see all of a short match beside filler or public data.
+  The limit beside it is then 64 bytes too.
 
 Depending on alignment, up to 13 leading bytes of dtoa's powers of ten used to disappear, because the first
 block looked like filler. The scan now looks up such blocks too.
