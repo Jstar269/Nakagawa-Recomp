@@ -2229,14 +2229,21 @@ class LiveManifestTests(unittest.TestCase):
             self.assertIn(term, limitation)
         self.assertNotIn(nid, meta.PROFILE_ZERO_UNREVIEWED_IMPORTS)
 
-    def test_route_a_batches_eleven_and_twelve_leave_uncovered_contracts_unreviewed(self) -> None:
-        # The instruction-cache range call is not measured. It may not ride along with the
-        # batches above.
-        # AllocPartitionMemory left this list in the later #341 batch: its partition and type
-        # refusals now follow partition.expected, and the NULL-name and placement divergences
-        # are named in its partial limitation instead of keeping it unreviewed.
-        for nid, handler in ((0xC2DF770E, "h_CacheInvalidateRangeOther"),):
-            with self.subTest(handler=handler):
+    def test_the_psp_hle_320_and_321_records_reach_only_what_they_measured(self) -> None:
+        # PSP-HLE-320 is one aligned line. The other ranges stay named as unmeasured.
+        nid, handler = 0xC2DF770E, "h_CacheInvalidateRangeOther"
+        self.assertEqual(self.regs[nid]["handler"], handler)
+        self.assertEqual(self.regs[nid]["status"], "partial")
+        self.assertIn("PSP-HLE-320", " ".join(meta.HANDLER_EVIDENCE[handler]))
+        limitation = meta.HANDLER_LIMITATIONS[handler]
+        for term in ("NULL", "unaligned", "past the end of memory", "not measured"):
+            self.assertIn(term, limitation)
+        # The whole-cache calls have no record. PSP-HLE-321 refused a program that PSPLink had
+        # started, so it says nothing about a game's own call.
+        for nid, handler in ((0x920F104A, "h_CacheInvalidateAllOther"),
+                             (0xD8779AC6, "h_CacheInvalidateAllOther"),
+                             (0xBD2F1094, "h_LoadExec")):
+            with self.subTest(nid=f"0x{nid:08x}"):
                 self.assertEqual(self.regs[nid]["handler"], handler)
                 self.assertEqual(self.regs[nid]["status"], "unreviewed")
                 self.assertNotIn(handler, meta.HANDLER_METADATA)
@@ -3609,7 +3616,7 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-GE-SYNC-001", "PSP-GE-TEXCACHE-001", "PSP-GE-TEXCACHE-002", "PSP-GE-THROUGHZ-001",
                 "PSP-GE-TIME-001", "PSP-GE-TIME-002", "PSP-GE-TIME-004", "PSP-GE-TIMING-001", "PSP-GE-WEIGHT-001",
                 "PSP-GE-XFER-MIRROR-001",
-                "PSP-HLE-314", "PSP-HLE-315",
+                "PSP-HLE-314", "PSP-HLE-315", "PSP-HLE-320", "PSP-HLE-321",
                 "PSP-HLE-ADHOCCTL-SWITCH-001", "PSP-HLE-ASYNC-POOLS-001", "PSP-HLE-AUDIO-CHAN-001",
                 "PSP-HLE-AUDIO-REST-001", "PSP-HLE-AUDIO-REST-002", "PSP-HLE-AUDIO-SRC-001",
                 "PSP-HLE-CTRL-LATCH-001", "PSP-HLE-FONT-CALLS-001",

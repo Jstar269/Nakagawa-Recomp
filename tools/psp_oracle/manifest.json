@@ -4875,7 +4875,7 @@
           "pfx-vcmovt-t-4", "pfx-vcmovt-t-5", "pfx-vcmovf-t-2", "pfx-vcmovf-t-3", "pfx-vcmovf-t-4",
           "pfx-vcmovf-t-5", "vfpu-overlap-done"
         ],
-        "measurement_note": "Measured by one 2026-12-31 (UTC) PSP-3000 launch (boot 521, XMB context) of commit e20d332368cc, case vfpu-overlap: 66 records including done, all PASS, acceptance-eligible. Fresh boot, PSPLink, firmware 6.60 with ARK 5.3.1. Branch result/out0 are taken with CC0 initially clear/set. mtvc-bvt-3/4/5 and mtv-bvt-3/4/5 gave 0/1. mtvc-bvt-6, mtvc-bvf-3 and mtv-bvf-3/4/5 gave 1/0. mtvc-bvf-4/5 gave 0/0, so neither identifies a CC read. The other 52 rows give the first opcode and 683 cells of four destination words and a register checksum, replayed in check_vfpu_overlap_measured. Done result 0, out0 65. Boot 520 matched byte for byte but its tree was dirty and it is ineligible.",
+        "measurement_note": "Measured by one 2026-12-31 (UTC) PSP-3000 launch (boot 521, XMB context) of commit e20d332368cc, case vfpu-overlap: 66 records including done, all PASS, acceptance-eligible. Fresh boot, PSPLink, system software 6.61 (PSPLink pspver 6.6.0) with ARK-5 5.3.1. Branch result/out0 are taken with CC0 initially clear/set. mtvc-bvt-3/4/5 and mtv-bvt-3/4/5 gave 0/1. mtvc-bvt-6, mtvc-bvf-3 and mtv-bvf-3/4/5 gave 1/0. mtvc-bvf-4/5 gave 0/0, so neither identifies a CC read. The other 52 rows give the first opcode and 683 cells of four destination words and a register checksum, replayed in check_vfpu_overlap_measured. Done result 0, out0 65. Boot 520 matched byte for byte but its tree was dirty and it is ineligible.",
         "group": "cpu",
         "source": "tests/fixtures/psp_oracle/probe_hle_issues.c",
         "prx": "vfpu_overlap.prx",
@@ -12728,7 +12728,7 @@
       "hardware_evidence": "MEASURED",
       "evidence_ref": "docs/HARDWARE_ORACLE.md#lookup-and-print-returns-6301",
       "evidence_cases": ["control", "answer", "hle-printf-done"],
-      "measurement_note": "Measured by one 2026-12-31 (UTC) PSP-3000 launch (boot 523, XMB context) of commit e20d332368cc, case hle-printf: 3 records including done, all PASS, acceptance-eligible. Fresh boot, PSPLink, firmware 6.60 with ARK 5.3.1. sceKernelPrintf control 0. Answer result 3, outputs [0,3,4,0,0,0,0,0]. StdioForKernel printf (0xcab439df) returned 3 for \"nk\\n\", 4 for \"%d %s\\n\" with 7 and \"x\", and 0 for \"\". All three kuKernelCall statuses were 0. Done out0 2.",
+      "measurement_note": "Measured by one 2026-12-31 (UTC) PSP-3000 launch (boot 523, XMB context) of commit e20d332368cc, case hle-printf: 3 records including done, all PASS, acceptance-eligible. Fresh boot, PSPLink, system software 6.61 (PSPLink pspver 6.6.0) with ARK-5 5.3.1. sceKernelPrintf control 0. Answer result 3, outputs [0,3,4,0,0,0,0,0]. StdioForKernel printf (0xcab439df) returned 3 for \"nk\\n\", 4 for \"%d %s\\n\" with 7 and \"x\", and 0 for \"\". All three kuKernelCall statuses were 0. Done out0 2.",
       "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_printf.prx",
       "apis": ["printf", "sceKernelPrintf"], "issues": [6301],
       "diagnostic_case_ids": ["hle-printf"], "case_ids": ["control", "answer", "hle-printf-done"]
@@ -12739,7 +12739,7 @@
       "hardware_evidence": "MEASURED",
       "evidence_ref": "docs/HARDWARE_ORACLE.md#lookup-and-print-returns-6301",
       "evidence_cases": ["control", "answer", "hle-callback-nids-done"],
-      "measurement_note": "Measured by one 2026-12-31 (UTC) PSP-3000 launch (boot 522, XMB context) of commit e20d332368cc, case hle-callback-nids: 3 records including done, all PASS, acceptance-eligible. Fresh boot, PSPLink, firmware 6.60 with ARK 5.3.1. sceKernelPrintf control 0. Answer result 0, outputs [3,0,0,0,0,0,0,0]. Lookup masks for 0xe81caf8f, 0x9f9b46b9 and 0x0ed48fe2 in ThreadManForUser, ThreadManForKernel, SysMemUserForUser and LoadExecForUser. Only the control was found. Neither target was called. Done out0 2.",
+      "measurement_note": "Measured by one 2026-12-31 (UTC) PSP-3000 launch (boot 522, XMB context) of commit e20d332368cc, case hle-callback-nids: 3 records including done, all PASS, acceptance-eligible. Fresh boot, PSPLink, system software 6.61 (PSPLink pspver 6.6.0) with ARK-5 5.3.1. sceKernelPrintf control 0. Answer result 0, outputs [3,0,0,0,0,0,0,0]. Lookup masks for 0xe81caf8f, 0x9f9b46b9 and 0x0ed48fe2 in ThreadManForUser, ThreadManForKernel, SysMemUserForUser and LoadExecForUser. Only the control was found. Neither target was called. Done out0 2.",
       "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_callback_nids.prx",
       "apis": ["sctrlHENFindFunction"], "issues": [6301],
       "diagnostic_case_ids": ["hle-callback-nids"], "case_ids": ["control", "answer", "hle-callback-nids-done"]
@@ -12767,21 +12767,29 @@
     },
     {
       "id": "PSP-HLE-319", "status": "implemented", "hardware_evidence": "CAPTURED",
-      "evidence_note": "crash-prone. Tried 2026-12-31 on PSP-3000 boot 524, XMB, PSPLink, firmware 6.60 with ARK 5.3.1. The answer was FAIL and PSPLink stopped responding. Ineligible and unmeasured. Owner intervention required. Revised probe reads InvalidateAll and only looks up 0xd8779ac6.",
+      "evidence_note": "crash-prone. Tried 2026-12-31 (UTC) on PSP-3000 boot 524, XMB context, PSPLink, system software 6.61 (PSPLink pspver 6.6.0) with ARK-5 5.3.1. The answer was FAIL and PSPLink stopped responding until the next boot. Ineligible and unmeasured. Owner present for a new run. Revised probe reads InvalidateAll and only looks up 0xd8779ac6. It hasn't run.",
       "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_icache.prx",
       "apis": ["sceKernelIcacheInvalidateAll", "sctrlHENFindFunction"], "issues": [6301],
       "diagnostic_case_ids": ["hle-icache"], "case_ids": ["control", "answer", "hle-icache-done"]
     },
     {
-      "id": "PSP-HLE-320", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
-      "evidence_note": "crash-prone. Invalidate one aligned line only after checking the SDK stub. Owner present.",
+      "id": "PSP-HLE-320",
+      "status": "implemented",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#cache-range-and-a-missing-program-6301",
+      "evidence_cases": ["control", "answer", "hle-icache-range-done"],
+      "measurement_note": "Measured by one 2027-01-01 (UTC) PSP-3000 launch (boot 525, XMB context) of commit e20d332368cc, case hle-icache-range: 3 records including done, all PASS, acceptance-eligible. Fresh boot, PSPLink, system software 6.61 (PSPLink pspver 6.6.0) with ARK-5 5.3.1. sceKernelPrintf control 0. Answer result 0, outputs [0,0,0,0,0,0,0,0]. sceKernelIcacheInvalidateRange (0xc2df770e) returned 0 for one 64-byte line aligned to 64 in the program's own memory. Done out0 2. That build had no link check, so its out0 is a cleared word. The case now gives the link status there. NULL, unaligned, other sizes and ranges past the end of memory are not measured.",
       "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_icache_range.prx",
       "apis": ["sceKernelIcacheInvalidateRange"], "issues": [6301],
       "diagnostic_case_ids": ["hle-icache-range"], "case_ids": ["control", "answer", "hle-icache-range-done"]
     },
     {
-      "id": "PSP-HLE-321", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Ask for a missing file.",
+      "id": "PSP-HLE-321",
+      "status": "implemented",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#cache-range-and-a-missing-program-6301",
+      "evidence_cases": ["control", "answer", "hle-loadexec-done"],
+      "measurement_note": "Measured by one 2027-01-01 (UTC) PSP-3000 launch (boot 526, XMB context) of commit e20d332368cc, case hle-loadexec: 3 records including done, all PASS, acceptance-eligible. Fresh boot, PSPLink, system software 6.61 (PSPLink pspver 6.6.0) with ARK-5 5.3.1. sceKernelPrintf control 0. Answer result 0x80020149, outputs [0,0x80020149,0,0,0,0,0,0]. sceKernelLoadExec (0xbd2f1094) returned it for ms0:/nk-6301-absent.prx, which sceIoGetstat had just refused with 0x80010002, and a 16-byte parameter block. Done out0 2. The caller was a user program that PSPLink had started under the XMB. What a game booted from its disc gets is not measured.",
       "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_loadexec.prx",
       "apis": ["sceKernelLoadExec"], "issues": [6301],
       "diagnostic_case_ids": ["hle-loadexec"], "case_ids": ["control", "answer", "hle-loadexec-done"]

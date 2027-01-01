@@ -5758,6 +5758,7 @@ class PspDmacProbeTests(unittest.TestCase):
                 # The 2026-12-29 (UTC) vfpu-prefix-rest run of 66c2337765be (#326, boot 504, XMB context).
                 "PSP-VFPU-PREFIX-004",
                 "PSP-VFPU-OVERLAP-001", "PSP-HLE-315", "PSP-HLE-314",  # 2026-12-31, boots 521..523
+                "PSP-HLE-320", "PSP-HLE-321",  # 2027-01-01 (UTC), boots 525 and 526
                 # The 2026-12-28 (UTC) hle-mpeg-lifecycle run of c935766ddc4f (#6094, boot 470, game context).
                 "PSP-HLE-MPEG-LIFECYCLE-001",
                 # The 2026-12-28 (UTC) hle-mpeg-rest run of 84033a47936f (#302, boot 486, game context).
@@ -20209,14 +20210,15 @@ int main(void) {
             case, = row["diagnostic_case_ids"]
             with self.subTest(case=case):
                 self.assertIn(f"else ifeq ($(CASE),{case})\nCASE_ID = {number}\n", make)
-                status = {314: "MEASURED", 315: "MEASURED", 319: "CAPTURED"}.get(number, "NOT_RUN")
+                status = {314: "MEASURED", 315: "MEASURED", 319: "CAPTURED", 320: "MEASURED",
+                          321: "MEASURED"}.get(number, "NOT_RUN")
                 self.assertEqual(row["status"], "PLANNED" if status == "NOT_RUN" else "implemented")
                 self.assertEqual(row["hardware_evidence"], status)
                 if status == "MEASURED":
                     self.assertEqual(row["evidence_cases"], row["case_ids"])
                 else:
                     self.assertNotIn("evidence_cases", row)
-                    self.assertEqual("crash-prone" in row["evidence_note"], number in (319, 320) or number >= 324)
+                    self.assertEqual("crash-prone" in row["evidence_note"], number == 319 or number >= 324)
                 self.assertNotIn(case, CAMPAIGN_QUEUE_CASES)
                 self.assertEqual(_campaign_completeness_contract(case), "strict-golden-sequence")
                 spec, counts = CAMPAIGN_PROBE_CASES[case]
@@ -27028,7 +27030,8 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-printf", "PSP-HLE-314", "MEASURED"),
             ("hle-callback-nids", "PSP-HLE-315", "MEASURED"),
             ("hle-icache", "PSP-HLE-319", "CAPTURED"),
-            ("hle-icache-range", "PSP-HLE-320", "NOT_RUN"),
+            ("hle-icache-range", "PSP-HLE-320", "MEASURED"),
+            ("hle-loadexec", "PSP-HLE-321", "MEASURED"),
             ("hle-savedata-nodata", "PSP-HLE-SAVEDATA-NODATA-001", "CAPTURED"),
             ("sas-adsr", "PSP-SAS-002", "MEASURED"),
             ("sas-mix", "PSP-SAS-003", "MEASURED"),

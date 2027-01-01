@@ -89,7 +89,7 @@ static void dcache_all_notify_gpu(void) {
 
 /* Keep the HLE ownership boundary aligned with the hardware cells. These
  * wrappers currently share the same coherent-memory implementation; the
- * I-cache NIDs remain unreviewed until their own cells are measured. */
+ * whole I-cache NIDs remain unreviewed until their own cells are measured. */
 static uint32_t h_DcacheWritebackAll(CpuState *s) {
     dcache_all_notify_gpu();
     return h_cache_invalidate_all_common(s);
@@ -133,7 +133,8 @@ static uint32_t h_DcacheWritebackInvalidateRange(CpuState *s) {
 }
 
 static uint32_t h_CacheInvalidateRangeOther(CpuState *s) {
-    /* a0 = address, a1 = length; a range running past the top is clipped there. */
+    /* a0 = address, a1 = length; a range running past the top is clipped there. A PSP returned 0
+     * for one aligned 64-byte line (PSP-HLE-320); no other range is measured. */
     uint32_t hi = A1 > 0xffffffffu - A0 ? 0xffffffffu : A0 + A1;
     (void)sr_module_code_sync_overlays(A0, hi);
     return h_cache_invalidate_range_common(s);

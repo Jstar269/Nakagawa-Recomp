@@ -6674,15 +6674,16 @@ vmmov-t-e-n vmmov-t-e-s0 vmmov-t-e-s1 vmmov-t-e-t0 vmmov-t-e-t1 vmmov-t-e-d0 vmm
 vfpu-prefix-rest-done
 ```
 
-### PSP-3000 runs on 2026-12-31
+### PSP-3000 runs on 2026-12-31 and 2027-01-01
 
-The owner ran each case once after a fresh boot in the XMB, with PSPLink on firmware 6.60 and ARK 5.3.1.
-The three eligible runs used `e20d332368cc2302cc6f39dcf033d2507acb6518`. No game ran.
+Each launch had a boot of its own: one PSP-3000, system software 6.61, custom firmware ARK-5 5.3.1, PSPLink
+pspver 6.6.0, XMB context. Boots 520 to 524 ran on 2026-12-31, 525 and 526 on 2027-01-01 (UTC).
+The five eligible runs used `e20d332368cc2302cc6f39dcf033d2507acb6518`. No game ran.
 
 #### VFPU overlap and branch timing (#326)
 
 `PSP-VFPU-OVERLAP-001` (`vfpu-overlap`, case 309, boot 521, `e20d332368cc`) has 66 records, all PASS.
-Boot 520 matched every record byte for byte but its source tree was dirty. Only boot 521 counts.
+Boot 520 (`6bec44c70c4b`) gave the same 66 records byte for byte, but its source tree was dirty. Only boot 521 counts.
 
 The branch result and out0 mean taken (1) or fell through (0) with CC bit 0 initially clear and set, respectively.
 The gap counts nops between the write and the ordinary branch on bit 0. `mtvc` flips that bit.
@@ -6743,17 +6744,39 @@ This leaves bad pointers and other formats unmeasured.
 
 #### Cache attempt (#6301)
 
-`PSP-HLE-319` (`hle-icache`, boot 524) answered FAIL. PSPLink then stopped responding. The attempt is
-ineligible. Neither return is measured. Stop until the owner recovers the device. The original probe could
+`PSP-HLE-319` (`hle-icache`, boot 524) answered FAIL. PSPLink then stopped responding, and answered again on
+the next boot, 525. The attempt is ineligible. Neither return is measured. The original probe could
 report FAIL on either missing link. The likely miss is `0xd8779ac6` (ClearAll), absent from PSPSDK's
 `src/user/UtilsForUser.S`. The weak table also supplied the D-cache call used to check the table itself.
 The failure does not establish which link failed or why PSPLink stopped.
 
 The revised case uses the SDK stub for InvalidateAll. Out0 is its link status, out1 its return, out2 stays
 at the sentinel and out3 reports only a ClearAll lookup in sceSystemMemoryManager's UtilsForUser.
-A safe call to ClearAll still needs an identified export and signature. `PSP-HLE-320` (`hle-icache-range`)
-already used the SDK range stub. It had no such weak table, but lacked a link check. Both now require
-link status 1 before calling and mark each step. Both are crash-prone and require the owner present.
+A safe call to ClearAll still needs an identified export and signature. The revised case hasn't run. It stays
+crash-prone and needs the owner present.
+
+#### Cache range and a missing program (#6301)
+
+`PSP-HLE-320` (`hle-icache-range`, case 320, boot 525, `e20d332368cc`) has 3 records, all PASS.
+The same `sceKernelPrintf` control returned 0. The answer result was 0 (out1), with outputs
+`0 0 0 0 0 0 0 0`. `hle-icache-range-done` reported 2. `sceKernelIcacheInvalidateRange` (`0xc2df770e`) got one
+64-byte line of the program's own memory, aligned to 64 bytes. PSPLink still answered afterwards, with no exception.
+NULL, a start that isn't aligned, other sizes and a range past the end of memory stay unmeasured.
+
+That build called the SDK's own stub, an ordinary import and not a weak one, but didn't check its link. Its out0 is a
+cleared word, not a link status. The case now checks the link first, so a new run would give 1 there.
+
+`PSP-HLE-321` (`hle-loadexec`, case 321, boot 526, `e20d332368cc`) has 3 records, all PASS.
+The same control returned 0. The answer result was `0x80020149` (out1), and every other output was 0.
+`hle-loadexec-done` reported 2. `sceKernelLoadExec` (`0xbd2f1094`) got `ms0:/nk-6301-absent.prx` and a parameter
+block of 16 bytes without arguments. `sceIoGetstat` had just answered `0x80010002` for that path, or the row would be
+FAIL. The call returned, and the program went on.
+
+PPSSPP and uOFW name `0x80020149` an illegal permission call, which is about the caller and not about the file.
+In uOFW's `sceKernelLoadExec` (c82c4ba3, `src/kd/loadexec/loadexec.c`) every check that returns it comes before the
+path is read, and the first one asks where the system was booted from. Which check refused here wasn't read. This
+caller was a user program that PSPLink had started under the XMB. So the record doesn't say what a game booted from
+its disc gets, and the runtime doesn't give it this answer.
 
 ## Pending PSP-3000 measurement campaign
 
@@ -6950,7 +6973,7 @@ not expected PSP values.
 ### Proposed HLE probes for #2807
 
 Issue #6301 adds the following single launches. The table distinguishes eligible runs from open questions.
-Leave out 319, 320 and 324 through 335 when unattended. Use a fresh boot for each case.
+Leave out 319 and 324 through 335 when unattended. Use a fresh boot for each case.
 Each starts with the known zero of `misc-printf`. A missing answer, timeout or fault is no return.
 
 | Case | Evidence id | Hardware status | Question |
@@ -6961,9 +6984,9 @@ Each starts with the known zero of `misc-printf`. A missing answer, timeout or f
 | `sas-grain-step` | `PSP-HLE-316` | `PLANNED` | Compare Init and SetGrain at 64, 96 and 128 samples. |
 | `hle-mpeg-size` | `PSP-HLE-317` | `PLANNED` | Check the size word of the RAM movie. |
 | `hle-atrac-end` | `PSP-HLE-318` | `PLANNED` | Check a live ID across EndEntry and repeat when idle. |
-| `hle-icache` | `PSP-HLE-319` | `CAPTURED` (2026-12-31, PSP-3000, boot 524, XMB, 6.60 with ARK 5.3.1) | Crash-prone. FAIL, then PSPLink stopped responding. Ineligible and unmeasured. Wait for the owner. Revised probe checks InvalidateAll and only looks up ClearAll. |
-| `hle-icache-range` | `PSP-HLE-320` | `PLANNED` (`NOT_RUN`) | Crash-prone. Check the SDK stub before invalidating one aligned line. Owner present. |
-| `hle-loadexec` | `PSP-HLE-321` | `PLANNED` | Ask for a missing file. |
+| `hle-icache` | `PSP-HLE-319` | `CAPTURED` (2026-12-31 UTC, PSP-3000, boot 524, XMB context, `e20d332368cc`) | Crash-prone. FAIL, then PSPLink stopped responding until the next boot. Ineligible and unmeasured. Owner present. Revised probe checks InvalidateAll and only looks up ClearAll. It hasn't run. |
+| `hle-icache-range` | `PSP-HLE-320` | `MEASURED` (2027-01-01 UTC, PSP-3000, boot 525, `e20d332368cc`; 3 records including done, acceptance-eligible) | Control 0. Answer 0 for one aligned 64-byte line, outputs `0 0 0 0 0 0 0 0`. No crash. That build had no link check. Done count 2. |
+| `hle-loadexec` | `PSP-HLE-321` | `MEASURED` (2027-01-01 UTC, PSP-3000, boot 526, `e20d332368cc`; 3 records including done, acceptance-eligible) | Control 0. Answer `0x80020149` for a missing file on `ms0:`, asked by a PSPLink program in the XMB. What a game booted from its disc gets stays open. Done count 2. |
 | `hle-module-id` | `PSP-HLE-322` | `PLANNED` | Load hle_nostart_helper.prx by descriptor and unload without starting. |
 | `hle-mpeg-restart` | `PSP-HLE-323` | `PLANNED` | Count pictures after reopen, stop and decoder flush. |
 | `hle-mpeg-unreg` | `PSP-HLE-324` | `PLANNED` | Crash-prone. Unregister the same stream twice on a live handle. |
@@ -6987,7 +7010,7 @@ Only a complete set of 100 counts. `empty` is GetAtracAu before any put. No deco
 314 uses the same bridge as case 106 for valid text. PSPSDK lists printf in StdioForKernel.
 325 and 326 require a user export. If absent, those inputs cannot safely be tested through the bridge.
 315 tests four libraries. A miss says nothing about other exports. 321 and 335 use the same missing path,
-so identical errors cannot establish whether the parameter size was checked. 322 needs case 197 on host0.
+so `0x80020149` from 335 too cannot establish whether the parameter size was checked. 322 needs case 197 on host0.
 324 uses a released stream whose storage still belongs to the live handle.
 
 The original questions follow.

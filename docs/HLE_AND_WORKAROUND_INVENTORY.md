@@ -52,10 +52,10 @@ Semantic handler census: **827** handlers across **34** API families, covering *
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 18 | 29 |
-| `partial` | 790 | 817 |
+| `partial` | 791 | 818 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 5 | 7 |
-| `unreviewed` | 13 | 14 |
+| `unreviewed` | 12 | 13 |
 
 | API Family | Complete | Partial | Compatibility | Controlled Unsupported | Unreviewed | Total Handlers | NID Registrations |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -74,7 +74,7 @@ Semantic handler census: **827** handlers across **34** API families, covering *
 | `sceImpose` | 0 | 6 | 0 | 0 | 0 | 6 | 6 |
 | `sceIo` | 2 | 35 | 0 | 0 | 0 | 37 | 37 |
 | `sceJpeg` | 4 | 2 | 0 | 1 | 0 | 7 | 14 |
-| `sceKernel` | 3 | 204 | 0 | 0 | 6 | 213 | 235 |
+| `sceKernel` | 3 | 205 | 0 | 0 | 5 | 213 | 235 |
 | `sceMp3` | 0 | 22 | 0 | 0 | 0 | 22 | 22 |
 | `sceMp4` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
 | `sceMpeg` | 0 | 33 | 0 | 2 | 5 | 40 | 40 |
@@ -93,7 +93,7 @@ Semantic handler census: **827** handlers across **34** API families, covering *
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 2 | 0 | 0 | 0 | 2 | 3 |
-| **Total** | **18** | **790** | **1** | **5** | **13** | **827** | **868** |
+| **Total** | **18** | **791** | **1** | **5** | **12** | **827** | **868** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -1293,6 +1293,10 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: PSPAutotests tests/threads/vpl/allocate.expected (0 bytes, -1 bytes and more than the pool 0x800201B7)
   - Evidence: tests/native/hle_thread_selftest.c:test_wb_tlspl_vpl_cells
   - Evidence: tests/native/hle_thread_selftest.c:test_vpl_blocking_waits
+- **`h_CacheInvalidateRangeOther`** (`sceKernel`): `sceKernelIcacheInvalidateRange` (0xc2df770e)
+  - Limitation: only the return for that one line is recorded, by a build that did not check its import link; NULL, an unaligned start, other sizes and a range past the end of memory answer 0 here and are not measured; what the cache drops was not read, and binding a code overlay at this call is a project behavior
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-320, boot 525): 0 for one aligned 64-byte line of the program's own memory
+  - Evidence: tests/native/hle_thread_selftest.c:test_icache_maintenance_returns_zero_for_every_range
 - **`h_CancelAlarm`** (`sceKernel`): `sceKernelCancelAlarm` (0x7e65b999)
   - Limitation: an unknown, cancelled or already-finished alarm UID returns the hardware-measured unknown-alarm code; treating a one-shot that has already fired as unknown (its UID is released when the handler returns 0) is the project's model and is not separately measured
   - Evidence: tests/native/hle_thread_selftest.c:test_alarm_registration_and_error_codes
