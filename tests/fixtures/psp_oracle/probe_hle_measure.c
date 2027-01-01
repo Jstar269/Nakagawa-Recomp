@@ -15922,7 +15922,8 @@ static int hle_run(void)
      0-3 (years since 1900, month, day, hour), its bytes 4-6 (minute, second, GMT offset in quarters of an hour) with the
      flags on top, the length of the name. raw-root is the root's record in sector 16, raw-game-dot PSP_GAME's own ".".
    - dates (20): four words each for PARAM.SFO, UMD_DATA.BIN, SYSDIR, PSP_GAME and the root: which of ctime, atime and mtime
-     (bits 0-2) equal the disc's record, for sceIoGetstat and for sceIoDread (the root: its "."); ctime and mtime less the record, in minutes.
+     (bits 0-2) equal the disc's record, for sceIoGetstat and for sceIoDread (the root: its ".");
+     ctime and mtime less the record, in minutes.
    - path-N, relative-N (24): six forms of a path, k_ds_paths and k_ds_relative, four words each: sceIoGetstat; what it is
      (ds_what) and, from bit 8, the size that SEEK_END of the opened file finds: 1 PARAM.SFO's, 2 UMD_DATA.BIN's, 0x80 another;
      sceIoOpen; sceIoDopen. Result: the closes that failed. Descriptors are handles.
@@ -15933,12 +15934,12 @@ static int hle_run(void)
    - seek32-... (24): twelve sceIoLseek32 of k_ds_seeks32, each from place 8: its answer, the place after.
    - read-... (18): six reads, each with its answer, the bytes it wrote and the place after: 16 bytes from 4 before the end;
      16 at the end; 0 at the end; 16 from place 8 after a refused seek; 2048 more than the file from its start; 0 at the start.
-   - lbn (17): "disc0:/sce_lbn0x10_size0x800": sceIoGetstat, size, first private word (0xCCCCCCCC: not written), sceIoOpen, SEEK_END, SEEK_SET to 0x800 and
-     0x801; 0x1000 bytes from its start: answer, bytes written, place after, 1 when it is the disc's sector 16; then sceIoOpen
+   - lbn (17): "disc0:/sce_lbn0x10_size0x800": sceIoGetstat, size, first private word (0xCCCCCCCC: not
+     written), sceIoOpen, SEEK_END, SEEK_SET to 0x800 and 0x801; 0x1000 bytes from its start: answer, bytes written, place after, 1 when it is the disc's sector 16; then sceIoOpen
      of the same with decimal numbers, with size 0x10 and its SEEK_END, in capitals, without a size and far past the disc's end.
    - register (11): sceUmdUnRegisterUMDCallBack of a number that is no callback, sceUmdRegisterUMDCallBack(0) and a wait for
-     state 0: all three must fail; the callback (a handle); its registration, and the time of that (once only: a remark, no range); the callbacks within
-     half a second: how many, and the first one's count, event and argument (0x4E4B0001); the state.
+     state 0: all three must fail; the callback (a handle); its registration, and the time of that (once only: a
+     remark, no range); the callbacks within half a second: how many, and the first one's count, event and argument (0x4E4B0001); the state.
    - activate-ready (15): three sceUmdActivate of a drive that is ready, five words each: answer, time, callbacks within half
      a second, the first one's event and time.
    - off-N, on-N (24): sceUmdDeactivate and then sceUmdActivate, nine times. Answer; time of the call; state right after it; time
@@ -15951,7 +15952,8 @@ static int hle_run(void)
    - drive-end (6): unregister, delete the callback, unregister once more, state, medium, what PARAM.SFO is (ds_what).
 
    Two runs have to agree in every word but the handles and times named above and, with two different discs, what belongs to
-   the disc: sizes, places and dates. How many changes of state a look sees depends on a time too. Times are in us. */
+   the disc: sizes, places and dates. In the off and on rows the state right after the call, and how many changes a look
+   sees, depend on times too. Times are in us. */
 
 #include <pspumd.h>
 #include <unistd.h>
@@ -16221,7 +16223,8 @@ static uint32_t ds_word(const uint8_t *p)
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
-/* A read of the disc, with no line of the buffer in the data cache before or after it (probe_kernel_semantics.c, case io-umd-eof). */
+/* A read of the disc, with no line of the buffer in the data cache before or after it, as case io-umd-eof needed
+   (probe_kernel_semantics.c). */
 static int ds_read_uncached(int fd, void *out, uint32_t count)
 {
     sceKernelDcacheWritebackInvalidateAll();
