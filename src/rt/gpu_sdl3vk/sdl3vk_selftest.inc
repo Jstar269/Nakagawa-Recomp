@@ -7864,6 +7864,11 @@ static int sdl3vk_shown_selftest(void) {
     return ok;
 }
 
+/* The real screen decides when it takes a picture: 60 a second, or only a few when it is switched off. So
+ * these tests wait by the clock, and give up when one picture takes longer than this. */
+#define SCREEN_TEST_WAIT_NS 5000000000ull
+static uint64_t screen_test_end(void) { return SDL_GetTicksNS() + SCREEN_TEST_WAIT_NS; }
+
 static int sdl3vk_present_pacing_selftest(void) {
     static uint32_t px[PSP_W * PSP_H];
     const uint64_t period = 16683333u;   /* one guest VBLANK, 1001/60000 s */
@@ -7929,7 +7934,7 @@ static int sdl3vk_present_pacing_selftest(void) {
     /* The display frees: presents are shown again (the real display may still need a VBLANK). */
     s_pace_test_busy = 0;
     int shown = 0;
-    for (int k = 0; k < 30 && !shown; k++) {
+    for (uint64_t end = screen_test_end(); !shown && SDL_GetTicksNS() < end;) {
         shown = sdl3vk_present_rgba(px) == 1;
         if (!shown) SDL_DelayPrecise(period);
     }
@@ -7940,8 +7945,8 @@ static int sdl3vk_present_pacing_selftest(void) {
      * any acquire, keeps the slot, and the next present after it signals is shown. Every slot is
      * submitted first, so the poll reaches the fence. */
     int submitted = 0;
-    for (int k = 0; k < 60 && submitted < PRESENT_FRAMES; k++) {
-        if (sdl3vk_present_rgba(px) == 1) submitted++;
+    for (uint64_t end = screen_test_end(); submitted < PRESENT_FRAMES && SDL_GetTicksNS() < end;) {
+        if (sdl3vk_present_rgba(px) == 1) { submitted++; end = screen_test_end(); }
         else SDL_DelayPrecise(period);
     }
     s_pace_test_slot_pending = 1;
@@ -7965,7 +7970,7 @@ static int sdl3vk_present_pacing_selftest(void) {
     const uint64_t slot_counted = s_present_busy_slot - slot_busy_before;
     s_pace_test_slot_pending = 0;
     int after_slot = 0;
-    for (int k = 0; k < 30 && after_slot != 1; k++) {
+    for (uint64_t end = screen_test_end(); after_slot != 1 && SDL_GetTicksNS() < end;) {
         after_slot = sdl3vk_present_rgba(px);
         if (after_slot != 1) SDL_DelayPrecise(period);
     }
@@ -7987,7 +7992,7 @@ static int sdl3vk_present_pacing_selftest(void) {
      * so more presents than there are images are shown after it. The armed IMAGE_WAIT step fails a
      * present that waits; it stays armed when none does. */
     int image_shown = 0, image_waits = 0, image_after = 0;
-    for (int k = 0; k < 60 && !image_shown && !s_renderer_terminal; k++) {
+    for (uint64_t end = screen_test_end(); !image_shown && !s_renderer_terminal && SDL_GetTicksNS() < end;) {
         const VkFence other = s_frame[(s_frame_cursor + PRESENT_FRAMES - 1) % PRESENT_FRAMES].fence;
         for (size_t i = 0; i < sizeof s_swap_img_fence / sizeof s_swap_img_fence[0]; i++)
             s_swap_img_fence[i] = other;
@@ -8000,8 +8005,9 @@ static int sdl3vk_present_pacing_selftest(void) {
         if (!image_shown) SDL_DelayPrecise(period);
     }
     const int image_want = (int)s_swap_n + 1;
-    for (int k = 0; k < 60 && image_after < image_want && !s_renderer_terminal; k++) {
-        if (sdl3vk_present_rgba(px) == 1) image_after++;
+    for (uint64_t end = screen_test_end();
+         image_after < image_want && !s_renderer_terminal && SDL_GetTicksNS() < end;) {
+        if (sdl3vk_present_rgba(px) == 1) { image_after++; end = screen_test_end(); }
         else SDL_DelayPrecise(period);
     }
     if (!image_shown || image_waits || image_after != image_want) {
@@ -8059,14 +8065,15 @@ static uint64_t s_lat_test_held;
 /* Presents until `judged` of them reached the skip rule or one was skipped; returns how many. */
 static int lat_test_presents(const uint32_t *px, int judged) {
     const uint64_t skipped = s_latency_skipped, samples = s_latency_samples;
-    /* A 60 Hz screen takes a frame every 16 ms, and a try waits 2: eight tries a frame were too few there. */
-    for (int tries = 0; tries < judged * 64; tries++) {
+    uint64_t seen = samples;
+    for (uint64_t end = screen_test_end(); SDL_GetTicksNS() < end;) {
         const int r = sdl3vk_present_rgba(px);
         if (s_latency_skipped != skipped || s_latency_samples - samples >= (uint64_t)judged) {
             if (s_latency_skipped != skipped && r != SDL3VK_PRESENT_DISPLAY_BUSY) return -1;
             break;
         }
         if (r != 1 && r != SDL3VK_PRESENT_DISPLAY_BUSY) return -1;
+        if (s_latency_samples != seen) { seen = s_latency_samples; end = screen_test_end(); }
         if (r != 1) { s_lat_test_held++; SDL_DelayPrecise(2000000u); }
     }
     return (int)(s_latency_samples - samples);
@@ -8087,7 +8094,13 @@ static int sdl3vk_low_latency_selftest(void) {
      * counted with the presents not shown. */
     s_lat_test_queue = 2;
     s_acquire_fn = pace_test_acquire;
-    (void)lat_test_presents(px, 3);        /* until two presents are behind the newest */
+    /* Until two presents are behind the newest. A judged try may still find no image, so the presents
+     * themselves are counted; measuring skips none of them. */
+    s_low_latency = SDL3VK_LOW_LATENCY_MEASURE;
+    const uint64_t first = s_latency_id;
+    for (uint64_t end = screen_test_end(); s_latency_id < first + 2u && SDL_GetTicksNS() < end;)
+        if (sdl3vk_present_rgba(px) != 1) SDL_DelayPrecise(2000000u);
+    s_low_latency = SDL3VK_LOW_LATENCY_ON;
     memset(&s_latency_drain, 0, sizeof s_latency_drain);
     s_latency_drain.before = 2;            /* as after a first window with the same count */
     s_latency_drain.stood = 1;
@@ -8112,7 +8125,7 @@ static int sdl3vk_low_latency_selftest(void) {
     s_hud_last.h = 0;
     char row[32];
     latency_hud_text(row, sizeof row);
-    for (int k = 0; k < 60 && !s_hud_last.h; k++)
+    for (uint64_t end = screen_test_end(); !s_hud_last.h && SDL_GetTicksNS() < end;)
         if (sdl3vk_present_rgba(px) != 1) SDL_DelayPrecise(2000000u);
     if (s_hud_last.h != HUD_H + HUD_LATENCY_H || !cap_test_hud_ink(100, 200, HUD_H - 2, 240, 240, 240) ||
         strcmp(row, "Queue:     2.0 frames") != 0) {
@@ -8127,8 +8140,10 @@ static int sdl3vk_low_latency_selftest(void) {
     memset(&s_latency_drain, 0, sizeof s_latency_drain);
     s_latency_drain.before = 2;
     s_latency_drain.stood = 1;
-    if (lat_test_presents(px, 3 * window) != 3 * window || s_latency_skipped != 1) {
-        fprintf(stderr, "low latency: measuring skipped a frame\n");
+    judged = lat_test_presents(px, 3 * window);
+    if (judged != 3 * window || s_latency_skipped != 1) {
+        fprintf(stderr, "low latency: measuring judged %d present(s), with %llu skipped so far (want %d, 1)\n",
+                judged, (unsigned long long)s_latency_skipped, 3 * window);
         ok = 0;
     }
     s_low_latency = SDL3VK_LOW_LATENCY_ON;
@@ -8151,7 +8166,7 @@ static int sdl3vk_low_latency_selftest(void) {
     const uint64_t samples = s_latency_samples;
     s_lat_test_error = VK_ERROR_OUT_OF_DATE_KHR;
     const int before = s_pace_test_acquires;
-    for (int k = 0; k < 60 && s_pace_test_acquires == before; k++)
+    for (uint64_t end = screen_test_end(); s_pace_test_acquires == before && SDL_GetTicksNS() < end;)
         if (sdl3vk_present_rgba(px) != 1) SDL_DelayPrecise(2000000u);
     s_lat_test_error = VK_SUCCESS;
     if (s_latency_samples != samples || s_pace_test_acquires == before) {
