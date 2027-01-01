@@ -19,6 +19,15 @@
 
 set(NK_SDL3_URL https://github.com/libsdl-org/SDL.git)
 set(NK_SDL3_COMMIT 4efb4a0d95e8187a77f2574d197e6843e483c5bf)        # release-3.4.22
+# A game package made for one app opens in another only when both apps have the same libSDL3.so, byte
+# for byte (sdl3_library_sha256, src/core/nk_title_manifest.c). So the library's bytes are fixed (#6457):
+# the revision text SDL's build writes into it is given here instead of read from Git, because SDL
+# reads Git only for a source folder in certain places. These are v0.1.0's text and the SHA-256 of
+# its arm64 library: a release build, stripped, with the Windows NDK build.gradle.kts names.
+# build.gradle.kts and the release check compare it. A new SDL3 or NDK changes the hash, and then
+# every game on Android has to be built again: change it on purpose, and say so in the release notes.
+set(NK_SDL3_REVISION SDL-3.4.22-4efb4a0)
+set(NK_SDL3_ANDROID_ARM64_SHA256 0c40192c6cbd0297786c969d2ff3bb61b972a980da60b20a88cee136df96ca97)
 set(NK_SDL3_TTF_URL https://github.com/libsdl-org/SDL_ttf.git)
 set(NK_SDL3_TTF_COMMIT a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b)    # release-3.2.2
 # The submodule commits SDL_ttf release-3.2.2 records, which the Android build compiles in

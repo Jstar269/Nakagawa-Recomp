@@ -55,6 +55,7 @@ set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
 set(SDL_TESTS OFF CACHE BOOL "" FORCE)
 set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(SDL_VULKAN ON CACHE BOOL "" FORCE)
+set(SDL_REVISION "${NK_SDL3_REVISION}" CACHE STRING "" FORCE)   # fixed bytes (#6457, deps.cmake)
 add_subdirectory("${NK_SDL3_DIR}" sdl3 EXCLUDE_FROM_ALL)
 
 # SDL3_ttf with the vendored FreeType and HarfBuzz, as CI builds it for Linux.

@@ -1544,6 +1544,16 @@ class AndroidAppContractTests(unittest.TestCase):
             assert ci_pin is not None and android_pin is not None
             self.assertEqual(android_pin.group(1), ci_pin.group(1), cmake_name)
 
+    def test_sdl3_revision_text_is_fixed(self) -> None:
+        """#6457: SDL writes its revision into libSDL3.so, and reads it from Git only for a source
+        folder in certain places. The build gives it the pinned commit's, before SDL is added."""
+        cmake = (ANDROID / "app" / "CMakeLists.txt").read_text(encoding="utf-8")
+        commit = _android_sdl3_pin("NK_SDL3_COMMIT", "[0-9a-f]{40}")
+        self.assertEqual(_android_sdl3_pin("NK_SDL3_REVISION", r"\S+"), f"SDL-3.4.22-{commit[:7]}")
+        given = 'set(SDL_REVISION "${NK_SDL3_REVISION}" CACHE STRING "" FORCE)'
+        self.assertEqual(cmake.count(given), 1)
+        self.assertLess(cmake.index(given), cmake.index('add_subdirectory("${NK_SDL3_DIR}"'))
+
     def test_apk_ships_the_notices_of_the_sdl3_ttf_it_bundles(self) -> None:
         """libSDL3_ttf.so carries SDL_ttf (zlib), FreeType (FTL), HarfBuzz (MIT), and plutosvg and
         plutovg (MIT, SDLTTF_PLUTOSVG is on by default with the vendored libraries); the APK carries
@@ -10599,6 +10609,19 @@ class AndroidPageAlignmentCheckTests(unittest.TestCase):
                                                     {ANDROID_ALIGNMENT_APK: str(apk)})
                     self.assertEqual(len(result.failures), 1)
 
+    def test_another_sdl3_library_fails_the_apk_check(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-android-sdl3-") as tmp:
+            apk = _fake_apk(Path(tmp) / "app.apk", {"lib/arm64-v8a/libSDL3.so": b"another build"})
+            result, _ = _run_alignment_case(AndroidApkPageAlignmentTests,
+                                            "test_the_apk_has_the_sdl3_library_games_were_made_for",
+                                            {ANDROID_ALIGNMENT_APK: str(apk)})
+            self.assertEqual(result.errors, [])
+            if os.name == "nt":
+                self.assertEqual(len(result.failures), 1)
+                self.assertIn("is not the one android/app/deps.cmake names", result.failures[0][1])
+            else:
+                self.assertIn("NOT_RUN: only the NDK for Windows", result.skipped[0][1])
+
     def test_the_release_guide_requires_the_apk_check(self) -> None:
         """The guide's release command runs the APK class in required mode, so a missing APK or tool,
         or an APK with no arm64 library, fails it instead of passing with skips."""
@@ -10654,6 +10677,15 @@ def _alignment_input(case: unittest.TestCase, variable: str, want_dir: bool) -> 
                        + (f" ({value})" if value else ""))
 
 
+def _android_sdl3_pin(name: str, form: str) -> str:
+    """The one value android/app/deps.cmake sets `name` to."""
+    deps = (ANDROID / "app" / "deps.cmake").read_text(encoding="utf-8")
+    values = re.findall(rf"(?m)^set\({name} ({form})\)", deps)
+    if len(values) != 1:
+        raise AssertionError(f"deps.cmake sets {name} {len(values)} times in the form {form}")
+    return str(values[0])
+
+
 def _check_alignment_report(case: unittest.TestCase, variable: str, where: Path,
                             report: tuple[list[str], int, int]) -> None:
     """Say how many libraries and LOAD segments were checked, then require no problem."""
@@ -10672,6 +10704,16 @@ class AndroidApkPageAlignmentTests(unittest.TestCase):
     def test_every_arm64_library_in_the_apk_is_aligned_for_16_kb_pages(self) -> None:
         apk = _alignment_input(self, ANDROID_ALIGNMENT_APK, False)
         _check_alignment_report(self, ANDROID_ALIGNMENT_APK, apk, android_apk_alignment_report(apk))
+
+    def test_the_apk_has_the_sdl3_library_games_were_made_for(self) -> None:
+        """#6457: another libSDL3.so makes the app refuse every game package a player has."""
+        apk = _alignment_input(self, ANDROID_ALIGNMENT_APK, False)
+        if os.name != "nt":
+            self.skipTest("NOT_RUN: only the NDK for Windows gives the released libSDL3.so")
+        with zipfile.ZipFile(apk) as archive:
+            built = hashlib.sha256(archive.read("lib/arm64-v8a/libSDL3.so")).hexdigest()
+        self.assertEqual(built, _android_sdl3_pin("NK_SDL3_ANDROID_ARM64_SHA256", "[0-9a-f]{64}"),
+                         "the APK's libSDL3.so is not the one android/app/deps.cmake names")
 
     def test_no_picker_fixture_in_the_apk(self) -> None:
         apk = _alignment_input(self, ANDROID_ALIGNMENT_APK, False)

@@ -32,6 +32,7 @@
 //               release APK (releaseSigning, below). Without them assembleRelease writes it unsigned.
 
 import java.io.File
+import java.security.MessageDigest
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 
@@ -390,6 +391,38 @@ val toolchain: File? = (findProperty("nk.toolchain") as String?)?.let { File(it)
 val fetchNativeDeps = tasks.register<Exec>("fetchNativeDeps") {
     description = "Fetches the pinned SDL3 and SDL3_ttf sources, or checks the declared ones (nk.depsFetch=false)"
     commandLine("cmake", "-DNK_ANDROID_DEPS_DIR=$depsDir", depsFetchFlag, "-P", File(projectDir, "deps.cmake").path)
+}
+
+// The release app's arm64 libSDL3.so must be the one deps.cmake names (#6457): the app refuses every
+// game package made for another. Checked on the stripped library, the one the APK packages.
+val sdl3LibraryHash: String = Regex("""(?m)^set\(NK_SDL3_ANDROID_ARM64_SHA256 ([0-9a-f]{64})\)$""")
+    .find(File(projectDir, "deps.cmake").readText())?.groupValues?.get(1)
+    ?: throw GradleException("android/app/deps.cmake names no NK_SDL3_ANDROID_ARM64_SHA256")
+afterEvaluate {
+    if ("arm64-v8a" in abis) tasks.named("stripReleaseDebugSymbols") {
+        inputs.property("nkSdl3LibraryHash", sdl3LibraryHash)
+        doLast {
+            val library = outputs.files.asFileTree.files.single {
+                it.invariantSeparatorsPath.endsWith("/arm64-v8a/libSDL3.so")
+            }
+            val built = MessageDigest.getInstance("SHA-256").digest(library.readBytes())
+                .joinToString("") { "%02x".format(it) }
+            if (built == sdl3LibraryHash) {
+                logger.lifecycle("libSDL3.so (arm64-v8a) is the library deps.cmake names: $built")
+            } else if (System.getProperty("os.name").startsWith("Windows")) {
+                throw GradleException("libSDL3.so (arm64-v8a) is not the library android/app/deps.cmake names, so " +
+                    "this app would refuse every game package made for the released app.\n" +
+                    "  built:    $built\n  expected: $sdl3LibraryHash\n" +
+                    "Find what changed: the SDL3 commit, its build options or the NDK. If it is meant to change, " +
+                    "set NK_SDL3_ANDROID_ARM64_SHA256 to the built hash and say in the release notes that games " +
+                    "have to be built again.")
+            } else {
+                // The NDK for Linux gives the same code with another build ID and compiler comment.
+                logger.warn("libSDL3.so (arm64-v8a) is $built, not the released app's $sdl3LibraryHash, which only " +
+                    "the NDK for Windows gives: this app refuses game packages made for the released app.")
+            }
+        }
+    }
 }
 
 // The runtime's VFPU lookup tables. A Sync skips a missing source without an error, and a title

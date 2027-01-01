@@ -435,7 +435,9 @@ Class names stay the same, as in `io.github.jstar269.nakagawa.nightly/io.github.
 
 A release that ships Android carries the launcher-only APK for arm64-v8a
 ([#4004](https://github.com/Jstar269/Nakagawa-Recomp/issues/4004)); v0.1.0 is the first release to carry one.
-Build it from a clean checkout of the release's commit, without `nk.demos`, `nk.titles` or `nk.toolchain`:
+Build it on Windows, whose NDK gives the `libSDL3.so` that players' games were made for
+([why](#dependency-sources)), from a clean checkout of the release's commit, without `nk.demos`, `nk.titles`
+or `nk.toolchain`:
 
 ```bash
 gradle -p android assembleRelease -Pnk.abis=arm64-v8a
@@ -459,6 +461,9 @@ NK_ANDROID_APK=android/app/build/outputs/apk/release/app-release-unsigned.apk \
 NK_ANDROID_ALIGNMENT_REQUIRED=1 \
 python -m unittest -v tools.test_android_build.AndroidApkPageAlignmentTests
 ```
+
+On Windows it also fails when the APK's `libSDL3.so` is not the one `android/app/deps.cmake` names;
+elsewhere that test is a `NOT_RUN` skip.
 
 It reads every `lib/arm64-v8a/*.so` in the APK and fails on any `LOAD` segment aligned to less
 than 0x4000 (the Align column of `llvm-readelf -lW`), and runs `zipalign -c -P 16 -v 4` on the APK
@@ -551,6 +556,18 @@ SDL3 and SDL3_ttf are their release tags, the commits hosted CI builds for Linux
 submodule commits are the ones SDL3_ttf's tag records; the libsdl-org forks carry them on the
 branches named (the HarfBuzz commit is not that branch's tip), and only plutovg's is also a tag.
 The nested submodules of FreeType (`subprojects/dlg`) and plutosvg (`plutovg`) are not used.
+
+**The bytes of `libSDL3.so` are fixed** ([#6457](https://github.com/Jstar269/Nakagawa-Recomp/issues/6457)).
+The app accepts a game package only when it was made for the same `libSDL3.so`, byte for byte, so a
+changed library makes players build every game again. `android/app/deps.cmake` therefore gives SDL's
+build its revision text (`NK_SDL3_REVISION`), and names the SHA-256 of the release app's stripped
+arm64 library (`NK_SDL3_ANDROID_ARM64_SHA256`), which is v0.1.0's. `assembleRelease` on Windows stops
+when the library it built differs. The paths of the checkout, the sources and the build folder do not
+change the bytes; the SDL3 commit, its build options and the NDK do. The NDK for Linux gives the same
+code with another build ID and compiler comment, so a release build there warns instead, and its app
+refuses packages made for the released one. A debug build's library always differs. When you update
+SDL3 or the NDK, set the new hash and say in the release notes that Android games have to be built
+again.
 
 By default (`nk.depsFetch` unset or `true`) Gradle fetches the sources with Git into `nk.depsDir`
 before the build and reuses them after: no network once the fetch has completed. A fetch checks

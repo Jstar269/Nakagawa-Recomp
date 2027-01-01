@@ -308,8 +308,8 @@ keytool -list -v -keystore nakagawa-android.keystore -alias nakagawa
 ### Sign the APK
 
 1. Build `app-release-unsigned.apk` from the release's commit by
-   [`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md#the-release-apk), run its 16 KB check, and
-   check that a second build of the commit gives the same bytes
+   [`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md#the-release-apk), run its check of the
+   16 KB pages and of `libSDL3.so`, and check that a second build of the commit gives the same bytes
    ([how](ANDROID_DEVELOPMENT.md#check-that-the-release-apk-is-reproducible)). Copy that APK, and
    nothing else, to the offline machine.
 2. Sign it there with `apksigner` from the Android SDK's build-tools, which asks for the passwords
