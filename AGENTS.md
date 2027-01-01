@@ -5,8 +5,8 @@ The policy for AI agents and human contributors in this repository. Scoped instr
 a rule here. There is no nested `AGENTS.md` ([how tools read it](docs/AI_USAGE.md#how-each-tool-reads-these-rules)).
 Personal instruction files and tool settings stay untracked. The maintainer's rules for their own agents and
 workspace stay outside the repository; they only add to this file and never relax it. A section this file says to
-read before a kind of change is part of this policy and binds that change. If one disagrees with this file, follow
-this file and correct the section.
+read before a kind of change is part of this policy and binds that change. If one disagrees with this file, this file
+wins and the difference is a bug to fix.
 
 **Who is who.** The *maintainer* owns the repository and decides. A *contributor* is anyone else who sends a change. *A
 contributor's agent* is an AI agent working for one, and *the person* is that contributor. *The maintainer's agents*
@@ -203,7 +203,7 @@ admission, which is expected. Before adding or removing a path, or changing a by
 - Prefer a small source-level root-cause fix with a failing-before production-path regression. The hard limits list
   what never to add instead.
 - **Generic core.** No title-specific branch, title-keyed override or private guest address in `src/rt/` or generic
-  `tools/` code; title behavior belongs in a manifest with evidence and a retirement criterion
+  `tools/` code; title behavior belongs in a manifest/config with evidence and a retirement criterion
   ([review priorities](.github/REVIEW.md#priorities)).
 - **LLE first.** When a function's guest code exists in a module the game ships, run it instead of writing a new HLE
   handler. A module of the user's own firmware (Section 5) may run as guest code too, with the HLE kept as the fallback

@@ -387,7 +387,9 @@ class ContribRefreshRefusalTests(unittest.TestCase):
 
     def test_the_help_names_the_exit_codes_and_the_damaged_ledger(self) -> None:
         buffer = StringIO()
-        with redirect_stdout(buffer), self.assertRaises(SystemExit):
+        # argparse wraps to the terminal's width, and a narrow one cuts a code in two.
+        with mock.patch.dict(os.environ, COLUMNS="80"), \
+                redirect_stdout(buffer), self.assertRaises(SystemExit):
             contrib_refresh.main(["--help"])
         text = " ".join(buffer.getvalue().split())
         self.assertIn("GENERATED_LEDGER_INVALID can also mean that the ledger the branch started from is damaged", text)

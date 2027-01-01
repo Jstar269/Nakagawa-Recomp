@@ -10,8 +10,8 @@ runtime, an interpreter floor, and HLE, moving toward low-level emulation.
   keys, saves, captures, traces, private addresses or paths in any file, test, document,
   log, or CI artifact. The only exceptions are the ones `AGENTS.md` names: the reviewed PSP key tables in
   `src/core/nk_psp_builtin_keys.c` and curated presentation media (section 5), and the facts that the contract of a
-  title manifest or an enhancement package permits (hard limits). A public key that only checks signatures,
-  such as `assets/update_signing_key.pub`, is allowed.
+  title manifest or an enhancement package permits (hard limits); and a public key that only checks signatures,
+  such as `assets/update_signing_key.pub`.
 - **ABI and transfer safety:** `src/rt/recomp.h` `CpuState` is load-bearing. A layout
   change must bump `SR_CPUSTATE_ABI_VERSION` and update `tools/mem_debug.py`; MIPS `$ra`
   is `r[31]`, with no separate link register.
@@ -72,8 +72,8 @@ runtime, an interpreter floor, and HLE, moving toward low-level emulation.
   entry above the hunk. Compare that entry's path with the files the commit changes, not
   the path that follows it.
 - New `assets/public_source_profile.json` entries for files the same PR adds, provided
-  the attestation check passed on the head. Otherwise flag them as unauthorized public
-  paths.
+  the attestation check passed on the head, or only their admission is missing (the note above).
+  Otherwise flag them as unauthorized public paths.
 - Missing `Signed-off-by:` on any commit. A DCO sign-off is optional for every contributor
   (`docs/DCO_POLICY.md` section 4); an unticked template box is a question for the author, not a finding.
 - Merge commits from `main` into a PR branch; shared branches are not rebased or force-pushed.
