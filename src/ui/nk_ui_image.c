@@ -14,6 +14,7 @@
 
 #include "nk_ui_image.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -259,6 +260,100 @@ bool nk_ui_image_resample(const NkUiImage *src, uint32_t w, uint32_t h, uint8_t 
             out[3] = (uint8_t)((sum[3] + count / 2u) / count);
         }
     }
+    return true;
+}
+
+/* ICON0 is normally 144 by 80. Fade its four corners in premultiplied
+   space, leaving the original on the disc untouched. */
+void nk_ui_round_icon(NkUiImage *image) {
+    if (!image || !image->rgba_pm || image->width < 8 || image->height < 8) return;
+    uint32_t w = image->width, h = image->height;
+    float radius = fminf(w, h) * (9.f / 80);
+    for (uint32_t y = 0; y < radius; ++y) {
+        for (uint32_t x = 0; x < radius; ++x) {
+            float a = radius + .5f - hypotf(radius-x-.5f, radius-y-.5f);
+            if (a >= 1) continue;
+            for (unsigned corner = 0; corner < 4; ++corner) {
+                size_t row = corner & 1 ? h - 1 - y : y;
+                size_t col = corner & 2 ? w - 1 - x : x;
+                uint8_t *p = image->rgba_pm + 4*(row*w+col);
+                for (int i = 0; i < 4; ++i) p[i] = (uint8_t)(p[i] * fmaxf(0, a));
+            }
+        }
+    }
+}
+
+bool nk_ui_image_grey(const NkUiImage *source, NkUiImage *out) {
+    if (!source || !out || !source->rgba_pm || !source->width || !source->height ||
+        SIZE_MAX / 4 / source->width < source->height) return false;
+    size_t bytes = (size_t)source->width * source->height * 4;
+    uint8_t *pixels = malloc(bytes);
+    if (!pixels) return false;
+    for (size_t i = 0; i < bytes; i += 4) {
+        const uint8_t *p = source->rgba_pm + i;
+        uint8_t grey = (uint8_t)((54 * p[0] + 183 * p[1] + 19 * p[2]) / 256);
+        pixels[i] = pixels[i+1] = pixels[i+2] = grey;
+        pixels[i+3] = p[3];
+    }
+    *out = (NkUiImage){source->width, source->height, pixels, nk_ui_image_new_serial()};
+    return true;
+}
+
+typedef struct {
+    float at, paper;
+} NkUiShadeStop;
+
+/* Stops in order; the last one lies past every position asked for. */
+static float nk_ui_shade(const NkUiShadeStop *stop, float at) {
+    while (at > stop[1].at) ++stop;
+    return stop[0].paper + (stop[1].paper - stop[0].paper) * (at - stop[0].at) /
+                               (stop[1].at - stop[0].at);
+}
+
+bool nk_ui_image_scene(const NkUiImage *source, uint32_t paper, float aspect,
+                       NkUiSceneShade shade, float from, NkUiImage *out) {
+    static const NkUiShadeStop side[] = {{0,1}, {.42f,1}, {.48f,.94f}, {.52f,.76f}, {.59f,.22f},
+                                         {.67f,0}, {2,0}};
+    static const NkUiShadeStop corner[] = {{0,1}, {.34f,.95f}, {.48f,.84f}, {.59f,.48f},
+                                           {.74f,0}, {2,0}};
+    /* The links along the bottom reach further right than the title does. */
+    static const NkUiShadeStop links[] = {{0,.97f}, {.6f,.95f}, {.66f,.72f}, {.75f,0}, {2,0}};
+    static const NkUiShadeStop tall[] = {{0,1}, {.5f,.96f}, {.64f,.86f}, {.8f,.34f}, {1,0}, {2,0}};
+    static const NkUiShadeStop below[] = {{0,0}, {.38f,0}, {.52f,.58f}, {.63f,.9f}, {.76f,1}, {2,1}};
+    /* The page's bar lies on the picture as well. */
+    static const NkUiShadeStop bar[] = {{0,.78f}, {.07f,.52f}, {.15f,0}, {2,0}};
+    if (!source || !out || !source->rgba_pm || !source->width || !source->height ||
+        !(aspect > 0) || !isfinite(aspect)) return false;
+    float full_w = (float)source->width, full_h = (float)source->height;
+    uint32_t w = (uint32_t)fmaxf(1, fminf(full_w, roundf(full_h * aspect)));
+    uint32_t h = (uint32_t)fmaxf(1, fminf(full_h, roundf(full_w / aspect)));
+    if (SIZE_MAX / 4 / w < h) return false;
+    uint8_t *pixels = malloc((size_t)w * h * 4);
+    if (!pixels) return false;
+    bool page = shade == NK_UI_SCENE_CORNER || shade == NK_UI_SCENE_TALL;
+    size_t left = (size_t)((float)(source->width - w) * (shade == NK_UI_SCENE_BELOW ? .88f : 1));
+    size_t top = page ? source->height - h : (source->height - h) / 2;
+    float ink[] = {(float)(paper >> 24), (float)(paper >> 16 & 255), (float)(paper >> 8 & 255)};
+    uint8_t *to = pixels;
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t *p = source->rgba_pm + 4 * ((top + y) * source->width + left);
+        float v = ((float)y + .5f) / (float)h, up = (1 - v) / 1.02f;
+        float row = page ? 1 - nk_ui_shade(bar, v) : 1 - nk_ui_shade(below, v);
+        float low = fminf(1, fmaxf(0, (v - .82f) / .08f));
+        for (uint32_t x = 0; x < w; ++x, p += 4, to += 4) {
+            float u = ((float)x + .5f) / (float)w, across = u / 1.24f;
+            float keep = shade == NK_UI_SCENE_CORNER
+                ? row * (1 - fmaxf(nk_ui_shade(corner, sqrtf(across*across + up*up)),
+                                   low * nk_ui_shade(links, u)))
+                : shade == NK_UI_SCENE_TALL ? row * (1 - nk_ui_shade(tall, u))
+                : shade == NK_UI_SCENE_SIDE ? 1 - nk_ui_shade(side, from + (1 - from) * u) : row;
+            float under = 1 - keep * (float)p[3] / 255;
+            for (int c = 0; c < 3; ++c)
+                to[c] = (uint8_t)(fminf(255, (float)p[c] * keep + ink[c] * under) + .5f);
+            to[3] = 255;
+        }
+    }
+    *out = (NkUiImage){w, h, pixels, nk_ui_image_new_serial()};
     return true;
 }
 

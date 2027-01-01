@@ -941,9 +941,10 @@ class HostThreadCreatorAuditTests(unittest.TestCase):
         # else in that file.
         source = (ROOT / WIN32_PLATFORM_SOURCE).read_text(encoding="utf-8")
         self.assertEqual(win32_thread_creation_problems(source), [])
-        # The platform's thread is the launcher's only: its output relay (#3750) and the check of
-        # its own files (#6172). The runtime never starts one through it.
-        self.assertEqual(thread_start_callers(ROOT), ["src/core/nk_launch.c", "src/player/player_state.c"])
+        # The platform's thread is the launcher's only: its output relay (#3750), the check of
+        # its own files (#6172) and the library's search and saving (player_collection.c). The runtime never starts one through it.
+        self.assertEqual(thread_start_callers(ROOT), [
+            "src/core/nk_launch.c", "src/player/player_collection.c", "src/player/player_state.c"])
 
     def test_validation_errors_of_every_thread_are_counted(self):
         """The validation layer calls back on the thread that called Vulkan. The prewarm worker

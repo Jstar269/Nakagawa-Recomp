@@ -52,12 +52,14 @@ _LIBRARY_ROOT_FIELDS = frozenset({"schema_version", "updated_at", "games"})
 # A saved record emits every dataclass field, even defaults. The package-cache
 # structural budgets would reject an ordinary saved library around 1,170 games.
 # Give this route budgets derived from the record schemas that write
-# library.json: this module's, and the player's, whose records carry up to 29
+# library.json: this module's, and the player's, whose records carry up to 39
 # fields (nk_library_save in src/core/nk_library.c: 22, plus the optional
-# learn_from_play, source_image_path, the disc check's content_sha1, content_crc32, disc_stamp and
-# disc_verification, and a content key's disc_key_version). The independent byte
+# learn_from_play, source_image_path, document_name, needs_disc_setup,
+# the disc check's content_sha1, content_crc32, disc_stamp and
+# disc_verification, two_disc_number, a content key's disc_key_version and the seven
+# fields of the last test on this device). The independent byte
 # limit still applies, including to large settings overrides.
-_PLAYER_RECORD_FIELD_COUNT = 29
+_PLAYER_RECORD_FIELD_COUNT = 39
 _RECORD_FIELD_BUDGET = max(len(_GAME_RECORD_FIELDS), _PLAYER_RECORD_FIELD_COUNT)
 MAX_LIBRARY_JSON_MEMBERS = max(
     MAX_CACHE_JSON_MEMBERS,

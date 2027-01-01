@@ -40,7 +40,10 @@ typedef enum {
 typedef struct {
     NkUiCustomSlotKind kind;
     NkUiPromptSpec prompt;
+    uint32_t symbol_color;
     NkUiShapeArt art;
+    const NkUiImage *grey;
+    int reveal;
     NkUiImageArt image;
     float image_alpha;      /* how far the image has faded in, 0..1 */
     bool toggle_on;
@@ -78,7 +81,7 @@ typedef struct {
 /* Pictures, shapes and prompt glyphs one frame may draw. A game's page lists up to 256
    achievements (#1316), each with its badge picture or drawn glyph, beside the page's own art and
    the bars' glyphs; 96 dropped the frame of any set past about 80 rows. */
-#define NK_UI_CUSTOM_SLOTS 384u
+#define NK_UI_CUSTOM_SLOTS 512u /* The small grid can show an icon and a setup badge per game. */
 /* A wheel notch scrolls three 16 px lines, Windows' default of three lines a
    notch. A held pointer that scrolls a container further than the slop is a
    drag, so its release is no click. */
@@ -145,6 +148,15 @@ typedef char nk_ui_error_bits_fit_check[(NK_UI_ERROR_END <= 29) ? 1 : -1];
 
 /* The buttons on one page whose action can't be undone. */
 #define NK_UI_FINALS 8u
+
+/* A page's picture with its shade on it (nk_ui_page_scene), and what it was made from. */
+typedef struct {
+    NkUiImage image;
+    uint64_t source;
+    uint32_t paper;
+    float aspect, from;
+    NkUiSceneShade shade;
+} NkUiSceneSlot;
 
 struct NkUi {
     NkUiHostKind host;
@@ -271,6 +283,8 @@ struct NkUi {
     NkUiWavePalette wave_palette;
     float wave_level;
     NkUiDrawBuffer previous, blend;
+    NkUiSceneSlot scenes[2];
+    unsigned scene_last;
     NkUiPage outgoing, incoming;
     NkUiRect mark_from, mark_now;
     float glide;
@@ -683,7 +697,8 @@ NkUiScale nk_ui_scale_for_viewport(const NkUiViewport *viewport) {
 
 float nk_ui_text_scale_for_viewport(const NkUiViewport *viewport) {
     if (viewport != NULL && (viewport->text_size_pct == 90 || viewport->text_size_pct == 100 ||
-                             viewport->text_size_pct == 125 || viewport->text_size_pct == 150)) {
+                             viewport->text_size_pct == 125 || viewport->text_size_pct == 150 ||
+                             viewport->text_size_pct == 200)) {
         return (float)viewport->text_size_pct / 100.0f;
     }
     return 1.0f;
@@ -776,6 +791,8 @@ void nk_ui_destroy(NkUi *ui) {
     nk_ui_draw_buffer_destroy(&ui->draw);
     nk_ui_draw_buffer_destroy(&ui->previous);
     nk_ui_draw_buffer_destroy(&ui->blend);
+    nk_ui_image_free(&ui->scenes[0].image);
+    nk_ui_image_free(&ui->scenes[1].image);
     free(ui->access);
     free(ui->access_words);
     while (ui->text_blocks != NULL) {
@@ -1103,6 +1120,7 @@ void nk_ui_begin(NkUi *ui, double now_s) {
     ui->frame_ok = true;
     memset(&ui->waves, 0, sizeof(ui->waves));
     ui->custom_count = 0u;
+    ui->bar.dialog = false;
     ui->modal_declared = false;
     ui->overlays_lost = false;
     ui->overlay_count = 0u;
@@ -1292,6 +1310,14 @@ bool nk_ui_begin_modal(NkUi *ui, NkUiId id, const NkUiLayout *layout, const NkUi
     return true;
 }
 
+bool nk_ui_begin_decoration(NkUi *ui, NkUiId id, const NkUiLayout *layout) {
+    NkUiFloating layer = {0};
+    layer.z = 1;
+    layer.passthrough = true;
+    layer.clip_to_parent = true;
+    return nk_ui_open(ui, id, layout, NULL, &layer);
+}
+
 bool nk_ui_begin_overlay(NkUi *ui, NkUiId id, const NkUiLayout *layout, const NkUiStyle *style,
                          int16_t z) {
     NkUiFloating overlay;
@@ -1361,7 +1387,7 @@ void nk_ui_button_configuration(const NkUi *ui, uint32_t flags,
     layout->align_y = NK_UI_ALIGN_CENTER;
     memset(style, 0, sizeof(*style));
     style->border_width = NK_UI_BORDER_HAIRLINE;
-    style->corner_radius = NK_UI_RADIUS_CONTROL;
+    style->corner_radius = NK_UI_PAGE_RADIUS;
     if (disabled) {
         style->fill_rgba = primary ? ui->theme.surface_high : 0x00000000u;
         style->border_rgba = ui->theme.line;
@@ -1370,8 +1396,8 @@ void nk_ui_button_configuration(const NkUi *ui, uint32_t flags,
         style->border_rgba = ui->theme.accent_dark;
     } else {
         bool welcome = (flags & NK_UI_BUTTON_WELCOME) != 0u;
-        style->fill_rgba = welcome ? ui->theme.scrim : 0x00000000u;
-        style->border_rgba = welcome ? ui->theme.welcome_edge : ui->theme.line_strong;
+        style->fill_rgba = welcome ? ui->theme.scrim : NK_UI_ACTION_FILL;
+        style->border_rgba = welcome ? ui->theme.welcome_edge : NK_UI_ACTION_EDGE;
     }
 }
 
@@ -1612,6 +1638,10 @@ float nk_ui_layout_width(const NkUi *ui) {
     return ui != NULL ? ui->scale.logical_w : 0.0f;
 }
 
+float nk_ui_layout_height(const NkUi *ui) {
+    return ui != NULL ? ui->scale.logical_h : 0.0f;
+}
+
 void *nk_ui_screen_cache(const NkUi *ui) {
     return ui != NULL ? ui->screen_cache : NULL;
 }
@@ -1754,8 +1784,8 @@ static size_t nk_ui_break_point(const NkUi *ui, const NkUiTextStyle *style, cons
     return fits;
 }
 
-const char *nk_ui_text_clamp(NkUi *ui, const char *text, const NkUiTextStyle *style,
-                             float max_width, int max_lines) {
+static const char *nk_ui_wrap_run(NkUi *ui, const char *text, const NkUiTextStyle *style,
+                                  float max_width, int max_lines, int *lines, bool measure) {
     static const char ellipsis[] = "\xE2\x80\xA6";
     char shown[2048];             /* a details box can carry a few install paths */
     char out[2u * sizeof(shown)]; /* each break adds one byte, after at least one character */
@@ -1808,6 +1838,9 @@ const char *nk_ui_text_clamp(NkUi *ui, const char *text, const NkUiTextStyle *st
                 full = true;
                 break;
             }
+            /* A measured caption must break at these same words when drawn,
+               even when a fractional advance rounds differently in Clay. */
+            if (lines && out[used - 1] == ' ') out[used - 1] = '\n';
             ++line;
             line_start = used;
         }
@@ -1841,9 +1874,11 @@ const char *nk_ui_text_clamp(NkUi *ui, const char *text, const NkUiTextStyle *st
         }
         out[used++] = text[cursor++];
     }
+    if (lines) *lines = line;
+    if (measure) return NULL;
     if (!truncated && !full) {
         out[used] = '\0';
-        if (breaks > 0u) return nk_ui_frame_text(ui, out);
+        if (breaks > 0u || (lines && line > 1)) return nk_ui_frame_text(ui, out);
         /* Never `text` itself: it may point at `shown`, which dies with this call. */
         return displayed ? nk_ui_frame_text(ui, shown) : given;
     }
@@ -1872,6 +1907,19 @@ const char *nk_ui_text_clamp(NkUi *ui, const char *text, const NkUiTextStyle *st
     nk_ui_pseudo_clamped(text, used - breaks);
 #endif
     return nk_ui_frame_text(ui, out);
+}
+
+const char *nk_ui_text_clamp(NkUi *ui, const char *text, const NkUiTextStyle *style,
+                             float max_width, int max_lines) {
+    return nk_ui_wrap_run(ui, text, style, max_width, max_lines, NULL, false);
+}
+
+int nk_ui_text_wrap(NkUi *ui, const char *text, const NkUiTextStyle *style,
+                    float width, const char **wrapped) {
+    int lines = 1;
+    const char *run = nk_ui_wrap_run(ui, text, style, width, INT_MAX, &lines, !wrapped);
+    if (wrapped) *wrapped = run;
+    return lines;
 }
 
 const char *nk_ui_text_break(NkUi *ui, const char *text, const NkUiTextStyle *style,
@@ -2689,6 +2737,12 @@ bool nk_ui_shapes(NkUi *ui, NkUiId id, NkUiSizing width, NkUiSizing height,
     return true;
 }
 
+void nk_ui_symbol(NkUi *ui, NkUiId id, const NkUiShapeArt *art, float size, uint32_t rgba) {
+    NkUiSizing side = {NK_UI_SIZE_FIXED, size, 0, 0};
+    if (nk_ui_shapes(ui, id, side, side, art))
+        ui->custom[ui->custom_count - 1].symbol_color = rgba;
+}
+
 /* How far picture `id` has faded in. Art that reaches a container already on
    screen in the last frame (a disc's picture read after its card was drawn)
    or that changes in place eases in over NK_UI_MOTION_SLOW; art that comes
@@ -2749,6 +2803,7 @@ bool nk_ui_image_art(NkUi *ui, NkUiId id, NkUiSizing width, NkUiSizing height,
         return false;
     }
     slot->kind = NK_UI_CUSTOM_SLOT_IMAGE;
+    slot->grey = NULL;
     slot->image = *art;
     slot->image_alpha = nk_ui_art_alpha(ui, id, art);
     memset(&layout, 0, sizeof(layout));
@@ -2759,6 +2814,22 @@ bool nk_ui_image_art(NkUi *ui, NkUiId id, NkUiSizing width, NkUiSizing height,
         return false;
     }
     nk_ui_clay_close_container(ui->clay);
+    return true;
+}
+
+bool nk_ui_high_contrast(const NkUi *ui) {
+    return ui != NULL && ui->prefs.high_contrast_focus;
+}
+
+bool nk_ui_disc_icon(NkUi *ui, NkUiId id, float width, float height,
+                     const NkUiImage *icon, const NkUiImage *grey, int percent) {
+    NkUiImageArt image = {NULL, icon, 1};
+    NkUiSizing w = {NK_UI_SIZE_FIXED, width, 0, 0};
+    NkUiSizing h = {NK_UI_SIZE_FIXED, height, 0, 0};
+    if (!nk_ui_image_art(ui, id, w, h, &image)) return false;
+    NkUiCustomSlot *slot = &ui->custom[ui->custom_count - 1u];
+    slot->grey = grey;
+    slot->reveal = percent < 0 ? 0 : percent > 100 ? 100 : percent;
     return true;
 }
 
@@ -2820,9 +2891,64 @@ static bool nk_ui_paint_image(NkUiDrawBuffer *draw, const NkUiImageArt *art, flo
     return true;
 }
 
+/* The last two pictures stay: a page glides over the one before it. */
+static const NkUiImage *nk_ui_scene_image(NkUi *ui, const NkUiImage *source, uint32_t paper,
+                                          float aspect, NkUiSceneShade shade, float from) {
+    for (unsigned i = 0; i < 2; ++i) {
+        const NkUiSceneSlot *slot = &ui->scenes[i];
+        if (slot->source == source->serial && slot->paper == paper && slot->aspect == aspect &&
+            slot->shade == shade && slot->from == from) {
+            ui->scene_last = i;
+            return &slot->image;
+        }
+    }
+    NkUiImage image;
+    if (!nk_ui_image_scene(source, paper, aspect, shade, from, &image)) return NULL;
+    ui->scene_last ^= 1u;
+    NkUiSceneSlot *slot = &ui->scenes[ui->scene_last];
+    nk_ui_image_free(&slot->image);
+    *slot = (NkUiSceneSlot){image, source->serial, paper, aspect, from, shade};
+    return &slot->image;
+}
+
+static void nk_ui_background_end(NkUi *ui, bool ok) {
+    if (!ok) nk_ui_fail(ui, NK_UI_ERROR_DRAW, "DRAW_COMMAND_FAILED",
+                        "The draw list refused the page background.");
+}
+
+void nk_ui_page_scene(NkUi *ui, NkUiId id, NkUiRect view, NkUiRect art, uint32_t paper,
+                      const NkUiImage *scene, NkUiSceneShade shade) {
+    if (!ui || ui->host != NK_UI_HOST_LAUNCHER || !ui->frame_open || nk_ui_high_contrast(ui) ||
+        !nk_ui_image_usable(scene) || !(art.w > 0) || !(art.h > 0) || !(view.w > 0)) return;
+    float d = ui->scale.density;
+    float from = shade == NK_UI_SCENE_SIDE ? (art.x - view.x) / view.w : 0;
+    const NkUiImage *image = nk_ui_scene_image(ui, scene, paper, art.w / art.h, shade, from);
+    if (!image) return;
+    NkUiPixelRect clip = nk_ui_round_rect(view, d);
+    nk_ui_background_end(ui, nk_ui_draw_add_scissor(&ui->draw, true, clip, id) &&
+        nk_ui_draw_add_image(&ui->draw, image, nk_ui_round_rect(art, d), 0xFFFFFFFFu, id) &&
+        nk_ui_draw_add_scissor(&ui->draw, false, clip, id));
+}
+
+void nk_ui_page_background(NkUi *ui, NkUiId id, NkUiRect rect, uint32_t paper,
+                           const NkUiImage *scene, bool shelf) {
+    if (!ui || ui->host != NK_UI_HOST_LAUNCHER || !ui->frame_open) return;
+    float d = ui->scale.density;
+    if (shelf && !nk_ui_high_contrast(ui)) {
+        const NkUiImage *wave = nk_ui_shelf_wave(rect.w < .96f * rect.h);
+        nk_ui_background_end(ui, nk_ui_draw_add_image(&ui->draw, wave, nk_ui_round_rect(rect, d),
+                                                      0xFFFFFFFFu, id));
+        return;
+    }
+    nk_ui_background_end(ui, nk_ui_draw_add_rect(&ui->draw, rect, d, 0, paper, id));
+    float width = fmaxf(.58f * rect.w, fminf(.92f * rect.w, rect.h * 480 / 272));
+    nk_ui_page_scene(ui, id, rect, (NkUiRect){rect.x + rect.w - width, rect.y, width, rect.h},
+                     paper, scene, NK_UI_SCENE_SIDE);
+}
+
 /* Fits the art's view box inside rect ("contain", centred) and draws its shapes
    in order. */
-static bool nk_ui_paint_shapes(NkUiDrawBuffer *draw, const NkUiShapeArt *art,
+static bool nk_ui_paint_shapes(NkUiDrawBuffer *draw, const NkUiShapeArt *art, uint32_t color,
                                NkUiRect rect, float density, uint32_t id) {
     float scale;
     float origin_x;
@@ -2841,9 +2967,17 @@ static bool nk_ui_paint_shapes(NkUiDrawBuffer *draw, const NkUiShapeArt *art,
             NkUiRect r = {origin_x + shape->v[0] * scale, origin_y + shape->v[1] * scale,
                           shape->v[2] * scale, shape->v[3] * scale};
             if (!nk_ui_draw_add_rect(draw, r, density, shape->radius * scale,
-                                     shape->rgba, id)) {
+                                     color ? color : shape->rgba, id)) {
                 return false;
             }
+        } else if (shape->kind == NK_UI_SHAPE_RING) {
+            float r = shape->v[2] * scale;
+            float radii[4] = {r, r, r, r};
+            NkUiRect circle = {origin_x + shape->v[0]*scale - r,
+                               origin_y + shape->v[1]*scale - r, 2*r, 2*r};
+            if (!nk_ui_draw_add_border_corners(draw, circle, density, shape->v[3]*scale,
+                                                radii, color ? color : shape->rgba, id))
+                return false;
         } else if (shape->kind == NK_UI_SHAPE_CIRCLE) {
             float xy[64];
             unsigned k;
@@ -2855,7 +2989,7 @@ static bool nk_ui_paint_shapes(NkUiDrawBuffer *draw, const NkUiShapeArt *art,
                 xy[k * 2u] = cx + radius * cosf(angle);
                 xy[k * 2u + 1u] = cy + radius * sinf(angle);
             }
-            if (!nk_ui_draw_add_convex(draw, xy, 32u, shape->rgba, id)) {
+            if (!nk_ui_draw_add_convex(draw, xy, 32u, color ? color : shape->rgba, id)) {
                 return false;
             }
         } else if (shape->kind == NK_UI_SHAPE_POLY && shape->count >= 3u &&
@@ -2866,7 +3000,7 @@ static bool nk_ui_paint_shapes(NkUiDrawBuffer *draw, const NkUiShapeArt *art,
                 xy[k * 2u] = (origin_x + shape->v[k * 2u] * scale) * density;
                 xy[k * 2u + 1u] = (origin_y + shape->v[k * 2u + 1u] * scale) * density;
             }
-            if (!nk_ui_draw_add_convex(draw, xy, shape->count, shape->rgba, id)) {
+            if (!nk_ui_draw_add_convex(draw, xy, shape->count, color ? color : shape->rgba, id)) {
                 return false;
             }
         }
@@ -2890,9 +3024,21 @@ static bool nk_ui_paint_custom(void *user, void *data, NkUiRect rect, float dens
         return nk_ui_prompt_draw(&ui->draw, &slot->prompt, rect, density, element_id);
     }
     if (slot->kind == NK_UI_CUSTOM_SLOT_SHAPES) {
-        return nk_ui_paint_shapes(&ui->draw, &slot->art, rect, density, element_id);
+        return nk_ui_paint_shapes(&ui->draw, &slot->art, slot->symbol_color, rect, density, element_id);
     }
     if (slot->kind == NK_UI_CUSTOM_SLOT_IMAGE) {
+        if (slot->grey && slot->reveal < 100) {
+            NkUiImageArt grey = {NULL, slot->grey, 1};
+            NkUiPixelRect clip = nk_ui_round_rect(rect, density);
+            clip.y0 = clip.y1 - (clip.y1 - clip.y0) * slot->reveal / 100;
+            if (!nk_ui_paint_image(&ui->draw, &grey, slot->image_alpha, rect, density,
+                                   element_id)) return false;
+            if (clip.y0 >= clip.y1) return true;
+            return nk_ui_draw_add_scissor(&ui->draw, true, clip, element_id) &&
+                   nk_ui_paint_image(&ui->draw, &slot->image, slot->image_alpha,
+                                     rect, density, element_id) &&
+                   nk_ui_draw_add_scissor(&ui->draw, false, clip, element_id);
+        }
         return nk_ui_paint_image(&ui->draw, &slot->image, slot->image_alpha, rect, density,
                                  element_id);
     }
@@ -3215,7 +3361,7 @@ const NkUiDrawList *nk_ui_end(NkUi *ui) {
             to.w += (ui->mark_from.w - to.w) * t;
             to.h += (ui->mark_from.h - to.h) * t;
             ui->mark_now = to;
-            if (!nk_ui_paint_shapes(&ui->blend, nk_ui_art_n1_mark(), to, ui->scale.density,
+            if (!nk_ui_paint_shapes(&ui->blend, nk_ui_art_n1_mark(), 0, to, ui->scale.density,
                                     ui->incoming.mark)) return NULL;
         }
         return &ui->blend.list;

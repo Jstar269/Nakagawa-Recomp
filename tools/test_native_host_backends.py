@@ -97,6 +97,7 @@ PLAYER_STATE_SOURCES = (
     "src/player/cover_art.c",
     "src/player/input_settings.c",
     "src/player/iso_reader.c",
+    "src/player/player_collection.c",
     "src/player/package_builder.c",
     "src/player/setup_staging.c",
     # The cheat database: the test opens a Cheats panel on a file that is held.
@@ -221,7 +222,10 @@ def _run_harness(
     """
     # The limit ends a hang only: test_player_state, with every saves case, took 397 s on a busy
     # Windows 11 PC (2026-12-27).
-    run = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True, text=True, timeout=1200)
+    # The native diagnostics use UTF-8 even when Windows defaults to a legacy
+    # code page. Preserve stray bytes from OS messages as escapes.
+    run = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True,
+                         encoding="utf-8", errors="backslashreplace", timeout=1200)
     return _finish_harness_run(test_case, run, argv, env, label, profile, extra_runs,
                                passed_marker)
 
@@ -268,7 +272,7 @@ def _finish_harness_run(
     # Other command-line modes of the same binary run against the same profile.
     for args in extra_runs:
         mode = subprocess.run([*argv, *args], cwd=ROOT, env=env, capture_output=True,
-                              text=True, timeout=300)
+                              encoding="utf-8", errors="backslashreplace", timeout=300)
         test_case.assertEqual(
             mode.returncode, 0,
             f"{label} {args[0]} failed:\n{mode.stdout}\n{mode.stderr}",
@@ -414,6 +418,17 @@ class HarnessExitContractTests(unittest.TestCase):
                 pass
             else:
                 self.fail("a leaked developer-profile folder did not fail the run")
+
+    def test_native_failure_keeps_utf8_and_unrecognised_bytes(self) -> None:
+        # The Windows player-state harness prints non-ASCII filenames. A failed
+        # pipe reader used to lose the entire diagnostic, including the assertion.
+        command = [sys.executable, "-c",
+                   r"import sys; sys.stderr.buffer.write(b'\xe3\x81\x82.iso \x81 failed'); "
+                   "raise SystemExit(1)"]
+        with tempfile.TemporaryDirectory(prefix="nk_backend_contract_") as tmp:
+            with self.assertRaises(AssertionError) as caught:
+                _run_harness(command, dict(os.environ), unittest.TestCase(), "harness", Path(tmp))
+        self.assertIn("\u3042.iso \\x81 failed", str(caught.exception))
 
     def test_a_real_command_is_held_to_the_same_contract(self) -> None:
         # Drives the one function the gate spawns a harness through, with a real process.

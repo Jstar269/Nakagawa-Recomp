@@ -3152,11 +3152,20 @@ def _restore_interrupted_swap(target_dir: Path, cache_dir: Path) -> Path | None:
         raise PackageBuildError(_SWAP_REFUSED)
     if note.exists():
         try:
-            return _recover_recorded_swap(target_dir, note)
+            restored = _recover_recorded_swap(target_dir, note)
         except _SwapUnclear:
             # Only the note goes. This build makes a new pair, so it must not stop here for good.
             note.unlink()
-    if target_dir.exists() or target_dir.is_symlink() or not cache_dir.is_dir():
+            if target_dir.exists():
+                return None
+        else:
+            if restored is not None or not target_dir.exists():
+                return restored
+    if _is_link(target_dir) or not cache_dir.is_dir():
+        return None
+    installed = target_dir.exists()
+    if installed and (_is_android_export_package(target_dir) or
+                      not (target_dir / package_cache.COMPLETION_MANIFEST).is_file()):
         return None
     prefix = _swap_backup_prefix(target_dir)
     try:
@@ -3176,6 +3185,15 @@ def _restore_interrupted_swap(target_dir: Path, cache_dir: Path) -> Path | None:
             f"package an interrupted build moved aside could not be looked for. Detail: {exc}"
         ) from exc
     if not backups:
+        return None
+    if installed:
+        # The new package is in place, but the build stopped before it kept the old one (#6344).
+        newest = max(backups, key=lambda path: int(path.name[len(prefix):]))
+        if package_cache.validate_package_cache(target_dir)[0]:
+            try:
+                package_cache.keep_previous_package(newest, target_dir, cache_dir)
+            except (OSError, ValueError, package_cache.PackageCacheError) as exc:
+                print(f"PREVIOUS_PACKAGE: could not recover the previous version: {exc}", file=sys.stderr)
         return None
     record = _swap_record(target_dir)
     whole = [path for path in backups if _whole_package(path, target_dir, record)]
@@ -3271,7 +3289,14 @@ def _swap_in_recorded_package(staging: Path, target_dir: Path, cache_dir: Path,
         raise PackageBuildError(_SWAP_REFUSED)
     note.unlink(missing_ok=True)
     if backup is not None:
-        shutil.rmtree(backup, ignore_errors=True)
+        if not _is_android_export_package(target_dir):
+            try:
+                package_cache.keep_previous_package(backup, target_dir, cache_dir)
+            except (OSError, ValueError, package_cache.PackageCacheError) as exc:
+                print(f"PREVIOUS_PACKAGE: kept the backup but could not register it: {exc}", file=sys.stderr)
+                return
+        if backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
 
 
 def _package_tree_file_bytes(root: Path) -> int:
@@ -5396,6 +5421,12 @@ def _package_validate(st):
             print(f"PACKAGE_RUNTIME_ONLY: removed {removed_files} build outputs ({removed_bytes} bytes)")
     if module_dir is not None:
         _require_packaged_modules(build_dir, package_json)
+    from make_app_icon import read_version
+
+    builder = "v" + read_version()
+    if "-dev" in builder:
+        builder += time.strftime(" %Y-%m-%d", time.gmtime())
+    _write_private_file(build_dir / "builder.txt", builder.encode("ascii"))
     package_cache.write_completion_manifest(
         build_dir,
         cache_key,

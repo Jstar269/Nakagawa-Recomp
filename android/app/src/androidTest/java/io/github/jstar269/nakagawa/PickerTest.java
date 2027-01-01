@@ -130,7 +130,9 @@ public final class PickerTest extends Instrumentation {
         press("10000"); // The only game. The start screen is up for a second first and takes no key.
         await("[PLAYER] ANDROID_GAME_PAGE disc_id=ULUS99998 build=none");
         await("[PLAYER] ANDROID_FOCUS 2003\n"); // Saves
-        sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT);
+        sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
+        await("[PLAYER] ANDROID_FOCUS 200a\n"); // Play mode
+        sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
         press("2025"); // Choose exported file
 
         String id = "unreadable".equals(scenario) ? "broken" : "game";

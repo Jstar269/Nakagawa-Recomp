@@ -27,7 +27,7 @@ native-core-objects-player:
 define PLAYER_STATE_TEST_BIN_CMD
 $(CC) -std=c99 -Wall -Wextra -DNK_TITLE_MANIFEST_TEST_SEAMS -DNK_SAVES_TEST_SEAMS -DNK_PLAYER_STATE_TEST_SEAMS -DPYTHON_VERSION_PROBE_TIMEOUT_MS=120000 -Isrc/core -Isrc/core/generated -Isrc/rt -Isrc/player -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 	$(if $(NK_SESSION_RUNTIME),-DNK_SESSION_RUNTIME=\"$(abspath $(NK_SESSION_RUNTIME))\") \
-	$(PLAYER_CORE_SOURCES) $(PLAYER_PLAT_SOURCES) src/player/input_settings.c src/player/player_state.c src/player/discord_presence.c src/player/cover_art.c src/player/iso_reader.c src/player/package_builder.c src/player/setup_staging.c \
+	$(PLAYER_CORE_SOURCES) $(PLAYER_PLAT_SOURCES) src/player/input_settings.c src/player/player_state.c src/player/discord_presence.c src/player/cover_art.c src/player/iso_reader.c src/player/player_collection.c src/player/package_builder.c src/player/setup_staging.c \
 	src/core/nk_adhoc_lan_host.c src/player/cheat_db.c tests/native/native_test_isolation.c tests/native/test_player_state.c $(PLAYER_EXTRA_LIBS) -o $(BUILD_ROOT)/test_player_state$(EXE_EXT)
 endef
 
@@ -130,15 +130,11 @@ endif
 # Player UI tests link SDL3 (software renderer, no window), so they run where the
 # player itself builds rather than in the SDL-free native-core-tests set. The
 # optional UI font selftest reports a named skip when SDL3_ttf is unavailable.
-player-ui-tests: osk-overlay-paint-selftest ui-font-selftest nk-ui-player-screens-selftest nk-ui-overlay-screens-selftest nk-ui-overlay-host-selftest launcher-secret-selftest $(PLAYER_ATRAC_OBJS)
+player-ui-tests: osk-overlay-paint-selftest ui-font-selftest nk-ui-player-screens-selftest nk-ui-overlay-screens-selftest nk-ui-overlay-host-selftest launcher-secret-selftest player-art-selftest
 	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(CC) -std=c99 -Wall -Wextra $(PLAYER_INCLUDES) $(LDFLAGS) tests/native/test_ui_clip.c -lSDL3 \
 		-o $(BUILD_ROOT)/test_ui_clip$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_ui_clip$(EXE_EXT)
-	$(CC) -std=c99 -Wall -Wextra -Werror -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(PLAYER_INCLUDES) $(LDFLAGS) tests/native/test_player_ui_art.c \
-		$(NK_UI_PLAYER_HOST_SRCS) $(PLAYER_ATRAC_OBJS) src/ui/nk_ui_image.c src/ui/nk_ui_assets.c -lSDL3 -lm \
-		-o $(BUILD_ROOT)/test_player_ui_art$(EXE_EXT)
-	$(BUILD_ROOT_RUN)/test_player_ui_art$(EXE_EXT)
 	$(CC) -std=c99 -O2 -Wall -Wextra -Werror -DPLAYER_UI_MUSIC_TEST_SEAMS -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(PLAYER_INCLUDES) $(LDFLAGS) \
 		tests/native/test_player_ui_music.c src/player/ui/player_ui_music.c src/player/ui/player_ui_vorbis.c -lSDL3 -lm \
 		-o $(BUILD_ROOT)/test_player_ui_music$(EXE_EXT)
@@ -148,6 +144,12 @@ player-ui-tests: osk-overlay-paint-selftest ui-font-selftest nk-ui-player-screen
 		src/player/ui/player_ui_vorbis.c $(PLAYER_ATRAC_OBJS) -lSDL3 -lm \
 		-o $(BUILD_ROOT)/test_player_ui_snd0$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_player_ui_snd0$(EXE_EXT)
+
+player-art-selftest: $(PLAYER_ATRAC_OBJS) $(PLAYER_H264_LIB)
+	$(CC) -std=c99 -Wall -Wextra -Werror -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(PLAYER_INCLUDES) $(LDFLAGS) tests/native/test_player_ui_art.c \
+		$(NK_UI_PLAYER_HOST_SRCS) $(PLAYER_ATRAC_OBJS) $(PLAYER_H264_LIB) src/ui/nk_ui_image.c src/ui/nk_ui_assets.c -lSDL3 -lm \
+		-o $(BUILD_ROOT)/test_player_ui_art$(EXE_EXT)
+	$(BUILD_ROOT_RUN)/test_player_ui_art$(EXE_EXT)
 
 .PHONY: nk-ui-player-screens-capture
 ifeq ($(SDL3_TTF_AVAILABLE),yes)

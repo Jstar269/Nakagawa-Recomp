@@ -94,6 +94,16 @@ bool nk_ui_sdlr_render_timed(NkUiSdlr *renderer, const NkUiDrawList *list, uint6
     return nk_ui_sdlr_render(renderer, list);
 }
 
+bool nk_ui_sdlr_has_page(const NkUiSdlr *r) {
+    (void)r;
+    return false;
+}
+
+bool nk_ui_sdlr_launcher(NkUiSdlr *r, const NkUiDrawList *list, bool dialog, uint64_t *waves_ns) {
+    (void)dialog;
+    return nk_ui_sdlr_render_timed(r, list, waves_ns);
+}
+
 bool nk_ui_sdlr_render_changes(NkUiSdlr *renderer, const NkUiDrawList *list) {
     (void)renderer;
     (void)list;
@@ -203,6 +213,8 @@ struct NkUiSdlr {
     size_t quad_capacity;     /* glyphs the two arrays hold */
     uint32_t *upload;
     size_t upload_capacity;
+    SDL_Texture *page;
+    bool page_ready;
     SDL_Texture *waves_texture;
     uint8_t *waves_pixels;
     int waves_w;
@@ -765,6 +777,7 @@ void nk_ui_sdlr_destroy(NkUiSdlr *r) {
     if (r == NULL) {
         return;
     }
+    if (r->page) SDL_DestroyTexture(r->page);
     nk_ui_sdlr_drop_atlas(r);
     free(r->entries);
     free(r->table);
@@ -805,6 +818,9 @@ void nk_ui_sdlr_reset(NkUiSdlr *r) {
     if (r == NULL) {
         return;
     }
+    if (r->page) SDL_DestroyTexture(r->page);
+    r->page = NULL;
+    r->page_ready = false;
     /* After a device reset the old textures are gone; the next render rebuilds what
        it draws. Destroying a lost texture only releases SDL's own record of it. */
     nk_ui_sdlr_drop_atlas(r);
@@ -1369,6 +1385,38 @@ bool nk_ui_sdlr_render_timed(NkUiSdlr *r, const NkUiDrawList *list, uint64_t *wa
     bool ok = nk_ui_sdlr_render(r, list);
     r->waves_ns = NULL;
     return ok;
+}
+
+bool nk_ui_sdlr_has_page(const NkUiSdlr *r) {
+    return r && r->page_ready;
+}
+
+/* Only called on presents. Keep one target at the safe viewport's pixel size.
+   SDL restores the window's viewport on switching back. A resize while a
+   question is open scales the still, never the question or its hit boxes. */
+bool nk_ui_sdlr_launcher(NkUiSdlr *r, const NkUiDrawList *list, bool dialog, uint64_t *waves_ns) {
+    SDL_Rect view;
+    if (!r || !SDL_GetRenderViewport(r->renderer, &view)) return false;
+    SDL_FRect dst = {0, 0, (float)view.w, (float)view.h};
+    if (dialog) {
+        if (r->page_ready && !SDL_RenderTexture(r->renderer, r->page, NULL, &dst)) return false;
+        return nk_ui_sdlr_render_timed(r, list, waves_ns);
+    }
+    r->page_ready = false;
+    if (r->page && (r->page->w != view.w || r->page->h != view.h)) {
+        SDL_DestroyTexture(r->page);
+        r->page = NULL;
+    }
+    if (!r->page)
+        r->page = SDL_CreateTexture(r->renderer, SDL_PIXELFORMAT_RGBA8888,
+                                    SDL_TEXTUREACCESS_TARGET, view.w, view.h);
+    /* A renderer without a usable target still has the ordinary solid background. */
+    if (!r->page || !SDL_SetRenderTarget(r->renderer, r->page))
+        return nk_ui_sdlr_render_timed(r, list, waves_ns);
+    bool ok = SDL_RenderClear(r->renderer) && nk_ui_sdlr_render_timed(r, list, waves_ns);
+    if (!SDL_SetRenderTarget(r->renderer, NULL) || !ok) return false;
+    r->page_ready = SDL_RenderTexture(r->renderer, r->page, NULL, &dst);
+    return r->page_ready;
 }
 
 /* ---- a kept target ---- */

@@ -260,6 +260,12 @@ static bool nk_ui_focus_same_row(const NkUiFocusEntry *a, const NkUiFocusEntry *
     return true;
 }
 
+/* From outside a list, its rows lie between its header and footer,
+   even when the list shows only text. */
+static float nk_ui_focus_list_y(float y, const NkUiFocusScroller *s) {
+    return s ? fminf(s->viewport.y + s->viewport.h, fmaxf(s->viewport.y, y)) : y;
+}
+
 /* The best entry by position for a move `dir` from `current`, or -1. With `within`, only an
    entry in that scroll container counts. */
 static long nk_ui_focus_nearest(const NkUiFocusEntry *entries, size_t count,
@@ -292,7 +298,7 @@ static long nk_ui_focus_nearest(const NkUiFocusEntry *entries, size_t count,
         dx = nk_ui_focus_cx(cand->rect) - from_cx;
         const NkUiFocusScroller *b = horizontal || from->scroller == cand->scroller ? NULL :
             nk_ui_focus_scroller(scrollers, scroller_count, cand->scroller);
-        dy = nk_ui_focus_edge_y(cand, dir == NK_UI_DIR_UP, b) - from_cy;
+        dy = nk_ui_focus_list_y(nk_ui_focus_edge_y(cand, dir == NK_UI_DIR_UP, b), b) - from_cy;
         switch (dir) {
         case NK_UI_DIR_RIGHT: in_half_plane = dx > NK_UI_FOCUS_EPS; break;
         case NK_UI_DIR_LEFT: in_half_plane = dx < -NK_UI_FOCUS_EPS; break;
@@ -336,14 +342,16 @@ static long nk_ui_focus_nearest(const NkUiFocusEntry *entries, size_t count,
             if (!same_col && cand->scroller == from->scroller &&
                 nk_ui_focus_overlap(from->rect.y, from->rect.y + from->rect.h,
                                     cand->rect.y, cand->rect.y + cand->rect.h)) continue;
-            if (best >= 0) {
-                NkUiRect row = entries[best].rect;
-                if (!nk_ui_focus_overlap(row.y, row.y + row.h, cand->rect.y,
-                                         cand->rect.y + cand->rect.h)) {
-                    bool nearer = dir == NK_UI_DIR_DOWN ? cand->rect.y < row.y : cand->rect.y > row.y;
-                    if (!nearer) continue;
-                    best = -1;
+            if (best >= 0 && !nk_ui_focus_same_row(&entries[best], cand, scrollers, scroller_count)) {
+                float row = cand->rect.y, other = entries[best].rect.y;
+                if (entries[best].scroller != cand->scroller) {
+                    row = nk_ui_focus_list_y(row, b);
+                    other = nk_ui_focus_list_y(other, nk_ui_focus_scroller(
+                        scrollers, scroller_count, entries[best].scroller));
                 }
+                bool nearer = dir == NK_UI_DIR_DOWN ? row < other : row > other;
+                if (!nearer) continue;
+                best = -1;
             }
             main_axis = fabsf(dy);
             /* Within one panel a wide button may straddle two neighbours.

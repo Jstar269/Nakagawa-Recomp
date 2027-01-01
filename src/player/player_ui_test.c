@@ -33,6 +33,10 @@ bool g_ui_test_waiting_for_package_failure;
 char g_ui_test_wait_package_failure_disc[MAX_DISC_ID_LEN];
 unsigned g_ui_test_wait_package_failure_target;
 
+/* A search is an inspecting view with at least one selectable game already
+   published. Scripts can cancel it without guessing a disk speed. */
+#define UI_TEST_SEARCH_VISIBLE (UINT64_C(1) << 63)
+
 /* A view's name is the one the frame record prints (player_ui_test_view_name),
    so every view a record can report can be waited for or asserted. */
 static bool player_ui_test_parse_views(char *names, uint64_t *mask) {
@@ -43,6 +47,11 @@ static bool player_ui_test_parse_views(char *names, uint64_t *mask) {
         char *next = strchr(name, '|');
         if (next) *next++ = '\0';
         if (!name[0]) return false;
+        if (!strcmp(name, "searching")) {
+            parsed_mask |= UI_TEST_SEARCH_VISIBLE;
+            name = next;
+            continue;
+        }
         bool found = false;
         for (int view = VIEW_LIBRARY; view <= VIEW_ONLINE_CHECK; view++) {
             if (strcmp(name, player_ui_test_view_name((PlayerView)view)) == 0) {
@@ -72,6 +81,13 @@ static uint64_t player_ui_test_get_views(const SDL_Event *event) {
 
 static uint64_t player_ui_test_view_bit(PlayerView view) {
     return (unsigned)view < 64u ? UINT64_C(1) << (unsigned)view : 0u;
+}
+
+static uint64_t player_ui_test_visible_views(const PlayerApp *app) {
+    uint64_t views = player_ui_test_view_bit(app->active_view);
+    if (app->active_view == VIEW_INSPECTING && app->collection.phase == PLAYER_COLLECTION_LOOKING &&
+        app->collection.found) views |= UI_TEST_SEARCH_VISIBLE;
+    return views;
 }
 
 bool player_ui_test_parse_positive_u64(const char *text, uint64_t *value) {
@@ -695,15 +711,19 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.timestamp = timeout;
         return 1;
     }
-    /* KEY_DOWN_TO/PAD_DOWN_TO/KEY_UP_TO=<control id>,<most presses>: one press a
+    /* KEY_DOWN_TO/PAD_DOWN_TO/KEY_UP_TO/KEY_TAB_TO=<control id>,<most presses>: one press a
        laid-out frame until that control has the focus. A new row does not change
-       the test; without the control in reach the run fails by name. */
-    if (strncmp(token, "KEY_DOWN_TO=", 12) == 0 ||
-        strncmp(token, "PAD_DOWN_TO=", 12) == 0 ||
-        strncmp(token, "KEY_UP_TO=", 10) == 0) {
-        bool pad = token[0] == 'P';
-        bool up = token[4] == 'U';
-        size_t prefix = up ? 10u : 12u;
+       the test; without the control in reach the run fails by name. Tab passes every control;
+       Down passes by one that stands beside another. */
+    static const struct { const char *prefix, *press, *name; } walks[] = {
+        {"KEY_DOWN_TO=", "KEY_DOWN", "key_down_to"},
+        {"PAD_DOWN_TO=", "PAD_DPAD_DOWN", "pad_down_to"},
+        {"KEY_UP_TO=", "KEY_UP", "key_up_to"},
+        {"KEY_TAB_TO=", "KEY_TAB", "key_tab_to"},
+    };
+    for (size_t i = 0; i < sizeof(walks) / sizeof(walks[0]); ++i) {
+        size_t prefix = strlen(walks[i].prefix);
+        if (strncmp(token, walks[i].prefix, prefix) != 0) continue;
         char *comma = strchr(token + prefix, ',');
         uint64_t id = 0, most = 0;
         if (!comma) return -1;
@@ -711,11 +731,11 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         if (!player_ui_test_parse_positive_u64(token + prefix, &id) || id > UINT32_MAX ||
             !player_ui_test_parse_positive_u64(comma + 1, &most) || most > 64u) return -1;
         event->type = SDL_EVENT_USER;
-        event->user.code = up ? PLAYER_UI_TEST_ACTION_KEY_UP_TO
-                           : pad ? PLAYER_UI_TEST_ACTION_PAD_DOWN_TO
-                                 : PLAYER_UI_TEST_ACTION_KEY_DOWN_TO;
+        event->user.code = PLAYER_UI_TEST_ACTION_WALK_TO;
         event->user.windowID = (Uint32)id;
         event->user.timestamp = most;
+        event->user.data1 = (void *)walks[i].press;
+        event->user.data2 = (void *)walks[i].name;
         return 1;
     }
     /* WAIT_DISC_CHECK=<timeout ms>: until no disc check runs or waits, and a frame drawn after
@@ -1783,7 +1803,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            "rebuild_reminder=%d rebuild_queue=%d rebuild_queue_active=%d "
            "rebuild_queue_paused=%d prompt_version=%s "
            "input_class=%s input_files=%zu next_input_class=%s next_input_files=%zu "
-           "backdrop=%d backdrop_shown=%d disc_check=%d drop_pending=%zu drop_notice=%s "
+           "backdrop=%d backdrop_shown=%d disc_check=%d drop_pending=%zu drop_notice=%s collection_skipped=%zu looking_found=%zu review_selected=%zu collection_added=%zu "
            "music=%s game_music=%s inspect_layout=%d script_step=%u presented=%d font_bytes=%zu "
            "online_play_consented=%d cover_art=%d cheats=%d achievements=%d "
            "news=%d news_count=%zu no_start_note=%d started_ms=%llu build_disc_check=%d\n",
@@ -1888,6 +1908,10 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            app->drop_count > app->drop_next ? app->drop_count - app->drop_next : (size_t)0,
            !app->drop_notice[0] ? "none"
                : strstr(app->drop_notice, "being set up") ? "busy" : "summary",
+           app->collection.phase == PLAYER_COLLECTION_REVIEW ? app->collection.skipped : (size_t)0,
+           app->collection.phase == PLAYER_COLLECTION_LOOKING ? app->collection.found : (size_t)0,
+           app->collection.phase == PLAYER_COLLECTION_REVIEW ? app->collection.selected : (size_t)0,
+           app->collection.phase == PLAYER_COLLECTION_RESULT ? app->collection.added : (size_t)0,
            player_ui_nk_music_state_name(g_ui_test_next_ui),
            player_ui_nk_snd0_state_name(g_ui_test_next_ui),
            app->dev_log.inspect_layout ? 1 : 0, script_step,
@@ -2626,9 +2650,6 @@ void player_ui_test_report_startup(const PlayerUiTest *t, const PlayerUiNk *next
         /* Whether the launcher lets the display sleep (#3750), as SDL holds it. */
         printf("[PLAYER_UI_TEST] display_may_sleep=%d\n", SDL_ScreenSaverEnabled() ? 1 : 0);
     }
-    if (t->mode && getenv("NK_UI_TEST_REPORT_COMPATIBILITY") != NULL) {
-        player_ui_nk_test_report_compatibility();
-    }
     if (t->mode && getenv("NK_UI_TEST_REPORT_VIEWS") != NULL) {
         for (int view = (int)VIEW_LIBRARY; view <= (int)VIEW_ONLINE_CHECK; ++view) {
             printf("[PLAYER_UI_TEST] view_coverage value=%d name=%s nk=%d\n", view,
@@ -2952,7 +2973,7 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         }
     }
     if (t->waiting_for_view) {
-        if (t->wait_view_mask & player_ui_test_view_bit(app->active_view)) {
+        if (t->wait_view_mask & player_ui_test_visible_views(app)) {
             printf("[PLAYER_UI_TEST] wait_view actual=%s result=PASS\n",
                    player_ui_test_view_name(app->active_view));
             t->waiting_for_view = false;
@@ -3038,6 +3059,7 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         if (app->program_check.program != PLAYER_PROGRAM_NONE && !app->removal.running &&
             !player_ui_test_build_disc_held()) t->wait_layout_frame = t->frame;
         if (t->frame > t->wait_layout_frame && g_ui_test_next_ui != NULL &&
+            !app->collection.work &&
             !(app->active_view == VIEW_ONLINE_PLAY_SERVERS && app->online_play_list_busy) &&
             !(app->active_view == VIEW_BUILD_CACHE && app->cover_art_refresh.active) &&
             !player_ui_nk_saves_job_runs(g_ui_test_next_ui) &&
@@ -3266,37 +3288,29 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
     if (next_event > 0) {
         t->script_step++;
         if (scripted_event.type == SDL_EVENT_USER &&
-            (scripted_event.user.code == PLAYER_UI_TEST_ACTION_KEY_DOWN_TO ||
-             scripted_event.user.code == PLAYER_UI_TEST_ACTION_PAD_DOWN_TO ||
-             scripted_event.user.code == PLAYER_UI_TEST_ACTION_KEY_UP_TO)) {
-            bool pad = scripted_event.user.code == PLAYER_UI_TEST_ACTION_PAD_DOWN_TO;
-            bool up = scripted_event.user.code == PLAYER_UI_TEST_ACTION_KEY_UP_TO;
+            scripted_event.user.code == PLAYER_UI_TEST_ACTION_WALK_TO) {
             uint32_t wanted = scripted_event.user.windowID;
             uint32_t focus = g_ui_test_next_ui != NULL
                 ? player_ui_nk_test_focus(g_ui_test_next_ui) : 0u;
-            if (focus != wanted && t->down_presses < scripted_event.user.timestamp) {
+            if (focus != wanted && t->walk_presses < scripted_event.user.timestamp) {
                 /* Press once, wait for a frame laid out after it and read this step again. */
                 size_t cursor = 0;
-                t->down_presses++;
+                t->walk_presses++;
                 t->event_cursor = step_start;
                 t->wait_layout_frame = t->frame;
                 t->wait_deadline = ui_test_now + 5000u;
                 t->waiting_for_layout = true;
-                (void)player_ui_test_next_event(pad ? "PAD_DPAD_DOWN" :
-                                                up ? "KEY_UP" : "KEY_DOWN",
-                                                &cursor, &scripted_event);
+                (void)player_ui_test_next_event(scripted_event.user.data1, &cursor, &scripted_event);
             } else {
                 if (focus != wanted) {
                     fprintf(stderr, "[PLAYER_UI_TEST] %s result=FAIL wanted=%u "
                                     "focus=%u presses=%u\n",
-                            pad ? "pad_down_to" : up ? "key_up_to" : "key_down_to",
-                            wanted, focus,
-                            t->down_presses);
+                            (const char *)scripted_event.user.data2, wanted, focus, t->walk_presses);
                     t->failed = true;
                     t->quit_queued = true;
                     *running = false;
                 }
-                t->down_presses = 0u;
+                t->walk_presses = 0u;
             }
         }
         if (scripted_event.type == SDL_EVENT_USER &&
@@ -3694,7 +3708,7 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_ASSERT_VIEW) {
             bool matches = (player_ui_test_get_views(&scripted_event) &
-                            player_ui_test_view_bit(app->active_view)) != 0;
+                            player_ui_test_visible_views(app)) != 0;
             printf("[PLAYER_UI_TEST] assert_view result=%s actual=%s\n",
                    matches ? "PASS" : "FAIL",
                    player_ui_test_view_name(app->active_view));
@@ -4001,7 +4015,7 @@ static const char *player_ui_test_drawn_text(uint64_t *out_hash) {
     return player_ui_test_drawn_text_of(0u, out_hash);
 }
 
-/* #4546: what the main Settings page says about the row the player is at, each time it changes. */
+/* #4546: every setting now has its explanation beside it. Read the rendered section. */
 static void player_ui_test_report_settings_help(const PlayerApp *app) {
     static uint64_t last_hash;
     uint64_t hash;
@@ -4009,7 +4023,7 @@ static void player_ui_test_report_settings_help(const PlayerApp *app) {
         last_hash = 0u;
         return;
     }
-    const char *text = player_ui_test_drawn_text_of(PLAYER_UI_ID_SETTINGS_HELP, &hash);
+    const char *text = player_ui_test_drawn_text(&hash);
     if (hash == last_hash) return;
     last_hash = hash;
     printf("[PLAYER_UI_TEST] settings_help text=%s\n", text);

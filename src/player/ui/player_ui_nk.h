@@ -114,6 +114,7 @@ typedef enum {
     PLAYER_UI_ACTION_NONE = 0,
     PLAYER_UI_ACTION_OPEN_TITLE,
     PLAYER_UI_ACTION_ADD_DISC,
+    PLAYER_UI_ACTION_COLLECTION,
     PLAYER_UI_ACTION_PAGE_PREVIOUS,
     PLAYER_UI_ACTION_PAGE_NEXT,
     PLAYER_UI_ACTION_BACK,
@@ -146,6 +147,7 @@ typedef enum {
     PLAYER_UI_ACTION_STALL_STOP_GAME,
     PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER, /* fix a package-build preflight blocker */
     PLAYER_UI_ACTION_DISC,             /* a game-found card control; .primary carries the op */
+    PLAYER_UI_ACTION_SETTINGS_SECTION, /* .choice_index names the section, .title_index a search hit to focus */
     PLAYER_UI_ACTION_SETTINGS,         /* a Settings control; .primary carries the op */
     PLAYER_UI_ACTION_CONTROLLER,       /* a controller settings control; .primary carries the
                                           op, .title_index the PSP control it rebinds */
@@ -164,6 +166,18 @@ typedef enum {
                                           Authentic, Enhanced, Ace (#2055) */
     PLAYER_UI_ACTION_OPEN_PLAY_OPTIONS, /* the title page's Enhanced options: Settings >
                                            Enhanced for that game */
+    PLAYER_UI_ACTION_GAME_PAGE,
+    PLAYER_UI_ACTION_GAME_PICTURE,
+    PLAYER_UI_ACTION_GAME_HASH,
+    PLAYER_UI_ACTION_GAME_CANCEL_HASH,
+    PLAYER_UI_ACTION_GAME_COPY_HASH,
+    PLAYER_UI_ACTION_GAME_RESET_TIME,
+    PLAYER_UI_ACTION_ANDROID_NOTE_TOGGLE,
+    PLAYER_UI_ACTION_LIBRARY_NOTICE,
+    PLAYER_UI_ACTION_LIBRARY_VIEW,
+    PLAYER_UI_ACTION_LIBRARY_MENU,
+    PLAYER_UI_ACTION_LIBRARY_FILTER,
+    PLAYER_UI_ACTION_LIBRARY_SHOW,
     PLAYER_UI_ACTION_CYCLE_SORT,        /* the library's next sort */
     PLAYER_UI_ACTION_FIND_OPEN,         /* open the library's find box */
     PLAYER_UI_ACTION_FIND_KEY,          /* the find box's keyboard: title_index is
@@ -224,9 +238,11 @@ typedef enum {
 typedef enum {
     PLAYER_UI_CHEATS_NONE = 0,
     PLAYER_UI_CHEATS_SWITCH,         /* the Cheats setting, on or off */
-    PLAYER_UI_CHEATS_PREVIOUS,       /* the list's previous page */
-    PLAYER_UI_CHEATS_NEXT,           /* the list's next page */
-    PLAYER_UI_CHEATS_ROW_BASE = 0x100 /* + the cheat's row: turn it on or off */
+    PLAYER_UI_CHEATS_SEARCH,
+    PLAYER_UI_CHEATS_ALL_OFF,
+    PLAYER_UI_CHEATS_CLEAR,
+    PLAYER_UI_CHEATS_ROW_BASE = 0x100,  /* + file index */
+    PLAYER_UI_CHEATS_INFO_BASE = 0x1100 /* + position in the filtered list */
 } PlayerUiCheatsOp;
 
 /* What a build queue control asks for (PLAYER_UI_ACTION_QUEUE). main.c runs
@@ -305,6 +321,7 @@ typedef struct {
     bool ra_password_mode;  /* its password: shown as one '*' per character, no count */
     bool local_play_mode;   /* with server_mode: Local play's host address (#4085) */
     bool steam_key_mode;    /* the SteamGridDB API key (#2810): shown as stars, no count */
+    bool cheat_search;
     bool steam_text_mode;   /* the text Find artwork searches for */
     UiKeyboard *keyboard;   /* what is typed, its cap and filter, and the letter case */
     const char *current;    /* the nickname or server in use, shown while nothing is typed */
@@ -355,6 +372,8 @@ typedef enum {
     PLAYER_UI_REBUILD_HIDE_BANNER,   /* the banner's Hide: for this session */
     PLAYER_UI_REBUILD_NOW,           /* the launch reminder's Rebuild now */
     PLAYER_UI_REBUILD_PLAY_ANYWAY,   /* the launch reminder's Play anyway */
+    PLAYER_UI_REMOVE_PREVIOUS,
+    PLAYER_UI_GO_BACK,
     PLAYER_UI_REBUILD_TITLE          /* the title page's Rebuild (.title_index) */
 } PlayerUiRebuildOp;
 
@@ -402,9 +421,8 @@ typedef struct {
     const char *disc_id;
     const char *library_status;
     const char *library_status_detail;
-    /* What to expect on this PC, in plain words, and the known issues as one
-       sentence (empty when there are none) (#1297). NULL words, no known issues and no tier:
-       nothing is known about the game, and its page has no What to expect card (#4320). */
+    /* The record still distinguishes a known game from an untested one.
+       Its hand-written report is not displayed. */
     const char *compatibility_expect;
     const char *compatibility_known_issues;
     /* The docs/COMPATIBILITY.md category, for the developer view only: NULL
@@ -516,6 +534,11 @@ typedef struct {
        button doesn't say it at any width. Last, as above. */
     bool with_cheats;
     bool with_mods;
+    const struct NkUiImage *grey;
+    const char *last_played;
+    bool setting_up;
+    int setup_percent;
+    bool own_settings;
 } PlayerUiTitle;
 
 /* The adapter and state share this decision. When the on-device builder
@@ -534,11 +557,22 @@ void player_ui_title_inbox(PlayerUiTitle *title, NkInboxCopy copy);
 void player_ui_package_action(PlayerUiTitle *title, bool can_build, NkRuntimePackageStatus status,
                               bool import_ready, bool blocked);
 
+typedef enum {
+    PLAYER_UI_SHOW_ALL, PLAYER_UI_SHOW_READY, PLAYER_UI_SHOW_SETUP, PLAYER_UI_SHOW_ACE,
+    PLAYER_UI_SHOW_COUNT
+} PlayerUiFilter;
+
+bool player_ui_library_matches(const PlayerUiTitle *game, PlayerUiFilter filter);
+
 typedef struct {
     const PlayerUiTitle *titles;
     size_t title_count;
     size_t page_index;
     size_t page_size;
+    size_t first_visible; /* first without the icon cache's extra rows */
+    const struct NkUiImage *backdrop;
+    bool backdrop_shown;
+    const struct NkUiImage *moving_icon; /* selected_index only */
     size_t columns;
     float card_height; /* zero for the roomy grid */
     size_t selected_index;
@@ -555,7 +589,7 @@ typedef struct {
     /* The sort on the SORT button ("Recently played"), or NULL for no button. */
     const char *sort_label;
     /* The find box is open: the grid holds the games that match find_query (the
-       host filters `grid`), the add card and the demos are left out, and the
+       host filters `grid`), demos are left out, and the
        box and its on-screen keyboard sit above the grid. game_total is the
        number of games, for "3 of 40 titles". The box's keys are the shared
        on-screen keyboard (#2206): it edits find_keyboard's text, which is
@@ -569,6 +603,7 @@ typedef struct {
     /* Why no saved games are listed although a library file exists (a newer
        Nakagawa wrote it, and it is kept as it is), or NULL. */
     const char *library_notice;
+    size_t notice_index, notice_count; /* one message at a time, Next cycles through them */
     /* A picked file being copied (#4917): its line, drawn with Cancel; NULL when none is. */
     const char *import_line;
     /* Games an older Nakagawa built: "3 games were built by an older
@@ -578,11 +613,10 @@ typedef struct {
     bool rebuild_notice_offers_all;
     /* Games wait in the build queue: the line offers Queue, which opens it. */
     bool rebuild_notice_offers_queue;
-    /* The art rest (#1299 launcher work): the picture of the game whose card focus
-       has rested on, drawn behind the library while `backdrop_shown`, and still
-       passed while it fades out after focus moves on. NULL draws nothing. */
-    const struct NkUiImage *backdrop;
-    bool backdrop_shown;
+    bool performance, list, menu, filters;
+    int icon_size; /* 0 large, 1 medium, 2 small */
+    PlayerUiFilter filter;
+    size_t first, visible; /* bounded art and layout window, in grid order */
     /* Disc verification: "Checking disc image: 40%" with Cancel while an added
        image is hashed, or a check that could not finish with Hide. NULL draws
        nothing. */
@@ -722,6 +756,33 @@ typedef enum {
 } PlayerUiDiscOp;
 
 #define PLAYER_UI_DISC_CHECKS 10u
+
+typedef enum {
+    PLAYER_UI_COLLECTION_CLOSE, PLAYER_UI_COLLECTION_FOLDER, PLAYER_UI_COLLECTION_FILES,
+    PLAYER_UI_COLLECTION_AGAIN, PLAYER_UI_COLLECTION_TICK, PLAYER_UI_COLLECTION_ADD,
+    PLAYER_UI_COLLECTION_SETUP, PLAYER_UI_COLLECTION_DETAILS, PLAYER_UI_COLLECTION_PREV,
+    PLAYER_UI_COLLECTION_NEXT, PLAYER_UI_COLLECTION_PENDING, PLAYER_UI_COLLECTION_PICK_SETUP
+} PlayerUiCollectionOp;
+
+#define PLAYER_UI_COLLECTION_ROWS 6u
+typedef struct {
+    const char *title, *file, *reason;
+    const struct NkUiImage *icon;
+    bool ticked;
+    size_t index;
+} PlayerUiCollectionRow;
+
+typedef struct {
+    const char *line, *button;
+    bool choose, again, pending, looking, saving, result, can_setup, selected;
+    bool previous, next, details, has_details;
+    bool performance, drop_hint, summary;
+    size_t count;
+    PlayerUiCollectionRow rows[PLAYER_UI_COLLECTION_ROWS];
+    float width, height;
+} PlayerUiCollectionModel;
+
+PlayerUiAction player_ui_screen_collection(NkUi *ui, const PlayerUiCollectionModel *model);
 
 typedef struct {
     PlayerUiDiscKind kind;
@@ -889,7 +950,8 @@ typedef enum {
     PLAYER_UI_SETTINGS_CYCLE_INTERFACE_SIZE, /* Automatic, 100, 125, 150, 200% */
     PLAYER_UI_SETTINGS_CYCLE_HIGH_CONTRAST,  /* Automatic, On, Off */
     PLAYER_UI_SETTINGS_LANGUAGE,
-    PLAYER_UI_SETTINGS_CYCLE_TEXT_SIZE,      /* Standard, Large, Larger (100, 125, 150%) */
+    PLAYER_UI_SETTINGS_CYCLE_TEXT_SIZE,      /* Standard through Largest (100, 125, 150, 200%) */
+    PLAYER_UI_SETTINGS_CYCLE_ICON_SIZE,
     PLAYER_UI_SETTINGS_CYCLE_LAUNCHER_THEME, /* the next theme offered (launcher_themes.h) */
     PLAYER_UI_SETTINGS_OPEN_ACE,             /* Settings > Enhanced, the library's page */
     PLAYER_UI_SETTINGS_CYCLE_PRESET,         /* the graphics preset (#2150): the next one, or
@@ -981,6 +1043,7 @@ typedef enum {
     PLAYER_UI_SETTINGS_OPEN_DOC_LICENSE,         /* notices: open bundled LICENSE in-app (#4642) */
     PLAYER_UI_SETTINGS_OPEN_DOC_NOTICE,          /* notices: open bundled NOTICE.md in-app */
     PLAYER_UI_SETTINGS_OPEN_DOC_CREDITS,         /* notices: open bundled CREDITS.md in-app */
+    PLAYER_UI_SETTINGS_TOGGLE_MOVING_ICONS,
     PLAYER_UI_SETTINGS_TOGGLE_CROSS_PLAY         /* Play with PSP and PPSSPP players (#4952) */
 } PlayerUiSettingsOp;
 
@@ -1044,6 +1107,7 @@ typedef struct {
     bool stored_on;             /* the library switch, even when another option overrides it */
     bool inherited;             /* this title follows the library value */
     bool disabled;              /* shown, dimmed and inert: it cannot apply as the page stands */
+    bool needs_update;
     const char *disabled_reason;
     const char *tag;            /* a condition tag ("Ace only"), or NULL */
     bool experimental;          /* an Experimental part: "Experimental" tag beside the name */
@@ -1086,7 +1150,16 @@ typedef enum {
     PLAYER_UI_UPDATE_FAILED
 } PlayerUiUpdateStep;
 
+typedef enum {
+    PLAYER_UI_GAMES, PLAYER_UI_CONTROLS, PLAYER_UI_LIBRARY, PLAYER_UI_SOUND,
+    PLAYER_UI_ACCESS, PLAYER_UI_SAVES, PLAYER_UI_CONNECTIONS, PLAYER_UI_DEVICE,
+    PLAYER_UI_DISPLAY, PLAYER_UI_SECTIONS
+} PlayerUiSection;
+
 typedef struct {
+    PlayerUiSection section;
+    UiKeyboard *search;
+    UiKeyboardPaste search_paste;
     PlayerUiSettingsPage page;
     /* Main page: the current value of each control, in words */
     const char *resolution;         /* "2x (960x544)" */
@@ -1101,6 +1174,7 @@ typedef struct {
     bool gpu_startup_check;
     bool fullscreen;
     int volume;                     /* 0-100 */
+    bool moving_icons;
     bool ui_sounds;
     /* Launcher music (#2207): the setting, the row's words ("Off", "On", or what
        stops it: "On: file missing") and its own level, 0-100 */
@@ -1124,6 +1198,7 @@ typedef struct {
        is in effect, and what Automatic follows now */
     const char *interface_size;         /* "Automatic" or "125%" */
     const char *text_size;              /* "Standard", "Large" or "Larger" */
+    int icon_size;
     const char *high_contrast_choice;   /* "Automatic", "On" or "Off" */
     const char *reduce_motion_choice;
     bool high_contrast;                 /* in effect */
@@ -1139,6 +1214,7 @@ typedef struct {
        above its tabs; the active tab lists its options, and one panel describes the focused
        one. The page is the library's, or one title's when enhanced_title is set. */
     bool enhanced_library_on;       /* the library's default is Enhanced */
+    const NkUiImage *enhanced_icon;
     const char *enhanced_title;     /* the game's name on its own page; NULL for the library */
     const char *enhanced_mode;      /* "Enhanced", "Ace", "Library (Authentic)" */
     const char *enhanced_mode_sentence;
@@ -1541,6 +1617,7 @@ typedef struct {
     bool aim_no_buttons;            /* and none is chosen yet: the mouse does nothing */
     /* The second stick (#1791): the controller buttons' button that opens its page, and on the
        page each direction's button, up, down, left and right, and its two points */
+    bool second_unavailable;
     const char *second_stick;       /* "Second stick: Off" */
     bool second_stick_left;         /* the second stick is the controller's left one */
     bool second_stick_for_mouse;    /* opened from the mouse aiming settings */
@@ -1688,6 +1765,14 @@ typedef struct {
     const struct NkUiImage *badge;
 } PlayerUiAchievementRow;
 
+/* The detail sheet also serves direct links to recovery and package checks. */
+typedef enum {
+    PLAYER_UI_GAME_DETAILS, PLAYER_UI_GAME_HOME, PLAYER_UI_GAME_OPTIONS,
+    PLAYER_UI_GAME_PICTURES, PLAYER_UI_GAME_ACHIEVEMENTS, PLAYER_UI_GAME_COPY,
+    PLAYER_UI_GAME_DEVICES, PLAYER_UI_GAME_ANDROID_NOTE, PLAYER_UI_GAME_MENU,
+    PLAYER_UI_GAME_PAGE_COUNT
+} PlayerUiGamePage;
+
 typedef struct {
     bool pending;
     bool pressed; /* Play was pressed while the game's build is checked */
@@ -1696,6 +1781,20 @@ typedef struct {
 
 typedef struct {
     const PlayerUiTitle *title;
+    const struct NkUiImage *moving_icon;
+    PlayerUiGamePage page;
+    const char *disc_version;
+    int disc_number; /* zero unless both discs are in the library */
+    size_t other_disc;
+    const char *copy_label;
+    uint64_t played_ms;
+    const char *built_with, *image_path, *image_size, *save_size;
+    const char *sha256, *copy_note;
+    bool hashing, measuring, confirm_time, time_locked;
+    int hash_percent;
+    bool performance, music;
+    bool skip_android_note, remember_android;
+    size_t picture_index;
     PlayerUiTitleFocus *primary_focus;
     const char *inbox_folder; /* The destination for a missing package. */
     bool inbox_folder_shown;  /* Developer mode: the page draws that path (#5509). */
@@ -1758,6 +1857,11 @@ typedef struct {
     /* Cheats (#2639) is offered: one of the user's own games with a disc ID, never a showcase
        demo. The button's words say how many cheats a start applies while the Cheats setting
        is on ("Cheats (2 on)"); NULL reads "Cheats". */
+    unsigned missing_features;
+    const char *builder;
+    char previous_size[48];
+    bool remove_previous;
+    bool go_back;
     bool cheats_shown;
     const char *cheats_label;
     bool learning, play_offer;
@@ -1785,6 +1889,8 @@ typedef struct {
     /* The game has a compatibility record and its rating is Won't boot. An unrecorded game
        can show that tier from its status alone, which nobody has tried (#5355). */
     bool recorded_no_start;
+    const char *device_result;
+    const char *earlier_run;
     const char *document_name;
     bool vulkan_missing;    /* PlayerApp.vulkan_missing: the page says no game runs here yet */
 } PlayerUiTitleModel;
@@ -1813,6 +1919,13 @@ enum {
     PLAYER_UI_ID_LIBRARY_FIND = 0x1007u,          /* FIND in the heading */
     PLAYER_UI_ID_LIBRARY_FIND_DONE = 0x1008u,     /* the find box keyboard's Done */
     PLAYER_UI_ID_LIBRARY_FIND_CANCEL = 0x1009u,   /* and its Cancel */
+    PLAYER_UI_ID_LIBRARY_VIEW = 0x100Au,
+    PLAYER_UI_ID_LIBRARY_PLAY = 0x100Bu,
+    PLAYER_UI_ID_LIBRARY_OPEN = 0x100Cu,
+    PLAYER_UI_ID_LIBRARY_MENU = 0x100Du,
+    PLAYER_UI_ID_LIBRARY_NOTICE = 0x100Fu,
+    PLAYER_UI_ID_LIBRARY_FILTER = 0x100Eu,
+    PLAYER_UI_ID_LIBRARY_SHOW = 0x1010u, /* + PlayerUiFilter */
     PLAYER_UI_ID_LIBRARY_FIND_KEY_BASE = 0x1080u, /* + the key's place: UI_KEYBOARD_KEY_COUNT */
     PLAYER_UI_ID_BUILD_ACTION = 0x4001u,
     PLAYER_UI_ID_JOB_KEEP = 0x4002u,
@@ -1907,6 +2020,23 @@ enum {
     PLAYER_UI_ID_TITLE_PLAY_ONLINE = 0x2031u,       /* Play online (#5842) */
     PLAYER_UI_ID_TITLE_PLAY_INSTALLED = 0x2032u,
     PLAYER_UI_ID_TITLE_INBOX_REPLACE = 0x2030u,     /* the inbox notice's Replace and play (#4498) */
+    PLAYER_UI_ID_GAME_PREVIOUS = 0x204du,
+    PLAYER_UI_ID_GAME_GO_BACK = 0x204eu,
+    PLAYER_UI_ID_GAME_OPTIONS = 0x2040u,
+    PLAYER_UI_ID_GAME_DISC = 0x204cu,
+    PLAYER_UI_ID_GAME_DETAILS = 0x2041u,
+    PLAYER_UI_ID_GAME_COPY = 0x2042u,
+    PLAYER_UI_ID_GAME_PICTURES = 0x2043u,
+    PLAYER_UI_ID_GAME_ACHIEVEMENTS = 0x2044u,
+    PLAYER_UI_ID_GAME_CONTROLS = 0x2045u,
+    PLAYER_UI_ID_GAME_MUSIC = 0x2046u,
+    PLAYER_UI_ID_GAME_NEXT = 0x2047u,
+    PLAYER_UI_ID_DEVICE_ANDROID = 0x2048u,
+    PLAYER_UI_ID_DEVICE_REMEMBER = 0x2049u,
+    PLAYER_UI_ID_DEVICE_CONTINUE = 0x204au,
+    PLAYER_UI_ID_DEVICE_SHOW = 0x204bu,
+    PLAYER_UI_ID_GAME_HASH = 0x204fu,
+    PLAYER_UI_ID_GAME_RESET_TIME = 0x2050u,
     PLAYER_UI_ID_ANDROID_CHOOSE = 0x4481u,
     PLAYER_UI_ID_ANDROID_BUILD = 0x4482u,
     PLAYER_UI_ID_ANDROID_BACK = 0x4483u,
@@ -1917,9 +2047,11 @@ enum {
     PLAYER_UI_ID_TITLE_CHEATS = 0x2023u,            /* Cheats (#2639) */
     PLAYER_UI_ID_CHEATS_SWITCH = 0x4461u,           /* the panel's Cheats: On / Off */
     PLAYER_UI_ID_CHEATS_BACK = 0x4462u,
-    PLAYER_UI_ID_CHEATS_PREVIOUS = 0x4463u,
-    PLAYER_UI_ID_CHEATS_NEXT = 0x4464u,
-    PLAYER_UI_ID_CHEATS_ROW_BASE = 0x4470u,         /* + the cheat's row on this page */
+    PLAYER_UI_ID_CHEATS_SEARCH = 0x4463u,
+    PLAYER_UI_ID_CHEATS_ALL_OFF = 0x4464u,
+    PLAYER_UI_ID_CHEATS_CLEAR = 0x4465u,
+    PLAYER_UI_ID_CHEATS_ROW_BASE = 0x12000u,       /* + file index */
+    PLAYER_UI_ID_CHEATS_INFO_BASE = 0x11000u,
     PLAYER_UI_ID_TAB_LIBRARY = 0x0F01u,
     PLAYER_UI_ID_TAB_ABOUT = 0x0F02u,
     PLAYER_UI_ID_TAB_SETTINGS = 0x0F03u,
@@ -1932,13 +2064,21 @@ enum {
     PLAYER_UI_ID_LOVE_ALL_BACK = 0x3003u,          /* Love All's Back */
     PLAYER_UI_ID_ABOUT_NEWS_REFRESH = 0x3004u,
     PLAYER_UI_ID_ABOUT_NEWS_LINK_BASE = 0x3005u,    /* + the visible item's index (0 to 2) */
+    PLAYER_UI_ID_ABOUT_BACK = 0x3009u,
     PLAYER_UI_ID_SETTINGS_LAUNCHER_THEME = 0x4512u, /* Accessibility: the launcher theme */
+    PLAYER_UI_ID_SETTINGS_ICON_SIZE = 0x45F6u,
     PLAYER_UI_ID_DISC_PRIMARY = 0x4801u,
     PLAYER_UI_ID_DISC_SECOND = 0x4802u,
     PLAYER_UI_ID_DISC_OPEN_FOLDER = 0x4803u,
     PLAYER_UI_ID_DISC_CHOOSE_FILES = 0x4805u,
     PLAYER_UI_ID_IMPORT_CANCEL = 0x4804u,            /* Cancel copying, on every page (#4917) */
     PLAYER_UI_ID_DISC_VERIFY_BASE = 0x4900u,         /* reserved: disc verification's controls */
+    PLAYER_UI_ID_SETTINGS_SECTION = 0x4740u,
+    PLAYER_UI_ID_SETTINGS_DISPLAY = 0x4750u,
+    PLAYER_UI_ID_SETTINGS_ENHANCED = 0x4751u,
+    PLAYER_UI_ID_SETTINGS_SECTIONS = 0x4752u,
+    PLAYER_UI_ID_SETTINGS_SEARCH = 0x4753u,
+    PLAYER_UI_ID_SETTINGS_RESULTS = 0x4754u,
     PLAYER_UI_ID_SETTINGS_RESOLUTION = 0x4501u,
     PLAYER_UI_ID_SETTINGS_PACING = 0x4502u,           /* Frame pacing, on Enhanced's Motion tab */
     PLAYER_UI_ID_SETTINGS_VSYNC = 0x4503u,
@@ -1965,6 +2105,7 @@ enum {
     PLAYER_UI_ID_SETTINGS_BUILD_CACHE = 0x451Au,
     PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES = 0x451Bu,
     PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES = 0x451Cu,
+    PLAYER_UI_ID_SETTINGS_MOVING_ICONS = 0x45F7u,
     PLAYER_UI_ID_SETTINGS_FONTS = 0x451Du,
     PLAYER_UI_ID_SETTINGS_IMPORT_FONTS = 0x451Eu,
     PLAYER_UI_ID_SETTINGS_REMOVE_FONTS = 0x451Fu,
@@ -2151,13 +2292,15 @@ enum {
 };
 
 /* The shared id families (nk_ui.h's id scheme): each holds every id made from it. */
+#define PLAYER_UI_ID_LIBRARY_SHOW_SPAN 4u /* PlayerUiFilter */
 #define PLAYER_UI_ID_LIBRARY_FIND_KEY_BASE_SPAN 0x40u  /* UI_KEYBOARD_KEY_COUNT */
 #define PLAYER_UI_ID_SAVES_RESTORE_BASE_SPAN 0x08u     /* a page of backups */
 #define PLAYER_UI_ID_SAVES_ASIDE_BASE_SPAN 0x04u       /* PLAYER_UI_SAVES_UNIT_CAP */
 #define PLAYER_UI_ID_STEAM_ACCOUNT_BASE_SPAN 0x10u     /* NK_STEAM_ACCOUNT_CAP */
 #define PLAYER_UI_ID_STEAM_ART_KIND_BASE_SPAN 0x08u    /* PLAYER_UI_STEAM_ART_KINDS */
 #define PLAYER_UI_ID_STEAM_ART_ROW_BASE_SPAN 0x10u     /* NK_STEAM_ART_PICTURES_MAX */
-#define PLAYER_UI_ID_CHEATS_ROW_BASE_SPAN 0x10u        /* a page of cheats */
+#define PLAYER_UI_ID_CHEATS_ROW_BASE_SPAN 0x1000u      /* NK_CHEATS_MAX_CHEATS */
+#define PLAYER_UI_ID_CHEATS_INFO_BASE_SPAN 0x1000u
 #define PLAYER_UI_ID_QUEUE_UP_BASE_SPAN 0x10u          /* a page of the build queue */
 #define PLAYER_UI_ID_QUEUE_DOWN_BASE_SPAN 0x10u
 #define PLAYER_UI_ID_QUEUE_REMOVE_BASE_SPAN 0x10u
@@ -2193,6 +2336,7 @@ enum {
    range, the rest in the second (player_ui_nk.c checks that both hold every row). */
 #define PLAYER_UI_ENHANCED_FIRST_IDS 13u
 #define PLAYER_UI_ENHANCED_MORE_IDS 32u
+#define PLAYER_UI_ID_SETTINGS_SECTION_SPAN 8u
 #define PLAYER_UI_ID_SETTINGS_ENHANCED_PART_SPAN PLAYER_UI_ENHANCED_FIRST_IDS
 #define PLAYER_UI_ID_SETTINGS_ENHANCED_PART_MORE_SPAN PLAYER_UI_ENHANCED_MORE_IDS
 #define PLAYER_UI_ID_ENHANCED_PART(part)                                                     \
@@ -2226,11 +2370,8 @@ bool nk_ui_route_is_question(PlayerUiRoute route);
 void nk_ui_router_set_focus(NkUiRouter *router, NkUiId id);
 NkUiId nk_ui_router_take_focus_restore(NkUiRouter *router);
 
-/* Library grid for a logical window size: the number of columns that fit at the
-   minimum tile width, and the number of grid slots (titles plus the add card)
-   one page shows. */
-/* The page size while the find box and its keyboard take the room of TEST THIS
-   PC. */
+/* Page keys and Performance mode use the same number of rows and
+   columns as the visible shelf. Find also reserves its keyboard. */
 size_t player_ui_library_page_size_finding(float logical_width, float logical_height,
                                            size_t *columns_out);
 size_t player_ui_library_page_size(float logical_width, float logical_height,
@@ -2248,6 +2389,7 @@ bool player_ui_compact(int form, float width_dp, float height_dp);
    above are 1, the design text size. A larger text size widens the narrowest
    card and makes cards, the heading row and TEST THIS DEVICE taller, so a page
    holds fewer cards. `finding` is the find box's page; it ignores demo_count. */
+void player_ui_library_window(NkUi *ui, PlayerUiLibraryModel *model, bool jump);
 size_t player_ui_library_grid_size(float width, float height, bool finding, size_t demos,
                                    float text_scale, bool compact, size_t *columns, float *card_height);
 size_t player_ui_library_page_size_at(float logical_width, float logical_height,
@@ -2260,6 +2402,9 @@ size_t player_ui_library_demo_count(const PlayerUiTitle *titles, size_t count);
    title at a position, and the position of a title. A position or index with
    no match gives model->title_count. */
 size_t player_ui_library_grid_count(const PlayerUiLibraryModel *model);
+int player_ui_other_disc(const NkGameEntry *games, size_t count, size_t index);
+size_t player_ui_library_group(const NkGameEntry *games, size_t count, const bool *matches,
+                               size_t *grid, size_t *total);
 size_t player_ui_library_grid_title(const PlayerUiLibraryModel *model, size_t position);
 size_t player_ui_library_grid_position(const PlayerUiLibraryModel *model, size_t index);
 /* The right edge of the library page, its body and the empty library's card by the last
@@ -2291,7 +2436,7 @@ PlayerOpening player_ui_start(bool direct, bool named, bool window, bool games, 
 bool player_ui_skip_start(PlayerOpening *opening);
 void player_ui_opening_frame(PlayerOpening *opening, NkUi *ui, NkUiScale scale, double now,
                              bool reduce, int destination);
-PlayerUiAction player_ui_screen_welcome(NkUi *ui, float w, float h, bool start,
+PlayerUiAction player_ui_screen_welcome(NkUi *ui, float w, float h, bool start, bool performance,
                                         const PlayerUiTitle *titles, size_t count);
 /* Which of the setup's chips (GAME is 0, PLAY the last) a wizard step belongs to. */
 int player_ui_wizard_chip(int step);
@@ -2583,19 +2728,15 @@ PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *mo
    again on the NDK screen, Back while it builds (never Stop build), Build otherwise. */
 NkUiId player_ui_android_focus_for(PlayerUiAndroidStage stage);
 
-/* Cheats (#2639): the cheats of the file a launch reads for the game, a page at a time, each
-   with its state in a word and Turn on or Turn off, under the Cheats setting's own switch. A
-   cheat that cannot run says so in its state and gives the reason under its name, by the
-   file's line (in words, never by colour alone); its Turn on is off. `note` says what a
-   launch will apply; `problem` is a warning about the file or the saved choices; `status` is
-   why the last change was refused. */
-#define PLAYER_UI_CHEATS_ROW_CAP 4u
+/* Cheats (#2639). Search changes the order on screen, never a choice's file index. */
 typedef struct {
-    const char *name;           /* the cheat's name, as its file gives it */
-    const char *state;          /* "On", "Off", "Cannot run" or "On, cannot run" */
-    const char *reason;         /* why it cannot run, with the file's line; NULL when it can */
-    bool on;                    /* an enabled cheat can always be turned off */
-    bool can_turn_on;           /* false: it cannot run, so Turn on is off */
+    const char *name;
+    const char *note;
+    const char *reason;
+    uint32_t refused_line;
+    uint32_t max_bytes;
+    uint16_t index;
+    bool on;
 } PlayerUiCheatsRow;
 
 typedef struct {
@@ -2606,10 +2747,11 @@ typedef struct {
     const char *note;           /* what a launch applies */
     PlayerUiNoteKind note_kind;
     const char *problem;        /* the file or the saved choices cannot be used, or NULL */
-    const PlayerUiCheatsRow *rows;  /* this page of cheats, in file order */
-    size_t row_count;           /* up to PLAYER_UI_CHEATS_ROW_CAP */
-    size_t first_row;           /* the page's first cheat, from 0 */
-    size_t total;               /* cheats in the list */
+    const PlayerUiCheatsRow *rows;  /* matches in file order */
+    size_t row_count;
+    size_t total;
+    const char *query;
+    size_t details;             /* one-based match, or zero for the list */
     const char *status;         /* why the last change was refused, or NULL */
     PlayerUiNoteKind status_kind;
     float logical_width;
@@ -2668,6 +2810,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
 PlayerUiAction player_ui_screen_about(NkUi *ui,
                                       const PlayerUiAboutModel *model);
 PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model);
+NkUiId player_ui_section_first(PlayerUiSection section);
 PlayerUiAction player_ui_screen_settings(NkUi *ui, const PlayerUiSettingsModel *model);
 /* Frees the in-app document viewer's wrapped rows when the UI's screen cache holds them;
    another screen's cache stays (#5031). */
@@ -2713,20 +2856,13 @@ size_t player_ui_sign_in_password_chars(const PlayerUiSignInForm *form);
    a disc ID can hold, so nothing but control characters is refused. */
 bool player_ui_find_accepts(uint32_t codepoint, void *user);
 
-/* The top bar every launcher screen draws: LIBRARY, ABOUT and SETTINGS tabs,
-   focusable and switched with L / R. Returns the action for a tab the user
-   chose this frame (OPEN_LIBRARY, OPEN_ABOUT or OPEN_SETTINGS; the menu
-   prompt, Start or F1, also opens Settings), else NONE. `active` is the route
-   shown, or PLAYER_UI_ROUTE_SETTINGS on the Settings page. */
-PlayerUiActionKind player_ui_top_bar(NkUi *ui, NkUiId id, PlayerUiRoute active);
-
 /* The launcher's display settings, as every frame hands them to the design
    system. */
 typedef struct {
     bool reduce_motion;        /* hold the waves on one frame, and every pulse and sweep */
     bool high_contrast_focus;  /* the white ring between black keylines */
     int interface_size_pct;    /* NkUiViewport.ui_scale_pct: 0 follows the display */
-    int text_size_pct;         /* NkUiViewport.text_size_pct: 100, 125 or 150 (0 is 100) */
+    int text_size_pct;         /* NkUiViewport.text_size_pct: 100, 125, 150 or 200 (0 is 100) */
     bool touch;                /* NkUiPrefs.touch: the last press was a touch */
     bool confirm_east;         /* NkUiPrefs.confirm_east: a pad's east button confirms */
 } PlayerUiDisplay;
@@ -2861,6 +2997,7 @@ bool player_ui_nk_queue_open(const PlayerUiNk *player);
 bool player_ui_nk_confirm_choice_focused(const PlayerUiNk *player);
 /* True when the next UI shows the Library at the bottom of its stack (Esc
    there asks to quit, as in the existing UI). */
+bool player_ui_nk_settings_back(PlayerUiNk *player);
 bool player_ui_nk_at_library_root(const PlayerUiNk *player);
 /* True when the latest frame drew About and its route is still current. */
 bool player_ui_nk_about_open(const PlayerUiNk *player);
@@ -2942,8 +3079,6 @@ size_t player_ui_nk_test_font_bytes(const PlayerUiNk *player);
 /* Test only: the last drawn frame's draw list as nk_ui_dump writes it, so a run can
    read the text the page showed (#4583). */
 size_t player_ui_nk_test_dump(const PlayerUiNk *player, char *out, size_t cap);
-/* Test only: print each compatibility record's category tier and tier. */
-void player_ui_nk_test_report_compatibility(void);
 /* Test only: SDL refuses to present the next `count` frames drawn; 0 ends the refusals. */
 void player_ui_nk_test_fail_presents(unsigned count);
 #endif

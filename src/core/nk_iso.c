@@ -74,7 +74,6 @@ _Static_assert(NK_ISO_LOOKUP_MAX_PATH_BYTES >= NK_ISO_MODULE_TREE_MAX_PATH_BYTES
                "a lookup must accept every path the module walk builds");
 _Static_assert(NK_ISO_LOOKUP_MAX_PATH_BYTES > NK_ISO_MAX_DEPTH * 223u,
                "a lookup must accept every path of NK_ISO_MAX_DEPTH components");
-#define NK_ISO_MAX_SFO_BYTES (64u * 1024u)
 #define NK_ISO_MAX_EXECUTABLE_BYTES (512u * 1024u * 1024u)
 
 /* SFO Header Magic: \x00PSF */
@@ -125,6 +124,10 @@ struct NkIsoReader {
     uint16_t volume_sequence;
     char volume_id[33];
     uint64_t directory_bytes_read;
+#ifndef NK_ISO_NO_PLAYER_EXTRAS
+    NkIsoReadAt read_at;
+    void *context;
+#endif
 };
 
 const char *nk_iso_reader_volume_id(const NkIsoReader *reader) {
@@ -158,6 +161,46 @@ static bool nk_iso_pvd_root_extent(const uint8_t *pvd, uint64_t file_size,
     return true;
 }
 
+static NkIsoReader *open_volume(const uint8_t *pvd, uint64_t file_size) {
+    uint32_t root_lba_le, root_sz_le;
+    if (pvd[0] != 0x01 || memcmp(&pvd[1], "CD001", 5) != 0 ||
+        !nk_iso_pvd_root_extent(pvd, file_size, &root_lba_le, &root_sz_le)) return NULL;
+    NkIsoReader *reader = calloc(1, sizeof(*reader));
+    if (!reader) return NULL;
+    reader->file_size = file_size;
+    reader->root_lba = root_lba_le;
+    reader->root_size = root_sz_le;
+    /* Only split files require a usable volume sequence. */
+    reader->volume_sequence = nk_iso_volume_sequence(pvd + 124);
+
+    memcpy(reader->volume_id, &pvd[40], 32);
+    reader->volume_id[32] = '\0';
+    for (int i = 31; i >= 0; i--) {
+        if (reader->volume_id[i] == ' ' || reader->volume_id[i] == '\0') {
+            reader->volume_id[i] = '\0';
+        } else {
+            break;
+        }
+    }
+
+    return reader;
+}
+
+#ifndef NK_ISO_NO_PLAYER_EXTRAS
+NkIsoReader *nk_iso_reader_open_blocks(NkIsoReadAt read_at, void *context, uint64_t size) {
+    uint8_t pvd[SECTOR_SIZE];
+    if (!read_at || size < (PVD_SECTOR + 1u) * SECTOR_SIZE ||
+        !read_at(context, PVD_SECTOR * SECTOR_SIZE, pvd, sizeof(pvd))) return NULL;
+    NkIsoReader *reader = open_volume(pvd, size);
+    if (reader) {
+        reader->read_at = read_at;
+        reader->context = context;
+    }
+    return reader;
+}
+
+#endif
+
 NkIsoReader *nk_iso_reader_open(const char *iso_path) {
     if (!iso_path || !iso_path[0]) return NULL;
     /* Every reader of a disc image opens it here: a path that names a Windows device (\\.\,
@@ -185,41 +228,9 @@ NkIsoReader *nk_iso_reader_open(const char *iso_path) {
         return NULL;
     }
 
-    if (pvd[0] != 0x01 || memcmp(&pvd[1], "CD001", 5) != 0) {
-        fclose(f);
-        return NULL;
-    }
-
-    uint32_t root_lba_le = 0;
-    uint32_t root_sz_le = 0;
-    if (!nk_iso_pvd_root_extent(pvd, file_size, &root_lba_le, &root_sz_le)) {
-        fclose(f);
-        return NULL;
-    }
-
-    NkIsoReader *reader = (NkIsoReader *)calloc(1, sizeof(NkIsoReader));
-    if (!reader) {
-        fclose(f);
-        return NULL;
-    }
-
-    reader->f = f;
-    reader->file_size = file_size;
-    reader->root_lba = root_lba_le;
-    reader->root_size = root_sz_le;
-    /* Only split files require a usable volume sequence. */
-    reader->volume_sequence = nk_iso_volume_sequence(pvd + 124);
-
-    memcpy(reader->volume_id, &pvd[40], 32);
-    reader->volume_id[32] = '\0';
-    for (int i = 31; i >= 0; i--) {
-        if (reader->volume_id[i] == ' ' || reader->volume_id[i] == '\0') {
-            reader->volume_id[i] = '\0';
-        } else {
-            break;
-        }
-    }
-
+    NkIsoReader *reader = open_volume(pvd, file_size);
+    if (reader) reader->f = f;
+    else fclose(f);
     return reader;
 }
 
@@ -233,7 +244,7 @@ void nk_iso_reader_close(NkIsoReader *reader) {
 }
 
 int nk_iso_reader_read(NkIsoReader *reader, uint32_t lba, uint64_t offset, void *dst, uint32_t bytes) {
-    if (!reader || !reader->f || !dst) return -1;
+    if (!reader || !dst) return -1;
     if (bytes == 0) return 0;
 
     uint64_t file_pos = ((uint64_t)lba * SECTOR_SIZE) + offset;
@@ -246,6 +257,11 @@ int nk_iso_reader_read(NkIsoReader *reader, uint32_t lba, uint64_t offset, void 
         bytes = (uint32_t)available;
     }
 
+#ifndef NK_ISO_NO_PLAYER_EXTRAS
+    if (reader->read_at)
+        return reader->read_at(reader->context, file_pos, dst, bytes) ? (int)bytes : -1;
+#endif
+    if (!reader->f) return -1;
     if (nk_iso_fseek64(reader->f, (int64_t)file_pos, SEEK_SET) != 0) {
         return -1;
     }
@@ -545,7 +561,7 @@ static bool nk_iso_name_matches(const char *token, const uint8_t *name_bytes, ui
 static NkResult nk_iso_read_directory(NkIsoReader *reader, uint32_t dir_lba, uint32_t dir_size,
                                       uint8_t **out_buf) {
     *out_buf = NULL;
-    if (!reader || !reader->f || dir_size == 0 || dir_size > NK_ISO_MAX_DIR_BYTES) {
+    if (!reader || dir_size == 0 || dir_size > NK_ISO_MAX_DIR_BYTES) {
         return NK_ERROR_INVALID_ISO;
     }
 
@@ -558,8 +574,7 @@ static NkResult nk_iso_read_directory(NkIsoReader *reader, uint32_t dir_lba, uin
     if (!buf) return NK_ERROR_OUT_OF_MEMORY;
 
     reader->directory_bytes_read += dir_size;
-    if (nk_iso_fseek64(reader->f, (int64_t)offset, SEEK_SET) != 0 ||
-        fread(buf, 1, dir_size, reader->f) != dir_size) {
+    if (nk_iso_reader_read(reader, dir_lba, 0, buf, dir_size) != (int)dir_size) {
         free(buf);
         return NK_ERROR_INVALID_ISO;
     }
@@ -1216,7 +1231,7 @@ static void sfo_copy_disc_id(char *dest, size_t dest_size, const char *value) {
  * tools/nk_core/synthetic_disc_ids.py) or one of the project's synthetic TEST
  * IDs. Any other ID belongs to a non-retail disc, keyed by its contents
  * (disc_id_library_key in tools/nk_core/iso_inspect.py). */
-static bool nk_disc_id_keyed_as_is(const char *id) {
+bool nk_disc_id_keyed_as_is(const char *id) {
     if (!id || strlen(id) != 9u || !sfo_disc_id_valid(id)) return false;
     for (size_t i = 0; i < 4u; i++) {
         if (id[i] < 'A' || id[i] > 'Z') return false;
@@ -1279,6 +1294,8 @@ bool nk_iso_parse_sfo_buffer(const uint8_t *sfo, size_t sfo_size, NkIsoMetadata 
     uint32_t key_table_off = read_le32(sfo + 8);
     uint32_t data_table_off = read_le32(sfo + 12);
     uint32_t entry_count = read_le32(sfo + 16);
+    uint32_t number = 0, total = 0;
+    bool have_number = false, have_total = false;
     if (entry_count > 256 || key_table_off > data_table_off ||
         data_table_off > sfo_size || 20u + (size_t)entry_count * 16u > key_table_off) {
         return false;
@@ -1338,6 +1355,14 @@ bool nk_iso_parse_sfo_buffer(const uint8_t *sfo, size_t sfo_size, NkIsoMetadata 
             return false;
         }
         if (data_fmt == SFO_FMT_UINT32 && data_len < 4) return false;
+        /* Optional display data. A duplicate or mistyped field cannot identify a pair. */
+        if (!strcmp(key, "DISC_NUMBER") || !strcmp(key, "DISC_TOTAL")) {
+            bool is_number = !strcmp(key, "DISC_NUMBER");
+            bool *seen = is_number ? &have_number : &have_total;
+            uint32_t *field = is_number ? &number : &total;
+            *field = !*seen && data_fmt == SFO_FMT_UINT32 && data_len == 4 ? read_le32(raw_value) : 0;
+            *seen = true;
+        }
         bool is_title = strcmp(key, "TITLE") == 0;
         if (!exact_text && !is_title) continue;
 
@@ -1412,6 +1437,7 @@ bool nk_iso_parse_sfo_buffer(const uint8_t *sfo, size_t sfo_size, NkIsoMetadata 
             memcpy(meta->disc_version, value, strlen(value) + 1);
         }
     }
+    meta->disc_number = total == 2 && number <= 2 ? number : 0;
     return true;
 }
 

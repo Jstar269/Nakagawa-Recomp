@@ -952,7 +952,7 @@ class TestFlipBaseline(_FlipFixture):
         self.refused("no complete interval")
 
 
-class TestReleaseBaseline(_FlipFixture):
+class _PackageFixture(_FlipFixture):
     """The one-command job, with a fake runtime that writes the synthetic capture of _FlipFixture.
 
     Each run's known answer: 3 flips in 100 ms is 30 FPS, a repeated address adds none, and the
@@ -1031,7 +1031,7 @@ class TestReleaseBaseline(_FlipFixture):
                 "timed_out": change.get("timed_out", False), "elapsed_ns": 10_000_000_000,
                 "samples": change.get("samples", [(0, 5_000_000_000, 1.25), (5_000_000_000, 10_000_000_000, 0.5)])}
 
-    def job(self, *, check: bool = False) -> tuple[int, str, str]:
+    def write_plan(self, data: dict[str, Any]) -> Path:
         (self.package / "package.json").write_text(json.dumps(self.record), encoding="utf-8")
         self.recorded.setdefault("game_image.bin", hashlib.sha256(b"synthetic image").hexdigest())
         self.recorded["package.json"] = hashlib.sha256((self.package / "package.json").read_bytes()).hexdigest()
@@ -1039,8 +1039,11 @@ class TestReleaseBaseline(_FlipFixture):
             {"artifacts": [{"path": path, "sha256": digest} for path, digest in self.recorded.items() if digest]}),
             encoding="utf-8")
         plan = self.root / "plan.json"
-        plan.write_text(json.dumps(self.plan), encoding="utf-8")
-        args = ["--release-baseline", str(plan), "--candidate", self.COMMIT]
+        plan.write_text(json.dumps(data), encoding="utf-8")
+        return plan
+
+    def job(self, *, check: bool = False) -> tuple[int, str, str]:
+        args = ["--release-baseline", str(self.write_plan(self.plan)), "--candidate", self.COMMIT]
         out, err = io.StringIO(), io.StringIO()
         with (mock.patch.object(perf_attribution, "_run_measured", self.fake_run),
               mock.patch.object(perf_attribution, "_host_facts", lambda gpu: {**self.facts}),
@@ -1048,6 +1051,188 @@ class TestReleaseBaseline(_FlipFixture):
             status = perf_attribution.main(args if check else [*args, "--baseline-out", str(self.out)])
         return status, out.getvalue(), err.getvalue()
 
+
+class TestAceComparison(_PackageFixture):
+    """Synthetic title. Sources: perf.c sr_perf_present_frame, hle_route.c, audio_sdl3.c and ace.c."""
+
+    LINE = ("v1;tier=ace;af=0;text=off;readout=off;notice=off;wide=fill;smooth=off;"
+            "sas=off;tess=off;twin=off;wideshape=21:9;cull=on")
+    AUDIO = ("AUDIOSTAT_HOST: state=active driver=test pushed=100 underruns=0 overruns=0 "
+             "backpressure=0 peak_q=1 queued=1 lead_ms=0")
+    SAMPLES = "vblank,clock,points\n8,0,0\n9,1,0\n10,2,1\n11,3,1\n12,4,2\n"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.arm.update(mode="Ace", timing_package="pkg.60", ace=self.LINE)
+        self.record["cache"] = {"codegen_options": {"enhancement_package_id": "pkg.60",
+                                                    "enhancement_package_sha256": "a" * 64}}
+        self.plan = {"arm": self.arm, "speed_tolerance_pct": 2,
+                     "samples": {"clock": "u32 0x08801000", "points": "u8 0x08801004"}}
+        self.report: dict[str, Any] = {
+            "schema": 1, "spec": self.LINE, "effective": {"wide": "fill", "smooth": "off", "af": 0,
+                "text": False, "readout": False, "notice": False, "sas": "off", "tess": "off", "twin": False},
+            "unavailable": {}, "cull": True, "cull_untracked": 0, "presents": {"between": 900}}
+        self.extra = ["BOOT_EVENT phase=timing_active package=pkg.60 t_ns=6",
+                      f"ACE_MODE: exit ({self.LINE}; rate 60 Hz)",
+                      "gegpu: Fill presented 5 pictures, 1 of them with black wings"]
+
+    def compare(self, expected: int = 0, *, samples: str = SAMPLES, audio: str = AUDIO,
+                report: bool = True, **faults: Any) -> dict[str, Any]:
+        self.launches = []
+        self.script = [{"lines": [*self.good_lines, self.AUDIO]},
+                       {"lines": [*self.good_lines, *self.extra, audio], **faults}]
+
+        def title(command: list[str], package: Path, env: dict[str, str], timeout: int,
+                  cwd: Path) -> dict[str, Any]:
+            ace = env["SR_EXPERIMENTAL_60HZ"] == "1" or env["SR_ACE"] != "off"
+            self.assertEqual(env["SR_AUDIOSTAT"], "1")
+            if self.plan["samples"]:
+                self.assertEqual(Path(env["SR_SAMPLE_SPEC"]).read_text(encoding="utf-8"),
+                                 "clock u32 0x08801000\npoints u8 0x08801004\n")
+                Path(env["SR_SAMPLE_OUT"]).write_text(samples if ace else self.SAMPLES, encoding="utf-8")
+            if ace and report:
+                Path(env["SR_ACE_REPORT"]).write_text(json.dumps(self.report), encoding="utf-8")
+            return self.fake_run(command, package, env, timeout, cwd)
+
+        path = self.root / "result.json"
+        path.unlink(missing_ok=True)
+        args = ["--ace-test", str(self.write_plan(self.plan)), "--candidate", self.COMMIT, "--result", str(path)]
+        with mock.patch.object(perf_attribution, "_run_measured", title):
+            status = perf_attribution.main(args)
+        self.assertEqual(status, expected)
+        return cast("dict[str, Any]", json.loads(path.read_text(encoding="utf-8")))
+
+    def test_same_route_real_frames_and_declared_values(self) -> None:
+        result = self.compare()
+        (first, stock), (second, ace) = self.launches
+        self.assertEqual(first[0], second[0])
+        self.assertEqual(stock["SR_PADSCRIPT"], ace["SR_PADSCRIPT"])
+        self.assertEqual((stock["SR_ACE"], ace["SR_ACE"]), ("off", self.LINE))
+        self.assertEqual((stock["SR_EXPERIMENTAL_60HZ"], ace["SR_EXPERIMENTAL_60HZ"]), ("0", "1"))
+        self.assertEqual(result["unchecked"], [])
+        self.assertTrue(result["speed"]["same"])
+        self.assertEqual(result["logic"], {"points": True})
+        self.assertEqual(result["Ace"]["parts"]["cull"], True)
+        self.assertEqual(result["Ace"]["shape"], "21:9")
+        self.assertEqual(result["Ace"]["black_wings"], 1)
+        for mode in ("Authentic", "Ace"):
+            # perf.c counts the same-address redraw at 9. The repeat at 8 has no row.
+            # Intervals are 10, 20.001 and 40 ms. Smooth presents add no game frames.
+            self.assertAlmostEqual(result[mode]["median_fps"], 1000 / 20.001)
+            self.assertEqual(result[mode]["low_1pct_fps"], 25)
+            self.assertEqual(result[mode]["underruns"], 0)
+
+    def test_culling_without_a_timing_change(self) -> None:
+        self.plan["hook_package"] = "pkg.clip"
+        self.record["cache"]["codegen_options"]["enhancement_package_id"] = "pkg.clip"
+        del self.arm["timing_package"]
+        self.extra.pop(0)
+        self.assertTrue(self.compare()["Ace"]["parts"]["cull"])
+        self.assertEqual([env["SR_EXPERIMENTAL_60HZ"] for _, env in self.launches], ["0", "0"])
+
+    def test_timing_alone_has_no_ace_exit_report(self) -> None:
+        self.arm["ace"] = "off"
+        self.extra = self.extra[:1]
+        self.assertEqual(self.compare(report=False)["Ace"]["timing_package"], ["pkg.60"])
+
+    def test_refuse_other_packages_and_bad_sample_plans_before_launch(self) -> None:
+        out = self.root / "result.json"
+        for change in ({"hook_package": "wrong"}, {"arm": {**self.arm, "timing_package": "other"}},
+                       {"arm": {**self.arm, "ace": "v1;tier=enhanced;af=4"}},
+                       {"samples": {"vblank": "u32 1"}}, {"samples": {"clock": "u32 1\nfield u32 2"}},
+                       {"samples": {str(n): "u8 1" for n in range(33)}}, {"speed_tolerance_pct": -1},
+                       {"speed_tolerance_pct": 100}):
+            with self.subTest(change=change), self.assertRaises(perf_attribution.PerfAttributionError):
+                perf_attribution.ace_test(self.write_plan({**self.plan, **change}), self.COMMIT, out)
+        self.assertFalse(out.exists())
+
+    def test_wall_time_matters_even_with_identical_samples(self) -> None:
+        lines = [line.replace("wall_ns=200000000", "wall_ns=210000000")
+                 for line in self.good_lines + self.extra + [self.AUDIO]]
+        self.assertEqual(self.compare(1, lines=lines)["failures"], ["speed"])
+        self.plan["speed_tolerance_pct"] = 10
+        self.assertTrue(self.compare(lines=lines)["speed"]["same"])
+
+    def test_low_one_percent_uses_all_of_the_tail(self) -> None:
+        times = [*range(0, 1_000_000, 10_000), 1_010_000, 1_090_000]
+        self.assertEqual(perf_attribution._game_rates(times),
+                         {"intervals": 101, "median_fps": 100, "low_1pct_fps": 20, "longest_ms": 80})
+        with self.assertRaises(perf_attribution.PerfAttributionError):
+            perf_attribution._game_rates([1])
+
+    def test_one_difference_at_a_time(self) -> None:
+        for field, change in (("speed", {"samples": self.SAMPLES.replace("12,4", "12,5")}),
+                              ("points", {"samples": self.SAMPLES.replace("10,2,1", "10,2,0")}),
+                              ("Ace.underruns", {"audio": self.AUDIO.replace("underruns=0", "underruns=2")})):
+            with self.subTest(field):
+                self.assertEqual(self.compare(1, **cast("dict[str, Any]", change))["failures"], [field])
+        self.extra[-1] = self.extra[-1].replace("1 of", "5 of")
+        self.assertEqual(self.compare(1)["failures"], ["wide"])
+
+    def test_missing_evidence_is_named(self) -> None:
+        for field, change in (("speed", {"samples": self.SAMPLES.replace("12,4", "12,0")}),
+                              ("speed", {"samples": self.SAMPLES.replace("11,3", "11,1")}),
+                              ("speed", {"samples": self.SAMPLES.replace("11,3", "11,nan")}),
+                              ("speed", {"samples": self.SAMPLES.replace("11,3,1\n", "")}),
+                              ("points", {"samples": self.SAMPLES.replace("10,2,1", "10,2,")}),
+                              ("Ace.underruns", {"audio": ""}),
+                              ("Ace.underruns", {"audio": self.AUDIO.replace("active", "null")}),
+                              ("Ace.underruns", {"audio": self.AUDIO.replace("pushed=100", "pushed=0")}),
+                              ("Ace.report", {"report": False})):
+            with self.subTest(field, change=change):
+                self.assertIn(field, self.compare(2, **change)["unchecked"])
+        self.plan["samples"] = {}
+        self.assertCountEqual(self.compare(2)["unchecked"], ["speed", "logic"])
+
+    def test_wrong_or_incomplete_report(self) -> None:
+        for key, value in (("schema", 2), ("spec", "off"), ("effective", []), ("unavailable", None)):
+            with self.subTest(key), mock.patch.dict(self.report, {key: value}):
+                self.assertIn("Ace.report", self.compare(2)["unchecked"])
+        self.report["cull_untracked"] = 1
+        self.assertIn("cull", self.compare(2)["unchecked"])
+
+    def test_unavailable_part_and_missing_wings(self) -> None:
+        self.report.update(cull=False, unavailable={"cull": "no hook"})
+        result = self.compare(2)
+        self.assertIn("cull", result["unchecked"])
+        self.assertFalse(result["Ace"]["parts"]["cull"])
+        self.report.update(cull=True, unavailable={})
+        self.extra.pop()
+        self.assertIn("wide", self.compare(2)["unchecked"])
+
+    def test_a_site_that_never_ran_is_named(self) -> None:
+        self.extra.append("ENHANCEMENT_DATA_SITE_NOT_REACHED: site wait at 0x08801000 stored no value")
+        self.assertEqual(self.compare(2)["unchecked"], ["ENHANCEMENT_DATA_SITE_NOT_REACHED: site wait"])
+
+    def test_broken_run_never_passes(self) -> None:
+        for fault in ({"exit_code": 7}, {"timed_out": True}):
+            with self.subTest(fault=fault):
+                self.assertIn("Ace.RUN_FAILED", self.compare(1, **fault)["failures"])
+        result = self.compare(1, csv="bad")
+        self.assertIn("Ace.fps", result["unchecked"])
+        self.assertEqual(result["logic"], {"points": True})
+        lines = self.good_lines + self.extra + [self.AUDIO]
+        for code, old, new in (
+                ("WRONG_MODE", "package=pkg.60", "package=pkg.30"),
+                ("WRONG_MODE", "tier=ace", "tier=enhanced"),
+                ("ROUTE_FAILED", "ROUTE_OK:", "ROUTE_FAIL:"),
+                ("ROUTE_FAILED", "step=5", "step=6"),
+                ("WRONG_ROUTE", "step=2", "step=3"),
+                ("CLOCK_AMBIGUOUS", "paced=1", "paced=0")):
+            with self.subTest(old):
+                broken = [line.replace(old, new) for line in lines]
+                self.assertIn("Ace." + code, self.compare(1, lines=broken)["failures"])
+        for line in ("SR_PAUSE: entered test", "AUTO_LOAD: on"):
+            broken = lines.copy()
+            broken.insert(broken.index(self.lines[2]) + 1, line)
+            self.assertIn("Ace.CLOCK_AMBIGUOUS", self.compare(1, lines=broken)["failures"])
+        with mock.patch.dict(self.document["benchmark"], route_sha256="a" * 64):
+            self.assertIn("Ace.WRONG_ROUTE", self.compare(1, lines=[
+                line.replace(self.route_sha, "a" * 64) for line in lines])["failures"])
+        self.assertIn("Ace.WRONG_BUILD", self.compare(1, pid=52)["failures"])
+
+
+class TestReleaseBaseline(_PackageFixture):
     def refuses(self, code: str, change: dict[str, Any]) -> None:
         self.launches, self.script = [], [{}, change, change]
         self.out = self.root / f"captures-{len(list(self.root.iterdir()))}"

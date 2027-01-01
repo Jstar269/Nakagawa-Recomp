@@ -537,6 +537,15 @@ NkResult nk_launch_prepare_session_with_declarations(
     const NkLaunchEnhancementSources *sources
 );
 
+/* Features absent from a readable executable. Older packages have no feature list. */
+enum {
+    NK_RUNTIME_CHEATS = 1u, NK_RUNTIME_CHOICES = 2u, NK_RUNTIME_RECORD = 4u,
+    NK_RUNTIME_CROSS_PLAY = 8u, NK_RUNTIME_SECOND_STICK = 16u,
+    NK_RUNTIME_SHAPE = 32u, NK_RUNTIME_LINES = 64u, NK_RUNTIME_LANGUAGE = 128u,
+    NK_RUNTIME_HDR = 256u, NK_RUNTIME_CAPTIONS = 512u, NK_RUNTIME_FF_SPEED = 1024u
+};
+unsigned nk_launch_runtime_missing(const char *executable_path);
+
 /* Whether the runtime in a package's executable reads the cheats switch (#2639): false for a
  * package built before cheats existed, which nk_launch_start refuses to start with cheats on
  * instead of letting it ignore them silently. True when the file cannot be read. */

@@ -386,6 +386,7 @@ add_executable(test_player_state
     src/player/cover_art.c
     src/player/input_settings.c
     src/player/iso_reader.c
+    src/player/player_collection.c
     src/player/package_builder.c
     src/player/setup_staging.c
     src/core/nk_adhoc_lan_host.c
@@ -530,6 +531,8 @@ set(NK_UI_PLAYER_C5_SOURCES
 # optional launcher music with its Ogg Vorbis decoder (#2207), and a highlighted game's
 # SND0.AT3 clip, whose ATRAC decoder is the nakagawa_player_atrac object library.
 set(NK_UI_PLAYER_HOST_SOURCES
+    src/rt/psmf_producer.c
+    src/player/ui/player_ui_icon.c
     src/player/ui/player_ui_art.c
     src/player/ui/player_ui_sound.c
     src/player/ui/player_ui_music.c
@@ -946,8 +949,8 @@ target_link_libraries(test_cover_art PRIVATE nakagawa_core)
 if(WIN32)
     target_link_libraries(test_cover_art PRIVATE winhttp bcrypt ws2_32)
 else()
-    # package_builder.c looks for the system's libcurl at run time (dlopen).
-    target_link_libraries(test_cover_art PRIVATE ${CMAKE_DL_LIBS})
+    # package_builder.c looks for the system's libcurl at run time (dlopen); nk_ui_image.c needs libm.
+    target_link_libraries(test_cover_art PRIVATE ${CMAKE_DL_LIBS} m)
 endif()
 add_test(NAME cover_art_test COMMAND test_cover_art)
 set_tests_properties(cover_art_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
@@ -1192,6 +1195,7 @@ if(BUILD_PLAYER)
         src/player/player_state.c
         src/player/input_settings.c
         src/player/iso_reader.c
+        src/player/player_collection.c
         src/player/setup_staging.c
         src/player/package_builder.c
         src/core/nk_disc_chd.c
@@ -1644,6 +1648,19 @@ set(NK_RUNTIME_H264_SUB_SOURCES
     src/rt/h264_ffmpeg_sub/libavutil/utils.c
     src/rt/h264_ffmpeg_sub/libavutil/video_enc_params.c
 )
+
+if(TARGET nakagawa_player)
+    add_library(nakagawa_player_h264 OBJECT ${NK_RUNTIME_H264_SUB_SOURCES})
+    target_include_directories(nakagawa_player_h264 PRIVATE src/rt/h264_ffmpeg_sub)
+    target_compile_options(nakagawa_player_h264 PRIVATE -O2 -fno-strict-aliasing -std=c11
+        -include "${CMAKE_CURRENT_SOURCE_DIR}/src/rt/h264_ffmpeg_sub/nk_h264_symbols.h")
+    set(player_imports "${NK_RUNTIME_H264_SUB_SOURCES}")
+    list(FILTER player_imports EXCLUDE REGEX "/nk_h264_api[.]c$")
+    set_source_files_properties(${player_imports} PROPERTIES COMPILE_OPTIONS -w)
+    target_compile_definitions(nakagawa_player_h264 PRIVATE HAVE_AV_CONFIG_H _ISOC99_SOURCE
+        _FILE_OFFSET_BITS=64 _LARGEFILE_SOURCE _POSIX_C_SOURCE=200112 _XOPEN_SOURCE=600)
+    target_sources(nakagawa_player PRIVATE $<TARGET_OBJECTS:nakagawa_player_h264>)
+endif()
 
 # nk_package_optimization(<root> <runtime-var> <recomp-var>)
 # The levels a package build compiles the runtime and generated C at (#1730): PACKAGE_RUNTIME_OPT

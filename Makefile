@@ -573,8 +573,6 @@ H264_FFMPEG ?= 1
 endif
 export H264_FFMPEG
 H264_SUB_DIR := src/rt/h264_ffmpeg_sub
-ifeq ($(H264_FFMPEG),1)
-override CFLAGS += -DSR_H264_FFMPEG
 H264_SUB_SRCS := src/rt/h264_ffmpeg_sub/nk_h264_api.c \
 	src/rt/h264_ffmpeg_sub/libavcodec/allcodecs.c \
 	src/rt/h264_ffmpeg_sub/libavcodec/atsc_a53.c \
@@ -648,6 +646,10 @@ H264_SUB_SRCS := src/rt/h264_ffmpeg_sub/nk_h264_api.c \
 	src/rt/h264_ffmpeg_sub/libavutil/timecode.c \
 	src/rt/h264_ffmpeg_sub/libavutil/utils.c \
 	src/rt/h264_ffmpeg_sub/libavutil/video_enc_params.c
+# The launcher also needs the portable decoder on Windows.
+PLAYER_H264_SRCS := $(H264_SUB_SRCS)
+ifeq ($(H264_FFMPEG),1)
+override CFLAGS += -DSR_H264_FFMPEG
 else
 H264_SUB_SRCS :=
 endif

@@ -23,9 +23,12 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
 
 ## Principles
 
-- **One dark theme, one accent.** Ground `#0B0F14`; every surface steps up in colour, not with shadows. The
-  accent is the brand blue the project website uses (`#6B9FF0`); the status colours keep clear of it (`info` is
-  violet).
+- **One family of surfaces.** The shelf and settings share a navy ground and mint actions.
+  A game page picks its ink, ground and accent from a small sample of its picture. The picture covers the
+  page, and the text and the buttons lie at the bottom left. The shade under them is painted into the picture
+  once (`nk_ui_image_scene`), so the page draws one opaque image. A title too long for one line takes two
+  before it gets smaller: the second starts after its colon, or both are about as long. Performance mode
+  has the same game page and omits the shelf's waves.
 - **Controller first.** Every action is reachable with a D-pad and two buttons, focus is always visible, and the
   prompt bar names the buttons that work on this screen. Nothing needs a pointer or hover.
 - **Status is a word and a shape, then a colour:** `●` Ready, `▲` needs setup, `◆` experimental, `?` untested,
@@ -51,33 +54,33 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
 
 | Token (`NkUiTheme`) | Value | Use |
 | --- | --- | --- |
-| `surface` | `#0B0F14` | window ground, add card |
-| `surface_raised` | `#121821` | cards, panels, prompt bar |
-| `surface_high` | `#18202B` | chips, focused secondary button, focused row |
-| `line` | `#1C232D` | hairlines, card edges |
-| `line_strong` | `#2E3846` | control and chip borders, focused card edge |
-| `selected_neutral_edge` | `#6B7684` | edge of a current value marked without the accent (4.2:1 on the ground, 3.5:1 on `surface_high`); a page's scroll bar thumb (3.4:1 on its `line` track) |
-| `selected_neutral_edge_dimmed` | `#576270` | that edge on a dimmed row, a step weaker (3.1:1 on the ground; 2.6:1 on `surface_high`, its own box, under 3:1 and accepted because a dimmed row is inert) |
-| `paper` | `#F5F7FA` | primary text |
+| `surface` | `#081222` | page background |
+| `surface_raised` | `#14243B` | cards, panels, prompt bar |
+| `surface_high` | `#21354D` | chips, focused secondary button, focused row |
+| `line` | `#34455D` | hairlines, card edges |
+| `line_strong` | `#536780` | control and chip borders, focused card edge |
+| `selected_neutral_edge` | `#889DB5` | neutral selected value and scroll thumb |
+| `selected_neutral_edge_dimmed` | `#778AA3` | edge of an inert selected value |
+| `paper` | `#F5F8FF` | primary text |
 | `welcome_intro` | `#E3EAF2` | welcome tagline |
 | `welcome_edge` | `#8A95A5` | secondary buttons on the welcome page |
-| `muted` | `#9AA4B2` | secondary text (7.6:1 on the ground) |
-| `dim` | `#6B7684` | disabled text, disabled switch knobs and footnotes (4.2:1, not for body text) |
-| `accent_dark` | `#6B9FF0` | the brand blue, the website's dark accent: focus ring, primary button, active tab rule, toggles, sliders, progress; as a ring 7.2:1 against its dark edge, whatever is under it (see [Focus](#focus)) |
-| `focus` | `#6B9FF0` | the focus ring (`nk_ui_focus_ring` draws this field); the same value as `accent_dark`, kept as its own field; its dark edge is `surface`, 19.2:1 on a white picture |
-| `ink` | `#10151C` | text on an accent fill (6.8:1 on `accent_dark`) |
-| `accent_hover` | `#8FB8F2` | primary button under the pointer, the website's mark blue (ink on it 9.0:1) |
-| `accent_pressed` | `#4F86DC` | pressed primary button (ink on it 5.0:1) |
-| `pressed` / `pressed_danger` | `#222C39` / `#2A1A1C` | pressed secondary or row / danger button |
-| `ready` | `#2DD4BF` | Ready; never the accent |
-| `warning` | `#DBB024` | needs setup |
-| `info` | `#C29AF4` | experimental, informational notes: violet, 50 degrees of hue from the blue accent (8.4:1 on the ground, 7.2:1 on `surface_high`) |
-| `error` | `#FF7B72` | unsupported, failed, remove |
+| `muted` | `#B5C5DA` | secondary text and copy labels |
+| `dim` | `#98A7BC` | disabled controls and footnotes |
+| `accent_dark` | `#80F6DA` | primary actions, current selection and progress |
+| `focus` | `#80F6DA` | keyboard and controller focus ring |
+| `ink` | `#071927` | text on an accent fill |
+| `accent_hover` | `#ACFFEB` | primary button under the pointer |
+| `accent_pressed` | `#59CBB5` | pressed primary button |
+| `pressed` / `pressed_danger` | `#21354D` / `#2A1A1C` | pressed secondary or row / danger button |
+| `ready` | `#2DD4BF` | ready status |
+| `warning` | `#FFDA87` | needs setup |
+| `info` | `#C29AF4` | experimental features and notes |
+| `error` | `#FF9D97` | unsupported, failed, remove |
 | `scrim` | ground at 78% | over the frozen game frame behind the in-game overlay (`src/rt/gui.c`); the launcher's dialogs draw no scrim (see [Loose ends](#loose-ends-in-the-code)) |
 | `art_scrim` | ground at 72% | under a badge on title art |
 | `art_label` | `#C9D6E3` | captions over title art |
 | `placeholder` | `#3A4552` | art placeholder outline, inactive glyph dots |
-| `capture` | `#223046` | a row waiting for a button press (C6 controls): the accent at 18% over `surface_raised`, paper on it 12.4:1; no screen draws it on `main` (see [Loose ends](#loose-ends-in-the-code)) |
+| `capture` | `#223046` | control waiting for input |
 | `accent_light` | `#2F6FD0` | accent on a light surface, the website's light accent (4.9:1 on white; reserved, the UI has none) |
 
 ### Spacing, radii, borders
@@ -105,21 +108,21 @@ letter-spacing (it follows every character).
 | `DISPLAY` | Chakra Petch Bold, caps | 30 / 32 | 0.04em | screen names (LIBRARY, SETTINGS) |
 | `WORDMARK` | Chakra Petch Bold, caps | 18 / 20 | 0.06em | NAKAGAWA RECOMP in the top bar |
 | `TITLE_XL` | Geist SemiBold | 30 / 34 | 0 | a game's name on its page |
-| `TITLE` | Geist SemiBold | 22 / 28 | 0 | dialog and panel titles |
+| `TITLE` | Chakra Petch Bold | 22 / 28 | 0 | dialog and panel titles |
 | `HEADING` | Geist SemiBold | 17 / 24 | 0 | card headings |
-| `TILE_TITLE` | Geist SemiBold | 15 / 20 | 0 | game card names (two lines, then an ellipsis) |
+| `TILE_TITLE` | Geist SemiBold | 15 / 18 | 0 | whole game names in the library |
 | `BODY_L` | Geist | 17 / 26 | 0 | lead paragraphs |
 | `BODY` | Geist | 15 / 22 | 0 | running text |
 | `BODY_S` | Geist | 14 / 21 | 0 | card paragraphs |
 | `CAPTION` | Geist | 13 / 19 | 0 | hints, counts, notes |
 | `FOOTNOTE` | Geist | 12 / 16 | 0 | sources and fine print. Use `muted` on panels, including the in-game overlay, and `paper` over waves |
-| `LABEL` | Geist Mono Medium, caps | 12 / 16 | 0.08em | buttons, prompts, tabs |
-| `LABEL_L` | Geist Mono Medium, caps | 14 / 18 | 0.12em | the large primary button |
-| `LABEL_S` | Geist Mono Medium, caps | 11 / 14 | 0.06em | chips, card meta rows |
-| `EYEBROW` | Geist Mono Medium, caps, `muted` | 11 / 14 | 0.12em | section headers |
+| `LABEL` | Geist SemiBold | 12 / 16 | 0 | buttons, prompts, tabs |
+| `LABEL_L` | Geist SemiBold | 14 / 18 | 0 | the large primary button |
+| `LABEL_S` | Geist SemiBold | 11 / 14 | 0 | chips, card meta rows |
+| `EYEBROW` | Geist SemiBold, `muted` | 11 / 14 | 0 | section headers |
 | `MICRO` | Geist Mono Medium, caps | 10 / 12 | 0.08em | badges over art |
-| `TAB` | Geist Mono Medium | 17 / 22 | 0.06em | compact top bar tab |
-| `TAB_WIDE` | Geist Mono Medium | 20 / 24 | 0.06em | compact top bar tab |
+| `TAB` | Geist Mono Medium | 17 / 22 | 0 | compact top bar tab |
+| `TAB_WIDE` | Geist Mono Medium | 20 / 24 | 0 | compact top bar tab |
 | `BRAND` | Chakra Petch Bold | 20 / 24 | 0.06em | compact top bar wordmark |
 | `BRAND_WIDE` | Chakra Petch Bold | 24 / 28 | 0.06em | compact top bar wordmark |
 | `DATA` | Geist Mono | 12 / 16 | 0 | disc IDs, figures, paths |
@@ -131,10 +134,11 @@ Labels, chips and eyebrows are drawn in caps (`nk_ui_caps`); the words stay sent
 - **Which roles wrap.** `nk_ui_type` turns wrapping on for `TITLE_XL` through `FOOTNOTE` (titles, headings and
   running text) and off for the display roles, labels, `EYEBROW`, `MICRO` and `DATA`. A screen may turn it on for one
   run, as the error card does for its `DATA` details box.
-- **Long text that can be read elsewhere** (a value with its own editor or detail page, a game card's name, a log
+- **Long text that can be read elsewhere** (a value with its own editor or detail page, a log
   line) is shortened with `nk_ui_text_clamp`: it keeps as many whole lines as the call allows and ends the last in
-  an ellipsis. A word wider than the line, such as a Japanese name without spaces, is cut between letters. A game
-  card's name keeps two lines, and the game's page and dialogs show it whole.
+  an ellipsis.
+- **Library titles** wrap in full with `nk_ui_text_wrap`. A word wider than its column breaks between letters.
+  Each row takes the height of its tallest caption, including any file label. Moving focus leaves the row in place.
 - **A path** wraps whole after its separators (`nk_ui_text_break_path`), or, where it has only so many lines, loses
   its middle and keeps its end, the file's name (`nk_ui_text_clamp_path`).
 - **Text with nowhere else to be read** wraps whole, and the page or card it sits in scrolls when it is taller than
@@ -188,14 +192,14 @@ Labels, chips and eyebrows are drawn in caps (`nk_ui_caps`); the words stay sent
 - Up and Down on the D-pad or arrow keys take the next row first, then use alignment and distance to choose a
   control on it. They visit the rows clipped at either end of a scrolling list before leaving it. For a button
   taller than the viewport they start at the near edge and scroll through to the other edge.
-  Left and Right cross between parallel lists. Cards that scroll together, as in Settings and Controls, mark
+  Left and Right cross between parallel lists. Cards that scroll together, as in Controls, mark
   their buttons with `NK_UI_BUTTON_LEFT_COLUMN` or `NK_UI_BUTTON_RIGHT_COLUMN`. Vertical moves stay in that
   card until they reach a shared row, including the first row of actions when the buttons wrap.
   A row scrolled partly behind a tab strip counts as beside a tab only where the two are visible together.
 - A named neighbour (`nk_ui_register_button_between`, `nk_ui_button_between`) takes precedence when it can take
   focus, even out of view. The move scrolls it in. For example, Down from each Enhanced tab enters the first
   row of the list (`NkUiSection.down`). On a game's page, Up from the next card visits the last line of actions
-  when they wrap, including Build for Android on its own line, or Play online below them when enabled.
+  when they wrap, including Build for other devices on its own line, or Play online below them when enabled.
 - A control that a scroll container clips away whole is otherwise reached only from inside that container, whose
   rows scroll it into view, never from a control outside it. A scroll container knows the one it sits in
   (`NkUiFocusScroller.parent`), and a control in the inner one counts as inside the outer one: the last row of a
@@ -322,14 +326,14 @@ touch never clicks. A pen can still hover. Hover never moves focus, and only the
 | Top bar / prompt bar | 64 / 56 px, separated from the body by a `line` hairline |
 | Page gutter | 32 px; 16 px below 900 px wide (`NK_UI_GUTTER`, `NK_UI_GUTTER_NARROW`) |
 | Body padding | 24 px top, 16 px bottom; 16 px between blocks |
-| Library grid | columns = how many 236 px cards fit with 20 px gaps (1 to 6); rows = how many fit; 16 px row gap |
-| Game card | art panel 0.53 x width, body 90 px |
+| Library grid | At 100% text aim for 177 px per column including a 20 px gap, 158 px including a 16 px gap on smaller windows. In portrait use two columns with a 14 px gap where they fit. |
+| Game card | The disc icon and the full name share a left edge. With one to eight games, the grid centers the rows and enlarges icons up to 288 by 160 physical pixels. Only real copy information is shown. |
 | Title detail | 520 px aside (at most 45% of the body) and a growing column, 32 px apart; hero at 480:272 |
 | Minimum target | 44 px high (`NK_UI_CONTROL_HEIGHT`); large 52, small 34 |
 | Safe area | nothing closer than 16 px to a window edge |
 
 Layout is logical px; the UI scale (Auto follows the display, or 100/125/150/200%) gives the device density, and
-the logical width decides the columns. The text size (`NkUiViewport.text_size_pct`: 90, 100, 125 or 150) scales type
+the logical width decides the columns. The text size (`NkUiViewport.text_size_pct`) scales type
 alone, on top of the density: each run is measured, given its letter spacing and line height, and drawn at
 `size x density x text size`, while boxes, gaps, padding and the logical size keep the density alone, and the layout
 reflows around the larger text. At 100% every screen is laid out exactly as before. A component designed around one
@@ -474,8 +478,8 @@ blends only the rows each ribbon covers. All four ribbons use one table of opaci
 
 | Component | Call | Spec |
 | --- | --- | --- |
-| Button | `nk_ui_button(ui, id, label, flags)` | label centred, `LABEL` caps; 44 px (`_LARGE` 52 with `LABEL_L`, `_SMALL` 34 with `LABEL_S`); fits its label (`_GROW` fills); primary = accent fill, ink text; secondary = clear fill, `line_strong` edge, paper text; danger = `error` text; disabled = `dim` text, `line` edge (primary keeps a `surface_high` fill) |
-| Game card | `nk_ui_tile(ui, id, &spec)` | `surface_raised`, `line` edge, radius 12; art panel flush with the top (tint per title, badge top-left; the disc's own `ICON0.PNG` once read, a showcase demo's picture, or the "ART FROM YOUR DISC" placeholder); name in `TILE_TITLE` (two lines); meta row: marker + status word in the status colour, disc ID right in `muted` (when another card has the disc ID, the end of the image's path that tells the two apart, such as `retail/Game.iso`, cut to the room the status leaves; Remove from library names it too, #4415). The badge says YOUR DISC, or BETA / UNOFFICIAL for a disc whose own ID is not a retail disc ID (a beta or prototype; its disc ID is the X... key Nakagawa derived from its contents, [Betas and other non-retail discs](YOUR_OWN_GAMES.md#betas-and-other-non-retail-discs)) |
+| Button | `nk_ui_button(ui, id, label, flags)` | label centred, `LABEL` in sentence case; 44 px (`_LARGE` 52 with `LABEL_L`, `_SMALL` 34 with `LABEL_S`); fits its label (`_GROW` fills); primary = accent fill, ink text; secondary = clear fill, `line_strong` edge, paper text; danger = `error` text; disabled = `dim` text, `line` edge (primary keeps a `surface_high` fill) |
+| Game card | `nk_ui_tile(ui, id, &spec)` | `surface_raised`, `line` edge, radius 12; art panel flush with the top (tint per title, badge top-left; the disc's own `ICON0.PNG` once read, a showcase demo's picture, or the "ART FROM YOUR DISC" placeholder); full name in `TILE_TITLE`; meta row: marker + status word in the status colour, disc ID right in `muted` (when another card has the disc ID, the end of the image's path that tells the two apart, such as `retail/Game.iso`, cut to the room the status leaves; Remove from library names it too, #4415). The badge says YOUR DISC, or BETA / UNOFFICIAL for a disc whose own ID is not a retail disc ID (a beta or prototype; its disc ID is the X... key Nakagawa derived from its contents, [Betas and other non-retail discs](YOUR_OWN_GAMES.md#betas-and-other-non-retail-discs)) |
 | Add card | `nk_ui_add_tile` | ground fill, `line_strong` edge; 44 px outlined plus in accent, centred name and one-line note |
 | Hero | `nk_ui_hero` | the title's art panel at 480:272 with a badge caption and the size note; the disc's `PIC1.PNG` fills it, else its `ICON0.PNG` sits centred, else the placeholder |
 | Status pill | `nk_ui_status_pill` | 26 px, `surface_high`, `line_strong`, radius 4, `LABEL_S` in the status colour, marker first |
@@ -483,7 +487,7 @@ blends only the rows each ribbon covers. All four ribbons use one table of opaci
 | Badge | `nk_ui_badge` | 20 px on `art_scrim`, radius 4, `MICRO` |
 | Eyebrow | `nk_ui_eyebrow` | `EYEBROW`; names a section or a card |
 | Card | `nk_ui_card_begin` | `surface_raised`, `line`, radius 12, 16/20 px padding |
-| Top bar | `nk_ui_top_bar` | Roomy has a 28 px mark, wordmark, `LABEL` tabs and an input chip. Compact has larger tabs and shows battery and time. |
+| Top bar | `nk_ui_top_bar` | Roomy has a 28 px mark, wordmark, `LABEL` tabs and an optional input label. Compact has larger tabs and shows battery and time. |
 | Prompt bar | `nk_ui_prompt_bar` | `surface_raised`; an optional hint in `CAPTION` `muted` on the left, used only for a screen-specific tip (never a standing disclaimer); glyph (24 px, current prompt style) + `LABEL` per action on the right, 18 px apart |
 | Vector art | `nk_ui_shapes` | rects, circles and convex polygons in a view box, fitted and centred; used for the N1 mark, the showcase demos' pictures and icons |
 
@@ -493,14 +497,14 @@ Prompt glyphs come from `nk_ui_prompt_glyph`, and the whole bar shows one set ch
 decode falls back to the project-drawn geometric form, which tests and SDL-free builds also use:
 
 - **Keyboard and mouse** (no pad connected, or a key or click was the last input): ENTER, ESC and the other keys as
-  keycaps, the arrow keys for MOVE, and the top bar's chip says KEYBOARD AND MOUSE.
+  keycaps and the arrow keys for Move. Where the input label is shown it says Keyboard and mouse.
 - **Controller** (a pad connected or was the last used): its D-pad for MOVE and its own face buttons, picked from the
   label SDL reports on the south button, never from the pad's name: A south gives the Xbox-style set, B south (A
   east) the Switch-style set, a cross the PlayStation-style set, and anything else the neutral position dots.
   Confirm and back follow position (south confirms), so a pad with A east shows B for confirm. With the confirm
-  button on east (`NkUiPrefs.confirm_east`) the two change places, and so do their glyphs (`nk_ui_prompt_face`). The chip names the
-  pad the way a player would: XBOX-STYLE CONTROLLER, NINTENDO-STYLE CONTROLLER, PLAYSTATION-STYLE CONTROLLER, or
-  CONTROLLER for the neutral set.
+  button on east (`NkUiPrefs.confirm_east`) the two change places, and so do their glyphs (`nk_ui_prompt_face`). The label names the
+  pad as Xbox-style controller, Nintendo-style controller, PlayStation-style controller, or Controller for the
+  neutral set.
 - **Touch** (a tap or a pen press was the last input: SDL's mouse events from `SDL_TOUCH_MOUSEID` or
   `SDL_PEN_MOUSEID`): no glyphs. Every prompt but Confirm and Move is a button with its label, and a tap on it does
   what the action's key does (`nk_ui_prompt_tap`), so the library's prompt bar offers FIND and SETTINGS to tap. A
@@ -520,6 +524,12 @@ art that fails the checks, keeps the placeholder. A picture is drawn by nk_ui it
 picture fills the art panel, cropped, and a contain picture (the icon) sits whole over it, both snapped to whole
 device pixels. Clay's image elements hold one picture each, cannot crop to fill, and keep an aspect ratio only by
 deriving the height from the width, so they would not make this simpler.
+
+The game page plays the disc's silent `ICON1.PMF` in the icon slot. **Moving icons** in Settings > Library
+also plays it on the selected card after 0.60 seconds. This switch starts off. Reduce motion, Performance mode
+and starting or running a game keep both icons still. The art worker uses the runtime's PSMF reader and H.264
+decoder. It keeps one loop in memory, up to 2 MiB of input and 360 frames of 144 × 80 pixels. A missing,
+damaged or unsupported clip leaves the still icon in place.
 
 Optional launcher sounds (Kenney's CC0 "Interface Sounds": a tick when focus moves, a chime on confirm, a click on
 back) are off by default; **Menu sounds** in Settings (`ui_sounds` in `settings.json`) turns them on. While they are off
@@ -570,12 +580,21 @@ Compact uses a 30 px mark, 20 px name and 17 px tabs with 22 px on each side. Fr
 these become 34, 24, 20 and 26 px. When space runs short the name goes first, then the clock, then
 the battery number. The prompt bar shows the input device.
 
-A running build adds a ring before the input chip or battery. It shows the percentage when known
+A running build adds a ring before the input label or battery. It shows the percentage when known
 and opens the queue. Only the ring takes focus among the readings. Compact checks battery power
 at most every 30 seconds, shows charging and leaves out a missing battery. The clock uses the
 system clock format and changes only on the minute.
 
 ### Library (C5, built)
+
+Settings > Library > Icon size offers Large (the default), Medium and Small. The first two show names
+under the icons. Small fits about 150 games at 1920 × 1080. The bottom bar names the selection.
+Square icons stay square. A missing icon shows up to three lines of the title on the tile.
+
+For a two-disc game the library shows disc one. The game page names the current disc and offers the
+other one. The two records keep their own paths, saves and settings. Pairing needs both disc numbers
+from PARAM.SFO, the same title, version and disc ID prefix, and just one copy of each disc.
+Older records without disc numbers stay separate until the discs are added again.
 
 Top bar with LIBRARY, ABOUT and SETTINGS tabs (SETTINGS opens the Settings view, whose page shows that tab active;
 Start or F1, the menu prompt, opens it too); `LIBRARY` in `DISPLAY` with the count of the user's games in `CAPTION` beside it ("7 titles"); a pager
@@ -648,6 +667,12 @@ since its file may hold other bytes now.
 
 ### Title detail (C5, built)
 
+The game page shows time played beside the disc version. Only the focused game counts, outside the pause menu.
+The game saves the total locally every 30 seconds and when play stops. In Options, About this copy shows
+the build version or older source commit, the size of the game's saves and the path and size of the image
+you added. For an Android document it shows the picked name. Calculate SHA-256 reads that image on request.
+The same row shows progress and Cancel, then Copy. Reset play time asks once more before it clears the total.
+
 Aside: the hero, then a GAME BUILD card (eyebrow, status pill, the status detail in `BODY_S` `muted`, and any input
 note in an inset `info` box). The detail follows the package state (ready, checking, building, check failed,
 missing, starting, running), never the primary action: while its game runs, a ready package says "Running now.
@@ -678,10 +703,11 @@ draws the whole card inside the page's visible area, with the page at rest and n
 it, a card that passes through the view for one frame, a dialog over the page, a minimised window or a frame SDL
 refused to present does not use it up.
 
-A game whose recorded rating is WON'T BOOT that can be built on this device has one sentence in `BODY_S` `warning`
-right above the action row: "You can build this game, but it may not start up yet." A game nobody has rated, an
-untested one included, has no such line, and neither has a page whose build button is disabled (#5511). Building
-stays possible (#5355).
+The game page shows the last test on this device for this disc image and Nakagawa version (#6312).
+It gives the date and says what the player saw the game do. A first picture alone cannot show that
+someone reached play. A stop names the message. If an older version ran and the new one stops,
+the page names that version and date, says where to get it and offers Report a problem.
+The report opens locally. Without a matching result the page says "No test for this copy on this version."
 
 On Android, when a replacement is ready, the notice and two choices come before the title. REPLACE AND
 PLAY gets focus. Down reaches PLAY INSTALLED if the installed build can run. The usual PLAY button waits
@@ -691,21 +717,14 @@ picked disc, the page shows the full reason and CHOOSE A DISC IMAGE in place of 
 One action row on the column's left edge has 52 px buttons (the primary action, PLAY when
 the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, PLAY MODE beside it
 for a game with Ace, then SAVES (the
-[Saves](#saves-built) dialog), CHEATS for a disc the user added (the [Cheats](#cheats-built) dialog) and BACK) and,
-last and 44 px, BUILD FOR ANDROID (EXPERIMENTAL) on a PC (the [Build for Android](#build-for-android-built) dialog),
-which shows there without scrolling (#4915), and the WHAT TO EXPECT card. A game with ad hoc play has PLAY ONLINE, 52 px
+[Saves](#saves-built) dialog), CHEATS for a disc the user added (the [Cheats](#cheats-built) dialog) and BACK).
+A game with ad hoc play has PLAY ONLINE, 52 px
 and never the default focus, on its own line under the row, with a `BODY_S` `muted` line below it: "Plays the original
 game with people around the world.", or "Build this game once to play online." when only its Ace package is there
 ([what it starts](ONLINE_FEATURES.md#online-play), #5842). It goes while a game starts or runs and while this one
-builds. A game nothing is known about (no record, no words, no tier) has no card: one `BODY_S` `muted`
-line right under the action row says "No test results yet. This game may not start.", except while the game runs
-(#4320). The card's eyebrow carries a player tier chip (PERFECT and PLAYABLE `ready`, IN-GAME
-and MENU `info`, TITLE SCREEN `warning`, WON'T BOOT `error`; no chip for a result without a tier). Below it come
-one or two plain sentences on what to expect on this device in `BODY_S` `paper`, then the known issues in `muted`
-when there are any. The tier comes from the title's own player record, or else from its `docs/COMPATIBILITY.md`
-status word through the table in [Status words](COMPATIBILITY.md#status-words). The status word itself describes
-the project's test route and read as a claim about the user's game (#1297), so only developer mode names it, in a
-`FOOTNOTE` on the card. A title with an enhancement package then has an ENHANCEMENTS card (eyebrow and a tag,
+builds. The details page shows the same dated result or says there are no test results yet.
+
+A title with an enhancement package then has an ENHANCEMENTS card (eyebrow and a tag,
 OPTIONAL for a package the maintainer released and EXPERIMENTAL for any other; [ENHANCEMENT_CONTRACT.md](ENHANCEMENT_CONTRACT.md#910-experimental-or-released)
 section 9.10). Only a package found in the source tree's `assets/enhancements/` can read OPTIONAL, never one from
 the user's data folder, which is tagged EXPERIMENTAL whatever it declares. The card holds the switch 60 FPS GAME
@@ -716,7 +735,7 @@ section 9). When the switch is saved on but the package is gone, the card stays 
 primary action reads ENHANCEMENT UNAVAILABLE. A package file for this game that is not used has one `BODY_S` `warning`
 line at the end of the card, which says why; it never blocks the game (#4965). Under the cards, one row that wraps at a larger text size: ADD TO
 STEAM (the [Add to Steam](#add-to-steam-built) dialog), REPORT A PROBLEM, and REMOVE FROM LIBRARY (a `DANGER`
-button). ADD TO STEAM, BUILD FOR ANDROID and REMOVE FROM LIBRARY are for a disc the user added and are left off the showcase demos;
+button). ADD TO STEAM and REMOVE FROM LIBRARY are for a disc the user added and are left off the showcase demos;
 ADD TO STEAM is also left off a disc whose ID is not letters, digits, `-` and `_`, which a shortcut cannot name.
 REMOVE FROM LIBRARY is also left off while that game starts or runs, a package builds, a disc is being copied or
 another game is being removed.
@@ -1034,12 +1053,15 @@ While a request is on its way, the card shows only what it is doing and CANCEL. 
 
 ### Build for Android (built)
 
-BUILD FOR ANDROID (EXPERIMENTAL) on the title page, last in the action row, opens a flow card, 640 px wide, over it
-(#3956). It is offered for a disc the user added, on a PC; the Android app has no such button. The build is
+On a computer, a disc the user added has **Options > Build for other devices > Android** (#6311).
+Android is the only target. Continue on the setup note opens the 640 px build card (#3956).
+With **Don't show this again** on, Android opens the card directly. **Show setup note** brings the note back.
+The Android app has no device list. The build is
 [`nk_cli.py build-package --target android`](ANDROID_DEVELOPMENT.md#build-the-package-on-the-pc-experimental), written to
 `<user data>/exports/android/<package name>`. The title names the build selected by Play mode,
 Standard by default, or Ace with 60 FPS, wider view or both. The eyebrow is BUILD FOR ANDROID
-(EXPERIMENTAL) with an `accent_dark` diamond, then the game's name in `TITLE` and one `BODY_S` `muted` line that explains how to copy the build and get the tools. The build tools download is BUILD GAME's,
+(EXPERIMENTAL) with an `accent_dark` diamond, then the game's name in `TITLE` and one `BODY_S` `muted` line that explains
+how to copy the build and get the tools. The build tools download is BUILD GAME's,
 behind its consent card, per build. A box follows: NAKAGAWA APK
 in `LABEL_S` `muted` over the chosen APK's file name in `DATA`, or "None chosen." and what to choose. The APK chosen is
 kept for every game until the player closes. One row of buttons: CHOOSE APK (the system's file picker for `.apk`
@@ -1094,24 +1116,18 @@ last frame.
 CHEATS on the title page, between SAVES and BACK, opens a flow card, 720 px wide, over it (#2639). The button is
 there for a disc the user added, not for the showcase demos, and reads "CHEATS (2 ON)" while the Cheats setting is on
 and a start would apply cheats. The eyebrow is CHEATS (EXPERIMENTAL) with an `accent_dark` diamond, then the game's name in `TITLE`
-and one `BODY_S` `muted` line saying where the list is from ("From your file cheats/*DISC_ID*.ini.", or the cheat
-database) and that a change applies the next time the game starts. For a missing file, Android points to the cheat
-database in Settings. A computer also shows where to put the file. A `warning` line follows when the file or the
-saved choices cannot be used. The next `BODY_S` line says
-what a start applies: "Cheats are off. Nothing here applies until you turn Cheats on." in `muted`, or the count of
-cheats on in `ready`, in `warning` when one of them cannot run. One row of buttons: CHEATS: ON or CHEATS: OFF (the
-Settings switch, the first focus) and BACK. A `BODY_S` `warning` line under them says why the last change was
-refused. A `LABEL_S` `muted` line counts the list ("CHEATS 1-4 OF 12"), with PREVIOUS and NEXT, small buttons that change
-the page, at its right, so paging stays on screen however long the reasons below are. A box then lists four at a time: each row
-shows the cheat's name in `paper` and the same switch. A cheat that cannot run also shows CANNOT RUN or
-ON, CANNOT RUN in `DATA` and the reason in `BODY_S`, both in `warning`. It can be switched off, but cannot be
-switched on. At the 960 x 540 minimum window a page whose rows carry reasons can be taller than the card, which
-then scrolls. On the test page (four rows, two of them with reasons, under a refused change), at 100% text the
-buttons, PREVIOUS, NEXT and every row's switch are on screen before any scroll, and the last reason is reached by
-scrolling. At 150% text the buttons, PREVIOUS, NEXT and only the first row's switch are; the card scrolls to the
-other three switches (`test_cheats_panel` and the switch places in `tests/native/test_player_screens.c`). Each reason adds lines
-above the rows after it, so a page with more reasons needs the scroll sooner. Back closes the card. Prompt bar: MOVE,
-SELECT, BACK.
+and a Search field above the list. Search opens the shared keyboard. Done filters names and Clear shows the
+whole list. A line names the file or database and says when changes apply. For a missing file Android points to
+the database in Settings. A computer also shows where to put the file. Warnings stay visible for a bad file or
+a failed save. The count covers all choices, even those outside the search.
+
+The Settings switch has first focus. Turn all off clears this game's choices in the current source. Back
+leaves the panel. The list scrolls with a wheel, a drag, Page Up and Page Down or the pad's triggers. Moving
+focus brings the next row into view. Each row has the cheat's name, a switch and (i). A refused cheat says
+Cannot run or On, cannot run. It can be turned off. Its details give the line and reason. Details also show
+the full name, the file's note when present and the write limit for a supported cheat. Back returns to (i).
+On narrow screens the controls sit under the name. Only the rows in view and their neighbours need layout
+(`test_cheats_panel` in `tests/native/test_player_screens.c`).
 
 ### About (built)
 
@@ -1176,11 +1192,11 @@ Both the word and the knob position identify the state without colour. When a sw
 state, its knob slides to the other end over `NK_UI_MOTION_FAST` with the same ease-out as the other
 transitions, and the track and knob colours follow it (#5338). The state, the word, focus and input change at
 once: only the drawing eases. A switch that first appears, a list row that now shows another item
-(`nk_ui_toggle_subject`: the next page of cheats), a disabled one, and every switch under Reduce motion, is
+(`nk_ui_toggle_subject`), a disabled one, and every switch under Reduce motion, is
 drawn at its end at once. Interface size scales the track and knob. Text size scales only the label.
 The full control area is a single target. It is as tall as the button the switch took the place of
 (`nk_ui_button_configuration` with the same flags: a control-height button on Controls, the wizard, the online
-and update settings, the game page and the developer log; a small button on the Settings rows and the cheat
+and update settings, the game page, Cheats and the developer log, and a small button on Settings
 rows), so no row grows when a switch replaces a button. A switch in a column or a row that fills its cell takes
 the cell's width; one sized by its own contents is as wide as its word and track, which is not the button's
 width. On the game page's ENHANCEMENTS row, which wraps, the 60 FPS switch can therefore start the next line at
@@ -1235,7 +1251,7 @@ host too wide for the button beside that name goes into the row's sentence.
 ACCESSIBILITY (#1739) has four settings plus Theme where available. Each has a button that steps through its values beside a
 sentence saying what it does and what Windows asks for now: INTERFACE SIZE (Automatic,
 100, 125, 150 or 200%, limited by the room for the chosen layout), TEXT SIZE
-(Standard, Large or Larger: 100, 125 or 150% type, with controls and the layout's spacing kept, in any window), HIGH
+(Standard, Large, Larger or Largest at 100, 125, 150 or 200% type, with controls and the layout's spacing kept, in any window), HIGH
 CONTRAST and REDUCE MOTION (Automatic, On or Off; Automatic follows Windows' contrast themes and Animation effects,
 and Android's Remove animations,
 read every frame, so a change there applies at once). The buttons share one column. At a larger text size it is
@@ -1661,6 +1677,14 @@ keeps the cut. The build keeps running. Developer mode and PSP fonts live in Set
   library. A disc whose program can't be decrypted gets the plain reason and its folder, never a request for a
   key file.
 
+### Launcher questions
+
+The SDL launcher retains the last full page in a render target. A question draws a translucent scrim and its own
+controls over that still. Only the question receives input. A first page without a previous frame, or a renderer
+without target textures, uses the solid page colour. A device reset drops the retained page.
+When several library notices are waiting, Next shows one at a time. The local calendar determines Today and
+Yesterday, and the computer's clock format determines how the time appears. Backup names retain seconds.
+
 ### In-game overlay (C9c, built)
 
 Drawn by the runtime over the frozen game frame under the `scrim` while the game is paused
@@ -1811,7 +1835,7 @@ wording, do not exist yet.
   Settings > Accessibility. Under that rule, the small controls are the value, switch and - / + buttons on the rows
   of the main Settings page and the Controls page (with the Controls page's stick, controller and calibrate
   buttons), the storage rows' buttons in Settings, the build queue's row buttons, a save's RESTORE and the Saves
-  card's NEWER and OLDER, a cheat's switch and the Cheats card's PREVIOUS and NEXT, the account buttons of Add to
+  card's NEWER and OLDER, the account buttons of Add to
   Steam, Build for Android's OPEN FOLDER, the game page's HIDE on its picture notice, the buttons on the
   library's update, disc check and rebuild notices, and the error card's SEE EXISTING
   REPORTS (with REPORT THIS GAME too when the card offers a known issue). Two more are small to save room: the
@@ -1819,7 +1843,7 @@ wording, do not exist yet.
   of cards still fits under the find box at 1280 x 720. The in-game menu's entries under RESUME turn small only
   when the full-size menu does not fit the game window (`overlay_pause.c`). RESUME is 52 px in the full menu and
   44 px in the compact menu. The
-  interface size (100 to 200%) scales the whole layout through the density, and the text size (100, 125 or 150%)
+  interface size (100 to 200%) scales the whole layout through the density, and the text size (100, 125, 150 or 200%)
   scales type alone, with the layout reflowing around it.
 - Reduce motion holds the waves and makes transitions cuts; Automatic follows Windows' Animation effects and Android's
   Remove animations.
@@ -1857,9 +1881,9 @@ How the backgrounds are measured:
 
 - A colour with alpha is composited over what it is drawn on before measuring, channel by channel in sRGB bytes
   as `nk_ui_composite_luminance` does. The worst case is used: `art_scrim` under a badge over a white picture.
-- Text on the ground can sit over the waves or the library backdrop. Their brightness is capped at a luminance of
-  `NK_UI_WAVES_LUMINANCE_MAX` (`nk_ui_waves_compute_cap`, `nk_ui_backdrop_scrim`), so the record measures the
-  ground pairs a second time against a background of exactly that luminance (`wave_limit`).
+- The animated background uses `NK_UI_WAVES_LUMINANCE_MAX`. The library still has a separate ceiling
+  for each channel. The core test checks every pixel in both orientations against the ceiling and
+  the token test checks lettering against that brightest possible pixel.
 - Text inside a box that is filled with the ground (a details box, a Settings stepper) counts as text on the ground.
 
 The default theme's enabled switches meet the 3:1 non-text target. The token record below measures each
@@ -1867,33 +1891,16 @@ pair once. A pair also used for lettering keeps the stricter text check.
 
 | Switch part | `surface` | `surface_raised` | `surface_high` |
 | --- | ---: | ---: | ---: |
-| OFF edge (`selected_neutral_edge`) | 4.16:1 | 3.86:1 | 3.55:1 |
-| ON track (`accent_dark`) | 7.18:1 | 6.66:1 | 6.13:1 |
+| OFF edge (`selected_neutral_edge`) | 6.73:1 | 5.60:1 | 4.48:1 |
+| ON track (`accent_dark`) | 14.39:1 | 11.98:1 | 9.58:1 |
 
-The OFF knob (`muted` on `line_strong`) measures 4.70:1. The ON knob (`ink` on `accent_dark`) measures 6.84:1.
-
-Not measured, because the code has no rule for them yet: control and card edges (`line` is 1.2:1 and `line_strong`
-1.6:1 on the ground), decorative vector art, the waves themselves, and the inactive prompt glyph dots
-(`placeholder`).
+The OFF knob on its track measures 3.31:1. The ON knob measures 13.69:1.
 
 ### Known shortfalls
 
-These pairs are drawn today and fall below their target. They are recorded, not fixed: how the UI looks is the
-owner's decision. `KNOWN_SHORTFALLS` in `tests/native/test_player_ui.py` holds the same list with the same ratios,
-so an improvement or a further drop fails the test until both are updated.
-
-| Text or edge | On | Ratio | Target | Where |
-| --- | --- | --- | --- | --- |
-| `dim` | `ground` | 4.16 | 4.5 | in ground-filled boxes, the update link in Settings and the file being copied in first run; disabled button labels; a dimmed row's chips and arrows |
-| `dim` | `panel` | 3.86 | 4.5 | the title page's developer line, in a card; the build-tool download's per-item line; disabled buttons on a card |
-| `dim` | `control` | 3.55 | 4.5 | a disabled primary button |
-| `selected_neutral_edge_dimmed` | `control` | 2.64 | 3 | a dimmed row's current value against its own `surface_high` box (accepted when it was added, as a dimmed row is inert) |
-
-WCAG's contrast rule exempts the disabled controls among these; the footnotes and notes are not exempt. A game card's
-disc ID, the art placeholder's caption and the in-game overlay's footnotes are drawn in `muted`, and must not fall
-short: `PlayerUiDesignTokenTests` holds them at 4.5:1 on every fill the source draws under them, and
-`launcher-secret-selftest` draws the card in every launcher theme, at rest, focused, hovered and pressed, on each art
-tint.
+The default palette has no exceptions in the measured pairs. The disabled label and the weaker
+selection edge meet the same targets as enabled controls. Copy labels, titles in place of icons and
+overlay footnotes must each reach 4.5:1 on all their backgrounds.
 
 ## Building and checking a screen
 
@@ -1942,7 +1949,7 @@ Found while writing the [Token record](#token-record). None is changed here: eac
 until one is settled the record lists the code as it is.
 
 - `capture` is in the theme and in the Colour table, but no screen draws it.
-- `focus` and `accent_dark` are two fields with one value (`#6B9FF0`): the ring reads `focus`, while focused
+- `focus` and `accent_dark` are two fields with one value (`#80F6DA`): the ring reads `focus`, while focused
   steppers and overlay rows draw their edge in `accent_dark`.
 - Copies of theme colours outside the theme, which a theme change would not reach: `NK_UI_ACCENT_RGBA` and
   `NK_UI_PAPER_RGBA` (the N1 mark and the showcase art, `nk_ui_widgets.c`), and the empty library's disc icon
@@ -1995,37 +2002,46 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
 ```json
 {
   "colours": [
-    {"name": "ink", "value": "#10151C", "role": "text and icons on an accent fill"},
-    {"name": "paper", "value": "#F5F7FA", "role": "primary text; prompt glyph tint"},
-    {"name": "surface", "value": "#0B0F14", "role": "window ground; boxes inside cards (details, steppers, wizard boxes)"},
-    {"name": "surface_raised", "value": "#121821", "role": "cards, panels, dialogs, flow cards, prompt bar"},
-    {"name": "surface_high", "value": "#18202B", "role": "chips, pills, tags; focused or hovered secondary button, row and tab; disabled primary button"},
-    {"name": "accent_dark", "value": "#6B9FF0", "role": "brand blue: primary button, lit option, active tab rule, progress, accent eyebrows and text"},
+    {"name": "ink", "value": "#071927", "role": "text on an accent fill"},
+    {"name": "paper", "value": "#F5F8FF", "role": "primary text; prompt glyph tint"},
+    {"name": "surface", "value": "#081222", "role": "page background"},
+    {"name": "surface_raised", "value": "#14243B", "role": "cards, panels, dialogs, flow cards, prompt bar"},
+    {"name": "surface_high", "value": "#21354D", "role": "chips, pills, tags; focused or hovered secondary button, row and tab; disabled primary button"},
+    {"name": "accent_dark", "value": "#80F6DA", "role": "primary actions, current selection and progress"},
     {"name": "accent_light", "value": "#2F6FD0", "role": "accent on a light surface; reserved, the UI has none"},
-    {"name": "accent_pressed", "value": "#4F86DC", "role": "pressed primary button or lit option"},
-    {"name": "ready", "value": "#2DD4BF", "role": "Ready, done steps, a written report"},
-    {"name": "warning", "value": "#DBB024", "role": "needs setup, failed stage, developer mode"},
-    {"name": "info", "value": "#C29AF4", "role": "experimental, informational notes"},
-    {"name": "error", "value": "#FF7B72", "role": "unsupported, failed, remove; danger button text"},
-    {"name": "muted", "value": "#9AA4B2", "role": "secondary text"},
-    {"name": "focus", "value": "#6B9FF0", "role": "the focus ring"},
-    {"name": "line", "value": "#1C232D", "role": "hairlines, card edges, disabled button edge"},
+    {"name": "accent_pressed", "value": "#59CBB5", "role": "pressed primary button"},
+    {"name": "ready", "value": "#2DD4BF", "role": "ready status"},
+    {"name": "warning", "value": "#FFDA87", "role": "needs setup, failed stage, developer mode"},
+    {"name": "info", "value": "#C29AF4", "role": "experimental features and notes"},
+    {"name": "error", "value": "#FF9D97", "role": "unsupported, failed, remove; danger button text"},
+    {"name": "muted", "value": "#B5C5DA", "role": "secondary text and copy labels"},
+    {"name": "focus", "value": "#80F6DA", "role": "keyboard and controller focus ring"},
+    {"name": "line", "value": "#34455D", "role": "hairlines, card edges, disabled button edge"},
     {"name": "welcome_intro", "value": "#E3EAF2", "role": "welcome tagline"},
     {"name": "welcome_edge", "value": "#8A95A5", "role": "welcome button edge"},
-    {"name": "line_strong", "value": "#2E3846", "role": "control and chip edges, focused card edge, progress track"},
-    {"name": "dim", "value": "#6B7684", "role": "disabled text and footnotes"},
-    {"name": "pressed", "value": "#222C39", "role": "pressed secondary button, row, tab or card"},
+    {"name": "line_strong", "value": "#536780", "role": "control and chip edges, focused card edge, progress track"},
+    {"name": "dim", "value": "#98A7BC", "role": "disabled controls and footnotes"},
+    {"name": "pressed", "value": "#21354D", "role": "pressed secondary button, row, tab or card"},
     {"name": "pressed_danger", "value": "#2A1A1C", "role": "pressed danger button"},
-    {"name": "scrim", "value": "#0B0F14C7", "role": "the ground at 78% over the frozen game frame under the in-game overlay"},
-    {"name": "art_scrim", "value": "#0B0F14B8", "role": "the ground at 72% under a badge on title art"},
+    {"name": "scrim", "value": "#081222C7", "role": "the ground at 78% over the frozen game frame under the in-game overlay"},
+    {"name": "art_scrim", "value": "#081222B8", "role": "the ground at 72% under a badge on title art"},
     {"name": "art_label", "value": "#C9D6E3", "role": "the size note on the hero art"},
     {"name": "placeholder", "value": "#3A4552", "role": "art placeholder outline, inactive prompt glyph dots"},
-    {"name": "capture", "value": "#223046", "role": "a row waiting for a button press; drawn nowhere on main"},
-    {"name": "accent_hover", "value": "#8FB8F2", "role": "primary button or lit option under the pointer"},
-    {"name": "selected_neutral_edge", "value": "#6B7684", "role": "edge of a current value marked without the accent; a page's scroll bar thumb"},
-    {"name": "selected_neutral_edge_dimmed", "value": "#576270", "role": "that edge on a dimmed row"}
+    {"name": "capture", "value": "#223046", "role": "control waiting for input"},
+    {"name": "accent_hover", "value": "#ACFFEB", "role": "primary button under the pointer"},
+    {"name": "selected_neutral_edge", "value": "#889DB5", "role": "neutral selected value and scroll thumb"},
+    {"name": "selected_neutral_edge_dimmed", "value": "#778AA3", "role": "edge of an inert selected value"}
   ],
   "outside_theme": [
+    {"name": "mark_paper", "source": "src/ui/nk_ui_theme.h", "symbol": "NK_UI_MARK_PAPER", "value": "#F5F8FF", "role": "white strokes of the mark"},
+    {"name": "mark_ink", "source": "src/ui/nk_ui_theme.h", "symbol": "NK_UI_MARK_INK", "value": "#0D223E", "role": "the mark on pale artwork"},
+    {"name": "mark_mint", "source": "src/ui/nk_ui_theme.h", "symbol": "NK_UI_MARK_MINT", "value": "#80F6DA", "role": "mint strokes of the mark"},
+    {"name": "shelf_limit", "source": "src/ui/nk_ui_theme.h", "symbol": "NK_UI_SHELF_LIMIT", "value": "#244C9B", "role": "brightest permitted library pixel"},
+    {"name": "action_edge", "source": "src/ui/nk_ui_theme.h", "symbol": "NK_UI_ACTION_EDGE", "value": "#8193A9", "role": "secondary action outline"},
+    {"name": "action_fill", "source": "src/ui/nk_ui_theme.h", "symbol": "NK_UI_ACTION_FILL", "value": "#101E33", "role": "secondary action fill"},
+    {"name": "dock_color", "source": "src/ui/nk_ui_theme.h", "symbol": "NK_UI_DOCK_COLOR", "value": "#081427", "role": "launch bar"},
+    {"name": "device_backdrop", "source": "src/ui/nk_ui_theme.h", "symbol": "NK_UI_DEVICE_BACKDROP", "value": "#0A1B1A", "role": "device panel surround"},
+    {"name": "setup_rail", "source": "src/ui/nk_ui_theme.h", "symbol": "NK_UI_SETUP_RAIL", "value": "#557087", "role": "remaining setup progress"},
     {"name": "hc_ring_white", "source": "src/ui/nk_ui.c", "symbol": "nk_ui_focus_ring", "value": "#FFFFFF", "role": "high-contrast focus ring"},
     {"name": "hc_keyline_black", "source": "src/ui/nk_ui.c", "symbol": "nk_ui_focus_ring", "value": "#000000", "role": "the keylines either side of the high-contrast ring"},
     {"name": "log_box_build", "source": "src/player/ui/scr_build.c", "symbol": "scr_flow_box_style fill", "value": "#080B0F", "role": "the build log box"},
@@ -2067,6 +2083,18 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
     {"name": "theme_contrast_black", "source": "src/player/ui/launcher_themes.c", "symbol": "RGBA_BLACK", "value": "#000000", "role": "the darkest end a derived colour is moved toward for contrast"}
   ],
   "metrics": [
+    {"name": "NK_UI_MARK_PAPER", "source": "src/ui/nk_ui_theme.h", "value": "0xF5F8FFFFu", "role": "white strokes of the mark"},
+    {"name": "NK_UI_MARK_INK", "source": "src/ui/nk_ui_theme.h", "value": "0x0D223EFFu", "role": "the mark on pale artwork"},
+    {"name": "NK_UI_MARK_MINT", "source": "src/ui/nk_ui_theme.h", "value": "0x80F6DAFFu", "role": "mint strokes of the mark"},
+    {"name": "NK_UI_SHELF_LIMIT", "source": "src/ui/nk_ui_theme.h", "value": "0x244C9BFFu", "role": "brightest permitted library pixel"},
+    {"name": "NK_UI_ACTION_EDGE", "source": "src/ui/nk_ui_theme.h", "value": "0x8193A9FFu", "role": "secondary action outline"},
+    {"name": "NK_UI_ACTION_FILL", "source": "src/ui/nk_ui_theme.h", "value": "0x101E33FFu", "role": "secondary action fill"},
+    {"name": "NK_UI_DOCK_COLOR", "source": "src/ui/nk_ui_theme.h", "value": "0x081427FFu", "role": "launch bar"},
+    {"name": "NK_UI_DEVICE_BACKDROP", "source": "src/ui/nk_ui_theme.h", "value": "0x0A1B1AFFu", "role": "device panel surround"},
+    {"name": "NK_UI_SETUP_RAIL", "source": "src/ui/nk_ui_theme.h", "value": "0x557087FFu", "role": "remaining setup progress"},
+    {"name": "NK_UI_PAGE_RADIUS", "source": "src/ui/nk_ui_theme.h", "value": 12, "role": "action corners"},
+    {"name": "NK_UI_COMMAND_HEIGHT_EM", "source": "src/ui/nk_ui_theme.h", "value": 3.05, "role": "action height in body text units"},
+    {"name": "NK_UI_ICON_RADIUS", "source": "src/ui/nk_ui_theme.h", "value": 9, "role": "disc icon corners"},
     {"name": "NK_UI_SPACE_1", "source": "src/ui/nk_ui_theme.h", "value": 4, "role": "spacing step, px"},
     {"name": "NK_UI_SPACE_2", "source": "src/ui/nk_ui_theme.h", "value": 8, "role": "spacing step, px"},
     {"name": "NK_UI_SPACE_3", "source": "src/ui/nk_ui_theme.h", "value": 12, "role": "spacing step, px"},
@@ -2101,12 +2129,13 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
     {"name": "NK_UI_NARROW_WIDTH", "source": "src/ui/nk_ui_theme.h", "value": 900, "role": "logical width below which the gutter narrows"},
     {"name": "NK_UI_BODY_PAD_TOP", "source": "src/ui/nk_ui_theme.h", "value": 24, "role": "body padding above"},
     {"name": "NK_UI_BODY_PAD_BOTTOM", "source": "src/ui/nk_ui_theme.h", "value": 16, "role": "body padding below"},
-    {"name": "NK_UI_TILE_MIN_WIDTH", "source": "src/ui/nk_ui_theme.h", "value": 236, "role": "narrowest game card; the library's columns are how many fit"},
+    {"name": "NK_UI_TILE_MIN_PITCH", "source": "src/ui/nk_ui_theme.h", "value": 124, "role": "minimum pitch to save a third shelf row"},
     {"name": "NK_UI_TILE_GAP", "source": "src/ui/nk_ui_theme.h", "value": 20, "role": "gap between game cards"},
-    {"name": "NK_UI_TILE_ROW_GAP", "source": "src/ui/nk_ui_theme.h", "value": 16, "role": "gap between rows of game cards"},
-    {"name": "NK_UI_TILE_MAX_COLUMNS", "source": "src/ui/nk_ui_theme.h", "value": 6, "role": "most library columns"},
-    {"name": "NK_UI_TILE_ART_RATIO", "source": "src/ui/nk_ui_theme.h", "value": 0.53, "role": "game card art height / card width"},
-    {"name": "NK_UI_TILE_BODY_HEIGHT", "source": "src/ui/nk_ui_theme.h", "value": 90, "role": "game card body at the 100% text size"},
+    {"name": "NK_UI_TILE_ROW_GAP", "source": "src/ui/nk_ui_theme.h", "value": 16, "role": "gap between rows"},
+    {"name": "NK_UI_TILE_ASPECT", "source": "src/ui/nk_ui_theme.h", "value": 1.8, "role": "disc icon width over height"},
+    {"name": "NK_UI_TILE_MAX_ART", "source": "src/ui/nk_ui_theme.h", "value": 216, "role": "maximum icon width on the main grid"},
+    {"name": "NK_UI_TILE_DOUBLE_HEIGHT", "source": "src/ui/nk_ui_theme.h", "value": 160, "role": "small library icon height limit in physical pixels"},
+    {"name": "NK_UI_TILE_TITLE_LINES", "source": "src/ui/nk_ui_theme.h", "value": 3, "role": "nominal caption lines for paging"},
     {"name": "NK_UI_DETAIL_ASIDE_WIDTH", "source": "src/ui/nk_ui_theme.h", "value": 520, "role": "title page hero column"},
     {"name": "NK_UI_DETAIL_GAP", "source": "src/ui/nk_ui_theme.h", "value": 32, "role": "title page column gap"},
     {"name": "NK_UI_HERO_ASPECT", "source": "src/ui/nk_ui_theme.h", "value": "NK_PSP_DISPLAY_HEIGHT_F / NK_PSP_DISPLAY_WIDTH_F", "role": "hero art height / width, the PSP screen's 272:480"},
@@ -2143,26 +2172,27 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
     {"name": "DISPLAY", "font": "NK_UI_FONT_DISPLAY_BOLD", "size_px": 30, "line_px": 32, "tracking_em": 0.04, "wraps": false, "role": "screen names"},
     {"name": "WORDMARK", "font": "NK_UI_FONT_DISPLAY_BOLD", "size_px": 18, "line_px": 20, "tracking_em": 0.06, "wraps": false, "role": "the top bar's wordmark"},
     {"name": "TITLE_XL", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 30, "line_px": 34, "tracking_em": 0, "wraps": true, "role": "a game's name on its page, a wizard step's title"},
-    {"name": "TITLE", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 22, "line_px": 28, "tracking_em": 0, "wraps": true, "role": "dialog and panel titles"},
+    {"name": "TITLE", "font": "NK_UI_FONT_DISPLAY_BOLD", "size_px": 22, "line_px": 28, "tracking_em": 0, "wraps": true, "role": "dialog and panel titles"},
     {"name": "HEADING", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 17, "line_px": 24, "tracking_em": 0, "wraps": true, "role": "card headings"},
-    {"name": "TILE_TITLE", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 15, "line_px": 20, "tracking_em": 0, "wraps": true, "role": "game card names"},
+    {"name": "TILE_TITLE", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 15, "line_px": 18, "tracking_em": 0, "wraps": true, "role": "game card names"},
     {"name": "BODY_L", "font": "NK_UI_FONT_BODY", "size_px": 17, "line_px": 26, "tracking_em": 0, "wraps": true, "role": "lead paragraphs"},
     {"name": "BODY", "font": "NK_UI_FONT_BODY", "size_px": 15, "line_px": 22, "tracking_em": 0, "wraps": true, "role": "running text"},
     {"name": "BODY_S", "font": "NK_UI_FONT_BODY", "size_px": 14, "line_px": 21, "tracking_em": 0, "wraps": true, "role": "card paragraphs"},
     {"name": "CAPTION", "font": "NK_UI_FONT_BODY", "size_px": 13, "line_px": 19, "tracking_em": 0, "wraps": true, "role": "hints, counts, notes"},
     {"name": "FOOTNOTE", "font": "NK_UI_FONT_BODY", "size_px": 12, "line_px": 16, "tracking_em": 0, "wraps": true, "role": "sources and fine print"},
-    {"name": "LABEL", "font": "NK_UI_FONT_MONO_MEDIUM", "size_px": 12, "line_px": 16, "tracking_em": 0.08, "wraps": false, "role": "buttons, prompts, tabs"},
-    {"name": "LABEL_L", "font": "NK_UI_FONT_MONO_MEDIUM", "size_px": 14, "line_px": 18, "tracking_em": 0.12, "wraps": false, "role": "the large button"},
-    {"name": "LABEL_S", "font": "NK_UI_FONT_MONO_MEDIUM", "size_px": 11, "line_px": 14, "tracking_em": 0.06, "wraps": false, "role": "chips, card meta rows, small buttons"},
-    {"name": "EYEBROW", "font": "NK_UI_FONT_MONO_MEDIUM", "size_px": 11, "line_px": 14, "tracking_em": 0.12, "wraps": false, "role": "section headers"},
+    {"name": "LABEL", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 12, "line_px": 16, "tracking_em": 0, "wraps": false, "role": "buttons, prompts, tabs"},
+    {"name": "LABEL_L", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 14, "line_px": 18, "tracking_em": 0, "wraps": false, "role": "the large button"},
+    {"name": "LABEL_S", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 11, "line_px": 14, "tracking_em": 0, "wraps": false, "role": "chips, card meta rows, small buttons"},
+    {"name": "EYEBROW", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 11, "line_px": 14, "tracking_em": 0, "wraps": false, "role": "section headers"},
     {"name": "MICRO", "font": "NK_UI_FONT_MONO_MEDIUM", "size_px": 10, "line_px": 12, "tracking_em": 0.08, "wraps": false, "role": "badges and notes over art"},
     {"name": "DATA", "font": "NK_UI_FONT_MONO", "size_px": 12, "line_px": 16, "tracking_em": 0, "wraps": false, "role": "disc IDs, figures, paths, log lines"},
-    {"name": "TAB", "font": "NK_UI_FONT_MONO_MEDIUM", "size_px": 17, "line_px": 22, "tracking_em": 0.06, "wraps": false, "role": "compact top bar tab"},
-    {"name": "TAB_WIDE", "font": "NK_UI_FONT_MONO_MEDIUM", "size_px": 20, "line_px": 24, "tracking_em": 0.06, "wraps": false, "role": "compact top bar tab"},
+    {"name": "TAB", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 17, "line_px": 22, "tracking_em": 0, "wraps": false, "role": "compact top bar tab"},
+    {"name": "TAB_WIDE", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 20, "line_px": 24, "tracking_em": 0, "wraps": false, "role": "compact top bar tab"},
     {"name": "BRAND", "font": "NK_UI_FONT_DISPLAY_BOLD", "size_px": 20, "line_px": 24, "tracking_em": 0.06, "wraps": false, "role": "compact top bar wordmark"},
     {"name": "BRAND_WIDE", "font": "NK_UI_FONT_DISPLAY_BOLD", "size_px": 24, "line_px": 28, "tracking_em": 0.06, "wraps": false, "role": "compact top bar wordmark"}
   ],
   "backgrounds": [
+    {"name": "shelf", "colour": "shelf_limit", "role": "brightest allowed pixel under the library"},
     {"name": "ground", "colour": "surface", "role": "the page, and ground-filled boxes inside cards"},
     {"name": "welcome_buttons", "colour": "scrim", "over": "#FFFFFF", "role": "welcome button backing even over white"},
     {"name": "welcome", "luminance": "NK_UI_WAVES_WELCOME_MAX", "role": "brightest welcome wave"},
@@ -2187,6 +2217,8 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
     {"name": "hc_keyline", "colour": "hc_keyline_black", "role": "the high-contrast ring's keylines"}
   ],
   "pairs": [
+    {"text": "paper", "on": "shelf", "kind": "text", "roles": ["TILE_TITLE", "CAPTION"], "where": "titles and copy labels under icons"},
+    {"text": "muted", "on": "shelf", "kind": "text", "roles": ["TILE_TITLE", "CAPTION"], "where": "titles and copy labels under icons"},
     {"text": "paper", "on": "welcome", "kind": "text", "roles": ["DISPLAY", "WORDMARK"], "where": "welcome heading and start name"},
     {"text": "welcome_intro", "on": "welcome", "kind": "text", "roles": ["BODY_L"], "where": "welcome tagline"},
     {"text": "welcome_edge", "on": "welcome_buttons", "kind": "edge", "where": "welcome secondary buttons"},

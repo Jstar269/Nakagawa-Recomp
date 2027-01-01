@@ -124,6 +124,7 @@ typedef enum { HOLD_NONE = 0, HOLD_SPAN, HOLD_CODE, HOLD_UNDO, HOLD_NULL } HoldW
 
 typedef struct {
     char name[NK_CHEATS_NAME_MAX];
+    char note[NK_CHEATS_NAME_MAX];
     char reason[NK_CHEATS_REASON_MAX];
     uint32_t file_line;
     uint32_t refused_line;
@@ -347,7 +348,15 @@ static void parse_text(NkCheatSet *set, const char *text, size_t size, bool data
         if (file_line != UINT32_MAX) file_line++;
         while (len > 0u && is_blank(line[0])) { line++; len--; }
         while (len > 0u && is_blank(line[len - 1u])) len--;
-        if (len == 0u || line[0] == '#' || (len >= 2u && line[0] == '/' && line[1] == '/')) continue;
+        if (len == 0u) continue;
+        if (line[0] == '#' || (len >= 2u && line[0] == '/' && line[1] == '/')) {
+            /* A note immediately after _C is display text only, never part of the choice key. */
+            size_t skip = line[0] == '#' ? 1u : 2u;
+            if (cur && file_line == cur->file_line + 1u && len > skip) {
+                clean_name(cur->note, sizeof(cur->note), line + skip, len - skip);
+            }
+            continue;
+        }
         if (line[0] != '_' || len < 2u) {
             if (ours) stray_line(set, cur, file_line, "is not a _S, _G, _C or _L line or a comment");
             continue;
@@ -1174,6 +1183,8 @@ bool nk_cheats_info(const NkCheatSet *set, size_t index, NkCheatInfo *out) {
     if (!set || !out || index >= set->count) return false;
     c = &set->cheats[index];
     out->name = c->name;
+    out->note = c->note;
+    out->max_bytes = c->undo_bytes;
     out->state = !c->enabled ? NK_CHEAT_OFF : c->refused_line != 0u ? NK_CHEAT_REFUSED : NK_CHEAT_ON;
     out->file_line = c->file_line;
     out->refused_line = c->refused_line;

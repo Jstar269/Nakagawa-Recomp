@@ -185,6 +185,8 @@ typedef struct {
     uint32_t held_line;
     bool over_frame_limit;  /* refused because the file's cheats together pass the frame limit */
     uint64_t key;           /* what a saved choice names it by: its name and its code lines */
+    const char *note;       /* first comment just below the name, or empty */
+    uint32_t max_bytes;     /* most bytes this cheat can write in one frame */
 } NkCheatInfo;
 
 typedef struct {

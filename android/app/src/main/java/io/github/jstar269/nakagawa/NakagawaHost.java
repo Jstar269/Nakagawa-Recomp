@@ -347,6 +347,10 @@ final class NakagawaHost {
 
     private static volatile Context sContext;
 
+    static void keepGameFolder(Uri tree) {
+        sContext.getContentResolver().takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+    }
+
     // Both processes open a fresh descriptor. Only the picker worker supplies an address.
     static int openDisc(String key, String picked, long expected) {
         try {
@@ -377,8 +381,11 @@ final class NakagawaHost {
                         || Os.lseek(fd, 0, OsConstants.SEEK_SET) != 0) return -1;
                 if (picked != null) {
                     if (Os.pread(fd, new byte[1], 0, 1, size - 1) != 1) return -1;
-                    resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                    if (!discs.edit().putString(key, address).commit()) return -1;
+                    // A tree grant covers all its children. Never request a grant per game.
+                    if (!DocumentsContract.isTreeUri(uri))
+                        resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    if (!address.equals(discs.getString(key, null)) &&
+                            !discs.edit().putString(key, address).commit()) return -1;
                 }
                 return file.detachFd();
             }

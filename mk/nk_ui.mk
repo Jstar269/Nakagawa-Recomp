@@ -76,6 +76,8 @@ NK_UI_PLAYER_C5_SRCS := \
 # launcher music with its Ogg Vorbis decoder (stb_vorbis, built only here), and a
 # highlighted game's SND0.AT3 clip (its decoder is PLAYER_ATRAC_OBJS, mk/pipeline.mk).
 NK_UI_PLAYER_HOST_SRCS := \
+	src/rt/psmf_producer.c \
+	src/player/ui/player_ui_icon.c \
 	src/player/ui/player_ui_art.c \
 	src/player/ui/player_ui_sound.c \
 	src/player/ui/player_ui_music.c \

@@ -38,7 +38,7 @@
 
 /* The most dropped disc images the player queues from one drop; the summary says when
    more arrived. */
-#define PLAYER_DROP_QUEUE_MAX 16u
+#define PLAYER_DROP_QUEUE_MAX NK_MAX_GAMES
 
 /* The most save folders one run's notice names as refused by save recovery (#4584); the notice
    says how many more there were. */
@@ -358,6 +358,11 @@ typedef enum {
 /* What Play online needs to know of a game's packages (#5842). It starts the original game's
    package, which is not the one PLAY starts while the game's page is on Ace. */
 typedef struct {
+    unsigned missing;
+    char builder[64];
+    uint64_t previous_bytes;
+    bool can_remove_previous;
+    bool can_go_back;
     bool selected_ad_hoc;        /* the package PLAY starts: usable, and it imports ad hoc play */
     bool original_available;     /* the original game's package is there and usable */
     bool original_ad_hoc;
@@ -388,6 +393,7 @@ typedef struct {
     /* The package's runtime source commit line for the problem report (#2875), e.g.
      * "<40 hex> (install record)" or "unknown (reason)"; empty when not recorded. */
     char runtime_source[192];
+    char built_with[48];
     NkRuntimePackageStatus status;
     uint64_t last_checked_ms;
     /* Why the package is not usable, as the validator said it (may be empty). */
@@ -701,7 +707,7 @@ typedef struct {
        buttons and the PSP's own dialogs never follow it. */
     bool confirm_east;
     int interface_size_pct; /* 0 = automatic (the display's scale), or 100, 125, 150, 200 */
-    int text_size_pct;      /* 100 Standard, 125 Large, 150 Larger: the type only */
+    int text_size_pct;      /* 100 Standard, 125 Large, 150 Larger, 200 Largest: the type only */
     bool ui_sounds;       /* launcher move/confirm/back sounds; off by default */
     /* Launcher background music (#2207): off by default, at its own level, apart
        from the game's volume, as the menu sounds are. */
@@ -712,6 +718,7 @@ typedef struct {
        Music volume (player_ui_snd0.h): "launcher_game_music" in settings.json, on by
        default, as a PSP's home menu plays it. */
     bool launcher_game_music;
+    bool skip_android_build_note; /* only the introduction, never the export checks */
     /* The launcher's colour theme (src/player/ui/launcher_themes.h): the id chosen, "" for
        none (the launcher picks), and the unlocks found (the classic cheat code's "wave").
        "launcher_theme" and "theme_unlocks" in settings.json, additions to schema version 2
@@ -721,6 +728,8 @@ typedef struct {
     char theme_unlocks[PLAYER_THEME_UNLOCK_MAX][PLAYER_THEME_ID_MAX];
     int theme_unlock_count;
     PlayerLibrarySort library_sort;
+    int icon_size; /* 0 large, 1 medium, 2 small */
+    bool moving_icons;
     bool launcher_window_maximized;
     bool launcher_window_position_valid;
     int launcher_window_x;
@@ -824,6 +833,7 @@ typedef struct {
        the next one opens. Empty on a first run: the pickers then open at the
        Desktop (player_app_picker_start_folder). */
     char picker_folder[MAX_PATH_LEN];
+    char collection_folder[NK_MAX_PATH]; /* Look again, only on request */
     /* The player version whose "built by an older Nakagawa" prompt was shown
        (Rebuild all or Later), so it shows once per update. Empty until then. */
     char rebuild_prompt_version[32];
@@ -1651,7 +1661,7 @@ typedef struct {
    disc list the user imported; the result goes into its library record. One
    image at a time. The library's line shows the progress, and its Cancel stops
    the check and the ones waiting (the games stay, unchecked). */
-#define PLAYER_DISC_CHECK_QUEUE 16
+#define PLAYER_DISC_CHECK_QUEUE NK_MAX_GAMES
 
 typedef struct {
     char disc_id[MAX_DISC_ID_LEN];
@@ -1660,7 +1670,9 @@ typedef struct {
 
 typedef struct {
     /* The images waiting, in order; while running, the first is being hashed. */
-    PlayerDiscCheckItem queue[PLAYER_DISC_CHECK_QUEUE];
+    PlayerDiscCheckItem first[16];
+    PlayerDiscCheckItem *queue; /* first, or larger storage for a batch */
+    int capacity;
     int count;
     bool running;
     bool cancel_requested;
@@ -1800,7 +1812,39 @@ typedef struct {
     char summary[2 * NK_MAX_PATH + 256];
 } PlayerMovePage;
 
+typedef struct PlayerCollectionWork PlayerCollectionWork;
+typedef struct {
+    GameRecord game;
+    const char *reason; /* NULL for a selectable game */
+    bool ticked;
+    bool profile_refused;
+    char error[256];
+} PlayerCollectionRow;
+
+typedef enum {
+    PLAYER_COLLECTION_CLOSED, PLAYER_COLLECTION_CHOOSE, PLAYER_COLLECTION_LOOKING,
+    PLAYER_COLLECTION_REVIEW, PLAYER_COLLECTION_SAVING, PLAYER_COLLECTION_RESULT,
+    PLAYER_COLLECTION_SETUP, PLAYER_COLLECTION_DONE
+} PlayerCollectionPhase;
+
+typedef struct {
+    PlayerCollectionWork *work;
+    PlayerCollectionPhase phase;
+    PlayerCollectionRow **rows;
+    size_t count, capacity, found, selected, skipped, duplicates, added;
+    char folder[NK_MAX_PATH];
+    char line[192], button[64];
+} PlayerCollection;
+
+/* A document provider runs on the worker. Visit passes a stable, reopenable disc
+   path and a display name, or NULL and the name on failure. False stops the walk. */
+typedef bool (*PlayerDocumentVisit)(void *ctx, const char *path, const char *name);
+typedef bool (*PlayerDocumentWalk)(const char *uri, PlayerDocumentVisit visit, void *ctx);
+
 struct PlayerApp {
+    PlayerCollection collection;
+    bool request_game_folder;
+    PlayerDocumentWalk walk_documents;
     PlayerView active_view;
     /* The removal a worker of main.c runs, from player_app_removal_begin to _finish. */
     struct {
@@ -2047,10 +2091,9 @@ struct PlayerApp {
     /* The last SEMANTIC_BOUNDARY code before the first frame. The runtime writes such a line for
        an error it returns to the game too, so it names the stop only once the run has failed. */
     char startup_reason[sizeof(((GameRecord *)0)->last_startup_stop)];
-    /* What a relayed run's lines said (#3750), read as the relay hands them on rather than
-       from the file, whose middle may be left out: a line that starts "BOOT_EVENT ", and the
-       first named stop. Cleared by each launch. */
+    /* A relayed line started with "BOOT_EVENT " (#3750). */
     bool relay_boot_event_seen;
+    /* The first named stop read from the relay or the file. Cleared by each launch. */
     bool relay_semantic_stop;
     char relay_stop_boundary[96];
     unsigned int relay_stop_issue;
@@ -2372,10 +2415,10 @@ struct PlayerApp {
     char data_folder_notice[4u * NK_MAX_PATH + 192u]; /* NK_DATA_LAYOUT_NOTICE_MAX */
 
     /* Files dropped on the window together (#2007): SDL sends them one event at a
-     * time between a begin and a complete. Several are gathered in a batch, the
-     * disc images among them wait in `drop_paths` to open one after another, and
-     * drop_notice is the one summary the library shows until the batch is done. */
-    char drop_paths[PLAYER_DROP_QUEUE_MAX][NK_MAX_PATH];
+     * time between a begin and a complete. The files and folders wait together for the collection worker. */
+    char first_drop[16][NK_MAX_PATH];
+    char (*drop_paths)[NK_MAX_PATH];
+    size_t drop_capacity;
     size_t drop_count;       /* queued disc images, in drop order */
     size_t drop_next;        /* the next queued image to open */
     size_t drop_opened;      /* this batch's disc images opened before a later drop joined it */
@@ -2466,6 +2509,8 @@ struct PlayerApp {
        running launch. Decides whether a short clean exit ran the game (#306);
        child_window_ready, set earlier by window_ready, drives the start watch. */
     bool child_first_frame;
+    bool child_guest_started;
+    char running_sha1[41];
     /* The renderer the latest launch named in its window_ready event, "" until then. The kept
        run log can have lost that line (#4179). Cleared by each launch. */
     char child_renderer[32];
@@ -2583,6 +2628,23 @@ struct PlayerApp {
 void player_app_init(PlayerApp *app);
 /* Set up command-line options before opening the profile. */
 void player_app_init_defaults(PlayerApp *app);
+
+/* Start copies its paths. Poll on the main thread publishes rows
+   while looking and adopts one saved library after Add. Read rows until close,
+   except during SAVING and SETUP when the worker owns them. Only Setup checks
+   whole discs and requests builds. The worker can also call candidate.
+   Cancel discards a search without waiting. Only shutdown joins unfinished work. */
+const char *player_path_base_name(const char *path);
+bool player_collection_candidate(const char *name);
+bool player_collection_start(PlayerApp *app, const char *const *paths, size_t count);
+void player_collection_poll(PlayerApp *app);
+void player_collection_tick(PlayerApp *app, size_t index); /* SIZE_MAX toggles all */
+bool player_collection_add(PlayerApp *app);
+bool player_collection_pending(PlayerApp *app, int index); /* -1 for all previews */
+bool player_collection_queue(PlayerApp *app);
+bool player_collection_setup(PlayerApp *app); /* explicit build queue request */
+void player_collection_close(PlayerApp *app);
+void player_collection_shutdown(PlayerApp *app);
 /* Android draws the start mark between these two parts of player_app_init. */
 void player_app_init_profile(PlayerApp *app);
 void player_app_init_data(PlayerApp *app);
@@ -3084,6 +3146,9 @@ bool player_app_save_folder(const GameRecord *game, char *out, size_t out_size);
 /* The space the saves in `folder` take, in *bytes: 0 and true when it is missing or holds no
    data. False when a part of them could not be read; *bytes is then what could be. */
 bool player_app_measure_saves(const char *folder, uint64_t *bytes);
+bool player_game_play_time(const GameRecord *game, bool reset, uint64_t *ms);
+bool player_copy_save_size(PlayerApp *worker, int index, PlayerSavesWatch *watch, uint64_t *bytes);
+bool player_copy_sha256(const char *path, char hex[65], PlayerSavesWatch *watch);
 /* Where the Saves page works now (PlayerSavesPlace above). For REFUSED, *code (when given) is
    the record's code; otherwise NULL. */
 PlayerSavesPlace player_app_saves_place(const char **code);
@@ -3505,6 +3570,8 @@ void player_app_set_folder_open_error(PlayerApp *app, const char *path, const ch
 void player_app_drop_begin(PlayerApp *app);
 void player_app_drop_add(PlayerApp *app, const char *path);
 bool player_app_drop_finish(PlayerApp *app);
+/* Seal a mixed drop for the folder worker. Never open a path on the event thread. */
+bool player_app_drop_finish_paths(PlayerApp *app);
 /* After a finish that was false: whether the files joined a batch of which none has opened yet, on
    the Controls page. That page can keep the first drop back to say that a change was not saved
    (#5915), and then the next drop opens the batch, as a drop on any page does. */
@@ -3535,6 +3602,7 @@ void player_app_drop_discard(PlayerApp *app, const char *reason);
      sizeof(((PlayerApp *)0)->save_refused_notice) + sizeof(((PlayerApp *)0)->cancel_notice) + \
      sizeof(((PlayerApp *)0)->removed_notice) + \
      sizeof(((PlayerApp *)0)->older_saves_notice))
+const char *player_app_library_notice_at(const PlayerApp *app, size_t index, size_t *count);
 void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out_size);
 /* What is said about the saves once their page was left: as long as that page's own line. */
 void player_app_say_saves_in_library(PlayerApp *app, const char *text);
@@ -3830,10 +3898,17 @@ NkRuntimePackageStatus player_runtime_package_status_check(
  * stored at game_index: commit and origin as NkRuntimePackageInfo holds them. Called
  * only after a validation ran; an empty origin (a package from before the record)
  * clears the line. */
+void player_app_package_build(PlayerApp *app, int index, const NkRuntimePackageInfo *info);
 void player_app_runtime_package_cache_set_runtime_source(PlayerApp *app, int game_index,
                                                          const char *commit,
                                                          const char *origin,
                                                          const char *reason);
+void player_previous_recover(const char *root, const GameRecord *game);
+bool player_app_previous_action(PlayerApp *app, int index, bool back);
+void player_previous_session(PlayerApp *app, bool started, bool failed);
+const PlayerOnlinePackageFacts *player_app_package_facts(const PlayerApp *app, int index);
+unsigned player_part_feature(int part);
+void player_fit_runtime_settings(unsigned missing, PlayerPlayResolved *play, NkRuntimeConfig *config);
 /* Reads *out for the package check that just ran: its result (selected_ok and info) for the
  * package PLAY starts, and, when that is an Ace package, the original game's package too.
  * `out` holds the facts of the last check, whose original_* stay while that package's files are
@@ -4078,8 +4153,11 @@ void player_app_read_system_preferences_for_host(PlayerApp *app, NkHostKind host
  * system's preference as last read. */
 bool player_app_reduce_motion(const PlayerApp *app);
 bool player_app_high_contrast_focus(const PlayerApp *app);
+bool player_app_moving_icon(const PlayerApp *app, bool library);
+void player_app_toggle_moving_icons(PlayerApp *app);
 void player_app_toggle_ui_sounds(PlayerApp *app);
 void player_app_toggle_launcher_music(PlayerApp *app);
+void player_app_skip_android_build_note(PlayerApp *app, bool skip);
 void player_app_toggle_launcher_game_music(PlayerApp *app);
 /* The launcher theme's settings (PlayerSettings.launcher_theme, theme_unlocks). An id is
  * 1-23 lower-case letters, digits or '-'; anything else is refused. Recording an unlock
@@ -4187,6 +4265,7 @@ bool player_run_is_authentic(PlayerPlayMode mode, unsigned changes);
 /* The run's name in the log: player_play_mode_name, or "with cheats, so not Authentic", or the
  * same with mods. */
 const char *player_run_log_name(PlayerPlayMode mode, unsigned changes);
+bool player_app_has_game_settings(const PlayerApp *app, const char *disc_id);
 /* The title's saved choice for a disc, or NULL when it follows the library everywhere. */
 const PlayerTitlePlay *player_settings_title_play(const PlayerSettings *settings,
                                                  const char *disc_id);
@@ -5487,12 +5566,8 @@ void player_app_update_question_answer(PlayerApp *app, bool yes);
    refuses changes nothing and returns false, so the old nickname stays. */
 bool player_app_set_nickname(PlayerApp *app, const char *nickname);
 
-/* PLAY for a game. An outdated game whose disc is in place asks first (the
-   reminder: Rebuild now or Play anyway) unless Play anyway was chosen for it
-   this session; anything else asks the event loop to launch. Returns true when
-   the launch was asked for. A game never launches while a build of it runs, and a
-   build of that game starting under its open reminder closes the reminder (the
-   next rebuild_queue_step, or Play anyway itself), as its page says it rebuilds. */
+/* Play requests the installed game straight away, including an older build.
+   A build in progress for that game still blocks Play. */
 bool player_app_request_play(PlayerApp *app, int game_index);
 /* A build of this game runs: any of its packages (the one PLAY starts or
    another the build queue rebuilds) or its Android export. The game does not

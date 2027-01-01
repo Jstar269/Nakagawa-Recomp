@@ -61,6 +61,16 @@ typedef bool (*NkIsoModuleWalkCallback)(const char *member_path,
  * such a path before opening it; nk_iso_inspect names it DISC_PATH_IS_DEVICE. */
 NkIsoReader *nk_iso_reader_open(const char *iso_path);
 
+#ifndef NK_ISO_NO_PLAYER_EXTRAS
+/* Borrow a block reader for lookup and read until close. */
+typedef bool (*NkIsoReadAt)(void *context, uint64_t offset, void *dst, uint32_t size);
+NkIsoReader *nk_iso_reader_open_blocks(NkIsoReadAt read_at, void *context, uint64_t size);
+
+/* Only these IDs are library keys without reading the main program. */
+bool nk_disc_id_keyed_as_is(const char *id);
+#define NK_ISO_MAX_SFO_BYTES (64u * 1024u)
+#endif
+
 /* Close an open ISO reader. */
 void nk_iso_reader_close(NkIsoReader *reader);
 
@@ -152,6 +162,7 @@ typedef struct {
     char disc_id[NK_MAX_DISC_ID_LEN];
     char title_name[NK_MAX_TITLE_LEN];
     char disc_version[16];
+    uint32_t disc_number; /* Only for a two-disc set. */
     char volume_id[33];
     int64_t file_size_bytes;
     bool is_supported;

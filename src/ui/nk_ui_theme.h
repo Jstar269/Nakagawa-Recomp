@@ -16,43 +16,64 @@
 /* Colors use 0xRRGGBBAA sRGB bytes. The first fourteen fields are the original
    C3 set; the rest were added with the C5 design pass. */
 struct NkUiTheme {
-    uint32_t ink;            /* #10151C text and icons on an accent fill */
-    uint32_t paper;          /* #F5F7FA primary text */
+    uint32_t ink;            /* #071927 text and icons on an accent fill */
+    uint32_t paper;          /* #F5F8FF primary text */
     uint32_t welcome_intro;
     uint32_t welcome_edge;
-    uint32_t surface;        /* #0B0F14 window ground (page) */
-    uint32_t surface_raised; /* #121821 bars, cards, panels */
-    uint32_t surface_high;   /* #18202B controls, focused rows, chips */
-    uint32_t accent_dark;    /* #6B9FF0 brand blue: focus, primary action */
+    uint32_t surface;        /* #081222 window ground (page) */
+    uint32_t surface_raised; /* #14243B bars, cards, panels */
+    uint32_t surface_high;   /* #21354D controls, focused rows, chips */
+    uint32_t accent_dark;    /* #80F6DA mint: focus, primary action */
     uint32_t accent_light;   /* #2F6FD0 accent on a light surface (reserved) */
-    uint32_t accent_pressed; /* #4F86DC pressed primary button */
+    uint32_t accent_pressed; /* #59CBB5 pressed primary button */
     uint32_t ready;          /* #2DD4BF Ready; never the accent */
-    uint32_t warning;        /* #DBB024 needs setup */
+    uint32_t warning;        /* #FFDA87 needs setup */
     uint32_t info;           /* #C29AF4 experimental (violet, apart from the accent) */
-    uint32_t error;          /* #FF7B72 unsupported, failed, remove */
-    uint32_t muted;          /* #9AA4B2 secondary text (7.6:1 on the page) */
-    uint32_t focus;          /* #6B9FF0 focus ring */
-    uint32_t line;           /* #1C232D hairlines and card edges */
-    uint32_t line_strong;    /* #2E3846 control and chip borders */
-    uint32_t dim;            /* #6B7684 disabled text and footnotes only */
-    uint32_t pressed;        /* #222C39 pressed secondary button */
+    uint32_t error;          /* #FF9D97 unsupported, failed, remove */
+    uint32_t muted;          /* #B5C5DA secondary text */
+    uint32_t focus;          /* #80F6DA focus ring */
+    uint32_t line;           /* #34455D hairlines and card edges */
+    uint32_t line_strong;    /* #536780 control and chip borders */
+    uint32_t dim;            /* #98A7BC disabled text and footnotes only */
+    uint32_t pressed;        /* #21354D pressed secondary button */
     uint32_t pressed_danger; /* #2A1A1C pressed danger button */
     uint32_t scrim;          /* page at 78% over the game */
     uint32_t art_scrim;      /* page at 72% under a badge on title art */
     uint32_t art_label;      /* #C9D6E3 labels drawn over title art */
     uint32_t placeholder;    /* #3A4552 outline of an art placeholder */
     uint32_t capture;        /* #223046 a row waiting for a button press */
-    uint32_t accent_hover;   /* #8FB8F2 primary button under the pointer (the site's --mark) */
-    uint32_t selected_neutral_edge; /* #6B7684 edge of a current value marked without the
-                                       accent: a selected Off, the library's value (4.2:1 on
-                                       the page, 3.5:1 on its own box); a page's scroll bar
-                                       thumb (3.4:1 on its line track) */
-    uint32_t selected_neutral_edge_dimmed; /* #576270 that edge on a dimmed row, a step
-                                              weaker so the row reads as dimmed (3.1:1 on
-                                              the page) */
+    uint32_t accent_hover;   /* #ACFFEB primary button under the pointer (mint) */
+    uint32_t selected_neutral_edge; /* #889DB5 selected Off and scrollbar */
+    uint32_t selected_neutral_edge_dimmed; /* #778AA3 weaker edge on an inert row */
 };
 
 /* nk_ui_theme_n1() is declared in nk_ui.h. */
+
+/* Launcher measurements, in logical pixels. The toolkit applies the user's
+   text scale when it measures a style. Keep that separate from device size. */
+typedef struct {
+    bool portrait, short_page, large;
+    float base, inset, bar, target, gap, launch, shortcuts, panel;
+    float tile_pitch, column_gap, row_gap;
+    float play_width, more_width, game_play_width, options_width;
+    int body, caption, heading, name, game_name;
+} NkUiPageSize;
+
+/* Pick a readable paper/ink pair from a small sample of the picture. */
+NkUiTheme nk_ui_game_theme(const struct NkUiImage *scene);
+NkUiPageSize nk_ui_page(float width, float height, float text_scale);
+#define NK_UI_PAGE_RADIUS 12.0f
+#define NK_UI_COMMAND_HEIGHT_EM 3.05f
+#define NK_UI_ICON_RADIUS 9.0f
+#define NK_UI_MARK_PAPER 0xF5F8FFFFu
+#define NK_UI_MARK_MINT 0x80F6DAFFu
+#define NK_UI_MARK_INK 0x0D223EFFu
+#define NK_UI_SHELF_LIMIT 0x244C9BFFu
+#define NK_UI_DOCK_COLOR 0x081427FFu
+#define NK_UI_ACTION_EDGE 0x8193A9FFu
+#define NK_UI_DEVICE_BACKDROP 0x0A1B1AFFu
+#define NK_UI_ACTION_FILL 0x101E33FFu
+#define NK_UI_SETUP_RAIL 0x557087FFu
 
 /* ---- Spacing: 4 px steps ------------------------------------------------ */
 #define NK_UI_SPACE_1 4.0f
@@ -103,12 +124,13 @@ struct NkUiTheme {
 #define NK_UI_NARROW_WIDTH 900.0f
 #define NK_UI_BODY_PAD_TOP 24.0f
 #define NK_UI_BODY_PAD_BOTTOM 16.0f
-#define NK_UI_TILE_MIN_WIDTH 236.0f      /* Library columns = how many fit */
-#define NK_UI_TILE_GAP 20.0f
-#define NK_UI_TILE_ROW_GAP 16.0f
-#define NK_UI_TILE_MAX_COLUMNS 6u
-#define NK_UI_TILE_ART_RATIO 0.53f       /* art height / tile width */
-#define NK_UI_TILE_BODY_HEIGHT 90.0f     /* title (2 lines) + meta row + padding */
+#define NK_UI_TILE_MIN_PITCH 124.0f  /* minimum pitch to save a third shelf row */
+#define NK_UI_TILE_GAP 20.0f  /* gap between game cards */
+#define NK_UI_TILE_ROW_GAP 16.0f  /* gap between rows */
+#define NK_UI_TILE_ASPECT 1.8f  /* disc icon width over height */
+#define NK_UI_TILE_MAX_ART 216.0f  /* maximum icon width on the main grid */
+#define NK_UI_TILE_DOUBLE_HEIGHT 160.0f  /* twice the disc icon in physical pixels */
+#define NK_UI_TILE_TITLE_LINES 3u  /* nominal page pitch, never a caption limit */
 #define NK_UI_DETAIL_ASIDE_WIDTH 520.0f  /* Title detail: hero column */
 #define NK_UI_DETAIL_GAP 32.0f
 #define NK_UI_HERO_ASPECT (NK_PSP_DISPLAY_HEIGHT_F / NK_PSP_DISPLAY_WIDTH_F)
@@ -154,18 +176,18 @@ typedef enum {
     NK_UI_TYPE_DISPLAY,        /* Chakra Petch 700 30/32, caps, +0.04em: screen names */
     NK_UI_TYPE_WORDMARK,       /* Chakra Petch 700 18, caps, +0.06em */
     NK_UI_TYPE_TITLE_XL,       /* Geist 600 30/34: a game's name on its page */
-    NK_UI_TYPE_TITLE,          /* Geist 600 22/28: dialog and panel titles */
+    NK_UI_TYPE_TITLE,          /* Chakra Petch 700 22/28: dialog and panel titles */
     NK_UI_TYPE_HEADING,        /* Geist 600 17/24: card headings */
-    NK_UI_TYPE_TILE_TITLE,     /* Geist 600 15/20: game card names */
+    NK_UI_TYPE_TILE_TITLE,     /* Geist 600 15/18: game card names */
     NK_UI_TYPE_BODY_L,         /* Geist 400 17/26: lead paragraphs */
     NK_UI_TYPE_BODY,           /* Geist 400 15/22 */
     NK_UI_TYPE_BODY_S,         /* Geist 400 14/21: card paragraphs */
     NK_UI_TYPE_CAPTION,        /* Geist 400 13/19: hints, counts */
     NK_UI_TYPE_FOOTNOTE,       /* Geist 400 12/16, dim */
-    NK_UI_TYPE_LABEL,          /* Geist Mono 500 12, caps, +0.08em: buttons, prompts */
-    NK_UI_TYPE_LABEL_L,        /* Geist Mono 500 14, caps, +0.12em: the large button */
-    NK_UI_TYPE_LABEL_S,        /* Geist Mono 500 11, caps, +0.06em: chips, meta rows */
-    NK_UI_TYPE_EYEBROW,        /* Geist Mono 500 11, caps, +0.12em: section headers */
+    NK_UI_TYPE_LABEL,          /* Geist 600 12: buttons, prompts */
+    NK_UI_TYPE_LABEL_L,        /* Geist 600 14: the large button */
+    NK_UI_TYPE_LABEL_S,        /* Geist 600 11: chips, meta rows */
+    NK_UI_TYPE_EYEBROW,        /* Geist 600 11: section headers */
     NK_UI_TYPE_MICRO,          /* Geist Mono 500 10, caps, +0.08em: art badges */
     NK_UI_TYPE_DATA,           /* Geist Mono 400 12/16: disc IDs, figures */
     NK_UI_TYPE_TAB,

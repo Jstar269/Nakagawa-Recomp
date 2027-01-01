@@ -13,6 +13,7 @@ typedef struct {
     char disc_id[MAX_DISC_ID_LEN];
     char title_name[MAX_TITLE_LEN];
     char disc_version[16];
+    uint32_t disc_number;
     char error_message[256];
     char boundary_code[48];
     uint64_t file_size;
@@ -26,6 +27,14 @@ typedef struct {
     uint32_t disc_key_version;
     char legacy_disc_id[MAX_DISC_ID_LEN];
 } IsoInspectResult;
+
+bool iso_populate_game(GameRecord *game, const char *iso_path, const char *source_image_path,
+                       const IsoInspectResult *result, const char *profile_root, bool profile_refused,
+                       char *error, size_t error_len);
+
+/* Read the title for a collection. A non-NULL answer explains a refusal.
+   The art worker asks for the icon separately, only for visible rows. */
+const char *iso_preview_game(GameRecord *game);
 
 /* Inspects a raw PSP ISO9660 disc image directly */
 bool iso_inspect_file(const char *iso_path, IsoInspectResult *out_result);
@@ -79,6 +88,8 @@ NkIconStatus nk_iso_validate_png_header(const uint8_t *data, size_t size, uint32
 NkIconStatus nk_iso_read_image_entry(const char *iso_path, const char *rel_path,
                                      uint8_t **out_data, size_t *out_size,
                                      uint32_t *out_w, uint32_t *out_h);
+
+#define NK_ISO_ICON1_PATH "PSP_GAME/ICON1.PMF"
 
 /* Reads any file from an ISO9660 disc image into memory, unvalidated, for a
  * reader that checks its own format (the launcher's PSP_GAME/SND0.AT3 clip).

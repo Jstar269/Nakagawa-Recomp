@@ -47,6 +47,25 @@ NkUiImageStatus nk_ui_image_decode_png(const uint8_t *bytes, size_t size,
    texture by the old serial uploads the new pixels. */
 uint64_t nk_ui_image_new_serial(void);
 
+/* A desaturated copy of a decoded image, with the original alpha. */
+/* Once at load time, before the renderer sees this serial. */
+void nk_ui_round_icon(NkUiImage *image);
+bool nk_ui_image_grey(const NkUiImage *source, NkUiImage *out);
+
+/* Where a page's text lies on its picture, so where the picture gives way to the paper. */
+typedef enum {
+    NK_UI_SCENE_SIDE,    /* a page's right part; the paper begins left of it */
+    NK_UI_SCENE_CORNER,  /* the whole page, with the text at the bottom left */
+    NK_UI_SCENE_TALL,    /* the whole page, with text down its left side */
+    NK_UI_SCENE_BELOW    /* a phone's upper part, with the text on its end and under it */
+} NkUiSceneShade;
+
+/* The part of source that fills an area of this aspect (width / height), with the shade in
+   paper already on it: one opaque picture, so a page draws no see-through layer. from is
+   the share of the page's width left of the area (SIDE only, else 0). */
+bool nk_ui_image_scene(const NkUiImage *source, uint32_t paper, float aspect,
+                       NkUiSceneShade shade, float from, NkUiImage *out);
+
 /* Frees the pixels and zeroes the image. NULL and an empty image are fine. */
 void nk_ui_image_free(NkUiImage *image);
 

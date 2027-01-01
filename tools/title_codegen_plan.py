@@ -3403,6 +3403,7 @@ def build_package(
         backend_limits = [
             "fonts: import your own PSP fonts; the public PGF reader is available for supported inputs",
         ]
+        from make_app_icon import read_version
         from package_notices import runtime_source_commit
         # The runtime source commit as the install record (or the checkout) records
         # it; a problem report names it beside the player commit (#2875).
@@ -3453,6 +3454,9 @@ def build_package(
                 "runtime_bindings": normalized.get("runtime_bindings", {}),
                 "required_runtime_bindings": normalized.get("required_runtime_bindings", []),
                 "source_commit": runtime_source,
+                "version": read_version(),
+                "build_date": time.strftime("%Y%m%d", time.gmtime(
+                    int(os.environ.get("SOURCE_DATE_EPOCH") or time.time()))),
             },
             "executable": {
                 "path": executable_name,

@@ -98,8 +98,8 @@
     X("SR_DIRECT_STATE_IMAGE", "path", "unset", "replay_checkpoint.c", "Test-only (#2146), Linux: [stop:]<file> writes .data and .bss as a direct state is taken or loaded. Private: it can hold game bytes.") \
     X("SR_DIRECT_STATE_INSIDE", "number", "unset", "state_direct.c", "Test-only (#2146): a hexadecimal NID; only points at which a thread waits inside that import count for a direct state.") \
     X("SR_DIRECT_STATE_SKIP", "number", "0", "state_direct.c", "Test-only (#2146): the first n points at which a direct state could be taken after the request are passed over, so a test reaches other places of the program.") \
-    X("SR_DISC_DIGEST", "string", "unset (the run hashes the disc image itself)", "iso_public.c", "Set by the launcher for direct save states: the library's check of the disc image (a stamp of the file, its SHA-1 and CRC-32), 112 hex digits.") \
-    X("SR_DISC_ID", "string", "unset", "cheats.c,gui.c,hle_display.c,replay_checkpoint.c,gpu_sdl3vk/ge_gpu.c", "Disc ID set by the launcher: pause overlay, screenshot names, texture pack and dump [games] checks, and the cheat file's _S sections.") \
+    X("SR_DISC_DIGEST", "string", "unset (the run hashes the disc image itself)", "iso_public.c,gpu_sdl3vk/sdl3vk.c", "Set by the launcher for play time and direct save states: the library's check of the disc image (a stamp of the file, its SHA-1 and CRC-32), 112 hex digits.") \
+    X("SR_DISC_ID", "string", "unset", "cheats.c,gui.c,hle_display.c,replay_checkpoint.c,gpu_sdl3vk/ge_gpu.c,gpu_sdl3vk/sdl3vk.c", "Disc ID set by the launcher: play time, pause overlay, screenshot names, texture pack and dump [games] checks, and the cheat file's _S sections.") \
     X("SR_DISPLOG", "flag-presence", "off", "guest_interp.c,recomp.c", "Logs each guest dispatch with target, source pc and return address to stderr.") \
     X("SR_DLGLOG", "flag-presence", "off", "debug.h,hle_utility.c,savedata.c", "Prints diagnostic lines to stderr for utility dialogs and savedata dialog calls.") \
     X("SR_EXEC_SHARE_JSON", "path", "unset (no JSON written)", "perf.c", "File to which the execution-share profile is written as JSON at exit.") \
@@ -326,7 +326,7 @@
     X("SR_TRACK_LAST_WRITER", "flag-nonzero", "off", "debug.c", "When set and not 0, enables tracking of the last writer of memory words.") \
     X("SR_UI_ROOT", "path", "unset (overlay default)", "gui.c", "Root directory of the overlay UI pages and fonts.") \
     X("SR_UI_TEST_NO_WORKING_FOLDER", "flag-presence", "off", "overlay/overlay_host.c", "Test builds only: the overlay reads no UI font from the working folder, as a release runtime never does.") \
-    X("SR_USER_DATA_ROOT", "path", "platform data directory", "hle_host.c,gpu_sdl3vk/pipeline_cache.h", "Absolute directory used as the user data root; an invalid value is refused.") \
+    X("SR_USER_DATA_ROOT", "path", "platform data directory", "hle_host.c,gpu_sdl3vk/pipeline_cache.h,gpu_sdl3vk/sdl3vk.c", "Absolute directory used as the user data root; an invalid value is refused.") \
     X("SR_VALUE_WATCH_N", "string", "unset", "debug.c", "Value watch slot N (0..15), formatted 0xVALUE,label; reports when the watched value is seen.") \
     X("SR_VBLANK_Q_US", "number", "16000", "sched.c", "Vblank pacing quantum in microseconds.") \
     X("SR_VBLOG", "flag-presence", "off", "debug.h,sched.c", "Enables per-VBLANK scheduler logging.") \

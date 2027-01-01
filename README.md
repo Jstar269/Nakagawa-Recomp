@@ -72,6 +72,11 @@ Windows 11 (64-bit) with a Vulkan graphics card, build tools included
    page opens.
 4. On that page, choose **Build game**, then **Play**.
 
+In the development build, use **Choose a folder** on Welcome. Later, use **Add game** (+) in the
+library. You can also drop a folder or several images onto the window. Review the games, then add the
+ones you want. You can set them up together or later. [Adding a folder](docs/SETUP.md#adding-a-folder)
+explains how to check the folder again.
+
 [Your first game on Windows](docs/FIRST_GAME.md) covers every step, updating and your saves. The ZIP isn't
 code-signed, so Windows may warn you the first time
 ([how to check the download](docs/RELEASE_NOTES_v0.1.0.md#checking-your-download)).

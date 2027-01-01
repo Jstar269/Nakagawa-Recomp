@@ -926,6 +926,8 @@ static void test_panel(const char *root) {
     assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
     assert(panel.count == 3u && panel.on[0] == 1u && panel.on[1] == 0u && panel.on[2] == 0u);
     assert(nk_platform_mkdir_p(panel.choices));
+    assert(!nk_cheat_panel_all_off(&panel, error, sizeof(error)) && strstr(error, "could not be saved"));
+    assert(panel.on[0] == 1u && panel.on[1] == 0u && panel.on[2] == 0u);
     assert(!nk_cheat_panel_set(&panel, 2u, true, error, sizeof(error)) && strstr(error, "could not be saved"));
     assert(panel.on[0] == 1u && panel.on[1] == 0u && panel.on[2] == 0u);
     assert(nk_platform_remove_tree(panel.choices, NULL));
@@ -935,6 +937,23 @@ static void test_panel(const char *root) {
     assert(panel.on[0] == 1u && panel.on[1] == 0u && panel.on[2] == 1u);
     assert(nk_cheat_panel_set(&panel, 2u, false, error, sizeof(error)));
     assert(panel.on[0] == 0u && panel.on[1] == 0u && panel.on[2] == 0u);
+    assert(remove(panel.choices) == 0);
+    nk_cheat_panel_close(&panel);
+    /* Synthetic CWCheat text (src/core/nk_cheats.h). The notes describe the file's
+       entries. The write limit comes from the reader, with no game or PSP involved. */
+    put_text(own, "_C1 Counter\n// Keeps the counter full.\n_L 0x10001000 0x00000001\n"
+                  "_C1 Timer\n# Stops the timer.\n_L 0x00001002 0x00000002\n"
+                  "_C1 Refused\n_L 0xB0000000 0x00000000\n");
+    assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
+    assert(nk_cheats_info(panel.set, 0, &info) && !strcmp(info.note, "Keeps the counter full.") && info.max_bytes == 2);
+    assert(nk_cheats_info(panel.set, 1, &info) && !strcmp(info.note, "Stops the timer.") && info.max_bytes == 1);
+    assert(nk_cheats_info(panel.set, 2, &info) && !*info.note && info.state == NK_CHEAT_REFUSED);
+    nk_cheat_panel_counts(&panel, &on, &refused);
+    assert(on == 2 && refused == 1);
+    assert(nk_cheat_panel_all_off(&panel, error, sizeof(error)));
+    nk_cheat_panel_close(&panel);
+    assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
+    assert(panel.chosen && panel.count == 3 && !panel.on[0] && !panel.on[1] && !panel.on[2]);
     assert(remove(panel.choices) == 0);
     nk_cheat_panel_close(&panel);
     assert(remove(own) == 0);

@@ -271,6 +271,30 @@ static int test_diagonal_panels(void) {
     return 1;
 }
 
+/* A compact dialog's switch can extend behind the fixed buttons.
+   Also try a body that shows only text. */
+static int test_dialog_body_between_bars(void) {
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    NkUiFocusScroller body = {10, {0, 60, 300, 100}, 0, 0, 300, 360, 0};
+    CHECK(g, "create graph");
+    const float positions[] = {144, 244, 32, -68};
+    for (size_t i = 0; i < sizeof(positions) / sizeof(positions[0]); ++i) {
+        body.scroll_y = i < 2 ? 0 : 260;
+        nk_ui_focus_begin_frame(g);
+        CHECK(nk_ui_focus_register_scroller(g, &body), "register the dialog body");
+        reg(g, 1, 210, 6, 80, 44, 0, 0, 0);
+        reg(g, 2, 0, positions[i], 80, 44, 0, 0, 10);
+        reg(g, 3, 210, 170, 80, 44, 0, 0, 0);
+        nk_ui_focus_end_frame(g);
+        CHECK(nk_ui_focus_set(g, 1) && nk_ui_focus_move(g, NK_UI_DIR_DOWN) == 2,
+              "Down from the header visits the body before the footer");
+        CHECK(nk_ui_focus_set(g, 3) && nk_ui_focus_move(g, NK_UI_DIR_UP) == 2,
+              "Up from the footer visits the body before the header");
+    }
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
 static int test_partly_visible_child(void) {
     NkUiFocusGraph *g = nk_ui_focus_graph_create();
     NkUiFocusScroller outer = {10, {0, 100, 200, 200}, 0, 100, 200, 400, 0};
@@ -2470,8 +2494,8 @@ static int test_prompt_shapes_fallback(void) {
                   "shape and dot glyphs draw");
             CHECK(strcmp(shapes[i], dots) != 0,
                   "a PlayStation-type face button is its shape, not the position dots");
-            CHECK(strstr(shapes[i], "9AA4B2") == NULL && strstr(shapes[i], "18202BFF") != NULL &&
-                      strstr(shapes[i], "F5F7FAFF") != NULL,
+            CHECK(strstr(shapes[i], "B5C5DA") == NULL && strstr(shapes[i], "21354DFF") != NULL &&
+                      strstr(shapes[i], "F5F8FFFF") != NULL,
                   "a shape is drawn in the foreground on the button face, with no muted dots");
         }
         for (i = 0; i < 4; ++i) {
@@ -2646,106 +2670,106 @@ static const GlyphCase g_glyph_cases[] = {
 
 /*GOLDEN-BEGIN*/
 /* Golden draw lists for the prompt glyphs. Regenerate with --print and review the diff.
-   Colors are the N1 tokens: paper F5F7FA, muted 9AA4B2, surface-high 18202B. */
+   Colors are the N1 tokens: paper F5F8FF, muted B5C5DA, surface-high 21354D. */
 static const char g_glyph_golden[] =
     "# neutral confirm h=24 density=1.00\n"
-    "000000C4 RECT 10 4 34 28 9AA4B2FF \"\"\n"
-    "000000C4 RECT 11 5 33 27 18202BFF \"\"\n"
-    "000000C4 RECT 19 6 25 12 9AA4B2FF \"\"\n"
-    "000000C4 RECT 26 13 32 19 9AA4B2FF \"\"\n"
-    "000000C4 RECT 19 20 25 26 F5F7FAFF \"\"\n"
-    "000000C4 RECT 12 13 18 19 9AA4B2FF \"\"\n"
+    "000000C4 RECT 10 4 34 28 B5C5DAFF \"\"\n"
+    "000000C4 RECT 11 5 33 27 21354DFF \"\"\n"
+    "000000C4 RECT 19 6 25 12 B5C5DAFF \"\"\n"
+    "000000C4 RECT 26 13 32 19 B5C5DAFF \"\"\n"
+    "000000C4 RECT 19 20 25 26 F5F8FFFF \"\"\n"
+    "000000C4 RECT 12 13 18 19 B5C5DAFF \"\"\n"
     "# neutral back h=24 density=1.00\n"
-    "000000C4 RECT 10 4 34 28 9AA4B2FF \"\"\n"
-    "000000C4 RECT 11 5 33 27 18202BFF \"\"\n"
-    "000000C4 RECT 19 6 25 12 9AA4B2FF \"\"\n"
-    "000000C4 RECT 26 13 32 19 F5F7FAFF \"\"\n"
-    "000000C4 RECT 19 20 25 26 9AA4B2FF \"\"\n"
-    "000000C4 RECT 12 13 18 19 9AA4B2FF \"\"\n"
+    "000000C4 RECT 10 4 34 28 B5C5DAFF \"\"\n"
+    "000000C4 RECT 11 5 33 27 21354DFF \"\"\n"
+    "000000C4 RECT 19 6 25 12 B5C5DAFF \"\"\n"
+    "000000C4 RECT 26 13 32 19 F5F8FFFF \"\"\n"
+    "000000C4 RECT 19 20 25 26 B5C5DAFF \"\"\n"
+    "000000C4 RECT 12 13 18 19 B5C5DAFF \"\"\n"
     "# neutral options h=24 density=1.00\n"
-    "000000C4 RECT 10 4 34 28 9AA4B2FF \"\"\n"
-    "000000C4 RECT 11 5 33 27 18202BFF \"\"\n"
-    "000000C4 RECT 19 6 25 12 9AA4B2FF \"\"\n"
-    "000000C4 RECT 26 13 32 19 9AA4B2FF \"\"\n"
-    "000000C4 RECT 19 20 25 26 9AA4B2FF \"\"\n"
-    "000000C4 RECT 12 13 18 19 F5F7FAFF \"\"\n"
+    "000000C4 RECT 10 4 34 28 B5C5DAFF \"\"\n"
+    "000000C4 RECT 11 5 33 27 21354DFF \"\"\n"
+    "000000C4 RECT 19 6 25 12 B5C5DAFF \"\"\n"
+    "000000C4 RECT 26 13 32 19 B5C5DAFF \"\"\n"
+    "000000C4 RECT 19 20 25 26 B5C5DAFF \"\"\n"
+    "000000C4 RECT 12 13 18 19 F5F8FFFF \"\"\n"
     "# neutral details h=24 density=1.00\n"
-    "000000C4 RECT 10 4 34 28 9AA4B2FF \"\"\n"
-    "000000C4 RECT 11 5 33 27 18202BFF \"\"\n"
-    "000000C4 RECT 19 6 25 12 F5F7FAFF \"\"\n"
-    "000000C4 RECT 26 13 32 19 9AA4B2FF \"\"\n"
-    "000000C4 RECT 19 20 25 26 9AA4B2FF \"\"\n"
-    "000000C4 RECT 12 13 18 19 9AA4B2FF \"\"\n"
+    "000000C4 RECT 10 4 34 28 B5C5DAFF \"\"\n"
+    "000000C4 RECT 11 5 33 27 21354DFF \"\"\n"
+    "000000C4 RECT 19 6 25 12 F5F8FFFF \"\"\n"
+    "000000C4 RECT 26 13 32 19 B5C5DAFF \"\"\n"
+    "000000C4 RECT 19 20 25 26 B5C5DAFF \"\"\n"
+    "000000C4 RECT 12 13 18 19 B5C5DAFF \"\"\n"
     "# neutral confirm h=24 density=2.00\n"
-    "000000C4 RECT 20 8 68 56 9AA4B2FF \"\"\n"
-    "000000C4 RECT 21 9 67 55 18202BFF \"\"\n"
-    "000000C4 RECT 37 11 51 25 9AA4B2FF \"\"\n"
-    "000000C4 RECT 51 25 65 39 9AA4B2FF \"\"\n"
-    "000000C4 RECT 37 39 51 53 F5F7FAFF \"\"\n"
-    "000000C4 RECT 23 25 37 39 9AA4B2FF \"\"\n"
+    "000000C4 RECT 20 8 68 56 B5C5DAFF \"\"\n"
+    "000000C4 RECT 21 9 67 55 21354DFF \"\"\n"
+    "000000C4 RECT 37 11 51 25 B5C5DAFF \"\"\n"
+    "000000C4 RECT 51 25 65 39 B5C5DAFF \"\"\n"
+    "000000C4 RECT 37 39 51 53 F5F8FFFF \"\"\n"
+    "000000C4 RECT 23 25 37 39 B5C5DAFF \"\"\n"
     "# neutral tab-next h=24 density=1.00\n"
-    "000000C4 RECT 10 4 48 28 18202BFF \"\"\n"
-    "000000C4 TEXT 10 4 48 28 F5F7FAFF \"R\"\n"
+    "000000C4 RECT 10 4 48 28 21354DFF \"\"\n"
+    "000000C4 TEXT 10 4 48 28 F5F8FFFF \"R\"\n"
     "# neutral menu h=24 density=1.00\n"
-    "000000C4 RECT 12 6 32 26 18202BFF \"\"\n"
-    "000000C4 RECT 16 11 28 13 F5F7FAFF \"\"\n"
-    "000000C4 RECT 16 15 28 17 F5F7FAFF \"\"\n"
-    "000000C4 RECT 16 19 28 21 F5F7FAFF \"\"\n"
+    "000000C4 RECT 12 6 32 26 21354DFF \"\"\n"
+    "000000C4 RECT 16 11 28 13 F5F8FFFF \"\"\n"
+    "000000C4 RECT 16 15 28 17 F5F8FFFF \"\"\n"
+    "000000C4 RECT 16 19 28 21 F5F8FFFF \"\"\n"
     "# neutral move h=24 density=1.00\n"
-    "000000C4 RECT 10 12 34 20 9AA4B2FF \"\"\n"
-    "000000C4 RECT 18 4 26 28 9AA4B2FF \"\"\n"
-    "000000C4 RECT 11 13 33 19 18202BFF \"\"\n"
-    "000000C4 RECT 19 5 25 27 18202BFF \"\"\n"
-    "000000C4 RECT 18 4 26 10 F5F7FAFF \"\"\n"
-    "000000C4 RECT 28 12 34 20 F5F7FAFF \"\"\n"
-    "000000C4 RECT 18 22 26 28 F5F7FAFF \"\"\n"
-    "000000C4 RECT 10 12 16 20 F5F7FAFF \"\"\n"
+    "000000C4 RECT 10 12 34 20 B5C5DAFF \"\"\n"
+    "000000C4 RECT 18 4 26 28 B5C5DAFF \"\"\n"
+    "000000C4 RECT 11 13 33 19 21354DFF \"\"\n"
+    "000000C4 RECT 19 5 25 27 21354DFF \"\"\n"
+    "000000C4 RECT 18 4 26 10 F5F8FFFF \"\"\n"
+    "000000C4 RECT 28 12 34 20 F5F8FFFF \"\"\n"
+    "000000C4 RECT 18 22 26 28 F5F8FFFF \"\"\n"
+    "000000C4 RECT 10 12 16 20 F5F8FFFF \"\"\n"
     "# letters-a-south confirm h=24 density=1.00\n"
-    "000000C4 RECT 12 6 32 26 18202BFF \"\"\n"
-    "000000C4 TEXT 12 6 32 26 F5F7FAFF \"A\"\n"
+    "000000C4 RECT 12 6 32 26 21354DFF \"\"\n"
+    "000000C4 TEXT 12 6 32 26 F5F8FFFF \"A\"\n"
     "# letters-a-south back h=24 density=1.50\n"
-    "000000C4 RECT 17 8 49 40 18202BFF \"\"\n"
-    "000000C4 TEXT 17 8 49 40 F5F7FAFF \"B\"\n"
+    "000000C4 RECT 17 8 49 40 21354DFF \"\"\n"
+    "000000C4 TEXT 17 8 49 40 F5F8FFFF \"B\"\n"
     "# letters-a-east confirm h=24 density=1.00\n"
-    "000000C4 RECT 12 6 32 26 18202BFF \"\"\n"
-    "000000C4 TEXT 12 6 32 26 F5F7FAFF \"B\"\n"
+    "000000C4 RECT 12 6 32 26 21354DFF \"\"\n"
+    "000000C4 TEXT 12 6 32 26 F5F8FFFF \"B\"\n"
     "# letters-a-east back h=24 density=1.50\n"
-    "000000C4 RECT 17 8 49 40 18202BFF \"\"\n"
-    "000000C4 TEXT 17 8 49 40 F5F7FAFF \"A\"\n"
+    "000000C4 RECT 17 8 49 40 21354DFF \"\"\n"
+    "000000C4 TEXT 17 8 49 40 F5F8FFFF \"A\"\n"
     "# keycaps move h=24 density=1.00\n"
-    "000000C4 RECT 23 5 33 15 9AA4B2FF \"\"\n"
-    "000000C4 RECT 23 5 33 14 18202BFF \"\"\n"
-    "000000C4 RECT 25 6 31 12 F5F7FAFF \"\"\n"
-    "000000C4 RECT 11 17 21 27 9AA4B2FF \"\"\n"
-    "000000C4 RECT 11 17 21 26 18202BFF \"\"\n"
-    "000000C4 RECT 13 18 18 25 F5F7FAFF \"\"\n"
-    "000000C4 RECT 23 17 33 27 9AA4B2FF \"\"\n"
-    "000000C4 RECT 23 17 33 26 18202BFF \"\"\n"
-    "000000C4 RECT 25 19 31 25 F5F7FAFF \"\"\n"
-    "000000C4 RECT 35 17 45 27 9AA4B2FF \"\"\n"
-    "000000C4 RECT 35 17 45 26 18202BFF \"\"\n"
-    "000000C4 RECT 38 18 43 25 F5F7FAFF \"\"\n"
+    "000000C4 RECT 23 5 33 15 B5C5DAFF \"\"\n"
+    "000000C4 RECT 23 5 33 14 21354DFF \"\"\n"
+    "000000C4 RECT 25 6 31 12 F5F8FFFF \"\"\n"
+    "000000C4 RECT 11 17 21 27 B5C5DAFF \"\"\n"
+    "000000C4 RECT 11 17 21 26 21354DFF \"\"\n"
+    "000000C4 RECT 13 18 18 25 F5F8FFFF \"\"\n"
+    "000000C4 RECT 23 17 33 27 B5C5DAFF \"\"\n"
+    "000000C4 RECT 23 17 33 26 21354DFF \"\"\n"
+    "000000C4 RECT 25 19 31 25 F5F8FFFF \"\"\n"
+    "000000C4 RECT 35 17 45 27 B5C5DAFF \"\"\n"
+    "000000C4 RECT 35 17 45 26 21354DFF \"\"\n"
+    "000000C4 RECT 38 18 43 25 F5F8FFFF \"\"\n"
     "# letters-a-south move h=24 density=1.00\n"
-    "000000C4 RECT 10 12 34 20 9AA4B2FF \"\"\n"
-    "000000C4 RECT 18 4 26 28 9AA4B2FF \"\"\n"
-    "000000C4 RECT 11 13 33 19 18202BFF \"\"\n"
-    "000000C4 RECT 19 5 25 27 18202BFF \"\"\n"
-    "000000C4 RECT 18 4 26 10 F5F7FAFF \"\"\n"
-    "000000C4 RECT 28 12 34 20 F5F7FAFF \"\"\n"
-    "000000C4 RECT 18 22 26 28 F5F7FAFF \"\"\n"
-    "000000C4 RECT 10 12 16 20 F5F7FAFF \"\"\n"
+    "000000C4 RECT 10 12 34 20 B5C5DAFF \"\"\n"
+    "000000C4 RECT 18 4 26 28 B5C5DAFF \"\"\n"
+    "000000C4 RECT 11 13 33 19 21354DFF \"\"\n"
+    "000000C4 RECT 19 5 25 27 21354DFF \"\"\n"
+    "000000C4 RECT 18 4 26 10 F5F8FFFF \"\"\n"
+    "000000C4 RECT 28 12 34 20 F5F8FFFF \"\"\n"
+    "000000C4 RECT 18 22 26 28 F5F8FFFF \"\"\n"
+    "000000C4 RECT 10 12 16 20 F5F8FFFF \"\"\n"
     "# keycaps confirm h=24 density=1.00\n"
-    "000000C4 RECT 10 4 56 28 9AA4B2FF \"\"\n"
-    "000000C4 RECT 10 4 56 25 18202BFF \"\"\n"
-    "000000C4 TEXT 10 4 56 25 F5F7FAFF \"ENTER\"\n"
+    "000000C4 RECT 10 4 56 28 B5C5DAFF \"\"\n"
+    "000000C4 RECT 10 4 56 25 21354DFF \"\"\n"
+    "000000C4 TEXT 10 4 56 25 F5F8FFFF \"ENTER\"\n"
     "# keycaps back h=24 density=2.00\n"
-    "000000C4 RECT 20 8 84 56 9AA4B2FF \"\"\n"
-    "000000C4 RECT 20 8 84 50 18202BFF \"\"\n"
-    "000000C4 TEXT 20 8 84 50 F5F7FAFF \"ESC\"\n"
+    "000000C4 RECT 20 8 84 56 B5C5DAFF \"\"\n"
+    "000000C4 RECT 20 8 84 50 21354DFF \"\"\n"
+    "000000C4 TEXT 20 8 84 50 F5F8FFFF \"ESC\"\n"
     "# keycaps tab-next h=24 density=1.00\n"
-    "000000C4 RECT 10 4 34 28 9AA4B2FF \"\"\n"
-    "000000C4 RECT 10 4 34 25 18202BFF \"\"\n"
-    "000000C4 TEXT 10 4 34 25 F5F7FAFF \"E\"\n";
+    "000000C4 RECT 10 4 34 28 B5C5DAFF \"\"\n"
+    "000000C4 RECT 10 4 34 25 21354DFF \"\"\n"
+    "000000C4 TEXT 10 4 34 25 F5F8FFFF \"E\"\n";
 /*GOLDEN-END*/
 
 static int build_glyph_goldens(char *out, size_t cap) {
@@ -3612,7 +3636,7 @@ int main(int argc, char **argv) {
     if (!test_grid() || !test_no_default_entry() || !test_owns_horizontal() ||
         !test_list_to_read() ||
         !test_pointer_only_and_named_neighbours() || !test_named_beside() ||
-        !test_ragged_row() || !tall || !diagonal || !nested ||
+        !test_ragged_row() || !tall || !diagonal || !nested || !test_dialog_body_between_bars() ||
         !test_scroll_into_view() || !test_scroll_into_view_shows_the_ring() ||
         !test_focus_shows_its_context() || !test_press_leaves_the_context() ||
         !test_press_at_the_foot_moves_nothing() ||

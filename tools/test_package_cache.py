@@ -2426,6 +2426,52 @@ class PackageCacheTests(unittest.TestCase):
                 entry_package, target_dir, cache_dir, {}, root, "ABCD12345", record=record
             )
 
+    def test_interrupted_previous_package_registration(self) -> None:
+        for step in ("_atomic_write", "replace_folder"):
+            with self.subTest(step=step):
+                cache = self.root / step
+                cache.mkdir()
+                live = self.root / "packages" / step
+                live.parent.mkdir(exist_ok=True)
+                original, _ = self._completed_package(step + "-old")
+                original.rename(live)
+                staging, key = self._completed_package(step + "-new")
+                (staging / "assets/nested.bin").write_bytes(b"new")
+                package_cache.write_completion_manifest(staging, key)
+                backup = nk_cli._swap_in_package_folder(staging, live, cache)
+                with mock.patch.object(package_cache, step, side_effect=KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        package_cache.keep_previous_package(backup, live, cache)
+                self.assertTrue(backup.is_dir())
+                self.assertIsNone(nk_cli._restore_interrupted_swap(live, cache))
+                old = cache / "rollback" / "packages" / live.name
+                self.assertEqual((old / "assets/nested.bin").read_bytes(), b"nested")
+                self.assertEqual((live / "assets/nested.bin").read_bytes(), b"new")
+                self.assertFalse(backup.exists())
+
+    def test_previous_package_survives_two_updates(self) -> None:
+        """#6344: keep the whole last good package, including its own runtime."""
+        cache = self.root / "cache" / "packages" / "ABCD12345"
+        cache.mkdir(parents=True)
+        live = self.root / "packages" / cache.name
+        live.parent.mkdir()
+        original, _ = self._completed_package("original")
+        original.rename(live)
+        save = self.root / "saves" / cache.name / "save"
+        save.parent.mkdir(parents=True)
+        save.write_bytes(b"mine")
+        for name in ("first", "second"):
+            staging, key = self._completed_package(name)
+            (staging / "assets/nested.bin").write_bytes(name.encode())
+            package_cache.write_completion_manifest(staging, key)
+            nk_cli._swap_in_recorded_package(staging, live, cache, lambda: None)
+            old = cache / "rollback" / "packages" / live.name
+            self.assertTrue(old.is_dir())
+            self.assertTrue(package_cache.validate_package_cache(old)[0])
+            self.assertEqual((old / "assets/nested.bin").read_bytes(), b"nested")
+            self.assertEqual((live / "assets/nested.bin").read_bytes(), name.encode())
+            self.assertEqual(save.read_bytes(), b"mine")
+
     def test_promotion_keeps_the_previous_package_until_the_record_is_written(self) -> None:
         """#4660: the previous package is removed only after the identity record is written."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -3901,7 +3947,13 @@ class PackageCacheTests(unittest.TestCase):
                     reporter=mock.Mock(), stage_observer=None, title_input_identity=self.identity,
                     args=types.SimpleNamespace(target="android"), cache_stage_dir=None,
                 )
-                nk_cli._package_validate(state)
+                with mock.patch("make_app_icon.read_version", return_value="1.2.3-dev"):
+                    nk_cli._package_validate(state)
+                builder = package_dir / "builder.txt"
+                self.assertRegex(builder.read_text(), r"^v1\.2\.3-dev \d{4}-\d\d-\d\d$")
+                record = package_cache.read_bounded_json(package_dir / "completion-manifest.json")
+                self.assertIn({"path": "builder.txt", "sha256": package_cache.sha256_file(builder)},
+                              record["artifacts"])
                 packaged = package_dir / "title-manifest.json"
                 self.assertEqual(packaged.exists(), experimental)
                 if experimental:
@@ -5511,6 +5563,7 @@ class AnalyzerSourcesKeyTests(unittest.TestCase):
         "nk_core/__init__.py": "names the package's modules and holds no build step",
         "nk_core/package_cache.py": "the key itself; the options and flags it picks are recorded in the key",
         "nk_core/plain_names.py": "gives folders another name for Make; the files in them are the same",
+        "make_app_icon.py": "names the version of Nakagawa that made the build, in builder.txt",
         "hle_manifest.py": "sorts imports for the build report's list of unsupported ones",
         "import_audit.py": "sorts imports for the build report's list of unsupported ones",
         "nk_doctor_checks.py": "checks for the PC's libraries before a build",

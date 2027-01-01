@@ -48,6 +48,66 @@ static uint8_t *embedded_copy(const char *name, size_t *size) {
     return asset != NULL ? copy_bytes(asset->bytes, asset->size) : NULL;
 }
 
+/* Red then blue, generated with libx264 (aud=1:keyint=1, no SEI). The
+   PSMF and PES layout follows tests/native/psmf_media_selftest.c. */
+static uint8_t *movie_bytes(const char *path, size_t *size) {
+    static const uint8_t frames[] = {
+        0x00, 0x00, 0x00, 0x01, 0x09, 0x10, 0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a,
+        0xdc, 0x24, 0xbb, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03,
+        0xc0, 0xf1, 0x22, 0x78, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x0f, 0xc8, 0x00, 0x00,
+        0x01, 0x65, 0x88, 0x84, 0x3a, 0x11, 0x8a, 0x00, 0x02, 0x18, 0xf1, 0xc0, 0x00, 0x40,
+        0xf6, 0x38, 0x00, 0x08, 0x79, 0x49, 0xc9, 0xc9, 0xc9, 0xc9, 0xc9, 0xc9, 0xc9, 0xd7,
+        0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75,
+        0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xe0, 0x00,
+        0x00, 0x00, 0x01, 0x09, 0x10, 0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a, 0xdc,
+        0x24, 0xbb, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0xc0,
+        0xf1, 0x22, 0x78, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x0f, 0xc8, 0x00, 0x00, 0x01,
+        0x65, 0x88, 0x82, 0x02, 0xa8, 0x46, 0x28, 0x00, 0x09, 0xe9, 0xc7, 0x00, 0x01, 0x26,
+        0x88, 0xe0, 0x00, 0x20, 0x8b, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+        0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x80,
+    };
+    static const uint8_t packet[] = {
+        0,0,1,0xba, 0x44,0,4,0,4,1,0,0,1,0,
+        0,0,1,0xe0, 0,sizeof(frames)+3,0x80,0,0
+    };
+    if (!strcmp(path, "missing")) return NULL;
+    size_t pairs = !strcmp(path, "long") ? 181 : !strcmp(path, "limit") ? 180 : 1;
+    size_t stream = pairs * (sizeof(packet) + sizeof(frames));
+    *size = 2048 + stream;
+    if (!strcmp(path, "oversize")) *size = PLAYER_UI_ICON_MAX_BYTES + 1;
+    uint8_t *data = calloc(1, *size);
+    if (!data) return NULL;
+    memcpy(data, "PSMF0015", 8);
+    data[10] = 8;
+    data[14] = (uint8_t)(stream >> 8);
+    data[15] = (uint8_t)stream;
+    data[0x81] = 1;
+    data[0x82] = 0xe0;
+    for (size_t i = 0; i < pairs; ++i) {
+        uint8_t *start = data + 2048 + i * (sizeof(packet) + sizeof(frames));
+        memcpy(start, packet, sizeof(packet));
+        memcpy(start + sizeof(packet), frames, sizeof(frames));
+    }
+    if (!strcmp(path, "one")) {
+        const size_t red = 97; /* up to the second access unit delimiter */
+        data[15] = sizeof(packet) + red;
+        data[2048 + 19] = red + 3;
+        *size = 2048 + sizeof(packet) + red;
+    }
+    if (!strcmp(path, "no-video")) data[0x82] = 0xbd;
+    if (!strcmp(path, "short")) --*size;
+    if (!strcmp(path, "header")) *size = 12;
+    if (!strcmp(path, "bad-pes")) ++data[2048 + 19];
+    if (!strcmp(path, "junk")) memset(data, 0xa5, *size);
+    if (!strcmp(path, "bad-video")) memset(data + 2048 + sizeof(packet) + 6, 0xa5, sizeof(frames) - 6);
+    return data;
+}
+
+static SDL_ThreadID main_thread;
+static SDL_AtomicInt movie_reads;
+static SDL_Semaphore *reading, *resume;
+
 /* "good": both images; "bad": bytes that are not a PNG; "huge": a PNG header
    claiming 5000 x 5000; "slow": the icon after 50 ms; anything else: nothing. */
 static void fake_reader(const char *iso_path, unsigned wanted, uint8_t **icon,
@@ -60,6 +120,15 @@ static void fake_reader(const char *iso_path, unsigned wanted, uint8_t **icon,
     *icon_size = 0u;
     *picture = NULL;
     *picture_size = 0u;
+    if (wanted == PLAYER_UI_ART_MOVIE) {
+        if (SDL_GetCurrentThreadID() != main_thread) SDL_AddAtomicInt(&movie_reads, 1);
+        if (!strcmp(iso_path, "paused")) {
+            SDL_SignalSemaphore(reading);
+            SDL_WaitSemaphore(resume);
+        }
+        *icon = movie_bytes(iso_path, icon_size);
+        return;
+    }
     SDL_AddAtomicInt(&g_reads, 1);
     if (strcmp(iso_path, "slow") == 0) {
         SDL_Delay(50u);
@@ -275,10 +344,85 @@ static int test_cover_art_decodes_and_invalidates(void) {
     return 1;
 }
 
+static const NkUiImage *show(PlayerUiArt *art, const char *path, bool library, double now) {
+    player_ui_art_pump(art);
+    const NkUiImage *image = player_ui_art_motion(art, path, library, now);
+    player_ui_art_end(art);
+    return image;
+}
+
+/* Change selection while the ISO read is in flight. A late result must
+   never replace the new selection or keep it from being read. */
+static int test_movie_selection_change(void) {
+    PlayerUiArt *art = player_ui_art_create(fake_reader);
+    reading = SDL_CreateSemaphore(0);
+    resume = SDL_CreateSemaphore(0);
+    CHECK(art && reading && resume, "create the gated reader");
+    CHECK(!show(art, "paused", true, 0) && !show(art, "paused", true, 1) &&
+          player_ui_art_busy(art), "read the first selection");
+    SDL_WaitSemaphore(reading);
+    CHECK(!show(art, "missing", true, 2) && !show(art, "missing", true, 3),
+          "change the selection during the read");
+    SDL_SignalSemaphore(resume);
+    CHECK(settle(art) && !show(art, "missing", true, 4) && player_ui_art_busy(art),
+          "discard the late clip and start the new read");
+    CHECK(settle(art) && !show(art, "missing", true, 5), "the second game stays still");
+    player_ui_art_destroy(art);
+    SDL_DestroySemaphore(reading);
+    SDL_DestroySemaphore(resume);
+    return 1;
+}
+
+static int test_moving_icon(void) {
+    main_thread = SDL_GetCurrentThreadID();
+    PlayerUiArt *art = player_ui_art_create(fake_reader);
+    CHECK(art, "create the movie loader");
+    CHECK(!show(art, "good", true, 0) && !player_ui_art_busy(art), "rest before reading");
+    CHECK(!show(art, "other", true, .5) && !player_ui_art_busy(art), "selection changed");
+    CHECK(!show(art, "other", true, 1) && !player_ui_art_busy(art), "rest starts over");
+    CHECK(!show(art, "other", true, 1.2) && player_ui_art_busy(art), "read after rest");
+    CHECK(settle(art) && SDL_GetAtomicInt(&movie_reads) == 1, "one read off the UI thread");
+    const NkUiImage *red = show(art, "other", true, 2);
+    CHECK(red && red->width == 144 && red->height == 80, "decoded icon dimensions");
+    /* PSP-MPEG-001: the runtime's PSP conversion, in RGBA order. */
+    size_t middle = 4 * (40 * 144 + 72);
+    CHECK(red->rgba_pm[middle] > 240 && red->rgba_pm[middle+2] < 10, "red first");
+    uint64_t first = red->serial;
+    const NkUiImage *blue = show(art, "other", true, 2.034);
+    CHECK(blue == red, "nk_ui_art_alpha must not restart the fade on every frame");
+    CHECK(blue->serial != first && blue->rgba_pm[middle+2] > 240, "then blue");
+    const NkUiImage *loop = show(art, "other", true, 2.067);
+    CHECK(loop && loop->serial == first && SDL_GetAtomicInt(&movie_reads) == 1, "loop without reading again");
+    CHECK(player_ui_art_wait_ms(art, 500) < 34, "wake for the next picture");
+    const NkUiImage *restart = show(art, "other", true, 1.5);
+    CHECK(restart && restart->serial == first, "a reset UI clock restarts the clip");
+    CHECK(!show(art, "good", true, 3), "never show the previous game's frame");
+    CHECK(!show(art, "good", false, 3) && player_ui_art_busy(art), "game page starts at once");
+    player_ui_art_pump(art);
+    player_ui_art_end(art);
+    CHECK(settle(art) && player_ui_art_wait_ms(art, 500) == 500, "leaving stops the worker");
+    CHECK(!show(art, "good", false, 4) && settle(art) && show(art, "good", false, 5),
+          "returning to the game starts its clip");
+    CHECK(!show(art, "limit", false, 5) && settle(art) && show(art, "limit", false, 6),
+          "all 360 pictures fit");
+    const char *bad[] = {"missing", "header", "short", "junk", "no-video",
+                         "bad-pes", "bad-video", "one", "oversize", "long"};
+    for (size_t i = 0; i < sizeof(bad)/sizeof(bad[0]); ++i) {
+        int reads = SDL_GetAtomicInt(&movie_reads);
+        CHECK(!show(art, bad[i], false, 6) && settle(art) &&
+              SDL_GetAtomicInt(&movie_reads) == reads + 1, "bad input settles");
+        CHECK(!show(art, bad[i], false, 7) && player_ui_art_wait_ms(art, 500) == 500,
+              "no frame and no retry");
+    }
+    player_ui_art_destroy(art);
+    return 1;
+}
+
 int main(void) {
     SDL_SetAtomicInt(&g_reads, 0);
     (void)SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
-    if (!test_art_loads_once_and_falls_back() || !test_art_slots_and_shutdown() ||
+    if (!test_moving_icon() || !test_movie_selection_change() ||
+        !test_art_loads_once_and_falls_back() || !test_art_slots_and_shutdown() ||
         !test_art_wakes_the_loop_while_busy() ||
         !test_cover_art_decodes_and_invalidates() || !test_sounds()) {
         return 1;

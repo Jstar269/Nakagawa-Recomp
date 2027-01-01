@@ -69,10 +69,22 @@ typedef enum {
     NK_STATUS_VERIFIED
 } NkGameSupportStatus;
 
+/* A run on this device and the last version that showed a frame and exited cleanly. */
+typedef struct {
+    char sha1[41];
+    char date[11];
+    char version[32];
+    char outcome[16];
+    char stop[96];
+    char ran_version[32];
+    char ran_date[11];
+} NkDeviceTest;
+
 typedef struct {
     char disc_id[NK_MAX_DISC_ID_LEN];
     char title_name[NK_MAX_TITLE_LEN];
     char disc_version[16];
+    uint32_t disc_number; /* 1 or 2 for a two-disc set, otherwise zero */
     char iso_path[NK_MAX_PATH];
     /* A compressed disc image (.cso, .zso, .chd) the user added. iso_path is
        then the plain .iso it was expanded into (nk_disc_expand.h), which every
@@ -99,6 +111,7 @@ typedef struct {
     char title_id[NK_TITLE_ID_MAX_CHARS + 1u];
     uint64_t iso_size_bytes;
     NkGameSupportStatus status;
+    bool needs_disc_setup; /* Collection preview. iso_path still names the original file. */
     bool is_experimental;
     bool learn_from_play;
     uint32_t executable_eboot_kind;
@@ -120,6 +133,7 @@ typedef struct {
     uint32_t extracted_visual_count;
     uint32_t extracted_layout_count;
     char last_played[32];
+    NkDeviceTest device_test;
     /* Player session only, like the package selection below. Never written to library.json. */
     char last_startup_stop[96];
     /* A bundled demo or UI fixture, shown as SAMPLE. It exists only in memory:

@@ -53,6 +53,8 @@ bool nk_ui_begin_modal(NkUi *ui, NkUiId id, const NkUiLayout *layout, const NkUi
    window, when no container is open), over the page, the dialogs and the focus ring at level
    z (raised above the ring when lower), and lets the pointer through to what is under it. It
    holds nothing focusable. Close it with nk_ui_end_container. */
+/* A badge on its parent, clipped by the same scroll area. */
+bool nk_ui_begin_decoration(NkUi *ui, NkUiId id, const NkUiLayout *layout);
 bool nk_ui_begin_overlay(NkUi *ui, NkUiId id, const NkUiLayout *layout, const NkUiStyle *style,
                          int16_t z);
 /* True once, on the frame an ACTIVATE press reaches the focused control `id`. */
@@ -93,7 +95,8 @@ NkUiId nk_ui_child_id(NkUiId id, uint32_t k);
 typedef enum {
     NK_UI_SHAPE_RECT = 1,   /* v = x, y, w, h; radius rounds it */
     NK_UI_SHAPE_CIRCLE,     /* v = cx, cy, r */
-    NK_UI_SHAPE_POLY        /* v = count convex points, x then y */
+    NK_UI_SHAPE_POLY,       /* v = count convex points, x then y */
+    NK_UI_SHAPE_RING        /* v = cx, cy, r, stroke */
 } NkUiShapeKind;
 
 typedef struct {
@@ -117,17 +120,25 @@ typedef struct {
 
 /* One top bar per frame. The host supplies the readings and consumes the build button. */
 typedef struct {
+    bool has_page, dialog; /* the last page is available, this frame draws over it */
     bool compact, battery, charging, open_queue;
+    bool still; /* Performance mode: no wave behind a page */
     int charge, progress; /* negative when the percentage is unknown */
     NkUiId build;
     char clock[32];
+    int year, month, day;
+    bool twelve_hour;
     NkUiShape ring[48], cell[5];
 } NkUiBarStatus;
 
+void nk_ui_bar_build(NkUi *ui, NkUiBarStatus *bar, const char *percent);
 NkUiBarStatus *nk_ui_bar_status(NkUi *ui);
 
 bool nk_ui_shapes(NkUi *ui, NkUiId id, NkUiSizing width, NkUiSizing height,
                   const NkUiShapeArt *art);
+
+/* As above, with a single foreground colour for a monochrome sign. */
+void nk_ui_symbol(NkUi *ui, NkUiId id, const NkUiShapeArt *art, float size, uint32_t rgba);
 
 /* Decoded images in one element: `cover` fills it (cropped to the element),
    then `contain` is fitted inside contain_scale (0..1; 0 means 1) of it,
@@ -137,6 +148,17 @@ typedef struct {
     const NkUiImage *contain;
     float contain_scale;
 } NkUiImageArt;
+
+/* Static page layers are drawn behind the normal layout. A scene is
+   anchored on the right and fades into paper on the reading side. */
+/* A picture over art, clipped to view, that gives way to the paper where the text lies. */
+void nk_ui_page_scene(NkUi *ui, NkUiId id, NkUiRect view, NkUiRect art, uint32_t paper,
+                      const NkUiImage *scene, NkUiSceneShade shade);
+void nk_ui_page_background(NkUi *ui, NkUiId id, NkUiRect rect, uint32_t paper,
+                           const NkUiImage *scene, bool shelf);
+bool nk_ui_disc_icon(NkUi *ui, NkUiId id, float width, float height,
+                     const NkUiImage *icon, const NkUiImage *grey, int percent);
+bool nk_ui_high_contrast(const NkUi *ui);
 
 /* A picture is one nk_ui custom element, not a Clay image element: it layers a
    cover picture (filling the element, cropped) under a contain picture
@@ -332,19 +354,17 @@ typedef struct {
     const char *note_badge;   /* a badge at the art's top right, before badge_right, naming a
                                  note the title's page explains; NULL: none. The card keeps
                                  its size either way. */
-    float height;            /* compact card with a one-line name, or zero */
+    float height;
+    const NkUiImage *grey;
+    bool needs_setup, building, list, solo;
+    int percent;
+    float art_height;
+    NkUiShapeArt mark;
 } NkUiTileSpec;
 
-/* A focusable game card: art panel with badge, two-line title, status and disc
-   id. Returns true on the frame it is activated. */
 bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *spec);
-/* The card's body under its art at a text scale (nk_ui_text_scale):
-   NK_UI_TILE_BODY_HEIGHT at 1, taller by what its two name lines and its meta
-   row grow at a larger text size. */
 float nk_ui_tile_body_height(float text_scale);
-/* The dashed-feel "add" card at the end of the grid. */
-bool nk_ui_add_tile(NkUi *ui, NkUiId id, const char *title, const char *detail,
-                    float width, float height);
+float nk_ui_tile_caption_height(NkUi *ui, const NkUiTileSpec *tile);
 
 /* Title-page hero: the art panel at 480:272 with its caption row. With the
    disc's PIC1.PNG it fills the art area; with only its ICON0.PNG the icon sits

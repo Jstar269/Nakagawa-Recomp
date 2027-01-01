@@ -3,6 +3,8 @@
 
 #include "iso_reader.h"
 #include "nk_iso.h"
+#include "nk_psp_npumdimg.h"
+#include "../ui/nk_ui_text.h"
 #include "nk_platform.h"
 #include <limits.h>
 #include <stdlib.h>
@@ -39,6 +41,7 @@ bool iso_inspect_file(const char *iso_path, IsoInspectResult *out_result) {
     snprintf(out_result->title_name, sizeof(out_result->title_name), "%s", meta.title_name);
     snprintf(out_result->disc_version, sizeof(out_result->disc_version), "%s", meta.disc_version);
     out_result->file_size = (uint64_t)meta.file_size_bytes;
+    out_result->disc_number = meta.disc_number;
     out_result->is_supported = meta.is_supported;
     out_result->param_sfo_parsed = meta.param_sfo_parsed;
     out_result->executables = meta.executables;
@@ -249,6 +252,155 @@ NkIconStatus nk_iso_read_bounded_entry(const char *iso_path, const char *rel_pat
     return status;
 }
 
+bool iso_populate_game(GameRecord *game, const char *iso_path, const char *source_image_path,
+                       const IsoInspectResult *result, const char *profile_root, bool profile_refused,
+                       char *error, size_t error_len) {
+    nk_shared_text_copy(game->disc_id, sizeof(game->disc_id), result->disc_id,
+                        NK_SHARED_TEXT_COPY_TRUNCATE);
+    const char *title_id_end = memchr(result->matched_title_id, '\0',
+                                      sizeof(result->matched_title_id));
+    if (!title_id_end ||
+        (size_t)(title_id_end - result->matched_title_id) >= sizeof(game->title_id)) {
+        if (error && error_len) {
+            snprintf(error, error_len,
+                     "Inspected catalog title ID exceeds the player identity limit.");
+        }
+        return false;
+    }
+    nk_shared_text_copy(game->title_name, sizeof(game->title_name), result->title_name,
+                        NK_SHARED_TEXT_COPY_TRUNCATE);
+    game->disc_number = result->disc_number;
+    nk_shared_text_copy(game->disc_version, sizeof(game->disc_version), result->disc_version,
+                        NK_SHARED_TEXT_COPY_TRUNCATE);
+    snprintf(game->iso_path, sizeof(game->iso_path), "%s", iso_path);
+    /* A compressed image keeps its own path for the user; every later step
+       reads the expanded .iso in iso_path. */
+    snprintf(game->source_image_path, sizeof(game->source_image_path), "%s",
+             source_image_path ? source_image_path : "");
+    memcpy(game->title_id, result->matched_title_id,
+           (size_t)(title_id_end - result->matched_title_id) + 1);
+    game->iso_size_bytes = result->file_size;
+    game->status = (NkGameSupportStatus)result->status;
+    game->executable_eboot_kind = (uint32_t)result->executables.eboot.kind;
+    game->executable_boot_kind = (uint32_t)result->executables.boot.kind;
+    game->executable_selection = (uint32_t)result->executables.selected;
+    game->executable_boot_fallback = result->executables.boot_fallback;
+    nk_shared_text_copy(game->selected_executable, sizeof(game->selected_executable),
+                        result->executables.selected_path, NK_SHARED_TEXT_COPY_TRUNCATE);
+
+    if (!result->is_supported && result->param_sfo_parsed && !profile_refused) {
+        /* The runtime root owns experimental profiles: the build's preflight, the
+           package build and the manifest load at start all read them there. */
+        char profile_id[64];
+        if (!profile_root || !profile_root[0] ||
+            !nk_title_manifest_write_experimental_profile(
+                iso_path, result->param_sfo_parsed, game->disc_id,
+                result->title_name, result->executables.selected_path,
+                profile_root, profile_id, sizeof(profile_id), error, error_len)) {
+            if (error && error_len && !error[0]) {
+                snprintf(error, error_len, "Could not create the local experimental title profile.");
+            }
+            return false;
+        }
+        snprintf(game->title_id, sizeof(game->title_id), "%s", profile_id);
+        game->is_experimental = true;
+        game->status = NK_STATUS_IDENTIFIED;
+    }
+    return true;
+}
+
+static bool preview_title(NkIsoReader *reader, void *ctx) {
+    GameRecord *game = ctx;
+    uint32_t lba, size;
+    bool dir;
+    if (nk_iso_reader_lookup(reader, "PSP_GAME/PARAM.SFO", &lba, &size, &dir) ||
+        dir || size < 20 || size > NK_ISO_MAX_SFO_BYTES) return false;
+    NkIsoMetadata meta = {0};
+    uint8_t *sfo = malloc(size);
+    bool ok = sfo && nk_iso_reader_read(reader, lba, 0, sfo, size) == (int)size &&
+              nk_iso_parse_sfo_buffer(sfo, size, &meta) && meta.sfo_disc_id[0];
+    free(sfo);
+    if (!ok) return false;
+    memcpy(game->disc_id, meta.disc_id, sizeof(game->disc_id));
+    memcpy(game->disc_version, meta.disc_version, sizeof(game->disc_version));
+    game->disc_number = meta.disc_number;
+    memcpy(game->title_name, meta.title_name, sizeof(game->title_name));
+    game->iso_size_bytes = nk_iso_reader_file_size(reader);
+    return true;
+}
+
+static bool preview_image(const char *path, const uint8_t header[40], NkDiscPreviewFn visit, void *ctx) {
+    NkDiscFormat format = nk_disc_format_from_magic(header, 40);
+    if (format != NK_DISC_FORMAT_NONE) return nk_disc_preview(path, format, visit, ctx);
+    NkIsoReader *reader = nk_iso_reader_open(path);
+    bool ok = reader && visit(reader, ctx);
+    nk_iso_reader_close(reader);
+    return ok;
+}
+
+static bool image_header(const char *path, uint8_t header[40]) {
+    FILE *file = nk_platform_open_regular_file_shared(path);
+    if (!file) return false;
+    bool ok = fread(header, 1, 40, file) == 40;
+    fclose(file);
+    return ok;
+}
+
+const char *iso_preview_game(GameRecord *game) {
+    const char *path = game->iso_path;
+    uint8_t header[40];
+    if (nk_platform_path_is_device(path)) return NK_UI_STR(COLLECTION_UNREAD);
+    if (!image_header(path, header)) return NK_UI_STR(COLLECTION_UNREAD);
+    if (!memcmp(header, "\0PBP", 4)) {
+        NkPspCtx ctx;
+        NkPbpInfo info;
+        nk_psp_ctx_init(&ctx, NULL);
+        int result = nk_pbp_identify_file(&ctx, path, &info);
+        if (result == NK_PSP_ERR_UNSUPPORTED && info.payload == NK_PBP_PAYLOAD_OTHER)
+            return NK_UI_STR(COLLECTION_SINGLE);
+        if (result != NK_PSP_OK) return NK_UI_STR(COLLECTION_UNREAD);
+        snprintf(game->disc_id, sizeof(game->disc_id), "%s", info.disc_id);
+        snprintf(game->disc_version, sizeof(game->disc_version), "%s", info.disc_version);
+        snprintf(game->title_name, sizeof(game->title_name), "%s", info.title);
+    } else if (!preview_image(path, header, preview_title, game)) {
+        return NK_UI_STR(COLLECTION_UNREAD);
+    }
+    if (!nk_disc_id_keyed_as_is(game->disc_id)) return NK_UI_STR(COLLECTION_SINGLE);
+    char display[NK_MAX_TITLE_LEN] = {0};
+    game->is_experimental = !nk_iso_catalog_match(game->disc_id, game->title_id,
+                                                   sizeof(game->title_id), display, sizeof(display));
+    if (!game->title_name[0])
+        snprintf(game->title_name, sizeof(game->title_name), "%s", *display ? display : game->disc_id);
+    game->status = NK_STATUS_IDENTIFIED;
+    game->needs_disc_setup = true;
+    return NULL;
+}
+
+typedef struct {
+    NkIsoImageData *icon, *background;
+    unsigned wanted;
+} Art;
+
+static bool preview_art(NkIsoReader *reader, void *ctx) {
+    Art *art = ctx;
+    NkIsoImageData *icon = art->icon, *background = art->background;
+    if (art->wanted & NK_ISO_ART_ICON) {
+        icon->status = nk_iso_read_image_with_reader(
+            reader, "PSP_GAME/ICON0.PNG", &icon->data, &icon->size,
+            &icon->width, &icon->height);
+    }
+    if (art->wanted & NK_ISO_ART_PICTURE) {
+        background->status = nk_iso_read_image_with_reader(
+            reader, "PSP_GAME/PIC1.PNG", &background->data,
+            &background->size, &background->width, &background->height);
+    }
+    return true;
+}
+
+static uint32_t section_offset(const uint8_t *p) {
+    return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
 void nk_iso_read_game_art(const char *iso_path, unsigned wanted,
                           NkIsoImageData *icon, NkIsoImageData *background) {
     if (icon) {
@@ -269,21 +421,27 @@ void nk_iso_read_game_art(const char *iso_path, unsigned wanted,
         if (want_background) background->status = NK_ICON_ERR_DEVICE_PATH;
         return;
     }
-    NkIsoReader *reader = nk_iso_reader_open(iso_path);
-    if (!reader) {
+    Art art = {icon, background, wanted};
+    uint8_t header[40];
+    if (!image_header(iso_path, header)) {
         if (want_icon) icon->status = NK_ICON_ERR_MISSING;
         if (want_background) background->status = NK_ICON_ERR_MISSING;
-        return;
+    } else if (!memcmp(header, "\0PBP", 4)) {
+        uint32_t start = section_offset(header + 12), end = section_offset(header + 16);
+        if (!want_icon || start < 40 || end <= start || end - start > NK_ICON_MAX_BYTES) return;
+        FILE *f = nk_fopen_utf8(iso_path, "rb");
+        if (!f) return;
+        uint8_t *data = malloc(end - start);
+        if (data && !nk_fseek64(f, start, SEEK_SET) &&
+            fread(data, 1, end - start, f) == end - start &&
+            nk_iso_validate_png_header(data, end - start, &icon->width, &icon->height) == NK_ICON_OK) {
+            icon->data = data;
+            icon->size = end - start;
+            icon->status = NK_ICON_OK;
+        } else free(data);
+        fclose(f);
+    } else if (!preview_image(iso_path, header, preview_art, &art)) {
+        if (want_icon) icon->status = NK_ICON_ERR_MISSING;
+        if (want_background) background->status = NK_ICON_ERR_MISSING;
     }
-    if (want_icon) {
-        icon->status = nk_iso_read_image_with_reader(
-            reader, "PSP_GAME/ICON0.PNG", &icon->data, &icon->size,
-            &icon->width, &icon->height);
-    }
-    if (want_background) {
-        background->status = nk_iso_read_image_with_reader(
-            reader, "PSP_GAME/PIC1.PNG", &background->data,
-            &background->size, &background->width, &background->height);
-    }
-    nk_iso_reader_close(reader);
 }

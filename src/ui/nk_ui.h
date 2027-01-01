@@ -271,7 +271,7 @@ typedef struct {
     float display_scale;
     int ui_scale_pct;   /* 0 = automatic (follow display_scale); explicit values: 100, 125, 150, 200.
                            100 forces 1x on a high-DPI display. Anything else is treated as 100. */
-    /* 90, 100, 125 or 150. Anything else is treated as 100. Type only: the text
+    /* 90, 100, 125, 150 or 200. Anything else is treated as 100. Type only: the text
        is measured, spaced, given line heights and drawn this much larger, while
        the density, boxes, gaps and logical size follow ui_scale_pct alone. */
     int text_size_pct;
@@ -524,6 +524,10 @@ const char *nk_ui_frame_text(NkUi *ui, const char *text);
    long names are shortened, not clipped. */
 const char *nk_ui_text_clamp(NkUi *ui, const char *text, const NkUiTextStyle *style,
                              float max_width, int max_lines);
+/* Count lines for a short label with no line limit. With wrapped != NULL,
+   also return the run with those breaks. Measuring alone needs no frame storage. */
+int nk_ui_text_wrap(NkUi *ui, const char *text, const NkUiTextStyle *style,
+                    float width, const char **wrapped);
 /* Text for a wrapping box `max_width` logical px wide that shows it whole: a word (a run
    between spaces or line breaks) wider than the box is broken onto lines of its own, each
    piece as long as fits, after the piece's last '/', '\\', '_', '-' or '.' where that keeps at
@@ -573,6 +577,7 @@ float nk_ui_text_scale(const NkUi *ui);
 float nk_ui_density(const NkUi *ui);
 /* The width the layout has (NkUiScale.logical_w for the last viewport set). */
 float nk_ui_layout_width(const NkUi *ui);
+float nk_ui_layout_height(const NkUi *ui);
 /* Screen-owned cache attached to a UI instance: freed automatically on
    nk_ui_destroy or when replaced with NULL. */
 void *nk_ui_screen_cache(const NkUi *ui);

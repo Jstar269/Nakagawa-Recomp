@@ -69,6 +69,10 @@ void nk_ui_sdlr_reset(NkUiSdlr *renderer);
    A box entirely outside the viewport is skipped. */
 bool nk_ui_sdlr_render(NkUiSdlr *renderer, const NkUiDrawList *list);
 /* As above, adding CPU wave rendering time to waves_ns when supplied. */
+/* Keep the last launcher page as pixels. A dialog draws over it without registering
+   any of its controls or keeping pointers to borrowed disc images. */
+bool nk_ui_sdlr_has_page(const NkUiSdlr *r);
+bool nk_ui_sdlr_launcher(NkUiSdlr *r, const NkUiDrawList *list, bool dialog, uint64_t *waves_ns);
 bool nk_ui_sdlr_render_timed(NkUiSdlr *renderer, const NkUiDrawList *list, uint64_t *waves_ns);
 
 /* Draws the list on a transparent target that this backend alone draws into and that keeps

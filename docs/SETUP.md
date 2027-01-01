@@ -511,6 +511,23 @@ While the game builds, choose how games look, set up a connected controller, cho
 language, and decide whether to hear about newer versions ([Network use](#network-use)). You can play
 when ready or go to the library and let the build finish. See [`FIRST_GAME.md`](FIRST_GAME.md) for a demo.
 
+### Adding a folder
+
+Use **Choose a folder** on Welcome. Later, open **Add game** (+) in the library and choose
+**Choose a folder**. An empty library shows **Add files or a folder**.
+Pick a folder or select several files. On a computer you can also drop them onto the window.
+Nakagawa looks in subfolders too. It leaves the files in place and reads the title and icon
+from each game it can identify in an ISO, CSO, ZSO, CHD or PBP. **Cancel** adds nothing.
+
+Clear any ticks you don't want, then choose **Add** with the number of games. The count leaves out
+games with the same disc ID, including games already in your library. Open **Details** for names
+and reasons. If a game needs a check to tell it apart, pick its file on its own.
+
+Adding games this way starts no builds. Keep all the ticks or choose a few games and select
+**Set up** to check the discs and queue builds on a computer. To do this later, choose
+**Add game**, then **Set up games**. Choose **Look again** there to check the last
+folder for new games. Nakagawa never watches the folder.
+
 On Windows, the picture and sound pause while you move or resize the game window.
 When you let go, the game picks up where it stopped.
 
@@ -1818,7 +1835,7 @@ the released version, check out the `v0.1.0` tag, whose player calls itself `0.1
    `git clone https://github.com/Jstar269/Nakagawa-Recomp.git`, then `cd Nakagawa-Recomp`, then
    `mingw32-make player`.
 2. Start `build\nakagawa_player.exe`, then drag a game's `.iso` into the window or choose **START SETUP WIZARD**.
-   Later games go in through the **Add a disc image you own** tile in the library.
+   For more games, open **Add game** (+) in the library, then **Choose files** or **Choose a folder**.
 3. The player checks the disc. If the game's code is encrypted, Nakagawa decrypts your own disc on your PC into that
    game's folder. If a file can't be decrypted, the player names it and the reason, and you can add a decrypted copy
    from your own disc instead.
@@ -2176,10 +2193,11 @@ size limit is refused as too large.
 #### The Cheats panel
 
 **Cheats** on a game's page lists the cheats a start would read for that game, from its own
-`<DISC_ID>.ini` or, without one, from its section of the database, four to a page. Each cheat
-shows On or Off and has **Turn on** or **Turn off**. A cheat that cannot run says so and gives
-the reason with the file's line (an unsupported code type, for example); its **Turn on** is off,
-so it is never applied in part. The panel's own **Cheats: On / Off** is the same setting as the
+`<DISC_ID>.ini` or, without one, from its section of the database. **Search** finds part of a name.
+**Clear** shows the whole list. **Turn all off** turns off every cheat in this list, including those hidden by a search.
+Each switch shows On or Off. Choose **(i)** for the full name and the file's note (a # or // comment
+immediately below the name). A cheat that cannot run says so and cannot be turned on. Its details
+give the reason and the line in the file. The panel's own **Cheats: On / Off** is the same setting as the
 one in Settings, and a line says what a start will apply: nothing while the setting is off, or
 how many cheats while it is on. A change applies the next time the game starts.
 

@@ -824,7 +824,8 @@ void nk_cheat_panel_close(NkCheatPanel *panel) {
     memset(panel, 0, sizeof(*panel));
 }
 
-bool nk_cheat_panel_set(NkCheatPanel *panel, size_t index, bool on, char *error, size_t error_size) {
+static bool panel_save(NkCheatPanel *panel, size_t index, bool on, bool all_off,
+                       char *error, size_t error_size) {
     NkCheatInfo info;
     char status[160] = "";
     char *text;
@@ -851,7 +852,8 @@ bool nk_cheat_panel_set(NkCheatPanel *panel, size_t index, bool on, char *error,
     /* A choice names a cheat by its key, so a cheat the file lists twice is one choice. */
     for (size_t i = 0u; i < panel->count; i++) {
         NkCheatInfo row;
-        if (i == index || (nk_cheats_info(panel->set, i, &row) && row.key == info.key)) panel->on[i] = on ? 1u : 0u;
+        if (all_off) panel->on[i] = 0u;
+        else if (i == index || (nk_cheats_info(panel->set, i, &row) && row.key == info.key)) panel->on[i] = on ? 1u : 0u;
     }
     length = nk_cheats_choices_text(panel->set, panel->on, panel->count, NULL, 0u);
     text = (char *)malloc(length + 1u);
@@ -870,6 +872,14 @@ bool nk_cheat_panel_set(NkCheatPanel *panel, size_t index, bool on, char *error,
     free(was);
     panel_load(panel, panel->disc_id, panel->choices);
     return true;
+}
+
+bool nk_cheat_panel_set(NkCheatPanel *panel, size_t index, bool on, char *error, size_t error_size) {
+    return panel_save(panel, index, on, false, error, error_size);
+}
+
+bool nk_cheat_panel_all_off(NkCheatPanel *panel, char *error, size_t error_size) {
+    return panel_save(panel, 0u, false, true, error, error_size);
 }
 
 void nk_cheat_panel_counts(const NkCheatPanel *panel, uint32_t *on, uint32_t *refused) {

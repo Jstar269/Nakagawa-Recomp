@@ -2,6 +2,7 @@
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
 #include "player_ui_art.h"
+#include "nk_ui_theme.h"
 
 #include <SDL3/SDL.h>
 
@@ -21,6 +22,7 @@ typedef enum {
 typedef struct {
     char iso_path[PLAYER_UI_ART_PATH_MAX];  /* "" : free slot */
     char cover_path[PLAYER_UI_ART_PATH_MAX];
+    NkUiImage grey;
     NkUiImage icon;
     NkUiImage picture;
     NkUiImage cover;
@@ -39,6 +41,8 @@ typedef struct {
     NkUiImage icon;
     NkUiImage picture;
     NkUiImage cover;
+    PlayerUiIcon *movie;
+    SDL_AtomicInt cancel;
     SDL_AtomicInt done;
     SDL_Thread *thread;
 } PlayerUiArtJob;
@@ -48,6 +52,12 @@ struct PlayerUiArt {
     PlayerUiArtEntry entries[PLAYER_UI_ART_SLOTS];
     PlayerUiArtJob *job;
     size_t job_entry;
+    char movie_path[PLAYER_UI_ART_PATH_MAX];
+    PlayerUiIcon *movie;
+    NkUiImage current; /* borrowed pixels, stable address for nk_ui_art_alpha */
+    PlayerUiArtState movie_state;
+    bool requested, library, playing;
+    double selected_at, started_at;
     uint64_t frame;
     uint64_t cover_generation;
 };
@@ -84,19 +94,26 @@ static void player_ui_art_decode_cover(const char *path, NkUiImage *out) {
     }
 }
 
+static bool movie_cancelled(void *data) {
+    PlayerUiArtJob *job = data;
+    return SDL_GetAtomicInt(&job->cancel) != 0;
+}
+
 static int SDLCALL player_ui_art_worker(void *data) {
     PlayerUiArtJob *job = (PlayerUiArtJob *)data;
-    if ((job->wanted & (PLAYER_UI_ART_ICON | PLAYER_UI_ART_PICTURE)) != 0u &&
-        job->reader != NULL) {
+    unsigned disc = job->wanted & (PLAYER_UI_ART_ICON | PLAYER_UI_ART_PICTURE | PLAYER_UI_ART_MOVIE);
+    if (disc && job->reader) {
         uint8_t *icon = NULL;
         uint8_t *picture = NULL;
         size_t icon_size = 0u;
         size_t picture_size = 0u;
-        job->reader(job->iso_path, job->wanted & (PLAYER_UI_ART_ICON | PLAYER_UI_ART_PICTURE),
-                    &icon, &icon_size, &picture, &picture_size);
+        job->reader(job->iso_path, disc, &icon, &icon_size, &picture, &picture_size);
+        if (disc == PLAYER_UI_ART_MOVIE && !movie_cancelled(job))
+            job->movie = player_ui_icon_decode(icon, icon_size, movie_cancelled, job);
         if ((job->wanted & PLAYER_UI_ART_ICON) != 0u) {
             player_ui_art_decode(icon, icon_size, PLAYER_UI_ART_MAX_BYTES,
                                  PLAYER_UI_ART_ICON_MAX_SIDE, &job->icon);
+            nk_ui_round_icon(&job->icon);
         }
         if ((job->wanted & PLAYER_UI_ART_PICTURE) != 0u) {
             player_ui_art_decode(picture, picture_size, PLAYER_UI_ART_MAX_BYTES,
@@ -125,6 +142,7 @@ PlayerUiArt *player_ui_art_create(PlayerUiArtReader reader) {
 }
 
 static void player_ui_art_entry_clear(PlayerUiArtEntry *entry) {
+    nk_ui_image_free(&entry->grey);
     nk_ui_image_free(&entry->icon);
     nk_ui_image_free(&entry->picture);
     nk_ui_image_free(&entry->cover);
@@ -140,7 +158,14 @@ static void player_ui_art_finish(PlayerUiArt *art) {
     }
     SDL_WaitThread(job->thread, NULL);
     entry = &art->entries[art->job_entry];
-    if (strcmp(entry->iso_path, job->iso_path) == 0) {
+    if (job->wanted == PLAYER_UI_ART_MOVIE) {
+        if (movie_cancelled(job)) {
+            player_ui_icon_free(job->movie);
+        } else {
+            art->movie = job->movie;
+            art->movie_state = PLAYER_UI_ART_DONE;
+        }
+    } else if (strcmp(entry->iso_path, job->iso_path) == 0) {
         if ((job->wanted & PLAYER_UI_ART_ICON) != 0u) {
             entry->icon = job->icon;
             entry->icon_state = PLAYER_UI_ART_DONE;
@@ -172,7 +197,9 @@ void player_ui_art_destroy(PlayerUiArt *art) {
     if (art == NULL) {
         return;
     }
+    if (art->job) SDL_SetAtomicInt(&art->job->cancel, 1);
     player_ui_art_finish(art);
+    player_ui_icon_free(art->movie);
     for (i = 0; i < PLAYER_UI_ART_SLOTS; ++i) {
         player_ui_art_entry_clear(&art->entries[i]);
     }
@@ -229,6 +256,59 @@ static void player_ui_art_start(PlayerUiArt *art) {
     art->job_entry = best_index;
 }
 
+static void movie_stop(PlayerUiArt *art) {
+    if (art->job && art->job->wanted == PLAYER_UI_ART_MOVIE)
+        SDL_SetAtomicInt(&art->job->cancel, 1);
+    player_ui_icon_free(art->movie);
+    art->movie = NULL;
+    art->movie_path[0] = '\0';
+    art->movie_state = PLAYER_UI_ART_NOT_WANTED;
+    art->playing = false;
+}
+
+void player_ui_art_end(PlayerUiArt *art) {
+    if (!art) return;
+    if (!art->requested && art->movie_path[0]) movie_stop(art);
+    art->requested = false;
+}
+
+const NkUiImage *player_ui_art_motion(PlayerUiArt *art, const char *path, bool library, double now) {
+    if (!art || !path || !*path || strlen(path) >= sizeof(art->movie_path)) return NULL;
+    art->requested = true;
+    if (art->library != library || strcmp(art->movie_path, path)) {
+        movie_stop(art);
+        memcpy(art->movie_path, path, strlen(path) + 1);
+        art->selected_at = now;
+        art->library = library;
+    }
+    if (library && now - art->selected_at < NK_UI_MOTION_ART_REST) return NULL;
+    if (art->movie_state == PLAYER_UI_ART_NOT_WANTED)
+        art->movie_state = PLAYER_UI_ART_WANTED;
+    if (art->movie_state == PLAYER_UI_ART_WANTED && !art->job) {
+        PlayerUiArtJob *job = calloc(1, sizeof(*job));
+        if (job) {
+            job->reader = art->reader;
+            job->wanted = PLAYER_UI_ART_MOVIE;
+            memcpy(job->iso_path, art->movie_path, sizeof(job->iso_path));
+            job->thread = SDL_CreateThread(player_ui_art_worker, "nakagawa-icon", job);
+        }
+        if (!job || !job->thread) {
+            free(job);
+            art->movie_state = PLAYER_UI_ART_DONE;
+            return NULL;
+        }
+        art->job = job;
+        art->movie_state = PLAYER_UI_ART_READING;
+    }
+    if (!art->movie) return NULL;
+    if (!art->playing || now < art->started_at) {
+        art->started_at = now;
+        art->playing = true;
+    }
+    art->current = *player_ui_icon_frame(art->movie, now - art->started_at);
+    return &art->current;
+}
+
 void player_ui_art_pump(PlayerUiArt *art) {
     if (art == NULL) {
         return;
@@ -237,7 +317,7 @@ void player_ui_art_pump(PlayerUiArt *art) {
     if (art->job != NULL && SDL_GetAtomicInt(&art->job->done) != 0) {
         player_ui_art_finish(art);
     }
-    if (art->job == NULL) {
+    if (art->job == NULL && art->movie_state != PLAYER_UI_ART_WANTED) {
         player_ui_art_start(art);
     }
 }
@@ -316,6 +396,23 @@ void player_ui_art_get_title(PlayerUiArt *art, const char *iso_path, const char 
     if (cover != NULL && has_cover && entry->cover.rgba_pm != NULL) *cover = &entry->cover;
 }
 
+/* Keep the optional grey icon in its source's slot. Only visible games
+   awaiting setup need a second copy. Release it on completion or eviction. */
+const NkUiImage *player_ui_art_grey(PlayerUiArt *art, const NkUiImage *icon, bool needed) {
+    if (!art || !icon) return NULL;
+    for (size_t i = 0; i < PLAYER_UI_ART_SLOTS; ++i) {
+        PlayerUiArtEntry *entry = &art->entries[i];
+        if (&entry->icon != icon) continue;
+        if (!needed) {
+            nk_ui_image_free(&entry->grey);
+            return NULL;
+        }
+        if (!entry->grey.rgba_pm && !nk_ui_image_grey(icon, &entry->grey)) return NULL;
+        return &entry->grey;
+    }
+    return NULL;
+}
+
 void player_ui_art_get(PlayerUiArt *art, const char *iso_path, bool want_picture,
                        const NkUiImage **icon, const NkUiImage **picture) {
     player_ui_art_get_title(art, iso_path, NULL, want_picture, icon, picture, NULL);
@@ -342,8 +439,9 @@ bool player_ui_art_reading_cover(const PlayerUiArt *art) {
 }
 
 uint32_t player_ui_art_wait_ms(const PlayerUiArt *art, uint32_t wait_ms) {
-    return player_ui_art_busy(art) && wait_ms > PLAYER_UI_ART_POLL_MS ? PLAYER_UI_ART_POLL_MS
-                                                                      : wait_ms;
+    bool motion = art && art->movie_path[0] && (art->movie || art->movie_state != PLAYER_UI_ART_DONE);
+    return (motion || player_ui_art_busy(art)) && wait_ms > PLAYER_UI_ART_POLL_MS
+        ? PLAYER_UI_ART_POLL_MS : wait_ms;
 }
 
 bool player_ui_art_busy(const PlayerUiArt *art) {

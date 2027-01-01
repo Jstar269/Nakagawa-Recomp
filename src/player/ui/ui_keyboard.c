@@ -214,19 +214,23 @@ static bool draw_key(NkUi *ui, NkUiId id, uint32_t flags, const NkUiLayout *layo
 }
 
 /* A character key: a small button whose label keeps its case. */
-static bool character_key(NkUi *ui, NkUiId id, const char *label, bool usable) {
+static bool character_key(NkUi *ui, NkUiId id, const char *label, bool usable, bool compact) {
     const uint32_t flags = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_GROW | NK_UI_BUTTON_ROW;
     NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY, 0u);
     NkUiLayout layout;
     memset(&layout, 0, sizeof(layout));
     layout.width = (NkUiSizing){NK_UI_SIZE_GROW, 0.0f, 0.0f, 0.0f};
     layout.height = (NkUiSizing){NK_UI_SIZE_FIXED,
-                                 nk_ui_bar_status(ui)->compact ? NK_UI_CONTROL_HEIGHT_SMALL :
+                                 compact ? NK_UI_CONTROL_HEIGHT_SMALL :
                                      nk_ui_line_box(ui, NK_UI_CONTROL_HEIGHT_SMALL, &text), 0.0f,
                                  0.0f};
     layout.direction = NK_UI_LAYOUT_ROW;
-    layout.padding_left = NK_UI_SPACE_2;
-    layout.padding_right = NK_UI_SPACE_2;
+    if (nk_ui_layout_width(ui) < 600) {
+        /* Ten letter keys across: the gutter is the only horizontal padding. */
+        layout.height.value = 44;
+    } else {
+        layout.padding_left = layout.padding_right = NK_UI_SPACE_2;
+    }
     layout.align_x = NK_UI_ALIGN_CENTER;
     layout.align_y = NK_UI_ALIGN_CENTER;
     return draw_key(ui, id, flags, &layout, label, text, usable);
@@ -241,7 +245,7 @@ static bool space_key(NkUi *ui, NkUiId id, uint32_t flags, bool usable) {
     bool pressed;
     if (usable) return nk_ui_button(ui, id, NK_UI_STR(SHARED_KEYBOARD_SPACE), flags);
     nk_ui_button_configuration(ui, flags, &layout, &resting);
-    pressed = draw_key(ui, id, flags, &layout, nk_ui_caps(ui, NK_UI_STR(SHARED_KEYBOARD_SPACE)),
+    pressed = draw_key(ui, id, flags, &layout, NK_UI_STR(SHARED_KEYBOARD_SPACE),
                        nk_ui_type(nk_ui_button_role(flags), 0u), false);
     /* A screen reader can spell out capitals, so it gets the word nk_ui_button gives it. */
     nk_ui_access_set(ui, id, NK_UI_STR(SHARED_KEYBOARD_SPACE));
@@ -294,6 +298,7 @@ UiKeyboardResult ui_keyboard_draw(NkUi *ui, UiKeyboard *keyboard, const UiKeyboa
         if (pad->done) return UI_KEYBOARD_DONE;
         return UI_KEYBOARD_NONE;
     }
+    bool compact = view->compact || nk_ui_bar_status(ui)->compact;
     for (unsigned r = 0u; r < UI_KEYBOARD_CHAR_ROWS; ++r) {
         NkUiLayout row = keyboard_row(NK_UI_SPACE_1);
         if (!nk_ui_begin_container(ui, view->part_base + 1u + r, &row, NULL)) continue;
@@ -303,7 +308,7 @@ UiKeyboardResult ui_keyboard_draw(NkUi *ui, UiKeyboard *keyboard, const UiKeyboa
             char label[5];
             (void)ui_keyboard_utf8(cp, label);
             if (character_key(ui, view->key_base + place, label,
-                              ui_keyboard_can_type(keyboard, cp)) &&
+                              ui_keyboard_can_type(keyboard, cp), compact) &&
                 type_codepoint(keyboard, cp)) {
                 result = UI_KEYBOARD_EDITED;
             }
@@ -311,7 +316,9 @@ UiKeyboardResult ui_keyboard_draw(NkUi *ui, UiKeyboard *keyboard, const UiKeyboa
         nk_ui_end_container(ui);
     }
     {
-        const uint32_t flags = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_ROW;
+        bool narrow = nk_ui_layout_width(ui) < 600;
+        const uint32_t flags = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_ROW |
+                               (narrow ? NK_UI_BUTTON_GROW : 0);
         NkUiLayout row = keyboard_row(NK_UI_SPACE_1);
         row.padding_top = NK_UI_SPACE_1;
         if (nk_ui_begin_container(ui, view->part_base + 1u + UI_KEYBOARD_CHAR_ROWS, &row, NULL)) {
@@ -329,6 +336,13 @@ UiKeyboardResult ui_keyboard_draw(NkUi *ui, UiKeyboard *keyboard, const UiKeyboa
                              NK_UI_STR(SHARED_KEYBOARD_DELETE), flags) &&
                 ui_keyboard_delete(keyboard)) {
                 result = UI_KEYBOARD_EDITED;
+            }
+            if (narrow) {
+                nk_ui_end_container(ui);
+                if (!nk_ui_begin_container(ui, view->part_base + 2u + UI_KEYBOARD_CHAR_ROWS, &row, NULL)) {
+                    nk_ui_end_container(ui);
+                    return result;
+                }
             }
             /* The keyboard never reads the clipboard: the caller does, and types it
                with ui_keyboard_paste. */

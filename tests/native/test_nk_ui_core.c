@@ -104,16 +104,54 @@ static int test_no_platform_headers(void) {
     return 1;
 }
 
+static int test_page_art(void) {
+    uint8_t pixels[] = {128, 0, 0, 128, 0, 255, 0, 255};
+    NkUiImage icon = {2, 1, pixels, nk_ui_image_new_serial()}, grey = {0};
+    CHECK(nk_ui_image_grey(&icon, &grey), "make an unbuilt icon");
+    CHECK(grey.serial != icon.serial && grey.rgba_pm[0] == 27 && grey.rgba_pm[1] == 27 &&
+          grey.rgba_pm[2] == 27 && grey.rgba_pm[3] == 128 && grey.rgba_pm[4] == 182 &&
+          grey.rgba_pm[7] == 255 && pixels[0] == 128, "grey keeps alpha and the source");
+    nk_ui_image_free(&grey);
+    uint8_t square[80 * 144 * 4];
+    NkUiImage cover = {144, 80, square, nk_ui_image_new_serial()};
+    memset(square, 255, sizeof(square));
+    nk_ui_round_icon(&cover);
+    CHECK(!square[0] && !square[143*4 + 3] && !square[79*144*4] &&
+          !square[sizeof(square)-1] && square[72*4 + 3] == 255,
+          "the mask cuts all four corners, keeping the middle of the edge");
+    const NkUiImage *wave = nk_ui_shelf_wave(false);
+    for (int portrait = 0; portrait <= 1; ++portrait) {
+        const NkUiImage *still = nk_ui_shelf_wave(portrait);
+        for (size_t i = 0; i < still->width * still->height; ++i) {
+            const uint8_t *pixel = still->rgba_pm + 4*i;
+            CHECK(pixel[0] <= (NK_UI_SHELF_LIMIT >> 24) &&
+                  pixel[1] <= ((NK_UI_SHELF_LIMIT >> 16) & 255u) &&
+                  pixel[2] <= ((NK_UI_SHELF_LIMIT >> 8) & 255u) && pixel[3] == 255,
+                  "copy label has a bounded opaque background at every position");
+        }
+    }
+    CHECK(wave->serial && wave->serial == nk_ui_shelf_wave(false)->serial &&
+          wave->serial != nk_ui_shelf_wave(true)->serial, "stable stills for the two orientations");
+    NkUiPageSize wide = nk_ui_page(1600, 900, 1), phone = nk_ui_page(412, 915, 1);
+    CHECK(wide.inset == 70 && wide.bar == 68 && wide.panel == 670 &&
+          phone.inset == 20 && phone.bar == 66 && phone.target == 48 && phone.panel == 412,
+          "form, mast and touch sizes follow the window");
+    return 1;
+}
+
 static int test_theme_tokens(void) {
     const NkUiTheme *theme = nk_ui_theme_n1();
     CHECK(theme != NULL, "N1 theme must be available");
-    CHECK(theme->accent_dark == 0x6B9FF0FFu, "dark N1 accent token: the site's dark accent");
+    CHECK(theme->accent_dark == 0x80F6DAFFu, "mint accent on the launcher surface");
     CHECK(theme->accent_light == 0x2F6FD0FFu, "light N1 accent token: the site's light accent");
+    CHECK(theme->surface == 0x081222FFu && theme->surface_raised == 0x14243BFFu &&
+          theme->surface_high == 0x21354DFFu && theme->muted == 0xB5C5DAFFu,
+          "launcher background, panel, selection and secondary type");
     CHECK(theme->focus == theme->accent_dark, "the focus ring is the accent");
     CHECK(theme->info == 0xC29AF4FFu, "info is violet, apart from the blue accent");
     CHECK(theme->ready == 0x2DD4BFFFu, "Ready teal token");
-    CHECK(theme->warning == 0xDBB024FFu, "warning gold token");
-    CHECK(theme->ink == 0x10151CFFu && theme->paper == 0xF5F7FAFFu,
+    CHECK(theme->warning == 0xFFDA87FFu, "warning gold token");
+    CHECK(theme->ink == 0x071927FFu && theme->paper == 0xF5F8FFFFu,
           "N1 ink and paper tokens");
     /* The type scale lists only tracking the measure and the draw apply: they
        drop a negative letter spacing, so TITLE_XL's design value is 0
@@ -145,6 +183,8 @@ static int test_scale_model(void) {
           "the text size is not a layout scale: density and logical size follow the UI scale");
     CHECK(nk_ui_text_scale_for_viewport(&viewport) == 1.5f,
           "a 150% text size scales type by 1.5");
+    viewport.text_size_pct = 200;
+    CHECK(nk_ui_text_scale_for_viewport(&viewport) == 2.0f, "200% text really doubles type");
     viewport.text_size_pct = 125;
     CHECK(nk_ui_text_scale_for_viewport(&viewport) == 1.25f,
           "a 125% text size scales type by 1.25");
@@ -572,6 +612,26 @@ static int test_text_clamp_cuts_a_long_word(void) {
     return 1;
 }
 
+static int test_caption_measurement(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config = {.host = NK_UI_HOST_LAUNCHER, .text = &fixed};
+    NkUi *ui = nk_ui_create(&config);
+    NkUiTextStyle style = nk_ui_type(NK_UI_TYPE_TILE_TITLE, 0);
+    const char *name = "AB CD EFGHIJKL";
+    const char *run = NULL;
+    CHECK(ui, "create caption measurement fixture");
+    float width = nk_ui_text_width(ui, "AB", &style);
+    CHECK(nk_ui_text_wrap(ui, name, &style, width, NULL) == 6,
+          "measure beyond three lines outside the frame");
+    nk_ui_begin(ui, 0);
+    CHECK(nk_ui_text_wrap(ui, name, &style, width, &run) == 6 &&
+          run && !strcmp(run, "AB\nCD\nEF\nGH\nIJ\nKL"),
+          "drawing breaks at the measured spaces and inside a long word");
+    (void)nk_ui_end(ui);
+    nk_ui_destroy(ui);
+    return 1;
+}
+
 /* nk_ui_text_break (#2643, the follow-up to #2644): a word wider than its box is broken onto
    lines that each fit the box, so wrapped text never runs past it, and nothing is lost: the
    lines together are the text, spaces aside. A path breaks after a '/' or '-' where one keeps
@@ -987,6 +1047,8 @@ static int theme_probe_dump(const NkUiTheme *theme, char *dump, size_t cap) {
     nk_ui_begin(ui, 37.0);
     CHECK(nk_ui_begin_container(ui, 1u, &layout, &style), "open theme probe container");
     nk_ui_label(ui, 2u, "Theme", 0, 16);
+    CHECK(nk_ui_type(nk_ui_button_role(0), 0).font == NK_UI_FONT_BODY_SEMIBOLD,
+          "action labels use the same typeface as the shelf");
     (void)nk_ui_button(ui, 3u, "Go", NK_UI_BUTTON_PRIMARY);
     nk_ui_end_container(ui);
     CHECK(nk_ui_end(ui) != NULL, "complete theme probe frame");
@@ -1337,11 +1399,82 @@ static int test_wave_picture(void) {
     return 1;
 }
 
+static float page_luminance(uint32_t color) {
+    return luminance((color >> 24) / 255.f, ((color >> 16) & 255u) / 255.f,
+                     ((color >> 8) & 255u) / 255.f);
+}
+
+static int test_page_scene(void) {
+    /* White on a black paper: what is left in a pixel is how much of the picture shows there. */
+    enum { W = 480, H = 272 };
+    static uint8_t white[W * H * 4];
+    memset(white, 255, sizeof(white));
+    NkUiImage source = {W, H, white, nk_ui_image_new_serial()}, out = {0};
+    CHECK(!nk_ui_image_scene(&source, 0x000000FFu, 0, NK_UI_SCENE_CORNER, 0, &out) &&
+          !nk_ui_image_scene(NULL, 0x000000FFu, 1, NK_UI_SCENE_CORNER, 0, &out),
+          "no picture and no area make no scene");
+    CHECK(nk_ui_image_scene(&source, 0x000000FFu, 16 / 9.f, NK_UI_SCENE_CORNER, 0, &out),
+          "make a page's picture");
+    CHECK(out.width == W && out.height == 270 && out.serial != source.serial,
+          "the picture takes the page's shape");
+#define SHOWN(u, v) out.rgba_pm[4 * ((size_t)((v) * (out.height - 1)) * out.width + \
+                                     (size_t)((u) * (out.width - 1)))]
+    CHECK(SHOWN(0, 1) < 3 && SHOWN(.4, .9) < 26 && SHOWN(.05, .6) < 26,
+          "the text's corner is paper");
+    CHECK(SHOWN(.6, .97) < 26 && SHOWN(.95, .97) == 255, "the links at the bottom are on paper too");
+    CHECK(SHOWN(.95, .5) == 255 && SHOWN(.6, .3) == 255 && SHOWN(.95, 1) == 255,
+          "the rest of the page is the picture");
+    CHECK(SHOWN(.95, 0) < 64, "the bar's end of the page is shaded");
+    for (size_t i = 3; i < (size_t)out.width * out.height * 4; i += 4)
+        CHECK(out.rgba_pm[i] == 255, "a scene is opaque");
+    nk_ui_image_free(&out);
+    CHECK(nk_ui_image_scene(&source, 0x000000FFu, 16 / 9.f, NK_UI_SCENE_TALL, 0, &out) &&
+          SHOWN(.5, .3) < 12 && SHOWN(.5, .95) < 12 && SHOWN(1, .5) > 250,
+          "a long text has the whole left side");
+    nk_ui_image_free(&out);
+    CHECK(nk_ui_image_scene(&source, 0x000000FFu, 412 / 470.f, NK_UI_SCENE_BELOW, 0, &out) &&
+          out.height == H && out.width == 238 && SHOWN(.5, .2) == 255 && SHOWN(.5, .65) < 26 &&
+          SHOWN(.5, 1) == 0, "a phone's picture ends in paper");
+    nk_ui_image_free(&out);
+    /* A clear source pixel shows the paper, not black. */
+    memset(white, 0, sizeof(white));
+    CHECK(nk_ui_image_scene(&source, 0x204060FFu, 16 / 9.f, NK_UI_SCENE_CORNER, 0, &out) &&
+          SHOWN(.95, .5) == 0x20 && out.rgba_pm[2] == 0x60, "a clear picture is paper");
+    nk_ui_image_free(&out);
+#undef SHOWN
+    return 1;
+}
+
+static int test_game_colors(void) {
+    /* One fully opaque sample for each family, then a bright leaf, sand and ice scene. */
+    uint8_t samples[][4] = {
+        {40,40,40,255}, {20,80,190,255}, {0,60,0,255},
+        {160,10,40,255}, {110,90,0,255}, {120,255,80,255}, {240,190,120,255}, {150,200,240,255}
+    };
+    for (size_t i = 0; i < sizeof(samples)/sizeof(samples[0]); ++i) {
+        NkUiImage scene = {1, 1, samples[i], nk_ui_image_new_serial()};
+        NkUiTheme t = nk_ui_game_theme(&scene);
+        CHECK((page_luminance(t.surface) > page_luminance(t.paper)) == (i >= 5),
+              "a bright field gets dark type, dark pictures get light type");
+        uint32_t pairs[][2] = {
+            {t.paper, t.surface}, {t.muted, t.surface}, {t.muted, t.surface_raised},
+            {t.ink, t.accent_dark}, {t.ink, t.accent_hover}, {t.ink, t.accent_pressed},
+            {t.focus, t.surface}
+        };
+        for (size_t k = 0; k < sizeof(pairs)/sizeof(pairs[0]); ++k) {
+            float a = page_luminance(pairs[k][0]), b = page_luminance(pairs[k][1]);
+            CHECK((fmaxf(a,b)+.05f)/(fminf(a,b)+.05f) >= 4.5f,
+                  "text, primary buttons and focus stay readable for every scene palette");
+        }
+    }
+    return 1;
+}
+
 static int test_wave_caps(void) {
-    const uint32_t surface = 0x0B0F14FFu;
-    float surface_r = 11.0f / 255.0f;
-    float surface_g = 15.0f / 255.0f;
-    float surface_b = 20.0f / 255.0f;
+    const uint32_t surface = nk_ui_theme_n1()->surface;
+    float surface_r = (surface >> 24) / 255.0f;
+    float surface_g = ((surface >> 16) & 255u) / 255.0f;
+    float surface_b = ((surface >> 8) & 255u) / 255.0f;
     unsigned tint;
     uint8_t *pixels = (uint8_t *)malloc(160u * 96u * 4u);
     CHECK(pixels != NULL, "allocate wave reference buffer");
@@ -3619,9 +3752,9 @@ static int test_prompt_bar_is_tappable_in_touch_mode(void) {
     nk_ui_set_prefs(ui, &prefs);
     for (frame = 0; frame < 3; ++frame) draw_prompt_page(ui);
     (void)nk_ui_dump(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "\"FIND\"") != NULL && strstr(dump, "\"SETTINGS\"") != NULL &&
-              strstr(dump, "\"BACK\"") != NULL && strstr(dump, "\"MOVE\"") == NULL &&
-              strstr(dump, "\"OPEN\"") == NULL,
+    CHECK(strstr(dump, "\"Find\"") != NULL && strstr(dump, "\"Settings\"") != NULL &&
+              strstr(dump, "\"Back\"") != NULL && strstr(dump, "\"Move\"") == NULL &&
+              strstr(dump, "\"Open\"") == NULL,
           "touch: the actions are labelled, and Move and Open are left out");
     CHECK(!nk_ui_element_rect(ui, nk_ui_child_id(prompt_item(3u), 1u), &glyph),
           "touch: no key glyph is drawn");
@@ -5650,9 +5783,10 @@ static int test_caps_cuts_on_a_sequence(void) {
 int main(int argc, char **argv) {
     char actual[32768];
     size_t actual_size;
-    if (!test_no_platform_headers() || !test_theme_tokens() || !test_scale_model() ||
+    if (!test_no_platform_headers() || !test_theme_tokens() || !test_page_art() || !test_scale_model() ||
         !test_text_size_scales_type_only() ||
-        !test_wrapped_lines_fit_their_box() || !test_text_break_keeps_every_line_in_its_box() ||
+        !test_wrapped_lines_fit_their_box() || !test_caption_measurement() ||
+        !test_text_break_keeps_every_line_in_its_box() ||
         !test_text_clamp_cuts_a_long_word() ||
         !test_word_measure_reads_a_bounded_context() ||
         !test_explicit_ui_scale_values() || !test_typed_prefs_and_events() ||
@@ -5662,7 +5796,7 @@ int main(int argc, char **argv) {
         !test_rounding_edges() || !test_progress_sweep() || !test_focused_button_activation() ||
         !test_input_waits_for_a_new_screen_layout() ||
         !test_click_needs_press_and_release_on_one_control() ||
-        !test_final_button_waits() || !test_control_owns_horizontal() || !test_wave_caps() ||
+        !test_final_button_waits() || !test_control_owns_horizontal() || !test_page_scene() || !test_game_colors() || !test_wave_caps() ||
         !test_wave_picture() ||
         !test_image_decode() || !test_image_decode_bounds() ||
         !test_image_resample_wide_average() || !test_image_command() ||

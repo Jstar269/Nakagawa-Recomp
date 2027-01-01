@@ -367,6 +367,8 @@ NkResult nk_library_save(const NkLibrary *lib, const char *file_path) {
         write_json_string_field(f, "disc_id", g->disc_id);
         write_json_string_field(f, "title_name", g->title_name);
         write_json_string_field(f, "disc_version", g->disc_version);
+        if (g->disc_number)
+            fprintf(f, "      \"two_disc_number\": %u,\n", (unsigned)g->disc_number);
         write_json_string_field(f, "iso_path", g->iso_path);
         if (g->document_name[0]) write_json_string_field(f, "document_name", g->document_name);
         if (g->source_image_path[0]) {
@@ -388,6 +390,7 @@ NkResult nk_library_save(const NkLibrary *lib, const char *file_path) {
         write_json_string_field(f, "title_id", g->title_id);
         fprintf(f, "      \"iso_size_bytes\": %llu,\n", (unsigned long long)g->iso_size_bytes);
         fprintf(f, "      \"status\": %d,\n", (int)g->status);
+        if (g->needs_disc_setup) fprintf(f, "      \"needs_disc_setup\": true,\n");
         if (g->learn_from_play) fprintf(f, "      \"learn_from_play\": true,\n");
         fprintf(f, "      \"is_experimental\": %s,\n", g->is_experimental ? "true" : "false");
         fprintf(f, "      \"executable_eboot_kind\": %u,\n", (unsigned)g->executable_eboot_kind);
@@ -403,6 +406,15 @@ NkResult nk_library_save(const NkLibrary *lib, const char *file_path) {
         fprintf(f, "      \"extracted_audio_count\": %u,\n", (unsigned)g->extracted_audio_count);
         fprintf(f, "      \"extracted_visual_count\": %u,\n", (unsigned)g->extracted_visual_count);
         fprintf(f, "      \"extracted_layout_count\": %u,\n", (unsigned)g->extracted_layout_count);
+        if (g->device_test.sha1[0]) {
+            write_json_string_field(f, "test_sha1", g->device_test.sha1);
+            write_json_string_field(f, "test_date", g->device_test.date);
+            write_json_string_field(f, "test_version", g->device_test.version);
+            write_json_string_field(f, "test_outcome", g->device_test.outcome);
+            write_json_string_field(f, "test_stop", g->device_test.stop);
+            write_json_string_field(f, "test_ran_version", g->device_test.ran_version);
+            write_json_string_field(f, "test_ran_date", g->device_test.ran_date);
+        }
         write_json_string_value(f, "last_played", g->last_played, true);
         fprintf(f, "    }%s\n", (persisted_index + 1 < persisted_total) ? "," : "");
         persisted_index++;
@@ -430,25 +442,34 @@ NkResult nk_library_save(const NkLibrary *lib, const char *file_path) {
         return guard != NK_OK ? guard : NK_ERROR_IO;
     }
 #if defined(_WIN32) || defined(_WIN64)
-    WCHAR wtmp[32768];
-    WCHAR wtarget[32768];
+    /* Save also runs on a worker. Keep the two full Win32 paths off its stack. */
+    WCHAR (*paths)[32768] = malloc(2 * sizeof(*paths));
+    if (!paths) {
+        (void)nk_remove_utf8(tmp_path);
+        return NK_ERROR_IO;
+    }
+    WCHAR *wtmp = paths[0], *wtarget = paths[1];
     if (!nk_win32_path(tmp_path, wtmp, 32768) || !nk_win32_path(target, wtarget, 32768)) {
         (void)nk_remove_utf8(tmp_path);
+        free(paths);
         return NK_ERROR_IO;
     }
     if (nk_platform_file_exists(target)) {
         if (!ReplaceFileW(wtarget, wtmp, NULL, REPLACEFILE_IGNORE_MERGE_ERRORS, NULL, NULL)) {
             if (!MoveFileExW(wtmp, wtarget, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
                 DeleteFileW(wtmp);
+                free(paths);
                 return NK_ERROR_IO;
             }
         }
     } else {
         if (!MoveFileExW(wtmp, wtarget, MOVEFILE_WRITE_THROUGH)) {
             DeleteFileW(wtmp);
+            free(paths);
             return NK_ERROR_IO;
         }
     }
+    free(paths);
 #else
     if (nk_rename_utf8(tmp_path, target) != 0) {
         (void)nk_remove_utf8(tmp_path);
@@ -747,6 +768,29 @@ static NkResult library_parse(NkLibrary *lib, const char *buf, size_t length) {
                     if (cut) unfit = NK_ERROR_PATH_TOO_LONG;
                     if (!next_p) { entry_failed = true; break; }
                     p = next_p;
+                } else if (strncmp(key, "test_", 5) == 0 && *p == '"') {
+                    NkDeviceTest *test = &entry.device_test;
+                    char value[sizeof(test->stop) + 1];
+                    next_p = parse_string_val(p, value, sizeof(value));
+                    if (!next_p) { entry_failed = true; break; }
+                    p = next_p;
+                    /* A long value must never match by its prefix. */
+                    const struct { const char *key; char *text; size_t size; } fields[] = {
+                        {"test_sha1", test->sha1, sizeof(test->sha1)},
+                        {"test_date", test->date, sizeof(test->date)},
+                        {"test_version", test->version, sizeof(test->version)},
+                        {"test_outcome", test->outcome, sizeof(test->outcome)},
+                        {"test_stop", test->stop, sizeof(test->stop)},
+                        {"test_ran_version", test->ran_version, sizeof(test->ran_version)},
+                        {"test_ran_date", test->ran_date, sizeof(test->ran_date)},
+                    };
+                    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+                        if (strcmp(key, fields[i].key)) continue;
+                        size_t n = strlen(value);
+                        if (n < fields[i].size) memcpy(fields[i].text, value, n + 1);
+                        else fields[i].text[0] = '\0';
+                        break;
+                    }
                 } else if (strcmp(key, "last_played") == 0) {
                     next_p = parse_string_val(p, entry.last_played, sizeof(entry.last_played));
                     if (!next_p) { entry_failed = true; break; }
@@ -766,13 +810,16 @@ static NkResult library_parse(NkLibrary *lib, const char *buf, size_t length) {
                     if (!next_p) { entry_failed = true; break; }
                     p = next_p;
                 } else if (strcmp(key, "learn_from_play") == 0 ||
+                           strcmp(key, "needs_disc_setup") == 0 ||
                            strcmp(key, "is_experimental") == 0 ||
                            strcmp(key, "executable_boot_fallback") == 0) {
                     bool value;
                     next_p = parse_bool_val(p, &value);
                     if (!next_p) { entry_failed = true; break; }
                     p = next_p;
-                    if (strcmp(key, "is_experimental") == 0) {
+                    if (strcmp(key, "needs_disc_setup") == 0) {
+                        entry.needs_disc_setup = value;
+                    } else if (strcmp(key, "is_experimental") == 0) {
                         entry.is_experimental = value;
                     } else if (strcmp(key, "learn_from_play") == 0) {
                         entry.learn_from_play = value;
@@ -790,6 +837,7 @@ static NkResult library_parse(NkLibrary *lib, const char *buf, size_t length) {
                            strcmp(key, "executable_eboot_kind") == 0 ||
                            strcmp(key, "executable_boot_kind") == 0 ||
                            strcmp(key, "executable_selection") == 0 ||
+                           strcmp(key, "two_disc_number") == 0 ||
                            strcmp(key, "disc_key_version") == 0) {
                     char *endptr = NULL;
                     unsigned long value = strtoul(p, &endptr, 10);
@@ -802,7 +850,9 @@ static NkResult library_parse(NkLibrary *lib, const char *buf, size_t length) {
                         entry_failed = true;
                         break;
                     }
-                    if (strcmp(key, "disc_key_version") == 0) {
+                    if (strcmp(key, "two_disc_number") == 0) {
+                        entry.disc_number = value <= 2 ? (uint32_t)value : 0;
+                    } else if (strcmp(key, "disc_key_version") == 0) {
                         entry.disc_key_version = (uint32_t)value;
                     } else if (strcmp(key, "executable_eboot_kind") == 0) {
                         entry.executable_eboot_kind = (uint32_t)value;

@@ -16,7 +16,22 @@
 #include "nk_ui_widgets.h"
 #include "nk_achievements.h" /* NK_ACH_HOST, NK_ACH_BADGE_HOST: the consent card's hosts */
 
+#include <ctype.h>
 #include <string.h>
+
+/* Whether `text` holds `query`, ignoring ASCII case. */
+static inline bool player_ui_contains(const char *text, const char *query) {
+    size_t length = strlen(query);
+    for (const char *start = text; *start != '\0'; ++start) {
+        size_t i = 0u;
+        while (i < length && start[i] != '\0' &&
+               tolower((unsigned char)start[i]) == tolower((unsigned char)query[i])) {
+            ++i;
+        }
+        if (i == length) return true;
+    }
+    return length == 0u;
+}
 
 static inline NkUiSizing sizing_grow(void) {
     NkUiSizing sizing = {NK_UI_SIZE_GROW, 0.0f, 0.0f, 0.0f};
@@ -67,9 +82,39 @@ static inline void access_row(NkUi *ui, NkUiId id, const char *name, const char 
     nk_ui_access_add(ui, id, does);
 }
 
+/* Common launcher parts. A tool is a quiet header action. A command is
+   a primary or outlined button. Only destinations have an arrow. */
+typedef enum {
+    SCR_NONE, SCR_BACK, SCR_NEXT, SCR_PLAY, SCR_MORE, SCR_FIND, SCR_ADD,
+    SCR_SETTINGS, SCR_MENU, SCR_LIST, SCR_GRID, SCR_SORT, SCR_FILTER, SCR_BOX, SCR_INFO,
+    SCR_SOUND, SCR_MUTE, SCR_DEVICE, SCR_SAVE, SCR_PAD, SCR_CUP, SCR_GAMES, SCR_ACCESS, SCR_GLOBE,
+    SCR_KEY, SCR_PICTURE, SCR_BIN, SCR_CLOCK, SCR_RECORD
+} ScrSymbol;
+
+NkUiTextStyle scr_type(int font, int size, uint32_t color);
+NkUiShapeArt scr_symbol_art(ScrSymbol symbol);
+void scr_symbol(NkUi *ui, NkUiId id, ScrSymbol symbol, float size, uint32_t color);
+/* Format a local library timestamp against the host calendar. */
+const char *scr_date_label(NkUi *ui, const char *stamp);
+bool scr_local_date(NkUi *ui, const char *stamp, char *out, size_t cap, const char *seconds);
+bool scr_last_played(NkUi *ui, const char *stamp, char *out, size_t cap);
+void scr_brand(NkUi *ui, NkUiId id, const NkUiPageSize *page, bool word, bool light);
+PlayerUiActionKind scr_mast(NkUi *ui, NkUiId id, const NkUiPageSize *page, float width,
+                            PlayerUiRoute route, bool games, bool light, int music);
+void scr_rule(NkUi *ui, NkUiId id, bool vertical, uint32_t color);
+bool scr_command(NkUi *ui, NkUiId id, const NkUiPageSize *page, ScrSymbol symbol,
+                 const char *name, float width, uint32_t flags, bool tool);
+typedef enum { SCR_VALUE, SCR_SELECTED, SCR_LINK, SCR_OFF, SCR_ON } ScrRowEnd;
+bool scr_row(NkUi *ui, NkUiId id, const NkUiPageSize *page, const char *label,
+             const char *hint, const char *value, float width, ScrRowEnd end_kind, uint32_t flags,
+             ScrSymbol icon);
+PlayerUiActionKind scr_menu_links(NkUi *ui, const NkUiPageSize *page, float width);
+void scr_name(NkUi *ui, NkUiId id, const char *name, float width, int size, int least,
+              uint32_t color, bool centered);
+
 /* A page's body between the top bar and the prompt bar is a scroll container at
    every text size: content taller than that room (a title page with its
-   starting card, what to expect and Enhancements in a 1280 x 720 window, say)
+   starting card, recording and Enhancements in a 1280 x 720 window, say)
    scrolls there, with the focused control brought into view, instead of
    pushing the prompt bar off the window or being squeezed under it. Content
    that fits leaves nothing to scroll, so the page looks and behaves as before. */
@@ -100,6 +145,10 @@ static inline uint32_t note_rgba(const NkUiTheme *theme, PlayerUiNoteKind kind) 
 #define FLOW_ID_FRAME FLOW_ID(0x000026u)  /* the card around FLOW_ID_CARD and its foot */
 #define FLOW_ID_FOOT FLOW_ID(0x000027u)
 #define FLOW_ID_FIT FLOW_ID(0x000028u)
+#define FLOW_ID_HEADER_BACK FLOW_ID(0x000011u)
+#define FLOW_ID_HEADER_SPACE FLOW_ID(0x000012u)
+#define FLOW_ID_HEADER_RULE FLOW_ID(0x000013u)
+#define FLOW_ID_HEADER_MARK FLOW_ID(0x000018u)
 #define FLOW_ID_STAGES FLOW_ID(0x000030u)
 #define FLOW_ID_STAGES_SPAN 0x10u
 #define FLOW_ID_STAGE_LABELS FLOW_ID(0x000130u)
@@ -148,28 +197,12 @@ static inline uint32_t note_rgba(const NkUiTheme *theme, PlayerUiNoteKind kind) 
 #define FLOW_MARK_CHECK "\xE2\x9C\x93 "
 #define FLOW_MIDDOT " \xC2\xB7 "
 
-/* The room a setting button's "name: value" is formatted in: a texture pack row's value
-   (its folder and texture count) is up to 200 bytes, so the whole label fits, and the
-   column is measured on the label its button shows. */
-#define SCR_WIZARD_LABEL_MAX 256u
-
 /* What one setting row shows: its button reads "name: value". */
 typedef struct {
     const char *name;
     const char *value;
     const char *sentence;
 } WizardRow;
-
-/* How a group of setting rows shares its box: the button column they line up on,
-   and whether each sentence sits under its button instead of beside it. */
-typedef struct {
-    float cell;
-    bool stacked;
-    bool whole; /* a sentence beside its button wraps to all its lines, not to two and an ellipsis */
-    NkUiId down; /* 0, or the control a down move from the row's button lands on, for a page
-                    whose rows scroll in a box: the nearest control down the screen can be a
-                    button under the box, past rows the box has clipped away */
-} WizardColumn;
 
 /* The Nickname row in Settings (#2197): its button opens the nickname editor. */
 #define SCR_NICKNAME_SENTENCE NK_UI_STR(SHARED_NICKNAME_DESCRIPTION)
@@ -210,16 +243,28 @@ typedef struct {
 PlayerUiAction scr_cancel_job(NkUi *ui, float width, float height, bool download);
 float scr_flow_begin(NkUi *ui, float width, float height, float card_width);
 float scr_flow_begin_footed(NkUi *ui, float width, float height, float card_width);
+float scr_question_begin(NkUi *ui, float width, float height, float card_width);
+float scr_question_begin_footed(NkUi *ui, float width, float height, float card_width);
+float scr_flow_box_room(float inner);
 bool scr_flow_foot(NkUi *ui);
 float scr_flow_room(float height);
-bool scr_flow_fit_begin(NkUi *ui, NkUiId text, float height);
-float scr_flow_text_max(NkUi *ui, NkUiId text, float height, NkUiTypeRole role);
+bool scr_flow_fit_begin(NkUi *ui, NkUiId text);
+float scr_flow_text_max(NkUi *ui, NkUiId text, NkUiTypeRole role);
+void scr_question_end(NkUi *ui, const NkUiPromptItem *prompts, size_t count);
 void scr_flow_end(NkUi *ui, const char *hint, const NkUiPromptItem *prompts, size_t count);
 void scr_flow_eyebrow(NkUi *ui, const char *marker, const char *text, uint32_t rgba);
-void scr_flow_title(NkUi *ui, const char *text, float inner);
+float scr_flow_title(NkUi *ui, const char *text);
+void scr_flow_notice(NkUi *ui, NkUiId id, const char *text);
+float scr_flow_text_room(void);
+float scr_text_height(NkUi *ui, const char *text, NkUiTypeRole role, float width);
+void scr_flow_game_title(NkUi *ui, const char *page, const char *game);
 NkUiStyle scr_flow_box_style(const NkUiTheme *theme, uint32_t fill);
 /* A box to tick, as one button across the card: remove's and factory reset's. */
-bool scr_choice_button(NkUi *ui, NkUiId id, const char *label, float width);
+bool scr_choice_button(NkUi *ui, NkUiId id, const char *label, float width, unsigned flags);
+/* The answers of a question, in one row that fills the card `inner` wide: all equally wide, or one under the
+   other where the longest label doesn't fit its share. Returns the pressed one, counted from 1, or 0. */
+typedef struct ScrAnswer { NkUiId id; const char *label; unsigned flags; } ScrAnswer;
+int scr_answers(NkUi *ui, const ScrAnswer *answers, size_t count, float inner);
 void scr_flow_bytes(char *out, size_t cap, unsigned long long bytes);
 void scr_input_note(NkUi *ui, const char *note, float width);
 bool scr_import_line(NkUi *ui, const char *line, float width);
@@ -232,19 +277,17 @@ float scr_check_column_width(NkUi *ui, const PlayerUiCheckRow *checks, size_t co
                              NkUiTypeRole role, const char *fallback, float design);
 void scr_wizard_steps(NkUi *ui, int step, unsigned omitted, float inner);
 bool scr_wizard_box_begin(NkUi *ui, uint32_t edge);
-WizardColumn scr_wizard_column(NkUi *ui, const WizardRow *rows, size_t count, float width,
-                              bool stack_at_design_size);
 bool scr_wizard_value(NkUi *ui, NkUiId id, NkUiId text_id, const char *name, const char *value,
-                      const char *sentence, bool on, float width, const WizardColumn *column);
+                      const char *sentence, bool on, float width, NkUiId down);
 bool scr_wizard_value_state(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
                             const char *value, const char *sentence, bool on, bool disabled, bool final,
-                            float width, const WizardColumn *column);
+                            float width, NkUiId down);
 bool scr_wizard_switch(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
-                       const char *sentence, bool on, float width, const WizardColumn *column);
+                       const char *sentence, bool on, float width, NkUiId down);
 /* A switch that changes network access without another question. The press that permits a
    connection waits a moment (NK_UI_BUTTON_FINAL). */
 bool scr_wizard_online_switch(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
                               const char *sentence, bool on, bool turn_on_connects, float width,
-                              const WizardColumn *column);
+                              NkUiId down);
 
 #endif /* NK_PLAYER_UI_SCR_SHARED_H */
