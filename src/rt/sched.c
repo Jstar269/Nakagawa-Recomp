@@ -3626,12 +3626,13 @@ static void scheduler_alarm_deliver(int slot) {
 
 /* The end of an interrupt service: every alarm that asked for another call in it gets its time. A
  * late call owes the calls whose scheduled times it fell behind. A PSP makes them about 215 us apart,
- * each behind its schedule, and the interrupted thread runs in between (PSP-HLE-INTR-001,
+ * each behind its schedule, when the interrupted thread has gone on past the resume (PSP-HLE-INTR-001,
  * alarm-ret-1us; PSP-HLE-INTR-002, mask-alarm-again). So no alarm gets a second call in one service,
- * however long the handlers in it take, and the gap starts here, after the last of them. When other work
- * fills the gap before a thread runs (another timer's handler in the next service), the second call
- * comes first; no cell measures that (#6438). Only the delivery moves, not the schedule. A next call that is not
- * late keeps its scheduled time, also when that is less than the gap away, which is not measured. */
+ * however long the handlers in it take, and the gap starts here, after the last of them. When the next
+ * service finds the gap over, because other work filled it, the second call can still come before a
+ * thread has run; no cell measures that (#6438). Only the delivery moves, not the schedule. A next call
+ * that is not late keeps its scheduled time, also when that is less than the gap away, which is not
+ * measured. */
 static void scheduler_alarm_rearm(void) {
     int clock_read = 0;
     for (unsigned i = 0, left = s_alarm_live; left && i < SCHED_ALARM_MAX; i++) {

@@ -7329,8 +7329,8 @@ static void test_alarm_rearm_counts_from_the_scheduled_time(void) {
 
 /* PSP-HLE-INTR-002, mask-alarm-again: an alarm due at 5 ms whose handler asks for 2 ms five times, and a
  * CpuSuspendIntr window that ends at 12 ms. A PSP calls it once at the resume. The calls due at 7, 9 and
- * 11 ms follow about 215 us apart, those due at 13 and 15 ms are in time, and the interrupted thread runs
- * between all of them. */
+ * 11 ms follow about 215 us apart, when the interrupted thread has gone on past the resume, and those due
+ * at 13 and 15 ms are in time. */
 static void test_late_alarm_calls_follow_the_psp_record(void) {
     static const uint64_t called[6] = {12000u, 12215u, 12430u, 12645u, 13000u, 15000u};
     alarm_fixture();
@@ -7524,7 +7524,7 @@ static void test_alarms_of_a_masked_window_run_before_its_vblank(void) {
            "a VBLANK owed from before the window keeps the backlog ahead of its alarm");
 
     /* An alarm that falls behind gets one call before the VBLANK. Its other late calls come 215 us
-     * apart, and the interrupted thread runs in between (mask-alarm-again; #6367). */
+     * apart, and here the interrupted thread runs in between (mask-alarm-again; #6367). */
     alarm_fixture();
     begin_clock_fixture(1, 0u);
     g_test_body = alarm_body;
@@ -7926,7 +7926,7 @@ static void test_each_due_timer_of_a_masked_window_runs_once_before_its_vblank(v
  * MUTANT: give a late repeat its time as its own handler returns -- the first two cases fail, or as the
  *   window's timers have run -- the first; the same for a repeat that is not late -- the third. Count the
  *   215 us from the last time anyone read the clock -- the unread handler fails. */
-static void test_no_alarm_repeats_before_the_interrupted_thread_runs(void) {
+static void test_no_alarm_repeats_in_one_interrupt_service(void) {
     /* An alarm and then a VBLANK handler that runs for 300 us. */
     uint32_t token = win_open();
     g_win_repeats = 'a';
@@ -12574,7 +12574,7 @@ int main(int argc, char **argv) {
     test_alarms_of_a_masked_window_run_before_its_vblank();
     test_a_masked_window_runs_hundreds_of_alarms();
     test_each_due_timer_of_a_masked_window_runs_once_before_its_vblank();
-    test_no_alarm_repeats_before_the_interrupted_thread_runs();
+    test_no_alarm_repeats_in_one_interrupt_service();
     test_no_timer_is_due_past_the_end_of_the_clock();
     test_alarm_is_a_wake_source_for_the_idle_scheduler();
     test_ge_timing_completion_is_an_interrupt_source();
