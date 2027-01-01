@@ -253,6 +253,7 @@ void test_mem_w32(uint32_t addr, uint32_t value);
 #define SR_YIELD(s, pc) ((void)0)
 #define sr_begin(s, pc, op) ((void)0)
 #define sr_note_stack_return(s) ((void)0)
+#define sr_note_pc_read(s, link) ((void)0)
 #define sr_end(s, addr, size) ((void)0)
 void dispatch(CpuState *s, uint32_t target);
 void dispatch_call(CpuState *s, uint32_t target, uint32_t resume_pc);
@@ -422,6 +423,7 @@ void test_mem_w32(uint32_t addr, uint32_t value);
 #define SR_YIELD(s, pc) ((void)0)
 #define sr_begin(s, pc, op) ((void)0)
 #define sr_note_stack_return(s) ((void)0)
+#define sr_note_pc_read(s, link) ((void)0)
 #define sr_end(s, addr, size) ((void)0)
 void dispatch(CpuState *s, uint32_t target);
 void sr_register(uint32_t addr, void (*fn)(CpuState *));
@@ -665,6 +667,7 @@ void test_mem_w32(uint32_t addr, uint32_t value);
 #define SR_YIELD(s, pc) ((void)0)
 #define sr_begin(s, pc, op) ((void)0)
 #define sr_note_stack_return(s) ((void)0)
+#define sr_note_pc_read(s, link) ((void)0)
 #define sr_end(s, addr, size) ((void)0)
 void dispatch(CpuState *s, uint32_t target);
 void dispatch_call(CpuState *s, uint32_t target, uint32_t resume_pc);
@@ -814,6 +817,7 @@ void test_mem_w32(uint32_t addr, uint32_t value);
 #define SR_YIELD(s, pc) ((void)0)
 #define sr_begin(s, pc, op) ((void)0)
 #define sr_note_stack_return(s) ((void)0)
+#define sr_note_pc_read(s, link) ((void)0)
 #define sr_end(s, addr, size) ((void)0)
 void dispatch(CpuState *s, uint32_t target);
 void sr_register(uint32_t addr, void (*fn)(CpuState *));
@@ -3289,6 +3293,7 @@ void test_mem_w32(uint32_t addr, uint32_t value);
 #define SR_YIELD(s, pc) ((void)0)
 #define sr_begin(s, pc, op) ((void)0)
 #define sr_note_stack_return(s) ((void)0)
+#define sr_note_pc_read(s, link) ((void)0)
 #define sr_end(s, addr, size) ((void)0)
 void dispatch(CpuState *s, uint32_t target);
 void dispatch_call(CpuState *s, uint32_t target, uint32_t resume_pc);

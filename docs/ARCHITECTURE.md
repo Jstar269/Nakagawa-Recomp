@@ -1035,10 +1035,12 @@ hand on by a TAIL transfer: a return leaves `$sp` as the guest set it, whether t
 not.
 
 When a jump cuts a switch into pieces (#6201), the linked call keeps the bottom of the frame that
-the guest left. If another piece sets `$sp` back inside that frame, the call ends with the `$sp`
-the guest returns with, whatever a piece or the chain owes. Generated code notes that `$sp` at a
-return that can differ from the body's entry `$sp`. A function that makes one frame and frees it on
-every way out needs no note. Each later switch has a bottom of its own, because the frame may have
+the guest left. Once a switch crosses a tail transfer, the first return keeps the guest's `$sp`,
+even if no single write lands back in the frame. A piece that still owes a restore may have
+only made an alloca. Its handoff counts when a later piece sets `$sp` again. Generated code
+notes the return before restoring the body's entry `$sp`. A leaf needs no note if it leaves
+`$sp` alone or makes one frame on entry and frees it on every way out. A callee can change
+`$sp` even for a caller with no frame. Each later switch has a bottom of its own, because the frame may have
 grown since. A direct save during a switch, or after a cut one in the same call, is refused as
 `tail-chain-live`. The frame list has no slot for the saved range.
 

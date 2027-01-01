@@ -276,6 +276,10 @@ static void reset_atrac_slots(void) {
     memset(s_atrac_slot_codec, 0, sizeof(s_atrac_slot_codec));
 }
 
+int hle_utility_mpeg_loaded(void) {
+    return s_utility_module_loaded[utility_module_index(PSP_AV_MODULE_MPEGBASE)];
+}
+
 static uint32_t utility_module_unload(const char *api, uint32_t module, int av_api) {
     int index = utility_module_index(module);
     if (index < 0)
@@ -288,7 +292,7 @@ static uint32_t utility_module_unload(const char *api, uint32_t module, int av_a
     /* Inferred: a reloaded library starts empty. The user partition survives. */
     if (module == PSP_AV_MODULE_ATRAC3PLUS) reset_atrac_slots();
     if (module == PSP_AV_MODULE_SASCORE) hle_sas_guest_reset();
-    if (module == PSP_AV_MODULE_MPEGBASE) mpeg_reset();
+    if (module == PSP_AV_MODULE_MPEGBASE) hle_mpeg_module_unloaded(NULL);
     hle_net_module_unloaded(module);
     if (module == PSP_AV_MODULE_AVCODEC) hle_jpeg_guest_reset();
     fprintf(stderr, "%s: recognized %s (utility module state unloaded)\n", api,

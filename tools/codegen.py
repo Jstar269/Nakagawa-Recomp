@@ -2368,7 +2368,10 @@ def _sp_words(elf, words, body):
     returns, made, freed, written = set(), [], [], set()
     for addr in words:
         w = read32(elf, addr)
-        if w is None or w >> 26 == 0 and w & 0x3F == 0x09 and rd(w) == 29:
+        # A callee may return on another stack, even to a frameless caller.
+        if (w is None or w >> 26 == 3 and (not is_jal_pc_read(addr, w) or ADDRESS_SPACE.unrelocated_jump(addr))
+                or is_link(w) and s16(w) != 1
+                or w >> 26 == 0 and w & 0x3F == 0x09 and rd(w) != 0):
             return None
         if is_control(w):
             if addr + 4 not in body:    # a body holds its delay slots
@@ -2401,7 +2404,8 @@ def _returns_at_entry_sp(elf, start, insns, labels, repeats, edges):
     if not any(part[3] for part in parts):
         return True
     made = [frame for part in parts for frame in part[1]]
-    if len(made) != 1 or repeats or any(size != made[0][1] for part in parts for _, size in part[2]):
+    if (len(made) != 1 or made[0][0] < start or repeats
+            or any(size != made[0][1] for part in parts for _, size in part[2])):
         return False
     for addr in range(start, made[0][0], 4):
         if addr not in insns or addr + 4 in labels or is_control(read32(elf, addr)):
@@ -6192,7 +6196,7 @@ def _emit_unrelocated_jal(ctx, out, addr, ds, dsw):
                                 resumable=resumable, indent="      ", options=ctx.options))
     call = emit_checked_dispatch_call('_t', resume)
     # Placement can make a link-space external target equal the runtime link.
-    out.append(f"      if (_t != {resume}) {{ {call} }} }}")
+    out.append(f"      if (_t != {resume}) {{ {call} }} else sr_note_pc_read(s, {resume}); }}")
     _emit_slot_exit(ctx, out, addr)
 
 
@@ -6207,6 +6211,7 @@ def _emit_jal(ctx, out, addr, w, ds, dsw):
     out.extend(delay_slot_lines(ds, dsw, addr, resumable=resumable,
                                 options=ctx.options))
     if is_jal_pc_read(addr, w):
+        out.append(f"    sr_note_pc_read(s, {G(target)});")
         _emit_slot_exit(ctx, out, addr)
         return
     if target in known or target in resume_owners:
@@ -6488,6 +6493,8 @@ def _emit_conditional_branch(ctx, out, addr, w, ds, dsw):
     target = branch_target(addr, w)
     y = f"SR_YIELD(s, {G(addr)}); " if target <= addr else ""
     link = f"s->r[31] = {G((addr + 8) & 0xFFFFFFFF)}; " if is_link(w) else ""
+    if link and target == (addr + 8) & 0xFFFFFFFF:
+        link += f"sr_note_pc_read(s, {G(target)}); "
     cond = cond_expr(w)
     inject_stmt = ""
     if addr in ctx.cc_reads:

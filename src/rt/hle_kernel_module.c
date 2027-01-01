@@ -2461,13 +2461,18 @@ static int module_brings(const LoadedModule *mod, const DiscLibrary *library) {
 
 /* Whether the library's data goes with `mod`: no other copy that has been started stays. */
 static int library_goes_with(const LoadedModule *mod, const DiscLibrary *library) {
-    if (!module_brings(mod, library)) return 0;
+    if (mod && !module_brings(mod, library)) return 0;
     for (int i = 0; i < s_nloaded_modules; i++) {
         const LoadedModule *other = &s_loaded_modules[i];
         if (other != mod && other->in_use && other->state > MODULE_STATE_LOADED &&
             other->state < MODULE_STATE_UNLOADED && module_brings(other, library)) return 0;
     }
     return 1;
+}
+
+/* NULL means the utility copy. Only the last owner releases the handles (inferred). */
+void hle_mpeg_module_unloaded(const LoadedModule *mod) {
+    if (!hle_utility_mpeg_loaded() && library_goes_with(mod, &k_mpeg)) mpeg_reset();
 }
 
 /* The player lives in the library's own data, which goes with the module.  Without this, a title that loads the
@@ -2495,8 +2500,7 @@ int hle_module_release(LoadedModule *mod) {
     mod->state = MODULE_STATE_UNLOADED;
     if (!mod->image_base || !another_record_references_image(mod)) {
         close_psmf_players_with_module(mod);   /* before the exports go */
-        /* As for the player, a fresh copy starts empty (inferred). */
-        if (library_goes_with(mod, &k_mpeg)) mpeg_reset();
+        hle_mpeg_module_unloaded(mod);
         /* Stop leaves the image resident. Only the last unload retires its exports. */
         if (mod->image_base) {
             unload_prx_image(mod->image_base);

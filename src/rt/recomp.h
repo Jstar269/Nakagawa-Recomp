@@ -2226,6 +2226,7 @@ void     dispatch_from_host(CpuState *s, uint32_t entry);
  * caller's explicit resume PC. This state is separate from CpuState: it is not
  * guest architecture and does not change the generated CpuState ABI. */
 typedef struct SrAotReturnBoundary {
+    struct SrPcRead *pc_reads; /* unchecked calls only, for rejection (#6332) */
     CpuState *state;
     uint32_t resume_pc;
     uint32_t has_resume_pc;
@@ -2279,13 +2280,14 @@ typedef struct SrAotReturnBoundary {
 #define SR_BOUNDARY_INTERPRETED 0x40u
 #define SR_BOUNDARY_RESUMING 0x80u  /* Load under a resumed guest stack */
 #define SR_BOUNDARY_SP_OUT 0x100u     /* $sp is on another stack; the frame's bottom is left_sp */
-#define SR_BOUNDARY_SP_HANDED 0x200u  /* a tail transfer happened there */
+#define SR_BOUNDARY_SP_HANDED 0x200u  /* a stack switch crossed a tail transfer */
+#define SR_BOUNDARY_SP_OWED 0x1000u   /* a tail transfer still owed the frame's restore */
 #define SR_BOUNDARY_SP_SPLIT 0x400u   /* another piece than the one that left came back, now or earlier */
 #define SR_BOUNDARY_SP_RETURNED 0x800u /* such a call's last piece returned; left_sp is the guest's $sp there */
 
 /* Inline calls keep the image live without becoming native resume points. */
 typedef struct {
-    struct { uint32_t pc, sp; } *links;   /* where each returns to, and $sp there */
+    struct { uint32_t pc, sp; size_t previous; } *links;   /* where each returns to, and $sp there */
     size_t count, capacity;
 } SrInlineCalls;
 extern SrInlineCalls sr_inline_calls;
@@ -2346,6 +2348,7 @@ extern SrAotReturnBoundary *sr_aot_return_boundary_top;
 int sr_aot_return_boundary_begin(CpuState *s, uint32_t resume_pc,
                                  uint32_t call_pc, uint32_t has_resume_pc);
 int sr_aot_return_boundary_end(CpuState *s);
+void sr_note_pc_read(const CpuState *s, uint32_t link);
 /* A computed TAIL transfer (dispatch_tail_step) onto the resume PC of the innermost live call
  * that has it, before any dispatch-owned call, with $sp exactly that call's entry $sp: that
  * call's return. Latches the target on the top call, whose end check unwinds to it, and
@@ -2382,7 +2385,7 @@ int sr_aot_return_boundary_encloses_resume(CpuState *s, uint32_t target, uint32_
  * handler runs and `sp` is in a frame of the code it interrupted.
  * `entry_sp` is the $sp the handler was entered at if it has no linked call yet. That code goes on
  * by itself after the handler, so a return there, a throw's or a longjmp's, is none (#4301). */
-int sr_aot_return_boundary_in_interrupted_code(const CpuState *s, uint32_t entry_sp, uint32_t sp);
+int sr_aot_return_boundary_in_interrupted_code(const CpuState *s, uint32_t entry_sp, uint32_t sp, int left_frame);
 
 /* Record an interpreted `jr $ra` target on the innermost live linked call of `s`, as
  * SR_AOT_RETURN_CAPTURE does for a native one, so that call's end check resolves it as it
@@ -2581,6 +2584,10 @@ static inline void sr_note_stack_set(const CpuState *s, uint32_t before) {
     if (!call || call->state != s || !call->has_resume_pc) return;
     const uint32_t after = s->r[29];
     if (call->flags & SR_BOUNDARY_SP_OUT) {
+        if (call->flags & SR_BOUNDARY_SP_OWED) {
+            call->flags &= ~SR_BOUNDARY_SP_OWED;
+            call->flags |= SR_BOUNDARY_SP_HANDED;
+        }
         if (after < call->left_sp || after > call->call_sp) return;
         if (call->flags & SR_BOUNDARY_SP_HANDED) call->flags |= SR_BOUNDARY_SP_SPLIT;
         call->flags &= ~(SR_BOUNDARY_SP_OUT | SR_BOUNDARY_SP_HANDED);
@@ -2590,9 +2597,13 @@ static inline void sr_note_stack_set(const CpuState *s, uint32_t before) {
     }
 }
 
-static inline void sr_note_stack_handoff(CpuState *s) {
+static inline void sr_note_stack_handoff(CpuState *s, int owes) {
     SrAotReturnBoundary *call = sr_aot_return_boundary_top;
-    if (call && call->state == s && (call->flags & SR_BOUNDARY_SP_OUT)) call->flags |= SR_BOUNDARY_SP_HANDED;
+    if (!call || call->state != s || !(call->flags & SR_BOUNDARY_SP_OUT)) return;
+    /* A move into $sp can be an alloca. If the piece still owes its frame,
+     * wait for another stack write before treating it as a switch. */
+    if (!(call->flags & SR_BOUNDARY_SP_HANDED))
+        call->flags |= owes ? SR_BOUNDARY_SP_OWED : SR_BOUNDARY_SP_HANDED;
 }
 
 /* The end of such a call: keep the $sp the guest returned with, before the last piece or the drain
@@ -2600,7 +2611,8 @@ static inline void sr_note_stack_handoff(CpuState *s) {
 static inline void sr_note_stack_return(const CpuState *s) {
     SrAotReturnBoundary *call = sr_aot_return_boundary_top;
     if (!call || call->state != s || !call->observed_target ||
-        (call->flags & (SR_BOUNDARY_SP_SPLIT | SR_BOUNDARY_SP_RETURNED)) != SR_BOUNDARY_SP_SPLIT) return;
+        !(call->flags & (SR_BOUNDARY_SP_HANDED | SR_BOUNDARY_SP_SPLIT)) ||
+        (call->flags & SR_BOUNDARY_SP_RETURNED)) return;
     call->left_sp = s->r[29];
     call->flags |= SR_BOUNDARY_SP_RETURNED;
 }

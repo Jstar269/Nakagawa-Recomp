@@ -2695,7 +2695,43 @@ static void drop_stack(SrSuspendedStack **link) {
     free(old);
 }
 
+/* Remember distinct links until this unchecked call ends. The guest may
+ * overwrite the instruction even in the delay slot of its return. */
+typedef struct SrPcRead {
+    struct SrPcRead *next;
+    uint32_t link;
+} SrPcRead;
+
+void sr_note_pc_read(const CpuState *s, uint32_t link) {
+    SrAotReturnBoundary *call = sr_aot_return_boundary_top;
+    if (!call || call->state != s || call->has_resume_pc ||
+        sr_aot_return_boundary_depth <= sr_aot_return_boundary_floor) return;
+    for (SrPcRead *p = call->pc_reads; p; p = p->next)
+        if (p->link == link) return;
+    SrPcRead *p = malloc(sizeof(*p));
+    if (!p) sr_tail_fatal("pc-read-tracking-unavailable", link);
+    *p = (SrPcRead){call->pc_reads, link};
+    call->pc_reads = p;
+}
+
+static int finish_pc_reads(SrAotReturnBoundary *call) {
+    int found = 0;
+    while (call->pc_reads) {
+        SrPcRead *p = call->pc_reads;
+        if (p->link == (uint32_t)call->observed_target) found = 1;
+        call->pc_reads = p->next;
+        free(p);
+    }
+    return found;
+}
+
+static void discard_pc_reads(SrAotReturnBoundary *calls, size_t depth, size_t keep) {
+    if (!calls) return;
+    while (depth > keep) finish_pc_reads(&calls[--depth]);
+}
+
 void sr_aot_return_boundaries_reset(void) {
+    discard_pc_reads(sr_aot_return_boundaries, sr_aot_return_boundary_depth, 0u);
 #ifdef SR_VERIFY
     sr_verify_abandon("boundary-reset");
 #endif
@@ -2757,6 +2793,7 @@ void sr_aot_return_boundary_stack_destroy(SrAotReturnBoundaryStack *stack) {
     }
     while (stack->suspended) drop_stack(&stack->suspended);
     free(stack->inline_calls.links);
+    discard_pc_reads(stack->boundaries, stack->depth, 0u);
     free(stack->boundaries);
     memset(stack, 0, sizeof(*stack));
 }
@@ -2815,6 +2852,7 @@ int sr_aot_return_boundary_scope_end(CpuState *s,
             sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, call_pc, 0u, 0u);
         }
     }
+    discard_pc_reads(sr_aot_return_boundaries, sr_aot_return_boundary_depth, scope->depth);
     if (scope->depth <= sr_aot_return_boundary_capacity) {
         sr_aot_return_boundary_depth = scope->depth;
         sr_aot_return_boundary_top = scope->depth
@@ -2836,6 +2874,7 @@ int sr_aot_return_boundary_scope_end(CpuState *s,
 }
 
 static void sr_aot_return_boundary_discard_to_floor(void) {
+    discard_pc_reads(sr_aot_return_boundaries, sr_aot_return_boundary_depth, sr_aot_return_boundary_floor);
     if (sr_aot_return_boundary_floor <= sr_aot_return_boundary_capacity) {
         sr_aot_return_boundary_depth = sr_aot_return_boundary_floor;
         sr_aot_return_boundary_top = sr_aot_return_boundary_depth
@@ -2887,6 +2926,7 @@ int sr_aot_return_boundary_begin(CpuState *s, uint32_t resume_pc,
     boundary->state = s;
     boundary->resume_pc = resume_pc;
     boundary->has_resume_pc = has_resume_pc != 0u;
+    boundary->pc_reads = NULL;
     boundary->left_sp = 0u;
     boundary->observed_target = 0u;
     boundary->call_sp = s->r[29];
@@ -3008,7 +3048,10 @@ static int in_interrupted_stack(uint32_t sp) {
     return found;
 }
 
-int sr_aot_return_boundary_in_interrupted_code(const CpuState *s, uint32_t entry_sp, uint32_t sp) {
+int sr_aot_return_boundary_in_interrupted_code(const CpuState *s, uint32_t entry_sp, uint32_t sp, int left_frame) {
+    /* A register can name the interrupted stack without any preceding load.
+     * Only known bounds prove that escape. */
+    if (!left_frame) return in_interrupted_stack(sp) > 0;
     const size_t floor = sr_aot_return_boundary_floor;
     /* A stack switch also has to leave the interpreter before it runs the
      * parent's code. Otherwise the yield loses its linked calls. */
@@ -3298,17 +3341,6 @@ static int resume_stack(CpuState *s, SrSuspendedStack **link) {
     return left;
 }
 
-/* 1 when the jump or branch two words before `link` links to `link` itself: `jal .+8` or `bal .+8`
- * reads the PC. No call goes on there, so a return there is stopped even when no caller can check
- * it (#6332). */
-static int links_by_reading_pc(uint32_t link) {
-    const uint32_t at = link - 8u;
-    if (link < 8u || (link & 3u) != 0u || !sr_inrange_n(at, 4u)) return 0;
-    const uint32_t word = MEM_R32(at);
-    if ((word >> 26) == 3u) return (((at + 4u) & 0xF0000000u) | ((word & 0x03FFFFFFu) << 2)) == link;
-    return (word >> 26) == 1u && (word & 0xFFFFu) == 1u && ((word >> 16) & 0x1Cu) == 0x10u;
-}
-
 int sr_aot_return_boundary_end(CpuState *s) {
     SrAotReturnBoundary *boundary = sr_aot_return_boundary_ending(s);
     if (boundary == NULL) return 1;
@@ -3322,6 +3354,7 @@ int sr_aot_return_boundary_end(CpuState *s) {
         boundary = sr_aot_return_boundary_ending(s);
         if (boundary == NULL) return 1;
     }
+    const int returned_to_read = boundary->pc_reads && finish_pc_reads(boundary);
     sr_aot_return_boundary_depth--;
     sr_aot_return_boundary_top = sr_aot_return_boundary_depth
         ? &sr_aot_return_boundaries[sr_aot_return_boundary_depth - 1u] : NULL;
@@ -3344,7 +3377,7 @@ int sr_aot_return_boundary_end(CpuState *s) {
 
     const uint32_t actual_target = (uint32_t)boundary->observed_target;
     if (!boundary->has_resume_pc) {
-        if (!links_by_reading_pc(actual_target)) return 0;
+        if (!returned_to_read) return 0;
         fprintf(stderr, "SEMANTIC_BOUNDARY: AOT_RETURN_TARGET_MISMATCH: "
                         "returned to PC read link 0x%08" PRIx32 "\n", actual_target);
         aot_return_stop(s, "aot-return-target-mismatch", actual_target);

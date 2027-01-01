@@ -1604,8 +1604,9 @@ int sr_aot_return_boundary_encloses_resume(CpuState *s, uint32_t target, uint32_
     (void)s; (void)target; (void)sp;
     return 0;
 }
-int sr_aot_return_boundary_in_interrupted_code(const CpuState *s, uint32_t entry_sp, uint32_t sp) {
-    (void)s; (void)entry_sp; (void)sp;
+void sr_note_pc_read(const CpuState *s, uint32_t link) { (void)s; (void)link; }
+int sr_aot_return_boundary_in_interrupted_code(const CpuState *s, uint32_t entry_sp, uint32_t sp, int left_frame) {
+    (void)s; (void)entry_sp; (void)sp; (void)left_frame;
     return 0;
 }
 int sr_aot_return_boundary_capture_return(CpuState *s, uint32_t target, const uint32_t *resume_pc) {
@@ -14690,6 +14691,28 @@ static void test_utility_av_module_state(void) {
            "MP4 loads after AVCODEC");
     expect(utility_module_call(&cpu, NID_SCE_UTILITY_UNLOAD_MODULE, 0x308u) == 0,
            "MP4 unloads after use");
+
+    /* #6290: shared ownership across unloads is inferred. PSP-HLE-MPEG-LIFECYCLE-001
+     * covers Finish with a live handle, not mixed modules. */
+    s_disc_module_path = "disc0:/PSP_GAME/USRDIR/movie.prx";
+    player_library_head(0x40u, "sceMpeg_library");
+    for (int disc_first = 0; disc_first <= 1; disc_first++) {
+        const unsigned resets = s_mpi_resets;
+        const uint32_t uid = rt_load(s_disc_module_path, 0u);
+        expect(uid && !(uid >> 31) && rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid &&
+                   utility_module_call(&cpu, NID_SCE_UTILITY_LOAD_MODULE, 0x303u) == 0u &&
+                   mpeg_create(1, 0, 0, 0, 0, 0, 0) == 0u, "mpeg: two owners and a live handle");
+        for (int last = 0; last <= 1; last++) {
+            if (disc_first != last)
+                expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
+                           rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid, "mpeg: disc unload");
+            else
+                expect(utility_module_call(&cpu, NID_SCE_UTILITY_UNLOAD_MODULE, 0x303u) == 0u, "mpeg: utility unload");
+            expect(s_mpi_resets == resets + last && s_mpi_live == (unsigned)!last,
+                   "mpeg: only the last owner releases the handle");
+        }
+    }
+    s_disc_module_path = NULL;
 
     for (uint32_t module = 0x301u; module <= 0x307u; module++) {
         if (module == 0x302u) continue; /* already loaded above */
@@ -52955,6 +52978,33 @@ static void rq_main_fn(CpuState *cpu) {
     (void)rq_call(cpu, 0x2c34e053u, s_rq_uid[0], 0u, 0u, 0u);
     rq_mark('M');
     rq_check(cpu, "R started, then W released", "MBA");
+    /* Same queue orders as readyqueue.expected above. Deferral through an
+     * interrupt is the scheduler contract, not a PSP measurement. */
+    for (int change = 0; change <= 1; change++) {
+        for (int other = 0; other <= 1; other++) {
+            const uint32_t priority = other ? 0x30u : 0x20u;
+            const uint32_t runner = sched_current_uid();
+            if (change && !other)
+                (void)rq_call(cpu, NID_SCE_KERNEL_CHANGE_THREAD_PRIORITY, runner, 0x1fu, 0u, 0u);
+            rq_start(cpu, 0, 0, priority);
+            rq_start(cpu, 1, 0, priority);
+            const uint32_t dispatch = sched_suspend_dispatch();
+            SrSchedHandlerFrame frame = sched_interrupt_handler_enter();
+            if (change)
+                expect(rq_call(cpu, NID_SCE_KERNEL_CHANGE_THREAD_PRIORITY, other ? s_rq_uid[0] : runner,
+                               priority, 0u, 0u) == 0u, "sceKernelChangeThreadPriority in an interrupt");
+            else
+                expect(rq_call(cpu, NID_SCE_KERNEL_ROTATE_THREAD_READY_QUEUE, priority, 0u, 0u, 0u) == 0u,
+                       "sceKernelRotateThreadReadyQueue in an interrupt");
+            sched_interrupt_handler_leave(frame);
+            sched_preempt();
+            expect(!s_rq_n, "no switch until dispatch resumes");
+            (void)sched_resume_dispatch(dispatch);
+            rq_mark('M');
+            rq_check(cpu, change ? "sceKernelChangeThreadPriority in an interrupt" :
+                                   "sceKernelRotateThreadReadyQueue in an interrupt", other ? "MBA" : "ABM");
+        }
+    }
     s_rq_kind = 99;   /* the program ran to its end */
     cpu->r[2] = 0u;
 }
@@ -67131,7 +67181,7 @@ static void test_short_wait_deadlines(void) {
     }
     hle_test_setenv("SR_WAIT_TIMING", saved);
     free(saved);
-    /* What a save state keeps of a wait: the second deadline only where the model moved the first. */
+    /* #6101: old states always stored the semaphore request. The other two words were spare. */
     const uint32_t flag = b1_call(NID_B1_CREATE_EVF, AUDIO_SIM_BUF, 0u, 0u, 0u);
     const uint32_t mbx = b1_call(0x8125221du /* sceKernelCreateMbx */, AUDIO_SIM_BUF, 0u, 0u, 0u);
     const struct { const char *name; RvCall call; int second; } parked[] = {
@@ -67150,7 +67200,8 @@ static void test_short_wait_deadlines(void) {
             snprintf(msg, sizeof msg, "#6101 saved %s wait, switch %d: ends at %llu, second deadline %llu", parked[i].name, on,
                      (unsigned long long)w->park_words[0], (unsigned long long)second);
             expect(!c.returned && w->park_words[0] != 0u &&
-                       (on ? second != 0u && second != w->park_words[0] : second == 0u), msg);
+                       (on ? second != 0u && second != w->park_words[0] :
+                             w->park_words[0] == 5100u && second == (i == 0u ? 5100u : 0u)), msg);
             /* Loaded back and woken without what it waits for, it waits on to the same end. */
             const uint64_t end = w->wake;
             s_vtime_us = 5010u;
@@ -111396,7 +111447,7 @@ static void test_resume_describe_from_the_scheduler(void) {
         uint32_t before = cpu.r[29];
         cpu.r[29] = back ? 0x09f00000u : 0x09ef0000u;
         sr_note_stack_set(&cpu, before);
-        sr_note_stack_handoff(&cpu);
+        sr_note_stack_handoff(&cpu, 0);
         sr_aot_return_boundary_stack_swap(&parked);
         expect(sr_resume_describe(&parked, &cpu, &frame, 1u, NULL, NULL, 0u) == SR_RESUME_TAIL_CHAIN_LIVE,
                back ? "switch: back before the call returns" : "switch: still away");

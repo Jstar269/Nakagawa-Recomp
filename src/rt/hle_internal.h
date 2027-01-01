@@ -1325,6 +1325,8 @@ enum { HLE_NETCONF_ADHOC_FAILED = -1, HLE_NETCONF_ADHOC_WAITING = 0, HLE_NETCONF
 int hle_net_online_play(void);
 int hle_net_netconf_adhoc_step(int action, uint32_t group_addr, int *phase, uint32_t *error);
 int hle_utility_inet_modules_loaded(void);
+int hle_utility_mpeg_loaded(void);
+void hle_mpeg_module_unloaded(const LoadedModule *mod);
 /* sceReg handles (hle_system.c): closed at LoadExec; the registry stays. */
 void hle_sysreg_loadexec_reset(void);
 void sr_hle_umd_loadexec_reset(void);  /* LoadExec: drop the UMD callback, drive at entry state */

@@ -212,7 +212,7 @@ static inline __attribute__((always_inline)) void sr_tail_drain_run(CpuState *s,
             return;
         }
         const SrTailTransfer next = sr_tail_transfer;
-        sr_note_stack_handoff(s);
+        sr_note_stack_handoff(s, next.has_restore == SR_TAIL_OWES);
         memset(&sr_tail_transfer, 0, sizeof sr_tail_transfer);
         if (next.state != s) sr_tail_fatal("tail-transfer-foreign-state", next.target);
         if (next.has_restore & SR_TAIL_RELEASES) sr_tail_chain_release(&chain, next.release_sp);
@@ -2127,14 +2127,16 @@ static int sets_sp(const CpuState *s, uint32_t opcode, SrRegisterSpWrite write, 
  * releases nothing, but the run is away until it comes back. */
 static void note_sp_load(const CpuState *s, uint32_t opcode, int loads, uint32_t before,
                          const uint32_t *frame_sp, int *loaded_sp, uint32_t *release_sp,
-                         uint32_t *left_sp, int tracked) {
+                         uint32_t *left_sp, int tracked, int *set_sp) {
     /* Most instructions name another register where every write of $sp above names it. */
     if ((((opcode >> 26) == 0u ? opcode >> 11 : opcode >> 16) & 31u) != 29u) return;
     const uint32_t after = s->r[29];
     const SrRegisterSpWrite write = register_sp_write(opcode);
     const int replaces = loads || write == SR_SP_WRITE_REPLACE;
     uint32_t from = 0u;
-    const int sets = frame_sp != NULL && sets_sp(s, opcode, write, &from);
+    const int explicit_set = sets_sp(s, opcode, write, &from);
+    const int sets = frame_sp && explicit_set;
+    if (explicit_set) *set_sp = 1;
     if (sets) {
         if (tracked) sr_note_stack_set(s, before);
         uint32_t verdict = SR_TAIL_OWES;
@@ -2181,11 +2183,11 @@ static void note_step_return(int tail_step, int loaded_sp, uint32_t release_sp) 
  * flow, which the interpreter follows: a callee that points $ra at a trampoline, or the
  * return of a call the interpreter ran inline. */
 static int interp_returns_past_its_call(CpuState *s, const SrGuestInterpCallBoundary *boundary,
-                                        uint32_t target, uint32_t sp, int left_frame) {
+                                        uint32_t target, uint32_t sp, int left_frame, int set_sp) {
     if (boundary != NULL && target == boundary->resume_pc) return 0;
     return sr_aot_return_boundary_encloses_resume(s, target, sp) ||
-           (left_frame && sr_aot_return_boundary_in_interrupted_code(
-                              s, boundary != NULL ? boundary->entry_sp : UINT32_MAX, sp));
+           ((left_frame || set_sp) && sr_aot_return_boundary_in_interrupted_code(
+                              s, boundary != NULL ? boundary->entry_sp : UINT32_MAX, sp, left_frame));
 }
 
 /* SR_DISPLOG, read once: the interpreter is entered on every interpreted dispatch, so it
@@ -2198,7 +2200,10 @@ static int guest_interp_displog(void) {
 
 /* Keep inline return addresses for module unload, separate from native
  * continuations. Nested runs share storage but cannot retire a caller's links. */
-static void inline_call(uint32_t pc, uint32_t sp) {
+/* Each interpreter run indexes its own links by PC. Positions are one based
+ * so the index survives realloc and an empty bucket is zero. */
+#define INLINE_BUCKET(pc) (((pc) >> 2) & 31u)
+static void inline_call(uint32_t pc, uint32_t sp, size_t *heads) {
     SrInlineCalls *calls = &sr_inline_calls;
     if (calls->count == calls->capacity) {
         size_t capacity = calls->capacity ? calls->capacity * 2u : 16u;
@@ -2209,16 +2214,18 @@ static void inline_call(uint32_t pc, uint32_t sp) {
         calls->capacity = capacity;
     }
     calls->links[calls->count].pc = pc;
-    calls->links[calls->count++].sp = sp;
+    calls->links[calls->count].sp = sp;
+    calls->links[calls->count].previous = heads[INLINE_BUCKET(pc)];
+    heads[INLINE_BUCKET(pc)] = ++calls->count;
 }
 
 /* Execution is at `pc` by a jump or by running on. An inline call of this run that returns to `pc`
  * on this $sp has ended, and so have those made under it. A computed jump also ends one whose
  * callee came back on another stack. */
-static void end_inline_call(uint32_t pc, uint32_t sp, size_t base, int computed) {
+static int end_inline_call(uint32_t pc, uint32_t sp, size_t *heads, int computed) {
     SrInlineCalls *calls = &sr_inline_calls;
     size_t ends = 0u;
-    for (size_t i = calls->count; i > base; i--) {
+    for (size_t i = heads[INLINE_BUCKET(pc)]; i; i = calls->links[i - 1u].previous) {
         if (calls->links[i - 1u].pc != pc) continue;
         if (calls->links[i - 1u].sp == sp) {
             ends = i;
@@ -2226,7 +2233,13 @@ static void end_inline_call(uint32_t pc, uint32_t sp, size_t base, int computed)
         }
         if (computed && !ends) ends = i;
     }
-    if (ends) calls->count = ends - 1u;
+    if (!ends) return 0;
+    const int matched = calls->links[ends - 1u].sp == sp;
+    while (calls->count >= ends) {
+        const size_t i = --calls->count;
+        heads[INLINE_BUCKET(calls->links[i].pc)] = calls->links[i].previous;
+    }
+    return matched;
 }
 
 static SrGuestInterpResult interp_loop(
@@ -2236,14 +2249,15 @@ static SrGuestInterpResult interp_loop(
     int tail_step,
     SrGuestInterpFault *fault) {
     uint32_t pc = entry;
-    const size_t inline_base = sr_inline_calls.count;
+    size_t heads[32] = {0};
+    int arrived_by_jump = 0;
     unsigned long long instruction_count = 0u;
     uint32_t previous = 0u, old_fcc = 0u, old_cc = 0u;
     unsigned mtvc_age = 0u;
     const int log_dispatch = guest_interp_displog();
     /* Whether this run has loaded $sp out of the stack its frame allocated (#1935), and has not
      * come back to it. */
-    int loaded_sp = 0;
+    int loaded_sp = 0, set_sp = 0;
     uint32_t release_sp = 0u;
     uint32_t left_sp = 0u;   /* where $sp was when it left, 0 in its frame (note_sp_load) */
     SrLoadedWords loaded_words;
@@ -2321,8 +2335,9 @@ static SrGuestInterpResult interp_loop(
             set_fault(fault, pc, 0u, pc, 0);
             return SR_GUEST_INTERP_MISALIGNED_PC;
         }
-        if (sr_inline_calls.count > inline_base && sr_inline_calls.links[sr_inline_calls.count - 1u].pc == pc)
-            end_inline_call(pc, s->r[29], inline_base, 0);
+        if (!arrived_by_jump && heads[INLINE_BUCKET(pc)])
+            end_inline_call(pc, s->r[29], heads, 0);
+        arrived_by_jump = 0;
 
         /* Safe-point poll (spec 3.5): before each instruction, never between
          * a branch and its delay slot (the slot below runs without polling).
@@ -2393,7 +2408,7 @@ static SrGuestInterpResult interp_loop(
                              s->r[29] != boundary->entry_sp;
             const uint32_t entry_sp = owes ? boundary->entry_sp : 0u;
             sr_tail_transfer.released = 0u;
-            if (tracked) sr_note_stack_handoff(s);
+            if (tracked) sr_note_stack_handoff(s, owes);
             const int returned_elsewhere = dispatch_call_continue(s, pc, boundary);
             const int released = sr_tail_transfer.released != 0u &&
                                   sr_tail_transfer.release_sp >= entry_sp;
@@ -2477,6 +2492,8 @@ static SrGuestInterpResult interp_loop(
                 return SR_GUEST_INTERP_FETCH_BOUNDARY;
             }
 
+            if (!transfer.computed && transfer.link_register == 31 && transfer.target == pc + 8u)
+                sr_note_pc_read(s, pc + 8u);
             if (transfer.likely && !transfer.taken) {
                 /* A not-taken branch-likely nullifies pc+4 completely: do not
                  * fetch it, trace it, or apply any store/register/FPU effect. */
@@ -2532,7 +2549,7 @@ static SrGuestInterpResult interp_loop(
             SrGuestInterpResult delay_result = execute_noncontrol(
                 s, s->vfpuCtrl[3], pc + 4u, delay_opcode, &delay_store_address, &delay_store_size, fault);
             note_sp_load(s, delay_opcode, delay_loads_sp, delay_sp, frame_sp,
-                         &loaded_sp, &release_sp, &left_sp, tracked);
+                         &loaded_sp, &release_sp, &left_sp, tracked, &set_sp);
             note_loaded_words(&loaded_words, s, delay_opcode, delay_source_loaded);
             s->in_delay_slot = 0u;
             s->next_pc = saved_next_pc;
@@ -2597,10 +2614,12 @@ static SrGuestInterpResult interp_loop(
                 s->pc = pc;
                 continue;
             }
+            int inline_return = 0;
+            arrived_by_jump = transfer.taken;
             if (linked_call) {
-                inline_call(pc + 8u, s->r[29]);
+                inline_call(pc + 8u, s->r[29], heads);
             } else if (transfer.taken) {
-                end_inline_call(transfer.target, s->r[29], inline_base, transfer.computed);
+                inline_return = end_inline_call(transfer.target, s->r[29], heads, transfer.computed);
             }
             if (linked_call && sr_interp_linked_call) sr_interp_linked_call(s);
             /* `jr $ra` past this run's call (#2016). Running on from the target would run the
@@ -2612,7 +2631,7 @@ static SrGuestInterpResult interp_loop(
              * its own continuation. Under any other call boundary that caller is this run's
              * own, so it is the named mismatch stop a native callee of that call gets. */
             if ((opcode >> 21) == 31u && (opcode & 0x3fu) == 0x08u &&
-                interp_returns_past_its_call(s, boundary, transfer.target, s->r[29], loaded_sp)) {
+                interp_returns_past_its_call(s, boundary, transfer.target, s->r[29], loaded_sp, set_sp && !inline_return)) {
                 if (log_dispatch) {
                     fprintf(stderr,
                             "GUEST_INTERP_RETURN_ELSEWHERE pc=0x%08" PRIx32 " target=0x%08" PRIx32
@@ -2658,7 +2677,7 @@ static SrGuestInterpResult interp_loop(
         SrGuestInterpResult result = execute_noncontrol(
             s, visible_cc, pc, opcode, &store_address, &store_size, fault);
         note_sp_load(s, opcode, step_loads_sp, sp_before, frame_sp,
-                     &loaded_sp, &release_sp, &left_sp, tracked);
+                     &loaded_sp, &release_sp, &left_sp, tracked, &set_sp);
         note_loaded_words(&loaded_words, s, opcode, step_source_loaded);
         if (result != SR_GUEST_INTERP_AOT_HANDOFF) {
             if (result == SR_GUEST_INTERP_EXCEPTION ||

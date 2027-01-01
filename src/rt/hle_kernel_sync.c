@@ -1623,7 +1623,7 @@ typedef struct {
 } SemaWait;
 static void sema_wait_park(const SemaWait *w) {
     sched_park_next_block(SR_PARK_SEMA, w->end, w->order << 1 | (uint64_t)(w->blocked != 0));
-    sched_park_next_third(w->asked != w->end ? w->asked : 0u);   /* 0: the same as `end` */
+    sched_park_next_third(w->asked);
 }
 /* The block of a restored wait has ended: what it kept, and whether its time was up. */
 static int sema_wait_unpark(SemaWait *w, uint32_t toptr) {
