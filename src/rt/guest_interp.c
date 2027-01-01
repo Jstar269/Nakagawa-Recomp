@@ -2202,6 +2202,7 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
     unsigned long long instruction_count = 0u;
     uint32_t previous = 0u, old_fcc = 0u, old_cc = 0u;
     unsigned mtvc_age = 0u;
+    int mtvc_nops = 0;
     const int log_dispatch = guest_interp_displog();
     /* Whether this run has loaded $sp out of the stack its frame allocated (#1935), and has not
      * come back to it. */
@@ -2371,7 +2372,12 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
          * immediately visible to cfc1 and bv, but not to bc1 and mfvc. */
         const int after_vcmp = (previous & 0xff800000u) == 0x6c000000u;
         const uint32_t fcc = (previous & 0xffe00030u) == 0x46000030u ? old_fcc : s->fpcond;
-        if (mtvc_age > 3u && opcode >> 21 == 0x248u) {
+        /* PSP-VFPU-OVERLAP-001. Age is one plus the gap. Only ordinary
+         * CC0 bvt (3..5 nops) and bvf (3) identified the old bit.
+         * bvf at 4 and 5 fell through with both initial values. */
+        if (mtvc_age > 3u && opcode >> 21 == 0x248u &&
+            !(mtvc_nops && (opcode >> 16 == 0x4901u ||
+                            (opcode >> 16 == 0x4900u && mtvc_age == 4u)))) {
             set_fault(fault, pc, opcode, pc, 1);
             return SR_GUEST_INTERP_UNSUPPORTED;
         }
@@ -2382,7 +2388,9 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
         if ((opcode & 0xff800000u) == 0x6c000000u || (opcode & 0xffe0ffffu) == OP_MTVC_CC) {
             old_cc = s->vfpuCtrl[3];
             mtvc_age = (opcode >> 26 == 0x12u && !after_vcmp) ? 1u : 0u;
+            mtvc_nops = 1;
         } else if (mtvc_age) {
+            if (opcode != 0u) mtvc_nops = 0;
             mtvc_age = mtvc_age == 6u || control == SR_CTL_TRANSFER ? 0u : mtvc_age + 1u;
         }
         previous = opcode;

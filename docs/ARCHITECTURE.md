@@ -806,8 +806,10 @@ the areas it names. Re-check live source before changing these; PR numbers are n
   accepts VFPU condition branches, CC transfers, `vcmp` and the three prefix barriers. On straight-line paths
   a compare leaves the old condition visible to the next `bc1` or `mfvc`, respectively. After an isolated
   `mtvc` to CC, a VFPU branch reads the old value after zero to two intervening words and the new one after
-  six. Gaps of three to five stop. Adding or subtracting a zero and a denormal preserves the tiny result
-  even with FS set. See the pspautotests replays in `tools/test_codegen_pairs.py`.
+  six. With three to five intervening nops, ordinary CC0 `bvt` reads the old bit. CC0 `bvf` does so after
+  three nops. Other reads in that gap stop, including `bvf` after four or five (both initial values fell
+  through on PSP-VFPU-OVERLAP-001). The guest interpreter still refuses plain `mtv`. Adding or subtracting a zero
+  and a denormal preserves the tiny result even with FS set. See the pspautotests replays in `tools/test_codegen_pairs.py`.
 - **Issue #326:** `tools/vfpu_fuzz_gen.py --synthetic --aliases` feeds the direct forms and their register
   overlaps to the differential fuzzer. The public profile-zero PRX at `--base=8800000` emits 140,567 words,
   including no VFPU words. Its two stubs are outside the VFPU. The second-title route remains unverified.
@@ -816,9 +818,10 @@ the areas it names. Re-check live source before changing these; PR numbers are n
   it reads the next, and so do both lanes. `vtfm` writes from the last lane down, `vmmul` the last lane of every column
   before the next lane, and `vmscl` and `vmmov` one column at a time from the last. A PSP recorded this at every width
   without a prefix (issue #40; `vmmov.q` in `PSP-VFPU-PREFIX-004`) and for the `.q` forms and `vmmov.t` under prefixes
-  (`PSP-VFPU-PREFIX-004`, which also has `vrcp.q` and `vdiv.q`, last lane first). By extension the same order holds for
-  `vhtfm`, for the other widths under a prefix, for `vmmul`, `vmscl` and `vmmov` into a transposed matrix, and for the
-  other functions whose prefix reaches the last lane alone. `vcrs.t` reads both operands before it writes (issue #40).
+  (`PSP-VFPU-PREFIX-004`, which also has `vrcp.q` and `vdiv.q`, last lane first). PSP-VFPU-OVERLAP-001 confirms
+  last lane first for the tested overlaps of `vrcp` and `vdiv` at `.p` and `.t`, `vhtfm2/3/4` and `vqmul.q`.
+  By extension the same order holds for untested widths under a prefix, for `vmmul`, `vmscl` and `vmmov` into a
+  transposed matrix, and for the other functions whose prefix reaches the last lane alone. `vcrs.t` reads both operands before it writes (issue #40).
 - **Issue #5640:** a taken backward transfer in the interpreter is a yield point, after its delay slot, as a loop edge of generated code is; it adds no instruction form and names no resume point.
 - **PR #126:** a `jr`/`jalr` target is latched at transfer, before link writes and the delay slot.
 - **PR #127:** `dispatch_call` carries `target` and `resume_pc`; CALL and TAIL differ; live `$ra` is not a resume descriptor.

@@ -1436,7 +1436,7 @@ ifeq ($(CASE),sas-grain-step)
 LIBS += -lpspsascore
 else ifeq ($(CASE),hle-atrac-end)
 LIBS += -lpspatrac3
-else ifeq ($(CASE),hle-callback-nids)
+else ifneq ($(filter hle-callback-nids hle-icache,$(CASE)),)
 LIBS += -lpspsystemctrl_user
 USER_MODE_IMPORT_GATE_ARGS += --exact-library SystemCtrlForUser=0x159AF5CC
 else ifeq ($(CASE),hle-printf)

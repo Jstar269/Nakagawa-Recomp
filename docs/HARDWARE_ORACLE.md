@@ -6413,18 +6413,14 @@ Refused by name in both lanes. These need a PSP read:
 What a prefix does on `vmscl` or `vmmov` whose destination holds a lane of the source or the scalar is recorded in
 `PSP-VFPU-PREFIX-004` ([VFPU prefix forms](#vfpu-prefix-forms)).
 
-Extended by rule and not recorded. `check_lane_past_width_is_zero` and `check_prefix_constants_a_form_selects` pin the
-first two in both lanes:
+[Case 309](#vfpu-overlap-and-branch-timing-326) records the narrow prefix and overlap cells listed there.
+The following cases still rely on inference.
 
-- the +0 of a lane past the width where the form has no record at that width: `vsub.s`, `vsub.t`, `vmul.s`, `vmul.p`,
-  `vmov.s`, `vsat0.s`, `vsat0.p`, `vsat1.s`, `vmin.s`, `vmax.p`, `vslt.s`, `vscmp.p`, `vcmovf.s`, `vcmovf.p`, and
-  `vscl.s`, `vscl.t` and `vmscl.p` where 0 times the scalar is -0 or a NaN; in `vcmovt` and `vcmovf` under the
-  conditions 2 to 5; and, under a negate bit, at the widths that only pspautotests recorded, but for `vadd` and `vneg.t`;
+- positive zero under negate at widths recorded only by pspautotests, except for `vadd` and `vneg.t`, and
+  untested conditional move widths and selectors;
 - `vabs.q` of a constant;
-- `vqmul.q` with a destination that overlaps T without being it;
-- the order of the writes over an operand in `vrcp` at `.p` and `.t`, in the other functions of the last lane, in
-  `vdiv.p`, `vdiv.t` and `vhtfm2` to `vhtfm4`; and, under a prefix, in `vmmul.p`, `vmmul.t`, `vtfm2.p`, `vtfm3.t`,
-  `vmscl.p`, `vmscl.t` and `vmmov.p`;
+- the write order for other last-lane functions and, under a prefix, for `vmmul.p`, `vmmul.t`, `vtfm2.p`,
+  `vtfm3.t`, `vmscl.p`, `vmscl.t` and `vmmov.p`;
 - the same order in `vmmul`, `vmscl` and `vmmov` with a transposed destination: every recorded one that lies over an
   operand has a plain one.
 
@@ -6678,6 +6674,87 @@ vmmov-t-e-n vmmov-t-e-s0 vmmov-t-e-s1 vmmov-t-e-t0 vmmov-t-e-t1 vmmov-t-e-d0 vmm
 vfpu-prefix-rest-done
 ```
 
+### PSP-3000 runs on 2026-12-31
+
+The owner ran each case once after a fresh boot in the XMB, with PSPLink on firmware 6.60 and ARK 5.3.1.
+The three eligible runs used `e20d332368cc2302cc6f39dcf033d2507acb6518`. No game ran.
+
+#### VFPU overlap and branch timing (#326)
+
+`PSP-VFPU-OVERLAP-001` (`vfpu-overlap`, case 309, boot 521, `e20d332368cc`) has 66 records, all PASS.
+Boot 520 matched every record byte for byte but its source tree was dirty. Only boot 521 counts.
+
+The branch result and out0 mean taken (1) or fell through (0) with CC bit 0 initially clear and set, respectively.
+The gap counts nops between the write and the ordinary branch on bit 0. `mtvc` flips that bit.
+`mtv` writes S000 and leaves CC alone.
+
+| Rows | Result, out0 | What the branch saw |
+| --- | --- | --- |
+| `mtvc-bvt-3`, `mtvc-bvt-4`, `mtvc-bvt-5` | 0, 1 | Old bit |
+| `mtvc-bvt-6` | 1, 0 | New bit |
+| `mtvc-bvf-3` | 1, 0 | Old bit |
+| `mtvc-bvf-4`, `mtvc-bvf-5` | 0, 0 | Neither rule fits. Both paths still stop by name. |
+| `mtv-bvt-3`, `mtv-bvt-4`, `mtv-bvt-5` | 0, 1 | Unchanged bit |
+| `mtv-bvf-3`, `mtv-bvf-4`, `mtv-bvf-5` | 1, 0 | Unchanged bit |
+
+There is no single delay for both branches. Only the consistent pairs above justify reading the old bit at the new gaps.
+Other selectors, likely branches and other intervening instructions still stop at gaps three through five.
+Generated code runs the `mtv` controls. The guest interpreter still stops at `mtv` itself.
+
+The next 52 records give the first opcode as result. Each of their 683 cells gives four words starting at the
+destination column base (the last column for `vmscl.p`), including untouched lanes, then one checksum.
+Starting with 2166136261, xor each word and multiply by 16777619 modulo 2^32 in register order, then S, T, D,
+CC and RCX0 through RCX7. `check_vfpu_overlap_measured` in `tests/native/vfpu_interp_selftest.c` holds every
+word and checks both execution paths. `vfpu-overlap-done` gave result 0 and out0 65.
+
+- The 45 overlap cells fit last lane first. Later reads see earlier writes in the tested pairs and triples of
+  `vrcp` and `vdiv`, all three `vhtfm` sizes and the four partial overlaps of `vqmul.q` with T.
+- The 638 prefix cells cover the narrow forms below, including S and T swizzles, constants, signs, clamps and
+  masks where tested. A lane past the width gives positive zero even with negate. For `vdiv.p` the prefix
+  reaches the last lane. The scales test only w with a negative scalar and negated w with infinity.
+  The conditional moves used CC `0x15`. These cells do not establish other inputs or layouts.
+
+```text
+vrcp-p vrcp-t vdiv-p vdiv-t vhtfm2 vhtfm3 vhtfm4 vqmul-q pfx-vsub-s pfx-vsub-t pfx-vmul-s pfx-vmul-p
+pfx-vdiv-p pfx-vmov-s pfx-vsat0-s pfx-vsat0-p pfx-vsat1-s pfx-vmin-s pfx-vmax-p pfx-vslt-s pfx-vscmp-p
+pfx-vscl-s pfx-vscl-t pfx-vmscl-p pfx-vcmovf-s-1 pfx-vcmovf-p-1 pfx-vcmovf-s-6 pfx-vcmovf-p-6
+pfx-vcmovt-s-2 pfx-vcmovt-s-3 pfx-vcmovt-s-4 pfx-vcmovt-s-5 pfx-vcmovf-s-2 pfx-vcmovf-s-3 pfx-vcmovf-s-4
+pfx-vcmovf-s-5 pfx-vcmovt-p-2 pfx-vcmovt-p-3 pfx-vcmovt-p-4 pfx-vcmovt-p-5 pfx-vcmovf-p-2 pfx-vcmovf-p-3
+pfx-vcmovf-p-4 pfx-vcmovf-p-5 pfx-vcmovt-t-2 pfx-vcmovt-t-3 pfx-vcmovt-t-4 pfx-vcmovt-t-5 pfx-vcmovf-t-2
+pfx-vcmovf-t-3 pfx-vcmovf-t-4 pfx-vcmovf-t-5
+```
+
+#### Lookup and print returns (#6301)
+
+`PSP-HLE-315` (`hle-callback-nids`, case 315, boot 522, `e20d332368cc`) has 3 records, all PASS.
+The `sceKernelPrintf("nk\n")` control returned 0. The answer result was 0 (out1), with outputs
+`3 0 0 0 0 0 0 0`. `hle-callback-nids-done` reported 2. Out0 through out2 are lookup masks for `0xe81caf8f`
+(CreateCallback), `0x9f9b46b9` and `0x0ed48fe2`. Bits 0 through 3 stand for ThreadManForUser and
+ThreadManForKernel in sceThreadManager, SysMemUserForUser in sceSystemMemoryManager, and LoadExecForUser in
+sceLoadExec. Only the control matched, in both ThreadMan libraries. Neither target was called. Their identities,
+signatures and presence elsewhere remain open. Both named stops stay.
+
+`PSP-HLE-314` (`hle-printf`, case 314, boot 523, `e20d332368cc`) has 3 records, all PASS.
+The same `sceKernelPrintf` control returned 0. The answer result was 3 (out1), with outputs
+`0 3 4 0 0 0 0 0`. `hle-printf-done` reported 2. Out1 through out3 are the returns of StdioForKernel
+`printf` (`0xcab439df`) for `"nk\n"`, `"%d %s\n"` with 7 and `"x"`, and `""`.
+Out4 through out6 are the three successful bridge statuses. The returns match the rendered lengths.
+This leaves bad pointers and other formats unmeasured.
+
+#### Cache attempt (#6301)
+
+`PSP-HLE-319` (`hle-icache`, boot 524) answered FAIL. PSPLink then stopped responding. The attempt is
+ineligible. Neither return is measured. Stop until the owner recovers the device. The original probe could
+report FAIL on either missing link. The likely miss is `0xd8779ac6` (ClearAll), absent from PSPSDK's
+`src/user/UtilsForUser.S`. The weak table also supplied the D-cache call used to check the table itself.
+The failure does not establish which link failed or why PSPLink stopped.
+
+The revised case uses the SDK stub for InvalidateAll. Out0 is its link status, out1 its return, out2 stays
+at the sentinel and out3 reports only a ClearAll lookup in sceSystemMemoryManager's UtilsForUser.
+A safe call to ClearAll still needs an identified export and signature. `PSP-HLE-320` (`hle-icache-range`)
+already used the SDK range stub. It had no such weak table, but lacked a link check. Both now require
+link status 1 before calling and mark each step. Both are crash-prone and require the owner present.
+
 ## Pending PSP-3000 measurement campaign
 
 The following source-owned cases are in the PSP-3000 / 6.61 measurement
@@ -6867,25 +6944,25 @@ not expected PSP values.
 | `vfpu-prefix-forms` | `PSP-VFPU-PREFIX-002` | `MEASURED` (2026-12-27, PSP-3000) | #326: 69 VFPU forms that `vfpu-prefix-state` left out (sorts, butterflies, averages, conversions, colour packing, the random unit, cross and matrix products, conditional moves), each under eight `vpfxs`, eight `vpfxt` and eight `vpfxd` or combined cells. Case 293, 488 records and the done record. |
 | `vfpu-prefix-widths` | `PSP-VFPU-PREFIX-003` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 463, `749df4a373fb`) | #326: the cells of `vfpu-prefix-forms` for 66 more words: the pair, triple and matrix widths of the forms of `vfpu-prefix-forms`, the forms that no record had with a prefix (`vsbz.s`, `vlgb.s`, `vdet.t`, `vdet.q`, `vcst`), and `vcrsp.t` and `vqmul.q` written over an operand. Case 298, 467 records and the done record. |
 | `vfpu-prefix-rest` | `PSP-VFPU-PREFIX-004` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 504, XMB context, `66c2337765be`; 379 records and the done record, all PASS, acceptance-eligible) | #326: the prefix cells that "VFPU prefixes pspautotests records" had listed as refused, extended by rule or taken from PPSSPP, and `vsbz.s` and `vlgb.s` over 32 words. Case 303, 379 records and the done record. The rules are under [VFPU prefix forms](#vfpu-prefix-forms). |
-| `vfpu-overlap` | `PSP-VFPU-OVERLAP-001` | `PLANNED` (`NOT_RUN`) | #326, case 309 in the XMB. Three to five words between mtvc or mtv and bvt or bvf, overlapping vrcp, vdiv, vhtfm and vqmul, and narrow prefixes. Only the six-word branch control has a recorded answer. |
+| `vfpu-overlap` | `PSP-VFPU-OVERLAP-001` | `MEASURED` (2026-12-31 UTC, PSP-3000, boot 521, `e20d332368cc`; 66 records including done, acceptance-eligible) | Case 309, #326. 13 branch pairs and 683 overlap and prefix cells. Both initial values fall through for mtvc-bvf-4 and -5. Boot 520 matched but its tree was dirty and is excluded. |
 | `mpeg-ycbcr` | `PSP-MPEG-YCBCR-001` | `NOT_RUN` (not registered; captured three times, PSP-3000, firmware 6.6.1: 2026-11-07 boot 145, 2026-11-08 boot 152 and 2026-11-12 boot 202 in the game context; rerun required; the probe prints `test_id=PSP-MPEG-001` and the cell is registered here as `PSP-MPEG-YCBCR-001`) | Each mode begins from a fresh stream, ringbuffer and MPEG context. The capture measured mode 2 (query 128, a 128-byte header after a decode, a CSC of zero pixels), the CSC y and h refusals and the 16-bit CSC output (#302). Mode 3's second decode never returned on boot 145 and again on boot 152 (the first returned 0 and left a 16-byte header over a black 4:2:0 frame); the probe now bounds each mode 2 and 3 decode with a 3 s helper thread and stops making MPEG calls after a block. On boot 202, at `3872796c` with that bound, mode 3's first decode returned 0 and the second again did not return: the bound recorded `0x800201a8`, and the CSC and decode-stop cells were not called. That envelope is not acceptance-eligible either: the probe still prints the earlier `RC` status, its completion contract is unregistered and its module was not proven unloaded. The console powered off during the Nakagawa Link reset that followed it. |
 
 ### Proposed HLE probes for #2807
 
-#6301 adds the following single launches. All are PLANNED. None has a PSP result.
-Use game context on a fresh boot. Leave out 324 through 335 when unattended.
+Issue #6301 adds the following single launches. The table distinguishes eligible runs from open questions.
+Leave out 319, 320 and 324 through 335 when unattended. Use a fresh boot for each case.
 Each starts with the known zero of `misc-printf`. A missing answer, timeout or fault is no return.
 
 | Case | Evidence id | Hardware status | Question |
 | --- | --- | --- | --- |
 | `hle-mpeg-atrac` | `PSP-HLE-310` | `PLANNED` | Time both AU getters, both video decoders, ATRAC decode, CSC and copy. |
-| `hle-printf` | `PSP-HLE-314` | `PLANNED` | Compare three formats with misc-printf. |
-| `hle-callback-nids` | `PSP-HLE-315` | `PLANNED` | Look up both NIDs without calling them. |
+| `hle-printf` | `PSP-HLE-314` | `MEASURED` (2026-12-31 UTC, PSP-3000, boot 523, `e20d332368cc`; 3 records including done, acceptance-eligible) | Control 0. Answer 3, outputs `0 3 4 0 0 0 0 0`. StdioForKernel printf returned lengths 3, 4 and 0. Done count 2. |
+| `hle-callback-nids` | `PSP-HLE-315` | `MEASURED` (2026-12-31 UTC, PSP-3000, boot 522, `e20d332368cc`; 3 records including done, acceptance-eligible) | Control 0. Answer 0, outputs `3 0 0 0 0 0 0 0`. Only CreateCallback matched, in both ThreadMan libraries. Neither target was called. Done count 2. |
 | `sas-grain-step` | `PSP-HLE-316` | `PLANNED` | Compare Init and SetGrain at 64, 96 and 128 samples. |
 | `hle-mpeg-size` | `PSP-HLE-317` | `PLANNED` | Check the size word of the RAM movie. |
 | `hle-atrac-end` | `PSP-HLE-318` | `PLANNED` | Check a live ID across EndEntry and repeat when idle. |
-| `hle-icache` | `PSP-HLE-319` | `PLANNED` | Read both whole-cache returns. |
-| `hle-icache-range` | `PSP-HLE-320` | `PLANNED` | Invalidate one aligned line. |
+| `hle-icache` | `PSP-HLE-319` | `CAPTURED` (2026-12-31, PSP-3000, boot 524, XMB, 6.60 with ARK 5.3.1) | Crash-prone. FAIL, then PSPLink stopped responding. Ineligible and unmeasured. Wait for the owner. Revised probe checks InvalidateAll and only looks up ClearAll. |
+| `hle-icache-range` | `PSP-HLE-320` | `PLANNED` (`NOT_RUN`) | Crash-prone. Check the SDK stub before invalidating one aligned line. Owner present. |
 | `hle-loadexec` | `PSP-HLE-321` | `PLANNED` | Ask for a missing file. |
 | `hle-module-id` | `PSP-HLE-322` | `PLANNED` | Load hle_nostart_helper.prx by descriptor and unload without starting. |
 | `hle-mpeg-restart` | `PSP-HLE-323` | `PLANNED` | Count pictures after reopen, stop and decoder flush. |

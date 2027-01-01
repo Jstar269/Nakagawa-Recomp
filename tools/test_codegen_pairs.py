@@ -490,14 +490,45 @@ class BranchPairTests(unittest.TestCase):
                     state = _state(line)
                     self.assertEqual((state["rc"], state["r2"], state["r3"]), (0, v0, v1))
 
-    def test_mtvc_unrecorded_gaps_stop(self):
-        bodies = [[0x48E50083] + [NOP] * gap + [0x49010002, FELL, TOOK, JR_RA, NOP] for gap in (3, 4, 5)]
+    def test_psp_overlap_conditions(self):
+        # PSP-VFPU-OVERLAP-001. Each pair is taken with CC0 initially clear, then set.
+        # mtv to S000 is outside the guest interpreter floor. Its AOT control
+        # must leave CC alone. The two (0, 0) pairs do not identify a CC value.
+        mtvc, mtv = 0x48E50083, 0x48E50000
+        bvt, bvf = 0x49010002, 0x49000002
+        cases = [(mtvc, bvt, 6, (1, 0)), (mtvc, bvf, 3, (1, 0))]
+        for gap in (3, 4, 5):
+            cases.extend([(mtvc, bvt, gap, (0, 1)), (mtv, bvt, gap, (0, 1)), (mtv, bvf, gap, (1, 0))])
+        bodies = [[writer] + [NOP] * gap + [branch, 0x34020001, 0x34020000, JR_RA, NOP]
+                  for writer, branch, gap, _ in cases]
+        fixture = Fixture(self.runtime, "overlap", bodies)
+        for entry, (writer, branch, gap, pair) in zip(fixture.entries, cases, strict=True):
+            runs = [(entry, 0, old, 0, 1 - old, 0) for old in (0, 1)]
+            for lane in ("aot", "interp"):
+                with self.subTest(writer=hex(writer), branch=hex(branch), gap=gap, lane=lane):
+                    states = [_state(line) for line, _ in fixture.lane(lane, runs)]
+                    if writer == mtv and lane == "interp":
+                        self.assertEqual([s["rc"] for s in states], [-4, -4])
+                        continue
+                    self.assertEqual([s["rc"] for s in states], [0, 0])
+                    self.assertEqual(tuple(s["r2"] for s in states), pair)
+                    self.assertEqual([s["cc"] for s in states], [1, 0] if writer == mtvc else [0, 1])
+
+    def test_mtvc_unknown_reads_stop(self):
+        # bvf 4 and 5 each fell through twice. Change one property at a time
+        # from a known read: polarity, likely, CC selector, intervening word.
+        readers = [(0x49000002, [NOP] * n) for n in (4, 5)]
+        readers += [(word, [NOP] * 3) for word in (0x49030002, 0x49020002, 0x49050002, 0x49040002)]
+        readers += [(0x49010002, [NOP, 0x24030001, NOP])]
+        bodies = [[0x48E50083, *gap, word, FELL, TOOK, JR_RA, NOP] for word, gap in readers]
         fixture = Fixture(self.runtime, "unknown", bodies)
-        for entry in fixture.entries:
-            run = [(entry, 0, 0, 0, 1, 0)]
-            with self.assertRaisesRegex(AssertionError, "Unknown branch timing after mtvc"):
-                fixture.lane("aot", run)
-            self.assertEqual(_state(fixture.lane("interp", run)[0][0])["rc"], -4)
+        for entry, reader in zip(fixture.entries, readers, strict=True):
+            for old in (0, 1):
+                with self.subTest(reader=reader, old=old):
+                    run = [(entry, 0, old, 0, 1 - old, 0)]
+                    with self.assertRaisesRegex(AssertionError, "Unknown branch timing after mtvc"):
+                        fixture.lane("aot", run)
+                    self.assertEqual(_state(fixture.lane("interp", run)[0][0])["rc"], -4)
 
     def test_psp_denormal(self):
         # pspautotests a9b26db tests/cpu/fpu/denormal.expected, both FS settings and every RM.

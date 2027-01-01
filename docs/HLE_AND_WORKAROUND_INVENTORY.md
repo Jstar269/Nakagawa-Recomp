@@ -52,14 +52,14 @@ Semantic handler census: **827** handlers across **34** API families, covering *
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 18 | 29 |
-| `partial` | 789 | 816 |
+| `partial` | 790 | 817 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 5 | 7 |
-| `unreviewed` | 14 | 15 |
+| `unreviewed` | 13 | 14 |
 
 | API Family | Complete | Partial | Compatibility | Controlled Unsupported | Unreviewed | Total Handlers | NID Registrations |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `other` | 1 | 2 | 0 | 0 | 2 | 5 | 5 |
+| `other` | 1 | 3 | 0 | 0 | 1 | 5 | 5 |
 | `sceAtrac` | 0 | 33 | 0 | 0 | 1 | 34 | 35 |
 | `sceAudio` | 0 | 26 | 0 | 0 | 0 | 26 | 27 |
 | `sceAudiocodec` | 0 | 5 | 0 | 0 | 0 | 5 | 5 |
@@ -93,7 +93,7 @@ Semantic handler census: **827** handlers across **34** API families, covering *
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 2 | 0 | 0 | 0 | 2 | 3 |
-| **Total** | **18** | **789** | **1** | **5** | **14** | **827** | **868** |
+| **Total** | **18** | **790** | **1** | **5** | **13** | **827** | **868** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -175,6 +175,10 @@ Semantic handler census: **827** handlers across **34** API families, covering *
 
 #### Partial Handlers (Named Limitations)
 
+- **`h_KernelStdioPrintf`** (`other`): `printf` (0xcab439df)
+  - Limitation: Only three readable formats through the kernel bridge were measured. Output goes to the host log. Bad pointers remain unmeasured.
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-314, boot 523): StdioForKernel printf returned 3, 4 and 0
+  - Evidence: tests/native/hle_thread_selftest.c:test_guest_log_framing
 - **`h_LoadExecForUser_362A956B`** (`other`): `LoadExecForUser_362A956B` (0x362a956b)
   - Limitation: reads the registered exit callback's argument block as {mode, params, common}: no live callback 0x800201a1, NULL argument 0x800200d3, mode 4 or above 0x800200d2, params size below 12 0x800201bc, else clears params->unk1 and sets params->unk2 to -1; an unusable params pointer stops the run by name; the check order when mode and size both fail, and other compiled SDK versions, are not measured
   - Evidence: tests/native/hle_thread_selftest.c:test_imports_20261102_measured_contracts

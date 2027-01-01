@@ -5396,6 +5396,14 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "runs a pending callback, then waits the full duration; the context refusal is recorded, the callback order and the delay's length are source-tested, not measured",
     },
+    "h_KernelStdioPrintf": {
+        "status": "partial",
+        "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-314, boot 523): StdioForKernel printf returned 3, 4 and 0",
+            "tests/native/hle_thread_selftest.c:test_guest_log_framing",
+        ],
+        "limitation": "Only three readable formats through the kernel bridge were measured. Output goes to the host log. Bad pointers remain unmeasured.",
+    },
     "h_KernelPrintf": {
         "status": "partial",
         "evidence": [
@@ -7000,9 +7008,8 @@ UNREVIEWED_REASONS: dict[str, str] = {
     "h_AtracEndEntry": "counts the call and answers 0; what the PSP frees, and its result while an id is in use, need a PSP measurement",
     "h_CacheInvalidateAllOther": "serves sceKernelIcacheInvalidateAll and sceKernelIcacheClearAll; the result of each needs a PSP measurement",
     "h_CacheInvalidateRangeOther": "the results for a NULL, misaligned or oversized range need a PSP measurement",
-    "h_CreateNotifyCallback": "the NID does not derive from this name, so the real function must be identified first",
-    "h_DeleteNotifyCallback": "the NID does not derive from this name, so the real function must be identified first",
-    "h_KernelStdioPrintf": "answers the length of the text; the return value needs a PSP measurement",
+    "h_CreateNotifyCallback": "PSP-HLE-315 found no export in four libraries. The NID does not derive from this name. Its identity and signature remain unknown.",
+    "h_DeleteNotifyCallback": "PSP-HLE-315 found no export in four libraries. The NID does not derive from this name. Its identity and signature remain unknown.",
     "h_LoadExec": "the refusals and what the next program receives need a PSP measurement",
     "h_LoadModuleByID": "the descriptor load has a synthetic NID test in test_runtime_placed_modules but still needs a PSP recording",
     "h_ModuleLogPrint": "one game's own log call, not a PSP function; #5787 checked it against that game, and its status as a stand-in for one title is still to be decided",

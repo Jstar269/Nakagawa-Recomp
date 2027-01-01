@@ -88702,6 +88702,17 @@ static void test_guest_log_framing(void) {
     char *saved = hle_test_env_save("SR_HLELOG");
     hle_test_setenv("SR_HLELOG", "1");
     const uint32_t buf = FIXTURE_LOW_RAM(0x00240c00u);
+    /* PSP-HLE-314. The control calls sceKernelPrintf. Only the answer
+     * calls StdioForKernel printf with 7 and "x". */
+    fd_guest_copy(buf, "nk\n", 4);
+    fd_guest_copy(buf + 16, "x", 2);
+    rt_capture_begin();
+    expect(std_handle_call(0x13a5abefu, buf, 0, 0) == 0, "314 control");
+    expect(std_handle_call(0xcab439dfu, buf, 7, buf + 16) == 3, "314 plain text");
+    fd_guest_copy(buf, "%d %s\n", 7);
+    expect(std_handle_call(0xcab439dfu, buf, 7, buf + 16) == 4, "314 formatted text");
+    expect(std_handle_call(0xcab439dfu, buf + 6, 7, buf + 16) == 0, "314 empty text");
+    expect(!strstr(rt_capture_end(), "Its PSP result is unknown"), "314 measured printf returns");
     fd_guest_copy(buf, text, sizeof(text));
     const uint32_t out = std_handle_call(0xa6bab2e9u, 0, 0, 0);
     const uint32_t err = std_handle_call(0xf78ba90au, 0, 0, 0);
@@ -106427,12 +106438,13 @@ static void test_issue339_wait_nids_production_dispatch(void) {
     if (!all_registered) return; /* Calling an absent import is a fatal dispatch trap. */
     test_issue339_terminate_waiting_thread();
     test_issue339_sysclock_delay_dispatch();
-    /* #2807: neither proposed callback name identifies its NID. */
+    /* PSP-HLE-315 found neither NID in four libraries. No signature was established. */
     CpuState cpu = {0};
     const uint32_t stops = sr_hle_test_unmodelled_stops();
     (void)sr_syscall(&cpu, 0x9f9b46b9u);
+    expect(sr_hle_test_unmodelled_stops() == stops + 1, "unknown 0x9f9b46b9 stops");
     (void)sr_syscall(&cpu, 0x0ed48fe2u);
-    expect(sr_hle_test_unmodelled_stops() == stops + 2, "both unknown callback NIDs stop by name");
+    expect(sr_hle_test_unmodelled_stops() == stops + 2, "unknown 0x0ed48fe2 stops");
     test_issue339_callback_wait_dispatch();
     test_display_multi_cb_wait();
     test_issue339_vblank_cb_wait_requires_a_current_thread();

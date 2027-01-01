@@ -14260,13 +14260,10 @@ static int grains(void)
 #include <pspatrac3.h>
 extern int end_entry(void) __asm__("sceAtracEndEntry");
 #elif PSP_ORACLE_CASE == 319
-__asm__(MV_LIBRARY("cache", "UtilsForUser")
-        MV_STUB("cache", 0x79D1C3FA, sceKernelDcacheWritebackAll)
-        MV_STUB("cache", 0xB435DEC5, sceKernelDcacheWritebackInvalidateAll)
-        MV_STUB("cache", 0x920F104A, invalidate_all)
-        MV_STUB("cache", 0xD8779AC6, clear_all) ".text\n");
-int invalidate_all(void);
-int clear_all(void);
+#include <systemctrl.h>
+/* Use the SDK's UtilsForUser stubs, including the D-cache call in
+   mv_linked. Never put that check behind an optional import itself. */
+extern int invalidate_all(void) __asm__("sceKernelIcacheInvalidateAll");
 #elif PSP_ORACLE_CASE == 320 || (PSP_ORACLE_CASE >= 331 && PSP_ORACLE_CASE <= 333)
 extern int invalidate(const void *, unsigned) __asm__("sceKernelIcacheInvalidateRange");
 #elif PSP_ORACLE_CASE == 321 || PSP_ORACLE_CASE >= 334
@@ -14583,18 +14580,27 @@ static int observe(uint32_t *w)
     w[5] = sceAtracReleaseAtracID(next);
     return !w[5];
 #elif PSP_ORACLE_CASE == 319
-    /* src/rt/hle_cache_dma.c h_CacheInvalidateAllOther. Split on differing
-       returns. An absent ClearAll gives no evidence for zero. */
-    if (mv_linked(invalidate_all, 0x920F104A) != 1) return 0;
+    /* PSPSDK UtilsForUser.S lists InvalidateAll but no ClearAll.
+       A lookup bit is not a return value or proof of a signature. */
+    w[1] = w[2] = HLE_SENTINEL;
+    hle_step("invalidate-all-link");
+    w[0] = mv_linked(invalidate_all, 0x920F104A);
+    if (w[0] != 1) return 0;
+    hle_step("invalidate-all");
     w[1] = invalidate_all();
-    if (mv_linked(clear_all, 0xD8779AC6) != 1) return 0;
-    w[2] = clear_all();
+    hle_step("clear-all-lookup");
+    w[3] = !!sctrlHENFindFunction("sceSystemMemoryManager", "UtilsForUser", 0xD8779AC6);
 #elif PSP_ORACLE_CASE == 320 || (PSP_ORACLE_CASE >= 331 && PSP_ORACLE_CASE <= 333)
     /* src/rt/hle_cache_dma.c h_CacheInvalidateRangeOther. Record each accepted
        shape or its error separately. A fault needs a named stop. */
     static char line[128] __attribute__((aligned(64)));
     const void *p = PSP_ORACLE_CASE == 331 ? NULL : PSP_ORACLE_CASE == 333 ?
                     (void *)0x0BFFFFC0 : line + (PSP_ORACLE_CASE == 332);
+    w[1] = HLE_SENTINEL;
+    hle_step("invalidate-range-link");
+    w[0] = mv_linked(invalidate, 0xC2DF770E);
+    if (w[0] != 1) return 0;
+    hle_step("invalidate-range");
     w[1] = invalidate(p, PSP_ORACLE_CASE == 333 ? 128 : 64);
 #elif PSP_ORACLE_CASE == 321 || PSP_ORACLE_CASE >= 334
     /* src/rt/hle_kernel_module.c h_LoadExec. Match only the observed

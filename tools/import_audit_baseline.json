@@ -4283,7 +4283,7 @@
     "classification": "dedicated",
     "handler": "h_KernelStdioPrintf",
     "name": "printf",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xcb05f8d6": {
     "classification": "dedicated",

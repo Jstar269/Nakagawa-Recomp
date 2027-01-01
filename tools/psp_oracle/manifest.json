@@ -4858,9 +4858,24 @@
       },
       {
         "id": "PSP-VFPU-OVERLAP-001",
-        "status": "PLANNED",
-        "hardware_evidence": "NOT_RUN",
-        "evidence_note": "Case 309 awaits one PSP run in the XMB.",
+        "status": "implemented",
+        "hardware_evidence": "MEASURED",
+        "evidence_ref": "docs/HARDWARE_ORACLE.md#vfpu-overlap-and-branch-timing-326",
+        "evidence_cases": [
+          "mtvc-bvt-6", "mtvc-bvt-3", "mtvc-bvt-4", "mtvc-bvt-5", "mtvc-bvf-3", "mtvc-bvf-4",
+          "mtvc-bvf-5", "mtv-bvt-3", "mtv-bvt-4", "mtv-bvt-5", "mtv-bvf-3", "mtv-bvf-4", "mtv-bvf-5",
+          "vrcp-p", "vrcp-t", "vdiv-p", "vdiv-t", "vhtfm2", "vhtfm3", "vhtfm4", "vqmul-q",
+          "pfx-vsub-s", "pfx-vsub-t", "pfx-vmul-s", "pfx-vmul-p", "pfx-vdiv-p", "pfx-vmov-s",
+          "pfx-vsat0-s", "pfx-vsat0-p", "pfx-vsat1-s", "pfx-vmin-s", "pfx-vmax-p", "pfx-vslt-s",
+          "pfx-vscmp-p", "pfx-vscl-s", "pfx-vscl-t", "pfx-vmscl-p", "pfx-vcmovf-s-1", "pfx-vcmovf-p-1",
+          "pfx-vcmovf-s-6", "pfx-vcmovf-p-6", "pfx-vcmovt-s-2", "pfx-vcmovt-s-3", "pfx-vcmovt-s-4",
+          "pfx-vcmovt-s-5", "pfx-vcmovf-s-2", "pfx-vcmovf-s-3", "pfx-vcmovf-s-4", "pfx-vcmovf-s-5",
+          "pfx-vcmovt-p-2", "pfx-vcmovt-p-3", "pfx-vcmovt-p-4", "pfx-vcmovt-p-5", "pfx-vcmovf-p-2",
+          "pfx-vcmovf-p-3", "pfx-vcmovf-p-4", "pfx-vcmovf-p-5", "pfx-vcmovt-t-2", "pfx-vcmovt-t-3",
+          "pfx-vcmovt-t-4", "pfx-vcmovt-t-5", "pfx-vcmovf-t-2", "pfx-vcmovf-t-3", "pfx-vcmovf-t-4",
+          "pfx-vcmovf-t-5", "vfpu-overlap-done"
+        ],
+        "measurement_note": "Measured by one 2026-12-31 (UTC) PSP-3000 launch (boot 521, XMB context) of commit e20d332368cc, case vfpu-overlap: 66 records including done, all PASS, acceptance-eligible. Fresh boot, PSPLink, firmware 6.60 with ARK 5.3.1. Branch result/out0 are taken with CC0 initially clear/set. mtvc-bvt-3/4/5 and mtv-bvt-3/4/5 gave 0/1. mtvc-bvt-6, mtvc-bvf-3 and mtv-bvf-3/4/5 gave 1/0. mtvc-bvf-4/5 gave 0/0, so neither identifies a CC read. The other 52 rows give the first opcode and 683 cells of four destination words and a register checksum, replayed in check_vfpu_overlap_measured. Done result 0, out0 65. Boot 520 matched byte for byte but its tree was dirty and it is ineligible.",
         "group": "cpu",
         "source": "tests/fixtures/psp_oracle/probe_hle_issues.c",
         "prx": "vfpu_overlap.prx",
@@ -4884,7 +4899,7 @@
           "pfx-vcmovt-t-4", "pfx-vcmovt-t-5", "pfx-vcmovf-t-2", "pfx-vcmovf-t-3", "pfx-vcmovf-t-4",
           "pfx-vcmovf-t-5", "vfpu-overlap-done"
         ],
-        "invariant": "Branch timing after mtvc and mtv, overlapping operands and narrow prefixes. Only the six-word control has an expected answer.",
+        "invariant": "Branch timing after mtvc and mtv, overlapping operands and narrow prefixes. The probe checks the six-word control. The native tests replay the other answers.",
         "issues": [326],
         "risk": "Low. Only thread registers, aligned buffers and the four words of the probe's own instruction slot. Logs go to host0.",
         "reset": "One PRX launch in menu context. PSPLink soft reset before the next launch."
@@ -12708,15 +12723,23 @@
       "diagnostic_case_ids": ["hle-mpeg-atrac"], "case_ids": ["control", "empty", "avc-au", "atrac-au", "rgb", "yuv", "audio", "csc", "copy", "hle-mpeg-atrac-done"]
     },
     {
-      "id": "PSP-HLE-314", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Compare three formats with misc-printf.",
+      "id": "PSP-HLE-314",
+      "status": "implemented",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#lookup-and-print-returns-6301",
+      "evidence_cases": ["control", "answer", "hle-printf-done"],
+      "measurement_note": "Measured by one 2026-12-31 (UTC) PSP-3000 launch (boot 523, XMB context) of commit e20d332368cc, case hle-printf: 3 records including done, all PASS, acceptance-eligible. Fresh boot, PSPLink, firmware 6.60 with ARK 5.3.1. sceKernelPrintf control 0. Answer result 3, outputs [0,3,4,0,0,0,0,0]. StdioForKernel printf (0xcab439df) returned 3 for \"nk\\n\", 4 for \"%d %s\\n\" with 7 and \"x\", and 0 for \"\". All three kuKernelCall statuses were 0. Done out0 2.",
       "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_printf.prx",
       "apis": ["printf", "sceKernelPrintf"], "issues": [6301],
       "diagnostic_case_ids": ["hle-printf"], "case_ids": ["control", "answer", "hle-printf-done"]
     },
     {
-      "id": "PSP-HLE-315", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Look up both NIDs without calling them.",
+      "id": "PSP-HLE-315",
+      "status": "implemented",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#lookup-and-print-returns-6301",
+      "evidence_cases": ["control", "answer", "hle-callback-nids-done"],
+      "measurement_note": "Measured by one 2026-12-31 (UTC) PSP-3000 launch (boot 522, XMB context) of commit e20d332368cc, case hle-callback-nids: 3 records including done, all PASS, acceptance-eligible. Fresh boot, PSPLink, firmware 6.60 with ARK 5.3.1. sceKernelPrintf control 0. Answer result 0, outputs [3,0,0,0,0,0,0,0]. Lookup masks for 0xe81caf8f, 0x9f9b46b9 and 0x0ed48fe2 in ThreadManForUser, ThreadManForKernel, SysMemUserForUser and LoadExecForUser. Only the control was found. Neither target was called. Done out0 2.",
       "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_callback_nids.prx",
       "apis": ["sctrlHENFindFunction"], "issues": [6301],
       "diagnostic_case_ids": ["hle-callback-nids"], "case_ids": ["control", "answer", "hle-callback-nids-done"]
@@ -12743,15 +12766,15 @@
       "diagnostic_case_ids": ["hle-atrac-end"], "case_ids": ["control", "answer", "hle-atrac-end-done"]
     },
     {
-      "id": "PSP-HLE-319", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Read both whole-cache returns.",
+      "id": "PSP-HLE-319", "status": "implemented", "hardware_evidence": "CAPTURED",
+      "evidence_note": "crash-prone. Tried 2026-12-31 on PSP-3000 boot 524, XMB, PSPLink, firmware 6.60 with ARK 5.3.1. The answer was FAIL and PSPLink stopped responding. Ineligible and unmeasured. Owner intervention required. Revised probe reads InvalidateAll and only looks up 0xd8779ac6.",
       "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_icache.prx",
-      "apis": ["sceKernelIcacheInvalidateAll", "sceKernelIcacheClearAll"], "issues": [6301],
+      "apis": ["sceKernelIcacheInvalidateAll", "sctrlHENFindFunction"], "issues": [6301],
       "diagnostic_case_ids": ["hle-icache"], "case_ids": ["control", "answer", "hle-icache-done"]
     },
     {
       "id": "PSP-HLE-320", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Invalidate one aligned line.",
+      "evidence_note": "crash-prone. Invalidate one aligned line only after checking the SDK stub. Owner present.",
       "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_icache_range.prx",
       "apis": ["sceKernelIcacheInvalidateRange"], "issues": [6301],
       "diagnostic_case_ids": ["hle-icache-range"], "case_ids": ["control", "answer", "hle-icache-range-done"]

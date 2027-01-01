@@ -5757,6 +5757,7 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-GE-TIME-001",
                 # The 2026-12-29 (UTC) vfpu-prefix-rest run of 66c2337765be (#326, boot 504, XMB context).
                 "PSP-VFPU-PREFIX-004",
+                "PSP-VFPU-OVERLAP-001", "PSP-HLE-315", "PSP-HLE-314",  # 2026-12-31, boots 521..523
                 # The 2026-12-28 (UTC) hle-mpeg-lifecycle run of c935766ddc4f (#6094, boot 470, game context).
                 "PSP-HLE-MPEG-LIFECYCLE-001",
                 # The 2026-12-28 (UTC) hle-mpeg-rest run of 84033a47936f (#302, boot 486, game context).
@@ -5875,6 +5876,7 @@ class PspDmacProbeTests(unittest.TestCase):
                 # 2026-12-26: hle-font-faults (a5d6c0abb, boot 408, game context): 25 records, then the
                 # console hung and needed a power cycle. Never run again.
                 "PSP-HLE-FONT-CALLS-002",
+                "PSP-HLE-319",  # Boot 524, FAIL and PSPLink stopped responding.
                 "PSP-HLE-PSMF-PLAYER-001",  # Boot 410 left four threads behind.
             },
         )
@@ -10810,7 +10812,7 @@ class HleIssuesProbeTests(unittest.TestCase):
         bridge = "LIBS += -lpspkubridge -lpspsystemctrl_user"
         self.assertEqual(re.findall(r"^LIBS \+= .*pspsystemctrl_user.*$", self.makefile,
                                     re.MULTILINE), [lookup, bridge, bridge])
-        self.assertIn("else ifeq ($(CASE),hle-callback-nids)\n" + lookup + "\n", self.makefile)
+        self.assertIn("else ifneq ($(filter hle-callback-nids hle-icache,$(CASE)),)\n" + lookup + "\n", self.makefile)
         self.assertIn("else ifeq ($(CASE),hle-printf)\n" + bridge + "\n", self.makefile)
         self.assertIn("LIBS += -lpspkubridge -lpspsystemctrl_user",
                       self._case_block("hle-issues-batch"))
@@ -14534,13 +14536,14 @@ class VfpuPrefixFormsProbeTests(unittest.TestCase):
                 self.assertIn(case, parse_golden.HLE_OBSERVATION_CASES)
 
     def test_overlap_stream(self) -> None:
-        # pspautotests a9b26db vbranch_hazard has gap six. Only that control has a known answer.
+        # pspautotests a9b26db vbranch_hazard has gap six. Only that control gates the probe.
         case = "vfpu-overlap"
         self.assertIn(case, tuple(CAMPAIGN_PROBE_CASES))
         spec, counts = CAMPAIGN_PROBE_CASES[case]
         row = self.rows[spec.test_id]
-        self.assertEqual(row["status"], "PLANNED")
-        self.assertEqual(row["hardware_evidence"], "NOT_RUN")
+        self.assertEqual(row["status"], "implemented")
+        self.assertEqual(row["hardware_evidence"], "MEASURED")
+        self.assertEqual(row["evidence_cases"], row["case_ids"])
         self.assertEqual(row["case_ids"], [*spec.semantic_cases, spec.terminal_case])
         self.assertNotIn(case, CAMPAIGN_QUEUE_CASES)
         self.assertEqual(_campaign_host0_log_path(Path("/scratch"), case).name, "vfpu_overlap_log.txt")
@@ -14563,7 +14566,16 @@ class VfpuPrefixFormsProbeTests(unittest.TestCase):
         self.assertIn("taken[0] == 1 && taken[1] == 0", section)
         self.assertIn("ok &= valid;", section)
         names = [name for name, *_ in branches]
-        for name, count, words in re.findall(r'\{"([\w-]+)", (\d+), \{([^}]+)\}\}', section):
+        measured = re.findall(r'\{"([\w-]+)", (\d+), \{([^}]+)\}\}', section)
+        native = (Path(__file__).resolve().parents[1] / "tests/native/vfpu_interp_selftest.c").read_text(encoding="utf-8")
+        replay = native.split("static int check_vfpu_overlap_measured(void) {", 1)[1].split("\n}", 1)[0]
+        rows = re.findall(r'\{"([\w-]+)", \{([^}]+)\}, (\d+), (ov_\w+)\}', replay)
+        tables = dict(re.findall(r'uint32_t (ov_\w+)\[\]\[5\] = \{([^;]+)\};', replay))
+        self.assertEqual([(name, count, words.split()) for name, words, count, _ in rows],
+                         [(name, count, words.split()) for name, count, words in measured])
+        for name, _, count, table in rows:
+            self.assertEqual(len(re.findall(r"0x[0-9a-f]{8}u", tables[table])), 5 * int(count), name)
+        for name, count, words in measured:
             names.append(name)
             codes = [int(w, 16) for w in re.findall(r"0x([0-9a-f]{8})u", words)]
             self.assertEqual(counts[name], 5 * int(count))
@@ -20105,6 +20117,86 @@ int main(int argc, char **argv) {
             self.assertEqual(bad.returncode, 1)
             self.assertIn("audio FAIL 1", bad.stdout)
 
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_lookup_masks_and_cache_imports(self) -> None:
+        # Run the probe's observe() with the three lookup results of boot 522,
+        # then with each SDK stub absent, unresolved and linked. Host checks
+        # establish the bookkeeping and call boundaries only.
+        root = Path(__file__).resolve().parents[1]
+        probe = probe_source(root / "tests/fixtures/psp_oracle/probe_hle_measure.c")
+        pending = probe.split("#ifdef HLE_PENDING\n/* #6301", 1)[1]
+        self.assertNotIn('MV_LIBRARY("cache"', pending)
+        self.assertIn('__asm__("sceKernelIcacheInvalidateAll")', pending)
+        self.assertIn('__asm__("sceKernelIcacheInvalidateRange")', pending)
+        observe = pending[pending.index("static int observe("):pending.index("static int pending_worker(")]
+        source = r"""
+#include <stdint.h>
+#include <string.h>
+#include <assert.h>
+#define HLE_SENTINEL 0xa5a5a5a5u
+static int calls, link, hits, lookups;
+static void hle_step(const char *name) { (void)name; }
+static int invalidate_all(void) { calls++; return 17; }
+static int invalidate(const void *p, unsigned size) {
+    assert(p && !((uintptr_t)p & 63) && size == 64);
+    calls++;
+    return 19;
+}
+static unsigned mv_linked(const void *fn, uint32_t nid) {
+    assert(PSP_ORACLE_CASE == 319 ? (fn == invalidate_all && nid == 0x920f104a)
+                                  : (fn == invalidate && nid == 0xc2df770e));
+    return link;
+}
+static int sctrlHENFindFunction(const char *module, const char *lib, uint32_t nid) {
+    if (PSP_ORACLE_CASE == 319) {
+        assert(!strcmp(module, "sceSystemMemoryManager") && !strcmp(lib, "UtilsForUser") && nid == 0xd8779ac6);
+        lookups++;
+        return hits;
+    }
+    const char *names[] = {"ThreadManForUser", "ThreadManForKernel", "SysMemUserForUser", "LoadExecForUser"};
+    const char *modules[] = {"sceThreadManager", "sceThreadManager", "sceSystemMemoryManager", "sceLoadExec"};
+    const uint32_t ids[] = {0xe81caf8f, 0x9f9b46b9, 0x0ed48fe2};
+    assert(lookups < 12 && !strcmp(lib, names[lookups % 4]) && !strcmp(module, modules[lookups % 4]));
+    assert(nid == ids[lookups / 4]);
+    return hits & (1 << lookups++);
+}
+""" + observe + r"""
+int main(void) {
+    if (PSP_ORACLE_CASE == 315) {
+        const uint32_t measured[8] = {3,0,0,0,0,0,0,0};
+        uint32_t answer[8] = {0};
+        hits = 3;
+        assert(observe(answer) && lookups == 12 && !memcmp(answer, measured, sizeof answer));
+        for (int bit = 0; bit < 12; bit++) {
+            uint32_t w[8] = {0};
+            lookups = 0;
+            hits = 1 << bit;
+            assert(observe(w) == (bit == 0));
+            for (int j = 0; j < 3; j++) assert(w[j] == ((hits >> (4*j)) & 15));
+        }
+        return 0;
+    }
+    for (link = 0; link <= 2; link++) for (hits = 0; hits <= 1; hits++) {
+        uint32_t w[8] = {0};
+        calls = lookups = 0;
+        assert(observe(w) == (link == 1));
+        assert(w[0] == link && calls == (link == 1));
+        assert(w[1] == (link == 1 ? (PSP_ORACLE_CASE == 319 ? 17 : 19) : HLE_SENTINEL));
+        if (PSP_ORACLE_CASE == 319) {
+            assert(w[2] == HLE_SENTINEL && lookups == (link == 1));
+            assert(w[3] == (link == 1 && hits));
+        }
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "observe.exe"
+            for case in (315, 319, 320):
+                with self.subTest(case=case):
+                    subprocess.run(["gcc", f"-DPSP_ORACLE_CASE={case}", "-x", "c", "-", "-o", exe],
+                                   input=source, text=True, check=True)
+                    subprocess.run([exe], check=True)
+
     def test_single_launch_contracts(self) -> None:
         root = Path(__file__).resolve().parents[1]
         fixture = root / "tests/fixtures/psp_oracle"
@@ -20117,9 +20209,14 @@ int main(int argc, char **argv) {
             case, = row["diagnostic_case_ids"]
             with self.subTest(case=case):
                 self.assertIn(f"else ifeq ($(CASE),{case})\nCASE_ID = {number}\n", make)
-                self.assertEqual(row["status"], "PLANNED")
-                self.assertEqual(row["hardware_evidence"], "NOT_RUN")
-                self.assertEqual("crash-prone" in row["evidence_note"], number >= 324)
+                status = {314: "MEASURED", 315: "MEASURED", 319: "CAPTURED"}.get(number, "NOT_RUN")
+                self.assertEqual(row["status"], "PLANNED" if status == "NOT_RUN" else "implemented")
+                self.assertEqual(row["hardware_evidence"], status)
+                if status == "MEASURED":
+                    self.assertEqual(row["evidence_cases"], row["case_ids"])
+                else:
+                    self.assertNotIn("evidence_cases", row)
+                    self.assertEqual("crash-prone" in row["evidence_note"], number in (319, 320) or number >= 324)
                 self.assertNotIn(case, CAMPAIGN_QUEUE_CASES)
                 self.assertEqual(_campaign_completeness_contract(case), "strict-golden-sequence")
                 spec, counts = CAMPAIGN_PROBE_CASES[case]
@@ -26927,7 +27024,11 @@ class Record20261015Tests(unittest.TestCase):
             ("vfpu-prefix-forms", "PSP-VFPU-PREFIX-002", "MEASURED"),
             ("vfpu-prefix-widths", "PSP-VFPU-PREFIX-003", "MEASURED"),
             ("vfpu-prefix-rest", "PSP-VFPU-PREFIX-004", "MEASURED"),
-            ("vfpu-overlap", "PSP-VFPU-OVERLAP-001", "NOT_RUN"),
+            ("vfpu-overlap", "PSP-VFPU-OVERLAP-001", "MEASURED"),
+            ("hle-printf", "PSP-HLE-314", "MEASURED"),
+            ("hle-callback-nids", "PSP-HLE-315", "MEASURED"),
+            ("hle-icache", "PSP-HLE-319", "CAPTURED"),
+            ("hle-icache-range", "PSP-HLE-320", "NOT_RUN"),
             ("hle-savedata-nodata", "PSP-HLE-SAVEDATA-NODATA-001", "CAPTURED"),
             ("sas-adsr", "PSP-SAS-002", "MEASURED"),
             ("sas-mix", "PSP-SAS-003", "MEASURED"),

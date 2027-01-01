@@ -162,15 +162,11 @@ static int guest_printf_to_log(CpuState *s) {
 static uint32_t h_KernelPrintf(CpuState *s) {
     return guest_printf_to_log(s) < 0 ? hle_note_error("sceKernelPrintf format", A0, SCE_KERNEL_ERROR_ILLEGAL_ADDR) : 0u;
 }
-/* The kernel's own printf returns the length here; no PSP was asked for this one. */
+/* PSP-HLE-314: StdioForKernel printf returned 3, 4 and 0 for the same
+ * three formats as misc-printf. Bad formats remain unmeasured. */
 static uint32_t h_KernelStdioPrintf(CpuState *s) {
     const int written = guest_printf_to_log(s);
     if (written < 0) return hle_note_error("printf format", A0, SCE_KERNEL_ERROR_ILLEGAL_ADDR);
-    static int noted;
-    if (!noted) {
-        noted = 1;
-        fprintf(stderr, "HLE: printf (0xcab439df) returns the text length here. Its PSP result is unknown.\n");
-    }
     return (uint32_t)written;
 }
 

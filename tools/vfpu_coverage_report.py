@@ -127,8 +127,23 @@ OVERLAP_RECORDED_WORDS = (
     0x65008080, 0xF2848001, 0xF2848000, 0xF2848004, 0xF2848081, 0xF2848080, 0xF2848084, 0x66848001, 0x66848000,
     0x66848004,
 )
+#: PSP-VFPU-OVERLAP-001, s_ov_rows in probe order.
+CASE_309_WORDS = (
+    0xD0100080, 0xD0102180, 0xD0102081, 0xD0108000, 0xD010C000, 0xD0108040, 0xD010A200, 0xD010A002,
+    0x63840080, 0x63840084, 0x63842180, 0x63842081, 0x63A10480, 0x63A00481, 0x63848000, 0x63848004,
+    0x6384C000, 0x63848040, 0x63C08400, 0x63808440, 0x6384A200, 0x6384A002, 0x63A28400, 0x63A08402,
+    0xF0840000, 0xF0840004, 0xF0840001, 0xF0A10400, 0xF1040080, 0xF1040084, 0xF1040081, 0xF1040082,
+    0xF1210480, 0xF1200481, 0xF1848000, 0xF1848004, 0xF1848001, 0xF1848002, 0xF1848003, 0xF1A18400,
+    0xF1A08401, 0xF2A18480, 0xF2A08481, 0xF2A28480, 0xF2A38480, 0x60840008, 0x60848008, 0x64040008,
+    0x64040088, 0x63840088, 0xD0000008, 0xD0040008, 0xD0040088, 0xD0050008, 0x6D040008, 0x6D840088,
+    0x6F840008, 0x6E840088, 0x65040008, 0x65048008, 0xF2040088, 0xD2A90008, 0xD2A90088, 0xD2AE0008,
+    0xD2AE0088, 0xD2A20008, 0xD2A30008, 0xD2A40008, 0xD2A50008, 0xD2AA0008, 0xD2AB0008, 0xD2AC0008,
+    0xD2AD0008, 0xD2A20088, 0xD2A30088, 0xD2A40088, 0xD2A50088, 0xD2AA0088, 0xD2AB0088, 0xD2AC0088,
+    0xD2AD0088, 0xD2A28008, 0xD2A38008, 0xD2A48008, 0xD2A58008, 0xD2AA8008, 0xD2AB8008, 0xD2AC8008,
+    0xD2AD8008,
+)
 #: Every word above. tools/vfpu_overlap_diff_gen.py and tools/vfpu_fuzz_gen.py run them all.
-PREFIX_REST = tuple(dict.fromkeys(RULE_WORDS + REST_RECORDED_WORDS + OVERLAP_RECORDED_WORDS))
+PREFIX_REST = tuple(dict.fromkeys(RULE_WORDS + REST_RECORDED_WORDS + OVERLAP_RECORDED_WORDS + CASE_309_WORDS))
 
 
 @lru_cache(maxsize=1)
@@ -740,12 +755,14 @@ def _measured_selftests(word: int, op: int, size: object) -> list[str]:
          and size in {1, 4})
             or (op, sub3, size) in {(0x18, 7, 1), (0x19, 2, 4)}):
         tests.append("vfpu-interp-selftest:check_vfpu_basic_arith_measured")
-    # A form whose destination lies over an operand has a row of its own, so these three are
+    # A form whose destination lies over an operand has a row of its own, so these are
     # credited by word, not by form and width.
     if word in wide_dot_words():
         tests.append("vfpu-interp-selftest:check_vfpu_wide_dot_measured")
     if word in REST_RECORDED_WORDS:
         tests.append("vfpu-interp-selftest:check_vfpu_prefix_rest_measured")
+    if word in CASE_309_WORDS:
+        tests.append("vfpu-interp-selftest:check_vfpu_overlap_measured")
     if word in OVERLAP_RECORDED_WORDS:
         tests.append("vfpu-interp-selftest:check_vfpu_overlap_cells_measured")
     # vcrs.t and vocp.s/.q (PSP-VFPU-WIDEROPS-001); vocp at .p/.t was not measured.
