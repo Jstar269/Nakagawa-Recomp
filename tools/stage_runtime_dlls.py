@@ -504,13 +504,7 @@ def _stage_locked(
                 )
             if not destination.is_file() or (refresh and not _files_equal(source, destination)):
                 try:
-                    with tempfile.NamedTemporaryFile(dir=target_dir, suffix=".tmp", delete=False) as temp:
-                        pending = Path(temp.name)
-                    try:
-                        shutil.copyfile(source, pending)
-                        pending.replace(destination)
-                    finally:
-                        pending.unlink(missing_ok=True)
+                    package_notices.copy_runtime_library(source, destination)
                 except OSError as exc:
                     raise StageError(
                         f"RUNTIME_DLL_STAGE_FAILED: {source.name} -> {destination}: {exc}"
@@ -824,7 +818,7 @@ def stage_linux_runtime_libraries(
             )
         if not destination.is_file() or not _files_equal(source, destination):
             try:
-                shutil.copyfile(source, destination)
+                package_notices.copy_runtime_library(source, destination)
             except OSError as exc:
                 raise StageError(f"RUNTIME_LIBRARY_STAGE_FAILED: {name} -> {destination}: {exc}") from exc
         staged.add(name)

@@ -42,6 +42,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import stat
 import subprocess
@@ -215,6 +216,25 @@ class HistoryFindings(GateResult):
     """A completed scan found sensitive history."""
 
 
+# Git reports full SHA-1 or SHA-256 ids. HistoryFinding.to_dict shortens them.
+_GIT_ID = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
+_REF_ROW = re.compile(rf"{_GIT_ID} (?:commit|tree|blob|tag)\trefs/[^\x00-\x20\x7f]+")
+
+
+def _history_finding(row: object) -> bool:
+    return (isinstance(row, dict)
+            and all(isinstance(row.get(key), str) and row[key].strip()
+                    for key in ("category", "code", "commit", "path", "detail"))
+            and re.fullmatch(r"(?:blob:)?[0-9a-f]{12}", row["commit"]) is not None)
+
+
+def _large_blob(row: object) -> bool:
+    return (isinstance(row, dict) and isinstance(row.get("sha"), str)
+            and re.fullmatch(_GIT_ID, row["sha"]) is not None
+            and type(row.get("size")) is int and row["size"] >= 500 * 1024
+            and isinstance(row.get("path"), str) and bool(row["path"].strip()))
+
+
 def history_audit_gate_result(data: dict) -> GateResult:
     """Map a ``history_audit --json`` report to the publication-gate verdict.
 
@@ -241,19 +261,26 @@ def history_audit_gate_result(data: dict) -> GateResult:
     large_count = summary.get("large_blobs_over_500kb")
     if (not isinstance(baseline, dict)
             or not isinstance(baseline.get("git_commit_main"), str)
+            or not re.fullmatch(rf"{_GIT_ID}|unknown", baseline["git_commit_main"])
             or type(baseline.get("total_refs")) is not int or baseline["total_refs"] < 0
             or not isinstance(baseline.get("ref_sample"), list)
             or len(baseline["ref_sample"]) != min(15, baseline["total_refs"])
+            or any(not isinstance(ref, str) or not _REF_ROW.fullmatch(ref) for ref in baseline["ref_sample"])
             or any(type(baseline.get(key)) is not int or baseline[key] <= 0
                    for key in ("total_commits", "total_objects"))):
         return GateResult("Full-History Audit", False, "history_audit report has an incomplete baseline")
     if (not isinstance(reviewed, list) or type(summary.get("reviewed_findings")) is not int
             or len(reviewed) != summary["reviewed_findings"]
+            or any(not _history_finding(row) or not isinstance(row.get("reason"), str)
+                   or not row["reason"].strip() for row in reviewed)
             or not isinstance(large, list) or type(large_count) is not int or len(large) != min(10, large_count)
+            or baseline["total_commits"] + large_count > baseline["total_objects"]
+            or not all(map(_large_blob, large))
+            or len({row["sha"] for row in large}) != len(large)
+            or large != sorted(large, key=lambda row: row["size"], reverse=True)
             or data.get("status") != ("FAIL" if total else "OK")
             or not isinstance(findings, list) or len(findings) != total
-            or any(not isinstance(row, dict) or not all(isinstance(row.get(key), str) and row[key]
-                       for key in ("category", "code", "commit", "path", "detail")) for row in findings)
+            or not all(map(_history_finding, findings))
             or dict(Counter(row["category"] for row in findings)) != categories):
         return GateResult("Full-History Audit", False, "history_audit report is incomplete or inconsistent")
     definite = categories.get("DEFINITE_SECRET", 0)

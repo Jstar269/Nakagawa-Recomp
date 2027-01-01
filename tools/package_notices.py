@@ -21,6 +21,7 @@ import os
 from functools import lru_cache, wraps
 from pathlib import Path
 import re
+import secrets
 import shutil
 import struct
 import subprocess
@@ -1168,6 +1169,19 @@ def _sole_writer(package_dir: Path) -> Iterator[None]:
         release()
 
 
+def copy_runtime_library(source: Path, destination: Path) -> None:
+    """Publish a whole library with the same permissions as a fresh copyfile."""
+    pending = destination.with_name(f".{destination.name}.{secrets.token_hex(8)}.tmp")
+    # Exclusive creation respects the umask. NamedTemporaryFile would force 0600.
+    with pending.open("xb"):
+        pass
+    try:
+        shutil.copyfile(source, pending)
+        pending.replace(destination)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
 _Options = ParamSpec("_Options")
 _Result = TypeVar("_Result")
 
@@ -1312,7 +1326,7 @@ def _generate_package_notices_locked(
                         if not dst.is_file():
                             src = bin_dir / imp
                             if src.is_file():
-                                shutil.copyfile(src, dst)
+                                copy_runtime_library(src, dst)
                                 binaries.append(dst)
 
     binaries = sorted(set(binaries), key=lambda p: p.name.lower())

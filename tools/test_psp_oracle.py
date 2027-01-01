@@ -1101,18 +1101,21 @@ class NewProbeResultParserTests(unittest.TestCase):
         short = padded.replace("out4=0x00000010", "out4=0x0000001", 1)
         self.assertFalse(_campaign_stream_complete(short, "dma-size-matrix"))
 
-    def test_dma_and_model_readers_accept_one_to_sixteen_digits(self) -> None:
+    def test_dma_and_model_results_are_padded_or_unpadded_words(self) -> None:
+        # No retained psp_oracle_captures file needs this. The legacy fixtures are
+        # dmac_matrix_stream, dmac_matrix_cell_stream and SimulatedPsplinkTransport's
+        # model-profile (PSP-SYSTEM-001 in docs/HARDWARE_ORACLE.md). probe.c pads words.
         matrix = dmac_matrix_stream()
         model = matrix.splitlines()[0] + "\n" + (
             "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-SYSTEM-001 case_id=model-profile "
             "status=PASS result=0x3 out0=0x3 out1=0x06060110 out2=0xde\n")
         for case, body in (("dma-size-matrix", matrix), ("model-profile", model)):
-            for width in (0, 1, 8, 16, 17):
-                with self.subTest(case=case, width=width):
-                    value = "0" if case == "dma-size-matrix" else "3"
-                    digits = value.zfill(width) if width else ""
-                    text = body.replace("result=0x" + value, "result=0x" + digits, 1)
-                    if width in (0, 17):
+            valid = ("0", "3", "1234567", "00000003", "FFFFFFFF")
+            for digits in (*valid, "", "03", "0000000", "123456789", "123456789abcdef0", "1" * 17):
+                with self.subTest(case=case, digits=digits):
+                    text = re.sub(r"result=0x[03]", "result=0x" + digits, body, count=1)
+                    self.assertEqual(_campaign_stream_complete(text, case), digits in valid)
+                    if digits not in valid:
                         with self.assertRaises(ProtocolError):
                             run_psplink._parse_campaign_records(text, case)
                     else:

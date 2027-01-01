@@ -4545,9 +4545,12 @@ class PublicExportJobTests(unittest.TestCase):
             self.skipTest(reason)
         script = _step_script(_named_step("\n".join(self.blocks["public_export"]), self.EXPORT_STEP))
         passed = "[ALL GATES PASSED] Public-export gates verified.\n"
+        reason = ("no externally trusted provenance ledger supplied via --provenance-ledger; the candidate's "
+                  "own ledger cannot attest its own provenance, so attestation claims are unverified and the "
+                  "audit cannot clear them (the release flow must supply the trusted ledger)")
         refusal = (passed + "[START] Public export\n[START] Candidate-Tree Audit\n"
                    "[FAIL] Candidate-Tree Audit elapsed=1.20s: PROVENANCE_UNVERIFIED: "
-                   "assets/public_provenance_ledger.json: no externally trusted provenance ledger supplied\n"
+                   f"assets/public_provenance_ledger.json: {reason}\n"
                    "publication audit: FAIL (1 findings across 10 candidate files, candidate content)\n"
                    "ERROR: exported candidate failed the candidate-tree public audit before promotion.\n")
         end = "[END] Public export elapsed=2.50s"
@@ -4563,6 +4566,10 @@ class PublicExportJobTests(unittest.TestCase):
             (refused.replace("[START] Candidate", "ERROR: failed export\n[START] Candidate"), 1, 0, False),
             (refused + "\n[FAIL] Later error", 1, 0, False),
             (refused.replace("1 findings", "2 findings"), 1, 0, False),
+            (refused.replace(reason, "candidate audit interrupted"), 1, 0, False),
+            (refused.replace("ledger.json", "ledgerXjson"), 1, 0, False),
+            (refused.replace("10 candidate", "0 candidate"), 1, 0, False),
+            (refused.replace("[START] Public export\n", ""), 1, 0, False),
             (refused.replace("[FAIL] Candidate-Tree", "[FAIL] Other"), 1, 0, False),
             ("[FAIL] Publication Audit\n" + refused, 1, 0, False),
             ("PROVENANCE_UNVERIFIED\n" + passed + "other error", 1, 0, False),

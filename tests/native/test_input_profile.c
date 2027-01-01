@@ -4386,6 +4386,13 @@ static void test_pad_mappings_replace(void) {
     assert(nk_platform_set_app_data_dir_override(unused));
     assert(nk_pad_mappings_path(text, sizeof(text)) == NK_OK);
     assert(!nk_platform_dir_exists(unused));
+    const char *mapping = GUID_A ",Pad,a:b0,platform:Linux,";
+    assert(nk_pad_mappings_save(text, mapping, diag, sizeof(diag)) == NK_OK);
+    assert(load_mappings(text, &fake, log, sizeof(log)) == 1);
+    assert(strcmp(fake.lines[0], mapping) == 0);
+    assert(nk_remove_utf8(text) == 0);
+    assert(nk_platform_remove_empty_dir(SR_SELFTEST_BUILD_ROOT "/input-path-probe/config"));
+    assert(nk_platform_remove_empty_dir(unused));
     assert(nk_platform_set_app_data_dir_override(NULL));
 }
 

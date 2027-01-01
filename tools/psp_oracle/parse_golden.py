@@ -5480,6 +5480,7 @@ def parse_ge_exact_output(text: str, *, require_complete: bool = True) -> Sequen
 # probe.c writes 0x%08x. Older fixtures use unpadded DMA outputs, or an
 # unpadded model ordinal and clock. The firmware word is always padded.
 _CAMPAIGN_WORD_HEX_RE = re.compile(r"^0x[0-9a-fA-F]{8}$")
+_UNPADDED_WORD_RE = re.compile(r"0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,7})")
 
 
 def validate_campaign_words(records: Iterable[TestResult], *, legacy_outputs: tuple[str, ...] = ()) -> None:
@@ -5488,9 +5489,10 @@ def validate_campaign_words(records: Iterable[TestResult], *, legacy_outputs: tu
         short: tuple[str, ...] = ()
         if legacy_outputs:
             values = dict(record.values)
-            if all(re.fullmatch(r"0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,7})", values.get(key, ""))
-                   for key in legacy_outputs):
-                short = ("result", *legacy_outputs)
+            if all(_UNPADDED_WORD_RE.fullmatch(values.get(key, "")) for key in legacy_outputs):
+                short = legacy_outputs
+                if _UNPADDED_WORD_RE.fullmatch(values.get("result", "")):
+                    short = ("result", *short)
         for name, value in record.values:
             if name in short:
                 continue

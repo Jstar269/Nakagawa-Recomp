@@ -556,14 +556,19 @@ jobs:
             exit 1
           fi
           # Only a finished export with the candidate audit's single refusal counts.
-          if ! tail -n 5 <<<"$audit" | awk '
+          refusal="PROVENANCE_UNVERIFIED: assets/public_provenance_ledger.json: "
+          refusal+="no externally trusted provenance ledger supplied via --provenance-ledger; the candidate's "
+          refusal+="own ledger cannot attest its own provenance, so attestation claims are unverified and the "
+          refusal+="audit cannot clear them (the release flow must supply the trusted ledger)"
+          if ! tail -n 5 <<<"$audit" | awk -v refusal="$refusal" '
             NR == 1 && $0 == "[START] Candidate-Tree Audit" { ok++ }
-            NR == 2 && /^\[FAIL\] Candidate-Tree Audit elapsed=[0-9]+\.[0-9]+s: PROVENANCE_UNVERIFIED: assets\/public_provenance_ledger.json: / { ok++ }
-            NR == 3 && /^publication audit: FAIL \(1 findings across [0-9]+ candidate files, candidate content\)$/ { ok++ }
+            NR == 2 && sub(/^\[FAIL\] Candidate-Tree Audit elapsed=[0-9]+\.[0-9]+s: /, "") && $0 == refusal { ok++ }
+            NR == 3 && /^publication audit: FAIL \(1 findings across [1-9][0-9]* candidate files, candidate content\)$/ { ok++ }
             NR == 4 && /^ERROR: exported candidate failed the candidate-tree public audit before promotion/ { ok++ }
             NR == 5 && /^\[END\] Public export elapsed=[0-9]+\.[0-9]+s$/ { ok++ }
             END { exit ok != 5 }
-          ' || [ "$(grep -Ec '^(\[FAIL\]|ERROR:) ' <<<"$audit")" -ne 2 ]; then
+          ' || [ "$(head -n 1 <<<"$audit")" != "[START] Public export" ] ||
+               [ "$(grep -Ec '^(\[FAIL\]|ERROR:) ' <<<"$audit")" -ne 2 ]; then
             echo "export failed for a reason other than the named fail-closed candidate audit" >&2
             exit 1
           fi

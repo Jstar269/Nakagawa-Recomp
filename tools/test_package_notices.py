@@ -41,6 +41,22 @@ class TestPackageNotices(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmpdir.cleanup()
 
+    def test_failed_import_copy_leaves_no_partial_dll(self) -> None:
+        name = "libgcc_s_seh-1.dll"
+        (self.pkg_dir / "player.exe").write_bytes(synthetic_pe(name))
+        toolchain = self.pkg_dir / "toolchain"
+        (toolchain / "bin").mkdir(parents=True)
+        (toolchain / "bin" / name).write_bytes(synthetic_pe())
+
+        def interrupt(source, destination):
+            Path(destination).write_bytes(b"MZ")
+            raise OSError("interrupted import")
+
+        with mock.patch.object(shutil, "copyfile", interrupt), self.assertRaisesRegex(OSError, "interrupted import"):
+            package_notices.generate_package_notices(self.pkg_dir, toolchain_root=toolchain)
+        self.assertFalse((self.pkg_dir / name).exists())
+        self.assertEqual(list(self.pkg_dir.glob("*.tmp")), [])
+
     def test_packaging_fails_when_bundled_binary_lacks_license_record(self) -> None:
         """Gate: packaging fails with named error when any bundled binary lacks a license record."""
         # Create a synthetic package with a dummy unlicensed DLL
@@ -1816,9 +1832,14 @@ class TwoStagingStepsTests(unittest.TestCase):
         writer.kill()
         writer.communicate(timeout=30)
         self.assertNotEqual(writer.returncode, 0)
+        if os.name == "posix":
+            self.addCleanup(os.umask, os.umask(0o022))
         self._ends_well(self._start(package, marks, "retry"), "default staging after a killed writer")
+        reference = package / "normal-copy"
+        shutil.copyfile(self.dlls / "SDL3.dll", reference)
         for name in ("SDL3_ttf.dll", "SDL3.dll"):
             self.assertEqual((package / name).read_bytes(), (self.dlls / name).read_bytes())
+            self.assertEqual((package / name).stat().st_mode, reference.stat().st_mode)
 
     def test_two_steps_on_one_folder_both_end_well(self) -> None:
         alone = self._alone()

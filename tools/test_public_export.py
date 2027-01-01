@@ -292,12 +292,30 @@ class TestPublicExport(unittest.TestCase):
 
     def test_only_completed_source_history_findings_are_informational(self):
         with tempfile.TemporaryDirectory() as tmp:
+            _init_synthetic_repo(Path(tmp), sensitive=False)
+            clean = history_audit.generate_full_history_audit_report(Path(tmp))
+        with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _init_synthetic_repo(root, sensitive=True)
+            (root / "large.txt").write_bytes(b"x" * (500 * 1024))
+            _git(["add", "large.txt"], root)
+            _git(["commit", "-qm", "large blob"], root)
             report = history_audit.generate_full_history_audit_report(root)
+        blob = report["large_blobs"][0]
         good = build_public_export.GateResult("other", True, "checked")
         for rc, body, expected in (
-            (1, report, 0), (2, None, 1), (-9, None, 1), (0, {}, 1),
+            (0, clean, 0), (1, report, 0), (2, None, 1), (-9, None, 1), (0, {}, 1),
+            (1, dict(report, baseline=dict(report["baseline"], total_commits=50, total_objects=1)), 1),
+            (1, dict(report, baseline=dict(report["baseline"], git_commit_main="")), 1),
+            (1, dict(report, baseline=dict(report["baseline"], ref_sample=[None])), 1),
+            (1, dict(report, baseline=dict(report["baseline"], ref_sample=["broken"])), 1),
+            (1, dict(report, findings=[dict(report["findings"][0], commit="broken")]), 1),
+            (1, dict(report, reviewed_findings=[None], summary=dict(report["summary"], reviewed_findings=1)), 1),
+            (1, dict(report, reviewed_findings=report["findings"],
+                     summary=dict(report["summary"], reviewed_findings=len(report["findings"]))), 1),
+            (1, dict(report, large_blobs=[None]), 1),
+            (1, dict(report, large_blobs=[dict(blob, size=blob["size"] - 1)]), 1),
+            (1, dict(report, baseline=dict(report["baseline"], total_objects=report["baseline"]["total_commits"])), 1),
             (1, dict(report, reviewed_findings=None), 1), (1, dict(report, large_blobs=None), 1),
             (1, dict(report, baseline={"total_commits": 1, "total_objects": 1}), 1),
             (1, {"summary": report["summary"]}, 1), (1, dict(report, findings=[]), 1),
