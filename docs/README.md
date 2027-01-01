@@ -15,6 +15,8 @@ Start here if you want to play or try the project rather than change it:
 - [`../README.md`](../README.md): what the project is, the download and the quick start.
 - [`FIRST_GAME.md`](FIRST_GAME.md): your first game on Windows, from the download to your saves.
 - [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md): playing a game you own.
+- [`FAQ.md`](FAQ.md): short answers to common questions.
+- [`GLOSSARY.md`](GLOSSARY.md): what the words mean.
 - [`COMPATIBILITY.md`](COMPATIBILITY.md): which games work.
 - [`RELEASE_NOTES_v0.1.0.md`](RELEASE_NOTES_v0.1.0.md): what the current release does, and how to check the download.
 - [`SETUP.md`](SETUP.md#windows-host-pitfalls): troubleshooting on Windows.
@@ -234,6 +236,8 @@ Every substantial document carries one status.
 | `SETUP.md` | CURRENT | Supported toolchain; declared authority for setup claims, including the optional local symbol reference (`FindSymbol`) |
 | `FIRST_GAME.md` | CURRENT | User guide: your first game on Windows, from the download to your saves |
 | `YOUR_OWN_GAMES.md` | CURRENT | User guide: own-game input, unencrypted files, ownership and current limits |
+| `FAQ.md` | CURRENT | User guide: short answers for players, each linked to the document with the details |
+| `GLOSSARY.md` | CURRENT | Plain meanings of the words in the player, the issues and the documentation |
 | `COMPATIBILITY.md` | CURRENT | Per-title and subsystem compatibility states and semantic boundaries |
 | `STATUS.md` | CURRENT | Project status summary: live work areas, execution-contract state and evidence boundary; live GitHub Issues win |
 | `SMOKE_TEST.md` | CURRENT | Numbered pass/fail release smoke test for the native player |
