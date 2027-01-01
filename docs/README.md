@@ -142,8 +142,8 @@ a target and what isn't built yet.
   guide for each release. Creating a tag or release needs the maintainer's
   explicit authorization in the current turn (`AGENTS.md` section 3).
 - [`RELEASE_NOTES_v0.1.0.md`](RELEASE_NOTES_v0.1.0.md) — the first full release and how to check the download.
-- [`RELEASE_EVIDENCE_v0.1.0.md`](RELEASE_EVIDENCE_v0.1.0.md) — an unfilled DRAFT form for the evidence the v0.1.0
-  release must publish (files tested, computer, route, measured quantities); it claims no result.
+- [`RELEASE_EVIDENCE_v0.1.0.md`](RELEASE_EVIDENCE_v0.1.0.md) — a DRAFT form for v0.1.0 test evidence (files
+  tested, computer, route, measured quantities). The release came out with it unfilled; it claims no result.
 - [`RELEASE_NOTES_v0.0.4.md`](RELEASE_NOTES_v0.0.4.md) — the notes of the
   v0.0.4 release, kept as released.
 - [`RELEASE_NOTES_v0.0.3.md`](RELEASE_NOTES_v0.0.3.md) — the notes of the
@@ -281,7 +281,7 @@ Every substantial document carries one status.
 | `NATIVE_PLAYER_IMPLEMENTATION_PROGRESS.md` | CURRENT | Native player implementation narrative and launch-path evidence; per-capability status is maintained in `NATIVE_UI_REGRESSION_MATRIX.md` |
 | `PREVIEW_RELEASE.md` | CURRENT | Release scope and qualification guide; tags and releases are maintainer-only |
 | `RELEASE_NOTES_v0.1.0.md` | CURRENT | Notes of the v0.1.0 release |
-| `RELEASE_EVIDENCE_v0.1.0.md` | DRAFT | Unfilled form for the v0.1.0 release evidence; claims no result |
+| `RELEASE_EVIDENCE_v0.1.0.md` | DRAFT | Form for v0.1.0 release evidence, left unfilled at the release; claims no result |
 | `RELEASE_NOTES_v0.0.4.md` | HISTORICAL | Notes of the v0.0.4 release, kept as released |
 | `RELEASE_NOTES_v0.0.3.md` | HISTORICAL | Notes of the v0.0.3 release, kept as released |
 | `RELEASE_NOTES_v0.0.2.md` | HISTORICAL | Notes of the v0.0.2 release, kept as released |
