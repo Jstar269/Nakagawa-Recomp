@@ -68593,13 +68593,17 @@ static int run_player_state_test(int argc, char **argv) {
         assert(s_app2->settings.resolution_scale == 1);
         assert(strstr(s_app2->settings_notice, "Unsupported settings schema version") != NULL);
 
-        /* A legacy persisted 8x preset is refused at load: the GPU rasterizer
-           caps at 4x, so it falls back to the default instead of pretending. */
-        write_text_file(test_settings_path,
-                        "{\"schema_version\": 1, \"resolution_scale\": 8}");
-        assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
-        assert(s_app2->settings.resolution_scale == 1);
-        assert(s_app2->settings_notice[0] == '\0');
+        /* 8x is the largest scale (#6385). One that the row does not offer, between two of them or past the last,
+           falls back to the default instead of pretending. */
+        static const struct { int stored, used; } k_stored[] = {{8, 8}, {4, 4}, {5, 1}, {7, 1}, {9, 1}, {16, 1}, {-8, 1}};
+        for (size_t i = 0; i < sizeof(k_stored) / sizeof(k_stored[0]); i++) {
+            char stored[80];
+            snprintf(stored, sizeof(stored), "{\"schema_version\": 1, \"resolution_scale\": %d}", k_stored[i].stored);
+            write_text_file(test_settings_path, stored);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(s_app2->settings.resolution_scale == k_stored[i].used);
+            assert(s_app2->settings_notice[0] == '\0');
+        }
 
         /* Scaling is read by name; a file without it, a number or an unknown name keeps sharp. */
         assert(s_app2->settings.present_scaling == NK_PRESENT_SCALING_SHARP);
