@@ -24150,6 +24150,7 @@ static void test_save_copy_failure_names_its_check(void) {
         {"param-sfo", "no PARAM.SFO", "param-sfo"},
         {"too-large", "more than Nakagawa can copy", "too-large"},
         {"file-name", "has a name Nakagawa can't use", "file-name"},
+        {"file-size", "Each file must be smaller than 4 GiB", "file-size"},
         {"changed", "wasn't complete", "changed"},
         {"storage", "free space", "storage"},
         {"busy", "earlier copy", "busy"},
@@ -26440,7 +26441,7 @@ static void test_add_exdata(void) {
         assert(!fclose(large));
         assert(player_app_add_save(s.app, 0, pick, false, false, "20261105-110000", NULL, 0, error,
                                    sizeof error) == PLAYER_SAVES_FAILED);
-        assert(strstr(error, NK_UI_EN_ADAPTER_EXDATA_SIZE));    /* its size, not "could not be read" */
+        assert(strstr(error, NK_UI_EN_ADAPTER_EXDATA_FILE));    /* exactly 4 GiB */
         assert(nk_remove_utf8(target) == 0);
     } else note_case_not_run("EXDATA stream limit needs a sparse file");
     assert(player_app_add_save(s.app, 0, pick, false, false, "20261105-110000", NULL, 0, error,
@@ -42596,9 +42597,9 @@ static void test_a_running_build_keeps_its_decrypted_copies(void) {
     printf("[PLAYER_STATE_TEST] a running build keeps its decrypted copies PASS\n");
 }
 
-/* The note beside a decrypted copy is a new file each time, never written through what has its
-   name: a file with a second name keeps its bytes, and a link goes as the link it is while the
-   file it names stays as it was. */
+/* What has the name of a copy's note and isn't one is the player's: a file with a second name and a
+   link keep their places and their bytes, and the disc's program is not decrypted beside them.
+   Once they are gone it is, with a note of its own. */
 static void test_a_copys_note_is_never_written_through_another_name(void) {
     const char sep = nk_platform_path_separator();
     char root[256], user[300], iso[NK_MAX_PATH], folder[400];
@@ -42652,11 +42653,20 @@ static void test_a_copys_note_is_never_written_through_another_name(void) {
             note_case_not_run("a decrypted copy's note under a link: this host makes no links");
             continue;
         }
-        assert(player_app_build_package_preflight(app, 0, true));
-        text = read_text_file(own);
-        /* MUTANT: the note is opened by its name and written: the player's file holds it. */
-        assert(strcmp(text, "keep me") == 0);
-        free(text);
+        /* MUTANT: the note takes the name without a look at what is there: the player's is gone. */
+        assert(!player_app_build_package_preflight(app, 0, true));
+        const PlayerPreflightCheck *blocker = player_app_package_build_preflight_blocker(app, 0);
+        assert(blocker && strcmp(blocker->code, "EXECUTABLE") == 0);
+        assert(strstr(blocker->message, "EBOOT.elf.source is not Nakagawa's record") != NULL &&
+               strstr(blocker->plain, "has a name Nakagawa needs, such as EBOOT.elf.source, so move it "
+                                      "to another folder") != NULL);
+        assert(nk_platform_path_missing(elf));
+        for (int name = 0; name < 2; name++) {
+            text = read_text_file(name ? note : own);
+            assert(strcmp(text, "keep me") == 0);
+            free(text);
+        }
+        assert(nk_remove_utf8(note) == 0 && player_app_build_package_preflight(app, 0, true));
         expect_file_bytes(elf, program, sizeof(program));
         /* The form the release scan knows: two checksums and one line end. */
         assert(nk_platform_inspect_entry(note, &size) == NK_ENTRY_FILE && size == 144u);
@@ -43240,6 +43250,7 @@ typedef struct {
     TwoDumps dumps;
     char folder[NK_MAX_PATH], note[2][NK_MAX_PATH + 16];
     char *kept_note[2];     /* the notes of the first dump's copies; NULL: there are none */
+    char own_folder[NK_MAX_PATH], left[NK_MAX_PATH];
     bool earlier;           /* the first dump's copies were there */
     bool plain;             /* the second dump's module is not encrypted */
 } CopySet;
@@ -43253,6 +43264,9 @@ static void copy_set_start(CopySet *set, const char *folder, const char *disc_id
     assert(player_path_parent_folder(set->dumps.elf, set->folder, sizeof(set->folder)));
     snprintf(set->note[0], sizeof(set->note[0]), "%s.source", set->dumps.elf);
     snprintf(set->note[1], sizeof(set->note[1]), "%s.source", set->dumps.prx);
+    const char sep = nk_platform_path_separator();
+    snprintf(set->own_folder, sizeof(set->own_folder), "%.400s%cnakagawa-new-1", set->folder, sep);
+    snprintf(set->left, sizeof(set->left), "%.400s%cnakagawa-new-2", set->folder, sep);
     if (plain) {
         uint8_t sealed[0x150 + 96];
         const SealedFile eboot = { sealed, seal_with_builtin_recipe(
@@ -43263,13 +43277,40 @@ static void copy_set_start(CopySet *set, const char *folder, const char *disc_id
     }
 }
 
+/* Files of the player's own in the folder, with the names a check could want for its own. */
+static const char *const k_copy_set_own[] = {
+    "EBOOT.elf.previous", "EBOOT.elf.source.previous", "EBOOT.elf.decrypting",
+    "EBOOT.elf.source.writing", "lib00.prx.previous", "lib00.prx.source.previous",
+    "nakagawa-new-1/0.new", "nakagawa-new-1/0.new.source", "nakagawa-new-1/1.new" };
+enum { COPY_SET_OWN = sizeof(k_copy_set_own) / sizeof(k_copy_set_own[0]), COPY_SET_OWN_IN_FOLDER = 3 };
+
+static void copy_set_own_files(const CopySet *set, bool write) {
+    for (size_t i = 0; i < COPY_SET_OWN; i++) {
+        char path[NK_MAX_PATH * 2];
+        snprintf(path, sizeof(path), "%.400s%c%s", set->folder, nk_platform_path_separator(),
+                 k_copy_set_own[i]);
+        if (write) {
+            write_text_file(path, k_copy_set_own[i]);
+            continue;
+        }
+        char *text = read_text_file(path);
+        assert(strcmp(text, k_copy_set_own[i]) == 0);
+        free(text);
+    }
+    if (!write) assert(input_pick_files_in(set->own_folder) == COPY_SET_OWN_IN_FOLDER);
+}
+
+/* `copies` files of the player's own making, every file the player put there, and nothing else. */
+static void copy_set_expect_files(const CopySet *set, size_t copies) {
+    copy_set_own_files(set, false);
+    assert(input_pick_files_in(set->folder) == COPY_SET_OWN - COPY_SET_OWN_IN_FOLDER + copies);
+    assert(nk_platform_path_missing(set->left));
+}
+
 /* The folder as it was before the second dump was asked for. */
 static void copy_set_expect_earlier(const CopySet *set) {
-    if (!set->earlier) {
-        assert(input_pick_files_in(set->folder) == 0u);
-        return;
-    }
-    assert(input_pick_files_in(set->folder) == 4u);
+    copy_set_expect_files(set, set->earlier ? 4u : 0u);
+    if (!set->earlier) return;
     expect_file_bytes(set->dumps.elf, set->dumps.program[0], sizeof(set->dumps.program[0]));
     expect_file_bytes(set->dumps.prx, set->dumps.module[0], sizeof(set->dumps.module[0]));
     for (int file = 0; file < 2; file++) {
@@ -43280,7 +43321,7 @@ static void copy_set_expect_earlier(const CopySet *set) {
 }
 
 static void copy_set_expect_second(const CopySet *set) {
-    assert(input_pick_files_in(set->folder) == (set->plain ? 2u : 4u));
+    copy_set_expect_files(set, set->plain ? 2u : 4u);
     expect_file_bytes(set->dumps.elf, set->dumps.program[1], sizeof(set->dumps.program[1]));
     if (set->plain) assert(nk_platform_path_missing(set->dumps.prx));
     else expect_file_bytes(set->dumps.prx, set->dumps.module[1], sizeof(set->dumps.module[1]));
@@ -43297,6 +43338,8 @@ static void copy_set_earlier(CopySet *set) {
             set->kept_note[file] = read_text_file(set->note[file]);
         }
     }
+    assert(nk_platform_mkdir_p(set->own_folder));
+    copy_set_own_files(set, true);
     copy_set_expect_earlier(set);
     two_dumps_select(&set->dumps, 1);
 }
@@ -43307,120 +43350,140 @@ static void copy_set_free(CopySet *set) {
     free(set->dumps.app);
 }
 
-/* One press of Build for the second dump, whose `nth` move fails: alone, with every move after it,
-   with the `also`th one, or only by its answer. */
-enum { COPY_MOVE_FAILS, COPY_MOVES_FAIL_FROM, COPY_MOVE_REPLY_LOST };
-static unsigned s_copy_moves, s_copy_also;
-static void copy_set_count_move(const char *from) {
-    (void)from;
-    if (++s_copy_moves == s_copy_also) player_saves_test_fail_rename(1u);
-}
-
-static bool copy_set_build_also(CopySet *set, int how, unsigned nth, unsigned also) {
-    if (how == COPY_MOVES_FAIL_FROM) player_saves_test_fail_renames_from(nth);
-    else if (how == COPY_MOVE_REPLY_LOST) player_saves_test_lose_rename_replies(nth, false);
+/* One press of Build for the second dump, whose `nth` step fails, or fails only by its answer. */
+enum { COPY_STEP_FAILS, COPY_STEP_REPLY_LOST, COPY_STEP_KILLED, COPY_STEP_ENDS };
+static bool copy_set_build(CopySet *set, int how, unsigned nth) {
+    if (how == COPY_STEP_REPLY_LOST) player_saves_test_lose_rename_replies(nth, false);
     else player_saves_test_fail_rename(nth);
-    s_copy_moves = 0u;
-    s_copy_also = also;
-    g_player_saves_test_before_move = copy_set_count_move;
     const bool passed = player_app_build_package_preflight(set->dumps.app, 0, true);
-    g_player_saves_test_before_move = NULL;
     player_saves_test_fail_rename(0u);
     return passed;
 }
 
-static bool copy_set_build(CopySet *set, int how, unsigned nth) {
-    return copy_set_build_also(set, how, nth, 0u);
+#if !defined(_WIN32) && !defined(__ANDROID__)
+static unsigned s_copy_steps, s_copy_dies_at;
+static void copy_set_dies(const char *from) {
+    (void)from;
+    if (++s_copy_steps == s_copy_dies_at) _exit(0);
 }
 
-/* A move of the set fails: every one in turn, with the first dump's copies there, with none there,
-   and where the second dump needs no copy of the module at all. What was there is back with its
-   notes, nothing else is left, and the page says what the folder holds: no file is ready, and both
-   are named. The next press puts the set in place.
-   Failing before: the program of the second dump stayed beside no module, and the page counted two
-   of two files as ready. */
+/* The same press in a launcher of its own, which is killed before step `nth`. */
+static void copy_set_build_killed(CopySet *set, unsigned nth) {
+    int status = 0;
+    fflush(NULL);
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        s_copy_steps = 0u;
+        s_copy_dies_at = nth;
+        g_player_saves_test_before_move = copy_set_dies;
+        (void)player_app_build_package_preflight(set->dumps.app, 0, true);
+        _exit(3);
+    }
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    assert(!nk_platform_path_missing(set->left));
+}
+#define COPY_SET_HOWS COPY_STEP_ENDS
+#else
+static void copy_set_build_killed(CopySet *set, unsigned nth) { (void)set; (void)nth; }
+#define COPY_SET_HOWS COPY_STEP_KILLED
+#endif
+
+/* No copy is beside the note of another one. How many of the second dump's are there. */
+static size_t copy_set_ready(const CopySet *set) {
+    size_t ready = 0u;
+    for (int file = 0; file < 2; file++) {
+        const char *const path = file ? set->dumps.prx : set->dumps.elf;
+        char copy[65], second[65];
+        if (nk_platform_path_missing(path)) continue;
+        fixture_sha_file(path, copy);
+        char *note = read_text_file(set->note[file]);
+        assert(strlen(note) == 144u && strncmp(note + 79, copy, 64u) == 0);
+        free(note);
+        fixture_sha_bytes(file ? set->dumps.module[1] : set->dumps.program[1], 88u, second);
+        if (strcmp(copy, second) == 0) ready++;
+    }
+    return ready;
+}
+
+static PlayerBuildDiscAnswer copy_set_read(CopySet *set, PlayerProgramCheck program,
+                                           unsigned cancel_at, bool in_move);
+
+/* Every step of an exchange fails, loses its answer or is the last one before the launcher is
+   killed: with the first dump's copies there, with none there, and where the second dump needs no
+   copy of the module. Then a build of the second dump, a look at it, or a build of the first ends
+   with that dump's whole set. What the page says is what is there, and the player's own files
+   stay.
+   Failing before: a file of the player's named EBOOT.elf.previous was deleted; the first dump's
+   build went on with the second one's program when the way back failed too. */
 static void test_a_set_of_copies_takes_its_place_whole(void) {
-    static const struct { bool earlier, plain; unsigned moves, program; } cases[] = {
-        { true, false, 8u, 4u }, { false, false, 4u, 2u }, { true, true, 6u, 4u } };
+    static const struct { bool earlier, plain; unsigned steps; } cases[] = {
+        { true, false, 6u }, { false, false, 4u }, { true, true, 4u } };
+    enum { NEXT_BUILDS, NEXT_LOOKS, NEXT_BUILDS_FIRST, NEXT_ENDS };
     for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
         CopySet set;
         char name[24];
         snprintf(name, sizeof(name), "copy-set-%u", (unsigned)c);
         copy_set_start(&set, name, "TEST00020", cases[c].earlier, cases[c].plain);
         PlayerApp *app = set.dumps.app;
-        copy_set_earlier(&set);
-        for (unsigned nth = 1u; nth <= cases[c].moves; nth++) {
-            const bool module = nth > cases[c].program;
-            assert(!copy_set_build(&set, COPY_MOVE_FAILS, nth));
-            copy_set_expect_earlier(&set);
-            const PlayerPreflightCheck *blocker = player_app_package_build_preflight_blocker(app, 0);
-            assert(blocker && strcmp(blocker->code, module ? "GUEST_MODULES" : "EXECUTABLE") == 0);
-            assert(blocker->status == PREFLIGHT_UNSUPPORTED && blocker->plain[0]);
-            assert(strstr(blocker->message, set.earlier ? "could not be replaced"
-                                                        : "could not be written") != NULL);
-            const PlayerInputReport *input = player_app_package_build_input(app, 0);
-            expect_input(input, PLAYER_INPUT_ENCRYPTED_RETAIL, set.plain ? 1u : 2u, 0, 2);
-            assert(!input->copies_kept);
-            assert(strcmp(input->files[0].name, "EBOOT.elf") == 0 &&
-                   strcmp(input->files[1].name, "lib00.prx") == 0);
-            for (int file = 0; file < 2; file++) {
-                assert(input->files[file].state == (set.earlier ? PLAYER_INPUT_FILE_UNUSABLE
-                                                                : PLAYER_INPUT_FILE_NEEDED));
+        for (int how = 0; how < COPY_SET_HOWS; how++)
+        for (unsigned nth = 1u; nth <= cases[c].steps; nth++)
+        for (int next = 0; next < NEXT_ENDS; next++) {
+            copy_set_earlier(&set);
+            if (how == COPY_STEP_KILLED) {
+                copy_set_build_killed(&set, nth);
+                (void)copy_set_ready(&set);
+            } else {
+                const bool passed = copy_set_build(&set, how, nth);
+                const size_t ready = copy_set_ready(&set);
+                const PlayerInputReport *input = player_app_package_build_input(app, 0);
+                assert(input->copies_changed && input->encrypted_ready == ready);
+                assert(nk_platform_path_missing(set.left));
+                assert(how == COPY_STEP_REPLY_LOST || !passed);
+                if (!passed) {
+                    const PlayerPreflightCheck *blocker =
+                        player_app_package_build_preflight_blocker(app, 0);
+                    assert(blocker && blocker->status == PREFLIGHT_UNSUPPORTED && blocker->plain[0]);
+                    assert(input->files_needed > 0u && input->file_count == input->files_needed);
+                    for (size_t i = 0; i < input->file_count; i++) {
+                        const bool module = strcmp(input->files[i].name, "lib00.prx") == 0;
+                        assert(module || strcmp(input->files[i].name, "EBOOT.elf") == 0);
+                        assert(input->files[i].state ==
+                               (nk_platform_path_missing(module ? set.dumps.prx : set.dumps.elf)
+                                    ? PLAYER_INPUT_FILE_NEEDED : PLAYER_INPUT_FILE_UNUSABLE));
+                    }
+                }
             }
-            assert(strcmp(input->files[0].source, "PSP_GAME/SYSDIR/EBOOT.BIN") == 0 &&
-                   strstr(input->files[1].source, "lib00.prx") != NULL);
+            if (next == NEXT_BUILDS_FIRST) {
+                const bool earlier = set.earlier;
+                two_dumps_select(&set.dumps, 0);
+                assert(copy_set_build(&set, COPY_STEP_FAILS, 0u));
+                expect_file_bytes(set.dumps.elf, set.dumps.program[0], sizeof(set.dumps.program[0]));
+                expect_file_bytes(set.dumps.prx, set.dumps.module[0], sizeof(set.dumps.module[0]));
+                two_dumps_select(&set.dumps, 1);
+                set.earlier = earlier;
+                copy_set_own_files(&set, false);
+                continue;
+            }
+            /* A look replaces no other dump's whole set, so after an exchange that changed nothing
+               it finds the first dump's. */
+            const bool untouched = set.earlier && copy_set_ready(&set) == 0u &&
+                                   !nk_platform_path_missing(set.dumps.elf) &&
+                                   !nk_platform_path_missing(set.dumps.prx);
+            if (next == NEXT_LOOKS && !untouched) {
+                const PlayerBuildDiscAnswer answer =
+                    copy_set_read(&set, PLAYER_PROGRAM_INSPECT, 0u, false);
+                const size_t all = set.plain ? 1u : 2u;
+                expect_input(&answer.inspection.input, PLAYER_INPUT_DECRYPTED_RETAIL, all, all, 0);
+            } else {
+                assert(copy_set_build(&set, COPY_STEP_FAILS, 0u));
+            }
+            copy_set_expect_second(&set);
         }
         /* One more than there are: none failed. */
-        assert(copy_set_build(&set, COPY_MOVE_FAILS, cases[c].moves + 1u));
+        copy_set_earlier(&set);
+        assert(copy_set_build(&set, COPY_STEP_FAILS, cases[c].steps + 1u));
         copy_set_expect_second(&set);
-        assert(player_app_package_build_input(app, 0)->copies_kept);
-        /* A drive that answers a move it made with an error has made it all the same. */
-        for (unsigned nth = 1u; nth <= cases[c].moves; nth++) {
-            copy_set_earlier(&set);
-            assert(copy_set_build(&set, COPY_MOVE_REPLY_LOST, nth));
-            copy_set_expect_second(&set);
-        }
-        /* The way back fails too: all of it (`also` 0), or one of its moves. No copy stands beside
-           another's note, what the page counts as ready is what is there, and the next press puts
-           the second dump's set in place. Only a copy that dump has no need of can stay aside,
-           under a name nothing reads. */
-        for (unsigned nth = 1u; nth <= cases[c].moves; nth++)
-        for (unsigned also = 0u;; also = also ? also + 1u : nth + 1u) {
-            copy_set_earlier(&set);
-            assert(!copy_set_build_also(&set, also ? COPY_MOVE_FAILS : COPY_MOVES_FAIL_FROM, nth, also));
-            if (also > s_copy_moves) {      /* there was no such move: that was the last */
-                copy_set_expect_earlier(&set);
-                break;
-            }
-            const PlayerInputReport *input = player_app_package_build_input(app, 0);
-            size_t ready = 0u;
-            for (int file = 0; file < 2; file++) {
-                const char *const path = file ? set.dumps.prx : set.dumps.elf;
-                unsigned char bytes[88];
-                char as_written[65], *note;
-                if (nk_platform_path_missing(path)) continue;
-                FILE *copy = nk_fopen_utf8(path, "rb");
-                assert(copy && fread(bytes, 1, sizeof(bytes), copy) == sizeof(bytes) &&
-                       fclose(copy) == 0);
-                fixture_sha_bytes(bytes, sizeof(bytes), as_written);
-                note = read_text_file(set.note[file]);
-                assert(strlen(note) == 144u && strncmp(note + 79, as_written, 64u) == 0);
-                free(note);
-                if (memcmp(bytes, file ? set.dumps.module[1] : set.dumps.program[1], sizeof(bytes)) == 0)
-                    ready++;
-            }
-            assert(input->encrypted_ready == ready && !input->copies_kept);
-            assert(copy_set_build(&set, COPY_MOVE_FAILS, 0u));
-            if (set.plain) {
-                char aside[NK_MAX_PATH * 2];
-                snprintf(aside, sizeof(aside), "%s.previous", set.dumps.prx);
-                (void)nk_remove_utf8(aside);
-                snprintf(aside, sizeof(aside), "%s.previous", set.note[1]);
-                (void)nk_remove_utf8(aside);
-                (void)nk_remove_utf8(set.note[1]);
-            }
-            copy_set_expect_second(&set);
-        }
         copy_set_free(&set);
     }
 #ifdef SAVES_TEST_PLAIN_DRIVE
@@ -43431,15 +43494,51 @@ static void test_a_set_of_copies_takes_its_place_whole(void) {
         copy_set_start(&set, "copy-set-plain-drive", "TEST00021", true, false);
         s_saves_test_plain_drive = true;
         copy_set_earlier(&set);
-        assert(!copy_set_build(&set, COPY_MOVE_FAILS, 8u));
-        copy_set_expect_earlier(&set);
-        assert(copy_set_build(&set, COPY_MOVE_FAILS, 0u));
+        assert(!copy_set_build(&set, COPY_STEP_FAILS, 6u));
+        assert(copy_set_build(&set, COPY_STEP_FAILS, 0u));
         s_saves_test_plain_drive = false;
         copy_set_expect_second(&set);
         copy_set_free(&set);
     }
 #endif
     printf("[PLAYER_STATE_TEST] a set of decrypted copies takes its place whole PASS\n");
+}
+
+/* The player puts a module of their own in the folder while the set is being exchanged, before the
+   old copies go (step 1) or before the new ones come (step 5): it stays and is used. */
+static CopySet *s_copy_own_set;
+static unsigned s_copy_own_steps, s_copy_own_at;
+static unsigned char s_copy_own_module[88];
+static void copy_set_own_module_comes(const char *from) {
+    (void)from;
+    if (++s_copy_own_steps != s_copy_own_at) return;
+    write_binary_file(s_copy_own_set->dumps.prx, s_copy_own_module, sizeof(s_copy_own_module));
+}
+
+static void test_a_players_file_survives_the_exchange(void) {
+    CopySet set;
+    copy_set_start(&set, "copy-set-own", "TEST00023", true, false);
+    build_synthetic_guest_prx(s_copy_own_module);
+    s_copy_own_module[87] ^= 0x77u;
+    s_copy_own_set = &set;
+    for (unsigned at = 1u; at <= 5u; at += 4u) {
+        copy_set_earlier(&set);
+        s_copy_own_steps = 0u;
+        s_copy_own_at = at;
+        g_player_saves_test_before_move = copy_set_own_module_comes;
+        assert(!copy_set_build(&set, COPY_STEP_FAILS, 0u));
+        g_player_saves_test_before_move = NULL;
+        expect_file_bytes(set.dumps.prx, s_copy_own_module, sizeof(s_copy_own_module));
+        for (int dump = 1; dump >= 0; dump--) {
+            two_dumps_select(&set.dumps, dump);
+            assert(copy_set_build(&set, COPY_STEP_FAILS, 0u));
+            expect_file_bytes(set.dumps.elf, set.dumps.program[dump], sizeof(set.dumps.program[dump]));
+            expect_file_bytes(set.dumps.prx, s_copy_own_module, sizeof(s_copy_own_module));
+        }
+        copy_set_own_files(&set, false);
+    }
+    copy_set_free(&set);
+    printf("[PLAYER_STATE_TEST] a player's file survives the exchange PASS\n");
 }
 
 /* The check of the second dump on its worker, cancelled at its `cancel_at`th look at the flag, or
@@ -43486,10 +43585,11 @@ static PlayerBuildDiscAnswer copy_set_read(CopySet *set, PlayerProgramCheck prog
     return answer;
 }
 
-/* #6234: a cancel at every look the check takes at it. Until the set is moved a cancel leaves the
-   earlier copies and says that it was cancelled. From then on it no longer counts: the set is in
-   place and the answer is that of a check that ended. Never the one with the other's files.
-   Failing before: a cancel during the moves gave "cancelled" with both files replaced. */
+/* #6234: a cancel at every look the check takes at it. Until the folder changes a cancel leaves the
+   earlier copies and says that it was cancelled. From then on it no longer counts, and the answer
+   says what became of the exchange, also when a step of it failed.
+   Failing before: a cancel during the moves gave "cancelled" with both files replaced, and one
+   during an exchange that failed gave it with the earlier set gone. */
 static void test_a_cancel_counts_until_the_copies_take_their_place(void) {
     static const PlayerProgramCheck programs[] = { PLAYER_PROGRAM_AGAIN, PLAYER_PROGRAM_INSPECT };
     for (size_t p = 0; p < sizeof(programs) / sizeof(programs[0]); p++) {
@@ -43499,6 +43599,7 @@ static void test_a_cancel_counts_until_the_copies_take_their_place(void) {
         unsigned look;
         copy_set_start(&set, inspect ? "copy-cancel-add" : "copy-cancel", "TEST00022", !inspect, false);
         copy_set_earlier(&set);
+        const unsigned last_step = inspect ? 4u : 6u;     /* the new module comes */
         for (look = 1u;; look++) {
             assert(look < 400u);
             const PlayerBuildDiscAnswer answer = copy_set_read(&set, programs[p], look, false);
@@ -43517,21 +43618,19 @@ static void test_a_cancel_counts_until_the_copies_take_their_place(void) {
         const PlayerInputReport *input = inspect ? &answer.inspection.input : &answer.preflight.input;
         assert(s_copy_cancelled && answer.result == PLAYER_BUILD_DISC_UNRECORDED);
         expect_input(input, PLAYER_INPUT_DECRYPTED_RETAIL, 2, 2, 0);
-        assert(input->copies_kept);
+        assert(input->copies_changed);
         copy_set_expect_second(&set);
 
-        /* A set that could not be moved has changed nothing, so there the cancel counts. The rows
-           of a page whose module failed name both files, and the module's is the one that blocks. */
+        /* A step that fails is what the answer says, cancelled or not. The new program is there, and
+           the row of the module, which is not, is the one that blocks. */
         copy_set_earlier(&set);
-        player_saves_test_fail_rename(inspect ? 4u : 8u);
+        player_saves_test_fail_rename(last_step);
         answer = copy_set_read(&set, programs[p], 0u, true);
-        assert(answer.result == PLAYER_BUILD_DISC_CANCELLED);
-        copy_set_expect_earlier(&set);
-        player_saves_test_fail_rename(inspect ? 4u : 8u);
-        answer = copy_set_read(&set, programs[p], 0u, false);
         player_saves_test_fail_rename(0u);
-        assert(answer.result == PLAYER_BUILD_DISC_UNRECORDED);
-        copy_set_expect_earlier(&set);
+        assert(s_copy_cancelled && answer.result == PLAYER_BUILD_DISC_UNRECORDED);
+        expect_input(inspect ? &answer.inspection.input : &answer.preflight.input,
+                     PLAYER_INPUT_ENCRYPTED_RETAIL, 2, 1, 1);
+        assert(copy_set_ready(&set) == 1u && nk_platform_path_missing(set.dumps.prx));
         if (inspect) {
             const PlayerPreflightCheck *rows[2] = { NULL, NULL };
             for (size_t i = 0; i < answer.inspection.count; i++) {
@@ -43541,12 +43640,8 @@ static void test_a_cancel_counts_until_the_copies_take_their_place(void) {
                 assert(!rows[module]);      /* one row each */
                 rows[module] = row;
             }
-            assert(rows[0] && rows[0]->status == PREFLIGHT_MISSING);
+            assert(rows[0] && rows[0]->status == PREFLIGHT_OK);
             assert(rows[1] && rows[1]->status == PREFLIGHT_UNSUPPORTED);
-            assert(strcmp(rows[0]->plain,
-                          player_preflight_plain_message(rows[0])) == 0 &&
-                   strstr(rows[0]->plain, "Nakagawa couldn't decrypt the game's program: a file "
-                                          "couldn't be read or written.") == rows[0]->plain);
             assert(strstr(rows[1]->plain, "Nakagawa couldn't decrypt one of the game's program files "
                                           "(lib00.prx): a file couldn't be read or written.") ==
                    rows[1]->plain);
@@ -63905,6 +64000,7 @@ static int run_player_state_test(int argc, char **argv) {
         test_each_dump_builds_from_its_own_copies();
 #if defined(NK_SAVES_TEST_SEAMS)
         test_a_set_of_copies_takes_its_place_whole();
+        test_a_players_file_survives_the_exchange();
         test_a_cancel_counts_until_the_copies_take_their_place();
 #endif
         test_picked_program_files_reach_the_games_folder();
@@ -76285,6 +76381,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_a_running_build_keeps_its_decrypted_copies();
 #if defined(NK_SAVES_TEST_SEAMS)
     test_a_set_of_copies_takes_its_place_whole();
+    test_a_players_file_survives_the_exchange();
     test_a_cancel_counts_until_the_copies_take_their_place();
 #endif
     test_prototype_expansion_follows_its_entry_key();

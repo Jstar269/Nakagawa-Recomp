@@ -179,6 +179,13 @@ public class LauncherActivity extends SDLActivity {
             }
         }
 
+        /** The largest file an EXDATA folder or a save can hold. */
+        static final long MAX_FILE = 0xffffffffL;
+
+        static Refused fileSize() {
+            return new Refused("file-size", "EXDATA file of 4 GiB or more");
+        }
+
         interface Visitor {
             void visit(Entry entry) throws IOException;
         }
@@ -329,8 +336,13 @@ public class LauncherActivity extends SDLActivity {
             }
         }
 
+        private void checkSize(long size) throws Refused {
+            if (hd && size > MAX_FILE) throw fileSize();
+            if (size > MAX_FILE || size > remainingBytes) throw new Refused("too-large", "Save too large");
+        }
+
         private void copyFile(Source source, Entry entry, File file) throws IOException {
-            if (entry.size > 0xffffffffL || entry.size > remainingBytes) throw new Refused("too-large", "Save too large");
+            checkSize(entry.size);
             MessageDigest digest;
             try {
                 digest = MessageDigest.getInstance("SHA-256");
@@ -345,12 +357,13 @@ public class LauncherActivity extends SDLActivity {
                     throw new Refused("changed", "Document length changed");
                 }
                 long expected = in.length >= 0 ? in.length : entry.size;
-                if (expected > 0xffffffffL || expected > remainingBytes) throw new Refused("too-large", "Save too large");
+                checkSize(expected);
                 reading = in;
                 check();
                 for (int n; (n = in.read(buffer)) != -1;) {
                     check();
-                    if (count + n > 0xffffffffL || n > remainingBytes) throw new Refused("too-large", "Save too large");
+                    if (hd && count + n > MAX_FILE) throw fileSize();
+                    if (count + n > MAX_FILE || n > remainingBytes) throw new Refused("too-large", "Save too large");
                     if (n <= 0 || (expected >= 0 && n > expected - count)) {
                         throw new Refused("changed", "Unexpected save size");
                     }
@@ -658,9 +671,10 @@ public class LauncherActivity extends SDLActivity {
             try {
                 if (hd) {
                     StructStat stat = Os.fstat(file.getFileDescriptor());
-                    if (!OsConstants.S_ISREG(stat.st_mode) || stat.st_nlink != 1 || stat.st_size > 0xffffffffL) {
+                    if (!OsConstants.S_ISREG(stat.st_mode) || stat.st_nlink != 1) {
                         throw new IOException("Cannot open document");
                     }
+                    if (stat.st_size > SaveTree.MAX_FILE) throw SaveTree.fileSize();
                 }
                 long length = file.getLength();
                 return new SaveTree.OpenFile(file.createInputStream(), length); // owns the descriptor

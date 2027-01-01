@@ -19710,6 +19710,16 @@ static int player_saves_move(const char *from, const char *to, int (*move)(const
     return player_saves_move_refused(from, to, move) ? -1 : move(from, to);
 }
 
+/* Taking an old decrypted copy away is a step that can fail like a move. */
+static int player_copies_remove_step(const char *path, const char *unused) {
+    (void)unused;
+    return nk_remove_utf8(path);
+}
+
+static int player_copies_remove(const char *path) {
+    return player_saves_move(path, path, player_copies_remove_step);
+}
+
 static int player_saves_rename_within(const char *from, const char *to, NkMoveWait *wait) {
     return player_saves_move_refused(from, to, nk_rename_noreplace_locked_utf8)
         ? -1 : nk_rename_locked_within_utf8(from, to, wait);
@@ -19795,6 +19805,7 @@ static bool player_saves_remove_tree(const char *path) {
    or a title's build lock, so a file also moves on a drive with neither hard links nor a
    no-replace rename (#5948). */
 #define player_saves_rename_once nk_rename_noreplace_locked_utf8
+#define player_copies_remove nk_remove_utf8
 #define player_saves_publish nk_rename_utf8
 #define player_saves_aside_mkdir nk_platform_mkdir_p
 /* A removal's moves, there and back, and the backup before it or before Play. Both run on a worker, so
@@ -21272,7 +21283,7 @@ static bool player_saves_copy_file(const char *from, const char *to, PlayerSaves
         const bool opened = in != NULL;
         if (opened) fclose(in);
         if (opened && nk_platform_get_file_size(from) > (int64_t)UINT32_MAX) {
-            snprintf(copy->problem, sizeof(copy->problem), "%s", NK_UI_STR(ADAPTER_EXDATA_SIZE));
+            snprintf(copy->problem, sizeof(copy->problem), "%s", NK_UI_STR(ADAPTER_EXDATA_FILE));
             return false;
         }
         snprintf(copy->problem, sizeof(copy->problem), "%s could not be read.", from);
@@ -21293,9 +21304,10 @@ static bool player_saves_copy_file(const char *from, const char *to, PlayerSaves
         file_bytes += got;
         if (copy->exdata ? file_bytes > UINT32_MAX || copy->bytes > (4ull << 30)
                          : copy->bytes > NK_ZIP_MAX_TOTAL_BYTES) {
-            snprintf(copy->problem, sizeof(copy->problem),
-                     copy->exdata ? NK_UI_STR(ADAPTER_EXDATA_SIZE) :
-                     "The save is larger than 512 MiB, more than a save can be.");
+            snprintf(copy->problem, sizeof(copy->problem), "%s",
+                     !copy->exdata ? "The save is larger than 512 MiB, more than a save can be."
+                     : file_bytes > UINT32_MAX ? NK_UI_STR(ADAPTER_EXDATA_FILE)
+                                               : NK_UI_STR(ADAPTER_EXDATA_SIZE));
             ok = false;
             break;
         }
@@ -28264,6 +28276,7 @@ void player_app_save_copy_failed(PlayerApp *app, const char *check) {
         {"folder-name", NK_UI_STR(ERROR_SAVE_FOLDER)},
         {"param-sfo", NK_UI_STR(ERROR_SAVE_NO_PARAM_SFO)},
         {"too-large", NK_UI_STR(ERROR_SAVE_TOO_LARGE)},
+        {"file-size", NK_UI_STR(ADAPTER_EXDATA_FILE)},
         {"file-name", NK_UI_STR(ERROR_SAVE_FILE_NAME)},
         {"changed", NK_UI_STR(ERROR_SAVE_CHANGED)},
         {"storage", NK_UI_STR(ERROR_SAVE_NO_ROOM)},
@@ -29105,15 +29118,15 @@ static bool player_is_usable_mips_elf32(const char *path, bool module) {
 
 /* One encrypted program file from the user's own disc, decrypted with the
    built-in game tables into the title's private folder. A file already at the
-   destination is the user's and is never replaced. The result is written
-   beside it, checked against the shared PSP ELF32/MIPS layout rule, and only
-   then renamed into place, so a failed or interrupted run leaves nothing.
+   destination is the user's and is never replaced. The result is written to a
+   folder of its own and checked against the shared PSP ELF32/MIPS layout rule.
+   It takes its place once the whole disc is ready (player_copies_place).
    The boundary's firmware refusal runs before any key is read. The boundary reads the
    file out of the image itself, by its path inside it (member_path), so it knows the
    bytes came from the user's disc: that is what lets it open a library module the game
    ships under PSP_GAME/USRDIR and still refuse the same bytes from anywhere else (#3235).
    Returns the named result (nk_psp_status_name, or VALIDATION_FAILURE, OUTPUT_EXISTS,
-   RESOURCE_LIMIT); "VALIDATED_DECRYPTED" means the file is in place. shared_keys, when
+   RESOURCE_LIMIT); "VALIDATED_DECRYPTED" means the file is ready. shared_keys, when
    not NULL, is a keystore already holding the built-in tables (player_disc_keys_load), so
    a module check loads them once rather than once per module (audit 2026-11-17); else the
    call loads its own. */
@@ -29368,15 +29381,19 @@ static bool player_decrypted_source_path(const char *copy, char *out, size_t out
     return written > 0 && (size_t)written < out_size;
 }
 
+/* Disc surveys found 35+ PRXs in one folder; 256 covers that count with a
+   fixed upper bound for malformed images. */
+#define PLAYER_MAX_GUEST_MODULES 256
+
 typedef struct PlayerPendingCopy {
     struct PlayerPendingCopy *next;
     char path[NK_MAX_PATH * 2 + 320];
-    char staged[NK_MAX_PATH * 2 + 340];
     char note[NK_MAX_PATH * 2 + 340];
-    char fresh[NK_MAX_PATH * 2 + 352];
+    char staged[NK_MAX_PATH * 2 + 80];   /* the new copy, its note beside it; empty: the old one only goes */
     char source[PLAYER_INPUT_FILE_SOURCE_MAX];  /* the file on the disc */
-    bool replace, module;
-    bool copy_aside, note_aside, note_placed, copy_placed;  /* player_pending_copy_exchange */
+    char old[65];                        /* the old copy's SHA-256 in its note; empty: there is none */
+    bool module;
+    bool placed;
 } PlayerPendingCopy;
 
 /* The decrypted copies are shared by every dump that has the disc ID, and a build reads them
@@ -29393,6 +29410,8 @@ typedef struct {
     bool tried;
     bool held;
     PlayerPendingCopy *first, *last;
+    char staging[NK_MAX_PATH * 2 + 32];   /* player_staging_make; empty: not made */
+    unsigned staged;                      /* names used in it */
 } PlayerCopiesLock;
 
 static void player_copies_lock_init(PlayerCopiesLock *copies, const char *runtime_root,
@@ -29461,42 +29480,53 @@ typedef enum {
 static const char *const PLAYER_COPY_NOT_CHECKED_TEXT =
     "the decrypted copy may be another disc's and could not be checked";
 
-/* Removes a copy this player decrypted from another disc's file, so the disc's own is decrypted
-   again. What is the user's own stays: a copy without a note, or changed since the note was
-   written. Not being able to look is not that: when the note is there and it, the copy or the
-   disc's file can't be read, the copy is NOT_CHECKED, and like one that can't be removed it must
-   not be used, whatever the build then reads from it.
+typedef enum {
+    PLAYER_NOTE_MISSING = 0,
+    PLAYER_NOTE_OURS,
+    PLAYER_NOTE_OTHER   /* a link, not a record of a decrypted copy, or it can't be read */
+} PlayerCopyNote;
+
+static PlayerCopyNote player_read_copy_note(const char *path, char from[65], char as_written[65]) {
+    FILE *record = nk_platform_open_regular_file_shared(path);
+    char extra;
+    if (!record) return nk_platform_path_missing(path) ? PLAYER_NOTE_MISSING : PLAYER_NOTE_OTHER;
+    from[0] = as_written[0] = '\0';
+    int fields = fscanf(record, "sha256:%64[0-9a-f] sha256:%64[0-9a-f] %c", from, as_written, &extra);
+    bool read_failed = ferror(record) != 0;
+    fclose(record);
+    return !read_failed && fields == 2 && strlen(from) == 64u && strlen(as_written) == 64u
+               ? PLAYER_NOTE_OURS : PLAYER_NOTE_OTHER;
+}
+
+/* Whether `copy` is one this player decrypted from another disc's file, or one that is gone from
+   beside its note (STALE, with its SHA-256 in `as_written`), so the disc's own has to be decrypted
+   again. What is the user's own
+   stays: a copy without a note, or changed since the note was written. Not being able to look is
+   not that: when the note is there and it, the copy or the disc's file can't be read, the copy is
+   NOT_CHECKED, and like one that can't be removed it must not be used, whatever the build then
+   reads from it.
    *reader is opened on the first copy that has a note; the caller closes it. */
 static PlayerCopyRenewal player_check_decrypted_copy(NkIsoReader **reader, const char *iso_path,
-                                                     const char *member_path, const char *copy) {
+                                                     const char *member_path, const char *copy,
+                                                     char as_written[65]) {
     char record_path[NK_MAX_PATH * 2 + 340];
-    char from[65] = "", as_written[65] = "", now[65];
-    FILE *record;
-    int fields;
-    bool read_failed;
+    char from[65], now[65];
     if (!player_decrypted_source_path(copy, record_path, sizeof(record_path))) return PLAYER_COPY_KEPT;
-    if (nk_platform_path_missing(copy)) return PLAYER_COPY_KEPT;
-    record = nk_fopen_utf8(record_path, "rb");
-    if (!record) {
-        return nk_platform_path_missing(record_path) ? PLAYER_COPY_KEPT : PLAYER_COPY_NOT_CHECKED;
-    }
-    char extra;
-    fields = fscanf(record, "sha256:%64[0-9a-f] sha256:%64[0-9a-f] %c", from, as_written, &extra);
-    read_failed = ferror(record) != 0;
-    fclose(record);
-    if (read_failed) return PLAYER_COPY_NOT_CHECKED;
-    if (fields != 2 || strlen(from) != 64u || strlen(as_written) != 64u) return PLAYER_COPY_NOT_CHECKED;
+    PlayerCopyNote note = player_read_copy_note(record_path, from, as_written);
+    if (nk_platform_path_missing(copy)) return note == PLAYER_NOTE_OURS ? PLAYER_COPY_STALE : PLAYER_COPY_KEPT;
+    if (note != PLAYER_NOTE_OURS)
+        return note == PLAYER_NOTE_MISSING ? PLAYER_COPY_KEPT : PLAYER_COPY_NOT_CHECKED;
     if (!*reader) *reader = nk_iso_reader_open(iso_path);
     if (!player_hash_disc_member(*reader, member_path, now)) return PLAYER_COPY_NOT_CHECKED;
     if (strcmp(now, from) == 0) return PLAYER_COPY_KEPT;
     if (!player_hash_file(copy, now)) {
-        return nk_platform_path_missing(copy) ? PLAYER_COPY_KEPT : PLAYER_COPY_NOT_CHECKED;
+        return nk_platform_path_missing(copy) ? PLAYER_COPY_STALE : PLAYER_COPY_NOT_CHECKED;
     }
     return strcmp(now, as_written) != 0 ? PLAYER_COPY_KEPT : PLAYER_COPY_STALE;
 }
 
 static PlayerPendingCopy *player_pending_copy(PlayerCopiesLock *copies, const char *path,
-                                               const char *source, bool replace, bool module) {
+                                               const char *source, const char *old, bool module) {
     PlayerPendingCopy *item = calloc(1, sizeof(*item));
     if (!item || strlen(path) >= sizeof(item->path) ||
         !player_decrypted_source_path(path, item->note, sizeof(item->note))) {
@@ -29506,7 +29536,7 @@ static PlayerPendingCopy *player_pending_copy(PlayerCopiesLock *copies, const ch
     memcpy(item->path, path, strlen(path) + 1);
     (void)nk_shared_text_copy(item->source, sizeof(item->source), source,
                               NK_SHARED_TEXT_COPY_TRUNCATE);
-    item->replace = replace;
+    snprintf(item->old, sizeof(item->old), "%s", old);
     item->module = module;
     if (copies->last) copies->last->next = item;
     else copies->first = item;
@@ -29520,61 +29550,149 @@ static PlayerCopyRenewal player_plan_copy_renewal(PlayerCopiesLock *copies,
                                                    const char *iso_path,
                                                    const char *member_path,
                                                    const char *copy) {
-    PlayerCopyRenewal state = player_check_decrypted_copy(reader, iso_path, member_path, copy);
+    char old[65];
+    PlayerCopyRenewal state = player_check_decrypted_copy(reader, iso_path, member_path, copy, old);
     if (state != PLAYER_COPY_STALE) return state;
     if (!copies->held) {
         if (!player_copies_lock_take(copies, 0)) return PLAYER_COPY_IN_A_BUILD;
-        state = player_check_decrypted_copy(reader, iso_path, member_path, copy);
+        state = player_check_decrypted_copy(reader, iso_path, member_path, copy, old);
         if (state != PLAYER_COPY_STALE) return state;
     }
-    return player_pending_copy(copies, copy, member_path, true, true) ? PLAYER_COPY_STALE
-                                                                      : PLAYER_COPY_NOT_REPLACED;
+    return player_pending_copy(copies, copy, member_path, old, true) ? PLAYER_COPY_STALE
+                                                                     : PLAYER_COPY_NOT_REPLACED;
 }
 
-/* One new copy and its note take the places of the old ones, which stay beside them as
-   <name>.previous until the whole set is in place. The old copy leaves before its note and the
-   new one comes after its own, so a check that is stopped in between leaves no copy of this
-   player's without a note. An item with nothing staged only takes the old copy away. */
-static bool player_pending_copy_exchange(PlayerPendingCopy *item) {
-    char old_path[sizeof(item->path) + 16], old_note[sizeof(item->note) + 16];
-    snprintf(old_path, sizeof(old_path), "%s.previous", item->path);
-    snprintf(old_note, sizeof(old_note), "%s.previous", item->note);
-    (void)nk_remove_utf8(old_path);   /* what a stopped check left */
-    (void)nk_remove_utf8(old_note);
-    if (item->replace && !(item->copy_aside = player_saves_rename(item->path, old_path) == 0)) return false;
-    if (!nk_platform_path_missing(item->note) &&
-        !(item->note_aside = player_saves_rename(item->note, old_note) == 0)) return false;
-    if (!item->staged[0]) return true;
-    item->note_placed = player_saves_rename(item->fresh, item->note) == 0;
-    item->copy_placed = item->note_placed && player_saves_rename(item->staged, item->path) == 0;
-    return item->copy_placed;
+/* New copies are written to a folder inside the copies' own, which is made only when nothing has
+   its name, so no file the player put there is in the way of one. A check that was stopped leaves
+   the folder behind, with this text in it. The next check that decrypts a file empties it. A
+   folder of that name without the text is the player's: it stays, and the next number is tried. */
+static const char k_staging_mark[] = "Nakagawa decrypts files in this folder and then deletes it.\n";
+
+static bool player_staging_path(const char *staging, unsigned index, const char *end, char *out,
+                                size_t out_size) {
+    int written = snprintf(out, out_size, "%s%c%u%s", staging, nk_platform_path_separator(), index, end);
+    return written > 0 && (size_t)written < out_size;
 }
 
-static void player_pending_copy_keep(const PlayerPendingCopy *item) {
-    char old[sizeof(item->note) + 16];
-    snprintf(old, sizeof(old), "%s.previous", item->path);
-    if (item->copy_aside) (void)nk_remove_utf8(old);
-    snprintf(old, sizeof(old), "%s.previous", item->note);
-    if (item->note_aside) (void)nk_remove_utf8(old);
+static bool player_staging_mark_path(const char *staging, char *out, size_t out_size) {
+    int written = snprintf(out, out_size, "%s%cnakagawa.txt", staging, nk_platform_path_separator());
+    return written > 0 && (size_t)written < out_size;
 }
 
-/* Takes the exchange back. A new copy that can't move stays, with its own note: it is this disc's.
-   A copy is only ever put beside its own note, so when one of the two can't move, the old copy
-   stays aside, and the next check makes the disc's own again. */
-static void player_pending_copy_undo(PlayerPendingCopy *item) {
-    char old_path[sizeof(item->path) + 16], old_note[sizeof(item->note) + 16];
-    snprintf(old_path, sizeof(old_path), "%s.previous", item->path);
-    snprintf(old_note, sizeof(old_note), "%s.previous", item->note);
-    if (item->copy_placed && player_saves_rename(item->path, item->staged) != 0) {
-        player_pending_copy_keep(item);
-        return;
+/* Deletes the first `files` copies and notes in the folder, and then the folder. */
+static void player_staging_clear(const char *staging, unsigned files) {
+    char path[NK_MAX_PATH * 2 + 80], text[sizeof(k_staging_mark)];
+    if (!player_staging_mark_path(staging, path, sizeof(path))) return;
+    FILE *mark = nk_platform_open_regular_file(path);
+    size_t length = mark ? fread(text, 1, sizeof(text), mark) : 0u;
+    if (mark) fclose(mark);
+    if (length != sizeof(k_staging_mark) - 1u || memcmp(text, k_staging_mark, length) != 0) return;
+    static const char *const ends[] = {".new", ".new.source"};
+    for (unsigned i = 0; i < files; i++) {
+        for (size_t end = 0; end < sizeof(ends) / sizeof(ends[0]); end++) {
+            if (!player_staging_path(staging, i, ends[end], path, sizeof(path))) return;
+            /* One that can't go keeps the text, and the next check tries again. */
+            if (nk_remove_utf8(path) != 0 && !nk_platform_path_missing(path)) return;
+        }
     }
-    item->copy_placed = false;
-    if (item->note_placed && player_saves_rename(item->note, item->fresh) != 0) return;
-    item->note_placed = false;
-    if (item->note_aside && player_saves_rename(old_note, item->note) != 0) return;
-    item->note_aside = false;
-    if (item->copy_aside && player_saves_rename(old_path, item->path) == 0) item->copy_aside = false;
+    if (player_staging_mark_path(staging, path, sizeof(path)) && nk_remove_utf8(path) == 0)
+        (void)nk_platform_remove_empty_dir(staging);
+}
+
+static bool player_staging_make(PlayerCopiesLock *copies, const char *directory) {
+    if (copies->staging[0]) return true;
+    for (unsigned number = 1u; number <= 9u; number++) {
+        char staging[sizeof(copies->staging)], path[NK_MAX_PATH * 2 + 80];
+        int written = snprintf(staging, sizeof(staging), "%s%cnakagawa-new-%u", directory,
+                               nk_platform_path_separator(), number);
+        if (written <= 0 || (size_t)written >= sizeof(staging) ||
+            !player_staging_mark_path(staging, path, sizeof(path))) return false;
+        if (!nk_platform_path_missing(staging))
+            player_staging_clear(staging, PLAYER_MAX_GUEST_MODULES + 1u);
+        int made = nk_platform_mkdir_exclusive_private(staging);
+        if (made < 0) return false;
+        if (made > 0) continue;
+        FILE *mark = nk_platform_fopen_private(path, "wbx");
+        bool ok = mark && fputs(k_staging_mark, mark) >= 0;
+        if (mark && fclose(mark) != 0) ok = false;
+        if (!ok) {
+            (void)nk_remove_utf8(path);
+            (void)nk_platform_remove_empty_dir(staging);
+            return false;
+        }
+        memcpy(copies->staging, staging, (size_t)written + 1u);
+        return true;
+    }
+    return false;
+}
+
+/* What an exchange may wait for other programs that have its files open, all together. */
+#define PLAYER_COPIES_WAIT_MS 3000u
+
+/* The old copy goes only while its bytes are still those its note names: the player can have put
+   a file of their own there since the check. */
+static bool player_old_copy_goes(const PlayerPendingCopy *item) {
+    char now[65];
+    if (nk_platform_path_missing(item->path)) return true;
+    if (!player_hash_file(item->path, now) || strcmp(now, item->old) != 0) return false;
+    (void)player_copies_remove(item->path);
+    return nk_platform_path_missing(item->path);
+}
+
+/* The new copies take their places: every old copy goes, then every note is replaced, then every
+   new copy comes. Each of the three is on the disk before the next, and the first step that fails
+   ends it: that item is the answer, NULL when the set is whole. A copy of this player's is never
+   beside the note of another one. What a failure or a stop leaves is the folder as it was, or a
+   note without its copy, and then the next check makes the set again (player_copies_interrupted). */
+static const PlayerPendingCopy *player_copies_place(PlayerCopiesLock *copies, const char *directory) {
+    NkMoveWait wait = {PLAYER_COPIES_WAIT_MS, false};
+    for (PlayerPendingCopy *item = copies->first; item; item = item->next)
+        if (item->old[0] && !player_old_copy_goes(item)) return item;
+    (void)nk_platform_sync_dir(directory);
+    for (PlayerPendingCopy *item = copies->first; item; item = item->next) {
+        char note[sizeof(item->staged) + 8], from[65], as_written[65];
+        if (!item->staged[0]) {
+            item->placed = true;
+            (void)nk_remove_utf8(item->note);
+        } else if (player_read_copy_note(item->note, from, as_written) == PLAYER_NOTE_OTHER ||
+                   !player_decrypted_source_path(item->staged, note, sizeof(note)) ||
+                   player_saves_replace_within(note, item->note, &wait) != 0) {
+            return item;
+        }
+    }
+    (void)nk_platform_sync_dir(directory);
+    for (PlayerPendingCopy *item = copies->first; item; item = item->next) {
+        if (!item->staged[0]) continue;
+        item->placed = player_saves_rename_within(item->staged, item->path, &wait) == 0 ||
+                       player_saves_moved_anyway(item->staged, item->path);
+        if (!item->placed) return item;
+    }
+    (void)nk_platform_sync_dir(directory);
+    return NULL;
+}
+
+typedef struct {
+    const char *folder;
+    bool found;
+} PlayerLoneNote;
+
+static bool player_find_lone_note(const char *name, bool is_dir, void *user) {
+    PlayerLoneNote *lone = user;
+    char copy[NK_MAX_PATH * 2 + 320];
+    const size_t length = strlen(name), end = strlen(".source");
+    if (is_dir || length <= end || strcmp(name + length - end, ".source") != 0) return true;
+    int written = snprintf(copy, sizeof(copy), "%s%c%.*s", lone->folder, nk_platform_path_separator(),
+                           (int)(length - end), name);
+    lone->found = written > 0 && (size_t)written < sizeof(copy) && nk_platform_path_missing(copy);
+    return !lone->found;
+}
+
+/* A note without its copy: an exchange was stopped or a step of it failed. The copies that are
+   there can then be of two discs, so even a check that only looks compares each with its own. */
+static bool player_copies_interrupted(const char *directory) {
+    PlayerLoneNote lone = {directory, false};
+    return nk_platform_dir_exists(directory) &&
+           nk_platform_list_dir(directory, player_find_lone_note, &lone) && lone.found;
 }
 
 /* What the check says of a copy that was not renewed. */
@@ -29586,34 +29704,23 @@ static const char *player_copy_renewal_text(PlayerCopyRenewal renewal,
                   : "the copy of another disc's program could not be replaced";
 }
 
-/* Written before the copy takes its place, so no copy of this player's is ever without one. The
-   note is a new file that takes the name in one step. The name itself is never opened for
-   writing, so nothing is written through a link there or into a file that has a second name: a
-   link under the name goes as the link it is, and the file it names stays as it was. */
+/* The note of a new copy, beside it until both take their places. player_copies_place puts it
+   under its name in one step. The name itself is never opened for writing, so nothing is written
+   through a link there or into a file that has a second name. */
 static bool player_record_decrypted_source(const char *iso_path, const char *member_path,
-                                           const char *staged, const char *destination) {
-    char record_path[NK_MAX_PATH * 2 + 340];
-    char fresh[NK_MAX_PATH * 2 + 352];
+                                           const char *staged) {
+    char note[NK_MAX_PATH * 2 + 88];
     char from[65], as_written[65];
-    NkIsoReader *reader;
-    FILE *record;
-    bool ok;
-    int written;
-    if (!player_decrypted_source_path(destination, record_path, sizeof(record_path))) return false;
-    written = snprintf(fresh, sizeof(fresh), "%s.writing", record_path);
-    if (written < 0 || (size_t)written >= sizeof(fresh)) return false;
-    reader = nk_iso_reader_open(iso_path);
-    ok = player_hash_disc_member(reader, member_path, from) && player_hash_file(staged, as_written);
+    if (!player_decrypted_source_path(staged, note, sizeof(note))) return false;
+    NkIsoReader *reader = nk_iso_reader_open(iso_path);
+    bool ok = player_hash_disc_member(reader, member_path, from) && player_hash_file(staged, as_written);
     if (reader) nk_iso_reader_close(reader);
     if (!ok) return false;
-    (void)nk_remove_utf8(fresh);   /* what a stopped write left */
-    record = nk_platform_fopen_private(fresh, "wbx");
+    FILE *record = nk_platform_fopen_private(note, "wbx");
     if (!record) return false;
     ok = fprintf(record, "sha256:%s sha256:%s\n", from, as_written) > 0 &&
          nk_platform_sync_file(record);
-    if (fclose(record) != 0) ok = false;
-    if (!ok) (void)nk_remove_utf8(fresh);
-    return ok;
+    return fclose(record) == 0 && ok;
 }
 
 static const char *player_decrypt_disc_file(PlayerCopiesLock *copies,
@@ -29622,7 +29729,9 @@ static const char *player_decrypt_disc_file(PlayerCopiesLock *copies,
                                             const char *destination, bool module,
                                             const NkKeystore *shared_keys,
                                             char *detail, size_t detail_size) {
-    char staged[NK_MAX_PATH * 2 + 340];
+    char staged[NK_MAX_PATH * 2 + 80];
+    char note[NK_MAX_PATH * 2 + 340];
+    char from[65], as_written[65];
     char key_error[160];
     uint8_t *plain = NULL;
     size_t plain_size = 0;
@@ -29637,8 +29746,16 @@ static const char *player_decrypt_disc_file(PlayerCopiesLock *copies,
         }
         return "RESOURCE_LIMIT";
     }
-    int written = snprintf(staged, sizeof(staged), "%s.decrypting", destination);
-    if (written < 0 || (size_t)written >= sizeof(staged)) return "IO_FAILURE";
+    if (!player_decrypted_source_path(destination, note, sizeof(note))) return "IO_FAILURE";
+    /* A file of the player's under the note's name stays. Without a note the copy would later be
+       taken for the player's own, so it isn't made. */
+    if (player_read_copy_note(note, from, as_written) == PLAYER_NOTE_OTHER) {
+        if (detail && detail_size) {
+            snprintf(detail, detail_size, "%.200s is not Nakagawa's record of a decrypted file",
+                     player_path_base_name(note));
+        }
+        return "OUTPUT_EXISTS";
+    }
     if (shared_keys == NULL) {
         key_error[0] = '\0';
         keys = nk_keystore_create();
@@ -29672,29 +29789,24 @@ static const char *player_decrypt_disc_file(PlayerCopiesLock *copies,
         }
         return "IO_FAILURE";
     }
-    if (!nk_platform_mkdir_p_private(directory)) {
+    if (!nk_platform_mkdir_p_private(directory) || !player_staging_make(copies, directory)) {
         free(plain);
         if (detail && detail_size) snprintf(detail, detail_size, "the title's folder could not be made");
         return "IO_FAILURE";
     }
-    /* A new file, as the note is: what a stopped run left under the name goes first. */
-    (void)nk_remove_utf8(staged);
-    out = nk_platform_fopen_private(staged, "wbx");
-    if (out == NULL || fwrite(plain, 1, plain_size, out) != plain_size) {
-        if (out) fclose(out);
+    if (!player_staging_path(copies->staging, copies->staged++, ".new", staged, sizeof(staged))) {
         free(plain);
-        (void)nk_remove_utf8(staged);
-        if (detail && detail_size) snprintf(detail, detail_size, "the decrypted file could not be written");
         return "IO_FAILURE";
     }
+    out = nk_platform_fopen_private(staged, "wbx");
+    bool whole = out && fwrite(plain, 1, plain_size, out) == plain_size && nk_platform_sync_file(out);
     free(plain);
-    if (fclose(out) != 0) {
-        (void)nk_remove_utf8(staged);
+    if (out && fclose(out) != 0) whole = false;
+    if (!whole) {
         if (detail && detail_size) snprintf(detail, detail_size, "the decrypted file could not be written");
         return "IO_FAILURE";
     }
     if (!player_is_usable_mips_elf32(staged, module)) {
-        (void)nk_remove_utf8(staged);
         if (detail && detail_size) {
             snprintf(detail, detail_size, "the decrypted file is not a usable MIPS ELF32 %s",
                      module ? "module" : "program");
@@ -29703,19 +29815,12 @@ static const char *player_decrypt_disc_file(PlayerCopiesLock *copies,
     }
     PlayerPendingCopy *item = copies->last;
     if (!item || strcmp(item->path, destination)) {
-        if (!nk_platform_path_missing(destination)) {
-            (void)nk_remove_utf8(staged);
-            return "OUTPUT_EXISTS";
-        }
-        item = player_pending_copy(copies, destination, member_path, false, module);
+        if (!nk_platform_path_missing(destination)) return "OUTPUT_EXISTS";
+        item = player_pending_copy(copies, destination, member_path, "", module);
     }
-    if (!item || !player_record_decrypted_source(iso_path, member_path, staged, destination)) {
-        (void)nk_remove_utf8(staged);
-        return "IO_FAILURE";
-    }
+    if (!item || !player_record_decrypted_source(iso_path, member_path, staged)) return "IO_FAILURE";
     item->module = module;
     memcpy(item->staged, staged, strlen(staged) + 1);
-    snprintf(item->fresh, sizeof item->fresh, "%s.writing", item->note);
     if (nk_title_manifest_thread_cancelled()) return "CANCELLED";
     return "VALIDATED_DECRYPTED";
 }
@@ -29740,6 +29845,10 @@ static const char *player_decrypt_plain_reason(const char *status) {
     }
     if (strcmp(status, "IO_FAILURE") == 0 || strcmp(status, "RESOURCE_LIMIT") == 0) {
         return "a file couldn't be read or written";
+    }
+    if (strcmp(status, "OUTPUT_EXISTS") == 0) {
+        return "a file in the game's folder has a name Nakagawa needs, such as EBOOT.elf.source, "
+               "so move it to another folder";
     }
     return "something went wrong inside Nakagawa";
 }
@@ -29778,18 +29887,17 @@ static void player_module_row_plain(PlayerCompatibilityPreflight *preflight, con
     }
 }
 
-/* The copies of a check could not all take their places, and the earlier ones are back. The
-   counts, the files to add and the rows then say what the folder holds, not what was decrypted.
-   `failed` is the one that stopped it: its row is the one that blocks. */
+/* The exchange stopped at `failed`, whose row is the one that blocks. The counts, the files to add
+   and the rows then say what the folder holds, not what was decrypted. */
 static void player_copies_not_placed(PlayerCompatibilityPreflight *preflight,
                                      const PlayerCopiesLock *copies,
                                      const PlayerPendingCopy *failed) {
     for (const PlayerPendingCopy *item = copies->first; item; item = item->next) {
         const bool missing = nk_platform_path_missing(item->path);
+        if (item->placed || (!item->staged[0] && missing && item != failed)) continue;
         const char *name = player_path_base_name(item->path);
         PlayerPreflightCheck *row = NULL;
         char folder[NK_MAX_PATH * 2];
-        if (item->copy_placed || (!item->staged[0] && missing && item != failed)) continue;
         if (item->staged[0]) preflight->input.encrypted_ready--;
         player_input_note_file(&preflight->input, name, item->source,
                                missing ? PLAYER_INPUT_FILE_NEEDED : PLAYER_INPUT_FILE_UNUSABLE);
@@ -29798,11 +29906,11 @@ static void player_copies_not_placed(PlayerCompatibilityPreflight *preflight,
                 row = &preflight->checks[i];
         }
         if (!row || (item != failed && row->status != PREFLIGHT_OK)) continue;
-        const char *detail = item->replace
-            ? player_copy_renewal_text(PLAYER_COPY_NOT_REPLACED, copies, item->module)
-            : "the decrypted file could not be written";
-        if (!player_path_parent_folder(item->path, folder, sizeof(folder))) folder[0] = '\0';
         const PlayerPreflightStatus status = item == failed ? PREFLIGHT_UNSUPPORTED : PREFLIGHT_MISSING;
+        const char *detail = missing
+            ? "the decrypted file could not be written"
+            : player_copy_renewal_text(PLAYER_COPY_NOT_REPLACED, copies, item->module);
+        if (!player_path_parent_folder(item->path, folder, sizeof(folder))) folder[0] = '\0';
         const size_t count = preflight->count;
         if (item->module) {
             char message[1024];
@@ -31026,10 +31134,6 @@ static PlayerDecryptedEbootState player_find_decrypted_eboot(
    decrypted from the disc with the built-in game tables (#295); a plain copy
    the user put there always wins.  CFW patch-module exclusion stays the
    intake route's named job. */
-/* Disc surveys found 35+ PRXs in one folder; 256 covers that count with a
-   fixed upper bound for malformed images. */
-#define PLAYER_MAX_GUEST_MODULES 256
-
 typedef struct {
     char name[256];       /* host name: keys the copy in the per-title folder */
     char disc_name[256];  /* the file's own name on the disc */
@@ -32348,7 +32452,8 @@ static void player_classify_input(const GameRecord *game, const char *runtime_ro
     }
 }
 
-/* renew_copies: a build or Check again can renew copies from another disc (#5583).
+/* renew_copies: a build or Check again can renew copies from another disc (#5583), and so can any
+   check after an exchange that was not finished.
    A build skips the rows about playing. A worker gets its roots from the request. */
 static void player_build_compatibility_preflight_for_game(
     PlayerApp *app, const GameRecord *game,
@@ -32373,7 +32478,11 @@ static void player_build_compatibility_preflight_for_game(
     }
     /* Taken only when a decrypted copy has to change; released once the copies are checked. */
     PlayerCopiesLock copies;
+    char copies_dir[NK_MAX_PATH * 2], copies_elf[NK_MAX_PATH * 2];
     player_copies_lock_init(&copies, runtime_root, game->disc_id);
+    if (!player_decrypted_eboot_paths(runtime_root, game->disc_id, copies_dir, sizeof(copies_dir),
+                                      copies_elf, sizeof(copies_elf))) copies_dir[0] = '\0';
+    else if (player_copies_interrupted(copies_dir)) renew_copies = true;
     /* What the disc's program input is (#308): counted below, as the EXECUTABLE
        and GUEST_MODULES checks look at each program file. */
     PlayerInputReport *input = &preflight->input;
@@ -32582,35 +32691,22 @@ static void player_build_compatibility_preflight_for_game(
         !player_check_guest_modules(game, preflight, runtime_root, renew_copies, &copies)) {
         input_unsupported = true;
     }
-    /* The checked program files take their places together under the build lock, without more
-       disc reads. This is the last look at a cancel: once the set is in place the check ends as
-       one that nobody cancelled, and until then a failure brings the earlier set back. */
+    /* The checked program files take their places together under the build lock. This is the last
+       look at a cancel: from here the check changes the folder, and its answer says what became
+       of that. */
     if (copies.first && !input_unsupported && !input->files_needed &&
         input->encrypted_ready == input->encrypted_total && !nk_title_manifest_thread_cancelled()) {
-        const PlayerPendingCopy *failed = NULL;
-        for (PlayerPendingCopy *item = copies.first; item && !failed; item = item->next) {
-            if (!player_pending_copy_exchange(item)) failed = item;
-        }
-        for (PlayerPendingCopy *item = copies.first; item; item = item->next) {
-            if (failed) player_pending_copy_undo(item);
-            else player_pending_copy_keep(item);
-        }
-        if (failed) {
-            player_copies_not_placed(preflight, &copies, failed);
-        } else {
-            input->copies_kept = true;
-            nk_title_manifest_set_thread_cancel_check(NULL, NULL);
-        }
+        nk_title_manifest_set_thread_cancel_check(NULL, NULL);
+        input->copies_changed = true;
+        const PlayerPendingCopy *failed = player_copies_place(&copies, copies_dir);
+        if (failed) player_copies_not_placed(preflight, &copies, failed);
     }
     while (copies.first) {
         PlayerPendingCopy *item = copies.first;
         copies.first = item->next;
-        if (item->staged[0] && !item->copy_placed) {
-            (void)nk_remove_utf8(item->staged);
-            (void)nk_remove_utf8(item->fresh);
-        }
         free(item);
     }
+    if (copies.staging[0]) player_staging_clear(copies.staging, copies.staged);
     player_copies_lock_release(&copies);
     player_classify_input(game, runtime_root, input, input_unsupported);
     if ((build_root && !inspection) || nk_title_manifest_thread_cancelled()) return;
@@ -35492,9 +35588,9 @@ void player_build_disc_read(const PlayerBuildDiscRequest *request,
     out->session_generation = request->session_generation;
     snprintf(out->variant, sizeof(out->variant), "%s", request->variant);
     if (image) snprintf(out->iso_path, sizeof(out->iso_path), "%s", image->iso_path);
-    /* A read that was stopped looks like a disc that differs. One that has put its copies in the
-       game's folder was not stopped, whatever was asked since. */
-    out->result = !input->copies_kept && cancelled && cancelled(user) ? PLAYER_BUILD_DISC_CANCELLED
+    /* A read that was stopped looks like a disc that differs. One that came to change the copies in
+       the game's folder was not stopped, whatever was asked since and however that ended. */
+    out->result = !input->copies_changed && cancelled && cancelled(user) ? PLAYER_BUILD_DISC_CANCELLED
                                                                       : result;
 }
 

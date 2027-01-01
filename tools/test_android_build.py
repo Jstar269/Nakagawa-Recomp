@@ -826,7 +826,7 @@ _SAVE_TREE_PROBE = r"""
                             new File(hd.poll(), "boundary-" + length));
                 throw new AssertionError("empty stream with declared length");
             } catch (SaveTree.Refused e) {
-                assert e.check.equals(length == 0xffffffffL ? "changed" : "too-large");
+                assert e.check.equals(length == 0xffffffffL ? "changed" : "file-size");
             }
         }
         assert hd.remainingEntries == 65536 - 3;
@@ -4255,7 +4255,8 @@ public class SaveRoute extends SDLActivity {
         StructStat[] refused = { new StructStat(file, 2, 1), new StructStat(0010600, 1, 1),
                                  new StructStat(file, 1, 0x100000000L), null };
         for (StructStat stat : refused) {
-            need("unreadable:read".equals(copied(inbox, "ULJM05170", stat)), "no second name, pipe or 4 GiB file");
+            String why = stat != null && stat.st_size > 0xffffffffL ? "file-size" : "read";
+            need(("unreadable:" + why).equals(copied(inbox, "ULJM05170", stat)), "no second name, pipe or 4 GiB file");
             need(Os.asked == 1 && AssetFileDescriptor.closed == 1, "the refused file is closed unread");
             need(inbox.list().length == kept, "a refused copy leaves nothing");
         }
@@ -4590,7 +4591,7 @@ class AndroidExdataDocumentTests(_SaveRouteJava, unittest.TestCase):
         for name, change in {
             "links": (" || stat.st_nlink != 1", ""),
             "kind": ("!OsConstants.S_ISREG(stat.st_mode) || ", ""),
-            "size": (" || stat.st_size > 0xffffffffL", ""),
+            "size": ("if (stat.st_size > SaveTree.MAX_FILE) throw SaveTree.fileSize();", ""),
         }.items():
             with self.subTest(dropped=name):
                 ran = self._hd(self._classes(name, change))

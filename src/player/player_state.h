@@ -1336,7 +1336,7 @@ typedef struct {
     size_t encrypted_total;  /* encrypted program files on the disc */
     size_t encrypted_ready;  /* of those, how many have a usable decrypted copy, or can be
                                 decrypted once the others are supplied */
-    bool copies_kept;        /* this check put its copies in the folder: no cancel undoes that */
+    bool copies_changed;     /* this check began to change the folder's copies: too late to cancel */
 } PlayerInputReport;
 
 /* A stable lower-case name for the developer log and tests ("encrypted-retail"). */

@@ -2007,6 +2007,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_EXDATA_ADDED "Added %s.%s"
 #define NK_UI_EN_ADAPTER_EXDATA_EXISTS "EXDATA/%s already exists."
 #define NK_UI_EN_ADAPTER_EXDATA_SIZE "The folder is larger than 4 GiB."
+#define NK_UI_EN_ADAPTER_EXDATA_FILE "A file in the folder is too large. Each file must be smaller than 4 GiB."
 #define NK_UI_EN_ADAPTER_EXDATA_COUNT "The folder holds more than 65,536 files and folders."
 #define NK_UI_EN_ADAPTER_SAVES_REPLACE_BACKUP " If this replaced a save, check Backups or Kept copies for the old save."
 #define NK_UI_EN_ADAPTER_SAVES_ADD_ERROR_TITLE "The save was not added"
