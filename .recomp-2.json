@@ -1,0 +1,46 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "LittleBigPlanet",
+  "wikidata": "Q282548",
+  "system": "PSP",
+  "type": "recomp",
+  "original": {
+    "region": "USA",
+    "revision": "2.00",
+    "serial": "UCUS98744"
+  },
+  "project": "Nakagawa Recomp",
+  "status": "in-progress",
+  "targets": [
+    "Windows"
+  ],
+  "toolchain": "Nakagawa",
+  "approach": "Static recompiler for PSP games in general: add a disc image you own and it builds that game. The code becomes C ahead of time, with a native runtime and a Vulkan player.",
+  "maintainers": [
+    {
+      "name": "Jstar269",
+      "link": "https://github.com/Jstar269"
+    }
+  ],
+  "links": [
+    {
+      "label": "Compatibility",
+      "url": "https://github.com/Jstar269/nakagawa-recomp/blob/main/docs/COMPATIBILITY.md"
+    },
+    {
+      "label": "Decomp (lbp-psp-decomp)",
+      "url": "https://github.com/Jstar269/lbp-psp-decomp"
+    }
+  ],
+  "help": [
+    "Testing levels past the first tutorial",
+    "PSP hardware measurements"
+  ],
+  "tags": [
+    "psp",
+    "static-recompilation",
+    "vulkan",
+    "sdl3"
+  ],
+  "notes": "Experimental. On disc version 2.00 it reaches the first tutorial level in a test. Nothing past the start of that level has been checked. Bring your own copy of the game: no game data is included and nothing is downloaded."
+}

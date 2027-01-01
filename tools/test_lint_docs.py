@@ -2271,6 +2271,24 @@ class RecompListingMetadataTests(unittest.TestCase):
         self.assertIn("console-bound keys", notes)
         self.assertIn("no game data", notes)
 
+    def test_each_listing_claims_what_the_compatibility_page_says(self) -> None:
+        # The board reads one game from .recomp.json and another from .recomp-2.json.
+        first, second = (json.loads((ROOT / name).read_text(encoding="utf-8"))
+                         for name in (".recomp.json", ".recomp-2.json"))
+        page = " ".join((ROOT / "docs/COMPATIBILITY.md").read_text(encoding="utf-8").split())
+        for key in ("$schema", "project", "system", "type", "toolchain", "approach", "maintainers"):
+            self.assertEqual(first[key], second[key], key)
+        self.assertEqual((first["status"], first["original"]["serial"]), ("released", "UCUS98701"))
+        self.assertIn("is playable, with full matches and Story Mode", page)
+        self.assertIn("full matches and Story Mode", first["notes"])
+        self.assertIn("Linux and Android are Experimental", first["notes"])
+        # LittleBigPlanet: no more than the page records, in the same words.
+        self.assertEqual((second["status"], second["original"]["serial"]), ("in-progress", "UCUS98744"))
+        for text in (page, second["notes"]):
+            self.assertIn("othing past the start of that level has been checked", text)
+        self.assertIn("Experimental", second["notes"])
+        self.assertIn("no game data is included", second["notes"])
+
 
 class TestFontUpdaterLimit(unittest.TestCase):
     """#5340: the newest updater the font reader takes is stated where a player looks."""
