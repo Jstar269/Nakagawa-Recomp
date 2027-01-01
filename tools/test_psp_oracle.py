@@ -15113,6 +15113,10 @@ class VfpuForms2ProbeTests(unittest.TestCase):
 class GeListInHandlerProbeTests(unittest.TestCase):
     """CASE=ge-list-in-handler (336, PSP-GE-SIGNAL-003, #6341)."""
 
+    probe: str
+    section: str
+    bodies: dict[str, str]
+
     @classmethod
     def setUpClass(cls) -> None:
         root = Path(__file__).parents[1]
