@@ -12739,7 +12739,7 @@
       "hardware_evidence": "MEASURED",
       "evidence_ref": "docs/HARDWARE_ORACLE.md#lookup-and-print-returns-6301",
       "evidence_cases": ["control", "answer", "hle-callback-nids-done"],
-      "measurement_note": "Measured by one 2026-12-31 (UTC) PSP-3000 launch (boot 522, XMB context) of commit e20d332368cc, case hle-callback-nids: 3 records including done, all PASS, acceptance-eligible. Fresh boot, PSPLink, system software 6.61 (PSPLink pspver 6.6.0) with ARK-5 5.3.1. sceKernelPrintf control 0. Answer result 0, outputs [3,0,0,0,0,0,0,0]. Lookup masks for 0xe81caf8f, 0x9f9b46b9 and 0x0ed48fe2 in ThreadManForUser, ThreadManForKernel, SysMemUserForUser and LoadExecForUser. Only the control was found. Neither target was called. Done out0 2.",
+      "measurement_note": "Measured by one 2026-12-31 (UTC) PSP-3000 launch (boot 522, XMB context) of commit e20d332368cc, case hle-callback-nids: 3 records including done, all PASS, acceptance-eligible. Fresh boot, PSPLink, system software 6.61 (PSPLink pspver 6.6.0) with ARK-5 5.3.1. sceKernelPrintf control 0. Answer result 0, outputs [3,0,0,0,0,0,0,0]. Lookup masks for 0xe81caf8f, 0x9f9b46b9 and 0x0ed48fe2 in ThreadManForUser, ThreadManForKernel, SysMemUserForUser and LoadExecForUser. Only the control was found, in both ThreadMan libraries. The other two had no control. Neither target was called. Done out0 2.",
       "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_callback_nids.prx",
       "apis": ["sctrlHENFindFunction"], "issues": [6301],
       "diagnostic_case_ids": ["hle-callback-nids"], "case_ids": ["control", "answer", "hle-callback-nids-done"]
