@@ -418,6 +418,14 @@
       }
     },
     {
+      "path": ".recomp-3.json",
+      "classification": "reviewed_configuration",
+      "evidence": {
+        "source": "configuration review",
+        "statement": "configuration or dependency metadata reviewed for public release"
+      }
+    },
+    {
       "path": ".recomp.json",
       "classification": "reviewed_configuration",
       "evidence": {
