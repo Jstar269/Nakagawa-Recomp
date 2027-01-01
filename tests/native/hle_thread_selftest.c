@@ -115879,7 +115879,7 @@ static void test_memory_profile(uint32_t mib, uint32_t image_end) {
     CpuState cpu = {0};
     expect(sr_syscall(&cpu, 0xacbd88cau) == top - 0x08800000u, "partition size");
     if (s_failures) return;
-    MEM_W8(image_end - 1, 0x55);
+    memset(SR_HOST(image_end - 64u), 0x55, 64u);
     if (mib > 32) {
         expect(!sched_create_thread(0x08804000u, 32, top - base + 4096), "image blocks a stack");
         expect(pp_alloc(1, top - base + 4096, 0) == 0x800200d9u, "image blocks High");
@@ -115895,7 +115895,9 @@ static void test_memory_profile(uint32_t mib, uint32_t image_end) {
            "the root stack is the top 256 KiB, whatever the arguments are");
     expect(entry && entry->arglen == 2u && entry->argp == top - 0x110u && MEM_R8(entry->argp) == 'B',
            "the arguments are in the root stack");
-    expect(MEM_R8(image_end - 1) == 0x55, "boot preserved the image");
+    uint32_t kept = 0u;
+    while (kept < 64u && MEM_R8(image_end - 1u - kept) == 0x55) kept++;
+    expect(kept == 64u, "boot preserved the image");
     reset_fixture();
     s_fixture_loaded_end = image_end;
     sr_hle_test_partition_reset();
