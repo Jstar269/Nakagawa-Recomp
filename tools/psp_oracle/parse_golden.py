@@ -4704,6 +4704,36 @@ _register_campaign_probe("sas-voice", "PSP-SAS-012", {
     **{f"sas-voice-s{n:04d}": 64 for n in range(SAS_VOICE_STREAM_RECORDS)},
 })
 
+# sas-generators (338, probe.c): #6301, #2807, #5651. k_sg_cells in order, each with the grains it mixes: 80 words for
+# its calls, then two records of samples for each grain.
+_SAS_GENERATORS_WAVES = ("000", "001", "002", "010", "025", "033", "050", "075", "098", "099", "100", "101", "127", "128",
+                         "255", "256", "minus-1")
+_SAS_GENERATORS_PITCHES = ("p0001", "p0333", "p0800", "p1001", "p2000", "p4000")
+SAS_GENERATORS_CELLS: dict[str, int] = {
+    **{f"noenv-{name}": 8 for name in ("vag", "vag-again", "pcm", "noise", "steep", "tri", "novol", "after")},
+    **dict.fromkeys(("square", "square-p0800", "square-p2000", "square-p4000"), 4),
+    **{f"{wave}-{value}": 4 for value in _SAS_GENERATORS_WAVES for wave in ("steep", "tri")},
+    **{f"{wave}-{pitch}": 4 for wave in ("steep", "tri") for pitch in _SAS_GENERATORS_PITCHES},
+    "steep-long": 16, "tri-long": 16,
+    **{f"{wave}-{how}": 4 for how in ("change", "pitch", "rekey", "pause") for wave in ("steep", "tri")},
+    **dict.fromkeys(("grain-064", "grain-096", "grain-128"), 7),
+    **{f"loop-{name}": 4 for name in ("whole", "no-start", "not-asked", "middle", "two-starts", "no-flags", "end-1",
+                                      "early", "no-end")},
+    "loop-stale": 6, "pcm-p0000": 4, "pcm-zero-first": 4, "pcm-zero-between": 5, "pcm-zero-again": 6,
+    **{f"over-{first}-{second}": 8 for first in ("vag", "pcm", "noise", "steep", "tri")
+       for second in ("vag", "pcm", "noise", "steep", "tri")
+       if first != second or first not in ("steep", "tri")},     # the change cells have those
+    **{f"paused-{first}-{second}": 7 for first in ("vag", "pcm") for second in ("vag", "pcm", "noise", "steep")},
+    **{f"release-{first}-{second}": 8 for first in ("vag", "pcm", "noise") for second in ("vag", "pcm", "noise", "steep")},
+    "last-square": 4, "last-steep": 4,
+}
+_register_campaign_probe("sas-generators", "PSP-SAS-014", {
+    "sg-setup": 10,
+    **{f"sg-{cell}-{part}": count for cell, grains in SAS_GENERATORS_CELLS.items()
+       for part, count in (("c", 80), *((f"s{n:02d}", 64) for n in range(2 * grains)))},
+    "sg-scan-steep": 11, "sg-scan-tri": 11, "sg-teardown": 4,
+})
+
 # sas-end (235, probe.c): #6094, when the SAS end flags change. The cells are probe.c's k_sas_end_cells table, in
 # order; every record is 16 words but the 4-word load record.
 SAS_END_CELLS = ("key", "again", "quick", "vag", "pcm", "pause", "set", "mix", "voices", "bare")

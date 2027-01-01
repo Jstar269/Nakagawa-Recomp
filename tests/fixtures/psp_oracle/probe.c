@@ -205,6 +205,9 @@ PSP_MODULE_INFO("NAKAGAWA_PSP_ORACLE", 0, 1, 0);
 #define PSP_ORACLE_CASE_SAS_ATRAC3 227
 /* #3413: the SAS effect after each of its calls (run_sas_rev). */
 #define PSP_ORACLE_CASE_SAS_EFFECT 302
+/* #6301, #2807, #5651: the SAS wave generators, voices without an envelope, new sounds on busy voices, VAG loops with
+   odd flags, a PCM voice at pitch 0, and the mixes after __sceSasSetGrain; see run_sas_generators. */
+#define PSP_ORACLE_CASE_SAS_GENERATORS 338
 /* #286: the Media Engine boundary words (sceVideocodec, sceMpegbase, sceAudiocodec); see run_vcodec_words. */
 #define PSP_ORACLE_CASE_VCODEC_WORDS 160
 
@@ -500,6 +503,8 @@ static void emit(int emulated, const char *text) {
 #define PROBE_HOST0_LOG "host0:/sas_atrac3_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_EFFECT
 #define PROBE_HOST0_LOG "host0:/sas_effect_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_GENERATORS
+#define PROBE_HOST0_LOG "host0:/sas_generators_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
 #define PROBE_HOST0_LOG "host0:/vcodec_words_log.txt"
 #endif
@@ -8210,6 +8215,10 @@ static volatile int s_glh_restart_needed;
 /* A list did not end, so the GE may still use this module: as above. */
 static volatile int s_ger_restart_needed;
 #endif
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_GENERATORS
+/* A SAS call did not return, so its thread still runs this module's code: as above. */
+static volatile int s_sg_restart_needed;
+#endif
 
 int module_stop(SceSize args, void *argp) {
     (void)args;
@@ -8219,6 +8228,9 @@ int module_stop(SceSize args, void *argp) {
 #endif
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_RET_EMPTY
     if (s_ger_restart_needed) return 1;
+#endif
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_GENERATORS
+    if (s_sg_restart_needed) return 1;
 #endif
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_LATE_PRX_TARGET
     return late_prx_module_stop();
@@ -17412,6 +17424,510 @@ static void run_sas_rest(int emulated) {
 }
 #endif
 
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_GENERATORS
+#include <pspsascore.h>
+#include <psputility_avmodules.h>
+/* sas-generators (338, PSP-SAS-014, #6301, #2807, #5651): the SAS mixer's two wave generators, a voice without an
+ * envelope call, a new sound on a voice that holds another one, a PCM voice at pitch 0, VAG loops with missing or odd
+ * loop flags, and the length of the mixes after __sceSasSetGrain.
+ *
+ * Voice 0 of a core with 256 samples, 32 voices and stereo. Every cell is a list of calls that starts with an init;
+ * k_sg_cells is that list. SG_NEW is init, volume 0x1000 on both sides, and the envelope held at its top, as in
+ * sas-key. The cells named noenv- come first and have a core of their own, so that the first of them asks a core that
+ * was never initialised before and that no envelope call has reached. Its core is zeroed memory.
+ *
+ * The sounds, each with its own values, so that a sample names its sound and the place in it:
+ *   SG_RISE    VAG, 32 blocks of 28 samples, loops; block b holds ((b % 7) + 1) << 8
+ *   SG_FALL    the same, negated
+ *   SG_SQUARE  VAG, loops; 14 samples of 0x7000, then 14 of -0x7000: the control for the waves
+ *   SG_UP      PCM, 4096 samples, plays once; sample i is 0x1000 + 4 i
+ *   SG_DOWN    the same, negated
+ *   SG_AGAIN   PCM, 512 samples of SG_UP, goes back to sample 100
+ *   SG_LOOP n  VAG, 12 blocks (336 samples) of 1 to 7 and -1 to -5, << 8; k_sg_loops has the flags. 20 blocks of
+ *              +-0x7000 follow in memory, outside the size the call is given, the last with the end flag.
+ *
+ * Records, in this order:
+ *   sg-setup (10 words): 0 and 1 the loads of AVCODEC and SASCORE, then 2 the SDK version before, 3 the answer to
+ *     declaring 6.06 and 4 the version after, 5 init, 6 the grain, 7 to 9 three calls that must fail (voice 32, pitch
+ *     0x4001, noise 64). If one of them does not fail, or SASCORE or the init does, every cell is SKIP.
+ *   sg-<cell>-c (80 words): five words for each call of the cell: its answer; the height and the end flags after it;
+ *     for a mix the frames written, in the upper half 1 if a frame before the last written one was left alone and 2
+ *     if left and right differ somewhere, for other calls the grain and in the upper half the pause flags; for a mix
+ *     an FNV-1a hash of its frames as words, left low. A mix of several grains is one call; its answer is the first
+ *     of __sceSasCore that is not 0.
+ *   sg-<cell>-s00 and so on (64 words): the left samples of all mixes of the cell in a row, two in a word, the earlier
+ *     one low. Two records for each 256 samples asked for; what was not written stays SG_FILL.
+ *   sg-scan-steep and sg-scan-tri (11 words): of the arguments -2 to 300, 0 how many are taken, 1 the first and 2 the
+ *     last of them, 3 the answer to the first refused one, 4 how many refusals had another answer; then the answers to
+ *     5 0x7fffffff, 6 0x80000000, 7 0x10032, and for 8 voice -1 with 50, 9 voice 32 with 50, 10 voice 32 with 101.
+ *   sg-teardown (4 words): the unloads of SASCORE and AVCODEC, the cells that did not run, and microseconds.
+ *   sas-generators-done: the records before it.
+ *
+ * PASS: the cell ran and every init of it returned 0, whatever else the PSP answered. FAIL: an init was refused, or the
+ * square control was not heard; then the last record is FAIL too. SKIP: the cell did not run. A word that was not
+ * asked is SG_FILL.
+ *
+ * Between two runs only word 3 of sg-teardown may differ (a time). Nothing else holds a time, a handle or an address.
+ * The cells last-square and last-steep are the same as square and steep-050, at the end of the run.
+ *
+ * The buffer is filled with 0xA5A5 before each grain; a frame with both sides 0xA5A5 counts as not written.
+ *
+ * A worker makes all calls. It starts no cell after 170 s. If it has not ended after 210 s, a call hangs: main writes
+ * the end of the run as FAIL and the program refuses the unload. No list, no register and no file is touched. */
+#define SG_CASE "sas-generators"
+#define SG_TEST_ID "PSP-SAS-014"
+#define SG_FILL 0xA5A5A5A5u
+#define SG_LAST_START_US 170000000u
+#define SG_END_US 210000000u
+#define SG_GRAIN 256u
+#define SG_BUFFER_FRAMES 2112u                /* more than the largest grain */
+#define SG_STEPS 16u
+#define SG_STEP_WORDS 5u
+#define SG_WORDS 64u                          /* of a record of samples */
+#define SG_MOST_GRAINS 16u
+#define SG_LINE_MAX 1600
+#define SG_VAG_BLOCKS 32u
+#define SG_LOOP_BLOCKS 12u
+#define SG_LOOPS 9u
+#define SG_PCM_SAMPLES 4096u
+
+enum { SG_STOP, SG_INIT, SG_VOL, SG_ENV, SG_VAG, SG_PCM, SG_NOISE, SG_STEEP, SG_TRI, SG_PITCH, SG_ON, SG_OFF,
+       SG_PAUSE, SG_SETGRAIN, SG_MIX };
+
+typedef struct {
+    int op, value;
+} SgStep;
+
+typedef struct {
+    const char *name;
+    uint32_t core;
+    SgStep steps[SG_STEPS];
+} SgCell;
+
+/* The flag of a block: 0x06 starts the loop, 0x03 ends and repeats, 0x01 ends. loop: the call's last argument. */
+typedef struct {
+    int loop;
+    uint8_t flags[SG_LOOP_BLOCKS];
+} SgLoop;
+static const SgLoop k_sg_loops[SG_LOOPS] = {
+    {1, {6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3}},        /* 0 whole: the control */
+    {1, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3}},        /* 1 no start */
+    {0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3}},        /* 2 no start, and the call asks for no loop */
+    {1, {0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 3}},        /* 3 the start in block 4 */
+    {1, {0, 0, 6, 0, 0, 0, 6, 0, 0, 0, 0, 3}},        /* 4 two starts */
+    {1, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},        /* 5 no flag at all: the size ends it */
+    {1, {6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}},        /* 6 a start, and an end that does not repeat */
+    {1, {6, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 3}},        /* 7 a repeat in block 7 */
+    {1, {6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},        /* 8 a start and no end */
+};
+
+#define SG_RISE {SG_VAG, 0}
+#define SG_FALL {SG_VAG, 1}
+#define SG_SQUARE {SG_VAG, 2}
+#define SG_LOOP(n) {SG_VAG, 3 + (n)}
+#define SG_UP {SG_PCM, 0}
+#define SG_DOWN {SG_PCM, 1}
+#define SG_AGAIN {SG_PCM, 2}
+#define SG_HISS {SG_NOISE, 48}
+#define SG_S50 {SG_STEEP, 50}
+#define SG_T50 {SG_TRI, 50}
+#define SG_KEY {SG_ON, 0}
+#define SG_LIFT {SG_OFF, 0}
+#define SG_ONE {SG_MIX, 1}
+#define SG_TWO {SG_MIX, 2}
+#define SG_BARE {SG_INIT, 256}, {SG_VOL, 0x1000}
+#define SG_NEW SG_BARE, {SG_ENV, 0}
+
+/* No envelope call, on the second core. */
+#define SG_NOENV(name, sound) {name, 1, {SG_BARE, sound, SG_KEY, SG_ONE, SG_ONE, SG_ONE, SG_ONE, {SG_MIX, 4}}}
+/* One sound for four grains. */
+#define SG_PLAY(name, ...) {name, 0, {SG_NEW, __VA_ARGS__, SG_KEY, SG_ONE, SG_ONE, SG_ONE, SG_ONE}}
+#define SG_AT(name, sound, pitch) SG_PLAY(name, sound, {SG_PITCH, pitch})
+#define SG_STEEP_TRI(number, value) SG_PLAY("steep-" number, {SG_STEEP, value}), SG_PLAY("tri-" number, {SG_TRI, value})
+/* A second sound while the first one plays, is paused, or is in its release. */
+#define SG_OVER(name, first, second) \
+    {name, 0, {SG_NEW, first, SG_KEY, SG_TWO, second, SG_TWO, SG_KEY, SG_TWO, SG_LIFT, SG_KEY, SG_TWO}}
+#define SG_OVER_PAUSED(name, first, second) \
+    {name, 0, {SG_NEW, first, SG_KEY, SG_ONE, {SG_PAUSE, 1}, SG_ONE, second, SG_ONE, SG_KEY, {SG_PAUSE, 0}, SG_TWO, \
+               SG_KEY, SG_TWO}}
+#define SG_OVER_RELEASE(name, first, second) \
+    {name, 0, {SG_NEW, first, SG_KEY, SG_ONE, SG_LIFT, SG_ONE, second, SG_TWO, SG_KEY, SG_TWO, SG_LIFT, SG_KEY, \
+               SG_TWO}}
+/* The size changes while the voice sounds, and goes back. */
+#define SG_RESIZE(name, size) \
+    {name, 0, {SG_NEW, SG_UP, SG_KEY, SG_ONE, {SG_SETGRAIN, size}, SG_ONE, SG_ONE, SG_ONE, {SG_SETGRAIN, 256}, \
+               SG_ONE, SG_ONE, SG_ONE}}
+
+static const SgCell k_sg_cells[] = {
+    SG_NOENV("noenv-vag", SG_RISE),
+    SG_NOENV("noenv-vag-again", SG_RISE),
+    SG_NOENV("noenv-pcm", SG_UP),
+    SG_NOENV("noenv-noise", SG_HISS),
+    SG_NOENV("noenv-steep", SG_S50),
+    SG_NOENV("noenv-tri", SG_T50),
+    {"noenv-novol", 1, {{SG_INIT, 256}, SG_RISE, SG_KEY, SG_ONE, SG_ONE, SG_ONE, SG_ONE, {SG_MIX, 4}}},
+    /* An envelope before the second init, none after it. */
+    {"noenv-after", 1, {SG_NEW, SG_FALL, SG_KEY, SG_ONE, SG_BARE, SG_RISE, SG_KEY, SG_ONE, SG_ONE, SG_ONE,
+                        {SG_MIX, 4}}},
+    /* The control, and the waves. */
+    SG_PLAY("square", SG_SQUARE),
+    SG_AT("square-p0800", SG_SQUARE, 0x800),
+    SG_AT("square-p2000", SG_SQUARE, 0x2000),
+    SG_AT("square-p4000", SG_SQUARE, 0x4000),
+    SG_STEEP_TRI("000", 0), SG_STEEP_TRI("001", 1), SG_STEEP_TRI("002", 2), SG_STEEP_TRI("010", 10),
+    SG_STEEP_TRI("025", 25), SG_STEEP_TRI("033", 33), SG_STEEP_TRI("050", 50), SG_STEEP_TRI("075", 75),
+    SG_STEEP_TRI("098", 98), SG_STEEP_TRI("099", 99), SG_STEEP_TRI("100", 100), SG_STEEP_TRI("101", 101),
+    SG_STEEP_TRI("127", 127), SG_STEEP_TRI("128", 128), SG_STEEP_TRI("255", 255), SG_STEEP_TRI("256", 256),
+    SG_STEEP_TRI("minus-1", -1),
+    SG_AT("steep-p0001", SG_S50, 1), SG_AT("steep-p0333", SG_S50, 0x333), SG_AT("steep-p0800", SG_S50, 0x800),
+    SG_AT("steep-p1001", SG_S50, 0x1001), SG_AT("steep-p2000", SG_S50, 0x2000), SG_AT("steep-p4000", SG_S50, 0x4000),
+    SG_AT("tri-p0001", SG_T50, 1), SG_AT("tri-p0333", SG_T50, 0x333), SG_AT("tri-p0800", SG_T50, 0x800),
+    SG_AT("tri-p1001", SG_T50, 0x1001), SG_AT("tri-p2000", SG_T50, 0x2000), SG_AT("tri-p4000", SG_T50, 0x4000),
+    {"steep-long", 0, {SG_NEW, SG_S50, SG_KEY, {SG_MIX, 16}}},
+    {"tri-long", 0, {SG_NEW, SG_T50, SG_KEY, {SG_MIX, 16}}},
+    {"steep-change", 0, {SG_NEW, SG_S50, SG_KEY, SG_ONE, {SG_STEEP, 10}, SG_ONE, {SG_STEEP, 90}, SG_TWO}},
+    {"tri-change", 0, {SG_NEW, SG_T50, SG_KEY, SG_ONE, {SG_TRI, 10}, SG_ONE, {SG_TRI, 90}, SG_TWO}},
+    {"steep-pitch", 0, {SG_NEW, SG_S50, SG_KEY, SG_ONE, {SG_PITCH, 0x2000}, SG_ONE, {SG_PITCH, 0}, SG_ONE,
+                        {SG_PITCH, 0x1000}, SG_ONE}},
+    {"tri-pitch", 0, {SG_NEW, SG_T50, SG_KEY, SG_ONE, {SG_PITCH, 0x2000}, SG_ONE, {SG_PITCH, 0}, SG_ONE,
+                      {SG_PITCH, 0x1000}, SG_ONE}},
+    {"steep-rekey", 0, {SG_NEW, SG_S50, SG_KEY, SG_ONE, SG_LIFT, SG_ONE, SG_KEY, SG_TWO}},
+    {"tri-rekey", 0, {SG_NEW, SG_T50, SG_KEY, SG_ONE, SG_LIFT, SG_ONE, SG_KEY, SG_TWO}},
+    {"steep-pause", 0, {SG_NEW, SG_S50, SG_KEY, SG_ONE, {SG_PAUSE, 1}, SG_ONE, {SG_PAUSE, 0}, SG_TWO}},
+    {"tri-pause", 0, {SG_NEW, SG_T50, SG_KEY, SG_ONE, {SG_PAUSE, 1}, SG_ONE, {SG_PAUSE, 0}, SG_TWO}},
+    SG_RESIZE("grain-064", 64), SG_RESIZE("grain-096", 96), SG_RESIZE("grain-128", 128),
+    SG_PLAY("loop-whole", SG_LOOP(0)), SG_PLAY("loop-no-start", SG_LOOP(1)), SG_PLAY("loop-not-asked", SG_LOOP(2)),
+    SG_PLAY("loop-middle", SG_LOOP(3)), SG_PLAY("loop-two-starts", SG_LOOP(4)), SG_PLAY("loop-no-flags", SG_LOOP(5)),
+    SG_PLAY("loop-end-1", SG_LOOP(6)), SG_PLAY("loop-early", SG_LOOP(7)), SG_PLAY("loop-no-end", SG_LOOP(8)),
+    /* Does the voice still know the loop start of the sound before? */
+    {"loop-stale", 0, {SG_NEW, SG_LOOP(3), SG_KEY, SG_TWO, SG_LIFT, SG_LOOP(1), SG_KEY, {SG_MIX, 4}}},
+    SG_AT("pcm-p0000", SG_UP, 0),
+    {"pcm-zero-first", 0, {SG_NEW, {SG_PITCH, 0}, SG_UP, SG_KEY, SG_TWO, {SG_PITCH, 0x1000}, SG_TWO}},
+    {"pcm-zero-between", 0, {SG_NEW, SG_UP, SG_KEY, SG_ONE, {SG_PITCH, 0}, SG_TWO, {SG_PITCH, 0x1000}, SG_TWO}},
+    {"pcm-zero-again", 0, {SG_NEW, SG_AGAIN, {SG_PITCH, 0}, SG_KEY, SG_TWO, {SG_PITCH, 0x1000}, {SG_MIX, 4}}},
+    SG_OVER("over-vag-vag", SG_RISE, SG_FALL), SG_OVER("over-vag-pcm", SG_RISE, SG_DOWN),
+    SG_OVER("over-vag-noise", SG_RISE, SG_HISS), SG_OVER("over-vag-steep", SG_RISE, SG_S50),
+    SG_OVER("over-vag-tri", SG_RISE, SG_T50),
+    SG_OVER("over-pcm-vag", SG_UP, SG_FALL), SG_OVER("over-pcm-pcm", SG_UP, SG_DOWN),
+    SG_OVER("over-pcm-noise", SG_UP, SG_HISS), SG_OVER("over-pcm-steep", SG_UP, SG_S50),
+    SG_OVER("over-pcm-tri", SG_UP, SG_T50),
+    SG_OVER("over-noise-vag", SG_HISS, SG_FALL), SG_OVER("over-noise-pcm", SG_HISS, SG_DOWN),
+    SG_OVER("over-noise-noise", SG_HISS, SG_HISS), SG_OVER("over-noise-steep", SG_HISS, SG_S50),
+    SG_OVER("over-noise-tri", SG_HISS, SG_T50),
+    SG_OVER("over-steep-vag", SG_S50, SG_FALL), SG_OVER("over-steep-pcm", SG_S50, SG_DOWN),
+    SG_OVER("over-steep-noise", SG_S50, SG_HISS), SG_OVER("over-steep-tri", SG_S50, SG_T50),
+    SG_OVER("over-tri-vag", SG_T50, SG_FALL), SG_OVER("over-tri-pcm", SG_T50, SG_DOWN),
+    SG_OVER("over-tri-noise", SG_T50, SG_HISS), SG_OVER("over-tri-steep", SG_T50, SG_S50),
+    SG_OVER_PAUSED("paused-vag-vag", SG_RISE, SG_FALL), SG_OVER_PAUSED("paused-vag-pcm", SG_RISE, SG_DOWN),
+    SG_OVER_PAUSED("paused-vag-noise", SG_RISE, SG_HISS), SG_OVER_PAUSED("paused-vag-steep", SG_RISE, SG_S50),
+    SG_OVER_PAUSED("paused-pcm-vag", SG_UP, SG_FALL), SG_OVER_PAUSED("paused-pcm-pcm", SG_UP, SG_DOWN),
+    SG_OVER_PAUSED("paused-pcm-noise", SG_UP, SG_HISS), SG_OVER_PAUSED("paused-pcm-steep", SG_UP, SG_S50),
+    SG_OVER_RELEASE("release-vag-vag", SG_RISE, SG_FALL), SG_OVER_RELEASE("release-vag-pcm", SG_RISE, SG_DOWN),
+    SG_OVER_RELEASE("release-vag-noise", SG_RISE, SG_HISS), SG_OVER_RELEASE("release-vag-steep", SG_RISE, SG_S50),
+    SG_OVER_RELEASE("release-pcm-vag", SG_UP, SG_FALL), SG_OVER_RELEASE("release-pcm-pcm", SG_UP, SG_DOWN),
+    SG_OVER_RELEASE("release-pcm-noise", SG_UP, SG_HISS), SG_OVER_RELEASE("release-pcm-steep", SG_UP, SG_S50),
+    SG_OVER_RELEASE("release-noise-vag", SG_HISS, SG_FALL), SG_OVER_RELEASE("release-noise-pcm", SG_HISS, SG_DOWN),
+    SG_OVER_RELEASE("release-noise-noise", SG_HISS, SG_HISS), SG_OVER_RELEASE("release-noise-steep", SG_HISS, SG_S50),
+    SG_PLAY("last-square", SG_SQUARE), SG_PLAY("last-steep", SG_S50),
+};
+#define SG_CELLS (sizeof(k_sg_cells) / sizeof(k_sg_cells[0]))
+
+/* PSPSDK has no stub for the 6.06 call, so the whole SysMemUserForUser block stands here. */
+__asm__(
+    ".include \"pspimport.s\"\n"
+    "IMPORT_START \"SysMemUserForUser\", 0x40000000\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x237DBD4F, sceKernelAllocPartitionMemory\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xB6D61D02, sceKernelFreePartitionMemory\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x9D9A5BA1, sceKernelGetBlockHeadAddr\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xA291F107, sceKernelMaxFreeMemSize\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xFC114573, sceKernelGetCompiledSdkVersion\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x358CA1BB, sceKernelSetCompiledSdkVersion606\n"
+    ".text\n");
+extern int sceKernelSetCompiledSdkVersion606(int version);
+
+/* The structure is no multiple of 64 bytes, and a core has to start at one. */
+static struct {
+    SceSasCore core __attribute__((aligned(64)));
+} s_sg_cores[2];
+static uint8_t s_sg_vag[3u + SG_LOOPS][SG_VAG_BLOCKS * 16u] __attribute__((aligned(64)));
+static int16_t s_sg_pcm[2][SG_PCM_SAMPLES] __attribute__((aligned(64)));
+static int16_t s_sg_out[SG_BUFFER_FRAMES][2] __attribute__((aligned(64)));
+static uint32_t s_sg_calls[SG_STEPS * SG_STEP_WORDS];
+static uint32_t s_sg_samples[SG_MOST_GRAINS * SG_GRAIN / 2u];
+static uint32_t s_sg_heard;                   /* samples in s_sg_samples */
+static int s_sg_peak;                         /* the largest left sample of the cell */
+static uint32_t s_sg_records, s_sg_failed, s_sg_start;
+static int s_sg_emulated;
+
+static void sg_record(const char *case_id, const char *status, const uint32_t *out, uint32_t count) {
+    static char line[SG_LINE_MAX];
+    while (s_sg_restart_needed) sceKernelSleepThread();   /* main has ended the log */
+    int used = snprintf(line, sizeof(line),
+                        "NAKAGAWA_PSP_TEST schema=1 test_id=" SG_TEST_ID " case_id=%s status=%s result=0x00000000",
+                        case_id, status);
+    for (uint32_t i = 0; i < count && used > 0 && used < (int)sizeof(line) - 24; i++) {
+        used += snprintf(line + used, sizeof(line) - (size_t)used, " out%u=0x%08x", (unsigned int)i,
+                         (unsigned int)out[i]);
+    }
+    if (used <= 0 || used >= (int)sizeof(line) - 2) return;
+    line[used++] = '\n';
+    line[used] = '\0';
+    s_sg_records++;
+    probe_emit_durable(s_sg_emulated, line, (size_t)used);
+}
+
+/* One block whose samples are nibble << 8 (shift 4) or nibble << 12 (shift 0); filter 0. */
+static void sg_block(uint8_t *block, uint32_t shift, uint32_t flag, int first, int second) {
+    block[0] = (uint8_t)shift;
+    block[1] = (uint8_t)flag;
+    for (uint32_t i = 2; i < 16u; i++) {
+        const uint32_t nibble = (uint32_t)(i < 9u ? first : second) & 0xfu;
+        block[i] = (uint8_t)(nibble | (nibble << 4));
+    }
+}
+
+static void sg_sounds(void) {
+    for (uint32_t b = 0; b < SG_VAG_BLOCKS; b++) {
+        const uint32_t flag = b == 0u ? 6u : (b + 1u == SG_VAG_BLOCKS ? 3u : 0u);
+        const int level = (int)(b % 7u) + 1;
+        sg_block(&s_sg_vag[0][b * 16u], 4u, flag, level, level);
+        sg_block(&s_sg_vag[1][b * 16u], 4u, flag, -level, -level);
+        sg_block(&s_sg_vag[2][b * 16u], 0u, flag, 7, -7);
+        for (uint32_t n = 0; n < SG_LOOPS; n++) {
+            uint8_t *const block = &s_sg_vag[3u + n][b * 16u];
+            const int step = b < 7u ? (int)b + 1 : 6 - (int)b;
+            if (b < SG_LOOP_BLOCKS) sg_block(block, 4u, k_sg_loops[n].flags[b], step, step);
+            else sg_block(block, 0u, b + 1u == SG_VAG_BLOCKS ? 1u : 0u, 7, -7);
+        }
+    }
+    for (uint32_t i = 0; i < SG_PCM_SAMPLES; i++) {
+        s_sg_pcm[0][i] = (int16_t)(0x1000u + 4u * i);
+        s_sg_pcm[1][i] = (int16_t)-s_sg_pcm[0][i];
+    }
+}
+
+static int sg_init(SceSasCore *core, int grain) {
+    return __sceSasInit(core, grain, 32, PSP_SAS_OUTPUTMODE_STEREO, PSP_SAS_SAMPLE_RATE);
+}
+
+/* The envelope held at its top, as sas_key_envelope does. The first failing answer, or 0. */
+static int sg_envelope(SceSasCore *core) {
+    int rc = __sceSasSetADSRmode(core, 0, PSP_SAS_ADSR_EVERYTHING, PSP_SAS_ADSR_CURVE_MODE_LINEAR_INCREASE,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE, PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE);
+    if (rc == 0) rc = __sceSasSetADSR(core, 0, PSP_SAS_ADSR_EVERYTHING, 0x40000000, 0x00100000, 0, 0x00040000);
+    if (rc == 0) rc = __sceSasSetSL(core, 0, 0x40000000);
+    return rc;
+}
+
+static int sg_sound(SceSasCore *core, int which) {
+    const int loop = which < 3 ? 1 : k_sg_loops[which - 3].loop;
+    return __sceSasSetVoice(core, 0, s_sg_vag[which], (int)(which < 3 ? SG_VAG_BLOCKS : SG_LOOP_BLOCKS) * 16, loop);
+}
+
+/* `grains` mixes: the first answer that is not 0. w[0]: frames and flags, w[1]: their hash. */
+static int sg_mix(SceSasCore *core, uint32_t grains, uint32_t *w) {
+    int answer = 0;
+    uint32_t total = 0u, flags = 0u, hash = 2166136261u;
+    for (uint32_t g = 0; g < grains; g++) {
+        memset(s_sg_out, 0xA5, sizeof(s_sg_out));
+        sceKernelDcacheWritebackInvalidateAll();
+        const int rc = __sceSasCore(core, s_sg_out);
+        sceKernelDcacheWritebackInvalidateAll();
+        if (answer == 0) answer = rc;
+        uint32_t frames = 0u;
+        for (uint32_t f = 0; f < SG_BUFFER_FRAMES; f++) {
+            if (s_sg_out[f][0] != (int16_t)0xA5A5 || s_sg_out[f][1] != (int16_t)0xA5A5) frames = f + 1u;
+        }
+        for (uint32_t f = 0; f < frames; f++) {
+            const int left = s_sg_out[f][0], right = s_sg_out[f][1];
+            if (left == (int16_t)0xA5A5 && right == (int16_t)0xA5A5) flags |= 1u;
+            if (left != right) flags |= 2u;
+            if (left > s_sg_peak) s_sg_peak = left;
+            hash = (hash ^ ((uint32_t)(uint16_t)left | (uint32_t)(uint16_t)right << 16)) * 16777619u;
+            if (s_sg_heard < 2u * (sizeof(s_sg_samples) / sizeof(s_sg_samples[0]))) {
+                uint32_t *const word = &s_sg_samples[s_sg_heard / 2u];
+                *word = (s_sg_heard & 1u) != 0u ? (*word & 0xffffu) | (uint32_t)(uint16_t)left << 16
+                                                : (*word & 0xffff0000u) | (uint32_t)(uint16_t)left;
+                s_sg_heard++;
+            }
+        }
+        total += frames;
+    }
+    w[0] = (total & 0xffffu) | flags << 16;
+    w[1] = hash;
+    return answer;
+}
+
+static int sg_step(SceSasCore *core, const SgStep *s, uint32_t *w) {
+    switch (s->op) {
+    case SG_INIT: return sg_init(core, s->value);
+    case SG_VOL: return __sceSasSetVolume(core, 0, s->value, s->value, 0, 0);
+    case SG_ENV: return sg_envelope(core);
+    case SG_VAG: return sg_sound(core, s->value);
+    case SG_PCM:
+        if (s->value == 2) return __sceSasSetVoicePCM(core, 0, s_sg_pcm[0], 512, 100);
+        return __sceSasSetVoicePCM(core, 0, s_sg_pcm[s->value], (int)SG_PCM_SAMPLES, -1);
+    case SG_NOISE: return __sceSasSetNoise(core, 0, s->value);
+    case SG_STEEP: return __sceSasSetSteepWave(core, 0, s->value);
+    case SG_TRI: return __sceSasSetTrianglarWave(core, 0, s->value);
+    case SG_PITCH: return __sceSasSetPitch(core, 0, s->value);
+    case SG_ON: return __sceSasSetKeyOn(core, 0);
+    case SG_OFF: return __sceSasSetKeyOff(core, 0);
+    case SG_PAUSE: return __sceSasSetPause(core, 1, s->value);
+    case SG_SETGRAIN: return __sceSasSetGrain(core, s->value);
+    default: return sg_mix(core, (uint32_t)s->value, &w[3]);
+    }
+}
+
+static uint32_t sg_grains(const SgCell *c) {
+    uint32_t grains = 0u;
+    for (uint32_t i = 0; i < SG_STEPS; i++) {
+        if (c->steps[i].op == SG_MIX) grains += (uint32_t)c->steps[i].value;
+    }
+    return grains;
+}
+
+/* Returns 1 when the cell ran. */
+static int sg_cell(const SgCell *c, int ready) {
+    char case_id[56];
+    SceSasCore *const core = &s_sg_cores[c->core].core;
+    const int run = ready && (uint32_t)sceKernelGetSystemTimeLow() - s_sg_start < SG_LAST_START_US;
+    const uint32_t records = 2u * sg_grains(c);
+    int good = 1;
+    for (uint32_t i = 0; i < SG_STEPS * SG_STEP_WORDS; i++) s_sg_calls[i] = SG_FILL;
+    for (uint32_t i = 0; i < sizeof(s_sg_samples) / sizeof(s_sg_samples[0]); i++) s_sg_samples[i] = SG_FILL;
+    s_sg_heard = 0u;
+    s_sg_peak = 0;
+    if (run) probe_step(s_sg_emulated, SG_CASE, c->name);
+    for (uint32_t i = 0; run && good && i < SG_STEPS && c->steps[i].op != SG_STOP; i++) {
+        uint32_t *const w = &s_sg_calls[i * SG_STEP_WORDS];
+        w[0] = (uint32_t)sg_step(core, &c->steps[i], w);
+        if (c->steps[i].op == SG_INIT && w[0] != 0u) {
+            good = 0;
+            break;
+        }
+        w[1] = (uint32_t)__sceSasGetEnvelopeHeight(core, 0);
+        w[2] = (uint32_t)__sceSasGetEndFlag(core);
+        if (c->steps[i].op != SG_MIX) {
+            w[3] = ((uint32_t)__sceSasGetGrain(core) & 0xffffu) | (uint32_t)__sceSasGetPauseFlag(core) << 16;
+        }
+    }
+    const int control = c->steps[3].op == SG_VAG && c->steps[3].value == 2;
+    if (run && control && s_sg_peak < 0x6000) good = 0;
+    const char *const status = !run ? "SKIP" : good ? "PASS" : "FAIL";
+    if (!good) s_sg_failed++;
+    (void)snprintf(case_id, sizeof(case_id), "sg-%s-c", c->name);
+    sg_record(case_id, status, s_sg_calls, SG_STEPS * SG_STEP_WORDS);
+    for (uint32_t i = 0; i < records; i++) {
+        (void)snprintf(case_id, sizeof(case_id), "sg-%s-s%02u", c->name, (unsigned int)i);
+        sg_record(case_id, status, &s_sg_samples[i * SG_WORDS], SG_WORDS);
+    }
+    return run;
+}
+
+static int sg_wave(SceSasCore *core, int op, int voice, int value) {
+    return op == SG_STEEP ? __sceSasSetSteepWave(core, voice, value) : __sceSasSetTrianglarWave(core, voice, value);
+}
+
+/* The arguments of one wave call, on a voice whose key was never down. */
+static void sg_scan(const char *case_id, int op, int ready) {
+    SceSasCore *const core = &s_sg_cores[0].core;
+    uint32_t w[11];
+    for (uint32_t i = 0; i < 11u; i++) w[i] = SG_FILL;
+    if (ready) {
+        probe_step(s_sg_emulated, SG_CASE, case_id);
+        (void)sg_init(core, (int)SG_GRAIN);
+        w[0] = w[4] = 0u;
+        for (int value = -2; value <= 300; value++) {
+            const uint32_t rc = (uint32_t)sg_wave(core, op, 0, value);
+            if (rc == 0u) {
+                if (w[0]++ == 0u) w[1] = (uint32_t)value;
+                w[2] = (uint32_t)value;
+            } else if (w[3] == SG_FILL) {
+                w[3] = rc;
+            } else if (rc != w[3]) {
+                w[4]++;
+            }
+        }
+        w[5] = (uint32_t)sg_wave(core, op, 0, 0x7fffffff);
+        w[6] = (uint32_t)sg_wave(core, op, 0, (int)0x80000000u);
+        w[7] = (uint32_t)sg_wave(core, op, 0, 0x10032);
+        w[8] = (uint32_t)sg_wave(core, op, -1, 50);
+        w[9] = (uint32_t)sg_wave(core, op, 32, 50);
+        w[10] = (uint32_t)sg_wave(core, op, 32, 101);
+    }
+    sg_record(case_id, ready ? "PASS" : "SKIP", w, 11u);
+}
+
+static int sg_worker(SceSize args, void *argp) {
+    uint32_t w[10];
+    (void)args;
+    (void)argp;
+    for (uint32_t i = 0; i < 10u; i++) w[i] = SG_FILL;
+    sg_sounds();
+    probe_step(s_sg_emulated, SG_CASE, "load-avcodec");
+    w[0] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC);
+    probe_step(s_sg_emulated, SG_CASE, "load-sascore");
+    w[1] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_SASCORE);
+    const int codec = w[0] == 0u, loaded = w[1] == 0u;
+    w[2] = (uint32_t)sceKernelGetCompiledSdkVersion();
+    w[3] = (uint32_t)sceKernelSetCompiledSdkVersion606(0x06060010);
+    w[4] = (uint32_t)sceKernelGetCompiledSdkVersion();
+    if (loaded) {
+        SceSasCore *const core = &s_sg_cores[0].core;
+        probe_step(s_sg_emulated, SG_CASE, "setup");
+        w[5] = (uint32_t)sg_init(core, (int)SG_GRAIN);
+        w[6] = (uint32_t)__sceSasGetGrain(core);
+        w[7] = (uint32_t)__sceSasSetPitch(core, 32, 0x1000);
+        w[8] = (uint32_t)__sceSasSetPitch(core, 0, 0x4001);
+        w[9] = (uint32_t)__sceSasSetNoise(core, 0, 64);
+    }
+    const int ready = loaded && w[5] == 0u && (int)w[7] < 0 && (int)w[8] < 0 && (int)w[9] < 0;
+    sg_record("sg-setup", ready ? "PASS" : "FAIL", w, 10u);
+    uint32_t skipped = 0u;
+    for (uint32_t i = 0; i < SG_CELLS; i++) {
+        if (!sg_cell(&k_sg_cells[i], ready)) skipped++;
+    }
+    sg_scan("sg-scan-steep", SG_STEEP, ready);
+    sg_scan("sg-scan-tri", SG_TRI, ready);
+
+    /* No SAS call follows. Newest first, as the other SAS cases do. */
+    for (uint32_t i = 0; i < 4u; i++) w[i] = SG_FILL;
+    if (loaded) {
+        probe_step(s_sg_emulated, SG_CASE, "unload-sascore");
+        w[0] = (uint32_t)sceUtilityUnloadAvModule(PSP_AV_MODULE_SASCORE);
+    }
+    if (codec) {
+        probe_step(s_sg_emulated, SG_CASE, "unload-avcodec");
+        w[1] = (uint32_t)sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC);
+    }
+    w[2] = skipped;
+    w[3] = (uint32_t)sceKernelGetSystemTimeLow() - s_sg_start;
+    sg_record("sg-teardown", "PASS", w, 4u);
+    w[0] = s_sg_records;
+    sg_record(SG_CASE "-done", ready && s_sg_failed == 0u ? "PASS" : "FAIL", w, 1u);
+    return 0;
+}
+
+static void run_sas_generators(int emulated) {
+    static const char line[] = "NAKAGAWA_PSP_COMPLETE schema=1 status=FAIL\n";
+    s_sg_emulated = emulated;
+    s_sg_start = (uint32_t)sceKernelGetSystemTimeLow();
+    const SceUID worker = sceKernelCreateThread("nk_sas_generators", sg_worker, 0x20, 0x4000,
+                                                PSP_THREAD_ATTR_USER, NULL);
+    SceUInt timeout = SG_END_US;
+    if (worker >= 0 && sceKernelStartThread(worker, 0, NULL) >= 0) {
+        if (sceKernelWaitThreadEnd(worker, &timeout) >= 0 && sceKernelDeleteThread(worker) >= 0) return;
+        /* A call hangs: no teardown, and module_stop refuses. */
+        s_sg_restart_needed = 1;
+        probe_step(emulated, SG_CASE, "restart-needed");
+        probe_emit_durable(emulated, line, sizeof(line) - 1u);
+        for (;;) sceKernelSleepThread();
+    }
+}
+#endif /* PSP_ORACLE_CASE_SAS_GENERATORS */
+
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_CALLS || PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_STARTS || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_REFUSALS
 #include <psputility_avmodules.h>
@@ -22118,6 +22634,8 @@ int main(int argc, char *argv[]) {
     run_sas_end(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_ATRAC3
     run_sas_atrac3(emulated); /* ends in probe_teardown, which parks until modstop */
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_GENERATORS
+    run_sas_generators(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
     run_vcodec_words(emulated); /* ends in probe_teardown, which parks until modstop */
 #else

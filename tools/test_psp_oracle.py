@@ -4200,6 +4200,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {302}
                          | {336}
                          | {337}
+                         | {338}
                          | {250, 251}
                          | {214, 237, 238},
                          set(ids))
@@ -4243,6 +4244,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(routes.get("ge-ret-empty"), "337")
         self.assertEqual((routes.get("sas-rev"), routes.get("sas-rev-set")), ("224", "225"))
         self.assertEqual((routes.get("sas-voice"), routes.get("sas-effect")), ("226", "302"))
+        self.assertEqual(routes.get("sas-generators"), "338")
         self.assertEqual(routes.get("sysclock-more"), "214")
         self.assertEqual(routes.get("sysclock-risk"), "237")
         self.assertEqual(routes.get("ms-free"), "238")
@@ -15615,6 +15617,145 @@ static int ge_reset_queues(GeIdleWait *w) { puts("BREAK"); s_busy = s_hung = 0; 
             self.assertEqual((lines.count("BREAK"), lines[-1]), (1, "PARKED"))
             self.assertEqual({cell for cell, row in cells.items() if row[0] != "SKIP"},
                              {f"{cell}-p0" for cell in names[:6]})
+
+
+class SasGeneratorsProbeTests(unittest.TestCase):
+    """CASE=sas-generators (338, PSP-SAS-014, #6301, #2807, #5651)."""
+
+    probe: str
+    section: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        root = Path(__file__).parents[1]
+        cls.probe = (root / "tests/fixtures/psp_oracle/probe.c").read_text(encoding="utf-8")
+        start = cls.probe.index("/* sas-generators (338")
+        cls.section = cls.probe[start:cls.probe.index("#endif /* PSP_ORACLE_CASE_SAS_GENERATORS */", start)]
+
+    def test_the_case_is_registered_and_has_its_limits(self) -> None:
+        spec, _counts = CAMPAIGN_PROBE_CASES["sas-generators"]
+        self.assertEqual((spec.test_id, spec.terminal_case), ("PSP-SAS-014", "sas-generators-done"))
+        self.assertTrue(parse_campaign_probe_output(_campaign_stream("sas-generators"), "sas-generators").complete)
+        self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "sas-generators").name, "sas_generators_log.txt")
+        self.assertIn('#define PROBE_HOST0_LOG "host0:/sas_generators_log.txt"\n', self.probe)
+        last_start, end = (int(_matched(re.search(rf"#define SG_{name}_US (\d+)u", self.section)).group(1)) // 1_000_000
+                           for name in ("LAST_START", "END"))
+        self.assertLess(last_start + 30, end)
+        self.assertLessEqual(end + 30, CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["sas-generators"])
+        stop = self.probe[self.probe.index("int module_stop("):]
+        self.assertLess(stop.index("if (s_sg_restart_needed) return 1;"), stop.index("s_probe_stop_requested = 1;"))
+        makefile = (Path(__file__).parents[1] / "tests/fixtures/psp_oracle/Makefile").read_text(encoding="utf-8")
+        cases = _matched(re.search(r"ifneq \(\$\(filter ([^,]*),\$\(CASE\)\),\)\nCFLAGS \+= -Wa,-I", makefile)).group(1)
+        self.assertIn("sas-generators", cases.split())
+
+    # A mixer with one voice, for the program's own rules and not a statement about a PSP: a voice with its key down
+    # plays the first value of its sound. argv[1] says what goes wrong.
+    HOST = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define __asm__(...)
+typedef struct { int grain, on, pause, level, rest[5]; } SceSasCore;   /* no multiple of 64 bytes, as the SDK's */
+typedef int SceUID; typedef unsigned SceSize, SceUInt;
+enum { PSP_SAS_OUTPUTMODE_STEREO, PSP_SAS_SAMPLE_RATE = 44100, PSP_SAS_ADSR_EVERYTHING = 15,
+       PSP_SAS_ADSR_CURVE_MODE_LINEAR_INCREASE = 0, PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE,
+       PSP_AV_MODULE_AVCODEC = 0, PSP_AV_MODULE_SASCORE, PSP_THREAD_ATTR_USER = 0 };
+static const char *s_mode;
+static uint32_t s_now;
+static int s_sdk, s_inits, s_loaded;
+static volatile int s_sg_restart_needed;
+static int mode(const char *m) { return !strcmp(s_mode, m); }
+static int __sceSasInit(SceSasCore *c, int grain, int voices, int how, int rate) {
+    if (!s_loaded || ((uintptr_t)c & 63u)) exit(3);
+    if (mode("init") && s_inits++ == 5) return -1;
+    memset(c, 0, sizeof(*c)); c->grain = grain;
+    return 0;
+}
+static int __sceSasGetGrain(SceSasCore *c) { return c->grain; }
+static int __sceSasSetGrain(SceSasCore *c, int grain) { c->grain = grain; return 0; }
+static int __sceSasSetPitch(SceSasCore *c, int v, int pitch) { return !mode("no-error") && (v > 31 || pitch > 0x4000) ? -1 : 0; }
+static int __sceSasSetNoise(SceSasCore *c, int v, int n) { if (n > 63) return -1; c->level = 5; return 0; }
+static int wave(SceSasCore *c, int v, int n) { if (v < 0 || v > 31) return -2; if (n < 0 || n > 100) return -1; c->level = n + 1; return 0; }
+static int __sceSasSetSteepWave(SceSasCore *c, int v, int n) { return wave(c, v, n); }
+static int __sceSasSetTrianglarWave(SceSasCore *c, int v, int n) { return wave(c, v, n); }
+static int __sceSasSetVoice(SceSasCore *c, int v, void *data, int size, int loop) {
+    const uint8_t *d = data;
+    if (((uintptr_t)data & 63u) || size % 16) exit(4);
+    c->level = (int16_t)((d[2] & 15) << 12) >> d[0];
+    return 0;
+}
+static int __sceSasSetVoicePCM(SceSasCore *c, int v, void *data, int size, int loop) { c->level = ((int16_t *)data)[0]; return 0; }
+static int __sceSasSetVolume(SceSasCore *c, int v, int l, int r, int el, int er) { return 0; }
+static int __sceSasSetADSRmode(SceSasCore *c, int v, int f, int a, int d, int s, int r) { return 0; }
+static int __sceSasSetADSR(SceSasCore *c, int v, int f, int a, int d, int s, int r) { return 0; }
+static int __sceSasSetSL(SceSasCore *c, int v, int level) { return 0; }
+static int __sceSasSetKeyOn(SceSasCore *c, int v) { if (c->on) return -3; c->on = 1; return 0; }
+static int __sceSasSetKeyOff(SceSasCore *c, int v) { if (!c->on) return -3; c->on = 0; return 0; }
+static int __sceSasSetPause(SceSasCore *c, int mask, int on) { c->pause = on; return 0; }
+static int __sceSasGetPauseFlag(SceSasCore *c) { return c->pause; }
+static int __sceSasGetEnvelopeHeight(SceSasCore *c, int v) { return c->on ? 0x3ff00000 : 0; }
+static int __sceSasGetEndFlag(SceSasCore *c) { return -1; }
+static int __sceSasCore(SceSasCore *c, void *out) {
+    for (int i = 0; i < 2 * c->grain; i++) ((int16_t *)out)[i] = c->on && !c->pause && !mode("silent") ? c->level : 0;
+    return 0;
+}
+static int sceUtilityLoadAvModule(int m) { if (m == 1) s_loaded = !mode("no-load"); return m == 1 && mode("no-load") ? -1 : 0; }
+static int sceUtilityUnloadAvModule(int m) { if (m == 1) s_loaded = 0; return 0; }
+static void sceKernelDcacheWritebackInvalidateAll(void) {}
+static uint32_t sceKernelGetSystemTimeLow(void) { return s_now += mode("slow") ? 2000000u : 1u; }
+int sceKernelGetCompiledSdkVersion(void) { return s_sdk; }
+int sceKernelSetCompiledSdkVersion606(int version) { s_sdk = version; return 0; }
+static int (*s_entry)(SceSize, void *);
+static SceUID sceKernelCreateThread(const char *n, int (*f)(SceSize, void *), int p, int size, int attr, void *o) { s_entry = f; return 1; }
+static int sceKernelStartThread(SceUID id, int n, void *p) { return mode("hang") ? 0 : s_entry(0, NULL); }
+static int sceKernelWaitThreadEnd(SceUID id, SceUInt *us) { return mode("hang") ? -1 : 0; }
+static int sceKernelDeleteThread(SceUID id) { return 0; }
+static void sceKernelSleepThread(void) { puts(s_sg_restart_needed ? "PARKED" : "ASLEEP"); exit(0); }
+static void probe_step(int emulated, const char *name, const char *step) {}
+static void probe_emit_durable(int emulated, const char *line, size_t size) { fwrite(line, 1, size, stdout); }
+"""
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_the_program_writes_the_registered_records_whatever_goes_wrong(self) -> None:
+        spec, counts = CAMPAIGN_PROBE_CASES["sas-generators"]
+        expected = [*((case, counts[case]) for case in spec.semantic_cases), ("sas-generators-done", 1)]
+        source = (self.HOST + re.sub(r"(?m)^#include .*$", "", self.section)
+                  + "int main(int argc, char **argv) { s_mode = argv[1]; run_sas_generators(0); return 0; }\n")
+        rows: dict[str, list[str]] = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp) / "sg.exe"
+            subprocess.run(["gcc", "-std=gnu11", "-O1", "-w", "-x", "c", "-", "-o", str(program)],
+                           input=source.encode(), check=True)
+            for mode, statuses, done in (("ok", {"PASS"}, "PASS"), ("slow", {"PASS", "SKIP"}, "PASS"),
+                                         ("init", {"PASS", "FAIL"}, "FAIL"), ("silent", {"PASS", "FAIL"}, "FAIL"),
+                                         ("no-error", {"SKIP"}, "FAIL"), ("no-load", {"SKIP"}, "FAIL")):
+                with self.subTest(mode=mode):
+                    out = subprocess.run([program, mode], capture_output=True, text=True, timeout=60, check=True).stdout
+                    lines = [line.split() for line in out.splitlines()]
+                    self.assertEqual([(line[3][8:], len(line) - 6) for line in lines], expected)
+                    self.assertEqual({line[4][7:] for line in lines if line[3].endswith("-c")}, statuses)
+                    self.assertEqual(lines[-1][4:], [f"status={done}", "result=0x00000000", f"out0=0x{len(expected) - 1:08x}"])
+                    if mode == "ok":
+                        rows = {line[3][8:]: [word.split("=")[1] for word in line[6:]] for line in lines}
+                        silent: set[str] = set()
+                    elif mode == "silent":
+                        silent = {line[3][11:-2] for line in lines if line[3].endswith("-c") and line[4] == "status=FAIL"}
+            out = subprocess.run([program, "hang"], capture_output=True, text=True, timeout=60, check=True).stdout
+            self.assertEqual(out.splitlines(), ["NAKAGAWA_PSP_COMPLETE schema=1 status=FAIL", "PARKED"])
+        # Only the square control has to be heard.
+        self.assertEqual(silent, {"square", "square-p0800", "square-p2000", "square-p4000", "last-square"})
+        # The words of a call and of a mix, and a shorter grain.
+        calls = rows["sg-grain-096-c"]
+        self.assertEqual(calls[5 * 5:5 * 5 + 4], ["0x00000000", "0x3ff00000", "0xffffffff", "0x00000100"])
+        self.assertEqual(calls[5 * 6:5 * 6 + 5], ["0x00000000", "0x3ff00000", "0xffffffff", "0x00000060", "0xa5a5a5a5"])
+        self.assertEqual(calls[5 * 7 + 3], "0x00000060")
+        # 256 + 3 * 96 + 3 * 256 samples were written, the rest stays as it was.
+        self.assertEqual((rows["sg-grain-096-s10"][14:17], rows["sg-grain-096-s13"][63]),
+                         (["0x10001000", "0x10001000", "0xa5a5a5a5"], "0xa5a5a5a5"))
+        self.assertEqual(rows["sg-scan-steep"], ["0x00000065", "0x00000000", "0x00000064", "0xffffffff", "0x00000000",
+                                                 *["0xffffffff"] * 3, *["0xfffffffe"] * 3])
+        self.assertEqual(rows["sg-square-c"][5 * 5 + 3], "0x00000100")
 
 
 class GeSignalProbeTests(unittest.TestCase):
@@ -28137,6 +28278,7 @@ class Record20261015Tests(unittest.TestCase):
             ("sas-voice", "PSP-SAS-012", "MEASURED"),
             ("sas-end", "PSP-SAS-011", "MEASURED"),
             ("sas-effect", "PSP-SAS-013", "MEASURED"),
+            ("sas-generators", "PSP-SAS-014", "NOT_RUN"),
             ("vcodec-words", "PSP-VCODEC-001", "CAPTURED"),
             ("hle-utility-dialogs", "PSP-HLE-UTILITY-DIALOG-001", "NOT_RUN"),
             ("hle-utility-netconf-sharing", "PSP-HLE-UTILITY-DIALOG-002", "CAPTURED"),

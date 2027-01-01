@@ -11405,6 +11405,28 @@
       "reset": "one PRX launch; PSPLink soft reset before the next launch"
     },
     {
+      "id": "PSP-SAS-014",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "PLANNED. Case 338 has no PSP capture.",
+      "group": "audio",
+      "source": "tests/fixtures/psp_oracle/probe.c",
+      "prx": "nakagawa_psp_oracle.prx",
+      "apis": [
+        "__sceSasInit", "__sceSasSetSteepWave", "__sceSasSetTrianglarWave", "__sceSasSetGrain", "__sceSasGetGrain",
+        "__sceSasSetVoice", "__sceSasSetVoicePCM", "__sceSasSetNoise", "__sceSasSetPitch", "__sceSasSetVolume",
+        "__sceSasSetADSR", "__sceSasSetADSRmode", "__sceSasSetSL", "__sceSasSetKeyOn", "__sceSasSetKeyOff",
+        "__sceSasSetPause", "__sceSasGetPauseFlag", "__sceSasGetEnvelopeHeight", "__sceSasGetEndFlag", "__sceSasCore",
+        "sceKernelSetCompiledSdkVersion606"
+      ],
+      "diagnostic_case_ids": ["sas-generators"],
+      "case_ids": ["sg-setup", "sg-*-c", "sg-*-s*", "sg-scan-steep", "sg-scan-tri", "sg-teardown", "sas-generators-done"],
+      "invariant": "Synthetic VAG and PCM sounds and the library's own generators; answers, heights, end flags, lengths and every left sample are recorded in a fixed shape. A square VAG wave is the control, and three calls must fail. No value is asserted as a PSP result.",
+      "issues": [6301, 2807, 5651],
+      "risk": "low; synthetic audio data and probe-owned buffers only; no mix is longer than 256 samples; no cell starts after 170 seconds, and if a call does not return the program refuses the unload after 210 seconds",
+      "reset": "one PRX launch; PSPLink soft reset before the next launch; a run that ends with the step restart-needed needs a restart of the PSP"
+    },
+    {
       "id": "PSP-SAS-011",
       "status": "implemented",
       "hardware_evidence": "MEASURED",

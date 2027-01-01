@@ -673,6 +673,9 @@ CASE_ID = 226
 # 302: #3413, the SAS effect after each of its calls (probe.c, run_sas_rev).
 else ifeq ($(CASE),sas-effect)
 CASE_ID = 302
+# 338: #6301, #2807, #5651, the SAS wave generators and busy or bare voices (probe.c, run_sas_generators).
+else ifeq ($(CASE),sas-generators)
+CASE_ID = 338
 # 235: #6094, when the SAS end flags change (probe.c, run_sas_end).
 else ifeq ($(CASE),sas-end)
 CASE_ID = 235
@@ -830,7 +833,7 @@ else ifeq ($(CASE),hle-module-calls-helper)
 CFLAGS += -DNK_HELPER_MODULE_CALLS=1
 endif
 # These carry an import block in their C source or in probe_hle_harness.h, which includes the SDK's pspimport.s.
-ifneq ($(filter ge-list-in-handler ge-ret-empty ge-signal-handlers hle-module-calls hle-module-calls-edge hle-module-calls-helper hle-module-calls-sdk6 hle-module-self-live hle-rtc-callback hle-thread-time-calls-sdk6 hle-unload-armed,$(CASE)),)
+ifneq ($(filter ge-list-in-handler ge-ret-empty ge-signal-handlers hle-module-calls hle-module-calls-edge hle-module-calls-helper hle-module-calls-sdk6 hle-module-self-live hle-rtc-callback hle-thread-time-calls-sdk6 hle-unload-armed sas-generators,$(CASE)),)
 CFLAGS += -Wa,-I$(shell psp-config --pspsdk-path)/include
 endif
 ifeq ($(CASE),sysclock-risk)
@@ -1509,6 +1512,9 @@ ifeq ($(CASE),sas-voice)
 LIBS += -lpspsascore -lpsputility
 endif
 ifeq ($(CASE),sas-effect)
+LIBS += -lpspsascore -lpsputility
+endif
+ifeq ($(CASE),sas-generators)
 LIBS += -lpspsascore -lpsputility
 endif
 ifeq ($(CASE),sas-end)
