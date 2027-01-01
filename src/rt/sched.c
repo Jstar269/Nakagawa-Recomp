@@ -7882,9 +7882,8 @@ uint32_t sched_resume_thread(uint32_t uid) {
  * priority (the public PSPSDK convention for this call).
  *
  * Rotating moves the head of that priority's ready queue (sched_ready_head) to the back:
- *   - if the caller runs at that priority it IS the head (the running thread leads its
- *     priority's queue), so it goes behind its ready peers and yields to the first of
- *     them;
+ *   - the runner leads its queue unless a deferred rotation or priority
+ *     change already placed it behind a peer;
  *   - otherwise the head is the first ready, non-suspended thread of that priority.
  * PSP-recorded: readyqueue.expected, "sceKernelRotateThreadReadyQueue" (ABM, ABM, MBA).
  * Suspended threads are not in the ready queue and are never rotated.  The yield is
@@ -7904,7 +7903,7 @@ uint32_t sched_rotate_thread_ready_queue(int priority) {
     TCB *runner = sched_queue_runner();
     const int head = sched_ready_head(priority);
     if (runner && runner->priority == priority &&
-        (s_cur >= 0 || !runner->to_back || head < 0 || runner->ready_place < s_tcb[head].ready_place)) {
+        (!runner->to_back || head < 0 || runner->ready_place < s_tcb[head].ready_place)) {
         sched_yield_current_behind_peers();
         return 0;
     }

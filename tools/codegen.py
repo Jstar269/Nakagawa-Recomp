@@ -38,7 +38,7 @@ if _TOOLS_DIRECTORY not in sys.path:
 import build_profile
 import code_capture
 from analyze import (
-    analyze, Elf, in_ranges, exec_ranges, import_stub_placement, resolve_extra_spans, span_index,
+    analyze, Elf, in_ranges, exec_ranges, import_stub_placement, resolve_extra_spans, span_index, direct_j_edges,
     canonical_cfg_gate, canonical_cfg_json, canonical_cfg_report,
     check_code_overlay, code_overlay_elf, code_overlay_layout, data_section_words,
     ends_in_padding, is_code_overlay, is_fixed_overlay, static_coverage, branch_kind,
@@ -55,6 +55,7 @@ import entry_frame_balance
 import miss_seeds
 from imports import ImportTableError, format_boundary
 from lowering_plan import DCACHE_GPU_NOTICES
+from makefile_text import ROOT
 
 
 CPU_STATE_ABI_VERSION = 3
@@ -1718,25 +1719,46 @@ _UNLOADED = 128
 _STAYED, _HOME = -3, -4
 
 
+def _unproved_stack_slot(w):
+    """A jump hands its target an unknown stack if the slot writes $sp
+    in a way neither the frame walk nor the switch notes cover."""
+    return (w is not None and entry_frame_balance.sp_effect(w)[1]
+            and not (_sets_sp(w) or _adjusts_sp_by_register(w) or _subtracts_from_sp(w)
+                     or _copy_source(w) == 29))
+
+
 def _moves_into_sp(w):
-    """True when ``w`` writes $sp from a register other than $sp itself: `addu` or `or` with $zero,
-    or `addiu sp, reg, imm`. These are the writes that move a loaded word to $sp."""
-    if w is None:
-        return False
-    op, fn = w >> 26, w & 0x3F
-    if op in (0x08, 0x09):
-        return rt(w) == 29 and rs(w) not in (0, 29)
-    return (op == 0 and fn in (0x21, 0x25) and rd(w) == 29 and 0 in (rs(w), rt(w))
-            and (rs(w) or rt(w)) not in (0, 29))
+    """A copy into $sp from a register other than $sp, possibly with an offset."""
+    return (w is not None and (rd(w) if w >> 26 == 0 else rt(w)) == 29
+            and _copy_source(w) not in (0, 29))
+
+
+def _copy_rules():
+    """Read sr_copy_source in the runtime header, a codegen profile input."""
+    rules: dict[int, list[tuple[int, int, str]]] = {}
+    header = (ROOT / "src/rt/recomp.h").read_text(encoding="utf-8")
+    table = header.split("#define SR_COPY(", 1)[1].split("#undef SR_COPY", 1)[0]
+    for line in table.splitlines()[1:]:
+        rule = re.fullmatch(r"\s*SR_COPY\((0x\w+), (0x\w+), (rs|rt|same)\);.*", line)
+        if not rule:
+            raise ValueError(f"Bad register copy rule in recomp.h: {line}")
+        mask, value, source = rule.groups()
+        bits = int(value, 16)
+        rules.setdefault(bits >> 26, []).append((int(mask, 16), bits, source))
+    return rules
+
+
+_COPY_RULES = _copy_rules()
 
 
 def _copy_source(w):
-    """The register ``w`` copies, with or without an offset, into the one it writes: the source
-    of an `addiu` or `addi`, or of an `addu` or `or` with $zero. 0 when it copies none."""
-    op, fn = w >> 26, w & 0x3F
-    if op in (0x08, 0x09):
-        return rs(w)
-    return rs(w) or rt(w) if op == 0 and fn in (0x21, 0x25) and 0 in (rs(w), rt(w)) else 0
+    """The register copied, including addi(u) with an offset, or zero for no source."""
+    for mask, value, source in _COPY_RULES.get(w >> 26, ()):
+        if w & mask == value:
+            if source == "same" and rs(w) != rt(w):
+                return 0
+            return rt(w) if source == "rt" else rs(w)
+    return 0
 
 
 def _sp_move_sources(elf, insns):
@@ -1846,20 +1868,23 @@ def _frame_step(w, regs, slots, before=None):
     path yet, so they decide no write of $sp (#3858, review of #3873)."""
     raises_sp = _writes_sp_from_registers(w, before)
     regs, slots = dict(regs), dict(slots)
-    op, fn = w >> 26, w & 0x3F
+    op = w >> 26
     displacement = s16(w & 0xFFFC) if op in (0x3A, 0x3D, 0x3E) else s16(w)
     offset = (regs[rs(w)] + displacement) & 0xFFFFFFFF if rs(w) in regs else None
     target, value, from_reg = None, None, None
     if op in (0x08, 0x09):
         target, value, from_reg = rt(w), offset, rs(w)
     elif op == 0x23:
-        target, value = rt(w), slots.get(offset)
+        # Only a reload through the frame pointer proves the slot belongs
+        # to this frame. A copy of $sp can also address another stack.
+        target, value = rt(w), slots.get(offset) if rs(w) == 30 else None
         # The frame's own slot: read through the $fp this body bound, where it saved $sp.
         if rt(w) == 29 and (rs(w) != 30 or offset not in slots):
             regs.pop(_OWN_SP, None)
-    elif op == 0 and fn in (0x21, 0x25) and 0 in (rs(w), rt(w)):
-        from_reg = rs(w) or rt(w)
-        target, value = rd(w), regs.get(from_reg)
+    elif copy := _copy_source(w):
+        from_reg = copy
+        target = rd(w) if op == 0 else rt(w)
+        value = regs.get(copy)
     known = None
     source = 0 if rs(w) == 0 else regs.get(_KNOWN + rs(w))
     if op in (0x08, 0x09) and source is not None:
@@ -1868,8 +1893,10 @@ def _frame_step(w, regs, slots, before=None):
         known = (w & 0xFFFF) << 16
     elif op == 0x0D and source is not None:
         known = source | (w & 0xFFFF)
-    elif op == 0 and fn in (0x21, 0x25) and 0 in (rs(w), rt(w)):
-        known = 0 if rs(w) == rt(w) == 0 else regs.get(_KNOWN + (rs(w) or rt(w)))
+    elif from_reg:
+        known = regs.get(_KNOWN + from_reg)
+    elif op == 0 and _gives_a_known_value(w):
+        known = 0
     # A word this body loaded and knows nothing of, or a copy of one, moved into $sp: a switch.
     loaded = value is None and target and (
         op == 0x23 or (from_reg is not None and _LOADED + from_reg in regs))
@@ -1900,7 +1927,7 @@ def _frame_step(w, regs, slots, before=None):
     if 29 in written:
         if raises_sp:
             regs.pop(_HELD_SP, None)
-        elif 29 in regs or (op == 0 and fn in (0x21, 0x25) and 0 in (rs(w), rt(w))):
+        elif 29 in regs or (from_reg and op not in (0x08, 0x09)):
             regs[_HELD_SP] = 0
     return regs, slots
 
@@ -6965,7 +6992,7 @@ _STATE_RESUME_DECLARED = re.compile(r"[\s*]+([A-Za-z_]\w*)")
 #: expression, or a ``do { } while (0)`` block; src/rt/recomp.h). Any other name leaves the
 #: body without resume points.
 _STATE_RESUME_CALLS = frozenset(
-    ("sr_begin", "sr_end", "sr_tail_record", "sr_swl_pc", "sr_swr_pc", "MEM_W8_PC", "MEM_W16_PC",
+    ("sr_begin", "sr_end", "sr_note_pc_read", "sr_tail_record", "sr_swl_pc", "sr_swr_pc", "MEM_W8_PC", "MEM_W16_PC",
      "MEM_W32_PC", "SR_YIELD", "SR_TAIL_DRAIN", "SR_HOST_STACK_CHECK"))
 _STATE_RESUME_BODY_NAME = re.compile(r"(?:f|m[0-9]+|l[0-9a-f]{16})_[0-9a-f]{8}")
 #: After a statement's first word: a label's colon, so a new statement starts.
@@ -9563,6 +9590,11 @@ def _translate(argv):
     for a in sorted(a for a in analyzed if not in_ranges(a, spans)):
         sys.stderr.write(f"codegen: ENTRY_WITHOUT_BODY: executable@0x{a:08x}: "
                          "it lies in no executable range; a call to it stops the game by name\n")
+    # A split switch with an unclassified write has no safe native
+    # entry restore or save descriptor. Keep the target on the interpreter floor.
+    for target, jumps in direct_j_edges(elf, ranges, catalog).items():
+        if any(_unproved_stack_slot(read32(elf, pc + 4)) for pc in jumps):
+            omit_aot.addrs.add(target)
     omitted = omit_aot.apply(catalog, elf.entry)
     dispatch_boundaries = set(omit_aot.addrs) | set(main_non_code)
     if omitted:

@@ -2444,24 +2444,28 @@ static const DiscLibrary k_mpeg = {NID_SCE_MPEG_INIT, is_mpeg_module_name, "mpeg
 
 /* Whether `mod` is a copy of `library`: its image exports the function, or, for a module without an image here,
  * the file on the disc has the library's module name (in the clear in a ~PSP header, also behind a ~SCE one) or,
- * without such a header, the SDK's file name. */
+ * for a plain ELF, the SDK's file name. Unknown (-1) prevents a reset on either side of an unload. */
 #define PSP_HEADER_MODNAME_OFFSET 0x0au
 static int module_brings(const LoadedModule *mod, const DiscLibrary *library) {
     if (mod->image_base) return hle_image_exports(mod->image_base, mod->image_end, library->nid);
-    uint8_t h[0x80];
-    uint32_t lba = 0, size = 0, at = 0;
-    if (iso_lookup(mod->path, &lba, &size) == 0 && size >= sizeof(h) &&
-        iso_read(lba, 0, h, sizeof(h)) == (int)sizeof(h)) {
-        if (memcmp(h, "~SCE", 4) == 0) at = h[4] | (uint32_t)h[5] << 8 | (uint32_t)h[6] << 16 | (uint32_t)h[7] << 24;
-        if (at <= sizeof(h) - PSP_HEADER_MODNAME_OFFSET - SR_PRX_MODNAME_LEN && memcmp(h + at, "~PSP", 4) == 0)
-            return library->named((const char *)h + at + PSP_HEADER_MODNAME_OFFSET);
+    uint8_t h[PSP_HEADER_MODNAME_OFFSET + SR_PRX_MODNAME_LEN];
+    uint32_t lba, size, at = 0;
+    if (iso_lookup(mod->path, &lba, &size) != 0) return -1;
+    for (;;) {
+        if (size - at < sizeof(h) || iso_read(lba, at, h, sizeof(h)) != (int)sizeof(h)) return -1;
+        if (memcmp(h, "~SCE", 4) != 0) break;
+        const uint32_t skip = h[4] | (uint32_t)h[5] << 8 | (uint32_t)h[6] << 16 | (uint32_t)h[7] << 24;
+        if (skip < 8u || skip >= size - at) return -1;
+        at += skip;
     }
-    return module_path_is(mod->path, library->file);
+    if (memcmp(h, "\177ELF", 4) == 0) return module_path_is(mod->path, library->file);
+    if (memcmp(h, "~PSP", 4) != 0 || !h[PSP_HEADER_MODNAME_OFFSET]) return -1;
+    return library->named((const char *)h + PSP_HEADER_MODNAME_OFFSET);
 }
 
 /* Whether the library's data goes with `mod`: no other copy that has been started stays. */
 static int library_goes_with(const LoadedModule *mod, const DiscLibrary *library) {
-    if (mod && !module_brings(mod, library)) return 0;
+    if (mod && module_brings(mod, library) != 1) return 0;
     for (int i = 0; i < s_nloaded_modules; i++) {
         const LoadedModule *other = &s_loaded_modules[i];
         if (other != mod && other->in_use && other->state > MODULE_STATE_LOADED &&

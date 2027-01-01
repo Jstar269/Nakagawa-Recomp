@@ -207,12 +207,14 @@ expired timed wait promotes its thread into strict-priority contention
 rather than granting the CPU directly [C5]. Retail firmware's allocator
 mutations assume interrupt suspension also suppresses preemption on the
 single CPU [C1]. The timeslice sets how often the scheduler checks for events.
-It never rotates equals: that is a PSP's rule, and this project follows it
-(project policy). So there is no promise that an equal gets its turn while a
-thread spins. It gets it when that thread waits, sleeps, ends, changes its
-priority or rotates the queue, and never through a time limit of the runtime's
-own; a game that spins for an equal hangs here as it does on a PSP. A stronger
-thread that becomes ready still runs at the next check [C1], [C5].
+The runtime does not rotate equals on a timer. A thread that spins waiting
+for a peer of equal priority can therefore hang. A stronger ready thread
+runs at the next eligible check [C1], [C5].
+When dispatch is suspended, each explicit rotation moves the current head
+to the back, including a runner whose place a handler already reserved.
+Two rotations take M A B to A B M and then B M A. These deferred orders
+are project policy tested with synthetic threads. The PSP records above
+cover the ordinary queue orders.
 
 ### 3.3 UIDs
 

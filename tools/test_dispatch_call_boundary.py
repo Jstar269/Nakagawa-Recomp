@@ -1855,7 +1855,7 @@ static unsigned long g_probe_samples;
 static int g_probe_past_window;
 static uint32_t g_stack_callback;
 static int g_handler;
-static int g_stack_lane;
+static int g_stack_lane, g_describe;
 void sr_yield(CpuState *s) {
     size_t remaining;
     (void)s;
@@ -1863,6 +1863,15 @@ void sr_yield(CpuState *s) {
     /* Production sr_yield refuses a live tail transfer (#855); so does the probe. */
     sr_tail_assert_empty("tail-transfer-live-at-yield");
 #endif
+    if (g_describe && s->r[29] != PROBE_SP) {
+        SrAotReturnBoundaryStack parked = {0};
+        SrResumeFrame frames[4];
+        sr_aot_return_boundary_stack_swap(&parked);
+        char detail[160];
+        const SrResumeStatus status = sr_resume_describe(&parked, s, frames, 4, NULL, detail, sizeof detail);
+        sr_aot_return_boundary_stack_swap(&parked);
+        printf("PARKED %x %s %s\n", s->pc, sr_resume_status_name(status), detail);
+    }
     if (g_handler && s->pc == (s->r[4] ? 0x1060u : 0x1010u)) {
         CpuState interrupted = *s;
         SrAotReturnBoundaryStack parked = {0};
@@ -2046,10 +2055,11 @@ int main(int argc, char **argv) {
         g_handler = atoi(argv[3]);
         g_probe_state.r[5] = PROBE_SP - 32u;
     }
+    g_describe = argc > 3 && strcmp(argv[2], "describe") == 0;
     g_stack_lane = argc > 3 && strcmp(argv[2], "stack-lane") == 0;
     if (g_stack_lane || (argc > 3 && strcmp(argv[2], "stack-callback") == 0))
         g_stack_callback = (uint32_t)strtoul(argv[3], NULL, 0);
-    g_probe_host_entry = argc > 3 && (g_probe_in_callback || strcmp(argv[2], "host-entry") == 0)
+    g_probe_host_entry = argc > 3 && (g_probe_in_callback || g_describe || strcmp(argv[2], "host-entry") == 0)
         ? (uint32_t)strtoul(argv[3], NULL, 0) : 0u;
     if (g_handler) {
         SrAotReturnBoundaryStack thread = { .guest_top = PROBE_SP };
@@ -4400,7 +4410,7 @@ class GeneratedCallDepthTests(unittest.TestCase):
     def test_interrupted_inline_call(self):
         # Project safety rules #6254 and SCHED_SPEC, sched_module_range_busy. F alone, or
         # F -> inline G -> native H. Only F's saved link points into the range under test.
-        for own, restore in ((0, _lw(_SP, 0, _SP)), (0, _addu(_SP, _A1, 0)),
+        for own, restore in ((0, _lw(_SP, 0, _SP)), (0, _addu(_SP, _A1, 0)), (0, _ori(_SP, _A1, 0)),
                              (-0x400, _NOP), (0x400, _NOP)):
             words = (
                 _jal(0x1040), _NOP, _addu(_S0, _RA, 0), _addiu(_SP, _SP, -32),
@@ -4466,6 +4476,8 @@ class GeneratedCallDepthTests(unittest.TestCase):
         # keeps the module that holds the link loaded, so it has to go when the call ends.
         returns = {"jr": (_jr(_RA), _NOP), "j": (_j(0x1030), _NOP), "branch": (_beq(0, 0, 0x10A0, 0x1030), _NOP),
                    "into the delay slot": (_j(0x102C), _NOP),
+                   "another activation": (_jal(0x10B0), _NOP, _NOP, _NOP, _j(0x1030), _addiu(_SP, _SP, -16)),
+                   "direct after stack change": (_j(0x1030), _addiu(_SP, _SP, -16)),
                    "on another stack": (_jr(_RA), _addiu(_SP, _SP, -16)), "to read the PC": (),
                    "past a call into the slot": (_jal(0x10B0), _NOP, _NOP, _NOP, _j(0x102C), _NOP),
                    "past another call": (_jal(0x10B0), _NOP, _NOP, _NOP, _j(0x1030), _NOP)}
@@ -4490,7 +4502,10 @@ class GeneratedCallDepthTests(unittest.TestCase):
                     with self.subTest(returns=name, calls=calls):
                         rc, output, fields = _run_depth_probe(exe, calls, "handler", "1")
                         self.assertEqual((rc, fields.get("handler"), fields.get("v0")), (0, 9, 7), output)
-                        self.assertEqual((fields["links"], fields["busy"], fields["parked"]), (0, 0, 0), output)
+                        # A jump out of a nested call to an older link on another
+                        # stack proves neither activation has ended (#6254).
+                        expected = (2 * calls, 1, 1) if name == "another activation" else (0, 0, 0)
+                        self.assertEqual((fields["links"], fields["busy"], fields["parked"]), expected, output)
             if name in mutants:
                 self._assert_mutant_fails(f"inline-call-stays-{name.replace(' ', '-')}", words, (1000,),
                                           {"guest_interp.c": mutants[name]},
@@ -5694,8 +5709,8 @@ class GeneratedCallDepthTests(unittest.TestCase):
 
     def test_a_real_call_to_its_own_link_stops_by_name(self):
         # The first jr returns to the link, so the body would run twice (v0 = 11). Generated
-        # code and the interpreter both read the PC there. Stop even without a resume PC
-        # if the guest really returns to that link (#6332, ARCHITECTURE.md, Dispatch).
+        # code and the interpreter both read the PC there. A native boundary that
+        # sees this return stops even without a resume PC (#6332, ARCHITECTURE.md).
         for name, link in (("bal", _regimm(_BAL, 0, 0x101C, 0x1024)),
                            ("bgezall", _regimm(0x13, 0, 0x101C, 0x1024)),
                            ("jal", _jal(0x1024))):
@@ -5728,6 +5743,14 @@ class GeneratedCallDepthTests(unittest.TestCase):
                     read = (*jump[:10], _addu(_RA, _T0, 0), *jump[11:])
                     _, [(rc, output, fields)] = self._probe(read, (0,), codegen_args=omit)
                     self.assertEqual((rc, fields.get("fatal"), fields.get("v0")), (0, 0, 1), output)
+            # With both entries interpreted the checked call runs twice. The
+            # jump misses the native check and stops on the host sentinel (#6332).
+            both = ("--omit-aot=0x1018", "--omit-aot=0x1024")
+            _, [(rc, output, fields)] = self._probe(words, (0,), codegen_args=both)
+            self.assertEqual((rc, fields.get("v0")), (0, 11), output)
+            _, [(rc, output, _)] = self._probe(jump, (0,), codegen_args=both)
+            self.assertEqual(rc, 1, output)
+            self.assertIn("target-not-executable", output)
         self._assert_mutant_fails(
             "unchecked-link-forgotten", jump, (0,),
             {"recomp.c": ("if (!returned_to_read) return 0;", "return 0;")},

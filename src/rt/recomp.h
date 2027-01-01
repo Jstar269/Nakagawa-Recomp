@@ -2575,22 +2575,58 @@ static inline void sr_resume_unpark(CpuState *s) {
     if (boundary != NULL && boundary->state == s) boundary->flags &= ~SR_BOUNDARY_PARKED;
 }
 
+/* The interpreter and codegen._copy_source read these same mask, value and
+ * source triples. ADDI(U) also carries a loaded word through an offset. */
+static inline uint32_t sr_copy_source(uint32_t word, uint32_t *dest) {
+    const uint32_t rs = (word >> 21) & 31u, rt = (word >> 16) & 31u;
+    const uint32_t same = rs == rt ? rs : 0u;
+    *dest = word >> 26 ? rt : (word >> 11) & 31u;
+#define SR_COPY(mask, value, source) if ((word & (mask)) == (value)) return (source)
+    SR_COPY(0xfc000000, 0x20000000, rs);   /* addi */
+    SR_COPY(0xfc000000, 0x24000000, rs);   /* addiu */
+    SR_COPY(0xfc00ffff, 0x34000000, rs);   /* ori 0 */
+    SR_COPY(0xfc1f07ff, 0x00000021, rs);   /* addu */
+    SR_COPY(0xffe007ff, 0x00000021, rt);
+    SR_COPY(0xfc1f07ff, 0x00000025, rs);   /* or */
+    SR_COPY(0xffe007ff, 0x00000025, rt);
+    SR_COPY(0xfc0007ff, 0x00000025, same); /* or rd, rs, rs */
+    SR_COPY(0xfc0007ff, 0x00000024, same); /* and rd, rs, rs */
+    SR_COPY(0xffe007ff, 0x00000000, rt);   /* sll, srl, sra by zero */
+    SR_COPY(0xffe007ff, 0x00000002, rt);
+    SR_COPY(0xffe007ff, 0x00000003, rt);
+#undef SR_COPY
+    return 0u;
+}
+
 /* A stack switch split by a tail transfer (#6201). A move of $sp out of the call's frame starts one,
  * and left_sp is the frame's bottom until a move comes back into it. Each switch has its own bottom:
  * the frame may have grown since the last one. A switch that starts and ends in the same body needs
  * no help. */
+static inline void sr_stack_reentry(SrAotReturnBoundary *call, uint32_t after) {
+    if (after < call->left_sp || after > call->call_sp) return;
+    if (call->flags & (SR_BOUNDARY_SP_HANDED | SR_BOUNDARY_SP_OWED))
+        call->flags |= SR_BOUNDARY_SP_SPLIT;
+    call->flags &= ~(SR_BOUNDARY_SP_OUT | SR_BOUNDARY_SP_HANDED | SR_BOUNDARY_SP_OWED);
+}
+
+/* Arithmetic can bring a later piece back too. Check the resulting $sp at
+ * the next set, handoff or return, without marking ordinary frame adjustments. */
+static inline void sr_stack_adjusted(SrAotReturnBoundary *call, uint32_t sp) {
+    if (call->flags & (SR_BOUNDARY_SP_HANDED | SR_BOUNDARY_SP_OWED))
+        sr_stack_reentry(call, sp);
+}
+
 static inline void sr_note_stack_set(const CpuState *s, uint32_t before) {
     SrAotReturnBoundary *call = sr_aot_return_boundary_top;
     if (!call || call->state != s || !call->has_resume_pc) return;
+    sr_stack_adjusted(call, before);
     const uint32_t after = s->r[29];
     if (call->flags & SR_BOUNDARY_SP_OUT) {
         if (call->flags & SR_BOUNDARY_SP_OWED) {
             call->flags &= ~SR_BOUNDARY_SP_OWED;
             call->flags |= SR_BOUNDARY_SP_HANDED;
         }
-        if (after < call->left_sp || after > call->call_sp) return;
-        if (call->flags & SR_BOUNDARY_SP_HANDED) call->flags |= SR_BOUNDARY_SP_SPLIT;
-        call->flags &= ~(SR_BOUNDARY_SP_OUT | SR_BOUNDARY_SP_HANDED);
+        sr_stack_reentry(call, after);
     } else if (before <= call->call_sp && (after < before || after > call->call_sp)) {
         call->left_sp = before;
         call->flags |= SR_BOUNDARY_SP_OUT;
@@ -2600,6 +2636,8 @@ static inline void sr_note_stack_set(const CpuState *s, uint32_t before) {
 static inline void sr_note_stack_handoff(CpuState *s, int owes) {
     SrAotReturnBoundary *call = sr_aot_return_boundary_top;
     if (!call || call->state != s || !(call->flags & SR_BOUNDARY_SP_OUT)) return;
+    sr_stack_adjusted(call, s->r[29]);
+    if (!(call->flags & SR_BOUNDARY_SP_OUT)) return;
     /* A move into $sp can be an alloca. If the piece still owes its frame,
      * wait for another stack write before treating it as a switch. */
     if (!(call->flags & SR_BOUNDARY_SP_HANDED))
@@ -2610,8 +2648,11 @@ static inline void sr_note_stack_handoff(CpuState *s, int owes) {
  * puts back one that was right for a piece alone. */
 static inline void sr_note_stack_return(const CpuState *s) {
     SrAotReturnBoundary *call = sr_aot_return_boundary_top;
-    if (!call || call->state != s || !call->observed_target ||
-        !(call->flags & (SR_BOUNDARY_SP_HANDED | SR_BOUNDARY_SP_SPLIT)) ||
+    if (!call || call->state != s || !call->observed_target) return;
+    /* A handed stack already keeps the guest return. Only an owed
+     * restore still needs proof that arithmetic brought the frame back. */
+    if (call->flags & SR_BOUNDARY_SP_OWED) sr_stack_reentry(call, s->r[29]);
+    if (!(call->flags & (SR_BOUNDARY_SP_HANDED | SR_BOUNDARY_SP_SPLIT)) ||
         (call->flags & SR_BOUNDARY_SP_RETURNED)) return;
     call->left_sp = s->r[29];
     call->flags |= SR_BOUNDARY_SP_RETURNED;

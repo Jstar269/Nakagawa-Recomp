@@ -889,9 +889,11 @@ the next word executable and keeps any independently established entry there. An
 owned continuation uses the existing TAIL handoff. For a runtime-placed module's unrelocated
 JAL, generated code compares the actual target latched before the delay slot with the runtime
 link. Placement can make a link-space external call target equal that link.
-If a native body actually returns to that PC read's link, the checked call stops at
-`AOT_RETURN_TARGET_MISMATCH` (#6332). A runtime call without a resume PC remembers the
-link for that check alone. It never uses the link or live `$ra` to resume a body.
+When a native return boundary sees a return to an executed PC read's link instead of its
+expected continuation, it stops at `AOT_RETURN_TARGET_MISMATCH`. A call without a resume PC
+remembers the link for this check alone. Neither the link nor live `$ra` supplies a resume PC.
+With both entries interpreted in #6332, the checked call returns 11. The unchecked jump
+reaches the host sentinel and stops at `target-not-executable`. #6332 remains open.
 The dispatcher's host-stack preflight stops a dispatched transfer at a named
 `host-fiber-stack-exhausted` boundary before the fiber is exhausted. A direct `jal` to a known
 body does not pass through the dispatcher, so every generated body that makes such a call opens
@@ -960,12 +962,13 @@ in, `sr_aot_return_boundary_run_live_frame`. That call's record stays on the bou
 meanwhile, so a landing pad that runs a destructor and calls `_Unwind_Resume` can return into a
 frame further out (#4301). When the continuation ends, the call's end check looks at the record
 again; a second landing in the same frame is another turn of that loop, so a guest that throws
-and catches in a loop uses no more host stack. No return, native or interpreted, lands in the code that
-a running callback or interrupt handler interrupted: that code goes on by itself after the handler, so a
-throw or a longjmp out of the handler stops the run by name. The handler scope keeps the interrupted
-`$sp`. The live range reaches from there to the top of the thread's stack, even when the interpreter
-has no native caller. A handler may use another stack outside it. Inline interpreted calls keep
-their return addresses on the fiber for module unload checks only (#6254).
+and catches in a loop uses no more host stack.
+The handler scope records the interrupted `$sp` and the thread's stack top (#6254).
+Native return checks and interpreted `jr $ra` reject the tested returns into that range,
+including nested handlers and copies into `$sp` from a register. A matching inline return
+can stay in the handler. The interpreter keeps inline links on the fiber for module unload
+checks. A direct jump to the current link from its recorded stack ends that call even if
+the delay slot changes `$sp`.
 The exception to the loop is an
 `_Unwind_Resume` that runs in the
 interpreter: the catching frame's rest then runs inside the call it left, about 2.5 KB of host stack
@@ -1035,14 +1038,13 @@ hand on by a TAIL transfer: a return leaves `$sp` as the guest set it, whether t
 not.
 
 When a jump cuts a switch into pieces (#6201), the linked call keeps the bottom of the frame that
-the guest left. Once a switch crosses a tail transfer, the first return keeps the guest's `$sp`,
-even if no single write lands back in the frame. A piece that still owes a restore may have
-only made an alloca. Its handoff counts when a later piece sets `$sp` again. Generated code
-notes the return before restoring the body's entry `$sp`. A leaf needs no note if it leaves
-`$sp` alone or makes one frame on entry and frees it on every way out. A callee can change
-`$sp` even for a caller with no frame. Each later switch has a bottom of its own, because the frame may have
-grown since. A direct save during a switch, or after a cut one in the same call, is refused as
-`tail-chain-live`. The frame list has no slot for the saved range.
+the guest left. In the synthetic split-switch tests both tiers preserve the guest's return
+`$sp`. A piece that owes a restore may have made an alloca. A later replacement of `$sp`
+or arithmetic that brings it back into the saved frame distinguishes the tested switches.
+Generated code notes the return before restoring the body's entry `$sp` unless the body
+provably returns at its entry `$sp`. Each switch records its own frame bottom. A direct
+save that encounters an outstanding or split switch refuses it as `tail-chain-live`.
+The frame list cannot represent the saved range.
 
 A longjmp to an outer frame ends the frame instead, and the outer function's next frames take its
 addresses, so there such a write can read as a return to a frame that is gone. That changes no

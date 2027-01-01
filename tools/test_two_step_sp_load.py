@@ -849,12 +849,12 @@ def _branch(op: int, rs: int, rt: int, target: str) -> Item:
 def _if_a0(target: str) -> Item: return _branch(0x05, _A0, 0, target)   # bne a0, $zero, target
 
 
-#: F's prologue: a frame of 0x20 with $ra, and s1, a copy of $sp the frame walk does not follow.
+#: F saves $ra in a 0x20-byte frame and keeps its bottom in s1.
 _FRAME: list[Item] = [boundary._addiu(_SP, _SP, -0x20), boundary._sw(_RA, 0x1C, _SP),
                       boundary._ori(_S1, _SP, 0)]
 
 
-#: An alloca that a load frees, through an address the frame walk does not follow either.
+#: An alloca freed by a load through s1, outside the $fp slot proof.
 _ALLOCA: list[Item] = [boundary._sw(_SP, 0x10, _S1), boundary._addiu(_SP, _SP, -0x30),
                        boundary._lw(_SP, 0x10, _S1)]
 
@@ -1349,6 +1349,57 @@ class StackShapeTests(unittest.TestCase):
                     if not omitted and not shape.resumed:
                         self.assertEqual(interpreted, 0)
                     self.assertEqual(found, expected[name, a0])
+
+    def test_equivalent_stack_switches(self) -> None:
+        # MIPS32 Volume II, ADDU, AND, OR, ORI, ADDIU and shifts. Each copies a1.
+        # #6201 and ARCHITECTURE.md require the guest return SP and refuse a
+        # direct save while the split switch is live. These are synthetic cases.
+        copies = (boundary._addu(_SP, _A1, 0), boundary._ori(_SP, _A1, 0),
+                  boundary._addiu(_SP, _A1, 0), boundary._addu(_SP, _A1, 0) | 4,
+                  boundary._addu(_SP, _A1, _A1) | 4, boundary._i(0, _A1, _A1, (_SP << 11) | 0x24),
+                  *((_A1 << 16) | (_SP << 11) | fn for fn in (0, 2, 3)))
+        shapes = {}
+        for offset in (_BELOW, _ABOVE):
+            for load in (False, True):
+                source = [boundary._addiu(_A1, _SP, offset)]
+                if load:
+                    source += [boundary._sw(_A1, 16, _SP), boundary._lw(_A1, 16, _SP)]
+                for copy in copies:
+                    for back in (boundary._addu(_SP, _S1, 0), boundary._ori(_SP, _S1, 0),
+                                 boundary._addiu(_SP, _SP, -offset)):
+                        name = f"{offset} load={load} out={copy:08x} back={back:08x}"
+                        code: list[Item] = [*_FRAME, *source, _j("P"), copy, "P", _jal("G"), _NOP,
+                                            back, *_epilogue(32, 0x3A)]
+                        shapes[name] = Shape(code, ("P",), ((0x5A, 0),))
+        self.shapes = shapes
+        self.words, functions, pieces, others = _image_of(shapes)
+        for omitted in ((), functions, pieces, (*functions, *others)):
+            for (name, _), found in self._runs(omitted).items():
+                with self.subTest(shape=name, omitted=omitted[:1]):
+                    self.assertEqual((found["r2"], found["r3"]), (0x5A, _PROBE_SP))
+        with scratch_dir.TemporaryDirectory(prefix="switch_") as tmp:
+            exe, output = boundary._build_depth_probe(self.words, Path(tmp), codegen_args=("--state-resume",))
+            if exe is None:
+                self.fail(output)
+            for i, name in enumerate(shapes):
+                with self.subTest(parked=name):
+                    # Start at F. An outer tail drain would refuse even a sound descriptor.
+                    rc, output, fields = boundary._run_depth_probe(exe, 0, "describe", hex(functions[i]))
+                    for pc in (pieces[i], others[0]):
+                        self.assertIn(f"PARKED {pc:x} tail-chain-live frame 0 has a stack switch in progress", output)
+                    self.assertEqual((rc, fields.get("r29")), (0, _PROBE_SP), output)
+
+    def test_unknown_stack_write_in_a_jump_slot_runs_the_piece_in_the_interpreter(self) -> None:
+        # #6201. ORI with a nonzero mask can change the address. The frame
+        # walk cannot treat it as a copy, even if the bit was already set.
+        code: list[Item] = [*_FRAME, boundary._addiu(_A1, _SP, _ABOVE),
+                            _j("P"), boundary._ori(_SP, _A1, 0x20), "P", _jal("G"), _NOP,
+                            boundary._addu(_SP, _S1, 0), *_epilogue(32, 0x3A)]
+        self.shapes = {"unknown": Shape(code, ("P",), ((0x5A, 0),))}
+        self.words, _, _, _ = _image_of(self.shapes)
+        found = self._runs()["unknown", 0]
+        self.assertGreater(found["interp"], 0)
+        self.assertEqual((found["r2"], found["r3"]), (0x5A, _PROBE_SP))
 
     def test_guest_sp_at_return(self) -> None:
         self.shapes = _return_shapes()

@@ -1979,21 +1979,6 @@ typedef struct SrLoadedWords {
     uint32_t value[32];
 } SrLoadedWords;
 
-/* The register `opcode` copies into `*dest` (addu or or with $zero, addiu or addi), or 0. */
-static uint32_t copy_source(uint32_t opcode, uint32_t *dest) {
-    const uint32_t op = opcode >> 26, fn = opcode & 0x3Fu;
-    const uint32_t rs = (opcode >> 21) & 31u, rt = (opcode >> 16) & 31u, rd = (opcode >> 11) & 31u;
-    if (op == 0x08u || op == 0x09u) {
-        *dest = rt;
-        return rs;
-    }
-    if (op == 0u && (fn == 0x21u || fn == 0x25u) && (rs == 0u || rt == 0u)) {
-        *dest = rd;
-        return rs | rt;
-    }
-    return 0u;
-}
-
 /* The GPRs `opcode` writes, as a mask, read as generated code's walk reads them
  * (_gpr_writes in tools/analyze.py, and _frame_step's answer for an encoding it does not
  * classify): mfv and mfvc write rt, the other VFPU encodings no GPR, and any other encoding the
@@ -2041,7 +2026,7 @@ static uint32_t gpr_writes_mask(uint32_t opcode) {
 static int loads_sp(uint32_t opcode, const SrLoadedWords *words) {
     if ((opcode >> 26) == 0x23u && ((opcode >> 16) & 31u) == 29u) return 1;
     uint32_t dest = 0u;
-    const uint32_t source = copy_source(opcode, &dest);
+    const uint32_t source = sr_copy_source(opcode, &dest);
     return dest == 29u && source != 0u && source != 29u && (words->mask >> source & 1u) != 0u;
 }
 
@@ -2050,7 +2035,7 @@ static int loads_sp(uint32_t opcode, const SrLoadedWords *words) {
 static int copies_loaded_word(const CpuState *s, uint32_t opcode, const SrLoadedWords *words,
                               const uint32_t *frame_sp, int loaded_sp, uint32_t release_sp) {
     uint32_t dest = 0u;
-    const uint32_t source = copy_source(opcode, &dest);
+    const uint32_t source = sr_copy_source(opcode, &dest);
     if (source == 29u)
         return loaded_sp && frame_sp != NULL && sr_sp_may_be_away(*frame_sp, s->r[29], release_sp);
     return source != 0u && (words->mask >> source & 1u) != 0u;
@@ -2069,7 +2054,7 @@ static void note_loaded_words(SrLoadedWords *words, const CpuState *s, uint32_t 
             words->mask &= ~(1u << r);
     }
     uint32_t dest = 0u;
-    const uint32_t source = copy_source(opcode, &dest);
+    const uint32_t source = sr_copy_source(opcode, &dest);
     if ((opcode >> 26) == 0x23u) {
         dest = (opcode >> 16) & 31u;
     } else if (source == 0u || !source_was_loaded) {
@@ -2112,7 +2097,7 @@ static int sets_sp(const CpuState *s, uint32_t opcode, SrRegisterSpWrite write, 
         return 1;
     }
     uint32_t dest = 0u;
-    const uint32_t source = copy_source(opcode, &dest);
+    const uint32_t source = sr_copy_source(opcode, &dest);
     const int moves = dest == 29u && source != 0u && source != 29u;
     *from = s->r[moves ? source : 29u];
     return moves || ((opcode >> 26) == 0x23u && rt == 29u);
@@ -2619,7 +2604,13 @@ static SrGuestInterpResult interp_loop(
             if (linked_call) {
                 inline_call(pc + 8u, s->r[29], heads);
             } else if (transfer.taken) {
-                inline_return = end_inline_call(transfer.target, s->r[29], heads, transfer.computed);
+                /* A direct j to the current link can change stacks in its slot.
+                 * An older link at another depth is not evidence of a return. */
+                const size_t top = sr_inline_calls.count;
+                const int direct = opcode >> 26 == 2u && top && heads[INLINE_BUCKET(transfer.target)] == top &&
+                                   sr_inline_calls.links[top - 1u].pc == transfer.target &&
+                                   sr_inline_calls.links[top - 1u].sp == delay_sp;
+                inline_return = end_inline_call(transfer.target, direct ? delay_sp : s->r[29], heads, transfer.computed);
             }
             if (linked_call && sr_interp_linked_call) sr_interp_linked_call(s);
             /* `jr $ra` past this run's call (#2016). Running on from the target would run the

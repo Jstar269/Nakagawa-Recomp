@@ -1368,7 +1368,7 @@ int iso_sector_extent_path(const char *guest_path, char *out, size_t out_size) {
 /* One module file on the disc, by its path and its first bytes (test_player_library_unload_closes_its_players). */
 #define DISC_MODULE_LBA 0x2f00u
 static const char *s_disc_module_path;
-static uint8_t s_disc_module_head[0x80];
+static uint8_t s_disc_module_head[0x100];
 
 int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
     if (s_disc_module_path && guest_path && strcmp(guest_path, s_disc_module_path) == 0) {
@@ -1483,8 +1483,8 @@ int iso_sector_count(uint32_t *out_sectors) {
 
 int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
     if (s_disc_module_path && lba == DISC_MODULE_LBA) {
-        if (!dst || offset != 0u || bytes > sizeof(s_disc_module_head)) return -1;
-        memcpy(dst, s_disc_module_head, bytes);
+        if (!dst || offset > sizeof(s_disc_module_head) || bytes > sizeof(s_disc_module_head) - offset) return -1;
+        memcpy(dst, s_disc_module_head + offset, bytes);
         return (int)bytes;
     }
     if (s_disc_image_enabled) return disc_image_read(lba, offset, dst, bytes);
@@ -3913,6 +3913,19 @@ static void test_player_library_unload_closes_its_players(void) {
     const uint32_t renamed = rt_load(s_disc_module_path, 0u);
     expect(rt_lifecycle(sr_hle_test_unload_module, renamed, 0u, 0u, 0u) == renamed && s_mpi_resets == before_two + 2u,
            "mpeg: the library under another file name resets MPEG");
+    /* nk_psp_container.c checks the wrapper length. A bad header or a failed
+     * second read gives no evidence that the SDK file name is right. */
+    s_disc_module_path = "disc0:/PSP_GAME/USRDIR/mpeg.prx";
+    for (unsigned i = 0; i < 4; i++) {
+        player_library_head(0x80u, "other_library");
+        const uint32_t uid = rt_load(s_disc_module_path, 0u);
+        if (i == 0) s_disc_module_head[4] = 4;    /* inside the wrapper */
+        if (i == 1) s_disc_module_head[7] = 0xff; /* past the file */
+        if (i == 2) s_disc_module_head[5] = 1;    /* unreadable */
+        if (i == 3) s_disc_module_head[0x80] = 0;
+        expect(uid && !(uid >> 31) && rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid &&
+                   s_mpi_resets == before_two + 2u, "mpeg: unknown disc header keeps live state");
+    }
     const unsigned after_mpeg = s_mpi_resets;
     for (size_t i = 0; i < sizeof(CASES) / sizeof(CASES[0]); i++) {
         s_disc_module_path = CASES[i].path;
@@ -14695,14 +14708,17 @@ static void test_utility_av_module_state(void) {
     /* #6290: shared ownership across unloads is inferred. PSP-HLE-MPEG-LIFECYCLE-001
      * covers Finish with a live handle, not mixed modules. */
     s_disc_module_path = "disc0:/PSP_GAME/USRDIR/movie.prx";
-    player_library_head(0x40u, "sceMpeg_library");
-    for (int disc_first = 0; disc_first <= 1; disc_first++) {
+    for (int trial = 0; trial < 5; trial++) {
+        const int disc_first = trial & 1;
+        player_library_head(trial < 2 ? 0x40u : 0x80u, "sceMpeg_library");
         const unsigned resets = s_mpi_resets;
         const uint32_t uid = rt_load(s_disc_module_path, 0u);
         expect(uid && !(uid >> 31) && rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid &&
                    utility_module_call(&cpu, NID_SCE_UTILITY_LOAD_MODULE, 0x303u) == 0u &&
                    mpeg_create(1, 0, 0, 0, 0, 0, 0) == 0u, "mpeg: two owners and a live handle");
         for (int last = 0; last <= 1; last++) {
+            /* A failed read cannot rule out the started owner. */
+            if (trial == 4) s_disc_module_head[5] = (uint8_t)!last;
             if (disc_first != last)
                 expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                            rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid, "mpeg: disc unload");
@@ -52817,10 +52833,13 @@ static void test_rotate_ready_queue_selection_order(void) {
     expect(srt_call(NID_SCE_KERNEL_ROTATE_THREAD_READY_QUEUE, 0u) == 0u,
            "rotate with dispatch disabled succeeds");
     expect(runner->state == TH_RUNNING, "dispatch-disabled rotate does not yield");
-    s_dispatch_enabled = 1;
+    expect(sched_resume_dispatch(1u) == 0u && runner->state == TH_READY && pick_next() == ib,
+           "resuming dispatch lets the peer run first");
+    s_cur = ib;
+    b->state = TH_RUNNING;
     expect(srt_call(NID_SCE_KERNEL_ROTATE_THREAD_READY_QUEUE, 0u) == 0u,
            "rotate with a ready equal-priority peer succeeds");
-    expect(runner->state == TH_READY,
+    expect(b->state == TH_READY && pick_next() == (int)(runner - s_tcb),
            "a caller with a ready equal-priority peer yields to the scheduler");
 
     expect(!srt_running_off_cpu(), "no thread is marked RUNNING while off the CPU");
@@ -53004,6 +53023,24 @@ static void rq_main_fn(CpuState *cpu) {
             rq_check(cpu, change ? "sceKernelChangeThreadPriority in an interrupt" :
                                    "sceKernelRotateThreadReadyQueue in an interrupt", other ? "MBA" : "ABM");
         }
+    }
+    /* SCHED_SPEC 3.2, inferred from readyqueue.expected. Each rotation
+     * takes the current head, even while dispatch is suspended. */
+    for (int in_handler = 0; in_handler <= 2; in_handler++) {
+        rq_start(cpu, 0, 0, 0x20);
+        rq_start(cpu, 1, 0, 0x20);
+        const uint32_t dispatch = sched_suspend_dispatch();
+        SrSchedHandlerFrame frame = sched_interrupt_handler_enter();
+        for (int i = 0; i < 2; i++) {
+            if (i == in_handler) sched_interrupt_handler_leave(frame);
+            expect(rq_call(cpu, NID_SCE_KERNEL_ROTATE_THREAD_READY_QUEUE, 0x20u, 0u, 0u, 0u) == 0u,
+                   "two deferred rotations");
+        }
+        if (in_handler == 2) sched_interrupt_handler_leave(frame);
+        expect(!s_rq_n, "both rotations wait for dispatch");
+        (void)sched_resume_dispatch(dispatch);
+        rq_mark('M');
+        rq_check(cpu, "two deferred rotations", "BMA");
     }
     s_rq_kind = 99;   /* the program ran to its end */
     cpu->r[2] = 0u;
