@@ -7751,6 +7751,7 @@ static char g_win_repeats;                 /* the alarm that returns 2000 us; ev
 static char g_win_masks;                   /* the handler that returns with interrupts suspended */
 static uint32_t g_win_cancels;             /* the alarm the first handler cancels */
 static char g_win_slow;                    /* the handler that runs for 300 us */
+static uint64_t g_win_unread_us;           /* how long an alarm handler runs without reading the clock */
 
 static void win_put(char c) {
     if (g_win_len + 1u < sizeof g_win_log) g_win_log[g_win_len++] = c;
@@ -7774,6 +7775,7 @@ static void win_handler(char c) {
 static void win_alarm_body(CpuState *s) {
     const char c = (char)s->r[4];
     win_handler(c);
+    g_test_host_ns += g_win_unread_us * 1000ull;
     s->r[2] = g_win_repeats == c ? 2000u : 0u;
 }
 static uint64_t win_vt_next(void) {
@@ -7826,6 +7828,7 @@ static uint32_t win_open(void) {
     g_win_len = g_win_vblanks = g_win_depth = g_win_nested = 0u;
     g_win_repeats = g_win_masks = g_win_slow = 0;
     g_win_cancels = 0u;
+    g_win_unread_us = 0u;
     g_ge_fake_deadline = SCHED_WAIT_FOREVER;
     sched_set_vtimer_hooks(win_vt_next, win_vt_list, win_vt_service);
     sched_set_ge_timing_hooks(ge_fake_next_deadline, win_ge_service);
@@ -7917,11 +7920,12 @@ static void test_each_due_timer_of_a_masked_window_runs_once_before_its_vblank(v
     s_host_ns_fn = NULL;
 }
 
-/* #6367: no alarm gets a second call before the interrupted thread has run, also when another handler
- * keeps the clock past the time of that call. The next one comes 215 us after the service has ended, or
- * at its scheduled time. No record shows a late alarm beside a long handler.
+/* #6367: no alarm gets a second call in one interrupt service, also when another handler keeps the clock
+ * past the time of that call. The next one comes 215 us after the service has ended, or at its scheduled
+ * time. No record shows a late alarm beside a long handler.
  * MUTANT: give a late repeat its time as its own handler returns -- the first two cases fail, or as the
- *   window's timers have run -- the first; the same for a repeat that is not late -- the third. */
+ *   window's timers have run -- the first; the same for a repeat that is not late -- the third. Count the
+ *   215 us from the last time anyone read the clock -- the unread handler fails. */
 static void test_no_alarm_repeats_before_the_interrupted_thread_runs(void) {
     /* An alarm and then a VBLANK handler that runs for 300 us. */
     uint32_t token = win_open();
@@ -7969,6 +7973,19 @@ static void test_no_alarm_repeats_before_the_interrupted_thread_runs(void) {
     sr_yield(&g_cpu_store);
     expect(!strcmp(g_win_log, "a") && sched_alarm_next_deadline() == 6215u,
            "a repeat that is due as the service ends waits like a late one");
+
+    /* A handler that runs for 300 us and never reads the clock. The resume's second look for work, where a
+     * stronger thread could take over, finds no late call yet. */
+    token = win_open();
+    g_win_repeats = 'a';
+    g_win_unread_us = 300u;
+    sched_alarm_set(3900u, ALARM_HANDLER, 'a');
+    set_host_us(12000u);
+    sched_resume_interrupts(token);
+    scheduler_progress_time();
+    scheduler_service_pending();
+    expect(!strcmp(g_win_log, "a") && s_vtime_us == 12300u && sched_alarm_next_deadline() == 12515u,
+           "the 215 us count from the end of a handler that did not read the clock");
 
     /* A handler that leaves interrupts suspended ends the service, and its repeat still gets a time. */
     token = win_open();
