@@ -5320,6 +5320,29 @@
         "reset": "one PRX launch; PSPLink soft reset before the next launch"
       },
       {
+        "id": "PSP-GE-WIDE-001",
+        "status": "implemented",
+        "hardware_evidence": "NOT_RUN",
+        "evidence_note": "PLANNED. Case 345 has no PSP capture.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+        "prx": "ge_wide_target.prx",
+        "apis": [
+          "sceGeEdramGetAddr", "sceGeEdramGetSize", "sceGeListEnQueue", "sceGeListSync", "sceGeDrawSync", "sceGeBreak",
+          "sceKernelDcacheWritebackAll", "sceKernelDcacheWritebackInvalidateAll", "sceKernelDelayThread",
+          "sceKernelGetSystemTimeLow", "sceKernelGetCompiledSdkVersion", "sceDisplayGetFrameBuf"
+        ],
+        "diagnostic_case_ids": ["ge-wide-target"],
+        "case_ids": [
+          "must-fail", "ctl-*", "w1024-*", "w512-*", "w768-*", "w1000-*", "w1032-*", "w1536-*", "w2040-*", "past-*", "zw-*", "zc-*",
+          "zt-*", "bl-*", "tx-*", "cp-*", "cx-*", "vram-restore", "ge-wide-target-done"
+        ],
+        "invariant": "#6300. Record the place in VRAM of every numbered pixel drawn in columns 480 to 1039 with REGION2 and SCISSOR2 up to 1023, in buffers 512 to 2040 wide, by sprites, triangles, lines, points and clears; the place of its depth; which depth value, which pixel and which texel the depth test, a blend and a texture read use there; and what a block transfer copies with a stride of 512 to 2040 and of 0. A sprite inside all limits and a list that draws nothing are the control.",
+        "issues": [6300],
+        "risk": "Keep the owner at home for the first run: no record here has a width or stride over 1024, or stride 0. Game context only. No scanout, bounded lists, all 2 MiB of VRAM saved and restored. No place a draw can name leaves the picture's 64 KiB. Transfers go to VRAM or into a 64 KiB block of the program with 16 KiB before and after it; stride 0 comes last. After a list that does not end, a transfer that changes a word beside its destination, or one into the block that changes nothing, nothing more is queued and the program refuses to unload.",
+        "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      },
+      {
         "id": "PSP-GE-TALL-001",
         "status": "implemented",
         "hardware_evidence": "NOT_RUN",

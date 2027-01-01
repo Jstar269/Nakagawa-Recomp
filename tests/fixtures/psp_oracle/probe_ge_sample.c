@@ -153,6 +153,7 @@ PSP_HEAP_SIZE_KB(64);
 #define GE_CASE_MIP_CHAINS 342
 #define GE_CASE_RAM_TARGET 343
 #define GE_CASE_LINE_TEXELS 344
+#define GE_CASE_WIDE 345
 #define GE_CASE_TIME_VERTEX 275
 #define GE_CASE_TIME_THROUGH 276
 #define GE_CASE_TIME_TEXTURE 277
@@ -165,7 +166,8 @@ PSP_HEAP_SIZE_KB(64);
 /* The cases that share the exact cases' lists and draw pictures of their own. */
 #define GQ_OWN (GQ_MENU || PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || \
                 PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS || \
-                PSP_ORACLE_CASE == GE_CASE_RAM_TARGET || PSP_ORACLE_CASE == GE_CASE_LINE_TEXELS)
+                PSP_ORACLE_CASE == GE_CASE_RAM_TARGET || PSP_ORACLE_CASE == GE_CASE_LINE_TEXELS || \
+                PSP_ORACLE_CASE == GE_CASE_WIDE)
 /* All of them: the exact cases and these. */
 #define GQ_CASE ((PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \
                  PSP_ORACLE_CASE == GE_CASE_EXACT_REST || GQ_OWN)
@@ -277,6 +279,10 @@ static volatile int s_tc_pending;
 #define HLE_CAMPAIGN_ID "ge-line-texels"
 #define HLE_TEST_ID "PSP-GE-LINE-001"
 #define HLE_LOG "host0:/ge_line_texels_log.txt"
+#elif PSP_ORACLE_CASE == GE_CASE_WIDE
+#define HLE_CAMPAIGN_ID "ge-wide-target"
+#define HLE_TEST_ID "PSP-GE-WIDE-001"
+#define HLE_LOG "host0:/ge_wide_target_log.txt"
 #elif PSP_ORACLE_CASE == GE_CASE_TALL
 #define HLE_CAMPAIGN_ID "ge-tall"
 #define HLE_TEST_ID "PSP-GE-TALL-001"
@@ -395,7 +401,7 @@ int module_stop(SceSize args, void *argp)
     (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \
     PSP_ORACLE_CASE == GE_CASE_EXACT_REST || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || \
     PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS || \
-    PSP_ORACLE_CASE == GE_CASE_RAM_TARGET || PSP_ORACLE_CASE == GE_CASE_LINE_TEXELS || \
+    PSP_ORACLE_CASE == GE_CASE_RAM_TARGET || PSP_ORACLE_CASE == GE_CASE_LINE_TEXELS || PSP_ORACLE_CASE == GE_CASE_WIDE || \
     (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \
     PSP_ORACLE_CASE == GE_CASE_TIME_ALL
 
@@ -8528,6 +8534,7 @@ static int hle_run(void)
  *   ge-mip-chains (342)     PSP-GE-MIP-003, raw: texels, mixing and filters of mip levels that do not halve (see its section).
  *   ge-ram-target (343)     PSP-GE-RAMTARGET-001: where a picture or a depth buffer in main memory goes (see its section). It
  *                           writes all of VRAM.
+ *   ge-wide-target (345)    PSP-GE-WIDE-001: columns past 511 and past the buffer's width (see its section). It writes all of VRAM.
  *
  * Records of a compared cell, `<cell>`: 20 words: qid, the list's last state, sceGeDrawSync(1) after the wait, elapsed us,
  * how the wait ended (GQ_WAIT_*), list words, differing pixels in R, G, B and alpha, digest low and high, then up to
@@ -8564,7 +8571,8 @@ static int hle_run(void)
 #define GQ_TEX_WORDS (GQ_TEXW * GQ_N)
 #endif
 #define GQ_LIST_WORDS 4096u
-#if PSP_ORACLE_CASE == GE_CASE_DEPTH_VIEWS || PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL
+#if PSP_ORACLE_CASE == GE_CASE_DEPTH_VIEWS || PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || \
+    PSP_ORACLE_CASE == GE_CASE_WIDE
 #define GQ_VTX_WORDS 24576u         /* 8192 points of three floats */
 #else
 #define GQ_VTX_WORDS 8192u
@@ -12055,6 +12063,560 @@ static int lt_run(void)
 }
 #endif /* GE_CASE_LINE_TEXELS */
 
+#if PSP_ORACLE_CASE == GE_CASE_WIDE
+/* ---- Columns past 511 (PSP-GE-WIDE-001, #6300) ----
+ * PSP-GE-TALL-001 turned by 90 degrees: where does a pixel go whose column is past 511, or past the width of its buffer, and do the
+ * depth test, a blend and a texture read use the same place there? And what does a block transfer copy when its width is
+ * over 1024, or 0?
+ *
+ * Everything drawn lies in rows 1 to 4, from column 480 up to 1040; REGION2 and SCISSOR2 end at 1023 at most. Each pixel's colour is a number
+ * that names it: its column less 480, modulo 512, and its row times 512, so 0x200 to 0x9ff. What the memory holds before a list is
+ * 0xbb in every byte. An index i below counts pixels (or depth values) from the picture's first one; "its place" is
+ * row * width + column. The picture is at 0x04040000, its depth at 0x04140000, each in 64 KiB of its own; a small picture for the
+ * texture cells is at 0x04080000. The largest place is 4 * 2040 + 1025, so no draw leaves these 64 KiB, or the 2 MiB.
+ *
+ *   w1024-<format>-<shape>-<r>-<s>   a width of 1024, REGION2 to column r and SCISSOR2 to column s
+ *   w<width>-<format>-<shape>-<e>    the widths 512, 768, 1000, 1032, 1536 and 2040, both to column e. Formats 5551 and 4444 have three
+ *                            shapes, at 512 and 1024
+ *   past-<width>-<format>-<shape>   columns 880 to 911 only, so nothing of it is inside the width
+ * Shapes: sprite, tri (two triangles), ttri (the same, transformed), line (four) and points take the number from a 512x8 texture, nearest;
+ * flat is a sprite in white without a texture; clear a white sprite in clear mode; strips are sprites of 16 columns in
+ * clear mode, and their colour names their first column.
+ *   zw-<format>-<width>-<zwidth>   those strips without clear mode, depth written, the number also as depth
+ *   zc-<format>-<width>-<zwidth>   the same in clear mode, depth alone
+ *   zt-<format>-<width>-<zwidth>-<a|b>   which depth value the test reads: columns 480 to 983 (a) or 520 to 1023 (b), 17 lists with
+ *                            GEQUAL against a depth buffer in which value i is 0xffff if bit 0, 1 ... 14 of i is set, else 0; then
+ *                            one where all are 0 and one where all are 0xffff
+ *   bl-<format>-<width>-<a|b>   which pixel a blend reads: every pixel i holds i (565: modulo 2048), and the draw adds blue 0x40
+ *   tx-<format>-<width>-<lo|hi>   which texel: every pixel i holds i; 512x4 of them, from column 0 (lo) or 512 (hi) on, become a small
+ *                            picture of width 512. The width is TEXBUFWIDTH's
+ *   cp-<16|32>-<src|dst>-<ram|vram>-<stride>   a block transfer of 16x3 pixels; the source or the destination has this
+ *                            stride and is in this memory, the other side has 64. src goes to video memory, dst comes from the program's own block
+ *   cx-<16|32>-<src|dst>-<x>-<stride>   the same in that block, with this x position
+ *   cp-...-0                 stride 0, the last cells
+ *   ctl-<format>             the control: a sprite of 16x4 pixels inside all limits. If they aren't in their places, nothing else is drawn
+ *
+ * `<cell>`, 32 words: [0] pixels changed in the picture's 64 KiB (transfers: in the destination's 32 KiB); [1] words changed
+ * anywhere else in video memory or in the block; [2] a checksum (xor each changed pixel's index, then its value into 2166136261, times
+ * 16777619 each time); [3] changed pixels in the place that they name (columns n and n + 512 have the same number, and either
+ * counts); [4] changed pixels in another place; [5] the index and [6] the value of the first of those; [7] runs of changed pixels; then index and
+ * length of the first 12 runs. flat and clear name no place: their 3 to 6 are 0. bl: a pixel is in its place if it kept its own number. tx: if
+ * it shows the number of the place row * width + column. cp and cx: if it shows the source's place of the same row and column.
+ * `<cell>-px`, 64 words: rows 1 to 4 (tx: 0 to 3), 16 words each: the pixels at the places of the columns 479, 480, 510 to 513, 766 to
+ * 769, 999, 1000 and 1022 to 1025, changed or not; 0xffffffff: that column isn't in the small picture. cp and cx: the first 64 changed
+ * pixels, then 0xffffffff. `<cell>-z` and `-z-px` (zw, zc): the same for the depth buffer.
+ * `zt-...`, 8 words: pixels drawn against 0; against 0xffff; a checksum of the indices read; pixels that read their own place,
+ * row * zwidth + column; pixels that read another; the first of those, column | row << 16; the index it read; changed pixels that name no pixel of
+ * the draw. `-px`: the index read at the columns above, 0xffffffff outside the draw.
+ *
+ * `must-fail`: sceGeListSync of the list -1 and sceGeDrawSync in mode 2, which must be refused, or the program doesn't reach the PSP's own
+ * functions; then the SDK version the program declares (it calls nothing to declare one); then the words that a list without a
+ * primitive changed in video memory. PASS says that a list finished; the pixels are observations.
+ *
+ * No word may differ between two boots: no time, no address and no list number is recorded.
+ *
+ * All 2 MiB of video memory are saved and put back; `vram-restore`: words that are not back. The program's block is 64 KiB, source and destination,
+ * with 16 KiB before and after it. Nothing more runs, and `skipped` says so: 0xfffffff1 a transfer into the block changed nothing, f2 it
+ * changed something beside its destination, f3 a control, f5 a list that doesn't end, f6 a list that is refused. After f1, f2 and f5
+ * the program asks for a restart and refuses to unload. */
+#define WW_P 0x00040000u
+#define WW_SMALL 0x00080000u
+#define WW_Z 0x00140000u
+#define WW_ZONE 0x10000u
+#define WW_HALF 0x8000u
+#define WW_GUARD 0x4000u
+#define WW_VRAM_WORDS 0x80000u
+#define WW_BG 0xbbbbbbbbu
+#define WW_NONE 0xffffffffu
+#define WW_NO_ZONE 0x80000000u
+#define WW_X0 480u
+#define WW_X1 1040u
+
+enum { WW_SPRITE, WW_FLAT, WW_TRI, WW_TTRI, WW_LINE, WW_POINTS, WW_CLEAR, WW_STRIPS, WW_SHAPES };
+enum { WW_TEXEL, WW_STRIP, WW_ONE, WW_ADD, WW_READ };           /* how a pixel names its place */
+enum { WW_EMPTY, WW_NUMBER, WW_NUMBER11 };                      /* what the memory held before */
+enum { WW_NOWHERE = 1, WW_OUTSIDE, WW_CONTROL, WW_HANG = 5, WW_REFUSED };
+
+static const char *const ww_shape[WW_SHAPES] = {"sprite", "flat", "tri", "ttri", "line", "points", "clear", "strips"};
+static const char *const ww_format[4] = {"565", "5551", "4444", "8888"};
+static const uint16_t ww_cols[16] = {479, 480, 510, 511, 512, 513, 766, 767, 768, 769, 999, 1000, 1022, 1023, 1024, 1025};
+/* width and depth width */
+static const uint16_t ww_widths[9][2] = {
+    {512, 512}, {768, 768}, {1000, 1000}, {1024, 1024}, {1032, 1032}, {1536, 1536}, {2040, 2040}, {1024, 512}, {512, 1024},
+};
+static uint32_t s_ww_save[WW_VRAM_WORDS];
+static uint32_t s_ww_block[(2u * WW_GUARD + WW_ZONE) / 4u] __attribute__((aligned(64)));
+static uint32_t s_ww_why;
+static char s_ww_name[48];
+#ifndef WW_RAM                       /* a host check maps it elsewhere */
+#define WW_RAM ((uintptr_t)(GQ_PHYS(s_ww_block) | 0x40000000u))
+#endif
+#define WW_NAME(...) snprintf(s_ww_name, sizeof(s_ww_name), __VA_ARGS__)
+
+static uint32_t ww_get(uintptr_t base, uint32_t psm, uint32_t i)
+{
+    return psm == 3u ? ((volatile uint32_t *)base)[i] : ((volatile uint16_t *)base)[i];
+}
+
+static void ww_put(uintptr_t base, uint32_t psm, uint32_t i, uint32_t v)
+{
+    if (psm == 3u) ((volatile uint32_t *)base)[i] = v;
+    else ((volatile uint16_t *)base)[i] = (uint16_t)v;
+}
+
+static uint32_t ww_held(uint32_t back, uint32_t psm, uint32_t i)
+{
+    if (back == WW_EMPTY) return psm == 3u ? WW_BG : WW_BG & 0xffffu;
+    return psm == 3u ? (WW_BG & 0xff000000u) | i : back == WW_NUMBER11 ? i & 2047u : i;
+}
+
+static void ww_fill(uintptr_t base, uint32_t bytes, uint32_t back, uint32_t psm)
+{
+    for (uint32_t i = 0; i < bytes / (psm == 3u ? 4u : 2u); i++) ww_put(base, psm, i, ww_held(back, psm, i));
+    __asm__ volatile("sync" ::: "memory");
+}
+
+/* Changed words of video memory outside two zones, put back. */
+static uint32_t ww_elsewhere(uint32_t zone, uint32_t other)
+{
+    volatile uint32_t *const vram = (volatile uint32_t *)(uintptr_t)GQ_VRAM(0u);
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < WW_VRAM_WORDS; i++) {
+        if (vram[i] == WW_BG || i * 4u - zone < WW_ZONE || i * 4u - other < WW_ZONE) continue;
+        vram[i] = WW_BG;
+        n++;
+    }
+    return n;
+}
+
+static int ww_ready(void)
+{
+    return s_ww_why == 0u && !gq_late() && !s_hle_stop_requested && !s_gq_pending && sceGeDrawSync(1) == PSP_GE_LIST_DONE;
+}
+
+/* `step`: write a step line with the cell's name. Returns 0, with a record, when the list didn't end. */
+static int ww_submit(int step)
+{
+    __asm__ volatile("sync" ::: "memory");
+    const int ended = gq_submit(step ? s_ww_name : NULL);
+    if (ended && !s_gq_pending && s_gq_out[4] <= GQ_WAIT_FREED) return 1;
+    s_ww_why = s_gq_out[4] == GQ_WAIT_REJECTED ? WW_REFUSED : WW_HANG;
+    hle_record(s_ww_name, s_ww_why == WW_HANG ? "TIMEOUT" : "FAIL", s_ww_why, NULL, 0);
+    return 0;
+}
+
+/* Is pixel i, with this value, in the place that it names? `add`: the first texel's place, for WW_READ. */
+static int ww_in_place(uint32_t names, uint32_t psm, uint32_t width, uint32_t add, uint32_t i, uint32_t v)
+{
+    if (names == WW_ADD) return v == (ww_held(WW_NUMBER11, psm, i) | (psm == 3u ? 0x400000u : 0x4000u));
+    if (names == WW_READ) return (v & 0xffffffu) == (i >> 9) * width + (i & 511u) + add;
+    const uint32_t row = v >> 9 & 7u, d = i - (row * width + WW_X0 + (v & 511u));
+    const uint32_t off = names == WW_STRIP ? d & ~15u : d;
+    return row - 1u < 4u && (off == 0u || (off == 512u && (v & 511u) < WW_X1 - WW_X0 - 512u));
+}
+
+/* The two records of one picture, and the background back. */
+static uint32_t ww_report(const char *tail, uintptr_t base, uint32_t psm, uint32_t back, uint32_t names, uint32_t width,
+                          uint32_t add, uint32_t elsewhere)
+{
+    static uint32_t out[32];
+    static char name[64];
+    uint32_t last = WW_NONE - 1u, sum = 2166136261u;
+    memset(out, 0, sizeof(out));
+    out[1] = elsewhere;
+    for (uint32_t i = 0; i < WW_ZONE / (psm == 3u ? 4u : 2u); i++) {
+        const uint32_t v = ww_get(base, psm, i);
+        if (v == ww_held(back, psm, i)) continue;
+        out[0]++;
+        sum = (sum ^ i) * 16777619u;
+        sum = (sum ^ v) * 16777619u;
+        if (names != WW_ONE) {
+            if (ww_in_place(names, psm, width, add, i, v)) {
+                out[3]++;
+            } else if (out[4]++ == 0u) {
+                out[5] = i; out[6] = v;
+            }
+        }
+        if (i != last + 1u && ++out[7] <= 12u) out[6u + 2u * out[7]] = i;
+        if (out[7] <= 12u) out[7u + 2u * out[7]]++;
+        last = i;
+    }
+    out[2] = sum;
+    for (uint32_t k = 0; k < 64u; k++) {
+        const uint32_t col = ww_cols[k & 15u], row = k >> 4;
+        if (names == WW_READ) s_gq_row[k] = col - add % 1024u < 512u ? ww_get(base, psm, row * 512u + col - add % 1024u) : WW_NONE;
+        else s_gq_row[k] = ww_get(base, psm, (row + 1u) * width + col);
+    }
+    snprintf(name, sizeof(name), "%s%s", s_ww_name, tail);
+    hle_record(name, gq_status(), 0, out, 32);
+    snprintf(name, sizeof(name), "%s%s-px", s_ww_name, tail);
+    hle_record(name, "PASS", 0, s_gq_row, 64);
+    ww_fill(base, WW_ZONE, WW_EMPTY, 3u);
+    return out[3] == out[0] && elsewhere == 0u ? out[0] : 0u;
+}
+
+/* The colour that the format stores as the number n. */
+static uint32_t ww_colour(uint32_t psm, uint32_t n)
+{
+    if (psm == 3u) return 0xff000000u | n;
+    if (psm == 0u) return gq_rgba((n & 31u) * 33u >> 2, (n >> 5 & 63u) * 65u >> 4, (n >> 11) * 33u >> 2, 255u);
+    if (psm == 1u) return gq_rgba((n & 31u) * 33u >> 2, (n >> 5 & 31u) * 33u >> 2, (n >> 10 & 31u) * 33u >> 2, 255u);
+    return gq_rgba((n & 15u) * 17u, (n >> 4 & 15u) * 17u, (n >> 8 & 15u) * 17u, 255u);
+}
+
+/* The state of every draw: the texture of numbers, the picture and its depth, both at `width`. */
+static void ww_begin(uint32_t psm, uint32_t width, uint32_t zwidth, uint32_t region, uint32_t scissor)
+{
+    for (uint32_t i = 0; i < 4096u; i++) {
+        if (psm == 3u) s_gq.tex[i] = 0xff000000u | i;
+        else ((uint16_t *)s_gq.tex)[i] = (uint16_t)i;
+    }
+    gq_begin(psm, psm, 512u, 9u, 0u, 11u, 0u);
+    gq_w(0xb8u, 0x0309u); gq_w(0xc7u, 0u);
+    gq_w(0x9cu, WW_P); gq_w(0x9du, width); gq_w(0x9eu, WW_Z); gq_w(0x9fu, zwidth);
+    gq_w(0x16u, region | 15u << 10); gq_w(0xd5u, scissor | 15u << 10);
+}
+
+static void ww_vert(int transformed, uint32_t x, uint32_t y, float half)
+{
+    const float u = (float)(x - WW_X0) + half, v = (float)y + half, px = (float)x + half, py = (float)y + half;
+    if (transformed) gq_vert(u / 512.0f, v / 8.0f, 0xffffffffu, px / 512.0f - 1.0f, py / 8.0f - 1.0f, 0);
+    else gq_vert(u, v, 0xffffffffu, px, py, 0);
+}
+
+static void ww_strips(uint32_t psm, uint32_t x0, uint32_t x1)
+{
+    const uint32_t first = s_gq_v;
+    for (uint32_t x = x0; x < x1; x += 16u) {
+        for (uint32_t y = 1; y < 5u; y++) {
+            const uint32_t n = y << 9 | ((x - WW_X0) & 511u), c = ww_colour(psm, n);
+            gq_vert(0, 0, c, (float)x, (float)y, (float)n);
+            gq_vert(0, 0, c, (float)(x + 16u), (float)(y + 1u), (float)n);
+        }
+    }
+    gq_prim(6u, first);
+}
+
+static void ww_add(uint32_t shape, uint32_t psm, uint32_t x0, uint32_t x1)
+{
+    const int transformed = shape == WW_TTRI;
+    gq_w(0x1eu, shape != WW_FLAT && shape < WW_CLEAR);
+    if (shape >= WW_CLEAR) gq_w(0xd3u, 0x301u);
+    if (shape == WW_STRIPS) {
+        ww_strips(psm, x0, x1);
+    } else if (shape == WW_TRI || transformed) {
+        if (transformed) {
+            gq_transform(0);
+            gq_wf(0x42u, 512.0f); gq_wf(0x43u, 8.0f);
+            gq_w(0x4cu, (2048u - 512u) << 4); gq_w(0x4du, (2048u - 8u) << 4);
+        }
+        ww_vert(transformed, x0, 1, 0); ww_vert(transformed, x1, 1, 0); ww_vert(transformed, x0, 5, 0);
+        ww_vert(transformed, x1, 1, 0); ww_vert(transformed, x1, 5, 0); ww_vert(transformed, x0, 5, 0);
+        gq_prim(3u, 0u);
+    } else if (shape == WW_LINE) {
+        for (uint32_t y = 1; y < 5u; y++) {
+            gq_vert((float)(x0 - WW_X0), (float)y + 0.5f, 0xffffffffu, (float)x0, (float)y + 0.5f, 0);
+            gq_vert((float)(x1 - WW_X0), (float)y + 0.5f, 0xffffffffu, (float)x1, (float)y + 0.5f, 0);
+        }
+        gq_prim(1u, 0u);
+    } else if (shape == WW_POINTS) {
+        for (uint32_t y = 1; y < 5u; y++) {
+            for (uint32_t x = x0; x < x1; x++) ww_vert(0, x, y, 0.5f);
+        }
+        gq_prim(0u, 0u);
+    } else {
+        ww_vert(0, x0, 1, 0); ww_vert(0, x1, 5, 0);
+        gq_prim(6u, 0u);
+    }
+    gq_w(0xd3u, 0u);
+}
+
+/* One shape; s_ww_name has the cell's name. Returns the pixels drawn if all are in their places. */
+static uint32_t ww_draw(uint32_t width, uint32_t psm, uint32_t shape, uint32_t x0, uint32_t x1, uint32_t region, uint32_t scissor)
+{
+    if (!ww_ready()) return WW_NONE;
+    ww_begin(psm, width, width, region, scissor);
+    ww_add(shape, psm, x0, x1);
+    if (!ww_submit(1)) return WW_NONE;
+    const uint32_t names = shape == WW_STRIPS ? WW_STRIP : shape == WW_FLAT || shape == WW_CLEAR ? WW_ONE : WW_TEXEL;
+    return ww_report("", GQ_VRAM(WW_P), psm, WW_EMPTY, names, width, 0u, ww_elsewhere(WW_P, WW_P));
+}
+
+static int ww_draws(void)
+{
+    static const uint16_t ends[8][2] = {
+        {1023, 1023}, {511, 511}, {512, 512}, {767, 767}, {1022, 1022}, {1023, 511}, {511, 1023}, {600, 900},
+    };
+    static const uint16_t widths[6] = {512, 768, 1000, 1032, 1536, 2040};
+    for (uint32_t k = 0; k < 128u; k++) {
+        const uint32_t psm = k & 64u ? 0u : 3u, shape = k >> 3 & 7u, r = ends[k & 7u][0], s = ends[k & 7u][1];
+        WW_NAME("w1024-%s-%s-%u-%u", ww_format[psm], ww_shape[shape], (unsigned int)r, (unsigned int)s);
+        if (ww_draw(1024u, psm, shape, WW_X0, WW_X1, r, s) == WW_NONE) return 0;
+    }
+    for (uint32_t k = 0; k < 192u; k++) {
+        const uint32_t width = widths[k >> 5], psm = k & 16u ? 0u : 3u, shape = k >> 1 & 7u, e = k & 1u ? 767u : 1023u;
+        WW_NAME("w%u-%s-%s-%u", (unsigned int)width, ww_format[psm], ww_shape[shape], (unsigned int)e);
+        if (ww_draw(width, psm, shape, WW_X0, WW_X1, e, e) == WW_NONE) return 0;
+    }
+    for (uint32_t k = 0; k < 12u; k++) {
+        static const uint8_t some[3] = {WW_SPRITE, WW_CLEAR, WW_STRIPS};
+        const uint32_t width = k >= 6u ? 1024u : 512u, psm = 1u + k / 3u % 2u, shape = some[k % 3u];
+        WW_NAME("w%u-%s-%s-1023", (unsigned int)width, ww_format[psm], ww_shape[shape]);
+        if (ww_draw(width, psm, shape, WW_X0, WW_X1, 1023u, 1023u) == WW_NONE) return 0;
+    }
+    for (uint32_t k = 0; k < 32u; k++) {
+        const uint32_t width = k & 16u ? 768u : 512u, psm = k & 8u ? 0u : 3u, shape = k & 7u;
+        WW_NAME("past-%u-%s-%s", (unsigned int)width, ww_format[psm], ww_shape[shape]);
+        if (ww_draw(width, psm, shape, 880u, 912u, 1023u, 1023u) == WW_NONE) return 0;
+    }
+    return 1;
+}
+
+static uintptr_t ww_depth(uint32_t psm)
+{
+    return GQ_VRAM(WW_Z + (psm == 3u ? 0x600000u : 0x200000u));     /* row by row in this view (PSP-GE-DEPTHMAP-001) */
+}
+
+static int ww_depth_writes(void)
+{
+    for (uint32_t k = 0; k < 36u; k++) {
+        const uint32_t width = ww_widths[k >> 2][0], zwidth = ww_widths[k >> 2][1], psm = k & 2u ? 0u : 3u, clear = k & 1u;
+        if (!ww_ready()) return 0;
+        WW_NAME("z%c-%s-%u-%u", clear ? 'c' : 'w', ww_format[psm], (unsigned int)width, (unsigned int)zwidth);
+        ww_begin(psm, width, zwidth, 1023u, 1023u);
+        gq_w(0x1eu, 0u); gq_w(0xe7u, 0u);
+        if (clear) gq_w(0xd3u, 0x401u);
+        else { gq_w(0x23u, 1u); gq_w(0xdeu, 1u); }
+        ww_strips(psm, WW_X0, WW_X1);
+        gq_w(0xd3u, 0u);
+        if (!ww_submit(1)) return 0;
+        const uint32_t elsewhere = ww_elsewhere(WW_P, WW_Z);
+        (void)ww_report("", GQ_VRAM(WW_P), psm, WW_EMPTY, WW_STRIP, width, 0u, elsewhere);
+        (void)ww_report("-z", ww_depth(psm), 0u, WW_EMPTY, WW_STRIP, zwidth, 0u, elsewhere);
+    }
+    return 1;
+}
+
+/* Which depth value each pixel's test reads, bit by bit. */
+static int ww_depth_test(uint32_t psm, uint32_t width, uint32_t zwidth, uint32_t half)
+{
+    static uint16_t read[4][504];
+    static uint8_t drawn[4][504];
+    static char name[64];
+    const uint32_t x0 = half ? 520u : WW_X0;
+    const uintptr_t z = ww_depth(psm), fb = GQ_VRAM(WW_P);
+    uint32_t out[8] = {0};
+    memset(read, 0xff, sizeof(read)); memset(drawn, 0, sizeof(drawn));
+    WW_NAME("zt-%s-%u-%u-%c", ww_format[psm], (unsigned int)width, (unsigned int)zwidth, half ? 'b' : 'a');
+    for (uint32_t pass = 0; pass < 17u; pass++) {
+        if (!ww_ready()) return 0;
+        for (uint32_t i = 0; i < 32768u; i++) ww_put(z, 0u, i, pass == 15u ? 0u : pass == 16u || (i >> pass & 1u) ? 0xffffu : 0u);
+        ww_begin(psm, width, zwidth, 1023u, 1023u);
+        gq_w(0x23u, 1u); gq_w(0xdeu, 7u); gq_w(0xe7u, 1u);
+        gq_vert((float)(x0 - WW_X0), 1, 0xffffffffu, (float)x0, 1, 16384);
+        gq_vert((float)(x0 - WW_X0 + 504u), 5, 0xffffffffu, (float)(x0 + 504u), 5, 16384);
+        gq_prim(6u, 0u);
+        if (!ww_submit(pass == 0u)) return 0;
+        for (uint32_t i = 0; i < WW_ZONE / (psm == 3u ? 4u : 2u); i++) {
+            const uint32_t v = ww_get(fb, psm, i), row = (v >> 9 & 7u) - 1u, x = (WW_X0 + (v & 511u) - x0) & 511u;
+            if (v == ww_held(WW_EMPTY, psm, i)) continue;
+            ww_put(fb, psm, i, WW_BG);
+            if (row > 3u || x >= 504u) out[7]++;
+            else if (pass < 15u) read[row][x] &= (uint16_t)~(1u << pass);
+            else if (pass == 15u) { out[0]++; drawn[row][x] = 1u; }
+            else out[1]++;
+        }
+    }
+    ww_fill(GQ_VRAM(WW_Z), WW_ZONE, WW_EMPTY, 3u);
+    out[2] = 2166136261u;
+    for (uint32_t k = 0; k < 4u * 504u; k++) {
+        const uint32_t row = k / 504u, x = k % 504u, at = read[row][x] & 0x7fffu;
+        if (!drawn[row][x]) continue;
+        out[2] = (out[2] ^ at) * 16777619u;
+        if (at == (row + 1u) * zwidth + x0 + x) out[3]++;
+        else if (out[4]++ == 0u) { out[5] = (x0 + x) | (row + 1u) << 16; out[6] = at; }
+    }
+    for (uint32_t k = 0; k < 64u; k++) {
+        const uint32_t x = ww_cols[k & 15u] - x0;
+        s_gq_row[k] = x < 504u && drawn[k >> 4][x] ? read[k >> 4][x] & 0x7fffu : WW_NONE;
+    }
+    hle_record(s_ww_name, gq_status(), 0, out, 8);
+    snprintf(name, sizeof(name), "%s-px", s_ww_name);
+    hle_record(name, "PASS", 0, s_gq_row, 64);
+    return 1;
+}
+
+static int ww_reads(void)
+{
+    for (uint32_t k = 0; k < 36u; k++) {
+        if (!ww_depth_test(k & 2u ? 0u : 3u, ww_widths[k >> 2][0], ww_widths[k >> 2][1], k & 1u)) return 0;
+    }
+    for (uint32_t k = 0; k < 28u; k++) {
+        const uint32_t width = ww_widths[k >> 2][0], psm = k & 2u ? 0u : 3u, x0 = k & 1u ? 520u : WW_X0;
+        if (!ww_ready()) return 0;
+        WW_NAME("bl-%s-%u-%c", ww_format[psm], (unsigned int)width, k & 1u ? 'b' : 'a');
+        ww_fill(GQ_VRAM(WW_P), WW_ZONE, WW_NUMBER11, psm);
+        ww_begin(psm, width, width, 1023u, 1023u);
+        gq_w(0x1eu, 0u); gq_w(0x21u, 1u); gq_w(0xdfu, 0xaau); gq_w(0xe0u, 0xffffffu); gq_w(0xe1u, 0xffffffu);
+        gq_vert(0, 0, 0xff400000u, (float)x0, 1, 0);
+        gq_vert(0, 0, 0xff400000u, (float)(x0 + 504u), 5, 0);
+        gq_prim(6u, 0u);
+        if (!ww_submit(1)) return 0;
+        (void)ww_report("", GQ_VRAM(WW_P), psm, WW_NUMBER11, WW_ADD, width, 0u, ww_elsewhere(WW_P, WW_P));
+    }
+    for (uint32_t k = 0; k < 28u; k++) {
+        const uint32_t width = ww_widths[k >> 2][0], psm = k & 2u ? 0u : 3u, add = k & 1u ? 512u : 0u;
+        const uint32_t from = 0x04000000u + WW_P + add * (psm == 3u ? 4u : 2u);
+        if (!ww_ready()) return 0;
+        WW_NAME("tx-%s-%u-%s", ww_format[psm], (unsigned int)width, add ? "hi" : "lo");
+        ww_fill(GQ_VRAM(WW_P), WW_ZONE, WW_NUMBER, psm);
+        ww_begin(psm, 512u, 512u, 511u, 511u);
+        gq_w(0x9cu, WW_SMALL);
+        gq_w(0xa0u, from); gq_w(0xa8u, (from >> 8 & 0x000f0000u) | width); gq_w(0xcbu, 0u);
+        gq_vert(0, 0, 0xffffffffu, 0, 0, 0);
+        gq_vert(512, 4, 0xffffffffu, 512, 4, 0);
+        gq_prim(6u, 0u);
+        if (!ww_submit(1)) return 0;
+        uint32_t changed = 0;           /* the numbers themselves must still be there */
+        for (uint32_t i = 0; i < WW_ZONE / (psm == 3u ? 4u : 2u); i++) changed += ww_get(GQ_VRAM(WW_P), psm, i) != ww_held(WW_NUMBER, psm, i);
+        ww_fill(GQ_VRAM(WW_P), WW_ZONE, WW_EMPTY, 3u);
+        (void)ww_report("", GQ_VRAM(WW_SMALL), psm, WW_EMPTY, WW_READ, width, add, changed + ww_elsewhere(WW_SMALL, WW_SMALL));
+    }
+    return 1;
+}
+
+/* A block transfer of 16x3 pixels. `dst`: the destination has the stride and the position, and the source is the block; else the source has
+ * them, and the destination is video memory. `vram`: the side with the stride is in video memory. */
+static int ww_copy(uint32_t psm, uint32_t dst, uint32_t vram, uint32_t stride, uint32_t x)
+{
+    static uint32_t out[32];
+    static char name[64];
+    const uint32_t size = psm == 3u ? 4u : 2u, mark = psm == 3u ? 0x40000000u : 0x4000u, pixels = WW_HALF / size;
+    const uint32_t from_vram = !dst && vram, to_vram = !dst || vram, block = GQ_PHYS(s_ww_block) + WW_GUARD;
+    const uint32_t from = from_vram ? 0x04000000u + WW_P : block, to = to_vram ? 0x04000000u + WW_P + WW_HALF : block + WW_HALF;
+    const uintptr_t source = from_vram ? GQ_VRAM(WW_P) : WW_RAM + WW_GUARD;
+    const uintptr_t target = to_vram ? GQ_VRAM(WW_P + WW_HALF) : WW_RAM + WW_GUARD + WW_HALF;
+    const uint32_t ss = dst ? 64u : stride, sx = dst ? 0u : x, ds = dst ? stride : 64u, dx = dst ? x : 0u;
+    uint32_t last = WW_NONE - 1u, beside = 0;
+    if (!ww_ready()) return 0;
+    for (uint32_t i = 0; i < pixels; i++) ww_put(source, psm, i, mark | i);
+    s_gq_n = 0; s_gq_v = 0;
+    gq_w(0xb2u, from & 0xfffff0u); gq_w(0xb3u, (from >> 24) << 16 | ss);
+    gq_w(0xb4u, to & 0xfffff0u); gq_w(0xb5u, (to >> 24) << 16 | ds);
+    gq_w(0xebu, sx); gq_w(0xecu, dx); gq_w(0xeeu, 15u | 2u << 10);
+    gq_w(0xeau, psm == 3u);
+    if (!ww_submit(1)) return 0;
+    for (uint32_t i = 0; i < pixels; i++) {
+        beside += ww_get(source, psm, i) != (mark | i);
+        ww_put(source, psm, i, WW_BG);
+    }
+    memset(out, 0, sizeof(out)); memset(s_gq_row, 0xff, sizeof(s_gq_row));
+    out[2] = 2166136261u;
+    for (uint32_t i = 0; i < pixels; i++) {
+        const uint32_t v = ww_get(target, psm, i);
+        uint32_t same = 0;
+        if (v == ww_held(WW_EMPTY, psm, i)) continue;
+        ww_put(target, psm, i, WW_BG);
+        if (out[0] < 64u) s_gq_row[out[0]] = v;
+        out[0]++;
+        out[2] = (out[2] ^ i) * 16777619u;
+        out[2] = (out[2] ^ v) * 16777619u;
+        for (uint32_t y = 0; y < 3u; y++) {
+            const uint32_t c = i - (y * ds + dx);
+            same |= c < 16u && v == (mark | (y * ss + sx + c));
+        }
+        if (same) out[3]++;
+        else if (out[4]++ == 0u) { out[5] = i; out[6] = v; }
+        if (i != last + 1u && ++out[7] <= 12u) out[6u + 2u * out[7]] = i;
+        if (out[7] <= 12u) out[7u + 2u * out[7]]++;
+        last = i;
+    }
+    for (uint32_t i = 0; i < sizeof(s_ww_block) / 4u; i++) {    /* source and destination are background again */
+        const uint32_t v = ww_get(WW_RAM, 3u, i);
+        beside += v != WW_BG;
+        ww_put(WW_RAM, 3u, i, WW_BG);
+    }
+    out[1] = beside + ww_elsewhere(WW_NO_ZONE, WW_NO_ZONE);
+    hle_record(s_ww_name, gq_status(), 0, out, 32);
+    snprintf(name, sizeof(name), "%s-px", s_ww_name);
+    hle_record(name, "PASS", 0, s_gq_row, 64);
+    if (beside != 0u) s_ww_why = WW_OUTSIDE;
+    else if (out[0] == 0u && !to_vram) s_ww_why = WW_NOWHERE;
+    return s_ww_why == 0u;
+}
+
+static int ww_copies(void)
+{
+    static const uint16_t strides[6] = {512, 1024, 1032, 1536, 2040, 0};
+    for (uint32_t k = 0; k < 64u; k++) {
+        const uint32_t at = k < 40u ? k : k < 56u ? k - 40u : k - 16u;      /* stride 0 after the positions */
+        const uint32_t psm = at & 1u ? 3u : 0u, bits = psm ? 32u : 16u, dst = at >> 1 & 1u;
+        if (k >= 40u && k < 56u) {
+            const uint32_t x = at & 4u ? 1016u : 504u, stride = at & 8u ? 1536u : 1024u;
+            WW_NAME("cx-%u-%s-%u-%u", (unsigned int)bits, dst ? "dst" : "src", (unsigned int)x, (unsigned int)stride);
+            if (!ww_copy(psm, dst, 0u, stride, x)) return 0;
+        } else {
+            const uint32_t vram = !(at >> 2 & 1u), stride = strides[at >> 3];   /* video memory first, where nothing can be lost */
+            WW_NAME("cp-%u-%s-%s-%u", (unsigned int)bits, dst ? "dst" : "src", vram ? "vram" : "ram", (unsigned int)stride);
+            if (!ww_copy(psm, dst, vram, stride, 0u)) return 0;
+        }
+    }
+    return 1;
+}
+
+static int ww_controls(void)
+{
+    uint32_t out[4];
+    hle_step("must-fail");
+    out[0] = (uint32_t)sceGeListSync(-1, 1);
+    out[1] = (uint32_t)sceGeDrawSync(2);
+    out[2] = (uint32_t)sceKernelGetCompiledSdkVersion();
+    if (!ww_ready()) return 0;
+    ww_begin(3u, 512u, 512u, 1023u, 1023u);
+    WW_NAME("none");
+    if (!ww_submit(1)) return 0;
+    out[3] = ww_elsewhere(WW_NO_ZONE, WW_NO_ZONE);
+    const int good = (out[0] & out[1]) >> 31 != 0u && out[3] == 0u;
+    hle_record("must-fail", good ? "PASS" : "FAIL", 0, out, 4);
+    if (!good) s_ww_why = WW_CONTROL;
+    for (uint32_t psm = 0; psm < 4u && good; psm += 3u) {
+        WW_NAME("ctl-%s", ww_format[psm]);
+        const uint32_t n = ww_draw(512u, psm, WW_SPRITE, WW_X0, WW_X0 + 16u, 511u, 511u);
+        if (n == WW_NONE) return 0;
+        /* in a width of 512 the column 512 further on is the next row, so look at two places themselves */
+        if (n != 64u || (s_gq_row[1] & 0xfffu) != 0x200u || (s_gq_row[17] & 0xfffu) != 0x400u) { s_ww_why = WW_CONTROL; return 0; }
+    }
+    return good;
+}
+
+static int ww_run(void)
+{
+    volatile uint32_t *const vram = (volatile uint32_t *)(uintptr_t)GQ_VRAM(0u);
+    hle_step("vram-save");
+    if (sceGeDrawSync(1) != PSP_GE_LIST_DONE || sceGeEdramGetSize() != sizeof(s_ww_save) ||
+        (uint32_t)(uintptr_t)sceGeEdramGetAddr() != 0x04000000u) return 0;
+    sceKernelDcacheWritebackInvalidateAll();
+    for (uint32_t i = 0; i < WW_VRAM_WORDS; i++) { s_ww_save[i] = vram[i]; vram[i] = WW_BG; }
+    ww_fill(WW_RAM, sizeof(s_ww_block), WW_EMPTY, 3u);
+    const int go_on = ww_controls() && ww_draws() && ww_depth_writes() && ww_reads() && ww_copies();
+    uint32_t back = WW_NONE;
+    const int idle = !s_gq_pending && sceGeDrawSync(1) == PSP_GE_LIST_DONE;
+    if (s_ww_why != 0u) s_gq_stop = 0xfffffff0u + s_ww_why;
+    if (!idle || s_ww_why == WW_HANG || s_ww_why == WW_NOWHERE || s_ww_why == WW_OUTSIDE) {
+        hle_need_restart(HLE_STEP_LINE("restart-needed"));
+    }
+    if (idle) {                         /* or the GE may still draw: nothing is touched */
+        hle_step("vram-restore");
+        back = 0;
+        for (uint32_t i = 0; i < WW_VRAM_WORDS; i++) vram[i] = s_ww_save[i];
+        __asm__ volatile("sync" ::: "memory");
+        for (uint32_t i = 0; i < WW_VRAM_WORDS; i++) back += vram[i] != s_ww_save[i];
+    }
+    hle_record("vram-restore", back == 0u ? "PASS" : "FAIL", 0, &back, 1);
+    return go_on;
+}
+#endif /* GE_CASE_WIDE */
+
 #if GQ_MENU
 static int gp_run(void)
 {
@@ -12094,6 +12656,8 @@ static int gq_run(void)
     return rt_run();
 #elif PSP_ORACLE_CASE == GE_CASE_LINE_TEXELS
     return lt_run();
+#elif PSP_ORACLE_CASE == GE_CASE_WIDE
+    return ww_run();
 #elif PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS
     return gx_run();
 #elif PSP_ORACLE_CASE == GE_CASE_EXACT_BLEND

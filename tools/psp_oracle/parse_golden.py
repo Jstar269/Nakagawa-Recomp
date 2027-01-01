@@ -5576,6 +5576,51 @@ _register_campaign_probe(
      ("again-tn-thru", 7), ("again-tn-w14", 7), ("vram-restore", 1)))
 
 
+# ge-wide-target (345, the same file, PSP-GE-WIDE-001, #6300): columns past 511 and past the width, and transfers with a wide stride.
+def _ge_wide_cells() -> tuple[tuple[str, int], ...]:
+    """The records in the order the program writes them (ww_run in probe_ge_sample.c)."""
+    shapes = ("sprite", "flat", "tri", "ttri", "line", "points", "clear", "strips")
+    ends = ((1023, 1023), (511, 511), (512, 512), (767, 767), (1022, 1022), (1023, 511), (511, 1023), (600, 900))
+    formats = ("8888", "565")
+    equal = tuple((width, width) for width in (512, 768, 1000, 1024, 1032, 1536, 2040))
+    widths = (*equal, (1024, 512), (512, 1024))
+
+    def transfers(strides: tuple[int, ...]) -> list[str]:
+        return [f"cp-{bits}-{side}-{memory}-{stride}" for stride in strides for memory in ("vram", "ram")
+                for side in ("src", "dst") for bits in (16, 32)]
+
+    draws = [
+        "ctl-565", "ctl-8888",
+        *(f"w1024-{psm}-{shape}-{region}-{scissor}" for psm in formats for shape in shapes for region, scissor in ends),
+        *(f"w{width}-{psm}-{shape}-{end}" for width in (512, 768, 1000, 1032, 1536, 2040) for psm in formats
+          for shape in shapes for end in (1023, 767)),
+        *(f"w{width}-{psm}-{shape}-1023" for width in (512, 1024) for psm in ("5551", "4444")
+          for shape in ("sprite", "clear", "strips")),
+        *(f"past-{width}-{psm}-{shape}" for width in (512, 768) for psm in formats for shape in shapes),
+    ]
+    writes = [f"z{kind}-{psm}-{width}-{zwidth}" for width, zwidth in widths for psm in formats for kind in "wc"]
+    tests = [f"zt-{psm}-{width}-{zwidth}-{half}" for width, zwidth in widths for psm in formats for half in "ab"]
+    reads = [
+        *(f"bl-{psm}-{width}-{half}" for width, _ in equal for psm in formats for half in "ab"),
+        *(f"tx-{psm}-{width}-{half}" for width, _ in equal for psm in formats for half in ("lo", "hi")),
+        *transfers((512, 1024, 1032, 1536, 2040)),
+        *(f"cx-{bits}-{side}-{x}-{stride}" for stride in (1024, 1536) for x in (504, 1016)
+          for side in ("src", "dst") for bits in (16, 32)),
+        *transfers((0,)),
+    ]
+    return (
+        ("must-fail", 4),
+        *(row for cell in draws for row in ((cell, 32), (f"{cell}-px", 64))),
+        *(row for cell in writes for row in ((cell, 32), (f"{cell}-px", 64), (f"{cell}-z", 32), (f"{cell}-z-px", 64))),
+        *(row for cell in tests for row in ((cell, 8), (f"{cell}-px", 64))),
+        *(row for cell in reads for row in ((cell, 32), (f"{cell}-px", 64))),
+        ("vram-restore", 1),
+    )
+
+
+_register_campaign_probe("ge-wide-target", "PSP-GE-WIDE-001", _ge_wide_cells())
+
+
 # The launches: a case's own, or ge-exact-rest's (1272), which runs three of them in a row.
 GE_EXACT_PARTS: dict[str, tuple[str, ...]] = {
     **{case: (case,) for case in GE_EXACT_COMPARED},
