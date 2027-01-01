@@ -812,10 +812,11 @@ the areas it names. Re-check live source before changing these; PR numbers are n
   the `mtvc` and the branch changes none of this: the body that runs the `mtvc` goes on through that entry to the
   branch, and a call to the entry reads the live bit. Limits: the old bit isn't carried through dispatch, so the
   branch reads the live bit where the interpreter runs the `mtvc` and hands over to translated code at that entry,
-  or where the build omits the entry. Both paths also read the live bit when the `mtvc` is in a delay slot or right
-  after a `vcmp`; with words in between, no PSP has answered that. The guest interpreter still refuses plain `mtv`.
-  Adding or subtracting a zero and a denormal preserves the tiny result even with FS set. See the pspautotests
-  replays in `tools/test_codegen_pairs.py`.
+  or where the build omits the entry. A compare has no such rule: when its reader is itself such an entry, translated
+  code reads the new condition and the interpreter the old one. Both paths also read the live bit when the `mtvc` is
+  in a delay slot or right after a `vcmp`; with words in between, no PSP has answered that. The guest interpreter
+  still refuses plain `mtv`. Adding or subtracting a zero and a denormal preserves the tiny result even with FS set.
+  See the pspautotests replays in `tools/test_codegen_pairs.py`.
 - **Issue #326:** `tools/vfpu_fuzz_gen.py --synthetic --aliases` feeds the direct forms and their register
   overlaps to the differential fuzzer. The public profile-zero PRX at `--base=8800000` emits 140,567 words,
   including no VFPU words. Its two stubs are outside the VFPU. The second-title route remains unverified.
