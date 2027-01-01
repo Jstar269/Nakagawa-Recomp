@@ -31,6 +31,7 @@ import android.provider.OpenableColumns;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
+import android.system.StructStat;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Display;
@@ -656,7 +657,7 @@ public class LauncherActivity extends SDLActivity {
             if (file == null) throw new IOException("Cannot open document");
             try {
                 if (hd) {
-                    android.system.StructStat stat = Os.fstat(file.getFileDescriptor());
+                    StructStat stat = Os.fstat(file.getFileDescriptor());
                     if (!OsConstants.S_ISREG(stat.st_mode) || stat.st_nlink != 1 || stat.st_size > 0xffffffffL) {
                         throw new IOException("Cannot open document");
                     }

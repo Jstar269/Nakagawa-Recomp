@@ -892,8 +892,16 @@ _SAVE_TREE_PROBE = r"""
 """
 
 _SAVE_COPY_PROBE = r"""
-    // The three android.system names the worker uses, with the error a sync is to end in.
-    static final class OsConstants { static final int EINVAL = 22; }
+    // The android.system names the workers use, with the error a sync is to end in.
+    static final class OsConstants {
+        static final int EINVAL = 22;
+        static boolean S_ISREG(int mode) { return (mode & 0170000) == 0100000; }
+    }
+    static final class StructStat {
+        final int st_mode;
+        final long st_nlink, st_size;
+        StructStat(int mode, long links, long size) { st_mode = mode; st_nlink = links; st_size = size; }
+    }
     static final class ErrnoException extends Exception {
         final int errno;
         ErrnoException(int errno) { this.errno = errno; }
@@ -906,6 +914,13 @@ _SAVE_COPY_PROBE = r"""
             assert open.valid();
             synced = file.length();
             if (error != 0) throw new ErrnoException(error);
+        }
+        static StructStat stat;  // what the system says about every open file; null: it can't say
+        static int asked;
+        static StructStat fstat(java.io.FileDescriptor open) throws ErrnoException {
+            asked++;
+            if (stat == null) throw new ErrnoException(9);
+            return stat;
         }
     }
 
@@ -4041,11 +4056,13 @@ class Cursor implements AutoCloseable {
 
 class AssetFileDescriptor {
     OutputStream createOutputStream() throws IOException { throw new AssertionError(); }
+    static int closed;
     private final byte[] bytes;
     AssetFileDescriptor(byte[] bytes) { this.bytes = bytes; }
+    java.io.FileDescriptor getFileDescriptor() { return new java.io.FileDescriptor(); }
     long getLength() { return bytes.length; }
     InputStream createInputStream() throws IOException { return new ContentResolver.Pipe(bytes); }
-    void close() throws IOException { }
+    void close() throws IOException { closed++; }
 }
 
 /** The document provider. A tree is one save folder, named for the tree, whose files say its name. */
@@ -4213,7 +4230,44 @@ public class SaveRoute extends SDLActivity {
         }
     }
 
+    private static void need(boolean ok, String what) {
+        if (!ok) throw new AssertionError(what);
+    }
+
+    /** Copies the folder a person picked as the launcher does; the result it hands over. */
+    private static String copied(File inbox, String tree, StructStat stat) {
+        Os.stat = stat;
+        Os.asked = AssetFileDescriptor.closed = 0;
+        SaveTree copy = new SaveTree(16, 100, 1 << 20);
+        copy.prepare(new SaveDocuments(new ContentResolver(), new Uri(tree, "", false), new CancellationSignal()), inbox);
+        return copy.poll();
+    }
+
+    /** A disc's EXDATA folder: each file is asked about before a byte of it is read. */
+    private static void hd(File inbox) throws Exception {
+        final int file = 0100600;
+        for (long size : new long[] { 1, 0xffffffffL }) {
+            File save = new File(copied(inbox, "ULJM05170", new StructStat(file, 1, size)));
+            need(Os.asked == 2 && java.util.Arrays.equals(Files.readAllBytes(new File(save, "nested/data.bin").toPath()),
+                                                          ContentResolver.contents("ULJM05170", "data")), "a plain file is copied");
+        }
+        int kept = inbox.list().length;
+        StructStat[] refused = { new StructStat(file, 2, 1), new StructStat(0010600, 1, 1),
+                                 new StructStat(file, 1, 0x100000000L), null };
+        for (StructStat stat : refused) {
+            need("unreadable:read".equals(copied(inbox, "ULJM05170", stat)), "no second name, pipe or 4 GiB file");
+            need(Os.asked == 1 && AssetFileDescriptor.closed == 1, "the refused file is closed unread");
+            need(inbox.list().length == kept, "a refused copy leaves nothing");
+        }
+        need(!copied(inbox, SLOT, null).startsWith("unreadable") && Os.asked == 0, "an ordinary save is not asked");
+        System.out.println("SAVE_ROUTE_OK hd");
+    }
+
     private static void run(String[] args) throws Exception {
+        if (args[0].equals("hd")) {
+            hd(new File(args[1]));
+            return;
+        }
         System.load(args[0]);
         SaveRoute activity = new SaveRoute();
         sCurrent = activity;
@@ -4472,30 +4526,94 @@ def _between(source: str, start: str, end: str) -> str:
     return source[begin:source.index(end, begin + len(start))]
 
 
+class _SaveRouteJava:
+    """LauncherActivity's save route and its stand-ins, compiled by the host's JDK."""
+
+    work: Path
+    javac: str
+    java: str
+
+    @classmethod
+    def _find_jdk(cls) -> None:
+        home = os.environ.get("JAVA_HOME", "")
+        javac = shutil.which("javac") or (shutil.which("javac", path=str(Path(home) / "bin")) if home else None)
+        if not javac:
+            raise unittest.SkipTest("a JDK (javac) is required")
+        cls.javac = javac
+        cls.java = cast_str(shutil.which("java", path=str(Path(javac).parent)) or shutil.which("java"))
+
+    def _classes(self, name: str, mutate: tuple[str, str] | None = None) -> Path:
+        launcher = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
+                    ).read_text(encoding="utf-8")
+        route = _between(launcher, "    /** A single, complete copy of the selected tree.",
+                         "    /** Android 13 (API 33) asks the user for notifications")
+        route += _SAVE_COPY_PROBE.split("    /** Documents in memory", 1)[0]
+        if mutate:
+            assert route.count(mutate[0]) == 1
+            route = route.replace(*mutate)
+        imports = "\n".join(re.findall(r"^import java\..*?;", launcher, re.MULTILINE))
+        host = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/NakagawaHost.java").read_text(encoding="utf-8")
+        address = re.search(r"    private static final Pattern ADDRESS = .*;\n", host)
+        assert address is not None
+        reason = address.group(0) + _java_method(host, "    static String reason(Throwable failure)")
+        classes = self.work / name
+        classes.mkdir()
+        source = classes / "SaveRoute.java"
+        source.write_text(f"{imports}\nimport java.nio.file.FileSystemException;\nimport java.util.ArrayList;\n"
+                          "import java.util.List;\nimport java.util.regex.Matcher;\nimport java.util.regex.Pattern;\n"
+                          + _SAVE_ROUTE_JAVA.replace("// REASON", reason).replace("// ROUTE", route), encoding="utf-8")
+        subprocess.run([self.javac, "-encoding", "UTF-8", str(source)], check=True, timeout=90)
+        return classes
+
+
+class AndroidExdataDocumentTests(_SaveRouteJava, unittest.TestCase):
+    """The files of a disc's EXDATA folder that Add a save copies (#6286), on any host with a JDK."""
+
+    def setUp(self) -> None:
+        self._find_jdk()
+        scratch = tempfile.TemporaryDirectory(prefix="nk-exdata-")
+        self.addCleanup(scratch.cleanup)
+        self.work = Path(scratch.name).resolve()
+
+    def _hd(self, classes: Path) -> subprocess.CompletedProcess[str]:
+        inbox = Path(tempfile.mkdtemp(prefix="inbox-", dir=self.work))
+        return subprocess.run([self.java, "-cp", str(classes), "SaveRoute", "hd", str(inbox)],
+                              check=False, capture_output=True, text=True, timeout=120)
+
+    def test_each_file_is_asked_about_before_it_is_read(self) -> None:
+        """A file with a second name, one that is no regular file and one of 4 GiB end the copy."""
+        ran = self._hd(self._classes("shipped"))
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        self.assertIn("SAVE_ROUTE_OK hd", ran.stdout)
+
+    def test_a_dropped_check_is_caught(self) -> None:
+        for name, change in {
+            "links": (" || stat.st_nlink != 1", ""),
+            "kind": ("!OsConstants.S_ISREG(stat.st_mode) || ", ""),
+            "size": (" || stat.st_size > 0xffffffffL", ""),
+        }.items():
+            with self.subTest(dropped=name):
+                ran = self._hd(self._classes(name, change))
+                self.assertNotEqual(ran.returncode, 0)
+                self.assertIn("no second name, pipe or 4 GiB file", ran.stderr)
+
+
 @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
-class AndroidAddSaveRouteTests(unittest.TestCase):
+class AndroidAddSaveRouteTests(_SaveRouteJava, unittest.TestCase):
     """Add a save on Android as one route (#4508): the launcher activity's folder pick, the JNI
     hand-off in player_host.c, the player's polling and the Saves card's question, each the
     shipped source, in one host JVM. Only Android itself and the drawn card are stand-ins."""
 
     REQUEST_CHECK = "request != null && request.awaitingResult && requestCode == request.code"
 
-    work: Path
-    javac: str
-    java: str
     library: Path
 
     @classmethod
     def setUpClass(cls) -> None:
-        home = os.environ.get("JAVA_HOME", "")
-        javac = shutil.which("javac") or (shutil.which("javac", path=str(Path(home) / "bin")) if home else None)
-        if not javac:
-            raise unittest.SkipTest("a JDK (javac) is required")
-        headers = Path(javac).resolve().parents[1] / "include"
+        cls._find_jdk()
+        headers = Path(cls.javac).resolve().parents[1] / "include"
         if not (headers / "jni.h").is_file():
             raise unittest.SkipTest("the JDK's jni.h is required")
-        cls.javac = javac
-        cls.java = cast_str(shutil.which("java", path=str(Path(javac).parent)) or shutil.which("java"))
         scratch = tempfile.TemporaryDirectory(prefix="nk-save-route-")
         cls.addClassCleanup(scratch.cleanup)
         cls.work = Path(scratch.name).resolve()
@@ -4567,29 +4685,6 @@ class AndroidAddSaveRouteTests(unittest.TestCase):
                         str(cls.work / "save_route.o"), *(str(ROOT / name) for name in sources),
                         "-Wl,-z,defs", "-pthread", "-ldl", "-lm", "-o", str(library)], check=True, timeout=300)
         return library
-
-    def _classes(self, name: str, mutate: tuple[str, str] | None = None) -> Path:
-        launcher = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
-                    ).read_text(encoding="utf-8")
-        route = _between(launcher, "    /** A single, complete copy of the selected tree.",
-                         "    /** Android 13 (API 33) asks the user for notifications")
-        route += _SAVE_COPY_PROBE.split("    /** Documents in memory", 1)[0]
-        if mutate:
-            self.assertEqual(route.count(mutate[0]), 1)
-            route = route.replace(*mutate)
-        imports = "\n".join(re.findall(r"^import java\..*?;", launcher, re.MULTILINE))
-        host = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/NakagawaHost.java").read_text(encoding="utf-8")
-        address = re.search(r"    private static final Pattern ADDRESS = .*;\n", host)
-        assert address is not None
-        reason = address.group(0) + _java_method(host, "    static String reason(Throwable failure)")
-        classes = self.work / name
-        classes.mkdir()
-        source = classes / "SaveRoute.java"
-        source.write_text(f"{imports}\nimport java.nio.file.FileSystemException;\nimport java.util.ArrayList;\n"
-                          "import java.util.List;\nimport java.util.regex.Matcher;\nimport java.util.regex.Pattern;\n"
-                          + _SAVE_ROUTE_JAVA.replace("// REASON", reason).replace("// ROUTE", route), encoding="utf-8")
-        subprocess.run([self.javac, "-encoding", "UTF-8", str(source)], check=True, timeout=90)
-        return classes
 
     def _run(self, classes: Path, scenario: str) -> subprocess.CompletedProcess[str]:
         data = Path(tempfile.mkdtemp(prefix=f"{scenario}-", dir=self.work))
