@@ -4187,7 +4187,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {204, 206, 207, 208, 209, 210, 211, 212, 213, 215, 216, 217, 280}
                          | {270, 271, 272, 273, 274, 289, 290, 294, 296, 1272}
                          | {285, 286, 287, 288, 293, 298, 299, 303}
-                         | {260, 261, 262, 263, 301, 304, 305}
+                         | {260, 261, 262, 263, 301, 304, 305, 311}
                          | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292, 313}
                          | {230, 231, 232, 233, 234, 236, 291}
                          | {275, 276, 277, 278, 279, 1275}
@@ -16528,51 +16528,44 @@ class GeRasterProbeTests(unittest.TestCase):
         self.assertIn("    if (!coherence_run_clear_masks()) ok = 0;\n", inc)
         self.assertIn('if (strcmp(only, "clear-masks") == 0) return coherence_run_clear_masks();', inc)
         bodies = {}
-        for name in ("gr_vk_draw", "coherence_run_psp_raster"):
+        for name in ("gr_vk_draw", "coherence_run_psp_raster", "psp_raster_windows"):
             body = inc[inc.index(f"static int {name}("):]
             bodies[name] = body[:body.index("\n}\n")]
         for term in ("fallback_prims", "gegpu_sync_guest_fb(&desc)", "ge_set_gpu_hooks(gpu ? &k_hooks : NULL);",
                      "const int done = ge_run_list(list, 0) == 0;", "return done;"):
             self.assertIn(term, bodies["gr_vk_draw"])
-        for term in ("s_scale != 1", "gr_digest(ref) == s_gr_psp[k].psp", "gr_digest(px) == s_gr_psp[k].psp",
-                     "else if (want_div) pass = on_gpu && delta <= GR_VK_DIVERGENT_MAX_DELTA;",
-                     "else pass = on_gpu && matches;"):
-            self.assertIn(term, bodies["coherence_run_psp_raster"])
-        header = (root / "src" / "rt" / "gpu_sdl3vk" / "ge_gpu.h").read_text(encoding="utf-8")
-        self.assertIn("#define GR_VK_DIVERGENT_MAX_DELTA 2u\n", header)
-        # The pinned class names real cells, once each; no cell may be drawn by the software fallback.
-        self.assertNotIn("k_gr_vk_software", inc)
-        cells = set(re.findall(r'^\s*\{"([a-z0-9-]+)", GR_K_', self._block(inc), re.M))
+        modes = bodies["coherence_run_psp_raster"]
+        self.assertRegex(modes, r"(?s)s_exact_blend = -1;.*ordinary = psp_raster_windows\(0\);"
+                                r".*s_exact_blend = 1;.*exact = psp_raster_windows\(1\);"
+                                r".*s_exact_blend = saved;.*return ordinary && exact;")
+        raster = bodies["psp_raster_windows"]
+        self.assertIn("!forced && !blend_exact() && ref_ok && on_gpu && s_tmpl.key.blend_on", raster)
+        self.assertIn("!alpha && delta <= PARITY_FF_BOUND", raster)
+        for term in ("gr_digest(ref) == s_gr_psp[k].psp", "gr_digest(px) == s_gr_psp[k].psp",
+                     "sync == GEGPU_SYNC_OK && fell == 0u", "if (ref_ok && on_gpu && matches) continue;",
+                     "if (s_scale != 1 &&", "gr_vk_blend_order()"):
+            self.assertIn(term, raster)
+        cells = re.findall(r'^\s*\{"([a-z0-9-]+)", GR_K_', self._block(inc), re.M)
         self.assertEqual(len(cells), 189)
-        start = header.index("static const char *const k_gr_vk_divergent[] = {")
-        divergent = re.findall(r'"([a-z0-9-]+)"', header[start:header.index("};", start)])
-        self.assertEqual(len(divergent), len(set(divergent)))
-        self.assertLessEqual(set(divergent), cells)
-        # docs/HARDWARE_ORACLE.md names exactly the pinned cells and their counts.
-        doc = (root / "docs" / "HARDWARE_ORACLE.md").read_text(encoding="utf-8")
-        para = doc[doc.index("  The Vulkan backend runs the same cells:"):]
-        para = " ".join(para[:para.index("\n\n")].split())
-        named = set(re.findall(r"`([a-z0-9-]+\*?)`", para))
-        lo = {cell for cell in cells if cell.startswith("lo-")}
-        # The logic-op cells are drawn on the GPU (psp.frag, #3285), named with the cells that equal the PSP.
-        self.assertIn("lo-*", named)
-        self.assertEqual(len(lo), 17)
-        self.assertFalse(lo & set(divergent))
-        # Each class's names sit in its own sentence, so a cell moved between them is caught. The
-        # partial write masks are drawn on the GPU too (psp.frag, #3294).
-        masks = {"msk-8888", "msk-565", "clr-ca-msk"}
-        equal_part, div_part = para.split(" are drawn on the GPU and differ")
-        div_part = div_part[:div_part.index(" The case pins both classes")]
-        self.assertIn("`lo-*`", equal_part)
-        self.assertEqual(set(re.findall(r"`([a-z0-9-]+)`", equal_part)) & cells, masks)
-        self.assertEqual(set(re.findall(r"`([a-z0-9-]+)`", div_part)) & cells, set(divergent))
-        self.assertEqual(named & cells, set(divergent) | masks)
-        self.assertIn("None is drawn by the software fallback", para)
-        self.assertIn(f"{len(divergent)} are drawn on the GPU and differ", para)
-        # A rounding cell may land on the PSP's value on one driver and not on another (lavapipe draws
-        # tf-mod-rgba-1 exact): the class is the bound alone, never a required difference.
-        self.assertNotIn("!matches && delta", bodies["coherence_run_psp_raster"])
-        self.assertIn(f"{len(cells) - len(divergent)} cells are drawn on the GPU and equal", para)
+        self.assertEqual(len(set(cells)), 189)
+        self.assertEqual(sum(c.startswith("lo-") for c in cells), 17)
+        # Only triangle edges and stretched wrap coordinates may change inside a guest pixel.
+        scaled = re.findall(r'^\s*\{"([a-z0-9-]+)", GR_K_(?!TRI|XTRI|WRAP)', self._block(inc), re.M)
+        self.assertEqual(len(scaled), 172)
+        self.assertIn("c->kind == GR_K_TRI || c->kind == GR_K_XTRI || c->kind == GR_K_WRAP", raster)
+        self.assertIn("checked != (s_scale == 1 ? GR_CELL_COUNT : 172u)", raster)
+        recipes = (root / "mk/selftests.mk").read_text(encoding="utf-8")
+        self.assertIn("for scale in 2 3 4; do for cell in psp-raster psp-dxt;", recipes)
+        header = (root / "src/rt/gpu_sdl3vk/ge_gpu.h").read_text(encoding="utf-8")
+        for retired in ("k_gr_vk_software", "k_gr_vk_divergent", "k_gf_vk_near", "k_dxt_vk_near",
+                        "GR_VK_DIVERGENT_MAX_DELTA"):
+            self.assertNotIn(retired, inc + header)
+        doc = (root / "docs/HARDWARE_ORACLE.md").read_text(encoding="utf-8")
+        para = doc.split("  The Vulkan backend runs the same cells:", 1)[1].split("\n\n", 1)[0]
+        self.assertIn(f"all {len(cells)} windows", para)
+        self.assertIn(f"checks {len(scaled)} windows", para)
+        for term in ("no software fallback", "`lo-*`", "`msk-8888`", "`msk-565`", "`clr-ca-msk`"):
+            self.assertIn(term, para)
 
     def test_section_calls_only_the_ge_and_cache_imports_and_is_bounded(self) -> None:
         self.assertEqual(set(re.findall(r"\b(sce\w+)\s*\(", self.section)), {
@@ -17025,13 +17018,13 @@ class GeRasterBoundsProbeTests(_GeNewCaseMixin, unittest.TestCase):
         self.assertLess(read.index("if (!fits) {"), read.index("grb_pixel("))
         self.assertIn("#include <pspdisplay.h>", self.section)
         # Before this section the display header is included only for the four #3343 scanout-refusal
-        # cases, the ge-exact, ge-region and ge-time cases, under their own guard; no other case's PRX imports sceDisplay.
+        # cases, the ge-exact, ge-region, ge-tall and ge-time cases, under their own guard.
         before = self.probe[:self.probe.index("#if PSP_ORACLE_CASE == GE_CASE_RASTER_BOUNDS\n")]
         guard = ("#if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_EXACT_REST || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || \\\n"
-                 "    PSP_ORACLE_CASE == GE_CASE_REGION || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_TIME_ALL\n\n"
                  "#include <pspdisplay.h>\n")
@@ -18125,6 +18118,54 @@ class GeRegionProbeTests(unittest.TestCase):
         self.assertNotIn("GQ_MENU", self.section)
 
 
+class GeTallProbeTests(unittest.TestCase):
+    """#6253. PSP-GE-REGION-001 and PSP-GE-DEPTHMAP-001 supply the setup. Tall rows are unmeasured."""
+
+    def test_tall_stream(self) -> None:
+        self.assertIn("ge-tall", CAMPAIGN_PROBE_CASES.keys())
+        spec, counts = CAMPAIGN_PROBE_CASES["ge-tall"]
+        pairs = [(y, y) for y in (271, 272, 300, 479, 511, 1023)] + [(479, 271), (271, 479)]
+        expected = {}
+        for layout in ("565-480", "565-512", "8888-480", "8888-512"):
+            for kind in ("sprite", "tri", "line", "points"):
+                for r, s in pairs:
+                    expected[f"{layout}-{kind}-{r}-{s}"] = 6 + 1 + 19
+            expected[f"{layout}-clear"] = 26 + 1 + 15 + 15
+            if layout == "8888-512":
+                expected["shrink"] = 6 + 1 + 32
+            expected[f"{layout}-gequal"] = 6 + 2 + 14 * 3
+        expected["vram-restore"] = 2
+        self.assertEqual(spec.semantic_cases, tuple(expected))
+        self.assertEqual([counts[k] for k in expected], list(expected.values()))
+        stream = _campaign_stream("ge-tall")
+        self.assertTrue(parse_campaign_probe_output(stream, "ge-tall").complete)
+        shrink = next(line for line in stream.splitlines() if "case_id=shrink " in line)
+        with self.assertRaises(ProtocolError):
+            parse_campaign_probe_output(stream.replace(shrink, shrink.rsplit(" ", 1)[0]), "ge-tall")
+        self.assertEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["ge-tall"], 60)
+
+    def test_tall_lists_and_vram_bounds(self) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle"
+        probe = _c_code(probe_source(fixture / "probe_ge_sample.c"))
+        bodies = _c_function_bodies(probe[probe.index("#define TALL_Z "):])
+        cells = bodies["tall_cells"]
+        self.assertEqual(tuple((int(r), int(s)) for r, s in re.findall(r"\{(\d+), (\d+)\}", cells)),
+                         parse_golden.GE_TALL_LIMITS)
+        self.assertEqual(re.findall(r'\{"(\w+)", (\d)\}', cells),
+                         [("sprite", "6"), ("tri", "3"), ("line", "1"), ("points", "0")])
+        offsets = {key: int(n, 0) for key, n in re.findall(r"#define TALL_(\w+) (0x[0-9a-f]+|\d+)u", probe)}
+        self.assertEqual(offsets["Z"] % 0x4000, 0)
+        self.assertLessEqual(offsets["Z"] + 512 * 480 * 2, offsets["SMALL"])
+        self.assertLessEqual(offsets["SMALL"] + 480 * 272 * 2, offsets["FB"])
+        self.assertEqual(offsets["ROWS"], 601)
+        self.assertLessEqual(offsets["FB"] + 512 * offsets["ROWS"] * 4, 0x200000)
+        run = bodies["tall_run"]
+        self.assertLess(run.index("!tall_idle()"), run.index("s_tall_save[i] = vram[i]"))
+        self.assertLess(run.index("s_tall_save[i] = vram[i]"), run.index("tall_cells()"))
+        self.assertLess(run.index("tall_cells()"), run.index("vram[i] = s_tall_save[i]"))
+        self.assertIn("sceGeRestoreContext", run)
+
+
 class GeTimeProbeTests(unittest.TestCase):
     """CASE=ge-time-* (275 to 279, PSP-GE-TIME-001 to -005): the registered cells are the section's."""
 
@@ -18188,7 +18229,7 @@ class XmbVramRefusalTests(unittest.TestCase):
                  "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_EXACT_REST || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || \\\n"
-                 "    PSP_ORACLE_CASE == GE_CASE_REGION || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_TIME_ALL\n")
         self.assertIn(guard, self.ge)
@@ -26817,6 +26858,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-exact-prims", "PSP-GE-EXACT-008", "MEASURED"),
             ("ge-depth-views", "PSP-GE-DEPTHMAP-001", "MEASURED"),
             ("ge-region", "PSP-GE-REGION-001", "MEASURED"),
+            ("ge-tall", "PSP-GE-TALL-001", "NOT_RUN"),
             ("ge-exact-filter", "PSP-GE-EXACT-003", "NOT_RUN"),
             ("ge-exact-target", "PSP-GE-EXACT-004", "NOT_RUN"),
             ("ge-exact-raster", "PSP-GE-EXACT-005", "NOT_RUN"),

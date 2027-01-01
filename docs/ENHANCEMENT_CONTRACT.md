@@ -1372,7 +1372,7 @@ spells out for an Authentic launch equal to the table's, with every retired swit
 ### 10.2. Authentic Is Untouched
 
 With `SR_ACE=off` (the default: players opt in) every Ace branch sits behind one switch that stays false: the Vulkan
-device is created with no Ace feature (its one other feature setting is the destination-read path below), every
+device is created with no Ace feature (its three other feature settings are named below), every
 sampler and the texture descriptor pool are as before, the presenter registers no UI pass unless the render notice
 is due (section 10.24), and the observation counters do not run. Nothing is printed, except one `TEX_SCALE: off` line when the environment asks for texture
 scaling or the smart 2D filter, which names the request and does not obey it (section 10.10), one `TWIN: off` or
@@ -1390,13 +1390,18 @@ refusal the game is told about only by a PSP error (a refused save, a protected 
 is also said in a short toast for 3 s (`gui_toast`, #4850, #4948, #4939), drawn the same way, and such a run prints
 its `TOAST:` lines. An authentic run with nothing to say makes no UI, registers no pass and prints none of them.
 
-One device feature setting outside Ace applies to every run, Authentic included, because it is a correctness fix and not an
+Three device feature settings outside Ace apply to every run, Authentic included. The first is a correctness fix and not an
 enhancement: the destination-read path of shader blends and the stencil test (#2109,
 [`src/rt/gpu_sdl3vk/README.md`](../src/rt/gpu_sdl3vk/README.md)). On a device with
 `VK_EXT_fragment_shader_interlock`, `fragmentShaderPixelInterlock`, `fragmentStoresAndAtomics` and RGBA8 storage
 images, the device enables that extension and those two features, unless `SR_GPU_DST_READ=snapshot` forces the
-snapshot path, so primitives of one batch blend in drawing order, as on the PSP and in `ge.c`. On the snapshot path
-the device is created with no feature outside Ace.
+snapshot path, so primitives of one batch blend in drawing order, as on the PSP and in `ge.c`. The second changes no
+pixel: a device with `VK_EXT_extended_dynamic_state` and `VK_EXT_extended_dynamic_state3` gets blend, culling and
+depth state while the draws are recorded (#4076), so a state the game uses for the first time waits for no new
+pipeline. A device with the first of them alone gets culling and depth so. That is on for the drivers it was tested
+with; `SR_GPU_DYNAMIC_STATE=0` or `1` sets it for any. Every run says which way it takes (`gegpu: pipelines:`). The third changes no pixel either: a device with `VK_EXT_pipeline_creation_cache_control` gets that
+extension and its feature, so the renderer can ask a cache for a pipeline without having it compiled. On the snapshot path the
+device is created with no feature outside Ace but the last two.
 
 ### 10.3. What Ace Changes, and What It Never Changes
 
@@ -3685,7 +3690,8 @@ from 80 to 500, which acts only in a run whose `SR_ACE` line is on, so an Authen
   `VK_EXT_swapchain_colorspace` (`sdl3vk_pick_hdr10_pair`), and on Windows HDR must be on for the display the window is
   on (`hdr_system_on`). Every new swapchain is judged again. Otherwise, and when the pass or the swapchain cannot be made, the window is SDR as without
   the part, one log line says why, and `BOOT_EVENT phase=display_option option=hdr state=unavailable` makes the part's
-  row say that it has no effect, until a later session reports `state=on`.
+  row grey and read-only until a later session reports `state=on`. Before a report, the launcher needs
+  HDR on its SDL window or HDR10 in Android's display capabilities to enable the row.
 - **What it never changes.** Guest memory, captures and recordings: they are read before the pass, and stay SDR.
 - **Limits.** scRGB swapchains are not used. A system HDR switch flipped while a game runs, or a window moved to another
   display, acts at the next swapchain, such as a window resize. On Windows, SDL knows another display's HDR as it was
@@ -3693,8 +3699,9 @@ from 80 to 500, which acts only in a run whose `SR_ACE` line is on, so an Authen
   SDL reports a switch made after the move only when it changes the HDR values the window last had, so HDR turned off
   on a display that took the window from an SDR one can be missed, and the next swapchain is then still HDR10. SDL
   also calls HDR off when the display's peak is not above the system's SDR white level, so a dim HDR display with the
-  SDR brightness slider high stays SDR. The pass runs once per present at the window's size, and its GPU cost has not been measured.
-  No HDR display has been tried: the evidence is the encoded texels, read back on a software Vulkan device.
+  SDR brightness slider high stays SDR. The pass runs once per present at the window's size. On Vulkan 1.1
+  it writes through an R32_UINT view of a matching 10-bit image when supported. Otherwise it copies from
+  R32_UINT. The cost on Adreno 722 needs another measurement ([#6297](https://github.com/Jstar269/Nakagawa-Recomp/issues/6297)).
 - **Tests.** `gpu-capture-selftest` checks the choice over fake surface lists, and presents a game frame, the UI pass
   and both pause overlays through the production path with a stand-in HDR10 swapchain. It compares the encoded texels
   with codes computed apart from the shader from the published formulas, and takes each way back to SDR.

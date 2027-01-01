@@ -623,6 +623,9 @@ more, none of its files are restored, and the message names the folder; add the 
 it once, and restore then. When Nakagawa can't tell the files apart, because its copy is gone or another
 version is in the folder, the backup holds the whole folder. A big file that came with the program is only in
 Nakagawa's copy, so a backup from before you removed or updated the program can't bring it back.
+The backup result names the files left out by these limits. It shows up to six names and a count of the
+rest. For a backup before play, look in the library. Keep a copy of the original folder before you update
+or remove the program.
 A backup holds up to 512 MB and 4,096 files. **Back up saves** also takes the game's installed data
 when it fits beside the saves; a folder that doesn't is left out and named. **Remove from library**
 never deletes a folder on the shared stick that is left out like this, also when you chose **Delete
@@ -1877,7 +1880,7 @@ Doctor reports a missing, incomplete, or stale cache entry and names the changed
 
 Builds also share compiled objects. The runtime compiles once for every game, an unchanged rebuild compiles nothing, and the system libraries a disc carries are compiled once for every game that carries the same library. These objects stay in `<user data>/cache/objects/` and `<user data>/cache/shared-libraries/` and are never uploaded or shared. Settings > BUILD TOOLS AND CACHE turns library sharing off and clears its folder. The project fonts every built game gets a copy of, the build's SDL3 lookup, and the small tools the Python commands build to decrypt or expand a disc are in `<user data>/cache/build-shared/`, so a game builds when the program's own folder can't be written. You can delete `build-shared` while no build runs; the next build makes it again. (Python keeps compiled copies of the tools in `__pycache__` folders beside them where it can write, and goes on without them where it can't.) [`RUNTIME_PACKAGING_ARCHITECTURE.md`](RUNTIME_PACKAGING_ARCHITECTURE.md#shared-compiled-objects-1306) has the keys and limits.
 
-The GPU renderer keeps a pipeline cache in `<user data>/cache/gegpu/`, one `gegpu-<vendor>-<device>.vkpc` file per graphics card ([#2149](https://github.com/Jstar269/nakagawa-recomp/issues/2149)). It holds the compiled draw states the graphics driver built in earlier runs, so a game's first scenes stutter less on the next start. It changes start-up time only, never a pixel. The file is checked before the driver sees it. A file written for another card, another driver version, another build's shaders, or one that is truncated or damaged is ignored, and the run starts with an empty cache and replaces it at exit. A file that passes the checks is never replaced by less data than it held, so a short run, or a driver that ignores the file, cannot shrink the cache. The log says on one line at start which of these happened. The file is safe to delete at any time, and set `SR_GPU_PIPELINE_CACHE=0` to run without it.
+The GPU renderer keeps a pipeline cache in `<user data>/cache/gegpu/`, one `gegpu-<vendor>-<device>.vkpc` file per graphics card ([#2149](https://github.com/Jstar269/nakagawa-recomp/issues/2149)). It holds the compiled draw states the graphics driver built in earlier runs, so a game's first scenes stutter less on the next start. Beside it, each game has a `gegpu-<vendor>-<device>-<disc ID>.vkps` file with the small shaders made for its own draw states; what follows holds for it too. Where a graphics driver takes long to build a draw state, a file of a few bytes that ends in `.vkpd` remembers that. All of this changes only how long the game waits for the driver, never a pixel. The file is checked before the driver sees it. A file written for another card, another driver version, another build's shaders, or one that is truncated or damaged is ignored, and the run starts with an empty cache and replaces it at exit. A file that passes the checks is never replaced by less data than it holds, so a short run, a second game that ends later, or a driver that ignores the file cannot shrink the cache. For the `.vkpc` and the `.vkps` file the log says on one line at start which of these happened. The files are safe to delete at any time, and set `SR_GPU_PIPELINE_CACHE=0` to run without it.
 
 Alternatively, to build a local AOT package directly from a validated title manifest and plaintext executable ELF, use
 the planner's package action. It runs the same two-phase Make pipeline and writes the executable,
@@ -2076,8 +2079,9 @@ new library. It shows the game's normal picture on an HDR display with white at 
 **400 nits**. Nothing in the picture is brighter than that, and the pause menu and the in-game UI have the same white.
 `SR_HDR` takes any whole number from 80 to 500, or `off`, the default, and acts only in an Enhanced or Ace run.
 
-It needs HDR turned on for the display in the system's settings and a graphics driver that offers HDR10. Without them
-the window is SDR as before, and the log and the setting's row say so.
+Turn on HDR in the system settings. If the display does not report HDR, the row stays visible but grey.
+You can read the saved choice for the library or a game, but you cannot change it. If the driver cannot
+present HDR10, the game uses SDR and logs why.
 
 With it on, your graphics driver's own HDR effects, such as NVIDIA RTX HDR, are unnecessary: turn them off for the game.
 Such an effect guesses how bright an SDR picture should be, and on top of this one it would change the colours twice.
@@ -2507,6 +2511,8 @@ itself. A build that the setup wizard or the build queue starts unpacks them beh
 - The folder gets its name only when every file in it matches the list and is on the disk. A
   **Cancel**, a full disk, a crash or a power cut leaves nothing a build would use, and the next try
   starts over. With too little free space the player says so before it writes anything.
+  If the drive is full, **Report a problem** opens with **Copy details** instead of a ZIP. The next
+  build still unpacks and checks the tools.
 - The ZIP's own folder is only read, so it can be read-only. A file there that differs from the list
   is refused with `PREREQUISITE_BUNDLE_INVALID`.
 - A second window waits for the first one's unpacking and uses its result.
@@ -3222,6 +3228,7 @@ other Python, even one on `PATH`; a player built from source also tries `PYTHON`
 command to run yourself instead of failing quietly. Creating
 the report runs the toolchain check, which can take a minute. The Android app has no Python: there the page shows the
 newest log lines, and **Copy details** puts them on the clipboard with the version and the last problem.
+The PC uses the same page if the drive fills while it unpacks the build tools.
 
 ### Windows host pitfalls
 

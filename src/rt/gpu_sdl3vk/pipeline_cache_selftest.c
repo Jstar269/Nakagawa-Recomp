@@ -198,6 +198,8 @@ int main(int argc, char **argv) {
         char a[96], b[96];
         const int names = nk_pkeys_file_name(&key, "TEST-00007", a, sizeof a) &&
                           strcmp(a, "gegpu-000010de-00002206-TEST00007.vkpk") == 0 &&
+                          nk_pcache_title_file_name(&key, "TEST-00007", "vkps", a, sizeof a) &&
+                          strcmp(a, "gegpu-000010de-00002206-TEST00007.vkps") == 0 &&
                           nk_pkeys_file_name(&key, "../../x", a, sizeof a) && !strchr(a, '/') && !strstr(a, "..") &&
                           nk_pkeys_file_name(&key, NULL, a, sizeof a) && nk_pkeys_file_name(&key, "", b, sizeof b) &&
                           strcmp(a, b) == 0 && !nk_pkeys_file_name(&key, "TEST00007", a, 12);
@@ -207,6 +209,27 @@ int main(int argc, char **argv) {
             s_fail++;
         }
         free(keys);
+    }
+
+    /* The file that remembers what a general pipeline costs: whole, and refused for anything else. */
+    {
+        size_t dear_n = 0, other_n = 0;
+        uint8_t *dear = nk_pdear_pack(&key, 1074u, &dear_n), *other = nk_pcache_pack(&key, drv, dn, &other_n);
+        NkPcacheKey newer = key;
+        newer.driver_version++;
+        int ok = dear && other && dear_n == NK_PCACHE_HEADER + 4u && nk_pdear_check(dear, dear_n, &key) == 1074u &&
+                 !nk_pdear_check(dear, dear_n, &newer) && !nk_pdear_check(dear, dear_n - 1u, &key) &&
+                 !nk_pdear_check(other, other_n, &key);
+        if (ok) { dear[dear_n - 1u] ^= 1u; ok = !nk_pdear_check(dear, dear_n, &key); }
+        if (!ok) {
+            fprintf(stderr, "pipeline cache selftest: FAIL the file that says how long a general pipeline takes\n");
+            s_fail++;
+        } else {
+            printf("pipeline cache selftest: PASS %-28s read back, refused for another driver, cut, damaged and of another kind\n",
+                   "time of a general pipeline");
+        }
+        free(dear);
+        free(other);
     }
 
     /* The file round trip, in the scratch folder. */

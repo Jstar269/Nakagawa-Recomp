@@ -195,7 +195,7 @@ void ge_free_rebuild(void) {
     s_ge_free_ready = 1;
 }
 
-/* Only the head can owe a signal. It cannot pass the interrupt while masked. */
+/* Only the head can owe a signal. It waits for the mask or the current handler to end. */
 static GeListInfo *s_ge_masked_list;
 static GeSignalDispatch s_ge_masked_signal;
 static uint32_t s_ge_masked_gp;
@@ -659,7 +659,8 @@ static int ge_list_after_run(CpuState *s, GeListInfo *l, uint64_t order, uint32_
          * SIGNAL behaviour that is not modelled (ge.c ge_signal_end), or at a
          * RET with an empty call stack (ge_list_fail): the run stops by name, and the list
          * stays at that command. Handler calls queued before it are not made. */
-        (void)hle_unmodelled_stop(hle_import_name(import_nid), "%s", run->fault);
+        (void)hle_unmodelled_stop(hle_import_name(import_nid), "%s (queued at 0x%08x)",
+                                  run->fault, l->start_pc);
         return GE_RUN_AS_RETURNED;
     }
     if (run->dispatches) {
@@ -670,7 +671,17 @@ static int ge_list_after_run(CpuState *s, GeListInfo *l, uint64_t order, uint32_
             l->status = GE_LIST_PAUSED;
             if (!ge_list_signal_func(l->cbid)) return GE_RUN_GIVEN_UP;
         }
-        if (!sched_interrupts_enabled()) {
+        /* PSP-GE-SIGNAL-002: signals wait under the CPU mask. Infer the same delay
+         * during another interrupt (PSP-HLE-INTR-002). The GE's own service can deliver. */
+        const int in_handler = sched_servicing_interrupts() && !s_ge_async.interrupt &&
+                               d->behaviour != 3u;
+        if (!sched_interrupts_enabled() || in_handler) {
+            static int noted;
+            if (in_handler && !noted) {
+                noted = 1;
+                fprintf(stderr, "GE SIGNAL: callback waits for the interrupt handler to return "
+                                "(order unmeasured, #6341)\n");
+            }
             s_ge_masked_list = l;
             s_ge_masked_signal = *d;
             s_ge_masked_gp = s->r[28];
@@ -1139,6 +1150,10 @@ void ge_signal_deliver_masked(CpuState *s) {
  * already run to its END. */
 unsigned sr_hle_test_ge_late_stall_ignored(void) { return s_ge_late_stall_ignored; }
 
+static int ge_at_stall(const GeListInfo *l) {
+    return l->stall_addr && !((l->current_pc ^ l->stall_addr) & 0x0fffffffu);
+}
+
 /* sceGeListSync(qid, syncType). An id that names no slot is 0x80000100 in both forms, and a
  * sync type other than 0 or 1 is 0x80000107 (PSP-GE-SYNC-001 ge-list-sync-unknown-poll,
  * ge-list-sync-unknown-wait, ge-sync-invalid-mode; the id is checked first, as in uofw).
@@ -1209,8 +1224,7 @@ static uint32_t h_GeListSync(CpuState *s) {
         if (l->signal.standing) return GE_SYNC_DRAWING;
         if (ge_signal_handler_running() || s_ge_masked_list == l) {
             if (ge_signal_old_suspend()) return GE_LIST_SYNC_PAUSED;
-            if (!l->stall_addr || ((l->current_pc ^ l->stall_addr) & 0x0fffffffu))
-                return GE_SYNC_DRAWING;
+            if (!ge_at_stall(l)) return GE_SYNC_DRAWING;
         }
         return GE_LIST_SYNC_STALLED;
     case GE_LIST_PAUSED: return GE_LIST_SYNC_PAUSED;
@@ -1368,6 +1382,8 @@ static uint32_t h_GeDrawSync(CpuState *s) {
         }
         if (mode == 1u) {
             if (head < 0) return 0u;
+            if (s_ge_masked_list == &s_ge_lists[head] && !ge_at_stall(s_ge_masked_list))
+                return GE_SYNC_DRAWING;
             return s_ge_lists[head].status == GE_LIST_PAUSED ? GE_DRAW_SYNC_PAUSED : GE_DRAW_SYNC_STALLED;
         }
         if (head < 0) break;
