@@ -1341,41 +1341,31 @@ class ShowcaseRuntimeOnlyPackageTests(unittest.TestCase):
             self.assertEqual(outside.read_bytes(), b"keep")
 
 
-class PrivateViewTests(unittest.TestCase):
-    """Where an ordinary program may not hide the system's SDL3, only a GitHub job does it as root (#5731)."""
+@unittest.skipUnless(ON_LINUX, "ldd resolves Linux programs")
+@unittest.skipUnless(HAS_GCC, "TOOLCHAIN_MISSING: no gcc on PATH to link the run-path fixtures")
+class OwnRunPathTests(unittest.TestCase):
+    """SDL3 counts as found only where the program's own run path leads to it, never in a system copy (#306).
 
-    def _unresolved(self, github: str) -> tuple[list[list[str]], list[str] | None]:
-        """The commands run when the first way is refused, and what came of it (None: refused)."""
-        calls: list[list[str]] = []
+    Failing before: the system's copies were hidden in a private mount namespace, which the self-hosted pool's
+    containers refuse, so the relocation check was skipped and failed every full run there (#6424)."""
 
-        def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-            calls.append(command)
-            if command[0] == "sudo":
-                return subprocess.CompletedProcess(command, 0, "libSDL3.so.0 => not found\n", "")
-            return subprocess.CompletedProcess(
-                command, 1, "", "unshare: write failed /proc/self/uid_map: Operation not permitted")
-
-        with (mock.patch.object(showcase, "system_library_files", return_value=[]),
-              mock.patch.object(showcase.subprocess, "run", side_effect=run),
-              mock.patch.object(showcase.os, "getuid", return_value=1001, create=True),
-              mock.patch.object(showcase.os, "getgid", return_value=1002, create=True),
-              mock.patch.dict(os.environ, {"GITHUB_ACTIONS": github})):
-            try:
-                return calls, showcase.unresolved_libraries(Path("demo"))
-            except showcase.ShowcaseError:
-                return calls, None
-
-    def test_a_github_job_makes_the_view_as_root_and_looks_as_itself(self) -> None:
-        calls, found = self._unresolved("true")
-        self.assertEqual(found, ["libSDL3.so.0 => not found"])
-        self.assertEqual([call[0] for call in calls], ["unshare", "sudo"])
-        self.assertEqual(calls[1][1], "-n", "it never asks for a password")
-        self.assertIn("setpriv --reuid=1001 --regid=1002 --clear-groups", calls[1])
-
-    def test_nothing_else_uses_root(self) -> None:
-        calls, found = self._unresolved("")
-        self.assertIsNone(found)
-        self.assertEqual([call[0] for call in calls], ["unshare"])
+    def test_a_system_copy_does_not_count_as_found(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp).resolve()
+            lost = _sdl_probe(directory, "lost")
+            system = directory / "stub" / "libSDL3.so.0"
+            from_system = _sdl_probe(directory, "from-system", f"-Wl,-rpath,{system.parent}")
+            beside = _sdl_probe(directory, "beside", "-Wl,-rpath,$ORIGIN/bin")
+            (directory / "bin").mkdir()
+            shutil.copy2(system, directory / "bin")
+            copies = [*showcase.system_library_files("libSDL3.so"), system]
+            with mock.patch.object(showcase, "system_library_files", return_value=copies):
+                self.assertEqual(showcase.unresolved_libraries(beside), [])
+                for probe, said in ((lost, "libSDL3.so.0 => "), (from_system, f"libSDL3.so.0 => {system}")):
+                    with self.subTest(probe=probe.name):
+                        found = showcase.unresolved_libraries(probe)
+                        self.assertEqual(len(found), 1, found)
+                        self.assertIn(said, found[0])
 
 
 @unittest.skipUnless(ON_LINUX, "the relocation check runs a Linux install")
@@ -1434,17 +1424,13 @@ class ShowcaseRelocationTests(unittest.TestCase):
                     (package_dir / "package.json").read_text(encoding="utf-8"))["executable"]["path"])
             self.assertEqual(showcase.audit_run_paths(executables), [])
             # The player folder holds the SDL3 library (the install's bin/, where a Windows
-            # install holds SDL3.dll). With every system copy hidden, each demo finds it
-            # through its own run path, from the moved folder, with no wrapper.
+            # install holds SDL3.dll). Each demo finds it there through its own run path, from
+            # the moved folder, with no wrapper, and not in a system copy.
             copies = showcase.system_library_files("libSDL3.so")
             self.assertTrue(copies, "no system SDL3 to copy beside the player")
             shutil.copy2(copies[0], moved.parent / "libSDL3.so.0")
             for executable in executables:
-                try:
-                    unresolved = showcase.unresolved_libraries(executable)
-                except showcase.ShowcaseError as exc:
-                    self.skipTest(str(exc))
-                self.assertEqual(unresolved, [], executable.name)
+                self.assertEqual(showcase.unresolved_libraries(executable), [], executable.name)
             # A change to a file the manifest lists is still refused after the move.
             victim = executables[0]
             original = victim.read_bytes()

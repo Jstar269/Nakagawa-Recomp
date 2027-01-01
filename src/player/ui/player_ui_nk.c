@@ -191,6 +191,9 @@ typedef struct {
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     SDL_AtomicInt asked;  /* it asked whether to go on: it is in the old folder */
     bool asked_reported;
+    bool again;              /* the page had a list before this one */
+    bool waits_reported;
+    SDL_AtomicInt question;  /* the page has asked something since (player_ui_saves_list_hold) */
 #endif
     PlayerBringInLook offer;
     PlayerSavesWatch room_watch;
@@ -4068,6 +4071,9 @@ typedef struct PlayerUiRemoveSizes {
     PlayerApp *app;   /* a copy for the worker */
     int index;
     PlayerRemovalPlan plan;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    SDL_AtomicInt shown;   /* the dialog is drawn without the sizes */
+#endif
 } PlayerUiRemoveSizes;
 
 static bool player_ui_remove_sizes_stopped(void *ctx) {
@@ -4078,8 +4084,12 @@ static int SDLCALL player_ui_remove_sizes_worker(void *userdata) {
     PlayerUiRemoveSizes *job = (PlayerUiRemoveSizes *)userdata;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     const char *hold = getenv("NK_UI_TEST_REMOVE_MEASURE_HOLD_MS");
-    const uint64_t held_until = SDL_GetTicks() + (hold ? strtoul(hold, NULL, 10) : 0u);
-    while (SDL_GetTicks() < held_until && !SDL_GetAtomicInt(&job->cancel)) SDL_Delay(1u);
+    /* A time, or "shown": until the dialog is there, however long a busy computer takes to draw it. A
+       launcher that waits for the sizes before it draws gets them after 15 s, and the test says so. */
+    const bool shown = hold && strcmp(hold, "shown") == 0;
+    const uint64_t held_until = SDL_GetTicks() + (shown ? 15000u : hold ? strtoul(hold, NULL, 10) : 0u);
+    while (SDL_GetTicks() < held_until && !(shown && SDL_GetAtomicInt(&job->shown)) &&
+           !SDL_GetAtomicInt(&job->cancel)) SDL_Delay(1u);
 #endif
     (void)player_app_measure_game_removal(job->app, job->index, &job->plan,
                                           player_ui_remove_sizes_stopped, job);
@@ -4648,6 +4658,29 @@ static void player_ui_saves_read_hold(PlayerUiSavesReadJob *job, const char *nam
     const uint64_t end = SDL_GetTicks() + strtoul(hold, NULL, 10);
     while (SDL_GetTicks() < end && !SDL_GetAtomicInt(&job->cancel)) SDL_Delay(1u);
 }
+
+static bool player_ui_saves_list_held_for_question(void) {
+    const char *hold = getenv("NK_UI_TEST_SAVES_LIST_HOLD_MS");
+    return hold != NULL && strcmp(hold, "question") == 0;
+}
+
+/* "question" in place of a time: a list that is read again comes while a question is up, however slow the
+   frames are. Leaving the page ends the hold too, so a script that asks nothing doesn't hang. */
+static void player_ui_saves_list_hold(PlayerUiSavesReadJob *job) {
+    if (!player_ui_saves_list_held_for_question()) {
+        player_ui_saves_read_hold(job, "NK_UI_TEST_SAVES_LIST_HOLD_MS");
+        return;
+    }
+    while (job->again && !SDL_GetAtomicInt(&job->question) && !SDL_GetAtomicInt(&job->cancel)) SDL_Delay(1u);
+}
+
+bool player_ui_nk_test_saves_list_late(const PlayerUiNk *player) {
+    const PlayerUiSavesReadJob *job = player ? player->saves_read_job : NULL;
+    if (!job || !job->list || job->taken || !player_ui_saves_list_held_for_question()) return false;
+    const bool asks = player->saves_ask != PLAYER_UI_SAVES_ASK_NONE;
+    /* A list that is read waits for the answer. One that is not waits for the question, unless it is the first. */
+    return SDL_GetAtomicInt(&((PlayerUiSavesReadJob *)job)->listed) ? !asks : asks || !job->again;
+}
 #endif
 
 /* On the worker: whether to stop, asked before each entry and each block of a file. */
@@ -4671,7 +4704,7 @@ static int SDLCALL player_ui_saves_read_worker(void *userdata) {
     PlayerUiSavesReadJob *job = (PlayerUiSavesReadJob *)userdata;
     if (job->list) {
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
-        player_ui_saves_read_hold(job, "NK_UI_TEST_SAVES_LIST_HOLD_MS");
+        player_ui_saves_list_hold(job);
 #endif
         player_saves_page_run(&job->page);
         SDL_SetAtomicInt(&job->listed, 1);
@@ -4716,6 +4749,15 @@ static void player_ui_saves_refocus(PlayerUiNk *player, NkUiId first) {
 /* Takes the list the worker has read. Not while a question is up: its row would be another backup. */
 static void player_ui_saves_list_take(PlayerUiNk *player, PlayerApp *app) {
     PlayerUiSavesReadJob *job = player->saves_read_job;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (job && player->saves_ask != PLAYER_UI_SAVES_ASK_NONE) {
+        SDL_SetAtomicInt(&job->question, 1);
+        if (job->list && !job->taken && SDL_GetAtomicInt(&job->listed) && !job->waits_reported) {
+            job->waits_reported = true;
+            printf("[PLAYER_UI_TEST] saves_list waits for the answer\n");
+        }
+    }
+#endif
     if (!job || !job->list || job->taken || !SDL_GetAtomicInt(&job->listed)) return;
     const int index = player_ui_saves_page_game(player, app);
     const bool page = index >= 0 && strcmp(app->games[index].disc_id, job->page.disc_id) == 0;
@@ -4767,6 +4809,9 @@ static void player_ui_saves_read_start(PlayerUiNk *player, PlayerApp *app) {
     job->list = list;
     job->look = look;
     job->room = room;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    job->again = player->saves_listed;
+#endif
     (void)snprintf(job->disc_id, sizeof(job->disc_id), "%s", app->games[index].disc_id);
     if (!list && !look && !room) {
         free(job);
@@ -5395,6 +5440,10 @@ void player_ui_nk_update_saves_job(PlayerUiNk *player, PlayerApp *app) {
 
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
 bool player_ui_nk_saves_job_runs(const PlayerUiNk *player) { return player && player->saves_job; }
+
+bool player_ui_nk_test_saves_held(const PlayerUiNk *player) {
+    return player && player->saves_job && player->saves_job->held_reported;
+}
 #endif
 
 bool player_ui_nk_close_saves_job(PlayerUiNk *player, PlayerApp *app, uint32_t wait_ms) {
@@ -9430,6 +9479,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.items = player->remove_items;
             model.item_count = player->remove_item_count;
             model.measuring = player->remove_sizes != NULL;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+            if (player->remove_sizes) SDL_SetAtomicInt(&player->remove_sizes->shown, 1);
+#endif
             model.sizes_unknown = !model.measuring && !player->remove_sized;
             model.has_saves = player->remove_plan.has_saves;
             model.saves_bytes = player->remove_plan.saves_bytes;

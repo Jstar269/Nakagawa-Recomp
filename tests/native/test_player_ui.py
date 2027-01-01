@@ -6218,7 +6218,8 @@ class NativePlayerUiTests(unittest.TestCase):
         refuses for a folder being listed."""
         run = self.run_player(
             "build-cache", ("WAIT_ONLY_MS=200", "WAIT_LAID_OUT=5000", "KEY_TAB", "KEY_TAB", "KEY_TAB",
-                            "WAIT_ONLY_MS=1300", "KEY_RETURN", "WAIT_MS=300"),
+                            # Not WAIT_MS: it would wait for the next measurement, which is held too.
+                            "WAIT_ONLY_MS=1300", "KEY_RETURN", "WAIT_ONLY_MS=300"),
             env_extra={"NK_UI_TEST_STORAGE_WORKER_DELAY_MS": "20000"},
         )
         stdout = str(run["stdout"])
@@ -7367,6 +7368,9 @@ class NativePlayerUiTests(unittest.TestCase):
     CONFIRM_BRING_IN = ("WAIT_MS=500", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300",
                         "KEY_RETURN", "WAIT_MS=200", "KEY_RIGHT", "WAIT_MS=200", "KEY_RETURN")
 
+    # The copy stands at its first block, however long a slow disk takes to get there.
+    SAVES_COPY_HELD = "WAIT_SAVES_COPY=20000"
+
     def bring_in_run(self, hold_ms: int, *events: str) -> dict[str, object]:
         """Bring in on a drive that holds the copy for hold_ms at its first block."""
         run = self.next_ui_run(
@@ -7409,7 +7413,7 @@ class NativePlayerUiTests(unittest.TestCase):
         for key in ("KEY_RETURN", "KEY_ESCAPE", "PAD_EAST"):
             with self.subTest(key=key):
                 started = time.monotonic()
-                run = self.bring_in_run(60000, "WAIT_ONLY_MS=300", key, "WAIT_MS=600")
+                run = self.bring_in_run(60000, self.SAVES_COPY_HELD, key, "WAIT_MS=600")
                 self.assertLess(time.monotonic() - started, 40.0)
                 self.assertIn("SAVES_BRING_IN BRING_IN_STOPPED: Canceled. Nothing was changed.",
                               str(run["stderr"]))
@@ -7422,7 +7426,7 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_closing_during_the_copy_of_an_older_save_leaves_nothing_of_it(self) -> None:
         """Closing stops the copy at its next block instead of waiting for its end."""
         started = time.monotonic()
-        run = self.bring_in_run(60000, "WAIT_ONLY_MS=300")
+        run = self.bring_in_run(60000, self.SAVES_COPY_HELD)
         self.assertLess(time.monotonic() - started, 40.0)
         self.assertIn("SAVES_BRING_IN BRING_IN_STOPPED", str(run["stderr"]))
         self.assertNotIn("Closing without waiting for the copy", str(run["stderr"]))
@@ -7432,9 +7436,11 @@ class NativePlayerUiTests(unittest.TestCase):
 
     READING_SAVES = "Reading the save folder. Choose Back to cancel."
 
-    def saves_list_run(self, hold_ms: int, *events: str,
+    def saves_list_run(self, hold_ms: int | str, *events: str,
                        list_wait_ms: int | None = None) -> tuple[str, list[str], dict[str, object]]:
-        """The Saves page of a game with a save and a backup, on a drive that takes hold_ms to list them."""
+        """The Saves page of a game with a save and a backup, on a drive that takes hold_ms to list them.
+
+        With hold_ms="question" a list that is read again comes once the page asks something."""
         unit = "TEST00005/PSP/SAVEDATA/TEST00005_SLOT"
         backup = io.BytesIO()
         with zipfile.ZipFile(backup, "w") as archive:
@@ -7558,8 +7564,9 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_a_list_that_comes_during_a_question_waits_for_the_answer(self) -> None:
         """After a backup the list is read again. A question about a row stays about that backup."""
         stdout, texts, _ = self.saves_list_run(
-            700, "WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN",
-            "WAIT_MS=1200", "KEY_ESCAPE", "WAIT_MS=300")
+            "question", "WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN",
+            "WAIT_MS=500", "KEY_ESCAPE", "WAIT_MS=300")
+        self.assertIn("saves_list waits for the answer", stdout)
         asked = [text for text in texts if "Restore the backup from" in text]
         self.assertGreaterEqual(len(asked), 2, stdout)
         for text in asked:
@@ -7674,8 +7681,8 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_cancel_back_and_closing_stop_the_work_on_the_saves(self) -> None:
         for kind in ("back up", "restore", "add"):
-            for events in (("WAIT_ONLY_MS=300", "KEY_RETURN", "WAIT_MS=600"),
-                           ("WAIT_ONLY_MS=300", "KEY_ESCAPE", "WAIT_MS=600"), ("WAIT_ONLY_MS=300",)):
+            for events in ((self.SAVES_COPY_HELD, "KEY_RETURN", "WAIT_MS=600"),
+                           (self.SAVES_COPY_HELD, "KEY_ESCAPE", "WAIT_MS=600"), (self.SAVES_COPY_HELD,)):
                 with self.subTest(kind=kind, events=events):
                     started = time.monotonic()
                     run = self.saves_work_run(kind, 60000, *events)
@@ -7693,7 +7700,7 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_closing_lets_go_of_the_picked_folder_after_the_copy_has_ended(self) -> None:
         """Android deletes its copy of the picked folder once the launcher lets go of it. Failing before:
         a quit let go first and told the copy to stop afterwards, which could add what was left."""
-        stdout = str(self.saves_work_run("add", 60000, "WAIT_ONLY_MS=300", "QUIT")["stdout"])
+        stdout = str(self.saves_work_run("add", 60000, self.SAVES_COPY_HELD, "QUIT")["stdout"])
         copying = stdout.partition("[PLAYER_UI_TEST] saves copying")[2]
         self.assertIn("[PLAYER_UI_TEST] save_folder released copying=0", copying)
         self.assertNotIn("save_folder released copying=1", copying)
@@ -7920,7 +7927,7 @@ class NativePlayerUiTests(unittest.TestCase):
         run = self.next_ui_run(
             "library", self.OPEN_GAME_AND_GO_DOWN + ("PAD_DPAD_DOWN",) * 5 +
             ("WAIT_MS=200", "PAD_RIGHT_Y=-100", "WAIT_MS=1500", "PAD_RIGHT_Y=0", "WAIT_MS=200",
-             "PAD_DPAD_DOWN", "WAIT_MS=200"), library_titles=3)
+             "PAD_DPAD_DOWN", "WAIT_MS=200"), library_titles=3, env_extra=self.STEADY_CLOCK)
         states = self.title_scroll_states(run)
         top = max(i for i, (offset, title, _) in enumerate(states) if title and offset == 0)
         self.assertNotEqual(states[top][2], states[0][2], states)
@@ -8183,6 +8190,10 @@ class NativePlayerUiTests(unittest.TestCase):
     # From Resolution, Down passes VSync, fullscreen, scaling, Play mode, Auto save backups, Performance
     # mode, Pause in background and Game language before entering the button row at Third-party notices.
     TO_SETTINGS_BUTTONS = ("KEY_DOWN",) * 9
+
+    # The launcher's clock moves 50 ms a frame, and a WAIT_MS lasts as many frames as it takes. So a held key or
+    # stick repeats equally often, however long a busy computer takes to draw a frame.
+    STEADY_CLOCK = {"NK_UI_TEST_CLOCK_STEP_MS": "50"}
 
     def focus_trail(self, run: dict[str, object]) -> list[str]:
         """The controls the next UI focused, with repeats collapsed."""
@@ -14099,7 +14110,7 @@ class NativePlayerUiTests(unittest.TestCase):
         }
         for name, steps in waits.items():
             with self.subTest(name):
-                run = self.next_ui_run("controller", ("WAIT_MS=100", *connect, *steps))
+                run = self.next_ui_run("controller", ("WAIT_MS=100", *connect, *steps), env_extra=self.STEADY_CLOCK)
                 frames = run["frames"]
                 assert isinstance(frames, list)
                 waiting = [i for i, frame in enumerate(frames)
@@ -14116,7 +14127,7 @@ class NativePlayerUiTests(unittest.TestCase):
             "controller", ("WAIT_MS=100", *connect, "PAD_SOUTH", "WAIT_MS=100", "PAD_LEFT_Y=100",
                            "WAIT_MS=100", "PAD_NORTH", "WAIT_MS=100", "PAD_LEFT_Y=0",
                            "WAIT_MS=50", "PAD_LEFT_Y=100", "WAIT_MS=50", "PAD_LEFT_Y=0",
-                           "WAIT_MS=100"))
+                           "WAIT_MS=100"), env_extra=self.STEADY_CLOCK)
         self.assertEqual(self.focus_trail(again), [focus["select"], focus["start"]])
 
     def test_next_ui_calibration_reads_the_chosen_stick_and_keeps_the_focus(self) -> None:
@@ -15325,9 +15336,8 @@ class NativePlayerUiTests(unittest.TestCase):
                    **kwargs: object) -> dict[str, object]:
         env = {"NK_UI_TEST_LOCAL_TIME": local_time}
         if steady_clock:
-            # The code's keys arrive one a frame and must come within 1.5 s of each other: 50 ms
-            # a frame, however long a busy computer takes to draw one.
-            env["NK_UI_TEST_CLOCK_STEP_MS"] = "50"
+            # The code's keys arrive one a frame and must come within 1.5 s of each other.
+            env.update(self.STEADY_CLOCK)
         if motion:
             env["NK_UI_TEST_MOTION"] = "1"
             kwargs.setdefault("settings", dict(self.SECRET_MOTION))
@@ -15418,16 +15428,16 @@ class NativePlayerUiTests(unittest.TestCase):
         """#5916: with Reduce motion on, Love All opens at its top and stands still, from the code
         and from About. Down held scrolls it step by step. Failing before: it opened at its end,
         where Back is, and a held Down jumped there."""
-        still = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + ("WAIT_MS=400",))
+        still = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + ("WAIT_MS=400",), steady_clock=True)
         self.assertEqual([offset for offset, _ in self.credits_offsets(still)], [0])
         about = self.next_ui_run(
             "library", ("WAIT_MS=100", "MOUSE_ON=" + str(0x0F02), "MOUSE_DOWN", "MOUSE_UP",
                         "WAIT_MS=200", "MOUSE_ON=" + str(0x3002), "MOUSE_DOWN", "MOUSE_UP",
-                        "WAIT_MS=300"), settings={"theme_unlocks": ["wave"]})
+                        "WAIT_MS=300"), settings={"theme_unlocks": ["wave"]}, env_extra=self.STEADY_CLOCK)
         self.assertEqual(self.screens(about)[-1][1], self.LOVE_ALL_ROUTE)
         self.assertEqual([offset for offset, _ in self.credits_offsets(about)], [0])
         held = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + (
-            "WAIT_MS=200", "KEY_DOWN_HOLD", "WAIT_MS=800", "KEY_DOWN_UP", "WAIT_MS=200"))
+            "WAIT_MS=200", "KEY_DOWN_HOLD", "WAIT_MS=800", "KEY_DOWN_UP", "WAIT_MS=200"), steady_clock=True)
         offsets = self.credits_offsets(held)
         self.assertGreater(len(offsets), 3, offsets)
         self.assertEqual({offset % 72 for offset, _ in offsets}, {0}, "whole steps")
@@ -19472,7 +19482,7 @@ class NativePlayerUiTests(unittest.TestCase):
         its buttons work meanwhile. Failing-before: the sizes were added up before the dialog
         opened, on the thread that draws."""
         saves = {"TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": b"x" * 2048}
-        for hold, sized in (("60000", False), ("300", True)):
+        for hold, sized in (("60000", False), ("shown", True)):
             with self.subTest(hold=hold):
                 started = time.monotonic()
                 run = self.next_ui_run(

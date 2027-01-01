@@ -2916,6 +2916,8 @@ bool player_ui_nk_test_laid_out(const PlayerUiNk *player);
 bool player_ui_nk_test_finals_ready(const PlayerUiNk *player);
 /* Whether a disc's icon, picture or cover is still to be read. */
 bool player_ui_nk_test_art_busy(const PlayerUiNk *player);
+/* NK_UI_TEST_SAVES_LIST_HOLD_MS=question: a saves list that the script isn't holding hasn't reached the page yet. */
+bool player_ui_nk_test_saves_list_late(const PlayerUiNk *player);
 /* Test only: how many SDL render device resets the next UI's backend has taken
    (NkUiSdlrStats.device_resets), -1 without a backend. */
 int player_ui_nk_test_device_resets(const PlayerUiNk *player);
@@ -2985,6 +2987,8 @@ void player_ui_nk_update_saves_job(PlayerUiNk *player, PlayerApp *app);
 bool player_ui_nk_close_saves_job(PlayerUiNk *player, PlayerApp *app, uint32_t wait_ms);
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
 bool player_ui_nk_saves_job_runs(const PlayerUiNk *player);
+/* Whether NK_UI_TEST_SAVES_HOLD_MS has stopped that copy at its first block. */
+bool player_ui_nk_test_saves_held(const PlayerUiNk *player);
 #endif
 /* True when neither the launcher music, an open game page's clip nor the UI sounds
    hold an audio stream and no worker is decoding a track or clip: a game may start.
