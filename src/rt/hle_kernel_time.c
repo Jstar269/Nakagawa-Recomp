@@ -109,6 +109,7 @@ static uint32_t h_CreateVTimer(CpuState *s) {
     }
     memset(t, 0, sizeof *t);
     t->used = 1;
+    s_vtimer_live++;
     t->uid = sr_alloc_uid();
     (void)guest_cstr(A0, t->name, sizeof(t->name));
     return t->uid;
@@ -145,6 +146,7 @@ static uint32_t h_DeleteVTimer(CpuState *s) {
     VTimer *t = vtimer_lookup(A0);
     if (!t) return VTIMER_BAD_ID;
     memset(t, 0, sizeof *t);
+    s_vtimer_live--;
     return 0;
 }
 

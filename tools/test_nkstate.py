@@ -441,7 +441,8 @@ class WalkedVariableTests(unittest.TestCase):
     #: doubtful ones in their source, not each one. A new variable belongs in a walk, or here, or in
     #: DIRECT_HOST_ONLY.
     NOT_HELD: dict[str, str] = {
-        "rebuilt from loaded descriptors and the VRAM dirtiness flags": "s_io_async_pending g_sr_vram_read_pending",
+        "rebuilt from loaded descriptors, the VRAM dirtiness flags and the loaded VTimers": (
+            "s_io_async_pending g_sr_vram_read_pending s_vtimer_live"),
         "the scheduler resumes outside a thread": "s_cur",
         "lengths of the configured route and the executable's fixed variable tables": (
             "s_route_nsteps s_route_legacy_nseg s_var_fixed_table_count"),

@@ -3788,6 +3788,7 @@ uint32_t s_vcount_fwd;  /* mirror of s_vcount for clock/input timing (set in sr_
 uint32_t sr_audio_vbl(void) { return s_vcount_fwd; }
 
 VTimer s_vtimers[VTIMER_MAX];
+unsigned s_vtimer_live;     /* timers in use: the deadline scan ends at the last one, not at the table's end */
 
 VTimer *vtimer_lookup(uint32_t uid) {
     for (int i = 0; i < VTIMER_MAX; i++)
@@ -3807,9 +3808,12 @@ static uint64_t vtimer_handler_deadline(const VTimer *t) {
     return left > UINT64_MAX - t->started_us ? UINT64_MAX : t->started_us + left;
 }
 
+/* The scheduler asks at every time slice, so a program without a VTimer must not pay for the table. */
 static uint64_t vtimer_next_deadline_us(void) {
     uint64_t next = UINT64_MAX;
-    for (int i = 0; i < VTIMER_MAX; i++) {
+    for (unsigned i = 0, left = s_vtimer_live; left && i < VTIMER_MAX; i++) {
+        if (!s_vtimers[i].used) continue;
+        left--;
         uint64_t d = vtimer_handler_deadline(&s_vtimers[i]);
         if (d < next) next = d;
     }
@@ -3904,10 +3908,14 @@ static void vtimer_service_one(uint32_t only) {
 
 /* Direct save states (state_direct.h). No handler runs at a save point (sched_state_quiet). */
 void hle_vtimer_state_walk(SrStateIo *io) {
+    unsigned live = 0u;
     SR_STATE_FIELD(io, s_vtimers);
-    for (int i = 0; i < VTIMER_MAX && !io->failed; i++)
+    for (int i = 0; i < VTIMER_MAX && !io->failed; i++) {
+        live += s_vtimers[i].used != 0;
         if (memchr(s_vtimers[i].name, 0, sizeof s_vtimers[i].name) == NULL)
             sr_state_fail(io, "a VTimer's name does not end");
+    }
+    if (!io->failed) s_vtimer_live = live;
 }
 
 /* The console's time zone and daylight-saving setting (#1382). It is a console setting, never the

@@ -2260,6 +2260,7 @@ void sr_hle_loadexec_reset_guest_state(void) {
     }
     memset(s_msg_pipes, 0, sizeof s_msg_pipes);
     memset(s_vtimers, 0, sizeof s_vtimers);
+    s_vtimer_live = 0u;
     s_vtimer_in_handler = 0u;
     hle_sync_reset();
     mbx_table_reset();

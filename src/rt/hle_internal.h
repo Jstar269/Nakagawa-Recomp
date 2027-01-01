@@ -1532,6 +1532,7 @@ int sr_thread_dispatch_callback_uid(uint32_t thread_uid, CpuState *cpu, uint32_t
 int hle_dispatch_guest_scoped(CpuState *s, uint32_t fn, const char *owner, uint32_t *fatal_target);
 extern uint32_t s_vcount_fwd;
 extern VTimer s_vtimers[VTIMER_MAX];
+extern unsigned s_vtimer_live;
 VTimer *vtimer_lookup(uint32_t uid);
 extern uint32_t s_vtimer_in_handler;
 uint32_t io_guest_path(uint32_t guest_addr, char *out, size_t capacity);

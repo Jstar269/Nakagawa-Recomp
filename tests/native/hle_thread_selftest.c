@@ -109792,6 +109792,36 @@ static void test_vtimer_handler_runs_at_its_schedule_and_reschedules(void) {
     s_pace_on = saved_pace;
 }
 
+/* #6277: the deadline scan stops after s_vtimer_live timers, at once when there is none, so every way
+ * in and out of the table keeps the count. Too low, a handler never runs; too high, every time slice of
+ * a program without timers reads the whole table. */
+extern unsigned s_vtimer_live;
+static void test_vtimer_live_count(void) {
+    int saved_pace = s_pace_on;
+    vth_fixture();
+    const unsigned before = s_vtimer_live;
+    const uint32_t gone = vt_create_named("gone"), vt = vt_create_named("kept");
+    expect(s_vtimer_live == before + 2u && vt_call(NID_VT_DELETE, gone, 0u) == 0u &&
+               vt_call(NID_VT_DELETE, gone, 0u) == VT_BAD_ID_ERR && s_vtimer_live == before + 1u,
+           "a create and a delete change the count of VTimers, a refused delete doesn't");
+    expect(vt_call(NID_VT_START, vt, 0u) == 0u && vth_set(vt, 400u, VTH_ENTRY, 0u) == 0u, "arm the one left");
+    SrStateIo saved = {0};
+    hle_vtimer_state_walk(&saved);
+    expect(!saved.failed && vt_call(NID_VT_DELETE, vt, 0u) == 0u && s_vtimer_live == before,
+           "save it, then delete it");
+    SrStateIo loaded = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+    hle_vtimer_state_walk(&loaded);
+    vth_run_until(2000400u);
+    expect(!loaded.failed && s_vtimer_live == before + 1u && s_vth_calls == 1u && s_vth_uid[0] == vt,
+           "a VTimer from a loaded state counts and its handler runs");
+    free(saved.out);
+    sr_hle_loadexec_reset_guest_state();
+    expect(s_vtimer_live == 0u && sched_vtimer_next_deadline() == SCHED_WAIT_FOREVER,
+           "the next program starts with no VTimer");
+    s_cur = -1;
+    s_pace_on = saved_pace;
+}
+
 /* settime.expected "While scheduled": a handler due at 20000 on a timer set to 20000 1 ms after
  * Start does not run inside the Set; it runs on the next pass, and its 100000 return moves the
  * schedule to 120000. */
@@ -117270,6 +117300,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_vtimer_lifecycle();
         test_vtimer_measured_limits_and_base();
         test_vtimer_full_due_list();
+        test_vtimer_live_count();
         test_vtimer_time_wide_and_setters();
         test_vtimer_set_time_while_scheduled();
         test_vtimer_handler_registration_and_errors();
@@ -117782,6 +117813,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_vtimer_lifecycle();
     test_vtimer_measured_limits_and_base();
     test_vtimer_full_due_list();
+    test_vtimer_live_count();
     test_vtimer_time_wide_and_setters();
     test_vtimer_set_time_while_scheduled();
     test_vtimer_handler_registration_and_errors();
