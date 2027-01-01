@@ -224,7 +224,7 @@ class FormatTests(unittest.TestCase):
 class CLoaderParityTests(unittest.TestCase):
     """The C loader names the same reasons and models the same regions."""
 
-    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    @unittest.skipUnless(shutil.which("gcc"), "TOOLCHAIN_MISSING: needs gcc")
     def test_extended_profile_refuses_legacy_format(self):
         # NKSNAP01 has no memory profile. Even an empty block list is incompatible.
         with tempfile.TemporaryDirectory() as tmp:
