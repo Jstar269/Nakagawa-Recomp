@@ -440,25 +440,30 @@ of 3.2 GB together took 7 minutes against v0.1.0's APK, 10 against its Linux arc
 with up to 3 GB of memory.
 Inputs with much uncompressed simple data take longer: 64 MB of masks against 64 MB of masks took two minutes.
 
-These bytes do not count, because unrelated files share them. A run is reported when 64 bytes in a row are left
-outside them, or when one of the two rules for simple data below reports it:
+A shared run of at least 64 bytes containing public data passes only if complete values from
+`_public_tables` in `tools/stage_install.py` cover it from end to end. Each library string counts separately,
+with its terminating zero and padding to four bytes. The ten AES tables and the 40 bytes of round constants
+also count separately. A shared fragment, even one extra byte beside a whole value, can therefore give a
+false alarm. Add a value only when the scan has reported it and a public source defines every byte.
 
-- a 32-byte stretch of filler: fewer than 8 different byte values, 24 or more zeros, a pattern that repeats every 16
-  bytes or less, or bytes or whole 16-, 32- or 64-bit numbers with one constant step;
-- the public tables that `_public_tables` in `tools/stage_install.py` lists with their sources, such as the CRC-32
-  and Deflate tables of zlib, the constants of SHA-256 and the powers of ten. Add one there only when the scan has
-  reported it and a public source defines every byte of it.
+There is no allowance for missing bytes. Depending on alignment, up to 13 leading bytes of dtoa's powers
+of ten used to disappear because the first block looked like filler. The scan now looks up such blocks too.
+Filler cannot take a byte beside the low-bit masks or the 8-bit digits of 2/pi.
+
+For other runs the scan reports 64 consecutive bytes outside filler, or a hit under either rule below.
+A 32-byte block counts as filler if it has fewer than 8 different byte values, at least 24 zeros, a pattern
+that repeats every 16 bytes or less, or bytes or whole 16-, 32- or 64-bit numbers with one constant step.
 
 Simple data, such as a picture with a few palette entries, a mask or a table of small numbers, can be filler in every
 32-byte stretch. The second rule judges a long shared run as a whole. It leaves out only the patterns of 16 bytes or
-less, the constant steps and the public tables, and compresses the rest with deflate. A run of 1,024 bytes or more is
+less and the constant steps, and compresses the rest with deflate. A run of 1,024 bytes or more is
 always reported when that rest needs 200 bytes or more and no left-out part is longer than 448 bytes. A run under
 512 bytes, or one whose rest needs less than 128 bytes, is not reported by this rule. A run between those limits may
 be.
 
 The third rule is for pictures and maps of flat areas, in which nearly everything is left out. It takes all runs of
 512 bytes or more in one package file that the other rules do not report, and judges them together. Each is written
-as an outline: the rest, and the first 16 bytes and the length of every left-out part that is no public table. Runs
+as an outline: the rest, and the first 16 bytes and the length of every left-out part. Runs
 with the same outline count once. The runs are reported when they have 4,096 bytes or more and their outlines need
 400 bytes or more after deflate. A left-out part of up to 4,000 bytes stays inside a run of 8 KiB or more, and one of
 up to 32,000 bytes inside a run of 64 KiB or more. A longer one may divide the run.

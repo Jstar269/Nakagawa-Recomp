@@ -7364,6 +7364,20 @@ def _non_code_summary(image, non_code, non_code_words, spans):
         f"(no relocation evidence; first reserved word: {evidence})\n")
 
 
+def capture_instruction(pc, word, branch=None, options=None):
+    """Check a recorded instruction with the emitter, including delay-slot restrictions."""
+    try:
+        if branch is not None:
+            _delay_slot_word_lines(pc, word, branch, options=options)
+        elif is_cond_branch(word):
+            cond_expr(word)
+        elif not is_control(word):
+            normal_line(pc, word, options=options)
+    except Unsupported:
+        return False
+    return True
+
+
 def translate_runtime_module(index, module_path, profile=None, cfg_gate=False, shared=False,
                              entry_hints=None, data=None, name=None, entries=None,
                              options=None):
@@ -7436,7 +7450,8 @@ def translate_runtime_module(index, module_path, profile=None, cfg_gate=False, s
         # (discovery["non_code"]); their addresses stay dispatch boundaries below.
         analyzed, _ = analyze(elf, cfg_gate=cfg_gate,
                               entry_hints=entry_hints if overlay else None,
-                              mixed_code_data=fixed_overlay, report=discovery, entries=entries)
+                              mixed_code_data=fixed_overlay, report=discovery, entries=entries,
+                              capture_check=lambda pc, w, branch: capture_instruction(pc, w, branch, options))
     except ImportTableError as exc:
         sys.stderr.write(f"codegen: {format_boundary(exc, module_path)}\n")
         return 1
@@ -7789,9 +7804,7 @@ def translate_captures(images, first_index=0, **kwargs):
                 break
         else:
             pairs.append((image, module))
-    # Where several could bind, the runtime takes the one registered first: the one that holds most
-    # code, and what a shorter capture proves alone after every whole image.
-    pairs.sort(key=lambda pair: -sum(end - start for start, end in pair[1].spans))
+    # Only the runtime knows which images are resident. It checks coverage before replacing one.
     partial = []
     for image, module in pairs:
         for part in code_capture.partial_images(image, module.spans):

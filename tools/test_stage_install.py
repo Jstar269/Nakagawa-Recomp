@@ -3321,6 +3321,83 @@ class OriginalBytesTests(unittest.TestCase):
                     for own in (table + self.disc_bytes[501:573], self.disc_bytes[429:501] + table):
                         self._assert_found(self._package(self.own[:300 + lead] + own), self.disc)
 
+    def test_only_whole_public_values_are_exempt(self):
+        own = bytes((3*i*i + 47*i + 97) % 251 for i in range(64))
+        for name, table in stage_install._public_tables().items():
+            mid = len(table) // 2
+            cases = {
+                "before": own + table,
+                "after": table + own,
+                "both": own[:32] + table + own[32:],
+                "changed": table[:mid] + bytes([table[mid] ^ 1]) + table[mid + 1:],
+                "longer": table + b"x",
+                "cut": table[:-1],
+                "fragment": own[:32] + table[:32],
+            }
+            if "inflate.c" in name or name.startswith(("AES Te", "AES Td")):
+                # #6372 review. The first byte continues the table at zlib
+                # offset 57 or Te0 offset 296, leaving only 63 bytes.
+                cases["continued"] = table[:table.index(own[:1], 32)] + own
+            for case, run in cases.items():
+                if len(run) >= 64:
+                    with self.subTest(name=name, case=case):
+                        self.disc.write_bytes(run)
+                        self._assert_found(self._package(run), self.disc)
+
+    def test_each_linked_text_needs_its_end_and_padding(self):
+        for name, group in stage_install._library_texts().items():
+            texts = [t + bytes(4 - len(t) % 4) for t in group.split(b"\0") if t]
+            for i, text in enumerate(texts):
+                with self.subTest(name=name, text=text):
+                    subset = b"".join(texts[:i] + texts[i + 1:])
+                    if len(subset) >= 64:
+                        self.disc.write_bytes(subset)
+                        self.assertEqual(self._scan(self._package(subset), self.disc), 2)
+                    bare = text.rstrip(b"\0")
+                    for edit in (bare, text[:-1], text + b"\0", bare + b"x\0", text[:-1] + b"x"):
+                        run = b"".join(texts[:i] + [edit] + texts[i + 1:])
+                        self.disc.write_bytes(run)
+                        self._assert_found(self._package(run), self.disc)
+
+    def test_filler_cannot_cut_the_start_of_a_table(self):
+        # dtoa.c, tens. At some alignments the first block has fewer than
+        # eight values. The former scan lost up to 13 bytes at this end.
+        table, = (v for k, v in stage_install._public_tables().items() if "dtoa.c, tens" in k)
+        for lead in range(32):
+            with self.subTest(lead=lead):
+                self.disc.write_bytes(table)
+                self.assertEqual(self._scan(self._package(self.own[:lead] + table), self.disc), 2)
+                self._assert_found(self._package(self.own[:lead] + table[1:]), self.disc)
+
+    def test_aes_with_its_round_constants(self):
+        # #6372 reported all 10,280 bytes, including rcon in nk_psp_aes.c.
+        source = (TOOLS.parent / "src/core/nk_psp_aes.c").read_text(encoding="utf-8")
+        printed = source.split("rcon[] = {")[1].split("};")[0]
+        words = [int(w, 16) for w in re.findall(r"0x[0-9a-fA-F]{8}", printed)]
+        layout = b"".join(stage_install._aes_tables().values()) + struct.pack("<10I", *words)
+        self.disc.write_bytes(layout)
+        self.assertEqual(self._scan(self._package(layout), self.disc), 2)
+        for run in (layout[:-1], layout[:-1] + b"x", layout + b"x"):
+            self.disc.write_bytes(run)
+            self._assert_found(self._package(run), self.disc)
+
+    def test_newlib_numbers_in_full(self):
+        # Newlib mprec.c (tinytens, bigtens, tens) and ef_rem_pio2.c
+        # (two_over_pi), blobs 1f534b068e38 and f1191d09f828 in mirror/newlib-cygwin.
+        powers = (1e-16, 1e-32, 1e-64, 1e-128, 1e-256, 1e16, 1e32, 1e64, 1e128, 1e256,
+                  1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12,
+                  1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22, 1e23, 1e24)
+        digits = bytes.fromhex(
+            "A2F9836E4E441529FC2757D1F534DDC0DB6295993C439041FE5163ABDEBBC561B7246E3A"
+            "424DD2E006492EEA09D1921CFE1DEB1CB129A73EE88235F52EBB4484E99C7026B45F7E41"
+            "3991D639835339F49C845F8BBDF9283B1FF897FFDE05980FEF2F118B5A0A6D1F6D367ECF"
+            "27CB09B74F463F669E5FEA2D7527BAC7EBE5F17B3D0739F78A5292EA6BFB5FB11F8D5D08"
+            "56033046FC7B6BABF0CFBC209AF4361DA9E391615EE61B086599855F14A068408DFFD880"
+            "4D73273106061556CA73A8C960E27BC08C6B")
+        tables = stage_install._public_tables()
+        self.assertIn(struct.pack("<35d", *powers), tables.values())
+        self.assertIn(struct.pack("<198I", *digits), tables.values())
+
     def test_the_public_tables_match_their_sources(self):
         # First and last words as the named sources print them.
         words = {
@@ -3373,7 +3450,7 @@ class OriginalBytesTests(unittest.TestCase):
             "00f9e0a8d0a09aee", "0270bff41cb170c3", "4cf8dc711cd3210d", "c40a9a77ee05e10a", "0f4764044bf2e91e",
             "a9bec6bc6dbfe7e4", "62e6f13b53d67fdd", "663c46f42434e8ef", "9e20fa9f578e4437", "a376766054f7ba10",
             "555a5cf4dd430d6c", "ec3438eea867cafc", "1aef2c040b32bf51", "6aac5c2fe5275f44", "2eecc4b8a1581693",
-            "8bfd3517a9123f38", "82b863ee154fb4a7", "6e497ba9d0086c60",
+            "e47588a34ad373c5", "8bfd3517a9123f38", "82b863ee154fb4a7", "6e497ba9d0086c60",
         )
         found = {label: hashlib.sha256(table).hexdigest()[:16]
                  for label, table in stage_install._public_tables().items()}
@@ -3584,7 +3661,8 @@ class OriginalBytesTests(unittest.TestCase):
         self._assert_simple_data_found(spans)
         table = b"".join(bytes([value]) * 64 for value in range(12, 16))
         blocks = frozenset(table[at:at + 32] for at in range(len(table) - 31))
-        with mock.patch.object(stage_install, "_public_blocks", lambda: blocks):
+        with (mock.patch.object(stage_install, "_public_blocks", lambda: blocks),
+              mock.patch.object(stage_install, "_public_values", lambda: re.compile(re.escape(table)))):
             self._assert_simple_data_found(spans)
 
     def test_an_8_bit_picture_of_one_colour_spans_is_found(self):

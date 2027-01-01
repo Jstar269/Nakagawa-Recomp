@@ -727,10 +727,11 @@ Captures that overlap and agree byte for byte become one image. Each image is tr
 Learn from play also check captures within a slot, or within a gap between loaded segments when
 traced code in the main program calls or jumps into the capture. A gap never widens a recording.
 Direct targets and table entries beside a known function need a complete short return, or a stack frame
-that is released on every path the recording holds and a return address that only a call or a load from
-the frame writes. That is a check of the recorded words, not proof that the game calls the function. A
-lone pointer proves nothing, and neither does one beside a target the build refuses. The build
-reports how many functions it translated. Overlapping recordings there can join despite changed
+that is released on every recorded return path. The build checks the frame and the table's known
+function with the instruction emitter, including delay slots. It accepts a load into `$ra` only from
+an aligned word inside the frame where the straight-line prologue already saved `$ra`. These checks
+cannot establish that the game calls the function. A lone pointer or a neighbour whose instructions
+the emitter refuses gives no evidence. Overlapping recordings can join despite changed
 data if they agree on every shared code word and the result translates exactly the same bodies.
 
 The translation's identity is the words it
@@ -741,7 +742,9 @@ writes a capture of the new bytes. Captures of the same address with different c
 images, and they swap as memory changes. A captured target the build cannot translate is named
 (`captured target 0x... has no translation`), and a call to it still stops by name. A capture whose window ends before all of its image's code also
 keeps a translation of its own, because nothing shows that the rest was in memory with it. The
-runtime uses that one while only its own code is there.
+runtime uses that one while only its own code is there. Captures with disjoint instruction spans
+can run together, even across gaps. A resident capture gives way only if the new one can bind and
+covers all its instruction spans and callable entries.
 
 A capture holds bytes of your own game: keep the folder with the title's other private files. The
 repository ignores `*.nkcap`, and a capture is never committed or published.

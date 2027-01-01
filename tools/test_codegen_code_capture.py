@@ -551,11 +551,7 @@ int main(void) {
     def test_the_capture_that_proves_most_code_runs(self):
         # Two captures disagree about EXTRA and prove nothing of it. The third has a table that does, so
         # its translation covers all that the first one covers, and more.
-        from test_miss_seeds import RUNTIME_SOURCES
-
         extra, table = DATA + 16, DATA + 64
-        subprocess.run([sys.executable, "tools/title_runtime_config.py",
-                        "--output", str(self.root / "sr_title_config.h")], cwd=ROOT, check=True)
         self.piece_main(slots=(WINDOW,))
         words = {extra: 0x03E00008, extra + 4: 0x24020001}
         main, _, _ = self.build_pieces(capture(words), capture(words | {extra + 4: 0x24020002}),
@@ -583,6 +579,56 @@ int main(void) {
     return 0;
 }
 """
+        self.run_pieces(driver)
+
+    def test_a_routine_in_a_gap_stays_callable(self):
+        # #6296 and docs/ARCHITECTURE.md, Current execution contract. The two
+        # recordings disagree on data. Neither proves the other's code.
+        extra, leaf = DATA + 16, DATA + 96
+        self.piece_main(slots=(WINDOW,))
+        first = capture({extra: 0x03E00008, extra + 4: 0x24020007}, target=extra)
+        second = capture({DATA: 1, TARGET + 8: 0x0C000000 | (leaf >> 2),
+                          leaf: ROUTINE[LEAF], leaf + 4: 0x03E00008})
+        main, _, _ = self.build_pieces(first, second)
+        self.assertEqual(main.count("sr_module_code_register("), 2)
+        self.run_pieces(f"#define EXTRA 0x{extra:08x}u\n#define FAR_LEAF 0x{leaf:08x}u" + r"""
+#define main capture_selftest_main
+#include "tests/native/code_capture_selftest.c"
+#undef main
+void sr_main_module_register(const SrMainModuleRecord *record) { (void)record; }
+void sr_register_all(void);
+int main(void) {
+    guest_setup();
+    sr_register_all();
+    MEM_W32(EXTRA + 4u, 0x24020007u);
+    install_routine(LEAF_ADDIU, 1u);
+    MEM_W32(CAPTURE_TARGET + 8u, 0x0c000000u | (FAR_LEAF >> 2));
+    MEM_W32(FAR_LEAF + 4u, 0x03e00008u);
+    /* A, both, A, B, both. The gap must work in either binding order. */
+    for (unsigned i = 0; i < 5; i++) {
+        MEM_W32(EXTRA, i == 3 ? 0u : 0x03e00008u);
+        MEM_W32(FAR_LEAF, i == 0 || i == 2 ? 0u : LEAF_ADDIU);
+        sr_module_code_sync_overlays(0u, 0xffffffffu);
+        if (i != 3) {
+            Call a = call_at(EXTRA);
+            if (a.result < 0 || a.v0 != 7u) return 10 + i;
+        }
+        if (i != 0 && i != 2) {
+            Call b = call_routine();
+            if (b.result < 0 || b.v0 != 0x35u) return 20 + i;
+        }
+        if (i == 1) sr_stale_register_word(EXTRA, 0x03e00008u);
+        if (i == 2 && !sr_stale_entry_count()) return 30;
+    }
+    return 0;
+}
+""")
+
+    def run_pieces(self, driver):
+        from test_miss_seeds import RUNTIME_SOURCES
+
+        subprocess.run([sys.executable, "tools/title_runtime_config.py",
+                        "--output", str(self.root / "sr_title_config.h")], cwd=ROOT, check=True)
         exe = self.root / "run.exe"
         build = subprocess.run(
             ["gcc", "-O0", "-DSR_PUBLIC_SAFE", "-DSR_FLIGHT_RECORDER_LINKED",
@@ -609,6 +655,10 @@ int main(void) {
                              ("no return", {addr + 12: 0}), ("branch out", {addr + 4: 0x10800010}),
                              ("jump in slot", {addr + 4: 0x10800001, addr + 8: 0x03E00008}),
                              ("reserved in slot", {addr + 4: 0x10800001, addr + 8: 0x68000000}),
+                             ("unsaved return", {addr + 4: 0x8FBF0000}),
+                             ("wrong save", {addr + 4: 0xAFBF0004, addr + 8: 0x8FBF0000}),
+                             ("outside frame", {addr + 4: 0xAFBF7FFC, addr + 8: 0x8FBF7FFC}),
+                             ("save after load", {addr + 4: 0x8FBF0000, addr + 8: 0xAFBF0000}),
                              ("lost return", {addr + 4: 0x241F0000}),
                              ("lost return in slot", {addr + 4: 0x10800001, addr + 8: 0x241F0000}),
                              ("return from elsewhere", {addr + 4: 0x8C9F0000})):
@@ -667,10 +717,15 @@ int main(void) {
                             ("unaligned", {table + 4: leaf + 1}), ("no return", {leaf: 0}),
                             ("reserved", {leaf + 4: 0x68000000}), ("jump", {leaf + 4: 0x03E00008}),
                             ("refused neighbour", {TARGET: 0x68000000}),
+                            ("neighbour refused by emitter", {TARGET: 0x40000008}),
+                            ("call refused by emitter", {TARGET + 8: 0x40000008}),
+                            ("slot refused by emitter", {TARGET + 12: 0x40000008}),
                             ("neighbour refused later", {TARGET + 4: 0x68000000}),
                             ("release", {leaf + 4: 0x27BD0010})):
             with self.subTest(case=case):
-                _, chunks, _ = self.build_pieces(capture(good | fault))
+                _, chunks, err = self.build_pieces(capture(good | fault))
+                if "by emitter" in case:
+                    self.assertIn(f"captured target 0x{TARGET:08x} has no translation", err)
                 self.assertEqual(f"void m0_{leaf:08x}(" in chunks, not fault)
 
     def test_paired_table_checks_both_zero_words(self):

@@ -330,6 +330,11 @@ class SaveStateWiringTest(unittest.TestCase):
         for number, command, linked in links:
             self.assertIn("src/rt/nkstate.c", linked, f"mk/selftests.mk:{number}: {command[:160]}")
 
+    def test_direct_pad_uses_the_version_checked_before_restore(self) -> None:
+        direct = (ROOT / "src/rt/state_direct.c").read_text(encoding="utf-8")
+        self.assertIn('{"CTRL", "pad", NKSTATE_CTRL_VERSION, walk_save, walk_load, &s_ctrl_walk}', direct)
+        self.assertIn("#define NKSTATE_CTRL_VERSION 2u", NKSTATE_H)
+
     def test_the_state_segment_is_pinned(self) -> None:
         self.assertIn('#define NKSTATE_RPLY_TAG "RPLY"', self.REPLAY_H)
         self.assertIn("#define NKSTATE_RPLY_VERSION 1u", self.REPLAY_H)

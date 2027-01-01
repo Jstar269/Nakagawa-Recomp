@@ -339,6 +339,56 @@ static int run_bound(const char *folder) {
         CHECK(miss.result == SR_GUEST_INTERP_NOT_EXECUTABLE && !s_code_capture_last[0],
               "a gap in the program stops without a capture");
         sr_module_code_unbind(&program);
+
+        /* Equal spans do not prove an entry. Keep the leaf callable. */
+        SrModuleCode part = *capture;
+        part.name = "code_capture_part";
+        part.nfuncs = 1u;
+        sr_module_code_reset();
+        sr_module_code_register(&part);
+        sr_module_code_register(capture);
+        CHECK(sr_module_code_bind(capture, 0u, NULL) == SR_MODULE_BIND_OK, "bind both entries");
+        CHECK(sr_module_code_sync_overlays(0u, 0xffffffffu) == 0u &&
+                  sr_module_code_lookup(CAPTURE_LEAF, NULL) != NULL,
+              "the other translation has no leaf entry");
+        sr_module_code_unbind(capture);
+        CHECK(sr_module_code_bind(&part, 0u, NULL) == SR_MODULE_BIND_OK, "bind only the first entry");
+        CHECK(sr_module_code_sync_overlays(0u, 0xffffffffu) == 2u &&
+                  sr_module_code_lookup(CAPTURE_LEAF, NULL) != NULL,
+              "the same spans with a new entry must replace the old binding");
+        sr_module_code_reset();
+
+        /* An extra entry cannot pay for missing code in the gap. */
+        SrModuleSpan wider[] = {{CAPTURE_TARGET, CAPTURE_LEAF + 12u}};
+        SrModuleCode wide = part;
+        wide.name = "code_capture_wide";
+        wide.spans = wider;
+        wide.nspans = 1u;
+        wide.overlay_check_len = 0u;
+        sr_module_code_register(capture);
+        sr_module_code_register(&wide);
+        CHECK(sr_module_code_bind(&wide, 0u, NULL) == SR_MODULE_BIND_OK, "bind the wider span");
+        CHECK(sr_module_code_sync_overlays(0u, 0xffffffffu) == 0u &&
+                  sr_module_code_fetch_authority(CAPTURE_GAP) == 1, "the gap lost its translation");
+        sr_module_code_reset();
+
+        /* The program blocks the replacement at the leaf. Even a failed
+         * attempt must leave the first entry bound throughout the sync. */
+        part.nspans = 1u;
+        part.link_high = part.spans[0].end;
+        part.overlay_check_len = 0u;
+        program.link_low = CAPTURE_LEAF;
+        program.spans++;
+        program.nspans = 1u;
+        program.funcs++;
+        program.nfuncs = 1u;
+        sr_module_code_register(capture);
+        sr_module_code_register(&part);
+        CHECK(sr_module_code_bind(&part, 0u, NULL) == SR_MODULE_BIND_OK, "bind the first entry");
+        CHECK(sr_module_code_bind(&program, 0u, NULL) == SR_MODULE_BIND_OK, "bind the leaf");
+        CHECK(sr_module_code_sync_overlays(0u, 0xffffffffu) == 0u &&
+                  sr_module_code_is_bound(&part, NULL), "a failed bind lost the first entry");
+        sr_module_code_reset();
     } else {
         CHECK(0, "expected a bound capture");
     }
