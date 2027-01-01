@@ -3321,7 +3321,7 @@ class OriginalBytesTests(unittest.TestCase):
                     for own in (table + self.disc_bytes[501:573], self.disc_bytes[429:501] + table):
                         self._assert_found(self._package(self.own[:300 + lead] + own), self.disc)
 
-    def test_only_whole_public_values_are_exempt(self):
+    def test_a_games_bytes_around_public_data_are_found(self):
         own = bytes((3*i*i + 47*i + 97) % 251 for i in range(64))
         for name, table in stage_install._public_tables().items():
             mid = len(table) // 2
@@ -3329,10 +3329,9 @@ class OriginalBytesTests(unittest.TestCase):
                 "before": own + table,
                 "after": table + own,
                 "both": own[:32] + table + own[32:],
-                "changed": table[:mid] + bytes([table[mid] ^ 1]) + table[mid + 1:],
-                "longer": table + b"x",
-                "cut": table[:-1],
-                "fragment": own[:32] + table[:32],
+                "inside": table[:mid] + own[:34] + table[mid:],  # its first byte may continue a table by chance
+                "in three pieces": own[:11] + table + own[11:22] + table + own[22:33],
+                "beside a fragment": own[:32] + table[:32],
             }
             if "inflate.c" in name or name.startswith(("AES Te", "AES Td")):
                 # #6372 review. The first byte continues the table at zlib
@@ -3344,30 +3343,50 @@ class OriginalBytesTests(unittest.TestCase):
                         self.disc.write_bytes(run)
                         self._assert_found(self._package(run), self.disc)
 
-    def test_each_linked_text_needs_its_end_and_padding(self):
+    def test_public_data_with_a_few_shared_bytes_beside_it_is_public(self):
+        """Every program built with a library holds its tables and texts, and the next bytes are often the same
+        by chance: v0.1.0's packages share up to five with discs that have nothing else of theirs (#6372)."""
+        for name, table in stage_install._public_tables().items():
+            mid = len(table) // 2
+            runs = {
+                "cut at both ends": table[1:-1],
+                "the next number": table + b"\1\0",
+                "padding around it": bytes(4) + table + bytes(1),
+                "long padding around it": bytes(700) + table + bytes(700),
+            }
+            if len(table) >= 128:  # a shorter one has no 32 whole bytes on both sides
+                runs["one byte changed"] = table[:mid] + bytes([table[mid] ^ 1]) + table[mid + 1:]
+            for case, run in runs.items():
+                if len(run) >= 64:
+                    with self.subTest(name=name, case=case):
+                        self.disc.write_bytes(run)
+                        self.assertEqual(self._scan(self._package(run), self.disc), 2)
+
+    def test_a_linker_may_drop_or_reorder_a_librarys_texts(self):
         for name, group in stage_install._library_texts().items():
             texts = [t + bytes(4 - len(t) % 4) for t in group.split(b"\0") if t]
-            for i, text in enumerate(texts):
-                with self.subTest(name=name, text=text):
-                    subset = b"".join(texts[:i] + texts[i + 1:])
-                    if len(subset) >= 64:
-                        self.disc.write_bytes(subset)
-                        self.assertEqual(self._scan(self._package(subset), self.disc), 2)
-                    bare = text.rstrip(b"\0")
-                    for edit in (bare, text[:-1], text + b"\0", bare + b"x\0", text[:-1] + b"x"):
-                        run = b"".join(texts[:i] + [edit] + texts[i + 1:])
+            with self.subTest(name=name):
+                for run in [b"".join(reversed(texts)), *(b"".join(texts[:i] + texts[i + 1:]) for i in range(len(texts)))]:
+                    if len(run) >= 64:
                         self.disc.write_bytes(run)
-                        self._assert_found(self._package(run), self.disc)
+                        self.assertEqual(self._scan(self._package(run), self.disc), 2)
+                # A text that is not the library's own, among them.
+                other = b"Player 2 wins the match in Nagasaki!"
+                run = b"".join([*texts[:2], other, *texts[2:]])
+                self.disc.write_bytes(run)
+                self._assert_found(self._package(run), self.disc)
 
     def test_filler_cannot_cut_the_start_of_a_table(self):
         # dtoa.c, tens. At some alignments the first block has fewer than
         # eight values. The former scan lost up to 13 bytes at this end.
+        own = bytes((3*i*i + 47*i + 97) % 251 for i in range(32))
         table, = (v for k, v in stage_install._public_tables().items() if "dtoa.c, tens" in k)
         for lead in range(32):
             with self.subTest(lead=lead):
                 self.disc.write_bytes(table)
                 self.assertEqual(self._scan(self._package(self.own[:lead] + table), self.disc), 2)
-                self._assert_found(self._package(self.own[:lead] + table[1:]), self.disc)
+                self.disc.write_bytes(own + table)
+                self._assert_found(self._package(self.own[:lead] + own + table), self.disc)
 
     def test_aes_with_its_round_constants(self):
         # #6372 reported all 10,280 bytes, including rcon in nk_psp_aes.c.
@@ -3377,9 +3396,9 @@ class OriginalBytesTests(unittest.TestCase):
         layout = b"".join(stage_install._aes_tables().values()) + struct.pack("<10I", *words)
         self.disc.write_bytes(layout)
         self.assertEqual(self._scan(self._package(layout), self.disc), 2)
-        for run in (layout[:-1], layout[:-1] + b"x", layout + b"x"):
-            self.disc.write_bytes(run)
-            self._assert_found(self._package(run), self.disc)
+        run = layout[:-20] + bytes((3*i*i + 47*i + 97) % 251 for i in range(32)) + layout[-20:]
+        self.disc.write_bytes(run)
+        self._assert_found(self._package(run), self.disc)
 
     def test_newlib_numbers_in_full(self):
         # Newlib mprec.c (tinytens, bigtens, tens) and ef_rem_pio2.c

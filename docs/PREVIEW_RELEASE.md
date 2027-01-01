@@ -440,14 +440,15 @@ of 3.2 GB together took 7 minutes against v0.1.0's APK, 10 against its Linux arc
 with up to 3 GB of memory.
 Inputs with much uncompressed simple data take longer: 64 MB of masks against 64 MB of masks took two minutes.
 
-A shared run of at least 64 bytes containing public data passes only if complete values from
-`_public_tables` in `tools/stage_install.py` cover it from end to end. Each library string counts separately,
-with its terminating zero and padding to four bytes. The ten AES tables and the 40 bytes of round constants
-also count separately. A shared fragment, even one extra byte beside a whole value, can therefore give a
-false alarm. Add a value only when the scan has reported it and a public source defines every byte.
+Programs built with the same library share its tables and texts. `_public_tables` in `tools/stage_install.py`
+lists those that a public source defines byte for byte. In a shared run of at least 64 bytes the scan sets aside
+every whole value of that list and every 32 bytes in a row from one of its tables, and joins what is left.
+From 32 bytes in a row outside filler the package is refused, so a table between two pieces hides neither.
+Fewer are no finding: two files often share the next number or a few bytes of padding beside a table. Add a
+value only when the scan has reported it and a public source defines every byte.
 
-There is no allowance for missing bytes. Depending on alignment, up to 13 leading bytes of dtoa's powers
-of ten used to disappear because the first block looked like filler. The scan now looks up such blocks too.
+Depending on alignment, up to 13 leading bytes of dtoa's powers of ten used to disappear, because the first
+block looked like filler. The scan now looks up such blocks too.
 Filler cannot take a byte beside the low-bit masks or the 8-bit digits of 2/pi.
 
 For other runs the scan reports 64 consecutive bytes outside filler, or a hit under either rule below.

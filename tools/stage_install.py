@@ -1638,7 +1638,7 @@ def _public_values() -> re.Pattern[bytes]:
 
 @functools.cache
 def _public_blocks() -> frozenset[bytes]:
-    """Search for these blocks even when they look like filler. They grant no exemption."""
+    """Every 32 bytes in a row of the public tables. The scan looks for them even when they look like filler."""
     return frozenset(table[at:at + _ORIGINAL_BLOCK] for table in _public_tables().values()
                      for at in range(len(table) - _ORIGINAL_BLOCK + 1))
 
@@ -1681,28 +1681,35 @@ def _is_common(block: bytes) -> bool:
     return _is_filler(block) or block.count(0) >= 24 or _has_constant_step(block)
 
 
+def _own_bytes(run: bytes) -> bytes:
+    """What a shared run holds beside public data, joined: neither part of a whole public value nor of 32
+    bytes in a row from a public table. A linker keeps any part of a group of texts, and two files often
+    share a few bytes of padding beside a table. Flat and stepped blocks stay, for the rules about those."""
+    public = bytearray(len(run))
+    for match in _public_values().finditer(run):
+        public[match.start():match.end()] = b"\1" * (match.end() - match.start())
+    for at in range(len(run) - _ORIGINAL_BLOCK + 1):
+        block = run[at:at + _ORIGINAL_BLOCK]
+        if block in _public_blocks() and not _is_regular(block):
+            public[at:at + _ORIGINAL_BLOCK] = b"\1" * _ORIGINAL_BLOCK
+    return bytes(itertools.compress(run, (not known for known in public)))
+
+
 def _holds_original_run(run: bytes) -> bool:
-    """A shared run with public data must consist entirely of reviewed values.
-    Otherwise apply the ordinary filler rule. A public fragment cannot hide in filler."""
+    """Whether a shared run is a piece of an original: ``ORIGINAL_RUN_BYTES`` in a row outside its common
+    stretches. Beside public data half as many are enough, with the pieces on both sides of it joined, so
+    that a table or a text between two pieces hides neither."""
     if len(run) < ORIGINAL_RUN_BYTES:
         return False
-    end = 0
-    for match in _public_values().finditer(run):
-        if match.start() != end:
-            return True
-        end = match.end()
-    if end:
-        return end != len(run)
+    own = _own_bytes(run)
+    limit = ORIGINAL_RUN_BYTES if len(own) == len(run) else _ORIGINAL_BLOCK
     start = 0
-    for at in range(len(run) - _ORIGINAL_BLOCK + 1):
-        if at - start >= ORIGINAL_RUN_BYTES:
+    for at in range(len(own) - _ORIGINAL_BLOCK + 1):
+        if at - start >= limit:
             return True  # no later stretch reaches back to the bytes before ``at``
-        block = run[at:at + _ORIGINAL_BLOCK]
-        if block in _public_blocks():
-            return True
-        if _is_common(block):
+        if _is_common(own[at:at + _ORIGINAL_BLOCK]):
             start = at + _ORIGINAL_BLOCK
-    return len(run) - start >= ORIGINAL_RUN_BYTES
+    return len(own) - start >= limit
 
 
 def _long_run_outline(run: bytes) -> bytes | None:
@@ -2069,8 +2076,8 @@ def _group_runs(group: list[tuple[str, bytes, int]],
             content = data[run.offset:run.offset + run.length]
             if _holds_original_run(content):
                 runs.append(run)
-            elif run.length >= _ORIGINAL_LONG_WINDOW and not _public_values().match(content):
-                outline = _long_run_outline(content)
+            elif len(own := _own_bytes(content)) >= _ORIGINAL_LONG_WINDOW:
+                outline = _long_run_outline(own)
                 if outline is None:
                     runs.append(run)
                 else:
@@ -2084,8 +2091,8 @@ def scan_original_bytes(package: Path, originals: list[tuple[int, Path]]) -> int
     """Refuse ``package`` when a file in it holds a run of an original's bytes; return the files scanned.
 
     ``originals`` comes from ``original_input_files``. Every shared run of ``ORIGINAL_RUN_BYTES`` or more
-    is checked against complete public values (``_holds_original_run``). Other runs count when that
-    many bytes in a row are left outside filler and constant steps (``_is_common``). A
+    counts when that many bytes in a row are left outside filler and constant steps (``_is_common``).
+    Beside public data (``_public_tables``) 32 bytes are enough (``_holds_original_run``). A
     long shared stretch also counts as a whole, however few byte values it has (``_long_run_outline``),
     and simple stretches of one file count together (``_say_enough_together``). A file is compared as the
     package stores it: what a compressed or encrypted file inside the package holds is not seen. The two
