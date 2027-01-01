@@ -1134,88 +1134,6 @@ static bool stage_record_identity(const PlayerStageTitleRequest *request, int64_
     return true;
 }
 
-/* Bind the record to every name and byte setup leaves behind. Sort the hashes
- * because the host may list the same folder in a different order next time. */
-typedef struct {
-    char path[PLAYER_STAGE_PATH_MAX];
-    size_t root, used, count, capacity;
-    uint8_t (*entries)[32];
-    bool failed;
-} StageFiles;
-
-static int stage_hash_order(const void *a, const void *b) {
-    return memcmp(a, b, 32);
-}
-
-static bool stage_files_entry(const char *name, bool dir, void *ctx);
-
-static bool stage_files_walk(StageFiles *files) {
-    size_t skipped = 0;
-    return nk_platform_list_dir_counted(files->path, stage_files_entry, files, &skipped) &&
-           !skipped && !files->failed;
-}
-
-static bool stage_files_entry(const char *name, bool dir, void *ctx) {
-    StageFiles *files = ctx;
-    size_t start = files->used;
-    if (dir && start == files->root && strcmp(name, "memstick") == 0) return true;
-    if (strlen(name) + 2 > sizeof(files->path) - start) goto fail;
-    files->path[start] = '/';
-    strcpy(files->path + start + 1, name);
-    files->used += 1 + strlen(name);
-    const char *relative = files->path + files->root + 1;
-    if (dir || strcmp(relative, PLAYER_STAGE_RECORD_RELATIVE) != 0) {
-        NkSha256 hash;
-        nk_sha256_init(&hash);
-        nk_sha256_update(&hash, (const uint8_t *)relative, strlen(relative) + 1);
-        if (dir) {
-            if (!stage_files_walk(files)) goto fail;
-        } else {
-            char identity[NK_DISC_IDENTITY_CHARS + 1];
-            if (!nk_disc_file_identity(files->path, NULL, identity, NULL, NULL)) goto fail;
-            nk_sha256_update(&hash, (const uint8_t *)identity, strlen(identity));
-        }
-        if (files->count == files->capacity) {
-            size_t capacity = files->capacity ? files->capacity * 2 : 64;
-            if (capacity > SIZE_MAX / sizeof(*files->entries)) goto fail;
-            void *entries = realloc(files->entries, capacity * sizeof(*files->entries));
-            if (!entries) goto fail;
-            files->entries = entries;
-            files->capacity = capacity;
-        }
-        nk_sha256_finish(&hash, files->entries[files->count++]);
-    }
-    files->used = start;
-    files->path[start] = '\0';
-    return true;
-fail:
-    files->failed = true;
-    return false;
-}
-
-static bool stage_files_hash(const char *tree, const char *record, char hex[65], bool *empty) {
-    StageFiles files = {0};
-    files.root = files.used = strlen(tree);
-    if (files.root >= sizeof(files.path)) return false;
-    strcpy(files.path, tree);
-    bool ok = stage_files_walk(&files);
-    if (ok) {
-        NkSha256 hash;
-        uint8_t digest[32];
-        nk_sha256_init(&hash);
-        nk_sha256_update(&hash, (const uint8_t *)record, strlen(record));
-        if (files.count) {
-            qsort(files.entries, files.count, sizeof(*files.entries), stage_hash_order);
-            nk_sha256_update(&hash, (const uint8_t *)files.entries, files.count * sizeof(*files.entries));
-        }
-        nk_sha256_finish(&hash, digest);
-        nk_hex_encode(digest, sizeof(digest), hex);
-        if (empty) *empty = files.count == 0;
-    }
-    free(files.entries);
-    return ok;
-}
-
 static bool stage_record_write(const char *tree, const char *identity,
                                const PlayerStageSummary *summary) {
     char record_path[PLAYER_STAGE_PATH_MAX];
@@ -1224,17 +1142,14 @@ static bool stage_record_write(const char *tree, const char *identity,
                           PLAYER_STAGE_RECORD_RELATIVE) ||
         !stage_title_join(record_dir, sizeof(record_dir), tree, "EXTRACTED") ||
         !nk_platform_mkdir_p_private(record_dir)) return false;
-    char record[PLAYER_STAGE_RECORD_MAX_BYTES], hex[65];
-    int length = snprintf(record, sizeof(record), "%sassets=%lu\naudio=%lu\nvisual=%lu\nlayout=%lu\n",
-                          identity, (unsigned long)summary->extracted_asset_count,
-                          (unsigned long)summary->extracted_audio_count,
-                          (unsigned long)summary->extracted_visual_count,
-                          (unsigned long)summary->extracted_layout_count);
-    if (length < 0 || (size_t)length >= sizeof(record) ||
-        !stage_files_hash(tree, record, hex, NULL)) return false;
-    FILE *file = nk_platform_fopen_private(record_path, "wbx");
+    FILE *file = nk_platform_fopen_private(record_path, "wb");
     if (!file) return false;
-    bool okay = fprintf(file, "%sfiles=%s\n", record, hex) > 0;
+    bool okay = fputs(identity, file) >= 0 &&
+                fprintf(file, "assets=%lu\naudio=%lu\nvisual=%lu\nlayout=%lu\n",
+                        (unsigned long)summary->extracted_asset_count,
+                        (unsigned long)summary->extracted_audio_count,
+                        (unsigned long)summary->extracted_visual_count,
+                        (unsigned long)summary->extracted_layout_count) > 0;
     if (fclose(file) != 0) okay = false;
     if (!okay) nk_remove_utf8(record_path);
     return okay;
@@ -1263,13 +1178,12 @@ static bool stage_record_read(const char *tree,
     char record_path[PLAYER_STAGE_PATH_MAX];
     if (!stage_title_join(record_path, sizeof(record_path), tree,
                           PLAYER_STAGE_RECORD_RELATIVE)) return false;
-    FILE *file = nk_platform_open_regular_file(record_path);
+    FILE *file = nk_fopen_utf8(record_path, "rb");
     if (!file) return false;
     size_t length = fread(contents, 1, PLAYER_STAGE_RECORD_MAX_BYTES + 1u, file);
     bool read_failed = ferror(file) != 0;
     fclose(file);
-    if (read_failed || length > PLAYER_STAGE_RECORD_MAX_BYTES ||
-        memchr(contents, 0, length)) return false;
+    if (read_failed || length > PLAYER_STAGE_RECORD_MAX_BYTES) return false;
     contents[length] = '\0';
     return true;
 }
@@ -1301,8 +1215,8 @@ bool player_stage_tree_is_of(const char *prepared_root, const char *disc_id,
 
 /* A tree is reused only when its record names this exact disc, revision,
  * image size and write time, data root and loose-content roots. A tree staged
- * without a record cannot be reused. A record without a write time is one
- * an older version wrote: undated_identity
+ * by an older build (no record) or for a different revision is replaced. A
+ * record without a write time is one an older version wrote: undated_identity
  * is this disc's without it, and such a tree is still reused. */
 static bool stage_record_matches(const char *tree, const char *identity,
                                  const char *undated_identity, PlayerStageSummary *summary) {
@@ -1320,9 +1234,7 @@ static bool stage_record_matches(const char *tree, const char *identity,
         !stage_record_parse_count(&cursor, "audio=", &parsed.extracted_audio_count) ||
         !stage_record_parse_count(&cursor, "visual=", &parsed.extracted_visual_count) ||
         !stage_record_parse_count(&cursor, "layout=", &parsed.extracted_layout_count) ||
-        (*cursor && (strncmp(cursor, "files=", 6) != 0 ||
-                     strspn(cursor + 6, "0123456789abcdef") != 64 ||
-                     strcmp(cursor + 70, "\n") != 0))) {
+        *cursor != '\0') {
         return false;
     }
     if (summary) *summary = parsed;
@@ -1390,36 +1302,88 @@ static bool stage_move_saves(const char *from, const char *to) {
            stage_rename_directory(old_stick, new_stick);
 }
 
-/* Older records give counts and roots, not the names of the files. They
- * still allow reuse, but cannot authorize deleting anything. */
-static bool stage_can_replace(const char *tree, const char *iso_path) {
+static bool stage_same_bytes(const char *first, const char *second) {
+    FILE *a = nk_fopen_utf8(first, "rb"), *b = nk_fopen_utf8(second, "rb");
+    bool same = a && b;
+    while (same) {
+        unsigned char left[16384], right[sizeof(left)];
+        const size_t got = fread(left, 1, sizeof(left), a);
+        same = got == fread(right, 1, sizeof(right), b) && memcmp(left, right, got) == 0 &&
+               !ferror(a) && !ferror(b);
+        if (got < sizeof(left)) break;
+    }
+    if (a) fclose(a);
+    if (b) fclose(b);
+    return same;
+}
+
+/* Whether every file in an old tree is in the new one too, with the same bytes. */
+typedef struct {
+    char from[PLAYER_STAGE_PATH_MAX], to[PLAYER_STAGE_PATH_MAX];
+    size_t from_root, from_used, to_used;
+    bool same;
+} StageCompare;
+
+static bool stage_compare_entry(const char *name, bool dir, void *ctx);
+
+static void stage_compare_folder(StageCompare *compare) {
+    size_t skipped = 0;
+    if (!nk_platform_list_dir_counted(compare->from, stage_compare_entry, compare, &skipped) || skipped)
+        compare->same = false;
+}
+
+static bool stage_compare_entry(const char *name, bool dir, void *ctx) {
+    StageCompare *compare = ctx;
+    const size_t from = compare->from_used, to = compare->to_used, length = strlen(name) + 1u;
+    if (dir && from == compare->from_root && strcmp(name, "memstick") == 0) return true;
+    if (length >= sizeof(compare->from) - from || length >= sizeof(compare->to) - to) {
+        compare->same = false;
+        return false;
+    }
+    compare->from[from] = compare->to[to] = '/';
+    memcpy(compare->from + from + 1u, name, length);
+    memcpy(compare->to + to + 1u, name, length);
+    compare->from_used += length;
+    compare->to_used += length;
+    if (dir) {
+        stage_compare_folder(compare);
+    } else if (strcmp(compare->from + compare->from_root + 1u, PLAYER_STAGE_RECORD_RELATIVE) != 0) {
+        uint64_t old_size, new_size;
+        if (nk_platform_inspect_entry(compare->from, &old_size) != NK_ENTRY_FILE ||
+            nk_platform_inspect_entry(compare->to, &new_size) != NK_ENTRY_FILE || old_size != new_size ||
+            !stage_same_bytes(compare->from, compare->to))
+            compare->same = false;
+    }
+    compare->from_used = from;
+    compare->to_used = to;
+    compare->from[from] = compare->to[to] = '\0';
+    return compare->same;
+}
+
+static bool stage_tree_has_nothing_else(const char *old_tree, const char *new_tree) {
+    StageCompare compare;
+    compare.from_root = compare.from_used = strlen(old_tree);
+    compare.to_used = strlen(new_tree);
+    if (compare.from_used >= sizeof(compare.from) || compare.to_used >= sizeof(compare.to)) return false;
+    strcpy(compare.from, old_tree);
+    strcpy(compare.to, new_tree);
+    compare.same = true;
+    stage_compare_folder(&compare);
+    return compare.same;
+}
+
+/* A disc image in the folder that setup replaces would move away from under the library (#6396). */
+static bool stage_image_is_inside(const char *tree, const char *iso_path) {
     char image[PLAYER_STAGE_PATH_MAX], folder[PLAYER_STAGE_PATH_MAX];
-    char contents[PLAYER_STAGE_RECORD_MAX_BYTES + 1u], hex[65];
-    bool empty;
-    uint64_t size;
-    if (nk_platform_inspect_entry(tree, &size) != NK_ENTRY_DIRECTORY ||
-        !nk_platform_real_path(tree, folder, sizeof(folder)) ||
+    if (!nk_platform_real_path(tree, folder, sizeof(folder)) ||
         !nk_platform_real_path(iso_path, image, sizeof(image))) return false;
     for (char *p = image; (p = strchr(p, nk_platform_path_separator())) != NULL; ++p) {
         *p = '\0';
-        if (nk_platform_compare_file_names(folder, image) == 0) return false;
+        const bool inside = nk_platform_compare_file_names(folder, image) == 0;
         *p = nk_platform_path_separator();
+        if (inside) return true;
     }
-    if (!stage_record_read(tree, contents))
-        return stage_files_hash(tree, "", hex, &empty) && empty;
-    char *line = strstr(contents, "\nfiles=");
-    if (!line || strncmp(contents, PLAYER_STAGE_RECORD_MAGIC, strlen(PLAYER_STAGE_RECORD_MAGIC)) != 0)
-        return false;
-    const char *recorded = line + strlen("\nfiles=");
-    line[1] = '\0';
-    return stage_files_hash(tree, contents, hex, NULL) &&
-           strncmp(recorded, hex, 64) == 0 && strcmp(recorded + 64, "\n") == 0;
-}
-
-static void stage_keep_folder(const char *tree, char *message, size_t message_size) {
-    stage_title_message(message, message_size,
-        "[STAGE_PATH_BLOCKED] Setup can't safely replace this folder. "
-        "Check it for your disc image or other files you want to keep. %s", tree);
+    return false;
 }
 
 /* Why what an earlier setup left stops this one: the path to the saves in it is over the system's
@@ -1450,6 +1414,26 @@ static bool stage_tree_discard(const char *tree) {
         nk_remove_utf8(record_path);
     }
     return player_stage_discard(tree);
+}
+
+/* The tree that games/<disc> replaced. It goes when games/<disc> has all its files. Anything else in
+ * it may be the player's own, a file they changed included, so then it stays as games/<disc>.kept-<n>
+ * (#6396) and `message` names that folder. */
+static bool stage_put_away(const PlayerStageTitlePaths *paths, char *message, size_t message_size) {
+    char kept[PLAYER_STAGE_PATH_MAX];
+    if (stage_tree_has_nothing_else(paths->retired_root, paths->final_root))
+        return stage_tree_discard(paths->retired_root);
+    for (unsigned n = 1; n < 1000u; ++n) {
+        const int written = snprintf(kept, sizeof(kept), "%s.kept-%u", paths->final_root, n);
+        if (written < 0 || (size_t)written >= sizeof(kept)) return false;
+        if (!nk_platform_path_missing(kept)) continue;
+        if (!stage_rename_directory(paths->retired_root, kept)) return false;
+        fprintf(stderr, "[STAGE] FILES_KEPT: %s\n", kept);
+        stage_title_message(message, message_size,
+            "The game's old folder has other files than the new one, so it was kept: %s", kept);
+        return true;
+    }
+    return false;
 }
 
 /* Ends a failed transaction: the unpromoted tree goes, the lock is released,
@@ -1624,7 +1608,8 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
             for (size_t i = 0; i < sizeof(leftovers) / sizeof(leftovers[0]); i++) {
                 if (!nk_platform_dir_exists(leftovers[i])) continue;
                 if (stage_move_saves(leftovers[i], paths.final_root)) {
-                    (void)stage_tree_discard(leftovers[i]);
+                    if (i == 0) (void)stage_tree_discard(leftovers[i]);
+                    else (void)stage_put_away(&paths, message, message_size);
                 } else if (stage_has_saves(paths.final_root)) {
                     fprintf(stderr, "[STAGE] SAVES_KEPT: %s has saves too and is kept\n",
                             leftovers[i]);
@@ -1642,8 +1627,10 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
             return NK_OK;
         }
         memset(summary, 0, sizeof(*summary));
-        if (!stage_can_replace(paths.final_root, request->iso_path)) {
-            stage_keep_folder(paths.final_root, message, message_size);
+        if (stage_image_is_inside(paths.final_root, request->iso_path)) {
+            stage_title_message(message, message_size,
+                "[STAGE_PATH_BLOCKED] The disc image is in the folder that setup replaces. Move it to another folder, then add it again. %s",
+                paths.final_root);
             return stage_title_fail(&lock, NULL, summary, NK_ERROR_ALREADY_EXISTS);
         }
         replace_existing = true;
@@ -1664,7 +1651,7 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
           !stage_tree_discard(paths.staging_root))) ||
         (nk_platform_dir_exists(paths.retired_root) &&
          (!stage_move_saves(paths.retired_root, paths.final_root) ||
-          !stage_tree_discard(paths.retired_root)))) {
+          !stage_put_away(&paths, message, message_size)))) {
         const NkResult blocked = stage_leftover_blocks(&paths,
             "[STAGE_CLEANUP_BLOCKED] An earlier setup of this game couldn't be removed. Close any program that uses the game's folder, then try again.",
             message, message_size);
@@ -1709,11 +1696,8 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
         return stage_title_fail(&lock, paths.staging_root, summary, NK_ERROR_CANCELLED);
     }
 
-    /* The copy can take minutes. Check again for files added while it ran. */
-    if (replace_existing && !stage_can_replace(paths.final_root, request->iso_path)) {
-        stage_keep_folder(paths.final_root, message, message_size);
-        return stage_title_fail(&lock, paths.staging_root, summary, NK_ERROR_ALREADY_EXISTS);
-    }
+    /* The previous tree moves aside only once its replacement is complete,
+     * and comes back if the replacing rename fails. */
     if (replace_existing &&
         !stage_rename_directory(paths.final_root, paths.retired_root)) {
         stage_title_message(message, message_size, "%s",
@@ -1739,7 +1723,7 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
     }
     /* A replaced tree that cannot be removed now is removed by the next
      * staging of this title; the new tree is already complete and in place. */
-    if (replace_existing) (void)stage_tree_discard(paths.retired_root);
+    if (replace_existing) (void)stage_put_away(&paths, message, message_size);
 
     snprintf(prepared_root, prepared_root_size, "%s", paths.final_root);
     stage_lock_release(&lock);

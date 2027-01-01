@@ -8080,7 +8080,8 @@ static int player_stage_inspected_title(PlayerApp *app) {
                (unsigned)summary.extracted_layout_count);
         return 8;
     }
-    player_app_wizard_finish_extraction(app, NK_OK, NULL);
+    player_app_wizard_finish_extraction(app, NK_OK, message);
+    if (message[0]) printf("[PLAYER] %s\n", message);
     printf("[PLAYER] STAGING_RESULT status=PASS view=PLAYER_VIEW_READY_LIBRARY "
            "disc_id=%s reused=%d assets=%u audio=%u visual=%u layout=%u runtime=%s\n",
            app->inspecting_game.disc_id, outcome == PLAYER_STAGE_TITLE_REUSED,

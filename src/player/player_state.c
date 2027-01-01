@@ -28618,6 +28618,9 @@ void player_app_wizard_finish_extraction(PlayerApp *app, NkResult result,
         app->wizard.extraction_percent = 100;
         snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
                  "%s", app->wizard.files_copied ? "The game's files are copied." : "");
+        /* Setup worked and has something to say: where it kept the old folder (#6396). */
+        if (error_message && error_message[0])
+            snprintf(app->library_notice, sizeof(app->library_notice), "%s", error_message);
         if (app->wizard.setup_copy) {
             player_app_wizard_added(app);
             return;
