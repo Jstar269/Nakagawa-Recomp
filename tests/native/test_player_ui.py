@@ -886,6 +886,9 @@ def compute_effective_timeout(
         no disc reader runs. Use it before a key, the end or a look at the page that needs their result.
       - WAIT_ONLY_MS=<duration_ms>: waits that long and no longer. Use it for a step that must
         come while such work runs, or before something that time ends (a hold, an animation).
+      - RELEASE_HOLD: lets a worker go on that an "until-release" hold keeps (NK_UI_TEST_SAVES_*HOLD_MS,
+        NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS). Use it with WAIT_ONLY_MS, not with a hold in ms, for
+        what is drawn meanwhile: NK_UI_TEST_FRAME_DELAY_MS=400 in the environment shows whether that holds.
       - WAIT_VIEW=<view_mask>,<timeout_ms>: waits up to timeout_ms for view match.
       - WAIT_PACKAGE_STATUS=<status>,<timeout_ms>: waits for package validation.
       - WAIT_UPDATE=<phase>,<timeout_ms>: waits until the update phase is <phase>, by its
@@ -6491,7 +6494,7 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["news_count"], "0")
 
-    def save_copy_run(self, hold_ms: int, *events: str,
+    def save_copy_run(self, hold_ms: int | str, *events: str,
                       save_fixture: dict[str, bytes] | None = None) -> tuple[str, list[dict[str, str]], dict[str, object]]:
         """Saves > Copy to a folder, as on Android, on a drive that holds the first block."""
         unit = "TEST00005/PSP/SAVEDATA/TEST00005_SLOT"
@@ -6510,7 +6513,7 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_the_window_answers_while_a_copy_of_the_saves_is_made(self) -> None:
         """The Retroid run: a 500 MiB save held the window for about 8 seconds before the folder
         picker opened, without a word. Failing before: the page showed nothing meanwhile."""
-        stdout, frames, _ = self.save_copy_run(900, "WAIT_MS=600", "WAIT_MS=900")
+        stdout, frames, _ = self.save_copy_run("until-release", self.SAVES_COPY_HELD, *self.FRAMES_THEN_RELEASE, "WAIT_MS=900")
         during, _, after = stdout.partition("[PLAYER_UI_TEST] save_copy prepared worker=0 result=0 held=1 zip=1")
         self.assertTrue(after, stdout)
         self.assertIn("Copying your saves", during)
@@ -7370,8 +7373,11 @@ class NativePlayerUiTests(unittest.TestCase):
 
     # The copy stands at its first block, however long a slow disk takes to get there.
     SAVES_COPY_HELD = "WAIT_SAVES_COPY=20000"
+    # For a worker that an "until-release" hold keeps: each wait ends with a frame of its own, so four are
+    # drawn on any computer, and then the worker goes on. A WAIT_MS after it lasts until the page has the result.
+    FRAMES_THEN_RELEASE = (*("WAIT_ONLY_MS=100",) * 4, "RELEASE_HOLD")
 
-    def bring_in_run(self, hold_ms: int, *events: str) -> dict[str, object]:
+    def bring_in_run(self, hold_ms: int | str, *events: str) -> dict[str, object]:
         """Bring in on a drive that holds the copy for hold_ms at its first block."""
         run = self.next_ui_run(
             "library", (*self.CONFIRM_BRING_IN, *events), dedicated_data_root=True,
@@ -7392,7 +7398,7 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_the_window_answers_while_an_older_save_is_copied(self) -> None:
         """Bring in copied on the window's own thread: nothing was drawn and no key was taken until
         it was done. Failing before: no frame came between the confirmation and the end."""
-        run = self.bring_in_run(1200, "WAIT_MS=1000", "WAIT_MS=900")
+        run = self.bring_in_run("until-release", self.SAVES_COPY_HELD, *self.FRAMES_THEN_RELEASE, "WAIT_MS=900")
         stdout, stderr = str(run["stdout"]), str(run["stderr"])
         copying, _, after = stdout.partition("[PLAYER_UI_TEST] saves copying")
         self.assertIn("Copying your saves", after, "the card says what happens")
@@ -7402,7 +7408,6 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         drawn = [frame for frame in frames
                  if (int(frame["next_route"]), int(frame["next_focus"])) == (8, 0x4426)]
-        # Three prove it; a busy machine draws no more.
         self.assertGreaterEqual(len(drawn), 3, "frames are drawn during the copy, with Cancel in focus")
         self.assertEqual(
             run["save_fixture"]["Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN"],  # type: ignore[index]
@@ -7440,7 +7445,8 @@ class NativePlayerUiTests(unittest.TestCase):
                        list_wait_ms: int | None = None) -> tuple[str, list[str], dict[str, object]]:
         """The Saves page of a game with a save and a backup, on a drive that takes hold_ms to list them.
 
-        With hold_ms="question" a list that is read again comes once the page asks something."""
+        With hold_ms="question" a list that is read again comes once the page asks something, and with
+        "again-until-release" once the script lets it."""
         unit = "TEST00005/PSP/SAVEDATA/TEST00005_SLOT"
         backup = io.BytesIO()
         with zipfile.ZipFile(backup, "w") as archive:
@@ -7458,7 +7464,7 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_the_saves_page_is_there_while_its_list_is_read(self) -> None:
         """#6100: the page listed the saves and backups before it was drawn. Failing before: nothing said
         that the list was still being read, and no frame came until it was."""
-        stdout, texts, run = self.saves_list_run(1200, "WAIT_MS=800", "WAIT_MS=900")
+        stdout, texts, run = self.saves_list_run("until-release", *self.FRAMES_THEN_RELEASE, "WAIT_MS=900")
         reading, _, _ = stdout.partition("[PLAYER_UI_TEST] saves_list read")
         self.assertIn(self.READING_SAVES, reading)
         waiting = [text for text in texts if self.READING_SAVES in text]
@@ -7486,8 +7492,8 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_nothing_says_that_the_list_has_a_backup_before_it_does(self) -> None:
         """After Back up, on a slow drive, the page still shows the old list for a moment. What else there
         is to say is said at once."""
-        stdout, texts, _ = self.saves_list_run(700, "WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=500",
-                                               "WAIT_MS=1000")
+        stdout, texts, _ = self.saves_list_run("again-until-release", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300",
+                                               *self.FRAMES_THEN_RELEASE, "WAIT_MS=700")
         first = next(text for text in texts if "Backed up. " in text + " ")
         self.assertIn("BACKUPS 1-1 OF 1", first)
         self.assertNotIn("It is the newest", first)
@@ -7505,14 +7511,14 @@ class NativePlayerUiTests(unittest.TestCase):
         with zipfile.ZipFile(backup, "w") as archive:
             archive.writestr("PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN", b"backed up save")
         run = self.next_ui_run(
-            "library", (*self.OPEN_SAVES, "WAIT_MS=2600", "KEY_DOWN", "WAIT_MS=200", "KEY_RETURN",
+            "library", (*self.OPEN_SAVES, "WAIT_MS=600", "KEY_DOWN", "WAIT_MS=200", "KEY_RETURN",
                         "WAIT_MS=300", "KEY_RIGHT", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=800",
                         "KEY_ESCAPE", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=500"),
             dedicated_data_root=True,
             save_fixture={f"{unit}/DATA.BIN": b"working save",
                           "../titles/TEST00005/save-backups/TEST00005-saves-20261224-101112.zip":
                           backup.getvalue()},
-            env_extra={"NK_UI_TEST_SAVES_LIST_HOLD_MS": "2000", "NK_UI_TEST_PAGE_TEXT": "1"})
+            env_extra={"NK_UI_TEST_SAVES_LIST_HOLD_MS": "again-until-release", "NK_UI_TEST_PAGE_TEXT": "1"})
         said, waits = "Restored the backup from 2026-12-24 10:11:12.", "Your saves from before are the newest backup"
         page = [text for text in self.page_texts(run, "8") if said in text]
         self.assertTrue(page, "the page says it before the list is there")
@@ -7537,18 +7543,18 @@ class NativePlayerUiTests(unittest.TestCase):
             archive.writestr("PSP/SAVEDATA/TEST00006DATA/DATA.BIN", b"an old one")
         fixture["../titles/TEST00005/save-backups/TEST00005-saves-20261224-101112.zip"] = backup.getvalue()
         run = self.next_ui_run(
-            "library", (*self.OPEN_SAVES, "WAIT_MS=1500", "KEY_DOWN", "WAIT_MS=200", "KEY_RETURN",
+            "library", (*self.OPEN_SAVES, "WAIT_MS=600", "KEY_DOWN", "WAIT_MS=200", "KEY_RETURN",
                         "WAIT_MS=300", "KEY_RIGHT", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=700"),
             dedicated_data_root=True, **stick,
-            env_extra={"NK_UI_TEST_SAVES_LIST_HOLD_MS": "1000", "NK_UI_TEST_PAGE_TEXT": "1"})
+            env_extra={"NK_UI_TEST_SAVES_LIST_HOLD_MS": "again-until-release", "NK_UI_TEST_PAGE_TEXT": "1"})
         self.assertEqual(str(run["stdout"]).count("saves_list read"), 1, "the second list isn't there yet")
         last = self.page_texts(run, "8")[-1]
         self.assertIn("Not restored, because another game uses them or they are shared: PSP/SAVEDATA/TEST00006DATA.", last)
         self.assertIn("The saves it replaced are in Kept copies.", last)
 
     def test_a_second_backup_stops_the_reading_of_the_list(self) -> None:
-        stdout, texts, _ = self.saves_list_run(700, "WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300",
-                                               "KEY_RETURN", "WAIT_MS=1500")
+        stdout, texts, _ = self.saves_list_run("again-until-release", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300",
+                                               "KEY_RETURN", "WAIT_MS=300", "RELEASE_HOLD", "WAIT_MS=700")
         self.assertIn("[PLAYER_UI_TEST] saves_look stopped", stdout)
         self.assertEqual(stdout.count("saves_list read"), 2, "the first list, and the last")
         self.assertIn("BACKUPS 1-3 OF 3", texts[-1])
@@ -7574,7 +7580,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(stdout.count("saves_list read"), 2)
         self.assertIn("BACKUPS 1-2 OF 2", texts[-1])
 
-    def saves_look_run(self, hold_ms: int, *events: str) -> tuple[str, dict[str, object]]:
+    def saves_look_run(self, hold_ms: int | str, *events: str) -> tuple[str, dict[str, object]]:
         """The Saves page of a game with an older save, on a drive that takes hold_ms to read it."""
         run = self.next_ui_run(
             "library", (*self.OPEN_SAVES, *events), dedicated_data_root=True,
@@ -7588,8 +7594,8 @@ class NativePlayerUiTests(unittest.TestCase):
         """#6085: the page read the whole older folder before it was drawn. Now it shows its rows at
         once and answers, and the offer comes when the look has it. Failing before: there was no look
         beside the page."""
-        stdout, run = self.saves_look_run(1500, "WAIT_MS=300", "KEY_RIGHT", "WAIT_MS=200", "KEY_RIGHT",
-                                          "WAIT_MS=1800")
+        stdout, run = self.saves_look_run("until-release", "WAIT_MS=300", "KEY_RIGHT", "WAIT_MS=200", "KEY_RIGHT",
+                                          *self.FRAMES_THEN_RELEASE, "WAIT_MS=700")
         reading, _, after = stdout.partition("[PLAYER_UI_TEST] saves_look found=TEST00005_SLOT")
         self.assertIn(" next_route=8 ", reading)
         meanwhile = reading.partition("[PLAYER_UI_TEST] saves_look reading")[2]
@@ -7603,7 +7609,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn(0x4429, focus, "the offer takes no focus that was moved")
 
     def test_an_untouched_saves_page_gives_the_offer_the_focus(self) -> None:
-        stdout, run = self.saves_look_run(300, "WAIT_MS=900")
+        stdout, run = self.saves_look_run("until-release", *self.FRAMES_THEN_RELEASE, "WAIT_MS=700")
         self.assertIn("saves_look found=TEST00005_SLOT", stdout)
         frames = run["frames"]
         assert isinstance(frames, list)
@@ -7619,7 +7625,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertNotIn("saves_look found", stdout)
                 self.assertIn(f"[PLAYER_UI_TEST] saves_look {ends}", stdout)
 
-    def saves_work_run(self, kind: str, hold_ms: int, *events: str) -> dict[str, object]:
+    def saves_work_run(self, kind: str, hold_ms: int | str, *events: str) -> dict[str, object]:
         """Back up, Restore or Add a save on a drive that holds the copy at its first block."""
         unit = "TEST00005/PSP/SAVEDATA/TEST00005_SLOT"
         initial = {f"{unit}/PARAM.SFO": self.save_sfo(), f"{unit}/DATA.BIN": b"working save"}
@@ -7658,7 +7664,8 @@ class NativePlayerUiTests(unittest.TestCase):
                                  ("restore", "2026-12-24 10:11:12", "2026-12-24 10:11:12"),
                                  ("add", "TEST00005_NEW", "TEST00005_NEW")):
             with self.subTest(kind=kind):
-                run = self.saves_work_run(kind, 900, "WAIT_MS=900", "WAIT_MS=700")
+                run = self.saves_work_run(kind, "until-release", self.SAVES_COPY_HELD, *self.FRAMES_THEN_RELEASE,
+                                          "WAIT_MS=700")
                 after = str(run["stdout"]).partition("[PLAYER_UI_TEST] saves copying")[2]
                 self.assertIn("Copying your saves", after)
                 self.assertIn(name, after)
@@ -8192,7 +8199,7 @@ class NativePlayerUiTests(unittest.TestCase):
     TO_SETTINGS_BUTTONS = ("KEY_DOWN",) * 9
 
     # The launcher's clock moves 50 ms a frame, and a WAIT_MS lasts as many frames as it takes. So a held key or
-    # stick repeats equally often, however long a busy computer takes to draw a frame.
+    # stick repeats at least as often as on a fast computer, however long a busy one takes to draw a frame.
     STEADY_CLOCK = {"NK_UI_TEST_CLOCK_STEP_MS": "50"}
 
     def focus_trail(self, run: dict[str, object]) -> list[str]:
@@ -17365,20 +17372,21 @@ class NativePlayerUiTests(unittest.TestCase):
         run = self.next_ui_run(
             "ready",
             events=(
-                # Open the title, then RETRY PACKAGE CHECK; the 600 ms worker delay
-                # keeps the invalidation inside the retry's check.
+                # Open the title, then RETRY PACKAGE CHECK. The check is held until
+                # RELEASE_HOLD, so the invalidation comes inside it.
                 "WAIT_MS=100",
                 "KEY_RETURN",
                 "WAIT_MS=200",
                 "KEY_RETURN",
                 "WAIT_ONLY_MS=100",
                 "INVALIDATE_PACKAGE_CACHE",
+                "RELEASE_HOLD",
                 "WAIT_MS=1700",
             ),
             wait_background=True,
             env_extra={
                 "NK_UI_TEST_FAIL_PACKAGE_STATUS_THREAD_CREATE_AT": "1",
-                "NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "600",
+                "NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "until-release",
             },
         )
         self.assertIn("[PLAYER_UI_TEST] invalidate_package_cache", run["stdout"])
@@ -19014,9 +19022,9 @@ class NativePlayerUiTests(unittest.TestCase):
         OPEN SAVE FOLDER and stayed there when PLAY came on; Enter (or a pad's A) then
         opened the save folder instead of starting the game."""
         run = self.run_player(
-            "ready", ("WAIT_ONLY_MS=300", "KEY_RETURN", "WAIT_MS=4000"),
+            "ready", ("WAIT_ONLY_MS=300", "KEY_RETURN", *self.FRAMES_THEN_RELEASE, "WAIT_MS=2500"),
             post_build_ready=True, wait_background=True,
-            env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "1500"},
+            env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "until-release"},
         )
         self.assert_next_ui_active(str(run["stdout"]))
         frames = run["frames"]
@@ -19032,14 +19040,14 @@ class NativePlayerUiTests(unittest.TestCase):
         """#6276: Enter while the page says that the game's build is checked starts the game once the
         check ends, and not when the focus left the button first, also when it came back at once. Failing
         before: it opened Saves."""
-        for name, keys, launches in (("stays", (), True), ("moves", ("KEY_RIGHT", "WAIT_MS=100"), False),
-                                     ("comes back", ("WITH_NEXT", "KEY_RIGHT", "KEY_LEFT", "WAIT_MS=100"), False)):
+        for name, keys, launches in (("stays", (), True), ("moves", ("KEY_RIGHT", "WAIT_ONLY_MS=100"), False),
+                                     ("comes back", ("WITH_NEXT", "KEY_RIGHT", "KEY_LEFT", "WAIT_ONLY_MS=100"), False)):
             with self.subTest(name):
                 run = self.run_player(
                     "ready", ("WAIT_ONLY_MS=300", "KEY_RETURN", "WAIT_ONLY_MS=200", "KEY_RETURN",
-                              "WAIT_ONLY_MS=100", *keys, "WAIT_MS=4000"),
+                              "WAIT_ONLY_MS=100", *keys, "RELEASE_HOLD", "WAIT_MS=2500"),
                     post_build_ready=True, wait_background=True,
-                    env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "1500"},
+                    env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "until-release"},
                 )
                 frames = run["frames"]
                 assert isinstance(frames, list)
@@ -19577,9 +19585,10 @@ class NativePlayerUiTests(unittest.TestCase):
         that is being read can't be moved or deleted."""
         run = self.next_ui_run(
             "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
-                        "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=1800"),
+                        "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN", *("WAIT_ONLY_MS=100",) * 4,
+                        "RELEASE_REMOVAL", "WAIT_MS=900"),
             dedicated_data_root=True,
-            env_extra={**self.HOLD_OLDER_SAVES, "NK_UI_TEST_REMOVE_HOLD_MS": "900"},
+            env_extra={**self.HOLD_OLDER_SAVES, "NK_UI_TEST_REMOVE_HOLD_MS": "until-release"},
             **self.older_save_fixture("TEST00005", "TEST00006"))
         marks = []
         for line in str(run["stdout"]).splitlines():

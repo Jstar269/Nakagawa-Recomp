@@ -4651,32 +4651,32 @@ static void player_ui_android_op(PlayerUiNk *player, PlayerApp *app, int index, 
 }
 
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
-/* A slow drive, once for each of the three. */
-static void player_ui_saves_read_hold(PlayerUiSavesReadJob *job, const char *name) {
-    const char *hold = getenv(name);
-    if (hold == NULL) return;
-    const uint64_t end = SDL_GetTicks() + strtoul(hold, NULL, 10);
-    while (SDL_GetTicks() < end && !SDL_GetAtomicInt(&job->cancel)) SDL_Delay(1u);
-}
+void player_ui_test_hold_worker(const char *name, SDL_AtomicInt *cancel);   /* player_ui_test.c */
 
-static bool player_ui_saves_list_held_for_question(void) {
+/* NK_UI_TEST_SAVES_LIST_HOLD_MS, a slow drive: a time, "until-release", or for a list that is read again
+   alone "again-until-release" or "question". */
+static bool player_ui_saves_list_hold_is(const char *word) {
     const char *hold = getenv("NK_UI_TEST_SAVES_LIST_HOLD_MS");
-    return hold != NULL && strcmp(hold, "question") == 0;
+    return hold != NULL && strcmp(hold, word) == 0;
 }
 
 /* "question" in place of a time: a list that is read again comes while a question is up, however slow the
    frames are. Leaving the page ends the hold too, so a script that asks nothing doesn't hang. */
 static void player_ui_saves_list_hold(PlayerUiSavesReadJob *job) {
-    if (!player_ui_saves_list_held_for_question()) {
-        player_ui_saves_read_hold(job, "NK_UI_TEST_SAVES_LIST_HOLD_MS");
+    if (!player_ui_saves_list_hold_is("question")) {
+        if (job->again || !player_ui_saves_list_hold_is("again-until-release"))
+            player_ui_test_hold_worker("NK_UI_TEST_SAVES_LIST_HOLD_MS", &job->cancel);
         return;
     }
     while (job->again && !SDL_GetAtomicInt(&job->question) && !SDL_GetAtomicInt(&job->cancel)) SDL_Delay(1u);
 }
 
-bool player_ui_nk_test_saves_list_late(const PlayerUiNk *player) {
+bool player_ui_nk_test_saves_late(const PlayerUiNk *player, bool released) {
     const PlayerUiSavesReadJob *job = player ? player->saves_read_job : NULL;
-    if (!job || !job->list || job->taken || !player_ui_saves_list_held_for_question()) return false;
+    if (released) return job || (player && player->save_copy_job);
+    if (!job || !job->list || job->taken) return false;
+    if (player_ui_saves_list_hold_is("again-until-release")) return !job->again;
+    if (!player_ui_saves_list_hold_is("question")) return false;
     const bool asks = player->saves_ask != PLAYER_UI_SAVES_ASK_NONE;
     /* A list that is read waits for the answer. One that is not waits for the question, unless it is the first. */
     return SDL_GetAtomicInt(&((PlayerUiSavesReadJob *)job)->listed) ? !asks : asks || !job->again;
@@ -4713,7 +4713,7 @@ static int SDLCALL player_ui_saves_read_worker(void *userdata) {
     if (job->look && !SDL_GetAtomicInt(&job->cancel)) {
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
         SDL_SetAtomicInt(&job->asked, 1);
-        player_ui_saves_read_hold(job, "NK_UI_TEST_SAVES_LOOK_HOLD_MS");
+        player_ui_test_hold_worker("NK_UI_TEST_SAVES_LOOK_HOLD_MS", &job->cancel);
 #endif
         player_bring_in_look_run(&job->offer);
     } else if (job->look) {
@@ -4723,7 +4723,7 @@ static int SDLCALL player_ui_saves_read_worker(void *userdata) {
     if (job->look) player_ui_wake();
     if (job->room && !SDL_GetAtomicInt(&job->cancel)) {
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
-        player_ui_saves_read_hold(job, "NK_UI_TEST_SAVES_ROOM_HOLD_MS");
+        player_ui_test_hold_worker("NK_UI_TEST_SAVES_ROOM_HOLD_MS", &job->cancel);
 #endif
         job->has_usage = player_app_stick_usage(&job->usage, &job->room_watch);
     }
@@ -5389,12 +5389,9 @@ static bool player_ui_saves_job_step(void *context, uint64_t done, uint64_t tota
     if (total != 0u) {
         SDL_SetAtomicInt(&job->percent, done >= total ? 100 : (int)(done * 100u / total));
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
-        const char *hold = getenv("NK_UI_TEST_SAVES_HOLD_MS");
-        if (hold != NULL && done != 0u && !SDL_SetAtomicInt(&job->held, 1)) {
-            /* A slow drive, once the first block is copied. */
-            const uint64_t end = SDL_GetTicks() + strtoul(hold, NULL, 10);
-            while (SDL_GetTicks() < end && !SDL_GetAtomicInt(&job->cancel)) SDL_Delay(1u);
-        }
+        /* A slow drive, once the first block is copied. */
+        if (getenv("NK_UI_TEST_SAVES_HOLD_MS") && done != 0u && !SDL_SetAtomicInt(&job->held, 1))
+            player_ui_test_hold_worker("NK_UI_TEST_SAVES_HOLD_MS", &job->cancel);
 #endif
     }
     return SDL_GetAtomicInt(&job->cancel) == 0;
@@ -5442,7 +5439,8 @@ void player_ui_nk_update_saves_job(PlayerUiNk *player, PlayerApp *app) {
 bool player_ui_nk_saves_job_runs(const PlayerUiNk *player) { return player && player->saves_job; }
 
 bool player_ui_nk_test_saves_held(const PlayerUiNk *player) {
-    return player && player->saves_job && player->saves_job->held_reported;
+    return player && ((player->saves_job && player->saves_job->held_reported) ||
+                      (player->save_copy_job && SDL_GetAtomicInt(&player->save_copy_job->held)));
 }
 #endif
 
@@ -5613,12 +5611,9 @@ static bool player_ui_save_copy_step(void *context, uint64_t bytes) {
             SDL_SetAtomicInt(&job->percent, percent);
     }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
-    const char *hold = getenv("NK_UI_TEST_SAVES_HOLD_MS");
-    if (hold != NULL && bytes > 0u && !SDL_SetAtomicInt(&job->held, 1)) {
-        /* A slow drive, once the first block is read. */
-        const uint64_t end = SDL_GetTicks() + strtoul(hold, NULL, 10);
-        while (SDL_GetTicks() < end && !SDL_GetAtomicInt(&job->cancel)) SDL_Delay(1u);
-    }
+    /* A slow drive, once the first block is read. */
+    if (getenv("NK_UI_TEST_SAVES_HOLD_MS") && bytes > 0u && !SDL_SetAtomicInt(&job->held, 1))
+        player_ui_test_hold_worker("NK_UI_TEST_SAVES_HOLD_MS", &job->cancel);
 #endif
     return SDL_GetAtomicInt(&job->cancel) == 0;
 }

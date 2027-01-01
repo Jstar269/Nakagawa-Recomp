@@ -1358,11 +1358,19 @@ class OwnRunPathTests(unittest.TestCase):
             other = directory / "stub" / "libSDL3.so.0"
             elsewhere = _sdl_probe(directory, "elsewhere", f"-Wl,-rpath,{other.parent}")
             beside = _sdl_probe(directory, "beside", "-Wl,-rpath,$ORIGIN/bin")
-            shutil.copy2(other, player)
+            # As SDL installs it: the name that programs ask for is a link to the library beside it.
+            shutil.copy2(other, player / "libSDL3.so.0.1.0")
+            (player / other.name).symlink_to("libSDL3.so.0.1.0")
             self.assertEqual(showcase.unresolved_libraries(beside, player), [])
-            for probe, said in ((lost, "libSDL3.so.0 => "), (elsewhere, f"libSDL3.so.0 => {other}")):
+            away = directory / "away"
+            away.mkdir()
+            (away / other.name).symlink_to(other)   # a link out of the folder is no copy in it
+            linked = _sdl_probe(directory, "linked", "-Wl,-rpath,$ORIGIN/away")
+            for probe, folder, said in ((lost, player, "libSDL3.so.0 => "),
+                                        (elsewhere, player, f"libSDL3.so.0 => {other}"),
+                                        (linked, away, f"libSDL3.so.0 => {away / other.name}")):
                 with self.subTest(probe=probe.name):
-                    found = showcase.unresolved_libraries(probe, player)
+                    found = showcase.unresolved_libraries(probe, folder)
                     self.assertEqual(len(found), 1, found)
                     self.assertIn(said, found[0])
 

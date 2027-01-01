@@ -265,6 +265,15 @@ static SDL_AtomicInt s_ui_test_disc_check_frames;
 static SDL_AtomicInt s_ui_test_disc_check_unseen;
 static SDL_AtomicInt s_ui_test_removal_released;
 static SDL_AtomicInt s_ui_test_build_disc_released;
+static SDL_AtomicInt s_ui_test_hold_released;
+
+/* Whether the script still holds what started at `start`. */
+static bool player_ui_test_hold_waits(uint64_t start) {
+    if (SDL_GetAtomicInt(&s_ui_test_hold_released)) return false;
+    if (SDL_GetTicks() - start < 20000u) return true;
+    fprintf(stderr, "[PLAYER_UI_TEST] a hold ended after 20 s without RELEASE_HOLD\n");
+    return false;
+}
 
 /* CLIPBOARD_HEX=<bytes in hex>: what the launcher's paste reads (#4542) in place of the
    system clipboard, so a run never reads or changes the clipboard of the person running
@@ -632,6 +641,11 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
     if (strcmp(token, "RELEASE_BUILD_DISC") == 0) {
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_RELEASE_BUILD_DISC;
+        return 1;
+    }
+    if (strcmp(token, "RELEASE_HOLD") == 0) {   /* player_ui_test_hold_worker */
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_RELEASE_HOLD;
         return 1;
     }
     /* WAIT_MS=<ms>: at least that long, and until the launcher's own work has caught up
@@ -2791,7 +2805,7 @@ uint32_t player_ui_test_frame_delta(const PlayerUiTest *t, uint32_t delta_ms) {
 }
 
 /* How many frames move that clock on by a WAIT_MS. What is held meanwhile, a key or a stick, then
-   repeats equally often on every computer. */
+   repeats at least as often as on a fast computer. */
 static int player_ui_test_clock_frames(const PlayerUiTest *t, uint32_t wait_ms) {
     const uint64_t step_ms = player_ui_test_clock_step_ms(t);
     return step_ms ? (int)((wait_ms + step_ms - 1u) / step_ms) : 0;
@@ -2834,7 +2848,8 @@ static unsigned player_ui_test_wait_ms_late(const PlayerUiTest *t, const PlayerA
     if (t->player_count_runs) late |= PLAYER_UI_TEST_LATE_PLAYER_COUNT;
     if (app->active_view == VIEW_BUILD_CACHE &&
         (app->build_storage_measuring || app->cover_storage_measuring)) late |= PLAYER_UI_TEST_LATE_SIZE;
-    if (player_ui_nk_saves_job_runs(g_ui_test_next_ui) || player_ui_nk_test_saves_list_late(g_ui_test_next_ui))
+    if (player_ui_nk_saves_job_runs(g_ui_test_next_ui) ||
+        player_ui_nk_test_saves_late(g_ui_test_next_ui, SDL_GetAtomicInt(&s_ui_test_hold_released) != 0))
         late |= PLAYER_UI_TEST_LATE_SAVES;
     if (player_app_removal_running(app)) late |= PLAYER_UI_TEST_LATE_REMOVAL;
     if (app->build_disc_worker && !player_ui_test_build_disc_held()) late |= PLAYER_UI_TEST_LATE_DISC_READER;
@@ -3585,6 +3600,9 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_RELEASE_BUILD_DISC) {
             SDL_SetAtomicInt(&s_ui_test_build_disc_released, 1);
         } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_RELEASE_HOLD) {
+            SDL_SetAtomicInt(&s_ui_test_hold_released, 1);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK) {
             t->wait_layout_frame = t->frame;
             t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
@@ -4137,8 +4155,27 @@ bool player_ui_test_drop_worker_event(void) {
     return s_ui_test_drop_worker_event;
 }
 
+/* Holds a worker of the Saves page for as many ms as the variable says. "until-release", or any word that
+   ends so, holds it until the script's RELEASE_HOLD: the frames that a test wants to see meanwhile then come
+   on a slow computer too. `cancel` ends both. A launcher that does the work on the thread that draws never
+   gets to that step: the hold then ends by itself, and the test finds no such frame. */
+void player_ui_test_hold_worker(const char *name, SDL_AtomicInt *cancel);
+void player_ui_test_hold_worker(const char *name, SDL_AtomicInt *cancel) {
+    const char *hold = getenv(name);
+    if (hold == NULL) return;
+    const bool scripted = strstr(hold, "until-release") != NULL;
+    const uint64_t start = SDL_GetTicks(), hold_ms = strtoul(hold, NULL, 10);
+    while (!SDL_GetAtomicInt(cancel) &&
+           (scripted ? player_ui_test_hold_waits(start) : SDL_GetTicks() - start < hold_ms)) SDL_Delay(1u);
+}
+
 void player_ui_test_delay_package_status_worker(bool (*closing)(void *user)) {
     const char *delay_text = getenv("NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS");
+    if (delay_text && strcmp(delay_text, "until-release") == 0) {
+        const uint64_t start = SDL_GetTicks();
+        while (!closing(NULL) && player_ui_test_hold_waits(start)) SDL_Delay(1u);
+        return;
+    }
     if (delay_text && delay_text[0]) {
         char *end = NULL;
         unsigned long delay = strtoul(delay_text, &end, 10);
