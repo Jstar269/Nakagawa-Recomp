@@ -1737,7 +1737,7 @@ USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNp=0x857B47D3,0x37E1E274,0xBB06
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNpService=0x0F8F5821,0x00ACFAC3,0x250488F9
 USER_MODE_IMPORT_GATE_ARGS += --exact-library scePauth=0x98B83B5D
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUsb=0xAE5DE6AF,0xC2464FA0,0xC21645A4,0x112CC951
-USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343,0x2A2B3DE0,0xE49BFE92,0x0D5BC6D2,0xF64910F0
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x2A2B3DE0,0xE49BFE92,0x0D5BC6D2,0xF64910F0
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetInet=0x8D7284EA,0xCDA85C99,0x7AA671BC,0xFBABE411
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNpAuth --forbid-library sceNpMatching2 --forbid-library sceNpCommerce2
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetApctl --forbid-library sceNetAdhocctl --forbid-library sceNetResolver
