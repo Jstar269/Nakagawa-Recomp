@@ -5,6 +5,7 @@
 
 from contextlib import redirect_stdout
 import io
+import ipaddress
 import json
 import os
 import pathlib
@@ -2309,6 +2310,154 @@ class TestFontUpdaterLimit(unittest.TestCase):
     def test_the_full_lint_runs_the_check(self) -> None:
         with patch.object(lint_docs, "lint_font_updater_limit", return_value=["font limit"]):
             self.assertIn("font limit", run_all_doc_lints(ROOT))
+
+
+class TestContributorRules(unittest.TestCase):
+    """Compare the rules reviewed in #6393 with the tools that apply them."""
+
+    @staticmethod
+    def section(path: str, start: str, end: str) -> str:
+        text = (ROOT / path).read_text(encoding="utf-8")
+        return text.partition(start)[2].partition(end)[0]
+
+    def test_new_file_admission(self) -> None:
+        from tools import provenance_ledger as ledger
+
+        rules = set(ledger._DECLARATIONS.values())
+        rules.update((ledger.new_file_rule("docs/"), ledger.new_file_rule("tools/")))
+        labels = {"documentation": "pages", "test-file": "tests", "Ace": "Ace packages"}
+        exempt = sorted(labels.get(rule, rule + "s") for rule in rules)
+        for path, heading, end in (("AGENTS.md", "### New files:", "For each new file"),
+                                   ("CONTRIBUTING.md", "### What admission means", "In your pull request")):
+            claim = " ".join(self.section(path, heading, end).split())
+            names = re.findall(r"\[([^]]+)\]\(", claim)
+            listed = sorted(re.split(r", | and ", ", ".join(names)))
+            evidence = f"{path}: {claim}\ntools/provenance_ledger.py new_file_rule: {rules}"
+            self.assertRegex(claim, r"(?i)unless a (trusted )?class rule covers it", evidence)
+            self.assertIn("maintainer", claim, evidence)
+            if path == "CONTRIBUTING.md":
+                self.assertIn("need no admission", claim, evidence)
+            self.assertEqual(listed, exempt, evidence)
+
+    def test_local_admission_warning(self) -> None:
+        from tools import publish_audit
+
+        guide = self.section("docs/PUBLICATION_READINESS.md", "### Pushing before admission", "Everything else")
+        hooks = re.findall(r"`(tools/\w+\.py)", guide.partition("--admission-pending-base")[0])
+        findings = re.findall(r"`([A-Z_]+)`", guide.partition("Those findings are:")[2])
+        self.assertEqual(sorted(findings), sorted(publish_audit.ADMISSION_PENDING_CODES),
+                         "docs/PUBLICATION_READINESS.md vs tools/publish_audit.py ADMISSION_PENDING_CODES")
+        claim = self.section("CONTRIBUTING.md", "### What admission means", "([Pushing before")
+        claim = " ".join(claim.rpartition("Until")[2].split())
+        config = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+        entries = [block for block in config.split("      - id: ")
+                   if re.search(r"^ +entry: .* --admission-pending-base origin/main$", block, re.M)]
+        paths = re.findall(r"entry: python (tools/\w+\.py)", "\n".join(entries))
+        self.assertTrue(hooks and sorted(hooks) == sorted(paths),
+                        f"docs/PUBLICATION_READINESS.md: {hooks}\n.pre-commit-config.yaml: {paths}")
+        for path, entry in zip(paths, entries, strict=True):
+            warning = re.findall(r'print\(f"(\w+) \(warning\): {path}', (ROOT / path).read_text(encoding="utf-8"))
+            evidence = (f"CONTRIBUTING.md: {claim}\ndocs/PUBLICATION_READINESS.md: {guide}\n"
+                        f".pre-commit-config.yaml: {entry}\n{path}: {warning}")
+            self.assertRegex(entry, r"(?m)^ +verbose: true$", evidence)
+            self.assertIn("stages: [pre-commit, pre-push]", entry, evidence)
+            count = {2: "two", 3: "three", 4: "four"}[len(paths)]
+            self.assertIn(f"the {count} hooks that do so run verbose", claim, evidence)
+            self.assertIn("local commit and push hooks let the commit and the push go ahead", claim, evidence)
+            self.assertTrue(warning, evidence)
+            self.assertEqual(re.findall(r"as an? `([A-Z_]+)` warning", guide), warning, evidence)
+            self.assertEqual(re.findall(r"print an? `(\w+)` warning", claim), warning, evidence)
+
+    def test_before_push_and_hosted_checks(self) -> None:
+        policy = " ".join(self.section("AGENTS.md", "## 9. Validation", "- A publication").split())
+        guide = " ".join(self.section("CONTRIBUTING.md", "### The fast path", "### The full gates").split())
+        hosted = " ".join(self.section("docs/CI.md", "\n`CI required` needs ", ".").split())
+        local = self.section("tools/contrib_check.py", "def run(base:", "\ndef ")
+        gates = set(re.findall(r"\b(\w+_gate)\(", local))
+        jobs = self.section(".github/workflows/ci.yml", "\n  ci_required:", "\n    env:")
+        needs = re.findall(r"^    needs: \[(.+)\]$", jobs, re.M)
+        listed = guide.partition("The gates are ")[2].partition(". ")[0]
+        words = {"ruff_gate": "Ruff", "unit_gate": "Python test modules", "c_gate": "C compile",
+                 "markdown_gate": "markdownlint", "docs_gate": "documentation-freshness lint",
+                 "purity_gate": "purity gate", "publication_gate": "publication-safety audit"}
+        evidence = (f"AGENTS.md: {policy}\nCONTRIBUTING.md: {listed}\ndocs/CI.md: {hosted}\n"
+                    f"tools/contrib_check.py run: {gates}\n.github/workflows/ci.yml ci_required: {needs}")
+        self.assertTrue(gates and needs, evidence)
+        self.assertIn("Before the push, run `contrib-check`, then the local focused gates", policy, evidence)
+        self.assertIn("The hosted ones and the other full gates that apply must pass on the published head", policy,
+                      evidence)
+        self.assertEqual({gate for gate, name in words.items() if name in listed}, gates, evidence)
+        self.assertCountEqual(re.findall(r"`(\w+)`", hosted), needs[0].split(", "), evidence)
+
+    def test_main_smoke(self) -> None:
+        from tools import ci_paths
+
+        row = self.section("CONTRIBUTING.md", "| Main smoke steps", "\n")
+        summary = self.section("CONTRIBUTING.md", "| Hygiene and security |", "\n")
+        workflow = ".github/workflows/ci.yml"
+        native = self.section(workflow, "\n  native_tools:", "\n  linux_gcc")
+        hygiene = self.section(workflow, "\n  hygiene:", "\n  public_export:")
+        words = {"workflow_dispatch": "manual", "schedule": "nightly", "merge_group": "merge-group"}
+        events = {words.get(event, event) for event in ci_paths.FULL_MATRIX_EVENTS | {"pull_request"}
+                  if ci_paths.classify(["README.md"], event_name=event)["run_main_smoke"] == "true"}
+        with patch.dict(os.environ, GITHUB_REF="refs/heads/main"):
+            if ci_paths.classify(["README.md"], event_name="push")["run_main_smoke"] == "true":
+                events.add("pushes to `main`")
+        evidence = f"CONTRIBUTING.md: {row}\ntools/ci_paths.py run_main_smoke: {events}"
+        listed = row.partition("gap check, on ")[2].partition(" runs.")[0]
+        self.assertCountEqual(re.split(r" and on |, | and ", listed), events, evidence)
+        guard = " ".join(native.partition("needs.classify.result == 'success' &&")[2].partition("}}")[0].split())
+        commands = re.findall(r"`(python tools/[^`]+)`", row)
+        part = re.findall(r"When the native gates run, their `(\w+)` part runs the same commands instead", row)
+        smoke = [step for step in hygiene.split("\n      - name: ") if "outputs.run_main_smoke ==" in step]
+        runs = re.findall(r"^        run: (.+)$", "\n".join(smoke), re.M)
+        evidence += f"\n{workflow} hygiene: {runs}, native_tools: {guard}"
+        self.assertTrue(commands and guard and part, evidence)
+        self.assertIn("the main smoke when it runs here", summary, f"{evidence}\n{summary}")
+        self.assertCountEqual(commands, runs, evidence)
+        for command in commands:
+            for job, block, condition in (
+                ("native_tools", native, f"matrix.part == '{part[0]}'"),
+                ("hygiene", hygiene, "${{ needs.classify.outputs.run_main_smoke == 'true' && !(" + guard + ") }}"),
+            ):
+                steps = [step for step in block.split("\n      - name: ") if f"        run: {command}\n" in step]
+                conditions = re.findall(r"^        if: (.+)$", "\n".join(steps), re.M)
+                self.assertEqual(conditions, [condition], f"{evidence}\n{job} {command}: {conditions}")
+
+    def test_network_in_tests(self) -> None:
+        policy = self.section("AGENTS.md", "**No network use**", "(Section 5)")
+        review = self.section(".github/REVIEW.md", "#isolation)).", "(`AGENTS.md` hard limits)")
+        fixture = self.section("tools/test_prereq_fetcher.py", "class TestPrerequisiteFetcher", "    def test_")
+        server = re.findall(r'self.server = ThreadingHTTPServer\(\("([^"]+)", 0\)', fixture)
+        client = re.findall(r'"url": f"http://([^:]+):{self.server.server_port}', fixture)
+        hosts = re.findall(r'"allowed_hosts": \["([^"]+)"\]', fixture)
+        evidence = (f"AGENTS.md: {policy}\n.github/REVIEW.md: {review}\n"
+                    f"tools/test_prereq_fetcher.py server: {server}, client: {client}, allowed_hosts: {hosts}")
+        self.assertTrue(server and server == client == hosts, evidence)
+        self.assertIn("no external service in tests", " ".join(policy.split()), evidence)
+        try:
+            loopback = ipaddress.ip_address(server[0]).is_loopback
+        except ValueError:
+            self.fail(evidence)
+        self.assertTrue(loopback, evidence)
+        self.assertRegex(" ".join(review.split()), r"^No test contacts an external service: .*or a loopback server "
+                         r"of its own$", evidence)
+
+    def test_interpreter_floor(self) -> None:
+        contract = self.section("docs/ARCHITECTURE.md", "## Current execution contract", "\n## ")
+        source = (ROOT / "src/rt/guest_interp.c").read_text(encoding="utf-8")
+        # The fetch and decode helpers end with the result for an instruction they refuse.
+        functions = re.findall(r"^static SrGuestInterpResult (\w+)\((.*?)\n}", source, re.M | re.S)
+        stops = [(name, result) for name, body in functions
+                 for result in re.findall(r"(SR_GUEST_INTERP_\w+);$", body)]
+        rows = [(name, result) for result, name in re.findall(r"`(SR_GUEST_INTERP_\w+)`\s+\(`(\w+)`\)", contract)]
+        rule = " ".join(" ".join(item.split()) for item in contract.split("\n- ") if "interpreter floor" in item.lower())
+        evidence = f"docs/ARCHITECTURE.md: {rule} {rows}\nsrc/rt/guest_interp.c: {stops}"
+        self.assertTrue(stops, evidence)
+        self.assertCountEqual(rows, stops, evidence)
+        self.assertIn("only analyzer-owned spans run", rule, evidence)
+        self.assertRegex(rule, r"Do not broaden the interpreter floor without .*new execution contract "
+                         r"and adding a test", evidence)
 
 
 class TestPlayerExitCodeGuide(unittest.TestCase):
