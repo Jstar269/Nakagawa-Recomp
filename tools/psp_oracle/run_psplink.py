@@ -324,6 +324,7 @@ CAMPAIGN_CASE_ESTIMATE_SECONDS = {
 # bus-166 pass (2026-10-26), the probe thread survived the stop, host0 went silent and the device needed a
 # power cycle.
 CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
+    **{case: 60 for _, case, _ in _parse_golden.PENDING_HLE},
     "ge-timing": 180,
     # ge-exact-*: 24 to 68 lists each, with 64K pixels compared by the CPU after every one.
     **{case: 180 for case in _parse_golden.GE_EXACT_COMPARED},
@@ -368,6 +369,7 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     "vfpu-prefix-forms": 120,           # 489 records
     "vfpu-prefix-widths": 120,          # 468 records
     "vfpu-prefix-rest": 120,            # 380 records
+    "vfpu-overlap": 30,                 # 66 records
     "at3-starts": 120,                  # 434 records
     "at3-refusals": 120,                # 386 records
     "ge-signal-handlers": 120,          # 38 cells of up to half a second

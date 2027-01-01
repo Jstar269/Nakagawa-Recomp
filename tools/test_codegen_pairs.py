@@ -23,6 +23,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import importlib
+import itertools
 import os
 import shutil
 import struct
@@ -144,11 +145,15 @@ def pspsdk_build(work: Path, source: str, text: str, script: str) -> None:
                                    f"cd '{showcase._host_path(work)}'; {script}"))
 
 
-def _run(argv: list[str]) -> str:
+def _ran(argv: list[str]) -> subprocess.CompletedProcess[str]:
     done = subprocess.run(argv, capture_output=True, text=True, cwd=ROOT)
     if done.returncode != 0:
         raise AssertionError(f"{argv[:3]} exited {done.returncode}\n{done.stdout[-2000:]}{done.stderr[-4000:]}")
-    return done.stdout
+    return done
+
+
+def _run(argv: list[str]) -> str:
+    return _ran(argv).stdout
 
 
 class Runtime:
@@ -178,16 +183,23 @@ class Fixture:
     """A guest image, its translation and the executable that runs both lanes."""
 
     def __init__(self, runtime: Runtime, name: str, bodies: list[list[int]], *,
-                 mutant: str | None = None, data: bytes = b"", linked: Path | None = None):
+                 mutant: str | None = None, data: bytes = b"", linked: Path | None = None,
+                 inner: dict[int, tuple[int, ...]] | None = None):
         assert GCC is not None
-        # The first function calls every other one, so the analyzer owns each as an entry.
-        head = 2 * len(bodies) + 2
+        # The first function calls every other one, so the analyzer owns each as an entry. ``inner``
+        # gives a body (by index) further entries, at words of its own, kept in self.inner.
+        inner = inner or {}
+        head = 2 * (len(bodies) + sum(map(len, inner.values()))) + 2
         words: list[int] = [NOP] * head
         self.entries: list[int] = []
+        self.inner: dict[int, list[int]] = {}
         for index, body in enumerate(bodies):
             self.entries.append(BASE + 4 * len(words))
-            words[2 * index] = 0x0C000000 | (self.entries[-1] >> 2) & 0x03FFFFFF
+            if index in inner:
+                self.inner[index] = [self.entries[-1] + 4 * word for word in inner[index]]
             words += body
+        for index, entry in enumerate((*self.entries, *itertools.chain(*self.inner.values()))):
+            words[2 * index] = 0x0C000000 | (entry >> 2) & 0x03FFFFFF
         words[head - 2] = JR_RA
         self.dir = runtime.work / name
         self.dir.mkdir()
@@ -223,7 +235,8 @@ class Fixture:
         """(end state, instruction records) of each run. A run's first record is its entry."""
         plan, trace = self.dir / f"{lane}.plan", self.dir / f"{lane}.trace"
         plan.write_text("".join(" ".join(f"{v:x}" for v in run) + "\n" for run in runs), encoding="ascii")
-        states = _run([str(self.exe), lane, str(self.image), f"{BASE:x}", str(plan), str(trace), ram]).splitlines()
+        done = _ran([str(self.exe), lane, str(self.image), f"{BASE:x}", str(plan), str(trace), ram])
+        states, self.errors = done.stdout.splitlines(), done.stderr
         if len(states) != len(runs):
             raise AssertionError(f"{lane}: {len(states)} of {len(runs)} runs reported")
         records: list[list[str]] = []
@@ -490,14 +503,171 @@ class BranchPairTests(unittest.TestCase):
                     state = _state(line)
                     self.assertEqual((state["rc"], state["r2"], state["r3"]), (0, v0, v1))
 
-    def test_mtvc_unrecorded_gaps_stop(self):
-        bodies = [[0x48E50083] + [NOP] * gap + [0x49010002, FELL, TOOK, JR_RA, NOP] for gap in (3, 4, 5)]
+    def test_psp_overlap_conditions(self):
+        # PSP-VFPU-OVERLAP-001. Each pair is taken with CC0 initially clear, then set.
+        # mtv to S000 is outside the guest interpreter floor. Its AOT control
+        # must leave CC alone. The two (0, 0) pairs do not identify a CC value.
+        mtvc, mtv = 0x48E50083, 0x48E50000
+        bvt, bvf = 0x49010002, 0x49000002
+        cases = [(mtvc, bvt, 6, (1, 0)), (mtvc, bvf, 3, (1, 0))]
+        for gap in (3, 4, 5):
+            cases.extend([(mtvc, bvt, gap, (0, 1)), (mtv, bvt, gap, (0, 1)), (mtv, bvf, gap, (1, 0))])
+        bodies = [[writer] + [NOP] * gap + [branch, 0x34020001, 0x34020000, JR_RA, NOP]
+                  for writer, branch, gap, _ in cases]
+        fixture = Fixture(self.runtime, "overlap", bodies)
+        for entry, (writer, branch, gap, pair) in zip(fixture.entries, cases, strict=True):
+            runs = [(entry, 0, old, 0, 1 - old, 0) for old in (0, 1)]
+            for lane in ("aot", "interp"):
+                with self.subTest(writer=hex(writer), branch=hex(branch), gap=gap, lane=lane):
+                    states = [_state(line) for line, _ in fixture.lane(lane, runs)]
+                    if writer == mtv and lane == "interp":
+                        self.assertEqual([s["rc"] for s in states], [-4, -4])
+                        continue
+                    self.assertEqual([s["rc"] for s in states], [0, 0])
+                    self.assertEqual(tuple(s["r2"] for s in states), pair)
+                    self.assertEqual([s["cc"] for s in states], [1, 0] if writer == mtvc else [0, 1])
+
+    def test_mtvc_unknown_reads_stop(self):
+        # bvf 4 and 5 each fell through twice. Change one property at a time
+        # from a known read: polarity, likely, CC selector, intervening word.
+        readers = [(0x49000002, [NOP] * n) for n in (4, 5)]
+        readers += [(word, [NOP] * 3) for word in (0x49030002, 0x49020002, 0x49050002, 0x49040002)]
+        readers += [(0x49010002, [NOP, 0x24030001, NOP])]
+        bodies = [[0x48E50083, *gap, word, FELL, TOOK, JR_RA, NOP] for word, gap in readers]
         fixture = Fixture(self.runtime, "unknown", bodies)
-        for entry in fixture.entries:
-            run = [(entry, 0, 0, 0, 1, 0)]
-            with self.assertRaisesRegex(AssertionError, "Unknown branch timing after mtvc"):
-                fixture.lane("aot", run)
-            self.assertEqual(_state(fixture.lane("interp", run)[0][0])["rc"], -4)
+        for entry, reader in zip(fixture.entries, readers, strict=True):
+            for old in (0, 1):
+                with self.subTest(reader=reader, old=old):
+                    run = [(entry, 0, old, 0, 1 - old, 0)]
+                    with self.assertRaisesRegex(AssertionError, "Unknown branch timing after mtvc"):
+                        fixture.lane("aot", run)
+                    self.assertEqual(_state(fixture.lane("interp", run)[0][0])["rc"], -4)
+                    self.assertIn(f"pc 0x{entry + 4 * len(reader[1]) + 4:08x}: Unknown branch timing after mtvc",
+                                  fixture.errors)
+
+    def test_mtvc_condition_crosses_an_entry(self):
+        # A call names a word between the write and the branch, the branch itself included, so
+        # the straight line is two functions. The line still reads what PSP-VFPU-OVERLAP-001
+        # and pspautotests vbranch_hazard recorded, and a call to the second entry skips the
+        # write and reads the live bit.
+        bvf, bvt, bvfl, bvtl = 0x49000002, 0x49010002, 0x49020002, 0x49030002
+        cases = [(gap, split, branch) for gap in range(7) for split in range(gap + 1)
+                 for branch in (bvf, bvt, bvfl, bvtl)]
+        # v0 is 1 after a taken branch and 0 after one that fell through.
+        bodies = [[0x48E50083] + [NOP] * gap + [branch, 0x34020001, 0x34020000, JR_RA, NOP]
+                  for gap, _, branch in cases]
+        fixture = Fixture(self.runtime, "crossed", bodies,
+                          inner={index: (1 + split,) for index, (_, split, _) in enumerate(cases)})
+        fell, called, stops = [], [], []
+        for index, (gap, split, branch) in enumerate(cases):
+            entry, (inner,) = fixture.entries[index], fixture.inner[index]
+            on = branch in (bvt, bvtl)
+            known = gap < 3 or gap == 6 or branch == bvt or (branch == bvf and gap == 3)
+            for old in (0, 1):
+                case, seen = (gap, split, hex(branch), old), old if gap < 6 else 1 - old
+                called.append(((inner, 0, old, 0, 1 - old, 0), (*case, int(old == on))))
+                if known:
+                    fell.append(((entry, 0, old, 0, 1 - old, 0), (*case, int(seen == on))))
+            if not known:
+                stops.append(((entry, 0, split & 1, 0, 1 - (split & 1), 0), entry + 4 * gap + 4))
+        self.assertEqual((len(cases), len(stops)), (112, 41))
+        for lane in ("aot", "interp"):
+            for way, rows in (("fell through", fell), ("called", called)):
+                with self.subTest(lane=lane, way=way):
+                    states = [_state(line) for line, _ in fixture.lane(lane, [run for run, _ in rows])]
+                    self.assertEqual({state["rc"] for state in states}, {0})
+                    self.assertEqual([(*case[:-1], state["r2"]) for (_, case), state in zip(rows, states, strict=True)],
+                                     [case for _, case in rows])
+        for run, pc in stops:
+            with self.subTest(run=run):
+                with self.assertRaisesRegex(AssertionError, "Unknown branch timing after mtvc"):
+                    fixture.lane("aot", [run])
+                self.assertEqual(_state(fixture.lane("interp", [run])[0][0])["rc"], -4)
+                self.assertIn(f"pc 0x{pc:08x}: Unknown branch timing after mtvc", fixture.errors)
+
+    def test_mtvc_right_after_a_compare_crosses_entries(self):
+        # vcmp, mtvc and the branch in one line, with one to three entries after the compare. The branch
+        # sees an mtvc right after a vcmp at once (pspautotests vbranch_hazard), at every gap. With a nop
+        # before the mtvc, or from an entry that skips the vcmp, the mtvc stands alone: old bit, or a stop.
+        cases: list[tuple[int, int, int, tuple[int, ...]]] = [
+            (lead, gap, branch, entries)
+            for lead in (0, 1) for gap in (0, 1, 3, 4, 5, 6) for branch in (0x49000002, 0x49010002)
+            for count in (1, 2, 3) for entries in itertools.combinations(range(1, lead + gap + 3), count)
+            if lead + 1 in entries]
+        for known in ((0, 1, 0x49010002, (1, 2)), (0, 3, 0x49010002, (1, 2)), (0, 4, 0x49000002, (1, 2)),
+                      (1, 3, 0x49010002, (1, 2, 4))):
+            self.assertIn(known, cases)
+        # The compare is vcmp.s FL (never) or TR (always); the mtvc then writes the other bit.
+        bodies = [[0x6C000000 | 4 * (index & 1), *[NOP] * lead, 0x48E50083, *[NOP] * gap,
+                   branch, 0x34020001, 0x34020000, JR_RA, NOP] for index, (lead, gap, branch, _) in enumerate(cases)]
+        fixture = Fixture(self.runtime, "compared", bodies,
+                          inner={index: entries for index, (*_, entries) in enumerate(cases)})
+        groups: dict[int, list[tuple[tuple[int, ...], tuple[Any, ...]]]] = {}
+        stops: dict[int, list[tuple[tuple[int, ...], int]]] = {}
+        for index, (lead, gap, branch, entries) in enumerate(cases):
+            old, bvt = index & 1, branch == 0x49010002
+            for start in (0, *entries):
+                pc = fixture.entries[index] + 4 * start
+                run = (pc, 0, old, 0, 1 - old, 0)
+                if start > lead + 1:                    # skips the mtvc: the live bit
+                    seen = old
+                elif start == 0 and lead == 0:          # the vcmp just before it
+                    seen = 1 - old
+                elif not bvt and gap in (4, 5):
+                    stops.setdefault(start, []).append((run, fixture.entries[index] + 4 * (lead + 1 + gap + 1)))
+                    continue
+                else:
+                    seen = old if gap < 6 else 1 - old
+                groups.setdefault(start, []).append((run, (lead, gap, hex(branch), entries, int(seen == bvt))))
+        # Another entry of a run can't be a run's start in the same lane call.
+        for lane in ("aot", "interp"):
+            for start, rows in groups.items():
+                with self.subTest(lane=lane, start=start):
+                    states = [_state(line) for line, _ in fixture.lane(lane, [run for run, _ in rows])]
+                    self.assertEqual({state["rc"] for state in states}, {0})
+                    self.assertEqual([(*case[:-1], state["r2"]) for (_, case), state in zip(rows, states, strict=True)],
+                                     [case for _, case in rows])
+        self.assertEqual({start: len(rows) for start, rows in stops.items()}, {0: 51, 1: 51, 2: 51})
+        for start, refused in stops.items():
+            states = [_state(line) for line, _ in fixture.lane("interp", [run for run, _ in refused])]
+            self.assertEqual({state["rc"] for state in states}, {-4})
+            for run, pc in refused[::4]:
+                with self.subTest(start=start, run=run):
+                    with self.assertRaisesRegex(AssertionError, "Unknown branch timing after mtvc"):
+                        fixture.lane("aot", [run])
+                    self.assertIn(f"pc 0x{pc:08x}: Unknown branch timing after mtvc", fixture.errors)
+
+    def test_an_entry_in_the_line_after_mtvc_by_call_and_by_branch(self):
+        # Real calls of each entry, and a second way into the line, by a branch. The generator walks that
+        # way first, before it has seen the mtvc.
+        bvf, bvt, slow = 0x49000002, 0x49010002, 0x14C00005    # slow: bne a2, zero, to the mtvc
+        end = [0x34020001, 0x34020000, JR_RA, NOP]
+        layouts: list[tuple[list[int], tuple[int, ...], list[int]]] = [     # words, entries, v0 from each way in
+            ([0x6C000004, 0x48E50083, NOP, bvt, *end], (1, 2), [0, 1, 1]),
+            ([0x6C000004, 0x48E50083, NOP, NOP, NOP, bvt, *end], (1, 2), [0, 1, 1]),
+            ([0x6C000004, NOP, 0x48E50083, NOP, NOP, NOP, bvf, *end], (1, 2, 4), [0, 0, 0, 0]),
+            ([slow, NOP, 0x10000005, NOP, NOP, NOP, 0x48E50083, NOP, NOP, NOP, bvt, *end], (9,), [1, 1]),
+        ]
+        places = [0]
+        for words, _, _ in layouts:
+            places.append(places[-1] + len(words))
+        callers = sum(1 + len(entries) for _, entries, _ in layouts)
+        first = BASE + 4 * (4 * callers + 2)    # after the fixture's own call of every entry
+        bodies = [words for words, _, _ in layouts]
+        want = []
+        for place, (_, entries, answers) in zip(places, layouts, strict=False):
+            for start, answer in zip((0, *entries), answers, strict=True):
+                target = first + 4 * (place + start)
+                bodies.append([0x27BDFFF0, 0xAFBF0000, 0x0C000000 | target >> 2 & 0x03FFFFFF, NOP,
+                               0x8FBF0000, 0x27BD0010, JR_RA, NOP])
+                want.append(answer)
+        fixture = Fixture(self.runtime, "calls", bodies, inner={i: entries for i, (_, entries, _) in enumerate(layouts)})
+        self.assertEqual(fixture.entries[0], first)
+        for lane in ("aot", "interp"):
+            for slowly in (0, 1):   # a2: into the line by the branch over the mtvc, or through it
+                with self.subTest(lane=lane, slowly=slowly):
+                    runs = [(entry, 0, 1, 0, 0, slowly) for entry in fixture.entries[len(layouts):]]
+                    self.assertEqual([_state(line)["r2"] for line, _ in fixture.lane(lane, runs)], want)
 
     def test_psp_denormal(self):
         # pspautotests a9b26db tests/cpu/fpu/denormal.expected, both FS settings and every RM.

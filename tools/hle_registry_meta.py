@@ -5396,6 +5396,14 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "runs a pending callback, then waits the full duration; the context refusal is recorded, the callback order and the delay's length are source-tested, not measured",
     },
+    "h_KernelStdioPrintf": {
+        "status": "partial",
+        "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-314, boot 523): StdioForKernel printf returned 3, 4 and 0",
+            "tests/native/hle_thread_selftest.c:test_guest_log_framing",
+        ],
+        "limitation": "Only three readable formats through the kernel bridge were measured. Output goes to the host log. Bad pointers remain unmeasured.",
+    },
     "h_KernelPrintf": {
         "status": "partial",
         "evidence": [
@@ -5605,6 +5613,14 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "the mode 1 peeks (paused 2, stalled 3, 0 after a reset) and the 0x80000107 for modes 2 and -1 are measured (PSP-GE-CONTROL-001, PSP-GE-SYNC-001); the mode 0 wait frees completed lists' slots, so their peeks read 0x80000100 afterwards (measured); after a reset of a stalled list the PSP's mode 0 returned in some launches and did not return in others, and the runtime returns. "
                       "The wait returns 0x80020064 in a finish callback or VBLANK handler and 0x800201A7 on a thread with dispatch or interrupts suspended.",
+    },
+    "h_CacheInvalidateRangeOther": {
+        "status": "partial",
+        "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-320, boot 525): 0 for one aligned 64-byte line of the program's own memory",
+            "tests/native/hle_thread_selftest.c:test_icache_maintenance_returns_zero_for_every_range",
+        ],
+        "limitation": "only the return for that one line is recorded, by a build that did not check its import link; NULL, an unaligned start, other sizes and a range past the end of memory answer 0 here and are not measured; what the cache drops was not read, and binding a code overlay at this call is a project behavior",
     },
     "h_DcacheRangeMaintenance": {
         "status": "partial",
@@ -6999,11 +7015,9 @@ WAIVERS: tuple[FindingWaiver, ...] = ()
 UNREVIEWED_REASONS: dict[str, str] = {
     "h_AtracEndEntry": "counts the call and answers 0; what the PSP frees, and its result while an id is in use, need a PSP measurement",
     "h_CacheInvalidateAllOther": "serves sceKernelIcacheInvalidateAll and sceKernelIcacheClearAll; the result of each needs a PSP measurement",
-    "h_CacheInvalidateRangeOther": "the results for a NULL, misaligned or oversized range need a PSP measurement",
-    "h_CreateNotifyCallback": "the NID does not derive from this name, so the real function must be identified first",
-    "h_DeleteNotifyCallback": "the NID does not derive from this name, so the real function must be identified first",
-    "h_KernelStdioPrintf": "answers the length of the text; the return value needs a PSP measurement",
-    "h_LoadExec": "the refusals and what the next program receives need a PSP measurement",
+    "h_CreateNotifyCallback": "PSP-HLE-315 looked in four libraries, two of them with a control that worked, and didn't find it. The NID does not derive from this name. Its identity and signature remain unknown.",
+    "h_DeleteNotifyCallback": "PSP-HLE-315 looked in four libraries, two of them with a control that worked, and didn't find it. The NID does not derive from this name. Its identity and signature remain unknown.",
+    "h_LoadExec": "PSP-HLE-321 (boot 526) recorded 0x80020149, a permission error, for a missing file asked by a program that PSPLink had started; what a game booted from its disc gets, and what the next program receives, still need a PSP measurement",
     "h_LoadModuleByID": "the descriptor load has a synthetic NID test in test_runtime_placed_modules but still needs a PSP recording",
     "h_ModuleLogPrint": "one game's own log call, not a PSP function; #5787 checked it against that game, and its status as a stand-in for one title is still to be decided",
     "h_MpegAvcDecode": "the first call gives no picture and Stop the last one: after a YCbCr stop (PSP-MPEG-YCBCR-001, boot 416) and in a fresh movie (pspautotests c7536502 mpeg/decodeend). The same after a reopen, a DecodeStop or a flush is not measured. A host decoder may take longer. Other waits and errors need PSP checks.",

@@ -534,7 +534,8 @@ vfpu-interp-selftest: $(GENERIC_TITLE_CONFIG_HEADER) $(BUILD_DIR)/vfpu_overlap_d
 		tests/native/vfpu_interp_selftest.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/stale_code.c src/rt/title_config.c src/rt/perf.c $(NK_CORE_SELFTEST_LIBS) -lm
 	$(BUILD_DIR)/vfpu_interp_selftest.exe
 
-$(BUILD_DIR)/vfpu_overlap_diff_cases.h: tools/vfpu_overlap_diff_gen.py tools/codegen.py
+$(BUILD_DIR)/vfpu_overlap_diff_cases.h: tools/vfpu_overlap_diff_gen.py tools/codegen.py \
+		tools/vfpu_coverage_report.py tools/vfpu_synth_gen.py
 	"$(PYTHON)" tools/vfpu_overlap_diff_gen.py $@
 
 # Canonical Allegrex/VFPU float-to-word fixed-vector regression. Expected

@@ -10,6 +10,7 @@ import ast
 import functools
 import hashlib
 import io
+import itertools
 import json
 import os
 import re
@@ -4186,8 +4187,9 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {196, 197, 198, 199}
                          | {204, 206, 207, 208, 209, 210, 211, 212, 213, 215, 216, 217, 280}
                          | {270, 271, 272, 273, 274, 289, 290, 294, 296, 1272}
-                         | {285, 286, 287, 288, 293, 298, 299, 303}
+                         | {285, 286, 287, 288, 293, 298, 299, 303, 309}
                          | {260, 261, 262, 263, 301, 304, 305, 311}
+                          | {310} | set(range(314, 336))
                          | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292, 313}
                          | {230, 231, 232, 233, 234, 236, 291}
                          | {275, 276, 277, 278, 279, 1275}
@@ -5756,6 +5758,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-GE-TIME-001",
                 # The 2026-12-29 (UTC) vfpu-prefix-rest run of 66c2337765be (#326, boot 504, XMB context).
                 "PSP-VFPU-PREFIX-004",
+                "PSP-VFPU-OVERLAP-001", "PSP-HLE-315", "PSP-HLE-314",  # 2026-12-31, boots 521..523
+                "PSP-HLE-320", "PSP-HLE-321",  # 2027-01-01 (UTC), boots 525 and 526
                 # The 2026-12-28 (UTC) hle-mpeg-lifecycle run of c935766ddc4f (#6094, boot 470, game context).
                 "PSP-HLE-MPEG-LIFECYCLE-001",
                 # The 2026-12-28 (UTC) hle-mpeg-rest run of 84033a47936f (#302, boot 486, game context).
@@ -5874,6 +5878,7 @@ class PspDmacProbeTests(unittest.TestCase):
                 # 2026-12-26: hle-font-faults (a5d6c0abb, boot 408, game context): 25 records, then the
                 # console hung and needed a power cycle. Never run again.
                 "PSP-HLE-FONT-CALLS-002",
+                "PSP-HLE-319",  # Boot 524, FAIL and PSPLink stopped responding.
                 "PSP-HLE-PSMF-PLAYER-001",  # Boot 410 left four threads behind.
             },
         )
@@ -8932,6 +8937,9 @@ class HleMeasureProbeTests(unittest.TestCase):
     def _shared_section(self) -> str:
         """Probe text outside every family section (common helpers and main)."""
         text = self.probe
+        # #6301 has its own build switch. Its worker is absent from every older PRX.
+        start = text.index("#ifdef HLE_PENDING\n/* #6301")
+        text = text[:start] + text[text.index("#endif /* HLE_PENDING */", start):]
         spans = sorted({self._family_span(text, macro)
                         for _case, _cid, _stem, _block, macro, _test in self.ALL_FAMILIES})
         for start, end in reversed(spans):
@@ -8948,6 +8956,7 @@ class HleMeasureProbeTests(unittest.TestCase):
         # The self stop-unload helper PRX (case 172) and the no-start helper PRXs (cases 197-199)
         # are built from their own sources, not families.
         registered = (*self.ALL_FAMILIES, *HleIssuesProbeTests.CASES, ("hle-intr-order", 216),
+                      *((case, n) for n, case, _ in parse_golden.PENDING_HLE if case.startswith("hle-")),
                       ("hle-self-stop-helper", 172),
                       ("hle-nostart-helper", 197), ("hle-stoponly-helper", 198),
                       ("hle-nostart-lib-helper", 199), ("hle-module-calls-helper", 242),
@@ -9325,7 +9334,7 @@ class HleMeasureProbeTests(unittest.TestCase):
     def test_every_loop_is_bounded_except_the_module_stop_park(self) -> None:
         self.assertEqual(self.probe.count("while ("), 3)
         self.assertIn("while (poll == 1 && w[1] < HLE_ION_POLL_CAP)", self.probe)
-        self.assertIn("while (!s_hle_stop_requested)", self.probe)
+        self.assertIn("while (!s_hle_stop_requested || s_hle_restart_needed)", self.probe)
         self.assertIn("while (offset < length)", self.probe)
         self.assertIn("for (uint32_t i = 0; i < HLE_POLL_ITERATIONS; i++) {", self.probe)
         self.assertRegex(self.probe, r"#define HLE_POLL_ITERATIONS 200u")
@@ -10767,7 +10776,8 @@ class HleIssuesProbeTests(unittest.TestCase):
         for section in [("HLE_CASE_VFPU_FORMS",), ("HLE_CASE_INTR_CAUSE",), ("HLE_CASE_CPU_EDGES",),
                         ("HLE_CASE_INTR_ORDER",),
                         ("HLE_CASE_CPU_LOOPS",), ("HLE_CASE_IO_TIMES",),
-                        ("HLE_CASE_VFPU_PREFIX_FORMS", "HLE_CASE_VFPU_PREFIX_WIDTHS", "HLE_CASE_VFPU_PREFIX_REST"),
+                        ("HLE_CASE_VFPU_PREFIX_FORMS", "HLE_CASE_VFPU_PREFIX_WIDTHS", "HLE_CASE_VFPU_PREFIX_REST",
+                         "HLE_CASE_VFPU_OVERLAP"),
                         *((macro,) for macro in [*new_macros, *reversed(macros)])]:
             start = text.rindex(f"#if {' || '.join(f'PSP_ORACLE_CASE == {macro}' for macro in section)}\n")
             closing = f"#endif /* {', '.join(section)} */"
@@ -10799,9 +10809,13 @@ class HleIssuesProbeTests(unittest.TestCase):
         self.assertIn("ifneq ($(filter $(BUILD_DIR)/probe_hle_issues.o,$(OBJS)),)\n"
                       "PRX_EXPORTS = $(BUILD_DIR)/probe_exports.exp\nendif\n", self.makefile)
         self.assertIn("int module_stop(SceSize args, void *argp)", self.probe)
-        # The bridge libraries are linked by the model-getter case only.
+        # The callback probe can only look up exports. It never imports kuKernelCall.
+        lookup = "LIBS += -lpspsystemctrl_user"
+        bridge = "LIBS += -lpspkubridge -lpspsystemctrl_user"
         self.assertEqual(re.findall(r"^LIBS \+= .*pspsystemctrl_user.*$", self.makefile,
-                                    re.MULTILINE), ["LIBS += -lpspkubridge -lpspsystemctrl_user"])
+                                    re.MULTILINE), [lookup, bridge, bridge])
+        self.assertIn("else ifneq ($(filter hle-callback-nids hle-icache,$(CASE)),)\n" + lookup + "\n", self.makefile)
+        self.assertIn("else ifeq ($(CASE),hle-printf)\n" + bridge + "\n", self.makefile)
         self.assertIn("LIBS += -lpspkubridge -lpspsystemctrl_user",
                       self._case_block("hle-issues-batch"))
 
@@ -10907,8 +10921,11 @@ class HleIssuesProbeTests(unittest.TestCase):
     def test_writer_round_trip_and_lifecycle_are_the_probe_hle_measure_copies(self) -> None:
         for signature in self.SHARED_FUNCTIONS:
             with self.subTest(function=signature):
-                self.assertEqual(HleMeasureProbeTests._function_body(self.probe, signature),
-                                 HleMeasureProbeTests._function_body(self.measure, signature))
+                body = HleMeasureProbeTests._function_body(self.measure, signature)
+                if "module_stop" in signature:      # only the cases of that file can need a restart
+                    self.assertEqual(body.count(" || s_hle_restart_needed"), 1)
+                    body = body.replace(" || s_hle_restart_needed", "")
+                self.assertEqual(HleMeasureProbeTests._function_body(self.probe, signature), body)
         for define in ('#define HLE_DONE_ID HLE_CAMPAIGN_ID "-done"',
                        "#define HLE_SENTINEL 0xA5A5A5A5u",
                        '#define HLE_SENTINEL_HEX "0xA5A5A5A5"',
@@ -10946,7 +10963,7 @@ class HleIssuesProbeTests(unittest.TestCase):
                 "|| PSP_ORACLE_CASE == 184 "
                 "|| PSP_ORACLE_CASE == 293 "
                 "|| PSP_ORACLE_CASE == 298 "
-                "|| PSP_ORACLE_CASE == 303 "
+                "|| PSP_ORACLE_CASE == 303 || PSP_ORACLE_CASE == 309 "
                 "|| PSP_ORACLE_CASE == 285 || PSP_ORACLE_CASE == 286 || PSP_ORACLE_CASE == 287 "
                 "|| PSP_ORACLE_CASE == 248\n")
         self.assertIn(head, self.probe)
@@ -10961,7 +10978,7 @@ class HleIssuesProbeTests(unittest.TestCase):
     def test_every_loop_and_wait_is_bounded(self) -> None:
         code = self.code
         self.assertEqual(sorted(re.findall(r"while \(([^{]*)\) \{", code)), sorted([
-            "!s_hle_stop_requested", "offset < length",
+            "!s_hle_stop_requested || s_hle_restart_needed", "offset < length",
             "(uint32_t)(sceKernelGetSystemTimeLow() - t) < hold",
             "(uint32_t)(sceKernelGetSystemTimeLow() - t0) < us",
             "(uint32_t)(sceKernelGetSystemTimeLow() - base) < us",
@@ -14497,7 +14514,7 @@ class VfpuPrefixFormsProbeTests(unittest.TestCase):
         cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
         start = cls.probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_FORMS || "
                                  "PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_WIDTHS || "
-                                 "PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_REST\n")
+                                 "PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_REST || PSP_ORACLE_CASE == HLE_CASE_VFPU_OVERLAP\n")
         cls.section = _c_code(cls.probe[start:cls.probe.index("#endif /* HLE_CASE_VFPU_PREFIX_FORMS, ", start)])
         table = cls.section[cls.section.index("s_pf_forms[PF_FORMS] = {"):]
         cls.widths, cls.rest, cls.forms = ([
@@ -14510,7 +14527,8 @@ class VfpuPrefixFormsProbeTests(unittest.TestCase):
     def test_route_and_log(self) -> None:
         for case, test_id, number in (("vfpu-prefix-forms", "PSP-VFPU-PREFIX-002", 293),
                                       ("vfpu-prefix-widths", "PSP-VFPU-PREFIX-003", 298),
-                                      ("vfpu-prefix-rest", "PSP-VFPU-PREFIX-004", 303)):
+                                      ("vfpu-prefix-rest", "PSP-VFPU-PREFIX-004", 303),
+                                      ("vfpu-overlap", "PSP-VFPU-OVERLAP-001", 309)):
             with self.subTest(case=case):
                 file = case.replace("-", "_")
                 self.assertIn(f"else ifeq ($(CASE),{case})\nCASE_ID = {number}\n", self.makefile)
@@ -14521,6 +14539,96 @@ class VfpuPrefixFormsProbeTests(unittest.TestCase):
                 self.assertEqual(self.rows[test_id]["prx"], f"{file}.prx")
                 self.assertEqual(_campaign_completeness_contract(case), "strict-golden-sequence")
                 self.assertIn(case, parse_golden.HLE_OBSERVATION_CASES)
+
+    def test_overlap_stream(self) -> None:
+        # pspautotests a9b26db vbranch_hazard has gap six. Only that control gates the probe.
+        case = "vfpu-overlap"
+        self.assertIn(case, tuple(CAMPAIGN_PROBE_CASES))
+        spec, counts = CAMPAIGN_PROBE_CASES[case]
+        row = self.rows[spec.test_id]
+        self.assertEqual(row["status"], "implemented")
+        self.assertEqual(row["hardware_evidence"], "MEASURED")
+        self.assertEqual(row["evidence_cases"], row["case_ids"])
+        self.assertEqual(row["case_ids"], [*spec.semantic_cases, spec.terminal_case])
+        self.assertNotIn(case, CAMPAIGN_QUEUE_CASES)
+        self.assertEqual(_campaign_host0_log_path(Path("/scratch"), case).name, "vfpu_overlap_log.txt")
+        self.assertLess(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS[case], 60)
+        stream = _campaign_stream(case, records={"mtvc-bvt-6": ("PASS", 1, 0)})
+        self.assertTrue(parse_campaign_probe_output(stream, case).complete)
+        for broken in (stream.replace("status=PASS", "status=FAIL", 1),
+                       stream.replace(" out1=0x00000000", "", 1)):
+            with self.assertRaises(ProtocolError):
+                parse_campaign_probe_output(broken, case)
+        self.assertLess(max(map(len, stream.splitlines())), 1536)
+        section = self.probe.split("#if PSP_ORACLE_CASE == HLE_CASE_VFPU_OVERLAP\n")[-1].split("#else")[0]
+        branches = re.findall(r'OV_BRANCH\("([\w-]+)", (0x\w+), (\d), (0x\w+)\)', section)
+        self.assertEqual(branches, [(f"{move}-{branch}-{gap}", writer, str(gap), reader)
+                                    for move, writer in (("mtvc", "0x48e80083"), ("mtv", "0x48e80000"))
+                                    for branch, reader in (("bvt", "0x49010002"), ("bvf", "0x49000002"))
+                                    for gap in ((6, 3, 4, 5) if (move, branch) == ("mtvc", "bvt") else (3, 4, 5))])
+        self.assertIn(r'.set noreorder\n\t', section)
+        self.assertIn(r'.word " #writer "\n\t.rept " #gap "\n\tnop\n\t.endr\n\t', section)
+        self.assertIn("taken[0] == 1 && taken[1] == 0", section)
+        self.assertIn("ok &= valid;", section)
+        names = [name for name, *_ in branches]
+        measured = re.findall(r'\{"([\w-]+)", (\d+), \{([^}]+)\}\}', section)
+        native = (Path(__file__).resolve().parents[1] / "tests/native/vfpu_interp_selftest.c").read_text(encoding="utf-8")
+        replay = native.split("static int check_vfpu_overlap_measured(void) {", 1)[1].split("\n}", 1)[0]
+        rows = re.findall(r'\{"([\w-]+)", \{([^}]+)\}, (\d+), (ov_\w+)\}', replay)
+        tables = dict(re.findall(r'uint32_t (ov_\w+)\[\]\[5\] = \{([^;]+)\};', replay))
+        self.assertEqual([(name, count, words.split()) for name, words, count, _ in rows],
+                         [(name, count, words.split()) for name, count, words in measured])
+        for name, _, count, table in rows:
+            self.assertEqual(len(re.findall(r"0x[0-9a-f]{8}u", tables[table])), 5 * int(count), name)
+        for name, count, words in measured:
+            names.append(name)
+            codes = [int(w, 16) for w in re.findall(r"0x([0-9a-f]{8})u", words)]
+            self.assertEqual(counts[name], 5 * int(count))
+            self.assertEqual(len(codes), 1 if name.startswith("pfx-") else int(count))
+            for code in codes:
+                codegen.vfpu_effect(0x08804000, code)
+        self.assertEqual(names, list(spec.semantic_cases))
+        # The S, T and D prefix of each cell, here, in the replay and in the words that the probe itself installs.
+        prefixes = [(0xe4, 0xe4, 0), (0xe7, 0xe4, 0), (0x100e7, 0xe4, 0), (0x100e4, 0xe4, 0), (0x1e4, 0xe4, 0),
+                    (0x10e7, 0xe4, 0), (0xe4, 0xe4, 0x55), (0xe4, 0xe4, 0xff), (0xe4, 0xe4, 0x100),
+                    (0xe4, 0xe4, 0x800), (0xe1, 0xe4, 0), (0xe4, 0xe7, 0), (0xe4, 0x100e7, 0), (0xe4, 0x100e4, 0),
+                    (0xe4, 0x1e4, 0), (0xe4, 0x10e7, 0), (0xe4, 0xe1, 0)]
+        table = replay[replay.index("prefix[][3] = {"):]
+        self.assertEqual([tuple(int(n, 0) for n in row) for row in re.findall(
+            r"\{(0x\w+), (0x\w+), (\w+)\}", table[:table.index("};")])], prefixes)
+        if shutil.which("gcc") is None:
+            self.skipTest("needs gcc for the installed prefixes")
+        cells = section[section.index("static const struct {"):]
+        source = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#define TN_IMAGE_WORDS 128
+#define TN_SENTINEL 0
+#define PF_CTL 12
+#define OV_BRANCH(...)
+#define hle_step(...)
+#define hle_record(...)
+static uint32_t pf_slot[4], s_pf_in[128], s_pf_out[1][128], s_pf_ctl[1][12];
+static void sceKernelDcacheWritebackAll(void) {}
+static void sceKernelIcacheInvalidateAll(void) {}
+static void pf_cell(const uint32_t *in, uint32_t *out, uint32_t *ctl) {
+    (void)in; (void)out; (void)ctl;
+    printf("%x %x %x %x\n", pf_slot[0], pf_slot[1], pf_slot[2], pf_slot[3]);
+}
+""" + cells + "int main(void) { return !hle_run(); }\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "cell.exe"
+            subprocess.run(["gcc", "-x", "c", "-", "-o", exe], input=source, text=True, check=True)
+            lines = subprocess.run([exe], capture_output=True, text=True, check=True).stdout.splitlines()
+        expected = []
+        for name, count, words in measured:
+            codes = re.findall(r"0x([0-9a-f]{8})u", words)
+            for i in range(int(count)):
+                a, b, c = prefixes[i + 1 if name.startswith("pfx-") else 0]
+                expected.append(f"{0xdc000000 | a:x} {0xdd000000 | b:x} {0xde000000 | c:x} "
+                                f"{codes[0 if name.startswith('pfx-') else i]}")
+        self.assertEqual((len(lines), lines), (683, expected))
 
     def test_every_form_is_one_the_runtime_runs_without_a_prefix(self) -> None:
         self.assertEqual([name for name, *_rest in self.forms], list(parse_golden.VFPU_PREFIX_FORMS))
@@ -16150,7 +16258,7 @@ class MemoryEdgeProbeTests(unittest.TestCase):
                 self.assertNotIn(banned, text)
         # Every for loop counts up to a bound; there is no while loop at all.
         self.assertNotIn("while (", self.code.replace("while (offset < length)", "")
-                         .replace("while (!s_hle_stop_requested)", ""))
+                         .replace("while (!s_hle_stop_requested || s_hle_restart_needed)", ""))
         for header in re.findall(r"for \(([^;]*;[^;]*;[^)]*)\)", self.code):
             self.assertRegex(header, r"^\w+ \w+ = 0; \w+ < .+; \w+\+\+$")
         self.assertNotIn("sceKernelDcacheWritebackInvalidateRange(ptr", self.code)
@@ -18165,6 +18273,44 @@ class GeTallProbeTests(unittest.TestCase):
         self.assertLess(run.index("tall_cells()"), run.index("vram[i] = s_tall_save[i]"))
         self.assertIn("sceGeRestoreContext", run)
 
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_the_shrink_samples_two_columns_of_sixteen_rows(self) -> None:
+        # The function itself, on a picture whose pixels at x = 120 and 360 name their row and column.
+        probe = probe_source(Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/probe_ge_sample.c")
+        start = probe.index("static int tall_shrink(void)\n")
+        source = r"""
+#include <stdint.h>
+#include <stdio.h>
+#define TALL_SMALL 0
+#define TALL_FB 0
+#define TALL_Z 0
+static uint16_t s_picture[480 * 272];
+#define GQ_VRAM(offset) ((uintptr_t)s_picture + (offset))
+static uint32_t s_gq_row[64];
+static int gq_late(void) { return 0; }
+static int tall_idle(void) { return 1; }
+#define gq_begin(...)
+#define gq_w(...)
+#define gq_vert(...)
+#define gq_prim(...)
+static int tall_submit(const char *name) {
+    (void)name;
+    for (int i = 0; i < 480 * 272; i++)
+        s_picture[i] = i % 480 == 120 ? 2 * (i / 480) : i % 480 == 360 ? 2 * (i / 480) + 1 : 0xffff;
+    return 1;
+}
+static void hle_record(const char *name, const char *status, uint32_t result, const uint32_t *out, uint32_t count) {
+    printf("%s %s %u %u", name, status, result, count);
+    for (uint32_t i = 7; i < count; i++) printf(" %u", out[i]);
+}
+""" + probe[start:probe.index("\n}\n", start) + 3] + "int main(void) { return !tall_shrink(); }\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "shrink.exe"
+            subprocess.run(["gcc", "-x", "c", "-", "-o", exe], input=source, text=True, check=True)
+            out = subprocess.run([exe], capture_output=True, text=True, check=True).stdout.split()
+        rows = (0, 1, 32, 64, 96, 128, 152, 153, 154, 155, 192, 229, 230, 231, 270, 271)
+        self.assertEqual(out, ["shrink", "PASS", "0", "39", *(str(2 * row + side) for row in rows for side in (0, 1))])
+
 
 class GeTimeProbeTests(unittest.TestCase):
     """CASE=ge-time-* (275 to 279, PSP-GE-TIME-001 to -005): the registered cells are the section's."""
@@ -18771,7 +18917,7 @@ class KernelSemanticsProbeTests(unittest.TestCase):
 
     def test_every_loop_is_bounded_and_nothing_waits_without_a_bound(self) -> None:
         self.assertEqual(sorted(re.findall(r"while \(([^{]*)\) \{", self.code)),
-                         ["!s_hle_stop_requested", "offset < length"])
+                         ["!s_hle_stop_requested || s_hle_restart_needed", "offset < length"])
         for banned in ("for (;;)", "do {", "goto ", "malloc("):
             self.assertNotIn(banned, self.code)
         headers = [self.code[loop.end():_c_close(self.code, loop.end() - 1)]
@@ -19994,6 +20140,642 @@ class HleHprmKeysProbeTests(unittest.TestCase):
         self.assertNotIn("NULL", self.section)
 
 
+class PendingHleTests(unittest.TestCase):
+    # The kernel a pending case runs on here. Main and the module's stop share one thread, each worker has its own,
+    # and one thread runs at a time. A worker runs while main waits for it, until it ends or stalls. The mode names the
+    # place: "hang x" never comes back from x, "back x" does after main has parked, and "log x" does while main opens
+    # the log for its restart line. The witness of case 310 (a weaker thread) runs when the next library call lets it.
+    # Another mode moves that, or names a fault. "name:5" is a fault in the fifth call alone.
+    KERNEL = r"""
+#include <pthread.h>
+#include <setjmp.h>
+#define HLE_PENDING
+#define HLE_SENTINEL 0xA5A5A5A5u
+#define _fini host_fini
+#define __libcglue_deinit host_deinit
+enum { MAIN = 99, TIMED_OUT = (int)0x800201a8u };
+static int fault(const char *name, int call) {
+    const size_t length = strlen(name);
+    return !strncmp(s_mode, name, length) &&
+           (!s_mode[length] || (s_mode[length] == ':' && atoi(s_mode + length + 1) == call));
+}
+static struct { int (*entry)(SceSize, void *); const char *name; int ended; } s_threads[16];
+static int s_threads_made, s_ready, s_hung, s_worker_runs, s_main_ran;
+static volatile int s_hle_restart_needed;
+static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_turn = PTHREAD_COND_INITIALIZER;
+static jmp_buf s_main;
+int probe_main(int argc, char **argv);
+int sceKernelExitThread(int status);
+static void hle_park_until_stop(void);
+static void give(int worker) { s_worker_runs = worker; pthread_cond_broadcast(&s_turn); }
+static void await(int worker) { while (s_worker_runs != worker) pthread_cond_wait(&s_turn, &s_lock); }
+static int is_witness(SceUID id) { return !strcmp(s_threads[id].name, "witness"); }
+static void *worker(void *id) {
+    pthread_mutex_lock(&s_lock);
+    await(1);
+    s_threads[(intptr_t)id].entry(0, NULL);
+    s_threads[(intptr_t)id].ended = 1;
+    give(0);
+    pthread_mutex_unlock(&s_lock);
+    return NULL;
+}
+static void run_witness(void) {
+    if (!s_ready) return;
+    s_ready = 0;
+    for (int id = 1; id <= s_threads_made; id++) if (is_witness(id)) s_threads[id].entry(0, NULL);
+}
+static uint32_t library(void) { if (s_hung) exit(9); if (!mode("late")) run_witness(); return 0; }
+static void stall(const char *place, int call) {
+    static int stalled;
+    if (strncmp(s_mode, "hang ", 5) && strncmp(s_mode, "back ", 5) && strncmp(s_mode, "log ", 4)) return;
+    const char *whole = s_mode;
+    s_mode = strchr(s_mode, ' ') + 1;
+    const int here = fault(place, call);
+    s_mode = whole;
+    if (!here || stalled++) return;
+    s_hung = 1;
+    give(0);
+    await(1);
+    s_hung = 0;
+}
+static void last_call(void) { static int call; stall("last", ++call); }
+/* The log's own lines go through the harness's writer. Case 322 also opens its module file. */
+#define HLE_LOG "log"
+#define HLE_CAMPAIGN_ID "pending"
+enum { PSP_O_RDONLY = 1, PSP_O_WRONLY, PSP_O_CREAT = 0x200, PSP_O_TRUNC = 0x400, PSP_O_APPEND = 0x100 };
+static SceUID sceIoOpen(const char *path, int flags, int access) {
+    (void)access;
+    if (strcmp(path, HLE_LOG)) return mode("no file") ? -2 : 5;
+    if (!(flags & PSP_O_APPEND)) exit(4);
+    if (s_worker_runs) stall("open", 1);
+    else if (s_hung) {
+        if (!s_hle_restart_needed) exit(4);     /* a stop is refused already while the line is written */
+        if (!strncmp(s_mode, "log ", 4)) { give(1); await(0); }
+    }
+    return 3;
+}
+static int sceIoWrite(SceUID fd, const void *text, SceSize size) { (void)fd; return printf("%.*s", (int)size, (const char *)text); }
+static int sceIoClose(SceUID fd) { if (fd == 5) { puts("close"); stall("close", 1); } return 0; }
+static int sceKernelLoadModuleByID(SceUID fd, int flags, void *option) {
+    (void)flags; (void)option;
+    if (fd != 5) exit(4);
+    last_call();
+    return mode("no module") ? (int)0x80020149 : 42;
+}
+static int sceKernelUnloadModule(SceUID id) { printf("unload %d\n", id); stall("unload", 1); return mode("loaded for good") ? -1 : id; }
+/* Main runs until it ends (1) or sleeps (0). */
+static int main_runs(void) {
+    switch (setjmp(s_main)) {
+    case 0:
+        if (s_main_ran++) hle_park_until_stop(); else probe_main(0, NULL);
+        exit(6);
+    case 1: return 1;
+    default: return 0;
+    }
+}
+static int sceKernelSleepThread(void) { longjmp(s_main, 2); }
+static SceUID sceKernelGetThreadId(void) { return MAIN; }
+static SceUID sceKernelCreateThread(const char *name, int (*entry)(SceSize, void *), int priority, int stack,
+                                    int attributes, void *option) {
+    (void)priority; (void)stack; (void)attributes; (void)option;
+    if (s_hung) exit(8);    /* no part starts once one is late */
+    s_threads[++s_threads_made].entry = entry;
+    s_threads[s_threads_made].name = strcmp(name, "nk-witness") ? "worker" : "witness";
+    return s_threads_made;
+}
+static int sceKernelStartThread(SceUID id, SceSize size, void *args) {
+    (void)size; (void)args;
+    if (is_witness(id)) {
+        s_ready = 1;
+        if (mode("early")) run_witness();
+        return 0;
+    }
+    pthread_t thread;
+    return pthread_create(&thread, NULL, worker, (void *)(intptr_t)id) || pthread_detach(thread);
+}
+/* A part takes a second here, and the kernel writes back what is left of the 50. */
+static int sceKernelWaitThreadEnd(SceUID id, SceUInt *limit) {
+    static unsigned left = 50000000u;
+    if (id == MAIN) return main_runs() ? 0 : TIMED_OUT;
+    if (is_witness(id)) { run_witness(); return 0; }
+    if (*limit != left) exit(5);
+    give(1);
+    await(0);
+    *limit = left = s_threads[id].ended ? left - 1000000u : 0;
+    return s_threads[id].ended ? 0 : TIMED_OUT;
+}
+static int sceKernelWakeupThread(SceUID id) { if (s_hle_restart_needed) printf("woken %d\n", id); return 0; }
+static int sceKernelDeleteThread(SceUID id) {
+    printf("delete %s\n", id == MAIN ? "main" : s_threads[id].name);
+    return id != MAIN && is_witness(id) && (mode("witness stays") || mode("witness runs")) ? -1 : 0;
+}
+static int sceKernelTerminateDeleteThread(SceUID id) { printf("end and delete %s\n", s_threads[id].name); return mode("witness stays") ? -1 : 0; }
+int kernel_print(const char *format, ...) { (void)format; stall("print", 1); return mode("no control") ? 5 : 0; }
+static void hle_begin(void) {}
+static void hle_finish(int ok) { printf("run %d\n", ok); }
+"""
+    # What the movie library answers. A decoder gives a picture one call late (PSP-MPEG-YCBCR-001).
+    MOVIE = r"""
+enum { PSP_AV_MODULE_SASCORE = 2, PSP_AV_MODULE_ATRAC3PLUS, PSP_ATRAC_AT3PLUS };
+static unsigned tick;
+static int audio_ready, s_primed;
+uint32_t nkMpegInit(void) { if (s_init++) exit(7); return library(); }
+static unsigned sceKernelGetSystemTimeLow(void) { return tick++; }
+uint32_t nkMpegFinish(void) {
+    static int call;
+    last_call();
+    if (s_live || fault("busy", ++call)) return 0x80618009u;
+    s_init = 0;
+    return library();
+}
+uint32_t nkMpegDelete(void **m) { if (!mode("handle stays")) s_live--; return library(); }
+uint32_t nkMpegGetAvcAu(void **m, void *s, uint32_t *a, int *p) {
+    static int call;
+    (void)library();
+    if (!s_held) return 0x80618001;
+    /* The first pack is audio. Then each 13 packs hold 15 pictures, unlike case 263. */
+    if (call++ % 15 < 13) s_held--;
+    a[5] = fault("empty picture unit", call) ? 0 : fault("full ring", call) ? 65536
+           : fault("long picture unit", call) ? 65537 : fault("huge picture unit", call) ? 0xFFFFFFFF : 2000;
+    return 0;
+}
+/* A picture's visible part. Its rows are 512 pixels long and the last 32 of each stay as they were. */
+static void draw(const char *way, int call, uint32_t *to, int value) {
+    char none[32], padding[32], most[32];
+    snprintf(none, sizeof(none), "no %s", way);
+    snprintf(padding, sizeof(padding), "padding %s", way);
+    snprintf(most, sizeof(most), "short %s", way);
+    if (fault(padding, call)) for (int y = 0; y < 272; y++) memset(to + y * 512 + 480, value, 32 * 4);
+    if (fault(none, call) || fault(padding, call)) return;
+    for (int y = 0; y < 272; y++) memset(to + y * 512, value, 480 * 4);
+    if (fault(most, call)) memset(to + 271 * 512 + 479, 0x5A, 4);
+}
+static uint32_t picture(const char *way, int call, void *to, uint32_t size, int *count) {
+    char none[32], blank[32], unsaid[32];
+    snprintf(none, sizeof(none), "no %s", way);
+    snprintf(blank, sizeof(blank), "blank %s", way);
+    snprintf(unsaid, sizeof(unsaid), "unsaid %s", way);
+    const int given = s_primed && !fault(blank, call);
+    s_primed = 1;
+    if (!fault(unsaid, call)) *count = given;
+    if (given && !size) draw(way, call, to, call % 16 + 1);
+    else if (given && !fault(none, call)) memset(to, call % 16 + 1, size);
+    return library();
+}
+uint32_t nkMpegAvcDecode(void **m, uint32_t *a, int w, void **p, int *n) {
+    static int call;
+    return picture("rgb", ++call, *p, 0, n);
+}
+uint32_t nkMpegAvcDecodeYCbCr(void **m, uint32_t *a, void **p, int *n) {
+    static int call;
+    return picture("planes", ++call, (uint8_t *)*p + 128, 128, n);
+}
+uint32_t nkMpegAvcDecodeStop(void **m, int w, void **p, int *n) { s_primed = 0; return library(); }
+uint32_t nkMpegAvcDecodeStopYCbCr(void **m, void **p, int *n) { s_primed = 0; return library(); }
+uint32_t nkMpegAvcDecodeFlush(void **m) { return library(); }
+uint32_t nkMpegQueryAtracEsSize(void **m, int *in, int *out) { *in = 2112; *out = 8192; return library(); }
+uint32_t nkMpegGetAtracAu(void **m, void *s, uint32_t *a, int *p) {
+    static int call, dry;
+    (void)library();
+    if (!s_held) return fault("dry refusal", ++dry) ? 0x80020149 : 0x80618001;
+    if (audio_ready++) exit(2);
+    call++;
+    a[5] = fault("empty sound unit", call) ? 0 : fault("long sound unit", call) ? 4097 : 376;
+    return 0;
+}
+uint32_t nkMpegAtracDecode(void **m, uint32_t *a, void *p, int init) {
+    static int call;
+    (void)library();
+    if (!audio_ready--) exit(3);
+    call++;
+    if (!fault("no sound", call)) memset(p, 1, 8192);
+    return fault("reject", call) ? 1 : 0;
+}
+uint32_t nkMpegAvcQueryYCbCrSize(void **m, int mode, int w, int h, int *n) { *n = 256; return library(); }
+uint32_t nkMpegAvcInitYCbCr(void **m, int mode, int w, int h, void *p) { return library(); }
+uint32_t nkMpegAvcCsc(void **m, void *p, const int *r, int w, void *d) {
+    static int call;
+    draw("conversion", ++call, d, 3);
+    return library();
+}
+uint32_t nkMpegAvcCopyYCbCr(void **m, void *d, void *s) {
+    static int call;
+    call++;
+    if (!fault("no copy", call)) memcpy((uint8_t *)d + 128, (uint8_t *)s + 128, fault("short copy", call) ? 127 : 128);
+    return library();
+}
+int sceAtracGetAtracID(int kind) { (void)kind; return 1; }
+int sceAtracReleaseAtracID(int id) { (void)id; return 0; }
+int end_entry(void) { last_call(); return 0; }
+"""
+
+    def _pending_program(self, folder: Path, case: int) -> Path:
+        """The whole of one pending case on this computer: its main, its worker and module_stop."""
+        c = probe_source(Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/probe_hle_measure.c")
+        library = HleMovieProbeTests.FEED_LIBRARY
+        for old, new in (
+                ("#define PSP_ORACLE_CASE 263\n", ""),
+                ("static int s_hung, s_held", "static int s_init, s_held"),
+                ("static void hle_step(const char *id) { s_step = id; }\n", ""),
+                ("static uint32_t library(void) { if (s_hung) exit(9); return 0; }\n", ""),
+                ("{ (void)id; return (int)library(); }\nuint32_t nkMpegInit",
+                 '{ static int call; printf("unload %d\\n", id); stall("unload", ++call); return (int)library(); }\n'
+                 "uint32_t nkMpegInit"),
+                ("    s_live++;\n", "    if (!s_init || s_live++) exit(7);    /* its memory is in use */\n"),
+                ("{ (void)header; *size = 4 * 2048",
+                 '{ static int call; stall("size", ++call); *size = __builtin_bswap32(((uint32_t *)header)[3])')):
+            self.assertEqual(library.count(old), 1, old)
+            library = library.replace(old, new)
+        for name in ("Init", "Finish", "Delete"):   # MOVIE has its own
+            library, count = re.subn(rf"uint32_t nkMpeg{name}\(.*\n", "", library)
+            self.assertEqual(count, 1, name)
+        library = library[:library.index("uint32_t nkMpegGetAvcAu(")]
+        threads = library.index("static SceUID sceKernelCreateThread(")
+        library = library[:threads] + self.KERNEL + library[library.index("static void sceKernelDcache", threads):]
+        lifecycle = c[c.index("static volatile SceUID s_hle_main_thread"):]
+        lifecycle = lifecycle[:lifecycle.index("\n}\n", lifecycle.index("static void hle_need_restart(")) + 3]
+        writer = c[c.index("static int s_log_failed;"):]
+        writer = writer[:writer.index("static void hle_begin(")]
+        step = c[c.index("static void hle_step("):]
+        stop = c[c.index("int module_stop("):]
+        pending = c[c.rindex("#ifdef HLE_PENDING\n"):c.index("#endif /* HLE_PENDING */")] + "#endif\n"
+        source = "".join((
+            library, self.MOVIE, writer, step[:step.index("\n}\n") + 3], lifecycle, stop[:stop.index("\n}\n") + 3],
+            c[c.index("#ifdef HLE_PENDING\n"):c.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR\n\n")],
+            "#define mv_linked(fn, nid) 1\n",
+            '#define yc_hash(data, size) (mode("zero checksum") ? 0 : yc_hash(data, size))\n' if "yc_hash(" in pending else "",
+            pending, "#define main probe_main\n", c[c.rindex("int main(int argc"):], r"""
+#undef main
+void host_fini(void) { puts("teardown"); }
+void host_deinit(void) {}
+int sceKernelExitThread(int status) {
+    puts("main ended");
+    longjmp(s_main, 1);
+}
+/* A second argument: the stop comes first, and main runs while it waits. */
+int main(int argc, char **argv) {
+    s_mode = argc > 1 ? argv[1] : "";
+    pthread_mutex_lock(&s_lock);
+    s_hle_main_thread = MAIN;
+    if (argc < 3) main_runs();
+    printf("stop %d\n", module_stop(0, NULL));
+    if (!strncmp(s_mode, "back ", 5)) {
+        puts("worker back");
+        give(1);
+        await(0);
+        printf("stop %d\n", module_stop(0, NULL));
+    }
+#if PSP_ORACLE_CASE == 310
+    for (int i = MV_PACK; !*s_mode && i < 2 * MV_PACK; i++) printf("%02x%s", s_mv_movie[i], i % 16 == 15 ? "\n" : "");
+#endif
+    fflush(stdout);
+    _Exit(0);
+}
+"""))
+        source = re.sub(r"#include <psp\w+\.h>\n", "", source)
+        program = folder / f"case{case}"
+        subprocess.run(["gcc", "-std=gnu11", "-O1", "-w", "-pthread", f"-DPSP_ORACLE_CASE={case}", "-x", "c", "-", "-o",
+                        str(program)], input=source.encode(), check=True)
+        return program
+
+    def _pending_lines(self, program: Path, *args: str) -> list[str]:
+        """The lines of one run, without the cache calls and puts."""
+        done = subprocess.run([program, *args], capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, f"{program.name} {args}: {done.stdout[-400:]}")
+        return [re.sub(r"^NAKAGAWA_PSP_STEP schema=1 case_id=pending (step)=", r"\1 ", line)
+                for line in done.stdout.splitlines() if line != "flush" and not line.startswith("put ")]
+
+    TIMED = ("empty", "avc-au", "atrac-au", "rgb", "yuv", "audio", "csc", "copy")
+    CLOSED = ("teardown", "main ended", "delete main", "stop 0")
+
+    def _timed_rows(self, lines: list[str]) -> dict[str, list[str]]:
+        """Case 310's rows: status, last return, then the eight words."""
+        rows = [line.split() for line in lines if re.match(r"[\w-]+ (PASS|FAIL) ", line)]
+        self.assertEqual([row[0] for row in rows], ["control", *self.TIMED])
+        return {row[0]: row[1:] for row in rows[1:]}
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_movie_times_only_held_units_and_counts_the_weaker_thread(self) -> None:
+        # The actual worker on a library that answers at once. These times are synthetic: one tick a reading.
+        with tempfile.TemporaryDirectory() as tmp:
+            program, lines = self._pending_program(Path(tmp), 310), []
+            for mode, count in (("early", "0"), ("late", "0"), ("", "64")):
+                with self.subTest(mode=mode):
+                    lines = self._pending_lines(program, mode)
+                    for name, row in self._timed_rows(lines).items():
+                        # 100 calls of one tick each, how often the weaker thread ran between the two readings,
+                        # and the calls without a picture: the first of each decoder.
+                        self.assertEqual((name, row[:7], row[9:]), (
+                            name, ["PASS", "80618001" if name == "empty" else "0", "64", "1", "2", "1", count],
+                            ["1" if name in ("rgb", "yuv") else "0"]))
+                    self.assertIn("run 1", lines)
+            pack = bytes.fromhex("".join(line for line in lines if re.fullmatch("[0-9a-f]{32}", line)))
+            # Private stream 1, then 102 units of a header and the one payload byte that is not 0.
+            self.assertEqual(pack[14:18].hex(), "000001bd")
+            self.assertEqual([pack[i:i + 16].hex() for i in range(32, 32 + 102 * 16, 16)],
+                             ["0fd02800" "00000000" "60000000" "00000000"] * 102)
+            self.assertEqual(pack[32 + 102 * 16:][:4].hex(), "000001be")
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_one_bad_call_in_a_hundred_fails_the_movie_times(self) -> None:
+        """Each fault in one call alone, in each way to it. The row it is in stops before that call."""
+        full, none = 100, 0
+        # The rows in the order they are measured: empty, atrac-au, audio, avc-au, rgb, yuv, csc, copy.
+        def sound(unit: int, decoded: int) -> tuple[int, ...]:
+            return full, unit, decoded, none, none, none, none, none
+
+        def direct(unit: int, decoded: int) -> tuple[int, ...]:
+            return full, full, full, unit, decoded, none, none, none
+
+        def planes(decoded: int) -> tuple[int, ...]:
+            return full, full, full, full, full, decoded, none, none
+
+        def after(converted: int, copied: int) -> tuple[int, ...]:
+            return full, full, full, full, full, full, converted, copied
+
+        faults: list[tuple[str, int, tuple[int, ...]]] = [("dry refusal", 50, (49, *[none] * 7))]
+        for n in (1, 50, 100):
+            faults += [(f"{kind} sound unit", n, sound(n - 1, n - 1)) for kind in ("empty", "long")]
+            faults += [(name, n, sound(n, n - 1)) for name in ("no sound", "reject")]
+            for kind in ("empty", "long", "huge"):      # the same getter on both ways to a picture
+                faults += [(f"{kind} picture unit", n, direct(n - 1, n - 1)),
+                           (f"{kind} picture unit", 100 + n, planes(n - 1))]
+            faults += [("unsaid rgb", n, direct(n, n - 1)), ("unsaid planes", n, planes(n - 1)),
+                       *((f"{kind} conversion", n, after(n - 1, n - 1)) for kind in ("no", "padding", "short")),
+                       ("no copy", n, after(n, n - 1)), ("short copy", n, after(n, n - 1))]
+            if n > 1:                                   # the first call gives no picture anyway
+                faults += [*((f"{kind} rgb", n, direct(n, n - 1)) for kind in ("no", "padding", "short")),
+                           ("no planes", n, planes(n - 1))]
+        order = ("empty", "atrac-au", "audio", "avc-au", "rgb", "yuv", "csc", "copy")
+        with tempfile.TemporaryDirectory() as tmp:
+            program = self._pending_program(Path(tmp), 310)
+            for fault, call, counts in faults:
+                with self.subTest(fault=fault, call=call):
+                    lines = self._pending_lines(program, f"{fault}:{call}")
+                    rows = self._timed_rows(lines)
+                    self.assertEqual(tuple(int(rows[name][2], 16) for name in order), counts)
+                    self.assertEqual({name for name in order if rows[name][0] == "PASS"},
+                                     {name for name, count in zip(order, counts, strict=True) if count == full})
+                    self.assertEqual(lines[-5:], ["run 0", *self.CLOSED])
+                    self.assertNotIn("step restart-needed", lines)
+            # A call that says it gives no picture is counted, and the ring's whole size is a possible unit.
+            for mode, blank in (("blank rgb:50", ("2", "1")), ("blank rgb:100", ("2", "1")),
+                                ("blank planes:50", ("1", "2")), ("full ring:50", ("1", "1")), ("full ring:150", ("1", "1"))):
+                with self.subTest(mode=mode):
+                    lines = self._pending_lines(program, mode)
+                    rows = self._timed_rows(lines)
+                    self.assertEqual({(row[0], row[2]) for row in rows.values()}, {("PASS", "64")})
+                    self.assertEqual((rows["rgb"][9], rows["yuv"][9]), blank)
+                    self.assertIn("run 1", lines)
+            # A checksum of 0 is a checksum like any other.
+            self.assertIn("run 1", self._pending_lines(program, "zero checksum"))
+            # No picture at all, or none for the conversion and the copy to read.
+            self.assertEqual(self._timed_rows(self._pending_lines(program, "blank rgb"))["rgb"][9], "64")
+            for mode in ("blank rgb", "blank planes", "blank planes:100"):
+                with self.subTest(mode=mode):
+                    lines = self._pending_lines(program, mode)
+                    self.assertIn("run 0", lines)
+                    self.assertEqual(self._timed_rows(lines)["csc"][2], "0")
+            # A dry getter that always gives another refusal: its row keeps it and fails, the others stand.
+            lines = self._pending_lines(program, "dry refusal")
+            rows = self._timed_rows(lines)
+            self.assertEqual(rows["empty"][:3], ["FAIL", "80020149", "64"])
+            self.assertEqual({row[0] for name, row in rows.items() if name != "empty"}, {"PASS"})
+            self.assertIn("run 0", lines)
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_a_worker_or_a_library_that_does_not_finish_needs_a_restart(self) -> None:
+        """Whichever call is late, and whether it stays away, comes back later or comes back just as main writes its
+        line: the line is in the log, nothing is printed as an answer, no further unload begins and every stop is
+        refused. The stop comes after main, or main runs while the stop waits for it."""
+        # 318 stands for the cases without a movie. `removed` is what a run takes down, in order.
+        runs: dict[int, tuple[str, ...]] = {
+            310: ("unload 1", "unload 0"), 317: ("unload 1", "unload 0"), 318: ("unload 3", "unload 0"),
+            322: ("unload 42", "close"), 323: ("unload 1", "unload 0"), 324: ("unload 1", "unload 0")}
+        with tempfile.TemporaryDirectory() as tmp:
+            for case, removed in runs.items():
+                program = self._pending_program(Path(tmp), case)
+                places = {"print": 0, "open": 0, "last": 0, "unload": 1, "close" if case == 322 else "unload:2": 2}
+                if case not in (318, 322):
+                    places["size"] = 0
+                if case == 323:     # it closes the library after its first handle and at the end
+                    places["last:2"] = 0
+                for order in ((), ("stop first",)):
+                    with self.subTest(case=case, mode="ok", order=order):
+                        lines = self._pending_lines(program, "ok", *order)
+                        self.assertEqual(lines[-5:], ["run 1", *self.CLOSED])
+                        self.assertEqual([line for line in lines if line.startswith(("unload", "close", "delete"))], [
+                            "delete worker", "delete worker", *(["delete witness"] if case == 310 else []),
+                            removed[0], "delete worker", removed[1], "delete worker", "delete main"])
+                        answers = [line.split() for line in lines if re.match(r"[\w-]+ PASS ", line)]
+                        self.assertEqual([row[0] for row in answers], ["control", *(
+                            self.TIMED if case == 310 else ("first", "reopen", "stop", "flush") if case == 323 else
+                            ("answer",))])
+                        self.assertEqual({len(row) for row in answers[1:]}, {3 + 8})
+                    for kind, (place, taken) in itertools.product(("hang", "back", "log"), places.items()):
+                        with self.subTest(case=case, mode=f"{kind} {place}", order=order):
+                            lines = self._pending_lines(program, f"{kind} {place}", *order)
+                            line = lines.index("step restart-needed")
+                            self.assertEqual(lines[line - 1:line + 3],
+                                             ["step worker-timeout", "step restart-needed", "run 0", "stop 1"])
+                            after = lines[line + 3:]
+                            self.assertEqual([after[:1], after[-1:]], [["worker back"], ["stop 1"]] if kind == "back" else [[], []])
+                            self.assertFalse([line for line in after[1:-1] if not line.startswith("step ")])
+                            self.assertEqual([line for line in lines if re.match(r"unload|close|teardown|main|delete main", line)],
+                                             list(removed[:taken]))
+                            self.assertEqual([line for line in lines if re.match(r"[\w-]+ (PASS|FAIL) ", line)],
+                                             [] if place == "print" else ["control PASS 0"])
+                    for mode in ("busy", "busy:2") if case == 323 else ("busy",) if case not in (318, 322) else ():
+                        with self.subTest(case=case, mode=mode, order=order):
+                            lines = self._pending_lines(program, mode, *order)
+                            self.assertEqual(lines[-3:], ["step restart-needed", "run 0", "stop 1"])
+                            self.assertFalse([line for line in lines if re.match(
+                                r"unload|teardown|main|delete main|step worker|(?!control)[\w-]+ (PASS|FAIL) ", line)])
+            # The late worker's own step is in the log too, before main's two lines.
+            lines = self._pending_lines(Path(tmp) / "case317", "log size")
+            self.assertEqual(lines, ["delete worker", "control PASS 0", "step answer", "step answer", "step worker-timeout",
+                                     "step restart-needed", "run 0", "stop 1"])
+            # The library keeps the first handle: 323 makes no second one in its memory (exit 7).
+            lines = self._pending_lines(Path(tmp) / "case323", "handle stays")
+            self.assertEqual(lines[-3:], ["step restart-needed", "run 0", "stop 1"])
+            self.assertNotIn("step reopen", lines)
+            lines = self._pending_lines(Path(tmp) / "case317", "no control")
+            self.assertEqual(lines, ["delete worker", "control FAIL 5", "run 0", *self.CLOSED])
+            # A witness that can't be deleted fails the run. One that can't even be ended needs the restart.
+            lines = self._pending_lines(Path(tmp) / "case310", "witness runs")
+            self.assertEqual(lines[-5:], ["run 0", *self.CLOSED])
+            self.assertIn("unload 0", lines)
+            lines = self._pending_lines(Path(tmp) / "case310", "witness stays")
+            self.assertEqual(lines[-6:], ["delete worker", "delete witness", "end and delete witness", "step restart-needed",
+                                          "run 0", "stop 1"])
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_a_module_loaded_by_its_open_file_is_unloaded_and_the_file_closed(self) -> None:
+        """Case 322. A PSP answers an unload with the module's UID (case 197), so that is the good answer."""
+        with tempfile.TemporaryDirectory() as tmp:
+            program = self._pending_program(Path(tmp), 322)
+            for mode, removed, answer in (
+                    ("ok", ["unload 42", "close"], "PASS 2a 0 2a 2a 0"),
+                    ("no module", ["close"], "PASS 80020149 0 80020149 0 0"),       # a refusal is an answer
+                    ("loaded for good", ["unload 42", "close"], "FAIL 2a 0 2a ffffffff 0"),
+                    ("no file", [], "FAIL 0 0 0 0 0")):
+                with self.subTest(mode=mode):
+                    lines = self._pending_lines(program, mode)
+                    self.assertEqual([line for line in lines if re.match("unload|close", line)], removed)
+                    self.assertIn(f"answer {answer} 0 0 0 0", lines)
+                    self.assertEqual(lines[-5:], [f"run {int(answer.startswith('PASS'))}", *self.CLOSED])
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_lookup_masks_and_cache_imports(self) -> None:
+        # Run the probe's observe() with the three lookup results of boot 522,
+        # then with each SDK stub absent, unresolved and linked. The LoadExec cases
+        # differ in the path and the block they hand over, and ask nothing when the
+        # file is there. Host checks establish the bookkeeping and call boundaries only.
+        root = Path(__file__).resolve().parents[1]
+        probe = probe_source(root / "tests/fixtures/psp_oracle/probe_hle_measure.c")
+        pending = probe.split("#ifdef HLE_PENDING\n/* #6301", 1)[1]
+        self.assertNotIn('MV_LIBRARY("cache"', pending)
+        self.assertIn('__asm__("sceKernelIcacheInvalidateAll")', pending)
+        self.assertIn('__asm__("sceKernelIcacheInvalidateRange")', pending)
+        observe = pending[pending.index("static int observe("):pending.index("static uint32_t s_answer[8];")]
+        source = r"""
+#include <stdint.h>
+#include <string.h>
+#include <assert.h>
+#define HLE_SENTINEL 0xa5a5a5a5u
+static int calls, link, hits, lookups;
+static void hle_step(const char *name) { (void)name; }
+static int invalidate_all(void) { calls++; return 17; }
+static int invalidate(const void *p, unsigned size) {
+    assert(p && !((uintptr_t)p & 63) && size == 64);
+    calls++;
+    return 19;
+}
+static unsigned mv_linked(const void *fn, uint32_t nid) {
+    assert(PSP_ORACLE_CASE == 319 ? (fn == invalidate_all && nid == 0x920f104a)
+                                  : (fn == invalidate && nid == 0xc2df770e));
+    return link;
+}
+static int sctrlHENFindFunction(const char *module, const char *lib, uint32_t nid) {
+    if (PSP_ORACLE_CASE == 319) {
+        assert(!strcmp(module, "sceSystemMemoryManager") && !strcmp(lib, "UtilsForUser") && nid == 0xd8779ac6);
+        lookups++;
+        return hits;
+    }
+    const char *names[] = {"ThreadManForUser", "ThreadManForKernel", "SysMemUserForUser", "LoadExecForUser"};
+    const char *modules[] = {"sceThreadManager", "sceThreadManager", "sceSystemMemoryManager", "sceLoadExec"};
+    const uint32_t ids[] = {0xe81caf8f, 0x9f9b46b9, 0x0ed48fe2};
+    assert(lookups < 12 && !strcmp(lib, names[lookups % 4]) && !strcmp(module, modules[lookups % 4]));
+    assert(nid == ids[lookups / 4]);
+    return hits & (1 << lookups++);
+}
+typedef struct { int st_mode; } SceIoStat;
+struct SceKernelLoadExecParam { uint32_t size, args, argp, key; };
+static int present;
+static int sceIoGetstat(const char *path, SceIoStat *st) {
+    (void)st;
+    assert(!strcmp(path, "ms0:/nk-6301-absent.prx"));
+    return present ? 0 : (int)0x80010002u;
+}
+static int sceKernelLoadExec(const char *path, struct SceKernelLoadExecParam *param) {
+    calls++;
+    assert(PSP_ORACLE_CASE == 334 ? !path : !strcmp(path, "ms0:/nk-6301-absent.prx"));
+    assert(param->size == (PSP_ORACLE_CASE == 335 ? 1 : 16) && !param->args && !param->argp && !param->key);
+    return (int)0x80020149u;
+}
+""" + observe + r"""
+int main(void) {
+    if (PSP_ORACLE_CASE == 321 || PSP_ORACLE_CASE >= 334) {
+        uint32_t w[8] = {0};
+        assert(observe(w) && calls == 1 && w[1] == 0x80020149u);
+        present = 1;
+        assert(!observe(w) && calls == 1);
+        return 0;
+    }
+    if (PSP_ORACLE_CASE == 315) {
+        const uint32_t measured[8] = {3,0,0,0,0,0,0,0};
+        uint32_t answer[8] = {0};
+        hits = 3;
+        assert(observe(answer) && lookups == 12 && !memcmp(answer, measured, sizeof answer));
+        for (int bit = 0; bit < 12; bit++) {
+            uint32_t w[8] = {0};
+            lookups = 0;
+            hits = 1 << bit;
+            assert(observe(w) == (bit == 0));
+            for (int j = 0; j < 3; j++) assert(w[j] == ((hits >> (4*j)) & 15));
+        }
+        return 0;
+    }
+    for (link = 0; link <= 2; link++) for (hits = 0; hits <= 1; hits++) {
+        uint32_t w[8] = {0};
+        calls = lookups = 0;
+        assert(observe(w) == (link == 1));
+        assert(w[0] == link && calls == (link == 1));
+        assert(w[1] == (link == 1 ? (PSP_ORACLE_CASE == 319 ? 17 : 19) : HLE_SENTINEL));
+        if (PSP_ORACLE_CASE == 319) {
+            assert(w[2] == HLE_SENTINEL && lookups == (link == 1));
+            assert(w[3] == (link == 1 && hits));
+        }
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "observe.exe"
+            for case in (315, 319, 320, 321, 334, 335):
+                with self.subTest(case=case):
+                    subprocess.run(["gcc", f"-DPSP_ORACLE_CASE={case}", "-x", "c", "-", "-o", exe],
+                                   input=source, text=True, check=True)
+                    subprocess.run([exe], check=True)
+
+    @staticmethod
+    def _row(test_id: str, name: str, words: list[int]) -> str:
+        return (f"NAKAGAWA_PSP_TEST schema=1 test_id={test_id} case_id={name} status=PASS result=0x00000000"
+                + "".join(f" out{i}=0x{word:08x}" for i, word in enumerate(words)) + "\n")
+
+    def test_single_launch_contracts(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        fixture = root / "tests/fixtures/psp_oracle"
+        make = (fixture / "Makefile").read_text(encoding="utf-8")
+        rows = json.loads((root / "tools/psp_oracle/manifest.json").read_text(encoding="utf-8"))["tests"]
+        pending = {row["id"]: row for row in rows if 6301 in row.get("issues", [])}
+        self.assertIn("hle-mpeg-atrac", CAMPAIGN_PROBE_CASES)
+        for number in (310, *range(314, 336)):
+            row = pending[f"PSP-HLE-{number}"]
+            case, = row["diagnostic_case_ids"]
+            with self.subTest(case=case):
+                self.assertIn(f"else ifeq ($(CASE),{case})\nCASE_ID = {number}\n", make)
+                status = {314: "MEASURED", 315: "MEASURED", 319: "CAPTURED", 320: "MEASURED",
+                          321: "MEASURED"}.get(number, "NOT_RUN")
+                self.assertEqual(row["status"], "PLANNED" if status == "NOT_RUN" else "implemented")
+                self.assertEqual(row["hardware_evidence"], status)
+                if status == "MEASURED":
+                    self.assertEqual(row["evidence_cases"], row["case_ids"])
+                else:
+                    self.assertNotIn("evidence_cases", row)
+                    self.assertEqual("crash-prone" in row["evidence_note"], number == 319 or number >= 324)
+                self.assertNotIn(case, CAMPAIGN_QUEUE_CASES)
+                self.assertEqual(_campaign_completeness_contract(case), "strict-golden-sequence")
+                spec, counts = CAMPAIGN_PROBE_CASES[case]
+                self.assertEqual(spec.test_id, row["id"])
+                self.assertEqual(list(spec.ordered_cases), row["case_ids"])
+                self.assertEqual(spec.semantic_cases[0], "control")
+                if number >= 324:
+                    self.assertEqual(spec.semantic_cases, ("control", "answer"))
+                meta = META.format(source="psp", model="synthetic", firmware="test", binary="0" * 64, commit="0" * 40)
+                # The probe writes no word with the control, eight with an answer and one at the end.
+                control, *answers = spec.semantic_cases
+                self.assertEqual([counts[name] for name in spec.ordered_cases], [0, *[8] * len(answers), 1])
+                lines = [meta, self._row(row["id"], control, []),
+                         *(self._row(row["id"], name, [0] * 8) for name in answers),
+                         self._row(row["id"], spec.terminal_case, [1 + len(answers)])]
+                parse_campaign_probe_output("".join(lines), case)
+                for broken in (lines[:-1],
+                               *([*lines[:2], self._row(row["id"], answers[0], [0] * n), *lines[3:]] for n in (7, 9))):
+                    with self.assertRaises(ProtocolError):
+                        parse_campaign_probe_output("".join(broken), case)
+
+
 class HleMovieProbeTests(unittest.TestCase):
     """CASE=hle-mpeg-lifecycle (260), hle-psmf-player (261), hle-mpeg-ycbcr (262), hle-mpeg-csc16 (305) and
     hle-mpeg-rest (301) in probe_hle_measure.c (#6094, #302)."""
@@ -20054,15 +20836,15 @@ class HleMovieProbeTests(unittest.TestCase):
                     self.assertRegex(section, rf"static uint32_t {name}\(const uint32_t \*a\)", name)
 
     def test_a_call_that_never_returns_keeps_the_program_loaded(self) -> None:
-        """Its thread still runs code of the program inside the library, in all five movie cases."""
+        """Its thread still runs code of the program inside the library, in all six movie cases. Case 263 tries to end
+        it, which may fail or leave the library locked."""
         call = _c_function_bodies(self.shared)["mv_call"]
         stuck = call[call.index("if (!s_mv_call.done)"):]
-        stuck = stuck[:stuck.index("}")]
-        for line in ("s_mv_blocked = 1;", "s_hle_main_thread = -1;", "return MV_WAIT_TIMEOUT;"):
-            self.assertIn(line, stuck)
+        self.assertLess(stuck.index("s_hle_restart_needed = 1;"), stuck.index("#if"))
+        self.assertIn("return MV_WAIT_TIMEOUT;", stuck[:stuck.index("}")])
         self.assertRegex(_c_code(self.probe), r"int module_stop\(SceSize args, void \*argp\)\s*\{\s*"
                          r"\(void\)args;\s*\(void\)argp;\s*const SceUID main_thread = s_hle_main_thread;\s*"
-                         r"if \(main_thread < 0\) \{\s*return 1;\s*\}")
+                         r"if \(main_thread < 0 \|\| s_hle_restart_needed\) \{\s*return 1;\s*\}")
 
     def test_the_helper_thread_has_the_priority_of_the_recorded_runs(self) -> None:
         """Weaker than the main thread (0x20) in case 305, where a call that loops can't keep the limit from running."""
@@ -20221,7 +21003,8 @@ static uint32_t library(void) { if (s_hung) exit(9); return 0; }
 static int sceUtilityLoadAvModule(int id) { (void)id; return (int)library(); }
 static int sceUtilityUnloadAvModule(int id) { (void)id; return (int)library(); }
 uint32_t nkMpegInit(void) { return library(); }
-uint32_t nkMpegFinish(void) { return library(); }
+static int s_live;
+uint32_t nkMpegFinish(void) { return s_live || mode("busy") ? 0x80618009u : library(); } /* PSP-HLE-MPEG-LIFECYCLE-001 */
 uint32_t nkMpegRingbufferQueryMemSize(int packets) { (void)packets; return library() + 64; }
 uint32_t nkMpegQueryMemSize(int mode) { (void)mode; return library() + 64; }
 uint32_t nkMpegRingbufferConstruct(void *ring, int packets, void *data, int size, void *callback, void *arg) {
@@ -20233,9 +21016,10 @@ uint32_t nkMpegRingbufferConstruct(void *ring, int packets, void *data, int size
 uint32_t nkMpegRingbufferDestruct(void *ring) { (void)ring; return library(); }
 uint32_t nkMpegCreate(void **mpeg, void *data, int size, void *ring, int width, int mode, int top) {
     (void)mpeg; (void)data; (void)size; (void)ring; (void)width; (void)mode; (void)top;
+    s_live++;
     return library();
 }
-uint32_t nkMpegDelete(void **mpeg) { (void)mpeg; return library(); }
+uint32_t nkMpegDelete(void **mpeg) { (void)mpeg; s_live--; return library(); }
 uint32_t nkMpegRingbufferAvailableSize(void *ring) { (void)ring; return library() + 32u - (uint32_t)s_held; }
 uint32_t nkMpegRingbufferPut(void *ring, int packets, int available) {
     static uint8_t data[32 * 2048];
@@ -20261,15 +21045,16 @@ uint32_t nkMpegFreeAvcEsBuf(void **mpeg, void *buffer) { (void)mpeg; (void)buffe
 uint32_t nkMpegInitAu(void **mpeg, void *buffer, uint32_t *au) { (void)mpeg; (void)buffer; (void)au; return library(); }
 uint32_t nkMpegAvcDecodeMode(void **mpeg, const int *mode) { (void)mpeg; (void)mode; return library(); }
 uint32_t nkMpegGetAvcAu(void **mpeg, void *stream, uint32_t *au, int *attribute) {
-    (void)mpeg; (void)stream; (void)au; (void)attribute; (void)library();
+    (void)mpeg; (void)stream; (void)attribute; (void)library();
     if (!s_held) return 0x80618001u;
     s_held--;
+    au[5] = 2000u;
     return 0;
 }
 static uint32_t picture(void **buffer, int *count) {
     uint32_t *to = *buffer, sum = 2166136261u;
     s_pictures++;
-    for (uint32_t i = 0; i < 512u * 272u; i++) {
+    for (uint32_t i = 0u; i < 512u * 272u; i++) {
         to[i] = 0xff000000u | (i * 7919u + (uint32_t)s_pictures);
         for (uint32_t bit = 0; bit < 32u; bit += 8u) sum = (sum ^ (to[i] >> bit & 255u)) * 16777619u;
     }
@@ -20297,10 +21082,12 @@ uint32_t nkMpegAvcDecodeStop(void **mpeg, int width, void **buffer, int *status)
                              self.probe.index("#endif /* HLE_CASE_MPEG_FEED */")] + "#endif\n"
         section = re.sub(r"#include <psputility_\w+\.h>\n", "", section)
         self.assertEqual(section.count("(const void *)nkMpegInit"), 4)
-        source = self.FEED_LIBRARY + section.replace("(const void *)nkMpegInit", "(const void *)s_linked") + """
+        source = (self.FEED_LIBRARY + "static volatile int s_hle_restart_needed;\n"
+                  + section.replace("(const void *)nkMpegInit", "(const void *)s_linked")) + """
 int main(int argc, char **argv) {
     s_mode = argc > 1 ? argv[1] : "";
     printf("run %d\\n", hle_run());
+    printf("restart %d\\n", s_hle_restart_needed);
     if (!*s_mode) for (uint32_t i = 0; i < s_mv_movie_bytes; i++) printf("%02x", s_mv_movie[i]);
     return 0;
 }
@@ -20323,7 +21110,7 @@ int main(int argc, char **argv) {
             self.assertEqual(len(movie), 5 * 2048)
             self._check_group([movie[i * 2048:(i + 1) * 2048] for i in range(1, 5)], 90000, 4)
             self.assertEqual({row[0] for row in rows.values()}, {"PASS"})
-            self.assertIn("run 1", lines)
+            self.assertEqual(lines[-3:-1], ["run 1", "restart 0"])
             # Asked, room, calls, requests, supplied, packs so far, room after.
             self.assertEqual({name: row[1:] for name, row in rows.items() if name.endswith(("-put", "-next"))}, {
                 "mf-dry-put": ("2", "4 20 1 4 2 2 1e".split()), "mf-more-put": ("2", "4 20 1 4 2 2 1e".split()),
@@ -20355,7 +21142,7 @@ int main(int argc, char **argv) {
             self.assertEqual([rows[name][0] for name in cases],
                              ["PASS"] * hung + ["TIMEOUT"] + ["SKIP"] * (len(cases) - hung - 1))
             self.assertEqual(lines.count("terminated"), 1)
-            self.assertIn("run 0", lines)
+            self.assertEqual(lines[-2:], ["run 0", "restart 1"])
 
             lines, rows = run("no ring")
             self.assertEqual({name for name, row in rows.items() if row[0] == "PASS"},
@@ -21445,19 +22232,18 @@ static int sceWlanDevIsPowerOn(void)
         __builtin_longjmp(watchdog, 1);
     return 0;
 }
-/* The harness's state and park. module_stop refuses (returns 1) while no main thread is
-   recorded, so "may-unload" is s_hle_main_thread >= 0. On the PSP the park never returns. */
-static volatile SceUID s_hle_main_thread = 1;
-static int may_unload(void) { return s_hle_main_thread >= 0; }
+/* The harness's state and park. module_stop refuses (returns 1) once a restart is needed,
+   and "may-unload" says whether it is. On the PSP the park then never returns. */
+static volatile int s_hle_restart_needed;
+static int may_unload(void) { return !s_hle_restart_needed; }
 static void hle_park_until_stop(void)
 {
     printf("parked may-unload %d\n", may_unload());
     exit(0);
 }
-static void hle_step(const char *step)
-{
-    if (strncmp(step, "pdp-unsafe", 10) == 0) printf("step %s\n", step);
-}
+static void hle_step(const char *step) { (void)step; }
+#define HLE_STEP_LINE(step) "step " step "\n"
+static void hle_need_restart(const char *line) { s_hle_restart_needed = 1; fputs(line, stdout); }
 static void hle_record(const char *id, const char *status, uint32_t result,
                        const uint32_t *out, uint32_t count)
 {
@@ -21469,8 +22255,11 @@ static int sceUtilityLoadNetModule(int id)
 {
     return id == PSP_NET_MODULE_ADHOC && strcmp(scenario, "failed-load") == 0 ? -1 : 0;
 }
+/* late-term and late-unload: main has given the run up before this call comes back. */
 static int sceUtilityUnloadNetModule(int id)
 {
+    if (is("late-unload")) s_hle_restart_needed = 1;
+    if (s_hle_restart_needed) printf("unload %d\n", id == PSP_NET_MODULE_ADHOC);
     return id == PSP_NET_MODULE_ADHOC && is("unload-fails") ? -1 : 0;
 }
 static int sceNetInit(int a, int b, int c, int d, int e)
@@ -21478,7 +22267,7 @@ static int sceNetInit(int a, int b, int c, int d, int e)
     (void)a; (void)b; (void)c; (void)d; (void)e;
     return 0;
 }
-static int sceNetTerm(void) { return 0; }
+static int sceNetTerm(void) { if (is("late-term")) s_hle_restart_needed = 1; return 0; }
 static int sceNetAdhocInit(void) { return 0; }
 static int sceNetAdhocTerm(void) { return 0; }
 static void (*handler)(int, int, void *);
@@ -22045,21 +22834,24 @@ int main(int argc, char **argv)
         self.assertEqual(runs["delete-fails"][-2:], ["held 1 may-unload 1", "complete 0"])
 
     def test_module_stop_refuses_after_an_unsafe_stop(self) -> None:
-        # The shared module_stop refuses, without waking main, while no main thread is
-        # recorded; the unsafe stop clears it before it parks.
+        # The shared module_stop refuses, without waking main, once the restart is needed;
+        # the unsafe stop says so before it parks.
         stop = self.probe[self.probe.index("int module_stop(SceSize args, void *argp)\n{"):]
         stop = stop[:stop.index("\n}\n")]
         refusal = ("const SceUID main_thread = s_hle_main_thread;\n"
-                   "    if (main_thread < 0) {\n        return 1;\n    }\n")
+                   "    if (main_thread < 0 || s_hle_restart_needed) {\n        return 1;\n    }\n")
         self.assertIn(refusal, stop)
         self.assertLess(stop.index(refusal), stop.index("s_hle_stop_requested = 1;"))
         unsafe = self._function("static void hle_pdp_unsafe_stop(")
-        self.assertLess(unsafe.index("s_hle_main_thread = -1;"),
+        self.assertLess(unsafe.index("hle_need_restart(line);"),
                         unsafe.index("hle_park_until_stop();"))
-        self.assertEqual(self.section.count("s_hle_main_thread"), 1)
+        # A teardown that comes back later begins no further unload.
+        runs = self._run_host(("normal", "late-term", "late-unload"))
+        self.assertEqual({name: [line for line in lines if line.startswith("unload")] for name, lines in runs.items()},
+                         {"normal": [], "late-term": [], "late-unload": ["unload 1"]})
         run = self._function("static int hle_run(void)")
         self.assertNotIn("hle_finish", run)
-        self.assertEqual(re.findall(r'hle_pdp_unsafe_stop\("([a-z-]+)"\);\n\s+return 0;', run),
+        self.assertEqual(re.findall(r'hle_pdp_unsafe_stop\(HLE_STEP_LINE\("([a-z-]+)"\)\);\n\s+return 0;', run),
                          ["pdp-unsafe-measure-worker", "pdp-unsafe-teardown-worker",
                           "pdp-unsafe-handler"])
 
@@ -22114,7 +22906,7 @@ int main(int argc, char **argv)
 
     def test_teardown_deletes_what_the_run_holds(self) -> None:
         teardown = self._function("static int hle_pdp_teardown_thread(")
-        guarded = re.findall(r"if \((clear && )?(s_pdp_\w+)(?: > 0| >= 0)?\) \{\n"
+        guarded = re.findall(r"if \((clear && )?(s_pdp_\w+)(?: > 0| >= 0| && !s_hle_restart_needed)?\) \{\n"
                              r"\s+hle_step\(\"[a-z-]+\"\);\n"
                              r"\s+w\[(\d)\] = \(uint32_t\)(\w+)\(.*\n"
                              r"\s+if \((\(int\))?w\[(\d)\] (?:== 0u|>= 0)\) \{\n"
@@ -26784,6 +27576,12 @@ class Record20261015Tests(unittest.TestCase):
             ("vfpu-prefix-forms", "PSP-VFPU-PREFIX-002", "MEASURED"),
             ("vfpu-prefix-widths", "PSP-VFPU-PREFIX-003", "MEASURED"),
             ("vfpu-prefix-rest", "PSP-VFPU-PREFIX-004", "MEASURED"),
+            ("vfpu-overlap", "PSP-VFPU-OVERLAP-001", "MEASURED"),
+            ("hle-printf", "PSP-HLE-314", "MEASURED"),
+            ("hle-callback-nids", "PSP-HLE-315", "MEASURED"),
+            ("hle-icache", "PSP-HLE-319", "CAPTURED"),
+            ("hle-icache-range", "PSP-HLE-320", "MEASURED"),
+            ("hle-loadexec", "PSP-HLE-321", "MEASURED"),
             ("hle-savedata-nodata", "PSP-HLE-SAVEDATA-NODATA-001", "CAPTURED"),
             ("sas-adsr", "PSP-SAS-002", "MEASURED"),
             ("sas-mix", "PSP-SAS-003", "MEASURED"),

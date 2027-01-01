@@ -194,6 +194,11 @@ VFPU_MEASURED_SELFTESTS = {
         "reason": "replays cells of the PSP-3000 vfpu-wide-dot-matrix run (vdot, vhdp, vcrsp, vqmul, vtfm4, "
                   "vhtfm4, vmmul, vmmov, vrot and the constant fills) through the AOT body and the interpreter",
     },
+    "vfpu-interp-selftest:check_vfpu_overlap_measured": {
+        "oracle_id": "PSP-VFPU-OVERLAP-001",
+        "reason": "checks the four destination words and register checksum of all 683 overlap and prefix "
+                  "cells against the interpreter and generated bodies",
+    },
     "vfpu-interp-selftest:check_vfpu_prefix_rest_measured": {
         "oracle_id": "PSP-VFPU-PREFIX-004",
         "reason": "replays the PSP-3000 vfpu-prefix-rest run through the AOT body and the interpreter: 52 forms with "

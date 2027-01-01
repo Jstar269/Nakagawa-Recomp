@@ -4005,8 +4005,8 @@ def _vfpu4_vv2op_basic(addr, w, options, delay_branch_pc):
 
 
 def _ordered_lanes(addr, name, vd, di, si, expr, sp, options, ti=None):
-    # PSP-VFPU-PREFIX-004 records this order for vrcp.q and vdiv.q. Their other widths and the other
-    # last-lane functions follow by extension.
+    # PSP-VFPU-PREFIX-004 records vrcp.q and vdiv.q, PSP-VFPU-OVERLAP-001 their pairs and triples.
+    # Other last-lane functions follow by extension.
     n = len(di)
     tp = "s->vfpuCtrl[1]" if ti else "0xe4u"
     body = (f"float _s[4],_d[4]; " + ("float _t[4]; " if ti else "")
@@ -4680,7 +4680,7 @@ def _vfpu_matrix_transform_effect(addr, w, options, delay_branch_pc):
             vb.append("1.0f")
         lines.append(f"float _v{i}=sr_vfpu_sop((const float[]){{{','.join(va)}}},"
                      f"(const float[]){{{','.join(vb)}}},{len(va)});")
-    # Last lane first (issue #40: vtfm2.p, vtfm3.t and vtfm4.q). vhtfm follows by extension.
+    # Last lane first (issue #40: vtfm2.p, vtfm3.t and vtfm4.q). PSP-VFPU-OVERLAP-001: vhtfm2/3/4.
     columns = set(range(tn)) | {ins}
     overlap = set(di) & ({mreg_index(vs, side, i, k) for i in range(side) for k in columns} | set(ti[:tn]))
     order = list(reversed(range(side))) if overlap else []
@@ -5338,7 +5338,9 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
                     break
                 continue
             next_pc = pc + 4
-            if stop_at_continuation(pc, next_pc):
+            if is_entry_boundary(next_pc) and (next_pc in dispatch_boundaries
+                                               or not _condition_crosses(elf, next_pc)):
+                leave_body(pc, next_pc)
                 break
             pc = next_pc
         else:  # no transfer ended the line
@@ -6050,6 +6052,20 @@ def _condition_delays(elf, insns):
     return delayed
 
 
+def _condition_crosses(elf, entry):
+    """Whether the words right before ``entry`` change what a branch at or after it reads: an ``mtvc``
+    to the condition bits whose branch is still to come, at most five words after it, or a ``vcmp`` with
+    that ``mtvc`` at ``entry``, which the branch then sees at once. A body goes on through such an entry to
+    the branch. A call to ``entry`` has its own body. The words alone decide, as a body isn't walked from
+    top to bottom.
+    """
+    for pc in range(entry, entry - 28, -4):
+        if (read32(elf, pc) or 0) & 0xffe0ffff == 0x48e00083:
+            return ((pc < entry or (read32(elf, pc - 4) or 0) & 0xff800000 == 0x6c000000)
+                    and _condition_delays(elf, range(pc, pc + 28, 4)).get(pc, (0,))[0] >= entry)
+    return False
+
+
 def _emit_non_control_word(ctx, out, addr, w, sv_points):
     """One word that is not a control transfer, with its static checks and continuation edge."""
     continuations = ctx.continuations
@@ -6408,7 +6424,11 @@ def _emit_conditional_branch(ctx, out, addr, w, ds, dsw):
     if addr in ctx.cc_reads:
         source, gap = ctx.cc_reads[addr]
         old = f"_old_{addr:08x}"
-        if gap >= 3:
+        # PSP-VFPU-OVERLAP-001. Only the CC0, non-likely rows below
+        # identified the old bit. bvf at 4 and 5 fell through both ways.
+        if gap >= 3 and not (
+                (w >> 16 == 0x4901 or (w >> 16 == 0x4900 and gap == 3))
+                and all(read32(elf, addr - 4 * i) == 0 for i in range(1, gap + 1))):
             out.append(f'    if ({old} >= 0) {{ sr_unimplemented({G(addr)}, "Unknown branch timing after mtvc"); return; }}')
         else:
             cond = cond.replace(source, f"({old} < 0 ? {source} : (uint32_t){old})")

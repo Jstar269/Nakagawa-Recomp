@@ -943,8 +943,8 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
         vreg_idx(vs, n, si);
         if (optype >= 16) sr_vread(v + n - 1, s, si + n - 1, 1, sp);
         else sr_vread(v, s, si, n, optype == 1 ? sr_vfpu_abs_prefix(sp) : optype == 2 ? sr_vfpu_neg_prefix(sp) : sp);
-        /* PSP-VFPU-PREFIX-004 records this order for vrcp.q and vdiv.q. Their other widths and the other last-lane
-         * forms follow by extension. */
+        /* PSP-VFPU-PREFIX-004 records this order for vrcp.q and vdiv.q. PSP-VFPU-OVERLAP-001 covers .p and .t.
+         * Other last-lane forms follow by extension. */
         for (int i = n - 1; i >= 0; i--) {
             if (optype >= 16 && i != n - 1) v[i] = s->v[si[i]];
             switch (optype) {
@@ -1138,7 +1138,7 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
         for (int k = 0; k < tn; k++) _nt_vec[k] = s->v[ti[k]];
 #endif
         /* The last lane first: vtfm2.p, vtfm3.t and vtfm4.q without a prefix (issue #40), vtfm4.q also under one
-         * (PSP-VFPU-PREFIX-004). vhtfm, and the smaller ones under a prefix, follow by extension. */
+         * (PSP-VFPU-PREFIX-004). PSP-VFPU-OVERLAP-001 covers vhtfm2/3/4 without a prefix. */
         if (prefixed) {
             float sa[4], ta[4];
             for (int k = 0; k < side; k++) si[k] = (uint8_t)mreg_idx(vs, side, ins, k);
@@ -1253,7 +1253,7 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
                 s->v[di[lane]] = d[lane];
             }
         } else if (n == 4) {
-            /* From w down to x, each lane written before the next one reads (PSP-VFPU-PREFIX-003). */
+            /* From w down to x, each lane written before the next one reads (PSP-VFPU-PREFIX-003 and PSP-VFPU-OVERLAP-001). */
             static const uint8_t other[3][4] = {{3, 2, 1, 0}, {2, 3, 0, 1}, {1, 0, 3, 2}}, minus[3] = {2, 0, 1};
             d[3] = sr_vfpu_dot4(sl, tl, s, si, s->vfpuCtrl[0], ti, sr_vfpu_vqmul_t(s->vfpuCtrl[1]), 4);
             sr_vwrite(s, di + 3, d + 3, 1, dp);

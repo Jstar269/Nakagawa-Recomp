@@ -4857,6 +4857,54 @@
         "reset": "one PRX launch, menu or game context; PSPLink soft reset before the next launch"
       },
       {
+        "id": "PSP-VFPU-OVERLAP-001",
+        "status": "implemented",
+        "hardware_evidence": "MEASURED",
+        "evidence_ref": "docs/HARDWARE_ORACLE.md#vfpu-overlap-and-branch-timing-326",
+        "evidence_cases": [
+          "mtvc-bvt-6", "mtvc-bvt-3", "mtvc-bvt-4", "mtvc-bvt-5", "mtvc-bvf-3", "mtvc-bvf-4",
+          "mtvc-bvf-5", "mtv-bvt-3", "mtv-bvt-4", "mtv-bvt-5", "mtv-bvf-3", "mtv-bvf-4", "mtv-bvf-5",
+          "vrcp-p", "vrcp-t", "vdiv-p", "vdiv-t", "vhtfm2", "vhtfm3", "vhtfm4", "vqmul-q",
+          "pfx-vsub-s", "pfx-vsub-t", "pfx-vmul-s", "pfx-vmul-p", "pfx-vdiv-p", "pfx-vmov-s",
+          "pfx-vsat0-s", "pfx-vsat0-p", "pfx-vsat1-s", "pfx-vmin-s", "pfx-vmax-p", "pfx-vslt-s",
+          "pfx-vscmp-p", "pfx-vscl-s", "pfx-vscl-t", "pfx-vmscl-p", "pfx-vcmovf-s-1", "pfx-vcmovf-p-1",
+          "pfx-vcmovf-s-6", "pfx-vcmovf-p-6", "pfx-vcmovt-s-2", "pfx-vcmovt-s-3", "pfx-vcmovt-s-4",
+          "pfx-vcmovt-s-5", "pfx-vcmovf-s-2", "pfx-vcmovf-s-3", "pfx-vcmovf-s-4", "pfx-vcmovf-s-5",
+          "pfx-vcmovt-p-2", "pfx-vcmovt-p-3", "pfx-vcmovt-p-4", "pfx-vcmovt-p-5", "pfx-vcmovf-p-2",
+          "pfx-vcmovf-p-3", "pfx-vcmovf-p-4", "pfx-vcmovf-p-5", "pfx-vcmovt-t-2", "pfx-vcmovt-t-3",
+          "pfx-vcmovt-t-4", "pfx-vcmovt-t-5", "pfx-vcmovf-t-2", "pfx-vcmovf-t-3", "pfx-vcmovf-t-4",
+          "pfx-vcmovf-t-5", "vfpu-overlap-done"
+        ],
+        "measurement_note": "Measured by one 2026-12-31 (UTC) PSP-3000 launch (boot 521, XMB context) of commit e20d332368cc, case vfpu-overlap: 66 records including done, all PASS, acceptance-eligible. Fresh boot, PSPLink, system software 6.61 (PSPLink pspver 6.6.0) with ARK-5 5.3.1. Branch result/out0 are taken with CC0 initially clear/set. mtvc-bvt-3/4/5 and mtv-bvt-3/4/5 gave 0/1. mtvc-bvt-6, mtvc-bvf-3 and mtv-bvf-3/4/5 gave 1/0. mtvc-bvf-4/5 gave 0/0, so neither identifies a CC read. The other 52 rows give the first opcode and 683 cells of four destination words and a register checksum, replayed in check_vfpu_overlap_measured. Done result 0, out0 65. Boot 520 matched byte for byte but its tree was dirty and it is ineligible.",
+        "group": "cpu",
+        "source": "tests/fixtures/psp_oracle/probe_hle_issues.c",
+        "prx": "vfpu_overlap.prx",
+        "apis": [
+          "Allegrex VFPU", "sceIoClose", "sceIoOpen", "sceIoRead", "sceIoWrite",
+          "sceKernelDcacheWritebackAll", "sceKernelIcacheInvalidateAll", "sceKernelDeleteThread",
+          "sceKernelExitThread", "sceKernelGetThreadId", "sceKernelWaitThreadEnd", "sceKernelWakeupThread"
+        ],
+        "diagnostic_case_ids": ["vfpu-overlap"],
+        "case_ids": [
+          "mtvc-bvt-6", "mtvc-bvt-3", "mtvc-bvt-4", "mtvc-bvt-5", "mtvc-bvf-3", "mtvc-bvf-4",
+          "mtvc-bvf-5", "mtv-bvt-3", "mtv-bvt-4", "mtv-bvt-5", "mtv-bvf-3", "mtv-bvf-4", "mtv-bvf-5",
+          "vrcp-p", "vrcp-t", "vdiv-p", "vdiv-t", "vhtfm2", "vhtfm3", "vhtfm4", "vqmul-q",
+          "pfx-vsub-s", "pfx-vsub-t", "pfx-vmul-s", "pfx-vmul-p", "pfx-vdiv-p", "pfx-vmov-s",
+          "pfx-vsat0-s", "pfx-vsat0-p", "pfx-vsat1-s", "pfx-vmin-s", "pfx-vmax-p", "pfx-vslt-s",
+          "pfx-vscmp-p", "pfx-vscl-s", "pfx-vscl-t", "pfx-vmscl-p", "pfx-vcmovf-s-1", "pfx-vcmovf-p-1",
+          "pfx-vcmovf-s-6", "pfx-vcmovf-p-6", "pfx-vcmovt-s-2", "pfx-vcmovt-s-3", "pfx-vcmovt-s-4",
+          "pfx-vcmovt-s-5", "pfx-vcmovf-s-2", "pfx-vcmovf-s-3", "pfx-vcmovf-s-4", "pfx-vcmovf-s-5",
+          "pfx-vcmovt-p-2", "pfx-vcmovt-p-3", "pfx-vcmovt-p-4", "pfx-vcmovt-p-5", "pfx-vcmovf-p-2",
+          "pfx-vcmovf-p-3", "pfx-vcmovf-p-4", "pfx-vcmovf-p-5", "pfx-vcmovt-t-2", "pfx-vcmovt-t-3",
+          "pfx-vcmovt-t-4", "pfx-vcmovt-t-5", "pfx-vcmovf-t-2", "pfx-vcmovf-t-3", "pfx-vcmovf-t-4",
+          "pfx-vcmovf-t-5", "vfpu-overlap-done"
+        ],
+        "invariant": "Branch timing after mtvc and mtv, overlapping operands and narrow prefixes. The probe checks the six-word control. The native tests replay the other answers.",
+        "issues": [326],
+        "risk": "Low. Only thread registers, aligned buffers and the four words of the probe's own instruction slot. Logs go to host0.",
+        "reset": "One PRX launch in menu context. PSPLink soft reset before the next launch."
+      },
+      {
         "id": "PSP-GE-SAMPLE-001",
         "status": "implemented",
         "hardware_evidence": "MEASURED",
@@ -12666,6 +12714,183 @@
       "issues": [6092],
       "risk": "Game context only. Skip drawing during scanout.",
       "reset": "one launch per boot"
+    },
+    {
+      "id": "PSP-HLE-310", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Time both AU getters, both video decoders, ATRAC decode, CSC and copy.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_mpeg_atrac.prx",
+      "apis": ["sceMpegGetAvcAu", "sceMpegGetAtracAu", "sceMpegAvcDecode", "sceMpegAvcDecodeYCbCr", "sceMpegAtracDecode", "sceMpegAvcCsc", "sceMpegAvcCopyYCbCr"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-mpeg-atrac"], "case_ids": ["control", "empty", "avc-au", "atrac-au", "rgb", "yuv", "audio", "csc", "copy", "hle-mpeg-atrac-done"]
+    },
+    {
+      "id": "PSP-HLE-314",
+      "status": "implemented",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#lookup-and-print-returns-6301",
+      "evidence_cases": ["control", "answer", "hle-printf-done"],
+      "measurement_note": "Measured by one 2026-12-31 (UTC) PSP-3000 launch (boot 523, XMB context) of commit e20d332368cc, case hle-printf: 3 records including done, all PASS, acceptance-eligible. Fresh boot, PSPLink, system software 6.61 (PSPLink pspver 6.6.0) with ARK-5 5.3.1. sceKernelPrintf control 0. Answer result 3, outputs [0,3,4,0,0,0,0,0]. StdioForKernel printf (0xcab439df) returned 3 for \"nk\\n\", 4 for \"%d %s\\n\" with 7 and \"x\", and 0 for \"\". All three kuKernelCall statuses were 0. Done out0 2.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_printf.prx",
+      "apis": ["printf", "sceKernelPrintf"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-printf"], "case_ids": ["control", "answer", "hle-printf-done"]
+    },
+    {
+      "id": "PSP-HLE-315",
+      "status": "implemented",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#lookup-and-print-returns-6301",
+      "evidence_cases": ["control", "answer", "hle-callback-nids-done"],
+      "measurement_note": "Measured by one 2026-12-31 (UTC) PSP-3000 launch (boot 522, XMB context) of commit e20d332368cc, case hle-callback-nids: 3 records including done, all PASS, acceptance-eligible. Fresh boot, PSPLink, system software 6.61 (PSPLink pspver 6.6.0) with ARK-5 5.3.1. sceKernelPrintf control 0. Answer result 0, outputs [3,0,0,0,0,0,0,0]. Lookup masks for 0xe81caf8f, 0x9f9b46b9 and 0x0ed48fe2 in ThreadManForUser, ThreadManForKernel, SysMemUserForUser and LoadExecForUser. Only the control was found, in both ThreadMan libraries. The other two had no control. Neither target was called. Done out0 2.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_callback_nids.prx",
+      "apis": ["sctrlHENFindFunction"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-callback-nids"], "case_ids": ["control", "answer", "hle-callback-nids-done"]
+    },
+    {
+      "id": "PSP-HLE-316", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Compare Init and SetGrain at 64, 96 and 128 samples.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "sas_grain_step.prx",
+      "apis": ["__sceSasInit", "__sceSasSetGrain", "__sceSasGetGrain", "__sceSasCore"], "issues": [6301],
+      "diagnostic_case_ids": ["sas-grain-step"], "case_ids": ["control", "init64", "init96", "init128", "set64", "set96", "set128", "sas-grain-step-done"]
+    },
+    {
+      "id": "PSP-HLE-317", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Check the size word of the RAM movie.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_mpeg_size.prx",
+      "apis": ["sceMpegQueryStreamSize"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-mpeg-size"], "case_ids": ["control", "answer", "hle-mpeg-size-done"]
+    },
+    {
+      "id": "PSP-HLE-318", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Check a live ID across EndEntry and repeat when idle.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_atrac_end.prx",
+      "apis": ["sceAtracGetAtracID", "sceAtracEndEntry", "sceAtracReleaseAtracID"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-atrac-end"], "case_ids": ["control", "answer", "hle-atrac-end-done"]
+    },
+    {
+      "id": "PSP-HLE-319", "status": "implemented", "hardware_evidence": "CAPTURED",
+      "evidence_note": "crash-prone. Tried 2026-12-31 (UTC) on PSP-3000 boot 524, XMB context, PSPLink, system software 6.61 (PSPLink pspver 6.6.0) with ARK-5 5.3.1. The answer was FAIL and PSPLink stopped responding until the next boot. Ineligible and unmeasured. Owner present for a new run. Revised probe reads InvalidateAll and only looks up 0xd8779ac6. It hasn't run.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_icache.prx",
+      "apis": ["sceKernelIcacheInvalidateAll", "sctrlHENFindFunction"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-icache"], "case_ids": ["control", "answer", "hle-icache-done"]
+    },
+    {
+      "id": "PSP-HLE-320",
+      "status": "implemented",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#cache-range-and-a-missing-program-6301",
+      "evidence_cases": ["control", "answer", "hle-icache-range-done"],
+      "measurement_note": "Measured by one 2027-01-01 (UTC) PSP-3000 launch (boot 525, XMB context) of commit e20d332368cc, case hle-icache-range: 3 records including done, all PASS, acceptance-eligible. Fresh boot, PSPLink, system software 6.61 (PSPLink pspver 6.6.0) with ARK-5 5.3.1. sceKernelPrintf control 0. Answer result 0, outputs [0,0,0,0,0,0,0,0]. sceKernelIcacheInvalidateRange (0xc2df770e) returned 0 for one 64-byte line aligned to 64 in the program's own memory. Done out0 2. That build had no link check, so its out0 is a cleared word. The case now gives the link status there. NULL, unaligned, other sizes and ranges past the end of memory are not measured.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_icache_range.prx",
+      "apis": ["sceKernelIcacheInvalidateRange"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-icache-range"], "case_ids": ["control", "answer", "hle-icache-range-done"]
+    },
+    {
+      "id": "PSP-HLE-321",
+      "status": "implemented",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#cache-range-and-a-missing-program-6301",
+      "evidence_cases": ["control", "answer", "hle-loadexec-done"],
+      "measurement_note": "Measured by one 2027-01-01 (UTC) PSP-3000 launch (boot 526, XMB context) of commit e20d332368cc, case hle-loadexec: 3 records including done, all PASS, acceptance-eligible. Fresh boot, PSPLink, system software 6.61 (PSPLink pspver 6.6.0) with ARK-5 5.3.1. sceKernelPrintf control 0. Answer result 0x80020149, outputs [0,0x80020149,0,0,0,0,0,0]. sceKernelLoadExec (0xbd2f1094) returned it for ms0:/nk-6301-absent.prx, which sceIoGetstat had just refused with 0x80010002, and a 16-byte parameter block. Done out0 2. The caller was a user program that PSPLink had started under the XMB. What a game booted from its disc gets is not measured.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_loadexec.prx",
+      "apis": ["sceKernelLoadExec"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-loadexec"], "case_ids": ["control", "answer", "hle-loadexec-done"]
+    },
+    {
+      "id": "PSP-HLE-322", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Load hle_nostart_helper.prx by descriptor and unload without starting.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_module_id.prx",
+      "apis": ["sceKernelLoadModuleByID", "sceKernelUnloadModule"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-module-id"], "case_ids": ["control", "answer", "hle-module-id-done"]
+    },
+    {
+      "id": "PSP-HLE-323", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Count pictures after reopen, stop and decoder flush.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_mpeg_restart.prx",
+      "apis": ["sceMpegAvcDecode", "sceMpegAvcDecodeStop", "sceMpegAvcDecodeFlush"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-mpeg-restart"], "case_ids": ["control", "first", "reopen", "stop", "flush", "hle-mpeg-restart-done"]
+    },
+    {
+      "id": "PSP-HLE-324", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "crash-prone. Unregister the same stream twice on a live handle.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_mpeg_unreg.prx",
+      "apis": ["sceMpegUnRegistStream"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-mpeg-unreg"], "case_ids": ["control", "answer", "hle-mpeg-unreg-done"]
+    },
+    {
+      "id": "PSP-HLE-325", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "crash-prone. NULL format on a linked user export only.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_printf_null.prx",
+      "apis": ["printf"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-printf-null"], "case_ids": ["control", "answer", "hle-printf-null-done"]
+    },
+    {
+      "id": "PSP-HLE-326", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "crash-prone. Unmapped format on a linked user export only.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_printf_bad.prx",
+      "apis": ["printf"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-printf-bad"], "case_ids": ["control", "answer", "hle-printf-bad-done"]
+    },
+    {
+      "id": "PSP-HLE-327", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "crash-prone. NULL kernel print format.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_kprintf_null.prx",
+      "apis": ["sceKernelPrintf"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-kprintf-null"], "case_ids": ["control", "answer", "hle-kprintf-null-done"]
+    },
+    {
+      "id": "PSP-HLE-328", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "crash-prone. Unmapped kernel print format.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_kprintf_bad.prx",
+      "apis": ["sceKernelPrintf"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-kprintf-bad"], "case_ids": ["control", "answer", "hle-kprintf-bad-done"]
+    },
+    {
+      "id": "PSP-HLE-329", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "crash-prone. Unmapped header.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_mpeg_size_header.prx",
+      "apis": ["sceMpegQueryStreamSize"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-mpeg-size-header"], "case_ids": ["control", "answer", "hle-mpeg-size-header-done"]
+    },
+    {
+      "id": "PSP-HLE-330", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "crash-prone. Unmapped size word.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_mpeg_size_out.prx",
+      "apis": ["sceMpegQueryStreamSize"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-mpeg-size-out"], "case_ids": ["control", "answer", "hle-mpeg-size-out-done"]
+    },
+    {
+      "id": "PSP-HLE-331", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "crash-prone. NULL start.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_icache_null.prx",
+      "apis": ["sceKernelIcacheInvalidateRange"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-icache-null"], "case_ids": ["control", "answer", "hle-icache-null-done"]
+    },
+    {
+      "id": "PSP-HLE-332", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "crash-prone. Odd start in owned memory.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_icache_odd.prx",
+      "apis": ["sceKernelIcacheInvalidateRange"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-icache-odd"], "case_ids": ["control", "answer", "hle-icache-odd-done"]
+    },
+    {
+      "id": "PSP-HLE-333", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "crash-prone. Range across the end of RAM.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_icache_end.prx",
+      "apis": ["sceKernelIcacheInvalidateRange"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-icache-end"], "case_ids": ["control", "answer", "hle-icache-end-done"]
+    },
+    {
+      "id": "PSP-HLE-334", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "crash-prone. NULL path.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_loadexec_null.prx",
+      "apis": ["sceKernelLoadExec"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-loadexec-null"], "case_ids": ["control", "answer", "hle-loadexec-null-done"]
+    },
+    {
+      "id": "PSP-HLE-335", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "crash-prone. Short parameter size and a missing file.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_loadexec_size.prx",
+      "apis": ["sceKernelLoadExec"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-loadexec-size"], "case_ids": ["control", "answer", "hle-loadexec-size-done"]
     },
     {
       "id": "PSP-MPEG-FEED-001",

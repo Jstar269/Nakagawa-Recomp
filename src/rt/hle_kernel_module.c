@@ -2699,7 +2699,11 @@ static uint32_t h_LoadExec(CpuState *s) {
      * is accepted never returns, and the refused program here is one the PSP would have started.
      * Returning an error let a title retry forever on a black screen (Mega Man: Maverick Hunter X,
      * ULUS10068, choosing its bundled second program: 12,638 refusals), so both refusals stop the
-     * run by name, once, with the program's name (AGENTS.md section 6). */
+     * run by name, once, with the program's name (AGENTS.md section 6).
+     *
+     * PSP-HLE-321 got 0x80020149 for a missing Memory Stick file. That is a permission error, and
+     * the caller was a program that PSPLink had started under the XMB, so it is not the answer for
+     * a game booted from its disc and is not given here. */
     const char *file = NULL;
     if (!loadexec_declared_program(guest_path, program, sizeof(program), &file)) {
         /* A program the disc does not have is the title's own wrong path, and a title that tries

@@ -24,12 +24,12 @@ that an HLE NID routed to a generic success handler is always `unverified`.
 
 | Class | HLE NIDs | VFPU forms |
 | --- | ---: | ---: |
-| `hardware-measured` | 64 | 169 |
-| `ppsspp-derived` | 264 | 87 |
+| `hardware-measured` | 64 | 189 |
+| `ppsspp-derived` | 264 | 85 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 538 | 176 |
+| `synthetic` | 538 | 161 |
 | `unverified` | 28 | 12 |
-| total | 894 | 444 |
+| total | 894 | 447 |
 
 The VFPU census also lists 296 forms the runtime refuses at the
 issue #326 boundary (`unsupported-encoding` and `supported-opcode-form-unmodeled`). No path executes
@@ -790,7 +790,7 @@ a title that translates none has generated code unchanged.
 | `0xc1734599` | `sceKernelReferLwMutexStatus` | kernel_sync | `synthetic` | HLE selftest dispatch |
 | `0xc2145e80` | `snprintf` | kernel_utils | `ppsspp-derived` | handler comment names PPSSPP |
 | `0xc2ddbeb5` | `sceRtcGetAlarmTick` | rtc | `synthetic` | HLE selftest dispatch |
-| `0xc2df770e` | `sceKernelIcacheInvalidateRange` | cache_dma | `synthetic` | HLE selftest dispatch |
+| `0xc2df770e` | `sceKernelIcacheInvalidateRange` | cache_dma | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xc41c2853` | `sceRtcGetTickResolution` | rtc | `synthetic` | HLE selftest dispatch |
 | `0xc45c99cc` | `sceMpegQueryUserdataEsSize` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c; registry notes name PPSSPP |
 | `0xc492f751` | `sceUtilityGameSharingInitStart` | utility | `synthetic` | HLE selftest dispatch |
@@ -809,7 +809,7 @@ a title that translates none has generated code unchanged.
 | `0xca3ca3d2` | `sceAtracGetBufferInfoForReseting` | audio_codec | `ppsspp-derived` | handler comment names PPSSPP; sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0xca3d34c1` | `scePowerUnlock` | power | `synthetic` | HLE selftest dispatch |
 | `0xca5eda6f` | `sceNetAdhocMatchingCreate` | network | `ppsspp-derived` | sceNetAdhocMatching block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
-| `0xcab439df` | `printf` | kernel_utils | `synthetic` | HLE selftest dispatch |
+| `0xcab439df` | `printf` | kernel_utils | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xcb05f8d6` | `sceIoGetAsyncStat` | io | `synthetic` | HLE selftest dispatch |
 | `0xcb2e439e` | `sceAudioSetChannelDataLen` | audio | `synthetic` | HLE selftest dispatch |
 | `0xcbcd4f79` | `__sceSasSetSimpleADSR` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
@@ -1217,26 +1217,27 @@ The sources below apply only to the cases they cover. They do not change the evi
 | `vfpu-18-60000000-cf692912a664` | `0x18` | `0x60000088` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-18-60008000-b5c9b371eb65` | `0x18` | `0x60008088` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
 | `vfpu-18-60008000-e4512c11ddc0` | `0x18` | `0x60008008` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-18-60800000-3f6167bfc8bf` | `0x18` | `0x60800000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
+| `vfpu-18-60800000-3f6167bfc8bf` | `0x18` | `0x60800000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001, PSP-VFPU-OVERLAP-001 |
 | `vfpu-18-60800000-57b74fbbc7df` | `0x18` | `0x60800080` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-PREFIX-004 |
-| `vfpu-18-60808000-15638c638103` | `0x18` | `0x60808008` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
+| `vfpu-18-60808000-15638c638103` | `0x18` | `0x60808008` | 3 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-OVERLAP-001 |
 | `vfpu-18-60808000-544f2bc0907b` | `0x18` | `0x60808088` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
 | `vfpu-18-61000000-112ab5beebe9` | `0x18` | `0x61000000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_pspautotests_vsbn` |
 | `vfpu-18-63800000-308a9b8ebff9` | `0x18` | `0x63800000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
-| `vfpu-18-63800000-c0dd12bec0c7` | `0x18` | `0x63800088` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-18-63800000-c0dd12bec0c7` | `0x18` | `0x63800088` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-OVERLAP-001 |
 | `vfpu-18-63808000-b5f817ca0a43` | `0x18` | `0x63808081` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-PREFIX-004 |
-| `vfpu-18-63808000-c78033f2cc27` | `0x18` | `0x63808008` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
+| `vfpu-18-63808000-c78033f2cc27` | `0x18` | `0x63808008` | 3 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-OVERLAP-001 |
+| `vfpu-18-63842100-dd4f12b17189` | `0x18` | `0x63842180` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-OVERLAP-001 |
+| `vfpu-18-6384a200-d1405ea8b522` | `0x18` | `0x6384a200` | 3 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-OVERLAP-001 |
 | `vfpu-18-6384a300-6bbd388e8430` | `0x18` | `0x6384a380` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-PREFIX-004 |
-| `vfpu-18-63b18000-d1405ea8b522` | `0x18` | `0x63b18010` | 3 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-19-64000000-7b6d951dcbfd` | `0x19` | `0x64000088` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
-| `vfpu-19-64000000-f942aa64ba70` | `0x19` | `0x64000000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
+| `vfpu-19-64000000-7b6d951dcbfd` | `0x19` | `0x64000088` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-OVERLAP-001 |
+| `vfpu-19-64000000-f942aa64ba70` | `0x19` | `0x64000000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001, PSP-VFPU-OVERLAP-001 |
 | `vfpu-19-64008000-3e257e869ced` | `0x19` | `0x64008088` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
 | `vfpu-19-64008000-704a9310244b` | `0x19` | `0x64008008` | 3 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-PREFIX-004 |
 | `vfpu-19-64800000-9fcb964702b1` | `0x19` | `0x64800000` | 1 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-19-64800000-db9095b19516` | `0x19` | `0x64800080` | 2 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-b |
 | `vfpu-19-64808000-030409a90a22` | `0x19` | `0x64808000` | 3 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-a, issue-40-group-b |
 | `vfpu-19-64808000-3e3f0b7a3baa` | `0x19` | `0x64808080` | 4 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-b |
-| `vfpu-19-65000000-0f8460f41db0` | `0x19` | `0x65000000` | 1 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
+| `vfpu-19-65000000-0f8460f41db0` | `0x19` | `0x65000000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-OVERLAP-001 |
 | `vfpu-19-65000000-5749ec887ca9` | `0x19` | `0x65000080` | 2 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-b |
 | `vfpu-19-65008000-7f5ec74211ba` | `0x19` | `0x65008080` | 4 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-b |
 | `vfpu-19-65008000-f0f5c5e78753` | `0x19` | `0x65008000` | 3 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-b |
@@ -1308,19 +1309,19 @@ The sources below apply only to the cases they cover. They do not change the evi
 | `vfpu-1b-6c018000-f7171169669e` | `0x1b` | `0x6c01800b` | 3 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-PREFIX-004 |
 | `vfpu-1b-6c018000-f8e2d079f6a0` | `0x1b` | `0x6c01800e` | 3 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-PREFIX-004 |
 | `vfpu-1b-6c018000-fe2e80a1fc5c` | `0x1b` | `0x6c018006` | 3 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-PREFIX-004 |
-| `vfpu-1b-6d000000-6fdb211f45f6` | `0x1b` | `0x6d000000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001, PSP-VFPU-PREFIX-004 |
-| `vfpu-1b-6d010000-b46e514f513e` | `0x1b` | `0x6d010088` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-PREFIX-004 |
+| `vfpu-1b-6d000000-6fdb211f45f6` | `0x1b` | `0x6d000000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001, PSP-VFPU-OVERLAP-001, PSP-VFPU-PREFIX-004 |
+| `vfpu-1b-6d010000-b46e514f513e` | `0x1b` | `0x6d010088` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-OVERLAP-001, PSP-VFPU-PREFIX-004 |
 | `vfpu-1b-6d018000-0f564e65e2a7` | `0x1b` | `0x6d01807f` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-1b-6d018100-0d1e038ce247` | `0x1b` | `0x6d018180` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
 | `vfpu-1b-6e800000-795c7cba43de` | `0x1b` | `0x6e800000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-CMP-001, PSP-VFPU-PREFIX-004 |
 | `vfpu-1b-6e808000-aef715825488` | `0x1b` | `0x6e808001` | 3 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
 | `vfpu-1b-6e808000-d5aff2b94fa6` | `0x1b` | `0x6e808090` | 4 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
-| `vfpu-1b-6e810100-8bd5506a13d7` | `0x1b` | `0x6e810190` | 2 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
+| `vfpu-1b-6e810100-8bd5506a13d7` | `0x1b` | `0x6e810190` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-OVERLAP-001 |
 | `vfpu-1b-6f000000-197dbfd8e472` | `0x1b` | `0x6f000000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-CMP-001, PSP-VFPU-PREFIX-004 |
 | `vfpu-1b-6f010000-564ef32eab41` | `0x1b` | `0x6f010088` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-PREFIX-004 |
 | `vfpu-1b-6f028000-147c0670dd3d` | `0x1b` | `0x6f028084` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-1b-6f028000-e05d544eb0b7` | `0x1b` | `0x6f028004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-1b-6f800000-42d5e1c35e54` | `0x1b` | `0x6f800000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-CMP-001 |
+| `vfpu-1b-6f800000-42d5e1c35e54` | `0x1b` | `0x6f800000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-CMP-001, PSP-VFPU-OVERLAP-001 |
 | `vfpu-1b-6f808000-4ea9e66c5736` | `0x1b` | `0x6f808081` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-1b-6f810000-7834c77c8b9f` | `0x1b` | `0x6f810088` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-PREFIX-004 |
 | `vfpu-1b-6f828000-4aaba1c99e76` | `0x1b` | `0x6f828004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
@@ -1333,7 +1334,7 @@ The sources below apply only to the cases they cover. They do not change the evi
 | `vfpu-32-c8250000-237b2992f72e` | `0x32` | `0xc825000f` | - | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback` |
 | `vfpu-32-c8258000-1c3c462e8d50` | `0x32` | `0xc8258081` | - | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback` |
 | `vfpu-32-c8260000-266eef066eaf` | `0x32` | `0xc8260001` | - | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback` |
-| `vfpu-34-d0000000-331f37185435` | `0x34` | `0xd0000000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
+| `vfpu-34-d0000000-331f37185435` | `0x34` | `0xd0000000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001, PSP-VFPU-OVERLAP-001 |
 | `vfpu-34-d0000000-6341f812c440` | `0x34` | `0xd0000084` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001, PSP-VFPU-PREFIX-004 |
 | `vfpu-34-d0008000-4d607a362c28` | `0x34` | `0xd0008084` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
 | `vfpu-34-d0008000-ab8e041280c3` | `0x34` | `0xd0008004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
@@ -1349,18 +1350,20 @@ The sources below apply only to the cases they cover. They do not change the evi
 | `vfpu-34-d0030000-bdc57acee857` | `0x34` | `0xd0030084` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
 | `vfpu-34-d0038000-003d649e6e16` | `0x34` | `0xd0038004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-34-d0038000-a2824592e9a3` | `0x34` | `0xd0038084` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
-| `vfpu-34-d0040000-23a80c485af4` | `0x34` | `0xd0040000` | 1 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-34-d0040000-a9c5e8279e2d` | `0x34` | `0xd0040084` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d0040000-23a80c485af4` | `0x34` | `0xd0040000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-OVERLAP-001 |
+| `vfpu-34-d0040000-a9c5e8279e2d` | `0x34` | `0xd0040084` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-OVERLAP-001 |
 | `vfpu-34-d0048000-67a101b3b656` | `0x34` | `0xd0048084` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-34-d0048000-9b350dcb9f9e` | `0x34` | `0xd0048004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-34-d0050000-8cef8a000629` | `0x34` | `0xd0050084` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-PREFIX-004 |
-| `vfpu-34-d0050000-d3b2eafcef0a` | `0x34` | `0xd0050000` | 1 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d0050000-d3b2eafcef0a` | `0x34` | `0xd0050000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-OVERLAP-001 |
 | `vfpu-34-d0058000-2e82853120c0` | `0x34` | `0xd0058004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-34-d0058000-ca7a83929368` | `0x34` | `0xd0058084` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-34-d0100000-a4e151a10be9` | `0x34` | `0xd0100000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rcp` |
-| `vfpu-34-d0100000-fa2d28aadee9` | `0x34` | `0xd0100084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rcp` |
-| `vfpu-34-d0108000-cfc278272869` | `0x34` | `0xd0108004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rcp` |
+| `vfpu-34-d0100000-fa2d28aadee9` | `0x34` | `0xd0100080` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-OVERLAP-001 |
+| `vfpu-34-d0102100-540e58eb6ea0` | `0x34` | `0xd0102180` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-OVERLAP-001 |
+| `vfpu-34-d0108000-cfc278272869` | `0x34` | `0xd0108000` | 3 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-OVERLAP-001 |
 | `vfpu-34-d0108000-d899e0d6da0b` | `0x34` | `0xd0108080` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-PREFIX-004 |
+| `vfpu-34-d010a200-6b1b0c28c024` | `0x34` | `0xd010a200` | 3 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-OVERLAP-001 |
 | `vfpu-34-d010a300-29b85b8416b9` | `0x34` | `0xd010a380` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-PREFIX-004 |
 | `vfpu-34-d0110000-8968843dfccf` | `0x34` | `0xd0110084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rsqrt` |
 | `vfpu-34-d0110000-c0a16d9db7c5` | `0x34` | `0xd0110000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rsqrt` |
@@ -1480,12 +1483,12 @@ The sources below apply only to the cases they cover. They do not change the evi
 | `vfpu-34-d2800000-f0039c0eaf43` | `0x34` | `0xd2800000` | 1 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-34-d2808000-deb075490dda` | `0x34` | `0xd2808084` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-34-d2808000-e4879fc0cd03` | `0x34` | `0xd2808001` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-34-d2a00000-ecb02ad29bc3` | `0x34` | `0xd2a00084` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-34-d2a00000-f0ebccd90d4f` | `0x34` | `0xd2a00000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-PREFIX-004 |
-| `vfpu-34-d2a08000-d2d8f19ba0d6` | `0x34` | `0xd2a08004` | 3 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-PREFIX-004 |
+| `vfpu-34-d2a00000-ecb02ad29bc3` | `0x34` | `0xd2a00084` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-OVERLAP-001 |
+| `vfpu-34-d2a00000-f0ebccd90d4f` | `0x34` | `0xd2a00000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-OVERLAP-001, PSP-VFPU-PREFIX-004 |
+| `vfpu-34-d2a08000-d2d8f19ba0d6` | `0x34` | `0xd2a08004` | 3 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-OVERLAP-001, PSP-VFPU-PREFIX-004 |
 | `vfpu-34-d2a08000-d50f167d129a` | `0x34` | `0xd2a08084` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-34-d2a60000-1327233b6129` | `0x34` | `0xd2a60084` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-PREFIX-004 |
-| `vfpu-34-d2a60000-a4aee286a393` | `0x34` | `0xd2a60000` | 1 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d2a60000-1327233b6129` | `0x34` | `0xd2a60084` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-OVERLAP-001, PSP-VFPU-PREFIX-004 |
+| `vfpu-34-d2a60000-a4aee286a393` | `0x34` | `0xd2a60000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-OVERLAP-001 |
 | `vfpu-34-d2a68000-bbca1f833115` | `0x34` | `0xd2a68084` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-34-d2a68000-c03a2d1fc943` | `0x34` | `0xd2a68004` | 3 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-PREFIX-004 |
 | `vfpu-34-d2a70000-c2a05e0d7379` | `0x34` | `0xd2a70000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep` |
@@ -1527,7 +1530,7 @@ The sources below apply only to the cases they cover. They do not change the evi
 | `vfpu-3c-f0008400-ccd422fb66a3` | `0x3c` | `0xf0008480` | 4 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-b |
 | `vfpu-3c-f0018100-38c4c6644945` | `0x3c` | `0xf001810f` | 3 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-b |
 | `vfpu-3c-f008a100-07295c02f57d` | `0x3c` | `0xf008a100` | 3 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-b |
-| `vfpu-3c-f0800000-2f37b817932a` | `0x3c` | `0xf0800000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
+| `vfpu-3c-f0800000-2f37b817932a` | `0x3c` | `0xf0800000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-OVERLAP-001 |
 | `vfpu-3c-f0800000-5be1d505dfb5` | `0x3c` | `0xf0800080` | 2 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-b |
 | `vfpu-3c-f0800000-86b434a81d6d` | `0x3c` | `0xf0800084` | 2 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-b |
 | `vfpu-3c-f0818100-2d3f526cf023` | `0x3c` | `0xf081810f` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
@@ -1541,7 +1544,7 @@ The sources below apply only to the cases they cover. They do not change the evi
 | `vfpu-3c-f1018100-939f4b14e8cf` | `0x3c` | `0xf1018180` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-3c-f1040000-0552167335a3` | `0x3c` | `0xf1040088` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-PREFIX-004 |
 | `vfpu-3c-f1040000-775db6b3f6bf` | `0x3c` | `0xf1040010` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-3c-f1090000-b17220963bcb` | `0x3c` | `0xf1090081` | 2 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-3c-f1040000-b17220963bcb` | `0x3c` | `0xf1040080` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-OVERLAP-001 |
 | `vfpu-3c-f1118100-8a8ad1c30bb4` | `0x3c` | `0xf1118181` | 4 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-3c-f1800000-0832f4b279e4` | `0x3c` | `0xf1800000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
 | `vfpu-3c-f1808000-00b68e117b40` | `0x3c` | `0xf1808010` | 3 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEDOT-001 |
@@ -1549,8 +1552,8 @@ The sources below apply only to the cases they cover. They do not change the evi
 | `vfpu-3c-f1808400-d006537aa550` | `0x3c` | `0xf1808488` | 4 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-b |
 | `vfpu-3c-f1820000-84ffc81e49e1` | `0x3c` | `0xf182007f` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-3c-f1830000-87944a031345` | `0x3c` | `0xf18300ff` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-3c-f1848000-ce614c57ad4e` | `0x3c` | `0xf1848000` | 3 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-OVERLAP-001 |
 | `vfpu-3c-f1870000-bce2dd36b805` | `0x3c` | `0xf1870081` | 2 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-3c-f1898000-ce614c57ad4e` | `0x3c` | `0xf1898001` | 3 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-3c-f2000000-05f929501a76` | `0x3c` | `0xf2000080` | 2 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-b |
 | `vfpu-3c-f2000000-d17addf572e6` | `0x3c` | `0xf2000000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
 | `vfpu-3c-f2008000-2ec5441c5bb3` | `0x3c` | `0xf200807f` | 3 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-b |

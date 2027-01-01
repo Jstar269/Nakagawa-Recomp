@@ -2268,6 +2268,35 @@ _register_campaign_probe(
     "hle-adhoc-pdp", "PSP-HLE-ADHOC-PDP-001", HLE_ADHOC_PDP_ROWS,
 )
 
+# #6301. A known control precedes each observation, including the isolated fault cases.
+PENDING_HLE = (
+    (310, "hle-mpeg-atrac", ("empty", "avc-au", "atrac-au", "rgb", "yuv", "audio", "csc", "copy")),
+    (314, "hle-printf", ("answer",)),
+    (315, "hle-callback-nids", ("answer",)),
+    (316, "sas-grain-step", ("init64", "init96", "init128", "set64", "set96", "set128")),
+    (317, "hle-mpeg-size", ("answer",)),
+    (318, "hle-atrac-end", ("answer",)),
+    (319, "hle-icache", ("answer",)),
+    (320, "hle-icache-range", ("answer",)),
+    (321, "hle-loadexec", ("answer",)),
+    (322, "hle-module-id", ("answer",)),
+    (323, "hle-mpeg-restart", ("first", "reopen", "stop", "flush")),
+    (324, "hle-mpeg-unreg", ("answer",)),
+    (325, "hle-printf-null", ("answer",)),
+    (326, "hle-printf-bad", ("answer",)),
+    (327, "hle-kprintf-null", ("answer",)),
+    (328, "hle-kprintf-bad", ("answer",)),
+    (329, "hle-mpeg-size-header", ("answer",)),
+    (330, "hle-mpeg-size-out", ("answer",)),
+    (331, "hle-icache-null", ("answer",)),
+    (332, "hle-icache-odd", ("answer",)),
+    (333, "hle-icache-end", ("answer",)),
+    (334, "hle-loadexec-null", ("answer",)),
+    (335, "hle-loadexec-size", ("answer",)),
+)
+for _number, _case, _answers in PENDING_HLE:
+    _register_campaign_probe(_case, f"PSP-HLE-{_number}", {"control": 0, **dict.fromkeys(_answers, 8)})
+
 # hle-mpeg-lifecycle (260, probe_hle_measure.c): #6094's sceMpegInit and sceMpegFinish. A row is SKIP
 # when the library was not linked or an earlier call did not return (that call's row is TIMEOUT).
 HLE_MPEG_LIFECYCLE_ROWS = (
@@ -3169,6 +3198,20 @@ VFPU_PREFIX_REST_ROWS = (
     *((f"{form}-{row}", 14 if row == "n" else 34) for form in VFPU_PREFIX_REST
       for row in ("n", "s0", "s1", "t0", "t1", "d0", "d1", *(("m",) if form in VFPU_PREFIX_REST[-7:] else ()))))
 _register_campaign_probe("vfpu-prefix-rest", "PSP-VFPU-PREFIX-004", VFPU_PREFIX_REST_ROWS)
+
+# Case 309. Branches give taken for each initial CC bit. Each arithmetic cell gives a quad and a checksum.
+_register_campaign_probe("vfpu-overlap", "PSP-VFPU-OVERLAP-001", {
+    "mtvc-bvt-6": 1,
+    **{f"{move}-{branch}-{gap}": 1 for move in ("mtvc", "mtv") for branch in ("bvt", "bvf") for gap in (3, 4, 5)},
+    "vrcp-p": 15, "vrcp-t": 25, "vdiv-p": 30, "vdiv-t": 50,
+    "vhtfm2": 20, "vhtfm3": 30, "vhtfm4": 35, "vqmul-q": 20,
+    **{f"pfx-{form}": 80 for form in ("vsub-s", "vsub-t", "vmul-s", "vmul-p", "vdiv-p")},
+    **{f"pfx-{form}": 50 for form in ("vmov-s", "vsat0-s", "vsat0-p", "vsat1-s")},
+    **{f"pfx-{form}": 80 for form in ("vmin-s", "vmax-p", "vslt-s", "vscmp-p")},
+    **{f"pfx-{form}": 10 for form in ("vscl-s", "vscl-t", "vmscl-p")},
+    **{f"pfx-vcmovf-{size}-{cc}": 80 for cc in (1, 6) for size in "sp"},
+    **{f"pfx-vcmov{tf}-{size}-{cc}": 80 for size in "spt" for tf in "tf" for cc in range(2, 6)},
+})
 
 # ge-sample (109, probe_ge_sample.c): the #282 GE texture sample-point cells. Every draw is
 # emitted on every run, so the stream is fixed-shape: per mapping, primitive (triangle pair
@@ -5272,6 +5315,7 @@ VFPU_RAW_WORD_CASES = frozenset({"vfpu-transcendental-corpus"})
 #: two io-seek cases' ms cleanup row, that the probe's ms0: directory is still there afterwards; a
 #: stream with either is not a measurement of the cells it names.
 HLE_OBSERVATION_CASES = frozenset({"hle-issues-batch", "vfpu-forms", "intr-cause", "vfpu-forms2",
+                                   *(case for _, case, _ in PENDING_HLE),
                                    "vfpu-funnel", "vfpu-sort", "vfpu-unmodeled", "vfpu-quad-wb", "vfpu-convert", "vfpu-cc-cmov", "vfpu-vus2i", "vfpu-basic-arith",
                                    "hle-io-seek", "hle-io-seek-edges", "hle-nickname-limit", "hle-self-stop-unload",
                                    "hle-io-open-cells", "hle-io-names", "cpu-edges", "hle-intr-order", "cpu-costs",
@@ -5282,7 +5326,7 @@ HLE_OBSERVATION_CASES = frozenset({"hle-issues-batch", "vfpu-forms", "intr-cause
                                    "vfpu-prefix-state",
                                    "vfpu-wider-ops",
                                    "vfpu-reserved-widths",
-                                   "vfpu-prefix-forms", "vfpu-prefix-widths", "vfpu-prefix-rest"})
+                                   "vfpu-prefix-forms", "vfpu-prefix-widths", "vfpu-prefix-rest", "vfpu-overlap"})
 
 #: hle-kernel-pool-bounds fixed-pool (create, delete) cell pairs.
 HLE_POOL_BOUNDS_FPL_PAIRS = (

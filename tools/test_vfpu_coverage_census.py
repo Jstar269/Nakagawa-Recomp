@@ -374,6 +374,7 @@ class VfpuCoverageCensusTests(unittest.TestCase):
             "PSP-VFPU-WIDEDOT-001": ((0x64810088, 0x66018088, 0xF2818008, 0xF3A48088), (0x66010088, 0xF3B48090)),
             "PSP-VFPU-CONVERT-001": ((0xD2000001, 0xD2200001), (0xD2000081, 0xD2008001)),
             "PSP-VFPU-FORMS-001": ((0xD0220000, 0xD0230000), (0xD0218000, 0xD0228088)),
+            "PSP-VFPU-OVERLAP-001": ((0xD0102180, 0xF1040081, 0xD2AE0088), (0xD010A380, 0xD2AE8008)),
             "PSP-VFPU-PREFIX-004": ((0xD010A380, 0xF1808480, 0xF000A480, 0x6C010001, 0xD0360008), (0xF1898001, 0xF3958100)),
         }
         table = ledger.VFPU_MEASURED_SELFTESTS
@@ -422,6 +423,8 @@ class VfpuCoverageCensusTests(unittest.TestCase):
             start = probe.rindex(f"\n#if PSP_ORACLE_CASE == HLE_CASE_VFPU_{case}\n")
             end = probe.index(f"\n#endif /* HLE_CASE_VFPU_{case} */", start)
             words[record] = {int(w, 16) for w in re.findall(r"\b0x([0-9a-fA-F]{8})", probe[start:end])}
+        overlap = probe.split("} s_ov_rows[] = {", 1)[1].split("};", 1)[0]
+        words["PSP-VFPU-OVERLAP-001"] = {int(w, 16) for w in re.findall(r"0x([0-9a-f]{8})u", overlap)}
         rest = probe.split("HLE_CASE_VFPU_PREFIX_REST\n    /* the conditions */", 1)[1].split("\n#else\n", 1)[0]
         words["PSP-VFPU-PREFIX-004"] = {
             int(word, 16) | cond for word, result in re.findall(r"0x([0-9a-f]{8})u, PF_\w+, PF_(\w+)", rest)
@@ -457,6 +460,7 @@ class VfpuCoverageCensusTests(unittest.TestCase):
             named |= records
         self.assertEqual(named, set(rows))
         recorded = self._recorded_words()
+        self.assertEqual(set(census.CASE_309_WORDS), recorded["PSP-VFPU-OVERLAP-001"])
         self.assertEqual(set(census.REST_RECORDED_WORDS), recorded["PSP-VFPU-PREFIX-004"])
         self.assertEqual(sorted(census.OVERLAP_RECORDED_WORDS), sorted(recorded["issue-40-group-b"]))
 

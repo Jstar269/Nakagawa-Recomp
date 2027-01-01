@@ -4555,6 +4555,23 @@ static void test_loadexec_disc_program(void) {
         expect(rc == mounted[i].rc && strstr(out, mounted[i].want) != NULL &&
                    sr_hle_test_unmodelled_stops() == stops + (rc == 0x80020002u), mounted[i].what);
     }
+    /* The call of PSP-HLE-321: this path and a 16-byte parameter block without arguments. The PSP
+     * returned 0x80020149, a permission error, to a program that PSPLink had started under the XMB.
+     * A game booted from its disc is another caller, so here the call stays a named stop. */
+    {
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        CpuState cpu;
+        memset(&cpu, 0, sizeof(cpu));
+        memset(SR_HOST(RT_OPTION_ADDR), 0, 16u);
+        MEM_W32(RT_OPTION_ADDR, 16u);
+        rt_capture_begin();
+        const uint32_t rc = rt_loadexec(&cpu, "ms0:/nk-6301-absent.prx", RT_OPTION_ADDR);
+        out = rt_capture_end();
+        expect(rc != 0u && rc != 0x80020149u && sr_hle_test_unmodelled_stops() == stops + 1u &&
+                   strstr(out, "LOAD_EXEC_PACKAGE_PATH_REFUSED: program 'nk-6301-absent.prx'") != NULL,
+               "LoadExec disc program: the call of PSP-HLE-321 stops by name and does not get the "
+               "answer that a PSPLink program got");
+    }
     s_umd_io_synthetic_enabled = 0;
 
     s_fixture_loaded_end = 0x08a00000u;   /* a main image in user RAM, as a game's is */
@@ -69782,10 +69799,11 @@ static void test_dcache_writeback_all_cached_store_reaches_the_uncached_alias(vo
 
 /* Instruction-cache maintenance (#1979). The three Icache NIDs are registered in production
  * and in this harness (hle_register_icache_handlers); each is entered here through
- * sr_syscall with a literal NID. The cells pin what the handlers do today: a normal range,
+ * sr_syscall with a literal NID. The first cell replays PSP-HLE-320: a PSP returned 0 for one
+ * aligned 64-byte line. The others pin what the handlers do today: a normal range,
  * a zero-length range and a range running past 0xffffffff all return 0 without a fault, and
- * the all-cache forms ignore their arguments. They are synthetic checks of current
- * behaviour, not PSP measurements: no hardware result is claimed. */
+ * the all-cache forms ignore their arguments. Those are synthetic checks of current
+ * behaviour, not PSP measurements: no hardware result is claimed for them. */
 static void icache_set_args(CpuState *cpu, uint32_t addr, uint32_t length) {
     memset(cpu, 0, sizeof(*cpu));
     cpu->r[4] = addr;
@@ -69796,6 +69814,11 @@ static void test_icache_maintenance_returns_zero_for_every_range(void) {
     CpuState cpu;
     reset_fixture();
     sr_hle_init();
+
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    icache_set_args(&cpu, 0x08abc000u, 64u);
+    expect(sr_syscall(&cpu, 0xc2df770eu) == 0u && sr_hle_test_unmodelled_stops() == stops,
+           "sceKernelIcacheInvalidateRange returns 0 for one aligned 64-byte line (PSP-HLE-320)");
 
     icache_set_args(&cpu, 0x08abc000u, 0x2000u);
     expect(sr_syscall(&cpu, 0x920f104au) == 0u, "sceKernelIcacheInvalidateAll returns 0 for a normal range");
@@ -88787,6 +88810,17 @@ static void test_guest_log_framing(void) {
     char *saved = hle_test_env_save("SR_HLELOG");
     hle_test_setenv("SR_HLELOG", "1");
     const uint32_t buf = FIXTURE_LOW_RAM(0x00240c00u);
+    /* PSP-HLE-314. The control calls sceKernelPrintf. Only the answer
+     * calls StdioForKernel printf with 7 and "x". */
+    fd_guest_copy(buf, "nk\n", 4);
+    fd_guest_copy(buf + 16, "x", 2);
+    rt_capture_begin();
+    expect(std_handle_call(0x13a5abefu, buf, 0, 0) == 0, "314 control");
+    expect(std_handle_call(0xcab439dfu, buf, 7, buf + 16) == 3, "314 plain text");
+    fd_guest_copy(buf, "%d %s\n", 7);
+    expect(std_handle_call(0xcab439dfu, buf, 7, buf + 16) == 4, "314 formatted text");
+    expect(std_handle_call(0xcab439dfu, buf + 6, 7, buf + 16) == 0, "314 empty text");
+    expect(!strstr(rt_capture_end(), "Its PSP result is unknown"), "314 measured printf returns");
     fd_guest_copy(buf, text, sizeof(text));
     const uint32_t out = std_handle_call(0xa6bab2e9u, 0, 0, 0);
     const uint32_t err = std_handle_call(0xf78ba90au, 0, 0, 0);
@@ -106512,12 +106546,13 @@ static void test_issue339_wait_nids_production_dispatch(void) {
     if (!all_registered) return; /* Calling an absent import is a fatal dispatch trap. */
     test_issue339_terminate_waiting_thread();
     test_issue339_sysclock_delay_dispatch();
-    /* #2807: neither proposed callback name identifies its NID. */
+    /* PSP-HLE-315 found neither NID in four libraries. No signature was established. */
     CpuState cpu = {0};
     const uint32_t stops = sr_hle_test_unmodelled_stops();
     (void)sr_syscall(&cpu, 0x9f9b46b9u);
+    expect(sr_hle_test_unmodelled_stops() == stops + 1, "unknown 0x9f9b46b9 stops");
     (void)sr_syscall(&cpu, 0x0ed48fe2u);
-    expect(sr_hle_test_unmodelled_stops() == stops + 2, "both unknown callback NIDs stop by name");
+    expect(sr_hle_test_unmodelled_stops() == stops + 2, "unknown 0x0ed48fe2 stops");
     test_issue339_callback_wait_dispatch();
     test_display_multi_cb_wait();
     test_issue339_vblank_cb_wait_requires_a_current_thread();

@@ -646,6 +646,29 @@ publishes their words.
 
 | Case | Test id | Measurements |
 | --- | --- | --- |
+| `hle-mpeg-atrac` | `PSP-HLE-310` | PLANNED |
+| `hle-printf` | `PSP-HLE-314` | **MEASURED** on 2026-12-31 UTC (PSP-3000, boot 523, `e20d332368cc`; 3 records including done, acceptance-eligible). Fresh XMB boot, PSPLink (pspver 6.6.0), system software 6.61 with ARK-5 5.3.1. Control 0. Answer 3, outputs `0 3 4 0 0 0 0 0`. StdioForKernel printf returned lengths 3, 4 and 0. Done count 2. |
+| `hle-callback-nids` | `PSP-HLE-315` | **MEASURED** on 2026-12-31 UTC (PSP-3000, boot 522, `e20d332368cc`; 3 records including done, acceptance-eligible). Fresh XMB boot, PSPLink (pspver 6.6.0), system software 6.61 with ARK-5 5.3.1. Control 0. Answer 0, outputs `3 0 0 0 0 0 0 0`. Only CreateCallback matched, in both ThreadMan libraries. Neither target was called. Done count 2. |
+| `sas-grain-step` | `PSP-HLE-316` | PLANNED |
+| `hle-mpeg-size` | `PSP-HLE-317` | PLANNED |
+| `hle-atrac-end` | `PSP-HLE-318` | PLANNED |
+| `hle-icache` | `PSP-HLE-319` | `CAPTURED` (2026-12-31 UTC, PSP-3000, boot 524, XMB context, `e20d332368cc`) Crash-prone. FAIL, then PSPLink stopped responding until the next boot. Ineligible and unmeasured. Owner present. Revised probe checks InvalidateAll and only looks up ClearAll. It hasn't run. |
+| `hle-icache-range` | `PSP-HLE-320` | **MEASURED** on 2027-01-01 UTC (PSP-3000, boot 525, `e20d332368cc`; 3 records including done, acceptance-eligible). Fresh XMB boot, PSPLink (pspver 6.6.0), system software 6.61 with ARK-5 5.3.1. Control 0. Answer 0 for one aligned 64-byte line, outputs `0 0 0 0 0 0 0 0`. No crash. That build had no link check. Done count 2. |
+| `hle-loadexec` | `PSP-HLE-321` | **MEASURED** on 2027-01-01 UTC (PSP-3000, boot 526, `e20d332368cc`; 3 records including done, acceptance-eligible). Fresh XMB boot, PSPLink (pspver 6.6.0), system software 6.61 with ARK-5 5.3.1. Control 0. Answer `0x80020149` for a missing file on `ms0:`, asked by a PSPLink program in the XMB. What a game booted from its disc gets stays open. Done count 2. |
+| `hle-module-id` | `PSP-HLE-322` | PLANNED, stage case 197 on host0 |
+| `hle-mpeg-restart` | `PSP-HLE-323` | PLANNED |
+| `hle-mpeg-unreg` | `PSP-HLE-324` | PLANNED, crash-prone |
+| `hle-printf-null` | `PSP-HLE-325` | PLANNED, crash-prone |
+| `hle-printf-bad` | `PSP-HLE-326` | PLANNED, crash-prone |
+| `hle-kprintf-null` | `PSP-HLE-327` | PLANNED, crash-prone |
+| `hle-kprintf-bad` | `PSP-HLE-328` | PLANNED, crash-prone |
+| `hle-mpeg-size-header` | `PSP-HLE-329` | PLANNED, crash-prone |
+| `hle-mpeg-size-out` | `PSP-HLE-330` | PLANNED, crash-prone |
+| `hle-icache-null` | `PSP-HLE-331` | PLANNED, crash-prone |
+| `hle-icache-odd` | `PSP-HLE-332` | PLANNED, crash-prone |
+| `hle-icache-end` | `PSP-HLE-333` | PLANNED, crash-prone |
+| `hle-loadexec-null` | `PSP-HLE-334` | PLANNED, crash-prone |
+| `hle-loadexec-size` | `PSP-HLE-335` | PLANNED, crash-prone |
 | `rtc-zero` | `PSP-RTC-ZERO-001` | **MEASURED** (2026-12-31 UTC, PSP-3000, `d5791322d5`). Case 313, XMB or game context. Eight RTC calls for #6326. Each row records the return code and, for calls with output, the output and one guard word preset to `0xa5a5a5a5`. |
 | `kernel-alarm` | `PSP-ALARM-001` | `SetAlarm` with a null handler and zero clock, alarm-table exhaustion count and error (capped at 1024 pending alarms; `out2` is the cap), cancellation after firing/cancel/unknown UID, handler-return re-arm timing, and a bounded semaphore wait from an alarm handler with interrupt state. |
 | `thread-scheduler` | `PSP-THREAD-003` | Suspend UID 0 and self, resume UID 0, out-of-range ready-queue rotation, ready order after rotation (bounded wait; `TIMEOUT` if the third thread never runs), and timeout of a waiting thread while suspended. |
@@ -721,6 +744,7 @@ publishes their words.
 | `vfpu-prefix-forms` | `PSP-VFPU-PREFIX-002` | Case 293, built from `probe_hle_issues.c`. #326, register-only: what 69 VFPU forms do with a prefix, among them all that the runtime still refuses with one. Per form one row without a prefix over three operand sets, then two sets under eight `vpfxs` words, eight `vpfxt` words and eight `vpfxd` words or combinations; each row also says whether anything beside the result changed and whether a second run gave the same. 488 records and the done record. **MEASURED** (2026-12-27, PSP-3000). |
 | `vfpu-prefix-widths` | `PSP-VFPU-PREFIX-003` | Case 298, built from `probe_hle_issues.c`. #326, register-only: the cells of `vfpu-prefix-forms` for 66 more words: the pair, triple and matrix widths of the forms of `vfpu-prefix-forms`, the forms that no record had with a prefix (`vsbz.s`, `vlgb.s`, `vdet.t`, `vdet.q`, `vcst`), and `vcrsp.t` and `vqmul.q` written over an operand. 467 records and the done record. **MEASURED** (2026-12-28 UTC, PSP-3000, boot 463). |
 | `vfpu-prefix-rest` | `PSP-VFPU-PREFIX-004` | Case 303, built from `probe_hle_issues.c`. #326, register-only, in the cells of `vfpu-prefix-forms`: `vcmp` at every width, all 16 conditions a cell; a lane from outside the width at `.s` and `.p`, in `vcmovf` and under a negate; both operands of `vtfm2`, `vtfm3`, `vhtfm2` and `vhtfm3` in a lane past the width; constants in T of `vscl` and `vmscl` with the scalar in rows 1 to 3; `vrcp`, `vdiv`, `vqmul`, `vcrsp`, `vtfm4`, `vmmul`, `vmscl` and `vmmov` written over an operand, with and without a prefix; `vsbz.s` and `vlgb.s` over 32 words. 379 records and the done record. It writes nothing but its log. **MEASURED** on 2026-12-29 UTC (PSP-3000, boot 504, XMB context, `66c2337765be`; 379 records and the done record, all PASS; acceptance-eligible); the values are in `docs/HARDWARE_ORACLE.md`. |
+| `vfpu-overlap` | `PSP-VFPU-OVERLAP-001` | **MEASURED** on 2026-12-31 UTC (PSP-3000, boot 521, `e20d332368cc`; 66 records including done, acceptance-eligible). Fresh XMB boot, PSPLink (pspver 6.6.0), system software 6.61 with ARK-5 5.3.1. Case 309, #326. 13 branch pairs and 683 overlap and prefix cells. Both initial values fall through for mtvc-bvf-4 and -5. Boot 520 matched but its tree was dirty and is excluded. |
 | `intr-cause` | `PSP-INTR-CAUSE-001` | Built from `probe_hle_issues.c`. #325: COP0 Cause, Status and Count and the Allegrex interrupt-enable word (`mfic $0`), each read in kernel mode by one `kuKernelCall` of a read-only function, with the system time and `sceDisplayGetVcount` after it: four reads with interrupts enabled after a VBLANK start, then per pass (two passes) a read every 1 ms through a 24 ms `sceKernelCpuSuspendIntr` window that starts after a VBLANK start, one read 200 us after the resume and the window summary. Nothing is installed. One launch, 58 result records, `MEASURED` on 2026-10-29 (`2c199df8`). |
 | `ge-clut-mip` | `PSP-GE-MIP-002` | Built from `probe_ge_sample.c`. #1732 multi-CLUT mip sampling cells. **MEASURED** on 2026-11-06 (PSP-3000, boot 134, `2795f150`; 94 records, all PASS, acceptance-eligible). |
 | `ge-weight` | `PSP-GE-WEIGHT-001` | Built from `probe_ge_sample.c`. #343 weighted-vertex formats and weight counts with raw GE output windows. **MEASURED** on 2026-11-06 (PSP-3000, boot 136, `d5fed0ba`; 288 records, all PASS, acceptance-eligible). |
