@@ -1592,6 +1592,23 @@ _register_campaign_probe(
             for part, count in (*GE_SIGNAL_PARTS, ("act", 16)))
     + (("gsg-teardown", 12),),
 )
+# ge-list-in-handler (336, probe.c): #6341, the GE callbacks of a list that an interrupt handler starts. Three
+# records for each of a cell's three passes: -run, and -ev0 and -ev1 with 12 events of four words each.
+GE_LIST_IN_HANDLER_CELLS = (
+    *(f"{source}-{kind}" for source in "tva"
+      for kind in ("b02", "b01", "fin", "two-b02", "two-b01", "stall-b02", "stall-b01", "stall-fin")),
+    *(f"{source}-nest-{kind}" for source in "tva" for kind in ("fin", "b02")),
+    "m-lav-b02", "m-avl-b02", "m-vla-b02", "m-lav-b01", "m-lav-fin",
+    "t-wait-list", "t-wait-draw", "v-wait-list", "v-wait-draw", "t-wait-list-nest", "t-wait-draw-nest",
+    "t-b03", "v-b03", "a-b03", "t-stall-b03", "v-stall-b03", "a-stall-b03",
+)
+_register_campaign_probe(
+    "ge-list-in-handler", "PSP-GE-SIGNAL-003",
+    (("glh-setup", 8),)
+    + tuple((f"glh-{cell}-p{number}-{part}", count) for cell in GE_LIST_IN_HANDLER_CELLS for number in range(3)
+            for part, count in (("run", 20), ("ev0", 48), ("ev1", 48)))
+    + (("glh-teardown", 5),),
+)
 _register_campaign_probe(
     "kernel-misc", "PSP-KERNEL-MISC-001",
     {"sysclock-wide": 4, "ctrl-sampling-mode": 2, "thread-profiler": 2,

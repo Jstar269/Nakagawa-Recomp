@@ -170,6 +170,9 @@ CASE_ID = 181
 # 296: #2397, the cells of 181 that end, list calls inside a signal handler, SDK 2.00 programs (probe.c, run_ge_signal).
 else ifeq ($(CASE),ge-signal-handlers)
 CASE_ID = 296
+# 336: #6341, the GE callbacks of a list that an interrupt handler starts (probe.c, run_ge_list_in_handler).
+else ifeq ($(CASE),ge-list-in-handler)
+CASE_ID = 336
 else ifeq ($(CASE),refer-status-size)
 CASE_ID = 65
 else ifeq ($(CASE),registry-readonly)

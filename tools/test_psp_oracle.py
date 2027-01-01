@@ -4198,6 +4198,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {218, 219, 220, 221, 222, 223, 224, 225, 226, 295, 297, 300}
                          | {235}
                          | {302}
+                         | {336}
                          | {250, 251}
                          | {214, 237, 238},
                          set(ids))
@@ -4237,6 +4238,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(routes.get("audio-calls"), "300")
         self.assertEqual((routes.get("at3-starts"), routes.get("at3-refusals")), ("295", "297"))
         self.assertEqual(routes.get("ge-signal-handlers"), "296")
+        self.assertEqual(routes.get("ge-list-in-handler"), "336")
         self.assertEqual((routes.get("sas-rev"), routes.get("sas-rev-set")), ("224", "225"))
         self.assertEqual((routes.get("sas-voice"), routes.get("sas-effect")), ("226", "302"))
         self.assertEqual(routes.get("sysclock-more"), "214")
@@ -7220,6 +7222,20 @@ def _makefile_route_objs(makefile: str, case: str) -> list[str]:
 _GE_BLOCKING_SYNC_RE = re.compile(r"sceGeListSync\([^;]*,\s*0\s*\)|sceGeDrawSync\(\s*0\s*\)")
 
 
+def _keeps_a_stuck_helper(text: str, definitions: list[tuple[str, str, int, int]], creator: str) -> bool:
+    """A helper whose wait failed stays, and the program is not unloaded: the one function that calls `creator`
+    passes the helper to a function that waits with a timeout and sets a restart flag when the wait fails, and
+    module_stop refuses while that flag is set."""
+    bodies = {d[0]: text[d[2]:d[3] + 1] for d in definitions}
+    callers = [body for name, body in bodies.items() if name != creator and re.search(rf"\b{creator}\(", body)]
+    for name, body in bodies.items():
+        flag = re.search(r"const int (\w+) = sceKernelWaitThreadEnd\(\w+, &\w+\);\s*"
+                         r"if \(\1 < 0\) (s_\w+_restart_needed) = 1;", body)
+        if flag and len(callers) == 1 and re.search(rf"\b{name}\(", callers[0]):
+            return f"if ({flag.group(2)}) return 1;" in bodies.get("module_stop", "")
+    return False
+
+
 def _unbounded_ge_sync_problems(name: str, text: str) -> list[str]:
     """Blocking GE syncs of a comment-free oracle source that are not a bounded cell.
 
@@ -7227,6 +7243,8 @@ def _unbounded_ge_sync_problems(name: str, text: str) -> list[str]:
     ``static int X(SceSize a, void *b)`` whose creator waits for it with a timeout and
     terminates it when the wait fails. The function holding the sync and the one holding the
     create call are found by brace matching, so a function of any linkage is its own scope.
+
+    The other form keeps a helper whose wait failed: see _keeps_a_stuck_helper.
     """
     definitions = _c_definitions(text)
 
@@ -7246,6 +7264,8 @@ def _unbounded_ge_sync_problems(name: str, text: str) -> list[str]:
         creator = enclosing(create.start()) if create else None
         if creator is None:
             problems.append(f"{name}: {thread} is never started")
+            continue
+        if _keeps_a_stuck_helper(text, definitions, creator[0]):
             continue
         body = text[creator[2]:creator[3] + 1]
         if not re.search(r"sceKernelWaitThreadEnd\(\s*\w+\s*,\s*&\w+\s*\)", body):
@@ -15088,6 +15108,74 @@ class VfpuForms2ProbeTests(unittest.TestCase):
         self.assertEqual(row["hardware_evidence"], "MEASURED")
         self.assertEqual(row["evidence_cases"], row["case_ids"])
         self.assertEqual(row["case_ids"][-1], "vfpu-forms2-done")
+
+
+class GeListInHandlerProbeTests(unittest.TestCase):
+    """CASE=ge-list-in-handler (336, PSP-GE-SIGNAL-003, #6341)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        root = Path(__file__).parents[1]
+        cls.probe = (root / "tests/fixtures/psp_oracle/probe.c").read_text(encoding="utf-8")
+        start = cls.probe.index("#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_LIST_IN_HANDLER\n/* ge-list-in-handler")
+        cls.section = cls.probe[start:cls.probe.index("#endif /* PSP_ORACLE_CASE_GE_LIST_IN_HANDLER */", start)]
+        cls.bodies = _c_function_bodies(_c_code(cls.section))
+
+    def test_the_stream_is_the_probes(self) -> None:
+        names = tuple(re.findall(r'^    \{"([a-z0-9-]+)", GLH_', self.section, re.MULTILINE))
+        self.assertEqual(names, parse_golden.GE_LIST_IN_HANDLER_CELLS)
+        self.assertIn(f"#define GLH_CELLS {len(names)}u\n", self.section)
+        spec, counts = CAMPAIGN_PROBE_CASES["ge-list-in-handler"]
+        self.assertEqual((spec.test_id, spec.terminal_case), ("PSP-GE-SIGNAL-003", "ge-list-in-handler-done"))
+        self.assertEqual(len(spec.semantic_cases), 2 + 3 * 3 * len(names))
+        self.assertIn("uint32_t done = 2u + 3u * GLH_PASSES * GLH_CELLS;", self.section)
+        self.assertEqual([counts[f"glh-v-b02-p2-{part}"] for part in ("run", "ev0", "ev1")], [20, 48, 48])
+        self.assertIn("#define GLH_RUN_WORDS 20u\n", self.section)
+        self.assertTrue(parse_campaign_probe_output(_campaign_stream("ge-list-in-handler"),
+                                                    "ge-list-in-handler").complete)
+        self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "ge-list-in-handler").name,
+                         "ge_list_in_handler_log.txt")
+        self.assertIn('#define PROBE_HOST0_LOG "host0:/ge_list_in_handler_log.txt"\n', self.probe)
+
+    def test_every_list_has_its_control_and_the_pausing_cells_come_last(self) -> None:
+        names = parse_golden.GE_LIST_IN_HANDLER_CELLS
+        for name in names:
+            if name[:2] in ("v-", "a-"):
+                self.assertIn(f"t-{name[2:]}", names)
+        pausing = [name for name in names if name.endswith("b03")]
+        self.assertEqual(list(names[-len(pausing):]), pausing)
+
+    def test_it_ends_within_the_runners_limit(self) -> None:
+        last_start = int(_matched(re.search(r"#define GLH_LAST_START_US (\d+)u", self.section)).group(1))
+        self.assertLessEqual(last_start // 1_000_000 + 60, CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["ge-list-in-handler"])
+
+    def test_a_call_that_does_not_end_stops_the_program_and_the_unload(self) -> None:
+        code = _c_code(self.section)
+        self.assertNotIn("while (", code)
+        # The calls that can block are the helper's, and main waits for it with a limit.
+        for call in ("sceGeListSync(s_glh_qid[0], 0)", "sceGeDrawSync(0)", "sceGeContinue()"):
+            self.assertEqual((code.count(call), self.bodies["glh_helper"].count(call)), (1, 1), call)
+        self.assertIn("if (rc < 0) s_glh_restart_needed = 1;", self.bodies["glh_helper_join"])
+        self.assertNotIn("sceKernelTerminateDeleteThread", code)
+        self.assertIn("if (!w.idle) s_glh_restart_needed = 1;", self.bodies["glh_cell"])
+        run = self.bodies["run_ge_list_in_handler"]
+        self.assertIn("if (s_glh_restart_needed) glh_park_for_restart(emulated);", run)
+        self.assertLess(run.rindex("glh_park_for_restart(emulated);"), run.index("sceGeUnsetCallback("))
+        stop = self.probe[self.probe.index("int module_stop("):]
+        self.assertLess(stop.index("if (s_glh_restart_needed) return 1;"), stop.index("s_probe_stop_requested = 1;"))
+
+    def test_a_kept_helper_needs_its_limit_its_flag_and_the_refused_unload(self) -> None:
+        code = re.sub(r"/\*.*?\*/|//[^\n]*", "", self.probe, flags=re.DOTALL)
+        self.assertEqual(_unbounded_ge_sync_problems("probe.c", code), [])
+        for kept in ("    if (rc < 0) s_glh_restart_needed = 1;\n", "    if (s_glh_restart_needed) return 1;\n",
+                     "    if (helper >= 0) join = glh_helper_join(helper);\n",
+                     "    const int rc = sceKernelWaitThreadEnd(th, &timeout);\n    if (rc < 0) s_glh"):
+            with self.subTest(kept=kept):
+                self.assertEqual(code.count(kept), 1)
+                self.assertNotEqual(_unbounded_ge_sync_problems("probe.c", code.replace(kept, "")), [])
+
+    def test_the_lists_draw_nothing(self) -> None:
+        self.assertEqual(set(re.findall(r"0x([0-9A-F]{2})000000u", self.bodies["glh_build"])), {"0E", "0C", "0F"})
 
 
 class GeSignalProbeTests(unittest.TestCase):
@@ -27601,6 +27689,7 @@ class Record20261015Tests(unittest.TestCase):
             ("at3-starts", "PSP-AT3-005", "MEASURED"),
             ("at3-refusals", "PSP-AT3-006", "MEASURED"),
             ("ge-signal-handlers", "PSP-GE-SIGNAL-002", "MEASURED"),
+            ("ge-list-in-handler", "PSP-GE-SIGNAL-003", "NOT_RUN"),
             ("audio-chan", "PSP-HLE-AUDIO-CHAN-001", "MEASURED"),
             ("audio-calls", "PSP-HLE-AUDIO-CALLS-001", "CAPTURED"),
             ("sas-rev", "PSP-SAS-009", "MEASURED"),

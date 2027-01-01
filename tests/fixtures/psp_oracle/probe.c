@@ -141,6 +141,8 @@ PSP_MODULE_INFO("NAKAGAWA_PSP_ORACLE", 0, 1, 0);
 #define PSP_ORACLE_CASE_GE_SIGNAL 181
 /* #2397: the cells of 181 that end, what a signal handler may call, SDK 2.00 programs; see run_ge_signal. */
 #define PSP_ORACLE_CASE_GE_SIGNAL_HANDLERS 296
+/* #6341: the GE callbacks of a list that a VBLANK or alarm handler starts; see run_ge_list_in_handler. */
+#define PSP_ORACLE_CASE_GE_LIST_IN_HANDLER 336
 /* #1106: a late-loaded PRX that owns a semaphore-blocked waiter, an event flag and a callback. Its
    module_stop returns 0 without deleting, waking or otherwise touching them. PSPLink's modstop and
    modunld then measure what survives. Never returns from main, so the probe teardown never runs. */
@@ -382,6 +384,8 @@ static void emit(int emulated, const char *text) {
 #define PROBE_HOST0_LOG "host0:/ge_signal_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL_HANDLERS
 #define PROBE_HOST0_LOG "host0:/ge_signal_handlers_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_LIST_IN_HANDLER
+#define PROBE_HOST0_LOG "host0:/ge_list_in_handler_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REFER_STATUS_SIZE
 #define PROBE_HOST0_LOG "host0:/refer_status_size_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REGISTRY_READONLY
@@ -3002,6 +3006,7 @@ static void run_display_mask_duty(int emulated) {
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SYNC_IDS || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL_HANDLERS || \
+    PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_LIST_IN_HANDLER || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_NAN || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_VRAM_MIRROR || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_TIMING || \
@@ -3048,6 +3053,7 @@ static GeIdleWait ge_wait_idle(int qid, uint32_t deadline_us) {
  * step starts from an empty GE.  sceGeBreak(1, ...) resets all queues
  * (PSPSDK pspge.h); *after receives a bounded wait that shows whether the
  * reset left the GE idle.  Returns the sceGeBreak result. */
+__attribute__((unused))   /* ge-list-in-handler resets nothing */
 static int ge_reset_queues(GeIdleWait *after) {
     PspGeBreakParam param;
     memset(&param, 0, sizeof(param));
@@ -8191,9 +8197,17 @@ static int late_prx_module_stop(void) {
 }
 #endif
 
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_LIST_IN_HANDLER
+/* The GE or a helper thread may still use this module: main parks for good and module_stop refuses. */
+static volatile int s_glh_restart_needed;
+#endif
+
 int module_stop(SceSize args, void *argp) {
     (void)args;
     (void)argp;
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_LIST_IN_HANDLER
+    if (s_glh_restart_needed) return 1;
+#endif
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_LATE_PRX_TARGET
     return late_prx_module_stop();
 #endif
@@ -11198,6 +11212,536 @@ static void run_ge_signal(int emulated) {
     emit_record_extended(emulated, GSG_TEST_ID, GSG_CASE "-done", "PASS", 0, &done, 1);
 }
 #endif /* PSP_ORACLE_CASE_GE_SIGNAL */
+
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_LIST_IN_HANDLER
+/* ge-list-in-handler (336, PSP-GE-SIGNAL-003, #6341): when the GE callbacks of a list run that an interrupt
+ * handler starts. A VBLANK handler, an alarm handler or, as the control, the main thread queues a list or moves
+ * the stall address of one queued before, holds for 300 us and returns. The same question for a finish callback
+ * that queues a list, for a window with the interrupts off in which a VBLANK, an alarm and a list come due, and
+ * for a thread that waits in sceGeListSync(qid, 0) or sceGeDrawSync(0).
+ *
+ * Every step is an event in one log that handlers, callbacks and threads share: its place in the log is the
+ * order, and it holds the time, sceKernelIsCpuIntrEnable, sceGeListSync(qid, 1) and sceGeDrawSync(1). The lists
+ * hold NOP, SIGNAL, FINISH and END only, so they draw nothing and change no GE register.
+ *
+ * Nothing waits without a limit: main polls, and a call that can block runs in a helper that main waits 200 ms
+ * for. If the helper or the GE is not done by then, no further cell starts, the GE may still read this module's
+ * lists, and module_stop refuses. The 0x03 cells come last, as only they need sceGeContinue. */
+#define GLH_CASE "ge-list-in-handler"
+#define GLH_TEST_ID "PSP-GE-SIGNAL-003"
+#define GLH_PASSES 3u
+#define GLH_LIST_WORDS 16u
+#define GLH_EVENTS 24u                   /* kept; the count goes on */
+#define GLH_EVENT_WORDS 4u
+#define GLH_EVENTS_PER_RECORD 12u
+#define GLH_RUN_WORDS 20u
+#define GLH_HOLD_US 300u                 /* a handler after its list call; a callback that queued a list */
+#define GLH_CALLBACK_HOLD_US 50u
+#define GLH_SOURCE_HOLD_US 100u          /* the VBLANK and alarm handlers of the interrupts-off cells */
+#define GLH_SPIN_CAP 4000000u            /* only bounds a system timer that stops */
+#define GLH_ALARM_US 2000u
+#define GLH_SPIN_US 60000u               /* main waits for the callbacks: more than three VBLANKs */
+#define GLH_SETTLE_US 3000u
+#define GLH_WAIT_US 200000u
+#define GLH_LAST_START_US 220000000u
+#define GLH_FRAME_US 16683u
+#define GLH_VBLANK_SUBS 16
+#define GLH_LIST_PAUSED 4                /* sceGeListSync(qid, 1) after a SIGNAL 0x03 (PSP-GE-SIGNAL-002) */
+#define GLH_HELPER_PRIORITY 0x18         /* above main, so a wake-up shows at once */
+#define GLH_HELPER_STACK 0x1000
+
+/* Who starts the list. */
+enum { GLH_THREAD, GLH_VBLANK, GLH_ALARM, GLH_MASKED };
+#define GLH_F_STALLED 1u      /* queued before with its stall address at its start; the source moves it to the end */
+#define GLH_F_NEST 2u         /* the finish callback queues the second list and holds */
+#define GLH_F_NEST_SIGNAL 4u  /* the second list has a SIGNAL 0x02 */
+#define GLH_F_WAIT_LIST 8u    /* a thread waits in sceGeListSync(qid, 0) */
+#define GLH_F_WAIT_DRAW 16u   /* a thread waits in sceGeDrawSync(0) */
+
+/* What an event is: bits 24-31 of its first word. Bit 16 is sceKernelIsCpuIntrEnable, bits 0-15 the callback's id or
+ * the low half of the call's result. */
+enum {
+    GLH_EV_SOURCE_IN = 1, GLH_EV_SOURCE_CALLED, GLH_EV_SOURCE_OUT, GLH_EV_SIGNAL_IN, GLH_EV_SIGNAL_OUT,
+    GLH_EV_FINISH_IN, GLH_EV_FINISH_CALLED, GLH_EV_FINISH_OUT, GLH_EV_THREAD, GLH_EV_WAIT_IN, GLH_EV_WAIT_OUT,
+    GLH_EV_VBLANK_IN, GLH_EV_VBLANK_OUT, GLH_EV_ALARM_IN, GLH_EV_ALARM_OUT, GLH_EV_SUSPENDED, GLH_EV_RELEASED,
+    GLH_EV_RESUMING, GLH_EV_RESUMED
+};
+
+typedef struct {
+    const char *name;
+    uint8_t source;
+    uint8_t behaviour;        /* of the SIGNALs */
+    uint8_t signals;          /* how many, before the FINISH */
+    uint8_t flags;
+    int16_t list_at;          /* interrupts-off cells: us from the VBLANK to the release of the list */
+    int16_t alarm_at;         /* and to the alarm */
+} GlhCell;
+
+#define GLH_CELLS 47u
+static const GlhCell s_glh_cells[GLH_CELLS] = {
+    /* the controls: the thread itself starts the list */
+    {"t-b02", GLH_THREAD, 2u, 1u, 0u, 0, 0},
+    {"t-b01", GLH_THREAD, 1u, 1u, 0u, 0, 0},
+    {"t-fin", GLH_THREAD, 0u, 0u, 0u, 0, 0},
+    {"t-two-b02", GLH_THREAD, 2u, 2u, 0u, 0, 0},
+    {"t-two-b01", GLH_THREAD, 1u, 2u, 0u, 0, 0},
+    {"t-stall-b02", GLH_THREAD, 2u, 1u, GLH_F_STALLED, 0, 0},
+    {"t-stall-b01", GLH_THREAD, 1u, 1u, GLH_F_STALLED, 0, 0},
+    {"t-stall-fin", GLH_THREAD, 0u, 0u, GLH_F_STALLED, 0, 0},
+    {"v-b02", GLH_VBLANK, 2u, 1u, 0u, 0, 0},
+    {"v-b01", GLH_VBLANK, 1u, 1u, 0u, 0, 0},
+    {"v-fin", GLH_VBLANK, 0u, 0u, 0u, 0, 0},
+    {"v-two-b02", GLH_VBLANK, 2u, 2u, 0u, 0, 0},
+    {"v-two-b01", GLH_VBLANK, 1u, 2u, 0u, 0, 0},
+    {"v-stall-b02", GLH_VBLANK, 2u, 1u, GLH_F_STALLED, 0, 0},
+    {"v-stall-b01", GLH_VBLANK, 1u, 1u, GLH_F_STALLED, 0, 0},
+    {"v-stall-fin", GLH_VBLANK, 0u, 0u, GLH_F_STALLED, 0, 0},
+    {"a-b02", GLH_ALARM, 2u, 1u, 0u, 0, 0},
+    {"a-b01", GLH_ALARM, 1u, 1u, 0u, 0, 0},
+    {"a-fin", GLH_ALARM, 0u, 0u, 0u, 0, 0},
+    {"a-two-b02", GLH_ALARM, 2u, 2u, 0u, 0, 0},
+    {"a-two-b01", GLH_ALARM, 1u, 2u, 0u, 0, 0},
+    {"a-stall-b02", GLH_ALARM, 2u, 1u, GLH_F_STALLED, 0, 0},
+    {"a-stall-b01", GLH_ALARM, 1u, 1u, GLH_F_STALLED, 0, 0},
+    {"a-stall-fin", GLH_ALARM, 0u, 0u, GLH_F_STALLED, 0, 0},
+    /* the finish callback queues a list that ends while it still runs */
+    {"t-nest-fin", GLH_THREAD, 0u, 0u, GLH_F_NEST, 0, 0},
+    {"t-nest-b02", GLH_THREAD, 0u, 0u, GLH_F_NEST | GLH_F_NEST_SIGNAL, 0, 0},
+    {"v-nest-fin", GLH_VBLANK, 0u, 0u, GLH_F_NEST, 0, 0},
+    {"v-nest-b02", GLH_VBLANK, 0u, 0u, GLH_F_NEST | GLH_F_NEST_SIGNAL, 0, 0},
+    {"a-nest-fin", GLH_ALARM, 0u, 0u, GLH_F_NEST, 0, 0},
+    {"a-nest-b02", GLH_ALARM, 0u, 0u, GLH_F_NEST | GLH_F_NEST_SIGNAL, 0, 0},
+    /* interrupts off over a VBLANK (v), with an alarm due (a) and a list released (l) in the order of the name */
+    {"m-lav-b02", GLH_MASKED, 2u, 1u, GLH_F_STALLED, -5000, -2500},
+    {"m-avl-b02", GLH_MASKED, 2u, 1u, GLH_F_STALLED, 1000, -2500},
+    {"m-vla-b02", GLH_MASKED, 2u, 1u, GLH_F_STALLED, 1000, 2000},
+    {"m-lav-b01", GLH_MASKED, 1u, 1u, GLH_F_STALLED, -5000, -2500},
+    {"m-lav-fin", GLH_MASKED, 0u, 0u, GLH_F_STALLED, -5000, -2500},
+    /* a thread that waits for the list, or for the whole GE */
+    {"t-wait-list", GLH_THREAD, 0u, 0u, GLH_F_STALLED | GLH_F_WAIT_LIST, 0, 0},
+    {"t-wait-draw", GLH_THREAD, 0u, 0u, GLH_F_STALLED | GLH_F_WAIT_DRAW, 0, 0},
+    {"v-wait-list", GLH_VBLANK, 0u, 0u, GLH_F_STALLED | GLH_F_WAIT_LIST, 0, 0},
+    {"v-wait-draw", GLH_VBLANK, 0u, 0u, GLH_F_STALLED | GLH_F_WAIT_DRAW, 0, 0},
+    {"t-wait-list-nest", GLH_THREAD, 0u, 0u, GLH_F_STALLED | GLH_F_WAIT_LIST | GLH_F_NEST, 0, 0},
+    {"t-wait-draw-nest", GLH_THREAD, 0u, 0u, GLH_F_STALLED | GLH_F_WAIT_DRAW | GLH_F_NEST, 0, 0},
+    /* 0x03 pauses the list until sceGeContinue */
+    {"t-b03", GLH_THREAD, 3u, 1u, 0u, 0, 0},
+    {"v-b03", GLH_VBLANK, 3u, 1u, 0u, 0, 0},
+    {"a-b03", GLH_ALARM, 3u, 1u, 0u, 0, 0},
+    {"t-stall-b03", GLH_THREAD, 3u, 1u, GLH_F_STALLED, 0, 0},
+    {"v-stall-b03", GLH_VBLANK, 3u, 1u, GLH_F_STALLED, 0, 0},
+    {"a-stall-b03", GLH_ALARM, 3u, 1u, GLH_F_STALLED, 0, 0},
+};
+
+static uint32_t s_glh_list[2][GLH_LIST_WORDS] __attribute__((aligned(64)));
+static const GlhCell *volatile s_glh_now;
+static volatile uint32_t s_glh_event[GLH_EVENTS][GLH_EVENT_WORDS];
+static volatile uint32_t s_glh_events;
+static volatile uint32_t s_glh_t0;
+static volatile int s_glh_cbid = -1;
+static volatile int s_glh_qid[2];
+static volatile int s_glh_source_rc;
+static volatile int s_glh_entered;       /* the source, or the first handler of an interrupts-off cell, has begun */
+static volatile uint32_t s_glh_signals;
+static volatile uint32_t s_glh_finishes;
+static volatile int s_glh_nested;
+static volatile int s_glh_armed;         /* the next VBLANK or alarm call belongs to the cell */
+static volatile int s_glh_alarm_ran;
+static volatile uint32_t s_glh_vblanks;
+static volatile uint32_t s_glh_vblank_t;
+static volatile int s_glh_helper_returned;
+static volatile int s_glh_helper_rc;
+
+static uint32_t glh_time(void) { return (uint32_t)sceKernelGetSystemTimeLow(); }
+
+static void glh_hold(uint32_t start, uint32_t us) {
+    for (uint32_t k = 0; k < GLH_SPIN_CAP; k++) {
+        if (glh_time() - start >= us) break;
+    }
+}
+
+/* The place is taken with the interrupts off, as an interrupt between ll and sc does not fail the sc on a PSP
+ * (PSP-CPU-EDGES-001). The names in parentheses are the SDK's own calls: the teardown's table of suspend tokens is
+ * not for handlers. */
+static void glh_event(uint32_t what, uint32_t id) {
+    const uint32_t t = glh_time();
+    const uint32_t enabled = sceKernelIsCpuIntrEnable() != 0 ? 1u : 0u;
+    const unsigned int intr = (sceKernelCpuSuspendIntr)();
+    const uint32_t at = s_glh_events;
+    s_glh_events = at + 1u;
+    (sceKernelCpuResumeIntr)(intr);
+    if (at >= GLH_EVENTS) return;
+    volatile uint32_t *e = s_glh_event[at];
+    const int qid = s_glh_qid[0];
+    e[0] = (what << 24) | (enabled << 16) | (id & 0xffffu);
+    e[1] = t - s_glh_t0;
+    e[2] = (uint32_t)(qid >= 0 ? sceGeListSync(qid, 1) : qid);
+    e[3] = (uint32_t)sceGeDrawSync(1);
+}
+
+static int glh_enqueue(uint32_t which, int stalled) {
+    const void *const list = (const void *)s_glh_list[which];
+    return sceGeListEnQueue(list, stalled ? (void *)s_glh_list[which] : NULL, s_glh_cbid, NULL);
+}
+
+static int glh_release(void) {
+    return sceGeListUpdateStallAddr(s_glh_qid[0], (void *)&s_glh_list[0][GLH_LIST_WORDS]);
+}
+
+/* The source's work, the same in a handler and in the thread. Its last event is both the end of the hold and the
+ * way out. */
+static void glh_source(void) {
+    s_glh_entered = 1;
+    glh_event(GLH_EV_SOURCE_IN, 0u);
+    int rc;
+    if ((s_glh_now->flags & GLH_F_STALLED) != 0u) {
+        rc = glh_release();
+    } else {
+        rc = glh_enqueue(0u, 0);
+        s_glh_qid[0] = rc;
+    }
+    s_glh_source_rc = rc;
+    glh_event(GLH_EV_SOURCE_CALLED, (uint32_t)rc);
+    glh_hold(glh_time(), GLH_HOLD_US);
+    glh_event(GLH_EV_SOURCE_OUT, 0u);
+}
+
+static void glh_signal_cb(int id, void *arg) {
+    (void)arg;
+    glh_event(GLH_EV_SIGNAL_IN, (uint32_t)id);
+    s_glh_signals++;
+    glh_hold(glh_time(), GLH_CALLBACK_HOLD_US);
+    glh_event(GLH_EV_SIGNAL_OUT, (uint32_t)id);
+}
+
+static void glh_finish_cb(int id, void *arg) {
+    (void)arg;
+    const uint32_t flags = s_glh_now->flags;
+    uint32_t hold = (flags & (GLH_F_WAIT_LIST | GLH_F_WAIT_DRAW)) != 0u ? GLH_HOLD_US : GLH_CALLBACK_HOLD_US;
+    glh_event(GLH_EV_FINISH_IN, (uint32_t)id);
+    if ((flags & GLH_F_NEST) != 0u && !s_glh_nested) {
+        s_glh_nested = 1;
+        const int rc = glh_enqueue(1u, 0);
+        s_glh_qid[1] = rc;
+        glh_event(GLH_EV_FINISH_CALLED, (uint32_t)rc);
+        hold = GLH_HOLD_US;
+    }
+    glh_hold(glh_time(), hold);
+    glh_event(GLH_EV_FINISH_OUT, (uint32_t)id);
+    s_glh_finishes++;
+}
+
+/* A VBLANK or an alarm: the source of its cells, and only observed in an interrupts-off cell. */
+static void glh_interrupt(uint32_t source, uint32_t in) {
+    if (!s_glh_armed) return;
+    if (s_glh_now->source == source) {
+        s_glh_armed = 0;
+        glh_source();
+    } else if (s_glh_now->source == GLH_MASKED) {
+        glh_event(in, 0u);
+        glh_hold(glh_time(), GLH_SOURCE_HOLD_US);
+        glh_event(in + 1u, 0u);
+    }
+}
+
+static int glh_vblank_handler(int sub, void *arg) {
+    (void)sub;
+    (void)arg;
+    s_glh_vblank_t = glh_time();
+    s_glh_vblanks++;
+    glh_interrupt(GLH_VBLANK, GLH_EV_VBLANK_IN);
+    return 0;
+}
+
+static SceUInt glh_alarm_handler(void *arg) {
+    (void)arg;
+    s_glh_alarm_ran = 1;
+    glh_interrupt(GLH_ALARM, GLH_EV_ALARM_IN);
+    return 0;
+}
+
+enum { GLH_HELP_LIST, GLH_HELP_DRAW, GLH_HELP_CONTINUE };
+
+static int glh_helper(SceSize args, void *argp) {
+    const int what = args == sizeof(int) ? *(const int *)argp : GLH_HELP_CONTINUE;
+    glh_event(GLH_EV_WAIT_IN, (uint32_t)what);
+    const int rc = what == GLH_HELP_LIST ? sceGeListSync(s_glh_qid[0], 0) :
+                   what == GLH_HELP_DRAW ? sceGeDrawSync(0) : sceGeContinue();
+    glh_event(GLH_EV_WAIT_OUT, (uint32_t)rc);
+    s_glh_helper_rc = rc;
+    s_glh_helper_returned = 1;
+    return 0;
+}
+
+static SceUID glh_helper_start(int what) {
+    s_glh_helper_returned = 0;
+    s_glh_helper_rc = 0;
+    const SceUID th = sceKernelCreateThread("glh_helper", glh_helper, GLH_HELPER_PRIORITY, GLH_HELPER_STACK,
+                                            PSP_THREAD_ATTR_USER, NULL);
+    if (th < 0) return th;
+    const int rc = sceKernelStartThread(th, sizeof(what), &what);
+    if (rc >= 0) return th;
+    (void)sceKernelDeleteThread(th);
+    return rc;
+}
+
+/* Waits for the helper with the limit. Returns the wait's result; a helper that is still in its call stays. */
+static int glh_helper_join(SceUID th) {
+    if (th < 0) return th;
+    SceUInt timeout = GLH_WAIT_US;
+    const int rc = sceKernelWaitThreadEnd(th, &timeout);
+    if (rc < 0) s_glh_restart_needed = 1;
+    else (void)sceKernelDeleteThread(th);
+    return rc;
+}
+
+static void glh_build(uint32_t which, uint32_t behaviour, uint32_t signals) {
+    uint32_t *w = s_glh_list[which];
+    uint32_t n = 1u;
+    for (uint32_t k = 0; k < GLH_LIST_WORDS; k++) w[k] = 0u;             /* NOP */
+    for (uint32_t k = 0; k < signals; k++) {
+        w[n++] = 0x0E000000u | (behaviour << 16) | (0x1001u + 0x100u * which + k);
+        w[n++] = 0x0C000000u | (behaviour == 3u ? 2u : 0u);              /* END: 2 pauses, as in ge-signal */
+    }
+    w[n++] = 0x0F000000u | (0x2001u + 0x100u * which);
+    w[n] = 0x0C000000u;
+}
+
+/* The interrupts-off window: from 5.5 ms before a VBLANK to 3 ms after it. Returns the alarm's id. */
+static SceUID glh_masked(const GlhCell *cell) {
+    const uint32_t seen = s_glh_vblanks;
+    for (uint32_t k = 0; k < 250u && s_glh_vblanks == seen; k++) sceKernelDelayThread(200);
+    const uint32_t last = s_glh_vblanks != seen ? s_glh_vblank_t : glh_time();
+    const uint32_t vblank = last + GLH_FRAME_US;
+    const SceUID alarm = sceKernelSetAlarm((SceUInt)(vblank + (uint32_t)(int32_t)cell->alarm_at - glh_time()),
+                                           glh_alarm_handler, NULL);
+    for (uint32_t k = 0; k < GLH_SPIN_CAP && (int32_t)(glh_time() - (vblank - 5500u)) < 0; k++) {}
+    const unsigned int intr = sceKernelCpuSuspendIntr();
+    s_glh_t0 = glh_time();
+    s_glh_armed = 1;
+    s_glh_entered = 1;
+    glh_event(GLH_EV_SUSPENDED, 0u);
+    for (uint32_t k = 0; k < GLH_SPIN_CAP; k++) {
+        if ((int32_t)(glh_time() - (vblank + (uint32_t)(int32_t)cell->list_at)) >= 0) break;
+    }
+    const int rc = glh_release();
+    s_glh_source_rc = rc;
+    glh_event(GLH_EV_RELEASED, (uint32_t)rc);
+    for (uint32_t k = 0; k < GLH_SPIN_CAP; k++) {
+        if ((int32_t)(glh_time() - (vblank + 3000u)) >= 0) break;
+    }
+    glh_event(GLH_EV_RESUMING, 0u);
+    (void)sceKernelCpuResumeIntr(intr);
+    glh_event(GLH_EV_RESUMED, 0u);
+    s_glh_armed = 0;
+    return alarm;
+}
+
+static void glh_emit(int emulated, const GlhCell *cell, uint32_t pass, const char *part, const char *status,
+                     uint32_t result, const uint32_t *out, size_t count) {
+    char case_id[56];
+    snprintf(case_id, sizeof(case_id), "glh-%s-p%u-%s", cell->name, (unsigned int)pass, part);
+    emit_record_extended(emulated, GLH_TEST_ID, case_id, status, result, out, count);
+}
+
+/* The three records of one pass.
+ * -run: the list's id, the source's call, the second list's id, the alarm's id, events, signal and finish calls,
+ *   the last states of both lists and of the GE, whether main had to release the list, whether sceGeContinue was
+ *   called, the helper's start, wait and call results and whether the call returned, the us until the GE was idle,
+ *   main's last time before the source began and its first after, whether the alarm ran, and the VBLANKs.
+ * -ev0, -ev1: the first 24 events, four words each. */
+static void glh_emit_pass(int emulated, const GlhCell *cell, uint32_t pass, const char *status, const uint32_t *run) {
+    uint32_t out[GLH_EVENTS_PER_RECORD * GLH_EVENT_WORDS];
+    glh_emit(emulated, cell, pass, "run", status, run[1], run, GLH_RUN_WORDS);
+    for (uint32_t part = 0; part < 2u; part++) {
+        for (uint32_t k = 0; k < GLH_EVENTS_PER_RECORD * GLH_EVENT_WORDS; k++) {
+            out[k] = s_glh_event[part * GLH_EVENTS_PER_RECORD + k / GLH_EVENT_WORDS][k % GLH_EVENT_WORDS];
+        }
+        glh_emit(emulated, cell, pass, part == 0u ? "ev0" : "ev1", status, run[4], out,
+                 GLH_EVENTS_PER_RECORD * GLH_EVENT_WORDS);
+    }
+}
+
+static void glh_clear(const GlhCell *cell) {
+    s_glh_armed = 0;
+    s_glh_now = cell;
+    for (uint32_t i = 0; i < GLH_EVENTS; i++) {
+        for (uint32_t k = 0; k < GLH_EVENT_WORDS; k++) s_glh_event[i][k] = 0u;
+    }
+    s_glh_events = s_glh_signals = s_glh_finishes = s_glh_vblanks = 0u;
+    s_glh_qid[0] = s_glh_qid[1] = s_glh_source_rc = -1;
+    s_glh_entered = s_glh_nested = s_glh_alarm_ran = 0;
+    s_glh_helper_returned = s_glh_helper_rc = 0;
+}
+
+static void glh_cell(int emulated, const GlhCell *cell, uint32_t pass, int vblank_sub) {
+    char step[40];
+    snprintf(step, sizeof(step), "%s-p%u", cell->name, (unsigned int)pass);
+    probe_step(emulated, GLH_CASE, step);
+    glh_clear(cell);
+    glh_build(0u, cell->behaviour, cell->signals);
+    glh_build(1u, 2u, (cell->flags & GLH_F_NEST_SIGNAL) != 0u ? 1u : 0u);
+    sceKernelDcacheWritebackAll();
+    sceKernelDelayThread(GLH_SETTLE_US);
+
+    uint32_t run[GLH_RUN_WORDS];
+    memset(run, 0, sizeof(run));
+    const int stalled = (cell->flags & GLH_F_STALLED) != 0u;
+    const int waits = (cell->flags & (GLH_F_WAIT_LIST | GLH_F_WAIT_DRAW)) != 0u;
+    const uint32_t want = (cell->flags & GLH_F_NEST) != 0u ? 2u : 1u;
+    SceUID helper = -1;
+    SceUID alarm = -1;
+    s_glh_t0 = glh_time();
+    if (stalled) s_glh_qid[0] = glh_enqueue(0u, 1);
+    if (waits && s_glh_qid[0] >= 0) {
+        helper = glh_helper_start((cell->flags & GLH_F_WAIT_LIST) != 0u ? GLH_HELP_LIST : GLH_HELP_DRAW);
+        sceKernelDelayThread(1000);
+    }
+    if (vblank_sub >= 0) (void)sceKernelEnableSubIntr(PSP_VBLANK_INT, vblank_sub);
+
+    uint32_t before = s_glh_t0;
+    uint32_t after = s_glh_t0;
+    int seen = 0;
+    if (cell->source == GLH_THREAD) {
+        glh_source();
+    } else if (cell->source == GLH_VBLANK) {
+        s_glh_armed = 1;
+    } else if (cell->source == GLH_ALARM) {
+        s_glh_armed = 1;
+        alarm = sceKernelSetAlarm(GLH_ALARM_US, glh_alarm_handler, NULL);
+    } else {
+        alarm = glh_masked(cell);
+        seen = 1;                                   /* its first step has an event of its own */
+        before = after = s_glh_t0;
+    }
+    /* Main keeps running, so it is the thread the interrupt interrupts. */
+    const uint32_t start = glh_time();
+    for (uint32_t k = 0; k < GLH_SPIN_CAP; k++) {
+        const uint32_t now = glh_time();
+        if (!s_glh_entered) {
+            before = now;
+        } else if (!seen) {
+            seen = 1;
+            after = now;
+            glh_event(GLH_EV_THREAD, 0u);
+        }
+        if (seen && (s_glh_finishes >= want || (cell->behaviour == 3u && s_glh_signals != 0u))) break;
+        if (now - start >= GLH_SPIN_US) break;
+    }
+    sceKernelDelayThread(GLH_SETTLE_US);            /* a late call still gets its events */
+    s_glh_armed = 0;
+    if (vblank_sub >= 0) (void)sceKernelDisableSubIntr(PSP_VBLANK_INT, vblank_sub);
+    if (alarm >= 0 && !s_glh_alarm_ran) (void)sceKernelCancelAlarm(alarm);
+
+    /* The source never ran: main lets the list go, so that nothing stays queued. */
+    if (stalled && s_glh_qid[0] >= 0 && !s_glh_entered) {
+        run[10] = 1u;
+        (void)glh_release();
+    }
+    const int qid = s_glh_qid[0];
+    if (!waits && qid >= 0 && sceGeListSync(qid, 1) == GLH_LIST_PAUSED) {
+        probe_step(emulated, GLH_CASE, "continue");
+        run[11] = 1u;
+        helper = glh_helper_start(GLH_HELP_CONTINUE);
+    }
+    int join = 0;
+    if (helper >= 0) join = glh_helper_join(helper);
+    const GeIdleWait w = ge_wait_idle(qid, GLH_WAIT_US);
+    if (!w.idle) s_glh_restart_needed = 1;
+
+    run[0] = (uint32_t)qid;
+    run[1] = (uint32_t)s_glh_source_rc;
+    run[2] = (uint32_t)s_glh_qid[1];
+    run[3] = (uint32_t)alarm;
+    run[4] = s_glh_events;
+    run[5] = s_glh_signals;
+    run[6] = s_glh_finishes;
+    run[7] = (uint32_t)w.list_state;
+    run[8] = (uint32_t)(s_glh_qid[1] >= 0 ? sceGeListSync(s_glh_qid[1], 1) : s_glh_qid[1]);
+    run[9] = (uint32_t)w.draw_state;
+    run[12] = (uint32_t)helper;
+    run[13] = (uint32_t)join;
+    run[14] = (uint32_t)s_glh_helper_rc;
+    run[15] = (uint32_t)s_glh_helper_returned;
+    run[16] = w.elapsed_us;
+    run[17] = before - s_glh_t0;
+    run[18] = after - s_glh_t0;
+    run[19] = ((uint32_t)s_glh_alarm_ran << 16) | (s_glh_vblanks & 0xffffu);
+    glh_emit_pass(emulated, cell, pass, "PASS", run);
+}
+
+/* Something of this module is still in use: no teardown, and module_stop refuses (s_glh_restart_needed). */
+static void glh_park_for_restart(int emulated) {
+    static const char line[] = "NAKAGAWA_PSP_COMPLETE schema=1 status=FAIL\n";
+    probe_step(emulated, GLH_CASE, "restart-needed");
+    probe_emit_durable(emulated, line, sizeof(line) - 1u);
+    for (;;) sceKernelSleepThread();
+}
+
+static void run_ge_list_in_handler(int emulated) {
+    uint32_t out[8];
+    probe_step(emulated, GLH_CASE, "setup");
+    const uint32_t start = glh_time();
+    glh_clear(&s_glh_cells[0]);
+    PspGeCallbackData cb;
+    memset(&cb, 0, sizeof(cb));
+    cb.signal_func = glh_signal_cb;
+    cb.finish_func = glh_finish_cb;
+    const int callbacks = sceGeSetCallback(&cb);
+    s_glh_cbid = callbacks;
+    /* The first VBLANK number that is free; registered once, enabled for each cell. */
+    int sub = -1;
+    int sub_rc = -1;
+    for (int k = 0; k < GLH_VBLANK_SUBS && sub < 0; k++) {
+        sub_rc = sceKernelRegisterSubIntrHandler(PSP_VBLANK_INT, k, glh_vblank_handler, NULL);
+        if (sub_rc >= 0) sub = k;
+    }
+    if (sub >= 0) probe_track_subintr(PSP_VBLANK_INT, sub, sceKernelReleaseSubIntrHandler);
+    const GeIdleWait first = ge_wait_idle(-1, GLH_WAIT_US);
+    const int ready = callbacks >= 0 && sub >= 0 && first.idle;
+    out[0] = (uint32_t)callbacks;
+    out[1] = (uint32_t)sub;
+    out[2] = (uint32_t)sub_rc;
+    out[3] = (uint32_t)first.draw_state;
+    out[4] = (uint32_t)sceKernelGetCompiledSdkVersion();
+    out[5] = (uint32_t)sceKernelGetThreadCurrentPriority();
+    out[6] = (uint32_t)scePowerGetCpuClockFrequencyInt();
+    out[7] = (uint32_t)sceKernelIsCpuIntrEnable();
+    emit_record_extended(emulated, GLH_TEST_ID, "glh-setup", ready ? "PASS" : "SKIP", (uint32_t)callbacks, out, 8);
+
+    uint32_t skipped = 0u;
+    for (uint32_t i = 0; i < GLH_CELLS; i++) {
+        for (uint32_t pass = 0; pass < GLH_PASSES; pass++) {
+            if (ready && glh_time() - start < GLH_LAST_START_US) {
+                glh_cell(emulated, &s_glh_cells[i], pass, sub);
+                if (s_glh_restart_needed) glh_park_for_restart(emulated);
+            } else {
+                const uint32_t none[GLH_RUN_WORDS] = {0};
+                glh_clear(&s_glh_cells[i]);
+                glh_emit_pass(emulated, &s_glh_cells[i], pass, "SKIP", none);
+                skipped++;
+            }
+        }
+    }
+
+    probe_step(emulated, GLH_CASE, "teardown");
+    const GeIdleWait last = ge_wait_idle(-1, GLH_WAIT_US);
+    if (!last.idle) {
+        s_glh_restart_needed = 1;
+        glh_park_for_restart(emulated);
+    }
+    out[0] = (uint32_t)(sub >= 0 ? sceKernelReleaseSubIntrHandler(PSP_VBLANK_INT, sub) : sub);
+    const int unset = sceGeUnsetCallback(callbacks);
+    out[1] = (uint32_t)unset;
+    out[2] = (uint32_t)last.draw_state;
+    out[3] = skipped;
+    out[4] = glh_time() - start;
+    emit_record_extended(emulated, GLH_TEST_ID, "glh-teardown", "PASS", (uint32_t)unset, out, 5);
+
+    uint32_t done = 2u + 3u * GLH_PASSES * GLH_CELLS;      /* the records above */
+    emit_record_extended(emulated, GLH_TEST_ID, GLH_CASE "-done", "PASS", 0, &done, 1);
+}
+#endif /* PSP_ORACLE_CASE_GE_LIST_IN_HANDLER */
 
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_NULL
 /* sceKernelSysClock2USec (the pointer form) and sceKernelSysClock2USecWide: whole seconds and remaining
@@ -20531,6 +21075,8 @@ int main(int argc, char *argv[]) {
     run_ge_sync_ids(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL || PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL_HANDLERS
     run_ge_signal(emulated);
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_LIST_IN_HANDLER
+    run_ge_list_in_handler(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REFER_STATUS_SIZE
     run_refer_status_size(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REGISTRY_READONLY
