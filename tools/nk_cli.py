@@ -6681,6 +6681,8 @@ def _bringup_import_failure(exc: Exception, checks: dict) -> tuple[str, list[int
         return "GUEST_MODULE_LOAD_ADDRESS_LAYOUT_UNAVAILABLE", [], detail
     if detail.startswith(("DISC_MODULE_", "DUPLICATE_DISC_MODULE_")):
         return "GUEST_MODULE_DISCOVERY_FAILED", [], detail
+    if detail == _PATH_TOO_LONG:
+        return "EXPERIMENTAL_IMPORT_FAILED", [], detail
 
     failure = "EXPERIMENTAL_IMPORT_FAILED"
     issues: list[int] = []
@@ -7254,6 +7256,11 @@ def _bringup_library_records(user_root: Path) -> list:
     return list(games) if isinstance(games, list) else []
 
 
+_PLAYER_PATH_LIMIT = 512  # NK_MAX_PATH: the player can't show a game with a longer path
+_PATH_TOO_LONG = ("The path to the disc image is too long for the library. "
+                  "Move the image to a shorter path and run this again.")
+
+
 def _write_bringup_library(user_root: Path, iso_path: Path, metadata, title_id: str,
                            selected: str, is_experimental: bool,
                            boot_executable: str = "",
@@ -7268,6 +7275,8 @@ def _write_bringup_library_locked(user_root: Path, iso_path: Path, metadata, tit
                                   boot_executable: str,
                                   digest: disc_verify.DiscDigest | None = None) -> None:
     library_path = user_root / "library.json"
+    if len(str(iso_path).encode("utf-8", "surrogatepass")) >= _PLAYER_PATH_LIMIT:
+        raise PackageBuildError(_PATH_TOO_LONG)
     games = []
     if library_path.exists():
         try:

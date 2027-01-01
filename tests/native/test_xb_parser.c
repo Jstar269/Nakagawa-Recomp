@@ -3480,14 +3480,11 @@ static void test_title_staging_reuses_past_a_stuck_leftover(void) {
     char held_file[NATIVE_TEST_PATH_MAX];
     title_join(held_file, sizeof(held_file), path, "held.bin");
     write_file_bytes(held_file, "held", 4);
-    /* A folder nobody may list stands in for a file a program holds. A
-     * superuser bypasses the permission, so the leftover would just go. The
-     * mode is changed and restored on one descriptor, which stays valid even
-     * when a superuser's staging removes the folder. */
+    /* Setup can't compare a folder nobody may list. The mode is changed and
+     * restored on one descriptor, which stays valid when the folder moves. */
     int held_fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     assert(held_fd >= 0);
     assert(fchmod(held_fd, 0) == 0);
-    bool stuck = geteuid() != 0;
 #endif
     NkResult result = run_title_stage(&fixture.request, NULL, &summary, &outcome,
                                       prepared_root, sizeof(prepared_root),
@@ -3495,17 +3492,19 @@ static void test_title_staging_reuses_past_a_stuck_leftover(void) {
     bool leftover_kept = nk_platform_dir_exists(fixture.paths.retired_root);
 #if defined(_WIN32) || defined(_WIN64)
     CloseHandle(holder);
-    bool stuck = true;
+    assert(leftover_kept);
 #else
-    /* A superuser (a root container) reads past the permission and removes
-     * the leftover; anyone else finds it kept. */
+    /* The folder itself can move, so it is put aside with its file (#6396).
+     * A superuser can list it and finds a file that the new tree lacks. */
     assert(fchmod(held_fd, 0700) == 0);
     assert(close(held_fd) == 0);
+    char aside[NATIVE_TEST_PATH_MAX];
+    snprintf(aside, sizeof(aside), "%s.kept-1/held/held.bin", fixture.paths.final_root);
+    assert(!leftover_kept && nk_platform_get_file_size(aside) == 4);
 #endif
     assert(result == NK_OK);
     assert(outcome == PLAYER_STAGE_TITLE_REUSED);
     assert(strcmp(prepared_root, fixture.paths.final_root) == 0);
-    if (stuck) assert(leftover_kept);
 
     /* Once nothing holds it, the next staging of the title clears it. */
     assert(run_title_stage(&fixture.request, NULL, &summary, &outcome, prepared_root,

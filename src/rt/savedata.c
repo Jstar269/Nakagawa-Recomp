@@ -1755,6 +1755,16 @@ static int sd_roll_forward(SavedataDir *d, const SdRecord *r, int *leftover) {
     return 1;
 }
 
+/* Whether a SAVE left its record, or a file of its own under a live name: recovery has something to do. */
+static int sd_save_unfinished(SavedataDir *d) {
+    SdContent j, c;
+    char names[16][40];
+    int has_prev = 0;
+    return sd_scan(d, names, 16, &has_prev) != 0 ||
+           !sd_content(d, SAVEDATA_JOURNAL_NAME, &j) || j.present ||
+           !sd_content(d, SAVEDATA_COMMIT_NAME, &c) || c.present;
+}
+
 /* Put one save directory back to a whole save (see "the SAVE transaction"). require_empty: the
  * caller is about to SAVE, so no record, P or S may remain under a live name. *unfinished: 1
  * when a usable directory still holds bookkeeping this recovery could not finish (leftover),
@@ -1826,16 +1836,10 @@ static int sd_recover_verdict(SavedataDir *d, int require_empty, int *unfinished
                 !sd_delete(d, names[i]))
                 leftover = 1;
     }
-    if (require_empty) {
-        SdContent j, c;
-        char names[16][40];
-        int has_prev = 0, n = sd_scan(d, names, 16, &has_prev);
-        if (n != 0 || !sd_content(d, SAVEDATA_JOURNAL_NAME, &j) || j.present ||
-            !sd_content(d, SAVEDATA_COMMIT_NAME, &c) || c.present) {
-            fprintf(stderr, "savedata: %s still holds bookkeeping files a SAVE would collide "
-                    "with; the SAVE is refused and every file is kept\n", d->dir);
-            return SD_RECOVER_FAILED;
-        }
+    if (require_empty && sd_save_unfinished(d)) {
+        fprintf(stderr, "savedata: %s still holds bookkeeping files a SAVE would collide "
+                "with; the SAVE is refused and every file is kept\n", d->dir);
+        return SD_RECOVER_FAILED;
     }
     *unfinished = require_empty ? 0 : leftover;   /* require_empty found nothing left */
     return result;
@@ -2417,7 +2421,7 @@ static int save_identity(const char *dir, uint8_t digest[32]) {
 static uint32_t check_confirmation(const char *dir, const SaveIdentity *shown, uint32_t access_error) {
     uint8_t now[32];
     if (!shown) return 0;
-    if (shown->known && save_identity(dir, now)) {
+    if (shown->known && save_dir_state(dir) >= 0 && save_identity(dir, now)) {
         if (memcmp(now, shown->digest, sizeof(now)) == 0) return 0;
     } else if (save_dir_state(dir) != 0) {
         fprintf(stderr, "savedata: cannot verify the save at %s\n", dir);
@@ -2655,12 +2659,14 @@ int sr_savedata_stop_deferred(uint64_t now_us) {
     return 0;
 }
 
-/* Both hosts can rename a file the game still writes through its old handle. */
-static int save_has_writer(const char *game, const char *save) {
-    char slot[96];
-    snprintf(slot, sizeof(slot), "ms0:/PSP/SAVEDATA/%s%s", game, save);
-    if (!io_memstick_has_writer(slot)) return 0;
-    fprintf(stderr, "savedata: SAVE refused: a file in %s is open for writing\n", slot);
+/* Both hosts can rename a file the game still writes through its old handle, and what it writes then
+ * is lost. Asked for each `member` a SAVE replaces, and named then; NULL asks for the whole folder. */
+static int save_has_writer(const char *game, const char *save, const char *member) {
+    char path[128];
+    snprintf(path, sizeof(path), "ms0:/PSP/SAVEDATA/%s%s%s%s", game, save, member ? "/" : "",
+             member ? member : "");
+    if (!io_memstick_has_writer(path)) return 0;
+    if (member) fprintf(stderr, "savedata: SAVE refused: %s is open for writing\n", path);
     return 1;
 }
 
@@ -2700,7 +2706,6 @@ static uint32_t do_save(uint32_t param, const char *game, const char *save, int 
         return ERR_SAVE_PARAM_UNMEASURED;
     }
 
-    if (save_has_writer(game, save)) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
     const int existed = dir_exists(dir);
     if (!s_storage.prepare(dir)) {
         /* A full volume can refuse even the save's folder: the game is told it is full (#5615). */
@@ -2710,7 +2715,11 @@ static uint32_t do_save(uint32_t param, const char *game, const char *save, int 
     }
     SavedataDir d;
     if (!sd_dir_open(&d, dir)) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
-    if (sd_recover(&d, 1) == SD_RECOVER_FAILED) {
+    /* Recovery can also move a file that this SAVE doesn't replace. */
+    const int recovery_waits = save_has_writer(game, save, NULL) && sd_save_unfinished(&d);
+    if (recovery_waits)
+        fprintf(stderr, "savedata: SAVE refused: %s has an unfinished save and a file open for writing\n", dir);
+    if (recovery_waits || sd_recover(&d, 1) == SD_RECOVER_FAILED) {
         sd_dir_close(&d);
         return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
     }
@@ -2755,6 +2764,7 @@ static uint32_t do_save(uint32_t param, const char *game, const char *save, int 
     int nospace = 0, committed = 0, ok = 1;
     uint32_t refusal = 0;
     char sn[40], pn[40];
+    for (unsigned i = 0; ok && i < n; i++) ok = !save_has_writer(game, save, mem[i].name);
     /* 2. Stage every member. */
     for (unsigned i = 0; ok && i < n; i++) {
         savedata_preempt_point(&d, sfo);
@@ -2785,7 +2795,7 @@ static uint32_t do_save(uint32_t param, const char *game, const char *save, int 
     }
     for (unsigned i = 0; ok && i < n; i++) {
         savedata_preempt_point(&d, NULL);
-        ok = !save_has_writer(game, save) &&
+        ok = !save_has_writer(game, save, rec.s[i].name) &&
              stage_name(sn, sizeof(sn), i) && prev_name(pn, sizeof(pn), rec.s[i].name) &&
              (!rec.s[i].prev || sd_rename(&d, rec.s[i].name, pn, 0)) &&
              sd_rename(&d, sn, rec.s[i].name, 0);

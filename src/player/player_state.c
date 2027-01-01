@@ -205,7 +205,8 @@ void player_app_note_library_load(PlayerApp *app, NkResult load_result) {
                  version > 999 ? 999L : version, NK_LIBRARY_SCHEMA_VERSION);
     } else {
         snprintf(app->library_notice, sizeof(app->library_notice), "%s",
-                 NK_UI_STR(ADAPTER_LIBRARY_NOT_READ));
+                 app->library.left_out ? NK_UI_STR(ADAPTER_LIBRARY_PATH_TOO_LONG)
+                                       : NK_UI_STR(ADAPTER_LIBRARY_NOT_READ));
     }
     printf("[PLAYER] %s\n", app->library_notice);
 }
@@ -275,13 +276,17 @@ static bool player_moved_import(const char *stored, const char *data, char now[N
 /* The library has full paths, also of the discs and the unpacked files that Nakagawa keeps in its data
    folder. When that folder was moved, as a portable copy is, the same disc at the same place in it is
    the record's: its new paths go into the library once. Nothing else is looked for, so a disc that lay
-   anywhere else, one that is still where the library says, and one that differs keep their record. */
-static bool player_library_follow_data_folder(PlayerApp *app) {
-    bool cleanup = true;
+   anywhere else, one that is still where the library says, and one that differs keep their record.
+   False when the library couldn't take the new paths. *cleanup: every import that it names is known,
+   so the others may go. */
+static bool player_library_follow_data_folder(PlayerApp *app, bool *cleanup) {
+    bool saved = true;
     char data[NK_MAX_PATH], now[NK_MAX_PATH];
     NkLibraryMove *moves = NULL;
     int count = 0;
+    *cleanup = false;
     if (!nk_platform_get_path(NK_PATH_DATA, data, sizeof(data))) return false;
+    *cleanup = true;
     for (int i = 0; i < app->library.count; ++i) {
         const GameRecord *game = &app->library.entries[i];
         const char *iso_path = NULL;
@@ -290,8 +295,8 @@ static bool player_library_follow_data_folder(PlayerApp *app) {
         if (player_data_path_now(game->iso_path, data, "discs", 3u, now, NULL) &&
             player_image_is_of(game, now) && !nk_platform_file_exists(game->iso_path)) iso_path = now;
         char source[NK_MAX_PATH];
-        if (!iso_path && player_moved_import(game->iso_path, data, now, &cleanup)) iso_path = now;
-        bool moved_source = player_moved_import(game->source_image_path, data, source, &cleanup);
+        if (!iso_path && player_moved_import(game->iso_path, data, now, cleanup)) iso_path = now;
+        bool moved_source = player_moved_import(game->source_image_path, data, source, cleanup);
         if (game->assets_staged &&
             (!player_data_path_now(game->prepared_root, data, "games", 2u, prepared_root, NULL) ||
              !player_stage_tree_is_of(prepared_root, game->disc_id, game->disc_version,
@@ -301,6 +306,7 @@ static bool player_library_follow_data_folder(PlayerApp *app) {
         NkLibraryMove *grown = (NkLibraryMove *)realloc(moves, ((size_t)count + 1u) * sizeof(*moves));
         if (!grown) {
             free(moves);
+            *cleanup = false;
             return false;
         }
         moves = grown;
@@ -316,13 +322,13 @@ static bool player_library_follow_data_folder(PlayerApp *app) {
         fprintf(stderr, "[PLAYER] LIBRARY_FOLLOWED: %s: the data folder was moved; its %s there again\n",
                 game->disc_id, iso_path || moved_source ? "disc is" : "unpacked files are");
     }
-    if (cleanup && count > 0 && nk_library_commit_moves(&app->library, moves, count, NULL) != NK_OK) {
-        cleanup = false;
+    if (count > 0 && nk_library_commit_moves(&app->library, moves, count, NULL) != NK_OK) {
+        *cleanup = saved = false;
         fprintf(stderr, "[PLAYER] LIBRARY_FOLLOWED: the library could not be saved; the next start tries "
                         "again\n");
     }
     free(moves);
-    return cleanup;
+    return saved;
 }
 
 void player_app_init(PlayerApp *app) {
@@ -358,17 +364,20 @@ void player_app_init_data(PlayerApp *app) {
 
     nk_library_init(&app->library);
     NkResult lib_res = nk_library_load(&app->library, NULL);
-    app->imports_cleanup_blocked = lib_res != NK_OK;
-    if (lib_res == NK_OK && app->library.count > 0) {
-        app->imports_cleanup_blocked = !player_library_follow_data_folder(app);
+    bool followed = true, cleanup = true;
+    if (app->library.count > 0) {
+        followed = player_library_follow_data_folder(app, &cleanup);
         player_app_sync_library(app);
     }
+    app->imports_cleanup_blocked = lib_res != NK_OK || !cleanup;
     player_app_note_library_load(app, lib_res);
     if (lib_res == NK_OK && (app->imports_cleanup_blocked ||
                              !player_stage_recover_imports(app->library.library_path))) {
         snprintf(app->library_notice, sizeof(app->library_notice), "%s",
-                 app->imports_cleanup_blocked
-                     ? "Nakagawa couldn't update the library paths. Your imported disc copies were kept."
+                 !followed ? "Nakagawa couldn't update the library paths. Your imported disc copies were kept."
+                 : app->imports_cleanup_blocked
+                     ? "An imported disc copy couldn't be checked after the data folder moved, so it was "
+                       "kept. If a game can't find its disc, add the game again."
                      : "An interrupted disc import could not be recovered.");
         fprintf(stderr, "[PLAYER] DISC_IMPORT_FAILED: %s\n", app->library_notice);
     }
@@ -24980,6 +24989,17 @@ static void player_saves_note_left(PlayerApp *app, char *note, size_t note_size,
                        path);
 }
 
+/* Whether the backup has this file or folder as it is now. A NULL unit: the whole backup is of it. */
+static bool player_save_matches_backup(const char *zip, const char *unit, const char *path) {
+    NkZipReader *reader = NULL;
+    NkZipError err;
+    size_t next = 0u;
+    const bool same = nk_zip_reader_open_file(&reader, zip, &err) == NK_ZIP_OK &&
+                      nk_zip_reader_matches_path(reader, &next, unit, path);
+    nk_zip_reader_close(reader);
+    return same;
+}
+
 /* Check the actual files about to go, before the record allows deletion on restart. */
 static bool player_removal_matches(const PlayerStick *stick, const PlayerSavesAside *items,
                                     size_t count) {
@@ -24999,11 +25019,7 @@ static bool player_removal_matches(const PlayerStick *stick, const PlayerSavesAs
         } else if (!item->archive[0]) {
             same = !player_saves_folder_has_entries(item->aside);
         } else {
-            NkZipReader *folder = NULL;
-            size_t first = 0u;
-            same = nk_zip_reader_open_file(&folder, item->archive, &err) == NK_ZIP_OK &&
-                   nk_zip_reader_matches_path(folder, &first, NULL, item->aside);
-            nk_zip_reader_close(folder);
+            same = player_save_matches_backup(item->archive, NULL, item->aside);
         }
     }
     nk_zip_reader_close(units);
@@ -26917,6 +26933,11 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
         player_saves_error(error, error_size,
                            "\"%s\" is in place, but the change could not be confirmed on the "
                            "disk, so the copy it replaced was kept: it is in %s.", name, old);
+    } else if (exists && !(safety[0] ? player_save_matches_backup(safety, resolved, old)
+                                     : nk_platform_remove_empty_dir(old))) {
+        player_saves_error(error, error_size,
+                           "\"%s\" is in place. The save it replaced isn't the same as its backup, so "
+                           "it was kept: it is in %s.", name, old);
     } else if (exists && !nk_platform_remove_tree(old, NULL)) {
         /* The save is in place; the copy it replaced is also in the backup taken first. */
         player_saves_error(error, error_size,

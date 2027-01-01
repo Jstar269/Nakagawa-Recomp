@@ -31528,6 +31528,32 @@ static void test_savedata_open_writer(void) {
                "#6407 the last successful write survives close");
         sdt_root_end(root, old);
     }
+    /* A file that the save doesn't replace may stay open, but not while an unfinished save is put right:
+     * that can move any file in the folder. */
+    for (int unfinished = 0; unfinished <= 1; unfinished++) {
+        static const char other[] = "ms0:/PSP/SAVEDATA/NKLISTSLOT1/NOTES.TXT";
+        static const char stage[] = HLE_BUILD_ROOT "/hle_savedata_writer/PSP/SAVEDATA/NKLISTSLOT1/.nakagawa-stage-0";
+        char *old = sdt_root_begin(root);
+        expect(sdt_plant_list(root, "SLOT1", "OLD", 1100000000) && names_write(other, "NOTE") &&
+                   (!unfinished || sdt_write(stage, "HALF", 4u)), "#6407 plant a save with another file");
+        uint32_t fd = names_call(NAMES_OPEN, other, 2u, 0u);
+        expect(fd >= 3u && fd < 64u, "#6407 the other file opens");
+        sdt_list(1u /* AUTOSAVE */, 0u, "SLOT1", NULL);
+        sd_ui_save_text("AUTO");
+        uint32_t result = sr_savedata_execute(SDT_PARAM);
+        expect(result == (unfinished ? 0x80110385u : 0u) && names_read_is(file, unfinished ? "OLD" : "AUTO"),
+               unfinished ? "#6407 an unfinished save waits for an open file"
+                          : "#6407 a file that the save doesn't replace may stay open");
+        fd_guest_copy(NAMES_DATA, "LAST", 4u);
+        expect(names_fd_call(NAMES_WRITE, fd, NAMES_DATA, 4u) == 4u &&
+                   names_fd_call(NAMES_CLOSE, fd, 0u, 0u) == 0u && names_read_is(other, "LAST"),
+               "#6407 the other file keeps its last write");
+        sdt_list(1u /* AUTOSAVE */, 0u, "SLOT1", NULL);
+        sd_ui_save_text("AUTO");
+        expect(sr_savedata_execute(SDT_PARAM) == 0u && names_read_is(file, "AUTO"),
+               "#6407 the save works once the file is closed");
+        sdt_root_end(root, old);
+    }
 }
 
 static void test_savedata_list_acts_on_what_it_showed(void) {

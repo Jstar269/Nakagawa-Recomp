@@ -578,6 +578,23 @@ static void test_library_long_paths(void) {
         assert(nk_library_load(&lib, path) == NK_ERROR_PATH_TOO_LONG);
         assert(nk_library_save(&lib, path) != NK_OK);
     }
+    /* Only that game is left out. The others are shown, and the file stays as it is until its
+     * path is short enough. Failing before: no game was shown. */
+    snprintf(json, sizeof(json), "{\"schema_version\":1,\"games\":[{\"disc_id\":\"OLD00001\"},{\"disc_id\":"
+             "\"OLD00002\",\"iso_path\":\"%0*d\"},{\"disc_id\":\"OLD00003\"}]}", NK_MAX_PATH, 0);
+    library_write_text(path, json);
+    assert(nk_library_load(&lib, path) == NK_ERROR_PATH_TOO_LONG);
+    assert(lib.count == 2 && lib.left_out == 1);
+    assert(!strcmp(lib.entries[0].disc_id, "OLD00001") && !strcmp(lib.entries[1].disc_id, "OLD00003"));
+    assert(nk_library_commit_entry(&lib, &added, path) == NK_ERROR_PATH_TOO_LONG);
+    assert(nk_library_commit_remove(&lib, "OLD00001", path) == NK_ERROR_PATH_TOO_LONG);
+    assert(nk_library_save(&lib, path) == NK_ERROR_PATH_TOO_LONG);
+    assert(library_read_text(path, after, sizeof(after)) > 0 && !strcmp(after, json));
+    char *shorter = strstr(json, "000000");
+    memmove(shorter, strchr(shorter, '"'), strlen(strchr(shorter, '"')) + 1u);
+    library_write_text(path, json);
+    assert(nk_library_commit_entry(&lib, &added, path) == NK_OK);
+    assert(lib.count == 4 && lib.left_out == 0 && nk_library_save(&lib, path) == NK_OK);
     remove(path);
     remove(bak);
 }
@@ -647,24 +664,35 @@ static void test_library_incomplete_read(void) {
                            "read open", "read close"};
     library_test_path(path, sizeof(path), "read-error.json");
     snprintf(bak, sizeof(bak), "%s.bak", path);
-    library_write_text(path, primary);
-    library_write_text(bak, previous);
     for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); ++i) {
         bool read = true;
+        library_write_text(path, primary);
+        library_write_text(bak, previous);
         library_fault = steps[i];
         NkResult result = nk_library_load_read(&lib, path, &read);
         assert(!library_fault && result != NK_OK && !read && !lib.count);
         assert(nk_library_save(&lib, path) != NK_OK);
         NkGameEntry entry;
         seed_game_entry(&entry, "TEST06398", "New");
-        assert(nk_library_commit_entry(&lib, &entry, path) != NK_OK);
-        assert(library_read_text(path, after, sizeof(after)) > 0 && !strcmp(after, primary));
-        nk_library_init(&lib);
         library_fault = steps[i];
         assert(nk_library_commit_entry(&lib, &entry, path) != NK_OK && !library_fault);
-        assert(nk_library_commit_entry(&lib, &entry, path) != NK_OK);
+        assert(nk_library_save(&lib, path) != NK_OK);
         assert(library_read_text(path, after, sizeof(after)) > 0 && !strcmp(after, primary));
         assert(library_read_text(bak, after, sizeof(after)) > 0 && !strcmp(after, previous));
+        /* A commit reads the file again, so nothing is lost once it can be read.
+         * Failing before: every change was refused until the next start. */
+        assert(nk_library_commit_entry(&lib, &entry, path) == NK_OK && lib.count == 2);
+        assert(library_read_text(bak, after, sizeof(after)) > 0 && !strcmp(after, primary));
+        assert(nk_library_save(&lib, path) == NK_OK);
+        assert(nk_library_load(&lib, path) == NK_OK && lib.count == 2);
+        assert(nk_library_find_by_disc_id(&lib, "NEW00001") &&
+               nk_library_find_by_disc_id(&lib, "TEST06398"));
+        /* The same when only a change in the middle of a session met the held file. */
+        library_fault = steps[i];
+        assert(nk_library_commit_remove(&lib, "TEST06398", path) != NK_OK && !library_fault);
+        assert(lib.count == 2);
+        assert(nk_library_commit_remove(&lib, "TEST06398", path) == NK_OK && lib.count == 1);
+        assert(!strcmp(lib.entries[0].disc_id, "NEW00001"));
     }
     remove(path);
     remove(bak);

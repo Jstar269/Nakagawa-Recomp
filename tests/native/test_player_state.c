@@ -9482,7 +9482,7 @@ static void test_android_exported_file_unpacks_and_refuses(void) {
     write_binary_file(file, other, size);
     /* #6396. Recreate the disk after each rename in bundle_publish, without running its
        error handler. At startup both folders must belong to the same complete build. */
-    for (int stop = 0; stop <= 4; ++stop) {
+    for (int stop = 0; stop <= 5; ++stop) {
         char stage[NK_MAX_PATH + 80], from[NK_MAX_PATH + 160], to[NK_MAX_PATH + 160];
         char before[65], after[65];
         snprintf(stage, sizeof(stage), "%s/.unpack/0123456789abcdef", inbox);
@@ -9496,6 +9496,13 @@ static void test_android_exported_file_unpacks_and_refuses(void) {
         }
         for (int i = 0; i < stop; ++i) {
             const char *kind = i % 2 == 0 ? "title-input-identities" : "packages";
+            if (i == 4) {
+                /* Stopped in the tidy-up, with an old folder still there. Failing before: every
+                   later file was refused. */
+                snprintf(path, sizeof(path), "%s/packages", stage);
+                assert(nk_platform_remove_empty_dir(path));
+                continue;
+            }
             snprintf(from, sizeof(from), "%s/%s/TEST00042", i < 2 ? inbox : stage, kind);
             if (i < 2) snprintf(to, sizeof(to), "%s/old-%s", stage, kind);
             else snprintf(to, sizeof(to), "%s/%s/TEST00042", inbox, kind);
@@ -9517,7 +9524,7 @@ static void test_android_exported_file_unpacks_and_refuses(void) {
         nk_title_manifest_clear_android_unpack(inbox);
         assert(nk_title_manifest_inspect_inbox(inbox, "TEST00042") == NK_INBOX_READY);
         bundle_test_tree_digest(inbox, after);
-        if (stop == 4) {
+        if (stop >= 4) {
             for (int i = 0; i < 3; ++i) {
                 snprintf(path, sizeof(path), "%s/%s", inbox, changed[i].name);
                 text = read_text_file(path);
@@ -24685,6 +24692,46 @@ static void saves_test_changed_import(PlayerApp *app, const char *pick) {
     saves_test_write_sfo(param, 0u);
 }
 
+/* #6407. Write into a save once its backup is there. */
+typedef struct {
+    char backups[NK_MAX_PATH];
+    const char *path;
+    bool changed;
+} SavesLateWrite;
+
+static bool saves_test_write_late(void *context, uint64_t done, uint64_t total) {
+    SavesLateWrite *late = context;
+    (void)done; (void)total;
+    if (!late->changed && saves_test_entries_named(late->backups, "SVE02577-") == 1u) {
+        write_text_file(late->path, "late bytes");
+        late->changed = true;
+    }
+    return true;
+}
+
+/* Failing before: the save that the added one replaced was deleted with what was written to it
+   after its backup. */
+static void saves_test_late_write_is_kept(PlayerApp *app, const char *saves, const char *pick) {
+    char save[NK_MAX_PATH * 2], data[NK_MAX_PATH * 3], old[NK_MAX_PATH * 3];
+    char error[NK_MAX_PATH + 512];
+    saves_test_make_save(saves, "working save");
+    removal_test_path(save, sizeof(save), saves, "PSP", "SAVEDATA", "SVB01883DATA00");
+    removal_test_path(data, sizeof(data), save, "DATA.BIN", NULL, NULL);
+    SavesLateWrite late = {"", data, false};
+    assert(player_app_save_backup_folder(&app->games[0], late.backups, sizeof(late.backups)));
+    PlayerSavesWatch watch = {.step = saves_test_write_late, .context = &late};
+    app->saves_watch = &watch;
+    PlayerSavesResult result = player_app_add_save(app, 0, pick, true, false, "20261223-120140",
+                                                   NULL, 0u, error, sizeof(error));
+    app->saves_watch = NULL;
+    assert(late.changed && result == PLAYER_SAVES_DONE && saves_test_has_text(data, "added bytes"));
+    removal_test_path(old, sizeof(old), saves, "PSP", "SAVEDATA",
+                      ".SVB01883DATA00-replaced-20261223-120140");
+    assert(strstr(error, old));
+    removal_test_path(data, sizeof(data), old, "DATA.BIN", NULL, NULL);
+    assert(saves_test_has_text(data, "late bytes"));
+}
+
 /* #2577: a save games could not load is refused when it is added, before the question to replace
    the save of that name and before anything is copied: one a PSP encrypted (SAVEDATA_PARAMS
    0x01, 0x21 and 0x41 are its modes 1, 3 and 5, and any other value is unknown), and one whose
@@ -24802,6 +24849,9 @@ static void test_add_save_refuses_a_save_games_cannot_load(void) {
         removal_test_path(other, sizeof(other), f.saves, "PSP", "SAVEDATA", leaf);
         assert(nk_platform_dir_exists(other));
     }
+    removal_test_path(pick, sizeof(pick), native_test_get_root(), "pickE2577", "SAVEDATA",
+                      "SVB01883DATA00");
+    saves_test_late_write_is_kept(app, f.saves, pick);
     remove(app->library.library_path);
     free(app);
     printf("PASS: Add a save refuses an encrypted save and an unreadable PARAM.SFO before it "
@@ -25031,6 +25081,10 @@ static void test_saves_restore_stops_when_the_backup_finds_nothing(void) {
     assert(!kept[0] && !nk_platform_file_exists(data_bin) && saves_test_backups(app) == 1u);
     assert(saves_test_entries_named(f.saves_root, ".SVN04946-restore-") == 0u);
     assert(nk_remove_utf8(arrived) == 0);
+#if defined(_WIN32)
+    /* Failing before: a read-only mark on the empty folder stopped every restore. */
+    assert(SetFileAttributesA(f.saves, FILE_ATTRIBUTE_READONLY));
+#endif
     assert(player_app_restore_saves(app, 0, good, "20261223-100300", kept, sizeof(kept), error,
                                     sizeof(error)) == PLAYER_SAVES_DONE);
     assert(error[0] == '\0' && kept[0] == '\0');
@@ -37414,6 +37468,20 @@ static void test_unreadable_library_says_so_and_keeps_the_queue(PlayerApp *app) 
     assert(loaded != NK_OK && app->library.count == 0);
     player_app_note_library_load(app, loaded);
     assert(strcmp(app->library_notice, NK_UI_STR(ADAPTER_LIBRARY_NOT_READ)) == 0);
+    {
+        /* #6398: the notice names the long path, and the other game is there. */
+        char json[NK_MAX_PATH + 128];
+        snprintf(json, sizeof(json), "{\"schema_version\":1,\"games\":[{\"disc_id\":\"TEST55841\"},"
+                 "{\"disc_id\":\"TEST55842\",\"iso_path\":\"%0*d\"}]}", NK_MAX_PATH, 0);
+        write_text_file(path, json);
+        loaded = nk_library_load(&app->library, path);
+        assert(loaded == NK_ERROR_PATH_TOO_LONG && app->library.count == 1);
+        player_app_note_library_load(app, loaded);
+        assert(strcmp(app->library_notice, NK_UI_STR(ADAPTER_LIBRARY_PATH_TOO_LONG)) == 0);
+        write_text_file(path, "{\"games\": []}\n");
+        loaded = nk_library_load(&app->library, path);
+        player_app_note_library_load(app, loaded);
+    }
 
     write_text_file(queue_path, queued);
     assert(player_app_rebuild_queue_load(app));
@@ -54900,14 +54968,16 @@ static void test_imports_moved(void) {
     assert(nk_platform_mkdir_p(tmp));
     player_app_init(t.app);
     assert(saves_test_has_text(one, "one") && saves_test_has_text(two, "two"));
-    assert(t.app->library_notice[0]);
+    assert(strstr(t.app->library_notice, "couldn't update the library paths"));
     assert(nk_platform_remove_empty_dir(tmp));
     /* Same size and file ID, different contents. Its receipt no longer matches. */
     write_text_file(two, "bad");
     player_app_init(t.app);
-    assert(saves_test_has_text(two, "bad") && t.app->library_notice[0]);
+    assert(saves_test_has_text(two, "bad") && strstr(t.app->library_notice, "couldn't be checked"));
     assert(nk_library_load_primary(lib, NULL) == NK_OK);
     assert(strcmp(nk_library_find_by_disc_id(lib, "MOV00002")->source_image_path, two));
+    /* Failing before: the good copy wasn't found either, at this start or a later one. */
+    assert(!strcmp(nk_library_find_by_disc_id(lib, "MOV00001")->iso_path, one));
     write_text_file(two, "two");
     player_app_init(t.app);
     assert(nk_library_load_primary(lib, NULL) == NK_OK);

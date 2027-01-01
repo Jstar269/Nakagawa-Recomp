@@ -1993,6 +1993,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_SAVES_BACKUP_BEFORE_LAUNCH "Before play"
 #define NK_UI_EN_ADAPTER_SAVE_BACKUP_FAILED_FORMAT "The saves of %s couldn't be backed up before play. %s To try again, choose Back up saves on the game's Saves page."
 #define NK_UI_EN_ADAPTER_LIBRARY_NOT_READ "Your library couldn't be read, so your games aren't shown. Start Nakagawa again. If this message comes back, the library file may be damaged: add your games again."
+#define NK_UI_EN_ADAPTER_LIBRARY_PATH_TOO_LONG "A game isn't shown because the path to its files is too long, and your library can't be changed until that is fixed. Move the files to a shorter path, then correct the path in library.json."
 #define NK_UI_EN_ADAPTER_BUILD_QUEUE_AWAITS_GAMES "The build queue waits for games that aren't in your library yet."
 #define NK_UI_EN_ADAPTER_SETTINGS_NOT_SAVED "Your settings couldn't be saved, so your changes will be lost when Nakagawa closes. Free up some space, then choose Done in Settings to try again."
 #define NK_UI_EN_ADAPTER_SAVES_BACKUP_DETAIL "%s \xC2\xB7 %s"

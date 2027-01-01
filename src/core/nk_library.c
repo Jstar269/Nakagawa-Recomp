@@ -607,6 +607,8 @@ static NkResult library_parse(NkLibrary *lib, const char *buf, size_t length) {
     if (!length) return NK_ERROR_IO;
     if (memchr(buf, '\0', length)) return NK_ERROR_GENERIC;
     int count = 0;
+    int left_out = 0;
+    NkResult result = NK_OK;
     /* The schema version is mandatory; an unknown one is refused, not guessed at.
        A version below this build's would be migrated forward here one step at a
        time (none exists yet: version 1 is the first); a newer one is refused by
@@ -656,6 +658,7 @@ static NkResult library_parse(NkLibrary *lib, const char *buf, size_t length) {
         NkGameEntry entry;
         memset(&entry, 0, sizeof(entry));
         bool entry_failed = false;
+        NkResult unfit = NK_OK; /* a path this build has no room for */
 
         while (p && *p && *p != '}') {
             p = skip_whitespace(p);
@@ -685,12 +688,12 @@ static NkResult library_parse(NkLibrary *lib, const char *buf, size_t length) {
                     p = next_p;
                 } else if (strcmp(key, "iso_path") == 0) {
                     next_p = parse_string(p, entry.iso_path, sizeof(entry.iso_path), &cut);
-                    if (cut) return NK_ERROR_PATH_TOO_LONG;
+                    if (cut) unfit = NK_ERROR_PATH_TOO_LONG;
                     if (!next_p) { entry_failed = true; break; }
                     p = next_p;
                 } else if (strcmp(key, "source_image_path") == 0) {
                     next_p = parse_string(p, entry.source_image_path, sizeof(entry.source_image_path), &cut);
-                    if (cut) return NK_ERROR_PATH_TOO_LONG;
+                    if (cut) unfit = NK_ERROR_PATH_TOO_LONG;
                     if (!next_p) { entry_failed = true; break; }
                     p = next_p;
                 } else if (strcmp(key, "document_name") == 0) {
@@ -727,7 +730,7 @@ static NkResult library_parse(NkLibrary *lib, const char *buf, size_t length) {
                     p = next_p;
                 } else if (strcmp(key, "prepared_root") == 0) {
                     next_p = parse_string(p, entry.prepared_root, sizeof(entry.prepared_root), &cut);
-                    if (cut) return NK_ERROR_PATH_TOO_LONG;
+                    if (cut) unfit = NK_ERROR_PATH_TOO_LONG;
                     if (!next_p) { entry_failed = true; break; }
                     p = next_p;
                 } else if (strcmp(key, "title_id") == 0) {
@@ -736,12 +739,12 @@ static NkResult library_parse(NkLibrary *lib, const char *buf, size_t length) {
                     p = next_p;
                 } else if (strcmp(key, "boot_executable") == 0) {
                     next_p = parse_string(p, entry.boot_executable, sizeof(entry.boot_executable), &cut);
-                    if (cut) return NK_ERROR_INVALID_EXECUTABLE;
+                    if (cut) unfit = NK_ERROR_INVALID_EXECUTABLE;
                     if (!next_p) { entry_failed = true; break; }
                     p = next_p;
                 } else if (strcmp(key, "selected_executable") == 0) {
                     next_p = parse_string(p, entry.selected_executable, sizeof(entry.selected_executable), &cut);
-                    if (cut) return NK_ERROR_PATH_TOO_LONG;
+                    if (cut) unfit = NK_ERROR_PATH_TOO_LONG;
                     if (!next_p) { entry_failed = true; break; }
                     p = next_p;
                 } else if (strcmp(key, "last_played") == 0) {
@@ -845,7 +848,11 @@ static NkResult library_parse(NkLibrary *lib, const char *buf, size_t length) {
                loss permanent. Fail closed so the backup path runs. */
             return NK_ERROR_GENERIC;
         }
-        if (entry.disc_id[0] != '\0') {
+        if (unfit != NK_OK) {
+            /* A path is a key, so this game can't be shown, or written back. The others can be shown. */
+            result = unfit;
+            ++left_out;
+        } else if (entry.disc_id[0] != '\0') {
             if (lib) lib->entries[count] = entry;
             ++count;
         }
@@ -876,8 +883,11 @@ static NkResult library_parse(NkLibrary *lib, const char *buf, size_t length) {
         return NK_ERROR_GENERIC;
     }
 
-    if (lib) lib->count = count;
-    return NK_OK;
+    if (lib) {
+        lib->count = count;
+        lib->left_out = left_out;
+    }
+    return result;
 }
 
 /* Write exactly the bytes we parsed. Reopening the primary to copy it could
@@ -1011,9 +1021,11 @@ static NkResult library_load(NkLibrary *lib, const char *file_path, bool *primar
         /* Neither the primary nor the backup loaded. A failed parse can still
            have accumulated the entries it read before giving up, and those are
            not a library a caller may act on -- saving them back would write the
-           truncation to disk. Hand back an empty library with the error. */
+           truncation to disk. Hand back an empty library with the error. A file
+           that was read to its end shows all it can, and read_error keeps the
+           rest of it from being written over. */
         long newer = lib->newer_schema_version;
-        nk_library_init(lib);
+        if (!lib->left_out) nk_library_init(lib);
         snprintf(lib->library_path, sizeof(lib->library_path), "%s", target);
         if (unreadable) *primary_unreadable = true;
         if (*primary_unreadable) lib->read_error = res;
@@ -1155,7 +1167,6 @@ static NkResult library_commit(NkLibrary *lib, const NkGameEntry *entry, bool fr
                                const char *disc_id, const char *content_sha1,
                                const char *iso_path, const NkLibraryMove *moves, int move_count,
                                const char *file_path) {
-    if (lib->read_error != NK_OK) return lib->read_error;
     char target[NK_MAX_PATH];
     if (file_path) {
         if (strlen(file_path) >= sizeof(target)) return NK_ERROR_PATH_TOO_LONG;
@@ -1187,9 +1198,7 @@ static NkResult library_commit(NkLibrary *lib, const NkGameEntry *entry, bool fr
         res = library_load(disk, target, &unreadable, &was_read);
         if (res == NK_ERROR_NEWER_SCHEMA) {
             lib->newer_schema_version = disk->newer_schema_version;
-        } else if (res != NK_OK && unreadable) {
-            lib->read_error = res;
-        } else {
+        } else if (res == NK_OK || !unreadable) {
             if (res != NK_OK) {
                 /* Neither the file nor its .bak reads: nothing on disk can be kept,
                    so lib is the library, as nk_library_save would write it. */
@@ -1208,6 +1217,9 @@ static NkResult library_commit(NkLibrary *lib, const NkGameEntry *entry, bool fr
             }
             if (res == NK_OK) {
                 library_adopt(lib, disk, disc_id, content_sha1, iso_path, view, taken);
+                /* lib now has every game of the file, also when an earlier read failed. */
+                lib->read_error = NK_OK;
+                lib->left_out = 0;
             }
         }
         nk_platform_file_lock_release(&lock);
@@ -1227,7 +1239,6 @@ NkResult nk_library_commit_entry(NkLibrary *lib, const NkGameEntry *entry,
 NkResult nk_library_commit_moves(NkLibrary *lib, const NkLibraryMove *moves, int count,
                                  const char *file_path) {
     if (!lib || !moves || count <= 0) return NK_ERROR_GENERIC;
-    if (lib->read_error != NK_OK) return lib->read_error;
     if (!library_apply_moves(lib, moves, count)) return NK_ERROR_IO;
     return library_commit(lib, NULL, false, NULL, NULL, NULL, moves, count, file_path);
 }

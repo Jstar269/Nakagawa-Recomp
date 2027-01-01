@@ -7875,8 +7875,10 @@ static bool bundle_recover_entry(const char *name, bool dir, void *ctx) {
         !package_join_path(old[0], sizeof(old[0]), stage, "old-title-input-identities") ||
         !package_join_path(old[1], sizeof(old[1]), stage, "old-packages")) goto blocked;
     if (nk_platform_path_missing(old[0]) && nk_platform_path_missing(old[1])) return true;
-    if (!package_join_path(packages, sizeof(packages), stage, "packages") ||
-        package_path_is_symlink(packages) ||
+    if (!package_join_path(packages, sizeof(packages), stage, "packages")) goto blocked;
+    /* Only the tidy-up after both moves removes it, and that one was stopped. */
+    if (nk_platform_path_missing(packages)) return true;
+    if (package_path_is_symlink(packages) ||
         !nk_platform_list_dir_counted(packages, bundle_pending_disc, disc, &skipped) ||
         skipped || disc[0] == '?')
         goto blocked;

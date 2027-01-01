@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+from functools import partial
 import hashlib
 import io
 import json
@@ -367,6 +368,27 @@ class BringupLibraryTests(unittest.TestCase):
 
     def by_file(self) -> dict[str, dict]:
         return {Path(game["iso_path"]).name: game for game in self.games()}
+
+    def test_a_path_the_player_has_no_room_for_is_refused(self) -> None:
+        # The player counts UTF-8 bytes, and keeps 511 of them.
+        self.write("first.iso", RETAIL)
+        before = (self.root / "library.json").read_bytes()
+        metadata = mock.Mock(disc_id="TEST70002", title="Long", version="1.00")
+        for path, refused in (("x" * 511, False), ("x" * 512, True), ("\u00e9" * 256, True)):
+            with self.subTest(length=len(path)):
+                (self.root / "library.json").write_bytes(before)
+                add = partial(self.nk_cli._write_bringup_library_locked, self.root, Path(path), metadata,
+                              "long", "EBOOT.BIN", True, "", None)
+                if refused:
+                    with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "too long") as caught:
+                        add()
+                    # The bring-up prints the reason, not only that the import failed.
+                    self.assertIn("shorter path", self.nk_cli._bringup_import_failure(
+                        caught.exception, {})[2] or "")
+                    self.assertEqual((self.root / "library.json").read_bytes(), before)
+                else:
+                    add()
+                    self.assertEqual(len(self.games()), 2)
 
     def test_a_fan_translation_and_its_retail_disc_are_both_kept(self) -> None:
         self.write("translation.iso", MODIFIED)

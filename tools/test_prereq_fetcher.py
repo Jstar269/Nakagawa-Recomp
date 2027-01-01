@@ -4001,7 +4001,8 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                               "tests/native/store_selftest.c": ["CredDeleteW"],
                               "tests/native/store_selftest.inc": ["nk_platform_credential_read"]})
 
-    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("gcc"), "needs Linux and gcc")
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs Linux")
+    @unittest.skipUnless(shutil.which("gcc"), "TOOLCHAIN_MISSING: no gcc on PATH")
     def test_launcher_unlock_queue(self) -> None:
         """#6397: run the launcher's queue functions with the real bridge, without SDL."""
         main = (REPO_ROOT / "src/player/main.c").read_text(encoding="utf-8")
