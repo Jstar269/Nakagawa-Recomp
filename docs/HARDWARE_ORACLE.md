@@ -1028,8 +1028,8 @@ One console is one data point; see §11. These results cover only the measured c
     above infinity by bit pattern. `VFPU_CC` was not written.
   - *VTimer and alarm handler returns (#325).* A non-zero return reschedules relative to the
     *scheduled* time, not the call time. A 20000 us return gave scheduled times of 10000, 30000 and
-    so on to 110000 us, with calls 13 to 22 us late and no accumulated drift. Returns below 100 us
-    are raised to 100 us: a return of 1 gave scheduled steps of 100 us, though the calls land about
+    so on to 110000 us, with calls 13 to 22 us late and no accumulated drift. Non-zero returns below
+    100 us are raised to 100 us: a return of 1 gave scheduled steps of 100 us, though the calls land about
     212 us apart. Mixed returns (5000, 30000, 1000) follow the same rule. Alarms behave the same,
     each call about 55 us after its scheduled time. A return of 0 stops the series, and no further
     call came within 150 ms.
@@ -4650,8 +4650,9 @@ One console is one data point; see §11. These results cover only the measured c
   owes the scheduled points it missed (`test_alarm_rearm_counts_from_the_scheduled_time` in
   `tests/native/sched_selftest.c`). Alarm call times cannot show whether a return below 100 us is raised to
   100 us, because consecutive calls land about 215 us apart, so the runtime uses the return as returned.
-  VTimer handlers (`src/rt/hle_kernel_time.c`) reschedule from the scheduled time; a return below 100 us
-  reschedules 100 us on (`test_vtimer_handler_return_below_100us_reschedules_100us_on` in
+  VTimer handlers (`vtimer_service_one` in `src/rt/hle.c`) reschedule from the scheduled time: a return of 1 to
+  99 us counts as 100 us, and a return of 0 takes the handler off the timer
+  (`test_vtimer_handler_return_below_100us_reschedules_100us_on` in
   `tests/native/hle_thread_selftest.c`). The VBLANK cells match the scheduler's model (one coalesced episode per
   masked window, VCOUNT frozen while masked). For the LLE CPU, `SR_INTC_PSP_CPU_IP_BIT` in
   `src/rt/cpu_lle.h` records IP2 as the controller's line, and

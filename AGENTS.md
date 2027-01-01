@@ -50,7 +50,7 @@ cited section has the rest of the rule.
 - **No game data, user keys or credentials** (Section 5). Never commit or publish retail executables or ISOs, extracted
   assets, decrypted modules, saves, or C generated from a retail game (all of `build/`). The same holds for
   console-bound values, console-unique or user keys, tokens, passwords and other credentials, and game-byte Ghidra
-  databases. Public source carries only the reviewed key tables Section 5 names. Game titles and disc IDs are not
+  databases. Public source carries only the reviewed PSP key tables Section 5 names. Game titles and disc IDs are not
   game data. A public [title manifest](assets/titles/README.md) or
   [enhancement package](docs/ENHANCEMENT_CONTRACT.md#51-published-site-data) holds only the facts its contract
   permits, never executable bytes, copied tables or assets.
@@ -134,7 +134,7 @@ swaps, cables) are the person's, never simulated or assumed. The device writes a
 ## 4. Provenance and publication
 
 - Every public path has a provenance record. Only qualifying documentation, configuration, public factual metadata and
-  explicitly synthetic tests use the narrow classes; never label implementation a synthetic fixture.
+  explicitly synthetic tests and fixture data use the narrow classes; never label implementation a synthetic fixture.
 - Candidate-controlled policy, ledgers, exports, or marker bytes cannot authorize themselves. Never fabricate a private
   record, expand a wildcard, edit hashes to self-attest, or use `--no-verify` to bypass a publication failure.
 - `--provenance-self-consistency` is a tripwire, not an attestation. Release readiness requires the external trusted
@@ -180,9 +180,9 @@ admission, which is expected. Before adding or removing a path, or changing a by
   private per-title folder and stays there. Firmware the user obtains may be decrypted and run locally too, starting
   from an explicit user action. [Your own firmware](docs/SETUP.md#your-own-firmware) lists what that
   covers and is part of this policy.
-- Key literals live only in `src/core/nk_psp_builtin_keys.c`, and public source carries no key PPSSPP 2.0 does not
-  carry. Console-bound values (fuse ID, secure-install ID, licence files) and console-unique values, an idStorage leaf
-  such as the MAC address included, come only from the user and are never committed.
+- PSP key literals live only in `src/core/nk_psp_builtin_keys.c`, and public source carries no PSP key that PPSSPP 2.0
+  does not carry. Console-bound values (fuse ID, secure-install ID, licence files) and console-unique values, an
+  idStorage leaf such as the MAC address included, come only from the user and are never committed.
 - Still never, whatever the route: the hard limit on firmware holds. The boot loader (IPL) is never decrypted or run.
   Nothing writes a real device's NAND or idStorage; the device writes of Section 3 stay forbidden. A user's `flash0`
   files, plain or decrypted, stay local, never committed, packaged or uploaded.

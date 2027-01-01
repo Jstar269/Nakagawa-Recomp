@@ -2361,12 +2361,19 @@ class TestContributorRules(unittest.TestCase):
                         f".pre-commit-config.yaml: {entry}\n{path}: {warning}")
             self.assertRegex(entry, r"(?m)^ +verbose: true$", evidence)
             self.assertIn("stages: [pre-commit, pre-push]", entry, evidence)
-            count = {2: "two", 3: "three", 4: "four"}[len(paths)]
+            count = ("no", "one", "two", "three", "four", "five", "six")[len(paths)]
             self.assertIn(f"the {count} hooks that do so run verbose", claim, evidence)
             self.assertIn("local commit and push hooks let the commit and the push go ahead", claim, evidence)
             self.assertTrue(warning, evidence)
             self.assertEqual(re.findall(r"as an? `([A-Z_]+)` warning", guide), warning, evidence)
             self.assertEqual(re.findall(r"print an? `(\w+)` warning", claim), warning, evidence)
+        # Not every new file gets the warning: a font, for example, still stops the commit.
+        self.assertIn("whose only findings are about admission", claim)
+        self.assertRegex(claim, r"Every other finding, a high-risk path .* still stop")
+        text = " ".join((ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8").split())
+        for sentence in re.split(r"(?<=[.;]) ", text):
+            if "`ADMISSION_PENDING`" in sentence:
+                self.assertIn("eligible new", sentence, "CONTRIBUTING.md promises the warning to every new file")
 
     def test_before_push_and_hosted_checks(self) -> None:
         policy = " ".join(self.section("AGENTS.md", "## 9. Validation", "- A publication").split())
@@ -2388,6 +2395,14 @@ class TestContributorRules(unittest.TestCase):
                       evidence)
         self.assertEqual({gate for gate, name in words.items() if name in listed}, gates, evidence)
         self.assertCountEqual(re.findall(r"`(\w+)`", hosted), needs[0].split(", "), evidence)
+        # The table says the same: what only GitHub can run stands after "On the published head:".
+        table = self.section("CONTRIBUTING.md", "### The full gates", "The whole Python suite")
+        order = " ".join(table.partition("#9-validation-and-gate-routing)")[2].partition("| Changed surface")[0].split())
+        self.assertRegex(order, r"local focused gates .* before the push, and the hosted ones .* on the published head")
+        rows = [row for row in table.splitlines() if row.startswith("|") and "hosted" in row]
+        self.assertTrue(rows, table)
+        for row in rows:
+            self.assertNotIn("hosted", row.partition("On the published head:")[0], "asked for before the push")
 
     def test_main_smoke(self) -> None:
         from tools import ci_paths
@@ -2397,21 +2412,26 @@ class TestContributorRules(unittest.TestCase):
         workflow = ".github/workflows/ci.yml"
         native = self.section(workflow, "\n  native_tools:", "\n  linux_gcc")
         hygiene = self.section(workflow, "\n  hygiene:", "\n  public_export:")
-        words = {"workflow_dispatch": "manual", "schedule": "nightly", "merge_group": "merge-group"}
-        events = {words.get(event, event) for event in ci_paths.FULL_MATRIX_EVENTS | {"pull_request"}
-                  if ci_paths.classify(["README.md"], event_name=event)["run_main_smoke"] == "true"}
+        words = {"workflow_dispatch": "manual", "schedule": "nightly", "merge_group": "merge-group",
+                 "push": "push to `main`", "pull_request": "pull requests"}
+        self.assertEqual(ci_paths.FULL_MATRIX_EVENTS, words.keys() - {"push", "pull_request"})
+        sentences = re.split(r"(?<=\.) ", row.partition("| ")[2].partition(" |")[0])
         with patch.dict(os.environ, GITHUB_REF="refs/heads/main"):
-            if ci_paths.classify(["README.md"], event_name="push")["run_main_smoke"] == "true":
-                events.add("pushes to `main`")
-        evidence = f"CONTRIBUTING.md: {row}\ntools/ci_paths.py run_main_smoke: {events}"
-        listed = row.partition("gap check, on ")[2].partition(" runs.")[0]
-        self.assertCountEqual(re.split(r" and on |, | and ", listed), events, evidence)
+            for event, word in words.items():
+                flags = ci_paths.classify(["README.md"], event_name=event)
+                core = flags["run_native"] == flags["allow_substantive"] == "true"
+                place = "skipped" if flags["run_main_smoke"] == "false" else "`core`" if core else "This job"
+                said = [sentence for sentence in (*sentences, summary) if word in sentence]
+                evidence = f"tools/ci_paths.py: {event} runs the main smoke in: {place}\nCONTRIBUTING.md: {said}"
+                self.assertTrue(any(place in sentence for sentence in said), evidence)
+                # No sentence may put a run that starts the native gates into this job as well.
+                self.assertTrue(event == "push" or all(place in sentence for sentence in said), evidence)
         guard = " ".join(native.partition("needs.classify.result == 'success' &&")[2].partition("}}")[0].split())
         commands = re.findall(r"`(python tools/[^`]+)`", row)
-        part = re.findall(r"When the native gates run, their `(\w+)` part runs the same commands instead", row)
+        part = re.findall(r"their `(\w+)` part runs the same commands instead", row)
         smoke = [step for step in hygiene.split("\n      - name: ") if "outputs.run_main_smoke ==" in step]
         runs = re.findall(r"^        run: (.+)$", "\n".join(smoke), re.M)
-        evidence += f"\n{workflow} hygiene: {runs}, native_tools: {guard}"
+        evidence = f"CONTRIBUTING.md: {row}\n{workflow} hygiene: {runs}, native_tools: {guard}"
         self.assertTrue(commands and guard and part, evidence)
         self.assertIn("the main smoke when it runs here", summary, f"{evidence}\n{summary}")
         self.assertCountEqual(commands, runs, evidence)
@@ -2427,6 +2447,8 @@ class TestContributorRules(unittest.TestCase):
     def test_network_in_tests(self) -> None:
         policy = self.section("AGENTS.md", "**No network use**", "(Section 5)")
         review = self.section(".github/REVIEW.md", "#isolation)).", "(`AGENTS.md` hard limits)")
+        checklist = self.section("docs/SETUP.md", "#### Adding an opt-in host or feature", "\n### ")
+        binding = " ".join(" ".join(item.split()) for item in checklist.split("\n- ") if item.startswith("Tests "))
         fixture = self.section("tools/test_prereq_fetcher.py", "class TestPrerequisiteFetcher", "    def test_")
         server = re.findall(r'self.server = ThreadingHTTPServer\(\("([^"]+)", 0\)', fixture)
         client = re.findall(r'"url": f"http://([^:]+):{self.server.server_port}', fixture)
@@ -2442,19 +2464,51 @@ class TestContributorRules(unittest.TestCase):
         self.assertTrue(loopback, evidence)
         self.assertRegex(" ".join(review.split()), r"^No test contacts an external service: .*or a loopback server "
                          r"of its own$", evidence)
+        # The checklist binds a network change, so it must allow the same servers.
+        self.assertIn("no external service", binding, evidence)
+        self.assertIn("their own loopback servers", binding, evidence)
+
+    def test_private_workspace_covers_both_limits(self) -> None:
+        limits = [" ".join(item.split()) for item in
+                  self.section("AGENTS.md", "### Hard limits", "\n## ").split("\n- ")[1:]]
+        game_data, captures, workspace = limits[:3]
+        self.assertIn("credentials", game_data)
+        self.assertIn("private captures", captures)
+        self.assertRegex(workspace, r"^Everything the two limits above prohibit stays in a private workspace")
+        usage = " ".join(self.section("docs/AI_USAGE.md", "## Information boundaries", "\n- Keep").split())
+        self.assertRegex(usage, r"Nothing the first two \[hard limits\]\S+ prohibit \(.*\bcredentials\b")
+
+    def test_reviewers_accept_a_newer_claim_from_main(self) -> None:
+        # tools/test_contrib_refresh.py checks that a refresh picks such a claim up.
+        rule = " ".join(self.section(".github/REVIEW.md", "## Do not flag", "\n- New ").split())
+        accepted, _, flagged = rule.partition(" Flag a ledger ")
+        self.assertIn("a newer claim from `main`", accepted)
+        self.assertRegex(flagged, r"^change that none of these explains")
+
+    def test_every_class_a_file_gets_without_a_record_is_named(self) -> None:
+        from tools import provenance_ledger as ledger
+
+        names = {"docs/SETUP.md": "documentation", ".markdownlint-cli2.jsonc": "configuration",
+                 "assets/titles/hst-ucus98701.json": "public factual metadata",
+                 "tools/test_lint_docs.py": "tests", "tests/fixtures/data.json": "fixture data"}
+        classes = {ledger._class_for(path, None)[0] for path in names}
+        self.assertEqual(classes, ledger.DETERMINISTIC_REFRESH_CLASSES - {"reviewed_other"})
+        claim = " ".join(self.section("AGENTS.md", "- Every public path has a provenance record.", "\n- ").split())
+        for path, name in names.items():
+            self.assertRegex(claim, rf"Only .*\b{name}\b.* use the narrow classes", path)
 
     def test_interpreter_floor(self) -> None:
         contract = self.section("docs/ARCHITECTURE.md", "## Current execution contract", "\n## ")
         source = (ROOT / "src/rt/guest_interp.c").read_text(encoding="utf-8")
-        # The fetch and decode helpers end with the result for an instruction they refuse.
-        functions = re.findall(r"^static SrGuestInterpResult (\w+)\((.*?)\n}", source, re.M | re.S)
-        stops = [(name, result) for name, body in functions
-                 for result in re.findall(r"(SR_GUEST_INTERP_\w+);$", body)]
-        rows = [(name, result) for result, name in re.findall(r"`(SR_GUEST_INTERP_\w+)`\s+\(`(\w+)`\)", contract)]
+        functions = dict(re.findall(r"^static SrGuestInterpResult (\w+)\((.*?)\n}", source, re.M | re.S))
+        fetch = set(re.findall(r"SR_GUEST_INTERP_\w+", functions["fetch_instruction"])) - {"SR_GUEST_INTERP_AOT_HANDOFF"}
         rule = " ".join(" ".join(item.split()) for item in contract.split("\n- ") if "interpreter floor" in item.lower())
-        evidence = f"docs/ARCHITECTURE.md: {rule} {rows}\nsrc/rt/guest_interp.c: {stops}"
-        self.assertTrue(stops, evidence)
-        self.assertCountEqual(rows, stops, evidence)
+        said, _, rest = rule.partition("`fetch_instruction`")[2].partition("`execute_noncontrol`")
+        evidence = f"docs/ARCHITECTURE.md: {rule}\nsrc/rt/guest_interp.c fetch_instruction refuses with: {fetch}"
+        # Every way a fetch is refused, so the page cannot promise one reason for all of them.
+        self.assertEqual(set(re.findall(r"`(SR_GUEST_INTERP_\w+)`", said)), fetch, evidence)
+        self.assertTrue(functions["execute_noncontrol"].endswith("return SR_GUEST_INTERP_UNSUPPORTED;"), evidence)
+        self.assertRegex(rest, r"^ ends an instruction without a supported form with `SR_GUEST_INTERP_UNSUPPORTED`", evidence)
         self.assertIn("only analyzer-owned spans run", rule, evidence)
         self.assertRegex(rule, r"Do not broaden the interpreter floor without .*new execution contract "
                          r"and adding a test", evidence)

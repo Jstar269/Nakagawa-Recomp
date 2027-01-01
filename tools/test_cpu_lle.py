@@ -152,6 +152,7 @@ PYTHON_LINK_AUDIT_ONLY = frozenset({
     "test_build_system_parity.py",  # reads compile commands; compiles a small rounding program alone
     "test_dispatch_c.py",           # compiles tests/native/dispatch_selftest.c alone
     "test_domain_mode.py",          # audits Makefile recipes; compiles a generated import stub alone
+    "test_lint_docs.py",            # reads guest_interp.c as text; compiles src/core/ units its guide names
     "test_title_runtime_config.py", # audits Makefile recipes; compiles title_config.c alone
     "test_trace_window_probe.py",   # reads guest_interp.c as text; compiles flight_recorder.c alone
 })

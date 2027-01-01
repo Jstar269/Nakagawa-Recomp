@@ -158,7 +158,9 @@ record of its own is a removed public path, which a maintainer withdraws. Say in
 change, who wrote it.
 
 The rule judges such a test again at every head. If a later change names it from a tool, or otherwise makes the
-rule refuse it, the attestation reports `TEST_RULE_REFUSED`: either that change goes, or the test needs a record.
+rule refuse the unchanged test, the attestation reports `TEST_RULE_REFUSED`: either that change goes, or the test
+needs a record. If an edit of the test itself makes the rule refuse it, the attestation reports
+`TRUSTED_PATH_MISSING`, as for a new test the rule refuses: change that edit, or the test needs a record.
 
 Anything the rule does not cover keeps the per-path route below: native C tests, a test inherited from or ported
 from another project (it keeps that project's notices, so the rule refuses it), test data under `tests/fixtures/`,
@@ -217,8 +219,10 @@ have unstaged edits (run `git add`); `TRUSTED_BASE_REQUIRED` means the revision 
 found, and `TRUSTED_BASELINE_MISSING` that it has no common ancestor with your head (run `git fetch origin`, then the
 script without `--base`); `CANDIDATE_TREE_INVALID` means the staged tree could not be
 read; `LEDGER_INVALID` means the staged ledger or the base tip's failed validation, and `BASE_LEDGER_INVALID` that the
-common ancestor's ledger can't be read as a valid one; `GENERATED_LEDGER_INVALID` means the regenerated ledger failed
-the public ledger's own validator, which is a bug in the tool rather than in your change, so report it;
+common ancestor's ledger can't be read (damaged JSON or a malformed entry); `GENERATED_LEDGER_INVALID` means the
+public ledger's own validator refused the common ancestor's ledger or the regenerated one. Read the message after the
+code first: it says what is wrong and, in most cases, for which path. A fault in the ancestor's ledger is the
+maintainer's to repair; report a bug in the tool only when that ledger is sound;
 `CANDIDATE_POLICY_MISSING`, `CANDIDATE_POLICY_INVALID`, `BASE_POLICY_MISSING` and `BASE_POLICY_INVALID` mean
 `assets/public_source_profile.json` is absent or unreadable in your tree or in the base, so restore it. Exit codes: 0
 refreshed (or `--check` reported), 1 refused, 2 the verifier rejected an input, 3 the refreshed
@@ -228,8 +232,9 @@ files could not be staged.
 `TRUSTED_PATH_MISSING`, `TRUSTED_PATH_UNQUALIFIED`, or a new path the publication scope has not
 admitted yet, the job summary says so in its heading, `Provenance: a maintainer admits N new
 file(s) -- nothing for you to do`. That is the gate's real answer, not a reprieve — the check still fails
-closed until the admission lands. The same heading also covers a test the class rule no longer admits
-(`TEST_RULE_REFUSED`: either the change that made the rule refuse it goes, or it needs a record). Any other finding
+closed until the admission lands. The same heading also covers an existing test the class rule no longer admits:
+`TRUSTED_PATH_MISSING` when your edit of the test caused that, `TEST_RULE_REFUSED` when another change did. Either
+that change goes, or the test needs a record. Any other finding
 (`CONTENT_MISMATCH`, `CLAIM_UNBACKED`, `EXPORT_FIELD_MISMATCH`, a policy or CI finding) is about your change and is
 yours to fix, except the two `VENDORED_ROW` findings below. The summary distinguishes the two so a new file never
 reads as a mistake you made.
@@ -266,7 +271,7 @@ follow the tiers in [Quick and full checks](docs/CI.md#quick-and-full-checks).
 | CodeQL | The static security scan. It runs when a maintainer batches or dispatches the pull request; until then GitHub shows it as expected and waiting | Nothing while it waits: that is not a failure. When it reports, read the finding; ask if unsure |
 | Public export audit | When the change touches the publication controls, or every area runs: the publication gates and the public-safe export candidate, which must fail closed without the trusted ledger and leave nothing at the requested path | Read the failing step in the job log. A provenance finding in the publication audit (a missing or unresolved claim) stops the job before the candidate audit, so the step then says it failed for a reason other than the named fail-closed candidate audit; fix that finding first |
 | Guest fixtures built from source | When the Python, Windows or installer gates run: the profile-zero fixture built from source and checked against its digests, its HLE import gate, Nakagawa Font Copy, and the homebrew fixtures the Windows homebrew part runs | Read the failing step in the job log |
-| Main smoke steps of Hygiene and security | The compact import and publication smoke (`tools/import_audit_gate.py`) and the provenance record gap check, on pushes to `main` and on manual, nightly and merge-group runs. When the native gates run, their `core` part runs the same commands instead. On pull requests these steps are skipped | Run `python tools/import_audit_gate.py` and `python tools/provenance_record_gap.py --check` |
+| Main smoke steps of Hygiene and security | The compact import and publication smoke (`tools/import_audit_gate.py`) and the provenance record gap check. This job runs them only on a push to `main` that does not start the native gates. When the native gates run after a push to `main`, and on every manual, nightly and merge-group run, their `core` part runs the same commands instead. On pull requests these steps are skipped | Run `python tools/import_audit_gate.py` and `python tools/provenance_record_gap.py --check` |
 | Android launcher build | When the native gates run: the Android launcher builds into an APK with Gradle and the pinned NDK, and the APK carries its native libraries | Read the failing step in the log; [`docs/ANDROID_DEVELOPMENT.md`](docs/ANDROID_DEVELOPMENT.md) has the local build |
 | C coverage (informational), Upload coverage to Codecov (informational) | Coverage measurement only: the upload sends the Python tooling gates' coverage to Codecov when they ran; C coverage runs only nightly and on a manual run, so a pull request shows it skipped. Neither is required, and an upload failure or a Codecov outage never fails a gate | Nothing in your change to fix ([Coverage](docs/CI.md#coverage)) |
 | Static analysis (informational) | On a manual run only, so a pull request shows it skipped: cppcheck and a small set of clang-tidy's checks read the project's own C sources and list what they find. Not required | Nothing in your change to fix ([Static analysis on request](docs/CI.md#static-analysis-on-request)) |
@@ -276,7 +281,7 @@ follow the tiers in [Quick and full checks](docs/CI.md#quick-and-full-checks).
 | Quick Linux C compile, Quick Python tests (selected), Quick player UI tests | On a quick run only, each when your changed paths route it: every CMake target built with the strict Linux flags (the default and the Release configuration) after a C, C++ or CMake change; a time-limited selection of Python tests and tree readers; the player UI tests after a change under `src/player/` or `src/ui/`, to their tests or to a document a native test reads. The full checks run the same commands again before landing ([Early gates](docs/CI.md#early-gates)) | Run the command the failing step shows; for the Python job, `python -m unittest tools.<module>` |
 | CI quick checks | The aggregate of the quick checks, the routed quick jobs above included | Fix the failing job it names |
 | CI required | The aggregate of the full checks; skipped on a quick run | Fix the failing job it names |
-| Trusted CI verdict | The status the `main` ruleset requires: the default branch's copy of the verdict checks that each job your change routes ran once at your exact head and passed, and refuses a change to a workflow, an action or a CI tool until a maintainer approves it | Fix the job it names; a CI change waits for the maintainer ([Trusted CI verdict](docs/CI.md#trusted-ci-verdict)) |
+| Trusted CI verdict | The status the `main` ruleset requires. The default branch's copy of the verdict checks that `CI required`, `Hygiene and security`, `OSV Vulnerability Scan`, `dependency-review` and `Trusted provenance attestation` each ran once at your exact head, from the workflow that should run them, and passed. `CI required` stands for the full checks your change routes; a job marked informational does not count. The verdict also refuses a change to a workflow, an action or a CI tool until a maintainer approves it | Fix the job it names; a CI change waits for the maintainer ([Trusted CI verdict](docs/CI.md#trusted-ci-verdict)) |
 
 Automated reviewers' comments are advisory, but every review thread must be resolved before a merge (the branch
 ruleset requires it).
@@ -662,8 +667,10 @@ maintainer then runs the
 [trusted refresh](docs/PUBLICATION_READINESS.md#step-by-step-a-pull-request-that-adds-a-public-path)
 on the pull request branch and commits what it stages. The **Trusted provenance
 attestation** and **Hygiene and security** checks stay red until the admission, which is expected: a pull request
-that is otherwise green with only these two red is ready for review. Edits to existing files need no admission. Until
-the admission, the local commit and push hooks let the commit and the push go ahead and print an `ADMISSION_PENDING`
+that is otherwise green with only these two red is ready for review. An edit of an existing file needs no admission
+as long as the record or class rule behind its claim still covers it. A byte-identical import (above) and a test its
+[class rule](#new-test-files) no longer admits are the usual exceptions. Until the admission, the local commit
+and push hooks let the commit and the push go ahead and print an `ADMISSION_PENDING`
 warning for each eligible new path whose only findings are about admission (the three hooks that do so run verbose, so
 pre-commit shows their output on every run). Every other finding, a high-risk path such as a font and an unreadable base
 still stop them. Hosted CI switches this off and still fails a new file until the admission

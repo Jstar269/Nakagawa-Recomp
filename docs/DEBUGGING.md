@@ -2290,8 +2290,9 @@ lists every piece of state, where it is and what happens to it.
 `tests/native/nkstate_selftest.c` (`mingw32-make nkstate-selftest`) saves its synthetic decoder at
 frame 12, plays on to frame 24, loads the state in a fresh process and plays on again: both end in
 the uninterrupted run's state with the same checkpoint stream, a load and a second save chain, and
-each refusal above is named. `display-smoke-run` does the same on the display-smoke guest in the
-full runtime (`generate.py savestate`).
+the `SAVESTATE_` and `LOADSTATE_` refusals it provokes are named. It is built without
+`src/rt/state_direct.c`, so it says nothing about direct states: `display-smoke-direct-state` above
+tests those. `display-smoke-run` does both on the display-smoke guests in the full runtime.
 
 #### Running on a disposable Memory Stick
 

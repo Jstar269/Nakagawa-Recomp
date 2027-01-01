@@ -190,12 +190,19 @@ People who sent changes to Nakagawa Recomp:
 - **lasscat** — the groundwork for macOS ([#5315](https://github.com/Jstar269/nakagawa-recomp/pull/5315),
   [#5316](https://github.com/Jstar269/nakagawa-recomp/pull/5316),
   [#5317](https://github.com/Jstar269/nakagawa-recomp/pull/5317)) and the start and end calls of the MP4 library
-  ([#5322](https://github.com/Jstar269/nakagawa-recomp/pull/5322)).
+  ([#5322](https://github.com/Jstar269/nakagawa-recomp/pull/5322)). They also found first that games built on Linux
+  had no fonts ([#5321](https://github.com/Jstar269/nakagawa-recomp/pull/5321)); the repair is
+  [#5517](https://github.com/Jstar269/nakagawa-recomp/pull/5517).
 - **FractalEngineer** — immediate-mode drawing and the first steps for games without a profile
   ([#1757](https://github.com/Jstar269/nakagawa-recomp/pull/1757)).
+- **Nitjsefnie** — the on-screen keyboard functions that return the state codes measured on a PSP
+  ([#1215](https://github.com/Jstar269/nakagawa-recomp/pull/1215)); their commits are part of
+  [#1219](https://github.com/Jstar269/nakagawa-recomp/pull/1219).
 - **Apurvbkt** — documentation ([#1162](https://github.com/Jstar269/nakagawa-recomp/pull/1162),
   [#1212](https://github.com/Jstar269/nakagawa-recomp/pull/1212)).
-- **gufernandess** — the Windows build with CMake ([#869](https://github.com/Jstar269/nakagawa-recomp/pull/869)).
+- **gufernandess** — the Windows build with CMake ([#869](https://github.com/Jstar269/nakagawa-recomp/pull/869)) and
+  the first FFmpeg movie decoder ([#888](https://github.com/Jstar269/nakagawa-recomp/pull/888)), from which
+  [#1087](https://github.com/Jstar269/nakagawa-recomp/pull/1087) grew.
 
 ## Project UI fonts
 

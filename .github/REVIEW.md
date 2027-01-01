@@ -8,7 +8,7 @@ runtime, an interpreter floor, and HLE, moving toward low-level emulation.
 
 - **Private/public boundary:** reject game binaries/assets, firmware, decrypted modules,
   keys, saves, captures, traces, private addresses or paths in any file, test, document,
-  log, or CI artifact. The only exceptions are the ones `AGENTS.md` names: the reviewed key tables in
+  log, or CI artifact. The only exceptions are the ones `AGENTS.md` names: the reviewed PSP key tables in
   `src/core/nk_psp_builtin_keys.c` and curated presentation media (section 5), and the facts that the contract of a
   title manifest or an enhancement package permits (hard limits).
 - **ABI and transfer safety:** `src/rt/recomp.h` `CpuState` is load-bearing. A layout
@@ -124,9 +124,10 @@ Authors, human or agent, check these before requesting review; reviewers flag th
   only when a change routes Python.
 - **New public paths.** A contributor lists each new file and where it came from in the pull request and, unless a
   class rule covers it, leaves the admission to the maintainer; **Trusted provenance attestation** and **Hygiene and security** stay red until then
-  ([admission](../CONTRIBUTING.md#what-admission-means-for-your-pull-request)). The maintainer's agents put the
-  private admission and policy delta on the private authority repository's `main` before the hosted attestation
-  runs ([step by step](../docs/PUBLICATION_READINESS.md#step-by-step-a-pull-request-that-adds-a-public-path)). A
+  ([admission](../CONTRIBUTING.md#what-admission-means-for-your-pull-request)). The branch may be
+  pushed before that. The maintainer's agents put the private admission and policy delta on the private authority
+  repository's `main` before the attestation run that has to pass
+  ([step by step](../docs/PUBLICATION_READINESS.md#step-by-step-a-pull-request-that-adds-a-public-path)). A
   test the trusted [test-file class rule](../docs/PUBLICATION_READINESS.md#the-test-file-class-rule) covers needs
   neither, a page the
   [documentation class rule](../docs/PUBLICATION_READINESS.md#the-documentation-class-rule) covers needs no delta, and

@@ -135,6 +135,8 @@ const LoveAllCredit g_love_all_credits[] = {
      NULL},
     {LOVE_ALL_ENTRY, "FractalEngineer",
      NULL},
+    {LOVE_ALL_ENTRY, "Nitjsefnie",
+     NULL},
     {LOVE_ALL_ENTRY, "Apurvbkt",
      NULL},
     {LOVE_ALL_ENTRY, "gufernandess",

@@ -548,8 +548,9 @@ check from a run that is not a pull-request run is a `FOREIGN_PRODUCER` finding 
 quick-green head, so
 `gh pr checks --watch` does not return; watch the run instead (`gh run watch <run-id>`).
 
-**Turning it off.** Delete `NK_CI_TIERS` or set it to anything but `on`: the next push of every
-non-Draft pull request runs the full checks again.
+**Turning it off.** Delete `NK_CI_TIERS` or set it to another word, such as `off`: the next push of every
+non-Draft pull request runs the full checks again. Capitals and spaces around the word do not matter, so `ON`
+followed by a space is still `on` (`ci_tiers_on` in `tools/ci_paths.py`).
 
 #### Draft pull requests
 

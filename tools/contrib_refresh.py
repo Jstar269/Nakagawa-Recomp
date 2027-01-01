@@ -71,8 +71,8 @@ Usage-level refusals are separate and also fatal: ``CANDIDATE_INDEX_STALE`` (the
 index has unstaged edits, so it is not the candidate the audit reads),
 ``TRUSTED_BASE_REQUIRED`` / ``TRUSTED_BASELINE_MISSING`` (the base or common ancestor cannot be resolved),
 ``CANDIDATE_TREE_INVALID`` (the staged tree is unreadable) and
-``GENERATED_LEDGER_INVALID`` (the regenerated ledger fails the public ledger's own
-validator, which would be a bug here rather than a bad change). Exit codes: 0 refreshed
+``GENERATED_LEDGER_INVALID`` (the public ledger's own validator refuses the common
+ancestor's ledger or the regenerated one; the detail says which fault). Exit codes: 0 refreshed
 or reported under ``--check``, 1 refused with a named code, 2 the verifier rejected an
 input, 3 the refreshed files could not be staged. Anything else is an unexpected failure
 and is reported as the traceback it is.
