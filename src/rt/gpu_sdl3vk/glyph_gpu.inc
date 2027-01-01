@@ -35,16 +35,11 @@
 
 #define GL_MAX_TILES 768
 #define GL_IDX 2048u   /* a power of two, more than GL_MAX_TILES */
-/* NO_MEMORY: the tile itself got none. NO_IMAGE: the page's image got none. Both are tried again (gl_try_again). */
-enum { GL_TILE_VALID = 1, GL_TILE_REFUSED, GL_TILE_STALE, GL_TILE_NO_MEMORY, GL_TILE_NO_IMAGE };
-
-/* When what got no memory is tried again: `rest` presents after the try at present `since`. */
-typedef struct GlWait { uint32_t since; uint16_t rest; } GlWait;
+enum { GL_TILE_VALID = 1, GL_TILE_REFUSED, GL_TILE_STALE };
 
 typedef struct GlTile {
     uint16_t x, y, w, h;      /* the rectangle, in texels of the page */
     uint8_t state, verdict;   /* GL_TILE_*, NkGlyphVerdict */
-    GlWait wait;              /* the tile's own; while it waits for the page's image, the page's counts */
     uint64_t rect_hash;       /* of the page's texels in the rectangle when it was checked */
     uint64_t entry_gen;      /* the entry content (generation) it was checked against */
 } GlTile;
@@ -55,7 +50,6 @@ typedef struct GlSet {
     int factor;
     uint64_t bytes;           /* budget the image holds; the image handles stay null until a tile passes */
     uint64_t synced_gen;     /* the entry content every tile was last compared with */
-    GlWait wait;             /* the image's, after Vulkan refused it */
     int n;
     GlTile t[GL_MAX_TILES];
     uint16_t idx[GL_IDX];     /* open-addressed table of tile numbers + 1 */
@@ -139,38 +133,6 @@ static void gl_image_free(GlSet *g) {
     g->bytes = 0;
 }
 
-/* What got no memory is tried again beside the new and changed text, never in its place: each of the two has
- * NK_GLYPH_PER_PRESENT places in a present. Every rectangle and every page's image waits for itself: GL_REST_FIRST
- * presents after a try that failed, and twice as long after each further one, up to GL_REST_MOST. So what never gets
- * memory is soon tried seldom, and no failure of one makes another wait longer. */
-#define GL_REST_FIRST 8
-#define GL_REST_MOST 64
-static uint64_t s_gl_present = UINT64_MAX;
-static int s_gl_ops, s_gl_retries;
-
-static void gl_next_present(void) {
-    const uint64_t now = xs_now();
-    if (s_gl_present == now) return;
-    s_gl_present = now;
-    s_gl_ops = s_gl_retries = 0;
-}
-
-static void gl_wait(GlWait *w) {
-    w->since = (uint32_t)s_gl_present;
-    w->rest = (uint16_t)(!w->rest ? GL_REST_FIRST : w->rest < GL_REST_MOST ? w->rest * 2 : GL_REST_MOST);
-}
-
-/* The count of presents wraps at 32 bits on Windows, and so does this difference. */
-static int gl_rested(const GlWait *w) { return (uint32_t)s_gl_present - w->since >= w->rest; }
-
-/* A tile got no memory: `state` says whether for itself or for the page's image. */
-static void gl_no_memory(GlTile *t, uint8_t state) {
-    t->state = state;
-    t->verdict = (uint8_t)NK_GLYPH_REFUSE_MEMORY;
-    if (state == GL_TILE_NO_MEMORY) gl_wait(&t->wait);
-    s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY]++;
-}
-
 /* Free an entry's glyph image and tiles and give back its budget. The caller has drained every
  * command that could reference them (eviction, shutdown). */
 static void tex_gl_free(TexEnt *e) {
@@ -181,13 +143,6 @@ static void tex_gl_free(TexEnt *e) {
     free(g);
     e->gl = NULL;
 }
-
-#ifdef SR_GPU_COHERENCE_SELFTEST
-static int s_selftest_tile_fail;   /* x + 1 of the rectangle whose rebuild gets no memory, minus that: its upload, 0: none */
-#define GL_STORE_FAILS(x) (s_selftest_tile_fail == -(x) - 1)
-#else
-#define GL_STORE_FAILS(x) 0
-#endif
 
 /* The entry's table of tiles, made the first time a 1:1 sprite over an eligible page asks. */
 static GlSet *gl_tiles_for(TexEnt *e, int factor) {
@@ -200,18 +155,13 @@ static GlSet *gl_tiles_for(TexEnt *e, int factor) {
     return g;
 }
 
-static uint64_t gl_page_bytes(const TexEnt *e, int factor) {
-    return (uint64_t)e->w * e->h * factor * factor * 4u;
-}
-
 /* The set's image, made when its first tile passes the checks: transparent, so no texel is ever read before a
  * tile wrote it (a draw binds the image only over a valid tile, but the sampler's neighbours at an edge are
  * then transparent at worst). */
 static int gl_image_for(TexEnt *e, GlSet *g) {
     if (g->img) return 1;
-    if (!gl_rested(&g->wait)) return 0;
     const uint32_t sw = (uint32_t)(e->w * g->factor), sh = (uint32_t)(e->h * g->factor);
-    const uint64_t bytes = gl_page_bytes(e, g->factor);
+    const uint64_t bytes = (uint64_t)sw * sh * 4u;
     if (!nk_tex_scale_budget_take(bytes)) {
         s_cnt_gl_budget++;
         return 0;
@@ -228,12 +178,17 @@ static int gl_image_for(TexEnt *e, GlSet *g) {
         !make_view_levels(g->img, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 1u, &g->view) ||
         vkCreateSampler(s_dev, &sci, NULL, &g->smp) != VK_SUCCESS ||
         !(g->set = make_descriptor(g->view, g->smp, s_dpool_tex))) {
-        goto fail;
+        /* Nothing recorded references the half-made image yet. */
+        gl_image_free(g);
+        return 0;
     }
     /* A fresh command buffer of its own (a boundary, as the render-target transition is): nothing is
      * recording here, and the clear must be in the queue before any tile is copied into the image. */
     if (s_nbatch) submit_pending();
-    if (!cmd_begin()) goto fail;
+    if (!cmd_begin()) {
+        gl_image_free(g);
+        return 0;
+    }
     g->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     to_layout(s_cmd, g->img, VK_IMAGE_ASPECT_COLOR_BIT, &g->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkClearColorValue zero;
@@ -241,14 +196,12 @@ static int gl_image_for(TexEnt *e, GlSet *g) {
     VkImageSubresourceRange rng = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
     vkCmdClearColorImage(s_cmd, g->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &rng);
     to_layout(s_cmd, g->img, VK_IMAGE_ASPECT_COLOR_BIT, &g->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    if (!cmd_submit_wait(SR_PERF_GE_TEXTURE_UPLOAD)) goto fail;
+    if (!cmd_submit_wait(SR_PERF_GE_TEXTURE_UPLOAD)) {
+        gl_image_free(g);
+        return 0;
+    }
     s_cnt_gl_images++;
     return 1;
-
-fail:
-    gl_image_free(g);
-    gl_wait(&g->wait);
-    return 0;
 }
 
 /* Upload a built tile into its place in the entry's glyph image. */
@@ -271,8 +224,16 @@ static int gl_store(GlSet *g, const GlTile *t, const uint32_t *px) {
     return upload_finish(&upload, SR_PERF_GE_TEXTURE_UPLOAD);
 }
 
-/* Requests starting work this present. One gl_sync can compare every tile on a page. */
+/* Draws that start a check or a rebuild this present, at most NK_GLYPH_PER_PRESENT (a count, not a time). The check of
+ * a changed page (gl_sync) compares all its tiles at once. */
+static uint64_t s_gl_present = UINT64_MAX;
+static int s_gl_ops;
 static int gl_take_op(void) {
+    const uint64_t now = xs_now();
+    if (s_gl_present != now) {
+        s_gl_present = now;
+        s_gl_ops = 0;
+    }
 #ifdef NK_GLYPH_GPU_MUTANT_NO_CAP
     if (0) {   /* gpu-glyph-mutant: no per-present count */
 #else
@@ -282,19 +243,6 @@ static int gl_take_op(void) {
         return 0;
     }
     s_gl_ops++;
-    return 1;
-}
-
-/* Whether a tile that got no memory, over texels that have not changed since, is tried once more now. */
-static int gl_try_again(const TexEnt *e, const GlTile *t, int factor) {
-    const GlSet *g = e->gl;
-    const int image = t->state == GL_TILE_NO_IMAGE;
-    if (!image && t->state != GL_TILE_NO_MEMORY) return 0;
-    if (!g->img && nk_tex_scale_budget_used() + gl_page_bytes(e, factor) > nk_tex_scale_config()->budget_bytes) return 0;
-    /* Once the image is there, what waited only for it waits no longer. */
-    if (!(image && g->img) && !gl_rested(image ? &g->wait : &t->wait)) return 0;
-    if (s_gl_retries >= NK_GLYPH_PER_PRESENT) return 0;
-    s_gl_retries++;
     return 1;
 }
 
@@ -373,55 +321,54 @@ static int glyph_apply(Batch *b, TexEnt *e, float ul, float ur, float vt, float 
     }
     GlSet *g = e->gl;
     GlTile *t = g ? gl_find(g, x0, y0, w, h) : NULL;
-    if (!g && !(g = gl_tiles_for(e, f))) {   /* before a place is taken, which it would take in every draw */
-        s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY]++;
-        return 0;
-    }
-    if (g->factor != f) return 0;
-    gl_next_present();
 #ifdef NK_GLYPH_GPU_MUTANT_NO_HASH_CHECK
-    int build = !t;   /* gpu-glyph-mutant: a tile is bound for whatever content the page holds now */
+    if (!t) {   /* gpu-glyph-mutant: a tile is bound for whatever content the page holds now */
 #else
-    int build = !(t && g->synced_gen == GL_KEY(e) && t->entry_gen == GL_KEY(e));
+    const int fresh = g && g->synced_gen == GL_KEY(e);
+    if (!(t && fresh && t->entry_gen == GL_KEY(e))) {
 #endif
-    if (build) {
         /* New, stale, or the page changed since the tiles were compared: the page is decoded once per content. */
         if (!gl_take_op()) return 0;
         gl_decode(e);
-        if (g->synced_gen != GL_KEY(e)) gl_sync(e);
-        build = !t || t->entry_gen != GL_KEY(e);
-    }
-    if (build || gl_try_again(e, t, f)) {
-        gl_decode(e);
-        if (!t) t = gl_add(g, x0, y0, w, h);
-        if (!t) {
-            s_cnt_gl_full++;
+        if (!g && !(g = gl_tiles_for(e, f))) {
+            s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY]++;
             return 0;
         }
-        if (build) t->wait.rest = 0;   /* new text: what the old one waited for doesn't count */
-        static uint32_t tile[GL_TILE_SIDE * GL_TILE_SIDE];
-        NkGlyphVerdict v = nk_glyph_rebuild(s_gl_page, e->w, e->h, x0, y0, w, h, f, tile);
-#ifdef SR_GPU_COHERENCE_SELFTEST
-        if (s_selftest_tile_fail == x0 + 1) v = NK_GLYPH_REFUSE_MEMORY;
-#endif
-        t->rect_hash = gl_hash_rect(s_gl_page, e->w, x0, y0, w, h);
-        t->entry_gen = GL_KEY(e);
-        t->verdict = (uint8_t)v;
-        if (v == NK_GLYPH_REFUSE_MEMORY) {
-            gl_no_memory(t, GL_TILE_NO_MEMORY);
-        } else if (v != NK_GLYPH_OK) {
-            t->state = GL_TILE_REFUSED;
-            s_cnt_gl_refused[v]++;
-        } else if (!gl_image_for(e, g)) {
-            gl_no_memory(t, GL_TILE_NO_IMAGE);
-        } else {
-            if (e->pending) submit_pending();   /* recorded batches may sample the image */
-            if (GL_STORE_FAILS(x0) || !gl_store(g, t, tile)) {
-                gl_no_memory(t, GL_TILE_NO_MEMORY);
-            } else {
-                t->state = GL_TILE_VALID;
-                s_cnt_gl_built++;
+        if (g->factor != f) return 0;
+        if (g->synced_gen != GL_KEY(e)) {
+            gl_sync(e);
+            t = gl_find(g, x0, y0, w, h);
+        }
+        if (!t || t->entry_gen != GL_KEY(e)) {
+            if (!t) t = gl_add(g, x0, y0, w, h);
+            if (!t) {
+                s_cnt_gl_full++;
+                return 0;
             }
+            static uint32_t tile[GL_TILE_SIDE * GL_TILE_SIDE];
+            const NkGlyphVerdict v = nk_glyph_rebuild(s_gl_page, e->w, e->h, x0, y0, w, h, f, tile);
+            t->rect_hash = gl_hash_rect(s_gl_page, e->w, x0, y0, w, h);
+            t->entry_gen = GL_KEY(e);
+            t->verdict = (uint8_t)v;
+            if (v != NK_GLYPH_OK) {
+                t->state = GL_TILE_REFUSED;
+                s_cnt_gl_refused[v]++;
+            } else if (!gl_image_for(e, g)) {
+                t->state = GL_TILE_REFUSED;
+                t->verdict = (uint8_t)NK_GLYPH_REFUSE_MEMORY;
+                s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY]++;
+            } else {
+                if (e->pending) submit_pending();   /* recorded batches may sample the image */
+                if (!gl_store(g, t, tile)) {
+                    t->state = GL_TILE_REFUSED;
+                    t->verdict = (uint8_t)NK_GLYPH_REFUSE_MEMORY;
+                    s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY]++;
+                } else {
+                    t->state = GL_TILE_VALID;
+                    s_cnt_gl_built++;
+                }
+            }
+            g->synced_gen = GL_KEY(e);
         }
     }
 #ifdef NK_GLYPH_GPU_MUTANT_NO_HASH_CHECK

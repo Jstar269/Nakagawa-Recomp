@@ -2788,12 +2788,10 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   the same draws rebuild the same tiles whatever the host's speed. At most 48 draws of new or changed text per
   present can start a check or rebuild. One check can compare every tile on a changed page. Later ones wait for
   another draw. No time budget exists.
-- **Text without memory.** When an image, a rebuild or an upload gets no memory, the game's own letters are drawn, and
-  a later draw tries again. Each rectangle and each page's image waits for itself: 8 presents after a try that
-  failed, then 16, 32 and 64, and 64 from there on. New text in a rectangle starts again at 8. A page's image that
-  does not fit the budget is not tried until it fits. Letters that waited only for their page's image wait no longer
-  once it is there. Such tries are beside the 48 draws of new or changed text, not among them, and there are at most
-  48 of them in a present too. What finds no place waits for a later draw.
+- **Text without memory.** When an image, a rebuild or an upload gets no memory, or the page's image does not fit the
+  budget, the game's own letters are drawn until their texels or the render scale change, or the page leaves the
+  texture cache. They are not tried again when memory is free later. At 8x a page's image takes four times the memory
+  of 4x, so this comes sooner.
 - **Stamps.** `ACE_MODE: glyphs on (...)` after the `ACE_MODE: on` line, `GLYPHS: on (per_present=48,
   tolerance=2)` when the renderer starts, followed by the line section 11.3.5 describes, the report's `glyphs`
   (`true`, or `false` with its reason under `unavailable`) and the feature words' `sharp game text`, and
@@ -4647,7 +4645,7 @@ The feature of section 10.13 (#2110). Its presentation is described there; this 
   `display-smoke-glyphs` shows the same of a whole run on the turbo and the deterministic clock, registers, memory,
   calls, guest clock and readback count included (section 10.13).
 - **Timing:** differs. A rectangle is checked or rebuilt on the renderer thread, the thread the guest runs on, at
-  most 48 new or changed ones per present, and more after a lack of memory (section 10.13), so a scene that first
+  most 48 new or changed ones per present (section 10.13), so a scene that first
   draws many new glyphs takes a little longer for its first frames. Not measured on a title. The VBLANK schedule, the
   GE timing model and the media clocks are unchanged, and on the turbo and the deterministic clock, which the host's
   speed does not reach, so is every guest clock value (`display-smoke-glyphs`).
