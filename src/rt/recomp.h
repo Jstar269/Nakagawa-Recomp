@@ -2575,27 +2575,34 @@ static inline void sr_resume_unpark(CpuState *s) {
     if (boundary != NULL && boundary->state == s) boundary->flags &= ~SR_BOUNDARY_PARKED;
 }
 
-/* The interpreter and codegen._copy_source read these same mask, value and
- * source triples. ADDI(U) also carries a loaded word through an offset. */
+/* The register `word` copies into `*dest`, or 0 when it copies none: an ADDI or ADDIU, which may
+ * add an offset, an ORI or XORI with 0, a sum, difference, OR or XOR with $zero, an AND or OR of
+ * a register with itself, or a shift by 0. _copy_source in tools/codegen.py is the same list for
+ * generated code (tools/test_codegen_entry_semantics.py compares them). */
 static inline uint32_t sr_copy_source(uint32_t word, uint32_t *dest) {
+    const uint32_t op = word >> 26, fn = word & 0x3Fu;
     const uint32_t rs = (word >> 21) & 31u, rt = (word >> 16) & 31u;
-    const uint32_t same = rs == rt ? rs : 0u;
-    *dest = word >> 26 ? rt : (word >> 11) & 31u;
-#define SR_COPY(mask, value, source) if ((word & (mask)) == (value)) return (source)
-    SR_COPY(0xfc000000, 0x20000000, rs);   /* addi */
-    SR_COPY(0xfc000000, 0x24000000, rs);   /* addiu */
-    SR_COPY(0xfc00ffff, 0x34000000, rs);   /* ori 0 */
-    SR_COPY(0xfc1f07ff, 0x00000021, rs);   /* addu */
-    SR_COPY(0xffe007ff, 0x00000021, rt);
-    SR_COPY(0xfc1f07ff, 0x00000025, rs);   /* or */
-    SR_COPY(0xffe007ff, 0x00000025, rt);
-    SR_COPY(0xfc0007ff, 0x00000025, same); /* or rd, rs, rs */
-    SR_COPY(0xfc0007ff, 0x00000024, same); /* and rd, rs, rs */
-    SR_COPY(0xffe007ff, 0x00000000, rt);   /* sll, srl, sra by zero */
-    SR_COPY(0xffe007ff, 0x00000002, rt);
-    SR_COPY(0xffe007ff, 0x00000003, rt);
-#undef SR_COPY
-    return 0u;
+    *dest = op ? rt : (word >> 11) & 31u;
+    if (op == 0x08u || op == 0x09u || ((op == 0x0Du || op == 0x0Eu) && (word & 0xFFFFu) == 0u)) return rs;
+    if (op != 0u) return 0u;
+    if ((fn == 0x20u || fn == 0x21u || fn == 0x25u || fn == 0x26u) && (rs == 0u || rt == 0u)) return rs | rt;
+    if (((fn == 0x22u || fn == 0x23u) && rt == 0u) || ((fn == 0x24u || fn == 0x25u) && rs == rt)) return rs;
+    return (fn == 0x00u || fn == 0x02u || fn == 0x03u) && (word & 0x03E007C0u) == 0u ? rt : 0u;
+}
+
+/* Whether `word` gives $sp a value made from other registers, whatever it computes (an AND of two
+ * of them, or an ORI with a mask). A write that reads $sp, as an alignment does, moves it inside
+ * the frame. _replaces_sp in tools/codegen.py is the same rule. */
+static inline int sr_replaces_sp(uint32_t word) {
+    const uint32_t op = word >> 26, fn = word & 0x3Fu;
+    const uint32_t rs = (word >> 21) & 31u, rt = (word >> 16) & 31u, rd = (word >> 11) & 31u;
+    if (rs == 29u) return 0;
+    if (op == 0u)   /* all but jr, jalr, syscall, break, sync, mthi, mtlo and mult to msub write rd */
+        return rd == 29u && rt != 29u && fn != 0x08u && fn != 0x09u && fn != 0x0Cu && fn != 0x0Du &&
+               fn != 0x0Fu && fn != 0x11u && fn != 0x13u && (fn < 0x18u || fn > 0x1Fu);
+    if (rt != 29u) return 0;
+    return (op >= 0x08u && op <= 0x0Fu) || (op >= 0x20u && op <= 0x26u) || op == 0x30u || op == 0x38u ||
+           op == 0x12u || (op == 0x11u && (rs == 0x00u || rs == 0x02u)) || (op == 0x1Fu && fn == 0x00u);
 }
 
 /* A stack switch split by a tail transfer (#6201). A move of $sp out of the call's frame starts one,

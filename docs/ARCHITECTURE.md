@@ -965,10 +965,10 @@ again; a second landing in the same frame is another turn of that loop, so a gue
 and catches in a loop uses no more host stack.
 The handler scope records the interrupted `$sp` and the thread's stack top (#6254).
 Native return checks and interpreted `jr $ra` reject the tested returns into that range,
-including nested handlers and copies into `$sp` from a register. A matching inline return
-can stay in the handler. The interpreter keeps inline links on the fiber for module unload
-checks. A direct jump to the current link from its recorded stack ends that call even if
-the delay slot changes `$sp`.
+including nested handlers and a `$sp` that the handler made from other registers. A matching
+inline return can stay in the handler. The interpreter keeps inline links on the fiber for
+module unload checks. A jump or branch to the newest call's link from its recorded stack ends
+that call even if the delay slot changes `$sp`.
 The exception to the loop is an
 `_Unwind_Resume` that runs in the
 interpreter: the catching frame's rest then runs inside the call it left, about 2.5 KB of host stack
@@ -1038,9 +1038,12 @@ hand on by a TAIL transfer: a return leaves `$sp` as the guest set it, whether t
 not.
 
 When a jump cuts a switch into pieces (#6201), the linked call keeps the bottom of the frame that
-the guest left. In the synthetic split-switch tests both tiers preserve the guest's return
-`$sp`. A piece that owes a restore may have made an alloca. A later replacement of `$sp`
-or arithmetic that brings it back into the saved frame distinguishes the tested switches.
+the guest left. Every write that gives `$sp` a value from memory or from other registers can
+start a switch, whatever it computes. A write that only moves `$sp` starts none, so a cut frame
+that arithmetic raises above the call's `$sp` is not followed. In the synthetic split-switch
+tests both tiers preserve the guest's return `$sp`. A piece that owes a restore may have made
+an alloca. A later replacement of `$sp`, or arithmetic that brings it back into the saved
+frame, distinguishes the tested switches.
 Generated code notes the return before restoring the body's entry `$sp` unless the body
 provably returns at its entry `$sp`. Each switch records its own frame bottom. A direct
 save that encounters an outstanding or split switch refuses it as `tail-chain-live`.

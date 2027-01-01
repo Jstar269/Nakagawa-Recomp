@@ -4411,6 +4411,7 @@ class GeneratedCallDepthTests(unittest.TestCase):
         # Project safety rules #6254 and SCHED_SPEC, sched_module_range_busy. F alone, or
         # F -> inline G -> native H. Only F's saved link points into the range under test.
         for own, restore in ((0, _lw(_SP, 0, _SP)), (0, _addu(_SP, _A1, 0)), (0, _ori(_SP, _A1, 0)),
+                             (0, _i(0, _A1, _A1, _SP << 11 | 0x2C)),   # max: no copy, but a new $sp
                              (-0x400, _NOP), (0x400, _NOP)):
             words = (
                 _jal(0x1040), _NOP, _addu(_S0, _RA, 0), _addiu(_SP, _SP, -32),
@@ -4478,12 +4479,17 @@ class GeneratedCallDepthTests(unittest.TestCase):
                    "into the delay slot": (_j(0x102C), _NOP),
                    "another activation": (_jal(0x10B0), _NOP, _NOP, _NOP, _j(0x1030), _addiu(_SP, _SP, -16)),
                    "direct after stack change": (_j(0x1030), _addiu(_SP, _SP, -16)),
+                   "branch after stack change": (_beq(0, 0, 0x10A0, 0x1030), _addiu(_SP, _SP, -16)),
+                   # The call runs again 16 bytes lower, and one jump that frees them ends both.
+                   "two calls at once": (_i(0x05, _T8, 0, 4), _NOP, _ori(_T8, 0, 1), _j(0x1028),
+                                         _addiu(_SP, _SP, -16), _ori(_T8, 0, 0), _j(0x1030), _addiu(_SP, _SP, 16)),
                    "on another stack": (_jr(_RA), _addiu(_SP, _SP, -16)), "to read the PC": (),
                    "past a call into the slot": (_jal(0x10B0), _NOP, _NOP, _NOP, _j(0x102C), _NOP),
                    "past another call": (_jal(0x10B0), _NOP, _NOP, _NOP, _j(0x1030), _NOP)}
-        mutants = {"into the delay slot": ("end_inline_call(pc, s->r[29], heads, 0);", "(void)0;"),
+        mutants = {"into the delay slot": ("end_inline_call(pc, s->r[29], heads, 0, NULL);", "(void)0;"),
                    "past another call": ("} else if (transfer.taken) {", "} else if (transfer.taken && transfer.computed) {"),
-                   "on another stack": ("if (computed && !ends) ends = i;", "(void)computed;")}
+                   "on another stack": ("if (!ends && (computed || ", "if (0 && (computed || "),
+                   "branch after stack change": ("s->r[29], heads, transfer.computed, &delay_sp)", "s->r[29], heads, transfer.computed, NULL)")}
         for name, back in returns.items():
             words = (
                 _jal(0x1080), _NOP, _addu(_S0, _RA, 0), _addiu(_SP, _SP, -32), _addu(17, _A0, 0),
@@ -4493,7 +4499,7 @@ class GeneratedCallDepthTests(unittest.TestCase):
                 _jr(_RA), _ori(_V0, 0, 7), _NOP, _NOP, _NOP,
                 _jr(_RA), _NOP, _jal(0x1008), _NOP, _jal(0x10A0), _NOP, _NOP, _NOP,
                 _jr(_RA), _ori(_V0, 0, 9), _NOP, _NOP, _NOP, _NOP, _NOP, _NOP, *(back or (_jr(_RA), _NOP)))
-            omit = ("--omit-aot=0x1008", "--omit-aot=0x10a0", *(("--omit-aot=0x10b0",) if len(back) > 2 else ()))
+            omit = ("--omit-aot=0x1008", "--omit-aot=0x10a0", *(("--omit-aot=0x10b0",) if _jal(0x10B0) in back else ()))
             with scratch_dir.TemporaryDirectory(prefix="inline_") as tmp:
                 exe, output = _build_depth_probe(
                     words, Path(tmp), codegen_args=omit)

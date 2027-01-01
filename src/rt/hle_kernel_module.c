@@ -2444,13 +2444,14 @@ static const DiscLibrary k_mpeg = {NID_SCE_MPEG_INIT, is_mpeg_module_name, "mpeg
 
 /* Whether `mod` is a copy of `library`: its image exports the function, or, for a module without an image here,
  * the file on the disc has the library's module name (in the clear in a ~PSP header, also behind a ~SCE one) or,
- * for a plain ELF, the SDK's file name. Unknown (-1) prevents a reset on either side of an unload. */
+ * without such a header (a plain ELF, or a file that isn't on the disc), the SDK's file name. -1 when the file's
+ * header can't be read: then nothing is reset, whether `mod` goes or stays. */
 #define PSP_HEADER_MODNAME_OFFSET 0x0au
 static int module_brings(const LoadedModule *mod, const DiscLibrary *library) {
     if (mod->image_base) return hle_image_exports(mod->image_base, mod->image_end, library->nid);
     uint8_t h[PSP_HEADER_MODNAME_OFFSET + SR_PRX_MODNAME_LEN];
     uint32_t lba, size, at = 0;
-    if (iso_lookup(mod->path, &lba, &size) != 0) return -1;
+    if (iso_lookup(mod->path, &lba, &size) != 0) return module_path_is(mod->path, library->file);
     for (;;) {
         if (size - at < sizeof(h) || iso_read(lba, at, h, sizeof(h)) != (int)sizeof(h)) return -1;
         if (memcmp(h, "~SCE", 4) != 0) break;
@@ -2459,7 +2460,7 @@ static int module_brings(const LoadedModule *mod, const DiscLibrary *library) {
         at += skip;
     }
     if (memcmp(h, "\177ELF", 4) == 0) return module_path_is(mod->path, library->file);
-    if (memcmp(h, "~PSP", 4) != 0 || !h[PSP_HEADER_MODNAME_OFFSET]) return -1;
+    if (memcmp(h, "~PSP", 4) != 0) return -1;
     return library->named((const char *)h + PSP_HEADER_MODNAME_OFFSET);
 }
 

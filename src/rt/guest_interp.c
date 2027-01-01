@@ -2121,9 +2121,10 @@ static void note_sp_load(const CpuState *s, uint32_t opcode, int loads, uint32_t
     uint32_t from = 0u;
     const int explicit_set = sets_sp(s, opcode, write, &from);
     const int sets = frame_sp && explicit_set;
-    if (explicit_set) *set_sp = 1;
+    const int replaced = sr_replaces_sp(opcode);
+    if (explicit_set || replaced) *set_sp = 1;
+    if (tracked && frame_sp && (explicit_set || replaced)) sr_note_stack_set(s, before);
     if (sets) {
-        if (tracked) sr_note_stack_set(s, before);
         uint32_t verdict = SR_TAIL_OWES;
         if (*loaded_sp) verdict = SR_TAIL_RELEASES;
         const int away = sr_sp_set_away(*frame_sp, before, from, after, replaces, left_sp, &verdict, release_sp);
@@ -2206,8 +2207,10 @@ static void inline_call(uint32_t pc, uint32_t sp, size_t *heads) {
 
 /* Execution is at `pc` by a jump or by running on. An inline call of this run that returns to `pc`
  * on this $sp has ended, and so have those made under it. A computed jump also ends one whose
- * callee came back on another stack. */
-static int end_inline_call(uint32_t pc, uint32_t sp, size_t *heads, int computed) {
+ * callee came back on another stack. So does any other jump to the newest call's link that had
+ * that call's $sp until its delay slot changed it (`slot_sp`): an older call at another depth is
+ * no evidence of a return. */
+static int end_inline_call(uint32_t pc, uint32_t sp, size_t *heads, int computed, const uint32_t *slot_sp) {
     SrInlineCalls *calls = &sr_inline_calls;
     size_t ends = 0u;
     for (size_t i = heads[INLINE_BUCKET(pc)]; i; i = calls->links[i - 1u].previous) {
@@ -2216,7 +2219,7 @@ static int end_inline_call(uint32_t pc, uint32_t sp, size_t *heads, int computed
             ends = i;
             break;
         }
-        if (computed && !ends) ends = i;
+        if (!ends && (computed || (slot_sp && i == calls->count && calls->links[i - 1u].sp == *slot_sp))) ends = i;
     }
     if (!ends) return 0;
     const int matched = calls->links[ends - 1u].sp == sp;
@@ -2321,7 +2324,7 @@ static SrGuestInterpResult interp_loop(
             return SR_GUEST_INTERP_MISALIGNED_PC;
         }
         if (!arrived_by_jump && heads[INLINE_BUCKET(pc)])
-            end_inline_call(pc, s->r[29], heads, 0);
+            end_inline_call(pc, s->r[29], heads, 0, NULL);
         arrived_by_jump = 0;
 
         /* Safe-point poll (spec 3.5): before each instruction, never between
@@ -2604,13 +2607,7 @@ static SrGuestInterpResult interp_loop(
             if (linked_call) {
                 inline_call(pc + 8u, s->r[29], heads);
             } else if (transfer.taken) {
-                /* A direct j to the current link can change stacks in its slot.
-                 * An older link at another depth is not evidence of a return. */
-                const size_t top = sr_inline_calls.count;
-                const int direct = opcode >> 26 == 2u && top && heads[INLINE_BUCKET(transfer.target)] == top &&
-                                   sr_inline_calls.links[top - 1u].pc == transfer.target &&
-                                   sr_inline_calls.links[top - 1u].sp == delay_sp;
-                inline_return = end_inline_call(transfer.target, direct ? delay_sp : s->r[29], heads, transfer.computed);
+                inline_return = end_inline_call(transfer.target, s->r[29], heads, transfer.computed, &delay_sp);
             }
             if (linked_call && sr_interp_linked_call) sr_interp_linked_call(s);
             /* `jr $ra` past this run's call (#2016). Running on from the target would run the

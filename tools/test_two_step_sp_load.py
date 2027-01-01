@@ -849,12 +849,12 @@ def _branch(op: int, rs: int, rt: int, target: str) -> Item:
 def _if_a0(target: str) -> Item: return _branch(0x05, _A0, 0, target)   # bne a0, $zero, target
 
 
-#: F saves $ra in a 0x20-byte frame and keeps its bottom in s1.
+#: F's prologue: a frame of 0x20 with $ra, and s1, a copy of $sp the frame walk does not follow.
 _FRAME: list[Item] = [boundary._addiu(_SP, _SP, -0x20), boundary._sw(_RA, 0x1C, _SP),
                       boundary._ori(_S1, _SP, 0)]
 
 
-#: An alloca freed by a load through s1, outside the $fp slot proof.
+#: An alloca that a load frees, through an address the frame walk does not follow either.
 _ALLOCA: list[Item] = [boundary._sw(_SP, 0x10, _S1), boundary._addiu(_SP, _SP, -0x30),
                        boundary._lw(_SP, 0x10, _S1)]
 
@@ -1351,32 +1351,37 @@ class StackShapeTests(unittest.TestCase):
                     self.assertEqual(found, expected[name, a0])
 
     def test_equivalent_stack_switches(self) -> None:
-        # MIPS32 Volume II, ADDU, AND, OR, ORI, ADDIU and shifts. Each copies a1.
-        # #6201 and ARCHITECTURE.md require the guest return SP and refuse a
-        # direct save while the split switch is live. These are synthetic cases.
-        copies = (boundary._addu(_SP, _A1, 0), boundary._ori(_SP, _A1, 0),
-                  boundary._addiu(_SP, _A1, 0), boundary._addu(_SP, _A1, 0) | 4,
-                  boundary._addu(_SP, _A1, _A1) | 4, boundary._i(0, _A1, _A1, (_SP << 11) | 0x24),
-                  *((_A1 << 16) | (_SP << 11) | fn for fn in (0, 2, 3)))
+        # MIPS32 Volume II, ADD(U), SUBU, AND, OR, ORI, XOR, XORI, ADDIU and the shifts: each word here
+        # copies a1. #6201 and ARCHITECTURE.md ask for the guest's $sp at the return and refuse a
+        # direct save while the cut switch is live. These are synthetic cases.
+        def alu(fn: int, rs: int, rt: int) -> int: return boundary._i(0, rs, rt, _SP << 11 | fn)
+        copies = (boundary._addu(_SP, _A1, 0), boundary._ori(_SP, _A1, 0), boundary._addiu(_SP, _A1, 0),
+                  alu(0x25, _A1, 0), alu(0x25, _A1, _A1), alu(0x24, _A1, _A1),
+                  *(alu(fn, 0, _A1) for fn in (0x00, 0x02, 0x03)))
+        # The last two are no copies: a maximum, and an `ori` of a bit that is set already.
+        rarer = (boundary._i(0x0E, _A1, _SP, 0), alu(0x26, _A1, 0), alu(0x20, 0, _A1), alu(0x23, _A1, 0),
+                 alu(0x2C, _A1, _A1), boundary._ori(_SP, _A1, 0x20))
         shapes = {}
         for offset in (_BELOW, _ABOVE):
-            for load in (False, True):
+            backs = (boundary._addu(_SP, _S1, 0), boundary._ori(_SP, _S1, 0),
+                     boundary._addiu(_SP, _SP, -offset))
+            for load, copy, back in (*itertools.product((False, True), copies, backs),
+                                     *((False, other, backs[1]) for other in rarer)):
                 source = [boundary._addiu(_A1, _SP, offset)]
                 if load:
                     source += [boundary._sw(_A1, 16, _SP), boundary._lw(_A1, 16, _SP)]
-                for copy in copies:
-                    for back in (boundary._addu(_SP, _S1, 0), boundary._ori(_SP, _S1, 0),
-                                 boundary._addiu(_SP, _SP, -offset)):
-                        name = f"{offset} load={load} out={copy:08x} back={back:08x}"
-                        code: list[Item] = [*_FRAME, *source, _j("P"), copy, "P", _jal("G"), _NOP,
-                                            back, *_epilogue(32, 0x3A)]
-                        shapes[name] = Shape(code, ("P",), ((0x5A, 0),))
+                code: list[Item] = [*_FRAME, *source, _j("P"), copy, "P", _jal("G"), _NOP,
+                                    back, *_epilogue(32, 0x3A)]
+                shapes[f"{offset} load={load} out={copy:08x} back={back:08x}"] = Shape(code, ("P",), ((0x5A, 0),))
         self.shapes = shapes
         self.words, functions, pieces, others = _image_of(shapes)
-        for omitted in ((), functions, pieces, (*functions, *others)):
-            for (name, _), found in self._runs(omitted).items():
-                with self.subTest(shape=name, omitted=omitted[:1]):
+        tiers: tuple[tuple[tuple[int, ...], tuple[str, ...]], ...] = (
+            ((), ()), ((), ("--promote-registers",)), (functions, ()), (pieces, ()), ((*functions, *others), ()))
+        for omitted, extra in tiers:
+            for (name, _), found in self._runs(omitted, extra).items():
+                with self.subTest(shape=name, omitted=omitted[:1], extra=extra):
                     self.assertEqual((found["r2"], found["r3"]), (0x5A, _PROBE_SP))
+                    self.assertEqual(found["interp"] > 0, bool(omitted))
         with scratch_dir.TemporaryDirectory(prefix="switch_") as tmp:
             exe, output = boundary._build_depth_probe(self.words, Path(tmp), codegen_args=("--state-resume",))
             if exe is None:
@@ -1388,18 +1393,6 @@ class StackShapeTests(unittest.TestCase):
                     for pc in (pieces[i], others[0]):
                         self.assertIn(f"PARKED {pc:x} tail-chain-live frame 0 has a stack switch in progress", output)
                     self.assertEqual((rc, fields.get("r29")), (0, _PROBE_SP), output)
-
-    def test_unknown_stack_write_in_a_jump_slot_runs_the_piece_in_the_interpreter(self) -> None:
-        # #6201. ORI with a nonzero mask can change the address. The frame
-        # walk cannot treat it as a copy, even if the bit was already set.
-        code: list[Item] = [*_FRAME, boundary._addiu(_A1, _SP, _ABOVE),
-                            _j("P"), boundary._ori(_SP, _A1, 0x20), "P", _jal("G"), _NOP,
-                            boundary._addu(_SP, _S1, 0), *_epilogue(32, 0x3A)]
-        self.shapes = {"unknown": Shape(code, ("P",), ((0x5A, 0),))}
-        self.words, _, _, _ = _image_of(self.shapes)
-        found = self._runs()["unknown", 0]
-        self.assertGreater(found["interp"], 0)
-        self.assertEqual((found["r2"], found["r3"]), (0x5A, _PROBE_SP))
 
     def test_guest_sp_at_return(self) -> None:
         self.shapes = _return_shapes()
@@ -1429,7 +1422,7 @@ class StackShapeTests(unittest.TestCase):
         the interpreter's own copy of the header is not."""
         kept = "if ((from < after ? from : after) <= entry && (from < after ? after : from) >= *left) {"
         copied = "return named == SR_TAIL_RELEASES_ALL || sp >= entry;"
-        returns = (
+        returns: tuple[tuple[str, str, str, str, str, str, int], ...] = (
             ("a transfer forgets the frame", "generated", "guest_interp.c",
              "\n        sr_note_stack_handoff(s, next.has_restore == SR_TAIL_OWES);", "", "split 010, offset -512, memory False", _BELOW - 0x20),
             ("a move from above cannot leave", "generated", "recomp.h",
@@ -1575,9 +1568,9 @@ class StackShapeTests(unittest.TestCase):
 
         mutants = returns + ranges + drains
 
-        def options(tier):
-            omitted = {"interpreted": self.functions, "piece": self.firsts,
-                       "the rest": self.but_the_first}.get(tier, ())
+        def options(tier: str) -> tuple[tuple[int, ...], tuple[str, ...]]:
+            omitted: tuple[int, ...] = {
+                "interpreted": self.functions, "piece": self.firsts, "the rest": self.but_the_first}.get(tier, ())
             extra = ("--stack-census",) if tier == "census" else ()
             return omitted, extra
 

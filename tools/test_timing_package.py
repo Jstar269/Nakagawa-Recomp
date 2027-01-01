@@ -997,6 +997,7 @@ class TestBuiltPackages(unittest.TestCase):
             "#define MEM_R32(a) read32(a)\n#define SR_TAIL_DRAIN(s) ((void)0)\n#define SR_YIELD(s, pc) ((void)0)\n"
             "#define SR_HOST_STACK_CHECK(pc) ((void)0)\n#define SR_AOT_RETURN_CAPTURE(s, pc) ((void)(pc))\n"
             "#define sr_aot_return_boundary_begin(s, r, c, k) 0\n#define sr_aot_return_boundary_end(s) 0\n"
+            "#define sr_note_stack_return(s) ((void)0)\n"
             f"{declared}\n"
             "static int on, press; static unsigned calls, kept;\n"
             "int nk_enhancement_on(void) { return on; }\n"

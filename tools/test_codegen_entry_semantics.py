@@ -1958,6 +1958,37 @@ class RegisterSpWriteExitTests(unittest.TestCase):
                 self.assertNotIn("sr_tail_note_exit", body)
                 self.assertEqual(guest, set())
 
+    @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: gcc is required to compile the rule in src/rt/recomp.h")
+    def test_both_tiers_read_the_same_words_as_copies(self):
+        """codegen's _copy_source, _moves_into_sp and _replaces_sp answer as sr_copy_source and sr_replaces_sp
+        do for the interpreter, over every opcode and function with $zero, $sp and other registers."""
+        registers = (0, 1, 5, 29)
+        words = [op << 26 | rs << 21 | rt << 16 | low
+                 for op in range(64) for rs in (*registers, 2, 3, 7) for rt in registers
+                 for low in ((rd << 11 | sa << 6 | fn for rd in registers for sa in (0, 1) for fn in range(64))
+                             if op in (0, 0x1F) else (0, 4, 0x20, 0x8000, 0xFFFF))]
+        with scratch_dir.TemporaryDirectory(prefix="copies_") as tmp:
+            source, exe = Path(tmp) / "copies.c", Path(tmp) / "copies.exe"
+            source.write_text(
+                '#include "recomp.h"\n#include <stdio.h>\nint main(void) {\n    unsigned word;\n'
+                '    while (scanf("%x", &word) == 1) {\n        uint32_t dest = 0u;\n'
+                "        const uint32_t from = sr_copy_source(word, &dest);\n"
+                '        printf("%u %d %d\\n", from, from != 0u && from != 29u && dest == 29u, sr_replaces_sp(word));\n'
+                "    }\n    return 0;\n}\n", encoding="ascii")
+            compiled = subprocess.run(
+                [CC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "src" / "rt"),
+                 "-I", str(ROOT / "src" / "core"), str(source), "-o", str(exe)],
+                capture_output=True, text=True)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            run = subprocess.run([str(exe)], input="\n".join(f"{word:x}" for word in words),
+                                 capture_output=True, text=True, check=True)
+        expected = [f"{codegen._copy_source(word)} {codegen._moves_into_sp(word):d} {codegen._replaces_sp(word):d}"
+                    for word in words]
+        found = run.stdout.splitlines()
+        self.assertEqual(len(found), len(words))
+        self.assertEqual([(hex(w), e, f) for w, e, f in zip(words, expected, found, strict=True) if e != f], [])
+        self.assertIn("5 1 1", expected)
+
 
 class _StraddlingRelocations:
     """A relocatable module's model with one relocation site at ``at`` (a byte address)."""

@@ -3875,6 +3875,7 @@ static void test_player_library_unload_closes_its_players(void) {
         {"disc0:/PSP_GAME/USRDIR/libpsmfplayer.prx", "other_library", 0u, 0, "psmf unload: another module under that file name"},
         {"disc0:/PSP_GAME/USRDIR/psmf.prx", "scePsmf_library", 0u, 0, "psmf unload: the scePsmf library beside it"},
         {"disc0:/PSP_GAME/USRDIR/sound.prx", NULL, 0u, 0, "psmf unload: any other module"},
+        {"flash0:/kd/libpsmfplayer.prx", NULL, 0u, 1, "psmf unload: the SDK's file name off the disc"},
     };
     sr_hle_test_module_reset();
     expect(sr_hle_test_psmf_players_used() == 0u, "psmf unload: no player at the start");
@@ -3928,7 +3929,7 @@ static void test_player_library_unload_closes_its_players(void) {
     }
     const unsigned after_mpeg = s_mpi_resets;
     for (size_t i = 0; i < sizeof(CASES) / sizeof(CASES[0]); i++) {
-        s_disc_module_path = CASES[i].path;
+        s_disc_module_path = strncmp(CASES[i].path, "flash0:", 7u) ? CASES[i].path : NULL;
         player_library_head(CASES[i].at, CASES[i].name);
         for (int movie = 0; movie < 2; movie++) {     /* the library comes and goes with each movie */
             const uint32_t uid = rt_load(CASES[i].path, 0u);
