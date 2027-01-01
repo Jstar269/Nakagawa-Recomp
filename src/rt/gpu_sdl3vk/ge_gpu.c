@@ -13143,8 +13143,12 @@ static int tri_spills(const GeVtx *a, const GeVtx *b, const GeVtx *c, int first)
         x[i] = (int64_t)ge_corner16(v[i]->x, v[i]->rw);
         y[i] = (int64_t)ge_corner16(v[i]->y, v[i]->rw);
     }
-    const int64_t centre = first * 16 + 8;
-    if (x[0] < centre && x[1] < centre && x[2] < centre) return 0;
+    /* The centres of the first and the last column asked for. A triangle's rightmost edge and corner are
+     * never covered, so one that ends on the first centre stays outside. */
+    const int right = s_ge->scis_x2 < FB_W ? s_ge->scis_x2 : FB_W - 1;
+    const int64_t side[2] = { first * 16 + 8, right * 16 + 8 };
+    if (x[0] <= side[0] && x[1] <= side[0] && x[2] <= side[0]) return 0;
+    if (x[0] > side[1] && x[1] > side[1] && x[2] > side[1]) return 0;
     int64_t top = y[0], bottom = y[0];
     for (int i = 1; i < 3; i++) {
         if (y[i] < top) top = y[i];
@@ -13153,12 +13157,31 @@ static int tri_spills(const GeVtx *a, const GeVtx *b, const GeVtx *c, int first)
     int start = s_ge->scis_y1 > 0 ? s_ge->scis_y1 : 0;
     int end = s_ge->scis_y2 < FB_H ? s_ge->scis_y2 : FB_H - 1;
     if (top > end * 16 + 8 || bottom <= start * 16 + 8) return 0;
-    if (top > start * 16 + 8) start = (int)((top + 7) / 16);
-    if (bottom <= end * 16 + 8) end = (int)((bottom - 9) / 16);
     const int64_t area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
     if (!area) return 0;
     if (area < 0 && s_ge->cull_enable && !s_ge->clear && !getenv("SR_NOCULL")) return 0;
-    const int right = s_ge->scis_x2 < FB_W ? s_ge->scis_x2 : FB_W - 1;
+    /* Only the rows in which the triangle reaches those columns at all: its corners between the two centres,
+     * and where its edges cross them (rounded outwards). */
+    int64_t low = INT64_MAX, high = INT64_MIN;
+    for (int i = 0; i < 3; i++) {
+        const int j = (i + 1) % 3;
+        if (x[i] >= side[0] && x[i] <= side[1]) {
+            if (y[i] < low) low = y[i];
+            if (y[i] > high) high = y[i];
+        }
+        for (int k = 0; k < 2; k++) {
+            if ((x[i] < side[k]) == (x[j] < side[k])) continue;
+            const int64_t d = x[j] - x[i], n = (side[k] - x[i]) * (y[j] - y[i]);
+            const int64_t at = y[i] + ge_line_floordiv(d < 0 ? -n : n, d < 0 ? -d : d);
+            if (at < low) low = at;
+            if (at + 1 > high) high = at + 1;
+        }
+    }
+    if (low > top) top = low;
+    if (high + 1 < bottom) bottom = high + 1;   /* `bottom` itself is outside */
+    if (top > end * 16 + 8 || bottom <= start * 16 + 8) return 0;
+    if (top > start * 16 + 8) start = (int)((top + 7) / 16);
+    if (bottom <= end * 16 + 8) end = (int)((bottom - 9) / 16);
     for (int row = start; row <= end; row++) {
 #ifdef SR_GPU_COHERENCE_SELFTEST
         s_spill_rows++;

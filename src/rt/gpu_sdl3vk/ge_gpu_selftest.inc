@@ -1658,6 +1658,23 @@ static int coherence_stride_hooks(void) {
         fprintf(stderr, "wide-raster: visited %u rows below the scissor\n", s_spill_rows);
         ok = 0;
     }
+    /* As tall as the picture, and no covered centre past the stride: an edge on the first centre, a tip just
+     * past it, and a triangle right of the scissor. None may walk the rows. */
+    static const float clear[3][6] = {
+        { 200, 0, 256.5f, 0, 256.5f, FB_H }, { 200, 0, 256.5625f, 0, 200, FB_H }, { 600, 0, 700, 0, 600, FB_H } };
+    for (int i = 0; i < 3; i++) {
+        GeVtx v[3] = { a, a, a };
+        for (int k = 0; k < 3; k++) {
+            v[k].x = clear[i][2 * k];
+            v[k].y = clear[i][2 * k + 1];
+        }
+        s_spill_rows = 0;
+        if (tri_spills(&v[0], &v[1], &v[2], 256) || s_spill_rows > 1) {
+            fprintf(stderr, "wide-raster: visited %u rows for triangle %d, which covers nothing past the stride\n",
+                    s_spill_rows, i);
+            ok = 0;
+        }
+    }
     a.y = b.y = 10;
     c.y = 20;
     ok &= hook_tri(&a, &b, &c, 0) == 0;
@@ -24621,6 +24638,32 @@ static int gr_vk_blend_order(void) {
     return 1;
 }
 
+/* A fixed stencil (#1931) that keeps the alpha leaves b-sa-isa's picture as the PSP drew it, but its blend stays
+ * with the pipeline, which rounds, also where the integer products are asked for. */
+static int gr_vk_blend_fixed_stencil(const uint32_t *tex, uint32_t clut) {
+    struct gr_cell c = gr_cells[0];
+    c.w[2] = 0x24000001u;   /* stencil test on, always passes, KEEP three times */
+    c.w[3] = 0xdcff0001u;
+    c.w[4] = 0xdd000000u;
+    uint32_t px[GR_N], ref[GR_N], delta = 0, alpha = 0;
+    unsigned long long fell = 0, ref_fell = 0;
+    int sync = 0, ref_sync = 0;
+    int ok = gr_vk_draw(&c, 0, tex, clut, ref, &ref_fell, &ref_sync) && gr_digest(ref) == s_gr_psp[0].psp;
+    ok = gr_vk_draw(&c, 1, tex, clut, px, &fell, &sync) && ok && !fell && sync == GEGPU_SYNC_OK;
+    for (uint32_t i = 0; i < GR_N; i++) {
+        alpha |= (px[i] ^ ref[i]) >> 24;
+        const uint32_t d = gr_vk_channel_delta(c.psm, px[i], ref[i]);
+        if (d > delta) delta = d;
+    }
+    if (ok && !alpha && delta <= PARITY_FF_BOUND) {
+        printf("psp-raster: forced exact, %s with a fixed stencil differs by %u with fixed-function blending\n", c.name, delta);
+        return 1;
+    }
+    fprintf(stderr, "psp-raster: %s with a fixed stencil: fell %llu, sync %d, alpha %02x, largest difference %u (want at most %u)\n",
+            c.name, fell, sync, (unsigned)alpha, (unsigned)delta, (unsigned)PARITY_FF_BOUND);
+    return 0;
+}
+
 static int psp_raster_windows(int forced) {
     const uint32_t clut = 0x08618000u;
     uint32_t tex[GR_T_COUNT];
@@ -24633,7 +24676,7 @@ static int psp_raster_windows(int forced) {
     unsigned checked = 0;
     unsigned fixed = 0;
     const char *mode = forced ? "forced exact" : blend_exact() ? "ordinary exact" : "ordinary pipeline";
-    int ok = !forced || gr_vk_blend_order();
+    int ok = !forced || (gr_vk_blend_order() && gr_vk_blend_fixed_stencil(tex, clut));
     for (uint32_t k = 0; k < GR_CELL_COUNT; k++) {
         const struct gr_cell *c = &gr_cells[k];
         uint32_t px[GR_N], ref[GR_N];
@@ -24935,6 +24978,11 @@ static int coherence_run_corner_grid(void) {
             ok = 0;
         }
     }
+    /* The meshes add to count how often each pixel is drawn. The integer products of an exact blend would read the
+     * target in the shader, which the GPU's own T&L may not do for a batch without ordered reads. */
+    const int saved_exact = s_exact_blend;
+    s_exact_blend = 0;
+    s_tmpl_ok = 0;
     for (int form = 0; form < MESH_FORMS; form++)
         for (uint32_t seed = 1; seed <= 6u; seed++)
             for (int route = 0; route < 3; route++) {
@@ -24966,6 +25014,8 @@ static int coherence_run_corner_grid(void) {
                         drawn ? "" : " (draw or T&L route failed)");
                 ok = 0;
             }
+    s_exact_blend = saved_exact;
+    s_tmpl_ok = 0;
     /* The texel of a sprite's extra column (unmeasured: this pins the choice, the same on both renderers). From
      * 12.5625 with u 1 at one texel per pixel, column x shows texel x - 12. */
     for (uint32_t i = 0; i < 16u; i++) ((uint32_t *)SR_HOST(TNLP_IDX))[i] = 0xff000001u + i;
@@ -24996,6 +25046,8 @@ static int coherence_run_corner_grid(void) {
         fprintf(stderr, "gpu coherence selftest [corner-grid]: no cell was drawn with the GPU's own T&L\n");
         ok = 0;
     }
+    if (ok && !s_vs_tnl)
+        printf("corner-grid: NOT RUN with the GPU's own T&L, which this card doesn't have\n");
     if (ok)
         printf("gpu coherence selftest: PASS %-22s PSP-GE-FAMILY-003: 48 cells at the PSP and "
                "device sample positions (%u with the GPU's own T&L); 18 meshes with no gap and no overlap\n",
