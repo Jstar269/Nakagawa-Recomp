@@ -72,11 +72,12 @@ int nk_rename_utf8(const char *from, const char *to);
  * place of an empty directory. */
 int nk_rename_noreplace_utf8(const char *from, const char *to);
 /* The same move for a folder that only Nakagawa writes, while the caller holds the lock every
- * Nakagawa takes to write there (the stick lock). A file system that has neither hard links nor a
- * no-replace rename (some shared folders of virtual machines, some FUSE file systems) says so for
- * both; a file is then moved by rename() after a check that `to` is not there. The lock is what
- * keeps `to` from appearing in between, so never call this without it. After any other error the
- * move is refused (-1). Win32: the same as nk_rename_noreplace_utf8. */
+ * Nakagawa takes to write there (the stick lock, or a title's build lock for its decrypted
+ * copies). A file system that has neither hard links nor a no-replace rename (some shared folders
+ * of virtual machines, some FUSE file systems) says so for both; a file is then moved by rename()
+ * after a check that `to` is not there. The lock is what keeps `to` from appearing in between, so
+ * never call this without it. After any other error the move is refused (-1). Win32: the same as
+ * nk_rename_noreplace_utf8. */
 int nk_rename_noreplace_locked_utf8(const char *from, const char *to);
 
 /* The same move for a finished folder. On Windows a folder cannot be moved while any program has
