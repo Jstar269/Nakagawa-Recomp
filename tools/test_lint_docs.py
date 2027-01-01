@@ -2287,7 +2287,7 @@ class RecompListingMetadataTests(unittest.TestCase):
              "targets": ["Windows"]},
             {"game": "Star Wars Battlefront: Elite Squadron", "wikidata": "Q54870", "status": "in-progress",
              "original": {"region": "USA", "serial": "ULUS10390"}, "targets": ["Windows"]}])
-        for name, listing in zip(names, listings):
+        for name, listing in zip(names, listings, strict=True):
             with self.subTest(listing=name):
                 for key in ("$schema", "project", "system", "type", "toolchain", "approach", "maintainers"):
                     self.assertEqual(listing[key], first[key], key)
