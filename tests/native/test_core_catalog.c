@@ -615,6 +615,13 @@ static void test_library_failed_save(void) {
             library_fault = steps[i];
             NkResult result = nk_library_save(&lib, path);
             NkResult expected = !strcmp(steps[i], "memory") ? NK_ERROR_OUT_OF_MEMORY : NK_ERROR_IO;
+            if (!strncmp(steps[i], "backup ", 7u)) {
+                /* A locked or read-only backup never stops the library from being saved. */
+                assert(!library_fault && result == NK_OK);
+                assert(library_read_text(bak, after, sizeof(after)) > 0 && !strcmp(after, previous));
+                assert(nk_library_load(&lib, path) == NK_OK && lib.count == 0);
+                continue;
+            }
             assert(!library_fault && result == expected);
             assert(library_read_text(path, after, sizeof(after)) > 0 && !strcmp(after, original));
             assert(library_read_text(bak, after, sizeof(after)) > 0);

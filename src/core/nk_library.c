@@ -892,15 +892,13 @@ static NkResult library_backup(const char *target, const char *backup) {
         char tmp[NK_MAX_PATH + 16];
         snprintf(tmp, sizeof(tmp), "%s.new", backup);
         FILE *copy = library_fail("backup open") ? NULL : nk_fopen_utf8(tmp, "wb");
-        if (!copy) {
-            result = NK_ERROR_IO;
-        } else {
+        /* A backup that can't be written stays as it was, and the library is still saved. */
+        if (copy) {
             bool ok = !library_fail("backup write") && fwrite(buf, 1, length, copy) == length &&
                       !ferror(copy) && !library_fail("backup sync") && nk_platform_sync_file(copy);
             if (fclose(copy) != 0 || library_fail("backup close")) ok = false;
             if (!ok || library_fail("backup replace") || nk_rename_utf8(tmp, backup) != 0) {
                 (void)nk_remove_utf8(tmp);
-                result = NK_ERROR_IO;
             }
         }
     } else if (result == NK_ERROR_GENERIC) {

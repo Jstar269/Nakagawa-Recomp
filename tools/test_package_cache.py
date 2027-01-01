@@ -21,6 +21,7 @@ import time
 import threading
 import types
 import unittest
+import zlib
 from typing import Any, Callable, Iterator, cast
 from unittest import mock
 
@@ -3147,7 +3148,7 @@ class PackageCacheTests(unittest.TestCase):
         self.assertFalse(list(cache.glob("pending-*")))
         self._assert_pair(target, "2")
 
-    def test_interrupted_rebuild_refuses_uncertain_ownership(self) -> None:
+    def test_an_unclear_interrupted_rebuild_never_stops_the_next_one(self) -> None:
         def snapshot(folder):
             return {p: p.read_bytes() if p.is_file() else None for p in folder.rglob("*")}
 
@@ -3173,9 +3174,34 @@ class PackageCacheTests(unittest.TestCase):
                     backup.with_name(backup.name.replace("previous-", "uncommitted-")).mkdir()
 
                 before = snapshot(root)
-                with self.assertRaises(nk_cli.PackageBuildError):
-                    nk_cli._restore_interrupted_swap(target, cache)
+                self.assertIsNone(nk_cli._restore_interrupted_swap(target, cache))
+                del before[note]
                 self.assertEqual(snapshot(root), before)
+
+    def test_a_damaged_record_is_replaced_by_the_next_build(self) -> None:
+        cache, entry, target = self._promotion_fixture(self.root, whole=True)
+        disc = target.name
+        package_cache.local_title_input_identity_path(self.root, disc).write_text("{", encoding="utf-8")
+        recorded = []
+        self._promote_with_record(self.root, cache, entry, target, lambda: recorded.append(disc))
+        self.assertEqual(recorded, [disc])
+        self.assertFalse(list(cache.glob("pending-*")))
+
+    def test_a_drive_that_renumbers_moved_folders_still_gets_its_package(self) -> None:
+        """FAT: the file ID is the place of the folder's entry, so each move changes it."""
+        def by_place(folder):
+            return f"1:{zlib.crc32(os.fsencode(folder))}" if Path(folder).is_dir() else None
+
+        cache, entry, target = self._promotion_fixture(self.root, whole=True)
+        recorded = []
+        with mock.patch.object(nk_cli, "_swap_folder_id", by_place):
+            self.assertFalse(nk_cli._renames_keep_folder_ids(cache))
+            self._promote_with_record(self.root, cache, entry, target,
+                                      lambda: recorded.append(target.name))
+        self.assertEqual(recorded, [target.name])
+        self.assertEqual((target / "package.json").read_text(encoding="utf-8"), '{"new": true}')
+        self.assertFalse(list(cache.glob("pending-*")) + list(cache.glob("probe-*")))
+        self.assertTrue(nk_cli._renames_keep_folder_ids(cache))
 
     def test_legacy_restore_skips_a_damaged_newer_backup(self) -> None:
         cache = self.root / "cache"
@@ -3194,8 +3220,7 @@ class PackageCacheTests(unittest.TestCase):
         self._assert_pair(target, "2")
         self.assertTrue(bad.is_dir())
         target.rename(self.root / "kept")
-        with self.assertRaises(nk_cli.PackageBuildError):
-            nk_cli._restore_interrupted_swap(target, cache)
+        self.assertIsNone(nk_cli._restore_interrupted_swap(target, cache))
         self.assertFalse(target.exists())
         self.assertTrue(bad.is_dir())
 

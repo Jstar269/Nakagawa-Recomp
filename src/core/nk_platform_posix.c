@@ -1662,9 +1662,12 @@ NkInstanceResult nk_platform_single_instance_acquire(NkSingleInstance *instance,
     int fd = open(name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return NK_INSTANCE_UNAVAILABLE;
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
-        const bool held = errno == EWOULDBLOCK;
+        const int error = errno;
         close(fd);
-        return held ? NK_INSTANCE_RUNNING : NK_INSTANCE_UNAVAILABLE;
+        if (error == EWOULDBLOCK) return NK_INSTANCE_RUNNING;
+        /* Some network drives have no locks. The launcher must still open there. */
+        return error == ENOLCK || error == ENOSYS || error == ENOTSUP || error == EOPNOTSUPP || error == EINVAL
+                   ? NK_INSTANCE_ACQUIRED : NK_INSTANCE_UNAVAILABLE;
     }
     instance->directory_fd = fd;
     instance->held = true;

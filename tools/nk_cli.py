@@ -2993,6 +2993,10 @@ def _replace_package_folder(source: Path, target: Path, *, sleeper=None,
         raise PackageBuildError(f"PACKAGE_FOLDER_LOCKED: {exc}") from exc
 
 
+class _SwapUnclear(PackageBuildError):
+    """Nothing on the disk says which package an interrupted swap should leave."""
+
+
 _SWAP_REFUSED = "Nakagawa could not tell which package belongs to this build. Check the package and its input record."
 
 
@@ -3009,10 +3013,9 @@ def _swap_record(target: Path) -> dict | None:
         raise PackageBuildError(_SWAP_REFUSED)
     if not path.exists():
         return None
+    # A damaged record names no package. The build writes a new one.
     identity = package_cache.read_local_title_input_identity(root, disc)
-    if identity is None or identity["disc"]["id"] != disc:
-        raise PackageBuildError(_SWAP_REFUSED)
-    return identity
+    return identity if identity is not None and identity["disc"]["id"] == disc else None
 
 
 def _swap_folder_id(folder: Path) -> str | None:
@@ -3024,6 +3027,23 @@ def _swap_folder_id(folder: Path) -> str | None:
     if _is_link_entry(info) or not stat.S_ISDIR(info.st_mode) or not info.st_ino:
         raise PackageBuildError(_SWAP_REFUSED)
     return f"{info.st_dev}:{info.st_ino}"
+
+
+def _renames_keep_folder_ids(cache_dir: Path) -> bool:
+    """False on FAT and some network drives: a folder that moves gets a new file ID there."""
+    try:
+        probe = Path(tempfile.mkdtemp(prefix="probe-", dir=cache_dir))
+        folder, parent = probe / "folder", probe / "parent"
+        folder.mkdir()
+        parent.mkdir()
+        before = _swap_folder_id(folder)
+        moved = folder.replace(parent / "folder")
+        kept = before == _swap_folder_id(moved)
+        for empty in (moved, parent, probe):
+            empty.rmdir()
+        return kept
+    except (OSError, PackageBuildError):
+        return False
 
 
 def _record_digest(identity: dict | None) -> str | None:
@@ -3050,12 +3070,10 @@ def _whole_package(folder: Path, target: Path, identity: dict | None) -> bool:
 
 def _recover_recorded_swap(target: Path, note: Path) -> Path | None:
     """Keep a complete pair or put back the exact pair this build moved aside."""
-    if _is_link(note) or not note.is_file():
-        raise PackageBuildError(_SWAP_REFUSED)
     try:
         swap = package_cache.read_bounded_json(note, max_bytes=4096)
     except (OSError, ValueError) as exc:
-        raise PackageBuildError(_SWAP_REFUSED) from exc
+        raise _SwapUnclear(_SWAP_REFUSED) from exc
     prefix = _swap_backup_prefix(target)
 
     def matches(value: Any, pattern: str) -> bool:
@@ -3068,7 +3086,7 @@ def _recover_recorded_swap(target: Path, note: Path) -> Path | None:
             or not all(matches(swap[key], r"[0-9]+:[0-9]+") for key in ("old", "new"))
             or not all(matches(swap[key], r"[0-9a-f]{64}") for key in ("old_record", "new_record"))
             or swap["old"] == swap["new"]):
-        raise PackageBuildError(_SWAP_REFUSED)
+        raise _SwapUnclear(_SWAP_REFUSED)
     backup = note.parent / swap["backup"]
     current = _swap_folder_id(target)
     saved = _swap_folder_id(backup)
@@ -3077,7 +3095,7 @@ def _recover_recorded_swap(target: Path, note: Path) -> Path | None:
     if (current is not None and current not in (swap["old"], swap["new"])
             or saved is not None and saved != swap["old"]
             or digest not in (swap["old_record"], swap["new_record"])):
-        raise PackageBuildError(_SWAP_REFUSED)
+        raise _SwapUnclear(_SWAP_REFUSED)
     if (current == swap["new"] and digest == swap["new_record"]
             and _whole_package(target, target, record)):
         # A stop after the record write left a complete new pair. Leave any backup alone.
@@ -3086,29 +3104,29 @@ def _recover_recorded_swap(target: Path, note: Path) -> Path | None:
     if current == swap["old"] and saved is None:
         # Before the first rename, or after putting the old pair back.
         if digest != swap["old_record"]:
-            raise PackageBuildError(_SWAP_REFUSED)
+            raise _SwapUnclear(_SWAP_REFUSED)
         note.unlink()
         return None
     if saved != swap["old"]:
-        raise PackageBuildError(_SWAP_REFUSED)
+        raise _SwapUnclear(_SWAP_REFUSED)
     if saved is not None:
         try:
             manifest = backup / "package.json"
             if _is_link(manifest) or not manifest.is_file():
-                raise PackageBuildError(_SWAP_REFUSED)
+                raise _SwapUnclear(_SWAP_REFUSED)
             old = package_cache.validate_title_input_identity(
                 package_cache.read_bounded_json(manifest)["title_input_identity"])
         except (OSError, ValueError, TypeError, KeyError) as exc:
-            raise PackageBuildError(_SWAP_REFUSED) from exc
+            raise _SwapUnclear(_SWAP_REFUSED) from exc
         if _record_digest(old) != swap["old_record"] or not _whole_package(backup, target, old):
-            raise PackageBuildError(_SWAP_REFUSED)
+            raise _SwapUnclear(_SWAP_REFUSED)
     elif digest != swap["old_record"]:
-        raise PackageBuildError(_SWAP_REFUSED)
+        raise _SwapUnclear(_SWAP_REFUSED)
     if current is not None:
         # Keep the interrupted copy out of the legacy backup search.
         aside = backup.with_name(backup.name.replace("previous-", "uncommitted-", 1))
         if _swap_folder_id(aside) is not None:
-            raise PackageBuildError(_SWAP_REFUSED)
+            raise _SwapUnclear(_SWAP_REFUSED)
         _replace_package_folder(target, aside)
     if saved is not None:
         if digest != swap["old_record"]:
@@ -3122,8 +3140,14 @@ def _recover_recorded_swap(target: Path, note: Path) -> Path | None:
 def _restore_interrupted_swap(target_dir: Path, cache_dir: Path) -> Path | None:
     """Recover a recorded swap, or check the backups left by older builds."""
     note = _swap_note(target_dir, cache_dir)
-    if _is_link(note) or note.exists():
-        return _recover_recorded_swap(target_dir, note)
+    if _is_link(note):
+        raise PackageBuildError(_SWAP_REFUSED)
+    if note.exists():
+        try:
+            return _recover_recorded_swap(target_dir, note)
+        except _SwapUnclear:
+            # Only the note goes. This build makes a new pair, so it must not stop here for good.
+            note.unlink()
     if target_dir.exists() or target_dir.is_symlink() or not cache_dir.is_dir():
         return None
     prefix = _swap_backup_prefix(target_dir)
@@ -3148,7 +3172,7 @@ def _restore_interrupted_swap(target_dir: Path, cache_dir: Path) -> Path | None:
     record = _swap_record(target_dir)
     whole = [path for path in backups if _whole_package(path, target_dir, record)]
     if not whole:
-        raise PackageBuildError(_SWAP_REFUSED)
+        return None  # They stay where they are, and this build makes a new package.
     newest = max(whole, key=lambda path: int(path.name[len(prefix):]))
     # The backup was renamed out of target_dir's parent, so the two share a file system
     # and the rename back needs no copy; the parent itself may have been removed since.
@@ -3212,11 +3236,13 @@ def _swap_in_recorded_package(staging: Path, target_dir: Path, cache_dir: Path,
     if _swap_folder_id(cache_dir / name) is not None:
         raise PackageBuildError(_SWAP_REFUSED)
     previous = _swap_record(target_dir)
-    package = package_cache.read_bounded_json(staging / "package.json")
-    swap = {"backup": name, "old": _swap_folder_id(target_dir), "new": _swap_folder_id(staging),
-            "old_record": _record_digest(previous),
-            "new_record": _record_digest(package.get("title_input_identity"))}
-    _write_private_file(note, package_cache.canonical_json(swap).encode("utf-8"))
+    noted = _renames_keep_folder_ids(cache_dir)
+    if noted:
+        package = package_cache.read_bounded_json(staging / "package.json")
+        swap = {"backup": name, "old": _swap_folder_id(target_dir), "new": _swap_folder_id(staging),
+                "old_record": _record_digest(previous),
+                "new_record": _record_digest(package.get("title_input_identity"))}
+        _write_private_file(note, package_cache.canonical_json(swap).encode("utf-8"))
     backup = _swap_in_package_folder(staging, target_dir, cache_dir, backup_name=name)
     if record is not None:
         try:
@@ -3230,12 +3256,12 @@ def _swap_in_recorded_package(staging: Path, target_dir: Path, cache_dir: Path,
                     _replace_package_folder(target_dir, staging)
                     if backup is not None:
                         _replace_package_folder(backup, target_dir)
-                    note.unlink()
+                    note.unlink(missing_ok=True)
             raise
-    if _swap_folder_id(target_dir) != swap["new"] or (
-            backup is not None and _swap_folder_id(backup) != swap["old"]):
+    if noted and (_swap_folder_id(target_dir) != swap["new"] or (
+            backup is not None and _swap_folder_id(backup) != swap["old"])):
         raise PackageBuildError(_SWAP_REFUSED)
-    note.unlink()
+    note.unlink(missing_ok=True)
     if backup is not None:
         shutil.rmtree(backup, ignore_errors=True)
 
