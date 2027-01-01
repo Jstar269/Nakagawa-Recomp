@@ -1311,7 +1311,8 @@ picture, one of them only where the interlock is, and one in the key. `special-w
 game, also under the validation layer, and
 `special-exit` ends its process by `exit()` while it works. `special-first` draws states that no pipeline draws yet, and holds which one the
 game waits for. `general-dear` and `general-dear-warm` hold how two starts of the renderer find out what another general pipeline costs their
-driver, and that the second one takes what the first left in the cache. `special-cache` holds the
+driver, and that the second one takes what the first left in the cache. `general-dear-prewarm` holds that a time doesn't
+count while `SR_GPU_PREWARM` has a list. `special-cache` holds the
 file of a title's own pipelines. Seven mutant targets follow, and each broken variant must fail its case with its own message:
 `gpu-coherence-selftest-snapbar-mutants` breaks the destination-snapshot copy's barriers three ways
 (`SR_GPU_SNAPBAR_MUTANT`, the submit-batch case), `gpu-coherence-pcache-mutant` makes pipelines bypass the

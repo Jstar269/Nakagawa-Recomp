@@ -12211,10 +12211,9 @@ class IntrCauseProbeTests(unittest.TestCase):
 class IntrCellsRuntimeContractTests(unittest.TestCase):
     """The runtime follows the PSP-HLE-INTR-001 handler-return cells (#325): an alarm's non-zero
     return counts from the call's scheduled time, and a VTimer return below 100 us reschedules
-    100 us on. The behaviour is asserted natively by the selftests named here; these pin the
-    source so a revert to the delivery-time rule or a dropped minimum fails here as well."""
+    100 us on. The behaviour is asserted natively by the selftests named here, which must run; the
+    VTimer minimum is pinned in the source as well."""
 
-    sched: ClassVar[str]
     hle: ClassVar[str]
     sched_selftest: ClassVar[str]
     hle_selftest: ClassVar[str]
@@ -12222,7 +12221,6 @@ class IntrCellsRuntimeContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         root = Path(__file__).resolve().parents[1]
-        cls.sched = _c_code((root / "src" / "rt" / "sched.c").read_text(encoding="utf-8"))
         cls.hle = _c_code(hle_sources.text(root))
         cls.sched_selftest = (root / "tests" / "native" / "sched_selftest.c").read_text(encoding="utf-8")
         cls.hle_selftest = (root / "tests" / "native" / "hle_thread_selftest.c").read_text(encoding="utf-8")
@@ -12232,16 +12230,6 @@ class IntrCellsRuntimeContractTests(unittest.TestCase):
         start = code.index(signature)
         brace = code.index("{", start)
         return code[brace:_c_close(code, brace) + 1]
-
-    def test_alarm_reschedules_from_the_scheduled_time(self) -> None:
-        body = self._body(self.sched, "static void scheduler_alarm_deliver(int slot)")
-        self.assertIn("const uint64_t scheduled = a->deadline;", body)
-        self.assertLess(body.index("const uint64_t scheduled = a->deadline;"),
-                        body.index("a->deadline = SCHED_WAIT_FOREVER;"))
-        self.assertIn("a->deadline = a->schedule = period > UINT64_MAX - scheduled ? UINT64_MAX : scheduled + period;",
-                      body)
-        self.assertNotIn("s_vtime_us + period", body)
-        self.assertNotIn("delivered_at", body)
 
     def test_vtimer_return_below_100us_reschedules_100us_on(self) -> None:
         self.assertIn("#define VTIMER_MIN_DELAY_US 100u", self.hle)
@@ -12253,6 +12241,7 @@ class IntrCellsRuntimeContractTests(unittest.TestCase):
         self.assertIn("static const uint64_t measured_calls[6] = {10046u, 30049u, 50053u, 70046u, "
                       "90047u, 110048u};", self.sched_selftest)
         self.assertIn("    test_alarm_rearm_counts_from_the_scheduled_time();\n", self.sched_selftest)
+        self.assertIn("    test_late_alarm_calls_follow_the_psp_record();\n", self.sched_selftest)
         self.assertNotIn("relative_to_delivery", self.sched_selftest)
         self.assertIn("s_vth_sched[0] == 10000u && s_vth_sched[1] == 10100u && s_vth_sched[2] == 10200u",
                       self.hle_selftest)

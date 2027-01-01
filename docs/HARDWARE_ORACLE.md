@@ -3163,7 +3163,8 @@ One console is one data point; see §11. Nothing here closes issue #70
     either order of setting them, and an alarm and a VTimer either way round.
   - *The resume.* The first pending handler runs before the statement after `sceKernelCpuResumeIntr`.
   - *An alarm that reschedules itself and fell behind* gets one call at the resume. Its other late calls follow about
-    215 us apart, and the interrupted thread runs in between. A call that is not late comes at its scheduled time.
+    215 us apart, when the interrupted thread has already gone on past the resume. The probe does not record how far it
+    gets between two of them. A call that is not late comes at its scheduled time.
   - *Handlers do not nest.* An alarm due inside a 3 ms VBLANK handler, a VBLANK inside a 3 ms alarm handler and an
     alarm inside another alarm's handler each run after that handler has returned, 70 to 220 us later.
 
@@ -3172,11 +3173,22 @@ One console is one data point; see §11. Nothing here closes issue #70
   (`test_alarms_of_a_masked_window_run_before_its_vblank` and
   `test_each_due_timer_of_a_masked_window_runs_once_before_its_vblank` in `tests/native/sched_selftest.c`). Which of
   the two a PSP takes first when both come due with interrupts enabled is a matter of time order there, and stays as it
-  was here. The other rows match in order, with one difference: a rescheduling alarm that fell behind
-  (`mask-alarm-again`) makes all its late calls here before `sceKernelCpuResumeIntr` returns, with no time for the
-  interrupted thread between them. That predates this change and stays open in #325. Three things are this runtime's
-  choice and not measured: several timers before one VBLANK, a GE completion that waited in the window running after its
-  VBLANK and so after those timers, and a timer's handler reading the VCOUNT that the resume has already credited.
+  was here. The other rows match in order. A rescheduling alarm that fell behind (`mask-alarm-again`) gets one call at
+  the resume here too, and each later call that is already late is due 215 us after the one before it, which leaves the
+  interrupted thread time to go on (#6367). Six things are this runtime's choice and not measured; #6438 lists the
+  first and the third for a run on a PSP:
+  - a repeating alarm beside other work that takes long, such as another alarm's, a VTimer's, a VBLANK's or its own
+    handler. Every cell has short handlers, or one long one and an alarm that does not repeat. Here no alarm gets a
+    second call in one interrupt service, and the 215 us count from the return of that service's last handler. Another
+    service can follow before any thread runs, when another timer came due meanwhile or a thread is only about to start.
+    If it finds the 215 us over, the second call comes before that thread. A stronger thread that the first call woke can
+    also run past that time, and the second call interrupts it;
+  - a late call of such an alarm against another alarm's or against a later VBLANK: a pending VBLANK goes first, then the
+    alarms by the time each call is due, then in set order;
+  - a next call that is not late but less than 215 us away: it keeps its scheduled time;
+  - several timers before one VBLANK;
+  - a GE completion that waited in the window: it runs after its VBLANK, and so after those timers;
+  - a timer's handler reading the VCOUNT: the resume has already credited it.
 
 - **PSP-3000 run of `ge-time-all` (2026-12-26 UTC), captured, not complete**: one PSP-3000, game context, one launch
   on boot 448, case 1275 in `tests/fixtures/psp_oracle/probe_ge_sample.c` at `969cd62103ff`. It runs the five

@@ -341,6 +341,7 @@ static unsigned g_test_handler_calls;
 static int g_test_handler_raise_ge;
 static uint32_t g_test_handler_wake_obj;
 static unsigned g_test_handler_mask_at;   /* the handler call that masks interrupts; 0 = none */
+static uint64_t g_test_handler_takes_us;  /* how long the handler keeps the paced clock */
 static CpuState g_test_handler_seen;
 static uint32_t g_test_vblank_no, g_test_vblank_arg;
 /* An optional second sub-interrupt, for a title that keeps two VBLANK handlers at once. */
@@ -486,6 +487,13 @@ uint32_t sr_alloc_uid(void) {
     return s_test_uid_next++;
 }
 
+/* A guest handler that runs for `us` on the paced clock. */
+static void test_handler_takes(uint64_t us) {
+    if (!us) return;
+    g_test_host_ns += us * 1000ull;
+    vtime_refresh();
+}
+
 /* dispatch() stand-in: run the configured C body as "the guest thread". */
 typedef void (*TestBody)(CpuState *);
 static TestBody g_test_body;
@@ -515,6 +523,7 @@ void dispatch(CpuState *s, uint32_t target) {
         /* A handler that returns with the I-bit clear (CpuSuspendIntr, no resume). */
         if (g_test_handler_mask_at && g_test_handler_calls == g_test_handler_mask_at)
             (void)sched_suspend_interrupts();
+        test_handler_takes(g_test_handler_takes_us);
         /* Prove that a handler's register mutations are discarded with its frame. */
         s->r[16] = 0xdeadbeefu;
         s->pc = 0xfeedfaceu;
@@ -612,6 +621,7 @@ static void reset_sched(void) {
     g_test_handler_raise_ge = 0;
     g_test_handler_wake_obj = 0;
     g_test_handler_mask_at = 0;
+    g_test_handler_takes_us = 0;
     memset(&g_test_handler_seen, 0, sizeof(g_test_handler_seen));
     s_test_uid_next = 0x110u;
     g_test_body = NULL;
@@ -7272,7 +7282,7 @@ static void test_alarm_runs_at_its_deadline_in_interrupt_context(void) {
  * whose handler returned 20000 five times and then 0 ran at 10046, 30049, 50053, 70046, 90047
  * and 110048 us. A non-zero return counts from the call's scheduled time, so a late service
  * point never pushes the grid back; a call that falls behind owes the scheduled points it
- * missed, as the alarm-ret-1us series showed (calls back to back while behind). */
+ * missed, as the alarm-ret-1us series showed (calls about 215 us apart). */
 static void test_alarm_rearm_counts_from_the_scheduled_time(void) {
     static const uint64_t measured_calls[6] = {10046u, 30049u, 50053u, 70046u, 90047u, 110048u};
     alarm_fixture();
@@ -7301,16 +7311,93 @@ static void test_alarm_rearm_counts_from_the_scheduled_time(void) {
     expect(sched_alarm_cancel(uid) == SCHED_ERROR_UNKNOWN_ALMID,
            "an alarm that ended through its return value is released");
 
-    /* A service point late by ten periods delivers the ten scheduled points it fell behind,
-     * one per pass, and the grid continues from the last of them. */
+    /* Ten missed calls come 215 us apart. The period is long enough to catch up with them. */
     alarm_fixture();
     s_cur = mk(0x242u, TH_RUNNING, 20);
-    sched_alarm_set(100u, ALARM_HANDLER, 1u);
-    g_alarm_ret = 100u;
-    s_vtime_us = 1050u;
+    sched_alarm_set(2000u, ALARM_HANDLER, 1u);
+    g_alarm_ret = 2000u;
+    for (unsigned i = 0; i < 10u; i++) {
+        s_vtime_us = 20050u + i * 215u;
+        scheduler_service_pending();
+        expect(g_alarm_calls == i + 1u, "each missed call gets its own deadline");
+    }
+    expect(sched_alarm_next_deadline() == 22000u, "the next call is only 15 us away");
+    s_vtime_us = 22000u;
     scheduler_service_pending();
-    expect(g_alarm_calls == 10u, "scheduled points 100..1000 each get one call");
-    expect(sched_alarm_next_deadline() == 1100u, "and the next scheduled point is 1100");
+    expect(g_alarm_calls == 11u, "a call that is not late keeps its time (so near: not measured)");
+}
+
+/* PSP-HLE-INTR-002, mask-alarm-again: an alarm due at 5 ms whose handler asks for 2 ms five times, and a
+ * CpuSuspendIntr window that ends at 12 ms. A PSP calls it once at the resume. The calls due at 7, 9 and
+ * 11 ms follow about 215 us apart, when the interrupted thread has gone on past the resume, and those due
+ * at 13 and 15 ms are in time. */
+static void test_late_alarm_calls_follow_the_psp_record(void) {
+    static const uint64_t called[6] = {12000u, 12215u, 12430u, 12645u, 13000u, 15000u};
+    alarm_fixture();
+    begin_clock_fixture(1, 0u);
+    disable_vblank_sources();
+    s_cur = mk(0x242u, TH_RUNNING, 20);
+    const uint32_t token = sched_suspend_interrupts();
+    sched_alarm_set(5000u, ALARM_HANDLER, 1u);
+    g_alarm_ret = 2000u;
+    set_host_us(12000u);
+    sched_resume_interrupts(token);
+    unsigned seen = 0;
+    for (uint64_t us = 12000u; us <= 20000u; us += 5u) {
+        if (us > 12000u) {
+            g_cpu_store.r[16]++;      /* the interrupted thread's progress */
+            set_host_us(us);
+            g_alarm_ret = g_alarm_calls < 5u ? 2000u : 0u;
+            sr_yield(&g_cpu_store);
+        }
+        if (g_alarm_calls == seen) continue;
+        expect(seen < 6u && g_alarm_calls == seen + 1u && g_alarm_seen_time == called[seen] &&
+                   g_alarm_seen_frame.r[16] == (uint32_t)((us - 12000u) / 5u),
+               "one call at its recorded place, after the thread has run");
+        seen = g_alarm_calls;
+    }
+    expect(seen == 6u && sched_alarm_next_deadline() == SCHED_WAIT_FOREVER, "six calls and no more");
+    s_host_ns_fn = NULL;
+}
+
+/* #6367: a state saved between two late calls, with a thread waiting. The next call comes when it was
+ * due, and the schedule that sceKernelReferAlarmStatus reports is the missed one. */
+static void test_late_alarm_across_save(void) {
+    alarm_fixture();
+    begin_clock_fixture(1, 0u);
+    disable_vblank_sources();
+    s_tcb[mk(0x242u, TH_WAIT_DELAY, 20)].wake = 30000u;
+    const uint32_t token = sched_suspend_interrupts();
+    const uint32_t uid = sched_alarm_set(5000u, ALARM_HANDLER, 1u);
+    g_alarm_ret = 2000u;
+    set_host_us(12000u);
+    sched_resume_interrupts(token);
+    expect(g_alarm_calls == 1u && g_alarm_seen_time == 12000u, "one call at resume even without a VBLANK");
+    set_host_us(12100u);
+    vtime_refresh();
+    SrStateIo saved = {0};
+    sched_state_walk(&saved);
+    expect(!saved.failed && sched_alarm_cancel(uid) == 0u, "save then cancel the late alarm");
+    s_vtime_us = 30000u;
+    SrStateIo loaded = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+    sched_state_walk(&loaded);
+    free(saved.out);
+    expect(!loaded.failed && s_vtime_us == 12100u && sched_classify_idle().soonest == 12215u,
+           "the idle scheduler has 115 us left to wait after load");
+    uint32_t info[5];
+    expect(!sched_alarm_info(uid, info) && info[1] == 7000u && !info[2],
+           "alarm status still reports the missed schedule");
+    set_host_us(12214u);
+    vtime_refresh();
+    scheduler_service_pending();
+    expect(g_alarm_calls == 1u, "no early call after load");
+    set_host_us(12215u);
+    vtime_refresh();
+    scheduler_service_pending();
+    expect(g_alarm_calls == 2u && !sched_alarm_info(uid, info) && info[1] == 9000u &&
+               sched_alarm_next_deadline() == 12430u,
+           "the restored call advances both the schedule and the delivery deadline");
+    s_host_ns_fn = NULL;
 }
 
 static void test_alarm_cancel_and_ordering(void) {
@@ -7343,6 +7430,22 @@ static void test_alarm_cancel_and_ordering(void) {
     expect(g_alarm_calls == 3u && g_alarm_order[0] == 0x32u &&
            g_alarm_order[1] == 0x31u && g_alarm_order[2] == 0x33u,
            "due alarms run by deadline, ties in the order they were set");
+
+    /* Two alarms that are both behind: each has its own deadline, and a tie goes by set order, as for
+     * any two alarms. Not measured. */
+    alarm_fixture();
+    s_cur = mk(0x244u, TH_RUNNING, 20);
+    sched_alarm_set(200u, ALARM_HANDLER, 'a');
+    sched_alarm_set(100u, ALARM_HANDLER, 'b');
+    g_alarm_ret = 100u;
+    s_vtime_us = 1050u;
+    scheduler_service_pending();
+    expect(g_alarm_calls == 2u && g_alarm_order[0] == 'b' && g_alarm_order[1] == 'a',
+           "each overdue alarm gets its own turn");
+    s_vtime_us = 1265u;
+    scheduler_service_pending();
+    expect(g_alarm_calls == 4u && g_alarm_order[2] == 'a' && g_alarm_order[3] == 'b',
+           "late repeats due together keep set order");
 }
 
 static void test_alarm_waits_for_enabled_interrupts_and_follows_vblank(void) {
@@ -7420,7 +7523,8 @@ static void test_alarms_of_a_masked_window_run_before_its_vblank(void) {
     expect(g_alarm_calls == 1u && g_test_handler_calls == 3u && g_alarm_seen_vblanks == 3u,
            "a VBLANK owed from before the window keeps the backlog ahead of its alarm");
 
-    /* An alarm that falls behind gets one call before the VBLANK and its other calls after it. */
+    /* An alarm that falls behind gets one call before the VBLANK. Its other late calls come 215 us
+     * apart, and here the interrupted thread runs in between (mask-alarm-again; #6367). */
     alarm_fixture();
     begin_clock_fixture(1, 0u);
     g_test_body = alarm_body;
@@ -7437,8 +7541,22 @@ static void test_alarms_of_a_masked_window_run_before_its_vblank(void) {
     set_host_us(20000u);
     vtime_refresh();
     sched_resume_interrupts(again);
-    expect(g_alarm_calls == 3u && g_test_handler_calls == 1u && g_alarm_seen_vblanks == 1u,
-           "a rescheduling alarm cannot hold the window's VBLANK back");
+    expect(g_alarm_calls == 1u && !g_alarm_seen_vblanks && g_test_handler_calls == 1u,
+           "only the first call runs at resume, before the window's VBLANK");
+    for (unsigned i = 1; i <= 2u; i++) {
+        const uint64_t due = 20000u + i * 215u;
+        set_host_us(due - 1u);
+        sr_yield(&g_cpu_store);
+        expect(g_alarm_calls == i && sched_current_uid() == 0x24au && !sched_is_intr_context(),
+               "the interrupted thread runs until the next late call");
+        g_cpu_store.r[16] = i;
+        set_host_us(due);
+        sr_yield(&g_cpu_store);
+        expect(g_alarm_calls == i + 1u && g_alarm_seen_time == due &&
+                   g_alarm_seen_frame.r[16] == i && g_alarm_seen_vblanks == 1u,
+               "each late call sees the thread's progress and follows the VBLANK");
+    }
+    expect(sched_alarm_next_deadline() == 24100u, "the next call keeps its original time");
     s_host_ns_fn = NULL;
 }
 
@@ -7632,6 +7750,8 @@ static unsigned g_win_len, g_win_vblanks, g_win_depth, g_win_nested;
 static char g_win_repeats;                 /* the alarm that returns 2000 us; every other one ends */
 static char g_win_masks;                   /* the handler that returns with interrupts suspended */
 static uint32_t g_win_cancels;             /* the alarm the first handler cancels */
+static char g_win_slow;                    /* the handler that runs for 300 us */
+static uint64_t g_win_unread_us;           /* how long an alarm handler runs without reading the clock */
 
 static void win_put(char c) {
     if (g_win_len + 1u < sizeof g_win_log) g_win_log[g_win_len++] = c;
@@ -7648,12 +7768,14 @@ static void win_handler(char c) {
     sched_resume_interrupts(sched_suspend_interrupts());
     if (g_win_cancels) (void)sched_alarm_cancel(g_win_cancels);
     g_win_cancels = 0u;
+    if (g_win_slow == c) test_handler_takes(300u);
     if (g_win_masks == c) (void)sched_suspend_interrupts();
     g_win_depth--;
 }
 static void win_alarm_body(CpuState *s) {
     const char c = (char)s->r[4];
     win_handler(c);
+    g_test_host_ns += g_win_unread_us * 1000ull;
     s->r[2] = g_win_repeats == c ? 2000u : 0u;
 }
 static uint64_t win_vt_next(void) {
@@ -7704,8 +7826,9 @@ static uint32_t win_open(void) {
     memset(g_win_vt, 0, sizeof g_win_vt);
     memset(g_win_log, 0, sizeof g_win_log);
     g_win_len = g_win_vblanks = g_win_depth = g_win_nested = 0u;
-    g_win_repeats = g_win_masks = 0;
+    g_win_repeats = g_win_masks = g_win_slow = 0;
     g_win_cancels = 0u;
+    g_win_unread_us = 0u;
     g_ge_fake_deadline = SCHED_WAIT_FOREVER;
     sched_set_vtimer_hooks(win_vt_next, win_vt_list, win_vt_service);
     sched_set_ge_timing_hooks(ge_fake_next_deadline, win_ge_service);
@@ -7741,7 +7864,13 @@ static void test_each_due_timer_of_a_masked_window_runs_once_before_its_vblank(v
     g_win_repeats = 'a';
     sched_alarm_set(3900u, ALARM_HANDLER, 'a');    /* due at 4000, then every 2000 */
     sched_alarm_set(17900u, ALARM_HANDLER, 'b');
-    win_close(token, "abVaaaaaaaa", "a rescheduling alarm does not take a later alarm's turn");
+    win_close(token, "abV", "a rescheduling alarm does not take a later alarm's turn");
+    for (unsigned i = 1; i <= 8u; i++) {
+        set_host_us(20000u + i * 215u);
+        sr_yield(&g_cpu_store);
+        expect(g_win_len == 3u + i, "one more late call per deadline");
+    }
+    expect(!strcmp(g_win_log, "abVaaaaaaaa") && !g_win_nested, "all eight missed calls run in order");
 
     token = win_open();
     win_vtimer(0, 'x', 4000u, 8000u);              /* 4000, 12000, 20000 */
@@ -7789,6 +7918,127 @@ static void test_each_due_timer_of_a_masked_window_runs_once_before_its_vblank(v
     sched_set_vtimer_hooks(NULL, NULL, NULL);
     sched_set_ge_timing_hooks(NULL, NULL);
     s_host_ns_fn = NULL;
+}
+
+/* #6367: no alarm gets a second call in one interrupt service, also when another handler keeps the clock
+ * past the time of that call. The next one comes 215 us after the service has ended, or at its scheduled
+ * time. No record shows a late alarm beside a long handler.
+ * MUTANT: give a late repeat its time as its own handler returns -- the first two cases fail, or as the
+ *   window's timers have run -- the first; the same for a repeat that is not late -- the third. Count the
+ *   215 us from the last time anyone read the clock -- the unread handler fails. */
+static void test_no_alarm_repeats_in_one_interrupt_service(void) {
+    /* An alarm and then a VBLANK handler that runs for 300 us. */
+    uint32_t token = win_open();
+    g_win_repeats = 'a';
+    g_test_handler_takes_us = 300u;
+    sched_alarm_set(13900u, ALARM_HANDLER, 'a');   /* due at 14000, then 16000, 18000 and 20000 */
+    win_close(token, "aV", "the repeat waits while the VBLANK handler runs past its time");
+    expect(s_vtime_us == 20300u && sched_alarm_next_deadline() == 20515u,
+           "the thread has 215 us before the next late call");
+    set_host_us(20514u);
+    sr_yield(&g_cpu_store);
+    expect(g_win_len == 2u, "no late call before that");
+    set_host_us(20515u);
+    sr_yield(&g_cpu_store);
+    expect(g_win_len == 3u && sched_alarm_next_deadline() == 20730u, "then one late call");
+
+    /* Two late alarms; the second one's handler runs for 300 us. No window, no VBLANK. */
+    sched_resume_interrupts(win_open());
+    g_win_repeats = 'a';
+    g_win_slow = 'b';
+    sched_alarm_set(3900u, ALARM_HANDLER, 'a');
+    sched_alarm_set(4900u, ALARM_HANDLER, 'b');
+    set_host_us(12000u);
+    sr_yield(&g_cpu_store);
+    expect(!strcmp(g_win_log, "ab") && s_vtime_us == 12300u,
+           "the first alarm's repeat waits while the second one's handler runs past its time");
+    expect(sched_alarm_next_deadline() == 12515u, "and comes 215 us after that handler has returned");
+
+    /* The first alarm's repeat is not late yet as it returns, but the second handler outlasts it. */
+    sched_resume_interrupts(win_open());
+    g_win_repeats = 'a';
+    g_win_slow = 'b';
+    sched_alarm_set(3900u, ALARM_HANDLER, 'a');
+    sched_alarm_set(5700u, ALARM_HANDLER, 'b');
+    set_host_us(5900u);
+    sr_yield(&g_cpu_store);
+    expect(!strcmp(g_win_log, "ab") && s_vtime_us == 6200u && sched_alarm_next_deadline() == 6415u,
+           "nor does a repeat that came due inside another handler run in the same service");
+
+    /* A repeat that is due at the very moment the service ends. */
+    sched_resume_interrupts(win_open());
+    g_win_repeats = 'a';
+    sched_alarm_set(3900u, ALARM_HANDLER, 'a');
+    set_host_us(6000u);
+    sr_yield(&g_cpu_store);
+    expect(!strcmp(g_win_log, "a") && sched_alarm_next_deadline() == 6215u,
+           "a repeat that is due as the service ends waits like a late one");
+
+    /* A handler that runs for 300 us and never reads the clock. The resume's second look for work, where a
+     * stronger thread could take over, finds no late call yet. */
+    token = win_open();
+    g_win_repeats = 'a';
+    g_win_unread_us = 300u;
+    sched_alarm_set(3900u, ALARM_HANDLER, 'a');
+    set_host_us(12000u);
+    sched_resume_interrupts(token);
+    scheduler_progress_time();
+    scheduler_service_pending();
+    expect(!strcmp(g_win_log, "a") && s_vtime_us == 12300u && sched_alarm_next_deadline() == 12515u,
+           "the 215 us count from the end of a handler that did not read the clock");
+
+    /* A handler that leaves interrupts suspended ends the service, and its repeat still gets a time. */
+    token = win_open();
+    g_win_repeats = g_win_masks = 'a';
+    sched_alarm_set(13900u, ALARM_HANDLER, 'a');
+    win_close(token, "a", "the handler leaves interrupts suspended");
+    expect(sched_alarm_next_deadline() == 20215u, "its next call has a time all the same");
+    g_win_masks = 0;
+    sched_resume_interrupts(1u);
+    win_put_vblanks();
+    expect(!strcmp(g_win_log, "aV"), "the next resume delivers the VBLANK first");
+    set_host_us(20215u);
+    sr_yield(&g_cpu_store);
+    expect(!strcmp(g_win_log, "aVa") && !g_win_nested, "and the late call comes when it is due");
+
+    sched_set_vtimer_hooks(NULL, NULL, NULL);
+    sched_set_ge_timing_hooks(NULL, NULL);
+    s_host_ns_fn = NULL;
+}
+
+/* A clock that has run to its end: a time past it means never. The handler stops after three calls so
+ * that a scheduler without that rule fails here and does not hang. */
+static void clock_end_body(CpuState *s) {
+    g_alarm_calls++;
+    s->r[2] = g_alarm_calls < 3u ? g_alarm_ret : 0u;
+}
+static void test_no_timer_is_due_past_the_end_of_the_clock(void) {
+    static const struct { uint32_t period; uint64_t schedule; } cases[2] = {
+        {500u, UINT64_MAX - 400u},    /* late again, and the 215 us reach past the end */
+        {2000u, UINT64_MAX},          /* the schedule itself does */
+    };
+    for (unsigned i = 0; i < 2u; i++) {
+        alarm_fixture();
+        g_test_body = clock_end_body;
+        s_cur = mk(0x24cu + i, TH_RUNNING, 20);
+        s_vbl_next_us = SCHED_WAIT_FOREVER;
+        s_vtime_us = UINT64_MAX - 1000u;
+        const uint32_t uid = sched_alarm_set(100u, ALARM_HANDLER, 1u);
+        g_alarm_ret = cases[i].period;
+        s_vtime_us = UINT64_MAX - 100u;
+        scheduler_service_pending();
+        uint32_t info[5];
+        expect(g_alarm_calls == 1u && !sched_alarm_info(uid, info) &&
+                   info[1] == (uint32_t)cases[i].schedule && info[2] == (uint32_t)(cases[i].schedule >> 32),
+               "one call near the end of the clock, and its schedule stays below the end or at it");
+        s_vtime_us = UINT64_MAX;
+        scheduler_service_pending();
+        const uint32_t token = sched_suspend_interrupts();
+        s_vblank_masked_pending = 1;
+        sched_resume_interrupts(token);
+        expect(g_alarm_calls == 1u && sched_alarm_cancel(uid) == 0u,
+               "the alarm stays armed and is not called again, at a resume neither");
+    }
 }
 
 /* Turbo idle jump to a VTimer deadline: the jump reaches it and the handler, which releases the
@@ -12317,11 +12567,15 @@ int main(int argc, char **argv) {
     /* Kernel alarms. */
     test_alarm_runs_at_its_deadline_in_interrupt_context();
     test_alarm_rearm_counts_from_the_scheduled_time();
+    test_late_alarm_calls_follow_the_psp_record();
+    test_late_alarm_across_save();
     test_alarm_cancel_and_ordering();
     test_alarm_waits_for_enabled_interrupts_and_follows_vblank();
     test_alarms_of_a_masked_window_run_before_its_vblank();
     test_a_masked_window_runs_hundreds_of_alarms();
     test_each_due_timer_of_a_masked_window_runs_once_before_its_vblank();
+    test_no_alarm_repeats_in_one_interrupt_service();
+    test_no_timer_is_due_past_the_end_of_the_clock();
     test_alarm_is_a_wake_source_for_the_idle_scheduler();
     test_ge_timing_completion_is_an_interrupt_source();
     test_ge_timing_completion_is_an_idle_wake_source();
