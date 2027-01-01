@@ -7386,6 +7386,24 @@ static void depth_slots_release(void) {
     vram_pages_update();
 }
 
+/* Whether the next primitive tests or writes depth. */
+static int draw_uses_depth(void) {
+    return s_ge->clear ? (s_ge->clear_mode & 0x400u) != 0 : s_ge->ztest_enable != 0;
+}
+
+/* The image in the other picture layout, for a draw that leaves depth alone. It only fills the attachment:
+ * changing its layout would write the whole buffer to guest VRAM and load it again at 1x, each time a game
+ * draws an effect into a 16-bit picture between two 8888 ones. */
+static int depth_only_attached(const DepthEnt *d, uint32_t zba, uint32_t zstride) {
+    return !draw_uses_depth() && depth_matches(d, zba, zstride, s_ge->fbfmt != 3u);
+}
+
+static DepthEnt *depth_find_attached(uint32_t zba, uint32_t zstride) {
+    for (int i = 0; i < MAX_DEP; i++)
+        if (depth_only_attached(&s_deps[i], zba, zstride)) return &s_deps[i];
+    return NULL;
+}
+
 static DepthEnt *depth_acquire(uint32_t zba, uint32_t zstride) {
     const int depth_8888 = s_ge->fbfmt == 3u;
     for (int i = 0; i < MAX_DEP; i++) {
@@ -7489,18 +7507,16 @@ static Target *target_acquire(void) {
     if (!target_place_supported(s_ge->fbp, stride, fmt)) return NULL;
     uint32_t zba = vram_off(s_ge->zbp);      /* depth is VRAM-only on the GE */
     uint32_t zstride = s_ge->zbw ? s_ge->zbw : stride;
-    if (zstride > 512u || !ge_zbuf_prepare_current()) return NULL;
-    s_zbuf = ge_zbuf_ptr();
-    if (!s_zbuf) return NULL;
+    if (zstride > 512u) return NULL;
+    if (!depth_find_attached(zba, zstride) && (s_zbuf = ge_zbuf_ptr()) == NULL) return NULL;
 
     Target *t = target_color_acquire(fba, stride, fmt, 1);
     if (!t) return NULL;
 
     /* Taking the colour from guest VRAM can write another picture back over the depth surface, and ge.c's
      * copy of it, loaded above, is then no longer valid. */
-    if (!ge_zbuf_prepare_current() || (s_zbuf = ge_zbuf_ptr()) == NULL) return NULL;
-    DepthEnt *d = depth_acquire(zba, zstride);
-    if (!d) return NULL;
+    DepthEnt *d = depth_find_attached(zba, zstride);
+    if (!d && ((s_zbuf = ge_zbuf_ptr()) == NULL || (d = depth_acquire(zba, zstride)) == NULL)) return NULL;
     if (t->dep != d || !t->fb || (s_twin && !t->tfb && t->timg && d->timg)) {
         if (!target_framebuffers_retire(t)) return NULL;
         VkImageView views[2] = { t->view, d->view };
@@ -7619,7 +7635,7 @@ static int begin_target(void) {
     }
     const VramBox colour = vram_box(fba, stride, s_ge->fbfmt, 0, 0, FB_W, FB_H);
     if (!depth_before_colour(&colour)) return 0;
-    if (s_ge->clear ? (s_ge->clear_mode & 0x400u) != 0 : s_ge->ztest_enable) {
+    if (draw_uses_depth()) {
         if (!colour_before_depth(zba, zstride)) return 0;
     } else {
         /* Even an unused attachment can need a reload. */
@@ -7627,14 +7643,13 @@ static int begin_target(void) {
             if (s_deps[i].cpu_dirty && depth_matches(&s_deps[i], zba, zstride, s_ge->fbfmt == 3u) &&
                 !depth_finish_partial(s_deps[i].first, s_deps[i].end - s_deps[i].first, &s_deps[i])) return 0;
     }
+    const int attached = s_cur && depth_only_attached(s_cur->dep, zba, zstride);
     if (s_cur && s_cur->used && s_cur->fba == fba &&
         s_cur->fmt == (s_ge->fbfmt & 3) && s_cur->stride == stride && s_cur->gpu_valid &&
-        depth_matches(s_cur->dep, zba, zstride, s_ge->fbfmt == 3u)) {
+        (attached || depth_matches(s_cur->dep, zba, zstride, s_ge->fbfmt == 3u))) {
         if (!target_sync_cpu_writes(s_cur)) return 0;
-        if (!ge_zbuf_prepare_current()) return 0;
-        s_zbuf = ge_zbuf_ptr();
-        if (!s_zbuf || (s_cur->dep && s_cur->dep->cpu_dirty &&
-                        !depth_from_cpu(s_cur->dep))) return 0;
+        if (!attached && ((s_zbuf = ge_zbuf_ptr()) == NULL ||
+                          (s_cur->dep->cpu_dirty && !depth_from_cpu(s_cur->dep)))) return 0;
         s_cur->lru = s_lru++;
         if (s_cpu_profile) s_cpu_profile_stats.target_fast_hits++;
         return 1;
