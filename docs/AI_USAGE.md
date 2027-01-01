@@ -114,7 +114,8 @@ Assisted-by: Example Tool (example-model-name)
   the point: it lets anyone see which changes had AI help without inferring it.
 - `Assisted-by:` is a disclosure, not authorship. Do not add `Co-Authored-By:` for an AI
   tool: an AI is not a contributor of record and cannot certify anything.
-- `Assisted-by:` never replaces a sign-off ([DCO policy](DCO_POLICY.md) section 4).
+- `Assisted-by:` never replaces a sign-off ([DCO policy](DCO_POLICY.md) section 4). A person who wants to sign off
+  does it after reviewing the final diff.
 - A commit written entirely by a person carries no `Assisted-by:` line.
 
 This rule dates from 2026-10-08 ([#758](https://github.com/Jstar269/Nakagawa-Recomp/pull/758)). Every commit since

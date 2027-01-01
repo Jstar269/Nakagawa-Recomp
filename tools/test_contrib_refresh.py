@@ -385,6 +385,14 @@ class ContribRefreshRefusalTests(unittest.TestCase):
             rc = contrib_refresh.main(["--repo", str(self.root), "--base", self.base])
         return rc, buffer.getvalue()
 
+    def test_the_help_names_the_exit_codes_and_the_damaged_ledger(self) -> None:
+        buffer = StringIO()
+        with redirect_stdout(buffer), self.assertRaises(SystemExit):
+            contrib_refresh.main(["--help"])
+        text = " ".join(buffer.getvalue().split())
+        self.assertIn("GENERATED_LEDGER_INVALID can also mean that the ledger the branch started from is damaged", text)
+        self.assertRegex(text, r"Exit codes: 0 .*\b1 .*\b2 .*\b3 ")
+
     def test_new_public_path_is_refused(self) -> None:
         (self.root / "tools/new_experiment.py").write_bytes(b"# new file\n")
         _git(self.root, "add", "-A")

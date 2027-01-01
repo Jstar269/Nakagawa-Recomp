@@ -1845,12 +1845,10 @@ byte-identical and two path-adding pull requests do not conflict on it. Regenera
 them in the working tree is not enough — they have to be **staged and committed**
 with the change they describe (a refresh after merging `main` is its own commit; see
 `.github/REVIEW.md`), or the commit ships a new path without the evidence for it and fails
-with `POLICY_UNCLASSIFIED`, `UNRESOLVED_PUBLIC` and `PROVENANCE_MISSING` together. For a path
-the branch adds, the local hooks report these three as an `ADMISSION_PENDING` warning, which
-pre-commit prints because the two hooks run verbose, and let the commit through. The hosted
-**Hygiene and security** job runs the same hooks with `GITHUB_ACTIONS=true`, which switches that
-relief off, so it still fails on them, as do `make readiness` and the hosted attestation
-([Pushing before admission](PUBLICATION_READINESS.md#pushing-before-admission)).
+with `POLICY_UNCLASSIFIED`, `UNRESOLVED_PUBLIC` and `PROVENANCE_MISSING` together.
+[Pushing before admission](PUBLICATION_READINESS.md#pushing-before-admission) says when the local
+hooks only warn about these. `make readiness`, the hosted **Hygiene and security** job and the
+hosted attestation still fail on them.
 
 `make readiness` re-runs the export generator at the end and fails if that
 changes anything, which catches precisely this.

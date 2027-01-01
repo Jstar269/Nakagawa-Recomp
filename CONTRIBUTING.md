@@ -157,10 +157,10 @@ the pull request does. Deleting a test the ledger lists under the rule works the
 record of its own is a removed public path, which a maintainer withdraws. Say in the pull request, as for any
 change, who wrote it.
 
-The rule judges such a test again at every head. If a later change names it from a tool, or otherwise makes the
-rule refuse the unchanged test, the attestation reports `TEST_RULE_REFUSED`: either that change goes, or the test
-needs a record. If an edit of the test itself makes the rule refuse it, the attestation reports
-`TRUSTED_PATH_MISSING`, as for a new test the rule refuses: change that edit, or the test needs a record.
+The rule judges such a test again at every head, and refuses it, for example, once a tool names it. Which finding the
+attestation then reports depends on the test's own bytes, not on the cause: `TEST_RULE_REFUSED` when your pull request
+leaves the test unchanged, `TRUSTED_PATH_MISSING` when the test is new or you changed it. Either the change that made
+the rule refuse it goes, or the test needs a record.
 
 Anything the rule does not cover keeps the per-path route below: native C tests, a test inherited from or ported
 from another project (it keeps that project's notices, so the rule refuses it), test data under `tests/fixtures/`,
@@ -232,9 +232,8 @@ files could not be staged.
 `TRUSTED_PATH_MISSING`, `TRUSTED_PATH_UNQUALIFIED`, or a new path the publication scope has not
 admitted yet, the job summary says so in its heading, `Provenance: a maintainer admits N new
 file(s) -- nothing for you to do`. That is the gate's real answer, not a reprieve — the check still fails
-closed until the admission lands. The same heading also covers an existing test the class rule no longer admits:
-`TRUSTED_PATH_MISSING` when your edit of the test caused that, `TEST_RULE_REFUSED` when another change did. Either
-that change goes, or the test needs a record. Any other finding
+closed until the admission lands. The same heading also covers an existing test the class rule no longer admits
+([which code, and what to do](#new-test-files)). Any other finding
 (`CONTENT_MISMATCH`, `CLAIM_UNBACKED`, `EXPORT_FIELD_MISMATCH`, a policy or CI finding) is about your change and is
 yours to fix, except the two `VENDORED_ROW` findings below. The summary distinguishes the two so a new file never
 reads as a mistake you made.
@@ -271,7 +270,7 @@ follow the tiers in [Quick and full checks](docs/CI.md#quick-and-full-checks).
 | CodeQL | The static security scan. It runs when a maintainer batches or dispatches the pull request; until then GitHub shows it as expected and waiting | Nothing while it waits: that is not a failure. When it reports, read the finding; ask if unsure |
 | Public export audit | When the change touches the publication controls, or every area runs: the publication gates and the public-safe export candidate, which must fail closed without the trusted ledger and leave nothing at the requested path | Read the failing step in the job log. A provenance finding in the publication audit (a missing or unresolved claim) stops the job before the candidate audit, so the step then says it failed for a reason other than the named fail-closed candidate audit; fix that finding first |
 | Guest fixtures built from source | When the Python, Windows or installer gates run: the profile-zero fixture built from source and checked against its digests, its HLE import gate, Nakagawa Font Copy, and the homebrew fixtures the Windows homebrew part runs | Read the failing step in the job log |
-| Main smoke steps of Hygiene and security | The compact import and publication smoke (`tools/import_audit_gate.py`) and the provenance record gap check. This job runs them only on a push to `main` that does not start the native gates. When the native gates run after a push to `main`, and on every manual, nightly and merge-group run, their `core` part runs the same commands instead. On pull requests these steps are skipped | Run `python tools/import_audit_gate.py` and `python tools/provenance_record_gap.py --check` |
+| Main smoke steps of Hygiene and security | The compact import and publication smoke (`tools/import_audit_gate.py`) and the provenance record gap check. This job runs them only on a push to `main` that does not start the native gates. When the native gates run after a push to `main`, and on every manual, nightly and merge-group run, their `core` part runs the same commands instead. On pull requests this job's two steps are skipped; one that runs the native gates runs the commands in `core` | Run `python tools/import_audit_gate.py` and `python tools/provenance_record_gap.py --check` |
 | Android launcher build | When the native gates run: the Android launcher builds into an APK with Gradle and the pinned NDK, and the APK carries its native libraries | Read the failing step in the log; [`docs/ANDROID_DEVELOPMENT.md`](docs/ANDROID_DEVELOPMENT.md) has the local build |
 | C coverage (informational), Upload coverage to Codecov (informational) | Coverage measurement only: the upload sends the Python tooling gates' coverage to Codecov when they ran; C coverage runs only nightly and on a manual run, so a pull request shows it skipped. Neither is required, and an upload failure or a Codecov outage never fails a gate | Nothing in your change to fix ([Coverage](docs/CI.md#coverage)) |
 | Static analysis (informational) | On a manual run only, so a pull request shows it skipped: cppcheck and a small set of clang-tidy's checks read the project's own C sources and list what they find. Not required | Nothing in your change to fix ([Static analysis on request](docs/CI.md#static-analysis-on-request)) |
@@ -281,7 +280,7 @@ follow the tiers in [Quick and full checks](docs/CI.md#quick-and-full-checks).
 | Quick Linux C compile, Quick Python tests (selected), Quick player UI tests | On a quick run only, each when your changed paths route it: every CMake target built with the strict Linux flags (the default and the Release configuration) after a C, C++ or CMake change; a time-limited selection of Python tests and tree readers; the player UI tests after a change under `src/player/` or `src/ui/`, to their tests or to a document a native test reads. The full checks run the same commands again before landing ([Early gates](docs/CI.md#early-gates)) | Run the command the failing step shows; for the Python job, `python -m unittest tools.<module>` |
 | CI quick checks | The aggregate of the quick checks, the routed quick jobs above included | Fix the failing job it names |
 | CI required | The aggregate of the full checks; skipped on a quick run | Fix the failing job it names |
-| Trusted CI verdict | The status the `main` ruleset requires. The default branch's copy of the verdict checks that `CI required`, `Hygiene and security`, `OSV Vulnerability Scan`, `dependency-review` and `Trusted provenance attestation` each ran once at your exact head, from the workflow that should run them, and passed. `CI required` stands for the full checks your change routes; a job marked informational does not count. The verdict also refuses a change to a workflow, an action or a CI tool until a maintainer approves it | Fix the job it names; a CI change waits for the maintainer ([Trusted CI verdict](docs/CI.md#trusted-ci-verdict)) |
+| Trusted CI verdict | The status the `main` ruleset requires. The default branch's copy of the verdict looks for five jobs: `CI required`, `Hygiene and security`, `OSV Vulnerability Scan`, `dependency-review` and `Trusted provenance attestation`. For each it takes the newest run for your head that was not cancelled, of the workflow that should run it, and asks for exactly one job of that name that passed. An attestation run started from `main` counts for the head its run name gives. `CI required` stands for the full checks your change routes; a job marked informational does not count. The verdict also refuses a change to a workflow, an action or a CI tool until a maintainer approves it | Fix the job it names; a CI change waits for the maintainer ([Trusted CI verdict](docs/CI.md#trusted-ci-verdict)) |
 
 Automated reviewers' comments are advisory, but every review thread must be resolved before a merge (the branch
 ruleset requires it).
@@ -657,9 +656,10 @@ In your pull request, say who wrote each new file (and with which AI tool, if an
 another project, the project, exact revision and licence. List the new files in the pull request; do not edit `PUBLIC_EXPORT.json` or the ledger to make the check pass. The maintainer admits each new
 file's origin: its class and, for imported code, the upstream project, revision and licence. Your later edits to
 a file you wrote need no new admission, as long as that claim still holds. The exception is a file imported
-byte-identical from another project: the admission binds its exact bytes. To change one, ask first. Its row in that
-directory's `PROVENANCE.md` must move to LOCAL DELTA, which needs a new admission. Before admitting, the maintainer's
-tool checks the new files against the rewriting hooks the base branch's `.pre-commit-config.yaml` declares (today
+byte-identical from another project: the admission binds its exact bytes. To change one, ask first. An update to a new
+upstream revision keeps it byte-identical and pins its row in that directory's `PROVENANCE.md` again; a change of your
+own moves the row to LOCAL DELTA. Both wait for the maintainer ([what to do](#provenance-controls)).
+Before admitting, the maintainer's tool checks the new files against the rewriting hooks the base branch's `.pre-commit-config.yaml` declares (today
 trailing whitespace and end of file) and against Git's LF line-ending normalization. It refuses if either would
 change a byte. Run `python -m pre_commit run --files <new files>`, convert any CRLF line endings to LF yourself
 (pre-commit does not), and commit the result before asking for admission. The

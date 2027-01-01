@@ -801,11 +801,12 @@ generated chunk policy.
 the areas it names. Re-check live source before changing these; PR numbers are navigation, not evidence.
 
 - **Interpreter floor (PR #118):** the interpreter is a fail-closed floor: only analyzer-owned spans run, unsupported forms fail closed; not an all-Allegrex interpreter.
-  In `src/rt/guest_interp.c`, `fetch_instruction` first refuses an address that is not a multiple of four
-  (`SR_GUEST_INTERP_MISALIGNED_PC`). After that, an address in a span but not in guest memory ends with
-  `SR_GUEST_INTERP_MEMORY_FAULT`, one just past a span's end, or whose word a span holds only in part, with
-  `SR_GUEST_INTERP_FETCH_BOUNDARY`, and any other with `SR_GUEST_INTERP_NOT_EXECUTABLE`. A module placed at run time
-  decides alone for its own image: there, every aligned address outside its translated code is not executable.
+  In `src/rt/guest_interp.c`, `fetch_instruction` decides in this order. An address that is not a multiple of four
+  ends with `SR_GUEST_INTERP_MISALIGNED_PC`. In the image of a module placed at run time only that module decides, and
+  a word not wholly in its translated code ends with `SR_GUEST_INTERP_NOT_EXECUTABLE`. Anywhere else a span must hold the
+  whole four-byte word. A word that the module or a span holds but guest memory does not ends with
+  `SR_GUEST_INTERP_MEMORY_FAULT`. When no span holds the whole word, an address inside a span or at its end gives
+  `SR_GUEST_INTERP_FETCH_BOUNDARY`, and every other address `SR_GUEST_INTERP_NOT_EXECUTABLE`.
   `execute_noncontrol` ends an instruction without a supported form with `SR_GUEST_INTERP_UNSUPPORTED`.
 - **Links and condition registers (issue #5706):** both paths link before the slot even when a likely branch annuls it. The interpreter also
   accepts VFPU condition branches, CC transfers, `vcmp` and the three prefix barriers. On straight-line paths

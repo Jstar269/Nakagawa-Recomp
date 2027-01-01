@@ -27151,9 +27151,10 @@ class Record20261015Tests(unittest.TestCase):
         )
         selftest = (self.root / "tests" / "native" / "hle_thread_selftest.c").read_text(
             encoding="utf-8")
-        for name in names:
+        # The VTimer test runs in the whole selftest and in its --vtimer part.
+        for name, calls in zip(names, (1, 1, 2), strict=True):
             self.assertEqual(selftest.count(f"static void {name}(void)"), 1)
-            self.assertRegex(selftest, rf"(?m)^ +{name}\(\);")
+            self.assertEqual(selftest.count(f" {name}();"), calls, name)
         hle = hle_sources.text(self.root)
         for nid, name in ((0x38553111, "sceAudioSRCChReserve"), (0x5c37c0ae, "sceAudioSRCChRelease"),
                           (0xe0727056, "sceAudioSRCOutputBlocking")):

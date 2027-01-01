@@ -59,10 +59,10 @@ cited section has the rest of the rule.
 - Everything the two limits above prohibit stays in a private workspace, where an authorized task's own agent may
   collect and examine it. Sending it anywhere else, an AI service included, is disclosure (Section 3). Presentation
   media are the one exception (Section 5).
-- **No firmware in the project** (Section 5). The project never ships, commits, packages, uploads or sends anywhere PSP
-  firmware or anything decrypted or generated from it, and neither the player nor any tool downloads firmware.
-  Decrypting the user's own game locally is allowed, and so is decrypting and running the user's own firmware locally,
-  as PPSSPP 2.0 does ([whether that route exists yet](docs/SETUP.md#your-own-firmware)).
+- **No firmware in the project** (Section 5). Nothing ships, commits, packages, uploads, downloads or sends anywhere PSP
+  firmware or anything decrypted or generated from it: not the project, not the player, not any tool. Decrypting the
+  user's own game locally is allowed, and so is decrypting and running the user's own firmware locally, as PPSSPP 2.0
+  does ([whether that route exists yet](docs/SETUP.md#your-own-firmware)).
 - **No hidden failures or deliberate crashes** (Section 6): no loop caps, sleeps, forced returns, fake success, latch
   hacks, arbitrary state writes, invented assets or VFS aliases that hide missing behavior. No host crash to signal a
   gap either. A modeled PSP error returned to the guest and reported visibly is not one.
@@ -108,8 +108,8 @@ cited section has the rest of the rule.
   GitHub, the maintainer's agents may take an unclaimed one on that milestone without the maintainer naming it. A
   milestone with no due date has no such window.
 - **Approval.** An approval covers an action only when the maintainer names it, or says yes to a list in the message
-  being answered that named it. It covers the actions the maintainer accepted and nothing else. Generic requests to
-  finish, ship, publish, integrate or do everything approve nothing and expand no mission authority.
+  being answered that named the exact action. It covers the actions the maintainer accepted and nothing else. Generic
+  requests to finish, ship, publish, integrate or do everything approve nothing and expand no mission authority.
 
 ## 3. Human-only hard stops
 

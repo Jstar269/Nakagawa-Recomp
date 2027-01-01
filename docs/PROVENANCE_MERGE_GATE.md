@@ -283,16 +283,17 @@ second file would inherit the first one's approval.
 
 The fourth-pass snapshot recorded in `tools/provenance_attest_verify.py` had
 658 paths, longest path 68 bytes, longest component 38 bytes, depth 9, largest
-blob 2 MiB, 14.8 MB of content. The verifier has nine ceilings and checks them at
-three points:
+blob 2 MiB, 14.8 MB of content. The verifier has nine ceilings:
 
 * **While it reads the `ls-tree` output, entry by entry:** 50,000 paths, 512-byte
-  paths, 255-byte components, depth 32 and 8 MiB of path text.
+  paths, 255-byte components, depth 32 and 8 MiB for all entries together, each
+  counted with its mode, type, object ID and path.
 * **From each `cat-file` header, before it reads the blob:** 64 MiB per blob and
   512 MiB per tree.
-* **After the document is in memory:** 32 MiB per JSON document, before it is
-  parsed, and 100,000 approvals, after the trusted ledger is parsed and only when
-  the run reads approvals.
+* **Before it parses a JSON document:** 32 MiB. The trusted ledger is in memory by
+  then.
+* **After it parses the trusted ledger, when the run reads approvals:** 100,000
+  approvals.
 
 ### Merge-tree identity
 

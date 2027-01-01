@@ -387,7 +387,12 @@ def _generate(repo: Path, base: str | None) -> tuple[bytes, bytes, bytes, list[t
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(
+        description=__doc__.splitlines()[0],
+        epilog="A refusal prints a code and the reason: read the reason first. GENERATED_LEDGER_INVALID can also "
+               "mean that the ledger the branch started from is damaged, which the maintainer repairs. The codes: "
+               "CONTRIBUTING.md, Provenance controls. Exit codes: 0 refreshed (or --check reported), 1 refused, "
+               "2 the verifier rejected an input, 3 the refreshed files could not be staged.")
     parser.add_argument("--repo", type=Path, default=ROOT,
                         help="repository to refresh (default: the repository this tool lives in)")
     parser.add_argument("--base", default=None,

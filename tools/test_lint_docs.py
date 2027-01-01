@@ -2468,6 +2468,12 @@ class TestContributorRules(unittest.TestCase):
         self.assertIn("no external service", binding, evidence)
         self.assertIn("their own loopback servers", binding, evidence)
 
+    def test_no_firmware_or_anything_made_from_it(self) -> None:
+        limit = " ".join(self.section("AGENTS.md", "- **No firmware in the project**", "\n- ").split())
+        verbs = ("ships", "commits", "packages", "uploads", "downloads", "sends anywhere")
+        self.assertRegex(limit, r"Nothing " + r"[^.]*\b".join(verbs)
+                         + r" PSP firmware or anything decrypted or generated from it\b")
+
     def test_private_workspace_covers_both_limits(self) -> None:
         limits = [" ".join(item.split()) for item in
                   self.section("AGENTS.md", "### Hard limits", "\n## ").split("\n- ")[1:]]
@@ -2507,6 +2513,14 @@ class TestContributorRules(unittest.TestCase):
         evidence = f"docs/ARCHITECTURE.md: {rule}\nsrc/rt/guest_interp.c fetch_instruction refuses with: {fetch}"
         # Every way a fetch is refused, so the page cannot promise one reason for all of them.
         self.assertEqual(set(re.findall(r"`(SR_GUEST_INTERP_\w+)`", said)), fetch, evidence)
+        # Each reason stands behind its own condition, in the order in which the source checks them.
+        expected = (("not a multiple of four", "MISALIGNED_PC"), ("not wholly in its translated code", "NOT_EXECUTABLE"),
+                    ("guest memory does not", "MEMORY_FAULT"), ("inside a span or at its end", "FETCH_BOUNDARY"),
+                    ("every other address", "NOT_EXECUTABLE"))
+        steps = re.findall(r"(.*?)`SR_GUEST_INTERP_(\w+)`", said)
+        self.assertEqual([reason for _, reason in steps], [reason for _, reason in expected], evidence)
+        for (text, _), (condition, _) in zip(steps, expected, strict=True):
+            self.assertIn(condition, text, evidence)
         self.assertTrue(functions["execute_noncontrol"].endswith("return SR_GUEST_INTERP_UNSUPPORTED;"), evidence)
         self.assertRegex(rest, r"^ ends an instruction without a supported form with `SR_GUEST_INTERP_UNSUPPORTED`", evidence)
         self.assertIn("only analyzer-owned spans run", rule, evidence)

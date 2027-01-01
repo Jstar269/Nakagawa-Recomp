@@ -191,7 +191,7 @@ People who sent changes to Nakagawa Recomp:
   [#5316](https://github.com/Jstar269/nakagawa-recomp/pull/5316),
   [#5317](https://github.com/Jstar269/nakagawa-recomp/pull/5317)) and the start and end calls of the MP4 library
   ([#5322](https://github.com/Jstar269/nakagawa-recomp/pull/5322)). They also found first that games built on Linux
-  had no fonts ([#5321](https://github.com/Jstar269/nakagawa-recomp/pull/5321)); the repair is
+  lacked the project's stand-in fonts ([#5321](https://github.com/Jstar269/nakagawa-recomp/pull/5321)); the repair is
   [#5517](https://github.com/Jstar269/nakagawa-recomp/pull/5517).
 - **FractalEngineer** — immediate-mode drawing and the first steps for games without a profile
   ([#1757](https://github.com/Jstar269/nakagawa-recomp/pull/1757)).
