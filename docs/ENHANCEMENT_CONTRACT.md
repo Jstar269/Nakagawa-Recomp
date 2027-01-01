@@ -2789,9 +2789,10 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   present can start a check or rebuild. One check can compare every tile on a changed page. Later ones wait for
   another draw. No time budget exists.
 - **Text without memory.** When an image, a rebuild or an upload gets no memory, or the page's image does not fit the
-  budget, the game's own letters are drawn until their texels or the render scale change, or the page leaves the
-  texture cache. They are not tried again when memory is free later. At 8x a page's image takes four times the memory
-  of 4x, so this comes sooner.
+  budget, that rectangle shows the game's own letters until their texels or the render scale change, or the page leaves
+  the texture cache. It is not tried again when memory is free later. Other rectangles of the page are. If even the
+  page's table of tiles gets no memory, the next draw tries again. At 8x a page's image takes four times the memory of
+  4x, so a lack of memory comes sooner.
 - **Stamps.** `ACE_MODE: glyphs on (...)` after the `ACE_MODE: on` line, `GLYPHS: on (per_present=48,
   tolerance=2)` when the renderer starts, followed by the line section 11.3.5 describes, the report's `glyphs`
   (`true`, or `false` with its reason under `unavailable`) and the feature words' `sharp game text`, and

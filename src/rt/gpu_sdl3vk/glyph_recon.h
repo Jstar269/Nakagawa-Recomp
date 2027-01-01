@@ -74,8 +74,7 @@ extern "C" {
 #define NK_GLYPH_PARTIAL_HIGH 240
 #define NK_GLYPH_SOFT_RATIO 1.2f
 /* Draws that can start a check or rebuild of new or changed text per present. One check can compare every tile on a
- * changed page. A draw past the limit uses the game's own picture. Text that got no memory before is tried again
- * beside these, within counts of its own (glyph_gpu.inc). */
+ * changed page. A draw past the limit uses the game's own picture. */
 #define NK_GLYPH_PER_PRESENT 48
 /* The downsample check: each texel of the 1x rectangle must equal the mean of its f x f block of
  * the rebuilt tile within this many 8-bit steps. Quantizing the tile costs at most half a step. */

@@ -158,7 +158,8 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   render scale, checked against the game's own bytes. A page with a rebuilt rectangle
   costs the page's GPU memory times the render scale squared (a 256x256 page at 4x is 4 MB, at 8x 16 MB), taken from the
   same budget as texture scaling (`SR_TEX_SCALE_BUDGET_MB`). At most 48 draws of new or changed text per present
-  can start a check or rebuild on the game's thread. Text that gets no memory stays as the game drew it until it changes.
+  can start a check or rebuild on the game's thread. Text that gets no memory can stay as the game drew it until the
+  text or the resolution changes, or its page leaves the texture cache.
   One check can cover a page. Text drawn as triangles or from a page in VRAM stays as the game made it. The rules
   are in [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1013-sharp-game-text).
 - **Finer Bezier and spline patches (Finer patches).** A part of Enhanced and Ace, off by default and in no graphics
