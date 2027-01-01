@@ -4740,6 +4740,16 @@ int main(int argc, char **argv) {
         fixture = (ROOT / "tests/native/hle_thread_selftest.c").read_text(encoding="utf-8")
         self.assertEqual({disc: marker.encode() for disc, marker in rows},
                          {disc: pair[0] for disc, pair in iso_inspect._HD_UMD.items()})
+        # The Android picker knows an install folder by the same names.
+        launcher = (ROOT / "android/app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
+                    ).read_text(encoding="utf-8")
+        names = re.findall(r'hd = root\.name\.matches\("([^"]+)"\);', launcher)
+        self.assertEqual(len(names), 1)
+        picked = set()
+        for name in names[0].split("|"):
+            head, last = re.fullmatch(r"(\w+?)(?:\[(\w+)\])?", name).groups()
+            picked |= {head + char for char in last} if last else {head}
+        self.assertEqual(picked, {disc for disc, _ in rows})
         discs = fixture.split("void test_hd_disc(void)", 1)[1].split("};", 1)[0]
         self.assertCountEqual(rows, re.findall(r'\{"(\w+)", (?:NULL|"([^"]+)"), [01]\}', discs))
         hd76 = {disc for disc, (_, mib) in iso_inspect._HD_UMD.items() if mib == 76}

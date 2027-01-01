@@ -370,7 +370,8 @@ static void check_run_records(const char *path, const GeState *initial, const Ge
 
 int main(int argc, char **argv) {
     assert(argc == 2);
-    uint8_t *arena = (uint8_t *)calloc(SR_GUEST_RAM_END, 1);
+    size_t arena_bytes;
+    uint8_t *arena = ge_capture_new_arena(&arena_bytes);   /* as ge_replay makes its own */
     assert(arena);
     g_mem = arena + 0x08000000u;
     GeState initial, final;
@@ -425,6 +426,7 @@ int main(int argc, char **argv) {
     /* #6282, the last byte of the selected arena must survive a sparse replay.
      * A zero profile in the old header describes only the original 64 MiB arena. */
     uint32_t last = SR_GAME_RAM_MIB == 76 ? 0x0cbfffffu : 0x0bffffffu;
+    assert(arena_bytes == (size_t)last + 1u);
     arena[last] = 0x59;
     assert(ge_capture_begin(argv[1], 78, 0x08800000u, &initial, zbuf));
     ge_capture_note_memory(last, 1);

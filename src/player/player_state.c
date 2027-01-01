@@ -21268,7 +21268,12 @@ static bool player_saves_copy_file(const char *from, const char *to, PlayerSaves
     bool ok = true;
     uint64_t file_bytes = 0;
     if (!in || (copy->exdata && !nk_platform_exdata_file(in))) {
-        if (in) fclose(in);
+        const bool opened = in != NULL;
+        if (opened) fclose(in);
+        if (opened && nk_platform_get_file_size(from) > (int64_t)UINT32_MAX) {
+            snprintf(copy->problem, sizeof(copy->problem), "%s", NK_UI_STR(ADAPTER_EXDATA_SIZE));
+            return false;
+        }
         snprintf(copy->problem, sizeof(copy->problem), "%s could not be read.", from);
         copy->step = PLAYER_SAVES_STEP_READ;
         return false;

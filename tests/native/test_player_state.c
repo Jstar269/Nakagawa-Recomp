@@ -26435,6 +26435,7 @@ static void test_add_exdata(void) {
         assert(!fclose(large));
         assert(player_app_add_save(s.app, 0, pick, false, false, "20261105-110000", NULL, 0, error,
                                    sizeof error) == PLAYER_SAVES_FAILED);
+        assert(strstr(error, NK_UI_EN_ADAPTER_EXDATA_SIZE));    /* its size, not "could not be read" */
         assert(nk_remove_utf8(target) == 0);
     } else note_case_not_run("EXDATA stream limit needs a sparse file");
     assert(player_app_add_save(s.app, 0, pick, false, false, "20261105-110000", NULL, 0, error,

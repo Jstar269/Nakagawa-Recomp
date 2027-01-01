@@ -925,7 +925,8 @@ static int fbd_self_check(void) {
                "a --repeat past unsigned long is refused");
 
     /* The cells below run on a guest arena, as a replay does. */
-    uint8_t *arena = (uint8_t *)calloc(SR_GUEST_RAM_END, 1);
+    size_t arena_bytes;
+    uint8_t *arena = ge_capture_new_arena(&arena_bytes);
     if (!arena) { fprintf(stderr, "FAIL no guest arena for the self-check\n"); return 1; }
     g_mem = arena + 0x08000000u;
     static uint16_t zbuf[GE_CAPTURE_ZBUF_WORDS];
@@ -1304,7 +1305,8 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "--fbd-self-check") == 0) return argc == 2 ? fbd_self_check() : 2;
     if (strcmp(argv[1], "--write-synthetic") == 0) {
         if (argc != 3 && argc != 4) { usage(argv[0]); return 2; }
-        uint8_t *arena = (uint8_t *)calloc(SR_GUEST_RAM_END, 1);
+        size_t arena_bytes;
+        uint8_t *arena = ge_capture_new_arena(&arena_bytes);
         if (!arena) return 2;
         g_mem = arena + 0x08000000u;
         int ok = fbd_write_synthetic(argv[2], argc == 4 ? argv[3] : "basic");
@@ -1362,7 +1364,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "ge_replay: invalid fixture %s\n", fixture_path);
         return 2;
     }
-    uint8_t *arena = (uint8_t *)calloc(SR_GUEST_RAM_END, 1);
+    size_t arena_bytes;
+    uint8_t *arena = ge_capture_new_arena(&arena_bytes);
     if (!arena) { ge_capture_free(&fixture); return 2; }
     g_mem = arena + 0x08000000u;
     sr_perf_init();

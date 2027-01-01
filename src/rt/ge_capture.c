@@ -65,6 +65,13 @@ static int read_exact(FILE *file, void *data, size_t size) {
     return size == 0 || fread(data, 1, size, file) == size;
 }
 
+uint8_t *ge_capture_new_arena(size_t *bytes) {
+    *bytes = SR_GUEST_RAM_END;
+    uint8_t *arena = (uint8_t *)calloc(*bytes, 1);
+    if (!arena) *bytes = 0;
+    return arena;
+}
+
 void ge_capture_free(GeCaptureFixture *fixture) {
     if (!fixture) return;
     free(fixture->initial_zbuf);

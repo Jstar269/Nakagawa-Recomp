@@ -479,7 +479,7 @@ int sched_reset_for_loadexec(void) {{ return g_loadexec_armed; }}
 void sched_set_guest_process_gp(uint32_t gp) {{ (void)gp; }}
 void sr_mem_reset(void) {{}}
 /* The scheduler's half runs in sched_selftest and hle_thread_selftest --memory-profile. */
-static char g_root_args[16];
+static char g_root_args[4096];
 static uint32_t g_root_args_size;
 int sched_set_root_arguments(const void *bytes, uint32_t size) {{
     if (!bytes || !size || size > sizeof(g_root_args)) return 0;
@@ -957,6 +957,9 @@ int main(int argc, char **argv) {{
         uint32_t expected_argp = 0x09f00000u - ((expected_arglen + 15u) & ~15u);
         if (g_module_start_arglen != expected_arglen) return 109;
         if (g_module_start_argp != expected_argp || g_mock_alloc_calls != 0u) return 110;
+        /* The first thread's own copy. */
+        if (g_root_args_size != expected_arglen ||
+            strcmp(g_root_args, "disc0:/PSP_GAME/SYSDIR/SYNTHETIC.BIN") != 0) return 140;
         if (strcmp(g_module_start_arg, "disc0:/PSP_GAME/SYSDIR/SYNTHETIC.BIN") != 0) return 111;
         return 0;
     }}

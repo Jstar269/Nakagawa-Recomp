@@ -206,6 +206,7 @@ NkSnapStatus nksnap_load_file(const char *path, NkSnapshot *out, char *detail, s
         set_detail(detail, cap, "cannot open %s", path);
         return NKSNAP_IO_ERROR;
     }
+    if (SR_GAME_RAM_MIB > 64) { fclose(f); return NKSNAP_MEMORY_PROFILE; }   /* not read at all */
     size_t used = 0, room = 1u << 16;
     uint8_t *buf = (uint8_t *)malloc(room);
     if (!buf) { fclose(f); return NKSNAP_NO_MEMORY; }

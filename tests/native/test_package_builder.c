@@ -2251,7 +2251,7 @@ static void test_download_storage_failure_names_its_cause(void) {
             storage_download(&big, large, dest, code, sizeof(code), message, sizeof(message));
             assert_says_disk_full(code, message, action);
         } else {
-            printf("[PACKAGE_BUILDER_TEST] SKIP: no /dev/full for the full-disk writes\n");
+            omitted("the full-disk writes need /dev/full");
         }
 #endif
     }

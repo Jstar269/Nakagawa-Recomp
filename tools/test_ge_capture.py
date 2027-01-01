@@ -108,6 +108,12 @@ class TestGeCaptureWiring(unittest.TestCase):
     def test_replay_links_production_optimized_ge_object(self):
         makefile = read_makefile(ROOT)
         replay_rule = makefile.split("ge-replay:", 1)[1].split("# selftest", 1)[0]
+        # The selftest checks the size of the arena ge_capture_new_arena makes, so a replay may
+        # make none of its own.
+        replay = (RT / "ge_replay.c").read_text(encoding="utf-8")
+        self.assertEqual(len(re.findall(r"uint8_t \*arena = ge_capture_new_arena\(", replay)),
+                         len(re.findall(r"\bg_mem = arena \+", replay)))
+        self.assertNotRegex(replay, r"arena\s*=\s*\(uint8_t \*\)")
         self.assertIn("$(RT_GE_O)", replay_rule)
         self.assertNotIn("src/rt/ge.c", replay_rule)
 
