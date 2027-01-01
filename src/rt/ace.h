@@ -31,7 +31,8 @@
  * other value (texscale=1, texscale=7, smart2d=yes) refuses the line. files (patch or off, 11.3.15)
  * and captions (on or off, 10.28) may be left out too, and are off then; files=patch needs tier=ace.
  * lines (smooth or off, 10.29, 11.3.14) may be left out too: a missing lines or lines=off is off, and
- * lines=smooth needs tier=ace.
+ * lines=smooth needs tier=ace. light (pixel or off, 10.30, 11.3.17) may be left out as well: a missing
+ * light or light=off is off, and light=pixel does not need tier=ace.
  *
  * Off is authentic: every Ace branch in the runtime sits behind g_ace_on, which stays 0, so the
  * Vulkan device, every sampler, the guest shaders, the presents and the observation counters
@@ -44,6 +45,7 @@
  * stay the PSP's; with glyphs=on at a render scale of 2 to 8, the pixels of small text sprites in
  * the frames the guest keeps; with texscale=2..6 or smart2d=on, the pixels of textured draws in
  * those frames; with lines=smooth at a render scale above 1x, the pixels of sloped lines in them; with
+ * light=pixel, the pixels of 3D triangles the PSP's lamps light from normals in them; with
  * files=patch, the bytes a package puts in the disc files the guest reads), and
  * the run says so ("ACE_MODE: on (...)" at start, an exit line, and the flight recorder's
  * runtime.enhancements block).
@@ -91,6 +93,7 @@
 #define ACE_TEXSCALE_MAX 6      /* texscale's largest factor (tex_scale.h NK_TEX_SCALE_MAX) */
 #define ACE_HAS_SMART2D 1       /* smart2d=on: nearest sampling for 1:1 2D draws above 1x (10.10, 11.3.3) */
 #define ACE_HAS_LINES 1         /* lines=smooth: a sloped line is one strip above 1x (10.29, 11.3.14) */
+#define ACE_HAS_LIGHT 1         /* light=pixel: the PSP's lamps worked out for every pixel (10.30, 11.3.17) */
 #define ACE_HAS_FILES 1         /* files=patch: a package's byte ranges over disc files (11.3.15) */
 #define ACE_HAS_CAPTIONS 1      /* captions=on: the user's own captions over a game's movies (10.28) */
 
@@ -155,6 +158,8 @@ typedef struct {
     int wide_shape;  /* AceWideShape (#4966): 0 adaptive (follow the window), else 16:9, 21:9 or 32:9 */
     int lines;       /* lines=smooth: a sloped line is one strip, one PSP pixel wide, at a render scale
                         above 1x (guest-visible, 10.29 and 11.3.14) */
+    int light;       /* light=pixel: a lamp's light is worked out for every pixel of a lit triangle, not only at
+                        its corners (guest-visible, 10.30 and 11.3.17) */
 } AceConfig;
 
 typedef enum {
@@ -181,6 +186,7 @@ typedef enum {
     ACE_FEATURE_TEXSCALE,
     ACE_FEATURE_SMART2D,
     ACE_FEATURE_LINES,
+    ACE_FEATURE_LIGHT,
     ACE_FEATURE_FILES,
     ACE_FEATURE_CAPTIONS,
     ACE_FEATURE_COUNT

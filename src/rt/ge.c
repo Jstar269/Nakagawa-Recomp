@@ -4442,6 +4442,7 @@ static void load_vtx(uint32_t addr, const VFmt *vf, Vtx *o) {
     float pz; read_pos(addr, vf, &o->x, &o->y, &pz);
     o->z = pz; o->rw = 1.0f; o->fog = 1.0f;
     o->proj = 0; o->rq = 1.0f; o->highlight = 0u;
+    memset(&o->light, 0, sizeof o->light);
     if (s_prim_uv.held) {
         o->u = s_prim_uv.u; o->v = s_prim_uv.v;
         if (s_prim_uv.proj) ge_tex_divide(1, s_prim_uv.q, ge.tex_w, ge.tex_h, &o->u, &o->v);
@@ -5707,7 +5708,7 @@ static inline int floatBitsToInt(float f) { int32_t i; memcpy(&i, &f, 4); return
 static inline float intBitsToFloat(int i) { float f; int32_t v = i; memcpy(&f, &v, 4); return f; }
 static inline float ge_f(int i) { return (float)i; }
 static inline int ge_i(float f) { return (int)f; }
-/* ---- BEGIN ge_light_pow (shared text: identical in src/rt/ge.c and shaders/psp_tnl.vert) ---- */
+/* ---- BEGIN ge_light_pow (shared text: identical in src/rt/ge.c, shaders/psp_tnl.vert and shaders/psp.frag) ---- */
 /* x^e as the GE's lighting computes it: exp2(e * log2(x)), with log2 and exp2 each a straight
  * line between powers of two, which is what a float's own bits hold: its exponent and mantissa
  * read as one integer are log2(x) in steps of 2^-23. The result is held at 1. x at or below 0
@@ -5881,12 +5882,13 @@ static int light_specular_black(const LightConst *l, float msr, float msg, float
  * ambient/diffuse/specular for up to 4 directional, point and spot lights.
  * Material colours come from the registers or the vertex colour per MATERIALUPDATE bits. */
 /* *highlight is the specular sum as 0x00BBGGRR where it is kept apart (separate_highlight), else 0. */
+/* *facing gets bit i for each lit light i that the surface does not face away from. */
 /* Returns 0 when a lit channel is not finite. A NaN or infinite channel makes the
  * (int) conversion below host UB and the written pixel meaningless, so the caller fails the
  * primitive closed instead (CVtx::nf). Only a finite result is a defined pixel. */
 static int light_vertex(float wx, float wy, float wz, float nx, float ny, float nz,
                         int vr, int vg, int vb, int va, int *lr, int *lg, int *lb, int *la,
-                        uint32_t *highlight) {
+                        uint32_t *highlight, unsigned *facing_lights) {
     const LightConsts *lc = light_consts();
     float vrf = vr*(1.0f/255.0f), vgf = vg*(1.0f/255.0f), vbf = vb*(1.0f/255.0f);
     /* Lit alpha = material-ambient alpha * scene-ambient alpha; diffuse/specular/emissive never
@@ -5931,6 +5933,7 @@ static int light_vertex(float wx, float wy, float wz, float nx, float ny, float 
         }
         float ndl = nx*lx + ny*ly + nz*lz;
         const int facing = ndl >= 0.0f;
+        *facing_lights |= (unsigned)facing << i;
         if (ndl < 0.0f) ndl = 0.0f;
         if (comp == 2 && !isnan(ndl)) ndl = ge_light_pow(ndl, lc->spec_exp);   /* powered diffuse */
 
@@ -5966,6 +5969,112 @@ static int light_vertex(float wx, float wy, float wz, float nx, float ny, float 
     *lg = clamp8((int)(g*255.0f + 0.5f));
     *lb = clamp8((int)(b*255.0f + 0.5f));
     return lit;
+}
+
+/* ---- light for every pixel (#6401; ge_shared.h GePixelLight) -------------------------------- */
+
+static int s_pixel_light_on;              /* the backend draws it */
+static int s_pixel_light_draw;            /* the draw at hand qualifies */
+static GePixelLight s_pixel_light;        /* and these are its lamps */
+static GePixelLight s_prim_tail_light;    /* the lamps that lit the vertices kept for a PRIM of type 7 (s_prim_tail) */
+
+void ge_pixel_light_enable(int on) { s_pixel_light_on = on; }
+const GePixelLight *ge_pixel_light(void) { return s_pixel_light_draw ? &s_pixel_light : NULL; }
+
+static int ge_env_nolight(void);
+
+/* A register this large, or a NaN, could make a pixel's sums overflow. Such a draw keeps the corners' light. */
+static int light_word_ok(float v) { return fabsf(v) < 0x1p40f; }
+static int light_words_ok(const float v[3]) { return light_word_ok(v[0]) && light_word_ok(v[1]) && light_word_ok(v[2]); }
+
+static int is_black(const float c[3]) { return c[0] == 0.0f && c[1] == 0.0f && c[2] == 0.0f; }
+
+/* Called before a transform-mode draw of triangles, and answered by pixel_light_end after it. The draw
+ * qualifies when the PSP lights it from normals, blends the colours of its corners (flat shading takes one
+ * corner's for the whole triangle) and has a lamp whose light can change between them. Ambient light and a
+ * direction's ambient part are the same everywhere, so blending them is already right. The color test picks
+ * pixels by their colour: with another light a draw would lose others. In-between pictures (the motion tap)
+ * are drawn from the corners' colours, and the two kinds of picture must not take turns. */
+static void pixel_light_begin(int has_normals) {
+    s_pixel_light_draw = 0;
+    if (!s_pixel_light_on || !s_gpu || !has_normals || !ge.lighting_enable || ge_env_nolight() || ge.clear ||
+        !ge.shade_gouraud || s_motion_tap || (ge.color_test_enable && (ge.color_test & 3u) != 1u)) return;
+    const LightConsts *lc = light_consts();
+    GePixelLight *p = &s_pixel_light;
+    memset(p, 0, sizeof *p);
+    int varies = 0;
+    for (int i = 0; i < 4; i++) {
+        const LightConst *l = &lc->light[i];
+        if (!l->on) continue;
+        GePixelLamp *o = &p->lamp[p->lamps];
+        o->kind = l->type == 0 ? 0 : l->spot ? 2 : 1;
+        o->comp = l->comp;
+        o->at[0] = l->lx; o->at[1] = l->ly; o->at[2] = l->lz;
+        memcpy(o->amb, l->acol, sizeof o->amb);
+        memcpy(o->dif, l->dcol, sizeof o->dif);
+        memcpy(o->spe, l->scol, sizeof o->spe);
+        if (!light_words_ok(o->at)) return;
+        if (o->kind) {
+            memcpy(o->att, ge.light_att[i], sizeof o->att);
+            if (!light_words_ok(o->att)) return;
+            p->placed = 1;
+        }
+        if (o->kind == 2) {
+            memcpy(o->dir, l->dir, sizeof o->dir);
+            o->spot_exp = l->spot_exp;
+            o->spot_cut = l->spot_cut;
+            if (!light_words_ok(o->dir)) return;
+        }
+        varies |= !is_black(o->dif) || ((o->comp & 1) && !is_black(o->spe)) || (o->kind && !is_black(o->amb));
+        o->number = i;
+        p->lamps++;
+    }
+    if (!varies) return;
+    memcpy(p->emissive, lc->emissive, sizeof p->emissive);
+    memcpy(p->amb, lc->amb, sizeof p->amb);
+    memcpy(p->mat_amb, lc->mat_amb, sizeof p->mat_amb);
+    memcpy(p->mat_dif, lc->mat_dif, sizeof p->mat_dif);
+    memcpy(p->mat_spe, lc->mat_spe, sizeof p->mat_spe);
+    memcpy(p->eye, lc->eye, sizeof p->eye);
+    if (!light_words_ok(p->eye)) return;
+    p->mat_update = (int32_t)lc->mat_update;
+    p->separate = lc->separate;
+    p->spec_exp = lc->spec_exp;
+    s_pixel_light_draw = 1;
+}
+
+static void pixel_light_end(void) { s_pixel_light_draw = 0; }
+
+/* The same for a PRIM. One of type 7 goes on with `kept` vertices that an earlier one transformed and lit. */
+static void pixel_light_begin_prim(int has_normals, int kept) {
+    pixel_light_begin(has_normals);
+    if (kept && memcmp(&s_pixel_light, &s_prim_tail_light, sizeof s_pixel_light) != 0) s_pixel_light_draw = 0;
+}
+
+/* What light_vertex was given for a corner, and `facing_lights`, which it answered. */
+static void pixel_light_corner(GeLightVtx *o, float wx, float wy, float wz, float nx, float ny, float nz,
+                               int r, int g, int b, int a, unsigned facing_lights) {
+    o->pos[0] = wx; o->pos[1] = wy; o->pos[2] = wz;
+    o->nrm[0] = nx; o->nrm[1] = ny; o->nrm[2] = nz;
+    o->rgba = pack8888(clamp8(r), clamp8(g), clamp8(b), clamp8(a));
+    o->face = 0u;
+    for (int i = 0; i < 4; i++)
+        if ((facing_lights >> i) & 1u) o->face |= 0xFFu << (8 * i);
+}
+
+/* The corner the near plane makes at `t` between `a` and `b`. The normal is not stretched to a length of 1: the
+ * cut pieces blend to the normals that the whole triangle has. */
+static void pixel_light_lerp(const GeLightVtx *a, const GeLightVtx *b, float t, GeLightVtx *o) {
+    for (int k = 0; k < 3; k++) {
+        o->pos[k] = a->pos[k] + (b->pos[k] - a->pos[k]) * t;
+        o->nrm[k] = a->nrm[k] + (b->nrm[k] - a->nrm[k]) * t;
+    }
+    o->rgba = ge_highlight_lerp(a->rgba, b->rgba, t);   /* the lit colour's own rule */
+    o->face = 0u;
+    for (int sh = 0; sh < 32; sh += 8) {
+        const float fa = (float)((a->face >> sh) & 0xFFu), fb = (float)((b->face >> sh) & 0xFFu);
+        o->face |= (uint32_t)(fa + (fb - fa) * t + 0.5f) << sh;
+    }
 }
 
 typedef struct {
@@ -6053,6 +6162,7 @@ typedef struct {
      * between them fog begins. */
     float fog_arg;
     uint32_t highlight;   /* GeVtx::highlight */
+    GeLightVtx light;     /* GeVtx::light. Written, and read, only while s_pixel_light_draw is set. */
 } CVtx;
 
 /* The fog coefficients a vertex uses. Inf/NaN fog coefficients are VALID on the PSP: games
@@ -6216,9 +6326,12 @@ static void transform_model_vtx_clip(const ModelVtx *m, CVtx *o) {
         mat33_mul(ge.world, nx, ny, nz, &wnx, &wny, &wnz);
         float nl = sqrtf(wnx*wnx + wny*wny + wnz*wnz);
         if (nl > 0.0f) { wnx/=nl; wny/=nl; wnz/=nl; }
+        unsigned facing_lights = 0u;
         if (!light_vertex(wx, wy, wz, wnx, wny, wnz, o->r, o->g, o->b, o->a,
-                          &o->r, &o->g, &o->b, &o->a, &o->highlight))
+                          &o->r, &o->g, &o->b, &o->a, &o->highlight, &facing_lights))
             o->nf = 1;
+        if (s_pixel_light_draw)
+            pixel_light_corner(&o->light, wx, wy, wz, wnx, wny, wnz, m->r, m->g, m->b, m->a, facing_lights);
         if (lighting_started)
             primitive_profile_end(GE_PRIM_PROFILE_LIGHTING, lighting_started);
     }
@@ -6443,6 +6556,8 @@ static inline __attribute__((always_inline)) void project_cvtx(const CVtx *c, Vt
     o->fog = c->fog;
     o->r = c->r; o->g = c->g; o->b = c->b; o->a = c->a;
     o->highlight = c->highlight;
+    if (s_pixel_light_draw) o->light = c->light;
+    else memset(&o->light, 0, sizeof o->light);   /* what a backend or a saved state gets holds no unset byte */
 }
 
 /* project_cvtx for the corner of a triangle or sprite: it goes where a PSP puts it (ge_shared.h, ge_corner_rw and
@@ -6698,6 +6813,7 @@ static void clip_lerp_cvtx(const CVtx *a, const CVtx *b, float t, CVtx *o) {
     o->b = (int)((float)a->b + (float)(b->b - a->b) * t);
     o->a = (int)((float)a->a + (float)(b->a - a->a) * t);
     o->highlight = ge_highlight_lerp(a->highlight, b->highlight, t);
+    if (s_pixel_light_draw) pixel_light_lerp(&a->light, &b->light, t, &o->light);
     /* oor=2 marks a vertex CREATED by the near clip: PPSSPP's clip_interpolate re-projects
      * such vertices and re-checks the screen-grid range (clip_vtx_out_of_range below). */
     o->oor = 2; o->ozp = o->ozn = 0;
@@ -7929,6 +8045,7 @@ static void draw_patch(uint32_t op,int spline){
     }
     s_patch_quads+=(unsigned long long)pu*(unsigned long long)pv*(unsigned long long)tu*(unsigned long long)tv;
     const int gen=vf.tc_off<0;
+    if(!vf.through&&prim==0)pixel_light_begin(1);   /* patch_eval makes the normals */
     for(int py=0;py<pv;py++)for(int px=0;px<pu;px++){
         int base=(spline?py:py*3)*nu+(spline?px:px*3);
         for(int x=0;x<=tu;x++){
@@ -7959,6 +8076,7 @@ static void draw_patch(uint32_t op,int spline){
             ModelVtx *t=top;top=bottom;bottom=t;
         }
     }
+    pixel_light_end();
     free(rows);
     free(wu);
     free(all);
@@ -8269,9 +8387,10 @@ static void tnl_params(const VFmt *vf, GeTnlParams *p) {
  * for every triangle, the depth surface could not be prepared), 0 to run the CPU path. */
 static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase, uint32_t ibase,
                            int idxfmt) {
-    /* Fill's wings (wide_tri) need ge.c's own screen-space triangles, and a motion tap needs
-     * its clip positions. */
-    if (!s_gpu || !s_gpu->tnl_prim || !ge_tnl_enabled() || count < 3 || s_wide_d || s_motion_tap) return 0;
+    /* Fill's wings (wide_tri) need ge.c's own screen-space triangles, a motion tap needs its clip
+     * positions, and light for every pixel its corners in the world. */
+    if (!s_gpu || !s_gpu->tnl_prim || !ge_tnl_enabled() || count < 3 || s_wide_d || s_motion_tap || s_pixel_light_draw)
+        return 0;
     int why = tnl_state_why(type, vf);
     if (why >= 0) { tnl_decline(why); return 0; }
     uint32_t ntri = (uint32_t)ge_time_prim_count(type, count);
@@ -8825,6 +8944,7 @@ typedef struct {
     Vtx screen;                    /* where it was drawn; not set when clip was behind the eye */
     float hx, hy;                  /* the drawing position times clip.cw, which any w has */
     int through;                   /* read in through mode */
+    int pixel_light;               /* clip and screen hold a `light` */
 } PrimKept;
 
 /* What one PRIM command decoded to: the values every stage of draw_prim reads. */
@@ -8944,6 +9064,8 @@ static void project_prim_cvtx(int type, const CVtx *v, Vtx *o) {
 static void prim_kept_from_clip(PrimKept *k, int type, const CVtx *v) {
     k->clip = *v;
     k->through = 0;
+    k->pixel_light = s_pixel_light_draw;
+    if (!s_pixel_light_draw) memset(&k->clip.light, 0, sizeof k->clip.light);   /* a saved state holds no unset byte */
     k->hx = v->cx * decode_float24(ge.viewport_raw[0]) +
             (decode_float24(ge.viewport_raw[3]) - (float)(ge.offsetx & 0xFFFF) / 16.0f) * v->cw;
     k->hy = v->cy * decode_float24(ge.viewport_raw[1]) +
@@ -8959,6 +9081,7 @@ static void prim_kept_from_vtx(PrimKept *k, const Vtx *v) {
     k->clip.fog = k->clip.fog_arg = v->fog;
     k->clip.r = v->r; k->clip.g = v->g; k->clip.b = v->b; k->clip.a = v->a;
     k->through = 1;
+    k->pixel_light = 0;
     k->hx = v->x; k->hy = v->y;
     k->screen = *v;
 }
@@ -9007,6 +9130,7 @@ static void prim_keep_tail(const DrawPrimCtx *c) {
         }
     }
     s_prim_tail.n = n;
+    if (s_pixel_light_draw) s_prim_tail_light = s_pixel_light;
     memcpy(s_prim_tail.viewport_raw, ge.viewport_raw, sizeof s_prim_tail.viewport_raw);
     s_prim_tail.offsetx = ge.offsetx; s_prim_tail.offsety = ge.offsety;
     s_prim_tail.tex_w = ge.tex_w; s_prim_tail.tex_h = ge.tex_h;
@@ -9823,9 +9947,15 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
     if (resumed) carry_vertex(vbase, ibase, idxfmt, count, &vf);
     s_primitive_profile_through = vf.through;
     s_primitive_profile_counting = s_primitive_profile;
+    if (!vf.through && type >= 3 && type <= 5) {
+        int lit = vf.nrm_off >= 0;
+        for (int i = 0; i < c.npend; i++) lit = lit && c.pend[i].pixel_light;
+        pixel_light_begin_prim(lit, c.npend);
+    }
     if (vf.through) draw_prim_through(&c);
     else draw_prim_transform(&c);
     if (resumed) prim_keep_tail(&c);
+    pixel_light_end();
     s_prim_uv.held = 0;
     ge.shade_gouraud = gouraud;
     ge.fog_enable = fog;
@@ -9942,6 +10072,7 @@ static int ge_imm_vertex(uint32_t data) {
     v.b = (int)((s_ge_command[GE_VCV] >> 16) & 0xFFu);
     v.a = (int)(data & 0xFFu);
     v.highlight = 0u;
+    memset(&v.light, 0, sizeof v.light);
     g_ge_list_through_vertices++;
 
     const unsigned n = s_imm_n++;

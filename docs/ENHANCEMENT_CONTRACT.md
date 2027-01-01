@@ -1298,11 +1298,12 @@ sections 10.15.1 and 11.3.10), `depth` (`32` or `off`, section 10.20), `ssaa` (`
 section 10.22), `glyphs` (`on` or `off`, sections 10.13 and 11.3.5), `texpack` (`on` or `off`, section 11.3.4),
 `shadow` (`soft` or `off`, sections 10.23 and 11.3.13), `texscale` (`2` to `6` or `off`) and `smart2d` (`on` or
 `off`, both sections 10.10 and 11.3.3), `files` (`patch` or `off`, section 11.3.15), `captions` (`on` or `off`,
-section 10.28), `lines` (`smooth` or `off`, sections 10.29 and 11.3.14) and `cull` (`on` or `off`, section 11.3.6) are the other keys a
+section 10.28), `lines` (`smooth` or `off`, sections 10.29 and 11.3.14), `light` (`pixel` or `off`, sections 10.30 and
+11.3.17) and `cull` (`on` or `off`, section 11.3.6) are the other keys a
 line may leave out: a missing `mips`, `stick`, `load`, `depth`, `ssaa`, `peak`, `glyphs`, `texpack`, `shadow`,
-`texscale`, `smart2d`, `files`, `captions`, `lines` or
+`texscale`, `smart2d`, `files`, `captions`, `lines`, `light` or
 `cull` is off by default, `stick=<counts>`, `load=fast`, `shadow=soft`, `files=patch`, `lines=smooth` and `cull=on` need `tier=ace` (`mips=on`, `depth=32`,
-`ssaa=2|4`, `peak=limit`, `glyphs=on`, `texpack=on`, `texscale=2..6` and `smart2d=on` do not), the launcher writes
+`ssaa=2|4`, `peak=limit`, `glyphs=on`, `texpack=on`, `texscale=2..6`, `smart2d=on` and `light=pixel` do not), the launcher writes
 `;mips=on` for an Enhanced or Ace
 launch with that part on, `;load=fast`, `;shadow=soft`, `;lines=smooth` and `;cull=on` only for an Ace launch with that part on,
 `;depth=32` for an Enhanced or Ace launch with the 32-bit depth part on,
@@ -1312,9 +1313,9 @@ launch with the Unclipped sound part on, `;glyphs=on` for an Enhanced or Ace lau
 (section 11.3.5), `;texpack=on` for an Enhanced or Ace
 launch with the Texture pack part on for a title that has a pack, and `;texscale=<factor>` and `;smart2d=on` for an
 Enhanced or Ace launch with the Texture scaling or the Smart 2D filter part on. The Movie captions switch
-adds `;captions=on` in either tier. No launcher writes `files` yet: a line that carries it is written by hand. A line writes
+adds `;captions=on` in either tier, and the Smooth light switch `;light=pixel`. No launcher writes `files` yet: a line that carries it is written by hand. A line writes
 them only when on, in that order, `mips` right after `twin`, `shadow` after `texpack` (and after `pad`, below),
-`texscale`, `smart2d`, `files` and then `captions` after `shadow`, `lines` just before `cull`, and `cull` last, so a line with
+`texscale`, `smart2d`, `files` and then `captions` after `shadow`, `lines` and then `light` just before `cull`, and `cull` last, so a line with
 them off is the line without them, byte for byte. No environment variable switches a part the line carries:
 `SR_GLYPHS`, `SR_TEX_SCALE` and `SR_SMART_2D`, which once did, are retired, and a run started with one of them set to
 anything stops at once with a line that names the key (sections 10.10 and 10.13). The launcher exports all three
@@ -1452,6 +1453,8 @@ device is created with no feature outside Ace but the last two.
   reads stays 16-bit and unchanged. It is a guest-visible item, not yet admitted. Its entry is section 11.3.12.
 - **Lines:** `lines=smooth` (Ace only) draws a sloped line as one strip at a render scale above 1x, in the frames a
   present commits to guest VRAM. It is a guest-visible item. Its entry is section 11.3.14.
+- **Light:** `light=pixel` works a lamp's light out at every pixel of a triangle, in the frames a present commits to guest
+  VRAM. It is a guest-visible item, not yet admitted. Its entry is section 11.3.17.
 
 ### 10.4. Stamps and Evidence
 
@@ -1889,7 +1892,7 @@ Ace sessions draw at in place of the library's (section 10.25; any other value f
 `"ace_offer": "pending"` keeps the offer until the game's page can show it. The value then changes to
 `"shown"`. A title that follows the library everywhere and has no offer record needs no entry.
 In an `"enhanced"` block, a missing `"load"` means `"auto"`, even in older files. Other missing parts and unknown
-values are off. A saved `"off"`, `"fast"` or `"auto"` still applies. A library mode other than `enhanced` is Authentic.
+values are off; the library's `"captions"` and `"light"` are written only when on. A saved `"off"`, `"fast"` or `"auto"` still applies. A library mode other than `enhanced` is Authentic.
 A title's unknown mode follows the library. A file with no `"enhanced"` block starts in Authentic, with
 16x filtering, crisp text, the game badge and Automatic loading ready for Enhanced. Its `"title_play"` map is
 still read, so a file that sets only `"title_play": {"ULUS10000": {"mode": "ace"}}` plays that title in Ace with the
@@ -3816,6 +3819,78 @@ one strip instead (`line_strip` in `src/rt/gpu_sdl3vk/ge_gpu.c`). Section 11.3.1
   draws the same bytes as without the part. It repeats them after changes of the render scale in the same run, and
   checks what the run then says of the part. `ace-selftest` and `test_play_mode_lines_settings` check the key and the settings.
 
+### 10.30. Light for Every Pixel (`light=pixel`)
+
+A PSP works its light out at the three corners of a triangle and blends the colours in between, so a bright spot in the
+middle of a large triangle is missing and a round shape shows its flat parts
+([#6401](https://github.com/Jstar269/nakagawa-recomp/issues/6401)). With `light=pixel`, an Enhanced part, the same
+formula with the game's own lamps runs for every pixel. It needs no ray tracing, so it is for every graphics card,
+phone and handheld that runs the Vulkan renderer. Section 11.3.17 is what the guest can observe.
+
+**How light reaches the renderer.** Light for every pixel needs three things at each corner: a place, a normal and a
+lamp that reaches it. A game draws in one of these ways:
+
+| The game's triangles | What reaches `src/rt/ge.c` | With `light=pixel` |
+| --- | --- | --- |
+| Lighting on, with normals and a lamp | Lamps, material colours, normals | Lit for every pixel |
+| The same as a Bezier or spline patch | The GE makes the normals | Lit for every pixel |
+| Light painted into the corners, lighting off | Finished colours | No change |
+| Light painted into the texture | Finished pictures | No change |
+| Lighting on, but only ambient light, or only black lamps | One light for the whole surface | No change |
+| Lighting on, no normals in the vertices | No direction to light | No change |
+| 2D pictures and text (through mode, sprites) | Finished colours | No change |
+
+Many games paint the light of their scenery into the corners or the textures and use no lamp there. **Those surfaces
+stay exactly as they are.** No lamp can be recovered from a painted colour, and this part does not guess one. In some
+games it lights only the characters, and in a game without lamps it does nothing. Each run says which: its last
+`ACE_MODE: light pixel (...)` line counts the triangles it lit, and 0 means that the game gave it nothing.
+
+- **What is calculated.** `ge.c` still moves and lights every corner on the processor. It also hands the renderer each
+  corner's place and normal in the world, its colour before the light, and which lamps it faces (`GeLightVtx`), and, for
+  the draw, the lamps and materials as its own light uses them (`GePixelLight`). `pixel_light` in
+  `src/rt/gpu_sdl3vk/shaders/psp.frag` is `light_vertex` of `ge.c` again: emissive and ambient light, directional, point
+  and spot lamps with their attenuation and cut-off, diffuse and powered diffuse light, the highlight, and the material
+  colours the corners may replace. The place and the normal run across the triangle in perspective, and the normal gets
+  its length of 1 back at each pixel. The corner's colour before the light runs straight across the screen, as a PSP
+  blends colours.
+- **Equal at the corners.** At a corner the place, the normal and the colour are the corner's own, so the formula gives
+  the PSP's number there. Without full 32-bit colour the result is rounded to whole steps, as the PSP stores it.
+  Graphics arithmetic is not the processor's bit for bit, so a corner can be one step of 255 off. The alpha stays the
+  corners'.
+- **Soft highlights.** A PSP gives a surface that faces a lamp the whole highlight and one that does not none of it. For
+  every pixel that would cut a highlight off along a hard line. So where the light only grazes the surface
+  (`abs(N·L) < 1/8`) the highlight fades, through the blend of what the three corners got, and each corner keeps its own. The edge of
+  a spot lamp's cone stays as sharp as the game set it.
+- **What keeps the corners' light:** through mode, sprites, lines, points, clears, flat shading, a draw without normals
+  or without a lamp that reaches it, and a flat surface under directional lamps without a highlight, where both ways
+  agree. Also a draw with a color test, which picks pixels by colour and could lose others; a triangle with a corner
+  behind the eye; a strip that goes on after its lamps changed; a draw that the software renderer makes; and every draw
+  while smooth motion makes in-between pictures, which are drawn from the corners' colours.
+- **Textures and fog.** Only the lit colour changes. The texture function, the separate highlight (LIGHTMODE 1), fog, the
+  alpha test and blending come after it and are what they were.
+- **Cost.** With the part off: none on the graphics card, where the shaders and the vertices are the same bytes. Each
+  corner that `ge.c` holds is 32 bytes larger: 80,000 lit triangles took `ge.c` alone 14.3 ms instead of 13.8 on one
+  cloud processor, and unlit ones the same time as before. With it on: 36 more bytes for each corner drawn, one 480-byte
+  record for each set of lamps in a batch, about 45 MB of buffers, and the formula once for each pixel of a lit
+  triangle, for each lamp. A draw that reads the colours below it takes the snapshot path, also where the interlock path
+  is on. `SR_GPU_TNL=1` hands lit draws back to the processor. No graphics card, phone or handheld has been measured.
+- **Ray traced light.** The two never run together. `light` is one key with one value: traced light
+  ([#1330](https://github.com/Jstar269/nakagawa-recomp/issues/1330)) is to be another value of it, which a build that
+  does not know it refuses, and not a second switch. A draw whose light is traced takes its lamps from the scene record,
+  which holds the same registers, and must not get `GePixelLight` as well. A device that cannot trace uses
+  `light=pixel`. Contact shadows ([#6388](https://github.com/Jstar269/nakagawa-recomp/issues/6388)) work from the
+  finished picture's depth, which this part doesn't change, so the two can run together. Relief
+  ([#6389](https://github.com/Jstar269/nakagawa-recomp/issues/6389)) would change the normal that `pixel_light` uses.
+- **Tests.** `gpu-coherence-selftest`'s `pixel-light` draws a mesh of large triangles under each kind of lamp and
+  compares it with `ge.c`'s own light on the same mesh cut 96 by 96. It checks the bright spot under a near lamp, the
+  corners against the PSP's numbers, the edge of a highlight and of a cone, and that each draw in the list above gives
+  the same bytes as without the part. With `light=off` nothing is made, and `ge-scene-selftest` compares the corners
+  that `ge.c` hands over byte for byte. `ace-selftest`, `test_play_mode_lines_settings` and `test_graphics_presets`
+  check the key and the settings; `tools.test_shader_embed` checks that the shaders a run without the part uses are the
+  same bytes as before.
+- **Not done.** No game has been run with it, and no picture of a real game compared. Ultra leaves it off until the runs
+  of section 11.2, item 4, exist.
+
 ## 11. Guest-Visible Items
 
 Sections 10.3, 10.6, 10.8, 10.11 and 10.22 describe host-only features: what the guest reads, in its registers, memory and timing, is the
@@ -5383,3 +5458,29 @@ The rest of this entry specifies future work.
 5. Four held windows at 30 updates each must raise no `ENHANCEMENT_LOGIC_SLOWED`. Four unheld windows at
    that rate must still warn. Check the HUD, player line, late pad plan, rate report, switch log and totals.
 6. Record and replay across a hold with `SR_DETERMINISTIC_CLOCK=1`. Compare switches and checkpoints.
+
+#### 11.3.17. Light for Every Pixel (`light=pixel`, Not Yet Admitted)
+
+The feature of section 10.30 ([#6401](https://github.com/Jstar269/nakagawa-recomp/issues/6401)). How it draws is described
+there; this entry is what the guest can observe.
+
+- **Status: guest-visible, not yet admitted.** It is off by default and in no graphics preset. The runs of section 11.2,
+  item 4, do not exist yet. Each present commits the frame it shows to guest VRAM, so a frame with this light is the frame
+  the guest keeps. Its key, its library and per-title settings and this entry are in place (items 2, 3 and 6).
+- **Key and off switch.** `light=pixel` or `light=off` on the launch line (section 10.1), an optional key in an Enhanced or
+  an Ace line: a line without it reads as off, and any other value refuses the line. The player has a library setting and a
+  per-title setting, "Smooth light" (`"light"`), each able to turn it off alone; an unknown value in a settings file reads as
+  off. A game built before the key would refuse the whole line, so the player leaves the key out for it and says so.
+- **Never silent.** A run with it on prints `ACE_MODE: light pixel (...)`, naming the committed frame as changed, and the
+  report carries `light`. A run without the Vulkan renderer, or on a card that cannot make what it needs, reports it
+  unavailable with the reason.
+- **What it changes:** the colours of the triangles that section 10.30 lights, in every frame, at every render scale. Their
+  shape, depth, alpha and stencil are unchanged.
+- **VRAM bytes:** differ in colour where those triangles are seen. Alpha and depth do not differ. A draw that blends over
+  such a pixel, or uses the frame as a texture, carries the difference on.
+- **Readbacks:** differ the same way, for a GE or display readback, save picture or screenshot that covers them.
+- **Timing:** differs in host time only (section 10.30, "Cost"). Not measured on a title. The GE timing model, the VBLANK
+  schedule and the media clocks are unchanged.
+- **I/O speed:** unchanged.
+- **Tier:** Enhanced, for every game. **Default:** off, and in no graphics preset.
+- **Nothing worse (section 11.2, item 4):** not shown yet. The tests are synthetic; no title has been run with it.

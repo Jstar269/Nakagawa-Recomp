@@ -2442,6 +2442,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_RUNTIME_PART_SMART_2D "smart 2D filter"
 #define NK_UI_EN_RUNTIME_PART_SHADOWS "soft shadows"
 #define NK_UI_EN_RUNTIME_PART_SMOOTH_LINES "smooth lines"
+#define NK_UI_EN_RUNTIME_PART_PIXEL_LIGHT "smooth light"
 #define NK_UI_EN_RUNTIME_PART_GAME_FILES "patched game files"
 #define NK_UI_EN_RUNTIME_PART_MOVIE_CAPTIONS "movie captions"
 #define NK_UI_EN_RUNTIME_PROFILE_NOTE_RUNNING "The counters close an interval each second."

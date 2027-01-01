@@ -11542,7 +11542,7 @@ class NativePlayerUiTests(unittest.TestCase):
     # Settings > Enhanced as the page shows it: each tab's name on the strip and the parts on
     # it from the top (PlayerEnhancedPart numbers), with each part's settings key.
     ENHANCED_GROUPS = (
-        ("Picture", (0, 4, 9, 15, 12, 13, 14, 19, 20, 21, 1, 27, 28, 24)),
+        ("Picture", (0, 4, 9, 15, 12, 13, 14, 19, 20, 21, 1, 27, 28, 24, 30)),
         ("Motion", (5, 23)),
         ("Sound", (6, 18)),
         ("Controls", (10,)),
@@ -11554,7 +11554,8 @@ class NativePlayerUiTests(unittest.TestCase):
     ENHANCED_PART_KEYS = ("af", "text", "readout", "notice", "wide", "smooth", "sas", "tess",
                           "cull", "upscale", "stick", "load", "twin", "ssaa", "mips", "texpack",
                            "pad", "shadow", "peak", "texscale", "smart2d", "depth",
-                           "wideshape", "latency", "hdr", "ffspeed", "lines", "glyphs", "movie", "captions")
+                           "wideshape", "latency", "hdr", "ffspeed", "lines", "glyphs", "movie", "captions",
+                           "light")
     ENHANCED_HIDDEN_PARTS = (22,)
     OPEN_ENHANCED = ("WAIT_MS=100",) + ("KEY_DOWN",) * 4 + ("KEY_RETURN", "WAIT_MS=150")
 
@@ -11685,7 +11686,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(
             layouts[-1]["groups"].split(";"),
             [
-                "Picture:af,wide,upscale,texpack,twin,ssaa,mips,texscale,smart2d,depth,text,glyphs,movie,hdr",
+                "Picture:af,wide,upscale,texpack,twin,ssaa,mips,texscale,smart2d,depth,text,glyphs,movie,hdr,light",
                 "Motion:smooth,latency",
                 "Sound:sas,peak",
                 "Controls:stick",

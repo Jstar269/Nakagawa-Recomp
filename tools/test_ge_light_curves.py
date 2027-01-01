@@ -480,11 +480,12 @@ EXACT = {
 }
 
 
-# ---- ge_light_pow: one text in src/rt/ge.c and shaders/psp_tnl.vert (#318, #5687) -------------
+# ---- ge_light_pow: one text in src/rt/ge.c, shaders/psp_tnl.vert and shaders/psp.frag (#318, #5687, #6401) ----
 
 RT = Path(__file__).resolve().parents[1] / "src" / "rt"
 GE_C = RT / "ge.c"
 TNL_VERT = RT / "gpu_sdl3vk" / "shaders" / "psp_tnl.vert"
+PSP_FRAG = RT / "gpu_sdl3vk" / "shaders" / "psp.frag"
 POW_BEGIN, POW_END = "/* ---- BEGIN ge_light_pow", "/* ---- END ge_light_pow ---- */"
 
 
@@ -524,10 +525,11 @@ int main(void) {
 
 
 class GeLightPowSharedTextTests(unittest.TestCase):
-    def test_ge_c_and_the_tnl_shader_carry_one_text(self) -> None:
+    def test_ge_c_and_the_shaders_carry_one_text(self) -> None:
         ge_block = _pow_block(GE_C.read_text(encoding="utf-8"))
         self.assertTrue(ge_block, "ge.c lacks the ge_light_pow shared text")
         self.assertEqual(ge_block, _pow_block(TNL_VERT.read_text(encoding="utf-8")))
+        self.assertEqual(ge_block, _pow_block(PSP_FRAG.read_text(encoding="utf-8")))
         # No library call, and one float operation (the product): nothing the two languages could
         # round differently or fuse.
         code = re.sub(r"/\*.*?\*/", "", ge_block, flags=re.S)

@@ -806,20 +806,21 @@ command names no NDK or APK.
 
 | Part | Android support | Source |
 | --- | --- | --- |
-| Texture filtering, crisp system text, speed readout, game badge | Standard | `src/player/player_state.c:2072-2085` |
-| Widescreen, Smooth motion, clean pitched sound, finer patches | Standard. Smooth motion turns off Widescreen. | `src/player/player_state.c:2086-2104` |
-| Wider culling | Ace hook build with Widescreen. No hook ships yet. | `src/player/player_state.c:2105` |
-| Sharper enlarging | Standard | `src/player/player_state.c:2110` |
-| Stick dead zone | Runtime in Ace for games with a declared dead zone | `src/player/player_state.c:2115`, `assets/titles/hst-ucus98701.json:67` |
-| Loading speed | Automatic on standard. Short waits needs an Ace timing build with declared waits. None ships yet. | `src/player/player_state.c:2120`, `src/rt/ace.h:18` |
-| Full 32-bit color, supersampling, smooth far textures, texture pack | Standard. A pack needs local files. | `src/player/player_state.c:2122-2143` |
-| Late pad sampling | Ace with 60 FPS game logic | `src/player/player_state.c:2144` |
-| Soft shadows | Ace timing build with declared shadows. None ships yet. | `src/player/player_state.c:2151` |
-| Unclipped sound, texture scaling, Smart 2D filter, 32-bit depth, picture shape | Standard | `src/player/player_state.c:2157-2186` |
-| Low latency, HDR output, fast forward speed | Standard. The first two need display support. | `src/player/player_state.c:2187-2198` |
-| Smooth lines | Runtime in Ace above 1x | `src/player/player_state.c:2199` |
-| Sharp game text, sharper movies, movie captions | Standard. Captions need `captions.txt`. | `src/player/player_state.c:2206-2216` |
-| Presets and render scale | Standard, within the device's limits | `src/player/player_state.c:5810-5846` |
+| Texture filtering, crisp system text, speed readout, game badge | Standard | `src/player/player_state.c:2073-2086` |
+| Widescreen, Smooth motion, clean pitched sound, finer patches | Standard. Smooth motion turns off Widescreen. | `src/player/player_state.c:2087-2105` |
+| Wider culling | Ace hook build with Widescreen. No hook ships yet. | `src/player/player_state.c:2106` |
+| Sharper enlarging | Standard | `src/player/player_state.c:2111` |
+| Stick dead zone | Runtime in Ace for games with a declared dead zone | `src/player/player_state.c:2116`, `assets/titles/hst-ucus98701.json:67` |
+| Loading speed | Automatic on standard. Short waits needs an Ace timing build with declared waits. None ships yet. | `src/player/player_state.c:2121`, `src/rt/ace.h:18` |
+| Full 32-bit color, supersampling, smooth far textures, texture pack | Standard. A pack needs local files. | `src/player/player_state.c:2123-2144` |
+| Late pad sampling | Ace with 60 FPS game logic | `src/player/player_state.c:2145` |
+| Soft shadows | Ace timing build with declared shadows. None ships yet. | `src/player/player_state.c:2152` |
+| Unclipped sound, texture scaling, Smart 2D filter, 32-bit depth, picture shape | Standard | `src/player/player_state.c:2158-2187` |
+| Low latency, HDR output, fast forward speed | Standard. The first two need display support. | `src/player/player_state.c:2188-2199` |
+| Smooth lines | Runtime in Ace above 1x | `src/player/player_state.c:2200` |
+| Smooth light | Standard | `src/player/player_state.c:2223` |
+| Sharp game text, sharper movies, movie captions | Standard. Captions need `captions.txt`. | `src/player/player_state.c:2207-2217` |
+| Presets and render scale | Standard, within the device's limits | `src/player/player_state.c:5819-5855` |
 | 60 FPS game logic | Ace timing build. Smooth motion turns off. | `assets/enhancements/ucus98701-60hz.json:3`, `assets/enhancements/ucus98744-60hz.json:3` |
 
 These are the paths in the code. They do not establish speed or picture quality on a device.

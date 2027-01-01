@@ -141,7 +141,8 @@ static const EnhancedWords k_enhanced_words[PLAYER_PART_COUNT] = {
     [PLAYER_PART_LINES] = ENHANCED_WORDS(k_enhanced_switch_labels),
     [PLAYER_PART_GLYPHS] = ENHANCED_WORDS(k_enhanced_switch_labels),
     [PLAYER_PART_MOVIE] = ENHANCED_WORDS(k_enhanced_movie_labels),
-    [PLAYER_PART_CAPTIONS] = ENHANCED_WORDS(k_enhanced_switch_labels)};
+    [PLAYER_PART_CAPTIONS] = ENHANCED_WORDS(k_enhanced_switch_labels),
+    [PLAYER_PART_LIGHT] = ENHANCED_WORDS(k_enhanced_switch_labels)};
 #undef ENHANCED_WORDS
 /* The most words any part has, for the stays-put test's steps. */
 enum { ENHANCED_MAX_WORDS = 6 };
@@ -947,7 +948,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
             settings.enhanced_rows[i].experimental =
                 part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK ||
                 part == PLAYER_PART_GLYPHS || part == PLAYER_PART_MOVIE || part == PLAYER_PART_CAPTIONS ||
-                part == PLAYER_PART_LATENCY || part == PLAYER_PART_HDR;
+                part == PLAYER_PART_LATENCY || part == PLAYER_PART_HDR || part == PLAYER_PART_LIGHT;
             CHECK(k_enhanced_words[part].count > 0,
                   "every Settings > Enhanced part has its words in this test");
             settings.enhanced_rows[i].labels = k_enhanced_words[part].labels;
@@ -5954,11 +5955,11 @@ static const struct {
     int count;
     int parts[PLAYER_PART_COUNT];
 } k_enhanced_shown[PLAYER_UI_ENHANCED_GROUP_COUNT] = {
-    {"PICTURE", 15,
+    {"PICTURE", 16,
      {PLAYER_PART_FILTERING, PLAYER_PART_WIDE, PLAYER_PART_WIDE_SHAPE, PLAYER_PART_UPSCALE,
       PLAYER_PART_TEXPACK, PLAYER_PART_TWIN, PLAYER_PART_SSAA, PLAYER_PART_MIPS,
       PLAYER_PART_TEXSCALE, PLAYER_PART_SMART2D, PLAYER_PART_DEPTH, PLAYER_PART_TEXT,
-      PLAYER_PART_GLYPHS, PLAYER_PART_MOVIE, PLAYER_PART_HDR}},
+      PLAYER_PART_GLYPHS, PLAYER_PART_MOVIE, PLAYER_PART_HDR, PLAYER_PART_LIGHT}},
     {"MOTION", 2, {PLAYER_PART_SMOOTH, PLAYER_PART_LATENCY}},
     {"SOUND", 2, {PLAYER_PART_SAS, PLAYER_PART_PEAK}},
     {"CONTROLS", 1, {PLAYER_PART_STICK}},
@@ -6970,7 +6971,8 @@ static void test_settings_pages(void) {
             for (int tab = 0; tab < PLAYER_UI_ENHANCED_GROUP_COUNT; ++tab) {
                 g_enhanced_tab = tab;
                 g_enhanced_focus_id = 0u;
-                CHECK(dump_flow_case_sized(pages[page], 1600, 1200, dump, sizeof(dump)) &&
+                /* High enough for the longest tab, Picture, with no row past its list's end. */
+                CHECK(dump_flow_case_sized(pages[page], 1600, 1280, dump, sizeof(dump)) &&
                           strstr(dump, "\"PICTURE\"") != NULL &&
                           strstr(dump, "\"MOTION\"") != NULL &&
                           strstr(dump, "\"SOUND\"") != NULL &&
@@ -7046,7 +7048,8 @@ static void test_settings_pages(void) {
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_GLYPHS) == 0x468Eu &&
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_MOVIE) == 0x468Fu &&
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_CAPTIONS) == 0x4690u &&
-              PLAYER_PART_COUNT == 30,
+              PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_LIGHT) == 0x4691u &&
+              PLAYER_PART_COUNT == 31,
           "the part rows' ids: 13 in the first range, the rest in the second, in part order");
     /* Every part's row, on the tab that shows it: the select button steps the part, Left and
        Right set the value before and after the one marked, and a click on a value sets that

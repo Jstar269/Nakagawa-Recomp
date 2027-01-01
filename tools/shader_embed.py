@@ -28,6 +28,8 @@ SHADERS = (
     ("vert", Path("shaders/psp.vert"), Path("psp_vert.inc")),
     ("frag", Path("shaders/psp.frag"), Path("psp_frag.inc")),
     ("frag", Path("shaders/psp.frag"), Path("psp_frag_rmw.inc")),
+    ("vert", Path("shaders/psp.vert"), Path("psp_light_vert.inc")),
+    ("frag", Path("shaders/psp.frag"), Path("psp_light_frag.inc")),
     ("vert", Path("shaders/psp_tnl.vert"), Path("psp_tnl_vert.inc")),
     ("comp", Path("shaders/ace_match.comp"), Path("ace_match_comp.inc")),
     ("comp", Path("shaders/ace_compose.comp"), Path("ace_compose_comp.inc")),
@@ -51,8 +53,13 @@ UI_SHADERS = (
     ("frag", Path("shaders/waves.frag"), Path("shaders/waves_frag.inc")),
 )
 # glslc -D defines of an embedding, by embedded path; the manifest records them on its entry.
-# psp_frag_rmw.inc is psp.frag's ordered destination-read variant (#2109).
-DEFINES: dict[Path, tuple[str, ...]] = {Path("psp_frag_rmw.inc"): ("SR_DST_INTERLOCK",)}
+# psp_frag_rmw.inc is psp.frag's ordered destination-read variant (#2109), and the psp_light_ pair works out a
+# draw's light for every pixel (#6401).
+DEFINES: dict[Path, tuple[str, ...]] = {
+    Path("psp_frag_rmw.inc"): ("SR_DST_INTERLOCK",),
+    Path("psp_light_vert.inc"): ("SR_PIXEL_LIGHT",),
+    Path("psp_light_frag.inc"): ("SR_PIXEL_LIGHT",),
+}
 # glslc options of an embedding beyond the target environment, recorded the same way. The variant is
 # optimised because NVIDIA's compiler (driver 621.47) now and then crashes while it builds the one
 # glslc writes without -O (#6291).
@@ -148,13 +155,13 @@ GL_WHOLE_QUAD = (
 GL_REWRITES: dict[str, tuple[tuple[str, str, int], ...]] = {
     "vert": (
         (r"^#version 450\n", "", 1),
-        (r"^layout\(location = \d+\) (?:noperspective )?(flat )?out ", r"\1out ", 8),
+        (r"^layout\(location = \d+\) (?:noperspective )?(flat )?out ", r"\1out ", 13),
         (r"^precise gl_Position;\n", "", 1),
         (r"in_pos\.z \* \(1\.0 / 65535\.0\)", "in_pos.z * (2.0 / 65535.0) - 1.0", 1),
     ),
     "frag": (
         (r"^#version 450\n", GL_BITS_AT, 1),
-        (r"^layout\(location = \d+\) (?:noperspective )?(flat )?in ", r"\1in ", 8),
+        (r"^layout\(location = \d+\) (?:noperspective )?(flat )?in ", r"\1in ", 13),
         (r"^layout\(set = \d+, binding = \d+\) uniform sampler2D ", "uniform sampler2D ", 3),
         (r"^layout\(set = 0, binding = 1\) uniform usampler2D u_words;\n", "", 1),
         (r"^uint whole_texel\(ivec2 i, int level\) \{ return texelFetch\(u_words, i, level\)\.r; \}$", GL_WHOLE_TEXEL, 1),
@@ -170,7 +177,7 @@ GL_REWRITES: dict[str, tuple[tuple[str, str, int], ...]] = {
 def gl_shader_source(stage: str, api: str, source: str | None = None) -> str:
     """psp.vert or psp.frag (`stage`) as GLSL for `api`, a GL_PREAMBLES key.
 
-    The interlock variant's `#ifdef SR_DST_INTERLOCK` blocks stay in the text, undefined.
+    The blocks of the variants (`#ifdef SR_DST_INTERLOCK`, `#ifdef SR_PIXEL_LIGHT`) stay in the text, undefined.
     """
     text = source
     if text is None:

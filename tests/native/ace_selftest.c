@@ -570,6 +570,33 @@ static void cell_parse(void) {
                   "lines=%s is a bad value (%s)", bad[i], why);
         }
     }
+    /* light (contract 10.30 and 11.3.17): optional, in an Enhanced or an Ace line; light=off and a missing key
+       are off, light=pixel turns it on, any other value refuses the line, and it is written after lines and
+       before cull. */
+    {
+        static const char base[] = "v1;af=16;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off";
+        char spec[ACE_SPEC_MAX], out[ACE_SPEC_MAX];
+        AceConfig back;
+        static const char *const bad[] = {"light=on", "light=1", "light=Pixel", "light=rays"};
+        CHECK(ace_parse(base, &c, why, sizeof(why)) == 1 && c.light == 0, "a missing light is off");
+        snprintf(spec, sizeof(spec), "%s;light=off", base);
+        CHECK(ace_parse(spec, &c, why, sizeof(why)) == 1 && c.light == 0 && ace_format(&c, out, sizeof(out)) &&
+                  strstr(out, "light") == NULL, "light=off is off and is not written (%s)", why);
+        snprintf(spec, sizeof(spec), "%s;light=pixel", base);
+        CHECK(ace_parse(spec, &c, why, sizeof(why)) == 1 && c.light == 1 && c.tier == ACE_TIER_ENHANCED,
+              "light=pixel in an Enhanced line (%s)", why);
+        snprintf(spec, sizeof(spec), "%s;cull=on;light=pixel;lines=smooth;tier=ace", base);
+        CHECK(ace_parse(spec, &c, why, sizeof(why)) == 1 && c.light == 1 && ace_format(&c, out, sizeof(out)) &&
+                  strcmp(out + strlen(out) - 33, ";lines=smooth;light=pixel;cull=on") == 0,
+              "lines, light and cull format in that order (%s)", out);
+        CHECK(ace_parse(out, &back, why, sizeof(why)) == 1 && memcmp(&back, &c, sizeof(c)) == 0,
+              "the line with light=pixel round-trips (%s)", out);
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            snprintf(spec, sizeof(spec), "%s;%s", base, bad[i]);
+            CHECK(ace_parse(spec, &c, why, sizeof(why)) == 0 && strcmp(why, "bad value") == 0 && c.on == 0,
+                  "%s refuses the line (%s)", bad[i], why);
+        }
+    }
     /* files (contract 11.3.15, Ace only) and captions (10.28, either tier): optional, off when left
        out, and written after smart2d and before cull. */
     {
@@ -786,7 +813,7 @@ static void cell_parse(void) {
 
     /* format and parse agree */
     char line[ACE_SPEC_MAX];
-    AceConfig a = { 1, 4, 0, 1, 0, 0, 0, ACE_TIER_ENHANCED, ACE_SAS_OFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, b;
+    AceConfig a = { 1, 4, 0, 1, 0, 0, 0, ACE_TIER_ENHANCED, ACE_SAS_OFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, b;
     CHECK(ace_format(&a, line, sizeof(line)) && ace_parse(line, &b, NULL, 0) &&
           memcmp(&a, &b, sizeof(a)) == 0, "format round trip (%s)", line);
     CHECK(ace_format(&a, line, 8) == 0 && line[0] == '\0', "format refuses a short buffer");
@@ -842,7 +869,7 @@ static void cell_parse(void) {
                               .sas = ACE_SAS_SINC, .cull = 1, .stick = ACE_STICK_COUNTS_MAX,
                               .load = 1, .depth = 32, .ssaa = 4, .peak = 1, .glyphs = 1, .mips = 1,
                               .texpack = 1, .pad = 1, .shadow = ACE_SHADOW_SOFT,
-                              .texscale = ACE_TEXSCALE_MAX, .smart2d = 1, .lines = 1,
+                              .texscale = ACE_TEXSCALE_MAX, .smart2d = 1, .lines = 1, .light = 1,
                               .files = 1, .captions = 1 };
         char longest[512];
         const size_t longest_len = ace_longest_line(longest, sizeof(longest));
@@ -920,6 +947,7 @@ static void cell_parse(void) {
         ACE_WIDEST(texscale, 0, 2, 3, 4, 5, 6);
         ACE_WIDEST(smart2d, 0, 1);
         ACE_WIDEST(lines, 0, 1);
+        ACE_WIDEST(light, 0, 1);
         ACE_WIDEST(files, 0, 1);
         ACE_WIDEST(captions, 0, 1);
 #undef ACE_WIDEST
@@ -1533,6 +1561,32 @@ static void cell_switch(void) {
               "an unconfirmed lines=smooth is reported as not run:\n%s", json);
         CHECK(ace_init_spec(k_good, "") == 1 && ace_report_json(json, sizeof(json)) > 0 &&
               strstr(json, "\"lines\"") == NULL, "a run without it says nothing of it:\n%s", json);
+    }
+    /* light=pixel (contract 10.30 and 11.3.17): named in the words and the report; a renderer that cannot, and a
+       run whose renderer never took it, say so. */
+    {
+        static const char light_line[] =
+            "v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off;light=pixel";
+        CHECK(ace_init_spec(light_line, "") == 1 && ace_effective()->light == 1 &&
+              ace_feature_words(words, sizeof(words)) > 0 && strcmp(words, "smooth light") == 0,
+              "light=pixel turns it on and is named: '%s'", words);
+        ace_confirm(ACE_FEATURE_LIGHT);
+        ace_finish();
+        CHECK(ace_effective()->light == 1 && ace_report_json(json, sizeof(json)) > 0 &&
+              strstr(json, "\"light\": \"pixel\"") != NULL, "a confirmed light=pixel stays on:\n%s", json);
+        CHECK(ace_init_spec(light_line, "") == 1, "light=pixel again");
+        ace_feature_unavailable(ACE_FEATURE_LIGHT, "the test's reason");
+        CHECK(ace_effective()->light == 0 && ace_requested()->light == 1 && ace_report_json(json, sizeof(json)) > 0 &&
+              strstr(json, "\"light\": \"off\"") != NULL && strstr(json, "the test's reason") != NULL,
+              "a light=pixel the renderer cannot run is off and says why:\n%s", json);
+        CHECK(ace_init_spec(light_line, "") == 1, "light=pixel once more");
+        ace_finish();
+        CHECK(ace_effective()->light == 0 && ace_report_json(json, sizeof(json)) > 0 &&
+              strstr(json, "\"light\": \"off\"") != NULL &&
+              strstr(json, "only the Vulkan renderer lights every pixel") != NULL,
+              "an unconfirmed light=pixel is reported as not run:\n%s", json);
+        CHECK(ace_init_spec(k_good, "") == 1 && ace_report_json(json, sizeof(json)) > 0 &&
+              strstr(json, "\"light\"") == NULL, "a run without it says nothing of it:\n%s", json);
     }
     /* shadow=soft (contract 11.3.13): named in the words and the report; a declaration is kept apart
        from the line and checked whole; with nothing declared, or nothing drawn, ace_finish reports it
@@ -3243,6 +3297,7 @@ static void cell_feature_keys(void) {
         { ACE_FEATURE_GLYPHS, "glyphs" }, { ACE_FEATURE_MIPS, "mips" }, { ACE_FEATURE_TEXPACK, "texpack" },
         { ACE_FEATURE_PAD, "pad" }, { ACE_FEATURE_SHADOW, "shadow" }, { ACE_FEATURE_TEXSCALE, "texscale" },
         { ACE_FEATURE_SMART2D, "smart2d" }, { ACE_FEATURE_LINES, "lines" },
+        { ACE_FEATURE_LIGHT, "light" },
         { ACE_FEATURE_FILES, "files" },
         { ACE_FEATURE_CAPTIONS, "captions" },
     };

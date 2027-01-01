@@ -165,7 +165,7 @@ float sqrt_rn(float a) {
 #define GE_POW_FN
 float ge_f(int i) { return float(i); }
 int ge_i(float f) { return int(f); }
-/* ---- BEGIN ge_light_pow (shared text: identical in src/rt/ge.c and shaders/psp_tnl.vert) ---- */
+/* ---- BEGIN ge_light_pow (shared text: identical in src/rt/ge.c, shaders/psp_tnl.vert and shaders/psp.frag) ---- */
 /* x^e as the GE's lighting computes it: exp2(e * log2(x)), with log2 and exp2 each a straight
  * line between powers of two, which is what a float's own bits hold: its exponent and mantissa
  * read as one integer are log2(x) in steps of 2^-23. The result is held at 1. x at or below 0

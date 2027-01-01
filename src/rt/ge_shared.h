@@ -269,6 +269,13 @@ static inline int ge_alpha_test_compare(uint32_t atest, int a) {
 #define GE_TEX_FETCH_MAX 512
 static inline int ge_tex_fetch_size(int size) { return size > GE_TEX_FETCH_MAX ? GE_TEX_FETCH_MAX : size; }
 
+/* A corner as light for every pixel needs it (GePixelLight below). */
+typedef struct GeLightVtx {
+    float pos[3], nrm[3];   /* in the world; the normal has a length of 1, or less where the near plane cut an edge */
+    uint32_t rgba;          /* the colour before the light, r in the low byte */
+    uint32_t face;          /* a byte for each of the GE's four lights: 255 if it is lit and the corner faces it, else 0 */
+} GeLightVtx;
+
 typedef struct GeVtx {
     float x, y, z, rw; float u, v; float fog; int r, g, b, a;
     /* 1: a projected texture coordinate (texture map mode 1, TEXGENMATRIX). Its u and v are then
@@ -277,6 +284,7 @@ typedef struct GeVtx {
     int proj;
     float rq;
     uint32_t highlight;   /* 0x00BBGGRR: the light LIGHTMODE 1 adds after the texture function; 0 otherwise */
+    GeLightVtx light;     /* all 0 while ge_pixel_light() is NULL */
 } GeVtx;
 
 /* The texel coordinate of one pixel, from the u, v and divisor interpolated there (rq of a
@@ -1254,6 +1262,36 @@ typedef struct GeTnlPrim {
     uint32_t ntri;
     float box[4];                      /* x0, y0, x1, y1: framebuffer pixels every vertex is in */
 } GeTnlPrim;
+
+/* ---- Light for every pixel (#6401, docs/ENHANCEMENT_CONTRACT.md 10.30) --------------------
+ *
+ * A PSP works a lamp's light out at the corners of a triangle and blends the colours in between. A backend
+ * that can work it out at every pixel calls ge_pixel_light_enable. ge.c then hands it, with each corner of a
+ * draw that qualifies (ge.c pixel_light_begin), what light_vertex started from (GeVtx.light), and the draw's
+ * lamps and materials here. The corner's own colour stays in GeVtx.r, g and b: a primitive that the backend
+ * hands back, or draws without this, has the PSP's light. */
+typedef struct GePixelLamp {       /* psp.frag Lamp: std430 */
+    float at[3];  int32_t kind;    /* 0: a direction of length 1, 1: a point light's place, 2: a spot light's */
+    float amb[3]; int32_t comp;    /* light components: 0 diffuse, 1 + highlight, 2 powered diffuse */
+    float dif[3]; float spot_cut;
+    float spe[3]; float spot_exp;
+    float att[3]; int32_t number;  /* which of the GE's four lights it is: its byte in GeLightVtx.face */
+    float dir[3]; int32_t unused;
+} GePixelLamp;
+
+typedef struct GePixelLight {      /* psp.frag LampSet: std430 */
+    float emissive[3]; int32_t lamps;       /* how many of `lamp` are lit */
+    float amb[3];      int32_t mat_update;  /* MATERIALUPDATE: 1 ambient, 2 diffuse, 4 highlight take the corner's colour */
+    float mat_amb[3];  int32_t separate;    /* 1: the highlight is added after the texture function */
+    float mat_dif[3];  float spec_exp;
+    float mat_spe[3];  int32_t placed;      /* 1: a lamp has a place, so its light changes over a flat surface too */
+    float eye[3];      int32_t unused;
+    GePixelLamp lamp[4];
+} GePixelLight;
+
+void ge_pixel_light_enable(int on);
+/* The lamps of the draw whose primitives ge.c is handing over, NULL while the corners' light is the one to draw. */
+const GePixelLight *ge_pixel_light(void);
 
 /* ---- The GE's owner thread (#4276) --------------------------------------------------------
  *

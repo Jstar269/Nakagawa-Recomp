@@ -156,6 +156,11 @@ bool nk_launch_runtime_reads_smooth_lines(const char *executable_path) {
     return launch_runtime_names(executable_path, "ACE_MODE: lines " "smooth");
 }
 
+/* The same for the light of every pixel (#6401). */
+bool nk_launch_runtime_reads_pixel_light(const char *executable_path) {
+    return launch_runtime_names(executable_path, "ACE_MODE: light " "pixel");
+}
+
 /* <user_data_root>/cheats/cheat.db, the cheat database Settings downloads or imports
    (src/player/cheat_db.h). */
 static bool launch_cheat_database_path(const char *user_data_root, char *out_path, size_t out_size) {

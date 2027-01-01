@@ -22,6 +22,14 @@ layout(location = 5) in vec4 in_highlight;   /* UNORM8 RGB: added after the text
 layout(location = 6) in uvec4 in_plane_u;
 layout(location = 7) in uvec4 in_plane_v;
 layout(location = 8) in uvec4 in_plane_q;
+#ifdef SR_PIXEL_LIGHT
+/* Light for every pixel (ge_gpu.c, psp_light_vert.inc): what psp.frag needs to work out the corner's light anew. */
+layout(location = 9) in vec3 in_lpos;    /* GeLightVtx: the corner in the world, */
+layout(location = 10) in vec3 in_lnrm;   /* its unit normal there, */
+layout(location = 11) in vec4 in_lcol;   /* UNORM8 RGBA: its colour before the light, */
+layout(location = 12) in vec4 in_lface;  /* UNORM8: 1 for each lamp it faces */
+layout(location = 13) in uint in_lamps;  /* the draw's record in psp.frag's u_lamps, or none */
+#endif
 
 layout(location = 0) noperspective out vec2  v_uv;
 layout(location = 1) noperspective out float v_rw;
@@ -31,6 +39,13 @@ layout(location = 4) flat out uvec4 v_uvbox;
 layout(location = 6) flat out vec2 v_vtxa;  /* the provoking vertex's position, vertex A of tri_lod_box */
 layout(location = 5) noperspective out vec3 v_highlight;
 layout(location = 7) flat out uvec4 v_plane[3];
+#ifdef SR_PIXEL_LIGHT
+layout(location = 10) noperspective out vec3 v_lpos;   /* over w, as u and v are */
+layout(location = 11) noperspective out vec3 v_lnrm;   /* over w */
+layout(location = 12) noperspective out vec3 v_lcol;
+layout(location = 13) noperspective out vec4 v_lface;
+layout(location = 14) flat out uint v_lamps;
+#endif
 
 /* No contraction of y * (1/136) - 1 into a fused multiply-add: psp_tnl.vert computes the same
  * position and has to round it the same way on every driver (#318). */
@@ -51,4 +66,12 @@ void main() {
     v_plane[0] = in_plane_u;
     v_plane[1] = in_plane_v;
     v_plane[2] = in_plane_q;
+#ifdef SR_PIXEL_LIGHT
+    v_lpos  = in_lpos * in_pos.w;
+    v_lnrm  = in_lnrm * in_pos.w;
+    v_lcol  = in_lcol.rgb;
+    v_lface = in_lface;
+    /* The draw's firstInstance is where its batch's records start. 0xFFFFFFFF: the corners' own light stays. */
+    v_lamps = in_lamps == 0xFFFFFFFFu ? in_lamps : in_lamps + uint(gl_InstanceIndex);
+#endif
 }

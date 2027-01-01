@@ -244,6 +244,13 @@ _Static_assert(MAX_TGT <= ACE_HUD_SLOTS, "every target slot has its Ace HUD list
 #define MAX_TNL_PARAMS 2048u
 #define TNL_ARENA_VERTS (MAX_TNL_VERTS * 2u)
 #define TNL_ARENA_PARAMS (MAX_TNL_PARAMS * 2u)
+/* Light for every pixel (#6401): staged corners and lamp records, and their per-slot arenas, made only for a run
+ * with the part on. Small beside the vertex arena: only lit triangles have such corners. */
+#define MAX_LIGHT_VERTS 65536u
+#define MAX_LIGHT_SETS  1024u
+#define LIGHT_ARENA_VERTS (MAX_LIGHT_VERTS * 2u)
+#define LIGHT_ARENA_SETS  (MAX_LIGHT_SETS * 2u)
+#define LIGHT_NONE 0xFFFFFFFFu             /* a triangle of such a batch that keeps its corners' light (psp.vert) */
 
 static const uint32_t k_vert_spv[] =
 #include "psp_vert.inc"
@@ -259,10 +266,19 @@ static const uint32_t k_frag_rmw_spv[] =
 static const uint32_t k_tnl_vert_spv[] =
 #include "psp_tnl_vert.inc"
 ;
+/* psp.vert and psp.frag built with -DSR_PIXEL_LIGHT (#6401). Made into modules only with the part on. */
+static const uint32_t k_light_vert_spv[] =
+#include "psp_light_vert.inc"
+;
+static const uint32_t k_light_frag_spv[] =
+#include "psp_light_frag.inc"
+;
 /* psp_tnl.vert reads GeTnlParams as P_WORDS 32-bit words and GeTnlVtx as the vertex layout
  * pipe_create gives it. */
 _Static_assert(sizeof(GeTnlParams) == 273u * 4u, "psp_tnl.vert P_WORDS");
 _Static_assert(sizeof(GeTnlVtx) == 72u, "psp_tnl.vert vertex layout");
+_Static_assert(sizeof(GePixelLamp) == 96u && sizeof(GePixelLight) == 480u && offsetof(GePixelLight, lamp) == 96u,
+               "psp.frag LampSet");
 _Static_assert(GEGPU_PRESENT_DISPLAY_BUSY == SDL3VK_PRESENT_DISPLAY_BUSY &&
                GEGPU_PRESENT_SHOWN == 1 && GEGPU_PRESENT_WINDOW_CLOSED == 0,
                "gegpu_present passes sdl3vk_present_image_ex results through");
@@ -273,6 +289,8 @@ _Static_assert(GEGPU_PRESENT_DISPLAY_BUSY == SDL3VK_PRESENT_DISPLAY_BUSY &&
  * under F_LODFRAG carries its level of detail there instead (tri_lod_box), so the shaders take the
  * 16 bytes as raw bits. */
 typedef struct { float x, y, z, rw, u, v, fog; uint32_t rgba, highlight; float box[4]; uint32_t plane[4]; } GpuVert;
+/* What a vertex of a PipeKey.light batch has besides (psp.vert, locations 9 to 13). */
+typedef struct { GeLightVtx at; uint32_t lamps; } GpuLightVert;
 
 /* fragment push constants (must match psp.frag PC block; 128 bytes = the guaranteed
  * VK minimum maxPushConstantsSize) */
@@ -309,6 +327,7 @@ typedef struct {
                                               passing, 1 up (GEQUAL), 2 down (LEQUAL); 0 otherwise */
     uint8_t nokill;                        /* 1: the fragment module without a discard (#2578); set as the
                                               batch is recorded (kill_variant_key), never in Batch.key */
+    uint8_t light;                         /* 1: the light of every pixel (#6401), with psp.vert and psp.frag built for it */
     uint8_t dyn;                           /* what the pipeline leaves to the command buffer (#4076): 1 culling and depth, 2 blending
                                               and the write mask too; only in pipe_shared_key's keys */
 } PipeKey;
@@ -339,6 +358,7 @@ typedef struct {
      * VK_NULL_HANDLE for every other batch, which never reads set 3. */
     VkDescriptorSet pset;
     uint32_t first, count;
+    uint32_t light_first;   /* key.light: where its vertices' GpuLightVert start, one each */
     /* A run of points that read the destination (point_batch_place): batch_extends joins only equal
      * values, so a point that lands on a pixel the run drew starts a batch of its own. 0 for every
      * other batch. */
@@ -811,6 +831,13 @@ typedef struct {
     GeTnlParams *pmap;
     VkDescriptorSet tset;
     uint32_t tused, pused;
+    /* Light for every pixel: corners and lamp records, and the set binding the records. */
+    VkBuffer lbuf, lsbuf;
+    VkDeviceMemory lbuf_mem, lsbuf_mem;
+    GpuLightVert *lmap;
+    GePixelLight *lsmap;
+    VkDescriptorSet lset;
+    uint32_t lused, lsused;
     int in_flight;
     uint64_t serial;   /* this recording's place in submission order (s_submit_serial at its submit) */
     /* SR_GPU_TIMESTAMPS: timestamps written into this recording (its start, one after each
@@ -948,6 +975,15 @@ static uint32_t s_ntnl, s_ntnlp;
 typedef struct { uint32_t first, end; float x0, y0, x1, y1; } TnlBox;
 static TnlBox *s_tnl_box;
 static unsigned long s_cnt_tnl_prims, s_cnt_tnl_tris;
+
+/* Light for every pixel (#6401, docs/ENHANCEMENT_CONTRACT.md 10.30). */
+static int s_light = 0;                       /* on for this run: everything below exists */
+static VkShaderModule s_vs_light, s_fs_light;
+static VkDescriptorPool s_light_dpool;
+static GpuLightVert *s_light_vcpu;            /* staged, three per lit triangle */
+static GePixelLight *s_light_scpu;            /* staged lamp records */
+static uint32_t s_nlight, s_nlights;          /* how many of each */
+static unsigned long s_cnt_light_tris;        /* triangles lit for every pixel */
 
 static TexEnt  s_tex[MAX_TEX];
 static int     s_tex_n = 0;
@@ -2025,7 +2061,7 @@ static int cmd_wait_slot(SubmitSlot *slot, GeGpuReplayBoundaryKind boundary) {
     slot->reason_mask = 0;
     slot->recorded_ops = 0;
     slot->vused = 0;
-    slot->tused = slot->pused = 0;
+    slot->tused = slot->pused = slot->lused = slot->lsused = 0;
     slot->xfer_used = 0;
     return 1;
 }
@@ -2078,7 +2114,7 @@ static int cmd_drain_slots(GeGpuReplayBoundaryKind boundary) {
         slot->reason_mask = 0;
         slot->recorded_ops = 0;
         slot->vused = 0;
-        slot->tused = slot->pused = 0;
+        slot->tused = slot->pused = slot->lused = slot->lsused = 0;
         slot->xfer_used = 0;
     }
     return 1;
@@ -2132,7 +2168,7 @@ static int cmd_begin_fresh(void) {
     slot->reason_mask = 0;
     slot->recorded_ops = 0;
     slot->vused = 0;
-    slot->tused = slot->pused = 0;
+    slot->tused = slot->pused = slot->lused = slot->lsused = 0;
     slot->xfer_used = 0;
     s_cmd_slot = slot;
     s_cmd = slot->cmd;
@@ -2227,21 +2263,25 @@ static int cmd_begin(void) {
 }
 
 /* `tverts` and `tparams` are the T&L arena space the op needs; tparams counts the records
- * from the start of the staged array, as submit_range may place them past the slot's cursor. */
-static int cmd_batch_begin_tnl(uint32_t vertices, uint32_t tverts, uint32_t tparams) {
-    if (vertices > VERT_ARENA_VERTS || tverts > TNL_ARENA_VERTS || tparams > TNL_ARENA_PARAMS)
+ * from the start of the staged array, as submit_range may place them past the slot's cursor.
+ * `lverts` and `lsets` are the corners and lamp records of light for every pixel. */
+static int cmd_batch_begin_tnl(uint32_t vertices, uint32_t tverts, uint32_t tparams, uint32_t lverts, uint32_t lsets) {
+    if (vertices > VERT_ARENA_VERTS || tverts > TNL_ARENA_VERTS || tparams > TNL_ARENA_PARAMS ||
+        lverts > LIGHT_ARENA_VERTS || lsets > LIGHT_ARENA_SETS)
         return 0;
     if (s_cmd_slot && (s_cmd_slot->recorded_ops >= s_submit_batch_ops ||
                        s_cmd_slot->vused + vertices > VERT_ARENA_VERTS ||
                        s_cmd_slot->tused + tverts > TNL_ARENA_VERTS ||
-                       s_cmd_slot->pused + tparams > TNL_ARENA_PARAMS)) {
+                       s_cmd_slot->pused + tparams > TNL_ARENA_PARAMS ||
+                       s_cmd_slot->lused + lverts > LIGHT_ARENA_VERTS ||
+                       s_cmd_slot->lsused + lsets > LIGHT_ARENA_SETS)) {
         if (!cmd_batch_flush()) return 0;
     }
     if (!s_cmd_slot && !cmd_begin_fresh()) return 0;
     return 1;
 }
 
-static int cmd_batch_begin(uint32_t vertices) { return cmd_batch_begin_tnl(vertices, 0u, 0u); }
+static int cmd_batch_begin(uint32_t vertices) { return cmd_batch_begin_tnl(vertices, 0u, 0u, 0u, 0u); }
 
 static int cmd_batch_record(SrPerfGeReason reason) {
     if (!s_cmd_slot) return 0;
@@ -2769,11 +2809,14 @@ static int pcache_mode_parse(const char *v) {
  * cache, so it is in the set too. */
 static uint64_t pcache_shader_set(void) {
     uint64_t h = 0;
-    uint64_t n[4] = { sizeof(k_vert_spv), sizeof(k_frag_spv), sizeof(k_tnl_vert_spv), sizeof(k_frag_rmw_spv) };
+    uint64_t n[6] = { sizeof(k_vert_spv), sizeof(k_frag_spv), sizeof(k_tnl_vert_spv), sizeof(k_frag_rmw_spv),
+                      sizeof(k_light_vert_spv), sizeof(k_light_frag_spv) };
     h = nk_pcache_fnv1a64(h, n, sizeof n);
     h = nk_pcache_fnv1a64(h, k_vert_spv, sizeof(k_vert_spv));
     h = nk_pcache_fnv1a64(h, k_frag_spv, sizeof(k_frag_spv));
     h = nk_pcache_fnv1a64(h, k_tnl_vert_spv, sizeof(k_tnl_vert_spv));
+    h = nk_pcache_fnv1a64(h, k_light_vert_spv, sizeof(k_light_vert_spv));
+    h = nk_pcache_fnv1a64(h, k_light_frag_spv, sizeof(k_light_frag_spv));
     return nk_pcache_fnv1a64(h, k_frag_rmw_spv, sizeof(k_frag_rmw_spv));
 }
 
@@ -3119,7 +3162,7 @@ static int frag_may_kill(const PushPC *pc, const PipeKey *k) {
 /* The key batch state (`key`, `pc`) is recorded with, and the count of the choice. */
 static PipeKey kill_variant_key(const PipeKey *key, const PushPC *pc) {
     PipeKey k = *key;
-    if (!s_kill_variants) return k;
+    if (!s_kill_variants || key->light) return k;   /* the light's shader has no discard-free form */
     k.nokill = (uint8_t)!frag_may_kill(pc, key);
     if (k.nokill) s_cnt_nokill_draws++;
     else s_cnt_kill_draws++;
@@ -3174,7 +3217,7 @@ static VkPipelineColorBlendAttachmentState key_blend(const PipeKey *k) {
  * it at the first draw that needs it. With VK_EXT_extended_dynamic_state and _state3 (sdl3vk.c says when
  * the device has them on) most of a key is no part of the pipeline: every batch that takes one shader pair
  * shares one pipeline, gegpu_init makes the ones a game can need before it starts, and dyn_state_record
- * gives each batch its state. What stays in the key: the shader modules (tnl, nokill) and whether depth is
+ * gives each batch its state. What stays in the key: the shader modules (tnl, nokill, light) and whether depth is
  * biased. A device with the first extension alone (s_dyn_state 1) keeps the blending and the write mask in the key too, and what
  * such a pipeline costs at a state's first draw is special_first's business. SR_GPU_DYNAMIC_STATE=0 keeps a pipeline per state. */
 static int s_dyn_state = 0;
@@ -3204,7 +3247,7 @@ static void dyn_state_init(int device_sets) {
  * MIN and MAX ignore both RGB factors, so those draws share a pipeline; alpha still uses the separate ADD state. */
 static PipeKey pipe_shared_key(const PipeKey *k, int rmw) {
     /* The interlock's shader has no discard-free form (kill_variant_key never sets it for one). */
-    if (s_dyn_state == 2) return (PipeKey){ .tnl = k->tnl, .zbias = k->zbias != 0, .nokill = rmw ? 0 : k->nokill, .dyn = 2 };
+    if (s_dyn_state == 2) return (PipeKey){ .tnl = k->tnl, .light = k->light, .zbias = k->zbias != 0, .nokill = rmw ? 0 : k->nokill, .dyn = 2 };
     PipeKey d = *k;
     if (rmw) d.nokill = 0;
     if (d.blend_on && (d.eq == VK_BLEND_OP_MIN || d.eq == VK_BLEND_OP_MAX)) d.srcf = d.dstf = VK_BLEND_FACTOR_ONE;
@@ -3266,8 +3309,8 @@ static VkResult pipe_make(const PipeKey *k, int rmw, const int32_t *special, VkP
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO },
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO },
     };
-    st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;   st[0].module = k->tnl ? s_vs_tnl : s_vs; st[0].pName = "main";
-    st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = rmw ? s_fs_rmw : k->nokill ? s_fs_nokill : s_fs; st[1].pName = "main";
+    st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;   st[0].module = k->tnl ? s_vs_tnl : k->light ? s_vs_light : s_vs; st[0].pName = "main";
+    st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = rmw ? s_fs_rmw : k->light ? s_fs_light : k->nokill ? s_fs_nokill : s_fs; st[1].pName = "main";
     int32_t consts[2 + SPECIAL_WORDS] = { rmw == 2, special != NULL };   /* psp.frag constant_id 0 k_ztest, 3 k_special, ... */
     VkSpecializationMapEntry entries[2 + SPECIAL_WORDS];
     for (uint32_t i = 0; i < 2u + SPECIAL_WORDS; i++)
@@ -3276,10 +3319,11 @@ static VkResult pipe_make(const PipeKey *k, int rmw, const int32_t *special, VkP
     const VkSpecializationInfo spec = { special ? 2u + SPECIAL_WORDS : 1u, entries, sizeof consts, consts };
     if (rmw || special) st[1].pSpecializationInfo = &spec;
 
-    VkVertexInputBindingDescription bind[3];
+    VkVertexInputBindingDescription bind[4];
     for (uint32_t i = 0; i < 3; i++)
         bind[i] = (VkVertexInputBindingDescription){ i, sizeof(GpuVert), VK_VERTEX_INPUT_RATE_VERTEX };
-    VkVertexInputAttributeDescription at[9] = {
+    bind[3] = (VkVertexInputBindingDescription){ 3, sizeof(GpuLightVert), VK_VERTEX_INPUT_RATE_VERTEX };   /* k->light */
+    VkVertexInputAttributeDescription at[14] = {
         { 0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0 },
         { 1, 0, VK_FORMAT_R32G32_SFLOAT,       16 },
         { 2, 0, VK_FORMAT_R32_SFLOAT,          24 },
@@ -3289,6 +3333,11 @@ static VkResult pipe_make(const PipeKey *k, int rmw, const int32_t *special, VkP
         { 6, 0, VK_FORMAT_R32G32B32A32_UINT, (uint32_t)offsetof(GpuVert, plane) },
         { 7, 1, VK_FORMAT_R32G32B32A32_UINT, (uint32_t)offsetof(GpuVert, plane) },
         { 8, 2, VK_FORMAT_R32G32B32A32_UINT, (uint32_t)offsetof(GpuVert, plane) },
+        { 9, 3, VK_FORMAT_R32G32B32_SFLOAT,  (uint32_t)offsetof(GpuLightVert, at.pos) },
+        { 10, 3, VK_FORMAT_R32G32B32_SFLOAT, (uint32_t)offsetof(GpuLightVert, at.nrm) },
+        { 11, 3, VK_FORMAT_R8G8B8A8_UNORM,   (uint32_t)offsetof(GpuLightVert, at.rgba) },
+        { 12, 3, VK_FORMAT_R8G8B8A8_UNORM,   (uint32_t)offsetof(GpuLightVert, at.face) },
+        { 13, 3, VK_FORMAT_R32_UINT,         (uint32_t)offsetof(GpuLightVert, lamps) },
     };
     /* GeTnlVtx for psp_tnl.vert */
     VkVertexInputBindingDescription tbind = { 0, sizeof(GeTnlVtx), VK_VERTEX_INPUT_RATE_VERTEX };
@@ -3302,9 +3351,9 @@ static VkResult pipe_make(const PipeKey *k, int rmw, const int32_t *special, VkP
         { 6, 0, VK_FORMAT_R32_UINT,            (uint32_t)offsetof(GeTnlVtx, param) },
     };
     VkPipelineVertexInputStateCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
-    vi.vertexBindingDescriptionCount = k->tnl ? 1u : 3u;
+    vi.vertexBindingDescriptionCount = k->tnl ? 1u : k->light ? 4u : 3u;
     vi.pVertexBindingDescriptions = k->tnl ? &tbind : bind;
-    vi.vertexAttributeDescriptionCount = k->tnl ? 7u : 9u;
+    vi.vertexAttributeDescriptionCount = k->tnl ? 7u : k->light ? 14u : 9u;
     vi.pVertexAttributeDescriptions = k->tnl ? tat : at;
 
     VkPipelineInputAssemblyStateCreateInfo ia = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
@@ -3386,7 +3435,7 @@ static void pipe_worker_leaves(void) { atomic_fetch_sub(&s_pipe_workers, 1); }
 static int pipe_shader_known(const PipeKey *k, int rmw) {
     if (rmw) return s_rmw_pipe_n[rmw - 1] > 0;
     for (int i = 0; i < s_pipe_n; i++)
-        if (s_pipes[i].key.tnl == k->tnl && s_pipes[i].key.nokill == k->nokill) return 1;
+        if (s_pipes[i].key.tnl == k->tnl && s_pipes[i].key.nokill == k->nokill && s_pipes[i].key.light == k->light) return 1;
     return 0;
 }
 
@@ -3582,12 +3631,12 @@ static void pipe_index_free(PipeIndex *ix) {
  * The list is data from a file. After the header's checks (pipeline_cache.h) every field of every key
  * is checked (prewarm_rec_valid), and one bad key refuses the list. A refused list is one line, never
  * an error; the run then writes its own. A key this run has no use for (another destination-read path,
- * no GPU T&L, no discard-free module, 16-bit depth) is not made, and stays in the list. */
+ * no GPU T&L, no discard-free module, no light for every pixel, 16-bit depth) is not made, and stays in the list. */
 enum { PREWARM_QUEUED, PREWARM_MAKING, PREWARM_DONE, PREWARM_FAILED, PREWARM_TAKEN };
 /* One record of the list. `rmw` is pipe_make's: 0 the ordinary pipeline, 1 and 2 the interlock's. */
 typedef struct { PipeKey key; uint8_t rmw; } PrewarmRec;
 _Static_assert(sizeof(PrewarmRec) == sizeof(PipeKey) + 1u, "a record has no padding: it is written as bytes");
-_Static_assert(sizeof(PipeKey) == 14u, "a new PipeKey field needs its range in prewarm_rec_valid");
+_Static_assert(sizeof(PipeKey) == 15u, "a new PipeKey field needs its range in prewarm_rec_valid");
 typedef struct { PrewarmRec rec; atomic_int state; VkPipeline pipe; } PrewarmJob;
 static int s_prewarm = 0;                      /* on: the list is written at shutdown */
 static PrewarmJob *s_prewarm_jobs = NULL;      /* the loaded list, in its order */
@@ -3606,7 +3655,8 @@ static atomic_int s_selftest_prewarm_hold;     /* 1: the worker stands in MAKING
 
 static int prewarm_rec_valid(const PrewarmRec *r) {
     const PipeKey *k = &r->key;
-    if (k->blend_on > 1u || k->ztest > 1u || k->zwrite > 1u || k->tnl > 1u || k->azero > 1u || k->nokill > 1u) return 0;
+    if (k->blend_on > 1u || k->ztest > 1u || k->zwrite > 1u || k->tnl > 1u || k->azero > 1u || k->nokill > 1u ||
+        k->light > 1u || (k->light && (k->tnl || k->nokill || r->rmw))) return 0;
     if (k->srcf > VK_BLEND_FACTOR_SRC_ALPHA_SATURATE || k->dstf > VK_BLEND_FACTOR_SRC_ALPHA_SATURATE) return 0;
     if (k->eq > VK_BLEND_OP_MAX || k->zfunc > VK_COMPARE_OP_ALWAYS || k->cull > VK_CULL_MODE_FRONT_AND_BACK) return 0;
     if (k->cmask > 15u || k->zbias > 2u || (k->zbias && k->zwrite) || r->rmw > 2u || k->dyn > 2u) return 0;
@@ -3622,6 +3672,7 @@ static int prewarm_rec_useful(const PrewarmRec *r) {
     if (r->rmw && (!s_dst_interlock || (r->rmw == 2 && s_depth32))) return 0;
     if (r->key.tnl && !s_vs_tnl) return 0;
     if (r->key.nokill && !s_kill_variants) return 0;
+    if (r->key.light && !s_light) return 0;
     return !r->key.zbias || s_depth32;
 }
 
@@ -3844,9 +3895,10 @@ typedef struct {
     PipeKey key;                           /* pipe_shared_key's */
     uint8_t rmw;                           /* pipe_make's rmw */
     uint8_t general;                       /* 1: the general pipeline for `key`; its words are 0 */
+    uint8_t unused[3];                     /* 0 */
     int32_t word[SPECIAL_WORDS];
 } SpecialKey;
-_Static_assert(sizeof(SpecialKey) == 16u + SPECIAL_WORDS * 4u, "no padding: keys are compared and hashed as bytes");
+_Static_assert(sizeof(SpecialKey) == 20u + SPECIAL_WORDS * 4u, "no padding: keys are compared and hashed as bytes");
 enum { SPECIAL_QUEUED, SPECIAL_MAKING, SPECIAL_READY, SPECIAL_FAILED, SPECIAL_TAKEN };   /* TAKEN: a general one, now in s_pipes */
 typedef struct {
     SpecialKey key;
@@ -4449,6 +4501,7 @@ static void batches_reset(void) {
     s_nbatch = 0; s_nverts = 0;
     s_nwbatch = 0;
     s_ntnl = 0; s_ntnlp = 0;
+    s_nlight = 0; s_nlights = 0;
     s_pend_box = k_snap_rect_empty;
     s_pend_batches = s_pend_count = 0;
     s_flushgen++;
@@ -4692,11 +4745,12 @@ static int batch_reads_dst(const Batch *b) {
  * is what makes a batch read the destination), so that line only keeps the rule closed. A batch
  * that needs shader-owned depth (rmw_shader_depth) keeps the snapshot path while the host depth
  * buffer is D32 (depth=32, s_depth32): zrun_copy and psp.frag hold depth as packed 16-bit values.
- * A batch of a set of stencil passes (Batch.mp) reads the stencil from before the set, which the
+ * Light for every pixel (PipeKey.light) has no interlock shader: psp.frag is long, and the snapshot path draws the
+ * same pixels. A batch of a set of stencil passes (Batch.mp) reads the stencil from before the set, which the
  * interlock's live destination no longer holds once an earlier pass of the set has drawn. */
 static int rmw_shader_depth(const Batch *b);
 static int rmw_refuses(const Batch *b) {
-    if (b->key.blend_on || b->mp) return 1;
+    if (b->key.blend_on || b->mp || b->key.light) return 1;
 #if SR_GPU_DSTREAD_MUTANT != 7
     if (b->tsnap) return 1;
 #endif
@@ -4919,6 +4973,10 @@ typedef struct {
     uint32_t b0, b1, v0, tv0, p0, param_base, ntverts;
     /* twin_vertex_offset: where the twin's pass reads its vertices (s_tvcpu's copy, else vertex_offset) */
     VkDeviceSize vertex_offset, tvertex_offset, twin_vertex_offset;
+    /* Light for every pixel: the staged corner that lies first in the slot, its place there, and what the draws
+     * add to a corner's record number (firstInstance). */
+    uint32_t l0, light_instance;
+    VkDeviceSize light_offset;
     /* rmw_op: an interlock op, recorded by record_rmw_range as runs of one kind; rmw: this run
      * holds destination-reading batches, recorded in the depth-only pass with the RMW variant;
      * zshader: that run tests and writes depth in the shader, against s_rmw_zbuf. */
@@ -5180,9 +5238,11 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
     const uint32_t b0 = r->b0, b1 = r->b1, v0 = r->v0, tv0 = r->tv0, p0 = r->p0;
     const uint32_t param_base = r->param_base;
     int bound_tnl = -1;
-    if (r->ntverts)
-        vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 1, 1,
-                                &s_cmd_slot->tset, 0, NULL);
+    VkDescriptorSet cur_params = VK_NULL_HANDLE;   /* set 1: the T&L records, or light for every pixel's */
+    if (r->ntverts) {
+        cur_params = s_cmd_slot->tset;
+        vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 1, 1, &cur_params, 0, NULL);
+    }
     /* set 2: the destination snapshot (the twin's pass reads the twin snapshot), or for an RMW
      * run the image the pass draws, the target or its twin, as a storage image */
     vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 2, 1,
@@ -5267,13 +5327,26 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
             if (emit.descriptor) s_cpu_profile_stats.descriptor_binds++;
             else s_cpu_profile_stats.descriptor_bind_redundant++;
         }
-        if (bound_tnl != (int)b->key.tnl) {
+        if (b->key.light) {
+            /* Each such batch starts both streams at its own first vertex: the lit corners are a shorter array. */
+            const VkDeviceSize verts_at = (twin ? r->twin_vertex_offset : r->vertex_offset) +
+                                          (VkDeviceSize)(b->first - v0) * sizeof(GpuVert);
+            const VkDeviceSize light_at = r->light_offset + (VkDeviceSize)(b->light_first - r->l0) * sizeof(GpuLightVert);
+            bind_vertices(s_cmd, s_cmd_slot->vbuf, verts_at);
+            vkCmdBindVertexBuffers(s_cmd, 3, 1, &s_cmd_slot->lbuf, &light_at);
+            bound_tnl = -1;
+        } else if (bound_tnl != (int)b->key.tnl) {
             if (b->key.tnl) vkCmdBindVertexBuffers(s_cmd, 0, 1, &s_cmd_slot->tbuf, &r->tvertex_offset);
             else bind_vertices(s_cmd, s_cmd_slot->vbuf, twin ? r->twin_vertex_offset : r->vertex_offset);
             bound_tnl = (int)b->key.tnl;
         }
-        const uint32_t first = b->first - (b->key.tnl ? tv0 : v0);
-        const uint32_t instance = b->key.tnl ? param_base - p0 : 0;
+        const VkDescriptorSet params = b->key.light ? s_cmd_slot->lset : b->key.tnl ? s_cmd_slot->tset : cur_params;
+        if (params != cur_params) {
+            cur_params = params;
+            vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 1, 1, &cur_params, 0, NULL);
+        }
+        const uint32_t first = b->key.light ? 0u : b->first - (b->key.tnl ? tv0 : v0);
+        const uint32_t instance = b->key.light ? r->light_instance : b->key.tnl ? param_base - p0 : 0;
         vkCmdDraw(s_cmd, b->count, 1, first, instance);
 #ifdef SR_GPU_COHERENCE_SELFTEST
         if (batch_reads_dst(b)) s_selftest_record_commands.dst_read_draws++;
@@ -5306,6 +5379,21 @@ static int submit_range(Target *t, const Batch *arr, uint32_t b0, uint32_t b1, i
     if (v0 == UINT32_MAX) v0 = v1 = 0;
     if (tv0 == UINT32_MAX) tv0 = tv1 = 0;
     const uint32_t nverts = v1 - v0, ntverts = tv1 - tv0;
+    uint32_t l0 = UINT32_MAX, l1 = 0, set0 = UINT32_MAX, set1 = 0;   /* light for every pixel: corners and records */
+    for (uint32_t i = b0; s_nlight && i < b1; i++) {
+        const Batch *b = &arr[i];
+        if (!b->key.light) continue;
+        if (b->light_first < l0) l0 = b->light_first;
+        if (b->light_first + b->count > l1) l1 = b->light_first + b->count;
+        for (uint32_t v = b->light_first; v < b->light_first + b->count; v += 3u) {
+            const uint32_t set = s_light_vcpu[v].lamps;
+            if (set == LIGHT_NONE) continue;
+            if (set < set0) set0 = set;
+            if (set >= set1) set1 = set + 1u;
+        }
+    }
+    if (l0 == UINT32_MAX) l0 = l1 = 0;
+    if (set0 == UINT32_MAX) set0 = set1 = 0;
     /* The parameter records the range's references name: those of the PRIMs it holds. */
     uint32_t p0 = UINT32_MAX, p1 = 0;
     for (uint32_t i = 0; ntverts && i < s_ntnlp; i++) {
@@ -5316,13 +5404,18 @@ static int submit_range(Target *t, const Batch *arr, uint32_t b0, uint32_t b1, i
     if (p0 == UINT32_MAX) p0 = p1 = 0;
     /* With s_tvcpu the twin's vertices follow the authentic ones in the ring, in the same order. */
     const uint32_t nstaged = s_tvcpu ? 2u * nverts : nverts;
-    if (!cmd_batch_begin_tnl(nstaged, ntverts, p1)) return 0;
+    if (!cmd_batch_begin_tnl(nstaged, ntverts, p1, l1 - l0, set1)) return 0;
     uint32_t vertex_base = s_cmd_slot->vused;
     uint32_t tvertex_base = s_cmd_slot->tused;
     /* Records go where their staged index plus a non-negative delta lands, and the delta is
      * the draws' firstInstance, which psp_tnl.vert adds to each reference's index. */
     uint32_t param_base = s_cmd_slot->pused > p0 ? s_cmd_slot->pused : p0;
+    const uint32_t light_base = s_cmd_slot->lused, set_base = s_cmd_slot->lsused > set0 ? s_cmd_slot->lsused : set0;
     uint64_t memcpy_started = cpu_profile_now();
+    if (l1 > l0) {
+        memcpy(s_cmd_slot->lmap + light_base, s_light_vcpu + l0, (size_t)(l1 - l0) * sizeof(GpuLightVert));
+        memcpy(s_cmd_slot->lsmap + set_base, s_light_scpu + set0, (size_t)(set1 - set0) * sizeof(GePixelLight));
+    }
     for (int copy = 0; copy < (s_tvcpu ? 2 : 1); copy++) {
         const GpuVert *src = copy ? s_tvcpu : s_vcpu;
         GpuVert *base = s_cmd_slot->vmap + vertex_base + (copy ? nverts : 0u);
@@ -5341,6 +5434,9 @@ static int submit_range(Target *t, const Batch *arr, uint32_t b0, uint32_t b1, i
             for (uint32_t tri = 0; tri < ntri; tri++)
                 memcpy(dst + (size_t)3u * tri, src + b->first + (size_t)3u * (ntri - 1u - tri), 3u * sizeof(GpuVert));
             if (copy) continue;
+            for (uint32_t tri = 0; b->key.light && tri < ntri; tri++)
+                memcpy(s_cmd_slot->lmap + light_base + (b->light_first - l0) + (size_t)3u * tri,
+                       s_light_vcpu + b->light_first + (size_t)3u * (ntri - 1u - tri), 3u * sizeof(GpuLightVert));
             s_cnt_once_batches++;
             s_cnt_once_tris += ntri;
         }
@@ -5367,7 +5463,7 @@ static int submit_range(Target *t, const Batch *arr, uint32_t b0, uint32_t b1, i
     VkDeviceSize twin_vertex_offset = s_tvcpu ? (VkDeviceSize)(vertex_base + nverts) * sizeof(GpuVert)
                                               : vertex_offset;
     RangeRec rr = { arr, b0, b1, v0, tv0, p0, param_base, ntverts, vertex_offset, tvertex_offset,
-                    twin_vertex_offset, rmw_op, 0, 0 };
+                    twin_vertex_offset, l0, set_base - set0, (VkDeviceSize)light_base * sizeof(GpuLightVert), rmw_op, 0, 0 };
     /* The host twin's pass draws on the twin's copy of what this op starts from: a twin that
      * is behind (some write did not reach it) is first re-seeded from the authentic image. */
     int twin_pass = s_twin && t->tfb && t->dep && t->dep->timg;
@@ -5416,6 +5512,8 @@ static int submit_range(Target *t, const Batch *arr, uint32_t b0, uint32_t b1, i
     s_cmd_slot->vused += nstaged;
     s_cmd_slot->tused += ntverts;
     if (ntverts) s_cmd_slot->pused = param_base + (p1 - p0);
+    s_cmd_slot->lused += l1 - l0;
+    if (set1 > set0) s_cmd_slot->lsused = set_base + (set1 - set0);
     int ok = cmd_batch_record(SR_PERF_GE_RENDER_BATCH);
     t->gpu_valid = 1;
     t->render_gen++; t->cseq = ++s_write_seq;
@@ -12578,7 +12676,8 @@ static int batch_extends(const Batch *last, const Batch *b, uint32_t first) {
            last->sx == b->sx && last->sy == b->sy && last->sw == b->sw && last->sh == b->sh &&
            !memcmp(last->bconst, b->bconst, sizeof(b->bconst)) &&
            !memcmp(&last->pc, &b->pc, sizeof(b->pc)) && last->dset == b->dset && last->pset == b->pset &&
-           last->point == b->point && last->mp == b->mp;
+           last->point == b->point && last->mp == b->mp &&
+           (!b->key.light || last->light_first + last->count == b->light_first);
 }
 
 /* A depth-tested stencil state whose stencil-fail op runs, or whose depth-fail op runs and is
@@ -12786,7 +12885,8 @@ static void append(Batch *b, uint32_t first, uint32_t count) {
 static void ensure_room(uint32_t verts) {
     if (s_cpu_profile) s_cpu_profile_stats.ensure_room_calls++;
     if (s_nverts + verts > MAX_VERTS || s_nbatch >= MAX_BATCH - 2 ||   /* room for three */
-        s_nwbatch >= MAX_BATCH - 2) {
+        s_nwbatch >= MAX_BATCH - 2 ||
+        s_nlight + verts > MAX_LIGHT_VERTS || s_nlights >= MAX_LIGHT_SETS) {
         if (s_cpu_profile) s_cpu_profile_stats.ensure_room_flushes++;
         submit_pending();
     }
@@ -13930,6 +14030,46 @@ static void sprite_neighbours(uint32_t first, const float *x, const float *y) {
     }
 }
 
+/* ---- light for every pixel (#6401, docs/ENHANCEMENT_CONTRACT.md 10.30) ------------------------- */
+
+/* Whether the light can differ between this triangle's pixels from what blending its corners' gives. It can't on a flat
+ * surface under lamps without a place: each corner has the same light. A corner behind the eye (ge.c tri_projectable)
+ * leaves no place to work it out for, and one further away than light_word_ok's bound could overflow. */
+static int tri_light_varies(const GePixelLight *p, const GeVtx *A, const GeVtx *B, const GeVtx *C) {
+    const GeVtx *const v[3] = { A, B, C };
+    for (int i = 0; i < 3; i++) {
+        if (!(v[i]->rw > 0.0f)) return 0;
+        for (int k = 0; k < 3; k++)
+            if (!(fabsf(v[i]->light.pos[k]) < 0x1p40f)) return 0;
+    }
+    return p->placed || memcmp(A->light.nrm, B->light.nrm, sizeof A->light.nrm) != 0 ||
+           memcmp(A->light.nrm, C->light.nrm, sizeof A->light.nrm) != 0;
+}
+
+/* The triangle whose vertices were just put: gives batch `b` the light for every pixel, if its draw has it. A
+ * triangle that needs none goes into such a batch too when one is open, marked to keep its corners' light, so that a
+ * mesh of both kinds stays one batch. After ensure_room, which leaves room for both. */
+static void tri_light(Batch *b, const GeVtx *A, const GeVtx *B, const GeVtx *C) {
+    const GePixelLight *p = ge_pixel_light();
+    if (!p) return;
+    const int varies = tri_light_varies(p, A, B, C);
+    if (!varies) {
+        const Batch *last = s_wing_dst ? (s_nwbatch ? &s_wbatch[s_nwbatch - 1] : NULL) : s_nbatch ? &s_batch[s_nbatch - 1] : NULL;
+        if (!last || !last->key.light) return;
+    }
+    uint32_t set = LIGHT_NONE;
+    if (varies) {
+        if (!s_nlights || memcmp(&s_light_scpu[s_nlights - 1], p, sizeof *p) != 0) s_light_scpu[s_nlights++] = *p;
+        set = s_nlights - 1;
+        s_cnt_light_tris++;
+    }
+    b->key.light = 1;
+    b->light_first = s_nlight;
+    s_light_vcpu[s_nlight++] = (GpuLightVert){ A->light, set };
+    s_light_vcpu[s_nlight++] = (GpuLightVert){ B->light, set };
+    s_light_vcpu[s_nlight++] = (GpuLightVert){ C->light, set };
+}
+
 static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     if (!s_ready) return 0;
     cpu_profile_hook_enter();
@@ -14035,6 +14175,7 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
             for (uint32_t i = first; i < first + 3u; i++)
                 memcpy(s_tvcpu[i].plane, s_vcpu[i].plane, sizeof s_vcpu[i].plane);
     }
+    if (__builtin_expect(s_light != 0, 0)) tri_light(&b, A, B, C);
     cpu_profile_vertex_done(vertex_started, 3);
     append(&b, first, 3);
     if (s_scale > 1 && !s_wing_dst && !persp && A->rw == 1 && B->rw == 1 && C->rw == 1)
@@ -14076,6 +14217,65 @@ static int tnl_alloc(void) {
     }
     s_tnl_ready = 1;
     return 1;
+}
+
+/* What light for every pixel needs (#6401). 0: the GPU or the host could not make it, and light_release drops the
+ * rest; the corners' light, which ge.c always works out, is drawn then. */
+static int light_init(void) {
+    VkShaderModuleCreateInfo smc = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+    smc.codeSize = sizeof(k_light_vert_spv); smc.pCode = k_light_vert_spv;
+    if (vkCreateShaderModule(s_dev, &smc, NULL, &s_vs_light) != VK_SUCCESS) return 0;
+    smc.codeSize = sizeof(k_light_frag_spv); smc.pCode = k_light_frag_spv;
+    if (vkCreateShaderModule(s_dev, &smc, NULL, &s_fs_light) != VK_SUCCESS) return 0;
+    s_light_vcpu = (GpuLightVert *)malloc((size_t)MAX_LIGHT_VERTS * sizeof(GpuLightVert));
+    s_light_scpu = (GePixelLight *)malloc((size_t)MAX_LIGHT_SETS * sizeof(GePixelLight));
+    if (!s_light_vcpu || !s_light_scpu) return 0;
+    VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SUBMIT_FRAMES };
+    VkDescriptorPoolCreateInfo dpc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dpc.maxSets = SUBMIT_FRAMES; dpc.poolSizeCount = 1; dpc.pPoolSizes = &dps;
+    if (vkCreateDescriptorPool(s_dev, &dpc, NULL, &s_light_dpool) != VK_SUCCESS) return 0;
+    for (int i = 0; i < SUBMIT_FRAMES; i++) {
+        SubmitSlot *slot = &s_submit[i];
+        if (!make_buffer((VkDeviceSize)LIGHT_ARENA_VERTS * sizeof(GpuLightVert), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                         &slot->lbuf, &slot->lbuf_mem, (void **)&slot->lmap) ||
+            !make_buffer((VkDeviceSize)LIGHT_ARENA_SETS * sizeof(GePixelLight), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                         &slot->lsbuf, &slot->lsbuf_mem, (void **)&slot->lsmap)) return 0;
+        VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+        dai.descriptorPool = s_light_dpool; dai.descriptorSetCount = 1; dai.pSetLayouts = &s_tnl_dlayout;
+        if (vkAllocateDescriptorSets(s_dev, &dai, &slot->lset) != VK_SUCCESS) return 0;
+        VkDescriptorBufferInfo bi = { slot->lsbuf, 0, VK_WHOLE_SIZE };
+        VkWriteDescriptorSet w = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+        w.dstSet = slot->lset; w.dstBinding = 0; w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w.pBufferInfo = &bi;
+        vkUpdateDescriptorSets(s_dev, 1, &w, 0, NULL);
+    }
+    return 1;
+}
+
+/* Shutdown, with the device idle, or a light_init that failed. */
+static void light_release(void) {
+    ge_pixel_light_enable(0);
+    s_light = 0;
+    for (int i = 0; i < SUBMIT_FRAMES; i++) {
+        SubmitSlot *slot = &s_submit[i];
+        if (slot->lmap) vkUnmapMemory(s_dev, slot->lbuf_mem);
+        if (slot->lbuf) vkDestroyBuffer(s_dev, slot->lbuf, NULL);
+        if (slot->lbuf_mem) vkFreeMemory(s_dev, slot->lbuf_mem, NULL);
+        if (slot->lsmap) vkUnmapMemory(s_dev, slot->lsbuf_mem);
+        if (slot->lsbuf) vkDestroyBuffer(s_dev, slot->lsbuf, NULL);
+        if (slot->lsbuf_mem) vkFreeMemory(s_dev, slot->lsbuf_mem, NULL);
+        slot->lmap = NULL; slot->lbuf = VK_NULL_HANDLE; slot->lbuf_mem = VK_NULL_HANDLE;
+        slot->lsmap = NULL; slot->lsbuf = VK_NULL_HANDLE; slot->lsbuf_mem = VK_NULL_HANDLE;
+        slot->lset = VK_NULL_HANDLE;   /* freed with its pool */
+        slot->lused = slot->lsused = 0;
+    }
+    if (s_light_dpool) vkDestroyDescriptorPool(s_dev, s_light_dpool, NULL);
+    if (s_vs_light) vkDestroyShaderModule(s_dev, s_vs_light, NULL);
+    if (s_fs_light) vkDestroyShaderModule(s_dev, s_fs_light, NULL);
+    s_light_dpool = VK_NULL_HANDLE; s_vs_light = s_fs_light = VK_NULL_HANDLE;
+    free(s_light_vcpu); free(s_light_scpu);
+    s_light_vcpu = NULL; s_light_scpu = NULL;
+    s_nlight = s_nlights = 0;
 }
 
 /* Does hook_tnl_prim decline a GPU T&L primitive of `ntri` triangles in state `b`, for the target
@@ -17346,6 +17546,7 @@ static int gegpu_init_parts(void) {
      * a renderer start at 1x switches the part off, and a later start above 1x has to bring it back. */
     s_smooth_lines = g_ace_on && ace_requested()->lines;
     if (s_smooth_lines && s_scale < 2) ace_set_lines_scale(s_scale);   /* above 1x: once the renderer is up */
+    s_light = g_ace_on && ace_requested()->light;   /* what it needs is made below (light_init) */
     tex_repl_init(g_ace_on);
     tex_soft_init();
     {
@@ -17391,11 +17592,12 @@ static int gegpu_init_parts(void) {
     dpc.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     VKC(vkCreateDescriptorPool(s_dev, &dpc, NULL, &s_dpool_fix));
 
-    /* Set 1: the GPU T&L parameter arena (#318). Every pipeline shares the one layout; only
-     * psp_tnl.vert reads set 1, and only its draws bind it. */
+    /* Set 1: the GPU T&L parameter arena (#318), or the lamps of light for every pixel (#6401). Every pipeline
+     * shares the one layout; only psp_tnl.vert and the light's psp.frag read set 1, and only their draws bind it. */
     VkDescriptorSetLayoutBinding tdb = {0};
     tdb.binding = 0; tdb.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    tdb.descriptorCount = 1; tdb.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    tdb.descriptorCount = 1;
+    tdb.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | (s_light ? VK_SHADER_STAGE_FRAGMENT_BIT : 0u);
     VkDescriptorSetLayoutCreateInfo tdlc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
     tdlc.bindingCount = 1; tdlc.pBindings = &tdb;
     VKC(vkCreateDescriptorSetLayout(s_dev, &tdlc, NULL, &s_tnl_dlayout));
@@ -17454,6 +17656,10 @@ static int gegpu_init_parts(void) {
     if (vi.denorm_preserve_f32) {
         smc.codeSize = sizeof(k_tnl_vert_spv); smc.pCode = k_tnl_vert_spv;
         VKC(vkCreateShaderModule(s_dev, &smc, NULL, &s_vs_tnl));
+    }
+    if (s_light && !light_init()) {
+        ace_feature_unavailable(ACE_FEATURE_LIGHT, "the GPU could not make what it needs");
+        light_release();
     }
 
     /* Shared clamp samplers for render-target and snapshot sampling. The min and mag
@@ -17596,6 +17802,8 @@ static int gegpu_init_parts(void) {
     if (s_glyphs) ace_confirm(ACE_FEATURE_GLYPHS);   /* the renderer that rebuilds is up */
     if (s_ace_af) ace_confirm(ACE_FEATURE_AF);       /* ... the one that filters */
     if (s_depth32) ace_confirm(ACE_FEATURE_DEPTH);   /* ... and the one that tests at 32 bits */
+    if (s_light) ace_confirm(ACE_FEATURE_LIGHT);     /* ... and the one that lights every pixel */
+    ge_pixel_light_enable(s_light);
     s_ready = 1;
     prewarm_open();
     special_open();
@@ -17735,6 +17943,10 @@ static void gegpu_release(void) {
         s_glyphs_asked = s_glyphs = s_glyphs_made = 0;
     }
     s_smooth_lines = 0;
+    if (s_light)
+        fprintf(stderr, "ACE_MODE: light pixel (%lu triangles had their light worked out for every pixel)\n", s_cnt_light_tris);
+    s_cnt_light_tris = 0;
+    light_release();
     tex_dump_shutdown();   /* its exit line; nothing else depends on it */
     tex_repl_shutdown();   /* the exit line, the pack closed; the scaled-copy machinery it used goes next */
     tex_soft_shutdown();

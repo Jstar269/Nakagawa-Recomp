@@ -36,7 +36,7 @@ static int value_on_off(const char *v, int *out) {
 /* The line's keys. Each says whether a line must carry it, so the order of the table decides
    nothing for the parser: the rows that are not required (tier, stick, load, depth, ssaa, peak,
    glyphs, cull, mips, texpack, pad, shadow, texscale, smart2d,
-   files, captions and lines) are the keys a line may leave out.
+   files, captions, lines and light) are the keys a line may leave out.
    Each also names the
    longest value ace_format writes for it, so ace_longest_line builds the longest line from this table
    alone. */
@@ -49,7 +49,7 @@ typedef enum {
     ACE_KEY_PAD, ACE_KEY_SHADOW,
     ACE_KEY_TEXSCALE, ACE_KEY_SMART2D,
     ACE_KEY_FILES, ACE_KEY_CAPTIONS,
-    ACE_KEY_WIDESHAPE, ACE_KEY_LINES
+    ACE_KEY_WIDESHAPE, ACE_KEY_LINES, ACE_KEY_LIGHT
 } AceKey;
 
 static const struct {
@@ -84,6 +84,7 @@ static const struct {
     {"files", ACE_KEY_FILES, 0, "patch"},
     {"captions", ACE_KEY_CAPTIONS, 0, "on"},
     {"lines", ACE_KEY_LINES, 0, "smooth"},
+    {"light", ACE_KEY_LIGHT, 0, "pixel"},
     {"wideshape", ACE_KEY_WIDESHAPE, 0, "21:9"},
 };
 
@@ -253,6 +254,13 @@ static int ace_parse_line(const char *spec, AceConfig *out, char *why, size_t wh
                 else if (strcmp(v, "smooth") == 0) { c.lines = 1; ok = 1; }
                 if (ok && c.lines && !ACE_HAS_LINES) {
                     why_set(why, why_cap, "lines is not part of this build"); return 0;
+                }
+                break;
+            case ACE_KEY_LIGHT:
+                if (strcmp(v, "off") == 0) { c.light = 0; ok = 1; }
+                else if (strcmp(v, "pixel") == 0) { c.light = 1; ok = 1; }
+                if (ok && c.light && !ACE_HAS_LIGHT) {
+                    why_set(why, why_cap, "light is not part of this build"); return 0;
                 }
                 break;
             case ACE_KEY_FILES:
@@ -498,6 +506,11 @@ int ace_format(const AceConfig *c, char *out, size_t cap) {
         const int m = snprintf(out + n, cap - (size_t)n, ";lines=smooth");
         n = m < 0 ? -1 : n + m;
     }
+    /* The same for light, before cull (contract 11.3.17). */
+    if (n > 0 && (size_t)n < cap && c && c->on && c->light) {
+        const int m = snprintf(out + n, cap - (size_t)n, ";light=pixel");
+        n = m < 0 ? -1 : n + m;
+    }
     /* The same for cull, which stays last: written only when on. */
     if (n > 0 && (size_t)n < cap && c && c->on && c->cull) {
         const int m = snprintf(out + n, cap - (size_t)n, ";cull=on");
@@ -542,7 +555,7 @@ static AceLatency s_latency;
 static const char *const k_feature_key[] = {
     "af", "text", "readout", "notice", "wide", "smooth", "sas", "tess", "stick", "load", "cull",
     "depth", "twin", "ssaa", "peak", "glyphs", "mips", "texpack",
-    "pad", "shadow", "texscale", "smart2d", "lines", "files", "captions"
+    "pad", "shadow", "texscale", "smart2d", "lines", "light", "files", "captions"
 };
 typedef char ace_feature_keys_complete[sizeof(k_feature_key) / sizeof(k_feature_key[0]) == ACE_FEATURE_COUNT
                                        ? 1 : -1];
@@ -743,6 +756,9 @@ static int ace_init_line(const char *spec, const char *report_path, int automati
     if (s_req.lines)
         fprintf(stderr, "ACE_MODE: lines smooth (above 1x a sloped line is one strip, one PSP pixel wide; "
                         "the frames the game keeps in VRAM change where one is drawn)\n");
+    if (s_req.light)
+        fprintf(stderr, "ACE_MODE: light pixel (the PSP's lamps are worked out for every pixel of a 3D triangle they "
+                        "light; the frames the game keeps in VRAM change where one is drawn)\n");
     if (s_req.files)
         fprintf(stderr, "ACE_MODE: files patch (the game reads the package's bytes in the disc files it "
                         "names)\n");
@@ -956,6 +972,7 @@ void ace_feature_unavailable(AceFeature feature, const char *reason) {
     case ACE_FEATURE_TEXSCALE: s_eff.texscale = 0; break;
     case ACE_FEATURE_SMART2D: s_eff.smart2d = 0; break;
     case ACE_FEATURE_LINES: s_eff.lines = 0; break;
+    case ACE_FEATURE_LIGHT: s_eff.light = 0; break;
     case ACE_FEATURE_FILES: s_eff.files = 0; break;
     case ACE_FEATURE_CAPTIONS: s_eff.captions = 0; break;
     default: break;
@@ -1475,6 +1492,7 @@ size_t ace_feature_words(char *out, size_t cap) {
     }
     if (s_eff.smart2d) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_SMART_2D));
     if (s_eff.lines) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_SMOOTH_LINES));
+    if (s_eff.light) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_PIXEL_LIGHT));
     if (s_eff.files) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_GAME_FILES));
     if (s_eff.captions) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_MOVIE_CAPTIONS));
     if (s_eff.shadow) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_SHADOWS));
@@ -2681,6 +2699,7 @@ size_t ace_report_json(char *out, size_t cap) {
     if (s_req.texscale) ACE_PUT("  \"texscale\": %d,\n", s_eff.texscale);
     if (s_req.smart2d) ACE_PUT("  \"smart2d\": %s,\n", s_eff.smart2d ? "true" : "false");
     if (s_req.lines) ACE_PUT("  \"lines\": \"%s\",\n", s_eff.lines ? "smooth" : "off");
+    if (s_req.light) ACE_PUT("  \"light\": \"%s\",\n", s_eff.light ? "pixel" : "off");
     if (s_req.files) ACE_PUT("  \"files\": %s,\n", s_eff.files ? "true" : "false");
     if (s_req.captions) ACE_PUT("  \"captions\": %s,\n", s_eff.captions ? "true" : "false");
     if (s_req.peak) ACE_PUT("  \"peak\": {\"on\": %s, \"pushes_wide\": %llu, \"frames_wide\": %llu, "
@@ -2840,13 +2859,13 @@ void ace_finish(void) {
                                ACE_HAS_DEPTH, 1, ACE_HAS_SSAA, ACE_HAS_PEAK, ACE_HAS_GLYPHS,
                                ACE_HAS_MIPS, ACE_HAS_TEXPACK,
                                ACE_HAS_PAD, ACE_HAS_SHADOW,
-                               ACE_HAS_TEXSCALE, ACE_HAS_SMART2D, ACE_HAS_LINES,
+                               ACE_HAS_TEXSCALE, ACE_HAS_SMART2D, ACE_HAS_LINES, ACE_HAS_LIGHT,
                                ACE_HAS_FILES, ACE_HAS_CAPTIONS };
     const int on[] = { s_eff.af > 0, s_eff.text, s_eff.readout, s_eff.notice,
                        s_eff.wide, s_eff.smooth, s_eff.sas, s_eff.tess, s_eff.stick,
                        s_eff.load, s_eff.cull, s_eff.depth, s_eff.twin, s_eff.ssaa,
                        s_eff.peak, s_eff.glyphs, s_eff.mips, s_eff.texpack,
-                       s_eff.pad, s_eff.shadow, s_eff.texscale, s_eff.smart2d, s_eff.lines,
+                       s_eff.pad, s_eff.shadow, s_eff.texscale, s_eff.smart2d, s_eff.lines, s_eff.light,
                        s_eff.files, s_eff.captions };
     (void)sizeof(char[sizeof(has) / sizeof(has[0]) == ACE_FEATURE_COUNT ? 1 : -1]);   /* a compile-time check */
     (void)sizeof(char[sizeof(on) / sizeof(on[0]) == ACE_FEATURE_COUNT ? 1 : -1]);
@@ -2865,6 +2884,7 @@ void ace_finish(void) {
                 : f == ACE_FEATURE_TEXSCALE ? "did not run: only the Vulkan renderer scales textures"
                 : f == ACE_FEATURE_SMART2D ? "did not run: only the Vulkan renderer has the smart 2D filter"
                 : f == ACE_FEATURE_LINES ? "did not run: only the Vulkan renderer smooths lines"
+                : f == ACE_FEATURE_LIGHT ? "did not run: only the Vulkan renderer lights every pixel"
                 : f == ACE_FEATURE_FILES ? "did not run: this build's package patches no disc files"
                 : f == ACE_FEATURE_CAPTIONS ? "did not run: no movie the caption file names was played, or no window could draw it"
                 : f == ACE_FEATURE_PAD

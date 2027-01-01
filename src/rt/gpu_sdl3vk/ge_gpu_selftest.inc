@@ -9229,6 +9229,632 @@ static int coherence_run_smooth_lines(void) {
     return ok;
 }
 
+/* pixel-light: the part light=pixel (ENHANCEMENT_CONTRACT.md 10.30), measured on the device image. The recipe runs
+ * it on lines with the key at scales 1, 2 and 4 and through the host twin (`--pixel-light on`), and with light=off.
+ *
+ * What a pixel should be is asked of ge.c itself: the same triangle cut into thousands of small ones, whose corners
+ * ge.c lights one by one, has the light of every pixel without the part. Against that picture, every kind of lamp and
+ * every part of its light is compared. Further checks: the bright spot under a lamp that the corners' light misses,
+ * the corners' own colours, and the draws that must keep every pixel. */
+#define PXL_VTX  0x08100000u
+#define PXL_TEX  0x08080000u
+enum { PXL_DENSE = 96 };                   /* a side of the reference triangle is cut into this many parts */
+
+typedef struct PxlVtx { float u, v; uint32_t rgba; float n[3], p[3]; } PxlVtx;
+typedef struct PxlLamp { int on, type, comp; float at[3], dir[3], att[3], spot_exp, spot_cut; uint32_t amb, dif, spe; } PxlLamp;
+typedef struct PxlScene {
+    const char *name;
+    PxlVtx v[3];
+    PxlLamp lamp[4];
+    uint32_t mat_update, separate, textured, fog;
+    float spec_exp;
+    int bound;                             /* the largest step of 255 off the reference */
+} PxlScene;
+
+static void pxl_floats(StpList *l, uint32_t cmd, const float *f, int n) {
+    for (int i = 0; i < n; i++) stp_emit(l, cmd + (uint32_t)i, tfz_f24(f[i]));
+}
+
+static void pxl_matrix(StpList *l, uint32_t cmd, const float *m, int n) {
+    stp_emit(l, cmd, 0);
+    for (int i = 0; i < n; i++) stp_emit(l, cmd + 1u, tfz_f24(m[i]));
+}
+
+/* A cleared frame, a camera at the origin that looks down the z axis (or, `flat`, one that puts x and y on the screen
+ * as pixels) and the scene's lamps and materials. */
+static void pxl_begin(StpList *l, const PxlScene *s, int flat) {
+    static const float ident43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    static const float persp[16] = { 1, 0, 0, 0, 0, 1.7f, 0, 0, 0, 0, -1.05f, -1, 0, 0, -1.025f, 0 };
+    static const float ortho[16] = { 1 / 256.0f, 0, 0, 0, 0, -1 / 128.0f, 0, 0, 0, 0, 1e-4f, 0, -1, 1, 0, 1 };
+    uint32_t vaddr;
+    sml_begin(l, &vaddr, 3u, 0);
+    stp_emit(l, 0x1C, 1);
+    pxl_matrix(l, 0x3A, ident43, 12);
+    pxl_matrix(l, 0x3C, ident43, 12);
+    pxl_matrix(l, 0x3E, flat ? ortho : persp, 16);
+    /* The middle of the GE's space, as games have it: a corner may lie off the screen. Flat, every number is a power of
+     * two: a PSP cuts products short, and a corner would miss its pixel's middle. */
+    const float port[6] = { flat ? 256.0f : 240.0f, flat ? -128.0f : -136.0f, 30000, 2048, 2048, 32768 };
+    pxl_floats(l, 0x42, port, 6);
+    stp_emit(l, 0x4C, (2048u - (flat ? 256u : 240u)) << 4); stp_emit(l, 0x4D, (2048u - (flat ? 128u : 136u)) << 4);
+    stp_emit(l, 0x17, 1);
+    stp_emit(l, 0x53, s->mat_update);
+    stp_emit(l, 0x54, 0x000804u); stp_emit(l, 0x55, 0x506070u); stp_emit(l, 0x56, 0xD0C0E0u); stp_emit(l, 0x57, 0xF0FFE0u);
+    stp_emit(l, 0x58, 0xFF);
+    stp_emit(l, 0x5B, tfz_f24(s->spec_exp));
+    stp_emit(l, 0x5C, 0x282828u); stp_emit(l, 0x5D, 0xFF);
+    stp_emit(l, 0x5E, s->separate);
+    for (uint32_t i = 0; i < 4u; i++) {
+        const PxlLamp *p = &s->lamp[i];
+        stp_emit(l, 0x18 + i, (uint32_t)p->on);
+        stp_emit(l, 0x5F + i, (uint32_t)p->comp | ((uint32_t)p->type << 8));
+        pxl_floats(l, 0x63 + 3u * i, p->at, 3);
+        pxl_floats(l, 0x6F + 3u * i, p->dir, 3);
+        pxl_floats(l, 0x7B + 3u * i, p->att, 3);
+        pxl_floats(l, 0x87 + i, &p->spot_exp, 1);
+        pxl_floats(l, 0x8B + i, &p->spot_cut, 1);
+        stp_emit(l, 0x8F + 3u * i, p->amb); stp_emit(l, 0x90 + 3u * i, p->dif); stp_emit(l, 0x91 + 3u * i, p->spe);
+    }
+    if (s->textured) {                                     /* 8 x 8 of one colour, modulated */
+        uint32_t *tex = (uint32_t *)SR_HOST(PXL_TEX);
+        for (uint32_t i = 0; i < 64u; i++) tex[i] = 0xFF80A0C0u;
+        stp_emit(l, 0xA0, PXL_TEX & 0x00FFFFFFu); stp_emit(l, 0xA8, 8u | ((PXL_TEX & 0xFF000000u) >> 8));
+        stp_emit(l, 0xB8, 3u | (3u << 8));
+        stp_emit(l, 0xC0, 0); stp_emit(l, 0xC2, 0); stp_emit(l, 0xC3, 3); stp_emit(l, 0xC6, 0); stp_emit(l, 0xC7, 0);
+        stp_emit(l, 0xC8, 0); stp_emit(l, 0xC9, 0); stp_emit(l, 0xCB, 0);
+        pxl_floats(l, 0x48, (const float[4]){ 1, 1, 0, 0 }, 4);
+        stp_emit(l, 0x1E, 1);
+    }
+    if (s->fog) {
+        stp_emit(l, 0x1F, 1); stp_emit(l, 0xCF, 0x804020u);
+        stp_emit(l, 0xCD, tfz_f24(4.0f)); stp_emit(l, 0xCE, tfz_f24(0.5f));
+    }
+    stp_emit(l, 0x12, 3u | (7u << 2) | (3u << 5) | (3u << 7));
+}
+
+static void pxl_prim(StpList *l, uint32_t *at, uint32_t prim, const PxlVtx *v, uint32_t n) {
+    memcpy(SR_HOST(*at), v, n * sizeof *v);
+    stp_emit(l, 0x10, (*at >> 8) & 0x000F0000u);
+    stp_emit(l, 0x01, *at & 0x00FFFFFFu);
+    stp_emit(l, 0x04, (prim << 16) | n);
+    *at += n * (uint32_t)sizeof *v;
+}
+
+static PxlVtx pxl_mix(const PxlVtx *t, float a, float b) {     /* the corner t[0] + a * (t[1] - t[0]) + b * (t[2] - t[0]) */
+    PxlVtx o = t[0];
+    o.u += a * (t[1].u - t[0].u) + b * (t[2].u - t[0].u);
+    o.v += a * (t[1].v - t[0].v) + b * (t[2].v - t[0].v);
+    for (int k = 0; k < 3; k++) {
+        o.n[k] += a * (t[1].n[k] - t[0].n[k]) + b * (t[2].n[k] - t[0].n[k]);
+        o.p[k] += a * (t[1].p[k] - t[0].p[k]) + b * (t[2].p[k] - t[0].p[k]);
+    }
+    return o;
+}
+
+/* The triangle cut into PXL_DENSE * PXL_DENSE. The normals in between are the mix of the corners' unit normals, and
+ * ge.c gives each of them its length of 1. */
+static void pxl_dense(StpList *l, uint32_t *at, const PxlVtx *whole) {
+    PxlVtx tri[3];
+    memcpy(tri, whole, sizeof tri);
+    for (int i = 0; i < 3; i++) {
+        const float len = sqrtf(tri[i].n[0] * tri[i].n[0] + tri[i].n[1] * tri[i].n[1] + tri[i].n[2] * tri[i].n[2]);
+        for (int k = 0; k < 3; k++) tri[i].n[k] /= len;
+    }
+    for (int y = 0; y < PXL_DENSE; y++) {
+        PxlVtx row[6 * PXL_DENSE];
+        uint32_t n = 0;
+        for (int x = 0; x < PXL_DENSE - y; x++) {
+            const float d = 1.0f / (float)PXL_DENSE, a = (float)x * d, b = (float)y * d;
+            row[n++] = pxl_mix(tri, a, b); row[n++] = pxl_mix(tri, a + d, b); row[n++] = pxl_mix(tri, a, b + d);
+            if (x + y + 1 >= PXL_DENSE) continue;
+            row[n++] = pxl_mix(tri, a + d, b); row[n++] = pxl_mix(tri, a + d, b + d); row[n++] = pxl_mix(tri, a, b + d);
+        }
+        pxl_prim(l, at, 3u, row, n);
+    }
+}
+
+static int pxl_run(StpList *l, int on, uint32_t *dev) {
+    ge_pixel_light_enable(on && s_light);
+    const int ok = sml_run(l, dev, NULL);
+    ge_pixel_light_enable(s_light);
+    return ok;
+}
+
+static int pxl_step(uint32_t a, uint32_t b) {
+    int most = 0;
+    for (int sh = 0; sh < 32; sh += 8) {
+        const int d = abs((int)((a >> sh) & 255u) - (int)((b >> sh) & 255u));
+        if (d > most) most = d;
+    }
+    return most;
+}
+
+/* The device pixel is drawn in `p`, and so are the eight around it: the materials' own glow leaves no lit pixel black. */
+static int pxl_inside(const uint32_t *p, int x, int y) {
+    if (x < 1 || y < 1 || x >= (int)SCL_W - 1 || y >= (int)SCL_H - 1) return 0;
+    for (int j = -1; j <= 1; j++)
+        for (int i = -1; i <= 1; i++)
+            if (!(p[(size_t)(y + j) * SCL_W + (size_t)(x + i)] & 0xFFFFFFu)) return 0;
+    return 1;
+}
+
+#define PXL_FLAT_N { 0, 0, 1 }
+#define PXL_TRI(n0, n1, n2) { { 0, 8, 0xFFFFFFFFu, n0, { -2.6f, -1.5f, -2.5f } }, { 8, 8, 0xFFFFFFFFu, n1, { 3.4f, -1.9f, -4.0f } }, \
+                              { 4, 0, 0xFFFFFFFFu, n2, { 0.2f, 2.1f, -3.5f } } }
+#define PXL_N(...) { __VA_ARGS__ }
+#define PXL_ROUND PXL_TRI(PXL_N(-0.6f, -0.5f, 0.7f), PXL_N(0.7f, -0.4f, 0.6f), PXL_N(0.1f, 0.7f, 0.7f))
+#define PXL_FLAT  PXL_TRI(PXL_N(PXL_FNX, PXL_FNY, PXL_FNZ), PXL_N(PXL_FNX, PXL_FNY, PXL_FNZ), PXL_N(PXL_FNX, PXL_FNY, PXL_FNZ))
+/* PXL_TRI's own normal, towards the camera */
+#define PXL_FNX 0.24077f
+#define PXL_FNY (-0.05778f)
+#define PXL_FNZ 0.96886f
+static const PxlScene k_pxl_scenes[] = {
+    { "direction", PXL_ROUND, { { 1, 0, 0, { 0.3f, 0.4f, 1 }, { 0, 0, 0 }, { 0, 0, 0 }, 0, 0, 0x101010u, 0xC0D0E0u, 0 } },
+      0, 0, 0, 0, 1, 3 },
+    { "direction-highlight", PXL_ROUND, { { 1, 0, 1, { 0.3f, 0.4f, 1 }, { 0, 0, 0 }, { 0, 0, 0 }, 0, 0, 0, 0x404040u, 0xA0C0B0u } },
+      0, 0, 0, 0, 24, 3 },
+    { "direction-power", PXL_ROUND, { { 1, 0, 2, { -0.2f, 0.1f, 1 }, { 0, 0, 0 }, { 0, 0, 0 }, 0, 0, 0, 0xC0D0E0u, 0 } },
+      0, 0, 0, 0, 10, 3 },
+    { "point", PXL_FLAT, { { 1, 1, 0, { 0.1f, -0.2f, -2.6f }, { 0, 0, 0 }, { 0.4f, 0.2f, 0.6f }, 0, 0, 0, 0xE0D0C0u, 0 } },
+      0, 0, 0, 0, 1, 3 },
+    { "point-ambient", PXL_FLAT, { { 1, 1, 0, { 0.1f, -0.2f, -2.6f }, { 0, 0, 0 }, { 0.4f, 0.2f, 0.6f }, 0, 0, 0xFFFFFFu, 0, 0 } },
+      0, 0, 0, 0, 1, 3 },
+    { "point-highlight", PXL_FLAT, { { 1, 1, 1, { 0.1f, -0.2f, -2.0f }, { 0, 0, 0 }, { 1, 0, 0 }, 0, 0, 0, 0x303030u, 0xB0A0C0u } },
+      0, 0, 0, 0, 30, 3 },
+    { "spot", PXL_FLAT, { { 1, 2, 0, { 0.1f, -0.2f, -1.6f }, { 0, 0, 1 }, { 1, 0, 0 }, 8, -1, 0x202020u, 0xE0D0C0u, 0 } },
+      0, 0, 0, 0, 1, 3 },
+    { "spot-highlight", PXL_ROUND, { { 1, 2, 1, { 0.1f, -0.2f, -1.6f }, { 0.2f, 0, 1 }, { 0.8f, 0.1f, 0 }, 5, -1, 0, 0x606060u, 0x909090u } },
+      0, 0, 0, 0, 16, 3 },
+    { "material-of-the-corner", { { 0, 8, 0xFF4080C0u, { -0.6f, -0.5f, 0.7f }, { -2.6f, -1.5f, -2.5f } },
+                                  { 8, 8, 0xFF4080C0u, { 0.7f, -0.4f, 0.6f }, { 3.4f, -1.9f, -4.0f } },
+                                  { 4, 0, 0xFF4080C0u, { 0.1f, 0.7f, 0.7f }, { 0.2f, 2.1f, -3.5f } } },
+      { { 1, 1, 1, { 0.1f, -0.2f, -2.0f }, { 0, 0, 0 }, { 1, 0, 0 }, 0, 0, 0x202020u, 0x707070u, 0x80A060u } }, 7, 0, 0, 0, 20, 3 },
+    { "highlight-after-texture", PXL_ROUND, { { 1, 1, 1, { 0.1f, -0.2f, -2.0f }, { 0, 0, 0 }, { 1, 0, 0 }, 0, 0, 0, 0x808080u, 0x80A0C0u } },
+      0, 1, 1, 0, 16, 3 },
+    { "four-lamps", PXL_ROUND, { { 1, 0, 1, { 1, 0.5f, 1 }, { 0, 0, 0 }, { 0, 0, 0 }, 0, 0, 0x080808u, 0x402010u, 0x404040u },
+                                 { 1, 1, 0, { -1.2f, -0.6f, -2.0f }, { 0, 0, 0 }, { 0.6f, 0, 0.8f }, 0, 0, 0, 0x1040A0u, 0 },
+                                 { 1, 2, 2, { 0.6f, 0.3f, -2.0f }, { 0, 0, 1 }, { 0.5f, 0.5f, 0 }, 4, -1, 0, 0x20A020u, 0 },
+                                 { 1, 1, 1, { 0.1f, 1, -2.4f }, { 0, 0, 0 }, { 0.5f, 0.5f, 0 }, 0, 0, 0, 0x000000u, 0x606060u } },
+      0, 0, 1, 0, 14, 3 },
+    /* In fog, which a PSP blends straight across the screen: all at one distance, where the small triangles do too. */
+    { "fog", { { 0, 8, 0xFFFFFFFFu, { -0.6f, -0.5f, 0.7f }, { -2.6f, -1.5f, -3 } }, { 8, 8, 0xFFFFFFFFu, { 0.7f, -0.4f, 0.6f }, { 2.7f, -1.4f, -3 } },
+               { 4, 0, 0xFFFFFFFFu, { 0.1f, 0.7f, 0.7f }, { 0.2f, 1.6f, -3 } } },
+      { { 1, 1, 1, { 0.1f, -0.2f, -2.0f }, { 0, 0, 0 }, { 1, 0, 0 }, 0, 0, 0, 0xA0A0A0u, 0x80A0C0u } }, 0, 1, 1, 1, 16, 3 },
+    /* A floor that runs on behind the camera: the near plane cuts it. */
+    { "behind-the-camera", { { 0, 8, 0xFFFFFFFFu, { 0, 1, 0 }, { -3, -0.8f, -6 } }, { 8, 8, 0xFFFFFFFFu, { 0, 1, 0 }, { 3, -0.8f, -6 } },
+                             { 4, 0, 0xFFFFFFFFu, { 0, 1, 0 }, { 0.3f, -0.8f, 3 } } },
+      { { 1, 1, 1, { 0.1f, 0, -2.5f }, { 0, 0, 0 }, { 0.6f, 0, 0.4f }, 0, 0, 0, 0xE0D0C0u, 0x80A0C0u } }, 0, 0, 0, 0, 16, 4 },
+};
+
+static int pxl_check_lamps(uint32_t *on, uint32_t *off, uint32_t *want) {
+    int bad = 0;
+    for (size_t k = 0; k < sizeof k_pxl_scenes / sizeof k_pxl_scenes[0]; k++) {
+        const PxlScene *s = &k_pxl_scenes[k];
+        const unsigned long lit = s_cnt_light_tris;
+        StpList l; uint32_t at = PXL_VTX;
+        pxl_begin(&l, s, 0); pxl_prim(&l, &at, 3u, s->v, 3u);
+        int ok = pxl_run(&l, 1, on);
+        const unsigned long tris = s_cnt_light_tris - lit;
+        at = PXL_VTX; pxl_begin(&l, s, 0); pxl_prim(&l, &at, 3u, s->v, 3u);
+        ok = ok && pxl_run(&l, 0, off);
+        at = PXL_VTX; pxl_begin(&l, s, 0); pxl_dense(&l, &at, s->v);
+        ok = ok && pxl_run(&l, 0, want);
+        int px = 0, most = 0, corners = 0; double sum = 0;
+        for (int y = 0; ok && y < (int)SCL_H; y++)
+            for (int x = 0; x < (int)SCL_W; x++) {
+                if (!pxl_inside(on, x, y) || !pxl_inside(want, x, y)) continue;
+                const size_t i = (size_t)y * SCL_W + (size_t)x;
+                const int d = pxl_step(on[i], want[i]), c = pxl_step(off[i], want[i]);
+                px++; sum += d;
+                if (d > most) most = d;
+                if (c > corners) corners = c;
+            }
+        /* The corners' light has to be far off here, or the scene tests nothing. */
+        if (!ok || px < 10000 || !tris || most > s->bound || corners < 20) {
+            fprintf(stderr, "gpu coherence selftest [pixel-light]: %s: %d pixels, %lu triangles lit, %d steps off ge.c's light of every "
+                    "pixel at most (want %d), %.3f on average; the corners' light is %d off (want 20 or more)\n", s->name, px, tris,
+                    most, s->bound, px ? sum / px : 0.0, corners);
+            bad++;
+        } else {
+            printf("gpu coherence selftest: pixel-light %-24s %d steps off at most, %.3f on average (the corners' light: %d)\n",
+                   s->name, most, sum / px, corners);
+        }
+    }
+    return !bad;
+}
+
+/* Under a lamp in the middle the surface is bright, and the corners' light does not show it. */
+static int pxl_check_spot(uint32_t *on, uint32_t *off) {
+    static const PxlScene s = { .name = "under the lamp", .spec_exp = 1,
+                                .lamp = { { 1, 1, 0, { 0, 0, -2.4f }, { 0, 0, 0 }, { 0.3f, 0, 2 }, 0, 0, 0, 0xFFFFFFu, 0 } } };
+    static const PxlVtx quad[6] = {
+        { 0, 0, 0xFFFFFFFFu, PXL_FLAT_N, { -2.5f, -1.4f, -2.8f } }, { 0, 0, 0xFFFFFFFFu, PXL_FLAT_N, { 2.5f, -1.4f, -2.8f } },
+        { 0, 0, 0xFFFFFFFFu, PXL_FLAT_N, { -2.5f, 1.4f, -2.8f } }, { 0, 0, 0xFFFFFFFFu, PXL_FLAT_N, { 2.5f, -1.4f, -2.8f } },
+        { 0, 0, 0xFFFFFFFFu, PXL_FLAT_N, { 2.5f, 1.4f, -2.8f } }, { 0, 0, 0xFFFFFFFFu, PXL_FLAT_N, { -2.5f, 1.4f, -2.8f } },
+    };
+    for (int pass = 0; pass < 2; pass++) {
+        StpList l; uint32_t at = PXL_VTX;
+        pxl_begin(&l, &s, 0); pxl_prim(&l, &at, 3u, quad, 6u);
+        if (!pxl_run(&l, !pass, pass ? off : on)) return 0;
+    }
+    const size_t mid = (size_t)(SCL_H / 2u) * SCL_W + SCL_W / 2u, side = (size_t)(SCL_H / 2u) * SCL_W + SCL_W / 8u;
+    const int lit = (int)((on[mid] >> 8) & 255u), flat = (int)((off[mid] >> 8) & 255u), far_off = (int)((on[side] >> 8) & 255u);
+    if (lit < 180 || flat > 60 || far_off > 80) {
+        fprintf(stderr, "gpu coherence selftest [pixel-light]: under the lamp the green is %d (want 180 or more), %d with the corners' light "
+                "(want 60 or less), and %d at the side (want 80 or less)\n", lit, flat, far_off);
+        return 0;
+    }
+    printf("gpu coherence selftest: pixel-light under the lamp: green %d, with the corners' light %d\n", lit, flat);
+    return 1;
+}
+
+/* A mesh whose corners are the middles of device pixels. What a PSP stores at a corner shows where that corner is
+ * drawn as a point, and there the light of every pixel is the same number. The normals point everywhere, away from the
+ * lamps too. */
+static int pxl_check_corners(uint32_t *on, uint32_t *off, uint32_t *point) {
+    enum { COLS = 28, ROWS = 15, GAP = 16 };
+    static const PxlLamp lamps[4] = {
+        { 1, 0, 1, { 0.4f, 0.6f, 1 }, { 0, 0, 0 }, { 0, 0, 0 }, 0, 0, 0x101010u, 0x405060u, 0x606060u },
+        { 1, 1, 0, { 200, 100, 60 }, { 0, 0, 0 }, { 0.2f, 0.01f, 0.0001f }, 0, 0, 0x202020u, 0x80A0C0u, 0 },
+        { 1, 2, 1, { 300, 140, 90 }, { 0.1f, 0, 1 }, { 0.3f, 0.005f, 0 }, 3, 0.5f, 0x101010u, 0x604020u, 0x808080u },
+        { 1, 1, 2, { 90, 200, 50 }, { 0, 0, 0 }, { 0.5f, 0.01f, 0 }, 0, 0, 0, 0x30A050u, 0 },
+    };
+    PxlScene s = { .name = "corners", .spec_exp = 7.5f };
+    memcpy(s.lamp, lamps, sizeof lamps);
+    int bad = 0;
+    /* Materials from the registers, then from the corners, then one lamp, the GE's third, with a wide highlight: a
+     * corner that the light only grazes has it in full. */
+    for (uint32_t way = 0; way < 3u; way++) {
+        PxlVtx v[ROWS + 1][COLS + 1];
+        s.mat_update = way == 1u ? 7u : 0u;
+        if (way == 2u) {
+            s.lamp[0].on = s.lamp[1].on = s.lamp[3].on = 0;
+            s.lamp[2] = (PxlLamp){ 1, 0, 1, { 0.4f, 0.6f, 1 }, { 0, 0, 0 }, { 0, 0, 0 }, 0, 0, 0, 0, 0xFFFFFFu };
+            s.spec_exp = 1;
+        }
+        for (int y = 0; y <= ROWS; y++)
+            for (int x = 0; x <= COLS; x++) {
+                const uint32_t h = wrap_hash(0x6401u + (uint32_t)(y * (COLS + 1) + x) + way * 0x1000u);
+                const float half = 0.5f / (float)s_scale;
+                v[y][x] = (PxlVtx){ 0, 0, h | 0xFF000000u, { (float)(h & 255u) / 128.0f - 1.0f, (float)((h >> 8) & 255u) / 128.0f - 1.0f,
+                                    (float)((h >> 16) & 255u) / 128.0f - 0.6f }, { (float)(16 + GAP * x) + half, (float)(16 + GAP * y) + half, 0 } };
+            }
+        const unsigned long lit = s_cnt_light_tris;
+        for (int pass = 0; pass < 3; pass++) {
+            StpList l; uint32_t at = PXL_VTX;
+            pxl_begin(&l, &s, 1);
+            if (pass == 2) pxl_prim(&l, &at, 0u, &v[0][0], (ROWS + 1) * (COLS + 1));
+            for (int y = 0; pass < 2 && y < ROWS; y++) {
+                PxlVtx strip[2 * (COLS + 1)];
+                for (int x = 0; x <= COLS; x++) { strip[2 * x] = v[y][x]; strip[2 * x + 1] = v[y + 1][x]; }
+                pxl_prim(&l, &at, 4u, strip, 2u * (COLS + 1));
+            }
+            if (!pxl_run(&l, !pass, pass == 2 ? point : pass ? off : on)) return 0;
+        }
+        int most = 0, between = 0, apart = 0;
+        for (int y = 1; y < ROWS; y++)
+            for (int x = 1; x < COLS; x++) {
+                const size_t i = (size_t)((16 + GAP * y) * s_scale) * SCL_W + (size_t)((16 + GAP * x) * s_scale);
+                const size_t m = i + (size_t)(GAP / 2 * s_scale) * (SCL_W + 1u);
+                const int d = pxl_step(on[i], point[i]), e = pxl_step(on[m], off[m]);
+                apart += d != 0;
+                if (d > most) most = d;
+                if (e > between) between = e;
+            }
+        if (most > 1 || between < 20 || s_cnt_light_tris - lit != (unsigned long)(2 * ROWS * COLS)) {
+            fprintf(stderr, "gpu coherence selftest [pixel-light]: at a corner the light is %d steps off the PSP's (want 1 at most), between "
+                    "them %d (want 20 or more), %lu triangles lit\n", most, between, s_cnt_light_tris - lit);
+            bad++;
+        } else {
+            printf("gpu coherence selftest: pixel-light corners: %d of %d are a step off the PSP's own number, none more\n", apart,
+                   (ROWS - 1) * (COLS - 1));
+        }
+    }
+    return !bad;
+}
+
+/* A highlight on a surface that turns away from its lamp fades out over the triangle; it has no hard edge. */
+static int pxl_check_edge(uint32_t *on) {
+    static const PxlScene s = { "edge", PXL_TRI(PXL_N(-0.8f, 0, 0.6f), PXL_N(0.8f, 0, 0.6f), PXL_N(0, 0, 1)),
+                                { { 1, 0, 1, { 1, 0, 0.02f }, { 0, 0, 0 }, { 0, 0, 0 }, 0, 0, 0, 0, 0xFFFFFFu } }, 0, 0, 0, 0, 1, 0 };
+    StpList l; uint32_t at = PXL_VTX;
+    pxl_begin(&l, &s, 0); pxl_prim(&l, &at, 3u, s.v, 3u);
+    if (!pxl_run(&l, 1, on)) return 0;
+    int most = 0, high = 0;
+    for (int y = 1; y < (int)SCL_H - 1; y++)
+        for (int x = 1; x < (int)SCL_W - 2; x++) {
+            const size_t i = (size_t)y * SCL_W + (size_t)x;
+            if (!pxl_inside(on, x, y) || !pxl_inside(on, x + 1, y)) continue;
+            const int d = pxl_step(on[i], on[i + 1u]), g = (int)((on[i] >> 8) & 255u);
+            if (d > most) most = d;
+            if (g > high) high = g;
+        }
+    if (most > 12 || high < 120) {
+        fprintf(stderr, "gpu coherence selftest [pixel-light]: a highlight ends in a step of %d between two pixels (want 12 at most), its "
+                "brightest green is %d (want 120 or more)\n", most, high);
+        return 0;
+    }
+    return 1;
+}
+
+/* A spot light's cone ends where the PSP ends it: nothing outside, full light inside. */
+static int pxl_check_cone(uint32_t *on) {
+    static const PxlScene s = { "cone", PXL_FLAT, { { 1, 2, 0, { 0, 0, -1.5f }, { 0, 0, 1 }, { 1, 0, 0 }, 0, 0.95f, 0, 0xFFFFFFu, 0 } },
+                                0, 0, 0, 0, 1, 0 };
+    StpList l; uint32_t at = PXL_VTX;
+    pxl_begin(&l, &s, 0); pxl_prim(&l, &at, 3u, s.v, 3u);
+    if (!pxl_run(&l, 1, on)) return 0;
+    int lit = 0, dark = 0, other = 0;
+    for (int y = 1; y < (int)SCL_H - 1; y++)
+        for (int x = 1; x < (int)SCL_W - 1; x++) {
+            if (!pxl_inside(on, x, y)) continue;
+            const int g = (int)((on[(size_t)y * SCL_W + (size_t)x] >> 8) & 255u);
+            if (g > 150) lit++; else if (g < 40) dark++; else other++;
+        }
+    if (lit < 2000 * s_scale * s_scale || dark < 2000 * s_scale * s_scale || other) {
+        fprintf(stderr, "gpu coherence selftest [pixel-light]: a spot light's cone: %d pixels lit, %d dark, %d between\n", lit, dark, other);
+        return 0;
+    }
+    return 1;
+}
+
+/* The draws that keep every pixel. Each is drawn twice, with the part and without it. */
+static int pxl_check_same(uint32_t *on, uint32_t *off) {
+    enum { NO_LAMP, PAINTED, THROUGH, SPRITE, LINE, POINT, CLEAR, FLAT, COLOR_TEST, COLOR_TEST_ONE, NO_NORMAL, ONE_DIRECTION, BLACK_LAMP, KINDS };
+    static const char *const k_name[KINDS] = {
+        "lighting with every lamp off", "colours painted into the corners", "through mode", "a sprite", "lines", "points", "clear mode",
+        "flat shading", "the color test", "the color test over equal corners", "no normals", "a flat surface under a direction", "a black lamp" };
+    int bad = 0;
+    for (int kind = 0; kind < KINDS; kind++) {
+        PxlScene s = { k_name[kind], PXL_ROUND, { { 1, 1, 1, { 0.1f, -0.2f, -2.0f }, { 0, 0, 0 }, { 0.5f, 0, 0.3f }, 0, 0, 0x202020u, 0xC0D0E0u, 0x808080u } },
+                       0, 0, 0, 0, 12, 0 };
+        const uint32_t paint[3] = { 0xFF2040FFu, 0xFF40FF20u, 0xFFFF8040u };
+        for (int i = 0; i < 3; i++) s.v[i].rgba = paint[i];
+        if (kind == NO_LAMP) s.lamp[0].on = 0;
+        if (kind == BLACK_LAMP) s.lamp[0].amb = s.lamp[0].dif = s.lamp[0].spe = 0;
+        if (kind == ONE_DIRECTION) {
+            s.lamp[0].type = 0;
+            for (int i = 1; i < 3; i++) memcpy(s.v[i].n, s.v[0].n, sizeof s.v[0].n);
+        }
+        if (kind == COLOR_TEST_ONE) {                      /* three corners as far from the lamp: one colour, which the GPU tests */
+            static const float p[3][3] = { { -2, -1, -3 }, { 2, -1, -3 }, { 2, 1, -3 } };
+            s.lamp[0] = (PxlLamp){ 1, 1, 0, { 0, 0, -2 }, { 0, 0, 0 }, { 0.5f, 0, 0.3f }, 0, 0, 0, 0xC0D0E0u, 0 };
+            for (int i = 0; i < 3; i++) {
+                memcpy(s.v[i].n, (const float[3]){ 0, 0, 1 }, sizeof s.v[i].n);
+                memcpy(s.v[i].p, p[i], sizeof p[i]);
+            }
+        }
+        const unsigned long lit = s_cnt_light_tris;
+        const unsigned long long soft = s_replay_stats.fallback_prims;
+        for (int pass = 0; pass < 2; pass++) {
+            StpList l; uint32_t at = PXL_VTX;
+            pxl_begin(&l, &s, 0);
+            if (kind == PAINTED) stp_emit(&l, 0x17, 0);
+            if (kind == CLEAR) stp_emit(&l, 0xD3, 1u | 0x300u);
+            if (kind == FLAT) stp_emit(&l, 0x50, 0);
+            if (kind == COLOR_TEST || kind == COLOR_TEST_ONE) {
+                stp_emit(&l, 0x27, 1); stp_emit(&l, 0xD8, 3u); stp_emit(&l, 0xD9, 0x000000u); stp_emit(&l, 0xDA, 0xFFFFFFu);
+            }
+            if (kind == NO_NORMAL) {
+                static const float p[3][5] = { { -2.6f, -1.5f, -2.5f }, { 3.4f, -1.9f, -4.0f }, { 0.2f, 2.1f, -3.5f } };
+                ParityGuestVtx *v = (ParityGuestVtx *)SR_HOST(at);
+                for (int i = 0; i < 3; i++) v[i] = (ParityGuestVtx){ paint[i], p[i][0], p[i][1], p[i][2] };
+                stp_emit(&l, 0x12, (7u << 2) | (3u << 7));
+                stp_emit(&l, 0x10, (at >> 8) & 0x000F0000u);
+                stp_emit(&l, 0x01, at & 0x00FFFFFFu); stp_emit(&l, 0x04, (3u << 16) | 3u);
+            } else if (kind == THROUGH) {
+                PxlVtx v[3];
+                memcpy(v, s.v, sizeof v);
+                static const float p[3][2] = { { 40, 250 }, { 440, 230 }, { 220, 20 } };
+                for (int i = 0; i < 3; i++) { v[i].p[0] = p[i][0]; v[i].p[1] = p[i][1]; v[i].p[2] = 100; }
+                stp_emit(&l, 0x12, 3u | (7u << 2) | (3u << 5) | (3u << 7) | (1u << 23));
+                pxl_prim(&l, &at, 3u, v, 3u);
+            } else {
+                pxl_prim(&l, &at, kind == SPRITE ? 6u : kind == LINE ? 2u : kind == POINT ? 0u : 3u, s.v, kind == SPRITE ? 2u : 3u);
+            }
+            stp_emit(&l, 0xD3, 0); stp_emit(&l, 0x50, 1); stp_emit(&l, 0x27, 0); stp_emit(&l, 0x17, 0);
+            if (!pxl_run(&l, !pass, pass ? off : on)) {
+                fprintf(stderr, "gpu coherence selftest [pixel-light]: %s: no device image\n", k_name[kind]);
+                return 0;
+            }
+            /* ge.c draws a color-tested triangle of several colours itself, into guest memory. */
+            if (kind == COLOR_TEST) memcpy(pass ? off : on, SR_HOST(SML_BASE), 512u * FB_H * 4u);
+        }
+        size_t wrote = 0;
+        const size_t px = (size_t)SCL_W * SCL_H;
+        for (size_t i = 0; i < px; i++) wrote += off[i] != 0u;
+        if (s_cnt_light_tris != lit || !wrote || memcmp(on, off, px * 4u) ||
+            (kind == COLOR_TEST_ONE && s_replay_stats.fallback_prims != soft)) {
+            fprintf(stderr, "gpu coherence selftest [pixel-light]: %s: %lu triangles lit for every pixel, the picture %s, %zu pixels drawn, "
+                    "%llu by ge.c (want 0, the same, some)\n", k_name[kind], s_cnt_light_tris - lit, memcmp(on, off, px * 4u) ? "differs" : "is the same",
+                    wrote, (unsigned long long)s_replay_stats.fallback_prims - soft);
+            bad++;
+        }
+    }
+    return !bad;
+}
+
+/* The other ways a game hands triangles over: a strip that a PRIM of type 7 goes on with, and a patch. */
+static int pxl_check_kinds(uint32_t *on, uint32_t *off) {
+    const PxlScene *s = &k_pxl_scenes[3];                  /* a point light */
+    const size_t bytes = (size_t)SCL_W * SCL_H * 4u;
+    PxlVtx quad[4] = { s->v[0], s->v[1], s->v[2], s->v[2] };
+    for (int k = 0; k < 3; k++) quad[3].p[k] = s->v[1].p[k] + s->v[2].p[k] - s->v[0].p[k];
+    int bad = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        StpList l; uint32_t at = PXL_VTX;
+        pxl_begin(&l, s, 0);
+        pxl_prim(&l, &at, 4u, quad, pass ? 3u : 4u);
+        if (pass) stp_emit(&l, 0x04, (7u << 16) | 1u);     /* the vertex address stands at the fourth */
+        if (pass) memcpy(SR_HOST(at), &quad[3], sizeof quad[3]);
+        if (!pxl_run(&l, 1, pass ? off : on)) return 0;
+    }
+    if (memcmp(on, off, bytes)) {
+        fprintf(stderr, "gpu coherence selftest [pixel-light]: a strip that a second PRIM goes on with is lit another way\n");
+        bad++;
+    }
+    /* A lamp that moves in between: the kept corners have the light of its old place, so the triangle that goes on
+     * with them keeps the corners' light. */
+    {
+        const unsigned long lit = s_cnt_light_tris;
+        StpList l; uint32_t at = PXL_VTX;
+        pxl_begin(&l, s, 0);
+        pxl_prim(&l, &at, 4u, quad, 3u);
+        stp_emit(&l, 0x63, tfz_f24(0.9f));
+        stp_emit(&l, 0x04, (7u << 16) | 1u);
+        memcpy(SR_HOST(at), &quad[3], sizeof quad[3]);
+        if (!pxl_run(&l, 1, on)) return 0;
+        if (s_cnt_light_tris - lit != 1u) {
+            fprintf(stderr, "gpu coherence selftest [pixel-light]: a strip whose lamp moves on the way: %lu of its two triangles lit for every "
+                    "pixel (want 1)\n", s_cnt_light_tris - lit);
+            bad++;
+        }
+    }
+    /* Blended over a background, which a pixel reads: the light's shader has no form for the interlock. */
+    int blended = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        StpList l; uint32_t at = PXL_VTX, behind = 0x080F0000u;
+        pxl_begin(&l, s, 0);
+        stp_emit(&l, 0x17, 0); stp_emit(&l, 0x12, (7u << 2) | (3u << 7) | (1u << 23)); stp_emit(&l, 0x10, 0x080000u);
+        stp_sprite(&l, &behind, 0xFF304050u, 0, 0, (float)FB_W, (float)FB_H, 0);
+        stp_emit(&l, 0x17, 1); stp_emit(&l, 0x12, 3u | (7u << 2) | (3u << 5) | (3u << 7));
+        sml_additive(&l);
+        if (pass) pxl_dense(&l, &at, s->v); else pxl_prim(&l, &at, 3u, s->v, 3u);
+        stp_emit(&l, 0x21, 0);
+        if (!pxl_run(&l, !pass, pass ? off : on)) return 0;
+    }
+    size_t over = 0;
+    for (size_t i = 0; i < bytes / 4u; i++) {
+        const int d = pxl_step(on[i], off[i]);
+        over += (off[i] & 0xFFFFFFu) != 0x304050u;
+        if (d <= 4) continue;
+        /* One step of a PSP's edge rule: the small triangles cover pixels along the edge that the whole one leaves. */
+        if ((on[i] & 0xFFFFFFu) != 0x304050u && (off[i] & 0xFFFFFFu) != 0x304050u) blended++;
+    }
+    if (blended || over < 10000u) {
+        fprintf(stderr, "gpu coherence selftest [pixel-light]: blended: %d of %zu pixels are more than 4 steps off\n", blended, over);
+        bad++;
+    }
+    /* A flat patch cut into one square, and the same cut into 32 x 32 with the corners' light. */
+    for (int pass = 0; pass < 2; pass++) {
+        StpList l; uint32_t at = PXL_VTX;
+        PxlVtx cp[16];
+        for (int i = 0; i < 16; i++) cp[i] = pxl_mix(s->v, (float)(i & 3) / 3.0f, (float)(i >> 2) / 3.0f);
+        pxl_begin(&l, s, 0);
+        stp_emit(&l, 0x36, pass ? 32u | (32u << 8) : 1u | (1u << 8)); stp_emit(&l, 0x37, 0); stp_emit(&l, 0x38, 0);
+        memcpy(SR_HOST(at), cp, sizeof cp);
+        stp_emit(&l, 0x10, (at >> 8) & 0x000F0000u);
+        stp_emit(&l, 0x01, at & 0x00FFFFFFu);
+        stp_emit(&l, 0x05, 4u | (4u << 8));
+        if (!pxl_run(&l, !pass, pass ? off : on)) return 0;
+    }
+    int most = 0, px = 0;
+    for (int y = 0; y < (int)SCL_H; y++)
+        for (int x = 0; x < (int)SCL_W; x++) {
+            if (!pxl_inside(on, x, y) || !pxl_inside(off, x, y)) continue;
+            const int d = pxl_step(on[(size_t)y * SCL_W + (size_t)x], off[(size_t)y * SCL_W + (size_t)x]);
+            px++;
+            if (d > most) most = d;
+        }
+    if (most > 8 || px < 10000) {
+        fprintf(stderr, "gpu coherence selftest [pixel-light]: a patch is %d steps off at most (want 8) over %d pixels\n", most, px);
+        bad++;
+    }
+    return !bad;
+}
+
+/* A mesh in which lit triangles and ones that need no light of their own take turns is one batch, and more lit draws
+ * than the arenas hold go through in parts, each with its own lamps. */
+static int pxl_check_many(uint32_t *on, uint32_t *off) {
+    enum { DRAWS = 2520, COLS = 60 };
+    const unsigned long before = s_cnt_light_tris;
+    int bad = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        StpList l; uint32_t at = PXL_VTX;
+        PxlScene s = { .name = "many", .spec_exp = 1, .lamp = { { 1, 1, 0, { 0, 0, 0 }, { 0, 0, 0 }, { 1, 0, 0 }, 0, 0, 0, 0, 0 } } };
+        pxl_begin(&l, &s, 1);
+        for (int i = 0; i < DRAWS; i++) {
+            const float x = (float)(8 * (i % COLS)), y = (float)(6 * (i / COLS));
+            /* The lamp stands over the middle of each little triangle, far enough off for an even light. */
+            const float place[3] = { x + 3, y + 2, 4000 };
+            PxlVtx v[3] = { { 0, 0, 0xFFFFFFFFu, PXL_FLAT_N, { x, y, 0 } }, { 0, 0, 0xFFFFFFFFu, PXL_FLAT_N, { x + 7, y, 0 } },
+                            { 0, 0, 0xFFFFFFFFu, PXL_FLAT_N, { x, y + 5, 0 } } };
+            pxl_floats(&l, 0x63, place, 3);
+            stp_emit(&l, 0x90, wrap_hash(0x900u + (uint32_t)i) & 0xFFFFFFu);
+            pxl_prim(&l, &at, 3u, v, 3u);
+        }
+        if (!pxl_run(&l, !pass, pass ? off : on)) return 0;
+    }
+    int most = 0;
+    size_t drawn = 0;
+    for (size_t i = 0; i < (size_t)SCL_W * SCL_H; i++) {
+        const int d = pxl_step(on[i], off[i]);
+        drawn += off[i] != 0u;
+        if (d > most) most = d;
+    }
+    if (most > 1 || drawn < (size_t)DRAWS * 10u || s_cnt_light_tris - before != (unsigned long)DRAWS) {
+        fprintf(stderr, "gpu coherence selftest [pixel-light]: %d draws with a lamp each: one is %d steps off its own colour, %zu pixels drawn, "
+                "%lu triangles lit\n", DRAWS, most, drawn, s_cnt_light_tris - before);
+        bad++;
+    }
+    StpList l; uint32_t at = PXL_VTX;
+    PxlScene s = { .name = "mixed", .spec_exp = 1,
+                   .lamp = { { 1, 0, 0, { 0.2f, 0.3f, 1 }, { 0, 0, 0 }, { 0, 0, 0 }, 0, 0, 0, 0xC0C0C0u, 0 } } };
+    PxlVtx v[60];
+    for (int i = 0; i < 60; i++) {
+        const int tri = i / 3, c = i % 3;
+        v[i] = (PxlVtx){ 0, 0, 0xFFFFFFFFu, PXL_FLAT_N, { (float)(20 * tri + (c == 1 ? 18 : 0)), c == 2 ? 60.0f : 20.0f, 0 } };
+        if (!(tri & 1) && c == 1) v[i].n[0] = 0.8f;
+    }
+    const unsigned long long draws = s_replay_stats.draws;
+    const unsigned long lit = s_cnt_light_tris;
+    pxl_begin(&l, &s, 1); pxl_prim(&l, &at, 3u, v, 60u);
+    if (!pxl_run(&l, 1, on)) return 0;
+    const unsigned long long batches = s_replay_stats.draws - draws;   /* the clear is one */
+    if (batches > 2u || s_cnt_light_tris - lit != 10u) {
+        fprintf(stderr, "gpu coherence selftest [pixel-light]: a mesh of ten bent and ten flat triangles: %llu batches (want 2 with the clear), "
+                "%lu triangles lit (want 10)\n", batches, s_cnt_light_tris - lit);
+        bad++;
+    }
+    return !bad;
+}
+
+static int coherence_run_pixel_light(void) {
+    const int asked = g_ace_on && ace_requested()->light;
+    const size_t px = (size_t)SCL_W * SCL_H;
+    uint32_t *buf = (uint32_t *)malloc(3u * px * 4u);
+    if (!buf) return 0;
+    int ok = 1;
+    if (asked != s_light || (g_ace_on && ace_effective()->light != asked)) {
+        fprintf(stderr, "gpu coherence selftest [pixel-light]: the line asks for %d, the renderer has %d\n", asked, s_light);
+        ok = 0;
+    }
+    if (asked) {
+        ok = pxl_check_lamps(buf, buf + px, buf + 2u * px) && ok;
+        ok = pxl_check_spot(buf, buf + px) && ok;
+        ok = pxl_check_corners(buf, buf + px, buf + 2u * px) && ok;
+        ok = pxl_check_edge(buf) && ok;
+        ok = pxl_check_cone(buf) && ok;
+        ok = pxl_check_same(buf, buf + px) && ok;
+        ok = pxl_check_kinds(buf, buf + px) && ok;
+        ok = pxl_check_many(buf, buf + px) && ok;
+    } else {
+        /* Off: none of it exists, and ge.c hands over no lamp. */
+        StpList l; uint32_t at = PXL_VTX;
+        pxl_begin(&l, &k_pxl_scenes[3], 0); pxl_prim(&l, &at, 3u, k_pxl_scenes[3].v, 3u);
+        const int drawn = sml_run(&l, buf, NULL);
+        if (!drawn || s_cnt_light_tris || s_vs_light || s_fs_light || s_light_vcpu || s_light_scpu || s_light_dpool || s_submit[0].lbuf) {
+            fprintf(stderr, "gpu coherence selftest [pixel-light]: off, and %lu triangles were lit for every pixel, or something was made for "
+                    "it\n", s_cnt_light_tris);
+            ok = 0;
+        }
+    }
+    free(buf);
+    coherence_reset_targets();
+    if (ok) printf("gpu coherence selftest: PASS %-22s scale=%d, the part %s\n", "pixel-light", s_scale, asked ? "on" : "off");
+    return ok;
+}
+
 static int sml_check_scale(int asked) {
     const int drawing = asked && s_scale > 1;
     const size_t px = (size_t)SCL_W * SCL_H;
@@ -16052,35 +16678,48 @@ static int pcache_reopen_cell(const char *cell, VkPhysicalDevice pdev, const cha
 
 /* pcache-shader-set: the cache file's shader-set key covers every SPIR-V module a cached pipeline
  * is made from, the RMW fragment module (pipe_create's interlock pipelines, through the same
- * s_pcache) included, so a build that changes that module alone refuses the old file. */
-static uint64_t coherence_shader_set_with(const uint32_t *rmw) {
+ * s_pcache) and the two of light=pixel included, so a build that changes one of them alone refuses the
+ * old file. */
+static uint64_t coherence_shader_set_with(const uint32_t *rmw, const uint32_t *light_vert, const uint32_t *light_frag) {
     uint64_t h = 0;
-    uint64_t n[4] = { sizeof(k_vert_spv), sizeof(k_frag_spv), sizeof(k_tnl_vert_spv), sizeof(k_frag_rmw_spv) };
+    uint64_t n[6] = { sizeof(k_vert_spv), sizeof(k_frag_spv), sizeof(k_tnl_vert_spv), sizeof(k_frag_rmw_spv),
+                      sizeof(k_light_vert_spv), sizeof(k_light_frag_spv) };
     h = nk_pcache_fnv1a64(h, n, sizeof n);
     h = nk_pcache_fnv1a64(h, k_vert_spv, sizeof(k_vert_spv));
     h = nk_pcache_fnv1a64(h, k_frag_spv, sizeof(k_frag_spv));
     h = nk_pcache_fnv1a64(h, k_tnl_vert_spv, sizeof(k_tnl_vert_spv));
+    h = nk_pcache_fnv1a64(h, light_vert, sizeof(k_light_vert_spv));
+    h = nk_pcache_fnv1a64(h, light_frag, sizeof(k_light_frag_spv));
     return nk_pcache_fnv1a64(h, rmw, sizeof(k_frag_rmw_spv));
 }
 
 static int coherence_run_pcache_shader_set(void) {
     const char *name = "pcache-shader-set";
-    uint32_t *rmw = (uint32_t *)malloc(sizeof(k_frag_rmw_spv));
-    if (!rmw) return 0;
-    memcpy(rmw, k_frag_rmw_spv, sizeof(k_frag_rmw_spv));
-    rmw[sizeof(k_frag_rmw_spv) / sizeof(rmw[0]) - 1u] ^= 1u;   /* an RMW module of another build */
-    const uint64_t set = pcache_shader_set(), want = coherence_shader_set_with(k_frag_rmw_spv),
-                   other = coherence_shader_set_with(rmw);
-    free(rmw);
-    if (set != want || set == other) {
-        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the shader set %016llx, over all four modules "
-                "%016llx, with another RMW module %016llx -- a build that changes the RMW fragment module "
+    static const struct { const char *what; const uint32_t *words; size_t size; } mod[3] = {
+        { "RMW fragment", k_frag_rmw_spv, sizeof(k_frag_rmw_spv) },
+        { "light vertex", k_light_vert_spv, sizeof(k_light_vert_spv) },
+        { "light fragment", k_light_frag_spv, sizeof(k_light_frag_spv) },
+    };
+    const uint64_t set = pcache_shader_set(),
+                   want = coherence_shader_set_with(k_frag_rmw_spv, k_light_vert_spv, k_light_frag_spv);
+    int ok = 1;
+    for (int m = 0; m < 3; m++) {
+        uint32_t *words = (uint32_t *)malloc(mod[m].size);
+        if (!words) return 0;
+        memcpy(words, mod[m].words, mod[m].size);
+        words[mod[m].size / sizeof(words[0]) - 1u] ^= 1u;   /* this module of another build */
+        const uint64_t other = coherence_shader_set_with(m == 0 ? words : k_frag_rmw_spv, m == 1 ? words : k_light_vert_spv,
+                                                         m == 2 ? words : k_light_frag_spv);
+        free(words);
+        if (set == want && set != other) continue;
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the shader set %016llx, over all six modules "
+                "%016llx, with another %s module %016llx -- a build that changes that module "
                 "alone keeps the old cache key\n", name, (unsigned long long)set, (unsigned long long)want,
-                (unsigned long long)other);
-        return 0;
+                mod[m].what, (unsigned long long)other);
+        ok = 0;
     }
-    printf("gpu coherence selftest: PASS %s the cache key covers the RMW fragment module\n", name);
-    return 1;
+    if (ok) printf("gpu coherence selftest: PASS %s the cache key covers the RMW fragment and the light modules\n", name);
+    return ok;
 }
 
 /* pipe-index: the pipeline cache's index finds every pipeline the run made, past its growths:
@@ -23799,7 +24438,8 @@ static int prewarm_ranges_ok(void) {
         { offsetof(PrewarmRec, key.zwrite), 1 },   { offsetof(PrewarmRec, key.zfunc), 7 },
         { offsetof(PrewarmRec, key.cmask), 15 },   { offsetof(PrewarmRec, key.tnl), 1 },
         { offsetof(PrewarmRec, key.azero), 1 },    { offsetof(PrewarmRec, key.zbias), 2 },
-        { offsetof(PrewarmRec, key.nokill), 1 },   { offsetof(PrewarmRec, key.dyn), 0 },
+        { offsetof(PrewarmRec, key.nokill), 1 },   { offsetof(PrewarmRec, key.light), 1 },
+        { offsetof(PrewarmRec, key.dyn), 0 },
         { offsetof(PrewarmRec, rmw), 0 },          /* dyn 1 and rmw 1 and 2: with a key of their own, below */
     };
     _Static_assert(sizeof k_field / sizeof k_field[0] == sizeof(PrewarmRec), "every byte of a record has its range");
@@ -23818,9 +24458,13 @@ static int prewarm_ranges_ok(void) {
     r.key.blend_on = 1u;                       ok = ok && !prewarm_rec_valid(&r);
     r.key.blend_on = 0; r.key.nokill = 1u;     ok = ok && !prewarm_rec_valid(&r);
     r.key.nokill = 0; r.rmw = 3u;              ok = ok && !prewarm_rec_valid(&r);
+    /* Light for every pixel has a shader for each stage of its own, and none for the interlock or without a discard. */
+    r = zero; r.key.light = 1u; r.rmw = 1u; r.key.cmask = 0; ok = ok && !prewarm_rec_valid(&r);
+    r = zero; r.key.light = 1u; r.key.tnl = 1u;    ok = ok && !prewarm_rec_valid(&r);
+    r = zero; r.key.light = 1u; r.key.nokill = 1u; ok = ok && !prewarm_rec_valid(&r);
     /* A pipeline's key holds nothing that the draw or the command buffer brings (#4076, pipe_shared_key). */
     for (unsigned i = 0; i < 9u; i++) {
-        const PipeKey full = { 0, 0, 0, 0, 2, 1, 1, 6, 7, 0, 1, 0, 0, 0 };
+        const PipeKey full = { .cull = 2, .ztest = 1, .zwrite = 1, .zfunc = 6, .cmask = 7, .azero = 1 };
         const int was = s_dyn_state, rmw = (int)(i / 3u);
         s_dyn_state = (int)(i % 3u);
         const PrewarmRec key = { .key = pipe_shared_key(&full, rmw), .rmw = (uint8_t)rmw };
@@ -34553,6 +35197,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "line-ties") == 0) return coherence_run_line_ties();
         if (strcmp(only, "color-test") == 0) return coherence_run_color_test();
         if (strcmp(only, "smooth-lines") == 0) return coherence_run_smooth_lines();
+        if (strcmp(only, "pixel-light") == 0) return coherence_run_pixel_light();
         if (strcmp(only, "lines") == 0) return coherence_run_lines();
         if (strcmp(only, "primitives") == 0) return coherence_run_primitives();
         if (strcmp(only, "points") == 0) return coherence_run_points();
@@ -34780,6 +35425,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_line_ties()) ok = 0;
     if (!coherence_run_color_test()) ok = 0;
     if (!coherence_run_smooth_lines()) ok = 0;
+    if (!coherence_run_pixel_light()) ok = 0;
     if (!coherence_run_lines()) ok = 0;
     if (!coherence_run_primitives()) ok = 0;
     if (!coherence_run_points()) ok = 0;

@@ -330,6 +330,7 @@ static int validation_clean(void) {
  * stock frames' hashes to and the others compare against; `--shadow-candidates V` sets
  * SR_ACE_SHADOW_CANDIDATES.
  * `--smooth-lines on|off` turns Ace Mode on as an Ace run, with lines=smooth for on (smooth-lines).
+ * `--pixel-light on|off` turns Ace Mode on as an Enhanced run, with light=pixel or light=off (pixel-light).
  * `--tex-scale N` (2 to 6) puts texscale=N on the Ace line the run makes: texture scaling is the
  * launch line's key, and no variable turns it on. In the texture scaling build the line always
  * carries texscale (2 unless `--tex-scale` names another) and smart2d=on; in the coherence build
@@ -352,7 +353,7 @@ int main(int argc, char **argv) {
     unsigned long long ssaa_budget_mb = 0;
     unsigned ssaa_dim = 0;
     const char *glyphs_key = "on";
-    const char *soft_mode = NULL, *lines_mode = NULL;
+    const char *soft_mode = NULL, *lines_mode = NULL, *light_mode = NULL;
     /* Only `--ace LINE` names an Ace line here: one inherited from the shell (the player's
      * SR_ACE) must not change the configuration a cell expects. */
     if (!set_env("SR_ACE", "unset") || !set_env("SR_GPU_SPECIAL_PIPELINES", "0")) return 2;
@@ -390,6 +391,14 @@ int main(int argc, char **argv) {
                 return 2;
             }
             soft_mode = argv[++i];
+            continue;
+        }
+        if (strcmp(argv[i], "--pixel-light") == 0) {
+            if (i + 1 >= argc || (strcmp(argv[++i], "on") != 0 && strcmp(argv[i], "off") != 0)) {
+                fprintf(stderr, "gpu coherence selftest: --pixel-light takes on or off\n");
+                return 2;
+            }
+            light_mode = argv[i];
             continue;
         }
         if (strcmp(argv[i], "--smooth-lines") == 0) {
@@ -529,6 +538,7 @@ int main(int argc, char **argv) {
     (void)glyphs_key;
     (void)soft_mode;   /* read only in the coherence build, not the mips or Ace filtering build */
     (void)lines_mode;
+    (void)light_mode;
     (void)twin_refusal;
     (void)twin_event_path;
     if (!host_mem_type_selection_ok() || !validation_known_ok()) return 1;
@@ -572,8 +582,9 @@ int main(int argc, char **argv) {
         }
     } else {
         char spec[192];
-        snprintf(spec, sizeof spec, "v1%s%s;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=%s%s%s%s",
+        snprintf(spec, sizeof spec, "v1%s%s%s%s;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=%s%s%s%s",
                  lines_mode ? ";tier=ace" : "", lines_mode && strcmp(lines_mode, "on") == 0 ? ";lines=smooth" : "",
+                 light_mode ? ";light=" : "", !light_mode ? "" : strcmp(light_mode, "on") == 0 ? "pixel" : "off",
                  twin_key && twin_key_on ? "on" : "off", depth_arg ? ";depth=32" : "",
                  ssaa_arg == 4 ? ";ssaa=4" : ssaa_arg == 2 ? ";ssaa=2" : "", tex_scale_key);
         const char *only = getenv("SR_GPU_COHERENCE_CASE");
@@ -590,9 +601,9 @@ int main(int argc, char **argv) {
                                         strcmp(only, "live-scale-lower") == 0 ||
                                         strcmp(only, "live-scale-same") == 0 ||
                                         strcmp(only, "live-scale-lost") == 0);
-        if ((twin_arg || twin_key || depth_arg || ssaa_arg || lines_mode || live_scale) && !authentic && !ace_init_spec(spec, NULL)) {
+        if ((twin_arg || twin_key || depth_arg || ssaa_arg || lines_mode || light_mode || live_scale) && !authentic && !ace_init_spec(spec, NULL)) {
             fprintf(stderr, "gpu coherence selftest: FAIL the Ace line for the host twin, depth=32, "
-                    "supersampling, smooth lines or live-scale was refused\n");
+                    "supersampling, smooth lines, light for every pixel or live-scale was refused\n");
             free(arena);
             return 1;
         }

@@ -131,6 +131,9 @@ class ShaderEmbedTests(unittest.TestCase):
             self.assertEqual(len(manifest["shaders"]), len(shader_embed.SHADERS))
             entries = {entry["embedded"]: entry for entry in manifest["shaders"]}
             self.assertEqual(entries["psp_frag_rmw.inc"]["defines"], ["SR_DST_INTERLOCK"])
+            self.assertEqual(entries["psp_light_vert.inc"]["defines"], ["SR_PIXEL_LIGHT"])
+            self.assertEqual(entries["psp_light_frag.inc"]["defines"], ["SR_PIXEL_LIGHT"])
+            self.assertNotIn("defines", entries["psp_vert.inc"])
             self.assertNotIn("defines", entries["psp_frag.inc"])
             self.assertEqual(
                 (gpu / "psp_vert.inc").read_text(encoding="ascii"),
@@ -153,7 +156,7 @@ class ShaderEmbedTests(unittest.TestCase):
         self.assertEqual(names, {"glslc"})
 
     def test_gl_source_leaves_no_vulkan_declaration(self) -> None:
-        """Outside the interlock variant's blocks, nothing GLSL 3.30 and ES 3.00 lack remains."""
+        """Outside the blocks of the interlock and light variants, nothing GLSL 3.30 and ES 3.00 lack remains."""
         for stage in shader_embed.GL_REWRITES:
             for api, preamble in shader_embed.GL_PREAMBLES.items():
                 with self.subTest(stage=stage, api=api):
@@ -164,7 +167,7 @@ class ShaderEmbedTests(unittest.TestCase):
                     kept, depth = [], [True]   # is the innermost block compiled?
                     for line in code.splitlines():
                         word = line.strip()
-                        if word.startswith("#ifdef SR_DST_INTERLOCK"):
+                        if word.startswith(("#ifdef SR_DST_INTERLOCK", "#ifdef SR_PIXEL_LIGHT")):
                             depth.append(False)
                         elif word.startswith("#ifndef SR_DST_INTERLOCK"):
                             depth.append(True)
@@ -400,7 +403,7 @@ class ShaderEmbedTests(unittest.TestCase):
         self.assertEqual(len(calls), len(shader_embed.SHADERS))
         self.assertEqual([(defines, options) for source, defines, options in calls
                           if source.name == "psp.frag"],
-                         [((), ()), (("SR_DST_INTERLOCK",), ("-O",))])
+                         [((), ()), (("SR_DST_INTERLOCK",), ("-O",)), (("SR_PIXEL_LIGHT",), ())])
         self.assertEqual(len(errors), len(shader_embed.SHADERS))
 
     def test_a_failing_recompile_is_a_named_error(self) -> None:
@@ -939,6 +942,14 @@ class DstReadVariantTests(unittest.TestCase):
     # blocks in the source.
     DEFAULT_FRAG_SPIRV_SHA256 = "5a2b2e2b2df4efc43550a0650773c205d75643afa0e6813b635d8dbce517ab4e"
 
+    # The other modules a run without light=pixel draws with (#6401). A change meant for that part alone must not
+    # change them; a deliberate change to one updates its hash.
+    OTHER_SPIRV_SHA256 = {
+        "psp_vert.inc": "eb1c7d095f54cd612a434071574f8cc716f9c9d10080b049b45243c53e328418",
+        "psp_frag_rmw.inc": "0fa7c5024f1aac84204cb5dcb6c2373f120c2bb1b12aab36b3c3112742147bfc",
+        "psp_tnl_vert.inc": "2c1596784b001d98f79d7f404d54abd75f6088ab0f78746b3c95ad4b298f6c6f",
+    }
+
     def manifest_entry(self, embedded: str) -> dict:
         manifest = shader_embed.load_manifest(shader_embed.MANIFEST)
         entries = [e for e in manifest["shaders"] if e.get("embedded") == embedded]
@@ -958,6 +969,13 @@ class DstReadVariantTests(unittest.TestCase):
         self.assertNotIn("defines", entry)
         ops = {op for op, _ in spirv_instructions("psp_frag.inc")}
         self.assertFalse(ops & {SPV_OP_BEGIN_INTERLOCK, SPV_OP_END_INTERLOCK})
+
+    def test_light_leaves_the_other_modules_unchanged(self) -> None:
+        for embedded, sha256 in self.OTHER_SPIRV_SHA256.items():
+            with self.subTest(embedded=embedded):
+                entry = self.manifest_entry(embedded)
+                self.assertEqual(entry["spirv_sha256"], sha256)
+                self.assertNotIn("SR_PIXEL_LIGHT", entry.get("defines", []))
 
     def test_variant_is_ordered_early_and_coherent(self) -> None:
         entry = self.manifest_entry("psp_frag_rmw.inc")

@@ -299,10 +299,10 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   compares guest VRAM. Left:
   texgen, flat shading, sprites, lines, points, clipped draws, and
   devices that flush fp32 subnormals.
-- `ge_light_pow`, the specular and powered-diffuse power, is one text in ge.c and `psp_tnl.vert`
+- `ge_light_pow`, the specular and powered-diffuse power, is one text in ge.c, `psp_tnl.vert` and `psp.frag`
   (between the `BEGIN ge_light_pow` and `END ge_light_pow` markers): the PSP's own rough power, a
   straight line between powers of two, from one integer-to-float conversion and one product.
-  `tools/test_ge_light_curves.py` keeps the two copies identical and runs the shader's copy as C
+  `tools/test_ge_light_curves.py` keeps the copies identical and runs the shader's copy as C
   against ge.c's, and the `specular`, `specular-fraction` and `light-4-power` parity cells compare
   the routes on a device that runs the T&L stage. The `lighting` cells of `gpu-coherence-selftest`
   compare both renderers with recorded PSP colours, and its `lighting-highlight` shapes hold a
@@ -331,6 +331,8 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   pipeline keys `SR_GPU_PREWARM=1` keeps beside it has the same header and checks.
 - `shaders/psp.vert`, `shaders/psp.frag` — compiled by glslc (`GLSLC` in the Makefile)
   into `psp_{vert,frag}.inc` at build time.
+- `psp_light_vert.inc`, `psp_light_frag.inc` — `psp.vert` and `psp.frag` built with `-DSR_PIXEL_LIGHT`: a lamp's light
+  for every pixel (#6401, `docs/ENHANCEMENT_CONTRACT.md` 10.30), used only with `light=pixel` on the SR_ACE line.
 - `shaders/psp_tnl.vert` — the GPU transform-and-lighting vertex stage (`SR_GPU_TNL=1`, #318), a GLSL
   translation of ge.c's T&L; compiled the same way into `psp_tnl_vert.inc`.
 - `tex_scale.h` / `tex_scale.c` — texture scaling (xBRZ, from `third_party/xbrz`) and the smart
@@ -1106,8 +1108,8 @@ totals by reason and cause.
   test is off or passes every alpha (ALWAYS, GEQUAL 0, LEQUAL the mask, EQUAL under an empty mask);
   there is no color test and no logic operation; and the stencil test is off, ALWAYS, or stores on a
   fail. The module is the embedded `psp_frag.inc` with each `OpKill` replaced by `OpUnreachable` at
-  start, so it needs no shader file of its own. The interlock variant (`psp_frag_rmw.inc`) has none:
-  the batches it draws keep their discards. The picture is the same bytes either way
+  start, so it needs no shader file of its own. The interlock variant (`psp_frag_rmw.inc`) and the light
+  variant (`psp_light_frag.inc`) have none: the batches they draw keep their discards. The picture is the same bytes either way
   (`gpu-coherence-selftest`, `kill-variants` and the whole suite with the switch on). At 2x the test
   compares the two settings at the same scale. Only 1x also compares against `ge.c`. The
   `tex-projection` and `tex-declared-size` checks skip higher scales because their pixels assume

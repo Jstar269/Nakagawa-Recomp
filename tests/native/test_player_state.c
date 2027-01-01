@@ -43065,7 +43065,7 @@ static void test_play_mode_settings(void) {
         assert(player_enhanced_part_experimental(p) ==
                (p == PLAYER_PART_LOAD || p == PLAYER_PART_TEXPACK || p == PLAYER_PART_GLYPHS ||
                 p == PLAYER_PART_MOVIE || p == PLAYER_PART_CAPTIONS || p == PLAYER_PART_LATENCY ||
-                p == PLAYER_PART_HDR));
+                p == PLAYER_PART_HDR || p == PLAYER_PART_LIGHT));
         assert(strstr(info->name, "Experimental") == NULL &&
                strncmp(info->sentence, "Experimental", 12) != 0);
     }
@@ -44140,13 +44140,19 @@ static void test_play_mode_lines_settings(void) {
     player_app_settings_init_default(&app->settings);
     assert(app->settings.enhanced.part[PLAYER_PART_LINES] == 0);
     assert(app->settings.enhanced.part[PLAYER_PART_CAPTIONS] == 0);
+    /* Smooth light (contract 10.30 and 11.3.17) is off in a fresh file, in no preset and not Ace only. */
+    info = player_enhanced_part(PLAYER_PART_LIGHT);
+    assert(info && strcmp(info->key, "light") == 0 && info->fresh == 0 && !info->ace_only &&
+           strstr(info->sentence, "Save pictures show it too.") != NULL);
+    assert(app->settings.enhanced.part[PLAYER_PART_LIGHT] == 0);
     for (int preset = PLAYER_PRESET_CUSTOM + 1; preset < PLAYER_PRESET_COUNT; preset++)
-        assert(player_graphics_preset_row(preset)->part[PLAYER_PART_LINES] == -1);
+        assert(player_graphics_preset_row(preset)->part[PLAYER_PART_LINES] == -1 &&
+               player_graphics_preset_row(preset)->part[PLAYER_PART_LIGHT] == -1);
 
     write_text_file(path,
         "{\"schema_version\": 2,"
-        " \"enhanced\": {\"default\": \"enhanced\", \"lines\": \"smooth\", \"captions\": \"on\"},"
-        " \"title_play\": {\"TEST93001\": {\"mode\": \"ace\", \"lines\": \"off\", \"captions\": \"off\"},"
+        " \"enhanced\": {\"default\": \"enhanced\", \"lines\": \"smooth\", \"captions\": \"on\", \"light\": \"pixel\"},"
+        " \"title_play\": {\"TEST93001\": {\"mode\": \"ace\", \"lines\": \"off\", \"captions\": \"off\", \"light\": \"off\"},"
         " \"TEST93002\": {\"mode\": \"ace\", \"cull\": \"on\"}}}");
     for (int round = 0; round < 2; round++) {                    /* as written, then as saved */
         memset(app, 0, sizeof(*app));
@@ -44155,21 +44161,22 @@ static void test_play_mode_lines_settings(void) {
         player_play_resolve(&app->settings, "TEST93001", &r);
         assert(r.on && r.part[PLAYER_PART_LINES] == 0);
         assert(player_play_launch_line(&r, line, sizeof(line)) && strstr(line, "lines") == NULL);
-        assert(!strstr(line, "captions"));
+        assert(!strstr(line, "captions") && !strstr(line, "light="));
         player_play_resolve(&app->settings, "TEST93002", &r);   /* follows the library */
         assert(player_play_launch_line(&r, line, sizeof(line)) &&
-               strcmp(line + strlen(line) - 21, ";lines=smooth;cull=on") == 0);
+               strcmp(line + strlen(line) - 33, ";lines=smooth;light=pixel;cull=on") == 0);
         assert(strstr(line, ";captions=on"));
         player_play_resolve(&app->settings, "TEST93003", &r);   /* Enhanced: read, never launched */
         assert(r.on && r.mode == PLAYER_PLAY_ENHANCED && r.part[PLAYER_PART_LINES] == 1);
         assert(player_play_launch_line(&r, line, sizeof(line)) && strstr(line, "lines") == NULL);
-        assert(strstr(line, ";captions=on"));
+        assert(strstr(line, ";captions=on") && strstr(line, ";light=pixel"));
         assert(player_app_save_settings(app, path) == NK_OK);
     }
-    write_text_file(path, "{\"schema_version\": 2, \"enhanced\": {\"default\": \"enhanced\", \"lines\": \"on\"}}");
+    write_text_file(path, "{\"schema_version\": 2, \"enhanced\": {\"default\": \"enhanced\", \"lines\": \"on\", \"light\": \"on\"}}");
     memset(app, 0, sizeof(*app));
     assert(player_app_load_settings(app, path) == NK_OK);
     assert(app->settings.enhanced.part[PLAYER_PART_LINES] == 0);   /* no such word: off */
+    assert(app->settings.enhanced.part[PLAYER_PART_LIGHT] == 0);
 
     remove(path);
     (void)test_rmdir(root);
@@ -48309,6 +48316,8 @@ static void expect_line_parses_in_runtime(const PlayerPlayResolved *r) {
     assert(c.shadow == (r->mode == PLAYER_PLAY_ACE && r->part[PLAYER_PART_SHADOW] == 1
                             ? ACE_SHADOW_SOFT : ACE_SHADOW_OFF));
     assert(c.lines == (r->mode == PLAYER_PLAY_ACE && r->part[PLAYER_PART_LINES] == 1 ? 1 : 0));
+    /* Smooth light is an Enhanced part: light=pixel in either tier when the part is on. */
+    assert(c.light == (r->part[PLAYER_PART_LIGHT] == 1 ? 1 : 0));
     /* The stick remap is an Ace item that carries the title's declared dead zone, not the part's
        word: off for a title that declares none. */
     assert(c.stick == (r->mode == PLAYER_PLAY_ACE && r->part[PLAYER_PART_STICK] == 1 &&
@@ -48356,7 +48365,7 @@ static void test_play_mode_line_parses_in_runtime(void) {
         /* Every part at its largest value, with a pack stored so texpack is in effect. In Ace every key
            the line can carry is then on, so the line's own key order (ace_format's), not the enum's
            row order, decides where each lands: peak after ssaa, glyphs and texpack after peak, then pad and shadow (both
-           Ace only), then texscale and smart2d (either tier), then lines (Ace only), and cull last. */
+           Ace only), then texscale and smart2d (either tier), then lines (Ace only), light (either tier), and cull last. */
         settings.title_pack_count = 1;
         memcpy(settings.title_packs[0].key, "TEST93001", sizeof("TEST93001"));
         snprintf(settings.title_packs[0].path, sizeof(settings.title_packs[0].path), "%s",
@@ -48376,9 +48385,10 @@ static void test_play_mode_line_parses_in_runtime(void) {
             const size_t n = strlen(line);
             static const char ace_tail[] =
                 ";ssaa=4;peak=limit;glyphs=on;texpack=on;pad=late;shadow=soft;texscale=6;smart2d=on;captions=on;"
-                "wideshape=32:9;lines=smooth;cull=on";
+                "wideshape=32:9;lines=smooth;light=pixel;cull=on";
             static const char enhanced_tail[] =
-                ";ssaa=4;peak=limit;glyphs=on;texpack=on;texscale=6;smart2d=on;captions=on;wideshape=32:9";
+                ";ssaa=4;peak=limit;glyphs=on;texpack=on;texscale=6;smart2d=on;captions=on;wideshape=32:9;"
+                "light=pixel";
             const size_t ace_n = sizeof(ace_tail) - 1u;
             const size_t enhanced_n = sizeof(enhanced_tail) - 1u;
             if (modes[m] == PLAYER_PLAY_ACE)
@@ -60354,6 +60364,26 @@ static void test_launch_line_fits_an_older_game(void) {
         assert((strstr(line, ";lines=smooth") != NULL) == (newer != 0));
         player_launch_work_release(work);
     }
+    /* Smooth light: a game built before it keeps the rest of its line. */
+    app->settings.enhanced.part[PLAYER_PART_LINES] = 0;
+    app->settings.enhanced.part[PLAYER_PART_LIGHT] = 1;
+    for (int newer = 0; newer < 2; newer++) {
+        write_text_file(seed, newer ? "ACE_MODE: light pixel (" : "light pixel");
+        write_runtime_package_fixture_with_source_media(
+            root, game.disc_id, game.title_id, SR_CPUSTATE_ABI_VERSION,
+            "synthetic-allegrex-v1.exe", FIXTURE_SHA256, seed, media);
+        memset(work, 0, sizeof(*work));
+        assert(player_app_launch_begin(app, 0, work));
+        g_placeholder_spawns_expected = g_placeholder_spawns_refused + 1;
+        player_launch_work_run(work);
+        g_placeholder_spawns_expected = g_placeholder_spawns_refused;
+        assert(work->failed_step == PLAYER_LAUNCH_STEP_START);
+        const char *line = work->session.config.ace_spec;
+        assert(strstr(line, "tier=ace;") != NULL);
+        assert((strstr(line, ";light=pixel") != NULL) == (newer != 0));
+        player_launch_work_release(work);
+    }
+    assert(app->settings.enhanced.part[PLAYER_PART_LIGHT] == 1);
     free(work);
     free(app);
 }

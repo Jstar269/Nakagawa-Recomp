@@ -237,6 +237,13 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   The launch line carries `lines=smooth`. It changes the frames the game can read back
   ([section 11.3.14](ENHANCEMENT_CONTRACT.md#11314-smooth-lines-linessmooth)); the rules are in
   [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1029-smooth-lines-linessmooth).
+- **Smooth light.** A part of Enhanced and Ace, off by default and in no graphics preset: Settings > Enhanced offers it as
+  **Smooth light** (On or Off), for the library or for one game. The game's own lamps light every pixel instead of only
+  the corners of each triangle, so round things look round. Many games paint their light into their models and use no
+  lamps there; nothing changes on those. 2D pictures and text stay as they are. The launch line carries `light=pixel`.
+  It changes the frames the game can read back
+  ([section 11.3.17](ENHANCEMENT_CONTRACT.md#11317-light-for-every-pixel-lightpixel-not-yet-admitted)); the rules are in
+  [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1030-light-for-every-pixel-lightpixel).
 - **Unclipped sound.** A part of Enhanced and Ace, off by default and in no graphics preset: Settings > Enhanced
   offers it as **Unclipped sound** (On or Off), for the library or for one game, and the launch line carries it as
   `peak=limit`. Some games add up more sound than the PSP's 16-bit mix can hold, and the PSP cuts the peaks off;

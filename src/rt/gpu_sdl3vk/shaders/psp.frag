@@ -5,6 +5,9 @@
 // Derived from sal063/PSP-recompilation-project (GPL-2.0-or-later)
 // Modified by Nakagawa Recomp contributors, 2026-08-10.
 // See NOTICE.md for upstream lineage and modification provenance.
+// pixel_light (SR_PIXEL_LIGHT) translates src/rt/ge.c's light_vertex into GLSL.
+// Derived from PPSSPP (https://github.com/hrydgard/ppsspp), GPL-2.0-or-later
+// Copyright (c) 2012- PPSSPP Project and contributors
 #ifdef SR_DST_INTERLOCK
 /* The ordered destination-read variant (#2109; ge_gpu.c, psp_frag_rmw.inc): the draw reads and
  * stores its own target as a storage image inside a pixel-ordered interlock, so every primitive of
@@ -38,6 +41,15 @@ layout(location = 4) flat in uvec4 v_uvbox;  /* raw bits: edge clamp range (ge_g
 layout(location = 6) flat in vec2 v_vtxa;    /* vertex A of that triangle, in guest pixels */
 layout(location = 5) noperspective in vec3 v_highlight;   /* ge.c GeVtx::highlight, 0 for most draws */
 layout(location = 7) flat in uvec4 v_plane[3];
+#ifdef SR_PIXEL_LIGHT
+/* Light for every pixel (docs/ENHANCEMENT_CONTRACT.md 10.30; ge_gpu.c, psp_light_frag.inc): the corner's place,
+ * normal and colour before the light, and the lamps of its draw. */
+layout(location = 10) noperspective in vec3 v_lpos;    /* over w */
+layout(location = 11) noperspective in vec3 v_lnrm;    /* over w */
+layout(location = 12) noperspective in vec3 v_lcol;    /* not over w: a PSP blends colours straight across the screen */
+layout(location = 13) noperspective in vec4 v_lface;   /* how much of the triangle faces each lamp: 1 or 0 at a corner */
+layout(location = 14) flat in uint v_lamps;            /* 0xFFFFFFFF: the corners' own light stays */
+#endif
 
 #ifndef SR_DST_INTERLOCK
 layout(location = 0) out vec4 o_color;
@@ -476,6 +488,98 @@ uvec2 whole_level(ivec2 at, vec2 uv, int level, bool linear) {
     return mix16(mix16(pairs(quad.w), pairs(quad.z), f.x), mix16(pairs(quad.x), pairs(quad.y), f.x), f.y);
 }
 
+#ifdef SR_PIXEL_LIGHT
+/* ge_shared.h GePixelLight: one draw's lamps and materials, as ge.c light_consts() reads them from the registers. */
+struct Lamp {
+    vec3 at;  int kind;        /* 0: a direction of length 1, 1: a point, 2: a spot, both at a place */
+    vec3 amb; int comp;        /* ge.c LightConst::comp */
+    vec3 dif; float spot_cut;
+    vec3 spe; float spot_exp;
+    vec3 att; int number;      /* its part of v_lface */
+    vec3 dir; int unused;
+};
+struct LampSet {
+    vec3 emissive; int lamps;
+    vec3 amb;      int mat_update;
+    vec3 mat_amb;  int separate;
+    vec3 mat_dif;  float spec_exp;
+    vec3 mat_spe;  int placed;
+    vec3 eye;      int unused;
+    Lamp lamp[4];
+};
+layout(set = 1, binding = 0, std430) readonly buffer Lamps { LampSet s[]; } u_lamps;
+
+/* The power of ge.c's lighting. The block between the BEGIN and END markers is the same text as in ge.c, which says
+ * what it is and what measured it. These definitions give GLSL the helper names that text uses. */
+#define GE_POW_FN
+float ge_f(int i) { return float(i); }
+int ge_i(float f) { return int(f); }
+/* ---- BEGIN ge_light_pow (shared text: identical in src/rt/ge.c, shaders/psp_tnl.vert and shaders/psp.frag) ---- */
+/* x^e as the GE's lighting computes it: exp2(e * log2(x)), with log2 and exp2 each a straight
+ * line between powers of two, which is what a float's own bits hold: its exponent and mantissa
+ * read as one integer are log2(x) in steps of 2^-23. The result is held at 1. x at or below 0
+ * counts as 0, whose bits stand for 2^-127, so an exponent of 0 gives 1 there too. `e` is finite
+ * (ge.c light_exponent). One integer to float conversion and one product, both correctly
+ * rounded in C and in Vulkan, and no float sum, so the two copies give the same bits. */
+GE_POW_FN float ge_light_pow(float x, float e) {
+    int l = (x > 0.0f ? floatBitsToInt(x) : 0) - 0x3F800000;
+    float p = ge_f(l) * e;
+    if (p >= 0.0f) return 1.0f;
+    if (p <= -1065353216.0f) return 0.0f;   /* -0x3F800000: at or below 2^-127 */
+    return intBitsToFloat(0x3F800000 + ge_i(p));
+}
+/* ---- END ge_light_pow ---- */
+
+/* ge.c light_vertex for this pixel: the colour and the highlight, 1 for 255, not held at 1 yet. The place and the
+ * normal run in perspective and the normal gets its length of 1 back. At a corner that gives the corner's own numbers.
+ *
+ * One thing differs between the corners. A PSP gives a highlight in full to a surface that faces the lamp and none to
+ * one that does not, which would end it here along a hard line. So it fades over the strip where the light only grazes
+ * the surface (the cosine within 1/8 of 0), through the blend of what the corners got, and a corner keeps its own. */
+void pixel_light(out vec3 rgb, out vec3 highlight) {
+    vec3 pos = v_lpos / v_rw, n = v_lnrm / v_rw;
+    float nn = dot(n, n);
+    if (nn > 0.0) n /= sqrt(nn);
+    int update = u_lamps.s[v_lamps].mat_update;
+    vec3 ma = (update & 1) != 0 ? v_lcol : u_lamps.s[v_lamps].mat_amb;
+    vec3 md = (update & 2) != 0 ? v_lcol : u_lamps.s[v_lamps].mat_dif;
+    vec3 ms = (update & 4) != 0 ? v_lcol : u_lamps.s[v_lamps].mat_spe;
+    float e = u_lamps.s[v_lamps].spec_exp;
+    rgb = u_lamps.s[v_lamps].emissive + u_lamps.s[v_lamps].amb * ma;
+    highlight = vec3(0.0);
+    for (int i = 0; i < u_lamps.s[v_lamps].lamps; i++) {
+        Lamp p = u_lamps.s[v_lamps].lamp[i];
+        vec3 l = p.at;
+        float att = 1.0;
+        if (p.kind != 0) {
+            l -= pos;
+            float d2 = dot(l, l), d = sqrt(d2);
+            float den = p.att.x + p.att.y * d + p.att.z * d2;
+            att = den > 0.0 ? min(1.0 / den, 1.0) : den < 0.0 ? 0.0 : 1.0;
+            if (d > 0.0) l /= d;
+            if (p.kind == 2) {
+                float c = dot(l, p.dir);
+                att *= c >= p.spot_cut ? ge_light_pow(c, p.spot_exp) : 0.0;
+            }
+        }
+        float facing = dot(n, l), ndl = max(facing, 0.0);
+        if (p.comp == 2) ndl = ge_light_pow(ndl, e);
+        rgb += att * (p.amb * ma + p.dif * md * ndl);
+        float faces = v_lface[p.number];
+        faces = facing > 0.0 ? max(faces, min(facing * 8.0, 1.0)) : faces * max(1.0 + facing * 8.0, 0.0);
+        if ((p.comp & 1) != 0 && faces > 0.0) {
+            vec3 h = l + u_lamps.s[v_lamps].eye;
+            float hd = sqrt(dot(h, h));
+            highlight += faces * att * p.spe * ms * ge_light_pow(hd > 0.0 ? dot(n, h) / hd : 0.0, e);
+        }
+    }
+    if (u_lamps.s[v_lamps].separate == 0) {
+        rgb += highlight;
+        highlight = vec3(0.0);
+    }
+}
+#endif
+
 void main() {
     int flags = CFG_X >> 8;
     int fbfmt = (flags >> 10) & 3;
@@ -505,6 +609,21 @@ void main() {
      * texture function that doubles the colour would show every other step alone. */
     vec4 v = v_color * 255.0;
     if (((BL_X >> 30) & 1) == 0) v = floor(v + vec4(1.0 / 8192.0));
+#ifdef SR_PIXEL_LIGHT
+    /* The light worked out here takes the place of the corners' blended one, as a PSP stores it at a corner: to the
+     * nearest whole step, held between 0 and 255. Finer than a PSP: not rounded. The alpha is the corners'. */
+    vec3 highlight = floor(v_highlight * 255.0 + vec3(1.0 / 64.0));
+    if (v_lamps != 0xFFFFFFFFu) {
+        vec3 lit, high;
+        pixel_light(lit, high);
+        v.rgb = clamp(lit * 255.0, vec3(0.0), vec3(255.0));
+        highlight = clamp(high * 255.0, vec3(0.0), vec3(255.0));
+        if (((BL_X >> 30) & 1) == 0) {
+            v.rgb = floor(v.rgb + vec3(0.5));
+            highlight = floor(highlight + vec3(0.5));
+        }
+    }
+#endif
     vec4 col = v;
 
     if ((flags & 32) == 0) {
@@ -813,7 +932,11 @@ void main() {
         /* The highlight LIGHTMODE 1 keeps apart is added to the texture function's result (ge.c
          * shade()): an interpolated value truncated to a whole number, as ge.c's is, with room for
          * the interpolation of a constant to land a hair below it. */
+#ifdef SR_PIXEL_LIGHT
+        col.rgb = min(col.rgb + highlight, vec3(255.0));
+#else
         if (need(NEED_LIGHT)) col.rgb = min(col.rgb + floor(v_highlight * 255.0 + vec3(1.0 / 64.0)), vec3(255.0));
+#endif
 
         /* Alpha test (func order matches ge.c alpha_test). */
         int at = pc.cfg.y, afunc = CFG_Y & 7;
