@@ -110,6 +110,8 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    It does not save for you. If the game is saving, let it finish before stopping.
    Before leaving the PC behind, check that the game opens, the controls respond, and you can load a save.
 7. **Bring a save from a folder.** Stop the game, open its **Saves** page, and choose **Add a save**.
+   For [PS3 HD editions](YOUR_OWN_GAMES.md#ps3-hd-editions), this picker also takes the game's
+   own folder inside `EXDATA`. That copy stays in the app's private Memory Stick.
    In Android's folder picker, choose one save folder containing `PARAM.SFO`, not the whole
    `SAVEDATA` folder. Cancelling the picker leaves the save alone. If Nakagawa asks whether to replace a
    same-name save, choose **Cancel** unless you want the replacement; it backs up the current saves before
@@ -952,6 +954,9 @@ not confirm" notice, which offers nothing.
   different only when its completion record lists other files.
 - **Some files of the installed build are missing or damaged, with Replace and play.** The inbox has the same
   build, whole. An installed copy that passes its checks gets no notice.
+- **A build for another play mode.** The inbox copy names other Ace parts than the page's play mode, or none. The page
+  offers neither **Import and play** nor **Replace and play** for it. Right after you chose that file, or when the
+  chosen mode has no build yet, it says so: change Play mode to match the build.
 - **An older build this app already imported.** The inbox copy is the build **Import and play** installed
   before, and the installed build, which passes its own checks, has replaced it since, for example by a
   build made on the device ([#4900](https://github.com/Jstar269/nakagawa-recomp/issues/4900)). The copy
@@ -1373,7 +1378,19 @@ needs route B.
   stops and resumes when paused. The game asks for unbuffered touches and asks Android to
   keep Back away from the shoulders, D-pad, stick and Circle while the pad is active. Android
   limits how much of each edge it protects. Try steering from the edge, then hide the pad
-  and try Back there. Check on a device. The host tests use a fake activity.
+  and try Back there. The stick accepts a landing in its left Back exclusion up to the cutout.
+  Try both ends of that strip in each orientation. Measure the time from touch to the first
+  response. The host tests use a fake activity.
+- **Launcher music (#5861).** With another app playing, switch Launcher music on. It asks for
+  audio focus before it plays. Check that it falls silent on loss and resumes on a temporary
+  loss followed by a gain. Switch it off, mute it, open a game and go Home in separate runs.
+  Check that each gives focus back.
+- **Retroid Pocket Duo (#6208).** At 1920 by 1080 the default Circle sits below the right handle
+  when the brand, maker or model identifies a Retroid. Try a swipe there. A saved position wins.
+  Start at `adb shell wm density 280` and run `adb shell wm density reset` during play. Select
+  should grow from 143 to about 171 pixels wide without a resize. The pad uses the new density
+  from Android when SDL still reports the old one. On a TV, even one with touch, the pad starts
+  off. Turn it on in Controls.
 - **Back.** While the demo runs, press Back or swipe in from a free side edge. The pause menu should
   open, and the demo should keep its place. Back again in the menu goes back or resumes, as Esc
   does on a PC. Before this change, Back could end the demo. Report what Back does on each device,
@@ -1608,11 +1625,11 @@ in the folder holding the app's native libraries (`nativeLibraryDir` in the app,
 folder under `adb shell`), because Android lets an app run programs it ships there and nothing it
 wrote itself. `posix_process_test` runs its child processes through that route. On Android the
 package builder's Python is only `libnk_python.so` in that folder, and the test folder has none.
-`package_builder_test` passes there. `player_state_test` asserts the Android toolchain card
-(it names `libnk_python.so` and gives no `PATH` or PPA advice), runs every other subtest, and skips
-only its package-rebuild steps, which need a runnable Python: it prints a `SKIP` line naming
-[#360](https://github.com/Jstar269/nakagawa-recomp/issues/360) and exits 77, which CTest reports as
-skipped.
+The package builder names the desktop cancellation, Python, release and Windows transport
+cases it leaves out. The player state test checks the Android toolchain card and names the
+cases that need desktop tools or a running title, including launch, backup and recording.
+The migration test has no second data layout to check on Android. Each program with a
+skipped case exits 77 when everything it ran passed. CTest reports that program as skipped.
 
 ## On-device toolchain
 
@@ -1919,7 +1936,8 @@ release that has this updater and both update keys. Note the version, library, s
 
 ## Limits
 
-The input row describes the default layout. The input profile also accepts `touch_sideways` and
+The input row describes the default layout on a phone. For the Retroid, TV and display size
+exceptions and the stick at the edge, see the device checks above. The input profile also accepts `touch_sideways` and
 `touch_upright` in each mapping (#6169). Each entry holds the button number, its centre in thousandths
 of the safe pad area and its size as a percentage (60 to 150). Older builds ignore these lists and
 drop them if they save. The editor, drawing and touch input use `nk_touch_layout_zones` to fit each

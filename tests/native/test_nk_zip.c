@@ -70,6 +70,19 @@ size_t __wrap_fread(void *buf, size_t size, size_t count, FILE *file) {
     }
     return got;
 }
+#if defined(__ANDROID__)
+/* bionic's checked headers turn a fread into a buffer of known size into this call. */
+size_t __real___fread_chk(void *buf, size_t size, size_t count, FILE *file, size_t room);
+size_t __wrap___fread_chk(void *buf, size_t size, size_t count, FILE *file, size_t room);
+size_t __wrap___fread_chk(void *buf, size_t size, size_t count, FILE *file, size_t room) {
+    const size_t got = __real___fread_chk(buf, size, count, file, room);
+    if (s_fread_counting) {
+        s_fread_calls++;
+        s_fread_bytes += (uint64_t)got * size;
+    }
+    return got;
+}
+#endif
 #endif
 
 #define TZIP_CAP 16384u

@@ -7,7 +7,7 @@ builds exist for development (below), but a successful object compile is not the
 
 | Area | Current state | Porting consequence |
 | --- | --- | --- |
-| Recompiler and guest memory | Mostly ISO C; guest arena is a 192 MiB host allocation | Compile on 64-bit targets, then validate address arithmetic, alignment, and memory budgets per device. |
+| Recompiler and guest memory | Mostly ISO C. The flat guest arena takes 192 MiB, or 204 MiB for a 76 MiB package. | Compile on 64-bit targets, then validate address arithmetic, alignment, and memory budgets per device. |
 | Thread coroutines | Win32 fibers on Windows; `ucontext` plus `mmap` on glibc/musl POSIX; on Android (bionic has no `swapcontext`) and macOS (where it is deprecated) a stack-switch routine for x86-64 System V and AArch64, also selectable elsewhere with `SR_CORO_BACKEND_ASM` (`make coro-selftest-asm`); it is spelled for ELF and Mach-O, and `tools/test_native_host_backends.py` cross-assembles it for both | On macOS the main thread's stack bounds come from `pthread_get_stackaddr_np` and `pthread_get_stacksize_np`. Consoles need a supported platform backend behind `sr_coro`. |
 | Window, input, and presentation | Desktop builds use the SDL3/Vulkan presenter by default; GDI, Win32 input and the message pump are `_WIN32`-only behind the same `gui_*` API | Keep the SDL path portable and the GDI path in the Windows backend. |
 | Audio | SDL3 audio stream or the port's `sr_audio_*` backend | Portable in principle; validate device lifecycle, latency, and suspend/resume on each platform. |
@@ -289,6 +289,8 @@ and nothing is recorded.
 
 While the program runs, the bottom screen names the build, lists which button is which and
 says how to quit. It is drawn once at the start, so it adds nothing to a frame.
+When the program ends on its own, the bottom screen says "The program finished." and waits
+for START. START + SELECT during play and HOME then Close skip this screen (#6288).
 
 The device writes `sdmc:/3ds/nakagawa-lite/log.txt`. It identifies the linked ELF, reports
 available memory and writes frame windows and first-seen HID inputs on exit. Each window

@@ -899,7 +899,7 @@ def _additional_player_codes() -> set[str]:
     source = _c_evidence_source((ROOT / relative).read_text(encoding="utf-8"))
     for function in (
         "player_scan_module_entry", "player_assign_module_host_names",
-        "player_scan_disc_modules", "player_check_guest_modules",
+        "player_scan_disc_modules", "player_check_guest_modules", "player_program_row_stopped",
         "player_build_compatibility_preflight_for_game", "player_package_preflight_for_game",
     ):
         codes |= _c_details(_c_body(source, function, relative), function)

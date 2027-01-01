@@ -190,14 +190,14 @@ static int sched_status_is_negative(int32_t status) {
     return status < 0;
 }
 
-/* Thread stacks come out of the PSP user partition [0x08800000, 0x0a000000), as on a PSP,
+/* Thread stacks come out of the user partition [0x08800000, SR_USER_RAM_END),
  * descending from its top. The runtime's own guest-visible stacks (the VBLANK interrupt
  * stack below and the nested host->guest frames, nested_frames.h) live in kernel RAM below
  * the volatile partition, so none of the user partition is withheld from the game: a
  * fixed 21 MB request that fits on a PSP fits here too; an arena ending 1.06 MiB early, at
  * 0x09ef0000, would refuse it. */
 #define SR_STACK_ARENA_FLOOR 0x08800000u
-#define SR_STACK_ARENA_CEIL  0x0a000000u
+#define SR_STACK_ARENA_CEIL  SR_USER_RAM_END
 /* Dedicated VBLANK interrupt stack reservation (Issue #98 / PORTING.md Section C-6).
  * 64 KiB region [0x082f0000, 0x08300000) in kernel RAM, directly below the nested
  * host->guest frame region and outside the thread-stack arena, so thread stack
@@ -549,6 +549,7 @@ static SrSchedWaitExpiredHook s_wait_expired_hook;
 /* Read by tools/mem_debug.py: a live debugger refuses CpuState access unless the
  * attached image reports the ABI it was compiled against. */
 const uint32_t sr_cpustate_abi_version __attribute__((used)) = SR_CPUSTATE_ABI_VERSION;
+const uint32_t sr_guest_ram_end __attribute__((used)) = SR_GUEST_RAM_END;
 static uint64_t s_tick = 0;
 static uint32_t s_gp = 0x002d0000;        /* module global pointer, inherited by created threads */
 static uint32_t s_stack_top = SR_STACK_ARENA_CEIL;  /* sibling thread stacks grow down from here */
@@ -912,7 +913,7 @@ static int stack_range_alloc(uint32_t size, uint32_t *base_out) {
         StackRange *range = &s_stack_free[i];
         if (range->size < size) continue;
         uint32_t base = range->base + range->size - size;
-#ifdef SR_LITE_COMPACT_MEMORY
+#if defined(SR_LITE_COMPACT_MEMORY) || SR_GAME_RAM_MIB > 32
         /* The ELF can fill the stack arena before the HLE partition exists. */
         if ((base & ~0xfffu) < sr_loaded_end()) return 0;
 #endif
@@ -1037,7 +1038,7 @@ int sched_partition_alloc_high_aligned(uint32_t size, uint32_t align, uint32_t c
         if (end <= range->base || end - range->base < size) continue;
         uint32_t base = (end - size) & ~(align - 1u);
         if (base < range->base) continue;
-#ifdef SR_LITE_COMPACT_MEMORY
+#if defined(SR_LITE_COMPACT_MEMORY) || SR_GAME_RAM_MIB > 32
         if ((base & ~0xfffu) < sr_loaded_end()) return 0;
 #endif
         if (s_stack_range_refusal && s_stack_range_refusal(base, base + size)) return 0;
@@ -4659,24 +4660,13 @@ uint32_t sched_start_thread(uint32_t uid, uint32_t arglen, uint32_t argp) {
     if (arglen != 0u) {
         uint32_t rounded = (arglen + 15u) & ~15u;
         uint32_t stack_base = t->stack_base;
-#ifndef SR_LITE_COMPACT_MEMORY
-        uint32_t src_phys = SR_PHYS(argp);
-#endif
         /* The block sits directly under the k0 block: argv = stack + size - 0x100 - round16(len)
          * (the "Argument length" cells: stack+0x6f0 for 1..8 bytes on a 0x800 stack, +0x6b0 for 80,
          * +0x100 for 0x600). */
         uint32_t dst = t->k0_init - rounded;
-#ifdef SR_LITE_COMPACT_MEMORY
         int size_ok = rounded >= arglen && rounded <= t->sp_init;
         int src_ok = size_ok && sr_inrange_n(argp, arglen);
         int dst_ok = size_ok && dst >= stack_base && sr_inrange_n(dst, rounded);
-#else
-        uint32_t dst_phys = SR_PHYS(dst);
-        int size_ok = arglen <= 0x0c000000u && rounded >= arglen && rounded <= t->sp_init;
-        int src_ok = size_ok && src_phys < 0x0c000000u && arglen <= 0x0c000000u - src_phys;
-        int dst_ok = size_ok && dst >= stack_base && dst_phys < 0x0c000000u &&
-                     rounded <= 0x0c000000u - dst_phys;
-#endif
         /* sr_guest_memmove copies the bytes scalar loads at argp return, through a swizzled
          * VRAM view as well, after a pending GE write to VRAM lands, and handles the uncommon
          * case where a restarted thread passes an argument block already on its own stack. */
@@ -8573,6 +8563,38 @@ static int sched_pause_run(void) {
     return reason;
 }
 
+/* The program's start arguments wait on the host until its first thread exists, so they take no
+ * guest memory from that thread's stack. */
+static uint8_t *s_root_args;
+static uint32_t s_root_args_size;
+
+int sched_set_root_arguments(const void *bytes, uint32_t size) {
+    free(s_root_args);
+    s_root_args = NULL;
+    s_root_args_size = 0;
+    if (!bytes || !size || size > SR_USER_RAM_END - SR_STACK_ARENA_FLOOR) return 0;
+    s_root_args = (uint8_t *)malloc(size);
+    if (!s_root_args) return 0;
+    memcpy(s_root_args, bytes, size);
+    s_root_args_size = size;
+    return 1;
+}
+
+/* Writes the waiting arguments where sched_start_thread puts a thread's block, directly under k0,
+ * and lets the host copy go. 0 without a thread or when its stack is too small for them. */
+static uint32_t sched_place_root_arguments(const TCB *t) {
+    const uint32_t rounded = (s_root_args_size + 15u) & ~15u;
+    uint32_t at = 0;
+    if (t && s_root_args && rounded <= t->k0_init - t->stack_base) {
+        at = t->k0_init - rounded;
+        memcpy(SR_HOST(at), s_root_args, s_root_args_size);
+    }
+    free(s_root_args);
+    s_root_args = NULL;
+    s_root_args_size = 0;
+    return at;
+}
+
 /* The scheduler loop. Runs on the main (converted) fiber. Creates the entry thread, then keeps
  * resuming the highest-priority ready thread until none remain runnable. Returns 0 once the
  * loop ends, SCHED_RUN_NO_ENTRY_THREAD when the entry thread could not be created, and
@@ -8592,6 +8614,8 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                                           s_module_start_stack_size, s_module_start_attr,
                                           s_module_start_name);
     TCB *t0 = uid ? tcb_by_uid(uid) : NULL;
+    const uint32_t root_args_size = s_root_args_size;
+    const uint32_t root_args = sched_place_root_arguments(t0);
     if (!restored && !t0) {
         /* The module record's thread parameters (sched_set_module_start_thread) are the
          * title's: a stack no free range holds, or a priority creation refuses, stops here by
@@ -8610,6 +8634,14 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
         memcpy(&t0->saved, s_cpu, sizeof(CpuState));
         if (!t0->saved.r[28] && s_module_start_gp) t0->saved.r[28] = t0->gp_init = s_module_start_gp;
         arglen = s_cpu->r[4]; argp = s_cpu->r[5];
+        if (root_args_size) {
+            if (!root_args) {
+                fprintf(stderr, "SCHED_ROOT_ARGUMENTS_TOO_LARGE: %u bytes\n", root_args_size);
+                return SCHED_RUN_NO_ENTRY_THREAD;
+            }
+            arglen = root_args_size;
+            argp = root_args;
+        }
         sched_start_thread(uid, arglen, argp);
     }
 

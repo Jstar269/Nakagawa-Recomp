@@ -12,6 +12,13 @@
  * folder by content; on Windows also to watch the folder the production resolver names, and the
  * per-run tree remover to clear a read-only file and to name a file it cannot remove. */
 
+#if defined(__ANDROID__)
+#include <stdio.h>
+int main(void) {
+    puts("SKIP data_migrate_test: Android has one data layout");
+    return 77;
+}
+#else
 #if !defined(_WIN32) && !defined(_WIN64)
 #define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
@@ -717,3 +724,4 @@ int main(void) {
     printf("test_data_migrate: ALL %d CHECKS PASSED\n", g_checks);
     return 0;
 }
+#endif

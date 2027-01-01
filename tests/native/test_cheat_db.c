@@ -827,6 +827,17 @@ static void test_panel(const char *root) {
     assert(!nk_cheat_panel_set(&panel, 0u, true, error, sizeof(error)) && strstr(error, "not in the list"));
     nk_cheat_panel_close(&panel);
 
+    /* #6282 and nk_cheats.h. CWCheat offsets start at 0x08800000. */
+    put_text(own, "_S TEST-00006\n_C1 Last byte\n_L 0x043fffff 0x00000001\n"
+                  "_C1 Past RAM\n_L 0x04400000 0x00000001\n");
+    assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
+    assert(panel_state(&panel, 0) == NK_CHEAT_REFUSED);
+    nk_cheat_panel_close(&panel);
+    assert(nk_cheat_panel_open_for_arena(&panel, root, "TEST00006", 0x0cc00000u));
+    assert(panel_state(&panel, 0) == NK_CHEAT_ON && panel_state(&panel, 1) == NK_CHEAT_REFUSED);
+    nk_cheat_panel_close(&panel);
+    assert(remove(own) == 0);
+
     /* A copy placed on disk skips the import step. It still needs an explicit choice (#2639). */
     put_text(database, own_file);
     assert(nk_cheat_panel_open(&panel, root, "TEST00006"));

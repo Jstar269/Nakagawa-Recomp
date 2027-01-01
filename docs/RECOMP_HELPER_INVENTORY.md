@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **690** (declared in `recomp.h`: 582)
-- reach class: emitter-reached 120, production-runtime-only 531, selftest-only 0, address-only 7, none 32
-- provenance class of the home definition: declared-only 2, project_authored_attested 104, upstream_derived 584
+- helpers: **704** (declared in `recomp.h`: 593)
+- reach class: emitter-reached 123, production-runtime-only 542, selftest-only 0, address-only 7, none 32
+- provenance class of the home definition: declared-only 2, project_authored_attested 104, upstream_derived 598
 
 ## Helpers
 
@@ -276,6 +276,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sched_set_module_start_thread` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_set_partition_hole_allocator` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_set_priority` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
+| `sched_set_root_arguments` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_set_stack_range_refusal` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_set_thread_exit_hook` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_set_vblank_host` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
@@ -504,6 +505,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_isqrt23` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_lite_window_remaining` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_load_segment` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
+| `sr_loaded_alias` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_loaded_base` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_loaded_end` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_loaded_end_set` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |

@@ -14,8 +14,9 @@ for the hosts and data each feature uses.
 - **Nothing is sent on its own.** No telemetry, analytics, crash upload or identifier. The automatic traffic, each
   part only once the user turned its feature on, is: the one update check at start; the update check when a game
   starts with Online play on, at most once an hour; the cover-art download when
-  **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc
-  not yet cached; the news request on the first visit to About after enabling **Show news** or starting with it on;
+  **Download cover art** is on (Settings > Online and developer, off by default), including
+  [retries for missing covers and other editions](SETUP.md#network-use);
+  the news request on the first visit to About after enabling **Show news** or starting with it on;
   RetroAchievements' requests while **Achievements** is on (the sign-in at start and its retries,
   a running game's requests, Rich Presence every two minutes and the badge pictures); while Online play is on,
   its server list when the picker opens, the [player count](#player-count) while the library or a game's page

@@ -424,9 +424,8 @@ void input_settings_pad_glyph(const InputSettingsState *state, int control_idx,
     if (extra) glyph_set_legend(out, INPUT_GLYPH_PAD_LEGEND, extra);
 }
 
-/* The mappings a player without a controls file has. A TV has no touch screen, so the on-screen
- * touch pad starts off there (#5109); the Controls page turns it on, and a saved file decides
- * from then on. */
+/* A TV starts with the pad off even if it has a touch screen (#5109, #6208).
+ * The Controls page turns it on. A saved file decides from then on. */
 static void default_mappings(NkInputProfileFile *file) {
     nk_input_profile_file_init_default(file);
     file->global.touch_pad_off = nk_platform_device_form() == NK_DEVICE_TV;

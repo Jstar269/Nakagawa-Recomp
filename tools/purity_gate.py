@@ -68,10 +68,6 @@ class Allowed:
 # None names a game: each is part of the generic PSP memory map, a debug option, or a
 # test-build-only hook.  Add an entry only with a reason a reviewer can check.
 ALLOWLIST: tuple[Allowed, ...] = (
-    Allowed("src/rt/driver.c", 0x09F00000, 2,
-            "generic boot default for the main thread's $sp near the top of the user "
-            "partition, used when the loaded module supplies no stack (direct boot and "
-            "LoadExec restart); not title-specific"),
     Allowed("src/rt/driver.c", 0x08800000, 1,
             "start of the PSP user partition: the loaded-image floor for a LoadExec "
             "replacement module before its own loader supplies the end"),

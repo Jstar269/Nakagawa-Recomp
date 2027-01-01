@@ -947,6 +947,9 @@ typedef enum {
     PLAYER_UI_SETTINGS_SAVE_BACKUPS_DOWN,
     PLAYER_UI_SETTINGS_SAVE_BACKUPS_UP,
     PLAYER_UI_SETTINGS_TOGGLE_PAUSE_IN_BACKGROUND, /* a game pauses in another window (#5865) */
+    PLAYER_UI_SETTINGS_TOGGLE_GPU_KILL_VARIANTS,
+    PLAYER_UI_SETTINGS_TOGGLE_GPU_PREWARM,
+    PLAYER_UI_SETTINGS_TOGGLE_GPU_STARTUP_CHECK,
     PLAYER_UI_SETTINGS_TOGGLE_GAME_MUSIC, /* the open game page's SND0.AT3 clip */
     PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY,         /* opens Settings > Online play (#1139) */
     PLAYER_UI_SETTINGS_TOGGLE_ONLINE_PLAY,       /* Off: opens the card; On: turns it off */
@@ -1093,6 +1096,9 @@ typedef struct {
     const char *preset;             /* "Medium", or "Custom" (#2150) */
     bool vsync;
     bool pause_in_background;       /* the row is not shown on Android */
+    bool gpu_kill_variants;
+    bool gpu_prewarm;
+    bool gpu_startup_check;
     bool fullscreen;
     int volume;                     /* 0-100 */
     bool ui_sounds;
@@ -2063,6 +2069,9 @@ enum {
     PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN = 0x45BAu,
     PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP = 0x45BBu,
     PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND = 0x45C9u,
+    PLAYER_UI_ID_SETTINGS_GPU_KILL_VARIANTS = 0x45CAu,
+    PLAYER_UI_ID_SETTINGS_GPU_PREWARM = 0x45CBu,
+    PLAYER_UI_ID_SETTINGS_GPU_STARTUP_CHECK = 0x45CCu,
     PLAYER_UI_ID_SETTINGS_IMPORT_DISC_FONTS = 0x45BCu,
     PLAYER_UI_ID_SETTINGS_FONT_DETAILS = 0x45BDu,
     PLAYER_UI_ID_SETTINGS_DOC_LICENSE = 0x45BEu,      /* notices: open bundled LICENSE (#4642) */

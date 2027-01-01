@@ -381,6 +381,9 @@ static NkStateStatus parse_checked(const uint8_t *data, size_t len, const NkStat
         if (!e)
             return refuse(NKSTATE_UNKNOWN_SEGMENT, detail, detail_cap,
                           "segment '%s': this build has no loader for it", s->tag);
+        if (s->version != e->version && !strcmp(s->tag, NKSTATE_PAGES_TAG))
+            return refuse(NKSTATE_SEGMENT_VERSION, detail, detail_cap,
+                          "PAGE: guest RAM size mismatch (profile %u, expected %u)", s->version, e->version);
         if (s->version != e->version)
             return refuse(NKSTATE_SEGMENT_VERSION, detail, detail_cap, "segment '%s' version %u, this build reads %u",
                           s->tag, s->version, e->version);

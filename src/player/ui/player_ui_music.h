@@ -78,6 +78,7 @@ typedef struct PlayerUiMusic PlayerUiMusic;
    to the player's folder, so a log never shows a user's folders). */
 PlayerUiMusic *player_ui_music_create(const char *path, const char *label);
 void player_ui_music_destroy(PlayerUiMusic *music);
+void player_ui_music_set_focus(PlayerUiMusic *music, bool (*focus)(bool wanted));
 
 /* Called once per launcher frame with what the launcher wants. */
 void player_ui_music_update(PlayerUiMusic *music, const PlayerUiMusicRequest *request,

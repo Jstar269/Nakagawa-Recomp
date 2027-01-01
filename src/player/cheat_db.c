@@ -721,11 +721,7 @@ void nk_cheat_db_result_text(NkCheatDbStatus status, const NkCheatDbCounts *coun
 
 /* ---- The Cheats panel (cheat_db.h) --------------------------------------------------------- */
 
-/* The memory a listed cheat is checked against: a PSP's user memory, with the game's image
- * where a PSP loads it. These are the runtime's own bounds for that layout (CHEATS_USER_END in
- * src/rt/cheats.c); the run checks every address again against the layout it really has. */
-#define CHEAT_PANEL_USER_END 0x0C000000u
-
+/* Use the same arena for initial load and subsequent changes. */
 /* Reads the cheat file, with the choices saved in `saved` ("" when there are none), into
  * panel->set. */
 static void panel_load(NkCheatPanel *panel, const char *disc_id, const char *saved) {
@@ -745,7 +741,7 @@ static void panel_load(NkCheatPanel *panel, const char *disc_id, const char *sav
     memset(&config, 0, sizeof(config));
     config.disc_id = disc_id;
     config.user_base = NK_CHEATS_ADDRESS_BASE;
-    config.user_end = CHEAT_PANEL_USER_END;
+    config.user_end = panel->arena_end;
     if (saved[0]) {
         if (nk_read_file_bounded(saved, NK_CHEATS_MAX_CHOICES_BYTES, &choices, &choices_size) !=
             NK_READ_FILE_OK) {
@@ -793,10 +789,16 @@ static void panel_load(NkCheatPanel *panel, const char *disc_id, const char *sav
 }
 
 bool nk_cheat_panel_open(NkCheatPanel *panel, const char *data_root, const char *disc_id) {
+    return nk_cheat_panel_open_for_arena(panel, data_root, disc_id, NK_GUEST_MEMORY_ARENA_SIZE(32));
+}
+
+bool nk_cheat_panel_open_for_arena(NkCheatPanel *panel, const char *data_root, const char *disc_id,
+                                   uint32_t arena_end) {
     char database[NK_MAX_PATH];
     char saved[NK_MAX_PATH];
     if (!panel) return false;
     memset(panel, 0, sizeof(*panel));
+    panel->arena_end = arena_end;
     if (!nk_launch_title_cheats_file(data_root, disc_id, panel->file, sizeof(panel->file)) ||
         !nk_launch_cheat_choices_path(data_root, disc_id, panel->file, panel->choices,
                                       sizeof(panel->choices))) {

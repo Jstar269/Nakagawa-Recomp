@@ -11,6 +11,8 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.net.Uri;
 import android.graphics.Color;
 import android.os.Binder;
@@ -29,6 +31,7 @@ import android.provider.OpenableColumns;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
+import android.system.StructStat;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Display;
@@ -162,7 +165,7 @@ public class LauncherActivity extends SDLActivity {
         interface Source {
             Entry root() throws IOException;
             void children(String id, Visitor visitor) throws IOException;
-            OpenFile open(String id) throws IOException;
+            OpenFile open(String id, boolean hd) throws IOException;
         }
 
         static final class OpenFile extends FilterInputStream {
@@ -183,6 +186,13 @@ public class LauncherActivity extends SDLActivity {
                 super(message);
                 this.check = check;
             }
+        }
+
+        /** The largest file an EXDATA folder or a save can hold. */
+        static final long MAX_FILE = 0xffffffffL;
+
+        static Refused fileSize() {
+            return new Refused("file-size", "EXDATA file of 4 GiB or more");
         }
 
         interface Visitor {
@@ -206,6 +216,7 @@ public class LauncherActivity extends SDLActivity {
 
         private final int maxDepth;
         private int remainingEntries;
+        private boolean hd;
         private long remainingBytes;
         private final byte[] buffer = new byte[65536];
         private final Set<String> seen = new HashSet<>();
@@ -261,6 +272,12 @@ public class LauncherActivity extends SDLActivity {
                 if (!root.directory || root.name == null || !root.name.matches("[A-Za-z0-9_-]{1,64}")) {
                     throw new Refused("folder-name", "Select one save folder");
                 }
+                // EXDATA folders use the disc ID. The player checks the selected game before copying.
+                hd = root.name.matches("NPJB4000[123]|ULJM05170|ULJM05277|ULJM05353");
+                if (hd) {
+                    remainingBytes = 4L << 30;
+                    remainingEntries = 65536;
+                }
                 seen.add(root.id);
                 try {
                     Files.createDirectories(inbox.toPath());
@@ -270,7 +287,7 @@ public class LauncherActivity extends SDLActivity {
                 }
                 File save = new File(work, root.name);
                 copyDirectory(source, root, save, 1);
-                if (!new File(save, "PARAM.SFO").isFile()) {
+                if (!hd && !new File(save, "PARAM.SFO").isFile()) {
                     throw new Refused("param-sfo", "Missing PARAM.SFO");
                 }
                 synchronized (this) {
@@ -328,8 +345,13 @@ public class LauncherActivity extends SDLActivity {
             }
         }
 
+        private void checkSize(long size) throws Refused {
+            if (hd && size > MAX_FILE) throw fileSize();
+            if (size > MAX_FILE || size > remainingBytes) throw new Refused("too-large", "Save too large");
+        }
+
         private void copyFile(Source source, Entry entry, File file) throws IOException {
-            if (entry.size > remainingBytes) throw new Refused("too-large", "Save too large");
+            checkSize(entry.size);
             MessageDigest digest;
             try {
                 digest = MessageDigest.getInstance("SHA-256");
@@ -337,19 +359,20 @@ public class LauncherActivity extends SDLActivity {
                 throw new IOException(impossible);
             }
             long count = 0;
-            try (OpenFile in = source.open(entry.id);
+            try (OpenFile in = source.open(entry.id, hd);
                  OutputStream out = create(file)) {
                 if (in == null) throw new IOException("Cannot open document");
                 if (in.length >= 0 && entry.size >= 0 && in.length != entry.size) {
                     throw new Refused("changed", "Document length changed");
                 }
                 long expected = in.length >= 0 ? in.length : entry.size;
-                if (expected > remainingBytes) throw new Refused("too-large", "Save too large");
+                checkSize(expected);
                 reading = in;
                 check();
                 for (int n; (n = in.read(buffer)) != -1;) {
                     check();
-                    if (n > remainingBytes) throw new Refused("too-large", "Save too large");
+                    if (hd && count + n > MAX_FILE) throw fileSize();
+                    if (count + n > MAX_FILE || n > remainingBytes) throw new Refused("too-large", "Save too large");
                     if (n <= 0 || (expected >= 0 && n > expected - count)) {
                         throw new Refused("changed", "Unexpected save size");
                     }
@@ -550,7 +573,7 @@ public class LauncherActivity extends SDLActivity {
 
         private long read(Target target, String id, MessageDigest digest) throws IOException {
             long count = 0;
-            try (InputStream in = target.open(id)) {
+            try (InputStream in = target.open(id, false)) {
                 using = in;
                 for (int n; (n = in.read(buffer)) != -1; count += n) {
                     check();
@@ -651,12 +674,22 @@ public class LauncherActivity extends SDLActivity {
         }
 
         @Override
-        public SaveTree.OpenFile open(String id) throws IOException {
+        public SaveTree.OpenFile open(String id, boolean hd) throws IOException {
             AssetFileDescriptor file = resolver.openAssetFileDescriptor(document(id), "r", signal);
             if (file == null) throw new IOException("Cannot open document");
             try {
+                if (hd) {
+                    StructStat stat = Os.fstat(file.getFileDescriptor());
+                    if (!OsConstants.S_ISREG(stat.st_mode) || stat.st_nlink != 1) {
+                        throw new IOException("Cannot open document");
+                    }
+                    if (stat.st_size > SaveTree.MAX_FILE) throw SaveTree.fileSize();
+                }
                 long length = file.getLength();
                 return new SaveTree.OpenFile(file.createInputStream(), length); // owns the descriptor
+            } catch (ErrnoException e) {
+                file.close();
+                throw new IOException(e);
             } catch (IOException | RuntimeException e) {
                 file.close();
                 throw e;
@@ -1191,6 +1224,55 @@ public class LauncherActivity extends SDLActivity {
             .setNegativeButton(R.string.bundled_files_close, (dialog, which) -> finish())
             .setCancelable(false)
             .show();
+    }
+
+    private boolean mMusicResumed, mMusicTried, mMusicAllowed;
+    private AudioFocusRequest mMusicFocus;
+    private int mMusicSession;
+
+    // SDL asks before playing the launcher track. Only the current request can resume it.
+    private synchronized boolean musicFocus(boolean wanted) {
+        if (!wanted || !mMusicResumed) {
+            if (mMusicFocus != null) {
+                getSystemService(AudioManager.class).abandonAudioFocusRequest(mMusicFocus);
+                mMusicFocus = null;
+            }
+            mMusicTried = mMusicAllowed = false;
+        } else if (!mMusicTried) {
+            mMusicTried = true;
+            int session = ++mMusicSession;
+            AudioFocusRequest request = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    .setOnAudioFocusChangeListener(change -> musicFocusChanged(session, change)).build();
+            if (getSystemService(AudioManager.class).requestAudioFocus(request)
+                    == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                mMusicFocus = request;
+                mMusicAllowed = true;
+            } else {
+                Log.w(NakagawaHost.TAG, "Android denied launcher music focus");
+            }
+        }
+        return mMusicAllowed;
+    }
+
+    private synchronized void musicFocusChanged(int session, int change) {
+        if (session != mMusicSession || mMusicFocus == null) return;
+        mMusicAllowed = change == AudioManager.AUDIOFOCUS_GAIN;
+        if (change == AudioManager.AUDIOFOCUS_LOSS) mMusicFocus = null;
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        synchronized (this) { mMusicResumed = true; }
+    }
+
+    @Override
+    protected void onPause() {
+        synchronized (this) {
+            mMusicResumed = false;
+            musicFocus(false);
+        }
+        super.onPause();
     }
 
     @Override

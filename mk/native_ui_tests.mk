@@ -686,7 +686,9 @@ native-core-tests: cpu-lle-selftest domain-mode-selftest nkstate-selftest native
 	$(call INPUT_SETTINGS_TEST_BIN_CMD)
 	$(BUILD_ROOT_RUN)/test_input_settings$(EXE_EXT)
 	$(call PACKAGE_BUILDER_TEST_BIN_CMD)
-	$(BUILD_ROOT_RUN)/test_package_builder$(EXE_EXT)
+	$(BUILD_ROOT_RUN)/test_package_builder$(EXE_EXT); rc=$$?; \
+	if [ $$rc -eq 77 ]; then echo "SKIP test_package_builder (see named checks above)"; \
+	elif [ $$rc -ne 0 ]; then exit $$rc; fi
 	$(call UPDATE_CHECK_TEST_BIN_CMD)
 	$(BUILD_ROOT_RUN)/test_update_check$(EXE_EXT); rc=$$?; \
 		if [ "$$rc" = 77 ]; then echo "SKIP test_update_check link-safety case (exit 77; the reason is printed above)"; \

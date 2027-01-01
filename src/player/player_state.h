@@ -676,6 +676,9 @@ typedef struct {
     bool fullscreen;
     bool launcher_fullscreen;
     bool vsync;
+    bool gpu_kill_variants, gpu_kill_variants_set;
+    bool gpu_prewarm, gpu_prewarm_set;
+    bool gpu_startup_check, gpu_startup_check_set;
     /* A game pauses when the player goes to another window (#5865): "pause_in_background" in
        settings.json, off by default. Not on Android, where leaving the app pauses already. */
     bool pause_in_background;
@@ -1331,7 +1334,9 @@ typedef struct {
     size_t file_count;       /* entries in files[] */
     size_t files_needed;     /* every file still to supply or replace, listed or not */
     size_t encrypted_total;  /* encrypted program files on the disc */
-    size_t encrypted_ready;  /* of those, how many have a usable decrypted copy */
+    size_t encrypted_ready;  /* of those, how many have a usable decrypted copy, or can be
+                                decrypted once the others are supplied */
+    bool copies_changed;     /* this check began to change the folder's copies: too late to cancel */
 } PlayerInputReport;
 
 /* A stable lower-case name for the developer log and tests ("encrypted-retail"). */
@@ -1682,9 +1687,19 @@ typedef struct {
     bool after_unpack;
 } PlayerBuildDiscCheck;
 
+/* Checks that share the build's reader but never start a build. */
+typedef enum {
+    PLAYER_PROGRAM_NONE, PLAYER_PROGRAM_PAGE, PLAYER_PROGRAM_AGAIN, PLAYER_PROGRAM_INSPECT
+} PlayerProgramCheck;
+
 /* What the worker needs, so that it never reads the app. */
 typedef struct {
     uint64_t session_generation;
+    PlayerProgramCheck program;
+    bool renew, android_export;
+    bool param_sfo_parsed;
+    NkIsoExecutableReport executables;
+    NkLaunchEnhancementSources sources;
     char root[NK_MAX_PATH];         /* the folder that holds packages/ */
     char disc_id[MAX_DISC_ID_LEN];
     char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
@@ -1711,6 +1726,8 @@ typedef struct {
        iso_path, or all of the disc ID's, added up, when none of several is the package's. */
     uint64_t files;
     PlayerBuildDiscResult result;
+    PlayerProgramCheck program;
+    PlayerCompatibilityPreflight inspection;
     PlayerPackageBuildPreflight preflight;   /* for the chosen image only */
 } PlayerBuildDiscAnswer;
 
@@ -2524,6 +2541,11 @@ struct PlayerApp {
     PlayerOutdatedState outdated;
     PlayerRebuildQueue rebuild_queue;
     PlayerBuildDiscCheck build_disc_check;
+    bool defer_program_checks;   /* the window has a frame loop to take the answer */
+    PlayerBuildDiscRequest program_check;
+    PlayerView program_return;
+    bool program_taken;
+    bool stage_after_check;      /* --stage */
     bool build_disc_worker;     /* its worker still runs, a cancelled one too (main.c) */
     /* Games just added, in the order their setup ended, until their package check says whether
        they need a build (Settings > Build games when added, #4009). */
@@ -4024,6 +4046,9 @@ bool player_window_fit_to_display(PlayerWindowRect requested,
                                   bool requested_position_valid,
                                   PlayerWindowRect *out);
 void player_app_toggle_vsync(PlayerApp *app);
+void player_app_toggle_gpu_kill_variants(PlayerApp *app);
+void player_app_toggle_gpu_prewarm(PlayerApp *app);
+void player_app_toggle_gpu_startup_check(PlayerApp *app);
 void player_app_toggle_pause_in_background(PlayerApp *app);
 /* Settings > Accessibility. Each choice cycles Automatic, On, Off; the interface
  * size cycles Automatic, 100, 125, 150 and 200%; the text size cycles Standard
@@ -5214,8 +5239,8 @@ void player_app_build_compatibility_preflight(
     PlayerApp *app, bool disc_readable, bool param_sfo_parsed,
     const NkIsoExecutableReport *executables);
 /* Recheck the selected library title's current ISO and title profile before a
-   build. force=true bypasses the title-page cache; a refusal leaves its plain
-   blocking check in package_build_preflight. */
+   build. force=true bypasses the title-page cache. In the window a cache miss
+   returns false while the reader works. Only a refusal sets a blocker. */
 bool player_app_build_package_preflight(PlayerApp *app, int game_index, bool force);
 const PlayerPreflightCheck *player_app_package_build_preflight_blocker(
     const PlayerApp *app, int game_index);
@@ -5970,6 +5995,8 @@ void player_app_close_achievements_sign_out(PlayerApp *app);
  * player_launch_achievements_block for the launch about to start. */
 const char *player_app_achievements_block(const PlayerApp *app, int game_index);
 const char *player_launch_achievements_block(const PlayerLaunchWork *work);
+uint32_t player_game_arena_size(const GameRecord *game, const char *root);
+uint32_t player_launch_guest_arena_size(const PlayerLaunchWork *work);
 /* The status line's two kinds (#5729): what the current start says (NULL: nothing any more), and
  * the line to show, which is the start's while it has one and the account's otherwise. */
 void player_app_set_achievements_start_status(PlayerApp *app, const char *text);

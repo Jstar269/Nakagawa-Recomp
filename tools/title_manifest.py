@@ -444,7 +444,7 @@ def validate_disc(value: Any, path: str) -> dict[str, Any]:
 def validate_executable(value: Any, path: str) -> dict[str, Any]:
     allowed = {
         "base", "entry", "bss_metadata_source", "extra_executable_spans",
-        "load_address", "load_address_evidence",
+        "load_address", "load_address_evidence", "ram_mib",
     }
     value = obj(value, path, allowed)
     require(value, path, "base", "entry", "bss_metadata_source", "extra_executable_spans")
@@ -790,7 +790,8 @@ def validate_runtime_bindings(value: Any, path: str) -> dict[str, Any]:
 
 
 GUEST_MODULE_RAM_LO = 0x08800000
-GUEST_MODULE_RAM_HI = 0x0C000000  # 64 MB models extend user RAM; the runtime arena ends here
+GUEST_MODULE_RAM_HI = 0x0C000000
+HD_MODULE_RAM_HI = 0x0CC00000
 # One title manifest names at most as many modules as disc discovery admits
 # (MAX_MODULE_CANDIDATES in tools/nk_core/iso_inspect.py, PLAYER_MAX_GUEST_MODULES
 # in src/player).
@@ -802,7 +803,7 @@ MAX_TITLE_MODULES = 256
 MODULE_PLACEMENTS = ("fixed", "runtime")
 
 
-def validate_modules(value: Any, path: str) -> list[dict[str, Any]]:
+def validate_modules(value: Any, path: str, ram_hi: int = GUEST_MODULE_RAM_HI) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     names: set[str] = set()
     addresses: set[int] = set()
@@ -850,10 +851,10 @@ def validate_modules(value: Any, path: str) -> list[dict[str, Any]]:
             # A guest module's code AND data live at load_address, so it must be real
             # user RAM: a base outside it lets translated code run while every data
             # write is dropped (the late-PRX bases once sat at 0x322xxxxx).
-            if not GUEST_MODULE_RAM_LO <= address < GUEST_MODULE_RAM_HI:
+            if not GUEST_MODULE_RAM_LO <= address < ram_hi:
                 fail(f"{item_path}.load_address",
                      f"guest module base must lie in user RAM [0x{GUEST_MODULE_RAM_LO:08x}, "
-                     f"0x{GUEST_MODULE_RAM_HI:08x})")
+                     f"0x{ram_hi:08x})")
         if "guest_path" in item:
             guest_path = text(item["guest_path"], f"{item_path}.guest_path", 256)
             if not GUEST_DEVICE_PATH_RE.match(guest_path):
@@ -1165,7 +1166,15 @@ def validate_manifest(value: Any) -> dict[str, Any]:
     elif "disc" in value:
         fail("$.disc", "is permitted only for retail manifests")
     result["executable"] = validate_executable(value["executable"], "$.executable")
-    result["modules"] = validate_modules(value["modules"], "$.modules")
+    ram_hi = GUEST_MODULE_RAM_HI
+    if "ram_mib" in value["executable"]:
+        mib = uint(value["executable"]["ram_mib"], "$.executable.ram_mib")
+        if mib == 76 and result.get("disc", {}).get("id") in ("ULJM05277", "ULJM05353"):
+            ram_hi = HD_MODULE_RAM_HI
+        elif mib != 64:
+            fail("$.executable.ram_mib", "unsupported RAM size for this disc")
+        result["executable"]["ram_mib"] = mib
+    result["modules"] = validate_modules(value["modules"], "$.modules", ram_hi)
     result["filesystem"] = validate_filesystem(value["filesystem"], "$.filesystem")
     result["hle_profile"] = identifier(value["hle_profile"], "$.hle_profile")
     if "codegen_profile" in value:

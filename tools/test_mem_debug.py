@@ -625,6 +625,18 @@ class SimulationBehaviorTest(RedirectedMockState, unittest.TestCase):
 
 
 class ResolverFailureTest(RedirectedMockState, unittest.TestCase):
+    def test_guest_memory_resolver_extended_title(self):
+        # #6282. The last byte exists only in a title built for 76 MiB.
+        dbg = md.MemoryDebugger(simulate=True)
+        dbg.is_simulated = False
+        dbg.base_address = 0x1000
+        dbg.rvas = {"sr_guest_ram_end": 8}
+        dbg.rva_provenance = "nm"
+        with mock.patch.object(dbg, "_resolve_g_mem", return_value=0x08000000), \
+             mock.patch.object(dbg, "_read_process_bytes", return_value=bytes.fromhex("0000c00c")):
+            self.assertEqual(dbg._guest_memory_resolver(0x0CBFFFFF, 1, 4), (0x0CBFFFFF, None))
+            self.assertIsNone(dbg._guest_memory_resolver(0x0CBFFFFF, 2, 4)[0])
+
     def test_guest_memory_resolver_rejects_bad_span(self):
         # No live process is needed: span validation runs before any g_mem read.
         dbg = md.MemoryDebugger(simulate=True, mutate=True)

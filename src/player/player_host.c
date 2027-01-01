@@ -740,6 +740,25 @@ void player_host_build_state(bool running, const char *title, int percent, int p
 #endif
 }
 
+bool player_host_music_focus(bool wanted) {
+#if defined(__ANDROID__)
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject activity = NULL;
+    jmethodID method = player_host_launcher_method(env, 2, "musicFocus", "(Z)Z", &activity);
+    if (!method) return false;
+    jboolean allowed = (*env)->CallBooleanMethod(env, activity, method, (jboolean)wanted);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        allowed = JNI_FALSE;
+    }
+    (*env)->PopLocalFrame(env, NULL);
+    return allowed == JNI_TRUE;
+#else
+    (void)wanted;
+    return true;
+#endif
+}
+
 bool player_host_setup_notifications(bool show) {
 #if defined(__ANDROID__)
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();

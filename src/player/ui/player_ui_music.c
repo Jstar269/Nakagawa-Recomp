@@ -39,6 +39,8 @@ struct PlayerUiMusic {
     float volume_gain;
     bool device_failed;                /* the last open failed while the music was wanted */
     bool was_audible;
+    bool (*focus)(bool wanted);
+    bool focus_requested;
     uint32_t release_timeout_ms;       /* a release at the time limit, not yet taken */
     /* Where the loop stood when the decoded track was freed for a game. */
     uint64_t resume_cursor;
@@ -289,10 +291,20 @@ static void player_ui_music_free_track(PlayerUiMusic *music) {
     music->have_pcm = false;
 }
 
+void player_ui_music_set_focus(PlayerUiMusic *music, bool (*focus)(bool wanted)) {
+    if (music) music->focus = focus;
+}
+
+static void player_ui_music_abandon_focus(PlayerUiMusic *music) {
+    if (music->focus_requested) music->focus(false);
+    music->focus_requested = false;
+}
+
 /* Back to the state of a fresh object: no thread, no device, no track. */
 static void player_ui_music_reset(PlayerUiMusic *music) {
     player_ui_music_cancel_load(music);
     player_ui_music_close_device(music);
+    player_ui_music_abandon_focus(music);
     player_ui_pcm_free(&music->pcm);
     memset(&music->mix, 0, sizeof(music->mix));
     music->have_pcm = false;
@@ -523,13 +535,22 @@ void player_ui_music_update(PlayerUiMusic *music, const PlayerUiMusicRequest *re
     /* At Music volume 0 the music holds no device, as when the window is away. */
     audible = request->in_launcher && request->focused && gain > 0.0f;
     if (audible) {
-        if (music->stream == NULL) {
-            if (music->device_failed && music->was_audible) {
-                music->state = PLAYER_UI_MUSIC_NO_DEVICE;
+        if (music->device_failed && music->was_audible) {
+            music->state = PLAYER_UI_MUSIC_NO_DEVICE;
+            return;
+        }
+        if (music->focus) {
+            music->focus_requested = true;
+            if (!music->focus(true)) {
+                player_ui_music_close_device(music);
+                music->state = PLAYER_UI_MUSIC_PAUSED;
                 return;
             }
+        }
+        if (music->stream == NULL) {
             music->was_audible = true;
             if (!player_ui_music_open_device(music, gain)) {
+                player_ui_music_abandon_focus(music);
                 music->device_failed = true;
                 music->state = PLAYER_UI_MUSIC_NO_DEVICE;
                 return;
@@ -551,6 +572,7 @@ void player_ui_music_update(PlayerUiMusic *music, const PlayerUiMusicRequest *re
         music->state = PLAYER_UI_MUSIC_FADING_OUT;
         return;
     }
+    player_ui_music_abandon_focus(music);
     if (!request->in_launcher) {
         /* A game runs: the decoded track is not kept for it. */
         player_ui_music_free_track(music);

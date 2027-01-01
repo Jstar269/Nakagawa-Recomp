@@ -538,7 +538,7 @@ void user_partition_init(void) {
     sched_set_stack_range_refusal(sr_user_partition_overlaps);
     sched_set_partition_hole_allocator(partition_hole_alloc_high, partition_hole_release);
     sched_set_arena_release_hook(partition_arena_released);
-    s_part_top = et ? (uint32_t)strtoul(et, NULL, 16) : 0x0A000000u;
+    s_part_top = et ? (uint32_t)strtoul(et, NULL, 16) : SR_USER_RAM_END;
 #ifdef SR_LITE_COMPACT_MEMORY
     if (s_part_top > SR_GUEST_RAM_END) s_part_top = SR_GUEST_RAM_END;
     /* Equality is a valid empty partition when the image fills user RAM. */
@@ -548,7 +548,10 @@ void user_partition_init(void) {
         exit(2);
     }
 #else
-    if (s_part_top <= s_heap) {
+#if SR_GAME_RAM_MIB > 32
+    if (s_part_top > SR_USER_RAM_END) s_part_top = SR_USER_RAM_END;
+#endif
+    if (s_part_top < s_heap || (SR_GAME_RAM_MIB == 32 && s_part_top == s_heap)) {
         fprintf(stderr,
                 "user_partition_init: partition top 0x%08x is not above heap base 0x%08x\n",
                 s_part_top, s_heap);
@@ -565,7 +568,7 @@ Block s_blocks[HLE_MAX_PARTITION_BLOCKS];
 
 
 /* Guest thread stacks are carved by the scheduler from a descending arena that ends at
- * 0x0a000000, the top of the PSP user-RAM span this partition also covers (the runtime's
+ * SR_USER_RAM_END, the top of the user RAM this partition also covers (the runtime's
  * VBLANK stack and nested frames live in kernel RAM). On a PSP, thread stacks come out of the
  * same user partition, so memory a game is told is free never contains a live stack.
  * Here the contiguous free space above the bump pointer therefore ends at the first live
@@ -573,10 +576,9 @@ Block s_blocks[HLE_MAX_PARTITION_BLOCKS];
  * game that took the reported
  * free memory (21 MB and more) received a block over its own main-thread stack, zeroed
  * it, and returned through a clobbered $ra (AOT_RETURN_TARGET_MISMATCH). */
-#define USER_PARTITION_RESERVED_FLOOR 0x0a000000u   /* sched.c SR_STACK_ARENA_CEIL */
 extern uint32_t sched_guest_stack_floor_above(uint32_t addr);
 static uint32_t user_partition_ceiling(void) {
-    return s_part_top < USER_PARTITION_RESERVED_FLOOR ? s_part_top : USER_PARTITION_RESERVED_FLOOR;
+    return s_part_top < SR_USER_RAM_END ? s_part_top : SR_USER_RAM_END;
 }
 /* The runtime's VBLANK stack and nested host->guest frames occupy the top of kernel RAM,
  * [0x082f0000, SR_NESTED_FRAME_END). A partition based below them (an image linked at a
@@ -952,7 +954,7 @@ static uint32_t partition_high_floor_above(uint32_t addr) {
  * for 0x101, 0x1100 for 0x1001 and 0x10100 for 0x10001, the second below the first. Returns the
  * block UID, or 0xFFFFFFFFu when no range holds it. */
 /* High blocks come from the stack arena, which spans a PSP's user partition, [0x08800000,
- * 0x0a000000), wherever the image is linked. A partition based below the runtime's stacks (an
+ * SR_USER_RAM_END), wherever the image is linked. A partition based below the runtime's stacks (an
  * image linked low) has a bump region that ends under those stacks, so there a High block lies
  * above the bump region, as that layout's thread stacks do, and the free sizes, which measure the
  * bump region, count neither (#2640). A module image placed High in such a partition is the one

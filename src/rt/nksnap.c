@@ -33,6 +33,7 @@ const char *nksnap_status_name(NkSnapStatus status) {
     case NKSNAP_TRAILING_BYTES: return "trailing-bytes";
     case NKSNAP_IO_ERROR: return "io-error";
     case NKSNAP_NO_MEMORY: return "out-of-memory";
+    case NKSNAP_MEMORY_PROFILE: return "memory-profile";
     }
     return "unknown";
 }
@@ -111,6 +112,7 @@ NkSnapStatus nksnap_parse(const uint8_t *data, size_t len, NkSnapshot *out,
                           char *detail, size_t cap) {
     memset(out, 0, sizeof *out);
     if (detail && cap) detail[0] = '\0';
+    if (SR_GAME_RAM_MIB > 64) return NKSNAP_MEMORY_PROFILE;
     if (len < NKSNAP_MAGIC_LEN) {
         set_detail(detail, cap, "shorter than the magic");
         return NKSNAP_TRUNCATED;
@@ -199,11 +201,13 @@ fail:
 
 NkSnapStatus nksnap_load_file(const char *path, NkSnapshot *out, char *detail, size_t cap) {
     memset(out, 0, sizeof *out);
+    if (detail && cap) detail[0] = '\0';
     FILE *f = fopen(path, "rb");
     if (!f) {
         set_detail(detail, cap, "cannot open %s", path);
         return NKSNAP_IO_ERROR;
     }
+    if (SR_GAME_RAM_MIB > 64) { fclose(f); return NKSNAP_MEMORY_PROFILE; }   /* not read at all */
     size_t used = 0, room = 1u << 16;
     uint8_t *buf = (uint8_t *)malloc(room);
     if (!buf) { fclose(f); return NKSNAP_NO_MEMORY; }
@@ -242,6 +246,7 @@ NkSnapStatus nksnap_write_file(const char *path, const CpuState *cpu, uint32_t e
                                const NkSnapBlock *blocks, uint32_t count,
                                char *detail, size_t cap) {
     if (detail && cap) detail[0] = '\0';
+    if (SR_GAME_RAM_MIB > 64) return NKSNAP_MEMORY_PROFILE;
     NkSnapStatus status = check_blocks(blocks, count, detail, cap);
     if (status != NKSNAP_OK) return status;
     FILE *f = fopen(path, "wb");

@@ -122,7 +122,7 @@ message and code, and puts both in the developer log.
 | `KEY_FILE_INVALID` | decrypt, player | The supplied key file is missing or invalid. |
 | `KEY_REQUIRED` | decrypt, player | The file needs a key the built-in table does not carry; `nk_decrypt` names the entry. |
 | `MALFORMED_INPUT` | decrypt, player | The encrypted container is malformed. |
-| `OUTPUT_EXISTS` | decrypt, player | A file is already where the decrypted copy would go. |
+| `OUTPUT_EXISTS` | decrypt, player | A file is already where the decrypted copy or its `.source` record would go. |
 | `PSAR_FONT_CACHE_CONFLICT` | decrypt, player | A slot of the existing cache contains different bytes. Check existing imports before retrying. |
 | `PSAR_FONT_CACHE_DAMAGED` | decrypt, player | The existing cache is damaged: its list is malformed, a listed font is missing or does not match the list, or a font's name in the cache is a folder, a link or a file of an impossible size. Nothing was changed. Remove the imported fonts, then retry. |
 | `PSAR_FONT_CACHE_UNREADABLE` | decrypt, player | A file of the existing cache is there but could not be read. Nothing was changed; try again. |
