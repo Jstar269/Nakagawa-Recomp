@@ -1297,14 +1297,38 @@ static void test_cover_retries(void) {
     lb_finish(&srv);
     options.now += 7 * day;
     assert(!ASK(false) && cached);
-    for (size_t n = 12; ; n = 0) {
-        FILE *damaged = nk_fopen_utf8(path, "wb");
-        assert(damaged && fwrite(png, 1, n, damaged) == n && fclose(damaged) == 0);
+    /* Only the picture that was downloaded, byte for byte, is ever replaced. One with its first
+       byte changed, one cut off and another whole picture may each be the person's. The launcher's
+       frame shows it and doesn't read it: it still asks for the weekly check, and the worker
+       answers it without a request. A refresh keeps the picture too, and it comes back once the
+       person deletes it. An empty file is no picture. */
+    static unsigned char changed[ROUTE_PNG_SIZE];
+    memcpy(changed, png, sizeof(png));
+    changed[0] ^= 0x01u;
+    const struct { const unsigned char *bytes; size_t size; } kept[] = {
+        {changed, sizeof(changed)}, {png, 12u}, {own, sizeof(own)}};
+    for (size_t i = 0; i < sizeof(kept) / sizeof(kept[0]); i++) {
+        write_picture(path, kept[i].bytes, kept[i].size);
+        assert(!ASK(false) && cached);              /* the preferred cover was found before */
+        assert(nk_remove_utf8(record) == 0);
+        assert(ASK(false) && cached && options.preferred_only);
+        lb_start(&srv, NULL, 0);
+        assert(FETCH() == NK_COVER_ART_OWN_PICTURE && srv.attempts == 0);
+        lb_finish(&srv);
+        assert(ASK(true) && cached);
+        lb_start(&srv, replies + 3, 1);
+        assert(FETCH() == NK_COVER_ART_OWN_PICTURE && srv.attempts == 1);
+        lb_finish(&srv);
+        assert(read_whole_file(path, got, sizeof(got), &size));
+        assert(size == kept[i].size && !memcmp(got, kept[i].bytes, size));
+        if (i % 2u) assert(nk_remove_utf8(path) == 0);
+        else write_picture(path, "", 0u);
         assert(ASK(false) && !cached);
         lb_start(&srv, replies + 3, 1);
-        assert(FETCH() == NK_COVER_ART_OK);
+        assert(FETCH() == NK_COVER_ART_OK && srv.attempts == 1);
         lb_finish(&srv);
-        if (!n) break;
+        assert(read_whole_file(path, got, sizeof(got), &size));
+        assert(size == sizeof(png) && !memcmp(got, png, size));
     }
     remove_picture(path);
     nk_disc_dat_free(&dat);

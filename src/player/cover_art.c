@@ -279,7 +279,9 @@ static bool write_file_atomic(const char *dest_path, const uint8_t *bytes, size_
 }
 
 /* Beside each picture the player downloaded, "<picture>.sha256" holds that picture's SHA-256.
-   A picture that doesn't match its record, or has none, may be the person's own. */
+   A picture that doesn't match its record, or has none, may be the person's own, whatever it
+   holds: one that no longer opens could be a download that was damaged or a file the person is
+   still writing. So only a picture that matches its record is ever replaced. */
 #define NK_COVER_ART_RECORD_SUFFIX ".sha256"
 
 static void digest_hex(NkSha256 *sha, char out[65]) {
@@ -313,18 +315,19 @@ static bool record_matches(const char *record_path, const char *digest) {
     return got == 64u && strcmp(recorded, digest) == 0;
 }
 
-/* A changed picture belongs to the player. Only repair a broken PNG when
-   the download left a digest beside it. Keep unknown formats and read errors. */
-static bool damaged_download(const char *path, const char *record) {
-    unsigned char *bytes = NULL;
-    size_t size = 0;
-    if (nk_platform_get_file_size(record) != 64 ||
-        nk_read_file_bounded(path, NK_COVER_ART_MAX_BYTES, &bytes, &size) != NK_READ_FILE_OK)
-        return false;
-    bool damaged = size && !memcmp(bytes, "\x89PNG\r\n\032\n", size < 8 ? size : 8) &&
-                   !nk_cover_art_validate_png(bytes, size, 0);
-    free(bytes);
-    return damaged;
+/* A picture is there, and it is not the one the record names. */
+static bool picture_not_recorded(const char *path, const NkCoverArtCacheLock *lock) {
+    char record_path[NK_MAX_PATH + 8], digest[65];
+    uint64_t size = 0u;
+    const bool locked = lock && lock->lock && lock->unlock;
+    snprintf(record_path, sizeof(record_path), "%s" NK_COVER_ART_RECORD_SUFFIX, path);
+    if (locked) lock->lock(lock->context);
+    const NkEntryKind there = nk_platform_inspect_entry(path, &size);
+    const bool other = there != NK_ENTRY_MISSING && !(there == NK_ENTRY_FILE && size == 0u) &&
+                       !(there == NK_ENTRY_FILE && file_digest(path, digest) &&
+                         record_matches(record_path, digest));
+    if (locked) lock->unlock(lock->context);
+    return other;
 }
 
 /* Puts a checked picture at dest_path, in place of nothing or of one the player downloaded.
@@ -356,7 +359,7 @@ static NkCoverArtStatus install_picture(const char *dest_path, const uint8_t *by
             if (!recorded) (void)write_file_atomic(record_path, (const uint8_t *)digest, 64u);
             return NK_COVER_ART_UNCHANGED;
         }
-        if (!recorded && !damaged_download(dest_path, record_path)) return NK_COVER_ART_OWN_PICTURE;
+        if (!recorded) return NK_COVER_ART_OWN_PICTURE;
     }
     (void)nk_remove_utf8(record_path);
     if (!write_file_atomic(dest_path, bytes, size)) {
@@ -504,16 +507,14 @@ bool nk_cover_art_needs_download(const char *root, const char *sha1, bool refres
     char path[NK_MAX_PATH], record[NK_MAX_PATH + 8];
     *cached = false;
     if (!nk_cover_art_cache_path(root, sha1, path, sizeof(path))) return false;
-    char sidecar[NK_MAX_PATH + 8], digest[65];
-    snprintf(sidecar, sizeof sidecar, "%s" NK_COVER_ART_RECORD_SUFFIX, path);
     *cached = nk_platform_get_file_size(path) > 0;
-    bool downloaded = *cached && file_digest(path, digest) && record_matches(sidecar, digest);
-    if (*cached && !downloaded && damaged_download(path, sidecar)) *cached = false;
     if (options) options->preferred_only = *cached && !refresh;
     if (refresh) return true;
     snprintf(record, sizeof(record), "%s.retry", path);
     int64_t checked = last_check(record, *cached);
-    if (*cached && (!downloaded || checked < 0)) return false;
+    if (*cached && checked < 0) return false;
+    snprintf(record, sizeof(record), "%s" NK_COVER_ART_RECORD_SUFFIX, path);
+    if (*cached && nk_platform_path_missing(record)) return false;
     if (!checked) return true;
     const int64_t now = options && options->now ? options->now : time(NULL);
     return now < checked || now - checked >= (*cached ? 7 : 1) * 86400;
@@ -634,13 +635,15 @@ NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *tr
     if (!nk_cover_art_cache_path(data_root, sha1_hex, dest_path, sizeof(dest_path))) {
         return NK_COVER_ART_NO_MATCH;
     }
+    const bool preferred_only = options && options->preferred_only;
+    /* Nothing could take this picture's place, so the site is not asked for its own one. */
+    if (preferred_only && picture_not_recorded(dest_path, cache_lock)) return NK_COVER_ART_OWN_PICTURE;
 
     const char *exact = nk_disc_dat_find_game_name(dat, sha1_hex, crc32_hex, 0u);
     /* A disc with one of its two hashes in the list is no unlisted copy: ask for nothing. */
     const bool half = !exact && nk_disc_dat_has_hash(dat, sha1_hex, crc32_hex);
     size_t count = half ? 0u : cover_names(dat, exact, disc_id, names);
     const int64_t now = options ? options->now : 0;
-    const bool preferred_only = options && options->preferred_only;
     if (preferred_only && count) count = 1;
     for (size_t i = 0; i < count; i++) {
         if (!nk_cover_art_boxart_url(names[i], url, sizeof(url))) continue;

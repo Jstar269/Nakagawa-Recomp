@@ -2943,7 +2943,9 @@ Covers are kept in `cache/cover-art` in the data folder, each as `<SHA-1 of the 
 downloads every cover again and replaces an old one only when a whole, undamaged picture has arrived, so a refresh
 without a connection loses nothing. **Performance mode** downloads no covers, so it holds a refresh back too. To use a
 picture of your own, save it as a PNG under that name: while the switch is on the player shows it, and it never replaces or deletes it. The `.png.sha256` file beside a downloaded cover is how the player tells the two
-apart. A cover from v0.0.4 has no such file, so it is treated as your own unless the download is still the same picture.
+apart: it replaces only a picture whose bytes still match that file, or an empty one. A picture that was changed
+or damaged no longer matches, so it stays. To download it again, delete it.
+A cover from v0.0.4 has no such file, so it is treated as your own unless the download is still the same picture.
 The developer log says what each cover's download gave.
 
 **Post-quantum key exchange.** Your system decides whether these HTTPS connections use a key exchange meant to
