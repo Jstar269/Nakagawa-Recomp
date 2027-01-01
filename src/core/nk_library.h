@@ -33,8 +33,8 @@ typedef struct {
     /* Set by nk_library_load when it returns NK_ERROR_NEWER_SCHEMA: the version
        the file on disk carries. 0 otherwise. */
     long newer_schema_version;
-    /* Why the file could not be read whole. nk_library_save then refuses, until a commit
-       or a load has read all of it. */
+    /* Why the file could not be read whole. nk_library_save then refuses, until a load has
+       read all of it, or a commit has read and saved it. */
     NkResult read_error;
     /* Games in the file with a path that this build has no room for. They are not in entries. */
     int left_out;

@@ -59756,6 +59756,47 @@ static void test_android_first_move(const char *root, const NkGameEntry *game) {
 }
 #endif
 
+/* A game with a path that is too long is left out of the library (#6398). The others still start,
+   and the first move takes the left-out game's old saves too. Failing before: no game started
+   until the move was done, with SAVES_NOT_MOVED. */
+static void memstick_first_move_with_a_long_path(const NkGameEntry *game, const char *root,
+                                                 const char *saves, const NkMemstickPaths *paths) {
+    char data[NK_MAX_PATH], library[NK_MAX_PATH + 16], json[2u * NK_MAX_PATH];
+    char file[NK_MAX_PATH + 160];
+    char own[NK_MAX_PATH + 32], retired[NK_MAX_PATH + 32], other[NK_MAX_PATH + 32];
+    MemstickOldFile old[3], left;
+    static NkLibrary loaded; /* too large for the stack (NK_MAX_GAMES) */
+    NkLaunchSession session;
+    assert(nk_platform_get_path(NK_PATH_DATA, data, sizeof(data)));
+    memstick_join(library, sizeof(library), data, "library.json");
+    assert(native_test_path_within(library, root) && nk_platform_path_missing(library));
+    snprintf(json, sizeof(json), "{\"schema_version\":1,\"games\":[{\"disc_id\":\"%s\"},"
+             "{\"disc_id\":\"TEST05555\",\"iso_path\":\"%0*d\"}]}", game->disc_id, NK_MAX_PATH, 0);
+    write_text_file(library, json);
+    assert(nk_library_load(&loaded, NULL) == NK_ERROR_PATH_TOO_LONG);
+    assert(loaded.count == 1 && loaded.left_out == 1);
+    for (int saved = 0; saved < 2; ++saved) {
+        memstick_restart_fresh(saves, game, own, retired, sizeof(own), old);
+        memstick_join(other, sizeof(other), saves, "TEST05555");
+        if (saved) memstick_old_file(&left, other, "PSP/SAVEDATA/TEST05555A/DATA.BIN", "left out");
+        else assert(nk_platform_remove_tree(saves, NULL));
+        memstick_stock_prepare(&session, game, root);
+        memstick_stock_steps(0u);
+        NkResult started = nk_launch_start(&session);
+        if (started != NK_OK) fprintf(stderr, "long path: %s\n", session.last_error);
+        assert(started == NK_OK);
+        memstick_restart_end(&session, paths);
+        memstick_assert_ready(saves);
+        if (!saved) continue;
+        memstick_join(file, sizeof(file), paths->stick, "PSP/SAVEDATA/TEST05555A/DATA.BIN");
+        assert(run_log_contains(file, "left out"));
+        memstick_old_files_unchanged(old, 3u);
+        memstick_old_files_unchanged(&left, 1u);
+    }
+    assert(nk_remove_utf8(library) == 0);
+    puts("PASS: first move with a game left out of the library");
+}
+
 static void test_memstick_stock_restart(const char *self) {
     native_test_create_root("memstick-stock-restart");
     native_test_isolate_user_data_roots();
@@ -59805,6 +59846,8 @@ static void test_memstick_stock_restart(const char *self) {
 #else
     note_case_left_out("a folder of the first move held open", "NK_PLAYER_STATE_TEST_SEAMS");
 #endif
+
+    memstick_first_move_with_a_long_path(&game, root, saves, &paths);
 
     /* A lock file that cannot be opened is the saves folder's failure, never another game. */
     memstick_restart_fresh(saves, &game, own, retired, sizeof(own), old);

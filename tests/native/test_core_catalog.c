@@ -679,6 +679,11 @@ static void test_library_incomplete_read(void) {
         assert(nk_library_save(&lib, path) != NK_OK);
         assert(library_read_text(path, after, sizeof(after)) > 0 && !strcmp(after, primary));
         assert(library_read_text(bak, after, sizeof(after)) > 0 && !strcmp(after, previous));
+        /* A commit that read the file but could not save it leaves lib without its games. */
+        library_fault = "replace";
+        assert(nk_library_commit_entry(&lib, &entry, path) != NK_OK && !library_fault);
+        assert(nk_library_save(&lib, path) != NK_OK);
+        assert(library_read_text(path, after, sizeof(after)) > 0 && !strcmp(after, primary));
         /* A commit reads the file again, so nothing is lost once it can be read.
          * Failing before: every change was refused until the next start. */
         assert(nk_library_commit_entry(&lib, &entry, path) == NK_OK && lib.count == 2);
