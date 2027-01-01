@@ -465,7 +465,17 @@ bool nk_platform_remove_empty_dir(const char *path) {
         (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
         return false;
     }
-    return RemoveDirectoryW(wpath) != 0;
+    /* POSIX rmdir doesn't ask for the folder's own permissions. */
+    const bool read_only = (attributes & FILE_ATTRIBUTE_READONLY) != 0;
+    if (read_only && !SetFileAttributesW(wpath, attributes & ~(DWORD)FILE_ATTRIBUTE_READONLY))
+        return false;
+    if (RemoveDirectoryW(wpath)) return true;
+    if (read_only) {
+        const DWORD error = GetLastError();
+        (void)SetFileAttributesW(wpath, attributes);
+        SetLastError(error);
+    }
+    return false;
 }
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)

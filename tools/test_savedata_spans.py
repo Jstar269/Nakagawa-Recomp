@@ -273,6 +273,8 @@ int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_c
     return 1;
 }
 void io_memstick_changed(void) {}
+/* These fixtures have no open guest files. */
+int io_memstick_has_writer(const char *folder) { (void)folder; return 0; }
 /* src/rt/hle.c supplies the guest clock and the console time zone for save times. */
 uint64_t sr_savedata_stamp_tick(void) { return 62135596800000000ull + 1000000000ull * 1000000ull; }
 int32_t sr_savedata_console_offset_minutes(void) { return 0; }
@@ -314,6 +316,14 @@ static void rz_free(void *p) {
 #define free(p)      rz_free((p))
 
 #include "savedata.c"
+
+/* These fixture clocks use whole seconds. */
+bool nk_platform_file_write_time(FILE *file, NkFileWriteTime *out) {
+    struct stat st;
+    if (fstat(fileno(file), &st) != 0) return false;
+    *out = (NkFileWriteTime){st.st_mtime, 0u};
+    return true;
+}
 
 #undef calloc
 #undef free

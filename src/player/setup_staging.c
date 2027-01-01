@@ -1302,6 +1302,90 @@ static bool stage_move_saves(const char *from, const char *to) {
            stage_rename_directory(old_stick, new_stick);
 }
 
+static bool stage_same_bytes(const char *first, const char *second) {
+    FILE *a = nk_fopen_utf8(first, "rb"), *b = nk_fopen_utf8(second, "rb");
+    bool same = a && b;
+    while (same) {
+        unsigned char left[16384], right[sizeof(left)];
+        const size_t got = fread(left, 1, sizeof(left), a);
+        same = got == fread(right, 1, sizeof(right), b) && memcmp(left, right, got) == 0 &&
+               !ferror(a) && !ferror(b);
+        if (got < sizeof(left)) break;
+    }
+    if (a) fclose(a);
+    if (b) fclose(b);
+    return same;
+}
+
+/* Whether every file in an old tree is in the new one too, with the same bytes. */
+typedef struct {
+    char from[PLAYER_STAGE_PATH_MAX], to[PLAYER_STAGE_PATH_MAX];
+    size_t from_root, from_used, to_used;
+    bool same;
+} StageCompare;
+
+static bool stage_compare_entry(const char *name, bool dir, void *ctx);
+
+static void stage_compare_folder(StageCompare *compare) {
+    size_t skipped = 0;
+    if (!nk_platform_list_dir_counted(compare->from, stage_compare_entry, compare, &skipped) || skipped)
+        compare->same = false;
+}
+
+static bool stage_compare_entry(const char *name, bool dir, void *ctx) {
+    StageCompare *compare = ctx;
+    const size_t from = compare->from_used, to = compare->to_used, length = strlen(name) + 1u;
+    if (dir && from == compare->from_root && strcmp(name, "memstick") == 0) return true;
+    if (length >= sizeof(compare->from) - from || length >= sizeof(compare->to) - to) {
+        compare->same = false;
+        return false;
+    }
+    compare->from[from] = compare->to[to] = '/';
+    memcpy(compare->from + from + 1u, name, length);
+    memcpy(compare->to + to + 1u, name, length);
+    compare->from_used += length;
+    compare->to_used += length;
+    if (dir) {
+        stage_compare_folder(compare);
+    } else if (strcmp(compare->from + compare->from_root + 1u, PLAYER_STAGE_RECORD_RELATIVE) != 0) {
+        uint64_t old_size, new_size;
+        if (nk_platform_inspect_entry(compare->from, &old_size) != NK_ENTRY_FILE ||
+            nk_platform_inspect_entry(compare->to, &new_size) != NK_ENTRY_FILE || old_size != new_size ||
+            !stage_same_bytes(compare->from, compare->to))
+            compare->same = false;
+    }
+    compare->from_used = from;
+    compare->to_used = to;
+    compare->from[from] = compare->to[to] = '\0';
+    return compare->same;
+}
+
+static bool stage_tree_has_nothing_else(const char *old_tree, const char *new_tree) {
+    StageCompare compare;
+    compare.from_root = compare.from_used = strlen(old_tree);
+    compare.to_used = strlen(new_tree);
+    if (compare.from_used >= sizeof(compare.from) || compare.to_used >= sizeof(compare.to)) return false;
+    strcpy(compare.from, old_tree);
+    strcpy(compare.to, new_tree);
+    compare.same = true;
+    stage_compare_folder(&compare);
+    return compare.same;
+}
+
+/* A disc image in the folder that setup replaces would move away from under the library (#6396). */
+static bool stage_image_is_inside(const char *tree, const char *iso_path) {
+    char image[PLAYER_STAGE_PATH_MAX], folder[PLAYER_STAGE_PATH_MAX];
+    if (!nk_platform_real_path(tree, folder, sizeof(folder)) ||
+        !nk_platform_real_path(iso_path, image, sizeof(image))) return false;
+    for (char *p = image; (p = strchr(p, nk_platform_path_separator())) != NULL; ++p) {
+        *p = '\0';
+        const bool inside = nk_platform_compare_file_names(folder, image) == 0;
+        *p = nk_platform_path_separator();
+        if (inside) return true;
+    }
+    return false;
+}
+
 /* Why what an earlier setup left stops this one: the path to the saves in it is over the system's
  * limit (#6040), so they can't be moved, or a program holds the folder. */
 static NkResult stage_leftover_blocks(const PlayerStageTitlePaths *paths, const char *in_use,
@@ -1330,6 +1414,26 @@ static bool stage_tree_discard(const char *tree) {
         nk_remove_utf8(record_path);
     }
     return player_stage_discard(tree);
+}
+
+/* The tree that games/<disc> replaced. It goes when games/<disc> has all its files. Anything else in
+ * it may be the player's own, a file they changed included, so then it stays as games/<disc>.kept-<n>
+ * (#6396) and `message` names that folder. */
+static bool stage_put_away(const PlayerStageTitlePaths *paths, char *message, size_t message_size) {
+    char kept[PLAYER_STAGE_PATH_MAX];
+    if (stage_tree_has_nothing_else(paths->retired_root, paths->final_root))
+        return stage_tree_discard(paths->retired_root);
+    for (unsigned n = 1; n < 1000u; ++n) {
+        const int written = snprintf(kept, sizeof(kept), "%s.kept-%u", paths->final_root, n);
+        if (written < 0 || (size_t)written >= sizeof(kept)) return false;
+        if (!nk_platform_path_missing(kept)) continue;
+        if (!stage_rename_directory(paths->retired_root, kept)) return false;
+        fprintf(stderr, "[STAGE] FILES_KEPT: %s\n", kept);
+        stage_title_message(message, message_size,
+            "The game's old folder has other files than the new one, so it was kept: %s", kept);
+        return true;
+    }
+    return false;
 }
 
 /* Ends a failed transaction: the unpromoted tree goes, the lock is released,
@@ -1504,7 +1608,8 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
             for (size_t i = 0; i < sizeof(leftovers) / sizeof(leftovers[0]); i++) {
                 if (!nk_platform_dir_exists(leftovers[i])) continue;
                 if (stage_move_saves(leftovers[i], paths.final_root)) {
-                    (void)stage_tree_discard(leftovers[i]);
+                    if (i == 0) (void)stage_tree_discard(leftovers[i]);
+                    else (void)stage_put_away(&paths, message, message_size);
                 } else if (stage_has_saves(paths.final_root)) {
                     fprintf(stderr, "[STAGE] SAVES_KEPT: %s has saves too and is kept\n",
                             leftovers[i]);
@@ -1522,6 +1627,12 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
             return NK_OK;
         }
         memset(summary, 0, sizeof(*summary));
+        if (stage_image_is_inside(paths.final_root, request->iso_path)) {
+            stage_title_message(message, message_size,
+                "[STAGE_PATH_BLOCKED] The disc image is in the folder that setup replaces. Move it to another folder, then add it again. %s",
+                paths.final_root);
+            return stage_title_fail(&lock, NULL, summary, NK_ERROR_ALREADY_EXISTS);
+        }
         replace_existing = true;
     } else if (nk_platform_file_exists(paths.final_root)) {
         stage_title_message(message, message_size, "%s",
@@ -1540,7 +1651,7 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
           !stage_tree_discard(paths.staging_root))) ||
         (nk_platform_dir_exists(paths.retired_root) &&
          (!stage_move_saves(paths.retired_root, paths.final_root) ||
-          !stage_tree_discard(paths.retired_root)))) {
+          !stage_put_away(&paths, message, message_size)))) {
         const NkResult blocked = stage_leftover_blocks(&paths,
             "[STAGE_CLEANUP_BLOCKED] An earlier setup of this game couldn't be removed. Close any program that uses the game's folder, then try again.",
             message, message_size);
@@ -1612,7 +1723,7 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
     }
     /* A replaced tree that cannot be removed now is removed by the next
      * staging of this title; the new tree is already complete and in place. */
-    if (replace_existing) (void)stage_tree_discard(paths.retired_root);
+    if (replace_existing) (void)stage_put_away(&paths, message, message_size);
 
     snprintf(prepared_root, prepared_root_size, "%s", paths.final_root);
     stage_lock_release(&lock);

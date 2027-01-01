@@ -2059,14 +2059,17 @@ static bool ach_queue_read(const char *path, uint8_t **out, size_t *out_size) {
 
 /* Renames a file this version cannot read beside itself, under the first free of
  * "<path>.unreadable", "<path>.unreadable.2" ... ".99", so its bytes are kept. */
-static bool ach_queue_set_aside(const char *path) {
+static bool ach_queue_set_aside(const char *path, NkAchQueueLoad *report) {
     char kept[NK_MAX_PATH];
     for (unsigned n = 1u; n <= 99u; n++) {
         const int length = n == 1u ? snprintf(kept, sizeof kept, "%s.unreadable", path)
                                    : snprintf(kept, sizeof kept, "%s.unreadable.%u", path, n);
         if (length <= 0 || (size_t)length >= sizeof kept) return false;
-        if (nk_platform_file_exists(kept)) continue;
-        return nk_rename_utf8(path, kept) == 0;
+        const int moved = nk_rename_noreplace_utf8(path, kept);
+        if (moved == 1) continue;
+        if (moved != 0) return false;
+        snprintf(report->kept_suffix, sizeof report->kept_suffix, "%s", kept + strlen(path));
+        return true;
     }
     return false;
 }
@@ -2098,7 +2101,7 @@ bool nk_ach_load_queue_file(NkAch *ach, const char *path, NkAchQueueLoad *out) {
     free(bytes);
     if (!ok) {
         report.unreadable = true;
-        report.kept_aside = ach_queue_set_aside(path);
+        report.kept_aside = ach_queue_set_aside(path, &report);
         if (!report.kept_aside) {
             ach_enter(ach);
             ach->queue_save_blocked = true;

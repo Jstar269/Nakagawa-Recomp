@@ -128,7 +128,9 @@ typedef enum {
  * again when it must. On success `prepared_root` receives the
  * promoted directory and `summary` the extracted counts (restored from the
  * staging record when the tree was reused). On failure `message` holds a
- * bracketed boundary code, a plain sentence, and what to do next. */
+ * bracketed boundary code, a plain sentence, and what to do next. On success it
+ * is empty, or names the folder that keeps a replaced tree with other files
+ * than the new one. */
 NkResult player_stage_title(const PlayerStageTitleRequest *request,
                             const PlayerStageCallbacks *callbacks,
                             PlayerStageSummary *summary,

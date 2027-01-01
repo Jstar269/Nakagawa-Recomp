@@ -331,7 +331,8 @@ bool nk_ach_replay_due(NkAch *ach, uint64_t now_ms);
 typedef struct NkAchQueueLoad {
     size_t loaded;      /* records now waiting */
     bool unreadable;    /* the file is not a queue this version reads */
-    bool kept_aside;    /* ... and it was renamed with the ".unreadable" ending */
+    bool kept_aside;    /* the file was renamed beside itself */
+    char kept_suffix[16]; /* the actual ending, up to ".unreadable.99" */
     bool save_blocked;  /* nk_ach_save_queue_file refuses for the rest of this run */
 } NkAchQueueLoad;
 bool nk_ach_load_queue_file(NkAch *ach, const char *path, NkAchQueueLoad *out);

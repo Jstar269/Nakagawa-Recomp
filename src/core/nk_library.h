@@ -33,6 +33,11 @@ typedef struct {
     /* Set by nk_library_load when it returns NK_ERROR_NEWER_SCHEMA: the version
        the file on disk carries. 0 otherwise. */
     long newer_schema_version;
+    /* Why the file could not be read whole. nk_library_save then refuses, until a load has
+       read all of it, or a commit has read and saved it. */
+    NkResult read_error;
+    /* Games in the file with a path that this build has no room for. They are not in entries. */
+    int left_out;
 } NkLibrary;
 
 /* Initialize an empty library struct */
@@ -45,7 +50,10 @@ void nk_library_init(NkLibrary *lib);
    newer file. NK_OK with no records is the library of a folder where neither the
    file nor its .bak exists. A file that cannot be read now, or a name the system
    cannot answer for (access refused, a link that leads nowhere), returns
-   NK_ERROR_IO with an empty library: missing and refused are two things. */
+   NK_ERROR_IO with an empty library: missing and refused are two things. A file
+   with a path that does not fit returns NK_ERROR_PATH_TOO_LONG (or
+   NK_ERROR_INVALID_EXECUTABLE) with its other games and left_out set; nothing is
+   written over it. */
 NkResult nk_library_load(NkLibrary *lib, const char *file_path);
 
 /* nk_library_load for a caller that deletes what the library does not name: NK_OK only when the
@@ -115,6 +123,8 @@ typedef struct {
     char was[NK_MAX_PATH];           /* the record's iso_path; with disc_id it names the record */
     char iso_path[NK_MAX_PATH];
     char prepared_root[NK_MAX_PATH];
+    char source_was[NK_MAX_PATH];
+    char source_image_path[NK_MAX_PATH];
 } NkLibraryMove;
 
 /* Give the records their new paths, and nothing else, in the file under the library lock, all in one

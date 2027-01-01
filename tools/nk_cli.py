@@ -2996,26 +2996,168 @@ def _replace_package_folder(source: Path, target: Path, *, sleeper=None,
         raise PackageBuildError(f"PACKAGE_FOLDER_LOCKED: {exc}") from exc
 
 
-def _restore_interrupted_swap(target_dir: Path, cache_dir: Path) -> Path | None:
-    """Put back the package an interrupted swap left aside, and return where it was.
+class _SwapUnclear(PackageBuildError):
+    """Nothing on the disk says which package an interrupted swap should leave."""
 
-    _swap_in_package_folder moves the old package to
-    ``cache_dir/previous-<target name>-<ns>`` before it moves the new one in. A
-    build stopped between the two renames (a cancel, a closed player, a Windows
-    lock that outlasted its retries and then the process) leaves no package in
-    place. The next build of that package puts its newest backup back before it
-    decides anything, so a stopped rebuild costs the user no package that played.
-    Every variant of a disc (the authentic package, an enhanced one, a code-hook
-    one) shares one cache folder, so only the backups named for this target are
-    looked at: another variant's package is never moved into this one's folder.
-    """
+
+_SWAP_REFUSED = "Nakagawa could not tell which package belongs to this build. Check the package and its input record."
+
+
+def _swap_note(target: Path, cache: Path) -> Path:
+    name = _swap_backup_prefix(target).removeprefix("previous-").removesuffix("-")
+    return cache / f"pending-{name}.json"
+
+
+def _swap_record(target: Path) -> dict | None:
+    # Both a PC package and an export have their own packages/ parent.
+    root, disc = target.parents[1], target.name[:9]
+    path = package_cache.local_title_input_identity_path(root, disc)
+    if package_cache.has_link(root, path):
+        raise PackageBuildError(_SWAP_REFUSED)
+    if not path.exists():
+        return None
+    # A damaged record names no package. The build writes a new one.
+    identity = package_cache.read_local_title_input_identity(root, disc)
+    return identity if identity is not None and identity["disc"]["id"] == disc else None
+
+
+def _swap_folder_id(folder: Path) -> str | None:
+    """A rename keeps the folder's file ID. A name alone cannot identify it."""
+    try:
+        info = folder.lstat()
+    except FileNotFoundError:
+        return None
+    if _is_link_entry(info) or not stat.S_ISDIR(info.st_mode) or not info.st_ino:
+        raise PackageBuildError(_SWAP_REFUSED)
+    return f"{info.st_dev}:{info.st_ino}"
+
+
+def _renames_keep_folder_ids(cache_dir: Path) -> bool:
+    """False on FAT and some network drives: a folder that moves gets a new file ID there."""
+    try:
+        probe = Path(tempfile.mkdtemp(prefix="probe-", dir=cache_dir))
+        folder, parent = probe / "folder", probe / "parent"
+        folder.mkdir()
+        parent.mkdir()
+        before = _swap_folder_id(folder)
+        moved = folder.replace(parent / "folder")
+        kept = before == _swap_folder_id(moved)
+        for empty in (moved, parent, probe):
+            empty.rmdir()
+        return kept
+    except (OSError, PackageBuildError):
+        return False
+
+
+def _record_digest(identity: dict | None) -> str | None:
+    return package_cache.title_input_identity_digest(identity) if identity is not None else None
+
+
+def _whole_package(folder: Path, target: Path, identity: dict | None) -> bool:
+    if identity is None or identity["disc"]["id"] != target.name[:9]:
+        return False
+    variant = target.parents[1].name if _is_android_export_package(target) else target.name
+    try:
+        valid, _ = package_cache.validate_package_cache(
+            folder, expected_title_identity=identity, require_authentic=len(variant) == 9)
+        if not valid or len(variant) == 9:
+            return valid
+        options = package_cache.read_bounded_json(folder / "package.json")["cache"]["codegen_options"]
+        ids = [options.get("enhancement_package_id")]
+        if "code_hook_package_id" in options:
+            ids.append(options["code_hook_package_id"])
+        return variant[9:] == "-enhanced-" + "+".join(ids)
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def _recover_recorded_swap(target: Path, note: Path) -> Path | None:
+    """Keep a complete pair or put back the exact pair this build moved aside."""
+    try:
+        swap = package_cache.read_bounded_json(note, max_bytes=4096)
+    except (OSError, ValueError) as exc:
+        raise _SwapUnclear(_SWAP_REFUSED) from exc
+    prefix = _swap_backup_prefix(target)
+
+    def matches(value: Any, pattern: str) -> bool:
+        return value is None or isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+    if (not isinstance(swap, dict) or set(swap) != {"backup", "old", "new", "old_record", "new_record"}
+            or not isinstance(swap["backup"], str)
+            or not re.fullmatch(re.escape(prefix) + r"[0-9]{1,20}", swap["backup"])
+            or swap["new"] is None
+            or not all(matches(swap[key], r"[0-9]+:[0-9]+") for key in ("old", "new"))
+            or not all(matches(swap[key], r"[0-9a-f]{64}") for key in ("old_record", "new_record"))
+            or swap["old"] == swap["new"]):
+        raise _SwapUnclear(_SWAP_REFUSED)
+    backup = note.parent / swap["backup"]
+    current = _swap_folder_id(target)
+    saved = _swap_folder_id(backup)
+    record = _swap_record(target)
+    digest = _record_digest(record)
+    if (current is not None and current not in (swap["old"], swap["new"])
+            or saved is not None and saved != swap["old"]
+            or digest not in (swap["old_record"], swap["new_record"])):
+        raise _SwapUnclear(_SWAP_REFUSED)
+    if (current == swap["new"] and digest == swap["new_record"]
+            and _whole_package(target, target, record)):
+        # A stop after the record write left a complete new pair. Leave any backup alone.
+        note.unlink()
+        return None
+    if current == swap["old"] and saved is None:
+        # Before the first rename, or after putting the old pair back.
+        if digest != swap["old_record"]:
+            raise _SwapUnclear(_SWAP_REFUSED)
+        note.unlink()
+        return None
+    if saved != swap["old"]:
+        raise _SwapUnclear(_SWAP_REFUSED)
+    if saved is not None:
+        try:
+            manifest = backup / "package.json"
+            if _is_link(manifest) or not manifest.is_file():
+                raise _SwapUnclear(_SWAP_REFUSED)
+            old = package_cache.validate_title_input_identity(
+                package_cache.read_bounded_json(manifest)["title_input_identity"])
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise _SwapUnclear(_SWAP_REFUSED) from exc
+        if _record_digest(old) != swap["old_record"] or not _whole_package(backup, target, old):
+            raise _SwapUnclear(_SWAP_REFUSED)
+    elif digest != swap["old_record"]:
+        raise _SwapUnclear(_SWAP_REFUSED)
+    if current is not None:
+        # Keep the interrupted copy out of the legacy backup search.
+        aside = backup.with_name(backup.name.replace("previous-", "uncommitted-", 1))
+        if _swap_folder_id(aside) is not None:
+            raise _SwapUnclear(_SWAP_REFUSED)
+        _replace_package_folder(target, aside)
+    if saved is not None:
+        if digest != swap["old_record"]:
+            package_cache.write_local_title_input_identity(target.parents[1], old)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _replace_package_folder(backup, target)
+    note.unlink()
+    return backup if saved is not None else None
+
+
+def _restore_interrupted_swap(target_dir: Path, cache_dir: Path) -> Path | None:
+    """Recover a recorded swap, or check the backups left by older builds."""
+    note = _swap_note(target_dir, cache_dir)
+    if _is_link(note):
+        raise PackageBuildError(_SWAP_REFUSED)
+    if note.exists():
+        try:
+            return _recover_recorded_swap(target_dir, note)
+        except _SwapUnclear:
+            # Only the note goes. This build makes a new pair, so it must not stop here for good.
+            note.unlink()
     if target_dir.exists() or target_dir.is_symlink() or not cache_dir.is_dir():
         return None
     prefix = _swap_backup_prefix(target_dir)
     try:
         backups = []
         for path in cache_dir.iterdir():
-            if not path.name.startswith(prefix) or not path.name[len(prefix):].isdigit():
+            if not path.name.startswith(prefix) or not re.fullmatch(r"[0-9]+", path.name[len(prefix):]):
                 continue
             try:
                 details = path.lstat()
@@ -3030,7 +3172,11 @@ def _restore_interrupted_swap(target_dir: Path, cache_dir: Path) -> Path | None:
         ) from exc
     if not backups:
         return None
-    newest = max(backups, key=lambda path: int(path.name[len(prefix):]))
+    record = _swap_record(target_dir)
+    whole = [path for path in backups if _whole_package(path, target_dir, record)]
+    if not whole:
+        return None  # They stay where they are, and this build makes a new package.
+    newest = max(whole, key=lambda path: int(path.name[len(prefix):]))
     # The backup was renamed out of target_dir's parent, so the two share a file system
     # and the rename back needs no copy; the parent itself may have been removed since.
     target_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -3050,7 +3196,8 @@ def _swap_backup_prefix(target_dir: Path) -> str:
     return f"previous-{target_dir.name}-"
 
 
-def _swap_in_package_folder(staging: Path, target_dir: Path, cache_dir: Path) -> Path | None:
+def _swap_in_package_folder(staging: Path, target_dir: Path, cache_dir: Path,
+                            *, backup_name: str | None = None) -> Path | None:
     """Move a verified staging folder into place and return the previous package.
 
     The previous package moves aside to a backup the caller removes once the new
@@ -3059,9 +3206,11 @@ def _swap_in_package_folder(staging: Path, target_dir: Path, cache_dir: Path) ->
     """
     if _is_link(target_dir):
         raise PackageBuildError("Existing package destination is a symlink; refusing to replace it.")
-    backup = (cache_dir / f"{_swap_backup_prefix(target_dir)}{time.time_ns()}"
-              if target_dir.exists() else None)
+    name = backup_name or f"{_swap_backup_prefix(target_dir)}{time.time_ns()}"
+    backup = cache_dir / name if target_dir.exists() else None
     if backup is not None:
+        if _swap_folder_id(backup) is not None:
+            raise PackageBuildError(_SWAP_REFUSED)
         _replace_package_folder(target_dir, backup)
     try:
         _replace_package_folder(staging, target_dir)
@@ -3083,7 +3232,21 @@ def _swap_in_recorded_package(staging: Path, target_dir: Path, cache_dir: Path,
     package in place. If putting it back fails too, the first error still reaches the caller
     and the backup stays for _restore_interrupted_swap.
     """
-    backup = _swap_in_package_folder(staging, target_dir, cache_dir)
+    note = _swap_note(target_dir, cache_dir)
+    if _is_link(note) or note.exists():
+        raise PackageBuildError(_SWAP_REFUSED)
+    name = f"{_swap_backup_prefix(target_dir)}{time.time_ns()}"
+    if _swap_folder_id(cache_dir / name) is not None:
+        raise PackageBuildError(_SWAP_REFUSED)
+    previous = _swap_record(target_dir)
+    noted = _renames_keep_folder_ids(cache_dir)
+    if noted:
+        package = package_cache.read_bounded_json(staging / "package.json")
+        swap = {"backup": name, "old": _swap_folder_id(target_dir), "new": _swap_folder_id(staging),
+                "old_record": _record_digest(previous),
+                "new_record": _record_digest(package.get("title_input_identity"))}
+        _write_private_file(note, package_cache.canonical_json(swap).encode("utf-8"))
+    backup = _swap_in_package_folder(staging, target_dir, cache_dir, backup_name=name)
     if record is not None:
         try:
             record()
@@ -3091,10 +3254,17 @@ def _swap_in_recorded_package(staging: Path, target_dir: Path, cache_dir: Path,
             # Only a committed package may be a recovery candidate. Both callers
             # remove staging in finally, including on a failed first installation.
             with contextlib.suppress(OSError, PackageBuildError):
-                _replace_package_folder(target_dir, staging)
-                if backup is not None:
-                    _replace_package_folder(backup, target_dir)
+                # A cancel can arrive just after the atomic record write.
+                if _swap_record(target_dir) == previous:
+                    _replace_package_folder(target_dir, staging)
+                    if backup is not None:
+                        _replace_package_folder(backup, target_dir)
+                    note.unlink(missing_ok=True)
             raise
+    if noted and (_swap_folder_id(target_dir) != swap["new"] or (
+            backup is not None and _swap_folder_id(backup) != swap["old"])):
+        raise PackageBuildError(_SWAP_REFUSED)
+    note.unlink(missing_ok=True)
     if backup is not None:
         shutil.rmtree(backup, ignore_errors=True)
 
@@ -6514,6 +6684,8 @@ def _bringup_import_failure(exc: Exception, checks: dict) -> tuple[str, list[int
         return "GUEST_MODULE_LOAD_ADDRESS_LAYOUT_UNAVAILABLE", [], detail
     if detail.startswith(("DISC_MODULE_", "DUPLICATE_DISC_MODULE_")):
         return "GUEST_MODULE_DISCOVERY_FAILED", [], detail
+    if detail == _PATH_TOO_LONG:
+        return "EXPERIMENTAL_IMPORT_FAILED", [], detail
 
     failure = "EXPERIMENTAL_IMPORT_FAILED"
     issues: list[int] = []
@@ -7087,6 +7259,11 @@ def _bringup_library_records(user_root: Path) -> list:
     return list(games) if isinstance(games, list) else []
 
 
+_PLAYER_PATH_LIMIT = 512  # NK_MAX_PATH: the player can't show a game with a longer path
+_PATH_TOO_LONG = ("The path to the disc image is too long for the library. "
+                  "Move the image to a shorter path and run this again.")
+
+
 def _write_bringup_library(user_root: Path, iso_path: Path, metadata, title_id: str,
                            selected: str, is_experimental: bool,
                            boot_executable: str = "",
@@ -7101,6 +7278,8 @@ def _write_bringup_library_locked(user_root: Path, iso_path: Path, metadata, tit
                                   boot_executable: str,
                                   digest: disc_verify.DiscDigest | None = None) -> None:
     library_path = user_root / "library.json"
+    if len(str(iso_path).encode("utf-8", "surrogatepass")) >= _PLAYER_PATH_LIMIT:
+        raise PackageBuildError(_PATH_TOO_LONG)
     games = []
     if library_path.exists():
         try:
@@ -8496,6 +8675,16 @@ def _bringup_prepare_import(st):
     if st.progress is not None:
         st.progress.start("prepare_import")
     started = time.perf_counter()
+    # Staging can write a card too. Identify the image before either writer runs.
+    try:
+        digest = disc_verify.hash_image(iso_path)
+    except disc_verify.DiscVerifyError as exc:
+        print(f"The disc image was not hashed [{exc.boundary_code}]: {exc}")
+        fail_stage(report, "prepare_import", "EXPERIMENTAL_IMPORT_FAILED", [],
+                   int((time.perf_counter() - started) * 1000))
+        _write_bringup_report(report, report_path)
+        print(_bringup_human_summary(report))
+        return 1
     # A disc whose data ships in archives gets its files from the player's
     # staging transaction (the one the setup wizard and `prepare` run), into
     # this bring-up's own user-data root; the launch below reads them there.
@@ -8627,13 +8816,6 @@ def _bringup_prepare_import(st):
                 decrypted_module_dir(user_root, metadata.disc_id),
             )
         library_executable = "EBOOT.BIN" if selected == "EBOOT.elf" else str(selected).upper()
-        # The whole image is hashed on add (the expansion, for a compressed image), so the
-        # library keeps a fan translation beside its retail disc and labels it.
-        try:
-            digest = disc_verify.hash_image(iso_path)
-        except disc_verify.DiscVerifyError as exc:
-            print(f"The disc image was not hashed [{exc.boundary_code}]: {exc}")
-            digest = None
         _write_bringup_library(
             user_root, iso_path, metadata, title_id, library_executable,
             is_experimental, str(preflight["selected_executable_source"]), digest,
