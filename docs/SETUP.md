@@ -1055,7 +1055,7 @@ The supported and tested core development environment is:
 - A current Vulkan SDK and Vulkan-capable GPU.
 
 PowerShell 7.6 is the current floor: it is the LTS line Microsoft supports until 2028-11-14,
-and Microsoft ends support for both 7.4 and 7.5 on 2026-11-10.
+and Microsoft ended support for both 7.4 and 7.5 on 2026-11-10.
 [Issue #337](https://github.com/Jstar269/nakagawa-recomp/issues/337) records the
 source inventory and the cross-version test evidence (every PowerShell-backed test passed on
 7.4, 7.5 and 7.6). Scripts treat empty and absent environment values alike. The doctor and each
