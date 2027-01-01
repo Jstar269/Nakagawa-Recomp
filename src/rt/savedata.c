@@ -3393,6 +3393,12 @@ static int stage_in_place(SdInstall *in) {
 }
 #endif
 
+#ifdef SR_HLE_THREAD_SELFTEST
+/* Test-only seam: what another player does to a staging folder just before it is held here. */
+static void (*s_test_stage_made)(void);
+void sr_savedata_test_stage_made(void (*act)(void)) { s_test_stage_made = act; }
+#endif
+
 /* Open and hold the folder `name` of the private folder. 0 when another running Nakagawa holds it. */
 static int stage_open(SdInstall *in, const char *name) {
     SavedataDir *d = &in->dir;
@@ -3401,6 +3407,9 @@ static int stage_open(SdInstall *in, const char *name) {
     if (!path_join(d->dir, sizeof(d->dir), in->home.dir, name)) return 0;
 #ifdef _WIN32
     BY_HANDLE_FILE_INFORMATION info = {0};
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (s_test_stage_made) s_test_stage_made();
+#endif
     /* Without FILE_SHARE_DELETE nobody else can move, replace or delete the folder meanwhile. */
     if (!sd_win_open(d, NULL, GENERIC_READ | DELETE, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
                      OPEN_EXISTING, FILE_SHARE_READ | FILE_SHARE_WRITE, &d->held, NULL))
@@ -3413,6 +3422,9 @@ static int stage_open(SdInstall *in, const char *name) {
     struct stat info = {0};
     d->root.fd = sr_cd__at_open_dir(in->home.root.fd, name);
     if (d->root.fd < 0) return 0;
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (s_test_stage_made) s_test_stage_made();
+#endif
     /* Some file systems have no flock. Without it another Nakagawa can only spoil the copy, not the result.
      * One that held the folder a moment ago can have removed it. */
     const int ok = !fstat(d->root.fd, &info) && (!flock(d->root.fd, LOCK_EX | LOCK_NB) || errno != EWOULDBLOCK) &&
@@ -3497,12 +3509,6 @@ static int stage_home(SavedataDir *home) {
     return home->open;
 }
 
-#ifdef SR_HLE_THREAD_SELFTEST
-/* Test-only seam: what another player does to a new staging folder before it is held here. */
-static void (*s_test_stage_made)(void);
-void sr_savedata_test_stage_made(void (*act)(void)) { s_test_stage_made = act; }
-#endif
-
 /* Make a staging folder under a name nobody can guess, then put its file ID in front. That rename also
  * shows, before any file is copied, whether this host can move a folder without replacing another. The
  * name keeps its length, because FAT can give a folder with a longer name another ID. */
@@ -3539,9 +3545,6 @@ static int stage_make(SdInstall *in) {
         (void)nk_platform_mkdir_exclusive_private(path);
 #else
         (void)mkdirat(in->home.root.fd, name, 0777);    /* the mode of every other save folder */
-#endif
-#ifdef SR_HLE_THREAD_SELFTEST
-        if (s_test_stage_made) s_test_stage_made();
 #endif
         in->staging = stage_open(in, name);
     }
