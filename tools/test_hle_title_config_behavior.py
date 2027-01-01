@@ -33,6 +33,10 @@ from makefile_text import read_makefile  # noqa: E402
 
 FIXTURE = ROOT / "assets" / "titles" / "synthetic.json"
 
+#: The limit of one build of the production HLE. It only ends a build that hangs: one took over 180 s on a busy
+#: computer, which looked like a fault in the change being tested (#6374).
+BUILD_SECONDS = 900
+
 #: Shapes the retired assists used to take; a manifest carrying any of them must fail.
 RETIRED_ASSIST_VALUES = {
     "display_bringup": {
@@ -173,7 +177,7 @@ def run_libfont_selftest(make: str, tmp_path: Path, manifest_path: Path,
     env["SR_MODULE_DIR"] = str(tmp_path / "modules")
     env["SR_TEST_GUEST_MODULE_LOAD"] = mode
     return subprocess.run(command, cwd=ROOT, capture_output=True, text=True,
-                          env=env, timeout=300)
+                          env=env, timeout=BUILD_SECONDS)
 
 
 class HleTitleConfigBehaviorTests(unittest.TestCase):
@@ -324,7 +328,7 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 env=env,
-                timeout=180,
+                timeout=BUILD_SECONDS,
             )
             # The same executable told to expect another count must fail by name: the
             # check compares the runtime's value, not the expectation with itself.
@@ -491,7 +495,7 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
             env["SR_MODULE_DIR"] = str(module_root)
             env["SR_TEST_GUEST_MODULE_LOAD"] = "success"
             built = subprocess.run(
-                command, cwd=ROOT, capture_output=True, text=True, env=env, timeout=180
+                command, cwd=ROOT, capture_output=True, text=True, env=env, timeout=BUILD_SECONDS
             )
             build_output = built.stdout + built.stderr
             self.assertEqual(built.returncode, 0, build_output)
@@ -589,7 +593,7 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
             env["SR_TEST_GUEST_MODULE_LOAD"] = "runtime-placement"
             env.pop("SR_REAL_MODULE_START", None)
             built = subprocess.run(
-                command, cwd=ROOT, capture_output=True, text=True, env=env, timeout=300
+                command, cwd=ROOT, capture_output=True, text=True, env=env, timeout=BUILD_SECONDS
             )
             output = built.stdout + built.stderr
             self.assertEqual(built.returncode, 0, output)
@@ -646,7 +650,7 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
                     "SR_HLE_DIAGNOSTICS": "1",
                     "SR_EXPECT_HLE_DIAGNOSTICS": "0",
                 },
-                timeout=180,
+                timeout=BUILD_SECONDS,
             )
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
@@ -692,7 +696,7 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 env=env,
-                timeout=180,
+                timeout=BUILD_SECONDS,
             )
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)

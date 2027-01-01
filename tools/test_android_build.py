@@ -27,6 +27,7 @@ from collections.abc import Iterable, Mapping
 import contextlib
 import functools
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -52,6 +53,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import android_test_runner as runner  # noqa: E402
+import ci_test_shards  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
 import stage_install  # noqa: E402
 from test_release_notes_download_checks import POWERSHELL_7, find_shell, shell_env  # noqa: E402
@@ -7579,6 +7581,28 @@ int main(int argc, char **argv) {
 """
 
 
+class MissingJdkSkipTests(unittest.TestCase):
+    """The self-hosted pool has no JDK, and its full runs pass only when each class says so as the list expects."""
+
+    def test_a_class_that_finds_no_jdk_says_so_in_the_words_the_pool_may_skip_for(self) -> None:
+        """Failing before: AndroidRunLogBoundTests named jni.h instead, which failed every full run on the pool,
+        while the runs on GitHub's machines, which have a JDK, stayed green (#6424)."""
+        which = shutil.which
+        said: list[tuple[str, str]] = []
+        with mock.patch.dict(os.environ), mock.patch.object(
+                shutil, "which", lambda name, *args, **more: None if name == "javac" else which(name, *args, **more)):
+            os.environ.pop("JAVA_HOME", None)
+            for name, case in list(globals().items()):
+                if (isinstance(case, type) and issubclass(case, unittest.TestCase) and "setUpClass" in vars(case)
+                        and "javac" in inspect.getsource(case.setUpClass)):
+                    with self.assertRaises(unittest.SkipTest, msg=name) as skipped:
+                        case.setUpClass()
+                    said.append((f"test_android_build.{name}", str(skipped.exception)))
+        self.assertIn("test_android_build.AndroidRunLogBoundTests", dict(said))
+        self.assertEqual(ci_test_shards.unexpected_skips(
+            said, ci_test_shards.load_weight_data().allowed_skips, job="python_tools", runner="self-hosted"), [])
+
+
 @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
 class AndroidRunLogBoundTests(unittest.TestCase):
     """A title's run log takes a bounded part of the disk (#3750): the output pump as shipped,
@@ -7590,7 +7614,9 @@ class AndroidRunLogBoundTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         home = os.environ.get("JAVA_HOME", "")
         javac = shutil.which("javac") or (shutil.which("javac", path=str(Path(home) / "bin")) if home else None)
-        headers = Path(javac).resolve().parents[1] / "include" if javac else Path()
+        if not javac:
+            raise unittest.SkipTest("a JDK (javac) is required")
+        headers = Path(javac).resolve().parents[1] / "include"
         if not (headers / "jni.h").is_file():
             raise unittest.SkipTest("the JDK's jni.h is required")
         scratch = tempfile.TemporaryDirectory(prefix="nk-run-log-")
