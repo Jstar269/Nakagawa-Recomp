@@ -702,6 +702,30 @@ static void w1_clip(GeMotionVtx *v, float x, float y) {
     set_clip(v, (x - 240.0f) / 240.0f, (136.0f - y) / 136.0f, 0.0f, 1.0f);
 }
 
+/* PSP-GE-EXACT-007 pc, square 4. Its first pixel lights at w = 11 (#5832). */
+static void cell_odd_w(void) {
+    Draw d = draw_any(3, 3, 6, 0);
+    d.p.viewport[0] = d.p.viewport[1] = 128.0f;
+    d.p.offset[0] = d.p.offset[1] = 1920.0f;
+    for (int i = 0; i < 3; i++)
+        set_clip(&d.v[i], ((i == 1 ? 37.75f : 34.5f) / 128 - 1) * 11,
+                 ((i == 2 ? 5.75f : 2.5f) / 128 - 1) * 11, 0, 11);
+    /* A stationary triangle is copied. Move it across the recorded square. */
+    Draw start = d;
+    for (int i = 0; i < 3; i++) {
+        start.v[i].clip[0] -= 0.125f;
+        d.v[i].clip[0] += 0.125f;
+    }
+    MotionTapFrame *a = frame(&start, 1), *b = frame(&d, 1);
+    MotionBuild *build = builder();
+    MotionBuiltVert out[3];
+    CHECK(plan(build, a, b) && motion_build_prim(build, 0, 0.5f, out, NULL) == MOTION_ITEM_BUILT &&
+          out[0].x == 34.5f && out[0].y == 2.5f, "w=11: first pixel lost");
+    motion_build_free(build);
+    motion_tap_frame_free(a);
+    motion_tap_frame_free(b);
+}
+
 static void cell_w1(void) {
     static const float tri[3][2] = { { 100.03f, 50.03f }, { 300.03f, 60.03f }, { 110.03f, 200.03f } };
     static const float want[3][2] = { { 100.0625f, 50.0625f }, { 300.0f, 60.0625f }, { 110.0625f, 200.0f } };
@@ -1753,6 +1777,7 @@ int main(void) {
     cell_morph();
     cell_tie();
     cell_w1();
+    cell_odd_w();
     cell_index_gate();
     cell_sprite();
     cell_fog();

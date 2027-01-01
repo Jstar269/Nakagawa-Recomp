@@ -351,8 +351,7 @@ static inline int ge_vtx_finite(const GeVtx *v) {
  *   - 2D drawn as transform-mode triangles through an orthographic projection. A PSP's matrix product and the
  *     texel it samples there are not in the record. Here about half of the whole-pixel corners fall a hair
  *     short, are cut to a sixteenth beside their pixel and take the texture with them: the same pixels are
- *     lit, but a 1:1 texture with linear filtering gets softer there (ge.c's sprites keep it exact).
- * The Vulkan vertex shader still uses the older reciprocal. */
+ *     lit, but a 1:1 texture with linear filtering gets softer there (ge.c's sprites keep it exact). */
 
 /* Does a sprite turn its texture by 90 degrees? It does when its first vertex is the top right or
  * the bottom left corner on the screen: u then runs down the sprite, from the first vertex's row to
@@ -663,13 +662,6 @@ static inline void ge_sprite_span(float a, float rwa, float b, float rwb, int pe
     }
 }
 
-/* #6088, PSP-GE-EXACT-008. The five fractional mappings favour the starting texel
- * at ties, 8 on 4 takes the higher one. A 20-bit reciprocal fits those samples but
- * can also move non-ties. Keep exact whole steps on the existing centre rule.
- * Vulkan adds less than the smallest nonzero distance to a tie. On very wide
- * sprites psp.frag can round that bias away (#6088). */
-typedef struct { int64_t delta, span, first; float bias; } GeSpriteStep;
-
 /* PSP-3000, ge-texel-edges (#6244). Only the filter in use matters.
  * Keep the ordinary sampler for smaller levels and blends between levels. */
 static inline int ge_picture_nearest(const GeState *g, int minify, float rho) {
@@ -690,33 +682,97 @@ static inline int ge_quarter(float x) { return 4 * x == floorf(4 * x); }
  * the picture's own edge, where the lower texel would be one outside it; that is not measured. */
 static inline int ge_quarter_corner(float x) { return ge_quarter(x) && (x == floorf(x) || 2 * x != floorf(2 * x)); }
 
-static inline GeSpriteStep ge_sprite_step(const GeState *g, const GeVtx *a, const GeVtx *b, int persp,
-                                         int width, int height, float left, float right, float top, float bottom,
-                                         int columns) {
-    const float x0 = columns ? a->x : a->y, x1 = columns ? b->x : b->y;
-    /* Transform mode already divided by q at the corners. Through mode needs
-     * the original coordinates before ge_sprite_span moves a fractional edge. */
-    const GeVtx *lo = x0 < x1 ? a : b, *hi = x0 < x1 ? b : a;
-    const float c0 = persp ? (columns ? left : top) : (columns ? lo->u : lo->v);
-    const float c1 = persp ? (columns ? right : bottom) : (columns ? hi->u : hi->v);
-    const int span = columns ? width : height;
-    if (!g->tex_enable || g->clear || width <= 0 || height <= 0 || c0 == c1 ||
-        (persp && (!ge_sprite_on_grid(a, b) || x0 != floorf(x0))) ||
-        fabsf(x1 - x0) != span || !ge_quarter_corner(x0) || !ge_quarter_corner(x1) ||
-        !ge_quarter(c0) || !ge_quarter(c1) || fabsf(c0) > 16777216.0f || fabsf(c1) > 16777216.0f)
-        return (GeSpriteStep){0};
-    const float rho = fmaxf(fabsf(right - left) / width, fabsf(bottom - top) / height);
-    if (!ge_picture_nearest(g, rho > 1, rho)) return (GeSpriteStep){0};
-    const float start = fminf(x0, x1);
-    const int64_t from = (int64_t)(4 * c0);
-    const int64_t delta = (int64_t)(4 * c1) - from;
-    const int64_t width4 = 4ll * span;
-    if (delta == width4 || delta == -width4) return (GeSpriteStep){0};
-    const int offset = (int)(4 * (ceilf(start - 0.5f) - start)) + 2;
-    const int lower = delta > 0 && delta % width4;
-    const float unit = x0 == floorf(x0) && !(from % 4) && !(delta % 4) ? 0.25f : 0.03125f;
-    const float bias = (lower ? -unit : unit) / span;
-    return (GeSpriteStep){4 * delta, 4 * width4, from * width4 + offset * delta - lower, bias};
+/* A sprite always runs across, then down. Swap the texture axes back at the sample.
+ * Keep the snapped corners and their own coordinates apart from the covered pixel edges. */
+typedef struct {
+    int first, end;
+    float lo, hi, from, to, left, right;
+} GeSpriteAxis;
+
+typedef struct { GeSpriteAxis x, y; int turned, grid; } GeSprite;
+
+static inline GeSpriteAxis ge_sprite_prepare_axis(float a, float ra, float b, float rb, float ca, float cb,
+                                                 int persp, int columns) {
+    GeSpriteAxis s;
+    ge_sprite_span(a, ra, b, rb, persp, columns, ca, cb, &s.first, &s.end, &s.left, &s.right);
+    s.lo = ge_corner_snap(a <= b ? a : b, !persp ? 1 : a <= b ? ra : rb);
+    s.hi = ge_corner_snap(a <= b ? b : a, !persp ? 1 : a <= b ? rb : ra);
+    s.from = a <= b ? ca : cb;
+    s.to = a <= b ? cb : ca;
+    return s;
+}
+
+static inline GeSprite ge_sprite_prepare(const GeVtx *a, const GeVtx *b, int persp) {
+    const int turn = ge_sprite_turned(a, b);
+    const float da = persp ? ge_vtx_corner_div(a) : 1, db = persp ? ge_vtx_corner_div(b) : 1;
+    return (GeSprite){
+        ge_sprite_prepare_axis(a->x, a->rw, b->x, b->rw, (turn ? a->v : a->u) / da, (turn ? b->v : b->u) / db, persp, 1),
+        ge_sprite_prepare_axis(a->y, a->rw, b->y, b->rw, (turn ? a->u : a->v) / da, (turn ? b->u : b->v) / db, persp, 0),
+        turn, !persp || ge_sprite_on_grid(a, b)
+    };
+}
+
+/* For a plain centre sample, keep the original through-mode ends even when
+ * the covered pixels start on a different grid. Transform mode uses ge_sprite_span. */
+static inline double ge_sprite_slope(GeSpriteAxis a, int persp) {
+    if (a.end <= a.first) return 0;
+    return persp ? ((double)a.right - a.left) / (a.end - a.first)
+                 : ((double)a.to - a.from) / (a.hi - a.lo);
+}
+
+static inline double ge_sprite_start(GeSpriteAxis a, int persp, double slope) {
+    return persp ? a.left + 0.5 * slope : a.from + (a.first + 0.5 - a.lo) * slope;
+}
+
+/* PSP-GE-EXACT-008 and ge-texel-edges (#6244). Decide for the whole picture.
+ * A half-pixel corner is unmeasured. Keep both axes on plain pixel centres. */
+static inline int ge_sprite_edges(const GeState *g, const GeSprite *s) {
+    const GeSpriteAxis x = s->x, y = s->y;
+    if (x.end <= x.first || y.end <= y.first ||
+        !ge_quarter_corner(x.lo) || !ge_quarter_corner(x.hi) ||
+        !ge_quarter_corner(y.lo) || !ge_quarter_corner(y.hi) ||
+        x.hi - x.lo != x.end - x.first || y.hi - y.lo != y.end - y.first ||
+        !ge_quarter(x.from) || !ge_quarter(x.to) || !ge_quarter(y.from) || !ge_quarter(y.to)) return 0;
+    const float rho = fmaxf(fabsf(x.to - x.from) / (x.hi - x.lo),
+                            fabsf(y.to - y.from) / (y.hi - y.lo));
+    return ge_picture_nearest(g, rho > 1, rho);
+}
+
+/* Pixel p samples floor((first + p * delta) / span), in whole texels for
+ * nearest edges and sixteenths for smoothing. Subtract one numerator unit
+ * for a rising fractional step at a nearest edge. Only the filter mix is
+ * measured for the new stretches (PSP-GE-EXACT-006). */
+typedef struct { int32_t first, delta, span, unit; } GeSpriteStep;
+
+static inline GeSpriteStep ge_sprite_step(GeSpriteAxis a, int edges) {
+    const float extent = a.hi - a.lo;
+    if (!(extent > 0 && extent <= 0x1p20f && fabsf(a.from) <= 0x1p24f && fabsf(a.to) <= 0x1p24f) ||
+        !ge_quarter(4 * a.from) || !ge_quarter(4 * a.to)) return (GeSpriteStep){0};
+    const int span = (int)(16 * extent), from = (int)(16 * a.from), delta = (int)(16 * a.to) - from;
+    const int offset = (int)(16 * ((float)a.first - a.lo)) + 8;
+    const int lower = edges && delta > 0 && delta % span;
+    /* Cancel the half-pixel factor where possible. Both ends of the linear
+     * run must fit in a signed shader word, even on a clipped picture. */
+    const int factor = ((span | offset) & 7) ? 1 : 8;
+    const int64_t first = ((int64_t)from * span + (int64_t)offset * delta) / factor - lower;
+    const int64_t step = (16ll / factor) * delta;
+    const int64_t last = first + step * (a.end - a.first - 1);
+    if (first < INT32_MIN || first > INT32_MAX || last < INT32_MIN || last > INT32_MAX ||
+        step < INT32_MIN || step > INT32_MAX) return (GeSpriteStep){0};
+    const int unit = edges ? 16 : 1;
+    return (GeSpriteStep){ (int32_t)first, (int32_t)step, span / factor * unit, unit };
+}
+
+static inline int ge_sprite_steps(const GeState *g, const GeSprite *s, int persp, GeSpriteStep step[2]) {
+    const GeSpriteAxis x = s->x, y = s->y;
+    if (!g->tex_enable || g->clear || x.end <= x.first || y.end <= y.first) return 0;
+    if (persp && (!s->grid || x.lo != floorf(x.lo) || y.lo != floorf(y.lo))) return 0;
+    if (fabsf(x.to - x.from) == x.hi - x.lo && fabsf(y.to - y.from) == y.hi - y.lo) return 0;
+    const int edges = ge_sprite_edges(g, s);
+    if (!edges && (persp || ge_tex_mip_active(g))) return 0;
+    step[0] = ge_sprite_step(x, edges);
+    step[1] = ge_sprite_step(y, edges);
+    return step[0].span && step[1].span;
 }
 
 /* PSP-GE-EXACT-008 (#6088). A through-mode triangle of a 2D picture, a turned or a skewed one too (#6244),

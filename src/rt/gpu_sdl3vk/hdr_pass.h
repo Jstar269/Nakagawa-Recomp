@@ -44,7 +44,7 @@ void hdr_encode(HdrPass *p, VkCommandBuffer cmd, VkImage dst, float nits, int re
 VkImage hdr_encoded(const HdrPass *p);
 #ifdef SR_VIDEOREC_SELFTEST
 extern VkFormat hdr_test_backing;
-enum { HDR_TEST_UNSUPPORTED = 1, HDR_TEST_WIDTH, HDR_TEST_HEIGHT, HDR_TEST_VK10 };
+enum { HDR_TEST_UNSUPPORTED = 1, HDR_TEST_WIDTH, HDR_TEST_HEIGHT, HDR_TEST_VK10, HDR_TEST_IMAGE, HDR_TEST_VIEW, HDR_TEST_BOTH };
 extern int hdr_test_limit;
 #endif
 

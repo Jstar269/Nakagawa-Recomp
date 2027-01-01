@@ -420,10 +420,23 @@ ivec2 to16(vec2 u, float least, bool sprite) {
 /* Is the primitive a sprite, for the place of its texels? v_plane[2].w: 0 a sprite, 1 a triangle, 2 one with whole-number planes. */
 bool from_sprite() { return need(NEED_SPRITE) && (!need(NEED_CUT | NEED_PLANES) || v_plane[2].w == 0u); }
 
+/* ge_sprite_step. Divide towards minus infinity, including for a negative coordinate. */
+int sprite16(uvec4 step, uint pixel) {
+    int n = int(step.x + (pixel - step.z) * step.y);
+    int d = int(step.w);
+    int at = n < 0 ? -1 - ((-1 - n) / d) : n / d;
+    return at * int(v_plane[2].y);
+}
+
 ivec2 texel_place(vec2 uv, int rscale) {
     bool one = !need(NEED_SPRITE | NEED_CUT);
     if (rscale == 1 && need(NEED_PLANES) && (one || v_plane[2].w == 2u)) return planes16();
     bool sprite = from_sprite();
+    if (rscale == 1 && sprite && v_plane[0].w != 0u) {
+        uvec2 pixel = uvec2(gl_FragCoord.xy);
+        ivec2 at = ivec2(sprite16(v_plane[0], pixel.x), sprite16(v_plane[1], pixel.y));
+        return v_plane[2].x != 0u ? at.yx : at;
+    }
     /* A sprite's nearest texel at the only level takes the wider band the sampler's path has. */
     float least = sprite && ((CFG_X >> 8) & (64 | 16384)) == 64 ? 1.0 / 16384.0 : k_exact_band;
     return to16(uv, least, sprite);
@@ -537,9 +550,10 @@ void main() {
             bool whole = !finer && !rtt_box && ((CFG_X >> 7) & 1) != 0 && tscale == 1 && (flags & 8388608) == 0;
             ivec2 at = ivec2(0);
             vec2 uv_raw = uv;
-            if (whole || !finer && !from_sprite()) {
+            bool stepped = !from_sprite() || (rscale == 1 && v_plane[0].w != 0u);
+            if (whole || !finer && stepped) {
                 at = texel_place(uv, rscale);
-                if (!from_sprite()) uv_raw = uv = vec2(at) / 16.0;
+                if (stepped) uv_raw = uv = vec2(at) / 16.0;
             }
             vec2 uv_ct = ct_snap(uv);   /* the coordinate the color test's exact texel takes */
             /* Both are computed and mix() picks one (#6291). With `?:` here NVIDIA's compiler (driver 621.47) reads a

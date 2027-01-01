@@ -7030,7 +7030,7 @@ static int s_sprite_subpixel_noted;   /* fill_sprite's once-per-run note */
  * less over the bar is the texel below it. */
 static float sprite_sample(GeSpriteStep step, double start, double dir, int p) {
     if (!step.span) return (float)(start + p * dir);
-    return (float)ge_line_floordiv(step.first + p * step.delta, step.span);
+    return (float)ge_line_floordiv(step.first + (int64_t)p * step.delta, step.span) * (step.unit / 16.0f);
 }
 
 static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
@@ -7058,29 +7058,8 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
         if (handled) { s_stat.gpuprim++; return; }
     }
 
-    /* From here on u is the coordinate that runs across the sprite and v the one that runs down it.
-     * A turned sprite (ge_sprite_turned) swaps the two; the sampling below swaps them back. */
-    const int turned = ge_sprite_turned(p0, p1);
-    Vtx turn[2];
-    if (turned) {
-        turn[0] = *p0; turn[0].u = p0->v; turn[0].v = p0->u;
-        turn[1] = *p1; turn[1].u = p1->v; turn[1].v = p1->u;
-        p0 = &turn[0]; p1 = &turn[1];
-    }
-
-    float u0=p0->u, v0=p0->v, u1=p1->u, v1=p1->v;
-    if (persp) {  /* UV stored over w; recover texel coords */
-        const float d0 = ge_vtx_corner_div(p0), d1 = ge_vtx_corner_div(p1);
-        u0 = p0->u / d0; v0 = p0->v / d0;
-        u1 = p1->u / d1; v1 = p1->v / d1;
-    }
-    /* A sprite covers the pixel centres inside its 28.4 corners and samples from them, in through
-     * and in transform mode (ge_sprite_span, #1300, #5832, #5938): the coordinates are those at the
-     * covered pixels' edges. The GPU hook takes the same rectangle. */
-    int xa, xb, ya, yb;
-    float u_left, u_right, v_top, v_bottom;
-    ge_sprite_span(p0->x, p0->rw, p1->x, p1->rw, persp, 1, u0, u1, &xa, &xb, &u_left, &u_right);
-    ge_sprite_span(p0->y, p0->rw, p1->y, p1->rw, persp, 0, v0, v1, &ya, &yb, &v_top, &v_bottom);
+    const GeSprite s = ge_sprite_prepare(p0, p1, persp);
+    const int turned = s.turned, xa = s.x.first, xb = s.x.end, ya = s.y.first, yb = s.y.end;
 
     if (ge.clear) {
         const int moved = ge.region_start != 0u;   /* each pixel moves (region_move) */
@@ -7131,12 +7110,14 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
      * endpoint each is, and likewise v (ge_sprite_span, above). */
     /* Round once at the sample. Rounding the start and step to float separately puts 20 - 19.5 * 20/30
      * just below 7 and drops a sixteenth of the filter weight (#6099). The PSP weights here are unmeasured. */
-    const double u_dir = xb > xa ? ((double)u_right - u_left) / (xb - xa) : 0.0;
-    const double v_dir = yb > ya ? ((double)v_bottom - v_top) / (yb - ya) : 0.0;
-    const GeSpriteStep us = ge_sprite_step(&ge, p0, p1, persp, xb-xa, yb-ya, u_left, u_right, v_top, v_bottom, 1);
-    const GeSpriteStep vs = ge_sprite_step(&ge, p0, p1, persp, xb-xa, yb-ya, u_left, u_right, v_top, v_bottom, 0);
-    const double u_start = u_left + 0.5 * u_dir;
-    const double v_start = v_top + 0.5 * v_dir;
+    const double u_dir = ge_sprite_slope(s.x, persp);
+    const double v_dir = ge_sprite_slope(s.y, persp);
+    GeSpriteStep step[2];
+    const int stepped = ge_sprite_steps(&ge, &s, persp, step);
+    const GeSpriteStep us = stepped ? step[0] : (GeSpriteStep){0};
+    const GeSpriteStep vs = stepped ? step[1] : (GeSpriteStep){0};
+    const double u_start = ge_sprite_start(s.x, persp, u_dir);
+    const double v_start = ge_sprite_start(s.y, persp, v_dir);
     float rho2 = tex_footprint_rho2((float)u_dir, 0.0f, 0.0f, (float)v_dir);
     int spr_auto16 = ge_tex_mip_active(&ge) ? ge_lod_log16(sqrtf(rho2)) : 0;
     /* The slope mode's 1/w: 1 in through mode; a transform-mode sprite takes its second

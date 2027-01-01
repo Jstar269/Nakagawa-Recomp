@@ -16528,13 +16528,19 @@ class GeRasterProbeTests(unittest.TestCase):
         self.assertIn("    if (!coherence_run_clear_masks()) ok = 0;\n", inc)
         self.assertIn('if (strcmp(only, "clear-masks") == 0) return coherence_run_clear_masks();', inc)
         bodies = {}
-        for name in ("gr_vk_draw", "coherence_run_psp_raster"):
+        for name in ("gr_vk_draw", "coherence_run_psp_raster", "psp_raster_windows"):
             body = inc[inc.index(f"static int {name}("):]
             bodies[name] = body[:body.index("\n}\n")]
         for term in ("fallback_prims", "gegpu_sync_guest_fb(&desc)", "ge_set_gpu_hooks(gpu ? &k_hooks : NULL);",
                      "const int done = ge_run_list(list, 0) == 0;", "return done;"):
             self.assertIn(term, bodies["gr_vk_draw"])
-        raster = bodies["coherence_run_psp_raster"]
+        modes = bodies["coherence_run_psp_raster"]
+        self.assertRegex(modes, r"(?s)s_exact_blend = -1;.*ordinary = psp_raster_windows\(0\);"
+                                r".*s_exact_blend = 1;.*exact = psp_raster_windows\(1\);"
+                                r".*s_exact_blend = saved;.*return ordinary && exact;")
+        raster = bodies["psp_raster_windows"]
+        self.assertIn("!forced && !blend_exact() && ref_ok && on_gpu && s_tmpl.key.blend_on", raster)
+        self.assertIn("!alpha && delta <= PARITY_FF_BOUND", raster)
         for term in ("gr_digest(ref) == s_gr_psp[k].psp", "gr_digest(px) == s_gr_psp[k].psp",
                      "sync == GEGPU_SYNC_OK && fell == 0u", "if (ref_ok && on_gpu && matches) continue;",
                      "if (s_scale != 1 &&", "gr_vk_blend_order()"):

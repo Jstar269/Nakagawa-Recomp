@@ -1495,8 +1495,10 @@ One console is one data point; see §11. Nothing here closes issue #70
     the sixteen logic operations, and transform-mode triangles and sprites.
 
   The Vulkan backend runs the same cells: `gpu_coherence_selftest --case psp-raster` checks all 189 windows
-  at 1x against the PSP digests in `s_gr_psp`. It requires list completion, GPU readback, no software fallback
-  and exact matches from both renderers. That includes the former 20 rounding cases and the 23 former fallbacks
+  at 1x against the PSP digests in `s_gr_psp`. Both runs require list completion, GPU readback, no software fallback
+  and an exact software match. The ordinary run reports each 8888 fixed-function blend difference and allows
+  up to two steps per RGB channel. The forced exact run requires every GPU window to match too.
+  That includes the former 20 rounding cases and the 23 former fallbacks
   (points, two depth tests with stencil, `lo-*`, `msk-8888`, `msk-565` and `clr-ca-msk`). At 2x, 3x and 4x it
   checks 172 windows after readback to guest pixels. It leaves the nine triangles and eight wrap cases at 1x
   because the sample can move across an edge or to another texel. These are comparisons with the same PSP
@@ -1950,7 +1952,7 @@ One console is one data point; see §11. Nothing here closes issue #70
     With the integer products in the shader all must agree, 242 pipeline min/max combinations among them.
     With the pipeline's own blend, 582 shader combinations must agree and 386 pipeline ones stay within two
     steps per channel. The matrix leaves stencil off. Authentic uses the integer products on a card with
-    ordered destination reads (`blend_exact` in `ge_gpu.c`). Enhanced, and a card without them, use the pipeline.
+    ordered destination reads (`blend_exact` in `ge_gpu.c`). A timing package, Enhanced mode or a card without them uses the pipeline.
     Blends with a fixed stencil write can use the pipeline too.
     Texture functions use integers in Authentic and at 1x. Enhanced above 1x keeps fractional colour
     steps except where a colour test or partial mask needs integers.
@@ -3246,8 +3248,8 @@ One console is one data point; see §11. Nothing here closes issue #70
   `ge-cpu-profile-validate-selftest` matches the two PSP digests `persp0` and `persp1` and all 64 `pc` squares
   (odd w from 3 to 129). It matches the published model for `pw-16`, `pw-64`, `pw-1000`, `pw-floor`, `pw-near`,
   `pu-neg`, `pu-8`, `pu-100`, `pu-narrow`, `pa-1` and `pa-3`. Only the probe operator compared the model
-  with those private pixels. At 1x, Vulkan takes the same table for textures in perspective. The vertex shader of the
-  GPU's own transform (`SR_GPU_TNL=1`) still uses an older reciprocal.
+  with those private pixels. At 1x, Vulkan takes the same table for textures in perspective. The optional vertex
+  shader (`SR_GPU_TNL=1`) uses it for corners and mapped depth and cuts both products.
 
 - **PSP-3000 run of `thread-costs` (2026-12-26), captured, not measured**: one PSP-3000, game context, one launch on
   boot 400 of `ba5ee0973e03` (case 286, `tests/fixtures/psp_oracle/probe_hle_issues.c`, #6092): 80 records and the

@@ -58,6 +58,9 @@ static int img_make(HdrPass *p, Img *im, VkFormat format, VkFormat view_format, 
     ii.tiling = VK_IMAGE_TILING_OPTIMAL;
     ii.usage = usage;
     /* A handle is stored only once its create succeeded: img_free destroys whatever is stored. */
+#ifdef SR_VIDEOREC_SELFTEST
+    if (ii.flags && hdr_test_limit == HDR_TEST_IMAGE) return 0;
+#endif
     VkImage image = VK_NULL_HANDLE;
     if (vkCreateImage(p->dev, &ii, NULL, &image) != VK_SUCCESS) return 0;
 #ifdef SR_VIDEOREC_SELFTEST
@@ -87,6 +90,10 @@ static int img_make(HdrPass *p, Img *im, VkFormat format, VkFormat view_format, 
     vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     vi.subresourceRange.levelCount = 1;
     vi.subresourceRange.layerCount = 1;
+#ifdef SR_VIDEOREC_SELFTEST
+    if ((ii.flags && hdr_test_limit == HDR_TEST_VIEW) ||
+        (im == &p->encoded && hdr_test_limit == HDR_TEST_BOTH)) return 0;
+#endif
     VkImageView view = VK_NULL_HANDLE;
     if (vkCreateImageView(p->dev, &vi, NULL, &view) != VK_SUCCESS) return 0;
     im->view = view;
@@ -214,6 +221,16 @@ static VkFormat encoded_format(HdrPass *p, VkFormat format, uint32_t w, uint32_t
     return format;
 }
 
+/* A driver can accept the format query but refuse the mutable image or its storage view. */
+static int encoded_make(HdrPass *p, VkFormat format) {
+    p->encoded_format = format;
+    if (img_make(p, &p->encoded, format, VK_FORMAT_R32_UINT, ENCODED_USAGE)) return 1;
+    if (format == VK_FORMAT_R32_UINT) return 0;
+    img_free(p, &p->encoded);
+    p->encoded_format = VK_FORMAT_R32_UINT;
+    return img_make(p, &p->encoded, VK_FORMAT_R32_UINT, VK_FORMAT_R32_UINT, ENCODED_USAGE);
+}
+
 int hdr_resize(HdrPass *p, uint32_t w, uint32_t h, VkFormat format) {
     format = encoded_format(p, format, w, h);
     if (p->picture.view && p->encoded.view && p->w == w && p->h == h &&
@@ -222,12 +239,11 @@ int hdr_resize(HdrPass *p, uint32_t w, uint32_t h, VkFormat format) {
     img_free(p, &p->encoded);
     p->w = w;
     p->h = h;
-    p->encoded_format = format;
     /* The picture takes every use a swapchain image has (SDL3VK_SWAP_IMAGE_USAGE), and the read. */
     if (!img_make(p, &p->picture, HDR_PICTURE_FORMAT, HDR_PICTURE_FORMAT,
                   VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                       VK_IMAGE_USAGE_STORAGE_BIT) ||
-        !img_make(p, &p->encoded, format, VK_FORMAT_R32_UINT, ENCODED_USAGE)) {
+        !encoded_make(p, format)) {
         img_free(p, &p->picture);
         img_free(p, &p->encoded);
         return 0;

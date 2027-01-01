@@ -922,7 +922,8 @@ class DstReadVariantTests(unittest.TestCase):
 
     # The default module, psp.frag built without SR_DST_INTERLOCK: a change meant for the variant
     # alone (an #ifdef) must not change it. A deliberate change to the default fragment stage
-    # updates this hash; the last ones are the PSP's reciprocal (PSP-GE-EXACT-009, #5832), the integer texture function (#2808), the sampler's own footprint from the interpolated coordinate (#6049), the
+    # updates this hash. The latest is the sprite step from snapped corners (#6244), then
+    # the PSP's reciprocal (PSP-GE-EXACT-009, #5832), the integer texture function (#2808), the sampler's own footprint from the interpolated coordinate (#6049), the
     # constants of a pipeline made for one draw state (#4076) and the texture filter in whole numbers from a view of the
     # texels as words (#6313), before them the coordinate picked by mix() (#6291), before it the nearest filter's edge
     # at large coordinates (PSP-GE-EXACT-006 edge-3), before it bilinear filtering in the PSP's two steps, each cut to
@@ -936,7 +937,7 @@ class DstReadVariantTests(unittest.TestCase):
     # bits 24-28), and first the palette lookup of an 8888 render target read as CLUT32
     # (#3216, u_pal in set 3); the module is the same with and without the variant's #ifdef
     # blocks in the source.
-    DEFAULT_FRAG_SPIRV_SHA256 = "892714d500a75d8929aceb8769f2a344513534939c5f4c582cea740c0cca54b9"
+    DEFAULT_FRAG_SPIRV_SHA256 = "5a2b2e2b2df4efc43550a0650773c205d75643afa0e6813b635d8dbce517ab4e"
 
     def manifest_entry(self, embedded: str) -> dict:
         manifest = shader_embed.load_manifest(shader_embed.MANIFEST)

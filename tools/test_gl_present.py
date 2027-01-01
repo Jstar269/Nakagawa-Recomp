@@ -615,6 +615,8 @@ enum { s_scale = 1, s_tscale = 1 };    /* what tri_uvq asks for: a picture at 1x
 static const GpuVert *const s_tvcpu = NULL;
 #define s_ge ge_state_ptr()
 @TRI_UVQ@
+@SPRITE_LEFT@
+@SPRITE_PLANES@
 #undef s_ge
 /* ge_gpu.c build_state's F_LODFRAG: an automatic or slope level of detail, chosen per fragment. */
 static int lod_per_fragment(const GeState *g) {
@@ -731,7 +733,7 @@ static int hook_tri(const GeVtx *a, const GeVtx *b, const GeVtx *c, int persp) {
     memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
     if (ge_state_ptr()->tex_enable && !ge_state_ptr()->clear) {
         GpuVert t[3] = { { v[2].x, v[2].y, { 0 } }, { v[0].x, v[0].y, { 0 } }, { v[1].x, v[1].y, { 0 } } };
-        tri_uvq(t, a, b, c, persp);
+        tri_uvq(t, a, b, c, persp, 0);
         for (int i = 0; i < 3; i++) memcpy(v[2].plane[i], t[i].plane, sizeof t[i].plane);
     }
     draw(v, 3, persp, 0);
@@ -740,13 +742,25 @@ static int hook_tri(const GeVtx *a, const GeVtx *b, const GeVtx *c, int persp) {
 static int hook_sprite(const GeVtx *p, const GeVtx *q, int persp) {
     GeVtx c[4];
     if (persp) return 0;                /* the cells draw through-mode sprites only */
+    const GeSprite s = ge_sprite_prepare(p, q, 0);
+    float x = s.x.lo, u = s.x.from;
+    sprite_left(&s, &x, &u);
     for (int i = 0; i < 4; i++) {
-        c[i] = *q;                      /* z, fog and colour are the second vertex's */
-        c[i].rw = 1.0f;
-        c[i].x = (i & 1) ? q->x : p->x; c[i].u = (i & 1) ? q->u : p->u;
-        c[i].y = (i & 2) ? q->y : p->y; c[i].v = (i & 2) ? q->v : p->v;
+        c[i] = *q;
+        c[i].rw = 1;
+        c[i].x = (i & 1) ? s.x.hi : x;
+        c[i].y = (i & 2) ? s.y.hi : s.y.lo;
+        const float across = (i & 1) ? s.x.to : u, down = (i & 2) ? s.y.to : s.y.from;
+        c[i].u = s.turned ? down : across;
+        c[i].v = s.turned ? across : down;
     }
-    const GlVert v[6] = { vert(&c[0], q), vert(&c[1], q), vert(&c[2], q), vert(&c[1], q), vert(&c[3], q), vert(&c[2], q) };
+    GlVert v[6] = { vert(&c[0], q), vert(&c[1], q), vert(&c[2], q), vert(&c[1], q), vert(&c[3], q), vert(&c[2], q) };
+    GpuVert planes[3] = {0};
+    sprite_planes(planes, &s, 0);
+    for (int i = 0; i < 3; i++) {
+        memcpy(v[2].plane[i], planes[i].plane, sizeof planes[i].plane);
+        memcpy(v[5].plane[i], planes[i].plane, sizeof planes[i].plane);
+    }
     draw(v, 6, 0, 1);
     return 1;
 }
@@ -1087,6 +1101,30 @@ static void all_cells(const char *api) {
     sprite(0, 0, 64, 64, ~0u, 10, 10, 266, 266, 0); sprite(3, 5, 61, 60, ~0u, 270, 10, 470, 200, 0);
     cell(api, "texture-linear-8888", 26u);
 
+    /* #6244, ge-texel-edges. The wider and reversed mappings check agreement only. */
+    begin(3); W(0x1E, 1); W(0xC9, 0x103); W(0xC7, 0); s_rng = 23u; put_texels();
+    sprite(255.25f, 0, 511.25f, 8, ~0u, 0, 0, 512, 8, 0);
+    sprite(0, 511.25f, 8, 255.25f, ~0u, 512, 8, 0, 16, 0);
+    sprite(510.5f, 0, 511.5f, 8, ~0u, 0, 16, 511, 24, 0);
+    sprite(426.25f, 0, 511.25f, 8, ~0u, 0, 24, 510, 32, 0);
+    sprite(0, 0, 8, 8, ~0u, 0, 32.5f, 12, 44.5f, 0);
+    sprite(254.75f, 0, 510.75f, 8, ~0u, 0, 48, 512, 56, 0);
+    sprite(255.75f, 0, 511.75f, 8, ~0u, 0, 56, 512, 64, 0);
+    cell(api, "sprite-edges-8888", 26u);
+    begin(3); W(0x1E, 1); W(0xC9, 0x103); W(0xC6, 0x101); s_rng = 24u; put_texels();
+    sprite(16, 0, 8, 8, ~0u, 0.25f, 0, 12.25f, 12, 0);
+    sprite(0, 8, 8, 16, ~0u, 12.25f, 12, 0.25f, 24, 0);
+    sprite(8, 0, 9, 8, ~0u, 0, 24, 511, 32, 0);
+    sprite(9, 0, 8, 8, ~0u, 0, 32, 511, 40, 0);
+    W(0xC7, 0);
+    sprite(4096, 0, 4097, 8, ~0u, 0, 40, 511, 48, 0);
+    cell(api, "sprite-weights-8888", 26u);
+    begin(3); W(0x1E, 1); W(0xC9, 0x103); s_rng = 25u; put_texels();
+    for (int i = 0; i < 4; i++)
+        V(i & 1 ? 16 : 8, i & 2 ? 16 : 8, ~0u, i & 1 ? 20.25f : 8.25f, i & 2 ? 20 : 8, 0);
+    prim(4, 4);
+    cell(api, "picture-edges-8888", 26u);
+
     begin(3); transform_mode(); s_rng = 18u; W(0x23, 1); W(0xDE, 1); model_tris(24);
     cell(api, "transform-gouraud-depth-8888", 27u);
     begin(3); transform_mode(); s_rng = 18u; W(0x23, 1); W(0xDE, 1); W(0xD6, 20000); W(0xD7, 60000); W(0x50, 0); model_tris(24);
@@ -1272,15 +1310,16 @@ GE_CELLS = frozenset(
      for name in ("coverage", "cull", "blend", "overlap", "logic", "stencil", "dither", "alpha-test",
                   "texture-nearest", "clear")]
     + ["edge-ties-8888", "colour-test-8888", "depth-test-8888", "texfunc3-8888", "texfunc4-8888",
+       "sprite-edges-8888", "sprite-weights-8888", "picture-edges-8888",
        "texture-linear-8888", "transform-fog-8888"]
     + list(GE_CELL_BOUNDS))
 
 
 def ge_harness_source() -> str:
-    """The GE harness with ge_gpu.c's own tri_lod_box and tri_uvq, so what is under test is the renderer's."""
+    """The GE harness with the renderer's triangle and sprite preparation."""
     gpu = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "ge_gpu.c").read_text(encoding="utf-8")
     harness = GE_SHADER_HARNESS
-    for name in ("tri_lod_box", "tri_uvq"):
+    for name in ("tri_lod_box", "tri_uvq", "sprite_left", "sprite_planes"):
         found = re.findall(rf"^static void {name}\(.*?^\}}\n", gpu, re.MULTILINE | re.DOTALL)
         if len(found) != 1:
             raise AssertionError(f"ge_gpu.c has {len(found)} definitions of {name}, not 1")

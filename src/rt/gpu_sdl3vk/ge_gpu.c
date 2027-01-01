@@ -383,7 +383,7 @@ typedef struct {
     uint32_t bufw;                         /* level 0's buffer width: compared on lookup with addr */
     TexMipKey mip;                         /* compared exactly on lookup, with key */
     uint32_t mip_bytes[7];                 /* source range of each level 1..mip.max_level */
-    uint64_t range_lo[8], range_hi[8];     /* canonical source ranges, level 0 first (#282) */
+    uint64_t range_lo[8 * 5], range_hi[8 * 5];  /* tex_level_ranges, level 0 first */
     int range_n;
     int content_valid;
     uint64_t gen;                          /* content generation: new on every decode-upload (glyph tiles are keyed on it) */
@@ -1000,14 +1000,46 @@ static void tex_source_range(uint32_t addr, uint32_t bytes, uint64_t *lo, uint64
     *hi = *lo + bytes;
 }
 
-/* Cache the canonical source range of level 0, then of each level 1..mip.max_level (#1373). */
+/* PSP-VRAM-MIRROR-001. A level can cross a 2 MiB view. In the reordered views
+ * bit 13 swaps the two 8 KiB halves and the other changes stay within a page.
+ * Keep whole 16 KiB blocks together and map each partial end a half at a time.
+ * At most five ranges per level (two ends and a middle). */
+static void tex_level_ranges(TexEnt *e, uint32_t addr, uint32_t bytes) {
+    if (!sr_vram_cpu_aperture(addr)) {
+        const int n = e->range_n++;
+        tex_source_range(addr, bytes, &e->range_lo[n], &e->range_hi[n]);
+        return;
+    }
+    addr = SR_PHYS(addr);
+    const uint32_t tail = GEGPU_VRAM_BYTES - (addr & (GEGPU_VRAM_BYTES - 1u));
+    if (bytes > SR_VRAM_CPU_END - addr || bytes >= tail + GEGPU_VRAM_BYTES) {
+        addr = SR_VRAM_CPU_BASE;
+        bytes = GEGPU_VRAM_BYTES;
+    }
+    while (bytes) {
+        uint32_t len = GEGPU_VRAM_BYTES - (addr & (GEGPU_VRAM_BYTES - 1u));
+        if (len > bytes) len = bytes;
+        const int n = e->range_n++;
+        const int reordered = (addr & 0x00200000u) != 0;
+        if (reordered && ((addr & 0x3fffu) || len < 0x4000u)) {
+            const uint32_t half = 0x2000u - (addr & 0x1fffu);
+            if (len > half) len = half;
+            e->range_lo[n] = tex_canonical(addr) & ~0xfffu;
+            e->range_hi[n] = (tex_canonical(addr + len - 1u) | 0xfffu) + 1u;
+        } else {
+            if (reordered) len &= ~0x3fffu;
+            tex_source_range(addr, len, &e->range_lo[n], &e->range_hi[n]);
+        }
+        addr += len;
+        bytes -= len;
+    }
+}
+
 static void tex_ent_set_ranges(TexEnt *e) {
-    int n = 0;
-    tex_source_range(e->addr, e->bytes, &e->range_lo[n], &e->range_hi[n]);
-    n++;
-    for (uint32_t l = 0; l < e->mip.max_level && l < 7u; l++, n++)
-        tex_source_range(e->mip.addr[l], e->mip_bytes[l], &e->range_lo[n], &e->range_hi[n]);
-    e->range_n = n;
+    e->range_n = 0;
+    tex_level_ranges(e, e->addr, e->bytes);
+    for (uint32_t l = 0; l < e->mip.max_level && l < 7u; l++)
+        tex_level_ranges(e, e->mip.addr[l], e->mip_bytes[l]);
 }
 
 static int tex_ent_overlaps(const TexEnt *e, uint64_t a0, uint64_t a1) {
@@ -2410,7 +2442,20 @@ static uint32_t vram_pages_build(uint32_t *page) {
 }
 
 /* A slot of s_tgts or s_deps was keyed, keyed anew or cleared. */
-static void vram_pages_update(void) { s_slots_used = vram_pages_build(s_vram_page); }
+static uint32_t s_depth_shared;   /* slots whose bytes another depth surface may own */
+static void vram_pages_update(void) {
+    s_slots_used = vram_pages_build(s_vram_page);
+    s_depth_shared = 0;
+    for (int i = 0; i < MAX_DEP; i++) {
+        const DepthEnt *d = &s_deps[i];
+        if (!d->used) continue;
+        for (int j = 0; j < i; j++) {
+            const DepthEnt *other = &s_deps[j];
+            if (other->used && d->first < other->end && other->first < d->end)
+                s_depth_shared |= (1u << i) | (1u << j);
+        }
+    }
+}
 
 #ifdef SR_GPU_COHERENCE_SELFTEST
 /* The table against every slot, at the call `where` names. */
@@ -4567,7 +4612,9 @@ static int psp_exact(int scale) { return !g_ace_on || scale <= 1; }
  * needs the pixel below for that, one overlapping primitive after another. Authentic does it where the card orders those reads
  * by itself. On any other card every overlap would cost a copy of the picture, for one or two steps of a colour. */
 static int s_exact_blend = -1;   /* -1: that rule. 0 or 1: a selftest's choice */
-static int blend_exact(void) { return s_exact_blend >= 0 ? s_exact_blend : !g_ace_on && s_dst_interlock; }
+static int blend_exact(void) {
+    return s_exact_blend >= 0 ? s_exact_blend : !g_ace_on && !g_timing_package_on && s_dst_interlock;
+}
 /* psp.frag's own texel reads (whole_index, ct_place) wrap at a power of two, as every side of a texture is. An image a
  * texture pack draws over part of a texture (s_tex_bound_cover) can have any side: such a draw keeps the sampler. */
 static int pc_tex_wraps(const PushPC *pc) {
@@ -7499,7 +7546,13 @@ static Target *target_acquire(void) {
 }
 
 /* Write older depth before colour or another depth surface takes these bytes. */
+#ifdef SR_GPU_COHERENCE_SELFTEST
+static unsigned s_depth_walks;
+#endif
 static int depth_before_span(uint32_t first, uint32_t bytes, const DepthEnt *own) {
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    if (own) s_depth_walks++;
+#endif
     if (s_nbatch && s_cur && s_cur->dep != own && depth_span_overlaps(s_cur->dep, first, bytes)) {
         for (uint32_t i = 0; i < s_nbatch; i++)
             if (batch_moves_depth(&s_batch[i])) {
@@ -7528,7 +7581,7 @@ static int colour_before_depth(uint32_t zba, uint32_t stride) {
         DepthEnt *d = &s_deps[i];
         if (!depth_matches(d, zba, stride, s_ge->fbfmt == 3u)) continue;
         const uint32_t lo = d->first - 0x04000000u, hi = d->end - 0x04000000u;
-        if (!depth_before_span(d->first, hi - lo, d)) return 0;
+        if ((s_depth_shared & (1u << i)) && !depth_before_span(d->first, hi - lo, d)) return 0;
         if (s_nbatch && s_cur && s_cur->fba < hi && lo < s_cur->fba + tgt_span_bytes(s_cur) &&
             !submit_pending()) return 0;
         for (int j = 0; j < MAX_TGT; j++)
@@ -13043,7 +13096,13 @@ static int hook_finite(const GeVtx *const *v, int n) {
 /* PSP-GE-RASTER-002 and -004: x at or past a stride belongs to a later row.
  * The images cannot alias those pixels. Only check coverage when the scissor
  * reaches such a column in a buffer the draw uses, including read-only depth. */
+#ifdef SR_GPU_COHERENCE_SELFTEST
+static unsigned s_spill_checks, s_spill_rows;
+#endif
 static inline int spill_column(void) {
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    s_spill_checks++;
+#endif
     const GeState *g = s_ge;
     if (g->fbw >= FB_W && g->zbw >= FB_W) return FB_W;
     const uint32_t fbw = g->fbw ? g->fbw : FB_W;
@@ -13069,11 +13128,26 @@ static int tri_spills(const GeVtx *a, const GeVtx *b, const GeVtx *c, int first)
         x[i] = (int64_t)ge_corner16(v[i]->x, v[i]->rw);
         y[i] = (int64_t)ge_corner16(v[i]->y, v[i]->rw);
     }
+    const int64_t centre = first * 16 + 8;
+    if (x[0] < centre && x[1] < centre && x[2] < centre) return 0;
+    int64_t top = y[0], bottom = y[0];
+    for (int i = 1; i < 3; i++) {
+        if (y[i] < top) top = y[i];
+        if (y[i] > bottom) bottom = y[i];
+    }
+    int start = s_ge->scis_y1 > 0 ? s_ge->scis_y1 : 0;
+    int end = s_ge->scis_y2 < FB_H ? s_ge->scis_y2 : FB_H - 1;
+    if (top > end * 16 + 8 || bottom <= start * 16 + 8) return 0;
+    if (top > start * 16 + 8) start = (int)((top + 7) / 16);
+    if (bottom <= end * 16 + 8) end = (int)((bottom - 9) / 16);
     const int64_t area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
     if (!area) return 0;
     if (area < 0 && s_ge->cull_enable && !s_ge->clear && !getenv("SR_NOCULL")) return 0;
     const int right = s_ge->scis_x2 < FB_W ? s_ge->scis_x2 : FB_W - 1;
-    for (int row = s_ge->scis_y1; row <= s_ge->scis_y2 && row < FB_H; row++) {
+    for (int row = start; row <= end; row++) {
+#ifdef SR_GPU_COHERENCE_SELFTEST
+        s_spill_rows++;
+#endif
         int64_t lo = first, hi = right;
         for (int i = 0; i < 3 && lo <= hi; i++) {
             const int j = (i + (area > 0 ? 1 : 2)) % 3;
@@ -13101,6 +13175,7 @@ static struct {
     uint32_t flushgen;
     const Target *target;
     Batch batch;
+    int spill;
 } s_tri_state;
 
 /* ---- a texture over the pixels the draw writes (#5780) -----------------------------------------
@@ -13691,9 +13766,10 @@ static int highlight_mask_partial(void) {
 
 /* Flat attributes come from the first vertex. Inside the triangle the signed 15-bit values
  * plus 15 fractional bits fit in a word, so the shader can do the plane arithmetic modulo 2^32. */
-static void tri_uvq(GpuVert *out, const GeVtx *a, const GeVtx *b, const GeVtx *c, int use_planes) {
+static void tri_uvq(GpuVert *out, const GeVtx *a, const GeVtx *b, const GeVtx *c, int persp, int scaled) {
     out[2].plane[3] = 1u;   /* cut to sixteenths, even in through mode */
     if (s_scale != 1 && !(s_tvcpu && s_tscale == 1)) return;   /* only a picture at 1x reads the planes (texel_place) */
+    const int use_planes = persp || (s_scale == 1 && !scaled && ge_picture_triangle(s_ge, a, b, c));
     if (!use_planes || !ge_uvq_measured(a, b, c, (float)s_ge->tex_w, (float)s_ge->tex_h)) return;
     const long long ax = (long long)(out[0].x * 16), ay = (long long)(out[0].y * 16);
     const long long bx = (long long)(out[1].x * 16), by = (long long)(out[1].y * 16);
@@ -13809,11 +13885,11 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     const int ctest_cause = !ctest_on ? -1 : s_wing_dst ? color_test_colour_inexact(vary, fog_varies, rw_varies)
                                                         : color_test_soft(vary, fog_varies, rw_varies);
     const int soft_ctest = ctest_cause >= 0;
-    int own = -1;
+    int own = -1, spill = FB_W;
     if (!soft_ctest && proj_reason < 0 && !s_wing_dst) {
         const int varying = A->highlight != C->highlight || B->highlight != C->highlight;
-        const int first = spill_column();
-        if (first < FB_W && tri_spills(A, B, C, first)) own = GEGPU_FALLBACK_WIDE_STRIDE;
+        spill = s_tri_state.valid && s_tri_state.serial == ge_state_serial() ? s_tri_state.spill : spill_column();
+        if (spill < FB_W && tri_spills(A, B, C, spill)) own = GEGPU_FALLBACK_WIDE_STRIDE;
         else own = varying && highlight_mask_partial() ? GEGPU_FALLBACK_WRITE_MASK : tri_own_forced(A, B, C, persp);
     }
     if (__builtin_expect(s_wing_dst != NULL, 0)) {
@@ -13837,6 +13913,7 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
         s_tri_state.flushgen = s_flushgen;
         s_tri_state.target = s_cur;
         s_tri_state.batch = b;
+        s_tri_state.spill = spill;
     }
     if (b.tsrc || b.tsnap) {   /* a render target bound directly */
         double lo, hi;
@@ -13882,8 +13959,7 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     }
     if (!projected && (((uint32_t)b.pc.cfg[0] >> 8) & F_TEX)) {
         const int scaled = ((uint32_t)b.pc.cfg[0] >> (8 + F_TSCALE_SHIFT)) & 7u;
-        const int planes = persp || (s_scale == 1 && !scaled && ge_picture_triangle(s_ge, A, B, C));
-        tri_uvq(&s_vcpu[first], A, B, C, planes);
+        tri_uvq(&s_vcpu[first], A, B, C, persp, scaled);
         if (s_tvcpu)
             for (uint32_t i = first; i < first + 3u; i++)
                 memcpy(s_tvcpu[i].plane, s_vcpu[i].plane, sizeof s_vcpu[i].plane);
@@ -14051,6 +14127,31 @@ static void put_sprite_vert(float x, float y, float z, float across, float down,
     put_vert(x, y, z, 1.0f, turned ? down : across, turned ? across : down, fog, r, g, b, a, highlight);
 }
 
+/* The extra column's centre is on the quad's edge. Keep the original slope. */
+static void sprite_left(const GeSprite *s, float *x, float *u) {
+    const float centre = (float)s->x.first + 0.5f;
+    if (s->x.end > s->x.first && *x > centre) {
+        *u -= (s->x.to - *u) * (*x - centre) / (s->x.hi - *x);
+        *x = centre;
+    }
+}
+
+/* A sprite has no triangle planes. Use the same slots for its two steps at 1x.
+ * put_vert leaves the denominator zero on the ordinary path. */
+static void sprite_planes(GpuVert *out, const GeSprite *s, int persp) {
+    GeSpriteStep step[2];
+    if (!ge_sprite_steps(s_ge, s, persp, step)) return;
+    for (int i = 0; i < 2; i++) {
+        uint32_t *plane = out[i].plane;
+        plane[0] = (uint32_t)step[i].first;
+        plane[1] = (uint32_t)step[i].delta;
+        plane[2] = (uint32_t)(i ? s->y.first : s->x.first);
+        plane[3] = (uint32_t)step[i].span;
+    }
+    out[2].plane[0] = (uint32_t)s->turned;
+    out[2].plane[1] = (uint32_t)step[0].unit;
+}
+
 static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     if (!s_ready) return 0;
     cpu_profile_hook_enter();
@@ -14058,36 +14159,9 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
       if (!hook_finite(vv, 2)) return cpu_profile_hook_leave(1); }
     Batch b;
     const TexPrim prim = { { p0, p1, NULL }, 2, persp };
-    /* As in ge.c's fill_sprite, from here on u is the coordinate that runs across the sprite and v
-     * the one that runs down it. A turned sprite (ge_sprite_turned) swaps the two. Every rule below
-     * (smart 2D, a 1:1 draw, texel alignment) treats its two axes alike, so only the glyph's texel
-     * rectangle, the edge range and the vertices swap them back. */
-    const int turned = ge_sprite_turned(p0, p1);
-    GeVtx turn[2];
-    if (turned) {
-        turn[0] = *p0; turn[0].u = p0->v; turn[0].v = p0->u;
-        turn[1] = *p1; turn[1].u = p1->v; turn[1].v = p1->u;
-        p0 = &turn[0]; p1 = &turn[1];
-    }
-    float u0 = p0->u, v0 = p0->v, u1 = p1->u, v1 = p1->v;
-    if (persp) {   /* stored over w; recover the texel coordinates */
-        const float d0 = ge_vtx_corner_div(p0), d1 = ge_vtx_corner_div(p1);
-        u0 = p0->u / d0; v0 = p0->v / d0;
-        u1 = p1->u / d1; v1 = p1->v / d1;
-    }
-    /* A sprite covers the pixel centres inside its 28.4 corners, with the coordinates at those
-     * pixels' edges, in either mode (ge_sprite_span, shared with ge.c, #1300, #5832, #5938). Above 1x its quad is that
-     * rectangle, also when a corner lies between two pixels (#5937): a quad on the corners themselves
-     * would leave its first pixel's top-left device sample, which the guest reads back, to what is
-     * below it. Only an edge matched by sprite_neighbours can reach out past this rectangle.
-     * At 1x a sprite with a corner off the pixel grid (frac) keeps its quad on the snapped corners,
-     * with their own coordinates: the pixel-centre, top-left coverage gives the same pixels. A transform-mode
-     * one with w 1 always uses the rectangle. On a shrinking axis ge_sprite_span adjusts
-     * the texture coordinates at its edges to keep the corner offset. */
-    int ixa, ixb, iya, iyb;
-    float ul, ur, vt, vbm;
-    ge_sprite_span(p0->x, p0->rw, p1->x, p1->rw, persp, 1, u0, u1, &ixa, &ixb, &ul, &ur);
-    ge_sprite_span(p0->y, p0->rw, p1->y, p1->rw, persp, 0, v0, v1, &iya, &iyb, &vt, &vbm);
+    const GeSprite s = ge_sprite_prepare(p0, p1, persp);
+    const int turned = s.turned, ixa = s.x.first, ixb = s.x.end, iya = s.y.first, iyb = s.y.end;
+    const float ul = s.x.left, ur = s.x.right, vt = s.y.left, vbm = s.y.right;
     if (__builtin_expect(s_wing_dst != NULL, 0)) {
         if (!wing_state(persp, 1, color_test_colour_inexact(0, 0, 0) >= 0 ? GEGPU_FALLBACK_COLOR_TEST : -1, &prim, &b)) return cpu_profile_hook_leave(1);
     } else {
@@ -14104,17 +14178,10 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         if (!begin_target()) return cpu_profile_hook_leave(target_failed_fallback());
     }
     const float xa = (float)ixa, xb = (float)ixb, ya = (float)iya, yb = (float)iyb;
-    const int xl = p0->x <= p1->x, yt = p0->y <= p1->y;   /* p0 on the left, on the top */
-    const float r0 = persp ? p0->rw : 1.0f, r1 = persp ? p1->rw : 1.0f;
-    const float x0 = ge_corner_snap(p0->x, r0), x1 = ge_corner_snap(p1->x, r1);
-    const float y0 = ge_corner_snap(p0->y, r0), y1 = ge_corner_snap(p1->y, r1);
-    float qx[2] = { xl ? x0 : x1, xl ? x1 : x0 }, qu[2] = { xl ? u0 : u1, xl ? u1 : u0 };
-    const float qy[2] = { yt ? y0 : y1, yt ? y1 : y0 }, qv[2] = { yt ? v0 : v1, yt ? v1 : v0 };
-    if (ixb > ixa && qx[0] > xa + 0.5f) {   /* the extra column: its centre is on the quad's edge */
-        qu[0] -= (qu[1] - qu[0]) * (qx[0] - (xa + 0.5f)) / (qx[1] - qx[0]);
-        qx[0] = xa + 0.5f;
-    }
-    const int frac = !(persp && ge_sprite_on_grid(p0, p1)) &&
+    float qx[2] = { s.x.lo, s.x.hi }, qu[2] = { s.x.from, s.x.to };
+    const float qy[2] = { s.y.lo, s.y.hi }, qv[2] = { s.y.from, s.y.to };
+    sprite_left(&s, &qx[0], &qu[0]);
+    const int frac = !(persp && s.grid) &&
                      (qx[0] != xa || qx[1] != xb || qy[0] != ya || qy[1] != yb);
     if (xb <= xa || yb <= ya) return cpu_profile_hook_leave(1);   /* no pixel centre inside: nothing drawn */
     const int corners = frac && s_scale == 1;                     /* the quad lies on the snapped corners */
@@ -14192,19 +14259,18 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         uv_edge_axis(ya, yb, va, vb, &s_uv_box[by], &s_uv_box[by + 2]);
     }
     if (corners) { ua = qu[0]; ub = qu[1]; va = qv[0]; vb = qv[1]; }
-    /* Off a texel border, as the PSP steps (#6088). An image with more texels than the guest's texture (a pack's, a
-     * scaled copy) has finer borders of its own, which this would cross. */
-    if (s_scale == 1 && !glyph_bound && !(((uint32_t)b.pc.cfg[0] >> (8 + F_TSCALE_SHIFT)) & 7u)) {
-        const float du = ge_sprite_step(s_ge, p0, p1, persp, ixb-ixa, iyb-iya, ul, ur, vt, vbm, 1).bias;
-        const float dv = ge_sprite_step(s_ge, p0, p1, persp, ixb-ixa, iyb-iya, ul, ur, vt, vbm, 0).bias;
-        ua += du; ub += du; va += dv; vb += dv;
-    }
     put_sprite_vert(sx0, sy0, z, ua, va, turned, fog, r, g, bb_, a, p1->highlight);
     put_sprite_vert(sx1, sy0, z, ub, va, turned, fog, r, g, bb_, a, p1->highlight);
     put_sprite_vert(sx0, sy1, z, ua, vb, turned, fog, r, g, bb_, a, p1->highlight);
     put_sprite_vert(sx1, sy0, z, ub, va, turned, fog, r, g, bb_, a, p1->highlight);
     put_sprite_vert(sx1, sy1, z, ub, vb, turned, fog, r, g, bb_, a, p1->highlight);
     put_sprite_vert(sx0, sy1, z, ua, vb, turned, fog, r, g, bb_, a, p1->highlight);
+    if (s_scale == 1 && !glyph_bound && !(((uint32_t)b.pc.cfg[0] >> (8 + F_TSCALE_SHIFT)) & 7u)) {
+        sprite_planes(&s_vcpu[first], &s, persp);
+        if (s_vcpu[first].plane[3])
+            for (int i = 0; i < 3; i++)
+                memcpy(s_vcpu[first + 3 + i].plane, s_vcpu[first + i].plane, sizeof s_vcpu[first].plane);
+    }
     memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
     if (s_tvcpu) {   /* the twin's vertices draw above 1x: its rectangle, alignment and range */
         float tua = ul, tub = ur, tva = vt, tvb = vbm, box[4];

@@ -1632,8 +1632,34 @@ static int coherence_stride_hooks(void) {
     ok &= hook_point(&a, 0) == 1;
     ok &= hook_line(&a, &b, 0) == 1;
     b.x = 256.25f;   /* no pixel centre past the stride */
+    s_spill_rows = 0;
     ok &= hook_tri(&a, &b, &c, 0) == 1;
+    if (s_spill_rows) {
+        fprintf(stderr, "wide-raster: visited %u rows short of the first centre\n", s_spill_rows);
+        ok = 0;
+    }
+    const unsigned checks = s_spill_checks;
+    b.x = 256.5f;   /* reaches the column only at its tip */
+    s_spill_rows = 0;
+    ok &= hook_tri(&a, &b, &c, 0) == 1;
+    if (s_spill_checks != checks) {
+        fprintf(stderr, "wide-raster: checked the same strides twice\n");
+        ok = 0;
+    }
+    if (s_spill_rows > 10) {
+        fprintf(stderr, "wide-raster: visited %u rows for a ten-row triangle\n", s_spill_rows);
+        ok = 0;
+    }
     b.x = 260;
+    a.y = b.y = FB_H;
+    c.y = FB_H + 10;
+    s_spill_rows = 0;
+    if (tri_spills(&a, &b, &c, 256) || s_spill_rows) {
+        fprintf(stderr, "wide-raster: visited %u rows below the scissor\n", s_spill_rows);
+        ok = 0;
+    }
+    a.y = b.y = 10;
+    c.y = 20;
     ok &= hook_tri(&a, &b, &c, 0) == 0;
     ok &= hook_point(&b, 0) == 0;
     ok &= hook_line(&a, &b, 0) == 0;
@@ -5696,14 +5722,21 @@ static int blend_parity_matrix(int exact) {
 static int coherence_run_blend_parity(void) {
     const int ace = g_ace_on, chosen = s_exact_blend;
     s_exact_blend = -1;
-    g_ace_on = 1;
-    const int enhanced = blend_exact();
-    g_ace_on = 0;
-    const int authentic = blend_exact();
+    const int timing = g_timing_package_on, interlock = s_dst_interlock;
+    int ok = 1;
+    for (int i = 0; i < 8; i++) {
+        g_ace_on = i & 1;
+        g_timing_package_on = (i >> 1) & 1;
+        s_dst_interlock = i >> 2;
+        if (blend_exact() != (i == 4)) {
+            fprintf(stderr, "blend-parity: wrong mode for Ace %d, timing %d, interlock %d\n",
+                    g_ace_on, g_timing_package_on, s_dst_interlock);
+            ok = 0;
+        }
+    }
     g_ace_on = ace;
-    int ok = !enhanced && authentic == s_dst_interlock;
-    if (!ok) fprintf(stderr, "gpu coherence selftest [blend-parity]: FAIL exact products in Enhanced %d, in Authentic %d with the "
-                             "interlock %d\n", enhanced, authentic, s_dst_interlock);
+    g_timing_package_on = timing;
+    s_dst_interlock = interlock;
     for (s_exact_blend = 0; s_exact_blend < 2 && ok; s_exact_blend++) {
         s_tmpl_ok = 0;
         ok = blend_parity_matrix(s_exact_blend);
@@ -20827,16 +20860,26 @@ static int coherence_run_exact_modes(void) {
     return ok;
 }
 
-/* #6099's four through sprites, plus a reversed vertical step. Red and green give u and v in sixteenths
+/* Scaled through sprites (#6099, #6244). Red and green give u and v in sixteenths
  * from the first texel centre. Blue mixes both axes and stays nonzero so two empty draws cannot pass.
  * PSP-GE-EXACT-006 measured the mix, not these coordinates. Compare the renderers only. */
 static int blx_scaled(uint32_t *out) {
-    static const struct { const char *name; int x, side, mip; RawSpriteVtx v[2]; } cases[] = {
-        { "scaled",       10, 30, 0, { {  0,  0,  10, 12, 0 }, { 20, 20,  40, 42, 0 } } },
-        { "swapped",      10, 30, 0, { {  0, 20,  40, 12, 0 }, { 20,  0,  10, 42, 0 } } },
-        { "reversed mip", 235, 30, 1, { { 20,  0, 235, 12, 0 }, {  0, 20, 265, 42, 0 } } },
-        { "fractional",   55, 14, 0, { { 12,  0, 55, 12.25f, 0 }, { 0, 12, 69, 26.25f, 0 } } },
-        { "reversed v",   10, 30, 0, { {  0, 20,  10, 12, 0 }, { 20,  0,  40, 42, 0 } } },
+    static const struct { const char *name; int x, width, height; uint32_t filter; RawSpriteVtx v[2]; } cases[] = {
+        { "scaled",       10, 30, 30, 0x101, { {  0,  0,  10, 12, 0 }, { 20, 20,  40, 42, 0 } } },
+        { "swapped",      10, 30, 30, 0x101, { {  0, 20,  40, 12, 0 }, { 20,  0,  10, 42, 0 } } },
+        { "reversed mip", 235, 30, 30, 0x107, { { 20,  0, 235, 12, 0 }, {  0, 20, 265, 42, 0 } } },
+        { "fractional",   55, 14, 14, 0x101, { { 12,  0, 55, 12.25f, 0 }, { 0, 12, 69, 26.25f, 0 } } },
+        { "quarter",       0, 12, 12, 0x101, { { 16, 0, 0.25f, 12, 0 }, { 8, 8, 12.25f, 24, 0 } } },
+        { "quarter turn",  0, 12, 12, 0x101, { { 0, 8, 12.25f, 12, 0 }, { 8, 16, 0.25f, 24, 0 } } },
+        { "double start",  0,  5, 5, 0x101, { { 9.015625f, 0, 0, 12, 0 }, { 0.984375f, 5, 5, 17, 0 } } },
+        { "high stretch",  0, 511, 1, 0x101, { { 4096, 0, 0, 12, 0 }, { 4097, 1, 511, 13, 0 } } },
+        { "stretch",       0,  511, 1, 0x101, { { 8, 0, 0, 12, 0 }, { 9, 1, 511, 13, 0 } } },
+        { "reverse",       0,  511, 1, 0x101, { { 9, 0, 0, 12, 0 }, { 8, 1, 511, 13, 0 } } },
+        { "reversed v",   10, 30, 30, 0x101, { {  0, 20,  10, 12, 0 }, { 20,  0,  40, 42, 0 } } },
+        { "wide",          0, 512, 1, 0, { { 255.25f, 0, 0, 12, 0 }, { 511.25f, 1, 512, 13, 0 } } },
+        { "wide turn",     0, 512, 1, 0, { { 0, 511.25f, 512, 12, 0 }, { 1, 255.25f, 0, 13, 0 } } },
+        { "thin",          0, 511, 1, 0, { { 510.5f, 0, 0, 12, 0 }, { 511.5f, 1, 511, 13, 0 } } },
+        { "half",          0, 12, 12, 0, { { 0, 0, 0, 12.5f, 0 }, { 8, 8, 12, 24.5f, 0 } } },
     };
     uint32_t *fb = (uint32_t *)SR_HOST(0x04000000u);
     for (uint32_t i = 0; i < 320u; i++)
@@ -20847,8 +20890,10 @@ static int blx_scaled(uint32_t *out) {
         StpList l;
         stp_begin(&l, 0x04000000u, 3u, 0);
         stp_emit(&l, 0x24, 0); stp_emit(&l, 0x21, 0); stp_emit(&l, 0x27, 0); stp_emit(&l, 0x28, 0);
-        blx_texture(&l, BLX_TEX, 16u, 4u, 4u, 3u, cases[c].mip ? 0x107u : 0x101u);
-        if (cases[c].mip) {
+        stp_emit(&l, 0xD5, (41u << 10) | 511u);
+        blx_texture(&l, BLX_TEX, 16u, 4u, 4u, 3u, cases[c].filter);
+        if (!cases[c].filter || cases[c].v[0].u >= 4096) stp_emit(&l, 0xC7, 0);   /* repeat the ramp across wide coordinates */
+        if (cases[c].filter & 4u) {
             stp_emit(&l, 0xC2, 1u << 16); stp_emit(&l, 0xA1, (BLX_TEX + 1024u) & 0xFFFFFFu);
             stp_emit(&l, 0xA9, 0x080008u); stp_emit(&l, 0xB9, 0x303u);
         }
@@ -20864,8 +20909,13 @@ static int blx_scaled(uint32_t *out) {
             if (!gpu) memcpy(out, fb, 512u * 42u * 4u);
         }
         int wrong = 0;
-        for (int y = 12; y < 12 + cases[c].side; y++) for (int x = cases[c].x; x < cases[c].x + cases[c].side; x++) {
+        for (int y = 12; y < 12 + cases[c].height; y++) for (int x = cases[c].x; x < cases[c].x + cases[c].width; x++) {
             const int i = y * 512 + x;
+            /* Half positions are unmeasured. Both axes follow pixel centres. */
+            if (!strcmp(cases[c].name, "half") && x == 1 && y == 13 && (out[i] & 0xffffu) != 16u) {
+                fprintf(stderr, "bilinear-exact: half offset changed the other axis\n");
+                ok = 0;
+            }
             if (out[i] == fb[i] && (out[i] & 0xFF0000u)) continue;
             if (!wrong++) fprintf(stderr, "gpu coherence selftest [bilinear-exact]: FAIL %s at (%d,%d), ge.c %08x, GPU %08x\n",
                                   cases[c].name, x, y, out[i], fb[i]);
@@ -21720,9 +21770,10 @@ static int coherence_run_rtt_rows_random(void) {
     };
     const uint32_t count = sizeof overlap / sizeof overlap[0];
     const unsigned long commits = s_cnt_depth_commit;
+    s_depth_walks = 0;
     overlap[1].pic = 2;   /* At A the two buffers are disjoint. No depth readback. */
-    if (ok && (!rrr_run(overlap, count - 1, 1, gpu) || s_cnt_depth_commit != commits)) {
-        fprintf(stderr, "gpu coherence selftest [%s]: FAIL disjoint depth clears\n", name);
+    if (ok && (!rrr_run(overlap, count - 1, 1, gpu) || s_cnt_depth_commit != commits || s_depth_walks)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL disjoint depth clears (%u walks)\n", name, s_depth_walks);
         ok = 0;
     }
     overlap[1].pic = 0;
@@ -24573,7 +24624,7 @@ static int gr_vk_blend_order(void) {
     return 1;
 }
 
-static int coherence_run_psp_raster(void) {
+static int psp_raster_windows(int forced) {
     const uint32_t clut = 0x08618000u;
     uint32_t tex[GR_T_COUNT];
     for (uint32_t t = 0; t < GR_T_COUNT; t++) {
@@ -24583,7 +24634,9 @@ static int coherence_run_psp_raster(void) {
     gr_clut((uint8_t *)SR_HOST(clut));
     GeState saved = *s_ge;
     unsigned checked = 0;
-    int ok = gr_vk_blend_order();
+    unsigned fixed = 0;
+    const char *mode = forced ? "forced exact" : blend_exact() ? "ordinary exact" : "ordinary pipeline";
+    int ok = !forced || gr_vk_blend_order();
     for (uint32_t k = 0; k < GR_CELL_COUNT; k++) {
         const struct gr_cell *c = &gr_cells[k];
         uint32_t px[GR_N], ref[GR_N];
@@ -24609,10 +24662,17 @@ static int coherence_run_psp_raster(void) {
         const int matches = gr_digest(px) == s_gr_psp[k].psp;
         const int on_gpu = sync == GEGPU_SYNC_OK && fell == 0u;
         if (ref_ok && on_gpu && matches) continue;
-        uint32_t delta = 0;
+        uint32_t delta = 0, alpha = 0;
         for (uint32_t i = 0; i < GR_N; i++) {
+            alpha |= (px[i] ^ ref[i]) >> 24;
             const uint32_t d = gr_vk_channel_delta(c->psm, px[i], ref[i]);
             if (d > delta) delta = d;
+        }
+        if (!forced && !blend_exact() && ref_ok && on_gpu && s_tmpl.key.blend_on && c->psm == 3u &&
+            !alpha && delta <= PARITY_FF_BOUND) {
+            printf("psp-raster: %s, %s differs by %u with fixed-function blending\n", mode, c->name, delta);
+            fixed++;
+            continue;
         }
         ok = 0;
         fprintf(stderr, "gpu coherence selftest [psp-raster/%s]: %dx (fell %llu, sync %d), expected GPU, equal to the PSP; "
@@ -24632,9 +24692,22 @@ static int coherence_run_psp_raster(void) {
         ok = 0;
     }
     if (ok)
-        printf("gpu coherence selftest: PASS %-22s PSP-GE-RASTER-001 at %dx: %u GPU windows equal the PSP\n",
-               "psp-raster", s_scale, checked);
+        printf("gpu coherence selftest: PASS psp-raster %s at %dx: %u/%u windows equal PSP-GE-RASTER-001, "
+               "%u fixed-function differences\n", mode, s_scale, checked - fixed, checked, fixed);
     return ok;
+}
+
+static int coherence_run_psp_raster(void) {
+    const int saved = s_exact_blend;
+    s_exact_blend = -1;
+    s_tmpl_ok = 0;
+    const int ordinary = psp_raster_windows(0);
+    s_exact_blend = 1;
+    s_tmpl_ok = 0;
+    const int exact = psp_raster_windows(1);
+    s_exact_blend = saved;
+    s_tmpl_ok = 0;
+    return ordinary && exact;
 }
 
 /* ---- the corners of triangles and sprites (#5832) ----
@@ -24784,6 +24857,44 @@ static int coherence_run_corner_grid(void) {
     GeState saved = *s_ge;
     unsigned tnl_cells = 0;
     int ok = 1;
+    /* PSP-GE-EXACT-007 pc. The same odd-w squares as test_ge_reciprocal, with GPU T&L requested. */
+    if (s_scale == 1) {
+        static const unsigned lit[] = { 5, 11, 15, 29, 43, 53, 59, 71, 95, 105, 109, 111, 113 };
+        TnlpList L = { (uint32_t *)SR_HOST(TNLP_LIST), 0 };
+        uint32_t n = 0;
+        unsigned long long taken = 0;
+        corner_begin(&L);
+        corner_viewport(&L, 128, 128, 2048, 2048, 128, 128);
+        for (unsigned i = 0; i < 64; i++) {
+            const float w = (float)(2 * i + 3);
+            static const int corners[] = { 0, 1, 2, 2, 1, 3 };
+            for (int k = 0; k < 6; k++) {
+                const float x = (float)(i % 8 * 8) + (corners[k] & 1 ? 5.75f : 2.5f);
+                const float y = (float)(i / 8 * 8) + (corners[k] & 2 ? 5.75f : 2.5f);
+                corner_put(&n, CORNER_COLOR, (x / 128 - 1) * w, (y / 128 - 1) * w, w);
+            }
+        }
+        /* Keep unlike w out of the same bounding box (tnl_corners_ok). */
+        TNLP_W(&L, 0x10, (TNLP_VTX >> 8) & 0x000F0000u);
+        for (unsigned i = 1; i < 64; i++) {
+            TNLP_W(&L, 0x01, (TNLP_VTX + i * 6u * 16u) & 0x00FFFFFFu);
+            TNLP_W(&L, 0x04, (3u << 16) | 6u);
+        }
+        ok = corner_draw(&L, 3, 6, 2, &taken);
+        if (s_vs_tnl && taken != 64) {
+            fprintf(stderr, "corner-grid: GPU T&L took %llu of 64 odd-w squares\n", taken);
+            ok = 0;
+        }
+        for (unsigned i = 0; i < 64; i++) {
+            const unsigned w = 2 * i + 3, at = (i / 8 * 8 + 2) * TNLP_STRIDE + i % 8 * 8 + 2;
+            int on = 0;
+            for (unsigned j = 0; j < sizeof lit / sizeof lit[0]; j++) on |= w == lit[j];
+            if (!!fb[at] != on || !!fb[at + 1] != on || !!fb[at + TNLP_STRIDE] != on || !fb[at + TNLP_STRIDE + 1]) {
+                fprintf(stderr, "corner-grid: wrong edge at w=%u (GPU T&L draws %llu)\n", w, taken);
+                ok = 0;
+            }
+        }
+    }
     for (uint32_t c = 0; c < 48u; c++) {
         const uint32_t arg = k_corner_cells[c].arg;
         const int through = (arg & 1u) != 0u, sprite = (arg & 2u) != 0u, down = (arg & 4u) != 0u;
@@ -30647,6 +30758,52 @@ static DepthEnt *aud2_depth(uint32_t zba) {
     return s_zbuf ? depth_acquire(zba, 512u) : NULL;
 }
 
+/* PSP-VRAM-MIRROR-001. Texel 4 crosses into the 042 view. Keep the state between draws. */
+static int crossing_texture(void) {
+    const GeState saved = *s_ge;
+    const uint32_t base = 0x04140000u, addr = 0x041ffff0u, at = 0x04002040u;
+    const uint32_t *fb = (const uint32_t *)SR_HOST(base);
+    coherence_reset_targets();
+    wrap_state(base, 512u);
+    s_ge->tex_enable = 1;
+    s_ge->tex_addr = addr;
+    s_ge->tex_bufw = s_ge->tex_w = 8;
+    s_ge->tex_h = 1;
+    s_ge->tex_fmt = s_ge->tex_func = 3;
+    s_ge->tex_filter = 0;
+    sr_w32(at, 0xff112233u);
+    sr_gpu_vram_dirty(at, 4u);
+    GeVtx a, b;
+    wrap_vtx(&a, 0, 0, ~0u);
+    wrap_vtx(&b, 8, 1, ~0u);
+    b.u = 8;
+    b.v = 1;
+    int ok = hook_sprite(&a, &b, 0);
+    sr_w32(at, 0xffaabbccu);
+    a.x += 8;
+    b.x += 8;
+    ok = ok && hook_sprite(&a, &b, 0) && s_cur && target_readback(s_cur);
+    if (!ok || (fb[4] & 0xffffffu) != 0x112233u || (fb[12] & 0xffffffu) != 0xaabbccu) {
+        fprintf(stderr, "vram-words: crossing texture %08x then %08x\n", fb[4], fb[12]);
+        ok = 0;
+    }
+    TexEnt mip = { .addr = 0x08000000u, .bytes = 32u, .mip.max_level = 1 };
+    mip.mip.addr[0] = addr;
+    mip.mip_bytes[0] = 32;
+    tex_ent_set_ranges(&mip);
+    ok &= tex_ent_overlaps(&mip, at, at + 4) && !tex_ent_overlaps(&mip, base, base + 4);
+    ok &= !tex_ent_overlaps(&mip, SR_VRAM_CPU_BASE, SR_VRAM_CPU_BASE + 4096u);
+    mip.mip.addr[0] = 0x043ffff0u;
+    tex_ent_set_ranges(&mip);
+    ok &= tex_ent_overlaps(&mip, SR_VRAM_CPU_BASE, SR_VRAM_CPU_BASE + 4u);
+    mip.mip.addr[0] = 0x047ffff0u;
+    tex_ent_set_ranges(&mip);
+    ok &= tex_ent_overlaps(&mip, base, base + 4);
+    *s_ge = saved;
+    coherence_reset_targets();
+    return ok;
+}
+
 /* The two reordered views use the address rules from PSP-VRAM-MIRROR-001.
  * Exercise each observer on a page which otherwise takes the direct path (#6293). */
 static int coherence_run_vram_words(void) {
@@ -30667,6 +30824,9 @@ static int coherence_run_vram_words(void) {
     ge_watch_cpu_scanout(0, 0, 0, 0);
     sr_w32(0x04600000u + zba + 32u, 3u);
     if (sr_r32(at - 64u) != 3u || direct_words() != before + 3u) fault = "direct words";
+    ge_watch_cpu_scanout(at, at + 48u, 32u, 16u);
+    if (!sr_ge_vram_store_word(at, 1u) || !ge_scanout_written()) fault = "visible direct store";
+    ge_watch_cpu_scanout(0, 0, 0, 0);
 
     before = direct_words();
     g_ace_on = 1;
@@ -30701,6 +30861,7 @@ static int coherence_run_vram_words(void) {
     ge_zbuf_invalidate_guest_span(at, 4u);   /* only the Vulkan slot can catch this store */
     sr_w32(0x44400000u + zba + 0x2040u, 9u);
     if (!d || !d->cpu_dirty || sr_r32(at) != 9u) fault = "Vulkan depth";
+    if (!crossing_texture()) fault = "view boundary";
     coherence_reset_depths();
     g_ace_on = ace;
     if (fault) fprintf(stderr, "gpu coherence selftest [vram-words]: failed %s\n", fault);

@@ -5807,8 +5807,13 @@ static void test_picture_unchanged(void) {
         GeVtx from = a, to = end;
         from.x += q * 0.25f;
         to.x += q * 0.25f;
-        expect((ge_sprite_step(&g, &from, &to, 0, 12, 12, 0, 8, 0, 8, 1).span != 0) == (q != 2), "sprite edges",
+        const GeSprite picture = ge_sprite_prepare(&from, &to, 0);
+        expect(ge_sprite_edges(&g, &picture) == (q != 2), "sprite edges",
                "a half is not measured, a quarter is");
+        GeSpriteStep step[2];
+        expect(ge_sprite_steps(&g, &picture, 0, step) &&
+               (step[1].first + step[1].delta) / step[1].span * step[1].unit == (q == 2 ? 16 : 0),
+               "sprite edges", "a half on X must also leave Y on the centre rule");
     }
     static const struct { unsigned filter, mode; float bias; int want; } filters[] = {
         { 1, 0, 0, 1 }, { 0x100, 0, 0, 0 }, { 4, 0, 0, 1 }, { 4, 1, 0, 1 },
@@ -5820,8 +5825,8 @@ static void test_picture_unchanged(void) {
         g.tex_max_level = 1;
         g.tex_level_mode = filters[i].mode;
         g.tex_lod_bias = filters[i].bias;
-        const GeSpriteStep step = ge_sprite_step(&g, &a, &end, 0, 12, 12, 0, 8, 0, 8, 1);
-        expect((step.span != 0) == filters[i].want, "sprite edges", "wrong filter or level");
+        const GeSprite picture = ge_sprite_prepare(&a, &end, 0);
+        expect(ge_sprite_edges(&g, &picture) == filters[i].want, "sprite edges", "wrong filter or level");
         expect(ge_picture_triangle(&g, &a, &b, &end) == filters[i].want, "triangle edges", "wrong filter or level");
     }
     for (int k = PLAIN; k <= FLAT_V; k++) {

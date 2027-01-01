@@ -8343,7 +8343,8 @@ static int sdl3vk_hdr_selftest(void) {
         { abgr, 2, 200, 0, 0, 0 }, { argb, 1, 400, 1, 1, 0 }, { abgr, 2, 200, 0, 0, 0 },
         { abgr, 2, 200, 0, 0, HDR_TEST_UNSUPPORTED },
         { abgr, 2, 200, 0, 0, HDR_TEST_WIDTH }, { abgr, 2, 200, 0, 0, HDR_TEST_HEIGHT },
-        { abgr, 2, 200, 0, 0, HDR_TEST_VK10 } };
+        { abgr, 2, 200, 0, 0, HDR_TEST_VK10 },
+        { abgr, 2, 200, 0, 0, HDR_TEST_IMAGE }, { abgr, 2, 200, 0, 0, HDR_TEST_VIEW } };
     CapBuffer reference = {0};
     size_t reference_bytes = 0;
     for (size_t k = 0; k < sizeof frames / sizeof frames[0]; k++) {
@@ -8458,6 +8459,14 @@ static int sdl3vk_hdr_selftest(void) {
     free(white);
     free(clear);
     sdl3vk_overlay_release();
+
+    hdr_test_limit = HDR_TEST_BOTH;
+    if (!s_hdr || hdr_resize(s_hdr, 64, 64, VK_FORMAT_A2B10G10R10_UNORM_PACK32) ||
+        hdr_picture(s_hdr) || hdr_encoded(s_hdr)) {
+        fprintf(stderr, "hdr: kept an image after both formats failed\n");
+        ok = 0;
+    }
+    hdr_test_limit = 0;
 
     /* Each way HDR cannot be had shows SDR in the surface's own format, and says unavailable. The
      * last is a driver that refuses the swapchain, which no later rebuild asks for again. */
