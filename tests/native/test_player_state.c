@@ -506,7 +506,10 @@ static void assert_android_build_refused(const PlayerApp *app) {
    Without a Java VM, player_app_launch_finish reports the failed start. */
 static void assert_title_not_started(const PlayerApp *app) {
     assert(!app->is_game_running && app->active_view == VIEW_ERROR);
-    assert(strcmp(app->last_error.error_code, "PROCESS_SPAWN_FAILED") == 0);
+    if (strcmp(app->last_error.error_code, "PROCESS_SPAWN_FAILED") != 0) {
+        fprintf(stderr, "The start ended with %s: %s\n", app->last_error.error_code, app->last_error.message);
+        assert(false);
+    }
 }
 #endif
 
@@ -2262,8 +2265,18 @@ static const char *g_fixture_disc_version = "null";
 /* The native key's compiler_target, and native components after runtime_source_digest
    (each with its leading comma, in key order; empty for none), that the next fixture
    package records (#3967: an Android package names the libSDL3.so it links). */
-static const char *g_fixture_compiler_target = "fixture-target";
-static const char *g_fixture_native_extra = "";
+#if defined(__ANDROID__)
+/* The app takes only a build for Android that names the app's own libSDL3.so (#6334). */
+#define FIXTURE_APP_SDL "fixture SDL"
+#define FIXTURE_TARGET "aarch64-linux-android29"
+#define FIXTURE_NATIVE_EXTRA ",\"sdl3_library_sha256\":" \
+    "\"39164b7359c3ddd0408f4945596939bd5275d0ac8aeedb3d2ea04d65867d6d27\""
+#else
+#define FIXTURE_TARGET "fixture-target"
+#define FIXTURE_NATIVE_EXTRA ""
+#endif
+static const char *g_fixture_compiler_target = FIXTURE_TARGET;
+static const char *g_fixture_native_extra = FIXTURE_NATIVE_EXTRA;
 /* codegen_options the next fixture package writes as this text (any key order),
    with its digest taken over g_fixture_codegen_options_canonical, the form
    canonical_json() in tools/nk_core/package_cache.py hashes. NULL: the usual
@@ -11991,8 +12004,8 @@ static void android_native_fixture_begin(AndroidNativeFixture *fixture, const ch
 }
 
 static void android_native_fixture_end(AndroidNativeFixture *fixture) {
-    g_fixture_compiler_target = "fixture-target";
-    g_fixture_native_extra = "";
+    g_fixture_compiler_target = FIXTURE_TARGET;
+    g_fixture_native_extra = FIXTURE_NATIVE_EXTRA;
     restore_environment_value("NK_ANDROID_NATIVE_LIB_DIR", fixture->saved_native, fixture->had_native);
     free(fixture->saved_native);
     assert(nk_remove_utf8(fixture->sdl) == 0);
@@ -33432,8 +33445,11 @@ static void test_removal_lets_a_build_with_another_record_in(void) {
                       "title-input-identity.json");
 
     PlayerApp *app = removal_test_app(&f, disc);
-    assert(nk_title_manifest_import_android_package(inbox, f.build_root, disc, title->id, false,
-        "EBOOT.BIN", "1.00", f.iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+    if (!nk_title_manifest_import_android_package(inbox, f.build_root, disc, title->id, false,
+            "EBOOT.BIN", "1.00", f.iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason))) {
+        fprintf(stderr, "First import was refused: %s\n", reason);
+        assert(false);
+    }
     assert(nk_platform_file_exists(record));
     /* The next build's record: its bytes differ, which is what the check compares. */
     FILE *append = nk_fopen_utf8(inbox_record, "ab");
@@ -43559,6 +43575,12 @@ static void test_play_mode_settings(void) {
             "{\"id\": \"shipped-60hz\", \"target_title_id\": \"fixture-title-2\"}");
         snprintf(app->games[1].title_id, sizeof(app->games[1].title_id), "fixture-title-2");
         set_environment_value("NK_INSTALL_ROOT", src_root);
+#if defined(__ANDROID__)
+        /* The app copies its enhancements out of the APK and names that folder. */
+        bool had_folder = false;
+        char *saved_folder = capture_environment_value("NK_ANDROID_ENHANCEMENTS", &had_folder);
+        set_environment_value("NK_ANDROID_ENHANCEMENTS", dir);
+#endif
         char found[NK_MAX_PATH];
         assert(player_app_shipped_enhancements_root(app, found, sizeof(found)) &&
                strstr(found, "shipped_src") && strstr(found, "enhancements"));
@@ -43581,7 +43603,9 @@ static void test_play_mode_settings(void) {
             bool released = v == 0u;
             assert(app->title_enhancements[1].available && app->title_enhancements[1].shipped);
             assert(app->title_enhancements[1].experimental == !released);
-            assert(player_app_title_60hz_released(app, 1) == released);
+            /* On Android every 60 FPS package stays experimental (#6334). */
+            assert(player_app_title_60hz_released(app, 1) ==
+                   (released && nk_platform_host_kind() != NK_HOST_ANDROID));
         }
         /* The user's own copy of the released package comes first and still loads and plays,
            but only the maintainer releases a package: it stays experimental. */
@@ -43618,6 +43642,11 @@ static void test_play_mode_settings(void) {
            reads the files again and re-selects what the title launches. Both layouts are
            covered, <checkout>/build and the release's bin/ beside source/, and both kinds of
            package. */
+#if defined(__ANDROID__)
+        restore_environment_value("NK_ANDROID_ENHANCEMENTS", saved_folder, had_folder);
+        free(saved_folder);
+        note_case_not_run("Shipped packages by the executable's folder: an Android app names them itself");
+#else
         {
             char cwd[NK_MAX_PATH], elsewhere[800], exe_dir[860], rel[760], cull[900];
             assert(nk_ps_getcwd(cwd, sizeof(cwd)) != NULL);
@@ -43679,6 +43708,7 @@ static void test_play_mode_settings(void) {
             assert(player_app_title_play_mode(app, 1) == PLAYER_PLAY_LIBRARY);
             assert(nk_ps_chdir(cwd) == 0);
         }
+#endif
         restore_environment_value("NK_INSTALL_ROOT", saved_install, had_install);
         free(saved_install);
         app->games[1].title_id[0] = '\0';
@@ -52443,9 +52473,13 @@ static void test_package_cache_android_sdl3_library(void) {
     char reason[1024];
 
     static const char android[] = "aarch64-unknown-linux-android29";
+#if defined(__ANDROID__)
+    static const char library[] = FIXTURE_NATIVE_EXTRA;
+#else
     static const char library[] =
         ",\"sdl3_library_sha256\":\"0123456789abcdef0123456789abcdef"
         "0123456789abcdef0123456789abcdef\"";
+#endif
     static const struct {
         const char *target;
         const char *native_extra;
@@ -52470,21 +52504,28 @@ static void test_package_cache_android_sdl3_library(void) {
         write_runtime_package_fixture(root, disc_id, "synthetic-allegrex-v1",
                                       SR_CPUSTATE_ABI_VERSION, "synthetic-allegrex-v1.exe",
                                       FIXTURE_SHA256, NULL);
-        g_fixture_compiler_target = "fixture-target";
-        g_fixture_native_extra = "";
+        g_fixture_compiler_target = FIXTURE_TARGET;
+        g_fixture_native_extra = FIXTURE_NATIVE_EXTRA;
+        const char *refusal = cases[i].refusal;
+        bool foreign = false;
+#if defined(__ANDROID__)
+        /* The app takes no build for another system, whatever library it names. */
+        foreign = strstr(cases[i].target, "android") == NULL || strchr(cases[i].target, ':') != NULL;
+        if (foreign) refusal = "cannot be checked against this Android app";
+#endif
         reason[0] = '\0';
         NkRuntimePackageStatus status = nk_launch_validate_runtime_package(
             root, &stock, &info, reason, sizeof(reason));
-        bool valid = cases[i].refusal == NULL;
+        bool valid = refusal == NULL;
         if ((status == NK_RUNTIME_PACKAGE_OK) != valid ||
-            (!valid && strstr(reason, cases[i].refusal) == NULL)) {
+            (!valid && strstr(reason, refusal) == NULL)) {
             fprintf(stderr, "target %s, native extra '%s': status=%d reason=%s\n",
                     cases[i].target, cases[i].native_extra, (int)status, reason);
         }
         assert((status == NK_RUNTIME_PACKAGE_OK) == valid);
         if (!valid) {
-            assert(strstr(reason, cases[i].refusal) != NULL);
-            assert(strstr(reason, "rebuild the package") != NULL);
+            assert(strstr(reason, refusal) != NULL);
+            assert(foreign || strstr(reason, "rebuild the package") != NULL);
         }
     }
     remove_runtime_package_fixture(root, disc_id, "synthetic-allegrex-v1");
@@ -63788,6 +63829,18 @@ static int run_player_state_test(int argc, char **argv) {
         write_text_file(g_decoy_key_path, "{\"format\":\"nakagawa-psp-keystore-1\",\"entries\":{}}");
         native_test_set_env("NAKAGAWA_PSP_KEY_FILE", g_decoy_key_path);
     }
+#if defined(__ANDROID__)
+    {
+        char libraries[NK_MAX_PATH], sdl[NK_MAX_PATH + 16], digest[65];
+        removal_test_path(libraries, sizeof(libraries), native_test_get_root(), "app-lib", NULL, NULL);
+        assert(nk_platform_mkdir_p(libraries));
+        snprintf(sdl, sizeof(sdl), "%s/libSDL3.so", libraries);
+        write_text_file(sdl, FIXTURE_APP_SDL);
+        fixture_sha_file(sdl, digest);
+        assert(strstr(FIXTURE_NATIVE_EXTRA, digest) != NULL);
+        native_test_set_env("NK_ANDROID_NATIVE_LIB_DIR", libraries);
+    }
+#endif
     native_test_isolate_user_data_roots();
     test_cover_art_eligible();
     test_runtime_manifest();
