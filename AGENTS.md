@@ -77,8 +77,7 @@ cited section has the rest of the rule.
   the app or clears its data only on an installation it created for the task
   ([why](docs/ANDROID_DEVELOPMENT.md#test-on-a-device)).
 - **No invented identity or origin** (Section 3): no agent-written `Signed-off-by:`, false authorship or hidden origin.
-- **No tags, releases, repository settings or rewritten history** (Section 3): never by a contributor's agent, and by
-  one of the maintainer's agents only on the maintainer's explicit approval in the current turn.
+- **No tags, releases, repository settings or rewritten history**, except as Section 3 allows.
 
 ## 1. Sources and live preflight
 
@@ -159,12 +158,13 @@ swaps, cables) are the person's, never simulated or assumed. The device writes a
 
 ### New files: what to put in the pull request
 
-Only the maintainer admits a new public path or approves the removal of one, unless a trusted class rule covers it
+Only the maintainer admits a new public path, unless a trusted class rule covers it
 ([tests](CONTRIBUTING.md#new-test-files), [pages](CONTRIBUTING.md#new-documentation-pages),
-[issue forms, titles and Ace packages](CONTRIBUTING.md#new-forms-titles-and-ace-packages)). For each new file, say
-that you wrote it (with which AI tool, if any), or give its source project, exact upstream revision and
-GPL-3.0-or-later compatible licence. **Trusted provenance attestation** and **Hygiene and security** stay red until
-admission, which is expected. Before adding or removing a path, or changing a byte-identical import, read
+[issue forms, titles and Ace packages](CONTRIBUTING.md#new-forms-titles-and-ace-packages)). Only the maintainer approves
+the removal of one, unless it is a test that its class rule published. For each new file, say that you wrote it (with
+which AI tool, if any), or give its source project, exact upstream revision and GPL-3.0-or-later compatible licence.
+**Trusted provenance attestation** and **Hygiene and security** stay red until admission, which is expected. Before
+adding or removing a path, or changing a byte-identical import, read
 [admission](CONTRIBUTING.md#what-admission-means-for-your-pull-request) and
 [byte-identical rows](docs/PUBLICATION_READINESS.md#byte-identical-manifest-rows).
 
