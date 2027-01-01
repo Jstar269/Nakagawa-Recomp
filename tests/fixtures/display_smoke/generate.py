@@ -6010,6 +6010,9 @@ def _direct_run(build_dir: Path, *, frames: int = DIRECT_FRAMES, mode: int = DIR
         image_path.write_bytes(bytes(image))
         memory_stick = Path(temp_dir) / "memstick"
         memory_stick.mkdir()
+        # Without it the run also finds the fonts that whoever runs this has imported.
+        user_data = Path(temp_dir) / "user"
+        user_data.mkdir()
         return _offscreen_run(
             [str(executable), "--image", str(image_path), f"0x{BASE:08x}", f"0x{ENTRY:08x}", "none", "none",
              "--sched", "--gui", f"--expect-u32=0x{DIRECT_FRAMES_DONE:08x}:0x{frames:08x}"],
@@ -6018,6 +6021,7 @@ def _direct_run(build_dir: Path, *, frames: int = DIRECT_FRAMES, mode: int = DIR
                               # Presses all through the run, so the pad's history differs from the boot's.
                               "SR_PADPERIOD": "9", "SR_PADWIDTH": "4",
                               "PSP_ISO": str(build_dir / "fixture" / "disc.iso"), "SR_MEMSTICK": str(memory_stick),
+                              "SR_USER_DATA_ROOT": str(user_data),
                               "SR_MODULE_DIR": str(build_dir / "fixture"),
                               **values}), limit)
 
