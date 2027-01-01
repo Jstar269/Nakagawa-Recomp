@@ -7908,7 +7908,7 @@ class NativePlayerUiTests(unittest.TestCase):
         run = self.next_ui_run(
             "library", self.OPEN_GAME_AND_GO_DOWN +
             ("PAD_RIGHT_Y=-100", "WAIT_MS=1500", "PAD_RIGHT_Y=0", "WAIT_MS=200", "PAD_DPAD_UP",
-             "WAIT_MS=200"), library_titles=3)
+             "WAIT_MS=200"), library_titles=3, env_extra=self.STEADY_CLOCK)
         states = self.title_scroll_states(run)
         top = max(i for i, (offset, title, _) in enumerate(states) if title and offset == 0)
         focus = states[top][2]
@@ -14401,7 +14401,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 ("skip", answers + ("JOY_DOWN=1", "WAIT_MS=1300", "JOY_UP=1", "WAIT_MS=260"), "3:21")):
             with self.subTest(end=name):
                 run = self.next_ui_run("controller", begin + events + self.JOY_BIND_FIRST,
-                                       config_files=known, timeout=60)
+                                       config_files=known, env_extra=self.STEADY_CLOCK, timeout=180)
                 frames = run["frames"]
                 assert isinstance(frames, list)
                 states = self.pad_setup_states(run)
@@ -14740,7 +14740,7 @@ class NativePlayerUiTests(unittest.TestCase):
             "controller",
             ("WAIT_MS=100", "VPAD_AXIS=2:lefty:16383", "WAIT_MS=50", "VPAD_AXIS=2:lefty:16384",
              "WAIT_MS=50", "VPAD_AXIS=2:lefty:0", "WAIT_MS=50"),
-            env_extra=self.vpads("dualsense,xbox"),
+            env_extra={**self.vpads("dualsense,xbox"), **self.STEADY_CLOCK},
         )
         self.assertEqual(self.focus_trail(run), [focus["select"], focus["start"]],
                          "the stick moves the focus once, from halfway")
@@ -15448,7 +15448,7 @@ class NativePlayerUiTests(unittest.TestCase):
         where they were once it closes. Failing before: the hidden list took Up and Down."""
         run = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + (
             "WAIT_MS=200", "KEY_DOWN", "KEY_DOWN", "WAIT_MS=60", "KEY_S", "WAIT_MS=200",
-            "KEY_DOWN", "WAIT_MS=60", "KEY_DOWN", "WAIT_MS=60", "KEY_ESCAPE", "WAIT_MS=300"))
+            "KEY_DOWN", "WAIT_MS=60", "KEY_DOWN", "WAIT_MS=60", "KEY_ESCAPE", "WAIT_MS=300"), steady_clock=True)
         self.assertEqual([view for view, _ in self.screens(run)][-3:],
                          ["library", "settings", "library"])
         frames = run["frames"]
@@ -18353,7 +18353,8 @@ class NativePlayerUiTests(unittest.TestCase):
         Failing before: the disc was read by the thread that draws."""
         run = self.next_ui_run(
             "ready", (f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}", "WAIT_LAID_OUT=5000",
-                      "KEY_RETURN", "WAIT_ONLY_MS=700", "RELEASE_BUILD_DISC", "WAIT_MS=700"),
+                      # Each wait ends with a frame of its own, so seven are drawn on any computer.
+                      "KEY_RETURN", *("WAIT_ONLY_MS=100",) * 7, "RELEASE_BUILD_DISC", "WAIT_MS=700"),
             rebuildable_package=True, package_built_by="v0.0.1", wait_background=True,
             env_extra=self.HOLD_BUILD_DISC)
         held, after = self.disc_check_frames(run)
