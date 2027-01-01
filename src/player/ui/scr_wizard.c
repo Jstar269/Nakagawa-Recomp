@@ -490,7 +490,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
         } else if (model->extraction_complete || ((model->experimental || model->supported) && can_build)) {
             WizardButton buttons[] = {
                 {PLAYER_UI_ID_WIZARD_PRIMARY, model->extraction_complete ? NK_UI_STR(WIZARD_CONTINUE)
-                    : NK_UI_STR(ADAPTER_TITLE_ACTION_BUILD_PACKAGE), NK_UI_BUTTON_PRIMARY, PLAYER_UI_WIZARD_NEXT},
+                    : NK_UI_STR(LIBRARY_SET_UP), NK_UI_BUTTON_PRIMARY, PLAYER_UI_WIZARD_NEXT},
                 {PLAYER_UI_ID_WIZARD_SECOND, NK_UI_STR(WIZARD_CHOOSE_ANOTHER_DISC), 0, PLAYER_UI_WIZARD_CHOOSE_DIFFERENT},
                 {PLAYER_UI_ID_WIZARD_BACK, NK_UI_STR(WIZARD_BACK), 0, PLAYER_UI_WIZARD_BACK},
                 {PLAYER_UI_ID_WIZARD_CANCEL, NK_UI_STR(WIZARD_SKIP), 0, PLAYER_UI_WIZARD_SKIP_BUILD}
@@ -539,7 +539,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             buttons[0].op = PLAYER_UI_WIZARD_CANCEL;
             buttons[1] = buttons[2];
         }
-        const char *title = can_build ? NK_UI_STR(ADAPTER_TITLE_ACTION_BUILD_PACKAGE)
+        const char *title = can_build ? NK_UI_STR(LIBRARY_SET_UP)
                                       : NK_UI_STR(ADAPTER_LIBRARY_NEEDS_SETUP);
         if (model->building) title = NK_UI_STR(WIZARD_BUILDING);
         else if (model->runtime_ready) title = NK_UI_STR(WIZARD_READY_TO_PLAY);

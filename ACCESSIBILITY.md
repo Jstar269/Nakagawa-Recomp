@@ -21,17 +21,14 @@ written design system, [`docs/PLAYER_UI_DESIGN.md`](docs/PLAYER_UI_DESIGN.md). I
   (or arrow keys) and two buttons, see which control has focus and use the launcher without a pointer.
 - **Colour never carries meaning alone.** A game's status is a word and a shape (`●` ready, `▲` needs setup,
   `◆` experimental, `?` untested), then a colour.
-- **Contrast.** Text aims for at least 4.5:1 against its background. Some falls short today: the labels of disabled
-  controls, which WCAG, our guide, exempts, and text that is neither disabled nor exempt, such as the "Developer
-  view" line on a game's page, which is 3.86:1 in the Standard theme and 3.36:1 in the unlockable Nami theme (below).
-  The design record's [Known shortfalls](docs/PLAYER_UI_DESIGN.md#known-shortfalls) table lists the pairs below their
-  target in the Standard theme, with each ratio and where it is drawn. About's source commit and data folder lines
-  meet the target in both themes: 7.62:1 on the Standard theme's ground and 4.63:1 where they sit over its brightest
-  waves, 6.91:1 and 4.53:1 in Nami. So does the hint on an empty library: 7.07:1 on its card, and 6.30:1 in Nami.
+- **Contrast.** Text aims for at least 4.5:1 against its background. In the Standard theme every pair the checks
+  measure reaches it, the labels of disabled controls included
+  ([the figures](docs/PLAYER_UI_DESIGN.md#contrast)). In the unlockable Nami theme (below) some text falls short, such
+  as the "Developer view" line on a game's page at 3.36:1.
 - **Targets.** These sizes are layout pixels. At Standard text, buttons are at least 44 pixels high and small
   controls 34. Most buttons keep that height at every *Text size*; a few controls grow to hold larger text, such as
   the character keys of the launcher's on-screen keyboard, which are 34 pixels at Standard, 42 at Large and 50 at
-  Larger. The small controls include the library's FIND, SORT and page buttons and the buttons on its update, disc
+  Larger, and grow once more at Largest. The small controls include the library's FIND, SORT and page buttons and the buttons on its update, disc
   check and rebuild notices; the on-screen keyboard's keys; the value and `-` / `+` buttons on the rows of the main
   Settings page and the Controls page; and secondary buttons on other screens, such as the setup wizard's font
   buttons. The value buttons of *Settings > Accessibility* are full-size, 44 pixels. What reaches the screen depends
@@ -58,14 +55,14 @@ values as a guide for the launcher only.
 
 - **Keyboard and mouse** in the launcher: arrow keys move, Enter selects, Esc is Back, Space opens a
   screen's extra options, `Q` and `E` switch tabs, Tab and Shift+Tab move focus in order, Home and End go to the
-  first and last game in the library, `/` or Ctrl+F finds a game, `O` adds a disc image, `S` opens Settings, `F11` or
+  first and last game in the library, `/` or Ctrl+F finds a game, `O` adds a game, `S` opens Settings, `F11` or
   Alt+Enter toggles full screen. Backspace also goes back, except while typing text or choosing a new key in
   *Settings > Controls*. The mouse works everywhere but is never required, and its back button goes back too.
-- **Finding a game.** The library's FIND button, Space or the pad's west button opens a find box that narrows the
+- **Finding a game.** The library's Find button, Space or the pad's west button opens a find box that narrows the
   library to the games whose name or disc ID holds what you type. A controller types with an on-screen keyboard; a
   hardware keyboard, and the system's input methods, type directly. Esc or the pad's right face button clears it.
-  The SORT button orders the library by recently played, name or recently added.
-- **Choosing a nickname.** The first-launch nickname prompt and *Settings > Online and developer > Nickname* have an
+  *Filter and sort* in the library's menu orders it by recently played, name or recently added.
+- **Choosing a nickname.** The first-launch nickname prompt and *Settings > Connections > Online and developer > Nickname* have an
   on-screen keyboard for controllers and the mouse: the D-pad or stick moves, the bottom face button types the focused
   key, and its count shows how many of the 32 bytes are used. A key that cannot type now (the 32 bytes are full, or
   the character is not allowed) is dimmed and loses its outline, so the cue is not colour alone. A hardware keyboard
@@ -111,11 +108,11 @@ values as a guide for the launcher only.
 
 ### Seeing the launcher
 
-- **Two dark themes.** Standard, the default, has a near-black ground and light text: its secondary text is 7.6:1
-  against the ground. Its focus ring, in the brand blue, is drawn just outside the focused control between thin dark
-  edges, so the blue is 7.2:1 against what it touches on every ground: the launcher's panels, the brightest part of
-  the moving background waves and a game picture alike. The dark edge itself is 19.2:1 against a white game picture.
-  A second theme, Nami, deep blue-green, is unlocked by a hidden code in the launcher; once it is, *Settings > Accessibility > Theme* chooses between them. Nami's text measures lower: its
+- **Two dark themes.** Standard, the default, has a near-black ground and light text: its secondary text is 10.7:1
+  against the ground. Its focus ring, in the mint accent, is drawn just outside the focused control between thin dark
+  edges, so the mint is 14.4:1 against what it touches on every ground: the launcher's panels, the brightest part of
+  the moving background waves and a game picture alike. The dark edge itself is 18.7:1 against a white game picture.
+  A second theme, Nami, deep blue-green, is unlocked by a hidden code in the launcher; once it is, *Settings > Library > Theme* chooses between them. Nami's text measures lower: its
   secondary text is 6.9:1 against its ground, and its fainter text is lower than Standard's (see Contrast, above).
 - **Fonts** are the project's own open fonts (Geist, Geist Mono, Chakra Petch, with Noto Sans JP and Noto Sans KR
   as fallbacks, all SIL Open Font License). Body text is 15 pixels at 100% scale. The Latin, Japanese and Korean
@@ -124,21 +121,21 @@ values as a guide for the launcher only.
   pixels: a smaller window draws that layout smaller (see Targets, above), and a wider one gives the layout more
   room. The library, for example, shows four game cards in a row in a 1280-pixel layout at Standard text, up to six
   in a wider window, and fewer at a larger *Text size*.
-- **Interface size.** *Settings > Accessibility > Interface* follows Windows' "Scale" setting by default
+- **Interface size.** *Settings > Accessibility > Interface size* follows Windows' "Scale" setting by default
   (Automatic), or makes text and targets 100, 125, 150 or 200% as large. The launcher keeps its 1280 x 720 layout,
   so a larger size needs a larger window: 150% needs 1920 x 1080, as launcher fullscreen (F11) on a 1080p screen.
   It is saved as `interface_size` in the player's `settings.json` (0 is Automatic).
-- **Text size.** *Settings > Accessibility > Text size* makes the launcher's text Standard (100%), Large (125%) or
-  Larger (150%) without growing the rest of the layout, in any window size. Most controls keep their size, a few
+- **Text size.** *Settings > Accessibility > Text size* makes the launcher's text Standard (100%), Large (125%),
+  Larger (150%) or Largest (200%) without growing the rest of the layout, in any window size. Most controls keep their size, a few
   grow to hold their text (see Targets, above), and the screens make room for the text: columns widen, rows of
   buttons wrap, disc checks grow to show each sentence, the Library shows fewer, wider cards, and a page or
-  card that no longer fits between the bars scrolls. The size is saved as `text_size` in `settings.json` (100, 125 or 150). The in-game overlay keeps its own text
+  card that no longer fits between the bars scrolls. The size is saved as `text_size` in `settings.json` (100, 125, 150 or 200). The in-game overlay keeps its own text
   at 100%.
-- **High-contrast focus.** *Settings > Accessibility > Contrast* draws the focus ring in white between black
+- **High-contrast focus.** *Settings > Accessibility > High contrast* draws the focus ring in white between black
   lines, so it shows on any background. Automatic, the default, turns it on while Windows uses a contrast theme. It
   is saved as `high_contrast_focus` (`auto`, `on` or `off`). It also applies to the player's in-game menu, but not
   to the game itself.
-- **Reduce motion.** *Settings > Accessibility > Motion* holds the animated background waves still and turns pulses
+- **Reduce motion.** *Settings > Accessibility > Reduce motion* holds the animated background waves still and turns pulses
   and sweeps into cuts. It also applies to the player's in-game menu, where the focus ring then cuts from entry to
   entry instead of easing, but not to the game itself. Automatic, the default, follows Windows' *Animation effects*
   setting and, on Android, *Remove animations* (#4027). It is saved as `reduce_motion_choice` (`auto`, `on` or
@@ -146,15 +143,15 @@ values as a guide for the launcher only.
   its On, and its Off, which was the default, becomes Automatic.
 - **The system's settings apply at once.** The launcher reads Windows' contrast theme and *Animation effects*, and
   Android's *Remove animations*, every frame, so a change there takes effect without a restart.
-- **Volume** has its own setting (*Settings > Game volume*), separate from any volume setting inside a game.
-- **Launcher music is off by default.** *Settings > Launcher music* turns on a quiet looping track in the launcher
-  only, and *Settings > Music volume* sets its level apart from Game volume. Both rows are reached with the keyboard
+- **Volume** has its own setting (*Settings > Sound > Game volume*), separate from any volume setting inside a game.
+- **Launcher music is off by default.** *Settings > Sound > Launcher music* turns on a quiet looping track in the launcher
+  only, and *Settings > Sound > Music volume* sets its level apart from Game volume. Both rows are reached with the keyboard
   or a controller like every other setting. The music fades out before a game starts and while the launcher window
   is in the background, and never plays during a game. Menu sounds are off by default as well. Neither carries
   information: everything they accompany is shown on screen.
 - **Game page music is on by default.** While a game's page is open, the launcher plays that game's own startup
   clip, the short track a PSP's home menu plays for it, on a loop at the *Music volume*. A game without a clip adds
-  no game-page music, but if *Launcher music* is on, it keeps playing on that page. *Settings > Game page music*
+  no game-page music, but if *Launcher music* is on, it keeps playing on that page. *Settings > Sound > Game page music*
   turns the clip off, and a *Music volume* of 0 silences it too. The launcher music pauses while a clip loads or
   plays. The clip fades out over 0.3 seconds when you leave the page, when the launcher window loses focus and
   before the game starts, so it is still heard for that moment after you go back to the library. Browsing the
@@ -178,7 +175,7 @@ We know about each of these. They are open work, not a promise of dates. Each is
 | --- | --- | --- |
 | **Screen-reader support is new and untested.** On Windows the launcher gives its controls and text to UI Automation, but no screen reader has been tried with it. A page that opens, a message that appears and a build's progress are not announced by themselves. The in-game menu, a game's own screens, and the launcher on Linux and Android expose nothing. | A screen reader may miss or misread parts of the launcher, and reads nothing in a game. | On a new page, read the text around the focused control with your screen reader's own review commands. The documentation is plain Markdown. From a source checkout, `python tools/nk_cli.py --help` lists text commands for parts of setup, such as importing fonts and building a game's package ([`docs/SETUP.md`](docs/SETUP.md)). No complete route from setup to play has been tested with a screen reader, and `nk_cli.py launch` prints how a game would be started without starting it. |
 | **Interface size needs room.** Interface size scales text and controls together, and the launcher keeps its 1280 x 720 layout, so it cannot grow beyond what the window holds. | In a 1280 x 720 window every interface size looks the same. | Use *Text size*, which works in any window, or maximise the window. |
-| **Text size stops at 150% and leaves the game alone.** *Text size* covers the launcher's screens; the in-game overlay and the game's own text stay as they are. Some dense rows, such as the Controls page's names and bindings, are cut short with an ellipsis at the larger sizes. | Very low vision may need more than 150%. | Combine it with a larger Interface size in a larger window, or with Windows' Magnifier. |
+| **Text size stops at 200% and leaves the game alone.** *Text size* covers the launcher's screens; the in-game overlay and the game's own text stay as they are. Some dense rows, such as the Controls page's names and bindings, are cut short with an ellipsis at the larger sizes. | Very low vision may need more than 200%. | Combine it with a larger Interface size in a larger window, or with Windows' Magnifier. |
 | **Windows' contrast themes change only the focus ring.** A contrast theme turns on the high-contrast focus ring, but the launcher keeps its own colours. | The rest of the launcher does not take a contrast theme's colours. | None. |
 | **No light theme and no colour-blind palette.** | Both launcher themes are dark. Status is already word-and-shape, so meaning is kept, but you cannot choose colours beyond the two themes. | None. |
 | **Launcher shortcuts are fixed.** The in-game keys mirror a PSP by default (`X`, `Z`, `A`, `S`, `Q`, `W`, Enter, Shift, arrow keys; see [`docs/SETUP.md`](docs/SETUP.md)), and you can change them on the Controls page in Settings (choose **KEYBOARD**, [#1467](https://github.com/Jstar269/nakagawa-recomp/pull/1467)). The launcher's own keys, and Esc, F1 and F3 in a game, can't be changed. | Moving around the launcher with other keys needs a controller or an external remapping tool. | Use a controller (any SDL3 pad), or a system-level key remapper. |

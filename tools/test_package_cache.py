@@ -193,6 +193,8 @@ def _stop_package_build(root: Path, target: Path, stop: str, cached: bool) -> No
                 os._exit(71)
             if destination == record and stop in ("before record", "restore record"):
                 os._exit(71)
+            if source.parent == cache and "rollback" in destination.parts and stop == "after note":
+                os._exit(71)
         if (event == "os.remove" and Path(args[0]).parent == cache
                 and stop in ("after record", "restore done")):
             os._exit(71)
@@ -3159,6 +3161,13 @@ class PackageCacheTests(unittest.TestCase):
                     self.assertEqual(len(pending), int(stop != "after note"))
                     self.assertFalse(list(cache.glob("pending-*")))
                     self.assertIsNone(nk_cli._restore_interrupted_swap(target, cache))
+                    # A complete new package: the one before it becomes the previous version (#6344).
+                    kept = cache / "rollback" / "packages" / target.name
+                    self.assertEqual(kept.is_dir(), stop in ("after record", "after note") and not cached)
+                    if kept.is_dir():
+                        old = package_cache.read_bounded_json(kept / "package.json")["title_input_identity"]
+                        self.assertEqual(old["main_executable"]["sha256"], "2" * 64)
+                        self.assertFalse(list(cache.glob("previous-*")))
 
     def test_interrupted_rebuild_after_the_record_was_replaced(self) -> None:
         target, cache = self._stop_swap(self.root, "before backup")
@@ -3302,10 +3311,12 @@ class PackageCacheTests(unittest.TestCase):
             self.assertEqual(Path(os.fspath(restored)), cache_dir / "previous-ABCD12345-200")
             self.assertEqual((target / "marker").read_text(encoding="utf-8"), "newest")
             self.assertFalse((cache_dir / "previous-ABCD12345-200").exists())
-            # A package in place is never replaced by a backup.
+            # A package in place is never replaced by a backup. The one left becomes the version
+            # the player can go back to (#6344).
             self.assertIsNone(nk_cli._restore_interrupted_swap(target, cache_dir))
             self.assertEqual((target / "marker").read_text(encoding="utf-8"), "newest")
-            self.assertTrue((cache_dir / "previous-ABCD12345-100").is_dir())
+            kept = cache_dir / "rollback" / "packages" / target.name
+            self.assertEqual((kept / "marker").read_text(encoding="utf-8"), "older")
 
     def test_an_interrupted_swap_is_restored_only_into_its_own_variant(self) -> None:
         """Every package variant of a disc shares one cache folder: a backup an

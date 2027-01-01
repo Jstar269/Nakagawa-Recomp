@@ -318,7 +318,7 @@ static bool read_record(const char *record_path, char recorded[65]) {
 
 /* A picture is there, and it is not the one the record names. */
 static bool picture_not_recorded(const char *path, const NkCoverArtCacheLock *lock) {
-    char record_path[NK_MAX_PATH + 8], digest[65];
+    char record_path[NK_MAX_PATH + 8], digest[65], recorded[65];
     uint64_t size = 0u;
     const bool locked = lock && lock->lock && lock->unlock;
     snprintf(record_path, sizeof(record_path), "%s" NK_COVER_ART_RECORD_SUFFIX, path);
@@ -326,7 +326,7 @@ static bool picture_not_recorded(const char *path, const NkCoverArtCacheLock *lo
     const NkEntryKind there = nk_platform_inspect_entry(path, &size);
     const bool other = there != NK_ENTRY_MISSING && !(there == NK_ENTRY_FILE && size == 0u) &&
                        !(there == NK_ENTRY_FILE && file_digest(path, digest) &&
-                         record_matches(record_path, digest));
+                         read_record(record_path, recorded) && strcmp(recorded, digest) == 0);
     if (locked) lock->unlock(lock->context);
     return other;
 }
@@ -361,8 +361,6 @@ static NkCoverArtStatus install_picture(const char *dest_path, const uint8_t *by
         }
         if (recorded[0] && strcmp(recorded, old_digest) != 0) return NK_COVER_ART_OWN_PICTURE;
         if (strcmp(old_digest, digest) == 0) {
-            /* A different recorded digest means the player replaced this picture. */
-            if (!recorded && !nk_platform_path_missing(record_path)) return NK_COVER_ART_OWN_PICTURE;
             /* Downloaded by a version that kept no record: it has one from now on. */
             if (!recorded[0]) (void)write_file_atomic(record_path, (const uint8_t *)digest, 64u);
             return NK_COVER_ART_UNCHANGED;

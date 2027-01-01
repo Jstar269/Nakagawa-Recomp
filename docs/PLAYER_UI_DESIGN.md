@@ -159,13 +159,12 @@ Labels, chips and eyebrows are drawn in caps (`nk_ui_caps`); the words stay sent
   with `surface`. It is drawn as Clay floating elements on the control, over everything else and clipped like the control, so a control half scrolled out of a list shows half a ring
   (`test_focus_ring_floats` in `tests/native/test_nk_ui_core.c`).
 - The dark edge keeps the ring at 4.5:1 or more on any ground (#4573). It is counted by what touches what:
-  - The accent touches only its dark edge, inside and outside: 7.2:1 on a wave, a panel, a picture or anything else.
-  - On a light picture the edge must also stand out from the picture: 19.2:1 on white.
-  - On a black picture or a panel the edge disappears and the accent is seen against the ground: 7.8:1 on black,
-    6.7:1 on `surface_raised`, 6.1:1 on `surface_high`.
+  - The accent touches only its dark edge, inside and outside: 14.4:1 on a wave, a panel, a picture or anything else.
+  - On a light picture the edge must also stand out from the picture: 18.7:1 on white.
+  - On a black picture or a panel the edge disappears and the accent is seen against the ground: 16.1:1 on black,
+    12.0:1 on `surface_raised`, 9.6:1 on `surface_high`.
 
-  Past the edge, the brightest wave is 4.4:1 from the accent, and on a middle grey neither colour alone reaches 4.5:1;
-  there the ring is told by its own two colours. The ring reaches 7 px out, inside the 8 px
+  Past the edge, the brightest wave is 6.2:1 from the accent. On a middle grey the ring is told by its own two colours. The ring reaches 7 px out, inside the 8 px
   (`NK_UI_FOCUS_RING_OUTSET`) that a scroll shows around a control. At every scale the edge,
   the accent and the gap are each a whole number of device pixels, at least one, counted from the control's drawn edge.
   The gap therefore never covers the control's own edge, and a primary button, which has the accent's own colour, never
@@ -1827,7 +1826,7 @@ wording, do not exist yet.
 - Aim for 4.5:1 for small text. Over the brightest wave, `muted` reaches 4.6:1 in Standard and 4.5:1 in the
   Wave theme. Love All uses `paper` for its credits note to meet the target in both. See [Contrast](#contrast)
   for the Standard theme's measured pairs and known shortfalls.
-- Focus ring 7.2:1 against its dark edge on any ground, and that edge 19.2:1 on a white picture (see
+- Focus ring 14.4:1 against its dark edge on any ground, and that edge 18.7:1 on a white picture (see
   [Focus](#focus)); a stronger high-contrast ring from Settings > Accessibility or a Windows contrast theme.
 - Targets are at least 44 px high, except small controls (`NK_UI_BUTTON_SMALL`, 34 px at 100% text). A control
   is small by one rule: it acts on one row or item of a list, pages a list, or is a secondary button beside a

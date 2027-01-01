@@ -30110,7 +30110,7 @@ static void test_package_actions_by_host(NkUi *ui) {
         wizard.step = WIZARD_STEP_PLAY;
         (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
         CHECK(!dump_says(dump, "Files copied") && !dump_says(dump, "FILES COPIED") &&
-                  dump_says(dump, can_build ? NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE
+                  dump_says(dump, can_build ? NK_UI_EN_LIBRARY_SET_UP
                                             : NK_UI_EN_ADAPTER_LIBRARY_NEEDS_SETUP) &&
                   dump_says(dump, can_build ? NK_UI_EN_WIZARD_FILES_STAGED_NOTE : advice),
               "Play after a library-only add gives the build instructions without a copy badge");

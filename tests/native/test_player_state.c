@@ -47490,6 +47490,190 @@ static void test_play_mode_render_scale(void) {
            "library's in Enhanced and Ace, and goes back to following it\n");
 }
 
+/* Files v0.1.0 writes: its own player_app_save_settings and nk_library_save, built from the v0.1.0 tag,
+ * made these bytes from made-up choices. An update must keep every one of them. */
+#if defined(_WIN32) || defined(_WIN64)
+#define V010_PACK "C:/packs/HD pack"
+#else
+#define V010_PACK "/packs/HD pack"
+#endif
+static const char k_v010_settings[] =
+    "{\n"
+    "  \"schema_version\": 2,\n"
+    "  \"resolution_scale\": 3,\n"
+    "  \"present_scaling\": \"integer\",\n"
+    "  \"graphics_preset\": \"custom\",\n"
+    "  \"fps_cap\": 0,\n"
+    "  \"vsync\": false,\n"
+    "  \"fullscreen\": true,\n"
+    "  \"launcher_fullscreen\": true,\n"
+    "  \"launcher_window_maximized\": true,\n"
+    "  \"launcher_window_position_valid\": true,\n"
+    "  \"launcher_window_x\": 7,\n"
+    "  \"launcher_window_y\": 9,\n"
+    "  \"launcher_window_width\": 1000,\n"
+    "  \"launcher_window_height\": 700,\n"
+    "  \"network_mode\": \"offline\",\n"
+    "  \"online_news\": true,\n"
+    "  \"news_area_version\": 1,\n"
+    "  \"online_reports\": true,\n"
+    "  \"developer_mode\": true,\n"
+    "  \"online_play\": true,\n"
+    "  \"online_play_server\": \"socom.cc\",\n"
+    "  \"online_play_consent\": \"socom.cc\",\n"
+    "  \"online_play_consent_card\": 2,\n"
+    "  \"online_play_ask_again\": false,\n"
+    "  \"online_play_port_offset\": 123,\n"
+    "  \"local_play\": false,\n"
+    "  \"local_play_address\": \"192.168.77.5/24\",\n"
+    "  \"local_play_consent\": \"\",\n"
+    "  \"enhanced\": {\"default\": \"enhanced\", \"af\": \"16\", \"text\": \"on\", "
+    "\"readout\": \"on\", \"notice\": \"on\", \"wide\": \"fill\", \"smooth\": \"x2\", "
+    "\"sas\": \"sinc\", \"tess\": \"2\", \"cull\": \"on\", \"upscale\": \"fsr1\", "
+    "\"stick\": \"on\", \"load\": \"auto\", \"twin\": \"on\", \"ssaa\": \"2\", \"mips\": \"on\", "
+    "\"texpack\": \"on\", \"pad\": \"late\", \"shadow\": \"soft\", \"peak\": \"limit\", "
+    "\"texscale\": \"2\", \"smart2d\": \"on\", \"depth\": \"32\", \"wideshape\": \"adaptive\"},\n"
+    "  \"title_play\": {\"TEST00001\": {\"mode\": \"ace\", \"af\": \"0\", \"readout\": \"off\", "
+    "\"wide\": \"off\", \"sas\": \"off\", \"cull\": \"off\", \"stick\": \"off\", "
+    "\"twin\": \"off\", \"mips\": \"off\", \"pad\": \"off\", \"peak\": \"off\", "
+    "\"smart2d\": \"off\", \"wideshape\": \"32:9\", \"logic_60\": \"off\", "
+    "\"ace_offer\": \"shown\"}},\n"
+    "  \"texture_packs\": {\"TEST00001\": \"" V010_PACK "\"},\n"
+    "  \"font_note_hidden\": [\"TEST00001\"],\n"
+    "  \"reduce_motion\": true,\n"
+    "  \"reduce_motion_choice\": \"on\",\n"
+    "  \"high_contrast_focus\": \"off\",\n"
+    "  \"interface_size\": 150,\n"
+    "  \"text_size\": 125,\n"
+    "  \"ui_sounds\": true,\n"
+    "  \"launcher_music\": true,\n"
+    "  \"launcher_music_volume\": 30,\n"
+    "  \"save_backup_keep\": 2,\n"
+    "  \"launcher_game_music\": false,\n"
+    "  \"launcher_theme\": \"walk-theme\",\n"
+    "  \"theme_unlocks\": [\"walk-theme\"],\n"
+    "  \"library_sort\": \"name\",\n"
+    "  \"share_system_libraries\": false,\n"
+    "  \"build_speed\": \"fastest\",\n"
+    "  \"check_updates_at_start\": true,\n"
+    "  \"update_question_asked\": true,\n"
+    "  \"discord_presence\": true,\n"
+    "  \"achievements_enabled\": true,\n"
+    "  \"download_cover_art\": true,\n"
+    "  \"cheats\": true,\n"
+    "  \"picker_folder\": \"Discs\",\n"
+    "  \"rebuild_prompt_version\": \"0.0.4\",\n"
+    "  \"nickname\": \"Walker\",\n"
+    "  \"nickname_asked\": true,\n"
+    "  \"master_volume\": 35\n"
+    "}\n";
+static const char k_v010_library[] =
+    "{\n"
+    "  \"schema_version\": 1,\n"
+    "  \"games\": [\n"
+    "    {\n"
+    "      \"disc_id\": \"TEST00001\",\n"
+    "      \"title_name\": \"Synthetic game\",\n"
+    "      \"disc_version\": \"1.02\",\n"
+    "      \"iso_path\": \"synthetic.iso\",\n"
+    "      \"source_image_path\": \"synthetic.cso\",\n"
+    "      \"content_sha1\": \"0123456789abcdef0123456789abcdef01234567\",\n"
+    "      \"content_crc32\": \"89abcdef\",\n"
+    "      \"prepared_root\": \"prepared/TEST00001\",\n"
+    "      \"title_id\": \"synthetic-title\",\n"
+    "      \"iso_size_bytes\": 123456789,\n"
+    "      \"status\": 5,\n"
+    "      \"is_experimental\": false,\n"
+    "      \"executable_eboot_kind\": 0,\n"
+    "      \"executable_boot_kind\": 0,\n"
+    "      \"executable_selection\": 0,\n"
+    "      \"executable_boot_fallback\": false,\n"
+    "      \"boot_executable\": \"BOOT.BIN\",\n"
+    "      \"selected_executable\": \"EBOOT.BIN\",\n"
+    "      \"is_prepared\": true,\n"
+    "      \"assets_staged\": true,\n"
+    "      \"extracted_asset_count\": 11,\n"
+    "      \"extracted_audio_count\": 5,\n"
+    "      \"extracted_visual_count\": 4,\n"
+    "      \"extracted_layout_count\": 2,\n"
+    "      \"last_played\": \"2026-12-20 18:30\"\n"
+    "    }\n"
+    "  ]\n"
+    "}\n";
+
+/* Every line of `before` is in `after` too. Only its end may differ: a comma, or parts of a play mode
+ * that are newer than v0.1.0. */
+static bool v010_lines_kept(const char *before, const char *after) {
+    bool kept = true;
+    for (const char *line = before; *line;) {
+        const char *end = strchr(line, '\n');
+        size_t length = (size_t)(end - line);
+        if (length && line[length - 1u] == ',') length--;
+        if (length > 1u && line[length - 1u] == '}' && line[length - 2u] == '"') length--;
+        char text[1024];
+        assert(length < sizeof(text));
+        snprintf(text, sizeof(text), "%.*s", (int)length, line);
+        const char *at = strstr(after, text);
+        if (!at || !strchr(",}\n", at[length])) {
+            fprintf(stderr, "FAIL: lost from a file of v0.1.0: %s\n", text);
+            kept = false;
+        }
+        line = end + 1;
+    }
+    return kept;
+}
+
+static void test_files_of_v010_are_read(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    NkLibrary *library = (NkLibrary *)calloc(1, sizeof(NkLibrary));
+    char settings_path[NK_MAX_PATH], library_path[NK_MAX_PATH];
+    const char sep = nk_platform_path_separator();
+    assert(app && library);
+    snprintf(settings_path, sizeof(settings_path), "%s%cv010-settings.json", native_test_get_root(), sep);
+    snprintf(library_path, sizeof(library_path), "%s%cv010-library.json", native_test_get_root(), sep);
+    write_text_file(settings_path, k_v010_settings);
+    for (int start = 0; start < 2; start++) {
+        memset(app, 0, sizeof(*app));
+        assert(player_app_load_settings(app, settings_path) == NK_OK && !app->settings_unreadable);
+        const PlayerSettings *s = &app->settings;
+        PlayerPlayResolved play;
+        assert(s->resolution_scale == 3 && s->fullscreen && !s->vsync && s->master_volume == 35);
+        assert(s->interface_size_pct == 150 && s->text_size_pct == 125 && s->save_backup_keep == 2);
+        assert(s->online_play && !strcmp(s->online_play_server, "socom.cc") && s->nickname_asked &&
+               !strcmp(s->nickname, "Walker") && s->cheats && s->library_sort == PLAYER_LIBRARY_SORT_NAME);
+        assert(s->enhanced.library == PLAYER_PLAY_ENHANCED && player_app_has_game_settings(app, "TEST00001") &&
+               !player_app_has_game_settings(app, "TEST00002"));
+        player_play_resolve(s, "TEST00001", &play);
+        assert(play.mode == PLAYER_PLAY_ACE && play.part[PLAYER_PART_FILTERING] == 0);
+        /* What v0.1.0 had no word for starts as it does for a new player. */
+        assert(!s->moving_icons && s->icon_size == 0 && !s->skip_android_build_note && !s->collection_folder[0]);
+        assert(!s->gpu_kill_variants && !s->gpu_prewarm && !s->gpu_startup_check);
+        assert(player_app_save_settings(app, settings_path) == NK_OK);
+        char *saved = read_text_file(settings_path);
+        assert(saved && v010_lines_kept(k_v010_settings, saved));
+        free(saved);
+    }
+
+    write_text_file(library_path, k_v010_library);
+    for (int start = 0; start < 2; start++) {
+        nk_library_init(library);
+        assert(nk_library_load(library, library_path) == NK_OK && library->count == 1);
+        const NkGameEntry *game = &library->entries[0];
+        assert(!strcmp(game->disc_id, "TEST00001") && !strcmp(game->source_image_path, "synthetic.cso") &&
+               game->status == NK_STATUS_PLAYABLE && game->is_prepared && game->assets_staged &&
+               game->iso_size_bytes == 123456789u && !strcmp(game->last_played, "2026-12-20 18:30"));
+        /* No disc number, no pending setup and no test result: the game is as installed as it was. */
+        assert(!game->disc_number && !game->needs_disc_setup && !game->device_test.outcome[0]);
+        assert(nk_library_save(library, library_path) == NK_OK);
+        char *saved = read_text_file(library_path);
+        assert(saved && v010_lines_kept(k_v010_library, saved));
+        free(saved);
+    }
+    free(library);
+    free(app);
+    printf("PASS: settings and a library written by v0.1.0 keep every line after an update\n");
+}
+
 /* #6091: v0.1.0 drew Authentic at the Resolution row's scale. Whoever played it at 2x or more is in
  * Enhanced with that scale and nothing else on: the library, or one game. Each case is a settings
  * file of v0.1.0 ("enhanced" with its parts, "title_play" without a scale). */
@@ -64992,6 +65176,12 @@ static int run_player_state_test(int argc, char **argv) {
         test_device_results();
         return focused_run_status();
     }
+    if (argc == 2 && strcmp(argv[1], "--v010-files") == 0) {
+        native_test_create_root("v010-files");
+        native_test_isolate_user_data_roots();
+        test_files_of_v010_are_read();
+        return focused_run_status();
+    }
     if (argc == 2 && strcmp(argv[1], "--collection") == 0) {
         native_test_create_root("collection");
         native_test_isolate_user_data_roots();
@@ -65963,6 +66153,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_play_mode_depth_settings();
     test_play_mode_render_scale();
     test_scaled_authentic_moves_to_enhanced();
+    test_files_of_v010_are_read();
     test_large_settings_round_trip(2503);
     test_large_settings_round_trip(4096);
     test_play_mode_glyphs_settings();
