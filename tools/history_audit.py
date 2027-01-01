@@ -260,7 +260,8 @@ def _git(cmd: list[str], repo_root: Path = ROOT) -> str:
 
 def _object_listing(repo_root: Path) -> list[str]:
     """Every reachable object as a ``<sha> <path>`` line, from one ``rev-list``."""
-    return _git(["rev-list", "--objects", "--all"], repo_root=repo_root).splitlines()
+    output = _git(["rev-list", "--objects", "--all"], repo_root=repo_root)
+    return [line for line in output.split("\n") if line]  # a path may hold what splitlines() splits at
 
 
 #: A gitlink (submodule) entry names a commit, not a blob.
@@ -385,16 +386,17 @@ def audit_history_tree_paths(repo_root: Path = ROOT,
     return findings
 
 
-def _named_objects(raw_objects: list[str]) -> dict[str, str]:
-    """Each object of a ``rev-list --objects`` listing that has a path, with that path."""
-    candidates: dict[str, str] = {}
+#: The path of a blob that only a ref names: no commit's tree holds it.
+NO_TREE_PATH = "<no_path>"
+
+
+def _listed_objects(raw_objects: list[str]) -> dict[str, str]:
+    """Each object of a ``rev-list --objects`` listing with its path, which is empty when git gives none."""
+    listed: dict[str, str] = {}
     for line in raw_objects:
-        parts = line.strip().split(None, 1)
-        if len(parts) != 2:
-            continue
-        object_id, path = parts
-        candidates.setdefault(object_id, path)
-    return candidates
+        object_id, _, path = line.partition(" ")
+        listed.setdefault(object_id, path)
+    return listed
 
 
 def _object_info(repo_root: Path, ids: list[str]) -> dict[str, tuple[str, int]]:
@@ -431,17 +433,23 @@ def _object_info(repo_root: Path, ids: list[str]) -> dict[str, tuple[str, int]]:
 def _reachable_blob_ids(repo_root: Path,
                         raw_objects: list[str] | None = None,
                         object_info: dict[str, tuple[str, int]] | None = None) -> dict[str, str]:
-    """Return each reachable blob object exactly once, with one observed path."""
+    """Return each reachable blob object exactly once, with one observed path.
+
+    When a ref names a blob itself, ``rev-list`` lists the blob first and without a path, also
+    when a commit's tree holds it. The path then comes from the trees.
+    """
     if raw_objects is None:
         raw_objects = _object_listing(repo_root)
-    candidates = _named_objects(raw_objects)
+    listed = _listed_objects(raw_objects)
     if object_info is None:
-        object_info = _object_info(repo_root, list(candidates))
-    return {
-        object_id: path
-        for object_id, path in candidates.items()
-        if object_info[object_id][0] == "blob"
-    }
+        object_info = _object_info(repo_root, list(listed))
+    blobs = {object_id: path for object_id, path in listed.items() if object_info[object_id][0] == "blob"}
+    if "" in blobs.values():
+        in_trees: dict[str, str] = {}
+        for _mode, object_id, path in _path_listing(repo_root):
+            in_trees.setdefault(object_id, path)
+        blobs = {object_id: path or in_trees.get(object_id, NO_TREE_PATH) for object_id, path in blobs.items()}
+    return blobs
 
 
 def _binary_magic(data: bytes) -> str | None:
@@ -673,26 +681,17 @@ def audit_large_blobs(repo_root: Path = ROOT, size_threshold: int = 500 * 1024,
     ``object_info`` is the report's one ``cat-file --batch-check`` answer for the same
     listing; without it this pass asks git itself.
     """
-    large_blobs: list[dict] = []
     if raw_objects is None:
         raw_objects = _object_listing(repo_root)
-
-    # Map sha to path
-    sha_to_path: dict[str, str] = {}
-    for line in raw_objects:
-        parts = line.strip().split(None, 1)
-        if len(parts) == 2:
-            sha_to_path[parts[0]] = parts[1]
-
     if object_info is None:
         # The same checked batch-check as the other passes: a git failure or an object it
         # cannot read raises instead of reporting no large blobs.
-        object_info = _object_info(repo_root, list(sha_to_path))
+        object_info = _object_info(repo_root, list(_listed_objects(raw_objects)))
 
     large_blobs = [
         {"sha": sha, "size": object_info[sha][1], "path": path}
-        for sha, path in sha_to_path.items()
-        if object_info[sha][0] == "blob" and object_info[sha][1] >= size_threshold
+        for sha, path in _reachable_blob_ids(repo_root, raw_objects, object_info).items()
+        if object_info[sha][1] >= size_threshold
     ]
     return sorted(large_blobs, key=lambda b: b["size"], reverse=True)
 
@@ -749,7 +748,7 @@ def generate_full_history_audit_report(repo_root: Path = ROOT,
     # questions. The path pass reads every commit's tree entries instead, because
     # the object listing names each object under one path only.
     raw_objects = _object_listing(repo_root)
-    object_info = _object_info(repo_root, list(_named_objects(raw_objects)))
+    object_info = _object_info(repo_root, list(_listed_objects(raw_objects)))
     baseline = get_repository_baseline(repo_root, raw_objects)
     tree_findings = audit_history_tree_paths(repo_root)
     metadata_findings = audit_history_commit_metadata(repo_root)

@@ -393,6 +393,13 @@ class TestPublicExport(unittest.TestCase):
         tag = next(row for row in base["ref_sample"] if row.endswith("/v1")).split()[0]
         commits = len({row.split()[0] for row in base["ref_sample"] if " commit\t" in row} | {main})
         nested = dict(report, findings=[dict(found, path="a/b/" + found["path"])])
+        content = dict(found, code="HISTORICAL_BLOB_MAGIC")
+        message = dict(found, code="COMMIT_LOG_SECRET", path="<commit_message>", commit="0" * 12)
+        two_large = dict(report, large_blobs=[blob, dict(blob, sha=twin(blob["sha"]))],
+                         summary=dict(report["summary"], large_blobs_over_500kb=2))
+
+        def finding(row, **counts):
+            return dict(counted(**counts), findings=[row])
         good = build_public_export.GateResult("other", True, "checked")
         for rc, body, expected in (
             (0, clean, 0), (1, report, 0), (2, None, 1), (-9, None, 1), (0, {}, 1),
@@ -409,6 +416,20 @@ class TestPublicExport(unittest.TestCase):
             # Two folders and the root are three trees, where the rows named one.
             (1, dict(nested, baseline=dict(base, total_objects=least + 1)), 1),
             (1, dict(nested, baseline=dict(base, total_objects=least + 2)), 0),
+            (1, dict(reviewed(commit=other, path="a/b/c"), baseline=dict(base, total_objects=least + 2)), 1),
+            (1, dict(reviewed(commit=other, path="a/b/c"), baseline=dict(base, total_objects=least + 3)), 0),
+            (1, dict(two_large, baseline=dict(base, total_objects=least)), 1),
+            (1, dict(two_large, baseline=dict(base, total_objects=least + 1)), 0),
+            # What a finding is about decides the form of its id: a file's content, a commit's message, or a path.
+            (1, finding(content), 0), (1, finding(dict(content, commit="0" * 12)), 1),
+            (1, finding(dict(found, code="HISTORICAL_PATH_PREFIX", commit="0" * 12)), 0),
+            (1, finding(message, total_commits=commits), 1), (1, finding(message, total_commits=commits + 1), 0),
+            (1, finding(dict(message, commit=main[:12]), total_commits=commits), 0),
+            (1, finding(dict(message, commit=other)), 1), (1, finding(dict(message, path="safe.txt")), 1),
+            (1, finding(dict(content, path="<commit_message>")), 1),
+            # Objects of two kinds may share their first digits: the short id is the blob's.
+            (1, dict(one_more_ref(twin(blob["sha"]), "tag", total_objects=least),
+                     findings=[dict(found, commit="blob:" + blob["sha"][:12])]), 0),
             (1, counted(ref_sample=base["ref_sample"][::-1]), 1),
             (1, counted(ref_sample=base["ref_sample"][:-1] + base["ref_sample"][:1]), 1),
             (1, counted(ref_sample=[base["ref_sample"][0]] * len(base["ref_sample"])), 1),

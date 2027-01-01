@@ -279,7 +279,7 @@ class TestHistoryAudit(unittest.TestCase):
                           [(f["code"], f["path"]) for f in shared["findings"]])
 
             listing = history_audit._object_listing(root)
-            info = history_audit._object_info(root, list(history_audit._named_objects(listing)))
+            info = history_audit._object_info(root, list(history_audit._listed_objects(listing)))
             paths = history_audit._path_listing(root)
             self.assertEqual(
                 [f.to_dict() for f in history_audit.audit_history_tree_paths(root, paths)],
@@ -495,6 +495,27 @@ class TestHistoryAudit(unittest.TestCase):
             findings = history_audit.audit_history_blob_contents(root, private_roots=())
         self.assertEqual([(f.code, f.path) for f in findings], [("HISTORICAL_BLOB_MAGIC", "note.dat")])
         self.assertIsNone(history_audit._binary_magic(b"note: \0PSF"))
+
+    def test_a_ref_that_names_a_blob_does_not_hide_it(self):
+        # Git lists such a blob without a path, whether a commit's tree holds it too or not.
+        header = "\0PSF" + "\0" * 40
+        for path in ("folder/note.dat", history_audit.NO_TREE_PATH):
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "folder").mkdir()
+                if path == history_audit.NO_TREE_PATH:
+                    self._repo_with_removed_blob(root, "other.dat", "other\n")
+                    (root / "loose").write_text(header, encoding="utf-8")
+                    blob = run_git(["hash-object", "-w", "loose"], cwd=root, check=True,
+                                   capture_output=True, text=True).stdout.strip()
+                else:
+                    blob = self._repo_with_removed_blob(root, path, header)
+                run_git(["update-ref", "refs/tags/file", blob], cwd=root, check=True)
+                report = history_audit.generate_full_history_audit_report(root, root / "absent.json")
+                self.assertEqual([(f["code"], f["commit"], f["path"]) for f in report["findings"]],
+                                 [("HISTORICAL_BLOB_MAGIC", "blob:" + blob[:12], path)])
+                large = history_audit.audit_large_blobs(root, size_threshold=len(header))
+                self.assertIn((blob, path), [(row["sha"], row["path"]) for row in large])
 
     def test_reviewed_blob_is_reported_but_not_a_finding(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -236,10 +236,15 @@ _REF_ROW = re.compile(rf"{_GIT_ID} (?:commit|tree|blob|tag)\t"
 
 
 def _history_finding(row: object) -> bool:
-    return (isinstance(row, dict)
-            and all(isinstance(row.get(key), str) and row[key].strip()
-                    for key in ("category", "code", "commit", "path", "detail"))
-            and re.fullmatch(r"(?:blob:)?[0-9a-f]{12}", row["commit"]) is not None)
+    if not (isinstance(row, dict) and all(isinstance(row.get(key), str) and row[key].strip()
+                                          for key in ("category", "code", "commit", "path", "detail"))):
+        return False
+    # A finding in a commit's message names the commit, one in a file's content the blob. One about a path
+    # names the blob there, or the commit of a gitlink.
+    message = row["code"].startswith("COMMIT_LOG_")
+    kind = "" if message else "blob:" if row["code"].startswith("HISTORICAL_BLOB_") else "(?:blob:)?"
+    return (message == (row["path"] == "<commit_message>")
+            and re.fullmatch(kind + "[0-9a-f]{12}", row["commit"]) is not None)
 
 
 def _large_blob(row: object) -> bool:
@@ -255,9 +260,11 @@ def _one_history(baseline: dict, findings: list[dict], reviewed: list[dict], lar
 
     Git lists each ref once, in name order, and gives every id one length. The baseline is the listed
     ``origin/main``. A finding is open or reviewed, never both. The commits, trees, blobs and tags the rows
-    name are among the objects counted, and each is of one kind only. A path needs a tree for each of its
-    folders and one for the root. Whether an object, a path or a ref really exists is not checked: that would
-    be the scan again. A repository without a ref is possible (a detached ``HEAD``).
+    name are among the objects counted, and each is of one kind only. A finding's id is short: it stands for
+    the full id of its own kind that begins with it, and is refused when only one of another kind does. A
+    path needs a tree for each of its folders and one for the root. Whether an object, a path or a ref really
+    exists is not checked: that would be the scan again. A repository without a ref is possible (a detached
+    ``HEAD``).
     """
     refs = [row.split(maxsplit=2) for row in baseline["ref_sample"]]
     names = [name for _, _, name in refs]
