@@ -2293,8 +2293,14 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
             if not (linked_branch and ends_straight_line(elf, addr, w, ranges)):
                 run_on(addr, 8, *((regs, slots) if is_likely(w) else after))
     if again:
-        while before := {word for at in hands_on for word in follows.get(at, ())} - hands_on:
-            hands_on |= before
+        # Every word from which a path leads to one of hands_on. A round looks only at the words the
+        # round before added, so each word's predecessors are read once ("backward" counts them).
+        frontier = hands_on
+        counts["backward"] = 0
+        while frontier:
+            counts["backward"] += len(frontier)
+            frontier = {word for at in frontier for word in follows.get(at, ())} - hands_on
+            hands_on |= frontier
         notes.again.update(addr for addr, word in again.items() if word in hands_on)
     if exact:
         notes.later = bool(again) or jumps_away and bool(labels) and any(

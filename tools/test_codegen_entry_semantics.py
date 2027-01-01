@@ -1523,6 +1523,34 @@ class SpExitWalkFanOutTests(unittest.TestCase):
         self.assertEqual(work["fanouts"] + work["skipped"], jumps, work)
         self.assertEqual(result, _stock_sp_exit_walk(elf, _WALK_BASE, insns, labels))
 
+    @staticmethod
+    def _shared_tail_exits(size: int) -> list[int]:
+        # Two writes of $sp, then `size` plain words that every later exit shares, with a loop back
+        # over them. Each of the size / 8 exits is a `jr t0` that a branch may skip.
+        words = [0x8C9D0000, 0x8C9D0004] + [0x25080001] * size  # lw sp twice, addiu t0
+        words += [_beq_words(len(words), 2), 0]
+        for _ in range(size // 8):
+            at = len(words)
+            words += [_beq_words(at, at + 4), 0, 0x01000008, 0]
+        return words + [0x03E00008, 0x8C9D0008]  # jr ra with another lw sp
+
+    def test_tail_exits_share_the_backward_walk(self):
+        """#3462: the search for the writes that a TAIL transfer can follow (docs/ARCHITECTURE.md,
+        Coming back to a frame) reads each word's predecessors once. It read those of every word
+        found so far in each round: 12,601,862 for the 6,150 words of the larger body here."""
+        for size in (512, 4096):
+            with self.subTest(size=size):
+                elf, insns, labels = _walk_flow(self._shared_tail_exits(size))
+                notes = codegen._SpNotes()
+                work: dict[str, int] = {}
+                _, exits, _, _ = codegen._sp_walk_pass(
+                    elf, _WALK_BASE, insns, labels, _walk_span(elf), ({}, {}), work, notes,
+                    exact=True)
+                self.assertEqual(len(exits), size // 8 + 1)
+                self.assertEqual(notes.again, {_WALK_BASE + 4})
+                self.assertGreaterEqual(work["backward"], size, work)
+                self.assertLessEqual(work["backward"], len(insns), work)
+
     def test_the_walk_gives_the_stock_verdicts(self):
         rng = random.Random(20261112)
         walked = 0
