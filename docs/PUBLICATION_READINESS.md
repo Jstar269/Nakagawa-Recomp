@@ -740,8 +740,8 @@ under exactly the conditions it applies to a test (new to the base tree, unclass
 by the candidate profile, admitted by a rule), so the residual name, the lookup, `contrib_refresh.py`,
 `provenance_refresh.py` and `admit_paths.py` (`ADMISSION_NOT_NEEDED`, `COMPOSE_V4_NOT_NEEDED`) treat a covered page as
 they treat a covered test. Unlike a test, a page is never dropped by the rule: removing a published page, or
-renaming one (the old path is a removal), still needs the maintainer's admission, and so does a byte-identical
-import.
+renaming one (the old path is a removal), still needs the maintainer's policy delta. A byte-identical import still
+needs an admission.
 
 **What it relies on.** The rule reads a page's own bytes, the paths beside it and the index row. What a page says
 is checked where every edit of an existing page is checked: review, `python tools/lint_docs.py` (a broken link)
@@ -950,7 +950,7 @@ contributor's pull request only says where each new file came from
 
 | Failure | Cause | Fix |
 | --- | --- | --- |
-| `REFRESH_NEW_PATH_REQUIRES_ADMISSION` | An added or removed path is not approved by the verified delta | Admit it (step 2), or drop the path |
+| `REFRESH_NEW_PATH_REQUIRES_ADMISSION` | An added or removed path is not approved by the verified delta | Admit an added path (step 2), issue the [policy delta](#v4-policy-deltas) for a removal, or drop the change |
 | `POLICY_DELTA_AUTHORITY_REQUIRED` | The profile changed and no delta named after the change sits beside the trusted ledger, or `origin/main` is stale, so the change is measured from an older base | Fetch `origin`, record step 2 for exactly this change, or fast-forward the authority checkout |
 | `REFRESH_HOSTED_VERDICT_FAIL` | The hosted attestation would fail the refreshed tree | Fix each finding it names |
 | Hosted check: HTTP 404 fetching the policy delta | The private records are not on the private `main` | Step 3 |

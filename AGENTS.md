@@ -159,7 +159,7 @@ swaps, cables) are the person's, never simulated or assumed. The device writes a
 
 ### New files: what to put in the pull request
 
-Only the maintainer's admission adds or removes a public path, unless a trusted class rule covers it
+Only the maintainer admits a new public path or approves the removal of one, unless a trusted class rule covers it
 ([tests](CONTRIBUTING.md#new-test-files), [pages](CONTRIBUTING.md#new-documentation-pages),
 [issue forms, titles and Ace packages](CONTRIBUTING.md#new-forms-titles-and-ace-packages)). For each new file, say
 that you wrote it (with which AI tool, if any), or give its source project, exact upstream revision and
@@ -241,7 +241,7 @@ with default output byte-identical, how HLE code reads its arguments, and when a
   maintainers** on. The maintainer's agents push to topic branches on `origin`, which they may push before the pull
   request opens. Nobody pushes to `main`.
 - Delete your own branch once its change has landed or you drop the work
-  ([how to tell it landed](CONTRIBUTING.md#after-your-pull-request-lands)). Never delete someone else's (Section 3).
+  ([how to tell it landed](CONTRIBUTING.md#after-your-pull-request-lands)).
 
 ## 9. Validation and gate routing
 
@@ -249,8 +249,8 @@ with default output byte-identical, how HLE code reads its arguments, and when a
 Report each as `PASS`, `FAIL`, `SKIP`, `BLOCKED`, or `NOT_RUN`.
 
 - Before the push, run `contrib-check`, then the local focused gates of each changed surface's row in
-  [The full gates](CONTRIBUTING.md#the-full-gates) (Linux: `make CC=gcc` for `mingw32-make`). The hosted ones and the
-  other full gates that apply must pass on the published head.
+  [The full gates](CONTRIBUTING.md#the-full-gates) (Linux: `make CC=gcc` for `mingw32-make`). Run the other full
+  gates that apply too.
 - A publication or provenance change always runs its row's gates. A workflow or configuration change runs its row's
   gates, the full applicable hosted matrix on its own head included.
 - Before the first push, check [Findings to pre-empt](.github/REVIEW.md#findings-to-pre-empt).

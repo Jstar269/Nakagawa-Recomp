@@ -291,9 +291,10 @@ blob 2 MiB, 14.8 MB of content. The verifier has nine ceilings:
 * **From each `cat-file` header, before it reads the blob:** 64 MiB per blob and
   512 MiB per tree.
 * **Before the strict JSON reader parses a document** (`strict_json`): 32 MiB. The
-  trusted ledger is in memory by then. One more look at the candidate's committed
-  ledger, for its schema number only (`_declares_hashed_ledger`), uses the plain JSON
-  reader: there only the 64 MiB per blob above applies.
+  trusted ledger is in memory by then. `_declares_hashed_ledger` parses the
+  candidate's committed ledger once more, whole, with the plain JSON reader, and uses
+  only its schema number. This ceiling does not apply there. The blob and tree
+  ceilings above do, because the ledger was read with the other blobs.
 * **After it parses the trusted ledger, when the run reads approvals:** 100,000
   approvals.
 

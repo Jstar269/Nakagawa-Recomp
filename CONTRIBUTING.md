@@ -50,7 +50,8 @@ your own, with its own provenance authority, see [docs/FORKING.md](docs/FORKING.
    or a deleted one the ledger lists under that rule, needs nothing more: the tool publishes it (or drops it) and
    stages the profile and the ledger. So does a new page the [documentation class rule](#new-documentation-pages)
    covers and a qualifying [issue form, title or Ace package](#new-forms-titles-and-ace-packages). The tool refuses
-   other additions and removals, so say so in the pull request and a maintainer admits it.
+   other additions and removals, so say so in the pull request: a maintainer admits the new file or approves the
+   removal.
    [Provenance controls](#provenance-controls) lists each refusal.
 7. **Disclose AI help.** End each commit an AI tool helped produce with one `Assisted-by:` line per tool
    ([how](docs/AI_USAGE.md#disclosing-ai-help-in-commits)), and say so in the pull request. If you work
@@ -191,8 +192,8 @@ covers a page that is all of these:
 
 For such a page, stage it and run `make contrib-refresh`: it adds the path to `assets/public_source_profile.json`,
 writes its ledger entry (class `reviewed_documentation`) and stages both. You do not need an admission or a policy
-delta. The page still has to pass `python tools/lint_docs.py` and the publication audit, like any page. The rule covers new pages only: deleting or renaming a page is a removed
-public path, which a maintainer admits. A page the rule refuses (one that discusses licences or where code came
+delta. The page still has to pass `python tools/lint_docs.py` and the publication audit, like any page. The rule covers new pages only. Deleting a page, or renaming
+one (the old path is a removal), waits for a maintainer's approval. A page the rule refuses (one that discusses licences or where code came
 from, for example) keeps the per-path route, and `contrib-refresh` names the reason. The
 [full rule](docs/PUBLICATION_READINESS.md#the-documentation-class-rule) lists each condition exactly.
 
@@ -354,6 +355,7 @@ labelled [`no-disc-needed`](https://github.com/Jstar269/nakagawa-recomp/labels/n
   issue, and `docs/STATUS.md` in the same change only if one of that page's statements changes;
   label hypotheses and informational notes explicitly.
 - Preserve existing SPDX, copyright, and provenance notices. For a new file, use an SPDX identifier only when its origin/license are actually known; do not invent a copyright owner or provenance claim.
+- For project-authored source, use `GPL-3.0-or-later`; for inherited/upstream-derived source, preserve the SPDX identifier and notices required by its provenance record.
 - Keep the core generic ([AGENTS.md section 6](AGENTS.md#6-correctness-and-evidence)): no title-specific branch, title-keyed override or private guest address in `src/rt/` or generic `tools/` code. Behavior one game needs goes in its manifest/config, with evidence, a regression or route, and a retirement criterion.
 
 ### Launcher strings
@@ -590,7 +592,7 @@ local focused gates for each changed surface before the push, and the hosted one
 | FPU/VFPU conversion | relevant `tools/test_*fpu*.py` plus `fp-convert-selftest`/`vfpu-interp-selftest` |
 | publication/provenance | `tools/policy_sync.py`, both publication-audit legs (the command above, with and without `--worktree`), and `tools/modified_file_notice_audit.py` |
 | docs and agent policy | `python -m unittest tools.test_lint_docs tools.test_dco_policy`, markdownlint (below), and `python tools/audit_public_issue_links.py` |
-| workflow/configuration | Local: `tools/test_ci_paths.py` and pre-commit. On the published head: the full applicable hosted matrix. A fork's pull request runs it on every push once Ready, and for a branch of this repository a maintainer adds the `ci-full-matrix` label ([Quick and full checks](docs/CI.md#quick-and-full-checks)). A change to a CI-protected file (workflows, `.pre-commit-config.yaml`, `tools/requirements-lock.txt`, the CI and publication-gate tools; the `CI_CHANGE_UNAPPROVED` row in [Trusted CI verdict](docs/CI.md#trusted-ci-verdict) is the list) fails `Trusted CI verdict` until the maintainer approves it ("Approving a CI change" in that section): say in the pull request that it needs that approval |
+| workflow/configuration | Local: `tools/test_ci_paths.py` and pre-commit. On the published head: the full applicable hosted matrix. While `NK_CI_TIERS` is `on`, a Ready pull request from a fork runs it on every push, and for one from a branch of this repository a maintainer adds the `ci-full-matrix` label and re-runs all jobs of its `CI` run. While it is not, every Ready pull request runs it ([Quick and full checks](docs/CI.md#quick-and-full-checks)). A change to a CI-protected file (workflows, `.pre-commit-config.yaml`, `tools/requirements-lock.txt`, the CI and publication-gate tools; the `CI_CHANGE_UNAPPROVED` row in [Trusted CI verdict](docs/CI.md#trusted-ci-verdict) is the list) fails `Trusted CI verdict` until the maintainer approves it ("Approving a CI change" in that section): say in the pull request that it needs that approval |
 | LLE CPU / domain modes | `tools/test_cpu_lle.py`, `tools/test_domain_mode.py`, then `mingw32-make native-core-tests` |
 
 The whole Python suite
@@ -659,6 +661,8 @@ a file you wrote need no new admission, as long as that claim still holds. The e
 byte-identical from another project: the admission binds its exact bytes. To change one, ask first. An update to a new
 upstream revision keeps it byte-identical and pins its row in that directory's `PROVENANCE.md` again; a change of your
 own moves the row to LOCAL DELTA. Both wait for the maintainer ([what to do](#provenance-controls)).
+Removing a published file needs no admission. The maintainer approves the change of the published file list instead
+([policy deltas](docs/PUBLICATION_READINESS.md#v4-policy-deltas)); only a test the class rule published needs neither.
 Before admitting, the maintainer's tool checks the new files against the rewriting hooks the base branch's `.pre-commit-config.yaml` declares (today
 trailing whitespace and end of file) and against Git's LF line-ending normalization. It refuses if either would
 change a byte. Run `python -m pre_commit run --files <new files>`, convert any CRLF line endings to LF yourself

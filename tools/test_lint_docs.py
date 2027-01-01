@@ -2391,8 +2391,9 @@ class TestContributorRules(unittest.TestCase):
                     f"tools/contrib_check.py run: {gates}\n.github/workflows/ci.yml ci_required: {needs}")
         self.assertTrue(gates and needs, evidence)
         self.assertIn("Before the push, run `contrib-check`, then the local focused gates", policy, evidence)
-        self.assertIn("The hosted ones and the other full gates that apply must pass on the published head", policy,
-                      evidence)
+        self.assertIn("Run the other full gates that apply too.", policy, evidence)
+        # Most pull requests get the full hosted checks on the batch that lands them (docs/CI.md), not on their own head.
+        self.assertNotIn("published head", policy, evidence)
         self.assertEqual({gate for gate, name in words.items() if name in listed}, gates, evidence)
         self.assertCountEqual(re.findall(r"`(\w+)`", hosted), needs[0].split(", "), evidence)
         # The table says the same: what only GitHub can run stands after "On the published head:".

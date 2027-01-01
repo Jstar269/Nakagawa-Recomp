@@ -8,10 +8,10 @@ runtime, an interpreter floor, and HLE, moving toward low-level emulation.
 
 - **Private/public boundary:** reject game binaries/assets, firmware, decrypted modules,
   keys, saves, captures, traces, private addresses or paths in any file, test, document,
-  log, or CI artifact. The only exceptions are the ones `AGENTS.md` names: the reviewed PSP key tables in
+  log, or CI artifact. The only exceptions: `AGENTS.md` names the reviewed PSP key tables in
   `src/core/nk_psp_builtin_keys.c` and curated presentation media (section 5), and the facts that the contract of a
-  title manifest or an enhancement package permits (hard limits); and a public key that only checks signatures,
-  such as `assets/update_signing_key.pub`.
+  title manifest or an enhancement package permits (hard limits). The release signing page names the
+  [two public keys](../docs/RELEASE_SIGNING.md#the-public-keys-in-the-build) that only check update signatures.
 - **ABI and transfer safety:** `src/rt/recomp.h` `CpuState` is load-bearing. A layout
   change must bump `SR_CPUSTATE_ABI_VERSION` and update `tools/mem_debug.py`; MIPS `$ra`
   is `r[31]`, with no separate link register.
