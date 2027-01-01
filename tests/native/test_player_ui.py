@@ -13119,7 +13119,7 @@ class NativePlayerUiTests(unittest.TestCase):
                          "WAIT_LAID_OUT=5000")
     # CHECK NOW, until the page has every answer (the player's own limit is 20 seconds); the rest
     # is for a request that should not come.
-    ONLINE_CHECK_NOW = ("WAIT_MS=1300", "KEY_RETURN", "WAIT_ONLINE_CHECK=60000", "WAIT_MS=300")
+    ONLINE_CHECK_NOW = (FINAL_WAIT, "KEY_RETURN", "WAIT_ONLINE_CHECK=60000", "WAIT_MS=300")
     ONLINE_CHECK_NAMES = ("Online play (Experimental)", "Cover art", "Cheat database",
                           "Achievements", "News", "Update check")
     ONLINE_CHECK_ALL_ON = {"download_cover_art": True, "cheats": True,
