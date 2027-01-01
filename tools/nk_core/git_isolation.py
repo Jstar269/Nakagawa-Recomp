@@ -81,6 +81,9 @@ def isolated_git_env(
     env.update({
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_CONFIG_NOSYSTEM": "1",
+        # A replacement ref (`git replace`) makes git show another object under an object's id. A push
+        # sends the object itself, so that is what a tool has to read, check and count.
+        "GIT_NO_REPLACE_OBJECTS": "1",
         # A tool-run git command finishes when it returns. `git commit` (like fetch, merge
         # and rebase) otherwise runs `git maintenance run --auto`, which recent Git detaches
         # into the background, and that process keeps writing .git/objects while the caller

@@ -67,11 +67,15 @@ or a human legal decision.
    materialized bytes. The export commit id and its timestamps are
    intentionally variable snapshot metadata; tracked identity is the tree plus
    `included_content_sha256`, both deterministic for a given source index.
-4. **History and object audit.** `tools/history_audit.py` scans every reachable
-   commit's full message (against the local-path, secret and policy
-   `private_roots` patterns), tree path, ref, and blob content in the proposed
-   history. It recognizes a `PARAM.SFO` by its header even after a rename and deletion.
-   Published history is never rewritten;
+4. **History and object audit.** A clean tip is not sufficient, so
+   `tools/history_audit.py` reads the whole history that the clone's refs reach:
+   every commit's message and every file, a file or folder that only a tag or
+   another ref names included. It looks for local paths, secrets, private
+   repositories and the policy's `private_roots` in text, for prohibited paths, and
+   for the headers of PSP files, so a renamed and removed `PARAM.SFO` is found. It
+   does not follow replacement refs (`git replace`). It does not read an annotated
+   tag's message, a ref's name or a commit's author, and a shallow or grafted clone
+   shows it less than the whole history. Published history is never rewritten;
    a historical blob or commit message the maintainer has reviewed and accepted
    is listed by its exact blob or commit id, finding code, path and reason in
    `assets/history_audit_reviewed.json`, and is reported separately instead of
@@ -183,7 +187,7 @@ The publication audit checks for local user-profile and absolute paths (`LOCAL_P
 It also reports as `LOCAL_PATH` any file that names a developer workspace root listed in
 the `private_roots` of `assets/public_source_profile.json`, the one file allowed to name
 them. That list is tracked, so every audit applies it, hosted CI included, and
-`tools/history_audit.py` checks every reachable blob and commit message against it.
+`tools/history_audit.py` checks every reachable text file and commit message against it.
 Further roots that should not be published in tracked code are supplied out of band via
 `--private-root <path>` or the `PUBLISH_AUDIT_PRIVATE_ROOTS` environment variable
 (semicolon, comma, or newline separated). When no out-of-band root is configured, the

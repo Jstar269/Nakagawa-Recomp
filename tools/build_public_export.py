@@ -213,7 +213,7 @@ def run_publish_audit(repo_root: Path = ROOT) -> GateResult:
 
 
 class HistoryFindings(GateResult):
-    """A completed scan found sensitive history."""
+    """A finished scan found sensitive history. A scan that failed gives a plain :class:`GateResult`."""
 
 
 class UnattestedCandidate(GateResult):
@@ -228,76 +228,6 @@ _UNATTESTED = re.compile(
     r"PROVENANCE_UNVERIFIED: assets/public_provenance_ledger\.json: [^\n]+\n"
     r"publication audit: FAIL \(1 findings across [1-9][0-9]* candidate files, candidate content\)")
 
-# Git reports full SHA-1 or SHA-256 ids. HistoryFinding.to_dict shortens them.
-_GIT_ID = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
-# One git for-each-ref line, with a name git check-ref-format accepts.
-_REF_ROW = re.compile(rf"{_GIT_ID} (?:commit|tree|blob|tag)\t"
-                      r"(?!.*(?:\.\.|@\{|//|/\.|\.lock(?:/|$)|[./]$))refs/[^\x00-\x20\x7f~^:?*\[\\]+")
-
-
-def _history_finding(row: object) -> bool:
-    if not (isinstance(row, dict) and all(isinstance(row.get(key), str) and row[key].strip()
-                                          for key in ("category", "code", "commit", "path", "detail"))):
-        return False
-    # A finding in a commit's message names the commit, one in a file's content the blob. One about a path
-    # names the blob there, or the commit of a gitlink.
-    message = row["code"].startswith("COMMIT_LOG_")
-    kind = "" if message else "blob:" if row["code"].startswith("HISTORICAL_BLOB_") else "(?:blob:)?"
-    return (message == (row["path"] == "<commit_message>")
-            and re.fullmatch(kind + "[0-9a-f]{12}", row["commit"]) is not None)
-
-
-def _large_blob(row: object) -> bool:
-    return (isinstance(row, dict) and isinstance(row.get("sha"), str)
-            and re.fullmatch(_GIT_ID, row["sha"]) is not None
-            and type(row.get("size")) is int and row["size"] >= 500 * 1024
-            and isinstance(row.get("path"), str) and bool(row["path"].strip()))
-
-
-def _one_history(baseline: dict, findings: list[dict], reviewed: list[dict], large: list[dict],
-                 large_count: int) -> bool:
-    """Whether the rows and the counts of a report can describe one history.
-
-    Git lists each ref once, in name order, and gives every id one length. The baseline is the listed
-    ``origin/main``. A finding is open or reviewed, never both. The commits, trees, blobs and tags the rows
-    name are among the objects counted, and each is of one kind only. A finding's id is short: it stands for
-    the full id of its own kind that begins with it, and is refused when only one of another kind does. A
-    path needs a tree for each of its folders and one for the root. Whether an object, a path or a ref really
-    exists is not checked: that would be the scan again. A repository without a ref is possible (a detached
-    ``HEAD``).
-    """
-    refs = [row.split(maxsplit=2) for row in baseline["ref_sample"]]
-    names = [name for _, _, name in refs]
-    main = baseline["git_commit_main"]
-    ids = [object_id for object_id, _, _ in refs] + [row["sha"] for row in large]
-    ids += [main] if main != "unknown" else []
-    named: dict[str, set[str]] = {
-        kind: {object_id for object_id, listed, _ in refs if listed == kind}
-        for kind in ("commit", "tree", "blob", "tag")}
-    named["blob"] |= {row["sha"] for row in large}
-    named["commit"] |= {main} if main != "unknown" else set()
-    short: dict[str, set[str]] = {kind: set() for kind in named}
-    for row in findings + reviewed:
-        kind, _, object_id = row["commit"].rpartition(":")
-        # A row without the blob prefix is a commit's message, or a gitlink: a commit of another repository.
-        if kind or row["path"] == "<commit_message>":
-            short[kind or "commit"].add(object_id)
-    # A finding's short id is one more object only when no full id of its kind begins with it.
-    for kind, object_ids in short.items():
-        named[kind] |= object_ids - {object_id[:12] for object_id in named[kind]}
-    one_kind = all(not any(other.startswith(object_id) for other in named[kind])
-                   for listed, object_ids in named.items() for object_id in object_ids
-                   for kind in named if kind != listed)
-    commits = baseline["total_commits"]
-    # The folders of one path hold each other, so they are different trees. Two paths may share theirs.
-    trees = max([1, len(named["tree"])] + [row["path"].count("/") + 1 for row in findings + reviewed + large])
-    others = trees + max(large_count, len(named["blob"])) + len(named["tag"])
-    return (names == sorted(set(names)) and len({len(object_id) for object_id in ids}) <= 1
-            and all(object_id == main for object_id, _, name in refs if name == "refs/remotes/origin/main")
-            and not ({(row["commit"], row["code"], row["path"]) for row in findings}
-                     & {(row["commit"], row["code"], row["path"]) for row in reviewed})
-            and one_kind and len(named["commit"]) <= commits and commits + others <= baseline["total_objects"])
-
 
 def history_audit_gate_result(data: dict) -> GateResult:
     """Map a ``history_audit --json`` report to the publication-gate verdict.
@@ -307,53 +237,35 @@ def history_audit_gate_result(data: dict) -> GateResult:
     finding (including a single legacy dirty commit) fails closed.  A sanitized
     multi-commit public history legitimately passes; a fresh single-commit
     candidate with a finding must still fail.
+
+    What is checked here is that this is a whole report of a finished scan: its parts, its
+    counts and its verdict fit its list of findings. Whether its rows are true is not checked:
+    the export starts the audit itself, from its own tree, and to check them is to scan again.
     """
     # A report without the counts (schema drift, an error object) is not a clean history.
-    summary = data.get("summary") if isinstance(data, dict) else None
-    if not isinstance(summary, dict):
-        return GateResult("Full-History Audit", False, "history_audit report has no summary")
-    categories = summary.get("category_counts")
-    total = summary.get("total_findings")
-    if (not isinstance(categories, dict) or type(total) is not int
-            or any(type(count) is not int for count in categories.values())):
+    report = data if isinstance(data, dict) else {}
+    summary, baseline, findings = report.get("summary"), report.get("baseline"), report.get("findings")
+    if not isinstance(summary, dict) or not isinstance(baseline, dict) or not isinstance(findings, list):
+        return GateResult("Full-History Audit", False, "history_audit report has no summary, baseline or findings")
+    categories, total = summary.get("category_counts"), summary.get("total_findings")
+    commits, objects = baseline.get("total_commits"), baseline.get("total_objects")
+    if (not isinstance(categories, dict) or any(type(count) is not int for count in categories.values())
+            or type(total) is not int or type(commits) is not int or type(objects) is not int):
         return GateResult("Full-History Audit", False,
-                          "history_audit report has no summary.total_findings and category_counts")
-    baseline = data.get("baseline")
-    findings = data.get("findings")
-    reviewed = data.get("reviewed_findings")
-    large = data.get("large_blobs")
-    large_count = summary.get("large_blobs_over_500kb")
-    if (not isinstance(baseline, dict)
-            or not isinstance(baseline.get("git_commit_main"), str)
-            or not re.fullmatch(rf"{_GIT_ID}|unknown", baseline["git_commit_main"])
-            or type(baseline.get("total_refs")) is not int or baseline["total_refs"] < 0
-            or not isinstance(baseline.get("ref_sample"), list)
-            or len(baseline["ref_sample"]) != min(15, baseline["total_refs"])
-            or any(not isinstance(ref, str) or not _REF_ROW.fullmatch(ref) for ref in baseline["ref_sample"])
-            or any(type(baseline.get(key)) is not int or baseline[key] <= 0
-                   for key in ("total_commits", "total_objects"))):
-        return GateResult("Full-History Audit", False, "history_audit report has an incomplete baseline")
-    if (not isinstance(reviewed, list) or type(summary.get("reviewed_findings")) is not int
-            or len(reviewed) != summary["reviewed_findings"]
-            or any(not _history_finding(row) or not isinstance(row.get("reason"), str)
-                   or not row["reason"].strip() for row in reviewed)
-            or not isinstance(large, list) or type(large_count) is not int or len(large) != min(10, large_count)
-            or not all(map(_large_blob, large))
-            or len({row["sha"] for row in large}) != len(large)
-            or large != sorted(large, key=lambda row: row["size"], reverse=True)
-            or data.get("status") != ("FAIL" if total else "OK")
-            or not isinstance(findings, list) or len(findings) != total
-            or not all(map(_history_finding, findings))
-            or not _one_history(baseline, findings, reviewed, large, large_count)
+                          "history_audit report has no counts of its findings, commits and objects")
+    if (report.get("complete") is not True  # written after the last pass
+            or not isinstance(report.get("reviewed_findings"), list) or not isinstance(report.get("large_blobs"), list)
+            or commits < 1 or objects < 1 or len(findings) != total or report.get("status") != ("FAIL" if total else "OK")
+            or any(not isinstance(row, dict) or not isinstance(row.get("category"), str) for row in findings)
             or dict(Counter(row["category"] for row in findings)) != categories):
-        return GateResult("Full-History Audit", False, "history_audit report is incomplete or inconsistent")
+        return GateResult("Full-History Audit", False, "history_audit report is unfinished or does not fit its findings")
     definite = categories.get("DEFINITE_SECRET", 0)
     credentials = categories.get("POSSIBLE_CREDENTIAL", 0)
     if total == 0:
         return GateResult(
             "Full-History Audit",
             True,
-            f"0 sensitive findings across {baseline['total_commits']} commits and {baseline['total_objects']} objects",
+            f"0 sensitive findings across {commits} commits and {objects} objects",
         )
     return HistoryFindings(
         "Full-History Audit",
@@ -383,6 +295,7 @@ def run_history_audit(repo_root: Path = ROOT) -> GateResult:
         result = history_audit_gate_result(data)
     except Exception as exc:
         return GateResult("Full-History Audit", False, f"failed to parse history_audit output: {exc}")
+    # The audit exits with 1 for findings. So does a Python program that crashed, but it leaves no report.
     if res.returncode != (1 if isinstance(result, HistoryFindings) else 0):
         return GateResult("Full-History Audit", False,
                           f"history_audit exited {res.returncode}: {res.stderr.strip() or 'no detail'}")

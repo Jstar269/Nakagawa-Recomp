@@ -340,125 +340,59 @@ class TestPublicExport(unittest.TestCase):
         with self.subTest("a link to nothing at the path"):
             self.assertEqual(status(refusal + end, at_path="link"), 1)
 
-    def test_only_completed_source_history_findings_are_informational(self):
+    def _audit_run(self, root):
+        """What ``history_audit.py --json`` leaves for ``root``: its exit status and its output."""
+        out = io.StringIO()
+        with mock.patch.object(history_audit, "ROOT", root), contextlib.redirect_stdout(out):
+            try:
+                return history_audit.main(["--json"]), out.getvalue()
+            except RuntimeError:
+                return 1, out.getvalue()  # as Python ends after an exception
+
+    def test_only_a_finished_scan_with_findings_is_informational(self):
+        """A source history with findings does not stop an export. A scan that failed does (#6268)."""
         with tempfile.TemporaryDirectory() as tmp:
             _init_synthetic_repo(Path(tmp), sensitive=False)
-            clean = history_audit.generate_full_history_audit_report(Path(tmp))
+            clean_run = self._audit_run(Path(tmp))
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _init_synthetic_repo(root, sensitive=True)
-            (root / "large.txt").write_bytes(b"x" * (500 * 1024))
-            _git(["add", "large.txt"], root)
-            _git(["commit", "-qm", "large blob"], root)
-            # Every kind of ref and object a report can name, and a tag that is called like a branch.
-            _git(["tag", "-am", "release", "v1"], root)
-            _git(["tag", "-am", "a tag of a tag", "origin/main", "v1"], root)
-            for name, target in (("remotes/origin/main", "HEAD~1"), ("tags/file", "HEAD:safe.txt"),
-                                 ("tags/folder", "HEAD^{tree}")):
-                _git(["update-ref", f"refs/{name}", target], root)
-            report = history_audit.generate_full_history_audit_report(root)
-            _git(["checkout", "-q", "--detach"], root)
-            for row in report["baseline"]["ref_sample"]:
-                _git(["update-ref", "-d", row.split("\t")[1]], root)
-            detached = history_audit.generate_full_history_audit_report(root)
-        self.assertEqual(detached["baseline"]["total_refs"], 0)
-        blob = report["large_blobs"][0]
-        base = report["baseline"]
-        found = report["findings"][0]
-        self.assertTrue(found["commit"].startswith("blob:"))
+            _init_synthetic_repo(Path(tmp), sensitive=True)
+            found_run = self._audit_run(Path(tmp))
+            with mock.patch.object(history_audit, "audit_large_blobs", side_effect=RuntimeError("the last pass failed")):
+                crashed_run = self._audit_run(Path(tmp))
+        self.assertEqual((clean_run[0], found_run[0], crashed_run), (0, 1, (1, "")))
+        found = json.loads(found_run[1])
+        base, counts, rows = found["baseline"], found["summary"], found["findings"]
 
-        def refs(change):
-            return dict(report, baseline=dict(base, ref_sample=[change(row) for row in base["ref_sample"]]))
+        def changed(**parts):
+            return 1, json.dumps({**found, **parts})
 
-        def counted(**counts):
-            return dict(report, baseline=dict(base, **counts))
-
-        def reviewed(**change):
-            return dict(report, reviewed_findings=[dict(found, reason="checked", **change)],
-                        summary=dict(report["summary"], reviewed_findings=1))
-
-        def one_more_ref(object_id, kind, **counts):
-            row = f"{object_id} {kind}\trefs/zz/last"
-            return dict(report, baseline=dict(base, ref_sample=base["ref_sample"] + [row],
-                                              total_refs=base["total_refs"] + 1, **counts))
-
-        def twin(object_id):
-            # Another object whose first twelve digits are the same.
-            return object_id[:12] + object_id[12:].translate(str.maketrans("0123456789abcdef", "123456789abcdef0"))
-
-        # The smallest count that holds the commits, and the tree, the three blobs and the two tags the rows name.
-        least = base["total_commits"] + 1 + 3 + 2
-        other = "blob:" + "0" * 12
-        main = base["git_commit_main"]
-        tag = next(row for row in base["ref_sample"] if row.endswith("/v1")).split()[0]
-        commits = len({row.split()[0] for row in base["ref_sample"] if " commit\t" in row} | {main})
-        nested = dict(report, findings=[dict(found, path="a/b/" + found["path"])])
-        content = dict(found, code="HISTORICAL_BLOB_MAGIC")
-        message = dict(found, code="COMMIT_LOG_SECRET", path="<commit_message>", commit="0" * 12)
-        two_large = dict(report, large_blobs=[blob, dict(blob, sha=twin(blob["sha"]))],
-                         summary=dict(report["summary"], large_blobs_over_500kb=2))
-
-        def finding(row, **counts):
-            return dict(counted(**counts), findings=[row])
         good = build_public_export.GateResult("other", True, "checked")
-        for rc, body, expected in (
-            (0, clean, 0), (1, report, 0), (2, None, 1), (-9, None, 1), (0, {}, 1),
-            (1, detached, 0), (1, counted(total_objects=least), 0), (1, counted(total_objects=least - 1), 1),
-            (1, counted(total_commits=1), 1), (1, counted(git_commit_main="0" * 40), 1),
-            (1, counted(total_commits=commits), 0), (1, one_more_ref(twin(main), "commit", total_commits=commits), 1),
-            (1, one_more_ref(twin(main), "commit", total_commits=commits + 1), 0),
-            (1, one_more_ref(twin(tag), "tag", total_objects=least), 1),
-            (1, one_more_ref(twin(tag), "tag", total_objects=least + 1), 0),
-            (1, one_more_ref(twin(main), "blob", total_objects=least + 1), 0),
-            (1, one_more_ref(main, "tree", total_objects=least + 9), 1),
-            # A finding in the large file adds no object: its short id is the start of a full one.
-            (1, dict(counted(total_objects=least - 1), findings=[dict(found, commit="blob:" + blob["sha"][:12])]), 0),
-            # Two folders and the root are three trees, where the rows named one.
-            (1, dict(nested, baseline=dict(base, total_objects=least + 1)), 1),
-            (1, dict(nested, baseline=dict(base, total_objects=least + 2)), 0),
-            (1, dict(reviewed(commit=other, path="a/b/c"), baseline=dict(base, total_objects=least + 2)), 1),
-            (1, dict(reviewed(commit=other, path="a/b/c"), baseline=dict(base, total_objects=least + 3)), 0),
-            (1, dict(two_large, baseline=dict(base, total_objects=least)), 1),
-            (1, dict(two_large, baseline=dict(base, total_objects=least + 1)), 0),
-            # What a finding is about decides the form of its id: a file's content, a commit's message, or a path.
-            (1, finding(content), 0), (1, finding(dict(content, commit="0" * 12)), 1),
-            (1, finding(dict(found, code="HISTORICAL_PATH_PREFIX", commit="0" * 12)), 0),
-            (1, finding(message, total_commits=commits), 1), (1, finding(message, total_commits=commits + 1), 0),
-            (1, finding(dict(message, commit=main[:12]), total_commits=commits), 0),
-            (1, finding(dict(message, commit=other)), 1), (1, finding(dict(message, path="safe.txt")), 1),
-            (1, finding(dict(content, path="<commit_message>")), 1),
-            # Objects of two kinds may share their first digits: the short id is the blob's.
-            (1, dict(one_more_ref(twin(blob["sha"]), "tag", total_objects=least),
-                     findings=[dict(found, commit="blob:" + blob["sha"][:12])]), 0),
-            (1, counted(ref_sample=base["ref_sample"][::-1]), 1),
-            (1, counted(ref_sample=base["ref_sample"][:-1] + base["ref_sample"][:1]), 1),
-            (1, counted(ref_sample=[base["ref_sample"][0]] * len(base["ref_sample"])), 1),
-            (1, refs(lambda row: row.replace("refs/tags/v1", "refs/tags/v..lock")), 1),
-            (1, refs(lambda row: row.replace("refs/tags/v1", "refs/tags/v1.lock")), 1),
-            (1, refs(lambda row: "0" * 24 + row if row.endswith("/v1") else row), 1),
-            (1, dict(report, large_blobs=[dict(blob, sha=blob["sha"] + "0" * 24)]), 1),
-            (1, dict(report, findings=[dict(found, commit="blob:" + main[:12])]), 1),
-            (1, reviewed(commit=other), 0), (1, reviewed(), 1),
-            (1, dict(report, baseline=dict(report["baseline"], total_commits=50, total_objects=1)), 1),
-            (1, dict(report, baseline=dict(report["baseline"], git_commit_main="")), 1),
-            (1, dict(report, baseline=dict(report["baseline"], ref_sample=[None])), 1),
-            (1, dict(report, baseline=dict(report["baseline"], ref_sample=["broken"])), 1),
-            (1, dict(report, findings=[dict(report["findings"][0], commit="broken")]), 1),
-            (1, dict(report, reviewed_findings=[None], summary=dict(report["summary"], reviewed_findings=1)), 1),
-            (1, dict(report, reviewed_findings=report["findings"],
-                     summary=dict(report["summary"], reviewed_findings=len(report["findings"]))), 1),
-            (1, dict(report, large_blobs=[None]), 1),
-            (1, dict(report, large_blobs=[dict(blob, size=blob["size"] - 1)]), 1),
-            (1, dict(report, baseline=dict(report["baseline"], total_objects=report["baseline"]["total_commits"])), 1),
-            (1, dict(report, reviewed_findings=None), 1), (1, dict(report, large_blobs=None), 1),
-            (1, dict(report, baseline={"total_commits": 1, "total_objects": 1}), 1),
-            (1, {"summary": report["summary"]}, 1), (1, dict(report, findings=[]), 1),
-            (2, report, 1), (0, report, 1),
+        for name, (code, output), expected in (
+            ("no findings", clean_run, 0), ("findings", found_run, 0),
+            ("a crash", crashed_run, 1), ("a stop", (-9, ""), 1), ("a stop after the report", (-9, found_run[1]), 1),
+            ("half a report", (1, found_run[1][:len(found_run[1]) // 2]), 1),
+            ("a report without its end", (1, found_run[1].rstrip()[:-1]), 1),
+            ("another program", (1, "Traceback (most recent call last):\n"), 1), ("other JSON", (1, "[]"), 1),
+            ("an error object", (1, '{"error": "failed"}'), 1),
+            ("an older report", (1, json.dumps({key: value for key, value in found.items() if key != "complete"})), 1),
+            ("an unfinished report", changed(complete=False), 1),
+            ("status 0 with findings", (0, found_run[1]), 1), ("status 1 without", (1, clean_run[1]), 1),
+            ("status 2", (2, found_run[1]), 1),
+            ("the other verdict", changed(status="OK"), 1), ("no rows", changed(findings=[]), 1),
+            ("a row too many", changed(findings=rows * 2), 1),
+            ("another total", changed(summary={**counts, "total_findings": len(rows) + 1}), 1),
+            ("another category", changed(summary={**counts, "category_counts": {"PRIVACY_METADATA": len(rows)}}), 1),
+            ("a count that is no number", changed(summary={**counts, "category_counts": {"DEFINITE_SECRET": True}}), 1),
+            ("rows that are not findings", changed(findings=[None] * len(rows)), 1),
+            ("no summary", changed(summary=None), 1), ("no baseline", changed(baseline=None), 1),
+            ("no commits", changed(baseline={**base, "total_commits": 0}), 1),
+            ("no objects", changed(baseline={**base, "total_objects": None}), 1),
+            ("no reviewed findings", changed(reviewed_findings=None), 1), ("no large files", changed(large_blobs=None), 1),
         ):
-            child = subprocess.CompletedProcess([], rc, json.dumps(body) if body is not None else "", "")
-            with self.subTest(rc=rc, body=body), contextlib.ExitStack() as stack:
-                for name in ("check_unresolved_legal_blockers", "run_publish_audit", "run_sbom_verification"):
-                    stack.enter_context(mock.patch.object(build_public_export, name, return_value=good))
+            child = subprocess.CompletedProcess([], code, output, "")
+            with self.subTest(name), contextlib.ExitStack() as stack:
+                for gate in ("check_unresolved_legal_blockers", "run_publish_audit", "run_sbom_verification"):
+                    stack.enter_context(mock.patch.object(build_public_export, gate, return_value=good))
                 stack.enter_context(mock.patch.object(sys, "argv", ["export", "--verify-only", "--public-safe-profile"]))
                 stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 run = stack.enter_context(mock.patch.object(build_public_export.subprocess, "run", return_value=child))
