@@ -2505,7 +2505,7 @@ static void resume_park_hook(CpuState *s) {
         g_park.short_capacity =
             resume_describe_switched_out(s, scratch, 1u, &scratch_count, NULL, 0u);
         SrAotReturnBoundaryScope scope;
-        sr_aot_return_boundary_scope_begin(&scope);
+        sr_aot_return_boundary_scope_begin(&scope, 0u, 0u);
         g_park.scope_live = resume_describe_switched_out(s, scratch, COSIM_RESUME_FRAMES,
                                                          &scratch_count, NULL, 0u);
         (void)sr_aot_return_boundary_scope_end(s, &scope, "cosim resume test");
@@ -2517,7 +2517,7 @@ static void resume_park_hook(CpuState *s) {
          * handler runs in a scope on this fiber and returns. The thread is still running. */
         {
             const CpuState saved = *s;
-            sr_aot_return_boundary_scope_begin(&scope);
+            sr_aot_return_boundary_scope_begin(&scope, 0u, 0u);
             s->r[31] = SR_HOST_RETURN_PC;   /* a host entry's own link */
             dispatch_from_host(s, COSIM_LEAF_A);
             (void)sr_aot_return_boundary_scope_end(s, &scope, "cosim resume test");
@@ -3230,7 +3230,7 @@ static void resume_nested_hook(CpuState *s) {
         SrResumeFrame none[1];
         uint32_t none_count = 0u;
         g_resume_nested.outer = sr_resume_describe(NULL, s, none, 1u, &none_count, NULL, 0u);
-        sr_aot_return_boundary_scope_begin(&scope);
+        sr_aot_return_boundary_scope_begin(&scope, 0u, 0u);
         /* The callback's own dispatch counts one yield point; its body's entry is the next. */
         atomic_store_explicit(&sr_timeslice, 2, memory_order_relaxed);
         dispatch_from_host(s, COSIM_LEAF_A);

@@ -1065,6 +1065,8 @@ static int s_mpi_init = 1;
 int mpeg_is_init(void) { return s_mpi_init; }
 uint32_t hle_cosim_export(uint32_t nid);
 int hle_import_is_guest_code(uint32_t nid);   /* hle_internal.h */
+static unsigned s_mpi_resets;
+void mpeg_reset(void) { s_mpi_resets++; s_mpi_live = 0; }
 uint32_t mpeg_finish(void) { s_mpi_finish_calls++; s_mpi_live = 0; return 0; }
 uint32_t mpeg_create(uint32_t mpegAddr, uint32_t dataPtr, uint32_t size, uint32_t ringAddr,
                      uint32_t frameWidth, uint32_t mode, uint32_t ddrTop) {
@@ -1366,10 +1368,20 @@ int iso_sector_extent_path(const char *guest_path, char *out, size_t out_size) {
 /* One module file on the disc, by its path and its first bytes (test_player_library_unload_closes_its_players). */
 #define DISC_MODULE_LBA 0x2f00u
 static const char *s_disc_module_path;
-static uint8_t s_disc_module_head[0x80];
+static uint8_t s_disc_module_head[0x100];
+static int s_disc_lookup_fails;   /* an image that can't be read now, not a file that isn't there */
+
+/* `path` names the module on the disc, however it is written: the loader turns `\\` into `/`. */
+static int is_disc_module(const char *path) {
+    const char *disc = s_disc_module_path;
+    if (!disc || !path) return 0;
+    while (*path && (*path == *disc || (*path == '/' && *disc == '\\'))) path++, disc++;
+    return *path == *disc;
+}
 
 int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
-    if (s_disc_module_path && guest_path && strcmp(guest_path, s_disc_module_path) == 0) {
+    if (s_disc_lookup_fails) return ISO_LOOKUP_FAILED;
+    if (is_disc_module(guest_path)) {
         if (out_lba) *out_lba = DISC_MODULE_LBA;
         if (out_size) *out_size = 2048u;
         return 0;
@@ -1481,8 +1493,8 @@ int iso_sector_count(uint32_t *out_sectors) {
 
 int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
     if (s_disc_module_path && lba == DISC_MODULE_LBA) {
-        if (!dst || offset != 0u || bytes > sizeof(s_disc_module_head)) return -1;
-        memcpy(dst, s_disc_module_head, bytes);
+        if (!dst || offset > sizeof(s_disc_module_head) || bytes > sizeof(s_disc_module_head) - offset) return -1;
+        memcpy(dst, s_disc_module_head + offset, bytes);
         return (int)bytes;
     }
     if (s_disc_image_enabled) return disc_image_read(lba, offset, dst, bytes);
@@ -1581,7 +1593,11 @@ int sr_aot_return_boundary_returns_into(const SrAotReturnBoundaryStack *stack, u
     (void)stack; (void)start; (void)end;
     return 0;
 }
-void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope) {
+static uint32_t s_scope_interrupted_sp, s_scope_handler_sp;
+void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope, uint32_t interrupted_sp,
+                                        uint32_t handler_sp) {
+    s_scope_interrupted_sp = interrupted_sp;
+    s_scope_handler_sp = handler_sp;
     if (scope) memset(scope, 0, sizeof(*scope));
 }
 int sr_aot_return_boundary_scope_end(CpuState *s,
@@ -1598,8 +1614,9 @@ int sr_aot_return_boundary_encloses_resume(CpuState *s, uint32_t target, uint32_
     (void)s; (void)target; (void)sp;
     return 0;
 }
-int sr_aot_return_boundary_in_interrupted_code(const CpuState *s, uint32_t entry_sp, uint32_t sp) {
-    (void)s; (void)entry_sp; (void)sp;
+void sr_note_pc_read(const CpuState *s, uint32_t link) { (void)s; (void)link; }
+int sr_aot_return_boundary_in_interrupted_code(const CpuState *s, uint32_t entry_sp, uint32_t sp, int left_frame) {
+    (void)s; (void)entry_sp; (void)sp; (void)left_frame;
     return 0;
 }
 int sr_aot_return_boundary_capture_return(CpuState *s, uint32_t target, const uint32_t *resume_pc) {
@@ -3868,6 +3885,11 @@ static void test_player_library_unload_closes_its_players(void) {
         {"disc0:/PSP_GAME/USRDIR/libpsmfplayer.prx", "other_library", 0u, 0, "psmf unload: another module under that file name"},
         {"disc0:/PSP_GAME/USRDIR/psmf.prx", "scePsmf_library", 0u, 0, "psmf unload: the scePsmf library beside it"},
         {"disc0:/PSP_GAME/USRDIR/sound.prx", NULL, 0u, 0, "psmf unload: any other module"},
+        {"flash0:/kd/libpsmfplayer.prx", NULL, 0u, 1, "psmf unload: the SDK's file name off the disc"},
+        {"disc0:/PSP_GAME/USRDIR/libpsmfplayer.prx/sound.prx", NULL, 0u, 0, "psmf unload: a folder of the SDK's name"},
+        {"flash0:/kd/LIBPSMFPLAYER.PRX/sound.prx", NULL, 0u, 0, "psmf unload: such a folder off the disc"},
+        {"disc0:\\PSP_GAME\\libpsmfplayer.prx\\sound.prx", NULL, 0u, 0, "psmf unload: such a folder, backslashes"},
+        {"disc0:\\PSP_GAME\\sound.prx\\LibPsmfPlayer.prx", NULL, 0u, 1, "psmf unload: the SDK's name, backslashes"},
     };
     sr_hle_test_module_reset();
     expect(sr_hle_test_psmf_players_used() == 0u, "psmf unload: no player at the start");
@@ -3876,12 +3898,91 @@ static void test_player_library_unload_closes_its_players(void) {
     expect(player_library_create_at(SR_GUEST_RAM_END - 2u) == 0x80616008u && s_oor_calls == before &&
                sr_hle_test_psmf_players_used() == 0u, "psmf create: refuse a partial handle without writing");
     expect(player_library_create() == 0u, "psmf create: the next valid create succeeds");
-    const unsigned finishes = s_mpi_finish_calls;
+    const unsigned resets = s_mpi_resets, finishes = s_mpi_finish_calls;
     sr_hle_loadexec_reset_guest_state();
-    expect(sr_hle_test_psmf_players_used() == 0u && s_mpi_finish_calls == finishes + 1u,
-           "psmf unload: LoadExec releases the player and finishes MPEG for the old program");
+    expect(sr_hle_test_psmf_players_used() == 0u && s_mpi_resets == resets + 1u && s_mpi_finish_calls == finishes,
+           "psmf unload: LoadExec releases the player and resets MPEG for the old program");
+    s_disc_module_path = "disc0:/PSP_GAME/USRDIR/MODULE/MPEG.PRX";
+    player_library_head(0u, NULL);
+    const unsigned before_disc = s_mpi_resets;
+    const uint32_t mpeg = rt_load(s_disc_module_path, 0u);
+    expect(rt_lifecycle(sr_hle_test_unload_module, mpeg, 0u, 0u, 0u) == mpeg && s_mpi_resets == before_disc + 1u,
+           "mpeg: unloading the disc library resets MPEG");
+    /* A second copy that never starts, then the first; the header's module name decides, not the file's. */
+    const unsigned before_two = s_mpi_resets;
+    const uint32_t running = rt_load(s_disc_module_path, 0u);
+    (void)rt_lifecycle(sr_hle_test_start_module, running, 0u, 0u, 0u);
+    const uint32_t spare = rt_load(s_disc_module_path, 0u);
+    expect(spare != running && rt_lifecycle(sr_hle_test_unload_module, spare, 0u, 0u, 0u) == spare &&
+               s_mpi_resets == before_two,
+           "mpeg: unloading a copy that never started keeps the running library's handles");
+    (void)rt_lifecycle(sr_hle_test_stop_module, running, 0u, 0u, 0u);
+    expect(rt_lifecycle(sr_hle_test_unload_module, running, 0u, 0u, 0u) == running && s_mpi_resets == before_two + 1u,
+           "mpeg: unloading the running copy resets MPEG");
+    player_library_head(0u, "other_library");
+    const uint32_t misnamed = rt_load(s_disc_module_path, 0u);
+    expect(rt_lifecycle(sr_hle_test_unload_module, misnamed, 0u, 0u, 0u) == misnamed && s_mpi_resets == before_two + 1u,
+           "mpeg: another module under that file name keeps MPEG");
+    s_disc_module_path = "disc0:/PSP_GAME/USRDIR/movie.prx";
+    player_library_head(0x40u, "sceMpeg_library");
+    const uint32_t renamed = rt_load(s_disc_module_path, 0u);
+    expect(rt_lifecycle(sr_hle_test_unload_module, renamed, 0u, 0u, 0u) == renamed && s_mpi_resets == before_two + 2u,
+           "mpeg: the library under another file name resets MPEG");
+    /* nk_psp_container.c checks the wrapper length. A bad header, a failed second read or a failed
+     * lookup gives no evidence that the SDK file name is right. What the file said when the module was loaded
+     * stands; a module that could not be read then is asked again. */
+    s_disc_module_path = "disc0:/PSP_GAME/USRDIR/mpeg.prx";
+    unsigned mpeg_resets = before_two + 2u;
+    for (unsigned i = 0; i < 5; i++) {
+        for (unsigned known = 0; known < 3; known++) {   /* never, when it was loaded, when it goes */
+            uint32_t uid = 0u;
+            for (unsigned going = 0; going < 2; going++) {
+                player_library_head(0x80u, "sceMpeg_library");
+                if (known != going + 1u) {
+                    if (i == 0) s_disc_module_head[4] = 4;    /* inside the wrapper */
+                    if (i == 1) s_disc_module_head[7] = 0xff; /* past the file */
+                    if (i == 2) s_disc_module_head[5] = 1;    /* unreadable */
+                    if (i == 3) s_disc_module_head[0x80] = 0;
+                    s_disc_lookup_fails = i == 4;
+                }
+                if (!going) uid = rt_load(i == 4 && known != 1 ? "flash0:/mpeg.prx" : s_disc_module_path, 0u);
+                else
+                    expect(uid && !(uid >> 31) && rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
+                           "mpeg: a library with an unreadable file unloads");
+                s_disc_lookup_fails = 0;
+            }
+            mpeg_resets += known != 0;
+            expect(s_mpi_resets == mpeg_resets, known == 0   ? "mpeg: an unknown library keeps live state"
+                                                : known == 1 ? "mpeg: a library known when it was loaded stays known"
+                                                             : "mpeg: a library known only later resets MPEG");
+        }
+    }
+    /* A direct save state (#2146) holds it: the disc can't be read while it loads and after.
+     * MUTANT: hle_module_state_walk leaves `brings` out. */
+    player_library_head(0x80u, "sceMpeg_library");
+    const uint32_t stated = rt_load(s_disc_module_path, 0u);
+    SrStateIo kept = {0};
+    hle_module_state_walk(&kept);
+    sr_hle_test_module_reset();
+    s_disc_lookup_fails = 1;
+    SrStateIo given = {.loading = 1, .in = kept.out, .in_len = kept.out_len};
+    hle_module_state_walk(&given);
+    free(kept.out);
+    expect(!kept.failed && !given.failed && rt_lifecycle(sr_hle_test_unload_module, stated, 0u, 0u, 0u) == stated &&
+               s_mpi_resets == ++mpeg_resets, "mpeg: a loaded state knows the library without the disc");
+    s_disc_lookup_fails = 0;
+    /* A module in a folder of the library's name isn't the library. */
+    static const char *const folders[] = {"disc0:/PSP_GAME/USRDIR/mpeg.prx/sound.prx", "flash0:/kd/mpeg.prx/sound.prx"};
+    for (size_t i = 0; i < sizeof(folders) / sizeof(folders[0]); i++) {
+        s_disc_module_path = i ? NULL : folders[i];
+        player_library_head(0u, NULL);
+        const uint32_t uid = rt_load(folders[i], 0u);
+        expect(uid && !(uid >> 31) && rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid &&
+                   s_mpi_resets == mpeg_resets, "mpeg: a module in a folder named mpeg.prx keeps MPEG");
+    }
+    const unsigned after_mpeg = s_mpi_resets;
     for (size_t i = 0; i < sizeof(CASES) / sizeof(CASES[0]); i++) {
-        s_disc_module_path = CASES[i].path;
+        s_disc_module_path = strncmp(CASES[i].path, "flash0:", 7u) ? CASES[i].path : NULL;
         player_library_head(CASES[i].at, CASES[i].name);
         for (int movie = 0; movie < 2; movie++) {     /* the library comes and goes with each movie */
             const uint32_t uid = rt_load(CASES[i].path, 0u);
@@ -3897,6 +3998,7 @@ static void test_player_library_unload_closes_its_players(void) {
                        sr_hle_test_psmf_players_used() == 1u, "psmf unload: a stopped library keeps its player");
             expect(rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
                    "psmf unload: unloading the stopped module returns its UID");
+            expect(s_mpi_resets == after_mpeg, "mpeg: another library keeps MPEG live");
             expect(sr_hle_test_psmf_players_used() == (CASES[i].closes ? 0u : 1u), CASES[i].what);
         }
         CpuState cpu;
@@ -3905,6 +4007,23 @@ static void test_player_library_unload_closes_its_players(void) {
         expect(sr_syscall(&cpu, 0x9b71a274u) == (CASES[i].closes ? 0x80616001u : 0u),
                "psmf unload: a player that is gone can't be deleted, a living one can");
         s_disc_module_path = NULL;
+    }
+    /* A started module in a folder of the library's name is no second copy of it, also when the disc can't be
+     * read at the end: the library's player goes with the library, and the next movie gets one. */
+    for (int fails = 0; fails < 2; fails++) {
+        static const char folder[] = "flash0:/kd/libpsmfplayer.prx/sound.prx", library[] = "flash0:/kd/libpsmfplayer.prx";
+        const uint32_t other = rt_load(folder, 0u), uid = rt_load(library, 0u);
+        expect(rt_lifecycle(sr_hle_test_start_module, other, 0u, 0u, 0u) == other &&
+                   rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid && player_library_create() == 0u,
+               "psmf unload: both modules start and the player is made");
+        s_disc_lookup_fails = fails;
+        expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
+                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid && sr_hle_test_psmf_players_used() == 0u,
+               "psmf unload: a module in a folder of the library's name doesn't hold the player");
+        expect(player_library_create() == 0u, "psmf unload: the next movie gets its player");
+        s_disc_lookup_fails = 0;
+        sr_hle_test_module_reset();
+        sr_hle_loadexec_reset_guest_state();
     }
     sr_hle_test_module_reset();
 }
@@ -3997,6 +4116,7 @@ static void test_runtime_placed_hle_shadow(const char *alpha_guest, const char *
                "psmf create: sceMpegInit is asked for only while the host serves it");
     }
     s_mpi_init = 1;
+    const unsigned before_unload = s_mpi_resets;
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = player;
     expect(sr_syscall(&cpu, 0x9b71a274u) == 0u, "psmf create: the player is deleted");
@@ -4007,6 +4127,7 @@ static void test_runtime_placed_hle_shadow(const char *alpha_guest, const char *
                sr_hle_resolve_late_import(RT_HLE_SHADOW_NID) == SR_HLE_LATE_BUILTIN &&
                sr_hle_test_started_export(RT_HLE_SHADOW_NID) == 0u,
            "runtime placement: unload returns the shadowed NID to the builtin");
+    expect(s_mpi_resets == before_unload + 1u, "mpeg: retiring the image that exports Init resets MPEG");
     expect(rt_shadow_import() == RT_HLE_SHADOW_HOST,
            "runtime placement: after unload the shadowed import reaches host HLE again");
     hle_test_setenv("SR_COSIM_NID", "3ea82a4b");
@@ -14655,12 +14776,42 @@ static void test_utility_av_module_state(void) {
     expect(utility_module_call(&cpu, NID_SCE_UTILITY_UNLOAD_MODULE, 0x308u) == 0,
            "MP4 unloads after use");
 
+    /* #6290: shared ownership across unloads is inferred. PSP-HLE-MPEG-LIFECYCLE-001
+     * covers Finish with a live handle, not mixed modules. */
+    s_disc_module_path = "disc0:/PSP_GAME/USRDIR/movie.prx";
+    for (int trial = 0; trial < 9; trial++) {
+        const int disc_first = trial & 1;
+        player_library_head(trial < 2 ? 0x40u : 0x80u, "sceMpeg_library");
+        if (trial > 6) s_disc_module_head[5] = 1;   /* unreadable from the start */
+        const unsigned resets = s_mpi_resets;
+        const uint32_t uid = rt_load(s_disc_module_path, 0u);
+        expect(uid && !(uid >> 31) && rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid &&
+                   utility_module_call(&cpu, NID_SCE_UTILITY_LOAD_MODULE, 0x303u) == 0u &&
+                   mpeg_create(1, 0, 0, 0, 0, 0, 0) == 0u, "mpeg: two owners and a live handle");
+        for (int last = 0; last <= 1; last++) {
+            /* A failed read or lookup can't rule out the started owner. */
+            if (trial == 4 || trial > 6) s_disc_module_head[5] = (uint8_t)!last;
+            s_disc_lookup_fails = trial == 5 || trial == 6;
+            if (disc_first != last)
+                expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
+                           rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid, "mpeg: disc unload");
+            else
+                expect(utility_module_call(&cpu, NID_SCE_UTILITY_UNLOAD_MODULE, 0x303u) == 0u, "mpeg: utility unload");
+            expect(s_mpi_resets == resets + last && s_mpi_live == (unsigned)!last,
+                   "mpeg: only the last owner releases the handle");
+        }
+        s_disc_lookup_fails = 0;
+    }
+    s_disc_module_path = NULL;
+
     for (uint32_t module = 0x301u; module <= 0x307u; module++) {
         if (module == 0x302u) continue; /* already loaded above */
+        const unsigned resets = s_mpi_resets;
         expect(utility_module_call(&cpu, NID_SCE_UTILITY_LOAD_MODULE, module) == 0,
                "each remaining AV module ID loads once");
         expect(utility_module_call(&cpu, NID_SCE_UTILITY_UNLOAD_MODULE, module) == 0,
                "each remaining AV module ID unloads once");
+        expect(s_mpi_resets == resets + (module == 0x303u), "mpeg: only MPEGBASE unload resets MPEG");
     }
     expect(utility_module_call(&cpu, NID_SCE_UTILITY_UNLOAD_MODULE, 0x302u) == 0,
            "ATRAC3+ unloads after use");
@@ -47790,7 +47941,7 @@ static void test_cancel_release_wake_results(void) {
  * thread on after a wake. Both give the CPU back to the thread that was running. */
 typedef struct {
     uint32_t nid;
-    uint32_t a[4];
+    uint32_t a[5];
     uint32_t ret;
     int      returned;
 } RvCall;
@@ -47800,7 +47951,7 @@ static void rv_call_body(void *arg) {
     RvCall *c = (RvCall *)arg;
     CpuState cpu;
     memset(&cpu, 0, sizeof cpu);
-    cpu.r[4] = c->a[0]; cpu.r[5] = c->a[1]; cpu.r[6] = c->a[2]; cpu.r[7] = c->a[3];
+    cpu.r[4] = c->a[0]; cpu.r[5] = c->a[1]; cpu.r[6] = c->a[2]; cpu.r[7] = c->a[3]; cpu.r[8] = c->a[4];
     c->ret = sr_syscall(&cpu, c->nid);
     c->returned = 1;
     s_rv_parks++;
@@ -52756,10 +52907,13 @@ static void test_rotate_ready_queue_selection_order(void) {
     expect(srt_call(NID_SCE_KERNEL_ROTATE_THREAD_READY_QUEUE, 0u) == 0u,
            "rotate with dispatch disabled succeeds");
     expect(runner->state == TH_RUNNING, "dispatch-disabled rotate does not yield");
-    s_dispatch_enabled = 1;
+    expect(sched_resume_dispatch(1u) == 0u && runner->state == TH_READY && pick_next() == ib,
+           "resuming dispatch lets the peer run first");
+    s_cur = ib;
+    b->state = TH_RUNNING;
     expect(srt_call(NID_SCE_KERNEL_ROTATE_THREAD_READY_QUEUE, 0u) == 0u,
            "rotate with a ready equal-priority peer succeeds");
-    expect(runner->state == TH_READY,
+    expect(b->state == TH_READY && pick_next() == (int)(runner - s_tcb),
            "a caller with a ready equal-priority peer yields to the scheduler");
 
     expect(!srt_running_off_cpu(), "no thread is marked RUNNING while off the CPU");
@@ -52917,6 +53071,51 @@ static void rq_main_fn(CpuState *cpu) {
     (void)rq_call(cpu, 0x2c34e053u, s_rq_uid[0], 0u, 0u, 0u);
     rq_mark('M');
     rq_check(cpu, "R started, then W released", "MBA");
+    /* Same queue orders as readyqueue.expected above. Deferral through an
+     * interrupt is the scheduler contract, not a PSP measurement. */
+    for (int change = 0; change <= 1; change++) {
+        for (int other = 0; other <= 1; other++) {
+            const uint32_t priority = other ? 0x30u : 0x20u;
+            const uint32_t runner = sched_current_uid();
+            if (change && !other)
+                (void)rq_call(cpu, NID_SCE_KERNEL_CHANGE_THREAD_PRIORITY, runner, 0x1fu, 0u, 0u);
+            rq_start(cpu, 0, 0, priority);
+            rq_start(cpu, 1, 0, priority);
+            const uint32_t dispatch = sched_suspend_dispatch();
+            SrSchedHandlerFrame frame = sched_interrupt_handler_enter();
+            if (change)
+                expect(rq_call(cpu, NID_SCE_KERNEL_CHANGE_THREAD_PRIORITY, other ? s_rq_uid[0] : runner,
+                               priority, 0u, 0u) == 0u, "sceKernelChangeThreadPriority in an interrupt");
+            else
+                expect(rq_call(cpu, NID_SCE_KERNEL_ROTATE_THREAD_READY_QUEUE, priority, 0u, 0u, 0u) == 0u,
+                       "sceKernelRotateThreadReadyQueue in an interrupt");
+            sched_interrupt_handler_leave(frame);
+            sched_preempt();
+            expect(!s_rq_n, "no switch until dispatch resumes");
+            (void)sched_resume_dispatch(dispatch);
+            rq_mark('M');
+            rq_check(cpu, change ? "sceKernelChangeThreadPriority in an interrupt" :
+                                   "sceKernelRotateThreadReadyQueue in an interrupt", other ? "MBA" : "ABM");
+        }
+    }
+    /* SCHED_SPEC 3.2, inferred from readyqueue.expected. Each rotation
+     * takes the current head, even while dispatch is suspended. */
+    for (int in_handler = 0; in_handler <= 2; in_handler++) {
+        rq_start(cpu, 0, 0, 0x20);
+        rq_start(cpu, 1, 0, 0x20);
+        const uint32_t dispatch = sched_suspend_dispatch();
+        SrSchedHandlerFrame frame = sched_interrupt_handler_enter();
+        for (int i = 0; i < 2; i++) {
+            if (i == in_handler) sched_interrupt_handler_leave(frame);
+            expect(rq_call(cpu, NID_SCE_KERNEL_ROTATE_THREAD_READY_QUEUE, 0x20u, 0u, 0u, 0u) == 0u,
+                   "two deferred rotations");
+        }
+        if (in_handler == 2) sched_interrupt_handler_leave(frame);
+        expect(!s_rq_n, "both rotations wait for dispatch");
+        (void)sched_resume_dispatch(dispatch);
+        rq_mark('M');
+        rq_check(cpu, "two deferred rotations", "BMA");
+    }
     s_rq_kind = 99;   /* the program ran to its end */
     cpu->r[2] = 0u;
 }
@@ -54751,10 +54950,14 @@ static void delay_zero_loop_guest_fn(CpuState *cpu) {
         s_delay_zero_loop_iterations++;
         SR_YIELD(cpu, DELAY_ZERO_LOOP_ENTRY);
     }
+    /* PSP-3001 #340 and pspautotests threads/scheduling/readyqueue.expected. */
+    expect(s_delay_zero_loop_peer_runs == 0u, "a startup loop of zero delays keeps the CPU");
+    expect(sched_rotate_thread_ready_queue(0) == 0u && s_delay_zero_loop_peer_runs == 1u,
+           "the peer runs on explicit rotation");
     cpu->r[2] = 0u;
 }
 
-static void test_delay_thread_zero_loop_still_preempts_at_timeslice(void) {
+static void test_delay_thread_zero_loop_keeps_cpu(void) {
     reset_fixture();
     sr_hle_init();
     sr_test_guest_fn_reset();
@@ -54775,11 +54978,9 @@ static void test_delay_thread_zero_loop_still_preempts_at_timeslice(void) {
     expect(s_delay_zero_loop_last_ret == 0u,
            "delay-zero-timeslice: each sceKernelDelayThread(0) result is success");
     expect(s_delay_zero_loop_peer_runs == 1u,
-           "delay-zero-timeslice: equal-priority peer ran during the loop");
-    expect(s_delay_zero_loop_iterations >= (uint32_t)TIMESLICE,
-           "delay-zero-timeslice: peer did not run before SR_YIELD timeslice expiration");
-    expect(s_delay_zero_loop_iterations <= (uint32_t)TIMESLICE * 2u,
-           "delay-zero-timeslice: peer ran within the bounded loop window");
+           "delay-zero-timeslice: equal-priority peer ran once");
+    expect(s_delay_zero_loop_iterations == (uint32_t)TIMESLICE * 2u,
+           "delay-zero-timeslice: the caller finished both slices");
     sr_test_guest_fn_reset();
 }
 
@@ -55962,6 +56163,10 @@ static void test_nested_guest_call_abi(void) {
            "$v0 is restored as well: the callee's result is not left in the caller's registers");
     expect(sr_nested_frame_live() == 0u,
            "the nested frame is released when the call returns normally");
+#ifndef SR_HLE_AOT_BOUNDARY_TEST
+    expect(s_scope_interrupted_sp == before.r[29] && s_scope_handler_sp == s_cbabi_seen[0].r[29],
+           "the call's scope names the caller's stack and the callee's");
+#endif
     /* The frame pool is statically reserved guest memory and a static host slot
      * table: acquiring one must not call the guest allocator.  s_heap_arena_off
      * is this fixture's guest-malloc bump cursor, so it moves if anything on the
@@ -56023,6 +56228,10 @@ static void test_nested_guest_call_abi(void) {
     expect(memcmp(&caller, &before, sizeof(CpuState)) == 0,
            "ge_call_guest() restores the caller CpuState byte-for-byte too");
     expect(sr_nested_frame_live() == 0u, "ge_call_guest() releases its frame");
+#ifndef SR_HLE_AOT_BOUNDARY_TEST
+    expect(s_scope_interrupted_sp == before.r[29] && s_scope_handler_sp == s_cbabi_seen[0].r[29],
+           "ge_call_guest()'s scope names both stacks too");
+#endif
 
     /* ---- nested call on ONE thread: the same-thread isolation claim -------- *
      * This is the shape that used to destroy the outer body's guest locals: both
@@ -56379,7 +56588,7 @@ static void test_an_interpreted_loop_lets_another_thread_run(void) {
     memset(&s_interp_spin_end, 0, sizeof s_interp_spin_end);
 
     TCB *a = fixture_thread(0x1e8u, TH_READY, 32);
-    TCB *b = fixture_thread(0x1e9u, TH_READY, 32);
+    TCB *b = fixture_thread(0x1e9u, TH_READY, 16);
     a->started = 1;
     b->started = 1;
     a->coro = sr_coro_create(interp_spin_body, NULL, (size_t)4 << 20);
@@ -56393,6 +56602,7 @@ static void test_an_interpreted_loop_lets_another_thread_run(void) {
                a->saved.pc == INTERP_SPIN_CODE,
            "a thread in an interpreted loop is switched out at the loop's backward branch");
     if (s_interp_spin_result == -1) {
+        expect(pick_next() == (int)(b - s_tcb), "the stronger writer interrupts the interpreted loop");
         nfi_resume(b);
         nfi_resume(a);
     }
@@ -66865,7 +67075,7 @@ static uint64_t short_wait_now(uint32_t sema, uint32_t asked, int timed, int on)
 
 /* Through sched_run and the registered NIDs. Observe the return inside the guest,
  * before the scheduler checks whether the finished root left anything to run. */
-static unsigned short_wait_us;
+static unsigned short_wait_mhz;
 static uint64_t short_wait_edge;
 static uint32_t short_wait_sema;
 static void short_wait_vblank(CpuState *cpu) {
@@ -66878,6 +67088,74 @@ static void short_wait_vblank(CpuState *cpu) {
     cpu->r[2] = 0u;
 }
 
+static uint32_t short_wait_flag, short_wait_mbx;
+static void short_wait_target(CpuState *cpu) {
+    expect(wsv_wait(NID_CNW_WAIT_SEMA, short_wait_sema, 1u, 0u) == 0u, "#6101 start signals");
+    sched_delay_current(30u);
+    expect(b1_call(NID_B1_SET_EVF, short_wait_flag, 1u, 0u, 0u) == 0u, "#6101 set flag");
+    sched_delay_current(30u);
+    expect(b1_call(hle_selftest_nid("sceKernelSendMbx"), short_wait_mbx, RV_TIMEOUT_PTR + 16u, 0u, 0u) == 0u,
+           "#6101 send message");
+    sched_delay_current(30u);
+    cpu->r[2] = 0u;
+}
+
+/* PSP-WAIT-KINDS-001, boot 426. Each pair is 10 and 500 us at one clock. */
+static void short_wait_kinds(CpuState *cpu) {
+    short_wait_flag = b1_call(NID_B1_CREATE_EVF, WSV_NAMEBUF, 0u, 0u, 0u);
+    short_wait_mbx = b1_call(hle_selftest_nid("sceKernelCreateMbx"), WSV_NAMEBUF, 0u, 0u, 0u);
+    const uint32_t target = sched_create_thread(RQ_THREAD, 16, 0x2000u);
+    expect(sched_start_thread(target, 0u, 0u) == 0u, "#6101 start join target");
+    const uint32_t limit = RV_TIMEOUT_PTR, clock = limit + 8u;
+    const struct { const char *name; uint32_t arg, second, third, us[4]; } cases[] = {
+        {"sceKernelDelayThreadCB", 0u, 0u, 0u, {230, 525, 219, 517}},
+        {"sceKernelDelaySysClockThread", clock, 0u, 0u, {230, 525, 221, 517}},
+        {"sceKernelDelaySysClockThreadCB", clock, 0u, 0u, {229, 526, 220, 517}},
+        {"sceKernelWaitEventFlag", short_wait_flag, 1u, 0u, {240, 538, 227, 523}},
+        {"sceKernelReceiveMbx", short_wait_mbx, clock, limit, {244, 538, 228, 524}},
+        {"sceKernelWaitThreadEnd", target, limit, 0u, {240, 534, 227, 522}},
+        {"sceKernelWaitEventFlagCB", short_wait_flag, 1u, 0u, {10, 500, 10, 500}},
+        {"sceKernelReceiveMbxCB", short_wait_mbx, clock, limit, {10, 500, 10, 500}},
+        {"sceKernelWaitThreadEndCB", target, limit, 0u, {10, 500, 10, 500}},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        for (unsigned j = 0; j < 2; j++) {
+            uint32_t asked = j ? 500u : 10u;
+            MEM_W32(limit, asked);
+            MEM_W32(clock, asked);
+            MEM_W32(clock + 4u, 0u);
+            cpu->r[4] = cases[i].arg ? cases[i].arg : asked;
+            cpu->r[5] = cases[i].second;
+            cpu->r[6] = cases[i].third;
+            cpu->r[7] = 0u;
+            cpu->r[8] = limit;
+            uint64_t start = s_vtime_us;
+            uint32_t result = sr_syscall(cpu, hle_selftest_nid(cases[i].name));
+            uint64_t got = s_vtime_us - start;
+            uint32_t want = short_wait_mhz ? cases[i].us[(short_wait_mhz == 222 ? 0 : 2) + j] : asked;
+            char msg[160];
+            snprintf(msg, sizeof msg, "#6101 %s(%u) took %llu us, expected %u", cases[i].name,
+                     asked, (unsigned long long)got, want);
+            expect(i < 3 ? result == 0u : result == 0x800201a8u && !MEM_R32(limit), cases[i].name);
+            expect(want == asked ? got == asked : got + 2u >= want && got <= want + 2u, msg);
+        }
+    }
+    /* Model choice: the time left counts down from the original limit. */
+    expect(wsv_wait(NID_WSV_SIGNAL_SEMA, short_wait_sema, 1u, 0u) == 0u, "#6101 release sender");
+    for (unsigned i = 3; i < 6; i++) {
+        MEM_W32(limit, 100u);
+        cpu->r[4] = cases[i].arg;
+        cpu->r[5] = cases[i].second;
+        cpu->r[6] = cases[i].third;
+        cpu->r[7] = 0u;
+        cpu->r[8] = limit;
+        expect(sr_syscall(cpu, hle_selftest_nid(cases[i].name)) == 0u && MEM_R32(limit) == 70u,
+               cases[i].name);
+    }
+    (void)b1_call(hle_selftest_nid("sceKernelDeleteMbx"), short_wait_mbx, 0u, 0u, 0u);
+    (void)b1_call(NID_B1_DELETE_EVF, short_wait_flag, 0u, 0u, 0u);
+}
+
 static void short_wait_guest(CpuState *cpu) {
     /* The HLE registry survives reset_fixture. Retire the previous test handler. */
     (void)b1_call(NID_SCE_KERNEL_RELEASE_SUBINTR, 30u, 0u, 0u, 0u);
@@ -66885,7 +67163,8 @@ static void short_wait_guest(CpuState *cpu) {
     expect(b1_call(NID_SCE_KERNEL_REGISTER_SUBINTR, 30u, 0u, DELAY_ZERO_LOOP_PEER_ENTRY, 0u) == 0u &&
            b1_call(NID_SCE_KERNEL_ENABLE_SUBINTR, 30u, 0u, 0u, 0u) == 0u,
            "#6101 register VBLANK handler");
-    if (short_wait_us) {
+    if (short_wait_mhz) {
+        const unsigned short_wait_us = short_wait_mhz == 222 ? 231u : 220u;
         for (unsigned i = 1; i <= 76; i++) {
             cpu->r[4] = 10u;
             expect(sr_syscall(cpu, NID_CNW_DELAY_THREAD) == 0u && s_vtime_us == (uint64_t)i * short_wait_us,
@@ -66920,6 +67199,7 @@ static void short_wait_guest(CpuState *cpu) {
            "#6101 audio wait crosses one edge without an extra period");
     (void)b1_call(NID_SCE_KERNEL_DISABLE_SUBINTR, 30u, 0u, 0u, 0u);
     (void)b1_call(NID_SCE_KERNEL_RELEASE_SUBINTR, 30u, 0u, 0u, 0u);
+    short_wait_kinds(cpu);
     wsv_delete(short_wait_sema);
     cpu->r[2] = 0u;
 }
@@ -66932,6 +67212,7 @@ static void test_short_waits_cross_vblank(void) {
         sr_hle_init();
         sr_test_guest_fn_reset();
         sr_test_register_guest_fn(DELAY_ZERO_LOOP_ENTRY, short_wait_guest);
+        sr_test_register_guest_fn(RQ_THREAD, short_wait_target);
         g_worker_uid = SR_ROLE_UID_NONE;
         s_det_clock = 1;
         s_det_slice_us = 100u;
@@ -66941,7 +67222,7 @@ static void test_short_waits_cross_vblank(void) {
         sr_test_register_guest_fn(DELAY_ZERO_LOOP_PEER_ENTRY, short_wait_vblank);
         sr_hle_test_wait_timing(mhz != 0);
         if (mhz) ge_tim_set_clock(mhz, mhz, mhz / 2);
-        short_wait_us = mhz == 222 ? 231u : mhz == 333 ? 220u : 0u;
+        short_wait_mhz = mhz;
         expect(sched_run(DELAY_ZERO_LOOP_ENTRY, 0u, 0u) == 0 && short_wait_edge,
                "#6101 short-wait guest ran to completion");
     }
@@ -66952,9 +67233,22 @@ static void test_short_waits_cross_vblank(void) {
     s_det_slice_us = SCHED_DET_SLICE_US_DEFAULT;
 }
 
+/* The same call after a load put its thread back inside the block. */
+static void short_wait_restored_body(void *arg) {
+    RvCall *c = (RvCall *)arg;
+    CpuState cpu;
+    memset(&cpu, 0, sizeof cpu);
+    for (int i = 0; i < 5; i++) cpu.r[4 + i] = c->a[i];
+    c->ret = c->nid == NID_CNW_WAIT_SEMA ? hle_sema_wait_restored(&cpu, 0) :
+             c->nid == NID_CNW_WAIT_EVF ? hle_event_flag_wait_restored(&cpu, 0) : hle_mbx_wait_restored(&cpu, 0);
+    c->returned = 1;
+    s_rv_parks++;
+    selftest_park_on_scheduler();
+}
+
 static void test_short_wait_deadlines(void) {
     char msg[200];
-    const uint32_t timeout = RV_TIMEOUT_PTR, clock = RV_TIMEOUT_PTR + 8u;
+    const uint32_t timeout = RV_TIMEOUT_PTR;
     (void)wsv_begin();
     const uint32_t sema = wsv_create(0, 1);
     for (int mhz = 222; mhz <= 333; mhz += 111) {
@@ -66985,21 +67279,9 @@ static void test_short_wait_deadlines(void) {
     }
     sr_hle_test_wait_timing(1);
 
-    /* Calls outside the model and a runtime wait keep their deadlines. */
-    static const struct { const char *name; int sema; } others[] = {
-        {"sceKernelDelayThreadCB", 0}, {"sceKernelDelaySysClockThread", 0},
-        {"sceKernelDelaySysClockThreadCB", 0}, {"sceKernelWaitSemaCB", 1},
-    };
-    for (size_t i = 0; i < sizeof others / sizeof others[0]; i++) {
-        MEM_W32(timeout, 10u);
-        MEM_W32(clock, 10u);
-        MEM_W32(clock + 4u, 0u);
-        const uint64_t got = short_wait_length(hle_selftest_nid(others[i].name),
-                                               others[i].sema ? sema : i == 0u ? 10u : clock, 1u, timeout);
-        snprintf(msg, sizeof msg, "#6101 %s of 10 us doesn't follow yet and stays %llu us", others[i].name,
-                 (unsigned long long)got);
-        expect(got == 10u, msg);
-    }
+    MEM_W32(timeout, 10u);
+    expect(short_wait_length(NID_CNW_WAIT_SEMA_CB, sema, 1u, timeout) == 10u,
+           "#6101 unmeasured WaitSemaCB keeps its deadline");
     {
         TCB *w = fixture_thread(0x1f8u, TH_READY, 40);
         w->started = 1;
@@ -67086,6 +67368,61 @@ static void test_short_wait_deadlines(void) {
     }
     hle_test_setenv("SR_WAIT_TIMING", saved);
     free(saved);
+    /* #6101: old states always stored the semaphore request. The other two words were spare. */
+    const uint32_t flag = b1_call(NID_B1_CREATE_EVF, AUDIO_SIM_BUF, 0u, 0u, 0u);
+    const uint32_t mbx = b1_call(0x8125221du /* sceKernelCreateMbx */, AUDIO_SIM_BUF, 0u, 0u, 0u);
+    const struct { const char *name; RvCall call; int second; } parked[] = {
+        {"semaphore", {NID_CNW_WAIT_SEMA, {sema, 1u, timeout}, 0u, 0}, 2},
+        {"event flag", {NID_CNW_WAIT_EVF, {flag, 1u, 0u, 0u, timeout}, 0u, 0}, 2},
+        {"mailbox", {0x18260574u /* sceKernelReceiveMbx */, {mbx, RV_TIMEOUT_PTR + 16u, timeout}, 0u, 0}, 1}};
+    for (size_t i = 0; i < sizeof parked / sizeof parked[0]; i++)
+        for (int turn = 0; turn < 4; turn++) {
+            const int on = turn & 1, round = turn >> 1;   /* the second round gets what it waits for */
+            RvCall c = parked[i].call;
+            sr_hle_test_wait_timing(on);
+            MEM_W32(timeout, 100u);
+            s_vtime_us = 5000u;
+            w = rv_spawn(&c, 0x1fau, 40);
+            const uint64_t second = w->park_words[parked[i].second];
+            snprintf(msg, sizeof msg, "#6101 saved %s wait, switch %d: ends at %llu, second deadline %llu", parked[i].name, on,
+                     (unsigned long long)w->park_words[0], (unsigned long long)second);
+            expect(!c.returned && w->park_words[0] != 0u &&
+                       (on ? second != 0u && second != w->park_words[0] :
+                             w->park_words[0] == 5100u && second == (i == 0u ? 5100u : 0u)), msg);
+            /* Loaded back and woken without what it waits for, it waits on to the same end. */
+            const uint64_t end = w->wake;
+            s_vtime_us = 5010u;
+            (void)sched_wake(c.a[0]);
+            rv_end(w);
+            w->coro = sr_coro_create(short_wait_restored_body, &c, (size_t)1 << 20);
+            if (w->coro) rv_resume(w);
+            snprintf(msg, sizeof msg, "#6101 loaded %s wait, switch %d: ends at %llu, before %llu", parked[i].name, on,
+                     (unsigned long long)w->wake, (unsigned long long)end);
+            expect(!c.returned && w->state == TH_WAIT_OBJ && w->wake == end && (on ? end > 5100u : end == 5100u) &&
+                       w->park_words[parked[i].second] == second, msg);
+            if (round) {
+                s_vtime_us = 5030u;
+                expect((i == 0u ? wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 1u, 0u) :
+                        i == 1u ? b1_call(NID_B1_SET_EVF, flag, 1u, 0u, 0u) :
+                                  b1_call(hle_selftest_nid("sceKernelSendMbx"), mbx, RV_TIMEOUT_PTR + 32u, 0u, 0u)) == 0u,
+                       "#6101 what the loaded wait waits for comes");
+                rv_resume(w);
+                snprintf(msg, sizeof msg, "#6101 loaded %s wait, switch %d: 0x%08x, %u of 100 us left", parked[i].name, on,
+                         c.ret, MEM_R32(timeout));
+                expect(c.returned && c.ret == 0u && MEM_R32(timeout) == 70u, msg);
+                (void)b1_call(hle_selftest_nid("sceKernelClearEventFlag"), flag, 0u, 0u, 0u);
+                short_wait_end(w);
+                continue;
+            }
+            s_vtime_us = 9000u;
+            sched_promote_expired_waits();
+            rv_resume(w);
+            snprintf(msg, sizeof msg, "#6101 the %s wait times out: 0x%08x", parked[i].name, c.ret);
+            expect(c.returned && c.ret == 0x800201a8u, msg);
+            short_wait_end(w);
+        }
+    (void)b1_call(NID_B1_DELETE_EVF, flag, 0u, 0u, 0u);
+    (void)b1_call(0x86255adau /* sceKernelDeleteMbx */, mbx, 0u, 0u, 0u);
     sr_hle_test_wait_timing(0);
     wsv_delete(sema);
     s_cur = -1;
@@ -93135,6 +93472,10 @@ static void ext_main(CpuState *cpu) {
     expect(count_occurrences(rt_capture_end(), "PPSSPP-derived, not PSP-measured: the first stack pointer of "
                              "sceKernelExtendThreadStack") == 1u,
            "extend: the first use says in the log what no recording has");
+#ifndef SR_HLE_AOT_BOUNDARY_TEST
+    expect(s_scope_interrupted_sp == sp && s_scope_handler_sp == s_ext.sp,
+           "extend: the function's scope names the caller's stack and its own");
+#endif
     expect(result == 0x12345678u && cpu->r[3] == 0x9abcdef0u, "extend: the function's result is the call's");
     expect(s_ext.param == 0xc0debeefu && s_ext.uid == s_ext.main_uid && s_ext.caller == 0xca11e4u,
            "extend: the function gets its parameter, on the same thread");
@@ -110563,7 +110904,7 @@ static void test_aot_return_boundary_callback_and_interrupt_scopes(void) {
            "AOT boundary scopes: interrupted interrupt caller boundary begins");
     parent = sr_aot_return_boundary_top;
     int interrupt_failed = sched_dispatch_interrupt_guest(
-        &cpu, ENTRY, "AOT boundary scope test interrupt", &fatal_target);
+        &cpu, ENTRY, cpu.r[29], "AOT boundary scope test interrupt", &fatal_target);
     expect(interrupt_failed && fatal_target == cpu.flow_target &&
                sr_aot_return_boundary_top == parent && cpu.flow_kind == SR_FLOW_FATAL,
            "AOT boundary scopes: interrupt handler cannot pop the interrupted caller frame");
@@ -110630,7 +110971,7 @@ static void test_aot_return_boundary_nonlocal_return(void) {
     memset(&cpu, 0, sizeof cpu);
     (void)sr_aot_return_boundary_begin(&cpu, OUTER_RESUME, OUTER_CALL, 1u);
     SrAotReturnBoundaryScope scope;
-    sr_aot_return_boundary_scope_begin(&scope);
+    sr_aot_return_boundary_scope_begin(&scope, 0u, 0u);
     (void)sr_aot_return_boundary_begin(&cpu, MIDDLE_RESUME, MIDDLE_CALL, 1u);
     SR_AOT_RETURN_CAPTURE(&cpu, OUTER_RESUME);
     int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
@@ -110808,6 +111149,11 @@ static void test_aot_return_boundary_tail_return(void) {
     sr_aot_return_boundaries_reset();
 }
 
+/* #6254, SCHED_SPEC sched_module_range_busy. Only the interpreter's outer link names the image. */
+static void check_inline_caller(CpuState *s) {
+    s->r[2] = sched_module_range_busy(0x088b0008u, 0x088b000cu, 0u);
+}
+
 /* A thread that called from one module's image into another, and there called on, goes back into the
  * first through an older return alone: neither its pc nor its $ra names it. An unload of the first
  * would leave that return nowhere to go, so the image is busy, whether the thread runs or is
@@ -110819,6 +111165,21 @@ static void test_module_range_busy_through_an_older_return(void) {
     TCB *t = fixture_thread(0x6f2u, TH_RUNNING, 20);
     t->started = 1;
     s_cur = (int)(t - s_tcb);
+    SrGuestInterpFault fault;
+    expect(sr_exec_span_register(IMAGE, IMAGE + 12u) && sr_exec_span_register(OTHER, OTHER + 32u),
+           "inline caller: both images have code");
+    MEM_W32(IMAGE, 0x0c000000u | (OTHER >> 2));       /* jal G */
+    MEM_W32(IMAGE + 4u, 0u);
+    MEM_W32(OTHER, 0x0c000000u | ((OTHER + 16u) >> 2));  /* jal H */
+    MEM_W32(OTHER + 4u, 0u);
+    MEM_W32(OTHER + 16u, 0x08000000u | ((OTHER + 32u) >> 2));  /* j check */
+    MEM_W32(OTHER + 20u, 0u);
+    sr_test_register_guest_fn(OTHER + 32u, check_inline_caller);
+    expect(sr_guest_interp_run(s_cpu, IMAGE, &fault) == SR_GUEST_INTERP_AOT_HANDOFF &&
+               s_cpu->r[2] == 1u && !sched_module_range_busy(IMAGE, IMAGE + SPAN, 0u),
+           "inline caller: the image is busy only while the call runs");
+    sr_test_guest_fn_reset();
+    sr_exec_span_reset();
     expect(sr_aot_return_boundary_begin(s_cpu, IMAGE + 8u, IMAGE, 1u) == 0 &&
                sr_aot_return_boundary_begin(s_cpu, OTHER + 8u, OTHER, 1u) == 0,
            "older return: a call out of the image and one further begin");
@@ -111263,6 +111624,23 @@ static void test_resume_describe_from_the_scheduler(void) {
     sr_hle_init();
     sr_test_guest_fn_reset();
     sr_aot_return_boundaries_reset();
+    /* #6201. Neither half of a split stack switch fits in a direct save. */
+    CpuState cpu = {0};
+    cpu.r[29] = 0x09f00000u;
+    expect(!sr_aot_return_boundary_begin(&cpu, SR_HOST_RETURN_PC, 0u, 1u), "switch: begin");
+    for (int back = 0; back <= 1; back++) {
+        SrAotReturnBoundaryStack parked = {0};
+        SrResumeFrame frame;
+        uint32_t before = cpu.r[29];
+        cpu.r[29] = back ? 0x09f00000u : 0x09ef0000u;
+        sr_note_stack_set(&cpu, before);
+        sr_note_stack_handoff(&cpu, 0);
+        sr_aot_return_boundary_stack_swap(&parked);
+        expect(sr_resume_describe(&parked, &cpu, &frame, 1u, NULL, NULL, 0u) == SR_RESUME_TAIL_CHAIN_LIVE,
+               back ? "switch: back before the call returns" : "switch: still away");
+        sr_aot_return_boundary_stack_swap(&parked);
+    }
+    expect(!sr_aot_return_boundary_end(&cpu), "switch: end");
     s_resume_park_uid = 0u;
     s_resume_park_sp = 0u;
     s_resume_park_handler_calls = 0u;
@@ -116194,7 +116572,7 @@ static int hle_selftest_main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--delay-zero-selftest") == 0) {
         test_delay_zero_probe_semantics();
-        test_delay_thread_zero_loop_still_preempts_at_timeslice();
+        test_delay_thread_zero_loop_keeps_cpu();
         test_delay_threadcb_zero_bounds_a_self_renotifying_callback();
         fprintf(stderr, "delay-zero-selftest: %d checks, %d failures\n",
                 s_checks, s_failures);
@@ -116649,7 +117027,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_rtc_epoch_is_fixed_in_a_deterministic_run();
     test_libc_gettimeofday_counts_on_over_midnight();
     test_delay_zero_probe_semantics();
-    test_delay_thread_zero_loop_still_preempts_at_timeslice();
+    test_delay_thread_zero_loop_keeps_cpu();
     test_delay_threadcb_zero_bounds_a_self_renotifying_callback();
     test_callback_check_pump_services_pending_in_slot_order();
     test_callback_check_inside_a_callback_is_refused();
@@ -117210,8 +117588,8 @@ void sr_recomp_test_unused_trace_close(void);
 #undef sr_lookup
 
 /* A live-frame continuation (sr_aot_return_boundary_end) reaches recomp.c's dispatcher,
- * which links the interpreter floor in. This variant runs no interpreted code: its VFPU
- * entry and the interpreter's linked call (dispatch_call_interp) only have to exist, and
+ * which links the interpreter floor in. The inline caller uses neither VFPU nor a linked
+ * call into native code. Their entries only have to exist, and
  * the linked call stops the run by name if it is ever reached. */
 int sr_vfpu_interp(CpuState *s, uint32_t op) {
     (void)s;
