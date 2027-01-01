@@ -807,9 +807,15 @@ the areas it names. Re-check live source before changing these; PR numbers are n
   a compare leaves the old condition visible to the next `bc1` or `mfvc`, respectively. After an isolated
   `mtvc` to CC, a VFPU branch reads the old value after zero to two intervening words and the new one after
   six. With three to five intervening nops, ordinary CC0 `bvt` reads the old bit. CC0 `bvf` does so after
-  three nops. Other reads in that gap stop, including `bvf` after four or five (both initial values fell
-  through on PSP-VFPU-OVERLAP-001). The guest interpreter still refuses plain `mtv`. Adding or subtracting a zero
-  and a denormal preserves the tiny result even with FS set. See the pspautotests replays in `tools/test_codegen_pairs.py`.
+  three nops. Other reads in that gap stop on both paths as `Unknown branch timing after mtvc`, including `bvf`
+  after four or five (both initial values fell through on PSP-VFPU-OVERLAP-001). A function that starts between
+  the `mtvc` and the branch changes none of this: the body that runs the `mtvc` goes on through that entry to the
+  branch, and a call to the entry reads the live bit. Limits: the old bit isn't carried through dispatch, so the
+  branch reads the live bit where the interpreter runs the `mtvc` and hands over to translated code at that entry,
+  or where the build omits the entry. Both paths also read the live bit when the `mtvc` is in a delay slot or right
+  after a `vcmp`; with words in between, no PSP has answered that. The guest interpreter still refuses plain `mtv`.
+  Adding or subtracting a zero and a denormal preserves the tiny result even with FS set. See the pspautotests
+  replays in `tools/test_codegen_pairs.py`.
 - **Issue #326:** `tools/vfpu_fuzz_gen.py --synthetic --aliases` feeds the direct forms and their register
   overlaps to the differential fuzzer. The public profile-zero PRX at `--base=8800000` emits 140,567 words,
   including no VFPU words. Its two stubs are outside the VFPU. The second-title route remains unverified.

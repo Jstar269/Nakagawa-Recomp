@@ -5338,7 +5338,9 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
                     break
                 continue
             next_pc = pc + 4
-            if stop_at_continuation(pc, next_pc):
+            if is_entry_boundary(next_pc) and (next_pc in dispatch_boundaries
+                                               or not _condition_crosses(elf, insns, next_pc)):
+                leave_body(pc, next_pc)
                 break
             pc = next_pc
         else:  # no transfer ended the line
@@ -6048,6 +6050,19 @@ def _condition_delays(elf, insns):
             if is_control(word) or word & 0xff800000 == 0x6c000000 or word & 0xffe0ffff == 0x48e00083:
                 break
     return delayed
+
+
+def _condition_crosses(elf, insns, entry):
+    """Whether the body ran an ``mtvc`` to the condition bits whose branch is at or after ``entry``.
+    Such a body goes on through ``entry`` to the branch, which reads the value the body saved. A
+    call to ``entry`` has its own body, which reads the live register.
+    """
+    for pc in range(entry - 4, entry - 28, -4):
+        if pc not in insns:
+            break
+        if (read32(elf, pc) or 0) & 0xffe0ffff == 0x48e00083:
+            return _condition_delays(elf, range(pc, pc + 28, 4)).get(pc, (0,))[0] >= entry
+    return False
 
 
 def _emit_non_control_word(ctx, out, addr, w, sv_points):

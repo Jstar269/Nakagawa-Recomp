@@ -2378,6 +2378,7 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
         if (mtvc_age > 3u && opcode >> 21 == 0x248u &&
             !(mtvc_nops && (opcode >> 16 == 0x4901u ||
                             (opcode >> 16 == 0x4900u && mtvc_age == 4u)))) {
+            fprintf(stderr, "guest_interp: pc 0x%08" PRIx32 ": Unknown branch timing after mtvc\n", pc);
             set_fault(fault, pc, opcode, pc, 1);
             return SR_GUEST_INTERP_UNSUPPORTED;
         }

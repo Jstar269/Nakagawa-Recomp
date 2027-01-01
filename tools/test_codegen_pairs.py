@@ -144,11 +144,15 @@ def pspsdk_build(work: Path, source: str, text: str, script: str) -> None:
                                    f"cd '{showcase._host_path(work)}'; {script}"))
 
 
-def _run(argv: list[str]) -> str:
+def _ran(argv: list[str]) -> subprocess.CompletedProcess[str]:
     done = subprocess.run(argv, capture_output=True, text=True, cwd=ROOT)
     if done.returncode != 0:
         raise AssertionError(f"{argv[:3]} exited {done.returncode}\n{done.stdout[-2000:]}{done.stderr[-4000:]}")
-    return done.stdout
+    return done
+
+
+def _run(argv: list[str]) -> str:
+    return _ran(argv).stdout
 
 
 class Runtime:
@@ -178,16 +182,23 @@ class Fixture:
     """A guest image, its translation and the executable that runs both lanes."""
 
     def __init__(self, runtime: Runtime, name: str, bodies: list[list[int]], *,
-                 mutant: str | None = None, data: bytes = b"", linked: Path | None = None):
+                 mutant: str | None = None, data: bytes = b"", linked: Path | None = None,
+                 inner: dict[int, int] | None = None):
         assert GCC is not None
-        # The first function calls every other one, so the analyzer owns each as an entry.
-        head = 2 * len(bodies) + 2
+        # The first function calls every other one, so the analyzer owns each as an entry. ``inner``
+        # gives a body (by index) a second entry, at a word of its own, kept in self.inner.
+        inner = inner or {}
+        head = 2 * (len(bodies) + len(inner)) + 2
         words: list[int] = [NOP] * head
         self.entries: list[int] = []
+        self.inner: dict[int, int] = {}
         for index, body in enumerate(bodies):
             self.entries.append(BASE + 4 * len(words))
-            words[2 * index] = 0x0C000000 | (self.entries[-1] >> 2) & 0x03FFFFFF
+            if index in inner:
+                self.inner[index] = self.entries[-1] + 4 * inner[index]
             words += body
+        for index, entry in enumerate((*self.entries, *self.inner.values())):
+            words[2 * index] = 0x0C000000 | (entry >> 2) & 0x03FFFFFF
         words[head - 2] = JR_RA
         self.dir = runtime.work / name
         self.dir.mkdir()
@@ -223,7 +234,8 @@ class Fixture:
         """(end state, instruction records) of each run. A run's first record is its entry."""
         plan, trace = self.dir / f"{lane}.plan", self.dir / f"{lane}.trace"
         plan.write_text("".join(" ".join(f"{v:x}" for v in run) + "\n" for run in runs), encoding="ascii")
-        states = _run([str(self.exe), lane, str(self.image), f"{BASE:x}", str(plan), str(trace), ram]).splitlines()
+        done = _ran([str(self.exe), lane, str(self.image), f"{BASE:x}", str(plan), str(trace), ram])
+        states, self.errors = done.stdout.splitlines(), done.stderr
         if len(states) != len(runs):
             raise AssertionError(f"{lane}: {len(states)} of {len(runs)} runs reported")
         records: list[list[str]] = []
@@ -529,6 +541,48 @@ class BranchPairTests(unittest.TestCase):
                     with self.assertRaisesRegex(AssertionError, "Unknown branch timing after mtvc"):
                         fixture.lane("aot", run)
                     self.assertEqual(_state(fixture.lane("interp", run)[0][0])["rc"], -4)
+                    self.assertIn(f"pc 0x{entry + 4 * len(reader[1]) + 4:08x}: Unknown branch timing after mtvc",
+                                  fixture.errors)
+
+    def test_mtvc_condition_crosses_an_entry(self):
+        # A call names a word between the write and the branch, the branch itself included, so
+        # the straight line is two functions. The line still reads what PSP-VFPU-OVERLAP-001
+        # and pspautotests vbranch_hazard recorded, and a call to the second entry skips the
+        # write and reads the live bit.
+        bvf, bvt, bvfl, bvtl = 0x49000002, 0x49010002, 0x49020002, 0x49030002
+        cases = [(gap, split, branch) for gap in range(7) for split in range(gap + 1)
+                 for branch in (bvf, bvt, bvfl, bvtl)]
+        # v0 is 1 after a taken branch and 0 after one that fell through.
+        bodies = [[0x48E50083] + [NOP] * gap + [branch, 0x34020001, 0x34020000, JR_RA, NOP]
+                  for gap, _, branch in cases]
+        fixture = Fixture(self.runtime, "crossed", bodies,
+                          inner={index: 1 + split for index, (_, split, _) in enumerate(cases)})
+        fell, called, stops = [], [], []
+        for index, (gap, split, branch) in enumerate(cases):
+            entry, inner = fixture.entries[index], fixture.inner[index]
+            on = branch in (bvt, bvtl)
+            known = gap < 3 or gap == 6 or branch == bvt or (branch == bvf and gap == 3)
+            for old in (0, 1):
+                case, seen = (gap, split, hex(branch), old), old if gap < 6 else 1 - old
+                called.append(((inner, 0, old, 0, 1 - old, 0), (*case, int(old == on))))
+                if known:
+                    fell.append(((entry, 0, old, 0, 1 - old, 0), (*case, int(seen == on))))
+            if not known:
+                stops.append(((entry, 0, split & 1, 0, 1 - (split & 1), 0), entry + 4 * gap + 4))
+        self.assertEqual((len(cases), len(stops)), (112, 41))
+        for lane in ("aot", "interp"):
+            for way, rows in (("fell through", fell), ("called", called)):
+                with self.subTest(lane=lane, way=way):
+                    states = [_state(line) for line, _ in fixture.lane(lane, [run for run, _ in rows])]
+                    self.assertEqual({state["rc"] for state in states}, {0})
+                    self.assertEqual([(*case[:-1], state["r2"]) for (_, case), state in zip(rows, states, strict=True)],
+                                     [case for _, case in rows])
+        for run, pc in stops:
+            with self.subTest(run=run):
+                with self.assertRaisesRegex(AssertionError, "Unknown branch timing after mtvc"):
+                    fixture.lane("aot", [run])
+                self.assertEqual(_state(fixture.lane("interp", [run])[0][0])["rc"], -4)
+                self.assertIn(f"pc 0x{pc:08x}: Unknown branch timing after mtvc", fixture.errors)
 
     def test_psp_denormal(self):
         # pspautotests a9b26db tests/cpu/fpu/denormal.expected, both FS settings and every RM.
