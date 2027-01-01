@@ -5339,7 +5339,7 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
                 continue
             next_pc = pc + 4
             if is_entry_boundary(next_pc) and (next_pc in dispatch_boundaries
-                                               or not _condition_crosses(elf, insns, next_pc)):
+                                               or not _condition_crosses(elf, next_pc)):
                 leave_body(pc, next_pc)
                 break
             pc = next_pc
@@ -6052,16 +6052,16 @@ def _condition_delays(elf, insns):
     return delayed
 
 
-def _condition_crosses(elf, insns, entry):
-    """Whether the body ran an ``mtvc`` to the condition bits whose branch is at or after ``entry``.
-    Such a body goes on through ``entry`` to the branch, which reads the value the body saved. A
-    call to ``entry`` has its own body, which reads the live register.
+def _condition_crosses(elf, entry):
+    """Whether the words right before ``entry`` change what a branch at or after it reads: an ``mtvc``
+    to the condition bits whose branch is still to come, or a ``vcmp`` with that ``mtvc`` at ``entry``,
+    which the branch then sees at once. A body goes on through such an entry to the branch. A call to
+    ``entry`` has its own body. The words alone decide, as a body isn't walked from top to bottom.
     """
-    for pc in range(entry - 4, entry - 28, -4):
-        if pc not in insns:
-            break
+    for pc in range(entry, entry - 28, -4):
         if (read32(elf, pc) or 0) & 0xffe0ffff == 0x48e00083:
-            return _condition_delays(elf, range(pc, pc + 28, 4)).get(pc, (0,))[0] >= entry
+            return ((pc < entry or (read32(elf, pc - 4) or 0) & 0xff800000 == 0x6c000000)
+                    and _condition_delays(elf, range(pc, pc + 28, 4)).get(pc, (0,))[0] >= entry)
     return False
 
 
