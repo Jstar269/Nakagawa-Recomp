@@ -718,12 +718,13 @@ _SAVE_TREE_PROBE = r"""
         final java.util.concurrent.CountDownLatch closed = new java.util.concurrent.CountDownLatch(1);
         Provider(String mode, SaveTree owner) { this.mode = mode; this.owner = owner; }
         public SaveTree.Entry root() {
-            return new SaveTree.Entry("opaque:root/42", mode.equals("root") ? "wrong name" : "TEST00005_SAVE",
+            return new SaveTree.Entry("opaque:root/42", mode.equals("root") ? "wrong name" :
+                                      mode.equals("hd") ? "ULJM05170" : "TEST00005_SAVE",
                                       true, -1, 0);
         }
         public void children(String id, SaveTree.Visitor visitor) throws IOException {
             if (id.equals("opaque:root/42")) {
-                if (!mode.equals("missing")) visitor.visit(new SaveTree.Entry("a", "PARAM.SFO", false, 2, 1600000000000L));
+                if (!mode.matches("missing|hd")) visitor.visit(new SaveTree.Entry("a", "PARAM.SFO", false, 2, 1600000000000L));
                 visitor.visit(new SaveTree.Entry("b", "empty.bin", false, 0, 0));
                 visitor.visit(new SaveTree.Entry("c", "nested", true, -1, 0));
                 if (mode.equals("listing")) throw new IOException("incomplete listing");
@@ -737,7 +738,7 @@ _SAVE_TREE_PROBE = r"""
                 visitor.visit(new SaveTree.Entry("opaque:123/456", "file.bin", false, size, 0));
             }
         }
-        public SaveTree.OpenFile open(String id) throws IOException {
+        public SaveTree.OpenFile open(String id, boolean hd) throws IOException {
             // The copy's folder goes before the file is made, so it cannot be created.
             if (mode.equals("storage")) for (File work : inbox.listFiles()) SaveTree.remove(work);
             if (id.equals("a")) return new SaveTree.OpenFile(new java.io.ByteArrayInputStream(new byte[]{1, 2}), 2);
@@ -816,6 +817,22 @@ _SAVE_TREE_PROBE = r"""
             } catch (IOException expected) {}
         }
         inbox = new File(args[0], "owned");
+        SaveTree hd = new SaveTree(2, 1, 1);
+        hd.prepare(new Provider("hd", hd), inbox);
+        assert new File(hd.poll(), "nested/file.bin").length() == 3;
+        assert hd.remainingBytes == (1L << 32) - 3;
+        for (long length : new long[]{0xffffffffL, 0x100000000L}) {
+            hd.remainingBytes = 1L << 32;
+            try {
+                hd.copyFile(new Provider("hd", hd), new SaveTree.Entry("b", "empty", false, length, 0),
+                            new File(hd.poll(), "boundary-" + length));
+                throw new AssertionError("empty stream with declared length");
+            } catch (SaveTree.Refused e) {
+                assert e.check.equals(length == 0xffffffffL ? "changed" : "file-size");
+            }
+        }
+        assert hd.remainingEntries == 65536 - 3;
+        SaveTree.remove(hd.cancel());
         for (String mode : new String[]{"root", "missing", "listing", "duplicate", "invalid", "cycle",
                                        "short", "long", "denied", "close", "depth", "count", "bytes",
                                        "descriptor", "conflict", "changed", "storage", "cancel", "late", "ok"}) {
@@ -877,8 +894,16 @@ _SAVE_TREE_PROBE = r"""
 """
 
 _SAVE_COPY_PROBE = r"""
-    // The three android.system names the worker uses, with the error a sync is to end in.
-    static final class OsConstants { static final int EINVAL = 22; }
+    // The android.system names the workers use, with the error a sync is to end in.
+    static final class OsConstants {
+        static final int EINVAL = 22;
+        static boolean S_ISREG(int mode) { return (mode & 0170000) == 0100000; }
+    }
+    static final class StructStat {
+        final int st_mode;
+        final long st_nlink, st_size;
+        StructStat(int mode, long links, long size) { st_mode = mode; st_nlink = links; st_size = size; }
+    }
     static final class ErrnoException extends Exception {
         final int errno;
         ErrnoException(int errno) { this.errno = errno; }
@@ -891,6 +916,13 @@ _SAVE_COPY_PROBE = r"""
             assert open.valid();
             synced = file.length();
             if (error != 0) throw new ErrnoException(error);
+        }
+        static StructStat stat;  // what the system says about every open file; null: it can't say
+        static int asked;
+        static StructStat fstat(java.io.FileDescriptor open) throws ErrnoException {
+            asked++;
+            if (stat == null) throw new ErrnoException(9);
+            return stat;
         }
     }
 
@@ -1009,7 +1041,7 @@ _SAVE_COPY_PROBE = r"""
                 }
             };
         }
-        public SaveTree.OpenFile open(String id) throws IOException {
+        public SaveTree.OpenFile open(String id, boolean hd) throws IOException {
             if (mode.equals("removed")) throw new java.io.FileNotFoundException("card out");
             return new SaveTree.OpenFile(new java.io.ByteArrayInputStream(bytes.get(id)), -1);
         }
@@ -2194,6 +2226,255 @@ class AndroidAppContractTests(unittest.TestCase):
         body = surface.group(1)
         self.assertLess(body.index("if (sensor == null) return;"),
                         body.index("super.enableSensor(sensortype, enabled);"))
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_android_touch_geometry(self) -> None:
+        """Retroid Pocket Duo measurements in #6208 and #5861. Keep SDL's scale stale."""
+        src = (ROOT / "src/rt/gpu_sdl3vk/sdl3vk.c").read_text(encoding="utf-8")
+        probe = r"""
+#include "nk_input_profile.h"
+#include <assert.h>
+#include <string.h>
+#define SDL_clamp(x, lo, hi) ((x) < (lo) ? (lo) : (x) > (hi) ? (hi) : (x))
+enum { SDL_EVENT_FINGER_DOWN, SDL_EVENT_FINGER_MOTION };
+typedef struct { float x, y; int type; } SDL_TouchFingerEvent;
+typedef struct { int x, y, w, h; } SDL_Rect;
+typedef SDL_Rect Sdl3VkPresentPlan;
+enum { SDL3VK_SCALING_BILINEAR, PSP_W, PSP_H };
+static int s_win = 1, s_host_android = 1, s_touch_dpi = 280, s_retroid;
+static struct { int left; } s_cutout;
+static struct { float w, h; NkTouchArea area; } s_touch_test_window;
+static NkTouchControls s_touch;
+static NkInputProfile profile;
+static const NkInputProfile *sdl3vk_get_input_profile(void) { return &profile; }
+static int touch_pad_active(void) { return 1; }
+static int padscript_active(void) { return 0; }
+static int SDL_GetWindowSize(int win, int *w, int *h) { *w = 1920; *h = 1080; return 1; }
+#define SDL_GetWindowSizeInPixels SDL_GetWindowSize
+static float SDL_GetWindowDisplayScale(int win) { return 280 / 160.f; }
+static int SDL_GetWindowSafeArea(int win, SDL_Rect *a) { *a = (SDL_Rect){64,0,1792,950}; return 1; }
+static SDL_Rect window_picture(int mode, int pw, int ph, int w, int h) { return (SDL_Rect){0,0,w,610}; }
+""" + src[src.index("static void touch_safe_area("):src.index("int sdl3vk_touch_routed(")] + (
+            src[src.index("int sdl3vk_touch_pad_view("):src.index("/* One finger event for the touch controls")]
+            + src[src.index("static int touch_edges("):src.index("#ifdef SDL_PLATFORM_ANDROID",
+                                                                  src.index("static int touch_edges("))]) + r"""
+static void zones(NkTouchZone *z) {
+    NkTouchPadView view;
+    assert(sdl3vk_touch_pad_view(1920, 1080, &view));
+    nk_touch_layout_zones(&view.area, view.layout, z);
+}
+static bool land(float px, float py) {
+    float x, y;
+    float w = s_touch_test_window.w ? s_touch_test_window.w : 1920;
+    float h = s_touch_test_window.h ? s_touch_test_window.h : 1080;
+    NkTouchShape shape;
+    SDL_TouchFingerEvent t = {px / w, py / h, SDL_EVENT_FINGER_DOWN};
+    assert(touch_area_point(&t, &x, &y, &shape));
+    nk_touch_controls_finger_up(&s_touch, 1);
+    nk_touch_controls_finger_down(&s_touch, 1, x, y, shape);
+    return s_touch.fingers[0].is_stick;
+}
+int main(int argc, char **argv) {
+    NkTouchZone z[NK_TOUCH_ZONE_COUNT];
+    zones(z);
+    if (!strcmp(argv[1], "density")) {
+        assert((int)(z[NK_TOUCH_ZONE_SELECT].w + .5f) == 143);
+        s_touch_dpi = 369;
+        zones(z);
+        assert((int)(z[NK_TOUCH_ZONE_SELECT].w + .5f) == 171);
+        s_touch_dpi = 0;
+        zones(z);
+        assert((int)(z[NK_TOUCH_ZONE_SELECT].w + .5f) == 143);
+    } else if (!strcmp(argv[1], "handle")) {
+        s_touch_dpi = 369;
+        zones(z);
+        const NkTouchZone *c = &z[NK_TOUCH_ZONE_CIRCLE];
+        assert(c->cy > 402 && c->cy < 678);
+        s_retroid = 1;
+        zones(z);
+        assert(c->y > 678 && c->y + c->h <= 950);
+        land(c->cx, c->cy);
+        assert(s_touch.fingers[0].buttons == NK_PSP_BTN_CIRCLE_BIT);
+        int edges[NK_TOUCH_EDGE_INTS], n = touch_edges(edges), found = 0;
+        for (int i = 0; i < n; i += 4)
+            if (edges[i+2] == 1920 && edges[i+1] <= c->cy && edges[i+3] > c->cy) found++;
+        assert(found == 1);
+        profile.touch[0].button[NK_TOUCH_ZONE_CIRCLE] = (NkTouchButton){700, 500, 100};
+        zones(z);
+        assert(c->cy == 475);
+        assert(!profile.touch[1].button[NK_TOUCH_ZONE_CIRCLE].size);
+        profile.touch[0].button[NK_TOUCH_ZONE_CIRCLE].size = 0;
+        s_touch_test_window.area = (NkTouchArea){64,0,1792,950,0};
+        s_touch_test_window.w = 1920;
+        s_touch_test_window.h = 1200;
+        zones(z);
+        assert(c->cy < 678);
+        s_touch_test_window.w = 1800;
+        s_touch_test_window.h = 1080;
+        zones(z);
+        assert(c->cy < 678);
+    } else {
+        const NkTouchZone *stick = &z[NK_TOUCH_ZONE_STICK];
+        int edges[NK_TOUCH_EDGE_INTS], n = touch_edges(edges);
+        int top = edges[n-3], bottom = edges[n-1];
+        assert(edges[n-4] == 0 && top <= stick->y && bottom >= stick->y + stick->h);
+        assert(!land(0, top - 1) && !land(0, bottom));
+        assert(!land(1900, stick->cy));
+        profile.touch[0].button[NK_TOUCH_ZONE_L] = (NkTouchButton){0, 780, 100};
+        assert(!land(64, stick->cy) && s_touch.fingers[0].buttons == NK_PSP_BTN_LTRIGGER_BIT);
+        profile.touch[0].button[NK_TOUCH_ZONE_L].size = 0;
+        assert(land(0, top) && land(60, bottom - 1) && land(0, stick->cy));
+        NkTouchPadView view;
+        assert(sdl3vk_touch_pad_view(1920, 1080, &view));
+        assert(view.stick_down && view.stick_x > -0.01f && view.stick_x < 0.01f && view.lx == 128);
+        float x, y;
+        NkTouchShape shape;
+        SDL_TouchFingerEvent drag = {0.1f, stick->cy / 1080, SDL_EVENT_FINGER_MOTION};
+        assert(touch_area_point(&drag, &x, &y, &shape));
+        nk_touch_controls_finger_motion(&s_touch, 1, x, y, shape);
+        assert(s_touch.fingers[0].lx == 255);
+        s_cutout.left = 40;
+        assert(!land(39, stick->cy) && land(40, stick->cy));
+        assert(!land(0, stick->cy));
+        s_cutout.left = 0;
+        s_host_android = 0;
+        assert(!land(0, stick->cy));
+        s_host_android = 1;
+        profile.touch[0].button[NK_TOUCH_ZONE_STICK] = (NkTouchButton){500, 780, 100};
+        assert(!land(0, stick->cy));
+        s_touch_test_window.w = 1080;
+        s_touch_test_window.h = 1920;
+        s_touch_test_window.area = (NkTouchArea){64,0,952,1850,0};
+        assert(!land(0, 600));
+        assert(land(0, 1700));
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            exe = Path(directory) / "touch"
+            subprocess.run(["cc", "-Isrc/core", "-ffunction-sections", "-Wl,--gc-sections",
+                            "src/core/nk_input_profile.c", "-x", "c", "-", "-o", str(exe)],
+                           cwd=ROOT, input=probe, text=True, check=True)
+            for case in ("density", "handle", "edge"):
+                with self.subTest(case=case):
+                    subprocess.run([str(exe), case], check=True)
+
+    def test_launcher_music_focus(self) -> None:
+        """#5861. Android AudioManager focus changes, including an old listener after pause."""
+        launcher = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
+                    ).read_text(encoding="utf-8")
+        host = (ROOT / "src/player/player_host.c").read_text(encoding="utf-8")
+        self.assertIn('"musicFocus", "(Z)Z"', host)
+        self.assertIn("player_host_music_focus", (ROOT / "src/player/ui/player_ui_nk.c").read_text(encoding="utf-8"))
+        java = shutil.which("java")
+        if not java:
+            self.skipTest("needs Java")
+        probe = """
+class Probe extends Host {
+    static class AudioManager {
+        static final int AUDIOFOCUS_GAIN_TRANSIENT = 2, AUDIOFOCUS_GAIN = 1, AUDIOFOCUS_LOSS = -1;
+        static final int AUDIOFOCUS_REQUEST_GRANTED = 1;
+        interface OnAudioFocusChangeListener { void onAudioFocusChange(int change); }
+        int asks, releases, grant = 1;
+        AudioFocusRequest current;
+        int requestAudioFocus(AudioFocusRequest r) { asks++; current = r; return grant; }
+        int abandonAudioFocusRequest(AudioFocusRequest r) { assert r == current; releases++; return 1; }
+    }
+    static class AudioFocusRequest {
+        AudioManager.OnAudioFocusChangeListener listener;
+        static class Builder {
+            AudioFocusRequest request = new AudioFocusRequest();
+            Builder(int gain) { assert gain == 2; }
+            Builder setOnAudioFocusChangeListener(AudioManager.OnAudioFocusChangeListener l) {
+                request.listener = l;
+                return this;
+            }
+            AudioFocusRequest build() { return request; }
+        }
+    }
+    static class Log { static void w(String tag, String message) {} }
+    static class NakagawaHost { static final String TAG = "test"; }
+    final AudioManager audio = new AudioManager();
+    AudioManager getSystemService(Class<?> type) { return audio; }
+""" + launcher[launcher.index("    private boolean mMusicResumed"):launcher.index("    @Override\n    protected void onDestroy")] + """
+    public static void main(String[] args) {
+        Probe p = new Probe();
+        assert !p.musicFocus(true);
+        p.onResume();
+        p.musicFocus(false);
+        assert p.audio.asks == 0;
+        assert p.musicFocus(true) && p.musicFocus(true) && p.audio.asks == 1;
+        var old = p.audio.current.listener;
+        old.onAudioFocusChange(-2);
+        assert !p.musicFocus(true) && p.audio.asks == 1;
+        old.onAudioFocusChange(1);
+        assert p.musicFocus(true);
+        p.onPause();
+        assert p.audio.releases == 1 && !p.musicFocus(true);
+        p.onResume();
+        assert p.musicFocus(true) && p.audio.asks == 2;
+        old.onAudioFocusChange(-1);
+        assert p.musicFocus(true);
+        p.musicFocus(false);
+        p.musicFocus(false);
+        assert p.audio.releases == 2;
+        p.audio.grant = 0;
+        assert !p.musicFocus(true) && !p.musicFocus(true) && p.audio.asks == 3;
+        p.musicFocus(false);
+        assert p.audio.releases == 2;
+        p.audio.grant = 1;
+        assert p.musicFocus(true);
+        p.audio.current.listener.onAudioFocusChange(-1);
+        assert !p.musicFocus(true) && p.audio.asks == 4;
+    }
+}
+class Host {
+    protected void onPause() {}
+    protected void onResume() {}
+}"""
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "Probe.java"
+            source.write_text(probe, encoding="utf-8")
+            subprocess.run([java, "-ea", str(source)], check=True, timeout=90)
+
+    def test_touch_display_change(self) -> None:
+        """#6208: View.onConfigurationChanged without a surface change."""
+        host = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/NakagawaHost.java").read_text()
+        native = (ROOT / "src/rt/gpu_sdl3vk/sdl3vk.c").read_text()
+        for field, kind in (("sDensityDpi", "I"), ("sRetroid", "Z")):
+            self.assertIn(f'GetStaticFieldID(env, s_class, "{field}", "{kind}")', native)
+        java = shutil.which("java")
+        if not java:
+            self.skipTest("needs Java")
+        start = host.index("        static final boolean sRetroid")
+        probe = """
+class Probe {
+    static class Build { static String BRAND, MANUFACTURER, MODEL; }
+    static class Configuration { int densityDpi; }
+    static class View { protected void onConfigurationChanged(Configuration c) {} }
+    static class Surface extends View {
+""" + host[start:host.index("\n        }", start) + 10] + """
+    }
+    public static void main(String[] args) {
+        Build.BRAND = args[0];
+        Build.MANUFACTURER = args[1];
+        Build.MODEL = args[2];
+        assert Surface.sRetroid == Boolean.parseBoolean(args[3]);
+        Surface s = new Surface();
+        Configuration c = new Configuration();
+        for (int dpi : new int[] {280, 369}) {
+            c.densityDpi = dpi;
+            s.onConfigurationChanged(c);
+            assert Surface.sDensityDpi == dpi;
+        }
+    }
+}"""
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "Probe.java"
+            source.write_text(probe, encoding="utf-8")
+            for values in ("Other Other Duo false", "RETROID Other Duo true",
+                           "Other Retroid Duo true", "Other Other Retroid_Pocket_Duo true"):
+                subprocess.run([java, "-ea", str(source), *values.split()], check=True, timeout=90)
 
     def test_title_play_state(self) -> None:
         """#5861. Android AudioManager and View contracts, with a fake title surface."""
@@ -3777,11 +4058,13 @@ class Cursor implements AutoCloseable {
 
 class AssetFileDescriptor {
     OutputStream createOutputStream() throws IOException { throw new AssertionError(); }
+    static int closed;
     private final byte[] bytes;
     AssetFileDescriptor(byte[] bytes) { this.bytes = bytes; }
+    java.io.FileDescriptor getFileDescriptor() { return new java.io.FileDescriptor(); }
     long getLength() { return bytes.length; }
     InputStream createInputStream() throws IOException { return new ContentResolver.Pipe(bytes); }
-    void close() throws IOException { }
+    void close() throws IOException { closed++; }
 }
 
 /** The document provider. A tree is one save folder, named for the tree, whose files say its name. */
@@ -3949,7 +4232,45 @@ public class SaveRoute extends SDLActivity {
         }
     }
 
+    private static void need(boolean ok, String what) {
+        if (!ok) throw new AssertionError(what);
+    }
+
+    /** Copies the folder a person picked as the launcher does; the result it hands over. */
+    private static String copied(File inbox, String tree, StructStat stat) {
+        Os.stat = stat;
+        Os.asked = AssetFileDescriptor.closed = 0;
+        SaveTree copy = new SaveTree(16, 100, 1 << 20);
+        copy.prepare(new SaveDocuments(new ContentResolver(), new Uri(tree, "", false), new CancellationSignal()), inbox);
+        return copy.poll();
+    }
+
+    /** A disc's EXDATA folder: each file is asked about before a byte of it is read. */
+    private static void hd(File inbox) throws Exception {
+        final int file = 0100600;
+        for (long size : new long[] { 1, 0xffffffffL }) {
+            File save = new File(copied(inbox, "ULJM05170", new StructStat(file, 1, size)));
+            need(Os.asked == 2 && java.util.Arrays.equals(Files.readAllBytes(new File(save, "nested/data.bin").toPath()),
+                                                          ContentResolver.contents("ULJM05170", "data")), "a plain file is copied");
+        }
+        int kept = inbox.list().length;
+        StructStat[] refused = { new StructStat(file, 2, 1), new StructStat(0010600, 1, 1),
+                                 new StructStat(file, 1, 0x100000000L), null };
+        for (StructStat stat : refused) {
+            String why = stat != null && stat.st_size > 0xffffffffL ? "file-size" : "read";
+            need(("unreadable:" + why).equals(copied(inbox, "ULJM05170", stat)), "no second name, pipe or 4 GiB file");
+            need(Os.asked == 1 && AssetFileDescriptor.closed == 1, "the refused file is closed unread");
+            need(inbox.list().length == kept, "a refused copy leaves nothing");
+        }
+        need(!copied(inbox, SLOT, null).startsWith("unreadable") && Os.asked == 0, "an ordinary save is not asked");
+        System.out.println("SAVE_ROUTE_OK hd");
+    }
+
     private static void run(String[] args) throws Exception {
+        if (args[0].equals("hd")) {
+            hd(new File(args[1]));
+            return;
+        }
         System.load(args[0]);
         SaveRoute activity = new SaveRoute();
         sCurrent = activity;
@@ -4208,30 +4529,94 @@ def _between(source: str, start: str, end: str) -> str:
     return source[begin:source.index(end, begin + len(start))]
 
 
+class _SaveRouteJava:
+    """LauncherActivity's save route and its stand-ins, compiled by the host's JDK."""
+
+    work: Path
+    javac: str
+    java: str
+
+    @classmethod
+    def _find_jdk(cls) -> None:
+        home = os.environ.get("JAVA_HOME", "")
+        javac = shutil.which("javac") or (shutil.which("javac", path=str(Path(home) / "bin")) if home else None)
+        if not javac:
+            raise unittest.SkipTest("a JDK (javac) is required")
+        cls.javac = javac
+        cls.java = cast_str(shutil.which("java", path=str(Path(javac).parent)) or shutil.which("java"))
+
+    def _classes(self, name: str, mutate: tuple[str, str] | None = None) -> Path:
+        launcher = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
+                    ).read_text(encoding="utf-8")
+        route = _between(launcher, "    /** A single, complete copy of the selected tree.",
+                         "    /** Android 13 (API 33) asks the user for notifications")
+        route += _SAVE_COPY_PROBE.split("    /** Documents in memory", 1)[0]
+        if mutate:
+            assert route.count(mutate[0]) == 1
+            route = route.replace(*mutate)
+        imports = "\n".join(re.findall(r"^import java\..*?;", launcher, re.MULTILINE))
+        host = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/NakagawaHost.java").read_text(encoding="utf-8")
+        address = re.search(r"    private static final Pattern ADDRESS = .*;\n", host)
+        assert address is not None
+        reason = address.group(0) + _java_method(host, "    static String reason(Throwable failure)")
+        classes = self.work / name
+        classes.mkdir()
+        source = classes / "SaveRoute.java"
+        source.write_text(f"{imports}\nimport java.nio.file.FileSystemException;\nimport java.util.ArrayList;\n"
+                          "import java.util.List;\nimport java.util.regex.Matcher;\nimport java.util.regex.Pattern;\n"
+                          + _SAVE_ROUTE_JAVA.replace("// REASON", reason).replace("// ROUTE", route), encoding="utf-8")
+        subprocess.run([self.javac, "-encoding", "UTF-8", str(source)], check=True, timeout=90)
+        return classes
+
+
+class AndroidExdataDocumentTests(_SaveRouteJava, unittest.TestCase):
+    """The files of a disc's EXDATA folder that Add a save copies (#6286), on any host with a JDK."""
+
+    def setUp(self) -> None:
+        self._find_jdk()
+        scratch = tempfile.TemporaryDirectory(prefix="nk-exdata-")
+        self.addCleanup(scratch.cleanup)
+        self.work = Path(scratch.name).resolve()
+
+    def _hd(self, classes: Path) -> subprocess.CompletedProcess[str]:
+        inbox = Path(tempfile.mkdtemp(prefix="inbox-", dir=self.work))
+        return subprocess.run([self.java, "-cp", str(classes), "SaveRoute", "hd", str(inbox)],
+                              check=False, capture_output=True, text=True, timeout=120)
+
+    def test_each_file_is_asked_about_before_it_is_read(self) -> None:
+        """A file with a second name, one that is no regular file and one of 4 GiB end the copy."""
+        ran = self._hd(self._classes("shipped"))
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        self.assertIn("SAVE_ROUTE_OK hd", ran.stdout)
+
+    def test_a_dropped_check_is_caught(self) -> None:
+        for name, change in {
+            "links": (" || stat.st_nlink != 1", ""),
+            "kind": ("!OsConstants.S_ISREG(stat.st_mode) || ", ""),
+            "size": ("if (stat.st_size > SaveTree.MAX_FILE) throw SaveTree.fileSize();", ""),
+        }.items():
+            with self.subTest(dropped=name):
+                ran = self._hd(self._classes(name, change))
+                self.assertNotEqual(ran.returncode, 0)
+                self.assertIn("no second name, pipe or 4 GiB file", ran.stderr)
+
+
 @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
-class AndroidAddSaveRouteTests(unittest.TestCase):
+class AndroidAddSaveRouteTests(_SaveRouteJava, unittest.TestCase):
     """Add a save on Android as one route (#4508): the launcher activity's folder pick, the JNI
     hand-off in player_host.c, the player's polling and the Saves card's question, each the
     shipped source, in one host JVM. Only Android itself and the drawn card are stand-ins."""
 
     REQUEST_CHECK = "request != null && request.awaitingResult && requestCode == request.code"
 
-    work: Path
-    javac: str
-    java: str
     library: Path
 
     @classmethod
     def setUpClass(cls) -> None:
-        home = os.environ.get("JAVA_HOME", "")
-        javac = shutil.which("javac") or (shutil.which("javac", path=str(Path(home) / "bin")) if home else None)
-        if not javac:
-            raise unittest.SkipTest("a JDK (javac) is required")
-        headers = Path(javac).resolve().parents[1] / "include"
+        cls._find_jdk()
+        headers = Path(cls.javac).resolve().parents[1] / "include"
         if not (headers / "jni.h").is_file():
             raise unittest.SkipTest("the JDK's jni.h is required")
-        cls.javac = javac
-        cls.java = cast_str(shutil.which("java", path=str(Path(javac).parent)) or shutil.which("java"))
         scratch = tempfile.TemporaryDirectory(prefix="nk-save-route-")
         cls.addClassCleanup(scratch.cleanup)
         cls.work = Path(scratch.name).resolve()
@@ -4303,29 +4688,6 @@ class AndroidAddSaveRouteTests(unittest.TestCase):
                         str(cls.work / "save_route.o"), *(str(ROOT / name) for name in sources),
                         "-Wl,-z,defs", "-pthread", "-ldl", "-lm", "-o", str(library)], check=True, timeout=300)
         return library
-
-    def _classes(self, name: str, mutate: tuple[str, str] | None = None) -> Path:
-        launcher = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
-                    ).read_text(encoding="utf-8")
-        route = _between(launcher, "    /** A single, complete copy of the selected tree.",
-                         "    /** Android 13 (API 33) asks the user for notifications")
-        route += _SAVE_COPY_PROBE.split("    /** Documents in memory", 1)[0]
-        if mutate:
-            self.assertEqual(route.count(mutate[0]), 1)
-            route = route.replace(*mutate)
-        imports = "\n".join(re.findall(r"^import java\..*?;", launcher, re.MULTILINE))
-        host = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/NakagawaHost.java").read_text(encoding="utf-8")
-        address = re.search(r"    private static final Pattern ADDRESS = .*;\n", host)
-        assert address is not None
-        reason = address.group(0) + _java_method(host, "    static String reason(Throwable failure)")
-        classes = self.work / name
-        classes.mkdir()
-        source = classes / "SaveRoute.java"
-        source.write_text(f"{imports}\nimport java.nio.file.FileSystemException;\nimport java.util.ArrayList;\n"
-                          "import java.util.List;\nimport java.util.regex.Matcher;\nimport java.util.regex.Pattern;\n"
-                          + _SAVE_ROUTE_JAVA.replace("// REASON", reason).replace("// ROUTE", route), encoding="utf-8")
-        subprocess.run([self.javac, "-encoding", "UTF-8", str(source)], check=True, timeout=90)
-        return classes
 
     def _run(self, classes: Path, scenario: str) -> subprocess.CompletedProcess[str]:
         data = Path(tempfile.mkdtemp(prefix=f"{scenario}-", dir=self.work))
@@ -5161,6 +5523,48 @@ class FakeEmulator:
 
 class AndroidDeviceTestRunnerTests(unittest.TestCase):
     """tools/android_test_runner.py, the CTest emulator that runs the native tests on a device."""
+
+    def test_device_omissions_reach_ctest(self):
+        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        for name in ("package_builder_test", "data_migrate_test"):
+            with self.subTest(name=name):
+                self.assertRegex(cmake, rf"set_tests_properties\({name} PROPERTIES [^)]*SKIP_RETURN_CODE 77")
+        builder = (ROOT / "tests/native/test_package_builder.c").read_text(encoding="utf-8")
+        cc = shutil.which("gcc") or shutil.which("clang")
+        if not cc:
+            self.skipTest("needs a C compiler")
+        # Run the Android branches of main with the platform-specific tests left out.
+        helper = builder[builder.index("static int s_not_run_checks;"):builder.index("static char *copy_env_value")]
+        calls = builder[builder.index("    test_progress_line_parsing();"):]
+        calls = re.sub(r"^    (?:test_\w+|native_test_assert_real_config_untouched)\(\);$", "", calls, flags=re.M)
+        exe = self.tmp / "omissions.exe"
+        # MinGW's own headers refuse to work without _WIN32, so they come first.
+        android = "#include <stdio.h>\n#undef _WIN32\n#undef _WIN64\n#undef __ANDROID__\n#define __ANDROID__ 1\n"
+        subprocess.run([cc, "-xc", "-", "-o", exe], input=android + helper + "int main(void) {\n" + calls,
+                       check=True, text=True)
+        result = subprocess.run([exe], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 77, result.stdout)
+        self.assertIn("18 checks NOT_RUN", result.stdout)
+        self.assertEqual(len(set(result.stdout.splitlines())), 19)
+        self.assertNotIn("ALL PACKAGE BUILDER TESTS PASSED", result.stdout)
+
+        # Both Windows-only build checks are also absent under adb.
+        player = (ROOT / "tests/native/test_player_state.c").read_text(encoding="utf-8")
+        helper = player.split("static int s_cases_not_run = 0;", 1)[1].split("\n}", 1)[0]
+        calls = "\n".join(player.split("static void " + name + "(", 1)[1].split("\n}", 1)[0]
+                          .rsplit("#else", 1)[1].split("#endif", 1)[0] for name in (
+                              "test_release_install_build_starts_no_outside_python",
+                              "test_semicolon_data_folder_downloaded_tools_refused"))
+        summary = player[player.index("    if (s_cases_not_run > 0) {"):].split("\n}", 1)[0]
+        probe = ('#include <stdio.h>\n#define CASE_NOT_RUN_MARK "NOT_RUN: "\n'
+                 'static int s_cases_not_run, s_cases_left_out;\n' + helper + '\n}\n'
+                 'int main(void) { const char *self_executable = "player";\n' + calls + summary + '\n}\n')
+        subprocess.run([cc, "-xc", "-", "-o", exe], input=probe, check=True, text=True)
+        result = subprocess.run([exe], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 77, result.stdout)
+        self.assertIn("2 case(s) did not run", result.stdout)
+        self.assertIn("release-install Python", result.stdout)
+        self.assertIn("semicolon data folder", result.stdout)
 
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp())
@@ -11667,6 +12071,11 @@ _HANDHELD_LANDSCAPE_PROBE = """
         form("touch", 1, false, new InputDevice(pad | dpad, 0, false, false));
         form("touch", 1, false, new InputDevice(pad, a, false, false), new InputDevice(stick, a, false, false));
         form("touch", 1, false, new InputDevice(dpad, a, false, false));
+        // #6208: TV mode and a TV home each win, even with touch and no controller.
+        form("tv", 4, false);
+        form("tv", 1, true);
+        if (!deviceForm(4, false, false, false).equals("tv")) throw new AssertionError("TV without touch");
+        if (!deviceForm(1, true, false, false).equals("tv")) throw new AssertionError("TV home without touch");
         form("tv", 4, false, builtIn);
         form("tv", 1, true, builtIn);
         form("handheld", 1, false, null, attached, builtIn);

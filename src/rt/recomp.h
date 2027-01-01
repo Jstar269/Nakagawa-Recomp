@@ -310,6 +310,16 @@ typedef enum SrVshModel {
 } SrVshModel;
 extern SrVshModel sr_vsh_model;
 #define SR_RAM_BASE 0x08000000u
+/* Ordinary games keep their 32 MiB partition and the existing 64 MiB backing. */
+#ifndef SR_GAME_RAM_MIB
+#define SR_GAME_RAM_MIB 32
+#endif
+#if SR_GAME_RAM_MIB != 32 && SR_GAME_RAM_MIB != 64 && SR_GAME_RAM_MIB != 76
+#error "Unsupported game RAM size"
+#elif defined(SR_LITE_COMPACT_MEMORY) && SR_GAME_RAM_MIB != 32
+#error "Lite supports 32 MiB only"
+#endif
+#define SR_USER_RAM_END (SR_RAM_BASE + (SR_GAME_RAM_MIB * 0x100000u))
 #define SR_PHYS(a)  ((a) & 0x1FFFFFFFu)
 #define SR_VRAM_CPU_BASE 0x04000000u
 #define SR_VRAM_CPU_END  0x04800000u
@@ -342,7 +352,7 @@ static inline uint32_t sr_lite_window_remaining(uint32_t address) {
     return 0u;
 }
 #else
-#define SR_GUEST_RAM_SIZE 0x04000000u
+#define SR_GUEST_RAM_SIZE (SR_GAME_RAM_MIB == 76 ? 0x04c00000u : 0x04000000u)
 #endif
 #define SR_GUEST_RAM_END (SR_RAM_BASE + SR_GUEST_RAM_SIZE)
 
@@ -444,12 +454,12 @@ static inline uint8_t *sr_host_address(uint32_t address) {
 #define SR_HOST_LINEAR(a) (g_mem + (int32_t)(SR_PHYS(a) - SR_RAM_BASE))
 #endif
 
-/* The arena covers guest physical [0, 0x0c000000). */
+/* The flat arena covers guest physical [0, SR_GUEST_RAM_END). */
 static inline int sr_inrange(uint32_t a) {
 #ifdef SR_LITE_COMPACT_MEMORY
     return sr_lite_window_remaining(a) != 0u;
 #else
-    return (uint32_t)SR_PHYS(a) < 0x0c000000u;
+    return (uint32_t)SR_PHYS(a) < SR_GUEST_RAM_END;
 #endif
 }
 /* Width-aware variant for multi-byte accesses. sr_inrange(a) alone only checks the
@@ -463,7 +473,7 @@ static inline int sr_inrange_n(uint32_t a, uint32_t width) {
     return remaining != 0u && width <= remaining;
 #else
     uint32_t phys = (uint32_t)SR_PHYS(a);
-    return phys < 0x0c000000u && (0x0c000000u - phys) >= width;
+    return phys < SR_GUEST_RAM_END && (SR_GUEST_RAM_END - phys) >= width;
 #endif
 }
 extern volatile int g_sr_vram_read_pending;
@@ -556,8 +566,8 @@ static inline uint32_t sr_guest_span_prefix(uint32_t addr, uint32_t size) {
     const uint32_t available = sr_lite_window_remaining(addr);
 #else
     const uint32_t phys = (uint32_t)SR_PHYS(addr);
-    if (phys >= 0x0c000000u) return 0u;
-    const uint32_t available = 0x0c000000u - phys;
+    if (phys >= SR_GUEST_RAM_END) return 0u;
+    const uint32_t available = SR_GUEST_RAM_END - phys;
 #endif
     return available < size ? available : size;
 }
@@ -1261,12 +1271,14 @@ void  sr_mem_reset(void);              /* LoadExec: zero guest RAM and retire ex
 /* Packed host backing in RAM / eDRAM / scratchpad / optional flat-image order. */
 #define SR_GUEST_ARENA_SIZE (SR_GUEST_RAM_SIZE + SR_LITE_VRAM_SIZE + SR_LITE_SCRATCH_SIZE + SR_LITE_FLAT_IMAGE_BYTES)
 #else
-#define SR_GUEST_ARENA_SIZE 0x0c000000u
+#define SR_GUEST_ARENA_SIZE SR_GUEST_RAM_END
 #endif
 bool  sr_mem_adopt_arena(uint8_t *arena, size_t size);
 void  sr_load_segment(uint32_t vaddr, const void *data, uint32_t len);
+/* The main image's bounds, as physical addresses (SR_PHYS) whatever alias it was loaded through. */
 uint32_t sr_loaded_end(void);   /* highest guest address the loader wrote (module end incl. BSS) */
 uint32_t sr_loaded_base(void);  /* lowest guest address the loader wrote; UINT32_MAX when none */
+uint32_t sr_loaded_alias(void); /* what to add to either for the address the program is linked at */
 void  sr_loaded_end_set(uint32_t end); /* host loader seed for a new package program */
 
 /* Backing store for the game's newlib allocation API (see tools/codegen.py custom
@@ -3983,6 +3995,9 @@ static inline SrResumeStatus sched_resume_describe(uint32_t uid, SrResumeFrame *
     }
     return sr_resume_describe(stack, s_cpu, frames, capacity, count, detail, detail_cap);
 }
+/* Keeps a host copy of the program's start arguments until sched_run has made its first thread, and
+ * then passes them to it in place of r4 and r5. 0 when there is nothing to keep or no host memory. */
+int      sched_set_root_arguments(const void *bytes, uint32_t size);
 /* Run from the entry thread. 0 when the scheduler loop ends; SCHED_RUN_NO_ENTRY_THREAD when the
  * entry (module_start) thread could not be created and no guest thread ran;
  * SCHED_RUN_GUEST_DEADLOCK when it ended because a guest thread waits and nothing the runtime

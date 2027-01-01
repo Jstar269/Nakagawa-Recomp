@@ -5339,7 +5339,7 @@ class TestSanitizedBringup(unittest.TestCase):
         iso_path = work_root / "no-module-range.iso"
         create_test_iso_with_modules(
             iso_path,
-            build_plain_mips_elf(e_type=2, vaddr=0x09FF0000, memsz=0x20000),
+            build_plain_mips_elf(e_type=2, vaddr=0x0BFF0000, memsz=0x20000),
             sysdir_modules={
                 "module.prx": build_plain_mips_elf(e_type=0xFFA0, vaddr=0, memsz=0x100),
             },

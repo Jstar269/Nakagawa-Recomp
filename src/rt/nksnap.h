@@ -45,6 +45,7 @@ typedef enum {
     NKSNAP_TRAILING_BYTES,      /* "trailing-bytes": data after the last block */
     NKSNAP_IO_ERROR,            /* "io-error": the file could not be read or written */
     NKSNAP_NO_MEMORY,           /* "out-of-memory" */
+    NKSNAP_MEMORY_PROFILE,      /* NKSNAP01 cannot identify extended arenas */
 } NkSnapStatus;
 
 typedef struct {

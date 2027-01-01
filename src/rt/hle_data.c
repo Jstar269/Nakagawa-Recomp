@@ -4000,6 +4000,7 @@ static int file_patch_bypassed(const Fd *f, const char *path) {
 }
 
 uint32_t h_io_open_path(const char *path, uint32_t flags, int forced_slot) {
+    if (io_is_exdata(path)) return hle_exdata_open(path, flags, forced_slot);
     uint32_t folder_rc;
     if (io_open_disc_folder(path, flags, forced_slot, &folder_rc)) return folder_rc;
     /* Write access, append, create or truncate (PSP_O_WRONLY 0x2, PSP_O_APPEND 0x100,

@@ -1484,11 +1484,39 @@ static void settings_performance(NkUi *ui, const PlayerUiSettingsModel *model, f
     }
     nk_ui_text_role(ui, SET_ID_TEXT + 0x340u, NK_UI_STR(SETTINGS_PERFORMANCE_ACE_NOTE),
                     NK_UI_TYPE_BODY_S, theme->muted);
+    /* These switches work in every play mode, independently of Performance mode. */
+    if (nk_ui_card_begin(ui, SET_ID_GAME, sizing_grow(), sizing_fit(), NK_UI_SPACE_2)) {
+        const float row_width = inner - 2.0f * NK_UI_SPACE_5;
+        nk_ui_eyebrow(ui, SET_ID_TEXT + 0x341u, NK_UI_STR(ADAPTER_EXPERIMENTAL));
+        const WizardRow rows[] = {
+            {NK_UI_STR(SETTINGS_GPU_KILL_VARIANTS), settings_on_off(model->gpu_kill_variants),
+             NK_UI_STR(SETTINGS_GPU_KILL_VARIANTS_SENTENCE)},
+            {NK_UI_STR(SETTINGS_GPU_PREWARM), settings_on_off(model->gpu_prewarm),
+             NK_UI_STR(SETTINGS_GPU_PREWARM_SENTENCE)},
+            {NK_UI_STR(SETTINGS_GPU_STARTUP_CHECK), settings_on_off(model->gpu_startup_check),
+             NK_UI_STR(SETTINGS_GPU_STARTUP_CHECK_SENTENCE)}
+        };
+        const WizardColumn column = scr_wizard_column(ui, rows, 3u, row_width, true);
+        if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_GPU_KILL_VARIANTS, SET_ID_TEXT + 0x342u,
+                              rows[0].name, rows[0].sentence, model->gpu_kill_variants, row_width, &column))
+            *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_GPU_KILL_VARIANTS);
+        if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_GPU_PREWARM, SET_ID_TEXT + 0x346u,
+                              rows[1].name, rows[1].sentence, model->gpu_prewarm, row_width, &column))
+            *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_GPU_PREWARM);
+        if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_GPU_STARTUP_CHECK, SET_ID_TEXT + 0x34Au,
+                              rows[2].name, rows[2].sentence, model->gpu_startup_check, row_width, &column))
+            *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_GPU_STARTUP_CHECK);
+        nk_ui_access_add(ui, PLAYER_UI_ID_SETTINGS_GPU_KILL_VARIANTS, NK_UI_STR(ADAPTER_EXPERIMENTAL));
+        nk_ui_access_add(ui, PLAYER_UI_ID_SETTINGS_GPU_PREWARM, NK_UI_STR(ADAPTER_EXPERIMENTAL));
+        nk_ui_access_add(ui, PLAYER_UI_ID_SETTINGS_GPU_STARTUP_CHECK, NK_UI_STR(ADAPTER_EXPERIMENTAL));
+        nk_ui_end_container(ui);
+    }
     if (scr_flow_foot(ui)) {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
         row.padding_top = NK_UI_SPACE_1;
         if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-            if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK), NK_UI_BUTTON_PRIMARY)) {
+            if (nk_ui_button_between(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK),
+                                     NK_UI_BUTTON_PRIMARY, PLAYER_UI_ID_SETTINGS_GPU_STARTUP_CHECK, 0u)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_BACK);
             }
             nk_ui_end_container(ui);

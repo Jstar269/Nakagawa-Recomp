@@ -238,9 +238,6 @@ static void player_take_picked_disc_from(PlayerApp *app, const char *selected_pa
             return;
         }
         if (player_app_open_showcase_image(app, &app->inspecting_game)) return;
-        player_app_build_compatibility_preflight(app, res.success,
-                                                  res.param_sfo_parsed,
-                                                  &res.executables);
         app->inspecting_game.is_prepared = false;
         app->inspecting_game.prepared_root[0] = '\0';
 
@@ -263,6 +260,8 @@ static void player_take_picked_disc_from(PlayerApp *app, const char *selected_pa
         } else {
             player_app_set_view(app, VIEW_UNSUPPORTED_TITLE);
         }
+        player_app_build_compatibility_preflight(app, res.success, res.param_sfo_parsed,
+                                                  &res.executables);
     } else {
         const bool named_boundary = res.boundary_code[0] != '\0';
         const char *message = res.error_message[0]
@@ -5139,6 +5138,9 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_MOVE_CONFIRM: player_move_start(app); break;
         case PLAYER_UI_SETTINGS_OPEN_PERFORMANCE: player_app_open_performance_page(app); break;
         case PLAYER_UI_SETTINGS_TOGGLE_PERFORMANCE: player_app_toggle_performance_mode(app); break;
+        case PLAYER_UI_SETTINGS_TOGGLE_GPU_KILL_VARIANTS: player_app_toggle_gpu_kill_variants(app); break;
+        case PLAYER_UI_SETTINGS_TOGGLE_GPU_PREWARM: player_app_toggle_gpu_prewarm(app); break;
+        case PLAYER_UI_SETTINGS_TOGGLE_GPU_STARTUP_CHECK: player_app_toggle_gpu_startup_check(app); break;
         case PLAYER_UI_SETTINGS_OPEN_ACCESSIBILITY:
             player_app_set_view(app, VIEW_ACCESSIBILITY_SETTINGS);
             break;
@@ -5730,9 +5732,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         /* The title page's Check again (#308): the same build check, now,
            whatever its cache holds; the disc is not added again. */
         if (action->title_index < (size_t)app->game_count) {
-            bool passed = player_app_build_package_preflight(app, (int)action->title_index, true);
-            player_dev_log_add(app, "build preflight", "check again: %s",
-                               passed ? "input checks passed" : "still waiting for files");
+            (void)player_app_build_package_preflight(app, (int)action->title_index, true);
         }
         return;
     }
@@ -7143,8 +7143,10 @@ static void destroy_build_disc_job(PlayerBuildDiscJob **job_slot) {
 static void player_build_disc_tick(PlayerApp *app, PlayerBuildDiscJob **job_slot) {
     PlayerBuildDiscJob *job = *job_slot;
     if (job) {
-        const bool waits =
-            player_app_build_disc_check_waits(app, job->request.session_generation);
+        const bool waits = job->request.program
+            ? app->program_check.program == job->request.program &&
+              app->program_check.session_generation == job->request.session_generation
+            : player_app_build_disc_check_waits(app, job->request.session_generation);
         if (!waits) SDL_SetAtomicInt(&job->cancel, 1);
         /* The answer starts a build from the library, which a removal is changing and a launch
            is reading: it waits for both. */
@@ -7168,11 +7170,15 @@ static void player_build_disc_tick(PlayerApp *app, PlayerBuildDiscJob **job_slot
         }
         free(job);
     }
-    /* No thread to be had: the window waits for the check, which is never left out. */
-    PlayerBuildDiscAnswer answer;
-    player_build_disc_read(&request, NULL, NULL, &answer);
+    /* Never fall back to reading the disc on the window thread. */
+    if (request.program) {
+        app->program_check.program = PLAYER_PROGRAM_NONE;
+        app->stage_after_check = false;
+    } else player_app_cancel_package_build(app);
     player_build_disc_request_free(&request);
-    (void)player_app_build_disc_check_finish(app, &answer);
+    player_app_set_error(app, "INTERNAL_ERROR", NK_UI_STR(DISC_CHECKING_HEADING),
+                         NK_UI_STR(SETTINGS_ONLINE_CHECK_NOT_STARTED),
+                         NK_UI_STR(ERROR_BACK_TO_LIBRARY), VIEW_LIBRARY);
 }
 
 /* Size labels are snapshots, never work for a draw or an expose. Each tree
@@ -7460,7 +7466,8 @@ typedef struct {
     char disc_id[MAX_DISC_ID_LEN];
     char sha1[41];
     char crc32[9];
-    bool had_picture;       /* a refresh: a cover was there when the batch was made */
+    bool had_picture;
+    NkCoverArtOptions options;
     NkCoverArtStatus status;
 } PlayerCoverArtWorkItem;
 
@@ -7570,7 +7577,7 @@ static int SDLCALL cover_art_thread_main(void *userdata) {
         job->items[i].status = nk_cover_art_fetch_for_disc(
             job->transport, &job->http, &dat, job->data_root,
             job->items[i].disc_id, job->items[i].sha1, job->items[i].crc32,
-            NULL, cover_art_cancelled, job, &job->cache_lock, &art_source);
+            &job->items[i].options, cover_art_cancelled, job, &job->cache_lock, &art_source);
     }
     if (loaded) nk_disc_dat_free(&dat);
     if (player_worker_ends_alone(&job->done)) {
@@ -7755,8 +7762,10 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art, Pla
         const bool refresh = player_app_cover_art_refresh_due(app, game->content_sha1);
         if (app->cover_art_state[g] != PLAYER_COVER_UNCHECKED && !refresh) continue;
         bool there;
-        bool ask = nk_cover_art_needs_download(data_root, game->content_sha1, refresh, &there);
+        NkCoverArtOptions options = {0};
+        bool ask = nk_cover_art_needs_download(data_root, game->content_sha1, refresh, &options, &there);
         if (there) app->cover_art_state[g] = PLAYER_COVER_CACHED;
+        else if (!ask) app->cover_art_state[g] = PLAYER_COVER_UNAVAILABLE;
         if (!ask || (there && !app->cover_art_available)) continue;
         if (!app->cover_art_available) {
             /* Where covers can't download, no request is made and no worker starts (#5663). */
@@ -7764,7 +7773,7 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art, Pla
             continue;
         }
         if (!downloads) {
-            app->cover_art_state[g] = PLAYER_COVER_HELD;
+            if (!there) app->cover_art_state[g] = PLAYER_COVER_HELD;
             continue;
         }
         if (!batch) {
@@ -7794,7 +7803,8 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art, Pla
             snprintf(slot->sha1, sizeof(slot->sha1), "%s", game->content_sha1);
             snprintf(slot->crc32, sizeof(slot->crc32), "%s", game->content_crc32);
             slot->had_picture = there;
-        } else if (!seen && !there) {
+            slot->options = options;
+        } else if (!seen) {
             app->cover_art_state[g] = PLAYER_COVER_UNCHECKED;
         }
     }
@@ -10839,7 +10849,7 @@ static void player_achievements_prepare_launch(PlayerRun *run, PlayerLaunchWork 
                                  (unsigned long long)nonce);
     if (written <= 0 || (size_t)written >= sizeof channel_name ||
         !nk_platform_guest_memory_channel_create(&run->guest_memory_channel, channel_name,
-                                                  NK_GUEST_MEMORY_ARENA_SIZE)) {
+                                                  player_launch_guest_arena_size(work))) {
         player_app_set_achievements_start_status(
             &run->app, "The local guest-memory channel is unavailable; achievements are off for this run.");
         return;
@@ -10849,7 +10859,7 @@ static void player_achievements_prepare_launch(PlayerRun *run, PlayerLaunchWork 
     NkAchMemory memory = {
         run->guest_memory_channel.arena + NK_ACH_PSP_MAP_GUEST_START,
         NK_ACH_PSP_MAP_GUEST_START,
-        NK_ACH_PSP_MAP_GUEST_SIZE,
+        (uint32_t)run->guest_memory_channel.arena_size - NK_ACH_PSP_MAP_GUEST_START,
     };
     nk_ach_set_memory(run->achievements, &memory);
     if (!nk_ach_begin_load_game(run->achievements, hash)) {
@@ -11670,8 +11680,11 @@ static int player_load_library(PlayerRun *run) {
                        game->disc_id);
                 return run->prepare ? player_prepare_build(app) : 0;
             }
-            if (!demo) player_app_build_compatibility_preflight(
-                app, res.success, res.param_sfo_parsed, &res.executables);
+            const bool interactive = !run->launch_now && !run->stage_only;
+            app->defer_program_checks = interactive;
+            if (!demo && !interactive && !(res.is_supported && run->stage_initial_iso))
+                player_app_build_compatibility_preflight(
+                    app, res.success, res.param_sfo_parsed, &res.executables);
 
             if (run->stage_only && !res.is_supported) {
                 /* The inspection above has already written the disc's experimental
@@ -11703,7 +11716,8 @@ static int player_load_library(PlayerRun *run) {
                     if (staged != 0 || !run->prepare) return staged;
                     return player_prepare_build(app);
                 }
-                player_app_wizard_begin_extraction(app);
+                if (app->active_view == VIEW_INSPECTING) app->stage_after_check = true;
+                else player_app_wizard_begin_extraction(app);
             } else {
             /* Catalogued titles and structurally identified experimental discs
                are offered on their card. The card's ADD TO LIBRARY stores them,
@@ -11796,6 +11810,9 @@ static int player_load_library(PlayerRun *run) {
                 }
                 player_app_set_view(app, VIEW_UNSUPPORTED_TITLE);
             }
+            if (!demo && interactive)
+                player_app_build_compatibility_preflight(
+                    app, res.success, res.param_sfo_parsed, &res.executables);
             }
         } else {
             fprintf(stderr, "[PLAYER] Failed to inspect ISO: %s\n", run->initial_iso_path);
@@ -12885,6 +12902,7 @@ static void player_pad_close_all(PlayerRun *run) {
 static void player_loop_start(PlayerRun *run) {
     PlayerApp *app = &run->app;
     app->declines_on_worker = true; /* content_import_discard_poll */
+    app->defer_program_checks = true;
     player_pad_mappings_load();
     player_ui_test_attach_start_pads(&run->ui_test);
     player_pad_rescan(run, 0);
@@ -14150,10 +14168,10 @@ static int player_shutdown(PlayerRun *run) {
     texpack_zip_shutdown();
     player_release_save_folder(run->next_ui);
     player_poll_save_copy(run->next_ui, app, false);
+    destroy_build_disc_job(&run->build_disc_job);
     player_app_finish_content_import(app, false);
     content_import_discard_shutdown(app);
     destroy_disc_check_job(&run->disc_check_job);
-    destroy_build_disc_job(&run->build_disc_job);
     /* Closing waits for the measurement to end, and frees the reset question's folders. */
     if (run->storage.thread) {
         SDL_SetAtomicInt(&run->storage.cancel, 1);

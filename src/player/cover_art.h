@@ -8,7 +8,7 @@
  * matched against Named_Boxarts for
  * "Sony - PlayStation Portable" over HTTPS on thumbnails.libretro.com, using
  * the shared transport (package_builder.h). A clean fallback seam
- * (NkCoverArtProviders) allows RetroAchievements (#1316) to supply box art when
+ * (NkCoverArtOptions) allows RetroAchievements (#1316) to supply box art when
  * the primary set has no match. Downloaded PNGs are validated and cached under
  * <data_root>/cache/cover-art/. */
 
@@ -77,7 +77,9 @@ typedef bool (*NkCoverArtFallbackFn)(void *context,
 typedef struct {
     NkCoverArtFallbackFn fallback;
     void *fallback_context;
-} NkCoverArtProviders;
+    int64_t now;          /* Unix seconds. Zero uses the system clock. */
+    bool preferred_only;  /* Recheck the first name while keeping a fallback. */
+} NkCoverArtOptions;
 
 typedef bool (*NkCoverArtCancelFn)(void *context);
 
@@ -120,8 +122,12 @@ bool nk_cover_art_boxart_url(const char *redump_name, char *out_url, size_t out_
 bool nk_cover_art_cache_dir(const char *data_root, char *out_dir, size_t out_size);
 bool nk_cover_art_cache_path(const char *data_root, const char *sha1_hex,
                              char *out_path, size_t out_size);
-/* Check the disc's cache before scheduling a request. Only Refresh asks again. */
-bool nk_cover_art_needs_download(const char *root, const char *sha1, bool refresh, bool *cached);
+/* Pass the same options to the fetch. Refresh ignores both waits and tries all names. This looks
+   at sizes and the small records only, never at the picture itself, so it can run in a frame: the
+   fetch, on its worker, finds out whether the picture there is still the one that was downloaded,
+   and asks the site for nothing when it isn't. `cached` stays true meanwhile. */
+bool nk_cover_art_needs_download(const char *root, const char *sha1, bool refresh,
+                                 NkCoverArtOptions *options, bool *cached);
 
 /* Total bytes stored in `<data_root>/cache/cover-art` (0 if missing). */
 bool nk_cover_art_cache_size(const char *data_root, uint64_t *out_bytes);
@@ -146,8 +152,8 @@ bool nk_cover_art_validate_png(const uint8_t *bytes, size_t size, uint32_t max_s
    response whose final URL (after redirects) is not on `allowed_hosts` is refused
    with NK_COVER_ART_REDIRECT_REFUSED before any byte is read. `cache_lock` may be
    NULL. What is at `dest_path` stays until a whole, checked picture has arrived, and is
-   replaced only if the player downloaded it (`dest_path`.sha256 records that): a
-   picture a person put there gives NK_COVER_ART_OWN_PICTURE. */
+   replaced only if its bytes are still those the player downloaded (`dest_path`.sha256 records
+   them) or it is empty. Any other picture, a damaged one too, gives NK_COVER_ART_OWN_PICTURE. */
 NkCoverArtStatus nk_cover_art_fetch_url(PackageHttpOpen transport, void *transport_context,
                                         const char *url, const char *allowed_hosts,
                                         const char *dest_path,
@@ -155,7 +161,7 @@ NkCoverArtStatus nk_cover_art_fetch_url(PackageHttpOpen transport, void *transpo
                                         const NkCoverArtCacheLock *cache_lock);
 
 /* Match the hashes first, then an unambiguous disc ID. Fetch up to four names from
-   thumbnails.libretro.com (or `providers->fallback` when absent), validate and
+   thumbnails.libretro.com (or `options->fallback` when absent), validate and
    save to `<data_root>/cache/cover-art/<sha1>.png`. */
 NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *transport_context,
                                              const NkDiscDat *dat,
@@ -163,7 +169,7 @@ NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *tr
                                              const char *disc_id,
                                              const char *sha1_hex,
                                              const char *crc32_hex,
-                                             const NkCoverArtProviders *providers,
+                                             const NkCoverArtOptions *options,
                                              NkCoverArtCancelFn should_cancel, void *cancel_ctx,
                                              const NkCoverArtCacheLock *cache_lock,
                                              NkCoverArtSource *out_source);

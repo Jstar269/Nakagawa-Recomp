@@ -1034,6 +1034,7 @@ def _span_environment(manifest: dict[str, Any]) -> dict[str, str]:
     spans = executable["extra_executable_spans"]
     rendered = ":".join(f"{_hex(span['start'])},{_hex(span['end'])}" for span in spans)
     return {
+        **({"GAME_RAM_MIB": str(executable["ram_mib"])} if "ram_mib" in executable else {}),
         "GAME_BASE": _hex(base),
         "GAME_ENTRY": _hex(executable["entry"]),
         "TITLE_EXTRA_SPANS": rendered,
@@ -2677,7 +2678,8 @@ def _patch_code(path: Path, patch: Path, executable: dict, stage: Path) -> tuple
             raise refusal(f"{where}: unsupported patch line")
         kind, offset, value = match.groups()
         addr = 0x08800000 + int(offset, 16)
-        if addr >= 0x0C000000:
+        if addr >= (title_manifest.HD_MODULE_RAM_HI if executable.get("ram_mib") == 76
+                    else title_manifest.GUEST_MODULE_RAM_HI):
             raise refusal(f"{where}: outside user memory")
         if not base and elf.reloc is not None:
             addr -= 0x08804000
@@ -3181,6 +3183,7 @@ def build_package(
             "GAME_NAME": selected_name,
             "GAME_ELF": game_elf.as_posix(),
             "GAME_BASE": plan["environment"]["GAME_BASE"],
+            "GAME_RAM_MIB": plan["environment"].get("GAME_RAM_MIB", "32"),
             "GAME_ENTRY": plan["environment"]["GAME_ENTRY"],
             "GAME_EXTRA_ELFS": " ".join(extra_elf_specs),
             "GAME_PSP_HEADER": psp_header.as_posix() if psp_header is not None else "",

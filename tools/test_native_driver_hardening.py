@@ -4,6 +4,7 @@
 """Malformed-input regression tests for the native runtime driver (src/rt/driver.c)."""
 
 from pathlib import Path
+import itertools
 import os
 import re
 import shutil
@@ -208,12 +209,13 @@ class TestNativeDriverHardening(unittest.TestCase):
 #include "{DRIVER_C.as_posix()}"
 #include <wchar.h>
 
-static uint8_t g_mock_ram[0x0c000000];
+static uint8_t g_mock_ram[SR_GUEST_RAM_END];
 uint8_t *g_mem = g_mock_ram + 0x08000000;
 SrVshModel sr_vsh_model;
 static int g_registrations, g_module_calls;
 static int g_mem_init_calls = 0;
 static int g_segment_loads = 0;
+static uint32_t g_segment_address;
 static int g_check_all_or_nothing = 0;
 static unsigned g_mock_alloc_calls = 0;
 static uint32_t g_module_start_arglen = 0;
@@ -469,6 +471,15 @@ void sr_hle_loadexec_finish(void) {{}}
 int sched_reset_for_loadexec(void) {{ return g_loadexec_armed; }}
 void sched_set_guest_process_gp(uint32_t gp) {{ (void)gp; }}
 void sr_mem_reset(void) {{}}
+/* The scheduler's half runs in sched_selftest and hle_thread_selftest --memory-profile. */
+static char g_root_args[4096];
+static uint32_t g_root_args_size;
+int sched_set_root_arguments(const void *bytes, uint32_t size) {{
+    if (!bytes || !size || size > sizeof(g_root_args)) return 0;
+    memcpy(g_root_args, bytes, size);
+    g_root_args_size = size;
+    return 1;
+}}
 static uint32_t mock_loaded_end;
 uint32_t sr_loaded_end(void) {{ return mock_loaded_end; }}
 void sr_loaded_end_set(uint32_t end) {{ mock_loaded_end = end; }}
@@ -551,10 +562,13 @@ void sr_mem_init(void) {{
 
 void sr_load_segment(uint32_t vaddr, const void *data, uint32_t len) {{
     g_segment_loads++;
+    g_segment_address = vaddr;
     uint32_t phys = (uint32_t)(vaddr & 0x1fffffff);
     if (phys < 0x0c000000u && len <= 0x0c000000u - phys) {{
         memcpy(g_mock_ram + phys, data, len);
     }}
+    /* The occupied end as recomp.c keeps it. */
+    if (phys + len > mock_loaded_end) mock_loaded_end = phys + len;
 }}
 
 static void wr16(uint8_t *v, size_t off, uint16_t x) {{
@@ -725,6 +739,36 @@ int main(int argc, char **argv) {{
         load_elf(elf, sizeof(elf)); return 17;
     }}
 
+    if (strcmp(mode, "image_end") == 0) {{
+        /* ELF gABI PT_LOAD includes zero fill. #6278 and #6282 give the partition ends. The same
+         * RAM is occupied whichever alias the program is linked at. */
+        const uint32_t linked = !strcmp(argv[3], "uncached") ? 0x48800000u : 0x08800000u;
+        uint8_t elf[100]; make_base_elf(elf, sizeof(elf));
+        wr32(elf, 24, linked);
+        wr32(elf, 28, 52); wr16(elf, 42, 32); wr16(elf, 44, 1);
+        wr32(elf, 52, 1); wr32(elf, 56, 84); wr32(elf, 60, linked); wr32(elf, 64, linked);
+        wr32(elf, 68, 16); wr32(elf, 72, 8192);
+        load_elf(elf, sizeof(elf));
+        if (sr_loaded_end() != 0x08802000u) return 22;
+        if (g_segment_address != linked) return 28;  /* recomp.c keeps the alias for the module calls */
+        CpuState state = {{0}};
+        state.r[29] = SR_USER_RAM_END - 0x100000u;
+        /* Exactly the first thread's 256 KiB stack is left. */
+        if (SR_GAME_RAM_MIB > 32) sr_loaded_end_set(SR_USER_RAM_END - 0x40000u);
+        if (!strcmp(argv[2], "boot")) {{
+            if (!sr_driver_seed_boot_arguments(&state)) return 23;
+            if (SR_GAME_RAM_MIB == 32 && state.r[5] != 0x09effff0u) return 24;
+            /* A run without the scheduler reads the block here. */
+            if (state.r[5] < sr_loaded_end() || memcmp(SR_HOST(state.r[5]), "test", 5)) return 27;
+        }} else {{
+            SrLoadExecRequest req = {{0}};
+            req.args = (uint8_t *)"test";
+            req.arglen = 5;
+            if (!sr_driver_seed_loadexec_arguments(&state, &req, 1, 2)) return 25;
+            if (state.r[5]) return 26;
+        }}
+        return state.r[4] != 5 || g_root_args_size != 5 || memcmp(g_root_args, "test", 5);
+    }}
     if (strcmp(mode, "elf_valid") == 0) {{
         /* p_paddr == p_vaddr: no module info, so the PSP starts at e_entry. */
         uint8_t elf[88]; make_base_elf(elf, sizeof(elf));
@@ -734,6 +778,7 @@ int main(int argc, char **argv) {{
         elf[84]=0xAA; elf[85]=0xBB; elf[86]=0xCC; elf[87]=0xDD;
         uint32_t entry = load_elf(elf, sizeof(elf));
         if (entry != 0x08000010u) return 20;
+        if (sr_loaded_end() != 0x08000018u) return 22;  /* Include the zero-filled tail. */
         if (g_mock_ram[0x08000010] != 0xAA || g_mock_ram[0x08000011] != 0xBB ||
             g_mock_ram[0x08000012] != 0xCC || g_mock_ram[0x08000013] != 0xDD) return 21;
         return 0;
@@ -907,6 +952,9 @@ int main(int argc, char **argv) {{
         uint32_t expected_argp = 0x09f00000u - ((expected_arglen + 15u) & ~15u);
         if (g_module_start_arglen != expected_arglen) return 109;
         if (g_module_start_argp != expected_argp || g_mock_alloc_calls != 0u) return 110;
+        /* The first thread's own copy. */
+        if (g_root_args_size != expected_arglen ||
+            strcmp(g_root_args, "disc0:/PSP_GAME/SYSDIR/SYNTHETIC.BIN") != 0) return 140;
         if (strcmp(g_module_start_arg, "disc0:/PSP_GAME/SYSDIR/SYNTHETIC.BIN") != 0) return 111;
         return 0;
     }}
@@ -1245,6 +1293,15 @@ int main(int argc, char **argv) {{
                 self.assertEqual(compiled.returncode, 0, compiled.stderr)
 
             build_harness(exe, [])
+            for mib in (32, 64, 76):
+                image = exe if mib == 32 else tmpdir / f"driver{mib}.exe"
+                if mib != 32:
+                    build_harness(image, [f"-DSR_GAME_RAM_MIB={mib}"])
+                for route, linked in itertools.product(("boot", "loadexec"), ("cached", "uncached")):
+                    with self.subTest(mib=mib, route=route, linked=linked):
+                        run = subprocess.run([image, "image_end", route, linked], capture_output=True,
+                                             text=True, env=dict(os.environ, SR_BOOT_PATH="test"))
+                        self.assertEqual(run.returncode, 0, run.stderr)
             lite = tmpdir / "lite.exe"
             build_harness(lite, ["-DSR_LITE_COMPACT_MEMORY"])
             self.check_vsh_launch(exe, lite, tmpdir)

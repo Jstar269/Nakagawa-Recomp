@@ -10498,7 +10498,7 @@ static void txc_texture(const TxcCell *c) {
         }
 }
 
-static uint32_t txc_list(const TxcCell *c) {
+static uint32_t txc_list(const TxcCell *c, unsigned tc) {
     static const float ident43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
     const float proj[16] = { 1, 0, 0, c->w1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1.0f + c->w1 };
     const float tgen[12] = { c->s1, 0, c->q1, 0, 0.5f, 0, 0, 0, 0, c->s1, 0.5f, c->q0 };
@@ -10551,9 +10551,24 @@ static uint32_t txc_list(const TxcCell *c) {
             v[0] *= (float)(1u << c->wlog2); v[1] *= (float)(1u << c->hlog2);
             x = right ? 256.0f : 0.0f; y = low ? 128.0f : 0.0f;
         }
-        v[2] = x; v[3] = y; v[4] = 0.0f;
+        if (tc == 1 || tc == 2) {
+            uint32_t a = TXC_VERTS + i * 16u;
+            if (tc == 1) {
+                MEM_W8(a, right ? 64 : 0);
+                MEM_W8(a + 1, low ? 64 : 0);
+            } else {
+                uint16_t end = c->through ? 512u : 16384u;
+                MEM_W16(a, right ? end : 0);
+                MEM_W16(a + 2, low ? end : 0);
+            }
+            float xyz[] = {x, y, 0};
+            memcpy(SR_HOST(a + 4), xyz, sizeof xyz);
+        } else {
+            if (tc == 3) { v[0] *= 0.5f; v[1] *= 0.5f; }
+            v[2] = x; v[3] = y; v[4] = 0.0f;
+        }
     }
-    stp_emit(&l, 0x12, 3u | (3u << 7) | (c->through ? 1u << 23 : 0u));
+    stp_emit(&l, 0x12, (tc ? tc : 3u) | (3u << 7) | (c->through ? 1u << 23 : 0u));
     stp_emit(&l, 0x01, TXC_VERTS & 0x00FFFFFFu);
     stp_emit(&l, 0x04, (c->prim << 16) | n);
     stp_emit(&l, 0xC2, 0); stp_emit(&l, 0xC8, 0); stp_emit(&l, 0xC0, 0);
@@ -10565,20 +10580,36 @@ static uint32_t txc_list(const TxcCell *c) {
  * coordinate on a texel's edge apart (at most 1 pixel in 100), or a linear blend's last units. Where w
  * changes over the draw ge.c holds u/w, v/w and 1/w in a PSP's 15 bits (ge_shared.h, ge_uvq) and the GPU
  * does not: up to 4 pixels in 100 of a texture 1024 texels wide. */
-static int txc_cell(const char *name, const TxcCell *c, uint8_t *gpu, uint8_t *sw) {
+static int txc_cell(const char *name, const TxcCell *c, uint8_t *gpu, uint8_t *sw, unsigned tc) {
     const uint32_t bytes = FB_W * FB_H * 4u;
     unsigned long long fell[GEGPU_FALLBACK_REASONS], other = 0, mine = 0;
-    txc_texture(c);
-    sr_gpu_vram_dirty(TXC_TEX, 1u << 20);
+    if (tc) {
+        for (uint32_t i = 0; i < 1024u * 1024u; i++) MEM_W32(TXC_TEX + 4u * i, 0xff000000u | i);
+    } else txc_texture(c);
+    sr_gpu_vram_dirty(TXC_TEX, tc ? 4u << 20 : 1u << 20);
     memcpy(fell, s_fallback_sw_prims, sizeof fell);
-    if (ctp_run(TXC_FB, 3u, txc_list(c), 1, gpu) == GEGPU_SYNC_FAILED) return 0;
+    if (ctp_run(TXC_FB, 3u, txc_list(c, tc), 1, gpu) == GEGPU_SYNC_FAILED) return 0;
     for (int r = 0; r < GEGPU_FALLBACK_REASONS; r++) {
         if (r == c->reason) mine = s_fallback_sw_prims[r] - fell[r];
         else other += s_fallback_sw_prims[r] - fell[r];
     }
-    (void)ctp_run(TXC_FB, 3u, txc_list(c), 0, sw);
+    (void)ctp_run(TXC_FB, 3u, txc_list(c, tc), 0, sw);
     const uint32_t *g = (const uint32_t *)gpu, *s = (const uint32_t *)sw;
     unsigned drawn = 0, edge = 0, wrong = 0;
+    if (tc) {
+        /* #6283. PPSSPP g_HDRemasters, 0dfe44b313d0b2c54d5ec82a7502b4b6492f6910. */
+        for (unsigned y = 0; y < 128; y++) for (unsigned x = 0; x < 256; x++) {
+            unsigned want = 2 * x + 1 + (4 * y + 2) * 1024;
+            if (tc == 2 && ge_hd_double_uv) want *= 2;
+            if (tc == 1 && c->through) want = 0;
+            unsigned i = y * FB_W + x;
+            if ((g[i] & 0xffffffu) != want || (s[i] & 0xffffffu) != want) {
+                fprintf(stderr, "HD UV fmt=%u hd=%d through=%d at %u,%u want=%x gpu=%x cpu=%x\n",
+                        tc, ge_hd_double_uv, c->through, x, y, want, g[i], s[i]);
+                return 0;
+            }
+        }
+    }
     for (uint32_t i = 0; i < bytes / 4u; i++) {
         if (i % FB_W >= 480u) continue;
         const uint32_t bg = wrap_hash(0x3C1u + i * 40503u);
@@ -10614,7 +10645,24 @@ static int txc_run(const char *name, const TxcCell *cells, unsigned n, const cha
     uint8_t *gpu = (uint8_t *)malloc(bytes), *sw = (uint8_t *)malloc(bytes);
     GeState saved = *s_ge;
     int ok = gpu && sw;
-    for (unsigned i = 0; ok && i < n; i++) ok = txc_cell(name, &cells[i], gpu, sw);
+    for (unsigned i = 0; ok && i < n; i++) ok = txc_cell(name, &cells[i], gpu, sw, 0);
+    if (ok && !strcmp(name, "tex-declared-size")) {
+        TxcCell strip = { .name = "HD UV", .wlog2 = 10, .hlog2 = 10, .fmt = 3, .prim = 4 };
+        for (int hd = 0; hd <= 1; hd++) {
+            ge_hd_double_uv = hd;
+            for (strip.through = 0; strip.through <= 1; strip.through++)
+                for (unsigned tc = 1; tc <= 3; tc++)
+                    if (!txc_cell(name, &strip, gpu, sw, tc)) ok = 0;
+            uint32_t first, last;
+            texel_axis(768, 896, ge_tex_fetch_size(1024), 1, 0, &first, &last);
+            if (first != (hd ? 768u : 511u) || last != (hd ? 896u : 511u)) {
+                fprintf(stderr, "HD UV bounds hd=%d got %u..%u\n", hd, first, last);
+                ok = 0;
+            }
+        }
+        ge_hd_double_uv = 0;
+        if (ok) puts("gpu coherence selftest: PASS HD UV: 12 draws, 1024 x 1024, through and transformed");
+    }
     free(gpu); free(sw);
     coherence_reset_targets();
     *s_ge = saved;

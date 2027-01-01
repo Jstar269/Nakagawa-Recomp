@@ -366,6 +366,7 @@ def generate_header(digest: str, titles: List[Dict[str, Any]]) -> str:
         "    const NkModuleDefinition *modules;",
         "    int module_count;",
         "    uint8_t analog_dead_zone_counts;    /* input.analog_dead_zone.counts (square): the left-stick dead zone the title ignores, in its centred counts; 0: none declared */",
+        "    uint8_t ram_mib;",
         "} NkTitleEntry;",
         "",
         "/* An owned title snapshot remains valid across overlay reloads until released. */",
@@ -857,7 +858,8 @@ def generate_source(digest: str, titles: List[Dict[str, Any]]) -> str:
         lines.append(f"        {req_psmf},")
         lines.append(f"        {mod_ref},")
         lines.append(f"        {num_mods},")
-        lines.append(f"        {dead_zone_counts}U")
+        lines.append(f"        {dead_zone_counts}U,")
+        lines.append(f"        {t['executable'].get('ram_mib', 32)}U")
         lines.append("    },")
 
     lines.append("};")

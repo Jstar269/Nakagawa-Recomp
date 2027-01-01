@@ -263,7 +263,6 @@ void sr_oor(uint32_t a, uint32_t v, int store) {
 }
 
 #define SR_VRAM_LOW  0x04000000u  /* guest VRAM/eDRAM base, below user RAM */
-#define SR_RAM_SIZE  0x04000000u  /* 64 MB user RAM at 0x08000000 */
 
 #ifdef SR_NAN_TRAP
 /* SR_NAN_TRAP_CONTEXT=1: after each NAN_TRAP report, the registers a reader needs to find the
@@ -345,6 +344,8 @@ bool sr_mem_adopt_arena(uint8_t *arena, size_t size) {
 #endif
 }
 
+/* Both bounds are physical (SR_PHYS): an image loaded through an uncached alias occupies the same
+ * RAM, and every allocator compares physical addresses with them. */
 static uint32_t g_loaded_end = 0;   /* highest guest address written by the loader */
 
 uint32_t sr_loaded_end(void) { return g_loaded_end; }
@@ -353,12 +354,14 @@ uint32_t sr_loaded_end(void) { return g_loaded_end; }
  * module's image, the range sceKernelGetModuleIdByAddress resolves to the main module. */
 static uint32_t g_loaded_base = UINT32_MAX;
 uint32_t sr_loaded_base(void) { return g_loaded_base; }
+static uint32_t g_loaded_alias;     /* the segment bits of the address the base was loaded through */
+uint32_t sr_loaded_alias(void) { return g_loaded_alias; }
 
 /* Seeds only the end: the loader's allocation floor for a program LoadExec boots. The base
  * stays UINT32_MAX until the host loader writes a segment, so no host-loaded main image
  * exists; the booted program is a module record and resolves through the module table. */
 void sr_loaded_end_set(uint32_t end) {
-    g_loaded_end = end;
+    g_loaded_end = SR_PHYS(end);
 }
 
 static void sr_heap_reset(void);
@@ -376,17 +379,13 @@ void sr_mem_reset(void) {
     sr_heap_reset();
     g_loaded_end = 0u;
     g_loaded_base = UINT32_MAX;
+    g_loaded_alias = 0u;
     sr_exec_span_reset();
 }
 
 void sr_load_segment(uint32_t vaddr, const void *data, uint32_t len) {
     sr_mem_init();
-    /* Bounds-check against the 192 MB guest arena. A malformed ELF or a loader that
-     * computes len from attacker-controlled fields could otherwise memcpy past the
-     * end of the host allocation. The allocator reserves [0, 0x0C000000) physical;
-     * after the SR_RAM_BASE offset (g_mem points at 0x08000000) the lowest legal
-     * load is 0x04000000 (VRAM/eDRAM region) and the highest is just below
-     * 0x0C000000. Reject anything that would write outside that space. */
+    /* Reject any segment that would write outside this package's arena. */
     uint32_t end_vaddr = vaddr + len;
     if (len == 0u) return;
 #ifdef SR_LITE_COMPACT_MEMORY
@@ -414,8 +413,10 @@ void sr_load_segment(uint32_t vaddr, const void *data, uint32_t len) {
 #endif
     fprintf(stderr, "sr_load_segment: vaddr=0x%08" PRIx32 " len=0x%08" PRIx32 " SR_HOST=0x%p\n", vaddr, len, SR_HOST(vaddr));
     memcpy(SR_HOST(vaddr), data, len);
+    const uint32_t alias = vaddr - SR_PHYS(vaddr);
+    vaddr = SR_PHYS(vaddr);
     if (vaddr + len > g_loaded_end) g_loaded_end = vaddr + len;
-    if (vaddr < g_loaded_base) g_loaded_base = vaddr;
+    if (vaddr < g_loaded_base) { g_loaded_base = vaddr; g_loaded_alias = alias; }
 }
 
 /* A guest heap the runtime owns. No generated code reaches it any more: the bridges that
@@ -442,7 +443,8 @@ void sr_load_segment(uint32_t vaddr, const void *data, uint32_t len) {
 _Static_assert(SR_NESTED_FRAME_END <= SR_HEAP_BASE,
                "the reserved nested-frame region must end at or below the guest heap arena");
 static uint32_t s_heap_bump_ptr = SR_HEAP_BASE;
-static const uint32_t s_heap_bump_end = SR_HEAP_END;
+/* Only the ordinary layout has spare backing for the retired heap. */
+static const uint32_t s_heap_bump_end = SR_GAME_RAM_MIB == 32 ? SR_HEAP_END : SR_HEAP_BASE;
 static uint32_t s_heap_free_list = 0u;
 static uint32_t s_heap_fail_count = 0u;
 
@@ -2414,7 +2416,7 @@ _Static_assert(SR_HOST_RETURN_PC != 0u && (SR_HOST_RETURN_PC & 3u) == 0u,
                "SR_HOST_RETURN_PC is a nonzero, word-aligned return address");
 _Static_assert((SR_HOST_RETURN_PC & SR_DISPATCH_VFPU_MASK) != SR_DISPATCH_VFPU_TAG,
                "SR_HOST_RETURN_PC lies outside the VFPU fallback tag window");
-_Static_assert(SR_PHYS(SR_HOST_RETURN_PC) >= 0x0C000000u,
+_Static_assert(SR_PHYS(SR_HOST_RETURN_PC) >= SR_GUEST_RAM_END,
                "no dispatch normalization maps SR_HOST_RETURN_PC into the guest arena");
 
 /* SR_CODE_CAPTURE=<folder> (#1933): a game may copy code into its BSS or heap and call it, and
@@ -3547,9 +3549,9 @@ static int dispatch_try_with_boundary(
     RecompFn fn = sr_lookup(target);
     /* PSP relocation base fallback: game vtable/data contain absolute code addresses
      * offset by 0x08000000 (PSP user RAM base), but the recompiler loads the ELF at
-     * 0x00000000.  When sr_lookup(target) fails for an address in [0x08000000..0x0C000000),
+     * 0x00000000.  When sr_lookup(target) fails for an address in guest RAM,
      * try the same address minus the PSP RAM base to find the recompiled function. */
-    if (!fn && target >= 0x08000000u && target < 0x0C000000u) {
+    if (!fn && target >= SR_RAM_BASE && target < SR_GUEST_RAM_END) {
         if (target == 0x08000000u) return dispatch_report_normalized_null(s, target, "RELOC_FIXUP");
         fn = sr_lookup(target - 0x08000000u);
         if (fn) {

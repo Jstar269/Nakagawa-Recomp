@@ -438,6 +438,13 @@ static int test_player_states(const char *track) {
     return 1;
 }
 
+/* #5861: stand in for Android's AudioManager. */
+static bool focus_allowed, focus_wanted;
+static bool music_focus(bool wanted) {
+    focus_wanted = wanted;
+    return focus_allowed;
+}
+
 /* Review round 1 of #2536: the decode, the release and the transitions. */
 static int test_decode_release_and_transitions(const char *track) {
     PlayerUiMusicRequest on = {true, true, true, 80};
@@ -498,13 +505,23 @@ static int test_decode_release_and_transitions(const char *track) {
               !player_ui_music_decoding(music), "the cancelled decode is joined");
     CHECK(SDL_GetTicks() - t0 < 1000u, "promptly");
 
+    player_ui_music_set_focus(music, music_focus);
+    CHECK(wait_for(music, &on, PLAYER_UI_MUSIC_PAUSED), "denied focus");
+    CHECK(focus_wanted && !player_ui_music_holds_audio(music), "ask before playing");
+    focus_allowed = true;
     CHECK(wait_for(music, &on, PLAYER_UI_MUSIC_PLAYING), "after all that the track plays");
+    focus_allowed = false;
+    player_ui_music_update(music, &on, SDL_GetTicks());
+    CHECK(!player_ui_music_holds_audio(music) && focus_wanted, "silent until focus returns");
+    focus_allowed = true;
+    CHECK(wait_for(music, &on, PLAYER_UI_MUSIC_PLAYING), "focus returned");
     /* A volume step during the 1.5 s fade-in keeps the fade's length. */
     player_ui_music_update(music, &softer, SDL_GetTicks());
     CHECK(player_ui_music_test_ramp_frames(music) > 44100u,
           "a volume step during the fade-in does not cut it short");
     /* Music volume 0 holds no device. */
     CHECK(wait_for(music, &quiet, PLAYER_UI_MUSIC_PAUSED), "at volume 0 it pauses");
+    CHECK(!focus_wanted, "volume 0 releases focus");
     CHECK(!player_ui_music_holds_audio(music) && SDL_WasInit(SDL_INIT_AUDIO) == 0,
           "and holds no audio");
     CHECK(wait_for(music, &on, PLAYER_UI_MUSIC_PLAYING), "a level above 0 plays again");
@@ -513,7 +530,9 @@ static int test_decode_release_and_transitions(const char *track) {
     CHECK(wait_audible(music, &on), "audible");
     player_ui_music_update(music, &game, SDL_GetTicks());
     CHECK(player_ui_music_state(music) == PLAYER_UI_MUSIC_FADING_OUT, "PLAY fades the music");
+    CHECK(focus_wanted, "keep focus through the fade");
     CHECK(wait_for(music, &game_away, PLAYER_UI_MUSIC_STOPPED), "focus lost too: it stops");
+    CHECK(!focus_wanted, "give up focus before launch");
     CHECK(!player_ui_music_holds_audio(music) && SDL_WasInit(SDL_INIT_AUDIO) == 0,
           "and lets go of the device");
     CHECK(player_ui_music_take_release_timeout(music) == 0u, "a device that took data: no timeout");

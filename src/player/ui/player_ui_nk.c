@@ -980,6 +980,7 @@ PlayerUiNk *player_ui_nk_create(SDL_Renderer *renderer, SDL_Window *window, Play
     }
     player->sounds = player_ui_sounds_create();
     player->music = player_ui_music_create_beside(base_path);
+    player_ui_music_set_focus(player->music, player_host_music_focus);
     player->music_reported = PLAYER_UI_MUSIC_OFF;
     player->snd0 = player_ui_snd0_create(player_ui_read_snd0, NULL);
     player->snd0_index = SIZE_MAX;
@@ -1445,7 +1446,8 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
 static PlayerUiAction player_ui_render_disc(PlayerUiNk *player, PlayerApp *app,
                                             NkUiScale scale, double now_s) {
     const NkUiTheme *theme = nk_ui_theme(player->ui);
-    const GameRecord *game = &app->inspecting_game;
+    const GameRecord *game = app->program_check.program == PLAYER_PROGRAM_AGAIN
+        ? &app->program_check.image : &app->inspecting_game;
     const PlayerCompatibilityPreflight *preflight = &app->wizard.preflight;
     const PlayerPreflightCheck *blocking = player_preflight_blocking_check(preflight);
     PlayerUiDiscModel model;
@@ -2199,6 +2201,9 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.performance_mode = app->settings.performance_mode;
     model.resolution_native = app->settings.resolution_scale == 1;
     if (model.page == PLAYER_UI_SETTINGS_PAGE_PERFORMANCE) {
+        model.gpu_kill_variants = app->settings.gpu_kill_variants;
+        model.gpu_prewarm = app->settings.gpu_prewarm;
+        model.gpu_startup_check = app->settings.gpu_startup_check;
         for (int s = PLAYER_SPARES_NOTHING + 1; s < PLAYER_SPARES_COUNT; ++s) {
             (void)player_performance_part_names((PlayerPerformanceSaving)s,
                                                 player->performance_parts[s],
@@ -4975,12 +4980,15 @@ static void player_ui_cheats_status(PlayerUiNk *player, PlayerUiNoteKind kind, c
    again once the panel closes, since the panel may have changed it. */
 static void player_ui_open_cheats(PlayerUiNk *player, const PlayerApp *app, int index) {
     char root[NK_MAX_PATH];
+    const GameRecord *game = &app->games[index];
+    const char *package = player_app_package_root(app, game);
     nk_cheat_panel_close(&player->cheats);
     player->cheats_first = 0u;
     player->cheats_label_stale = true;
     player_ui_cheats_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
     if (!nk_platform_get_app_data_dir(root, sizeof(root)) ||
-        !nk_cheat_panel_open(&player->cheats, root, app->games[index].disc_id)) {
+        !nk_cheat_panel_open_for_arena(&player->cheats, root, game->disc_id,
+                                       player_game_arena_size(game, package ? package : root))) {
         player_ui_cheats_status(player, PLAYER_UI_NOTE_WARNING, NK_UI_STR(ADAPTER_CHEATS_NO_FOLDER));
     }
     player->cheats_focus = PLAYER_UI_ID_CHEATS_SWITCH;
@@ -5117,11 +5125,13 @@ static void player_ui_title_cheats(PlayerUiNk *player, const PlayerApp *app, int
         strcmp(player->cheats_label_disc, game->disc_id) != 0) {
         NkCheatPanel list;
         char root[NK_MAX_PATH];
+        const char *package = player_app_package_root(app, game);
         uint32_t refused = 0u;
         memset(&list, 0, sizeof(list));
         player->cheats_label_on = 0u;
         if (nk_platform_get_app_data_dir(root, sizeof(root)) &&
-            nk_cheat_panel_open(&list, root, game->disc_id)) {
+            nk_cheat_panel_open_for_arena(&list, root, game->disc_id,
+                                         player_game_arena_size(game, package ? package : root))) {
             nk_cheat_panel_counts(&list, &player->cheats_label_on, &refused);
         }
         nk_cheat_panel_close(&list);
@@ -5307,6 +5317,8 @@ static void player_ui_saves_done_line(const PlayerSavesWork *work, const char *n
                        : on_stick            ? NK_UI_STR(ADAPTER_SAVES_RESTORE_KEPT_COPIES)
                        : list                ? NK_UI_STR(ADAPTER_SAVES_RESTORE_OLD_FOLDER)
                                              : "", more);
+    } else if (!strncmp(work->added, "EXDATA/", 7)) {
+        (void)snprintf(out, size, NK_UI_STR(ADAPTER_EXDATA_ADDED), work->added, more);
     } else {
         (void)snprintf(out, size, NK_UI_STR(ADAPTER_SAVES_ADD_RESULT),
                        work->replace ? NK_UI_STR(ADAPTER_SAVES_REPLACED)
@@ -7130,6 +7142,10 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     package_status = player_app_cached_runtime_package_status(app, game);
     package_ready = player_app_cached_game_has_runtime(app, game);
     checking = player_app_runtime_package_check_pending(app, game);
+    if (on_title_page && can_build && !package_ready &&
+        app->program_check.program == PLAYER_PROGRAM_PAGE &&
+        (!player_app_package_build_input(app, index) ||
+         !strcmp(app->program_check.image.iso_path, game->iso_path))) checking = true;
     check_failed = player_app_runtime_package_check_failed(app, game);
     reason = player_app_runtime_package_reason(app, game);
     /* This title is the game being started or the one that runs now. A game

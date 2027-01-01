@@ -7823,13 +7823,13 @@ class NativePlayerUiTests(unittest.TestCase):
 
     @staticmethod
     def disc_card(run: dict[str, object]) -> tuple[dict[str, str], list[dict[str, str]]]:
-        """The game-found card the next UI drew first: its kind and its check rows."""
+        """The first game-found card whose check had answered: its kind and its check rows."""
         stdout = run["stdout"]
         assert isinstance(stdout, str)
         card: dict[str, str] = {}
         rows: list[dict[str, str]] = []
         for line in stdout.splitlines():
-            if line.startswith("[PLAYER_UI_TEST] next_ui_disc ") and not card:
+            if line.startswith("[PLAYER_UI_TEST] next_ui_disc ") and card.get("kind", "0") == "0":
                 card = dict(part.split("=", 1) for part in line.split()[2:])
             elif line.startswith("[PLAYER_UI_TEST] next_ui_disc_row ") and card and \
                     len(rows) < int(card["rows"]):
@@ -7861,9 +7861,11 @@ class NativePlayerUiTests(unittest.TestCase):
         run = self.next_ui_run("library", self.OPEN_GAME_AND_GO_DOWN +
                                ("PAD_DPAD_UP", "WAIT_MS=100") * 6, library_titles=3)
         states = self.title_scroll_states(run)
-        first = states[0][2]
+        # Saves: the main button goes once the disc check says this game cannot be built (#6234).
+        first = str(0x2003)
         down = next((i for i, (offset, title, _) in enumerate(states) if offset and not title), None)
         self.assertIsNotNone(down, f"the page never scrolled its title away: {states}")
+        self.assertIn((0, True, first), states[:down], "Down starts from the first control")
         back = [state for state in states[down:] if state[2] == first]
         self.assertTrue(back, f"Up never came back to the first control: {states}")
         self.assertEqual(back[-1], (0, True, first))
@@ -9276,7 +9278,9 @@ class NativePlayerUiTests(unittest.TestCase):
         disc = (f'<datafile><game name="Cover 0"><rom name="0.iso" size="2048" '
                 f'crc="00000000" sha1="{sha}"/></game></datafile>')
         old, new = png_pixel(1, 2, 3), png_pixel(2, 3, 4)
-        cache = {f"{sha}.png": old, f"{sha}.png.sha256": hashlib.sha256(old).hexdigest().encode()}
+        # ".retry": checked before, so that only the refresh asks (#6364).
+        cache = {f"{sha}.png": old, f"{sha}.png.sha256": hashlib.sha256(old).hexdigest().encode(),
+                 f"{sha}.png.retry": b"P"}
         request = (b"GET /Sony%20-%20PlayStation%20Portable/Named_Boxarts/Cover%200.png HTTP/1.1\r\n"
                    b"Host: thumbnails.libretro.com\r\nUser-Agent: NakagawaRecomp/CoverArt\r\n"
                    b"Connection: close\r\n\r\n")
@@ -12891,8 +12895,8 @@ class NativePlayerUiTests(unittest.TestCase):
                             "WAIT_COVER_ART=15000"),
                 drop_bytes=("source-owned.iso", iso), disc_list=disc_list,
                 settings={"download_cover_art": True},
-                cover_cache={f"{sha1}.png": old_png, f"{sha1}.png.sha256":
-                             hashlib.sha256(old_png).hexdigest().encode("ascii")},
+                cover_cache={f"{sha1}.png": old_png, f"{sha1}.png.retry": b"P",
+                             f"{sha1}.png.sha256": hashlib.sha256(old_png).hexdigest().encode("ascii")},
                 env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir)})
             self.assertIn("cover_art_request=", str(refill["stdout"]))
             self.assertIn("|notice=1 cover updated.|", str(refill["stdout"]))
@@ -12997,6 +13001,8 @@ class NativePlayerUiTests(unittest.TestCase):
         new = {name: png_pixel(index, 2, 2) for index, name in enumerate(names)}
         records = {f"{name}.sha256": hashlib.sha256(data).hexdigest().encode("ascii")
                    for name, data in old.items()}
+        # Checked before, so that only the refresh asks for them (#6364).
+        records.update({f"{name}.retry": b"P" for name in names})
         disc_list = ("<?xml version=\"1.0\"?>\n<datafile>\n"
                      "<header><name>Synthetic</name><version>1</version></header>\n" + "".join(
                          f"<game name=\"Cover {index}\"><rom name=\"{index}.iso\" size=\"2048\" "
@@ -18399,6 +18405,41 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(held, list(range(held[0], held[-1] + 1)), "one check, never started again")
         return frames[held[0]:held[-1] + 1], frames[held[-1] + 1:]
 
+    def test_cancel_while_checking_a_picked_program(self) -> None:
+        """#6234: hold the first check of a synthetic encrypted disc, then cancel before release."""
+        sys.path.insert(0, str(ROOT / "tools"))
+        from test_iso_parity import build_psp_container, create_test_iso_with_executables
+
+        with tempfile.TemporaryDirectory(prefix=".picked-document-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            create_test_iso_with_executables(scratch / "game.iso", build_psp_container(),
+                                             disc_id="ULUS99998", title="Needs Files")
+            run = self.run_player(
+                "library", ("WAIT_MS=500", "KEY_O", "PICK_FILE=content://com.example/document/game.iso",
+                            "WAIT_VIEW=inspecting|experimental,15000", "WAIT_LAID_OUT=5000",
+                            "KEY_ESCAPE", "WAIT_VIEW=library,5000", "RELEASE_BUILD_DISC", "WAIT_MS=100"),
+                wait_background=True, library_titles=1,
+                env_extra=self.content_env(scratch, NK_UI_TEST_BUILD_DISC_HOLD="1"))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn("build_disc_check held main_thread=0", str(run["stdout"]))
+        self.assertGreater(sum(frame["view"] == "inspecting" for frame in frames), 1)
+        self.assertEqual(frames[-1]["view"], "library")
+        self.assertNotIn("experimental", {frame["view"] for frame in frames})
+
+    def test_title_checks_program_once_per_request(self) -> None:
+        """#6234: opening the page and Check again each send one check to the reader."""
+        run = self.run_player(
+            "build-preflight-encrypted",
+            ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "RELEASE_BUILD_DISC", "WAIT_MS=200",
+             "WAIT_LAID_OUT=5000", f"MOUSE_ON={0x2007}", *self.CLICK, "WAIT_MS=200"),
+            build_preflight="encrypted", env_extra=self.HOLD_BUILD_DISC)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(str(run["stdout"]).count("build_disc_check held main_thread=0"), 2)
+        self.assertEqual(frames[-1]["next_preflight_code"], "EXECUTABLE")
+        self.assertEqual({frame["package_building"] for frame in frames}, {"0"})
+
     def test_rebuild_all_keeps_drawing_while_the_disc_is_checked(self) -> None:
         """#6154: the rebuild's disc check runs on a worker. While its reader waits for the drive
         the launcher draws, and the game's card says what goes on; the build starts after it.
@@ -20944,15 +20985,18 @@ class NativePlayerUiTests(unittest.TestCase):
             (scratch / "eboot.ELF").write_bytes(build_plain_mips_elf())
             (scratch / "notes.txt").write_bytes(b"synthetic")
             # Choose files is pressed twice: as with the other pickers (#5923) one opens, and it answers.
-            ask = ("WAIT_MS=1000", "KEY_O", "PICK_FILE=content://com.example/document/game.iso",
-                   "WAIT_VIEW=experimental,15000", "WAIT_LAID_OUT=5000", "KEY_RIGHT", "WAIT_MS=100",
+            ask = ("WAIT_MS=1000", "RELEASE_BUILD_DISC", "KEY_O",
+                   "PICK_FILE=content://com.example/document/game.iso", "WAIT_VIEW=experimental,15000", "WAIT_LAID_OUT=5000", "KEY_RIGHT", "WAIT_MS=100",
                    "KEY_RETURN", "KEY_RETURN", "WAIT_MS=200")
             answer = ("PICK_FILES=content://com.example/document/eboot.ELF|"
                       "content://com.example/document/notes.txt")
             added, late = (self.run_player(
                 "library", (*ask, *steps, "WAIT_MS=1000", "WAIT_LAID_OUT=5000"),
                 wait_background=True, library_titles=1, timeout=120.0,
-                env_extra=self.content_env(scratch)) for steps in ((answer,), ("KEY_ESCAPE", answer)))
+                env_extra=self.content_env(scratch, NK_UI_TEST_BUILD_DISC_HOLD="1"))
+                for steps in ((answer,), ("KEY_ESCAPE", answer)))
+        self.assertEqual(str(added["stdout"]).count("build_disc_check held main_thread=0"), 2)
+        self.assertEqual(str(late["stdout"]).count("build_disc_check held main_thread=0"), 1)
         texts = self.content_page_texts(added)
         guide = [text for text in texts if "NEEDS YOUR FILES" in text.upper()]
         self.assertTrue(guide, texts[-1])

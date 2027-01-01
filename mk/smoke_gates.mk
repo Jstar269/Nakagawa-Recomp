@@ -641,6 +641,13 @@ RECOMP_OPT ?= -O0
 RECOMP_GCC_ONLY_FLAGS := $(if $(RECOMP_CC_IS_CLANG),,-ftrack-macro-expansion=0)
 RECOMP_FLAGS ?= $(RECOMP_OPT) -w -fno-strict-aliasing -fno-var-tracking $(RECOMP_GCC_ONLY_FLAGS) $(NAN_TRAP_CFLAG)
 
+# All three flag sets enter the object cache keys.
+ifneq ($(filter 64 76,$(GAME_RAM_MIB)),)
+override CFLAGS += -DSR_GAME_RAM_MIB=$(GAME_RAM_MIB)
+override GE_CFLAGS += -DSR_GAME_RAM_MIB=$(GAME_RAM_MIB)
+override RECOMP_FLAGS += -DSR_GAME_RAM_MIB=$(GAME_RAM_MIB)
+endif
+
 # Lite and its PC fixtures share the layout across the runtime, GE and generated code.
 ifeq ($(LITE_COMPACT_MEMORY),1)
 override CFLAGS += -DSR_LITE_COMPACT_MEMORY

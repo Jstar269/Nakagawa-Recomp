@@ -175,8 +175,8 @@ uint32_t __wrap_ge_run_list_until(uint32_t addr, int resume, atomic_int_least32_
     return next;
 }
 
-/* A stop the person must see: its code and sentence on the bottom screen,
- * never a black screen. It waits for START, or for HOME > Close. The top
+/* NULL means the program finished. A failure shows its code instead.
+ * The bottom screen waits for START, or for HOME > Close. The top
  * screen keeps whatever the presenter last showed. */
 static int stop_shown;
 
@@ -190,16 +190,21 @@ static void lite_show_stop(const char *code) {
     memcpy(named, named_line.named, sizeof named);
     LightLock_Unlock(&card_log_lock);
     /* A code the screen does not know: the runtime's own last named line. */
-    if (!nk_lite_stop_sentence(shown) && named[0]) shown = named;
+    if (code && !nk_lite_stop_sentence(shown) && named[0]) shown = named;
 #endif
     const char *sentence = nk_lite_stop_sentence(shown);
-    fprintf(stderr, "LITE_STOP_SHOWN code=%s\n", shown);
+    if (code) fprintf(stderr, "LITE_STOP_SHOWN code=%s\n", shown);
     const int own_gfx = !nk_lite_gfx_active();
     if (own_gfx) gfxInitDefault();
     consoleInit(GFX_BOTTOM, NULL);
-    printf("Nakagawa Lite stopped\n\n%.159s\n\n", shown);
-    if (sentence) printf("%s\n\n", sentence);
-    printf("Log: %s\n\nPress START to exit.\n", LITE_SD_LOG);
+    if (code) {
+        printf("Nakagawa Lite stopped\n\n%.159s\n\n", shown);
+        if (sentence) printf("%s\n\n", sentence);
+        printf("Log: %s\n\n", LITE_SD_LOG);
+    } else {
+        printf("The program finished.\n\n");
+    }
+    printf("Press START to exit.\n");
     while (aptMainLoop()) {
         hidScanInput();
         if (hidKeysDown() & KEY_START) break;
@@ -210,14 +215,16 @@ static void lite_show_stop(const char *code) {
     if (own_gfx) gfxExit();
 }
 
-static void lite_stop_if_failed(int status) {
+static void lite_show_exit(int status) {
     if (status != 0 || outcome.failed) lite_show_stop(outcome.reason);
+    else if (strcmp(outcome.reason, "LITE_START_SELECT_EXIT") != 0 &&
+             strcmp(outcome.reason, "LITE_APT_EXIT") != 0) lite_show_stop(NULL);
 }
 
 _Noreturn void __real_exit(int status);
 _Noreturn void __wrap_exit(int status) {
     result = nk_lite_status(&outcome, status);
-    lite_stop_if_failed(result);
+    lite_show_exit(result);
     __real_exit(result);
 }
 
@@ -263,7 +270,7 @@ _Noreturn void __real__Exit(int status);
 _Noreturn void __wrap__Exit(int status) {
     result = nk_lite_status(&outcome, status);
     if (!outcome.reason[0]) nk_lite_exit_reason("runtime_immediate_exit", result != 0);
-    lite_stop_if_failed(result);
+    lite_show_exit(result);
     /* _Exit skips the handlers. Stop the threads before giving back the program's memory. */
     sched_preempt_timer_stop();
     sched_host_work_stop();
@@ -377,6 +384,6 @@ int main(void) {
     int driver_status = run_driver();
     result = nk_lite_status(&outcome, driver_status);
     if (!outcome.reason[0]) nk_lite_exit_reason(result ? "driver_refusal" : "driver_returned", result != 0);
-    lite_stop_if_failed(result);
+    lite_show_exit(result);
     return result;
 }

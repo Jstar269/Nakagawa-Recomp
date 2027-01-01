@@ -6464,6 +6464,12 @@ static void test_settings_pages(void) {
          PLAYER_UI_SETTINGS_OPEN_PERFORMANCE, "Performance mode opens its page"},
         {FLOW_SETTINGS_PERFORMANCE, PLAYER_UI_ID_SETTINGS_PERFORMANCE_TOGGLE,
          PLAYER_UI_SETTINGS_TOGGLE_PERFORMANCE, "the page's switch turns Performance mode on or off"},
+        {FLOW_SETTINGS_PERFORMANCE, PLAYER_UI_ID_SETTINGS_GPU_KILL_VARIANTS,
+         PLAYER_UI_SETTINGS_TOGGLE_GPU_KILL_VARIANTS, "toggle discard-free pipelines"},
+        {FLOW_SETTINGS_PERFORMANCE, PLAYER_UI_ID_SETTINGS_GPU_PREWARM,
+         PLAYER_UI_SETTINGS_TOGGLE_GPU_PREWARM, "toggle pipeline prewarm"},
+        {FLOW_SETTINGS_PERFORMANCE, PLAYER_UI_ID_SETTINGS_GPU_STARTUP_CHECK,
+         PLAYER_UI_SETTINGS_TOGGLE_GPU_STARTUP_CHECK, "toggle the GPU start-up check"},
         {FLOW_SETTINGS_PERFORMANCE, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
          "Back leaves Performance mode"},
         {FLOW_SETTINGS_HELD, PLAYER_UI_ID_SETTINGS_RESOLUTION, PLAYER_UI_SETTINGS_CYCLE_RESOLUTION,
@@ -6866,6 +6872,10 @@ static void test_settings_pages(void) {
               strstr(dump, "Launcher work") != NULL && strstr(dump, "cover art") != NULL &&
               strstr(dump, "Ace features, such as 60 FPS game logic") != NULL,
           "Performance mode lists what it turns off by what that saves, and names Ace's parts");
+    CHECK(flow_case_fits(FLOW_SETTINGS_PERFORMANCE, 1280, 1080, dump, sizeof(dump)) &&
+              dump_says(dump, "EXPERIMENTAL") && dump_says(dump, "DISCARD-FREE DRAWS: OFF") &&
+              dump_says(dump, "PREPARE PIPELINES: OFF") && dump_says(dump, "CHECK GRAPHICS: OFF"),
+          "the three experimental graphics switches start off even in Performance mode");
     /* With Performance mode on the page says so, and still says when a change applies. */
     {
         static const struct { int w; int h; int text; } views[] = {
@@ -23406,15 +23416,15 @@ static void test_saves_steps_are_readable(void) {
         NK_UI_EN_ERROR_SAVES_NOT_MOVED_MESSAGE, NK_UI_EN_ADAPTER_SAVES_ADD_ERROR,
         NK_UI_EN_ADAPTER_SAVES_BACKUP_ERROR,
         NK_UI_EN_ADAPTER_SAVES_FOLDER_ERROR, NK_UI_EN_ERROR_PACKAGE_PATH_LONG,
-        "The backup was written, but could not be confirmed on the disk. "
-        NK_UI_EN_ADAPTER_SAVES_FOLDER_STEP
+        ("The backup was written, but could not be confirmed on the disk. "
+         NK_UI_EN_ADAPTER_SAVES_FOLDER_STEP)
     };
     static const char *const lines[] = {
         NK_UI_EN_REMOVE_SAVES_BRING_IN_FAILED " " NK_UI_EN_ADAPTER_SAVES_FOLDER_STEP,
         NK_UI_EN_REMOVE_SAVES_BRING_IN_INSPECT_FAILED " " NK_UI_EN_ADAPTER_SAVES_REOPEN_STEP_DEVICE,
         NK_UI_EN_REMOVE_SAVES_BRING_IN_FAILED " " NK_UI_EN_REMOVE_SAVES_BRING_IN_STEP_CONFLICT,
-        "Could not bring in the older save. Go back, choose Report a problem and give this code: "
-        "BRING_IN_DESTINATION_CONFLICT"
+        ("Could not bring in the older save. Go back, choose Report a problem and give this code: "
+         "BRING_IN_DESTINATION_CONFLICT")
     };
     static const struct { int w, h, text; } views[] = {
         {960, 540, 100}, {960, 540, 150}, {1280, 720, 150}};
@@ -27288,6 +27298,7 @@ static void test_android_inbox_page(void) {
         {NK_INBOX_READY, "Choose Import and play to check the copied package."},
         {NK_INBOX_INSTALLED_INCOMPLETE,
          "Some files of this game's build are missing. Choose the game's .nkandroid file again."},
+        {NK_INBOX_OTHER_MODE, NK_UI_EN_TITLE_INBOX_OTHER_MODE},
     };
     /* #5924: whatever a check found, the page says something other than that it is checking. */
     for (int result = NK_ANDROID_INBOX_NONE; result < NK_ANDROID_INBOX_CANCELLED; ++result) {

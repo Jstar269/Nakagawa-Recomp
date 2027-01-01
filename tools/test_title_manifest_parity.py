@@ -972,6 +972,31 @@ class TitleManifestParityTests(unittest.TestCase):
                         self.assertIn("duplicate module name under case-insensitive comparison",
                                       output)
 
+    def test_memory_profile_parity(self):
+        # The HD remaster limits in #6282 apply only to the selected package.
+        base = json.loads((ROOT / "assets/titles/synthetic.json").read_text(encoding="utf-8"))
+        base["kind"] = "retail"
+        del base["profile_zero"]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "ram.json"
+            for disc, mib, addr, ok in (
+                ("ULJM05277", 76, 0x0CBFF000, True),
+                ("ULJM05353", 76, 0x0C000000, True),
+                ("ULJM05277", 76, 0x0CC00000, False),
+                ("ULJM05277", 64, 0x0C000000, False),
+                ("ULJM05277", 64, 0x0BFFF000, True),
+                ("ULJM05170", 76, 0x09000000, False),
+                ("ULJM05277", 77, 0x09000000, False),
+            ):
+                with self.subTest(disc=disc, mib=mib, addr=addr):
+                    base["disc"] = {"id": disc, "region": "JP", "revision_policy": "exact-disc-id"}
+                    base["executable"]["ram_mib"] = mib
+                    base["modules"][0]["load_address"] = addr
+                    path.write_text(json.dumps(base), encoding="utf-8")
+                    py, why = self._run_python(path)
+                    native, detail = self._run_native(path, allow_override=True)
+                    self.assertEqual((py, native), (ok, ok), f"{why} / {detail}")
+
     def test_runtime_placement_parity(self):
         """Both parsers accept a runtime-placed module without an address, up to the
         256-module discovery cap, and refuse every malformed placement alike."""

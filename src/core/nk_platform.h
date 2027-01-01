@@ -72,11 +72,12 @@ int nk_rename_utf8(const char *from, const char *to);
  * place of an empty directory. */
 int nk_rename_noreplace_utf8(const char *from, const char *to);
 /* The same move for a folder that only Nakagawa writes, while the caller holds the lock every
- * Nakagawa takes to write there (the stick lock). A file system that has neither hard links nor a
- * no-replace rename (some shared folders of virtual machines, some FUSE file systems) says so for
- * both; a file is then moved by rename() after a check that `to` is not there. The lock is what
- * keeps `to` from appearing in between, so never call this without it. After any other error the
- * move is refused (-1). Win32: the same as nk_rename_noreplace_utf8. */
+ * Nakagawa takes to write there (the stick lock, or a title's build lock for its decrypted
+ * copies). A file system that has neither hard links nor a no-replace rename (some shared folders
+ * of virtual machines, some FUSE file systems) says so for both; a file is then moved by rename()
+ * after a check that `to` is not there. The lock is what keeps `to` from appearing in between, so
+ * never call this without it. After any other error the move is refused (-1). Win32: the same as
+ * nk_rename_noreplace_utf8. */
 int nk_rename_noreplace_locked_utf8(const char *from, const char *to);
 
 /* The same move for a finished folder. On Windows a folder cannot be moved while any program has
@@ -392,10 +393,8 @@ bool nk_platform_credential_delete(const char *target);
  * platforms return false, leaving ordinary runtime memory allocation in use. */
 #define NK_GUEST_MEMORY_CHANNEL_NAME_MAX 192u
 #define NK_GUEST_MEMORY_CHANNEL_CONTROL_BYTES 4096u
-/* The arena the player creates and the runtime adopts: guest physical [0, 0x0c000000). It is the
- * runtime's SR_GUEST_ARENA_SIZE (src/rt/recomp.h), which src/rt/gui.c asserts equal; the runtime
- * refuses a channel of any other size. */
-#define NK_GUEST_MEMORY_ARENA_SIZE 0x0c000000u
+/* The player's shared view matches the package's flat arena, including RAM below user space. */
+#define NK_GUEST_MEMORY_ARENA_SIZE(mib) ((mib) == 76 ? 0x0cc00000u : 0x0c000000u)
 #define NK_GUEST_MEMORY_NOTIFICATION_MAX 192u
 /* The player's last messages kept for the runtime, which shows them one at a time. */
 #define NK_GUEST_MEMORY_NOTIFICATION_RING 8u
@@ -891,6 +890,8 @@ bool nk_platform_real_path(const char *path, char *out_path, size_t max_len);
  * the open handle, so the file cannot be swapped for a link between a check and the
  * open. NULL on refusal or failure. */
 FILE *nk_platform_open_regular_file(const char *path);
+/* EXDATA streams have a 32-bit length and may have only one name. */
+bool nk_platform_exdata_file(FILE *file);
 /* The same open for a file another program may be writing to. On Windows
  * nk_platform_open_regular_file refuses such a file, and keeps others from writing while it is
  * open; this one does neither (#5900). The caller checks that the bytes stayed as they were. */

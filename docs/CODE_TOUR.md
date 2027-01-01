@@ -57,7 +57,10 @@ player runs it on a worker thread (`start_staging_job()` in `main.c`), which cal
 is checked before use.
 
 Most retail games ship an encrypted executable. The player decrypts it locally, from the user's
-own disc, the way PPSSPP does. Before a title is built, the player checks it
+own disc, the way PPSSPP does. The launcher's disc worker checks the program and modules when
+you add a disc, choose program files, select **Check again** or start a build. A queued build
+uses the same check once. Cancel leaves the window open and discards the worker's answer.
+The worker checks the title
 (`player_build_compatibility_preflight_for_game()` in `src/player/player_state.c`); for an
 encrypted `EBOOT.BIN` that check calls `player_decrypt_disc_eboot()`, which, through
 `player_decrypt_disc_file()`, hands the image and the file's path to

@@ -4160,18 +4160,12 @@ int main(int argc, char **argv) {
         self.assertIn("_Static_assert(PLAYER_ACHIEVEMENT_TITLE_MAX >= NK_ACH_DISPLAY_TITLE_MAX,", ra)
         self.assertIn("_Static_assert(PLAYER_ACHIEVEMENT_DESCRIPTION_MAX >= "
                       "NK_ACH_DISPLAY_DESCRIPTION_MAX,", ra)
-        # The arena's size is one constant, the runtime's SR_GUEST_ARENA_SIZE, asserted equal.
-        platform = (REPO_ROOT / "src" / "core" / "nk_platform.h").read_text(encoding="utf-8")
-        recomp = (REPO_ROOT / "src" / "rt" / "recomp.h").read_text(encoding="utf-8")
+        # tools.test_guestmem_c runs both memory bounds for all three profiles.
         gui = (REPO_ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
-        platform_size = re.search(r"#define NK_GUEST_MEMORY_ARENA_SIZE (0x[0-9a-fA-F]+)u", platform)
-        runtime_size = re.search(r"#define SR_GUEST_ARENA_SIZE (0x[0-9a-fA-F]+)u", recomp)
-        self.assertIsNotNone(platform_size)
-        self.assertIsNotNone(runtime_size)
-        assert platform_size is not None and runtime_size is not None
-        self.assertEqual(int(platform_size.group(1), 16), int(runtime_size.group(1), 16))
-        self.assertIn("_Static_assert(SR_GUEST_ARENA_SIZE == NK_GUEST_MEMORY_ARENA_SIZE,", gui)
-        self.assertIn("NK_GUEST_MEMORY_ARENA_SIZE)) {", main)
+        # The GUI build also checks the player and runtime agree.
+        self.assertIn("_Static_assert(SR_GUEST_ARENA_SIZE == NK_GUEST_MEMORY_ARENA_SIZE(SR_GAME_RAM_MIB),", gui)
+        self.assertIn("player_launch_guest_arena_size(work))) {", main)
+        self.assertIn("guest_memory_channel.arena_size - NK_ACH_PSP_MAP_GUEST_START", main)
         self.assertNotIn("0x0c000000u", main)
 
     def test_achievement_game_end_drops_and_wipes_in_the_player(self) -> None:

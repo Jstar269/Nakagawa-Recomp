@@ -119,7 +119,6 @@ const char *nk_iso_elf32_mips_layout_violation(NkIsoReader *reader, uint32_t lba
 bool nk_iso_elf32_mips_layout_usable(NkIsoReader *reader, uint32_t lba,
                                      uint32_t size, bool module);
 
-#ifndef NK_ISO_NO_PLAYER_EXTRAS
 typedef enum {
     NK_ISO_EXEC_UNKNOWN = 0,
     NK_ISO_EXEC_MIPS_ELF32,
@@ -187,6 +186,16 @@ typedef struct {
     char legacy_disc_id[NK_MAX_DISC_ID_LEN];
     char legacy_identity_sha256[65];
 } NkIsoMetadata;
+
+/* Candidate ID for an EXDATA folder. Before mounting, match the marker too when present. */
+const char *nk_iso_hd_candidate(const char *id, const char **marker);
+
+/* Parse an in-memory PARAM.SFO buffer and extract metadata.
+ * Returns true if valid, false if malformed or duplicate conflict.
+ */
+bool nk_iso_parse_sfo_buffer(const uint8_t *sfo, size_t sfo_size, NkIsoMetadata *meta);
+
+#ifndef NK_ISO_NO_PLAYER_EXTRAS
 
 /* How a disc image's key relates to a library entry's (docs/YOUR_OWN_GAMES.md,
  * "Discs that aren't retail"; key_match_for_library_entry in
@@ -259,11 +268,6 @@ bool nk_disc_id_is_non_retail_key(const char *disc_id);
  * DISC_PATH_IS_DEVICE, before the path is looked up or opened.
  */
 NkResult nk_iso_inspect(const char *iso_path, NkIsoMetadata *out_meta);
-
-/* Parse an in-memory PARAM.SFO buffer and extract metadata.
- * Returns true if valid, false if malformed or duplicate conflict.
- */
-bool nk_iso_parse_sfo_buffer(const uint8_t *sfo, size_t sfo_size, NkIsoMetadata *meta);
 
 /* Classify PSP_GAME/SYSDIR/EBOOT.BIN and BOOT.BIN using bounded reads from
  * the ISO. A validated plaintext MIPS ELF32 is selected for analysis; BOOT.BIN

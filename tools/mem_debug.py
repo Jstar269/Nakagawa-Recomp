@@ -40,8 +40,7 @@ Safety contract (issue #180):
   (``nm``), never from the hard-coded fallback RVAs.  Reads remain permitted with
   fallback RVAs and the provenance is reported.
 * Overflow-safe guest spans.  Every guest access validates the complete byte span
-  against the arena model from ``src/rt/recomp.h`` (guest physical [0, 0x0C000000),
-  RAM 64 MiB at 0x08000000, VRAM 2 MiB at 0x04000000, scratchpad 4 KiB at
+  against the arena model from ``src/rt/recomp.h`` (64 or 76 MiB of RAM at 0x08000000, VRAM 2 MiB at 0x04000000, scratchpad 4 KiB at
   0x00010000) with subtraction-based overflow checks, then maps to a host pointer
   with ``g_mem + (SR_PHYS(a) - SR_RAM_BASE)``.
 * Deterministic budgets.  Reads/writes above the configured byte budgets, zero-size
@@ -130,22 +129,22 @@ def guest_phys(addr):
     return addr & GUEST_PHYS_MASK
 
 
-def guest_region(addr):
+def guest_region(addr, arena_end=GUEST_ARENA_END):
     """Classify a guest address into a named region, never applying one
     mask-and-subtract rule to every address."""
     phys = guest_phys(addr)
-    if SR_RAM_BASE <= phys < SR_RAM_BASE + SR_RAM_SIZE:
+    if SR_RAM_BASE <= phys < arena_end:
         return "ram"
     if SR_VRAM_BASE <= phys < SR_VRAM_BASE + SR_VRAM_SIZE:
         return "vram"
     if SR_SCRATCHPAD_BASE <= phys < SR_SCRATCHPAD_BASE + SR_SCRATCHPAD_SIZE:
         return "scratchpad"
-    if phys < GUEST_ARENA_END:
+    if phys < arena_end:
         return "unmapped-arena"
     return "out-of-arena"
 
 
-def guest_span_validate(addr, size, max_bytes):
+def guest_span_validate(addr, size, max_bytes, arena_end=GUEST_ARENA_END):
     """Overflow-safe validation of the COMPLETE span [addr, addr+size).
 
     Returns (ok, reason).  Mirrors sr_inrange_n(): the arena check is done by
@@ -161,15 +160,15 @@ def guest_span_validate(addr, size, max_bytes):
     if size > max_bytes:
         return False, "size %d exceeds the %d-byte budget" % (size, max_bytes)
     phys = guest_phys(addr)
-    if phys >= GUEST_ARENA_END:
+    if phys >= arena_end:
         return False, ("guest 0x%08x resolves to phys 0x%08x, outside the "
-                       "guest arena [0, 0x%08x)") % (addr, phys, GUEST_ARENA_END)
-    if phys > GUEST_ARENA_END - size:
+                       "guest arena [0, 0x%08x)") % (addr, phys, arena_end)
+    if phys > arena_end - size:
         return False, ("span 0x%08x+0x%x crosses the arena end 0x%08x"
-                       ) % (addr, size, GUEST_ARENA_END)
-    start_region = guest_region(addr)
+                       ) % (addr, size, arena_end)
+    start_region = guest_region(addr, arena_end)
     # NOTE: this is deliberately STRICTER than the runtime's sr_guest_span_*,
-    # which accepts any phys < 0x0C000000.  A debugger should only touch regions
+    # which accepts any physical address below the end of the arena.  A debugger should only touch regions
     # it understands (RAM/VRAM/scratchpad); the rest of the arena is classified
     # 'unmapped-arena' and rejected.  Do not 'fix' this to match the runtime.
     if start_region not in SUPPORTED_REGIONS:
@@ -178,7 +177,7 @@ def guest_span_validate(addr, size, max_bytes):
     # The span must not straddle a region boundary: every byte must lie in the
     # same supported region (regions are disjoint and contiguous, so checking the
     # last byte is sufficient once the arena bounds above have passed).
-    end_region = guest_region(addr + size - 1)
+    end_region = guest_region(addr + size - 1, arena_end)
     if end_region != start_region:
         return False, ("span crosses region boundary ('%s' -> '%s')"
                        ) % (start_region, end_region)
@@ -512,7 +511,7 @@ def get_symbol_rvas(exe_path):
             parts = line.split()
             if len(parts) >= 3:
                 addr_str, _sym_type, name = parts[0], parts[1], parts[2]
-                if name in ("g_mem", "s_cpu", ABI_SYMBOL):
+                if name in ("g_mem", "s_cpu", ABI_SYMBOL, "sr_guest_ram_end"):
                     found[name] = int(addr_str, 16)
         if "g_mem" not in found or "s_cpu" not in found:
             return rvas, "fallback"
@@ -520,7 +519,7 @@ def get_symbol_rvas(exe_path):
         image_base = pe_image_base(exe_path)
         if image_base is None:
             return rvas, "fallback"
-        for name in ("g_mem", "s_cpu", ABI_SYMBOL):
+        for name in ("g_mem", "s_cpu", ABI_SYMBOL, "sr_guest_ram_end"):
             if name in found:
                 rvas[name] = found[name] - image_base
         return rvas, "nm"
@@ -806,10 +805,20 @@ class MemoryDebugger:
                            "read-only)" % action)
         return True, None
 
+    @property
+    def arena_end(self):
+        """Older images have no size symbol and use the ordinary flat arena."""
+        rva = self.rvas.get("sr_guest_ram_end")
+        if self.rva_provenance == "nm" and rva is not None and self.base_address:
+            raw = self._read_process_bytes(self.base_address + rva, 4)
+            if raw and int.from_bytes(raw, "little") == 0x0CC00000:
+                return 0x0CC00000
+        return GUEST_ARENA_END
+
     def _guest_memory_resolver(self, guest_addr, size, max_bytes):
         """Validate the full guest span, then resolve g_mem and produce the host
         pointer.  Returns (host_addr or None, error-or-None)."""
-        ok, reason = guest_span_validate(guest_addr, size, max_bytes)
+        ok, reason = guest_span_validate(guest_addr, size, max_bytes, self.arena_end)
         if not ok:
             return None, reason
         g_mem = self._resolve_g_mem()
@@ -1115,7 +1124,7 @@ class MemoryDebugger:
         if fmt not in ("hex", "string", "words"):
             return {"error": "unknown format '%s' (expected hex, string, words)" % fmt}
         if self.is_simulated:
-            ok, reason = guest_span_validate(addr, size, MAX_READ_BYTES)
+            ok, reason = guest_span_validate(addr, size, MAX_READ_BYTES, self.arena_end)
             if not ok:
                 return {"error": "guest span rejected: %s" % reason}
             data = self._mock_read(addr, size)
@@ -1172,7 +1181,7 @@ class MemoryDebugger:
 
         if self.is_simulated:
             assert self.mock is not None
-            ok, reason = guest_span_validate(addr, len(val_bytes), MAX_WRITE_BYTES)
+            ok, reason = guest_span_validate(addr, len(val_bytes), MAX_WRITE_BYTES, self.arena_end)
             if not ok:
                 return {"success": False, "error": "guest span rejected: %s" % reason}
             for idx, b in enumerate(val_bytes):
@@ -1198,7 +1207,7 @@ class MemoryDebugger:
         import base64
         addr = 0x04000000
         size = 2 * 1024 * 1024
-        ok, reason = guest_span_validate(addr, size, MAX_READ_BYTES)
+        ok, reason = guest_span_validate(addr, size, MAX_READ_BYTES, self.arena_end)
         if not ok:
             return {"error": "guest span rejected: %s" % reason}
         if self.is_simulated:
@@ -1356,10 +1365,10 @@ class MemoryDebugger:
         sp_base = stack_base
         offset = sp - sp_base
         if offset >= 0 and offset < len(stack_bytes):
+            arena_end = self.arena_end
             for i in range(offset, len(stack_bytes) - 3, 4):
                 val = int.from_bytes(stack_bytes[i:i + 4], byteorder='little')
-                # Typical PSP executable memory is 0x08800000 to 0x0C000000
-                if 0x08800000 <= val < 0x0C000000:
+                if 0x08800000 <= val < arena_end:
                     frames.append({
                         "pc": "0x%08x" % val,
                         "ra": "N/A",

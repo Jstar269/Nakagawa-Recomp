@@ -18,6 +18,7 @@
 #include "vfpu_tables.h" /* sr_vfpu_sha256: the runtime's SHA-256 */
 #include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
 #include "../core/nk_shared_helpers.h"
+#include "nk_iso.h"
 #include "nk_memstick_layout.h" /* the card's size, shared with the launcher (#5716) */
 #include "../ui/nk_ui_text.h"
 #include <stddef.h> /* offsetof (FILE_RENAME_INFO, #3743) */
@@ -433,7 +434,7 @@ uint32_t h_IoWrite(CpuState *s) {
      * answers the manager's bad-descriptor error and leaves the file unchanged
      * (PSP-HLE-IO-SEEK-001 io-seek-ms-write-rdonly, measured on a PSP-3000). sceIoWriteAsync on
      * an idle descriptor refuses at submission (PSP-HLE-IO-SEEK-002, PSP-HLE-IO-OPEN-001). */
-    if (!f->writable && sr_ms0_device_path(f->guest_path))
+    if (!f->writable && (sr_ms0_device_path(f->guest_path) || io_is_exdata(f->guest_path)))
         return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
     /* A PSP_O_APPEND write lands at the end of the file, wherever the position was (the host
      * stream is opened to append), so the descriptor's position and size follow it there:
@@ -1023,6 +1024,129 @@ static uint32_t h_IoClose(CpuState *s) {
 }
 
 static int ms0_stat_contained(const char *path, SrVfsDirEntry *entry, uint32_t *error);
+static int stick_stat(const char *path, SrVfsDirEntry *entry, uint32_t *error, int exdata);
+
+/* PPSSPP-derived, not PSP-measured. hrydgard/ppsspp 0dfe44b313d0b2c54d5ec82a7502b4b6492f6910,
+ * g_HDRemasters and MountFileSystems. Use the mounted disc for identification.
+ * Only the three Sora editions share their IDs with PSP releases. */
+static const char *s_hd_disc;
+static int s_exdata_missing;
+
+static void io_identify_hd_disc(void) {
+    uint32_t lba, size;
+    ge_hd_double_uv = 0;
+    s_hd_disc = NULL;
+    s_exdata_missing = 0;
+    if (iso_lookup("disc0:/PSP_GAME/PARAM.SFO", &lba, &size) || size < 20 || size > 65536) return;
+    NkIsoMetadata meta = {0};
+    uint8_t *sfo = malloc(size);
+    int valid = sfo && iso_read(lba, 0, sfo, size) == (int)size && nk_iso_parse_sfo_buffer(sfo, size, &meta);
+    free(sfo);
+    if (!valid) return;
+    const char *marker = NULL;
+    const char *id = nk_iso_hd_candidate(meta.disc_id, &marker);
+    if (!id) return;
+    if (marker) {
+        /* PPSSPP PSPLoaders.cpp at 4f87cb7ac3a5a818ffbe026c3a9509a02e77e9bc. */
+        char text[4096];
+        size_t n = strlen(marker);
+        if (iso_lookup("disc0:/UMD_DATA.BIN", &lba, &size) || size < n || size > sizeof text ||
+            iso_read(lba, 0, text, size) != (int)size) return;
+        size_t i = 0;
+        while (i <= size - n && memcmp(text + i, marker, n)) ++i;
+        if (i > size - n) return;
+    }
+    s_hd_disc = id;
+    ge_hd_double_uv = marker || !strcmp(id, "NPJB40002");
+    fprintf(stderr, "HD disc %s: 16-bit UV scale %d (PPSSPP-derived, not PSP-measured)\n",
+            id, ge_hd_double_uv ? 2 : 1);
+}
+
+#ifdef _WIN32
+/* Bind the literal subfolder of the canonical stick. Canonicalizing the subfolder itself
+ * would trust a junction to a different game. */
+static int stick_root(wchar_t *root, int exdata) {
+    if (!sr_vfs_canonical_root(sr_ms0_root(), root, SR_VFS_WIDE_CAP)) return 0;
+    if (!exdata) return 1;
+    size_t n = wcslen(root);
+    if (n + 18 > SR_VFS_WIDE_CAP) return 0;
+    return swprintf(root + n, SR_VFS_WIDE_CAP - n, L"EXDATA\\%hs\\", s_hd_disc) == 17;
+}
+#endif
+
+/* Keep this device out of the disc, archives and legacy save import even on a miss. */
+static uint32_t exdata_path(const char *path, char out[SR_CD_REL_MAX]) {
+    if (!s_hd_disc) return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
+    int n = snprintf(out, SR_CD_REL_MAX, "ms0:/EXDATA/%s", s_hd_disc);
+    SrVfsDirEntry entry = {0};
+    uint32_t error = 0;
+    if (stick_stat(out, &entry, &error, 1) != 1 || !entry.is_dir) {
+        if (!s_exdata_missing)
+            fprintf(stderr, "exdata0: missing or inaccessible EXDATA/%s\n", s_hd_disc);
+        s_exdata_missing = 1;
+        return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
+    }
+    const char *tail = path + 8;
+    if (*tail == '/' || *tail == '\\') tail++;
+    if (!*tail) return 0;
+    if (strchr(tail, ':') || strlen(tail) >= SR_CD_REL_MAX - (size_t)n - 1) return 0x80010016u;
+    out[n++] = '/';
+    while (*tail) {
+        out[n++] = *tail == '\\' ? '/' : *tail;
+        tail++;
+    }
+    if (out[n - 1] == '/') n--;
+    out[n] = 0;
+    return sr_cd_rel_is_acceptable(out + 5) ? 0 : 0x80010016u;
+}
+
+uint32_t hle_exdata_open(const char *path, uint32_t flags, int slot) {
+    char mapped[SR_CD_REL_MAX];
+    uint32_t rc = exdata_path(path, mapped);
+    if (rc) return rc;
+    if ((flags & 0x0703u) != 1u) return 0x8001000du;
+    if (slot < 0) slot = hle_fd_allocate();
+    if (slot < 3 || slot >= (int)(sizeof s_fds / sizeof s_fds[0])) return SCE_ERROR_KERNEL_TOO_MANY_OPEN_FILES;
+#ifdef _WIN32
+    wchar_t root[SR_VFS_WIDE_CAP];
+    char *hp = host_path_alloc(mapped);
+    FILE *fp = hp ? ms0_fopen_utf8(hp, L"rb") : NULL;
+    free(hp);
+    if (fp) {
+        HANDLE file = (HANDLE)_get_osfhandle(_fileno(fp));
+        BY_HANDLE_FILE_INFORMATION info;
+        if (!stick_root(root, 1) || !sr_vfs_handle_is_contained(file, root) ||
+            !GetFileInformationByHandle(file, &info) || info.nNumberOfLinks != 1) {
+            fclose(fp);
+            return 0x80010002u;
+        }
+    }
+#else
+    sr_cd_status status;
+    FILE *fp = ms0_fopen_guest_utf8(mapped, L"rb", MS0_OPEN_EXISTING, &status);
+#ifdef SR_CD_BACKEND_POSIX_AT
+    /* An ordinary Memory Stick read allows hard links. EXDATA cannot trust their other names. */
+    struct stat info;
+    if (fp && (fstat(fileno(fp), &info) || info.st_nlink != 1)) {
+        fclose(fp);
+        return 0x80010002u;
+    }
+#endif
+#endif
+    if (!fp) return 0x80010002u;
+    uint32_t size;
+    if (!sr_stream_size_u32(fp, &size)) { fclose(fp); return 0x80010005u; }
+    Fd *f = &s_fds[slot];
+    memset(f, 0, sizeof(*f));
+    f->kind = FD_KIND_FILE;
+    f->used = 1;
+    f->host = fp;
+    f->size = size;
+    snprintf(f->guest_path, sizeof f->guest_path, "%s", path);
+    s_closed_res[slot] = 0;
+    s_closed_async_state[slot] = IO_ASYNC_IDLE;
+    return (uint32_t)slot;
+}
 
 #ifdef _WIN32
 static int64_t ms0_file_seconds(FILETIME time) {
@@ -1226,7 +1350,8 @@ static uint32_t vfs_overlay_merge_dir_posix(const char *guest_path, SrVfsDirList
  * escalated: one malformed entry must not destroy an otherwise-valid
  * directory.  A truncated enumeration IS escalated, because a short listing
  * the guest believes is complete is a correctness failure. */
-static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list, int *found) {
+static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list, int *found, int exdata) {
+    (void)exdata;
     *found = 0;
     char *hp = host_dir_path_alloc(guest_path);
     if (!hp) return 0;
@@ -1239,9 +1364,7 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
          * #334), not the legacy flat SR_FSDIR. SR_FSDIR remains only as the
          * legacy hierarchical-dir migration source checked below. */
         wchar_t canonical_ms[SR_VFS_WIDE_CAP];
-        const char *ms_root = sr_ms0_root();
-        int ms_ok = sr_vfs_canonical_root(ms_root, canonical_ms,
-                                          sizeof(canonical_ms) / sizeof(wchar_t));
+        int ms_ok = stick_root(canonical_ms, exdata);
 
         HANDLE h_dir = CreateFileW(root, FILE_READ_ATTRIBUTES,
                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -1404,7 +1527,12 @@ static uint32_t ms0_dot_entries(const char *path, SrVfsDirList *list) {
 static uint32_t h_io_dopen_path(const char *path) {
     if (!path) return 0x80010016u;
     if (io_iolog_on()) nk_guest_log("HLE_IoDopen: path='%s'\n", path);
-    if (!io_path_device_known(path)) return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
+    char mapped[SR_CD_REL_MAX];
+    int exdata = io_is_exdata(path);
+    if (exdata) {
+        uint32_t rc = exdata_path(path, mapped);
+        if (rc) return rc;
+    } else if (!io_path_device_known(path)) return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
     if (io_path_equals_ci(path, "disc0:")) return 0x80010016u;
     IoRawDevicePath raw_device = io_raw_device_path(path);
     if (raw_device != IO_RAW_DEVICE_NONE) {
@@ -1439,6 +1567,17 @@ static uint32_t h_io_dopen_path(const char *path) {
             hle_dirfd_release_descriptor(i);
             return font_dir_rc;
         }
+        return i;
+    }
+    if (exdata) {
+        int found;
+        sr_vfs_dirlist_init(&d->list);
+        uint32_t rc = vfs_overlay_merge_dir(mapped, &d->list, &found, 1);
+        if (rc || !found) {
+            hle_dirfd_release_descriptor(i);
+            return rc ? rc : 0x80010002u;
+        }
+        sr_vfs_dirlist_sort(&d->list);
         return i;
     }
     int device_path = io_path_is_disc_device(path);
@@ -1495,7 +1634,7 @@ static uint32_t h_io_dopen_path(const char *path) {
     }
 
     int overlay_found = 0;
-    uint32_t overlay_rc = vfs_overlay_merge_dir(path, &d->list, &overlay_found);
+    uint32_t overlay_rc = vfs_overlay_merge_dir(path, &d->list, &overlay_found, 0);
     if (overlay_rc != 0) {
         hle_dirfd_release_descriptor(i);
         return overlay_rc;
@@ -2307,7 +2446,7 @@ static uint32_t h_IoOpenAsync(CpuState *s) {
      * callback waited forever (#308). PPSSPP's sceIoOpenAsync likewise returns
      * the fd and completes the open on its async I/O thread, notifying the
      * callback then. */
-    if (!io_path_device_known(path)) return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
+    if (!io_is_exdata(path) && !io_path_device_known(path)) return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
     uint32_t fd = h_io_open_path(path, A1, -1);
     if ((fd == 0x80010002u || fd == 0x80010016u || fd == 0x80010015u) &&
         sr_ms0_device_path(path) && io_memstick_open_denied(path, 0))
@@ -2384,7 +2523,7 @@ static uint32_t h_IoWriteAsync(CpuState *s) {
      * (io-write-async-host); here host0: only names extracted disc files, so it queues the write
      * like any other device, a known difference. */
     if (s_fds[fd].kind == FD_KIND_FILE && !s_fds[fd].writable &&
-        !io_async_busy(fd) && sr_ms0_device_path(s_fds[fd].guest_path))
+        !io_async_busy(fd) && (sr_ms0_device_path(s_fds[fd].guest_path) || io_is_exdata(s_fds[fd].guest_path)))
         return 0x80020323u;
     if (A2 != 0u && !sr_guest_span_readable(A1, A2)) return 0x80010016u;
     return io_async_submit(fd, IO_ASYNC_WRITE, A1, A2, 0u, 0u, 0u);
@@ -3469,6 +3608,10 @@ static int data_folder_stat_write(uint32_t st) {
  * 0: nothing there, and the caller goes on to the data lookups; -1: the path passes through a
  * link inside the Memory Stick and is refused with *error. */
 static int ms0_stat_contained(const char *path, SrVfsDirEntry *entry, uint32_t *error) {
+    return stick_stat(path, entry, error, 0);
+}
+
+static int stick_stat(const char *path, SrVfsDirEntry *entry, uint32_t *error, int exdata) {
 #ifdef _WIN32
     /* The verified open sceIoOpen uses: the handle's final path must lie inside the root, so
      * a junction or symlink above the leaf that leads outside fails the open, which reads as
@@ -3483,8 +3626,7 @@ static int ms0_stat_contained(const char *path, SrVfsDirEntry *entry, uint32_t *
     char *hp = host_path_alloc(path);
     wchar_t *wh = NULL;
     int found = 0;
-    if (hp && sr_vfs_canonical_root(sr_ms0_root(), canonical,
-                                    sizeof(canonical) / sizeof(canonical[0])) &&
+    if (hp && stick_root(canonical, exdata) &&
         sr_wide_path_alloc(hp, &wh)) {
         DWORD err = 0;
         HANDLE h = sr_vfs_open_verified_wide(
@@ -3493,7 +3635,9 @@ static int ms0_stat_contained(const char *path, SrVfsDirEntry *entry, uint32_t *
             OPEN_EXISTING, canonical, &err);
         if (h != INVALID_HANDLE_VALUE) {
             BY_HANDLE_FILE_INFORMATION info;
-            if (GetFileInformationByHandle(h, &info)) {
+            if (GetFileInformationByHandle(h, &info) &&
+                !(exdata && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) &&
+                (!exdata || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || info.nNumberOfLinks == 1)) {
                 entry->is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                 entry->size = entry->is_dir ? 0u : ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
                 ms0_windows_metadata(entry, info.dwFileAttributes, info.ftCreationTime,
@@ -3558,6 +3702,10 @@ static int ms0_stat_contained(const char *path, SrVfsDirEntry *entry, uint32_t *
         return -1;
     }
     if (st != SR_CD_OK) return 0;
+    if (exdata && !S_ISDIR(info.st_mode) && !S_ISREG(info.st_mode)) return 0;
+#ifdef SR_CD_BACKEND_POSIX_AT
+    if (exdata && S_ISREG(info.st_mode) && info.st_nlink != 1) return 0;
+#endif
     entry->is_dir = S_ISDIR(info.st_mode);
     entry->size = S_ISREG(info.st_mode) ? (uint64_t)info.st_size : 0u;
     return 1;
@@ -3616,6 +3764,15 @@ static uint32_t h_IoGetstat(CpuState *s) {
     if (path_rc == 0x80010002u) return path_rc;  /* Above the device root (#5619). */
     if (path_rc != 0u)
         return io_path_error(path_rc, 0x80010016u);
+    if (io_is_exdata(path)) {
+        char mapped[SR_CD_REL_MAX];
+        uint32_t rc = exdata_path(path, mapped);
+        if (rc) return rc;
+        SrVfsDirEntry entry = {0};
+        if (stick_stat(mapped, &entry, &rc, 1) != 1) return rc ? rc : 0x80010002u;
+        if (!sr_guest_span_writable(A1, 0x58u)) return 0x80010016u;
+        return (entry.is_dir ? data_folder_stat_write(A1) : data_stat_write(A1, entry.size, 0)) ? 0 : 0x80010016u;
+    }
     if (!io_path_device_known(path)) return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
     if (io_raw_device_path(path) != IO_RAW_DEVICE_NONE)
         return hle_io_raw_device_boundary(IO_RAW_BOUNDARY_GETSTAT,
@@ -4141,6 +4298,7 @@ static uint32_t h_IoGetFdList(CpuState *s) {
 static int s_iofilemgr_handlers_registered;
 
 void hle_register_iofilemgr_handlers(void) {
+    io_identify_hd_disc();
     if (s_iofilemgr_handlers_registered) return;
     s_iofilemgr_handlers_registered = 1;
     sr_hle_register(0x08bd7374u, "sceIoGetDevType", h_IoGetDevType);
