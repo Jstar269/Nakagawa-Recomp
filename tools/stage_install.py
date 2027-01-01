@@ -1616,8 +1616,10 @@ def _public_tables() -> dict[str, bytes]:
         "pio2_1, pio2_1t, pio2_2, pio2_2t, invpio2, half, pio2_3 and pio2_3t (Sun fdlibm e_rem_pio2.c)":
             struct.pack("<8Q", 0x3FF921FB54400000, 0x3DD0B4611A626331, 0x3DD0B4611A600000, 0x3BA3198A2E037073,
                         0x3FE45F306DC9C883, 0x3FE0000000000000, 0x3BA3198A2E000000, 0x397B839A252049C1),
-        "ivln2, two53, L6 and L5 (Sun fdlibm e_pow.c)":
-            struct.pack("<4Q", 0x3FF71547652B82FE, 0x4340000000000000, 0x3FCA7E284A454EEF, 0x3FCD864A93C9DB65),
+        "ivln2, two53, L6 to L1, 3, cp_h, cp and cp_l (Sun fdlibm e_pow.c)":
+            struct.pack("<12Q", 0x3FF71547652B82FE, 0x4340000000000000, 0x3FCA7E284A454EEF, 0x3FCD864A93C9DB65,
+                        0x3FD17460A91D4101, 0x3FD55555518F264D, 0x3FDB6DB6DB6FABFF, 0x3FE3333333333303,
+                        0x4008000000000000, 0x3FEEC709E0000000, 0x3FEEC709DC3A03FD, 0xBE3E2FE0145B01F5),
         "section names of a PSP module (PSPSDK's linkfile.prx)":
             b"".join(b"." + name.encode("ascii") + b"\0" for name in sections),
         "AES round constants (FIPS 197 section 5.2, rijndael-alg-fst.c, rcon)":

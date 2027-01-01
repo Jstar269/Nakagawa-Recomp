@@ -3428,6 +3428,7 @@ class OriginalBytesTests(unittest.TestCase):
             "ef_rem_pio2.c, npio2_hw": ("<I", 0x3FC90F00, 0x42490F00),
             "e_rem_pio2.c, npio2_hw": ("<I", 0x3FF921FB, 0x404921FB),
             "PIo2": ("<d", 1.57079625129699707031e+00, 2.16741683877804819444e-51),
+            "e_pow.c": ("<d", 1.44269504088896338700e+00, -7.02846165095275826516e-09),
             "SHA-256": ("<I", 0x428A2F98, 0xC67178F2),
             "SHA-512": ("<Q", 0x428A2F98D728AE22, 0x6C44198C4A475817),
             "Blowfish": ("<I", 0x243F6A88, 0x3AC372E6),
@@ -3468,7 +3469,7 @@ class OriginalBytesTests(unittest.TestCase):
             "906a3584938396dd", "783fb0a44be7670e", "15a0e7628178b3fe", "e8058399671d1308", "09fdc69aa887ac8d",
             "00f9e0a8d0a09aee", "0270bff41cb170c3", "4cf8dc711cd3210d", "c40a9a77ee05e10a", "0f4764044bf2e91e",
             "a9bec6bc6dbfe7e4", "62e6f13b53d67fdd", "663c46f42434e8ef", "9e20fa9f578e4437", "a376766054f7ba10",
-            "555a5cf4dd430d6c", "ec3438eea867cafc", "1aef2c040b32bf51", "6aac5c2fe5275f44", "2eecc4b8a1581693",
+            "555a5cf4dd430d6c", "ec3438eea867cafc", "1aef2c040b32bf51", "598d4b26f80c03d6", "2eecc4b8a1581693",
             "e47588a34ad373c5", "8bfd3517a9123f38", "82b863ee154fb4a7", "6e497ba9d0086c60",
         )
         found = {label: hashlib.sha256(table).hexdigest()[:16]
