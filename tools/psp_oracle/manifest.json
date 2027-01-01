@@ -5273,6 +5273,30 @@
         "reset": "one PRX launch; PSPLink soft reset before the next launch"
       },
       {
+        "id": "PSP-GE-RAMTARGET-001",
+        "status": "implemented",
+        "hardware_evidence": "NOT_RUN",
+        "evidence_note": "PLANNED. Case 343 has no PSP capture.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+        "prx": "ge_ram_target.prx",
+        "apis": [
+          "sceGeEdramGetAddr", "sceGeEdramGetSize", "sceGeListEnQueue", "sceGeListSync", "sceGeDrawSync", "sceGeBreak",
+          "sceKernelAllocPartitionMemory", "sceKernelGetBlockHeadAddr", "sceKernelFreePartitionMemory",
+          "sceKernelDcacheWritebackAll", "sceKernelDcacheWritebackInvalidateAll", "sceKernelDelayThread",
+          "sceKernelGetSystemTimeLow", "sceDisplayGetFrameBuf"
+        ],
+        "diagnostic_case_ids": ["ge-ram-target"],
+        "case_ids": [
+          "layout", "vram-*", "copy-*", "m088-*", "m090-*", "m092-*", "m094-*", "m096-*", "m098-*", "big-*", "see-*", "read-*",
+          "hi-*", "z-*", "vram-restore", "ge-ram-target-done"
+        ],
+        "invariant": "#3286. Record every word of VRAM and of six owned blocks of main memory that changes when a picture's or a depth buffer's address is in main memory, when the CPU sees the change, cached and uncached, and what the GE reads there as a texture. The same drawings into VRAM and block transfers into the blocks are the control.",
+        "issues": [3286],
+        "risk": "Keep the owner at home for the first run. Game context only. No scanout, bounded lists, all 2 MiB of VRAM saved and restored. The program owns the address, the address without bit 23 and without bit 24, each with guards. The first drawing has 16 pixels. It stops at the first changed word outside a picture and when a list changes nothing anywhere; then it also refuses to unload.",
+        "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      },
+      {
         "id": "PSP-GE-TALL-001",
         "status": "implemented",
         "hardware_evidence": "NOT_RUN",

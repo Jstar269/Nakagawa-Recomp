@@ -5526,6 +5526,37 @@ _register_campaign_probe(
     "ge-mip-chains", "PSP-GE-MIP-003", {**{cell: 64 for cell in _ge_mip_chain_cells()}, "vram-restore": 2})
 
 
+# ge-ram-target (343, the same file, PSP-GE-RAMTARGET-001, #3286): what a list changed in VRAM and in six blocks of main memory.
+GE_RAM_TARGETS = ("vram", "m088", "m090", "m092", "m094", "m096", "m098")
+
+
+def _ge_ram_target_cells() -> tuple[str, ...]:
+    """The cells in the order the program draws them: rt_cells in probe_ge_sample.c."""
+    formats = ("565", "5551", "4444", "8888")
+
+    def target(name: str) -> list[str]:
+        return [f"{name}-{psm}-{op}" for psm in formats for op in ("clear", "flat", "tex", "blend")]
+
+    return (
+        *target("vram"), *(f"copy-{name}" for name in GE_RAM_TARGETS[1:]), "m098-first", *target("m098"),
+        *(f"big-{name}-{psm}" for name in ("vram", "m098") for psm in ("565", "8888")),
+        *(f"see-{kind}-{name}-{psm}" for kind in ("draw", "copy") for name in ("vram", "m098") for psm in ("565", "8888")),
+        *(f"read-{name}-{psm}-{how}" for name in ("vram", "m098") for psm in formats for how in ("one", "bare", "two")),
+        *target("m088"), *target("m090"),
+        *(f"hi-{high}-{psm}" for high in ("00", "04", "44", "08", "49") for psm in ("565", "8888")),
+        *target("m092"), *target("m094"), *target("m096"),
+        *(f"z-{name}-{psm}-{op}" for name in ("vram", "m098") for psm in ("565", "8888")
+          for op in ("write", "clear", "test", "read")),
+    )
+
+
+_register_campaign_probe(
+    "ge-ram-target", "PSP-GE-RAMTARGET-001",
+    (("layout", 10), *(row for cell in _ge_ram_target_cells() for row in (
+        (cell, 34), (f"{cell}-px", 64), *([(f"{cell}-cpu", 21)] if cell.startswith("see-") else []))),
+     ("vram-restore", 2)))
+
+
 # The launches: a case's own, or ge-exact-rest's (1272), which runs three of them in a row.
 GE_EXACT_PARTS: dict[str, tuple[str, ...]] = {
     **{case: (case,) for case in GE_EXACT_COMPARED},

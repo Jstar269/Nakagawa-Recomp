@@ -151,6 +151,7 @@ PSP_HEAP_SIZE_KB(64);
 #define GE_CASE_REGION 304
 #define GE_CASE_TALL 311
 #define GE_CASE_MIP_CHAINS 342
+#define GE_CASE_RAM_TARGET 343
 #define GE_CASE_TIME_VERTEX 275
 #define GE_CASE_TIME_THROUGH 276
 #define GE_CASE_TIME_TEXTURE 277
@@ -162,7 +163,8 @@ PSP_HEAP_SIZE_KB(64);
 #define GQ_MENU (PSP_ORACLE_CASE == GE_CASE_EXACT_PRIMS || PSP_ORACLE_CASE == GE_CASE_DEPTH_VIEWS)
 /* The cases that share the exact cases' lists and draw pictures of their own. */
 #define GQ_OWN (GQ_MENU || PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || \
-                PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS)
+                PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS || \
+                PSP_ORACLE_CASE == GE_CASE_RAM_TARGET)
 /* All of them: the exact cases and these. */
 #define GQ_CASE ((PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \
                  PSP_ORACLE_CASE == GE_CASE_EXACT_REST || GQ_OWN)
@@ -266,6 +268,10 @@ static volatile int s_tc_pending;
 #define HLE_CAMPAIGN_ID "ge-mip-chains"
 #define HLE_TEST_ID "PSP-GE-MIP-003"
 #define HLE_LOG "host0:/ge_mip_chains_log.txt"
+#elif PSP_ORACLE_CASE == GE_CASE_RAM_TARGET
+#define HLE_CAMPAIGN_ID "ge-ram-target"
+#define HLE_TEST_ID "PSP-GE-RAMTARGET-001"
+#define HLE_LOG "host0:/ge_ram_target_log.txt"
 #elif PSP_ORACLE_CASE == GE_CASE_TALL
 #define HLE_CAMPAIGN_ID "ge-tall"
 #define HLE_TEST_ID "PSP-GE-TALL-001"
@@ -384,6 +390,7 @@ int module_stop(SceSize args, void *argp)
     (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \
     PSP_ORACLE_CASE == GE_CASE_EXACT_REST || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || \
     PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS || \
+    PSP_ORACLE_CASE == GE_CASE_RAM_TARGET || \
     (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \
     PSP_ORACLE_CASE == GE_CASE_TIME_ALL
 
@@ -8514,6 +8521,8 @@ static int hle_run(void)
  *                           section). It writes all of VRAM.
  *   ge-tall (311)           PSP-GE-TALL-001: rows below the screen. See its section for the VRAM layout and deadline.
  *   ge-mip-chains (342)     PSP-GE-MIP-003, raw: texels, mixing and filters of mip levels that do not halve (see its section).
+ *   ge-ram-target (343)     PSP-GE-RAMTARGET-001: where a picture or a depth buffer in main memory goes (see its section). It
+ *                           writes all of VRAM.
  *
  * Records of a compared cell, `<cell>`: 20 words: qid, the list's last state, sceGeDrawSync(1) after the wait, elapsed us,
  * how the wait ended (GQ_WAIT_*), list words, differing pixels in R, G, B and alpha, digest low and high, then up to
@@ -8854,7 +8863,7 @@ static void gq_begin(uint32_t psm, uint32_t texfmt, uint32_t texw, uint32_t log2
     gq_w(0x12u, 0x0080019fu);           /* through, float uv, 8888 colour, float position */
 }
 
-#if PSP_ORACLE_CASE != GE_CASE_DEPTH_VIEWS && PSP_ORACLE_CASE != GE_CASE_REGION
+#if PSP_ORACLE_CASE != GE_CASE_DEPTH_VIEWS && PSP_ORACLE_CASE != GE_CASE_REGION && PSP_ORACLE_CASE != GE_CASE_RAM_TARGET
 /* Transform mode that maps x, y in -1..1 to the 256x256 picture. `wz`: clip w is view z, else 1. */
 static void gq_transform(int wz)
 {
@@ -8874,6 +8883,10 @@ static void gq_transform(int wz)
 #endif
 
 static uint32_t s_gq_out[20];
+#if PSP_ORACLE_CASE == GE_CASE_RAM_TARGET
+static void rt_warm(void);
+static void rt_watch(int qid, uint32_t t0);
+#endif
 
 /* Queue the list, wait for it, and put the first six words of its record into s_gq_out. Returns 0 when the GE is
  * still busy after a reset. */
@@ -8888,8 +8901,14 @@ static int gq_submit(const char *name)
     args.context = &s_gq_ctx;
     sceKernelDcacheWritebackAll();
     s_gq_pending = 1;       /* module_stop refuses while the GE may read a list of this program */
+#if PSP_ORACLE_CASE == GE_CASE_RAM_TARGET
+    rt_warm();
+#endif
     const uint32_t t0 = sceKernelGetSystemTimeLow();
     const int qid = sceGeListEnQueue(s_gq.list, NULL, -1, &args);
+#if PSP_ORACLE_CASE == GE_CASE_RAM_TARGET
+    rt_watch(qid, t0);
+#endif
     uint32_t wait = qid < 0 ? GQ_WAIT_REJECTED : GQ_WAIT_DEADLINE;
     int state = qid, idle = 1;
     for (uint32_t i = 0; qid >= 0 && i < GQ_POLLS; i++) {
@@ -10986,6 +11005,508 @@ static int mc_run(void)
 }
 #endif /* GE_CASE_MIP_CHAINS */
 
+#if PSP_ORACLE_CASE == GE_CASE_RAM_TARGET
+/* ---- A picture in main memory (PSP-GE-RAMTARGET-001, #3286) ----
+ * Where do the pixels go when FRAMEBUFPTR and FRAMEBUFWIDTH name an address in main memory: there, into VRAM at the low bits
+ * of the address, or somewhere else? The same for the depth buffer.
+ *
+ * The program owns the same 96 KiB in six 2 MiB stretches of main memory, at 0x08800000, 0x09000000, 0x09200000,
+ * 0x09400000, 0x09600000 and 0x09800000 plus one offset, and saves all of VRAM. So if the GE dropped bit 23 or 24 of an
+ * address at 0x098xxxxx, or took only its low 21 bits, the pixels would still land in memory that is this program's or is saved. A
+ * picture has 64 KiB, with a guard of 16 KiB before and after it. Every word of a block, and of VRAM, holds its own
+ * background: 0x11111111 times 2 for VRAM, times 3 to 8 for the blocks in the order above. A pixel that a blend or a
+ * kept alpha made from the background therefore names the memory it was read from. The plain picture in VRAM is at the
+ * blocks' offset ^ 0x100000.
+ *
+ * Targets: vram, and m088, m090, m092, m094, m096, m098. Formats: 565, 5551, 4444, 8888. Cells, in this order:
+ *   <target>-<format>-<clear|flat|tex|blend>   16x4 pixels in clear mode, one colour, numbered texels, half of a colour
+ *                            over half of what is there. vram is the control: FAIL if the words aren't where they belong
+ *   copy-<target>            a block transfer of 16x4 pixels of 32 bits to the same place: the control for the blocks
+ *   m098-first               one row of 16 pixels in clear mode, before any other drawing into main memory
+ *   big-<target>-<format>    the whole 64 KiB, 512 (565) or 256 (8888) pixels a row, from a repeated texture
+ *   see-<draw|copy>-<target>-<format>   when the CPU sees it; a second record `-cpu`, below
+ *   read-<target>-<format>-<how>   16x2 pixels drawn there, then used as a texture for a picture in VRAM: in one list with
+ *                            TEXSYNC and TEXFLUSH (one), in one list without them (bare), in the next list (two)
+ *   hi-<byte>-<format>       m098's low 24 bits with another high byte
+ *   z-<vram|m098>-<format>-<op>   the picture in VRAM, depth there or in main memory. write: z 0x1234; clear: depth alone,
+ *                            0x5678, in clear mode; test: write, then GEQUAL with 0x1200 on the left and 0x1300 on the right half;
+ *                            read: GEQUAL without a write, z 0x800, 0x1800 ... 0xe800 and 0xffff from left to right
+ *
+ * After each list the CPU looks at every word of VRAM and of the blocks, uncached. `<cell>`: the six list words; the number
+ * of changed words in VRAM and in the six blocks; changed words outside the pictures; runs of changed words; a
+ * checksum (xor each into 2166136261, times 16777619); the last one's address; then address and length in words of the first
+ * eight runs. The result is the number of changed words. `<cell>-px`: the first 64 of them, in the order of their addresses.
+ * `see-...-cpu`, t in microseconds from the enqueue, 0xffffffff for never: the list's end; the GE's rest; the first and the last
+ * word changed at the target, and in VRAM at the target's low 21 bits; then those four words read cached after the GE's rest,
+ * read uncached, and read cached after an invalidate; then a word that the CPU read before and then changed uncached, read
+ * cached: 1 means that the cache still held the old one, so a cached line outlives the calls around a list; the last is the
+ * background the four began with, target and VRAM.
+ *
+ * Nothing more is drawn after a changed word outside the pictures, a control that fails, a list that doesn't end, or a list that
+ * changed nothing anywhere: its pixels may have gone to memory that isn't ours, so then the PSP is to be restarted. `skipped`
+ * says why: 0xfffffff1 nowhere, f2 outside, f3 control, f4 no memory. At the end VRAM is put back and the blocks are freed. */
+#ifndef RT_AT                        /* a host check maps them elsewhere */
+#define RT_AT(a) ((volatile uint32_t *)(uintptr_t)((a) | 0x40000000u))
+#define RT_CACHED(a) ((volatile uint32_t *)(uintptr_t)(a))
+#endif
+#define RT_VRAM 0x04000000u
+#define RT_VRAM_BYTES 0x00200000u
+#define RT_BLOCK 0x18000u
+#define RT_GUARD 0x4000u
+#define RT_PICTURE 0x10000u
+#define RT_REGIONS 7u
+#define RT_M098 6u
+#define RT_WORDS 34u
+#define RT_RUNS 8u
+#define RT_CLEAR_MODE 0x301u
+#define RT_BUSY_US 5000u
+
+enum { RT_CLEAR, RT_FLAT, RT_TEX, RT_BLEND, RT_OPS };
+enum { RT_NOWHERE = 1, RT_OUTSIDE, RT_CONTROL, RT_MEMORY };
+
+static const char *const rt_target_name[RT_REGIONS] = {"vram", "m088", "m090", "m092", "m094", "m096", "m098"};
+static const uint32_t rt_space[RT_REGIONS] = {
+    RT_VRAM, 0x08800000u, 0x09000000u, 0x09200000u, 0x09400000u, 0x09600000u, 0x09800000u,
+};
+static const char *const rt_format[4] = {"565", "5551", "4444", "8888"};
+static SceUID s_rt_uid[RT_REGIONS];       /* [0]: the copy of VRAM */
+static uint32_t *s_rt_save;
+static uint32_t s_rt_off;                 /* of the blocks in their 2 MiB */
+static uint32_t s_rt_why;
+static char s_rt_name[40];
+static struct {
+    uint32_t on, at[4], old[4], out[21];
+} s_rt_see;
+static volatile uint32_t s_rt_line[16] __attribute__((aligned(64)));
+
+#define RT_NAME(...) snprintf(s_rt_name, sizeof(s_rt_name), __VA_ARGS__)
+
+static uint32_t rt_bg(uint32_t region)
+{
+    return 0x11111111u * (region + 2u);
+}
+
+static uint32_t rt_base(uint32_t region)
+{
+    return rt_space[region] + (region ? s_rt_off : 0u);
+}
+
+static uint32_t rt_size(uint32_t region)
+{
+    return region ? RT_BLOCK : RT_VRAM_BYTES;
+}
+
+/* The picture of a target; VRAM's own isn't at the low bits of the others. */
+static uint32_t rt_picture(uint32_t region)
+{
+    return rt_space[region] + (region ? s_rt_off : s_rt_off ^ 0x100000u) + RT_GUARD;
+}
+
+static uint32_t rt_low(uint32_t address)
+{
+    return RT_VRAM | (address & (RT_VRAM_BYTES - 1u));
+}
+
+static int rt_idle(void)
+{
+    return !s_gq_pending && sceGeDrawSync(1) == PSP_GE_LIST_DONE;
+}
+
+/* Just before the enqueue: put the watched words into the data cache. */
+static void rt_warm(void)
+{
+    if (!s_rt_see.on) return;
+    volatile uint32_t *const line = RT_CACHED(GQ_PHYS(s_rt_line));
+    for (uint32_t i = 0; i < 4u; i++) s_rt_see.old[i] = *RT_CACHED(s_rt_see.at[i]);
+    (void)*line;
+    *RT_AT(GQ_PHYS(s_rt_line)) = 1u;
+}
+
+/* Right after it: when does each word change, and when is the GE done? Uncached, for at most RT_BUSY_US. */
+static void rt_watch(int qid, uint32_t t0)
+{
+    if (!s_rt_see.on || qid < 0) return;
+    uint32_t *const t = s_rt_see.out;
+    for (uint32_t i = 0; i < 6u; i++) t[i] = UINT32_MAX;
+    for (;;) {
+        const uint32_t now = sceKernelGetSystemTimeLow() - t0;
+        uint32_t open = 0;
+        for (uint32_t i = 0; i < 4u; i++) {
+            if (t[2u + i] == UINT32_MAX && *RT_AT(s_rt_see.at[i]) != s_rt_see.old[i]) t[2u + i] = now;
+        }
+        if (t[0] == UINT32_MAX) {
+            const int state = sceGeListSync(qid, 1);
+            if (state == PSP_GE_LIST_DONE || (uint32_t)state == 0x80000100u) t[0] = now;
+            else open = 1;
+        }
+        if (t[1] == UINT32_MAX) {
+            if (sceGeDrawSync(1) == PSP_GE_LIST_DONE) t[1] = now;
+            else open = 1;
+        }
+        if (now > RT_BUSY_US || (!open && now > t[1] + 200u)) return;
+    }
+}
+
+/* The record of what the list changed, and the backgrounds back. `control`: the words it has to change at
+ * `want`, 0 for no control. Returns 0 when nothing more may be drawn. */
+static int rt_finish(int ran, uint32_t want, uint32_t control)
+{
+    static uint32_t out[RT_WORDS];
+    static char name[48];
+    uint32_t *const px = s_gq_row;
+    uint32_t total = 0, stray = 0, runs = 0, sum = 2166136261u, last = 0;
+    memset(out, 0, sizeof(out));
+    memset(s_gq_row, 0, sizeof(s_gq_row));
+    memcpy(out, s_gq_out, 6u * sizeof(uint32_t));
+    if (!ran || !rt_idle()) {
+        hle_record(s_rt_name, s_gq_pending ? "TIMEOUT" : gq_status(), 0, out, RT_WORDS);
+        return 0;
+    }
+    for (uint32_t r = 0; r < RT_REGIONS; r++) {
+        const uint32_t base = rt_base(r), words = rt_size(r) / 4u, bg = rt_bg(r);
+        volatile uint32_t *const p = RT_AT(base);
+        for (uint32_t i = 0; i < words; i++) {
+            const uint32_t v = p[i];
+            if (v == bg) continue;
+            const uint32_t at = base + i * 4u, in_block = (at & 0xfffffu) - (s_rt_off & 0xfffffu);
+            p[i] = bg;
+            if (total < 64u) px[total] = v;
+            if (last == 0u || at != last + 4u) {
+                if (runs < RT_RUNS) out[18u + 2u * runs] = at;
+                runs++;
+            }
+            if (runs <= RT_RUNS) out[17u + 2u * runs]++;
+            stray += in_block - RT_GUARD >= RT_PICTURE;     /* below the picture this wraps */
+            sum = (sum ^ v) * 16777619u;
+            last = at;
+            total++;
+            out[6u + r]++;
+        }
+    }
+    __asm__ volatile("sync" ::: "memory");
+    out[13] = stray; out[14] = runs; out[15] = sum; out[16] = last;
+    /* out[17] stays 0: it keeps the runs on even words */
+    const int wrong = control != 0u && (total != control || out[18] != want || stray != 0u);
+    hle_record(s_rt_name, wrong ? "FAIL" : gq_status(), total, out, RT_WORDS);
+    snprintf(name, sizeof(name), "%s-px", s_rt_name);
+    hle_record(name, "PASS", total < 64u ? total : 64u, px, 64);
+    s_rt_why = total == 0u ? RT_NOWHERE : stray != 0u ? RT_OUTSIDE : wrong ? RT_CONTROL : 0u;
+    return s_rt_why == 0u;
+}
+
+static int rt_ready(void)
+{
+    return !gq_late() && !s_hle_stop_requested && rt_idle();
+}
+
+static int rt_submit(void)
+{
+    __asm__ volatile("sync" ::: "memory");
+    return gq_submit(s_rt_name) && !s_gq_pending && s_gq_out[4] != GQ_WAIT_REJECTED;
+}
+
+/* As libgu writes an address: the low 24 bits, and the rest beside the width. */
+static void rt_to(uint32_t address, uint32_t stride, uint32_t psm)
+{
+    gq_w(0x9cu, address); gq_w(0x9du, (address >> 24) << 16 | stride); gq_w(0xd2u, psm);
+}
+
+static void rt_sprite(uint32_t colour, uint32_t x, uint32_t w, uint32_t rows, uint32_t z)
+{
+    const uint32_t first = s_gq_v;
+    gq_vert((float)x, 0, colour, (float)x, 0, (float)z);
+    gq_vert((float)(x + w), (float)rows, colour, (float)(x + w), (float)rows, (float)z);
+    gq_prim(6u, first);
+}
+
+static void rt_begin(void)
+{
+    gq_begin(3u, 3u, 64u, 6u, 0u, 11u, 0u);
+    gq_w(0x16u, 511u | 255u << 10); gq_w(0xd5u, 511u | 255u << 10);
+    gq_w(0xc7u, 0u); gq_w(0xcbu, 0u);
+}
+
+static void rt_op(uint32_t op, uint32_t w, uint32_t rows)
+{
+    static const uint32_t colour[RT_OPS] = {0xffd89048u, 0xff30c8a0u, 0xffffffffu, 0x80e8a860u};
+    gq_w(0x1eu, op == RT_TEX);
+    if (op == RT_CLEAR) gq_w(0xd3u, RT_CLEAR_MODE);
+    if (op == RT_BLEND) { gq_w(0x21u, 1u); gq_w(0xdfu, 2u | 3u << 4); }
+    rt_sprite(colour[op], 0, w, rows, 0);
+    gq_w(0xd3u, 0u); gq_w(0x21u, 0u);
+}
+
+/* A block transfer from the texture, its rows as wide as the target's. */
+static void rt_copy(uint32_t to, uint32_t stride, uint32_t psm, uint32_t w, uint32_t rows)
+{
+    const uint32_t from = GQ_PHYS(s_gq.tex);
+    s_gq_n = 0; s_gq_v = 0;
+    gq_w(0xb2u, from & 0xfffff0u); gq_w(0xb3u, (from >> 24) << 16 | stride);
+    gq_w(0xb4u, to & 0xfffff0u); gq_w(0xb5u, (to >> 24) << 16 | stride);
+    gq_w(0xebu, 0); gq_w(0xecu, 0); gq_w(0xeeu, (w - 1u) | (rows - 1u) << 10);
+    gq_w(0xeau, psm == 3u);
+}
+
+static uint32_t rt_words(uint32_t psm, uint32_t pixels)
+{
+    return psm == 3u ? pixels : pixels / 2u;
+}
+
+/* One drawing of w x rows pixels; s_rt_name has its name. */
+static int rt_draw(uint32_t to, uint32_t stride, uint32_t psm, uint32_t op, uint32_t w, uint32_t rows, int control)
+{
+    if (!rt_ready()) return 0;
+    rt_begin();
+    rt_to(to, stride, psm);
+    rt_op(op, w, rows);
+    return rt_finish(rt_submit(), to, control ? rt_words(psm, w * rows) : 0u);
+}
+
+static int rt_target(uint32_t r)
+{
+    static const char *const op_name[RT_OPS] = {"clear", "flat", "tex", "blend"};
+    for (uint32_t psm = 0; psm < 4u; psm++) {
+        for (uint32_t op = 0; op < RT_OPS; op++) {
+            RT_NAME("%s-%s-%s", rt_target_name[r], rt_format[psm], op_name[op]);
+            if (!rt_draw(rt_picture(r), 64u, psm, op, 16u, 4u, r == 0u)) return 0;
+        }
+    }
+    return 1;
+}
+
+static int rt_copies(void)
+{
+    for (uint32_t r = 1; r < RT_REGIONS; r++) {
+        if (!rt_ready()) return 0;
+        RT_NAME("copy-%s", rt_target_name[r]);
+        rt_copy(rt_picture(r), 64u, 3u, 16u, 4u);
+        if (!rt_finish(rt_submit(), rt_picture(r), 64u)) return 0;
+    }
+    return 1;
+}
+
+static int rt_big(void)
+{
+    for (uint32_t k = 0; k < 4u; k++) {
+        const uint32_t r = k & 2u ? RT_M098 : 0u, psm = k & 1u ? 3u : 0u, w = psm ? 256u : 512u;
+        RT_NAME("big-%s-%s", rt_target_name[r], rt_format[psm]);
+        if (!rt_draw(rt_picture(r), w, psm, RT_TEX, w, 64u, r == 0u)) return 0;
+    }
+    return 1;
+}
+
+static int rt_see(void)
+{
+    static char name[48];
+    for (uint32_t k = 0; k < 8u; k++) {
+        const uint32_t copy = k >> 2, r = k & 2u ? RT_M098 : 0u, psm = k & 1u ? 3u : 0u;
+        const uint32_t w = (psm ? 64u : 128u) * (copy ? 1u : 4u), at = rt_picture(r), end = rt_words(psm, w * 64u) * 4u - 4u;
+        uint32_t *const o = s_rt_see.out;
+        if (!rt_ready()) return 0;
+        RT_NAME("see-%s-%s-%s", copy ? "copy" : "draw", rt_target_name[r], rt_format[psm]);
+        memset(&s_rt_see, 0, sizeof(s_rt_see));
+        s_rt_see.at[0] = at; s_rt_see.at[1] = at + end; s_rt_see.at[2] = rt_low(at); s_rt_see.at[3] = rt_low(at + end);
+        if (copy) {
+            rt_copy(at, w, psm, w, 64u);
+        } else {
+            rt_begin();
+            rt_to(at, w, psm);
+            rt_op(RT_FLAT, w, 64u);
+        }
+        *RT_AT(GQ_PHYS(s_rt_line)) = 0u;
+        sceKernelDcacheWritebackInvalidateAll();
+        s_rt_see.on = 1;
+        const int ran = rt_submit();
+        s_rt_see.on = 0;
+        for (uint32_t i = 0; i < 4u; i++) o[6u + i] = *RT_CACHED(s_rt_see.at[i]);
+        o[18] = *RT_CACHED(GQ_PHYS(s_rt_line)) == 0u;
+        for (uint32_t i = 0; i < 4u; i++) o[10u + i] = *RT_AT(s_rt_see.at[i]);
+        sceKernelDcacheWritebackInvalidateAll();    /* the cached lines were only read, so nothing is written back */
+        for (uint32_t i = 0; i < 4u; i++) o[14u + i] = *RT_CACHED(s_rt_see.at[i]);
+        o[19] = s_rt_see.old[0]; o[20] = s_rt_see.old[2];
+        sceKernelDcacheWritebackInvalidateAll();
+        const int go_on = rt_finish(ran, at, r == 0u || copy ? rt_words(psm, w * 64u) : 0u);
+        snprintf(name, sizeof(name), "%s-cpu", s_rt_name);
+        hle_record(name, gq_status(), 0, o, 21);
+        if (!go_on) return 0;
+    }
+    return 1;
+}
+
+static int rt_read(void)
+{
+    static const char *const how_name[3] = {"one", "bare", "two"};
+    for (uint32_t k = 0; k < 24u; k++) {
+        const uint32_t r = k >= 12u ? RT_M098 : 0u, psm = k / 3u % 4u, how = k % 3u, from = rt_picture(r);
+        if (!rt_ready()) return 0;
+        RT_NAME("read-%s-%s-%s", rt_target_name[r], rt_format[psm], how_name[how]);
+        rt_begin();
+        rt_to(from, 64u, psm);
+        rt_op(RT_TEX, 16u, 2u);
+        int ran = 1;
+        if (how == 2u) {
+            ran = rt_submit();
+            if (ran) rt_begin();
+        } else if (how == 0u) {
+            gq_w(0xccu, 0u); gq_w(0xcbu, 0u);
+        }
+        if (ran) {
+            rt_to(rt_picture(0) + RT_PICTURE / 2u, 64u, psm);
+            gq_w(0xa0u, from); gq_w(0xa8u, (from >> 8 & 0x000f0000u) | 64u); gq_w(0xc3u, psm);
+            if (how == 2u) gq_w(0xcbu, 0u);
+            rt_op(RT_TEX, 16u, 2u);
+            ran = rt_submit();
+        }
+        if (!rt_finish(ran, 0u, 0u)) return 0;
+    }
+    return 1;
+}
+
+static int rt_high(void)
+{
+    static const uint8_t high[] = {0x00, 0x04, 0x44, 0x08, 0x49};
+    for (uint32_t k = 0; k < 2u * sizeof(high); k++) {
+        const uint32_t psm = k & 1u ? 3u : 0u;
+        RT_NAME("hi-%02x-%s", high[k / 2u], rt_format[psm]);
+        if (!rt_draw((rt_picture(RT_M098) & 0xffffffu) | (uint32_t)high[k / 2u] << 24, 64u, psm, RT_TEX, 16u, 4u, 0)) return 0;
+    }
+    return 1;
+}
+
+static int rt_depth(void)
+{
+    static const char *const op_name[4] = {"write", "clear", "test", "read"};
+    for (uint32_t k = 0; k < 16u; k++) {
+        const uint32_t r = k >= 8u ? RT_M098 : 0u, psm = k & 4u ? 3u : 0u, op = k & 3u;
+        const uint32_t z = r ? rt_picture(r) : rt_picture(0) + RT_PICTURE * 3u / 4u;
+        if (!rt_ready()) return 0;
+        RT_NAME("z-%s-%s-%s", rt_target_name[r], rt_format[psm], op_name[op]);
+        rt_begin();
+        rt_to(rt_picture(0), 64u, psm);
+        gq_w(0x9eu, z); gq_w(0x9fu, (z >> 24) << 16 | 64u);
+        gq_w(0x1eu, 0u); gq_w(0x23u, 1u); gq_w(0xdeu, 1u); gq_w(0xe7u, op == 3u);
+        if (op == 1u) {
+            gq_w(0xd3u, 0x401u);
+            rt_sprite(0xffffffffu, 0, 16u, 4u, 0x5678u);
+            gq_w(0xd3u, 0u);
+        } else if (op != 3u) {
+            rt_sprite(0xff30c8a0u, 0, 16u, 4u, 0x1234u);
+        }
+        if (op >= 2u) gq_w(0xdeu, 7u);
+        if (op == 2u) {
+            rt_sprite(0xff0000f8u, 0, 8u, 4u, 0x1200u);
+            rt_sprite(0xfff80000u, 8u, 8u, 4u, 0x1300u);
+        }
+        for (uint32_t x = 0; x < 16u && op == 3u; x++) {
+            rt_sprite(0xff30c8a0u, x, 1u, 4u, x < 15u ? x * 0x1000u + 0x800u : 0xffffu);
+        }
+        if (!rt_finish(rt_submit(), 0u, 0u)) return 0;
+    }
+    return 1;
+}
+
+static int rt_cells(void)
+{
+    if (!rt_target(0) || !rt_copies()) return 0;
+    RT_NAME("m098-first");
+    if (!rt_draw(rt_picture(RT_M098), 64u, 3u, RT_CLEAR, 16u, 1u, 0)) return 0;
+    if (!rt_target(RT_M098) || !rt_big() || !rt_see() || !rt_read() || !rt_target(1) || !rt_target(2) || !rt_high()) return 0;
+    for (uint32_t r = 3; r < RT_M098; r++) {
+        if (!rt_target(r)) return 0;
+    }
+    return rt_depth();
+}
+
+static uint32_t rt_free(uint32_t from)
+{
+    uint32_t bad = 0;
+    for (uint32_t r = from; r < RT_REGIONS; r++) {
+        if (s_rt_uid[r] > 0) bad += sceKernelFreePartitionMemory(s_rt_uid[r]) < 0;
+        s_rt_uid[r] = 0;
+    }
+    return bad;
+}
+
+/* The six blocks at one offset, which keeps them, and the two pictures in VRAM, inside one MiB; and the copy of VRAM. */
+static int rt_own(void)
+{
+    uint32_t out[RT_REGIONS + 3u];
+    int have = 0;
+    for (s_rt_off = 0; s_rt_off < RT_VRAM_BYTES; s_rt_off += 0x10000u) {
+        if ((s_rt_off & 0xfffffu) + RT_BLOCK > 0x100000u) continue;
+        have = 1;
+        for (uint32_t r = 1; r < RT_REGIONS && have; r++) {
+            s_rt_uid[r] = sceKernelAllocPartitionMemory(2, "ge-ram-target", PSP_SMEM_Addr, RT_BLOCK,
+                                                        (void *)(uintptr_t)rt_base(r));
+            have = s_rt_uid[r] > 0 && (uint32_t)(uintptr_t)sceKernelGetBlockHeadAddr(s_rt_uid[r]) == rt_base(r);
+        }
+        if (have) break;
+        (void)rt_free(1);
+    }
+    if (have) {
+        s_rt_uid[0] = sceKernelAllocPartitionMemory(2, "ge-ram-target-save", PSP_SMEM_High, RT_VRAM_BYTES, NULL);
+        s_rt_save = s_rt_uid[0] > 0 ? (uint32_t *)sceKernelGetBlockHeadAddr(s_rt_uid[0]) : NULL;
+        have = s_rt_save != NULL;
+    }
+    for (uint32_t r = 0; r < RT_REGIONS; r++) out[r] = s_rt_uid[r] > 0 ? rt_picture(r) : (uint32_t)s_rt_uid[r];
+    out[RT_REGIONS] = s_rt_off;
+    out[RT_REGIONS + 1u] = GQ_PHYS(s_rt_save);
+    out[RT_REGIONS + 2u] = GQ_PHYS(s_gq.tex);
+    hle_record("layout", have ? "PASS" : "FAIL", 0, out, RT_REGIONS + 3u);
+    return have;
+}
+
+static int rt_screen_off(void)
+{
+    for (int slot = PSP_DISPLAY_SETBUF_IMMEDIATE; slot <= PSP_DISPLAY_SETBUF_NEXTFRAME; slot++) {
+        void *top = NULL;
+        int width, format;
+        if (sceDisplayGetFrameBuf(&top, &width, &format, slot) < 0 || top != NULL) return 0;
+    }
+    return 1;
+}
+
+static int rt_run(void)
+{
+    volatile uint32_t *const vram = RT_AT(RT_VRAM);
+    const uint32_t words = RT_VRAM_BYTES / 4u;
+    hle_step("memory");
+    if (!rt_idle() || !rt_screen_off() || sceGeEdramGetSize() != RT_VRAM_BYTES ||
+        (uint32_t)(uintptr_t)sceGeEdramGetAddr() != RT_VRAM || !rt_own()) {
+        (void)rt_free(0);
+        s_gq_stop = 0xfffffff0u + RT_MEMORY;
+        return 0;
+    }
+    hle_step("vram-save");
+    sceKernelDcacheWritebackInvalidateAll();
+    for (uint32_t i = 0; i < words; i++) s_rt_save[i] = vram[i];
+    for (uint32_t r = 0; r < RT_REGIONS; r++) {
+        volatile uint32_t *const p = RT_AT(rt_base(r));
+        for (uint32_t i = 0; i < rt_size(r) / 4u; i++) p[i] = rt_bg(r);
+    }
+    for (uint32_t i = 0; i < 4096u; i++) {
+        const uint32_t x = i & 63u, y = i >> 6;
+        s_gq.tex[i] = gq_rgba(4u * x + 1u, 4u * y + 2u, 4u * (x ^ y) + 3u, 0x80u | x);
+    }
+    const int go_on = rt_cells();
+    if (s_rt_why != 0u) s_gq_stop = 0xfffffff0u + s_rt_why;
+    uint32_t back[2] = {UINT32_MAX, UINT32_MAX};
+    if (!rt_idle()) {
+        hle_need_restart(HLE_STEP_LINE("restart-needed"));      /* the GE may still draw: nothing is touched */
+    } else {
+        hle_step("vram-restore");
+        back[0] = 0;
+        for (uint32_t i = 0; i < words; i++) vram[i] = s_rt_save[i];
+        __asm__ volatile("sync" ::: "memory");
+        for (uint32_t i = 0; i < words; i++) back[0] += vram[i] != s_rt_save[i];
+        back[1] = rt_free(0);
+        if (s_rt_why == RT_NOWHERE) hle_need_restart(HLE_STEP_LINE("restart-needed"));
+    }
+    hle_record("vram-restore", back[0] == 0u && back[1] == 0u ? "PASS" : "FAIL", 0, back, 2);
+    return go_on;
+}
+#endif /* GE_CASE_RAM_TARGET */
+
 #if GQ_MENU
 static int gp_run(void)
 {
@@ -11021,6 +11542,8 @@ static int gq_run(void)
     return tall_run();
 #elif PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS
     return mc_run();
+#elif PSP_ORACLE_CASE == GE_CASE_RAM_TARGET
+    return rt_run();
 #elif PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS
     return gx_run();
 #elif PSP_ORACLE_CASE == GE_CASE_EXACT_BLEND
