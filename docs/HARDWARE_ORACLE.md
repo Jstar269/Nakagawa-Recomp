@@ -90,8 +90,9 @@ software GE has no such cache and shows the drawn colour there, which the test n
 render scale 1 (`gpu_coherence_selftest --case psp-raster`, in the `ge-raster` entry below), 169 `ge-raster` cells equal the PSP and 20 stay within 2 per
 colour field of it (most differ by 1 or 2, depending on the driver); none is drawn by the software fallback. Other pixel evidence measured on a
 PSP but not in `ge_corpus.json`: PSP-GE-SAMPLE-001, PSP-GE-THROUGHZ-001, PSP-GE-MIP-001, PSP-GE-MIP-002,
-PSP-GE-LIGHT-001, PSP-GE-OVERLAP-001, PSP-GE-EXACT-001, -002 and -006, the colour cells of PSP-GE-RASTER-002 and the cells of PSP-GE-RASTER-003
-and PSP-GE-RASTER-004 (their entries below). Outside this project's PSP runs, or not checked by the gate yet:
+PSP-GE-LIGHT-001, PSP-GE-OVERLAP-001, PSP-GE-EXACT-001, -002, -006, -007 and -008, the colour cells of
+PSP-GE-RASTER-002 and the cells of PSP-GE-RASTER-003 and PSP-GE-RASTER-004 (their entries below). Outside this
+project's PSP runs, or not checked by the gate yet:
 
 - the command-word case above (`NOT_RUN`);
 - depth rounding and mapping outside the [public depth tests](#depth-and-clipping).
@@ -102,8 +103,8 @@ and PSP-GE-RASTER-004 (their entries below). Outside this project's PSP runs, or
   a scissor, outside PSP-GE-RASTER-004's cells (PSP-GE-RASTER-002's own depth cells stay UNDECIDED: its depth
   view read 0 for every word);
 - clipping, the guard band, back-face culling, scissor and region rectangles, index buffers, vertex formats,
-  and swizzled, DXT and 16- and 32-bit-index CLUT textures outside the cells of PSP-GE-FAMILY-001 and
-  PSP-GE-FAMILY-002 and the [public recordings below](#public-psp-recordings);
+  and swizzled, DXT and 16- and 32-bit-index CLUT textures outside the cells of PSP-GE-FAMILY-001,
+  -002 and -003 and the [public recordings below](#public-psp-recordings);
 - lighting, shade mapping and patches outside PSP-GE-LIGHT-001, PSP-GE-FAMILY-001 and those
   recordings, and other texture projection and texture-coordinate generation;
 - on Vulkan: render scales above 1, the 20 rounding cells (a known gap, tracked on #2808), and the
@@ -346,7 +347,7 @@ proposals. Each claim covers only the exact fixture named:
   rasterization rule; this GE boundary is not established (#69 is closed). The out-of-domain arc-sine argument that can produce a
   non-finite bone matrix remains a separate cell.
 - **Audio query and blocking-output semantics** (issue #311; `CASE=audio-query`):
-  MEASURED in the index row above (2026-10-10, PSP-3000, 6.61 / ARK-5.1.0). The
+  MEASURED in the `PSP-AUDIO-001` row below (2026-10-10, PSP-3000, 6.61 / ARK-5.1.0). The
   probe captures both channel rest-length spellings, two bounded channel output
   blocks, one silent Output2 block, rest-sample queries, raw returns, and elapsed
   microseconds, with no acoustic claims. The probe drains Output2 before its
@@ -356,7 +357,7 @@ proposals. Each claim covers only the exact fixture named:
   `0x80268002` and leaves Output2 reserved, a following `sceAudioSRCChReserve`
   also fails with `0x80268002`, draining `sceAudioOutput2GetRestSample` to 0
   first lets the release succeed, and `sceAudioChRelease` succeeds right after
-  blocking output. `h_AudioOutput2Release` in `src/rt/hle.c` implements the
+  blocking output. `h_AudioOutput2Release` in `src/rt/hle_audio.c` implements the
   release rule. The `sceAudioSRC*` handlers (`h_AudioSRCChReserve`, `h_AudioSRCChRelease` and
   `h_AudioSRCOutputBlocking`, #339) share its slot and implement the 2026-10-15 SRC measurements.
 - **DMAC alignment and overlap cells** (issue #303; `CASE=dma-cells`):
@@ -475,8 +476,8 @@ ruled out running a copy past the end of memory on a PSP because it can hang
 the console (#303). K3 versus K4 stays unmeasured. The runtime refuses the
 whole request without copying any bytes or notifying the renderer.
 
-- **Zero-duration thread yield and callback behavior** (scheduler work tracked
-  by #340, related to #290; `CASE=delay-zero`; exact cells
+- **Zero-duration thread yield and callback behavior** (`PSP-KERNEL-002`,
+  `CASE=delay-zero`; exact cells
   `delay-threadcb-zero`, `delay-thread-zero`, and `delay-zero-done`):
   **HARDWARE_MEASURED** on PSP-3000-series / 6.61, from the accepted 2026-10-01
   PSPLink campaign, build `8e95dc24`. With an equal-priority ready worker
@@ -487,8 +488,7 @@ whole request without copying any bytes or notifying the renderer.
     ready thread, and dispatches the pending callback (exactly once).
   For these exact cells, zero-duration delays do not park or switch to the
   equal-priority ready thread; only `sceKernelDelayThreadCB` dispatches the
-  pending callback before returning. Broader scheduler and callback-pump
-  behavior is not measured beyond these cells (#340 is closed).
+  pending callback before returning. These cells cover only that scheduling and callback case.
 - **Misaligned data access** (runs PSP-A3-02 and PSP-A3-03; same route,
   campaign and console; fixtures `exception-a3-mload` and `exception-a3-mstore`,
   which are `probe_exception_a3.c` built with `-DA3_CASE=2` and `=3`):
@@ -722,8 +722,7 @@ whole request without copying any bytes or notifying the renderer.
       1-100 µs requests.
   - Heavyweight mutexes are covered by the plain-mutex cases, not these runs.
 
-One console is one data point; see §11. Nothing here closes issue #70
-(residual VBLANK delivery/coalescing) or generalizes to unmeasured cells.
+One console is one data point; see §11. These results cover only the measured cells.
 
 > **Tracker numbering.** Bare `#N` references in the loops below are
 > **pre-republication tracker numbers**, not current public tracker mappings:
@@ -960,15 +959,14 @@ One console is one data point; see §11. Nothing here closes issue #70
 
     A host0 step record sits between each pair of `SetAlarm` calls (and between `StartVTimer` and the alarm), so the nominally equal delays were not equal due times. The 17,125 us and 13,579 us gaps are of the order of that record's cost, and the 53,561 us gap is the 70,000 us difference of the two delays less about 16,400 us. The cells therefore show delivery in due-time order (the 30000 us alarm ran before the earlier-set 100000 us alarm). In the equal-delay pairs the callback that ran first was also the one set first and due first, so they do not show how two alarms with the same due time are ordered. After their handlers returned 0, `CancelAlarm` on each of the six alarm UIDs returned 0x8002019F, `StopVTimer` of the still-running timer returned 1, and `DeleteVTimer` returned 0.
 
-    Runtime comparison (`src/rt/sched.c`, `src/rt/hle.c`): the alarm cells match. Due alarms run in
+    Runtime comparison (`src/rt/sched.c`, `src/rt/hle_kernel_time.c`): the alarm cells match. Due alarms run in
     deadline order, ties in set order (`scheduler_alarm_due_slot`), so the 30000 us alarm precedes
     the earlier-set 100000 us one and the first-set alarm precedes the second. `SetAlarm(0)` is due at
     the next interrupt-service point, and a one-shot whose handler returned 0 is released, so
     `CancelAlarm` on it returns `SCHED_ERROR_UNKNOWN_ALMID` (0x8002019F).
-    `test_alarm_delivery_order_matches_the_timer_order_probe` pins these orders. The VTimer handler
-    cells do not match: `sceKernelSetVTimerHandler` is refused by name with 0x80020002, because the
-    handler family needs the timer interrupt model (issue #325), where the console returned 0 and ran the
-    handler. Nothing in the runtime changed for it.
+    `test_alarm_delivery_order_matches_the_timer_order_probe` pins these orders. For the VTimer handler
+    cells, `sceKernelSetVTimerHandler` returns 0 and the scheduler runs the handler
+    (`test_vtimer_handler_runs_at_its_schedule_and_reschedules`).
   - *Audio SRC channel (`PSP-HLE-AUDIO-SRC-001`, issue #339).* With nothing reserved, `sceAudioSRCChRelease()` and `sceAudioSRCOutputBlocking` (one silent 1024-sample stereo block at the maximum volume) each returned 0x80260008. `sceAudioSRCChReserve(1024, 44100, 2)` returned 0, an identical second reserve returned 0x80268002, and `sceAudioSRCOutputBlocking` then returned 0x400, the sample count. `sceAudioSRCChRelease()` returned 0 and a second release returned 0x80260008. Reserve shapes, with nothing reserved:
 
     | Shape (samples, Hz, channels) | Return |
@@ -983,13 +981,13 @@ One console is one data point; see §11. Nothing here closes issue #70
     `sceAudioOutput2Reserve(512)` then `sceAudioSRCChReserve(1024, 44100, 2)` returned 0 then 0x80268002, and the Output2 release returned 0. `sceAudioSRCChReserve` then `sceAudioOutput2Reserve(512)` returned 0 then 0x80268002, and the SRC release returned 0. The two final-cleanup cells record that nothing was left reserved (0xFFFFFFFF, no call).
 
     The runtime had no SRC handlers before this entry. `h_AudioSRCChReserve`, `h_AudioSRCChRelease` and
-    `h_AudioSRCOutputBlocking` in `src/rt/hle.c` now return every word above, on the Output2 slot, and
+    `h_AudioSRCOutputBlocking` in `src/rt/hle_audio.c` now return every word above, on the Output2 slot, and
     `test_audio_src_matches_the_measured_contract` in `tests/native/hle_thread_selftest.c` pins them. A reserve
     at 48000 Hz is accepted as measured. The host mixer runs at 44100 Hz, so those blocks pass through
     the band-limited converter in `src/rt/audio_resample.c` and keep their source-rate pacing. The
     values listed as not cited are unmeasured; the handler metadata names the choices made for them.
   - *Transcendental words (`PSP-VFPU-TRANSCENDENTAL-001`, issue #347).* The eleven scalar operations returned 693 result words over the probe's fixed inputs: 20 special encodings (signed zeros, the smallest signed denormals, plus and minus one, two and one half, the smallest signed normals, plus and minus 2^127, the infinities, and quiet and signalling NaN encodings) and 43 evenly spaced domain constants per operation. The raw words stay private. Compared with the runtime (the generated code and `sr_vfpu_interp`), ten operations matched on all 63 inputs: `vsin.s`, `vcos.s`, `vexp2.s`, `vlog2.s`, `vrsq.s`, `vrcp.s`, `vsqrt.s`, `vasin.s`, `vnrcp.s` and `vnsin.s`. `vrexp2.s` matched on none: the runtime computed the negated `exp2(x)` (`0xBF800000` for an input of zero) where the console returned `exp2(-x)` (`0x3F800000` for zero, `0x40000000` for -1.0 and `0x3EFFFFFC` for +1.0). Both paths now compute `exp2(-x)`, and the 63 measured words are pinned in `tests/native/vfpu_interp_selftest.c`. The same opcode group still decodes five more negated forms (optypes 25, 27, 29, 30 and 31) as the negation of the positive operation; no probe covers them, so they are unmeasured.
-  - *VFPU9 forms and RCX at thread entry (2026-10-24 PSP-3000 PSPLink session, issue #326).* 159 cells over `vsgn.s`, `vbfy1.p`, `vbfy1.q`, `vbfy2.q` and `vt4444.q`, each under no S prefix, negate-all and a `wzyx` swizzle, plus `mfvc` of controls 8-15 on a fresh thread. The runtime rejected all five forms before this entry and zero-filled RCX0-7. The cells fix these rules: an arithmetic NaN result is the canonical `0x7F800001`; a denormal operand counts as a zero of its own sign; `vsgn` takes +1 or -1 from the raw sign bit of any non-zero word, NaN and Inf included, and +0 for either zero; `vbfy1`/`vbfy2` add the user-prefixed S operand, with a forced negate on lanes (0,1,0,1)/(0,0,1,1), to the raw `vs` swizzled (y,x,w,z)/(z,w,x,y), and a user swizzle lane outside the width writes +0; `vt4444.q` packs the high nibble of each byte into a pair. None of them writes VFPU_CC. RCX0-7 read `0x3F800001`, `0x3F800002`, `0x3F800004`, `0x3F800008` and then `0x3F800000` four times. `sr_vfpu_interp` implements the five forms (the generated code routes them there) and `sr_vfpu_thread_ctrl_init` in `src/rt/recomp.h` seeds RCX at every thread entry; `check_psp_measured_vfpu9` in `tests/native/vfpu_interp_selftest.c` pins the cells quoted here. An off-tree replay of the production interpreter against the private log matched all 159 cells and the RCX row. Unmeasured: the T and D prefixes, constant S lanes, other widths (rejected), the sign of a NaN from a negative NaN, denormal results, and the `vrnd*` draws (the `vrndi.s` step came later; see the random-unit step under `PSP-HLE-ISSUES-001` below).
+  - *VFPU9 forms and RCX at thread entry (2026-10-24 PSP-3000 PSPLink session, issue #326).* 159 cells over `vsgn.s`, `vbfy1.p`, `vbfy1.q`, `vbfy2.q` and `vt4444.q`, each under no S prefix, negate-all and a `wzyx` swizzle, plus `mfvc` of controls 8-15 on a fresh thread. The runtime rejected all five forms before this entry and zero-filled RCX0-7. The cells fix these rules: an arithmetic NaN result is the canonical `0x7F800001`; a denormal operand counts as a zero of its own sign; `vsgn` takes +1 or -1 from the raw sign bit of any non-zero word, NaN and Inf included, and +0 for either zero; `vbfy1`/`vbfy2` add the user-prefixed S operand, with a forced negate on lanes (0,1,0,1)/(0,0,1,1), to the raw `vs` swizzled (y,x,w,z)/(z,w,x,y), and a user swizzle lane outside the width writes +0; `vt4444.q` packs the high nibble of each byte into a pair. None of them writes VFPU_CC. RCX0-7 read `0x3F800001`, `0x3F800002`, `0x3F800004`, `0x3F800008` and then `0x3F800000` four times. `sr_vfpu_interp` implements the five forms (the generated code routes them there) and `sr_vfpu_thread_ctrl_init` in `src/rt/recomp.h` seeds RCX at every thread entry; `check_psp_measured_vfpu9` in `tests/native/vfpu_interp_selftest.c` pins the cells quoted here. An off-tree replay of the production interpreter against the private log matched all 159 cells and the RCX row. See [VFPU prefix forms](#vfpu-prefix-forms) for the other widths and prefixes.
   - *FCR31 at thread entry.* The probe's `main` reads FCR31 before anything else: `0x00000E00`, the enable bits of invalid operation, division by zero and overflow, with round to nearest and FS clear (`PSP-FPU-001` `fpu-boot-fcr31`). pspautotests records the same word for a new thread (`fcr`, `fpu_branch`, issue #5706). `sr_thread_ctrl_init` in `src/rt/recomp.h` sets it at every thread entry. `test_restart_resets_the_saved_call_state` in `tests/native/sched_selftest.c` pins thread creation and restart, and `tools/test_native_driver_hardening.py` pins the first state of a program and of a LoadExec replacement. A run compared with a reference trace starts with the trace's word instead, 0 when its `# init` line names none. Not modeled: the FPU exception those bits ask for. Not recorded: the word an interrupt handler or a callback starts with.
 
 - **Observed, not acceptance-eligible: `hle-issues-batch` and `hle-intr-cells` from `da97b2c0` (2026-10-24)**:
@@ -1022,9 +1020,9 @@ One console is one data point; see §11. Nothing here closes issue #70
     C0' + C1' + C3'. This reproduces all 1792 `rcar` and `rcbig` rows, and both passes are identical.
     The generated code and `sr_vfpu_interp` apply this step to `vrndi.s` under identity S, T and D
     prefixes (`sr_vfpu_rnd_step` in `src/rt/recomp.h`); `check_vrndi_rule_cells` in
-    `tests/native/vfpu_interp_selftest.c` runs both against the rule from the probe's own states. A
-    pending prefix, `vrndi.p`/`.t`/`.q`, `vrnds`, `vrndf1` and `vrndf2` have no recorded rule and
-    stay fail-closed.
+    `tests/native/vfpu_interp_selftest.c` runs both against the rule from the probe's own states.
+    `PSP-VFPU-FORMS-001` and `PSP-VFPU-FORMS2-001` below cover `vrnds.s` and the integer and float
+    draws at all four widths. [VFPU prefix forms](#vfpu-prefix-forms) covers their prefixes.
   - *`vscmp` (#326).* Per lane, at every width, the result is -1, 0 or +1 in sign-magnitude
     integer order of the bit patterns. Denormals are flushed to zero, +0 equals -0, and NaNs order
     above infinity by bit pattern. `VFPU_CC` was not written.
@@ -1313,8 +1311,9 @@ One console is one data point; see §11. Nothing here closes issue #70
   `check_vfpu_forms_measured` in `tests/native/vfpu_interp_selftest.c` pins every no-prefix word above in both lanes.
   Both lanes take the S prefixes above for `vh2f`, `vwbn` and `vsocp`, and for `vuc2i` the prefixes pspautotests
   records ([below](#vfpu-prefixes-pspautotests-records)).
-  `vwbn.s` applies the rule at every exponent; only the eight listed have cells. Unmeasured, and failing closed in
-  both lanes: every other pending prefix (this run never set the T and D prefixes) and the other widths. `vus2i.s/.p` are implemented in both lanes from the recorded PSP read `PSP-VFPU-VUS2I-001` (probe case
+  `vwbn.s` applies the rule at every exponent; only the eight listed have cells. See
+  [VFPU prefix forms](#vfpu-prefix-forms) for later prefix measurements and `PSP-VFPU-FORMS2-001`
+  for the wide draws. `vus2i.s/.p` are implemented in both lanes from the recorded PSP read `PSP-VFPU-VUS2I-001` (probe case
   `vfpu-vus2i` on a PSP-3000, 2026-11-08, which also read `vs2i`). The exact identity-prefix `vus2i.t` word `0xd03a8008` uses
   the later `PSP-VFPU-RESERVED-001` result. Other `.t` operand encodings and `.q` still stop.
   `vuc2i` and `vc2i` with `.q` size bits (a source register field with neither the transpose nor the offset bit)
@@ -3567,7 +3566,8 @@ One console is one data point; see §11. Nothing here closes issue #70
     second part comes only after the first has run out, the voice is silent and then plays all remaining frames, but
     the samples are no longer in step with the grains of the undivided run.
 
-  The runtime still refuses these three calls (`h_SasUnsupportedVoice`). Nothing in it changes with this record.
+  The runtime implements all three calls in `src/rt/hle_audio.c`. Playback requires a mono track in state `0x10`
+  (`hle_atrac_sas_sample` in `src/rt/hle_audio_codec.c`).
 - **PSP-3000 single-case runs of `sas-rev`, `sas-rev-set` and `sas-voice` (2026-12-26 UTC)**: one PSP-3000, game context,
   one launch each; all three complete and acceptance-eligible, every record PASS. `sas-rev` (case 224, `run_sas_rev` in
   `tests/fixtures/psp_oracle/probe.c`) at `fcddb5d100cc` on boot 428: 1221 of 1221 records. `sas-rev-set` (case 225) at the
@@ -4120,9 +4120,10 @@ One console is one data point; see §11. Nothing here closes issue #70
   second time and gets a UID of its own. Once `module_stop` returns 0, the stop and the unload work.
 
   The runtime gives the same answers. It links an import by its NID and does not write the stub's words, so only the
-  call shows the unlinked state. A second load of the same file gets a UID and an image of its own here too. A
-  module with a fixed link address has no second place, so its second load is still refused with `0x80020002`; that
-  is the runtime's own limit ([#704](https://github.com/Jstar269/nakagawa-recomp/issues/704)), not a PSP answer.
+  call shows the unlinked state. Runtime placement gives a second load of a relocatable module its own UID and
+  image. It refuses a second instance at a fixed link address with `0x80020002`. That is a runtime limit
+  ([#704](https://github.com/Jstar269/nakagawa-recomp/issues/704)). The fixed-base loader can give two handles
+  to one resident image.
 
 - **PSP-3000 single-case run of `hle-module-nostart` (2026-12-08)**: PSP-3000 6.61 measurement. Firmware 6.61
   (`pspver` reports 6.6.0 in the XMB context), PSPLink v3.2.1, operator-declared model PSP-3000, XMB context, one
@@ -4649,7 +4650,7 @@ One console is one data point; see §11. Nothing here closes issue #70
   owes the scheduled points it missed (`test_alarm_rearm_counts_from_the_scheduled_time` in
   `tests/native/sched_selftest.c`). Alarm call times cannot show whether a return below 100 us is raised to
   100 us, because consecutive calls land about 215 us apart, so the runtime uses the return as returned.
-  VTimer handlers (`src/rt/hle.c`) already rescheduled from the scheduled time; a return below 100 us now
+  VTimer handlers (`src/rt/hle_kernel_time.c`) reschedule from the scheduled time; a return below 100 us
   reschedules 100 us on (`test_vtimer_handler_return_below_100us_reschedules_100us_on` in
   `tests/native/hle_thread_selftest.c`). The VBLANK cells match the scheduler's model (one coalesced episode per
   masked window, VCOUNT frozen while masked). For the LLE CPU, `SR_INTC_PSP_CPU_IP_BIT` in
@@ -4704,7 +4705,7 @@ One console is one data point; see §11. Nothing here closes issue #70
   `sceKernelDcacheWritebackRange` (`cache-writeback-contrast`) or `sceKernelDcacheWritebackAll`
   (`cache-wball`), and the cached alias after `sceKernelDcacheInvalidateRange` (`cache-alias-init`,
   `cache-inval-contrast`). The runtime keeps guest RAM as one coherent byte array, and its Dcache
-  handlers in `src/rt/hle.c` keep no cache state (beyond a renderer notice they return 0), so every
+  handlers in `src/rt/hle_cache_dma.c` keep no cache state, so every
   alias read returns the newest word. It meets those post-maintenance results, but it does not reproduce the contrast words read
   before the maintenance call: the uncached read before the writeback and the stale cached read
   before the invalidate. Those words stay in the private envelope, are not cited here, and no
@@ -4733,7 +4734,7 @@ One console is one data point; see §11. Nothing here closes issue #70
   | `0x80000000` (-0) | `0xA929B835` | `0x9DBEB5C5` | `0x9DBEB5C5` |
   | `0x00000001` (denormal) | `0xA929B835` | `0x9DBEB5C5` | `0x9DBEB5C5` |
 
-  In all fifteen draw records the changed-pixel count is `0x0001FBFE` (130,046 of the 480 x 272 = 130,560 scanned pixels) and the draw-state word is 0. These are probe observations. A hash is a function of the whole scanned frame: it shows that two draws left the same frame or different frames, and nothing about which pixels differ or why, and with almost every scanned pixel differing from the probe's background word the cells do not isolate the triangle either. No rasterization rule for a non-finite vertex follows from them, and that verdict stays NOT_MEASURED. The runtime's `vadd.s` and `vmul.s` (the generated code and `sr_vfpu_interp` alike) return the host IEEE result: the qNaN input stays `0x7FC00000` and the denormal stays `0x00000001`, where the console wrote `0x7F800001` and `0x00000000`. The other six words match. This entry does not change that.
+  In all fifteen draw records the changed-pixel count is `0x0001FBFE` (130,046 of the 480 x 272 = 130,560 scanned pixels) and the draw-state word is 0. These are probe observations. A hash is a function of the whole scanned frame: it shows that two draws left the same frame or different frames, and nothing about which pixels differ or why, and with almost every scanned pixel differing from the probe's background word the cells do not isolate the triangle either. No rasterization rule for a non-finite vertex follows from them, and that verdict stays NOT_MEASURED. The generated code and `sr_vfpu_interp` use `sr_vfpu_add` and `sr_vfpu_mul`. Both give `0x7F800001` for the qNaN and `0x00000000` for the denormal in these cells.
 
 ### PSP-VRAM-MIRROR-001 measured run 2026-10-16
 
@@ -6399,8 +6400,8 @@ This order is inferred for `.s`. When the destination of `vcrsp.t` overlaps S, i
 reading S as it is by then (`overlap_vcrsp`). A product below the smallest normal is a zero of its sign even where
 rounding would reach the smallest normal (`fcr31`).
 
-`PSP-VFPU-PREFIX-002` (69 forms, most at `.q`) and `PSP-VFPU-PREFIX-003` (64 more, the pair, triple and matrix
-widths) fix the rules of the other forms; `check_vfpu_prefix_forms_measured` holds their rows as digests. What no row
+`PSP-VFPU-PREFIX-002` (69 forms, most at `.q`) and `PSP-VFPU-PREFIX-003` (66 more words) fix the rules of the
+other forms. `check_vfpu_prefix_forms_measured` holds the rows of the first 69 and 64 of the next 66 as digests. What no row
 covers is refused, or extended by a rule and listed here.
 
 Refused by name in both lanes. These need a PSP read:
@@ -6718,7 +6719,7 @@ not expected PSP values.
 | `vfpu-transcendental-corpus` | `PSP-VFPU-TRANSCENDENTAL-001` | `MEASURED` (2026-10-15, `22b027f6`; single launch, not in the campaign queue) | Raw single-lane result words for vsin, vcos, vexp2, vlog2, vrsq, vrcp, vsqrt, vasin, vnrcp, vnsin, and vrexp2. Each operation uses 63 raw-word inputs: 20 special encodings and 43 evenly spaced domain constants. VASIN substitutes three in-domain words for its previously measured edge inputs. Eight-word chunks produce 88 data records plus one completion record (89 result records total); parsing checks format only and asserts no hardware values. |
 | `registry-font` | `PSP-REGISTRY-002` | `CAPTURED` (2026-11-10, PSP-3000, boot 174, `979c6a1dd`; 3 records, `font-category-0000` FAIL, so not acceptance-eligible: `sceRegGetKeysNum` on the registry handle returned `0x8008272E` and no subtree was walked) | Whether the registry handle lists the root, then the `/DATA/FONT` and `/SYSPROFILE/RESOLUTION` subtrees: every key's name, type, size, value and enumeration order, reached only through categories the console listed first. |
 | `umd-io` | `PSP-UMDIO-001` | `MEASURED` (2026-10-17, PSP-3000 / 6.61 / ARK CFW; `e2180970`) | `sceIoOpen` and `sceIoDopen` results for bare UMD devices, disc paths, the two extra-flag opens, and `msstor0p1:/`; successful descriptors were closed with result 0. The UMD remained inserted and was not activated or changed. |
-| `umd-raw-read` | `PSP-UMDRAW-001` | `CAPTURED` (2026-10-17 and 2026-10-18, incomplete; source commits `6a9a39aa`, `97ccbf87`, `61574d37`) | Three attempts used 360 s, 900 s and 1800 s host case timeouts. The two 2026-10-18 runs emitted 31 complete records through `size-4096-read`, then no 32 KiB read result. On the 1800 s run, `usbipd` reported the PSP absent at 3m46, before the 1800-second deadline; L1 reattach and three `ver` retries failed. Teardown/unload remains unverified. This records USB loss before the host timeout but does not distinguish a PSP-side read hang from PSPLink/USB transport failure. No raw UMD read or seek semantics are inferred; a fresh physical power-cycle is required before another launch. |
+| `umd-raw-read` | `PSP-UMDRAW-001` | `CAPTURED` (2026-10-17 and 2026-10-18, incomplete; source commits `6a9a39aa`, `97ccbf87`, `61574d37`) | Three attempts used 360 s, 900 s and 1800 s host case timeouts. The two 2026-10-18 runs emitted 31 complete records through `size-4096-read`, then no `size-32768-read` result. On the 1800 s run, `usbipd` reported the PSP absent at 3m46, before the 1800-second deadline; L1 reattach and three `ver` retries failed. Teardown/unload remains unverified. This records USB loss before the host timeout but does not distinguish a PSP-side read hang from PSPLink/USB transport failure. Do not launch this case or the queue that includes it. See [the raw UMD read probe](#psp-umdraw-001-raw-umd-read-probe). |
 | `hle-vtimer-unit` | `PSP-HLE-VTIMER-002` | `MEASURED` (2026-10-15, `b5d6fc5b`; single launch, not in the campaign queue) | One VTimer: start; a `sceKernelGetVTimerTime` and a system-clock reading either side of a bounded 20 ms delay; the VTimer base and Refer base field while running and after stop; stop; delete. Each 64-bit clock is recorded as its low word then its high word. |
 | `hle-vtimer-errors` | `PSP-HLE-VTIMER-003` | `MEASURED` (2026-10-15, `b5d6fc5b`; single launch, not in the campaign queue) | Start, stop, and `sceKernelGetVTimerTime` on a deleted UID, then a cleanup delete of that UID after its last use; a live timer created and deleted; up to 64 creates; out1 records whether a refusal occurred; every created timer deleted. The NULL option pointer of `sceKernelCreateVTimer` is the optional argument. |
 | `hle-kernel-pool-bounds` | `PSP-HLE-KERNEL-STATUS-002` | `MEASURED` (2026-11-10, PSP-3000, boot 173, `979c6a1dd`; 9 records; single launch, not in the campaign queue; the earlier revision's 2026-10-15 `b5d6fc5b` run was captured only) | FPL creation with block size 0 and with a 0x7fffffff-byte block, each deleted when its create returned a pool; a refused create gives a PASS delete cell with out0 0 and no delete call; VPL allocation: up to 64 allocations; out1 records whether a refusal occurred; every block freed and the VPL deleted. The NULL option pointers of the pool creates are the optional argument. |
@@ -6821,7 +6822,7 @@ not expected PSP values.
 | `hle-net-args` | `PSP-HLE-NET-ARGS-001` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 495, game context, `0b1f13fec51a`; 25 records and the done record, all PASS, acceptance-eligible) | Built #6094 case 230: `sceNetEtherStrton` and `sceNetEtherNtostr` with made-up addresses, and Init, AddHandler, DelHandler and Term of `sceNetAdhocctl` in the wrong and the right order. No connect, scan or socket call is linked. Game context. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `hle-user-misc` | `PSP-HLE-USER-MISC-001` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 436, `1c031aa9cda5`; 5 records and the done record) | #6094, case 231: how many bytes `sceOpenPSIDGetOpenPSID` writes (never its bytes), the return of `sceKernelPrintf`, the libc clocks, and a rename in a Memory Stick folder of its own. Game context. |
 | `hle-utility-args` | `PSP-HLE-UTILITY-ARGS-001` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 501, game context, `0b1f13fec51a`; 13 records and the done record, all PASS, acceptance-eligible) | Built #6094 case 232: six dialogs with nothing started, then InitStart with sizes that none accepts. No dialog should open; if one does, it is given up to 300 vblanks to finish and nothing more is measured; if it stays open, the program stays parked. Game context. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
-| `hle-impose-language` | `PSP-HLE-IMPOSE-LANG-001` | `NOT_RUN` | Case 233 needs the pinned PSPSDK for `pspimpose.h`. #6094: `sceImposeSetLanguageMode`, with the first language and button put back after every cell. Run only with the console owner's yes. No hardware result is claimed. Game context. |
+| `hle-impose-language` | `PSP-HLE-IMPOSE-LANG-001` | `NOT_RUN` | The owner ruled out case 233 because the PSP keeps the HOME menu language and button settings changed by `sceImposeSetLanguageMode` (#6094). |
 | `hle-utility-busy` | `PSP-HLE-UTILITY-BUSY-001` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 493, game context, `0b1f13fec51a`; 25 records and the done record, all PASS, acceptance-eligible) | Built #6094 case 234: what the other five dialogs answer while a savedata dialog is active and after it. The active one is `hle-savedata-getsize`'s for a missing save, which shows nothing; the others get only a size that none accepts. Game context. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `hle-libc-pointers` | `PSP-HLE-LIBC-PTR-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 451, XMB context, `ff69de1c469a`; 4 records and the done record, acceptance-eligible) | #6094, case 236: whether `sceKernelLibcTime`, `sceKernelLibcGettimeofday` and `sceKernelGetModuleIdByAddress` take an uncached or a kernel address of the probe's own memory. |
 | `hle-async-pools` | `PSP-HLE-ASYNC-POOLS-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 453, XMB context, `5b7d53ad7214`; 25 records and the done record, all PASS, acceptance-eligible) | Built case 291. #5868: what `sceIoWaitAsync`, `sceIoPollAsync`, `sceIoGetAsyncStat` and `sceIoWaitAsyncCB` answer after the result of a read on `flash0:` was collected, and what the descriptor allows before that. #2397: where fixed and variable pools place their blocks, in which order they give freed ones out, and what they answer to bad frees and to a request that never fits. No hardware result is claimed. Menu or game context. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
@@ -6865,7 +6866,7 @@ not expected PSP values.
 | `vfpu-prefix-forms` | `PSP-VFPU-PREFIX-002` | `MEASURED` (2026-12-27, PSP-3000) | #326: 69 VFPU forms that `vfpu-prefix-state` left out (sorts, butterflies, averages, conversions, colour packing, the random unit, cross and matrix products, conditional moves), each under eight `vpfxs`, eight `vpfxt` and eight `vpfxd` or combined cells. Case 293, 488 records and the done record. |
 | `vfpu-prefix-widths` | `PSP-VFPU-PREFIX-003` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 463, `749df4a373fb`) | #326: the cells of `vfpu-prefix-forms` for 66 more words: the pair, triple and matrix widths of the forms of `vfpu-prefix-forms`, the forms that no record had with a prefix (`vsbz.s`, `vlgb.s`, `vdet.t`, `vdet.q`, `vcst`), and `vcrsp.t` and `vqmul.q` written over an operand. Case 298, 467 records and the done record. |
 | `vfpu-prefix-rest` | `PSP-VFPU-PREFIX-004` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 504, XMB context, `66c2337765be`; 379 records and the done record, all PASS, acceptance-eligible) | #326: the prefix cells that "VFPU prefixes pspautotests records" had listed as refused, extended by rule or taken from PPSSPP, and `vsbz.s` and `vlgb.s` over 32 words. Case 303, 379 records and the done record. The rules are under [VFPU prefix forms](#vfpu-prefix-forms). |
-| `mpeg-ycbcr` | `PSP-MPEG-YCBCR-001` | `NOT_RUN` (not registered; captured three times, PSP-3000, firmware 6.6.1: 2026-11-07 boot 145, 2026-11-08 boot 152 and 2026-11-12 boot 202 in the game context; rerun required; the probe prints `test_id=PSP-MPEG-001` and the cell is registered here as `PSP-MPEG-YCBCR-001`) | Each mode begins from a fresh stream, ringbuffer and MPEG context. The capture measured mode 2 (query 128, a 128-byte header after a decode, a CSC of zero pixels), the CSC y and h refusals and the 16-bit CSC output (#302). Mode 3's second decode never returned on boot 145 and again on boot 152 (the first returned 0 and left a 16-byte header over a black 4:2:0 frame); the probe now bounds each mode 2 and 3 decode with a 3 s helper thread and stops making MPEG calls after a block. On boot 202, at `3872796c` with that bound, mode 3's first decode returned 0 and the second again did not return: the bound recorded `0x800201a8`, and the CSC and decode-stop cells were not called. That envelope is not acceptance-eligible either: the probe still prints the earlier `RC` status, its completion contract is unregistered and its module was not proven unloaded. The console powered off during the Nakagawa Link reset that followed it. |
+| `mpeg-ycbcr` | `PSP-MPEG-YCBCR-001` | `NOT_RUN` (not registered; captured three times, PSP-3000, firmware 6.6.1: 2026-11-07 boot 145, 2026-11-08 boot 152 and 2026-11-12 boot 202 in the game context; see `hle-mpeg-ycbcr` for the measured replacement; the probe prints `test_id=PSP-MPEG-001` and the cell is registered here as `PSP-MPEG-YCBCR-001`) | Each mode begins from a fresh stream, ringbuffer and MPEG context. The capture recorded mode 2 (query 128, a 128-byte header after a decode, a CSC of zero pixels), the CSC y and h refusals and the 16-bit CSC output (#302). Mode 3's second decode never returned on boot 145 and again on boot 152 (the first returned 0 and left a 16-byte header over a black 4:2:0 frame); the probe now bounds each mode 2 and 3 decode with a 3 s helper thread and stops making MPEG calls after a block. On boot 202, at `3872796c` with that bound, mode 3's first decode returned 0 and the second again did not return: the bound recorded `0x800201a8`, and the CSC and decode-stop cells were not called. That envelope is not acceptance-eligible either: the probe still prints the earlier `RC` status, its completion contract is unregistered and its module was not proven unloaded. The console powered off during the Nakagawa Link reset that followed it. |
 
 ### Proposed HLE probes for #2807
 
@@ -7010,8 +7011,7 @@ An acceptance-eligible run is needed before any of the RUNNING answers is a meas
 
 `hle-utility-netconf-sharing` (case 166, `tests/fixtures/psp_oracle/probe_hle_measure.c`) ran once on 2026-11-13 (UTC) on
 the PSP-3000, boot 211, in the game context (entered from the XMB by one `nkctl --owner-present game-context` soft
-reset, the owner at the console), built from `e8b9b0cd5`, a descendant of this tree's base whose
-`tests/fixtures/psp_oracle` sources and `tools/psp_oracle/parse_golden.py` are identical to this tree's. Firmware: system
+reset, the owner at the console), built from `e8b9b0cd5`. Firmware: system
 software 6.61 (operator-declared); PSPLink `pspver` 0x06060110, recorded as 6.6.1 in the game context; custom
 firmware ARK-5 with cIPL, version 5.2.0 (operator-declared, not read by a tool); PSPLink built from
 `pspdev/psplinkusb` `7a0035d9`. The envelope is not acceptance-eligible: the loaded module was not proven unloaded
@@ -7904,7 +7904,7 @@ Four `ge-sync-ids` launches, each preceded by `transport-write`, ran on the proj
 blocking cells were recorded as `TIMEOUT`), then `66940d76`, which records that outcome as data (`out1` = 0, the
 call had not returned within 200 ms), twice on boot 86: first with `pspver` 6.6.1 (not eligible: the runner's
 checkout was not at the source commit) and then with `pspver` 6.6.0, the acceptance-eligible launch the
-measured index cites. The runtime (`src/rt/hle.c`, #1374) follows the cells that agree in every launch and the
+measured index cites. The runtime (`src/rt/hle_ge.c`, #1374) follows the cells that agree in every launch and the
 GE driver's list lifecycle as uofw reconstructs it (`src/kd/ge/ge.c`, MIT). The raw logs stay private.
 
 Agreeing in every launch (measured):
@@ -8084,8 +8084,8 @@ at public commit `e2180970`. A UMD was inserted; `sceUmdCheckMedium` returned 1
 and `sceUmdGetDriveStat` returned `0x32` both before and after the calls. Every
 successful open or directory open returned descriptor 3 and its matching close
 returned 0. The probe did not activate the UMD or perform any read, write, seek,
-ioctl, devctl, or getstat through a raw descriptor; those semantics remain
-unmeasured.
+ioctl, devctl, or getstat through a raw descriptor. `PSP-IO-EOF-002` measured raw `umd0:`
+reads and seeks at the end of the disc.
 
 | Call | Flags | Result |
 | --- | --- | --- |
@@ -8121,13 +8121,14 @@ The recorded cells are `umd-state-before`, `io-open-0000`, `io-open-0001`,
 Status: CAPTURED, not measured. The source-owned case opens only umd0: with read-only flags.
 It records 64-bit seek results as low then high words, sceIoLseek32 results,
 read counts, the single immediate async poll and its following wait,
-sceIoGetstat, and UMD state before and after. Reads request at most 32,768
-bytes. The only disc bytes emitted are the first eight bytes of designated
-sector-16 reads, plus a whole-buffer-zero flag; no checksum or other payload is
+sceIoGetstat, and UMD state before and after. Reads request up to 32,768 sectors
+into a 32 KiB buffer that holds 16 sectors. Do not run this probe.
+The only disc bytes emitted are the first
+eight bytes of designated sector-16 reads, plus a whole-buffer-zero flag; no checksum or other payload is
 recorded. The async request is waited before the descriptor closes. The host
 fixture uses a synthetic byte-addressed disc and is not hardware evidence.
 
-Two incomplete hardware captures are now recorded. The first, from local
+The [campaign table](#pending-psp-3000-measurement-campaign) lists three incomplete attempts. The first, from local
 source commit 6a9a39aa on 2026-10-17, emitted 31 result records through
 size-4096-read, then stopped at the combined size-32768-read progress marker.
 It reached the 360-second host case timeout without umdraw-done; the runner
@@ -8135,23 +8136,23 @@ could not verify module unload or the host0 round-trip.
 
 The second, from local source commit 97ccbf87 on 2026-10-18 after an
 owner-confirmed power-cycle, passed the transport-write preflight and recorded
-all raw-read results through 4096 bytes. The updated probe emitted separate
+all raw-read results through the size-4096 cell. The updated probe emitted separate
 size-32768-seek and size-32768-read markers. Its last host0 write was 27.2
-seconds after launch; no 32 KiB result or umdraw-done arrived within the
+seconds after launch; no size-32768 result or umdraw-done arrived within the
 900-second host case timeout. The runner stopped with HOST0_ROUNDTRIP_FAILED.
 PSPLink was absent from usbipd list during recovery, later ver retries failed,
 and module unload was not verified.
 
 The 900-second event is a host-harness timeout followed by transport loss. It
 does not establish the PSP sceIoRead return semantics or distinguish a PSP call
-hang from a USBHostFS/PSPLink loss. No raw UMD read or seek semantics are
-measured. The former runner required a physical power-cycle before another
+hang from a USBHostFS/PSPLink loss. These captures do not qualify as measurements.
+The former runner required a fresh physical power-cycle before another
 launch. Under the device-state attestation route, keep the same-boot refusal;
 resume only after the controller has recovered and requalified PSPLink on a
 newer boot. Physical intervention remains for a hard kernel hang, a dead cable
 or PC, an inert boot, or low battery.
 
-A third bounded run on 2026-10-18, from a local probe variant whose size cells
+A separate run on 2026-10-18, from a local probe variant whose size cells
 stopped at 24,576 units, emitted every remaining record through umdraw-done,
 but the session lost its host0 round-trip afterwards, so teardown is unproven
 and the capture is not acceptance-qualified either. Read together, the
@@ -8172,10 +8173,9 @@ captured cells show what the console counts:
   its wait 0 with result 2048. sceIoGetstat on umd0: returned 0x80020325. The
   read-only open (flags 1) seeks the same way.
 
-Do not relaunch this case as written: its size cells must first be expressed
-in sectors, at most 16 for the 32 KiB buffer. The runtime's UMD block device
-(sceIoRead, sceIoLseek and sceIoLseek32 on umd0:, umd1: and umd:) follows these
-captured cells. Its asynchronous reads and seeks (sceIoReadAsync, sceIoLseekAsync,
+The runtime's UMD block device (`sceIoRead`, `sceIoLseek` and `sceIoLseek32` on
+`umd0:`, `umd1:` and `umd:`) follows these captured cells.
+Its asynchronous reads and seeks (sceIoReadAsync, sceIoLseekAsync,
 sceIoLseek32Async, sceIoCloseAsync and the poll, wait and status calls) go through
 the runtime's asynchronous request queue and complete through the same sector
 calls, matching the captured async cells: submission returns 0, an immediate poll
@@ -8184,10 +8184,10 @@ request is pending is refused as busy, as for files. The completion delay is the
 queue's synthetic two-import policy, not a measured interval. The device's
 refusals (a zero count, a destination that cannot hold the sectors) are the
 request's result rather than the submission's, as the I/O manager hands the
-request to its worker before the device read runs; no cell captures them. It keeps a named boundary for a read that crosses the last sector,
-for sceIoOpenAsync, sceIoWriteAsync and sceIoIoctlAsync on the device, and it
-refuses every position past the last sector: the edge between the last sector
-and 0x7fffffff is inferred from SEEK_END, not captured.
+request to its worker before the device read runs; no cell captures them. `sceIoOpenAsync`
+uses the same queue. `sceIoWriteAsync` and `sceIoIoctlAsync` keep a named boundary.
+As measured in `PSP-IO-EOF-002`, a read of two sectors from the last returns one.
+The next read returns `0x80210002`. Seeks past the last sector are refused.
 
 Captured result-record IDs:
 
@@ -8252,11 +8252,10 @@ copies stayed on host0.
 It starts with the host0 `transport-write` preflight and excludes `delay-zero`.
 Queue membership does not indicate measurement status. See the
 [measured cells](#measured-to-date-index--exact-cells-only-do-not-generalize).
-The runner launches one PRX per boot, performs a PSPLink soft reset
-between completed cases, validates the
-whole private plan in offline dry-run mode, and checkpoints each case. A timed
-out or incomplete launch stops the queue. The checkpoint records the boot
-number qualified for the interrupted case. Resume requires a fresh,
+The runner validates the private plan offline in dry-run mode. It checkpoints
+each case and performs a PSPLink soft reset before each case after the first.
+An incomplete launch, failed teardown or PSPLink exception stops the queue.
+When the runner requires a newer boot, resume needs a fresh,
 same-session device-state record with a strictly newer boot number, a successful
 PSPLink qualification, a current timestamp, and a healthy watchdog on that
 boot. Here `healthy` means the watchdog is running without disabled, crashed,
@@ -8264,15 +8263,15 @@ exhausted, or low-battery flags; the independent 600-second healthy-uptime
 milestone is also recorded. The former `--confirm-power-cycle` override is removed because a manual
 confirmation does not identify the boot that ran the case. A missing, stale,
 wrong-session, unqualified, or same/older-boot record keeps the campaign
-stopped. A stop before a launch, such as a transport start failure, keeps the
+stopped. A transport start failure keeps the
 checkpoint at the same case and does not require a newer boot.
 
 ## 1. The gap this closes
 
-With no pair of strict v2 hardware inputs, `tools/verify_gates.py` reports:
+With neither `--psp-hardware-trace` nor `--local-cosim-trace`, `tools/verify_gates.py` reports:
 
 ```text
-NOT_RUN: set both PSP_HARDWARE_TRACE and LOCAL_COSIM_TRACE
+NOT_RUN: optional gate; set both PSP_HARDWARE_TRACE and LOCAL_COSIM_TRACE to run it
 ```
 
 The codegen and microtest comparisons still accept legacy v1 traces, and the verifier reports
@@ -8360,14 +8359,10 @@ its oracle at hardware turns the microtest gate into a real gate.
 Where "PPSSPP does X" is explicitly not proof: #1 callbacks, #2 mutex/LwMutex, #13 semaphore
 waiter cancellation, #14 async I/O, #16 FPL/thread-stack lifetime, #64 VBLANK sub-interrupts, #88
 interrupt pending state. Bespoke per probe, but it is where the unanswered questions live.
-Measured-index carve-outs (these cells need no new probe): #2 mutex context
-expectations are now implemented against (dedicated handlers in `src/rt/hle.c`;
-see the intr-conformance snapshot), and display-mask/vcount coalescing is
-HARDWARE_MEASURED per the index above. The loops remain for the unmeasured
-remainder — VBLANK sub-interrupts beyond the masked-window cells, async I/O,
-FPL/thread-stack lifetime, and the interrupt-controller registers stay NOT_MEASURED until
-a probe measures them. The Cause.IP line and its pending state while interrupts are
-suspended are measured (`PSP-INTR-CAUSE-001`).
+The [measured index](#measured-to-date-index--exact-cells-only-do-not-generalize) covers the mutex
+interrupt-context cells (`src/rt/hle_kernel_sync.c`), display-mask and VCOUNT coalescing, VBLANK
+sub-interrupt order, async I/O, pool and stack cases, and Cause.IP while interrupts are suspended.
+Use new probes for cells outside those measurements.
 
 ## 5. Device choice: PSP vs PS Vita
 
@@ -8414,9 +8409,8 @@ hardware truth would produce something that looks like tier-1 evidence and is no
 Requires a PSP that can run PSPLink homebrew (1000/2000/3000 use **mini-USB Type B**; the Go uses a
 proprietary connector), a **Memory Stick PRO Duo**, a data-capable cable, and mains power.
 
-1. **Device** — the measured cells above were taken on a PSP running the ARK custom firmware
-   (version 5.1.0; "ARK-4" elsewhere in this document is the upstream project name). Do not cite a
-   measurement against a setup you did not run it on.
+1. **Device** — use the firmware and launch context recorded with each measurement. Runs above
+   include ARK-5 5.1.0 and 5.2.0. Do not cite a measurement against a setup you did not run it on.
 2. **PSPLink** — extract the psplinkusb release to `ms0:/PSP/GAME`.
 3. **Windows driver** — with PSPLink running and USB connected, use Zadig: *Options → List All
    Devices*, select **`"PSP" type B`**, install the **`libusb-win32`** driver.
@@ -8661,12 +8655,8 @@ loop; route those to the batch path.
 | Any trace of the **retail game** on hardware | Game-derived. Private, permanently. |
 | Frame or memory dumps from the retail title | Game-derived. Private, permanently. |
 
-This is the strategic argument for the whole plan. A pre-republication tracker
-item, historically numbered #35, was blocked on obtaining oracle evidence
-without redistributing proprietary inputs. **Hardware microtests authored here are the
-only oracle path identified so far that is committable**, and therefore the only one that could
-ever run in public CI. Loops A and B stay entirely on the committable side; Loop C does too, as
-long as probes are homebrew rather than instrumentation of the shipped title.
+The probes in all three loops can be published when they use homebrew inputs. Public tests can
+also check results from [public PSP recordings](#public-psp-recordings).
 
 ## 11. Limits and anti-patterns
 

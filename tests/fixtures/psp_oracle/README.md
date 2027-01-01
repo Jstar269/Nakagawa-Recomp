@@ -1,27 +1,27 @@
 # Source-owned PSP oracle probes
 
-This directory contains source-owned PSPDEV/PSPLink fixtures. They are
-synthetic and independent of the HST executable, retail assets, firmware
-files, keys, and private traces.
+This directory contains source-owned PSPDEV/PSPLink fixtures. Some cases
+require private inputs, such as a disc, a staged audio stream or a font library.
+Those inputs and the raw captures stay local.
 
 The fixture prints the versioned `NAKAGAWA_PSP_META` and
 `NAKAGAWA_PSP_TEST` records defined in
 [`tools/psp_oracle/protocol.py`](../../../tools/psp_oracle/protocol.py). Every
-campaign case also writes each line to its own host0 log through one durable
-writer (`probe_emit_durable()`: append, then close). The log is named as
+campaign case also writes its records to its own host0 log. In `probe.c`,
+`probe_emit_durable()` appends each line and closes the file. The log is named as
 `_campaign_host0_log_path` in `tools/psp_oracle/run_psplink.py` expects: the
 case id with `-` turned into `_` and a `dma_` prefix turned into `dmac_`, plus
-`_log.txt` (for example `host0:/smoke_log.txt`). The campaign runner reads that
-log; PSPLink stdout is a secondary copy. Before a
-call that could hang or fault the console, a probe also writes a
+`_log.txt` (for example `host0:/smoke_log.txt`). Single-size DMA cases share
+`dmac_size_matrix_cell_log.txt`. The campaign runner reads that
+log. PSPLink stdout is a secondary copy. Some probes mark a risky
+call with a
 `NAKAGAWA_PSP_STEP schema=1 case_id=<id> step=<name>` progress marker
 (`probe_step()`), appended to the host0 log and closed before the call runs,
 so a launch that never returns still names its last step. The parser collects
 step markers (`ParsedOutput.steps`, `last_step`) and never counts them as
-records. A probe never waits without a bound: GE waits poll the non-blocking
-sync peek against a deadline, kernel waits carry timeouts, and exhaustion loops
-stop at a documented cap; a bound that expires is recorded as a `TIMEOUT`
-outcome with the last observed state. The
+records. GE idle waits poll the non-blocking sync peek against a deadline.
+Some kernel waits have no timeout, including the thread-delete follow-up's
+semaphore waits. A runner timeout alone cannot tell which call stalled. The
 default `CASE=smoke` build emits `PSP-SMOKE-001`; kernel sessions build one
 case per launch with `CASE=callback-notify-check`, `CASE=wait-cancel`,
 `CASE=thread-lifecycle`, `CASE=thread-delete-lifecycle`,
@@ -76,7 +76,7 @@ outside the module, device paths and record lines with a reviewed build (`probe_
 [`manifest.json`](../../../tools/psp_oracle/manifest.json)). `run_psplink.py` does this for every campaign
 PRX before it connects to the PSP and refuses the whole campaign when one differs, is cut short, was
 built from another commit or names none. Its report names each case's result under `probe_inspections`:
-`MATCHED`, or `NOT_RUN` for a case with no reviewed build yet, which loads as before.
+`MATCHED`, `REFUSED`, or `NOT_RUN` for a case with no reviewed build yet.
 
 To add a case, or after a change that is meant to alter one, build it, record it and read the
 difference before committing it:
@@ -106,8 +106,8 @@ The PSP writes a fixed 64-byte pattern (byte `i` =
 `host0:/nakagawa_transport_write.bin`, reads it back, and reports FNV-1a,
 written/read-back sizes, a self-match flag, and the CPU clock in MHz
 (`scePowerGetCpuClockFrequencyInt`). The host independently regenerates the
-pattern and compares bytes and SHA-256. Only that one path is touched; the
-host removes it after verification. `status=PASS` means the PSP-side
+pattern and compares bytes and SHA-256. The host removes the pattern file
+after verification. `status=PASS` means the PSP-side
 write/read-back matched; file acceptance additionally requires the host-side
 byte/SHA comparison.
 
@@ -128,17 +128,17 @@ waited on and deleted so the launch leaks nothing in-process.
 
 An earlier invalid-tail probe's compiled-in user-end assumption
 (`0x0A000000`) was rejected by the firmware on 64 MiB units (partition 2
-allocates there), so that historical shape skipped by design. This case scans
-partition-2 fixed-address allocatability upward from the old assumption in
-64 KiB steps (32 attempts), freeing every success immediately, and emits the
-highest provable base plus the first failure. Thread-free and write-free;
+allocates there), so that historical shape skipped by design. This case tries
+a 256-byte partition-2 allocation at each of `0x0b740000`, `0x0b780000`,
+`0x0b7c0000` and `0x0b7e0000`, freeing each success immediately. It reports
+the highest successful base and the first failure. Thread-free and write-free;
 failures are ordinary error codes. It settles no DMA semantics. The current
 bounded Tier S/B cells are described below.
 Display-wait sessions use `CASE=display-wait-late`,
 `CASE=display-wait-priority`, or `CASE=display-vblank-window`. Plain-mutex
 sessions use one of the four `CASE=mutex-*` cases described below.
 
-The thread-delete follow-up is a bounded two-control probe for the
+The thread-delete follow-up is a two-control probe for the
 second-order `sceKernelWaitThreadEnd` discrepancy: semaphore handshakes prove
 both joiners entered and completed the inner wait on a terminate-deleted
 target, one returns the error-shaped inner result and the other explicitly
@@ -148,25 +148,21 @@ outer wait. The explicit sibling uses the same synchronization but calls
 The PSP-3001/6.61-ARK controls establish that signed-negative status values
 (`0x800201a8`, `0x800201ac`, and ordinary `-17`) normalize to `0x800200d2` on
 the measured non-delete exit paths, while ordinary positive values propagate
-unchanged. `ExitDeleteThread` is deliberately outside this measurement. The
-raw hardware stream remains local until its current-session model/firmware
-metadata is confirmed.
+unchanged. `ExitDeleteThread` is deliberately outside this measurement. Raw captures stay private.
 
-The bounded `thread-delete-boundary` case passes
+The `thread-delete-boundary` case passes
 `SCE_KERNEL_ERROR_WAIT_TIMEOUT` (`0x800201a8`) through explicit
 `sceKernelExitThread`, then uses the existing ordinary `-17` control. It is
 intentionally limited to those two boundary values; it is not an error-code
 matrix.
 
-All records contain only scalar arithmetic and API results; pointers and raw
-memory are never treated as stable evidence.
+These thread cases record scalar results. Pointer values are not stable evidence.
 
 ## Display-wait cases (issue 70)
 
-Three cases answer what a PSP display wait actually does, because
-`docs/PSP_INTR_WAITS_MATRIX.md` recorded the normal-context rows for both NIDs
-as `hardware = unknown / WOULD_BLOCK control`: only the error cells had ever been
-measured. Each is bounded by both an elapsed-system-time test and an iteration
+Three cases measure normal-context display waits. See the
+[results](../../../docs/PSP_INTR_WAITS_MATRIX.md#what-the-evidence-establishes).
+Spins use both an elapsed-system-time test and an iteration
 cap, so a stopped clock yields a finite record rather than a hang, and none of
 them touches game content or firmware state.
 
@@ -250,10 +246,10 @@ address, and `out17`/`out18` source/destination block UIDs. Before every call,
 the probe initializes both owned blocks and writes back then invalidates both
 full block ranges. After the call it invalidates both full block ranges before
 inspection. Each completed API/size record is appended to host0 and its file
-is closed before the next cell. A PASS record
-requires every trial to return zero, copy the complete requested prefix, leave
-the requested tail and all source/destination redzones unchanged, and emit all
-16 matrix records in full-matrix mode. `dma-size-matrix-cell` emits the two
+is closed before the next cell. A PASS record requires every trial of that
+cell to return zero, copy the complete requested prefix and leave the source
+and redzones unchanged. A complete full-matrix stream has 16 records.
+`dma-size-matrix-cell` emits the two
 API records for exactly one selected size and is used for incremental hardware
 sessions. It also takes `0x200000`, `0x400000` and `0x800000` (2, 4 and 8 MiB),
 which the full matrix leaves out: #303's large transfers, which the maintainer's
@@ -395,7 +391,7 @@ in accumulated VCOUNT. It was run on 2026-10-15 on commit `e45e667b` (firmware
 `CASE=display-ge-mask` asks whether the GE keeps executing while CPU interrupts
 are masked, and is deliberately stall-gated so that "the GE simply finished
 before the mask opened" cannot produce a false positive. A list of 16 chained
-block transfers (512x32 px at 4 bpp, 1 MiB total) is enqueued **already stalled
+block transfers (512x32 px at 4 bytes per pixel, 1 MiB total) is enqueued **already stalled
 at its first word**; the destination is proven still at its sentinel; only then
 are interrupts suspended and the stall released. Every destination read goes
 through the uncached VRAM mirror, so a stale CPU cache line cannot be misread as
@@ -415,8 +411,8 @@ hardware domain.
 
 ## Plain-mutex cases
 
-Four cases isolate the unresolved plain-Mutex cells left open by PR #52. The
-mutex syscalls are absent from the installed PSPSDK headers, so
+Four cases measure plain mutexes ([results](../../../docs/HARDWARE_ORACLE.md#measured-to-date-index--exact-cells-only-do-not-generalize)).
+For the user-mode imports,
 `mutex_imports.S` declares a complete `ThreadManForUser` import block (both the
 custom mutex NIDs and every `ThreadManForUser` function referenced by the probe
 and PSPSDK CRT) so that the library's stubs remain contiguous in `.sceStub.text`.
@@ -517,7 +513,7 @@ library and its NIDs. A rejected ELF is deleted, so a later `make` cannot
 package it. Use the user library that exports the same NIDs (for example
 `sceDisplay`, not `sceDisplay_driver`), and never link a PSPSDK `*_kernel*` or
 `*_driver` archive into a probe. The gate can also be run by hand on a PRX:
-`python3 tools/psp_oracle/user_mode_imports.py build/nakagawa_psp_oracle.prx`.
+`python3 tools/psp_oracle/user_mode_imports.py tests/fixtures/psp_oracle/build/nakagawa_psp_oracle.prx`.
 
 ## Bounded follow-up probes
 
@@ -634,9 +630,10 @@ records whether it did. A source test in `tools/test_psp_oracle.py` refuses
 any path that returns between `sceGuInit` or `sceGeSetCallback` and that
 teardown.
 
-## Pending PSP-3000 campaign
+## PSP-3000 campaign
 
-The cases below are synthetic probes. A case's hardware status is `NOT_RUN` until a run is cited; a complete parser only proves that the record stream is
+See the [campaign table](../../../docs/HARDWARE_ORACLE.md#pending-psp-3000-measurement-campaign)
+for hardware status. A complete parser only proves that the record stream is
 complete and well formed. It does not decide which PSP return values or
 ordering semantics are correct. `llsc-link`, `vfpu-compare` and `fpu-cc` were measured on a
 PSP-3000 on 2026-10-15 (build `e45e667b`); the
@@ -664,7 +661,7 @@ publishes their words.
 | `registry-readonly` | `PSP-REGISTRY-001` | Read-only registry/category enumeration under `/CONFIG`, key names/types/sizes, modeled setting values only, and unknown-category/key, small-buffer, and handle-exhaustion results (`registry-errors`; at most 256 opens, `out6` says whether an open failed first), then the forged-handle call last (`registry-bad-handle`). |
 | `llsc-link` | `PSP-LLSC-001` | A plain `ll`/`sc` pair (control), a second `sc` after a successful `sc` with no new `ll`, and an `sc` to an address other than the one `ll` linked. Each record carries the `sc` result, the word `ll` loaded, both words after the cell, and the project's model words. Measured: every `sc` reported 1 and stored, matching the model. |
 | `kernel-misc` | `PSP-KERNEL-MISC-001` | Wide system-clock conversion, default controller mode, thread/global profiler returns, basic VTimer behavior, display calls, battery-icon status, and UMD-popup return values. |
-| `sysclock-null` | `PSP-KERNEL-SYSCLOCK-001` | Built case 195 in `probe.c`. #3429: `sceKernelSysClock2USec` and `sceKernelSysClock2USecWide` with valid outputs over clocks of 1234567890 us, 2^32 us, bit 63 set and all ones, with the outputs aliasing the input clock words, then one NULL output at a time, each after a step marker and after every valid-pointer cell. Each output is preset to `0xA5A5A5A5`. Twelve cells and the done record. POWER RISK in the four NULL cells: one launch per boot, in a game context; if a NULL cell does not return (the step marker names it), the owner power-cycles the console and nothing is retried on that boot. No manifest row yet. |
+| `sysclock-null` | `PSP-KERNEL-SYSCLOCK-001` | Built case 195 in `probe.c`. #3429: `sceKernelSysClock2USec` and `sceKernelSysClock2USecWide` with valid outputs over clocks of 1234567890 us, 2^32 us, bit 63 set and all ones, with the outputs aliasing the input clock words, then one NULL output at a time, each after a step marker and after every valid-pointer cell. Each output is preset to `0xA5A5A5A5`. Twelve cells and the done record. POWER RISK in the four NULL cells: one launch per boot, in a game context; if a NULL cell does not return (the step marker names it), the owner power-cycles the console and nothing is retried on that boot. The one-NULL-output results are recorded in [#3429](https://github.com/Jstar269/Nakagawa-Recomp/issues/3429). There is no manifest row. |
 | `sysclock-more` | `PSP-KERNEL-SYSCLOCK-002` | Built case 214 in `probe.c`. #3429: the two `sysclock-null` calls with a NULL seconds output at 0, 1, 999999, 1000000 and 0xffffffff us, and with a NULL microseconds output at those, 2^32, 0x8000000000000001 and all ones, in both forms. **MEASURED** on 2026-12-01 (PSP-3000 / 6.61, boot 290, game context; built from `fac96bf41`, where it was case 196; PRX sha256 `7ac5a391a46e8cb51007c431610fd4fbf9996570a12448497eab4e66ed068401`): all 26 cells return 0. With the seconds output NULL, the microseconds output gets the clock's low word; with the microseconds output NULL, the seconds output gets clock / 1000000, unsigned and cut to 32 bits. No manifest row yet. |
 | `sysclock-risk` | `PSP-KERNEL-SYSCLOCK-002` | **WARNING: HANGS THE PSP. Never run it by default or as part of a group.** Built case 237 in `probe.c`, only with `SYSCLOCK_RISK_HANGS_PSP=1`; the campaign runner and the oracle matrix refuse to schedule it. #3429: a NULL seconds output at 2^32, 0x8000000000000001 and all ones in both forms, then both outputs NULL, then a NULL clock pointer, each after a step marker. **CAPTURED**, incomplete, on 2026-12-01 (PSP-3000 / 6.61, boot 292, game context; built from `fac96bf41`, where it was case 197; PRX sha256 `7d2e40ff87505500e5601e015ffda9a8fca57fd4b614a2974848f0fa5a208eb9`): the six NULL-seconds cells return 0 and write the clock's low word (0, 1 and 0xffffffff) to the microseconds output. `ptr-both-null`, `sceKernelSysClock2USec(&clock, NULL, NULL)`, never returned; the Nakagawa Link watchdog reset the console. `wide-both-null` and `ptr-null-clock` have not run. No manifest row yet. |
 | `ms-free` | `PSP-MS-FREE-001` | Built case 238 in `probe.c`. #3363, read-only: `sceIoDevctl` 0x02425818 (size and free space) on `ms0:` and `fatms0:`, and 0x02025806 (stick inserted) on `mscmhc0:`. **MEASURED** on 2026-12-01 (PSP-3000 / 6.61, boot 288, game context, one 128 GB card; built from `fac96bf41`, where it was case 198; PRX sha256 `f7a46f880e817c37275edf6e8d6f1a2cc9e323d57c6b039e5e203072f6036f48`): both devices return 0 with the same words, the card's real geometry (1952880 clusters, 512-byte sectors, 128 sectors per cluster) and no clamp to 2 or 4 GiB; the inserted query returns 0 and writes 1. A card of 2 GB or less is not measured. No manifest row yet. |
@@ -673,7 +670,7 @@ publishes their words.
 | `vfpu-transcendental-corpus` | `PSP-VFPU-TRANSCENDENTAL-001` | Raw result words for vsin, vcos, vexp2, vlog2, vrsq, vrcp, vsqrt, vasin, vnrcp, vnsin, and vrexp2 over 63 deterministic input words per operation. The VASIN special table substitutes three in-domain words for its already measured edge inputs. Records use 8-word chunks (7 words in each final chunk): 88 data records plus one completion record; the parser checks format only. `MEASURED` on 2026-10-15 (`22b027f6`). |
 | `registry-font` | `PSP-REGISTRY-002` | Read-only walk of `/DATA/FONT` (with `PROPERTY/INFO<n>`) and `/SYSPROFILE/RESOLUTION`: whether the registry handle lists the root (`font-category-0000`), then every key's name, type, size, value and enumeration order (`font-category-*`, `font-key-*`), and `font-registry-done` with the record, open and refusal counts. **CAPTURED** on 2026-11-10 (PSP-3000, boot 174, `979c6a1dd`; 3 records, `font-category-0000` FAIL, not acceptance-eligible): `sceRegGetKeysNum` on the registry handle returned `0x8008272E`, so no category was opened and no subtree was walked. |
 | `umd-io` | `PSP-UMDIO-001` | Fixed lists of `sceIoOpen` (`PSP_O_RDONLY`, or `PSP_O_RDONLY` with the `0x000f0000` bits a title passes for `umd0:`) and `sceIoDopen` paths: `umd0:`, `umd1:`, `umd:`, `umd0:/`, `umd1:/`, `disc0:` with and without a path, and `msstor0p1:/` (`io-open-*`, `io-dopen-*`, each with its close result), with `sceUmdCheckMedium`/`sceUmdGetDriveStat` before and after (`umd-state-*`). |
-| `umd-raw-read` | `PSP-UMDRAW-001` | Read-only raw UMD seeks and reads: 64-bit and 32-bit offsets, position advance, byte/sector-16 comparison, fixed read sizes through 32,768 bytes, unaligned and far-past-end reads, one async read/poll/wait, and getstat. The first eight bytes of designated sector-16 reads are the only disc bytes recorded; wait completes before close. Hardware capture is incomplete at the 32,768-byte cell; no console semantics are measured. |
+| `umd-raw-read` | `PSP-UMDRAW-001` | **Do not run.** Raw UMD seeks and reads. The largest request is 32,768 sectors into a 32 KiB buffer. See the [raw UMD captures](../../../docs/HARDWARE_ORACLE.md#psp-umdraw-001-raw-umd-read-probe). |
 | `hle-vtimer-unit` | `PSP-HLE-VTIMER-002` | One VTimer: start; a `sceKernelGetVTimerTime` and a system-clock reading either side of a bounded 20 ms delay; the VTimer base and Refer base field while running and after stop; stop; delete. Each 64-bit clock is recorded as its low word then its high word. |
 | `hle-vtimer-errors` | `PSP-HLE-VTIMER-003` | Start, stop, and `sceKernelGetVTimerTime` on a deleted UID, then a cleanup delete of that UID after its last use; a live timer created and deleted; up to 64 creates; out1 records whether a refusal occurred; every created timer deleted. The NULL option pointer of `sceKernelCreateVTimer` is the optional argument. |
 | `hle-kernel-pool-bounds` | `PSP-HLE-KERNEL-STATUS-002` | FPL creation with block size 0 and with a 0x7fffffff-byte block, each deleted when its create returned a pool; a refused create gives a PASS delete cell with out0 0 and no delete call; VPL allocation: up to 64 allocations; out1 records whether a refusal occurred; every block freed and the VPL deleted. The NULL option pointers of the pool creates are the optional argument. **MEASURED** on 2026-11-10 (PSP-3000, boot 173, `979c6a1dd`; 9 records, all PASS, acceptance-eligible). |
@@ -682,7 +679,7 @@ publishes their words.
 | `hle-audio-src` | `PSP-HLE-AUDIO-SRC-001` | No-reservation release/output, a 1024-sample/44100-Hz/stereo reservation, second reserve, one silent output block, release after drain and release again; six invalid shapes with immediate release on unexpected success; Output2/SRC reservations in both orders with cleanup. One launch, 18 result records, `MEASURED` on 2026-10-15 (`7fc1641e`); the public NID corpus has no SRC rest-sample query. |
 | `hle-timer-order` | `PSP-HLE-TIMER-ORDER-001` | Same-delay A/B alarms, longer-then-shorter alarms, a nominally equal VTimer/alarm pair, and SetAlarm(0); each callback stores one shared sequence number and system-time low/high words. Waits are bounded and all alarms are canceled; the VTimer is stopped and deleted. Ordering only, no absolute-time claim; one launch, `MEASURED` on 2026-10-15 (`22b027f6`). |
 | `hle-savedata-getsize` | `PSP-HLE-SAVEDATA-GETSIZE-001` | #308: savedata mode 22 for a save that does not exist, under the probe-owned names `NKPROBE01` and `GETSIZE`, driven as a game drives it (GetStatus once a vblank, `Update(1)` while running, ShutdownStart once finished, at most 1200 polls): one secure entry that fits, no entries, one secure entry larger than the Memory Stick, and a NULL `sizeInfo`, last. Each dialog records InitStart's return, the common result word, the bind word, the status sequence and the 15 `sizeInfo` words, preset so that an unwritten word shows. `sceIoGetstat` of the save directory before and after each dialog, and one volatile-memory TryLock and Unlock before the first. A directory that is not absent makes COMPLETE report FAIL, and the host contract refuses the stream. Read-only on the Memory Stick; no dialog UI, no button press. One launch in game context, 10 result records, `MEASURED`. |
-| `hle-savedata-nodata` | `PSP-HLE-SAVEDATA-NODATA-001` | Case 180: savedata modes on a save that is not there, under the probe-owned game name `NKPROBE01`, driven as a game drives it (GetStatus once a vblank, `Update(1)` while VISIBLE, ShutdownStart once at QUIT, at most 1200 polls). State A, no directory (`NODIR`): modes 0, 8, 11, 12, 15, 16, 19, 20, 21, 9 and 22 (the GETSIZE control). State B, `ms0:/PSP/SAVEDATA/NKPROBE01NOSFO`, which the probe makes with one 16-byte `DATA.BIN` of its own and no `PARAM.SFO`: modes 0, 8, 11, 12, 15, 16, 20, 21 and 9, then the probe removes its file and the directory. State C, `NKPROBE01DATA` made by AUTOSAVE (1 KiB of probe pattern bytes, a synthetic 16-byte key, SFO strings `NK probe`, no icons): modes 0, 8, 11, 12, 15, 20 on a file not in the save, then 9; if the directory is still there the probe removes each regular file in it and the directory. Each dialog records InitStart's return, the common result word, the bind word, the status sequence, `sceIoGetstat` of the save directory before and after, and the mode's output words (dataSize and the read buffer, the SIZES blocks, the LIST `idList` entries, the FILES counts and entries, the GETSIZE `sizeInfo`), each preset so that a word left untouched shows. Last, LOAD (mode 2) and DELETE (mode 10) of `NODIR`: these may show a system dialog; owner present to press a button (cross). Each is polled for under 30 s (1790 vblanks); one still VISIBLE at the bound records TIMEOUT and gets one ShutdownStart, and after any TIMEOUT no further savedata call is made (later dialog cells are SKIP). When any `NKPROBE01*` save directory exists at start, every cell is SKIP and nothing on the Memory Stick is touched. Game context only: under the XMB a dialog stays at INIT. One launch, a runner `--timeout` of at least 240 s, 34 result records. **CAPTURED** on 2026-11-10 UTC (PSP-3000, boot 183, game context, `dbb47db4`; 35 records, 34 PASS and 1 SKIP; `nodir-load` stayed VISIBLE to its bound, `nodir-delete` did not run, and the console needed a power cycle; not acceptance-eligible), so no hardware result is claimed. No probe directory was left on the Memory Stick. |
+| `hle-savedata-nodata` | `PSP-HLE-SAVEDATA-NODATA-001` | Case 180: savedata modes on a save that is not there, under the probe-owned game name `NKPROBE01`, driven as a game drives it (GetStatus once a vblank, `Update(1)` while VISIBLE, ShutdownStart once at QUIT, at most 1200 polls). State A, no directory (`NODIR`): modes 0, 8, 11, 12, 15, 16, 19, 20, 21, 9 and 22 (the GETSIZE control). State B, `ms0:/PSP/SAVEDATA/NKPROBE01NOSFO`, which the probe makes with one 16-byte `DATA.BIN` of its own and no `PARAM.SFO`: modes 0, 8, 11, 12, 15, 16, 20, 21 and 9, then the probe removes its file and the directory. State C, `NKPROBE01DATA` made by AUTOSAVE (1 KiB of probe pattern bytes, a synthetic 16-byte key, SFO strings `NK probe`, no icons): modes 0, 8, 11, 12, 15, 20 on a file not in the save, then 9; if the directory is still there the probe removes each regular file in it and the directory. Each dialog records InitStart's return, the common result word, the bind word, the status sequence, `sceIoGetstat` of the save directory before and after, and the mode's output words (dataSize and the read buffer, the SIZES blocks, the LIST `idList` entries, the FILES counts and entries, the GETSIZE `sizeInfo`), each preset so that a word left untouched shows. Last, LOAD (mode 2) and DELETE (mode 10) of `NODIR`: move these modes into their own case before another run. Each is polled for under 30 s (1790 vblanks); one still VISIBLE at the bound records TIMEOUT and gets one ShutdownStart, and after any TIMEOUT no further savedata call is made (later dialog cells are SKIP). When any `NKPROBE01*` save directory exists at start, every cell is SKIP and nothing on the Memory Stick is touched. Game context only: under the XMB a dialog stays at INIT. One launch, a runner `--timeout` of at least 240 s, 34 result records. **CAPTURED** on 2026-11-10 UTC (PSP-3000, boot 183, game context, `dbb47db4`; 35 records, 34 PASS and 1 SKIP; `nodir-load` stayed VISIBLE to its bound, `nodir-delete` did not run, and the console needed a power cycle; not acceptance-eligible), so no hardware result is claimed. No probe directory was left on the Memory Stick. |
 | `hle-io-trunc` | `PSP-HLE-IO-TRUNC-001` | Case 105, built from `probe_hle_measure.c`. #1892: `PSP_O_TRUNC` on one probe-owned Memory Stick file, `ms0:/NKTRUNC.BIN`, refused untouched if it exists: what a truncating open shows through the same descriptor (size, seek, read, a seek-and-write), after a close without a write, and beside a second descriptor; then the file is removed twice. Every word is an observation. Writes and removes only that file. One launch in game context. **MEASURED** on 2026-11-02 (PSP-3000, boot 107, `08934592f`; 9 records, all PASS, acceptance-eligible). |
 | `safe-scalar` | `PSP-SAFE-SCALAR-001` | Case 141, built from `probe_kernel_semantics.c` with its own `Kernel_Library` import block (`kernel_library_tls_imports.S`). #2640: cells the runtime stops at by name or answers from an emulator: `sceRtcCheckValid`, `sceRtcGetDayOfWeek`, `sceRtcGetTime_t` and `sceRtcTickAddYears` on out-of-range dates (every month within 0 to 24), `sceKernelGetThreadmanIdList` for the thread event handler and alarm classes (the count and the slots written, never an identifier), and where `sceKernelCreateTlspl` places a pool without and with attribute `0x4000`, shown by a fresh `0x100` block from each end of the free user memory and by `sceKernelGetTlsAddr` for two threads. No device, dialog, GE or radio call, no file but the host0 log, no handler installed; every address is recorded as a difference from a block the probe allocated. The first TLS row, `tls-fragmentation`, is the total free size minus the largest free block before anything is allocated (0 when the free memory is one run): only then does a fresh block's distance of `0x100` mean "nothing new at that end", and otherwise the `sceKernelGetTlsAddr` distances decide. 49 records and a done record on every path; a row is SKIP when a block, a pool or the second thread was not obtained. One launch. **MEASURED** on 2026-11-17 UTC (PSP-3000, boot 221, XMB context, `86279e852`; 49 records and the done record, all PASS, acceptance-eligible). |
 | `partition-place` | `PSP-KERNEL-PARTITION-001` | Case 200, built from `probe_kernel_semantics.c`. #3908: where `sceKernelAllocPartitionMemory` places a block in the user partition (2) for each type, Low (0), High (1), LowAligned (3) and HighAligned (4), and what the aligned types do with their alignment (the fifth argument): pairs of `0x100` blocks, High sizes `0x101`, `0x1`, `0x1000` and `0x10`, a fifth argument of `0x1000` to Low and High, LowAligned and HighAligned `0x1000` (and `0x1100`) blocks at alignments `0x10` to `0x10000`, a plain block after an aligned one, and the alignments `0`, `3`, `0x60` and `0x1000000`; each address is `sceKernelGetBlockHeadAddr` of a block named `nkpp`, and the free sizes are read at the start and the end. Memory calls only; every block is freed before the next row. 19 records and a done record. One launch. **MEASURED** on 2026-12-08 (PSP-3000, firmware 6.61, boot 303, XMB context, `d40719a76`; 20 records, all PASS). |
@@ -773,11 +770,11 @@ publishes their words.
 | `hle-net-args` | `PSP-HLE-NET-ARGS-001` | Built from `probe_hle_measure.c`. #6094, case 230: `sceNetEtherStrton` and `sceNetEtherNtostr` with made-up addresses, and Init, AddHandler, DelHandler and Term of `sceNetAdhocctl` in the wrong and the right order. No connect, scan or socket call is linked. **MEASURED** on 2026-12-29 UTC (PSP-3000, boot 495, game context, `0b1f13fec51a`; 25 records and the done record, all PASS; acceptance-eligible); the values are in `docs/HARDWARE_ORACLE.md`. Game context. |
 | `hle-user-misc` | `PSP-HLE-USER-MISC-001` | Built from `probe_hle_measure.c`. #6094, case 231: how many bytes `sceOpenPSIDGetOpenPSID` writes (never its bytes), the return of `sceKernelPrintf`, the libc clocks, and a rename in a Memory Stick folder of its own. **MEASURED** on 2026-12-26 UTC (PSP-3000, boot 436, `1c031aa9cda5`; 5 records and the done record, all PASS, acceptance-eligible); the values are in `docs/HARDWARE_ORACLE.md`. Game context. |
 | `hle-utility-args` | `PSP-HLE-UTILITY-ARGS-001` | Built from `probe_hle_measure.c`. #6094, case 232: six dialogs with nothing started, then InitStart with sizes that none accepts. No dialog should open; if one does, it is given up to 300 vblanks to finish and nothing more is measured; if it stays open, the program stays parked. **MEASURED** on 2026-12-29 UTC (PSP-3000, boot 501, game context, `0b1f13fec51a`; 13 records and the done record, all PASS; acceptance-eligible); the values are in `docs/HARDWARE_ORACLE.md`. Game context. |
-| `hle-impose-language` | `PSP-HLE-IMPOSE-LANG-001` | Built from `probe_hle_measure.c`. #6094, case 233: `sceImposeSetLanguageMode`, with the first language and button put back after every cell. Run only with the console owner's yes. **NOT_RUN**; no hardware result is claimed. Game context. |
+| `hle-impose-language` | `PSP-HLE-IMPOSE-LANG-001` | **NOT_RUN**. The owner ruled out case 233 because `sceImposeSetLanguageMode` changes persistent HOME menu settings ([#6094](https://github.com/Jstar269/Nakagawa-Recomp/issues/6094)). |
 | `hle-utility-busy` | `PSP-HLE-UTILITY-BUSY-001` | Built from `probe_hle_measure.c`. #6094, case 234: what the other five dialogs answer while a savedata dialog is active and after it. The active one is `hle-savedata-getsize`'s for a missing save, which shows nothing; the others get only a size that none accepts. **MEASURED** on 2026-12-29 UTC (PSP-3000, boot 493, game context, `0b1f13fec51a`; 25 records and the done record, all PASS; acceptance-eligible); the values are in `docs/HARDWARE_ORACLE.md`. Game context. |
 | `hle-libc-pointers` | `PSP-HLE-LIBC-PTR-001` | Built from `probe_hle_measure.c`. #6094, case 236: whether `sceKernelLibcTime`, `sceKernelLibcGettimeofday` and `sceKernelGetModuleIdByAddress` take an uncached or a kernel address. Every address names the probe's own memory. 4 rows and the done row. **MEASURED** on 2026-12-28 UTC (PSP-3000, boot 451, XMB context, `ff69de1c469a`; 4 rows and the done row, all PASS, acceptance-eligible); the values are in `docs/HARDWARE_ORACLE.md`. |
 | `hle-async-pools` | `PSP-HLE-ASYNC-POOLS-001` | Built case 291 from `probe_hle_measure.c`. #5868: a read of a `flash0:` font, opened read-only, asked about again after its result was collected, in each of the five ways to ask; reads, seeks and closes while a request is uncollected or runs; and `sceIoOpenAsync` and `sceIoCloseAsync`. #2397: fixed and variable pools: strides, option words, the order of freed blocks, header words, the span a pool with holes carves from, bad frees, and calls from an alarm handler. 25 rows and the done row; every call that could wait has a limit of one second. **MEASURED** on 2026-12-28 UTC (PSP-3000, boot 453, XMB context, `5b7d53ad7214`; 25 records and the done record, all PASS; acceptance-eligible); the values are in `docs/HARDWARE_ORACLE.md`. |
-| `hle-adhoc-pdp` | `PSP-HLE-ADHOC-PDP-001` | Built case 207 from `probe_hle_measure.c`. #4740: a lone console's ad hoc PDP sockets: `sceNetAdhocPdpCreate` argument refusals, two sockets on the console's own address, one datagram to that address inside a lone group, and only when it arrives, how many datagrams a receive buffer of a given size holds and which ones (#4859: whether the count is capped), a receive shorter than the datagram, and the send-length limit. Every send and receive is non-blocking; case 204's two bounded workers; a row not reached is `SKIP`. No MAC byte is recorded. Radio: none with the switch off; with it on, a lone group named `NKPDPBUF` and datagrams addressed only to the console itself. NOT_RUN. |
+| `hle-adhoc-pdp` | `PSP-HLE-ADHOC-PDP-001` | Built case 207 from `probe_hle_measure.c`. #4740: a lone console's ad hoc PDP sockets: `sceNetAdhocPdpCreate` argument refusals, two sockets on the console's own address, one datagram to that address inside a lone group, and only when it arrives, how many datagrams a receive buffer of a given size holds and which ones (#4859: whether the count is capped), a receive shorter than the datagram, and the send-length limit. Every send and receive is non-blocking; case 204's two bounded workers; a row not reached is `SKIP`. No MAC byte is recorded. Radio: none with the switch off; with it on, a lone group named `NKPDPBUF` and datagrams addressed only to the console itself. [#4859](https://github.com/Jstar269/Nakagawa-Recomp/issues/4859) reports a 50-datagram limit on a PSP-3000. The manifest still says `NOT_RUN`. |
 | `hle-io-seek` | `PSP-HLE-IO-SEEK-001` | Built case 162 from `probe_hle_measure.c`. #1380 flash0: seeks, sceIoIoctl file commands on ms0: and disc0:, and writes on read-only descriptors. **MEASURED** on 2026-11-08 (PSP-3000, boot 156, `59520eb0`; 30 records, all PASS, acceptance-eligible). |
 | `hle-io-seek-edges` | `PSP-HLE-IO-SEEK-002` | Built case 186 from `probe_hle_measure.c`. #1380 cells `hle-io-seek` left open: flash0: SEEK_CUR (64- and 32-bit) and 64-bit seeks past 0x100000000 and around the high-word boundaries, then on a probe-owned `ms0:/NKIOSK02` file `PSP_O_RDONLY` with `PSP_O_CREAT`, alone and with `PSP_O_TRUNC` or `PSP_O_EXCL`, and `sceIoWriteAsync` on a read-only descriptor with a bounded poll; no disc0: call. **MEASURED** 2026-11-11 (PSP-3000, boot 192, `1a5157e37`, 24 records, acceptance-eligible); see `docs/HARDWARE_ORACLE.md`. |
 | `hle-io-open-cells` | `PSP-HLE-IO-OPEN-001` | Built case 208 from `probe_hle_measure.c`. #2811 cells the two cases above left open, on a probe-owned `ms0:/NKIOSK03` file, also named through `fatms0:`: read-only creates with `PSP_O_APPEND`, `PSP_O_TRUNC` or `PSP_O_EXCL`, truncating opens, seeks past 4 GiB on read-only descriptors, `sceIoIoctl` forms and `sceIoWriteAsync` on a read-only descriptor; the same seeks and async write on a probe-owned `host0:` file; and `flash0:` async seeks and three more fonts, opened read-only. No `flash0:` write, no disc0: call. **MEASURED** 2026-12-22 (PSP-3000, boots 335, 337 and 339, `f9cb9ff68` and `cd8d0a20f`, 83 records, acceptance-eligible); see `docs/HARDWARE_ORACLE.md`. |
@@ -803,7 +800,7 @@ publishes their words.
 | `hle-font-calls` | `PSP-HLE-FONT-CALLS-001` | Built case 250 from `probe_hle_measure.c`. #6094: return values, error codes, allocations, changed bytes and checksums of the eight `sceLibFont` calls, asked of a game's font library (a private input that the operator loads before the launch, in game context). Each group of rows runs in a thread of its own that is ended when it stalls. No call is made on a library that is NULL, finished or not a library, none on a NULL font, and no character or picture is asked of a closed one. No byte of a console font is recorded. **MEASURED** on 2026-12-29 UTC (PSP-3000, boot 499, game context, `0b1f13fec51a`; 74 records and the done record, all PASS; acceptance-eligible); the values are in `docs/HARDWARE_ORACLE.md`. |
 | `hle-font-faults` | `PSP-HLE-FONT-CALLS-002` | **HANGS THE PSP. NEVER RUN IT AGAIN.** Case 251 of `probe_hle_measure.c`, kept for the record of its one run. The source stops compilation with `#error`. #6094: wrong handles and buffers, given to a game's font library. **CAPTURED** on 2026-12-26 (PSP-3000, boot 408, `a5d6c0abb94c`): 25 records, then `sceFontOpenUserMemory` with a font as the library hung the console until a power cycle. That cell and the four behind it are gone from the source. |
 | `hle-nickname-limit` | `PSP-HLE-NICKNAME-001` | Built case 164 from `probe_hle_measure.c`. W-NET-1 (#2197), read-only: the `owner_name` key's return, type and size under `/CONFIG/SYSTEM` (opened only after `/CONFIG` listed it as a directory; no `sceRegGetKeyValue`), then the return of `sceUtilityGetSystemParamString(1, ...)` at buffer lengths 0x10, 0x11, 0x20, 0x21, 0x40, 0x41, 0x80 and 0x81 and a summary row (key size, nickname byte length as a number, success mask, agreement counts). No value bytes are recorded or written. **MEASURED** on 2026-11-08 (PSP-3000, boot 155, `07e58170`; 16 records, all PASS, acceptance-eligible). |
-| `mpeg-ycbcr` | `PSP-MPEG-YCBCR-001` | Modes 2 and 3 are built and now use fresh stream setup per mode. **NOT_RUN**; no new result is claimed. The owner-present rerun on 2026-11-12 (boot 202, game context) again blocked in mode 3's second decode and is not acceptance-eligible (the probe prints the earlier `RC` status). |
+| `mpeg-ycbcr` | `PSP-MPEG-YCBCR-001` | Modes 2 and 3 are built and now use fresh stream setup per mode. This case is unregistered. See `hle-mpeg-ycbcr` (262) for the measured cells. The owner-present rerun on 2026-11-12 (boot 202, game context) again blocked in mode 3's second decode and is not acceptance-eligible (the probe prints the earlier `RC` status). |
 
 ### #1375 entry and NULL-code probes
 
@@ -839,11 +836,12 @@ was acceptance-eligible, and all four fixtures' PSP traces agree with Nakagawa's
 frames were captured as diagnostics. See `docs/HARDWARE_ORACLE.md`, "#1375 and #312
 runs 2026-11-02".
 
-The eight `hle-*` rows are single-launch probes built from `probe_hle_measure.c`, and they are
-not in the campaign queue. `hle-savedata-getsize` needs a runner `--timeout` of at least 120 s and
-game context: under the XMB the savedata utility does not leave INIT. `hle-savedata-nodata` (case 180,
-captured once on 2026-11-10, not measured) needs game context too and a runner `--timeout` of at least 240 s, and its last two cells
-need the owner present to press a button. Five cases ran on a PSP-3000 on 2026-10-15 (build `b5d6fc5b`):
+The first eight HLE probes (97–104) in `probe_hle_measure.c` are outside the campaign queue.
+`hle-savedata-getsize` needs a runner `--timeout` of at least 120 s and game context. Under the XMB
+the savedata utility does not leave INIT. See the
+[`hle-savedata-nodata` capture](../../../docs/HARDWARE_ORACLE.md#psp-hle-savedata-nodata-001-capture-2026-11-10).
+Move LOAD and DELETE into a separate case before rerunning case 180.
+Five cases ran on a PSP-3000 on 2026-10-15 (build `b5d6fc5b`):
 `hle-vtimer-unit`, `hle-vtimer-errors` and `hle-power-float-v0` were measured, and the measured
 index publishes their words; `hle-kernel-pool-bounds` was captured only, and its revised
 form was measured on 2026-11-10 (`979c6a1dd`); `hle-null-out-pointers` did not complete and is retired, never to be scheduled. Cases `hle-audio-src`
@@ -860,8 +858,8 @@ measured, so measure it in the first session and raise `--timeout` for these cas
 is higher (the 2026-10-15 session used a 240 s case timeout). The audio case makes two silent
 blocking SRC calls, at most one 1024-sample stereo block each. Timer waits are bounded by
 250 ms elapsed-time deadlines. The VFPU corpus has no host I/O during its instruction span
-and records 89 result records. `hle-null-out-pointers` passes NULL as a mandatory out pointer.
-Risk high: a NULL mandatory out-pointer may fault in kernel mode; schedule last in a session, after every other case. On 2026-10-15 the stream stopped at the first NULL call's step and the console needed a power cycle, so plan one after this case.
+and records 89 result records. The runner refuses `hle-null-out-pointers`. On 2026-10-15
+the stream stopped at the first NULL call's step and the console needed a power cycle.
 
 The `hle-issues-batch` (106) and `hle-intr-cells` (107) rows are single-launch probes built from
 `probe_hle_issues.c`, outside the campaign queue. They live apart from `probe_hle_measure.c`
@@ -918,15 +916,11 @@ UMD: the Makefile pins its `sceUmdUser` imports to `sceUmdCheckMedium` and
 `sceUmdGetDriveStat`. It opens with read-only flags only, performs no descriptor data
 operations, closes every descriptor, and behaves the same with or without a UMD inserted.
 
-The raw-read case (`umd-raw-read`, also in `umd_io.h`) opens only `umd0:` with
-read-only flags. It reads at most 32,768 bytes per call and records only return values, seek
-words, byte counts, and the first eight bytes of designated sector-16 reads with a zero flag.
-It polls an async read once and waits once before closing. It never writes through or changes
-the UMD descriptor; the host harness uses a synthetic disc and makes no claim about console
-semantics. The 2026-10-17 capture stopped before the 32,768-byte cell returned; behavior remains
-unmeasured. The last marker precedes that cell's seek/read pair, so it does not identify which
-call stopped returning. The current source marks each seek and read separately; it has not been
-rerun. Another launch requires a fresh physical power-cycle.
+Do not run `umd-raw-read` or the fixed campaign queue that includes it. The
+probe in `umd_io.h` opens only `umd0:` with read-only flags. Its 32 KiB buffer
+holds 16 sectors, but it requests up to 32,768 sectors. The host harness
+uses a synthetic byte-addressed disc. See the
+[incomplete captures](../../../docs/HARDWARE_ORACLE.md#psp-umdraw-001-raw-umd-read-probe).
 
 The font-file case (`font-files`, `PSP-FONTFILES-001`, `font_files.h`) is not in
 the campaign queue; it runs only on the maintainer's request. It lists
@@ -1007,19 +1001,19 @@ nothing. The OS releases the sidecar lock when its holder exits, so a crashed
 writer blocks nobody; the sidecar file itself stays and is never deleted.
 Readers take no lock and see either the old file or the new one.
 
-After an interrupted case, the checkpoint records its attested boot number.
-The campaign resumes automatically only when the held session provides a fresh
+After `PHYSICAL_INTERVENTION_REQUIRED`, the checkpoint copies the active case's
+boot number. The campaign resumes only when the held session provides a fresh
 qualified device-state record with a strictly higher boot number. The former
 `--confirm-power-cycle` override is removed; a person's confirmation alone
 cannot identify which boot ran the interrupted case. A missing, stale,
 wrong-session, unqualified, or same/older-boot record fails closed. No automatic
 retry or semantic result is inferred from a host timeout.
 
-The checkpoint never loses its resume position. A stop before the next case is
-launched, such as `TRANSPORT_START_FAILED` or a failed baseline snapshot, leaves
-the checkpoint `IN_PROGRESS` at that case and needs no newer boot. Only a
-launched case without a clean completion, or a failed soft reset, waits for a
-new qualified boot. The checkpoint also records whether
+`TRANSPORT_START_FAILED` or a failed baseline snapshot leaves the checkpoint
+`IN_PROGRESS` at the same case and needs no newer boot. If `exprint` reports
+an exception before case 0 starts, the checkpoint has no interrupted boot
+number and the runner refuses to resume it even on a newer boot.
+The checkpoint also records whether
 the `transport-write` preflight qualified host0; a campaign resumes past the
 preflight only when it did, and an interrupted preflight resumes at
 `transport-write`. Interrupted cases accumulate in `interrupted_cases`, and the
@@ -1031,19 +1025,20 @@ reports `INCOMPLETE` without starting the transport. Each case after the first
 gets its soft reset before launch, in a resumed run too.
 
 The runner waits for each case's host0 log until the probe appends its
-completion marker, which every probe writes after its last record. A slow stream
-keeps the wait open up to the plan's `timeout_seconds` for that case; for example,
+completion marker. A slow stream keeps the wait open up to the plan's
+`timeout_seconds` for that case. For example,
 the registry census writes hundreds of records and a durable step marker before
 each risky call. Once the marker arrives the stream is final, and the runner
 checks the records against their contract. A finished stream that violates its
 contract is torn down normally and its envelope names the protocol failure, so it
-is not mistaken for an unfinished probe. Only a stream without a marker at the
-timeout (or a failed launch) stops the queue. That stop reason gives the record
-count, the time of the last host0 write after launch, and the last step marker.
+is not mistaken for an unfinished probe. A missing marker at timeout or a
+failed launch stops the queue, as does an unverified teardown. The timeout
+report gives the record count, last host0 write time and last step marker.
 
 A host-side exception never crashes the queue. The case ends as `HOST_ERROR`, and
 the report's `host_error` names the exception type, the raising function and the
-message. If the probe was launched, the runner still unloads it and compares S2
+message. Before launch, the queue stops at the same case. For a launched case
+with no recorded result, the runner tries to unload the probe and compares S2
 with S0. A verified-clean teardown records the case as interrupted and keeps the
 checkpoint `IN_PROGRESS` at the next case. Any other outcome stops and needs a
 newer qualified boot record to resume. Verbatim console captures from the
@@ -1080,7 +1075,7 @@ make -C tests/fixtures/psp_oracle clean
 make -C tests/fixtures/psp_oracle CASE=callback-notify-check EBOOT.PBP
 ```
 
-To build the complete DMA matrix without running it:
+To build the DMA concurrency and invalid-tail cases without running them:
 
 ```bash
 for case in dma-concurrency dma-invalid-tail-s0 \
@@ -1094,7 +1089,7 @@ done
 The loop above deliberately overwrites the ignored build output. A hardware
 operator must build, launch, and capture each case before moving to the next;
 do not use the loop as a hardware runner. Start with `dma-concurrency`. Run the
-four invalid-tail cases separately only after confirming the expected PSP
+five invalid-tail cases separately only after confirming the expected PSP
 model/firmware and a working PSPLink reset path.
 
 The expected output is a PRX under the fixture's ignored `build/` directory.
