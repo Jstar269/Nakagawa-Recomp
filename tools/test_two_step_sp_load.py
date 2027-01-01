@@ -1358,21 +1358,56 @@ class StackShapeTests(unittest.TestCase):
         copies = (boundary._addu(_SP, _A1, 0), boundary._ori(_SP, _A1, 0), boundary._addiu(_SP, _A1, 0),
                   alu(0x25, _A1, 0), alu(0x25, _A1, _A1), alu(0x24, _A1, _A1),
                   *(alu(fn, 0, _A1) for fn in (0x00, 0x02, 0x03)))
-        # The last two are no copies: a maximum, and an `ori` of a bit that is set already.
-        rarer = (boundary._i(0x0E, _A1, _SP, 0), alu(0x26, _A1, 0), alu(0x20, 0, _A1), alu(0x23, _A1, 0),
-                 alu(0x2C, _A1, _A1), boundary._ori(_SP, _A1, 0x20))
-        shapes = {}
+
+        def memory(op: int, offset: int, base: int, rt: int = _SP) -> int: return boundary._i(op, base, rt, offset)
+        stored = boundary._sw(_A1, 16, _SP)
+        # The frame walk follows few of these. After the first row (the last two of it are no copies: a maximum,
+        # and an `ori` of a bit that is set already) they name $sp as an operand too, or as their destination in
+        # another field than most, or keep a part of it. Each gives $sp the address in a1 (#6201); the words
+        # before it prepare that.
+        rarer: dict[str, tuple[list[Item], int]] = {
+            "xori": ([], boundary._i(0x0E, _A1, _SP, 0)), "xor zero": ([], alu(0x26, _A1, 0)),
+            "add": ([], alu(0x20, 0, _A1)), "subu zero": ([], alu(0x23, _A1, 0)),
+            "max": ([], alu(0x2C, _A1, _A1)), "ori": ([], boundary._ori(_SP, _A1, 0x20)),
+            "ins 32": ([], 0x7CBDF804), "ins 28": ([], 0x7CBDD804),          # ins sp, a1, 0, size
+            "wsbw": ([0x7C0528E0], 0x7C05E8E0), "wsbh": ([0x7C0528A0], 0x7C05E8A0),
+            "movn": ([], alu(0x0B, _A1, _SP)),                                # movn sp, a1, sp
+            "subu": ([boundary._addu(_A1, _A1, _SP)], alu(0x23, _A1, _SP)),
+            "xor": ([boundary._i(0, _A1, _SP, _A1 << 11 | 0x26)], alu(0x26, _SP, _A1)),
+            "lw": ([stored], memory(0x23, 16, _SP)), "ll": ([stored], memory(0x30, 16, _SP)),
+            "lwr": ([stored], memory(0x26, 16, _SP)), "lwl": ([stored], memory(0x22, 19, _SP)),
+            # A word at an odd address: each half of the pair keeps what the other one loads.
+            "lwl then lwr": ([memory(0x2A, 20, _SP, _A1), memory(0x2E, 17, _SP, _A1), memory(0x22, 20, _S1)],
+                             memory(0x26, 17, _S1)),
+            "lwr then lwl": ([memory(0x2A, 22, _SP, _A1), memory(0x2E, 19, _SP, _A1), memory(0x26, 19, _S1)],
+                             memory(0x22, 22, _S1)),
+        }
+        # An adjustment keeps the frame, so a save at the next piece must still be possible.
+        adjusts: dict[str, tuple[list[Item], int]] = {
+            "aligned by ins": ([], 0x7C1D2804),                               # ins sp, zero, 0, 6
+            "aligned by and": ([boundary._addiu(_A1, 0, -0x40)], alu(0x24, _SP, _A1)),
+            "alloca": ([boundary._addiu(_A1, 0, 0x40)], alu(0x23, _SP, _A1)),
+        }
+        shapes = {name: Shape([*_FRAME, *before, _j("P"), word, "P", _jal("G"), _NOP, boundary._ori(_SP, _S1, 0),
+                               *_epilogue(32, 0x3A)], ("P",), ((0x5A, 0),))
+                  for name, (before, word) in adjusts.items()}
         for offset in (_BELOW, _ABOVE):
             backs = (boundary._addu(_SP, _S1, 0), boundary._ori(_SP, _S1, 0),
                      boundary._addiu(_SP, _SP, -offset))
-            for load, copy, back in (*itertools.product((False, True), copies, backs),
-                                     *((False, other, backs[1]) for other in rarer)):
-                source = [boundary._addiu(_A1, _SP, offset)]
-                if load:
-                    source += [boundary._sw(_A1, 16, _SP), boundary._lw(_A1, 16, _SP)]
-                code: list[Item] = [*_FRAME, *source, _j("P"), copy, "P", _jal("G"), _NOP,
-                                    back, *_epilogue(32, 0x3A)]
-                shapes[f"{offset} load={load} out={copy:08x} back={back:08x}"] = Shape(code, ("P",), ((0x5A, 0),))
+            loaded: list[Item] = [stored, boundary._lw(_A1, 16, _SP)]
+            # Of its 32 bytes F frees only 16 in some: then the guest's own $sp is right at the return, and the
+            # one that a tier would give back is not.
+            switches: list[tuple[str, list[Item], list[Item], int, int]] = [
+                *((f"load={bool(load)} out={copy:08x}", load, [_j("P"), copy], back, 32)
+                  for load, copy, back in itertools.product(([], loaded), copies, backs)),
+                *((name, before, [_j("P"), word], backs[2], 16) for name, (before, word) in rarer.items()),
+                *((f"{name} before the jump", before, [word, _j("P"), _NOP], backs[1], 32)
+                  for name, (before, word) in rarer.items())]
+            for name, before, leave, back, freed in switches:
+                code: list[Item] = [*_FRAME, boundary._addiu(_A1, _SP, offset), *before, *leave,
+                                    "P", _jal("G"), _NOP, back, *_epilogue(32, 0x3A)[:-1],
+                                    boundary._addiu(_SP, _SP, freed)]
+                shapes[f"{offset} {name} back={back:08x}"] = Shape(code, ("P",), ((0x5A, freed - 32),))
         self.shapes = shapes
         self.words, functions, pieces, others = _image_of(shapes)
         tiers: tuple[tuple[tuple[int, ...], tuple[str, ...]], ...] = (
@@ -1380,7 +1415,7 @@ class StackShapeTests(unittest.TestCase):
         for omitted, extra in tiers:
             for (name, _), found in self._runs(omitted, extra).items():
                 with self.subTest(shape=name, omitted=omitted[:1], extra=extra):
-                    self.assertEqual((found["r2"], found["r3"]), (0x5A, _PROBE_SP))
+                    self.assertEqual((found["r2"], found["r3"]), (0x5A, _PROBE_SP + shapes[name].ends[0][1]))
                     self.assertEqual(found["interp"] > 0, bool(omitted))
         with scratch_dir.TemporaryDirectory(prefix="switch_") as tmp:
             exe, output = boundary._build_depth_probe(self.words, Path(tmp), codegen_args=("--state-resume",))
@@ -1391,8 +1426,9 @@ class StackShapeTests(unittest.TestCase):
                     # Start at F. An outer tail drain would refuse even a sound descriptor.
                     rc, output, fields = boundary._run_depth_probe(exe, 0, "describe", hex(functions[i]))
                     for pc in (pieces[i], others[0]):
-                        self.assertIn(f"PARKED {pc:x} tail-chain-live frame 0 has a stack switch in progress", output)
-                    self.assertEqual((rc, fields.get("r29")), (0, _PROBE_SP), output)
+                        self.assertIn(f"PARKED {pc:x} " + ("ok" if name in adjusts else
+                                      "tail-chain-live frame 0 has a stack switch in progress"), output)
+                    self.assertEqual((rc, fields.get("r29")), (0, _PROBE_SP + shapes[name].ends[0][1]), output)
 
     def test_guest_sp_at_return(self) -> None:
         self.shapes = _return_shapes()

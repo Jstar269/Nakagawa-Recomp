@@ -4410,8 +4410,16 @@ class GeneratedCallDepthTests(unittest.TestCase):
     def test_interrupted_inline_call(self):
         # Project safety rules #6254 and SCHED_SPEC, sched_module_range_busy. F alone, or
         # F -> inline G -> native H. Only F's saved link points into the range under test.
+        # The single words after `max` also give $sp a1's value, and each names $sp as an operand, or as its
+        # destination in another field than most (#6201): no list of copies holds one.
+        unusual = (0x7CBDF804,                                # ins  sp, a1, 0, 32
+                   _i(0x30, _SP, _SP, 0),                     # ll   sp, 0(sp)
+                   _i(0x26, _SP, _SP, 0),                     # lwr  sp, 0(sp)
+                   _i(0, _A1, _SP, _SP << 11 | 0x0B),         # movn sp, a1, sp
+                   (0x7C0528E0, 0x7C05E8E0))                  # wsbw a1, a1 and wsbw sp, a1
         for own, restore in ((0, _lw(_SP, 0, _SP)), (0, _addu(_SP, _A1, 0)), (0, _ori(_SP, _A1, 0)),
                              (0, _i(0, _A1, _A1, _SP << 11 | 0x2C)),   # max: no copy, but a new $sp
+                             *((0, other) for other in unusual),
                              (-0x400, _NOP), (0x400, _NOP)):
             words = (
                 _jal(0x1040), _NOP, _addu(_S0, _RA, 0), _addiu(_SP, _SP, -32),
@@ -4426,7 +4434,8 @@ class GeneratedCallDepthTests(unittest.TestCase):
                 *([_addu(_T0, _SP, 0), _addiu(_T8, _A1, own), _sw(_T8, 0, _SP),
                    _lw(_SP, 0, _SP), _addu(_T9, _RA, 0), _ori(_RA, 0, 0x10C0), _jr(_RA), _NOP,
                    _addu(_SP, _T0, 0), _addu(_RA, _T9, 0), _jr(_RA), _ori(_V0, 0, 9)] if own else
-                  [restore, _ori(_RA, 0, 0x1030), _jr(_RA), _NOP]),
+                  [*(restore if isinstance(restore, tuple) else (restore,)),
+                   _ori(_RA, 0, 0x1030), _jr(_RA), _NOP]),
             )
             omit = ("--omit-aot=0x1008", "--omit-aot=0x1040", "--omit-aot=0x10a0")
             with scratch_dir.TemporaryDirectory(prefix="handler_") as tmp:
@@ -4446,6 +4455,8 @@ class GeneratedCallDepthTests(unittest.TestCase):
                                 self.assertIn("AOT_RETURN_TARGET_MISMATCH", output)
                                 self.assertIn("0x00001030", output)
                                 self.assertNotIn("INTERP_REJECT", output)
+            if restore in unusual:
+                continue   # the faults below are not about the word that sets $sp
             if own:
                 bound = "else if (sp >= scope->interrupted_sp && sp <= scope->interrupted_top) return 1;"
                 keep = "sp <= scope->interrupted_top" if own < 0 else "sp >= scope->interrupted_sp"

@@ -1038,12 +1038,23 @@ hand on by a TAIL transfer: a return leaves `$sp` as the guest set it, whether t
 not.
 
 When a jump cuts a switch into pieces (#6201), the linked call keeps the bottom of the frame that
-the guest left. Every write that gives `$sp` a value from memory or from other registers can
-start a switch, whatever it computes. A write that only moves `$sp` starts none, so a cut frame
-that arithmetic raises above the call's `$sp` is not followed. In the synthetic split-switch
-tests both tiers preserve the guest's return `$sp`. A piece that owes a restore may have made
-an alloca. A later replacement of `$sp`, or arithmetic that brings it back into the saved
-frame, distinguishes the tested switches.
+the guest left. Every instruction but a jump whose destination register is `$sp` can start a switch,
+whatever it computes and whatever it reads: `ins $sp, $a1, 0, 32`, `wsbw $sp, $a1` and `lw $sp, 16($sp)`
+too. Where `$sp` was and where it landed then decide. Only these adjustments of a frame, by name, start none:
+
+- `addiu` and `addi` of `$sp`, `addu` and `add` with `$sp`, `subu` and `sub` from `$sp`;
+- the aligning forms: `and` with `$sp`, a shift of `$sp` by a constant (not a rotation), and an `ins` of
+  `$zero` into at most the 16 lowest bits.
+
+`sr_replaces_sp` in `src/rt/recomp.h` is this rule for the interpreter and `_replaces_sp` in
+`tools/codegen.py` for generated code. A test holds both to answers worked out by hand. A switch that one of
+these adjustments makes is not followed: a cut frame that arithmetic alone raises above the call's `$sp`
+(`addiu $sp, $sp, 512`) can still end at the wrong `$sp`. Bodies that the opt-in LLVM backend lowers note no
+switch at all.
+
+In the synthetic split-switch tests both tiers preserve the guest's return `$sp`. A piece that owes a
+restore may have made an alloca. A later replacement of `$sp`, or arithmetic that brings it back into the
+saved frame, distinguishes the tested switches.
 Generated code notes the return before restoring the body's entry `$sp` unless the body
 provably returns at its entry `$sp`. Each switch records its own frame bottom. A direct
 save that encounters an outstanding or split switch refuses it as `tail-chain-live`.

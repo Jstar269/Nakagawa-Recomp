@@ -1925,6 +1925,28 @@ class RegisterSpWriteExitTests(unittest.TestCase):
                 self.assertEqual("_sp_load" in body, bool(foreign))
                 self.assertEqual(entries, {_WALK_BASE} if foreign else set())
 
+    def test_a_slot_of_the_frame_is_read_through_any_register(self):
+        """A copy of $sp that the body saved in its frame is a known value when it comes back, whichever
+        register the load goes through (#6201). Moved into $sp it stays in the frame, so the exit keeps its
+        restore. A word that the body never stored there is another stack's."""
+        for name, load, own in (("through s1", 0x8E250010, True),            # lw a1, 16(s1)
+                                ("through sp", 0x8FA50010, True),            # lw a1, 16(sp)
+                                ("another word", 0x8E250014, False)):        # lw a1, 20(s1)
+            words = [
+                0x27BDFFE0,         # 0 addiu sp, sp, -32
+                0x03A08821,         # 1 addu  s1, sp, zero
+                0xAFB10010,         # 2 sw    s1, 16(sp)
+                load,               # 3
+                0x00A0E821,         # 4 addu  sp, a1, zero
+                0x03E00008,         # 5 jr    ra
+                0x27BD0020,         # 6 addiu sp, sp, 32
+            ]
+            with self.subTest(name):
+                self.assertEqual(self._walk(words), [[], [], []] if own else [[5], [5], [4]])
+                body, guest = self._emit(words)
+                self.assertEqual("s->r[29] = _sp_entry; return;" in body, own)
+                self.assertEqual(guest, set() if own else {_WALK_BASE})
+
     def test_a_known_value_after_a_register_write_gives_the_contract_back(self):
         """After a register write of $sp, a write of a known offset from the entry $sp gives
         the contract back, as `move sp, reg` does: a reload of the saved $sp from the frame's
@@ -1958,15 +1980,58 @@ class RegisterSpWriteExitTests(unittest.TestCase):
                 self.assertNotIn("sr_tail_note_exit", body)
                 self.assertEqual(guest, set())
 
-    @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: gcc is required to compile the rule in src/rt/recomp.h")
-    def test_both_tiers_read_the_same_words_as_copies(self):
-        """codegen's _copy_source, _moves_into_sp and _replaces_sp answer as sr_copy_source and sr_replaces_sp
-        do for the interpreter, over every opcode and function with $zero, $sp and other registers."""
-        registers = (0, 1, 5, 29)
-        words = [op << 26 | rs << 21 | rt << 16 | low
-                 for op in range(64) for rs in (*registers, 2, 3, 7) for rt in registers
-                 for low in ((rd << 11 | sa << 6 | fn for rd in registers for sa in (0, 1) for fn in range(64))
-                             if op in (0, 0x1F) else (0, 4, 0x20, 0x8000, 0xFFFF))]
+    # Whether an instruction gives $sp a new value, worked out by hand from the fields of its encoding
+    # (#6201, MIPS32 Volume II and Allegrex's own forms). Neither classifier made these answers, so a fault
+    # that both share shows here.
+    NEW_SP = {
+        0x7CBDF804: "ins sp, a1, 0, 32", 0x7CBDD804: "ins sp, a1, 0, 28", 0x7CBD5904: "ins sp, a1, 4, 8",
+        0x7FBDF804: "ins sp, sp, 0, 32", 0x7C1DF804: "ins sp, zero, 0, 32", 0x7C1D8004: "ins sp, zero, 0, 17",
+        0x7C1D3904: "ins sp, zero, 4, 4", 0x7CBDF800: "ext sp, a1, 0, 32", 0x7FBD3900: "ext sp, sp, 4, 8",
+        0x7C05E8A0: "wsbh sp, a1", 0x7C05E8E0: "wsbw sp, a1", 0x7C1DE8E0: "wsbw sp, sp",
+        0x7C05EC20: "seb sp, a1", 0x7C05EE20: "seh sp, a1", 0x7C05ED20: "bitrev sp, a1",
+        0x8FBD0010: "lw sp, 16(sp)", 0x8CBD0010: "lw sp, 16(a1)", 0xC3BD0010: "ll sp, 16(sp)",
+        0xE0BD0010: "sc sp, 16(a1)", 0x8BBD0013: "lwl sp, 19(sp)", 0x9BBD0010: "lwr sp, 16(sp)",
+        0x88BD0013: "lwl sp, 19(a1)", 0x98BD0011: "lwr sp, 17(a1)", 0x83BD0000: "lb sp, 0(sp)",
+        0x87BD0000: "lh sp, 0(sp)", 0x93BD0000: "lbu sp, 0(sp)", 0x97BD0000: "lhu sp, 0(sp)",
+        0x24BD0000: "addiu sp, a1, 0", 0x20BD0000: "addi sp, a1, 0", 0x37BD0020: "ori sp, sp, 32",
+        0x34BD0000: "ori sp, a1, 0", 0x33BDFFF0: "andi sp, sp, 0xfff0", 0x3BBD0020: "xori sp, sp, 32",
+        0x2BBD0000: "slti sp, sp, 0", 0x2FBD0000: "sltiu sp, sp, 0", 0x3C1D09FF: "lui sp, 0x9ff",
+        0x00A0E821: "addu sp, a1, zero", 0x00A6E821: "addu sp, a1, a2", 0x00A6E820: "add sp, a1, a2",
+        0x00BDE823: "subu sp, a1, sp", 0x00BDE822: "sub sp, a1, sp", 0x00A6E824: "and sp, a1, a2",
+        0x03A5E825: "or sp, sp, a1", 0x00A0E825: "or sp, a1, zero", 0x00BDE826: "xor sp, a1, sp",
+        0x03A5E827: "nor sp, sp, a1", 0x003DE902: "rotr sp, sp, 4", 0x0005E800: "sll sp, a1, 0",
+        0x0005E902: "srl sp, a1, 4", 0x0005E903: "sra sp, a1, 4", 0x00BDE804: "sllv sp, sp, a1",
+        0x00BDE806: "srlv sp, sp, a1", 0x00BDE846: "rotrv sp, sp, a1", 0x00BDE807: "srav sp, sp, a1",
+        0x00A6E80A: "movz sp, a1, a2", 0x00BDE80B: "movn sp, a1, sp", 0x0000E810: "mfhi sp",
+        0x0000E812: "mflo sp", 0x00A0E816: "clz sp, a1", 0x00A0E817: "clo sp, a1",
+        0x00A6E82A: "slt sp, a1, a2", 0x00A6E82B: "sltu sp, a1, a2", 0x03A5E82C: "max sp, sp, a1",
+        0x00BDE82D: "min sp, a1, sp", 0x441D6000: "mfc1 sp, f12", 0x445DF800: "cfc1 sp, $31",
+        0x487D0000: "mfv sp, S000", 0x487D0080: "mfvc sp, $128", 0x401D7000: "mfc0 sp, EPC",
+    }
+    SAME_SP = {
+        # The adjustments of a frame, by name.
+        0x27BDFFE0: "addiu sp, sp, -32", 0x23BDFFE0: "addi sp, sp, -32", 0x03A5E821: "addu sp, sp, a1",
+        0x00BDE821: "addu sp, a1, sp", 0x03A5E820: "add sp, sp, a1", 0x00BDE820: "add sp, a1, sp",
+        0x03A5E823: "subu sp, sp, a1", 0x03A5E822: "sub sp, sp, a1", 0x03A5E824: "and sp, sp, a1",
+        0x00BDE824: "and sp, a1, sp", 0x001DE900: "sll sp, sp, 4", 0x001DE902: "srl sp, sp, 4",
+        0x001DE903: "sra sp, sp, 4", 0x7C1D2804: "ins sp, zero, 0, 6", 0x7C1D7804: "ins sp, zero, 0, 16",
+        # Another destination, or none. Some hold 29 in a field that names no general register they write.
+        0x00000000: "nop", 0x7FA5F804: "ins a1, sp, 0, 32", 0x7CC5E804: "ins a1, a2, 0, 30",
+        0x7FA5E800: "ext a1, sp, 0, 30", 0x7C1D28E0: "wsbw a1, sp", 0x8FA50010: "lw a1, 16(sp)",
+        0xACBD0010: "sw sp, 16(a1)", 0xA8BD0013: "swl sp, 19(a1)", 0xB8BD0010: "swr sp, 16(a1)",
+        0xC7BD0010: "lwc1 f29, 16(sp)", 0xE7BD0010: "swc1 f29, 16(sp)", 0xCBBD0010: "lv.s, 16(sp)",
+        0xDBBD0010: "lv.q, 16(sp)", 0xBFBD0000: "cache 29, 0(sp)", 0x27A5FFE0: "addiu a1, sp, -32",
+        0x14BD0000: "bne a1, sp", 0x03BD2821: "addu a1, sp, sp", 0x03A0E811: "mthi sp", 0x03A0E813: "mtlo sp",
+        0x03BDE818: "mult sp, sp", 0x03BDE819: "multu sp, sp", 0x03BDE81A: "div sp, sp", 0x03BDE81B: "divu sp, sp",
+        0x03BDE81C: "madd sp, sp", 0x03BDE81D: "maddu sp, sp", 0x03BDE82E: "msub sp, sp",
+        0x03BDE82F: "msubu sp, sp", 0x0000E80C: "syscall", 0x0000E80D: "break", 0x0000E80F: "sync",
+        0x449D6000: "mtc1 sp, f12", 0x44DDF800: "ctc1 sp, $31", 0x461D6000: "add.s f0, f12, f29",
+        0x48FD0000: "mtv sp, S000", 0x48FD0080: "mtvc sp, $128", 0x409D7000: "mtc0 sp, EPC",
+    }
+
+    def _in_c(self, words: list[int]) -> list[list[int]]:
+        """What src/rt/recomp.h says of each word: sr_copy_source, whether that is a move of another register
+        into $sp, and sr_replaces_sp."""
         with scratch_dir.TemporaryDirectory(prefix="copies_") as tmp:
             source, exe = Path(tmp) / "copies.c", Path(tmp) / "copies.exe"
             source.write_text(
@@ -1982,12 +2047,38 @@ class RegisterSpWriteExitTests(unittest.TestCase):
             self.assertEqual(compiled.returncode, 0, compiled.stderr)
             run = subprocess.run([str(exe)], input="\n".join(f"{word:x}" for word in words),
                                  capture_output=True, text=True, check=True)
-        expected = [f"{codegen._copy_source(word)} {codegen._moves_into_sp(word):d} {codegen._replaces_sp(word):d}"
-                    for word in words]
-        found = run.stdout.splitlines()
+        found = [[int(field) for field in line.split()] for line in run.stdout.splitlines()]
         self.assertEqual(len(found), len(words))
+        return found
+
+    def test_generated_code_knows_every_new_stack_pointer(self):
+        self.assertEqual([name for word, name in self.NEW_SP.items() if not codegen._replaces_sp(word)], [])
+        self.assertEqual([name for word, name in self.SAME_SP.items() if codegen._replaces_sp(word)], [])
+
+    @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: gcc is required to compile the rule in src/rt/recomp.h")
+    def test_the_interpreter_knows_every_new_stack_pointer(self):
+        for table, expected in ((self.NEW_SP, 1), (self.SAME_SP, 0)):
+            found = self._in_c(list(table))
+            self.assertEqual([name for name, (_, _, sets) in zip(table.values(), found, strict=True)
+                              if sets != expected], [])
+
+    @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: gcc is required to compile the rule in src/rt/recomp.h")
+    def test_both_tiers_read_the_same_words_as_copies(self):
+        """codegen's _copy_source, _moves_into_sp and _replaces_sp answer as sr_copy_source and sr_replaces_sp
+        do for the interpreter, over every opcode and function with $zero, $sp and other registers."""
+        registers = (0, 1, 5, 29)
+        words = [op << 26 | rs << 21 | rt << 16 | low
+                 for op in range(64) for rs in (*registers, 2, 3, 7) for rt in registers
+                 for low in ((rd << 11 | sa << 6 | fn for rd in registers for sa in (0, 1) for fn in range(64))
+                             if op in (0, 0x1F) else (0, 4, 0x20, 0x8000, 0xFFFF))]
+        # ins: both ends of its field decide, so every pair of them.
+        words += [0x7C1D0004 | rs << 21 | last << 11 | first << 6
+                  for rs in (0, 5) for last in range(32) for first in range(32)]
+        expected = [[codegen._copy_source(word), int(codegen._moves_into_sp(word)), int(codegen._replaces_sp(word))]
+                    for word in words]
+        found = self._in_c(words)
         self.assertEqual([(hex(w), e, f) for w, e, f in zip(words, expected, found, strict=True) if e != f], [])
-        self.assertIn("5 1 1", expected)
+        self.assertIn([5, 1, 1], expected)
 
 
 class _StraddlingRelocations:

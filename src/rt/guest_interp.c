@@ -2113,17 +2113,17 @@ static int sets_sp(const CpuState *s, uint32_t opcode, SrRegisterSpWrite write, 
 static void note_sp_load(const CpuState *s, uint32_t opcode, int loads, uint32_t before,
                          const uint32_t *frame_sp, int *loaded_sp, uint32_t *release_sp,
                          uint32_t *left_sp, int tracked, int *set_sp) {
-    /* Most instructions name another register where every write of $sp above names it. */
-    if ((((opcode >> 26) == 0u ? opcode >> 11 : opcode >> 16) & 31u) != 29u) return;
-    const uint32_t after = s->r[29];
+    /* Any other instruction leaves $sp alone, or moves it by a constant or to align it. loads_sp() and
+     * sets_sp() name only writes that sr_replaces_sp() counts. */
     const SrRegisterSpWrite write = register_sp_write(opcode);
+    const int replaced = sr_replaces_sp(opcode);
+    if (!replaced && write == SR_SP_WRITE_NONE) return;
+    const uint32_t after = s->r[29];
     const int replaces = loads || write == SR_SP_WRITE_REPLACE;
     uint32_t from = 0u;
-    const int explicit_set = sets_sp(s, opcode, write, &from);
-    const int sets = frame_sp && explicit_set;
-    const int replaced = sr_replaces_sp(opcode);
-    if (explicit_set || replaced) *set_sp = 1;
-    if (tracked && frame_sp && (explicit_set || replaced)) sr_note_stack_set(s, before);
+    const int sets = sets_sp(s, opcode, write, &from) && frame_sp;
+    if (replaced) *set_sp = 1;
+    if (tracked && frame_sp && replaced) sr_note_stack_set(s, before);
     if (sets) {
         uint32_t verdict = SR_TAIL_OWES;
         if (*loaded_sp) verdict = SR_TAIL_RELEASES;

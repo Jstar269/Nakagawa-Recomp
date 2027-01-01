@@ -2531,7 +2531,7 @@ def _sp_checked_line(addr, w, line, indent="    "):
 def _sp_line(addr, w, line, checks, indent="    "):
     if addr in checks:
         line = _sp_checked_line(addr, w, line, indent)
-    if _sets_sp(w) or _replaces_sp(w):
+    if _replaces_sp(w):
         return (f"{indent}{{ uint32_t _before = s->r[29];\n{line}\n"
                 f"{indent}  sr_note_stack_set(s, _before); }}")
     return line
@@ -2546,14 +2546,28 @@ def _sets_sp(w):
 
 
 def _replaces_sp(w):
-    """True when ``w`` gives $sp a value made from other registers, whatever it computes
-    (`and sp, a1, a2`, `ori sp, a1, 0x20`). The frame walk follows only some of these, so the
-    note of a stack switch (_sp_line) goes by this. A write that reads $sp, as an alignment
-    does, moves it inside the frame. sr_replaces_sp in src/rt/recomp.h is the same rule."""
-    if w is None or _walk_writes(w) != frozenset({29}) or rs(w) == 29:
+    """True when ``w`` gives $sp a new value: every instruction whose destination is $sp, except
+    the adjustments of a frame by name: `addiu`, `addi`, `addu`, `add` and `and` with $sp, `subu` and
+    `sub` from $sp, a shift of $sp by a constant, and an `ins` that clears up to 16 of its lowest bits.
+
+    The destination is the field that the instruction writes (entry_frame_balance.sp_effect), so a
+    load's address register plays no part. The frame walk follows only some of these (_sets_sp), and
+    the note of a stack switch (_sp_line) goes by all of them. sr_replaces_sp in src/rt/recomp.h is
+    the same rule for the interpreter."""
+    if w is None or not entry_frame_balance.sp_effect(w)[1]:
         return False
     op, fn = w >> 26, w & 0x3F
-    return rt(w) != 29 if op == 0 else op != 0x1F or fn == 0
+    if op == 0x08:   # sp_effect knows `addiu sp, sp` itself
+        return rs(w) != 29
+    if op == 0x1F and fn == 0x04:
+        return rs(w) != 0 or w & 0x87C0 != 0   # the last bit is 16 or higher, or the first is not 0
+    if op != 0:
+        return True
+    if fn in (0x00, 0x02, 0x03):
+        return rt(w) != 29 or rs(w) != 0   # with rs 1, srl is a rotation
+    if fn in (0x20, 0x21, 0x24):
+        return 29 not in (rs(w), rt(w))
+    return fn not in (0x22, 0x23) or rs(w) != 29
 
 
 def _moved_word(w):
@@ -5754,7 +5768,7 @@ def _delay_slot_word_lines(ds, dsw, branch_pc, lle_cpu=None,
     if _is_cop0_move(dsw):
         _, cop_rt, cop_rd, sel = _cop0_fields(dsw)
         helper = "sr_cp0_mfc0" if ((dsw >> 21) & 0x1F) == 0x00 else "sr_cp0_mtc0"
-        return [
+        lines = [
             f"{indent}sr_begin(s, {G(ds)}, 0x{dsw:08x}u);",
             f"{indent}{{ uint32_t _prev_npc = s->next_pc; uint32_t _prev_ids = s->in_delay_slot;",
             f"{indent}  s->in_delay_slot = 1u; s->next_pc = {G(branch_pc)};",
@@ -5764,6 +5778,7 @@ def _delay_slot_word_lines(ds, dsw, branch_pc, lle_cpu=None,
             f"{indent}sr_end(s, 0u, 0);",
             f"{indent}{_flow_return()}",
         ]
+        return [_sp_line(ds, dsw, "\n".join(lines), (), indent)] if _replaces_sp(dsw) else lines
     line = normal_line(ds, dsw, delay_branch_pc=branch_pc if lle_cpu else None,
                        options=options)
     # A $sp load the frame walk does not own carries its run-time verdict (#1935).
@@ -6864,7 +6879,7 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
                 promoted = None
                 if (not is_control(w) and not _is_cop0_move(w) and addr not in sv_points
                         and addr not in continuations and addr not in ctx.sp_checks
-                        and not (_sets_sp(w) or _replaces_sp(w))
+                        and not _replaces_sp(w)
                         and _enhancement_rewrite(addr) is None):
                     promoted = promo.try_line(addr, w, options=options)
                 if promoted is not None:

@@ -2590,19 +2590,30 @@ static inline uint32_t sr_copy_source(uint32_t word, uint32_t *dest) {
     return (fn == 0x00u || fn == 0x02u || fn == 0x03u) && (word & 0x03E007C0u) == 0u ? rt : 0u;
 }
 
-/* Whether `word` gives $sp a value made from other registers, whatever it computes (an AND of two
- * of them, or an ORI with a mask). A write that reads $sp, as an alignment does, moves it inside
- * the frame. _replaces_sp in tools/codegen.py is the same rule. */
+/* Whether `word` gives $sp a new value: every instruction whose destination is $sp, except the adjustments
+ * of a frame by name: `addiu`, `addi`, `addu`, `add` and `and` with $sp, `subu` and `sub` from $sp, a shift
+ * of $sp by a constant, and an `ins` that clears up to 16 of its lowest bits. The destination is the field
+ * that the instruction writes. A load's address register is no part of it, so `lw sp, 16(sp)` counts, and so
+ * does a write that keeps some bits of $sp (`lwl`, or an `ins` of another register). Where $sp landed then
+ * decides what the write means (sr_note_stack_set). _replaces_sp in tools/codegen.py is the same rule for
+ * generated code, and tools/test_codegen_entry_semantics.py holds both to answers worked out by hand. */
 static inline int sr_replaces_sp(uint32_t word) {
     const uint32_t op = word >> 26, fn = word & 0x3Fu;
     const uint32_t rs = (word >> 21) & 31u, rt = (word >> 16) & 31u, rd = (word >> 11) & 31u;
-    if (rs == 29u) return 0;
-    if (op == 0u)   /* all but jr, jalr, syscall, break, sync, mthi, mtlo and mult to msub write rd */
-        return rd == 29u && rt != 29u && fn != 0x08u && fn != 0x09u && fn != 0x0Cu && fn != 0x0Du &&
-               fn != 0x0Fu && fn != 0x11u && fn != 0x13u && (fn < 0x18u || fn > 0x1Fu);
-    if (rt != 29u) return 0;
-    return (op >= 0x08u && op <= 0x0Fu) || (op >= 0x20u && op <= 0x26u) || op == 0x30u || op == 0x38u ||
-           op == 0x12u || (op == 0x11u && (rs == 0x00u || rs == 0x02u)) || (op == 0x1Fu && fn == 0x00u);
+    if (op == 0x1Fu && fn == 0x20u) return rd == 29u;   /* wsbh, wsbw, seb, seh, bitrev */
+    if (op != 0u) {
+        if (rt != 29u) return 0;
+        if (op == 0x08u || op == 0x09u) return rs != 29u;
+        if (op == 0x1Fu) return fn == 0x00u || (fn == 0x04u && (rs != 0u || (word & 0x87C0u) != 0u));   /* ext, ins */
+        return (op >= 0x0Au && op <= 0x0Fu) || (op >= 0x20u && op <= 0x26u) || op == 0x30u || op == 0x38u ||
+               (op == 0x10u && rs == 0u) || (op == 0x11u && (rs == 0u || rs == 2u)) ||   /* mfc0, mfc1, cfc1 */
+               (op == 0x12u && rs == 3u);                                               /* mfv, mfvc */
+    }
+    /* The functions that write rd: shifts, jalr, movz, movn, mfhi, mflo, clz, clo, add to nor, slt to min. */
+    if (rd != 29u || (UINT64_C(0x00003CFF00C50EDF) >> fn & 1u) == 0u) return 0;
+    if (fn == 0x00u || fn == 0x02u || fn == 0x03u) return rt != 29u || rs != 0u;
+    if (fn == 0x20u || fn == 0x21u || fn == 0x24u) return rs != 29u && rt != 29u;
+    return (fn != 0x22u && fn != 0x23u) || rs != 29u;
 }
 
 /* A stack switch split by a tail transfer (#6201). A move of $sp out of the call's frame starts one,
