@@ -37,7 +37,7 @@ does not make this file stale. `--details` prints them to stdout.
 ## Summary
 
 - helpers: **690** (declared in `recomp.h`: 582)
-- reach class: emitter-reached 119, production-runtime-only 532, selftest-only 0, address-only 7, none 32
+- reach class: emitter-reached 120, production-runtime-only 531, selftest-only 0, address-only 7, none 32
 - provenance class of the home definition: declared-only 2, project_authored_attested 104, upstream_derived 584
 
 ## Helpers
@@ -382,6 +382,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_callback_pack_args` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_clamp` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_clz32` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
+| `sr_code_capture_slots_register` | `rt/recomp.c` | yes | emitter-reached (direct) | `rt/recomp.c`: upstream_derived |
 | `sr_code_tables_changed` | `rt/guest_interp.c` | yes | production-runtime-only | `rt/guest_interp.c`: project_authored_attested |
 | `sr_compat_fired` | `rt/title_config.c` | yes | emitter-reached (direct) | `rt/title_config.c`: project_authored_attested |
 | `sr_copy_source` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |

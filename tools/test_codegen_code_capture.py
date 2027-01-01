@@ -9,8 +9,7 @@ target (``SR_CODE_CAPTURE``). These tests pin what the build makes of one, on sy
 * the file format round-trips, and a malformed capture is refused by name;
 * captures that overlap and agree make one image; captures whose bytes differ stay apart;
 * an image converts to an ELF type 0xFFA8 overlay at its own address;
-* the analysis is seeded only from the called targets, so a word that merely looks like code
-  in the window is never translated;
+* only a title with a known slot or a call into a gap can prove extra entries;
 * the translation's identity is the words it translated: data beside the code does not change
   it, a different code word does, so a capture whose bytes differ is never bound;
 * ``codegen.py --code-capture`` emits and registers the descriptor, and refuses a bad capture.
@@ -40,7 +39,7 @@ import analyze as analyzer
 import code_capture
 import codegen
 from analyze import Elf, analyze, exec_ranges, in_ranges
-from test_codegen_runtime_modules import _elf, _text
+from test_codegen_runtime_modules import TEXT_VADDR, _elf, _text
 
 LOAD = 0x09C1B000
 TARGET = LOAD + 0x780
@@ -386,6 +385,535 @@ class CodegenCodeCaptureOption(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()) as err:
             status = codegen.main(["codegen.py", str(self.elf), str(out_c), *options])
         return status, err.getvalue(), out_c
+
+    def piece_main(self, *calls, slots=(WINDOW, WINDOW // 2)):
+        # #6296 records PT_NULL pieces at a shared address. The jump and return
+        # slots follow docs/ARCHITECTURE.md (current execution contract).
+        text = bytearray(_text())
+        for i, addr in enumerate(calls):
+            struct.pack_into("<II", text, 8 * i, 0x0C000000 | (addr >> 2), 0)
+        struct.pack_into("<II", text, 8 * len(calls), 0x03E00008, 0)
+        blob = bytearray(_elf(text))
+        struct.pack_into("<H", blob, 44, 2 + len(slots))
+        for i, size in enumerate(slots):
+            struct.pack_into("<8I", blob, 52 + 32 * (2 + i), 0, 0, LOAD, 0, 0, size, 5, 4)
+        self.elf.write_bytes(blob)
+
+    def build_pieces(self, *pieces):
+        for i, piece in enumerate(pieces):
+            (self.root / f"{i}.nkcap").write_bytes(code_capture.capture_bytes(piece))
+        status, err, out = self.run_codegen(f"--code-capture={self.root}")
+        self.assertEqual(status, 0, err)
+        chunks = "".join(p.read_text("ascii") for p in self.root.glob("game_recomp_*.c"))
+        return out.read_text("ascii"), chunks, err
+
+    def test_shared_slot(self):
+        self.piece_main()
+        main, _, _ = self.build_pieces()
+        self.assertIn("sr_code_capture_slots_register(sr_capture_slots, 1u)", main)
+        self.assertIn(f"{{ 0x{LOAD:08x}u, 0x{LOAD + WINDOW:08x}u }}", main)
+        for field, value in ((0, 4), (2, LOAD + 1), (2, 0x04000000), (4, 4),
+                             (5, 0), (5, 7), (5, 0x04000000), (5, 0xFFFFFFFC)):
+            with self.subTest(field=field, value=value):
+                self.piece_main(slots=(WINDOW,))
+                blob = bytearray(self.elf.read_bytes())
+                struct.pack_into("<I", blob, 52 + 64 + 4 * field, value)
+                self.elf.write_bytes(blob)
+                self.assertNotIn("sr_capture_slots", self.build_pieces()[0])
+
+    def test_one_stop_per_piece(self):
+        # Same place and one stop per version. Only the second entry is
+        # called directly by main. The third is in a table beside the first.
+        direct, method, table = DATA + 16, DATA + 32, DATA + 80
+        self.piece_main(direct, DATA)
+        pieces = []
+        for i in range(2):
+            pieces.append(capture({direct: 0x27BDFFF0, direct + 4: 0x24020001 + i,
+                                   direct + 8: 0x03E00008, direct + 12: 0x27BD0010,
+                                   method: 0x03E00008, method + 4: 0x34020010 + i,
+                                   table: TARGET, table + 4: method}))
+            main, chunks, err = self.build_pieces(*pieces)
+            self.assertEqual(main.count("sr_module_code_register("), i + 1)
+            for j in range(i + 1):
+                for addr in (TARGET, LEAF, direct, method):
+                    self.assertIn(f"void m{j}_{addr:08x}(CpuState *s) {{", chunks, err)
+                for addr in (DATA, table):
+                    self.assertNotIn(f"void m{j}_{addr:08x}(", chunks)
+            self.assertIn("4 functions", err)
+
+    def test_two_rounds_in_dispatch(self):
+        # Use the real writer, generated registration and dispatch (#6296).
+        from test_miss_seeds import RUNTIME_SOURCES
+
+        self.piece_main(DATA + 16)
+        runtime = ROOT / "src" / "rt"
+        subprocess.run([sys.executable, "tools/title_runtime_config.py",
+                        "--output", str(self.root / "sr_title_config.h")], cwd=ROOT, check=True)
+        driver = r"""
+#define main capture_selftest_main
+#include "tests/native/code_capture_selftest.c"
+#undef main
+void sr_main_module_register(const SrMainModuleRecord *record) { (void)record; }
+void sr_register_all(void);
+int main(void) {
+    guest_setup();
+    sr_register_all();
+    set_capture_folder(".");
+    for (unsigned i = 0; i < 2; i++) {
+        install_routine(LEAF_ADDIU, 42u);
+        MEM_W32(CAPTURE_DATA + 16, 0x03e00008u);
+        MEM_W32(CAPTURE_DATA + 20, 0x24020001u + i);
+        MEM_W32(CAPTURE_DATA + 32, 0x03e00008u);
+        MEM_W32(CAPTURE_DATA + 36, 0x24020011u + i);
+        MEM_W32(CAPTURE_DATA + 64, CAPTURE_TARGET);
+        MEM_W32(CAPTURE_DATA + 68, CAPTURE_DATA + 32);
+        sr_module_code_sync_overlays(0u, 0xffffffffu);
+        Call first = call_routine();
+        if (first.result == SR_GUEST_INTERP_NOT_EXECUTABLE && s_code_capture_last[0]) return 10 + i;
+        if (first.result < 0 || first.v0 != 0x35u) return 1;
+        Call direct = call_at(CAPTURE_DATA + 16), method = call_at(CAPTURE_DATA + 32);
+        if (direct.result < 0 || direct.v0 != 1 + i || method.result < 0 || method.v0 != 17 + i)
+            return 2;
+    }
+    if (call_at(CAPTURE_DATA + 64).result != SR_GUEST_INTERP_NOT_EXECUTABLE) return 3;
+    set_capture_folder(NULL);
+    MEM_W32(CAPTURE_DATA + 36, 0u);
+    sr_module_code_sync_overlays(0u, 0xffffffffu);
+    return call_routine().result == SR_GUEST_INTERP_NOT_EXECUTABLE ? 0 : 4;
+}
+"""
+        exe = self.root / "run.exe"
+        for expected in (10, 11, 0):
+            self.build_pieces()
+            build = subprocess.run(
+                ["gcc", "-O0", "-DSR_PUBLIC_SAFE", "-DSR_FLIGHT_RECORDER_LINKED",
+                 "-I.", "-Isrc/rt", "-Isrc/core", f"-I{self.root}", "-o", exe, "-x", "c", "-",
+                 *self.root.glob("game_recomp*.c"), *(runtime / s for s in RUNTIME_SOURCES), "-lm"],
+                cwd=ROOT, input=driver, capture_output=True, text=True)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            run = subprocess.run([exe], cwd=self.root, capture_output=True, text=True)
+            self.assertEqual(run.returncode, expected, run.stderr)
+            self.assertIn("SEMANTIC_BOUNDARY: target-not-executable", run.stderr)
+        # Even a later stop beside a bound capture records the whole slot.
+        saved = code_capture.read_captures([self.root])
+        self.assertCountEqual([c.target for c in saved], [TARGET, TARGET, DATA + 64])
+        for c in saved:
+            self.assertEqual((c.load, c.end), (LOAD, LOAD + WINDOW))
+
+    def test_a_longer_capture_keeps_what_the_shorter_one_could_run(self):
+        # The short capture ends before EXTRA, so it does not say that EXTRA was in memory with it.
+        from test_miss_seeds import RUNTIME_SOURCES
+
+        extra = TARGET + 0x2C0
+        subprocess.run([sys.executable, "tools/title_runtime_config.py",
+                        "--output", str(self.root / "sr_title_config.h")], cwd=ROOT, check=True)
+        driver = f"#define EXTRA 0x{extra:08x}u" + r"""
+#define main capture_selftest_main
+#include "tests/native/code_capture_selftest.c"
+#undef main
+void sr_main_module_register(const SrMainModuleRecord *record) { (void)record; }
+void sr_register_all(void);
+int main(void) {
+    guest_setup();
+    sr_register_all();
+    for (unsigned i = 0; i < 4; i++) {
+        install_routine(LEAF_ADDIU, 42u);
+        MEM_W32(EXTRA, i & 1u ? 0x03e00008u : 0u);
+        MEM_W32(EXTRA + 4u, 0x24020007u);
+        sr_module_code_sync_overlays(0u, 0xffffffffu);
+        Call first = call_routine(), second = call_at(EXTRA);
+        if (first.result < 0 || first.v0 != 0x35u) return 10 + i;
+        if (i & 1u ? second.result < 0 || second.v0 != 7u
+                   : second.result != SR_GUEST_INTERP_NOT_EXECUTABLE) return 20 + i;
+    }
+    return 0;
+}
+"""
+        words = {extra: 0x03E00008, extra + 4: 0x24020007}
+        # Windows that agree byte for byte, then two of one slot whose data differ (#6296).
+        for slots, data in (((), {}), ((WINDOW,), {DATA: 1})):
+            with self.subTest(slots=slots):
+                self.piece_main(slots=slots)
+                pieces = capture(size=0x900), capture(words | data, target=extra)
+                main, _, _ = self.build_pieces(*pieces)
+                self.assertEqual(main.count("sr_module_code_register("), 2)
+                exe = self.root / "run.exe"
+                build = subprocess.run(
+                    ["gcc", "-O0", "-DSR_PUBLIC_SAFE", "-DSR_FLIGHT_RECORDER_LINKED",
+                     "-I.", "-Isrc/rt", "-Isrc/core", f"-I{self.root}", "-o", exe, "-x", "c", "-",
+                     *self.root.glob("game_recomp*.c"), *(ROOT / "src/rt" / s for s in RUNTIME_SOURCES), "-lm"],
+                    cwd=ROOT, input=driver, capture_output=True, text=True)
+                self.assertEqual(build.returncode, 0, build.stderr)
+                run = subprocess.run([exe], cwd=self.root, capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertNotIn("CODE_OVERLAY_BIND_FAILED", run.stderr)
+
+    def test_the_capture_that_proves_most_code_runs(self):
+        # Two captures disagree about EXTRA and prove nothing of it. The third has a table that does, so
+        # its translation covers all that the first one covers, and more.
+        extra, table = DATA + 16, DATA + 64
+        self.piece_main(slots=(WINDOW,))
+        words = {extra: 0x03E00008, extra + 4: 0x24020001}
+        main, _, _ = self.build_pieces(capture(words), capture(words | {extra + 4: 0x24020002}),
+                                       capture(words | {table: TARGET, table + 4: extra}))
+        self.assertEqual(main.count("sr_module_code_register("), 2)
+        driver = f"#define EXTRA 0x{extra:08x}u" + r"""
+#define main capture_selftest_main
+#include "tests/native/code_capture_selftest.c"
+#undef main
+void sr_main_module_register(const SrMainModuleRecord *record) { (void)record; }
+void sr_register_all(void);
+int main(void) {
+    guest_setup();
+    sr_register_all();
+    for (unsigned i = 0; i < 4; i++) {
+        install_routine(LEAF_ADDIU, 42u);
+        MEM_W32(EXTRA, 0x03e00008u);
+        MEM_W32(EXTRA + 4u, i & 1u ? 0x24020001u : 0x24020002u);
+        sr_module_code_sync_overlays(0u, 0xffffffffu);
+        Call first = call_routine(), second = call_at(EXTRA);
+        if (first.result < 0 || first.v0 != 0x35u) return 10 + i;
+        if (i & 1u ? second.result < 0 || second.v0 != 1u
+                   : second.result != SR_GUEST_INTERP_NOT_EXECUTABLE) return 20 + i;
+    }
+    return 0;
+}
+"""
+        self.run_pieces(driver)
+
+    def test_recordings_need_no_name_prefix(self):
+        names = property(lambda image: f"piece_{code_capture.fnv1a64(image.data):016x}")
+        with mock.patch.object(code_capture.CaptureImage, "name", names):
+            self.check_gap()
+
+    def test_a_routine_in_a_gap_stays_callable(self):
+        self.check_gap()
+
+    def check_gap(self):
+        # #6296 and docs/ARCHITECTURE.md, Current execution contract. The two
+        # recordings disagree on data. Neither proves the other's code.
+        extra, leaf = DATA + 16, DATA + 96
+        self.piece_main(slots=(WINDOW,))
+        first = capture({extra: 0x03E00008, extra + 4: 0x24020007}, target=extra)
+        second = capture({DATA: 1, TARGET + 8: 0x0C000000 | (leaf >> 2),
+                          leaf: ROUTINE[LEAF], leaf + 4: 0x03E00008})
+        main, _, _ = self.build_pieces(first, second)
+        self.assertEqual(main.count("sr_module_code_register("), 2)
+        self.run_pieces(f"#define EXTRA 0x{extra:08x}u\n#define FAR_LEAF 0x{leaf:08x}u" + r"""
+#define main capture_selftest_main
+#include "tests/native/code_capture_selftest.c"
+#undef main
+void sr_main_module_register(const SrMainModuleRecord *record) { (void)record; }
+void sr_register_all(void);
+int main(void) {
+    guest_setup();
+    sr_register_all();
+    MEM_W32(EXTRA + 4u, 0x24020007u);
+    install_routine(LEAF_ADDIU, 1u);
+    MEM_W32(CAPTURE_TARGET + 8u, 0x0c000000u | (FAR_LEAF >> 2));
+    MEM_W32(FAR_LEAF + 4u, 0x03e00008u);
+    /* A, both, A, B, both. The gap must work in either binding order. */
+    for (unsigned i = 0; i < 5; i++) {
+        MEM_W32(EXTRA, i == 3 ? 0u : 0x03e00008u);
+        MEM_W32(FAR_LEAF, i == 0 || i == 2 ? 0u : LEAF_ADDIU);
+        sr_module_code_sync_overlays(0u, 0xffffffffu);
+        if (i != 3) {
+            Call a = call_at(EXTRA);
+            if (a.result < 0 || a.v0 != 7u) return 10 + i;
+        }
+        if (i != 0 && i != 2) {
+            Call b = call_routine();
+            if (b.result < 0 || b.v0 != 0x35u) return 20 + i;
+        }
+        if (i == 1) sr_stale_register_word(EXTRA, 0x03e00008u);
+        if (i == 2 && !sr_stale_entry_count()) return 30;
+    }
+    return 0;
+}
+""")
+
+    def test_program_keeps_its_code_until_unload(self):
+        # Project dispatch contract (docs/ARCHITECTURE.md). The platform
+        # ladder's mix has four words and no relocations.
+        from test_codegen_runtime_modules import ladder
+
+        spec = ladder.OVERLAYS[0]
+        prx = ladder.build_overlay_prx(spec)
+        offset = ladder.OVERLAY_MIX_OFF
+        mix = Elf(prx).read_at_vaddr(offset, 16)
+        piece = code_capture.Capture(TARGET, TARGET, CALLER_PC, RA, mix, "synthetic")
+        (self.root / "mix.nkcap").write_bytes(code_capture.capture_bytes(piece))
+        words = ", ".join(hex(w) for w in struct.unpack("<4I", mix))
+        for name in ("demo.prx", "code_capture_demo.prx"):
+            with self.subTest(name=name):
+                path = self.root / name
+                path.write_bytes(prx)
+                status, err, _ = self.run_codegen(f"--extra-elf={path}@runtime", f"--code-capture={self.root}")
+                self.assertEqual(status, 0, err)
+                self.run_pieces(f"static const unsigned mix[] = {{{words}}};\n#define OFFSET {offset}\n" + r"""
+#define main capture_selftest_main
+#include "tests/native/code_capture_selftest.c"
+#undef main
+void sr_main_module_register(const SrMainModuleRecord *record) { (void)record; }
+void sr_register_all(void);
+int main(void) {
+    guest_setup();
+    sr_register_all();
+    const SrModuleCode *program = sr_module_code_at(0);
+    for (unsigned i = 0; i < 4; i++) MEM_W32(CAPTURE_TARGET + 4*i, mix[i]);
+    for (unsigned i = 0; i < 2; i++) {
+        if (sr_module_code_bind(program, CAPTURE_TARGET - OFFSET, NULL) != SR_MODULE_BIND_OK) return 1;
+        RecompFn original = sr_module_code_lookup(CAPTURE_TARGET, NULL);
+        CHECK(original != NULL, "missing mix");
+        sr_stale_register_word(CAPTURE_TARGET, mix[0]);
+        CHECK(sr_stale_entry_count(), "missing stale check");
+        for (unsigned j = 0; j < 3; j++) {
+            if (j == 2) {
+                MEM_W32(CAPTURE_TARGET, 0u);
+                CHECK(!sr_module_code_sync_overlays(0, 0xffffffffu), "missing recording bound");
+                MEM_W32(CAPTURE_TARGET, mix[0]);
+            }
+            CHECK(!sr_module_code_sync_overlays(0, 0xffffffffu), "capture bound over PRX");
+            CHECK(sr_module_code_lookup(CAPTURE_TARGET, NULL) == original, "mix changed");
+        }
+        sr_module_code_unbind(program);
+        CHECK(!sr_module_code_lookup(CAPTURE_TARGET, NULL), "mix survived unload");
+        CHECK(!sr_stale_entry_count(), "stale check survived unload");
+    }
+    return g_failures;
+}
+""", overlaps=4)
+
+    def run_pieces(self, driver, overlaps=0):
+        from test_miss_seeds import RUNTIME_SOURCES
+
+        subprocess.run([sys.executable, "tools/title_runtime_config.py",
+                        "--output", str(self.root / "sr_title_config.h")], cwd=ROOT, check=True)
+        exe = self.root / "run.exe"
+        build = subprocess.run(
+            ["gcc", "-O0", "-DSR_PUBLIC_SAFE", "-DSR_FLIGHT_RECORDER_LINKED",
+             "-I.", "-Isrc/rt", "-Isrc/core", f"-I{self.root}", "-o", exe, "-x", "c", "-",
+             *self.root.glob("*.c"), *(ROOT / "src/rt" / s for s in RUNTIME_SOURCES), "-lm"],
+            cwd=ROOT, input=driver, capture_output=True, text=True)
+        self.assertEqual(build.returncode, 0, build.stderr)
+        run = subprocess.run([exe], cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stderr.count("CODE_OVERLAY_BIND_FAILED"), overlaps, run.stderr)
+        self.assertEqual(run.stderr.count("image-overlap"), overlaps, run.stderr)
+
+    def test_a_refused_target_is_not_counted_as_translated(self):
+        self.piece_main(DATA + 16)
+        words = {DATA + 16: 0x03E00008, TARGET: 0x68000000}
+        _, _, err = self.build_pieces(capture(words))
+        self.assertIn("translated 2 functions", err)  # the leaf that the target calls, and DATA + 16
+
+    def test_extra_frame_needs_a_complete_body(self):
+        addr = LOAD + WINDOW - 20
+        self.piece_main(addr)
+        words = {addr: 0x27BDFFF0, addr + 12: 0x03E00008, addr + 16: 0x27BD0010}
+        for case, change in (("valid", {}), ("no frame", {addr: 0x24020001}),
+                             ("no release", {addr + 16: 0}), ("reserved", {addr + 4: 0x68000000}),
+                             ("no return", {addr + 12: 0}), ("branch out", {addr + 4: 0x10800010}),
+                             ("jump in slot", {addr + 4: 0x10800001, addr + 8: 0x03E00008}),
+                             ("reserved in slot", {addr + 4: 0x10800001, addr + 8: 0x68000000}),
+                             ("unsaved return", {addr + 4: 0x8FBF0000}),
+                             ("wrong save", {addr + 4: 0xAFBF0004, addr + 8: 0x8FBF0000}),
+                             ("outside frame", {addr + 4: 0xAFBF7FFC, addr + 8: 0x8FBF7FFC}),
+                             ("save after load", {addr + 4: 0x8FBF0000, addr + 8: 0xAFBF0000}),
+                             ("lost return", {addr + 4: 0x241F0000}),
+                             ("lost return in slot", {addr + 4: 0x10800001, addr + 8: 0x241F0000}),
+                             ("return from elsewhere", {addr + 4: 0x8C9F0000})):
+            with self.subTest(case=case):
+                _, chunks, _ = self.build_pieces(capture(words | change))
+                self.assertEqual(f"void m0_{addr:08x}(" in chunks, not change)
+
+    def test_return_slot_for_direct_entries_and_table_neighbours(self):
+        # System V MIPS ABI, Stack Frame. MIPS32 Vol. II, stores and coprocessor
+        # moves. Allegrex vector stores follow PSP-A3-12/13 and codegen._frame_step.
+        leaf, table, call = DATA + 16, DATA + 64, 0x0C000000 | (TARGET >> 2)
+        for direct in (True, False):
+            addr = LOAD + WINDOW - 36 if direct else TARGET
+            self.piece_main(*([addr] if direct else []))
+            words = {addr: 0x27BDFFF0, addr + 4: 0xAFBF0008, addr + 8: 0, addr + 12: 0,
+                     addr + 16: 0x8FBF0008, addr + 20: 0x03E00008, addr + 24: 0x27BD0010}
+            if not direct:
+                words.update({table: TARGET, table + 4: leaf, leaf: 0x03E00008})
+            for case, edits, valid in (
+                    ("saved", {}, True),
+                    ("adjacent", {8: 0xAFA00004}, True),
+                    ("after reload", {12: 0x8FBF0008, 16: 0xAFA00008}, True),
+                    ("back edge", {8: 0x8FBF0008, 12: 0x1480FFFE, 16: 0xAFA00008}, False),
+                    ("moved stack", {8: 0x27BDFFF8, 12: 0xAFA00010, 16: 0x27BD0008,
+                                     20: 0x8FBF0008, 24: 0x03E00008, 28: 0x27BD0010}, False),
+                    ("frame", {0: 0x27BDFFF1, 24: 0x27BD000F}, False),
+                    ("four-byte alignment", {0: 0x27BDFFF4, 24: 0x27BD000C}, False),
+                    ("slot", {4: 0xAFBF0006, 16: 0x8FBF0006}, False),
+                    ("sw", {8: 0xAFA00008}, False),
+                    ("sb", {8: 0xA3A0000B}, False),
+                    ("sh", {8: 0xA7A0000A}, False),
+                    ("swl", {8: 0xABA0000B}, False),
+                    ("swr", {8: 0xBBA00009}, False),
+                    ("sc", {8: 0xE3A20008}, False),
+                    ("swc1", {8: 0xE7A00008}, False),
+                    ("sv.s", {8: 0xEBA00009}, False),
+                    ("sv.q", {8: 0xFBA00000}, False),
+                    ("svl.q", {8: 0xF7A0000C}, False),
+                    ("svr.q", {8: 0xF7A00002}, False),
+                    ("through a pointer", {8: 0xAC800000}, True),
+                    # A register made from $sp is a pointer whose place is known.
+                    ("pointer to the slot", {8: 0x27A80008, 12: 0xAD000000}, False),
+                    ("pointer beside the slot", {8: 0x27A80008, 12: 0xAD00FFFC}, True),
+                    ("copy of the stack pointer", {8: 0x03A04021, 12: 0xAD000008}, False),
+                    ("copy of a pointer", {8: 0x27A80004, 12: 0x01004825, 16: 0xAD200004, 20: 0x8FBF0008,
+                                           24: 0x03E00008, 28: 0x27BD0010}, False),
+                    ("pointer that is replaced", {8: 0x27A80008, 12: 0x8C880000, 16: 0xAD000000, 20: 0x8FBF0008,
+                                                  24: 0x03E00008, 28: 0x27BD0010}, True),
+                    ("pointer on one path", {8: 0x10800002, 12: 0x03A04025, 16: 0x27A80008, 20: 0xAD000000,
+                                             24: 0x8FBF0008, 28: 0x03E00008, 32: 0x27BD0010}, False),
+                    ("pointer set at the end of a loop", {8: 0xAD000000, 12: 0x1480FFFE, 16: 0x27A80008, 20: 0x8FBF0008,
+                                                          24: 0x03E00008, 28: 0x27BD0010}, False),
+                    ("pointer moved by a loop", {8: 0x27A80000, 12: 0xAD000000, 16: 0x1480FFFE, 20: 0x25080004,
+                                                 24: 0x8FBF0008, 28: 0x03E00008, 32: 0x27BD0010}, True),
+                    # A call puts its own way back into $ra, before its delay slot runs.
+                    ("call", {8: call}, True),
+                    ("call, no reload", {8: call, 16: 0}, False),
+                    ("call by register, no reload", {8: 0x0080F809, 16: 0}, False),
+                    ("call by register, other link", {8: 0x00801009, 16: 0}, True),
+                    ("branch with a link, no reload", {8: 0x04910001, 16: 0}, False),
+                    ("reload before the call", {8: 0x8FBF0008, 12: call, 16: 0}, False),
+                    ("reload on one path", {8: call, 16: 0x10800001, 20: 0, 24: 0x8FBF0008, 28: 0x03E00008,
+                                            32: 0x27BD0010}, True),
+                    ("reload skipped on one path", {8: call, 16: 0x10800002, 20: 0, 24: 0x8FBF0008, 28: 0x03E00008,
+                                                    32: 0x27BD0010}, False),
+                    ("reload in the call's delay slot", {8: call, 12: 0x8FBF0008}, False),
+                    ("reload in a linking branch's slot", {8: 0x04910001, 12: 0x8FBF0008}, False),
+                    ("branch slot", {8: 0x10800001, 12: 0xAFA00008}, False),
+                    ("mfc0", {8: 0x401F6000, 16: 0}, False),
+                    ("mfv", {8: 0x487F0000, 16: 0}, False),
+                    ("mfvc", {8: 0x487F0080, 16: 0}, False),
+                    ("unknown write", {8: 0x60000000}, False)):
+                with self.subTest(direct=direct, case=case):
+                    piece = capture(words | {addr + k: v for k, v in edits.items()})
+                    _, chunks, _ = self.build_pieces(piece)
+                    self.assertEqual(f"void m0_{addr if direct else leaf:08x}(" in chunks, valid)
+
+    def test_a_direct_call_cannot_split_an_epilogue(self):
+        self.piece_main(LEAF + 4)
+        self.assertNotIn(f"void m0_{LEAF + 4:08x}(", self.build_pieces(capture())[1])
+
+    def test_a_new_frame_calls_another_method(self):
+        frame, leaf = DATA + 16, DATA + 64
+        self.piece_main(frame)
+        words = {frame: 0x27BDFFF0, frame + 4: 0xAFBF0000, frame + 8: 0x0C000000 | (leaf >> 2),
+                 frame + 16: 0x8FBF0000, frame + 20: 0x03E00008, frame + 24: 0x27BD0010}
+        for word in (0x03E00008, 0x68000000):
+            with self.subTest(word=word):
+                _, chunks, _ = self.build_pieces(capture(words | {leaf: word}))
+                self.assertIn(f"void m0_{frame:08x}(", chunks)
+                self.assertEqual(f"void m0_{leaf:08x}(" in chunks, word == 0x03E00008)
+
+    def test_play_review_checks_the_same_slot_without_miss_seeds(self):
+        import nk_cli
+
+        disc = "ULUS99998"
+        self.piece_main(DATA + 16)
+        cache = self.root / "cache" / "packages" / disc
+        cache.mkdir(parents=True)
+        (cache / "manifest.json").write_text('{"executable":{"base":%d}}' % TEXT_VADDR)
+        shutil.copyfile(self.elf, cache / "selected.elf")
+        folder = nk_cli.bringup_capture_dir(self.root, disc)
+        folder.mkdir(parents=True)
+        for data in (1, 2):
+            piece = capture({DATA: data, DATA + 16: 0x03E00008})
+            (folder / code_capture.capture_file_name(piece)).write_bytes(code_capture.capture_bytes(piece))
+        with mock.patch.object(codegen, "capture_outcomes", wraps=codegen.capture_outcomes) as review:
+            nk_cli._review_play(self.root, disc)
+        review.assert_called_once()
+        self.assertIn(DATA + 16, dict(review.call_args.args[1].functions))
+        self.assertTrue((folder.parent / "rebuild").is_file())
+
+    def test_three_snapshots_must_agree_on_later_code(self):
+        self.piece_main()
+        addr = DATA + 16
+        words = {addr: 0x03E00008, addr + 4: 0x24020001}
+        main, _, _ = self.build_pieces(capture(words), capture(words | {addr + 4: 0x24020002}),
+                                       capture(words | {DATA: 1}, target=addr))
+        self.assertEqual(main.count("sr_module_code_register("), 2)
+
+    def test_table_needs_a_known_neighbour_and_complete_body(self):
+        self.piece_main()
+        leaf, table = DATA + 16, DATA + 64
+        good = {table: TARGET, table + 4: leaf, leaf: 0x03E00008, leaf + 4: 0}
+        for case, fault in (("valid", {}), ("unknown", {table: DATA}), ("isolated", {table: 0}),
+                            ("unaligned", {table + 4: leaf + 1}), ("no return", {leaf: 0}),
+                            ("reserved", {leaf + 4: 0x68000000}), ("jump", {leaf + 4: 0x03E00008}),
+                            ("refused neighbour", {TARGET: 0x68000000}),
+                            ("neighbour refused by emitter", {TARGET: 0x40000008}),
+                            ("call refused by emitter", {TARGET + 8: 0x40000008}),
+                            ("slot refused by emitter", {TARGET + 12: 0x40000008}),
+                            ("neighbour refused later", {TARGET + 4: 0x68000000}),
+                            ("release", {leaf + 4: 0x27BD0010})):
+            with self.subTest(case=case):
+                _, chunks, err = self.build_pieces(capture(good | fault))
+                if "by emitter" in case:
+                    self.assertIn(f"captured target 0x{TARGET:08x} has no translation", err)
+                self.assertEqual(f"void m0_{leaf:08x}(" in chunks, not fault)
+
+    def test_paired_table_checks_both_zero_words(self):
+        self.piece_main()
+        leaf, table = DATA + 16, DATA + 64
+        words = {leaf: 0x03E00008, table: leaf, table + 8: TARGET}
+        for offset in (None, 4, 12):
+            with self.subTest(offset=offset):
+                fault = {} if offset is None else {table + offset: 1}
+                _, chunks, _ = self.build_pieces(capture(words | fault))
+                self.assertEqual(f"void m0_{leaf:08x}(" in chunks, not fault)
+
+    def test_merge_compares_both_bodies_in_overlapping_windows(self):
+        self.piece_main()
+        other = DATA + 16
+        words = {other: 0x03E00008, other + 4: 0x24020001}
+        for change, count in (({DATA: 1}, 1), ({LEAF: 0x24820031}, 2), ({other + 4: 0}, 2)):
+            with self.subTest(change=change):
+                main, chunks, _ = self.build_pieces(
+                    capture(words, size=0xA00), capture(words | change, target=other,
+                                                       load=LOAD + 4, size=WINDOW - 4))
+                self.assertEqual(main.count("sr_module_code_register("), count)
+                self.assertIn(f"void m{count - 1}_{other:08x}(", chunks)
+                self.assertIn(f"void m0_{TARGET:08x}(", chunks)
+
+    def test_changed_table_does_not_lose_a_proven_method(self):
+        self.piece_main()
+        addr = DATA + 16
+        words = {addr: 0x03E00008, addr + 4: 0x24020001}
+        main, chunks, _ = self.build_pieces(
+            capture(words), capture(words | {DATA + 64: TARGET, DATA + 68: addr}))
+        self.assertEqual(main.count("sr_module_code_register("), 1)
+        self.assertIn(f"void m0_{addr:08x}(", chunks)
+
+    def test_jump_in_a_delay_slot_is_no_call(self):
+        addr = DATA + 16
+        for offset in (0, 4):
+            with self.subTest(offset=offset):
+                self.piece_main()
+                blob = bytearray(self.elf.read_bytes())
+                struct.pack_into("<I", blob, Elf(blob).segments[0]["off"] + offset,
+                                 0x08000000 | (addr >> 2))
+                self.elf.write_bytes(blob)
+                _, chunks, _ = self.build_pieces(capture({addr: 0x03E00008}))
+                self.assertEqual(f"void m0_{addr:08x}(" in chunks, offset == 0)
+
+    def test_gap_needs_a_traced_call(self):
+        # #6296, Chinatown Wars. A gap alone tells us nothing about its contents.
+        base = 0x08804400
+        for target in (base + 8, base + 32):
+            with self.subTest(target=target):
+                self.piece_main(target, slots=())
+                piece = code_capture.Capture(base, base, CALLER_PC, RA,
+                                             struct.pack("<4I", 0x03E00008, 0, 0x03E00008, 0))
+                main, chunks, _ = self.build_pieces(piece)
+                self.assertNotIn("sr_capture_slots", main)
+                self.assertEqual("void m0_08804408(" in chunks, target == base + 8)
 
     def test_codegen_translates_and_registers_a_capture_folder(self):
         folder = self.root / "captures"
