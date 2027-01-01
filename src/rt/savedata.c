@@ -25,7 +25,7 @@
  * the descriptor-relative primitives it needs are hidden and the seam would
  * silently fall back to its fail-closed backend. */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
-#define _GNU_SOURCE /* renameat2 */
+#define _GNU_SOURCE /* RENAME_NOREPLACE */
 #elif defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE /* renameatx_np */
 #endif
@@ -47,6 +47,9 @@
 #include <string.h>
 #include <stdint.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/syscall.h>    /* SYS_renameat2: stage_move */
+#endif
 #include <time.h>
 
 /* No by-name deletion primitive is defined here any more. Destructive
@@ -3437,7 +3440,8 @@ static int stage_move(SdInstall *in, const SavedataDir *parent, const char *leaf
     /* POSIX can't move an open folder itself, so its name is checked as the last thing before. */
     const char *name = strrchr(in->dir.dir, '/') + 1;
 #ifdef RENAME_NOREPLACE
-    moved = stage_in_place(in) && !renameat2(in->home.root.fd, name, to, leaf, RENAME_NOREPLACE);
+    /* By its number, because Android has the function only from API 30 on. */
+    moved = stage_in_place(in) && !syscall(SYS_renameat2, in->home.root.fd, name, to, leaf, RENAME_NOREPLACE);
 #else
     moved = stage_in_place(in) && !renameatx_np(in->home.root.fd, name, to, leaf, RENAME_EXCL);
 #endif
