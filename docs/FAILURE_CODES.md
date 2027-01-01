@@ -24,7 +24,7 @@ The stages, in pipeline order:
 | Stage | What runs | Bring-up report stage |
 | --- | --- | --- |
 | `inspect` | Reading the disc image, its title information and its executable layout | `inspect` |
-| `decrypt` | Built-in decryption of the game's own executable and modules | runs before `inspect` |
+| `decrypt` | Built-in decryption of the game's own executable and modules, or a separate updater font import | game decryption runs before `inspect` |
 | `import` | Staging the game's files and guest modules and planning their load addresses | `prepare_import` |
 | `analyze` | Finding the code, imports and executable regions in the executable and modules | `analyze` |
 | `codegen` | Generating C from the analyzed code | `codegen` |
@@ -89,7 +89,7 @@ The **Where** column of each table names the places a code can appear:
 | `INVALID_ISO` | report | The input is not a readable PSP disc image, or its title information is invalid. |
 | `HOMEBREW_ALREADY_ADDED` | player | The same homebrew `EBOOT.PBP` was added before from another folder; a program is added from one folder. |
 | `HOMEBREW_FOLDER_UNSUPPORTED` | player | The homebrew program's folder cannot come with it: too large, a link or cloud file inside, a name a Memory Stick cannot hold, a personal folder, or a package not named `EBOOT.PBP`. |
-| `HOMEBREW_KERNEL_MODE_UNSUPPORTED` | player | The package's homebrew is kernel-mode or a custom-firmware plugin, which needs the PSP's own kernel and firmware. |
+| `HOMEBREW_KERNEL_MODE_UNSUPPORTED` | player | The homebrew program declares kernel mode. Nakagawa runs user-mode homebrew. |
 | `HOMEBREW_KEY_TAKEN` | player | Another program already has the library key this homebrew program would get. |
 | `ISO_CORRUPT` | player | The picked file is not a PSP disc image. |
 | `LIBRARY_RECORD_INVALID` | report | A record in the bring-up library holds a field Nakagawa cannot read, such as a `disc_key_version` other than 0, 1 or 2; the run's output names the record and the field. |
@@ -112,13 +112,13 @@ message and code, and puts both in the developer log.
 
 | Code | Where | Meaning |
 | --- | --- | --- |
-| `CONTEXT_REQUIRED` | decrypt, player | The file is bound to the console that installed it (its fuse ID). It is refused unless your own PSP's Fuse ID is in `<user data>/keys/console_fuse_id.json` ([Console-bound content](SETUP.md#console-bound-content-your-psps-fuse-id)); the PGD and PSP-EDAT readers don't use that file yet. |
+| `CONTEXT_REQUIRED` | decrypt, player | The file is bound to the console that installed it (its fuse ID). It is refused unless your own PSP's Fuse ID is in `<user data>/keys/console_fuse_id.json` ([Console-bound content](SETUP.md#console-bound-content-your-psps-fuse-id)). The PGD and PSP-EDAT readers report `PGD_CONTEXT_REQUIRED` and `EDATA_CONTEXT_REQUIRED` for a missing Fuse ID. |
 | `DECOMPRESS_FAILURE` | decrypt, player | The decrypted payload does not decompress; the file looks damaged or changed. |
 | `DISC_DECRYPT_MEMBER_MISSING` | decrypt | An encrypted file found on the disc image was gone when the tools came to decrypt it: the image changed or was cut short during the run. The disc's other files are still decrypted. |
 | `FIRMWARE_OUT_OF_SCOPE` | decrypt, player | The file is PSP system software, is read from the `PSP_GAME/SYSDIR/UPDATE` folder of a disc image, is a loose file or package whose module header declares the VSH (system menu) attribute, or carries a tag firmware uses and is not one of the game's own library modules read from `PSP_GAME/USRDIR` of its disc image ([Encrypted executables](SETUP.md#encrypted-executables)). Nakagawa refuses such a file before any key is read. The Experimental updater font importer runs separately ([Your own firmware](SETUP.md#your-own-firmware)). |
 | `INTEGRITY_FAILURE` | decrypt, player | The file's signature or hash check failed; the file looks damaged or changed. |
 | `IO_FAILURE` | decrypt, disc, player | The input could not be read or the output could not be written; for a disc image added from the command line, the library that chooses its folder could not be read. |
-| `KEY_FILE_INVALID` | decrypt, player | The supplied key file is missing or invalid. |
+| `KEY_FILE_INVALID` | decrypt, player | The supplied key file could not be loaded. For a missing file, `nk_decrypt` prints a note and continues with an empty key store. |
 | `KEY_REQUIRED` | decrypt, player | The file needs a key the built-in table does not carry; `nk_decrypt` names the entry. |
 | `MALFORMED_INPUT` | decrypt, player | The encrypted container is malformed. |
 | `OUTPUT_EXISTS` | decrypt, player | A file is already where the decrypted copy would go. |
@@ -257,7 +257,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `COMPILE_FAILED` | report | The generated C did not compile. |
 | `PACKAGE_TOOLCHAIN_MISSING` | route | The C compiler or a build tool was not found. |
 | `PACKAGE_TOOLCHAIN_VERSION_FAILED` | route | Make or the C compiler did not report a version. |
-| `PRODUCTION_RUNTIME_BACKEND_UNAVAILABLE` | report | A private-backend build (`PUBLIC_SAFE=0`) needs the PGF and PGD backends, which this checkout does not have. |
+| `PRODUCTION_RUNTIME_BACKEND_UNAVAILABLE` | report | The report recognized a message about missing private PGF and PGD backends. The Makefile accepts only `PUBLIC_SAFE=1`. |
 
 ## package
 
@@ -289,7 +289,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `PACKAGE_INVALID_MANIFEST` | route | The title manifest is invalid. |
 | `PACKAGE_INVALID_PATH` | route | A path given to the build is invalid. |
 | `PACKAGE_INVALID_PLAN` | route | The build plan is invalid. |
-| `PACKAGE_INVALID_TARGET` | route | The package target is not one the build supports (the host or an Android ABI). |
+| `PACKAGE_INVALID_TARGET` | route | The package target is not one the build supports (`host` or `android`). |
 | `PACKAGE_LICENSE_RECORD_MISSING` | route | A bundled component has no licence record. |
 | `PACKAGE_LICENSE_RECORD_MISMATCH` | route | A copied DLL is not the file its package record describes, so its package version cannot be stated. |
 | `PACKAGE_LICENSE_TEXT_MISSING` | route | A bundled component's licence text is missing. |
@@ -306,8 +306,8 @@ Do not rename, remove or rewrite modules in the original image.
 | `PACKAGE_REUSE_REFUSED` | route | The reusable package's cache key differs from this build's, so its generated C is not reused. |
 | `PACKAGE_REVALIDATION_FAILED` | player | The installed package failed its check. |
 | `PACKAGE_ROUTE_FAILED` | route | The package route stopped on a file-system or value error that carries no more specific route code. |
-| `PACKAGE_UNSUPPORTED_PATH` | route | A path has spaces or characters the Make recipes cannot quote, and no short-name form exists. For the output directory this also means that no other folder could be used for the build: not beside the data folder, not the temporary folder and not the drive's root. `NK_BUILD_ROOT` can name one. An enhancement data root is read in place, so only its short form or a move to another location helps. On Windows also: the folder's name has a letter or a character the build tools can't read, and no other name for it could be made in `C:\ProgramData`; use folders with plain letters (`--user-data-root`). |
-| `RUNTIME_PACKAGE_NOT_READY` | player | The game has no usable package for this launch. It may be missing, incompatible, or a transferred Android package may have been refused (`ANDROID_IMPORT_*`, each with its own sentence on the card). Use **Copy details** to see the reason. On a PC, use the build or repair action the game page offers. On Experimental Android, check the matching stock export and its two inbox folders; the launcher APK does not build a replacement. |
+| `PACKAGE_UNSUPPORTED_PATH` | route | A path has spaces or characters the Make recipes cannot quote, and no short-name form exists. For the output directory this also means that no other folder could be used for the build: not beside the data folder, not the temporary folder and not the drive's root. `NK_BUILD_ROOT` can name one. For an enhancement data root, the build could find no usable name or link. Move it to a folder with a plain name. On Windows also: the folder's name has a letter or a character the build tools can't read, and no other name for it could be made in `C:\ProgramData`; use folders with plain letters (`--user-data-root`). |
+| `RUNTIME_PACKAGE_NOT_READY` | player | The game has no usable package for this launch. It may be missing, incompatible, or a transferred Android package may have been refused (`ANDROID_IMPORT_*`, each with its own sentence on the card). Use **Copy details** to see the reason. On a PC, use the build or repair action the game page offers. On Android, check that the [exported file](ANDROID_DEVELOPMENT.md#import-a-pc-package-for-a-disc-in-the-library) matches the disc, the way to play (stock or Ace) and the chosen Ace parts. The app does not build a replacement. |
 | `PACKAGE_FOLDER_LOCKED` | route, player | On Windows, the builder could not move the new package folder into place because access to it was denied. Often another program, such as a security scan of the new files, still had it open: wait a moment and build again. If it keeps happening, read the path in **Copy details** and check that you are allowed to write to that folder. Keep the package cache and leave security software enabled. |
 | `PACKAGE_RESTORE_UNREADABLE` | player | The builder could not list the cache for a package left aside by an interrupted swap. Keep the cache and previous copies, check the drive and folder access, then retry the build. |
 | `ENCRYPTED_EXECUTABLE` | player | The disc's EBOOT.BIN could not be decrypted by the built-in check, and no usable decrypted executable was available. Read the reason in **Copy details**. If you have a decrypted EBOOT.elf from your own disc, place it in the per-title folder named in the details. Keep the original image unchanged. |
@@ -414,7 +414,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `STICK_IN_USE` | player | Another game, or another copy of Nakagawa, has the shared Memory Stick, so this game was not started or the Saves page change was refused. The card names the running game when it can; close it and try again. |
 | `TITLE_DATA_MISSING` | player | The data folder the title manifest names was not found when the game was launched. |
 | `TITLE_PROFILE_INVALID` | player | The title settings or the manifest-based data-folder check could not be verified. Check **Copy details** before editing or replacing any files. |
-| `UNRESOLVED_DISPATCH_TARGET` | report | The runtime refused a jump to code it has no translation for. |
+| `UNRESOLVED_DISPATCH_TARGET` | report | The failed run logged a jump with no compiled target. The interpreter can run code in a registered executable span, so the jump alone does not tell you why the run failed. |
 | `UNSUPPORTED_IMPORT` | report | The game called a system function Nakagawa does not provide. |
 | `UNSUPPORTED_INSTRUCTION` | report | The game ran an instruction the generated code and the interpreter do not cover. |
 | `WINDOWS_BLOCKED_START` | player | Windows blocked the runtime from starting. |
@@ -442,8 +442,8 @@ Do not rename, remove or rewrite modules in the original image.
 | `ANDROID_SDL3_HEADERS_MISSING` | player | Build for Android: SDL3's headers were not found beside the build tools. |
 | `BUILD_LIBRARIES_MISSING` | route | A Linux package build was asked for on a system without SDL3's or Vulkan's development files (headers and link libraries), which a game is compiled and linked against. The message names each missing piece and the package that provides it, or the [container route](SETUP.md#build-games-on-a-read-only-system) on a system whose own files are read-only. When Vulkan's files could not be checked (no Make or compiler, a build folder that cannot be written, a Makefile or `LIBS` that Make or the shell cannot read, or a compiler or linker that stops for another reason), that is not this code: the planner prints `BUILD_LIBRARIES_UNCHECKED:` with the reason on a line of its own, and the build goes on and names the fault itself. Nothing was generated or compiled. `nk_cli.py build-package` reports it as a failed `preflight`, which the player shows as "Build not started". |
 | `BUILD_TOOLCHAIN_MISSING` | player | “Data folder path not usable for building” means a semicolon in the Windows data folder path keeps downloaded tools off PATH and Nakagawa could not find another usable toolchain. “A build tool is missing” names the first missing system tool (Python, GCC or Make) and, on Linux, the package that provides it. The details say where Nakagawa looked. On a Linux system whose own files are read-only (SteamOS, Fedora Silverblue), it names the [container route](SETUP.md#build-games-on-a-read-only-system) instead. |
-| `BUILD_TOOLS_BLOCKED` | player | Build, or Settings > Notices, found something in the downloaded build tools folder that downloading the tools again cannot replace: a folder where a tool's file belongs, a file where a folder belongs, or a link or junction inside the folder (the whole folder may be moved and replaced by a link or junction; a link to a folder that cannot be found is reported here too). No download was offered and nothing was changed. The card names the folder and the path; moving that item away, or Remove build tools in Settings, clears it. For a link to a folder that cannot be found, the card leads with connecting the drive the folder is on, then Try again where the card offers it (a build for this device), and names Remove build tools for a folder that is gone (#4562). |
-| `BUILD_TOOLS_UNCHECKED` | player | Build, or Settings > Notices, could not finish checking the downloaded build tools: a file or folder in the build tools folder could not be read (access denied, a disconnected drive), or `installed.json` lists more files than the player checks or a GCC version it cannot read. Nothing was downloaded or changed. The card names the folder and what stopped the check, and Build offers Try again; for a record past the player's limits, which every check finds again, the card points to Remove build tools instead and offers no Try again (#4562). |
+| `BUILD_TOOLS_BLOCKED` | player | Build, or Settings > Third-party notices, found something in the downloaded build tools folder that downloading the tools again cannot replace: a folder where a tool's file belongs, a file where a folder belongs, or a link or junction inside the folder (the whole folder may be moved and replaced by a link or junction; a link to a folder that cannot be found is reported here too). No download was offered and nothing was changed. The card names the folder and the path; moving that item away, or Remove build tools in Settings, clears it. For a link to a folder that cannot be found, the card leads with connecting the drive the folder is on, then Try again where the card offers it (a build for this device), and names Remove build tools for a folder that is gone (#4562). |
+| `BUILD_TOOLS_UNCHECKED` | player | Build, or Settings > Third-party notices, could not finish checking the downloaded build tools: a file or folder in the build tools folder could not be read (access denied, a disconnected drive), or `installed.json` lists more files than the player checks or a GCC version it cannot read. Nothing was downloaded or changed. The card names the folder and what stopped the check, and Build offers Try again; for a record past the player's limits, which every check finds again, the card points to Remove build tools instead and offers no Try again (#4562). |
 | `CACHE_CLEAR_FAILED` | player | Some files in the shared-library cache could not be removed. |
 | `CANCELLED` | decrypt, disc, player | The operation was cancelled; nothing was kept. |
 | `CHEAT_DB_BAD_ARGUMENT` | player | A cheat database step was given no pinned source, file or transport. |
@@ -466,7 +466,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `DESTINATION_WRITE_FAILED` | player | A verified download could not be moved into place, or its downloads folder could not be prepared. |
 | `DISC_IMPORT_FAILED` | player | The launcher could not copy the picked Android document into its library. The message names the cause. |
 | `DISC_PATH_TOO_LONG` | player | The disc image picked in the file picker, or dropped alone on the window, is in a folder too deep to read, so it was not added. |
-| `DISC_PICKER_FAILED` | player | The file picker for a disc image, or on Android for a game's own decrypted files, could not open, whichever button or key opened it (such as **Choose a disc image**, **Choose an .iso file** or **Choose files**). The card's details give the system's reason. Nothing was added. |
+| `DISC_PICKER_FAILED` | player | The file picker for a disc image, or on Android for a game's own decrypted files, could not open, whichever button or key opened it (such as **Choose a disc image** or **Choose files**). The card's details give the system's reason. Nothing was added. |
 | `DISK_FULL` | player | The system reported that the disk is full while a file or folder was being saved, or the drive has too little room for the build tools the ZIP unpacks ([#4266](https://github.com/Jstar269/nakagawa-recomp/issues/4266)). |
 | `DISK_WRITE_FAILED` | player | A folder or file for the build tools could not be made or written, or the Python runtime could not be prepared or moved into app data. When the system gave a reason, the message includes it. |
 | `ERROR_UNKNOWN` | player | The player raised an error without a code. This is a defect in the player. |

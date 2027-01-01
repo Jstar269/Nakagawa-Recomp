@@ -1,6 +1,6 @@
 # Getting help
 
-Nakagawa Recomp is a small, early project run by one maintainer. This page tells you where to take each kind of
+Nakagawa Recomp is run by one maintainer. This page tells you where to take each kind of
 question. If a report or log is needed, review it and paste only the relevant, sanitized lines. Do not post
 full reports, full logs, saves, game files, decrypted files, private paths or personal data.
 
@@ -14,7 +14,7 @@ full reports, full logs, saves, game files, decrypted files, private paths or pe
 | [Help](https://github.com/Jstar269/nakagawa-recomp/discussions/categories/help) | Ask a question when you're stuck setting up the player or building a game. Mark the answer that fixed it. |
 | [Compatibility reports](https://github.com/Jstar269/nakagawa-recomp/discussions/categories/compatibility-reports) | Talk about a game with other players. To report how far it gets, use the [game report form](https://github.com/Jstar269/Nakagawa-Recomp/issues/new?template=game_report.yml). |
 | [Ideas](https://github.com/Jstar269/nakagawa-recomp/discussions/categories/ideas) | Pitch an idea for the player or a feature you'd like to see. |
-| [Show and tell](https://github.com/Jstar269/nakagawa-recomp/discussions/categories/show-and-tell) | Share screenshots, clips and setups running in Nakagawa. |
+| [Show and tell](https://github.com/Jstar269/nakagawa-recomp/discussions/categories/show-and-tell) | Share your own screenshots, short clips and setups running in Nakagawa. Leave out personal data. |
 
 ## Find the right place
 

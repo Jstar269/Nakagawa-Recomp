@@ -58,7 +58,7 @@ By making a contribution to this project, I certify that:
 
 ## 3. How to Sign Off Commits (Optional)
 
-If you choose to certify your contribution under DCO 1.1, append a `Signed-off-by:` line with your real name and email address to every commit in the pull request:
+If you choose to certify your contribution under DCO 1.1, append a `Signed-off-by:` line with your real name and email address to each commit as you make it (commits already pushed stay as they are):
 
 ```text
 Signed-off-by: Real Name <email@example.com>
@@ -84,7 +84,7 @@ The process is meant to be forgiving. An unticked box, a missing sign-off or an 
 - History is not rewritten to add sign-offs to commits already merged.
 - If you want to sign off your own work, do it before the first push with `git commit -s`. If the
   branch is already pushed, add a new signed-off commit for later work or leave the existing commits
-  as they are: a missing sign-off is not a merge blocker (Section 4). Never rebase or force-push a
+  as they are: a missing sign-off is not a merge blocker. Never rebase or force-push a
   pushed branch (`AGENTS.md` Section 10), and never amend a commit whose exact head has been pushed.
   Only the person does this; an agent never adds a sign-off.
 
@@ -97,5 +97,5 @@ git commit -s  # before the first push
 ## 5. Maintenance & Enforcement
 
 - The pull request template (`.github/PULL_REQUEST_TEMPLATE.md`) asks every contributor to confirm their right to submit and to disclose third-party material and AI assistance.
-- **DCO is not a required status check on the public repository.** A sign-off is optional (§4), so a required check would block contributions this policy accepts.
+- **DCO is not a required status check on the public repository.** A sign-off is optional (Section 4), so a required check would block contributions this policy accepts.
 - Making sign-off required again is a maintainer policy change to this document, not a repository setting alone.

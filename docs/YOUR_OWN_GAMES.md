@@ -7,19 +7,19 @@ game you own, what it does for you, and its current limits.
 
 ## Status of retail games
 
-Nakagawa Recomp never downloads games, keys, firmware or fonts. You bring your own.
+Bring your own game. Nakagawa includes replacement fonts. It never downloads games, PSP firmware or PSP fonts.
 
 A game the maintainer has tested on a documented route keeps exactly the status its recorded evidence supports, as listed in [`COMPATIBILITY.md`](COMPATIBILITY.md). Any other retail game is:
 
 - **Experimental**, if someone has seen it start or run but the maintainer hasn't checked it; or
 - **Untested**, if no one has reported on it.
 
-Importing a disc doesn't change its status. On the library card and the title page, a game no one has reported on reads **UNTESTED** and one someone has seen start reads **EXPERIMENTAL**; the **Game found** card says **NOT TESTED YET** for both. Neither word means anyone knows yet how well it runs, and once the game's package is built its card reads **READY**.
+Importing a disc doesn't change its status. For a game without a recorded result, the library and title page say **UNTESTED** or, if the game has been seen to start, **EXPERIMENTAL**. The **Game found** card says **NOT TESTED YET** for both. Once the package passes its check, the library card reads **READY**.
 
 ## What you need
 
-- **Windows 11 x64** with a Vulkan-capable graphics card and current GPU drivers is the published player route.
-  The [Linux x64 development player](LINUX_DEVELOPMENT.md#the-player-on-linux) and the
+- **Windows 11 x64** with a Vulkan-capable graphics card and current GPU drivers is the main player route.
+  The [Experimental Linux x64 archive](SETUP.md#linux-x64-archive-experimental) and the
   [Experimental Android app](ANDROID_DEVELOPMENT.md) have their own setup and limits. A Windows disc result
   does not establish compatibility on those platforms.
 - **A disc image of a game you own, as an uncompressed `.iso`, or the**
@@ -37,8 +37,9 @@ Importing a disc doesn't change its status. On the library card and the title pa
   from your own PSP's `flash0:/font/`. They are plain files; Nakagawa reads them
   from a local folder as they are and decrypts nothing. The project
   doesn't include, share or upload them. Connect your PSP by USB as [Copying the fonts from your PSP](SETUP.md#copying-the-fonts-from-your-psp)
-  describes and choose **GET FONTS FROM MY PSP** in **Settings > PSP FONTS**, or
-  copy them to a folder and choose **CHOOSE FONT FILES** there. From a source
+  describes and choose **Get fonts from my PSP** under **Settings > PSP fonts > Other ways**, or
+  copy them to a folder and choose **Choose font files** there. You can also
+  [get the fonts from a game disc](SETUP.md#your-own-firmware) (Experimental). From a source
   checkout, `python tools/nk_cli.py fonts import <folder>` does the same; the
   release ZIP has no `python` on `PATH`, so use the Settings page there.
   If two files cover the same slot, the command takes `--choose <slot>=<file>`
@@ -56,8 +57,10 @@ the keyboard and controller controls; [`SHOWCASE.md`](SHOWCASE.md) has the demos
 What to expect: for the Windows walkthrough, use [Your first game](FIRST_GAME.md).
 Adding an image identifies the disc and prepares it; the
 [compatibility record](COMPATIBILITY.md), not a successful import alone, says
-how far a game is known to run. **BUILD GAME** recompiles the game while you
-watch, and **PLAY** starts it once the package checks out. For most retail discs the
+how far a game is known to run. On a computer, **Build games when added** is on by default
+under **Settings > Build tools and cache**. The player queues a new game when it has the files
+it needs and no build yet. With that switch off, choose **BUILD GAME** on the game's page.
+**PLAY** starts it once the package checks out. For most retail discs the
 player first decrypts the game's program from your own disc, on your PC. Building needs a
 toolchain: CPython, GCC and GNU Make. The full Windows release ZIP carries its pinned tools.
 On Windows, a build that supports the optional tool download can ask for consent when tools are missing.
@@ -78,13 +81,13 @@ named limit, when the package is built or when the game first starts
    is recognized without extra options.
 3. It checks the game's program file:
    - An **unencrypted** program, including a disc that carries an unencrypted
-     `BOOT.BIN`, is picked automatically. Homebrew and the project's showcase
-     demos are in this group.
+     `BOOT.BIN`, is picked automatically. This includes the project's showcase
+     demos and homebrew with a plain program.
    - An **encrypted** program is decrypted from your own disc on your PC, into
      the game's folder (`<user data>/titles/<DISC_ID>/decrypted/`). If a file can't
      be decrypted, the game card says which one and why, and an `EBOOT.elf` you
      put in that folder later is picked up automatically when you build.
-4. Once an unencrypted program is available, click **BUILD GAME**
+4. If you need to start the build yourself, click **BUILD GAME**
    (or **REBUILD GAME** when the package is out of date).
    - If the manifest reads BSS metadata from the disc's `~PSP` program header,
      `build-package` takes it straight from the disc image; you don't need to
@@ -175,14 +178,12 @@ before BUILD GAME), it decrypts the disc's encrypted `EBOOT.BIN` and
 encrypted modules on your PC, the way PPSSPP does, with the public game key
 tables it carries. Each decrypted file goes into the per-title folder below
 only after it checks out as a valid PSP program. Nothing is downloaded or
-uploaded, and nothing leaves your PC. Nakagawa never reads a key file, and for
-now it is built to refuse PSP system software: it refuses those files by tag, by form
+uploaded. The disc check reads no key file. It refuses PSP system software by tag, by form
 and, in a disc image, by path, and carries no key for the kernel, VSH,
 updater, Media Engine or system-menu tags on its refusal list
-([how](SETUP.md#encrypted-executables)). Using your own firmware on your PC is planned
-([Your own firmware](SETUP.md#your-own-firmware)). The library files a game ships in its own folder on the disc
-(`libfont.prx`, `psmf.prx` and the like) are part of the game and are decrypted
-with it; the same file from anywhere but your disc image is refused. You only
+([how](SETUP.md#encrypted-executables)). You can separately
+[import fonts from your own updater](SETUP.md#your-own-firmware). For libraries that share a tag with system
+software, the player must read the file from `PSP_GAME/USRDIR` on your disc image. You only
 need to put files there yourself when a file can't be decrypted.
 
 This is not legal advice. Laws on decrypting and copying games differ by
@@ -277,9 +278,9 @@ is replaced. Homebrew is
 **Experimental**: nobody has checked a program unless [`COMPATIBILITY.md`](COMPATIBILITY.md#homebrew-limits)
 says so. Your `EBOOT.PBP` and its folder are only read, never changed.
 
-Some homebrew can't run, and the player says which kind when you pick it: an encrypted program it can't
-decrypt, kernel-mode homebrew and custom-firmware plugins (they need the PSP's own kernel), and anything that is
-not a PSP program. A program that writes its own machine code while it runs, such as an emulator with a JIT,
+The player refuses an encrypted program it can't decrypt, kernel-mode homebrew and anything that isn't
+a PSP program when you pick it. A call to an unsupported custom-firmware function stops the run.
+A program that writes its own machine code while it runs, such as an emulator with a JIT,
 starts and then stops at the first jump into that code. A folder too large to copy (over 1 GiB, 4,096 files and folders, or 16 levels
 of folders), one that holds a link or a file kept in the cloud, one with a name a PSP's Memory Stick can't hold,
 and one that is or holds one of your personal folders (your home folder, Desktop, Documents, Downloads and the
@@ -314,8 +315,8 @@ that begin with `AUTHENTIC:`.
 - Highlights on a texture — `sp-one`.
 - Blending compressed textures — `al-dxt1`, `al-dxt3`, `al-dxt5-a`, `al-dxt5-b`.
 
-**Speed.** The processor and the graphics chip don't keep a PSP's exact timing. `SR_GE_TIMING=1` turns that on for the
-graphics chip. Reading from the Memory Stick takes no extra time, and the times for reading a disc are estimates.
+**Speed.** The processor and the graphics chip don't keep a PSP's exact timing. `SR_GE_TIMING=1` turns on a timing
+model for the graphics chip. Reading from the Memory Stick takes no extra time, and disc read times are estimates.
 
 When Vulkan can't draw something and the software renderer takes over, the log gives each reason once. Enhanced and
 Ace don't write these lines.
@@ -337,16 +338,17 @@ fullscreen**. In Enhanced, Tab and F9 fast-forward a game, which they don't do i
 Authentic again.
 
 The Graphics preset and Play mode stay above six tabs on Settings > Enhanced and on a game's **Enhanced options**
-page: **Picture** (Texture filtering, Widescreen, Sharper enlarging, Texture pack, Full 32-bit colour, Supersampling,
-Smooth far textures, Texture scaling, Smart 2D filter, 32-bit depth, Crisp system text, Sharp game text, Sharper
-movies and HDR output), **Motion** (Smooth motion, Low latency and Frame pacing), **Sound** (Clean pitched sound and Unclipped sound),
-**Controls** (Stick dead zone), **On-screen** (Speed readout and Game badge), and **Advanced** (Finer patches, Wider
-culling, Loading speed, Late pad sampling, Soft shadows and Fast forward speed). Each option is one row: move between
-rows with Up and Down, change the focused row's value with Left and Right, or click the value you want. A panel on the
+page: **Picture** (Texture filtering, Widescreen, Picture shape with Widescreen on, Sharper enlarging, Texture pack,
+Full 32-bit color, Supersampling, Smooth far textures, Texture scaling, Smart 2D filter, 32-bit depth, Crisp system text,
+Sharp game text, Sharper movies and HDR output), **Motion** (Smooth motion, Low latency and Frame pacing),
+**Sound** (Clean pitched sound and Unclipped sound), **Controls** (Stick dead zone), **On-screen** (Speed readout,
+Game badge and [Movie captions](ENHANCEMENT_CONTRACT.md#1028-movie-captions-captionson)), and **Advanced** (Finer
+patches, Wider culling, Loading speed, Late pad sampling, Soft shadows, Fast forward speed and Smooth lines).
+Each option has one row. Move with Up and Down, change the value with Left and Right, or click it. A panel on the
 right gives the focused option's value, description and caveats. On a game's page, inherited values are shown as
 `Library (value)` in muted text and an override is highlighted. Ace-only and Experimental options carry a tag; options
-that cannot apply as the page stands stay visible but dimmed, with the reason in the panel. A game's **Texture pack
-folder** and **Remove texture pack** rows are the last rows of Picture.
+that cannot apply as the page stands stay visible but dimmed, with the reason in the panel.
+For the last rows of Picture on a game's page, see [Enhanced options](SETUP.md#system-requirements).
 
 **Sharp game text** (Experimental) makes a game's text sharper when the render scale is above 1x. Some soft shapes may
 get double edges. Save pictures show the sharp text too.
@@ -375,7 +377,7 @@ The older **Short loads** setting appears here as **Short waits (Ace)** and keep
 **Advanced > Fast forward speed** sets how fast a game runs while you hold `Tab` or turn fast forward on with `F9` in
 Enhanced or Ace. It starts at **3x**. Games you built before this setting stay at 3x until you rebuild them.
 
-| Preset | Resolution | Scaling | VSync | Game fullscreen | Crisp system text | Sharper enlarging | Full 32-bit colour |
+| Preset | Resolution | Scaling | VSync | Game fullscreen | Crisp system text | Sharper enlarging | Full 32-bit color |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Low | 1x (480x272) | Sharp | On | your setting | On | Off | your setting |
 | Medium | 2x | Sharp | On | your setting | On | On | your setting |
@@ -384,21 +386,21 @@ Enhanced or Ace. It starts at **3x**. Games you built before this setting stay a
 | Handheld | 2x | Sharp | On | On | On | On | your setting |
 
 In Enhanced and Ace, a preset's **Crisp system text**, **Sharper enlarging** (the FSR 1 upscaler) and, under **Ultra**,
-**Full 32-bit colour** take the place of the library's; Settings > Enhanced shows them as, for example, **On (Ultra)**.
+**Full 32-bit color** take the place of the library's; Settings > Enhanced shows them as, for example, **On (Ultra)**.
 A game's own value for any of them, on its Enhanced options page, still wins. Changing one of them on Settings >
 Enhanced sets the preset back to **Custom**. Whenever a preset becomes **Custom**, the options the preset set keep the
-values it gave them; presets other than **Ultra** leave **Full 32-bit colour** as you set it. FSR 1 works only where the
+values it gave them; presets other than **Ultra** leave **Full 32-bit color** as you set it. FSR 1 works only where the
 window is larger than the game's picture, and where the graphics card can't run it, the normal scaling filter stays. The
 other Enhanced options, such as **Smooth motion**, **Widescreen** and **Texture filtering**, stay as you set them under
 every preset.
 
-If a session cannot use a preset's resolution, FSR 1 or Full 32-bit colour, focus **Graphics preset** to read
-the reason in its detail panel. The preset stays selected and saved. A Full 32-bit colour refusal
+If a session cannot use a preset's resolution, FSR 1 or Full 32-bit color, focus **Graphics preset** to read
+the reason in its detail panel. The preset stays selected and saved. A Full 32-bit color refusal
 uses native colour; an FSR 1 startup refusal uses normal scaling; without the GPU renderer the game
 is drawn at 1x. If FSR 1 starts but cannot make
 an image at a later size, the note says that affected frames used normal scaling; another size may
 still work. Every reason appears when several parts fail. Starting a new session clears these session
-notes. An Authentic launch or a game's explicit Full 32-bit colour **Off** does not produce a
+notes. An Authentic launch or a game's explicit Full 32-bit color **Off** does not produce a
 preset-refusal note for that part.
 
 ## Performance mode
@@ -586,9 +588,9 @@ with stereo output have their reverb.
   has the named reason behind it. An unencrypted `BOOT.BIN` on the disc, or a valid
   `EBOOT.elf` already in that folder, is used as it is. PGD-protected data files on your disc are
   read in memory while the game runs, with no setting; the PSN release of a UMD game ([What you need](#what-you-need)) is a separate route and is supported.
-- **No package built yet:** if a game has been identified and set up but there
-  is no valid package for it in `<user data>/packages/<DISC_ID>/`, the
-  checklist's **Game build** row reads **NOT BUILT YET** and the card offers
+- **No package built yet:** if the game is set up but has no valid package in
+  `<user data>/packages/<DISC_ID>/`, check the build queue. If no build is
+  queued or running and the checklist says **NOT BUILT YET**, choose
   **BUILD GAME**. Play stays off until a valid package is built
   ([#465](https://github.com/Jstar269/nakagawa-recomp/pull/465)). The one
   exception is a non-experimental catalogued game whose developer runtime the
@@ -605,7 +607,7 @@ with stereo output have their reverb.
 - **Missing firmware fonts:** if the player reports a missing system font, use
   the import step in [What you need](#what-you-need) and the font notes there.
   A game's translated `libfont` starts through its own entry point; **BUILD
-  PACKAGE** translates the copy on the game's disc too. When that can't run (an
+  GAME** translates the copy on the game's disc too. When that can't run (an
   untranslated entry, or `SR_REAL_MODULE_START=0`), the runtime reports
   `LIBFONT_STARTUP_UNAVAILABLE`, never pretends the library is ready, and stops
   the game; the player then shows that the game stopped early instead of a

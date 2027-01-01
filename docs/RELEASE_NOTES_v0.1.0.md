@@ -264,7 +264,7 @@ exported file, controllers and touch controls, how to quit, and what to keep bef
 The Linux version has been tested only without a display or a graphics card
 ([the run](https://github.com/Jstar269/Nakagawa-Recomp/issues/306#issuecomment-7543291576)). Nobody has yet reported on a
 real desktop or a Steam Deck. The checklist in [Linux x64 archive](SETUP.md#linux-x64-archive-experimental) says what to
-try, and [#306](https://github.com/Jstar269/Nakagawa-Recomp/issues/306) is the place to tell us.
+try, and [#6166](https://github.com/Jstar269/Nakagawa-Recomp/issues/6166) is the place to tell us.
 
 1. Download `nakagawa-recomp-0.1.0-linux-x64.tar.gz` and check it against its `.sha256`.
    Extract it to a new folder on a Linux filesystem. In a desktop session, run `bin/nakagawa_player`

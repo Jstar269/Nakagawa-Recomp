@@ -137,8 +137,8 @@ ZIP checksum in section 2.
 
 ### In a newer build
 
-A build made after v0.1.0 opens **Welcome to Nakagawa** at its very first start. **Try a demo** opens the library at the
-two demos, **Look around** opens the library, and **Add a game** starts the setup:
+A build made after v0.1.0 opens **Welcome to Nakagawa** at its very first start. **Try a demo**, when shown,
+opens a demo's page. **Look around** opens the library, and **Add a game** starts the setup:
 
 1. Choose your disc image, then check its title and disc ID as in steps 4 and 5 above.
 2. Choose **Build game**. **Skip** adds the game without building it.
@@ -174,8 +174,8 @@ resumed. When the build ends and its check passes, the player returns to the gam
 
 If the build stops, the player shows **Couldn't finish building** with **Back to library**, **Try again** and
 **Copy details**. Choose **Try again** to build again. If it stops again, choose **Copy details**: it puts a short
-report on the clipboard, including the stage that failed, and sends nothing anywhere. Include that report when you
-ask for help.
+report on the clipboard, including the stage that failed, and sends nothing anywhere. When you ask for help,
+[share only the relevant lines](../.github/SUPPORT.md) after removing private details.
 
 After the tools install, **Rebuild all** continues in the background, even while an error card is open;
 the PC stays awake while it builds. A queued failure is marked at once, while its card, any build-check
@@ -264,7 +264,7 @@ To switch back, press the play-mode button until it reads **Play mode: Authentic
 **Play mode: Authentic (library default)** if you keep Authentic as the library default. A valid Authentic
 package does not need rebuilding just because you used Ace.
 
-Enhanced and Ace speed up disc loading while the game is silent. Authentic keeps the PSP's loading times.
+Enhanced and Ace speed up disc loading while the game is silent. Authentic uses the normal disc timing model.
 To turn this off for one game, choose **Enhanced options > Advanced > Loading speed > Off** on its page.
 
 ## 7. Find and protect your saves

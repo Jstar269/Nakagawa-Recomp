@@ -12,9 +12,9 @@ Nakagawa Recomp is not a high-level API emulator that mimics game behavior by re
 
 Every component of the guest title—including executables, dynamic PRX libraries, vendor middleware, and math routines—should execute as compiled MIPS/Allegrex instructions wherever technically feasible.
 
-> **Note (CPU exception semantics):** EPC, Cause (BD and ExcCode) and BadVAddr are now hardware-measured for a user-mode `break`, a `break` in a branch delay slot, and a user-mode load from a kernel address (runs PSP-A1-01..PSP-A3-01; see [HARDWARE_ORACLE.md](HARDWARE_ORACLE.md)). Exception vector base, BEV/ERL behaviour, syscall and coprocessor-unusable exceptions, and handler entry/return remain unmeasured.
+> **Note (CPU exception semantics):** Hardware probes measured EPC and Cause (BD and ExcCode) for a user-mode `break`, a `break` in a branch delay slot, and a user-mode load from a kernel address (also BadVAddr for the load, runs PSP-A1-01..PSP-A3-01; see [HARDWARE_ORACLE.md](HARDWARE_ORACLE.md)). Exception vector base, BEV/ERL behaviour, syscall and coprocessor-unusable exceptions, and handler entry/return remain unmeasured.
 >
-> **Note (data-access address errors):** the measured kernel-address AdEL is now raised by an actual load, not only by a direct call into the exception helper. Under the LLE gate, `sr_cpu_data_access_fault()` rejects a user-mode access at or above `0x80000000` and the interpreter enters the exception vector with BadVAddr set. This matters because the default accessors cannot express that outcome: `SR_PHYS()` masks every guest address with `0x1FFFFFFF`, so a kernel-segment address aliases onto the same host byte as its user-segment counterpart and the access silently succeeds. With the gate off that masking behaviour is unchanged. Alignment-driven AdEL/AdES is **synthetic**: it follows the MIPS32 architectural rule, and no probe has yet measured the PSP's EPC/BadVAddr for a misaligned access or for a store. Generated code does not yet consult this check — only the interpreter does.
+> **Note (data-access address errors):** With `--lle-cpu`, both the interpreter and generated C check loads and stores through `sr_cpu_data_access_fault()`, for alignment and for a user-mode access at or above `0x80000000`, before address masking. The left and right word forms (`lwl`, `lwr`, `swl`, `swr`) and the VFPU merge forms (`lvl.q`, `lvr.q`, `svl.q`, `svr.q`) are not checked. With the gate off, `SR_PHYS()` still masks addresses with `0x1FFFFFFF`. [Hardware probes](HARDWARE_ORACLE.md) measured the kernel-address load (PSP-A3-01), misaligned word and halfword accesses including a delay slot (PSP-A3-02..05), and VFPU alignment cases (PSP-A3-08..15).
 
 ### 1.2 The Role of HLE
 
@@ -22,7 +22,7 @@ High-Level Emulation (HLE) is **not** an architectural goal; it is a pragmatic b
 
 - HLE is strictly restricted to generic PSP OS/kernel services and physical hardware boundaries that inherently require host implementation (e.g., thread scheduling via host fibers/threads, Vulkan command submission for the GE rasterizer, SDL3 audio stream buffering, and host filesystem I/O).
 - HLE must never be used as a shortcut to bypass difficult guest modules, skip setup steps, or avoid reverse-engineering complex guest state machines.
-- **Title-specific replacements, patches, bypasses, approximate host substitutes, and middleware reimpletations are last resorts.**
+- **Title-specific replacements, patches, bypasses, approximate host substitutes, and middleware reimplementations are last resorts.**
 
 ---
 
@@ -42,8 +42,6 @@ flowchart TD
     GUEST_EXEC --> FAITHFUL_OS[Faithful Generic PSP Kernel, Syscalls & Hardware]
     FAITHFUL_OS --> HOST[Host Runtime: SDL3, Vulkan, Host Audio/Filesystem]
 ```
-
-Under this architecture, Nakagawa does not cherry-pick convenient portions of the title and substitute the rest with native C code. The entire software stack authored by the game developers runs as intended on the virtualized PSP platform.
 
 ---
 
@@ -88,8 +86,9 @@ To execute original middleware (`libfont.prx`, `scePsmf_library.prx`, `scePsmfP_
    - Accurate NID matching between exporting libraries and importing clients.
    - Dynamic binding of stub jump tables (`stub_table`) to concrete guest addresses or HLE dispatch thunks.
 3. **Module Lifecycle Execution:**
-   - Invocation of `module_start` in a dedicated thread context with proper `argc` and `argv` pointer blocks.
-   - Return value propagation and module status tracking (`SCE_KERNEL_ERROR_ALREADY_STARTED`, etc.).
+   - Invocation of `module_start` in a dedicated thread context with an `arglen`-byte copy of the block at `argp`.
+   - Return value propagation and module status tracking. Starting an already started guest module again returns
+     `SCE_KERNEL_ERROR_ERROR` (`0x80020001`) and leaves the status word alone.
 
 #### Guest-Placed Modules (Current State)
 
@@ -188,19 +187,18 @@ ahead of time without a load address and laid out only when the game loads it
 - **Named boundaries.** A module the build did not translate, a staged file that is
   not the translated one, a buffer that holds no translated file, a module codegen
   could not translate (for example one with GPREL16 relocations), a second instance of
-  a fixed-address module, and a load option asking for another partition fail closed
+  a fixed-address module, and a load option asking for another valid partition fail closed
   with `SCE_KERNEL_ERROR_NOTIMP` and a `GUEST_MODULE_BOUNDARY` line. So does a second
   instance once 16 modules have been loaded twice in a run, and a module whose variables
-  the linker has no room for. A relocatable module with `PSP_SMEM_High`
-  placement is placed through `alloc_block_high`, and is refused only when the
-  partition base lies below the runtime stacks.
+  the linker has no room for. An out-of-range partition returns `SCE_KERNEL_ERROR_PARTITION_MISMATCH`.
+  A relocatable module with `PSP_SMEM_High` placement uses `alloc_block_high`. A partition based
+  below the runtime stacks cannot place a module High.
 
-Remaining work on this path: the kernel's rule that a library name is registered once is
-applied to two instances of one module but not to two different modules, fixed
-`PSP_SMEM_Addr` module placement is not modelled, and the runtime's
-thread stacks and nested-call frames occupy a fixed region near
-the top of user memory instead of partition blocks, so the allocator neither
-counts nor avoids them. Package-local `sceKernelLoadExec` is limited to required,
+Thread stacks and High blocks share an arena. The allocator avoids live stacks. When the
+partition starts below the runtime stacks, free sizes cover only the bump region.
+
+The rule that a library name is registered once applies to two instances of one module only.
+`PSP_SMEM_Addr` module placement is not modelled. Package-local `sceKernelLoadExec` is limited to required,
 runtime-placed programs declared by the active title manifest; VSH and other launch
 variants remain outside that path.
 
@@ -229,7 +227,7 @@ In early Nakagawa development, executing `module_start` for `libfont.prx` and `p
 - **ISO vs. Firmware Reality:** The PGF font files (`jpn0.pgf`, `ltn0.pgf`, etc.) are located in the PSP's internal `flash0:/font/` filesystem partition, **not** on the game UMD disc.
 - **Honest Prerequisite Discipline:** We do not sacrifice fidelity merely to claim "Program + ISO". If authentic rendering requires the genuine Sony PGF font, we state clearly:
   $$\text{Nakagawa} + \text{Game ISO} + \text{User-Supplied Console Font (flash0)}$$
-- A non-authentic TTF replacement mode may exist solely as an optional, clearly labeled developer fallback, but it is **not** the architectural baseline.
+- The build supplies [18 replacement PGFs](../font/README.md) for use without the console fonts. Their outlines differ from Sony's.
 
 ---
 
@@ -276,9 +274,9 @@ checks library names in the export table. A module that also exports a host func
 `sceMp3` stays on the host. There are no host handlers for `scePsmf`, so the game needs its
 reader too. `1` allows all translated starts. `0` blocks all starts, including libfont.
 
-After a successful start, each translated export takes priority over its host handler until
-the image unloads. Stop runs the guest stop entry if present and keeps the links until unload.
-A library with no start routine links at start too. If a fixed module
+A linked guest export takes priority over its host handler. Stop runs the guest stop entry if
+present. Links survive until unload or until another instance takes over the stopped instance's
+exports. A library with no start routine links at start too. If a fixed module
 declares a start routine with no translated body, the runtime logs the gap and leaves its
 exports unlinked. Two handles at one manifest address share the image until the last unload.
 The file identity check and separate images in section 3.2 apply to runtime placement.
@@ -303,9 +301,9 @@ host player free. This synthetic test does not play a movie. The Hot Shots Tenni
 on [the draft](https://github.com/Jstar269/Nakagawa-Recomp/pull/5851) froze during the first
 movie. Before changing the default, run Hot Shots Tennis and Dead or Alive Paradise with `own`.
 In each, play the first movie to the end with sound, test a skip and play a second movie.
-Check the `PRX link` lines to confirm the guest handled the calls.
-Use `SR_SYSLOG=1` and `SR_WAKELOG=1` to trace calls and wakes, and `SR_MPEGLOG=1` for decoder
-progress. The thread dump shows each wait and the last import.
+Look for `PRX link` lines for the first 256 distinct linked NIDs. Use `SR_NIDLOG=1` for the
+syscall sequence, `SR_WAKELOG=1` for wakes and `SR_MPEGLOG=1` for host media counters.
+The thread dump shows each wait and the last import.
 
 - `src/rt/psmf_producer.c` reads a PSMF/MPEG-PS stream through a bounded byte source (ISO sector
   read, loose VFS entry, or in-memory fixture), forms PSP-shaped access units (aud-delimited
@@ -315,10 +313,10 @@ progress. The thread dump shows each wait and the last import.
   `00 00 01` and `00 00 00 01` (the latter keeps its leading zero in the first access unit).
 - When no started guest body serves a call, the host `scePsmfPlayer*` handlers remain
   available, including for synthetic tests. They manage the guest control block and use
-  the producer and host codecs for pictures and sound. A getter
-  returns success only for output a decoder actually produced; a compressed access unit is never
-  presented as a decoded frame or PCM block, and a track that runs dry reports `NO_MORE_DATA`
-  rather than silence.
+  the producer and host codecs for pictures and sound. A compressed access unit is never
+  presented as a decoded picture or sound. With no decoded audio to deliver,
+  the audio getter returns `PSMF_ERR_NO_DATA` (`0x8061600c`). The video getter can repeat the
+  last picture or keep its timestamp without writing a new picture on an update.
 - When the start rule above links the game's `sceMpeg` exports, its `mpeg.prx` runs over the
   Media Engine floor in `src/rt/hle_videocodec.c` (#286). That floor's context words are JPCSP's,
   synthetic until the PSP request W-LLE-1 measures them; `tests/native/videocodec_selftest.c`
@@ -347,7 +345,9 @@ The guest MIPS program must observe:
 
 #### Transparent Archive VFS
 
-Directly reading assets from the `data.xb` container without extracting 56,672 files to disk is fully compatible with LLE **if and only if** it is implemented as a transparent block driver in the runtime's disc I/O layer. The shipped archive-backed VFS is `src/rt/archive_vfs.c` ([`ARCHIVE_VFS.md`](ARCHIVE_VFS.md)). The guest continues calling `sceIoOpen("disc0:/PSP_GAME/USRDIR/data.xb", ...)` or standard file APIs, completely unaware that the host is streaming sectors directly from the container.
+The [archive VFS](ARCHIVE_VFS.md) looks up members by name and reads them from mounted archives
+(`src/rt/archive_vfs.c`). The game uses the ordinary file APIs. The host need not extract every
+member to disk.
 
 ---
 
@@ -401,7 +401,7 @@ two can be compared call by call (#2148). The check is the `SR_MODE_COSIM` lane 
   count as the HLE lane's. Arena bytes outside the three windows are neither rolled back nor
   compared.
 - **Scope.** COSIM is off by default. Build the caller and module with `--lle-import-seam`.
-  Set `SR_COSIM_NID` to eight hex digits before module start. Choose a leaf whose host handler
+  Set `SR_COSIM_NID` to a nonzero NID in eight hex digits before module start. Choose a leaf whose host handler
   keeps no private state. Module start and state load register the live export lookup.
   Only a translated module export with a host handler can pair. Unload drops its address
   and exposes any previous provider. The host lane skips the usual guest link for this call.

@@ -27134,8 +27134,10 @@ class Record20261015Tests(unittest.TestCase):
         self.assertNotIn(unmeasured, self.doc)
 
     def test_the_audio_src_and_timer_comparisons_are_recorded_and_pinned(self) -> None:
-        for name in ("test_audio_src_matches_the_measured_contract",
-                     "test_alarm_delivery_order_matches_the_timer_order_probe"):
+        names = ("test_audio_src_matches_the_measured_contract",
+                 "test_alarm_delivery_order_matches_the_timer_order_probe",
+                 "test_vtimer_handler_runs_at_its_schedule_and_reschedules")
+        for name in names:
             self.assertIn(f"`{name}`", self.doc)
         self.assertRuleStated(
             self.doc,
@@ -27144,15 +27146,15 @@ class Record20261015Tests(unittest.TestCase):
         )
         self.assertRuleStated(
             self.doc,
-            ("VTimer handler cells", "do not match"),
-            "the VTimer comparison's current mismatch status",
+            ("VTimer handler cells", "`sceKernelSetVTimerHandler` returns 0", "runs the handler"),
+            "that the runtime runs a VTimer handler, as the console does",
         )
         selftest = (self.root / "tests" / "native" / "hle_thread_selftest.c").read_text(
             encoding="utf-8")
-        for name in ("test_audio_src_matches_the_measured_contract",
-                     "test_alarm_delivery_order_matches_the_timer_order_probe"):
+        # The VTimer test runs in the whole selftest and in its --vtimer part.
+        for name, calls in zip(names, (1, 1, 2), strict=True):
             self.assertEqual(selftest.count(f"static void {name}(void)"), 1)
-            self.assertEqual(selftest.count(f"    {name}();"), 1)
+            self.assertEqual(selftest.count(f" {name}();"), calls, name)
         hle = hle_sources.text(self.root)
         for nid, name in ((0x38553111, "sceAudioSRCChReserve"), (0x5c37c0ae, "sceAudioSRCChRelease"),
                           (0xe0727056, "sceAudioSRCOutputBlocking")):

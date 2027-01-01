@@ -11,18 +11,16 @@ run on the development host and are never executed by `hst.exe` at runtime. For 
 
 2. **`imports.py <elf> <base> --toml=build/<g>/<g>_imports.toml`**
    Walk the import tables, resolve MIPS NIDs to HLE handler names.
-   `codegen.py` reads this TOML at translation time.
+   The TOML is a report. `codegen.py` calls `parse_imports()` on the ELF.
 
 3. **`codegen.py <elf> build/<g>/<g>_recomp.c --base=<base>`**
-   MIPS → C. Consumes `analyze.py`'s function boundaries. The generator splits the
-   output into `<g>_recomp_0.c` through `<g>_recomp_N.c`; the number of translation
-   units is determined by the discovered function count and `FUNCS_PER_CHUNK`, not by
-   a fixed HST-specific chunk count. The split keeps individual files practical for
-   gcc `-O0` compilation.
+   MIPS → C. The generator uses `analyze.py`'s function boundaries and writes the registration file
+   and numbered chunks starting at `<g>_recomp_0.c`. `--funcs-per-chunk` caps the functions per file.
+   `--target-chunk-bytes` sets an optional byte target. In Make use `FUNCS_PER_CHUNK` and `CHUNK_TARGET_BYTES`.
 
 4. **`mingw32-make GAME_NAME=<g> GAME_ELF=<elf> GAME_BASE=<b> GAME_ENTRY=<e> all`**
-   Drives the two-phase pipeline and compile. Set `VULKAN_SDK` for direct Make invocations; the
-   manager discovers and validates it automatically. Do not replace `all` with a single dependency
+   Drives the two-phase pipeline and compile. Make and the manager discover the Vulkan SDK on Windows;
+   set `VULKAN_SDK` to override discovery. Do not replace `all` with a single dependency
    line: generated chunk discovery occurs in the second Make process. For a title with a local manifest, use
    `.\tools\nk_manager.ps1 -Action BuildFull -TitleManifest <manifest> -GameName <name>` from the repository root; the
    HST manifest is `assets/titles/hst-ucus98701.json`.
@@ -30,10 +28,10 @@ run on the development host and are never executed by `hst.exe` at runtime. For 
 ## Gates
 
 - **`codegen_gate.py <elf> <oracle.trace> <workdir>`** — external-oracle gate.
-  Generates C, compiles with `$CC` (or `gcc`), runs to the first HLE boundary, and compares the
-  pre-HLE trace with a user-supplied oracle trace (captured from PPSSPP or the reference interpreter).
+  Generates C, compiles with `$CC` (or `gcc`) and compares the trace up to the exit
+  syscall in the fixture's `exit_stub` against the supplied oracle trace.
 - **`verify_gates.py`** — orchestrates the optional codegen and microtest gates used by
-  `make verify`; it reports blocked when their external inputs are absent.
+  `make verify`. Unset inputs report `NOT_RUN`; an unavailable supplied trace reports `BLOCKED`. Both fail the gate.
 - **`funcdiff_cmp.py <oracle-trace> <my-trace> <entry-step>`** — compares per-function
   traces supplied by the developer. Fail-closed evidence gate (issue #354): exit 0 requires
   at least one compared step, oracle coverage of every recomp step from `<entry-step>`
@@ -43,7 +41,8 @@ run on the development host and are never executed by `hst.exe` at runtime. For 
   per-instruction / per-function tests for translator regressions.
 - **`tracediff.py`** — trace-format diff during bring-up (`TRACE_FORMAT.md`).
 - **`ppmdiff.py`, `ppm2png.py`** — A/B framebuffer diffs and PPM-to-PNG conversion.
-  `SR_FBSNAP=<N>` writes rotating PPM snapshots every N vblanks.
+  `SR_FBSNAP=<N>` spaces display snapshots at least N vblanks apart. Without capture windows the presenter
+  uses `build/snapshots/frame_%04u.ppm` and only the legacy VRAM copies rotate through `snap_0.ppm` to `snap_7.ppm`.
 - **`nidseq.py`, `gen_nidnames.py`** — NID-table tooling. `nidseq.py <imports.toml>
   <trace>` is informational extraction (no equivalence claim, exit 0). With a second trace,
   `nidseq.py <imports.toml> <trace> <oracle-trace>` is verification: exit 0 means exact
@@ -104,7 +103,7 @@ python tools/audit_public_issue_links.py --strict
 
 ## Module index
 
-Every tracked top-level module in `tools/` has an index entry, so a new tool cannot ship
+Every tracked top-level Python module in `tools/` has an index entry, so a new tool cannot ship
 undiscoverable. The entry is either a row in the table below, grouped by what the tool does,
 or the first paragraph of the module's own docstring. **A new tool needs no row here**: its
 docstring is its entry, so independent pull requests do not conflict on this table (#1673).
@@ -153,8 +152,8 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `llvm_ir.py` | Structured LLVM IR builder mirroring the LLVM C API data model (module, function, block, builder). |
 | `lowering_plan.py` | Backend-neutral lowering plan of one function: decoded operations and resolved transfers (#330). |
 | `prx_reloc_model.py` | Model every PSP module relocation as a function of the load base, for position-independent module translation. |
-| `host_stubs.py` | Semantic name overrides for known guest functions, imported by the generator. |
-| `codegen_hst_stubs.py` | The hand-written C bodies the generator emits for specific HST guest addresses (`--profile=hst`), as data keyed by address. |
+| `host_stubs.py` | The generator's empty table of HST constant-return stubs. |
+| `codegen_hst_stubs.py` | The empty HST custom-stub table and the record of the retired stubs. |
 | `compat_overrides.py` | Semantic-debt manifest of every game-address-specific override in the runtime. |
 | `entry_frame_balance.py` | Stack-symbolic entry classification: callable boundary versus resume PC. |
 | `miss_seeds.py` | Merge the dispatch-miss files a run writes (`SR_MISS_SEEDS`) into a per-title seed list that `analyze.py` and `codegen.py` take as `--miss-seeds` (#1848); `symbols` adds an executable's checked function symbols to such a list (#3912). |
@@ -179,8 +178,8 @@ set, so a new subpackage cannot ship undiscoverable either:
 
 | Module | Purpose |
 | --- | --- |
-| `codegen_gate.py` | External-oracle gate: generate, compile, run to the first HLE boundary, compare traces. |
-| `microtest_gate.py` | Run the generated micro-tests for translator regressions. |
+| `codegen_gate.py` | Generate, compile and compare a fixture's pre-exit trace with the supplied oracle trace. |
+| `microtest_gate.py` | Compare a supplied module's pre-exit trace from `run_elf` with its oracle trace. |
 | `funcdiff_cmp.py` | Fail-closed per-function trace comparison against a developer-supplied oracle trace. |
 | `verify_gates.py` | Run the optional differential verification gates without shell-specific syntax. |
 | `tracediff.py` | Diff two runtime traces in the format documented in `TRACE_FORMAT.md`, instruction by instruction or at function entries only (`--function-entries`). |
@@ -205,7 +204,7 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `waits_census.py` | Regenerate the interrupt/dispatch waits-matrix registration census. |
 | `verification_ledger.py` | Generate `docs/HLE_COVERAGE.md` and `src/rt/hle_evidence.h`: the evidence class of every registered HLE NID and every executed VFPU form. |
 | `recomp_helper_inventory.py` | Regenerate and drift-check the `recomp.c`/`recomp.h` helper inventory (reach and provenance class per helper; #346). |
-| `regen_all.py` | Run every committed-output generator in a fixed order, provenance refresh last; `--check` fails on any stale file and prints the one fix command (docs/CI.md). |
+| `regen_all.py` | Run the public generators in order, provenance refresh last. `--check` reports stale outputs and `--list` names the steps it skips (docs/CI.md). |
 | `vblank_ledger.py` | Judge one run's VBLANK delivery against the display source that owed it. |
 | `boot_gate.py` | Summarize machine-readable native boot milestones from a runtime log. |
 | `soak_audit.py` | Judge one soak run from the telemetry the runtime already writes. |
@@ -225,7 +224,7 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `pspsdk_compare.py` | Deterministic comparison of PSPSDK declarations and Nakagawa HLE metadata. |
 | `pspsdk_sync.py` | Extract the pinned PSPSDK declarations and compare them with the HLE metadata. |
 | `psp_readiness.py` | Report local verification and PSP-oracle readiness without touching inputs. |
-| `psp_issue_matrix.py` | Generate a machine-readable classification matrix for every open GitHub issue from `assets/issue_routing.json`. For use by hand; `psp_readiness.py --run-focused` runs its test. |
+| `psp_issue_matrix.py` | Classify open issues from `gh issue list` or `--input` using `assets/issue_routing.json`. For use by hand; `psp_readiness.py --run-focused` runs its test. |
 | `pspdev_lock.py` | Validate and report the pinned PSPDEV source/toolchain lock. |
 | `pspdev_probe.py` | Produce bounded local PSPDEV tool identity evidence without changing the lock. |
 | `validate_assets.py` | Cross-examine extracted assets against their golden references. |
@@ -250,7 +249,7 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `timing_package.py` | Plan a 60 FPS logic package for any stock rate; draft, extend and check one against an executable. |
 | `stage_runtime_dlls.py` | Stage the host runtime library closure beside a built player or title package. |
 | `make_app_icon.py` | Draw the app icon, `assets/brand/nakagawa.ico`, from the N1 mark SVG at seven sizes; `--check` reports a stale icon. |
-| `stage_install.py` | Stage a runnable player install (bin/, source/, icon) outside the build tree and write its desktop shortcut: a Windows `.lnk`, or on Linux a per-user `.desktop` entry and icon under `$XDG_DATA_HOME`. |
+| `stage_install.py` | Stage a runnable player install outside the build tree. Shortcut flags add Desktop or Start menu links on Windows or a per-user `.desktop` entry and icon on Linux. |
 | `build_profile.py` | Hash and record the build identities the native build depends on. |
 | `record_toolchain.py` | Record observed live toolchain identities using the doctor's detection functions. |
 | `vulkan_sdk.py` | Vulkan SDK validation and discovery shared by the workspace doctor. |
@@ -293,7 +292,7 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `lint_docs.py` | Deterministic offline documentation freshness and staleness linter. |
 | `audit_public_issue_links.py` | Networked audit of public Issue and PR references in tracked Markdown. |
 | `contrib_check.py` | Run only the local gates that apply to the files you changed. |
-| `contrib_refresh.py` | Reproduce the two public provenance controls for the changed paths that already have public entries, from the committed public ledger alone; refuses new, removed, unresolved or policy-changing paths. |
+| `contrib_refresh.py` | Refresh the public ledger and export from staged changes and the committed controls. Update the source profile for the new files a class rule covers (tests, documentation pages, issue forms, title manifests and Ace packages) and for removed tests. Refuses every other new, removed, unresolved or policy-changing path. |
 | `discovery_contract.py` | Inventory and verify the repository's unittest discovery contract. |
 | `scratch_dir.py` | `TemporaryDirectory` for tests that run a program from inside it: cleanup waits out a short-lived Windows file lock for a bounded time, then raises the real error. |
 | `format_portability_check.py` | Compile the portable core against a 32-bit newlib-shaped `stdint.h` shim with `-Werror=format`, so a fixed-width value printed with a plain `%u`/`%x`/`%d` fails on every host. |
@@ -323,7 +322,7 @@ set, so a new subpackage cannot ship undiscoverable either:
 #### Comparing host compilers (issue #317)
 
 `compiler_compare.py` compares GCC and Clang on the public synthetic
-`production-smoke`, `production-smoke-gap`, `display-smoke` and
+`production-smoke`, `production-smoke-gap`, `display-smoke-run` and
 `cosim-selftest` fixtures. Before any measurement, it runs production smoke,
 display smoke, cosimulation and its negative corpus, `native-core-tests`,
 `vfpu-interp-selftest`, `fp-convert-selftest`, `cpu-lle-selftest`,
@@ -367,10 +366,10 @@ python tools/compiler_compare.py --output build/compiler-compare
 
 The harness writes `compiler_compare.json` and `compiler_compare.md` beneath
 `--output`. It stores every effective Make flag and the observed compiler argument
-vectors. The repeated-run hash summary identifies unstable output rather than collapsing it
-into a pass. Exit status is `0` when at least one row is measured and none is
-`NOT_AVAILABLE`, `FAILED_VETO`, `FAILED_MEASUREMENT` or `WORKLOAD_FAILED`; a requested compiler or linker
-that is unavailable has a named `NOT_AVAILABLE` row and returns `1`. A missing Make executable or invalid
+vectors. Exit status is `0` only when at least one row is measured, every requested row is
+`MEASURED` and the semantic hashes agree across rows. An unstable hash (`MEASURED_HASH_UNSTABLE`),
+a difference across toolchains (`DIFFERENT`), `NOT_AVAILABLE`, `FAILED_VETO`, `FAILED_MEASUREMENT`
+or `WORKLOAD_FAILED` returns `1`. A missing Make executable or invalid
 configuration is exit `2`. No game title, ISO, ELF or PRX input is read. Findings belong
 in issue #317. The measured result snapshot is in
 [`../docs/COMPILER_COMPARISON.md`](../docs/COMPILER_COMPARISON.md).
@@ -455,7 +454,7 @@ in issue #317. The measured result snapshot is in
 | `test_flash0_font.py` | The read-only flash0: font device selftest, through the built runtime. |
 | `test_platform_ladder.py` | Regressions for the source-owned second-platform workload ladder. |
 | `test_platform_seam.py` | Keeps host `#ifdef`s in `src/player` and `src/core` inside the platform layer, against an explicit allowlist. |
-| `test_prx_loader_cleanroom.py` | Clean-room black-box tests for the PRX loader. |
+| `test_prx_loader_cleanroom.py` | Black-box tests for the PRX loader against its specification. |
 | `test_prx_reloc_model.py` | Pins the relocation model to the runtime PRX loader byte for byte at several bases. |
 | `test_ref_run_elf_hardening.py` | Malformed-input regression tests for the standalone reference ELF runner. |
 | `test_savedata_security.py` | Production-path regressions for the bounded savedata security successor. |
@@ -613,7 +612,7 @@ in issue #317. The measured result snapshot is in
 | `test_provenance_record_gap.py` | The record-gap inventory must agree with the gate that produces the finding. |
 | `test_admit_paths.py` | One-command admission end to end on synthetic repositories, plus the byte-identical `.recomp.json` replay (needs `NK_PRIVATE_AUTHORITY`). |
 | `test_provenance_wildcard_regression.py` | Test paths must classify through the canonical policy, not a wildcard. |
-| `test_public_candidate.py` | Candidate materialization excludes disputed implementations and all fonts. |
+| `test_public_candidate.py` | Candidate materialization excludes the disputed paths and PSP fonts under `font/`. |
 | `test_public_export.py` | Public export generation and its gate. |
 | `test_publication_policy_gate.py` | Permanent, self-contained regression suite for the fail-closed publication gate. |
 | `test_publish_audit.py` | Publication audit findings, isolated git environment, text hygiene and canonical writers. |

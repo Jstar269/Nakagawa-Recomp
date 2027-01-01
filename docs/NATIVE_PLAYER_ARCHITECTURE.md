@@ -6,14 +6,16 @@
 > ([#465](https://github.com/Jstar269/nakagawa-recomp/pull/465),
 > [#487](https://github.com/Jstar269/nakagawa-recomp/pull/487)), and so are local decryption of the user's own UMD
 > disc (#1494) and the disc check against Redump's PSP list. Progress
-> reporting for every preparation route, and end-user play without compiling
-> on the user's PC, are not built and are marked as targets below.
+> reporting for every preparation route remains a target. The player
+> builds each game locally and reuses the build on later launches.
 >
 > **Current build boundary:** The native player connects a bounded ISO/XB
 > staging pipeline for the first-time setup wizard. It records the extracted
 > asset/audio/visual/layout counts, promotes the transaction, registers the
 > title in the library, and resolves the promoted `EBOOT.BIN`, `xbdata`, and
-> per-title Memory Stick root for launch preparation. Plain staged ELF32/MIPS
+> Memory Stick root for launch. Packages use the
+> [shared stick](RUNTIME_PACKAGING_ARCHITECTURE.md#per-user-state-writable) by default.
+> Plain staged ELF32/MIPS
 > images receive program-header, entry, load-range, and BSS geometry checks;
 > retail `~PSP` containers are recognized but their encrypted inner ELF remains
 > a separate decryption capability. The library card drives the same route
@@ -84,7 +86,7 @@ The native player uses the existing SDL3 and Vulkan runtime to render its in-win
 **SDL3 with an in-engine retained/immediate UI layer** was decisively chosen because:
 
 1. **Unified Installation Experience (Target)**: The product goal is one install with a coherent launcher and game experience. The current source starts a prepared title as a separate child through `nk_launch_start`; it does not make the launcher and game a single executable.
-2. **Outside/Inside Presence**: A shared UI system drives the launcher outside the game and an in-game pause overlay (`Esc`, `F1` or the gamepad's `Guide`). The pause is implemented (a scheduler stall with the overlay holding all input, [Clocks](ARCHITECTURE.md#clocks)), and so are its screens, drawn with nk_ui by the runtime ([In-game overlay](PLAYER_UI_DESIGN.md#in-game-overlay-c9c-built)).
+2. **Outside/Inside Presence**: A shared UI system drives the launcher outside the game and an in-game pause overlay (`Esc`, `F1` or the gamepad's `Guide`). The menu normally pauses the guest ([Clocks](ARCHITECTURE.md#clocks)). The runtime draws its screens with nk_ui ([In-game overlay](PLAYER_UI_DESIGN.md#in-game-overlay-c9c-built)).
 3. **No Web / Server Overhead**: Eliminates Node.js, localhost HTTP listeners, port collisions, browser sandbox restrictions, and security boundary headaches.
 
 ### Layout library and language
@@ -152,8 +154,8 @@ executable. Today the player opens a native SDL file picker, inspects a selected
 bounded ISO/XB staging for supported inputs, builds a runtime package from the library with
 live stage progress, and launches a validated package ([#487](https://github.com/Jstar269/nakagawa-recomp/pull/487)). The player decrypts the encrypted
 executable and modules of a UMD disc image you own, locally, when it checks the disc ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)). The
-Windows release ZIP brings its own build tools. Play without compiling a game on the user's PC is not built,
-and many games still stop at a named limit ([whole library](COMPATIBILITY.md#whole-library)).
+Windows release ZIP brings its own build tools. The first build compiles the game on the user's PC.
+Many games still stop at a named limit ([whole library](COMPATIBILITY.md#whole-library)).
 
 1. **Immediate Window Appearance**: The SDL3 window presents the UI before any disc read, indexing or extraction. Its latency is not measured.
 2. **Game Library View**: Displays supported games. If the library has no game, a card says *"Add your first game"* and offers START SETUP WIZARD and CHOOSE A DISC IMAGE; once it has games, the grid ends with an *"Add a disc image you own"* tile.
@@ -179,7 +181,7 @@ and many games still stop at a named limit ([whole library](COMPATIBILITY.md#who
      data root, loose-content roots, asset counts) matches and every required folder is
      present; an older or incomplete tree is replaced only after its replacement
      is complete.
-   - Staging directory created under `.staging_<disc_id>/` in the per-user data
+   - Staging directory created under `games/.staging_<disc_id>/` in the per-user data
      root (`--user-data-root` overrides it for the whole player process).
    - `EBOOT.BIN` and the title's configured loose-content roots below
      `PSP_GAME/USRDIR` are copied by the native ISO reader. A data root that lies
@@ -189,7 +191,7 @@ and many games still stop at a named limit ([whole library](COMPATIBILITY.md#who
    - If present, named plain support PRXs that the user has already placed in a recognized local folder are copied into `EXTRACTED/decrypted/`. This staging step does not decrypt files; the disc check before it decrypts the encrypted `EBOOT.BIN` and modules that have no plain copy yet ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)).
    - Atomic directory promotion occurs only after the worker completes; failed/cancelled staging is discarded.
    - The promoted root is registered with a persistent asset census and becomes
-     the launch session's preferred `SR_DATAROOT`/`SR_MEMSTICK` source.
+     the launch session's preferred `SR_DATAROOT` source.
    - The disc check first decrypts the encrypted `EBOOT.BIN` and modules locally with the built-in tables ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)); when that cannot produce a usable executable, an encrypted `~PSP`/`~SCE` executable stops as `ENCRYPTED_EXECUTABLE` or names the files to supply. Without a supported plain or decrypted executable, a missing recompiled child is reported instead of fabricated.
    - Every check classifies the disc's program input (`PlayerInputClass` in `src/player/player_state.h`): plain ELF,
      homebrew or project-made, decrypted retail (every encrypted file has a usable copy, from the built-in decryption
@@ -261,13 +263,13 @@ Instead of exposing raw exception stack traces or compiler lines, errors provide
 - `STAGED_EXECUTABLE_INVALID` (*"Prepared game file is invalid"*): the launch check's own reason for refusing the prepared executable.
 - `LIBRARY_WRITE_FAILED` (*"Could not save to library"*): *"The game could not be saved to your library. Free some disk space and check that your user data folder can be written to, then try again."*
 - `SOURCE_NOT_FOUND` (*"File not found"*): "`<file name>` may have been moved or deleted.", for a file to add that is not there. **Choose another disc** opens the picker.
-- A disc that is not on the title list gets no error code: its disc card says *"This game isn't on Nakagawa's list yet, so it can't be added."*
+- An untested disc can say *"Not tested yet"* and offer **Add to library**. An unsupported disc says *"This game isn't on Nakagawa's list yet, so it can't be added."*
 
 ---
 
 ## 6. Controller & High-DPI Navigation
 
-- **Gamepad First**: D-Pad and mapped buttons provide navigation; Cross (A) selects and Circle (B) goes back. The left stick navigates too.
+- **Gamepad First**: D-Pad and mapped buttons provide navigation; by default the bottom button selects and the right button goes back. Menu select can swap them. The left stick navigates too.
 - **High-DPI Scaling**: DPI-aware raster text uses density-specific SDL_ttf size buckets. Vector/SDF typography remains a target.
 - **Theme**: Modern dark court palette with crisp contrast, soft glass panels, and clear visual hierarchy.
 
@@ -277,22 +279,22 @@ The native player provides a dedicated Controller Settings screen (`VIEW_CONTROL
 
 - **Interactive Remapping**: Allows rebinding each of the 14 standard PSP digital controls (D-Pad, action buttons, L/R shoulders, Start, Select, Home, Hold) for the controller and the keyboard, the analog stick's four keyboard keys, and which controller stick drives the PSP stick ([#1299](https://github.com/Jstar269/nakagawa-recomp/issues/1299)). Activating a binding button begins a 5-second capture window; pressing a host gamepad button or key assigns the new mapping. Captures can be cancelled at any time with keyboard Escape.
 - **Conflicts Swap, Visibly**: An input another control already uses moves to the chosen control, and the other control takes the chosen one's previous input, so a mapping never holds one input twice and can always be saved. The status line names the other control; one left with nothing is named as an error so it can be bound next.
-- **Mouse Aiming**: with the keyboard keys shown, the "MOUSE AIM" button under the stick card opens the mouse aiming settings ([#1791](https://github.com/Jstar269/nakagawa-recomp/issues/1791)): a switch, the speed (10% to 1000%) and smoothing (0% to 95%) in steps, and an inversion for each direction, saved to the mapping being edited as each is changed. A launched game reads them from its profile at start and turns mouse movement into the PSP stick while it has the input. Escape or the gamepad East button returns to the keys.
+- **Mouse Aiming**: with the keyboard keys shown, the "MOUSE AIM" button under the stick card opens the mouse aiming settings ([#1791](https://github.com/Jstar269/nakagawa-recomp/issues/1791)): a switch, the speed (10% to 1000%) and smoothing (0% to 95%) in steps, and an inversion for each direction, saved to the mapping being edited as each is changed. A launched game reads them from its profile at start and turns mouse movement into the PSP stick while it has the input. Escape or the gamepad's Back action returns to the keys.
 - **Second Stick**: with the controller buttons shown, the "SECOND STICK" button gives each direction of the stick that does not drive the PSP stick one PSP button, with a dead zone and a press point ([#1791](https://github.com/Jstar269/nakagawa-recomp/issues/1791)). It is off until a direction has a button. The mouse aiming settings can send mouse movement to the same buttons instead of the PSP stick. The game sees ordinary button presses, so recordings, replays and Online play need nothing of their own.
-- **Deadzone & Trigger Calibration**: Dedicated steppers adjust stick inner deadzone (range 0–32766) and trigger threshold (range 0–32767) in bounded increments.
-- **Live Input Monitor**: A real-time visualizer panel displays active host button presses, numerical stick coordinates, and an interactive 2D deadzone box so users can immediately observe calibration effects.
+- **Deadzone & Trigger Calibration**: Dedicated steppers adjust stick inner deadzone (0 to 32766 minus the outer deadzone) and trigger threshold (range 0–32767) in bounded increments.
+- **Live Input Monitor**: LIVE INPUT shows the raw stick, the PSP value, the triggers and the buttons held.
 - **Safe Navigation & Defaults**: Keyboard Escape always backs out or cancels capture, preventing navigation lockouts. "RESET TO DEFAULTS" restores the baseline profile.
 - **Per-Title Mapping Choice**: the screen states which mapping it is editing, and a "USE THE GLOBAL MAPPING" / "USE THIS GAME'S OWN MAPPING" button switches scope for the selected library disc ([#520](https://github.com/Jstar269/nakagawa-recomp/issues/520)). A disc's own mapping is seeded from the global one, so the first edit in that scope changes only what the user changed; choosing the global mapping again drops that disc's entry. "EDIT GLOBAL MAPPING", and "EDIT THIS GAME'S MAPPING" from there, show the other mapping of a disc that has its own and drop nothing ([#5648](https://github.com/Jstar269/nakagawa-recomp/issues/5648)). Eight discs can have their own mapping; the status line says so when another asks for one. A removed game's entry is kept until another game needs its place ([#5589](https://github.com/Jstar269/nakagawa-recomp/issues/5589)). Only this screen switches the scope; the library card has no such button.
-- **Unified Atomic Persistence**: every change is saved as it is made: the whole profile document is written atomically (the global mapping plus the per-disc entries, profile schema 6, or 7 when a mapping turns the Android touch pad off, so an older game still reads it) via a temporary file and rename to `<config>/input_profile.json`, shared with the runtime. An interrupted write leaves the previous file intact, and an invalid entry is refused before anything is written.
+- **Unified Atomic Persistence**: every change is saved as it is made: the whole profile document is written atomically (the global mapping plus the per-disc entries, schema 8 when a mapping uses the second stick, otherwise 7 when a mapping turns the Android touch pad off, or 6) via a temporary file and rename to `<config>/input_profile.json`, shared with the runtime. An interrupted write leaves the previous file intact, and an invalid entry is refused before anything is written.
 - **Guided Stick & Trigger Calibration**: A multi-stage calibration wizard ("CALIBRATE STICK", under the stick card's "STICK AND TRIGGERS" heading) guides the user through:
   1. *Resting state*: sampling resting analog stick and trigger axes for 1000 ms to establish neutral/center points.
   2. *Extremes state*: interactive live sampling where the user presses each trigger fully and rotates analog sticks in circles to capture maximum physical excursions.
   3. *Review & Accept*: visual summary of captured resting and extreme values with Accept or Cancel actions.
-  Values are stored in the unified `input_profile.json` (schema 6 or 7; schema 1 to 5 files still load) and applied during analog and trigger transform evaluations. Keyboard Escape or gamepad East button safely cancels at any point.
-- **In-game pause**: `Esc`, `F1` or the gamepad's `Guide` pauses a running game, and so does disconnecting its controller. The scheduler stops the guest ([issue #1171](https://github.com/Jstar269/nakagawa-recomp/issues/1171), the [Clocks section](ARCHITECTURE.md#clocks)); the window shows the last game frame under the scrim and holds all input, and a button held as the pause closes does not reach the game as a press. Focus loss and window minimization do not auto-pause.
+  Values are stored in the unified `input_profile.json` (the reader accepts schemas 1 through 8) and applied during analog and trigger transform evaluations. Keyboard Escape or the gamepad's Back action cancels at any point.
+- **In-game pause**: `Esc`, `F1` or the gamepad's `Guide` opens the menu, and so does disconnecting its controller. In an Online play or Local play room the menu opens over the running game. Otherwise the scheduler stops the guest ([issue #1171](https://github.com/Jstar269/nakagawa-recomp/issues/1171), the [Clocks section](ARCHITECTURE.md#clocks)); the window shows the last game frame under the scrim and holds all input, and a button held as the pause closes does not reach the game as a press. On desktop, Pause in background is off by default.
 - **Screenshots**: `F12` in the game window saves the next picture the game presents as a PNG in the `screenshots` folder of the user data folder, named `<disc ID>_<YYYYMMDD>-<HHMMSS>.png` (`-2`, `-3` and so on for more in the same second). The picture is the game's frame at its render scale, before the presentation upscaler and without the pause overlay or the performance HUD. While the game is paused nothing is presented, so a press then saves the first frame after it resumes. The file stays on your PC. A run that a developer capture (`SR_FBDUMP`, `SR_FBSNAP`) owns prints `SCREENSHOT: not saved` instead. The key is in the SDL3/Vulkan window only; the GDI presenter has none (`src/rt/fbcap.c`, `src/rt/hle_display.c`).
-- **Pause overlay** ([issue #1159](https://github.com/Jstar269/nakagawa-recomp/issues/1159)): the runtime draws the pause menu (resume, settings, controls, mark a problem, quit to library) and the controller-disconnected dialog with nk_ui over the frozen frame (`src/rt/overlay/`, hosted by `src/rt/gui.c`). Fullscreen, game scaling, frame pacing (PSP timing or no extra cap) and the performance HUD change for the rest of the run, and in an Enhanced or Ace run **Dump textures** saves the textures the game draws to `<user data>/texdump/<disc ID>` for making a texture pack ([`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1012-texture-replacement), "Dump"); the library's Settings keep what a game starts with. The controls page shows the mapping in force. Quitting is refused while the game is saving. The launcher passes the game's name, its disc ID and the player's folder (`SR_GAME_TITLE`, `SR_DISC_ID`, `SR_UI_ROOT`), where the runtime finds the UI fonts and SDL3_ttf; without them the pause shows the frozen frame alone. The pause pages and Ace Mode's in-game UI read one set of those fonts per game process and share it (#4027).
-- **Fast forward**: in an Enhanced or Ace run, holding `Tab` (unless your controls bind it to a PSP button) or pressing `F9` runs the game three times as fast, with its sound muted until it returns to normal speed. It has no effect in Authentic mode or while the game is paused ([Fast Forward](ENHANCEMENT_CONTRACT.md#1015-fast-forward)).
+- **Pause overlay** ([issue #1159](https://github.com/Jstar269/nakagawa-recomp/issues/1159)): the runtime draws the [pause menu](PLAYER_UI_DESIGN.md#in-game-overlay-c9c-built) and the controller-disconnected dialog with nk_ui over the game picture (`src/rt/overlay/`, hosted by `src/rt/gui.c`). Fullscreen, game scaling, frame pacing (PSP timing or no extra cap) and the performance HUD change for the rest of the run, and in an Enhanced or Ace run **Dump textures** saves the textures the game draws to `<user data>/texdump/<disc ID>` for making a texture pack ([`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1012-texture-replacement), "Dump"); the library's Settings keep what a game starts with. The controls page shows the mapping in force. Quitting is refused while the game is saving. The launcher passes the game's name, its disc ID and the player's folder (`SR_GAME_TITLE`, `SR_DISC_ID`, `SR_UI_ROOT`), where the runtime finds the UI fonts and SDL3_ttf; without them the pause shows a fallback notice if it fits. The pause pages and Ace Mode's in-game UI read one set of those fonts per game process and share it (#4027).
+- **Fast forward**: in an Enhanced or Ace run, holding `Tab` (unless your controls bind it to a PSP button) or pressing `F9` runs the game at the selected **Fast forward speed** (3× by default), with its sound muted until it returns to normal speed. It has no effect in Authentic mode or while the game is paused ([Fast Forward](ENHANCEMENT_CONTRACT.md#1015-fast-forward)).
 - **Save states** (first stage, opt-in, [issue #2146](https://github.com/Jstar269/nakagawa-recomp/issues/2146)): in a run started with `SR_SAVESTATE_DIR` and `SR_DETERMINISTIC_CLOCK=1`, `F2` saves a state at the next VBLANK; `SR_LOADSTATE` loads one when the game starts. A state replays the run from boot and is checked byte for byte before the game goes live, so loading takes as long as replaying the session. The launcher has no switch for it yet ([Save states](DEBUGGING.md#save-states-2146)). Outside such a run `F2` only says, once, that save states are off. The key is in the SDL3/Vulkan window only.
 
 ### 6.2 Xbox controllers on Windows

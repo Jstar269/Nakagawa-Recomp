@@ -192,10 +192,10 @@ content and does not authorize it.
 
 Recognition is not compatibility, preparation readiness, or permission to launch.
 The existing manifest-to-plan and runtime-configuration generators retain those
-separate responsibilities. Private overlays require their own explicit local
-binding and collision policy in a future host consumer. The current player
-prototype is not integrated by this projection. Source-owned tests generate,
-compile, and execute the header; no retail input is required.
+separate responsibilities. The player uses the catalog from `tools/title_catalog_codegen.py`.
+It loads private overlays through `src/core/nk_title_manifest.c`, which checks for
+collisions. Source-owned tests generate, compile, and execute the identity header
+without retail input.
 
 ### The PARAM.SFO lookup rule
 
@@ -353,8 +353,8 @@ These tools run on the development host before the native compiler.
   evidence justifies it and should be tracked as semantic debt rather than treated as a general
   translation rule.
 - **Chunking:** generated functions are split into `<game>_recomp_0.c` through
-  `<game>_recomp_N.c`. The count is computed from the discovered functions and
-  `FUNCS_PER_CHUNK`; it is not fixed to eight HST chunks.
+  `<game>_recomp_N.c`. `FUNCS_PER_CHUNK` caps the functions per chunk.
+  `CHUNK_TARGET_BYTES` optionally sets a byte target.
 - **LLVM IR backend (opt-in, #330):** with `--backend=llvm` (`CODEGEN_BACKEND=llvm`),
   `codegen_llvm.py` lowers each function it supports to LLVM IR in `<game>_recomp_<n>.ll`
   beside its C chunk, from the same ownership and transfer rules, and keeps the C body,
@@ -386,7 +386,7 @@ These tools run on the development host before the native compiler.
 
 | Script | Purpose |
 | --- | --- |
-| `codegen_gate.py` | Generate/compile translated code using `$CC` (falling back to `gcc`) and compare the pre-HLE execution trace with a supplied oracle |
+| `codegen_gate.py` | Generate/compile translated code using `$CC` (falling back to `gcc`) and compare the trace before the fixture's exit syscall with a supplied oracle |
 | `funcdiff_cmp.py` | Compare developer-supplied per-function traces |
 | `ppmdiff.py` | Compare framebuffer snapshots, commonly software-vs-Vulkan A/B output |
 | `gen_microtest.py` / `microtest_gate.py` | Build targeted instruction/function verification cases when the required external inputs are available |
@@ -405,11 +405,11 @@ The runtime executes generated guest functions and implements the host side of P
 | --- | --- |
 | `recomp.h` / `recomp.c` | Shared `CpuState` ABI, guest-memory access helpers, dispatch support, instrumentation |
 | `sched.c` | Cooperative PSP-thread scheduler and wait/lifecycle behavior |
-| `sr_coro.c` / `sr_coro.h` | Host coroutine abstraction: Windows fibers on Windows and the POSIX/ucontext path where supported |
+| `sr_coro.c` / `sr_coro.h` | Host coroutine abstraction: Windows fibers, POSIX `ucontext` or an assembly stack switch |
 | `driver.c` | Runtime entry point, image setup, tracing/termination plumbing |
 | `debug.c` / `debug.h` | Centralized debug categories and memory-watch support |
 | `perf.c` / `perf.h` | Runtime performance counters/telemetry |
-| `domain_mode.c` / `domain_mode.h` | LLE Phase 1 per-domain HLE/LLE mode table (every domain defaults to HLE), the NID-to-domain and export registries, and the `sr_import_call()` seam that generated import stubs use instead of calling `sr_syscall()` directly |
+| `domain_mode.c` / `domain_mode.h` | LLE Phase 1 per-domain HLE/LLE mode table (every domain defaults to HLE), the NID-to-domain and export registries, and the `sr_import_call()` seam that generated import stubs use with `--lle-import-seam` |
 | `fbcap.c` / `fbcap.h` | Presenter-neutral frame-capture service: owns the capture state and the atomic P6 PPM publisher, so a capture means the same thing whichever presenter showed the frame |
 | `fbcap_policy.c` / `fbcap_policy.h` | Deterministic policy for who owns the single frame-capture slot when both `SR_FBDUMP` and `SR_FBSNAP` are set |
 | `videorec.c` / `videorec.h` | Run recorder (`SR_VIDEOREC_DIR`): one video frame per VBLANK from the presenter plus the guest's mixed audio on one guest timeline, encoded through FFmpeg or written raw |
@@ -421,10 +421,10 @@ The runtime executes generated guest functions and implements the host side of P
 | `hle.c` | PSP syscall/NID dispatch (`sr_syscall()`), the handler table and registration API, kernel object UIDs and the user-memory allocator, HLE code shared by two or more subsystems, and `sr_hle_init()`, which calls every subsystem's registrations in order |
 | `hle_<subsystem>.c` | One file per subsystem in `tools/hle_registry_meta.py` (`hle_audio.c`, `hle_io.c`, `hle_kernel_thread.c`, ...): its handlers, their state and its registrations (#307) |
 | `hle_power.c` / `hle_power.h` | `scePower` battery and power-source getters and the emulated boot and bus clocks, with values measured on a PSP-3000 |
-| `hle_evidence.h` | Generated table of registered HLE NIDs whose evidence class is `unverified` (by `tools/verification_ledger.py`); `sr_syscall` logs the first call of each and nothing else reads it |
+| `hle_evidence.h` | `tools/verification_ledger.py` lists unverified HLE NIDs and VFPU forms here. `sr_syscall` logs each such NID's first call and `guest_interp.c` reports VFPU uses |
 | `hle_host.c` / `hle_data.c` / `hle_route.c` | HLE infrastructure that registers no NIDs: host primitives and checked host paths; the data-root lookup and `/DATA/FONT`; acceptance routes and frame capture |
 | `hle_internal.h` | Private header of the runtime HLE files: shared types, macros and small helpers, and the declarations one file defines and another uses. `tools/hle_sources.py` lists the files |
-| `hle_thread_selftest.c` | Game-input-free Windows and Linux harness that executes selected production HLE handlers through registered NIDs against a synthetic scheduler world |
+| `tests/native/hle_thread_selftest.c` | Game-input-free Windows and Linux harness that executes selected production HLE handlers through registered NIDs against a synthetic scheduler world |
 | `audio_sdl3.c` | Public-safe SDL3 host audio backend linked under `PUBLIC_SAFE=1`; fails closed with a diagnostic when no device is available. It was named `audio_unavailable.c` until 2026-11-01 but is a working backend, not a refusing stub; the lineage-sensitive `audio.c` backend was retired on 2026-10-25 and no build compiles it |
 | `iso_public.c` / `iso_dir_walk.c` / `iso_mods.c` / `iso_internal.h` / `iso.h` | Public-tree UMD/ISO backend linked under `PUBLIC_SAFE=1` using `nk_iso` (`iso_dir_walk.c` holds the PPSSPP-derived directory walk and physical starting-sector lookup; `iso_mods.c` serves [a mod folder's files](SETUP.md#mods-your-own-files-in-place-of-the-discs) in place of the disc's, below every read, lookup and listing); `iso_unavailable.c` is kept as a stub alternative; the private `iso.c` backend was retired on 2026-10-25 |
 | `pgd.c` / `pgd_api.h` | Disc PGD reader, part of every runtime build and always on: decrypts PGD-protected files of the user's own disc image in memory, on the user's device, with the per-file key the game supplies at run time. Adapted from PPSSPP ([origin](../src/core/PROVENANCE.md)). A PGD it cannot open reaches the guest as error `0x80510204` with one named line, `SEMANTIC_BOUNDARY: PGD_<cause>` (`PGD_HEADER_INVALID`, `PGD_MAC_MISMATCH`, `PGD_KEY_WRONG`, `PGD_TRUNCATED`, `PGD_CONTEXT_REQUIRED`, `PGD_SETUP_UNAVAILABLE`, `PGD_DISC_REQUIRED`, `PGD_KEY_INVALID`). A setup that fails on a file already open as protected also drops the earlier view, so the file reads as its plain bytes from offset 0 (PPSSPP-derived), and says so once, `SEMANTIC_BOUNDARY: PGD_RESETUP_FAILED`; a block that cannot be read fails the whole read with `0x80010005`, the position unchanged, `SEMANTIC_BOUNDARY: PGD_BLOCK_READ_FAILED` once. Both are also said once on screen as a short in-game message (`gui_toast`, [#4939](https://github.com/Jstar269/nakagawa-recomp/issues/4939)). No build leaves the reader out. A private backend had this file name until it was retired on 2026-10-25; the reader is a different file, and `tools/test_public_ci_wiring.py` holds the path to it |
@@ -432,8 +432,8 @@ The runtime executes generated guest functions and implements the host side of P
 | `savedata.c` | Utility savedata mapped to host storage |
 | `pgf_public.c` | Project-authored public PGF reader linked under `PUBLIC_SAFE=1`, written from `docs/cleanroom/PGF_SPEC.md` (#349); the lineage-sensitive private backend `pgf.c` was retired on 2026-10-25 |
 | `h264_mf.c` | Windows Media Foundation video-decode integration |
-| `h264_ffmpeg.c` / `h264_ffmpeg_sub/` | Portable H.264 backend: the pinned FFmpeg n4.4 decoder subset, the default off Windows (`H264_FFMPEG=1`, [#1263](https://github.com/Jstar269/nakagawa-recomp/pull/1263)) |
-| `h264_null.c` | Shared H.264 front end (decoder instances, PSMF demux, backend selection) and the null backend, which fails closed with a named boundary when no decoder is built (`H264_FFMPEG=0` off Windows) |
+| `h264_ffmpeg.c` / `h264_ffmpeg_sub/` | Portable H.264 backend: the pinned FFmpeg n4.4 decoder subset, the default on Linux and Android ([#1263](https://github.com/Jstar269/nakagawa-recomp/pull/1263)) |
+| `h264_null.c` | Shared H.264 front end (decoder instances, PSMF demux, backend selection) and the null backend, which fails closed with a named boundary when no decoder is built (`H264_FFMPEG=0` on Linux, or the New 3DS build) |
 | `osk_win.c` | Win32 on-screen keyboard input box; it blocks its caller until the person answers, so only the text-entry worker shows it |
 | `osk_text_entry.c` / `osk_text_entry.h` | Project-authored, non-blocking keyboard text entry: answers a field in the game window when the presenter can draw the keyboard, otherwise shows the input box on a worker thread so the keyboard never stops guest time; closes whatever it shows when the title drops the keyboard, and opens nothing under the offscreen presenter |
 | `osk_overlay.c` / `osk_overlay.h` | Project-authored in-window on-screen keyboard: the key grid, cursor, typing, the guest's length bound and inputtype, the UTF-16 answer, and edge-based pad input. Pure C with no host dependency; the session it keeps is the one the HLE keyboard polls and the vblank controller latch feeds |
@@ -454,9 +454,9 @@ scheduled game run. Missing behavior should fail visibly so the HLE gap remains 
 | `ge_shared.h` | Constants/data shared by renderer paths |
 | `gpu_sdl3vk/sdl3vk.c` / `.h` | SDL3/Vulkan initialization, host window/input/presentation |
 | `gpu_sdl3vk/ge_gpu.c` / `.h` | Vulkan GE command processing |
-| `gpu_sdl3vk/shaders/` | GLSL sources and checked-in embedded shader data |
+| `gpu_sdl3vk/shaders/` | GLSL sources. The embedded `.inc` files live in `gpu_sdl3vk/` |
 
-`SR_GPU_GE=1` selects the Vulkan GE path; `SR_GPU_GE=0` selects the software comparison path.
+`SR_GPU_GE=1` requests the Vulkan GE path. `SR_GPU_GE=0` selects the software comparison path.
 Neither path should be described as an external PSP oracle.
 
 ### VFPU
@@ -525,8 +525,7 @@ failed write never replaces a good file.
 
 ## `src/ref/` — Reference Interpreter
 
-The separate C++ interpreter provides an independent execution implementation for verification
-work. It is not linked into the normal game executable.
+The C++ reference interpreter runs verification cases separately from the game executable.
 
 | File | Purpose |
 | --- | --- |
@@ -631,8 +630,8 @@ a kernel call.
 | `GAME_ELF` | `eboot.elf` | Decrypted ELF path; HST normally supplies its canonical private path through the manager |
 | `GAME_BASE` | `0x08804000` | Generic rebased-ELF load base; HST requires `0` |
 | `GAME_ENTRY` | `0x08804000` | Generic entry; HST requires `0` and runtime initialization resolves the actual entry |
-| `VULKAN_SDK` | empty for direct Make; manager discovers explicit > environment > newest valid `C:/VulkanSDK/<version>` | SDK path used for Vulkan headers/import libraries; the manager validates capability before invoking Make |
-| `GAME_EXTRA_ELFS` | empty generically; HST-specific inside its Make block | Additional decrypted modules |
+| `VULKAN_SDK` | Windows builds discover the SDK when unset. Linux uses system paths by default | SDK path used for Vulkan headers/import libraries; the manager validates capability before invoking Make |
+| `GAME_EXTRA_ELFS` | empty unless supplied by the caller | Additional decrypted modules |
 
 ### Two-phase build
 
@@ -675,11 +674,11 @@ sentinel), but
 the mode's build-time codegen choice `--omit-aot=0x08804068` removes the helper from native
 emission/registration only. The guest bytes stay complete in the image inside the ordinary
 executable `.text` extent; region A's direct `jal` therefore compiles to the ordinary production
-`dispatch(s, 0x08804068)` statement — the same mechanism real generated code uses when control
-leaves its directly compiled destination set. Generated `sr_register_all()` records the analyzer's
-exact executable ranges before registering native functions; mapped guest RAM outside those ranges
-is never implicit code. The production interpreter executes the omitted helper's source-owned bytes
-and its delay slot, then transfers to registered AOT region B at `0x08804098`. Region B commits the
+`dispatch_call_checked(s, 0x08804068u, 0x08804010u)` call, with the resume PC separate from the target.
+Generated `sr_register_all()` records the analyzer's exact executable ranges before registering
+native functions. Mapped guest RAM outside those ranges is never implicit code.
+The production interpreter executes the omitted helper's source-owned bytes and its delay slot,
+then transfers to registered AOT region B at `0x08804098`. Region B commits the
 interpreted `0x00001235` value before the real HLE path and production-driver assertion. Nothing
 patches generated C after codegen and nothing substitutes host-side helpers.
 
@@ -731,7 +730,7 @@ The live Makefile currently uses:
 - **Generated translation units:** direct Make defaults to `-O0`. A validated private title
   adapter may request measured profile-specific values.
 - **General runtime objects:** `$(CFLAGS)`, whose direct-Make default begins with `-O0`, plus
-  `fno-strict-aliasing`, include paths, feature defines, and warnings.
+  `-fno-strict-aliasing`, include paths, feature defines, and warnings.
 - **`ge.c`:** a dedicated `-O2 -fno-math-errno` compile rule for software-rasterizer speed.
 - **Portable-core objects:** a separate host-neutral `PORTABLE_CORE_CFLAGS` set, currently `-O0`.
 - **One rounding per operation (#5863):** every set above, and `LITE_CFLAGS` of the 3DS build, ends
@@ -748,8 +747,8 @@ The live Makefile currently uses:
   the shim's bitcode. Code that needs one rounding calls `fma()`, as the enhancement packages'
   scaling does (`tools/codegen.py`). `tools/test_build_system_parity.py` and
   `tools/test_codegen_llvm.py` check each way.
-- **The player:** `RUNTIME_OPT` (direct-Make default `-O0`) for every source but
-  `src/core/nk_disc_expand.c`, which is compiled on its own at `PLAYER_DISC_EXPAND_OPT` (`-O2`):
+- **The player:** `RUNTIME_OPT` (direct-Make default `-O0`) except for the UI units below and
+  `src/core/nk_disc_expand.c`, compiled on its own at `PLAYER_DISC_EXPAND_OPT` (`-O2`):
   adding a compressed disc image or a PSN package hashes every byte of it there, five to six
   times faster than at `-O0` on a 1 to 4 GiB file. `CMakeLists.txt` gives that file the same level, and
   `tools/test_build_system_parity.py` checks that the two agree.
@@ -801,14 +800,21 @@ generated chunk policy.
 [AGENTS.md section 7](../AGENTS.md#7-current-execution-contract) points here, and this contract binds every change to
 the areas it names. Re-check live source before changing these; PR numbers are navigation, not evidence.
 
-- **PR #118:** the interpreter is a fail-closed floor: only analyzer-owned spans run, unsupported forms fail closed; not an all-Allegrex interpreter.
-- **Issue #5706:** both paths link before the slot even when a likely branch annuls it. The interpreter also
+- **Interpreter floor (PR #118):** the interpreter is a fail-closed floor: only analyzer-owned spans run, unsupported forms fail closed; not an all-Allegrex interpreter.
+  In `src/rt/guest_interp.c`, `fetch_instruction` decides in this order. An address that is not a multiple of four
+  ends with `SR_GUEST_INTERP_MISALIGNED_PC`. In the image of a module placed at run time only that module decides, and
+  a word not wholly in its translated code ends with `SR_GUEST_INTERP_NOT_EXECUTABLE`. Anywhere else a span must hold the
+  whole four-byte word. A word that the module or a span holds but guest memory does not ends with
+  `SR_GUEST_INTERP_MEMORY_FAULT`. When no span holds the whole word, an address inside a span or at its end gives
+  `SR_GUEST_INTERP_FETCH_BOUNDARY`, and every other address `SR_GUEST_INTERP_NOT_EXECUTABLE`.
+  `execute_noncontrol` ends an instruction without a supported form with `SR_GUEST_INTERP_UNSUPPORTED`.
+- **Links and condition registers (issue #5706):** both paths link before the slot even when a likely branch annuls it. The interpreter also
   accepts VFPU condition branches, CC transfers, `vcmp` and the three prefix barriers. On straight-line paths
   a compare leaves the old condition visible to the next `bc1` or `mfvc`, respectively. After an isolated
   `mtvc` to CC, a VFPU branch reads the old value after zero to two intervening words and the new one after
   six. Gaps of three to five stop. Adding or subtracting a zero and a denormal preserves the tiny result
   even with FS set. See the pspautotests replays in `tools/test_codegen_pairs.py`.
-- **Issue #326:** `tools/vfpu_fuzz_gen.py --synthetic --aliases` feeds the direct forms and their register
+- **VFPU overlaps and prefixes (issue #326):** `tools/vfpu_fuzz_gen.py --synthetic --aliases` feeds the direct forms and their register
   overlaps to the differential fuzzer. The public profile-zero PRX at `--base=8800000` emits 140,567 words,
   including no VFPU words. Its two stubs are outside the VFPU. The second-title route remains unverified.
   With prefixes, `vcmp` updates only lanes supplied by both operands and leaves CC alone if none qualify.
@@ -819,20 +825,21 @@ the areas it names. Re-check live source before changing these; PR numbers are n
   (`PSP-VFPU-PREFIX-004`, which also has `vrcp.q` and `vdiv.q`, last lane first). By extension the same order holds for
   `vhtfm`, for the other widths under a prefix, for `vmmul`, `vmscl` and `vmmov` into a transposed matrix, and for the
   other functions whose prefix reaches the last lane alone. `vcrs.t` reads both operands before it writes (issue #40).
-- **Issue #5640:** a taken backward transfer in the interpreter is a yield point, after its delay slot, as a loop edge of generated code is; it adds no instruction form and names no resume point.
-- **PR #126:** a `jr`/`jalr` target is latched at transfer, before link writes and the delay slot.
-- **PR #127:** `dispatch_call` carries `target` and `resume_pc`; CALL and TAIL differ; live `$ra` is not a resume descriptor.
-- **PR #128:** cosimulation compares AOT/interpreter state, CALL/TAIL cells included; its negative corpus fails closed; a build-only mutant is not a valid semantic kill.
-- **Issue #3974:** a runtime-placed module's bodies name their image through one variable, `*code->base`. Once a module
+- **Backward transfers (issue #5640):** a taken backward transfer in the interpreter is a yield point, after its delay slot, as a loop edge of generated code is; it adds no instruction form and names no resume point.
+- **Indirect jump targets (PR #126):** a `jr`/`jalr` target is latched at transfer, before link writes and the delay slot.
+- **Call and resume descriptors (PR #127):** `dispatch_call` carries `target` and `resume_pc`; CALL and TAIL differ; live `$ra` is not a resume descriptor.
+- **Cosimulation (PR #128):** cosimulation compares AOT/interpreter state, CALL/TAIL cells included; its negative corpus fails closed; a build-only mutant is not a valid semantic kill.
+- **Modules with two images (issue #3974):** a runtime-placed module's bodies name their image through one variable, `*code->base`. Once a module
   has had two images, that variable belongs to the running guest thread. Whatever calls such a body by address, or
   through a pointer it looked up, enters the image first (`sr_module_enter`, then `sr_module_leave`), and the thread
   switch swaps the variable (`sr_aot_return_boundary_stack_swap`).
-- **Issue #2172:** resume at a PC is native re-entry and opt-in (`codegen.py --state-resume`; default output stays
+- **Resume at a PC (issue #2172):** resume at a PC is native re-entry and opt-in (`codegen.py --state-resume`; default output stays
   byte-identical; [contract](#resume-at-a-pc-direct-save-states)): a parked thread is a frame
   list (body entry, resume point and kind, entry `$sp`) read from its return-boundary records, never from live
   `$ra` or host frames; anything not exactly describable or resumable is refused by name, and it does not extend
   the interpreter floor.
-- Nested interpreted calls outside that floor are unproven; broader claims need a new contract and test.
+- Do not broaden the interpreter floor without first defining the new execution contract and adding a test for it.
+  Nested interpreted calls outside that floor are unproven.
 - `src/rt/recomp.h` is a load-bearing ABI: `$ra` is `r[31]`; `CpuState` is versioned by `SR_CPUSTATE_ABI_VERSION`.
 - Chunk count is dynamic; `FUNCS_PER_CHUNK` is not a fixed ABI.
 - LLE CPU and import seam are opt-in (`--lle-cpu`, `--lle-import-seam`; the seam implies `--lle-cpu`); default
@@ -1171,8 +1178,10 @@ continuation.
 | Field | Meaning |
 | --- | --- |
 | `body` | The entry address of the generated body the frame runs in. One guest PC can sit in several bodies, so the PC alone does not name it. |
-| `pc`, `kind` | The resume point. `SR_RESUME_POINT_CALL`: the frame is inside a direct call and continues at the call's return PC once the frame above returns. `SR_RESUME_POINT_YIELD`: the body is parked at a loop edge's yield and continues at the edge's target. `SR_RESUME_POINT_ENTRY`: it is parked at its entry yield and runs from its first instruction. `SR_RESUME_POINT_IMPORT`: the frame is an import's stub, the thread waits inside the import, and `pc` is the import's NID. One PC can be two points with two continuations (a loop head that is also a call's return PC), so the kind is part of the key. |
+| `pc`, `kind` | The resume point. `SR_RESUME_POINT_CALL`: the frame is inside a direct or dispatched call and continues at the call's return PC once the frame above returns. `SR_RESUME_POINT_YIELD`: the body is parked at a loop edge's yield and continues at the edge's target. `SR_RESUME_POINT_ENTRY`: it is parked at its entry yield and runs from its first instruction. `SR_RESUME_POINT_IMPORT`: the frame is an import's stub, the thread waits inside the import, and `pc` is the import's NID. One PC can be two points with two continuations (a loop head that is also a call's return PC), so the kind is part of the key. |
 | `sp` | The body's entry `$sp`, its `_sp_entry`: the one C local a callable body keeps across statements. |
+| `tail`, `call_sp`, `restore_sp`, `release_sp` | For a tail transfer, the chain flags, the call's `$sp`, the restore and its release bound. |
+| `step`, `step_restore_sp`, `step_release_sp` | The direct transfers after a computed jump have their own chain flags, restore and bound. |
 
 Every frame but the innermost is a call point; the innermost is a parked point or an import point.
 The live `$ra` is not part of it, as at a `dispatch_call`.
@@ -1182,17 +1191,15 @@ under `sr_syscall` and a handler. Those frames are not rebuilt; what is left of 
 three forms (`TCB.park_wait`, `SrParkWait` in `src/rt/state_direct.h`):
 
 - the scheduler has the answer: the handler's last act is a wait whose result it keeps for the thread
-  (the two display waits, `sceKernelDelayThread`, `sceKernelSleepThread`);
+  (the two display waits, the delay and sleep calls in `k_import_waits` without a handler continuation);
 - the handler has the answer: its last act is to let a stronger thread run (`sched_preempt_answer`);
 - the handler still has work: it wrote what its locals hold beside the thread's registers with
   `sched_park_next_block`, and its code from after the block on is a function that a restored thread
-  enters too (`hle_sema_wait_restored`, `hle_delay_cb_restored`, `hle_thread_end_wait_restored`,
-  `hle_event_flag_wait_restored`, `hle_msg_pipe_restored`, `hle_sound_wait_restored`, `hle_fpl_wait_restored`,
-  `hle_vpl_wait_restored`, `hle_volatile_wait_restored`, `hle_io_read_restored`, `hle_umd_wait_restored`,
-  `hle_atrac_decode_restored`, `hle_mbx_wait_restored`, `hle_mutex_wait_restored`, `hle_lwmutex_wait_restored`).
+  enters too (see `finish_import` in `src/rt/state_direct.c`).
 
 `k_import_waits` in `src/rt/state_direct.c` lists the imports of the first and third form; the second is
-open to every held import. A thread in any other wait is refused by name. The innermost call record must have entered the import's own
+open to every held import. Any other wait blocks the save and is named. The innermost call record
+must have entered the import's own
 stub, which is checked by its first guest word, `jr $ra`: finishing the import then finishes the
 body. No generated code is entered or changed for this point. After the resumed call point, the
 runtime finishes the import as `sr_syscall` would have (`sr_hle_import_finish_restored`) and the
@@ -1209,9 +1216,9 @@ whose version (`NKSTATE_FRAMES_VERSION`) changes with what a frame holds. `nksta
 a state with that segment under its own identity and requires `executable-identity` under another,
 with the frames loader not reached.
 
-What a describable thread implies about the per-thread state the scheduler keeps outside its
-registers: it is in no import (`hle_depth` 0, no import active), which `sched_resume_describe`
-checks; it runs generated code; and interrupts and thread dispatch are enabled, or `sr_yield`
+For a thread parked at a yield, `sched_resume_describe` requires `hle_depth` 0 and no active import.
+`describe_thread` in `state_direct.c` handles import waits separately. At a yield the thread runs
+generated code and interrupts and thread dispatch are enabled, or `sr_yield`
 would not have switched, unless a stop was requested, when `sr_yield` switches with dispatch
 suspended. Its outermost frame is a thread's own entry (`coro_body`): a callback or
 interrupt entry opens a scope and is refused. Whoever resumes the thread therefore owes what
@@ -1285,7 +1292,7 @@ loop edge and the direct call and in both backends, before any new park shape is
 code (#2172). An import point is no such shape: codegen writes nothing for it.
 The frame list, the refusals and the test below do not change with that move.
 
-**Describing a thread** (`sched_resume_describe`, then `sr_resume_describe`) reads the
+**Describing a thread** (`describe_thread` in `state_direct.c`) reads the
 switched-out thread's return-boundary records, which follow its fiber, and refuses unless the
 frame list is exact. No refusal is a guess in either direction:
 
@@ -1293,6 +1300,7 @@ frame list is exact. No refusal is a guess in either direction:
 | --- | --- |
 | `no-frames` | it is not inside a host entry, or the interpreter runs the thread's first code, which has no call record yet |
 | `callback-or-interrupt-live` | a callback or interrupt scope is open on its fiber: a nested host-to-guest entry is on its stack, above its call records or, when its own code has begun none yet, in their place |
+| `suspended-stack` | the thread has saved calls on another guest stack |
 | `tail-chain-live` | a tail drain is running a body no call record describes: a chain below a call of the interpreter or the runtime. The line names the body. A body a tail transfer reached, direct or computed (`jr` to a register that holds no return address), under a call of a state-resumable body or the host entry's own, is described: the call's record then names that body, its entry `$sp` and what the chain owes, and a resumed thread enters the drain in the middle of it (`sr_tail_drain_resumed`). A computed one runs in a dispatch of its own that drains the direct transfers behind it, so the record names two chains |
 | `foreign-cpu-state` | a call record belongs to another `CpuState`. Under the scheduler every thread's records name the one shared `CpuState`, so this separates threads only where each has its own, as in the cosimulation harness |
 | `root-not-host-entry` | its outermost call is not a host entry's first dispatch of a body: it does not return to `SR_HOST_RETURN_PC`, or the interpreter ran first and handed the frame on, or the call was dispatched again for exception or ERET flow its code raised. In the last two the host frames below still hold what the call owes |
@@ -1300,7 +1308,7 @@ frame list is exact. No refusal is a guess in either direction:
 | `frame-not-described` | a live call above the outermost was not begun by a call site of a state-resumable body, or the dispatcher has entered no translated body for it: it is still choosing, or the callee is interpreted, and then the line names it. A thread can be switched out there at an import and, since #5640, at a loop's edge: the interpreter's own frame is on the host stack, and nothing describes it. Also a call from the interpreter, a runtime call (an export of another module), or a body with no points |
 | `frame-chain` | a call's calling body is not the body the call below entered: a tail transfer changed the body |
 | `frame-sp` | a body's entry `$sp` is not the `$sp` of the call that entered it |
-| `not-parked` | the thread is running (the fiber that asks, or one inside its own `sr_yield`), or was switched out inside a call and not by `sr_yield`'s own switch, or is inside an import, or its innermost body named no resume point |
+| `not-parked` | the thread is running (the fiber that asks, or one inside its own `sr_yield`), or was switched out inside a call and not by `sr_yield`'s own switch, unless it waits in a supported import, or its innermost body named no resume point |
 | `too-many-frames` | the list does not fit |
 
 **Resuming** (`dispatch_resume_from_host`) is `dispatch_from_host` for a restored thread. It first
@@ -1334,7 +1342,7 @@ runs without. Every other cosimulation lane runs the same cases on ordinary outp
 every thread to be refused. The cells, the mutants and the limits of the evidence are in
 [`tests/fixtures/cosim/README.md`](../tests/fixtures/cosim/README.md).
 
-**What is not claimed, and is refused today.** This is the generated-code half of a direct state.
+**Limits of direct states.** This is the generated-code half of a direct state.
 Not built yet, each a separate change under #2172:
 
 - a thread parked anywhere else: in a blocking import whose continuation is not data yet, at the
@@ -1343,7 +1351,8 @@ Not built yet, each a separate change under #2172:
 - a load into a running process. A state is loaded once, before the first guest thread exists, in a
   fresh run that has done what the saved run had done by then.
 
-A capture that meets any of them refuses and names it. A fault of the descent itself, a frame reached twice or a host
+A save waits for a describable thread and names a missing exporter on refusal. A fault of the
+descent itself, a frame reached twice or a host
 stack without room for the next one, stops the program by name (`RESUME_FAULT`, `resume-descent-stuck` or
 `resume-host-stack`) and never by an overflow. A resumed thread that parks again is
 described from its rebuilt records like any other.
@@ -1363,7 +1372,7 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | Threads: states, waits, deadlines, wake results, joins, stacks and their extensions, places in the ready queue and in the order of waits, the VCOUNT at which the last display wait ended | `s_tcb`, `src/rt/sched.c:278` | held (`SCHD`) |
 | Guest clock, VBLANK deadline and owed episodes, dispatch count | `src/rt/sched.c:446`, `:664`, `:1545` to `:1556`, `:1692` to `:1705`, `:2181` | held (`SCHD`) |
 | Interrupt and dispatch masks, the thread that turned dispatch off, the ends of the ready queue, stack arena | `src/rt/sched.c:431`, `:438`, `:460` to `:463`; `s_dispatch_suspender` and `s_ready_back` | held (`SCHD`) |
-| Wait records of thread end, message pipe, variable pool, volatile region and mutex waits | `s_wait_invocations`, `src/rt/sched.c` | held (`SCHD`) |
+| Wait records of thread end, message pipe, variable pool, thread-local pool, volatile region and mutex waits | `s_wait_invocations`, `src/rt/sched.c` | held (`SCHD`) |
 | Alarms | `s_alarms`, `src/rt/sched.c` | held (`SCHD`) |
 | DMA channel | `s_xfer_obj`, `src/rt/sched.c` | a state waits until the copy has ended |
 | Nested host-to-guest calls | `s_frames`, `src/rt/nested_frames.c:52` | refused |
@@ -1376,10 +1385,10 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | System modules loaded with `sceUtilityLoad...Module` | `s_utility_module_loaded` and `s_utility_usb_loaded`, `src/rt/hle_utility.c` | held (`UTIL`) |
 | Loaded modules, their images, where their code is bound, export and variable links, the imports whose module is gone | `s_loaded_modules`, `s_prx_images`, `s_late_imports`, `s_var_exports`, `s_var_links` and `s_unlinked_imports`, `src/rt/hle.c`; `s_module_bindings`, `src/rt/guest_interp.c` | held (`MODL`); refused by the module's name once one has had two images at the same time (#3974) |
 | Open files of the disc and `flash0:` font files with position and asynchronous request, working folders, assigned names, Memory Stick callbacks, the disc drive's state and callback | `s_fds`, `s_io_cwds` and `s_memstick_callbacks`, `src/rt/hle.c`; `s_io_aliases`, `src/rt/hle_io.c`; `s_umd_drive_stat`, `src/rt/hle_umd.c` | held (`FILE`, `UMD`); each open file is looked up again on the disc or among the installed fonts, and an open font's bytes have to be the same (SHA-256) |
-| An open Memory Stick, archive or encrypted (PGD) file, an open folder listing, a disc read on the host worker | `Fd.host` and `Fd.pgd`, `src/rt/hle_internal.h`; `s_dirfds`, `src/rt/hle.c`; `s_io_disc_fetches`, `src/rt/hle_io.c` | refused by the file's name while it is open |
+| An open Memory Stick, archive, enhancement or encrypted (PGD) file, an open folder listing, a disc read on the host worker | `Fd.host` and `Fd.pgd`, `src/rt/hle_internal.h`; `s_dirfds`, `src/rt/hle.c`; `s_io_disc_fetches`, `src/rt/hle_io.c` | a state waits for the file or listing to close or the read to finish |
 | Display: scanout, pending latch, VCOUNT, what the program added to the line count, the mode after sleep | `s_display_active`, `s_hcount_offset` and `s_resume_mode`, `src/rt/hle_display.c`; `s_vcount`, `src/rt/hle_route.c` | held (`DISP`) |
 | GE registers, matrices, palette memory, the ends of the scissor and the drawing region as written, immediate-mode window, the vertices a PRIM of type 7 goes on with, depth surface | `ge`, `src/rt/ge.c:211`; `s_ge_command`, `:220`; `s_scissor_end`, `s_region_end` and `s_prim_tail`, `src/rt/ge.c`; `s_zbuf`, `:1140`; `s_imm_win`, `:8508` | held (`GE`), software renderer only |
-| GE list queue and callbacks | `s_ge_lists`, `src/rt/hle_route.c:2758`; `s_ge_cb`, `:2247` | held (`GELQ`) with no list in flight; a live list is refused |
+| GE list queue and callbacks | `s_ge_lists`, `src/rt/hle_route.c:2758`; `s_ge_cb`, `:2247` | held (`GELQ`). A state waits for lists and their finish or signal callbacks |
 | Pad: sample ring, latch cursor, sampling mode and cycle, the buttons last handed to the guest, short presses the next samples still carry | `s_ctrl_ring`, `src/rt/hle_input.c:167` to `:187`; `s_ctrl_handed_btn` and `s_ctrl_taps`, `src/rt/hle_input.c` | held (`CTRL`) |
 | Sound channels with the queue the guest sees, the chosen output, whether the microphone was started; the mixer's voices (SAS), each with its noise, the voices a new sound fades out, and the reverb | `s_audio_len`, `s_vq_frames`, `s_routing_mode`, `s_routing_volume`, `s_input_ready`, `s_sasv`, `s_sas_old` and `s_sas_reverb`, `src/rt/hle_audio.c` | held (`SOND`); refused while the second output converts another sample rate, and while a voice plays an ATRAC track |
 | ATRAC tracks: stream window, position, loops, and the decoder's whole history | `s_atrac`, `src/rt/hle_audio_codec.c`; `atrac3p_bridge_state` and `atrac3_bridge_state`, `src/rt/atrac3p_bridge.c` | held (`ATRC`) |
@@ -1414,7 +1423,7 @@ can be taken once the row is held: a request waits for that moment, however long
 | Event flags | the object table and the waiters' records | held | always |
 | Mutexes, lightweight mutexes, mailboxes | their tables and waiter lists | held | always |
 | Memory blocks and pools | block records; the pools' maps and waiters | held | always |
-| Open files, seeks, polls | descriptor kind, path, position | held for files of the disc and `flash0:` fonts | when no Memory Stick, archive or encrypted file and no folder is open |
+| Open files, seeks, polls | descriptor kind, path, position | held for files of the disc and `flash0:` fonts | when no Memory Stick, archive, enhancement or encrypted file and no folder is open |
 | Asynchronous reads | the request: operation, order, result, callback | held | the same, and no disc read on the host worker |
 | UMD state | drive state, callback, change permission | held | always |
 | Modules loaded while running | module records, export links, the code bound to an address | held but for a module with two images | when no module start or stop is running, and no thread is inside a function it called in another module |
@@ -1452,9 +1461,10 @@ the same configuration. `atrac3p-bridge-selftest` does that after each of eleven
 joint-stereo ATRAC3: the new decoder gives the same samples from there on, and one without the history gives others each
 time. In `display-smoke-direct-state` a state whose ATRAC3 decoder is as after a reset has to fail the comparison.
 
-**When a state is taken.** At the top of `sched_run`'s loop, where no guest thread runs: every thread is described, or
-the request waits for a later pass, however long, says so on stderr with the last reason, and is refused as `not-quiet` only when the run ends. Nothing
-is switched, charged or delivered for the save, so the saving run stays the run it was. The depth surface the software
+**When a state is taken.** At the top of `sched_run`'s loop, where no guest thread runs, every thread must be
+described. Otherwise the request waits for a later pass, reports the last reason on stderr and is refused as
+`not-quiet` only when the run ends. A capture that returns `not-held` gets up to four attempts, with gaps of at
+least 12, 24 and 48 VBLANKs. Nothing is switched, charged or delivered for the save. The depth surface the software
 GE holds is written back to VRAM first, as before any CPU read.
 
 **One list of fields.** Each subsystem states its fields once, in a walk that both saves and loads (`SrStateIo`), and
@@ -1535,26 +1545,25 @@ with one defect each and checks that each fails its named assertion.
 ### Scheduler / coroutines
 
 `sched.c` models PSP threads cooperatively. Host execution context is provided by `sr_coro` rather
-than being intrinsically tied to one platform API. Windows uses fibers; the repository also keeps
-a POSIX/ucontext compile path for host-neutral verification/portability work.
+than being intrinsically tied to one platform API. Windows uses fibers. Linux normally uses
+`ucontext`. Android, macOS and New 3DS use an assembly stack switch.
 
 Scheduler correctness includes priority selection, lifecycle, waits/timeouts, callback-aware waits,
 and wakeup semantics—not only context switching.
 
-Message Pipes pilot scheduler-owned semantic wait invocations (`sched_wait_*`). A nonrecycled
+Message pipes use scheduler-owned wait invocations (`sched_wait_*`). A nonrecycled
 numeric handle identifies one unfinished call independently of its thread and object. The record
 owns its thread association, callback/active-block state, deadline identity, terminal result and
 object-detach hook; `SrCoro` still owns executable host-stack preservation. Only the innermost
 block attaches to the TCB. Its result is captured before callback dispatch can install a child
 wait; callback-parked parents retain their own outcomes, including object deletion.
 
-Message Pipe queues retain only the handle and transfer-specific direction, size and mode.
-Notifications make a thread runnable but do not reserve bytes or grant a transfer. Every normal
+A message pipe waiter keeps its handle, direction, size, mode, buffer, progress, result and timeout
+pointers and deadline. A peer can transfer bytes and complete the wait before the waiter runs. Every normal
 or abandoned invocation detaches through one object hook, which reconsiders satisfiable successor
 requests. Owner teardown invalidates all its invocations before detaching any; hooks never
-preempt, and composite terminate/delete completes before replacement execution. Other wait
-families remain on their existing APIs pending focused migration and semantic tests. This pilot
-does not establish speculative callback timeout policy or Message Pipe argument-five semantics.
+preempt, and composite terminate/delete completes before replacement execution. Thread joins,
+mutexes, variable and thread-local pools and volatile memory also use scheduler wait records.
 
 ### Package-local program replacement (`sceKernelLoadExec`)
 
@@ -1586,10 +1595,9 @@ loading or validation.
 
 ### Clocks
 
-`sched.c` owns one authoritative monotonic microsecond timeline (`s_vtime_us`). Every guest-visible
-time value derives from it; reading a time API never advances it. The clock advances only at
-scheduler/emulation progression boundaries (`sr_hle_advance_time`, yield/idle steps, vblank source
-delivery).
+`sched.c` owns one authoritative monotonic microsecond timeline (`s_vtime_us`). The scheduler advances
+it at yield and idle steps and for emulated work. In paced mode a read that calls `sched_vtime_refresh`
+also samples the host clock and latches elapsed events. In turbo and deterministic mode no read moves the clock.
 
 Clock ownership:
 
@@ -1610,15 +1618,16 @@ Clock ownership:
   `sched_block_on_timeout` plumbing. No wait object or interrupt/precedence semantics are duplicated
   in the clock layer.
 - **Display domain** — VCOUNT/HCOUNT/VBLANK phase are a separate display timeline derived from
-  `s_vtime_us` through the rational 60000/1001 Hz model (286 scanlines/frame). Display reads never
-  deliver vblanks or move the counters. Guest-visible VCOUNT is modelled as an interrupt-gated
-  display-source counter. It advances only when the scheduler observes and latches an elapsed source
-  period, so it is not a strictly free-running register and is not a count of serviced episodes:
+  `s_vtime_us` through the rational 60000/1001 Hz model (286 scanlines/frame). Reading
+  VCOUNT refreshes guest time and can advance the counter without delivering an interrupt.
+  Guest-visible VCOUNT is modelled as an interrupt-gated display-source counter.
+  It advances when the scheduler latches an elapsed source period. It counts neither
+  free-running periods nor serviced episodes:
   - **CPU interrupts enabled.** The scheduler source latch
     (`scheduler_latch_due_events` -> `sr_display_advance_vcount`) advances VCOUNT by the number of
-    elapsed display periods even when VBLANK *service* is starved, while the serviced episode
-    (`deliver_vblank` -> `sr_vblank_tick`) stays coalesced to one and performs
-    framebuffer/interrupt/callback work without re-incrementing VCOUNT.
+    elapsed display periods even when VBLANK *service* is starved, and queues one episode per
+    period. Service (`deliver_vblank` -> `sr_vblank_tick`) does the framebuffer, interrupt and
+    callback work without incrementing VCOUNT again.
   - **CPU interrupts masked** (`sceKernelCpuSuspendIntr`). VCOUNT stops, and VBLANK delivery stops
     with it; elapsed periods are consumed into the single coalesced pending bit rather than replayed.
     Resume delivers exactly one episode and credits VCOUNT **exactly one** — never `N`, and nothing
@@ -1640,13 +1649,12 @@ Clock ownership:
   `display-mask-vcount` probe (PSP-3001 / 6.61-ARK, 12 trials at each of 4 / 16.7 / 30 / 50 ms) took
   that sample and settled it: a mask crossing no source period credits `+0`, and a mask crossing one
   or more credits `+1` — measured across durations from 0.24 to 3.00 display periods, which crossed
-  0, 1, 1 and 2 source boundaries respectively. No trial showed an N-period catch-up. Guest-visible
-  VCOUNT is therefore a count of *delivered* VBLANKs, and the observed behavior is consistent with a
+  0, 1, 1 and 2 source boundaries respectively. No trial showed an N-period catch-up. The result fits a
   single coalesced pending VBLANK delivery. The probe observes the `+0`/`+1` result, not the
   interrupt controller's internal state, so the coalescing is the model that fits the measurement
   rather than a claim about hardware internals.
 
-  **The display source and the delivered counter are different quantities.** The same probe measured
+  **The display source and the guest-visible counter are different quantities.** The same probe measured
   `sceDisplayGetAccumulatedHcount` running straight through every mask at the full display rate
   (+69 scanlines over 4 ms, +857 over 50 ms, matching 286 lines per period), so the display
   controller never stops — only the interrupt-gated counter the guest reads does. That probe also
@@ -1662,8 +1670,8 @@ Clock ownership:
   blocks interrupt delivery; it does not stop GE execution, and a guest polling GE-written memory
   under a mask is supposed to observe progress.
 
-  Controller sample timestamps and audio pacing use the same vblank counter,
-  matching the PSP's vblank-unit pad timestamps.
+  Controller timestamps are guest microseconds at VBLANK or at the configured sampling cycle's
+  boundary. Audio pacing uses queue depth.
 - **Player pause** — a host-only stall at the scheduler boundary after the stop hook and before
   the next guest thread is selected. No guest fiber runs, so guest clocks, waits, alarms,
   VBLANK delivery, display counters, controller sampling, and guest-driven utility state stay
@@ -1671,16 +1679,17 @@ Clock ownership:
   `s_last_vblank_ns`, and `s_vbl_latch_ns` by the measured pause interval; this keeps guest
   time continuous and preserves the VBLANK phase. The RTC epoch is not re-anchored, so guest
   wall time lags host wall time by the accumulated pauses for the rest of the session. A pause
-  is not PSP suspend and raises no power callback. Losing focus or minimizing the window does
-  not pause the guest.
+  is not PSP suspend and raises no power callback. On desktop, losing focus does not pause
+  the guest by default. **Pause in background** can request a pause after 400 ms
+  ([settings](PLAYER_UI_DESIGN.md#settings-c6)).
 
   In a room of Online play or Local play (`sr_net_in_room`, `src/rt/hle_network.c`) the player's request and a
   lost controller do not pause ([#5853](https://github.com/Jstar269/nakagawa-recomp/issues/5853)). The scheduler
   asks the host (`SrPauseHost.game_goes_on`) and opens the menu over the running guest (`menu_open`); no clock
   anchor, slice, sound or guest state changes. `src/rt/gui.c` lays the pages out after each window pump
   (`menu_frame`), and a present only records the finished list over the game's picture in the in-game UI's pass.
-  A still picture is presented again when the menu changed. Between two rooms the menu stays. Once
-  no room can follow (`sr_net_rooms_over`: the session is over or its lobby is lost), `menu_frame` closes it and asks
+  A still picture is presented again when the menu changed. Between two rooms the menu stays. Two seconds after
+  the last session ends or the lobby is lost (`sr_net_rooms_over`), `menu_frame` closes it and asks
   for the pause, so the player, now alone, gets the usual pause menu. The app in the background and a scripted pause still stop the guest.
 
   The launcher and the SDL3/Vulkan presenter share the controller selection rule in
@@ -1758,10 +1767,10 @@ Clock ownership:
 
 Host behavior: in paced mode (default) `s_vtime_us` tracks SDL's monotonic clock at scheduler
 boundaries — a host stall or sleep advances guest time by the stall, except for the player pause
-above. Slow frames are caught up by skipping missed vblank slots while preserving the rational
-phase carry. The update is forward-only (`t > s_vtime_us`), so host wall-clock corrections/rollback
-cannot move guest time backward or jump it. In turbo mode (`SR_NOVBPACE=1`) time advances
-deterministically at scheduler boundaries and is never host-dependent. SDL monotonic time is used
+above. Elapsed VBLANK periods keep their rational phase carry. The update is forward-only
+(`t > s_vtime_us`), so host wall-clock changes cannot move guest time backward or jump it.
+In turbo mode (`SR_NOVBPACE=1`) time advances deterministically at scheduler boundaries
+and is never host-dependent. SDL monotonic time is used
 for pacing/profiling only; the host wall clock is read for the RTC epoch and for a save's date.
 
 **Deterministic clock** ([#2037](https://github.com/Jstar269/nakagawa-recomp/issues/2037)). Paced
@@ -1830,8 +1839,9 @@ cannot observe it ([#1159](https://github.com/Jstar269/nakagawa-recomp/issues/11
 | GE thread (`src/rt/ge_thread.c`, [#4276](https://github.com/Jstar269/nakagawa-recomp/issues/4276)) | A native thread, only with the developer switch `SR_GE_THREAD=1` in a paced run, started at the first display list | It runs a list's commands: it reads guest memory the list names, writes the pictures and transfers the list makes, and records and submits the renderer's Vulkan work. The runtime thread waits for it before it reads or writes VRAM, presents, delivers a VBLANK's host work or answers a sceGe call that could tell, so the GE has one owner at a time ([The GE thread](#the-ge-thread)). A pause waits for it before the overlay's first frame, and no list starts while paused; a completion that is ready then is delivered after the resume. |
 | GE rendering and readback (`src/rt/gpu_sdl3vk/ge_gpu.c`) | The host GPU | Results reach guest memory only through the read barrier the runtime thread takes before a guest read or a present. Its timing changes when bytes are copied, never what the guest reads. |
 
-Two source guards in `tools/test_sched_invariants.py` keep this table complete. One fails when a
-native thread creator appears outside the ad hoc relay DNS resolver, keyboard, diagnostic-stream, Android output-pump, game-starter, texture-scaling, GE-thread, pipeline-prewarm, shown-picture watch, Windows platform and scheduler files, or a third one in the scheduler's (it has the preemption timer and the host worker), in the renderer's (the pipelines made ahead and the special ones) or in the Windows platform's (the frame service and the file opens). The other fails when a host callback
+Two source guards in `tools/test_sched_invariants.py` keep this table complete. One fails when
+native thread creation sites differ from the list in `test_native_thread_creators_are_allowlisted`.
+It also checks the callers of `nk_platform_thread_start`. The other fails when a host callback
 entry appears that is not listed above: SDL audio, timer, event-watch and dialog callbacks, OS
 thread pools, waits, timers, completion routines, and Media Foundation work queues. Before new
 host work is added, its row must say how a paused guest is kept from observing it.
@@ -1877,19 +1887,19 @@ the maintained references for exact behavior.
 | `SR_MMCSS` | unset, empty, `1` / `0` | Windows, paced runs: unset, empty or `1` = the runtime thread joins the MMCSS task "Games" while the game runs. A game that needs more than three quarters of a core leaves it, and joins again after at least five seconds, once it needs less than two thirds; `0` = it does not. Any other value is logged once and leaves it out ([#4275](https://github.com/Jstar269/nakagawa-recomp/issues/4275)) |
 | `SR_NOVBPACE` | unset, empty, `0` / `1` | Vblank pacing mode: unset, empty, or `0` = paced (default); `1` = turbo. Other values fail closed |
 | `SR_DETERMINISTIC_CLOCK` | unset, empty, `0` / `1` | Deterministic guest clock: `1` = on; unset, empty or `0` = off (paced, or turbo with `SR_NOVBPACE=1`). `1` with `SR_NOVBPACE=0` and other values fail closed |
-| `SR_DETERMINISTIC_SLICE_US` | `1`..`100000` | Guest microseconds the deterministic clock charges per scheduler boundary (default 100). Other values fail closed |
+| `SR_DETERMINISTIC_SLICE_US` | `1`..`100000` | Read only for the deterministic clock. Guest microseconds per scheduler boundary (default 100). Out-of-range values fail closed |
 | `SR_PAUSE_SCRIPT` | `<vcount>:<host_ms>[,...]` | Test-only scheduler pause source for showcase checks. Append `:user` to exercise an interactive refusal; malformed values fail closed |
-| `SR_GPU_GE` | `0` / `1` | Software vs Vulkan GE path |
+| `SR_GPU_GE` | nonempty except `0` | Request Vulkan GE. Software is the fallback |
 | `SR_GPU_TNL` | unset / `1` | With the Vulkan GE path, transform, skinning, fog and diffuse lighting of eligible transform-mode triangle draws run in the Vulkan vertex shader, with the same bits as ge.c's T&L ([#318](https://github.com/Jstar269/nakagawa-recomp/issues/318)), on a device that keeps fp32 subnormals in shaders (`shaderDenormPreserveFloat32`; elsewhere ge.c keeps T&L); any other value keeps ge.c's T&L |
-| `SR_GPU_LOG` | present/unset | GPU diagnostics where implemented |
+| `SR_GPU_LOG` | nonempty except `0` | Enable GPU logging and submission statistics |
 | `SR_VIDEO` | e.g. `gdi` | Select host fallback video path |
 | `SR_PRESENT_SCALING` | `sharp` (default) / `integer` / `bilinear` | How the Vulkan presenter scales game frames into the window: sharp bilinear (nearest to the next integer multiple, then linear), the largest integer multiple letterboxed, or plain linear; an exact integer fit is a nearest blit in every mode ([#1129](https://github.com/Jstar269/nakagawa-recomp/issues/1129)). The player's Settings set it |
 | `SR_PRESENT_UPSCALE` | `off` (default) / `fsr1` | The presentation upscaler: with `fsr1` the Vulkan presenter scales the shown picture to its place in the window with AMD FidelityFX Super Resolution 1 (EASU, then RCAS sharpening; `src/rt/gpu_sdl3vk/fsr1_pass.c`, the FidelityFX SDK v2.4.0 MIT headers in `third_party/fidelityfx_sdk/`) in place of `SR_PRESENT_SCALING`'s filter, on every frame the presenter shows except movie frames while `SR_MOVIE_UPSCALE` is on. Presentation only: the guest's frame, guest VRAM and captures are untouched. Used only when the picture is enlarged |
 | `SR_MOVIE_UPSCALE` | `off` (default) / `fsr1` / `anime4k` | The movie upscaler, for frames the CPU presents (decoded movies; every frame when the software GE draws) and GE frames that show a decoded movie (movie provenance, `src/rt/ge_shared.h`, #2111): `fsr1` scales them with FSR 1 as `SR_PRESENT_UPSCALE` does, and `anime4k` first doubles them once or twice with Anime4K's CNN x2 (M) upscaler (`src/rt/gpu_sdl3vk/anime4k_pass.c`, the MIT shader in `third_party/anime4k/`), then takes them to the window's size with FSR 1 unless the doubled picture already is that size. It overrides `SR_PRESENT_UPSCALE` for those frames. Presentation only: the decoded movie, the guest's frame, guest VRAM and captures are untouched. Used only when the picture is enlarged |
 | `SR_HDR` | `off` (default) / `80` to `500` | In an Enhanced or Ace run on a display that offers HDR10, the window's SDR picture encoded for an HDR10 swapchain with white at this many cd/m2 (`src/rt/gpu_sdl3vk/hdr_pass.c`). Captures and recordings stay SDR. The player's HDR output part sets it ([contract](ENHANCEMENT_CONTRACT.md#1027-hdr-output), [#2298](https://github.com/Jstar269/nakagawa-recomp/issues/2298)) |
-| `SR_LOW_LATENCY` | `off` (default) / `on` / `measure` | In an Enhanced or Ace run with VSync on, `on` skips one present for each frame that stays queued for the display, found with `VK_KHR_present_wait`; `measure` counts the queued frames and skips none. The player's Low latency part sets it ([contract](ENHANCEMENT_CONTRACT.md#1026-low-latency), [#2299](https://github.com/Jstar269/nakagawa-recomp/issues/2299)) |
+| `SR_LOW_LATENCY` | `off` (default) / `on` / `measure` | In an Enhanced or Ace run with VSync on, `on` skips one present for each frame that stays queued for the display, found with `VK_KHR_present_wait`. In any mode, `measure` counts the queued frames and skips none. The player's Low latency part sets it ([contract](ENHANCEMENT_CONTRACT.md#1026-low-latency), [#2299](https://github.com/Jstar269/nakagawa-recomp/issues/2299)) |
 | `SR_LAUNCHER_DISPLAY_BOUNDS` | `<x>,<y>,<w>,<h>` or empty | Desktop bounds of the display that holds the launcher window, set by the launcher. The game window, windowed or fullscreen, opens on the display that contains the centre of that rectangle; empty, malformed or off-screen values use the primary display, and the last two are reported on stderr |
-| `SR_FBSNAP` | positive integer | Rotating PPM snapshot interval |
+| `SR_FBSNAP` | positive integer | Minimum VCOUNT interval between PPM snapshots |
 | `SR_HLELOG` | present/unset | HLE dispatch diagnostics |
 | `SR_HLE_DIAGNOSTICS` | present/unset | Retained title-scoped HLE diagnostic reads; requires the validated HST code-generation profile |
 | `SR_SYSLOG` | present/unset | System-call diagnostics |
@@ -1931,7 +1941,8 @@ manual environment state.
 Example:
 
 ```powershell
-$env:SR_DEBUG = "0x03"  # memory + HLE
+$env:SR_DEBUG = "0x03"  # memory + HLE categories
+$env:SR_HLELOG = "1"   # log HLE calls
 ```
 
 The memory-watch and crash-reporting facilities are described in `docs/DEBUGGING.md`.

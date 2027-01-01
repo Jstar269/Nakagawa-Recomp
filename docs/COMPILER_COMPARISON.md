@@ -1,7 +1,7 @@
 # GCC and Clang comparison
 
-Nakagawa writes C from a game's code, and a host compiler turns that C into the game's program. A
-package build compiles it with GCC at `-O1` (`PACKAGE_RECOMP_OPT` in
+Nakagawa writes C from a game's code, and a host compiler turns that C into the game's program.
+A desktop package build defaults to GCC at `-O1` (`PACKAGE_RECOMP_OPT` in
 [`tools/nk_core/package_cache.py`](../tools/nk_core/package_cache.py)). Issue
 [#317](https://github.com/Jstar269/nakagawa-recomp/issues/317) asks whether another compiler or
 another set of options would be worth a change.

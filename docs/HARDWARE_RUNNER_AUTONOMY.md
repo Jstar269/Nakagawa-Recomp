@@ -36,7 +36,7 @@ dual-path protocol remain unbuilt here, and every PSP case still runs through
 `run_psplink.py`. [`tools/psp_oracle/oracle_matrix.py`](#10-one-command-matrix)
 now builds, stages, qualifies and runs a multi-case matrix around that runner in
 one command (issue [#352](https://github.com/Jstar269/nakagawa-recomp/issues/352); see
-[Build order and open attestation](#9-build-order-and-open-attestation)).
+[Build order](#9-build-order)).
 This document extends, and defers to, the implemented scalar-probe subset
 described in [HARDWARE_ORACLE.md](HARDWARE_ORACLE.md) and
 [`tests/fixtures/psp_oracle/README.md`](../tests/fixtures/psp_oracle/README.md).
@@ -101,9 +101,9 @@ the attached console. It does not measure a live probe hang or standalone
 PSPLink relaunch. The physical model was not read during this campaign and must
 remain `NOT_CAPTURED` in any envelope for it.
 
-The largest single autonomy blocker is fault containment: today a crashing
-experiment poisons the only control plane. Everything below is organized
-around fixing that.
+A crashing probe can take down PSPLink. The [matrix](#10-one-command-matrix)
+can continue after the probe command recovers the device and a new boot
+qualifies. It rejects the failed launch's evidence.
 
 ## 2. Process topology
 
@@ -292,7 +292,7 @@ Therefore: near-zero-touch is achievable for the common crash classes
 (software relaunchable), while a hardware-level freeze fundamentally requires
 physical power intervention. The system says so plainly instead of looping.
 
-## 9. Build order and open attestation
+## 9. Build order
 
 1. Conformance suite (landed): `tools/test_hardware_runner_protocol.py`
    implements the reference state machine, codec, fake transport, and every
@@ -311,11 +311,12 @@ physical power intervention. The system says so plainly instead of looping.
    boot-to-qualified run exposes a missing recovery transition.
 4. Software reset ladder: the host implements one bounded L0 cleanup, L1 host
    transport restart/reattach, and qualified L2 `reset`/reattach. Verify the
-   full sequence after autostart is installed. Standalone L3 PSPLink relaunch
-   remains absent; exhaustion stops at L4 and requires physical intervention.
-5. Resident runner PRX: new implementation path; require a trusted
-   detailed-ledger record before commit (`PROVENANCE_UNRESOLVED` otherwise).
-   The resident framed protocol and per-case fault containment are absent.
+   full sequence after autostart is installed. The scalar adapter stops at L4
+   without an L3 relaunch. The [matrix](#10-one-command-matrix) delegates L3
+   to the configured recovery and probe commands.
+5. Resident runner PRX: `tests/fixtures/psp_runner/runner.c` implements the
+   v0 handshake. The resident framed protocol and per-case fault containment
+   are absent.
    Campaigns use repeated `--campaign-case CASE_ID=PRX_PATH` arguments, put
    `transport-write` first, and set one bounded `--timeout` shared by each case.
    An optional `--out` must be inside the host0 scratch directory. Like
@@ -402,9 +403,10 @@ ran three cases in about 18 minutes, all from commit `8cbd7d51`:
 
 The raw logs stay private.
 
-Exit codes: 0 when every case is `ACCEPTED`, 2 for a refusal or any other
-outcome, 3 for `PHYSICAL_INTERVENTION_REQUIRED`. The report and checkpoint stay
-in the private evidence directory.
+A successful `--dry-run` or `--build-only` exits with 0. A full run exits with 0
+when every case is `ACCEPTED`, 3 for `PHYSICAL_INTERVENTION_REQUIRED` and 2 for
+a refusal or any other outcome. The report and checkpoint stay in the private
+evidence directory.
 
 What the matrix does not do: it runs no case itself, so per-case fault
 containment on the PSP is still the resident agent's and the runner's. It adds

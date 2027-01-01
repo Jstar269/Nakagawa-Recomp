@@ -7,7 +7,7 @@ SLH-DSA-SHA2-128s (FIPS 205). This page is the owner's procedure: making the key
 release, and replacing a key. The signing tool is [minisign](https://github.com/jedisct1/minisign) 2.0.0 or
 later. The player reads minisign's Ed25519 format (`nk_minisign_verify` in `src/core/nk_sig.c`; minisign 2 still
 writes it with `-E`) and minisign 2's SLH-DSA format (`nk_minisign2_verify`, same file). Signing happens on an
-offline machine. All release keys and passwords stay out of the repository and CI.
+offline machine. Private release keys and passwords stay out of the repository and CI.
 
 ## What is signed and what the player checks
 
@@ -21,12 +21,13 @@ The ZIP itself is not signed directly; its SHA-256 is in the signed file. A rele
 signs its checksum file, `nakagawa-recomp-<version>-linux-x64.tar.gz.sha256`, the same way, with both keys
 (`.tar.gz.sha256.minisig` and `.tar.gz.sha256.minisig2`): the Linux player checks it exactly as the Windows
 player checks the ZIP's before it downloads and installs an update
-([#5102](https://github.com/Jstar269/Nakagawa-Recomp/issues/5102)).
+([#5102](https://github.com/Jstar269/Nakagawa-Recomp/issues/5102)). The [Android APK](#sign-the-apk) also
+has both signatures on its checksum file, separate from Android's own APK signature.
 
 **Why two.** The player needs both signatures to hold (#3949). A forger must then break Ed25519 *and* SLH-DSA.
 SLH-DSA rests only on SHA-256, so a future quantum computer that breaks Ed25519 does not let anyone sign an
 update; and the Ed25519 check, which has years of use behind it, still guards the download if the newer
-SLH-DSA reader or minisign's new format ever turns out to have a flaw. The cost is one more file per release
+SLH-DSA reader or minisign's new format ever turns out to have a flaw. The cost is one more file per signed checksum
 (about 10.6 KB) and a second key to keep.
 
 When the user selects **DOWNLOAD**, the player (`src/player/update_check.c`):
@@ -41,15 +42,15 @@ When the user selects **DOWNLOAD**, the player (`src/player/update_check.c`):
 4. checks the `.minisig2`: it is an `SL` signature, its key ID is the built-in SLH-DSA key's, and its SLH-DSA
    signature (context `minisign`) is valid for the SHA-256 of the exact bytes of the checksum file followed by
    the trusted comment;
-5. only then reads the checksum file, which must name this release's ZIP. The ZIP's name carries the version,
+5. only then reads the checksum file, which must name this release's ZIP, Linux archive or APK. The name carries the version,
    so a validly signed checksum file of another release, served under a newer tag, names another file and is
    refused (`UPDATE_CHECKSUM_WRONG_FILE`). That is the rollback and swap check: it relies on the signed bytes,
    not on the trusted comment, so it holds whatever comment a release was signed with;
-6. fetches the ZIP and keeps it only if its SHA-256 matches, and matches GitHub's own digest of the asset when
+6. fetches the file and keeps it only if its SHA-256 matches, and matches GitHub's own digest of the asset when
    GitHub lists one.
 
 Any failure stops the download with a card in plain words. The card offers the release page, except when
-the signature is wrong or made with an unknown key, the ZIP does not match its SHA-256, or the signed checksum and
+the signature is wrong or made with an unknown key, the download does not match its SHA-256, or the signed checksum and
 GitHub's own disagree: the player does not send anyone to a release it has a reason to distrust. The signature
 codes: `UPDATE_NO_SIGNING_KEY` (this build lacks a key), `UPDATE_SIGNATURE_MISSING` (the release lacks one or both
 signatures; a release signed only the Ed25519 way is refused), `UPDATE_SIGNATURE_UNREADABLE` (a signature file

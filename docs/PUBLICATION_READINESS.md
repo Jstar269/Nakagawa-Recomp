@@ -15,7 +15,7 @@ notices, title configuration that holds no game bytes (`assets/titles/*.json`,
 the HST manifest `hst-ucus98701.json` among them), and the curated presentation
 media that [AGENTS.md section 5](../AGENTS.md#5-private-and-public-boundaries)
 allows (`docs/media/`). It must not contain game binaries or assets,
-decrypted modules, generated retail translation units, saves, keys, raw captures,
+decrypted modules, generated retail translation units, saves, console or user keys, raw captures,
 oracle traces, private routes, private repository metadata, or derived bytes.
 Private engineering/review documents are listed in the `exclude_paths` of
 `assets/public_source_profile.json`, so the publication audit fails any tree
@@ -24,7 +24,7 @@ that tracks one.
 The current public source profile also excludes the lineage-sensitive PGF/font surface, the retired
 private PGD/amctrl backend and its tooling, plus the sal063-derived ISO/VFS and SDL audio
 implementations. Public builds link the project-authored PGF reader, ISO backend and SDL3 audio
-backend, and the disc PGD reader `src/rt/pgd.c`. That path was excluded until 2026-12-17, while it
+backend, and the disc PGD and PSP-EDAT reader `src/rt/pgd.c`. That path was excluded until 2026-12-17, while it
 was the retired backend's name. The reader has the name now, and the path is held to it by its
 bytes: the release manifest pins its SHA-256 (`tools/test_release_manifest.py`), and
 `PgdReaderPathTests` in `tools/test_public_ci_wiring.py` refuses any other file there. A commit that
@@ -52,8 +52,9 @@ or a human legal decision.
    audited index, or to an immutable committed tree. A worktree with untracked or
    modified bytes is not publication evidence.
 2. **Explicit policy and provenance.** Every included path is enumerated in the
-   profile and has a concrete record in the externally trusted provenance ledger.
-   Missing, unresolved, substituted, or self-authorized records fail closed.
+   profile. Its claim comes from an exact record in the externally trusted
+   provenance ledger or from a deterministic class rule. Missing, unresolved,
+   substituted or self-authorized claims fail closed.
 3. **Candidate export.** `tools/build_public_export.py` materializes the exact
    audited Git index (never a different tree) and produces one deterministic
    single-commit export. The tree is built in a staging directory; the
@@ -95,7 +96,7 @@ or a human legal decision.
 The committed ledger carries claims only (#1673): each entry holds a path, its
 classification and its evidence, and no content hash. An edit to an existing
 public path therefore changes neither control, and the hosted attestation binds
-the new bytes by regenerating every hash from the trusted authority. Run the
+the new bytes by hashing the candidate blobs. Run the
 helper after merging `main`, when a path is added, removed or reclassified, or
 to confirm the controls are current; it runs the steps in the one order that
 converges:
@@ -114,20 +115,20 @@ no ledger or content digest: the fields its `tree_derived_fields` names, such as
 `provenance_ledger_sha256` and `included_content_sha256`, are recomputed at
 verification, so the export does not depend on the ledger's bytes.
 `provenance_ledger.py --export-output` is **silently ignored** in full-build
-mode, because only the `refresh-reviewed` subcommand reads it.
+mode, which generates only a ledger.
 
 The helper deliberately does not create provenance records or attest new paths:
 admission is not a hash refresh, and path authority lives in the
 maintainer-controlled external ledger. Ordinary edits to an already-authorized
 implementation path change no committed control and need only the automated
-checks. It also refuses to widen `include_paths` without `--apply-policy`,
-because putting a file on the public surface is a publication decision rather
-than a build step.
+checks. It also refuses a tracked path the profile does not list yet
+(`POLICY_UNCLASSIFIED`), because putting a file on the public surface is a
+publication decision rather than a build step. For a routine path, `--apply-policy`
+adds it to the profile and stages that. The trusted checks still apply.
 
-Push any required new-path authority **before** pushing the branch: the hosted
-attestation fetches the authority from its GitHub repository at run time. The
-legacy per-revision blob review is not part of the normal workflow and is only
-checked when `--require-reviewed-blobs` is explicitly requested.
+Push any required new-path authority before rerunning the hosted attestation.
+It fetches the authority from GitHub at run time. The branch can be
+[pushed before admission](#pushing-before-admission).
 
 ## Reproducible local sequence
 
@@ -164,9 +165,9 @@ therefore fails closed on the trust anchor:
 * with `--provenance-ledger <trusted copy>` the trusted copy must be the hashed
 generation (`PROVENANCE_LEDGER_UNHASHED` otherwise); the audited ledger must
 match it byte-for-byte, or match its claims form when the audited ledger is the
-committed claims form, so any self-authored record fails; every published
-file's bytes are checked against the trusted hashes, and an entry with no hash
-is refused (`PROVENANCE_CONTENT_UNHASHED`), never skipped;
+committed claims form. Except for the ledger and `PUBLIC_EXPORT.json`, each
+published file is checked against its trusted hash. A missing content hash
+is refused (`PROVENANCE_CONTENT_UNHASHED`);
 * a bare audit (no flag) reports `PROVENANCE_UNVERIFIED` and fails instead of
 passing on the candidate's own bytes;
 * `--provenance-self-consistency` is the explicitly non-attesting developer
@@ -192,8 +193,8 @@ variable is supplied to the runner.
 
 The release flow above regenerates the ledger from the detailed development
 ledger and then attests the export against that regenerated copy. Candidate
-hashes prove bytes, not authorization; only a record in the trusted detailed
-ledger attests a path.
+hashes prove bytes, not authorization. Each claim comes from the trusted detailed
+ledger or a deterministic class rule.
 
 ## Path authority and mechanical content binding
 
@@ -218,11 +219,10 @@ implementation path still needs an exact external path record, and
 exact candidate path and SHA-256 on its first entry. Wildcard records remain
 inert for new-path classification.
 
-The legacy `reviewed_blobs` array is retained as optional audit history. The
-normal verifier and admission command ignore it; callers that deliberately need
-the former per-revision policy can opt into `--require-reviewed-blobs`. This
-keeps a high-assurance escape hatch without making routine progress wait on a
-new human approval for every implementation edit.
+The normal verifier consults `reviewed_blobs` for changes to
+[byte-identical imports](#byte-identical-manifest-rows) that require approval.
+For routine edits, per-revision review remains optional
+(`--require-reviewed-blobs`).
 
 | Class | Exact record? | Fresh human approval when bytes change? |
 | --- | --- | --- |
@@ -283,8 +283,9 @@ Stage the intended candidate changes first. This command calls the same
 the exact base commit's baseline from the trusted authority (the base commit's
 committed ledger is not an input), checks every changed existing public
 path against the trusted authority, and generates both controls in one pass. It
-stages the generated ledger and export, plus the profile when `--apply-policy`
-is selected. The committed ledger stays a per-path claims document (schema 2):
+stages the generated ledger and export, plus the profile when
+`PROVENANCE_REFRESH_APPLY_POLICY=1` passes `--apply-policy`. The committed
+ledger stays a per-path claims document (schema 2):
 it carries no content hash, and it never carries the tree-wide `refresh` or
 `admission` audit block, because one slot holding the base tree,
 the candidate tree and the changed path list was rewritten by every landing and
@@ -294,8 +295,8 @@ commit, the hosted verdict, and the external authority document. A ledger that
 still carries a block is accepted only when the block exactly describes this
 candidate against this base; any other block is refused. If `PROVENANCE_BASE_SHA` is
 omitted, the command uses `merge-base(HEAD, origin/main)`.
-When the candidate publication profile changed, the command finds the V4
-authority named after the change beside the trusted ledger
+For a profile change beyond the class rules, the command looks up the V4
+authority for the whole change or the remainder beside the trusted ledger
 (`policy-deltas-v4/<selector sha256>.json`). Supply
 `PROVENANCE_POLICY_DELTA_AUTHORITY` only for a V3 authority, alone, or a V1/V2
 record together with `PROVENANCE_TRUSTED_CANDIDATE_POLICY`; the command stops
@@ -311,10 +312,9 @@ public paths using `python tools/contrib_refresh.py`:
 python tools/contrib_refresh.py
 ```
 
-This verifies that no new or removed public paths are introduced, keeps every changed path's claim,
-and writes both controls in their committed form from the public controls alone; for an ordinary
-change neither file changes. Stage your own changes first: it refuses unstaged edits
-(`CANDIDATE_INDEX_STALE`), and it stages the controls it writes, so commit what it stages.
+This handles additions and removals covered by the class rules and stages any resulting profile,
+ledger and export changes. An ordinary edit leaves the controls unchanged. Stage your own changes
+first. It refuses unstaged edits (`CANDIDATE_INDEX_STALE`). Commit what it stages.
 `make contrib-refresh` (`mingw32-make contrib-refresh` on Windows) runs it. `contrib_refresh.py` is a contributor
 convenience, not provenance authorization; external trusted attestation still decides acceptance.
 
@@ -339,13 +339,14 @@ writes the committed claims form:
 ```text
 python tools/provenance_ledger.py refresh-reviewed \
   --trusted-ledger <external-trusted-ledger-or-detailed-ledger> \
-  --candidate-tree <clean-candidate-worktree-or-immutable-ref> \
+  --candidate-tree <clean-candidate-worktree> \
   --trusted-tree <trusted-baseline-worktree-or-immutable-ref> \
   --trusted-policy <external-trusted-policy> \
   --trusted-manifest <external-trusted-manifest> \
   --paths <exact-existing-public-path> [<exact-path> ...]
 ```
 
+For a candidate ref, also pass `--output <ledger>` and `--export-output <export>`.
 The trusted ledger and policy must be outside the candidate checkout. When the
 trusted baseline is supplied as a worktree, it must also be outside the
 candidate checkout; the refresh outputs may not overwrite that trusted tree. A public
@@ -370,17 +371,16 @@ still refresh from a snapshot alone while their deterministic class is unchanged
 
 Two consequences are worth stating plainly, because both look like tool faults:
 
-* A refresh aborts with `CANDIDATE_TREE_STALE` when the candidate tree changes any
-  path that was not named in `--paths`. Name every changed path. Mixing classes in
+* Outside the three provenance controls, an edit to an existing file omitted
+  from `--paths` gives `CANDIDATE_TREE_STALE`. Mixing classes in
   one refresh is supported: given the required implementation records, a single
   invocation refreshes deterministic and implementation paths together, which
   `tools/test_provenance_ledger.py` covers directly. Splitting a branch is a remedy
   for the missing-record case below, not a rule about mixing.
 * An implementation path whose public entry exists but which has **no record in the
   detailed ledger** cannot be refreshed by anyone, and fails with `TRUSTED_PATH_MISSING`.
-  Such entries exist: they were minted by the retired `tools/*` wildcard expansion and
-  the former per-directory configuration override, and the fail-closed rules deliberately refuse to
-  carry them onto new bytes. Editing one of those paths blocks the publication gate until
+  The retired `tools/*` wildcard expansion and per-directory configuration
+  override cannot authorize new bytes. Editing such a path blocks the publication gate until
   a genuine record is authored for it. Authoring that record is a maintainer attestation
   about who wrote the code; an agent must stop with `PROVENANCE_UNRESOLVED` instead.
 
@@ -393,8 +393,8 @@ and manifest remain independently checked against their external trusted copies.
 
 Before writing either generated artifact, the command verifies all of the
 following: the candidate worktree is clean; the candidate and trusted trees
-have the same path set; every unrequested blob is byte-identical to the trusted
-baseline; the candidate policy matches the external policy; the requested paths
+have the same path set; every unrequested blob outside the three controls
+matches the baseline; the policy matches the external policy; the requested paths
 are explicit exact files already present in the trusted tree; their trusted
 ledger class is either an implementation class backed by an exact detailed
 record or a matching deterministic public class; and the trusted public ledger
@@ -402,8 +402,10 @@ covers the complete trusted public tree. Wildcards, directory authorizations,
 missing implementation records, new paths, stale candidates, policy
 substitutions, and private or unclassified tree content fail closed. Existing
 documentation, configuration, public metadata, and synthetic fixture paths may
-refresh their hash only when their deterministic class remains unchanged. Only
-the `sha256` values for the listed paths are changed. The output records the
+refresh their hash only when their deterministic class remains unchanged.
+For listed paths the refresh updates hashes and derives class and evidence
+from any exact detailed record. It also updates the policy hash when crossing
+an approved delta. The output records the
 trusted and candidate tree IDs and the exact refreshed path set without
 inventing a person, DCO trailer, or provenance attestation.
 
@@ -416,22 +418,21 @@ A generated public ledger is therefore reusable as the next trusted baseline
 once its outputs are committed, and a snapshot from any other tree still fails
 closed on the first hash that disagrees.
 
-For each changed or new path, use this disposition before invoking the command:
-
-This table is a manual triage vocabulary, not the set of codes the tools print. Use it to decide what to do before invoking the command; each row names the tool's own refusal code.
+Use this table to triage each changed or new path before invoking the command. Its labels are
+for reviewers, not codes the tools print; the rows name the tools' own refusal codes.
 
 | Disposition | Meaning |
 | --- | --- |
 | `PASS` | The path is unchanged from the trusted tree; no refresh is needed. |
 | `TRUSTED_REFRESHABLE` | The path already exists in the trusted tree and has either an exact trusted implementation record or an unchanged deterministic class. A tool may still refuse with `TRUSTED_RECORD_REQUIRED`, `TRUSTED_PATH_MISSING` or `TRUSTED_PATH_UNQUALIFIED`. |
-| `PROVENANCE_RECORD_REQUIRED` | The path is new or implementation-bearing without an exact trusted detailed record; create or confirm that record in the trusted ledger first, or the tool prints `TRUSTED_RECORD_REQUIRED` or `TRUSTED_PATH_MISSING`. |
+| `PROVENANCE_RECORD_REQUIRED` | An implementation path lacks a required exact trusted record; create or confirm that record in the trusted ledger first, or the tool prints `TRUSTED_RECORD_REQUIRED` or `TRUSTED_PATH_MISSING`. |
 | `UNRESOLVED` | The trusted class is unresolved, substituted, or disagrees with the detailed record; stop and report the missing fact. |
 
-The command accepts only paths triaged `TRUSTED_REFRESHABLE`; a path it cannot
-refresh fails with `REFRESH_PATH_NOT_REFRESHABLE`. A new implementation
-path is always `PROVENANCE_RECORD_REQUIRED`, even if a candidate adds a public
-ledger entry for it. Candidate-controlled ledger, policy, manifest, and export
-bytes never change these dispositions.
+The command reports `REFRESH_PATH_NOT_REFRESHABLE` for a path that is neither
+implementation nor a refreshable deterministic class, and `NEW_PATH_REFUSED` for
+a new path. A new implementation path is always `PROVENANCE_RECORD_REQUIRED`,
+even if a candidate adds a public ledger entry for it. Candidate-controlled
+ledger, policy, manifest and export bytes never change these dispositions.
 
 The resulting ledger and `PUBLIC_EXPORT.json` are mechanical outputs, not
 authorization. The release process must copy the refreshed ledger to its
@@ -465,7 +466,7 @@ candidate digest, and the exact allowed semantic delta:
 ```text
 python tools/provenance_ledger.py refresh-reviewed \
   --trusted-ledger <external-trusted-ledger> \
-  --candidate-tree <clean-candidate-worktree-or-immutable-ref> \
+  --candidate-tree <clean-candidate-worktree> \
   --trusted-tree <trusted-baseline-worktree-or-immutable-ref> \
   --trusted-policy <external-baseline-policy> \
   --trusted-manifest <external-trusted-manifest> \
@@ -523,15 +524,14 @@ the baseline (`POLICY_DELTA_EMPTY`), an authority whose digests do not match
 the actual files, unpaired flags, candidate-controlled inputs, or a candidate
 whose policy differs from the blessed bytes all fail closed.
 
-The policy file itself is one of the generated outputs of this operation, and
-both it and the ledger/export are written as one transaction (see below); the
-committed policy is then used as the next baseline for later refreshes.
+The candidate must already carry the approved policy. `refresh-reviewed`
+regenerates the ledger and export without writing the policy.
 
 ## Transactional control outputs
 
-Every mutating provenance command computes and validates all generated output
-bytes first, stages each file next to its target, promotes the whole group only
-after every stage succeeds, and rolls already-promoted files back to their
+The two commands below compute and validate all generated output
+bytes first, stage each file next to its target, promote the whole group only
+after every stage succeeds, and roll already-promoted files back to their
 original bytes if any promotion fails. On a *detected* promotion failure the
 affected worktree therefore ends in the complete old state, never a hybrid of a
 new policy with an old ledger. This is staged replacement with rollback, not
@@ -545,8 +545,7 @@ set is:
 * `assets/public_provenance_ledger.json` and `PUBLIC_EXPORT.json` for a
   `refresh-reviewed`;
 * those two plus `assets/public_source_profile.json` for an
-  `admit-new-reviewed` and for a `refresh-reviewed` crossing a blessed policy
-delta.
+  `admit-new-reviewed`.
 
 A generated control is written to the literal path the publication policy
 names, or not at all. The candidate's own control files are exempt from the
@@ -615,7 +614,7 @@ all of these hold:
   `TestCase` and `__name__` are bound by their imports alone and never rebound, and a class derived from the real
   `unittest.TestCase` or `IsolatedAsyncioTestCase` (directly, or through classes the module defines) has a `test`
   method;
-* no file other than a covered test, a document (`.md` or `.rst` anywhere, `.txt` under `docs/` other than a
+* no file other than a `tools/test_<name>.py` file, a document (`.md` or `.rst` anywhere, `.txt` under `docs/` other than a
   `CMakeLists.txt`), the three provenance controls or `tools/ci_test_weights.json` names its module: any
   `test_<name>` word counts (an import in any form, a string, a build or CI line), in any letter case (a
   case-insensitive file system opens `tools/Test_Name.py` as the covered file), with backslash-newline
@@ -656,8 +655,8 @@ owner approves. No byte the candidate writes grants anything: each condition can
   which the candidate profile leaves unclassified. When nothing else changed, no policy-delta authority is needed.
   Otherwise an authority must equal, byte for byte, the derivation of what is left (an admission made with the
   rule) or of the whole change (one made before it, which named the test too); anything else fails as before. A
-  test moved out of a base exclusion, a test added beside any other profile change, and the removal of a test with
-  its own record (which the admission withdraws) still need that change admitted.
+  test moved out of a base exclusion and the removal of a test with its own record still need authority.
+  Adding several files covered by class rules alone needs none.
 * *Lookup.* Both attestation workflows derive the residual name first, in a step of its own that holds no token.
   When the profile changed, it runs `--policy-delta-key-v4-residual`, which prints `none` when the rule leaves
   nothing, and passes on only a name of 64 hexadecimal characters, `none` or `unchanged`. With `none`, no authority
@@ -741,8 +740,8 @@ under exactly the conditions it applies to a test (new to the base tree, unclass
 by the candidate profile, admitted by a rule), so the residual name, the lookup, `contrib_refresh.py`,
 `provenance_refresh.py` and `admit_paths.py` (`ADMISSION_NOT_NEEDED`, `COMPOSE_V4_NOT_NEEDED`) treat a covered page as
 they treat a covered test. Unlike a test, a page is never dropped by the rule: removing a published page, or
-renaming one (the old path is a removal), still needs the maintainer's admission, and so does a byte-identical
-import.
+renaming one (the old path is a removal), still needs the maintainer's policy delta. A byte-identical import still
+needs an admission.
 
 **What it relies on.** The rule reads a page's own bytes, the paths beside it and the index row. What a page says
 is checked where every edit of an existing page is checked: review, `python tools/lint_docs.py` (a broken link)
@@ -842,9 +841,8 @@ SHA-256 of the bytes the reviewer approved, and names the public classification:
 
 Candidate bytes can never create their own authority. The command verifies all
 of the following before it writes anything: the candidate worktree is clean;
-the candidate differs from the trusted tree by exactly the admitted path set
-and nothing else; every unrequested blob is byte-identical to the trusted
-baseline; the candidate policy is semantically exactly the external trusted
+outside the three controls, the candidate differs from the trusted tree
+only by the added paths; the candidate policy is the external trusted
 policy plus include entries for the admitted paths; each path is absent from
 the trusted tree and present (tracked) in the candidate; each authority digest
 equals the candidate blob's SHA-256; and the trusted public ledger covers the
@@ -871,9 +869,9 @@ ledger, plus an authority statement declaring `origin_kind`
 statement, and a license basis. The statement's `record_id` must equal the
 exact covering detailed record's id, so the admission text cannot drift from
 the trust anchor it claims to cite. Its
-`origin`/`license` fields are descriptive reviewer metadata: they prove the
-reviewer considered origin and license, but they never authorize anything --
-the public entry's class, origin, and license claims derive from the trusted
+`origin` and `license` fields must be filled in. They are descriptive reviewer
+metadata and never authorize anything: the public entry's class, origin and
+license claims derive from the trusted
 detailed record alone. Without the private-ledger record the command refuses
 (`TRUSTED_PATH_MISSING` or `TRUSTED_RECORD_REQUIRED`); a documentation-class authority can never admit
 implementation, and anything the trusted policy excludes is unadmittable
@@ -886,8 +884,8 @@ unrequested candidate mutations all fail closed.
 Because this command creates the *initial* entry, the independent reviewer
 must have reviewed the exact bytes before producing the admission authority
 document. The implementer who authored the candidate does not create the
-authority; separation of duties is a process rule enforced by the machine
-checks above. The exact path/hash admission statement is the one initial
+authority. People keep that separation of duties; the tool checks only the
+external records and bytes. The exact path/hash admission statement is the one initial
 content decision; a duplicate `reviewed_blobs` entry is not required unless
 `--require-reviewed-blobs` is explicitly supplied.
 After admission, commit the regenerated policy/ledger/export, then the release
@@ -903,8 +901,9 @@ gates.
 
 ## Step by step: a pull request that adds a public path
 
-The sections above define each command. This is the order that works for an ordinary pull request that adds or
-removes a public file, with the failure each skipped step produces. Skip these steps for a covered
+The sections above define each command. This is the order that works for an ordinary pull request that adds a
+public file, with the failure each skipped step produces. A pull request that only removes files follows the
+`--policy-delta` procedure in [V4 policy deltas](#v4-policy-deltas) instead. Skip these steps for a covered
 [test](#the-test-file-class-rule), [page](#the-documentation-class-rule),
 [issue form, title or Ace package](#issue-forms-title-manifests-and-ace-packages). `make contrib-refresh` publishes
 it, and the steps below concern only the pull request's other new paths. The maintainer runs these steps. A
@@ -922,8 +921,8 @@ contributor's pull request only says where each new file came from
      classification, the SHA-256 of the bytes that were reviewed, and its binding when that is not the default;
    * for an implementation path, its exact record in `docs/provenance/IMPLEMENTATION_PROVENANCE.json`;
    * a V4 policy delta, `docs/provenance/policy-deltas-v4/<selector sha256>.json`: the profile change alone, with
-     each added path bound to its origin claim. Only a byte-identical import is also bound to the SHA-256 of
-     its bytes (see "V4 policy deltas" below). V3 deltas
+     each added path bound to its origin claim. Byte-bound paths also carry a SHA-256
+     (see [V4 policy deltas](#v4-policy-deltas)). V3 deltas
      (`policy-deltas-v3/`, every added path bound to its bytes) from admissions made before V4 stay readable.
      So do nested `policy-deltas/<candidate sha256>/<baseline sha256>/` and flat
      `policy-deltas/<candidate sha256>/` V1/V2 records, for a profile change that adds no path. Nothing writes
@@ -936,8 +935,8 @@ contributor's pull request only says where each new file came from
 4. **Refresh the controls** on the pull request's branch with `python tools/provenance_refresh.py --trusted-ledger
    <private IMPLEMENTATION_PROVENANCE.json>`. It applies the hosted rule. The base is `merge-base(HEAD, origin/main)`.
    When the profile differs from it, the refresh finds the step 2 V4 file by the name the hosted check derives,
-   `policy-deltas-v4/<selector sha256>.json` beside the trusted ledger. An added or removed path is accepted
-   only when that verified V3 or V4 delta approves exactly that path. Every refresh then replays the hosted verdict
+   `policy-deltas-v4/<selector sha256>.json` beside the trusted ledger. Outside the class rules, an added or
+   removed file needs a verified V3 or V4 delta listing that path. Every refresh then replays the hosted verdict
    on the tree it is about to stage and refuses on any fatal finding (`REFRESH_HOSTED_VERDICT_FAIL`). That covers
    what the checks before it leave to the hosted check, such as a profile change that leaves the tree alone or a
    drifted byte-identical import. The refresh is stricter in one place: a tracked file the base did not carry
@@ -951,7 +950,7 @@ contributor's pull request only says where each new file came from
 
 | Failure | Cause | Fix |
 | --- | --- | --- |
-| `REFRESH_NEW_PATH_REQUIRES_ADMISSION` | An added or removed path is not approved by the verified delta | Admit it (step 2), or drop the path |
+| `REFRESH_NEW_PATH_REQUIRES_ADMISSION` | An added or removed path is not approved by the verified delta | Admit an added path (step 2), issue the [policy delta](#v4-policy-deltas) for a removal, or drop the change |
 | `POLICY_DELTA_AUTHORITY_REQUIRED` | The profile changed and no delta named after the change sits beside the trusted ledger, or `origin/main` is stale, so the change is measured from an older base | Fetch `origin`, record step 2 for exactly this change, or fast-forward the authority checkout |
 | `REFRESH_HOSTED_VERDICT_FAIL` | The hosted attestation would fail the refreshed tree | Fix each finding it names |
 | Hosted check: HTTP 404 fetching the policy delta | The private records are not on the private `main` | Step 3 |
@@ -1144,12 +1143,13 @@ Everything else still fails the hook:
 * every finding, when the base cannot be read (no `origin/main`, or no history shared with it);
 * every finding, on a hosted runner (`GITHUB_ACTIONS=true`).
 
-Only local runs get the relief. Both tools ignore the option when `GITHUB_ACTIONS` is `true`, which GitHub Actions
+Only local runs get the relief. All three tools ignore the option when `GITHUB_ACTIONS` is `true`, which GitHub Actions
 sets in every job, and print that every finding stays fatal. The hosted **Hygiene and security** job, a required
 check, runs the same hooks (`pre-commit run --all-files`), so it still fails a pull request that adds an unadmitted
 path until the admission. The hosted **Trusted provenance attestation** audits with `--committed-tree`, and a
 release audit with `--candidate-root`; both refuse the option, so the attestation stays red too and an unadmitted
-path cannot land. `make readiness` and `contrib-check` run both tools without it.
+path cannot land. `make readiness` runs all three without the option. `contrib-check` runs the policy
+and publication audits without it.
 
 A contributor's own hook refuses such a binary even after its admission, because the ledger is only on the maintainer's
 computer. The maintainer admits the file and pushes it, like this:
@@ -1169,7 +1169,7 @@ that has no `policy-deltas-v4/` folder beside it, stops the hook with an error. 
 ### V4 policy deltas
 
 A V4 policy-delta authority records only what a pull request changes in the profile. It binds each added path to
-its origin claim, not to its bytes:
+its origin claim. A byte binding also pins the SHA-256 of the admitted file.
 
 ```json
 {
@@ -1178,13 +1178,13 @@ its origin claim, not to its bytes:
   "include_added": [
     {
       "binding": "claim",
-      "claim": {"classification": "project_authored_attested", "record_classification": "project_authored_attested",
+      "claim": {"classification": "project_authored_attested", "record_classification": "project-authored-independent",
                 "record_id": "<record id>", "upstream": null, "upstream_license": null, "upstream_revision": null},
       "path": "tools/new_tool.py"
     },
     {
       "binding": "bytes",
-      "claim": {"classification": "upstream_derived", "record_classification": "upstream_derived",
+      "claim": {"classification": "upstream_derived", "record_classification": "upstream-third-party",
                 "record_id": "<record id>", "upstream": "<project>", "upstream_license": "MIT",
                 "upstream_revision": "<exact revision>"},
       "path": "third_party/lib/lib.h",
@@ -1236,8 +1236,8 @@ What it still protects:
 * A claim cannot change silently. Editing the trusted record, or moving a path to a class the gate derives
   differently, breaks the exact comparison. Because the record decides the claim, a contributor cannot edit their
   way into another one.
-* A byte-identical import cannot drift. Its delta binds its bytes. After it lands, the `PROVENANCE.md` manifest
-  check holds it (see below).
+* A byte-identical import's delta binds its bytes. After it lands, the
+  [manifest check](#byte-identical-manifest-rows) covers files with byte-identical rows.
 
 Limit: a claim-bound delta accepts any content for its paths, as long as the claim holds, except that a binary
 file, a path under `assets/vfpu/` or a path the release manifest waives is never claim-bound
@@ -1331,8 +1331,8 @@ the file is text, so text at a path the manifest waives is audited as text only 
 waives it. To edit a text file the manifest lists as `approved_binary` (such as the brand SVGs), change its
 component to a disposition that is not a waiver, such as `included`, in the same pull request.
 
-A local run without `--trusted-base` (pre-commit, `contrib-check`, the hygiene job) compares the tree's own pins
-and applies the path exemption as it stands; it is a tripwire, not this check.
+Without `--trusted-base`, `contrib-check` and hosted hygiene use the tree's own pins.
+The [local hooks](#pushing-before-admission) use the merge base through `--admission-pending-base`.
 
 ### V3 policy deltas
 
@@ -1377,8 +1377,9 @@ says. To withdraw an approval before its pull request lands, delete its V4 or V3
 V1/V2 record left beside it cannot admit the path either); reproducing an approved change needs the exact approved
 bytes.
 
-A profile change that adds no path (a removed path, an exclude-list change, or a rule change such as an
-`exclude_rationale` edit) needs a policy delta but no admission. Commit the canonical profile on the PR branch, then:
+Outside the [test-file removal rule](#the-test-file-class-rule), a profile change that adds no path
+(a removal, an exclude-list change or a rule change) needs a policy delta but no admission.
+Commit the canonical profile on the PR branch, then run
 
 ```text
 python tools/admit_paths.py --policy-delta <pr-worktree> --approval-basis "<the human decision>" \

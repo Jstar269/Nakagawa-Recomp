@@ -1,6 +1,6 @@
 # Accessibility
 
-Nakagawa Recomp turns a PSP game into a native Windows program you play with the project's own player. We want
+Nakagawa Recomp turns a PSP game into a native program you play with the project's own player. We want
 people with disabilities, and people who use assistive technology, to be able to set the player up, use it and
 contribute to it. This page says what is true today, including what is missing, and how to tell us about a barrier.
 
@@ -182,7 +182,7 @@ We know about each of these. They are open work, not a promise of dates. Each is
 | **Windows' contrast themes change only the focus ring.** A contrast theme turns on the high-contrast focus ring, but the launcher keeps its own colours. | The rest of the launcher does not take a contrast theme's colours. | None. |
 | **No light theme and no colour-blind palette.** | Both launcher themes are dark. Status is already word-and-shape, so meaning is kept, but you cannot choose colours beyond the two themes. | None. |
 | **Launcher shortcuts are fixed.** The in-game keys mirror a PSP by default (`X`, `Z`, `A`, `S`, `Q`, `W`, Enter, Shift, arrow keys; see [`docs/SETUP.md`](docs/SETUP.md)), and you can change them on the Controls page in Settings (choose **KEYBOARD**, [#1467](https://github.com/Jstar269/nakagawa-recomp/pull/1467)). The launcher's own keys, and Esc, F1 and F3 in a game, can't be changed. | Moving around the launcher with other keys needs a controller or an external remapping tool. | Use a controller (any SDL3 pad), or a system-level key remapper. |
-| **No captions, subtitles or transcripts.** The player shows whatever a game shows. Spoken or musical content in a game is not captioned. | If a game relies on sound for information, the player adds nothing to replace it. | None. |
+| **No automatic captions or transcripts.** | The player does not turn speech or sounds into text. | For movies in Enhanced or Ace, supply your own [caption file](docs/ENHANCEMENT_CONTRACT.md#1028-movie-captions-captionson) and turn on **Settings > Enhanced > On-screen > Movie captions** (Experimental). |
 | **No photosensitivity protection.** The player does not limit flashing or motion in a running game. Reduce motion affects the launcher and the player's in-game menu, not the game. | A game that flashes will flash. | Check the game's own content warnings before playing. |
 | **Launcher text is English only.** | English is the only shipped catalog. | Contributors can [add launcher strings or test a translation](CONTRIBUTING.md#launcher-strings). |
 | **No full accessibility audit in CI.** The layout checks catch focus, spacing and alignment regressions, and the player UI tests check the design record's contrast figures and step the Accessibility settings with the keyboard, but nothing checks for every barrier. | A new barrier can land unnoticed. | Report it (below). |
@@ -213,7 +213,8 @@ If you change the launcher, please:
 4. Keep targets at least 44 pixels high, or 34 for a small control (`NK_UI_BUTTON_SMALL`), and text at least 4.5:1,
    except text the design marks disabled.
 5. Make motion optional: honour Reduce motion and never require an animation to be understood.
-6. Run `mingw32-make nk-ui-player-screens-selftest`, and say in the pull request why any golden file changed.
+6. Run `mingw32-make nk-ui-player-screens-selftest` (Linux: `make CC=gcc nk-ui-player-screens-selftest`), and say in
+   the pull request why any golden file under `tests/fixtures/nk_ui/` changed.
 7. Look at the screen with the keyboard alone, then with a controller alone, before you ask for review.
 
 If you change documentation: keep heading levels in order, give links descriptive text, give images alternative
@@ -234,7 +235,7 @@ It helps if you tell us:
 - what you were trying to do, and where it failed;
 - the screen or step (library, setup wizard, settings, in-game window, documentation);
 - how you were using the player: keyboard, mouse, controller (which), screen magnifier, other tools;
-- your Windows version, display size and scale, and the player's revision;
+- your operating system and version, display size and scale, and the player's revision;
 - how bad it is (below), and any workaround you found.
 
 You do not need to diagnose the cause, or to know any technical term. If a form is itself a barrier, post in the

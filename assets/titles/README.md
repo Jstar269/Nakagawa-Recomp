@@ -73,24 +73,18 @@ builds one scheduler source against a generic configuration and against each of 
 two, so behavior bound to one fixture's addresses cannot pass as generic. Neither
 fixture reuses any address the runtime previously hardcoded.
 
-Every binding family inside that block is individually optional, and that is what
-keeps the schema generic: a title needing none of them is a valid title, and no
-family is globally mandatory. Optionality alone, though, cannot tell "this title
-does not use a fallback entry" apart from "this title's fallback entry was
-lost" — the runtime reads both as the same disabled binding and silently falls
-back to generic PSP semantics. `required_runtime_bindings` is the optional
-root-level list where a title names the families it cannot function without:
+Each binding is optional. Without a fallback entry, a game whose image entry
+was not compiled stops at launch. To catch a missing binding at validation
+time, list the families the title needs in `required_runtime_bindings`:
 
 ```json
 "required_runtime_bindings": ["fallback_entry", "worker_thread_entry"]
 ```
 
-Declaring a family makes its loss a validation failure instead of a run-time
-behavior change. A declared family must be present and completely configured;
-the existing per-family rules continue to reject a half-configured family and an
-explicitly zero address, so all three shapes — whole family absent, family
-partially present, required address zero — are refused. Names are checked
-against the schema's own family list, so a typo cannot silently declare nothing.
+Declaring a family makes its loss a validation failure. Each declared address
+must be present and nonzero. The fourth family, `expected_data_file_count`, is
+an optional count from 1 through 1,000,000. The validator checks family names
+against the schema's list, so a typo cannot silently declare nothing.
 `tools/title_runtime_config.py` re-checks the same contract before it emits, so
 no build path can turn a required family into a header full of disabled macros.
 Titles that omit the key are unaffected.
@@ -149,7 +143,8 @@ Each bound address is reported as `exact`, `neighbour` (identical code told apar
 around it), `fuzzy` (changed code, 0.75 similarity or more and clearly ahead of the runner-up),
 `caller` (placed by exactly matched callers), `ambiguous` or `unmatched`. Only `exact` and
 `neighbour` results are written unless `--accept-fuzzy` is given, and the other two are marked
-`CHECK BY HAND`. An alias pair with an unresolved end is dropped whole, and the exit status
+`CHECK BY HAND`. The tool leaves out `expected_data_file_count` because it is
+a count, not an address. Set it for the new revision by hand. The exit status
 is non-zero while anything is left out. The analysis inputs and the report come from a title: keep
 them private.
 

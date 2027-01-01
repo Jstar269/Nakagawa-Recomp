@@ -1,10 +1,9 @@
 # SDL3 + Vulkan GPU renderer
 
-GPU renderer for the recompiled runtime. It replaces the Win32/GDI presentation path and, with
-`SR_GPU_GE=1` (which the player sets for every launch), the software GE rasterizer in `src/rt/ge.c`,
-which stays as the fallback. Built from scratch in this
-directory — it is the project's own Vulkan backend and does **not** reuse PPSSPP's GPU. (An
-earlier PPSSPP-GPU bridge under `src/rt/gpu_vk/` was a frozen experiment and has been removed.)
+The SDL3/Vulkan presenter shows frames from either renderer. The player requests the Vulkan
+GE renderer with `SR_GPU_GE=1`. The software rasterizer in `src/rt/ge.c` remains the fallback.
+Windows also has a GDI presenter. This is the project's own Vulkan backend and does not reuse PPSSPP's GPU code
+(an earlier experiment that did, under `src/rt/gpu_vk/`, has been removed).
 
 > **AI disclosure:** this renderer was written with substantial assistance from an LLM
 > (Anthropic Claude). It is an original implementation, but it reproduces PSP/GE pixel
@@ -18,12 +17,9 @@ earlier PPSSPP-GPU bridge under `src/rt/gpu_vk/` was a frozen experiment and has
 
 ## Why this shape
 
-The software GE in `ge.c` is now the reference-correct implementation (clipping, PSP
-primitive acceptance, strip cull parity, depth semantics — all validated against PPSSPP's
-software renderer and in-game). The GPU renderer is introduced *under* it in phases, so at
-every step there is a known-good fallback and an A/B comparison target. `ge.c` stays the
-arbiter of GE semantics; this backend starts as a presenter and absorbs stages of the
-pipeline one at a time.
+`ge.c` owns display-list execution and supplies the software comparison path. The Vulkan
+backend takes prepared primitives through `GeGpuHooks` and can also transform eligible draws.
+The [hardware records](../../../docs/HARDWARE_ORACLE.md) describe the cases measured on a PSP.
 
 ## Build / toolchain
 
@@ -31,22 +27,19 @@ pipeline one at a time.
   (`mingw-w64-ucrt-x86_64-vulkan-headers`, `-vulkan-loader`) from MSYS2 UCRT64.
   Use the versions resolved by the supported setup; do not treat a local package version as a
   repository compatibility promise. Link: `-lSDL3 -lvulkan-1`. Deploy `SDL3.dll` beside the exe.
-- Shader compiler for Phase 1+: `glslc` from the current Vulkan SDK's `Bin` directory; it is only
-  needed when regenerating the checked-in shader headers.
-- Built into the game exe by the top-level `Makefile` (the runtime always links this SDL3 +
-  Vulkan backend; `-DSR_SDL3VK`). Inside that build, `SR_VIDEO=gdi` falls back to the classic
-  Win32/GDI window at runtime.
+- `glslc` regenerates the checked-in GE shader headers and checks reproducibility. Ordinary
+  builds use the embedded shaders. The FSR 3 tests use DXC for regeneration.
+- The desktop game build links this backend (`-DSR_SDL3VK`). On Windows `SR_VIDEO=gdi`
+  selects the Win32/GDI window.
 
 ## Phases
 
 ### Phase 0 — presentation (DONE, this directory)
 
-SDL3 window + Vulkan instance/device/swapchain. The software GE keeps rasterizing into
-guest VRAM; `gui_present` converts the flipped framebuffer to BGRA once (same loop as the
-GDI path) and `sdl3vk_present_rgba()` uploads + blits it to the swapchain (FIFO/vsync,
-aspect-correct letterbox). Input moves to SDL3 (keyboard + SDL_Gamepad, same PSP-bit
-mapping as gui.c). Deliverable: pixel-identical output to the GDI build at lower CPU cost,
-resizable window, fullscreen-capable.
+`gui_present` can present a resident GPU image directly. For a software frame it converts the
+flipped framebuffer to BGRA and `sdl3vk_present_rgba()` uploads it. VSync defaults to FIFO.
+With VSync off the presenter prefers MAILBOX. SDL3 handles keyboard and gamepad input,
+resizing and fullscreen.
 
 Device choice (#3187): among the first 16 physical devices the instance lists, those with a
 graphics queue that can present to the window are candidates. A discrete GPU wins, then an
@@ -59,12 +52,10 @@ before `sdl3vk: using <name>`.
 
 Enabled with `SR_GPU_GE=1`. Implementation:
 
-- Capture seam: runtime hooks (`GeGpuHooks` in `src/rt/ge_shared.h`, registered via
-  `ge_set_gpu_hooks`) at the top of `raster_tri` and `fill_sprite`. ge.c still does
-  vertex decode, T&L, near-clipping, primitive acceptance and cull-order reordering;
-  the backend receives finished screen-space primitives. The GDI build registers
-  nothing and is bit-identical to before.
-- Vulkan side: 512x272 RGBA8 + D16 offscreen target, classic render pass (LOAD/STORE),
+- `ge_set_gpu_hooks` registers the `GeGpuHooks` table from `src/rt/ge_shared.h`. It takes
+  triangles, sprites, lines and points. `ge.c` decodes vertices and normally handles T&L,
+  clipping and culling. The optional T&L hook is described in Phase 3. GDI uses the software GE.
+- Vulkan side: 512x272 guest pixels per target, RGBA8 and normally D16, scaled for rendering,
   one uber fragment shader (`shaders/psp.frag`: texfunc 0-7 + RGBA/double bits, alpha
   test, fog, minz/maxz discard, clear mode; [special pipelines](#special-pipelines) take the choices out of it), pipelines cached per
   blend/depth/cull/write-mask key, dynamic viewport/scissor/blend-constants, vertices
@@ -78,12 +69,10 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   the depth it still owes. Pictures that share those blocks take the updated bytes from VRAM. The
   `overlap-order` cell of `gpu-coherence-selftest` compares such orders with `ge.c`, and `overlap-plain`
   checks that frames without overlaps cost no more write-backs, submits or waits.
-- **Guest VRAM stays authoritative**: at every flush point (GE list END, framebuffer
-  retarget, texture-from-VRAM, CLUT-from-VRAM, present, software fallback) the target
-  is rendered and written back to guest VRAM + the software z-buffer in the native
-  format (16-bit round trip is lossless). Lines and points with mip levels and lines
-  textured from their own framebuffer flush and fall back to the software rasterizer
-  in order. Presentation/snapshot code is unchanged.
+- A target can hold newer pixels than guest VRAM. `gegpu_flush("listend")` polls readbacks
+  and updates statistics. Presentation can use the resident image directly. Guest reads and
+  software fallback synchronize the data they need. Textured lines and points with active mip
+  levels fall back to `ge.c`, as do lines that sample their own framebuffer.
 - A target is known by its address. When the GE draws at that address with another stride or format,
   as a glow pass draws its smaller 8888 copies over the 5650 back buffer several times a frame, the
   target is written back to guest VRAM, keeps its image and every Vulkan object made for it, and is
@@ -101,7 +90,7 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   `fb-retire-full` replaces framebuffers until their list is full. The slot keeps its last depth surface
   for its framebuffers, but Ace smooth motion gets no depth for the new address until a draw there.
 - A target's rows may be wider than its image, up to 1024 pixels (#3287). The image holds the first 512
-  pixels of each row, the only ones `ge.c` draws at any stride (`raster_columns`; what a PSP draws past
+  pixels of each row, the columns `ge.c` draws from a zero region origin (`raster_columns`; what a PSP draws past
   them is not measured), and the rest of the row stays in guest VRAM alone, where another buffer of the
   same stride may stand beside it. A wider stride stays on `ge.c`, and so does a depth stride (`zbw`, or
   the colour stride when `zbw` is 0) above 512, which no depth surface holds (`wide_stride`).
@@ -111,8 +100,8 @@ Enabled with `SR_GPU_GE=1`. Implementation:
 - A framebuffer in main RAM is a target too (#3286), but only inside one `ge_run_list`. The guest's loads
   and stores of main RAM call no hook, and no guest code runs inside a run, so the run's end writes every
   RAM target back and gives it up (`hook_ram_release`), and the next run that draws there seeds it from
-  guest memory again: one upload and one readback a run, however many primitives it draws. Inside the run
-  a draw may bind its image as a texture if every texel lies in the image, once any texel another RAM target
+  guest memory again. Inside the run a draw may bind its image as a texture if every texel
+  lies in the image, once any texel another RAM target
   drew is written back and copied into it, and with a buffer width of 0 only if the texture is as wide as
   the stride, because `ge.c` then reads rows of the texture's own width (a VRAM target's bind has none of
   these rules), and any other read of its bytes by the GE (a decoded texture, vertices, indices, a palette,
@@ -138,17 +127,15 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   `ge_uvq_measured` in `ge_shared.h` allows. A textured draw keeps ge.c's T&L there, because the planes need a
   triangle's three corners. Higher scales still interpolate in floating point.
   A smooth colour can differ by one because the software renderer rounds its steps down to 1/1024.
-- A smooth vertex colour is cut to whole steps, as `ge.c` and a PSP cut it, where `psp_exact(scale)` says so: in Authentic always, in
-  Enhanced at 1x. In Enhanced above 1x it is not cut, because a texture function that doubles the colour would show every other step
-  alone (`vertex-colour`, `colour-modes`).
+- In Authentic at any scale, and in Enhanced and Ace at 1x, `psp_exact(scale)` cuts a smooth vertex
+  colour to whole steps, as `ge.c` and a PSP do. Enhanced and Ace keep finer steps above 1x so a
+  texture function that doubles the colour does not skip every other step (`vertex-colour`, `colour-modes`).
 - Ordered dithering is reproduced: `psp.frag` adds the GE's 4x4 matrix (the `dith` push
   constant, enabled by flag bit 512) at the guest pixel position, after the shader blend and
-  before the 16-bit store quantization, as `ge.c` does. Fixed-function
-  blends differ from the software blender's truncating integer products by at most 2 LSB
-  (analytic bound: truncation of two products plus round-to-nearest). Shader blends are
-  bit-exact to `ge.c` for non-overlapping primitives. Measured by the
-  `gpu-coherence-selftest` blend-parity matrix (726 factor/equation states on synthetic
-  draws). Overlapping primitives inside one batch (#2109) depend on the destination-read
+  before the 16-bit store quantization, as `ge.c` does. The `gpu-coherence-selftest`
+  blend-parity matrix checks 968 factor/equation states on synthetic draws. It allows
+  fixed-function blends to differ from `ge.c` by at most 2 LSB and requires exact shader
+  blends for non-overlapping primitives. Overlapping primitives inside one batch (#2109) depend on the destination-read
   path below.
 - Destination reads (shader blends and the stencil test, #2109). On the snapshot path every
   primitive of a batch reads one copy of the target taken before the batch, so a primitive
@@ -197,36 +184,37 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   source colour, and min/max with those src factors) go through the shader or drop the
   premultiply, because fixed-function blending would otherwise read the premultiplied
   colour that `ge.c` never uses.
-- The R6 colour product in `ge_raster_ref.c` (SPEC_ASSUMPTION until the #343 P8/P9 oracle
-  cells run) is not the software blender's product. On the same synthetic draws both the
-  GPU and `ge.c` differ from R6 by at most 2 LSB, so R6 is not a parity target until a
-  hardware cell settles which product the PSP uses.
-- A/B harness: run twice with `SR_FBSNAP=1` (once `SR_GPU_GE=0`), then
-  `python tools/ppmdiff.py dirA dirB`. Title/menu sequence matches pixel-exactly
-  except dithering. Measured GE cost on the intro: ~1700ms/60-frames software →
+- For colour and factor values from 0 to 255, `ge.c` and `psp.frag` use the R6 product
+  in `ge_raster_ref.c`, `((2*x + 1) * (2*s + 1)) >> 10`. The measured blend factors are in
+  [PSP-GE-EXACT-001](../../../docs/HARDWARE_ORACLE.md#measured-to-date-index--exact-cells-only-do-not-generalize).
+  Fixed-function blending on the GPU may differ from it by at most 2 per channel
+  ([#2808](https://github.com/Jstar269/nakagawa-recomp/issues/2808)).
+- A/B harness: run with `SR_FBSNAP=1` and `SR_GPU_GE=1`, then with `SR_GPU_GE=0`. Keep the
+  two sets of captures in separate folders. Compare with `python tools/ppmdiff.py dirA dirB`.
+  Measured GE cost on the intro: ~1700ms/60-frames software →
   ~330ms/60-frames GPU (~5x).
 
 ### Phase 2 — textures on GPU (DONE, folded into Phase 1)
 
-- Texture cache keyed by (addr, fmt, dims, bufw, swizzle, wrap, filter) + a sparse FNV
-  content hash (CLUT RAM + format word included for CLUT4/CLUT8). Decode goes through
-  `ge_decode_tex_rgba()` in ge.c — the exact software sampler path — so swizzle/CLUT
-  behaviour is reference-correct by construction. 1024 entries (`MAX_TEX`); when the cache is
+- The cache key covers address, format, dimensions, pitch, swizzle, wrap and filter. Indexed
+  formats from CLUT4 through CLUT32 include the palette hash. The lookup also checks the mip
+  key. Decode uses `ge_decode_tex_rgba()` in `ge.c`. There are 1024 entries (`MAX_TEX`). When the cache is
   full, `tex_evict_lru` evicts the 8 least recently used (`TEX_EVICT_STEP`), oldest first, and
   destroys them once the GPU has finished with them. Destroying a texture blocks the thread that
   runs the game's threads, so at most 8 go at one draw (#1296). Up to 64 (`TEX_RETIRE_MAX`)
   can wait for the GPU; the recording that holds back half of them is submitted early, so an
   eviction seldom waits.
-- Invalidation is the content hash ("hash on use", PPSSPP-style). Render-to-texture
-  works because texturing from VRAM forces a flush+writeback first, then the hash
-  sees the new pixels.
-- The hash samples 65 places. A guest may rewrite a main-RAM texture between them through the
+- A render target can bind directly as a texture. Reads that need a decode first bring the
+  relevant guest bytes up to date. VRAM writes invalidate overlapping entries.
+- `tex_hash` samples 16-byte blocks at a step of `max(16, bytes / 64)` and includes the last
+  complete block when available. A guest may rewrite a main-RAM texture between samples through the
   uncached address, with no cache call (#5676), so `tex_source_rewritten` compares the whole
   source with the kept copy (or its full hash when there is no copy) at a texture's first use in each
   run of the GE, before which the guest may have written it. No bound on the bytes a frame compares: with
   one, what is drawn last, the text and the menus, showed late, or on a still screen never.
-  `tex_check_due` alone decides when a comparison is due. When a PSP shows such a rewrite, given the
-  GE's own texture cache, is not measured.
+  `tex_check_due` decides when to compare. In the `PSP-GE-TEXCACHE-001` probes a PSP kept
+  previously read texels after a rewrite. `SR_GPU_STATS=2` counts possible differences without
+  changing the picture (see [Debugging](../../../docs/DEBUGGING.md)).
 
 - The automatic and slope modes' mip level is picked in `psp.frag`. A triangle takes one level for
   each span of 4 pixels in a row, from the span's reference pixel, as `ge.c` does
@@ -298,11 +286,9 @@ Enabled with `SR_GPU_GE=1`. Implementation:
 - With LIGHTMODE 1 a textured draw's highlight is a second colour per vertex (`GeVtx.highlight`),
   which `psp.frag` adds after the texture function, as ge.c's `shade()` does. It is 0 for every other
   draw. The motion tap (`motion_tap.h`) does not carry it.
-- Not done: render-to-texture chains (the hangar uses fbp swaps), depth readbacks if any game code
-  reads zbuf, small-tri rasterization rules (top-left bias already documented in
-  raster_tri) via conservative settings.
-- The GDI presenter and the software GE stay in the build. The software GE is never deleted:
-  it is the documentation of GE semantics.
+- Render-target reads and depth synchronization are described [below](#render-scale-and-render-targets-read-as-textures-2052).
+  The software GE remains the fallback and Windows also keeps the GDI presenter. The software GE is never
+  deleted: it documents the GE's semantics.
 
 ## Files
 
@@ -318,7 +304,7 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   loads it at start and saves it at exit; `pipeline_cache_selftest.c` checks every refusal. The list of
   pipeline keys `SR_GPU_PREWARM=1` keeps beside it has the same header and checks.
 - `shaders/psp.vert`, `shaders/psp.frag` — compiled by glslc (`GLSLC` in the Makefile)
-  into `psp_{vert,frag}.inc` at build time.
+  into the checked-in `psp_{vert,frag}.inc` files and the interlock variant `psp_frag_rmw.inc`.
 - `shaders/psp_tnl.vert` — the GPU transform-and-lighting vertex stage (`SR_GPU_TNL=1`, #318), a GLSL
   translation of ge.c's T&L; compiled the same way into `psp_tnl_vert.inc`.
 - `tex_scale.h` / `tex_scale.c` — texture scaling (xBRZ, from `third_party/xbrz`) and the smart
@@ -364,10 +350,8 @@ Enabled with `SR_GPU_GE=1`. Implementation:
 - `shader_manifest.json`, `fsr3_shader_manifest.json`, `fsr3fg_shader_manifest.json` — the
   compiler, its options, and the source, SPIR-V and embedded hashes of every `*.inc` shader;
   `tools/shader_embed.py verify` (the `shader-verify` and `fsr3-shader-verify` targets) checks them.
-- The project-authored files here are GPL-3.0-or-later. The files that hold third-party work
-  name it in their header; `third_party/anime4k/PROVENANCE.md`,
-  `third_party/fidelityfx_sdk/PROVENANCE.md` and `CREDITS.md` record the imports and their
-  revisions.
+- See the SPDX line of each file for its licence. `third_party/anime4k/PROVENANCE.md`,
+  `third_party/fidelityfx_sdk/PROVENANCE.md` and `CREDITS.md` record the imports and revisions.
 - `tools/ppmdiff.py`, `tools/ppm2png.py` (repo root) — A/B snapshot comparison.
 
 ## Present-truthful frame capture
@@ -381,16 +365,14 @@ UNDEFINED-layout image and published a PPM under a `.png` name. It is gone. In i
   publisher writes an exact P6 `.ppm` (verified header, atomic temp+rename). The offscreen and
   GDI presenters in `gui.c` publish their converted frame through the same service, so a
   capture means the same thing whichever presenter showed the frame.
-- This presenter's part is the readback. When a capture is armed, `cap_record` runs inside the
-  presenting command buffer, immediately after the blit, so the buffer content is exactly what
-  was presented — no extra acquire, no layout discard, tight `w*4` pitch, no UNDEFINED
-  transitions anywhere on the capture path. The `VkBuffer` is created from its own
-  `VkBufferMemoryRequirements` (HOST_VISIBLE+HOST_COHERENT with a non-coherent fallback) and
+- `cap_record` reads the source image in the presenting command buffer with tight `w*4` pitch.
+  It captures the source pixels at their own size, before window scaling, the HUD and HDR encoding.
+  The `VkBuffer` uses its own memory requirements and is
   released by `sdl3vk_shutdown`. Once the frame is known to have reached the presentation
   engine, the readback is handed to `fbcap.c` with its source label (`cpu-framebuffer` or
   `gpu-render-target`) and byte order.
 - Slot policy (which env var owns the next present, paths, FBDUMP exit status) lives in
-  `src/rt/fbcap_policy.{h,c}`; the hle.c integration is `fbcap_arm_for_present`.
+  `src/rt/fbcap_policy.{h,c}`; the `hle_display.c` integration is `fbcap_arm_for_present`.
 - `sdl3vk_capture_selftest()` (standalone binary via the Makefile `gpu-capture-selftest` target)
   exercises policy, CPU- and GPU-source captures, cancel, scale, and byte-checks the published
   PPMs; under `SR_VULKAN_VALIDATION=1` it also asserts zero validation-layer errors. It also
@@ -416,14 +398,13 @@ UNDEFINED-layout image and published a PPM under a `.png` name. It is gone. In i
 - Shown pictures (#5856): in an Enhanced or Ace run with VSync on, a device with `VK_KHR_present_id` and
   `VK_KHR_present_wait` gets both, each game frame carries an id, and one thread (`nk-shown`) waits for the ids in
   turn and notes when each picture reached the screen. `sdl3vk_take_shown` hands those times to the scheduler, which
-  paces the run by the screen (`docs/ENHANCEMENT_CONTRACT.md` section 10.15.2). An Authentic run asks for neither.
+  paces the run by the screen (`docs/ENHANCEMENT_CONTRACT.md` section 10.15.2). Authentic skips this pacing path.
   `gpu-capture-selftest` runs the thread against a pretend screen.
 
-- Low latency (`SR_LOW_LATENCY`, #2299): where a game-frame present may be left out, it is also left out
-  when frames stay queued for a FIFO display. `latency_skip_present` counts the presents not yet shown
-  (`vkWaitForPresentKHR` with timeout 0) and `sdl3vk_queue_drain_step` decides; a skipped present returns
-  `SDL3VK_PRESENT_DISPLAY_BUSY` like the ones above. The device gets `VK_KHR_present_id` and
-  `VK_KHR_present_wait` only in a run that asks.
+- Low latency (`SR_LOW_LATENCY`, #2299): `on` in Enhanced or Ace can skip a present when frames
+  stay queued for a FIFO display. `latency_skip_present` polls `vkWaitForPresentKHR` with timeout 0
+  and `sdl3vk_queue_drain_step` decides. A skipped present returns `SDL3VK_PRESENT_DISPLAY_BUSY`.
+  `measure` can request present IDs and waits even in Authentic, without skipping frames.
 
 ## Widescreen Fill wings (#1881)
 
@@ -477,7 +458,7 @@ Only queried capabilities are named: an absent extension does not invent values 
 feature bits, and an extension query failure is logged as unknown. Startup failure and shutdown
 clear the device's status. None of this changes which renderer or device feature is enabled.
 
-The library shows a Graphics Note indicator on fixed-size cards and keeps the package status visible.
+The library shows a Graphics note indicator on fixed-size cards and keeps the package status visible.
 The game page explains the active fallback and lists visible missing features, including when a CPU
 Vulkan device lacks requested capabilities. Hide dismisses the listed features for that game during
 the player session. The boot event retains the full device status.
@@ -565,7 +546,7 @@ go on decides the transition:
   lifecycle selftest runs them through the game-frame and pause-overlay presents. The swapchain
   line on stderr (surface extent, transform, the transform it was created with) is printed on
   Android; elsewhere only for a surface whose transform is not the identity.
-- The swapchain takes only a format every part of the presenter draws into: the frame blit, the
+- With HDR off the swapchain takes only a format every part of the presenter draws into: the frame blit, the
   HUD's and the pause overlay's 8-bit texel copies and the UI pass (`sdl3vk_swap_format_order`).
   Those are `B8G8R8A8_UNORM`, else `R8G8B8A8_UNORM`, else `B8G8R8A8_SRGB`, else `R8G8B8A8_SRGB`,
   each in the `SRGB_NONLINEAR` colour space and with the blit, copy and colour-attachment features
@@ -687,9 +668,10 @@ sampler mixes all four at once and rounds as the GPU likes. The rule holds for e
 size, with its mip levels, and for a picture bound directly. Above 1x each device pixel mixes by it, at its own place, so there
 is no PSP picture to equal.
 
-When it holds is one question, `psp_exact(scale)`: in Authentic always, in Enhanced at 1x. In Enhanced above 1x (the host twin asks for
-its own scale) the sampler blends at the coordinate itself, not cut to a sixteenth, so a small texture shown very large is a
-smooth gradient and not 16 steps; `exact-modes` counts them. The color test keeps the PSP's texel in either mode.
+The test is `psp_exact(scale)`. It holds in Authentic always, in Enhanced and Ace at 1x. Above 1x in Enhanced
+and Ace (the host twin asks for its own scale) the sampler blends at the coordinate itself. A small texture
+shown very large has a smooth gradient instead of 16 steps (`exact-modes`). The color test keeps the PSP's
+texel in all three modes.
 
 This runs for every textured pixel, so it is written for speed. A place in the texture is a whole number of sixteenths from the
 start (`texel_place`), for a triangle at 1x straight from its planes with one reciprocal in place of the divisions (`planes16`).
@@ -740,7 +722,7 @@ yet, `general-dear` what another general pipeline costs, and `special-cache` the
 
 ## Render scale and render targets read as textures (#2052)
 
-At a render scale above 1x (`SR_GPU_SCALE`, the player's Internal Render Resolution) every render
+At a render scale above 1x (`SR_GPU_SCALE`, the player's Render scale setting) every render
 target and its depth buffer are allocated at that scale. Guest VRAM keeps the 1x frame: a CPU
 readback takes the top-left device pixel of each guest pixel (`readback-rows`). Effects that draw
 into one target and read it back as a texture keep the scale in these cases:
@@ -749,10 +731,10 @@ into one target and read it back as a texture keep the scale in these cases:
   render scale, with no readback and no decode. When another target that shares the texture's rows
   owns newer pixels among the texels a primitive reads, those pixels are written back and patched
   into the sampled image first, at 1x detail (`tile-texture-shared-rows`, `tile-texture-read-box`).
-  A draw that samples the target it renders into reads a snapshot copy of it. Sample positions
-  keep the PSP's lattice in guest texels (`psp.frag`):
-  - Linear filtering steps in sixteenths of a guest texel and blends the device texels around
-    each position. A bloom-like pass into a quarter-size buffer, sampled back with linear
+  A draw that samples the target it renders into reads a snapshot copy of it.
+  - With `psp_exact(scale)`, linear filtering steps in sixteenths of a guest texel and blends the
+    device texels around each position. Enhanced and Ace above 1x can use finer weights. A
+    bloom-like pass into a quarter-size buffer, sampled back with linear
     filtering, keeps its render-scale detail (`rtt-scale` in `gpu-coherence-selftest`, at 1x, 2x
     and 4x). At 3x a device texel is not a whole number of sixteenths (16/3), so the sample
     positions fall unevenly across device texels and the detail is finer than 1x but uneven.
@@ -768,7 +750,7 @@ into one target and read it back as a texture keep the scale in these cases:
     `ge.c` does. With different minification and magnification filters the shader fetches every
     sample itself (for nearest the device texel at the guest texel's centre, as below; for linear
     the four taps), since a Vulkan sampler may judge the footprint another way. The four taps are
-    mixed in the shader, wrapped in device texels, by the PSP's rule ("Linear filtering" above).
+    mixed in the shader, wrapped in device texels, with weights as in [Linear filtering](#linear-filtering-6099).
   - A texture that starts inside the target, at a pixel-aligned offset, is read through that
     offset (`texsize.zw`): `rtt-scale-offset` runs the bloom-like pass with its buffer as a
     sub-rectangle of a 512-wide target.
@@ -786,14 +768,14 @@ into one target and read it back as a texture keep the scale in these cases:
   format, the readback-rows contract: 1x pixels, the software renderer's except where an edge
   passes between a guest pixel's centre and its top-left device sample (`rtt-scale` reads its
   quarter-size buffer back after sampling it).
-- **A block transfer between targets** copies at render scale (`hook_xfer`).
+- **An admitted block transfer between targets** copies at render scale (`hook_xfer`).
 
 A texture is a render-target read when its address lies inside the span of a colour target the
-GPU has drawn (one whose image is valid): from the target's base address, its stride times 272
-rows (`target_containing` in `ge_gpu.c`). The direct
-bind then needs all of these: the texture format equals the target's pixel format (or the read
-is the palette read below), the texture is
-not swizzled and mipmapping is not active (a mipmap filter with a maximum level above 0), its
+GPU has drawn. The span covers up to 272 whole rows at the target's stride, limited by the end
+of memory (`target_rows`, `target_containing` in `ge_gpu.c`). A direct bind in VRAM needs all
+of these conditions. The texture format equals the target's pixel format (or the read is the
+palette read above). The texture is not swizzled and mipmapping is not active (a mipmap filter
+with a maximum level above 0). Its
 buffer width equals the target's stride (or is 0), that stride is a whole number of a texture row's
 16-byte lines, the texture lies inside the image's 512 columns where the rows are wider, the texture
 address is pixel-aligned inside the target and in the 0x04000000 or 0x04400000 view of VRAM, and the target's image holds the guest's
@@ -802,12 +784,12 @@ target reads the target back to guest VRAM and decodes it there at 1x, the way t
 the effect shows 1x detail at any render scale. Those reads include:
 
 - a read in any texture format other than the target's pixel format: CLUT4, CLUT8, CLUT16,
-  CLUT32 (but for the palette read below), DXT, or another direct-colour format (a 16-bit target
+  CLUT32 (but for the palette read above), DXT, or another direct-colour format (a 16-bit target
   read as 8888 or as another 16-bit format, an 8888 target read as 16-bit);
 - a swizzled read;
 - a read with mipmapping active;
 - a read with another buffer width;
-- a draw that samples rows below the target's 272, unless pictures of the same format hold them (below);
+- a draw that samples rows below the target's last row, unless pictures of the same format hold them (below);
 - a read through the 0x04200000 or 0x04600000 view of VRAM (below);
 - a read of a target whose CPU writes could not be copied into its image.
 
@@ -860,25 +842,16 @@ the guest VRAM it writes stale (one with a content hash revalidates against its 
 0x04200000 again, and a texture in no target read through 0x04200000 before and after a CPU write to
 bytes that only the 16 KiB blocks cover.
 
-Depth is matched by address like any texture. A depth buffer read as a texture decodes guest VRAM
-at 1x when its address lies outside every colour target's span. When the texture's address lies
-inside both a colour target's span and a depth buffer the renderer holds (its stride times 272 rows
-of 16-bit values from its base; `depth_containing`: the texture's start address decides, as for
-colour targets), the read takes whichever of the two buffers was written last. Each change to a
-target's image takes the next value of one count (`cseq`), a batch that writes depth stamps its
-depth buffer with its own (`zseq`), and queued batches are submitted first. Depth written after the
-target last changed makes it a depth read: it commits what a CPU read would (the targets' drawn
-pixels in the span, then the rows of depth drawn there) and decodes guest VRAM at 1x, through the depth
-buffer's own address or the 0x04200000 linear view alike (`rtt-depth-alias`). Otherwise the
-target's colour is the newer content and the rules above apply, so a title that leaves its depth
-address on a colour buffer it draws (and writes no depth there) keeps the direct bind
-(`rtt-depth-alias` draws the colour target over the depth buffer's rows and reads it again). The
-choice is per buffer, not per pixel: of a depth buffer some batch wrote after the colour target
-changed, every row drawn since it was last written back is taken over the target's pixels, as a CPU
-read of it does (#3322); and a
-colour target that changed after the depth was written is bound whole, its rows where depth was
-written later than its last draw there included (those rows show the target's colour where the
-PSP's VRAM holds depth).
+A depth texture outside every colour target decodes from guest VRAM at 1x. When the texture
+starts inside both a colour target and a depth buffer, the renderer submits queued batches and
+checks whether drawn depth reaches the texture (`depth_drawn_in_texture`). If its write number
+(`zseq`) is newer than the colour in the texture, the read goes through guest VRAM at 1x.
+`target_age_in_texture` accounts for the target's draws and writes brought in from other targets.
+
+Before binding a single image, `target_image_settle` also checks for newer depth over the
+texture's rows, even if the texture starts outside that depth buffer. A texture assembled from
+several images checks each row separately. Merely sharing a depth address does not force a
+readback (`rtt-depth-alias`).
 
 `SR_GPU_NORTT=1` sends every render-target read through that 1x path, for bisecting.
 
@@ -905,7 +878,7 @@ through the 0x04200000 or 0x04600000 view.
 depth value, of a buffer the GPU holds at render scale: the read is in a format whose texel is one
 of the buffer's values (the target's own format, another format of the same size, CLUT16 of a
 16-bit target or CLUT32 of an 8888 target; for depth, a 16-bit format or CLUT16), so a scaled read
-is possible. These read at 1x only because no such path is implemented; #2279 stays open for them.
+is possible. The `rtt-1x-reads` test covers the cases that decode at 1x.
 One has its path: CLUT32 of an 8888 target through an 8888 palette with nearest filtering binds the
 target's image (the palette read above, #3230).
 What each path would need:
@@ -969,9 +942,9 @@ plus its software primitives times `NK_RENDER_FALLBACK_PRIM_US`, at least `NK_RE
 (`nk_render_fallback_cost_us`, integer microseconds, saturating at the 64-bit limit). The cost does not
 depend on how busy the rest of the scene is. Over the rule in `NK_RENDER_FALLBACK_WINDOWS` windows in a
 row, it is reported once per run as `BOOT_EVENT phase=render_fallback` (`docs/DEBUGGING.md`), and the
-native player names it on the game's page. It is not named over the picture: the render notice in the game
-window is only for a run that started on a slower path (`docs/ENHANCEMENT_CONTRACT.md`, section 10.24). The event's `share_pm` (the reason's share of all primitives)
-is reported for the reader; the rule does not use it. Its `frames` is the span the rule watched, always
+native player names it on the game's page. The in-game notice covers startup fallbacks and
+allocation failures ("Out of graphics memory", `docs/ENHANCEMENT_CONTRACT.md`, section 10.24).
+The event's `share_pm` gives the reason's share of all primitives. The rule ignores it. Its `frames` is always
 `NK_RENDER_FALLBACK_WINDOWS` x `NK_RENDER_FALLBACK_WINDOW_FRAMES` (360) under this rule.
 
 The budget is per effect: costs of different effects do not add up. The report names an effect, and an
@@ -1036,13 +1009,13 @@ totals by reason and cause.
 ## Environment variables
 
 - `SR_GPU_GE=1` — enable the GPU rasterizer (SDL3 build only). The runtime's default is off,
-  but the player sets it for every launch, so a player run always has it on.
-- `SR_GPU_SCALE=1..4` — the integer render scale the renderer starts with (`SR_RESOLUTION_SCALE` is the
-  other spelling); default 1. An Enhanced or Ace run can change it from the pause menu
+  but the player requests it at launch. Initialization can still fall back to software.
+- `SR_GPU_SCALE=1..4` — initial integer render scale. A nonempty value overrides `SR_RESOLUTION_SCALE`.
+  The renderer clamps the value to 1..4 and defaults to 1. Enhanced and Ace can change it in the pause menu
   (`gegpu_set_render_scale`, `docs/ENHANCEMENT_CONTRACT.md` 10.25). See [Render scale and render targets read as textures](#render-scale-and-render-targets-read-as-textures-2052).
 - `SR_GPU_NORTT=1` — read every render target used as a texture back through guest VRAM at 1x,
   instead of binding the target image (debug bisect).
-- `SR_GPU_LOG=1` — one line per flush (reason, batches, verts, target).
+- `SR_GPU_LOG=1` — log `GEGPU submit` lines (batches, vertices, target, stride and format) and enable statistics.
 - `SR_GPU_SUBMIT_BATCH=1..128` — recorded GE ops (render batches, destination snapshot
   copies, ring uploads) that share one `vkQueueSubmit`; default 128, out-of-range values keep
   the default, and `8` restores the schedule used before #827. A submission granularity, not
@@ -1075,7 +1048,8 @@ totals by reason and cause.
 - `SR_GPU_READBACK_FULL=1` — copy the whole scaled target on a readback to guest memory, the
   reference path for the default copy of the rows guest memory keeps (#323).
 - `SR_GPU_PIPELINE_CACHE=0` — run without the pipeline cache in `<data root>/cache/gegpu`
-  (on by default; `on` or `1` keep it, any other value is refused). One start line says
+  (on by default). `on` or `1` enable it, `off` or `0` disable it. Other nonempty values are refused.
+  One start line says
   whether the file was loaded, absent or discarded and why; one exit line says whether it was
   saved and how long pipeline creation took, in all and at the longest. The guest waits for a
   pipeline the cache does not hold, so in play one creation longer than a display period (16.7 ms) prints
@@ -1111,7 +1085,7 @@ totals by reason and cause.
   (`docs/ARCHITECTURE.md`, "Runtime host-thread audit"). A refused list is one line and a new list at exit. It needs the pipeline cache. A new `PipeKey` field
   needs its range in `prewarm_rec_valid`, which a static assertion asks for. One start line and one
   exit line give the counts.
-- `SR_VIDEO=gdi` — Phase-0 fallback to the classic GDI window.
+- `SR_VIDEO=gdi` — select the GDI window on Windows.
 - `SR_VULKAN_VALIDATION=1` — enable the `VK_LAYER_KHRONOS_validation` messenger (fail-closed
   if the layer is requested but missing). `gpu-coherence-selftest` fails a leg in which the layer
   reported an error, and runs selected legs under it with synchronization validation by itself
@@ -1128,5 +1102,5 @@ totals by reason and cause.
    order, strips flip per parity. Map to VK_CULL_MODE with care (or pre-flip on CPU).
 4. Depth: 16-bit, often inverted range (viewport zscale < 0), GEQUAL tests, minz/maxz is a
    per-pixel *discard* range, not a clamp.
-5. CLUT-format quirks, swizzled textures, color-double texfunc bit, alpha 0..0xFF with
-   0x80 = 1.0 semantics in blending.
+5. Keep CLUT indexing, swizzled textures and the colour-double bit. Blend factors use alpha
+   from 0 to 255. Doubled alpha reaches 510, and its complement can be negative.

@@ -42,7 +42,7 @@ body:
       options:
         - Library or title page
         - Setup wizard
-        - Settings or Controller settings
+        - Settings or Controls
         - Error or consent screen
         - Running game window, pause menu or F3 overlay
         - Documentation
@@ -73,7 +73,7 @@ body:
   - type: input
     id: environment
     attributes:
-      label: Windows version, display size and scale
+      label: Operating system and version, display size and scale
       placeholder: e.g. Windows 11 24H2, 1920x1080 at 150%
 
   - type: input

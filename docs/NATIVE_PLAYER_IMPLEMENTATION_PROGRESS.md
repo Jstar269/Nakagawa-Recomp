@@ -160,7 +160,7 @@ status and a distinct failure status if the bound expires; the headless child
 still emits the same `SR_BOOT_EVENT_FILE` startup milestones and consumes
 vblanks, so the guest-visible frame checkpoint is readable without a display.
 `tools/test_player_package_route.py` drives the whole consumer route on the
-source-owned display guest: the BUILD PACKAGE action
+source-owned display guest: the BUILD GAME action
 (`package_builder_start` → `tools/nk_cli.py build-package`, real analysis,
 codegen and compilation), the player's own package validator, the headless
 launch, two named missing-prerequisite boundaries ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)
@@ -185,10 +185,11 @@ The launcher's art loader (`src/player/ui/player_ui_art.c`, contract in `player_
 title's `ICON0.PNG`, and `PIC1.PNG` for the title being viewed, from the user's own disc image on one background
 thread, one disc at a time, so a disc image is never parsed on the UI thread. The images live in memory only.
 
-- An image is read once a session. A disc without the image, an unreadable disc, or a PNG over the size limits
-  (`PLAYER_UI_ART_ICON_MAX_SIDE`, `PLAYER_UI_ART_PICTURE_MAX_SIDE`, `PLAYER_UI_ART_MAX_BYTES`) has no image, the card
-  keeps its placeholder, and nothing is retried in the same session.
-- The loader keeps up to `PLAYER_UI_ART_SLOTS` (64) discs; the least recently shown goes first.
+- An image is read once while the disc stays in the cache. For a missing image, an unreadable disc or a PNG
+  over the size limits (`PLAYER_UI_ART_ICON_MAX_SIDE`, `PLAYER_UI_ART_PICTURE_MAX_SIDE`, `PLAYER_UI_ART_MAX_BYTES`),
+  the card keeps its placeholder. The loader does not retry until the entry is evicted.
+- The loader keeps up to `PLAYER_UI_ART_SLOTS` (64) discs. It evicts the least recently shown disc that is neither
+  on screen nor being read.
 - `player_ui_art_pump` runs once per frame: it takes a finished read's images, then starts the next wanted read.
 - `player_ui_art_destroy` waits for a read in flight, then frees every image before the renderer goes away.
 

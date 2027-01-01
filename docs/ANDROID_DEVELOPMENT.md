@@ -22,8 +22,8 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    version you want. If it ships Android, use the signed `nakagawa-recomp-<version>-android-arm64.apk` and
    compare its SHA-256 with the adjacent `.apk.sha256`. Don't use the unsigned build or substitute a
    development APK. If Android won't update an existing install, don't uninstall it to get past the error: you
-   can lose the library and saves. On a new profile, if **Choose a nickname** appears, choose **Skip** to keep
-   **Player**, or enter one and choose **Done**. The library opens with no games until you add one.
+   can lose the library and saves. If **Welcome to Nakagawa** appears, choose **Look around** to open the library.
+   If **Choose a nickname** appears, choose **Skip** to keep **Player**, or enter one and choose **Done**.
    Android asks for a permission only when a feature needs it: [each one and why](#permissions-5103).
 2. **Add your disc on both copies.** Keep the same disc image on your PC and a copy your handheld can read.
    Choose **Choose a disc image**: the button on an empty library, or the line on **Add a disc image you own**
@@ -55,17 +55,16 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    separate download and **Cancel** stops it. Check the version beside the game's name. **Standard** is
    the default. For Ace, first choose it under **Play mode** on the game's page.
    On **Android build ready**, choose **Open folder**.
-4. **Copy the exported file.** Copy the `.nkandroid` file there to the handheld, for example by USB.
-   Open the same game in the app. Match the play mode and any custom Ace parts.
-   Use **Choose exported file** and pick that file. The app adds the package to its inbox. The page
-   then shows **IMPORT AND PLAY** as below.
+4. **Copy the exported file.** From the export folder (under `exports/android/` in the PC's Nakagawa
+   data folder), copy the `.nkandroid` file to the handheld, for example by USB. Open the same game in the app.
+   Match the play mode and any custom Ace parts. Choose **Choose exported file** and pick that file. At
+   **Add this game build?**, choose **Add** only if you made it yourself. The file is a program. **Cancel**
+   changes nothing. After **Add**, the app copies the file, checks it and unpacks it into its inbox.
    Over USB, copy only this file: the app cannot read folders copied that way.
 5. **Start the game.** Open the matching disc's page. Wait if it says **CHECKING BUILD**. Choose
-   **IMPORT AND PLAY** if it appears; if the installed package is ready, choose **PLAY**. Before a build is
-   added, the app asks **Add this game build?**, because such a file is a program: choose **Add** only if you made
-   it yourself. For an exported file the question comes when you choose the file. **Cancel** changes nothing.
-   Import does not
-   replace a package already installed. If neither launch button is available, finish or retry the package
+   **IMPORT AND PLAY** if it appears. If the installed package is ready, choose **PLAY**. For a build copied
+   directly into the inbox, the app asks **Add this game build?** at import. Choose **Add** only for your own
+   build. Import does not replace a package already installed. If neither launch button is available, finish or retry the package
    check if the page offers that action, then check the disc image and choose the exported file again. An existing but
    unusable package can also block import; Import does not replace it, but a different build in the inbox
    gets **Replace and play** (below). If **Game not ready**
@@ -75,7 +74,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
 
    **If a package is already installed:** if the game is running, save in the game, wait for the save to finish,
    then quit to the library. Open the game's page, choose **Choose exported file** and pick the newer
-   `.nkandroid` file for that mode. Once the new build passes the checks, the top of the page offers
+   `.nkandroid` file for that mode, then confirm with **Add**. Once the new build passes the checks, the top of the page offers
    **Replace and play** and, if the old build still works, **Play installed**. **Replace and play** checks
    the new build again, swaps it in and starts the game. If that check fails, the installed build stays as it was. Saves are never
    touched. If the library has two entries for the same disc ID, they share the package and the page offers
@@ -151,7 +150,7 @@ F-Droid reviewers can try the app with our free [3D demo](SHOWCASE.md). You need
 
 You need a Linux computer with [PSPDEV](SETUP.md#linux-headless-showcase), the desktop version of Nakagawa and the
 [Android build tools](#build-the-package-on-the-pc-experimental). Run this in the source folder. The demo gets the
-test ID `TEST80006`, because the app keeps `TEST00007` for the demo that comes with it.
+test ID `TEST80006` to avoid the ID of the optional bundled demo, `TEST00007`.
 
 ```bash
 python tests/fixtures/showcase/showcase.py build-prx --out-dir build/review
@@ -170,8 +169,9 @@ PY
 1. Add `build/review/TEST80006.iso` to the library on the computer. It shows **Not tested yet**, which is normal for
    a test ID. Then run `python tools/nk_cli.py build-package TEST80006 --target android --android-apk app.apk`, with
    the path of the APK you installed in place of `app.apk`.
-2. Copy the ISO and `exports/android/TEST80006/TEST80006.nkandroid` from Nakagawa's data folder to Downloads on the
-   device. In the app, select **Choose a disc image**, pick the ISO and choose **Add to library**.
+2. Copy `build/review/TEST80006.iso` from the source folder and `exports/android/TEST80006/TEST80006.nkandroid`
+   from Nakagawa's data folder to Downloads on the device. In the app, select **Choose a disc image**, pick the
+   ISO and choose **Add to library**.
 3. On the game's page, select **Choose exported file**, pick the `.nkandroid` file, confirm with **Add** and choose
    **Import and play**.
 4. You should see a lit, checkered cube that turns on a dark background. The stick turns it, **Cross** plays a tone
@@ -348,14 +348,14 @@ other than once, as one string literal with at most a comment after it: C joins 
    ```bash
    NK_SHOWCASE_BUILD_ROOT=<scratch>/showcase-build \
    NK_SHOWCASE_DEMO_ROOT=<scratch>/showcase-demo \
-   CC=<ndk>/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android29-clang \
+   CC=<ndk>/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android29-clang.cmd \
    ANDROID_SDL3_INCLUDE=build/android-deps/SDL/include \
    ANDROID_SDL3_LIBDIR=<scratch>/sdl3/lib/arm64-v8a \
    python tests/fixtures/showcase/showcase.py build --target android
    ```
 
-   On Linux the NDK's folder is `linux-x86_64`. `build/android-deps` is where step 1 fetched
-   SDL3.
+   On Linux use `linux-x86_64` and drop `.cmd`. Step 1 fetched SDL3 into
+   `build/android-deps`.
 
 3. Build the APK with the demos bundled:
 
@@ -477,7 +477,7 @@ and the LLVM tools of the link test.
 
 Gradle signs the release APK itself only when the builder names all four settings below, from
 outside the repository; the APK is then `app-release.apk`. This is for the owner's own signing
-machine: no keystore, password or alias is in the repository, its `gradle.properties` or CI.
+machine: no release keystore, password or alias is in the repository, its `gradle.properties` or CI.
 
 | Setting | Gradle property (`-P`, or `~/.gradle/gradle.properties`) | Environment variable |
 | --- | --- | --- |
@@ -489,15 +489,15 @@ machine: no keystore, password or alias is in the repository, its `gradle.proper
 The passwords are read only from the environment, so that neither is on a command line, in a shell
 history or in a properties file; a password given as a Gradle property stops the build. So do some
 of the four settings without the others, a relative path, a keystore inside the checkout or one
-that is not a file, and any signing setting together with `nk.demos` or `nk.titles`, whose APKs are
+that is not a file, and release signing with a nightly build or with `nk.demos` or `nk.titles`, whose APKs are
 local builds. Each refusal names the settings and never prints a value. With none of the four set,
 every build is as before: debug builds keep their throwaway debug key, and the release APK is
 unsigned.
 
-Hosted CI builds no release APK and holds no signing setting
-(`tools.test_android_build.AndroidReleaseSigningTests` checks both the Gradle side and the
-workflows). Whether CI also builds the unsigned release APK as an artifact is the owner's
-decision ([#4004](https://github.com/Jstar269/Nakagawa-Recomp/issues/4004)).
+The [CI job](CI.md#android-launcher-build) builds the debug APK. The separate
+[nightly workflow](../.github/workflows/nightly.yml) builds the release variant for Nakagawa Nightly
+and signs it with its own key. Neither workflow uses the release signing settings
+(`tools.test_android_build.AndroidReleaseSigningTests`).
 
 ### Dependency verification
 
@@ -665,7 +665,7 @@ The conditionals about the built program (platform source, libraries, H.264 back
 
 ```bash
 mingw32-make all NK_TARGET=android \
-  CC=<ndk>/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android29-clang \
+  CC=<ndk>/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android29-clang.cmd \
   ANDROID_SDL3_INCLUDE=<deps>/SDL/include ANDROID_SDL3_LIBDIR=<folder with libSDL3.so> \
   GAME_NAME=... GAME_ELF=... BUILD_DIR=...
 ```
@@ -768,7 +768,7 @@ dialog, never in the PC build's card or the PC package's status, and logs to
 copy it to the device and **Open folder**. A missing or unusable NDK opens one screen that names
 the NDK version and how to install it, with **Check again**; any other refusal shows its words
 and the log ([Build for Android](PLAYER_UI_DESIGN.md#build-for-android-built)). If the build
-tools are missing, the dialog opens BUILD GAME's consent card first: nothing downloads
+tools are missing on Windows, the dialog opens BUILD GAME's consent card first: nothing downloads
 until you choose **Download**, and the build for Android starts when the tools are installed.
 Two images with one disc ID (a retail disc and its translation) share the export folder for
 the same version. The last build of that version takes its place. Until the player closes, the
@@ -778,9 +778,9 @@ the export after a restart, so then Build replaces the folder without that note.
 - **The APK** is the arm64 Nakagawa APK you install on the device. The title library links
   that APK's `libSDL3.so`, which the build checks is a whole AArch64 shared library (its program
   and section header tables and the bytes of every segment and section lie inside the file) and
-  keeps in `cache/android-sdl3/` by its SHA-256. A package built against one APK is for that
-  APK: the package's cache key carries that SHA-256, so building again with another APK builds
-  the package again, as it does for an export made before the key carried it.
+  keeps in `cache/android-sdl3/` by its SHA-256. The package's cache key includes the
+  library's SHA-256. A different `libSDL3.so` requires a rebuild, as does an export made
+  before the key carried it.
 - **The compiler** is the Android NDK's Clang for `aarch64-linux-android29`. The app itself needs
   Android 11 (`minSdk` 30); a title library links for API 29, which every device the app installs
   on provides, so a package built before the minimum moved still loads. Nakagawa does not
@@ -1076,7 +1076,7 @@ image runs through its ARM translation layer: a functional check of the arm64 bu
 measurement of a real device. An APK built for arm64-v8a alone, such as the `nk.demos` APK,
 installs with plain `adb install` and runs the same way.
 
-A nightly job in hosted CI is written to play a source-owned game this way; it has no green run yet
+A nightly job in hosted CI plays a source-owned game this way. That step passed on 29 and 30 December 2026
 ([Android emulator smoke](CI.md#android-emulator-smoke)).
 Use a fresh English Google APIs emulator for each command below that installs the app. Build both APKs
 together so their debug signatures match. From the repository root with the NDK installed:
@@ -1096,7 +1096,8 @@ python tools/android_test_runner.py picker-smoke --apk "$apk/debug/app-debug.apk
 
 `picker-smoke` gives the single-file export only to the test APK. Android's own picker opens over
 the game's page. The test checks Cancel, a file that cannot be read, a withdrawn read grant and Add.
-The launcher must play the result after a restart. This test has no green emulator or device run yet.
+The launcher must play the result after a restart. On the hosted emulator this test passed on 29 December 2026
+and failed on 30 December ([the runs](CI.md#android-emulator-smoke)). It has no device run yet.
 The [release APK check](#the-release-apk) also checks for the test provider, instrumentation, file and
 debug focus log. Only [the test manifest](../android/app/src/androidTest/AndroidManifest.xml)
 registers the provider.
@@ -1322,7 +1323,8 @@ needs route B.
 
 ### What to try
 
-- **Launcher start.** It opens, draws the library screen and responds to touch or a gamepad.
+- **Launcher start.** On a fresh install, choose **Look around** on **Welcome to Nakagawa**.
+  Check that the library opens and responds to touch or a gamepad.
 - **First text size** ([device form](PLATFORM_PORTABILITY.md#device-form-5109)). With no settings file a handheld
   starts at **Large** (125%), and a phone at **Standard** (100%) even with a pad connected before launch. If a handheld
   starts at **Standard**, two facts say why: the log's `HANDHELD_LANDSCAPE` line reads `-1`, and in
@@ -1700,7 +1702,7 @@ written.
 The player's data, settings, caches, logs and saves are in `Nakagawa/` in the app's private
 files folder (`NK_ANDROID_DATA_DIR`, set by the activities), the folder name every host uses. The files the APK bundles (`assets/`
 with the UI fonts and the runtime's VFPU lookup tables in `assets/vfpu/`, `font/` with the project's
-replacement PSP fonts, `demos/` with the showcase demos, `titles/` with the `nk.titles` images) are
+replacement PSP fonts, `demos/` with optional `nk.demos` packages, `titles/` with optional `nk.titles` images) are
 unpacked into the files folder itself on the first start after an install or update, and it is
 the working directory: SDL resolves a relative path against that folder, so `SDL_GetBasePath()`
 (`./` on Android) finds them, and the launcher finds `demos/` there as the desktop player finds

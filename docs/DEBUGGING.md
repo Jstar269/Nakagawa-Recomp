@@ -15,7 +15,8 @@ game and its title manifest; any other runtime takes the same variables.
 $env:SR_DEBUG = "0xFF"
 .\build\hst\hst.exe --image build\hst\hst_image.bin 0 0 none none --gui
 
-# Enable only memory and HLE tracing
+# Set the memory and HLE bits and log HLE calls
+$env:SR_HLELOG = "1"
 $env:SR_DEBUG = "0x03"
 .\build\hst\hst.exe --image build\hst\hst_image.bin 0 0 none none --gui
 ```
@@ -44,16 +45,15 @@ using a direct runtime invocation:
 $env:SR_PERF = "1"
 $env:SR_PERF_JSON = "build/perf/baseline.json"
 $env:SR_PERF_CSV = "build/perf/baseline.csv"
-& .\build\hst\hst.exe --image build\hst\hst_image.bin 0 0 none none
+& .\build\hst\hst.exe --image build\hst\hst_image.bin 0 0 none none --gui
 ```
 
 `SR_PERF_CSV` derives a sibling `.json` path when `SR_PERF_JSON` is unset. The manager's
-`Benchmark` profile sets both paths and copies both artifacts. With `SR_PERF` unset, either path on
-its own turns the counters on for its file and writes nothing to stderr, the start-up line and the
-60-second `PERF_ATTRIB` lines included: a measured run's stderr carries only failures, such as an
-output that cannot be opened or a rejected thread clock. With `SR_PERF=0`, or
-with `SR_PERF` unset and neither path set, clock reads, aggregation, interval output, summary
-writing, and generated AOT per-instruction hooks are disabled. Runtime seams use one predicted
+`Benchmark` profile sets both paths and copies both artifacts. With `SR_PERF` unset and the HUD off,
+any of the three paths (including `SR_PERF_FRAMES`) enables file output without periodic stderr
+reports. Failures such as a rejected thread clock still go to stderr. `SR_PERF=0` prevents a path
+from enabling the counters. The HUD can still enable them. With the counters off, the profiler skips
+clock reads, aggregation, interval output and summaries. Runtime seams use one predicted
 `sr_perf_enabled` branch; `PERF_AOT_INSTRUCTIONS=0` removes the generated per-instruction hook
 entirely. The benchmark command measures the remaining runtime branch cost rather than assuming a
 zero-cost binary.
@@ -88,8 +88,8 @@ than the previous present's, or of one the GE drew to (a clear-only draw counts)
 CPU wrote since the last present of it, so a title that redraws one address and presents it again
 counts every frame (#3289). Only VRAM buffers are tracked, and the log-reading
 `tools/perf_attribution.py` still counts address changes alone. Over `new_frame_intervals`
-intervals between new frames, `new_frame_vblanks` counts VBlanks. Game frames per second are `new_frames`
-divided by the interval's `wall_ms`, and VBlanks per frame are
+intervals between new frames, `new_frame_vblanks` counts VBlanks. Game frames per second are
+`1000 * new_frames / wall_ms`, and VBlanks per frame are
 `new_frame_vblanks / new_frame_intervals`. The columns after them (#1296):
 
 - `new_frame_iv0` to `new_frame_iv3` and `new_frame_iv4p` count those intervals by VBlanks: 0, 1, 2,
@@ -220,7 +220,7 @@ The summary fields mean:
 - `textures` counts cache hits/misses and central decode calls. `storage` separates public ISO and
   VFS byte/read/failure counters. `media` counts H.264 and ATRAC decode calls, elapsed time, and
   failures. If the host H.264 backend is unavailable, the runtime reports its named boundary
-  (`H.264 backend unavailable; in the works (#283)`) instead of manufacturing a decode result.
+  (`H.264 backend unavailable`) instead of manufacturing a decode result.
   `audio` separates SAS mix time from host output-enqueue time and frames; public builds play sound through
   SDL3 (#301), and with no output device the game runs silently.
 
@@ -571,7 +571,8 @@ that code emission used. Per image and in total, it gives:
 
 `translated_share` is translated words over owned words. The package planner copies the `total` into
 `build-report.json` as `coverage.static`. Unowned words are code the analyzer could not attribute to a
-function: the dispatcher reaches them only as a miss, which stops the run.
+function. On a dispatch miss the interpreter can run code in a registered executable span.
+A rejected transfer stops the run.
 
 **Execution share (run time).** At every exit, the runtime prints one `EXEC_SHARE` line on stderr. When
 `SR_EXEC_SHARE_JSON` names a file, it also writes the same numbers there (schema
@@ -842,7 +843,7 @@ VBLANK_AUDIT: verdict=PASS checks=3 failures=0
   (`coalesced`) with the periods that actually elapsed with interrupts clear
   (`PERF_ATTRIB vblank_late ... masked_periods=`). A credit beyond the in-flight
   residual is a masked window counted twice; the hardware probe measured `+1` for a
-  window however many periods it covered (`docs/ARCHITECTURE.md`).
+  masked window spanning one or two periods (`docs/ARCHITECTURE.md`).
 - `presenting` is `INFO`: it names the window the rate is judged over and is not a
   check, so a run that presented frames but could judge neither the rate nor the
   ledger is still `NOT_RUN`.
@@ -862,12 +863,13 @@ faster game.
 
 ## Debug Categories (SR_DEBUG bitmask)
 
-The `SR_DEBUG` environment variable accepts a hex bitmask to enable multiple categories at once:
+`SR_DEBUG` sets a numeric category mask (use `0x` for hexadecimal). The scheduler bit also
+turns on the guest profiler. Use the individual switches below for the logs themselves.
 
 | Bit | Hex | Category | Description |
 | ----- | ------ | ---------- | ------------- |
-| 0 | 0x01 | `SR_DBG_MEM` | Memory access logging (out-of-range, watches) |
-| 1 | 0x02 | `SR_DBG_HLE` | HLE syscall dispatch tracing |
+| 0 | 0x01 | `SR_DBG_MEM` | Memory access |
+| 1 | 0x02 | `SR_DBG_HLE` | HLE calls |
 | 2 | 0x04 | `SR_DBG_SCHED` | Thread scheduling events |
 | 3 | 0x08 | `SR_DBG_GE` | GE command processing |
 | 4 | 0x10 | `SR_DBG_INPUT` | Input state changes |
@@ -884,21 +886,22 @@ The `SR_DEBUG` environment variable accepts a hex bitmask to enable multiple cat
 
 ## Legacy Environment Variables
 
-Individual `SR_*` variables still work for backward compatibility. When `SR_DEBUG` is not set, these are checked and mapped to categories:
+Without a nonempty `SR_DEBUG`, `src/rt/debug.h` derives the mask from a subset of the switches
+below. The subsystems also read their own switches directly.
 
 ### Memory & Access (→ SR_DBG_MEM)
 
 | Variable | Description |
 | ---------- | ------------- |
 | `SR_OORLOG=1` | Log out-of-range memory accesses |
-| `SR_BREAKLOG=1` | Log sr_break() calls |
+| `SR_BREAKLOG=1` | Set the memory bit in the derived mask. `sr_break()` already reports a break |
 
 ### HLE & Syscalls (→ SR_DBG_HLE)
 
 | Variable | Description |
 | ---------- | ------------- |
 | `SR_HLELOG=1` | Trace HLE syscall dispatch |
-| `SR_NIDLOG=1` | Log NID lookups |
+| `SR_NIDLOG=1` | Record the syscall sequence |
 
 `SR_NIDLOG=1` writes one line per syscall to `nidseq_mine.txt` in the run
 directory, NID first: `0x<nid> <uid> <vblank>` (e.g. `0x780f88d1 0x105 123`).
@@ -910,8 +913,8 @@ should ignore the trailing uid/vblank columns.
 
 A run writes a few `HLE ...` lines to stderr whatever `SR_DEBUG` says; no `SR_*` switch turns them on. They
 tell you how far to trust a result. All of them come from `src/rt/hle.c`, and `<name>`, `<nid>` and `<code>` below
-stand for the import's name, its NID and a result code. Only the last two stop the run; the others are
-observations.
+stand for the import's name, its NID and a result code. `UNSUPPORTED_IMPORT` and
+`HLE: unimplemented nid` stop the run. The other lines report observations.
 
 | Line (exact text) | Where | Meaning and next step |
 | --- | --- | --- |
@@ -929,15 +932,15 @@ Two more lines come from registration and mean a build problem, not a game probl
 (`sr_hle_register_unsupported()` in `src/rt/hle.c`; an unsupported result must have its top bit
 set). Both are printed while handlers register; the second registration is dropped.
 
-`SR_HLELOG=1` adds the per-call `HLE: calling <name> (0x<nid>) from 0x<uid>` lines (`sr_syscall()` in
-`src/rt/hle.c`). The
-coverage classes, such as `unverified` and `synthetic`, are defined in [`HLE_COVERAGE.md`](HLE_COVERAGE.md).
+`SR_HLELOG=1` adds `HLE: calling <name> (0x<nid>) from 0x<uid>` lines. `sr_syscall()` remembers
+the first 2048 distinct thread and NID pairs and suppresses repeats of those pairs. See
+[`HLE_COVERAGE.md`](HLE_COVERAGE.md) for the coverage classes.
 
 ### Thread Scheduling (→ SR_DBG_SCHED)
 
 | Variable | Description |
 | ---------- | ------------- |
-| `SR_THLOG=1` | Trace thread create/start/exit |
+| `SR_THLOG=1` | Trace thread creation and start. Use `SR_SYSLOG` for exits |
 | `SR_BLOCKLOG=1` | Log thread blocking events |
 
 ### GE & Graphics (→ SR_DBG_GE)
@@ -946,12 +949,12 @@ coverage classes, such as `unverified` and `synthetic`, are defined in [`HLE_COV
 | ---------- | ------------- |
 | `SR_GELOG=1` | Log GE command processing |
 | `SR_GEWATCH=1` | Interleave GE present with GELIST lines |
-| `SR_GEWATCH_AFTER=N` | Start GE watch after frame N |
+| `SR_GEWATCH_AFTER=N` | Start GE watch at frame N |
 | `SR_GEMATW=1` | Log GE matrix writes |
 | `SR_NO2DZ=1` | Disable 2D Z-buffer |
 | `SR_GPU_STATS=1` | Emit bounded Vulkan submission/batch/texture/snapshot counters without per-submit logging, and a `GEGPU_FALLBACK present` line for each accepted present that handed primitives to the software rasterizer: the primitives the GPU drew and, by reason, those it handed over and their readbacks (#2151), and the color test's by cause (`color_test_cause`, #3283). Once the renderer copied a depth buffer back to guest VRAM, a `GEGPU depth readbacks` line counts the copies by cause: a load or store outside a display list (`cpu-load`, `cpu-store`), an access of the display list's own (`ge-read`, `ge-write`), each by the size of the access, a slot taken by another depth buffer (`evict`), a capture (`flush`), the rest of a buffer an access took only some rows of (`rest`) and the software rasterizer (`fallback`) (#3322). At shutdown, `GEGPU_FALLBACK_SUMMARY` lists cumulative software primitives, readbacks, and estimated cost by reason and color-test cause, highest cost first in each group. It also gives the totals for refused fallbacks, failed targets, and draws past VRAM. `SR_GPU_STATS=2` adds a `GEGPU texcache` line: how often a PSP could show old texels where the renderer shows new ones (#5676, #3311). It counts the textured primitive commands (`prims`), those with a texel that the PSP's texture cache would still hold (`held`), those of them whose texel was rewritten since in main RAM (`old_ram`) or drawn, copied or written over in VRAM (`old_vram`), those of the two kinds that only a triangle's box of texels brought in and that the triangle may not have read (`unsure`), the `TEXFLUSH` commands, and the texture bytes the renderer compared with main RAM (`compared_bytes`), all since the start, with the presented frames to divide by (`frames`). The first 16 such textures are named. The cache is modelled from `PSP-GE-TEXCACHE-001`; the counts are upper bounds, change no picture, and slow the game down, so leave them off when you measure speed |
 | `SR_GPU_TIMESTAMPS=1` | Measure GPU time with Vulkan timestamp queries: each GE command buffer split by op kind (render batch, snapshot copy, upload, readback, other), printed as a `GEGPU_TS` line every 60 presents and a `GEGPU_TS_TOTAL` line at exit, and the presentation blit; with `SR_PERF_FRAMES` the times also fill the `gpu_*` columns. An op on the interlock destination-read path (#2109) takes no snapshot copy, and its time counts as render batch. Ops overlap on the GPU, so the split is an attribution and the sum is the whole execution span. It changes no rendering, guest memory or wait |
-| `SR_GPU_TWIN_COLOR=1\|native\|0\|off` | Developer override of the launch line's `twin` key (the player's "Full 32-bit colour", #2050), for the Vulkan and the software renderer. It wins whenever it is set, so it overrides the player's setting: `1` turns on full 32-bit colour without dither (also when the player left it off), `native` keeps the authentic colour (for identity checks), `0` and `off` turn off a twin the line asked for (the Ace report names `twin` unavailable: SR_GPU_TWIN_COLOR overrides it); unset or empty leaves the choice to the line. Ace Mode only. Any other value is refused. Guest VRAM is unchanged ([ENHANCEMENT_CONTRACT.md 10.11](ENHANCEMENT_CONTRACT.md#1011-full-32-bit-colour-the-host-twin)). Prints `TWIN:` lines at start and exit |
+| `SR_GPU_TWIN_COLOR=1\|native\|0\|off` | Developer override of the launch line's `twin` key (the player's "Full 32-bit color", #2050), for the Vulkan and the software renderer. It wins whenever it is set, so it overrides the player's setting: `1` turns on full 32-bit colour without dither (also when the player left it off), `native` keeps the authentic colour (for identity checks), `0` and `off` turn off a twin the line asked for (the Ace report names `twin` unavailable: SR_GPU_TWIN_COLOR overrides it); unset or empty leaves the choice to the line. Enhanced and Ace only. Any other value is refused. Guest VRAM is unchanged ([ENHANCEMENT_CONTRACT.md 10.11](ENHANCEMENT_CONTRACT.md#1011-full-32-bit-colour-the-host-twin)). Prints `TWIN:` lines at start and exit |
 | `SR_GPU_TWIN_CAPTURE=authentic` | With the twin on, present and capture the authentic image instead of the twin |
 | `SR_GPU_TWIN_DUMP=PREFIX` | `gpu-coherence-selftest` twin-scene: write each shown image as `PREFIX_t<n>_s<scale>.raw` (RGBA) |
 | `SR_GPU_LIVE_SCALE_REF=PATH` | `gpu-coherence-selftest` live-scale cases: `live-scale-ref` writes `PATH.sN` at each fixed render scale N, and `live-scale` checks its changes of scale against them (the harness's `--live-scale-ref`) |
@@ -960,7 +963,7 @@ coverage classes, such as `unverified` and `synthetic`, are defined in [`HLE_COV
 | `SR_GPU_TWIN_REF=PATH` | `gpu-coherence-selftest` twin cases: a twin-off run writes this reference, a twin-on run at the same scale checks against it (the harness's `--twin-ref`) |
 | `SR_GPU_SOFT_SHADOW_REF=PATH` | `gpu-coherence-selftest` soft-shadow case: the run without the `shadow` key writes this reference (its stock and part-off frames' hashes), the runs with it at the same scale and xBRZ factor check against it (the harness's `--soft-ref`) |
 | `SR_ACE_SHADOW_CANDIDATES=1` | With soft shadows on (`shadow=soft`) and a declaration in force, the Vulkan GE renderer prints `SOFT_SHADOW: candidate <w>x<h> digest=<hex>` once for each distinct texture its match rule hashes, so a package author can find the `texture_digest` of a title's shadow texture; exactly `1`, any other value lists nothing. It prints sizes and keyed digests, never texels, and changes nothing the guest observes ([ENHANCEMENT_CONTRACT.md 10.23](ENHANCEMENT_CONTRACT.md#1023-soft-shadows)) |
-| `SR_GEDUMP=1` | Per-primitive `GE PRIM` lines (through and transform), bounded to the first ~40 |
+| `SR_GEDUMP=1` | Per-primitive `GE PRIM` lines for the first 40 primitives and the first 19 transform primitives |
 | `SR_GE_ENQUEUE_TRACE=1` | Trace GE enqueue/stall-update provenance without enabling the broader GE dump |
 | `SR_GE_ENQUEUE_TRACE_WINDOWS=a-b[,c-d]` | Restrict enqueue trace output to up to eight inclusive vblank ranges; malformed ranges fail closed |
 | `SR_GESTAT=1` | 60-vblank stat windows: `GESTAT` totals, `GE3D` distinct 3D draw signatures, `ASHADE`/`ACLUT` alpha-test-failure decode, and with `SR_GPU_GE=1 SR_GPU_TNL=1`, from the first window after a transform-mode triangle draw, a `GESTAT-TNL f=N taken=N cpu=N: clear=N flat=N diagnostic=N texgen=N matrix=N viewport=N texcoord=N fog=N light=N alloc=N vertex=N clip=N backend=N` line: the window's transform-mode triangle draws the GPU T&L route took (`taken=`) and, per reason, why each other one kept ge.c's T&L (`cpu=`, which the reasons sum to). A window closes on the first delivered vblank at or past each multiple of 60 and `f=` names that vblank, which is later than the multiple (61, not 60) when VCOUNT stepped over it on a busy host; read the label with `tools/ge_stat_windows.py` instead of matching `f=60` |
@@ -1039,17 +1042,19 @@ Rebuild the package with the trap, play to the corruption, and read the first `N
 #    carried into the codegen and recompiler profile hashes, so this regenerates
 #    instead of reusing untrapped objects.
 $env:NAN_TRAP = "1"
-.\tools\nk_manager.ps1 -Action BuildFull
+.\tools\nk_manager.ps1 -TitleManifest assets/titles/hst-ucus98701.json -GameName hst -Action BuildFull
 
-# 2. Play by hand to the corrupted model, capturing stderr. From another shell:
-Get-Content -Wait logs\nan_trap.txt | Select-String '^NAN_TRAP '
+# 2. Play by hand to the corrupted model.
+.\tools\nk_manager.ps1 -TitleManifest assets/titles/hst-ucus98701.json -GameName hst -Action Run
+# From another shell:
+Get-Content -Wait logs\stderr_run.log | Select-String '^NAN_TRAP '
 
 # 3. Raise or lower the report budget if the first 20 are not the interesting ones.
 $env:SR_NAN_TRAP_LIMIT = "200"
 
 # 4. Back to an ordinary build afterwards.
 Remove-Item Env:NAN_TRAP -ErrorAction SilentlyContinue
-.\tools\nk_manager.ps1 -Action BuildFull
+.\tools\nk_manager.ps1 -TitleManifest assets/titles/hst-ucus98701.json -GameName hst -Action BuildFull
 ```
 
 Driving the player directly works the same way — `NAN_TRAP` is an ordinary Make input:
@@ -1175,15 +1180,14 @@ line each time it moves.
 ### Scripted input is delivered in guest time
 
 Every scripted input source uses the same delivery rule (`src/rt/scripted_input.h`): the
-legacy `SR_PADSCRIPT` table, the route program's `PRESS`, `DELAY`, `PRESS_UNTIL` and
-`PRESS_WHILE`, and the automatic START pulse. A script is a sequence of pressed and released
+legacy `SR_PADSCRIPT` table, the route program's `PRESS`, `DELAY`, `PRESS_UNTIL`, `PRESS_WHILE`
+and `PRESS_UNTIL_NID`, and the automatic START pulse. A script is a sequence of pressed and released
 stretches. Each stretch ends only when both of these hold:
 
 - it has been latched for its authored width in controller samples (one sample per serviced
   vblank). A width written in guest reads ([below](#widths-in-guest-reads)) replaces this
   condition with the number of guest reads it asks for;
-- the guest has read the controller (`sceCtrlReadBufferPositive` or
-  `sceCtrlPeekBufferPositive`) and been handed a sample of it.
+- a positive or negative controller read or peek has handed the guest a sample of it.
 
 A stretch never starts before its authored vblank. On a host that keeps up, the guest reads
 inside every window and the timing is exactly the authored timing. On a host that falls
@@ -1198,8 +1202,8 @@ headless showcase smoke "missed the scripted Cross input sample" that way.
 A press the guest does not read within `SR_PADSCRIPT_READ_BUDGET` vblanks (default 1800)
 fails the run with `ROUTE_FAIL` naming the buttons, the step and the vblanks waited. That
 covers a legacy row and a `PRESS` step. A release waits without a budget, because a guest
-that is not polling cannot be pressed. So does a `PRESS_UNTIL` / `PRESS_WHILE` pulse, whose
-step timeout already bounds it. A press whose width is in guest reads
+that is not polling cannot be pressed. `PRESS_UNTIL`, `PRESS_WHILE` and `PRESS_UNTIL_NID`
+pulses use the step timeout instead. A press whose width is in guest reads
 ([below](#widths-in-guest-reads)) has the same budget for the whole wait for its reads.
 `SR_INLOG=1` adds a `ctrl_read: vcount=<n> guest read scripted <mask>` line when the guest
 first reads each scripted state.
@@ -1397,11 +1401,9 @@ SR_PAD=1 build/question.exe
 
 ### Scripted keyboard answers
 
-`SR_PADSCRIPT` decides what a person *presses*; `SR_OSK_SCRIPT` decides what they *type*. The
-on-screen keyboard a title opens for a name is otherwise answered by a person in a native
-Windows input box, which an automated route cannot reach: it has to find that window and type
-into it, and the attempt races the game's own dialog timing. Both variables are off unless set,
-and neither changes how a person plays.
+`SR_PADSCRIPT` decides what a person *presses* and `SR_OSK_SCRIPT` decides what they *type*.
+A script can answer the game's keyboard without driving the in-game overlay or the native
+Windows fallback. Both variables are off unless set.
 
 The keyboard never stops guest time, scripted or not. On the PSP it is a system overlay: the
 title keeps running underneath it, polling `sceUtilityOskGetStatus` once per frame. Every guest
@@ -1436,16 +1438,16 @@ there. `SR_DLGLOG` logs the same `osk: field N ...` line either way, so a script
 played one are read the same way.
 
 A scripted answer follows the same status sequence as a person's. `sceUtilityOskGetStatus`
-returns the common dialog state from the PSPSDK headers: `INIT`, then `VISIBLE` (for as many
-frames as the person takes; one poll for a scripted answer), then `QUIT` (whether the text was
-confirmed or cancelled; each field's result tells them apart) until the title calls
-`sceUtilityOskShutdownStart`, then `FINISHED` once and `NONE`. Only one utility dialog runs at a
-time: while the keyboard is open, a second `sceUtilityOskInitStart` or another dialog's InitStart
+returns the common dialog state from the PSPSDK headers. `INIT` lasts until the next vblank.
+The poll that collects the answers still returns `VISIBLE`. Once any notice has cleared, `QUIT`
+lasts until `sceUtilityOskShutdownStart`, then `FINISHED` lasts until the next vblank, when the
+state becomes `NONE`. Only one utility dialog runs at a time. While the keyboard is open,
+a second `sceUtilityOskInitStart` or another dialog's InitStart
 returns `INVALID_STATUS` (`0x80110001`) and leaves the keyboard and its input box alone
 ([#1386](https://github.com/Jstar269/nakagawa-recomp/issues/1386)).
-`sceUtilityOskUpdate` itself keeps its named no-dialog compatibility result
-([#281](https://github.com/Jstar269/nakagawa-recomp/issues/281)); the runtime owns the
-progression instead.
+`sceUtilityOskUpdate` returns `WRONG_TYPE` (`0x80110005`) before a keyboard starts or while
+another dialog owns the slot, `INVALID_STATUS` in `INIT`, `QUIT` and `NONE` after use, and 0 in
+`VISIBLE` and `FINISHED` ([#363](https://github.com/Jstar269/nakagawa-recomp/issues/363)).
 
 ### State-qualified route programs (issue #64)
 
@@ -1468,10 +1470,10 @@ keeps the original behaviour exactly, and a file mixing the two is refused.
 | `TOLERANCE <n>` | Default match tolerance, mean absolute channel difference (default 12); must precede every `CHECKPOINT` |
 | `CHECKPOINT <NAME> [tol=<n>] <hex>` | A screen signature; repeat `NAME` to record it again (see below) |
 | `WAIT <NAME> <timeout>` | Block until `NAME` is observed; fail the run on timeout |
-| `EXPECT <NAME>` | Assert `NAME` is on screen now; fail the run if it is not |
+| `EXPECT <NAME>` | Check `NAME` at the next observation. Fail on mismatch or after eight sampling intervals plus 60 vblanks without an observation |
 | `PRESS <hexmask\|buttons> <width>` | Hold `hexmask` (or the named buttons) for `width` samples and until the guest has read it |
 | `PRESS_UNTIL <NAME> <hexmask\|buttons> <width> <period> <timeout>` | Repeat the press (held `width`, released for the rest of `period`, each until read) until `NAME` is observed; fail on timeout |
-| `PRESS_WHILE <NAME> <hexmask\|buttons> <width> <period> <timeout>` | Repeat the press the same way while `NAME` is observed; complete when it is not |
+| `PRESS_WHILE <NAME> <hexmask\|buttons> <width> <period> <timeout>` | Repeat the press the same way until `NAME` has appeared and then disappeared. Fail on timeout |
 | `DELAY <n>` | Release the pad for `n` samples and until the guest has read the release (input cadence *within* one screen) |
 | `WAIT_NID <import\|0xNID> <timeout>` | Block until the guest calls that import; fail the run on timeout |
 | `PRESS_UNTIL_NID <import\|0xNID> <hexmask\|buttons> <width> <period> <timeout>` | Repeat the press (held `width`, released for the rest of `period`) until the guest calls that import; fail on timeout. Use it where a press may land without changing the screen, such as a message box or a Yes/No that waits on a savedata check, because the import is the event that says the press was taken |
@@ -1502,8 +1504,9 @@ that had frozen. A press that is never delivered must be a load-time error, not 
 `#` starts a comment. A screen is "observed" by a coarse signature of the presented
 framebuffer: the frame is split into `cols x rows` cells and each cell contributes its mean
 R, G and B; a screen matches when the mean absolute difference from a recorded signature is
-within tolerance. Sampling only runs while a `WAIT`, `EXPECT` or `PRESS_UNTIL` is pending,
-so a route pays nothing for it while pressing or delaying.
+within tolerance. The runtime samples at the configured cadence when learning or while a
+`WAIT`, `EXPECT`, `PRESS_UNTIL` or `PRESS_WHILE` is pending. `PRESS`, `DELAY`, `WAIT_NID` and
+`PRESS_UNTIL_NID` take no samples outside learning.
 
 **Record a screen twice when part of it varies.** HST draws its menus over a club backdrop
 that is not the same every run, so a whole-frame comparison rejects the right screen: two
@@ -1635,10 +1638,9 @@ VBLANKS DELAY 1       # one vblank
 
 Only these rules differ from the vblank widths above:
 
-- A read counts when the guest's controller read (`sceCtrlReadBufferPositive` or
-  `sceCtrlPeekBufferPositive`) hands it a sample latched while that stretch was current. A
-  read that hands over several samples counts once, and a read that comes before the stretch's
-  first sample is latched counts for nothing.
+- A read counts when a positive or negative controller read or peek hands the guest a sample
+  latched while that stretch was current. A read that hands over several samples counts once,
+  and a read before the first sample is latched counts for nothing.
 - A release is counted the same way: a `DELAY` in reads waits for that many reads that observe
   the release.
 - The release is latched at the next vblank. A guest that reads once per vblank, which is what
@@ -1692,9 +1694,8 @@ END
   the buttons.
 - A route program has at most 4096 steps; a longer one is refused at load with the line that
   passed the limit, never cut short.
-  No existing route starts a line with the word, so existing routes parse and replay exactly as
-  they did. The legacy `frame hexmask width` table has no stick column; write a route program to
-  hold the stick.
+
+The legacy table accepts `frame hexmask width [lx ly]`.
 
 ### Naming the buttons a route presses
 
@@ -1747,7 +1748,7 @@ automatically the right one for the next screen.
 
 ### Waiting on what the guest does (`WAIT_NID`)
 
-Every other gated step watches the *screen*, and a screen signature can only be recorded from
+A `WAIT` step watches the *screen*, and a screen signature can only be recorded from
 a run that is already on that screen. That is a chicken-and-egg problem for any route trying
 to reach a screen nobody has a signature for yet: the step that would get there is the one
 step that cannot be written. What the guest **calls** has no such problem — a module load, a
@@ -1778,12 +1779,10 @@ observation, so it also does not pay the observer's sampling cost.
 
 ### Visual-oracle runs (`-Action VisualOracle`)
 
-A visual regression oracle cares about a handful of frames around one transition, but a plain
-`Run` replays the whole route with captures on from vblank 0 and stops on a wall-clock
-`-Duration` guess. Guessing low silently truncates the route before its last inputs fire;
-guessing high replays a finished scene for minutes. Each capture writes a ~380 KB PPM *and* an
-unbounded `build/snapshots` PNG, so a long route spends hundreds of megabytes of I/O on frames
-nobody looks at.
+A visual regression oracle cares about a handful of frames around one transition. A plain
+`Run` has no duration limit by default. Guessing a wall-clock `-Duration` can cut the route
+short or replay a finished scene for minutes. Capturing from the start writes both guest and
+presenter PPM files and can spend hundreds of megabytes on frames nobody looks at.
 
 ```powershell
 .\tools\nk_manager.ps1 -TitleManifest assets/titles/hst-ucus98701.json -GameName hst -Action VisualOracle -Route logs/route_X.pad `
@@ -1871,11 +1870,9 @@ earlier session is not a valid reference and a difference against it proves noth
 
 `SR_FBSNAP_WINDOWS=<a>-<b>[,<c>-<d>...]` (up to 8 ranges) captures only inside the listed vblank
 ranges. With windows active, files are named by the vblank that produced them
-(`frame_v<vcount>.ppm`) rather than rotating through 8 slots — so neither window can overwrite the
-other, and every file records when it was taken. Without windows the rotating name is unchanged,
-so existing routes and tooling are unaffected. `-SnapEvery` still sets the cadence inside a
-window. Like the other controls this is a host-side gate: no guest work is skipped and captured
-frames are byte-identical to an ungated run.
+(`frame_v<vcount>.ppm`). Without windows the presenter numbers its files (`frame_<n>.ppm`)
+by VCOUNT and only the legacy `snap_<n>.ppm` files rotate through eight slots. `-SnapEvery` still sets
+the minimum spacing inside the windows. The gate skips no guest work.
 
 `SR_FBSNAP_WINDOWS` is self-sufficient. The full contract:
 
@@ -1891,9 +1888,9 @@ A host refresh of a static framebuffer counts as a present for FBSNAP. The caden
 most one accepted capture per VBLANK, preserving the filename of the first. A request the busy
 capture slot refuses is reported as `SKIPPED` and asked for again at the next present.
 
-`SR_FBSNAP_AFTER` applies in every row, and `SR_FBDUMP` still takes the capture slot when it
-is set. A window whose text does not parse leaves no window active (reported on stderr as
-`FBSNAP_WINDOWS: could not parse`), so it selects nothing by itself.
+`SR_FBSNAP_AFTER` applies in every row, and a nonzero `SR_FBDUMP` takes the capture slot.
+The window parser keeps up to eight ranges and stops at the first malformed range. If it
+reads none, it reports `FBSNAP_WINDOWS: could not parse` and the option alone selects nothing.
 
 FBSNAP/FBDUMP capture is **present-truthful** (the old `sdl3vk_capture_swapchain_ppm`
 was an invalid acquisition that could read a stale/undefined image and published a PPM under a
@@ -1917,12 +1914,13 @@ itself, with no GPU or window.
 `SR_FBDUMP` also writes all 2 MiB of video memory to `edram.bin`. The GE writes
 `fb_content.ppm` when a list samples a nonblack texture and the frame has more nonblack
 pixels than the last one it saved (`SR_GEDUMP` or `SR_FBDUMP`). With `SR_GESTAT` and
-`SR_FBSNAP`, it also writes `snap_fNNNNN.ppm` at the end of a statistics window.
+a nonempty `SR_FBSNAP`, it also writes `snap_fNNNNN.ppm` at the end of each statistics window.
+For these files alone, `SR_FBSNAP` sets a count limit. Values below 2, including `0`, select 40.
 All three files keep the pixel at `0x04084000`. Only a CPU word load reads GE status there.
 
 #### Headless VRAM capture and PNG export
 
-Set `SR_VRAMDUMP=<vblank>[,<vblank>...]` and `SR_VRAMDUMP_DIR=<existing-directory>` to capture at up to eight unique vblank numbers. A request is serviced only when that vblank presents a display frame; an unpresented selection is reported as `NOT_CAPTURED`. Each serviced selection writes `vram_<vblank>.bin` (the complete 2 MiB PSP VRAM image) and `vram_<vblank>.json` (display and GE draw framebuffers, depth buffer, bound texture-level registers, and loaded CLUT metadata/data). This is off by default and host-side. A GPU backend may materialize pending render-target state at the capture boundary before copying it. A texture level outside the captured VRAM image is marked `in_vram: false` and cannot be exported from that snapshot; report it as an unavailable VRAM surface under issue #314. In developer mode the pause menu's VRAM viewer also shows the captures the run wrote ([Developer mode](#developer-mode-profile-hud-vram-viewer-and-profile-page)).
+Set `SR_VRAMDUMP=<vblank>[,<vblank>...]` and `SR_VRAMDUMP_DIR=<existing-directory>` to capture at up to eight unique vblank numbers. A request is serviced only when that vblank presents a display frame; an unpresented selection is reported as `NOT_CAPTURED`. Each serviced selection writes `vram_<vblank>.bin` (the complete 2 MiB PSP VRAM image) and `vram_<vblank>.json` (display and GE draw framebuffers, depth buffer, bound texture-level registers, and loaded CLUT metadata/data). This is off by default and host-side. A GPU backend may materialize pending render-target state at the capture boundary before copying it. A texture level outside the captured VRAM image is marked `in_vram: false` and cannot be exported from that snapshot. In developer mode the pause menu's VRAM viewer also shows the captures the run wrote ([Developer mode](#developer-mode-profile-hud-vram-viewer-and-profile-page)).
 
 Decode one surface from a raw image with `nk_cli vram`:
 
@@ -1937,7 +1935,7 @@ nk_cli vram --from-sidecar capture/vram_120.json --out-dir capture/png
 
 Supported formats are `5650`, `5551`, `4444`, `8888`, `CLUT4`, `CLUT8`, `CLUT16`, `CLUT32`, `DXT1`, `DXT3`, `DXT5`, and `DEPTH16`. `--swizzled` applies PSP swizzle addressing to non-DXT textures. Sidecar mode exports each named VRAM surface, including the loaded palette and a grayscale depth preview. The CLI compiles the existing GE sampler into a temporary decoder with GCC, so Windows users need UCRT64 GCC on `PATH`.
 
-`mingw32-make --no-print-directory display-smoke-run` checks raw-to-PNG pixels against the display smoke fixture's host-sink PPM and checks that enabling the capture leaves that PPM byte-identical. This headless check uses the existing `SR_FIRST_FRAME_DUMP` host-sink PPM; `SR_FBSNAP` and `SR_FBDUMP` captures are published from the same `SR_VIDEO=offscreen` sink as well. The in-player VRAM viewer is developer mode's pause page ([Developer mode](#developer-mode-profile-hud-vram-viewer-and-profile-page)); what it still lacks is tracked by [#314](https://github.com/Jstar269/nakagawa-recomp/issues/314).
+`mingw32-make --no-print-directory display-smoke-run` checks raw-to-PNG pixels against the display smoke fixture's host-sink PPM and checks that enabling the capture leaves that PPM byte-identical. This headless check uses the existing `SR_FIRST_FRAME_DUMP` host-sink PPM; `SR_FBSNAP` and `SR_FBDUMP` captures are published from the same `SR_VIDEO=offscreen` sink as well. The in-player VRAM viewer is developer mode's pause page ([Developer mode](#developer-mode-profile-hud-vram-viewer-and-profile-page)). The real-game check is tracked by [#6163](https://github.com/Jstar269/nakagawa-recomp/issues/6163).
 
 #### GE scene dump
 
@@ -1956,8 +1954,8 @@ decoded game geometry: like a VRAM dump, it is private evidence and never publis
 
 #### Where `SR_EXIT_AT_VBLANK` actually stops
 
-It is the **last statement of `sr_vblank_tick()`**. At that point vblank *V* is complete in
-everything that function owns: the frame counter is advanced, `ge_set_frame(V)` has run,
+The check ends `sr_vblank_tick()` on the first tick at or past the requested VCOUNT. Call that
+tick *V*. The frame counter has advanced, `ge_set_frame(V)` has run,
 `sr_ctrl_sample()` has latched *V*'s controller sample (so a pad-script press scheduled *for* V is
 delivered before the exit), and the latch assist and no-frame watchdog have run.
 
@@ -2115,7 +2113,8 @@ These `SR_FLIGHT:` lines are not verdicts. Without `SR_FLIGHT` the mismatch prin
 
 The pad is recorded after the route, the stick mode and the keyboard have shaped it, so a replay needs
 neither the person nor the script, and a pause requested during a replay does not change it. Route
-bookkeeping still runs during a replay, so an `SR_ROUTE` run replays with the same route. `ckpt-diff` compares two recordings, or a recording with a checkpoint
+bookkeeping still runs during a replay, so an `SR_PADSCRIPT` run replays with the same route.
+`ckpt-diff` compares two recordings, or a recording with a checkpoint
 stream taken on the same cadence. A recording holds no game bytes, but it describes a private run:
 keep it with your logs.
 
@@ -2159,17 +2158,15 @@ it). It holds:
 
 A load refuses another build, a changed segment or a changed header, and names the field that
 differs. It loads nothing until the whole file has been checked. After loading, it checks that each
-subsystem saves back to the exact bytes it was given. A capture is refused, naming the subsystem,
-when a required subsystem has no save and load, or when a subsystem is busy (for example a display
-list in flight). There is no best-effort state.
+subsystem saves back to the exact bytes it was given. A missing exporter causes a named refusal.
+A direct save waits while a display list is in flight.
 
-A state holds game memory, so it stays in the user's private folder like saves. It is never
+A direct state holds game memory. Keep all states in the user's private folder like saves. A state is never
 committed, uploaded or attached to a report.
 
-What a state cannot capture: a guest thread parked inside native code. Every guest thread runs on
-its own host coroutine, and a thread waiting in an import or at a loop back-edge is in the middle of
-native frames that its `CpuState` does not describe. So save states start as a verified
-deterministic replay (stage 1, below): a state is the run's own input from boot, and loading it
+A state cannot store a host coroutine's native frames. A thread waiting in an import or at a
+loop back-edge can have live frames that its `CpuState` alone cannot describe. Stage 1 uses
+verified deterministic replay instead. A stage 1 state holds the run's input from boot. Loading it
 replays the run under `SR_DETERMINISTIC_CLOCK=1` and checks the guest state before going live.
 Direct states resume a thread at a guest PC with no host frames; the first ones exist behind a
 developer switch (below), and the rest, with fast rewind, is tracked in #2172; the stages are in
@@ -2216,7 +2213,7 @@ $env:SR_LOADSTATE = "<your private states folder>\<disc ID>.nkstate"
   save-state mode it notes the first such write, and every later save is refused as
   `SAVESTATE_REFUSED reason=user-file-write`, since loading that state would have to replay the
   write. So in stage 1 a state can only be saved before the game first writes its save data or
-  settings; stage 2 carries the Memory Stick in the state.
+  settings. Direct states also leave the Memory Stick outside the file.
 - **Saving after a load.** With `SR_SAVESTATE_DIR` also set, the loaded run goes on recording, so a
   later save holds the whole run from boot and the checkpoints of the states before it, and its
   load checks each of them.
@@ -2226,8 +2223,8 @@ $env:SR_LOADSTATE = "<your private states folder>\<disc ID>.nkstate"
   does not wait. Cheats are refused in this mode, as for `SR_RECORD`.
 - `SR_SAVESTATE_DIR` refuses to start without `SR_DETERMINISTIC_CLOCK=1`, in a build with no
   `SR_BUILD_ID` (`no-runtime-identity`), or with `SR_RECORD` or `SR_REPLAY`. `SR_BUILD_ID` comes
-  from the Makefile build in a Git checkout (or `SR_SOURCE_COMMIT`); a CMake build and a Makefile
-  build outside Git have none, so only the Makefile build in a checkout can use save states.
+  from `SR_SOURCE_COMMIT`, which Make defaults to the Git revision. Outside a checkout,
+  supply the source commit explicitly. CMake does not set it.
 
 What stage 1 does not do, by design or not yet:
 
@@ -2236,9 +2233,8 @@ What stage 1 does not do, by design or not yet:
 - Loading takes as long as replaying the session unpaced.
 - The Memory Stick is not in the state. A session that wrote save data or settings cannot be
   saved (above), and a load reads the stick as it is now: if that differs from what the saved run
-  read at boot, the replay goes another way and stops at its first write (`LOADSTATE_STOPPED`) or at
-  the save frame (`LOADSTATE_MISMATCH`), with nothing written either way. A stage 1 state holds no
-  checkpoint before its save frame.
+  read at boot, replay can stop at its first write (`LOADSTATE_STOPPED`) or a failed checkpoint
+  (`LOADSTATE_MISMATCH`), including one inherited from an earlier load. Neither writes the stick.
 - One slot per disc, no in-game load key, no launcher switch and no rewind. The key is in the
   SDL3/Vulkan window only.
 
@@ -2248,9 +2244,9 @@ What stage 1 does not do, by design or not yet:
 nothing. It is a developer switch for programs that stay inside what a direct state holds today, which is
 threads, semaphores, event flags, mutexes, mailboxes, timers, VBLANK handlers, calendar, power, message
 pipes, callbacks, memory and its pools, loaded modules, fonts, dialogs, files of the disc, ATRAC music,
-sound at 44100 Hz, the display, the GE's software renderer and the pad. The player does not offer it, and a program that decodes MP3 or a
-movie is refused by name; so is a state while a Memory Stick file is open. The program must be translated
-with resume points:
+sound at 44100 Hz, the display, the GE's software renderer and the pad. The player does not offer it.
+A program that decodes MP3 or a movie is refused by name. An open Memory Stick file keeps a request
+waiting. Translate the program with resume points:
 
 ```bash
 make CC=gcc display-smoke-direct-state    # the project's own guest: save, load, compare, every refusal
@@ -2275,7 +2271,8 @@ $env:SR_LOADSTATE = "<your private states folder>\<disc ID>-direct.nkstate"
 | `DIRECTSTATE_WAITING frame=<f> asked=<f> detail=<why>` | no state can be taken at this moment, and the request stands: some thread is where its host frames cannot be described, a module is starting or stopping, a dialog waits for an answer in the window, or a display list is in flight. After 60 VBLANKs, then every 600, and when a state is asked for again |
 | `DIRECTSTATE_REFUSED reason=not-quiet ... detail=<why>` | the run ended while the request still waited; the detail is what stood in the way last |
 | `DIRECTSTATE_REFUSED reason=ended ...` | every guest thread had ended when the state was to be taken |
-| `DIRECTSTATE_REFUSED reason=not-held ... detail=<segment>: <why>` | a subsystem was in a state its segment cannot hold, at four tries within 84 VBLANKs; the segment and the value are named |
+| `DIRECTSTATE_REFUSED reason=not-held ... detail=<segment>: <why>` | a subsystem was in a state its segment cannot hold, on four attempts at least 12, 24 and 48 VBLANKs apart; the segment and the value are named |
+| `DIRECTSTATE_REFUSED reason=disc-image ...` | the disc image digest is pending or the image cannot be read |
 | `DIRECTSTATE_REFUSED reason=not-reached ... detail=<why>` | the run ended before a frame `SR_SAVESTATE_AT` names |
 | `DIRECTSTATE_REFUSED reason=<name> frame=start ...` | exit 1 before the guest runs: `no-scheduler` (the run has neither `--sched` nor `--gui`), `no-resume-points`, `clock-not-deterministic`, `no-runtime-identity`, or stale-code detection is on |
 | `DIRECTSTATE_LOADED frame=<f> bytes=<n> threads=<n>` | every segment was checked, loaded and saved back to the same bytes, and the guest goes on from that frame |
@@ -2293,8 +2290,9 @@ lists every piece of state, where it is and what happens to it.
 `tests/native/nkstate_selftest.c` (`mingw32-make nkstate-selftest`) saves its synthetic decoder at
 frame 12, plays on to frame 24, loads the state in a fresh process and plays on again: both end in
 the uninterrupted run's state with the same checkpoint stream, a load and a second save chain, and
-each refusal above is named. `display-smoke-run` does the same on the display-smoke guest in the
-full runtime (`generate.py savestate`).
+the `SAVESTATE_` and `LOADSTATE_` refusals it provokes are named. It is built without
+`src/rt/state_direct.c`, so it says nothing about direct states: `display-smoke-direct-state` above
+tests those. `display-smoke-run` does both on the display-smoke guests in the full runtime.
 
 #### Running on a disposable Memory Stick
 
@@ -2311,8 +2309,8 @@ The copy is only used by a command that honours an inherited `SR_MEMSTICK`: the 
 runtime and the launcher route (`nk_launch.c` keeps an explicit `SR_MEMSTICK` instead of
 resolving a stick) do. A command that sets its own stick bypasses the copy, and the wrapper
 then reports `ORIGINAL_CHANGED` after the fact, without restoring anything. `--settings-env`
-names a variable the wrapped command itself reads; no settings-path variable is registered in
-`env_registry.h`, so it redirects settings only for a command that reads the one you name.
+names a variable the wrapped command itself reads. Use `SR_SYSTEM_REGISTRY` for the runtime's
+registry overlay.
 
 ```powershell
 python tools/isolated_run.py --memstick <stick> --work-dir <private-dir> -- <soak or route command>
@@ -2380,23 +2378,17 @@ sample rate keeps its last few frames back, and they are not counted as queued:
 AUDIOSTAT_LEAD: vbl=9300 ch=8 outputs=268 queued=8820 lead_ms=200
 ```
 
-Each host mixer prints the same pair in its own end-of-run or per-window line
-(`AUDIOSTAT_WIN` from the mixing backend, `AUDIOSTAT_HOST` from the per-channel one), so a
-build has whichever its mixer provides plus the runtime's own:
+The SDL3 mixer prints the same pair in its `AUDIOSTAT_HOST` line.
 
 ```text
-AUDIOSTAT_WIN: vbl=927 frames=220500 nonzero=89565 duty=40% pushed_total=622848 queued=4410 lead_ms=12
 AUDIOSTAT_HOST: state=active driver=wasapi pushed=9841152 ... peak_q=22050 queued=4410 lead_ms=100
 ```
 
 `lead_ms` is the number that matters over a long run: a queue that only grows is drift, which
-is audible as lag building over minutes even while nothing is dropped, and once it reaches the
-ring's capacity the push clamps and real guest audio is lost. `queued` is the deepest lead any
-channel carried, not the last reading, and `-1` in either field means the backend had no host
-queue to be ahead of — absence of a measurement, never a zero. Because a
-drift number nobody can parse is the same as no drift number,
-`tools/test_soak_audit.py` reads all three format strings out of their C sources and feeds
-them to the audit's own patterns, so renaming a field in C fails a test instead of a soak.
+is audible as lag building over minutes. `AUDIOSTAT_LEAD` reports the deepest queue sampled
+in the window. `AUDIOSTAT_HOST` reports the deepest current channel queue in `queued` and the
+peak separately in `peak_q`. A value of `-1` in `queued` or `lead_ms` means there was no host
+queue to measure. `tools/test_soak_audit.py` checks both C formats against the audit's patterns.
 `mingw32-make audio-selftest` checks the arithmetic the per-channel mixer publishes it from,
 and the HLE selftest's `test_audio_drift_window_reports_the_pacing_value` covers the window the
 runtime's own line prints.
@@ -2422,11 +2414,11 @@ scan: they are excluded from `presenting` and never counted as a stall.
 | Variable | Description |
 | ---------- | ------------- |
 | `SR_VBLOG=1` | Log vblank events |
-| `SR_FBSNAP=N` | Every N vblanks: legacy guest-VRAM `snap_<n>.ppm` (route evidence) plus present-truthful P6 `build/snapshots/frame_<n>.ppm` (see below) |
-| `SR_FBSNAP_AFTER=V` | Suppress every capture before vblank V (host-side gate only) |
+| `SR_FBSNAP=N` | At presents at least N vblanks apart: legacy guest-VRAM `snap_<n>.ppm` (route evidence) plus present-truthful P6 `build/snapshots/frame_<n>.ppm` (see below) |
+| `SR_FBSNAP_AFTER=V` | Suppress FBSNAP captures before vblank V (host-side gate only) |
 | `SR_FBSNAP_WINDOWS=a-b[,c-d]` | Capture only inside these vblank ranges; names files `frame_v<vcount>.ppm` so windows cannot overwrite each other (legacy `snap_v<vcount>.ppm` still written). Without `SR_FBSNAP` it captures every present inside the windows |
-| `SR_EXIT_AT_VBLANK=V` | Terminate cleanly (status 0) at the **end** of vblank V's tick (see above) |
-| `SR_FBDUMP=N` | At vcount=N publish the presented frame as `present_source.ppm` and exit; status 0 only if a capture was truly published, else 1 |
+| `SR_EXIT_AT_VBLANK=V` | Terminate cleanly (status 0) at the **end** of the first tick at or past V (see above) |
+| `SR_FBDUMP=N` | At the first eligible guest flip at or past VCOUNT N, publish the presented frame as `present_source.ppm` and exit; status 0 only if a capture was truly published, else 1 |
 | `SR_VRAMDUMP=V[,V...]` | Capture the raw 2 MiB guest VRAM image and GE metadata at up to eight unique presented vblanks; pair with `SR_VRAMDUMP_DIR` |
 | `SR_VRAMDUMP_DIR=PATH` | Existing directory for `vram_<vblank>.bin` and `.json` capture files |
 | `SR_GESCENE=F` | Dump GE frame `F`'s scene records (one per PRIM: identity, state, model-space vertices); pair with `SR_GESCENE_DIR` |
@@ -2438,7 +2430,7 @@ scan: they are excluded from `presenting` and never counted as a stall.
 | `SR_VIDEOREC_FFMPEG=PATH` | Absolute path of the FFmpeg a recording uses; default: the first absolute `PATH` entry that holds it |
 | `SR_DEVELOPER_MODE=0\|1` | Developer mode (the launcher exports its setting): `F3`'s profile HUD and the pause menu's VRAM viewer and Profile page |
 | `SR_REDUCE_MOTION=on\|off\|system` | The launcher's Reduce motion choice (it always exports one): `on` makes the pause overlay's transitions cuts, `off` lets them ease, and `system` (the launcher's Automatic), unset or anything else follows Windows' Animation effects as the overlay draws. On Android the launcher sends `on` or `off` for Automatic too, from Remove animations as the game starts |
-| `SR_PAUSE_IN_BACKGROUND=0\|1` | The launcher's Pause in background setting (it always exports one): `1` opens the pause menu once the player has been in another window for 400 ms. Never while the game has an Online or Local play session open (in a room or between two); it opens when that ends if the player is still away. Never in an automated, recorded or hidden-window run, or on Android; default: off |
+| `SR_PAUSE_IN_BACKGROUND=0\|1` | The launcher's Pause in background setting (it always exports one): `1` opens the pause menu once the player has been in another window for 400 ms. Never while the game has an Online or Local play session open (in a room or between two); it waits two seconds after the session ends or the lobby is lost and opens if the player is still away. Never in an automated, recorded or hidden-window run, or on Android; default: off |
 | `SR_NOVBPACE=0\|1` | Vblank pacing mode: unset, empty, or "0" = paced (default); "1" = turbo. Any other value fails closed at startup |
 | `SR_DETERMINISTIC_CLOCK=0\|1` | Guest time as a function of the guest's work, never the host clock (#2037). `1` = on; unset, empty or `0` = off. `1` with `SR_NOVBPACE=0`, or any other value, fails closed at startup |
 | `SR_DETERMINISTIC_SLICE_US=N` | Guest microseconds the deterministic clock charges per scheduler boundary: 1..100000, default 100 |
@@ -2495,7 +2487,7 @@ capture.
 | `SR_GE_TIMING=1` | Opt-in GE completion timing (issue #1296), off by default. A display list that reached its END completes -- finish callback, `sceGeDrawSync`, `sceGeListSync` -- only once guest time passes its cost on one serial GE timeline; the callback is delivered as an interrupt, and the peeks read 2 until it is handled. The cost model in `src/rt/ge.c` is in GE clocks (the bus clock, converted at the emulated bus clock) and every coefficient was measured on a PSP-3000 with `CASE=ge-timing` (PR #1321): per list, command word and PRIM, per vertex by format, per span by width and fill state, texel fetch, CLUT loads and block transfers. Classes the measurement did not cover are charged as the nearest measured class and tagged `UNMEASURED_NEAREST` in the source. Startup prints `GE_TIMING: on, GE time model measured on PSP-3000 ...` |
 | `SR_WAIT_TIMING=1` | Opt in to fitted deadlines for `sceKernelDelayThread` and timed `sceKernelWaitSema` in any mode (#6101). Only `1` enables it. PSP-WAIT-KINDS-001 measured 10 and 500 us at 222 and 333 MHz. A 10 us delay targets 231 and 220 us respectively. Other inputs are estimates. A signal can win until the extended timeout, an unmeasured choice. Time left uses the original limit. Actual dispatch can be later. Other calls and internal waits keep their own deadlines. |
 | `SR_AUDIO_DISABLED=1` | Disable audio output (null backend). `SR_AUDIO_BACKEND=null` (or `none`, `0`, `off`) does the same; `SR_AUDIO_BACKEND=dummy` keeps the device open on SDL's dummy driver. `SR_HEADLESS=1` also selects the null backend unless `SR_AUDIO_BACKEND` is set |
-| `SR_AUDIODUMP=PATH` | Debug only, off by default. Write the device mix (every channel's stream after the master gain, as SDL is about to submit it) to a 16-bit PCM WAV at the device's own rate and channel count. The header is patched once per second of audio data and at close, and a stats line (`AUDIODUMP: ... frames= silent_frames= clipped_samples= peak= dropped_frames=`) is printed there. `dropped_frames` counts the frames the dump was offered but did not write, whether past its size limit, after a changed device format, or after a failed write; the first refusal prints one line. The file is closed at a normal exit and at `SR_EXIT_AT_VBLANK`, with or without `SR_AUDIOSTAT`; a runtime that is killed, crashes, or ends on another path that skips `atexit` (`sceKernelExitGame`, the watchdog, a route failure) keeps the last once-a-second patch, so up to a second at the end lies past the header's length. It runs on SDL's audio thread and does file I/O there, so it changes host pacing; never compare timing with it on. Audit the file for silence, clipping, gaps and sample rate |
+| `SR_AUDIODUMP=PATH` | Debug only, off by default. Write the device mix (every channel's stream after the master gain, as SDL is about to submit it) to a 16-bit PCM WAV at the device's own rate and channel count. The header is patched once per second of audio data and at close, and a stats line (`AUDIODUMP: ... frames= silent_frames= clipped_samples= peak= dropped_frames=`) is printed there. `dropped_frames` counts the frames the dump was offered but did not write, whether past its size limit, after a changed device format, or after a failed write; the first refusal prints one line. The file is closed at a normal exit and by `sr_run_end` (including `SR_EXIT_AT_VBLANK`, watchdog exits and route failures), with or without `SR_AUDIOSTAT`; a runtime that is killed, crashes, or ends on another path that skips both finalizers keeps the last once-a-second patch, so up to a second at the end lies past the header's length. It runs on SDL's audio thread and does file I/O there, so it changes host pacing; never compare timing with it on. Audit the file for silence, clipping, gaps and sample rate |
 | `SR_HEAP_BASE=HEX` | Override heap base address |
 | `SR_PARTITION_TOP=HEX` | Override partition top |
 | `SR_CALLCOUNT=1` | Enable call counting |
@@ -2546,22 +2538,22 @@ voice sting. Both are methodology lessons, not game-specific behavior:
 Do not change the renderer's `((clut_fmt >> 16) & 0x1f) << 4` start calculation based on the old
 scan-note hypothesis. PPSSPP's
 [`getClutIndexStartPos`](https://github.com/hrydgard/ppsspp/blob/f0baf3ade7bcb6c86f0835962b36eb4e51559d8f/GPU/GPUState.h)
-uses the identical expression: the start field selects a 16-byte unit, not an individual
-palette entry. Both renderers share this decode path. A palette bug still needs draw-level
+uses the same expression. The start field counts groups of 16 palette entries.
+Both renderers share this decode path. A palette bug still needs draw-level
 evidence, but `<< 4` itself is not one.
 
 ## Memory Watch System
 
-The debug framework supports watching specific memory address ranges. When `SR_DBG_MEM` is enabled, any read/write to a watched address is logged.
+A memory watch logs matching stores through the instrumented write helpers, even with the
+memory debug bit clear. It does not trace reads.
 
 ### Startup Instruction Trace Window
 
-`SR_TRACE_PC=<low>:<high>` limits the instruction trace to the inclusive guest-PC range. The runtime
-arms this window during initialization, so it can capture startup code before the first vblank; later
-vblank markers place records on the frame timeline. Use a trace-enabled build or the manager's
-instruction-trace option to open the underlying instruction trace. Set `SR_TRACE=<path>` to choose
-the window output file and `SR_TRACE_LIMIT=<count>` to stop recording after a bounded number of
-records.
+Build with `TRACE=1`. Set `SR_TRACE_PC=<low>:<high>` for an inclusive guest-PC window. To arm it
+before the first guest instruction, give the driver an output trace path instead of `none`.
+The window writes to a separate file (`SR_TRACE=<path>`, default `logs/trace_window.txt`).
+Vblank markers place records on the frame timeline. Set `SR_TRACE_LIMIT=<count>` to bound the
+number of records.
 
 ### Range Watch Without Code Changes
 
@@ -2678,7 +2670,7 @@ $env:SR_VALUE_WATCH_0 = '0x440b4000,PANEL_X0'
 Matches are reported as `MEM_VALUE_WATCH[...]` with the destination address, value, and guest PC.
 Address and value watches share the 16-entry watch table. Value watches are diagnostics only and
 do not change guest memory or execution. Configuring a watch explicitly enables its focused log;
-`SR_DEBUG=MEM` is not also required.
+`SR_DEBUG=0x01` is not also required.
 
 For a bounded register snapshot at one exact writer, add
 `SR_WATCH_CONTEXT_PC=0x<guest-pc>`. `SR_WATCH_CONTEXT_LIMIT` defaults to one and may be set from
@@ -2743,7 +2735,7 @@ they cannot show what ran after it. The private triage tooling reports those as 
 a refusal; that grouping is not part of this repository.
 
 The event ring keeps only the newest events. A thread that blocked minutes ago, while other
-threads kept producing GE or audio events, has fallen out of it. So every schema 6 bundle, the
+threads kept producing GE or audio events, has fallen out of it. So every bundle since schema 6, the
 provisional `running` ones included, also has a `threads` block: one entry per guest thread
 that exists when the bundle is written (deleted threads are left out, at most 128). It is the
 state at the cut. It needs no event class of its own and costs nothing until a bundle is
@@ -3019,13 +3011,13 @@ unsupported import, the watchdog).
 
 ## Crash Reporter
 
-When the program crashes (access violation, etc.), the crash reporter dumps:
+On Windows x64 the exception reporter dumps the following information.
 
 1. **Exception info** — Exception code and host address
 2. **Fault address** — Mapped to guest address if in arena
 3. **Memory watches** — Shows if fault address is in a watched range
-4. **Host registers** — Full x64 register state (RIP, RSP, RAX, etc.)
-5. **Guest registers** — Full PSP CpuState (PC, SP, RA, all GPRs, HI/LO, FCR31)
+4. **Host registers** — RIP and the x64 general-purpose registers
+5. **Guest registers** — PC, SP, RA, r4–r28, r30, HI/LO and FCR31 when a CPU state is available
 6. **Guest symbols** — `PC symbol:` and `RA symbol:` lines, only in a build with a symbol map
    ([below](#naming-generated-functions-from-a-symbol-map))
 7. **Lost graphics** — how often the graphics device was lost in this run, with the step that saw the
@@ -3263,23 +3255,8 @@ private files and out of the repository.
 
 ## Debug Output Format
 
-All debug output goes to stderr with consistent formatting:
-
-```text
-CATEGORY: key=value key=value ...
-```
-
-Examples:
-
-```text
-MEM_R: addr=0x0830b000 val=0x12345678 pc=0x00222a00
-HLE: nid=0x00000001(sceDisplaySetFrameBuf) pc=0x00222b00
-SCHED: create_thread uid=0x111 entry=0x00222a00 pri=32 stack=0x2000
-GE: list_submit addr=0x04000000 stall=0x00000000
-INPUT: buttons=0x00000000
-FS: Open(./sce_lbn0x0e0f) -> 0x00000000
-VIDEO: present fb=0x04000000 fmt=3 stride=512
-```
+Each diagnostic has its own format. On stderr, look for `HLE: calling` with `SR_HLELOG` and
+`create thread #` with `SR_THLOG`. `SR_NIDLOG` writes the call sequence to `nidseq_mine.txt`.
 
 ## In-Game Performance Overlay (HUD)
 
@@ -3287,18 +3264,18 @@ The Vulkan runtime (`src/rt/gpu_sdl3vk/`) includes an opt-in in-game performance
 
 - **Startup Switch**: Launch with `SR_HUD=1` to have the overlay enabled at startup.
 - **Runtime Toggle**: Press `F3` while the game window is focused to toggle the overlay on or off; in developer mode
-  it steps through the profile HUD as well (below). (`F1`, like `Esc` and the controller's Guide button, pauses the game; see [Clocks](ARCHITECTURE.md#clocks).)
+  it steps through the profile HUD as well (below). (`F1`, like `Esc` and the controller's Guide button, opens the menu without pausing in an Online or Local play room. See [Clocks](ARCHITECTURE.md#clocks).)
 - **Telemetry Displayed**:
-  - **Game FPS**: New game frames per second. A new frame is a present whose guest framebuffer differs from the
-    previous present's, the flip that `tools/perf_attribution.py` counts. This is the frame rate a player sees.
+  - **Game FPS**: New game frames per second. A changed framebuffer address or a redraw of the same
+    tracked VRAM buffer counts. `tools/perf_attribution.py` counts address changes alone.
   - **Per frame**: The mean number of VBlanks between new frames. 2.0 is a game built for 30 frames per second running
     on time, and 1.0 is a 60-frame game on time. Hot Shots Tennis waits for two VBlanks per frame, so it is a
     30-frame game, and 3.0 means it is running at two-thirds of its own rate.
   - **Presents**: Frames handed to the window per second, re-presents of the same finished frame included. Some games
     set the same buffer twice per frame (once immediately and once for the next frame), so this can be about twice
     the game's frame rate. It used to be the overlay's "FPS" line.
-  - **VBlank Rate**: Cadence of the scheduler's VBlank ticks in Hertz.
-  - **Audio Status**: Whether the host audio stream is actively producing output (`Active` vs. `Inactive`).
+  - **VBlank**: Cadence of the scheduler's VBlank ticks in Hertz.
+  - **Audio**: The host stream's status (`Active`, `Inactive` or `Unknown`).
   - **Queue** (`SR_LOW_LATENCY` set, or the Low latency option on): the mean number of finished frames waiting for the
     display over the last 60 presents, each about 17 ms of delay. `Unavailable` means the graphics driver cannot tell
     when a frame is shown, and `VSync off` means frames never wait in line.
@@ -3315,19 +3292,19 @@ The Vulkan runtime (`src/rt/gpu_sdl3vk/`) includes an opt-in in-game performance
     VBLANKs for three such windows in a row, a red `60 FPS logic: <n>/60 - SLOWED` line appears, also with the HUD off: then as a chip under
     Ace Mode's speed readout when the in-game UI is up, or in a box of its own at the top left without it
     ([ENHANCEMENT_CONTRACT.md section 9.5](ENHANCEMENT_CONTRACT.md#95-update-boundary-gating-counts-logic-updates)).
-- **Timing and Performance Guarantees**:
+- **Timing and performance**
   - Reuses the low-overhead counters already tracked by `SR_PERF`; no parallel measurement system or polling thread is introduced.
-  - When disabled, the presenter's overhead is a single branch check (`if (s_hud_enabled && ...)`), executing zero extra Vulkan commands and performing zero extra GPU work.
+  - The slowdown notice can still draw with the HUD off.
   - The update count is published continuously, also while the HUD is off, so it is current the moment F3 opens:
     with an active timing package that has an update boundary, every update start costs one comparison, one
     increment and one atomic 64-bit store on the guest thread, F3 on or off. Its share of a real game frame is
     unmeasured. Without such a package an update start publishes nothing.
-  - When enabled, host-side drawing renders text onto an SDL3 surface after the guest frame is composed and copies it directly into the swapchain staging buffer, guaranteeing zero impact on guest-visible timing or emulation clocks.
-  - Snapshot captures (`SR_FBSNAP` / visual evidence capture) capture the pristine guest framebuffer before the presentation blit, keeping automated tests and snapshots free of HUD artifacts.
+  - The presenter draws the text on an SDL3 surface and stages it for the swapchain. This costs host time.
+  - `SR_FBSNAP` captures the presentation source before the HUD is drawn.
 
 ### Developer mode: profile HUD, VRAM viewer and Profile page
 
-In the launcher, developer mode opens the developer log (`F12`), whose LAYOUT INSPECTOR button turns on Clay's
+In the launcher, developer mode opens the developer log (`F12`), whose `Layout inspector: Off` button turns on Clay's
 layout inspector for every launcher screen: a panel down the right of the window lists the layout's elements, with
 each one's id, sizing and position, and outlines the one under the pointer. It is the place to look when a screen
 lays out wrong; Clay's layout errors are in the developer log itself (`ui` lines).
@@ -3342,7 +3319,7 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
   `PERF_ATTRIB` lines: frame rate, the cpu, GE wait, present and idle split of wall time, AOT and interpreter
   residency and transitions, scheduler residency, GE CPU time and GPU draws, Vulkan submit, wait, pipeline and
   readback time, audio underruns, the hottest AOT-to-interpreter PC of the run, and one bar per second. It reads
-  the same counters as `SR_PERF` (`src/rt/perf.h`); it adds none. A window smaller than 560 x 232 pixels shows the
+  the same counters as `SR_PERF` (`src/rt/perf.h`); it adds none. A window smaller than 560 x 254 pixels shows the
   HUD instead.
 - **VRAM viewer.** The pause menu's `VRAM viewer` shows the displayed framebuffer, the GE's draw framebuffer and
   depth buffer, or the texture the last draw bound, as the GE state names them while the game is paused. Left and
@@ -3388,7 +3365,7 @@ What a game may still miss, and why:
 | --- | --- |
 | Thread events, redirected standard output, remote control callbacks, power requests | An event or a device state that the runtime doesn't have |
 | When the clock was last set or reset | A history. A made-up date would mislead the game |
-| Deleting registry entries | Rules for writes to the PSP's settings |
+| Deleting a registry key (`sceRegRemoveKey`) | Rules for writes to the PSP's settings |
 | Microphone, camera, GPS, infrared and other USB devices | A device. A call must not claim that one is running |
 | Screenshot and sign-in windows | A window of our own. Only the size checks of `utility/dialog/sizes.expected` answer |
 | A list's saved registers (`sceGeGetStack`) | The PSP's full register frame |
@@ -3402,8 +3379,8 @@ What a game may still miss, and why:
   names the `src/rt/hle_<subsystem>.c` file that defines it. Check its argument reads against the function's public signature:
   a handler never reads past it ([Current execution contract](ARCHITECTURE.md#current-execution-contract)).
 - **Run one native self-test the way CI does.** `mingw32-make GAME_NAME=ci BUILD_DIR=build/windows-runtime CC=gcc
-  hle-thread-selftest` (on Linux `make CC=gcc hle-thread-selftest`; likewise `psmf-media-selftest`). Each prints a `<name>: N checks, M failures` summary; there is
-  no per-test filter, so run the whole target.
+  hle-thread-selftest` (on Linux `make CC=gcc hle-thread-selftest`, likewise `psmf-media-selftest`). Both report
+  checks and failures. The media test also reports skips. Run the whole target.
 - **Check a renamed save in a backup.** Build `player-state-test-bin` and `hle-thread-selftest-build`.
   Run `build/test_player_state --renamed-save-backup build/headless/hle_thread_selftest.exe` on Linux
   with `BUILD_DIR=build/headless`. On Windows use `build/test_player_state.exe` and the HLE executable
@@ -3589,7 +3566,7 @@ program's file is left as it was. FFmpeg runs with `-n` for the same reason. An 
 video and audio (`audio.wav` ends with the last video frame) and the recording is `FAIL`; an encoder
 that stops taking frames stops both the same way. Any write that fails is `FAIL` too.
 
-FFmpeg is the user's own local tool: Nakagawa never ships, downloads or bundles it. The recorder
+The FFmpeg executable is the user's own local tool: Nakagawa never ships, downloads or bundles it. The recorder
 starts the FFmpeg it finds in an absolute `PATH` entry, or the one `SR_VIDEOREC_FFMPEG` names, without
 a shell, and only when `SR_VIDEOREC_DIR` is set.
 
@@ -3609,9 +3586,9 @@ made from one ([presentation media](../AGENTS.md#5-private-and-public-boundaries
 
 ### Black screen
 
-1. Set `SR_DEBUG=0x0D` (MEM + SCHED + GE) to trace boot sequence
+1. Set `SR_THLOG=1` and `SR_HLELOG=1` to trace thread creation and imports during boot
 2. Check for HLE calls that halt: look for `HLE:` lines followed by process exit
-3. Verify thread scheduling: look for `SCHED:` lines showing thread creation
+3. Look for `create thread #` lines to check which threads the game creates
 4. If the game keeps flipping frames that show nothing, look for `BOOT_EVENT phase=stalled
    observation=dark_picture` lines. Every 300 vblanks a presented frame is probed; it counts as dark when
    no colour byte is above 8, the lowest non-zero step of a 5-bit PSP channel (`src/rt/fbcap.h`). The line
@@ -3648,13 +3625,13 @@ made from one ([presentation media](../AGENTS.md#5-private-and-public-boundaries
 ### Crash on startup
 
 1. Check crash report for guest PC — this shows where execution stopped
-2. Look for `MEM_R` or `MEM_W` lines just before the crash
+2. Check any `MEM_WATCH` or `MEM_VALUE_WATCH` lines for stores just before the crash
 3. If address is out of range, the game may need additional memory regions
 
 ### Performance issues
 
-1. Avoid `SR_DEBUG=0xFF` in production — causes massive stderr output
-2. Use specific categories: `SR_DEBUG=0x02` for HLE tracing only
+1. Leave the scheduler bit clear unless you want the guest profiler
+2. Use `SR_HLELOG=1` to log HLE calls
 3. Set `SR_WATCHDOG_EXIT=N` to abort after N vblanks without a newly presented frame; the firing is a NO-NEW-FLIP observation, so classify it with the display counters, thread dump, and MPEG/PSMF activity the watchdog prints, not the threshold alone
 4. Check how the picture is drawn: before `window_ready`, the runtime writes one
    `BOOT_EVENT phase=render_path presenter=<vulkan|gdi> ge=<gpu|software> fallback=<none|gdi_presenter|software_ge|vulkan_cpu>`
@@ -3694,7 +3671,7 @@ made from one ([presentation media](../AGENTS.md#5-private-and-public-boundaries
    (`nk_render_fallback_event_format` in `src/core/nk_shared_helpers.c`; the names are `stencil`, `color_test`,
    `logic_op`, `write_mask`, `ram_fb`, `wide_stride`, `mips`, `line`, `point`, `texture`; no state gives `logic_op`
    since #3285, `write_mask` since #3294 and `mips` since #6074, as the shader does all three). The native player names those
-   effects on the game's page ("Partly drawn in software"); Hide hides them for that game and those effects for
+   effects on the game's page ("Some drawing uses software."); Hide hides them for that game and those effects for
    the rest of its session. With `SR_GPU_STATS=1` each accepted present that handed anything to the software
    rasterizer also prints `GEGPU_FALLBACK present gpu=<n> <name>=<software primitives>/<readbacks>...` for the
    reasons it had, the figures the rule is checked against; a present that handed nothing prints nothing. When

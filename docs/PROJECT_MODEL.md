@@ -11,7 +11,7 @@ and the projects around it.
 ## Product 1 — Hot Shots Tennis recompilation
 
 **Purpose:** translate and run the supported PSP release of *Hot Shots Tennis: Get a Grip* on a
-Windows host through independently maintained code generation and runtime compatibility layers.
+Windows host through the project's code generator and runtime.
 
 **Current repository owner:** the HST manager, HST build profile, title-specific module layout,
 accepted input routes, and compatibility fixes.
@@ -35,7 +35,7 @@ It is evidence-driven and exists to understand and maintain the title. It lives 
 repository, [Jstar269/hst-decomp](https://github.com/Jstar269/hst-decomp), public since 2026-10-17 by maintainer
 decision: that repository's publish filter keeps out Sony SDK reconstructions, game data, keys and compilers, and
 its matching sources carry their own licensing there. Its sources are never copied or translated into this
-repository; only the interoperability facts and independently implemented fixes described below cross over.
+repository. Only the interoperability facts and project-authored fixes described below cross over.
 
 Product 2 may consume private analysis aids such as function maps, decompiler output, local symbols,
 and comparison notes, but those materials are not automatically suitable for the Product 1 public
@@ -50,7 +50,7 @@ private-derived patches:
 - function/address metadata with provenance;
 - private decompilation context bundles;
 - reproducible local comparison scripts;
-- explicit handoffs from a private finding to an independently implemented compatibility change;
+- explicit handoffs from a private finding to a project-authored compatibility change;
 - tests demonstrating behavior without embedding retail bytes.
 
 ## Product 3 — General PSP recompiler/decompiler toolkit
@@ -100,16 +100,14 @@ The project intends to:
   rendering and recovery are each reported, and a stage that was not proven reads `NOT_RUN`, `BLOCKED` or `SKIP`.
   Retail titles stay local-only: a run on a user's own game is recorded outside the public tree, and only a
   public-safe summary is published;
-- deliver one-click play from a PSP ISO the user owns, without the developer toolchain, within the lawful-input
-  and fail-closed rules;
 - move more of the runtime from high-level emulation to low-level emulation, measured against a physical PSP;
-- take the Linux and Android player builds, which are Experimental in v0.1.0, to full support ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306),
-  [#360](https://github.com/Jstar269/nakagawa-recomp/issues/360); see [LINUX_DEVELOPMENT.md](LINUX_DEVELOPMENT.md) and
-  [ANDROID_DEVELOPMENT.md](ANDROID_DEVELOPMENT.md)) and bring the player to macOS
+- check the Experimental [Linux archive](LINUX_DEVELOPMENT.md) on a desktop and Steam Deck
+  ([#6166](https://github.com/Jstar269/nakagawa-recomp/issues/6166)), extend [Android support](ANDROID_DEVELOPMENT.md)
+  ([#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)) and bring the player to macOS
   ([#329](https://github.com/Jstar269/nakagawa-recomp/issues/329)).
 
-It does not intend to bundle games, firmware, console-unique or user keys, or proprietary PSP fonts (the player ships
-open-licensed UI fonts in `assets/fonts/ui/`), to download game data, or to help users obtain
+It does not intend to bundle retail games, firmware, console-unique or user keys, or proprietary PSP fonts (the
+player ships open-licensed UI fonts in `assets/fonts/ui/`), to download game data, or to help users obtain
 games they do not own. Live priorities are the open [GitHub issues](https://github.com/Jstar269/nakagawa-recomp/issues).
 
 ## Dependency direction
@@ -165,9 +163,9 @@ A public source candidate should include only material that has passed all appli
 
 The repository ships source code, documentation and the notices listed in
 [`NOTICE.md`](../NOTICE.md). It does not ship game executables, game assets,
-firmware files, keys bound to a console or a user, or private traces; its only
-key material is the public game-decryption tables PPSSPP also ships
-(`src/core/nk_psp_builtin_keys.c`). The user supplies the game
+firmware files, keys bound to a console or a user, or private traces. It includes
+[public decryption tables](../CREDITS.md) for games and the updater font importer,
+and [public keys for checking updates](RELEASE_SIGNING.md). The user supplies the game
 files. [Game decryption](SETUP.md#encrypted-executables) is built to refuse PSP system software.
 PPSSPP 2.0 can run firmware its user installs. Nakagawa currently only
 [imports fonts from the user's own updater](SETUP.md#your-own-firmware). This section is not
@@ -200,8 +198,9 @@ The active topology is:
   without the former development history as ordinary ancestry;
 - private Product 2 material and private evidence stay outside the public source
   history;
-- any binary release is built from a tagged public-source candidate plus user-supplied private
-  inputs, with its exact SBOM/notices/corresponding source archived alongside it.
+- [release packages](PREVIEW_RELEASE.md#what-this-release-contains) are built from the tagged public source, and the
+  matching source, notices and software bills of materials are kept with them.
+  Players supply their games after installation.
 
 Do not reconnect private/pre-sanitization ancestry or otherwise change this
 topology without a documented threat model, provenance review, migration plan,
@@ -209,11 +208,11 @@ and explicit maintainer authorization.
 
 ## What Nakagawa is, and what it isn't
 
-Nakagawa Recomp is a tool you run on your own computer. It turns the program on a PSP disc you own into a native
-Windows program. It doesn't include any game.
+Nakagawa Recomp turns a PSP game you own into a native program on your computer.
+See [Platform support](PLATFORMS.md#support-tiers) for the available builds. It doesn't include any retail game.
 
-- **No game data in this repository.** There are no game files, no code generated from a game, no keys tied to a
-  console, no PSP firmware and none of the PSP's system fonts. The only keys here come from the public
+- **No game data in this repository.** There are no retail game files, no code generated from a retail game, no keys tied to a
+  console, no PSP firmware and none of the PSP's system fonts. The built-in PSP keys come from the public
   decryption tables PPSSPP also ships ([credits](../CREDITS.md)). The Experimental
   [font importer](SETUP.md#your-own-firmware) runs only when you ask. Running firmware is still planned
   ([#4143](https://github.com/Jstar269/nakagawa-recomp/issues/4143)).
@@ -250,7 +249,7 @@ maintainer didn't want it lost. Nakagawa is about preserving games like it and k
 [PPSSPP](https://github.com/hrydgard/ppsspp) is a great emulator, and Nakagawa owes it a lot: parts of Nakagawa are
 adapted from or modeled on its code ([credits](../CREDITS.md)). Nakagawa takes a different route:
 
-- **A native Windows program per game.** The game's code is translated once, before you play, so a package can
+- **A native program per game.** The game's code is translated once, before you play, so a package can
   change the game's own code when it is built.
 - **60 FPS game logic.** Ace, an opt-in mode, adds a package that targets one update per guest VBLANK for the game's own
   logic ("60", nominally; about 59.94 updates per second against about 29.97 stock) and adjusts selected timing
@@ -283,10 +282,10 @@ Nakagawa is a work in progress with one playable retail game.
 ## How it differs
 
 Nakagawa Recomp is a static recompiler for the PlayStation Portable. It translates a game's MIPS code into C once,
-before you play, and compiles it into a native Windows program. Like an emulator, its runtime re-creates the PSP's
+before you play, and compiles it into a native program. Like an emulator, its runtime re-creates the PSP's
 system software, graphics and sound, and a small interpreter runs valid code that wasn't translated, inside code the
-analyzer found. You supply the
-game from your own disc: Nakagawa includes no games, game data, firmware or system fonts.
+analyzer found. You supply the game from your own disc. Nakagawa includes two showcase demos, but no retail
+game data, firmware or Sony system fonts.
 
 | Approach | How the game runs | Which games | What you get |
 | :--- | :--- | :--- | :--- |
@@ -301,15 +300,15 @@ game from your own disc: Nakagawa includes no games, game data, firmware or syst
 Nakagawa translates the game's machine code into C ahead of time and compiles it together with a runtime that stands
 in for the PSP's system software, graphics and sound. The player is written in C with SDL3 and Vulkan.
 
-- Every game starts in **Authentic**. **Enhanced** offers options
-  such as texture filtering, Smooth motion (for games that run at 30 FPS), Widescreen (for 3D
-  scenes) and sharper enlarging with AMD FSR 1, and each one can be turned off.
+- The library defaults to **Authentic**. You can change the mode for the library or one game.
+  **Enhanced** offers options such as texture filtering, Smooth motion (for games that run at 30 FPS), Widescreen
+  (for 3D scenes) and sharper enlarging with AMD FSR 1, and each one can be turned off.
 - When a game needs something Nakagawa doesn't support, it usually stops and names the missing piece, but not
   always: some games end without naming a cause, and some keep running on a black screen.
-- No games, firmware or Sony system fonts ship here, and no game data is ever downloaded. Games show the project's
-  own open fonts ([#313](https://github.com/Jstar269/nakagawa-recomp/issues/313)) unless you import the fonts from
-  your own PSP in Settings > **PSP FONTS** (from a source checkout, `python tools/nk_cli.py fonts import <folder>`
-  also works; [how to copy them](SETUP.md#copying-the-fonts-from-your-psp)).
+- Two showcase demos ship here, but no retail games, firmware or Sony system fonts, and no game data is ever downloaded. Games show the project's
+  own open fonts ([#313](https://github.com/Jstar269/nakagawa-recomp/issues/313)) unless you import fonts from
+  [your own updater](SETUP.md#your-own-firmware) or [your PSP](SETUP.md#copying-the-fonts-from-your-psp).
+  From a source checkout, `python tools/nk_cli.py fonts import <folder>` imports a folder of fonts.
 - The player works offline, and every connection it can make is opt-in and off by default.
   [Network use](SETUP.md#network-use) lists each connection, the host it reaches and when.
 

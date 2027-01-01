@@ -51,7 +51,7 @@ Every observation carries validated `run_id` (hex, from `NAKAGAWA_PSP_META`), `a
 
 ## Stack/memory probe safety (Stage 7)
 
-Orientation/control case `CT-D00` (thid 0 vs explicit current UID) executes before content probing where design requires it. No assumption that `info.stack` is low base; orientation remains `HARDWARE_UNKNOWN` until measured. Stack window uses checked arithmetic: `if offset > size -> reject; if length > size - offset -> reject; then form address` – no overflowing pointer formed then checked. If `stackSize` unavailable, probe is `NOT_MEASURABLE_WITH_CURRENT_HARNESS` (`out6/out7 = 0xffffffff / 0`) and no out-of-allocation read occurs. `STACK_PROBE_MAX_BYTES = 64`.
+Orientation/control case `CT-D00` (thid 0 vs explicit current UID) executes before content probing where design requires it. No assumption that `info.stack` is low base; orientation remains `HARDWARE_UNKNOWN` until measured. Stack window uses checked arithmetic: `if offset > size -> reject; if length > size - offset -> reject; then form address` – no overflowing pointer formed then checked. If `stackSize` unavailable, probe is `NOT_MEASURABLE_WITH_CURRENT_HARNESS` (`out6` holds the reported stack address, `out7` is `0xffffffff`) and no out-of-allocation read occurs. `STACK_PROBE_BYTES = 64`.
 
 ## StartThread argument copy (Stage 8)
 
@@ -63,7 +63,7 @@ Deterministic synchronization via `sceKernelWaitThreadEnd` (not `sceKernelDelayT
 
 ## Assembly (Stage 10)
 
-`thread_shim.S` is minimal earliest-entry trampoline: `sp` captured before frame, `a0-a3 t0-t3 gp sp ra hi/lo` stored before C prologue modifies them, explicit `%hi/%lo` via `lui/ori` for relocation safety (PSPSDK convention), no pseudo-instructions before capture except documented `$at` usage, `$t8/$t9` unavoidable temporaries (`t0/t1` overwritten only after storage). C side has `_Static_assert` for all `ThreadEntrySnapshot` offsets. No claim of `PIC_SAFE`/`ABI_PROVEN`/`COMPILES` without `PSPDEV_BUILD` inspection of assembler output, relocations, symbol transfer, snapshot offsets.
+`thread_shim.S` starts with `move $t8, $sp` before allocating a frame. It forms the address of `g_thread_snapshot` with `lui`/`ori` and `%hi`/`%lo`, saves `a0-a3 t0-t3 gp sp ra`, then reads `hi/lo` into `$t0/$t1`. `thread_shim.h` checks the `ThreadEntrySnapshot` offsets with `_Static_assert`. The emitted instructions and relocations still need PSPDEV build inspection.
 
 ## Option UID cases (Stage 11)
 
@@ -77,15 +77,14 @@ Requires PSPDEV/PSPSDK (`psp-config --pspsdk-path`). No private inputs, no retai
 # All gating cases in one binary (convenient for parser tests):
 make -C tests/fixtures/psp_threading_oracle
 # Or one phase per launch (canonical 5-launch minimum):
-make -C tests/fixtures/psp_threading_oracle clean
-make -C tests/fixtures/psp_threading_oracle CASE=ct-attr EBOOT.PBP
-make -C tests/fixtures/psp_threading_oracle CASE=ct-prio-opt EBOOT.PBP
-make -C tests/fixtures/psp_threading_oracle CASE=st-args EBOOT.PBP
-make -C tests/fixtures/psp_threading_oracle CASE=st-life-ret EBOOT.PBP
-make -C tests/fixtures/psp_threading_oracle CASE=st-sched EBOOT.PBP
+make -C tests/fixtures/psp_threading_oracle CASE=ct-attr BUILD_DIR=build/ct-attr EBOOT.PBP
+make -C tests/fixtures/psp_threading_oracle CASE=ct-prio-opt BUILD_DIR=build/ct-prio-opt EBOOT.PBP
+make -C tests/fixtures/psp_threading_oracle CASE=st-args BUILD_DIR=build/st-args EBOOT.PBP
+make -C tests/fixtures/psp_threading_oracle CASE=st-life-ret BUILD_DIR=build/st-life-ret EBOOT.PBP
+make -C tests/fixtures/psp_threading_oracle CASE=st-sched BUILD_DIR=build/st-sched EBOOT.PBP
 ```
 
-Artifacts are under `tests/fixtures/psp_threading_oracle/build/` (`EBOOT.PBP`, `*.prx`), ignored and source-owned. Record the built PRX SHA-256 and `git rev-parse HEAD` for any capture.
+Use a separate `BUILD_DIR` for each phase so changing `CASE` cannot reuse the previous phase's objects. Artifacts are under `tests/fixtures/psp_threading_oracle/build/` (`EBOOT.PBP`, `*.prx`), ignored and source-owned. Record the built PRX SHA-256 and `git rev-parse HEAD` for any capture.
 
 If `psp-config` is absent the host parser/tests still run; report `PSP BUILD = NOT RUN` with the toolchain reason.
 
@@ -93,11 +92,11 @@ If `psp-config` is absent the host parser/tests still run; report `PSP BUILD = N
 
 - **CreateThread attributes** (`CT-A*`): return code, created UID, status/wait type via `sceKernelReferThreadStatus`, `effective_attr` (not fabricated). Values: `VFPU`, `USER`, `USBWLAN`, `VSH`, `SCRATCH_SRAM`, `NO_FILLSTACK` etc. Each discriminator has `CT-A01` control.
 - **Priority/stack** (`CT-B*`): bounded priority edges, stack size probes.
-- **Option structure** (`CT-C*`): `NULL`, `size=4`, `size=8+USER(2)`, invalid `7`, `KERNEL(1)`, genuine block UID – all gating.
+- **Option structure** (`CT-C*`): `NULL`, `size=4`, `size=8+USER(2)`, and invalid `7` are gating. `KERNEL(1)` and the genuine block UID require `PSP_THREADING_FULL=1`.
 - **Stack initialization**: `CT-D00` orientation via `ReferThreadStatus(0)` vs explicit current UID; bounded 64-byte window with checked arithmetic.
 - **StartThread argument copy** (`ST-SA*`): synthetic patterns (16B, 64B), zero-size never dereferenced, raw checksums preserved.
 - **Register snapshot**: `thread_shim.S` earliest capture, canary `0xA5A5A5A5`.
-- **Lifecycle/scheduling** (`ST-SL*`/`ST-SR*`/`ST-SP*`): dormant/active/exited restart, return sanitization (`0x77` vs `0x800201ac` vs `0x80000000`), phase-state scheduling (`PHASE` before/after, `ENTRY_COUNT` auxiliary, `mfhi/mflo` before GPR stores).
+- **Lifecycle/scheduling** (`ST-SL*`/`ST-SR*`/`ST-SP*`): dormant/active/exited restart, return sanitization (`0x77` vs `0x800201ac` vs `0x80000000`), phase-state scheduling (`PHASE` before/after, `ENTRY_COUNT` auxiliary, `mfhi/mflo` after GPR stores).
 
 Every malformed/invalid input is isolated in its own record and never terminates the whole campaign.
 
@@ -115,9 +114,9 @@ All reads/writes bounded and checked, every created thread/block cleaned up wher
 
 1. Ensure PSPDEV is installed and `psp-config` works (`PSPDEV_BUILD = NOT RUN` otherwise).
 2. Acquire global hardware lock (per `docs/HARDWARE_ORACLE.md`).
-3. Build the desired phase: `make -C tests/fixtures/psp_threading_oracle CASE=ct-attr EBOOT.PBP`.
-4. Launch via PSPLink and capture with `tools/psp_oracle/run_psplink.py` plus provenance flags; runner constructs `HardwareCaptureContext` binding `raw_capture_sha256`.
-5. Analyze with `python tools/psp_threading_oracle/analyzer.py capture-1.txt ...`. The CLI labels inputs `UNVERIFIED_CAPTURE` by default (or `SYNTHETIC_TEST_ONLY` for placeholder metadata), prints each input basename and the SHA-256 of its original bytes, and returns nonzero for missing required cases or variable observations. The CLI does not accept evidence-context flags or promote captures to `HARDWARE_MEASURED`; a trusted caller must use the Python API with an explicit `HardwareCaptureContext`.
+3. Build the desired phase: `make -C tests/fixtures/psp_threading_oracle CASE=ct-attr BUILD_DIR=build/ct-attr EBOOT.PBP`.
+4. Keep the exact capture bytes. The PSPLink runner does not construct a threading `HardwareCaptureContext`.
+5. Analyze with `python tools/psp_threading_oracle/analyzer.py capture-1.txt ...`. The CLI labels inputs `UNVERIFIED_CAPTURE`, including inputs with placeholder metadata, prints each input basename and the SHA-256 of its original bytes, and returns nonzero for missing required cases or variable observations. The CLI does not accept evidence-context flags or promote captures to `HARDWARE_MEASURED`; a trusted caller must use the Python API with an explicit `HardwareCaptureContext`.
 6. Repeat for all 5 phases (10-launch repeat target); retain every capture, report stability. Until execution, results remain `NOT RUN` and no `HARDWARE_MEASURED` label is valid.
 
 `REGISTER_CAPTURE_BUILD_VALIDATION = REQUIRED_BEFORE_HARDWARE`.

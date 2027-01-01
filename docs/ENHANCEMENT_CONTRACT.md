@@ -11,7 +11,7 @@ Nakagawa Recomp's primary architectural foundation is verifiable, measurable, an
 To prevent runtime contamination, title-specific regressions, and untracked behavior:
 
 1. **Authentic mode is authoritative:** All canonical correctness suites, hardware-oracle measurements, public acceptance tests, and private fidelity routes execute strictly with all host enhancements disabled.
-2. **Untouched baseline:** In authentic mode, the runtime and recompiled code execute with zero enhancement overhead, zero mutation of guest state, and zero host presentation deviations apart from the render notice (section 10.24), a host-window fact shown only when the run started on a slower drawing path and that changes no guest byte. The instruction trace and hardware-observable behavior remain bit-for-bit identical to standard recompilation.
+2. **Untouched baseline:** In Authentic mode, enhancement parts stay off and change no guest state. The guest runs the same instructions as in a build without enhancements: a package build runs its stock statements (section 9.1). Only the render notice, toasts and error messages can appear over the picture (section 10.2), and they change no guest byte.
 3. **Opt-in layering:** Host enhancements (such as HD texture replacement, high-refresh pacing, free cameras, or debug overlays) are explicit, isolated capabilities layered strictly above the authentic baseline.
 4. **Declared access only:** Keep title addresses out of the generic runtime core. Normal packages use symbolic sites. The Experimental lane allows declared guest addresses under [section 5.2](#52-experimental-packages).
 
@@ -32,7 +32,7 @@ Every enhancement package must declare exactly one primary category. Each catego
 
 ### 2.1. Asset Replacement (`asset_replacement`)
 
-Asset replacement operates at the resource loading boundary. When the guest title requests a texture or audio track via standard PSP interfaces, the host loader matches the resource identifier (or cryptographic hash of the original asset) against declared replacement tables.
+The validator accepts this category, but the runtime has no loader for it. The Vulkan renderer looks up textures in a separate pack (section 10.12).
 
 - **Allowed:** Replacing a 128x128 8-bit paletted texture with a host 4K BC7 texture in the GPU pipeline; routing audio playback through a high-definition FLAC/WAV stream.
 - **Forbidden:** Altering memory layouts visible to guest CPU code or modifying game data structures in guest RAM.
@@ -234,7 +234,7 @@ PSP titles commonly lock physics and animation loops to 30 Hz or 60 Hz VBLANK ti
 - **Allowed:** Interpolating host rendering between consecutive guest frames; adjusting presentation swap intervals; multiplying display updates while keeping guest timer tick counts authentic; applying the declarative frame-rate rescale transforms of section 9.2 to verified symbolic sites during an explicit AOT enhancement epoch.
 - **Forbidden:** Speeding up the guest real-time clock (`sceKernelGetSystemTime*`, `sceRtc*`, audio hardware sample clocks) to force higher frame rates, which breaks real-time clocks, physics, and audio synchronization. Only frame-counted logic is rescaled; the game's real-time clock stays 100% authentic.
 - **Guest memory:** A timing transform writes guest memory only where it replaces, at the same place, a value the stock logic itself stores there, with that value's 60 Hz image (section 9.2, "Guest memory written by a timing transform"). Any other write belongs to section 2.3.
-- **RNG Policy for 60 Hz Rescaling:** Frame-rate rescale packages must declare an explicit `rng_policy` (`rescale_probability` or `subtick_30hz`) with its rationale. Under `rescale_probability`, stateless per-update probability thresholds use `probability_per_update_x0.5` ($p_{60} = 0.5\,p_{30}$) so expected events per second remain invariant at 60 Hz, while stateful multi-roll PRNG sequences or coupled physics/particle steps use `gate_30hz` to step on alternate 60 Hz ticks (30 Hz cadence) without altering PRNG state evolution.
+- **RNG Policy for 60 Hz Rescaling:** Version 1 timing packages must declare an explicit `rng_policy` with its rationale. Use `rescale_probability` or `subtick_30hz` for timing sites and `unmodified` for data-only packages (section 9.6). Under `rescale_probability`, stateless per-update probability thresholds use `probability_per_update_x0.5` ($p_{60} = 0.5\,p_{30}$) so expected events per second remain invariant at 60 Hz, while stateful multi-roll PRNG sequences or coupled physics/particle steps use `gate_30hz` to step on alternate 60 Hz ticks (30 Hz cadence) without altering PRNG state evolution.
 
 #### Future study only — a cycle-exact host loop
 
@@ -271,7 +271,7 @@ A future proposal would need all of the following.
 
 ## 3. Metadata, Flight Recorder, and Evidence Tracking
 
-Captures, traces, and performance logs must never be mistaken for authentic execution evidence. When enhancement loading lands, every enabled enhancement must be stamped deterministically across all diagnostic channels:
+Captures, traces, and performance logs must never be mistaken for authentic execution evidence. Every enabled enhancement must be stamped deterministically across all diagnostic channels:
 
 1. **Process Exit and Diagnostics:** The native player and CLI must print visible status indicating that enhanced mode is active, naming the loaded package ID and capabilities.
 2. **Flight Recorder (`flight_recorder_schema.json`):** Active enhancement package identifiers and their requested capabilities must be stamped into the recorder manifest header, and any event log recorded under enhanced execution must be tagged as non-authentic. The comparator (`tools/flight_diff.py`) prints MATCH only for two comparable, fully retained captures: differing build identities are reported, never compared, while differing schema/runtime/event-class/trigger coverage or any dropped history is refused as INCOMPARABLE (exit 3) instead of matching (#320).
@@ -284,13 +284,13 @@ Captures, traces, and performance logs must never be mistaken for authentic exec
 
 ## 4. AOT and Build Cache Invariants (Coordination with #316)
 
-Issue #316 establishes content-addressed private AOT build caches with explicit compatibility epochs (`AotPackageManifest`). Reusing compiled native C chunks safely requires that cache identity reflect all semantic inputs that affect code generation.
+Issue #316 establishes content-addressed private AOT build caches with explicit compatibility epochs (`build_cache_key` in `tools/nk_core/package_cache.py`). Reusing compiled native C chunks safely requires that cache identity reflect all semantic inputs that affect code generation.
 
 Enhancements are governed by the following cache rules:
 
-- **Presentation, asset, and timing enhancements do not invalidate AOT cache:** Because presentation overlays, texture replacements, and swapchain pacing operate entirely at the host runtime layer, they require zero modifications to generated C code. Authentic AOT packages are shared without recompilation.
+- **Host presentation does not invalidate the AOT cache.** Texture packs and swapchain pacing need no changes to generated C. Timing packages have their own cache keys (section 8).
 - **No silent AOT mutation:** An enhancement package can never silently alter the generated C output of a title.
-- **Explicit AOT instrumentation epoch:** If an advanced guest hook requires ahead-of-time code generation hooks or stub wrappers, that hook dependency must be explicitly included in the `AotPackageManifest` cache key. An instrumented AOT package produces a distinct cache digest and cannot collide with or replace the authentic baseline package.
+- **Explicit AOT instrumentation epoch:** If an advanced guest hook requires ahead-of-time code generation hooks or stub wrappers, that hook dependency must be explicitly included in the AOT cache key. An instrumented AOT package produces a distinct cache digest and cannot collide with or replace the authentic baseline package.
 
 ---
 
@@ -302,7 +302,7 @@ Normal packages follow the symbolic rules below. Section 5.2 defines the Experim
 
 - **Symbolic hook targets and capability names only:** Enhancement packages declare hook points using symbolic function names (e.g., `symbol: "title_init_display"`, `symbol: "stage_load_complete"`) and request capabilities via symbolic names (e.g., `capabilities: ["hud_overlay"]`).
 - **Prohibition of raw address literals:** Enhancement package manifests must not contain raw numerical or hexadecimal addresses in hook symbols or capability names. The validator enforces a uniform rejection rule across all forms: 0x-hex (e.g. `0x08804000`), decompiler-style stems (`sub_`, `loc_`, `func_`), bare 6-8 digit hex strings (including all-letter strings like `deadbeef`), and numeric addresses.
-- **Resolution via title profile or site map:** Symbolic hook names are resolved to guest addresses through the title's private profile and symbol registry, or through a published package's site map (section 5.1). The generic enhancement runtime operates strictly on resolved symbols; generic code (`src/`, `tools/`) never holds a title's addresses.
+- **Symbol resolution:** Codegen resolves private sites as described in section 9.4. Published packages carry their own site map (section 5.1). Generic code (`src/`, `tools/`) never holds a title's addresses.
 
 ### 5.1. Published Site Data
 
@@ -389,9 +389,10 @@ each address and access pair is unique. Range and alignment errors name the fiel
 The declaration schema is kept lean and focused on core metadata and capability requests:
 
 - **Required root properties:** `schema_version` (must be 1; 2 is the rescale format of section 9.11, which has its own fields), `id` (package identifier), `display_name`, `version` (semver), `category` (one of the 6 recognized categories), `target_title_id` (title ID or `*`), and `capabilities` (non-empty array of symbolic capability names).
-- **Optional root properties:** `experimental` (`true` or `false`; a package without it is experimental, section 9.10), `min_runtime_version` (semver), `hooks` (array of hook objects with `symbol` and `type` only), and—for declarative frame-rate rescale packages (category `timing_frame_presentation`, and the `game_version`, `executable_sha256` and `sites` of a `guest_memory_code_hook` package, section 11.3.6)—`game_version` (exact title version string), `executable_sha256` (64-char lowercase hex SHA-256 of the stock guest ELF), `rng_policy` (`mode` and `reason`), and `sites` (non-empty array of symbolic instruction-site transform descriptors).
+- **Optional root properties:** `experimental` (`true` or `false`; a package without it is experimental, section 9.10), `min_runtime_version` (semver), `hooks` (array of hook objects with `symbol` and `type` only), and—for declarative frame-rate rescale packages (category `timing_frame_presentation`, and the `game_version`, `executable_sha256` and `sites` of a `guest_memory_code_hook` package, section 11.3.6)—`game_version` (exact title version string), `executable_sha256` (64-char lowercase hex SHA-256 of the stock guest ELF), `rng_policy` (`mode` and `reason`), and `sites` (array of symbolic instruction-site transform descriptors, empty only in the cases of sections 9.6 and 9.8).
+- Sections 5.2, 9.5, 9.6 and 9.8 cover the Experimental fields, `update_boundary`, `data_sites`, `data_files` and `ace_parts`.
 - **Symbolic site descriptors (`sites`):** Each site entry declares `id` (site identifier), `function` (symbolic function name, never a raw hex address or `FUN_`/`sub_`/`loc_`/`func_` stem), `insn_offset` (non-negative 4-byte-aligned byte offset inside the function), `stock_digest` (64-char lowercase hex SHA-256 of the expected little-endian stock MIPS instruction word or words), optional `word_count` (the number of words `stock_digest` covers, either `1` (the default) or `2` for a `lui`/`ori` float pair supported by the transform), and `transform` (one of the site transforms of section 9.2). A `gate_30hz_alt` site also declares `alternates`, a list of 1 to 4 distinct function symbols; every other transform refuses that field. A `gate_30hz_alt` site may also declare `follows_gate` (`true`), and it and a `gate_30hz` site on a `jal` may declare `runs_on_press` (`true`) and with it `press_flag_offset` (a byte offset from 0 to 65536), all described in section 9.2; every other transform refuses them, and format version 2 has none of the three. A `clip_x_widen` site (category `guest_memory_code_hook`, section 11.3.6) also declares `clip_register` (`v0` or `v1`) and `clip_offsets` (1 to 4 distinct 16-byte-aligned byte offsets from 0 to 65536); no other transform takes them, and a `guest_memory_code_hook` package takes no other transform in `sites` and carries only `game_version`, `executable_sha256` and `sites` of the timing fields, and with Ace parts at the game's own rate also `ace_parts` and `update_boundary` (section 9.8).
-- **Published packages (section 5.1):** a published package adds `published_package` (must be 1), `disc_id`, `disc_version`, `digest_scheme` (`hmac-sha256-executable-key-v1`) and `site_map` (each symbolic name the package uses and its `0x%08x` address, and no other: 4-byte aligned for a name a code site, alternate, ace part site, update boundary or hook uses, otherwise aligned to the largest element type of the data sites that use it), and requires `executable_sha256`. Its stock digests (`stock_digest`, `low_stock_digest`, a data site's `stock_digest`, a data file's `sha256`) are HMAC-SHA-256 under `published_digest_key()`, SHA-256 of a fixed tag and the whole executable. It may not declare `stock_values`: a store site declares `stock_value_digests` instead, the keyed digests (`keyed_stock_value_digest()`) of the tag `stock value`, the site id and each stock value's 32 bits. Codegen embeds the key in the user's own build, and the store-site check (`nk_enh_store`) digests each value the game stores, compares it, and scales the observed value as the builder scales a stock value; a mismatch, or a result outside the f32 or s32 range, stops the run with `ENHANCEMENT_DATA_MISMATCH`, naming the site. `python tools/enhancement_package.py --publish <package> --elf <selected.elf> --base <hex> --disc-id <ID> --disc-version <n.nn> --out <disc_id>-<kind>.json` writes one from a private package and its `.symbols.json`, after checking that it resolves back to the same declaration. Its names come only from that symbol map, and it refuses any name the executable's own symbol table holds. A function without a decompilation name may carry a project-assigned name ending in its own address (`hst_fn_0001ea64`); a name whose 8-hex suffix differs from its site-map address is refused. A published package's `version` has no build metadata and a pre-release tag of at most 16 characters, and its `rng_policy.reason` is at most 1024 characters. Codegen resolves a published package only through `resolve_published_package()`, which refuses `modified_executable` and `site_mismatch`; build-package refuses `other_disc`, `other_revision` and `modified_executable` first, from the disc's PARAM.SFO. `tools/publish_audit.py` (`check_enhancement_packages`) refuses any package outside `assets/enhancements/`, any `.symbols.json`, and any file there, whatever its extension, that is not a valid published package named `<disc id, lowercase>-<kind>.json`. It also refuses a package in which any string or key, outside the digest slots and the site map's addresses, holds an address literal, an 8-hex-digit token delimited by anything but a letter or digit (an instruction word, or an address; a site-map name's own-address suffix is the one exception), a run of more than 8 hex digits, a base64-like run of 32 or more characters, an escaped byte or a control character. A regular-expression gate cannot stop text encoded on purpose: shorter base64 runs, or hex in chunks of 7 digits or fewer, pass it. Bounded fields (`rng_policy.reason` at 1024 characters) limit that, and review covers the rest. The audit checks only a digest's shape: it cannot tell a keyed digest from 32 raw bytes without the executable, so the export command, which computes every digest from the executable, is what makes it a digest.
+- **Published packages (section 5.1):** a published package adds `published_package` (must be 1), `disc_id`, `disc_version`, `digest_scheme` (`hmac-sha256-executable-key-v1`) and `site_map` (each symbolic name the package uses and its `0x%08x` address, and no other: 4-byte aligned for a name a code site, alternate, ace part site, update boundary or hook uses, otherwise aligned to the largest element type of the data sites that use it), and requires `executable_sha256`. Its stock digests (`stock_digest`, `low_stock_digest`, a data site's `stock_digest`, a data file's `sha256`) are HMAC-SHA-256 under `published_digest_key()`, SHA-256 of a fixed tag and the whole executable. It may not declare `stock_values`: a store site declares `stock_value_digests` instead, the keyed digests (`keyed_stock_value_digest()`) of the tag `stock value`, the site id and each stock value's 32 bits. Codegen embeds the key in the user's own build, and the store-site check (`nk_enh_store`) digests each value the game stores, compares it, and scales the observed value as the builder scales a stock value; a mismatch, or a result outside the f32 or s32 range, stops the run with `ENHANCEMENT_DATA_MISMATCH`, naming the site. `python tools/enhancement_package.py --publish <package> --elf <selected.elf> --base <hex> --disc-id <ID> --disc-version <n.nn> --out <disc_id>-<kind>.json` writes one from a private package and its `.symbols.json`, after checking that it resolves back to the same declaration. Its names come only from that symbol map, and it refuses any name the executable's own symbol table holds. A function without a decompilation name may carry a project-assigned name ending in its own address (`hst_fn_0001ea64`); a name whose 8-hex suffix differs from its site-map address is refused. A published package's `version` has no build metadata and a pre-release tag of at most 16 characters, and its `rng_policy.reason` is at most 1024 characters. Codegen resolves a published package only through `resolve_published_package()`, which refuses `modified_executable` and `site_mismatch`; build-package refuses `other_disc`, `other_revision` and `modified_executable` first, from the disc's PARAM.SFO. `tools/publish_audit.py` (`check_enhancement_packages`) refuses any package outside `assets/enhancements/`, any `.symbols.json`, and any file there that fails the name or publication checks of section 5.1, including the special checks for Experimental packages. It also refuses a package in which any string or key, outside the digest slots and the site map's addresses, holds an address literal, an 8-hex-digit token delimited by anything but a letter or digit (an instruction word, or an address; a site-map name's own-address suffix is the one exception), a run of more than 8 hex digits, a base64-like run of 32 or more characters, an escaped byte or a control character. A regular-expression gate cannot stop text encoded on purpose: shorter base64 runs, or hex in chunks of 7 digits or fewer, pass it. Bounded fields (`rng_policy.reason` at 1024 characters) limit that, and review covers the rest. The audit checks only a digest's shape: it cannot tell a keyed digest from 32 raw bytes without the executable, so the export command, which computes every digest from the executable, is what makes it a digest.
 - **No speculative payloads:** Unimplemented category payloads (`assets`, `presentation`, `timing`, `camera`, `save_data`) remain forbidden in the schema until their respective runtime loaders land.
 
 The package loader and AOT codegen hook (`tools/enhancement_package.py` and `tools/codegen.py`) strictly adhere to fail-closed principles:
@@ -399,9 +400,9 @@ The package loader and AOT codegen hook (`tools/enhancement_package.py` and `too
 1. **Unknown Category or Transform:** Any package specifying an unrecognized category string or site transform is immediately rejected.
 2. **Incompatible Schema Version:** Packages whose `schema_version` is neither 1 nor 2 (section 9.11) are rejected with an explicit version error.
 3. **Address Literals:** Any hook symbol, capability name, or site `function` containing address literal patterns (`0x...`, `FUN_...`, `sub_...`, `loc_...`, `func_...`, bare 6–8 digit hex strings, or integer addresses) fails validation.
-4. **Stock Instruction Digest Verification:** Before any AOT transform is emitted, `verify_and_resolve_sites()` checks `executable_sha256` against the guest ELF and verifies that the stock instruction word(s) at `function + insn_offset` match `stock_digest`. If any site's stock word differs, or if a symbolic function cannot be resolved, the entire package is refused and the build stays authentic. Codegen also refuses the package, before it writes any output, when a verified site is not emitted with its rewrite (for example, its function became an untranslatable stub).
+4. **Stock Instruction Digest Verification:** Codegen checks the executable and stock instruction words with `verify_and_resolve_sites()` for version 1 and `timing_package.resolve_package()` for version 2. A mismatch or unresolved function stops the build. A `value_reference` site needs no rewrite. Codegen refuses the package if a required rewrite is missing (for example, its function became an untranslatable stub).
 5. **Undeclared Properties:** Extra, unknown, or malformed JSON properties cause validation failure (`additionalProperties: false`).
-6. **Fallback to Authentic Baseline:** When an enhancement package fails to load or validate, the runtime and package builder do not crash or attempt a "best guess" partial patch. They refuse the package with a clear diagnostic and preserve 100% authentic execution.
+6. **Build failure:** Codegen reports the refusal and exits with an error. It never applies part of a package or a best guess. The authentic package stays separate (section 9.1).
 
 The optional root property `hold_during_media` (boolean) is planned for timing packages (section 11.3.16).
 Both format versions reject it today as an unknown property, even when it is `false`.
@@ -412,9 +413,9 @@ Both format versions reject it today as an unknown property, even when it is `fa
 
 The enhancement architecture enforces a clean boundary between the compiled host runtime and external mod packages:
 
-- **Project-Authored Enhancement API:** Nakagawa provides a structured, type-safe C interface (`src/rt/`) for presentation hooks, texture substitution callbacks, and frame pacing. This API is versioned, reviewed, and compiled as part of the native player.
-- **Declarative Mod Packages:** Third-party enhancements are distributed as declarative JSON packages containing metadata, replacement asset files, and symbolic hook points.
-- **No Untrusted Scripting Core:** The runtime does not embed a general-purpose scripting engine (such as Lua, Python, or JavaScript) in the core execution path. Untrusted external scripts cannot run arbitrary host code or compromise memory safety.
+- **Project-authored parts:** The player selects parts and the runtime parses the versioned launch line (`src/rt/ace.h`, section 10.1).
+- **Declarative packages:** JSON packages describe capabilities and sites (section 6). Texture packs are separate (section 10.12).
+- **No Untrusted Scripting Core:** The package format accepts no scripts, and the runtime embeds no general-purpose scripting engine such as Lua, Python or JavaScript.
 
 ---
 
@@ -433,16 +434,15 @@ The enhancement subsystem was built in phases, each keeping fidelity intact:
      `presentation` payload stays forbidden in the schema.
    - Authentic mode, the default, keeps the guarantee this phase was meant to prove: with every part off, the
      player runs the authentic path (section 10).
-3. **Phase 3: Asset Replacement Engine (not built; section 10.12 is a development-only texture replacement):**
+3. **Phase 3: Asset Replacement Engine (no `asset_replacement` loader; the player supports texture packs separately in section 10.12):**
    - Texture dumping and replacement interface at the host GPU backend.
-   - Streaming replacement audio handler.
 4. **Phase 4: High-Refresh Frame Pacing and Declarative 60 Hz Logic Rescaling (built; #328):**
    - Declarative frame-rate rescale package format (`game_version`, `executable_sha256`, `rng_policy`, symbolic `sites` with `stock_digest` and the section 9.2 transforms).
    - Fail-closed loader and stock-word digest verifier in `tools/enhancement_package.py` and `tools/codegen.py`.
-   - Separate AOT instrumentation epoch (`aot-enhancement-package-v1`) in `tools/nk_core/package_cache.py`, `tools/title_codegen_plan.py`, and `tools/nk_cli.py`, plus the run-time opt-in (`SR_EXPERIMENTAL_60HZ`, which the launcher sets only for a session with an enhancement package).
-   - VBLANK multiplier and display list presentation decoupling.
-5. **Phase 5: Symbolic Guest Hook Dispatch and Cache Epochs (#316, closed):**
-   - Symbolic hook resolution via private title profiles and instrumented AOT cache keys.
+   - `enhancement_package_options` in `tools/nk_core/package_cache.py` selects `aot-enhancement-package-v1` or `aot-enhancement-package-v2` by schema version. The launcher sets `SR_EXPERIMENTAL_60HZ` to `1` for active timing and `0` otherwise.
+   - Smooth motion adds presentations between game frames (section 10.6).
+5. **Phase 5: Symbolic Guest Hooks and Cache Epochs (#316, closed):**
+   - Codegen resolves the sites of a `guest_memory_code_hook` package (section 9.9).
 
 ---
 
@@ -452,7 +452,7 @@ The enhancement subsystem was built in phases, each keeping fidelity intact:
 
 Many PSP titles run a 30 Hz game-logic loop by waiting two VBLANK intervals per update and tune frame-counted durations, steps, decays and per-update probabilities for $\Delta t = 1/30\text{ s}$. A frame-rate rescale package lists the instruction sites that make the loop wait two VBLANKs and the sites whose constants assume $1/30\text{ s}$, so the same logic can run once per VBLANK.
 
-1. **Authentic mode is untouched.** Without `--enhancement-package` (the default), `tools/codegen.py` output and the codegen options in the AOT cache key are byte-identical to a build without this feature. A package build records `enhancement_package_epoch` (`aot-enhancement-package-v1`), the package id and digest in its codegen options, and `nk_cli.py build-package` writes it to its own directory (`packages/<disc_id>-enhanced-<pkg_id>`), never over the authentic package. `build-package` applies a package only when its command names one; it refuses to build while the environment names one on its own (`ENHANCEMENT_PACKAGE`, also through `MAKEFLAGS` or `GNUMAKEFLAGS`, or `--enhancement-package` in `CODEGEN_USER_ARGS`), because the Makefile would apply it.
+1. **Authentic mode is untouched.** Without `--enhancement-package` (the default), `tools/codegen.py` output and the codegen options in the AOT cache key are byte-identical to a build without this feature. A package build records `enhancement_package_epoch` (section 8), the package id and digest in its codegen options, and `nk_cli.py build-package` writes it to its own directory (`packages/<disc_id>-enhanced-<pkg_id>`), never over the authentic package. `build-package` applies a package only when its command names one; it refuses to build while the environment names one on its own (`ENHANCEMENT_PACKAGE`, also through `MAKEFLAGS` or `GNUMAKEFLAGS`, or `--enhancement-package` in `CODEGEN_USER_ARGS`), because the Makefile would apply it.
 2. **Off at run time unless opted in.** Every rewritten site is emitted twice: the stock statement and its rewrite. The rewrite runs only when the process starts with `SR_EXPERIMENTAL_60HZ=1`; any other value runs the stock statements, so a package build with the toggle off executes the authentic instruction stream. The player sets it per title through Ace (section 10.5): a title whose mode is `ace` runs its 60 FPS game logic unless its `"title_play"` entry carries `"logic_60": "off"` (section 10.9), and no other mode and no library setting turns it on, so it is off by default. "60 FPS game logic" on the title page, shown for a title that resolves to Ace (or to Enhanced under the session flag below) and has a usable enhancement package or the part saved on, sets the title's mode to `ace` with the part on; turned off, it keeps Ace selected and writes `"logic_60": "off"`. A title that runs it launches its enhanced package with `SR_EXPERIMENTAL_60HZ=1`. A title whose saved part is on while its package is missing or not valid is not launched in its place: its build and launch are refused (`ENHANCEMENT_UNAVAILABLE`) until the player turns the part off on the title's page or puts the package back. Otherwise the player sets `SR_EXPERIMENTAL_60HZ=0`. Authentic and Enhanced prefer an existing stock package. For a game with a usable timing declaration and no separate culling variants, the first build contains both paths. All three modes can use that package. Wider culling keeps its own package selection (section 11.3.6). Started with `--experimental-60hz`, the player turns it on for every title that has an enhancement package and does not resolve to Authentic (section 10.5), for that session only; the flag is never written to the settings file. The `enhancement_60hz_discs` list of earlier development builds is only migration input, read when `"enhanced"` is absent (section 10.9).
 3. **No faster guest clock.** System time, RTC and audio sample clocks are untouched. Only the sites the package lists change.
 4. **The target rate.** "60" is the nominal label. The guest VBLANK clock is 60000/1001 Hz (`src/rt/sched.c` carries the rational remainder, so the period does not drift) and a package changes how many VBLANKs one main update waits, from two to one (`vblank_wait_2_to_1`). At normal speed the target is therefore one main update per guest VBLANK: 60000/1001, about 59.94 updates per real second, against 30000/1001, about 29.97, for the stock game. These are arithmetic from the clock ratio, not measurements. The rate achieved depends on the host keeping up (item 4 of section 9.5), and the measured figures of section 9.10 are results, not this target.
@@ -539,14 +539,14 @@ The transforms scale the operand the site produces; they do not guess its role. 
 
 ### 9.3. Random-Number Generator (RNG) Policy
 
-Every frame-rate rescale package declares `rng_policy`. Under `rescale_probability`, single-roll per-update checks keep running every update with their probability halved; stateful multi-roll consumers are gated with `gate_30hz` so they keep their 30 Hz roll order. Under `subtick_30hz`, every roll site is gated.
+Every frame-rate rescale package declares `rng_policy`. For version 2 see section 9.11. A data-only version 1 package uses `unmodified` (section 9.6). Under `rescale_probability`, single-roll per-update checks keep running every update with their probability halved; stateful multi-roll consumers are gated with `gate_30hz` so they keep their 30 Hz roll order. Under `subtick_30hz`, every roll site is gated.
 
 ### 9.4. Building and Running
 
 1. Draft a package for a new title: `python tools/enhancement_package.py --draft <selected.elf> --title-id <library title_id> --out <disc_id>-60hz.json` reads the decrypted executable from the title's package cache and recognises its frame-pacing wait: a VBLANK counter that one routine increments by 1 (it reports whether that routine is registered as a VBLANK sub-interrupt handler, also through one wrapper), that the wait compares with `slti`/`sltiu rX, 2` and clears with `sw zero`; or `sceDisplayWaitVblankStartMulti(2)` and its CB form. Each becomes a `vblank_wait_2_to_1` site, with a `<package>.symbols.json` sidecar that names the routines `draft_fn_<address>`. The routines that call a pacing wait are printed as update-boundary candidates. The draft sets `update_boundary` only when there is exactly one, and that routine must still be confirmed to run once per logic update. Other VBLANK waits, for example two plain `sceDisplayWaitVblankStart` calls per frame, are printed for review, because no transform rewrites them. The draft validates but contains none of the title's frame-counted constants: those still come from the title's own code (sections 9.2 and 9.6).
 2. Validate a package: `python tools/enhancement_package.py path/to/pkg-60hz.json`.
-3. Build a package build: `python tools/nk_cli.py build-package <DISC_ID> --enhancement-package path/to/pkg-60hz.json` (or `--experimental-60hz` with the package at `<user data>/enhancements/<disc_id>-60hz.json`, the disc ID in lowercase, for example `ulus12345-60hz.json`, else the published package of that name in `assets/enhancements/`, section 5.1), or pass `ENHANCEMENT_PACKAGE=path/to/pkg-60hz.json` to `make`. Codegen resolves function names from the ELF symbol table or a `<package>.symbols.json` sidecar.
-4. Run the built executable with `SR_EXPERIMENTAL_60HZ=1` for 60 Hz logic, or without it for the authentic 30 Hz game. The player selects the package from the title's setting (section 9.1, item 2). A title has an enhancement package when `<user data>/enhancements/<disc_id>-60hz.json` (lowercase disc ID), or when that file does not exist the shipped `assets/enhancements/<disc_id>-60hz.json` of the source tree beside the player (the tree it finds `tools/nk_cli.py` in), parses, its `id` matches `^[a-z0-9][a-z0-9._-]{0,63}$` and its `target_title_id` is the title's own; the player reads only those fields and `experimental` (section 9.10), and never forms a path from an id that fails the pattern. With the setting on, the player validates and launches `packages/<disc_id>-enhanced-<pkg_id>` with the same manifest, ABI and identity checks as the authentic package, and the package must record that enhancement package id in its codegen options; the authentic folder must record none. Each package has its own status: when the enhanced package is missing or stale, the title's primary action builds it (`build-package --experimental-60hz`) and nothing launches the authentic package in its place. When the setting is on but the enhancement package is gone, the title neither builds nor plays until it is turned off or the package is restored.
+3. Build a package build: `python tools/nk_cli.py build-package <DISC_ID> --enhancement-package path/to/pkg-60hz.json` (or `--experimental-60hz` with the package at `<user data>/enhancements/<disc_id>-60hz.json`, the disc ID in lowercase, for example `ulus12345-60hz.json`, else the published package of that name in `assets/enhancements/`, section 5.1), or pass `ENHANCEMENT_PACKAGE=path/to/pkg-60hz.json` to `make`. For private packages, codegen reads the ELF function symbols and adds names from `--symbol-map` if supplied, otherwise from `<package>.symbols.json` if present. Published packages use their own site map (section 5.1).
+4. Run the built executable with `SR_EXPERIMENTAL_60HZ=1` for 60 Hz logic, or without it for the authentic 30 Hz game. The player selects the package from the title's setting (section 9.1, item 2). A title has an enhancement package when `<user data>/enhancements/<disc_id>-60hz.json` (lowercase disc ID), or when that file does not exist the shipped `assets/enhancements/<disc_id>-60hz.json` of the source tree beside the player (the tree it finds `tools/nk_cli.py` in), parses, its `id` passes `nk_title_manifest_enhancement_id_valid`, its `target_title_id` is the title's own, and it has no `status` field. The player also reads `experimental`, Ace parts and sites (sections 9.8–9.10). With the setting on, the player validates and launches `packages/<disc_id>-enhanced-<pkg_id>` with the same manifest, ABI and identity checks as the authentic package, and the package must record that enhancement package id in its codegen options; the authentic folder must record none. Each package has its own status: when the enhanced package is missing or stale, the title's primary action builds it (`build-package --experimental-60hz`) and nothing launches the authentic package in its place. When the setting is on but the enhancement package is gone, the title neither builds nor plays until it is turned off or the package is restored.
 
 To inspect the timing inputs observed by one native run, use
 `python tools/enhancement_package.py --inspect-timing-run <run-log>` with the saved log for a fresh run.
@@ -604,7 +604,7 @@ Both are covered by the package digest, so a change to either is a different enh
 
 A timing declaration can use `sites: []` when it has at least one `data_sites` entry and declares
 `rng_policy.mode: unmodified`. The mode means the package authors no RNG transform. It is available
-only without instruction rewrite sites, including the optional Short loads part, and forbids
+only without instruction rewrite sites, including the optional Short waits part, and forbids
 `probability_per_update_x0.5` in data sites and data files. The data span must
 have one full file-backed load mapping that agrees with the data section, and no overlapping
 allocated section may classify it as code or zero-fill. Real-time RNG behavior and physics still
@@ -849,8 +849,9 @@ declares.
   limits below. The release carries to package 15.0.0-pre1 (#2547), which adds four sites to 14.0.0-pre1 and
   changes no other; the coordinator recorded this on 2026-11-13. It carries to package 16.0.0-pre1 (#4274), which
   adds one site to 15.0.0-pre1 and changes no other, and to package 17.0.0-pre1 (#5600, #5612), which adds no site
-  and changes two. It is short of the goal #1732 sets, true 60 logic updates a
-  second in menus, the title screen and matches.
+  and changes two. The [closing report for #1732](https://github.com/Jstar269/Nakagawa-Recomp/issues/1732#issuecomment-8207162005)
+  records a median 59.94 logic updates a second in menus, on the title screen and in matches on a quiet PC.
+  The comparison passed on the recorded runs. This was one scripted route in Nakagawa.
 - **Measured, 14.0.0-pre1** (the side-by-side check of section 9.7, recorded in #2362). Package 14.0.0-pre1
   against the authentic game on a private full-match route (title screen, menus and one full match): 57.2 logic
   updates per game second in the menus (with the boot), 59.9 on the title screen and 57.1 in a match. In that run
@@ -876,11 +877,10 @@ declares.
   makes it `INCOMPLETE`, and 73 generator steps are unresolved, which makes it exit 1 (`FAIL`). It ran on an
   earlier build of the package that held all eight `gate_30hz_store` sites, not on 15.0.0-pre1; on that private
   route the function of the four sites not shipped never ran.
-- **Known limits.** Further sites belong in the next package update: the four `gate_30hz_store` sites of #2360
-  that 15.0.0-pre1 does not carry (S0332, a step toward a target, which runs twice as fast at 60 Hz until then; no
-  private route reaches the screen that uses it, so its game time is not measured), and five triage rows still
-  open (#2362). Also recorded in #2362: when two bounces come 33 ms apart or less, the bounce-effect sites free
-  their emitters up to two 60 Hz updates early.
+- **Known limits.** The four `gate_30hz_store` sites in 17.0.0-pre1 cover S0375 and S0386. The package
+  omits the four S0332 sites of #2360 (a step toward a target). Their game time is unmeasured.
+  The report in #2362 lists five triage rows and records that when two bounces come 33 ms apart or less,
+  the bounce-effect sites free their emitters up to two 60 Hz updates early.
 - **Not a limit: the step from the main menu into single player.** This entry used to list it as taking 3.94 s
   longer at 60 Hz than in the authentic game. Measured on 2026-11-14 with 15.0.0-pre1 (recorded in #1732), that
   is an artifact of the private test route, not of the package: the route as it was reproduces it (52 vertical
@@ -1210,10 +1210,8 @@ For the timing cost and the tests due before use, see section 11.3.16. No packag
 The player offers three play modes per game (#2055):
 
 - **Authentic:** "The original game, as close to a real PSP as possible." It is the default for a new library.
-- **Enhanced:** "The same game, looking, sounding and running better." It turns on the project-authored improvements
-  that work for any game: texture filtering, crisp system text, the speed readout, the game badge, widescreen, smooth
-  motion, clean pitched sound, finer patches, smooth far textures, sharper enlarging and full 32-bit colour (section
-  10.11). A new library starts with texture filtering, crisp system text, the game badge and Automatic loading on.
+- **Enhanced:** "The same game, looking, sounding and running better." It offers the parts in the table below.
+  A new library starts with texture filtering, crisp system text, the game badge and Automatic loading on.
   A graphics preset sets crisp system text and sharper enlarging, and Ultra also full 32-bit colour (section 10.1); finer
   patches and smooth far textures are in no preset. Each one is a *part* that can be turned off for the library or for
   a single game.
@@ -1257,7 +1255,7 @@ What each mode may change (#6091):
 | --- | --- | --- | --- |
 | The resolution the game is drawn at | Always 1x, 480x272 | 1x to 4x | 1x to 4x |
 | How the finished picture reaches the window: Scaling, VSync, Game fullscreen, Frame pacing | The player's choice | The player's choice, or the preset's | As Enhanced |
-| Parts the game can't notice: Smooth motion, Widescreen, Full 32-bit colour, Supersampling, Sharper enlarging, Crisp system text, Unclipped sound, Speed readout, Game badge, Movie captions | No | Each can be on | As Enhanced |
+| Parts the game can't notice: Smooth motion, Widescreen, Picture shape, Low latency, HDR output, Full 32-bit color, Supersampling, Sharper enlarging, Sharper movies, Crisp system text, Unclipped sound, Speed readout, Game badge, Movie captions | No | Each can be on | As Enhanced |
 | Parts the game itself can notice (the list below) | No | Each can be on | As Enhanced, and this game's own |
 | The game's own program and files | No | No | Its 60 FPS game logic, Wider culling and patched files, from its package |
 | Cheats | Allowed, but the run isn't called Authentic | Allowed | Allowed |
@@ -1269,7 +1267,7 @@ These are all of them:
 
 - **In Enhanced and Ace:** a resolution above 1x, Texture filtering, Clean pitched sound (band-limited sound), Finer
   patches, Smooth far textures, 32-bit depth, Texture scaling, the Smart 2D filter, Texture pack, Loading speed on
-  Automatic, and Fast forward speed while fast forward runs.
+  Automatic, Sharp game text, and Fast forward speed while fast forward runs.
 - **In Ace only:** 60 FPS game logic, Wider culling, Stick dead zone, Short waits, Late pad sampling, Soft shadows,
   Smooth lines and patched game files (`files=patch`, on a launch line written by hand).
 
@@ -1291,8 +1289,8 @@ Code identifiers that say `ace` mean "Enhanced or Ace"; every name a player read
 ### 10.1. The Launch Line
 
 The launcher always exports `SR_ACE`, so an inherited value cannot opt a launch in: `off` for Authentic, or
-`v1;tier=enhanced;af=16;text=on;readout=off;notice=on;wide=off;smooth=x2;sas=off;tess=off;twin=off`. `tier` (`enhanced` or `ace`) only names the
-run, in the game badge, the pause menu and the stamps; a line without it is an Enhanced run. `mips` (`on` or `off`,
+`v1;tier=enhanced;af=16;text=on;readout=off;notice=on;wide=off;smooth=x2;sas=off;tess=off;twin=off`, for example.
+`tier` (`enhanced` or `ace`) names the run and gates the Ace-only parts. A line without it is an Enhanced run. `mips` (`on` or `off`,
 section 10.16), `stick` (the title's stick dead zone, 1 to 126, section 11.3.11), `load` (`auto`, `fast` or `off`,
 sections 10.15.1 and 11.3.10), `depth` (`32` or `off`, section 10.20), `ssaa` (`2`, `4` or `off`, section 10.21), `peak` (`limit` or `off`,
 section 10.22), `glyphs` (`on` or `off`, sections 10.13 and 11.3.5), `texpack` (`on` or `off`, section 11.3.4),
@@ -1314,10 +1312,12 @@ launch with the Texture pack part on for a title that has a pack, and `;texscale
 Enhanced or Ace launch with the Texture scaling or the Smart 2D filter part on. The Movie captions switch
 adds `;captions=on` in either tier. No launcher writes `files` yet: a line that carries it is written by hand. A line writes
 them only when on, in that order, `mips` right after `twin`, `shadow` after `texpack` (and after `pad`, below),
-`texscale`, `smart2d`, `files` and then `captions` after `shadow`, `lines` just before `cull`, and `cull` last, so a line with
-them off is the line without them, byte for byte. No environment variable switches a part the line carries:
-`SR_GLYPHS`, `SR_TEX_SCALE` and `SR_SMART_2D`, which once did, are retired, and a run started with one of them set to
-anything stops at once with a line that names the key (sections 10.10 and 10.13). The launcher exports all three
+`texscale`, `smart2d`, `files` and then `captions` after `shadow`. The optional `wideshape` follows for a fixed
+Picture shape with Widescreen on (section 10.8). It defaults to `adaptive`. `lines` comes just before `cull`, and
+`cull` comes last. `SR_GPU_TWIN_COLOR` can override `twin` (section 10.11). The launcher sends Automatic
+loading speed separately in `SR_ACE_LOAD_AUTO` when it leaves out `load`.
+`SR_GLYPHS`, `SR_TEX_SCALE` and `SR_SMART_2D` are retired.
+A non-empty value stops startup with a line that names the key (sections 10.10 and 10.13). The launcher exports all three
 empty, as it does `SR_TEX_DUMP`, so a game started from the player never inherits one and only a runtime started by
 hand is stopped (`test_launch_resolution`). With `texpack=on` the launcher also exports `SR_TEX_REPLACE`, the
 title's pack folder or ZIP. For any other line it exports an empty value so an inherited path never reaches
@@ -1331,8 +1331,8 @@ Unset is off. With Enhanced or Ace on, the launcher also exports `SR_ACE_REPORT`
 (section 9.4). Nor is sharper enlarging (`"upscale"`, #2122): the launcher exports it as `SR_PRESENT_UPSCALE`, `fsr1`
 for an Enhanced or Ace run with the part on, and `off` otherwise, and always `off` for Authentic (section 2.2). The
 part's value is the title's own, else the graphics preset's where it sets the part (Medium, Ultra and Handheld on,
-Low and High off), else the library's. Crisp text (`text`) and full 32-bit colour (`twin`, section 10.11) are
-resolved the same way: every preset turns crisp text on, and Ultra turns full 32-bit colour on while the other
+Low and High off), else the library's. Crisp system text (`text`) and full 32-bit colour (`twin`, section 10.11) are
+resolved the same way: every preset turns crisp system text on, and Ultra turns full 32-bit colour on while the other
 presets leave it to the library.
 Sharper movies (`"movie"`, #2111) travels the same way, as `SR_MOVIE_UPSCALE`: `anime4k` or `fsr1` for an
 Enhanced or Ace run with the part on, `off` otherwise and always for Authentic. No preset sets it.
@@ -1374,16 +1374,16 @@ spells out for an Authentic launch equal to the table's, with every retired swit
 With `SR_ACE=off` (the default: players opt in) every Ace branch sits behind one switch that stays false: the Vulkan
 device is created with no Ace feature (its three other feature settings are named below), every
 sampler and the texture descriptor pool are as before, the presenter registers no UI pass unless the render notice
-is due (section 10.24), and the observation counters do not run. Nothing is printed, except one `TEX_SCALE: off` line when the environment asks for texture
-scaling or the smart 2D filter, which names the request and does not obey it (section 10.10), one `TWIN: off` or
-`TWIN: refused` line when `SR_GPU_TWIN_COLOR` is set, which changes nothing else (section 10.11), one line that
+or a toast is due (both below), and the observation counters do not run. A run started with a non-empty `SR_TEX_SCALE`
+or `SR_SMART_2D` stops at once (section 10.10). `SR_GPU_TWIN_COLOR` can print a `TWIN: off` or `TWIN: refused` line,
+which changes nothing else (section 10.11). The Vulkan renderer prints one line that
 names an unknown or refused `SR_GPU_DST_READ` value, which changes nothing else, and the
 `sdl3vk: destination reads: interlock|snapshot` line that every run prints (below). Finer patches (section 10.14)
 have no environment variable, so an authentic run prints nothing for them. Nor has the host depth buffer (section
 10.20): an authentic run makes the 16-bit depth buffer it always made and prints nothing for it.
 `gpu-coherence-selftest` checks the samplers and the pool; `display-smoke` keeps its image hash.
 
-The render notice (section 10.24) is the one thing an authentic run may draw over the picture, and only when the run
+The render notice (section 10.24) can appear in an Authentic run when the run
 started on a slower drawing path than it asked for. It is drawn on the swapchain image or the GDI window, never on
 guest memory, a capture, a recording or the frame a test reads, and such a run prints its `RENDER_NOTICE:` lines. A
 refusal the game is told about only by a PSP error (a refused save, a protected disc file the runtime could not read)
@@ -1407,8 +1407,7 @@ device is created with no feature outside Ace but the last two.
 
 - **Never, for a host-only feature:** guest logic, the instruction trace, the generated code and the package key
   (`SR_ACE` is not a codegen option), the guest timing model (VBLANK schedule, GE timing, input sampling, media
-  clocks). Every feature in this section is host-only except texture filtering (the "Pixels" bullet), which section
-  11.1 names as already guest-visible; the other items are host-only unless section 11 admits them.
+  clocks). Section 11.1 defines guest visibility. The list in section 10 includes both Enhanced and Ace parts.
 - **Host work:** the detector and the readout count flips, draws and host waits; their cost runs on the scheduler
   thread like any renderer cost.
 - **Speed readout (#2960).** FPS counts new guest display frames. Speed compares serviced guest
@@ -1486,14 +1485,15 @@ acceptance run takes none. The flight recorder bundle doesn't name mods yet.
 
 The library's default is Authentic or Enhanced. Ace is never a library default: it depends on a package only some titles
 have, and a player turns it on title by title where they want it. Each title follows the library or chooses one of the
-three modes for itself (its page's Play mode button, or Settings > Enhanced opened from its page). What a title launches
+three modes for itself (its page's Play mode button or Enhanced options). What a title launches
 with resolves in this order:
 
 1. **The mode.** The title's own choice, else the library's default. Authentic turns everything off, its 60 FPS game
    logic included, and the line is `off`.
-2. **Each Enhanced part, for Enhanced and Ace alike.** The title's own value where it has one, else the library's. So
-   Ace includes Enhanced, with the title's own choices first. Loading speed defaults to Automatic in both modes,
-   including with 60 FPS game logic. Authentic keeps the PSP's loading times.
+2. **Each Enhanced part, for Enhanced and Ace alike.** The title's own value, else the graphics preset's where it
+   sets the part, else the library's. Performance mode can turn parts off (section 10.1).
+   Loading speed defaults to Automatic in both modes,
+   including with 60 FPS game logic. Authentic uses the normal disc timing model.
 3. **Ace's parts.** Choosing Ace with only a culling package saves `"logic_60": "off"`.
    Wider culling starts off and needs Widescreen. With a timing package, 60 FPS game logic is on
    unless turned off. A saved request for missing timing still blocks Play until the package is
@@ -1502,7 +1502,7 @@ with resolves in this order:
 A shipped package in `assets/enhancements/` (section 5.1) needs no installation. It leaves the library's
 default alone. The build checks the disc's revision and executable and refuses a mismatch before launch.
 
-**Smooth motion (#4292, #5196).** Settings > Enhanced offers Off (the default), On
+**Smooth motion (#4292, #5196).** Settings > Enhanced > Motion offers Off (the default), On
 (`smooth=x2`, section 10.6) and Match display (`smooth=match`). The library and each title keep
 their choices. With a 60 FPS timing package, including one selected by the session flag, the player
 launches Ace with `smooth=off` and says why. The combination still needs section 11.2 item 4 evidence.
@@ -1799,7 +1799,7 @@ the Vulkan picture), `src/rt/gui.c` (the setting, the wing width and the softwar
   whatever the game clears with, and a frame presented again with no draw in between (a 30 FPS frame on a 60 Hz VBLANK)
   keeps its wings. `ge_wide_drawn` is true only when a wing primitive was really drawn since that clear; the
   presenter shows black wings otherwise.
-- **Presentation.** With `wide=fill` (Settings > Enhanced > Widescreen, off by default and never in Authentic), each
+- **Presentation.** With `wide=fill` (Settings > Enhanced > Picture > Widescreen, off by default and never in Authentic), each
   present sets the wing width from the window's shape (Adaptive, the default) or from a chosen fixed shape
   (`wideshape=16:9`, `21:9` or `32:9`, #4966) and shows one (480 + 2D) x 272 picture: the left wing, the frame
   and the right wing. The Vulkan renderer composes it on the GPU (`gegpu_present`), the software renderer in
@@ -1855,7 +1855,7 @@ that builds one clip-space matrix per camera and tests object bounds against it.
     "mips": "off", "texpack": "off", "pad": "off", "shadow": "off", "peak": "off",
     "texscale": "off", "smart2d": "off", "depth": "off", "latency": "off",
     "hdr": "off", "lines": "off", "wideshape": "adaptive",
-    "glyphs": "off", "movie": "off"
+    "ffspeed": "3", "glyphs": "off", "movie": "off", "captions": "off"
   },
   "title_play": {
     "ULUS10000": {"mode": "ace", "af": "8", "texpack": "on"},
@@ -1889,9 +1889,10 @@ Ace sessions draw at in place of the library's (section 10.25; any other value f
 `"ace_offer": "pending"` keeps the offer until the game's page can show it. The value then changes to
 `"shown"`. A title that follows the library everywhere and has no offer record needs no entry.
 In an `"enhanced"` block, a missing `"load"` means `"auto"`, even in older files. Other missing parts and unknown
-values are off. A saved `"off"`, `"fast"` or `"auto"` still applies. A library mode other than `enhanced` is Authentic.
+values read as zero. That means 3x for Fast forward speed and Adaptive for Picture shape. A saved `"off"`, `"fast"`
+or `"auto"` for Loading speed still applies. A library mode other than `enhanced` is Authentic.
 A title's unknown mode follows the library. A file with no `"enhanced"` block starts in Authentic, with
-16x filtering, crisp text, the game badge and Automatic loading ready for Enhanced. Its `"title_play"` map is
+16x filtering, crisp system text, the game badge and Automatic loading ready for Enhanced. Its `"title_play"` map is
 still read, so a file that sets only `"title_play": {"ULUS10000": {"mode": "ace"}}` plays that title in Ace with the
 default Enhanced parts.
 
@@ -2022,7 +2023,7 @@ The code is `src/rt/gpu_sdl3vk/tex_scale.c` and its hook in `ge_gpu.c`'s texture
   `TEX_SCALE: exit (scaled=, queue_full=, discarded=, budget_peak_mb=, worker_ms=, workers=)`, also on the
   `SR_EXIT_AT_VBLANK` end.
   A run with either feature on also prints, at start, the line section 11.3.3 describes.
-  Section 10.4 applies: the run is an Ace run.
+  Section 10.4 applies to both Enhanced and Ace runs.
 - **A title it breaks.** A title whose fonts or pixel art suffer gets its off switch in its own package, never as
   per-title code in a generic file.
 - **Hot Shots Tennis and LittleBigPlanet keep smart 2D off.** Both draw text from an anti-aliased glyph page, one
@@ -2092,13 +2093,13 @@ at `s_twin`) for the Vulkan renderer, and in `src/rt/ge.c` (the comment at `s_tw
     fails, are host waits.
   - I/O speed: unchanged. The twin performs no guest I/O.
 - **Default.** Off for a new library. The Ultra graphics preset turns it on (section 10.1, #2280); the other presets
-  do not change it, so it keeps the library's value. The player's part "Full 32-bit colour" (the launch line's `twin=on`), choosing Ultra or `SR_GPU_TWIN_COLOR`
+  do not change it, so it keeps the library's value. The player's part "Full 32-bit color" (the launch line's `twin=on`), choosing Ultra or `SR_GPU_TWIN_COLOR`
   turns it on (see Setting). Turning it on by default needs section 11.2 item 4's "nothing worse" runs: picture-gate
   or route runs on *Hot Shots Tennis* and *LittleBigPlanet*, and a library sweep, each with the twin on against the
   same run with it off (#2050). The launch line carries its key (`twin`, below), which follows section 11.2 item 2:
   a library switch and a per-title switch, each off by default.
 - **Setting.** The launch line's `twin=off|on` (section 10.1), a required key: `twin=on` asks for full colour. The
-  player writes it from the part "Full 32-bit colour" (`"twin"`, `on` or `off`) on the library's Settings > Enhanced
+  player writes it from the part "Full 32-bit color" (`"twin"`, `on` or `off`) on the library's Settings > Enhanced
   page and on each title's own page (sections 10.5 and 10.9); it is off for a new library unless the player turns it
   on or chooses the Ultra graphics preset (the other presets leave it to the library, and a title's own value wins
   over Ultra).
@@ -2109,7 +2110,8 @@ at `s_twin`) for the Vulkan renderer, and in `src/rt/ge.c` (the comment at `s_tw
   asked for, the run names `twin` unavailable ("SR_GPU_TWIN_COLOR overrides it") in the report. `gpu-coherence-selftest`
   twin-key turns the twin on through `twin=on` alone, in both renderers, and checks the report, with the variable
   unset and set. A twin that the line or the variable turned on is reported on (`effective.twin` true, and in the
-  pause caption), so `SR_GPU_TWIN_COLOR=1` with the key off reports it too; `twin-key --twin-key off --twin 1` checks that. The twin takes effect only in Ace Mode: in an
+  pause caption), so `SR_GPU_TWIN_COLOR=1` with the key off reports it too; `twin-key --twin-key off --twin 1` checks that.
+  The twin takes effect in Enhanced and Ace. In an
   authentic run it stays off whatever the environment says, and a request prints one `TWIN: off (the host twin
   needs Ace Mode)` line. When the key asked for it and it does not come up (the `TWIN: unavailable` and `TWIN: off
   for the rest of the run` cases below), the run names `twin` unavailable on stderr and in the report; a twin that
@@ -2127,7 +2129,7 @@ at `s_twin`) for the Vulkan renderer, and in `src/rt/ge.c` (the comment at `s_tw
 - **Stamps.** `TWIN: on (colour=full|native, scale=<n>x)` at start, and `TWIN: exit (ops=, copies=, reseeds=,
   authentic_presents=, alloc_failures=)` at exit; the software renderer's are `TWIN: on (software renderer,
   colour=full|native)` and `TWIN: exit (software renderer, pixels=, units_copied=)`. Section 10.4 applies: the run
-  is an Ace run, refused as evidence.
+  is Enhanced or Ace, refused as evidence.
 
 ### 10.12. Texture Replacement
 
@@ -2139,7 +2141,7 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
 `src/core/nk_psp_inflate.c`, DDS images through `src/rt/texrepl_dds.c`) and its hook in `ge_gpu.c`'s scaled-copy path
 (`tex_xs_offer`, section 10.10).
 
-- **Settings.** A game's Enhanced page (section 10.5) has a **Texture pack folder** row: the player picks the pack's
+- **Settings.** Under Enhanced options (section 10.5), **Texture pack folder (Experimental)** selects the pack's
   folder (one that holds a `textures.zip` is read from that ZIP, below), and the row shows the folder's name, how
   many textures it lists and how many of the images it names are missing, or why it was refused. The folder picked may
   also be one the pack lies in (`nk_texrepl_find_pack`, #2580). When it holds no `textures.ini`, `textures.zip` or
@@ -2342,7 +2344,7 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     from the pack (a DDS's own, or the files listed for each level); the ones it does not bring are made from the last
     one it does, on a worker, by area in linear light and weighted by alpha (`nk_tex_mips_halve`), and until they are
     made the texture is drawn as the game made it. A texture whose levels do not each halve the one before is always
-    drawn as the game made it. xBRZ still scales only textures with one level.
+    drawn as the game made it.
 
   An image with every level it needs is finished work, so no worker is involved, and
   it is normally stored in the draw that finds it. Storing goes through the collect step scaled copies use, which
@@ -2424,7 +2426,7 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   describes and one `TEX_REPLACE: note:` line for each thing read and not applied (a file that cannot be read or decoded is
   noted at its first use, when it is found, not only counted), and at exit `TEX_REPLACE: exit
   (lookups=, hits=, misses=, left_alone=, queued=, bound_draws=, loaded=, load_failed=, skipped=, over_budget=, evicted=,
-  cache_peak_mb=, decode_ms=)`. Section 10.4 applies: the run is an Ace run.
+  cache_peak_mb=, decode_ms=)`. Section 10.4 applies to both Enhanced and Ace runs.
 - **Current limits.** When the Vulkan renderer first needs a replacement image, it loads and decodes it on the
   same thread that draws the game. If the image is in a ZIP, that thread unpacks it too. KTX2 replacements
   are not supported.
@@ -2791,7 +2793,8 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   tolerance=2)` when the renderer starts, followed by the line section 11.3.5 describes, the report's `glyphs`
   (`true`, or `false` with its reason under `unavailable`) and the feature words' `sharp game text`, and
   at exit `GLYPHS: draws (bound=, tiles_built=, tiles_kept=, tiles_stale=, page_decodes=, images=, capped=,
-  budget_short=, tiles_full=)` and `GLYPHS: exit (refused: <name>=<count>, ...)`. Section 10.4 applies: the run is an Ace run.
+  budget_short=, tiles_full=)` and `GLYPHS: exit (refused: <name>=<count>, ...)`.
+  Section 10.4 applies to both Enhanced and Ace runs.
 - **Limits.** One page holds at most 768 tiles; a draw past that is drawn as made (`tiles_full`). Text drawn as
   triangles is not rebuilt. A stroke about one texel wide that straddles two texels (a common width in small fonts)
   is sharpened less than one that falls in a single texel: on synthetic strokes the mean error against a supersampled
@@ -2852,11 +2855,11 @@ observe; this section says how it draws. The code is `draw_patch` and `ge_patch_
 both renderers share, so the software renderer and the Vulkan renderer draw the same finer triangles.
 
 - **Setting.** The `tess` key of the `SR_ACE` launch line (section 10.1): `tess=off`, or the factor `tess=2`,
-  `tess=3` or `tess=4`, a required key like every key but `tier`. In the player it is the part "Finer patches"
+  `tess=3` or `tess=4`, a required key. In the player it is the part "Finer patches"
   (`"tess"`: `2`, `3`, `4` or `off`) on the library's Settings > Enhanced page and on each game's own page
   (section 10.9). It is off in a fresh settings file, is in no graphics preset and is not turned on by choosing
-  Enhanced or Ace: a player turns it on, for the library or for one game. It takes effect only in Ace Mode: an
-  authentic run has no launch line, so its factor is never read, and a line with any other value is refused whole
+  Enhanced or Ace: a player turns it on, for the library or for one game. Authentic sets `SR_ACE=off`.
+  A line with an invalid factor is refused whole
   (`ACE_MODE: refused (bad value)`). The runtime reads the factor once when it starts, and there is no environment
   variable for it.
 - **Only triangle patches.** A line or point patch (`PATCHPRIMITIVE` 1 or 2) keeps the PSP's division: a finer
@@ -2881,7 +2884,7 @@ both renderers share, so the software renderer and the Vulkan renderer draw the 
 - **Stamps.** `PATCH_TESS: on (factor=<F>, at most 262144 vertices a patch draw)` at start, followed by the line
   section 11.3.7 describes, and `PATCH_TESS: exit (quads=<n>, capped_draws=<n>)` when the run ends, through
   `sr_at_process_end()`. `ACE_MODE: on (...)` carries `tess=`, the flight recorder's `runtime.enhancements` carries
-  the launch line, and the report's `effective` block has `"tess"`. Section 10.4 applies: the run is an Ace run.
+  the launch line, and the report's `effective` block has `"tess"`. Section 10.4 applies to both Enhanced and Ace runs.
 - **Tests.** `ge-patch-tess-selftest` runs the production `ge.c` software renderer:
   - the factor the `tess` key carries (`ace-selftest` pins the key, its values and its Ace gate);
   - factor F on a division d against the PSP's own division d x F, for a Bezier and a four-patch spline surface with
@@ -3918,7 +3921,7 @@ The render-target reads that decode at 1x (#2279; the README lists each with its
 - no scaled form exists, because the texture's texels are not the target's pixels: 8888 read as 16-bit or CLUT16,
   16-bit as 8888 or CLUT32, CLUT4, CLUT8, DXT, an address off the target's pixel boundaries, and depth read in a
   format whose texel is not one depth value. The 1x decode is the read, swizzled, mipmapped or at another width too;
-- a scaled form could exist but is not implemented, so these read at 1x and #2279 stays open for them, each in a
+- a scaled form could exist, but these reads still decode at 1x (`rtt-1x-reads`), each in a
   format whose texel is one of the buffer's values: a 16-bit target read as another 16-bit format, CLUT16 and CLUT32
   at the target's pixel size (but for an 8888 target read as CLUT32 through an 8888 palette with nearest
   filtering, which binds the target's image and looks the palette up in the shader: `rtt-palette`, #3230), a
@@ -4758,7 +4761,7 @@ The feature of section 10.14 (#2053). How it draws is described there; this entr
   finer triangles are host work on the GE thread, the thread the guest runs on, so a guest frame with many patches
   can take longer in host time. Not measured on a title.
 - **I/O speed:** unchanged.
-- **Tier:** Enhanced. **Default:** off, and Ace-only: an authentic run has no launch line, so it is never on there.
+- **Tier:** Enhanced. **Default:** off. It can run in Enhanced and Ace.
   It is in no graphics preset, because it changes GE timing.
 - **Nothing worse (section 11.2, item 4):** not shown. It may not be on by default before the runs item 4 lists
   exist.
@@ -4942,7 +4945,7 @@ so the pad sample it reads is younger when its frame reaches the screen.
 - **Tier:** Ace. **Default:** off. **Nothing worse (section 11.2, item 4):** the runs above, which have not been
   reviewed.
 
-#### 11.3.10. Short Loads (`load=fast`, Not Yet Admitted)
+#### 11.3.10. Short Waits (`load=fast`, Not Yet Admitted)
 
 The `load` Ace part of section 9.8, for a title that paces a loading screen with display waits of its own.
 
@@ -4960,7 +4963,8 @@ The `load` Ace part of section 9.8, for a title that paces a loading screen with
   priority, lower ones included, can then run as they would during the stock wait, and the waiter resumes at its
   next scheduling point instead of the next VBLANK. The decision its block causes always runs another ready thread
   first, even when the 1 µs is already over by then (`sched_delay_current_dispatching()`, `src/rt/sched.c`). A zero delay or a ready-queue rotation would not do this: on the
-  PSP, `sceKernelDelayThread(0)` returns without yielding even to a thread of equal priority (#340), and a rotation
+  PSP, `sceKernelDelayThread(0)` returns without yielding even to a thread of equal priority
+  ([`PSP-KERNEL-002`](HARDWARE_ORACLE.md#measured-to-date-index--exact-cells-only-do-not-generalize)), and a rotation
   yields only to threads of equal or higher priority, so a lower-priority thread would not run. `$v0` is then 0,
   which is what the stock function returns after its wait. With the key
   off, or where waits are not permitted (the stock call then returns `SCE_KERNEL_ERROR_CAN_NOT_WAIT` without

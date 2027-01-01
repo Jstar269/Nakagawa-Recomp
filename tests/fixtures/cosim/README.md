@@ -74,10 +74,8 @@ quietly redefining what `pc` means:
 Generated code does not maintain a **per-instruction** architectural PC. That is not
 the same as never writing `pc`, and the difference matters: `tools/codegen.py` does
 assign `s->pc` at a VFPU interpreter fallback, at a conditional branch whose target is
-outside the current function, and in the profile stubs. None of those shapes occurs in
-this fixture, which is why the per-lane assertion below is exact for these cells — and
-why adding a cell that contains one would have to revisit it rather than silently
-weaken it.
+outside the current function, and in the profile stubs. For the ordinary comparison the
+harness checks that AOT finishes with the seeded `pc`.
 
 | concept | lane `INTERP` | lane `AOT` |
 | --- | --- | --- |
@@ -85,7 +83,7 @@ weaken it.
 | next instruction | `next_pc` unmaintained | `next_pc` unmaintained |
 | branch owner | the branch owns its delay slot: condition and transfer target are read at the branch, the link register is written before the slot, and the AOT tier is not reconsulted at `pc+4` | same ordering, emitted statement by statement |
 | delay slot | `in_delay_slot` unmaintained | `in_delay_slot` unmaintained |
-| AOT handoff | — | `jr $ra` is the host return after its target is latched; a linked call resumes only when that target matches its explicit resume PC, otherwise AOT stops at a named fail-closed boundary |
+| AOT handoff | — | A linked call checks the latched return target against its resume PC. A nonlocal return can unwind to a live frame. An unhandled mismatch stops by name. |
 | interpreter handoff | writes `pc = destination` before dispatching into the registered native body | — |
 | exception future | asserted to leave `next_pc` and `in_delay_slot` at their seeded values | same, so a future COP0 BD/EPC model can define them without colliding with an existing consumer |
 
@@ -103,8 +101,8 @@ silently comparing the wrong thing.
 
 ## Cross-tier cells
 
-`xcall`, `xtail` and `xnest` add a third lane, `MIXED`: every native body **except one**. That is
-the seam the production AOT-gap floor actually crosses — native caller, dispatch miss,
+For cross-tier cells the second run uses `MIXED` in place of `INTERP`: every native body **except one**.
+That is the seam the production AOT-gap floor actually crosses — native caller, dispatch miss,
 production interpreter, back — and it is the one shape a whole-cell lane cannot express.
 `install_lane_mixed()` refuses to run if the omitted address was never registered, so a
 cell cannot degrade into a second all-native run and pass vacuously.
@@ -113,9 +111,8 @@ cell cannot degrade into a second all-native run and pass vacuously.
   tail-transfers on to a registered entry which reads the store back. It is an ordinary
   PASS, and it is the shape `tests/fixtures/production_smoke` (aot-gap) and the platform ladder
   already use.
-* `xcall` is the **returning call**, which no other gate exercises. Generated code emits
-  `dispatch(s, _t);` for a `jal`/`jalr` with no host return after it, so the caller's
-  native frame is still live. It is an ordinary PASS.
+* `xcall` is the **returning call**. A dispatched linked call carries its resume PC
+  through `dispatch_call_checked`, so the native caller can continue after the callee returns.
 * `xnest` turns `xcall` inside out: a native caller reaches an **interpreted** middle
   (`xnestmid`, the omission) whose own `jalr` calls a **registered** leaf. The guest
   expects the middle to resume at its link address, mark the accumulator and unwind its
@@ -207,8 +204,8 @@ reference parks twice too, because a park writes `s->pc`.
 
 Then every other cell is parked at each of its yield points once: what can be described has to go on
 exactly as the uninterrupted run, and at least one thread per cell has to. A call or a tail step that no
-record describes, or a body with no points, may be refused. `rarewrite` is left out: it ends its process
-by a named stop in every tier.
+record describes, or a body with no points, may be refused. The sweep skips `rarewrite`: AOT rejects
+its rewritten return target and the interpreter follows it.
 
 The first yield point of every case is the dispatcher's own, before any call record exists, and
 must be refused as `no-frames`; `xtailmid` and `flow-again` meet two of them.
@@ -261,9 +258,8 @@ is refused, not resumed; the direct-state gate (`display-smoke-direct-state`) ha
 
 ## Fail-closed negative corpus
 
-The comparison above only ever exercises *successful* execution, so none of the
-interpreter's refusals were covered: six safety guards could be deleted with every cell
-still agreeing. These are **interpreter-tier** assertions rather than lane comparisons,
+The ordinary comparisons do not exercise the interpreter's memory and instruction
+refusals. These are **interpreter-tier** assertions rather than lane comparisons,
 because lane `AOT` is deliberately more permissive — `MEM_*` absorbs an out-of-range
 access through `sr_oor()` — and teaching it to manufacture matching faults purely to fit
 a two-lane shape would be fabricating agreement.
@@ -272,7 +268,7 @@ Each case asserts the exact `SrGuestInterpResult`, the fault record, that no gue
 in the observed window changed, and that architectural state changed in exactly the
 declared ways. Alongside them:
 
-* a **sweep** of all 14 control encodings, each placed in a delay slot, so the property
+* a **sweep** of 14 representative control encodings, each placed in a delay slot, so the property
   asserted is "no control encoding is ever decoded as arithmetic" rather than one
   representative of it;
 * the `jalr rd, rs` **link-register shape**, which the two-lane comparison structurally
@@ -294,7 +290,7 @@ enforced from one side only — a hand-maintained list describing the *fixture*.
 checked the interpreter, so an opcode added with no cell behind it would have gone
 unnoticed, which is exactly the speculative coverage the claim rules out.
 
-The harness now asks the production decoder directly. Each candidate encoding is
+The harness asks the production decoder directly for its candidate set. Each encoding is
 executed as a real instruction; a form the interpreter does not decode fails closed as
 `SR_GUEST_INTERP_UNSUPPORTED` *at that pc*, and anything else means it was decoded. The
 decoded set must equal the set the cells execute, **in both directions**.
@@ -305,10 +301,8 @@ now requires the defined-zero function field as well.
 
 ## The cells
 
-Each cell is a self-contained guest function that relinquishes control through a
-register transfer, so "the cell returned" is a deterministic synchronization point
-in both lanes. Most end in `jr $ra`; `jrtail` ends in a computed tail call and
-returns through its callee's `jr $ra` instead.
+The [fixture recipe](generate.py) lists the entry cells and the bodies they call.
+Most return through `jr $ra`. The harness checks the rewritten-return cases separately.
 
 | cell | question |
 | --- | --- |
@@ -317,6 +311,7 @@ returns through its callee's `jr $ra` instead.
 | `ldst` | word/half/byte traffic, sign vs zero extension, sub-word store lanes |
 | `branch` | conditional branch delay-slot ownership, taken and not taken, condition read before the slot |
 | `branch_likely` | all nine compiler branch-likely forms, with real taken slots and annulled not-taken slots |
+| `branch_likely_int` | the integer branch-likely forms without COP1 |
 | `bitops` | `ext`/`ins` edge sizes, `seb`/`seh`, aliased `movn`/`movz`, and unsigned-to-float via `bltzl` |
 | `imm` | `addi`, `slti`, `sltiu` (unsigned against the sign-extended immediate), `andi`, `xori` |
 | `alu_more` | `sllv`/`srlv`/`rotrv`/`srav` with masked amounts, `nor`, `add`/`sub`, `clz`/`clo`, `max`/`min` |
@@ -331,7 +326,11 @@ returns through its callee's `jr $ra` instead.
 | `bself` | `b` to its own delay slot: the slot runs twice |
 | `eslot` / `eslot_likely` | a body entered (by `jal`) at the delay slot of a `bne` / `bnel` it loops back to: the entry word runs as the entry, then as the not-taken branch's slot, or not again when annulled |
 | `eslot_call` | the same entry on the delay slot of a `jal`: the entry word runs as the entry, then as the call's slot, and not again when leaf A returns |
+| `xing_taken` / `xing_likely` / `xing_fall_a` / `xing_fall_b` / `xing_dst` | taken branches, fall-through and annulment across entries |
+| `jal_pc_read` | `jal` to its own link address |
 | `link` / `linkr` | `jal` and `jalr` link semantics with a conventional `$ra`-preserving frame |
+| `rarewrite` / `rarewrite-dispatch` | a rewritten return target at a linked call and at the dispatcher |
+| `nonlocal` / `lj` | return past a caller and `longjmp` into a live frame |
 | `jrslot` / `jrtail` | a computed call and a computed tail call whose delay slots rewrite the target register |
 | `jrlow` / `jrlowx` / `jrlowtail` | a `jalr` to an entry + 2 (and + 1 into an interpreted callee, lane MIXED) whose callee returns to its resume PC + 3, and a `jr` to an entry + 3: the PSP clears bits 1:0 of the target (pspautotests e37443a6 `tests/cpu/jump/unaligned.expected`, recorded on a PSP), which the harness checks in both lanes |
 | `cslot_call` / `cslot_branch` / `cslot_dst` | a branch onto the delay slot of a `jal`, and of a conditional branch, whose next word is another entry: the slot runs once as an ordinary word and the guest goes on into that entry (the conditional form stops at the entry only in the split lane) |
@@ -340,14 +339,15 @@ returns through its callee's `jr $ra` instead.
 | `fpu` | scalar FPU over the #120 helper path, re-run under all four FCR31 rounding modes and with FS set |
 | `fpu_moves` | raw `mtc1`/`mov.s`/`mfc1` and `swc1`/`lwc1` traffic for NaNs, denormals, negative zero and integer aliases |
 | `fpu_compare` | all `c.cond.s` predicates with quiet/signaling NaNs on either operand side; checks FCC0 results |
-| `fpu_aot` | AOT-only instruction inventory checked against the independent scalar-FPU reference |
+| `fpu_interp` / `fpu_interp_nan` | scalar COP1 forms, NaNs and FCR31 masking |
+| `fpu_aot` | generated body checked against the independent scalar-FPU reference |
 | `rs` / `rs_mid` / `rs_inner` / `rs_tail` / `rs_frame` / `rs_unframe` / `rs_jump` / `rs_hop` / `rs_leap` / `rs_far` / `rs_dive` / `rs_skip` / `rs_deep` / `rs_over` | **resume at a PC**: a three-deep call chain whose loops park, and a TAIL transfer into a body that parks (see above) |
 | `xcall` / `xtail` / `xnest` | **cross-tier** — a returning call and a tail transfer that each drop into the interpreter mid-run and hand back, and an interpreted caller that calls back into a registered body |
+| `xsibtail` / `xsibcall` | tail and linked calls into an interpreted body that hands a live frame to native code |
 | `spleak` | **positive control** — an unbalanced `$sp` epilogue |
 
-`spleak` is not a defect fixture. It pins the one architectural asymmetry the
-lanes genuinely have: generated code closes every callable entry with
-`s->r[29] = _sp_entry` on an o32 callee-saved-SP assumption, while the
+The `spleak` control checks a deliberate asymmetry. The generated wrapper
+restores the entry `$sp` on an o32 callee-saved-SP assumption, while the
 interpreter executes only the instructions present. The cell declares that `r29`
 must differ — and *nothing else* — so a comparator that stopped detecting it
 fails, and so does one that started reporting extra fields.
@@ -382,7 +382,7 @@ There is no scalar FPU madd/msub implementation to claim: the similarly named
 instructions in the fixture are integer HI/LO `madd`/`msub`.
 
 The 38-value corpus is the Cartesian product of both operands, four FCR31 rounding
-modes and FS clear/set: 11,552 contexts and 912,608 exact result checks per run.
+modes and FS clear/set: 11,552 contexts and 912,608 checks per run, including `EXPECTED_UNKNOWN`.
 It includes signed zero, both infinities, quiet/signaling NaNs, both subnormal
 edges, the inexact subnormal-to-minimum-normal tie, conversion limits,
 directed-rounding ties, maximum finite values and the repository's PSP rounding
@@ -410,14 +410,11 @@ a positive signaling NaN. A signaling NaN in `ft` and a negative signaling NaN s
 
 Generated code models `jal`/`jalr` as a host **call**: the callee runs as a
 nested C frame and its `jr $ra` is a host return after the latched guest target
-is checked against the call's explicit resume PC. A mismatch stops before the
-native caller continuation; it is not translated into an arbitrary cross-frame
-host jump. A computed transfer whose
-target is *not* a registered function entry therefore returns into the middle of
-an already-executing native body and double-executes it. Every computed transfer
-in this fixture consequently targets a leaf that ends in `jr $ra`. A `jalr`
-naming a link register other than `$ra` cannot be exercised coherently under that
-model and is recorded as the next expansion rather than faked.
+is checked against the call's explicit resume PC. A nonlocal return can unwind
+to an enclosing call or continue inside a live frame. The interpreter can run
+an unregistered callee and return to the native caller at its call boundary
+(`xcall`). The negative corpus checks a `jalr` that links into `$t1` directly
+in the interpreter.
 
 ## What this proves, and what it does not
 
@@ -467,7 +464,8 @@ branch-likely slot that always runs, an `ins` that keeps the old field). Two mor
 generator mutants break the body walk (#1730): one gives every `beq` no not-taken
 successor, and one drops the continuation after a delay slot that a branch lands on,
 with the emitter's own refusal removed so the kill is a divergence, not a build failure.
-The campaign counts any divergence as a kill; the first it reports for these is in
+For these mutants a nonzero exit with `cosim: FAIL` and a located divergence
+counts as a kill. The first divergence is in
 `bjoin` (its not-taken `beq`) and in `bslot` respectively, the cells built for them.
 One generator mutant plans the skips over labelled delay slots before the body's own entry
 label exists (#3163), so a transfer whose slot is the entry falls into the entry label and
@@ -499,11 +497,9 @@ interpreter's 12.
 Two interpreter guards are not killed by this gate, and each is layering rather than a
 hole:
 
-* deleting the `is_control_opcode()` guard inside `execute_noncontrol()` changes nothing
-  observable, because every control encoding also lacks an arithmetic handler and fails
-  closed through the default path. The sweep asserts the property; the guard becomes the
-  load-bearing layer only once a primary opcode is implemented that a control encoding
-  shares.
+* The 14 delay-slot examples also fail through the default path without the
+  `is_control_opcode()` guard in `execute_noncontrol()`. The sweep checks the
+  rejections, not which layer rejects them.
 * `sr_exec_span_owns_fetch()` is the *dispatch* authority predicate, not the
   interpreter's fetch path — `tests/native/dispatch_isolation_selftest.c` owns it, and it does
   fail when that predicate is weakened (measured).

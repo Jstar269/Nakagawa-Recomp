@@ -8,7 +8,10 @@ runtime, an interpreter floor, and HLE, moving toward low-level emulation.
 
 - **Private/public boundary:** reject game binaries/assets, firmware, decrypted modules,
   keys, saves, captures, traces, private addresses or paths in any file, test, document,
-  log, or CI artifact.
+  log, or CI artifact. The only exceptions: `AGENTS.md` names the reviewed PSP key tables in
+  `src/core/nk_psp_builtin_keys.c` and curated presentation media (section 5), and the facts that the contract of a
+  title manifest or an enhancement package permits (hard limits). The release signing page names the
+  [two public keys](../docs/RELEASE_SIGNING.md#the-public-keys-in-the-build) that only check update signatures.
 - **ABI and transfer safety:** `src/rt/recomp.h` `CpuState` is load-bearing. A layout
   change must bump `SR_CPUSTATE_ABI_VERSION` and update `tools/mem_debug.py`; MIPS `$ra`
   is `r[31]`, with no separate link register.
@@ -20,21 +23,23 @@ runtime, an interpreter floor, and HLE, moving toward low-level emulation.
   operation may return its modeled PSP error to the guest, reported visibly (`AGENTS.md` section 6);
   flag a change that returns one silently or
   that turns such an error into a whole-run stop or a host crash, or hides a miss behind success.
-- **Generic implementation:** no title-specific branches, title-keyed overrides or private guest
-  addresses in `src/rt/` or generic `tools/` code; a game's name or disc ID in a comment, test or
-  document is fine. Evidence-backed title behavior belongs in a manifest/config with
-  a retirement criterion.
+- **Player data and network:** a run that can write saves, settings or the library uses a disposable data folder
+  or a copy, never a person's profile. A player run needs `--user-data-root` and `SR_MEMSTICK` unset or redirected;
+  `tools/isolated_run.py` covers a direct runtime test only
+  ([how](../docs/TITLE_TESTING.md#isolation)). No test contacts an external service: it uses a
+  fake transport or a loopback server of its own (`AGENTS.md` hard limits).
+- **Generic implementation:** flag a break of the generic-core rule (`AGENTS.md` section 6): a title-specific
+  branch, title-keyed override or private guest address in `src/rt/` or generic `tools/` code. A game's name or
+  disc ID in a comment, test or document is fine.
 - **Evidence honesty:** preserve existing derived-code records. Code from an emulator or other
   upstream project is acceptable only under the import conditions in
-  [Importing compatible source](../CONTRIBUTING.md#importing-compatible-source) (GPL-compatible
-  licence, exact revision pinned, `PROVENANCE.md` and `CREDITS.md` entries, notices kept) and
+  [Importing compatible source](../CONTRIBUTING.md#importing-compatible-source) and
   labelled `derived-translated` (`AGENTS.md` section 4); reject code that breaks them, including undisclosed copying or
   line-by-line translation. A PPSSPP/JPCSP-derived interim behavior must meet the second-tier
   conditions in [the execution contract](../docs/ARCHITECTURE.md#current-execution-contract), and
   never be described as PSP-measured or independent. Unknown NIDs, behavior with no public
   reference, and unmeasured save-data or flash writes remain fail-closed. Do not present engineering
-  controls as legal conclusions, and never call project code clean-room or independent: it is
-  project-authored.
+  controls as legal conclusions; the wording rule for project code is `AGENTS.md` section 4.
 - **Host neutrality:** shared runtime and `*_posix.c` changes must build on Linux as well
   as Windows, and generic PSP semantics must not depend on Windows APIs.
 
@@ -51,29 +56,32 @@ runtime, an interpreter floor, and HLE, moving toward low-level emulation.
 
 ## Do not flag
 
-- Regenerated `PUBLIC_EXPORT.json` and `assets/public_provenance_ledger.json` that add or
-  remove exactly the entries for paths the same commit adds or removes, or a focused
-  provenance-refresh commit after a merge from `main`. The ledger carries claims only
-  (#1673), so a commit that only edits existing files leaves it unchanged. Flag a ledger
-  hunk in such a commit, entries for paths the commit does not add, remove or
-  reclassify, a refresh commit that changes anything else, or a head whose "Trusted
-  provenance attestation" check failed or did not run (the required Trusted CI verdict
-  judges it).
+- A regenerated `assets/public_provenance_ledger.json` that adds or removes exactly the entries
+  for paths the same commit adds or removes, or a focused provenance-refresh commit after a
+  merge from `main`. The ledger carries claims only (#1673), so editing an existing file's
+  contents leaves its claim unchanged; a refresh may still carry a newer claim from `main`, or
+  an authorized change of a class or its evidence. `PUBLIC_EXPORT.json` holds the policy profile, its version
+  and the exclusion lists, with no entry per path, so adding or editing a file leaves it
+  unchanged too. Flag a ledger change that none of these explains, or a refresh commit that
+  changes anything else. Flag a failed or missing "Trusted provenance attestation" on any head that requires it, whether
+  or not the head carries regenerated entries. When its only findings are new files that wait for the
+  maintainer's admission, that check and **Hygiene and security** are red as expected: note the blocker, not a
+  finding ([admission](../CONTRIBUTING.md#what-admission-means-for-your-pull-request)).
   Before flagging a ledger entry, attribute the hunk correctly. A unified diff's trailing
   context lines show the *next* entry's `path`, while the changed lines belong to the
   entry above the hunk. Compare that entry's path with the files the commit changes, not
   the path that follows it.
 - New `assets/public_source_profile.json` entries for files the same PR adds, provided
-  the attestation check passed on the head. Otherwise flag them as unauthorized public
-  paths.
+  the attestation check passed on the head, or only their admission is missing (the note above).
+  Otherwise flag them as unauthorized public paths.
 - Missing `Signed-off-by:` on any commit. A DCO sign-off is optional for every contributor
   (`docs/DCO_POLICY.md` section 4); an unticked template box is a question for the author, not a finding.
 - Merge commits from `main` into a PR branch; shared branches are not rebased or force-pushed.
 - Fail-closed public stubs such as `iso_unavailable.c`. Do not infer behavior from a filename: `src/rt/audio_sdl3.c` is the active public-safe SDL3 host-audio
   backend, not a stub.
 - Formatting-only differences already enforced by `.clang-format`, Ruff, or markdownlint.
-- Edits to generated `build/<game>/*_recomp_*.c`; those files are never committed. Flag
-  a PR only if it actually adds one.
+- A suspected hand edit to generated code under `build/`: those files are ignored and must stay untracked. Flag a
+  pull request that adds one, or a generated `*_recomp*.c` or `nk_lib_*.c` anywhere.
 
 ## Evidence expectations
 
@@ -84,8 +92,8 @@ runtime, an interpreter floor, and HLE, moving toward low-level emulation.
   `dispatch-selftest`, `hle-thread-selftest`, `selftest`, and `public-safe-verify`.
   Wire new selftests into a hosted target such as `native-core-tests` and keep Linux
   linkage valid.
-- Interpreter: `cosim-mutants` still kills every mutant. A changed pattern count means
-  update the mutant, not weaken the gate.
+- Interpreter: `cosim-mutants` still kills every mutant. When a mutant's source pattern no longer
+  matches the expected number of times, update the mutant; do not weaken the gate.
 - Docs: the docs and agent policy row of the
   [full gates](../CONTRIBUTING.md#the-full-gates), and resolved links, paths, flags, and Make
   targets.
@@ -96,7 +104,7 @@ runtime, an interpreter floor, and HLE, moving toward low-level emulation.
 Authors, human or agent, check these before requesting review; reviewers flag them.
 
 - **Repository terms.** Use the words the tree already defines: the *native player*; `NOT_RUN`, `BLOCKED` and `SKIP`
-  for unproven results; *no title-specific branch* and *title-specific HLE override*. Name exact commands and files
+  for unproven results; *no title-specific branch* and *title-keyed override* (the HLE tier is `TITLE_SPECIFIC_HLE`). Name exact commands and files
   (`python tools/import_audit_gate.py`, not "the import audit").
 - **Tracking.** Every new claim, roadmap item or milestone links its tracking issue.
 - **Boundaries.** Widening an allow-list or match pattern adds refused cases that pin its edge.
@@ -115,12 +123,17 @@ Authors, human or agent, check these before requesting review; reviewers flag th
   and point at the section that actually states a rule.
 - **CI claims.** State the platform and the routing condition; for example, hosted `python_tools` runs on Linux and
   only when a change routes Python.
-- **New public paths.** The private admission and policy delta are on the private authority repository's `main`
-  before the hosted attestation runs, except for a test the trusted
-  [test-file class rule](../docs/PUBLICATION_READINESS.md#the-test-file-class-rule) covers, which needs neither, and a
-  page the [documentation class rule](../docs/PUBLICATION_READINESS.md#the-documentation-class-rule) covers, which
-  needs no delta
-  ([step by step](../docs/PUBLICATION_READINESS.md#step-by-step-a-pull-request-that-adds-a-public-path)).
+- **New public paths.** A contributor lists each new file and where it came from in the pull request and, unless a
+  class rule covers it, leaves the admission to the maintainer; **Trusted provenance attestation** and **Hygiene and security** stay red until then
+  ([admission](../CONTRIBUTING.md#what-admission-means-for-your-pull-request)). The branch may be
+  pushed before that. The maintainer's agents put the private admission and policy delta on the private authority
+  repository's `main` before the attestation run that has to pass
+  ([step by step](../docs/PUBLICATION_READINESS.md#step-by-step-a-pull-request-that-adds-a-public-path)). A
+  test the trusted [test-file class rule](../docs/PUBLICATION_READINESS.md#the-test-file-class-rule) covers needs
+  neither, a page the
+  [documentation class rule](../docs/PUBLICATION_READINESS.md#the-documentation-class-rule) covers needs no delta, and
+  [issue forms, title manifests and Ace packages](../docs/PUBLICATION_READINESS.md#issue-forms-title-manifests-and-ace-packages)
+  have rules of their own.
 
 ### Professional finish
 

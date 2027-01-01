@@ -1,17 +1,17 @@
 # Platform portability
 
-The player is supported on Windows only. Several subsystems have portable seams, and Linux and Android
-builds exist for development (below), but a successful object compile is not the same as a linked, running port.
+Windows is the supported player platform. The [Linux archive](LINUX_DEVELOPMENT.md) and
+[Android app](ANDROID_DEVELOPMENT.md) are Experimental.
 
 ## Current dependency map
 
 | Area | Current state | Porting consequence |
 | --- | --- | --- |
-| Recompiler and guest memory | Mostly ISO C; guest arena is a 192 MiB host allocation | Compile on 64-bit targets, then validate address arithmetic, alignment, and memory budgets per device. |
-| Thread coroutines | Win32 fibers on Windows; `ucontext` plus `mmap` on glibc/musl POSIX; on Android (bionic has no `swapcontext`) and macOS (where it is deprecated) a stack-switch routine for x86-64 System V and AArch64, also selectable elsewhere with `SR_CORO_BACKEND_ASM` (`make coro-selftest-asm`); it is spelled for ELF and Mach-O, and `tools/test_native_host_backends.py` cross-assembles it for both | On macOS the main thread's stack bounds come from `pthread_get_stackaddr_np` and `pthread_get_stacksize_np`. Consoles need a supported platform backend behind `sr_coro`. |
+| Recompiler and guest memory | Mostly ISO C; the default guest arena is 192 MiB (see the compact Lite layout below) | Compile on 64-bit targets, then validate address arithmetic, alignment, and memory budgets per device. |
+| Thread coroutines | Win32 fibers on Windows; `ucontext` plus `mmap` on glibc/musl POSIX; on Android (bionic has no `swapcontext`) and macOS (where it is deprecated) a stack-switch routine for x86-64 System V and AArch64, also selectable elsewhere with `SR_CORO_BACKEND_ASM` (`make coro-selftest-asm`); it is spelled for ELF and Mach-O, and `tools/test_native_host_backends.py` cross-assembles it for both. The New 3DS uses an ARM hard-float switch | On macOS the main thread's stack bounds come from `pthread_get_stackaddr_np` and `pthread_get_stacksize_np`. Consoles need a supported platform backend behind `sr_coro`. |
 | Window, input, and presentation | Desktop builds use the SDL3/Vulkan presenter by default; GDI, Win32 input and the message pump are `_WIN32`-only behind the same `gui_*` API | Keep the SDL path portable and the GDI path in the Windows backend. |
 | Audio | SDL3 audio stream or the port's `sr_audio_*` backend | Portable in principle; validate device lifecycle, latency, and suspend/resume on each platform. |
-| Video decode | The common project-authored PSMF producer owns stream demux and AU boundaries; Windows uses Media Foundation; elsewhere the pinned, vendored FFmpeg n4.4 H.264 decoder subset (`src/rt/h264_ffmpeg_sub/`, LGPL-2.1-or-later, generic C, statically linked, no system FFmpeg) is the default `sr_h264` backend, and `H264_FFMPEG=0` keeps the fail-closed null backend | Android already builds the same subset for its ABI inside each title runtime (`nk_add_title_runtime` in `CMakeLists.txt`); validate decode speed on target devices (the C-only DSP paths are slower than SIMD). |
+| Video decode | The common project-authored PSMF producer owns stream demux and AU boundaries; Windows uses Media Foundation; Linux and Android use the pinned, vendored FFmpeg n4.4 H.264 decoder subset (`src/rt/h264_ffmpeg_sub/`, LGPL-2.1-or-later, generic C, statically linked, no system FFmpeg) as the default `sr_h264` backend, and on Linux `H264_FFMPEG=0` keeps the fail-closed null backend | Android already builds the same subset for its ABI inside each title runtime (`nk_add_title_runtime` in `CMakeLists.txt`); validate decode speed on target devices (the C-only DSP paths are slower than SIMD). |
 | HLE host services | `hle.c`'s host-path layer has Win32 and POSIX branches; the remaining platform calls are moving onto `nk_platform` | Move the remaining filesystem, clock/timezone, sleep and process-exit services onto the platform layer. `tools/test_platform_seam.py` pins branch counts only in `src/player`, `src/core` and `src/ui`, so the `src/rt/hle.c` layer is a manual-review item. |
 | On-screen keyboard | The project-authored in-window keyboard: `osk_overlay.c` is pure C (state machine and session; no host window, SDL or Win32) and `osk_overlay_paint.c` draws it over the SDL3/Vulkan window, on Windows too whenever that presenter can draw it. `osk_win.c` (modal Win32 dialog, `wchar_t` interface) is the Windows-only fallback where it cannot (`osk_text_entry.h`) | Change the seam to explicit UTF-16 code units and provide mobile/platform UI backends; the overlay already covers every host with the SDL3/Vulkan presenter. |
 | Savedata and ISO access | Already contain Windows/POSIX branches | Consolidate them into the same host filesystem layer and test path/case semantics. |
@@ -57,10 +57,10 @@ its reason.
 
 What the seam does not cover, by file: `package_builder.c` (tool discovery and the Windows
 prerequisite download), `setup_staging.c` (PPSSPP folder discovery and wide file calls), the
-durable replace of `library.json` (`nk_library.c` calls Win32 `MoveFileExW` directly; the
-input-profile and title-manifest writers do the same), and the file-local UTF-8 file
-primitives that `nk_platform.h` lists for units built without the platform layer. The
-`settings.json` writer is on the seam: it uses `nk_platform_sync_file` and `nk_rename_utf8`.
+durable replace of `library.json` and title manifests (`nk_library.c` and `nk_title_manifest.c`
+call Win32 `MoveFileExW` directly), and the file-local UTF-8 file primitives that `nk_platform.h`
+lists for units built without the platform layer. The `settings.json` and input-profile writers
+use `nk_platform_sync_file` and `nk_rename_utf8`.
 The `ALLOWLIST` in `tools/test_platform_seam.py` holds the complete list, with each reason.
 
 ### Device form (#5109)
@@ -109,14 +109,14 @@ What the host can do, such as build a game, never goes by the form. The plan, on
 
 - Keep `tools/nk_manager.ps1` and the current Makefile as the validated Windows path.
 - Run the synthetic Windows runtime-object CI gate; it needs no proprietary inputs.
-- Run the Linux host-neutral object gate. It deliberately excludes unresolved GUI/HLE platform
-  work and must not be described as Linux support.
+- Run `portable-core-objects` on Linux for the host-neutral subset without SDL3. The Linux
+  player and its headless smoke tests have separate CI steps.
 
 ### 2. Linux desktop
 
 1. Add a CMake target alongside the Makefile. Done (`CMakeLists.txt`); the Makefile stays the
    canonical Windows build.
-2. Split portable SDL3 GUI code from the GDI fallback.
+2. `gui.c` keeps the Win32 GDI fallback behind `_WIN32`. Linux uses the SDL3/Vulkan presenter.
 3. Introduce host filesystem, time, sleep, and OSK interfaces; implement POSIX backends. The platform
    layer and its POSIX backend exist (`src/core/nk_platform_posix.c`); `package_builder.c`,
    `setup_staging.c` and the `library.json` writer, listed above, are not on it.
@@ -142,10 +142,9 @@ Building and running it: [`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md).
 2. Add an Android-compatible coroutine backend instead of assuming `ucontext` availability. Done
    (`src/rt/sr_coro.c`). The scoped guest FP window has an AArch64 FPCR backend
    (`src/rt/fp_convert.h`); FS=1 flushing is done in software so it gives the x86 FTZ bits.
-3. Implement app lifecycle, scoped-storage/content access, touch/controller input, audio focus,
-   and suspend/resume behavior. A title runs in its own Android process (`:title`), the Android
-   form of the desktop's one child process per title.
-4. Select and validate a platform-appropriate video decoder.
+3. A title runs in its own Android process (`:title`). `TitleActivity` handles audio focus,
+   pause and resume. See the [Android checks](ANDROID_DEVELOPMENT.md) for storage and input.
+4. The title runtime builds the vendored FFmpeg H.264 decoder. Validate playback on the device.
 5. Measure the guest arena and graphics memory footprint on representative 64-bit ARM devices.
 
 ### 4. Consoles
@@ -204,8 +203,8 @@ That Linux test loads a synthetic image and calls a registered body. It uses no 
   tolerate repeated calls.
 
 The opt-in Lite guest-memory layout (`SR_LITE_COMPACT_MEMORY`) packs 32 MiB of RAM, 2 MiB of
-physical VRAM and 16 KiB of scratchpad into one host allocation. The CPU can address VRAM
-through all four PSP views. To exercise this layout on a Linux PC, use a separate build root
+physical VRAM, 16 KiB of scratchpad and any low flat-image backing into one host allocation.
+The CPU can address VRAM through all four PSP views. To try this on Linux, use a separate build root
 for the compact objects. The guest-memory suite builds its fixture for both layouts.
 
 ```bash
@@ -388,7 +387,7 @@ on the SD card, in one folder per disc:
 
 | SD path | Holds |
 | --- | --- |
-| `sdmc:/3ds/<game>/<game>.3dsx` | the application (with its `.smdh`) |
+| `sdmc:/3ds/<DISC_ID>/<DISC_ID>.3dsx` | the exported application with its SMDH embedded (the Make target names the file after `GAME_NAME`) |
 | `sdmc:/3ds/nakagawa-lite/<DISC_ID>/disc.iso` | the user's own disc image |
 | `sdmc:/3ds/nakagawa-lite/<DISC_ID>/program.bin` | the flat image the build was made from |
 | `sdmc:/3ds/nakagawa-lite/<DISC_ID>/modules/` | the disc's game modules, decrypted on the PC |
@@ -396,7 +395,7 @@ on the SD card, in one folder per disc:
 | `sdmc:/3ds/nakagawa-lite/<DISC_ID>/ms0/` | the title's Memory Stick (saves) |
 | `sdmc:/3ds/nakagawa-lite/<DISC_ID>/log.txt` | the log |
 
-These files come from the user's own disc. They go only from the user's PC to their own
+The disc image, flat image and game modules come from the user's own disc. They go only from the user's PC to their own
 console and are never shared (AGENTS.md Section 5).
 
 On start the application checks, each a named stop on the bottom screen:
@@ -556,11 +555,10 @@ format, texture/filtering and feedback, and the fragment operations in GE order.
 per-primitive decision selects exact drawing, a named opt-in approximation or named coherent
 software fallback. The decision also specifies destination access (none, snapshot of a
 named generation/rectangle or ordered read-modify-write) and depth-order guarantees. Use
-prepared triangles for supported sprite, line and point paths. For example, the current
-GE/Vulkan interface routes antialiased non-clear lines through software. Retain that behavior
-while any hardware equivalent remains unproved. See `gpu_state_unsupported_reason`, `line_forced`,
-`batch_reads_dst`, `append_stencil_passes` and `software_fallback_handover` in
-`src/rt/gpu_sdl3vk/ge_gpu.c`, and `coherence_run_fallback_reasons` (its antialiased-line cases) in
+prepared triangles for supported sprite, line and point paths. Vulkan draws antialiased lines.
+Active mip levels or sampling the line's own framebuffer force a textured line onto the software
+GE. See `gpu_state_unsupported_reason`, `line_forced`, `batch_reads_dst`, `append_stencil_passes`
+and `software_fallback_handover` in `src/rt/gpu_sdl3vk/ge_gpu.c`, and the `line_forced` cases in
 `src/rt/gpu_sdl3vk/ge_gpu_selftest.inc`.
 
 The driver supplies opaque images, upload/copy/blit, submission, and poll/wait for reads.
@@ -587,7 +585,7 @@ affect admission for each draw.
   later CPU write. Keep the only newer copy on failed readback, failed handover or eviction.
   Preserve the Vulkan rules across a stride or format change. Above 1x, authoritative guest
   colour and depth use the top-left device sample of the guest pixel. See `target_descriptor`,
-  `readback_discard_target`, `target_readback_span`, `target_submit_before_destroy`,
+  `readback_discard_target`, `target_readback_span`, `target_submit_before_rekey`,
   `target_rekey` and `hook_vram_read` in `src/rt/gpu_sdl3vk/ge_gpu.c`.
 - Submit preceding writes and synchronize destination colour and the current depth surface
   before handing a declined draw to software. Separate an admission decision from execution:
@@ -774,7 +772,7 @@ The tests below are acceptance criteria for GL. Named Vulkan cells need to run a
 
 Window controls and diagnostics also serve Authentic. The render notice is independent
 of the game badge. `tier` labels the run. Presets and Performance mode
-select settings before rendering. No build offers `smooth=match`.
+select settings before rendering. Smooth motion supports `smooth=x2` and Match display (`smooth=match`) on Vulkan.
 
 ### Collision and admission boundaries
 
@@ -829,9 +827,9 @@ correctness, physical performance, or hosted acceptance.
 ([#283](https://github.com/Jstar269/nakagawa-recomp/issues/283)), and it landed in
 [#1263](https://github.com/Jstar269/nakagawa-recomp/pull/1263). The shared stream path uses the
 project-authored PSMF producer for program-stream parsing and AU boundaries, behind the `sr_h264`
-seam. Windows decodes with Media Foundation; elsewhere the vendored FFmpeg H.264 subset in the
-table below is the default backend. A build without a usable backend
-(`H264_FFMPEG=0` off Windows) returns `H.264 backend unavailable; in the works (#283)` and does not produce a placeholder frame.
+seam. Windows decodes with Media Foundation. Linux and Android default to the vendored FFmpeg
+H.264 subset. The null backend (New 3DS or `H264_FFMPEG=0` on Linux) returns
+`H.264 backend unavailable` and does not produce a placeholder frame.
 
 ### Backend conformance contract
 
@@ -860,9 +858,9 @@ must not silently weaken this contract.
 | FFmpeg/libavcodec H.264 decoder | **Chosen** (#283). A pinned subset of FFmpeg n4.4 (the pin of the ATRAC3+ import) is vendored under `src/rt/h264_ffmpeg_sub/`: LGPL-2.1-or-later, LGPL configuration only (no `--enable-gpl`, no `--enable-nonfree`), combined with the project's GPL-3.0-or-later terms. | Statically linked with generic C paths only; byte-exact manifest in `src/rt/h264_ffmpeg_sub/PROVENANCE.md`, notices in `NOTICE.md` and `CREDITS.md`. H.264 is patent-encumbered in some jurisdictions: the project ships no encoder and the decoder runs only on the user's own PSP movies. Windows keeps Media Foundation. |
 | dav1d | Not a candidate: it decodes AV1, not H.264. | No H.264 backend may be represented by dav1d. |
 
-`H264_FFMPEG` selects the FFmpeg backend: `1` builds the vendored subset and makes it the
+In the desktop Makefile, `H264_FFMPEG` selects the FFmpeg backend. `1` builds the vendored subset and makes it the
 decoder where no platform decoder exists, `0` keeps `h264_null.c` failing closed. The default is
-`1` off Windows and `0` on Windows, where Media Foundation (`h264_mf.c`) stays the backend. The
+`1` on Linux and `0` on Windows, where Media Foundation (`h264_mf.c`) stays the backend. The
 build needs no FFmpeg package, headers or `pkg-config`. Setting `SR_NOH264` still disables the
 decoder at run time.
 
@@ -917,11 +915,9 @@ The local inner loop on the Windows development host is mingw32 only, but hosted
 therefore pass every local gate and still fail hosted CI, and the failure arrives as a *compile*
 error inside unrelated-looking Python suites rather than as a portability complaint.
 
-Six modules compile `src/core/nk_platform_posix.c` with the host C compiler on a non-Windows
-host: `test_native_host_backends`, `test_iso_parity`, `test_second_title_ingest`,
-`test_nk_core`, `test_title_manifest_parity` and `test_app_identity` (its per-user folder
-harness). `test_android_build` checks that the Android plan lists the backend, without
-compiling it here. These are the ones to run:
+For the POSIX backend, start with the six suites below. On Linux `test_lint_docs` also
+links `nk_platform_posix.c`, and `test_android_build` compiles it in host harnesses with
+Android stand-ins.
 
 ```bash
 cd tools && python3 -m unittest test_native_host_backends test_iso_parity test_second_title_ingest \
@@ -934,7 +930,7 @@ On this host WSL reproduces the runner closely (Ubuntu 24.04, gcc 13.3.0):
 wsl.exe -e bash -lc 'cd "$(wslpath "<workspace-root>/worktrees/<worktree>")/tools" && python3 -m unittest test_native_host_backends test_iso_parity test_second_title_ingest test_nk_core test_title_manifest_parity test_app_identity'
 ```
 
-The harness compiles with `gcc -std=c99 -Wall -Wextra -Werror`, so a missing declaration is a
+The native host harness compiles with `gcc -std=c99 -Wall -Wextra -Werror`, so a missing declaration is a
 build failure rather than a warning.
 
 ### Feature-test macros are the trap
@@ -950,7 +946,7 @@ compiles to an implicit `int`, and `-Werror` rejects every suite that builds the
 
 Prefer `_XOPEN_SOURCE 700`, which is the portable spelling and implies POSIX.1-2008. glibc's
 `_DEFAULT_SOURCE` exposes the same declarations but does not carry to musl or the BSDs, and this
-file is the POSIX backend for every non-Windows target.
+file serves Linux, macOS and Android. The New 3DS has its own backend.
 
 ### Linker spellings follow the host
 
@@ -961,9 +957,9 @@ those options from it and from the build's target. Unused-section removal is `$(
 spelling (macOS, [#329](https://github.com/Jstar269/nakagawa-recomp/issues/329)), and
 `-Wl,--gc-sections` everywhere else: GNU ld, the MinGW linker, and the NDK's lld, which a Mac
 building for Android uses. No make link line names the raw option; `tools/test_build_truth.py`
-(`LinkerSpellingTests`) fails if one does. The two Python helpers that link a program,
-`tools/nk_cli.py` (the VRAM decoder) and `tools/test_cpu_lle.py`, choose the same way from
-`sys.platform`. To see another host's link lines, pass `HOST_KIND` with a dry run; on Windows,
+(`LinkerSpellingTests`) checks the Make rules. Python callers that select the spelling from
+`sys.platform` include `tools/nk_cli.py`, `tools/test_cpu_lle.py` and `tools/test_guestmem_c.py`.
+To see another host's link lines, pass `HOST_KIND` with a dry run. On Windows,
 also clear `OS`, or the target stays Windows. For example,
 `mingw32-make -n OS= HOST_KIND=Darwin profiler-selftest` shows `-Wl,-dead_strip`.
 

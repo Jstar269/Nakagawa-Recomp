@@ -6,10 +6,11 @@
 > `tools/nk_cli.py build-package <disc_id>` resolves the executable from a library disc
 > image, or from the decrypted `EBOOT.elf` in the title's folder for an encrypted disc (the
 > player decrypts it from the user's disc, #1494), and the
-> player consumes the resulting package. The player checks each disc against Redump's PSP
-> list, and the release ZIP carries the pinned build tools in `prereqs/`. The per-user Windows
-> installer is built by `tools/build_installer.py` and checked in CI; a precompiled,
-> compiler-free end-user route (#308) is not built.
+> player consumes the resulting package. For disc checks it uses the imported Redump PSP
+> list if present, otherwise the bundled list. The release ZIP carries the pinned build tools
+> in `prereqs/`. The per-user Windows
+> installer is built by `tools/build_installer.py` and checked in CI. Each game is compiled
+> locally from the user's own copy.
 
 ## 1. Context and Goals
 
@@ -57,21 +58,22 @@ The native player loads a generic runtime engine, which dynamically loads a titl
 
 > **Implementation boundary:** the public source validates and launches a prepared
 > runtime as a child process, and the library's **BUILD GAME** action creates that
-> runtime from a staged disc entry with live progress. It does not create a runtime
-> from an arbitrary ISO in one click; that, and the distribution work in Section 4,
-> remain target work.
+> runtime from a staged disc entry with live progress. By default, the player queues
+> eligible games as they are added (Section 6).
 
-The native player (`nakagawa_player`) acts as an authentic front-end and library manager. When a game is launched, it constructs a typed `NkLaunchSession` and spawns the title's standalone recompiled runtime as an isolated child process via `nk_platform_spawn_process`.
+The native player (`nakagawa_player`) constructs a typed `NkLaunchSession`. On desktop `nk_launch.c` starts a child
+process through the platform layer, with an output relay or launch lock when needed. On Android the runtime runs
+in a separate app process.
 Communication and handoff occur via:
 
-* Clean environment variables: `PSP_ISO`, `SR_FPS_CAP`, `SR_GPU_GE=1`, `SR_DEBUG`.
+* Launch overrides include `SR_FPS_CAP`, `SR_GPU_GE=1`, `PSP_ISO` for a disc image and `SR_DEBUG=0x20` in benchmark mode.
 * Process lifecycle tracking: native wait, status queries, and platform-specific termination (forced on Windows; SIGTERM with bounded grace and SIGKILL escalation on POSIX). A stop reaches the program and what it started, and is forced again once a second while the program is still seen running; `nk_platform_terminate_process` in `src/core/nk_platform.h` lists what it reaches on each system, and what is left: only a program the system itself cannot end, such as one with a thread stuck inside a driver.
 * A game ends with its launcher, however the launcher goes (closed, crashed or killed), so it never plays on unseen: on Windows through the launcher's kill-on-close job, on Linux through the parent-death signal, set from a thread that lasts as long as the launcher (`nk_platform_posix.c`, "A game ends with its launcher"). A game started from a shortcut or from Steam is started by the player too, which waits for it. An Android title is another app process and lives by Android's rules; macOS has no such tie.
 
 * **Advantages:**
   * **Total Fault Isolation:** A crash or abort in guest execution never brings down the launcher UI. The launcher detects child process exit, captures the exit code, and reports diagnostic facts cleanly to the user.
-  * **Independent Optimization:** Each title binary is compiled with its exact manifest tuning (`RUNTIME_OPT`, `RECOMP_OPT`, custom span definitions) without polluting other titles.
-  * **Sandboxing & OS Portability:** Native child processes follow standard OS process lifecycles on Windows, Linux (SteamOS/Steam Deck), and macOS.
+  * **Independent Optimization:** Package builds use the title's spans. `RUNTIME_OPT` and `RECOMP_OPT` default to `-O2` and `-O1` unless the caller sets them.
+  * **OS Portability:** Native child processes follow standard OS process lifecycles on Windows, Linux (SteamOS/Steam Deck), and macOS.
   * **Boundary benefit:** Keeps the launcher and title runtime in separate processes;
     regression risk and title acceptance still require focused testing.
 
@@ -85,7 +87,7 @@ list is not evidence that a distributable installer or title package exists:
 * `src/core/nk_types.h`: `NkGameEntry`, `NkResult`.
 * `src/core/nk_platform.h`: `NkProcessHandle`, `nk_platform_spawn_process`, `nk_platform_is_process_running`, `nk_platform_wait_process`.
 * `src/core/nk_platform_win32.c`: Win32 `CreateProcessW` with UTF-16 executable/command-line conversion, environment block generation, and wait handles.
-* `src/core/nk_platform_posix.c`: POSIX `fork` + `execv` with environment configuration.
+* `src/core/nk_platform_posix.c`: POSIX `fork` + `execve` or `execv`.
 * `src/core/nk_launch.h` & `src/core/nk_launch.c`: typed `NkLaunchSession` candidate resolution, environment construction, and process lifecycle management.
 * `src/player/ui/player_ui_nk.c`: the launcher's "PLAY" / "STOP GAME" action triggers.
 
@@ -98,10 +100,10 @@ first and each OS is a thin wrapper around them):
 
 | Target Environment | Packaging Strategy | Binary Artifacts |
 | --- | --- | --- |
-| **Windows x86-64** | Portable ZIP, and beside it an optional per-user `Setup.exe` with the same files ([#2208](https://github.com/Jstar269/nakagawa-recomp/issues/2208), [`SETUP.md`](SETUP.md#windows-installer-setupexe)). No MSI or MSIX | `nakagawa_player.exe` (`nakagawa_core` linked statically), `build/<game>/<game>.exe`, SDL3.dll, SDL3_ttf.dll + resolved closure, `THIRD_PARTY_NOTICES/` |
-| **Linux / Steam Deck** | Tarball plus a per-user `.desktop` entry, written by the same stager (`tools/stage_install.py`). No AppImage. No Flatpak: its sandbox conflicts with the host compiler the player needs | `nakagawa_player`, `bin/<game>`, `libSDL3.so` |
+| **Windows x86-64** | Portable ZIP, and beside it an optional per-user `Setup.exe` with the same files ([#2208](https://github.com/Jstar269/nakagawa-recomp/issues/2208), [`SETUP.md`](SETUP.md#windows-installer-setupexe)). No MSI or MSIX | [Install image](#the-install-image-read-only), including `bin/nakagawa_player.exe` and its DLLs |
+| **Linux / Steam Deck** | Tarball with an optional per-user `.desktop` entry, written by the same stager (`tools/stage_install.py`). No AppImage. No Flatpak: its sandbox conflicts with the host compiler the player needs | `bin/nakagawa_player`, `bin/libSDL3.so.0`, `bin/libSDL3_ttf.so.0` |
 | **macOS ARM64** | Not supported; an App Bundle (`Nakagawa.app`) is the intended form | `Nakagawa.app/Contents/MacOS/nakagawa_player`, helper executables in `MacOS/` |
-| **Android** | Not supported for play; a development APK holds the launcher and the showcase demos (see `ANDROID_DEVELOPMENT.md`). The user may move their own packages and saves to their own device; Experimental: `nk_cli.py build-package --target android` builds a disc's stock package on the PC into `exports/android/<disc id>/`, laid out as the app's package inbox | the APK's native libraries |
+| **Android** | [Experimental on ARM64](ANDROID_DEVELOPMENT.md#play-on-an-android-handheld-experimental). Build the game on a PC with **Build for Android (Experimental)** or `python tools/nk_cli.py build-package <DISC_ID> --target android --android-apk <the installed .apk>`, then import the `.nkandroid` file on the device | `nakagawa-recomp-<version>-android-arm64.apk` |
 
 Roadmap items decided with the table:
 
@@ -248,7 +250,6 @@ directory, so it does not apply to the data root.
 | `required_local_assets` | Manifest title-data/resource roots, selected or optional guest PRXs, and host SDL3/SDL3_ttf/Vulkan runtime requirements. These are references; title assets are not copied into the package. |
 | `build_report` | Relative path `build-report.json`. |
 | `cache` | Versioned AOT/native cache key, codegen options, and runtime ABI compatibility decision. |
-| `completion-manifest.json` | Completion marker containing the cache key, the exact title input identity, and SHA-256 for every file retained in the package; written last. |
 
 The v3 player package contains the files needed to launch and validate the
 title: its executable, runtime DLLs, generated guest image, declared guest
@@ -261,11 +262,11 @@ whatever their names. The generated code is first kept in the AOT-stage cache,
 recorded once when it is written; a stage the planner refused or that no longer
 matches its record is replaced, never re-signed. The build report's
 `artifacts.compiled_objects` still lists every object the build compiled and
-linked. A v3 completion manifest is then written over the retained file set,
-every guest module the package was built against must be present, and the
-package is validated before promotion. This does not
-weaken artifact checking: every retained file is still covered by the manifest
-and hashed by the player. V2 packages continue to be checked with their original
+linked. The last file written is a separate `completion-manifest.json` (schema 2).
+It records the cache key, the exact title input identity and the SHA-256 of each
+retained artifact. Every guest module the package was built against must be present.
+The package is validated before promotion and the player hashes each artifact.
+V2 packages continue to be checked with their original
 manifest and generated-object rules.
 
 Packages built for an experimental title also retain `title-manifest.json`, the exact manifest
@@ -333,14 +334,13 @@ exports them; the player offers **Play online** by it, and a report without it o
 `<game>_recomp_coverage.json`: owned, unowned, translated and interpreter-only words and
 functions from the canonical CFG ([`DEBUGGING.md`](DEBUGGING.md#execution-share-and-static-coverage));
 it is `null` only for a generation stage that predates the report. `unsupported.imports`, `unsupported.instructions`,
-and `unsupported.regions` are always arrays. Each listed boundary includes a
-reason, status `in the works`, and its tracking issue: import coverage uses #71;
-unsupported Allegrex translation and AOT function regions use #118. Empty arrays
+and `unsupported.regions` are always arrays. Each entry has status `in the works` and
+`tracking_issue: null`. Imports give a classification, instructions and regions a reason. Empty arrays
 mean the analyzer/code generator did not report that boundary for these inputs;
 they do not establish title acceptance. These records do not patch behavior:
 generated unsupported functions retain the runtime's fail-closed path.
 
-`build-report.json` is the one package artifact whose size grows with the title,
+`build-report.json` grows with the number of findings,
 because it carries one record per AOT gap, unsupported instruction and analysis
 diagnostic; a measured flagship report is about 1.3 MB. The package reader
 therefore bounds it at 4194304 bytes and 262144 structural nodes instead of the
@@ -585,8 +585,8 @@ package since v0.0.1 records it, and the native validator already requires it:
 
 | Value | Where the package records it | What it covers |
 | --- | --- | --- |
-| `runtime_source_digest` | `cache.key.native.components` | `src/rt`, `src/core`, `src/ui` and the third-party headers they include (`third_party/clay`, `stb`, `portable-snippets`), the `Makefile` and `mk/*.mk`, `assets/vfpu` (`package_cache.source_tree_digest`) |
-| `analyzer_sha256` | `cache.key.aot.components` | `tools/analyze.py` and every other `tools/` file that decides the generated code: the ones it, `tools/codegen.py` and `tools/title_codegen_plan.py` import, directly or through another file, plus `src/rt/hle_evidence.h` and `tools/nid_corpus.json` (`package_cache.ANALYZER_SOURCES`, `analyzer_sources_sha256`) |
+| `runtime_source_digest` | `cache.key.native.components` | Runtime and third-party sources in `package_cache.RUNTIME_SOURCE_DIRECTORIES`, the `Makefile`, `mk/*.mk` and `assets/vfpu` (`package_cache.source_tree_digest`) |
+| `analyzer_sha256` | `cache.key.aot.components` | `tools/analyze.py` and the other inputs listed in `package_cache.ANALYZER_SOURCES` (`analyzer_sources_sha256`) |
 | `codegen_sha256` | `cache.key.aot.components` | `tools/codegen.py` |
 | `planner_sha256` | `cache.codegen_options` | `tools/title_codegen_plan.py` |
 
@@ -603,9 +603,8 @@ variant it was built as). Each is built on its own and records its own values,
 and the card judges the one the game's settings select. PLAY starts that
 package and a normal rebuild builds it.
 A package whose values differ is *outdated*: rebuilding it compiles this
-version's runtime, and regenerates its C when the translator changed. These
-are exactly the components the build tools compare before they reuse a
-package, so "outdated" means "a rebuild would change it".
+version's runtime, and regenerates its C when the translator changed. The
+build cache also checks inputs outside this source identity, such as the compiler.
 
 An outdated package is not incompatible. Nothing in the format changed, the
 validator accepts it, and it launches. A package that records no identity
@@ -755,22 +754,20 @@ with no limit. A relayed run's file never passes
 launcher holds a fixed amount of memory for it:
 
 * Output up to 16 MiB is the file, byte for byte.
-* Past that, the file keeps the run's first MiB (startup, versions, the first
-  failure), then one line that says what was left out, then the latest output:
+* Past that, the file keeps the run through the last line ending in the first
+  MiB (the whole MiB if none ends there), a cut notice, then the latest output:
   of the last 8 MiB the run had written when the file was cut, everything from
-  the first line start in their first 64 KiB (so at least 8 MiB less 64 KiB),
+  the first line start in their first 64 KiB (from byte one if none starts there),
   then all the run wrote after the cut, up to the bound. The line reads
   `[nakagawa] OUTPUT_CUT: <N> bytes of this run's output were left out here to
   keep this file within 16 MiB: ...`, with how much the run had written by then.
-* The `BOOT_EVENT` lines of the part left out follow that line (the latest 64 of
-  them; the line counts any others), so a stop or a stall the run reported
-  stays in its log.
-* Every line that holds `BOOT_EVENT`, or that names a stop with
-  `SEMANTIC_BOUNDARY`, reaches the player as it is read, before
-  the file is written, wherever the bound later cuts: a named stop in the part
-  left out still names the card. Once the player reads them, a game that writes
-  more than 256 KiB of such lines faster than the player takes them waits for
-  it; none is dropped.
+* The latest 64 `BOOT_EVENT` lines from the gap follow the notice, which counts
+  any others left out.
+* Before writing the file, the relay queues lines containing `BOOT_EVENT` or
+  `SEMANTIC_BOUNDARY:` followed by a space for the player, even if a later cut
+  drops them. It skips log markers, lines containing NUL and lines longer than 1023
+  bytes before the newline. Until the player's first read, a full 256 KiB queue
+  drops the oldest line. After that the relay waits for room.
 * If a seek, write or truncate of the file fails, the relay stops writing and
   never opens the file again. It still reads the game's output and passes the
   events to the player. The developer log and the launcher's stderr name the
@@ -780,11 +777,10 @@ launcher holds a fixed amount of memory for it:
   process the game started that still holds the output does not keep it
   waiting longer: the developer log says the output was still open, and the
   file keeps what arrived. On Windows the game's job then ends such a process.
-* On Linux and macOS a game outlives its launcher, as before the relay (#2744):
-  relayed, the game program ignores `SIGPIPE` for its whole run, so once the
-  launcher has ended or stopped reading, a write of its output fails with
-  `EPIPE` and is lost, and the game goes on. A program the game starts inherits
-  that. On Windows the game's job ends the game with its launcher.
+* On Linux and macOS a relayed game ignores `SIGPIPE`, so a write after the
+  reader closes fails with `EPIPE`. This does not keep a Linux game alive when
+  its launcher exits. Linux ends it through the parent-death signal, Windows
+  through the job. A macOS game can outlive its launcher.
 
 The game program writes its events to stderr only when the launcher relays its
 output (`SR_OUTPUT_RELAY`), so they are in the stream, in order. A launcher that
@@ -887,10 +883,10 @@ it:
 
 The direct writer's probe reads `schema_version` only when it is an integer
 from 0 through 1,000,000 (`nk_user_data_file_version`,
-`src/core/nk_user_data_schema.h:64-100`). A larger integer is
+`src/core/nk_user_data_schema.h`). A larger integer is
 `NK_USER_DATA_VERSION_UNREADABLE` to the direct writer: it gets no versioned
 backup, and `nk_user_data_prepare_replace` treats it like any other unreadable
-version and lets the direct write proceed (`:151-163`). The three readers parse
+version and lets the direct write proceed. The three readers parse
 the version themselves, so they can still refuse a larger value as newer; the
 ceiling is a bound on the direct writer's probe, not a reader format limit. No
 migration or versioned backup is defined for a version above it.
@@ -910,7 +906,7 @@ The folders are the per-user ones of [`SETUP.md`](SETUP.md) (on Windows
 | `<data>/title-input-identities/<DISC_ID>/title-input-identity.json`. **Remove from library** deletes it after the disc's last package (#5902) | `schema_version` 2 | Rebuilt by the next package build | Read as absent; the package card asks for a rebuild |
 | `<data>/imported-packages/<DISC_ID>.json` (Android: the package Import last installed, #4942). Import writes it when it installs a package; **Remove from library** deletes it with the package | `schema_version` 1, the only version so far | (none exist) | Read as absent: the title page shows the inbox notices it showed before the record |
 | `<data>/fonts/v2/manifest.json` | `schema_version` 2, also named by the folder | n/a (v0.0.1 wrote `v2`) | A later layout gets a folder of its own and leaves `v2` as it is |
-| `<data>/experimental/<DISC_ID>/profile.json` | `schema_version` 1 | n/a | Not accepted: the package check fails closed |
+| `<data>/experimental/<DISC_ID>/profile.json` | `schema_version` 1 | n/a | An experimental package needs the profile only if it lacks `title-manifest.json` |
 | `<data>/registry/system.json` (the PSP system settings a game changes; `src/rt/hle.c`, `SR_SYSTEM_REGISTRY` overrides the path) | `schema_version` 1, the only version so far (v0.0.1 and later) | (none exist) | Ignored: the game sees the modeled defaults, and the next registry flush (at start-up, when the launcher's host time zone is seeded) moves the file to `system.json.corrupt` (kept, not deleted) before writing a fresh one |
 
 ### The four files in detail
@@ -953,14 +949,12 @@ entry prevents the profile from loading. Newer and oversized files stay in place
 
 `library.json` has a second backup beside the versioned one: each save attempts
 to rotate the previous primary to `library.json.bak` before promoting the new
-file, but that rotation is best-effort. On Windows the copy's result is ignored
-(`CopyFileW`, `src/core/nk_library.c:406-413`); on POSIX a failed or short copy
-removes its temporary and still promotes the new primary (`:420-463`). A failed
-rotation therefore does not fail the save; on POSIX it leaves the previous
-`.bak` as it was, while on Windows its result is ignored, so a failed rotation can leave that file stale or incomplete.
+file. On both Windows and POSIX, `src/core/nk_library.c` copies the old primary
+to a temporary file and replaces `.bak` only after a complete copy. A failed
+rotation leaves the last backup in place and the save can still proceed.
 `library.json.bak` is read when the primary is missing or invalid, not when it
 is newer or cannot be read. This is not the shared writer's versioned backup: a
-failed versioned backup stops the save (`src/core/nk_user_data_schema.h:115-162`).
+failed versioned backup stops the save (`src/core/nk_user_data_schema.h`).
 `settings.json` and `input_profile.json` have no such fallback; when their
 primary cannot be loaded, the player runs on defaults.
 
@@ -969,13 +963,12 @@ An invalid or newer overlay is moved to `system.json.corrupt` on the next flush;
 one that cannot be read is left in place. The three shared-writer files are not
 rewritten on load: a migration stays in memory until a save, and the original
 stays on disk until then. The registry is the exception described next: its
-startup seed persists immediately when the overlay is absent or invalid.
+startup seed can persist immediately.
 
-The registry's one startup write is the host time-zone seed. When the overlay
-is absent (a first run) or invalid, `sreg_seed_host_time_zone`
-(`src/rt/hle.c:1952-1984`) reads `SR_HOST_TIME_ZONE` (`<minutes>,<0|1>`), writes
-`/CONFIG/DATE/time_zone_offset` and `summer_time`, and calls `sreg_persist`
-immediately (`:2034-2039`). On a first run with a valid variable, that creates
+Outside the VSH model, when the overlay is absent or invalid,
+`sreg_seed_host_time_zone` in `src/rt/hle.c` reads `SR_HOST_TIME_ZONE`
+(`<minutes>,<0|1>`), writes `/CONFIG/DATE/time_zone_offset` and `summer_time`,
+and calls `sreg_persist` immediately. On a first run with a valid variable, that creates
 the overlay; on an invalid one it moves the old file to `system.json.corrupt`
 before writing the fresh overlay. A missing or malformed variable keeps the
 measured seed (-300 minutes, daylight saving on) and does not perform the
@@ -1007,8 +1000,7 @@ library's notice line (`player_cli_notice`), then ignored.
 Stable user-facing flags follow the notice policy below. Hidden and test flags
 may change or disappear. The current legacy spellings have their own behavior.
 `--runtime-bin` still names the runtime root, and `--ui=next` is accepted with
-a message explaining that the switch is ignored (`src/player/main.c:6257-6260`,
-`:6323-6327`).
+a message explaining that the switch is ignored (`src/player/main.c`).
 
 The runtime's variables have the same single source: `src/rt/env_registry.h`
 declares every name, its kind, its default, the file that reads it and its
@@ -1021,9 +1013,9 @@ below against the option table and the variables in `docs/SETUP.md`.
 | Class | Variables | Contract and source |
 | --- | --- | --- |
 | Build and toolchain inputs | `BUILD_DIR`, `BUILD_ROOT`, `CC`, `GAME_NAME`, `MSYS_PATH`, `NK_BUILD_ROOT`, `NK_INSTALL_ROOT`, `NK_PACKAGE_JOBS`, `NK_POWERSHELL`, `PYTHON`, `SDL3_DIR`, `SDL3_DLL`, `SDL3_PATH`, `SDL3_TTF_DLL`, `TITLE_MANIFEST`, `VULKAN_SDK` | These inputs select compilers, interpreters, dependency paths, or build inputs and outputs. The Vulkan tool uses `VULKAN_SDK` after an explicit SDK path (`tools/vulkan_sdk.py`). SDL discovery consults `SDL3_DIR`, then `SDL3_PATH`, when no explicit path was given (`tools/nk_doctor_checks.py`). The staged SDL library overrides are `SDL3_DLL` and `SDL3_TTF_DLL`. |
-| Documented runtime overrides | `SR_ACE`, `SR_CHEATS`, `SR_CHEATS_FILE`, `SR_FAST_FORWARD_SPEED`, `SR_FPS_CAP`, `SR_GPU_PIPELINE_CACHE`, `SR_HDR`, `SR_LOW_LATENCY`, `SR_MEMSTICK`, `SR_MODS`, `SR_MODS_DIR`, `SR_MOVIE_UPSCALE`, `SR_PRESENT_SCALING`, `SR_PRESENT_UPSCALE`, `SR_RECORD`, `SR_REPLAY`, `SR_SYSTEM_REGISTRY`, `SR_TEX_SCALE_BUDGET_MB`, `SR_USER_DATA_ROOT`, `SR_VIDEO`, `SR_VIDEOREC_DIR`, `SR_WATCHDOG_EXIT` | These listed runtime controls are user-facing and follow the notice policy below. The registry carries each name's kind and default. An invalid `SR_USER_DATA_ROOT` is refused by name. Point `SR_MEMSTICK` at a folder on the computer, never at a real Memory Stick, an SD card or a network drive: the game writes and deletes files there. `SR_SYSTEM_REGISTRY` overrides the registry overlay path (`src/rt/hle_data.c:107-144`): an empty value falls back to the default, and a configured file that cannot be read leaves the change in memory only (`src/rt/hle.c:2190-2200`). |
-| Launcher-owned, not user knobs | `NK_INPUT_PROFILE`, `PSP_ISO`, `SR_ADHOC_BUILD`, `SR_ADHOC_CROSS_PLAY`, `SR_ADHOC_ENABLED`, `SR_ADHOC_NAME_MARK`, `SR_ADHOC_OFF_FILE`, `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_ROOM_TAG`, `SR_ADHOC_SERVER`, `SR_CHEATS`, `SR_CHEATS_CHOICES`, `SR_CHEATS_FILE`, `SR_DATAROOT`, `SR_DISC_DIGEST`, `SR_DISC_ID`, `SR_GAME_LANGUAGE`, `SR_GAME_TITLE`, `SR_LOCAL_PLAY_HOST`, `SR_MODULE_DIR`, `SR_OFFLINE_FILE`, `SR_SAVES_CLAIMS`, `SR_TEX_REPLACE`, `SR_USER_DATA_ROOT` | For player starts, settings and validated launch paths determine the child values for cheats, Go offline, online ad hoc and Local play, guest modules, texture packs and the data directories (`src/core/nk_launch.c`). `SR_SAVES_CLAIMS` names the game's saves claims record on the shared Memory Stick (#2744); the launcher sets it only for a package launch on the shared stick, and an unset value records nothing. `NK_INPUT_PROFILE` is the path the launcher exports for the child. When it has none, it exports the bare name so an inherited value is removed (`src/core/nk_launch.c:1869-1873`, `:1998-2006`). The direct-runtime uses of these variables do not change the player launch contract. |
-| Inherited fallback, not a launcher export | `SR_INPUT_PROFILE` | The runtime reads it only when `NK_INPUT_PROFILE` is unset or empty (`src/core/nk_input_profile.c:2491-2493`; `src/rt/env_registry.h:173`). It is the older name and a fallback, not an alias the launcher writes; an inherited value can reach a launch whose `NK_INPUT_PROFILE` is unset. |
+| Documented runtime overrides | `SR_ACE`, `SR_CHEATS`, `SR_CHEATS_FILE`, `SR_FAST_FORWARD_SPEED`, `SR_FPS_CAP`, `SR_GPU_PIPELINE_CACHE`, `SR_HDR`, `SR_LOW_LATENCY`, `SR_MEMSTICK`, `SR_MODS`, `SR_MODS_DIR`, `SR_MOVIE_UPSCALE`, `SR_PRESENT_SCALING`, `SR_PRESENT_UPSCALE`, `SR_RECORD`, `SR_REPLAY`, `SR_SYSTEM_REGISTRY`, `SR_TEX_SCALE_BUDGET_MB`, `SR_USER_DATA_ROOT`, `SR_VIDEO`, `SR_VIDEOREC_DIR`, `SR_WATCHDOG_EXIT` | These listed runtime controls are user-facing and follow the notice policy below. The registry carries each name's kind and default. An invalid `SR_USER_DATA_ROOT` is refused by name. Point `SR_MEMSTICK` at a folder on the computer, never at a real Memory Stick, an SD card or a network drive: the game writes and deletes files there. `SR_SYSTEM_REGISTRY` overrides the registry overlay path (`src/rt/hle_data.c`): an empty value falls back to the default, and a configured file that cannot be read leaves the change in memory only (`src/rt/hle.c`). |
+| Launcher-owned, not user knobs | `NK_INPUT_PROFILE`, `PSP_ISO`, `SR_ADHOC_BUILD`, `SR_ADHOC_CROSS_PLAY`, `SR_ADHOC_ENABLED`, `SR_ADHOC_NAME_MARK`, `SR_ADHOC_OFF_FILE`, `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_ROOM_TAG`, `SR_ADHOC_SERVER`, `SR_CHEATS`, `SR_CHEATS_CHOICES`, `SR_CHEATS_FILE`, `SR_DATAROOT`, `SR_DISC_DIGEST`, `SR_DISC_ID`, `SR_GAME_LANGUAGE`, `SR_GAME_TITLE`, `SR_LOCAL_PLAY_HOST`, `SR_MODULE_DIR`, `SR_OFFLINE_FILE`, `SR_SAVES_CLAIMS`, `SR_TEX_REPLACE`, `SR_USER_DATA_ROOT` | For player starts, settings and validated launch paths determine the child values for cheats, Go offline, online ad hoc and Local play, guest modules, texture packs and the data directories (`src/core/nk_launch.c`). `SR_SAVES_CLAIMS` names the game's saves claims record on the shared Memory Stick (#2744); the launcher sets it only for a package launch on the shared stick, and an unset value records nothing. `NK_INPUT_PROFILE` is the path the launcher exports for the child. When it has none, it exports the bare name so an inherited value is removed (`src/core/nk_launch.c`). The direct-runtime uses of these variables do not change the player launch contract. |
+| Inherited fallback, not a launcher export | `SR_INPUT_PROFILE` | The runtime reads it only when `NK_INPUT_PROFILE` is unset or empty (`src/core/nk_input_profile.c`; `src/rt/env_registry.h`). It is the older name and a fallback, not an alias the launcher writes; an inherited value can reach a launch whose `NK_INPUT_PROFILE` is unset. |
 | Retired runtime overrides | `SR_GLYPHS`, `SR_SMART_2D`, `SR_TEX_SCALE` | Nonempty inherited values are masked on player starts. A directly started runtime refuses nonempty values by name. These controls now use keys in `SR_ACE` (`src/rt/ace.c`). |
 | Diagnostic and developer-only | `SR_DEBUG`, `SR_GE_THREAD`, `SR_GE_TIMING`, `SR_HEADLESS_ACCEPT_PRESENTED_FRAMES`, `SR_WINDOW_HIDDEN` | Diagnostic logging, the GE thread, the GE timing model and the frame-acceptance checkpoint are developer controls. `SR_WINDOW_HIDDEN` keeps a test or scripted run off the desktop: hidden presenter windows, and the player's message boxes written to stderr instead. `docs/DEBUGGING.md` describes other registry families, including log, flight recorder and snapshot controls. |
 | Host and system | `APPDATA`, `HOME`, `LOCALAPPDATA`, `MSYS_NO_PATHCONV`, `PATH`, `SDL_VIDEO_DRIVER`, `SDL_VIDEODRIVER`, `TEMP`, `USERPROFILE`, `WINDIR`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` | Set by the host and read for their value. The runtime registry excludes `APPDATA` and `LOCALAPPDATA`, which are launcher and tooling inputs, and `MSYS_NO_PATHCONV`, which controls Git Bash path conversion. |
@@ -1068,7 +1060,7 @@ enforce the option parsing and file checks described in this section. The
 ### The remaining contracts in detail
 
 The first table in this section is the user-data summary. This one covers the
-formats and release contracts that are not one of the four shared-writer files.
+formats and release contracts outside [the four files](#the-four-files-in-detail).
 As in the user-data tables, a **refusal** is an error that keeps the file or
 package from being accepted or replaced; a **fallback** is defaults in memory
 after which a later write may replace the file, and a **backup** is a copy made
@@ -1077,32 +1069,29 @@ each row says whether it falls back or is created.
 
 | Contract and source | Version | An older or newer file | A missing file | An invalid file | Backup or repair |
 | --- | --- | --- | --- | --- | --- |
-| Built game package (`package.json`, `build-report.json`, `completion-manifest.json`) under `<data>/packages/<folder>/` (`src/core/nk_title_manifest.c:4727-4737`, `:5120-5131`) | package 3, cache 2, completion 2 (`src/core/nk_title_manifest.h:38-40`) | Older: v2 and v3 are read; v2 is not rewritten. Newer: refused by name, "built by a newer Nakagawa (package format N; this player reads 3)", status `INCOMPATIBLE`; never rewritten (`package_newer_format`, `:2984-2996`) | No folder or no `package.json`: `NK_RUNTIME_PACKAGE_MISSING` with a rebuild reason (`:5818-5823`, `:5834-5839`) | Unreadable JSON or a failed non-identity contract: `NK_RUNTIME_PACKAGE_INCOMPATIBLE`; an identity or completion mismatch: `NK_RUNTIME_PACKAGE_STALE` (`:5919-5976`) | None. A rebuild is the only repair; the player never edits a package (`package_newer_format` comment, `:2982-2988`) |
-| `<data>/title-input-identities/<DISC_ID>/title-input-identity.json` (`package_validate_title_input_identity`, `src/core/nk_title_manifest.c:4061-4110`) | 2, with nested `manifest.schema_version` 1 (`:4089-4107`) | Only 2 is read; there is no migration, so any other value is invalid. A later version is refused by the same equality check, not treated as a newer file with a backup | Missing or unreadable: "Title input identity record is missing or unreadable; source media cannot be qualified." gives `NK_RUNTIME_PACKAGE_STALE` (`:5848-5851`) | A failed format, schema or member check: `STALE` with the reader's reason (`:5871-5884`) | None in the player. The next package build writes the file (`tools/nk_core/package_cache.py:356-375`) and the card asks for a rebuild |
-| `<data>/fonts/v2/manifest.json` (`font_load_manifest`, `src/core/nk_font.c:515-575`) | 2 (`NK_FONT_CACHE_SCHEMA_VERSION`, `src/core/nk_font_slots.h:19`) | Only 2 is read; an older or newer number fails the exact check and reports "schema is not version 2" (`src/core/nk_font.c:557-561`). There is no migration and no versioned backup | Missing: `NK_FONT_STATUS_MISSING`, "No imported PSP font." (`:531-534`); the project font still serves the slots it has (`src/core/nk_font_slots.h:8-10`) | Malformed JSON, no `files` object, a bad entry, or a file over 1 MiB: `NK_FONT_STATUS_INVALID` with the reader's message; the user source is skipped, not partially served. A manifest that can't be read now has the same status, and its message says to try again | None. An import refuses to replace a manifest it can't read or that is damaged. For a damaged one, run `fonts remove --all`, then `fonts import <folder>` |
-| `<data>/experimental/<DISC_ID>/profile.json` (`nk_title_manifest_read_experimental_profile`, public wrapper `src/core/nk_title_manifest.c:5390-5397`; implementation `:5240-5388`) | 1 (`package_number(..., 1)`, `:5293`) | Only 1 is read; an older or newer number is invalid, with no migration | Missing or unreadable: the reader returns false (`:5275-5281`); title selection fails with `NK_LAUNCH_DATA_ROOT_INVALID` (`src/core/nk_launch.c:658-671`), and an experimental package validates as `STALE` (`src/core/nk_title_manifest.c:5993-6002`) | A failed profile or embedded-manifest check: false with the reader's message; the package check fails closed, never falling back to the normal title | None in the player. The writer `nk_title_manifest_write_experimental_profile` (`src/core/nk_title_manifest.h:122-133`) rewrites the profile when an experimental package is made |
-| `<data>/manifests/*.json` (`nk_title_manifest_load_overlay_dir`, `src/core/nk_title_manifest.c:2198-2255`) | 1, the only manifest schema (`:635-640`) | Only 1 is read; any other number fails "only schema version 1 is supported". There is no migration and no backup | Missing folder: no overlays, no error (`:2200`). A missing individual file is not listed | Malformed or refused: skipped, with a report line naming the file and, when it declares one, the disc ID (`:2237-2251`). At most 8 manifests load; later names are skipped with a report line (`NK_TITLE_MAX_OVERLAYS`, `src/core/generated/nk_title_catalog.h:17`; `:2220-2224`) | None; the files are user-owned and never rewritten |
-| Enhancement package under `<data>/packages/<DISC_ID>-enhanced-<variant>/` (`nk_title_manifest_package_dir_name`, `src/core/nk_title_manifest.c:2324-2358`) | Same package schema as the authentic package (3 written; v2 and v3 read); the variant is a name, not a version (`nk_title_manifest_enhancement_variant_valid`, `:2305-2322`) | Older: the same v2/v3 package rule. Newer: the same `package_newer_format` refusal. A package recorded for another variant is `STALE` (`package_validate_variant`, `:5629`, `:5945-5950`) | `NK_RUNTIME_PACKAGE_MISSING`, reason "The enhanced runtime package is missing." (`:5818-5824`) | An invalid variant id is `INCOMPATIBLE` before any path is formed (`:5784-5788`); a recorded variant that differs is `STALE` | None; rebuild the enhanced package. It is selected only by the library entry's `enhancement_package_id` |
+| Built game package (`package.json`, `build-report.json`, `completion-manifest.json`) under `<data>/packages/<folder>/` (`src/core/nk_title_manifest.c`) | package 3, cache 2, completion 2 (`src/core/nk_title_manifest.h`) | Older: v2 and v3 are read; v2 is not rewritten. Newer: refused by name, "built by a newer Nakagawa (package format N; this player reads 3)", status `INCOMPATIBLE`; never rewritten (`package_newer_format`) | No folder or no `package.json`: `NK_RUNTIME_PACKAGE_MISSING` with a rebuild reason | Unreadable JSON or a failed non-identity contract: `NK_RUNTIME_PACKAGE_INCOMPATIBLE`; an identity or completion mismatch: `NK_RUNTIME_PACKAGE_STALE` | None. A rebuild is the only repair; the player never edits a package (`package_newer_format`) |
+| `<data>/title-input-identities/<DISC_ID>/title-input-identity.json` (`package_validate_title_input_identity`, `src/core/nk_title_manifest.c`) | 2, with nested `manifest.schema_version` 1 | Only 2 is read; there is no migration, so any other value is invalid. A later version is refused by the same equality check, not treated as a newer file with a backup | Missing or unreadable: "Title input identity record is missing or unreadable; source media cannot be qualified." gives `NK_RUNTIME_PACKAGE_STALE` | A failed format, schema or member check: `STALE` with the reader's reason | None in the player. The next package build writes the file (`tools/nk_core/package_cache.py`) and the card asks for a rebuild |
+| `<data>/fonts/v2/manifest.json` (`font_load_manifest`, `src/core/nk_font.c`) | 2 (`NK_FONT_CACHE_SCHEMA_VERSION`, `src/core/nk_font_slots.h`) | Only 2 is read; an older or newer number fails the exact check and reports "schema is not version 2" (`src/core/nk_font.c`). There is no migration and no versioned backup | Missing: `NK_FONT_STATUS_MISSING`, "No imported PSP font."; the project font still serves the slots it has (`src/core/nk_font_slots.h`) | Malformed JSON, no `files` object, a bad entry, or a file over 1 MiB: `NK_FONT_STATUS_INVALID` with the reader's message; the user source is skipped, not partially served. A manifest that can't be read now has the same status, and its message says to try again | None. An import refuses to replace a manifest it can't read or that is damaged. For a damaged one, run `fonts remove --all`, then `fonts import <folder>` |
+| `<data>/experimental/<DISC_ID>/profile.json` (`nk_title_manifest_read_experimental_profile`, public wrapper `src/core/nk_title_manifest.c`) | 1 (`package_number(..., 1)`) | Only 1 is read; an older or newer number is invalid, with no migration | An experimental package uses its own `title-manifest.json` first. Without it, a missing or unreadable profile makes the package `STALE` | Without a packaged manifest, a failed profile or embedded-manifest check also gives `STALE` | The player writes the profile when adding an eligible unlisted disc (`nk_title_manifest_write_experimental_profile` in `src/player/main.c`) |
+| `<data>/manifests/*.json` (`nk_title_manifest_load_overlay_dir`, `src/core/nk_title_manifest.c`) | 1, the only manifest schema | Only 1 is read; any other number fails "only schema version 1 is supported". There is no migration and no backup | Missing folder: no overlays, no error. A missing individual file is not listed | Malformed or refused: skipped, with a report line naming the file and, when it declares one, the disc ID. At most 8 manifests load; later names are skipped with a report line (`NK_TITLE_MAX_OVERLAYS`, `src/core/generated/nk_title_catalog.h`) | None; the files are user-owned and never rewritten |
+| Enhancement package under `<data>/packages/<DISC_ID>-enhanced-<variant>/` (`nk_title_manifest_package_dir_name`, `src/core/nk_title_manifest.c`) | Same package schema as the authentic package (3 written; v2 and v3 read); the variant is a name, not a version (`nk_title_manifest_enhancement_variant_valid`) | Older: the same v2/v3 package rule. Newer: the same `package_newer_format` refusal. A package recorded for another variant is `STALE` (`package_validate_variant`) | `NK_RUNTIME_PACKAGE_MISSING`, reason "The enhanced runtime package is missing." | An invalid variant id is `INCOMPATIBLE` before any path is formed; a recorded variant that differs is `STALE` | None; rebuild the enhanced package. It is selected only by the library entry's `enhancement_package_id` |
 
 | Contract and source | Version | An older or newer file | A missing file | An invalid file | Backup or repair |
 | --- | --- | --- | --- | --- | --- |
-| Cheat file, `<data>/cheats/<DISC_ID>.ini` or `--cheats-file` (`nk_cheats_load_file`, `src/core/nk_cheats.c:951-980`) | None. The file is CWCheat text with `_S` disc sections; it carries no version (`src/core/nk_cheats.h:45-49`) | Older/newer: n/a; the syntax is accepted as the reader parses it | No file, or `SR_CHEATS` not exactly 1: nothing is read and nothing is applied (`src/rt/cheats.c:236-275`) | A missing or unreadable file, or one over 64 MiB, makes `nk_cheats_load_file` return NULL; the runtime prints `CHEATS: on, but ...; nothing is applied` and the game still starts (`src/rt/cheats.c:273-276`; `NK_CHEATS_MAX_FILE_BYTES`, `src/core/nk_cheats.h:121`) | Past 4096 cheats are counted and not kept; a code line past 262144 is refused; a cheat past the per-frame write, byte or code limits is refused whole (`src/core/nk_cheats.h:130-141`; `src/core/nk_cheats.c:369-410`, `:907-930`). No backup; the file is user-owned. A package built before cheats is not launched with cheats on: the player refuses and asks for a rebuild (`src/core/nk_launch.c:1916-1922`) |
+| Cheat file, `<data>/cheats/<DISC_ID>.ini` or `--cheats-file` (`nk_cheats_load_file`, `src/core/nk_cheats.c`) | None. The file is CWCheat text with `_S` disc sections; it carries no version (`src/core/nk_cheats.h`) | Older/newer: n/a; the syntax is accepted as the reader parses it | No file, or `SR_CHEATS` not exactly 1: nothing is read and nothing is applied (`src/rt/cheats.c`) | A missing or unreadable file, or one over 64 MiB, makes `nk_cheats_load_file` return NULL; the runtime prints `CHEATS: on, but ...; nothing is applied` and the game still starts (`src/rt/cheats.c`; `NK_CHEATS_MAX_FILE_BYTES`, `src/core/nk_cheats.h`) | Past 4096 cheats are counted and not kept; a code line past 262144 is refused; a cheat past the per-frame write, byte or code limits is refused whole (`src/core/nk_cheats.h`; `src/core/nk_cheats.c`). No backup; the file is user-owned. A package built before cheats is not launched with cheats on: the player refuses and asks for a rebuild (`src/core/nk_launch.c`) |
 | Cheat choices, one file for each list: `<data>/cheats/<DISC_ID>.own.choices` for the game's own cheat file, `<DISC_ID>.db.choices` for the database (the Cheats panel writes it, `nk_cheat_panel_set` in `src/player/cheat_db.c`; `nk_launch_saved_cheat_choices` picks it; `nk_cheats_load` reads it, `src/core/nk_cheats.h` "Saved choices") | `nakagawa-cheat-choices 1`, the first line that is not blank or a comment | Any other first line, another version included, refuses the load by name; the panel's next change writes version 1 again. A list with no file of its own reads `<DISC_ID>.choices`, the one file older versions kept for both lists; it is never written or removed | No file: the cheat file's own `_C0` and `_C1` decide | A line that is not `on` and a 16-digit key, more than 4096 choices or a text over 1 MiB refuses the load whole: the runtime prints `CHEATS: on, but ...; nothing is applied`, and the panel shows the cheat file's own list with a warning. A choice that names no cheat of the file is counted and changes nothing | No backup; the file holds only which cheats are on and is written through a temporary file renamed into place. Deleting it, and an older `<DISC_ID>.choices`, returns to the cheat file's `_C` lines |
-| Texture pack folder or ZIP with `textures.ini` (`src/rt/texrepl.c:1013-1017`; `src/rt/texrepl.h:34-43`) | `[options] version` 1; a higher number is read anyway with a diagnostic (`src/rt/texrepl.c:1013-1017`) | Older/newer: no migration; the option is informational. A folder with no `textures.ini` is allowed and images are matched by hash (`src/rt/texrepl.h:9-16`) | No pack selected: no replacement, the game draws its own textures | A malformed or unreadable pack is refused whole, with a message and nothing loaded (`src/rt/texrepl.h:34-39`); one bad image is skipped and its texture is drawn as the game draws it (`:40-43`) | No backup; the pack is user-owned. `textures.ini` is capped at 4 MiB and an image at 64 MiB (`src/rt/texrepl.h:65`) |
-| `<saves>/Memory Stick/` (the shared PSP Memory Stick) with its layout record `<saves>/nakagawa-saves.json`, and the old `<saves>/<DISC_ID>/` folders (the stick root of a launch, step 5b of `nk_launch_prepare_session_with_declarations`, `src/core/nk_launch.c`; the move, `nk_memstick_open_shared` and `nk_memstick_prepare_shared` in `src/core/nk_memstick_layout.c`) | Layout record schema 1 (`NK_MEMSTICK_LAYOUT_SCHEMA_VERSION`); the PSP defines the stick's contents, not Nakagawa | Older: the per-game folders of v0.0.1 to v0.0.4 are copied by the first move and never changed or deleted, so an older player still reads them as they were; a later change in one reaches the stick only through Bring in. Newer record: `SAVES_LAYOUT_NEWER`, no game starts and nothing in `<saves>` changes. A package rebuild or player update does not touch the stick (section 6; section 8) | No record: the first package launch with no `SR_MEMSTICK` runs the first move under the stick lock, `<saves>/.nakagawa-stick.lock`, and starts the game once the stick is ready. Other launches keep their own roots, with `<saves>/<DISC_ID>/` the last candidate | A record that cannot be read is `SAVES_LAYOUT_IO`, one that is not a valid record is `SAVES_LAYOUT_DAMAGED`; neither is replaced, and no game starts on the stick. A move that cannot finish stops the start with `SAVES_NOT_MOVED` and its `MIGRATION_*` reason; a stick another game holds is `STICK_IN_USE`. An explicit `SR_MEMSTICK` wins, and one that is not writable is refused, with no fallback to the real save folder. Before any folder or probe file is made, every candidate that is the top folder of a drive, share or mounted volume is refused by name (`MEMSTICK_ROOT_REFUSED` in the log), the shared stick included, and so is an explicit `SR_MEMSTICK` on a removable, network or unknown Windows drive (#3739; `nk_launch_memstick_root_verdict`). Where the game cannot hold the stick's lock once its launcher ends (`nk_platform_title_holds_launch_lock` false; no platform today), a package launch keeps `<saves>/<DISC_ID>/` and logs `SHARED_STICK_DEFERRED` | The move copies and never moves: its frozen plan and progress log live in `<saves>/.nakagawa-migration/`, each group is committed whole, so a cancel or a crash resumes at the next start, and the finished stick is promoted by rename. A differing copy of a save goes to `<saves>/Kept copies/`. The old folders are the backup of the saves from before the move |
-| The per-user folder layout (`src/core/nk_data_migrate.h:13-22`) | None on disk. The choice is made once per process and nothing is recorded | The rule is fixed, not a file version: an older install uses its old layout exactly as before #324; otherwise the new `Nakagawa` layout | Missing old layout and missing new: the new layout. An empty or dangling old folder counts as existing | Both exist: the old layout is used and the player shows one notice naming both; nothing is moved, copied, merged or deleted | No backup; a user who wants the new folder moves the old folders away (`src/core/nk_data_migrate.h:9-11`) |
-| Release asset set (`docs/PREVIEW_RELEASE.md:494-534`; `--check-assets`, `tools/stage_install.py:960-1010`, `:1239`) | SemVer `<version>` in every name; one version across the set | The updater parses a tag as SemVer, accepts an optional leading `v` and ignores build metadata; pre-releases count and drafts or invalid tags are skipped (`src/player/update_check.h:66-77`, `:116-118`) | A missing player ZIP is `ASSET_PLAYER_MISSING`; a missing checksum is `ASSET_CHECKSUM_MISSING`; `--check-assets` exits 1 with the named problem (`docs/PREVIEW_RELEASE.md:522-529`) | A second archive for a platform, a mixed version, an orphan, an installer without its ZIP, or a name a filter drops is refused with its own `ASSET_*` name (`docs/PREVIEW_RELEASE.md:522-529`; `tools/stage_install.py:994-1002`) | No backup: a published asset is never replaced or edited; a changed file is a new version (`docs/PREVIEW_RELEASE.md:518-520`). Signing is scoped to the in-player Windows ZIP download, not the whole asset set: `read_assets` in `src/player/update_check.c` looks only for `<zip>.sha256`, `<zip>.sha256.minisig` and `<zip>.sha256.minisig2`, and `docs/RELEASE_SIGNING.md` ("What is signed and what the player checks") defines two signatures over that checksum file, Ed25519 and post-quantum SLH-DSA, both required; the ZIP itself is not signed. Missing keys, a missing signature, unknown key or invalid signature are `UPDATE_NO_SIGNING_KEY`, `UPDATE_SIGNATURE_MISSING`, `UPDATE_SIGNATURE_UNKNOWN_KEY`, `UPDATE_SIGNATURE_INVALID` (`src/player/update_check.h`; `nk_update_expected_sha256` in `src/player/update_check.c`; `nk_minisign_verify` and `nk_minisign2_verify` in `src/core/nk_sig.c`). `--check-assets` checks names and versions only (`tools/stage_install.py:957-1010`) and verifies no signature; the installer, source archive and other assets are outside the in-player check. |
+| Texture pack folder or ZIP with `textures.ini` (`src/rt/texrepl.c`; `src/rt/texrepl.h`) | `[options] version` 1; a higher number is read anyway with a diagnostic (`src/rt/texrepl.c`) | Older/newer: no migration; the option is informational. A folder with no `textures.ini` is allowed and images are matched by hash (`src/rt/texrepl.h`) | No pack selected: no replacement, the game draws its own textures | A malformed or unreadable pack is refused whole, with a message and nothing loaded (`src/rt/texrepl.h`); one bad image is skipped and its texture is drawn as the game draws it | No backup; the pack is user-owned. `textures.ini` is capped at 4 MiB and an image at 64 MiB (`pack_read` calls in `src/rt/texrepl.c`) |
+| `<saves>/Memory Stick/` (the shared PSP Memory Stick) with its layout record `<saves>/nakagawa-saves.json`, and the old `<saves>/<DISC_ID>/` folders (the stick root of a launch, step 5b of `nk_launch_prepare_session_with_declarations`, `src/core/nk_launch.c`; the move, `nk_memstick_open_shared` and `nk_memstick_prepare_shared` in `src/core/nk_memstick_layout.c`) | Layout record schema 1 (`NK_MEMSTICK_LAYOUT_SCHEMA_VERSION`); the PSP defines the stick's contents, not Nakagawa | Older: the per-game folders of v0.0.1 to v0.0.4 are copied by the first move, which leaves the originals in place, so an older player still reads them as they were; a later change in one reaches the stick only through Bring in. Newer record: `SAVES_LAYOUT_NEWER`, no game starts and nothing in `<saves>` changes. A package rebuild or player update does not touch the stick (section 6; section 8) | No record: the first package launch with no `SR_MEMSTICK` runs the first move under the stick lock, `<saves>/.nakagawa-stick.lock`, and starts the game once the stick is ready. Other launches keep their own roots, with `<saves>/<DISC_ID>/` the last candidate | A record that cannot be read is `SAVES_LAYOUT_IO`, one that is not a valid record is `SAVES_LAYOUT_DAMAGED`; neither is replaced, and no game starts on the stick. A move that cannot finish stops the start with `SAVES_NOT_MOVED` and its `MIGRATION_*` reason; a stick another game holds is `STICK_IN_USE`. An explicit `SR_MEMSTICK` wins, and one that is not writable is refused, with no fallback to the real save folder. Before any folder or probe file is made, every candidate that is the top folder of a drive, share or mounted volume is refused by name (`MEMSTICK_ROOT_REFUSED` in the log), the shared stick included, and so is an explicit `SR_MEMSTICK` on a removable, network or unknown Windows drive (#3739; `nk_launch_memstick_root_verdict`). Where the game cannot hold the stick's lock once its launcher ends (`nk_platform_title_holds_launch_lock` false; no platform today), a package launch keeps `<saves>/<DISC_ID>/` and logs `SHARED_STICK_DEFERRED` | The move copies and never moves: its frozen plan and progress log live in `<saves>/.nakagawa-migration/`, each group is committed whole, so a cancel or a crash resumes at the next start, and the finished stick is promoted by rename. A differing copy of a save goes to `<saves>/Kept copies/`. The old folders are the backup of the saves from before the move |
+| The per-user folder layout (`src/core/nk_data_migrate.h`) | None on disk. The choice is made once per process and nothing is recorded | The rule is fixed, not a file version: an older install uses its old layout exactly as before #324; otherwise the new `Nakagawa` layout | Missing old layout and missing new: the new layout. An empty or dangling old folder counts as existing | Both exist: the old layout is used and the player shows one notice naming both; nothing is moved, copied, merged or deleted | No backup; a user who wants the new folder moves the old folders away (`src/core/nk_data_migrate.h`) |
+| Release asset set (`docs/PREVIEW_RELEASE.md`; `--check-assets`, `check_release_assets` in `tools/stage_install.py`) | SemVer `<version>` in every name; one version across the set | The updater parses a tag as SemVer, accepts an optional leading `v` and ignores build metadata; pre-releases count and drafts or invalid tags are skipped (`src/player/update_check.h`) | A missing player ZIP is `ASSET_PLAYER_MISSING`; a missing checksum is `ASSET_CHECKSUM_MISSING`; `--check-assets` exits 1 with the named problem (`docs/PREVIEW_RELEASE.md`) | A second archive for a platform, a mixed version, an orphan, an installer without its ZIP, or a name a filter drops is refused with its own `ASSET_*` name (`docs/PREVIEW_RELEASE.md`; `tools/stage_install.py`) | No backup: a published asset is never replaced or edited; a changed file is a new version (`docs/PREVIEW_RELEASE.md`). `read_assets` in `src/player/update_check.c` selects the Windows ZIP, Linux tar.gz or Android APK for the platform. The player checks `<asset>.sha256` and requires both signatures on that file, `.minisig` and `.minisig2` (see [release signing](RELEASE_SIGNING.md)). Missing keys, a missing signature, unknown key or invalid signature are `UPDATE_NO_SIGNING_KEY`, `UPDATE_SIGNATURE_MISSING`, `UPDATE_SIGNATURE_UNKNOWN_KEY`, `UPDATE_SIGNATURE_INVALID` (`src/player/update_check.h`; `nk_update_expected_sha256` in `src/player/update_check.c`; `nk_minisign_verify` and `nk_minisign2_verify` in `src/core/nk_sig.c`). `--check-assets` checks names and versions only (`tools/stage_install.py`) and verifies no signature; the installer, source archive and other assets are outside the in-player check. |
 
-**Save states are not a stable format.** A save state (`src/rt/nkstate.h`;
-[issue #2146](https://github.com/Jstar269/nakagawa-recomp/issues/2146)), and the `CpuState` ABI it holds, is
-bound to the exact build that wrote it: its header names the executable, the runtime build (`SR_BUILD_ID`), the
-disc and the `CpuState` ABI (`SR_CPUSTATE_ABI_VERSION`, `src/rt/recomp.h:48`). A load checks each of them before
-any loader runs and refuses any difference by name (`LOADSTATE_REFUSED reason=executable-identity`,
-`runtime-identity`, `disc-id` or `abi-version`; `src/rt/nkstate.h:63-79`, `src/rt/replay_checkpoint.h:190-195`)
-rather than migrate it. The executable binding is there because a resume frame names a generated body and a
-point inside it (`src/rt/nkstate.h:236-241`). So a player update or a rebuilt package does not load an earlier
-build's states, and no release carries them forward. Save states are not in the v0.1.0 player, and this policy
-promises nothing about their layout or about a state surviving a rebuild.
+**Save states are not a stable format.** A state (`src/rt/nkstate.h`,
+[issue #2146](https://github.com/Jstar269/nakagawa-recomp/issues/2146)) records the executable identity,
+runtime build (`SR_BUILD_ID`), disc ID and `CpuState` ABI (`SR_CPUSTATE_ABI_VERSION`).
+Before loading, `src/rt/nkstate.c` refuses mismatches by name (`LOADSTATE_REFUSED` with
+`executable-identity`, `runtime-identity`, `disc-id` or `abi-version`). A resume frame names
+a generated body and a point inside it. A rebuild or update that changes those identities
+invalidates the state. There is no migration or guarantee that states survive a rebuild.
 
 ### Ace package files
 
@@ -1110,29 +1099,26 @@ For the 60 Hz timing package and the Ace cull hook, the player checks
 `<data>/enhancements/<disc_id>-60hz.json` (or `-cull.json`) first and, only
 when that file does not exist, the shipped
 `assets/enhancements/<disc_id>-...json` (`player_read_title_package_file`,
-`src/player/player_state.c:3389-3415`; `docs/ENHANCEMENT_CONTRACT.md:237`,
-`:379-380`). The disc ID is lowercase in both names. `build-package
+`src/player/player_state.c`). The disc ID is lowercase in both names. `build-package
 --experimental-60hz` and `--ace-cull` use the same order
-(`tools/nk_cli.py:2836-2846`, `:2926-2936`). A user file that exists always
+(`tools/nk_cli.py`). A user file that exists always
 wins, even when it is unusable: the reader reports that file's error and does
 not fall back to the shipped one, so a broken override blocks the package
 rather than silently selecting the published package.
 
 The Ace declaration has its own version fields, separate from the built runtime
-package and the release. Its `schema_version` must be 1, or 2 for the rescale
-format of `docs/ENHANCEMENT_CONTRACT.md` section 9.11, which this build validates
-and publishes but does not build (`SUPPORTED_SCHEMA_VERSIONS`,
-`tools/enhancement_package.py`, checked in `validate_package()`), and its `version` is
-the declaration's SemVer (`docs/ENHANCEMENT_CONTRACT.md:247`). That
-`schema_version` is not the built runtime package's package schema (3 written;
-v2/v3 read, the table above), and that `version` is not the release asset set's
-SemVer. The file name and `id` are names, not versions.
+package and the release. `tools/enhancement_package.py` accepts `schema_version`
+1 or 2. The builder supports version 2 packages with one stock interval and a
+rewrite for every site at that ratio (see [section 9.11](ENHANCEMENT_CONTRACT.md#911-format-version-2-any-stock-rate)).
+The declaration's `version` is its SemVer. Its `schema_version` is separate from
+the built runtime package's schema (3 written, 2 and 3 read). The release asset
+set has its own SemVer. The file name and `id` are names, not versions.
 
 Logs, the update download (kept only when its SHA-256 matches) and the
 content-addressed package cache (section 6) hold no state a user could lose.
 
-`tests/fixtures/user_data/` holds each of these files as an earlier player's own writer
-wrote it, and `tests/native/test_player_state.c`,
+`tests/fixtures/user_data/` holds earlier versions of `library.json`, `settings.json`
+and `input_profile.json`. `tests/native/test_player_state.c`,
 `tests/native/test_input_profile.c` and `tools/test_nk_core.py` load, migrate and
 round-trip them, and cover the newer-file refusal for the versions they use.
 
@@ -1144,12 +1130,11 @@ paths: a binutils update replaces the assembler and linker without touching the
 driver, and now recompiles the native package (generated C is reused), while an
 unchanged toolchain at another path keeps the key. Clang has no `cc1`, so it is named
 by its version line and by each program that `-###` says it runs; that also tells two
-NDKs apart, whose drivers are the same script. `compile_flags` ends in `SDL3_TTF=1`
+NDKs apart, whose drivers are the same script. `compile_flags` includes `SDL3_TTF=1`
 when Make finds SDL3_ttf, so a package built before it was installed is recompiled;
 a build without it keeps its key. `runtime_source_digest` covers
-what a package is compiled from: `src/rt`, `src/core`, the overlay's UI library
-`src/ui`, the third-party headers those include (`third_party/clay`, `stb`,
-`portable-snippets`), the `Makefile` and its `mk/*.mk` fragments. The player's own
+the runtime, UI and third-party sources in `RUNTIME_SOURCE_DIRECTORIES`, the
+`Makefile`, its `mk/*.mk` fragments and `assets/vfpu`. The player's own
 sources (`src/player`) are not in a package and no longer rebuild one;
 `tools/test_package_cache.py` checks that every third-party directory the runtime
 includes is listed.
@@ -1165,7 +1150,7 @@ and the upgrade and uninstall rules for both are at the end of this section.
 ### The install image (read-only)
 
 The release ZIP (`docs/PREVIEW_RELEASE.md`) and `tools/stage_install.py --dest` share one
-layout. Nothing in it is written at run time, so it can sit in a read-only folder:
+layout. With the default data folders it can run from a read-only folder.
 
 | Path | Contents |
 | --- | --- |
@@ -1180,13 +1165,13 @@ layout. Nothing in it is written at run time, so it can sit in a read-only folde
 | `docs/`, `README.md`, `LICENSE`, `NOTICE.md`, `CREDITS.md`, `START HERE.txt` | User documentation. |
 | `SBOM.*`, `toolchain.json`, `SHA256SUMS.txt` | SPDX 2.3, SPDX 3 and CycloneDX SBOMs, which carry the SHA-256 `bin/runtime-manifest.json` records for each executable and DLL in `bin/` (`verify_sbom.py --package-dir` checks it), the attested toolchain record, and the SHA-256 of every other file. |
 
-The image never holds a game, decrypted module, generated title code, save, key or firmware
+The image never holds a retail game, decrypted module, generated retail title code, save, user key or firmware
 font: the release script's forbidden-file and private-path scans refuse them.
 
 ### Offline source rebuild
 
-The portable ZIP carries Nakagawa's buildable tree in `source/`. The separate
-`prerequisite-sources.zip` carries the upstream sources for `prereqs/`. Keep the
+The portable ZIP carries the buildable tree in `source/` and `source.zip`. The separate
+`nakagawa-recomp-<version>-prerequisite-sources.zip` carries the upstream sources for `prereqs/`. Keep the
 approved commit and [artifact pin JSON](PREVIEW_RELEASE.md#recreate-the-package)
 outside the ZIPs. Save the packer's `--record` and the JSON printed by the
 fetcher's `--source-archive` step.
@@ -1194,17 +1179,18 @@ fetcher's `--source-archive` step.
 Run the check on Linux with CPython 3.14 or 3.15 and the packer's zlib version.
 It needs libseccomp.so.2, a POSIX shell, GNU Make, GCC, binutils, libc headers,
 pkg-config, uname and mkdir. The synthetic test also needs Git to export HEAD.
+Set `$player_zip` to the path in the packer's record and `$source_zip` to the prerequisite source ZIP.
 
 ~~~bash
 NK_TEST_TIER=full python -m unittest tools.test_stage_install.OfflineRebuildTests
 
-python -I -S tools/verify_offline_rebuild.py portable.zip --revision "$commit" \
+python -I -S tools/verify_offline_rebuild.py "$player_zip" --revision "$commit" \
   --artifact-reference pins.json --record record.json \
-  --source-archive prerequisite-sources.zip --source-record sources.json \
+  --source-archive "$source_zip" --source-record sources.json \
   --original-bytes "$local_inputs"
 ~~~
 
-Use the ZIP's recorded file name. The verifier blocks sockets before unpacking.
+The verifier blocks sockets before unpacking.
 It checks the archive against the pins, then checks the notices, runtime manifest,
 prerequisite inventory and both receipts. Both ZIPs get the
 [original byte scan](PREVIEW_RELEASE.md#recreate-the-package) with its usual limits.
@@ -1325,19 +1311,18 @@ in `src/core/nk_data_migrate.h`, and both test suites read the cases from there.
 folders are in use and the new one exists too, the library screen names both. Nothing is ever
 moved, copied, merged or deleted between them, and moving an existing install is not offered; a user
 who wants the new folder moves the earlier ones away. Each launch
-still starts one child process per title (Section 2, Option C), with the #297 run-package and
-save-root semantics unchanged.
+starts a separate process for the title (Section 2, Option C).
 
-Updates today: Check for updates (`src/player/update_check.c`) asks GitHub for a newer release. Only a build
+On Windows, Check for updates (`src/player/update_check.c`) asks GitHub for a newer release. Only a build
 that carries both update-signing keys downloads it, and only when the release carries both signatures of its
 checksum file ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)); no release up to v0.0.4 carries those
 keys, and a player without them links to the release page instead. Where the download is available it puts the
 release ZIP into
 `<user data>\downloads\`, keeps it only when its SHA-256 matches the signed `.sha256`, and
-INSTALL unpacks it into `<folder>.partial` beside the running version, checks every file
-`SHA256SUMS.txt` lists, and renames it into place. It never replaces the running version and
-never touches the per-user folders. Removing an extracted folder removes the install image
-only; the per-user folders above stay until the user deletes them.
+INSTALL unpacks it into `<folder>.partial` beside the release folder (otherwise in
+`downloads` for a non-portable copy), checks every file `SHA256SUMS.txt` lists and
+renames the folder into place. Deleting an extracted folder leaves the per-user
+folders alone. In portable mode, keep `bin/data` before deleting the folder.
 
 ### Upgrade and uninstall rules
 
@@ -1355,10 +1340,10 @@ only; the per-user folders above stay until the user deletes them.
   is INCOMPATIBLE: the card offers REBUILD GAME and the old code is never started. Saves and
   title inputs are not keyed on an epoch and survive.
 * **Uninstall removes only what the install wrote.** `python tools/stage_install.py --uninstall --dest
-  <folder>` removes `bin/`, `source/`, the icon, the install marker and the shortcuts and desktop entries the
-  marker records that still start this copy, and nothing else: it never reads or deletes the per-user folders above, a file
-  the user added beside the install survives, a recorded shortcut of another copy is skipped, and
-  a folder with no marker is refused. In portable mode `bin/data` and `bin/portable.txt` stay. An unpacked ZIP is
-  removed by deleting its folder. `tools/test_stage_install.py` (`UninstallTests`) covers each rule. The
+  <folder>` removes `bin/`, `source/`, the icon, unfinished staging copies, the install marker and recorded
+  shortcuts and desktop entries that still start this copy. It leaves per-user folders and files beside the
+  install alone. It refuses an unmarked folder or one owned by Setup. `bin/data` stays even without
+  `bin/portable.txt`. In portable mode both markers stay too. `tools/test_stage_install.py` (`UninstallTests`)
+  covers these rules. The
   `Setup.exe` uninstaller follows the same rule: it removes what Setup installed and keeps the per-user folders
   unless the user ticks the box on its uninstall page and confirms ([`SETUP.md`](SETUP.md#windows-installer-setupexe)).

@@ -54,7 +54,8 @@ checks depend on the selected manifest.
 The doctor requires Windows 11 x64, PowerShell 7.6+ (`pwsh`), and CPython 3.15.x (3.14.x is also accepted; the check is `>=3.14,<3.16`). It resolves
 `mingw32-make`, `gcc`, and `g++`, records their first version line, and fails when they do not
 resolve from an MSYS2 UCRT64 path. It checks the SDL3 import library and discovers a usable Vulkan
-SDK using `-vulkan-sdk`, `VULKAN_SDK`, then the newest numerically named `C:\VulkanSDK\<version>`
+SDK using `-VulkanSdk` (`--vulkan-sdk` in Python), `VULKAN_SDK`, then the newest numerically named
+`C:\VulkanSDK\<version>`
 installation, then the MSYS2 UCRT64 Vulkan packages
 ([the order](SETUP.md#supported-development-baseline)). SDK validity requires the headers and loader import library needed by the build,
 not just a directory name. `glslc` is not required when the checked-in shader source, embedding,
@@ -96,6 +97,7 @@ The run scope verifies:
 - all 15 required VFPU table names and exact byte sizes;
 - an x86-64 `SDL3.dll` from the build directory, repository root, or configured UCRT64 bin path;
 - an x86-64 Vulkan loader;
+- SDL3_ttf and its dependencies beside the player when the player is built;
 - an x86-64 `build/<game>/<game>.exe`;
 - a nonempty `build/<game>/<game>_image.bin`;
 - recorded runtime build profile (`BUILD_PROFILE`).
@@ -118,16 +120,18 @@ terminating NUL, so that is the length at which a Win32 call fails. The advisory
 appends suffixes (`.o`, `.d`, `.exe`, `.tmp`) to directories it already holds, so a root that is merely
 "under 260" can still fail during the build rather than when the user moves the checkout. When
 `LongPathsEnabled` is off, crossing the advisory margin reports the exact path at risk and the number
-of characters to remove. The check is advisory: it warns and never fails the doctor, so a deep but
-working checkout stays usable.
+of characters to remove. The warning affects the exit status only in strict mode.
 
 ## Exit status
+
+The table gives the check results from `tools/nk_doctor.py`. The PowerShell wrapper
+`nk.ps1 Doctor` exits with 1 for either nonzero result. The JSON keeps the Python code.
 
 | Code | Meaning |
 | ---: | --- |
 | `0` | no failures; warnings are allowed unless strict mode is enabled |
 | `1` | one or more fail-closed checks failed |
-| `2` | strict mode was requested and one or more warnings remain |
+| `2` | strict mode, warnings and no failures |
 
 The JSON output includes a schema version, counts, individual results, remediations, and the exit
 code. Consumers should use the structured fields rather than scraping the human text.
@@ -158,18 +162,15 @@ The first version does not:
 
 Those operations require separate, transactional workflows with their own provenance and tests.
 
-## Commands the doctor sits beneath
+## When to run the doctor
 
-Importing a disc, building a package and starting a game are done in the player (**BUILD GAME**,
-**PLAY**) and with `tools/nk_cli.py` (`prepare`, `build-package`, `launch`); the doctor is their
-preflight. These questions about the workspace stay open:
+`nk.ps1` runs the doctor for Build, Rebuild, Play and Verify. Run it separately to
+check the workspace before preparing a disc or building a package.
+`tools/nk_cli.py report` includes its results unless you pass `--no-doctor`.
 
-1. bind the disc ID/version read from `PARAM.SFO` to every derived input;
-2. make extraction interruption recovery and completeness machine-verifiable (containment and
-   decode budgets are now repository-owned; `libxb` is no longer an extraction dependency);
-3. determine whether a direct XB virtual filesystem can remove the expanded asset tree entirely;
-4. separate build-time dependencies from the files required only to run a completed local build;
-5. unify the flattened `fs/` and hierarchical `memstick/` mappings under one safe Memory Stick root — **DONE (issue #334)**: ordinary `sceIo*` and savedata share `SR_MEMSTICK` (default `memstick/`) via `sr_ms0_resolve`; `fs/` remains only as a read-only legacy-import source.
+The player handles staging and recovery in `src/player/setup_staging.c`. Ordinary
+`sceIo*` and savedata share `SR_MEMSTICK` via `sr_ms0_resolve` (#334). The legacy
+`fs/` tree is a read-only import source.
 
 ## Output roots and clean preview
 
@@ -372,7 +373,8 @@ never removes, prunes or writes anything itself.
 
 ## Build and workspace ergonomics
 
-The state of each build and workspace ergonomics item:
+[Issue #368](https://github.com/Jstar269/Nakagawa-Recomp/issues/368) is closed.
+Two items still have limits in the current tree.
 
 1. [PARTIAL - #368] the Make recipes mix cmd and sh, and no Windows-native wrapper replaces them.
    Most recipes run under both. A recipe in sh syntax starts with `$(NK_REQUIRE_POSIX_SHELL)`, so
@@ -397,7 +399,7 @@ The state of each build and workspace ergonomics item:
    checkout: `nk_cli.py prepare` now names its per-user data root as the preparation engine's
    base folder, where it used to fall back to the shell's working directory, so a compressed disc
    was expanded and a raw disc placed under whichever checkout ran the command
-   (`ExplicitAssetRootTests` in `tools/test_workspace_paths.py`). The library classes
+   (`ExplicitAssetRootTests` in `tools/test_workspace_paths.py`). The library class
    `RuntimeLauncher` defaults to the checkout that holds the module and `PreparationEngine`
    requires an explicit base folder, so neither follows the working directory.
    `TwoCheckoutIsolationTests` in `tools/test_relocated_clone.py` builds a route of generated and
@@ -410,7 +412,7 @@ The state of each build and workspace ergonomics item:
    under code `LONG_PATHS`, reporting Windows `LongPathsEnabled` registry policy and both the
    MAX_PATH (260) limit and the 240-character advisory margin for the longest tracked, expected
    build, configured input, or configured output path, as an advisory `WARN` naming the path at risk;
-5. [DONE - #368] define bounded artifact accumulation and a safe, scoped `clean-all` workflow:
+5. [DONE - #368] `clean-all` empties `BUILD_ROOT`. Run it without `BUILD_DIR`;
 6. [PARTIAL - #368] stop root-level artifact pollution and document the intended output roots: the
    `build` lifecycle tests no longer take their `BUILD_DIR` from the repository root, so their Make
    runs cannot write `spaces/` litter into a checkout, and a whitespace-bearing `BUILD_DIR` is refused

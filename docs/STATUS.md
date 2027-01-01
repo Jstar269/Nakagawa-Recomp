@@ -16,11 +16,16 @@ carries no frozen counts: verify current state on the linked live issue.
 The latest release is [v0.1.0](RELEASE_NOTES_v0.1.0.md), the first full release. `main` is the development line
 toward v0.1.1, and its builds call themselves `0.1.1-dev`.
 
+The plan for each release is its [milestone](https://github.com/Jstar269/nakagawa-recomp/milestones). Finished work
+is in the [closed issues](https://github.com/Jstar269/nakagawa-recomp/issues?q=is%3Aissue+is%3Aclosed+sort%3Aupdated-desc).
+
 ## Live work areas
 
-- **Save export to a PSP** ([#3511](https://github.com/Jstar269/nakagawa-recomp/issues/3511)) is open.
-  [#2577](https://github.com/Jstar269/nakagawa-recomp/issues/2577) covers import. Export needs a PSP-readable
-  save, a check that the target is free and a load test on a PSP. Test that a name clash leaves both saves intact.
+Some areas with a limit worth knowing, not a list of all open work:
+
+- **Saves and a PSP.** Nakagawa writes plain saves. Don't copy them over your PSP's saves
+  ([save formats](SETUP.md#install-update-and-uninstall-windows)). [#2577](https://github.com/Jstar269/nakagawa-recomp/issues/2577)
+  covers reading encrypted saves and [#3511](https://github.com/Jstar269/nakagawa-recomp/issues/3511) covers the shared Memory Stick.
 - **Savedata LIST on a PSP** is unmeasured for overlapping game names. With a synthetic `SLOT0` save for
   each of `NKOTHER` and `NKOTHERG`, run mode 11 with `*` for each game and record the result, count and names.
   The host test in `test_saves_claims_record` gets `SLOT0` and `GSLOT0` for the shorter name and only `SLOT0`
@@ -59,7 +64,6 @@ remains on the linked live issue.
 - History-cleanup tracker: [issue #166](https://github.com/Jstar269/nakagawa-recomp/issues/166)
   is closed. Its request concerned GitHub-side collection of unreachable commits;
   tracker closure alone does not establish that those objects were collected.
-- PSP DMA copy semantics: [issue #23](https://github.com/Jstar269/nakagawa-recomp/issues/23) is closed; see the live issue.
 - Exhibition court entry and serve-ready progression: [issue #63](https://github.com/Jstar269/nakagawa-recomp/issues/63)
   is closed after PR #161 restored deterministic Exhibition route loading. The
   closing report names verified `COURT_VISIBLE` and `COURT_SERVE_READY`
@@ -68,10 +72,6 @@ remains on the linked live issue.
   evidence that a match, a post-match save or a prize ceremony completed. The
   observations come from that report: its private captures are not in this
   repository. See the live issue.
-- Audio stuttering during qualified gameplay: [issue #67](https://github.com/Jstar269/nakagawa-recomp/issues/67) is closed; see the live issue.
-- Guest virtual/vblank rate drift: [issue #70](https://github.com/Jstar269/nakagawa-recomp/issues/70) is closed; see the live issue.
-- Title-#2 readiness debt: [issue #98](https://github.com/Jstar269/nakagawa-recomp/issues/98) is closed; see the live issue.
-- Build orchestrator decoupling: [issue #196](https://github.com/Jstar269/nakagawa-recomp/issues/196) is closed; see the live issue.
 - Trusted refresh path for modified source hashes in the public provenance
   ledger: established through [issue #132](https://github.com/Jstar269/nakagawa-recomp/issues/132)
   and documented under "Reviewed refresh of an existing public path" in
