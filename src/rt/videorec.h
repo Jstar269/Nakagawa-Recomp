@@ -39,6 +39,10 @@
 #ifndef SR_VIDEOREC_H
 #define SR_VIDEOREC_H
 
+#if defined(SR_HLE_THREAD_SELFTEST) && !defined(SR_VIDEOREC_SELFTEST)
+#define SR_VIDEOREC_SELFTEST
+#endif
+
 #include <stddef.h>
 #include <stdint.h>
 

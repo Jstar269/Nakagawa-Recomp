@@ -557,7 +557,7 @@ static inline sr_cd_status sr_cd_ms0_guest_relpath(const char *guest,
     for (size_t i = 0; i < len; i++)
         rel[i] = tail[i] == '\\' ? '/' : tail[i];
     rel[len] = '\0';
-    if (sr_ms0_private_path(rel) || sr_cd_ms0_guest_has_dos_device(guest)) return SR_CD_INVALID_PATH;
+    if (sr_ms0_savedata_private(guest, NULL) || sr_cd_ms0_guest_has_dos_device(guest)) return SR_CD_INVALID_PATH;
     return sr_cd_rel_is_acceptable(rel) ? SR_CD_OK : SR_CD_INVALID_PATH;
 }
 

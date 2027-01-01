@@ -1159,7 +1159,7 @@ static uint32_t vfs_overlay_merge_dir_posix(const char *guest_path, SrVfsDirList
             break;
         }
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-        if (savedata_is_reserved_name(entry->d_name)) continue;
+        if (sr_ms0_savedata_private(guest_path, entry->d_name)) continue;
         struct stat child;
 #ifdef SR_CD_BACKEND_3DS
         char child_rel[SR_CD_REL_MAX];
@@ -1272,7 +1272,7 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
                                         "sceIoDopen: host child name is not convertible in '%s'; "
                                         "skipping one entry\n", guest_path);
                                 list->skipped++;
-                            } else if (savedata_is_reserved_name(child)) {
+                            } else if (sr_ms0_savedata_private(guest_path, child)) {
                                 free(child);
                             } else if (!is_dir && fd.nFileSizeHigh != 0u) {
                                 nk_guest_log(
@@ -1864,7 +1864,6 @@ static int io_virtual_ms_walk(const char *dir, uint64_t *clusters) {
              (child.cFileName[1] == L'.' && child.cFileName[2] == L'\0')))
             continue;
         if (child.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
-        if (!_wcsicmp(child.cFileName, L"" SR_MS0_INSTALL_RECORD)) continue;
         io_virtual_ms_listed();
         if (child.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             char *name = NULL, *sub = NULL;
@@ -1900,7 +1899,6 @@ static int io_virtual_ms_walk(const char *dir, uint64_t *clusters) {
             break;
         }
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-        if (!strcmp(entry->d_name, SR_MS0_INSTALL_RECORD)) continue;
         char *child = sr_utf8_join_alloc(dir, entry->d_name, '/');
         struct stat st;
         io_virtual_ms_listed();

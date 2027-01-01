@@ -1023,7 +1023,8 @@ static int gamedata_install_decline(void) {
 #define INSTALL_SOURCE "disc0:/PSP_GAME/INSDIR"
 #define INSTALL_ACCESS_UNMEASURED 0x80110385u
 #define INSTALL_FULL_UNMEASURED   0x80110383u
-uint32_t sr_savedata_install_begin(uint32_t param, const IsoDirEntry *files, unsigned count, char game[17]);
+uint32_t sr_savedata_install_begin(uint32_t param, const IsoDirEntry *files, unsigned count,
+                                   char game[17], int (*read_disc)(uint32_t, uint32_t, void *, uint32_t));
 uint32_t sr_savedata_install_write(const uint8_t *bytes, uint32_t n);
 
 static struct {
@@ -1057,7 +1058,7 @@ static uint32_t gamedata_begin(uint32_t p) {
         s_gdi.total += size;
     }
     if (listed || !s_gdi.total) return INSTALL_ACCESS_UNMEASURED;
-    return sr_savedata_install_begin(p, s_gdi.files, s_gdi.count, s_gdi.game);
+    return sr_savedata_install_begin(p, s_gdi.files, s_gdi.count, s_gdi.game, iso_read);
 }
 
 static uint32_t gamedata_copy(uint32_t p, uint32_t size) {
@@ -1080,7 +1081,7 @@ static uint32_t gamedata_copy(uint32_t p, uint32_t size) {
     if (s_gdi.index == s_gdi.count) {
         if (size == 0x598u) MEM_W32(p + 0x594, s_gdi.count);
         sr_saves_claims_game_name(s_gdi.game);
-        fprintf(stderr, "sceUtilityGamedataInstall: copied %u files. PARAM.SFO lacks PSP hashes.\n", s_gdi.count);
+        fprintf(stderr, "sceUtilityGamedataInstall: finished with %u files. Generated PARAM.SFO lacks PSP hashes.\n", s_gdi.count);
     } else if (percent == 100) percent = 99; /* empty files still to publish */
     MEM_W32(p + 0x55c, percent);
     MEM_W32(p + 0x560, (uint32_t)us);

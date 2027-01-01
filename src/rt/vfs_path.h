@@ -289,22 +289,6 @@ static inline const char *sr_ms0_root(void) {
 }
 #endif
 
-/* Private savedata files are never guest paths, even through ordinary sceIo calls. */
-#define SR_MS0_PRIVATE_PREFIX ".nakagawa-"
-#define SR_MS0_INSTALL_RECORD SR_MS0_PRIVATE_PREFIX "gdi"
-static inline int savedata_is_reserved_name(const char *name) {
-    return name && !sr_vfs_strnicmp(name, SR_MS0_PRIVATE_PREFIX, sizeof(SR_MS0_PRIVATE_PREFIX) - 1u);
-}
-
-static inline int sr_ms0_private_path(const char *rel) {
-    while (*rel) {
-        if (savedata_is_reserved_name(rel)) return 1;
-        rel += strcspn(rel, "/\\");
-        if (*rel) rel++;
-    }
-    return 0;
-}
-
 enum sr_ms0_kind {
     SR_MS0_FOREIGN = 0,
     SR_MS0_OWNED   = 1
@@ -364,6 +348,36 @@ static inline int sr_vfs_rel_has_aliasing_tail(const char *rel) {
     return 0;
 }
 
+/* #3387: our lock file and a complete staging name directly under PSP/SAVEDATA are private.
+ * Accept either a guest path or the parent and a directory entry. */
+#define SR_SAVEDATA_LOCK_NAME ".nakagawa-savedata-lock"
+#define SR_INSTALL_HEAD ".nakagawa-"
+#define SR_INSTALL_TAIL ".install"
+#define SR_INSTALL_STAGE SR_INSTALL_HEAD "%s" SR_INSTALL_TAIL
+static inline int sr_ms0_savedata_private(const char *guest, const char *child) {
+    const char *p;
+    if (sr_ms0_classify(guest, &p) != SR_MS0_OWNED || !p) return 0;
+    const char *parent[] = {"PSP", "SAVEDATA"};
+    for (unsigned i = 0; ; ) {
+        p += strspn(p, "/\\");
+        size_t n = strcspn(p, "/\\");
+        if (n == 1 && *p == '.') { p++; continue; }
+        if (i == 2) break;
+        if (n != strlen(parent[i]) || sr_vfs_strnicmp(p, parent[i], n)) return 0;
+        p += n;
+        i++;
+    }
+    if (child && *p) return 0;
+    if (child) p = child;
+    size_t n = strcspn(p, "/\\");
+    if (n == sizeof(SR_SAVEDATA_LOCK_NAME) - 1 && !sr_vfs_strnicmp(p, SR_SAVEDATA_LOCK_NAME, n)) return 1;
+    const size_t head = sizeof(SR_INSTALL_HEAD) - 1, tail = sizeof(SR_INSTALL_TAIL) - 1;
+    /* gameName and dataName have 1..15 and 1..19 bytes. */
+    return n >= head + 2 + tail && n <= head + 34 + tail &&
+           !sr_vfs_strnicmp(p, SR_INSTALL_HEAD, head) && !sr_vfs_strnicmp(p + n - tail, SR_INSTALL_TAIL, tail) &&
+           sr_vfs_is_safe_component(p + head, n - head - tail);
+}
+
 /* Resolve an owned guest path under the unified Memory Stick root.
  * Returns 0 for foreign devices / NULL inputs and, on Windows, for a component ending in
  * '.' or ' ' (sr_vfs_rel_has_aliasing_tail); the caller must fail closed.
@@ -374,7 +388,7 @@ static inline int sr_ms0_resolve(const char *root, const char *guest, char *out,
     if (!root || !guest || !out || max == 0) return 0;
     const char *rel = NULL;
     if (sr_ms0_classify(guest, &rel) != SR_MS0_OWNED) return 0;
-    if (!rel || sr_ms0_private_path(rel)) return 0;
+    if (!rel || sr_ms0_savedata_private(guest, NULL)) return 0;
     while (*rel == '/' || *rel == '\\') rel++;
 #ifdef _WIN32
     if (sr_vfs_rel_has_aliasing_tail(rel)) return 0;

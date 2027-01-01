@@ -433,22 +433,23 @@ int hle_audio_queued(int ch) {
 }
 
 /* PSPAutotests blocking/channels.expected (49ed32cd): only the channel
- * starting the mixer loses 64 frames. Replacing a one-shot also joins it. */
-static void audio_start_block(int ch, int replace) {
+ * starting the mixer loses 64 frames. Return 1 if this channel is still playing. */
+static int audio_start_block(int ch) {
     s_audio_null_rest[ch] = 0u;
-    if (!replace && s_audio_mix[ch]) {
-        if (audio_unplayed(ch) > 0) return;
+    if (s_audio_mix[ch]) {
+        if (audio_unplayed(ch) > 0) return 1;
         s_audio_mix[ch] = AUDIO_IDLE;
     }
     for (int i = 0; i < 8; i++) {
         if (!s_audio_mix[i]) continue;
         if (audio_unplayed(i) > 0) {
             s_audio_mix[ch] = AUDIO_JOINED;
-            return;
+            return 0;
         }
         s_audio_mix[i] = AUDIO_IDLE;
     }
     s_audio_mix[ch] = AUDIO_STARTED;
+    return 0;
 }
 
 /* The model answers on `ch` (0 to 8) under the deterministic clock and while fast forward runs.
@@ -944,7 +945,7 @@ static uint32_t audio_output_mode(CpuState *s, uint32_t ch, uint32_t buf, int vo
          * not inside a host audio backend. A backend that does not instrument itself made
          * audio_output_calls/frames read zero for a run whose music was plainly audible,
          * which is exactly the case the counters exist to describe. */
-        if (ch < AUDIO_OUTPUT2_CHANNEL) audio_start_block((int)ch, 0);
+        if (ch < AUDIO_OUTPUT2_CHANNEL) audio_start_block((int)ch);
         audio_host_hold_prime((int)ch, n);
         psmf_av_audio_submit((int)ch, buf, bytes, mono ? 2u : 4u, 44100u);   /* queue lead read before the push */
         uint64_t out_started = sr_perf_now_ns();
@@ -1090,9 +1091,13 @@ static uint32_t h_AudioOneshotOutput(CpuState *s) {
         }
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     }
-    audio_start_block(ch, 1);
-    if (sr_audio_discard_channel(ch)) sr_videorec_audio_replace(ch, sched_vtime_us());
-    s_vq_frames[ch] = 0u;
+    const int playing = audio_start_block(ch);
+    /* If the host cannot clear the channel, all three queues append the new sound. */
+    if (sr_audio_discard_channel(ch)) {
+        if (playing) s_audio_mix[ch] = AUDIO_JOINED;
+        sr_videorec_audio_replace(ch, sched_vtime_us());
+        s_vq_frames[ch] = 0u;
+    }
     if (audio_stat_on()) audio_note_buf((uint32_t)ch, buf);
     /* The whole buffer is queued here, so it needs no hold ahead of it (audio_host_hold_prime): the
      * silence would count as this channel's sound, which has no reserved length to tell them apart. */
