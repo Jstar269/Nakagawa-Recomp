@@ -1650,6 +1650,8 @@ uint32_t sr_loaded_end(void) { return s_fixture_loaded_end; }
 /* The main image's lowest loaded address; UINT32_MAX (nothing loaded) by default. */
 static uint32_t s_fixture_loaded_base = UINT32_MAX;
 uint32_t sr_loaded_base(void) { return s_fixture_loaded_base; }
+static uint32_t s_fixture_loaded_alias;
+uint32_t sr_loaded_alias(void) { return s_fixture_loaded_alias; }
 
 int g_hle_depth;
 jmp_buf g_hle_jmp;
@@ -86433,6 +86435,29 @@ static void test_module_id_queries_resolve_owning_module(void) {
     expect(sr_syscall(&cpu, NID_GET_ID) == main_id,
            "sceKernelGetModuleId from a main program running uncached returns the main module");
 
+    /* A program linked for the uncached alias: its own addresses name it, by address and by GP.
+     * The cached alias of its image names no module, as it did while the bounds were the linked ones. */
+    s_fixture_loaded_alias = 0x40000000u;
+    static const struct { uint32_t address, want_main; } k_linked[] = {
+        {0x48804100u, 1u}, {0x48a00000u - 4u, 1u}, {0x48a00000u, 0u}, {0x08804100u, 0u}};
+    for (size_t i = 0; i < sizeof(k_linked) / sizeof(k_linked[0]); ++i) {
+        memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = k_linked[i].address;
+        expect(sr_syscall(&cpu, NID_GET_ID_BY_ADDR) == (k_linked[i].want_main ? main_id : UNKNOWN_MODULE),
+               "a main program linked uncached is found at its linked addresses");
+    }
+    {
+        static const SrMainModuleRecord linked = {.gp_value = 0x48808000u};
+        sr_main_module_register(&linked);
+        memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = 0x48804100u; cpu.r[5] = 0x08a10000u;
+        expect(sr_syscall(&cpu, 0xd2fbc957u) == 0u && MEM_R32(0x08a10000u) == 0x48808000u,
+               "a linked address of an uncached main program gives its GP");
+        sr_main_module_register(NULL);
+    }
+    memset(&cpu, 0, sizeof(cpu)); cpu.r[31] = 0x48804200u;
+    expect(sr_syscall(&cpu, NID_GET_ID) == main_id,
+           "sceKernelGetModuleId from a program linked uncached returns the main module");
+    s_fixture_loaded_alias = 0u;
+
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = 0u;
     expect(sr_syscall(&cpu, NID_GET_ID_BY_ADDR) == UNKNOWN_MODULE,
            "a null address is owned by no module");
@@ -117345,6 +117370,7 @@ void sr_recomp_test_unused_trace_close(void);
 #define sr_newlib_malloc sr_recomp_test_unused_newlib_malloc
 #define sr_loaded_end sr_recomp_test_unused_loaded_end
 #define sr_loaded_base sr_recomp_test_unused_loaded_base
+#define sr_loaded_alias sr_recomp_test_unused_loaded_alias
 #define g_hle_depth sr_recomp_test_unused_hle_depth
 #define g_hle_jmp sr_recomp_test_unused_hle_jmp
 #define sr_trace_close sr_recomp_test_unused_trace_close
@@ -117354,6 +117380,7 @@ void sr_recomp_test_unused_trace_close(void);
 #undef g_hle_depth
 #undef sr_loaded_end
 #undef sr_loaded_base
+#undef sr_loaded_alias
 #undef sr_newlib_malloc
 #undef sr_heap_note_bulk_write
 #undef sr_heap_note_write

@@ -223,6 +223,7 @@ SrVshModel sr_vsh_model;
 static int g_registrations, g_module_calls;
 static int g_mem_init_calls = 0;
 static int g_segment_loads = 0;
+static uint32_t g_segment_address;
 static int g_check_all_or_nothing = 0;
 static unsigned g_mock_alloc_calls = 0;
 static uint32_t g_module_start_arglen = 0;
@@ -569,6 +570,7 @@ void sr_mem_init(void) {{
 
 void sr_load_segment(uint32_t vaddr, const void *data, uint32_t len) {{
     g_segment_loads++;
+    g_segment_address = vaddr;
     uint32_t phys = (uint32_t)(vaddr & 0x1fffffff);
     if (phys < 0x0c000000u && len <= 0x0c000000u - phys) {{
         memcpy(g_mock_ram + phys, data, len);
@@ -756,6 +758,7 @@ int main(int argc, char **argv) {{
         wr32(elf, 68, 16); wr32(elf, 72, 8192);
         load_elf(elf, sizeof(elf));
         if (sr_loaded_end() != 0x08802000u) return 22;
+        if (g_segment_address != linked) return 28;  /* recomp.c keeps the alias for the module calls */
         CpuState state = {{0}};
         state.r[29] = SR_USER_RAM_END - 0x100000u;
         /* Exactly the first thread's 256 KiB stack is left. */

@@ -63992,12 +63992,14 @@ static int run_player_state_test(int argc, char **argv) {
         native_test_create_root("exdata");
         native_test_isolate_user_data_roots();
         test_add_exdata();
+        test_save_copy_failure_names_its_check();
         return focused_run_status();
     }
     if (argc == 2 && strcmp(argv[1], "--build-cancel") == 0) {
         native_test_create_root("bc");  /* short on purpose, as "ps" below */
         native_test_isolate_user_data_roots();
         test_each_dump_builds_from_its_own_copies();
+        test_a_copys_note_is_never_written_through_another_name();
 #if defined(NK_SAVES_TEST_SEAMS)
         test_a_set_of_copies_takes_its_place_whole();
         test_a_players_file_survives_the_exchange();

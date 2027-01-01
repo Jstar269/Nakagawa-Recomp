@@ -354,6 +354,8 @@ uint32_t sr_loaded_end(void) { return g_loaded_end; }
  * module's image, the range sceKernelGetModuleIdByAddress resolves to the main module. */
 static uint32_t g_loaded_base = UINT32_MAX;
 uint32_t sr_loaded_base(void) { return g_loaded_base; }
+static uint32_t g_loaded_alias;     /* the segment bits of the address the base was loaded through */
+uint32_t sr_loaded_alias(void) { return g_loaded_alias; }
 
 /* Seeds only the end: the loader's allocation floor for a program LoadExec boots. The base
  * stays UINT32_MAX until the host loader writes a segment, so no host-loaded main image
@@ -377,6 +379,7 @@ void sr_mem_reset(void) {
     sr_heap_reset();
     g_loaded_end = 0u;
     g_loaded_base = UINT32_MAX;
+    g_loaded_alias = 0u;
     sr_exec_span_reset();
 }
 
@@ -410,9 +413,10 @@ void sr_load_segment(uint32_t vaddr, const void *data, uint32_t len) {
 #endif
     fprintf(stderr, "sr_load_segment: vaddr=0x%08" PRIx32 " len=0x%08" PRIx32 " SR_HOST=0x%p\n", vaddr, len, SR_HOST(vaddr));
     memcpy(SR_HOST(vaddr), data, len);
+    const uint32_t alias = vaddr - SR_PHYS(vaddr);
     vaddr = SR_PHYS(vaddr);
     if (vaddr + len > g_loaded_end) g_loaded_end = vaddr + len;
-    if (vaddr < g_loaded_base) g_loaded_base = vaddr;
+    if (vaddr < g_loaded_base) { g_loaded_base = vaddr; g_loaded_alias = alias; }
 }
 
 /* A guest heap the runtime owns. No generated code reaches it any more: the bridges that

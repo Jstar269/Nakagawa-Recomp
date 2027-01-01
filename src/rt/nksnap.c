@@ -201,6 +201,7 @@ fail:
 
 NkSnapStatus nksnap_load_file(const char *path, NkSnapshot *out, char *detail, size_t cap) {
     memset(out, 0, sizeof *out);
+    if (detail && cap) detail[0] = '\0';
     FILE *f = fopen(path, "rb");
     if (!f) {
         set_detail(detail, cap, "cannot open %s", path);

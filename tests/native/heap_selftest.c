@@ -1137,6 +1137,7 @@ static void test_mem_reset_empties_the_heap(void) {
     sr_load_segment(0x48800000u, "image", 6u);
     CHECK(sr_loaded_base() == 0x08800000u && sr_loaded_end() == 0x08800006u && MEM_R8(0x08800000u) == 'i',
           "an uncached image occupies 0x%08x to 0x%08x", sr_loaded_base(), sr_loaded_end());
+    CHECK(sr_loaded_alias() == 0x40000000u, "its linked addresses are 0x%08x higher", sr_loaded_alias());
     sr_loaded_end_set(0x48802000u);
     CHECK(sr_loaded_end() == 0x08802000u, "an uncached end is kept as 0x%08x", sr_loaded_end());
     sr_mem_reset();

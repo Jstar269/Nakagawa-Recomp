@@ -234,12 +234,19 @@ class CLoaderParityTests(unittest.TestCase):
                             "-o", exe, "-xc", "-"], input=r"""
 #include "nksnap.h"
 #include <stdio.h>
-int main(void) {
+int main(int argc, char **argv) {
     NkSnapshot snap;
+    char detail[32] = "an earlier text";
     puts(nksnap_status_name(nksnap_parse(NULL, 0, &snap, NULL, 0)));
+    /* The runner prints the text beside the reason, so a refusal without one leaves it empty. */
+    puts(nksnap_status_name(nksnap_load_file(argv[argc - 1], &snap, detail, sizeof detail)));
+    printf("[%s]\n", detail);
 }
 """, text=True, check=True)
-            self.assertEqual(subprocess.check_output([exe], text=True).strip(), "memory-profile")
+            old = Path(tmp) / "old.nksnap"
+            old.write_bytes(nksnap.MAGIC)
+            self.assertEqual(subprocess.check_output([exe, old], text=True).split(),
+                             ["memory-profile", "memory-profile", "[]"])
 
     def test_reason_names(self):
         names = re.findall(r'case NKSNAP_\w+: return "([a-z-]+)";', NKSNAP_C)

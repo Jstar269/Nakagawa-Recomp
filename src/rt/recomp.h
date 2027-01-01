@@ -1273,6 +1273,7 @@ void  sr_load_segment(uint32_t vaddr, const void *data, uint32_t len);
 /* The main image's bounds, as physical addresses (SR_PHYS) whatever alias it was loaded through. */
 uint32_t sr_loaded_end(void);   /* highest guest address the loader wrote (module end incl. BSS) */
 uint32_t sr_loaded_base(void);  /* lowest guest address the loader wrote; UINT32_MAX when none */
+uint32_t sr_loaded_alias(void); /* what to add to either for the address the program is linked at */
 void  sr_loaded_end_set(uint32_t end); /* host loader seed for a new package program */
 
 /* Backing store for the game's newlib allocation API (see tools/codegen.py custom

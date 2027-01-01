@@ -621,11 +621,11 @@ static uint32_t load_elf(const uint8_t *elf, size_t len) {
         uint32_t p_off = rd32(ph + 4);
         uint32_t p_vaddr = rd32(ph + 8);
         uint32_t p_filesz = rd32(ph + 16);
+        if (p_type == 1 && p_filesz) /* PT_LOAD */
+            sr_load_segment(p_vaddr, elf + p_off, p_filesz);
         /* Image occupancy and the partition floor are in physical RAM; an
          * uncached load address still names those same bytes. */
         p_vaddr = SR_PHYS(p_vaddr);
-        if (p_type == 1 && p_filesz) /* PT_LOAD */
-            sr_load_segment(p_vaddr, elf + p_off, p_filesz);
         /* A zero-filled tail occupies RAM even though no bytes were copied. */
         uint32_t memsz = rd32(ph + 20);
         if (p_type == 1 && memsz && p_vaddr + memsz > sr_loaded_end())

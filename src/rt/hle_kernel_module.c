@@ -2097,11 +2097,17 @@ static uint32_t h_ExitGame(CpuState *s) {
 }
 /* Module identity by address (#1385). A live module record owns its image
  * [image_base, image_end); the program the host loader placed is the main module and
- * owns [sr_loaded_base(), sr_loaded_end()). A program LoadExec booted is itself a module
- * record. The main module's UID comes from the shared pool the first time a guest asks
- * for it, so it never aliases another kernel object (a constant would: 0x112, for one, is
- * the third UID the pool hands out, which a thread or semaphore also receives). */
+ * owns [sr_loaded_base(), sr_loaded_end()) at the address it is linked at (sr_loaded_alias).
+ * A program LoadExec booted is itself a module record. The main module's UID comes from the
+ * shared pool the first time a guest asks for it, so it never aliases another kernel object
+ * (a constant would: 0x112, for one, is the third UID the pool hands out, which a thread or
+ * semaphore also receives). */
 uint32_t s_main_module_uid;
+
+static uint32_t main_module_uid(void) {
+    if (!s_main_module_uid) s_main_module_uid = sr_alloc_uid();
+    return s_main_module_uid;
+}
 
 static uint32_t module_uid_at(uint32_t addr) {
     for (int i = 0; i < s_nloaded_modules; i++) {
@@ -2113,12 +2119,8 @@ static uint32_t module_uid_at(uint32_t addr) {
             addr < mod->image_end)
             return mod->uid;
     }
-    uint32_t base = sr_loaded_base(), end = sr_loaded_end();
-    if (base < end && addr >= base && addr < end) {
-        if (!s_main_module_uid) s_main_module_uid = sr_alloc_uid();
-        return s_main_module_uid;
-    }
-    return 0u;
+    const uint32_t base = sr_loaded_base(), end = sr_loaded_end(), alias = sr_loaded_alias();
+    return base < end && addr >= base + alias && addr < end + alias ? main_module_uid() : 0u;
 }
 
 /* An address no live module owns -- unmapped, or the range of a module since unloaded -- is
@@ -2130,8 +2132,8 @@ static uint32_t h_GetModuleIdByAddress(CpuState *s) {
     return uid ? uid : SCE_KERNEL_ERROR_UNKNOWN_MODULE;
 }
 
-/* Whether the main program's code left this return address. The image's bounds are physical, and a
- * program loaded through the uncached alias runs there. */
+/* Whether the main program's code left this return address, whichever alias of its image it ran
+ * through. */
 static int main_image_called(uint32_t ra) {
     return SR_PHYS(ra) >= sr_loaded_base() && SR_PHYS(ra) < sr_loaded_end();
 }
@@ -2139,9 +2141,9 @@ static int main_image_called(uint32_t ra) {
 /* The calling module: the one whose code issued the call, found by the return address
  * the caller left in $ra. */
 static uint32_t h_GetModuleId(CpuState *s) {
-    const uint32_t ra = s->r[31];
-    uint32_t uid = module_uid_at(main_image_called(ra) ? SR_PHYS(ra) : ra);
-    return uid ? uid : SCE_KERNEL_ERROR_UNKNOWN_MODULE;
+    const uint32_t uid = module_uid_at(s->r[31]);
+    if (uid) return uid;
+    return main_image_called(s->r[31]) ? main_module_uid() : SCE_KERNEL_ERROR_UNKNOWN_MODULE;
 }
 
 /* sceKernelGetModuleIdList(SceUID *ids, SceSize size, int *count): size is in bytes, whole entries
@@ -2173,8 +2175,7 @@ static uint32_t h_GetModuleIdList(CpuState *s) {
     uint32_t list[sizeof(s_loaded_modules) / sizeof(s_loaded_modules[0]) + 1u];
     uint32_t total = 0u;
     if (sr_loaded_base() < sr_loaded_end()) {
-        if (!s_main_module_uid) s_main_module_uid = sr_alloc_uid();
-        list[total++] = s_main_module_uid;
+        list[total++] = main_module_uid();
     }
     for (int i = 0; i < s_nloaded_modules; i++) {
         const LoadedModule *mod = &s_loaded_modules[i];
