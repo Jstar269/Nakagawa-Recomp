@@ -1076,7 +1076,7 @@ image runs through its ARM translation layer: a functional check of the arm64 bu
 measurement of a real device. An APK built for arm64-v8a alone, such as the `nk.demos` APK,
 installs with plain `adb install` and runs the same way.
 
-A nightly job in hosted CI is written to play a source-owned game this way; it has no green run yet
+A nightly job in hosted CI plays a source-owned game this way
 ([Android emulator smoke](CI.md#android-emulator-smoke)).
 Use a fresh English Google APIs emulator for each command below that installs the app. Build both APKs
 together so their debug signatures match. From the repository root with the NDK installed:
@@ -1096,7 +1096,8 @@ python tools/android_test_runner.py picker-smoke --apk "$apk/debug/app-debug.apk
 
 `picker-smoke` gives the single-file export only to the test APK. Android's own picker opens over
 the game's page. The test checks Cancel, a file that cannot be read, a withdrawn read grant and Add.
-The launcher must play the result after a restart. This test has no green emulator or device run yet.
+The launcher must play the result after a restart. It has passed on a Windows PC's emulator,
+and has no green hosted or device run yet.
 The [release APK check](#the-release-apk) also checks for the test provider, instrumentation, file and
 debug focus log. Only [the test manifest](../android/app/src/androidTest/AndroidManifest.xml)
 registers the provider.

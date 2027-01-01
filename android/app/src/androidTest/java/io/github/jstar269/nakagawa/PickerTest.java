@@ -3,6 +3,7 @@
 
 package io.github.jstar269.nakagawa;
 
+import android.accessibilityservice.AccessibilityService;
 import android.app.Activity;
 import android.app.Instrumentation;
 import android.app.UiAutomation;
@@ -66,10 +67,38 @@ public final class PickerTest extends Instrumentation {
         }
     }
 
-    // SDL draws one surface. Wait for the real button IDs in player_ui_nk.h before pressing Enter.
-    private void press(String id) throws Exception {
-        await("[PLAYER] ANDROID_FOCUS " + id + "\n");
-        sendKeyDownUpSync(KeyEvent.KEYCODE_ENTER);
+    private interface State { boolean reached() throws Exception; }
+
+    /** Whether a window of Android or of another app is in front of the launcher. */
+    private boolean covered() {
+        AccessibilityNodeInfo root = ui.getRootInActiveWindow();
+        return root != null && !getTargetContext().getPackageName().contentEquals(root.getPackageName());
+    }
+
+    /* SDL draws one surface. Wait for the real button IDs in player_ui_nk.h before a key. Android can
+       show a hint of its own just then, and the key is lost: close what is in front, and press again
+       while the focus is still on that button. */
+    private void press(String id, int key, String what, State done) throws Exception {
+        String focus = "[PLAYER] ANDROID_FOCUS ", here = focus + id + "\n";
+        await(here);
+        long end = SystemClock.elapsedRealtime() + 60000;
+        while (!done.reached()) {
+            check(SystemClock.elapsedRealtime() < end, "Missing " + what);
+            String log = log();
+            if (covered()) ui.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK);
+            else if (log.startsWith(here, log.lastIndexOf(focus))) sendKeyDownUpSync(key);
+            long again = SystemClock.elapsedRealtime() + 15000;
+            while (!done.reached() && SystemClock.elapsedRealtime() < again) ui.waitForIdle(100, 5000);
+        }
+    }
+
+    private void press(String id, int key, String line) throws Exception {
+        press(id, key, line, () -> log().contains(line));
+    }
+
+    private boolean picking() {
+        AccessibilityNodeInfo root = ui.getRootInActiveWindow();
+        return root != null && root.getPackageName().toString().endsWith(".documentsui");
     }
 
     private AccessibilityNodeInfo find(String text) {
@@ -88,18 +117,18 @@ public final class PickerTest extends Instrumentation {
         while (SystemClock.elapsedRealtime() < end) {
             ui.waitForIdle(200, 5000);
             AccessibilityNodeInfo node = find(name);
-            boolean file = node != null;
-            if (!file && !selected && (node = find(ExportProvider.TITLE)) != null) {
-                selected = true;
-            } else if (!file && !opened) {
+            boolean file = node != null, title = false;
+            if (!file && !selected) title = (node = find(ExportProvider.TITLE)) != null;
+            if (node == null && !opened) {
                 node = find("Show roots");
                 if (node == null) node = find("Open from");
-                opened = node != null;
             }
-            if (node == null) continue;
             while (node != null && !node.isClickable()) node = node.getParent();
-            check(node != null && node.performAction(AccessibilityNodeInfo.ACTION_CLICK), "Cannot pick " + name);
+            // A list that was drawn again meanwhile no longer knows this node: look for it again.
+            if (node == null || !node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) continue;
             if (file) return;
+            if (title) selected = true;
+            else opened = true;
         }
         throw new AssertionError("DocumentsUI did not offer " + name);
     }
@@ -127,11 +156,10 @@ public final class PickerTest extends Instrumentation {
         File inbox = app.getExternalFilesDir("package-import");
         check(inbox != null, "No inbox");
         byte[] library = Files.readAllBytes(new File(root, "library.json").toPath());
-        press("10000"); // The only game. The start screen is up for a second first and takes no key.
-        await("[PLAYER] ANDROID_GAME_PAGE disc_id=ULUS99998 build=none");
-        await("[PLAYER] ANDROID_FOCUS 2003\n"); // Saves
-        sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT);
-        press("2025"); // Choose exported file
+        // The only game. The start screen is up for a second first and takes no key.
+        press("10000", KeyEvent.KEYCODE_ENTER, "[PLAYER] ANDROID_GAME_PAGE disc_id=ULUS99998 build=none");
+        press("2003", KeyEvent.KEYCODE_DPAD_LEFT, "[PLAYER] ANDROID_FOCUS 2025\n"); // Saves
+        press("2025", KeyEvent.KEYCODE_ENTER, "Android's file picker", this::picking); // Choose exported file
 
         String id = "unreadable".equals(scenario) ? "broken" : "game";
         Uri uri = DocumentsContract.buildDocumentUri(getContext().getPackageName() + ".exports", id);
@@ -145,13 +173,11 @@ public final class PickerTest extends Instrumentation {
             check(!granted(uri), "Read grant still held");
         }
         if ("cancel".equals(scenario)) {
-            press("4416");
-            await("[PLAYER] ADD_BUILD_ANSWERED add=0");
+            press("4416", KeyEvent.KEYCODE_ENTER, "[PLAYER] ADD_BUILD_ANSWERED add=0");
             check(!log().contains("EXPORT_OPEN"), "Read after Cancel");
         } else {
-            sendKeyDownUpSync(KeyEvent.KEYCODE_TAB);
-            press("4417"); // Add
-            await("[PLAYER] ADD_BUILD_ANSWERED add=1");
+            press("4416", KeyEvent.KEYCODE_TAB, "[PLAYER] ANDROID_FOCUS 4417\n"); // Add
+            press("4417", KeyEvent.KEYCODE_ENTER, "[PLAYER] ADD_BUILD_ANSWERED add=1");
             if ("add".equals(scenario)) {
                 await("EXPORT_OPEN game");
                 await("[PLAYER] Exported file unpacked into the package inbox.");

@@ -1449,8 +1449,9 @@ no `continue-on-error`, so a failure shows red on the job and on the nightly run
 play step's own 35 and the picker step's 60, so the logs of a run that hangs are kept. Its
 [first run](https://github.com/Jstar269/nakagawa-recomp/actions/runs/51866814523), on 2026-12-26, failed in the play step: the
 game's page offered no build. Until then, Android had started within half a minute, and the packages took about
-9 GB of 86 free. It has no green run yet, so the times of its later steps, and whether it is steady enough to be
-more than informational, are unmeasured. The install step prints the free space before and after.
+9 GB of 86 free. Since 2026-12-29 the play step has passed every night, in about two minutes
+([first green run](https://github.com/Jstar269/nakagawa-recomp/actions/runs/52507482881)). The job stays informational
+until the picker step is as steady. The install step prints the free space before and after.
 
 **Document picker.** After a clean game exit the next step removes the app from the throwaway emulator
 and runs `python tools/android_test_runner.py picker-smoke --apk APP --test-apk TEST --payload GAME --artifacts DIR`.
@@ -1458,7 +1459,9 @@ The [local commands](ANDROID_DEVELOPMENT.md#run-in-the-emulator) build both debu
 Only the test APK provides the export. Android's `UiAutomation` selects it in DocumentsUI. Cancel,
 an unreadable file and a grant revoked before Add must leave the library unchanged. After Add the
 launcher must import the unpacked build on a fresh start, draw a game frame and see exit code 0.
-The same artifact holds the picker logs and screens under `picker/`. No green run has been recorded.
+The same artifact holds the picker logs and screens under `picker/`. The hosted step
+has no green run yet: on its first three nights one lost key or click ended the test, each time at another place.
+The test now repeats both. On 2027-01-01 it passed three runs in a row on a Windows PC's emulator (Android 17).
 
 [The December 28 run](https://github.com/Jstar269/Nakagawa-Recomp/actions/runs/52322792329) reached
 Add but never started the game. The payload now includes the data folder the test title requires.
