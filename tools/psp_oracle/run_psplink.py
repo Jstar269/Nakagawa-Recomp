@@ -1096,12 +1096,14 @@ def _validate_campaign_contract(text: str, case_id: str) -> None:
     elif case_id in _COMPLETE_CAMPAIGN_PARSERS:
         _COMPLETE_CAMPAIGN_PARSERS[case_id](text, require_complete=True)
     elif case_id in _SINGLE_RECORD_CAMPAIGN_CASES:
-        expected = _SINGLE_RECORD_CAMPAIGN_CASES[case_id]
+        test, case, count = _SINGLE_RECORD_CAMPAIGN_CASES[case_id]
         parsed = parse_output(text)
         if len(parsed.results) != 1:
             raise ProtocolError(f"{case_id} stream must contain exactly one result record")
-        if (parsed.results[0].test_id, parsed.results[0].case_id) != expected:
-            raise ProtocolError(f"{case_id} stream must contain {expected[0]}/{expected[1]}")
+        record = parsed.results[0]
+        if record.key() != (test, case):
+            raise ProtocolError(f"{case_id} stream must contain {test}/{case}")
+        _parse_golden._io_fields(test, record, {"result", *(f"out{i}" for i in range(count))}, set())
     else:
         raise ProtocolError(f"{case_id}: no registered completion contract")
 
@@ -1127,8 +1129,8 @@ _COMPLETE_CAMPAIGN_PARSERS = {
     "hle-intr-cells": parse_hle_intr_cells_output,
 }
 _SINGLE_RECORD_CAMPAIGN_CASES = {
-    "transport-write": ("PSP-TRANSPORT-001", "host0-write-readback"),
-    "model-profile": ("PSP-SYSTEM-001", "model-profile"),
+    "transport-write": ("PSP-TRANSPORT-001", "host0-write-readback", 5),
+    "model-profile": ("PSP-SYSTEM-001", "model-profile", 3),
 }
 
 
@@ -1142,7 +1144,18 @@ def _parse_campaign_records(text: str, case_id: str) -> ParsedOutput:
     """
 
     _validate_campaign_contract(text, case_id)
-    return parse_output(text)
+    parsed = parse_output(text)
+    # parse_campaign_probe_output already checked its own rows.
+    if case_id not in CAMPAIGN_PROBE_CASES:
+        legacy: tuple[str, ...] = ()
+        if case_id == "model-profile":
+            legacy = ("out0", "out2")
+        elif _campaign_completeness_contract(case_id) == "strict-dmac-sequence":
+            legacy = tuple(f"out{i}" for i in range(19))
+            for record in parsed.results:
+                _parse_golden._io_fields(record.test_id, record, {"result", *legacy}, set())
+        _parse_golden.validate_campaign_words(parsed.results, legacy_outputs=legacy)
+    return parsed
 
 
 def _campaign_stream_complete(text: str, case_id: str) -> bool:

@@ -267,8 +267,9 @@ class TestPublicExport(unittest.TestCase):
             with self.subTest(report=report):
                 res = history_audit_gate_result(report)
                 self.assertFalse(res.passed, res.detail)
-        clean = {"summary": {"total_findings": 0, "category_counts": {}},
-                 "baseline": {"total_commits": 2, "total_objects": 9}}
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_synthetic_repo(Path(tmp), sensitive=False)
+            clean = history_audit.generate_full_history_audit_report(Path(tmp))
         self.assertTrue(history_audit_gate_result(clean).passed)
         crashed = subprocess.CompletedProcess([], 2, json.dumps(clean), "history_audit: internal error")
         with mock.patch.object(build_public_export.subprocess, "run", return_value=crashed):
@@ -279,6 +280,150 @@ class TestPublicExport(unittest.TestCase):
     def test_sbom_verification_gate(self):
         res = run_sbom_verification()
         self.assertTrue(res.passed, f"sbom_verification gate failed: {res.detail}")
+
+    def test_interrupted_candidate_audit_cannot_report_the_expected_refusal(self):
+        refusal = "PROVENANCE_UNVERIFIED: assets/public_provenance_ledger.json: no trusted ledger"
+        for code in (-9, 2):
+            child = subprocess.CompletedProcess([], code, "", refusal)
+            with self.subTest(code=code), mock.patch.object(build_public_export.subprocess, "run", return_value=child):
+                gate = run_candidate_audit(ROOT)
+                self.assertFalse(gate.passed)
+                self.assertIn(f"publish_audit exited {code}", gate.detail)
+
+    def test_only_the_missing_ledger_ends_with_its_own_status(self):
+        """Hosted CI accepts exit status 3 and nothing else, so only this one outcome may give it."""
+        refusal = "PROVENANCE_UNVERIFIED: assets/public_provenance_ledger.json: no trusted ledger\n"
+        end = "publication audit: FAIL (1 findings across 10 candidate files, candidate content)\n"
+        ledger = Path("trusted.json")
+
+        def status(stderr, *, code=1, stdout="", trusted=None, at_path="", gate=True):
+            child = subprocess.CompletedProcess([], code, stdout, stderr)
+            with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+                target = Path(tmp) / "export"
+                if at_path == "folder":
+                    target.mkdir()
+                elif at_path == "link":
+                    try:
+                        target.symlink_to(Path(tmp) / "missing")
+                    except OSError as error:
+                        self.skipTest(f"this account cannot make a symbolic link: {error}")
+                args = ["export", "--public-safe-profile", "--export-dir", str(target)]
+                stack.enter_context(mock.patch.object(
+                    sys, "argv", args + (["--trusted-ledger", str(trusted)] if trusted else [])))
+                gates = [build_public_export.GateResult("gate", gate, "checked")]
+                stack.enter_context(mock.patch.object(build_public_export, "run_all_publication_gates", return_value=gates))
+                stack.enter_context(mock.patch.object(
+                    build_public_export, "export_sanitized_public_tree",
+                    side_effect=lambda **kwargs: kwargs["audit_candidate"](ROOT).passed))
+                stack.enter_context(mock.patch.object(build_public_export.subprocess, "run", return_value=child))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                return build_public_export.main()
+
+        self.assertEqual(status(refusal + end), 3)
+        self.assertEqual(status("", code=0), 0)
+        for name, report, options in (
+            ("a gate blocked", refusal + end, {"gate": False}),
+            ("a ledger was supplied", refusal + end, {"trusted": ledger}),
+            ("the audit was stopped", refusal + end, {"code": -9}),
+            ("the audit was misused", refusal + end, {"code": 2}),
+            ("a second finding", refusal + refusal + end.replace("1 findings", "2 findings"), {}),
+            ("a second summary", refusal + end + end.replace("1 findings", "3 findings"), {}),
+            ("another finding", refusal.replace("UNVERIFIED", "MISSING") + end, {}),
+            ("another file", refusal.replace("ledger.json", "ledgerXjson") + end, {}),
+            ("no files", refusal + end.replace("10 candidate", "0 candidate"), {}),
+            ("no end", refusal, {}), ("no finding", end, {}), ("a crash", "Traceback\n" + refusal + end, {}),
+            ("more output", refusal + end, {"stdout": "Wrote audit manifest\n"}),
+            ("a folder at the path", refusal + end, {"at_path": "folder"}),
+        ):
+            with self.subTest(name):
+                self.assertEqual(status(report, **options), 1)
+        with self.subTest("a link to nothing at the path"):
+            self.assertEqual(status(refusal + end, at_path="link"), 1)
+
+    def _audit_run(self, root):
+        """What ``history_audit.py --json`` leaves for ``root``: its exit status and its output."""
+        out = io.StringIO()
+        with mock.patch.object(history_audit, "ROOT", root), contextlib.redirect_stdout(out):
+            try:
+                return history_audit.main(["--json"]), out.getvalue()
+            except RuntimeError:
+                return 1, out.getvalue()  # as Python ends after an exception
+
+    def test_only_a_finished_scan_with_findings_is_informational(self):
+        """A source history with findings does not stop an export. A scan that failed does (#6268)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_synthetic_repo(Path(tmp), sensitive=False)
+            clean_run = self._audit_run(Path(tmp))
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_synthetic_repo(Path(tmp), sensitive=True)
+            found_run = self._audit_run(Path(tmp))
+            with mock.patch.object(history_audit, "audit_large_blobs", side_effect=RuntimeError("the last pass failed")):
+                crashed_run = self._audit_run(Path(tmp))
+        self.assertEqual((clean_run[0], found_run[0], crashed_run), (0, 1, (1, "")))
+        found = json.loads(found_run[1])
+        base, counts, rows = found["baseline"], found["summary"], found["findings"]
+
+        def changed(**parts):
+            return 1, json.dumps({**found, **parts})
+
+        good = build_public_export.GateResult("other", True, "checked")
+        for name, (code, output), expected in (
+            ("no findings", clean_run, 0), ("findings", found_run, 0),
+            ("a crash", crashed_run, 1), ("a stop", (-9, ""), 1), ("a stop after the report", (-9, found_run[1]), 1),
+            ("half a report", (1, found_run[1][:len(found_run[1]) // 2]), 1),
+            ("a report without its end", (1, found_run[1].rstrip()[:-1]), 1),
+            ("another program", (1, "Traceback (most recent call last):\n"), 1), ("other JSON", (1, "[]"), 1),
+            ("an error object", (1, '{"error": "failed"}'), 1),
+            ("an older report", (1, json.dumps({key: value for key, value in found.items() if key != "complete"})), 1),
+            ("an unfinished report", changed(complete=False), 1),
+            ("status 0 with findings", (0, found_run[1]), 1), ("status 1 without", (1, clean_run[1]), 1),
+            ("status 2", (2, found_run[1]), 1),
+            ("the other verdict", changed(status="OK"), 1), ("no rows", changed(findings=[]), 1),
+            ("a row too many", changed(findings=rows * 2), 1),
+            ("another total", changed(summary={**counts, "total_findings": len(rows) + 1}), 1),
+            ("another category", changed(summary={**counts, "category_counts": {"PRIVACY_METADATA": len(rows)}}), 1),
+            ("a count that is no number", changed(summary={**counts, "category_counts": {"DEFINITE_SECRET": True}}), 1),
+            ("rows that are not findings", changed(findings=[None] * len(rows)), 1),
+            ("no summary", changed(summary=None), 1), ("no baseline", changed(baseline=None), 1),
+            ("no commits", changed(baseline={**base, "total_commits": 0}), 1),
+            ("no objects", changed(baseline={**base, "total_objects": None}), 1),
+            ("no reviewed findings", changed(reviewed_findings=None), 1), ("no large files", changed(large_blobs=None), 1),
+        ):
+            child = subprocess.CompletedProcess([], code, output, "")
+            with self.subTest(name), contextlib.ExitStack() as stack:
+                for gate in ("check_unresolved_legal_blockers", "run_publish_audit", "run_sbom_verification"):
+                    stack.enter_context(mock.patch.object(build_public_export, gate, return_value=good))
+                stack.enter_context(mock.patch.object(sys, "argv", ["export", "--verify-only", "--public-safe-profile"]))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                run = stack.enter_context(mock.patch.object(build_public_export.subprocess, "run", return_value=child))
+                self.assertEqual(build_public_export.main(), expected)
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[0], [sys.executable, str(ROOT / "tools/history_audit.py"), "--json"])
+
+    def test_export_reports_each_gate_before_starting_the_next(self):
+        out = io.StringIO()
+        flushed = []
+        out.flush = lambda: flushed.append(out.getvalue())
+        names = ("Legal Blockers", "Publication Audit", "Full-History Audit", "SBOM Verification")
+
+        def check(name):
+            def run(_):
+                self.assertTrue(out.getvalue().endswith(f"[START] {name}\n"), out.getvalue())
+                self.assertEqual(out.getvalue().count("elapsed="), names.index(name))
+                self.assertEqual(flushed[-1], out.getvalue(), name)
+                return build_public_export.GateResult(name, name != names[1], "checked")
+            return run
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(contextlib.redirect_stdout(out))
+            stack.enter_context(mock.patch.object(sys, "argv", ["export", "--verify-only"]))
+            for func, name in zip(("check_unresolved_legal_blockers", "run_publish_audit",
+                                   "run_history_audit", "run_sbom_verification"), names, strict=True):
+                stack.enter_context(mock.patch.object(build_public_export, func, check(name)))
+            self.assertEqual(build_public_export.main(), 1)
+        self.assertEqual(out.getvalue().count("elapsed="), 4)
+        self.assertIn("[FAIL] Publication Audit", out.getvalue())
+        self.assertIn("[FAILED CLOSED]", out.getvalue())
 
     @nightly_tier
     def test_run_all_publication_gates(self):

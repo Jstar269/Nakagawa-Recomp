@@ -163,7 +163,8 @@ Failure classes used by this route, all from the bring-up `failure_class` enum
 | `DISPLAY_PROGRESS_UNVERIFIED` | No offscreen window, or no first frame with visible pixels |
 | `NO_FRAME_SUBMISSIONS` | Presentation evidence is missing or out of order |
 
-The raw player output is kept beside the report as `player-output.log`.
+`player-output.log` holds the player's output followed by the game log it kept in the sandbox.
+The smoke reads both before removing the sandbox. The Linux and Windows player jobs run the launch.
 
 A record that quotes a run (a row of [`COMPATIBILITY.md`](COMPATIBILITY.md#status-words), an issue comment, a
 pull request) cites the report's `build_evidence.source_revision`: the commit the run was built from (the build-and-smoke command refuses

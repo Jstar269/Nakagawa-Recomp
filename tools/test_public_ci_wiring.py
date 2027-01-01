@@ -1979,6 +1979,10 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
         compile_step = " ".join(_required(self.steps[compile_name], f"workflow step {compile_name!r} is missing"))
         self.assertIn("runtime-objects", compile_step)
 
+    def test_windows_player_runs_title_qualification(self) -> None:
+        self.assertIn("VULKAN_SDK=/ucrt64 -j4 title-qualification-smoke",
+                      "\n".join(self.steps["Build and link the native player"] or []))
+
     def test_installer_package_steps_are_scoped_to_the_player_group(self) -> None:
         for name in _WINDOWS_INSTALLER_STEPS:
             with self.subTest(step=name):
@@ -2149,11 +2153,14 @@ _NATIVE_SERIAL_GATES = {
     "Run Linux GPU snapshot sync selftest":
         'xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11 make CC=gcc -j4 gpu-snapsync-selftest',
     "Run host present pacing selftest (links SDL3)": "run: make CC=gcc gui-present-selftest",
+    "Qualify the display fixture through the player": "run: make CC=gcc -j4 title-qualification-smoke",
     "Run native player UI regressions headlessly": "run: make CC=gcc player-ui-regressions",
     "Run Linux native player UI tests headlessly":
         "run: SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software make CC=gcc player-ui-tests",
     "Verify lavapipe and run GPU capture selftest": "make CC=gcc gpu-capture-selftest",
     _GL_PRESENT_STEP: "python3 -m unittest discover -s tools -p 'test_gl_*.py' -v",
+    "Run fsr1 display smoke on lavapipe": "make -j4 CC=gcc display-smoke-fsr1",
+    "Run anime4k display smoke on lavapipe": "make -j4 CC=gcc display-smoke-anime4k",
     "Run GPU coherence selftest on lavapipe": "make CC=gcc gpu-coherence-selftest vram-view-identity-selftest",
     "Run GPU texture scaling selftest on lavapipe": "make CC=gcc gpu-texscale-selftest gpu-texscale-mutant",
     _GPU_ACE_MIPS_STEP: "make CC=gcc gpu-ace-selftest gpu-mips-selftest gpu-mips-mutant tex-scale-gate-mutant "
@@ -2572,6 +2579,33 @@ class NativeToolsPartitionTests(unittest.TestCase):
         blobs = {path: (ROOT / path).read_bytes() for path in (workflow, harness)}
         self.assertIsNone(provenance_ledger.rule_refusal_for_test_file(harness, blobs))
 
+    def test_a_test_runs_last_line_is_its_verdict_also_when_a_test_prints(self) -> None:
+        """#6369: many steps ask whether the last line of a run's log is OK. Failing before: what a test
+        printed came after it, because Python kept it until the end, and the step failed."""
+        env = dict(re.findall(r'^  (PYTHON\w+): "(.*)"$', _workflow_text("ci.yml").split("\njobs:")[0], re.M))
+        checked = 0
+        for job, block in _ci_job_blocks().items():
+            header, *steps = re.split(r"^      - ", "\n".join(block), flags=re.M)
+            for step in steps:
+                if not re.search(r"tail -n 1 .*grep -qx 'OK'", step):
+                    continue
+                checked += 1
+                effective = env.get("PYTHONUNBUFFERED")
+                for scope, indent in ((header, 6), (step, 10)):
+                    for value in re.findall(rf"^ {{{indent}}}PYTHONUNBUFFERED: *(.*)$", scope, re.M):
+                        effective = value.strip().strip("'\"")
+                self.assertEqual(effective, "1", f"{job} {step.splitlines()[0]}")
+        self.assertGreaterEqual(checked, 15)
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "test_said.py").write_text(
+                "import unittest\nclass Said(unittest.TestCase):\n    def test_it(self): print('said')\n",
+                encoding="utf-8")
+            ran = subprocess.run([sys.executable, "-m", "unittest", "-v", "test_said"], cwd=tmp, text=True,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60,
+                                 env={**{k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}, **env})
+        self.assertIn("said", ran.stdout)
+        self.assertEqual(ran.stdout.splitlines()[-1], "OK", ran.stdout)
+
     def test_gl_present_step_requires_unskipped_llvmpipe_results_for_both_apis(self) -> None:
         step = _required(self.steps.get(_GL_PRESENT_STEP), "missing OpenGL step")
         script = textwrap.dedent("\n".join(_run_bodies(step)))
@@ -2621,6 +2655,15 @@ class NativeToolsPartitionTests(unittest.TestCase):
         self.assertRegex(required, r"needs: \[[^\]]*\bnative_tools\b[^\]]*\]")
         self.assertIn("NATIVE_RESULT: ${{ needs.native_tools.result }}", required)
 
+    def test_upscalers_must_run_offscreen_on_lavapipe(self) -> None:
+        for mode in ("fsr1", "anime4k"):
+            step = _named_step("\n".join(self.block), f"Run {mode} display smoke on lavapipe")
+            run = _step_script(step)
+            self.assertIn('export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD" SDL_VIDEO_DRIVER=offscreen', run)
+            self.assertIn("set -euo pipefail", run)
+            self.assertIn(f'make -j4 CC=gcc display-smoke-{mode} 2>&1 | tee "$log"', run)
+            self.assertIn(f"grep -q '^DISPLAY_SMOKE_{mode.upper()} status=PASS '", run)
+
     def test_gpu_and_routes_parts_run_exactly_their_steps_after_the_setup_they_need(self) -> None:
         """#3166: the GPU steps left translation for gpu and the two routes left player for routes.
         Each of the two runs exactly its named steps, player keeps its own, and the setup they
@@ -2630,6 +2673,8 @@ class NativeToolsPartitionTests(unittest.TestCase):
             "Run Linux GPU snapshot sync selftest",
             "Verify lavapipe and run GPU capture selftest",
             _GL_PRESENT_STEP,
+            "Run fsr1 display smoke on lavapipe",
+            "Run anime4k display smoke on lavapipe",
             "Run GPU coherence selftest on lavapipe",
             "Run GPU texture scaling selftest on lavapipe",
             _GPU_ACE_MIPS_STEP,
@@ -2651,6 +2696,7 @@ class NativeToolsPartitionTests(unittest.TestCase):
         ]
         player = [
             "Run host present pacing selftest (links SDL3)",
+            "Qualify the display fixture through the player",
             "Run native player UI regressions headlessly",
             "Run Linux native player UI tests headlessly",
             "Configure, build, and test CMake Linux player",
@@ -2995,6 +3041,8 @@ class AndroidBuildWiringTests(unittest.TestCase):
         first, second = (_named_step(text, name) for name in self._SMOKES)
         self.assertLess(text.index(first), text.index(second))
         self.assertNotIn("if", _step_fields(second))
+        # The background emulator may not have made its log yet when a smoke fails at once.
+        self.assertLess(first.index(': > "$RUNNER_TEMP/smoke-evidence/emulator.txt"'), first.index("nohup "))
         for step, smoke in zip((first, second), self._SMOKES.values(), strict=True):
             for uninstall, status in ((0, 0), (0, 2), *([(1, 0)] if step is second else [])):
                 with self.subTest(smoke=smoke, uninstall=uninstall, status=status), \
@@ -4468,25 +4516,30 @@ class PublicExportJobTests(unittest.TestCase):
         self.assertIn("security_publication == 'true' ||", export)
         self.assertIn("github.event_name == 'workflow_dispatch'", export)
         self.assertIn("python tools/build_public_export.py --export-dir", export)
-        self.assertIn("--public-safe-profile 2>&1", export)
-        self.assertIn("PROVENANCE_UNVERIFIED", export)
-        # Review 2387-0087347807fa N-A: a failed gate whose text named PROVENANCE_UNVERIFIED passed.
-        # The gates' part must hold no [FAIL] line, and the token is searched only after the last pass line.
-        for line in ("marker='[ALL GATES PASSED] Public-export gates verified.'",
-                     'last="$(grep -nxF "$marker" <<<"$output" | tail -n 1 | cut -d: -f1 || true)"',
-                     'gates="$(head -n "$last" <<<"$output")"',
-                     'audit="$(tail -n "+$((last + 1))" <<<"$output")"',
-                     "if grep -q '^\\[FAIL\\] ' <<<\"$gates\"; then",
-                     'if ! grep -q "PROVENANCE_UNVERIFIED" <<<"$audit"; then'):
-            self.assertIn(line, export)
-        self.assertNotIn('grep -q "PROVENANCE_UNVERIFIED" <<<"$output"', export)
-        # Review 2387 (Fable) R2: a gate failing after a forged pass line landed in the audit half.
-        self.assertIn('if grep -qF "[FAILED CLOSED] Public-export gates failed" <<<"$output"; then', export)
-        self.assertLess(export.index("[FAILED CLOSED] Public-export gates failed"), export.index("marker='"))
-        self.assertEqual(export.count('echo "a publication gate failed before the candidate audit ran" >&2'), 3)
         job = "\n".join(self.blocks["public_export"])
         self.assertIn("fetch-depth: 0", job)
         self.assertIn('python-version: "3.15.3"', job)
+
+    def test_export_accepts_only_the_status_of_the_candidate_refusal(self) -> None:
+        # What ends with that status is test_public_export.test_only_the_missing_ledger_ends_with_its_own_status.
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        script = _step_script(_named_step("\n".join(self.blocks["public_export"]), self.EXPORT_STEP))
+        # Review 2387-0087347807fa N-A, R2: nothing that is printed may stand in for the status.
+        printed = ("[ALL GATES PASSED] Public-export gates verified.\n[FAIL] Candidate-Tree Audit elapsed=1.20s: "
+                   "PROVENANCE_UNVERIFIED\n[END] Public export elapsed=2.50s\nexit status 3")
+        stub = 'python() { echo "$printed"; eval "$make"; return "$rc_export"; }\n'
+        for export, make, ok in ((3, "", True), *((code, "", False) for code in (0, 1, 2, 4, 127, 137)),
+                                 (3, "mkdir", False), (3, "ln -s missing", False)):
+            with self.subTest(export=export, make=make), tempfile.TemporaryDirectory() as temp:
+                result = subprocess.run(
+                    [bash, "-c", stub + script], text=True, capture_output=True,
+                    env=dict(os.environ, RUNNER_TEMP=temp, printed=printed, rc_export=str(export),
+                             MSYS="winsymlinks:lnk", make=make and make + ' "$RUNNER_TEMP/public-export-candidate"'))
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
+                self.assertIn(printed, result.stdout)
+                self.assertEqual(bool(os.listdir(temp)), bool(make), result.stderr)
 
     def test_public_export_job_is_ungated_by_path(self) -> None:
         block = self.blocks["public_export"]
@@ -4509,8 +4562,7 @@ class PublicExportJobTests(unittest.TestCase):
             self._conditions(block, self.EXPORT_STEP),
             ["if: >-"],
         )
-        # The merged job's limit was the two former jobs' 15 + 15; apart, each has its 15 again.
-        self.assertIn("    timeout-minutes: 15", block)
+        self.assertIn("    timeout-minutes: 30", block)
 
     def test_guest_fixtures_run_under_the_condition_their_steps_had(self) -> None:
         """The fixture job runs exactly when BUILD_PROFILE_ZERO held in public_export, and its steps
@@ -4609,9 +4661,8 @@ class PublicExportJobTests(unittest.TestCase):
         app = "\n".join(_ci_step(block, "Build Nakagawa Font Copy") or [])
         self.assertIn("make --no-print-directory -C src/psp_companion "
                       'BUILD_DIR="$RUNNER_TEMP/fontcopy"', app)
-        # Apart again, each job has its former limit: 15 here, 15 in public_export.
         self.assertIn("    timeout-minutes: 15", block)
-        self.assertIn("    timeout-minutes: 15", self.blocks["public_export"])
+        self.assertIn("    timeout-minutes: 30", self.blocks["public_export"])
         for job in self.FIXTURE_CONSUMERS:
             with self.subTest(job=job):
                 consumer = "\n".join(self.blocks[job])
@@ -4817,6 +4868,7 @@ class CoverageWiringTests(unittest.TestCase):
     )
     #: Gates that are not C self-tests, or that would measure deliberately broken code.
     C_NOT_MEASURED = {
+        "Qualify the display fixture through the player": "a launch through the player",
         **dict.fromkeys(_SANITIZER_PROOFS.values(), "a proof of the compilers, not a self-test"),
         "Run import-coverage and fake-success audit gate": "a Python audit",
         "Run provenance record and disposition gap check": "a Python check",
@@ -4829,6 +4881,8 @@ class CoverageWiringTests(unittest.TestCase):
         _GPU_TWIN_MUTANTS_STEP: "mutants",
         _DIALOG_RENDER_STEP: "a presenter route: hle-thread-selftest rebuilt with the GUI dialog fixture "
                              "(SR_GUI_DIALOG_RENDER_SELFTEST); the HLE step measures it without",
+        "Run fsr1 display smoke on lavapipe": "an end-to-end display route",
+        "Run anime4k display smoke on lavapipe": "an end-to-end display route",
         _GL_PRESENT_STEP: "a Python presenter harness that compiles in a temporary directory",
         "Run Linux cosimulation mutation corpus": "mutants",
         **dict.fromkeys(_PACKAGE_LEVEL_STEPS, "optimised builds; the same gates are measured at -O0"),
@@ -5987,11 +6041,12 @@ class TrustedAttestationRouteTests(unittest.TestCase):
                 self.assertFalse(_actions_eval(guard, self._ci()))
 
     def test_linux_candidate_builds_on_the_glibc_baseline_and_checks_before_it_attests(self) -> None:
-        """#4052, #4055: the Linux bundle is built on Ubuntu 24.04 (glibc 2.39), with an SDL3 that has its
+        """#4052, #4055, #5866: the Linux bundle is built on Ubuntu 22.04 (glibc 2.35), with an SDL3 that has its
         desktop backends, and every check on the staged bundle runs before the attestation."""
         job = self.blocks["candidate_linux_binary_l2"]
         text = "\n".join(job)
-        self.assertIn("    runs-on: ubuntu-24.04", job)
+        self.assertIn("    runs-on: ubuntu-22.04", job)
+        self.assertIn('      NK_LINUX_GLIBC: "2.35"', job)
         self.assertIn("    needs: [showcase_prx]", job)
         self.assertEqual(text.count("id-token: write"), 1)
         self.assertEqual(text.count("attestations: write"), 1)
@@ -6007,7 +6062,9 @@ class TrustedAttestationRouteTests(unittest.TestCase):
                  "Build the pinned SDL3_ttf with vendored FreeType and HarfBuzz",
                  "Record the toolchain used for these binaries", "Build the candidate player",
                  "Stage the binary and runtime closure", "Build the showcase demo packages into the bundle",
-                 "Check the glibc symbol versions the bundle needs"]
+                 "Check the symbol versions the bundle needs"]
+        self.assertEqual(_step_script(_named_step(text, order[-1])).strip(),
+                         "python tools/linux_portable.py --check-bin dist/bin")
         indexes = [_ci_step_index(job, name) for name in order]
         self.assertEqual(indexes, sorted(indexes))
         self.assertLess(indexes[-1], attest)
@@ -6017,6 +6074,7 @@ class TrustedAttestationRouteTests(unittest.TestCase):
             self.assertFalse(step.strip().startswith(("if:", "continue-on-error:")) and step.startswith("      "), step)
         sdl3 = _step_script(_named_step(text, "Build the pinned SDL3 with the desktop backends"))
         self.assertNotIn("SDL_UNIX_CONSOLE_BUILD", sdl3)
+        self.assertIn('-ffile-prefix-map=$RUNNER_TEMP/SDL=SDL', sdl3)
         for option in ("SDL_X11", "SDL_WAYLAND", "SDL_WAYLAND_LIBDECOR", "SDL_PIPEWIRE", "SDL_PULSEAUDIO",
                        "SDL_ALSA", "SDL_LIBUDEV", "SDL_DBUS"):
             self.assertIn(f"-D{option}=ON", sdl3.split())
@@ -6043,7 +6101,7 @@ class TrustedAttestationRouteTests(unittest.TestCase):
         job = self.blocks["candidate_linux_start"]
         text = "\n".join(job)
         self.assertIn("    needs: [candidate_linux_binary_l2]", job)
-        self.assertIn("    runs-on: ubuntu-24.04", job)
+        self.assertIn("    runs-on: ubuntu-22.04", job)
         self.assertNotIn("id-token", text)
         self.assertNotIn("attestations:", text)
         self.assertNotIn("actions/checkout@", text)
@@ -6866,6 +6924,7 @@ class CmakePinTests(unittest.TestCase):
         "quick_player_ui": "Key the pinned SDL3 install",
         "python_tools": "Enforce tools mypy baseline",
         "native_tools": "Key the pinned SDL3 install",
+        "lite_3ds": "Build static SDL3 and link three 3DSX programs with devkitARM r68",
         "c_coverage": "Key the pinned SDL3 install",
         "android_build": "Build the Android launcher APK for arm64-v8a",
         "static_analysis": "List how the project's own C sources are compiled",
@@ -7293,9 +7352,8 @@ class Gcc16CanaryWiringTests(unittest.TestCase):
     def test_runs_in_a_digest_pinned_container_on_a_hosted_runner(self) -> None:
         self.assertIn("    name: Linux GCC 16 canary", self.text)
         self.assertIn("    runs-on: ubuntu-26.04", self.text)
-        # Docker's official image through its public.ecr.aws mirror, by digest (InfrastructureRetryTests).
-        self.assertRegex(self.text,
-                         r"(?m)^      image: public\.ecr\.aws/docker/library/fedora@sha256:[0-9a-f]{64} # fedora:45, ")
+        self.assertNotIn("    container:", self.text)
+        self.assertIn("run: &start_fedora |", self.text)
         self.assertIn("    permissions:\n      contents: read\n    needs:", self.text)
         self.assertNotIn("id-token", self.text)
         self.assertNotIn("secrets.", self.text)
@@ -7303,7 +7361,9 @@ class Gcc16CanaryWiringTests(unittest.TestCase):
     def test_the_container_has_an_init_that_reaps_orphans(self) -> None:
         # Without it PID 1 is `tail -f /dev/null`, and a killed grandchild stays a zombie that
         # test_posix_process's process-tree subtest still sees.
-        self.assertIn("      options: --init\n    permissions:", self.text)
+        self.assertIn("docker run --init --pull=never", self.text)
+        self.assertIn("shell: docker exec fedora bash -eo pipefail {0}", self.text)
+        self.assertIn("-e SR_SOURCE_COMMIT -e GITHUB_EVENT_NAME", self.text)
 
     def test_runs_only_on_the_nightly_schedule_and_a_manual_run(self) -> None:
         """It blocks nothing, so on a pull request it only held a runner (owner decision, 2026-12-28)."""
@@ -7402,12 +7462,11 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
     def test_runs_on_a_hosted_arm64_runner_in_the_gcc16_container(self) -> None:
         self.assertIn("    name: Linux arm64 canary", self.text)
         self.assertIn("    runs-on: ubuntu-26.04-arm", self.text)
-        image = re.compile(r"(?m)^      image: (public\.ecr\.aws/docker/library/fedora@sha256:[0-9a-f]{64}) # fedora:45, ")
-        mine, theirs = image.search(self.text), image.search(self.gcc16)
-        assert mine is not None and theirs is not None
-        # One digest for both: a multi-architecture index, so a bump moves both canaries together.
-        self.assertEqual(mine.group(1), theirs.group(1))
-        self.assertIn("      options: --init\n    permissions:\n      contents: read\n    needs:", self.text)
+        self.assertNotIn("    container:", self.text)
+        self.assertIn("run: *start_fedora", self.text)
+        self.assertIn("shell: docker exec -e NK_PROFILE_ZERO_REQUIRED -e NK_PROFILE_ZERO_EXPECT_MACHINE "
+                      "fedora bash -eo pipefail {0}", self.text)
+        self.assertIn("    permissions:\n      contents: read\n    needs:", self.text)
         self.assertNotIn("id-token", self.text)
         self.assertNotIn("secrets.", self.text)
 
@@ -7425,11 +7484,12 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
         self.assertNotIn("--enablerepo", self.text)
 
     def test_fails_unless_the_machine_is_aarch64(self) -> None:
-        # The first command of the first step: a container that sees x86-64 never passes. An
+        # The first command inside Fedora: a container that sees x86-64 never passes. An
         # emulated AArch64 process reports aarch64 too; the runs-on label selects the native runner.
         first = next(line.strip()[len("- name: "):] for line in self.block
                      if line.strip().startswith("- name: "))
-        self.assertEqual(first, self.INSTALL_STEP)
+        self.assertEqual(first, "Start Fedora 45")
+        self.assertLess(_ci_step_index(self.block, first), _ci_step_index(self.block, self.INSTALL_STEP))
         run = self._step_text(self.INSTALL_STEP).split("run: |", 1)[1].strip().splitlines()
         self.assertEqual(run[0].strip(), 'test "$(uname -m)" = aarch64')
 
@@ -7452,11 +7512,11 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
         self.assertIn('"$RUNNER_TEMP/profile-zero-venv/bin/python" -m pip install '
                       '--disable-pip-version-check --only-binary=:all: --require-hashes -r tools/requirements-lock.txt',
                       tools)
-        self.assertIn('echo "$RUNNER_TEMP/profile-zero-venv/bin" >> "$GITHUB_PATH"', tools)
         step = self._step_text(route)
         self.assertIn('NK_PROFILE_ZERO_REQUIRED: "1"', step)
         self.assertIn("NK_PROFILE_ZERO_EXPECT_MACHINE: aarch64", step)
-        self.assertEqual(_inline_runs(step), ["run: make --no-print-directory CC=gcc profile-zero-e2e"])
+        self.assertEqual(_step_script(step).splitlines(), [
+            'source "$RUNNER_TEMP/profile-zero-venv/bin/activate"', "make --no-print-directory CC=gcc profile-zero-e2e"])
         for name in (fetch, install, route):
             self.assertNotIn("        if:", self._step_text(name))
             if name != route:
@@ -8009,7 +8069,7 @@ class CiRunHarness(unittest.TestCase):
     #: Routed like a heavy job, but only on the nightly schedule and a manual run, so it never holds
     #: back a pull request's or a landing batch's verdict, nor a runner from it (c_coverage, docs/CI.md
     #: "Coverage"; windows_vulkan, "Windows drawing on lavapipe"; the two canaries, "GCC 16 canary").
-    NIGHTLY = frozenset({"c_coverage", "windows_vulkan", "linux_gcc16", "linux_arm64"})
+    NIGHTLY = frozenset({"c_coverage", "windows_vulkan", "linux_gcc16", "linux_arm64", "lite_3ds"})
     NIGHTLY_EVENTS = frozenset({"schedule", "workflow_dispatch"})
     #: Only a manual run starts it (docs/CI.md, "Static analysis on request").
     ON_REQUEST = frozenset({"static_analysis"})
@@ -8861,16 +8921,42 @@ class InfrastructureRetryTests(unittest.TestCase):
                     step = _ci_step(block, match.group(1)) or []
                     self.assertNotIn("for attempt", "\n".join(step))
 
-    def test_the_canaries_pull_the_pinned_digest_from_the_docker_library_mirror(self) -> None:
-        image = re.compile(r"(?m)^      image: public\.ecr\.aws/docker/library/fedora@(sha256:[0-9a-f]{64}) # fedora:45, ")
-        digests = []
-        for job in ("linux_gcc16", "linux_arm64"):
-            with self.subTest(job=job):
-                found = image.findall("\n".join(self.blocks[job]))
-                self.assertEqual(len(found), 1)
-                digests.append(found[0])
-        self.assertEqual(digests[0], digests[1])
-        self.assertNotRegex(_workflow_text("ci.yml"), r"(?m)^      image: fedora@")
+    def test_canaries_retry_only_pulls_and_keep_the_digest(self) -> None:
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        name = "Start Fedora 45"
+        gcc, arm = ("\n".join(self.blocks[job]) for job in ("linux_gcc16", "linux_arm64"))
+        step = _named_step(gcc, name)
+        self.assertIn("run: &start_fedora |", step)
+        self.assertEqual(_step_fields(_named_step(arm, name))["run"], "*start_fedora")
+        script = _step_script(step.replace("&start_fedora ", ""))
+        digest = "sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c"
+        mirrors = [f"{host}/library/fedora@{digest}" for host in ("public.ecr.aws/docker", "docker.io")]
+        stub = """
+        docker() {
+          echo "$@"
+          if [[ $1 == run ]]; then return "$start_rc"; fi
+          (( ++pulls == success ))
+        }
+        pulls=0
+        """
+        for success, start_rc in ((1, 0), (2, 0), (3, 0), (4, 0), (0, 0), (1, 7)):
+            with self.subTest(success=success, start_rc=start_rc):
+                done = subprocess.run([bash, "-ec", stub + script], capture_output=True, text=True,
+                                      env=dict(os.environ, success=str(success), start_rc=str(start_rc),
+                                               GITHUB_WORKSPACE="/repo", RUNNER_TEMP="/tmp"))
+                expected = (mirrors * 2)[:success or 4]
+                lines = done.stdout.splitlines()
+                self.assertEqual(lines[:len(expected)], ["pull " + image for image in expected])
+                self.assertEqual(len(lines), len(expected) + bool(success))
+                if success:
+                    self.assertIn("run --init ", lines[-1])
+                    self.assertEqual(lines[-1], "run --init --pull=never -d --rm --name fedora "
+                                     "-v /repo:/repo -w /repo -v /tmp:/tmp -e GITHUB_WORKSPACE -e RUNNER_TEMP "
+                                     "-e SR_SOURCE_COMMIT -e GITHUB_EVENT_NAME -e GITHUB_ACTIONS -e CI "
+                                     f"{expected[-1]} tail -f /dev/null")
+                self.assertEqual(done.returncode, start_rc if success else 1, done.stderr)
 
 
 class MergeQueueDependencyReviewWiringTests(unittest.TestCase):

@@ -1043,6 +1043,85 @@ class NewProbeResultParserTests(unittest.TestCase):
         with self.assertRaises(ProtocolError):
             parse_campaign_probe_output(malformed, "kernel-alarm")
 
+    def test_word_widths_in_all_public_psp_captures(self) -> None:
+        # The project's retained PSP logs, including the two incomplete runs.
+        captures = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle_captures"
+        files = sorted(captures.glob("*.txt"))
+        self.assertGreaterEqual(len(files), 9)
+        for path in files:
+            with self.subTest(capture=path.name):
+                body = path.read_text(encoding="utf-8").split("NAKAGAWA_PSP_COMPLETE", 1)[0]
+                case = path.name.split(".")[0].replace("_", "-")
+                rows = parse_output(body).results
+                self.assertTrue(rows)
+                for row in rows:
+                    for name, value in row.values:
+                        if name == "result" or name.startswith("out"):
+                            self.assertRegex(value, r"^0x[0-9a-fA-F]{8}$", (row.case_id, name))
+                if "-partial" in path.name:
+                    continue
+                if case == "mutex-interrupt-context":
+                    with self.assertRaisesRegex(ProtocolError, "not a completed trial"):
+                        run_psplink._parse_campaign_records(body, case)
+                    continue
+                self.assertEqual(run_psplink._parse_campaign_records(body, case).results, rows)
+                word = "result=" + dict(rows[0].values)["result"]
+                with self.assertRaisesRegex(ProtocolError, rows[0].case_id + " result="):
+                    run_psplink._parse_campaign_records(body.replace(word, word[:-1], 1), case)
+
+    def test_campaign_requires_each_emitted_word(self) -> None:
+        # probe.c emits five transport outputs and three model outputs. The model values
+        # are the PSP-SYSTEM-001 measurement in docs/HARDWARE_ORACLE.md.
+        captures = Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle_captures"
+        transport = (captures / "transport_write.20261008-run3.txt").read_text(encoding="utf-8")
+        model = transport.splitlines()[0] + "\n" + (
+            "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-SYSTEM-001 case_id=model-profile "
+            "status=PASS result=0x00000003 out0=0x00000003 out1=0x06060110 out2=0x000000de\n")
+        for case, body in (("transport-write", transport), ("model-profile", model)):
+            self.assertTrue(_campaign_stream_complete(body, case))
+            for name, value in parse_output(body.split("NAKAGAWA_PSP_COMPLETE")[0]).results[0].values:
+                with self.subTest(case=case, missing=name):
+                    self.assertFalse(_campaign_stream_complete(body.replace(f" {name}={value}", ""), case))
+                for damaged in (value[:-1], value + "0"):
+                    with self.subTest(case=case, word=name, damaged=damaged):
+                        changed = body.replace(f"{name}={value}", f"{name}={damaged}")
+                        self.assertFalse(_campaign_stream_complete(changed, case))
+        self.assertFalse(_campaign_stream_complete(transport.split(" result=")[0], "transport-write"))
+        legacy = model.replace("0x00000003", "0x3").replace("0x000000de", "0xde")
+        self.assertTrue(_campaign_stream_complete(legacy, "model-profile"))
+        self.assertFalse(_campaign_stream_complete(legacy.replace("06060110", "0606011"), "model-profile"))
+        self.assertFalse(_campaign_stream_complete(legacy.replace("0xde", "0x123456789"), "model-profile"))
+
+    def test_dma_requires_a_result_and_checks_current_words(self) -> None:
+        # The retained dmac_matrix_stream fixture predates probe.c's padded output.
+        matrix = dmac_matrix_stream()
+        self.assertFalse(_campaign_stream_complete(matrix.replace(" result=0x0", "", 1), "dma-size-matrix"))
+        padded = re.sub(r"(?<==)0x[0-9a-f]+", lambda m: f"0x{int(m[0], 16):08x}", matrix)
+        self.assertTrue(_campaign_stream_complete(padded, "dma-size-matrix"))
+        short = padded.replace("out4=0x00000010", "out4=0x0000001", 1)
+        self.assertFalse(_campaign_stream_complete(short, "dma-size-matrix"))
+
+    def test_dma_and_model_results_are_padded_or_unpadded_words(self) -> None:
+        # No retained psp_oracle_captures file needs this. The legacy fixtures are
+        # dmac_matrix_stream, dmac_matrix_cell_stream and SimulatedPsplinkTransport's
+        # model-profile (PSP-SYSTEM-001 in docs/HARDWARE_ORACLE.md). probe.c pads words.
+        matrix = dmac_matrix_stream()
+        model = matrix.splitlines()[0] + "\n" + (
+            "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-SYSTEM-001 case_id=model-profile "
+            "status=PASS result=0x3 out0=0x3 out1=0x06060110 out2=0xde\n")
+        for case, body in (("dma-size-matrix", matrix), ("model-profile", model)):
+            valid = ("0", "3", "1234567", "00000003", "FFFFFFFF")
+            for digits in (*valid, "", "03", "0000000", "123456789", "123456789abcdef0", "1" * 17):
+                with self.subTest(case=case, digits=digits):
+                    text = re.sub(r"result=0x[03]", "result=0x" + digits, body, count=1)
+                    self.assertEqual(_campaign_stream_complete(text, case), digits in valid)
+                    if digits not in valid:
+                        with self.assertRaises(ProtocolError):
+                            run_psplink._parse_campaign_records(text, case)
+                    else:
+                        parsed = run_psplink._parse_campaign_records(text, case)
+                        self.assertEqual(dict(parsed.results[0].values)["result"], "0x" + digits)
+
     def test_campaign_probe_parser_rejects_truncated_result_word(self) -> None:
         captures = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle_captures"
         for filename, campaign_case, require_complete in (
@@ -2439,7 +2518,7 @@ class PspOracleRunnerTests(unittest.TestCase):
             firmware="test",
             binary="0" * 64,
             commit="0" * 40,
-        ) + "NAKAGAWA_PSP_TEST schema=1 test_id=SMOKE case_id=one status=PASS result=0x1\n"
+        ) + "NAKAGAWA_PSP_TEST schema=1 test_id=SMOKE case_id=one status=PASS result=0x00000001\n"
         cache_clear = getattr(run_psplink._parse_campaign_records, "cache_clear", None)
         if cache_clear is not None:
             cache_clear()
@@ -2451,7 +2530,7 @@ class PspOracleRunnerTests(unittest.TestCase):
                 self.assertTrue(_campaign_stream_complete(text, "new-complete-case"))
             with patch.dict(
                 "psp_oracle.run_psplink._SINGLE_RECORD_CAMPAIGN_CASES",
-                {"new-single-case": ("SMOKE", "one")},
+                {"new-single-case": ("SMOKE", "one", 0)},
             ):
                 self.assertTrue(_campaign_stream_complete(text, "new-single-case"))
         finally:
@@ -11347,12 +11426,12 @@ class HleIssuesProbeTests(unittest.TestCase):
                  "binary_sha256=" + "0" * 64 + " source_commit=" + "b" * 40 + " fixture=hle-measure"]
         for case_id, status, result, outs in records:
             lines.append(f"NAKAGAWA_PSP_STEP schema=1 case_id=hle-intr-cells step={case_id}")
-            fields = " ".join(f"out{i}=0x{value:x}" for i, value in enumerate(outs))
+            fields = " ".join(f"out{i}=0x{value:08x}" for i, value in enumerate(outs))
             lines.append(f"NAKAGAWA_PSP_TEST schema=1 test_id=PSP-HLE-INTR-001 case_id={case_id} "
-                         f"status={status} result=0x{result:x} {fields}".rstrip())
+                         f"status={status} result=0x{result:08x} {fields}".rstrip())
         count = len(records) if done is None else done
         lines.append("NAKAGAWA_PSP_TEST schema=1 test_id=PSP-HLE-INTR-001 case_id=hle-intr-cells-done "
-                     f"status=PASS result=0x0 out0=0x{count:x}")
+                     f"status=PASS result=0x00000000 out0=0x{count:08x}")
         return "\n".join(lines) + "\n"
 
     def test_intr_parser_accepts_every_shape_the_probe_can_emit(self) -> None:
