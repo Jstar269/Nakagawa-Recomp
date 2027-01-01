@@ -9199,6 +9199,7 @@ static void test_android_exported_file_unpacks_and_refuses(void) {
     assert(nk_platform_mkdir_p_private(inbox));
     size_t size;
     uint8_t *good = bundle_test_build(bundle_test_good, 3, "TEST00042", &size);
+    const size_t good_size = size;
 
     /* The golden bytes the PC writer's test (AndroidBundleWriterTests, tools/test_android_build.py) pins too. */
     static const BundleTestFile golden[] = {
@@ -9463,6 +9464,56 @@ static void test_android_exported_file_unpacks_and_refuses(void) {
     };
     uint8_t *other = bundle_test_build(changed, 3, "TEST00042", &size);
     write_binary_file(file, other, size);
+    /* #6396. Recreate the disk after each rename in bundle_publish, without running its
+       error handler. At startup both folders must belong to the same complete build. */
+    for (int stop = 0; stop <= 4; ++stop) {
+        char stage[NK_MAX_PATH + 80], from[NK_MAX_PATH + 160], to[NK_MAX_PATH + 160];
+        char before[65], after[65];
+        snprintf(stage, sizeof(stage), "%s/.unpack/0123456789abcdef", inbox);
+        bundle_test_tree_digest(inbox, before);
+        for (int i = 0; i < 3; ++i) {
+            snprintf(path, sizeof(path), "%s/%s", stage, changed[i].name);
+            *strrchr(path, '/') = '\0';
+            assert(nk_platform_mkdir_p_private(path));
+            snprintf(path, sizeof(path), "%s/%s", stage, changed[i].name);
+            write_text_file(path, changed[i].data);
+        }
+        for (int i = 0; i < stop; ++i) {
+            const char *kind = i % 2 == 0 ? "title-input-identities" : "packages";
+            snprintf(from, sizeof(from), "%s/%s/TEST00042", i < 2 ? inbox : stage, kind);
+            if (i < 2) snprintf(to, sizeof(to), "%s/old-%s", stage, kind);
+            else snprintf(to, sizeof(to), "%s/%s/TEST00042", inbox, kind);
+            assert(rename(from, to) == 0);
+        }
+        if (stop == 2) {
+            /* A failed rollback must survive both startup and the next file. */
+            snprintf(path, sizeof(path), "%s/packages/TEST00042", inbox);
+            write_text_file(path, "keep");
+            char blocked[65];
+            bundle_test_tree_digest(inbox, blocked);
+            nk_title_manifest_clear_android_unpack(inbox);
+            assert(!nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, NULL, error, sizeof(error)));
+            bundle_test_tree_digest(inbox, after);
+            assert(strcmp(blocked, after) == 0);
+            assert(nk_remove_utf8(path) == 0);
+        }
+        nk_title_manifest_clear_android_unpack(inbox);
+        nk_title_manifest_clear_android_unpack(inbox);
+        assert(nk_title_manifest_inspect_inbox(inbox, "TEST00042") == NK_INBOX_READY);
+        bundle_test_tree_digest(inbox, after);
+        if (stop == 4) {
+            for (int i = 0; i < 3; ++i) {
+                snprintf(path, sizeof(path), "%s/%s", inbox, changed[i].name);
+                text = read_text_file(path);
+                assert(text && strcmp(text, changed[i].data) == 0);
+                free(text);
+            }
+            bundle_test_expect_unpacked(file, inbox, good, good_size);
+            write_binary_file(file, other, size);
+        } else {
+            assert(strcmp(after, before) == 0);
+        }
+    }
     const unsigned steps = 3u * 3u + 2u * 2u; /* three entries, and each folder's two moves */
     for (unsigned step = 1; step <= steps + 1u; step++) {
         char before[65], after[65];
@@ -36589,9 +36640,16 @@ static bool psn_test_cancel_in_conversion(void *userdata) {
     return ((const PsnTestProgress *)userdata)->calls > 1;
 }
 
+/* Another file takes the output name while the image is being made. */
+static void psn_test_name_taken(uint64_t done, uint64_t total, void *userdata) {
+    PlayerPsnPackage *package = userdata;
+    if (done < total && nk_platform_path_missing(package->iso_path))
+        write_text_file(package->iso_path, "another disc");
+}
+
 /* Converts a PSN release; true when the conversion in place was reused: then the only
    progress is the one report of the package's identity, over the package's size. */
-static bool psn_test_convert_reused(const PlayerPsnPackage *package, size_t package_bytes) {
+static bool psn_test_convert_reused(PlayerPsnPackage *package, size_t package_bytes) {
     PsnTestProgress progress;
     PlayerPsnConvertCallbacks hooks = { psn_test_progress, psn_test_never, NULL };
     char code[64];
@@ -41159,7 +41217,7 @@ static void test_canceled_conversion_puts_the_disc_back(const PlayerPsnPackage *
 }
 
 /* A synthetic PSN package imports as its ISO: converted once into
-   <data>/discs/<ID>/<ID>.iso byte for byte, with progress, a cancel that keeps
+   its own image byte for byte, with progress, a cancel that keeps
    nothing, reuse of a checked conversion, and the wizard panel returning to
    the view the package was picked from. PSOne Classics, updaters and other
    packages are refused by name before any key lookup. */
@@ -41240,10 +41298,16 @@ static void test_psn_package_imports_as_its_iso(void) {
                                            message, sizeof(message)));
         assert(strcmp(code, "CANCELLED") == 0 && progress.calls > 1);
         assert(strstr(message, "partial disc image was removed") != NULL);
+        assert(nk_platform_path_missing(package.iso_path));
+        snprintf(partial, sizeof(partial), "%s.pending", package.iso_path);
         assert(nk_platform_path_missing(expected_iso));
         assert(nk_platform_path_missing(partial));
     }
 
+    /* #6396, host files only. Picking a package must leave a disc at the old name alone. */
+    char legacy[sizeof(expected_iso)];
+    strcpy(legacy, expected_iso);
+    write_text_file(legacy, "my disc");
     /* The conversion restores the ISO byte for byte, reporting progress: one report for the
        package's identity, then the conversion's, then one for the identity read again before
        the record is written. */
@@ -41251,6 +41315,9 @@ static void test_psn_package_imports_as_its_iso(void) {
     hooks.userdata = &progress;
     assert(player_psn_package_convert(&package, &hooks, code, sizeof(code),
                                       message, sizeof(message)));
+    assert(nk_platform_get_file_size(legacy) == 7);
+    assert(strcmp(package.iso_path, legacy) != 0);
+    strcpy(expected_iso, package.iso_path);
     assert(pbp_len < 1024u * 1024u);
     assert(progress.calls == 2 + (int)((iso_len / 2048u + 3u) / 4u));
     assert(progress.done == progress.total && progress.total == pbp_len);
@@ -41286,9 +41353,22 @@ static void test_psn_package_imports_as_its_iso(void) {
         assert(psn_test_convert_reused(&again, pbp_len));
     }
 
-    /* Another package with the same disc ID (a re-release, a fixed download) is converted
-       itself, not given the first one's image; then the first is converted again, and an
-       image cut short is not reused (audit 2026-11-17). */
+    /* A checked v0.1.0 conversion is still found under its old name. */
+    {
+        char record[sizeof(expected_iso) + 16], old_record[sizeof(legacy) + 16];
+        snprintf(record, sizeof(record), "%s.source", expected_iso);
+        snprintf(old_record, sizeof(old_record), "%s.source", legacy);
+        char *original = read_text_file(legacy);
+        assert(original && strcmp(original, "my disc") == 0);
+        free(original);
+        assert(nk_remove_utf8(legacy) == 0);
+        assert(rename(expected_iso, legacy) == 0 && rename(record, old_record) == 0);
+        assert(player_psn_package_inspect(pbp_path, &again, code, sizeof(code), message, sizeof(message)));
+        assert(psn_test_convert_reused(&again, pbp_len) && strcmp(again.iso_path, legacy) == 0);
+        assert(rename(legacy, expected_iso) == 0 && rename(old_record, record) == 0);
+    }
+
+    /* Another package with the same disc ID gets a different image. */
     {
         char second_iso[NATIVE_TEST_PATH_MAX + 96];
         char second_pbp[NATIVE_TEST_PATH_MAX + 96];
@@ -41314,25 +41394,49 @@ static void test_psn_package_imports_as_its_iso(void) {
 
         assert(player_psn_package_inspect(second_pbp, &second, code, sizeof(code), message,
                                           sizeof(message)));
-        assert(strcmp(second.iso_path, expected_iso) == 0);
+        app = calloc(1, sizeof(*app));
+        assert(app);
+        nk_library_init(&app->library);
+        assert(snprintf(app->library.library_path, sizeof(app->library.library_path),
+                        "%s%clibrary.json", data_root, sep) < (int)sizeof(app->library.library_path));
+        GameRecord game;
+        seed_entry(&game, "TEST80901", "Synthetic PSN Game");
+        strcpy(game.iso_path, package.iso_path);
+        assert(player_app_add_game(app, &game));
+        assert(strcmp(second.iso_path, legacy) == 0);
         assert(!second.iso_ready);
+        PlayerPsnConvertCallbacks collision = { psn_test_name_taken, psn_test_never, &second };
+        assert(!player_psn_package_convert(&second, &collision, code, sizeof(code),
+                                           message, sizeof(message)));
+        assert(strcmp(code, "IO_FAILURE") == 0 && nk_platform_get_file_size(second.iso_path) == 12);
+        char taken[NK_MAX_PATH];
+        strcpy(taken, second.iso_path);
         assert(!psn_test_convert_reused(&second, second_package_len));
-        converted = psn_test_read_file(expected_iso, &converted_len);
+        assert(strcmp(second.iso_path, expected_iso) != 0);
+        assert(nk_platform_get_file_size(taken) == 12 && strcmp(taken, second.iso_path) != 0);
+        strcpy(game.iso_path, second.iso_path);
+        assert(player_app_add_game(app, &game));
+        free(app);
+        converted = psn_test_read_file(second.iso_path, &converted_len);
         assert(converted_len == second_image_len &&
                memcmp(converted, second_image, second_image_len) == 0);
         free(converted);
         assert(psn_test_convert_reused(&second, second_package_len));
-        /* The first package's image is gone, so picking it converts it again. */
+        /* The first package still points at its own bytes. */
         assert(player_psn_package_inspect(pbp_path, &again, code, sizeof(code), message,
                                           sizeof(message)));
-        assert(!psn_test_convert_reused(&again, pbp_len));
+        assert(psn_test_convert_reused(&again, pbp_len));
+        assert(strcmp(again.iso_path, expected_iso) == 0);
         converted = psn_test_read_file(expected_iso, &converted_len);
         assert(converted_len == iso_len && memcmp(converted, iso, iso_len) == 0);
         /* Its tail cut off, with the volume descriptor and PARAM.SFO still readable. */
         write_binary_file(expected_iso, converted, converted_len - 2048u);
         free(converted);
         assert(!psn_test_convert_reused(&again, pbp_len));
+        assert(strcmp(again.iso_path, expected_iso) != 0);
+        assert(nk_platform_get_file_size(expected_iso) == (int64_t)iso_len - 2048);
         assert(psn_test_convert_reused(&again, pbp_len));
+        strcpy(expected_iso, again.iso_path);
         /* A record the sampled rule wrote (size, write time and first 64 KiB of the
            package) names this package beside another package's image, as it did when two
            packages shared that sample: it is not taken for this package's conversion, which
@@ -41354,6 +41458,11 @@ static void test_psn_package_imports_as_its_iso(void) {
                                               sizeof(message)));
             assert(!again.iso_ready);
             assert(!psn_test_convert_reused(&again, pbp_len));
+            assert(strcmp(again.iso_path, expected_iso) != 0);
+            converted = psn_test_read_file(expected_iso, &converted_len);
+            assert(converted_len == second_image_len && !memcmp(converted, second_image, converted_len));
+            free(converted);
+            strcpy(expected_iso, again.iso_path);
             converted = psn_test_read_file(expected_iso, &converted_len);
             if (converted_len != iso_len || memcmp(converted, iso, iso_len) != 0) {
                 fprintf(stderr, "[PLAYER_STATE_TEST] a sampled record served another "
@@ -41381,6 +41490,7 @@ static void test_psn_package_imports_as_its_iso(void) {
         package_bytes = psn_test_read_file(pbp_path, &package_bytes_len);
         snprintf(sidecar, sizeof(sidecar), "%s.source", expected_iso);
         assert(nk_remove_utf8(sidecar) == 0);
+        assert(nk_remove_utf8(expected_iso) == 0);
         memset(&meddle, 0, sizeof(meddle));
         meddle.path = pbp_path;
         meddle.image_bytes = iso_len;
@@ -63061,6 +63171,12 @@ static int run_player_state_test(int argc, char **argv) {
         native_test_isolate_user_data_roots();
         test_library_card_status_text();
         test_disc_check_after_add();
+        return focused_run_status();
+    }
+    if (argc == 2 && strcmp(argv[1], "--psn-import") == 0) {
+        native_test_create_root("psn-import");
+        native_test_isolate_user_data_roots();
+        test_psn_package_imports_as_its_iso();
         return focused_run_status();
     }
     if (argc == 2 && strcmp(argv[1], "--android-generic-import") == 0) {

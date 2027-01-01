@@ -2782,6 +2782,12 @@ static NkResult run_title_stage(const PlayerStageTitleRequest *request,
     return result;
 }
 
+static void add_file_during_copy(const char *current_path, int percent,
+                                 size_t files_extracted, size_t total_files, void *userdata) {
+    (void)current_path; (void)percent; (void)files_extracted; (void)total_files;
+    if (nk_platform_path_missing(userdata)) write_file_bytes(userdata, "mine", 4);
+}
+
 static void count_stage_progress(const char *current_path, int percent,
                                  size_t files_extracted, size_t total_files,
                                  void *userdata) {
@@ -2972,6 +2978,18 @@ static void test_title_staging_transaction(void) {
         assert(!player_stage_image_changed(paths.final_root, request.iso_path));
         title_age_file(request.iso_path);
         assert(player_stage_image_changed(paths.final_root, request.iso_path));
+        /* #6396, host files only. A file added after setup belongs to the player. */
+        NkResult blocked = run_title_stage(&request, NULL, &reused, &outcome, prepared_root,
+                                            sizeof(prepared_root), message, sizeof(message));
+        assert(nk_platform_get_file_size(marker) == 4);
+        assert(blocked == NK_ERROR_ALREADY_EXISTS && strstr(message, paths.final_root));
+        assert(nk_remove_utf8(marker) == 0);
+        title_join(path, sizeof(path), paths.final_root, "xbdata/assets.xb.d/data/mine.bin");
+        PlayerStageCallbacks adding = { NULL, add_file_during_copy, path };
+        assert(run_title_stage(&request, &adding, &reused, &outcome, prepared_root,
+                               sizeof(prepared_root), message, sizeof(message)) == NK_ERROR_ALREADY_EXISTS);
+        assert(nk_platform_get_file_size(path) == 4 && nk_platform_path_missing(paths.staging_root));
+        assert(nk_remove_utf8(path) == 0);
         assert(run_title_stage(&request, NULL, &reused, &outcome, prepared_root,
                                sizeof(prepared_root), message, sizeof(message)) == NK_OK);
         assert(outcome == PLAYER_STAGE_TITLE_STAGED);
@@ -2989,12 +3007,23 @@ static void test_title_staging_transaction(void) {
         char *next = strchr(line + 1, '\n');
         assert(next != NULL);
         memmove(line, next, strlen(next) + 1u);
+        line = strstr(text, "files=");
+        assert(line);
+        *line = '\0'; /* No list or hash of the files in this version. */
         write_file_bytes(record, text, strlen(text));
         write_file_bytes(marker, "kept", 4);
         assert(!player_stage_image_changed(paths.final_root, request.iso_path));
         assert(run_title_stage(&request, NULL, &reused, &outcome, prepared_root,
                                sizeof(prepared_root), message, sizeof(message)) == NK_OK);
         assert(outcome == PLAYER_STAGE_TITLE_REUSED && nk_platform_file_exists(marker));
+        assert(nk_remove_utf8(marker) == 0);
+        title_join(path, sizeof(path), paths.final_root, "EXTRACTED/my-notes");
+        write_file_bytes(path, "notes", 5);
+        request.disc_version = "1.01";
+        assert(run_title_stage(&request, NULL, &reused, &outcome, prepared_root,
+                               sizeof(prepared_root), message, sizeof(message)) == NK_ERROR_ALREADY_EXISTS);
+        assert(nk_platform_get_file_size(path) == 5 && strstr(message, paths.final_root));
+        request.disc_version = "1.00";
     }
 
     /* 3. What an interrupted run leaves (an unpromoted staging tree and a
@@ -3027,12 +3056,15 @@ static void test_title_staging_transaction(void) {
     assert(nk_platform_file_exists(path));
     assert(!nk_platform_dir_exists(paths.staging_root));
 
-    /* 4. A tree from an older build (no staging record, no data folder) is
-     * replaced by a complete one; the replaced tree does not linger. */
+    /* 4. Neither a familiar name nor an older record proves who put a file here. */
     assert(native_test_remove_tree(paths.final_root));
     assert(nk_platform_mkdir_p(paths.final_root));
     title_join(path, sizeof(path), paths.final_root, "EBOOT.BIN");
     write_file_bytes(path, "OLD!", 4);
+    assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
+                           sizeof(prepared_root), message, sizeof(message)) == NK_ERROR_ALREADY_EXISTS);
+    assert(nk_platform_get_file_size(path) == 4 && strstr(message, paths.final_root));
+    assert(nk_remove_utf8(path) == 0);
     assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
                            sizeof(prepared_root), message, sizeof(message)) == NK_OK);
     assert(outcome == PLAYER_STAGE_TITLE_STAGED);
@@ -3048,6 +3080,27 @@ static void test_title_staging_transaction(void) {
     title_join(save, sizeof(save), paths.final_root, "memstick/PSP/SAVEDATA/TEST/DATA.BIN");
     write_file_bytes(save, "save", 4);
     request.disc_version = "1.01";
+    /* Even a source among the saves would move. Check the file the path resolves to. */
+    {
+        char inside[NATIVE_TEST_PATH_MAX], alias[NATIVE_TEST_PATH_MAX];
+        title_join(inside, sizeof(inside), paths.final_root, "memstick/disc.iso");
+        assert(rename(iso_path, inside) == 0);
+        title_join(alias, sizeof(alias), paths.final_root, "memstick/../memstick/disc.iso");
+        request.iso_path = alias;
+        assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
+                               sizeof(prepared_root), message, sizeof(message)) == NK_ERROR_ALREADY_EXISTS);
+        assert(strstr(message, paths.final_root) && nk_platform_file_exists(save));
+#if !defined(_WIN32)
+        assert(symlink(inside, iso_path) == 0);
+        request.iso_path = iso_path;
+        assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
+                               sizeof(prepared_root), message, sizeof(message)) == NK_ERROR_ALREADY_EXISTS);
+        assert(strstr(message, paths.final_root) && nk_platform_file_exists(save));
+        assert(unlink(iso_path) == 0);
+#endif
+        assert(rename(inside, iso_path) == 0);
+        request.iso_path = iso_path;
+    }
     assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
                            sizeof(prepared_root), message, sizeof(message)) == NK_OK);
     assert(outcome == PLAYER_STAGE_TITLE_STAGED);

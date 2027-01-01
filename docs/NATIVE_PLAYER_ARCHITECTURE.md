@@ -177,8 +177,10 @@ and many games still stop at a named limit ([whole library](COMPATIBILITY.md#who
    - An existing `games/<disc_id>/` tree is reused when its staging record
      (`EXTRACTED/staging-record.txt`: disc ID, disc version, image size and write time,
      data root, loose-content roots, asset counts) matches and every required folder is
-     present; an older or incomplete tree is replaced only after its replacement
-     is complete.
+     present. Before replacing it, setup checks that the disc image is outside it and
+     the names and contents still match the hash recorded at setup. Older records
+     without that hash allow reuse only. A folder holding only saves can be replaced.
+     Saves move to the new folder.
    - Staging directory created under `.staging_<disc_id>/` in the per-user data
      root (`--user-data-root` overrides it for the whole player process).
    - `EBOOT.BIN` and the title's configured loose-content roots below

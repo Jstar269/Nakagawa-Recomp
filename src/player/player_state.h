@@ -1448,7 +1448,7 @@ typedef struct {
 /* A file the player turns into a private ISO once, on its conversion worker,
  * and then imports exactly as a picked disc image:
  *  - a PSN release of a UMD game (an EBOOT.PBP whose DATA.PSAR is an NPUMDIMG
- *    image, #295 phase 2), converted into <data>/discs/<DISC_ID>/<DISC_ID>.iso;
+ *    image, #295 phase 2), converted into <data>/discs/<DISC_ID>/<sha256>.<n>.iso;
  *  - a compressed disc image (.cso, .zso, .chd; disc_format names which),
  *    expanded into <data>/discs/<DISC_ID>/<DISC_ID>.<fingerprint>.<ext>.iso by
  *    nk_disc_import (src/core/nk_disc_expand.h). */
@@ -4962,7 +4962,8 @@ void player_app_wizard_begin_extraction(PlayerApp *app);
 /* PSN releases of UMD games (#295 phase 2). */
 /* True when the file starts with the PBP package magic. */
 bool player_path_is_pbp_package(const char *path);
-/* Identify a picked package with no key lookup and name its private ISO.
+/* Identify a picked package with no key lookup. For PSN, iso_path starts
+ * with the older name. The conversion worker sets it to the image to use.
  * True for a PSN release of a UMD game; otherwise false with the named code
  * (PSONE_CLASSIC_UNSUPPORTED, FIRMWARE_OUT_OF_SCOPE, PBP_PACKAGE_UNSUPPORTED or
  * IO_FAILURE) and a plain sentence. A PSN release is never iso_ready here: that
@@ -4978,7 +4979,7 @@ bool player_psn_package_inspect(const char *pbp_path, PlayerPsnPackage *package,
  * that identity is used as it is, nothing written. On failure code is the
  * boundary's named result (CANCELLED for a cancel, DISC_IMAGE_READ_FAILED when
  * the package could not be read to its end). */
-bool player_psn_package_convert(const PlayerPsnPackage *package,
+bool player_psn_package_convert(PlayerPsnPackage *package,
                                 const PlayerPsnConvertCallbacks *callbacks,
                                 char *code, size_t code_size,
                                 char *message, size_t message_size);

@@ -29555,7 +29555,7 @@ static const char *player_decrypt_disc_eboot(PlayerCopiesLock *copies, const cha
 /* ---- PSN releases of UMD games (#295 phase 2) ------------------------------
  * A PSN EBOOT.PBP whose DATA.PSAR is an NPUMDIMG image holds the game's disc
  * image. It is converted once into a private ISO under the per-user data root
- * (<data>/discs/<DISC_ID>/<DISC_ID>.iso) and that ISO is then imported exactly
+ * (<data>/discs/<DISC_ID>/<sha256>.<n>.iso) and that ISO is then imported exactly
  * as a picked disc, so the disc route above runs unchanged. PSOne Classics,
  * updaters and other packages keep a named refusal. */
 
@@ -29686,9 +29686,8 @@ static bool player_psn_disc_iso_path(char *out, size_t out_size, const char *dat
                                NK_SHARED_PATH_REQUIRE_POSITIVE_LENGTH);
 }
 
-/* A converted PSN image is named by its disc ID only, so another package with that ID (a
-   re-release, another version, a fixed download) would find it in place. Beside it,
-   <ID>.iso.source records "sha256:<identity> <image size>": the identity of the package it
+/* Beside each conversion, including the old <ID>.iso,
+   the .source file records "sha256:<identity> <image size>": the identity of the package it
    was made from (nk_disc_file_identity, the SHA-256 of all of the package's bytes) and the
    image's size. The image is reused only for a package with that identity, computed again on
    every add, while the image still has that size (F-f6233fe0). A record without the
@@ -29728,30 +29727,58 @@ static bool player_psn_iso_from_package(const char *iso_path, const char *identi
     while (got > 0 && (recorded[got - 1u] == '\n' || recorded[got - 1u] == '\r')) {
         recorded[--got] = '\0';
     }
-    return strcmp(recorded, expected) == 0;
+    return got == strlen(expected) && strcmp(recorded, expected) == 0;
+}
+
+/* v0.1.0's name is read only. Skip occupied names, including an unpaired
+   record or a conversion that stopped before it could be published. */
+static bool player_psn_destination(PlayerPsnPackage *package, const char *directory,
+                                   const char *identity, bool *reuse) {
+    char *path = package->iso_path;
+    size_t capacity = sizeof(package->iso_path);
+    *reuse = false;
+    for (unsigned slot = 0; ; ++slot) {
+        int n = slot ? snprintf(path, capacity, "%s%c%s.%u.iso", directory,
+                                nk_platform_path_separator(), identity, slot)
+                     : snprintf(path, capacity, "%s%c%s.iso", directory,
+                                nk_platform_path_separator(), package->disc_id);
+        if (n < 0 || (size_t)n >= capacity) return false;
+        char sidecar[NK_MAX_PATH + 16];
+        uint64_t size;
+        if (!player_psn_source_path(sidecar, sizeof(sidecar), path)) return false;
+        NkEntryKind image = nk_platform_inspect_entry(path, &size);
+        NkEntryKind source = nk_platform_inspect_entry(sidecar, &size);
+        if (image == NK_ENTRY_UNKNOWN || source == NK_ENTRY_UNKNOWN) return false;
+        if (slot && image == NK_ENTRY_MISSING && source == NK_ENTRY_MISSING) {
+            char pending[NK_MAX_PATH + 16];
+            snprintf(pending, sizeof(pending), "%s.pending", path);
+            NkEntryKind state = nk_platform_inspect_entry(pending, &size);
+            if (state == NK_ENTRY_UNKNOWN) return false;
+            if (state == NK_ENTRY_MISSING) return true;
+        }
+        if (image == NK_ENTRY_FILE && source == NK_ENTRY_FILE &&
+            player_psn_iso_from_package(path, identity)) {
+            NkPspCtx ctx;
+            nk_psp_ctx_init(&ctx, NULL);
+            if (nk_npumdimg_check_iso_file(&ctx, path, package->disc_id) == NK_PSP_OK) {
+                *reuse = true;
+                return true;
+            }
+        }
+        if (slot == UINT_MAX) return false;
+    }
 }
 
 static bool player_psn_record_package(const char *iso_path, const char *identity) {
     char sidecar[NK_MAX_PATH + 16];
-    char tmp[NK_MAX_PATH + 24];
     char line[NK_DISC_IDENTITY_CHARS + 48];
-    FILE *f;
-    bool ok;
-    int n;
     if (!player_psn_source_path(sidecar, sizeof(sidecar), iso_path) ||
         !player_psn_source_line(identity, nk_platform_get_file_size(iso_path), line,
-                                sizeof(line))) {
-        return false;
-    }
-    n = snprintf(tmp, sizeof(tmp), "%s.tmp", sidecar);
-    if (n <= 0 || (size_t)n >= sizeof(tmp)) return false;
-    f = nk_platform_fopen_private(tmp, "wb");
+                                sizeof(line))) return false;
+    FILE *f = nk_platform_fopen_private(sidecar, "wbx");
     if (!f) return false;
-    ok = fprintf(f, "%s\n", line) > 0;
-    ok = fclose(f) == 0 && ok;
-    if (ok) ok = nk_rename_utf8(tmp, sidecar) == 0;
-    if (!ok) (void)nk_remove_utf8(tmp);
-    return ok;
+    bool ok = fprintf(f, "%s\n", line) > 0;
+    return fclose(f) == 0 && ok;
 }
 
 /* A key the import gives a program: X, three capital letters, five digits (nk_non_retail_disc_key). */
@@ -30353,7 +30380,7 @@ static void player_psn_unreadable(const char *pc_text, char *code, size_t code_s
    (F-f6233fe0). A new image is recorded only when the package still has its stamp and,
    read a second time, the same identity: a package rewritten during the conversion is
    refused and its image removed. */
-static bool player_psn_retail_convert(const PlayerPsnPackage *package,
+static bool player_psn_retail_convert(PlayerPsnPackage *package, const char *directory,
                                       const PlayerPsnConvertCallbacks *callbacks,
                                       char *code, size_t code_size,
                                       char *message, size_t message_size) {
@@ -30385,13 +30412,13 @@ static bool player_psn_retail_convert(const PlayerPsnPackage *package,
                                    message_size);
         return false;
     }
-    if (!nk_platform_path_missing(package->iso_path) &&
-        player_psn_iso_from_package(package->iso_path, identity)) {
-        nk_psp_ctx_init(&ctx, NULL);
-        if (nk_npumdimg_check_iso_file(&ctx, package->iso_path, package->disc_id) == NK_PSP_OK) {
-            return true;
-        }
+    bool reuse;
+    if (!player_psn_destination(package, directory, identity, &reuse)) {
+        player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
+                          "Nakagawa couldn't find a safe place for the disc image.");
+        return false;
     }
+    if (reuse) return true;
     keys = nk_keystore_create();
     if (keys == NULL ||
         nk_keystore_load_builtin(keys, key_error, sizeof(key_error)) != NK_PSP_OK) {
@@ -30402,33 +30429,39 @@ static bool player_psn_retail_convert(const PlayerPsnPackage *package,
     }
     hooks.on_progress = player_psn_bridge_progress;
     hooks.is_cancelled = player_psn_bridge_cancelled;
-    hooks.replace = nk_replace_wait_utf8;
+    hooks.replace = nk_rename_noreplace_utf8;
     hooks.user = &bridge;
     nk_psp_ctx_init(&ctx, keys);
-    /* The record of the earlier package goes first, so an image this conversion does not
-       finish is never taken for this package's or the earlier one's. */
-    {
-        char sidecar[NK_MAX_PATH + 16];
-        if (!player_psn_source_path(sidecar, sizeof(sidecar), package->iso_path)) {
-            nk_keystore_free(keys);
-            player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
-                              "%s", NK_DATA_FOLDER_PATH_LONG_TEXT);
-            return false;
-        }
-        (void)nk_remove_utf8(sidecar);
+    /* The converter owns its .converting name only inside a fresh folder. */
+    char staging[NK_MAX_PATH + 32], temp[NK_MAX_PATH + 48];
+    snprintf(staging, sizeof(staging), "%s.pending", package->iso_path);
+    snprintf(temp, sizeof(temp), "%s%cdisc.iso", staging, nk_platform_path_separator());
+    if (nk_platform_mkdir_exclusive_private(staging) != 0) {
+        nk_keystore_free(keys);
+        player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
+                          "The disc image's folder could not be made in Nakagawa's data folder.");
+        return false;
     }
-    rc = nk_npumdimg_convert_file(&ctx, package->pbp_path, package->iso_path, &hooks, &info);
+    rc = nk_npumdimg_convert_file(&ctx, package->pbp_path, temp, &hooks, &info);
     nk_keystore_free(keys);
     if (rc == NK_PSP_OK) {
-        /* The bytes recorded are the bytes converted. */
         if (!nk_disc_source_unchanged(package->pbp_path, &stamp, &identity_status) ||
             !nk_disc_identity_unchanged(package->pbp_path, &identity_hooks, identity,
                                         &identity_status)) {
-            (void)nk_remove_utf8(package->iso_path);
+            (void)nk_remove_utf8(temp);
+            (void)nk_platform_remove_empty_dir(staging);
             player_psn_identity_failed(&identity_status, true, code, code_size, message,
                                        message_size);
             return false;
         }
+        if (nk_rename_noreplace_utf8(temp, package->iso_path) != 0) {
+            (void)nk_remove_utf8(temp);
+            (void)nk_platform_remove_empty_dir(staging);
+            player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
+                              "Nakagawa couldn't find a safe place for the disc image.");
+            return false;
+        }
+        (void)nk_platform_remove_empty_dir(staging);
         if (player_psn_record_package(package->iso_path, identity)) return true;
         player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
                           "The disc image was made, but the record of the package it came from "
@@ -30436,6 +30469,7 @@ static bool player_psn_retail_convert(const PlayerPsnPackage *package,
                           "package is converted again the next time it is picked.");
         return false;
     }
+    (void)nk_platform_remove_empty_dir(staging);
     status = nk_psp_status_name(rc);
     if (rc == NK_PSP_ERR_CANCELLED) {
         player_psn_result(code, code_size, status, message, message_size,
@@ -30462,7 +30496,7 @@ static bool player_psn_retail_convert(const PlayerPsnPackage *package,
     return false;
 }
 
-bool player_psn_package_convert(const PlayerPsnPackage *package,
+bool player_psn_package_convert(PlayerPsnPackage *package,
                                 const PlayerPsnConvertCallbacks *callbacks,
                                 char *code, size_t code_size,
                                 char *message, size_t message_size) {
@@ -30521,7 +30555,7 @@ bool player_psn_package_convert(const PlayerPsnPackage *package,
         fprintf(stderr, "[PLAYER] The package is open in another program, so it is read twice "
                         "to check that it does not change while it is converted.\n");
     }
-    ok = player_psn_retail_convert(package, callbacks, code, code_size, message, message_size);
+    ok = player_psn_retail_convert(package, directory, callbacks, code, code_size, message, message_size);
     fclose(held);
     return ok;
 }

@@ -7845,6 +7845,71 @@ static bool bundle_clear_way(const char *inbox, const char *disc, const char *ta
     return true;
 }
 
+typedef struct {
+    const char *inbox, *unpack;
+    bool blocked;
+} BundleRecovery;
+
+/* A pending publication has exactly one package. Don't guess if the
+ * folder contains anything else. */
+static bool bundle_pending_disc(const char *name, bool dir, void *ctx) {
+    char *disc = ctx;
+    if (*disc || !dir || !nk_manifest_normalize_disc_id(name, disc) || strcmp(name, disc)) {
+        disc[0] = '?';
+        return false;
+    }
+    return true;
+}
+
+/* The package moves last. While it is still staged, undo the earlier moves
+ * in reverse order. A stop during recovery leaves another such state. */
+static bool bundle_recover_entry(const char *name, bool dir, void *ctx) {
+    BundleRecovery *recovery = ctx;
+    char stage[NK_MAX_PATH * 2], packages[NK_MAX_PATH * 2], disc[10] = "";
+    char identity[NK_MAX_PATH * 2];
+    char old[2][NK_MAX_PATH * 2], final[2][NK_MAX_PATH * 2], staged[NK_MAX_PATH * 2];
+    static const char *const kinds[] = {"title-input-identities", "packages"};
+    size_t skipped;
+    if (!dir || strlen(name) != 16 || strspn(name, "0123456789abcdef") != 16) return true;
+    if (!package_join_path(stage, sizeof(stage), recovery->unpack, name) ||
+        !package_join_path(old[0], sizeof(old[0]), stage, "old-title-input-identities") ||
+        !package_join_path(old[1], sizeof(old[1]), stage, "old-packages")) goto blocked;
+    if (nk_platform_path_missing(old[0]) && nk_platform_path_missing(old[1])) return true;
+    if (!package_join_path(packages, sizeof(packages), stage, "packages") ||
+        package_path_is_symlink(packages) ||
+        !nk_platform_list_dir_counted(packages, bundle_pending_disc, disc, &skipped) ||
+        skipped || disc[0] == '?')
+        goto blocked;
+    if (!disc[0]) return true; /* Both new folders are in place. */
+    for (size_t i = 0; i < 2; ++i) {
+        char parent[NK_MAX_PATH * 2];
+        if (!package_join_path(parent, sizeof(parent), recovery->inbox, kinds[i]) ||
+            package_path_is_symlink(parent) ||
+            !package_join_path(final[i], sizeof(final[i]), parent, disc)) goto blocked;
+    }
+    if (!package_join_path(staged, sizeof(staged), stage, "title-input-identities") ||
+        package_path_is_symlink(staged) ||
+        !package_join_path(identity, sizeof(identity), staged, disc)) goto blocked;
+    if (nk_platform_path_missing(identity) &&
+        nk_rename_noreplace_utf8(final[0], identity) != 0) goto blocked;
+    for (size_t i = 2; i-- > 0;) {
+        if (!nk_platform_path_missing(old[i]) &&
+            nk_rename_noreplace_utf8(old[i], final[i]) != 0) goto blocked;
+    }
+    return true;
+blocked:
+    recovery->blocked = true;
+    return false;
+}
+
+static bool bundle_recover(const char *inbox, const char *unpack) {
+    BundleRecovery recovery = {inbox, unpack, false};
+    size_t skipped;
+    if (nk_platform_path_missing(unpack) || package_path_is_symlink(unpack)) return true;
+    return nk_platform_list_dir_counted(unpack, bundle_recover_entry, &recovery, &skipped) &&
+           !skipped && !recovery.blocked;
+}
+
 /* Move the staged folders into the inbox, a folder already there for this disc aside first, and
  * put everything back as it was when a step fails. */
 static bool bundle_publish(const char *inbox, const char *stage, const char *disc) {
@@ -8098,6 +8163,7 @@ bool nk_title_manifest_unpack_android_file(const char *file_path, const char *di
         goto done;
     }
     if (!nk_platform_mkdir_p_private(inbox)) goto done;
+    if (!bundle_recover(inbox, unpack)) goto done;
     /* A staging folder that cannot be deleted holds such a folder: it goes aside too. */
     if (!nk_platform_remove_tree(unpack, NULL) && !bundle_rename_aside(unpack, leaf)) goto done;
     if (!nk_platform_mkdir_p_private(stage)) goto done;
@@ -8121,8 +8187,8 @@ bool nk_title_manifest_unpack_android_file(const char *file_path, const char *di
 done:
     if (in) fclose(in);
     free(entries);
-    /* Whatever happened, the staging folder goes: a good run has moved its trees out already. */
-    if (staged && !nk_platform_remove_tree(unpack, NULL))
+    /* A failed rollback can leave the only complete copy here. */
+    if (staged && (!bundle_recover(inbox, unpack) || !nk_platform_remove_tree(unpack, NULL)))
         fprintf(stderr, "[PLAYER] The exported file's staging folder could not be removed.\n");
     if (result != BUNDLE_OK) bundle_say(error, error_size, result);
     return result == BUNDLE_OK;
@@ -8189,6 +8255,11 @@ void nk_title_manifest_clear_android_unpack(const char *inbox) {
     char unpack[NK_MAX_PATH * 2];
     if (!inbox || !*inbox || !package_join_path(unpack, sizeof(unpack), inbox, ".unpack") ||
         nk_platform_path_missing(unpack)) return;
+    if (!bundle_recover(inbox, unpack)) {
+        fprintf(stderr, "[PLAYER] An interrupted inbox replacement could not be put back. "
+                        "Its files were kept.\n");
+        return;
+    }
     AndroidCopyFinish finish = {inbox, unpack, false};
     (void)nk_platform_list_dir(unpack, android_copy_finish, &finish);
     if (finish.stopped) return;
