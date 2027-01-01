@@ -13001,6 +13001,7 @@ static void player_frame_begin(PlayerRun *run) {
     uint64_t now_tick = SDL_GetTicks();
     uint32_t delta_ms = (uint32_t)(now_tick >= run->last_tick ? (now_tick - run->last_tick) : 0);
     run->last_tick = now_tick;
+    delta_ms = player_ui_test_frame_delta(&run->ui_test, delta_ms);
     run->frame_delta_ms = delta_ms;
     if (app->active_view == VIEW_CONTROLLER_SETTINGS && input_settings_is_capturing(&app->input_settings)) {
         input_settings_update_capture(&app->input_settings, delta_ms > 0 ? delta_ms : 1);
