@@ -2284,6 +2284,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_OVERLAY_SETTINGS_RENDER_SCALE_2X "2x"
 #define NK_UI_EN_OVERLAY_SETTINGS_RENDER_SCALE_3X "3x"
 #define NK_UI_EN_OVERLAY_SETTINGS_RENDER_SCALE_4X "4x"
+#define NK_UI_EN_OVERLAY_SETTINGS_RENDER_SCALE_8X "8x"
 #define NK_UI_EN_OVERLAY_SETTINGS_PACING "Frame pacing"
 #define NK_UI_EN_OVERLAY_SETTINGS_PACING_DESCRIPTION "PSP timing paces frames like the PSP's screen. No extra cap " "shows every frame."
 #define NK_UI_EN_OVERLAY_SETTINGS_HUD "Performance HUD"

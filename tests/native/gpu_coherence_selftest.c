@@ -581,6 +581,8 @@ int main(int argc, char **argv) {
          * live-scale is compared with, as an Enhanced run filters finer above 1x (psp_exact). */
         const int live_scale = only && (strcmp(only, "live-scale") == 0 ||
                                         strcmp(only, "live-scale-ref") == 0 ||
+                                        strcmp(only, "live-scale-fill") == 0 ||
+                                        strcmp(only, "live-scale-submit") == 0 ||
                                         strcmp(only, "live-scale-owed") == 0 ||
                                         strcmp(only, "live-scale-heavy") == 0 ||
                                         strcmp(only, "live-scale-slow") == 0 ||

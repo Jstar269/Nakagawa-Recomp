@@ -1511,9 +1511,9 @@ $(HIDDEN_WINDOW_TARGETS) fsr3-pass-selftest hle-dialog-render-selftest: export G
 # host-depth with the key off and then on (`--depth 32`) at scales 1 and 4, the key-off run
 # writing the depth readback's hash that the key-on run must match (`--depth-ref`), then the
 # whole suite with the key on, and host-depth once more with the native twin. live-scale (#3391)
-# changes the render scale while one run draws, against live-scale-ref's fixed runs at 1x to 4x: an
+# changes the render scale while one run draws, against live-scale-ref's fixed runs at 1x to 4x and 8x: an
 # Authentic run's references for a plain Enhanced run on each destination-read path, supersampling's
-# (4x at 1x and 2x, lowered to 2x at 3x and 4x; from starts at 1x and at 2x, which has no vertices of the
+# (4x at 1x and 2x, lowered to 2x from 3x up; from starts at 1x and at 2x, which has no vertices of the
 # twin's own until it changes to 1x) and the full-colour twin's with depth=32; two of them
 # under the validation layer, which finds what a change leaks, and one with a supersampling budget
 # that 4x does not fit, where the change must be refused. live-scale-owed changes it between the steps of
@@ -1739,6 +1739,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 4 --case exact-modes
 	$(GPU_COHERENCE_RUN) --scale 2 --case primitives
 	$(GPU_COHERENCE_RUN) --scale 4 --case primitives
+	$(GPU_COHERENCE_RUN) --scale 8 --case primitives
 	$(GPU_COHERENCE_RUN) --scale 2 --case colour-modes
 	$(GPU_COHERENCE_RUN) --scale 4 --case colour-modes
 	$(GPU_COHERENCE_RUN) --scale 2 --case scaled-upload
@@ -1790,17 +1791,23 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 2 --case sprite-scaled
 	$(GPU_COHERENCE_RUN) --scale 3 --case sprite-scaled
 	$(GPU_COHERENCE_RUN) --scale 4 --case sprite-scaled
+	$(GPU_COHERENCE_RUN) --scale 8 --case sprite-scaled
 	$(GPU_COHERENCE_RUN) --scale 2 --case uv-edge-clamp
 	$(GPU_COHERENCE_RUN) --scale 3 --case uv-edge-clamp
 	$(GPU_COHERENCE_RUN) --scale 4 --case uv-edge-clamp
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-scale
 	$(GPU_COHERENCE_RUN) --scale 3 --case rtt-scale
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-scale
+	$(GPU_COHERENCE_RUN) --scale 8 --case rtt-scale
+	$(GPU_COHERENCE_RUN) --scale 8 --depth 32 --case rtt-scale
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-scale-offset
 	$(GPU_COHERENCE_RUN) --scale 3 --case rtt-scale-offset
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-scale-offset
+	$(GPU_COHERENCE_RUN) --scale 8 --case rtt-scale-offset
+	$(GPU_COHERENCE_RUN) --scale 8 --depth 32 --case rtt-scale-offset
 	$(GPU_COHERENCE_RUN) --scale 2 --case tile-texture-read-box
 	$(GPU_COHERENCE_RUN) --scale 4 --case tile-texture-read-box
+	$(GPU_COHERENCE_RUN) --scale 8 --case tile-texture-read-box
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-edge
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-edge
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-palette
@@ -1856,6 +1863,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 2 --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --scale 3 --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --scale 4 --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale-ref
+	$(GPU_COHERENCE_RUN) --scale 8 --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --validation --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale
 	$(GPU_COHERENCE_RUN) --scale 3 --dst-read snapshot --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale
 	$(GPU_COHERENCE_RUN) --validation --case live-scale-owed
@@ -1864,6 +1872,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 2 --ssaa 4 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --scale 3 --ssaa 2 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --scale 4 --ssaa 2 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale-ref
+	$(GPU_COHERENCE_RUN) --scale 8 --ssaa 2 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --validation --ssaa 4 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale
 	$(GPU_COHERENCE_RUN) --scale 2 --ssaa 4 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale
 	$(GPU_COHERENCE_RUN) --ssaa 4 --ssaa-budget-mb 48 --case live-scale
@@ -1871,6 +1880,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 2 --depth 32 --twin 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref_d32 --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --scale 3 --depth 32 --twin 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref_d32 --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --scale 4 --depth 32 --twin 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref_d32 --case live-scale-ref
+	$(GPU_COHERENCE_RUN) --scale 8 --depth 32 --twin 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref_d32 --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --depth 32 --twin 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref_d32 --case live-scale
 	$(GPU_COHERENCE_RUN) --scale 1 --soft-shadow off --soft-ref $(BUILD_DIR)/soft_shadow_ref_s1.txt --case soft-shadow
 	$(GPU_COHERENCE_RUN) --scale 1 --soft-shadow on --soft-ref $(BUILD_DIR)/soft_shadow_ref_s1.txt --case soft-shadow
@@ -1943,6 +1953,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --ssaa 4 --ssaa-budget-mb 48 --ssaa-expect 2 --case ssaa-limit
 	$(GPU_COHERENCE_RUN) --ssaa 2 --ssaa-budget-mb 8 --ssaa-expect 1 --case ssaa-limit
 	$(GPU_COHERENCE_RUN) --ssaa 4 --scale 4 --ssaa-max-dim 4096 --ssaa-expect 2 --case ssaa-limit
+	$(GPU_COHERENCE_RUN) --ssaa 4 --scale 8 --ssaa-max-dim 8192 --ssaa-expect 2 --case ssaa-limit
 	$(GPU_COHERENCE_RUN) --depth 32 --ssaa 4 --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s1.txt
 	$(GPU_COHERENCE_RUN) --ssaa 2 --twin-key off --case twin-key
 	$(GPU_COHERENCE_RUN) --ssaa 2 --twin-key on --case twin-key
@@ -2057,6 +2068,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --validation --scale 2 --twin native --case device-lost
 	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --case device-lost
 	$(GPU_COHERENCE_RUN) --validation --case live-scale-lost
+	$(GPU_COHERENCE_RUN) --validation --twin 1 --case live-scale-submit
+	$(GPU_COHERENCE_RUN) --validation --scale 8 --case live-scale-fill
 	$(GPU_COHERENCE_RUN) --validation --ssaa 4 --dst-read snapshot --case live-scale-lost
 	$(GPU_COHERENCE_RUN) --validation --case live-scale-heavy
 	$(GPU_COHERENCE_RUN) --validation --case live-scale-slow
@@ -2760,7 +2773,7 @@ gpu-texscale-mutant: shader-verify $(RT_GE_O)
 	@$(MAKE) --no-print-directory texrepl-mutant gpu-texrepl-mutant gpu-glyph-selftest gpu-glyph-mutant
 
 # gpu-glyph-selftest - sharp game text (glyph_recon.h, glyph_gpu.inc, #2110) on the Vulkan GE renderer's
-# production path, at render scales 2, 3 and 4 (the renderer's most): a 1:1 sprite over a glyph cell draws the rebuilt tile
+# production path, at render scales 2, 3, 4 and 8 (the renderer's most): a 1:1 sprite over a glyph cell draws the rebuilt tile
 # and nothing beside it changes it; a page in VRAM, a hard-edged or two-colour page, a magnified sprite
 # and a too-small or off-page rectangle draw exactly as without the feature and make no image; fade bars of
 # one colour (shallow, steep, four texels, two) draw without a ribbed row; a rewritten page draws its
@@ -2778,7 +2791,7 @@ GPU_GLYPH_BUILD = $(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_TEXSCALE_
 gpu-glyph-selftest: shader-verify $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
 	$(GPU_GLYPH_BUILD) -o $(BUILD_DIR)/gpu_glyph_selftest.exe
-	@for args in "--scale 4" "--scale 2" "--scale 3" "--scale 1"; do \
+	@for args in "--scale 4" "--scale 2" "--scale 3" "--scale 8" "--scale 1"; do \
 		rc=0; $(BUILD_DIR)/gpu_glyph_selftest.exe $$args || rc=$$?; \
 		if [ $$rc -eq 77 ]; then echo "SKIP gpu-texscale gpu-glyph-selftest $$args (exit 77; the reason is printed above)"; exit 0; \
 		elif [ $$rc -ne 0 ]; then echo "FAIL gpu-glyph-selftest $$args (exit $$rc)"; exit $$rc; fi; \
