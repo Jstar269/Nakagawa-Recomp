@@ -4,21 +4,26 @@ Status: CURRENT. This page documents the public, source-owned route that qualifi
 a title candidate: validate its manifest and input profile, then launch it through
 the native player and record the result. It covers public synthetic and homebrew
 titles only. Retail titles, including the checked-in HST manifest, are not qualified
-here: `validate` names a checked-in retail manifest as `SKIP`.
+here. By default `validate` checks the retail manifest's structure and reports
+`SKIP` for qualification. Passing it explicitly with `--manifest` fails validation.
 
 How far each game gets is in [`COMPATIBILITY.md`](COMPATIBILITY.md).
-A bring-up report lists only matching open issues in `issue_numbers`. An empty list means no known link.
+`nk_cli.py` filters `issue_numbers` through a fixed list in `_update_issues`. An empty list means no match there.
 
 ## What the route proves
+
+On Linux the player keeps the game's frame markers in a separate run log. `smoke` checks only
+the player's console output. The display fixture can present frames and exit 0 while the report
+says `DISPLAY_PROGRESS_UNVERIFIED`. The table lists the evidence required for a pass.
 
 | Claim | Evidence the route produces | Where it stops |
 | --- | --- | --- |
 | The manifest is a valid public title | `tools/title_manifest.py` (the normative validator) accepts it; its kind is `synthetic` or `homebrew`; a completed smoke marks `inspect=PASS` | Schema and validator agree on the root contract (checked on every `validate`) |
-| The input profile maps the standard controls | Every PSP control and navigation action is bound exactly once; host names come from the runtime's own tables | Structural and vocabulary checks; the runtime parser remains the acceptance authority at load time |
+| The input profile lists the standard controls | Every PSP control and navigation action appears exactly once, even if unbound; host names come from the runtime's own tables | Structural and vocabulary checks; the runtime parser remains the acceptance authority at load time |
 | The title's staged executable is available | `smoke` inspects `build/<title id>/<title id>.exe` on Windows and `build/<title id>/<title id>` elsewhere; a missing file is reported as `ENTRY_NOT_COMPILED` | The Python smoke does not infer that an existing file was compiled by this invocation |
-| The native player launches the title in an isolated profile | The player spawns the staged runtime, the display name it advertises matches the manifest, and the user data root and `LOCALAPPDATA` are sandboxed | Only the bundled sample entry the player exposes for the title (see below) |
+| The native player launches the sample in an isolated profile | The reported runtime path ends in the expected title folder and executable name, the display name matches the manifest, and the user data root and `LOCALAPPDATA` are sandboxed | Only the bundled sample entry the player exposes for the title (see below) |
 | A first presented frame carries visible pixels | `BOOT_EVENT phase=first_frame` reports nonzero pixels, and ordered `frame_present` and `HOST_PRESENT_SUBMITTED` markers agree | The offscreen presenter. An on-screen window is not captured by this route |
-| The run ends cleanly | The child exits with code 0 after its guest finishes | Window-close `QUIT` is not exercised; see "Not proven" |
+| The run ends cleanly | The player exits with code 0 | Window-close `QUIT` is not exercised; see "Not proven" |
 
 The route does not prove title correctness, retail compatibility, PSP hardware
 behaviour, audio, or input responsiveness. Those are separate evidence classes;
@@ -96,6 +101,7 @@ and aiming is off under `SR_PADSCRIPT`, where a script drives the pad. In the pl
 Schema 6 lets `keyboard_bindings` name the mouse buttons (`mouse:left`, `mouse:middle`,
 `mouse:right`, `mouse:x1` and `mouse:x2`) like keys, for buttons and stick directions alike; no
 default binds one, and a schema 1 to 5 file cannot name one.
+Schema 7 adds `touch_pad` to a mapping. The player writes `false` when the touch pad is off.
 Schema 8 adds an optional `second_stick` member to each mapping: a PSP button's name or `none` for `up`, `down`, `left`
 and `right` of the controller stick that does not drive the nub, `deadzone` and `threshold` (the dead zone
 below the threshold, which is read as 22937, 70%, at most), and `second_stick` in `aim`, with which mouse movement presses those buttons instead of moving the
@@ -108,9 +114,10 @@ Rules the validator enforces, in addition to the runtime parser's:
 - `psp_bindings` names each of the 14 PSP controls exactly once. An unbound control is
   written as `"none"`, never omitted.
 - `navigation_bindings` names each of the nine navigation actions exactly once.
-- A host input drives at most one PSP control.
-- Calibration fields are present, and their values are in range. Combined deadzones
-  stay below 32767.
+- A host input drives at most one PSP control and at most one navigation action.
+- Calibration requires both axes and `trigger_threshold`. The axes must use different
+  host axes. Each pair of deadzones totals less than 32767. `trigger_rest` and
+  `trigger_extreme` are optional.
 
 The vocabulary (control names, host buttons, host axes, navigation actions) is taken
 from `src/core/nk_input_profile.c`. `tools/test_title_qualification.py` parses those
@@ -156,14 +163,14 @@ Failure classes used by this route, all from the bring-up `failure_class` enum
 | Failure class | Meaning |
 | --- | --- |
 | `ENTRY_NOT_COMPILED` | The staged build is absent (`inspect` fails), or the launched runtime reports no recompiled function at its entry (`launch` fails) |
-| `LAUNCH_FAILED` | The child exited nonzero, or the player launched something other than the staged title |
-| `LAUNCH_TIMEOUT` | The run exceeded `--timeout`; the player and its runtime were stopped |
+| `LAUNCH_FAILED` | The player exited nonzero without a more specific failure, or the player launched something other than the staged title |
+| `LAUNCH_TIMEOUT` | The run exceeded `--timeout`; the tool tried to stop the player and its runtime |
 | `NATIVE_RUNTIME_CRASH` | The runtime printed a crash report |
 | `HEADLESS_UNAVAILABLE` | The runtime reported no video device |
-| `DISPLAY_PROGRESS_UNVERIFIED` | No offscreen window, or no first frame with visible pixels |
+| `DISPLAY_PROGRESS_UNVERIFIED` | The player's output lacks the offscreen window marker or a first frame with visible pixels |
 | `NO_FRAME_SUBMISSIONS` | Presentation evidence is missing or out of order |
 
-The raw player output is kept beside the report as `player-output.log`.
+After a launch, the raw player output is kept beside the report as `player-output.log`.
 
 A record that quotes a run (a row of [`COMPATIBILITY.md`](COMPATIBILITY.md#status-words), an issue comment, a
 pull request) cites the report's `build_evidence.source_revision`: the commit the run was built from (the build-and-smoke command refuses
@@ -204,14 +211,16 @@ Every launch runs in a temporary sandbox inside the title's build directory:
   `assets/input_profiles/standard-gamepad.json`) is copied to
   `config/input_profile.json` under that `--user-data-root` folder, where the player reads
   it, so a person's own input profile is never used;
-- video and audio use the dummy drivers and the offscreen presenter, so no window opens;
+- the route sets `SDL_VIDEODRIVER` and `SDL_AUDIODRIVER` to `dummy` and `SR_VIDEO` to `offscreen`;
 - every variable whose name starts with `SR_FLIGHT`, `SR_DATAROOT`, `NK_INPUT_PROFILE` or
   `SR_INPUT_PROFILE` is removed from the child's environment, so neither a flight
   recorder nor a person's input-profile override reaches the run.
 
-An inherited `SR_MEMSTICK` still overrides the save folder. Unset it before running the route.
+An inherited `SR_MEMSTICK` still overrides the save folder, and `SR_PADSCRIPT` can supply input.
+Unset both before running the route. Unset `SDL_VIDEO_DRIVER` and `SDL_AUDIO_DRIVER` too.
+SDL3 checks those names before the ones the route sets.
 
-The sandbox is deleted when the run ends.
+The tool tries to delete the sandbox at exit and ignores cleanup errors.
 
 ## Launch surfaces
 
@@ -219,8 +228,8 @@ The native player launches a sample entry only from its bundled demo list, and t
 route names that entry by index. `tools/title_qualification.py` lists the titles it can
 launch in `PUBLIC_LAUNCH_SURFACES`. Today that is `display-smoke-v1` at index 1.
 The route also checks that the display name the player advertises for that index
-matches the manifest's `display_name`, and that the spawned runtime is the staged
-title. A mismatch is a `LAUNCH_FAILED`, never a pass.
+matches the manifest's `display_name`, and that the spawned path ends in `<id>/<id>`
+(with `.exe` allowed). A mismatch is a `LAUNCH_FAILED`.
 
 Adding a title means adding a launchable public entry to the player first, then one
 line to the table, then a test that runs it.
@@ -231,12 +240,11 @@ These items remain open. Each needs the named input or change before the route c
 claim it.
 
 - **On-screen checkpoint.** The first frame is captured by the offscreen presenter. A
-  window checkpoint needs an interactive display session and the windowed launch
-  (`smoke` without `SR_VIDEO=offscreen`). Nothing in this route opens a window.
-- **Window-close `QUIT`.** The run ends with the guest's own exit. Closing the
-  player window while the title runs is not exercised.
-- **Input responsiveness.** The standard profile is validated, but no input is sent to
-  the title. The `input-responsive` stage is not reported.
+  window checkpoint needs an interactive display session and a separate
+  [windowed launch](#local-presented-frame-acceptance). `smoke` always sets `SR_VIDEO=offscreen`.
+- **Window-close `QUIT`.** The tool waits for the player to exit. It does not close a window.
+- **Input responsiveness.** The tool validates the profile and sends no input of its own.
+  It does not report the `input-responsive` stage.
 - **Generic intake.** Only the display fixture has a launch surface. Other public
   titles need a bundled entry or a generic launch path.
 - **Hardware.** Nothing here runs on a PSP. Hardware claims need the oracle route
@@ -247,8 +255,8 @@ claim it.
 `tools/picture_gate.py` compares one headless frame with a reference picture
 ([#1845](https://github.com/Jstar269/nakagawa-recomp/issues/1845)). It is a regression
 tripwire for a menu's text or colours, not a correctness claim. The frame comes from the
-runtime's own offscreen capture (`SR_VIDEO=offscreen`, `SR_FBSNAP_WINDOWS`), never from the
-desktop.
+runtime's offscreen capture (`SR_VIDEO=offscreen`). It takes the first frame with `SR_FIRST_FRAME_DUMP`
+or the earliest frame published in `SR_FBSNAP_WINDOWS`.
 
 ```powershell
 mingw32-make --no-print-directory display-smoke-picture-gate   # public proof, no game needed
@@ -257,9 +265,9 @@ python tools/picture_gate.py accept <frame.ppm> <reference.ppm> # store a new re
 ```
 
 A route file is private JSON next to the title's other private inputs: `command`, `reference`,
-`vblank` (or none for the first frame), optional `pad`, `env`, `threshold`, `max_percent` and
-`timeout`. References are game pixels: they stay in the title's private folder, and `accept`
-refuses a path inside the checkout. Verdicts are `PASS`, `FAIL` (too many pixels over the
+optional `vblank` (omit for the first frame), `window` (8 vblanks by default), `pad`, `env`, `mkdirs`,
+`threshold`, `max_percent` and `timeout`. Keep references in the title's private folder. In this checkout
+`accept` refuses paths outside the ignored `build/` tree. Verdicts are `PASS`, `FAIL` (too many pixels over the
 threshold, a size mismatch, or runs that differ under `--runs N`), `SKIP no-reference` and
 `NOT_RUN <reason>`. SKIP and NOT_RUN are never a pass; `--strict` exits 3 on them. A runtime that
 starts and then exits nonzero or times out is a `FAIL` (exit 1); `NOT_RUN` is for a run that could
@@ -269,11 +277,12 @@ only when the runs agree. `display-smoke --work-dir` clears only a folder it mad
 The gate sets `SR_DETERMINISTIC_CLOCK=1` and `SR_FPS_CAP=0` for every run
 ([#2037](https://github.com/Jstar269/nakagawa-recomp/issues/2037)), whatever the route's `env` or
 the shell says. The deterministic clock makes guest time a function of the guest's work instead of
-the host's speed, and `SR_FPS_CAP=0` publishes every present of the window. A route can set
-`SR_DETERMINISTIC_SLICE_US` (default 100): the slice decides guest results, so `accept` records it
-in the reference's `.json` sidecar and a `FAIL` against a reference taken with another slice says
-`slice-differs`. A reference accepted before this change was taken under paced timing and has no
-`slice_us` in its sidecar: re-accept it with `check --accept`. Outside the gate, a pad script or
+the host's speed, and `SR_FPS_CAP=0` publishes every present of the window. The route can override
+an inherited `SR_DETERMINISTIC_SLICE_US` (1 to 100000, default 100). `check --accept` records the
+slice and the presentation and movie upscalers (both off by default) in the reference's `.json`
+sidecar. Standalone `accept` records the default slice. A failed comparison with a different recorded
+slice says `slice-differs`. If the sidecar lacks `slice_us`, re-accept with `check --accept`.
+Outside the gate, a pad script or
 a capture window does not turn the clock on; those runs keep their paced timing.
 
 ## PPSSPP reference capture
@@ -293,11 +302,12 @@ python tools/ppsspp_ref.py capture <private scenes.json> --allow-ppsspp-registra
 python tools/ppsspp_ref.py compare <private scenes.json>
 ```
 
-A scene file is private JSON next to the title's other private inputs. It names the `disc`, an
-optional `pad` script, the `out` folder for the references, and `scenes`, each with a `name`, a
-`frame`, the `nakagawa` capture to grade, a `threshold` and a `max_percent`. Optional keys are
-`rtc` (default 2012-01-01, the date the deterministic clock uses), `timeout` and `ini` overrides.
-References and diff images are game pixels: the tool refuses an output folder inside the checkout.
+A scene file is private JSON next to the title's other private inputs. For capture, set `disc` and
+optionally a `pad` script. `out` defaults to `ppsspp-ref` beside the file. Each entry in `scenes` needs
+`name` and `frame`. For comparison, give its `nakagawa` capture. `threshold` and `max_percent` default
+to zero. Optional keys include `rtc` (Unix seconds, default 2012-01-01 UTC), `timeout` and `ini` overrides.
+Keep references and diff images private. Both output folders follow the [picture gate](#picture-gate)
+rule for paths in this checkout.
 
 - **Timing.** The driver resets the game with the CPU stopped at boot, then runs from one event to
   the next with `cpu.runUntilTime`. Frame `n` is the display period that starts at vblank `n` (1001/60
@@ -342,24 +352,24 @@ References and diff images are game pixels: the tool refuses an output folder in
 
 ## Local presented-frame acceptance
 
-For a locally authorized title run using an already prepared library entry, the
-packaged player can stop at a real-window presentation checkpoint:
+For a locally authorized run with a prepared library entry, the packaged player
+can stop at a real-window presentation checkpoint. From the release folder:
 
 ```powershell
-$UserDataRoot = Join-Path $env:TEMP 'nakagawa-title-acceptance'
+$UserDataRoot = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
 # Seed this isolated root with the prepared library entry and package first.
-& .\nakagawa_player.exe "--user-data-root=$UserDataRoot" `
+& .\bin\nakagawa_player.exe "--user-data-root=$UserDataRoot" `
     --launch-index=0 --headless-launch `
     --headless-accept-presented-frames=600 --headless-timeout-ms=900000
 ```
 
 `--headless-launch` keeps the launcher itself out of the way. The acceptance option
 opens the child runtime's window, and the child returns after the requested number
-of window frames have been accepted by its presenter. The player reports
+of window frames (1 to 1,000,000) have been accepted by its presenter. The player reports
 `HEADLESS_ACCEPTANCE status=PASS` and exits 0 only for that checkpoint. An early
 child exit or unavailable window presenter reports FAIL and exits 8; the default
 acceptance deadline is 900 seconds, and a timeout reports FAIL and exits 7. Set
-`--headless-timeout-ms=N` to use a different positive deadline.
+`--headless-timeout-ms=N` to use a deadline of 1 to 3,600,000 milliseconds.
 
 This mode clears an inherited `SR_VIDEO` and the SDL video-driver overrides for the
 child, so the checkpoint counts only frames presented in a real window. It does not
@@ -376,16 +386,17 @@ repository; report only a verdict, timings, and counts.
 reviewed first. A scripted or headless repro of an experimental title uses a library entry instead:
 
 1. Add the title from its card (**ADD TO LIBRARY**) and build it from its page, once.
-2. Start it by disc ID, without the launcher window:
+2. From the release folder, set `$DiscId` to the game’s disc ID and start it without the launcher window:
 
 ```powershell
-& .\nakagawa_player.exe --launch-title=<disc ID> --headless-launch
+& .\bin\nakagawa_player.exe "--launch-title=$DiscId" --headless-launch
 ```
 
 An experimental entry whose package is not built yet exits 3 with "not built for this device yet".
-`--headless-accept-presented-frames=N` and `--headless-timeout-ms=N` work as in the section above.
-The child runtime inherits your environment, apart from what the launch sets itself (it clears
-`SR_NOVBPACE`, for example), so diagnostic switches such as `SR_EXIT_AT_VBLANK=<V>`, `SR_PERF=1`
+Without a frame checkpoint the headless run has a fixed 120-second limit and exits 7 on timeout.
+With `--headless-accept-presented-frames=N`, `--headless-timeout-ms=N` works as above.
+The child inherits the environment except for launch overrides. A non-benchmark launch clears
+`SR_NOVBPACE`. Diagnostic switches such as `SR_EXIT_AT_VBLANK=<V>`, `SR_PERF=1`
 and `SR_PROFILE=1` reach the game.
 
 `SR_PROFILE=1` prints its hot-path table (`--- PERF_PROFILE ---`) to the runtime's standard error
