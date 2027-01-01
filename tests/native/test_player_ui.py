@@ -9257,7 +9257,9 @@ class NativePlayerUiTests(unittest.TestCase):
         disc = (f'<datafile><game name="Cover 0"><rom name="0.iso" size="2048" '
                 f'crc="00000000" sha1="{sha}"/></game></datafile>')
         old, new = png_pixel(1, 2, 3), png_pixel(2, 3, 4)
-        cache = {f"{sha}.png": old, f"{sha}.png.sha256": hashlib.sha256(old).hexdigest().encode()}
+        # ".retry": checked before, so that only the refresh asks (#6364).
+        cache = {f"{sha}.png": old, f"{sha}.png.sha256": hashlib.sha256(old).hexdigest().encode(),
+                 f"{sha}.png.retry": b"P"}
         request = (b"GET /Sony%20-%20PlayStation%20Portable/Named_Boxarts/Cover%200.png HTTP/1.1\r\n"
                    b"Host: thumbnails.libretro.com\r\nUser-Agent: NakagawaRecomp/CoverArt\r\n"
                    b"Connection: close\r\n\r\n")
@@ -12831,8 +12833,8 @@ class NativePlayerUiTests(unittest.TestCase):
                             "WAIT_COVER_ART=15000"),
                 drop_bytes=("source-owned.iso", iso), disc_list=disc_list,
                 settings={"download_cover_art": True},
-                cover_cache={f"{sha1}.png": old_png, f"{sha1}.png.sha256":
-                             hashlib.sha256(old_png).hexdigest().encode("ascii")},
+                cover_cache={f"{sha1}.png": old_png, f"{sha1}.png.retry": b"P",
+                             f"{sha1}.png.sha256": hashlib.sha256(old_png).hexdigest().encode("ascii")},
                 env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir)})
             self.assertIn("cover_art_request=", str(refill["stdout"]))
             self.assertIn("|notice=1 cover updated.|", str(refill["stdout"]))
@@ -12937,6 +12939,8 @@ class NativePlayerUiTests(unittest.TestCase):
         new = {name: png_pixel(index, 2, 2) for index, name in enumerate(names)}
         records = {f"{name}.sha256": hashlib.sha256(data).hexdigest().encode("ascii")
                    for name, data in old.items()}
+        # Checked before, so that only the refresh asks for them (#6364).
+        records.update({f"{name}.retry": b"P" for name in names})
         disc_list = ("<?xml version=\"1.0\"?>\n<datafile>\n"
                      "<header><name>Synthetic</name><version>1</version></header>\n" + "".join(
                          f"<game name=\"Cover {index}\"><rom name=\"{index}.iso\" size=\"2048\" "
