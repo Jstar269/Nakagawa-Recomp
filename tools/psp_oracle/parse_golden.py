@@ -2299,6 +2299,25 @@ HLE_NET_TEARDOWN_ROWS = (
 )
 _register_campaign_probe("hle-net-teardown", "PSP-HLE-NET-TEARDOWN-001", HLE_NET_TEARDOWN_ROWS)
 
+# hle-disc-stat (350, probe_hle_measure.c): #6331's and #6326's stat words, path forms and seeks of a game disc, and the UMD
+# callback. Every row but the first is SKIP without a disc in the drive.
+HLE_DISC_STAT_ROWS = (
+    ("drive", 6), ("control", 11), ("stat-no-sdk", 24), ("sdk", 3), ("stat-sfo", 24), ("stat-umd-data", 24),
+    ("stat-sysdir", 24), ("stat-game", 24), ("stat-root", 24), ("stat-missing", 24), ("stat-font", 24),
+    ("stat-own", 24), ("dread-sfo", 24), ("dread-umd-data", 24), ("dread-sysdir", 24), ("dread-game", 24),
+    ("dread-dot", 24), ("dread-dotdot", 24), ("dread-font", 24), ("dread-own", 24), ("lists", 24), ("raw-sfo", 5),
+    ("raw-umd-data", 5), ("raw-sysdir", 5), ("raw-game", 5), ("raw-root", 5), ("raw-game-dot", 5), ("dates", 20),
+    ("path-0", 24), ("path-1", 24), ("path-2", 24), ("path-3", 24), ("path-4", 24), ("path-5", 24), ("chdir", 24),
+    ("relative-0", 24), ("relative-1", 24), ("chdir-thread", 2), ("seek-sfo-0", 24), ("seek-sfo-1", 24),
+    ("seek32-sfo", 24), ("read-sfo", 18), ("seek-umd-data-0", 24), ("seek-umd-data-1", 24), ("seek32-umd-data", 24),
+    ("read-umd-data", 18), ("seek-raw", 24), ("lbn", 17), ("register", 11), ("activate-ready", 15), ("off-0", 24),
+    ("on-0", 24), ("off-1", 24), ("on-1", 24), ("off-2", 24), ("on-2", 24), ("off-3", 24), ("on-3", 24),
+    ("off-4", 24), ("on-4", 24), ("off-5", 24), ("on-5", 24), ("off-6", 24), ("on-6", 24), ("off-7", 24),
+    ("on-7", 24), ("off-8", 24), ("on-8", 24), ("off-times", 9), ("on-times-look", 9), ("on-times-cb", 9),
+    ("on-times-timer", 9), ("drive-end", 6),
+)
+_register_campaign_probe("hle-disc-stat", "PSP-HLE-DISC-STAT-001", HLE_DISC_STAT_ROWS)
+
 # #6301. A known control precedes each observation, including the isolated fault cases.
 PENDING_HLE = (
     (310, "hle-mpeg-atrac", ("empty", "avc-au", "atrac-au", "rgb", "yuv", "audio", "csc", "copy")),

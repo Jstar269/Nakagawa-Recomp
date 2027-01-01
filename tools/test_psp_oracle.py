@@ -4191,7 +4191,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {260, 261, 262, 263, 301, 304, 305, 311}
                           | {310} | set(range(314, 336))
                          | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292, 313}
-                         | {230, 231, 232, 233, 234, 236, 291, 348, 349}
+                         | {230, 231, 232, 233, 234, 236, 291, 348, 349, 350}
                          | {275, 276, 277, 278, 279, 1275}
                          | {281}
                          | {227}
@@ -8482,6 +8482,9 @@ class HleMeasureProbeTests(unittest.TestCase):
         # #5679, #4323: HleNetTeardownProbeTests checks its rows.
         ("hle-net-teardown", 349, "hle_net_teardown", None,
          "HLE_CASE_NET_TEARDOWN", "PSP-HLE-NET-TEARDOWN-001"),
+        # #6331, #6326: HleDiscStatProbeTests checks its rows.
+        ("hle-disc-stat", 350, "hle_disc_stat", None,
+         "HLE_CASE_DISC_STAT", "PSP-HLE-DISC-STAT-001"),
     )
     # Families added after the 2026-10-15 single-launch set, with literal record calls; the
     # single-launch class pins only cases 97-104.
@@ -8794,6 +8797,9 @@ class HleMeasureProbeTests(unittest.TestCase):
         "sceNetEtherStrton", "sceNetEtherNtostr",
         # hle-net-teardown: the free user memory, pinned by its Makefile gate.
         "sceKernelTotalFreeMemSize",
+        # hle-disc-stat: the drive's calls, pinned by its Makefile gate.
+        "sceUmdGetDriveStat", "sceUmdActivate", "sceUmdDeactivate", "sceUmdWaitDriveStatCB",
+        "sceUmdWaitDriveStatWithTimer", "sceUmdRegisterUMDCallBack", "sceUmdUnRegisterUMDCallBack",
         # hle-user-misc: the console ID call (no byte of it is recorded), the libc clocks and the kernel's
         # printf. Its rename in the probe's own folder is hle-io-names' above.
         "sceOpenPSIDGetOpenPSID", "sceKernelPrintf", "sceKernelLibcTime", "sceKernelLibcClock",
@@ -23208,6 +23214,399 @@ int main(int argc, char **argv) {
 
     def test_the_runner_waits_longer_than_the_program(self) -> None:
         limit = int(re.search(r"#define NT_LIMIT_US (\d+)u", self.section).group(1))  # type: ignore[union-attr]
+        self.assertGreaterEqual(run_psplink.CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS[self.CASE] * 1_000_000, limit + 60_000_000)
+
+
+class HleDiscStatProbeTests(unittest.TestCase):
+    """CASE=hle-disc-stat (350, PSP-HLE-DISC-STAT-001): #6331's and #6326's stat of a game disc. Its parts run here against
+    a small made-up disc and drive. They show which calls are made, in which order, and what reaches a row. What a PSP
+    answers is the run's business alone."""
+
+    CASE = "hle-disc-stat"
+    HOST = r"""
+#include <setjmp.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef int SceUID; typedef unsigned SceUInt; typedef unsigned SceSize; typedef long long SceOff;
+typedef struct SceIoStat SceIoStat; typedef struct SceIoDirent SceIoDirent;
+typedef int (*SceKernelCallbackFunction)(int, int, void *);
+#define HLE_SENTINEL 0xA5A5A5A5u
+#define HLE_STEP_LINE(step) step " "
+#define THREAD_ATTR_USER 0x80000000u
+enum { PSP_SEEK_SET, PSP_SEEK_CUR, PSP_SEEK_END };
+enum { PSP_O_RDONLY = 1, PSP_O_WRONLY = 2, PSP_O_CREAT = 0x200, PSP_O_EXCL = 0x800, PSP_UMD_READY = 0x20 };
+static const char *s_mode;
+static int s_hle_restart_needed, s_gone;
+static jmp_buf s_worker;
+static int mode(const char *name) { return !strcmp(s_mode, name); }
+typedef struct HleArgRow { const char *case_id; uint32_t words; } HleArgRow;
+static uint32_t s_arg_next;
+static void hle_record(const char *id, const char *status, uint32_t rc, const uint32_t *w, uint32_t n) {
+    printf("row %s %s %x", id, status, rc);
+    for (uint32_t i = 0; i < n; i++) printf(" %x", w[i]);
+    puts("");
+}
+static void hle_arg_row(const HleArgRow *rows, uint32_t rc, const uint32_t *w) {
+    const HleArgRow *row = &rows[s_arg_next++];
+    hle_record(row->case_id, "PASS", rc, w, row->words);
+}
+static void hle_arg_skip_to(const HleArgRow *rows, uint32_t end) {
+    for (; s_arg_next < end; s_arg_next++) printf("row %s SKIP\n", rows[s_arg_next].case_id);
+}
+static void hle_arg_fill(uint32_t *w, uint32_t n) { while (n--) *w++ = HLE_SENTINEL; }
+/* "hang STEP": the call after that step never comes back. */
+static void hle_step(const char *step) {
+    if (s_gone) exit(9);
+    printf("step %s\n", step);
+    if (!strncmp(s_mode, "hang ", 5) && !strcmp(s_mode + 5, step)) { s_gone = 1; longjmp(s_worker, 1); }
+}
+static void hle_need_restart(const char *line) { s_hle_restart_needed = 1; printf("restart %s\n", line); }
+static int sceKernelSleepThread(void) { exit(8); }
+static int (*s_entry)(SceSize, void *);
+static SceUID sceKernelCreateThread(const char *n, int (*e)(SceSize, void *), int p, int s, unsigned a, void *o) {
+    if (p <= 0x20 || s_gone) exit(7);    /* weaker than main, and nothing new after a hang */
+    s_entry = e;
+    return 2;
+}
+static int sceKernelStartThread(SceUID id, SceSize n, void *a) { if (!setjmp(s_worker)) s_entry(n, a); return 0; }
+static int sceKernelWaitThreadEnd(SceUID id, SceUInt *left) { return s_gone ? (int)0x800201a8 : 0; }
+static int sceKernelDeleteThread(SceUID id) { return 0; }
+static uint32_t mv_linked(const void *f, uint32_t nid) { return mode("unlinked") ? 2 : 1; }
+static int s_sdk;
+int nkSdkVersion(void) { return s_sdk; }
+int nkSdkDeclare606(int version) { s_sdk = version; return 0; }
+
+/* The files. A disc's stat has its date in ctime and mtime here, and its atime and last five words stay unwritten. */
+typedef struct { const char *path, *name; int folder; unsigned size, lbn; unsigned char date[7]; } File;
+static const File k_files[] = {
+    {"disc0:/", ".", 1, 2048, 22, {105, 1, 2, 3, 4, 5, 36}},
+    {"disc0:/UMD_DATA.BIN", "UMD_DATA.BIN", 0, 48, 30, {106, 2, 28, 23, 59, 58, 36}},
+    {"disc0:/PSP_GAME", "PSP_GAME", 1, 2048, 23, {107, 3, 4, 5, 6, 7, 36}},
+    {"disc0:/PSP_GAME/PARAM.SFO", "PARAM.SFO", 0, 1000, 31, {108, 12, 31, 20, 0, 1, 36}},
+    {"disc0:/PSP_GAME/SYSDIR", "SYSDIR", 1, 2048, 24, {109, 4, 5, 6, 7, 8, 36}},
+    {"flash0:/font/ltn0.pgf", "ltn0.pgf", 0, 9000, 0, {110, 1, 1, 1, 1, 1, 0}},
+    {"ms0:/NKDSTAT/A.BIN", "A.BIN", 0, 16, 0, {127, 1, 1, 1, 1, 1, 0}},
+};
+enum { ROOT, UMD_DATA, GAME, SFO, SYSDIR, FONT, OWN, FILES };
+static int s_folder_made, s_file_made, s_in_game, s_ready = 1, s_open;
+static const File *find(const char *path) {
+    if (s_in_game && !strcmp(path, "PARAM.SFO")) return &k_files[SFO];
+    for (int i = 0; i < FILES; i++)
+        if (!strcmp(path, k_files[i].path)) {
+            if (i < FONT && !s_ready) exit(6);    /* nothing asks a stopped drive */
+            return i == OWN && !s_file_made ? NULL : i == FONT && mode("no-font") ? NULL : &k_files[i];
+        }
+    return NULL;
+}
+static void stat_of(const File *f, uint32_t *w) {
+    uint16_t t[6];
+    for (int i = 0; i < 6; i++) t[i] = f->date[i];
+    t[0] += 1900;
+    if (mode("nine-hours-back")) t[3] -= 9;
+    w[0] = f->folder ? 0x116d : 0x216d; w[1] = f->folder ? 0x10 : 0x20; w[2] = f->size; w[3] = 0;
+    memcpy(w + 4, t, 12); w[7] = 0;
+    memcpy(w + 12, t, 12); w[15] = 0;
+    w[16] = f->lbn;
+    if (mode("wild")) w[22] = 1;
+}
+int sceIoGetstat(const char *path, SceIoStat *stat) {
+    const File *f = find(path);
+    if (!f) return 0x80010002;
+    stat_of(f, (uint32_t *)stat);
+    return 0;
+}
+/* Descriptors: 3 + file, 20 umd0:, 21 sce_lbn, 30.. folders. */
+static long long s_at; static int s_list, s_listed;
+static int s_folder;
+int sceIoOpen(const char *path, int flags, int perm) {
+    if (flags & PSP_O_WRONLY) {
+        printf("write %s\n", path);
+        if (strcmp(path, "ms0:/NKDSTAT/A.BIN") || flags != (PSP_O_WRONLY | PSP_O_CREAT | PSP_O_EXCL)) exit(5);
+        s_file_made = 1; s_open++;
+        return 3 + OWN;
+    }
+    s_at = 0;
+    if (!strcmp(path, "umd0:")) { s_open++; return 20; }
+    if (!strncmp(path, "disc0:/sce_lbn0x10_size", 23)) { s_open++; return 21; }
+    const File *f = find(path);
+    if (!f) return 0x80010002;
+    s_open++;
+    return 3 + (int)(f - k_files);
+}
+int sceIoClose(int fd) { s_open--; return 0; }
+int sceIoWrite(int fd, const void *p, unsigned n) { if (fd != 3 + OWN) exit(5); return n; }
+int sceIoMkdir(const char *path, int perm) {
+    if (strcmp(path, "ms0:/NKDSTAT")) exit(5);
+    if (mode("exists")) return 0x80010011;
+    s_folder_made = 1;
+    return 0;
+}
+int sceIoRemove(const char *path) { if (strcmp(path, "ms0:/NKDSTAT/A.BIN") || !s_file_made) exit(5); s_file_made = 0; return 0; }
+int sceIoRmdir(const char *path) { if (strcmp(path, "ms0:/NKDSTAT") || !s_folder_made) exit(5); s_folder_made = 0; return 0; }
+int sceIoChdir(const char *path) {
+    if (!strcmp(path, "disc0:/PSP_GAME")) { s_in_game = 1; return 0; }
+    if (!strcmp(path, "host0:/start")) { s_in_game = 0; puts("back"); return 0; }
+    return 0x80010002;
+}
+char *getcwd(char *p, size_t n) { return strcpy(p, "host0:/start"); }
+int sceIoDopen(const char *path) {
+    s_listed = 0;
+    s_folder = !strcmp(path, "disc0:/") ? ROOT : !strcmp(path, "disc0:/PSP_GAME") ? GAME :
+               !strcmp(path, "flash0:/font") ? FONT : !strcmp(path, "ms0:/NKDSTAT") ? OWN : -1;
+    if (s_folder < 0) return 0x80010002;
+    s_open++;
+    return 30;
+}
+int sceIoDclose(int fd) { s_open--; return 0; }
+int sceIoDread(int fd, SceIoDirent *entry) {
+    static const int lists[FILES][4] = {
+        [ROOT] = {ROOT, UMD_DATA, GAME, -1}, [GAME] = {SFO, SYSDIR, -1}, [FONT] = {FONT, -1}, [OWN] = {OWN, -1}};
+    uint32_t *d = (uint32_t *)entry;
+    const int i = lists[s_folder][s_listed];
+    if (d[86]) exit(4);    /* a PSP writes through d_private */
+    if (i < 0) return 0;
+    s_listed++;
+    stat_of(&k_files[i], d);
+    strcpy((char *)(d + 22), k_files[i].name);
+    if (mode("wild")) d[88] = 1;
+    return 1;
+}
+static long long size_of(int fd) { return fd == 20 ? 1000 : fd == 21 ? 0x800 : k_files[fd - 3].size; }
+SceOff sceIoLseek(int fd, SceOff offset, int whence) {
+    if (whence < 0 || whence > 2) return (SceOff)0xffffffff80010016ull;
+    const long long to = offset + (whence == PSP_SEEK_SET ? 0 : whence == PSP_SEEK_CUR ? s_at : size_of(fd));
+    if (to < 0 || to > size_of(fd)) return (SceOff)0xffffffff80010005ull;
+    return s_at = to;
+}
+int sceIoLseek32(int fd, int offset, int whence) { return (int)sceIoLseek(fd, offset, whence); }
+static int put(unsigned char *p, const File *f, const char *name) {
+    const int n = name ? (int)strlen(name) : 1, size = (33 + n + 1) & ~1;
+    memset(p, 0, size);
+    p[0] = size; p[2] = f->lbn; p[10] = f->size & 255; p[11] = f->size >> 8;
+    memcpy(p + 18, f->date, 7); p[25] = f->folder ? 2 : 0; p[32] = n;
+    if (name) memcpy(p + 33, name, n);
+    return size;
+}
+int sceIoRead(int fd, void *out, unsigned n) {
+    unsigned char *p = out;
+    if (fd == 20) {
+        memset(p, 0, 2048);
+        if (s_at == 16) { p[0] = 1; memcpy(p + 1, "CD001", 5); put(p + 156, &k_files[ROOT], NULL); }
+        if (s_at == 22) { p += put(p, &k_files[ROOT], NULL); p += put(p, &k_files[GAME], "PSP_GAME"); put(p, &k_files[UMD_DATA], "UMD_DATA.BIN;1"); }
+        if (s_at == 23) { p += put(p, &k_files[GAME], NULL); p += put(p, &k_files[SFO], "PARAM.SFO"); put(p, &k_files[SYSDIR], "SYSDIR"); }
+        return 1;
+    }
+    const long long left = size_of(fd) - s_at;
+    if (n > left) n = (unsigned)left;
+    memset(p, 0x5E, n);
+    s_at += n;
+    return n;
+}
+
+/* The drive. Every look at the clock takes 10 us. Stopping takes 2 ms and starting 30 ms, each with one callback. */
+static unsigned s_clock, s_due; static int s_event, s_next_ready, s_registered, s_starts, s_stops;
+static SceKernelCallbackFunction s_callback; static void *s_argument;
+static void turn(void) { if (s_event && (int)(s_clock - s_due) >= 0) s_ready = s_next_ready; }
+unsigned sceKernelGetSystemTimeLow(void) { s_clock += 10; turn(); return s_clock; }
+static void deliver(void) { turn(); if (s_event && s_ready == s_next_ready) { const int e = s_event; s_event = 0; if (s_registered) s_callback(1, e, s_argument); } }
+int sceKernelDelayThreadCB(unsigned us) { s_clock += us; deliver(); return 0; }
+int sceUmdGetDriveStat(void) { return s_ready ? 0x32 : 0x12; }
+int sceUmdCheckMedium(void) { return !mode("no-disc"); }
+int sceUmdActivate(int unit, const char *drive) {
+    if (unit != 1 || strcmp(drive, "disc0:") || s_open) exit(3);
+    puts("activate");
+    if (s_ready) return 0;
+    if (mode("stuck") && ++s_starts == 5) return 0;
+    s_event = 0x32; s_next_ready = 1; s_due = s_clock + 30000;
+    return 0;
+}
+int sceUmdDeactivate(int unit, const char *drive) {
+    if (unit != 1 || strcmp(drive, "disc0:") || s_open || !s_ready) exit(3);
+    printf("deactivate %d\n", ++s_stops);
+    s_event = 0x12; s_next_ready = 0; s_due = s_clock + 2000;
+    return 0;
+}
+static int wait(int stat, unsigned us, int calls) {
+    if (!stat) return 0x80010016;
+    if (!us || us > 5000000) exit(3);
+    for (const unsigned end = s_clock + us; (int)(s_clock - end) < 0; s_clock += 100) {
+        if (calls) deliver(); else turn();
+        if (sceUmdGetDriveStat() & stat) return 0;
+    }
+    return 0x800201a8;
+}
+int sceUmdWaitDriveStatCB(int stat, unsigned us) { return wait(stat, us, 1); }
+int sceUmdWaitDriveStatWithTimer(int stat, unsigned us) { return wait(stat, us, 0); }
+SceUID sceKernelCreateCallback(const char *n, SceKernelCallbackFunction f, void *a) { s_callback = f; s_argument = a; return 77; }
+int sceKernelDeleteCallback(SceUID id) { if (s_registered) exit(3); return 0; }
+int sceUmdRegisterUMDCallBack(int id) { if (id != 77) return 0x80010016; s_registered = 1; return 0; }
+int sceUmdUnRegisterUMDCallBack(int id) { if (id != 77 || !s_registered) return 0x80010016; s_registered = 0; return 0; }
+"""
+    HOST_MAIN = r"""
+int main(int argc, char **argv) {
+    s_mode = argc > 1 ? argv[1] : "";
+    if (mode("no-disc") || mode("asleep")) s_ready = 0;
+    const int ok = hle_run();
+    printf("end ok %d restart %d ready %d open %d files %d registered %d\n", ok, s_hle_restart_needed, s_ready, s_open,
+           s_folder_made + s_file_made, s_registered);
+    return 0;
+}
+"""
+    NOT_MADE = "a5a5a5a5"
+    CLEAN_END = "end ok 1 restart 0 ready 1 open 0 files 0 registered 0"
+
+    section: ClassVar[str]
+    makefile: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        probe = probe_source(fixture / "probe_hle_measure.c")
+        start = probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_DISC_STAT\n")
+        cls.section = probe[start:probe.index("#endif /* HLE_CASE_DISC_STAT */", start)]
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+
+    def _runs(self, *modes: str) -> dict[str, list[str]]:
+        compiler = shutil.which("gcc")
+        if compiler is None:
+            self.skipTest("TOOLCHAIN_MISSING: no gcc for the disc-stat probe")
+        code = re.sub(r"^#include <[^>]+>\n", "", self.section.split("\n", 1)[1], flags=re.MULTILINE)
+        code = re.sub(r"^__asm__\(.*?\);\n", "", code, flags=re.MULTILINE | re.DOTALL)
+        out = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp) / "disc_stat"
+            subprocess.run([compiler, "-std=gnu11", "-O1", "-w", "-x", "c", "-", "-o", str(program)],
+                           input=(self.HOST + code + self.HOST_MAIN).encode(), check=True)
+            for mode in modes:
+                done = subprocess.run([str(program), mode], capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, 0, f"{mode}: {done.stdout[-400:]}")
+                out[mode] = done.stdout.splitlines()
+        return out
+
+    @staticmethod
+    def _rows(lines: list[str]) -> dict[str, list[str]]:
+        return {line.split()[1]: line.split()[2:] for line in lines if line.startswith("row ")}
+
+    def test_every_path_writes_the_same_rows_in_the_parsers_order(self) -> None:
+        body = self.section.split("k_ds_rows[] = {", 1)[1].split("};", 1)[0]
+        self.assertEqual(tuple((name, int(words)) for name, words in re.findall(r'\{"([a-z0-9-]+)", (\d+)u\}', body)),
+                         parse_golden.HLE_DISC_STAT_ROWS)
+        names = [name for name, _ in parse_golden.HLE_DISC_STAT_ROWS]
+        for mode, lines in self._runs("good", "asleep", "no-disc", "no-font", "unlinked", "exists", "stuck").items():
+            with self.subTest(mode=mode):
+                rows = self._rows(lines)
+                self.assertEqual([line.split()[1] for line in lines if line.startswith("row ")], names)
+                for name, count in parse_golden.HLE_DISC_STAT_ROWS:
+                    self.assertIn(len(rows[name]), (1,) if rows[name][0] == "SKIP" else (count + 2,), name)
+                made = [name for name in names if rows[name][0] != "SKIP"]
+                if mode in ("good", "asleep"):
+                    self.assertEqual(made, names)
+                    self.assertEqual(lines[-1], self.CLEAN_END)
+                elif mode == "no-disc":
+                    self.assertEqual(made, ["drive"])
+                    self.assertFalse({"activate", "deactivate 1"} & set(lines))
+                    self.assertTrue(lines[-1].startswith("end ok 0 restart 0 "))
+                elif mode != "stuck":
+                    self.assertEqual(made, ["drive", "control"])
+                    self.assertEqual(rows["control"][0], "FAIL")
+                    self.assertEqual(lines[-1], self.CLEAN_END.replace("ok 1", "ok 0"))
+
+    def test_a_stat_row_holds_all_words_and_says_which_were_written(self) -> None:
+        runs = self._runs("good", "wild", "nine-hours-back")
+        rows = self._rows(runs["good"])
+        stat = ["216d", "20", "3e8", "0", "c07d8", "14001f", "10000", "0", *["cccccccc"] * 4, "c07d8", "14001f", "10000", "0",
+                "1f", *["cccccccc"] * 5]
+        self.assertEqual(rows["stat-sfo"], ["PASS", "0", *stat, "1f0ff", "3"])
+        self.assertEqual(rows["stat-no-sdk"], rows["stat-sfo"])
+        self.assertEqual(rows["stat-missing"], ["PASS", "80010002", *["cccccccc"] * 22, "0", "3"])
+        # The entry's name ended where strcpy ended it, its second pass agreed, and the last word wasn't written.
+        self.assertEqual(rows["dread-sfo"], ["PASS", "1", *stat, "1f0ff", "3"])
+        self.assertEqual(rows["dread-dotdot"], ["PASS", self.NOT_MADE, *[self.NOT_MADE] * 24])
+        self.assertEqual(rows["lists"][2:14], ["1e", "0", "0", "0", "1", "0", "1e", "0", "0", "0", "0", "0"])
+        wild = self._rows(runs["wild"])
+        self.assertEqual((wild["stat-sfo"][-1], wild["dread-sfo"][-1]), ("2", "2"))
+        # The disc's own record, and the comparison: here ctime and mtime are its date and atime isn't.
+        self.assertEqual(rows["raw-sfo"], ["PASS", "1", "1f", "3e8", "141f0c6c", "240100", "9"])
+        self.assertEqual(rows["raw-umd-data"][-1], "e")
+        self.assertEqual(rows["raw-root"][2:], ["16", "800", "3020169", "2240504", "1"])
+        self.assertEqual(rows["raw-game-dot"][2:], [*rows["raw-game"][2:6], "1"])
+        self.assertEqual(rows["dates"], ["PASS", "1f", *["5", "5", "0", "0"] * 5])
+        back = self._rows(runs["nine-hours-back"])["dates"]
+        self.assertEqual(back[2:6], ["0", "0", "fffffde4", "fffffde4"])
+
+    def test_paths_seeks_and_reads(self) -> None:
+        lines = self._runs("good")["good"]
+        rows = self._rows(lines)
+        self.assertEqual(rows["path-0"][2:10], ["0", "101", "6", "80010002", "80010002", "0", "80010002", "80010002"])
+        self.assertEqual(rows["path-4"][18:22], ["0", "5", "3", "1e"])
+        self.assertEqual(rows["chdir"][:6], ["PASS", "0", "0", "1", "80010002", "1"])
+        self.assertEqual(rows["relative-0"][2:6], ["0", "101", "6", "80010002"])
+        # The other thread asks before the folder is set back.
+        self.assertEqual(rows["chdir-thread"][2:], ["1", "0"])
+        self.assertEqual(lines.count("back"), 1)
+        refused = ["80010005", "ffffffff", "8"]
+        self.assertEqual(rows["seek-sfo-0"][1:], ["0", *refused, "3e8", "0", "3e8", *refused * 6])
+        self.assertEqual(rows["seek-sfo-1"][1:],
+                         ["0", *refused, "0", "0", "0", *refused, "3e8", "0", "3e8", *refused, "0", "0", "0", *refused,
+                          "80010016", "ffffffff", "8"])
+        self.assertEqual(rows["seek32-sfo"][1:12], ["0", "80010005", "8", "3e8", "3e8", "80010005", "8", "80010005", "8",
+                                                   "80010005", "8"])
+        self.assertEqual(rows["read-sfo"][2:], ["4", "4", "3e8", "0", "0", "3e8", "0", "0", "3e8", "10", "10", "18",
+                                               "3e8", "3e8", "3e8", "0", "0", "0"])
+        self.assertEqual(rows["seek-raw"][17:23], ["80010005", "ffffffff", "10", "3e8", "0", "3e8"])
+        self.assertEqual(rows["lbn"][5:12], ["15", "800", "800", "80010005", "800", "800", "800"])
+
+    def test_every_stop_of_the_drive_is_followed_by_a_start(self) -> None:
+        runs = self._runs("good", "stuck")
+        calls = [line for line in runs["good"] if line.startswith(("activate", "deactivate"))]
+        self.assertEqual(calls, ["activate"] * 3 + [call for i in range(9) for call in (f"deactivate {i + 1}", "activate")])
+        rows = self._rows(runs["good"])
+        self.assertEqual(rows["register"][2:7], ["80010016", "80010016", "80010016", "4d", "0"])
+        self.assertEqual(rows["register"][8:], ["0", *[self.NOT_MADE] * 3, "32"])
+        for i in range(9):
+            on, off = rows[f"on-{i}"][2:], rows[f"off-{i}"][2:]
+            self.assertEqual((off[0], off[2], off[5], off[7], off[8], off[18], off[20], off[23]),
+                             ("0", "32", "1", "1", "12", "1", "12", "12"), i)
+            self.assertEqual((on[0], on[2], on[5], on[7], on[8], on[18], on[20], on[23]),
+                             ("0", "12", "1", "1", "32", "1", "32", "32"), i)
+            self.assertEqual(on[4], self.NOT_MADE if i < 3 else "0")
+            self.assertAlmostEqual(int(on[3], 16), 30000, delta=1500)
+            self.assertAlmostEqual(int(off[3], 16), 2000, delta=1100)
+        for name in ("off-times", "on-times-look", "on-times-cb", "on-times-timer"):
+            times = [int(word, 16) for word in rows[name][2:]]
+            for k in range(0, 9, 3):
+                self.assertEqual(times[k:k + 3], sorted(times[k:k + 3]), name)
+        self.assertEqual(rows["drive-end"][2:], ["0", "0", "80010016", "32", "1", "1"])
+        # A drive that doesn't come back is started once more and never stopped again.
+        stuck = self._rows(runs["stuck"])
+        self.assertEqual((stuck["on-4"][5], stuck["on-4"][6]), (self.NOT_MADE, "800201a8"))
+        self.assertEqual(stuck["off-5"], ["SKIP"])
+        self.assertEqual(stuck["drive-end"][5], "32")
+        self.assertEqual(runs["stuck"][-1], self.CLEAN_END.replace("ok 1", "ok 0"))
+
+    def test_a_late_worker_keeps_the_program_loaded(self) -> None:
+        for step in ("drive", "list-root", "path-form-8", "chdir-3", "lbn", "off-0", "on-8"):
+            lines = self._runs(f"hang {step}")[f"hang {step}"]
+            with self.subTest(step=step):
+                self.assertEqual(lines[-3:-1], [f"step {step}", "restart worker-timeout restart-needed "])
+                self.assertTrue(lines[-1].startswith("end ok 0 restart 1 "))
+
+    def test_what_the_program_can_call_and_how_long(self) -> None:
+        gate = self.makefile.rsplit("\nifeq ($(CASE),hle-disc-stat)\n", 1)[1].split("\nendif\n", 1)[0]
+        pins = dict(re.findall(r"--exact-library (\w+)=(\S+)", gate))
+        nids = {name: nid.upper() for nid, name in re.findall(
+            r'\{0x([0-9a-f]{8})u, "(\w+)"\}',
+            (Path(__file__).resolve().parents[1] / "src/rt/nid_names.h").read_text(encoding="utf-8"))}
+        for library, prefix in (("sceUmdUser", "sceUmd"), ("IoFileMgrForUser", "sceIo")):
+            code = re.sub(r"/\*.*?\*/", "", self.section, flags=re.DOTALL)
+            called = {"0x" + nids[name] for name in re.findall(rf"\b({prefix}\w+)\(", code)}
+            self.assertLessEqual(called, set(pins[library].split(",")), library)
+        for name in ("sceIoRename", "sceIoChstat", "sceIoDevctl", "sceIoIoctl", "sceIoAssign", "sceIoUnassign", "sceIoSync"):
+            self.assertNotIn(nids[name], pins["IoFileMgrForUser"], name)
+        limit = int(re.search(r"#define DS_LIMIT_US (\d+)u", self.section).group(1))  # type: ignore[union-attr]
         self.assertGreaterEqual(run_psplink.CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS[self.CASE] * 1_000_000, limit + 60_000_000)
 
 

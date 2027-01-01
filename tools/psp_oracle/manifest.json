@@ -12734,6 +12734,15 @@
       "reset": "one launch per boot"
     },
     {
+      "id": "PSP-HLE-DISC-STAT-001", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Ask what sceIoGetstat and sceIoDread write for the files and folders that every game disc has, beside the disc's own directory records; which path forms disc0: takes; seeks and reads over the ends; and what the UMD callback gets on register, sceUmdActivate and sceUmdDeactivate. It declares SDK 6.06 first. No file content and no title is recorded. It needs a game disc in the drive. Not run on a PSP yet.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_disc_stat.prx",
+      "apis": ["sceIoGetstat", "sceIoDread", "sceIoOpen", "sceIoDopen", "sceIoChdir", "sceIoLseek", "sceIoLseek32", "sceIoRead", "sceUmdCheckMedium", "sceUmdGetDriveStat", "sceUmdActivate", "sceUmdDeactivate", "sceUmdWaitDriveStatCB", "sceUmdWaitDriveStatWithTimer", "sceUmdRegisterUMDCallBack", "sceUmdUnRegisterUMDCallBack"], "issues": [6331, 6326],
+      "diagnostic_case_ids": ["hle-disc-stat"], "case_ids": ["drive", "control", "stat-no-sdk", "sdk", "stat-sfo", "stat-umd-data", "stat-sysdir", "stat-game", "stat-root", "stat-missing", "stat-font", "stat-own", "dread-sfo", "dread-umd-data", "dread-sysdir", "dread-game", "dread-dot", "dread-dotdot", "dread-font", "dread-own", "lists", "raw-sfo", "raw-umd-data", "raw-sysdir", "raw-game", "raw-root", "raw-game-dot", "dates", "path-0", "path-1", "path-2", "path-3", "path-4", "path-5", "chdir", "relative-0", "relative-1", "chdir-thread", "seek-sfo-0", "seek-sfo-1", "seek32-sfo", "read-sfo", "seek-umd-data-0", "seek-umd-data-1", "seek32-umd-data", "read-umd-data", "seek-raw", "lbn", "register", "activate-ready", "off-0", "on-0", "off-1", "on-1", "off-2", "on-2", "off-3", "on-3", "off-4", "on-4", "off-5", "on-5", "off-6", "on-6", "off-7", "on-7", "off-8", "on-8", "off-times", "on-times-look", "on-times-cb", "on-times-timer", "drive-end", "hle-disc-stat-done"],
+      "risk": "Game context, a game disc in the drive. It makes and removes one 16-byte file in its own folder on the Memory Stick, and stops and starts the drive nine times. A call that does not return needs a restart.",
+      "reset": "one launch per boot"
+    },
+    {
       "id": "PSP-HLE-310", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
       "evidence_note": "Time both AU getters, both video decoders, ATRAC decode, CSC and copy.",
       "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_mpeg_atrac.prx",

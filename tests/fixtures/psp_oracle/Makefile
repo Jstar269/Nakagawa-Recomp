@@ -754,6 +754,10 @@ CASE_ID = 348
 # the unload of their modules while they run (probe_hle_measure.c, PSP-HLE-NET-TEARDOWN-001).
 else ifeq ($(CASE),hle-net-teardown)
 CASE_ID = 349
+# 350: #6331, #6326: what sceIoGetstat and sceIoDread write for a game disc, path forms, seeks and the UMD callback. It
+# needs a game disc in the drive (probe_hle_measure.c, PSP-HLE-DISC-STAT-001).
+else ifeq ($(CASE),hle-disc-stat)
+CASE_ID = 350
 else ifeq ($(CASE),hle-mpeg-atrac)
 CASE_ID = 310
 else ifeq ($(CASE),hle-printf)
@@ -1044,6 +1048,9 @@ TARGET = $(BUILD_DIR)/hle_first_calls
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-net-teardown)
 TARGET = $(BUILD_DIR)/hle_net_teardown
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),hle-disc-stat)
+TARGET = $(BUILD_DIR)/hle_disc_stat
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-mpeg-lifecycle)
 TARGET = $(BUILD_DIR)/hle_mpeg_lifecycle
@@ -1767,6 +1774,14 @@ USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetApctl=0xE2F91F9B,0xB3EDD0EC,
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetAdhoc --forbid-library sceNetAdhocctl --forbid-library sceNetAdhocMatching
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceHttp --forbid-library sceSsl --forbid-library sceNp
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser --forbid-library sceOpenPSID
+endif
+# hle-disc-stat (350): eight calls of the drive, the file calls by name (no rename, no change of attributes, no device
+# command) and the SDK version pair.
+ifeq ($(CASE),hle-disc-stat)
+LIBS += -lpspumd
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUmdUser=0x46EBB729,0x4A9E5E29,0x56202973,0x6B4A146C,0xAEE7404D,0xBD2BDE07,0xC6183D47,0xE83742BA
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library KUBridge --forbid-library InterruptManager --forbid-library SystemCtrlForUser
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceOpenPSID --forbid-library sceNet
 endif
 # hle-mpeg-lifecycle, hle-psmf-player, hle-mpeg-ycbcr, hle-mpeg-csc16: each media library pinned to the calls its case makes (its own
 # weak import blocks); no registry and no UMD call.
