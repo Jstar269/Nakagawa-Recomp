@@ -1711,7 +1711,8 @@ class HostNeutralSelftestWiringTests(unittest.TestCase):
     def test_extended_memory_profiles(self) -> None:
         self.assertIn("hle-title-selftest", self.hosted)
         recipe = self.makefile_text.split("\nhle-title-selftest:", 1)[1].split("\n\n", 1)[0]
-        for mib, end in ((64, "0bf80000"), (76, "0cb80000")):
+        # The second end of each leaves exactly the first thread's 256 KiB.
+        for mib, end in ((64, "0bf80000"), (64, "0bfc0000"), (76, "0cb80000"), (76, "0cbc0000")):
             self.assertIn(f"GAME_RAM_MIB={mib}", recipe)
             self.assertIn(f"/ram{mib}/hle_thread_selftest.exe) --memory-profile {mib} {end}", recipe)
 

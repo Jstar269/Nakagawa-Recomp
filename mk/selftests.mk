@@ -1193,8 +1193,10 @@ hle-title-selftest: hle-thread-selftest-build $(filter hle-thread-selftest,$(MAK
 	$(MAKE) --no-print-directory hle-thread-compact-selftest
 	$(MAKE) --no-print-directory hle-thread-selftest-build BUILD_DIR=$(BUILD_DIR)/ram64 GAME_RAM_MIB=64
 	$(call nk_run,$(BUILD_DIR)/ram64/hle_thread_selftest.exe) --memory-profile 64 0bf80000
+	$(call nk_run,$(BUILD_DIR)/ram64/hle_thread_selftest.exe) --memory-profile 64 0bfc0000
 	$(MAKE) --no-print-directory hle-thread-selftest-build BUILD_DIR=$(BUILD_DIR)/ram76 GAME_RAM_MIB=76
 	$(call nk_run,$(BUILD_DIR)/ram76/hle_thread_selftest.exe) --memory-profile 76 0cb80000
+	$(call nk_run,$(BUILD_DIR)/ram76/hle_thread_selftest.exe) --memory-profile 76 0cbc0000
 
 # -Wno-unused-function: unused static helpers, mostly src/rt/hle.c; 225 warnings without it across the three hle-title-selftest configs (#735 item 9).
 # Each configuration compiles its objects beside the others' (see hle-thread-selftest-build); its

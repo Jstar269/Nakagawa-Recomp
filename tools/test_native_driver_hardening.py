@@ -4,6 +4,7 @@
 """Malformed-input regression tests for the native runtime driver (src/rt/driver.c)."""
 
 from pathlib import Path
+import itertools
 import os
 import re
 import shutil
@@ -477,9 +478,14 @@ void sr_hle_loadexec_finish(void) {{}}
 int sched_reset_for_loadexec(void) {{ return g_loadexec_armed; }}
 void sched_set_guest_process_gp(uint32_t gp) {{ (void)gp; }}
 void sr_mem_reset(void) {{}}
-/* The allocator itself runs in hle_thread_selftest --memory-profile. */
-uint32_t sched_stage_root_arguments(uint32_t size, uint32_t preferred_top) {{
-    return (SR_GAME_RAM_MIB == 32 ? preferred_top : SR_USER_RAM_END) - size;
+/* The scheduler's half runs in sched_selftest and hle_thread_selftest --memory-profile. */
+static char g_root_args[16];
+static uint32_t g_root_args_size;
+int sched_set_root_arguments(const void *bytes, uint32_t size) {{
+    if (!bytes || !size || size > sizeof(g_root_args)) return 0;
+    memcpy(g_root_args, bytes, size);
+    g_root_args_size = size;
+    return 1;
 }}
 static uint32_t mock_loaded_end;
 uint32_t sr_loaded_end(void) {{ return mock_loaded_end; }}
@@ -567,6 +573,8 @@ void sr_load_segment(uint32_t vaddr, const void *data, uint32_t len) {{
     if (phys < 0x0c000000u && len <= 0x0c000000u - phys) {{
         memcpy(g_mock_ram + phys, data, len);
     }}
+    /* The occupied end as recomp.c keeps it. */
+    if (phys + len > mock_loaded_end) mock_loaded_end = phys + len;
 }}
 
 static void wr16(uint8_t *v, size_t off, uint16_t x) {{
@@ -738,28 +746,33 @@ int main(int argc, char **argv) {{
     }}
 
     if (strcmp(mode, "image_end") == 0) {{
-        /* ELF gABI PT_LOAD includes zero fill. #6278 and #6282 give the partition ends. */
+        /* ELF gABI PT_LOAD includes zero fill. #6278 and #6282 give the partition ends. The same
+         * RAM is occupied whichever alias the program is linked at. */
+        const uint32_t linked = !strcmp(argv[3], "uncached") ? 0x48800000u : 0x08800000u;
         uint8_t elf[100]; make_base_elf(elf, sizeof(elf));
-        wr32(elf, 24, 0x08800000u);
+        wr32(elf, 24, linked);
         wr32(elf, 28, 52); wr16(elf, 42, 32); wr16(elf, 44, 1);
-        wr32(elf, 52, 1); wr32(elf, 56, 84); wr32(elf, 60, 0x08800000u); wr32(elf, 64, 0x08800000u);
+        wr32(elf, 52, 1); wr32(elf, 56, 84); wr32(elf, 60, linked); wr32(elf, 64, linked);
         wr32(elf, 68, 16); wr32(elf, 72, 8192);
         load_elf(elf, sizeof(elf));
         if (sr_loaded_end() != 0x08802000u) return 22;
         CpuState state = {{0}};
         state.r[29] = SR_USER_RAM_END - 0x100000u;
-        if (SR_GAME_RAM_MIB > 32) sr_loaded_end_set(SR_USER_RAM_END - 0x80000u);
+        /* Exactly the first thread's 256 KiB stack is left. */
+        if (SR_GAME_RAM_MIB > 32) sr_loaded_end_set(SR_USER_RAM_END - 0x40000u);
         if (!strcmp(argv[2], "boot")) {{
             if (!sr_driver_seed_boot_arguments(&state)) return 23;
             if (SR_GAME_RAM_MIB == 32 && state.r[5] != 0x09effff0u) return 24;
+            /* A run without the scheduler reads the block here. */
+            if (state.r[5] < sr_loaded_end() || memcmp(SR_HOST(state.r[5]), "test", 5)) return 27;
         }} else {{
             SrLoadExecRequest req = {{0}};
             req.args = (uint8_t *)"test";
             req.arglen = 5;
             if (!sr_driver_seed_loadexec_arguments(&state, &req, 1, 2)) return 25;
-            if (SR_GAME_RAM_MIB == 32 && state.r[5] != 0x0bff0000u) return 26;
+            if (state.r[5]) return 26;
         }}
-        return state.r[5] < sr_loaded_end() || state.r[4] != 5 || memcmp(SR_HOST(state.r[5]), "test", 5);
+        return state.r[4] != 5 || g_root_args_size != 5 || memcmp(g_root_args, "test", 5);
     }}
     if (strcmp(mode, "elf_valid") == 0) {{
         /* p_paddr == p_vaddr: no module info, so the PSP starts at e_entry. */
@@ -1286,9 +1299,9 @@ int main(int argc, char **argv) {{
                 image = exe if mib == 32 else tmpdir / f"driver{mib}.exe"
                 if mib != 32:
                     build_harness(image, [f"-DSR_GAME_RAM_MIB={mib}"])
-                for route in ("boot", "loadexec"):
-                    with self.subTest(mib=mib, route=route):
-                        run = subprocess.run([image, "image_end", route], capture_output=True,
+                for route, linked in itertools.product(("boot", "loadexec"), ("cached", "uncached")):
+                    with self.subTest(mib=mib, route=route, linked=linked):
+                        run = subprocess.run([image, "image_end", route, linked], capture_output=True,
                                              text=True, env=dict(os.environ, SR_BOOT_PATH="test"))
                         self.assertEqual(run.returncode, 0, run.stderr)
             lite = tmpdir / "lite.exe"

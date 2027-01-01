@@ -843,10 +843,7 @@ static void stack_ranges_update_top(void) {
     s_stack_top = top;
 }
 
-static uint32_t s_root_args, s_root_args_size;
-
 static void stack_ranges_reset(void) {
-    s_root_args = s_root_args_size = 0;
     s_stack_free_count = 1;
     s_stack_free[0].base = SR_STACK_ARENA_FLOOR;
     s_stack_free[0].size = SR_STACK_ARENA_CEIL - SR_STACK_ARENA_FLOOR;
@@ -1066,20 +1063,6 @@ int sched_partition_alloc_high_aligned(uint32_t size, uint32_t align, uint32_t c
         return 1;
     }
     return 0;
-}
-
-/* Reserve the source until StartThread has copied it. Keep the ordinary boot
- * address when it is free. Extended games can use the entire partition. */
-uint32_t sched_stage_root_arguments(uint32_t size, uint32_t preferred_top) {
-    uint32_t top = SR_GAME_RAM_MIB == 32 ? preferred_top : SR_USER_RAM_END;
-    if (!size || size > SR_USER_RAM_END - SR_STACK_ARENA_FLOOR) return 0;
-    if (SR_GAME_RAM_MIB > 32) size = (size + 255u) & ~255u;
-    if (s_root_args) sched_partition_release_high(s_root_args, s_root_args_size);
-    s_root_args = 0;
-    if (!sched_partition_alloc_high(size, top, &s_root_args) &&
-        !sched_partition_alloc_high(size, SR_USER_RAM_END, &s_root_args)) return 0;
-    s_root_args_size = size;
-    return s_root_args;
 }
 
 /* Return a High block to the arena it came from. */
@@ -8564,6 +8547,38 @@ static int sched_pause_run(void) {
     return reason;
 }
 
+/* The program's start arguments wait on the host until its first thread exists, so they take no
+ * guest memory from that thread's stack. */
+static uint8_t *s_root_args;
+static uint32_t s_root_args_size;
+
+int sched_set_root_arguments(const void *bytes, uint32_t size) {
+    free(s_root_args);
+    s_root_args = NULL;
+    s_root_args_size = 0;
+    if (!bytes || !size || size > SR_USER_RAM_END - SR_STACK_ARENA_FLOOR) return 0;
+    s_root_args = (uint8_t *)malloc(size);
+    if (!s_root_args) return 0;
+    memcpy(s_root_args, bytes, size);
+    s_root_args_size = size;
+    return 1;
+}
+
+/* Writes the waiting arguments where sched_start_thread puts a thread's block, directly under k0,
+ * and lets the host copy go. 0 without a thread or when its stack is too small for them. */
+static uint32_t sched_place_root_arguments(const TCB *t) {
+    const uint32_t rounded = (s_root_args_size + 15u) & ~15u;
+    uint32_t at = 0;
+    if (t && s_root_args && rounded <= t->k0_init - t->stack_base) {
+        at = t->k0_init - rounded;
+        memcpy(SR_HOST(at), s_root_args, s_root_args_size);
+    }
+    free(s_root_args);
+    s_root_args = NULL;
+    s_root_args_size = 0;
+    return at;
+}
+
 /* The scheduler loop. Runs on the main (converted) fiber. Creates the entry thread, then keeps
  * resuming the highest-priority ready thread until none remain runnable. Returns 0 once the
  * loop ends, SCHED_RUN_NO_ENTRY_THREAD when the entry thread could not be created, and
@@ -8583,6 +8598,8 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                                           s_module_start_stack_size, s_module_start_attr,
                                           s_module_start_name);
     TCB *t0 = uid ? tcb_by_uid(uid) : NULL;
+    const uint32_t root_args_size = s_root_args_size;
+    const uint32_t root_args = sched_place_root_arguments(t0);
     if (!restored && !t0) {
         /* The module record's thread parameters (sched_set_module_start_thread) are the
          * title's: a stack no free range holds, or a priority creation refuses, stops here by
@@ -8601,15 +8618,15 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
         memcpy(&t0->saved, s_cpu, sizeof(CpuState));
         if (!t0->saved.r[28] && s_module_start_gp) t0->saved.r[28] = t0->gp_init = s_module_start_gp;
         arglen = s_cpu->r[4]; argp = s_cpu->r[5];
-        sched_start_thread(uid, arglen, argp);
-        if (s_root_args) {
-            sched_partition_release_high(s_root_args, s_root_args_size);
-            s_root_args = 0;
-            if (!t0->argp) {
-                fprintf(stderr, "SCHED_ROOT_ARGUMENTS_TOO_LARGE: %u bytes\n", arglen);
+        if (root_args_size) {
+            if (!root_args) {
+                fprintf(stderr, "SCHED_ROOT_ARGUMENTS_TOO_LARGE: %u bytes\n", root_args_size);
                 return SCHED_RUN_NO_ENTRY_THREAD;
             }
+            arglen = root_args_size;
+            argp = root_args;
         }
+        sched_start_thread(uid, arglen, argp);
     }
 
     static const char *stn[] = {"DORMANT", "READY", "RUNNING", "WAIT_DELAY", "WAIT_OBJ"};

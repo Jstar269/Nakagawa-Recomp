@@ -2315,9 +2315,16 @@ static void test_stop_raised_in_a_pause_resumes_no_thread(void) {
 enum { MST_ENTRY = 0x09320000u };
 static SrThreadInfo g_mst_info;
 static uint32_t g_mst_gp;
+static uint32_t g_mst_arglen, g_mst_argp, g_mst_sp;
+static char g_mst_arg[16];
 static int g_mst_done;
 static void module_start_param_body(CpuState *s) {
     g_mst_gp = s->r[28];
+    g_mst_arglen = s->r[4];
+    g_mst_argp = s->r[5];
+    g_mst_sp = s->r[29];
+    memset(g_mst_arg, 0, sizeof(g_mst_arg));
+    if (g_mst_argp) memcpy(g_mst_arg, SR_HOST(g_mst_argp), sizeof(g_mst_arg));
     expect(sched_thread_info(0u, &g_mst_info) == 0, "the module-start thread reports its status");
     g_mst_done = 1;
 }
@@ -2355,6 +2362,41 @@ static void test_module_start_thread_uses_declared_parameters(void) {
     expect(g_mst_done == 1 && g_mst_info.stackSize == 0x40000u && g_mst_info.initPriority == 32u &&
                g_mst_info.attr == 0u && g_mst_gp == 0u,
            "with no module record the module-start thread keeps priority 32 and the 256 KiB stack");
+}
+
+/* The program's start arguments (#6278) take no memory but the first thread's own stack, where
+ * sched_start_thread puts any thread's block: PSP-NULLCODE-001 gives argv at stack + size - 0x100 -
+ * round16(len) and sp 0x40 below it. The stack is where it is without arguments, also one that
+ * covers 1 MiB and more.
+ * MUTANT: take a High block for them before the thread exists -- the 2 MiB stack moves.
+ * MUTANT: leave the arguments waiting after the run -- the run without any still gets them. */
+static void test_root_arguments_live_in_the_first_stack(void) {
+    static const uint32_t k_stacks[] = {0x400u, 0u, 0x200000u};
+    static const char k_path[] = "disc0:/EBOOT";   /* 13 bytes with its end */
+    for (size_t i = 0; i < sizeof(k_stacks) / sizeof(k_stacks[0]); i++) {
+        sched_set_module_start_thread(32, k_stacks[i], 0u, NULL, 0u);
+        run_module_start_thread();
+        const SrThreadInfo plain = g_mst_info;
+        expect(g_mst_done == 1 && g_mst_arglen == 0u && g_mst_argp == 0u,
+               "root arguments: without any the first thread gets none");
+        expect(sched_set_root_arguments(k_path, sizeof(k_path)), "root arguments: kept for the run");
+        run_module_start_thread();
+        expect(g_mst_done == 1 && g_mst_info.stack == plain.stack && g_mst_info.stackSize == plain.stackSize,
+               "root arguments: the first thread's stack does not move for them");
+        expect(g_mst_arglen == sizeof(k_path) && memcmp(g_mst_arg, k_path, sizeof(k_path)) == 0,
+               "root arguments: the first thread reads them");
+        expect(g_mst_argp == plain.stack + plain.stackSize - 0x110u && g_mst_sp == g_mst_argp - 0x40u,
+               "root arguments: they lie where a thread's block lies on a PSP");
+    }
+    static uint8_t big[0x400];
+    sched_set_module_start_thread(32, 0x400u, 0u, NULL, 0u);
+    expect(sched_set_root_arguments(big, sizeof(big)) && run_module_start_thread() == SCHED_RUN_NO_ENTRY_THREAD &&
+               g_mst_done == 0, "root arguments: a block the stack cannot hold stops the run by name");
+    expect(run_module_start_thread() == 0 && g_mst_done == 1 && g_mst_arglen == 0u,
+           "root arguments: a refused block is not left for the next run");
+    expect(!sched_set_root_arguments(NULL, 1u) && !sched_set_root_arguments(big, 0u),
+           "root arguments: nothing to keep is refused");
+    sched_set_module_start_thread(32, 0u, 0u, NULL, 0u);
 }
 
 /* A module record whose start thread cannot be created (a stack no free range holds) stops the
@@ -12241,6 +12283,7 @@ int main(int argc, char **argv) {
     test_a_suspended_thread_nothing_resumes_is_a_deadlock();
     test_a_handler_may_resume_a_suspended_thread();
     test_deadlock_records_the_boot_event();
+    test_root_arguments_live_in_the_first_stack();
     test_module_start_thread_create_failure_stops_by_name();
     test_module_start_thread_is_deleted_on_return();
     test_match_pacing();

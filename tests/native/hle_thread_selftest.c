@@ -86429,6 +86429,9 @@ static void test_module_id_queries_resolve_owning_module(void) {
     memset(&cpu, 0, sizeof(cpu)); cpu.r[31] = 0x08804200u;
     expect(sr_syscall(&cpu, NID_GET_ID) == main_id,
            "sceKernelGetModuleId from main-image code returns the main module");
+    memset(&cpu, 0, sizeof(cpu)); cpu.r[31] = 0x48804200u;
+    expect(sr_syscall(&cpu, NID_GET_ID) == main_id,
+           "sceKernelGetModuleId from a main program running uncached returns the main module");
 
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = 0u;
     expect(sr_syscall(&cpu, NID_GET_ID_BY_ADDR) == UNKNOWN_MODULE,
@@ -115841,6 +115844,8 @@ static void test_ge_suite_on_the_ge_thread(void) {
 
 /* PSP-THREAD-K0-001 and PSP-KERNEL-PARTITION-001 give the placement rules.
  * The extended limits are compatibility profiles (#6278, #6282), not PSP measurements. */
+static int memory_profile_stop(void) { return 1; }   /* after the first thread has its arguments */
+
 static void test_memory_profile(uint32_t mib, uint32_t image_end) {
     extern void sr_hle_test_partition_reset(void);
     const uint32_t top = 0x08000000u + (mib << 20);
@@ -115879,16 +115884,17 @@ static void test_memory_profile(uint32_t mib, uint32_t image_end) {
         expect(!sched_create_thread(0x08804000u, 32, top - base + 4096), "image blocks a stack");
         expect(pp_alloc(1, top - base + 4096, 0) == 0x800200d9u, "image blocks High");
     }
-    /* PSP-NULLCODE-001: StartThread copies the argument below k0 on the new stack. */
-    uint32_t source = sched_stage_root_arguments(16, top - 0x100000u);
-    expect(source >= base && source <= top - 16, "boot arguments clear the image");
-    if (!source) return;
-    MEM_W8(source, 0x42);
-    uint32_t root = sched_create_thread(0x08804000u, 32, 0);
-    expect(root && sched_start_thread(root, 1, source) == 0, "boot with the default root stack");
-    TCB *entry = tcb_by_uid(root);
-    expect(entry && entry->stack_base >= base && MEM_R8(entry->argp) == 0x42,
-           "root stack and arguments fit above the image");
+    /* PSP-NULLCODE-001: StartThread copies the argument below k0 on the new stack. The start
+     * arguments wait on the host, so 256 KiB above the image are room enough for the root stack. */
+    expect(sched_set_root_arguments("B", 2u), "the start arguments wait for the first thread");
+    sr_sched_stop_requested = memory_profile_stop;
+    expect(sched_run(0x08804000u, 0u, 0u) == 0 && s_ntcb == 1, "boot with the default root stack");
+    sr_sched_stop_requested = NULL;
+    const TCB *entry = s_ntcb ? &s_tcb[0] : NULL;
+    expect(entry && entry->stack_base == top - 0x40000u && entry->stack_base >= base,
+           "the root stack is the top 256 KiB, whatever the arguments are");
+    expect(entry && entry->arglen == 2u && entry->argp == top - 0x110u && MEM_R8(entry->argp) == 'B',
+           "the arguments are in the root stack");
     expect(MEM_R8(image_end - 1) == 0x55, "boot preserved the image");
     reset_fixture();
     s_fixture_loaded_end = image_end;

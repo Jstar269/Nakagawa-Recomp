@@ -344,6 +344,8 @@ bool sr_mem_adopt_arena(uint8_t *arena, size_t size) {
 #endif
 }
 
+/* Both bounds are physical (SR_PHYS): an image loaded through an uncached alias occupies the same
+ * RAM, and every allocator compares physical addresses with them. */
 static uint32_t g_loaded_end = 0;   /* highest guest address written by the loader */
 
 uint32_t sr_loaded_end(void) { return g_loaded_end; }
@@ -357,7 +359,7 @@ uint32_t sr_loaded_base(void) { return g_loaded_base; }
  * stays UINT32_MAX until the host loader writes a segment, so no host-loaded main image
  * exists; the booted program is a module record and resolves through the module table. */
 void sr_loaded_end_set(uint32_t end) {
-    g_loaded_end = end;
+    g_loaded_end = SR_PHYS(end);
 }
 
 static void sr_heap_reset(void);
@@ -408,6 +410,7 @@ void sr_load_segment(uint32_t vaddr, const void *data, uint32_t len) {
 #endif
     fprintf(stderr, "sr_load_segment: vaddr=0x%08" PRIx32 " len=0x%08" PRIx32 " SR_HOST=0x%p\n", vaddr, len, SR_HOST(vaddr));
     memcpy(SR_HOST(vaddr), data, len);
+    vaddr = SR_PHYS(vaddr);
     if (vaddr + len > g_loaded_end) g_loaded_end = vaddr + len;
     if (vaddr < g_loaded_base) g_loaded_base = vaddr;
 }

@@ -2130,10 +2130,17 @@ static uint32_t h_GetModuleIdByAddress(CpuState *s) {
     return uid ? uid : SCE_KERNEL_ERROR_UNKNOWN_MODULE;
 }
 
+/* Whether the main program's code left this return address. The image's bounds are physical, and a
+ * program loaded through the uncached alias runs there. */
+static int main_image_called(uint32_t ra) {
+    return SR_PHYS(ra) >= sr_loaded_base() && SR_PHYS(ra) < sr_loaded_end();
+}
+
 /* The calling module: the one whose code issued the call, found by the return address
  * the caller left in $ra. */
 static uint32_t h_GetModuleId(CpuState *s) {
-    uint32_t uid = module_uid_at(s->r[31]);
+    const uint32_t ra = s->r[31];
+    uint32_t uid = module_uid_at(main_image_called(ra) ? SR_PHYS(ra) : ra);
     return uid ? uid : SCE_KERNEL_ERROR_UNKNOWN_MODULE;
 }
 
@@ -2545,7 +2552,7 @@ static LoadedModule *module_for_guest_pc(const CpuState *s) {
         if (s->r[31] >= mod->image_base && s->r[31] < mod->image_end) return mod;
         if (!by_pc && s->pc >= mod->image_base && s->pc < mod->image_end) by_pc = mod;
     }
-    return s->r[31] >= sr_loaded_base() && s->r[31] < sr_loaded_end() ? NULL : by_pc;
+    return main_image_called(s->r[31]) ? NULL : by_pc;
 }
 
 /* The part sceKernelSelfStopUnloadModule and sceKernelStopUnloadSelfModuleWithStatus share: run

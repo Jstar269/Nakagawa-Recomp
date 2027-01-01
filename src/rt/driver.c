@@ -621,11 +621,9 @@ static uint32_t load_elf(const uint8_t *elf, size_t len) {
         uint32_t p_off = rd32(ph + 4);
         uint32_t p_vaddr = rd32(ph + 8);
         uint32_t p_filesz = rd32(ph + 16);
-#ifdef SR_LITE_COMPACT_MEMORY
         /* Image occupancy and the partition floor are in physical RAM; an
          * uncached load address still names those same bytes. */
         p_vaddr = SR_PHYS(p_vaddr);
-#endif
         if (p_type == 1 && p_filesz) /* PT_LOAD */
             sr_load_segment(p_vaddr, elf + p_off, p_filesz);
         /* A zero-filled tail occupies RAM even though no bytes were copied. */
@@ -785,12 +783,16 @@ static int sr_driver_seed_boot_arguments(CpuState *state) {
         fprintf(stderr, "SR_BOOT_PATH could not be placed below the guest stack pointer\n");
         return 0;
     }
-    if (sp - rounded < sr_loaded_end()) sp = SR_USER_RAM_END;
-    uint32_t argp = sched_stage_root_arguments(rounded, sp);
-    /* sched_start_thread copies this temporary source block onto the entry
-       thread's own stack before guest code runs; keep boot args off the heap. */
-    if (!argp || argp < sr_loaded_end() || !sr_guest_span_writable(argp, arglen)) {
+    /* A run without the scheduler reads this block. With it the first thread's stack may cover
+       the block, so sched_run copies the arguments from the host. */
+    if (SR_PHYS(sp - rounded) < sr_loaded_end()) sp = SR_USER_RAM_END;
+    uint32_t argp = sp - rounded;
+    if (SR_PHYS(argp) < sr_loaded_end() || !sr_guest_span_writable(argp, arglen)) {
         fprintf(stderr, "SR_BOOT_PATH could not be placed in guest memory\n");
+        return 0;
+    }
+    if (!sched_set_root_arguments(path, arglen)) {
+        fprintf(stderr, "SR_BOOT_PATH could not be kept for the first thread\n");
         return 0;
     }
 
@@ -804,25 +806,18 @@ static int sr_driver_seed_boot_arguments(CpuState *state) {
 static int sr_driver_seed_loadexec_arguments(CpuState *state,
                                             const SrLoadExecRequest *request,
                                             uint32_t entry, uint32_t gp) {
-    /* Ordinary flat games used the last 64 KiB outside the user partition. */
-    uint32_t arg_base = 0;
-    if (state && request && request->args && request->arglen && request->arglen <= 0x10000u) {
-        arg_base = SR_GAME_RAM_MIB == 32 ? 0x0bff0000u :
-            sched_stage_root_arguments((request->arglen + 15u) & ~15u, SR_USER_RAM_END);
-    }
-    if (!state || !request || (request->arglen &&
-        (!arg_base || arg_base < sr_loaded_end() || !sr_guest_span_writable(arg_base, request->arglen)))) {
-        fprintf(stderr, "LOAD_EXEC_ARGUMENT_STAGE_REFUSED: argument block is outside the "
-                        "bounded guest staging span\n");
+    if (!state || !request ||
+        (request->arglen && (request->arglen > 0x10000u ||
+                             !sched_set_root_arguments(request->args, request->arglen)))) {
+        fprintf(stderr, "LOAD_EXEC_ARGUMENT_STAGE_REFUSED: the argument block is missing or larger "
+                        "than 64 KiB, or the host has no memory for it\n");
         return 0;
     }
-    if (request->arglen)
-        memcpy(SR_HOST(arg_base), request->args, request->arglen);
     state->pc = entry;
     state->r[28] = gp;
     state->r[29] = SR_USER_RAM_END - 0x100000u;
     state->r[4] = request->arglen;
-    state->r[5] = request->arglen ? arg_base : 0u;
+    state->r[5] = 0u;   /* sched_run puts the block in the first thread's stack */
     return 1;
 }
 
@@ -1067,6 +1062,7 @@ have_image:;
     seed_from_init(ref_trace, &s);
     if (s.r[29] == 0) s.r[29] = SR_USER_RAM_END - 0x100000u;
     s.pc = entry;
+    if (!sr_driver_seed_boot_arguments(&s)) return 2;
 
     fprintf(stderr, "Calling sr_register_all()...\n");
     sr_register_all();
@@ -1205,10 +1201,6 @@ have_image:;
          * the declared project program from the same runtime module package. sched_init
          * is process-start-only; LoadExec uses the explicit teardown/rebind seam below. */
         sched_init(&s);
-        if (!sr_driver_seed_boot_arguments(&s)) {
-            driver_run_teardown();
-            return driver_run_end(2, "SR_BOOT_PATH");
-        }
         sched_preempt_timer_start();
         /* The host audio device opens here, once, before the guest's first instruction
          * (#2361). Opening it takes tens of milliseconds, and every guest thread runs on this
@@ -1322,10 +1314,6 @@ have_image:;
 #ifdef SR_SDL3VK
         sr_direct_state_install(0);   /* asked for: the game would start at its beginning and say nothing */
 #endif
-        if (!sr_driver_seed_boot_arguments(&s)) {
-            driver_run_teardown();
-            return driver_run_end(2, "SR_BOOT_PATH");
-        }
         const char *boot_path = getenv("SR_BOOT_PATH");
         if (boot_path && boot_path[0]) {
             /* The block begins at r[5]; start the direct entry below it so its

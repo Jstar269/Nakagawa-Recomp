@@ -1270,6 +1270,7 @@ void  sr_mem_reset(void);              /* LoadExec: zero guest RAM and retire ex
 #endif
 bool  sr_mem_adopt_arena(uint8_t *arena, size_t size);
 void  sr_load_segment(uint32_t vaddr, const void *data, uint32_t len);
+/* The main image's bounds, as physical addresses (SR_PHYS) whatever alias it was loaded through. */
 uint32_t sr_loaded_end(void);   /* highest guest address the loader wrote (module end incl. BSS) */
 uint32_t sr_loaded_base(void);  /* lowest guest address the loader wrote; UINT32_MAX when none */
 void  sr_loaded_end_set(uint32_t end); /* host loader seed for a new package program */
@@ -3947,7 +3948,6 @@ int      sched_current_thread_stack_range(uint32_t *base_out, uint32_t *size_out
  * SR_SCHED_ARENA_HIGH_BLOCK_MAX are live at once (hle_internal.h HLE_MAX_PARTITION_BLOCKS); the
  * arena's free-range table is sized from it. */
 #define SR_SCHED_ARENA_HIGH_BLOCK_MAX 4096
-uint32_t sched_stage_root_arguments(uint32_t size, uint32_t preferred_top);
 int      sched_partition_alloc_high(uint32_t size, uint32_t ceiling, uint32_t *base_out);
 /* The same, the block's low address rounded down to `align` (a power of two; 1 for none). */
 int      sched_partition_alloc_high_aligned(uint32_t size, uint32_t align, uint32_t ceiling,
@@ -3989,6 +3989,9 @@ static inline SrResumeStatus sched_resume_describe(uint32_t uid, SrResumeFrame *
     }
     return sr_resume_describe(stack, s_cpu, frames, capacity, count, detail, detail_cap);
 }
+/* Keeps a host copy of the program's start arguments until sched_run has made its first thread, and
+ * then passes them to it in place of r4 and r5. 0 when there is nothing to keep or no host memory. */
+int      sched_set_root_arguments(const void *bytes, uint32_t size);
 /* Run from the entry thread. 0 when the scheduler loop ends; SCHED_RUN_NO_ENTRY_THREAD when the
  * entry (module_start) thread could not be created and no guest thread ran;
  * SCHED_RUN_GUEST_DEADLOCK when it ended because a guest thread waits and nothing the runtime
