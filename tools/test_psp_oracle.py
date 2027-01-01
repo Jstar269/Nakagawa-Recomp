@@ -10817,7 +10817,7 @@ class HleIssuesProbeTests(unittest.TestCase):
         bridge = "LIBS += -lpspkubridge -lpspsystemctrl_user"
         self.assertEqual(re.findall(r"^LIBS \+= .*pspsystemctrl_user.*$", self.makefile,
                                     re.MULTILINE),
-                         [lookup, bridge, bridge, "LIBS += -lpsputility -lpspkubridge -lpspsystemctrl_user"])
+                         [lookup, bridge, bridge, "LIBS += -lpspkubridge -lpspsystemctrl_user -lpsputility"])
         self.assertIn("else ifneq ($(filter hle-callback-nids hle-icache,$(CASE)),)\n" + lookup + "\n", self.makefile)
         self.assertIn("else ifeq ($(CASE),hle-printf)\n" + bridge + "\n", self.makefile)
         self.assertIn("LIBS += -lpspkubridge -lpspsystemctrl_user",

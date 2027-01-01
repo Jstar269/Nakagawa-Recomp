@@ -1729,7 +1729,7 @@ endif
 # hle-first-calls (348): five weak libraries and the calls of sceUtility that load them, each pinned. No sceNpAuth,
 # sign-in, lookup or connection call can be linked, and of sceUsb neither Activate nor Deactivate.
 ifeq ($(CASE),hle-first-calls)
-LIBS += -lpsputility -lpspkubridge -lpspsystemctrl_user
+LIBS += -lpspkubridge -lpspsystemctrl_user -lpsputility
 USER_MODE_IMPORT_GATE_ARGS += --exact-library KUBridge=0x9060F69D --exact-library SystemCtrlForUser=0x159AF5CC
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceVaudio=0x03B6807D,0x67585DFD,0x8986295E,0xCBD4AC51,0x346FBE94
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNet=0x39AF39A6,0x281928A9
