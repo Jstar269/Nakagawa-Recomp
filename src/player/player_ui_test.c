@@ -4833,7 +4833,16 @@ static bool player_update_test_open(void *context, const char *url, const char *
         /* A check GitHub answers late (#5839). */
         uint64_t check_ms = 0;
         const char *check_text = getenv("NK_UI_TEST_UPDATE_CHECK_DELAY_MS");
-        if (check_text && player_ui_test_parse_positive_u64(check_text, &check_ms) &&
+        if (check_text && strcmp(check_text, "until-release") == 0) {
+            const uint64_t start = SDL_GetTicks();
+            PackageHttpCancel *cancel = options ? options->cancel : NULL;
+            PackageHttpCallSlot slot = {&check_ms, player_update_test_stall_close, false};
+            while (player_ui_test_hold_waits(start)) {
+                if (!package_http_call_begin(cancel, &slot)) return false;
+                SDL_Delay(1u);
+                if (!package_http_call_end(cancel, &slot)) return false;
+            }
+        } else if (check_text && player_ui_test_parse_positive_u64(check_text, &check_ms) &&
             check_ms <= 60000u) SDL_Delay((Uint32)check_ms);
     } else {
         const char *delay_text = getenv("NK_UI_TEST_UPDATE_REQUEST_DELAY_MS");

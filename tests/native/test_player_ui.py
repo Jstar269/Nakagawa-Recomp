@@ -887,7 +887,7 @@ def compute_effective_timeout(
       - WAIT_ONLY_MS=<duration_ms>: waits that long and no longer. Use it for a step that must
         come while such work runs, or before something that time ends (a hold, an animation).
       - RELEASE_HOLD: lets a worker go on that an "until-release" hold keeps (NK_UI_TEST_SAVES_*HOLD_MS,
-        NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS). Use it with WAIT_ONLY_MS, not with a hold in ms, for
+        NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS, NK_UI_TEST_UPDATE_CHECK_DELAY_MS). Use it with WAIT_ONLY_MS, not with a hold in ms, for
         what is drawn meanwhile: NK_UI_TEST_FRAME_DELAY_MS=400 in the environment shows whether that holds.
       - WAIT_VIEW=<view_mask>,<timeout_ms>: waits up to timeout_ms for view match.
       - WAIT_PACKAGE_STATUS=<status>,<timeout_ms>: waits for package validation.
@@ -22983,15 +22983,15 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def online_start_run(
             self, *events: str, version: str | None = UPDATE_NEWER_VERSION, broken: bool = False,
-            changed: dict[str, object] | None = None, delay_ms: int = 0,
+            changed: dict[str, object] | None = None, held: bool = False,
             env_extra: dict[str, str] | None = None, **kwargs: object,
     ) -> tuple[dict[str, object], list[dict[str, str]], list[str], list[tuple[str, str]]]:
         """Opens a ready game's page with Online play on, presses Play and gives events: the run,
         its frames, its update requests and the screens it showed. The answers are synthetic
-        (version None: no answer at all)."""
+        (version None: no answer at all). `held`: they come after RELEASE_HOLD."""
         env = {**(env_extra or {})}
-        if delay_ms:
-            env["NK_UI_TEST_UPDATE_CHECK_DELAY_MS"] = str(delay_ms)
+        if held:
+            env["NK_UI_TEST_UPDATE_CHECK_DELAY_MS"] = "until-release"
         with tempfile.TemporaryDirectory(prefix=".online-start-", dir=ROOT) as tmp:
             if version is not None:
                 write_update_fixture(Path(tmp), version=version)
@@ -23090,7 +23090,7 @@ class NativePlayerUiTests(unittest.TestCase):
             "broken": ({"broken": True}, one), "no connection": ({"version": None}, one),
             "Online play off": ({"changed": off}, []),
             "no transport": ({"env_extra": no_transport}, []),
-            "late": ({"delay_ms": 5000}, []),   # the request line is printed after the delay
+            "late": ({"held": True}, []),   # the request line would be printed after the hold
         }
         for label, (options, expected) in cases.items():
             with self.subTest(label):
@@ -23114,7 +23114,9 @@ class NativePlayerUiTests(unittest.TestCase):
         for back in ("KEY_ESCAPE", "PAD_EAST"):
             with self.subTest(back=back):
                 _, frames, _, screens = self.online_start_run(
-                    "WAIT_MS=400", back, "WAIT_MS=1500", delay_ms=1000)
+                    # Two frames, so Back comes before the start goes on without an answer (1.9 s).
+                    "WAIT_ONLY_MS=100", "WAIT_ONLY_MS=100", back, "WAIT_ONLY_MS=100", "RELEASE_HOLD",
+                    "WAIT_MS=1500", held=True)
                 held = [f for f in frames if f["next_primary_label"].startswith("disabled:STARTING")]
                 self.assertGreater(len(held), 1, "the page shows the game starting")
                 self.assert_started(frames, False, str(screens))
