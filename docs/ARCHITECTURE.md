@@ -889,6 +889,11 @@ the next word executable and keeps any independently established entry there. An
 owned continuation uses the existing TAIL handoff. For a runtime-placed module's unrelocated
 JAL, generated code compares the actual target latched before the delay slot with the runtime
 link. Placement can make a link-space external call target equal that link.
+When a native return boundary sees a return to an executed PC read's link instead of its
+expected continuation, it stops at `AOT_RETURN_TARGET_MISMATCH`. A call without a resume PC
+remembers the link for this check alone. Neither the link nor live `$ra` supplies a resume PC.
+With both entries interpreted in #6332, the checked call returns 11. The unchecked jump
+reaches the host sentinel and stops at `target-not-executable`. #6332 remains open.
 The dispatcher's host-stack preflight stops a dispatched transfer at a named
 `host-fiber-stack-exhausted` boundary before the fiber is exhausted. A direct `jal` to a known
 body does not pass through the dispatcher, so every generated body that makes such a call opens
@@ -957,12 +962,14 @@ in, `sr_aot_return_boundary_run_live_frame`. That call's record stays on the bou
 meanwhile, so a landing pad that runs a destructor and calls `_Unwind_Resume` can return into a
 frame further out (#4301). When the continuation ends, the call's end check looks at the record
 again; a second landing in the same frame is another turn of that loop, so a guest that throws
-and catches in a loop uses no more host stack. No return, native or interpreted, lands in the code that
-a running callback or interrupt handler interrupted: that code goes on by itself after the handler, so a
-throw or a longjmp out of the handler stops the run by name. This check finds the interrupted code by its
-call records. The interpreter keeps none for a function the host enters or for a call it makes inline, so
-a longjmp into such a frame, further out than the outermost record, is not stopped there: the rest of
-that frame runs inside the handler. The exception to the loop is an
+and catches in a loop uses no more host stack.
+The handler scope records the interrupted `$sp` and the thread's stack top (#6254).
+Native return checks and interpreted `jr $ra` reject the tested returns into that range,
+including nested handlers and a `$sp` that the handler made from other registers. A matching
+inline return can stay in the handler. The interpreter keeps inline links on the fiber for
+module unload checks. A jump or branch to the newest call's link from its recorded stack ends
+that call even if the delay slot changes `$sp`.
+The exception to the loop is an
 `_Unwind_Resume` that runs in the
 interpreter: the catching frame's rest then runs inside the call it left, about 2.5 KB of host stack
 for each throw, and a loop of many thousands ends as `host-fiber-stack-exhausted`. A move of a loaded word into `$sp` (`lw a1, ...; move sp, a1`) is a load
@@ -1030,6 +1037,29 @@ registers (`sr_sp_may_be_away`). Generated code asks only at a write from which 
 hand on by a TAIL transfer: a return leaves `$sp` as the guest set it, whether the body came back or
 not.
 
+When a jump cuts a switch into pieces (#6201), the linked call keeps the bottom of the frame that
+the guest left. Every instruction but a jump whose destination register is `$sp` can start a switch,
+whatever it computes and whatever it reads: `ins $sp, $a1, 0, 32`, `wsbw $sp, $a1` and `lw $sp, 16($sp)`
+too. Where `$sp` was and where it landed then decide. Only these adjustments of a frame, by name, start none:
+
+- `addiu` and `addi` of `$sp`, `addu` and `add` with `$sp`, `subu` and `sub` from `$sp`;
+- the aligning forms: `and` with `$sp`, a shift of `$sp` by a constant (not a rotation), and an `ins` of
+  `$zero` into at most the 16 lowest bits.
+
+`sr_replaces_sp` in `src/rt/recomp.h` is this rule for the interpreter and `_replaces_sp` in
+`tools/codegen.py` for generated code. A test holds both to answers worked out by hand. A switch that one of
+these adjustments makes is not followed: a cut frame that arithmetic alone raises above the call's `$sp`
+(`addiu $sp, $sp, 512`) can still end at the wrong `$sp`. Bodies that the opt-in LLVM backend lowers note no
+switch at all.
+
+In the synthetic split-switch tests both tiers preserve the guest's return `$sp`. A piece that owes a
+restore may have made an alloca. A later replacement of `$sp`, or arithmetic that brings it back into the
+saved frame, distinguishes the tested switches.
+Generated code notes the return before restoring the body's entry `$sp` unless the body
+provably returns at its entry `$sp`. Each switch records its own frame bottom. A direct
+save that encounters an outstanding or split switch refuses it as `tail-chain-live`.
+The frame list cannot represent the saved range.
+
 A longjmp to an outer frame ends the frame instead, and the outer function's next frames take its
 addresses, so there such a write can read as a return to a frame that is gone. That changes no
 result. The outer function returns past this body's call, and that return gives its caller the
@@ -1041,10 +1071,11 @@ end at the same wrong `$sp` for:
 
 - a copy of `$sp` that points below where the body left (`addiu s3, sp, -0x300`) and is moved into
   `$sp` later: it may as well be a stack of its own in the free space there, so it is no way back;
-- a body that hands on while it is away, to one that comes back: that one has an entry `$sp` of its
-  own and cannot give the first one's back;
 - a translated piece that frees a frame which the body that switched for good left on the new stack:
-  it ends at the `$sp` it was entered at, as any callable body does (the `spleak` cell).
+  it ends at the `$sp` it was entered at, as any callable body does (the `spleak` cell);
+- a translated piece that was entered on another stack, goes back to the first one and then leaves
+  for good to the same other stack, a little below where it was entered: that reads as a frame of
+  its own, and it ends at the `$sp` it was entered at.
 
 A switch for good that the body makes without a load looks like a frame adjustment, and there the
 tiers can also differ: one gives the entry `$sp` back where the other stays on the new stack. That

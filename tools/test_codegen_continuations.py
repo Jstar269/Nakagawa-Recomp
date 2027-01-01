@@ -5,6 +5,7 @@ import itertools
 from pathlib import Path
 import re
 import random
+import runpy
 import sys
 import unittest
 from unittest import mock
@@ -1575,7 +1576,7 @@ class StateResumeTests(unittest.TestCase):
             "      SR_AOT_RETURN_CAPTURE(s, _sr_return_target);",
             "      sr_begin(s, 0x00001020u, 0x03e00008u); sr_end(s, 0u, 0);",
             "    sr_begin(s, 0x00001024u, 0x00000000u); (void)0; sr_end(s, 0u, 0);",
-            "      s->r[29] = _sp_entry; return; }",
+            "      sr_note_stack_return(s); s->r[29] = _sp_entry; return; }",
             "    s->r[29] = _sp_entry; /* o32 ABI: sp is callee-saved; balance on fall-through end (F3E) */",
             "}",
         ))
@@ -1776,6 +1777,22 @@ class StateResumeTests(unittest.TestCase):
             with self.subTest(middle=middle[0]):
                 self.assertIn("SR_RESUME_POINT_CALL", "\n".join(
                     codegen.state_resume_pass(head + middle + tail, 0x1000)))
+
+    def test_generated_calls_are_known_to_the_resume_scanner(self):
+        # Scan the synthetic cosim cells, including jal .+8 (#6332), before the
+        # resume pass. A new helper must not silently cost a body its points.
+        fixture = runpy.run_path(str(ROOT / "tests/fixtures/cosim/generate.py"))
+        segment = fixture["build_text_segment"]()
+        elf = FakeElf({i: int.from_bytes(segment[i:i + 4], "little")
+                       for i in range(0, len(segment), 4)})
+        cells = fixture["cell_layout"]()
+        known = {offset for offset, _ in cells.values()}
+        for name, (offset, _) in cells.items():
+            with self.subTest(cell=name):
+                body = codegen.emit_function(elf, offset, [(0, len(segment))], known)
+                # The FPU condition latch is a genuine function-scope local.
+                scan = codegen._StateResumeScan(line for line in body if not line.startswith("    int _old_"))
+                self.assertTrue(scan.readable, name)
 
     def test_the_call_allow_list_declares_nothing_in_the_runtime_header(self):
         # A function-scope `NAME(args);` keeps a body's resume points only for these names

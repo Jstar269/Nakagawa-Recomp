@@ -337,6 +337,15 @@ typedef enum {
     MODULE_EXPORTS_MEDIA
 } ModuleExports;
 
+/* The library with handles of its own that a module without an image here is a copy of. UNKNOWN is a
+ * module whose file could not be looked up or read (module_brings). */
+typedef enum {
+    MODULE_BRINGS_UNKNOWN = 0,
+    MODULE_BRINGS_NONE,
+    MODULE_BRINGS_MPEG,
+    MODULE_BRINGS_PSMF_PLAYER
+} ModuleBrings;
+
 typedef struct {
     uint32_t uid;
     char path[256];
@@ -359,6 +368,7 @@ typedef struct {
      * fixed address has it too, or 0 when its module info records none. */
     int runtime_placed;
     ModuleExports exports;
+    ModuleBrings brings;   /* as its file said when it was loaded: a later lookup can fail */
     uint32_t gp;
     const SrModuleCode *code;
     /* `library_passed_over`: the last start left the weak library to the instance of this module
@@ -1325,6 +1335,8 @@ enum { HLE_NETCONF_ADHOC_FAILED = -1, HLE_NETCONF_ADHOC_WAITING = 0, HLE_NETCONF
 int hle_net_online_play(void);
 int hle_net_netconf_adhoc_step(int action, uint32_t group_addr, int *phase, uint32_t *error);
 int hle_utility_inet_modules_loaded(void);
+int hle_utility_mpeg_loaded(void);
+void hle_mpeg_module_unloaded(const LoadedModule *mod);
 /* sceReg handles (hle_system.c): closed at LoadExec; the registry stays. */
 void hle_sysreg_loadexec_reset(void);
 void sr_hle_umd_loadexec_reset(void);  /* LoadExec: drop the UMD callback, drive at entry state */
@@ -1427,12 +1439,15 @@ void psmf_av_video_presented(uint32_t addr, int32_t stride, int32_t fmt);
 void psmf_av_audio_by_content(PsmfAvStream *st, int ch, uint32_t buf, uint32_t bytes, uint32_t bytes_per_frame, uint32_t rate_hz);
 void psmf_av_audio_submit(int ch, uint32_t buf, uint32_t bytes, uint32_t bytes_per_frame, uint32_t rate_hz);
 void psmf_player_release(SrPsmfPlayer *p);
+#define NID_SCE_MPEG_INIT 0x682a619bu
 uint32_t mpeg_finish(void);
+void mpeg_reset(void);
 unsigned psmf_live_players(void);
 FILE *sr_fopen_utf8(const char *path, const wchar_t *mode);
 extern uint32_t s_main_module_uid;
 extern const SrMainModuleRecord *s_main_module_record;
 int another_record_references_image(const LoadedModule *mod);
+int hle_image_exports(uint32_t base, uint32_t end, uint32_t nid);
 int loadexec_declared_program(const char *guest_path, char *declared, size_t size,
                               const char **file_out);
 extern uint32_t s_exit_cb_uid;
@@ -1532,7 +1547,8 @@ extern uint32_t s_memstick_callbacks[MEMSTICK_CALLBACK_MAX];
 extern uint32_t s_memstick_callback_count;
 int memstick_callback_remove_first(uint32_t uid);
 int sr_thread_dispatch_callback_uid(uint32_t thread_uid, CpuState *cpu, uint32_t selected_uid);
-int hle_dispatch_guest_scoped(CpuState *s, uint32_t fn, const char *owner, uint32_t *fatal_target);
+int hle_dispatch_guest_scoped(CpuState *s, uint32_t fn, uint32_t interrupted_sp, const char *owner,
+                              uint32_t *fatal_target);
 extern uint32_t s_vcount_fwd;
 extern VTimer s_vtimers[VTIMER_MAX];
 VTimer *vtimer_lookup(uint32_t uid);
@@ -1741,6 +1757,9 @@ void ge_async_service_due(CpuState *s);
 int wait_timing_on(void);
 uint64_t wait_timing_delay_us(uint64_t usec);
 uint64_t wait_timing_timeout_us(uint64_t usec);
+uint32_t wait_timing_event_us(uint32_t usec);
+uint32_t wait_timing_mbx_us(uint32_t usec);
+uint32_t wait_timing_join_us(uint32_t usec);
 void hle_sas_guest_reset(void);
 extern MsgPipe s_msg_pipes[MSG_PIPE_MAX];
 MsgPipe *msg_pipe_find(uint32_t uid);
