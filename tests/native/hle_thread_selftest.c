@@ -116180,6 +116180,12 @@ static void install_meet(void) {
     if (step == 2) install_release();
 }
 
+/* The drive has room again once an interrupted install is thrown away. */
+static void install_room(void) {
+    const uint32_t roomy[5] = { 1000, 6, 64000, 512, 64 };
+    sr_hle_test_set_host_capacity(roomy);
+}
+
 static int install_listing(CpuState *cpu, const char *path, const char *hidden) {
     fd_set_path(cpu, MS_CELL_PATH, path);
     uint32_t fd = sr_hle_test_io_dopen(cpu), rc;
@@ -116482,13 +116488,54 @@ static void test_gamedata_install(void) {
                (!notes || sdt_file_has(install_in(early, "notes"), "mine")), "it goes only when it is empty");
     }
     nk_platform_remove_tree(GDI_HOME, NULL);
+    /* While a save state loads, it stays: nothing outside the game changes until the state is proven (#2146). */
+    {
+        jmp_buf stop;
+        volatile int stopped = 0;
+        expect(nk_platform_mkdir_p(early), "plant it again");
+        install_start(&cpu, 0, 0x598);
+        sr_replay_test_set_stop(&stop);
+        sr_replay_test_set_loading(1);
+        if (setjmp(stop) == 0) (void)utility_call(&cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
+        else stopped = 1;
+        sr_replay_test_set_loading(0);
+        sr_replay_test_set_stop(NULL);
+        sr_savedata_install_cancel();
+        expect(stopped && install_stages() == 1, "a loading save state stops before an interrupted install goes");
+        nk_platform_remove_tree(GDI_HOME, NULL);
+    }
+    const uint32_t tight[5] = { 1000, 2, 64000, 512, 64 };
+    sr_hle_test_set_host_capacity(tight);
+    install_start(&cpu, 0, 0x598);
+    expect(install_finish(&cpu, 0x80110383u) && !nk_platform_dir_exists(GDI_HOME),
+           "an install without room for it leaves no private folder");
+    sr_hle_test_set_host_capacity(NULL);
+    /* An interrupted install takes room on the drive, so it goes before the free space is asked for. It also
+     * goes when the same install is on the Memory Stick already. */
+    for (int there = 0; there <= 1; there++) {
+        install_start(&cpu, 0, 0x598);
+        sr_savedata_test_fault(SDT_FAULT_FROM, 3);
+        expect(install_finish(&cpu, 0x80110385u) && install_stages() == 1, "leave an interrupted copy");
+        sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+        if (there) expect(!nk_rename_noreplace_utf8(GDI_ROOT "/away", GDI_SLOT), "put the finished install back");
+        sr_hle_test_set_host_capacity(tight);
+        sr_savedata_test_stage_made(install_room);
+        install_start(&cpu, 0, 0x598);
+        expect(install_finish(&cpu, 0) && !install_stages(),
+               there ? "an install that is there already removes an interrupted one"
+                     : "an interrupted install takes no room from the next one");
+        sr_savedata_test_stage_made(NULL);
+        sr_hle_test_set_host_capacity(NULL);
+        if (!there) expect(!nk_rename_noreplace_utf8(GDI_SLOT, GDI_ROOT "/away"), "take the finished install away");
+    }
+    expect(install_remove(), "remove the install");
     /* #3387: the copy, 4 clusters, is on the host's drive only once. Its free space counts at the start. */
     {
-        const uint32_t before[5] = { 1000, 6, 64000, 512, 64 }, during[5] = { 1000, 2, 64000, 512, 64 };
+        const uint32_t before[5] = { 1000, 6, 64000, 512, 64 };
         sr_hle_test_set_host_capacity(before);
         install_start(&cpu, 0, 0x598);
         expect(gamedata_ui_frame(&cpu, 0) == 2, "a drive with room for one and a half installs starts one");
-        sr_hle_test_set_host_capacity(during);
+        sr_hle_test_set_host_capacity(tight);
         expect(install_finish(&cpu, 0) && install_bytes(GDI_SLOT "/DATA.BIN", 20, 32785) && install_remove(),
                "and has room to finish it");
         sr_hle_test_set_host_capacity(NULL);

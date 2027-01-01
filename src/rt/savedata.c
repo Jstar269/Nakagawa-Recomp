@@ -3487,7 +3487,7 @@ static void stage_discard(SdInstall *in) {
 }
 
 /* Open the private folder, in the parent of the real Memory Stick folder and on its volume. */
-static int stage_home(SavedataDir *home) {
+static int stage_home(SavedataDir *home, int create) {
     uint64_t volume, card;
     memset(home, 0, sizeof(*home));
     if (!nk_platform_real_path(ms_root(), home->dir, sizeof(home->dir))) return 0;
@@ -3496,7 +3496,7 @@ static int stage_home(SavedataDir *home) {
     if (!last || !last[1] || (size_t)(++last - home->dir) + sizeof(NK_MEMSTICK_INSTALL_NAME) > sizeof(home->dir))
         return 0;
     strcpy(last, NK_MEMSTICK_INSTALL_NAME);
-    (void)nk_platform_mkdir_exclusive_private(home->dir);
+    if (create) (void)nk_platform_mkdir_exclusive_private(home->dir);
     nk_platform_file_change_identity(home->dir, NULL, &volume, NULL);
     nk_platform_file_change_identity(ms_root(), NULL, &card, NULL);
 #ifdef _WIN32
@@ -3509,28 +3509,35 @@ static int stage_home(SavedataDir *home) {
     return home->open;
 }
 
+/* Throw interrupted installs away. A folder whose name holds its own file ID was made here. Zeros in the ID's
+ * place are left when an install ends before stage_make's rename. Such a folder goes only if it is empty. */
+static void stage_clean(SdInstall *in) {
+    SdHostDir list;
+    const char *entry;
+    char full[STAGE_NAME_BYTES + 1];
+    if (!stage_home(&in->home, 0) || !sd_host_dir_open(&list, in->home.dir)) return;
+    while ((entry = sd_host_dir_next(&list)) != NULL) {
+        if (strlen(entry) != STAGE_NAME_BYTES || !stage_open(in, entry)) continue;
+        snprintf(full, sizeof(full), "%016" PRIx64 "%s", in->id, entry + 16);
+        in->made = strcmp(entry, full) ? 0 : in->count + 1;
+        if (in->made || strspn(entry, "0") == 16) {
+            sr_savestate_user_write("savedata-delete");
+            stage_discard(in);
+        } else {
+            sd_dir_close(&in->dir);
+        }
+    }
+    in->made = 0;
+    sd_host_dir_close(&list);
+}
+
 /* Make a staging folder under a name nobody can guess, then put its file ID in front. That rename also
  * shows, before any file is copied, whether this host can move a folder without replacing another. The
  * name keeps its length, because FAT can give a folder with a longer name another ID. */
 static int stage_make(SdInstall *in) {
-    SdHostDir list;
-    const char *entry;
     uint64_t random[2];
     char name[STAGE_NAME_BYTES + 1], full[STAGE_NAME_BYTES + 1];
-    if (!stage_home(&in->home)) return 0;
-    /* Interrupted installs go first. A folder whose name holds its own file ID was made here. Zeros in the ID's
-     * place are left when an install ends before that rename. Such a folder goes only if it is empty. */
-    if (sd_host_dir_open(&list, in->home.dir)) {
-        while ((entry = sd_host_dir_next(&list)) != NULL) {
-            if (strlen(entry) != STAGE_NAME_BYTES || !stage_open(in, entry)) continue;
-            snprintf(full, sizeof(full), "%016" PRIx64 "%s", in->id, entry + 16);
-            in->made = strcmp(entry, full) ? 0 : in->count + 1;
-            if (in->made || strspn(entry, "0") == 16) stage_discard(in);
-            else sd_dir_close(&in->dir);
-        }
-        in->made = 0;
-        sd_host_dir_close(&list);
-    }
+    if (!in->home.open && !stage_home(&in->home, 1)) return 0;
     if (!nk_platform_random_bytes(random, sizeof(random))) return 0;
     snprintf(name, sizeof(name), "%016x-%016" PRIx64 "%016" PRIx64, 0, random[0], random[1]);
 #ifdef _WIN32
@@ -3559,6 +3566,7 @@ static int stage_move(SdInstall *in, const SavedataDir *to, const char *leaf) {
     return 0;
 }
 static void stage_discard(SdInstall *in) { (void)in; }
+static void stage_clean(SdInstall *in) { (void)in; }
 static int stage_make(SdInstall *in) { (void)in; return 0; }
 #endif
 
@@ -3629,6 +3637,7 @@ uint32_t sr_savedata_install_begin(uint32_t param, const IsoDirEntry *files, uns
             if (!sd_stricmp(name, files[j].name)) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
         in->needed += ((uint64_t)files[i].size + CLUSTER - 1) / CLUSTER * CLUSTER;
     }
+    stage_clean(in);    /* before the free space is asked for, because an interrupted install takes some of it */
     const int state = save_dir_state(in->destination);
     uint64_t available, meta;
     if (state && (state < 0 || !sd_dir_open(&in->dir, in->destination))) return SAVEDATA_DIALOG_RESULT_CANCEL;
