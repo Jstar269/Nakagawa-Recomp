@@ -1601,7 +1601,8 @@ $(HIDDEN_WINDOW_TARGETS) fsr3-pass-selftest hle-dialog-render-selftest: export G
 # runs with it at work. special-first draws a new state on a device that keeps the blending in its pipelines (`--dynamic-state 0`, and
 # `depth` for one that sets culling and depth alone): the game waits for the state's own pipeline, and for a general one only while the worker
 # is at it. general-dear and general-dear-warm, two starts over one folder, hold how the renderer finds out on which drivers that is the
-# better way, and that the second start takes the general pipelines out of the cache.
+# better way, and that the second start takes the general pipelines out of the cache. general-dear-prewarm holds that a time beside
+# `--prewarm 1`'s list doesn't count.
 # startup-check holds the start-up check's pictures to ge.c's and to the
 # device's on both destination-read paths, and `--startup-check fail` its way back to the software
 # renderer. The pipeline
@@ -1747,6 +1748,9 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 2 --case primitives
 	$(GPU_COHERENCE_RUN) --scale 4 --case primitives
 	$(GPU_COHERENCE_RUN) --scale 8 --case primitives
+	$(GPU_COHERENCE_RUN) --scale 2 --case corner-grid
+	$(GPU_COHERENCE_RUN) --scale 3 --case corner-grid
+	$(GPU_COHERENCE_RUN) --scale 4 --case corner-grid
 	$(GPU_COHERENCE_RUN) --scale 2 --case colour-modes
 	$(GPU_COHERENCE_RUN) --scale 4 --case colour-modes
 	$(GPU_COHERENCE_RUN) --scale 2 --case scaled-upload
@@ -2053,6 +2057,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --dynamic-state 0 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-cold
 	$(GPU_COHERENCE_RUN) --dynamic-state 0 --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case kill-variants
 	$(GPU_COHERENCE_RUN) --dynamic-state 0 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-warm
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --special 1 --case general-dear-prewarm
 	$(GPU_COHERENCE_RUN) --dynamic-state 0 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-reject
 	$(GPU_COHERENCE_RUN) --dynamic-state 0 --validation --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case device-lost
 	$(GPU_COHERENCE_RUN) --dynamic-state 0 --validation --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale

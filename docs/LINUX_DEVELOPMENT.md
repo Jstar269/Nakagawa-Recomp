@@ -312,7 +312,7 @@ development files too.
 Use the Linux x64 archive listed in that release's notes, not a workflow bundle or source archive.
 Verify its checksum, extract into a new folder on the Linux filesystem, and run `bin/nakagawa_player`
 from the extracted folder. The archive includes SDL3 and SDL3_ttf, not the host Vulkan loader
-or driver. It targets glibc 2.39 or newer. The system CPython, GCC and Make are needed to build a game,
+or driver. New builds target glibc 2.35 or newer. The system CPython, GCC and Make are needed to build a game,
 not to open the bundled player. For startup failures, check the
 [Linux archive requirements](PREVIEW_RELEASE.md#linux-archive).
 Do not treat the source build steps above as download instructions.
@@ -321,8 +321,8 @@ Steam Deck is unverified. Before switching an existing profile, read
 
 ### Building for glibc 2.35 (#5866)
 
-The release package is built on Ubuntu 24.04 and needs glibc 2.39. A build that also starts on Ubuntu 22.04
-(glibc 2.35) and Debian 12 (2.36) has to be made on Ubuntu 22.04, x86-64, from an empty build folder:
+The release and nightly jobs build on Ubuntu 22.04 (glibc 2.35) for that system and Debian 12 (2.36).
+To repeat the release build, start with an empty build folder on Ubuntu 22.04 x86-64:
 
 1. Its GCC 11, G++ 11 and GNU Make 4.3 are new enough. Install the [desktop packages](#prerequisites) before
    configuring SDL. Its Python isn't: install CPython 3.14 or 3.15 beside it, for example with

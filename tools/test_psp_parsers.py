@@ -4,18 +4,22 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import struct
 import sys
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
 import prxload
 
 from psp_oracle.parse_golden import (
     EXPECTED_CELLS as FPU_EXPECTED_CELLS,
     EXPECTED_SYSTEM_CASES,
     EXPECTED_ORDERED_CASES as PHASEB_EXPECTED_CASES,
+    CTRL_CLOCK_OUT_COUNTS,
     FPU_EXPECTED_TERMINAL_COUNT as EXPECTED_TERMINAL_COUNT,
+    FPU_OUT_COUNTS,
     parse_ctrl_clock_output,
     parse_fpu_vector_output,
     parse_phaseb_output,
@@ -30,13 +34,10 @@ SAMPLE_META = (
 
 
 def _make_fpu_line(case_id: str) -> str:
-    if case_id == "fpu-boot-fcr31":
-        return f"NAKAGAWA_PSP_TEST schema=1 test_id=PSP-FPU-001 case_id={case_id} status=PASS result=0x00000e00 out0=0x00000e00 out1=0x0000001c out2=0x00000000\n"
-    if case_id == "fpu-ftz-contrast":
-        return f"NAKAGAWA_PSP_TEST schema=1 test_id=PSP-FPU-001 case_id={case_id} status=PASS result=0x00000000 out0=0x00000000 out1=0x00000000 out2=0x00000000 out3=0x01000000\n"
-    if case_id == "fpu-done":
-        return f"NAKAGAWA_PSP_TEST schema=1 test_id=PSP-FPU-001 case_id={case_id} status=PASS result=0x00000000 out0=0x0000000f\n"
-    return f"NAKAGAWA_PSP_TEST schema=1 test_id=PSP-FPU-001 case_id={case_id} status=PASS result=0x00000000 out0=0x00000000\n"
+    words = {"fpu-boot-fcr31": [0xE00, 0xE00], "fpu-ftz-contrast": [0, 0, 0, 0, 0x01000000],
+             "fpu-done": [0, 15]}.get(case_id, [0] * (1 + FPU_OUT_COUNTS[case_id]))
+    return (f"NAKAGAWA_PSP_TEST schema=1 test_id=PSP-FPU-001 case_id={case_id} status=PASS result=0x{words[0]:08x}"
+            + "".join(f" out{i}=0x{word:08x}" for i, word in enumerate(words[1:])) + "\n")
 
 
 def _make_phaseb_line(case_id: str) -> str:
@@ -180,6 +181,34 @@ class TestPspParsers(unittest.TestCase):
         )
         with self.assertRaises(ProtocolError):
             parse_ctrl_clock_output(stream)
+
+    def test_every_word_of_a_record_is_required(self) -> None:
+        probe = (ROOT / "tests/fixtures/psp_oracle/probe.c").read_text(encoding="utf-8")
+        emitted = {name.strip('"'): int(count) for test_id, name, count in re.findall(
+            r'emit_record_extended\(emulated, "(PSP-FPU-001|PSP-SYSTEM-001)", ([\w".\[\]-]+),[^;]*?,\s*out, (\d+)\);',
+            probe)}
+        for loop, cases in (("cid", "fpu-cvt-rm"), ("ops[k].id", "fpu-flag-")):
+            emitted.update(dict.fromkeys((c for c in FPU_EXPECTED_CELLS if c.startswith(cases)), emitted.pop(loop)))
+        self.assertEqual({case: emitted.get(case) for case in FPU_OUT_COUNTS}, FPU_OUT_COUNTS)
+        self.assertEqual({case: emitted.get(case) for case in EXPECTED_SYSTEM_CASES},
+                         {case: CTRL_CLOCK_OUT_COUNTS[case] for case in EXPECTED_SYSTEM_CASES})
+
+        def row(test_id: str, case: str, outs: int) -> str:
+            return (f"NAKAGAWA_PSP_TEST schema=1 test_id={test_id} case_id={case} status=PASS result=0x00000000"
+                    + "".join(f" out{i}=0x00000001" for i in range(outs)) + "\n")
+        for parse, stream in (
+            (parse_fpu_vector_output, "".join(map(_make_fpu_line, FPU_EXPECTED_CELLS))),
+            (parse_ctrl_clock_output, "".join(
+                row("PSP-SYSTEM-001", case, CTRL_CLOCK_OUT_COUNTS[case]) for case in EXPECTED_SYSTEM_CASES)),
+            (parse_ctrl_clock_output, row("PSP-CTRL-001", "ctrl-clock-freqs", 2)
+                + row("PSP-CTRL-001", "ctrl-delay-calibration", 1)),
+        ):
+            self.assertTrue(parse(SAMPLE_META + stream).all_passed)
+            for field in re.finditer(r" (?:result|out\d+)=\S+", stream):
+                broken = SAMPLE_META + stream[:field.start()] + stream[field.end():]
+                for strict in (True, False):
+                    with self.subTest(at=field.start(), strict=strict), self.assertRaises(ProtocolError):
+                        parse(broken, require_complete=strict)
 
     def test_ctrl_clock_rejects_foreign_records_in_both_modes(self) -> None:
         rows = [

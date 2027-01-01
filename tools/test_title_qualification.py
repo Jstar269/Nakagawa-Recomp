@@ -1151,6 +1151,28 @@ class BuildEvidenceFieldTests(unittest.TestCase):
             _, report = self._tree(temp)
         self.assertEqual(report["build_evidence"]["artifact_sha256"], hashlib.sha256(b"fresh build").hexdigest())
 
+    def test_package_cache_toolchain_identity(self):
+        digest = "b" * 64
+        driver = f"gcc:{digest}|version=14.2.0"
+        tools = f"|cc1:{digest}|as:{digest}|ld:{digest}"
+        with tempfile.TemporaryDirectory() as temp:
+            root, report = self._tree(temp)
+            evidence = report["build_evidence"]
+            clang = f"clang:{digest}|version=18.0.3|version-line:{digest}|clang-18:{digest}|ld.lld:{digest}"
+            evidence["compiler_identity"] = clang
+            tq.verify_build_evidence(report, root)
+            for invalid in (driver + f"|cc1:{digest}", driver + f"|cc1:{digest}|as:{digest}",
+                            driver.replace("14.2.0", "unavailable") + tools,
+                            driver + tools.replace("|as:", "|other:"), clang.rsplit("|", 1)[0],
+                            clang.replace(f"|version-line:{digest}", ""),
+                            driver, driver + tools[:-1], driver + tools.replace(f"as:{digest}", "as:unavailable"),
+                            driver.replace("14.2.0", "") + tools, driver + tools.replace("as:", ":")):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(tq.QualificationError, "BUILD_EVIDENCE_INVALID"):
+                    evidence["compiler_identity"] = invalid
+                    tq.verify_build_evidence(report, root)
+            evidence["compiler_identity"] = driver + tools
+            tq.verify_build_evidence(report, root)
+
     def test_each_evidence_field_is_checked(self):
         mutations = {
             "command": lambda r: r["build_evidence"].update(command="make display-smoke player"),
@@ -1201,7 +1223,8 @@ class BuildEvidenceFieldTests(unittest.TestCase):
 class RunSmokeStepTests(unittest.TestCase):
     """The order and effects of run_smoke's steps: what is refused first, what is written, what is checked."""
 
-    def _staged(self, temp: str):
+    @staticmethod
+    def _staged(temp: str):
         build_root = Path(temp) / "build"
         candidate = tq.staged_executable(build_root, TITLE_ID)
         candidate.parent.mkdir(parents=True)
@@ -1255,6 +1278,23 @@ class RunSmokeStepTests(unittest.TestCase):
         self.assertEqual(run_player.call_args.args[3], tq.PUBLIC_LAUNCH_SURFACES[TITLE_ID]["launch_index"])
         self.assertEqual(run_player.call_args.args[3], 1)
 
+    def test_missing_or_external_game_log_cannot_supply_a_frame(self):
+        with tempfile.TemporaryDirectory(prefix="tq-stale-") as temp:
+            build_root, player = self._staged(temp)
+            stale = Path(temp) / "old.log"
+            stale.write_text(_pass_output(), encoding="utf-8")
+            for external in (False, True):
+                def launch(player, sandbox, *args, external=external):
+                    log = stale if external else sandbox / "missing.log"
+                    output = "".join(_pass_output().splitlines(keepends=True)[:2])
+                    return 0, output + f"[PLAYER] Game output kept in {log}\n", False, 5
+
+                with self.subTest(external=external), mock.patch.object(tq, "run_player", side_effect=launch):
+                    code, _, report = tq.run_smoke(
+                        DISPLAY_SMOKE, build_root=build_root, input_profile=PROFILE, player=player)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(report["failure_class"], "DISPLAY_PROGRESS_UNVERIFIED")
+
     def test_a_failed_launch_exits_one_with_its_report(self):
         with tempfile.TemporaryDirectory(prefix="tq-failrun-") as temp:
             build_root, player = self._staged(temp)
@@ -1305,12 +1345,17 @@ class BuildSmokeStepTests(unittest.TestCase):
         return "" if "status" in cmd else "a" * 40
 
     def test_unavailable_compiler_is_refused_before_building(self):
+        for identity in ("gcc:unavailable", "gcc:" + "b" * 64 + "|version=14.2.0|cc1:" + "c" * 64):
+            with self.subTest(identity=identity):
+                self._assert_refused_before_build(identity)
+
+    def _assert_refused_before_build(self, identity):
         with tempfile.TemporaryDirectory(prefix="tq-nocc-") as temp:
             args = self._args(Path(temp))
             out = io.StringIO()
             with mock.patch.object(tq.subprocess, "check_output", side_effect=self._git), \
                     mock.patch.object(tq.subprocess, "run") as run, \
-                    mock.patch.object(tq, "compiler_identity", return_value="gcc:unavailable"), \
+                    mock.patch.object(tq, "compiler_identity", return_value=identity), \
                     contextlib.redirect_stdout(out):
                 self.assertEqual(tq.cmd_build_smoke(args), 2)
             run.assert_not_called()
@@ -1438,18 +1483,30 @@ _BUILT_FIXTURE = any(
 )
 
 
-@unittest.skipUnless(
-    _BUILT_FIXTURE and (ROOT / "build" / tq.PLAYER_NAME).is_file(),
-    "the public smoke needs the display fixture and native player: run `make display-smoke player` first",
-)
 class PublicSmokeTests(unittest.TestCase):
-    """Load, stage and run the public display fixture through the native player, in a sandbox."""
+    """Check both logs on Python shards and the native launch in a built tree."""
 
     def test_display_fixture_presents_a_first_checkpoint_and_exits_cleanly(self):
-        # The run uses the real build root, where the player finds the fixture's staged folder and data. A report
-        # or log left by an earlier run must not pass for this one, so each must be written again by this run
-        # (the test never deletes inside the checkout; it compares modification times instead).
-        output_dir = ROOT / "build" / TITLE_ID / "title-qualification"
+        with self.subTest(launch="split logs"), tempfile.TemporaryDirectory() as temp:
+            build_root, player = RunSmokeStepTests._staged(temp)
+            lines = _pass_output().splitlines(keepends=True)
+            game = "".join(lines[2:-1])
+
+            def launch(player, sandbox, *args):
+                log = sandbox / "user-data" / "game output.log"
+                log.write_text(game, encoding="utf-8")
+                return 0, "".join(lines[:2] + lines[-1:]) + f"[PLAYER] Game output kept in {log}\n", False, 5
+
+            with mock.patch.object(tq, "run_player", side_effect=launch):
+                self._check_launch(build_root, player)
+        # Both native jobs require title-qualification-smoke. Python-only shards have no player.
+        if _BUILT_FIXTURE and (ROOT / "build" / tq.PLAYER_NAME).is_file():
+            with self.subTest(launch="native player"):
+                self._check_launch(ROOT / "build", ROOT / "build" / tq.PLAYER_NAME)
+
+    def _check_launch(self, build_root, player):
+        # A report or log left by an earlier launch must not pass for this one.
+        output_dir = build_root / TITLE_ID / "title-qualification"
         report_path = output_dir / tq.REPORT_NAME
         log_path = output_dir / tq.OUTPUT_LOG_NAME
 
@@ -1458,7 +1515,8 @@ class PublicSmokeTests(unittest.TestCase):
 
         report_before, log_before = _mtime(report_path), _mtime(log_path)
         with contextlib.redirect_stdout(io.StringIO()):
-            code = tq.main(["smoke", "--manifest", str(DISPLAY_SMOKE)])
+            code = tq.main(["--build-root", str(build_root), "smoke", "--player", str(player),
+                            "--manifest", str(DISPLAY_SMOKE)])
         self.assertTrue(report_path.is_file(), "the run did not write its report")
         self.assertTrue(log_path.is_file(), "the run did not write its log")
         self.assertNotEqual(_mtime(report_path), report_before, "the report is left over from an earlier run")
@@ -1472,6 +1530,7 @@ class PublicSmokeTests(unittest.TestCase):
         self.assertEqual(report["exit_classification"], "EXITED_ZERO")
         self.assertEqual(library_sweep._furthest_stage(report), "first presented frame")
         log = log_path.read_text(encoding="utf-8")
+        self.assertIn("[PLAYER] Spawning runtime:", log)
         self.assertIn("phase=first_frame source=cpu", log)
         leftovers = [p.name for p in output_dir.iterdir() if p.name.startswith("title-qualification-")]
         self.assertEqual(leftovers, [], "the sandbox must be removed after the run")

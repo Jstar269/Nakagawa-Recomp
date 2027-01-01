@@ -1288,10 +1288,8 @@ jobs:
     # frozen candidate, as the Windows job.
     if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.candidate_sha != '' }}
     needs: [showcase_prx]
-    # ubuntu-24.04, not this workflow's ubuntu-26.04: a binary needs the C library
-    # of the machine that built it or a newer one, and 24.04's glibc 2.39 is the
-    # release's baseline. A step below fails when the runner's glibc is another one.
-    runs-on: ubuntu-24.04
+    # Build the player, SDL and showcase programs on the oldest supported glibc.
+    runs-on: ubuntu-22.04
     timeout-minutes: 75
     permissions:
       contents: read
@@ -1299,7 +1297,7 @@ jobs:
       id-token: write
     env:
       SR_SOURCE_COMMIT: ${{ github.sha }}
-      NK_LINUX_GLIBC: "2.39"
+      NK_LINUX_GLIBC: "2.35"
       SDL3_VERSION: "3.4.22"
       SDL3_COMMIT: 4efb4a0d95e8187a77f2574d197e6843e483c5bf
       SDL3_TTF_VERSION: "3.2.2"
@@ -1387,6 +1385,7 @@ jobs:
           git -C "$RUNNER_TEMP/SDL" checkout --detach FETCH_HEAD
           test "$(git -C "$RUNNER_TEMP/SDL" rev-parse HEAD)" = "$SDL3_COMMIT"
           cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/SDL/build" -G Ninja \
+            -DCMAKE_C_FLAGS="-ffile-prefix-map=$RUNNER_TEMP/SDL=SDL" \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
             -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_INSTALL_TESTS=OFF \
             -DSDL_VULKAN=ON -DSDL_OPENGL=ON -DSDL_OPENGLES=ON -DSDL_OFFSCREEN=ON \
@@ -1461,7 +1460,7 @@ jobs:
             echo "SDL3_TTF_STAGED_LIBRARY_MISMATCH: dist/bin/libSDL3_ttf.so.0 must be the SDL3_ttf this job built" >&2
             exit 1
           fi
-          # SDL3's public headers, from the SDL3 this job built. Ubuntu 24.04 packages no SDL3,
+          # SDL3's public headers, from the SDL3 this job built. Ubuntu 22.04 packages no SDL3,
           # so a package build there can compile only against headers the bundle carries; they
           # are under the licence the staged SDL3 notice already states.
           mkdir -p dist/bin/include
@@ -1498,23 +1497,9 @@ jobs:
           done
           test -s dist/bin/demos/THIRD_PARTY_NOTICES/PSPSDK-LICENSE.txt
 
-      # Every staged program and library must run on the baseline: none may need a
-      # glibc symbol version newer than it.
-      - name: Check the glibc symbol versions the bundle needs
+      - name: Check the symbol versions the bundle needs
         run: |
-          set -euo pipefail
-          status=0
-          while IFS= read -r -d '' file; do
-            if [ "$(head -c 4 "$file" | od -An -tx1 | tr -d ' \n')" != 7f454c46 ]; then
-              continue
-            fi
-            newest="$(objdump -T "$file" 2>/dev/null | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)"
-            if [ -n "$newest" ] && [ "$(printf '%s\n%s\n' "$newest" "$NK_LINUX_GLIBC" | sort -V | tail -n 1)" != "$NK_LINUX_GLIBC" ]; then
-              echo "LINUX_GLIBC_BASELINE_EXCEEDED: $file needs GLIBC_$newest, newer than $NK_LINUX_GLIBC" >&2
-              status=1
-            fi
-          done < <(find dist/bin -type f -print0)
-          exit "$status"
+          python tools/linux_portable.py --check-bin dist/bin
 
       - name: Attest the complete staged Linux bundle (SLSA Build L2)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -1542,7 +1527,7 @@ jobs:
     # attests nothing and has no OIDC permission.
     if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.candidate_sha != '' }}
     needs: [candidate_linux_binary_l2]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 10
     permissions:
       contents: read

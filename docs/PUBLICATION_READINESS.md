@@ -67,10 +67,15 @@ or a human legal decision.
    materialized bytes. The export commit id and its timestamps are
    intentionally variable snapshot metadata; tracked identity is the tree plus
    `included_content_sha256`, both deterministic for a given source index.
-4. **History and object audit.** `tools/history_audit.py` scans every reachable
-   commit's full message (against the local-path, secret and policy
-   `private_roots` patterns), tree path, ref, and blob content in the proposed
-   history. A clean tip is not sufficient. Published history is never rewritten;
+4. **History and object audit.** A clean tip is not sufficient, so
+   `tools/history_audit.py` reads the whole history that the clone's refs reach:
+   every commit's message and every file, a file or folder that only a tag or
+   another ref names included. It looks for local paths, secrets, private
+   repositories and the policy's `private_roots` in text, for prohibited paths, and
+   for the headers of PSP files, so a renamed and removed `PARAM.SFO` is found. It
+   does not follow replacement refs (`git replace`). It does not read an annotated
+   tag's message, a ref's name or a commit's author, and a shallow or grafted clone
+   shows it less than the whole history. Published history is never rewritten;
    a historical blob or commit message the maintainer has reviewed and accepted
    is listed by its exact blob or commit id, finding code, path and reason in
    `assets/history_audit_reviewed.json`, and is reported separately instead of
@@ -182,7 +187,7 @@ The publication audit checks for local user-profile and absolute paths (`LOCAL_P
 It also reports as `LOCAL_PATH` any file that names a developer workspace root listed in
 the `private_roots` of `assets/public_source_profile.json`, the one file allowed to name
 them. That list is tracked, so every audit applies it, hosted CI included, and
-`tools/history_audit.py` checks every reachable blob and commit message against it.
+`tools/history_audit.py` checks every reachable text file and commit message against it.
 Further roots that should not be published in tracked code are supplied out of band via
 `--private-root <path>` or the `PUBLISH_AUDIT_PRIVATE_ROOTS` environment variable
 (semicolon, comma, or newline separated). When no out-of-band root is configured, the
@@ -1314,8 +1319,9 @@ manifest already waives or its profile (`assets/public_source_profile.json`) alr
 * A VFPU table the base carries is exempt only as the bytes the base carries, and one the base only declares is
   not exempt.
 
-A path the base neither carries, waives nor declares is new. The candidate's own pin applies to it, a new VFPU
-table is exempt by its path, and whether the path may be published is the admission's decision. A new waived
+A path the base neither carries, waives nor declares is new. Before admission the local hooks refuse a new
+binary under `assets/vfpu/` even if the branch pins it. At attestation the candidate's pin or the VFPU
+exemption applies to a new path and the trusted admission decides whether it may be published. A new waived
 file, any new file under `assets/vfpu/` (text included) and any other new binary is therefore admitted bound to
 its bytes (`"binding": "bytes"`), which approves exactly one file; the verifier refuses a claim-bound admission
 for it ([V4 policy deltas](#v4-policy-deltas)).

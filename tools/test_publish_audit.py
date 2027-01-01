@@ -3023,6 +3023,14 @@ class AdmissionPendingTests(unittest.TestCase):
                 run_git(["rm", "-q", "--cached", "--", path], cwd=self.repo, check=True, capture_output=True)
                 (self.repo / path).unlink()
 
+    def test_new_vfpu_binary_is_not_just_pending(self) -> None:
+        path = "assets/vfpu/new.raw"
+        self.add(path, bytes(range(128)) * 64)
+        code, text = self.pending()
+        self.assertEqual(code, 1, text)
+        self.assertIn(f"MAGIC_UNKNOWN: {path}:", text)
+        self.assertNotIn(f"ADMISSION_PENDING (warning): {path}:", text)
+
     def test_an_unclassified_path_the_base_already_carries_stays_fatal(self) -> None:
         self.add("docs/old_page.md", b"# Old page\n")
         run_git(["commit", "-qm", "an unclassified path on main"], cwd=self.repo, check=True, capture_output=True)
@@ -5111,6 +5119,22 @@ class AdmittedBinaryTests(_LocalHookFixture):
         code, codes = self._with(self.ICON, self.DATA)
         self.assertEqual(codes.get(self.ICON), {"BINARY_ADMITTED"}, codes)
         self.assertEqual(code, 0, codes)
+
+    def test_branch_files_cannot_admit_a_vfpu_binary(self) -> None:
+        path, data = "assets/vfpu/new.ogg", bytes(range(128)) * 64
+        for pinned in (False, True):
+            with self.subTest(pinned=pinned):
+                components = self.base_components.copy()
+                if pinned:
+                    components.append(self._component(path, data))
+                code, codes = self._local({**self.base_files, path: data}, components)
+                self.assertIn("MAGIC_UNKNOWN", codes.get(path, set()), codes)
+                self.assertEqual(code, 1)
+        record = {**self.RECORD, "paths": [path]}
+        self._write_ledger({"records": [record]})
+        self._admit(path, data, record)
+        self.assertEqual(self._with(path, data), (0, {path: {"BINARY_ADMITTED"}}))
+        self.assertIn("MAGIC_UNKNOWN", self._with(path, data + b"x")[1][path])
 
     def test_opaque_bytes_pass_when_admitted(self) -> None:
         path = "android/res/table.raw"

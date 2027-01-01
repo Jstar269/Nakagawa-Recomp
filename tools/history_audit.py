@@ -19,9 +19,11 @@ from tempfile import TemporaryFile
 try:
     from .nk_core.git_isolation import isolated_git_env
     from .publication_policy import load_policy
+    from .publish_audit import _guest_header_kind
 except ImportError:
     from nk_core.git_isolation import isolated_git_env  # type: ignore[no-redef]
     from publication_policy import load_policy  # type: ignore[no-redef]
+    from publish_audit import _guest_header_kind  # type: ignore[no-redef]
 
 ROOT = Path(__file__).resolve().parent.parent
 #: The canonical publication policy; its ``private_roots`` name the local
@@ -230,6 +232,8 @@ class HistoryFinding:
 
     def to_dict(self, redact: bool = True) -> dict:
         d = asdict(self)
+        prefix, separator, object_id = self.commit.rpartition(":")
+        d["commit"] = prefix + separator + object_id[:12]
         if redact:
             # Mask any accidental sensitive fragments in detail
             detail = d["detail"]
@@ -255,27 +259,35 @@ def _git(cmd: list[str], repo_root: Path = ROOT) -> str:
 
 
 def _object_listing(repo_root: Path) -> list[str]:
-    """Every reachable object as a ``<sha> <path>`` line, from one ``rev-list``."""
-    return _git(["rev-list", "--objects", "--all"], repo_root=repo_root).splitlines()
+    """The id of every object that a ref reaches, from one ``rev-list``.
+
+    Git can print a path beside an id, but only one of a file's paths, and that one ends at a line break.
+    ``_path_listing`` has them all.
+    """
+    return _git(["rev-list", "--objects", "--no-object-names", "--all"], repo_root=repo_root).split()
 
 
 #: A gitlink (submodule) entry names a commit, not a blob.
 GITLINK_MODE = "160000"
 
 
-def _path_listing(repo_root: Path) -> list[tuple[str, str, str]]:
-    """Every ``(mode, object id, path)`` entry any reachable commit's tree holds, each once.
+def _ref_trees(repo_root: Path) -> list[str]:
+    """Every tree that a ref names, straight or through tags. No commit has to hold it."""
+    targets = _git(["for-each-ref", "--format=%(objectname)^{}"], repo_root=repo_root).split()
+    return list(dict.fromkeys(object_id for object_id, kind, _size in _objects(repo_root, targets) if kind == "tree"))
 
-    ``rev-list --objects`` names each object once, under the first path it meets, so a blob
-    whose bytes also sit at an innocent path (an empty file, a copy) never shows its
-    forbidden one. Every entry of a reachable commit's tree is either new against the
-    commit's first parent or already in that parent's tree, and a root commit adds its
-    whole tree; so the first-parent raw diffs of all reachable commits name every
-    ``(path, object)`` pair at least once.
+
+def _path_listing(repo_root: Path) -> list[tuple[str, str, str]]:
+    """Every ``(mode, object id, path)`` entry of the commits' trees, then of the trees refs name, each once.
+
+    The bytes of a blob may sit at several paths, and each of them counts. Every entry of a
+    reachable commit's tree is either new against the commit's first parent or already in
+    that parent's tree, and a root commit adds its whole tree; so the first-parent raw diffs
+    of all reachable commits name every ``(path, object)`` pair at least once.
     """
     output = _git(
         ["log", "--all", "--root", "--diff-merges=first-parent", "--raw", "--no-renames",
-         "--no-abbrev", "-z", "--format="],
+         "--no-abbrev", "-z", "--format=", "--ignore-submodules=none"],  # .gitmodules can ask to hide a gitlink
         repo_root=repo_root,
     )
     entries: dict[tuple[str, str], str] = {}
@@ -297,6 +309,11 @@ def _path_listing(repo_root: Path) -> list[tuple[str, str, str]]:
         if set(new_id) == {"0"}:
             continue  # a deletion: the old entry was introduced, and listed, earlier
         entries.setdefault((new_id, path), new_mode)
+    for tree in _ref_trees(repo_root):
+        for entry in _git(["ls-tree", "-r", "-z", "--full-tree", tree], repo_root=repo_root).split("\0")[:-1]:
+            header, _, path = entry.partition("\t")
+            mode, _kind, object_id = header.split()
+            entries.setdefault((object_id, path), mode)
     return [(mode, object_id, path) for (object_id, path), mode in entries.items()]
 
 
@@ -304,9 +321,9 @@ def get_repository_baseline(repo_root: Path = ROOT, raw_objects: list[str] | Non
     commit_count = int(_git(["rev-list", "--count", "--all"], repo_root=repo_root).strip())
     if raw_objects is None:
         raw_objects = _object_listing(repo_root)
-    ref_list = _git(["for-each-ref"], repo_root=repo_root).splitlines()
+    ref_list = _git(["for-each-ref"], repo_root=repo_root).split("\n")[:-1]  # a name may hold U+2028
     try:
-        main_sha = _git(["rev-parse", "origin/main"], repo_root=repo_root).strip()
+        main_sha = _git(["rev-parse", "refs/remotes/origin/main"], repo_root=repo_root).strip()
     except Exception:
         try:
             main_sha = _git(["rev-parse", "HEAD"], repo_root=repo_root).strip()
@@ -325,19 +342,15 @@ def get_repository_baseline(repo_root: Path = ROOT, raw_objects: list[str] | Non
 def _path_finding_id(obj_sha: str, mode: str) -> str:
     """The identity a path finding reports for its object.
 
-    A blob carries the same identity as the content findings ("blob:" plus 12 hex), so one
-    reviewed blob entry (exact bytes, code and path) can accept every finding on those
-    bytes. A gitlink names a commit, so it carries a reviewed commit entry's identity (12
-    hex) and a ``commit`` review entry can accept it. The tree entry's mode says which it
-    is, so no git process runs per finding. The path listing names blobs and gitlinks
-    only, never a tree.
+    The tree mode distinguishes a gitlink's commit from a blob. Keep the full
+    id for review and shorten it only when writing the report.
     """
-    return obj_sha[:12] if mode == GITLINK_MODE else "blob:" + obj_sha[:12]
+    return obj_sha if mode == GITLINK_MODE else "blob:" + obj_sha
 
 
 def audit_history_tree_paths(repo_root: Path = ROOT,
                              path_entries: list[tuple[str, str, str]] | None = None) -> list[HistoryFinding]:
-    """Pass 1: Audit all historical tree entry paths across every reachable commit."""
+    """Pass 1: Audit the path of every file in the trees of the reachable commits and of the refs."""
     findings: list[HistoryFinding] = []
     if path_entries is None:
         path_entries = _path_listing(repo_root)
@@ -385,72 +398,70 @@ def audit_history_tree_paths(repo_root: Path = ROOT,
     return findings
 
 
-def _named_objects(raw_objects: list[str]) -> dict[str, str]:
-    """Each object of a ``rev-list --objects`` listing that has a path, with that path."""
-    candidates: dict[str, str] = {}
-    for line in raw_objects:
-        parts = line.strip().split(None, 1)
-        if len(parts) != 2:
-            continue
-        object_id, path = parts
-        candidates.setdefault(object_id, path)
-    return candidates
+#: The path of a blob that only a ref names: no tree holds it.
+NO_TREE_PATH = "<no_path>"
 
 
-def _object_info(repo_root: Path, ids: list[str]) -> dict[str, tuple[str, int]]:
-    """Type and size of every object in ``ids``, from one ``cat-file --batch-check``.
+def _objects(repo_root: Path, names: list[str]) -> list[tuple[str, str, int]]:
+    """Id, type and size of the object each of ``names`` stands for, from one ``cat-file --batch-check``.
 
     A reachable object git cannot read (a corrupt loose object or pack, a promisor object
     absent from a partial clone) is reported as ``missing`` with exit status 0. The audit
-    raises on it, and on any id without its line: an object it cannot read is an object
+    raises on it, and on any name without its line: an object it cannot read is an object
     it has not scanned, so the gate must not report OK.
     """
-    if not ids:
-        return {}
+    if not names:
+        return []
     proc = subprocess.run(
         ["git", "cat-file", "--batch-check"], cwd=repo_root,
         env=isolated_git_env(root=repo_root),
-        input=("".join(f"{object_id}\n" for object_id in ids)).encode("ascii"),
+        input=("".join(f"{name}\n" for name in names)).encode("ascii"),
         capture_output=True, check=False,
     )
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"git cat-file --batch-check failed: {err}")
     lines = proc.stdout.decode("ascii", errors="replace").splitlines()
-    if len(lines) != len(ids):
-        raise RuntimeError(f"git cat-file --batch-check answered {len(lines)} of {len(ids)} objects")
-    info: dict[str, tuple[str, int]] = {}
-    for object_id, line in zip(ids, lines, strict=True):
+    if len(lines) != len(names):
+        raise RuntimeError(f"git cat-file --batch-check answered {len(lines)} of {len(names)} objects")
+    objects: list[tuple[str, str, int]] = []
+    for name, line in zip(names, lines, strict=True):
         fields = line.split()
-        if len(fields) != 3 or fields[0] != object_id or not fields[2].isdigit():
-            raise RuntimeError(f"reachable object {object_id} cannot be read: {line.strip()!r}")
-        info[object_id] = (fields[1], int(fields[2]))
-    return info
+        if len(fields) != 3 or not fields[2].isdigit():
+            raise RuntimeError(f"reachable object {name} cannot be read: {line.strip()!r}")
+        objects.append((fields[0], fields[1], int(fields[2])))
+    return objects
+
+
+def _object_info(repo_root: Path, ids: list[str]) -> dict[str, tuple[str, int]]:
+    """Type and size of every object in ``ids``."""
+    return {object_id: (kind, size) for object_id, kind, size in _objects(repo_root, ids)}
 
 
 def _reachable_blob_ids(repo_root: Path,
                         raw_objects: list[str] | None = None,
-                        object_info: dict[str, tuple[str, int]] | None = None) -> dict[str, str]:
-    """Return each reachable blob object exactly once, with one observed path."""
+                        object_info: dict[str, tuple[str, int]] | None = None,
+                        path_entries: list[tuple[str, str, str]] | None = None) -> dict[str, str]:
+    """Each reachable blob once, with the first path that ``_path_listing`` has for it."""
     if raw_objects is None:
         raw_objects = _object_listing(repo_root)
-    candidates = _named_objects(raw_objects)
     if object_info is None:
-        object_info = _object_info(repo_root, list(candidates))
-    return {
-        object_id: path
-        for object_id, path in candidates.items()
-        if object_info[object_id][0] == "blob"
-    }
+        object_info = _object_info(repo_root, raw_objects)
+    if path_entries is None:
+        path_entries = _path_listing(repo_root)
+    paths: dict[str, str] = {}
+    for _mode, object_id, path in path_entries:
+        paths.setdefault(object_id, path)
+    return {object_id: paths.get(object_id, NO_TREE_PATH)
+            for object_id in raw_objects if object_info[object_id][0] == "blob"}
 
 
 def _binary_magic(data: bytes) -> str | None:
-    if data.startswith((b"~PSP", b"~SCE")):
-        return "encrypted PSP module"
+    guest = _guest_header_kind(data)
+    if guest:
+        return guest
     if data.startswith(b"\x7fELF"):
         return "ELF executable"
-    if data.startswith(b"\0PBP"):
-        return "PSP PBP"
     if data[4:8] == b"PGF0" or data.startswith((b"PGF0", b"\0PGF")):
         return "PSP PGF font"
     if data.startswith((b"\x03\x02\x23\x07", b"\x07\x23\x02\x03")):
@@ -540,7 +551,8 @@ def private_root_signatures(roots: tuple[str, ...]) -> list[Signature]:
 def audit_history_blob_contents(repo_root: Path = ROOT,
                                 raw_objects: list[str] | None = None,
                                 private_roots: tuple[str, ...] | None = None,
-                                object_info: dict[str, tuple[str, int]] | None = None) -> list[HistoryFinding]:
+                                object_info: dict[str, tuple[str, int]] | None = None,
+                                path_entries: list[tuple[str, str, str]] | None = None) -> list[HistoryFinding]:
     """Pass 2: scan every reachable blob's content once, not just its path.
 
     ``private_roots`` defaults to the canonical policy's; the policy file itself is the
@@ -550,11 +562,11 @@ def audit_history_blob_contents(repo_root: Path = ROOT,
     roots = policy_private_roots(repo_root) if private_roots is None else private_roots
     root_signatures = private_root_signatures(roots)
     policy_path = POLICY_PATH.as_posix()
-    blobs = _reachable_blob_ids(repo_root, raw_objects, object_info)
+    blobs = _reachable_blob_ids(repo_root, raw_objects, object_info, path_entries)
     if not blobs:
         return findings
     for object_id, path, data in _read_blobs(repo_root, blobs):
-        commit = f"blob:{object_id[:12]}"
+        commit = f"blob:{object_id}"
         magic = _binary_magic(data)
         content = Content(data)
         if _has_any(SECRETS, content):
@@ -612,7 +624,7 @@ def audit_history_commit_metadata(repo_root: Path = ROOT,
         commit_sha, separator, message = record.strip("\n").partition("\x1f")
         if not separator:
             continue
-        commit_id = commit_sha[:12]
+        commit_id = commit_sha
         message_lower = message.lower()
         content = Content(message.encode("utf-8"))
 
@@ -668,32 +680,24 @@ def audit_history_commit_metadata(repo_root: Path = ROOT,
 
 def audit_large_blobs(repo_root: Path = ROOT, size_threshold: int = 500 * 1024,
                       raw_objects: list[str] | None = None,
-                      object_info: dict[str, tuple[str, int]] | None = None) -> list[dict]:
+                      object_info: dict[str, tuple[str, int]] | None = None,
+                      path_entries: list[tuple[str, str, str]] | None = None) -> list[dict]:
     """Pass 3: Inventory large objects in history packfiles.
 
     ``object_info`` is the report's one ``cat-file --batch-check`` answer for the same
     listing; without it this pass asks git itself.
     """
-    large_blobs: list[dict] = []
     if raw_objects is None:
         raw_objects = _object_listing(repo_root)
-
-    # Map sha to path
-    sha_to_path: dict[str, str] = {}
-    for line in raw_objects:
-        parts = line.strip().split(None, 1)
-        if len(parts) == 2:
-            sha_to_path[parts[0]] = parts[1]
-
     if object_info is None:
         # The same checked batch-check as the other passes: a git failure or an object it
         # cannot read raises instead of reporting no large blobs.
-        object_info = _object_info(repo_root, list(sha_to_path))
+        object_info = _object_info(repo_root, raw_objects)
 
     large_blobs = [
         {"sha": sha, "size": object_info[sha][1], "path": path}
-        for sha, path in sha_to_path.items()
-        if object_info[sha][0] == "blob" and object_info[sha][1] >= size_threshold
+        for sha, path in _reachable_blob_ids(repo_root, raw_objects, object_info, path_entries).items()
+        if object_info[sha][1] >= size_threshold
     ]
     return sorted(large_blobs, key=lambda b: b["size"], reverse=True)
 
@@ -736,26 +740,27 @@ def _is_reviewed(finding: HistoryFinding, reviewed: list[dict]) -> dict | None:
     for entry in reviewed:
         if finding.code != entry["code"] or finding.path != entry["path"]:
             continue
-        if "blob" in entry and finding.commit == "blob:" + entry["blob"][:12]:
+        if "blob" in entry and finding.commit == "blob:" + entry["blob"]:
             return entry
-        if "commit" in entry and finding.commit == entry["commit"][:12]:
+        if "commit" in entry and finding.commit == entry["commit"]:
             return entry
     return None
 
 
 def generate_full_history_audit_report(repo_root: Path = ROOT,
                                        reviewed_path: Path = REVIEWED_FINDINGS_PATH) -> dict:
-    # One object listing serves the baseline, blob and size passes instead of three
-    # separate rev-list runs, and one batch-check answers their type and size
-    # questions. The path pass reads every commit's tree entries instead, because
-    # the object listing names each object under one path only.
+    # Each listing walks the whole history, so the passes share one of each: the object ids, their
+    # types and sizes, and the paths.
     raw_objects = _object_listing(repo_root)
-    object_info = _object_info(repo_root, list(_named_objects(raw_objects)))
+    object_info = _object_info(repo_root, raw_objects)
+    path_entries = _path_listing(repo_root)
     baseline = get_repository_baseline(repo_root, raw_objects)
-    tree_findings = audit_history_tree_paths(repo_root)
+    tree_findings = audit_history_tree_paths(repo_root, path_entries)
     metadata_findings = audit_history_commit_metadata(repo_root)
-    blob_findings = audit_history_blob_contents(repo_root, raw_objects, object_info=object_info)
-    large_blobs = audit_large_blobs(repo_root, raw_objects=raw_objects, object_info=object_info)
+    blob_findings = audit_history_blob_contents(repo_root, raw_objects, object_info=object_info,
+                                                path_entries=path_entries)
+    large_blobs = audit_large_blobs(repo_root, raw_objects=raw_objects, object_info=object_info,
+                                    path_entries=path_entries)
     reviewed = load_reviewed_findings(reviewed_path)
 
     all_findings: list[HistoryFinding] = []
@@ -783,6 +788,8 @@ def generate_full_history_audit_report(repo_root: Path = ROOT,
         "reviewed_findings": reviewed_findings,
         "large_blobs": large_blobs[:10],  # Top 10 largest blobs
         "findings": [f.to_dict(redact=True) for f in all_findings],
+        # Last, and only after every pass: tools/build_public_export.py takes no report without it.
+        "complete": True,
     }
 
 
