@@ -68,6 +68,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <io.h>
+#define dup _dup
+#define dup2 _dup2
+#define close _close
+#define fileno _fileno
+#else
+#include <unistd.h>
+#endif
 
 /* ge.c: the GE frame number, as the scheduler hands it each vblank. */
 extern void ge_set_frame(uint32_t frame);
@@ -691,6 +700,193 @@ static void check_classes(void) {
     for (size_t i = 0; i < ndraws; i++) expect(draws[i].kind == GE_SCENE_UNKNOWN, "no partial classification");
 }
 
+/* ge_scene_draw on a made-up state. Each row changes a few registers of one base draw: depth tested,
+ * perspective, 8888, and for the stencil rows a writer (ALWAYS, REPLACE) or an overlay (EQUAL, KEEP). */
+static GeSceneDraw draw_of(GeState *g) {
+    GeSceneRecord rec;
+    GeSceneDraw d;
+    memset(&rec, 0, sizeof rec);
+    memset(&d, 0xAA, sizeof d);
+    rec.ge = g;
+    rec.triangles = 1;
+    ge_scene_draw(&rec, &d);
+    expect(d.kind == GE_SCENE_UNKNOWN && !d.has_object, "a new draw has no class yet");
+    return d;
+}
+
+static GeState base_state(void) {
+    GeState g;
+    memset(&g, 0, sizeof g);
+    g.proj[11] = -1.0f;
+    g.ztest_enable = 1;
+    g.fbp = 0x044000;
+    g.fbfmt = 3;
+    return g;
+}
+
+static void check_draw_rules(void) {
+    GeState g = base_state();
+    g.offsetx = 111; g.offsety = 222; g.fbp = 0x44044000u; g.view[9] = -0.0f; g.proj[1] = -0.0f;
+    GeSceneDraw d = draw_of(&g);
+    expect(d.camera.offsetx == 111 && d.camera.offsety == 222, "the screen offset is part of the camera");
+    expect(d.fbp == 0x04044000u, "the target's address is normalised");
+    g.view[9] = g.proj[1] = 0.0f;
+    GeSceneDraw zero = draw_of(&g);
+    for (int i = 0; i < 12; i++) g.view[i] = (float)(i + 1);
+    for (int i = 0; i < 16; i++) g.proj[i] = (float)(i + 20);
+    GeSceneDraw full = draw_of(&g);
+    expect(!memcmp(full.camera.view, g.view, sizeof g.view) && !memcmp(full.camera.proj, g.proj, sizeof g.proj),
+           "both matrices are copied whole");
+    expect(!memcmp(&d.camera, &zero.camera, sizeof d.camera), "-0 and 0 are the same camera");
+
+    static const struct { float p3, p7, p11, p15; int clear, flat; const char *what; } flat[] = {
+        { 0, 0, -1, 0, 0, 0, "perspective is not flat" },     { 0, 0, -1, 0, 1, 1, "a clear is flat" },
+        { 0, 0, 0, 1, 0, 1, "constant w is flat" },           { 0, 0, 0, 0, 0, 1, "w of 0 is flat" },
+        { 1, 0, 0, 0, 0, 0, "w from x is not flat" },         { 0, 1, 0, 0, 0, 0, "w from y is not flat" },
+    };
+    for (size_t i = 0; i < sizeof flat / sizeof *flat; i++) {
+        g = base_state();
+        g.proj[3] = flat[i].p3; g.proj[7] = flat[i].p7; g.proj[11] = flat[i].p11; g.proj[15] = flat[i].p15;
+        g.clear = flat[i].clear;
+        expect(draw_of(&g).flat == flat[i].flat, flat[i].what);
+    }
+    for (int test = 0; test < 2; test++)
+        for (int mask = 0; mask < 2; mask++) {
+            g = base_state(); g.ztest_enable = test; g.zwrite_disable = mask;
+            expect(draw_of(&g).background == !test, "background: no depth test, whatever the write mask says");
+        }
+
+    static const struct { uint32_t fmt, ref, stored; } stored[] = {
+        { 1, 0xAB, 255 }, { 1, 0x2B, 0 }, { 2, 0xAB, 0xAA }, { 3, 0xAB, 0xAB },
+    };
+    for (size_t i = 0; i < sizeof stored / sizeof *stored; i++) {
+        g = base_state(); g.fbfmt = stored[i].fmt; g.stencil_test = 0xFF0001 | stored[i].ref << 8;
+        expect(draw_of(&g).stored_ref == stored[i].stored, "the reference as the target stores it");
+    }
+
+    static const struct {
+        int enable; uint32_t fmt, test, op, mask_alpha; int ztest, zmask, writes, tests; const char *what;
+    } stencil[] = {
+        { 1, 3, 0xFFAB01, 0x020000, 0, 1, 0, 1, 0, "ALWAYS with REPLACE writes" },
+        { 1, 3, 0xFFAB02, 0x020000, 0, 1, 0, 1, 0, "EQUAL with REPLACE writes" },
+        { 0, 3, 0xFFAB01, 0x020000, 0, 1, 0, 0, 0, "writer: stencil off" },
+        { 1, 0, 0xFFAB01, 0x020000, 0, 1, 0, 0, 0, "writer: 5650 has no stencil" },
+        { 1, 3, 0xFFAB00, 0x020000, 0, 1, 0, 0, 0, "writer: NEVER" },
+        { 1, 3, 0xFFAB01, 0x000000, 0, 1, 0, 0, 0, "writer: KEEP" },
+        { 1, 3, 0xFFAB01, 0x030000, 0, 1, 0, 0, 0, "writer: INVERT" },
+        { 1, 3, 0xFFAB01, 0x020000, 0x01, 1, 0, 0, 0, "writer: one stencil bit masked" },
+        { 1, 3, 0xFFAB01, 0x020000, 0xFF, 1, 0, 0, 0, "writer: stencil masked" },
+        { 1, 3, 0xFFAB02, 0x000000, 0, 0, 0, 0, 1, "EQUAL with KEEP tests" },
+        { 0, 3, 0xFFAB02, 0x000000, 0, 0, 0, 0, 0, "overlay: stencil off" },
+        { 1, 0, 0xFFAB02, 0x000000, 0, 0, 0, 0, 0, "overlay: 5650 has no stencil" },
+        { 1, 3, 0xFFAB01, 0x000000, 0, 0, 0, 0, 0, "overlay: ALWAYS" },
+        { 1, 3, 0xFFAB03, 0x000000, 0, 0, 0, 0, 0, "overlay: NOTEQUAL" },
+        { 1, 3, 0x00AB02, 0x000000, 0, 0, 0, 0, 0, "overlay: empty mask" },
+        { 1, 3, 0xFFAB02, 0x030000, 0, 0, 0, 0, 0, "overlay: writes on pass" },
+        { 1, 3, 0xFFAB02, 0x000003, 0, 0, 0, 0, 0, "overlay: writes on stencil fail" },
+        { 1, 3, 0xFFAB02, 0x000300, 0, 0, 0, 0, 1, "overlay: depth fail is out of reach without a depth test" },
+        { 1, 3, 0xFFAB02, 0x000300, 0, 1, 1, 0, 0, "overlay: writes on depth fail" },
+        { 1, 3, 0xFFAB02, 0x000000, 0, 1, 1, 0, 1, "overlay: depth tested, not written" },
+        { 1, 3, 0xFFAB02, 0x000000, 0, 1, 0, 0, 0, "overlay: writes depth" },
+    };
+    for (size_t i = 0; i < sizeof stencil / sizeof *stencil; i++) {
+        g = base_state();
+        g.stencil_enable = stencil[i].enable; g.fbfmt = stencil[i].fmt; g.stencil_test = stencil[i].test;
+        g.stencil_op = stencil[i].op; g.mask_alpha = stencil[i].mask_alpha;
+        g.ztest_enable = stencil[i].ztest; g.zwrite_disable = stencil[i].zmask;
+        d = draw_of(&g);
+        expect(d.writes_ref == stencil[i].writes && d.tests_ref == stencil[i].tests, stencil[i].what);
+    }
+
+    /* Triangles by PRIM type, also through and in clear mode. */
+    s_pc = LIST_MAIN;
+    W(0x12, VT_THROUGH); draw(3, 6);
+    W(0x12, VT_PLAIN); W(0xD3, 0x701); draw(3, 6); W(0xD3, 0);
+    for (uint32_t type = 0; type < 7; type++) draw(type, 6);
+    collect_list(9);
+    static const uint32_t triangles[9] = { 2, 2, 0, 0, 0, 2, 4, 4, 0 };
+    for (int i = 0; i < 9; i++) expect(draws[i].triangles == triangles[i], "triangles of each PRIM type");
+}
+
+/* ge_scene_classify on made-up draws. A row is one picture, a letter and a number for each draw:
+ * the letter is the draw, the number its camera. The kinds it must get stand below it. */
+static void classes_of(const char *picture, const char *kinds, GeSceneStatus status, const char *what) {
+    static const char names[] = "?uhswt";       /* in GeSceneClass order; t is a sticker */
+    size_t n = 0;
+    for (const char *p = picture; *p; p += p[2] ? 3 : 2) {
+        GeSceneDraw *d = &draws[n++];
+        memset(d, 0, sizeof *d);
+        d->camera.view[0] = (float)(p[1] - '0');
+        d->fbp = 0x04044000u;
+        d->triangles = 1;
+        d->kind = GE_SCENE_WORLD;
+        d->has_object = 1;                      /* both must be reset */
+        switch (p[0]) {
+            case 'w': break;                                                /* a scene draw */
+            case 'W': d->triangles = 4; break;                              /* a large one */
+            case 'o': d->camera.offsetx = 16; d->triangles = 2; break;      /* another screen offset */
+            case 'p': d->triangles = 0; break;                              /* points */
+            case 'f': d->flat = 1; d->triangles = 9; break;
+            case 'F': d->flat = 1; d->fbp = 0x04088000u; break;             /* flat on another target */
+            case 'h': d->fbp = 0x04088000u; d->triangles = 9; break;        /* another target */
+            case 'b': d->background = 1; d->triangles = 9; break;
+            case 'e': d->tests_ref = 1; d->stencil_mask = 0xFF; d->triangles = 9; break;
+            default: expect(0, "unknown letter");
+        }
+    }
+    expect(ge_scene_classify(draws, n, 0x00044000u) == status, what);      /* a raw display address */
+    for (size_t i = 0; i < n; i++) {
+        char kind = names[draws[i].kind];
+        if (kind != kinds[i] || draws[i].has_object) {
+            fprintf(stderr, "draw %u is '%c'\n", (unsigned)i, kind);
+            expect(0, what);
+        }
+    }
+}
+
+static void check_class_rules(void) {
+    classes_of("w1 W2", "hw", GE_SCENE_OK, "most triangles win");
+    classes_of("w1 w1 W2", "hhw", GE_SCENE_OK, "triangles count, not draws");
+    classes_of("w1 w1 w1 w1 w1 W2", "wwwwwh", GE_SCENE_OK, "the triangles of one camera add up");
+    classes_of("w1 o1", "hw", GE_SCENE_OK, "the screen offset makes another camera");
+    classes_of("w1 h2", "wh", GE_SCENE_OK, "another target does not vote");
+    classes_of("w1 f2", "wu", GE_SCENE_OK, "a flat draw does not vote");
+    classes_of("w1 b2", "wh", GE_SCENE_OK, "a background does not vote");
+    classes_of("w1 e2", "wh", GE_SCENE_OK, "an overlay does not vote, and needs the scene's camera");
+    classes_of("p1", "h", GE_SCENE_NO_CAMERA, "a draw without triangles is no scene");
+    classes_of("b1", "h", GE_SCENE_NO_CAMERA, "a background alone is no scene");
+    classes_of("F1 w1", "hw", GE_SCENE_OK, "another target comes before flat");
+    classes_of("b1 b1 w1 b1", "ssww", GE_SCENE_OK, "backgrounds are sky up to the scene");
+    classes_of("p1 b1 w1", "wsw", GE_SCENE_OK, "points before the sky do not start the scene");
+    classes_of("e1 b1 w1 e1", "wswt", GE_SCENE_OK, "an overlay is a sticker only after the scene starts");
+
+    /* Which reference an overlay finds. */
+    static const struct { uint8_t writes, background, stored, ref, mask, found; const char *what; } object[] = {
+        { 1, 0, 0x55, 0x55, 0xFF, 1, "the writer's reference" }, { 1, 0, 0x55, 0x54, 0xFF, 0, "another reference" },
+        { 1, 0, 0x55, 0x5F, 0xF0, 1, "equal under the mask" },   { 0, 0, 0x55, 0x55, 0xFF, 0, "nobody wrote it" },
+        { 1, 1, 0x55, 0x55, 0xFF, 0, "the sky is no object" },   { 1, 0, 0, 0, 0xFF, 1, "reference 0" },
+        { 1, 0, 255, 255, 0xFF, 1, "reference 255" },
+    };
+    for (size_t i = 0; i < sizeof object / sizeof *object; i++) {
+        GeSceneDraw a[3];
+        memset(a, 0, sizeof a);
+        for (int k = 0; k < 3; k++) { a[k].fbp = 0x04044000u; a[k].triangles = 1; }
+        a[0].writes_ref = object[i].writes; a[0].background = object[i].background; a[0].stored_ref = object[i].stored;
+        a[1].stored_ref = object[i].stored;
+        a[2].tests_ref = 1; a[2].stencil_ref = object[i].ref; a[2].stencil_mask = object[i].mask;
+        expect(ge_scene_classify(a, 3, 0x04044000u) == GE_SCENE_OK && a[2].kind == GE_SCENE_STICKER &&
+               a[2].has_object == object[i].found, object[i].what);
+    }
+
+    memset(draws, 0, sizeof draws);
+    for (int i = 0; i <= GE_SCENE_MAX_CAMERAS; i++) {
+        draws[i].fbp = 0x04044000u; draws[i].triangles = 1;
+        draws[i].camera.view[0] = (float)(i % GE_SCENE_MAX_CAMERAS);
+    }
+    expect(ge_scene_classify(draws, GE_SCENE_MAX_CAMERAS + 1, 0x04044000u) == GE_SCENE_OK &&
+           draws[0].kind == GE_SCENE_WORLD, "the limit itself is allowed, and a known camera after it");
+}
+
 /* ---- The dump, read back ---- */
 
 static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
@@ -778,6 +974,79 @@ static void check_omissions(const char *dir) {
     o = ge_scene_dump_counts_for_test();
     expect(ge_scene_dump_state_for_test() == GE_SCENE_DUMP_DONE &&
            o.prim == 1 && o.bezier == 1 && o.spline == 2 && o.immediate == 2, "only the dump frame, before and after PRIM");
+}
+
+/* What one step prints on stderr. */
+static const char *printed(const char *dir, void (*step)(void)) {
+    static char text[4096];
+    char path[1024];
+    snprintf(path, sizeof path, "%s/printed.txt", dir);
+    text[0] = '\0';
+    fflush(stderr);
+    int saved = dup(2);
+    FILE *f = fopen(path, "wb");
+    if (!f || saved < 0) { expect(0, "stderr can be read back"); return text; }
+    dup2(fileno(f), 2);
+    step();
+    fflush(stderr);
+    dup2(saved, 2);
+    close(saved);
+    fclose(f);
+    if ((f = fopen(path, "rb")) != NULL) {
+        text[fread(text, 1, sizeof text - 1, f)] = '\0';
+        fclose(f);
+    }
+    remove(path);
+    return text;
+}
+
+static uint32_t s_frame;
+static void frame(uint32_t n) { ge_set_frame(s_frame = n); }
+static void next_frame(void) { frame(s_frame + 1); }
+
+/* The three ways a dump's frame ends, by what they print. The list has 4 PRIMs or none, 1 Bezier,
+ * 2 spline patches and 3 VAPs, so no number can stand for another. */
+static void omission_list(uint32_t grid, int prims) {
+    s_pc = LIST_MAIN;
+    W(0x12, VT_THROUGH); W(0x36, 0x0101);
+    for (int i = 0; i < 3; i++) { W(0x01, grid); W(i ? 0x06 : 0x05, 0x0404); }
+    for (int i = 0; i < 3; i++) W(0xF7, 0x700);
+    for (int i = 0; i < prims; i++) draw(3, 3);
+    W(0x0C, 0);
+}
+
+static void check_messages(const char *dir) {
+    const char *counts = "(omitted: 1 Bezier, 2 spline, 3 immediate vertices)", *text;
+    uint32_t grid = s_vtx;
+    for (int i = 0; i < 16; i++) vtx(i % 4, i / 4, 0);
+
+    frame(7); omission_list(grid, 4);
+    expect(probe_run("7", dir) == GE_SCENE_DUMP_WRITING, "frame 7 is written");
+    text = printed(dir, next_frame);
+    expect(strstr(text, "GESCENE: frame 7: 4 records -> ") && strstr(text, counts), "a whole frame's message");
+
+    frame(9);
+    expect(probe_run("9", dir) == GE_SCENE_DUMP_WRITING, "frame 9 is written");
+    text = printed(dir, ge_scene_dump_end_for_test);
+    expect(strstr(text, "its first 4 records are in ") && strstr(text, counts), "a cut-short frame's message");
+    ge_scene_set_consumer(collect, NULL);
+    ndraws = 0;
+    expect(ge_run_list(LIST_MAIN, 0) == 0, "another consumer's run reaches END");
+    ge_scene_set_consumer(NULL, NULL);
+    expect(ge_scene_dump_counts_for_test().bezier == 1, "another consumer's patches are not the dump's");
+
+    frame(10); omission_list(grid, 0);
+    expect(probe_run("10", dir) == GE_SCENE_DUMP_WAITING, "frame 10 has no PRIM");
+    text = printed(dir, next_frame);
+    expect(strstr(text, "frame 10 drew no PRIM") && strstr(text, counts), "the message of a frame without a PRIM");
+
+    frame(12);
+    expect(probe_run("11", dir) == GE_SCENE_DUMP_WAITING, "frame 11 is over");
+    GeSceneDumpCounts o = ge_scene_dump_counts_for_test();
+    expect(!o.bezier && !o.spline && !o.immediate, "a later frame's commands are not counted");
+    ge_scene_dump_rearm_for_test();
+    env_set("SR_GESCENE", NULL);
+    env_set("SR_GESCENE_DIR", NULL);
 }
 
 /* A v1 reader knows only the prefix, vertex stride and record_bytes. */
@@ -1338,7 +1607,10 @@ int main(int argc, char **argv) {
     check_fixed_function_plan();
 
     check_classes();
+    check_draw_rules();
+    check_class_rules();
     check_omissions(argv[1]);
+    check_messages(argv[1]);
     ge_set_gpu_hooks(NULL);
     if (s_failures) {
         fprintf(stderr, "ge_scene_selftest: %d failure(s)\n", s_failures);

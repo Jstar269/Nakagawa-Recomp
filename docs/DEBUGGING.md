@@ -1951,23 +1951,27 @@ alpha test, both write masks and fixed blend colours are in the original output 
 
 At the next frame the runtime prints `GESCENE: frame <n>: <k> records -> <path>` followed by the
 omitted Bezier and spline command counts and immediate vertex count (one per VAP). A frame with
-only those commands reports the counts with `GESCENE NOT_CAPTURED` and writes no file. It prints
-`GESCENE NOT_CAPTURED (...)` if the run ends first, by any exit, `SR_EXIT_AT_VBLANK` and the other
-debug stops included; a file already started then holds only part of the frame. It prints
+only those commands reports the counts with `GESCENE NOT_CAPTURED` and writes no file. It also prints
+`GESCENE NOT_CAPTURED (...)` if the run ends before the next frame, by any exit, `SR_EXIT_AT_VBLANK`
+and the other debug stops included; a file already started then holds only part of the frame. It prints
 `GESCENE CONFIG_FAIL (...)` for a frame number that is not plain digits or is above 4294967295, an
 `SR_GESCENE_DIR` too long for a path, or an unset or empty `SR_GESCENE_DIR`, and
 `GESCENE WRITE_FAIL (...)` if the file cannot be created (a folder that does not exist), written or
 closed. Off by default and host-side; with no dump, nothing the GE draws changes. The file holds
 decoded game geometry: like a VRAM dump, it is private evidence and never published.
 
-A consumer can collect `ge_scene_draw` snapshots until presentation and pass them in order to
-`ge_scene_classify` with the displayed address. These classes are hints. Other targets are helpers.
-Through draws, clears and constant-w projections on the display count as UI. Among the remaining
-draws the view, projection and viewport with the most scene triangles win. The first wins ties.
-Other cameras are helpers. A depth-free background before the scene is sky. A read-only stencil
-equality overlay is a sticker. Check `has_object` before using its reference. It reports a matching
-earlier scene write under the test mask, without checking pixel coverage. `GE_SCENE_NO_CAMERA`
-means no scene. More than 32 candidate cameras returns `GE_SCENE_CAMERA_LIMIT` with no classes.
+Code that registers a consumer with `ge_scene_set_consumer`, which ends the dump, can collect
+`ge_scene_draw` snapshots until presentation and pass them in order to `ge_scene_classify` with the
+displayed address. These classes are hints. Draws on other targets are helpers. Through draws, clears
+and constant-w projections on the display count as UI. Of the remaining draws, those that test depth
+and are no stencil overlay vote with their triangles for their camera: view, projection, viewport and
+screen offset. The camera with the most triangles wins, and the first wins ties. Draws with other
+cameras are helpers. The rest use the winning camera. Before the first draw that voted, a draw without
+a depth test is sky. After it, an overlay that tests the stencil for equality and can write neither
+stencil nor depth is a sticker. All others are the scene. Check `has_object` before using a sticker's
+reference. It reports a matching earlier scene write under the test mask, without checking pixel
+coverage or a clear in between. `GE_SCENE_NO_CAMERA` means no scene. More than 32 cameras with votes
+return `GE_SCENE_CAMERA_LIMIT` with no classes.
 
 #### Where `SR_EXIT_AT_VBLANK` actually stops
 

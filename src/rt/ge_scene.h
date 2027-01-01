@@ -63,7 +63,8 @@ typedef struct GeSceneRecord {
     uint32_t index_addr;       /* guest address of the first index; 0 without indices */
     uint32_t index_bytes;      /* bytes of indices the PRIM reads; 0 without indices */
     const GeState *ge;         /* the state the PRIM draws with; valid only during the callback */
-    uint32_t triangles;        /* before clipping, including triangles completed by type 7 */
+    uint32_t triangles;        /* before clipping; for type 7 those its vertices complete; 0 for
+                                * points, lines and sprites */
 } GeSceneRecord;
 
 /* Copy just the classification inputs during each callback. The caller owns the draws of one
@@ -89,8 +90,9 @@ typedef struct {
 typedef enum { GE_SCENE_OK, GE_SCENE_NO_CAMERA, GE_SCENE_CAMERA_LIMIT } GeSceneStatus;
 
 void ge_scene_draw(const GeSceneRecord *rec, GeSceneDraw *out);
-/* Two passes. The most world triangles win. Ties go to the first camera. NO_CAMERA leaves only UI and
- * helpers. CAMERA_LIMIT leaves every kind UNKNOWN, with no partial vote used. */
+/* Two passes. The camera whose depth-tested draws have the most triangles wins; a tie goes to the
+ * first camera. NO_CAMERA leaves only UI and helpers. CAMERA_LIMIT leaves every kind UNKNOWN, with
+ * no partial vote used. */
 GeSceneStatus ge_scene_classify(GeSceneDraw *draws, size_t count, uint32_t display_fbp);
 
 /* One vertex reference, after morphing and before skinning, read by ge.c's own readers. pos, nrm,
@@ -138,7 +140,7 @@ void ge_scene_dump_finish(void);
 enum {
     GE_SCENE_DUMP_IDLE,         /* SR_GESCENE not read yet, or not set */
     GE_SCENE_DUMP_CONFIG_FAIL,
-    GE_SCENE_DUMP_WAITING,      /* set; the frame has drawn nothing yet */
+    GE_SCENE_DUMP_WAITING,      /* set; no PRIM of the frame recorded yet */
     GE_SCENE_DUMP_WRITING,
     GE_SCENE_DUMP_DONE,
     GE_SCENE_DUMP_WRITE_FAIL,
@@ -189,9 +191,11 @@ void ge_scene_dump_rearm_for_test(void);
  *                 triangles. In stencil_test and atest the low three bytes are function, reference,
  *                 mask. In stencil_op they are stencil fail, depth fail, pass.
  *
- * The file header stays at 1. A v1 reader reads vertices at byte 1260 and advances by record_bytes.
- * With end = 1260 + 68 * count, record_bytes == end means the original v1 (extension unknown).
- * At least end + 28 bytes includes the extension at end. Reject shorter or partial records.
+ * The version in the file header stays 1. A v1 reader that takes the vertices at byte 1260 of each
+ * record and advances by record_bytes still works. One that expects the record to end with its
+ * vertices does not. With end = 1260 + 68 * count, record_bytes == end means the original v1
+ * (extension unknown). At least end + 28 bytes includes the extension at end. Reject shorter or
+ * partial records.
  */
 
 #ifdef __cplusplus

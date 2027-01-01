@@ -8189,9 +8189,9 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase, 
 /* ---- GE scene record (#1330, ge_scene.h) ----
  *
  * draw_prim hands each PRIM's record to the one registered consumer before the PRIM is drawn.
- * The pointer starts at ge_scene_probe, which reads SR_GESCENE once on the first draw and either
- * registers the dump or clears the pointer, so a run without SR_GESCENE pays one predicted branch
- * per PRIM from then on. */
+ * The pointer starts at ge_scene_probe, which reads SR_GESCENE once, at the first PRIM, patch or
+ * VAP, and either registers the dump or clears the pointer, so a run without SR_GESCENE pays one
+ * predicted branch for each of these commands from then on. */
 static void ge_scene_probe(const GeSceneRecord *rec, void *user);
 static GeSceneConsumer s_scene_fn = ge_scene_probe;
 static void *s_scene_user;
@@ -8261,27 +8261,29 @@ int ge_scene_project_for_test(const GeSceneRecord *rec, uint32_t i, GeVtx *out) 
 void ge_scene_draw(const GeSceneRecord *rec, GeSceneDraw *out) {
     const GeState *g = rec->ge;
     GeSceneCamera *c = &out->camera;
-    memcpy(c->view, g->view, sizeof c->view);
-    memcpy(c->proj, g->proj, sizeof c->proj);
+    /* Cameras are compared by their bytes. Adding 0 turns a -0 into 0. */
+    for (int i = 0; i < 12; i++) c->view[i] = g->view[i] + 0.0f;
+    for (int i = 0; i < 16; i++) c->proj[i] = g->proj[i] + 0.0f;
     memcpy(c->viewport, g->viewport_raw, sizeof c->viewport);
     c->offsetx = g->offsetx;
     c->offsety = g->offsety;
     out->fbp = ge_fb_addr_of(g);
     out->triangles = rec->triangles;
-    /* Flat here means constant clip w. These are presentation hints, not GE state. */
+    /* Flat: through mode, a clear, or a projection with constant clip w. Hints, not GE state. */
     out->flat = rec->through || g->clear || (!g->proj[3] && !g->proj[7] && !g->proj[11]);
-    out->background = !g->ztest_enable && g->zwrite_disable;
+    out->background = !g->ztest_enable;     /* without the test the GE writes no depth either */
     out->stencil_ref = (uint8_t)(g->stencil_test >> 8);
     out->stencil_mask = (uint8_t)(g->stencil_test >> 16);
-    /* The target stores one, four or eight stencil bits. Keep the original reference too. */
+    /* The target stores no, one, four or eight stencil bits. Keep the original reference too. */
     int fmt = g->fbfmt & 3;
     int stencil = g->stencil_enable && fmt;
     out->stored_ref = fmt == 1 ? (out->stencil_ref >> 7) * 255 :
                       fmt == 2 ? (out->stencil_ref >> 4) * 17 : out->stencil_ref;
-    int pass = (g->stencil_op >> 16) & 7;
+    int fail = g->stencil_op & 7, depth_fail = (g->stencil_op >> 8) & 7, pass = (g->stencil_op >> 16) & 7;
     out->writes_ref = stencil && (g->stencil_test & 7) && pass == 2 && !g->mask_alpha;  /* REPLACE */
-    out->tests_ref = stencil && (g->stencil_test & 7) == 2 && out->stencil_mask &&
-                     !pass && (!g->ztest_enable || g->zwrite_disable);  /* EQUAL, KEEP */
+    /* EQUAL, every operation the draw can reach is KEEP, and no depth is written. */
+    out->tests_ref = stencil && (g->stencil_test & 7) == 2 && out->stencil_mask && !fail && !pass &&
+                     (!g->ztest_enable || (g->zwrite_disable && !depth_fail));
     out->kind = GE_SCENE_UNKNOWN;
     out->has_object = 0;
 }
@@ -8325,7 +8327,7 @@ GeSceneStatus ge_scene_classify(GeSceneDraw *draws, size_t count, uint32_t displ
         } else if (d->background && !world) d->kind = GE_SCENE_SKY;
         else {
             d->kind = GE_SCENE_WORLD;
-            world = 1;
+            if (d->triangles && !d->tests_ref) world = 1;   /* only a draw that voted starts the scene */
             if (d->writes_ref) refs[d->stored_ref] = 1;
         }
     }
