@@ -2294,8 +2294,8 @@ PENDING_HLE = (
     (334, "hle-loadexec-null", ("answer",)),
     (335, "hle-loadexec-size", ("answer",)),
 )
-for _number, _case, _cells in PENDING_HLE:
-    _register_campaign_probe(_case, f"PSP-HLE-{_number}", {"control": 0, **dict.fromkeys(_cells, 8)})
+for _number, _case, _answers in PENDING_HLE:
+    _register_campaign_probe(_case, f"PSP-HLE-{_number}", {"control": 0, **dict.fromkeys(_answers, 8)})
 
 # hle-mpeg-lifecycle (260, probe_hle_measure.c): #6094's sceMpegInit and sceMpegFinish. A row is SKIP
 # when the library was not linked or an earlier call did not return (that call's row is TIMEOUT).
