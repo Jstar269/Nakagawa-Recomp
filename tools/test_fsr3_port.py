@@ -405,7 +405,7 @@ class NoticeTests(unittest.TestCase):
                 self.assertIn("Copyright (C) 2026 Advanced Micro Devices, Inc.", text)
                 self.assertIn("Permission is hereby granted, free of charge, to any person obtaining a copy", text)
                 self.assertIn("THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND", text)
-                self.assertRegex(text, r"Modified by Nakagawa Recomp contributors, 2026-\d\d-\d\d: ")
+                self.assertRegex(text, r"Modified by Nakagawa Recomp contributors, \d{4}-\d\d-\d\d: ")
 
     def test_project_files_carry_no_amd_notice(self) -> None:
         for rel in self.PROJECT:
