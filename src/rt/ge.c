@@ -8280,11 +8280,12 @@ void ge_scene_draw(const GeSceneRecord *rec, GeSceneDraw *out) {
     int stencil = g->stencil_enable && fmt;
     out->stored_ref = fmt == 1 ? (out->stencil_ref >> 7) * 255 :
                       fmt == 2 ? (out->stencil_ref >> 4) * 17 : out->stencil_ref;
+    int bits = fmt == 1 ? 0x80 : fmt == 2 ? 0xF0 : 0xFF;     /* the mask's bits that reach them */
     int fail = g->stencil_op & 7, depth_fail = (g->stencil_op >> 8) & 7, pass = (g->stencil_op >> 16) & 7;
-    out->writes_ref = stencil && (g->stencil_test & 7) && pass == 2 && !g->mask_alpha;  /* REPLACE */
+    out->writes_ref = stencil && (g->stencil_test & 7) && pass == 2 && !(g->mask_alpha & bits);  /* REPLACE */
     /* EQUAL, and the draw can write neither stencil nor depth: the stencil is masked, or every
      * operation the draw can reach is KEEP. */
-    int keeps = (g->mask_alpha & 0xFF) == 0xFF || (!fail && !pass && (out->background || !depth_fail));
+    int keeps = (g->mask_alpha & bits) == bits || (!fail && !pass && (out->background || !depth_fail));
     out->tests_ref = stencil && (g->stencil_test & 7) == 2 && out->stencil_mask && keeps &&
                      (out->background || g->zwrite_disable);
     out->kind = GE_SCENE_UNKNOWN;
