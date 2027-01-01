@@ -18464,13 +18464,15 @@ class GeRamTargetProbeTests(unittest.TestCase):
     def test_it_restores_only_what_an_idle_ge_left(self) -> None:
         run = _c_function_bodies(_c_code(self.section))["rt_run"]
         self.assertLess(run.index("s_rt_save[i] = vram[i]"), run.index("rt_cells()"))
-        self.assertLess(run.index("rt_cells()"), run.index("if (!rt_idle())"))
-        self.assertLess(run.index("hle_need_restart("), run.index("vram[i] = s_rt_save[i]"))
+        self.assertLess(run.index("rt_cells()"), run.index("idle = rt_idle()"))
+        self.assertLess(run.index("hle_need_restart("), run.index("if (idle)"))
+        self.assertLess(run.index("if (idle)"), run.index("vram[i] = s_rt_save[i]"))
 
     @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
     def test_the_program_finds_the_pixels_wherever_they_land(self) -> None:
         """The program's own lists for a small stand-in GE that puts main-memory targets in main memory (0), in VRAM at the low
-        bits (1), nowhere (2), one guard too high (3), or never ends the first such list (4)."""
+        bits (1), nowhere (2) or one guard too high (3). The first such list never ends and the GE stays busy (4), or is idle after
+        the break with the pixels drawn (5) or not (6), or the list is refused (7); 8 is 5 for the first repeat of a measurement."""
         start = self.probe.index("static void gq_w(uint32_t cmd, uint32_t data)\n")
         helpers = self.probe[start:self.probe.index("static uint32_t s_gq_out[20];", start)]
         source = r"""
@@ -18487,6 +18489,7 @@ class GeRamTargetProbeTests(unittest.TestCase):
 #define GQ_STRIDE 256u
 #define GQ_FB 0x100000u
 #define GQ_N 256u
+#define GQ_WAIT_DEADLINE 2u
 #define GQ_WAIT_REJECTED 3u
 #define PSP_GE_LIST_DONE 0
 #define PSP_SMEM_Addr 2
@@ -18535,7 +18538,7 @@ static void *sceKernelGetBlockHeadAddr(SceUID uid) {
 static int sceKernelFreePartitionMemory(SceUID uid) { if (uid < 7) s_own[uid] = 0; return 0; }
 static void hle_step(const char *s) { (void)s; }
 static void hle_need_restart(const char *s) { printf("RESTART %s\n", s); }
-static const char *gq_status(void) { return "PASS"; }
+static const char *gq_status(void) { return s_gq_out[4] < 2u ? "PASS" : s_gq_out[4] == 2u ? "TIMEOUT" : "FAIL"; }
 static void hle_record(const char *name, const char *status, uint32_t result, const uint32_t *out, uint32_t n) {
     printf("%s %s %u %u", name, status, result, n);
     for (uint32_t i = 0; i < n; i++) printf(" %x", out[i]);
@@ -18599,9 +18602,10 @@ static void sprite(const uint32_t *r, const uint32_t *v) {
     }
 }
 static int gq_submit(const char *name) {
-    static uint32_t r[256];
-    (void)name;
+    static uint32_t r[256], watched, stopped;
+    const int late = s_mode == 8 && !strcmp(name, "see-draw-m098-565") && watched++ == 1u;
     if (s_gq_n >= GQ_LIST_WORDS || s_gq_v >= GQ_VTX_WORDS) s_bad++;
+    s_bad += stopped != 0u;         /* nothing is drawn after a list that stops the program */
     memset(s_gq_out, 0, sizeof(s_gq_out));
     s_gq_out[5] = s_gq_n;
     rt_warm();
@@ -18610,8 +18614,13 @@ static int gq_submit(const char *name) {
         r[cmd] = data;
         if (cmd == 0x04u) {
             if (data != (6u << 16 | 2u)) s_bad++;
-            if (s_mode == 4 && (r[0x9d] >> 16) >= 8u) { s_gq_pending = 1; s_gq_out[4] = 2; return 0; }
-            sprite(r, (uint32_t *)host_at((r[0x10] & 0xf0000u) << 8 | r[0x01]));
+            stopped = late || (s_mode >= 4 && s_mode < 8 && (r[0x9d] >> 16) >= 8u);
+            if (!stopped || late || s_mode == 5) sprite(r, (uint32_t *)host_at((r[0x10] & 0xf0000u) << 8 | r[0x01]));
+            if (stopped) {
+                s_gq_pending = s_mode == 4;
+                s_gq_out[4] = s_mode == 7 ? 3u : 2u;
+                return 0;
+            }
         }
         if (cmd == 0xeau) {
             const uint32_t size = data ? 4u : 2u, from = r[0xb2] | (r[0xb3] >> 16) << 24, to = r[0xb4] | (r[0xb5] >> 16) << 24;
@@ -18639,12 +18648,12 @@ int main(int argc, char **argv) {
             exe = Path(tmp) / "target.exe"
             subprocess.run(["gcc", "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-x", "c", "-",
                             "-o", exe], input=source, text=True, check=True)
-            for mode in range(5):
+            for mode in range(9):
                 done = subprocess.run([exe, str(mode)], capture_output=True, text=True, check=False)
                 self.assertEqual(done.returncode, 0, done.stdout[-600:])
                 lines = [line.split() for line in done.stdout.splitlines()]
                 runs.append({line[0]: line[1:] for line in lines})
-        ram, low, nowhere, guard, hangs = runs
+        ram, low, nowhere, guard, busy, drawn, blank, refused, repeat = runs
         spec, counts = CAMPAIGN_PROBE_CASES["ge-ram-target"]
         for rows in (ram, low):
             self.assertEqual(rows.pop("END"), ["1", "ffffffff", "0"])
@@ -18687,9 +18696,25 @@ int main(int argc, char **argv) {
             self.assertEqual(rows["vram-restore"], ["PASS", "0", "2", "0", "0"])
         self.assertIn("RESTART", nowhere)
         self.assertNotIn("RESTART", guard)
-        self.assertEqual(hangs["m098-first"][0], "TIMEOUT")
-        self.assertIn("RESTART", hangs)
-        self.assertEqual(hangs["vram-restore"][0], "FAIL")
+        # A list that doesn't end: a restart in every case. A GE that stays busy leaves VRAM and the counts alone.
+        self.assertEqual(busy["m098-first"][:2] + busy["m098-first"][3 + 6:], ["TIMEOUT", "4294967295"] + ["ffffffff"] * 28)
+        self.assertEqual(busy["vram-restore"], ["FAIL", "0", "2", "ffffffff", "ffffffff"])
+        # An idle one: what it drew is counted, VRAM is back, and nothing else is drawn.
+        self.assertEqual(drawn["m098-first"][:2] + drawn["m098-first"][3 + 18:3 + 20], ["TIMEOUT", "16", "9874000", "10"])
+        self.assertEqual(blank["m098-first"][:2] + blank["m098-first"][3 + 6:3 + 15], ["TIMEOUT", "0"] + ["0"] * 9)
+        self.assertEqual(refused["m098-first"][:2], ["FAIL", "0"])
+        for rows, why in ((busy, "fffffff5"), (drawn, "fffffff5"), (blank, "fffffff5"), (refused, "fffffff6"), (repeat, "fffffff5")):
+            self.assertEqual(rows["END"], ["0", why, "0"])
+            self.assertEqual("m098-565-clear" in rows, rows is repeat)
+            self.assertEqual("RESTART" in rows, rows is not refused)
+            if rows is not busy:
+                self.assertEqual(rows["vram-restore"], ["PASS", "0", "2", "0", "0"])
+        # A repeat has no record unless it stops the program; the first measurement's stands.
+        cell = "see-draw-m098-565"
+        self.assertEqual((repeat[cell][0], repeat[f"{cell}-again"][:2]), ("PASS", ["TIMEOUT", repeat[cell][1]]))
+        self.assertEqual(repeat[f"{cell}-times"][0], "FAIL")
+        self.assertNotIn("see-draw-m098-8888", repeat)
+        self.assertFalse([name for rows in (ram, low) for name in rows if "-again" in name])
 
 
 class GeTimeProbeTests(unittest.TestCase):

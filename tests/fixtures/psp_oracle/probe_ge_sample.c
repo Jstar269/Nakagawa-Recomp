@@ -11055,9 +11055,15 @@ static int mc_run(void)
  * is the first free one: if it differs, every address in the records moves with it. A `read-...-bare` cell that differs is an answer:
  * without TEXSYNC the order isn't fixed.
  *
- * Nothing more is drawn after a changed word outside the pictures, a control that fails, a list that doesn't end, or a list that
- * changed nothing anywhere: its pixels may have gone to memory that isn't ours, so then the PSP is to be restarted. `skipped`
- * says why: 0xfffffff1 nowhere, f2 outside, f3 control, f4 no memory. At the end VRAM is put back and the blocks are freed. */
+ * Nothing more is drawn after a changed word outside the pictures, a control that fails, a list that the GE refuses, a list that
+ * doesn't end, or a list that changed nothing anywhere. After the last two the pixels may have gone to memory that isn't ours: the
+ * program asks for a restart and refuses to unload, also when sceGeBreak made the GE idle again. `skipped` says why it stopped:
+ * 0xfffffff1 nowhere, f2 outside, f3 control, f4 no memory, f5 a list that doesn't end, f6 refused; 0xfffffffe the time is up;
+ * 0xffffffff the program was asked to stop. At the end VRAM is put back and the blocks are freed.
+ *
+ * A list that doesn't end has the status TIMEOUT. If the GE is idle after the break, the record counts what the list had changed by
+ * then. If the GE stays busy nothing is counted, and VRAM isn't put back: the result and words 6 to 33 are 0xffffffff, and there is
+ * no `-px`. The repeats of a `see` cell have no records, but one that stops the program has: `<cell>-again`, and its `-px`. */
 #ifndef RT_AT                        /* a host check maps them elsewhere */
 #define RT_AT(a) ((volatile uint32_t *)(uintptr_t)((a) | 0x40000000u))
 #define RT_CACHED(a) ((volatile uint32_t *)(uintptr_t)(a))
@@ -11076,7 +11082,7 @@ static int mc_run(void)
 #define RT_REPEATS 9u                 /* measurements of each time */
 
 enum { RT_CLEAR, RT_FLAT, RT_TEX, RT_BLEND, RT_OPS };
-enum { RT_NOWHERE = 1, RT_OUTSIDE, RT_CONTROL, RT_MEMORY };
+enum { RT_NOWHERE = 1, RT_OUTSIDE, RT_CONTROL, RT_MEMORY, RT_HANG, RT_REFUSED };
 
 static const char *const rt_target_name[RT_REGIONS] = {"vram", "m088", "m090", "m092", "m094", "m096", "m098"};
 static const uint32_t rt_space[RT_REGIONS] = {
@@ -11167,14 +11173,18 @@ static void rt_watch(int qid, uint32_t t0)
 static int rt_finish(int ran, uint32_t want, uint32_t control)
 {
     static uint32_t out[RT_WORDS];
-    static char name[48];
+    static char name[56];
     uint32_t *const px = s_gq_row;
+    const int idle = rt_idle(), hang = s_gq_out[4] == GQ_WAIT_DEADLINE || !idle;
     uint32_t total = 0, stray = 0, runs = 0, sum = 2166136261u, last = 0;
     memset(out, 0, sizeof(out));
     memset(s_gq_row, 0, sizeof(s_gq_row));
     memcpy(out, s_gq_out, 6u * sizeof(uint32_t));
-    if (!ran || !rt_idle()) {
-        if (!s_rt_quiet) hle_record(s_rt_name, s_gq_pending ? "TIMEOUT" : gq_status(), 0, out, RT_WORDS);
+    if (!idle) {                            /* it may still draw: nothing is counted or touched */
+        s_rt_why = RT_HANG;
+        memset(out + 6, 0xff, (RT_WORDS - 6u) * sizeof(uint32_t));
+        snprintf(name, sizeof(name), "%s%s", s_rt_name, s_rt_quiet ? "-again" : "");
+        hle_record(name, "TIMEOUT", UINT32_MAX, out, RT_WORDS);
         return 0;
     }
     for (uint32_t r = 0; r < RT_REGIONS; r++) {
@@ -11203,12 +11213,14 @@ static int rt_finish(int ran, uint32_t want, uint32_t control)
     /* out[17] stays 0: it keeps the runs on even words */
     const int wrong = control != 0u && (total != control || out[18] != want || stray != 0u);
     s_rt_sum[0] = total; s_rt_sum[1] = sum;
-    if (!s_rt_quiet) {
-        hle_record(s_rt_name, wrong ? "FAIL" : gq_status(), total, out, RT_WORDS);
-        snprintf(name, sizeof(name), "%s-px", s_rt_name);
+    s_rt_why = hang ? RT_HANG : !ran ? RT_REFUSED : total == 0u ? RT_NOWHERE : stray != 0u ? RT_OUTSIDE : wrong ? RT_CONTROL : 0u;
+    if (!s_rt_quiet || s_rt_why != 0u) {
+        const char *const again = s_rt_quiet ? "-again" : "";
+        snprintf(name, sizeof(name), "%s%s", s_rt_name, again);
+        hle_record(name, hang ? "TIMEOUT" : wrong ? "FAIL" : gq_status(), total, out, RT_WORDS);
+        snprintf(name, sizeof(name), "%s%s-px", s_rt_name, again);
         hle_record(name, "PASS", total < 64u ? total : 64u, px, 64);
     }
-    s_rt_why = total == 0u ? RT_NOWHERE : stray != 0u ? RT_OUTSIDE : wrong ? RT_CONTROL : 0u;
     return s_rt_why == 0u;
 }
 
@@ -11557,16 +11569,16 @@ static int rt_run(void)
     const int go_on = rt_cells();
     if (s_rt_why != 0u) s_gq_stop = 0xfffffff0u + s_rt_why;
     uint32_t back[2] = {UINT32_MAX, UINT32_MAX};
-    if (!rt_idle()) {
-        hle_need_restart(HLE_STEP_LINE("restart-needed"));      /* the GE may still draw: nothing is touched */
-    } else {
+    const int idle = rt_idle();
+    /* Also when the break made the GE idle: where the pixels went isn't known for certain. */
+    if (!idle || s_rt_why == RT_HANG || s_rt_why == RT_NOWHERE) hle_need_restart(HLE_STEP_LINE("restart-needed"));
+    if (idle) {                             /* or the GE may still draw: nothing is touched */
         hle_step("vram-restore");
         back[0] = 0;
         for (uint32_t i = 0; i < words; i++) vram[i] = s_rt_save[i];
         __asm__ volatile("sync" ::: "memory");
         for (uint32_t i = 0; i < words; i++) back[0] += vram[i] != s_rt_save[i];
         back[1] = rt_free(0);
-        if (s_rt_why == RT_NOWHERE) hle_need_restart(HLE_STEP_LINE("restart-needed"));
     }
     hle_record("vram-restore", back[0] == 0u && back[1] == 0u ? "PASS" : "FAIL", 0, back, 2);
     return go_on;

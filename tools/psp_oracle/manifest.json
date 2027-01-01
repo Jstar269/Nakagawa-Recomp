@@ -5293,7 +5293,7 @@
         ],
         "invariant": "#3286. Record every word of VRAM and of six owned blocks of main memory that changes when a picture's or a depth buffer's address is in main memory, when the CPU sees the change, cached and uncached, and what the GE reads there as a texture. The same drawings into VRAM and block transfers into the blocks are the control.",
         "issues": [3286],
-        "risk": "Keep the owner at home for the first run. Game context only. No scanout, bounded lists, all 2 MiB of VRAM saved and restored. The program owns the address, the address without bit 23 and without bit 24, each with guards. The first drawing has 16 pixels. It stops at the first changed word outside a picture and when a list changes nothing anywhere; then it also refuses to unload.",
+        "risk": "Keep the owner at home for the first run. Game context only. No scanout, bounded lists, all 2 MiB of VRAM saved and restored. The program owns the address, the address without bit 23 and without bit 24, each with guards. The first drawing has 16 pixels. It stops at the first changed word outside a picture, when a list is refused, and when a list changes nothing anywhere or doesn't end; after the last two it also refuses to unload, even if the GE is idle again after the break.",
         "reset": "one PRX launch; PSPLink soft reset before the next launch"
       },
       {
