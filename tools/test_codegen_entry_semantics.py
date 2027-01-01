@@ -23,7 +23,7 @@ import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
-from typing import ClassVar
+from typing import Any, ClassVar
 import unittest
 import unittest.mock
 
@@ -1536,20 +1536,35 @@ class SpExitWalkFanOutTests(unittest.TestCase):
 
     def test_tail_exits_share_the_backward_walk(self):
         """#3462: the search for the writes that a TAIL transfer can follow (docs/ARCHITECTURE.md,
-        Coming back to a frame) reads each word's predecessors once. It read those of every word
-        found so far in each round: 12,601,862 for the 6,150 words of the larger body here."""
+        Coming back to a frame) looks up each word's predecessors once. It looked up those of every
+        word found so far in each round: 12,601,862 for the 6,150 words of the larger body here. The
+        lookups are counted in the mapping itself, whoever makes them."""
+        class Counted(dict[int, set[int]]):
+            lookups = 0
+
+            def get(self, *args: Any) -> Any:
+                Counted.lookups += 1
+                return super().get(*args)
+
+            def __getitem__(self, key: int) -> set[int]:
+                Counted.lookups += 1
+                return super().__getitem__(key)
+
+        search = codegen._words_leading_to
         for size in (512, 4096):
-            with self.subTest(size=size):
+            with self.subTest(size=size), unittest.mock.patch.object(
+                    codegen, "_words_leading_to",
+                    lambda words, follows: search(words, Counted(follows))):
                 elf, insns, labels = _walk_flow(self._shared_tail_exits(size))
                 notes = codegen._SpNotes()
-                work: dict[str, int] = {}
+                Counted.lookups = 0
                 _, exits, _, _ = codegen._sp_walk_pass(
-                    elf, _WALK_BASE, insns, labels, _walk_span(elf), ({}, {}), work, notes,
+                    elf, _WALK_BASE, insns, labels, _walk_span(elf), ({}, {}), None, notes,
                     exact=True)
                 self.assertEqual(len(exits), size // 8 + 1)
                 self.assertEqual(notes.again, {_WALK_BASE + 4})
-                self.assertGreaterEqual(work["backward"], size, work)
-                self.assertLessEqual(work["backward"], len(insns), work)
+                self.assertGreaterEqual(Counted.lookups, size)
+                self.assertLessEqual(Counted.lookups, len(insns))
 
     def test_the_walk_gives_the_stock_verdicts(self):
         rng = random.Random(20261112)

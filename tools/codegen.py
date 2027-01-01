@@ -2113,6 +2113,17 @@ def _sp_notes(elf, start, insns, labels, ranges, known=None, foreign=frozenset()
     return notes
 
 
+def _words_leading_to(words: set[int], follows: dict[int, set[int]]) -> set[int]:
+    """`words` and every word from which a path leads to one of them, `follows` being the words each
+    word follows. A round looks only at the words that the round before added, so a word is looked up
+    once (#3462)."""
+    found, added = set(words), set(words)
+    while added:
+        added = {word for at in added for word in follows.get(at, ())} - found
+        found |= added
+    return found
+
+
 def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
                   mixed=frozenset(), *, exact=False, edges=None):
     """One pass of _sp_exit_walk: its three sets, and the GPR values known before each word
@@ -2293,15 +2304,8 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
             if not (linked_branch and ends_straight_line(elf, addr, w, ranges)):
                 run_on(addr, 8, *((regs, slots) if is_likely(w) else after))
     if again:
-        # Every word from which a path leads to one of hands_on. A round looks only at the words the
-        # round before added, so each word's predecessors are read once ("backward" counts them).
-        frontier = hands_on
-        counts["backward"] = 0
-        while frontier:
-            counts["backward"] += len(frontier)
-            frontier = {word for at in frontier for word in follows.get(at, ())} - hands_on
-            hands_on |= frontier
-        notes.again.update(addr for addr, word in again.items() if word in hands_on)
+        leads_on = _words_leading_to(hands_on, follows)
+        notes.again.update(addr for addr, word in again.items() if word in leads_on)
     if exact:
         notes.later = bool(again) or jumps_away and bool(labels) and any(
             _sets_sp(read32(elf, addr)) for addr in insns)
