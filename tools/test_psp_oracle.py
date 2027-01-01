@@ -22913,7 +22913,7 @@ int main(int argc, char **argv)
 
     def test_teardown_deletes_what_the_run_holds(self) -> None:
         teardown = self._function("static int hle_pdp_teardown_thread(")
-        guarded = re.findall(r"if \((clear && )?(s_pdp_\w+)(?: > 0| >= 0)?\) \{\n"
+        guarded = re.findall(r"if \((clear && )?(s_pdp_\w+)(?: > 0| >= 0| && !s_hle_restart_needed)?\) \{\n"
                              r"\s+hle_step\(\"[a-z-]+\"\);\n"
                              r"\s+w\[(\d)\] = \(uint32_t\)(\w+)\(.*\n"
                              r"\s+if \((\(int\))?w\[(\d)\] (?:== 0u|>= 0)\) \{\n"
