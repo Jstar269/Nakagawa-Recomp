@@ -52,10 +52,10 @@ Semantic handler census: **827** handlers across **34** API families, covering *
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 18 | 29 |
-| `partial` | 789 | 816 |
+| `partial` | 790 | 817 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 5 | 7 |
-| `unreviewed` | 14 | 15 |
+| `unreviewed` | 13 | 14 |
 
 | API Family | Complete | Partial | Compatibility | Controlled Unsupported | Unreviewed | Total Handlers | NID Registrations |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -77,7 +77,7 @@ Semantic handler census: **827** handlers across **34** API families, covering *
 | `sceKernel` | 3 | 204 | 0 | 0 | 6 | 213 | 235 |
 | `sceMp3` | 0 | 22 | 0 | 0 | 0 | 22 | 22 |
 | `sceMp4` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
-| `sceMpeg` | 0 | 33 | 0 | 2 | 5 | 40 | 40 |
+| `sceMpeg` | 0 | 34 | 0 | 2 | 4 | 40 | 40 |
 | `sceMpegbase` | 0 | 6 | 0 | 0 | 0 | 6 | 6 |
 | `sceNet` | 0 | 98 | 0 | 0 | 0 | 98 | 98 |
 | `sceNp` | 0 | 4 | 0 | 0 | 0 | 4 | 4 |
@@ -93,7 +93,7 @@ Semantic handler census: **827** handlers across **34** API families, covering *
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 2 | 0 | 0 | 0 | 2 | 3 |
-| **Total** | **18** | **789** | **1** | **5** | **14** | **827** | **868** |
+| **Total** | **18** | **790** | **1** | **5** | **13** | **827** | **868** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -2364,6 +2364,12 @@ Semantic handler census: **827** handlers across **34** API families, covering *
 - **`h_MpegAvcDecodeDetail`** (`sceMpeg`): `sceMpegAvcDecodeDetail` (0x0f6c18d7)
   - Limitation: the 13 words MEASURED on a PSP-3000 (PSP-MPEG-001): word 0 is 0, words 2 and 3 the header's frame width and height, words 4-7 zero, word 8 the last decode's frame status; word 1 is written as the pictures decoded, which the PSP's is not (0 after 240 pictures), and words 9-12 as 0, one of which holds an unidentified pointer on the PSP (#302)
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_avc_decode_detail
+- **`h_MpegAvcDecodeFlush`** (`sceMpeg`): `sceMpegAvcDecodeFlush` (0x4571cc64)
+  - Limitation: drops the picture that sceMpegAvcDecode owes, and the next decode gives none again, as measured. Not measured: a movie with B pictures, a flush with nothing owed, and a flush between two sceMpegAvcDecodeYCbCr calls. The ring and the sound stay as they are. An unknown handle answers PPSSPP's -1.
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-MPEG-REST-001: mr-decoder-flush, mr-direct-stop)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-323: flush)
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_direct_after_stop_and_flush
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_avc_decode_picture_held_back
 - **`h_MpegAvcDecodeMode`** (`sceMpeg`): `sceMpegAvcDecodeMode` (0xa11c7026)
   - Limitation: pixel modes 0 to 3 are stored; the first word of the record is not used, and the refusals are not measured
   - Evidence: PSPAutotests tests/video/pmf/pmf.expected (e37443a6, recorded on a PSP): 0 for a valid mode

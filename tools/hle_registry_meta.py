@@ -2595,6 +2595,16 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "hands over one held picture with status 1 (PSP-MPEG-YCBCR-001, boot 416). With none ready the status is 0. A host decoder may still need more input. An unusable address answers PPSSPP's -1.",
     },
+    "h_MpegAvcDecodeFlush": {
+        "status": "partial",
+        "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-MPEG-REST-001: mr-decoder-flush, mr-direct-stop)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-323: flush)",
+            "tests/native/psmf_media_selftest.c:test_mpeg_direct_after_stop_and_flush",
+            "tests/native/psmf_media_selftest.c:test_mpeg_avc_decode_picture_held_back",
+        ],
+        "limitation": "drops the picture that sceMpegAvcDecode owes, and the next decode gives none again, as measured. Not measured: a movie with B pictures, a flush with nothing owed, and a flush between two sceMpegAvcDecodeYCbCr calls. The ring and the sound stay as they are. An unknown handle answers PPSSPP's -1.",
+    },
     "h_MpegRingbufferQueryMemSize": {
         "status": "partial",
         "evidence": [
@@ -7006,8 +7016,7 @@ UNREVIEWED_REASONS: dict[str, str] = {
     "h_LoadExec": "the refusals and what the next program receives need a PSP measurement",
     "h_LoadModuleByID": "the descriptor load has a synthetic NID test in test_runtime_placed_modules but still needs a PSP recording",
     "h_ModuleLogPrint": "one game's own log call, not a PSP function; #5787 checked it against that game, and its status as a stand-in for one title is still to be decided",
-    "h_MpegAvcDecode": "the first call gives no picture and Stop the last one: after a YCbCr stop (PSP-MPEG-YCBCR-001, boot 416) and in a fresh movie (pspautotests c7536502 mpeg/decodeend). The same after a reopen, a DecodeStop or a flush is not measured. A host decoder may take longer. Other waits and errors need PSP checks.",
-    "h_MpegAvcDecodeFlush": "only its 0 is recorded; what the decoder drops needs a PSP measurement",
+    "h_MpegAvcDecode": "the first call gives no picture and Stop the last one: after a YCbCr stop (PSP-MPEG-YCBCR-001, boot 416) and in a fresh movie (pspautotests c7536502 mpeg/decodeend). The same after a DecodeStop that gave its picture and after a DecodeFlush with a picture owed (PSP-HLE-323, boot 538). A feed that ran out and goes on, and a flush with nothing owed, are not measured. A host decoder may take longer. Other waits and errors need PSP checks.",
     "h_MpegFlushAllStream": "only its 0 is recorded (PSPAutotests tests/video/pmf_simple/pmf_simple.expected); what happens to the ring and the open unit needs a PSP measurement",
     "h_MpegFlushStream": "answers 0 and flushes nothing; what the PSP drops needs a PSP measurement",
     "h_MpegUnRegistStream": "no recording prints its result, and an unknown handle needs a PSP measurement",

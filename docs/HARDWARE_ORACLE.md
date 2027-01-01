@@ -2222,7 +2222,8 @@ One console is one data point; see §11. Nothing here closes issue #70
     buffer onto itself answers 0 and changes nothing. `sceMpegAvcCsc` of a buffer whose two words are 0 answers
     `0x800001FE` and writes nothing.
   - **`sceMpegAvcDecodeFlush`** answers 0 and drops the picture that the decoder still holds: the
-    `sceMpegAvcDecodeStop` after it reports 0 pictures, where a stop without the flush reports 1.
+    `sceMpegAvcDecodeStop` after it reports 0 pictures, where a stop without the flush reports 1. What the next
+    decodes give is in [PSP-HLE-323](#psp-hle-323-capture-2027-01-01).
   - **`sceMpegAvcDecode` into 5650, 5551 and 4444** answers 0 and writes 480 x 272 pixels of two bytes in plain rows
     of 512.
 
@@ -7727,6 +7728,27 @@ the decode time at byte 8 (high word first for both), and the picture's byte cou
 read only the low word of the presentation time and the byte count. The runtime still finds picture boundaries without a size
 table. The playback clock fills gaps between stamps. After the YCbCr stop, two direct calls give no picture and then picture 3.
 The direct stop gives picture 4 in the test. The PSP row records only the count. A host decoder can take longer.
+
+### PSP-HLE-323 capture 2027-01-01
+
+Case 323 (`hle-mpeg-restart`, #6301), PSP-3000, firmware 6.61, game context, boot 538, commit `4ebb4b875886`: 5 records and the done
+record, all `PASS`, acceptance-eligible. The program comes with #6435. It plays the movie of `hle-mpeg-ycbcr`, whose pictures have a
+checksum each, with `sceMpegAvcDecode` into a buffer filled with `0x5A`. Every picture is a key picture, and the program decodes
+each unit right after it takes it.
+
+| Row | Before it | First decode | Second decode | Checksum |
+| --- | --- | --- | --- | --- |
+| `first` | a new handle | 0, no picture, buffer untouched | picture 0 | `0xB9D9CA63` |
+| `reopen` | everything closed, `sceMpegInit` and a new handle | the same | picture 0 | `0xB9D9CA63` |
+| `stop` | `sceMpegAvcDecodeStop`, which reported 1 picture | the same | picture 2 | `0x0F263136` |
+| `flush` | `sceMpegAvcDecodeFlush`, with picture 3 owed | the same | picture 4 | `0xF888D483` |
+
+So the decoder starts over after each of the three, and a flush drops the picture that was owed: picture 3 never came. The runtime gave
+picture 3 in the first decode after the flush until this run. The media self-test now makes these calls in the same order.
+
+**Not asked:** a movie with B pictures; a flush with no picture owed; a flush with a unit taken and not decoded yet; a flush between two
+`sceMpegAvcDecodeYCbCr` calls; `sceMpegAvcDecodeStop` straight after the flush (`mr-direct-stop` in `hle-mpeg-rest` has that one); the
+sound; another console. The checksum of the picture that the stop gave was not recorded.
 
 ### PSP-MEMEDGE-001 capture 2026-11-02
 

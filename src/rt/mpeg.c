@@ -194,6 +194,7 @@ typedef struct {
     int h264Units;               /* access units handed out for decoding */
     int h264Pictureless;         /* units handed out, not in h264Units, that no picture comes of
                                   * (sr_h264_taken_unit_has_picture) and no decode call has had yet */
+    int h264Undecoded;           /* units in h264Units that no decode call has had yet */
     int h264Again;               /* units handed out again to decode out what the decoder holds; no decode call has
                                   * had them yet */
     int feedKeepsHeld;           /* the stream ended in a unit that was cut off, and the decoder is not asked for what
@@ -943,11 +944,18 @@ static void mpeg_pictures_report_all(const char *reason) {
 static void mpeg_units_write_off(Mpeg *ctx) {
     if (ctx->h264Units > ctx->h264Frames) ctx->unitsNoPicture += ctx->h264Units - ctx->h264Frames;
     ctx->h264Units = ctx->h264Frames;
-    ctx->directLag = 0;
+    ctx->directLag = ctx->h264Undecoded = 0;
     ctx->ycbcrStale = 0;
     ctx->unitPtsCount = 0;
 }
 #endif
+
+/* A decode call took the unit the game got last. One that is handed out again is no new one, unless the game
+ * never decoded the first. */
+static void mpeg_unit_decoded(Mpeg *ctx) {
+    if (!ctx->h264Again) ctx->videoPts += videoTimestampStep;
+    if (!ctx->h264Pictureless && ctx->h264Undecoded) ctx->h264Undecoded--;
+}
 
 uint32_t mpeg_delete(uint32_t mpegAddr) {
     Mpeg *ctx = mpeg_find(mpegAddr);
@@ -1475,8 +1483,8 @@ static int mpeg_more_pictures(const Mpeg *ctx) {
 #ifdef SR_MPEG_HOST_DECODER
 static void ycbcr_scratch_target(SrH264FrameTarget *target);
 
-/* The next picture for a direct call. The pictures of units taken before a sceMpegAvcDecodeStopYCbCr come out of
- * the host decoder first, and the guest no longer gets them (ycbcr_drop_held). */
+/* The next picture for a direct call. The pictures of units decoded before a sceMpegAvcDecodeStopYCbCr or a
+ * sceMpegAvcDecodeFlush come out of the host decoder first, and the guest no longer gets them (ycbcr_drop_held). */
 static int mpeg_direct_picture(Mpeg *ctx, int eos, const SrH264FrameTarget *target, SrH264FrameInfo *info) {
     while (ctx->ycbcrStale > 0) {
         SrH264FrameTarget scratch;
@@ -1578,8 +1586,12 @@ uint32_t mpeg_get_avc_au(uint32_t mpegAddr, uint32_t sid, uint32_t auAddr, uint3
         if (r > 0) {
             auSize = sr_h264_taken_unit_size(ctx->h264, &auDts);
             int fresh = sr_h264_taken_unit_has_picture(ctx->h264);
-            if (fresh) ctx->h264Units++;
-            else ctx->h264Pictureless++;
+            if (fresh) {
+                ctx->h264Units++;
+                ctx->h264Undecoded++;
+            } else {
+                ctx->h264Pictureless++;
+            }
             /* Only a real unit advances the clock. Interpolate missing times for playback
              * alone (PSP-MPEG-YCBCR-001, boot 416). */
             mpeg_audio_follow_video(ctx, auPts);
@@ -1770,7 +1782,7 @@ uint32_t mpeg_avc_decode(uint32_t mpegAddr, uint32_t auAddr, uint32_t frameWidth
         MEM_W32(initAddr, 0u);
         return h264_backend_error("sceMpegAvcDecode");
     }
-    if (!ctx->h264Again) ctx->videoPts += videoTimestampStep;
+    mpeg_unit_decoded(ctx);
     int gotFrame = 0;
     int64_t picPts = -1;
 #ifdef SR_MPEG_HOST_DECODER
@@ -1787,8 +1799,10 @@ uint32_t mpeg_avc_decode(uint32_t mpegAddr, uint32_t auAddr, uint32_t frameWidth
         /* The first direct call has no picture, even when the host already has one ready, and Stop gives the one
          * that is left. MEASURED after StopYCbCr (PSP-MPEG-YCBCR-001, boot 416) and for a fresh context (a public
          * recording, pspautotests c7536502 tests/video/mpeg/decodeend.expected: 190 units, 189 pictures, the
-         * first at unit 1). After a reopen, a DecodeStop or a flush with nothing owed the same rule is this
-         * model's choice, not a measurement. */
+         * first at unit 1). MEASURED too after a DecodeStop that gave its picture and after a flush with a
+         * picture owed (PSP-HLE-323, boot 538): the first call answers 0 and leaves the buffer alone. After a feed
+         * that opened again (mpeg_feed_reopen) or a flush with nothing owed the same rule is this model's
+         * choice, not a measurement. */
         const int owed = ctx->h264Units - ctx->h264Frames - ctx->ycbcrStale;
         if (!ctx->directLag && !ctx->h264Again && !ctx->h264Pictureless && owed > 0 &&
             (!eos || (owed == 1 && !sr_h264_drain_requested(ctx->h264)))) {
@@ -1979,14 +1993,17 @@ static void ycbcr_au_push(Mpeg *ctx, int64_t pts) {
     ctx->ycbcrAuCount++;
 }
 
-/* UNMEASURED MODEL (#279, #286): after sceMpegAvcDecodeStopYCbCr or sceMpegAvcDecodeFlush the
- * decoder holds no picture of an access unit taken before the call, so the next
- * sceMpegAvcDecodeYCbCr is a first call after the decoder starts: 0 with init 0 (PSP-MPEG-001
- * measured that for a fresh decoder), and the picture after it is the first unit taken after the
- * call.  A host decoder can still hold pictures of earlier units (Media Foundation keeps one until
+/* After sceMpegAvcDecodeStopYCbCr or sceMpegAvcDecodeFlush the decoder holds no picture of an
+ * access unit decoded before the call.  MEASURED for a flush between two sceMpegAvcDecode calls
+ * (PSP-HLE-323, boot 538: picture 3 was owed and never came) and for a flush before
+ * sceMpegAvcDecodeStop, which then has none to give (PSP-MPEG-REST-001, boot 486).
+ * UNMEASURED MODEL (#279, #286) for sceMpegAvcDecodeYCbCr: the next one is a first call after the
+ * decoder starts: 0 with init 0 (PSP-MPEG-001 measured that for a fresh decoder), and the picture
+ * after it is the first unit taken after the call.  A host decoder can still hold pictures of earlier units (Media Foundation keeps one until
  * more input arrives): those are counted here and dropped as they come, with their times.  The
- * model uses only the guest's own calls.  What a PSP does after a stop or a flush in mid-stream is
- * not measured: a probe needs a game-context AV load on the PSP. */
+ * model uses only the guest's own calls.  What a PSP does when a sceMpegAvcDecodeYCbCr follows a
+ * stop or a flush in mid-stream is not measured, nor is either call in a movie with B pictures:
+ * there the pictures dropped are the next ones in the order they are shown. */
 static void ycbcr_carry_drop(Mpeg *ctx);
 
 #ifdef SR_MPEG_HOST_DECODER   /* the guard of its callers */
@@ -2444,7 +2461,7 @@ uint32_t mpeg_avc_decode_ycbcr(uint32_t mpegAddr, uint32_t auAddr, uint32_t bufP
         MEM_W32(initAddr, 0u);
         return h264_backend_error("sceMpegAvcDecodeYCbCr");
     }
-    if (!ctx->h264Again) ctx->videoPts += videoTimestampStep;
+    mpeg_unit_decoded(ctx);
     ctx->ycbcrLag = MPEG_YCBCR_DECODE_LAG;
     if (ctx->h264Pictureless) {
         ctx->h264Pictureless--;
@@ -2963,14 +2980,15 @@ uint32_t mpeg_atrac_decode(uint32_t mpegAddr, uint32_t auAddr, uint32_t bufferAd
  * owes for an access unit the game took, with status 1; with none owed the status is 0 and no
  * buffer is written (#5854).
  * Measured with no picture (PSP-MPEG-001) and with one (PSP-MPEG-YCBCR-001, boot 416,
- * yc-direct-stop). The original handover is JPCSP-derived (jpcsp/jpcsp
- * 00ac4d6daedd89c0492093ae83fb0d3d819af414, src/jpcsp/HLE/modules/sceMpeg.java,
+ * yc-direct-stop), and with none after a flush (PSP-MPEG-REST-001, mr-direct-stop). The original
+ * handover is JPCSP-derived (jpcsp/jpcsp 00ac4d6daedd89c0492093ae83fb0d3d819af414, src/jpcsp/HLE/modules/sceMpeg.java,
  * sceMpegAvcDecodeStop): the status is the number of pictures and the argument holds the address of
  * the buffer's address, as in sceMpegAvcDecode.  sceMpegAvcDecodeStopYCbCr was measured to do both.
  * One picture is handed over in a call: a second destination is not modeled.
  * As in sceMpegAvcDecodeStopYCbCr the decoder is drained only once the whole stream was fed.  A
  * context on the YCbCr path (ycbcrLag) keeps its held picture for its own calls, and one that
- * sceMpegAvcDecodeStopYCbCr dropped is owed to nobody.
+ * sceMpegAvcDecodeStopYCbCr or sceMpegAvcDecodeFlush dropped is owed to nobody, nor is the picture
+ * of a unit that no decode call has had.
  * An unusable buffer or status address, then a handle no context has, is refused with -1 and
  * nothing is written (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b,
  * Core/HLE/sceMpeg.cpp, sceMpegAvcDecodeStop; PPSSPP-derived, not PSP-measured).  With a picture
@@ -2984,7 +3002,8 @@ uint32_t mpeg_avc_decode_stop(uint32_t mpegAddr, uint32_t frameWidth, uint32_t b
     if (!ctx) return (uint32_t)-1;
     MEM_W32(statusAddr, 0);
 #ifdef SR_MPEG_HOST_DECODER
-    if (!ctx->h264Init || ctx->h264 < 0 || ctx->ycbcrLag || ctx->h264Frames + ctx->ycbcrStale >= ctx->h264Units) return 0;
+    if (!ctx->h264Init || ctx->h264 < 0 || ctx->ycbcrLag ||
+        ctx->h264Frames + ctx->ycbcrStale + ctx->h264Undecoded >= ctx->h264Units) return 0;
     uint32_t width, height;
     if (!video_geometry(ctx, frameWidth, &width, &height))
         return mpeg_contract_error("sceMpegAvcDecodeStop", "missing or unsupported stream geometry", SCE_MPEG_ERROR_INVALID_VALUE);
@@ -3057,7 +3076,7 @@ uint32_t mpeg_flush_all_stream(uint32_t mpegAddr) {
     ctx->videoDryAt = ctx->audioDryAt = 0;
     ctx->auPacketsDone = 0;
     ctx->lastAuPts = -1;
-    ctx->directLag = ctx->unitPtsCount = 0;
+    ctx->directLag = ctx->h264Undecoded = ctx->unitPtsCount = 0;
     /* The clocks start over with the position, or a movie played again has its audio timed after its
      * video by all that was played before (#279).  PPSSPP-derived, not PSP-measured
      * (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b, Core/HW/MediaEngine.cpp): the first
@@ -3102,11 +3121,12 @@ uint32_t mpeg_flush_stream(uint32_t mpegAddr, uint32_t sid) {
     return 0;
 }
 
-/* sceMpegAvcDecodeFlush(mpeg): the video decoder drops the pictures it holds (ycbcr_drop_held, an
- * unmeasured model) and the video timestamp goes back to the stream's start.  A picture that
- * sceMpegAvcDecode still owes stays owed: to wait again would put every later picture one call
- * further behind (not measured).  The ring is left
- * alone.  A guest PSMF player calls this from its start and restart path, not once a frame.
+/* sceMpegAvcDecodeFlush(mpeg): the video decoder drops the pictures it holds (ycbcr_drop_held) and
+ * starts over, and the video timestamp goes back to the stream's start.  MEASURED for a movie that
+ * sceMpegAvcDecode decodes (PSP-HLE-323, boot 538): with picture 3 owed, the decode of unit 4 gave
+ * none and left the buffer alone, and the next one gave picture 4.  A unit that the game took and
+ * has not decoded yet is not in the decoder, so its picture still comes (not measured).  The ring
+ * is left alone.  A guest PSMF player calls this from its start and restart path, not once a frame.
  * Public behaviour reference: PSPSDK pspmpeg.h and PPSSPP Core/HLE/sceMpeg.cpp. */
 uint32_t mpeg_avc_decode_flush(uint32_t mpegAddr) {
     Mpeg *ctx = mpeg_find(mpegAddr);
@@ -3115,6 +3135,9 @@ uint32_t mpeg_avc_decode_flush(uint32_t mpegAddr) {
     ace_captions_rewind(ctx->guestAddr);
     ctx->videoEnd = 0;
     ycbcr_drop_held(ctx);
-    if (ctx->h264Frames + ctx->ycbcrStale >= ctx->h264Units) ctx->directLag = 0;
+    /* ycbcrWant does not count the units sceMpegAvcDecode took: their pictures are dropped here. */
+    const int owed = ctx->h264Units - ctx->h264Undecoded - ctx->h264Frames;
+    if (ctx->ycbcrStale < owed) ctx->ycbcrStale = owed;
+    ctx->directLag = 0;
     return 0;
 }
