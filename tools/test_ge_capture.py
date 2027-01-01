@@ -484,9 +484,8 @@ class TestGeFirstBadDrawWiring(unittest.TestCase):
         self.assertIn('"past 5 reason=raster-bound"', self.rule)
         self.assertNotIn('"wide 5 reason=raster-bound"', self.rule)
 
-    def test_narrow_capture_is_compared_up_to_its_stride(self):
-        # #2193: both renderers stop at the stride, so a 480 scissor on a 256 stride is compared
-        # (not refused as raster-bound) and must be clean: no column past the stride is drawn.
+    def test_narrow_capture_includes_the_next_row(self):
+        # PSP-GE-RASTER-002: a 480 scissor on a 256 stride reaches the following row.
         narrow = self.rule.split("@log=$(GE_FBD_DIR)/narrow.log;", 1)[1].split("@for cell in", 1)[0]
         self.assertIn("$(GE_FBD_DIR)/narrow.ngef --first-bad-draw", narrow)
         self.assertIn('"result=NO_DIFFERENCE draws=4 "', narrow)

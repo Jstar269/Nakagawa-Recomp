@@ -159,9 +159,18 @@ For a game-free comparison on Linux, run
 Pick an available core. Each round times 40 runs of 160 small draws with matrix uploads,
 skinning, lighting and clipping. A triangle hook takes the result before rasterization.
 `ns` covers all 6,400 draws. Compare medians for each row spacing (`stride` in vertices)
-on the same core. The 256-wide case tests cache conflicts. The selftest checks that each
-indexed corner needs one transform per draw and that both layouts give the same colour
-and depth. The benchmark allows at most 200 list checks per 160 draws on average.
+on the same core. The 256 and 272 layouts test cache conflicts. Each row shows the colour
+and depth hash of an untimed software draw of the same list. The selftest compares the
+buffers and allows one transform per distinct indexed corner. The benchmark allows at
+most 200 list checks per 160 draws on average. For a title run, add `SR_GPU_STATS=1`
+to the profile above and compare the same frames, separating readback waits from CPU work.
+
+Use `--2d 10` in place of `--frontend 10` for 40 software draws per round. Cases 0 to 4
+draw a CLUT4 sprite, a swizzled CLUT8 triangle, a masked clear, a movie strip and a
+CLUT4 sprite at texel centres. Compare hashes before comparing times. The selftest
+also compares pixels and counters with the shortcuts off. The sampler checks the RAM
+span once per large draw. Direct writes need linear VRAM and step aside for watches,
+capture, statistics and the colour twin. No draw result is saved across frames.
 
 `ge_cpu_profile_validate()` checks a `ge_cpu_profile_get()` snapshot against the relations the GE's
 own counting code establishes: sub-phase time inside list time, phase calls against their
@@ -972,6 +981,18 @@ coverage classes, such as `unverified` and `synthetic`, are defined in [`HLE_COV
 | `SR_NAN_TRAP_LIMIT=N` | Report limit for the `SR_NAN_TRAP` build option below (default 20; `0` silences it). Only has an effect in a package built with `make NAN_TRAP=1` |
 | `SR_NAN_TRAP_CONTEXT=1` | After each `NAN_TRAP` line, a `NAN_TRAP_CTX` line with `ra`, `v0`, `a0`..`a3`, `t0`, `s0`, `s1` and `f12`, then one line per readable 16-byte span behind `v0` and `a0`..`a3` (four floats), so an origin instruction's inputs in guest memory can be read without editing generated code. Same build requirement as the limit. |
 
+### Which movie stores skip the renderer? (#6293)
+
+With `SR_GPU_STATS=1`, the `GEGPU stores` line counts aligned VRAM words that skipped both write hooks
+(`direct_words`). A `clean` page has no cached texture. On a `quiet` page all cached textures are already
+invalid. Neither kind can take the shortcut while a colour or depth buffer covers the page, a draw is
+queued, or Ace is on. The first store after a texture upload checks the page again. `scan_skipped` counts
+write notices that reached the renderer but skipped its texture scan, including bulk writes.
+
+For the device comparison, repeat the opening movie of Hot Shots Tennis: Get a Grip on the Retroid
+Pocket Duo at Authentic 1x without input. Use three 15-second starts with logging off. Compare main
+thread time in the VRAM helpers per second with the original 340 ms. The target is at most 170 ms.
+
 ### Does a title enable mipmapping? (issue #1373)
 
 The GE prints one line, with no environment variable, at the first textured draw made with mip
@@ -1103,6 +1124,12 @@ primitive count, backend-independent `through`/`transform` command-vertex-sprite
 counters. Pair it with
 `SR_GE_ENQUEUE_TRACE_WINDOWS`, for example `8200-8300,34800-35200`, on long deterministic routes.
 The diagnostic does not skip guest work or change GE execution.
+
+For an empty `RET` (#6327), use `SR_GE_ENQUEUE_TRACE=1` with `SR_GELOG=walk` on a short private run.
+The walk logs each command address and word with the hardware and SIGNAL call depths before it runs.
+Match the queued address in the stop to the enqueue and follow the walk across stall updates.
+The run address can be a resume point. What a PSP does at an empty `RET` is unknown, so it still stops.
+Keep the log private.
 
 ### Input (→ SR_DBG_INPUT)
 
@@ -1938,6 +1965,10 @@ nk_cli vram --from-sidecar capture/vram_120.json --out-dir capture/png
 Supported formats are `5650`, `5551`, `4444`, `8888`, `CLUT4`, `CLUT8`, `CLUT16`, `CLUT32`, `DXT1`, `DXT3`, `DXT5`, and `DEPTH16`. `--swizzled` applies PSP swizzle addressing to non-DXT textures. Sidecar mode exports each named VRAM surface, including the loaded palette and a grayscale depth preview. The CLI compiles the existing GE sampler into a temporary decoder with GCC, so Windows users need UCRT64 GCC on `PATH`.
 
 `mingw32-make --no-print-directory display-smoke-run` checks raw-to-PNG pixels against the display smoke fixture's host-sink PPM and checks that enabling the capture leaves that PPM byte-identical. This headless check uses the existing `SR_FIRST_FRAME_DUMP` host-sink PPM; `SR_FBSNAP` and `SR_FBDUMP` captures are published from the same `SR_VIDEO=offscreen` sink as well. The in-player VRAM viewer is developer mode's pause page ([Developer mode](#developer-mode-profile-hud-vram-viewer-and-profile-page)); what it still lacks is tracked by [#314](https://github.com/Jstar269/nakagawa-recomp/issues/314).
+
+The viewer and sidecar export use the draw framebuffer's format for depth. A depth surface
+with `depth_8888: true` rotates address bits 5 through 9 left once before applying `address_xor`
+(`PSP-GE-DEPTHMAP-001`). Older captures and raw `DEPTH16` exports use the XOR alone.
 
 #### GE scene dump
 
@@ -3427,9 +3458,9 @@ What a game may still miss, and why:
   256 draws. A difference `src/rt/gpu_sdl3vk/README.md` allows (fixed-function blends within 2 LSB)
   is counted under its rule name (`rule=blend-2lsb`), and a frame with only those reports
   `result=RULE_ONLY`. Each buffer is compared over everything a draw can write there (the scissor,
-  or a transfer's rectangle). When a buffer cannot be compared in full (more than 32 buffers, a
-  stride past 1024, a scissor past 512 columns or 272 rows (both renderers draw up to the target's
-  stride, 512 at most, and compare that), depth past ge.c's 272 rows),
+  or a transfer's rectangle). Columns past the colour or depth stride extend the comparison into
+  later rows of that buffer. When a buffer cannot be compared in full (more than 32 buffers, a
+  stride past 1024, a scissor past 512 columns or 272 rows, or a draw that runs past VRAM),
   the tool prints `result=INCOMPLETE` with a
   `GE_FBD_UNCOMPARED` line per buffer and exits 5, and a capture with no draw is `result=NO_DRAWS`
   (exit 6): neither is ever `NO_DIFFERENCE`. A capture of a title is private, and so are its report

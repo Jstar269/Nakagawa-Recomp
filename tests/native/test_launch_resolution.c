@@ -5143,6 +5143,8 @@ enum {
     RUN_LOG_CHILD_KEEP,
     RUN_LOG_OLD_BUILD,
     RUN_LOG_REPLACE_STAGE,
+    RUN_LOG_APPEND,
+    RUN_LOG_TRUNCATE,
     RUN_LOG_COUNT
 };
 
@@ -5153,7 +5155,14 @@ static void run_log_seam(NkLaunchRunLogPoint point, const char *staged_path, voi
     if (seam->action == RUN_LOG_COUNT) return;
     /* Act once: a keep started here passes this checkpoint too. */
     nk_launch_test_set_run_log_checkpoint(NULL, NULL);
-    if (seam->action == RUN_LOG_TAKE_STAGE) {
+    if (seam->action == RUN_LOG_APPEND) {
+        FILE *file = nk_fopen_utf8(seam->path, "ab");
+        assert(file && fputs("later\n", file) >= 0 && fclose(file) == 0);
+    } else if (seam->action == RUN_LOG_TRUNCATE) {
+        FILE *file = nk_fopen_utf8(seam->path, "wb");
+        assert(file && nk_fseek64(file, 89999, SEEK_SET) == 0);
+        assert(fputc(0, file) == 0 && fclose(file) == 0);
+    } else if (seam->action == RUN_LOG_TAKE_STAGE) {
         /* Something takes the staging file away, so the move to -last is refused. */
         assert(nk_rename_utf8(staged_path, seam->path) == 0);
     } else if (seam->action == RUN_LOG_NESTED_KEEP) {
@@ -5221,6 +5230,21 @@ static void test_keep_run_log_publish_safety(const char *self, const char *base,
     static const char run_b[] = "run B line\n";
     static const char run_c[] = "run C line\n";
     bool published;
+
+    /* #6210: neither the line search nor the copy can use bytes added after measurement. */
+    RunLogSeam change = {.point = NK_LAUNCH_RUN_LOG_MEASURED, .path = events};
+    for (int i = 0; i < 3; ++i) {
+        FILE *file = nk_fopen_utf8(events, "wb");
+        assert(file && nk_fseek64(file, 131072, SEEK_SET) == 0);
+        assert(fputs(i == 1 ? "\nok" : "end", file) >= 0 && fclose(file) == 0);
+        change.action = i == 2 ? RUN_LOG_TRUNCATE : RUN_LOG_APPEND;
+        nk_launch_test_set_run_log_checkpoint(run_log_seam, &change);
+        published = nk_launch_keep_run_log_in(events, log_dir, "TEST00001", 65536u, kept, sizeof(kept));
+        assert(change.calls == i + 1 && published == (i != 2));
+        assert(read_small_file(last, report, sizeof(report)) > 0);
+        assert(strstr(report, i == 0 ? "last 0 bytes are kept\n" : "last 2 bytes are kept\nok"));
+        assert(!strstr(report, "later"));
+    }
 
     write_file(events, "names run line\n");
     /* 0. Every log folder that fitted before #4450 still fits: a -last path that leaves

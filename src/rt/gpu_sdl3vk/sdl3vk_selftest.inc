@@ -2427,6 +2427,7 @@ static int sdl3vk_second_stick_selftest(void) {
 
     profile_test_use_defaults();
     remove(tmp_profile);
+    remove("selftest_second_stick_profile.json.v6.bak");   /* the reader's copy of the older version */
     sdl3vk_reset_input_profile();
     aim_reset();
     s_aim_clock_ns = aim_clock_ns_default;
@@ -5543,6 +5544,8 @@ static int sdl3vk_lifecycle_selftest(void) {
     const int started = sdl3vk_init("Nakagawa GPU lifecycle selftest");
     int startup_ok = 1;
     if (pads_ready) (void)remove(pads);
+    (void)cap_test_rmdir("startup_pads/config");
+    (void)cap_test_rmdir("startup_pads");
     (void)nk_platform_set_app_data_dir_override(NULL);
     if (started) {
         char *mapping = SDL_GetGamepadMappingForGUID(SDL_StringToGUID(pad_guid));
@@ -8335,19 +8338,45 @@ static int sdl3vk_hdr_selftest(void) {
 
     /* A game frame, at both white levels and in both HDR10 formats: every bar is its colour's code,
      * and a capture of the frame is the guest's own. */
-    static const struct { const VkSurfaceFormatKHR *list; uint32_t n; int nits, level, red_high; } frames[] = {
-        { abgr, 2, 200, 0, 0 }, { argb, 1, 400, 1, 1 }, { abgr, 2, 200, 0, 0 } };
+    static const struct { const VkSurfaceFormatKHR *list; uint32_t n; int nits, level, red_high, limit; }
+    frames[] = {
+        { abgr, 2, 200, 0, 0, 0 }, { argb, 1, 400, 1, 1, 0 }, { abgr, 2, 200, 0, 0, 0 },
+        { abgr, 2, 200, 0, 0, HDR_TEST_UNSUPPORTED },
+        { abgr, 2, 200, 0, 0, HDR_TEST_WIDTH }, { abgr, 2, 200, 0, 0, HDR_TEST_HEIGHT },
+        { abgr, 2, 200, 0, 0, HDR_TEST_VK10 },
+        { abgr, 2, 200, 0, 0, HDR_TEST_IMAGE }, { abgr, 2, 200, 0, 0, HDR_TEST_VIEW } };
+    CapBuffer reference = {0};
+    size_t reference_bytes = 0;
     for (size_t k = 0; k < sizeof frames / sizeof frames[0]; k++) {
         s_test_surface_pairs = frames[k].list;
         s_test_surface_pair_n = frames[k].n;
         s_hdr_nits = frames[k].nits;
-        /* The last case has a window of another size, so the pass makes its images again. */
+        /* Change format at the same size, resize, then refuse mutable images (#6297). */
         if (k == 2) {
             (void)SDL_SetWindowSize(s_win, 720, 408);
             (void)SDL_SyncWindow(s_win);
         }
         s_hdr_test_sent = 0;
+        const uint32_t saved_api = s_pdev_api_version;
+        hdr_test_limit = frames[k].limit;
+        if (hdr_test_limit == HDR_TEST_VK10) s_pdev_api_version = VK_API_VERSION_1_0;
         const int made = create_swapchain();
+        s_pdev_api_version = saved_api;
+        hdr_test_limit = 0;
+        const VkFormat format = frames[k].list[frames[k].n - 1].format;
+        VkImageFormatProperties props;
+        const int supported = !frames[k].limit && s_pdev_api_version >= VK_API_VERSION_1_1 &&
+            vkGetPhysicalDeviceImageFormatProperties(s_pdev, format, VK_IMAGE_TYPE_2D,
+                VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT,
+                &props) == VK_SUCCESS &&
+            s_swap_ext.width <= props.maxExtent.width && s_swap_ext.height <= props.maxExtent.height;
+        const VkFormat want = supported ? format : VK_FORMAT_R32_UINT;
+        if (hdr_test_backing != want) {
+            fprintf(stderr, "hdr: case %u: encoded format %d, want %d\n",
+                    (unsigned)k, (int)hdr_test_backing, (int)want);
+            ok = 0;
+        }
         if (s_hdr_test_sent != 1 || s_hdr_test_sent_nits != frames[k].nits) {
             fprintf(stderr, "hdr: case %u: the display was told %d time(s), last %d cd/m2 (want 1, %d)\n",
                     (unsigned)k, s_hdr_test_sent, s_hdr_test_sent_nits, frames[k].nits);
@@ -8368,7 +8397,18 @@ static int sdl3vk_hdr_selftest(void) {
             if (!hdr_test_texel(&enc, (uint32_t)(plan.x + plan.w * (2 * c + 1) / (2 * HDR_TEST_COLOURS)),
                                 (uint32_t)(plan.y + plan.h / 2), &k_hdr_test_colours[c], frames[k].level,
                                 frames[k].red_high, "game frame")) ok = 0;
+        if (k == 2) {
+            reference = enc;
+            reference_bytes = (size_t)s_swap_ext.width * s_swap_ext.height * 4u;
+            memset(&enc, 0, sizeof enc);
+        } else if (frames[k].limit &&
+                   (reference_bytes != (size_t)s_swap_ext.width * s_swap_ext.height * 4u ||
+                    memcmp(reference.map, enc.map, reference_bytes))) {
+            fprintf(stderr, "hdr: the fallback changed the encoded picture\n");
+            ok = 0;
+        }
     }
+    cap_free_buffer(&reference);
     cap_test_fill_cpu(px, PSP_W, PSP_H);
     if (!sr_capture_arm("selftest_hdr.ppm") || sdl3vk_present_rgba(px) != 1 || sr_capture_result() != 1 ||
         !cap_test_verify_ppm("selftest_hdr.ppm", PSP_W, PSP_H)) {
@@ -8419,6 +8459,14 @@ static int sdl3vk_hdr_selftest(void) {
     free(white);
     free(clear);
     sdl3vk_overlay_release();
+
+    hdr_test_limit = HDR_TEST_BOTH;
+    if (!s_hdr || hdr_resize(s_hdr, 64, 64, VK_FORMAT_A2B10G10R10_UNORM_PACK32) ||
+        hdr_picture(s_hdr) || hdr_encoded(s_hdr)) {
+        fprintf(stderr, "hdr: kept an image after both formats failed\n");
+        ok = 0;
+    }
+    hdr_test_limit = 0;
 
     /* Each way HDR cannot be had shows SDR in the surface's own format, and says unavailable. The
      * last is a driver that refuses the swapchain, which no later rebuild asks for again. */
@@ -9253,6 +9301,21 @@ static int sdl3vk_capture_selftest_body(const char *root) {
         }
         if (pick_device_index(cpu_only, 0u) != -1) {
             fprintf(stderr, "device pick: no candidate must pick none\n"); ok = 0;
+        }
+        /* States set while recording (#4076): unasked, by driver and not by vendor; asked for, on every driver. */
+        static const struct { uint32_t driver; int most; } k_dyn[] = {
+            { VK_DRIVER_ID_NVIDIA_PROPRIETARY, 2 }, { VK_DRIVER_ID_MESA_LLVMPIPE, 2 }, { VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS, 1 },
+            { VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA, 0 }, { VK_DRIVER_ID_MESA_NVK, 0 }, { VK_DRIVER_ID_AMD_PROPRIETARY, 0 },
+            { VK_DRIVER_ID_MESA_RADV, 0 }, { VK_DRIVER_ID_QUALCOMM_PROPRIETARY, 0 }, { 0u /* not named */, 0 },
+        };
+        for (size_t i = 0; i < sizeof k_dyn / sizeof k_dyn[0]; i++) {
+            const uint32_t d = k_dyn[i].driver;
+            if (dynamic_state_most(NULL, d) == k_dyn[i].most && dynamic_state_most("1", d) == 2 &&
+                dynamic_state_most("depth", d) == 1 && dynamic_state_most("0", d) == 0) continue;
+            fprintf(stderr, "dynamic state: driver %u gets %d (want %d), with 1, depth and 0 asked for %d, %d and %d\n", (unsigned)d,
+                    dynamic_state_most(NULL, d), k_dyn[i].most, dynamic_state_most("1", d), dynamic_state_most("depth", d),
+                    dynamic_state_most("0", d));
+            ok = 0;
         }
     }
     if (!ok) return 1;
@@ -11584,14 +11647,17 @@ static int sdl3vk_capture_selftest_body(const char *root) {
     return 0;
 }
 
-/* Runs the body from a scratch working directory beneath SR_SELFTEST_BUILD_ROOT. Its relative
- * paths (the FBSNAP default build/snapshots, the selftest_*.ppm frames, the input-profile
- * fixtures) resolve against the working directory, so they land in scratch, never in the
- * checkout's build/ or its root. The original working directory is restored on every path. */
+/* Runs the body from a scratch working directory of this process beneath SR_SELFTEST_BUILD_ROOT, so
+ * copies side by side share no file (#6359). Its relative paths (the FBSNAP default build/snapshots,
+ * the selftest_*.ppm frames, the input-profile fixtures) resolve against the working directory, so
+ * they land in scratch, never in the checkout's build/ or its root. The original working directory is
+ * restored on every path. */
 int sdl3vk_capture_selftest(void) {
-    static const char scratch_rel[] = SR_SELFTEST_BUILD_ROOT "/gpu_capture_selftest";
+    char scratch_rel[400];
     char original[1024];
     char scratch[1024];
+    snprintf(scratch_rel, sizeof scratch_rel, "%s/gpu_capture_selftest.%lu", SR_SELFTEST_BUILD_ROOT,
+             nk_platform_process_id());
     if (!nk_platform_absolute_path(".", original, sizeof original) ||
         !nk_platform_mkdir_p(scratch_rel) ||
         !nk_platform_absolute_path(scratch_rel, scratch, sizeof scratch)) {
@@ -11608,5 +11674,6 @@ int sdl3vk_capture_selftest(void) {
         fprintf(stderr, "gpu capture selftest: cannot restore working directory '%s'\n", original);
         return 1;
     }
+    (void)cap_test_rmdir(scratch);   /* stays while a file of a failed run is in it */
     return rc;
 }

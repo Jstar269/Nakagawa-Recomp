@@ -216,7 +216,6 @@ typedef struct {
 } PlayerUiSavesJob;
 
 /* Room for the words a saves action puts before player_state.c's own in the Saves page's status. */
-#define PLAYER_UI_SAVES_STATUS_LEAD_MAX 1024u
 
 struct PlayerUiNk {
     PlayerOpening opening;
@@ -422,12 +421,7 @@ struct PlayerUiNk {
     unsigned job_screen;
     NkUiId pre_flow_focus;  /* the library focus to give back on leaving */
     int pre_flow_game_count; /* titles in the library when the flow opened */
-    /* The title page's PLAY or BUILD PACKAGE went off while it had focus
-       (STARTING..., a running game): focus returns to it when it comes back
-       on, unless the user has moved since. title_primary_fallback is where
-       focus went meanwhile. */
-    bool title_primary_refocus;
-    NkUiId title_primary_fallback;
+    PlayerUiTitleFocus title_focus;
     /* The requested Ace variant while its own package check runs. */
     GameRecord ace_build;
     char ace_offer_disc[MAX_DISC_ID_LEN]; /* visible on this visit to the title */
@@ -453,6 +447,8 @@ struct PlayerUiNk {
        whatever it shows, and whether the last one was presented. */
     PlayerLauncherShown shown;
     bool present_requested;
+    uint64_t drawn_page;    /* player_ui_nk_page_key of the page the last frame drew; 0 when none was shown */
+    uint64_t drawn_ns;      /* when that frame was on the screen */
     bool last_presented;
     bool about_drawn;                 /* About was visible in this frame */
     uint32_t presented_count;        /* frames presented since the window opened */
@@ -525,14 +521,14 @@ struct PlayerUiNk {
     char saves_bring_in_question[NK_MAX_PATH + 160];
     char saves_bring_in_note[320];
     char saves_bring_in_problem[256];
-    /* What a saves action says first (PLAYER_UI_SAVES_STATUS_LEAD_MAX, which each action checks
+    /* What a saves action says first (PLAYER_SAVES_STATUS_LEAD_MAX, which each action checks
        its own words against), then all that player_state.c left in the action's `error`, a
        buffer of PLAYER_ERROR_DETAILS_MAX. So no status is cut: a restore's ends with the saves
        this page does not show. */
-    char saves_status[PLAYER_UI_SAVES_STATUS_LEAD_MAX + PLAYER_ERROR_DETAILS_MAX];
+    char saves_status[PLAYER_SAVES_STATUS_LEAD_MAX + PLAYER_ERROR_DETAILS_MAX];
     PlayerUiNoteKind saves_status_kind;
     /* What is said of it until the new list is there, when the line also speaks of the list; else "". */
-    char saves_status_now[PLAYER_UI_SAVES_STATUS_LEAD_MAX + PLAYER_ERROR_DETAILS_MAX];
+    char saves_status_now[PLAYER_SAVES_STATUS_LEAD_MAX + PLAYER_ERROR_DETAILS_MAX];
     /* Cheats (#2639): the title the panel is for, its list (cheat_db.h), the page shown and
        why the last change was refused. The title page's button counts the cheats a launch
        applies; that count is read when the page shows another game or the panel was opened,
@@ -612,6 +608,10 @@ struct PlayerUiNk {
        the game whose button keeps focus after a move or a removal. */
     size_t queue_first;
     PlayerUiQueueRow queue_rows[PLAYER_UI_QUEUE_ROW_CAP];
+    struct { /* what each row last showed */
+        char disc[MAX_DISC_ID_LEN];
+        char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
+    } queue_shown[PLAYER_UI_QUEUE_ROW_CAP];
     char queue_status[PLAYER_UI_QUEUE_ROW_CAP][32];
     char queue_names[PLAYER_UI_QUEUE_ROW_CAP][384];
     char queue_follow_disc[MAX_DISC_ID_LEN];
@@ -1134,6 +1134,31 @@ bool player_ui_nk_view_active(const PlayerUiNk *player, const PlayerApp *app) {
            player_ui_nk_draws_view(app->active_view);
 }
 
+bool player_ui_nk_press_waits(const PlayerUiNk *player) {
+    return player != NULL && player->ready && nk_ui_press_waits(player->ui);
+}
+
+void player_ui_nk_drop_input(PlayerUiNk *player) {
+    if (player != NULL && player->ready) nk_ui_drop_input(player->ui);
+}
+
+uint64_t player_ui_nk_drawn_page(const PlayerUiNk *player, uint64_t *shown_ns) {
+    if (player == NULL || !player->ready) return 0u;
+    *shown_ns = player->drawn_ns;
+    return player->drawn_page;
+}
+
+uint64_t player_ui_nk_page_key(const PlayerUiNk *player, const PlayerApp *app) {
+    uint64_t key = 1u | (uint64_t)(uint8_t)app->active_view << 8;
+    if (app->active_view == VIEW_SETUP_WIZARD) key |= (uint64_t)(uint8_t)app->wizard.step << 16;
+    if (player == NULL || !player->ready) return key;
+    key |= (uint64_t)player_ui_nk_nav_serial(player) << 32;
+    key |= (uint64_t)(uint8_t)nk_ui_router_current(player->router) << 24;
+    if (player_ui_nk_find_open(player)) key |= 2u;
+    if (player->nickname_open) key |= 4u;
+    return key | (uint64_t)((unsigned)player->opening.page & 7u) << 3;
+}
+
 void player_ui_nk_hold_clock(PlayerUiNk *player, double now_s) {
     if (player == NULL || !isfinite(now_s)) return;
     player->clock_held = true;
@@ -1626,6 +1651,18 @@ static void player_ui_fill_texpack_zip(PlayerUiNk *player, const PlayerApp *app,
     model->texpack_zip_sentence = sentence;
 }
 
+/* Until a game tries HDR, use the launcher's display. SDL does not report HDR on Android. */
+static bool player_ui_hdr_available(const PlayerApp *app, SDL_Window *window) {
+    int result = app->display_option[NK_DISPLAY_OPTION_HDR];
+    if (result) return result > 0;
+    if (player_ui_nk_host() == NK_HOST_ANDROID) {
+        const char *hdr = getenv("NK_ANDROID_HDR10");
+        return hdr && strcmp(hdr, "1") == 0;
+    }
+    return window && SDL_GetBooleanProperty(SDL_GetWindowProperties(window),
+                                            SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
+}
+
 /* Settings > Enhanced (#2055): the library's page, or one title's
    (player_app_open_title_enhanced). The explicit layout table gives every part its visual group. */
 static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
@@ -1852,6 +1889,9 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
         if (!model->enhanced_on) {
             row->disabled = true;
             row->disabled_reason = NK_UI_STR(ADAPTER_PART_AUTHENTIC_DISABLES);
+        } else if (p == PLAYER_PART_HDR && !player_ui_hdr_available(app, player->window)) {
+            row->disabled = true;
+            row->disabled_reason = NK_UI_STR(ADAPTER_HDR_UNAVAILABLE);
         } else if (title >= 0 && row->tag != NULL &&
                    (chosen != PLAYER_PLAY_ACE || !player_app_title_has_ace(app, title))) {
             /* A saved Ace whose package has gone is no Ace: its Ace-only rows stay dimmed. */
@@ -2666,7 +2706,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             model.report_lines[model.report_line_count++] = player->report_lines[i];
         }
         model.report_file_total = report->file_total > 0 ? (size_t)report->file_total : 0u;
-        if (!player_ui_host_is_pc(model.host)) {
+        if (!player_ui_host_is_pc(model.host) || report->phase == PLAYER_REPORT_DISK_FULL) {
             /* No ZIP: the page shows the log's newest lines, which Copy details takes along. */
             const size_t count = player_dev_log_count(app);
             const size_t shown = count < PLAYER_UI_REPORT_LOG_LINES ? count : PLAYER_UI_REPORT_LOG_LINES;
@@ -3120,6 +3160,35 @@ static void player_ui_follow_entry(PlayerUiNk *player, const PlayerRebuildEntry 
     snprintf(player->queue_follow_variant, sizeof(player->queue_follow_variant), "%s", entry->variant);
 }
 
+/* A press that waits for a row's button goes with the game that stood there, or is dropped with it. */
+static void player_ui_queue_presses(PlayerUiNk *player, const PlayerRebuildQueue *queue,
+                                    const int *list, size_t shown) {
+    static const NkUiId bases[] = {PLAYER_UI_ID_QUEUE_UP_BASE, PLAYER_UI_ID_QUEUE_DOWN_BASE,
+                                   PLAYER_UI_ID_QUEUE_REMOVE_BASE};
+    NkUiId from[3u * PLAYER_UI_QUEUE_ROW_CAP], to[3u * PLAYER_UI_QUEUE_ROW_CAP];
+    size_t count = 0u;
+    for (size_t old = 0u; old < PLAYER_UI_QUEUE_ROW_CAP; ++old) {
+        size_t now = 0u;
+        while (now < shown) {
+            const PlayerRebuildEntry *entry = &queue->entries[list[player->queue_first + now]];
+            if (strcmp(entry->disc_id, player->queue_shown[old].disc) == 0 &&
+                strcmp(entry->variant, player->queue_shown[old].variant) == 0) break;
+            ++now;
+        }
+        for (size_t b = 0u; b < 3u; ++b, ++count) {
+            from[count] = bases[b] + (NkUiId)old;
+            to[count] = now < shown ? bases[b] + (NkUiId)now : 0u;
+        }
+    }
+    nk_ui_move_presses(player->ui, from, to, count);
+    memset(player->queue_shown, 0, sizeof(player->queue_shown));
+    for (size_t r = 0u; r < shown; ++r) {
+        const PlayerRebuildEntry *entry = &queue->entries[list[player->queue_first + r]];
+        snprintf(player->queue_shown[r].disc, sizeof(player->queue_shown[r].disc), "%s", entry->disc_id);
+        snprintf(player->queue_shown[r].variant, sizeof(player->queue_shown[r].variant), "%s", entry->variant);
+    }
+}
+
 /* The build queue (PLAYER_UI_ROUTE_QUEUE): a page of rows, and after Up,
    Down or Remove the focus stays with the game it moved (or, after a
    removal, the next game's Remove, or Back when one game or none is left to
@@ -3202,6 +3271,7 @@ static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp
             queue->entries[list[at - 1u]].state == PLAYER_REBUILD_PENDING;
         row->can_move_down = !row->building && !checking_disc && at + 1u < total;
     }
+    player_ui_queue_presses(player, queue, list, shown);
     if (follow < total && follow >= player->queue_first &&
         follow < player->queue_first + shown) {
         const PlayerUiQueueRow *row = &player->queue_rows[follow - player->queue_first];
@@ -3688,7 +3758,8 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 }
                 break;
             case VIEW_PROBLEM_REPORT:
-                focus = !player_ui_host_is_pc(player_ui_nk_host()) ? PLAYER_UI_ID_REPORT_COPY
+                focus = !player_ui_host_is_pc(player_ui_nk_host()) || app->report.phase == PLAYER_REPORT_DISK_FULL
+                    ? PLAYER_UI_ID_REPORT_COPY
                     : app->report.phase == PLAYER_REPORT_PREVIEWED
                     ? PLAYER_UI_ID_REPORT_CREATE : PLAYER_UI_ID_SETTINGS_BACK;
                 break;
@@ -4643,8 +4714,6 @@ static int SDLCALL player_ui_saves_read_worker(void *userdata) {
     return 0;
 }
 
-static void player_ui_saves_say_in_library(PlayerApp *app, const char *text);
-
 /* The game of the Saves page that is open, or -1. */
 static int player_ui_saves_page_game(const PlayerUiNk *player, const PlayerApp *app) {
     return nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_SAVES
@@ -4810,7 +4879,7 @@ void player_ui_nk_update_saves_look(PlayerUiNk *player, PlayerApp *app) {
     if (player->saves_status_now[0] != '\0' &&
         nk_ui_router_current(player->router) != PLAYER_UI_ROUTE_SAVES) {
         /* The page was left before its line was whole. */
-        player_ui_saves_say_in_library(app, player->saves_status);
+        player_app_say_saves_in_library(app, player->saves_status);
         player->saves_status_now[0] = '\0';
         player_ui_nk_request_present(player);
     }
@@ -5164,16 +5233,9 @@ static void player_ui_bring_in_show(PlayerUiNk *player, PlayerApp *app,
         player->saves_focus = player_ui_saves_initial_focus(player);
         player_ui_saves_status(player, kind, text);
     } else {
-        (void)snprintf(app->library_notice, sizeof(app->library_notice), "%.*s",
-                       (int)sizeof(app->library_notice) - 1, text);
+        player_app_say_saves_in_library(app, text);
     }
     player_ui_nk_request_present(player);
-}
-
-/* What is said about the saves once their page was left. */
-static void player_ui_saves_say_in_library(PlayerApp *app, const char *text) {
-    (void)snprintf(app->library_notice, sizeof(app->library_notice), "%.*s",
-                   (int)sizeof(app->library_notice) - 1, text);
 }
 
 /* What was done and every warning; with `list` also what is true of the page's list once that is new. */
@@ -5182,14 +5244,14 @@ static void player_ui_saves_done_line(const PlayerSavesWork *work, const char *n
     const char *more = work->error[0] != '\0' ? " " : "";
     size_t used;
     _Static_assert(sizeof(NK_UI_STR(ADAPTER_SAVES_BACKUP_SUCCESS)) + sizeof(NK_UI_STR(ADAPTER_SAVES_BACKUP_IN_LIST)) <=
-                       PLAYER_UI_SAVES_STATUS_LEAD_MAX &&
+                       PLAYER_SAVES_STATUS_LEAD_MAX &&
                    sizeof(NK_UI_STR(ADAPTER_SAVES_RESTORE_RESULT)) + sizeof(((PlayerUiSavesJob *)0)->name) +
                        sizeof(NK_UI_STR(ADAPTER_SAVES_RESTORE_KEPT_COPIES)) +
-                       sizeof(NK_UI_STR(ADAPTER_SAVES_RESTORE_OLD_FOLDER)) <= PLAYER_UI_SAVES_STATUS_LEAD_MAX &&
+                       sizeof(NK_UI_STR(ADAPTER_SAVES_RESTORE_OLD_FOLDER)) <= PLAYER_SAVES_STATUS_LEAD_MAX &&
                    sizeof(NK_UI_STR(ADAPTER_SAVES_ADD_RESULT)) + sizeof(NK_UI_STR(ADAPTER_SAVES_REPLACED)) +
                        sizeof(NK_UI_STR(ADAPTER_SAVES_ADDED)) + sizeof(work->added) +
                        sizeof(NK_UI_STR(ADAPTER_SAVES_REPLACE_KEPT_COPIES)) +
-                       sizeof(NK_UI_STR(ADAPTER_SAVES_REPLACE_BACKUP)) <= PLAYER_UI_SAVES_STATUS_LEAD_MAX,
+                       sizeof(NK_UI_STR(ADAPTER_SAVES_REPLACE_BACKUP)) <= PLAYER_SAVES_STATUS_LEAD_MAX,
                    "what a job on the saves says first fits its part of the status");
     if (work->job == PLAYER_SAVES_JOB_BACK_UP) {
         (void)snprintf(out, size, NK_UI_STR(ADAPTER_SAVES_BACKUP_SUCCESS),
@@ -5222,7 +5284,7 @@ static void player_ui_saves_work_show(PlayerUiNk *player, PlayerApp *app,
     PlayerUiNoteKind kind = error[0] != '\0' ? PLAYER_UI_NOTE_WARNING : PLAYER_UI_NOTE_DONE;
     char text[sizeof(player->saves_status)] = "";
     char now[sizeof(player->saves_status_now)] = ""; /* the same without what it says of the list */
-    _Static_assert(PLAYER_UI_SAVES_STATUS_LEAD_MAX + sizeof(work->error) <= sizeof(text) &&
+    _Static_assert(PLAYER_SAVES_STATUS_LEAD_MAX + sizeof(work->error) <= sizeof(text) &&
                    sizeof(now) == sizeof(text),
                    "the status holds what a job says first and all of the state's own text");
     player_ui_nk_request_present(player);
@@ -5287,7 +5349,7 @@ static void player_ui_saves_work_show(PlayerUiNk *player, PlayerApp *app,
         if (player->saves_list_due && strcmp(now, text) != 0)
             memcpy(player->saves_status_now, now, sizeof(now));
     } else {
-        player_ui_saves_say_in_library(app, text);
+        player_app_say_saves_in_library(app, text);
     }
 }
 
@@ -5458,8 +5520,8 @@ static void player_ui_saves_set_aside(PlayerUiNk *player, PlayerApp *app, int in
     char error[sizeof(app->last_error.message)];
     char text[sizeof(player->saves_status)];
     _Static_assert(sizeof(NK_UI_STR(REMOVE_SAVES_ASIDE_DONE_FORMAT)) + sizeof(player->saves_ask_name) <=
-                   PLAYER_UI_SAVES_STATUS_LEAD_MAX &&
-                   sizeof(error) + PLAYER_UI_SAVES_STATUS_LEAD_MAX <= sizeof(text),
+                   PLAYER_SAVES_STATUS_LEAD_MAX &&
+                   sizeof(error) + PLAYER_SAVES_STATUS_LEAD_MAX <= sizeof(text),
                    "the status holds what Set aside says and all of the state's own text");
     player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
     player_app_save_stamp_now(stamp, sizeof(stamp));
@@ -6753,6 +6815,7 @@ static void player_ui_nk_inbox_not_checked(PlayerUiNk *player, const GameRecord 
     player->inbox_check.game = *game;
     memset(&player->inbox_check.report, 0, sizeof(player->inbox_check.report));
     player->inbox_check.copy = NK_INBOX_UNAVAILABLE;
+    player->inbox_check.report_file_serial = player->inbox_check.file_serial;
     player->inbox_check.report_valid = true;
     player->inbox_check.checked_this_visit = true;
     player_ui_nk_request_present(player);
@@ -6789,6 +6852,11 @@ static void player_ui_log_android_page(PlayerUiNk *player, const PlayerUiTitle *
     printf("[PLAYER] ANDROID_GAME_PAGE %s\n", line);
 }
 
+bool player_ui_nk_inbox_changed(const PlayerUiNk *player) {
+    PlayerUiInboxJob *job = player->inbox_check.job;
+    return job && !SDL_GetAtomicInt(&job->cancel) && SDL_GetAtomicInt(&job->rechecking);
+}
+
 void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
     if (player && nk_ui_router_current(player->router) != PLAYER_UI_ROUTE_TITLE)
         player->inbox_check.logged[0] = '\0';
@@ -6808,11 +6876,9 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
         if (!on_page || !player_android_inbox_same_game(&job->game, game))
             SDL_SetAtomicInt(&job->cancel, 1);
         if (!SDL_GetAtomicInt(&job->done)) {
-            /* The running check found a change: the steps shown so far may no longer
-               hold, so they go until it finishes. */
-            if (SDL_GetAtomicInt(&job->rechecking) && player->inbox_check.report_valid &&
-                player_android_inbox_same_game(&player->inbox_check.game, &job->game) &&
-                player_android_inbox_pending(&player->inbox_check.report))
+            if (player_ui_nk_inbox_changed(player) &&
+                player_android_inbox_changed(&player->inbox_check.report,
+                                             &player->inbox_check.checked_this_visit))
                 player_ui_nk_request_present(player);
             return;
         }
@@ -6830,6 +6896,8 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
             player->inbox_check.report_file_serial = job->file_serial;
             player->inbox_check.report_valid = true;
             player->inbox_check.checked_this_visit = true;
+            /* A slow failed comparison must not go straight back into another check. */
+            player->inbox_check.next_ms = now + PLAYER_UI_INBOX_RECHECK_MS;
             player_ui_nk_request_present(player);
         }
         free(job);
@@ -6842,6 +6910,7 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
     /* An exported file was just unpacked into the inbox (#4212): look again at once, not at the
        next two-second turn, so the page reaches its ready notice without waiting. */
     if (player->inbox_check.file_serial != app->android_file.finished_serial) {
+        player->inbox_check.checked_this_visit = false;
         player->inbox_check.file_serial = app->android_file.finished_serial;
         player->inbox_check.next_ms = 0u;
     }
@@ -7277,6 +7346,10 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
            from the build queue); the package card says so. */
         out->primary_action_label = rebuild.kind == PLAYER_QUEUE_BUILD
             ? NK_UI_STR(ADAPTER_TITLE_ACTION_BUILDING) : NK_UI_STR(ADAPTER_TITLE_ACTION_REBUILDING);
+    } else if (on_title_page && !can_build && !checking && !package_ready &&
+               nk_android_disc_needs_picker(reason)) {
+        out->library_status_detail = reason;
+        player_ui_package_action(out, false, package_status, false, false);
     } else if (player_app_title_60hz_blocked(app, index)) {
         /* 60 FPS game logic is on but its package is gone: neither variant
            builds or plays until the user turns it off or brings it back. */
@@ -7994,6 +8067,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         window == NULL) {
         return false;
     }
+    player->drawn_page = 0u;
     player->last_presented = false;
     player->about_drawn = false;
     player->build_built = -1;
@@ -8072,6 +8146,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     now_s = player_ui_nk_now_s(player);
     player_ui_art_pump(player->art);
     player->snd0_index = SIZE_MAX;   /* set again below while a game's page shows */
+    const bool play_pressed = player->title_focus.pressed;
+    player->title_focus.pressed = false;   /* the same */
     player_ui_nk_follow_sounds(player, app);
     player_ui_follow_theme(player, app);
     player_ui_secret_begin(player, app, now_s);
@@ -8097,8 +8173,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             (void)nk_ui_router_replace(player->router, PLAYER_UI_ROUTE_LIBRARY);
             nk_ui_router_set_focus(player->router, PLAYER_UI_ID_LIBRARY_ITEM(index));
             (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
-            player->title_primary_refocus = true;
-            player->title_primary_fallback = 0u;
+            player->title_focus = (PlayerUiTitleFocus){.pending = true};
         }
     }
     /* Back to build while Android's build runs (#5427): its game's page with the Build for
@@ -8352,6 +8427,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         nk_ui_focus_return(player->ui, player->nickname_return_focus);
         player->nickname_return_focus = 0u;
     }
+    /* What this frame draws. A control that answers while it is drawn can open another page:
+       that one is the next frame's. */
+    const uint64_t page_key = player_ui_nk_page_key(player, app);
     if (route == PLAYER_UI_ROUTE_QUEUE) {
         action = player_ui_render_queue(player, app, scale);
         if (action.kind == PLAYER_UI_ACTION_BACK) {
@@ -8741,8 +8819,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             /* A page opened while PLAY is still off (its package check has not ended)
                puts focus on the next button; arm the refocus so PLAY takes it back
                when it turns on, unless the user moves first. */
-            player->title_primary_refocus = true;
-            player->title_primary_fallback = 0u;
+            player->title_focus = (PlayerUiTitleFocus){.pending = true};
             /* Welcome still saves the choice and holds the update question. */
             if (!demo) action.kind = PLAYER_UI_ACTION_NONE;
         } else if (action.kind == PLAYER_UI_ACTION_PAGE_PREVIOUS) {
@@ -8892,7 +8969,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             NkAndroidInboxReport inbox_report = player->inbox_check.report;
             inbox_report.just_added = player_app_android_file_just_added(
                 app, game, player->inbox_check.report_file_serial);
-            if (player->inbox_check.checked_this_visit &&
+            model.android_inbox_checking = nk_platform_android_package_inbox() &&
+                (!player->inbox_check.checked_this_visit || player_ui_nk_inbox_changed(player) ||
+                 !player_android_inbox_same_game(&player->inbox_check.game, game) ||
+                 player->inbox_check.report_file_serial != app->android_file.finished_serial);
+            if (!model.android_inbox_checking && player->inbox_check.checked_this_visit &&
                 player_android_inbox_notice(
                     &player->inbox_check.game, game, &inbox_report,
                     player_app_count_games_with_disc_id(app, game->disc_id) > 1,
@@ -8905,6 +8986,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 if (player_app_can_replace_and_play(app, index) && model.android_file_working == NULL)
                     model.android_inbox_replace = inbox_notice.replace;
             }
+            if (!model.android_inbox_checking && inbox_report.just_added)
+                player_ui_title_added_file(&model, &player->titles[index], player->inbox_check.copy);
             model.title_index = (size_t)index;
             player_ui_title_cheats(player, app, index, &model);
             player_ui_title_recording(player, app, index, &model);
@@ -9066,48 +9149,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.now_s =player_app_reduce_motion(app) ? 0.0 : now_s;
             model.logical_width = scale.logical_w;
             model.logical_height = scale.logical_h;
-            {
-                /* Keep PLAY or BUILD PACKAGE focused across a game's start
-                   and exit: while it is off (STARTING..., STOP GAME is not
-                   offered as a default) focus waits on the fallback, and
-                   comes back when it is on again unless the user moved. */
-                const PlayerUiTitle *shown = &player->titles[index];
-                bool primary_default = shown->primary_action_enabled &&
-                    (shown->primary_action == PLAYER_UI_PRIMARY_PLAY ||
-                     shown->primary_action == PLAYER_UI_PRIMARY_BUILD);
-                NkUiId focused = nk_ui_focused(player->ui);
-                if (!primary_default) {
-                    if (focused == PLAYER_UI_ID_TITLE_PRIMARY ||
-                        focused == PLAYER_UI_ID_TITLE_PLAY_ONLINE) {
-                        /* Play online goes from the page while its game starts and runs. */
-                        player->title_primary_refocus = true;
-                        player->title_primary_fallback = 0u;
-                    } else if (player->title_primary_refocus &&
-                               player->title_primary_fallback == 0u &&
-                               !shown->primary_action_enabled) {
-                        /* Only an action that is off (STARTING...) pushes focus away,
-                           so only then is the next button the fallback; leaving STOP
-                           GAME, which stays on, is the user's own move (#2002).
-                           A page just opened still shows the library's focus for a
-                           frame or two; the fallback is the page's own button. */
-                        if (focused >= 0x2000u && focused < 0x3000u) {
-                            player->title_primary_fallback = focused;
-                        }
-                    } else if (player->title_primary_refocus &&
-                               focused != player->title_primary_fallback) {
-                        player->title_primary_refocus = false;
-                    }
-                } else if (player->title_primary_refocus) {
-                    /* No fallback recorded yet means the action was off for a
-                       single frame: focus is where the fallback put it. */
-                    if (player->title_primary_fallback == 0u ||
-                        focused == player->title_primary_fallback ||
-                        focused == PLAYER_UI_ID_TITLE_PRIMARY) {
-                        nk_ui_focus(player->ui, PLAYER_UI_ID_TITLE_PRIMARY);
-                    }
-                    player->title_primary_refocus = false;
-                }
-            }
+            player->title_focus.pressed = play_pressed && !player->title_focus.pending;
+            model.primary_focus = &player->title_focus;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
             player->test_no_start_note = model.recorded_no_start;
 #endif
@@ -10065,6 +10108,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     if (!player_launcher_present_due(&player->shown, player->present_requested, frame_key,
                                      now_ms)) {
         /* The window already shows this very frame. */
+        player->drawn_page = page_key;
+        player->drawn_ns = SDL_GetTicksNS();
         player_ui_nk_note_offer_seen(player, app);
         return true;
     }
@@ -10093,6 +10138,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         player->present_requested = true;
         return false;
     }
+    player->drawn_page = page_key;
+    player->drawn_ns = SDL_GetTicksNS();
     if (player->present_failures != 0u) {
         fprintf(stderr, "[PLAYER] The launcher's frames are shown again, after %u refused\n",
                 (unsigned)player->present_failures);

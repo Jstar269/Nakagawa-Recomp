@@ -683,6 +683,11 @@ right above the action row: "You can build this game, but it may not start up ye
 untested one included, has no such line, and neither has a page whose build button is disabled (#5511). Building
 stays possible (#5355).
 
+On Android, when a replacement is ready, the notice and two choices come before the title. REPLACE AND
+PLAY gets focus. Down reaches PLAY INSTALLED if the installed build can run. The usual PLAY button waits
+for the first inbox check and stays off the page while the choice is there. If the app loses access to a
+picked disc, the page shows the full reason and CHOOSE A DISC IMAGE in place of build instructions.
+
 One action row on the column's left edge has 52 px buttons (the primary action, PLAY when
 the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, PLAY MODE beside it
 for a game with Ace, then SAVES (the
@@ -1375,9 +1380,10 @@ game keeps the preset, since the game's own value wins over it. A settings file 
 its library parts as written, and an Enhanced session takes the preset's parts over them (HIGH with SHARPER ENLARGING
 on in the library launches with FSR 1 off; the page says `OFF (HIGH)`).
 LOW LATENCY (#2299) and HDR OUTPUT (#2298) are presentation parts too, and no preset sets them: they need a driver
-extension or an HDR display, and neither has been measured on a real display. When a session finds that this display or
-graphics driver cannot do one, its row's description says that it has no effect (`player_display_part_sentence`)
-until a session finds that it can; the choice stays as it is.
+extension or an HDR display. When a session finds that the display or driver cannot do one, its row says so
+(`player_display_part_sentence`). HDR OUTPUT stays dimmed on both pages until a session reports success.
+Before the first report, the launcher checks its SDL window or Android's HDR10 display modes.
+A dimmed row keeps its value and takes focus for the explanation. Its controls cannot change the choice.
 The focused preset's detail panel also names device refusals from the latest launch. FSR 1 startup
 failures name the missing compute queue or failed startup; later image-limit or allocation failures
 say affected frames used normal scaling, since another size can still work. Full 32-bit colour
@@ -1774,6 +1780,8 @@ and common path shapes, not every private detail. The card previews a limited li
 entries and reminds the user that GitHub issues are public. Creating the ZIP does not upload it. Its result line is `ready` when the report is written and `warning` when it
 could not be written or Python is missing, and the warning names what to run instead. On Android the page has neither
 the list nor the ZIP: a sentence, the log's last eight lines in a box, and COPY DETAILS (primary) and BACK.
+If the drive fills before the PC can unpack the report tool, the same page explains why there is no file
+and offers COPY DETAILS. The previous problem stays in the copied text.
 
 **Wording rules** written down today: say what happened in plain words, then what to do; name the recovery action
 on its button; say what is sent and what is not; describe what the build does, never what it may do later
