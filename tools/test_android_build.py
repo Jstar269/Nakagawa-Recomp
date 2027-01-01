@@ -5440,8 +5440,9 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
         calls = builder[builder.index("    test_progress_line_parsing();"):]
         calls = re.sub(r"^    (?:test_\w+|native_test_assert_real_config_untouched)\(\);$", "", calls, flags=re.M)
         exe = self.tmp / "omissions.exe"
-        subprocess.run([cc, "-D__ANDROID__", "-U_WIN32", "-U_WIN64", "-xc", "-", "-o", exe],
-                       input="#include <stdio.h>\n" + helper + "int main(void) {\n" + calls,
+        # MinGW's own headers refuse to work without _WIN32, so they come first.
+        android = "#include <stdio.h>\n#undef _WIN32\n#undef _WIN64\n#undef __ANDROID__\n#define __ANDROID__ 1\n"
+        subprocess.run([cc, "-xc", "-", "-o", exe], input=android + helper + "int main(void) {\n" + calls,
                        check=True, text=True)
         result = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(result.returncode, 77, result.stdout)
