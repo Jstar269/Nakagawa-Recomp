@@ -3385,7 +3385,9 @@ class TestPresenterContract(unittest.TestCase):
             def runs(_build_dir, _scene, _temp, group, env_sets):
                 scale = group.rsplit("-", 1)[1]
                 result = {}
-                for name in env_sets:
+                for name, settings in env_sets.items():
+                    if scale == "4x":
+                        self.assertEqual(settings["SR_VRAMDUMP"], "1,5,12,20,24")
                     run = self._ge_scene_run(**{**usual, **planted}.get((scale, name), {}))
                     result[name] = run._replace(log=f"sdl3vk: using {device} (test)\n" + run.log)
                 return result

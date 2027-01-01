@@ -504,7 +504,13 @@ def _stage_locked(
                 )
             if not destination.is_file() or (refresh and not _files_equal(source, destination)):
                 try:
-                    shutil.copyfile(source, destination)
+                    with tempfile.NamedTemporaryFile(dir=target_dir, suffix=".tmp", delete=False) as temp:
+                        pending = Path(temp.name)
+                    try:
+                        shutil.copyfile(source, pending)
+                        pending.replace(destination)
+                    finally:
+                        pending.unlink(missing_ok=True)
                 except OSError as exc:
                     raise StageError(
                         f"RUNTIME_DLL_STAGE_FAILED: {source.name} -> {destination}: {exc}"

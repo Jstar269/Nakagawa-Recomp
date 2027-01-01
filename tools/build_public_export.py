@@ -36,6 +36,7 @@ Usage:
 
 import argparse
 import fnmatch
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 import json
@@ -210,6 +211,10 @@ def run_publish_audit(repo_root: Path = ROOT) -> GateResult:
     return GateResult("Publication Audit", False, res.stdout.strip() or res.stderr.strip())
 
 
+class HistoryFindings(GateResult):
+    """A completed scan found sensitive history."""
+
+
 def history_audit_gate_result(data: dict) -> GateResult:
     """Map a ``history_audit --json`` report to the publication-gate verdict.
 
@@ -221,21 +226,45 @@ def history_audit_gate_result(data: dict) -> GateResult:
     """
     # A report without the counts (schema drift, an error object) is not a clean history.
     summary = data.get("summary") if isinstance(data, dict) else None
-    categories = summary.get("category_counts") if isinstance(summary, dict) else None
-    total = summary.get("total_findings") if isinstance(summary, dict) else None
+    if not isinstance(summary, dict):
+        return GateResult("Full-History Audit", False, "history_audit report has no summary")
+    categories = summary.get("category_counts")
+    total = summary.get("total_findings")
     if (not isinstance(categories, dict) or type(total) is not int
             or any(type(count) is not int for count in categories.values())):
         return GateResult("Full-History Audit", False,
                           "history_audit report has no summary.total_findings and category_counts")
+    baseline = data.get("baseline")
+    findings = data.get("findings")
+    reviewed = data.get("reviewed_findings")
+    large = data.get("large_blobs")
+    large_count = summary.get("large_blobs_over_500kb")
+    if (not isinstance(baseline, dict)
+            or not isinstance(baseline.get("git_commit_main"), str)
+            or type(baseline.get("total_refs")) is not int or baseline["total_refs"] < 0
+            or not isinstance(baseline.get("ref_sample"), list)
+            or len(baseline["ref_sample"]) != min(15, baseline["total_refs"])
+            or any(type(baseline.get(key)) is not int or baseline[key] <= 0
+                   for key in ("total_commits", "total_objects"))):
+        return GateResult("Full-History Audit", False, "history_audit report has an incomplete baseline")
+    if (not isinstance(reviewed, list) or type(summary.get("reviewed_findings")) is not int
+            or len(reviewed) != summary["reviewed_findings"]
+            or not isinstance(large, list) or type(large_count) is not int or len(large) != min(10, large_count)
+            or data.get("status") != ("FAIL" if total else "OK")
+            or not isinstance(findings, list) or len(findings) != total
+            or any(not isinstance(row, dict) or not all(isinstance(row.get(key), str) and row[key]
+                       for key in ("category", "code", "commit", "path", "detail")) for row in findings)
+            or dict(Counter(row["category"] for row in findings)) != categories):
+        return GateResult("Full-History Audit", False, "history_audit report is incomplete or inconsistent")
     definite = categories.get("DEFINITE_SECRET", 0)
     credentials = categories.get("POSSIBLE_CREDENTIAL", 0)
-    if total == 0 and definite == 0 and credentials == 0:
+    if total == 0:
         return GateResult(
             "Full-History Audit",
             True,
-            f"0 sensitive findings across {data.get('baseline', {}).get('total_commits', 0)} commits and {data.get('baseline', {}).get('total_objects', 0)} objects",
+            f"0 sensitive findings across {baseline['total_commits']} commits and {baseline['total_objects']} objects",
         )
-    return GateResult(
+    return HistoryFindings(
         "Full-History Audit",
         False,
         f"SENSITIVE FINDINGS DETECTED: {total} findings; {definite} secrets, {credentials} credentials",
@@ -263,8 +292,7 @@ def run_history_audit(repo_root: Path = ROOT) -> GateResult:
         result = history_audit_gate_result(data)
     except Exception as exc:
         return GateResult("Full-History Audit", False, f"failed to parse history_audit output: {exc}")
-    if result.passed and res.returncode != 0:
-        # A clean-looking report from a run that failed is not a pass.
+    if res.returncode != (1 if isinstance(result, HistoryFindings) else 0):
         return GateResult("Full-History Audit", False,
                           f"history_audit exited {res.returncode}: {res.stderr.strip() or 'no detail'}")
     return result
@@ -303,7 +331,7 @@ def _history_gate(repo_root: Path, public_safe_profile: bool) -> GateResult:
     if (
         public_safe_profile
         and repo_root.resolve() == ROOT.resolve()
-        and not history.passed
+        and isinstance(history, HistoryFindings)
     ):
         history = GateResult(
             "Source-History Audit (not exported)",
@@ -376,6 +404,8 @@ def run_candidate_audit(candidate_root: Path, trusted_ledger: Path | None = None
 
     if res.returncode == 0:
         return GateResult("Candidate-Tree Audit", True, res.stdout.strip() or "candidate-tree audit: OK")
+    if res.returncode != 1:
+        return GateResult("Candidate-Tree Audit", False, f"publish_audit exited {res.returncode}")
     detail = (res.stdout.strip() or res.stderr.strip()).splitlines()
     detail = detail[-3:] if detail else ["candidate-tree audit failed"]
     return GateResult("Candidate-Tree Audit", False, "\n".join(detail))

@@ -530,6 +530,7 @@ jobs:
             echo "export cleared without the trusted ledger; the candidate audit must fail closed" >&2
             exit 1
           fi
+          test "$rc" -eq 1
           # Every publication gate must pass first, and the expected failure must
           # come from the candidate audit that follows. A gate's printed output
           # (the unprotected SBOM check's, say) can hold any line, but it cannot
@@ -554,7 +555,15 @@ jobs:
             echo "a publication gate failed before the candidate audit ran" >&2
             exit 1
           fi
-          if ! grep -q "PROVENANCE_UNVERIFIED" <<<"$audit"; then
+          # Only a finished export with the candidate audit's single refusal counts.
+          if ! tail -n 5 <<<"$audit" | awk '
+            NR == 1 && $0 == "[START] Candidate-Tree Audit" { ok++ }
+            NR == 2 && /^\[FAIL\] Candidate-Tree Audit elapsed=[0-9]+\.[0-9]+s: PROVENANCE_UNVERIFIED: assets\/public_provenance_ledger.json: / { ok++ }
+            NR == 3 && /^publication audit: FAIL \(1 findings across [0-9]+ candidate files, candidate content\)$/ { ok++ }
+            NR == 4 && /^ERROR: exported candidate failed the candidate-tree public audit before promotion/ { ok++ }
+            NR == 5 && /^\[END\] Public export elapsed=[0-9]+\.[0-9]+s$/ { ok++ }
+            END { exit ok != 5 }
+          ' || [ "$(grep -Ec '^(\[FAIL\]|ERROR:) ' <<<"$audit")" -ne 2 ]; then
             echo "export failed for a reason other than the named fail-closed candidate audit" >&2
             exit 1
           fi

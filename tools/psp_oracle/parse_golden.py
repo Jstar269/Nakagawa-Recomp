@@ -5477,16 +5477,23 @@ def parse_ge_exact_output(text: str, *, require_complete: bool = True) -> Sequen
     return sequence
 
 
-# probe.c writes 0x%08x. Only two campaign readers keep protocol._HEX_RE's 1 to 16 digits
-# for older fixtures: the DMA size matrix compares unpadded sizes and counters numerically,
-# and model-profile reads a short model ordinal and clock alongside the firmware word.
+# probe.c writes 0x%08x. Older fixtures use unpadded DMA outputs, or an
+# unpadded model ordinal and clock. The firmware word is always padded.
 _CAMPAIGN_WORD_HEX_RE = re.compile(r"^0x[0-9a-fA-F]{8}$")
 
 
-def validate_campaign_words(records: Iterable[TestResult]) -> None:
+def validate_campaign_words(records: Iterable[TestResult], *, legacy_outputs: tuple[str, ...] = ()) -> None:
     """A truncated word would silently read as a smaller number (#6273)."""
     for record in records:
+        short: tuple[str, ...] = ()
+        if legacy_outputs:
+            values = dict(record.values)
+            if all(re.fullmatch(r"0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,7})", values.get(key, ""))
+                   for key in legacy_outputs):
+                short = ("result", *legacy_outputs)
         for name, value in record.values:
+            if name in short:
+                continue
             if (name == "result" or name.startswith("out")) and not _CAMPAIGN_WORD_HEX_RE.fullmatch(value):
                 raise ProtocolError(
                     f"{record.test_id}: {record.case_id} {name}={value!r} must have 8 hex digits"

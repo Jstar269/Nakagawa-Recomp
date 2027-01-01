@@ -232,6 +232,8 @@ class HistoryFinding:
 
     def to_dict(self, redact: bool = True) -> dict:
         d = asdict(self)
+        prefix, separator, object_id = self.commit.rpartition(":")
+        d["commit"] = prefix + separator + object_id[:12]
         if redact:
             # Mask any accidental sensitive fragments in detail
             detail = d["detail"]
@@ -327,14 +329,10 @@ def get_repository_baseline(repo_root: Path = ROOT, raw_objects: list[str] | Non
 def _path_finding_id(obj_sha: str, mode: str) -> str:
     """The identity a path finding reports for its object.
 
-    A blob carries the same identity as the content findings ("blob:" plus 12 hex), so one
-    reviewed blob entry (exact bytes, code and path) can accept every finding on those
-    bytes. A gitlink names a commit, so it carries a reviewed commit entry's identity (12
-    hex) and a ``commit`` review entry can accept it. The tree entry's mode says which it
-    is, so no git process runs per finding. The path listing names blobs and gitlinks
-    only, never a tree.
+    The tree mode distinguishes a gitlink's commit from a blob. Keep the full
+    id for review and shorten it only when writing the report.
     """
-    return obj_sha[:12] if mode == GITLINK_MODE else "blob:" + obj_sha[:12]
+    return obj_sha if mode == GITLINK_MODE else "blob:" + obj_sha
 
 
 def audit_history_tree_paths(repo_root: Path = ROOT,
@@ -555,7 +553,7 @@ def audit_history_blob_contents(repo_root: Path = ROOT,
     if not blobs:
         return findings
     for object_id, path, data in _read_blobs(repo_root, blobs):
-        commit = f"blob:{object_id[:12]}"
+        commit = f"blob:{object_id}"
         magic = _binary_magic(data)
         content = Content(data)
         if _has_any(SECRETS, content):
@@ -613,7 +611,7 @@ def audit_history_commit_metadata(repo_root: Path = ROOT,
         commit_sha, separator, message = record.strip("\n").partition("\x1f")
         if not separator:
             continue
-        commit_id = commit_sha[:12]
+        commit_id = commit_sha
         message_lower = message.lower()
         content = Content(message.encode("utf-8"))
 
@@ -737,9 +735,9 @@ def _is_reviewed(finding: HistoryFinding, reviewed: list[dict]) -> dict | None:
     for entry in reviewed:
         if finding.code != entry["code"] or finding.path != entry["path"]:
             continue
-        if "blob" in entry and finding.commit == "blob:" + entry["blob"][:12]:
+        if "blob" in entry and finding.commit == "blob:" + entry["blob"]:
             return entry
-        if "commit" in entry and finding.commit == entry["commit"][:12]:
+        if "commit" in entry and finding.commit == entry["commit"]:
             return entry
     return None
 

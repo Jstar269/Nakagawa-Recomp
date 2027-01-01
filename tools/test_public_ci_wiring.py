@@ -2583,6 +2583,19 @@ class NativeToolsPartitionTests(unittest.TestCase):
         """#6369: many steps ask whether the last line of a run's log is OK. Failing before: what a test
         printed came after it, because Python kept it until the end, and the step failed."""
         env = dict(re.findall(r'^  (PYTHON\w+): "(.*)"$', _workflow_text("ci.yml").split("\njobs:")[0], re.M))
+        checked = 0
+        for job, block in _ci_job_blocks().items():
+            header, *steps = re.split(r"^      - ", "\n".join(block), flags=re.M)
+            for step in steps:
+                if not re.search(r"tail -n 1 .*grep -qx 'OK'", step):
+                    continue
+                checked += 1
+                effective = env.get("PYTHONUNBUFFERED")
+                for scope, indent in ((header, 6), (step, 10)):
+                    for value in re.findall(rf"^ {{{indent}}}PYTHONUNBUFFERED: *(.*)$", scope, re.M):
+                        effective = value.strip().strip("'\"")
+                self.assertEqual(effective, "1", f"{job} {step.splitlines()[0]}")
+        self.assertGreaterEqual(checked, 15)
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "test_said.py").write_text(
                 "import unittest\nclass Said(unittest.TestCase):\n    def test_it(self): print('said')\n",
@@ -4515,7 +4528,7 @@ class PublicExportJobTests(unittest.TestCase):
                      'gates="$(head -n "$last" <<<"$output")"',
                      'audit="$(tail -n "+$((last + 1))" <<<"$output")"',
                      "if grep -q '^\\[FAIL\\] ' <<<\"$gates\"; then",
-                     'if ! grep -q "PROVENANCE_UNVERIFIED" <<<"$audit"; then'):
+                     'if ! tail -n 5 <<<"$audit" | awk'):
             self.assertIn(line, export)
         self.assertNotIn('grep -q "PROVENANCE_UNVERIFIED" <<<"$output"', export)
         # Review 2387 (Fable) R2: a gate failing after a forged pass line landed in the audit half.
@@ -4532,13 +4545,25 @@ class PublicExportJobTests(unittest.TestCase):
             self.skipTest(reason)
         script = _step_script(_named_step("\n".join(self.blocks["public_export"]), self.EXPORT_STEP))
         passed = "[ALL GATES PASSED] Public-export gates verified.\n"
-        refused = passed + "[FAIL] Candidate-Tree Audit: PROVENANCE_UNVERIFIED"
+        refusal = (passed + "[START] Public export\n[START] Candidate-Tree Audit\n"
+                   "[FAIL] Candidate-Tree Audit elapsed=1.20s: PROVENANCE_UNVERIFIED: "
+                   "assets/public_provenance_ledger.json: no externally trusted provenance ledger supplied\n"
+                   "publication audit: FAIL (1 findings across 10 candidate files, candidate content)\n"
+                   "ERROR: exported candidate failed the candidate-tree public audit before promotion.\n")
+        end = "[END] Public export elapsed=2.50s"
+        refused = refusal + end
         stub = """
         python() { echo "$report"; return "$rc_export"; }
         tee() { command tee "$@"; return "$rc_tee"; }
         """
         for report, export, tee, ok in (
             (refused, 1, 0, True), (refused, 0, 0, False), (refused, 1, 1, False),
+            (refused, 137, 0, False), (refused, 2, 0, False), (refusal, 1, 0, False),
+            (refusal + "[FAIL] Another gate\n" + end, 1, 0, False),
+            (refused.replace("[START] Candidate", "ERROR: failed export\n[START] Candidate"), 1, 0, False),
+            (refused + "\n[FAIL] Later error", 1, 0, False),
+            (refused.replace("1 findings", "2 findings"), 1, 0, False),
+            (refused.replace("[FAIL] Candidate-Tree", "[FAIL] Other"), 1, 0, False),
             ("[FAIL] Publication Audit\n" + refused, 1, 0, False),
             ("PROVENANCE_UNVERIFIED\n" + passed + "other error", 1, 0, False),
         ):
@@ -8960,7 +8985,10 @@ class InfrastructureRetryTests(unittest.TestCase):
                 self.assertEqual(len(lines), len(expected) + bool(success))
                 if success:
                     self.assertIn("run --init ", lines[-1])
-                    self.assertIn(expected[-1], lines[-1])
+                    self.assertEqual(lines[-1], "run --init --pull=never -d --rm --name fedora "
+                                     "-v /repo:/repo -w /repo -v /tmp:/tmp -e GITHUB_WORKSPACE -e RUNNER_TEMP "
+                                     "-e SR_SOURCE_COMMIT -e GITHUB_EVENT_NAME -e GITHUB_ACTIONS -e CI "
+                                     f"{expected[-1]} tail -f /dev/null")
                 self.assertEqual(done.returncode, start_rc if success else 1, done.stderr)
 
 

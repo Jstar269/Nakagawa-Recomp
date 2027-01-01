@@ -267,8 +267,9 @@ class TestPublicExport(unittest.TestCase):
             with self.subTest(report=report):
                 res = history_audit_gate_result(report)
                 self.assertFalse(res.passed, res.detail)
-        clean = {"summary": {"total_findings": 0, "category_counts": {}},
-                 "baseline": {"total_commits": 2, "total_objects": 9}}
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_synthetic_repo(Path(tmp), sensitive=False)
+            clean = history_audit.generate_full_history_audit_report(Path(tmp))
         self.assertTrue(history_audit_gate_result(clean).passed)
         crashed = subprocess.CompletedProcess([], 2, json.dumps(clean), "history_audit: internal error")
         with mock.patch.object(build_public_export.subprocess, "run", return_value=crashed):
@@ -280,14 +281,50 @@ class TestPublicExport(unittest.TestCase):
         res = run_sbom_verification()
         self.assertTrue(res.passed, f"sbom_verification gate failed: {res.detail}")
 
+    def test_interrupted_candidate_audit_cannot_report_the_expected_refusal(self):
+        refusal = "PROVENANCE_UNVERIFIED: assets/public_provenance_ledger.json: no trusted ledger"
+        for code in (-9, 2):
+            child = subprocess.CompletedProcess([], code, "", refusal)
+            with self.subTest(code=code), mock.patch.object(build_public_export.subprocess, "run", return_value=child):
+                gate = run_candidate_audit(ROOT)
+                self.assertFalse(gate.passed)
+                self.assertIn(f"publish_audit exited {code}", gate.detail)
+
+    def test_only_completed_source_history_findings_are_informational(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_synthetic_repo(root, sensitive=True)
+            report = history_audit.generate_full_history_audit_report(root)
+        good = build_public_export.GateResult("other", True, "checked")
+        for rc, body, expected in (
+            (1, report, 0), (2, None, 1), (-9, None, 1), (0, {}, 1),
+            (1, dict(report, reviewed_findings=None), 1), (1, dict(report, large_blobs=None), 1),
+            (1, dict(report, baseline={"total_commits": 1, "total_objects": 1}), 1),
+            (1, {"summary": report["summary"]}, 1), (1, dict(report, findings=[]), 1),
+            (2, report, 1), (0, report, 1),
+        ):
+            child = subprocess.CompletedProcess([], rc, json.dumps(body) if body is not None else "", "")
+            with self.subTest(rc=rc, body=body), contextlib.ExitStack() as stack:
+                for name in ("check_unresolved_legal_blockers", "run_publish_audit", "run_sbom_verification"):
+                    stack.enter_context(mock.patch.object(build_public_export, name, return_value=good))
+                stack.enter_context(mock.patch.object(sys, "argv", ["export", "--verify-only", "--public-safe-profile"]))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                run = stack.enter_context(mock.patch.object(build_public_export.subprocess, "run", return_value=child))
+                self.assertEqual(build_public_export.main(), expected)
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[0], [sys.executable, str(ROOT / "tools/history_audit.py"), "--json"])
+
     def test_export_reports_each_gate_before_starting_the_next(self):
         out = io.StringIO()
+        flushed = []
+        out.flush = lambda: flushed.append(out.getvalue())
         names = ("Legal Blockers", "Publication Audit", "Full-History Audit", "SBOM Verification")
 
         def check(name):
             def run(_):
                 self.assertTrue(out.getvalue().endswith(f"[START] {name}\n"), out.getvalue())
                 self.assertEqual(out.getvalue().count("elapsed="), names.index(name))
+                self.assertEqual(flushed[-1], out.getvalue(), name)
                 return build_public_export.GateResult(name, name != names[1], "checked")
             return run
 

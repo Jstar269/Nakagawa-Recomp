@@ -1155,7 +1155,14 @@ class BuildEvidenceFieldTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root, report = self._tree(temp)
             evidence = report["build_evidence"]
-            for invalid in (driver, driver + tools[:-1], driver + tools.replace(f"as:{digest}", "as:unavailable"),
+            clang = f"clang:{digest}|version=18.0.3|version-line:{digest}|clang-18:{digest}|ld.lld:{digest}"
+            evidence["compiler_identity"] = clang
+            tq.verify_build_evidence(report, root)
+            for invalid in (driver + f"|cc1:{digest}", driver + f"|cc1:{digest}|as:{digest}",
+                            driver.replace("14.2.0", "unavailable") + tools,
+                            driver + tools.replace("|as:", "|other:"), clang.rsplit("|", 1)[0],
+                            clang.replace(f"|version-line:{digest}", ""),
+                            driver, driver + tools[:-1], driver + tools.replace(f"as:{digest}", "as:unavailable"),
                             driver.replace("14.2.0", "") + tools, driver + tools.replace("as:", ":")):
                 with self.subTest(invalid=invalid), self.assertRaisesRegex(tq.QualificationError, "BUILD_EVIDENCE_INVALID"):
                     evidence["compiler_identity"] = invalid
@@ -1335,12 +1342,17 @@ class BuildSmokeStepTests(unittest.TestCase):
         return "" if "status" in cmd else "a" * 40
 
     def test_unavailable_compiler_is_refused_before_building(self):
+        for identity in ("gcc:unavailable", "gcc:" + "b" * 64 + "|version=14.2.0|cc1:" + "c" * 64):
+            with self.subTest(identity=identity):
+                self._assert_refused_before_build(identity)
+
+    def _assert_refused_before_build(self, identity):
         with tempfile.TemporaryDirectory(prefix="tq-nocc-") as temp:
             args = self._args(Path(temp))
             out = io.StringIO()
             with mock.patch.object(tq.subprocess, "check_output", side_effect=self._git), \
                     mock.patch.object(tq.subprocess, "run") as run, \
-                    mock.patch.object(tq, "compiler_identity", return_value="gcc:unavailable"), \
+                    mock.patch.object(tq, "compiler_identity", return_value=identity), \
                     contextlib.redirect_stdout(out):
                 self.assertEqual(tq.cmd_build_smoke(args), 2)
             run.assert_not_called()

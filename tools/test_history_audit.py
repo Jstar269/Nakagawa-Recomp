@@ -509,7 +509,13 @@ class TestHistoryAudit(unittest.TestCase):
             report = history_audit.generate_full_history_audit_report(root, reviewed)
             self.assertEqual(report["status"], "OK")
             self.assertEqual(report["summary"]["reviewed_findings"], 1)
-            self.assertEqual(report["reviewed_findings"][0]["reason"], "synthetic fixture")
+            accepted = report["reviewed_findings"][0]
+            self.assertEqual(accepted["reason"], "synthetic fixture")
+            self.assertEqual(accepted["commit"], "blob:" + blob[:12])
+            self._write_reviewed(reviewed, [{
+                "blob": blob[:12] + "0" * 28, "code": accepted["code"],
+                "path": accepted["path"], "reason": "same prefix"}])
+            self.assertEqual(history_audit.generate_full_history_audit_report(root, reviewed)["status"], "FAIL")
 
     def test_reviewed_blob_accepts_its_path_findings(self):
         """A prohibited-extension finding names its blob like a content finding does, so the
@@ -520,7 +526,7 @@ class TestHistoryAudit(unittest.TestCase):
             blob = self._repo_with_removed_blob(root, "guest.prx", "synthetic fixture bytes\n")
             findings = [f for f in history_audit.audit_history_tree_paths(root)
                         if f.code == "HISTORICAL_PROHIBITED_EXTENSION"]
-            self.assertEqual([f.commit for f in findings], ["blob:" + blob[:12]])
+            self.assertEqual([f.to_dict()["commit"] for f in findings], ["blob:" + blob[:12]])
             reviewed = Path(tmp) / "reviewed.json"
             self._write_reviewed(reviewed, [{
                 "blob": blob, "code": "HISTORICAL_PROHIBITED_EXTENSION",
@@ -529,7 +535,7 @@ class TestHistoryAudit(unittest.TestCase):
             self.assertEqual(report["status"], "OK")
             self.assertEqual(report["summary"]["reviewed_findings"], 1)
             self._write_reviewed(reviewed, [{
-                "blob": "0" * 40, "code": "HISTORICAL_PROHIBITED_EXTENSION",
+                "blob": blob[:12] + "0" * 28, "code": "HISTORICAL_PROHIBITED_EXTENSION",
                 "path": "guest.prx", "reason": "different content"}])
             report = history_audit.generate_full_history_audit_report(root, reviewed)
             self.assertEqual(report["status"], "FAIL")
@@ -551,7 +557,7 @@ class TestHistoryAudit(unittest.TestCase):
             run_git(["commit", "-qm", "gitlink"], cwd=root, check=True)
             findings = [f for f in history_audit.audit_history_tree_paths(root)
                         if f.code == "HISTORICAL_PATH_PREFIX"]
-            self.assertEqual([(f.commit, f.path) for f in findings], [(linked[:12], "build/sub")])
+            self.assertEqual([(f.to_dict()["commit"], f.path) for f in findings], [(linked[:12], "build/sub")])
             reviewed = Path(tmp) / "reviewed.json"
             self._write_reviewed(reviewed, [{
                 "commit": linked, "code": "HISTORICAL_PATH_PREFIX",
@@ -560,7 +566,7 @@ class TestHistoryAudit(unittest.TestCase):
             self.assertEqual(report["status"], "OK")
             self.assertEqual(report["summary"]["reviewed_findings"], 1)
             self._write_reviewed(reviewed, [{
-                "commit": "0" * 40, "code": "HISTORICAL_PATH_PREFIX",
+                "commit": linked[:12] + "0" * 28, "code": "HISTORICAL_PATH_PREFIX",
                 "path": "build/sub", "reason": "different commit"}])
             report = history_audit.generate_full_history_audit_report(root, reviewed)
             self.assertEqual(report["status"], "FAIL")
@@ -598,7 +604,7 @@ class TestHistoryAudit(unittest.TestCase):
                 f"Landed from {root_literal}/landings/landing.json and {user_path}.")
             findings = history_audit.audit_history_commit_metadata(
                 root, private_roots=(root_literal.upper(),))
-        codes = sorted((f.code, f.commit, f.path) for f in findings)
+        codes = sorted((f.code, f.to_dict()["commit"], f.path) for f in findings)
         self.assertEqual(codes, [
             ("COMMIT_LOG_LOCAL_PATH", sha[:12], "<commit_message>"),
             ("COMMIT_LOG_PRIVATE_ROOT", sha[:12], "<commit_message>"),
@@ -632,7 +638,7 @@ class TestHistoryAudit(unittest.TestCase):
                 self.assertEqual(report["status"], "OK", report["findings"])
                 self.assertEqual(report["summary"]["reviewed_findings"], 1)
                 self._write_reviewed(reviewed, [{
-                    "commit": "0" * 40, "code": "COMMIT_LOG_PRIVATE_ROOT",
+                    "commit": sha[:12] + "0" * 28, "code": "COMMIT_LOG_PRIVATE_ROOT",
                     "path": "<commit_message>", "reason": "a different commit"}])
                 report = history_audit.generate_full_history_audit_report(root, reviewed)
                 self.assertEqual(report["status"], "FAIL")
@@ -998,7 +1004,7 @@ class TestHistoryAudit(unittest.TestCase):
                 with self.subTest(body=body), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
                     sha = self._repo_with_message(root, "clean subject", body)
-                    found = [(f.code, f.commit) for f in history_audit.audit_history_commit_metadata(
+                    found = [(f.code, f.to_dict()["commit"]) for f in history_audit.audit_history_commit_metadata(
                         root, private_roots=("Q:/nowhere",))]
                     self.assertIn((code, sha[:12]), found)
 

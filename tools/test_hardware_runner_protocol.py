@@ -657,7 +657,8 @@ class SimulatedPsplinkTransport:
             if case_id == "transport-write":
                 result_record = (
                     "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-TRANSPORT-001 "
-                    "case_id=host0-write-readback status=PASS result=0x00000000\n"
+                    "case_id=host0-write-readback status=PASS result=0x00000000 "
+                    "out0=0x00000000 out1=0x00000040 out2=0x00000040 out3=0x00000001 out4=0x000000de\n"
                 )
             elif case_id == "model-profile":
                 result_record = (

@@ -46,7 +46,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 import nk_cli  # noqa: E402
-from nk_core.package_cache import compiler_identity  # noqa: E402
+from nk_core.package_cache import compiler_identity, valid_compiler_identity  # noqa: E402
 import title_manifest  # noqa: E402
 
 MANIFEST_SCHEMA = ROOT / "assets" / "title_manifest.schema.json"
@@ -614,13 +614,6 @@ def build_evidence(build_root: Path, title_id: str, compiler: str, revision: str
             "compiler_identity": compiler, "compile_result": "PASS"}
 
 
-# package_cache records the driver alone in older reports. New ones add the version
-# and the hashes of the programs the driver runs (the list varies with Clang).
-_COMPILER_IDENTITY = re.compile(
-    r"[^:|\r\n]+:[0-9a-f]{64}(?:\|version=[^|\r\n]+(?:\|[^:|\r\n]+:[0-9a-f]{64})+)?"
-)
-
-
 def verify_build_evidence(report: dict, build_root: Path) -> None:
     evidence = report.get("build_evidence")
     if not isinstance(evidence, dict):
@@ -630,7 +623,7 @@ def verify_build_evidence(report: dict, build_root: Path) -> None:
         raise QualificationError("BUILD_EVIDENCE_INVALID")
     if (not re.fullmatch(r"[0-9a-f]{40,64}", str(evidence.get("source_revision", "")))
             or not re.fullmatch(r"[0-9a-f]{64}", str(evidence.get("artifact_sha256", "")))
-            or not _COMPILER_IDENTITY.fullmatch(str(evidence.get("compiler_identity", "")))
+            or not valid_compiler_identity(str(evidence.get("compiler_identity", "")))
             or evidence.get("compile_result") != "PASS"
             or report.get("stages", {}).get("compile", {}).get("status") != "PASS"):
         raise QualificationError("BUILD_EVIDENCE_INVALID")
@@ -790,7 +783,7 @@ def cmd_build_smoke(args: argparse.Namespace) -> int:
             raise QualificationError("BUILD_SOURCE_DIRTY: working tree has uncommitted changes")
         revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
         compiler = compiler_identity(args.compiler, repository_root=ROOT)
-        if compiler.endswith(":unavailable"):
+        if not valid_compiler_identity(compiler):
             raise QualificationError("BUILD_COMPILER_UNAVAILABLE")
         artifact = args.build_root / "display-smoke-v1" / "display-smoke-v1"
         artifact.unlink(missing_ok=True)

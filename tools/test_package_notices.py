@@ -1700,11 +1700,11 @@ def stop_between(self, target):
     return move(self, target)
 
 
-if role == "copying":
+if role in ("copying", "interrupted"):
     copy = stage_runtime_dlls.shutil.copyfile
 
     def hold_copy(source, destination):
-        if Path(destination).name == "SDL3_ttf.dll":
+        if Path(source).name == "SDL3_ttf.dll":
             with Path(destination).open("wb") as out:
                 out.write(b"MZ")
                 out.flush()
@@ -1725,6 +1725,11 @@ if role == "second":
             mark("second-waits")
             return lock(folder)
         package_notices._sole_writer = told
+if role in ("interrupted", "retry"):
+    stage_runtime_dlls.stage_runtime_dlls(
+        Path(package), roots=["SDL3_ttf.dll"], search_dirs=[Path(dlls)], env={},
+        imports_of=package_notices.parse_pe_imports, notices=False)
+    sys.exit(0)
 try:
     stage_runtime_dlls.stage_runtime_dlls(
         Path(package), search_dirs=[Path(dlls)], env={}, imports_of=lambda path: GRAPH.get(path.name, []),
@@ -1800,6 +1805,20 @@ class TwoStagingStepsTests(unittest.TestCase):
                      "RELINK.md", *package_notices.PROJECT_NOTICE_FILES):
             self.assertIn(name, tree)
         return tree
+
+    def test_killed_copy_leaves_no_partial_dll_for_default_staging(self) -> None:
+        package = self._folder("interrupted")
+        marks = self.tmp / "marks"
+        (self.dlls / "SDL3_ttf.dll").write_bytes(synthetic_pe("SDL3.dll"))
+        (self.dlls / "SDL3.dll").write_bytes(synthetic_pe())
+        writer = self._start(package, marks, "interrupted")
+        self._wait_for(marks / "between", writer)
+        writer.kill()
+        writer.communicate(timeout=30)
+        self.assertNotEqual(writer.returncode, 0)
+        self._ends_well(self._start(package, marks, "retry"), "default staging after a killed writer")
+        for name in ("SDL3_ttf.dll", "SDL3.dll"):
+            self.assertEqual((package / name).read_bytes(), (self.dlls / name).read_bytes())
 
     def test_two_steps_on_one_folder_both_end_well(self) -> None:
         alone = self._alone()

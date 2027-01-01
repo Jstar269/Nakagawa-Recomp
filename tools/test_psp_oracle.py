@@ -1069,6 +1069,38 @@ class NewProbeResultParserTests(unittest.TestCase):
                 with self.assertRaisesRegex(ProtocolError, rows[0].case_id + " result="):
                     run_psplink._parse_campaign_records(body.replace(word, word[:-1], 1), case)
 
+    def test_campaign_requires_each_emitted_word(self) -> None:
+        # probe.c emits five transport outputs and three model outputs. The model values
+        # are the PSP-SYSTEM-001 measurement in docs/HARDWARE_ORACLE.md.
+        captures = Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle_captures"
+        transport = (captures / "transport_write.20261008-run3.txt").read_text(encoding="utf-8")
+        model = transport.splitlines()[0] + "\n" + (
+            "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-SYSTEM-001 case_id=model-profile "
+            "status=PASS result=0x00000003 out0=0x00000003 out1=0x06060110 out2=0x000000de\n")
+        for case, body in (("transport-write", transport), ("model-profile", model)):
+            self.assertTrue(_campaign_stream_complete(body, case))
+            for name, value in parse_output(body.split("NAKAGAWA_PSP_COMPLETE")[0]).results[0].values:
+                with self.subTest(case=case, missing=name):
+                    self.assertFalse(_campaign_stream_complete(body.replace(f" {name}={value}", ""), case))
+                for damaged in (value[:-1], value + "0"):
+                    with self.subTest(case=case, word=name, damaged=damaged):
+                        changed = body.replace(f"{name}={value}", f"{name}={damaged}")
+                        self.assertFalse(_campaign_stream_complete(changed, case))
+        self.assertFalse(_campaign_stream_complete(transport.split(" result=")[0], "transport-write"))
+        legacy = model.replace("0x00000003", "0x3").replace("0x000000de", "0xde")
+        self.assertTrue(_campaign_stream_complete(legacy, "model-profile"))
+        self.assertFalse(_campaign_stream_complete(legacy.replace("06060110", "0606011"), "model-profile"))
+        self.assertFalse(_campaign_stream_complete(legacy.replace("0xde", "0x123456789"), "model-profile"))
+
+    def test_dma_requires_a_result_and_checks_current_words(self) -> None:
+        # The retained dmac_matrix_stream fixture predates probe.c's padded output.
+        matrix = dmac_matrix_stream()
+        self.assertFalse(_campaign_stream_complete(matrix.replace(" result=0x0", "", 1), "dma-size-matrix"))
+        padded = re.sub(r"(?<==)0x[0-9a-f]+", lambda m: f"0x{int(m[0], 16):08x}", matrix)
+        self.assertTrue(_campaign_stream_complete(padded, "dma-size-matrix"))
+        short = padded.replace("out4=0x00000010", "out4=0x0000001", 1)
+        self.assertFalse(_campaign_stream_complete(short, "dma-size-matrix"))
+
     def test_dma_and_model_readers_accept_one_to_sixteen_digits(self) -> None:
         matrix = dmac_matrix_stream()
         model = matrix.splitlines()[0] + "\n" + (
@@ -2495,7 +2527,7 @@ class PspOracleRunnerTests(unittest.TestCase):
                 self.assertTrue(_campaign_stream_complete(text, "new-complete-case"))
             with patch.dict(
                 "psp_oracle.run_psplink._SINGLE_RECORD_CAMPAIGN_CASES",
-                {"new-single-case": ("SMOKE", "one")},
+                {"new-single-case": ("SMOKE", "one", 0)},
             ):
                 self.assertTrue(_campaign_stream_complete(text, "new-single-case"))
         finally:
