@@ -26,9 +26,9 @@
  * environment.
  *
  * The feature is guest-visible (docs/ENHANCEMENT_CONTRACT.md, the section 11.3 entry "Sharp Game
- * Text"): each present commits the frame, rebuilt glyphs included, to guest VRAM. It is not admitted
- * under section 11.2: it has a launch-line key but no library or per-title switch yet, so a run that
- * turns it on says so at start.
+ * Text"): each present commits the frame, rebuilt glyphs included, to guest VRAM. The library
+ * and each title have a switch. A run that turns it on says so at start (not yet admitted under
+ * section 11.2).
  */
 #ifndef NK_GLYPH_RECON_H
 #define NK_GLYPH_RECON_H
@@ -41,14 +41,14 @@ extern "C" {
 #endif
 
 /* A rectangle is rebuilt only when each side lies in this range of texels: smaller is not text, and
- * larger is a picture. The rebuilt tile is at most 64 * 6 = 384 texels on a side. */
+ * larger is a picture. The rebuilt tile is at most 64 * 8 = 512 texels on a side. */
 #define NK_GLYPH_MIN_SIDE 4
 #define NK_GLYPH_MAX_SIDE 64
 /* The factors a rebuild takes: the render scale, which the draw's device pixels line up with. The Vulkan
- * renderer runs at 1 to 4 (MAX_SCALE in ge_gpu.c, asserted there), so a run uses 2 to 4; the rebuild itself is
- * tested up to 6. */
+ * renderer runs at 1 to 8 (MAX_SCALE in ge_gpu.c, asserted there), so a run uses 2 to 8, and the rebuild is
+ * tested up to 8. */
 #define NK_GLYPH_MIN_FACTOR 2
-#define NK_GLYPH_MAX_FACTOR 6
+#define NK_GLYPH_MAX_FACTOR 8
 /* How much of a block is rebuilt as an edge, decided by the largest difference between two neighbouring texels in
  * the 3 x 3 around it (coverage, 0 to 1). Below NK_GLYPH_EDGE_LOW the block is the smooth bicubic field shifted to
  * keep the texel's coverage; above NK_GLYPH_EDGE_HIGH it is a one-pixel ramp fitted to that coverage; between them
@@ -73,9 +73,8 @@ extern "C" {
 #define NK_GLYPH_PARTIAL_LOW 16
 #define NK_GLYPH_PARTIAL_HIGH 240
 #define NK_GLYPH_SOFT_RATIO 1.2f
-/* Rectangles checked or rebuilt per present, a fixed count, never a time budget: a run is the same
- * whatever the host's speed. A glyph past the count is drawn as the game made it for that frame and is
- * offered again by the next draw. */
+/* Draws that can start a check or rebuild of new or changed text per present. One check can compare every tile on a
+ * changed page. A draw past the limit uses the game's own picture. */
 #define NK_GLYPH_PER_PRESENT 48
 /* The downsample check: each texel of the 1x rectangle must equal the mean of its f x f block of
  * the rebuilt tile within this many 8-bit steps. Quantizing the tile costs at most half a step. */

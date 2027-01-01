@@ -16,6 +16,7 @@
 #endif
 
 #include "nk_overlay.h"
+#include "../../src/core/nk_shared_helpers.h"
 #include "../../src/rt/ace.h" /* every part on, for the pause caption; ace.c is included at the end */
 #include "nk_ui_draw.h"
 #include "nk_ui_text.h"
@@ -350,8 +351,17 @@ static void test_ace(void) {
     action = frame_with(ui, &state, &model, NK_UI_EV_NAV, NK_UI_DIR_LEFT);
     CHECK(action.kind == NK_OVERLAY_ACT_SET_READOUT && action.value == 0, "left turns it off");
     nk_ui_destroy(ui);
+    {
+        static const int expected[] = {1, 2, 3, 4, 8};
+        static const int launcher[] = NK_RENDER_SCALE_CHOICES;
+        static const int overlay[] = NK_OVERLAY_RENDER_SCALES;
+        CHECK(sizeof(launcher) == sizeof(expected) && sizeof(overlay) == sizeof(expected) &&
+              !memcmp(launcher, expected, sizeof(expected)) && !memcmp(overlay, expected, sizeof(expected)),
+              "the launcher and overlay offer the same five render scales in order");
+    }
+
     /* The render scale's row (ge_gpu.h, #3391): none in an authentic run (a zeroed model); in an
-       Enhanced or Ace run left and right step along 1x to 4x and stop at the ends, Confirm wraps,
+       Enhanced or Ace run left and right step along 1x to 4x and 8x and stop at the ends, Confirm wraps,
        and a refused change says what to do in place of the description. */
     ui = overlay_ui(1280, 800, 1.0f);
     if (ui == NULL) return;
@@ -374,8 +384,11 @@ static void test_ace(void) {
     {
         static const struct { int scale; NkUiEventType event; NkUiNavDir dir; int want; } steps[] = {
             {2, NK_UI_EV_NAV, NK_UI_DIR_RIGHT, 3}, {2, NK_UI_EV_NAV, NK_UI_DIR_LEFT, 1},
-            {1, NK_UI_EV_NAV, NK_UI_DIR_LEFT, 0},  {4, NK_UI_EV_NAV, NK_UI_DIR_RIGHT, 0},
-            {3, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE, 4}, {4, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE, 1},
+            {1, NK_UI_EV_NAV, NK_UI_DIR_LEFT, 0},  {4, NK_UI_EV_NAV, NK_UI_DIR_RIGHT, 8},
+            {8, NK_UI_EV_NAV, NK_UI_DIR_RIGHT, 0}, {8, NK_UI_EV_NAV, NK_UI_DIR_LEFT, 4},
+            {6, NK_UI_EV_NAV, NK_UI_DIR_RIGHT, 8}, {6, NK_UI_EV_NAV, NK_UI_DIR_LEFT, 3},
+            {3, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE, 4}, {4, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE, 8},
+            {8, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE, 1},
         };
         for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); ++i) {
             model.render_scale = steps[i].scale;
@@ -383,7 +396,7 @@ static void test_ace(void) {
             action = frame_with(ui, &state, &model, steps[i].event, steps[i].dir);
             CHECK(steps[i].want ? action.kind == NK_OVERLAY_ACT_SET_RENDER_SCALE && action.value == steps[i].want
                                 : action.kind == NK_OVERLAY_ACT_NONE,
-                  "a step names the scale it goes to, and there is none past 1x or 4x");
+                  "a step names the scale it goes to, and there is none past 1x or 8x");
         }
     }
     model.render_scale_note = "Couldn't change it. Try a lower scale.";
