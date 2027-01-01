@@ -748,6 +748,26 @@ static int gst_cell_budget(void) {
     if (!gst_cell(0, 20.0f, 20.0f) || s_cnt_gl_bound != start + 4)
         return gst_fail("allocation", "the large page did not recover");
     printf("gpu glyph selftest: PASS allocation: the smaller page drew in all three presents at %dx\n", s_scale);
+
+    /* A rectangle that gets no memory waits alone: its neighbour on the same page is drawn sharp in every present. */
+    gst_reset();
+    gst_put(small, glyphs);
+    gst_state(small, GST_W, GST_H);
+    const uint64_t from = s_cnt_gl_bound, tries = s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY];
+    s_selftest_tile_fail = 1;   /* cell 0, at x = 0 */
+    for (int frame = 0; ok && frame < 64; frame++) {
+        s_cnt_present_cpu++;
+        ok = gst_cell(0, 20.0f, 20.0f) && gst_cell(16, 60.0f, 20.0f);
+    }
+    s_selftest_tile_fail = 0;
+    const uint64_t drawn = s_cnt_gl_bound - from, tried = s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY] - tries;
+    if (!ok || drawn != 64u || tried != 7u)   /* waits of 1, 2, 4, 8, 16 and 32 presents between seven tries */
+        return gst_fail("neighbour", "%dx: %llu sharp draws beside the failing rectangle, which was tried %llu times (want 64, 7)",
+                        s_scale, (unsigned long long)drawn, (unsigned long long)tried);
+    s_cnt_present_cpu += 64;
+    if (!gst_cell(0, 20.0f, 20.0f) || s_cnt_gl_bound != from + 65)
+        return gst_fail("neighbour", "the failing rectangle did not come back once it had memory");
+    printf("gpu glyph selftest: PASS neighbour: 64 sharp draws beside a rectangle without memory at %dx\n", s_scale);
     return 1;
 }
 

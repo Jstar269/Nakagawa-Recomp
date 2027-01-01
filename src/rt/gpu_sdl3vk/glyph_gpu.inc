@@ -42,6 +42,8 @@ typedef struct GlTile {
     uint8_t state, verdict;   /* GL_TILE_*, NkGlyphVerdict */
     uint64_t rect_hash;       /* of the page's texels in the rectangle when it was checked */
     uint64_t entry_gen;      /* the entry content (generation) it was checked against */
+    uint64_t retry_present;  /* after a failure of this rectangle alone: no new try before this present */
+    unsigned retry_delay;
 } GlTile;
 
 typedef struct GlSet {
@@ -145,12 +147,26 @@ static void tex_gl_free(TexEnt *e) {
     e->gl = NULL;
 }
 
-/* A resource failure holds new work on this page until the next present. Repeated
- * failures double the wait up to 64 presents. Already built tiles remain usable. */
-static void gl_defer(TexEnt *e) {
-    if (e->gl_retry_delay < 64) e->gl_retry_delay = e->gl_retry_delay ? 2 * e->gl_retry_delay : 1;
-    e->gl_retry_present = xs_now() + e->gl_retry_delay;
+/* A failure holds new work until the next present; repeated failures double the wait up to 64 presents.
+ * Already built tiles remain usable. */
+static void gl_wait(uint64_t *present, unsigned *delay) {
+    if (*delay < 64) *delay = *delay ? 2 * *delay : 1;
+    *present = xs_now() + *delay;
 }
+
+/* The page's tile table or image could not be made: every tile of the page waits. */
+static void gl_defer(TexEnt *e) { gl_wait(&e->gl_retry_present, &e->gl_retry_delay); }
+
+/* One rectangle could not be rebuilt or uploaded: it waits alone, its neighbours on the page go on. */
+static void gl_defer_tile(GlTile *t) {
+    gl_wait(&t->retry_present, &t->retry_delay);
+    t->state = GL_TILE_REFUSED;
+    t->verdict = (uint8_t)NK_GLYPH_REFUSE_MEMORY;
+}
+
+#ifdef SR_GPU_COHERENCE_SELFTEST
+static int s_selftest_tile_fail;   /* x + 1 of the rectangle whose rebuild gets no memory, 0: none */
+#endif
 
 /* The entry's table of tiles, made the first time a 1:1 sprite over an eligible page asks. */
 static GlSet *gl_tiles_for(TexEnt *e, int factor) {
@@ -339,7 +355,7 @@ static int glyph_apply(Batch *b, TexEnt *e, float ul, float ur, float vt, float 
     if (retry || !(t && fresh && t->entry_gen == GL_KEY(e))) {
 #endif
         /* New, stale, or the page changed since the tiles were compared: the page is decoded once per content. */
-        if (xs_now() < e->gl_retry_present || !gl_take_op()) return 0;
+        if (xs_now() < e->gl_retry_present || (t && xs_now() < t->retry_present) || !gl_take_op()) return 0;
         gl_decode(e);
         if (!g && !(g = gl_tiles_for(e, f))) {
             gl_defer(e);
@@ -358,13 +374,16 @@ static int glyph_apply(Batch *b, TexEnt *e, float ul, float ur, float vt, float 
                 return 0;
             }
             static uint32_t tile[GL_TILE_SIDE * GL_TILE_SIDE];
-            const NkGlyphVerdict v = nk_glyph_rebuild(s_gl_page, e->w, e->h, x0, y0, w, h, f, tile);
+            NkGlyphVerdict v = nk_glyph_rebuild(s_gl_page, e->w, e->h, x0, y0, w, h, f, tile);
+#ifdef SR_GPU_COHERENCE_SELFTEST
+            if (s_selftest_tile_fail == x0 + 1) v = NK_GLYPH_REFUSE_MEMORY;
+#endif
             t->rect_hash = gl_hash_rect(s_gl_page, e->w, x0, y0, w, h);
             t->entry_gen = GL_KEY(e);
             t->verdict = (uint8_t)v;
             if (v != NK_GLYPH_OK) {
                 t->state = GL_TILE_REFUSED;
-                if (v == NK_GLYPH_REFUSE_MEMORY) gl_defer(e);
+                if (v == NK_GLYPH_REFUSE_MEMORY) gl_defer_tile(t);
                 s_cnt_gl_refused[v]++;
             } else if (!gl_image_for(e, g)) {
                 t->state = GL_TILE_REFUSED;
@@ -373,12 +392,10 @@ static int glyph_apply(Batch *b, TexEnt *e, float ul, float ur, float vt, float 
             } else {
                 if (e->pending) submit_pending();   /* recorded batches may sample the image */
                 if (!gl_store(g, t, tile)) {
-                    gl_defer(e);
-                    t->state = GL_TILE_REFUSED;
-                    t->verdict = (uint8_t)NK_GLYPH_REFUSE_MEMORY;
+                    gl_defer_tile(t);
                     s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY]++;
                 } else {
-                    e->gl_retry_delay = 0;
+                    e->gl_retry_delay = t->retry_delay = 0;
                     t->state = GL_TILE_VALID;
                     s_cnt_gl_built++;
                 }
