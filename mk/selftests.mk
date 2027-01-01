@@ -837,9 +837,8 @@ endif
 
 # ge-raster-ref-selftest — project-authored GE triangle setup and rasterization
 # reference model (issue #696): 12.4 snapping, top-left coverage with a tiling
-# oracle, leftmost-anchored affine planes over the 256-segment setup reciprocal
-# framework, and the integer colour-factor product, under every SPEC_AMBIGUITY
-# reading.  Strict C99; not wired into the renderer.  No game inputs.
+# oracle, affine planes anchored on the long edge, the 256-segment setup reciprocal
+# framework and signed colour products. Strict C99. No game inputs.
 ge-raster-ref-selftest:
 	$(CC) -std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/rt \
 		-o $(BUILD_DIR)/ge_raster_ref_selftest.exe tests/native/ge_raster_ref_selftest.c src/rt/ge_raster_ref.c -lm
@@ -1734,6 +1733,9 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 		if [ "$$cell" = ngef-no-shadow ]; then export SR_GPU_TEX_SHADOW_DISABLE=1; fi; \
 		$(GPU_COHERENCE_LEG) --authentic --scale 1 --case "$$cell" || exit $$?; \
 	done
+	@for scale in 2 3 4; do for cell in psp-raster psp-dxt; do \
+		$(GPU_COHERENCE_LEG) --scale "$$scale" --case "$$cell" || exit $$?; \
+	done; done
 	$(GPU_COHERENCE_RUN) --scale 2 --case exact-modes
 	$(GPU_COHERENCE_RUN) --scale 4 --case exact-modes
 	$(GPU_COHERENCE_RUN) --scale 2 --case primitives
@@ -2018,6 +2020,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --validation --special 1 --case device-lost
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case kill-variants
 	$(GPU_COHERENCE_RUN) --scale 2 --case kill-variants
+	$(GPU_COHERENCE_RUN) --scale 2 --dst-read snapshot --case kill-variants
 	$(GPU_COHERENCE_RUN) --validation --kill-variants 1 --dst-read snapshot --case kill-variants
 	$(GPU_COHERENCE_RUN) --startup-check 1 --dst-read snapshot --case startup-check
 	$(GPU_COHERENCE_RUN) --startup-check 1 --depth 32 --kill-variants 1 --case startup-check
@@ -2970,10 +2973,8 @@ ge-thread-replay-selftest: ge-replay
 # overlap and nothing else. On the interlock path the capture must be NO_DIFFERENCE; a device
 # without the interlock refuses that path (sdl3vk prints the reason) and the leg is a SKIP.
 # The wide capture (a 512 scissor on a 512 stride) must compare clean, and so must the narrow one
-# (its draws on a 256 stride under a 480 scissor: both renderers stop at the stride, #2193). Then
-# fail-closed cells: a
-# scissor past 512 columns (the past capture: x2 600 on a 512 stride; both renderers draw up to
-# the stride, 512 at most), 33 targets
+# (a 480 scissor on a 256 stride reaches row 272, #6300). A scissor past 512 columns
+# (the past capture: x2 600 on a 512 stride), 33 targets
 # (one past the limit) and a stride past 1024 are INCOMPLETE (exit 5), and a capture with no
 # draw is NO_DRAWS (exit 6); none is ever NO_DIFFERENCE.
 # Before any of that, and with no Vulkan device: the stall capture (#3476), a list the runtime's
@@ -3149,7 +3150,7 @@ ge-first-bad-draw-selftest: ge-replay
 	if test $$result -eq 77; then cat $$log; echo "SKIP ge-first-bad-draw-selftest narrow (no Vulkan device)"; exit $(GE_FBD_SKIP_STATUS); fi; \
 	if test $$result -ne 0 || ! grep -Fq "result=NO_DIFFERENCE draws=4 " $$log; then \
 		cat $$log; echo "FAIL ge-first-bad-draw-selftest: the narrow capture (scissor 480 on a 256 stride) was not compared as NO_DIFFERENCE" >&2; exit 1; fi; \
-	echo "ge-first-bad-draw-selftest: the narrow capture is compared up to its stride, NO_DIFFERENCE"
+	echo "ge-first-bad-draw-selftest: the narrow capture includes row 272, NO_DIFFERENCE"
 	@log=$(GE_FBD_DIR)/stall-fbd.log; result=0; \
 	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/stall.ngef --first-bad-draw --report $(GE_FBD_DIR)/stall-fbd > $$log 2>&1 || result=$$?; \
 	if test $$result -eq 77; then cat $$log; echo "SKIP ge-first-bad-draw-selftest stall (no Vulkan device)"; exit $(GE_FBD_SKIP_STATUS); fi; \

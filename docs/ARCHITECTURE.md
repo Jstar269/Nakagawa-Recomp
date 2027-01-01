@@ -1871,6 +1871,11 @@ and every value a sceGe call returns stay on the runtime thread (`src/rt/hle_ge.
   callbacks run in list order. A stall address for the list in flight joins a queue instead: the
   thread runs to each address in turn, as the synchronous calls would. The queue holds 64; a call that
   finds it full waits for room, and stronger guest threads run meanwhile.
+- **Signals during an interrupt (#6341).** SUSPEND and CONTINUE callbacks wait for the handler to
+  return. A list waiting only for its signal reads as drawing (2). A real stall reads as stalled (3).
+  SUSPEND holds the next command until the callback returns. CONTINUE can reach the next SIGNAL or
+  FINISH first. This applies the mask results in `PSP-GE-SIGNAL-002` and the non-nesting examples in
+  `PSP-HLE-INTR-002` to VBLANK. That combination still needs a PSP recording.
 - **What differs.** A finish callback runs after the call that enqueued its list, not inside it.
   Ordinary RAM loads and stores have no gate. Without a sync, a guest that rewrites a list's vertices,
   texels or commands or reads what a transfer writes to RAM races the GE, as it presumably does on a

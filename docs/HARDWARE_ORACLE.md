@@ -87,9 +87,8 @@ gives every `ge-raster` cell (`test_ge_raster_cells_match_psp`), every `ge-weigh
 (`test_ge_weight_cells_match_psp`) and six of the nine `ge-rtt` cells (`test_ge_rtt_cells_match_psp`). The other
 three, `warm-noflush`, `warm-texsync` and `565-warm-noflush`, read old texels from a PSP's texture cache; the
 software GE has no such cache and shows the drawn colour there, which the test names as a known gap. On Vulkan at
-render scale 1 (`gpu_coherence_selftest --case psp-raster`, in the `ge-raster` entry below), 169 `ge-raster` cells equal the PSP and 20 stay within 2 per
-colour field of it (most differ by 1 or 2, depending on the driver); none is drawn by the software fallback. Other pixel evidence measured on a
-PSP but not in `ge_corpus.json`: PSP-GE-SAMPLE-001, PSP-GE-THROUGHZ-001, PSP-GE-MIP-001, PSP-GE-MIP-002,
+render scale 1 (`gpu_coherence_selftest --case psp-raster`), all 189 `ge-raster` cells must equal the PSP
+without software fallback. Other pixel evidence measured on a PSP but not in `ge_corpus.json`: PSP-GE-SAMPLE-001, PSP-GE-THROUGHZ-001, PSP-GE-MIP-001, PSP-GE-MIP-002,
 PSP-GE-LIGHT-001, PSP-GE-OVERLAP-001, PSP-GE-EXACT-001, -002 and -006, the colour cells of PSP-GE-RASTER-002 and the cells of PSP-GE-RASTER-003
 and PSP-GE-RASTER-004 (their entries below). Outside this project's PSP runs, or not checked by the gate yet:
 
@@ -106,7 +105,7 @@ and PSP-GE-RASTER-004 (their entries below). Outside this project's PSP runs, or
   PSP-GE-FAMILY-002 and the [public recordings below](#public-psp-recordings);
 - lighting, shade mapping and patches outside PSP-GE-LIGHT-001, PSP-GE-FAMILY-001 and those
   recordings, and other texture projection and texture-coordinate generation;
-- on Vulkan: render scales above 1, the 20 rounding cells (a known gap, tracked on #2808), and the
+- on Vulkan: scaled draws outside the raster and DXT checks below, and the
   `ge-weight` and `ge-rtt` cells, which no Vulkan case draws.
 
 ## Public PSP recordings
@@ -126,8 +125,8 @@ An `exact/` job compares one CRC32 of the 480 visible pixels per row, colour or 
 where the PSP rounds.
 
 A result that differs from the PSP has its own expected value, and any change to it fails the test. On Vulkan
-these values are lavapipe's (Mesa 25.0.7). A real card rounds its own way, so there the `exact/` jobs only report
-what differs.
+these values are lavapipe's (Mesa 25.0.7). On other cards the depth and clipping `exact/` jobs only report
+what differs. The texture jobs check their CRCs on every card.
 
 ### Depth and clipping
 
@@ -141,17 +140,21 @@ included; a pair of index samples counts as one.
 | `depth/precision`, `depth/transformprecision` | 117 + 24 | 141 | 141 |
 | `clipping/homogeneous`, `clipping/guardband`, `clipping/xycull` | 46 + 19 + 126 | 191 | 191 |
 | `commands/cull`, `primitives/indices32` | 32 + 4 | 36 | 36 |
+| `primitives/indices` | 7 | 7 | 7 |
 | `exact/planes` | 16 | 8 | 7 |
 | `exact/nearclip` | 16 | 6 | 6 |
-| `exact/transform` | 16 | 9 | 9 |
+| `exact/transform` | 16 | 11 | 11 |
 
+- `psp-depth-clip` also checks the seven 50 by 50 tiles of `primitives/indices.expected.bmp` on both renderers.
+  Each CRC covers red, green and blue, starting at (5,5). The lines test index widths, unsigned index 255,
+  pointer advances and a change of format across a continued primitive.
 - The depth comparisons tell two rules apart: a small negative projection term is lost when it is added to 1, and
   a sprite depth of 4659.5 is compared as 4659. They do not settle general matrix sums.
 - The software renderer steps depth and fog in floats and colours in fixed point; Vulkan leaves all three to the
   card.
-- Both share the projection and the near-plane cut. With the corners of `exact/transform` jobs 5 and 8 moved one
-  sixteenth inward, the recorded CRC comes out. Cutting every clip x and y to 16 significant bits also moves other
-  edges and breaks `sprite_transform_corners`, so the rule for that cut is open.
+- With the measured products (#5832), both renderers now match `exact/transform` jobs 5 and 8. The remaining
+  differences are `planes` 1, 4, 6, 9, 11–13 and 15, `nearclip` 1, 3, 5, 7, 9 and 11–15, and `transform` 1–4
+  and 11; on Vulkan `planes` 14 too.
 
 ### Textures
 
@@ -164,10 +167,9 @@ results, without the first screen fills. Both renderers give every printed word 
 - The DXT tests read RGB twice, the second time blended over white. They do not read the alpha of DXT1's black
   texel. The two rows called "Reversed" leave normal reversal off.
 
-The software renderer gives 15 of the 16 jobs of `exact/texture`. Job 0 of experiment 93 gives 4413d502 on both
-renderers, where the PSP gives 1b5092a1: one CRC for twelve triangles cannot tell coverage from the choice of the
-mip level. On Vulkan three more jobs may be one or two steps off per channel: job 0 of experiment 52, job 1 of experiment 53
-and job 1 of experiment 114 multiply or blend two colours, which every card rounds its own way.
+Both renderers match 15 of the 16 jobs of `exact/texture`. Row 8 (job 0 of experiment 93) gives 38860954 on both, where the
+PSP gives 1b5092a1: one CRC for twelve triangles cannot tell coverage from the choice of the mip level. Experiments 52, 53
+and 114 now require the PSP's CRC on Vulkan too.
 
 ### Lighting and patches
 
@@ -1492,26 +1494,15 @@ One console is one data point; see §11. Nothing here closes issue #70
     filtering, through-mode triangle coverage, points, 16-bit framebuffer conversion, dithering, pixel masks,
     the sixteen logic operations, and transform-mode triangles and sprites.
 
-  The Vulkan backend runs the same cells: `src/rt/gpu_sdl3vk/ge_gpu_selftest.inc` carries the block and the
-  PSP digest table byte for byte (`tools/test_psp_oracle.py` pins all three copies), and
-  `gpu_coherence_selftest --case psp-raster` (also in its default pass) draws every cell through `ge.c` with the
-  GPU hooks on at render scale 1 and compares the window it reads back with the PSP's digest. On 2026-12-23 169
-  cells are drawn on the GPU and equal the PSP, the points cell among them since the GPU draws points (#3239),
-  the two cells of the depth test with stencil since the GPU draws their depth-fail and stencil-fail ops as
-  stencil passes (#3282), the seventeen logic-operation cells (`lo-*`) since `psp.frag` runs the logic
-  operations (#3285), and the partial pixel masks (`msk-8888`, `msk-565`, `clr-ca-msk`) since it merges their
-  kept bits (#3294). None is drawn by the software fallback.
-  20 are drawn on the GPU and differ from the PSP by at most 2 per colour field, because
-  Vulkan most likely blends and combines texture and vertex colours in floating point where the PSP truncates integer
-  products: `b-sa-isa`, `b-dc-sc`, `b-idc-isc`, `b-da-ida`, `b-sub-sa-fix`, `b-rsub-sa-isa`, `tf-mod-rgb`,
-  `tf-mod-rgb-x2`, `tf-mod-rgba`, `tf-mod-rgba-x2`, `tf-mod-rgba-1`, `tf-dec-rgba`, `tf-dec-rgba-x2`,
-  `tf-bld-rgb`, `tf-bld-rgb-x2`, `tf-bld-rgba`, `tf-bld-rgba-x2`, `tfa-mod-rgba`, `tfa-bld-rgba` and
-  `tfa-add-rgba`; each of their pixels must stay within 2 per field of the window `ge.c` draws alone, which
-  equals the PSP's. Whether a rounding cell lands on the PSP's value depends on the driver: on an RTX 3080 all 20
-  differ by 1 or 2, while lavapipe (hosted CI) draws `tf-mod-rgba-1` exactly, so the case accepts an equal
-  window for these cells and reports how many were exact. The case pins both classes, so a cell that moves between them fails, and so does a
-  cell that the software fallback drew or whose readback fails. It found that a clear with a partial pixel mask
-  was drawn unmasked on the GPU (`clr-ca-msk`), which was fixed before the shader took such masks.
+  The Vulkan backend runs the same cells: `gpu_coherence_selftest --case psp-raster` checks all 189 windows
+  at 1x against the PSP digests in `s_gr_psp`. Both runs require list completion, GPU readback, no software fallback
+  and an exact software match. The ordinary run reports each 8888 fixed-function blend difference and allows
+  up to two steps per RGB channel. The forced exact run requires every GPU window to match too.
+  That includes the former 20 rounding cases and the 23 former fallbacks
+  (points, two depth tests with stencil, `lo-*`, `msk-8888`, `msk-565` and `clr-ca-msk`). At 2x, 3x and 4x it
+  checks 172 windows after readback to guest pixels. It leaves the nine triangles and eight wrap cases at 1x
+  because the sample can move across an edge or to another texel. These are comparisons with the same PSP
+  windows. A PSP did not draw at those higher scales.
 
 - **PSP-3000 single-case runs of the `ge-mip` and `ge-sync-ids` probes on commit `66940d76` (2026-10-31)**:
   system software 6.61, ARK-5.1.0 (owner); `pspver` 6.6.0. PSPLink 3.2.1, operator-declared model PSP-3000,
@@ -1949,20 +1940,29 @@ One console is one data point; see §11. Nothing here closes issue #70
   *The steps behind `gour-*` and `persp1`,* worked out afterwards from the raw pixels alone. A colour starts at the triangle's leftmost
   corner and takes one step per pixel across and down, each rounded down to 1/1024, and the sum is cut: that gives every pixel of
   `gour-span` and `gour-tri*`. In perspective u/w, v/w and 1/w are held in 15 bits, counted from the top bit of the largest corner, with
-  steps 11 bits finer, and the corner with w 3 lies a sixteenth of a pixel nearer to the viewport's centre in x and y. That gives all of
-  `persp0` and `persp1` but for 12 of its 8,192 texel numbers, one texel off, for which no rule is known. Three corners, or eight in
+  steps first estimated at 11 bits finer, and the corner with w 3 lies a sixteenth of a pixel nearer to the viewport's centre in x and y.
+  The later rule in #5832 accounts for all 12 texel numbers that this estimate missed in `persp1`. Three corners, or eight in
   `persp*`, don't show where the rule ends: the leftmost corner of `gour-tri*` is its upper one too, and w differs by at most 4 times.
   `ge-exact-steps` goes on from there (`PSP-GE-EXACT-007`).
 
   *What this does not say.*
 
-  - **The Vulkan renderer was not part of the comparison.** What ties it to `ge.c` or to a PSP is in `gpu-coherence-selftest` (render scale 1):
-    `blend-parity-shader` holds 582 combinations of the blend that runs in the shader (every 16-bit target, dithered blends, factors that
-    fixed-function blending lacks) equal to `ge.c`; `blend-parity-ff` holds the 386 fixed-function ones only within 2 per channel; `psp-raster` compares
-    PSP-GE-RASTER-001's cells with the PSP directly, 20 of them within 2. The texture functions of an ordinary draw run in floating point there and
-    are not held exact by any case; under the color test they are whole numbers and exact (`color-test`).
-  - No test in this tree draws these cells through `ge.c`. That it gives the digests was checked by running the probe's own lists on it at the
-    commit of the run. The probe's expected values keep the single cut for `quad-*`, so a run after #6099 reports the same 8 differences.
+  - The PSP did not run Vulkan. At 1x `psp-raster` checks PSP-GE-RASTER-001 directly. In the separate
+    8888 blend matrix, `--case blend-parity` checks 968 combinations against `ge.c` and the R6 rule, twice.
+    With the integer products in the shader all must agree, 242 pipeline min/max combinations among them.
+    With the pipeline's own blend, 582 shader combinations must agree and 386 pipeline ones stay within two
+    steps per channel. The matrix leaves stencil off. Authentic uses the integer products on a card with
+    ordered destination reads (`blend_exact` in `ge_gpu.c`). A timing package, Enhanced mode or a card without them uses the pipeline.
+    Blends with a fixed stencil write can use the pipeline too.
+    Texture functions use integers in Authentic and at 1x. Enhanced above 1x keeps fractional colour
+    steps except where a colour test or partial mask needs integers.
+  - `ge-cpu-profile-validate-selftest` draws all eight `quad-*` pictures through `ge.c`. At 1x, `bilinear-exact` checks both renderers
+    against the eight PSP digests and Vulkan again with the two 8888 textures drawn on the GPU. The probe still expects a single cut.
+    The four scaled sprites in [#6099](https://github.com/Jstar269/Nakagawa-Recomp/issues/6099) and a vertical reversal compare
+    the renderers only. Their PSP weights are unmeasured. In software, rounding the start and step separately could put a sample
+    just below a weight boundary, for example at x = 254 in the reversed mip sprite.
+  - [#6313](https://github.com/Jstar269/Nakagawa-Recomp/issues/6313) reports 0.23 ms before #6179 and 0.44 ms after it per frame
+    of the 3D demo at 1x Authentic on an Adreno 722. This measures the whole draw, including the other changes in #6179.
   - One console, one launch each. Clear mode, alpha, colour, depth and stencil tests, logic operations, write masks and antialiasing were off.
     Not covered: blending with both factors free at once, texture alphas other than the ones named in `tf-*`, CLUT, DXT and swizzled
     textures, bilinear between mip levels, a secondary colour, lit colours, fog in a 16-bit target, fog across a primitive, and depth.
@@ -3037,16 +3037,15 @@ One console is one data point; see §11. Nothing here closes issue #70
     rounded right or bottom one. There is one exception: the left edge of a sprite, in both modes, still lights the
     pixel when it is one sixteenth past the centre.
 
-  Runtime comparison: both renderers follow these rules (`ge_corner_snap`, `line_end_grid` and `ge_sprite_columns` in
-  `src/rt/ge_shared.h`). A corner with a w other than 1 follows them too, with 1/w to 17 significant bits
-  (`ge_corner_rw`). That fits the eight corners of `ge-exact-rest`'s `persp0` and `persp1`: the one with w 3 lands a
-  sixteenth beside its pixel, the others on it (#5832, #6099). It does not fit 25 of the 64 corners of
-  `ge-exact-steps`.
+  Runtime comparison: software still matches all 48 cells. For other w see `PSP-GE-EXACT-009` below.
+  The extra column's texel and sprite coverage with w other than 1 are still unmeasured.
 
   The native selftest runs the 221 lists of PSP-GE-FAMILY-001, -002 and -003 through the software renderer, which
   draws all of them as the PSP does. `gpu_coherence_selftest --case psp-family` runs them through the Vulkan renderer
-  at render scale 1: 211 are drawn on the GPU and equal the PSP, 9 draw nothing on either, and `sp-one` is 1 off in a
-  colour field.
+  at render scale 1. On lavapipe 197 are drawn on the GPU, including `sp-one` and `sp-two`. Nine draw nothing on
+  either renderer and 15 with a moved region start use the software fallback (#5717). All must match the PSP.
+  `--case psp-dxt` checks ten PSP-GE-FAMILY-001 windows at 1x through 4x. The six colour windows and four
+  alpha blends over white must match the PSP on both renderers.
 
 - **PSP-3000 runs of `ge-family` (2026-12-23 UTC)**: one PSP-3000, XMB context, system software 6.61
   (operator-declared; PSPLink `pspver` reports 6.6.0), PSPLink v3.2.1, custom firmware ARK-5 5.2.0
@@ -3239,8 +3238,19 @@ One console is one data point; see §11. Nothing here closes issue #70
     fixed number of bits: for 8 to 24 bits at least 17 of the 64 squares come out wrong. The textures fit the same
     places: the corner moves for w 3, 37, 83, 701 and 1000, and stays for 2.5, 5, 11, 16, 30 and 64.
 
-  Runtime comparison: `src/rt/ge_shared.h` follows the first four points, with an exact 1/(1/w). It rounds a corner's 1/w to
-  17 bits (`ge_corner_rw`), which puts 25 of the 64 squares a sixteenth of a pixel beside the PSP's (#5832).
+- **PSP-3000 run of `ge-one-over-w` (2026-12-29)**, `PSP-GE-EXACT-009`. One run, 288 complete records.
+  [The measurement and table](https://github.com/Jstar269/Nakagawa-Recomp/issues/5832#issuecomment-8194839332)
+  cover all 32,768 mantissas and sample w from 2^-8 to 2^9. Software uses the same 128 pieces for corners,
+  mapped depth and the reciprocal at a pixel. It cuts each viewport product to 16 significant bits.
+  Texture steps round down to 1/1024 using 1/area cut to 16 significant bits. 17 and 18 fit too. Applying
+  the 16-bit cut to colour breaks `exact/planes` 14, so colour keeps exact division.
+
+  `ge-cpu-profile-validate-selftest` matches the two PSP digests `persp0` and `persp1` and all 64 `pc` squares
+  (odd w from 3 to 129). It matches the published model for `pw-16`, `pw-64`, `pw-1000`, `pw-floor`, `pw-near`,
+  `pu-neg`, `pu-8`, `pu-100`, `pu-narrow`, `pa-1` and `pa-3`. Only the probe operator compared the model
+  with those private pixels. At 1x, Vulkan takes the same table for textures in perspective. The optional vertex
+  shader (`SR_GPU_TNL=1`) uses it for corners and mapped depth and cuts both products.
+
 - **PSP-3000 run of `thread-costs` (2026-12-26), captured, not measured**: one PSP-3000, game context, one launch on
   boot 400 of `ba5ee0973e03` (case 286, `tests/fixtures/psp_oracle/probe_hle_issues.c`, #6092): 80 records and the
   done record, all PASS. The runner did not count it as acceptance-eligible, only because the case had no registered
