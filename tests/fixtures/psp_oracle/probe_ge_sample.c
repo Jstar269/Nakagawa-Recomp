@@ -11027,10 +11027,11 @@ static int mc_run(void)
  *   see-<draw|copy>-<target>-<format>   when the CPU sees it; a second record `-cpu`, below
  *   read-<target>-<format>-<how>   16x2 pixels drawn there, then used as a texture for a picture in VRAM: in one list with
  *                            TEXSYNC and TEXFLUSH (one), in one list without them (bare), in the next list (two)
- *   hi-<byte>-<format>       m098's low 24 bits with another high byte
  *   z-<vram|m098>-<format>-<op>   the picture in VRAM, depth there or in main memory. write: z 0x1234; clear: depth alone,
  *                            0x5678, in clear mode; test: write, then GEQUAL with 0x1200 on the left and 0x1300 on the right half;
  *                            read: GEQUAL without a write, z 0x800, 0x1800 ... 0xe800 and 0xffff from left to right
+ *   hi-<byte>-<format>       m098's low 24 bits with another high byte. Last, because 0x04 and 0x00 name a place behind VRAM: if
+ *                            the pixels are nowhere, no other answer is lost
  *
  * After each list the CPU looks at every word of VRAM and of the blocks, uncached. `<cell>`: the six list words; the number
  * of changed words in VRAM and in the six blocks; changed words outside the pictures; runs of changed words; a
@@ -11040,7 +11041,19 @@ static int mc_run(void)
  * word changed at the target, and in VRAM at the target's low 21 bits; then those four words read cached after the GE's rest,
  * read uncached, and read cached after an invalidate; then a word that the CPU read before and then changed uncached, read
  * cached: 1 means that the cache still held the old one, so a cached line outlives the calls around a list; the last is the
- * background the four began with, target and VRAM.
+ * background the four began with, target and VRAM. `see-...-times`: how often it was measured (9 when nothing stopped it); how many of
+ * the repeats had other changed words, another checksum or other words from the cache than the first; then least, middle and most
+ * of the six times.
+ *
+ * `must-fail`: calls that must be refused, or the program doesn't reach the PSP's own functions: sceGeListSync of the list -1,
+ * sceGeDrawSync in mode 2, and a second block at m088's address. Then the SDK version the program declares; it calls nothing to
+ * declare one.
+ *
+ * Between two boots these words may differ, and no others: in `<cell>` 0 (the list's number), 3 (microseconds) and, together, 1
+ * and 4 (state 0 and wait 0, or 0x80000100 and 1: the finished list was already gone when it was asked about); in `-cpu` 0 to 5 and
+ * in `-times` 2 to 19 (microseconds); in `layout` 8 and 9 (addresses of the copy and the texture). Word 7 of `layout`, the offset,
+ * is the first free one: if it differs, every address in the records moves with it. A `read-...-bare` cell that differs is an answer:
+ * without TEXSYNC the order isn't fixed.
  *
  * Nothing more is drawn after a changed word outside the pictures, a control that fails, a list that doesn't end, or a list that
  * changed nothing anywhere: its pixels may have gone to memory that isn't ours, so then the PSP is to be restarted. `skipped`
@@ -11060,6 +11073,7 @@ static int mc_run(void)
 #define RT_RUNS 8u
 #define RT_CLEAR_MODE 0x301u
 #define RT_BUSY_US 5000u
+#define RT_REPEATS 9u                 /* measurements of each time */
 
 enum { RT_CLEAR, RT_FLAT, RT_TEX, RT_BLEND, RT_OPS };
 enum { RT_NOWHERE = 1, RT_OUTSIDE, RT_CONTROL, RT_MEMORY };
@@ -11073,6 +11087,8 @@ static SceUID s_rt_uid[RT_REGIONS];       /* [0]: the copy of VRAM */
 static uint32_t *s_rt_save;
 static uint32_t s_rt_off;                 /* of the blocks in their 2 MiB */
 static uint32_t s_rt_why;
+static int s_rt_quiet;                    /* a repeat: no records */
+static uint32_t s_rt_sum[2];              /* changed words and checksum of the last list */
 static char s_rt_name[40];
 static struct {
     uint32_t on, at[4], old[4], out[21];
@@ -11126,8 +11142,7 @@ static void rt_warm(void)
 static void rt_watch(int qid, uint32_t t0)
 {
     if (!s_rt_see.on || qid < 0) return;
-    uint32_t *const t = s_rt_see.out;
-    for (uint32_t i = 0; i < 6u; i++) t[i] = UINT32_MAX;
+    uint32_t *const t = s_rt_see.out;       /* rt_see has marked them as never */
     for (;;) {
         const uint32_t now = sceKernelGetSystemTimeLow() - t0;
         uint32_t open = 0;
@@ -11159,7 +11174,7 @@ static int rt_finish(int ran, uint32_t want, uint32_t control)
     memset(s_gq_row, 0, sizeof(s_gq_row));
     memcpy(out, s_gq_out, 6u * sizeof(uint32_t));
     if (!ran || !rt_idle()) {
-        hle_record(s_rt_name, s_gq_pending ? "TIMEOUT" : gq_status(), 0, out, RT_WORDS);
+        if (!s_rt_quiet) hle_record(s_rt_name, s_gq_pending ? "TIMEOUT" : gq_status(), 0, out, RT_WORDS);
         return 0;
     }
     for (uint32_t r = 0; r < RT_REGIONS; r++) {
@@ -11187,9 +11202,12 @@ static int rt_finish(int ran, uint32_t want, uint32_t control)
     out[13] = stray; out[14] = runs; out[15] = sum; out[16] = last;
     /* out[17] stays 0: it keeps the runs on even words */
     const int wrong = control != 0u && (total != control || out[18] != want || stray != 0u);
-    hle_record(s_rt_name, wrong ? "FAIL" : gq_status(), total, out, RT_WORDS);
-    snprintf(name, sizeof(name), "%s-px", s_rt_name);
-    hle_record(name, "PASS", total < 64u ? total : 64u, px, 64);
+    s_rt_sum[0] = total; s_rt_sum[1] = sum;
+    if (!s_rt_quiet) {
+        hle_record(s_rt_name, wrong ? "FAIL" : gq_status(), total, out, RT_WORDS);
+        snprintf(name, sizeof(name), "%s-px", s_rt_name);
+        hle_record(name, "PASS", total < 64u ? total : 64u, px, 64);
+    }
     s_rt_why = total == 0u ? RT_NOWHERE : stray != 0u ? RT_OUTSIDE : wrong ? RT_CONTROL : 0u;
     return s_rt_why == 0u;
 }
@@ -11295,39 +11313,71 @@ static int rt_big(void)
     return 1;
 }
 
+/* One list that the CPU watches; s_rt_see.out has its words. */
+static int rt_look(uint32_t copy, uint32_t at, uint32_t end, uint32_t w, uint32_t psm, uint32_t control)
+{
+    uint32_t *const o = s_rt_see.out;
+    memset(&s_rt_see, 0, sizeof(s_rt_see));
+    for (uint32_t i = 0; i < 6u; i++) o[i] = UINT32_MAX;
+    s_rt_see.at[0] = at; s_rt_see.at[1] = at + end; s_rt_see.at[2] = rt_low(at); s_rt_see.at[3] = rt_low(at + end);
+    if (copy) {
+        rt_copy(at, w, psm, w, 64u);
+    } else {
+        rt_begin();
+        rt_to(at, w, psm);
+        rt_op(RT_FLAT, w, 64u);
+    }
+    *RT_AT(GQ_PHYS(s_rt_line)) = 0u;
+    sceKernelDcacheWritebackInvalidateAll();
+    s_rt_see.on = 1;
+    const int ran = rt_submit();
+    s_rt_see.on = 0;
+    for (uint32_t i = 0; i < 4u; i++) o[6u + i] = *RT_CACHED(s_rt_see.at[i]);
+    o[18] = *RT_CACHED(GQ_PHYS(s_rt_line)) == 0u;
+    for (uint32_t i = 0; i < 4u; i++) o[10u + i] = *RT_AT(s_rt_see.at[i]);
+    sceKernelDcacheWritebackInvalidateAll();    /* the cached lines were only read, so nothing is written back */
+    for (uint32_t i = 0; i < 4u; i++) o[14u + i] = *RT_CACHED(s_rt_see.at[i]);
+    o[19] = s_rt_see.old[0]; o[20] = s_rt_see.old[2];
+    sceKernelDcacheWritebackInvalidateAll();
+    return rt_finish(ran, at, control);
+}
+
 static int rt_see(void)
 {
     static char name[48];
+    static uint32_t first[21], times[6][RT_REPEATS];
     for (uint32_t k = 0; k < 8u; k++) {
         const uint32_t copy = k >> 2, r = k & 2u ? RT_M098 : 0u, psm = k & 1u ? 3u : 0u;
-        const uint32_t w = (psm ? 64u : 128u) * (copy ? 1u : 4u), at = rt_picture(r), end = rt_words(psm, w * 64u) * 4u - 4u;
-        uint32_t *const o = s_rt_see.out;
+        const uint32_t w = (psm ? 64u : 128u) * (copy ? 1u : 4u), at = rt_picture(r), all = rt_words(psm, w * 64u);
+        uint32_t sum[2] = {0, 0}, out[20] = {0}, done = 0;
+        int go_on = 1;
         if (!rt_ready()) return 0;
         RT_NAME("see-%s-%s-%s", copy ? "copy" : "draw", rt_target_name[r], rt_format[psm]);
-        memset(&s_rt_see, 0, sizeof(s_rt_see));
-        s_rt_see.at[0] = at; s_rt_see.at[1] = at + end; s_rt_see.at[2] = rt_low(at); s_rt_see.at[3] = rt_low(at + end);
-        if (copy) {
-            rt_copy(at, w, psm, w, 64u);
-        } else {
-            rt_begin();
-            rt_to(at, w, psm);
-            rt_op(RT_FLAT, w, 64u);
+        while (go_on && done < RT_REPEATS && (done == 0u || rt_ready())) {
+            s_rt_quiet = done != 0u;
+            go_on = rt_look(copy, at, all * 4u - 4u, w, psm, r == 0u || copy ? all : 0u);
+            s_rt_quiet = 0;
+            if (done == 0u) {
+                snprintf(name, sizeof(name), "%s-cpu", s_rt_name);
+                hle_record(name, gq_status(), 0, s_rt_see.out, 21);
+                memcpy(first, s_rt_see.out, sizeof(first));
+                memcpy(sum, s_rt_sum, sizeof(sum));
+            } else {
+                out[1] += memcmp(first + 6, s_rt_see.out + 6, 15u * sizeof(uint32_t)) != 0 || memcmp(sum, s_rt_sum, sizeof(sum)) != 0;
+            }
+            for (uint32_t i = 0; i < 6u; i++) {         /* sorted as they come */
+                uint32_t n = done;
+                for (; n > 0u && times[i][n - 1u] > s_rt_see.out[i]; n--) times[i][n] = times[i][n - 1u];
+                times[i][n] = s_rt_see.out[i];
+            }
+            done++;
         }
-        *RT_AT(GQ_PHYS(s_rt_line)) = 0u;
-        sceKernelDcacheWritebackInvalidateAll();
-        s_rt_see.on = 1;
-        const int ran = rt_submit();
-        s_rt_see.on = 0;
-        for (uint32_t i = 0; i < 4u; i++) o[6u + i] = *RT_CACHED(s_rt_see.at[i]);
-        o[18] = *RT_CACHED(GQ_PHYS(s_rt_line)) == 0u;
-        for (uint32_t i = 0; i < 4u; i++) o[10u + i] = *RT_AT(s_rt_see.at[i]);
-        sceKernelDcacheWritebackInvalidateAll();    /* the cached lines were only read, so nothing is written back */
-        for (uint32_t i = 0; i < 4u; i++) o[14u + i] = *RT_CACHED(s_rt_see.at[i]);
-        o[19] = s_rt_see.old[0]; o[20] = s_rt_see.old[2];
-        sceKernelDcacheWritebackInvalidateAll();
-        const int go_on = rt_finish(ran, at, r == 0u || copy ? rt_words(psm, w * 64u) : 0u);
-        snprintf(name, sizeof(name), "%s-cpu", s_rt_name);
-        hle_record(name, gq_status(), 0, o, 21);
+        out[0] = done;
+        for (uint32_t i = 0; i < 6u; i++) {
+            out[2u + 3u * i] = times[i][0]; out[3u + 3u * i] = times[i][done / 2u]; out[4u + 3u * i] = times[i][done - 1u];
+        }
+        snprintf(name, sizeof(name), "%s-times", s_rt_name);
+        hle_record(name, go_on && done == RT_REPEATS ? "PASS" : "FAIL", 0, out, 20);
         if (!go_on) return 0;
     }
     return 1;
@@ -11364,7 +11414,7 @@ static int rt_read(void)
 
 static int rt_high(void)
 {
-    static const uint8_t high[] = {0x00, 0x04, 0x44, 0x08, 0x49};
+    static const uint8_t high[] = {0x08, 0x49, 0x44, 0x04, 0x00};
     for (uint32_t k = 0; k < 2u * sizeof(high); k++) {
         const uint32_t psm = k & 1u ? 3u : 0u;
         RT_NAME("hi-%02x-%s", high[k / 2u], rt_format[psm]);
@@ -11410,11 +11460,11 @@ static int rt_cells(void)
     if (!rt_target(0) || !rt_copies()) return 0;
     RT_NAME("m098-first");
     if (!rt_draw(rt_picture(RT_M098), 64u, 3u, RT_CLEAR, 16u, 1u, 0)) return 0;
-    if (!rt_target(RT_M098) || !rt_big() || !rt_see() || !rt_read() || !rt_target(1) || !rt_target(2) || !rt_high()) return 0;
-    for (uint32_t r = 3; r < RT_M098; r++) {
+    if (!rt_target(RT_M098) || !rt_big() || !rt_see() || !rt_read()) return 0;
+    for (uint32_t r = 1; r < RT_M098; r++) {
         if (!rt_target(r)) return 0;
     }
-    return rt_depth();
+    return rt_depth() && rt_high();
 }
 
 static uint32_t rt_free(uint32_t from)
@@ -11456,6 +11506,21 @@ static int rt_own(void)
     return have;
 }
 
+/* Three calls that must be refused, and the SDK version this program runs under. */
+static void rt_must_fail(void)
+{
+    uint32_t out[4];
+    hle_step("must-fail");
+    out[0] = (uint32_t)sceGeListSync(-1, 1);
+    out[1] = (uint32_t)sceGeDrawSync(2);
+    const SceUID twice = sceKernelAllocPartitionMemory(2, "ge-ram-target-twice", PSP_SMEM_Addr, 256u, (void *)(uintptr_t)rt_base(1));
+    if (twice > 0) (void)sceKernelFreePartitionMemory(twice);
+    out[2] = (uint32_t)twice;
+    out[3] = (uint32_t)sceKernelGetCompiledSdkVersion();
+    const int refused = (out[0] & out[1] & out[2]) >> 31 != 0u;
+    hle_record("must-fail", refused ? "PASS" : "FAIL", 0, out, 4);
+}
+
 static int rt_screen_off(void)
 {
     for (int slot = PSP_DISPLAY_SETBUF_IMMEDIATE; slot <= PSP_DISPLAY_SETBUF_NEXTFRAME; slot++) {
@@ -11477,6 +11542,7 @@ static int rt_run(void)
         s_gq_stop = 0xfffffff0u + RT_MEMORY;
         return 0;
     }
+    rt_must_fail();
     hle_step("vram-save");
     sceKernelDcacheWritebackInvalidateAll();
     for (uint32_t i = 0; i < words; i++) s_rt_save[i] = vram[i];

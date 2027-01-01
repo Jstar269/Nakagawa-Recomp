@@ -5284,12 +5284,12 @@
           "sceGeEdramGetAddr", "sceGeEdramGetSize", "sceGeListEnQueue", "sceGeListSync", "sceGeDrawSync", "sceGeBreak",
           "sceKernelAllocPartitionMemory", "sceKernelGetBlockHeadAddr", "sceKernelFreePartitionMemory",
           "sceKernelDcacheWritebackAll", "sceKernelDcacheWritebackInvalidateAll", "sceKernelDelayThread",
-          "sceKernelGetSystemTimeLow", "sceDisplayGetFrameBuf"
+          "sceKernelGetSystemTimeLow", "sceDisplayGetFrameBuf", "sceKernelGetCompiledSdkVersion"
         ],
         "diagnostic_case_ids": ["ge-ram-target"],
         "case_ids": [
-          "layout", "vram-*", "copy-*", "m088-*", "m090-*", "m092-*", "m094-*", "m096-*", "m098-*", "big-*", "see-*", "read-*",
-          "hi-*", "z-*", "vram-restore", "ge-ram-target-done"
+          "layout", "must-fail", "vram-*", "copy-*", "m088-*", "m090-*", "m092-*", "m094-*", "m096-*", "m098-*", "big-*", "see-*", "read-*",
+          "z-*", "hi-*", "vram-restore", "ge-ram-target-done"
         ],
         "invariant": "#3286. Record every word of VRAM and of six owned blocks of main memory that changes when a picture's or a depth buffer's address is in main memory, when the CPU sees the change, cached and uncached, and what the GE reads there as a texture. The same drawings into VRAM and block transfers into the blocks are the control.",
         "issues": [3286],

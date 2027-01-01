@@ -5542,18 +5542,17 @@ def _ge_ram_target_cells() -> tuple[str, ...]:
         *(f"big-{name}-{psm}" for name in ("vram", "m098") for psm in ("565", "8888")),
         *(f"see-{kind}-{name}-{psm}" for kind in ("draw", "copy") for name in ("vram", "m098") for psm in ("565", "8888")),
         *(f"read-{name}-{psm}-{how}" for name in ("vram", "m098") for psm in formats for how in ("one", "bare", "two")),
-        *target("m088"), *target("m090"),
-        *(f"hi-{high}-{psm}" for high in ("00", "04", "44", "08", "49") for psm in ("565", "8888")),
-        *target("m092"), *target("m094"), *target("m096"),
+        *target("m088"), *target("m090"), *target("m092"), *target("m094"), *target("m096"),
         *(f"z-{name}-{psm}-{op}" for name in ("vram", "m098") for psm in ("565", "8888")
           for op in ("write", "clear", "test", "read")),
+        *(f"hi-{high}-{psm}" for high in ("08", "49", "44", "04", "00") for psm in ("565", "8888")),
     )
 
 
 _register_campaign_probe(
     "ge-ram-target", "PSP-GE-RAMTARGET-001",
-    (("layout", 10), *(row for cell in _ge_ram_target_cells() for row in (
-        (cell, 34), (f"{cell}-px", 64), *([(f"{cell}-cpu", 21)] if cell.startswith("see-") else []))),
+    (("layout", 10), ("must-fail", 4), *(row for cell in _ge_ram_target_cells() for row in (
+        (cell, 34), (f"{cell}-px", 64), *([(f"{cell}-cpu", 21), (f"{cell}-times", 20)] if cell.startswith("see-") else []))),
      ("vram-restore", 2)))
 
 

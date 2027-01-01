@@ -18457,7 +18457,7 @@ class GeRamTargetProbeTests(unittest.TestCase):
     def test_registry_and_timeout(self) -> None:
         spec, counts = CAMPAIGN_PROBE_CASES["ge-ram-target"]
         self.assertEqual(spec.test_id, "PSP-GE-RAMTARGET-001")
-        self.assertEqual(set(counts.values()), {34, 64, 21, 10, 2, 1})
+        self.assertEqual(set(counts.values()), {34, 64, 21, 20, 10, 4, 2, 1})
         self.assertTrue(parse_campaign_probe_output(_campaign_stream("ge-ram-target"), "ge-ram-target").complete)
         self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["ge-ram-target"], 300)
 
@@ -18511,8 +18511,9 @@ static uint32_t gq_rgba(uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
     return (r & 255u) | (g & 255u) << 8 | (b & 255u) << 16 | (a & 255u) << 24;
 }
 static int gq_late(void) { return 0; }
-static int sceGeDrawSync(int mode) { return !mode || s_gq_pending; }
-static int sceGeListSync(int q, int mode) { return q + mode - 2; }
+static int sceGeDrawSync(int mode) { return mode > 1 ? -5 : !mode || s_gq_pending; }
+static int sceGeListSync(int q, int mode) { return q < 0 ? -6 : q + mode - 2; }
+static int sceKernelGetCompiledSdkVersion(void) { return 0x5000010; }
 static uint32_t sceKernelGetSystemTimeLow(void) { return s_now += 7; }
 static void sceKernelDcacheWritebackInvalidateAll(void) { }
 static int sceDisplayGetFrameBuf(void **top, int *w, int *f, int slot) { *top = NULL; *w = *f = slot; return 0; }
@@ -18524,6 +18525,7 @@ static SceUID sceKernelAllocPartitionMemory(int part, const char *name, int type
     (void)part; (void)name;
     if (type == PSP_SMEM_High) return size == 0x200000u ? 100 : -1;
     if (a < 0x08870000u) return -2;
+    for (uint32_t r = 1; r < 7u; r++) if (s_own[r] && a - s_own[r] < 0x18000u) return -4;
     for (uint32_t r = 1; r < 7u; r++) if (!s_own[r]) { s_own[r] = a; return (int)r; }
     return -3;
 }
@@ -18657,6 +18659,12 @@ int main(int argc, char **argv) {
 
         for cell in ("m098-first", "m098-565-blend", "big-m098-8888", "see-draw-m098-565"):
             self.assertEqual((first(ram, cell), first(low, cell)), ("9874000", "4074000"), cell)
+        self.assertEqual(ram["must-fail"], ["PASS", "0", "4", "fffffffa", "fffffffb", "fffffffc", "5000010"])
+        times = [int(word, 16) for word in ram["see-draw-m098-565-times"][3:]]
+        self.assertEqual(times[:2], [9, 0])
+        for group in range(2, 20, 3):
+            self.assertEqual(times[group:group + 3], sorted(times[group:group + 3]))
+        self.assertEqual(times[14:20], [0xFFFFFFFF] * 6)     # never in VRAM
         self.assertEqual((first(ram, "hi-08-8888"), first(ram, "hi-00-8888")), ("8874000", "4074000"))
         self.assertEqual(ram["see-copy-m098-565-cpu"][3 + 4:3 + 6], ["ffffffff"] * 2)
         # A kept alpha and a blend name the memory the background was read from: 2 is VRAM, 8 the block at 0x098xxxxx.
