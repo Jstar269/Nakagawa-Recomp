@@ -13149,7 +13149,7 @@ static int spill_pixel(int x, int y, int first) {
 /* How many pixel centres from column `first` to `right` lie left of an edge that runs down from (x0, y0) to (x1, y1),
  * in its rows from `start` to `end`. The corners are in sixteenths. A centre on the edge is not left of it, and the
  * edge has the row of a centre level with its upper end, not with its lower one: raster_tri's top-left rule. The sum
- * over the rows is exact and takes Euclid's few steps, not a look at each row. */
+ * over the rows is exact and takes Euclid's few steps, at most about twelve, not a look at each row. */
 static int64_t edge_centres(int64_t x0, int64_t y0, int64_t x1, int64_t y1, int first, int right, int start, int end) {
     int64_t row = ge_line_floordiv(y0 + 7, 16), past = ge_line_floordiv(y1 + 7, 16);
     if (row < start) row = start;
@@ -13205,6 +13205,7 @@ static int tri_spills(const GeVtx *a, const GeVtx *b, const GeVtx *c, int first)
      * never covered, so one that ends on the first centre stays outside. */
     const int right = s_ge->scis_x2 < FB_W ? s_ge->scis_x2 : FB_W - 1;
     const int64_t side[2] = { first * 16 + 8, right * 16 + 8 };
+    if (first > right) return 0;   /* the scissor leaves no column */
     if (x[0] <= side[0] && x[1] <= side[0] && x[2] <= side[0]) return 0;
     if (x[0] > side[1] && x[1] > side[1] && x[2] > side[1]) return 0;
     int64_t top = y[0], bottom = y[0];

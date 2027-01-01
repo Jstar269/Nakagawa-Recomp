@@ -1672,20 +1672,21 @@ static int coherence_stride_hooks(void) {
     /* As tall as the picture, and no covered centre past the stride: an edge on the first centre, a tip just
      * past it, a triangle right of the scissor, a sliver between two columns, one that draws inside the stride
      * and goes on between the centres past it, and three more such whose tallest edge has a slope just off 2, of
-     * 1.5 and of 2. None may take a look at each row: a few steps an edge are enough. */
-    static const float clear[8][6] = {
+     * 1.5 and of 2. None may take a look at each row: a few steps an edge are enough. The last one's slopes are the
+     * slowest ones known, close to the golden ratio. */
+    static const float clear[9][6] = {
         { 200, 0, 256.5f, 0, 256.5f, FB_H }, { 200, 0, 256.5625f, 0, 200, FB_H }, { 600, 0, 700, 0, 600, FB_H },
         { 256.5625f, 0, 257.4375f, 0, 257, FB_H }, { 0, 0, 1, 0, 512, 256 },
         { 0.4375f, 0, 350.25f, 174.375f, 512.5625f, 256 }, { 0, 0, 0.5f, 0, 408, 272 },
-        { 0, 0, 400.5f, 200, 544, 272 } };
-    for (int i = 0; i < 8; i++) {
+        { 0, 0, 400.5f, 200, 544, 272 }, { 63.25f, 0.125f, 422.75f, 222.3125f, 493.75f, 266.1875f } };
+    for (int i = 0; i < 9; i++) {
         GeVtx v[3] = { a, a, a };
         for (int k = 0; k < 3; k++) {
             v[k].x = clear[i][2 * k];
             v[k].y = clear[i][2 * k + 1];
         }
         s_spill_steps = 0;
-        if (tri_spills(&v[0], &v[1], &v[2], 256) || s_spill_steps > 12) {
+        if (tri_spills(&v[0], &v[1], &v[2], 256) || s_spill_steps > (i < 8 ? 12u : 36u)) {
             fprintf(stderr, "wide-raster: took %u steps for triangle %d, which covers nothing past the stride\n",
                     s_spill_steps, i);
             ok = 0;
@@ -1703,6 +1704,16 @@ static int coherence_stride_hooks(void) {
     s_ge->scis_x2 = 255;
     ge_state_note_external_write();
     ok &= hook_tri(&a, &b, &c, 0) == 1;
+    s_ge->scis_x1 = 300;   /* right of the scissor's last column: nothing is drawn */
+    s_ge->scis_x2 = 256;
+    ge_state_note_external_write();
+    a.x = a.y = b.y = 0;
+    b.x = c.x = 400;
+    c.y = 200;
+    if (hook_tri(&a, &b, &c, 0) != 1) {
+        fprintf(stderr, "wide-raster: a scissor without a column handed the triangle over\n");
+        ok = 0;
+    }
     coherence_reset_depths();
     *s_ge = saved;
     if (!ok) fprintf(stderr, "gpu coherence selftest: wrong stride handoff\n");
