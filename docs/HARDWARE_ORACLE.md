@@ -3173,12 +3173,14 @@ One console is one data point; see §11. Nothing here closes issue #70
   `test_each_due_timer_of_a_masked_window_runs_once_before_its_vblank` in `tests/native/sched_selftest.c`). Which of
   the two a PSP takes first when both come due with interrupts enabled is a matter of time order there, and stays as it
   was here. The other rows match in order. A rescheduling alarm that fell behind (`mask-alarm-again`) gets one call at
-  the resume here too, and each later call that is already late comes 215 us after the one before it, so the interrupted
-  thread runs in between (#6367). Six things are this runtime's choice and not measured: a repeating alarm beside a
-  handler that takes long, whether another alarm's, a VTimer's, a VBLANK's or its own (every cell has short handlers, or
-  one long one and an alarm that does not repeat; here no alarm gets a second call in one interrupt service, and the
-  215 us count from the return of the last handler, so a stronger thread that the first call wakes can run past the
-  second one's time and is interrupted by it); a late call of such an alarm
+  the resume here too, and each later call that is already late is due 215 us after the one before it, which leaves the
+  interrupted thread time to run in between (#6367). Six things are this runtime's choice and not measured (#6438): a
+  repeating alarm beside other work that takes long, such as another alarm's, a VTimer's, a VBLANK's or its own handler (every
+  cell has short handlers, or one long one and an alarm that does not repeat; here no alarm gets a second call in one
+  interrupt service, and the 215 us count from the return of that service's last handler. A second service can follow
+  before any thread runs, when another timer came due meanwhile or a thread is only about to start. If the 215 us are
+  over by then, the second call comes first. A stronger thread that the first call woke can also run past that time and
+  is interrupted by the second call); a late call of such an alarm
   against another alarm's or against a later VBLANK (a pending VBLANK goes first, then the alarms by the time each call
   is due, then in set order); a next call that is not late but less than 215 us away, which keeps its scheduled time;
   several timers before one VBLANK; a GE completion that waited in the window running after its VBLANK and so after those
