@@ -397,6 +397,7 @@ class NoOtherReaderTests(unittest.TestCase):
         "tools/test_hle_manifest.py": "synthetic sources and the owner_file values the manifest reports",
         "tools/test_hle_move_proof.py": "a synthetic split",
         "tools/test_hle_sources.py": "synthetic trees and this guard's own cases",
+        "tools/test_lite_3ds.py": "special cases for files that the Makefile lists, and synthetic sources",
         "tools/test_package_cache.py": "a synthetic compile command",
         "tools/test_progress_evidence.py": "a synthetic tree",
         "tools/test_provenance_record_gap.py": "paths handed to the record-gap check",
