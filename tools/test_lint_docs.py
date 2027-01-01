@@ -2272,12 +2272,13 @@ class RecompListingMetadataTests(unittest.TestCase):
         self.assertIn("no game data", notes)
 
     def test_each_listing_claims_what_the_compatibility_page_says(self) -> None:
-        # The board reads one game from .recomp.json and another from .recomp-2.json.
-        first, second = (json.loads((ROOT / name).read_text(encoding="utf-8"))
-                         for name in (".recomp.json", ".recomp-2.json"))
+        # The board reads one game from .recomp.json and the next ones from .recomp-2.json and .recomp-3.json.
+        first, second, third = (json.loads((ROOT / name).read_text(encoding="utf-8"))
+                                for name in (".recomp.json", ".recomp-2.json", ".recomp-3.json"))
         page = " ".join((ROOT / "docs/COMPATIBILITY.md").read_text(encoding="utf-8").split())
         for key in ("$schema", "project", "system", "type", "toolchain", "approach", "maintainers"):
             self.assertEqual(first[key], second[key], key)
+            self.assertEqual(first[key], third[key], key)
         self.assertEqual((first["status"], first["original"]["serial"]), ("released", "UCUS98701"))
         self.assertIn("is playable, with full matches and Story Mode", page)
         self.assertIn("full matches and Story Mode", first["notes"])
@@ -2286,8 +2287,16 @@ class RecompListingMetadataTests(unittest.TestCase):
         self.assertEqual((second["status"], second["original"]["serial"]), ("in-progress", "UCUS98744"))
         for text in (page, second["notes"]):
             self.assertIn("othing past the start of that level has been checked", text)
-        self.assertIn("Experimental", second["notes"])
-        self.assertIn("no game data is included", second["notes"])
+        # Star Wars Battlefront: Elite Squadron: one battle on Windows, and no other mission.
+        self.assertEqual((third["status"], third["original"]["serial"], third["targets"]),
+                         ("in-progress", "ULUS10390", ["Windows"]))
+        for text in (page, third["notes"]):
+            self.assertIn("the Bespin ground battle played through at about 20 frames per second", text)
+        self.assertIn("does not establish how other missions or the Internet multiplayer menu behave", page)
+        self.assertIn("Other missions and the Internet multiplayer menu have not been checked", third["notes"])
+        for entry in (second, third):
+            self.assertIn("Experimental", entry["notes"])
+            self.assertIn("no game data is included", entry["notes"])
 
 
 class TestFontUpdaterLimit(unittest.TestCase):

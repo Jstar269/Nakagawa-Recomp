@@ -168,6 +168,7 @@
     ".markdownlint-cli2.jsonc",
     ".pre-commit-config.yaml",
     ".recomp-2.json",
+    ".recomp-3.json",
     ".recomp.json",
     "ACCESSIBILITY.md",
     "AGENTS.md",
