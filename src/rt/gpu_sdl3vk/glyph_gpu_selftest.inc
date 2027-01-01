@@ -692,6 +692,76 @@ static int gst_cell_gradient(void) {
     return 1;
 }
 
+/* One cell of gst_blob_page with its alpha raised by `step`, in guest memory. */
+static void gst_blob_change(uint32_t *page, int cell, int step) {
+    for (int y = 0; y < 6; y++)
+        for (int x = 0; x < 4; x++) page[y * GST_BLOB_W + cell * 5 + x] += (uint32_t)step << 24;
+}
+static int gst_blob_draw(int cell) {
+    return gst_sprite((float)(4 + (cell % 20) * 12), (float)(10 + (cell / 20) * 12), 4.0f, 6.0f, (float)(cell * 5), 0.0f,
+                      (float)(cell * 5 + 4), 6.0f);
+}
+static void gst_blob_put(const uint32_t *page) {
+    memcpy(SR_HOST(GST_PAGE), page, GST_BLOB_W * 16 * 4u);
+    sr_gpu_vram_dirty(GST_PAGE, GST_BLOB_W * 16 * 4u);
+    gst_state(GST_PAGE, GST_BLOB_W, 16);
+}
+
+/* Contract 10.13, #6386: the repeats of a rectangle without memory take nothing from new text, and its wait ends
+ * with the text it was for. */
+static int gst_cell_repeat(void) {
+    static uint32_t page[GST_BLOB_W * 16];
+    enum { BUSY = NK_GLYPH_PER_PRESENT - 1, FAILS = BUSY, LAST, VISITS = 5 };
+    gst_reset();
+    gst_blob_page(page, LAST + 1);
+    s_selftest_tile_fail = FAILS * 5 + 1;
+    int ok = 1;
+    uint64_t last = 0;
+    for (int v = 0; ok && v < VISITS; v++) {
+        /* The longest wait is over at each visit, and all but one of the ordinary places go to changed text. */
+        s_cnt_present_cpu += 64;
+        for (int c = 0; c < BUSY; c++) gst_blob_change(page, c, v & 1 ? -1 : 1);
+        gst_blob_put(page);
+        for (int c = 0; ok && c <= FAILS; c++) ok = gst_blob_draw(c);
+        const uint64_t before = s_cnt_gl_bound;
+        ok = ok && gst_blob_draw(LAST);
+        last += s_cnt_gl_bound - before;
+    }
+    if (!ok || last != VISITS - 1) {   /* the first visit has no place left for it */
+        s_selftest_tile_fail = 0;
+        return gst_fail("repeat", "%dx: the letter after a failing one was sharp in %llu of %d visits (want %d)", s_scale,
+                        (unsigned long long)last, VISITS, VISITS - 1);
+    }
+    /* New text in its place, which fails once more: its own wait is one present, not double the old one. */
+    gst_blob_change(page, FAILS, 9);
+    gst_blob_put(page);
+    ok = gst_blob_draw(FAILS);
+    s_selftest_tile_fail = 0;
+    uint64_t bound = s_cnt_gl_bound;
+    s_cnt_present_cpu++;
+    if (!ok || !gst_blob_draw(FAILS) || s_cnt_gl_bound != bound + 1)
+        return gst_fail("repeat", "new text inherited the wait of the text before it");
+
+    /* The present count wraps at 32 bits on Windows: a wait that began before is over after it. */
+    const unsigned long presents = s_cnt_present_gpu;
+    s_cnt_present_gpu = 0xFFFFFFFFul;
+    s_selftest_tile_fail = FAILS * 5 + 1;
+    gst_blob_change(page, FAILS, 9);
+    gst_blob_put(page);
+    ok = gst_blob_draw(FAILS);
+    s_selftest_tile_fail = 0;
+    bound = s_cnt_gl_bound;
+    ok = ok && gst_blob_draw(FAILS) && s_cnt_gl_bound == bound;   /* still waiting */
+    s_cnt_present_gpu++;
+    s_cnt_present_cpu++;   /* so that the count after the wrap is not one this test has used */
+    ok = ok && gst_blob_draw(FAILS) && s_cnt_gl_bound == bound + 1;
+    s_cnt_present_gpu = presents;
+    gst_reset();
+    if (!ok) return gst_fail("repeat", "a wait across the wrap of the present count did not end");
+    printf("gpu glyph selftest: PASS repeat: a letter without memory holds up neither new text nor its successor at %dx\n", s_scale);
+    return 1;
+}
+
 static int gst_cell_budget(void) {
     /* A 512-square page costs 64 MiB at 8x (contract 10.13). */
     static uint32_t page[512 * 512], glyphs[GST_W * GST_H];
@@ -750,25 +820,35 @@ static int gst_cell_budget(void) {
     printf("gpu glyph selftest: PASS allocation: the smaller page drew in all three presents at %dx\n", s_scale);
 
     /* A rectangle that gets no memory waits alone: its neighbour on the same page is drawn sharp in every present. */
-    gst_reset();
-    gst_put(small, glyphs);
-    gst_state(small, GST_W, GST_H);
-    const uint64_t from = s_cnt_gl_bound, tries = s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY];
-    s_selftest_tile_fail = 1;   /* cell 0, at x = 0 */
-    for (int frame = 0; ok && frame < 64; frame++) {
-        s_cnt_present_cpu++;
-        ok = gst_cell(0, 20.0f, 20.0f) && gst_cell(16, 60.0f, 20.0f);
+    for (int fail = 1; fail >= -1; fail -= 2) {   /* cell 0, at x = 0: its rebuild, then its upload */
+        gst_reset();
+        gst_put(small, glyphs);
+        gst_state(small, GST_W, GST_H);
+        const uint64_t tries = s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY];
+        uint64_t failing = 0, sound = 0;
+        s_selftest_tile_fail = fail;
+        for (int frame = 0; ok && frame < 64; frame++) {
+            s_cnt_present_cpu++;
+            const uint64_t a = s_cnt_gl_bound;
+            ok = gst_cell(0, 20.0f, 20.0f);
+            const uint64_t b = s_cnt_gl_bound;
+            ok = ok && gst_cell(16, 60.0f, 20.0f);
+            failing += b - a;
+            sound += s_cnt_gl_bound - b;
+        }
+        s_selftest_tile_fail = 0;
+        const uint64_t tried = s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY] - tries;
+        if (!ok || failing || sound != 64u || tried != 7u)   /* waits of 1, 2, 4, 8, 16 and 32 presents between seven tries */
+            return gst_fail("neighbour", "%dx, %s: %llu sharp draws beside the failing rectangle, which drew %llu and was "
+                            "tried %llu times (want 64, 0, 7)", s_scale, fail > 0 ? "rebuild" : "upload", (unsigned long long)sound,
+                            (unsigned long long)failing, (unsigned long long)tried);
+        s_cnt_present_cpu += 64;
+        const uint64_t before = s_cnt_gl_bound;
+        if (!gst_cell(0, 20.0f, 20.0f) || s_cnt_gl_bound != before + 1)
+            return gst_fail("neighbour", "the failing rectangle did not come back once it had memory");
     }
-    s_selftest_tile_fail = 0;
-    const uint64_t drawn = s_cnt_gl_bound - from, tried = s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY] - tries;
-    if (!ok || drawn != 64u || tried != 7u)   /* waits of 1, 2, 4, 8, 16 and 32 presents between seven tries */
-        return gst_fail("neighbour", "%dx: %llu sharp draws beside the failing rectangle, which was tried %llu times (want 64, 7)",
-                        s_scale, (unsigned long long)drawn, (unsigned long long)tried);
-    s_cnt_present_cpu += 64;
-    if (!gst_cell(0, 20.0f, 20.0f) || s_cnt_gl_bound != from + 65)
-        return gst_fail("neighbour", "the failing rectangle did not come back once it had memory");
     printf("gpu glyph selftest: PASS neighbour: 64 sharp draws beside a rectangle without memory at %dx\n", s_scale);
-    return 1;
+    return gst_cell_repeat();
 }
 
 static int gst_cell_cap(void) {

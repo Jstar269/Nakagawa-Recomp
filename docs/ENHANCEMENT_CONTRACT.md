@@ -2787,9 +2787,10 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   drawn, so the old tile is never drawn for new content. The rebuild runs on the renderer thread, not on a worker, so
   the same draws rebuild the same tiles whatever the host's speed. At most 48 draws per present can start a check
   or rebuild. One check can compare every tile on a changed page. Later requests wait for another draw, as do
-  tiles refused for lack of budget until the image fits. When the page's tile table or image can't be made, the whole page waits
-  one present before starting new work. When one rectangle can't be rebuilt or uploaded, only that rectangle
-  waits. Repeated failures double the wait up to 64 presents.
+  tiles refused for lack of budget until the image fits. When a page's image can't be made, the page asks for it again one
+  present later. When one rectangle can't be rebuilt or uploaded, only that rectangle waits. Each further failure
+  doubles the wait, up to 64 presents. These repeats have one place a present of their own beside the 48, and
+  a rectangle whose text changed is tried at once.
 - **Stamps.** `ACE_MODE: glyphs on (...)` after the `ACE_MODE: on` line, `GLYPHS: on (per_present=48,
   tolerance=2)` when the renderer starts, followed by the line section 11.3.5 describes, the report's `glyphs`
   (`true`, or `false` with its reason under `unavailable`) and the feature words' `sharp game text`, and

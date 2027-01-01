@@ -1951,6 +1951,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --ssaa 4 --ssaa-budget-mb 48 --ssaa-expect 2 --case ssaa-limit
 	$(GPU_COHERENCE_RUN) --ssaa 2 --ssaa-budget-mb 8 --ssaa-expect 1 --case ssaa-limit
 	$(GPU_COHERENCE_RUN) --ssaa 4 --scale 4 --ssaa-max-dim 4096 --ssaa-expect 2 --case ssaa-limit
+	$(GPU_COHERENCE_RUN) --ssaa 4 --scale 8 --ssaa-max-dim 8192 --ssaa-expect 2 --case ssaa-limit
 	$(GPU_COHERENCE_RUN) --depth 32 --ssaa 4 --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s1.txt
 	$(GPU_COHERENCE_RUN) --ssaa 2 --twin-key off --case twin-key
 	$(GPU_COHERENCE_RUN) --ssaa 2 --twin-key on --case twin-key
@@ -2769,7 +2770,7 @@ gpu-texscale-mutant: shader-verify $(RT_GE_O)
 	@$(MAKE) --no-print-directory texrepl-mutant gpu-texrepl-mutant gpu-glyph-selftest gpu-glyph-mutant
 
 # gpu-glyph-selftest - sharp game text (glyph_recon.h, glyph_gpu.inc, #2110) on the Vulkan GE renderer's
-# production path, at render scales 2, 3 and 4 (the renderer's most): a 1:1 sprite over a glyph cell draws the rebuilt tile
+# production path, at render scales 2, 3, 4 and 8 (the renderer's most): a 1:1 sprite over a glyph cell draws the rebuilt tile
 # and nothing beside it changes it; a page in VRAM, a hard-edged or two-colour page, a magnified sprite
 # and a too-small or off-page rectangle draw exactly as without the feature and make no image; fade bars of
 # one colour (shallow, steep, four texels, two) draw without a ribbed row; a rewritten page draws its
