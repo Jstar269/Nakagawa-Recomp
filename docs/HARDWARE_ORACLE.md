@@ -7008,12 +7008,22 @@ Each starts with the known zero of `misc-printf`. A missing answer, timeout or f
 
 310 adds the project's synthetic stereo frames to the RAM movie. Each row gives the last return,
 count, minimum, twice the median, maximum (microseconds), calls in which the weaker thread ran between the two
-time stamps, FNV-1a of the sorted times, an output checksum and the first return. Halve out2 to keep half
-microseconds. Only a complete set of 100 counts. `empty` is GetAtracAu before any put. The run fails if a getter
-gives a unit of size 0, if an output still holds what the program had filled it with, or if the copy differs.
+time stamps, FNV-1a of the sorted times, a checksum of the last output and the number of calls that gave no picture.
+Halve out2 to keep half microseconds. Only a complete set of 100 counts. `empty` is GetAtracAu before any put. Any
+answer but `0x80618001` there is kept, and the run fails. The weaker thread ran if the call gave up the CPU at least
+once, which doesn't say for how long.
+
+Every call is checked by itself, outside the timed part. The run fails at the first getter that gives a unit of size
+0, or one longer than the ring or the sound buffer, before anything decodes it. It also fails at the first output that
+still holds what the program had filled it with, and at a copy that differs. A video decoder gives its pictures one
+call late, so its first call answers 0 without one (`PSP-MPEG-YCBCR-001`). Such calls are counted, not failed. The
+last call for planes has to give a picture, because the conversion and the copy read it.
 
 A case whose worker isn't done after 50 seconds, or whose `sceMpegFinish` doesn't give 0, has failed. Its log says
-`restart-needed`, nothing more is taken down, and the program refuses to unload until the PSP starts again.
+`restart-needed`. From then on it prints no answer and takes nothing down, also if the worker comes back, and the
+program refuses to unload until the PSP starts again, also if the stop was already waiting. `sceMpegFinish` answers
+`0x80618009` with a handle left and after an earlier finish, so a refusal doesn't show that the library is done with
+the program's memory. 323 closes the library between its two handles, because both use the same memory.
 
 314 uses the same bridge as case 106 for valid text. PSPSDK lists printf in StdioForKernel.
 325 and 326 require a user export. If absent, those inputs cannot safely be tested through the bridge.

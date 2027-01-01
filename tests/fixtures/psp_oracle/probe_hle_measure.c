@@ -372,13 +372,13 @@ int module_stop(SceSize args, void *argp)
     (void)args;
     (void)argp;
     const SceUID main_thread = s_hle_main_thread;
-    if (main_thread < 0) {
+    if (main_thread < 0 || s_hle_restart_needed) {
         return 1;
     }
     s_hle_stop_requested = 1;
     (void)sceKernelWakeupThread(main_thread);
     SceUInt timeout = HLE_MAIN_STOP_TIMEOUT_US;
-    if (sceKernelWaitThreadEnd(main_thread, &timeout) < 0) {
+    if (sceKernelWaitThreadEnd(main_thread, &timeout) < 0 || s_hle_restart_needed) {
         return 1;
     }
     if (sceKernelDeleteThread(main_thread) < 0) {
@@ -4497,11 +4497,11 @@ static int hle_pdp_run_worker(const char *name, SceKernelThreadEntry entry, uint
 }
 
 /* The unsafe stop (see the header): code in this module may still run, so it must stay loaded.
-   With no main thread recorded, the shared module_stop refuses (returns 1) and never wakes
-   main; main names the stop and parks for good without a completion line. */
+   The shared module_stop refuses (returns 1), also when it was already waiting for main, which
+   names the stop and parks for good without a completion line. */
 static void hle_pdp_unsafe_stop(const char *step)
 {
-    s_hle_main_thread = -1;
+    s_hle_restart_needed = 1;
     hle_step(step);
     hle_park_until_stop();
 }
@@ -9876,7 +9876,7 @@ static uint32_t mv_call(const char *step, uint32_t (*fn)(const uint32_t *a), uin
         /* The helper may hold library locks. Make no more calls into those modules. */
         (void)sceKernelTerminateDeleteThread(thid);
 #else
-        s_hle_main_thread = -1;     /* The helper is left alone, as it may hold the library's locks. It still
+        s_hle_restart_needed = 1;   /* The helper is left alone, as it may hold the library's locks. It still
                                        runs code of this program, so module_stop has to refuse. */
 #endif
         return MV_WAIT_TIMEOUT;
@@ -14211,8 +14211,28 @@ static int hle_run(void)
    misc-printf does (PSP-HLE-USER-MISC-001). BAD is outside PSP RAM. */
 #define BAD ((void *)0x0C000000u)
 extern int kernel_print(const char *, ...) __asm__("sceKernelPrintf");
-/* The movie library is still initialised, or the worker was ended by force: hle_run. */
-static int restart_needed;
+/* What the worker leaves for main, which alone prints answers and unloads: a worker that comes back after
+   its time is up has neither to do. */
+static int s_rows;
+static struct { const char *name, *status; uint32_t rc, w[8]; } s_row[8];
+__attribute__((unused)) static void keep(const char *name, int ok, uint32_t rc, const uint32_t *w)
+{
+    s_row[s_rows].name = name;
+    s_row[s_rows].status = ok ? "PASS" : "FAIL";
+    s_row[s_rows].rc = rc;
+    memcpy(s_row[s_rows++].w, w, sizeof(s_row[0].w));
+}
+
+#if PENDING_MOVIE
+#define PENDING_CODEC PSP_AV_MODULE_MPEGBASE
+#elif PSP_ORACLE_CASE == 316
+#define PENDING_CODEC PSP_AV_MODULE_SASCORE
+#elif PSP_ORACLE_CASE == 318
+#define PENDING_CODEC PSP_AV_MODULE_ATRAC3PLUS
+#endif
+#ifdef PENDING_CODEC
+static int s_codecs;    /* loaded: PSP_AV_MODULE_AVCODEC, then PENDING_CODEC */
+#endif
 
 #if PSP_ORACLE_CASE == 314 || PSP_ORACLE_CASE == 315
 #include <systemctrl.h>
@@ -14254,7 +14274,7 @@ static int grains(void)
         w[6] = 2166136261u;
         for (unsigned j = 0; j < sizeof(mix); j++) w[6] = (w[6] ^ ((uint8_t *)mix)[j]) * 16777619u;
         if (i % 3 != 1 && (w[1] || (i >= 3 && w[2]) || w[3] != w[0] || w[4] || w[5] != w[0])) ok = 0;
-        hle_record(names[i], "PASS", i < 3 ? w[1] : w[2], w, 8);
+        keep(names[i], 1, i < 3 ? w[1] : w[2], w);
     }
     return ok;
 }
@@ -14283,6 +14303,14 @@ static int fill_ring(void)
     uint32_t left = (s_mv_movie_bytes - s_yc_cursor) / MV_PACK;
     uint32_t put = room < left ? room : left;
     return room <= YC_PACKETS && (!put || nkMpegRingbufferPut(s_yc_ring, put, room) == put);
+}
+
+/* The next picture's data. It comes out of the ring, so it can't be longer than the ring's packs. */
+static int picture_fits(void) { return s_yc_au[5] && s_yc_au[5] <= YC_PACKETS * MV_PACK; }
+__attribute__((unused)) static int next_picture(void)
+{
+    s_yc_au[5] = 0;
+    return fill_ring() && !yc_get_au(NULL) && picture_fits();
 }
 
 #if PSP_ORACLE_CASE == 310
@@ -14329,7 +14357,9 @@ static void add_audio(void)
 
 enum { EMPTY, AVC, ATRAC, RGB, YUV, AUDIO, CSC, COPY };
 typedef struct {
-    uint32_t us[100], count, ran, rc, hash, first;
+    uint32_t us[100], count, ran, rc, hash, blank;
+    uint8_t *to; /* the output, and its size */
+    uint32_t size;
 } Samples;
 static Samples samples[8];
 static volatile int ran;
@@ -14345,16 +14375,20 @@ static int witness(SceSize size, void *arg)
 
 /* src/rt/hle_mpeg.c, h_MpegGetAvcAu, h_MpegGetAtracAu (dry and ready),
    h_MpegAvcDecode, h_MpegAvcDecodeYCbCr, h_MpegAtracDecode, h_MpegAvcCsc
-   and h_MpegAvcCopyYCbCr. Charge the median as a wait if the peer runs,
-   as CPU time if it never runs. Mixed results need a separate condition.
-   The peer counts only where it runs between the two time stamps.
-   A refusal is evidence for that return alone, never a decode time. */
+   and h_MpegAvcCopyYCbCr. The peer counts only where it runs between the
+   two time stamps: the call gave up the CPU at least once. It doesn't say
+   for how long. A refusal is evidence for that return alone.
+   Outside the time stamps the output is filled with a marker and then read,
+   for each call. A decoder gives a picture one call late (PSP-MPEG-YCBCR-001).
+   Such a call answers 0 with no picture, and the row counts it. */
 static int sample(int op)
 {
     Samples *s = &samples[op];
-    uint32_t *unit = op == AVC ? s_yc_au : au;
+    uint32_t *unit = op == AVC ? s_yc_au : au, last = s->rc;
     static const int range[] __attribute__((aligned(16))) = {0, 0, YC_W, YC_H};
     if (op == EMPTY || op == ATRAC || op == AVC) unit[5] = 0; /* the size, for the getter to fill in */
+    if (s->size) memset(s->to, 0x5A, s->size);
+    s_yc_pictures = -1;
     sceKernelDcacheWritebackInvalidateAll();
     ran = 0;
     if (sceKernelStartThread(peer, 0, NULL) < 0) return 0;
@@ -14375,25 +14409,26 @@ static int sample(int op)
     SceUInt limit = 100000;
     if (sceKernelWaitThreadEnd(peer, &limit) < 0 || !ran) return 0;
     sceKernelDcacheWritebackInvalidateAll();
-    if (!s->count) s->first = s->rc;
-    if (op == EMPTY ? !s->rc || s->rc != s->first : s->rc != 0) return 0;
-    if ((op == ATRAC || op == AVC) && !unit[5]) return 0;
-    if (op == ATRAC && unit[5] > sizeof(es)) return 0;
+    if (op == EMPTY ? !s->rc || (s->count && s->rc != last) : s->rc != 0) return 0;
+    if (op == ATRAC && (!unit[5] || unit[5] > sizeof(es))) return 0;
+    if (op == AVC && !picture_fits()) return 0;
+    if (op == COPY && memcmp(copy + 128, s_yc_buffer + 128, s->size)) return 0;
     if (op == AVC || op == ATRAC || op == EMPTY)
         s->hash = yc_hash(unit, 16) ^ unit[5]; /* timestamps and length, omit the pointer */
+    else if ((op == RGB || op == YUV) && !s_yc_pictures) s->blank++;
+    else {
+        uint32_t i = 0;
+        for (; i < s->size && s->to[i] == 0x5A; i++);
+        if (i == s->size || ((op == RGB || op == YUV) && s_yc_pictures < 0)) return 0;
+        s->hash = yc_hash(s->to, s->size);
+    }
     uint32_t i = s->count++;
     for (; i && s->us[i - 1] > elapsed; i--) s->us[i] = s->us[i - 1];
     s->us[i] = elapsed;
     return 1;
 }
 
-/* The checksum of an output that held only `fill` before the calls, 0 if it still does. */
-static uint32_t output(const void *bytes, uint32_t size, uint8_t fill)
-{
-    for (uint32_t i = 0; i < size; i++)
-        if (((const uint8_t *)bytes)[i] != fill) return yc_hash(bytes, size);
-    return 0;
-}
+static void to(int op, void *bytes, uint32_t size) { samples[op].to = bytes; samples[op].size = size; }
 
 static int timing(void)
 {
@@ -14410,44 +14445,37 @@ static int timing(void)
     hle_step("empty");
     for (int i = 0; i < 100; i++) if (!sample(EMPTY)) return 0;
     hle_step("atrac-au");
-    memset(pcm, 0x5A, sizeof(pcm));
+    to(AUDIO, pcm, out);
     if (!fill_ring()) return 0;
     for (int i = 0; i < 100; i++) {
         if (!sample(ATRAC) || !sample(AUDIO)) return 0;
     }
-    samples[AUDIO].hash = output(pcm, out, 0x5A);
-    if (!samples[AUDIO].hash || nkMpegUnRegistStream(&s_yc_mpeg, audio)) return 0;
+    if (nkMpegUnRegistStream(&s_yc_mpeg, audio)) return 0;
     audio = NULL;
     int bytes;
     if (nkMpegAvcQueryYCbCrSize(&s_yc_mpeg, 1, YC_W, YC_H, &bytes) ||
         bytes <= 128 || bytes > YC_BUFFER_CAP ||
         nkMpegAvcInitYCbCr(&s_yc_mpeg, 1, YC_W, YC_H, s_yc_buffer) ||
         nkMpegAvcInitYCbCr(&s_yc_mpeg, 1, YC_W, YC_H, copy)) return 0;
-    /* A header each, over planes that tell a picture, its copy and no write apart. */
-    memset(s_yc_buffer + 128, 0x5A, bytes - 128);
-    memset(copy + 128, 0xA5, bytes - 128);
-    memset(rgb, 0x5A, sizeof(rgb));
+    to(RGB, rgb, sizeof(rgb));
+    to(YUV, s_yc_buffer + 128, bytes - 128); /* after the header that Init wrote */
+    to(CSC, rgb, sizeof(rgb));
+    to(COPY, copy + 128, bytes - 128);
     hle_step("rgb");
     for (int i = 0; i < 100; i++) {
         s_yc_pointer = rgb;
         if (!fill_ring() || !sample(AVC) || !sample(RGB)) return 0;
     }
-    samples[RGB].hash = output(rgb, sizeof(rgb), 0x5A);
     if (!samples[RGB].hash || yc_stop_direct(NULL)) return 0;
     hle_step("yuv");
     for (int i = 0; i < 100; i++) {
         s_yc_pointer = s_yc_buffer;
-        s_yc_au[5] = 0;
-        if (!fill_ring() || yc_get_au(NULL) || !s_yc_au[5] || !sample(YUV)) return 0;
+        if (!next_picture() || !sample(YUV)) return 0;
     }
-    samples[YUV].hash = output(s_yc_buffer + 128, bytes - 128, 0x5A);
-    if (!s_yc_pictures || !samples[YUV].hash) return 0;
-    memset(rgb, 0x5A, sizeof(rgb));
+    if (!s_yc_pictures) return 0; /* the next two read the last picture */
     hle_step("csc");
     for (int i = 0; i < 100; i++) if (!sample(CSC) || !sample(COPY)) return 0;
-    samples[CSC].hash = output(rgb, sizeof(rgb), 0x5A);
-    samples[COPY].hash = output(copy + 128, bytes - 128, 0xA5);
-    return samples[CSC].hash && samples[YUV].hash == samples[COPY].hash && !yc_stop_ycbcr(NULL);
+    return !yc_stop_ycbcr(NULL);
 }
 #endif
 
@@ -14461,7 +14489,7 @@ static int pair(const char *name, int boundary)
     uint32_t w[8] = {boundary};
     hle_step(name);
     for (int i = 0; i < 2; i++) {
-        if (!fill_ring() || yc_get_au(NULL)) return 0;
+        if (!next_picture()) return 0;
         s_yc_pointer = rgb;
         memset(rgb, 0x5A, sizeof(rgb));
         s_yc_pictures = -1;
@@ -14472,10 +14500,18 @@ static int pair(const char *name, int boundary)
         w[3 + i * 3] = yc_hash(rgb, sizeof(rgb));
         if (w[1 + i * 3]) break;
     }
-    hle_record(name, "PASS", w[1], w, 8);
+    keep(name, 1, w[1], w);
     return !w[1] && !w[4];
 }
 #endif
+
+/* PSP-HLE-MPEG-LIFECYCLE-001: Finish answers 0x80618009 with a handle left, and the library stays initialised,
+   and the same when it was already finished. So only a 0 shows that it is done with this program's memory. */
+static int finished(void)
+{
+    if (nkMpegFinish()) s_hle_restart_needed = 1;
+    return !s_hle_restart_needed;
+}
 
 static int movie_cells(uint32_t *w)
 {
@@ -14526,8 +14562,11 @@ static int movie_cells(uint32_t *w)
         for (int i = 0; i < 8; i++) {
             Samples *s = &samples[i];
             uint32_t row[] = {s->count, s->us[0], s->us[49] + s->us[50], s->us[99], s->ran,
-                              yc_hash(s->us, sizeof(s->us)), s->hash, s->first};
-            hle_record(names[i], s->count == 100 ? "PASS" : "FAIL", s->rc, row, 8);
+                              yc_hash(s->us, sizeof(s->us)), s->hash, s->blank};
+            /* No data is 0x80618001 for the other getters (PSP-MPEG-REST-001). Another refusal is kept and fails. */
+            int pass = s->count == 100 && (i != EMPTY || s->rc == 0x80618001u);
+            keep(names[i], pass, s->rc, row);
+            ok = ok && pass;
         }
 #else
         ok = ok && mv_linked(nkMpegAvcDecodeFlush, 0x4571CC64) == 1 && pair(pass ? "reopen" : "first", 0);
@@ -14543,13 +14582,14 @@ static int movie_cells(uint32_t *w)
         if (created) yc_delete(NULL);
         yc_destruct(NULL);
         if (!ok) break;
+#if PSP_ORACLE_CASE == 323
+        /* The next handle gets the same memory, so the library has to be done with the first one. */
+        if (!pass && (!finished() || nkMpegInit())) return 0;
+#endif
     }
 #endif
 finish:
-    /* Any answer but 0 leaves the library initialised (PSP-HLE-MPEG-LIFECYCLE-001). It may still use this
-       program's memory, so the codec modules and this one stay loaded. */
-    restart_needed = nkMpegFinish() != 0;
-    return ok && !restart_needed;
+    return finished() && ok;
 }
 #endif
 
@@ -14660,36 +14700,27 @@ static int observe(uint32_t *w)
     return 1;
 }
 
+static uint32_t s_answer[8];
+
 static int pending_worker(SceSize args, void *argp)
 {
     (void)args;
     (void)argp;
-    uint32_t w[8] = {0};
-    int control = kernel_print("nk\n");
-    hle_record("control", control ? "FAIL" : "PASS", control, NULL, 0);
-    if (control) return 1;
     hle_step("answer");
-#if PENDING_MOVIE || PSP_ORACLE_CASE == 316 || PSP_ORACLE_CASE == 318
-    int module = PSP_ORACLE_CASE == 316 ? PSP_AV_MODULE_SASCORE :
-                 PSP_ORACLE_CASE == 318 ? PSP_AV_MODULE_ATRAC3PLUS : PSP_AV_MODULE_MPEGBASE;
+#ifdef PENDING_CODEC
     if (sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC)) return 1;
-    int loaded = !sceUtilityLoadAvModule(module);
-    int ok = loaded && observe(w);
-    if (!restart_needed) {
-        if (loaded && sceUtilityUnloadAvModule(module)) ok = 0;
-        if (sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC)) ok = 0;
-    }
-#else
-    int ok = observe(w);
+    s_codecs = 1;
+    if (sceUtilityLoadAvModule(PENDING_CODEC)) return 1;
+    s_codecs = 2;
 #endif
-#if PSP_ORACLE_CASE != 310 && PSP_ORACLE_CASE != 316 && PSP_ORACLE_CASE != 323
-    hle_record("answer", ok ? "PASS" : "FAIL", w[1], w, 8);
-#endif
-    return !ok;
+    return !observe(s_answer);
 }
 
 static int hle_run(void)
 {
+    int control = kernel_print("nk\n");
+    hle_record("control", control ? "FAIL" : "PASS", control, NULL, 0);
+    if (control) return 0;
     SceUID id = sceKernelCreateThread("nk-observe", pending_worker, 0x28, 0x10000, 0, NULL);
     if (id < 0) return 0;
     if (sceKernelStartThread(id, 0, NULL)) {
@@ -14698,22 +14729,32 @@ static int hle_run(void)
     }
     SceUInt limit = 50000000;
     if (sceKernelWaitThreadEnd(id, &limit) < 0) {
+        s_hle_restart_needed = 1;               /* first, as the worker may not let itself be ended */
         (void)sceKernelTerminateThread(id);     /* not deleted: a library may still use its stack */
         hle_step("worker-timeout");
-        restart_needed = 1;
     }
-    if (restart_needed) {
-        /* As after a movie call that did not return (mv_call): the run has failed, a library may still
-           hold this program's memory or its own locks, and module_stop has to refuse until the next boot. */
+    if (s_hle_restart_needed) {
+        /* The run has failed. A library may still hold this program's memory or its own locks: nothing is
+           printed as an answer and nothing is taken down. */
         hle_step("restart-needed");
-        s_hle_main_thread = -1;
         return 0;
     }
     int ok = sceKernelGetThreadExitStatus(id) == 0;
+#ifdef PENDING_CODEC
+    if (s_codecs > 1 && sceUtilityUnloadAvModule(PENDING_CODEC)) ok = 0;
+    if (s_codecs && sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC)) ok = 0;
+#endif
+#if PSP_ORACLE_CASE != 310 && PSP_ORACLE_CASE != 316 && PSP_ORACLE_CASE != 323
+    keep("answer", ok, s_answer[1], s_answer);
+#endif
+    for (int i = 0; i < s_rows; i++) hle_record(s_row[i].name, s_row[i].status, s_row[i].rc, s_row[i].w, 8);
 #if PSP_ORACLE_CASE == 310
     if (peer >= 0 && sceKernelDeleteThread(peer) < 0) {
-        if (sceKernelTerminateDeleteThread(peer) < 0) s_hle_main_thread = -1;
         ok = 0;
+        if (sceKernelTerminateDeleteThread(peer) < 0) {
+            s_hle_restart_needed = 1;
+            hle_step("restart-needed");
+        }
     }
 #endif
     return !sceKernelDeleteThread(id) && ok;

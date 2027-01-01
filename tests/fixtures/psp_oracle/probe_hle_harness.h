@@ -226,13 +226,16 @@ static void hle_finish(int ok)
    then runs the CRT's de-initialisation and exits; module_stop deletes it. */
 static volatile SceUID s_hle_main_thread = -1;
 static volatile int s_hle_stop_requested;
+/* Set when a thread or a library may still use this program's memory, and never cleared: the PSP needs a
+   restart. Main then sleeps for good, before the CRT is taken down, and module_stop refuses. */
+static volatile int s_hle_restart_needed;
 extern void _fini(void);
 extern void __libcglue_deinit(void);
 #define HLE_MAIN_STOP_TIMEOUT_US 1000000u
 
 static void hle_park_until_stop(void)
 {
-    while (!s_hle_stop_requested) {
+    while (!s_hle_stop_requested || s_hle_restart_needed) {
         sceKernelSleepThread();
     }
     _fini();
