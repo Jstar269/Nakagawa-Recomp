@@ -3174,7 +3174,10 @@ One console is one data point; see §11. Nothing here closes issue #70
   the two a PSP takes first when both come due with interrupts enabled is a matter of time order there, and stays as it
   was here. The other rows match in order. A rescheduling alarm that fell behind (`mask-alarm-again`) gets one call at
   the resume here too, and each later call that is already late comes 215 us after the one before it, so the interrupted
-  thread runs in between (#6367). Five things are this runtime's choice and not measured: a late call of such an alarm
+  thread runs in between (#6367). Six things are this runtime's choice and not measured: a repeating alarm beside a
+  handler that takes long, whether another alarm's, a VTimer's, a VBLANK's or its own (every cell has short handlers, or
+  one long one and an alarm that does not repeat; here no alarm gets a second call before the interrupted thread has run,
+  and the 215 us count from the return of the last handler); a late call of such an alarm
   against another alarm's or against a later VBLANK (a pending VBLANK goes first, then the alarms by the time each call
   is due, then in set order); a next call that is not late but less than 215 us away, which keeps its scheduled time;
   several timers before one VBLANK; a GE completion that waited in the window running after its VBLANK and so after those
