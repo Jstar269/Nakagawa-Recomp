@@ -725,8 +725,10 @@ python tools/code_capture.py info <folder>           # the images the captures m
 Captures that overlap and agree byte for byte become one image. Each image is translated as an ELF type
 0xFFA8 overlay at its own address. Its analysis is seeded only from the addresses the runs called, so a
 word that only looks like code is never translated. The translation's identity is the words it
-translated, as for the overlays of #1938. At startup and on instruction-cache maintenance, the runtime
-binds the translation if memory holds exactly those words (`CODE_OVERLAY_BOUND`). A lookup checks
+translated, as for the overlays of #1938. On instruction-cache maintenance, the runtime
+binds the translation if memory holds exactly those words (`CODE_OVERLAY_BOUND`). It does so at startup too
+when it loaded the program from an ELF. A packaged program is a flat image that doesn't say which zeros the
+ELF loaded, so nothing is bound there at startup (#6295). A lookup checks
 them again. If a word differs, a call there stops and captures the new bytes. Cache maintenance
 unbinds the old translation. Data beside the code does not matter. Captures of the same address
 with different bytes stay separate images, and they swap on cache maintenance. A captured target the build cannot translate is named
@@ -740,8 +742,8 @@ The player's launcher sets `SR_CODE_CAPTURE` for every title it starts, to the t
 `<user data>/cache/bringup/<DISC_ID>/captures` (created on launch, removed with the title's build
 cache). A value you set yourself is kept, and an empty one turns the capture off where the platform
 keeps empty variables. The player's BUILD GAME and REBUILD GAME (`nk_cli.py build-package`)
-try to translate each capture in that folder (#4010). The next run can take the call before any
-cache operation if the program already contains the code. This translation in the player's build
+try to translate each capture in that folder (#4010). The next run can take the call once
+instruction-cache maintenance binds a translation with matching words. This translation in the player's build
 is Experimental. Tests use synthetic captures. A retail run remains unverified (#1933).
 Each capture must parse and carry the name the
 runtime gives its bytes. The build's preflight refuses a damaged or misnamed file as

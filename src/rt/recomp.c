@@ -361,11 +361,12 @@ void sr_loaded_end_set(uint32_t end) {
     g_loaded_end = end;
 }
 
-/* A loader can leave gaps. Merge touching and overlapping intervals in any load order. */
+/* The ranges an ELF loaded, zero-filled data included. An ELF can leave gaps, and a flat image no longer says
+ * where they were, so only the ELF loader notes them (#6295). Merged in any load order. */
 static SrModuleSpan *g_loaded;
 static size_t g_loaded_count, g_loaded_capacity;
 
-static void note_loaded(uint32_t start, uint32_t end) {
+void sr_loaded_span_note(uint32_t start, uint32_t end) {
     for (size_t i = 0; i < g_loaded_count; ) {
         SrModuleSpan span = g_loaded[i];
         if (span.end < start || span.start > end) {
@@ -380,7 +381,7 @@ static void note_loaded(uint32_t start, uint32_t end) {
         size_t cap = g_loaded_capacity ? 2 * g_loaded_capacity : 4;
         SrModuleSpan *spans = realloc(g_loaded, cap * sizeof(*spans));
         if (!spans) {
-            fprintf(stderr, "sr_load_segment: out of memory recording loaded ranges\n");
+            fprintf(stderr, "sr_loaded_span_note: out of memory recording loaded ranges\n");
             exit(EXIT_FAILURE);
         }
         g_loaded = spans;
@@ -450,7 +451,6 @@ void sr_load_segment(uint32_t vaddr, const void *data, uint32_t len) {
     fprintf(stderr, "sr_load_segment: vaddr=0x%08" PRIx32 " len=0x%08" PRIx32 " SR_HOST=0x%p\n", vaddr, len, SR_HOST(vaddr));
     if (data) memcpy(SR_HOST(vaddr), data, len);
     else memset(SR_HOST(vaddr), 0, len);
-    note_loaded(vaddr, end_vaddr);
     if (vaddr + len > g_loaded_end) g_loaded_end = vaddr + len;
     if (vaddr < g_loaded_base) g_loaded_base = vaddr;
 }

@@ -41,6 +41,7 @@ sys.path.insert(0, str(ROOT / "tests" / "fixtures" / "showcase"))
 
 import analyze
 import codegen
+import prxload
 import scratch_dir
 import showcase
 from test_dispatch_call_boundary import _write_minimal_elf
@@ -474,7 +475,22 @@ class BranchPairTests(unittest.TestCase):
         with self.subTest("no translation"):
             self.assertIn("check=unchecked", miss.stderr)
         cap, = first.dir.glob("*.nkcap")
-        second = Fixture(self.runtime, "second", [], linked=elf, options=(f"--code-capture={cap}",))
+        capture = (f"--code-capture={cap}",)
+        second = Fixture(self.runtime, "second", [], linked=elf, options=capture)
+        flat = second.image.read_bytes()
+
+        def program(data, *segments):
+            """An ELF of (offset from BASE, file bytes, memory bytes); the files' bytes follow one another."""
+            header = bytearray(b"\x7fELF\x01\x01\x01".ljust(52, b"\0"))
+            struct.pack_into("<HHIIIIIHHH", header, 16, 2, 8, 1, BASE, 52, 0, 0, 52, 32, len(segments))
+            at = 52 + 32 * len(segments)
+            for start, size, memory in segments:
+                header += struct.pack("<8I", 1, at, BASE + start, BASE + start, size, memory, 5, 4)
+                at += size
+            return bytes(header) + data
+
+        whole = (0, len(flat), len(flat))
+        second.image.write_bytes(program(flat, whole))
         good = launch(second)
         with self.subTest("resident"):
             self.assertEqual(good.returncode, 0, good.stderr)
@@ -488,41 +504,45 @@ class BranchPairTests(unittest.TestCase):
             self.assertIn("CODE_OVERLAY_BOUND:", stale.stderr)
             self.assertIn("target-not-executable", stale.stderr)
             self.assertIn("check=different", stale.stderr)
-        image = bytearray(second.image.read_bytes())
+
+        def refused(fixture, data, stop="target-not-executable"):
+            fixture.image.write_bytes(data)
+            run = launch(fixture)
+            self.assertNotEqual(run.returncode, 0, run.stdout)
+            self.assertNotIn("CODE_OVERLAY_BOUND:", run.stderr)
+            self.assertIn(stop, run.stderr)
+            return run.stderr
+
         # #6295 and the ELF ABI (PT_LOAD): a zero delay slot needs actual coverage.
-        # Send two segments through driver.c without flattening the gap into file bytes.
         for end, memsz, binds in ((0x1000, 44, False), (0x1000, 48, True), (44, 44, True)):
             with self.subTest(second_segment=end, memsz=memsz):
-                header = bytearray(52)
-                header[:7] = b"\x7fELF\x01\x01\x01"
-                struct.pack_into("<HHIIIIIHHH", header, 16, 2, 8, 1, BASE, 52, 0, 0, 52, 32, 2)
-                for addr, offset, size, memory in ((BASE, 116, 44, memsz), (BASE + end, 160, 4, 4)):
-                    header.extend(struct.pack("<8I", 1, offset, addr, addr, size, memory, 5, 4))
-                second.image.write_bytes(header + image[:48])
+                split = program(flat[:48], (0, 44, memsz), (end, 4, 4))
+                if not binds:
+                    refused(second, split)
+                    continue
+                second.image.write_bytes(split)
                 run = launch(second)
-                if binds:
-                    self.assertEqual(run.returncode, 0, run.stderr)
-                    self.assertIn("CODE_OVERLAY_BOUND:", run.stderr)
-                    self.assertEqual(_state(run.stdout)["r2"], 0x35)
-                else:
-                    self.assertNotEqual(run.returncode, 0, run.stdout)
-                    self.assertNotIn("CODE_OVERLAY_BOUND:", run.stderr)
-                    self.assertIn("target-not-executable", run.stderr)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn("CODE_OVERLAY_BOUND:", run.stderr)
+                self.assertEqual(_state(run.stdout)["r2"], 0x35)
+        # A package holds the flat image prxload makes, where such a gap reads as zeros like any others.
+        gapped = self.runtime.work / "gapped.elf"
+        gapped.write_bytes(program(flat[:48], (0, 44, 44), (0x1000, 4, 4)))
+        packaged = prxload.Prx(str(gapped), BASE)
+        packaged.relocate()
+        same = Fixture(self.runtime, "same", [], linked=gapped, options=capture)
+        for translated, fixture, stop in (("whole", second, "target-not-executable"),
+                                          ("gapped", same, "unreadable delay slot")):
+            with self.subTest("flat image", translated=translated):
+                refused(fixture, bytes(packaged.mem), stop)
         # The capture's last word is a zero. Memory past a shorter program is zero too, and proves nothing.
-        second.image.write_bytes(image[:target - BASE + 8])
-        short = launch(second)
         with self.subTest("cut off"):
-            self.assertNotEqual(short.returncode, 0, short.stdout)
-            self.assertNotIn("CODE_OVERLAY_BOUND:", short.stderr)
-            self.assertIn("target-not-executable", short.stderr)
-        image[target - BASE] ^= 1
-        second.image.write_bytes(image)
-        changed = launch(second)
-        self.assertNotEqual(changed.returncode, 0, changed.stdout)
-        self.assertNotIn("CODE_OVERLAY_BOUND:", changed.stderr)
-        self.assertIn("target-not-executable", changed.stderr)
+            size = target - BASE + 8
+            refused(second, program(flat[:size], (0, size, size)))
         with self.subTest("changed at load"):
-            self.assertIn("check=different", changed.stderr)
+            image = bytearray(flat)
+            image[target - BASE] ^= 1
+            self.assertIn("check=different", refused(second, program(image, whole)))
         # The store puts the words back after startup. No cache call announced them.
         late = launch(second, restore=True)
         self.assertNotEqual(late.returncode, 0, late.stdout)

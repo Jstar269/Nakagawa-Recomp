@@ -483,6 +483,7 @@ void sr_mem_reset(void) {{}}
 static uint32_t mock_loaded_end;
 uint32_t sr_loaded_end(void) {{ return mock_loaded_end; }}
 void sr_loaded_end_set(uint32_t end) {{ mock_loaded_end = end; }}
+void sr_loaded_span_note(uint32_t start, uint32_t end) {{ (void)start; (void)end; }}
 static void synthetic_module_start(uint32_t args, uint32_t argp) {{
     g_module_calls++;
     g_module_start_arglen = args;

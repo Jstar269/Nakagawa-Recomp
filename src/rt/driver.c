@@ -631,6 +631,7 @@ static uint32_t load_elf(const uint8_t *elf, size_t len) {
         uint32_t memsz = rd32(ph + 20);
         if (p_filesz) sr_load_segment(p_vaddr, elf + p_off, p_filesz);
         if (memsz > p_filesz) sr_load_segment(p_vaddr + p_filesz, NULL, memsz - p_filesz);
+        sr_loaded_span_note(p_vaddr, p_vaddr + (memsz > p_filesz ? memsz : p_filesz));
     }
     return start;
 }

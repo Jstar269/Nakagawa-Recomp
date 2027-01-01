@@ -1262,7 +1262,8 @@ void  sr_mem_reset(void);              /* LoadExec: zero guest RAM and retire ex
 #endif
 bool  sr_mem_adopt_arena(uint8_t *arena, size_t size);
 void  sr_load_segment(uint32_t vaddr, const void *data, uint32_t len); /* NULL data fills with zeros */
-int   sr_loaded_span(uint32_t start, uint32_t end); /* every byte in [start, end) was loaded */
+void  sr_loaded_span_note(uint32_t start, uint32_t end); /* an ELF loaded these bytes, zero-filled data included */
+int   sr_loaded_span(uint32_t start, uint32_t end); /* an ELF loaded every byte in [start, end) */
 uint32_t sr_loaded_end(void);   /* highest guest address the loader wrote (module end incl. BSS) */
 uint32_t sr_loaded_base(void);  /* lowest guest address the loader wrote; UINT32_MAX when none */
 void  sr_loaded_end_set(uint32_t end); /* host loader seed for a new package program */
