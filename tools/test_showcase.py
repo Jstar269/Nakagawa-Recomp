@@ -1344,28 +1344,27 @@ class ShowcaseRuntimeOnlyPackageTests(unittest.TestCase):
 @unittest.skipUnless(ON_LINUX, "ldd resolves Linux programs")
 @unittest.skipUnless(HAS_GCC, "TOOLCHAIN_MISSING: no gcc on PATH to link the run-path fixtures")
 class OwnRunPathTests(unittest.TestCase):
-    """SDL3 counts as found only where the program's own run path leads to it, never in a system copy (#306).
+    """SDL3 counts as found only in the player's folder, where the program's own run path leads (#306).
 
     Failing before: the system's copies were hidden in a private mount namespace, which the self-hosted pool's
     containers refuse, so the relocation check was skipped and failed every full run there (#6424)."""
 
-    def test_a_system_copy_does_not_count_as_found(self) -> None:
+    def test_a_copy_anywhere_else_does_not_count_as_found(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp).resolve()
+            player = directory / "bin"
+            player.mkdir()
             lost = _sdl_probe(directory, "lost")
-            system = directory / "stub" / "libSDL3.so.0"
-            from_system = _sdl_probe(directory, "from-system", f"-Wl,-rpath,{system.parent}")
+            other = directory / "stub" / "libSDL3.so.0"
+            elsewhere = _sdl_probe(directory, "elsewhere", f"-Wl,-rpath,{other.parent}")
             beside = _sdl_probe(directory, "beside", "-Wl,-rpath,$ORIGIN/bin")
-            (directory / "bin").mkdir()
-            shutil.copy2(system, directory / "bin")
-            copies = [*showcase.system_library_files("libSDL3.so"), system]
-            with mock.patch.object(showcase, "system_library_files", return_value=copies):
-                self.assertEqual(showcase.unresolved_libraries(beside), [])
-                for probe, said in ((lost, "libSDL3.so.0 => "), (from_system, f"libSDL3.so.0 => {system}")):
-                    with self.subTest(probe=probe.name):
-                        found = showcase.unresolved_libraries(probe)
-                        self.assertEqual(len(found), 1, found)
-                        self.assertIn(said, found[0])
+            shutil.copy2(other, player)
+            self.assertEqual(showcase.unresolved_libraries(beside, player), [])
+            for probe, said in ((lost, "libSDL3.so.0 => "), (elsewhere, f"libSDL3.so.0 => {other}")):
+                with self.subTest(probe=probe.name):
+                    found = showcase.unresolved_libraries(probe, player)
+                    self.assertEqual(len(found), 1, found)
+                    self.assertIn(said, found[0])
 
 
 @unittest.skipUnless(ON_LINUX, "the relocation check runs a Linux install")
@@ -1425,12 +1424,12 @@ class ShowcaseRelocationTests(unittest.TestCase):
             self.assertEqual(showcase.audit_run_paths(executables), [])
             # The player folder holds the SDL3 library (the install's bin/, where a Windows
             # install holds SDL3.dll). Each demo finds it there through its own run path, from
-            # the moved folder, with no wrapper, and not in a system copy.
+            # the moved folder, with no wrapper, and nowhere else.
             copies = showcase.system_library_files("libSDL3.so")
             self.assertTrue(copies, "no system SDL3 to copy beside the player")
             shutil.copy2(copies[0], moved.parent / "libSDL3.so.0")
             for executable in executables:
-                self.assertEqual(showcase.unresolved_libraries(executable), [], executable.name)
+                self.assertEqual(showcase.unresolved_libraries(executable, moved.parent), [], executable.name)
             # A change to a file the manifest lists is still refused after the move.
             victim = executables[0]
             original = victim.read_bytes()

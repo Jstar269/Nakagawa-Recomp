@@ -266,22 +266,23 @@ def system_library_files(prefix: str) -> list[Path]:
     return sorted(found)
 
 
-def unresolved_libraries(executable: Path, prefix: str = "libSDL3.so") -> list[str]:
-    """What `executable` does not find by its own run path: `ldd`'s lines without a file, or with a system copy.
+def unresolved_libraries(executable: Path, folder: Path, prefix: str = "libSDL3.so") -> list[str]:
+    """`ldd`'s lines for what `executable` does not find, and for a `prefix` library not taken from `folder`.
 
     The loader searches the run path before the system's folders, and it starts here with no LD_LIBRARY_PATH.
-    So a library that comes from a system copy is one the run path does not lead to, and the program would not
-    start on a machine without that copy. Nothing has to be hidden for this, which GitHub's own machines refuse
-    an ordinary program and the self-hosted pool's containers refuse everyone.
+    So a library that comes from anywhere but the player's `folder` is one the run path does not lead to, and
+    the program would not start on a machine without that other copy. Nothing has to be hidden for this, which
+    GitHub's own machines refuse an ordinary program and the self-hosted pool's containers refuse everyone.
     """
-    system = {str(path) for path in system_library_files(prefix)}
     run = subprocess.run(["ldd", str(executable)], check=False, capture_output=True, text=True,
                          env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
-    lines = [line.strip() for line in (run.stdout + run.stderr).splitlines()]
-    found = {line: re.search(r"=> (/.+) \(0x[0-9a-f]+\)$", line) for line in lines}
-    return [line for line in lines
-            if any(said in line for said in ("not found", "file too short", "cannot open", "invalid ELF"))
-            or ((at := found[line]) and str(Path(at[1]).resolve()) in system)]
+    missing = []
+    for line in (line.strip() for line in (run.stdout + run.stderr).splitlines()):
+        found = re.search(r"=> (/.+) \(0x[0-9a-f]+\)$", line)
+        if (any(said in line for said in ("not found", "file too short", "cannot open", "invalid ELF"))
+                or (line.startswith(prefix) and found and Path(found[1]).resolve().parent != folder.resolve())):
+            missing.append(line)
+    return missing
 
 
 def files_naming(root: Path, needles: list[str]) -> list[str]:
