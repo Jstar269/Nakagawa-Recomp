@@ -1649,6 +1649,11 @@ uint32_t sr_loaded_end(void) { return s_fixture_loaded_end; }
 /* The main image's lowest loaded address; UINT32_MAX (nothing loaded) by default. */
 static uint32_t s_fixture_loaded_base = UINT32_MAX;
 uint32_t sr_loaded_base(void) { return s_fixture_loaded_base; }
+#ifndef SR_HLE_AOT_BOUNDARY_TEST
+int sr_loaded_span(uint32_t start, uint32_t end) {
+    return start >= s_fixture_loaded_base && end > start && end <= s_fixture_loaded_end;
+}
+#endif
 
 int g_hle_depth;
 jmp_buf g_hle_jmp;
@@ -116016,6 +116021,22 @@ static void test_gamedata_install(void) {
     sr_hle_init();
     sr_hle_test_register_iofilemgr();
     s_umd_io_synthetic_enabled = 1;
+    /* #3387: Abort finishes after half a second. Here its first Update is also its last. */
+    install_start(&cpu, 0, 0x598);
+    expect(utility_call(&cpu, 0x180f7b62u, 0) == 0, "Abort before the first Update succeeds");
+    sr_display_advance_vcount(30);
+    expect(gamedata_ui_frame(&cpu, 0) == 3 && MEM_R32(p + 0x1c) == 1, "early Abort finishes");
+    SrStateIo aborted = {0};
+    hle_dialog_state_walk(&aborted);
+    expect(!aborted.failed, "save the finished early Abort");
+    sr_hle_test_osk_slot_reset();
+    SrStateIo restored = {.loading = 1, .in = aborted.out, .in_len = aborted.out_len};
+    hle_dialog_state_walk(&restored);
+    expect(!restored.failed && restored.in_pos == restored.in_len &&
+           utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 3 &&
+           utility_call(&cpu, NID_GAMEDATA_DIALOG_SHUTDOWN, 0) == 0,
+           "restore the finished early Abort before shutdown");
+    free(aborted.out);
     s_install_count = 2;
     s_install_files[0] = (IsoDirEntry){.name = "DATA.BIN", .lba = 20, .size = 32785};
     s_install_files[1] = (IsoDirEntry){.name = "ICON0.PNG", .lba = 40, .size = 2048};
@@ -116062,7 +116083,26 @@ static void test_gamedata_install(void) {
     expect(utility_poll_to_finished(&cpu, NID_GAMEDATA_DIALOG_UPDATE, NID_GAMEDATA_DIALOG_STATUS) &&
            !MEM_R32(p + 0x1c) && MEM_R32(p + 0x594) == 1 && !sdt_live_bookkeeping(GDI_SLOT2) &&
            install_bytes(GDI_SLOT2 "/DATA.BIN", 20, 32785), "the next run installs the one file");
-    expect(nk_platform_remove_tree(GDI_SLOT2, NULL), "its room on the card is free again");
+    /* Host safety rule: even an incoming name and a matching #3387 SFO prove no ownership. */
+    IsoDirEntry icon = s_install_files[1];
+    s_install_files[1] = (IsoDirEntry){.name = "USER.BIN", .lba = 40, .size = 2048};
+    s_install_count = 2;
+    expect(sdt_write(GDI_SLOT2 "/USER.BIN", "mine", 4), "add a player's file");
+    install_start(&cpu, 0, 0x598);
+    strcpy((char *)SR_HOST(p + 0x44), "GDI2");
+    expect(utility_poll_to_finished(&cpu, NID_GAMEDATA_DIALOG_UPDATE, NID_GAMEDATA_DIALOG_STATUS) &&
+           MEM_R32(p + 0x1c) == 1, "an expanding install refuses a player's file");
+    expect(sdt_file_has(GDI_SLOT2 "/USER.BIN", "mine") && install_bytes(GDI_SLOT2 "/DATA.BIN", 20, 32785),
+           "the player's bytes survive the expanding install");
+    expect(!remove(GDI_SLOT2 "/USER.BIN"), "free the name for a larger install");
+    install_start(&cpu, 0, 0x598);
+    strcpy((char *)SR_HOST(p + 0x44), "GDI2");
+    expect(utility_poll_to_finished(&cpu, NID_GAMEDATA_DIALOG_UPDATE, NID_GAMEDATA_DIALOG_STATUS) &&
+           !MEM_R32(p + 0x1c) && install_bytes(GDI_SLOT2 "/USER.BIN", 40, 2048),
+           "an expanding install can use a free name");
+    s_install_files[1] = icon;
+    expect(nk_platform_remove_tree(GDI_SLOT2, NULL) && !nk_platform_file_exists(GDI_SLOT2 "/.nakagawa-gdi"),
+           "deleting the install removes the private record too");
     s_install_count = 2;
     for (int fault = 0; fault < 20; fault++) {
         IsoDirEntry good = s_install_files[1];
@@ -116086,7 +116126,7 @@ static void test_gamedata_install(void) {
         case 15: MEM_W8(p + 0x44, 0); break;
         case 16: sr_hle_test_set_memstick_free_bytes(2, 0); break;
         case 17: sr_savedata_test_fault(SDT_FAULT_ONCE, 1); break; /* SFO */
-        case 18: sr_savedata_test_fault(SDT_FAULT_ONCE, 5); break; /* second rename */
+        case 18: sr_savedata_test_fault(SDT_FAULT_ONCE, 6); break; /* second rename */
         case 19:
             expect(gamedata_ui_frame(&cpu, 0) == 2 && gamedata_ui_frame(&cpu, 0) == 2 &&
                    sdt_write(GDI_SLOT "/.nakagawa-stage-0", "short", 5),
@@ -116147,9 +116187,25 @@ static void test_gamedata_install(void) {
     s_test_dialog_host = 0;
     sr_hle_test_set_memstick_card_clusters(4);
     s_install_files[0].lba = 21;
+    /* Stop just before publishing the record and again just after it, before commit. */
+    for (int cut = 11; cut <= 13; cut += 2) {
+        install_start(&cpu, 0, 0x598);
+        sr_savedata_test_fault(SDT_FAULT_FROM, cut);
+        expect(utility_poll_to_finished(&cpu, NID_GAMEDATA_DIALOG_UPDATE, NID_GAMEDATA_DIALOG_STATUS) &&
+               MEM_R32(p + 0x1c) == 0x80110385u && install_bytes(GDI_SLOT "/DATA.BIN", 21, 32785) &&
+               nk_platform_file_exists(GDI_SLOT "/.nakagawa-journal") &&
+               nk_platform_file_exists(GDI_SLOT "/.nakagawa-stage-3") == (cut == 11),
+               "interrupt publication on either side of the record rename");
+        sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+        install_start(&cpu, 0, 0x598);
+        expect(gamedata_ui_frame(&cpu, 0) == 2 && install_bytes(GDI_SLOT "/DATA.BIN", 20, 32785) &&
+               !nk_platform_file_exists(GDI_SLOT "/.nakagawa-journal") && MEM_R32(p + 0x55c) == 94,
+               "recovery restores the original files and record before a retry");
+        sr_hle_test_osk_slot_reset();
+    }
     for (int fail = 1; fail >= 0; fail--) {
         install_start(&cpu, 0, 0x590);
-        sr_savedata_test_fault(fail ? SDT_FAULT_ONCE : SDT_FAULT_OFF, 6);
+        sr_savedata_test_fault(fail ? SDT_FAULT_ONCE : SDT_FAULT_OFF, 7);
         expect(utility_poll_to_finished(&cpu, NID_GAMEDATA_DIALOG_UPDATE, NID_GAMEDATA_DIALOG_STATUS) &&
                MEM_R32(p + 0x1c) == (fail ? 0x80110385u : 0u) &&
                (fail ? MEM_R32(p + 0x55c) < 100 : MEM_R32(p + 0x55c) == 100) &&
@@ -116165,11 +116221,52 @@ static void test_gamedata_install(void) {
            MEM_R32(p + 0x1c) == 0x80110385u && install_bytes(GDI_SLOT "/ICON0.PNG", 40, 2048) &&
            install_bytes(GDI_SLOT "/DATA.BIN", 21, 32785), "an install that lacks a file of the old one changes nothing");
     s_install_count = 2;
+    const char *record = GDI_SLOT "/.nakagawa-gdi";
+    expect(nk_platform_file_exists(record), "the install has a private record");
+    const char *guest = "ms0:/PSP/SAVEDATA/NKORACLE0GDI1";
+    expect((int32_t)ms_cell_path_call(MS_CELL_OPEN, "ms0:/PSP/SAVEDATA/NKORACLE0GDI1/.nakagawa-gdi", 1) < 0,
+           "sceIoOpen cannot read the install record");
+    fd_set_path(&cpu, MS_CELL_PATH, guest);
+    uint32_t fd = sr_hle_test_io_dopen(&cpu), listed = 0, rc;
+    do {
+        cpu.r[4] = fd;
+        cpu.r[5] = SDT_BUF;
+        rc = sr_hle_test_io_dread(&cpu);
+        if (rc == 1 && MEM_R8(SDT_BUF + 0x58) != '.') listed++;
+        expect(rc != 1 || strcmp((char *)SR_HOST(SDT_BUF + 0x58), ".nakagawa-gdi"),
+               "sceIoDread hides the install record");
+    } while (rc == 1);
+    cpu.r[4] = fd;
+    expect(!rc && listed == 3 && !sr_hle_test_io_dclose(&cpu), "all three install files are visible");
+    sdt_param(0, "NKORACLE0", "GDI1", ".nakagawa-gdi");
+    expect(sr_savedata_execute(SDT_PARAM) != 0, "savedata cannot load the install record");
+
+    char original[2049], edited[2048], got[2049];
+    const char *png = GDI_SLOT "/ICON0.PNG";
+    expect(sdt_read(png, original, sizeof(original)), "read the icon");
+    memcpy(edited, original, sizeof(edited));
+    edited[0] ^= 1;
+    s_install_files[0].lba = 20;
+    for (int during = 0; during < 2; during++) {
+        install_start(&cpu, 0, 0x598);
+        if (during) expect(gamedata_ui_frame(&cpu, 0) == 2, "start copying before the edit");
+        expect(sdt_write(png, edited, sizeof(edited)), "change one byte without changing size");
+        expect(utility_poll_to_finished(&cpu, NID_GAMEDATA_DIALOG_UPDATE, NID_GAMEDATA_DIALOG_STATUS) &&
+               MEM_R32(p + 0x1c) == 1 && install_bytes(GDI_SLOT "/DATA.BIN", 21, 32785) &&
+               sdt_read(png, got, sizeof(got)) && !memcmp(got, edited, sizeof(edited)),
+               "a player edit survives a reinstall");
+        expect(sdt_write(png, original, sizeof(edited)), "restore the icon for the next case");
+    }
     expect(sdt_write(sfo, "other save", 10), "plant an unrelated SFO");
     install_start(&cpu, 0, 0x598);
     expect(utility_poll_to_finished(&cpu, NID_GAMEDATA_DIALOG_UPDATE, NID_GAMEDATA_DIALOG_STATUS) &&
-           MEM_R32(p + 0x1c) == 0x80110385u && sdt_file_has(sfo, "other save") &&
+           MEM_R32(p + 0x1c) == 1 && sdt_file_has(sfo, "other save") &&
            install_bytes(GDI_SLOT "/DATA.BIN", 21, 32785), "a different save is left alone");
+    expect(sdt_write(sfo, image, 4912) && !remove(record), "simulate an older install without a record");
+    install_start(&cpu, 0, 0x598);
+    expect(utility_poll_to_finished(&cpu, NID_GAMEDATA_DIALOG_UPDATE, NID_GAMEDATA_DIALOG_STATUS) &&
+           MEM_R32(p + 0x1c) == 1 && install_bytes(GDI_SLOT "/DATA.BIN", 21, 32785) &&
+           !nk_platform_file_exists(record), "a matching SFO alone does not permit replacement");
     s_install_count = -1;
     s_umd_io_synthetic_enabled = 0;
     sr_hle_test_osk_slot_reset();

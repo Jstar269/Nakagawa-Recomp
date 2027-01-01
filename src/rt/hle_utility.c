@@ -1148,6 +1148,11 @@ static int gamedata_step(uint32_t p, uint32_t size, uint32_t *result) {
     if (!*result && s_gdi.index < s_gdi.count) return 0;
     if (*result) {
         sr_savedata_install_cancel();
+        if (*result == UTILITY_DIALOG_RESULT_CANCEL) {
+            if (s_gdi.visible) sr_replay_dialog_abandon(sr_msgdialog_overlay_abandon);
+            s_gdi.phase = INSTALL_CLOSE;
+            return !gamedata_install_decline();
+        }
         fprintf(stderr, "sceUtilityGamedataInstall: %s (0x%08" PRIx32 ", UNMEASURED)\n",
                 *result == INSTALL_FULL_UNMEASURED ? "MEMSTICK_FULL" : "INSDIR_ACCESS_ERROR", *result);
     }
@@ -2363,8 +2368,7 @@ static int dialog_block_ok(int kind, int status, uint32_t param, uint32_t size) 
            size == versions[2]) && sr_guest_span_readable(param, size) && sr_guest_span_writable(param, size);
 }
 
-/* A finished message may have been aborted before its first Update. Other
- * dialogs finish only on an Update after the work returned. */
+/* A message or game data install can be aborted before its first Update. */
 static int dialog_progress_ok(const UtilityDialog *d) {
     if (d->adhoc_pending || d->adhoc_action || d->adhoc_phase || d->adhoc_group ||
         d->updates > MSG_DIALOG_ABORT_UPDATE || (d->work_done && !d->work_started)) return 0;
@@ -2393,6 +2397,8 @@ static int dialog_progress_ok(const UtilityDialog *d) {
     }
     if (d->work_started != d->work_done) return 0;
     if (!d->work_done) return d->status == 2 && !d->updates;
+    if (d->kind == UTILITY_GAMEDATA && d->result == UTILITY_DIALOG_RESULT_CANCEL &&
+        d->status >= 3 && d->updates == 1) return 1;
     return d->updates >= (d->status == 2 ? 1u : 2u);
 }
 

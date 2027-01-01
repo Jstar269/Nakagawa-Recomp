@@ -87,23 +87,9 @@ static int path_join(char *out, size_t cap, const char *dir, const char *name) {
     return 1;
 }
 
-/* Bookkeeping names this runtime keeps inside the Memory Stick: a SAVE's staged temporaries,
- * the previous versions it keeps until it commits, its transaction record and the root lock
- * (see "the SAVE transaction" below). They all start ".nakagawa-", compared without case
- * because Win32 names are case-insensitive. No member, save directory or listing ever has one,
- * and every one of them is at least 16 bytes, longer than any savedata fileName (rd_cstr caps
- * it at 15), so a SAVE can never name one. A guest name with that prefix is refused. */
-#define SAVEDATA_RESERVED_PREFIX ".nakagawa-"
-static int savedata_is_reserved_name(const char *name) {
-    static const char prefix[] = SAVEDATA_RESERVED_PREFIX;
-    if (!name) return 0;
-    for (size_t i = 0; i + 1u < sizeof(prefix); i++) {
-        unsigned char c = (unsigned char)name[i];
-        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
-        if (c != (unsigned char)prefix[i]) return 0;
-    }
-    return 1;
-}
+/* The SAVE transaction and the install record share the Memory Stick's private names. */
+#define SAVEDATA_RESERVED_PREFIX SR_MS0_PRIVATE_PREFIX
+#define SAVEDATA_INSTALL_NAME SR_MS0_INSTALL_RECORD
 
 /* SceUtilitySavedataParam offsets */
 enum {
@@ -943,7 +929,7 @@ static int is_system_file(const char *n);  /* below, with FILES */
 #define SAVEDATA_JOURNAL_NAME SAVEDATA_RESERVED_PREFIX "journal"
 #define SAVEDATA_COMMIT_NAME  SAVEDATA_RESERVED_PREFIX "commit"
 #define SAVEDATA_LOCK_NAME    SAVEDATA_RESERVED_PREFIX "savedata-lock"
-#define SAVEDATA_STAGE_MAX (SAVEDATA_MAX_FILE_ENTRIES + 1) /* disc files and PARAM.SFO */
+#define SAVEDATA_STAGE_MAX (SAVEDATA_MAX_FILE_ENTRIES + 2) /* disc files, PARAM.SFO and install record */
 #define SAVEDATA_KEPT_MAX 1000u
 #define SAVEDATA_REPLACED_NEWEST 3u          /* the newest R numbers that stay, beside the lowest */
 #define SAVEDATA_REPLACED_NUMBER_MAX 999999u /* past it a copy goes to a K name */
@@ -1476,6 +1462,7 @@ static int sd_drop(SavedataDir *d, const char *name, const char *member) {
 /* ---- the transaction record ----------------------------------------------------------------- */
 #define SD_RECORD_MAGIC   0x4a534b4eu   /* "NKSJ" */
 #define SD_RECORD_VERSION 1u
+#define SD_RECORD_FLAG_INSTALL 2u       /* the last slot publishes the private install record */
 #define SD_RECORD_FLAG_KEEP_PREVIOUS 1u /* keep the replaced version, which nobody was shown */
 #define SD_RECORD_HEAD    16u           /* magic, version, flags, slot count */
 #define SD_RECORD_SLOT    56u           /* name[16], prev, pad[7], old size/hash, new size/hash */
@@ -1533,7 +1520,8 @@ static uint32_t sd_record_encode(const SdRecord *r, uint8_t *out) {
 enum { SD_REC_ABSENT, SD_REC_VALID, SD_REC_INVALID, SD_REC_ERROR };
 
 /* Read and validate a record: exact length, magic, version, slot count, every name a safe,
- * unreserved component unique under case folding, and the hash. A record whose hash holds but
+ * component unique under case folding, and the hash. Only an install journal or commit may
+ * name its private record, always last. A record whose hash holds but
  * whose version is unknown is INVALID too (it is not ours to interpret). */
 static int sd_record_read(SavedataDir *d, const char *name, SdRecord *r) {
     SdContent c;
@@ -1560,8 +1548,9 @@ static int sd_record_read(SavedataDir *d, const char *name, SdRecord *r) {
         r->s[i].old_hash = sd_get64(s + 32);
         r->s[i].new_size = sd_get64(s + 40);
         r->s[i].new_hash = sd_get64(s + 48);
-        if (!path_sanitize(r->s[i].name) || savedata_is_reserved_name(r->s[i].name) ||
-            r->s[i].prev > 1u)
+        const int owner = r->flags == SD_RECORD_FLAG_INSTALL && i + 1 == r->n;
+        if (s[15] || !path_sanitize(r->s[i].name) || r->s[i].prev > 1u ||
+            (owner ? strcmp(r->s[i].name, SAVEDATA_INSTALL_NAME) : savedata_is_reserved_name(r->s[i].name)))
             return SD_REC_INVALID;
         for (unsigned j = 0; j < i; j++)
             if (sd_stricmp(r->s[j].name, r->s[i].name) == 0) return SD_REC_INVALID;
@@ -2836,7 +2825,8 @@ static uint32_t do_load(uint32_t param, const char *game, const char *save, int 
 
     /* Atomic preflight: validate output buffers and the guest-chosen filename
      * before mutating guest SDP_dataSize or guest registers. */
-    if (fileName[0] && !path_sanitize(fileName)) return ERR_LOAD_NOT_FOUND;
+    if (fileName[0] && (!path_sanitize(fileName) || savedata_is_reserved_name(fileName)))
+        return ERR_LOAD_NOT_FOUND;
     if (fileName[0] && (dataBuf || cap)) {
         if (!dataBuf || cap == 0 || cap >= 0x04000000u || !sr_guest_span_writable(dataBuf, cap))
             return ERR_LOAD_NO_DATA;
@@ -3360,16 +3350,31 @@ void sr_savedata_install_cancel(void) {
     memset(in, 0, sizeof(*in));
 }
 
-/* Whether the folder holds only files of this set. An install is known to replace its own files
- * (#3387); what a PSP does with others is not measured. */
-static int install_owns_folder(const char *dir, const SdRecord *r) {
+/* The PSP's SFO lists no files (#3387). Only our last committed record can authorize
+ * replacement. Older installs without one stay untouched. New names must be free. */
+static uint32_t install_check_folder(SavedataDir *dir, SdRecord *r) {
+    SdRecord old;
+    SdContent c;
+    SdSlot *owner = &r->s[r->n];
+    if (sd_record_read(dir, SAVEDATA_INSTALL_NAME, &old) != SD_REC_VALID || old.flags ||
+        !sd_content(dir, SAVEDATA_INSTALL_NAME, &c) || !c.present) return SAVEDATA_DIALOG_RESULT_CANCEL;
+    owner->prev = 1;
+    owner->old_size = c.size;
+    owner->old_hash = c.hash;
     char **names;
-    size_t count, known = 0;
-    if (!savedata_sorted_names(dir, &names, &count)) return 0;
+    size_t count;
+    if (!savedata_sorted_names(dir->dir, &names, &count)) return SAVEDATA_DIALOG_RESULT_CANCEL;
     free_names(names, count);
-    for (unsigned i = 0; i < r->n; i++) known += r->s[i].prev;
-    if (count == known) return 1;
-    fprintf(stderr, "savedata: the install to %s is refused: the folder holds files it does not bring\n", dir);
+    if (count != old.n) return SAVEDATA_DIALOG_RESULT_CANCEL;
+    /* A smaller disc set would leave part of the old install behind. */
+    if (old.n > r->n) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+    for (unsigned i = 0; i < old.n; i++) {
+        const SdSlot *was = &old.s[i];
+        unsigned j = 0;
+        while (j < r->n && strcmp(was->name, r->s[j].name)) j++;
+        if (j == r->n || !r->s[j].prev || r->s[j].old_size != was->new_size ||
+            r->s[j].old_hash != was->new_hash) return SAVEDATA_DIALOG_RESULT_CANCEL;
+    }
     return 0;
 }
 
@@ -3378,7 +3383,8 @@ uint32_t sr_savedata_install_begin(uint32_t param, const IsoDirEntry *files, uns
     SdInstall *in = &s_install;
     char dir[PATH_MAX], leaf[64], title[128], subtitle[128], detail[1024], sn[40];
     SdRecord *r = &in->record;
-    if (s_sd_flight.active || !count || count >= SAVEDATA_STAGE_MAX) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+    if (s_sd_flight.active || !count || count > SAVEDATA_MAX_FILE_ENTRIES)
+        return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
     rd_cstr(param + 0x34, in->game, sizeof(in->game));
     rd_cstr(param + 0x44, in->save, sizeof(in->save));
     if (strlen(in->game) == 16 || strlen(in->save) == 20 || !*in->save ||
@@ -3428,7 +3434,10 @@ uint32_t sr_savedata_install_begin(uint32_t param, const IsoDirEntry *files, uns
             replaced += (c.size + CLUSTER - 1) / CLUSTER * CLUSTER;
         }
     }
-    if (state && !install_owns_folder(dir, r)) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+    if (state) {
+        uint32_t error = install_check_folder(&in->dir, r);
+        if (error) return error;
+    }
     available += replaced;
     char text[24];
     savedata_space_text(available, 0, text, sizeof(text));
@@ -3504,6 +3513,22 @@ uint32_t sr_savedata_install_write(const uint8_t *bytes, uint32_t n) {
     }
     in->offset = 0;
     if (++in->index < in->record.n - 1) return 0;
+    /* Stage the record last, once every streamed hash is known. It is itself a journal
+     * member, so rollback and commit treat it exactly like the files it describes. */
+    SdRecord *r = &in->record;
+    uint8_t record[SD_RECORD_MAX];
+    uint32_t len = sd_record_encode(r, record);
+    SdSlot *owner = &r->s[r->n];
+    strcpy(owner->name, SAVEDATA_INSTALL_NAME);
+    owner->new_size = len;
+    owner->new_hash = sd_fnv1a64(SD_FNV_OFFSET, record, len);
+    char stage[40];
+    int nospace = 0, recovery;
+    if (!stage_name(stage, sizeof(stage), r->n) ||
+        !sd_write_new(&in->dir, stage, record, len, savedata_stamp_unix_seconds(), &nospace))
+        return nospace ? ERR_SAVE_NOSPACE_UNMEASURED : ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+    r->flags = SD_RECORD_FLAG_INSTALL;
+    r->n++;
     /* Other Updates ran between writes. Check the whole set before the first rename. */
     for (unsigned i = 0; i < in->record.n; i++) {
         char sn[40];
@@ -3512,8 +3537,11 @@ uint32_t sr_savedata_install_write(const uint8_t *bytes, uint32_t n) {
         if (!stage_name(sn, sizeof(sn), i) || !sd_content(&in->dir, sn, &staged) ||
             !sd_is(&staged, member->new_size, member->new_hash))
             return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+        SdContent live;
+        if (!sd_content(&in->dir, member->name, &live) || live.present != member->prev ||
+            (live.present && !sd_is(&live, member->old_size, member->old_hash)))
+            return SAVEDATA_DIALOG_RESULT_CANCEL;
     }
-    int nospace = 0, recovery;
     in->staging = 0;
     if (!sd_publish(&in->dir, &in->record, savedata_stamp_unix_seconds(), 1, &nospace, &recovery) ||
         recovery == SD_RECOVER_FAILED)

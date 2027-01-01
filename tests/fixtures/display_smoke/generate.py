@@ -5449,7 +5449,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     save = {0x30: 1, **text_words(0x3C, "NKDIRECT1"), **text_words(0x4C, "SAVE"), **text_words(0x64, "DATA.BIN"),
             0x74: DIRECT_DIALOG + 0x800, 0x78: 0x200, 0x7C: 0x200, **text_words(0x80, "Direct")}
     asm.label("asker")
-    asm.prologue(S1)
+    asm.prologue(S1, S2)
     shared_base(S1)
     asm.label("asking")
     for index, (start, update, status, shutdown, abort, size, words) in enumerate((
@@ -5464,10 +5464,10 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
             ("sceUtilityMsgDialogInitStart", "sceUtilityMsgDialogUpdate", "sceUtilityMsgDialogGetStatus",
              "sceUtilityMsgDialogShutdownStart", "sceUtilityMsgDialogAbort", 0x2C4, {0x34: 1}),
             ("sceUtilityGamedataInstallInitStart", "sceUtilityGamedataInstallUpdate",
-             "sceUtilityGamedataInstallGetStatus", "sceUtilityGamedataInstallShutdownStart", None, 0x590, {}),
-            ("sceUtilityGamedataInstallInitStart", "sceUtilityGamedataInstallUpdate",
              "sceUtilityGamedataInstallGetStatus", "sceUtilityGamedataInstallShutdownStart",
              "sceUtilityGamedataInstallAbort", 0x598, {}),
+            ("sceUtilityGamedataInstallInitStart", "sceUtilityGamedataInstallUpdate",
+             "sceUtilityGamedataInstallGetStatus", "sceUtilityGamedataInstallShutdownStart", None, 0x590, {}),
             ("sceUtilityGameSharingInitStart", "sceUtilityGameSharingUpdate", "sceUtilityGameSharingGetStatus",
              "sceUtilityGameSharingShutdownStart", None, 0x50, {}))):
         asm.li(A0, DIRECT_DIALOG)
@@ -5482,10 +5482,26 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
         asm.li(A0, 5200)
         asm.call("delay_by_pointer")
         if abort:
-            asm.li(A0, 17000)
-            asm.call("sceKernelDelayThread")
+            if abort == "sceUtilityGamedataInstallAbort":
+                # PSP-3000, #3387: wait for RUNNING, then give Abort 30 vblanks before Update.
+                asm.label("wait_install")
+                asm.call("sceDisplayWaitVblankStart")
+                asm.call(status)
+                asm.li(T1, 2)
+                asm.branch(0x05, V0, T1, "wait_install")
+            else:
+                asm.li(A0, 17000)
+                asm.call("sceKernelDelayThread")
             asm.call(abort)
             add_answer("ask_sum")
+            if abort == "sceUtilityGamedataInstallAbort":
+                asm.call("sceDisplayGetVcount")
+                asm.move(S2, V0)
+                asm.label("wait_abort")
+                asm.call("sceDisplayWaitVblankStart")
+                asm.call("sceDisplayGetVcount")
+                asm.emit(_r(V0, S2, T0, 0, 0x23), _i(0x0B, T0, T1, 30))
+                asm.branch(0x05, T1, ZERO, "wait_abort")
         # Update until the dialog is at its end (3), then until its shutdown is over (0).
         for step, call, end in (("runs", update, 3), ("ends", None, 0)):
             asm.label(f"dialog_{step}_{index}")
@@ -5519,7 +5535,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.emit(0, 0)
     asm.label("asked_all")
     asm.move(V0, ZERO)
-    asm.epilogue(S1)
+    asm.epilogue(S1, S2)
 
     # drive: waits for the stopped drive in each of the ways there are.
     asm.label("drive")
@@ -6315,6 +6331,7 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
         for name, future in (("uninterrupted", plain_run), ("saving", saving_run)):
             code, out = future.result()
             need(code == 0 and "status=PASS" in out, f"the {name} run exited {code}", out)
+            need("sceUtilityGamedataInstallAbort: wrong state" not in out, "install Abort was refused", out)
         first = saved_frame(out)
         plain = _direct_stream(temp / "plain.ckpt")
         need((temp / "saved.ckpt").read_bytes() == (temp / "plain.ckpt").read_bytes(),
@@ -6609,6 +6626,10 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
             ("a matrix cursor before its matrix", "segment-payload", "GE register",
              {"SR_LOADSTATE": load("cursor", cursor)}),
         ]
+        for tag in ("POOL", "CALB", "VTIM", "ATRC", "SOND"):
+            legacy = rebuilt([nkstate.Segment(tag, 1, part.payload) if part.tag == tag else part
+                              for part in parsed.segments])
+            refusals.append((f"old {tag}", "segment-version", tag, {"SR_LOADSTATE": load(tag, legacy)}))
         # Programs and moments a state cannot hold: (what, settings, the refusal's reason and text). A request
         # "waits" for a moment that can still pass: it says so by name after 60 VBLANKs, and in the end saves or
         # is refused.

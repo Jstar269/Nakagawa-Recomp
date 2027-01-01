@@ -627,14 +627,10 @@ static uint32_t load_elf(const uint8_t *elf, size_t len) {
          * uncached load address still names those same bytes. */
         p_vaddr = SR_PHYS(p_vaddr);
 #endif
-        if (p_type == 1 && p_filesz) /* PT_LOAD */
-            sr_load_segment(p_vaddr, elf + p_off, p_filesz);
-#ifdef SR_LITE_COMPACT_MEMORY
-        /* A zero-filled tail occupies RAM even though no bytes were copied. */
+        if (p_type != 1) continue;
         uint32_t memsz = rd32(ph + 20);
-        if (p_type == 1 && memsz && p_vaddr + memsz > sr_loaded_end())
-            sr_loaded_end_set(p_vaddr + memsz);
-#endif
+        if (p_filesz) sr_load_segment(p_vaddr, elf + p_off, p_filesz);
+        if (memsz > p_filesz) sr_load_segment(p_vaddr + p_filesz, NULL, memsz - p_filesz);
     }
     return start;
 }

@@ -529,8 +529,7 @@ void sr_module_code_register(const SrModuleCode *code) {
      * what it installed are the arena's zeros, not the program's. */
     if (!code->capture_words || !g_mem) return;
     for (uint32_t i = 0; i < code->noverlay_check_spans; i++)
-        if (code->overlay_check_spans[i].start < sr_loaded_base() ||
-            code->overlay_check_spans[i].end > sr_loaded_end()) return;
+        if (!sr_loaded_span(code->overlay_check_spans[i].start, code->overlay_check_spans[i].end)) return;
     bind_resident_overlay(code);
 }
 

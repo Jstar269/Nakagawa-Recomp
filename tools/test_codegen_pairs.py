@@ -67,6 +67,12 @@ HARNESS = r"""
 #include "recomp.h"
 #include "guest_interp.h"
 #include "harness_stubs.h"
+/* Keep the real ELF loader. The unused runtime entry needs no host backends. */
+#define SR_RUNTIME_LIBRARY
+#define sr_runtime_run pair_unused_run
+static int pair_unused_run(const SrRuntimeArgs *args);
+#include "driver.c"
+#undef sr_runtime_run
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -91,7 +97,8 @@ int main(int argc, char **argv) {
     FILE *plan = fopen(argv[4], "r");
     if (!image || !plan) return 2;
     sr_mem_init();
-    sr_load_segment(base, image, len);
+    if (len >= 4 && !memcmp(image, "\177ELF", 4)) load_elf(image, len);
+    else sr_load_segment(base, image, len);
     sr_register_all();
     const int all = strcmp(argv[6], "all") == 0;
     const uint32_t lo = all ? RAM_LO : SCRATCH, size = all ? RAM_SIZE : 0x40u;
@@ -482,6 +489,25 @@ class BranchPairTests(unittest.TestCase):
             self.assertIn("target-not-executable", stale.stderr)
             self.assertIn("check=different", stale.stderr)
         image = bytearray(second.image.read_bytes())
+        # #6295 and the ELF ABI (PT_LOAD): a zero delay slot needs actual coverage.
+        # Send two segments through driver.c without flattening the gap into file bytes.
+        for end, memsz, binds in ((0x1000, 44, False), (0x1000, 48, True), (44, 44, True)):
+            with self.subTest(second_segment=end, memsz=memsz):
+                header = bytearray(52)
+                header[:7] = b"\x7fELF\x01\x01\x01"
+                struct.pack_into("<HHIIIIIHHH", header, 16, 2, 8, 1, BASE, 52, 0, 0, 52, 32, 2)
+                for addr, offset, size, memory in ((BASE, 116, 44, memsz), (BASE + end, 160, 4, 4)):
+                    header.extend(struct.pack("<8I", 1, offset, addr, addr, size, memory, 5, 4))
+                second.image.write_bytes(header + image[:48])
+                run = launch(second)
+                if binds:
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertIn("CODE_OVERLAY_BOUND:", run.stderr)
+                    self.assertEqual(_state(run.stdout)["r2"], 0x35)
+                else:
+                    self.assertNotEqual(run.returncode, 0, run.stdout)
+                    self.assertNotIn("CODE_OVERLAY_BOUND:", run.stderr)
+                    self.assertIn("target-not-executable", run.stderr)
         # The capture's last word is a zero. Memory past a shorter program is zero too, and proves nothing.
         second.image.write_bytes(image[:target - BASE + 8])
         short = launch(second)

@@ -564,7 +564,9 @@ void sr_load_segment(uint32_t vaddr, const void *data, uint32_t len) {{
     g_segment_loads++;
     uint32_t phys = (uint32_t)(vaddr & 0x1fffffff);
     if (phys < 0x0c000000u && len <= 0x0c000000u - phys) {{
-        memcpy(g_mock_ram + phys, data, len);
+        if (data) memcpy(g_mock_ram + phys, data, len);
+        else memset(g_mock_ram + phys, 0, len);
+        if (phys + len > mock_loaded_end) mock_loaded_end = phys + len;
     }}
 }}
 

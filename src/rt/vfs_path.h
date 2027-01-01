@@ -289,6 +289,22 @@ static inline const char *sr_ms0_root(void) {
 }
 #endif
 
+/* Private savedata files are never guest paths, even through ordinary sceIo calls. */
+#define SR_MS0_PRIVATE_PREFIX ".nakagawa-"
+#define SR_MS0_INSTALL_RECORD SR_MS0_PRIVATE_PREFIX "gdi"
+static inline int savedata_is_reserved_name(const char *name) {
+    return name && !sr_vfs_strnicmp(name, SR_MS0_PRIVATE_PREFIX, sizeof(SR_MS0_PRIVATE_PREFIX) - 1u);
+}
+
+static inline int sr_ms0_private_path(const char *rel) {
+    while (*rel) {
+        if (savedata_is_reserved_name(rel)) return 1;
+        rel += strcspn(rel, "/\\");
+        if (*rel) rel++;
+    }
+    return 0;
+}
+
 enum sr_ms0_kind {
     SR_MS0_FOREIGN = 0,
     SR_MS0_OWNED   = 1
@@ -358,7 +374,7 @@ static inline int sr_ms0_resolve(const char *root, const char *guest, char *out,
     if (!root || !guest || !out || max == 0) return 0;
     const char *rel = NULL;
     if (sr_ms0_classify(guest, &rel) != SR_MS0_OWNED) return 0;
-    if (!rel) return 0;
+    if (!rel || sr_ms0_private_path(rel)) return 0;
     while (*rel == '/' || *rel == '\\') rel++;
 #ifdef _WIN32
     if (sr_vfs_rel_has_aliasing_tail(rel)) return 0;

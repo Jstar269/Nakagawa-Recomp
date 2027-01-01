@@ -475,6 +475,36 @@ static void expect_refusal(const char *what, const uint8_t *data, size_t len, co
 #define OFF_COUNT    140u
 #define OFF_TABLE    144u
 
+static unsigned legacy_loads;
+static NkStateStatus count_load(void *ctx, const uint8_t *p, size_t len, char *detail, size_t cap) {
+    legacy_loads++;
+    return never_load(ctx, p, len, detail, cap);
+}
+
+/* PR #6358 changed five direct state layouts. A later segment must veto even the first load. */
+static void test_legacy_sections(void) {
+    static const char tags[][5] = {"POOL", "CALB", "VTIM", "ATRC", "SOND"};
+    NkStateIdentity self = test_identity();
+    NkStateExporter ex[] = {
+        {"SETT", "settings", 1u, buf_save, count_load, g_seg_a},
+        {"", "changed section", 2u, buf_save, count_load, g_seg_b},
+    };
+    NkStateExpect expect = {&self, 1, ex, 2u};
+    for (size_t i = 0; i < sizeof tags / sizeof tags[0]; i++) {
+        memcpy(ex[1].tag, tags[i], sizeof ex[1].tag);
+        NkStateBuf b = make_image(&self, ex, 2u);
+        if (!b.data) return;
+        put32(b.data + OFF_TABLE + NKSTATE_TABLE_ENTRY_SIZE + 4u, 1u);
+        rehash(&b);
+        char detail[256];
+        legacy_loads = 0;
+        NkStateStatus st = nkstate_restore(b.data, b.len, &expect, detail, sizeof detail);
+        CHECK(st == NKSTATE_SEGMENT_VERSION && strstr(detail, tags[i]) && !legacy_loads,
+              "%s version 1 gave %s after %u loads", tags[i], nkstate_status_name(st), legacy_loads);
+        nkstate_buf_free(&b);
+    }
+}
+
 static void test_refusals(void) {
     NkStateIdentity self = test_identity();
     NkStateExporter ex[2] = {
@@ -2831,6 +2861,7 @@ int main(int argc, char **argv) {
     test_round_trip_continues_identically();
     test_write_file_keeps_a_good_state();
     test_refusals();
+    test_legacy_sections();
     test_capture_refusals();
     test_capture_writes_required_first();
     test_segment_payload_refusals();

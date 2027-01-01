@@ -355,6 +355,12 @@ class DirectStateImportListTest(unittest.TestCase):
         table = self.SOURCE.split("k_held_imports[] = {", 1)[1].split("};", 1)[0]
         return dict(re.findall(r"(0x[0-9a-f]{8})u, /\* (\w+) \*/", table))
 
+    def test_legacy_sections(self) -> None:
+        # The native restore test uses version 1. Pin the real exporters independently.
+        for tag in ("POOL", "CALB", "VTIM", "ATRC", "SOND"):
+            with self.subTest(tag=tag):
+                self.assertRegex(self.SOURCE, rf'\{{"{tag}", "[^"]+", 2u, walk_save, walk_load,')
+
     def test_every_listed_nid_is_the_import_it_names(self) -> None:
         held = self.held()
         self.assertGreater(len(held), 20)
