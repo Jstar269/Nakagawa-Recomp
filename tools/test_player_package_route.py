@@ -2559,14 +2559,20 @@ class TestPlayerPackageRoute(unittest.TestCase):
         create_test_iso_with_executables(iso, elf, disc_id=DISC_ID, title="Synthetic Display Smoke")
 
         def play(*options: str, actions: tuple[str, ...]) -> str:
-            run = subprocess.run(
-                [str(release / "bin" / player.name), "--empty", f"--user-data-root={self.user_root}",
-                 f"--runtime-root={self.user_root}", *options, f"--ui-test-events={';'.join(actions)}",
-                 f"--ui-test-screenshot={self.root / 'screen.bmp'}"],
-                cwd=self.root, env=environment, text=True, capture_output=True, timeout=240)
+            try:
+                run = subprocess.run(
+                    [str(release / "bin" / player.name), "--empty", f"--user-data-root={self.user_root}",
+                     f"--runtime-root={self.user_root}", *options, f"--ui-test-events={';'.join(actions)}",
+                     f"--ui-test-screenshot={self.root / 'screen.bmp'}"],
+                    cwd=self.root, env=environment, text=True, capture_output=True, timeout=360)
+            except subprocess.TimeoutExpired as expired:
+                said = b"".join(part if isinstance(part, bytes) else (part or "").encode()
+                                for part in (expired.stdout, expired.stderr)).decode("utf-8", "replace")
+                self.fail(f"the launcher still ran after {expired.timeout:.0f} s: {said[-4000:]}")
             self.assertEqual(run.returncode, 0, (run.stdout + run.stderr)[-4000:])
             return run.stdout
 
+        # Unpacking took over a minute on a busy computer, so a WAIT_VIEW on its card counts from the last byte.
         # The report page: the card, Cancel back to Settings with nothing left, then the page by itself.
         card = "WAIT_VIEW=prereq_progress,10000"
         play("--view=problem-report", actions=(card, "KEY_ESCAPE", "WAIT_VIEW=settings,10000"))
