@@ -195,6 +195,13 @@ int32_t sr_savedata_console_offset_minutes(void) { return 0; }
 /* src/rt/replay_checkpoint.c gates user-file writes while a save state loads (#2146); no load
  * runs here. */
 void sr_savestate_user_write(const char *what) { (void)what; }
+/* src/core/nk_platform_*.c serve the game data install, which these cases do not run. */
+bool nk_platform_real_path(const char *path, char *out, size_t cap) { (void)path; (void)out; (void)cap; return false; }
+bool nk_platform_random_bytes(void *out, size_t n) { (void)out; (void)n; return false; }
+char nk_platform_path_separator(void) { return '/'; }
+int nk_platform_mkdir_exclusive_private(const char *path) { (void)path; return -1; }
+void nk_platform_file_change_identity(const char *path, uint64_t *changed, uint64_t *volume, uint64_t *id)
+    { (void)path; (void)changed; (void)volume; (void)id; }
 /* src/rt/gui.c says a refused save in a short in-game toast (#4850, #4948); nothing is drawn
  * here. */
 void gui_toast(const char *head, const char *text) { (void)head; (void)text; }
@@ -2244,6 +2251,13 @@ int32_t sr_savedata_console_offset_minutes(void) { return 0; }
 /* src/rt/replay_checkpoint.c gates user-file writes while a save state loads (#2146); no load
  * runs here. */
 void sr_savestate_user_write(const char *what) { (void)what; }
+/* src/core/nk_platform_*.c serve the game data install, which these cases do not run. */
+bool nk_platform_real_path(const char *path, char *out, size_t cap) { (void)path; (void)out; (void)cap; return false; }
+bool nk_platform_random_bytes(void *out, size_t n) { (void)out; (void)n; return false; }
+char nk_platform_path_separator(void) { return '/'; }
+int nk_platform_mkdir_exclusive_private(const char *path) { (void)path; return -1; }
+void nk_platform_file_change_identity(const char *path, uint64_t *changed, uint64_t *volume, uint64_t *id)
+    { (void)path; (void)changed; (void)volume; (void)id; }
 /* src/rt/gui.c says a refused save in a short in-game toast (#4850, #4948); nothing is drawn
  * here. */
 void gui_toast(const char *head, const char *text) { (void)head; (void)text; }

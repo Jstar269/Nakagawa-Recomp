@@ -155,7 +155,8 @@ bool nk_memstick_layout_is_reserved_name(const char *name) {
     static const char *const reserved[] = {
         NK_MEMSTICK_STICK_NAME, NK_MEMSTICK_STAGING_NAME, NK_MEMSTICK_RECORD_NAME,
         NK_MEMSTICK_RECORD_TEMP_NAME, NK_MEMSTICK_MIGRATION_NAME, NK_MEMSTICK_KEPT_COPIES_NAME,
-        NK_MEMSTICK_LOCK_NAME, NK_MEMSTICK_OWNER_NAME, NK_MEMSTICK_CLAIMS_NAME};
+        NK_MEMSTICK_LOCK_NAME, NK_MEMSTICK_OWNER_NAME, NK_MEMSTICK_CLAIMS_NAME,
+        NK_MEMSTICK_INSTALL_NAME};
     if (!name) return false;
     for (size_t i = 0; i < sizeof(reserved) / sizeof(reserved[0]); ++i) {
         if (ascii_equal_ignoring_case(name, reserved[i])) return true;

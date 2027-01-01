@@ -1025,16 +1025,16 @@ static int gamedata_install_decline(void) {
 #define INSTALL_FULL_UNMEASURED   0x80110383u
 uint32_t sr_savedata_install_begin(uint32_t param, const IsoDirEntry *files, unsigned count,
                                    char game[17], IsoReadFn read_disc);
-uint32_t sr_savedata_install_write(const uint8_t *bytes, uint32_t n);
+uint32_t sr_savedata_install_step(uint32_t *copied, int *done);
 
 static struct {
     enum { INSTALL_START, INSTALL_ASK, INSTALL_COPY, INSTALL_CLOSE, INSTALL_ABORT } phase;
     IsoDirEntry files[99]; /* savedata file list capacity */
     char game[17];
-    unsigned count, index;
-    uint32_t offset, aborted_at;
+    unsigned count;
+    uint32_t aborted_at;
     uint64_t total, copied;
-    int visible;
+    int visible, done;
 } s_gdi;
 
 void hle_gamedata_reset_locked(void) {
@@ -1062,23 +1062,14 @@ static uint32_t gamedata_begin(uint32_t p) {
 }
 
 static uint32_t gamedata_copy(uint32_t p, uint32_t size) {
-    static uint8_t buf[32768];
-    IsoDirEntry *file = &s_gdi.files[s_gdi.index];
-    uint32_t n = file->size - s_gdi.offset;
-    if (n > sizeof(buf)) n = sizeof(buf);
-    if (n && iso_read(file->lba, s_gdi.offset, buf, n) != (int)n) return INSTALL_ACCESS_UNMEASURED;
-    uint32_t error = sr_savedata_install_write(buf, n);
+    uint32_t n;
+    uint32_t error = sr_savedata_install_step(&n, &s_gdi.done);
     if (error) return error;
     s_gdi.copied += n;
-    s_gdi.offset += n;
-    if (s_gdi.offset == file->size) {
-        s_gdi.index++;
-        s_gdi.offset = 0;
-    }
     uint64_t left = s_gdi.total - s_gdi.copied;
-    uint64_t us = left * 1000000u / (60u * sizeof(buf));
+    uint64_t us = left * 1000000u / (60u * 32768u);
     uint32_t percent = (uint32_t)(100u * s_gdi.copied / s_gdi.total);
-    if (s_gdi.index == s_gdi.count) {
+    if (s_gdi.done) {
         if (size == 0x598u) MEM_W32(p + 0x594, s_gdi.count);
         sr_saves_claims_game_name(s_gdi.game);
         fprintf(stderr, "sceUtilityGamedataInstall: finished with %u files. Generated PARAM.SFO lacks PSP hashes.\n", s_gdi.count);
@@ -1146,7 +1137,7 @@ static int gamedata_step(uint32_t p, uint32_t size, uint32_t *result) {
     }
     if (!s_gdi.count) *result = gamedata_begin(p);
     if (!*result) *result = gamedata_copy(p, size);
-    if (!*result && s_gdi.index < s_gdi.count) return 0;
+    if (!*result && !s_gdi.done) return 0;
     if (*result) {
         sr_savedata_install_cancel();
         if (*result == UTILITY_DIALOG_RESULT_CANCEL) {

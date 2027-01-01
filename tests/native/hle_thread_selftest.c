@@ -130,6 +130,7 @@ static int run_end_mmcss_revert(void *handle, unsigned long *error);
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>            /* AT_FDCWD */
+#include <sys/file.h>         /* flock */
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
@@ -116014,9 +116015,10 @@ static uint32_t gamedata_ui_frame(CpuState *cpu, uint32_t pad) {
 /* #3387, PSP-3000 6.61, issue comment 8195154905. Request offsets are from
  * probe_hle_measure.c::hle_ud_fill_gamedata. Failure codes are UNMEASURED. */
 #define GDI_ROOT HLE_BUILD_ROOT "/hle_install"
-#define GDI_SLOT GDI_ROOT "/PSP/SAVEDATA/NKORACLE0GDI1"
-#define GDI_PARENT GDI_ROOT "/PSP/SAVEDATA"
-#define GDI_STAGE GDI_PARENT "/.nakagawa-NKORACLE0GDI1.install"
+#define GDI_CARD GDI_ROOT "/card"   /* the Memory Stick; beside it, the runtime's private folder */
+#define GDI_HOME GDI_ROOT "/.nakagawa-install"
+#define GDI_PARENT GDI_CARD "/PSP/SAVEDATA"
+#define GDI_SLOT GDI_PARENT "/NKORACLE0GDI1"
 #define GDI_GUEST "ms0:/PSP/SAVEDATA/NKORACLE0GDI1"
 #define GDI_NEIGHBOR GDI_PARENT "/.nakagawa-stage-notes"
 static void install_start(CpuState *cpu, unsigned mode, uint32_t size) {
@@ -116059,6 +116061,60 @@ static int install_finish(CpuState *cpu, uint32_t result) {
            sdt_file_has(GDI_NEIGHBOR, "notes");
 }
 
+/* How many entries the private folder holds; the last one's path goes to s_install_stage. */
+static char s_install_stage[256];
+static bool install_stage_seen(const char *name, bool is_dir, void *count) {
+    (void)is_dir;
+    snprintf(s_install_stage, sizeof(s_install_stage), GDI_HOME "/%s", name);
+    ++*(int *)count;
+    return true;
+}
+static int install_stages(void) {
+    int count = 0;
+    (void)nk_platform_list_dir(GDI_HOME, install_stage_seen, &count);
+    return count;
+}
+
+static const char *install_in(const char *dir, const char *name) {
+    static char path[2][300];
+    static int turn;
+    turn ^= 1;
+    snprintf(path[turn], sizeof(path[turn]), "%s/%s", dir, name);
+    return path[turn];
+}
+
+static int install_flip(const char *path, long at) {
+    FILE *f = fopen(path, "r+b");
+    if (!f) return 0;
+    int byte = fseek(f, at, SEEK_SET) ? EOF : fgetc(f);
+    int ok = byte != EOF && !fseek(f, at, SEEK_SET) && fputc(byte ^ 1, f) != EOF;
+    return !fclose(f) && ok;
+}
+
+/* Put another folder, empty without a name, in the place of `stage`. Windows refuses while the install holds it. */
+static int install_swap(const char *stage, const char *name, const char *text) {
+    if (nk_rename_noreplace_utf8(stage, GDI_ROOT "/away")) return 0;
+    return nk_platform_mkdir_p(stage) && (!name || sdt_write(install_in(stage, name), text, strlen(text)));
+}
+
+/* Another program acts while the finished copy is compared: on the disc's last read, sector 40. */
+static enum { RACE_SFO = 1, RACE_SWAP } s_install_race;
+static int s_install_raced;
+static void install_race(uint64_t start, uint8_t *dst, uint32_t n) {
+    (void)dst;
+    (void)n;
+    char sfo[300];
+    if (!s_install_race || start != 40u * 2048u || install_stages() != 1) return;
+    snprintf(sfo, sizeof(sfo), "%s/PARAM.SFO", s_install_stage);
+    if (!nk_platform_file_exists(sfo)) return;  /* still copying */
+    /* The other folder has as many files, so only its identity gives it away. */
+    s_install_raced = s_install_race == RACE_SFO ? install_flip(sfo, 300)
+                                                 : install_swap(s_install_stage, "DATA.BIN", "mine") &&
+                                                       sdt_write(sfo, "mine", 4) &&
+                                                       sdt_write(install_in(s_install_stage, "ICON0.PNG"), "mine", 4);
+    s_install_race = 0;
+}
+
 static int install_listing(CpuState *cpu, const char *path, const char *hidden) {
     fd_set_path(cpu, MS_CELL_PATH, path);
     uint32_t fd = sr_hle_test_io_dopen(cpu), rc;
@@ -116084,23 +116140,18 @@ static int install_remove(void) {
            !ms_cell_path_call(0x1117c65fu /* sceIoRmdir */, GDI_GUEST, 0);
 }
 
-/* Version 1 stored an FNV checksum for each member and for the record itself. */
-static void install_checksum(char *out, const char *bytes, size_t size) {
-    uint64_t hash = 0xcbf29ce484222325ull;
-    for (size_t i = 0; i < size; i++) hash = (hash ^ (uint8_t)bytes[i]) * 1099511628211ull;
-    for (unsigned i = 0; i < 8; i++) out[i] = (char)(hash >> (8 * i));
-}
-
 static void test_gamedata_install(void) {
     const uint32_t p = UTILITY_OTHER_PARAM_ADDR;
     const MsgDialogOverlay *view = sr_msgdialog_overlay_view();
     CpuState cpu;
-    char *old = sdt_root_begin(GDI_ROOT);
+    nk_platform_remove_tree(GDI_ROOT, NULL);
+    (void)nk_platform_mkdir_p(GDI_ROOT);
+    char *old = sdt_root_begin(GDI_CARD);
     sr_hle_init();
     sr_hle_test_register_iofilemgr();
     s_umd_io_synthetic_enabled = 1;
     expect(nk_platform_mkdir_p(GDI_PARENT) && sdt_write(GDI_NEIGHBOR, "notes", 5) &&
-           sdt_write(GDI_ROOT "/.nakagawa-notes", "mine", 4), "plant two player files");
+           sdt_write(GDI_CARD "/.nakagawa-notes", "mine", 4), "plant two player files");
     /* #3387: Abort finishes after half a second. Here its first Update is also its last. */
     install_start(&cpu, 0, 0x598);
     expect(utility_call(&cpu, 0x180f7b62u, 0) == 0, "Abort before the first Update succeeds");
@@ -116144,34 +116195,65 @@ static void test_gamedata_install(void) {
         expect(gamedata_ui_frame(&cpu, 0) == 2 && gamedata_ui_frame(&cpu, 0) == 3 &&
                MEM_R32(p + 0x1c) == 1 && MEM_R32(p + 0x55c) == 94 && MEM_R32(p + 0x560) &&
                MEM_R32(p + 0x594) == ~0u && !nk_platform_dir_exists(GDI_SLOT) &&
-               !nk_platform_dir_exists(GDI_STAGE) && sdt_file_has(GDI_NEIGHBOR, "notes"),
+               !install_stages() && sdt_file_has(GDI_NEIGHBOR, "notes"),
                "Abort keeps progress and removes the unfinished install");
     }
     install_start(&cpu, 1, 0x598);
     expect(utility_poll_to_finished(&cpu, NID_GAMEDATA_DIALOG_UPDATE, NID_GAMEDATA_DIALOG_STATUS) &&
            MEM_R32(p + 0x1c) == 1 && !nk_platform_dir_exists(GDI_SLOT), "no window means no consent");
-    uint32_t notes = ms_cell_path_call(MS_CELL_OPEN, "ms0:/.nakagawa-notes", 1);
-    expect(notes < 64 && !ms_cell_fd_call(MS_CELL_CLOSE, notes, 0, 0), "open .nakagawa-notes through sceIoOpen");
+    /* #3387: nothing on the Memory Stick is the runtime's by its name. */
+    static const char *const plain[] = { "/.nakagawa-notes", "/PSP/SAVEDATA/.nakagawa-savedata-lock",
+        "/PSP/SAVEDATA/.nakagawa-AB.install", "/PSP/SAVEDATA/.nakagawa-.nakagawa-X.install" };
+    for (unsigned i = 0; i < 4; i++) {
+        char path[300], guest[80];
+        snprintf(path, sizeof(path), GDI_CARD "%s", plain[i]);
+        snprintf(guest, sizeof(guest), "ms0:%s", plain[i]);
+        expect(sdt_write(path, "mine", 4), "plant a file with a name like the runtime's");
+        uint32_t fd = ms_cell_path_call(MS_CELL_OPEN, guest, 1);
+        expect(fd < 64 && !ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0) &&
+               !ms_cell_path_call(MS_CELL_GETSTAT, guest, 0), "the game opens and stats it");
+    }
+    expect(install_listing(&cpu, "ms0:/PSP/SAVEDATA", "") == 4, "and lists it");
+    for (unsigned i = 1; i < 4; i++) expect(!remove(install_in(GDI_CARD, plain[i] + 1)), "clear it");
+
     install_start(&cpu, 0, 0x598);
-    expect(gamedata_ui_frame(&cpu, 0) == 2 && nk_platform_dir_exists(GDI_STAGE) &&
-           !nk_platform_dir_exists(GDI_SLOT), "only the staging folder exists during a copy");
-    const char *staged = "fatms0:/psp/savedata/.NAKAGAWA-NKORACLE0GDI1.INSTALL/DATA.BIN";
-    expect(install_listing(&cpu, "ms0:/PSP/SAVEDATA", ".nakagawa-NKORACLE0GDI1.install") == 1,
-           "only the neighbor is listed during staging");
+    expect(gamedata_ui_frame(&cpu, 0) == 2 && install_stages() == 1 && !nk_platform_dir_exists(GDI_SLOT) &&
+           install_listing(&cpu, "ms0:/PSP/SAVEDATA", "") == 1, "a copy is staged outside the Memory Stick");
+    char first[256], staged[300];
+    strcpy(first, s_install_stage);
+    snprintf(staged, sizeof(staged), "ms0:/../.nakagawa-install/%s/DATA.BIN", strrchr(first, '/') + 1);
     expect((int32_t)ms_cell_path_call(MS_CELL_OPEN, staged, 1) < 0 &&
-           (int32_t)ms_cell_path_call(MS_CELL_GETSTAT, staged, 0) < 0 &&
-           (int32_t)ms_cell_path_call(MS_CELL_REMOVE, staged, 0) < 0,
-           "the guest cannot open, stat or remove a staged file");
-    /* The name of our own lock file is private too, in any case, and only there. */
-    expect((int32_t)ms_cell_path_call(MS_CELL_OPEN, "ms0:/PSP/SAVEDATA/.Nakagawa-Savedata-Lock", 1) < 0 &&
-           (int32_t)ms_cell_path_call(MS_CELL_GETSTAT, "ms0:/PSP/SAVEDATA/.nakagawa-savedata-lock", 0) < 0 &&
-           sr_ms0_savedata_private("ms0:/PSP/SAVEDATA/.nakagawa-savedata-lock", NULL) &&
-           !sr_ms0_savedata_private("ms0:/.nakagawa-savedata-lock", NULL) &&
-           !sr_ms0_savedata_private("ms0:/PSP/SAVEDATA/.nakagawa-savedata-locks", NULL),
-           "the guest cannot open or stat the save lock file, and only that name is private");
+           (int32_t)ms_cell_path_call(MS_CELL_REMOVE, staged, 0) < 0, "no guest path reaches the staged file");
     sr_hle_test_osk_slot_reset();
-    expect(!nk_platform_dir_exists(GDI_SLOT) && !nk_platform_dir_exists(GDI_STAGE),
-           "reset discards the partial copy");
+    expect(!nk_platform_dir_exists(GDI_SLOT) && !install_stages(), "reset discards the partial copy");
+    install_start(&cpu, 0, 0x598);
+    expect(gamedata_ui_frame(&cpu, 0) == 2 && install_stages() == 1, "stage it again");
+    {
+        uint64_t id = 0;
+        char text[18];
+        nk_platform_file_change_identity(s_install_stage, NULL, NULL, &id);
+        snprintf(text, sizeof(text), "%016" PRIx64 "-", id);
+        expect(!strncmp(strrchr(s_install_stage, '/') + 1, text, 17) && strlen(first) == strlen(s_install_stage) &&
+               strlen(strrchr(first, '-')) == 33 && strcmp(strrchr(first, '-'), strrchr(s_install_stage, '-')),
+               "each staging folder's name has its file ID and 128 new random bits");
+    }
+    sr_hle_test_osk_slot_reset();
+
+    /* The review's folders: none is the install's, whatever its name or its first bytes say. */
+    uint8_t part[1] = { umd_synthetic_byte(20 * 2048) };
+    const char *lookalike = GDI_PARENT "/.nakagawa-NKORACLE0GDI1.install";
+    const char *copied = GDI_HOME "/0000000000000001-0123456789abcdef0123456789abcdef";
+    expect(nk_platform_mkdir_p(lookalike) && sdt_write(install_in(lookalike, "DATA.BIN"), part, 1) &&
+           nk_platform_mkdir_p(copied) && sdt_write(install_in(copied, "DATA.BIN"), part, 1) &&
+           nk_platform_mkdir_p(GDI_HOME "/notes") && sdt_write(GDI_HOME "/notes/DATA.BIN", part, 1),
+           "plant three folders that hold a prefix of the disc's file");
+    install_start(&cpu, 0, 0x598);
+    expect(install_finish(&cpu, 0) && install_bytes(install_in(lookalike, "DATA.BIN"), 20, 1) &&
+           install_bytes(install_in(copied, "DATA.BIN"), 20, 1) && install_bytes(GDI_HOME "/notes/DATA.BIN", 20, 1) &&
+           install_stages() == 2 && install_remove(), "an install leaves every other folder alone");
+    nk_platform_remove_tree(lookalike, NULL);
+    nk_platform_remove_tree(copied, NULL);
+    nk_platform_remove_tree(GDI_HOME "/notes", NULL);
 
     expect(nk_platform_mkdir_p(GDI_SLOT), "plant an empty destination");
     install_start(&cpu, 0, 0x598);
@@ -116183,31 +116265,85 @@ static void test_gamedata_install(void) {
            "install never runs SAVE recovery on player notes");
     expect(nk_platform_remove_tree(GDI_SLOT, NULL), "clear the test slot");
 
-    /* A valid prefix beside anything else is no permission to delete either file. */
-    uint8_t part[37];
-    for (unsigned i = 0; i < sizeof(part); i++) part[i] = umd_synthetic_byte(20 * 2048 + i);
-    expect(nk_platform_mkdir_p(GDI_STAGE) && sdt_write(GDI_STAGE "/DATA.BIN", part, sizeof(part)),
-           "plant an interrupted copy");
-    /* Fail before the first entry and at the end, after both dots and the valid file. */
-    for (int after = 0; after <= 3; after += 3) {
-        sr_savedata_test_dir_read_error(".nakagawa-NKORACLE0GDI1.install", 0, after);
+    /* Another folder takes the staging folder's name after two Updates. */
+    for (int reset = 0; reset < 3; reset++) {
+        const char *name = reset == 2 ? NULL : reset ? "DATA.BIN" : "notes";
         install_start(&cpu, 0, 0x598);
-        expect(install_finish(&cpu, 1) && install_bytes(GDI_STAGE "/DATA.BIN", 20, sizeof(part)),
-               "a failed listing leaves the stage alone");
+        expect(gamedata_ui_frame(&cpu, 0) == 2 && gamedata_ui_frame(&cpu, 0) == 2 && install_stages() == 1,
+               "copy the first file");
+        const int swapped = install_swap(s_install_stage, name, reset ? "" : "mine");
+        if (reset) sr_hle_test_osk_slot_reset();
+        else expect(install_finish(&cpu, swapped ? 0x80110385u : 0), "only the install's own folder is published");
+#ifdef _WIN32
+        expect(!swapped && !install_stages(), "Windows keeps the open staging folder in its place");
+#else
+        expect(swapped && install_stages() == 1 &&
+               (!name || nk_platform_get_file_size(install_in(s_install_stage, name)) == (reset ? 0 : 4)) &&
+               !nk_platform_file_exists(install_in(s_install_stage, "ICON0.PNG")) &&
+               !nk_platform_dir_exists(GDI_SLOT), "nothing is added to the other folder or deleted from it");
+#endif
+        nk_platform_remove_tree(s_install_stage, NULL);
+        nk_platform_remove_tree(GDI_ROOT "/away", NULL);
+        nk_platform_remove_tree(GDI_SLOT, NULL);
     }
-    sr_savedata_test_dir_read_error(NULL, 0, 0);
-    const char *foreign[] = { GDI_STAGE "/.nakagawa-stage-notes", GDI_STAGE "/ICON0.PNG" };
-    for (unsigned i = 0; i < 2; i++) {
-        expect(sdt_write(foreign[i], "mine", 4), "plant an unrelated file in staging");
+    /* A staged file is changed without changing its length, or a file is added. */
+    static const uint8_t blank[32785];
+    for (int change = 0; change < 4; change++) {
         install_start(&cpu, 0, 0x598);
-        expect(install_finish(&cpu, 1) && !nk_platform_dir_exists(GDI_SLOT) &&
-               install_bytes(GDI_STAGE "/DATA.BIN", 20, sizeof(part)) && sdt_file_has(foreign[i], "mine"),
-               "a foreign name or mismatched prefix preserves the entire stage");
-        expect(!remove(foreign[i]), "leave only a disc prefix");
+        expect(gamedata_ui_frame(&cpu, 0) == 2 && gamedata_ui_frame(&cpu, 0) == 2 && install_stages() == 1,
+               "copy the first file");
+        const char *data = install_in(s_install_stage, "DATA.BIN");
+        const char *added = change < 2 ? NULL : install_in(s_install_stage, change == 2 ? "notes" : "PARAM.SFO");
+        expect(change == 0 ? install_flip(data, 20000)
+               : change == 1 ? !remove(data) && sdt_write(data, blank, sizeof(blank)) : sdt_write(added, "mine", 4),
+               "change one byte, put zeros in the file's place, or add a file");
+        char what[96];
+        snprintf(what, sizeof(what), "staging change %d is never published", change);
+        expect(install_finish(&cpu, 0x80110385u) && MEM_R32(p + 0x55c) < 100 && !nk_platform_dir_exists(GDI_SLOT), what);
+        expect(install_stages() == (added != NULL) && (!added || (sdt_file_has(added, "mine") &&
+               !nk_platform_file_exists(install_in(s_install_stage, "DATA.BIN")))),
+               "the staging folder goes, except for a file the install didn't make");
+        nk_platform_remove_tree(GDI_HOME, NULL);
+        nk_platform_remove_tree(GDI_SLOT, NULL);
     }
+    /* The same while the finished copy is compared, one step before the rename. */
+    for (int race = RACE_SFO; race <= RACE_SWAP; race++) {
+        s_install_race = race;
+        iso_set_overlay(install_race);
+        install_start(&cpu, 0, 0x598);
+        const int done = utility_poll_to_finished(&cpu, NID_GAMEDATA_DIALOG_UPDATE, NID_GAMEDATA_DIALOG_STATUS);
+        iso_set_overlay(NULL);
+#ifdef _WIN32
+        const int held = race == RACE_SWAP;     /* the open folder can't be moved */
+#else
+        const int held = 0;
+#endif
+        expect(done && !s_install_race && s_install_raced == !held &&
+               MEM_R32(p + 0x1c) == (held ? 0 : 0x80110385u) && nk_platform_dir_exists(GDI_SLOT) == held &&
+               install_stages() == (race == RACE_SWAP && !held) &&
+               (held || race == RACE_SFO || sdt_file_has(install_in(s_install_stage, "DATA.BIN"), "mine")),
+               race == RACE_SFO ? "a PARAM.SFO changed during the last check is never published"
+                                : "a folder swapped in during the last check is never published or touched");
+        nk_platform_remove_tree(GDI_SLOT, NULL);
+        nk_platform_remove_tree(GDI_HOME, NULL);
+        nk_platform_remove_tree(GDI_ROOT "/away", NULL);
+    }
+    /* With no private folder possible, nothing starts. */
+    expect(sdt_write(GDI_HOME, "mine", 4), "a file takes the private folder's name");
     install_start(&cpu, 0, 0x598);
-    expect(install_finish(&cpu, 0) && install_bytes(GDI_SLOT "/DATA.BIN", 20, 32785) &&
-           !nk_platform_dir_exists(GDI_STAGE), "retry a valid partial copy");
+    expect(install_finish(&cpu, 0x80110385u) && !MEM_R32(p + 0x55c) && !nk_platform_dir_exists(GDI_SLOT) &&
+           sdt_file_has(GDI_HOME, "mine") && !remove(GDI_HOME), "an install without a private folder ends at zero");
+    install_start(&cpu, 0, 0x598);
+    expect(install_finish(&cpu, 0) && install_bytes(GDI_SLOT "/DATA.BIN", 20, 32785) && !install_stages(),
+           "install again");
+#ifndef _WIN32
+    {
+        struct stat slot = {0};
+        const mode_t mask = umask(0);
+        umask(mask);
+        expect(!stat(GDI_SLOT, &slot) && (slot.st_mode & 0777) == (0777 & ~mask), "others may read it like a save");
+    }
+#endif
     expect(install_listing(&cpu, GDI_GUEST, ".nakagawa-gdi") == 3, "the guest lists three install files");
     expect(install_remove(), "the guest removes the files and the empty install folder");
     install_start(&cpu, 0, 0x598);
@@ -116224,39 +116360,59 @@ static void test_gamedata_install(void) {
                "publication declines a late destination without replacing it");
         nk_platform_remove_tree(GDI_SLOT, NULL);
     }
-    /* A stop before mkdir, each of three chunks, the SFO, the flush or the rename.
-     * A SAVE reader from before #3387 must see no slot and no journal to recover. */
+    /* A stop before the staging folder, each of three chunks, the SFO, the flush or the rename. What it leaves
+     * goes at the next start. A SAVE reader from before #3387 sees no slot and no journal to recover. */
     for (int cut = 1; cut <= 7; cut++) {
         install_start(&cpu, 0, 0x598);
         sr_savedata_test_fault(SDT_FAULT_FROM, cut);
         char step[96];
         snprintf(step, sizeof(step), "interruption at step %d leaves no destination", cut);
         expect(install_finish(&cpu, 0x80110385u) && MEM_R32(p + 0x55c) < 100 &&
-               !nk_platform_dir_exists(GDI_SLOT), step);
+               !nk_platform_dir_exists(GDI_SLOT) && install_stages() == (cut > 1), step);
         sr_savedata_test_fault(SDT_FAULT_OFF, 0);
         sdt_param(0, "NKORACLE0", "GDI1", "DATA.BIN");
         expect(sr_savedata_execute(SDT_PARAM) == 0x80110307u && !nk_platform_dir_exists(GDI_SLOT) &&
                sdt_file_has(GDI_NEIGHBOR, "notes"), "ordinary LOAD has nothing to recover after interruption");
         if (cut >= 3)
-            expect(install_bytes(GDI_STAGE "/DATA.BIN", 20, cut == 3 ? 32768 : 32785),
-                   "LOAD leaves interrupted disc bytes alone");
-        if (cut >= 6) {
-            /* The whole PARAM.SFO is there too. A player's own one in its place stays. */
-            static char made[4913];
-            const char *own = GDI_STAGE "/PARAM.SFO";
-            expect(sdt_read(own, made, sizeof(made)) && hle_test_host_file_size(own) == 4912 &&
-                   sdt_write(own, "mine", 4), "replace the staged PARAM.SFO");
-            install_start(&cpu, 0, 0x598);
-            expect(install_finish(&cpu, 1) && sdt_file_has(own, "mine") && !nk_platform_dir_exists(GDI_SLOT) &&
-                   install_bytes(GDI_STAGE "/DATA.BIN", 20, 32785), "another PARAM.SFO preserves the entire stage");
-            expect(sdt_write(own, made, cut == 6 ? 4912 : 100), "put the staged PARAM.SFO back, whole or cut short");
-        }
+            expect(install_bytes(install_in(s_install_stage, "DATA.BIN"), 20, cut == 3 ? 32768 : 32785),
+                   "the interrupted copy is still there");
+        if (cut == 5) expect(install_swap(s_install_stage, "DATA.BIN", "mine"), "another folder takes its name");
+        if (cut == 6) expect(sdt_write(install_in(s_install_stage, "notes"), "mine", 4), "add a file to it");
         install_start(&cpu, 0, 0x598);
         expect(install_finish(&cpu, 0) && install_bytes(GDI_SLOT "/DATA.BIN", 20, 32785) &&
                install_bytes(GDI_SLOT "/ICON0.PNG", 40, 2048) && install_remove(),
                "retry after an interrupted disc copy");
+        expect(install_stages() == (cut == 5 || cut == 6) &&
+               (cut != 5 || sdt_file_has(install_in(s_install_stage, "DATA.BIN"), "mine")) &&
+               (cut != 6 || (sdt_file_has(install_in(s_install_stage, "notes"), "mine") &&
+                             !nk_platform_file_exists(install_in(s_install_stage, "DATA.BIN")))),
+               "only the interrupted copy itself is thrown away");
+        nk_platform_remove_tree(GDI_HOME, NULL);
+        nk_platform_remove_tree(GDI_ROOT "/away", NULL);
         nk_platform_remove_tree(GDI_SLOT, NULL);
     }
+    /* Another running Nakagawa holds its staging folder. */
+    install_start(&cpu, 0, 0x598);
+    sr_savedata_test_fault(SDT_FAULT_FROM, 3);
+    expect(install_finish(&cpu, 0x80110385u) && install_stages() == 1, "leave an interrupted copy");
+    sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+#ifdef _WIN32
+    HANDLE other = CreateFileA(s_install_stage, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                               FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    expect(other != INVALID_HANDLE_VALUE, "hold it as another program");
+#else
+    int other = open(s_install_stage, O_RDONLY | O_DIRECTORY);
+    expect(other >= 0 && !flock(other, LOCK_EX | LOCK_NB), "hold it as another program");
+#endif
+    install_start(&cpu, 0, 0x598);
+    expect(install_finish(&cpu, 0) && install_remove() && install_stages() == 1 &&
+           install_bytes(install_in(s_install_stage, "DATA.BIN"), 20, 32768), "another program's copy stays");
+#ifdef _WIN32
+    CloseHandle(other);
+#else
+    close(other);
+#endif
+    nk_platform_remove_tree(GDI_HOME, NULL);
     for (int fault = 0; fault < 20; fault++) {
         IsoDirEntry good = s_install_files[1];
         install_start(&cpu, 0, 0x598);
@@ -116281,22 +116437,17 @@ static void test_gamedata_install(void) {
         case 17: sr_savedata_test_fault(SDT_FAULT_ONCE, 5); break; /* SFO */
         case 18: sr_savedata_test_fault(SDT_FAULT_ONCE, 7); break; /* folder rename */
         case 19:
-            expect(gamedata_ui_frame(&cpu, 0) == 2 && gamedata_ui_frame(&cpu, 0) == 2 &&
-                   sdt_write(GDI_STAGE "/DATA.BIN", "short", 5),
-                   "truncate the first staged file before the last Update");
+            expect(gamedata_ui_frame(&cpu, 0) == 2, "copy the first chunk");
+            sr_hle_test_set_memstick_card_clusters(3);      /* another program fills the card meanwhile */
+            sr_hle_test_memstick_running_due(0);
             break;
         }
         char what[128];
         snprintf(what, sizeof(what), "install fault %d reports an error and leaves no slot", fault);
         expect(utility_poll_to_finished(&cpu, NID_GAMEDATA_DIALOG_UPDATE, NID_GAMEDATA_DIALOG_STATUS) &&
-               MEM_R32(p + 0x1c) == (fault == 3 ? 0x80110383u : 0x80110385u) &&
+               MEM_R32(p + 0x1c) == (fault == 3 || fault == 19 ? 0x80110383u : 0x80110385u) &&
                MEM_R32(p + 0x55c) < 100 && MEM_R32(p + 0x594) == ~0u &&
-               !nk_platform_dir_exists(GDI_SLOT) && sdt_file_has(GDI_NEIGHBOR, "notes") &&
-               (fault == 19 || !nk_platform_dir_exists(GDI_STAGE)), what);
-        if (fault == 19) {
-            expect(sdt_file_has(GDI_STAGE "/DATA.BIN", "short"), "preserve changed staging bytes");
-            nk_platform_remove_tree(GDI_STAGE, NULL);
-        }
+               !nk_platform_dir_exists(GDI_SLOT) && sdt_file_has(GDI_NEIGHBOR, "notes") && !install_stages(), what);
         if (fault == 2) expect(MEM_R32(p + 0x55c) > 0, "the read fell short after the first file");
         if (fault == 3) expect(!strcmp((char *)SR_HOST(p + 0x570), "64 KB"), "two clusters short");
         sr_savedata_test_fault(SDT_FAULT_OFF, 0);
@@ -116379,6 +116530,13 @@ static void test_gamedata_install(void) {
                "a player edit survives a reinstall");
         expect(sdt_write(png, original, sizeof(edited)), "restore the icon for the next case");
     }
+    install_start(&cpu, 0, 0x598);
+    expect(gamedata_ui_frame(&cpu, 0) == 2 && gamedata_ui_frame(&cpu, 0) == 2 &&
+           !ms_cell_path_call(MS_CELL_REMOVE, GDI_GUEST "/DATA.BIN", 0) && install_finish(&cpu, 1) &&
+           !nk_platform_file_exists(GDI_SLOT "/DATA.BIN"), "a file the game removes during the dialog ends the match");
+    nk_platform_remove_tree(GDI_SLOT, NULL);
+    install_start(&cpu, 0, 0x598);
+    expect(install_finish(&cpu, 0), "install for the next case");
     expect(!remove(sfo), "remove the local metadata");
     install_start(&cpu, 0, 0x598);
     expect(install_finish(&cpu, 0) && !nk_platform_file_exists(sfo),
@@ -116387,35 +116545,11 @@ static void test_gamedata_install(void) {
     install_start(&cpu, 0, 0x598);
     expect(install_finish(&cpu, 1) && !nk_platform_file_exists(png), "no expansion into an existing slot");
 
-    /* A consistent legacy record can describe a player's bytes just as well as ours. */
-    nk_platform_remove_tree(GDI_SLOT, NULL);
-    s_install_count = 1;
-    s_install_files[0] = (IsoDirEntry){.name = "USER.BIN", .lba = 40, .size = 2048};
-    install_start(&cpu, 0, 0x598);
-    expect(install_finish(&cpu, 0) && install_bytes(GDI_SLOT "/USER.BIN", 40, 2048) &&
-           sdt_read(sfo, image, sizeof(image)), "install one file and read its SFO");
-    char record[16 + 2 * 56 + 8] = { 'N', 'K', 'S', 'J', 1, [12] = 2 };
-    strcpy(record + 16, "USER.BIN");
-    record[16 + 40] = 4;
-    install_checksum(record + 16 + 48, "mine", 4);
-    strcpy(record + 72, "PARAM.SFO");
-    record[72 + 40] = 0x30;
-    record[72 + 41] = 0x13;
-    install_checksum(record + 72 + 48, image, 4912);
-    install_checksum(record + 128, record, 128);
-    expect(sdt_write(GDI_SLOT "/USER.BIN", "mine", 4) &&
-           sdt_write(GDI_SLOT "/.nakagawa-gdi", record, sizeof(record)), "plant a consistent legacy record");
-    install_start(&cpu, 0, 0x598);
-    expect(install_finish(&cpu, 1) && sdt_file_has(GDI_SLOT "/USER.BIN", "mine"),
-           "a valid legacy record never authorizes replacement");
-    notes = ms_cell_path_call(MS_CELL_OPEN, GDI_GUEST "/.nakagawa-gdi", 1);
-    expect(notes < 64 && !ms_cell_fd_call(MS_CELL_CLOSE, notes, 0, 0) &&
-           !ms_cell_path_call(MS_CELL_REMOVE, GDI_GUEST "/.nakagawa-gdi", 0),
-           "a legacy record is an ordinary guest file");
     s_install_count = -1;
     s_umd_io_synthetic_enabled = 0;
     sr_hle_test_osk_slot_reset();
-    sdt_root_end(GDI_ROOT, old);
+    sdt_root_end(GDI_CARD, old);
+    nk_platform_remove_tree(GDI_ROOT, NULL);
 }
 
 static void test_gamedata_install_notice_in_window(void) {

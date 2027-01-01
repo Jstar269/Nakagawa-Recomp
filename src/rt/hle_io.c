@@ -1159,7 +1159,6 @@ static uint32_t vfs_overlay_merge_dir_posix(const char *guest_path, SrVfsDirList
             break;
         }
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-        if (sr_ms0_savedata_private(guest_path, entry->d_name)) continue;
         struct stat child;
 #ifdef SR_CD_BACKEND_3DS
         char child_rel[SR_CD_REL_MAX];
@@ -1272,8 +1271,6 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
                                         "sceIoDopen: host child name is not convertible in '%s'; "
                                         "skipping one entry\n", guest_path);
                                 list->skipped++;
-                            } else if (sr_ms0_savedata_private(guest_path, child)) {
-                                free(child);
                             } else if (!is_dir && fd.nFileSizeHigh != 0u) {
                                 nk_guest_log(
                                         "sceIoDopen: host file '%s' exceeds the guest size limit; "
